@@ -24,9 +24,11 @@ import {
   COMPOSITION_EVENT_SCOPES,
   COMPOSITION_EXPORT_SCOPES,
   COMPOSITION_EXPORT_SECTIONS,
+  COMPOSITION_FINANCIAL_COVERAGE_STATUSES,
   COMPOSITION_FULFILLMENT_CLASSIFICATIONS,
   COMPOSITION_FULFILLMENT_COVERAGE_SCOPES,
   COMPOSITION_HANDOVER_LOAD_STATUSES,
+  COMPOSITION_HOLDING_EVIDENCE_STATUSES,
   COMPOSITION_INVESTMENT_COVERAGE_KEYS,
   COMPOSITION_MEMBER_CHANGES,
   COMPOSITION_MEMBER_HANDOVER_STATUSES,
@@ -67,6 +69,7 @@ import {
   type CompositionMetricCoverage,
   type CompositionMonthVersion,
   type CompositionOperatingEvent,
+  type CompositionOrderMemberTaxBasisBreakdown,
   type CompositionRevisionOperatingSummary,
   type CompositionSplitKitContributionCurrency,
   type CompositionSplitKitContributionGroup,
@@ -458,7 +461,22 @@ const unassignedMetricBucketSchema = object({
 
 const coverageScopeEnum = { type: "string", enum: [...COMPOSITION_FULFILLMENT_COVERAGE_SCOPES] };
 const handoverLoadStatusEnum = { type: "string", enum: [...COMPOSITION_HANDOVER_LOAD_STATUSES] };
+const holdingEvidenceStatusEnum = { type: "string", enum: [...COMPOSITION_HOLDING_EVIDENCE_STATUSES] };
+const financialCoverageStatusEnum = { type: "string", enum: [...COMPOSITION_FINANCIAL_COVERAGE_STATUSES] };
 const handoverWindowSchema = { ...object({ startAt: date, endAt: date, asOf: date }), nullable: true };
+
+const orderMemberTaxBasisSchema = object({
+  taxBasis,
+  confirmedRent: nullableAmount,
+  attributedRent: nullableAmount,
+  unassignedRent: nullableAmount,
+  receivedCash: nullableAmount,
+  refundedCash: nullableAmount,
+  voidedCash: nullableAmount,
+  netCash: nullableAmount,
+  cashTimingUnknown: { type: "boolean" },
+  unassignedByMetric: list(unassignedMetricBucketSchema),
+} satisfies Record<keyof CompositionOrderMemberTaxBasisBreakdown, SchemaObject>);
 
 const fulfillmentOrderMemberSchema = object({
   kind: { type: "string", enum: ["asset", "lot"] },
@@ -504,6 +522,7 @@ const fulfillmentOrderMemberSchema = object({
   windowAttributedRefunded: nullableAmount,
   windowAttributedVoided: nullableAmount,
   windowUnassignedByMetric: list(unassignedMetricBucketSchema),
+  financialsByTaxBasis: list(orderMemberTaxBasisSchema),
   confirmedRent: nullableAmount,
   rentReduction: nullableAmount,
   receivedCash: nullableAmount,
@@ -514,6 +533,7 @@ const fulfillmentOrderMemberSchema = object({
 } satisfies Record<keyof CompositionFulfillmentOrderMember, SchemaObject>);
 
 const integralMillis = { type: "string", pattern: "^(0|[1-9][0-9]*)$" };
+const nullableIntegralMillis = { ...integralMillis, nullable: true };
 
 const fulfillmentOrderSchema = object({
   orderId: text(191),
@@ -542,6 +562,12 @@ const fulfillmentOrderSchema = object({
   coHeldFullQtyMillisInVersion: integralMillis,
   coHeldFullQtyMillisInMonth: integralMillis,
   coHeldFullQtyMillisObserved: integralMillis,
+  holdingEvidenceStatus: holdingEvidenceStatusEnum,
+  anyMemberHeldMillisInMonth: nullableIntegralMillis,
+  anyMemberHeldMillisInVersion: nullableIntegralMillis,
+  anyMemberHeldMillisObserved: nullableIntegralMillis,
+  memberQuantityHeldMillisInMonth: nullableIntegralMillis,
+  memberQuantityHeldMillisInVersion: nullableIntegralMillis,
   firstCoHeldAt: nullableDate,
   orderFirstCoHeldAt: nullableDate,
   versionFirstCoHeldAt: nullableDate,
@@ -568,12 +594,18 @@ const fulfillmentOrderSchema = object({
 const splitKitCurrencySchema = object({
   currency: nullableCurrency,
   taxBasis,
+  memberShareCount: nonNegInt,
+  rentKnownCount: nonNegInt,
+  cashKnownCount: nonNegInt,
+  missingCashCount: nonNegInt,
+  financialCoverageStatus: financialCoverageStatusEnum,
   confirmedRent: nullableAmount,
   attributedRent: nullableAmount,
   receivedCash: nullableAmount,
   refundedCash: nullableAmount,
   voidedCash: nullableAmount,
   netCash: nullableAmount,
+  verifiedPartialNetCash: nullableAmount,
   unassignedByMetric: list(unassignedMetricBucketSchema),
 } satisfies Record<keyof CompositionSplitKitContributionCurrency, SchemaObject>);
 
@@ -581,8 +613,14 @@ const splitKitContributionGroupSchema = object({
   category: { type: "string", enum: [...COMPOSITION_SPLIT_KIT_CATEGORIES] },
   isCrossCutDimension: { type: "boolean" },
   orderCount: nonNegInt,
+  holdingEvidenceStatus: holdingEvidenceStatusEnum,
+  verifiedHoldingOrderCount: nonNegInt,
+  partialHoldingOrderCount: nonNegInt,
+  missingHoldingOrderCount: nonNegInt,
   observedCoHeldMillis: integralMillis,
   observedHoldingMillis: integralMillis,
+  observedAnyMemberHeldMillis: nullableIntegralMillis,
+  observedMemberQuantityHeldMillis: nullableIntegralMillis,
   orderIds: list(text(191)),
   currencies: list(splitKitCurrencySchema),
   attributionNote: text(500),
@@ -872,6 +910,9 @@ const trendFulfillmentMonthSchema = object({
   firstCoHeldInMonthOrderCount: nonNegInt,
   coHeldOrderCount: nonNegInt,
   coHeldDurationMillis: integralMillis,
+  anyMemberHeldDurationMillis: integralMillis,
+  memberQuantityHeldDurationMillis: integralMillis,
+  holdingEvidenceStatus: holdingEvidenceStatusEnum,
   samePickupBatchCoHeldCount: nonNegInt,
   multiPickupCoHeldCount: nonNegInt,
   cumulativeNeverCoHeldCount: nonNegInt,
@@ -892,6 +933,8 @@ const trendVersionFulfillmentContributionSchema = object({
   distinctRentalOrderCount: nonNegInt,
   coHeldOrderCount: nonNegInt,
   coHeldDurationMillis: integralMillis,
+  anyMemberHeldDurationMillis: integralMillis,
+  memberQuantityHeldDurationMillis: integralMillis,
   soloRentalOrderCount: nonNegInt,
   partialMembersOrderCount: nonNegInt,
   incompleteEvidenceOrderCount: nonNegInt,
@@ -915,6 +958,9 @@ const trendFulfillmentSummarySchema = object({
   periodFirstCoHeldOrderCount: nonNegInt,
   periodCoHeldOrderCount: nonNegInt,
   periodCoHeldDurationMillis: integralMillis,
+  periodAnyMemberHeldDurationMillis: integralMillis,
+  periodMemberQuantityHeldDurationMillis: integralMillis,
+  holdingEvidenceStatus: holdingEvidenceStatusEnum,
   periodSameBatchCoHeldCount: nonNegInt,
   periodMultiPickupCoHeldCount: nonNegInt,
   periodCumulativeNeverCoHeldCount: nonNegInt,
@@ -938,7 +984,9 @@ const revisionOperatingSummarySchema = object({
   endedBy: { type: "string", enum: [...COMPOSITION_VERSION_ENDINGS] },
   observedStartAt: date,
   observedEndAt: date,
+  effectiveMillis: integralMillis,
   effectiveOperatingDays: { type: "number", minimum: 0 },
+  trustedMillis: integralMillis,
   trustedCoverageDays: { type: "number", minimum: 0 },
   memberCount: { type: "integer", minimum: 1, maximum: 30 },
   memberKeys: list(trendMemberKey),
@@ -948,9 +996,12 @@ const revisionOperatingSummarySchema = object({
   unassignedSummary: list(unassignedGroup),
   fulfillment: object({
     handoverStatus: handoverLoadStatusEnum,
+    holdingEvidenceStatus: holdingEvidenceStatusEnum,
     distinctRentalOrderCount: nonNegInt,
     coHeldOrderCount: nonNegInt,
     coHeldDurationMillis: integralMillis,
+    anyMemberHeldDurationMillis: integralMillis,
+    memberQuantityHeldDurationMillis: integralMillis,
     soloRentalOrderCount: nonNegInt,
     partialMembersOrderCount: nonNegInt,
     cumulativeNeverCoHeldCount: nonNegInt,

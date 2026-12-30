@@ -107,7 +107,7 @@ export function assetWindows(items: { assetId: string; history: UtilizationHisto
 }
 
 // 多月连续时每条原件只分派给实际相交的月份。重叠窗口也各自得到完整原件，异常和百分比按本窗重新核算。
-function partition<T extends AssetTimeRange>(sources: T[], periods: Period[], ends: number[]) {
+function partition<T extends AssetTimeRange & { locationId?: string | null }>(sources: T[], periods: Period[], ends: number[]) {
   if (periods.length === 1) return [sources];
   const buckets = periods.map((): T[] => []);
   for (const source of sources) {
@@ -119,7 +119,9 @@ function partition<T extends AssetTimeRange>(sources: T[], periods: Period[], en
       else hi = middle;
     }
     for (let i = lo; i < periods.length && periods[i].start < end; i++) {
-      if (periods[i].end > start) buckets[i].push(source);
+      const { target } = periods[i];
+      if (periods[i].end > start && (source.locationId == null || target.kind === "lot"
+        || !target.locationId || target.locationId === source.locationId)) buckets[i].push(source);
     }
   }
   return buckets;
@@ -165,32 +167,37 @@ export async function collectMeasuredBatch(tx: RentalCoreFactTransaction, tenant
 
 // 型号更新时间只证明现版本从那时起有效。单件在原报价核准的实际交接段内仍有独立的单位依据，
 // 同一份领取不能替数量池中其他份额作证，也不能替另一家店补历史。
-function measuredFacts(target: AssetUtilizationTarget, facts: AssetTimeFact[], { since, invalid }: UnitEvidence,
-  gaps: AssetTimeGap[]) {
+function confirmedUnitRanges(facts: AssetTimeFact[], { since, invalid }: UnitEvidence) {
   const confirmed = new Map<string, AssetTimeRange[]>();
-  if (target.kind === "asset") {
-    const rentals = facts.filter(row => row.kind === "rented" && row.startAt < since && !invalid.has(row.sourceId))
-      .sort((a, b) => a.startAt < b.startAt ? -1 : a.startAt > b.startAt ? 1 : 0);
-    for (const { locationId, startAt, endAt } of rentals) {
-      if (!locationId) continue;
-      const ranges = confirmed.get(locationId) ?? [], last = ranges.at(-1);
-      if (!last || last.endAt < startAt) ranges.push({ startAt, endAt });
-      else if (endAt > last.endAt) last.endAt = endAt;
-      confirmed.set(locationId, ranges);
-    }
+  const rentals = facts.filter(row => row.kind === "rented" && row.startAt < since && !invalid.has(row.sourceId))
+    .sort((a, b) => a.startAt < b.startAt ? -1 : a.startAt > b.startAt ? 1 : 0);
+  for (const { locationId, startAt, endAt } of rentals) {
+    if (!locationId) continue;
+    const ranges = confirmed.get(locationId) ?? [], last = ranges.at(-1);
+    if (!last || last.endAt < startAt) ranges.push({ startAt, endAt });
+    else if (endAt > last.endAt) last.endAt = endAt;
+    confirmed.set(locationId, ranges);
   }
+  return confirmed;
+}
+
+function measuredFacts({ target, start, end }: Pick<Period, "target" | "start" | "end">, facts: AssetTimeFact[], { since, invalid }: UnitEvidence,
+  gaps: AssetTimeGap[], confirmed?: ReadonlyMap<string, readonly AssetTimeRange[]>) {
+  const from = new Date(start).toISOString(), through = new Date(end).toISOString();
   const measured: AssetTimeFact[] = [];
   let splits = 0;
   for (const fact of facts) {
-    const { locationId, sourceId, startAt, endAt } = fact;
+    const { locationId, sourceId } = fact;
     if (target.kind === "asset" && target.locationId && target.locationId !== locationId) continue;
+    const startAt = fact.startAt < from ? from : fact.startAt, endAt = fact.endAt > through ? through : fact.endAt;
+    if (startAt >= endAt) continue;
     if (fact.kind === "rented" || startAt >= since) {
       const reason = fact.kind === "rented" && invalid.get(sourceId);
       if (reason) gaps.push({ reason, sourceId, startAt, endAt });
-      else measured.push(fact);
+      else measured.push({ ...fact, startAt, endAt });
       continue;
     }
-    const ranges = locationId ? confirmed.get(locationId) ?? [] : [];
+    const ranges = locationId ? confirmed?.get(locationId) ?? [] : [];
     let lo = 0, hi = ranges.length;
     while (lo < hi) {
       const mid = (lo + hi) >>> 1;
@@ -208,7 +215,7 @@ function measuredFacts(target: AssetUtilizationTarget, facts: AssetTimeFact[], {
       cursor = range.endAt;
     }
     if (cursor < until) gaps.push({ reason: "history_missing", sourceId, startAt: cursor, endAt: until });
-    if (endAt > since) measured.push({ ...fact, startAt: since });
+    if (endAt > since) measured.push({ ...fact, startAt: since, endAt });
   }
   return measured;
 }
@@ -216,20 +223,31 @@ function measuredFacts(target: AssetUtilizationTarget, facts: AssetTimeFact[], {
 export function collectUtilization(read: UtilizationRead, unit: string, results: AssetUtilization[], check?: UnitEvidence) {
   const { history, periods } = read;
   if (!unit?.trim() || unit !== unit.trim()) throw new ServiceUnavailableException("经营对象缺少计量单位");
-  let latest = -Infinity;
-  const ends = periods.map(period => latest = Math.max(latest, period.end));
-  const facts = partition(history.facts, periods, ends);
-  const gaps = partition(history.gaps, periods, ends);
-  for (const [i, { index, window, target, copies }] of periods.entries()) {
-    // 全空间可证在册或受限但无地点的时间，只在按店投影时标为缺口。
+  const locations = new Map<string | undefined, Period[]>();
+  for (const period of periods) {
+    const location = period.target.kind === "asset" ? period.target.locationId : undefined;
+    const views = locations.get(location) ?? [];
+    views.push(period);
+    locations.set(location, views);
+  }
+  // 各地点先核一次原单位区间和缺口，月份只作裁剪。全空间与指定门店保留各自的缺证边界。
+  const confirmed = check && read.target.kind === "asset" ? confirmedUnitRanges(history.facts, check) : undefined;
+  for (const [location, views] of locations) {
+    let latest = -Infinity;
+    const ends = views.map(period => latest = Math.max(latest, period.end));
     const missing: AssetTimeGap[] = [];
-    if (target.kind === "asset" && target.locationId) for (const fact of facts[i]) {
+    if (location) for (const fact of history.facts) {
       if (fact.locationId === null) missing.push({ reason: "location_missing", startAt: fact.startAt, endAt: fact.endAt });
     }
-    const measured = check ? measuredFacts(target, facts[i], check, missing) : facts[i];
-    results[index] = calculateAssetUtilization(target, unit, window, measured, missing.length ? gaps[i].concat(missing) : gaps[i]);
-    if (copies) for (const copy of copies) {
-      results[copy.index] = { ...structuredClone(results[index]), target: copy.target, window: copy.window };
+    const measured = check ? measuredFacts({ target: views[0].target, start: views[0].start, end: latest },
+      history.facts, check, missing, confirmed) : history.facts;
+    const facts = partition(measured, views, ends);
+    const gaps = partition(missing.length ? history.gaps.concat(missing) : history.gaps, views, ends);
+    for (const [i, { index, window, target, copies }] of views.entries()) {
+      results[index] = calculateAssetUtilization(target, unit, window, facts[i], gaps[i]);
+      if (copies) for (const copy of copies) {
+        results[copy.index] = { ...structuredClone(results[index]), target: copy.target, window: copy.window };
+      }
     }
   }
 }

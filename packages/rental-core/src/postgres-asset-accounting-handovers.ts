@@ -332,7 +332,7 @@ async function frozenRent(tx: RentalCoreFactTransaction, scope: Scope, orders: R
   }
   let sliceCount = 0;
   for (const [id, target] of result) {
-    const order = orders.get(id)!, sources = originals.get(id) ?? [], scopes = frozenLineScopes(order);
+    const order = orders.get(id)!, sources = originals.get(id) ?? [], scopes = frozenLineScopes(order, bounds.asOf);
     const rowsByLine = new Map<number, FrozenRow[]>();
     const lines = new Map<number, AccountingOrder["projection"]["lines"]>();
     for (const line of order.accounting?.projection.lines ?? []) if (!line.reductionCode && !line.target) {
@@ -399,9 +399,10 @@ async function frozenRent(tx: RentalCoreFactTransaction, scope: Scope, orders: R
 }
 
 /** 原行和全体交接由原订单读口同版返回；未提供该依据的消费者继续保守核对。 */
-function frozenLineScopes(order: RentalOrderSource) {
+function frozenLineScopes(order: RentalOrderSource, asOf: number) {
   const original = order.rentBasis, result = new Map<number, FrozenLine>();
-  if (!original || original.status !== "available" || original.lineLinkStatus !== "available") return result;
+  if (!original || original.status !== "available" || original.lineLinkStatus !== "available"
+    || !Number.isFinite(Date.parse(original.orderUpdatedAt)) || Date.parse(original.orderUpdatedAt) > asOf) return result;
   const previews = new Map(original.assetAttributions.map(row => [row.quoteLine, row]));
   const seen = new Set<number>();
   for (const line of original.groups.flatMap(group => group.lines)) {
@@ -433,12 +434,12 @@ function frozenSlicesConsistent(record: ConfirmedRent, source: FrozenLine | null
     if (!source?.targets) return true;
     const slices = source.targets.get(share.assetId);
     return record.method !== LOT_RENT_METHOD && slices !== undefined
-      && sameSlicesRevision(share.slices) === sameSlicesRevision(slices);
+      && sliceEvidenceVersion(share.slices) === sliceEvidenceVersion(slices);
   }) && (!source?.targets || source.targets.size === record.assets.length);
 }
 
 /** 同一时刻的合法 offset 写法按毫秒核对，原字符串仍完整参与原件指纹。 */
-function sameSlicesRevision(slices: readonly SliceEvidence[]) {
+function sliceEvidenceVersion(slices: readonly SliceEvidence[]) {
   return accountingFactRevision(accountingFactRows(slices.map(slice => ({
     allocationId: slice.allocationId, quantity: slice.quantity,
     startAt: Date.parse(slice.startAt), endAt: Date.parse(slice.endAt),

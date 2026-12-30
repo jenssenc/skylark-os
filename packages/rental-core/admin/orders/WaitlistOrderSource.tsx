@@ -6,7 +6,7 @@ import { useLocale } from "@rental-os/platform-admin/locale";
 import { ActionButton, Alert, Button, ListSection, RecordFacts, Table, useCompactList } from "@rental-os/platform-admin/ui";
 import { createRentalStaffWaitlistApi } from "../../clients/waitlist";
 import { rentalOrderSessionIdentity, rentalRecordRead, useRentalOrderContext } from "./page-context";
-import { detailFulfillmentLabels } from "./orderDetailPresentation";
+import { detailChargeLabels, detailFulfillmentLabels, knownMoney } from "./orderDetailPresentation";
 import { OrderMoney } from "./OrderDetailSummary";
 import { RENTAL_ORDER_PAGES } from "./pages";
 
@@ -50,10 +50,16 @@ export function OriginalQuote({ row, scope, allowed, date, timeZone, product, pl
         || ((!fromReport || row.orderId) && (quote.consumedOrderId ?? undefined) !== row.orderId)
         || !quote.currency || !Array.isArray(request.lines) || !request.lines.length)
         throw new Error(t("原报价与候补不符，请刷新候补核对"));
+      const charges = Array.isArray(quote.chargeLines) ? quote.chargeLines.filter(line => {
+        if (line.type !== "deposit" && line.type !== "preauthorization") return true;
+        const summary = line.type === "deposit" ? quote.depositAmount : quote.preAuthAmount;
+        return line.amount !== summary || quote.chargeLines.filter(row => row.type === line.type).length !== 1;
+      }) : undefined;
       return { number: quote.quoteNo || quote.id, expiresAt: quote.expiresAt, currency: quote.currency, payable: quote.payableAmount,
         deposit: quote.depositAmount, preAuth: quote.preAuthAmount, receivable: quote.receivableAmount,
         start: request.startAt, end: request.endAt, pickup: request.fulfillmentLocationId,
         back: request.returnLocationId ?? request.fulfillmentLocationId, mode: request.fulfillmentMode,
+        charges: charges?.map((line, index) => ({ ...line, index })),
         lines: request.lines.map((line, index) => ({ index, item: line.itemGroupId, quantity: line.quantity,
           pricing: line.pricingGroupName ?? line.pricingGroupId })) };
     } });
@@ -72,6 +78,17 @@ export function OriginalQuote({ row, scope, allowed, date, timeZone, product, pl
         { key: "total", label: t("应收含押金"), value: <OrderMoney value={value.receivable} currency={value.currency} /> },
         { key: "hold", label: t("应冻结预授权"), value: <OrderMoney value={value.preAuth} currency={value.currency} /> }
       ]} />
+      <strong>{t("正式费用分项")}</strong>
+      {value.charges?.length ? <Table rowKey="index" dataSource={value.charges} pagination={false} scroll={{ x: "max-content" }}
+        compactRow={compact ? line => <RecordFacts items={[
+          { key: "name", label: t("费用项"), value: line.name || t(detailChargeLabels[line.type] ?? line.type) },
+          { key: "amount", label: t("金额"), value: knownMoney(line.amount) ? <OrderMoney value={line.amount} currency={value.currency} /> : t("待核实") },
+          { key: "detail", label: t("计费依据"), value: line.detail, wide: true }
+        ]} /> : undefined} columns={[
+          { title: t("费用项"), render: (_, line) => line.name || t(detailChargeLabels[line.type] ?? line.type) },
+          { title: t("金额"), render: (_, line) => knownMoney(line.amount) ? <OrderMoney value={line.amount} currency={value.currency} /> : t("待核实") },
+          { title: t("计费依据"), dataIndex: "detail" }
+        ]} /> : <p>{t(value.charges ? "本次未列其他费用分项。" : "费用分项待核实。")}</p>}
       <Table rowKey="index" dataSource={value.lines} pagination={false} scroll={{ x: "max-content" }} toolbarAction={toggle}
         compactRow={compact ? line => <RecordFacts items={[
           { key: "goods", label: t("商品"), value: line.item ? product(line.item) : "—" },

@@ -90,11 +90,15 @@ export interface WaitlistOrderProgress {
   pickups: Array<{ batchId: string; sourceAllocationId: string; orderLineId: string; quantity: number; pickedUpAt: string; recordedAt: string }>;
   returns: Array<{ allocationId: string; batchId: string; sourceAllocationId: string; orderLineId: string; quantity: number; returnedAt: string }>;
   warehouseReceipts: Array<{ receiptId: string; itemGroupId: string; quantity: number; receivedAt: string }>;
+  /** 本人原单已生效的撤行。空列表表示已核无撤行，缺省表示旧版或原件待核。 */
+  reductions?: WaitlistConversion["reductions"];
   /** 只说明履约凭据是否完整，不能代替订单状态。超限或旧分配缺凭据时为 false；空数组不证明未取还。 */
   evidenceComplete: boolean;
 }
 /** 仅原订单及候补均可见时返回来源。本人可再核原选择和履约；员工不因此取得原报价及地址读权。 */
 export type WaitlistOrderSource = { orderId: string; kind: WaitlistCandidate["kind"]; observedAt: string;
+  /** 原订单已成立，选择或意向投影尚未补齐。即使不可见报价明细，也不重复办理。 */
+  associationPending?: true;
   selection?: WaitlistQuoteSelection; selectionUnavailable?: true; progress?: WaitlistOrderProgress } & (
   { source: "instant" } | { source: "intent"; intentId: string; revision: number });
 export interface WaitlistCommand { operationId: string; confirmed: true; reason?: string }
@@ -212,10 +216,13 @@ export interface WaitlistConversion {
   observedAt: string; kind: WaitlistCandidate["kind"];
   quoteId: string; quotedAt: string; quoteExpiresAt: string;
   stage: "quoted" | "converted" | "cancelled";
-  orderId?: string; convertedAt?: string;
+  /** 建单后可先发生撤行或取消，再补候补关联。两个时点分别取原单和原转单记录。 */
+  orderId?: string; orderCreatedAt?: string; convertedAt?: string;
   cancelledAt?: string; cancellation?: "payment_timeout" | "cancelled" | "unknown";
   /** 原订单在截止前已生效的部分取消，按序号列出；不把后续减少的件数算成新的成交。 */
-  reductions: Array<{ sequence: number; appliedAt: string; items: Array<{ lineId: string; quantity: number }> }>;
+  reductions: Array<{ sequence: number; appliedAt: string;
+    /** lineId 是原订单行，quantity 是本次撤回量。原型号及原数量只读原变更收据，旧版可缺省。 */
+    items: Array<{ lineId: string; quantity: number; itemGroupId?: string; originalQuantity?: number }> }>;
 }
 export interface WaitlistConversionPage {
   period: WaitlistPeriod; page: number; pageSize: number; total: number; items: WaitlistConversion[];

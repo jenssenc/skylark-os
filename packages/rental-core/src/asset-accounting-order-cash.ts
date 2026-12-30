@@ -28,9 +28,12 @@ export function accountingCashRecordedAt(part: AssetCashPortion, event: RentCash
   const original = event && recorded.get(event.id);
   if (!event || !validTime(original) || !validTime(part.recordedAt) || !validTime(part.occurredAt)
     || Date.parse(original) < Date.parse(event.at)) return null;
-  if (part.reversalId) return event.origin && event.reversal?.id === part.reversalId && part.metric === "voided"
-    && Date.parse(part.occurredAt) >= Date.parse(event.at)
-    && part.occurredAt === event.reversal.at && part.recordedAt === event.reversal.at ? part.recordedAt : null;
+  if (part.reversalId) {
+    if (!event.origin || event.reversal?.id !== part.reversalId || part.metric !== "voided"
+      || Date.parse(part.occurredAt) < Date.parse(event.at) || part.occurredAt !== event.reversal.at
+      || Date.parse(part.recordedAt) < Date.parse(part.occurredAt)) return null;
+    return new Date(Math.max(Date.parse(original), Date.parse(part.recordedAt))).toISOString();
+  }
   if (part.metric !== (event.action === "refund" ? "refunded" : "received") || part.occurredAt !== event.at
     || part.allocationId !== null && Date.parse(part.recordedAt) < Date.parse(original)) return null;
   return new Date(Math.max(Date.parse(original), Date.parse(part.recordedAt))).toISOString();
@@ -47,6 +50,8 @@ export function accountingOrderCashGaps(order: AssetAccounting, cash: ConfirmedR
     return result;
   }
   if (order.issues.includes("cash_conflict") || order.issues.includes("cash_unverified")) return result;
+  const actual = order.cash, expected = cash.totals;
+  const assigned = order.lines.flatMap(line => line.reductionCode ? [] : line.assets.flatMap(asset => asset.cash ?? []));
   const events = new Map(cash.sources.map(event => [event.id, event]));
   const parts = cashPartsByLine(cash), allocated = new Map<string, number>();
   const registrations = new Map<string, string[]>();
@@ -55,7 +60,17 @@ export function accountingOrderCashGaps(order: AssetAccounting, cash: ConfirmedR
     values.push(entry.recordedAt);
     registrations.set(entry.eventId, values);
   }
-  let consistent = events.size === cash.sources.length;
+  // 在完整原单上勾稽后才按目标切片。逐件现金与待归属共同回到同一份来源总额。
+  let consistent = events.size === cash.sources.length && cashMetrics.every(metric => {
+    const source = cents(actual.source[metric]), attributed = cents(actual.attributed[metric]);
+    const pending = cents(actual.unassigned[metric]);
+    const portions = assigned.reduce((sum, asset) => sum + cents(asset[metric]), 0);
+    return [source, attributed, pending, portions].every(Number.isSafeInteger)
+      && source === cents(metric === "voided" ? expected.voided ?? 0 : expected[metric])
+      && attributed === portions && source === attributed + pending;
+  }) && [actual.source, actual.attributed, actual.unassigned, ...assigned].every(row =>
+    cents(row.net) === cents(row.collected) - cents(row.refunded) - cents(row.voided))
+    && cents(actual.source.net) === cents(expected.net);
   for (const rows of parts.values()) for (const part of rows) {
     const amount = cents(part.amount);
     if (!sameEvent(events.get(part.event.id), part.event)
@@ -83,8 +98,8 @@ export function accountingOrderCashGaps(order: AssetAccounting, cash: ConfirmedR
   };
   const source = (code: string, rows: readonly AccountingGapEvidence[]) =>
     accountingGapSource(code, rows.length ? rows : [unknown(code)], order.timeZone, "cash");
-  const lineEvidence = (rows: readonly { event: RentCashEvent; recordedAt: string }[]) =>
-    rows.flatMap(part => evidence(part.event, [part.recordedAt]));
+  const lineEvidence = (rows: readonly { event: RentCashEvent; recordedAt: string }[], confirmedAt: string) =>
+    rows.flatMap(part => evidence(part.event, [part.recordedAt, confirmedAt]));
   const unassigned: AccountingGapEvidence[] = [];
   const missing = { collected: 0, refunded: 0, voided: 0 };
   for (const event of events.values()) {
@@ -121,16 +136,16 @@ export function accountingOrderCashGaps(order: AssetAccounting, cash: ConfirmedR
     if (line.reductionCode) continue;
     const key = rentCashTargetKey(line), rows = parts.get(key) ?? [];
     const incomplete = missingLines.has(key);
-    if (incomplete) matched.add(key);
     let timing: AccountingGapSource | undefined, allocation: AccountingGapSource | undefined;
     for (const asset of line.assets) {
+      if (incomplete) matched.add(key);
       const positive = asset.cash && cashMetrics.some(metric => asset.cash![metric] !== 0);
       const missingDates = asset.cashEntries?.filter(part => accountingCashRecordedAt(part, events.get(part.eventId), recorded) === null) ?? [];
       // 当前总额为零也可能经历收退或余分变化，缺逐笔依据时不能证明历史各期均为零。
       const untimed = asset.cashEntries === null && (rows.length > 0 || positive);
       if (!incomplete && !missingDates.length && !untimed) continue;
-      const pending = missingDates.length ? [unknown(JSON.stringify([key, asset.assetId]))] : lineEvidence(rows);
-      if (!timing) timing = source("cash_timing_unknown", lineEvidence(rows));
+      const pending = missingDates.length ? [unknown(JSON.stringify([key, asset.assetId]))] : lineEvidence(rows, line.recordedAt);
+      if (!timing) timing = source("cash_timing_unknown", lineEvidence(rows, line.recordedAt));
       const scoped = missingDates.length ? source("cash_timing_unknown", pending) : timing;
       const values = targets.get(asset.assetId) ?? [];
       values.push(scoped);
@@ -144,8 +159,8 @@ export function accountingOrderCashGaps(order: AssetAccounting, cash: ConfirmedR
   }
   // 有待归属行但无可核目标时，不能把未映射的那笔漏出整个经营核对。
   for (const key of missingLines) if (!matched.has(key)) {
-    shared.push(source("cash_unassigned", lineEvidence(parts.get(key) ?? [])));
-    shared.push(source("cash_timing_unknown", lineEvidence(parts.get(key) ?? [])));
+    shared.push(source("cash_unassigned", lineEvidence(parts.get(key) ?? [], "")));
+    shared.push(source("cash_timing_unknown", lineEvidence(parts.get(key) ?? [], "")));
   }
   if (order.issues.includes("cash_timing_unknown") && !hasTiming && !missingLines.size)
     shared.push(source("cash_timing_unknown", [unknown("cash_timing_unknown")]));

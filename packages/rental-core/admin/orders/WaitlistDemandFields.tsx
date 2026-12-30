@@ -1,7 +1,7 @@
 /** 受托代办只在原地点内办理。行号与父子关系贯穿修订，沿用原服务、用量与计价条件。 */
 import { InputNumber } from "antd";
 import { useLocale } from "@rental-os/platform-admin/locale";
-import { Alert, Button, DatePicker, Form, Input, ListSection, Select } from "@rental-os/platform-admin/ui";
+import { Alert, Button, DatePicker, Form, Input, ListSection, RecordFacts, Select } from "@rental-os/platform-admin/ui";
 import { RENTAL_CURRENCY_CODES, RENTAL_FULFILLMENT_MODES, RENTAL_PRICING_UNIT_LABELS, type RentalFulfillmentMode,
   type RentalPricingUnit, type WaitlistFields, type WaitlistLine,
   type WaitlistDemand, type RentalFulfillmentLocation, type RentalPricingGroup, type RentalValueAddedService } from "@rental-os/rental-core";
@@ -99,12 +99,19 @@ export function WaitlistDemandFields({ items, places, addresses, initial, zone, 
     <Form.List name="lines">{(fields, { add, remove }) => <>
       {fields.map(({ name, key }) => {
         const line = lines[name];
-        const parent = line?.parentLineId && lines.find(row => row.lineId === line.parentLineId);
+        const parents = line?.parentLineId ? lines.filter(row => row.lineId === line.parentLineId) : [];
+        const parent = parents.length === 1 ? parents[0] : undefined;
         const hasChildren = !!line && lines.some(row => row.parentLineId === line.lineId);
         const fixedGroup = groups.find(group => group.id === line?.pricingGroupId);
         const pricing = groups.filter(group => group.memberItemGroupIds.includes(line?.itemGroupId) || group === fixedGroup);
         const products = fixedGroup ? items.filter(item => fixedGroup.memberItemGroupIds.includes(item.value)) : items;
-        return <ListSection key={key} title={parent ? t("必带附件") + " · " + labels(parent.itemGroupId) : t("必需品") + " " + (name + 1)}>
+        return <ListSection key={key} title={t(line?.parentLineId ? "必带附件" : "必需品") + " · " + t("第 {count} 行", { count: name + 1 })}>
+          {line?.lineId && <RecordFacts items={[
+            { key: "line", label: t("需求行"), value: line.lineId, wide: true },
+            ...(line.parentLineId ? [{ key: "parent", label: t("附件所属行"), value: parent
+              ? t("第 {count} 行", { count: lines.indexOf(parent) + 1 }) + " · " + labels(parent.itemGroupId) + " · " + line.parentLineId
+              : t("行归属待核实") + " · " + line.parentLineId, wide: true }] : [])
+          ]} />}
           <Form.Item name={[name, "itemGroupId"]} label={t("商品")} rules={required}>
             <Select showSearch={{ optionFilterProp: "label" }} options={products} placeholder={t("请选择准确型号")}
               disabled={line?.pricingGroupId ? !fixedGroup : !!line?.itemGroupId && (!!line.pricingUnit || line.usageQuantity != null)} />

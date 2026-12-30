@@ -149,7 +149,7 @@ function Editor({ scope, edit, client, items, places, check, operation, close, c
       && (!service.applicableFulfillmentModes.length || service.applicableFulfillmentModes.includes(mode))) : [];
   const at = (value: string) => isValidTimeZone(zone) && Number.isFinite(Date.parse(value))
     ? new Date(value).toLocaleString(locale, { timeZone: zone }) : t("待核实");
-  const product = (id?: string) => items.find(item => item.value === id)?.label ?? id;
+  const product = (id?: string) => items.find(item => item.value === id)?.label ?? (id ? t("商品资料待核") + " · " + id : undefined);
   const location = (id: string) => places.find(place => place.id === id)?.name ?? id;
   const addresses = useQuery({ ...rentalRecordRead, queryKey: ["rental-core", "waitlist", scope, "addresses", customerId],
     enabled: editing && delivery && !!customerId && canBook, queryFn: async () => {
@@ -280,7 +280,7 @@ function Editor({ scope, edit, client, items, places, check, operation, close, c
       {editing && delivery && addresses.isError && <Alert type="warning" title={t("请核对本人收货地址")} />}
       {editing && <ActionButton label={t(action === "revise" ? "按草稿查货" : "整单查货")} variant="secondary" pending={searching} disabled={disabled || editor.busy} onAction={search} />}
       {result && <Alert type="info" title={t(waitlistMatchLabels[result.status])} description={<>
-        {!result.complete && <p>{t("尚未查全")}</p>}
+        {!result.complete && <p>{t("本次核对及展示范围受限，请核对原原因。")}</p>}
         <p>{at(result.observedAt)} · {zone} · {t("查货不锁货，须客户本人重新报价并确认下单。")}</p>
         {generalMatchReasons(result).map(reason => <p key={reason}>{t(waitlistReason(reason))}</p>)}
         {!!comparedDemand?.lines.length && <>

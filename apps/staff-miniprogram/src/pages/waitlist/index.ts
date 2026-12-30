@@ -33,9 +33,9 @@ function latestMatch(row: WaitlistIntent) {
   const match = row.lastMatchState === "unknown" ? undefined : row.lastMatch;
   if (!match) return "最近整单匹配 · 状态待核";
   return ["最近整单匹配", matches[match.status], formatBusinessDateTime(match.observedAt, row.fields.demand.timeZone),
-    "原观察修订 " + match.revision, match.complete ? "本次匹配已查全" : "本次匹配未查全", ...match.reasons].join(" · ");
+    "原观察修订 " + match.revision, match.complete ? "本次匹配已查全" : "本次核对及展示范围受限", ...match.reasons].join(" · ");
 }
-const stages = { accepted: "渠道已受理", delivered: "已送达", skipped: "已跳过", pending: "待处理", queued: "已排队", failed: "发送失败", unknown: "结果待核" };
+const stages = { accepted: "渠道已受理", delivered: "提醒已送达", skipped: "该次提醒已跳过", pending: "提醒待处理", queued: "提醒已入队", failed: "提醒发送失败", unknown: "提醒结果待核" };
 const actions: Record<string, string> = { register: "登记", revise: "修订", pause: "暂停", resume: "恢复", cancel: "取消", expire: "到期", convert: "转单", order: "转单" };
 const origins = { personal: "本人", delegated: "员工代办", system: "系统" };
 function locationScope() {
@@ -47,8 +47,8 @@ const noticeReasons: Record<WaitlistNoticeReason, string> = {
   supply_lost: "整单已无法满足", supply_changed: "可选方案或报价依据已变化",
   invalid_source: "原提醒来源不一致", notice_unavailable: "原提醒依据暂不可用",
   authority_changed: "发送授权已变化", permission_unavailable: "暂时无法核实发送权限",
-  intent_changed: "候补条件已变化", opportunity_expired: "机会已过期", not_consented: "未同意短信提醒",
-  channel_unavailable: "短信渠道或模板未就绪", frequency_limited: "尚未达到提醒间隔", contact_changed: "联系方式已变化",
+  intent_changed: "候补条件已变化", opportunity_expired: "机会已过期", not_consented: "该次提醒依据为未同意短信",
+  channel_unavailable: "短信渠道或模板未就绪", frequency_limited: "该次提醒依据为限频", contact_changed: "联系方式已变化",
   contact_unavailable: "联系方式不可用", channel_failed: "发送失败", delivery_unknown: "送达结果待核"
 };
 type Specification = { key: string; value: string };
@@ -161,11 +161,11 @@ Page({
       // 原生选择器以空项起步，首个实际选项从索引 1 开始。
       this.setData({ employee: currentSession()!.user.id,
         places, modes, canEditDemand, bookingPending: !this.data.readOnly && !!this.booking,
-        materialChoices: ["选择商品", ...products.map(row => row.name)],
+        materialChoices: ["选择商品", ...products.map(row => row.name + " · " + (row.code?.trim() || row.id))],
         placeChoices: ["选择委托地点", ...places.map(row => row.name)], modeChoices: ["选择履约方式", ...modes.map(row => row.name)],
         directoryIssue: this.data.readOnly || canEditDemand ? "" : "暂时无法核对可办的型号、地点或履约方式。可查看原候补，登记或修改条件前请重新读取。",
         customerAddress: context?.deliveryDestination === "customer_address",
-        materials: products.map(({ id, name, attributes }) => ({ id, name,
+        materials: products.map(({ id, name, code, attributes }) => ({ id, name: name + " · " + (code?.trim() || id),
           specs: Object.entries(attributes ?? {}).filter(([key, value]) => ["string", "boolean", "number"].includes(typeof value)
             && !!key.trim() && key.length <= 64 && !!String(value).trim() && String(value).length <= 128
             && !["__proto__", "prototype", "constructor"].includes(key)).map(([key, value]) => ({ key, value: String(value) })) })) });
@@ -191,7 +191,7 @@ Page({
     } catch (error) { if (this.visible && version === this.generation) this.fail(error); }
     finally { if (this.visible && version === this.generation) this.setData({ busy: false }); }
   },
-  product(id?: string) { return this.data.materials.find(item => item.id === id)?.name ?? id ?? "待核"; },
+  product(id?: string) { return this.data.materials.find(item => item.id === id)?.name ?? (id ? "商品资料待核 · " + id : "待核"); },
   stockNotes({ reasons, shortages }: NonNullable<WaitlistDetail["lastObservation"]>, lines?: WaitlistLine[]) {
     const general = reasons.filter(reason => !shortages.some(pool => pool.recoveryReasons?.includes(reason)));
     return [...general, ...shortages.map(pool => {
@@ -294,17 +294,18 @@ Page({
           "原入队时间 " + (event.queuedAt && Number.isFinite(Date.parse(event.queuedAt)) ? at(event.queuedAt) : "待核实")].join(" · ")),
         notices: row.opportunities.map(notice => ({ id: notice.opportunityId, text: [stages[notice.status], "机会编号 " + notice.opportunityId,
           "修订 " + notice.revision, "观察于 " + at(notice.observedAt), "截止 " + at(notice.expiresAt),
+          notice.revision !== row.revision && "该提醒对应其他修订，请核对当前候补条件。",
           Date.parse(notice.expiresAt) <= serverNow() && "该机会已过期",
-          notice.reason && (noticeReasons[notice.reason] ?? "提醒原因待核实"), notice.acceptedAt && "受理 " + at(notice.acceptedAt),
+          notice.reason && "该次提醒原因 · " + (noticeReasons[notice.reason] ?? "提醒原因待核实"), notice.acceptedAt && "受理 " + at(notice.acceptedAt),
           notice.deliveredAt && "送达 " + at(notice.deliveredAt), notice.openedAt && "已打开 " + at(notice.openedAt)].filter(Boolean).join(" · ") })) });
       if (order) void this.readFulfillment(row, order, version);
     } catch (error) { if (this.current(version)) this.fail(error); }
     finally { if (this.current(version)) this.setData({ busy: false }); }
   },
   async readFulfillment(row: WaitlistDetail, id: string, version: number) {
+    // 翻页后回到同一修订也已是新快照，旧履约请求不能覆盖重新读取的结果。
     const current = () => this.current(version) && can("rental-os:order:view") && this.data.order === id
-      && this.data.detail?.orderState !== "unknown"
-      && this.data.detail?.intentId === row.intentId && this.data.detail.revision === row.revision && this.data.detail.page === row.page;
+      && this.data.detail === row && row.orderState !== "unknown";
     if (!current()) return;
     try {
       const [order, source] = await Promise.all([getOrder(id), waitlist.orderSource(id)]);
@@ -351,8 +352,8 @@ Page({
   },
   describe(line: WaitlistLine, lines: WaitlistLine[]) {
     const index = lines.findIndex(row => row.lineId === line.lineId), parent = lines.findIndex(row => row.lineId === line.parentLineId);
-    return [index < 0 ? "原行编号 " + line.lineId : "第 " + (index + 1) + " 行", this.product(line.itemGroupId) + " × " + line.quantity,
-      line.parentLineId && (parent < 0 ? "配套主行待核 · " + line.parentLineId : "配套于第 " + (parent + 1) + " 行 · " + this.product(lines[parent].itemGroupId)),
+    return [index < 0 ? "需求行 " + line.lineId : "第 " + (index + 1) + " 行 · " + line.lineId, this.product(line.itemGroupId) + " × " + line.quantity,
+      line.parentLineId && (parent < 0 ? "配套主行待核 · " + line.parentLineId : "配套于第 " + (parent + 1) + " 行 · " + this.product(lines[parent].itemGroupId) + " · " + line.parentLineId),
       line.pricingGroupId && "租赁选项 " + line.pricingGroupId, line.usageQuantity && "使用量 " + line.usageQuantity, line.pricingUnit,
       ...Object.entries(line.requirements ?? {}).map(([key, value]) => key + " " + value), ...(line.alternativeItemGroupIds ?? []).map(id => "可替代 " + this.product(id))].filter(Boolean).join(" · ");
   },
@@ -497,7 +498,7 @@ Page({
           observed ? stockLabels[observed.status] ?? stockLabels.unknown : stockLabels.unknown].join(" · ");
       });
       this.setData({ match: [matches[result.status], "观察于 " + at(result.observedAt) + " · " + zone,
-        ...(!result.complete ? ["部分方案尚未查全"] : []),
+        ...(!result.complete ? ["本次核对及展示范围受限，请核对原原因。"] : []),
         ...inventory,
         ...(!result.originalInventory?.length ? ["本次查货未提供原清单逐行库存，已满足行仍待核实"] : []),
         ...this.stockNotes(result, demand.lines),

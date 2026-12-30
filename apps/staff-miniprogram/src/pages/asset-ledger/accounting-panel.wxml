@@ -25,11 +25,13 @@
     <view wx:for="{{period.gaps}}" wx:key="id" class="note">待核原因 · {{item.label}}</view>
     <block wx:if="{{period.gapChanges}}"><view class="subtitle section-title">关期差异核对</view><text selectable="true">{{period.gapChanges}}</text></block>
     <view class="subtitle section-title">回本核对</view><text>{{period.payback}}</text>
+    <button wx:if="{{period.firstCoverageMonth && period.firstCoverageMonth !== month}}" class="btn" disabled="{{busy}}" bindtap="onCoverageMonth">另读首次回本月份</button>
     <view class="subtitle section-title">原归属与资金分录</view>
     <view wx:if="{{!period.entries.length}}" class="note">所选口径暂无可读取分录。</view>
     <view wx:for="{{period.entries}}" wx:key="key" class="entry">
       <view class="strong">{{item.title}}</view><text selectable="true">{{item.text}}</text>
       <button wx:if="{{item.canOrder}}" class="btn" data-index="{{item.index}}" bindtap="onOrder">核对原订单</button>
+      <button wx:if="{{item.canExit}}" class="btn" disabled="{{busy}}" data-index="{{item.index}}" bindtap="onEntryExit">核对原处置款</button>
     </view>
     <view wx:if="{{period.entryPages}}" class="actions"><button class="btn" disabled="{{period.entryPage <= 1}}" data-section="entries" data-page="{{period.entryPage - 1}}" bindtap="onPeriodPage">上一页</button><view>{{period.entryPage}} / {{period.entryPages}}</view><button class="btn" disabled="{{period.entryPage >= period.entryPages}}" data-section="entries" data-page="{{period.entryPage + 1}}" bindtap="onPeriodPage">下一页</button></view>
     <view class="subtitle section-title">成本及当前待核验余额</view>

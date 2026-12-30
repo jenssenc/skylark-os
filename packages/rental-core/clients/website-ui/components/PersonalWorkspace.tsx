@@ -6,6 +6,7 @@ import { useAuth } from "../AuthContext";
 import { useSite } from "../SiteContext";
 import { captureCustomerHostSession, sessionApi } from "../data/authClient";
 import { validId, waitlistLoginParams } from "../waitlist/entry";
+import { cycleLoginPath } from "../cycles/entry";
 import { PageState } from "./PageState";
 
 export function orderPath(id: string, workspaceCode?: string) {
@@ -124,6 +125,7 @@ export function PersonalWorkspace({ children, services }: { children: ReactNode;
   if (code && code === currentWorkspace?.workspaceCode) return children;
   const target = code && serviceName(code);
   const login = params.get("section") === "waitlist" && pathname === "/account" ? waitlistRenewPath(params)
+    : params.get("section") === "cycles" && pathname === "/account" ? cycleLoginPath(params, true)
     : "/login?" + new URLSearchParams({ redirect: pathname, reauth: "1", service: code ?? "" });
   return <PageState title={target ? (en ? "Switch service to continue" : "切换服务后继续")
     : (en ? "Check your access to this service" : "核对所属服务")}
@@ -135,6 +137,7 @@ export function PersonalWorkspace({ children, services }: { children: ReactNode;
       {en ? "Sign in again and return" : "重新登录并返回"}</Link>}
     {params.has("item") ? <Link className="button button-outline" to={href("/products")}>{en ? "Back to products" : "返回商品目录"}</Link>
       : params.get("section") === "waitlist" ? <Link className="button button-outline" to={href("/account?section=waitlist")}>{en ? "My waitlist" : "我的候补"}</Link>
+      : params.get("section") === "cycles" ? <Link className="button button-outline" to={href("/account?section=cycles")}>{en ? "Recurring agreements" : "周期协议"}</Link>
       : <Link className="button button-outline" to={href("/orders")}>{en ? "My orders" : "我的订单"}</Link>}
   </PageState>;
 }

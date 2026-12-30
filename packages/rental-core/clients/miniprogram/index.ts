@@ -2,6 +2,8 @@
 export { createRentalMiniProgramAddressesApi } from "./addresses";
 export { createRentalMiniProgramWaitlistApi } from "../waitlist";
 export type * from "../../src/waitlist";
+export { createRentalMiniProgramCycleApi } from "../recurring-rental";
+export type * from "../../src/recurring-rental";
 export { createRentalMiniProgramCatalogApi } from "./catalog";
 export { createRentalMiniProgramEnterpriseApi } from "./enterprise";
 export { createRentalMiniProgramMerchantApi, type PublicServicesResponse } from "./merchant";

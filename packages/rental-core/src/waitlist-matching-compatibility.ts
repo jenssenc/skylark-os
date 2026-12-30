@@ -269,13 +269,15 @@ function coversPairs(children: Part[], family: Part[], fits: (child: Part, paren
   return true;
 }
 
-function verifiedPairs(parts: Part[], config: RentalCapabilityConfig) {
+function verifiedPairs(parts: Part[], config: RentalCapabilityConfig, progress?: {
+  expected: readonly Part[]; remaining: ReadonlyMap<string, number>;
+}) {
   const families = new Map<string, Part[]>();
   const attachments = new Map<string, Part[]>();
   const fits = (child: Part, parent: Part) => cameraAccessoryFits(config, child, parent, parts);
   for (const part of parts) {
     // 独立替代行不能拿本行的另一件作兼容依据。
-    if (part.needsCompanion && !parts.some(other => other.lineId !== part.lineId
+    if (!progress && part.needsCompanion && !parts.some(other => other.lineId !== part.lineId
       && cameraCompanionFits(config, part, other, parts))) return false;
     const family = families.get(part.lineId);
     if (family) family.push(part);
@@ -289,7 +291,12 @@ function verifiedPairs(parts: Part[], config: RentalCapabilityConfig) {
     }
   }
   for (const children of attachments.values()) {
-    const parents = families.get(children[0].parentLineId!);
+    const parentLineId = children[0].parentLineId!;
+    const parents = families.get(parentLineId);
+    // 主件及其全部附件行的份额齐全后，数量配对才成为可提前裁定的固定前缀。
+    // 套装目标成员的选择依赖整单配对，沿完整器材上下文终核。
+    if (progress && (progress.remaining.get(parentLineId) || parents?.some(parent => parent.bundleId)
+      || progress.expected.some(part => part.parentLineId === parentLineId && progress.remaining.get(part.lineId)))) continue;
     if (!parents || !coversPairs(children, parents, fits)) return false;
   }
   return true;
@@ -339,6 +346,10 @@ function cameraReview(parts: Part[], config: RentalCapabilityConfig, deadline: n
       if (spare < 0) return "incompatible";
       choices.push({ part, spare, pool });
     }
+    const progress = { expected: parts, remaining: outstanding };
+    const paired = verifiedPairs(selected, config, progress);
+    if (Date.now() >= deadline) return "incomplete";
+    if (!paired) return "incompatible";
     // 先给指定改装规格的行选实物，宽松行不能把唯一合适的一件提前耗掉。
     choices.sort((a, b) => a.spare - b.spare);
     const slots = choices.flatMap(({ part, pool }) => Array.from({ length: part.quantity }, (_, index) =>
@@ -367,7 +378,12 @@ function cameraReview(parts: Part[], config: RentalCapabilityConfig, deadline: n
         outstanding.set(part.lineId, left - 1);
         pool[index].pop();
         selected.push(candidate);
-        const result = search(position + 1, last ? 0 : index);
+        // 封闭父附件组已不足时，直接回溯到这些份额，保留名额给其他实物配对。
+        // 完整向量仍在叶节点计数，并沿原整单规则终核。
+        let result: EquipmentResult = "incompatible";
+        if (left !== 1 || position + 1 === slots.length || verifiedPairs(selected, config, progress))
+          result = search(position + 1, last ? 0 : index);
+        if (Date.now() >= deadline) return "incomplete";
         if (result !== "incompatible") return result;
         selected.pop();
         pool[index].push(unit);

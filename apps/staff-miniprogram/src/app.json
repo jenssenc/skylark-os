@@ -26,6 +26,7 @@
     "pages/customers/index",
     "pages/customer/index",
     "pages/waitlist/index",
+    "pages/cycles/index",
     "pages/customer-edit/index",
     "pages/password/index",
     "pages/history/index",

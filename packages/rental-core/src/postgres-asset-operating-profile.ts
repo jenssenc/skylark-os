@@ -7,6 +7,7 @@ import type { RequestIdentity } from "@rental-os/platform-server/request-identit
 import type { RentalCoreFactContacts, RentalCoreFactStorage, RentalCoreFactTransaction } from "./core-fact-storage";
 import { lockRentalBusinessTenant } from "./postgres-business-fence";
 import { postgresUtc } from "./postgres-utc";
+import { retainPartnerProfile } from "./postgres-partner-custody";
 import { RENTAL_INDUSTRY_FEATURES, requireRentalIndustryEntitlement } from "./industry-entitlements";
 import { readAssetRegistrationSource, readAssetRegistrationSources } from "./postgres-asset-receiving-sources";
 import { ACQUISITION_COST_VIEW } from "./acquisition-cost-basis";
@@ -351,6 +352,7 @@ export class RentalAssetOperatingProfileRepository<Tx extends RentalCoreFactTran
     const { operationId, expectedRevision, reason, confirmed: _confirmed, ...fields } = input;
     const after: RentalAssetOperatingProfile = { ...fields, tenantId, workspaceId, assetId, revision: expectedRevision + 1,
       recordedAt, recordedBy: scope.actor };
+    if (before) await retainPartnerProfile(tx, before, after);
     const recordedTime = postgresUtc(new Date(recordedAt));
     await scope.current();
     if (before) {

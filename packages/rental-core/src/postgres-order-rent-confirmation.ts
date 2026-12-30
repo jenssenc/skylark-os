@@ -146,20 +146,26 @@ export class RentalOrderRentConfirmationRepository<Tx extends RentalCoreFactTran
       const quote = await readOriginalOrderRentBasis(this.store, this.contacts, tenantId, orderId, this.orderWhere, this.assetWhere, tx);
       if (quote.assetAttributions.some(row => row.status === "pending" && row.reason === "asset_scope_unavailable"))
         throw scope.forbidden();
+      const currentOrder = async () => {
+        const order = await readOrder(tenantId, orderId, tx);
+        if (!order || order.tenantId !== tenantId || order.id !== orderId || order.updatedAt !== quote.orderUpdatedAt
+          || order.quoteId !== quote.quoteId || !hasOriginalRentalCurrency(order.currency, quote.currency))
+          throw new ConflictException("订单与原始费用版本不一致，无法汇总");
+        return order;
+      };
       let sources: Awaited<ReturnType<typeof this.cashBases>>;
       try {
         sources = await this.cashBases(tx, tenantId, workspaceId, orderId);
       } catch (error) {
         if (!(error instanceof RentConfirmationSourceInvalid)) throw error;
+        // 缺证结果也须经过原完整对象读取，确认当前订单仍受权且与原行同版。
+        await currentOrder();
         scope.assertCurrent();
         throw new RentConfirmationSourceInvalid(error.quoteLine, quote);
       }
       const { originals, bases, complete } = sources;
       if (!complete) throw scope.forbidden();
-      const order = await readOrder(tenantId, orderId, tx);
-      if (!order || order.tenantId !== tenantId || order.id !== orderId || order.updatedAt !== quote.orderUpdatedAt
-        || order.quoteId !== quote.quoteId || !hasOriginalRentalCurrency(order.currency, quote.currency))
-        throw new ConflictException("订单与原始费用版本不一致，无法汇总");
+      const order = await currentOrder();
       const cash = await this.cashSnapshot(tx, tenantId, workspaceId, orderId, originals, bases, readFunding, async () => order);
       const duration = await tx.$queryRaw<{ line: number }[]>(sql`
         SELECT l.n::int AS line FROM rental_quotes q

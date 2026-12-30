@@ -80,6 +80,7 @@
       <text class="note" selectable="true">{{orderRecovery}}</text>
       <button wx:if="{{recoveryOrder}}" class="btn mt-8" bindtap="onRecoveryOrder" disabled="{{busy}}">查看原订单</button>
       <button class="btn mt-8" bindtap="onReadOriginalOrder" disabled="{{busy}}">重新核对原结果</button>
+      <button wx:if="{{!pending}}" class="btn mt-8" bindtap="onRetryRead" disabled="{{busy || loading}}">重新读取原选择</button>
     </view>
     <view wx:elif="{{quote}}" class="card">
       <view class="strong">本次正式报价</view>
@@ -153,7 +154,8 @@
     <block wx:elif="{{mode === 'edit' && draft}}">
       <view class="card"><view class="strong">整单必需品</view>
         <view class="line" wx:for="{{lines}}" wx:key="id" wx:for-item="line" wx:for-index="idx">
-          <view>{{line.name}}</view><view wx:if="{{line.parent}}" class="note">配套于 {{line.parent}}</view>
+          <view>第 {{idx + 1}} 行 · {{line.name}}</view><text class="note" selectable="true">需求行 · {{line.id}}</text>
+          <view wx:if="{{line.parent}}" class="note">配套于 {{line.parent}}</view>
           <picker class="field" range="{{units}}" value="{{line.unitIndex}}" data-index="{{idx}}" bindchange="onUnit" disabled="{{busy}}">计价单位 · {{line.unit}}</picker>
           <label wx:if="{{line.usesAmount}}" class="field">{{usageLabel}}<input type="digit" value="{{line.usage}}" data-index="{{idx}}" data-field="usage" bindinput="onInput" disabled="{{busy}}" /></label>
           <picker wx:if="{{line.pricing.length > 1 || line.option}}" class="field" range="{{line.pricing}}" range-key="name"

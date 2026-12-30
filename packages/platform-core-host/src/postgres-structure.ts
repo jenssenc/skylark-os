@@ -353,7 +353,7 @@ export function postgresCheckShape(clause: string): string | undefined {
   const castType = /\s*((?:character\s+varying|double\s+precision|timestamp(?:\(\d+\))?\s+(?:with|without)\s+time\s+zone|[a-z_][a-z0-9_]*|"(?:""|[^"])+")(?:\(\d+(?:,\s*\d+)?\))?(?:\[\])?)/iy;
   type Tok = { kind: "id" | "str" | "num" | "op" | "kw" | "sym" | "cast" | "as"; val: string };
   const rawTokens: Tok[] = [];
-  const pat = /\s+|"((?:""|[^"])+)"|'((?:''|[^'])*)'|[0-9]+(?:\.[0-9]+)?|::|>=|<=|<>|!=|!~\*|!~|~\*|->>|->|#>>|#>|\|\||[()\[\],=<>+\-*/%~]|[A-Za-z_][A-Za-z0-9_]*/gy;
+  const pat = /\s+|"((?:""|[^"])+)"|'((?:''|[^'])*)'|[0-9]+(?:\.[0-9]+)?|::|>=|<=|<>|!=|!~\*|!~|~\*|@>|->>|->|#>>|#>|\|\||[()\[\],=<>+\-*/%~]|[A-Za-z_][A-Za-z0-9_]*/gy;
   let pos = 0;
   const KWS = new Set(["AND", "OR", "NOT", "IS", "NULL", "IN", "BETWEEN", "TRUE", "FALSE", "CAST", "DISTINCT", "FROM", "ANY", "ALL", "ARRAY",
     "CASE", "WHEN", "THEN", "ELSE", "END"]);
@@ -376,7 +376,7 @@ export function postgresCheckShape(clause: string): string | undefined {
       if (tok === "::" && type === "text[]") continue;
       rawTokens.push({ kind: tok === "::" ? "cast" : "as", val: type });
     } else if (/^[0-9]/.test(tok)) rawTokens.push({ kind: "num", val: tok });
-    else if (/^(?:>=|<=|<>|!=|!~\*|!~|~\*|->>|->|#>>|#>|\|\||[=<>+\-*/%~])$/.test(tok)) {
+    else if (/^(?:>=|<=|<>|!=|!~\*|!~|~\*|@>|->>|->|#>>|#>|\|\||[=<>+\-*/%~])$/.test(tok)) {
       rawTokens.push({ kind: "op", val: tok === "!=" ? "<>" : tok });
     } else if ("(),[]".includes(tok)) rawTokens.push({ kind: "sym", val: tok });
     else {
@@ -472,8 +472,18 @@ export function postgresCheckShape(clause: string): string | undefined {
     return left;
   };
   const parseConcat = (): Node => {
+    // PG 的 JSONB 包含与拼接同级、左结合。包含要逐层保留左右值，不能将其展平或调换。
     const items: Node[] = [parseAdd()];
-    while (peek()?.kind === "op" && peek().val === "||") { take(); items.push(parseAdd()); }
+    while (peek()?.kind === "op" && (peek().val === "||" || peek().val === "@>")) {
+      const op = take().val;
+      const right = parseAdd();
+      if (op === "||") items.push(right);
+      else {
+        const left = flatten("||", items);
+        items.length = 0;
+        items.push([op, left, right]);
+      }
+    }
     return flatten("||", items);
   };
   const parseAdd = (): Node => {

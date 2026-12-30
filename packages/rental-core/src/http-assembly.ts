@@ -22,6 +22,8 @@ export const RENTAL_HTTP_SERVICE_TOKENS = {
   rental: {
     core: rental.RENTAL_HTTP_CORE, business: rental.RENTAL_HTTP_BUSINESS,
     waitlist: rental.RENTAL_HTTP_WAITLIST,
+    cycles: rental.RENTAL_HTTP_CYCLES,
+    preventive: rental.RENTAL_HTTP_PREVENTIVE,
     allocation: rental.RENTAL_HTTP_ALLOCATION, orderConfirmation: rental.RENTAL_HTTP_ORDER_CONFIRMATION,
     idempotent: rental.RENTAL_HTTP_IDEMPOTENT, reports: rental.RENTAL_HTTP_REPORTS,
     database: rental.RENTAL_HTTP_DATABASE, serviceCapacities: rental.RENTAL_HTTP_SERVICE_CAPACITIES,

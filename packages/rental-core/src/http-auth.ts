@@ -9,6 +9,9 @@ import { RENT_CASH_RECONCILE } from "./rent-cash-reconciliation";
 import { RECEIPT_COST_ACTIONS, receiptCostWriteCode, type ReceiptCostAction } from "./receipt-costs";
 import { ACQUISITION_COST_VIEW } from "./acquisition-cost-basis";
 import { waitlistPermission } from "./http-waitlist-policy";
+import { cyclePermission } from "./http-recurring-rental-policy";
+import { PARTNER_VIEW, PARTNER_SETTLE, PARTNER_PAY, PARTNER_WRITE_CODES } from "./partner-assets";
+import { preventivePermission } from "./http-preventive-policy";
 import { ACQUISITION_ACTIONS, ACQUISITION_READ_CODES, acquisitionWritePermission, type AcquisitionAction } from "./asset-acquisitions";
 import type { Prisma, PrismaClient } from "@prisma/client";
 import {
@@ -124,6 +127,7 @@ function isNewBusinessRoute(method: string, path: string): boolean {
   if (method.toUpperCase() !== "POST") return false;
   if (path === "/rental/v1/orders" || path === "/rental/v1/quotes") return true;
   if (path === "/client/v1/orders" || path === "/client/v1/quotes") return true;
+  if (path === "/client/v1/cycles/confirm" || path === "/rental/v1/cycles/draft" || path === "/rental/v1/cycles/preview") return true;
   if (/^\/(client|rental)\/v1\/waitlist\/(register|revise|search|delegate|quote|order|preview|notify)$/u.test(path)) return true;
   if (path === "/client/v1/enterprise/approvals/submit" || path === "/client/v1/enterprise/extension-approvals/submit") return true;
   if (/^\/(?:rental|client)\/v1\/orders\/[^/]+\/extensions$/u.test(path)) return true;
@@ -359,6 +363,14 @@ const originalOrderExecutionRoutes = new Set(([
 ] as const).map(action => `POST /${AI_SCENE_ORDER_READ_HTTP_DRAFT.basePath}/${AI_SCENE_ORDER_READ_HTTP_DRAFT[action]}`));
 
 function requiredPermissions(method: string, path: string) {
+  if (/^\/rental\/v1\/partner-agreements(?:\/[^/]+(?:\/operations\/[^/]+)?)?$/u.test(path))
+    return method === "GET" ? [PARTNER_VIEW] : [UNMATCHED_ROUTE_PERMISSION];
+  if (/^\/rental\/v1\/partner-agreements\/[^/]+\/preview$/u.test(path))
+    return method === "GET" ? [PARTNER_SETTLE, PARTNER_PAY] : [UNMATCHED_ROUTE_PERMISSION];
+  if (/^\/rental\/v1\/partner-agreements\/[^/]+\/commands$/u.test(path))
+    return method === "POST" ? [...new Set(Object.values(PARTNER_WRITE_CODES))] : [UNMATCHED_ROUTE_PERMISSION];
+  if (path.startsWith("/rental/v1/cycles/")) return [cyclePermission(method,path) ?? UNMATCHED_ROUTE_PERMISSION];
+  if (path.startsWith("/rental/v1/preventive/")) return [preventivePermission(method, path) ?? UNMATCHED_ROUTE_PERMISSION];
   if (path.startsWith("/rental/v1/waitlist/")) return [waitlistPermission(method, path) ?? UNMATCHED_ROUTE_PERMISSION];
   if (taskCenterHistoryReadPaths.has(path))
     return method.toUpperCase() === AI_TASK_CENTER_HTTP_DRAFT.method ? [] : [UNMATCHED_ROUTE_PERMISSION];

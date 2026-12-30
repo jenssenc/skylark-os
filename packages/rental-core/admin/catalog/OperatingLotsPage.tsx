@@ -12,7 +12,7 @@ import { useOrderEditor } from "../orders/useOrderEditor";
 import { businessDateKey, isValidTimeZone } from "@rental-os/rental-core/business-day";
 import { businessDateBinding, businessInstantValid } from "../business-date";
 import { createLotRecovery } from "./operating-lot-operation";
-import { assetExitLocation, assetPeriodLocation, RENTAL_CATALOG_PAGES } from "./pages";
+import { assetExitLocation, assetPeriodLocation, assetPeriodTab, RENTAL_CATALOG_PAGES } from "./pages";
 import { UtilizationSection } from "./UtilizationPanel";
 import type { RentalCatalogPageContext } from "./page-context";
 type Values = Partial<RegisterLot & RestructureLot>;
@@ -21,9 +21,10 @@ export function OperatingLotsPage(context:RentalCatalogPageContext) {
   const {lotId=""}=useParams<{lotId:string}>();const [search]=useSearchParams(),acquisitionId=search.get("acquisitionId")??"";
   const months = search.getAll("month");
   const month = months.length === 1 ? periodMonth.safeParse(months[0]).data : undefined;
-  return <LotsBody key={JSON.stringify([context.scopeKey,lotId,acquisitionId])} {...context} lotId={lotId} acquisitionId={acquisitionId} month={month}/>;
+  const accountingTab = assetPeriodTab(search, "accountingTab");
+  return <LotsBody key={JSON.stringify([context.scopeKey,lotId,acquisitionId])} {...context} lotId={lotId} acquisitionId={acquisitionId} month={month} accountingTab={accountingTab}/>;
 }
-function LotsBody(context:RentalCatalogPageContext&{lotId:string;acquisitionId:string;month?:string}) {
+function LotsBody(context:RentalCatalogPageContext&{lotId:string;acquisitionId:string;month?:string;accountingTab?:string}) {
   const {api,scopeKey,currentScopeKey,lotId,acquisitionId}=context,host=useCorePageHost(),{t,locale}=useLocale(),{message}=App.useApp();
   const { compact, toggle } = useCompactList();
   const active=useRef(false),live=useRef({host,scopeKey,lotId});live.current={host,scopeKey,lotId};
@@ -111,8 +112,8 @@ function LotsBody(context:RentalCatalogPageContext&{lotId:string;acquisitionId:s
       : { coreId: "rental", pageId: RENTAL_CATALOG_PAGES.operatingLots.id };
     const page = live.current.host.pages.get(corePageKey(target.coreId, target.pageId));
     if (!page || !live.current.host.canAccess(target.coreId, page.definition.permissions)) throw new Error(t("经营批次读取受限"));
-    const search = context.month ? "?month=" + context.month : "";
-    live.current.host.navigate(resolveCorePageLocation(live.current.host.pages, target) + search);
+    const search = new URLSearchParams({ ...(context.month && { month: context.month }), ...(context.accountingTab && { accountingTab: context.accountingTab }) });
+    live.current.host.navigate(resolveCorePageLocation(live.current.host.pages, target) + (search.size ? "?" + search : ""));
   };
   const rootReference = (id: string) => {
     const page = live.current.host.pages.get(corePageKey("rental", RENTAL_CATALOG_PAGES.operatingLotDetail.id));
@@ -143,6 +144,7 @@ function LotsBody(context:RentalCatalogPageContext&{lotId:string;acquisitionId:s
     const month = context.month ?? businessDateKey(new Date().toISOString(), data.timeZone).slice(0, 7);
     const search = new URLSearchParams({ month, type: "lot" });
     if (payments) search.set("tab", "payments");
+    else if (context.accountingTab) search.set("tab", context.accountingTab);
     live.current.host.navigate(resolveCorePageLocation(live.current.host.pages, assetPeriodLocation("lot", id)) + "?" + search);
   };
   const refresh = async () => {

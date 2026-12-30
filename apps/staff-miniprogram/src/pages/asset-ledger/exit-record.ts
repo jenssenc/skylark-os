@@ -49,7 +49,7 @@ export function summary(record: AssetExitRecord, owner: ExitOwner, zone: string)
     time: instant(record.updatedAt, zone), payment: funds && canReadExitCash() ? paymentState[funds.status] : "" };
 }
 
-export function presentExit(view: AssetExitView, owner: ExitOwner, focus?: string) {
+export function presentExit(view: AssetExitView, owner: ExitOwner, focus?: string, cashEntry?: string) {
   const { record, timeZone, historical, quantities, purchaseHandover } = view;
   const head = summary(record, owner, timeZone);
   const { source, fields, approval, disposition, funds } = record;
@@ -59,6 +59,7 @@ export function presentExit(view: AssetExitView, owner: ExitOwner, focus?: strin
   const corrections: Array<"refund" | "reverse" | "receive"> = ["refund", "reverse", "receive"];
   const entries = canReadExitCash() && funds ? view.cash : null;
   const cashIndex = new Map(entries?.map(row => [row.id, row]));
+  const locatedCash = entries?.filter(row => row.id === cashEntry);
   const origins = canReadOrigins() ? view.origins ?? [] : [];
   const returns = origins.flatMap(origin => origin.purchase?.entries ?? []);
   const located = returns.find(row => row.id === focus && row.exitId === record.id && row.physicalId === disposition?.sourceId
@@ -97,7 +98,8 @@ export function presentExit(view: AssetExitView, owner: ExitOwner, focus?: strin
     })),
     funds: funds && canReadExitCash() ? facts({ 已核收款: formatMoney(funds.received, funds.currency), 已撤回: formatMoney(funds.reversed, funds.currency),
       实际退款: formatMoney(funds.refunded, funds.currency), 净实收: formatMoney(funds.netReceived, funds.currency), 待收: formatMoney(funds.outstanding, funds.currency) }) : [],
-    cash: entries?.map(row => {
+    cashEntry: cashEntry ?? "", cashLocated: !!cashEntry && locatedCash?.length === 1,
+    cash: entries?.filter(row => !cashEntry || row.id === cashEntry && locatedCash?.length === 1).map(row => {
       const parent = row.originalReceiptId || row.correctsReversalId;
       const effective = row.effectiveAt || (row.action === "reverse" ? row.basisReceipt?.occurredAt : row.occurredAt);
       return { id: row.id, label: row.correctsReversalId ? "更正收款登记" : exitActions[row.action], amount: formatMoney(row.amount, row.currency),

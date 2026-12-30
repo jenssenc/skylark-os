@@ -48,7 +48,8 @@ export function splitAssetCash(basis: RentCashBasis, assigned: ReadonlyMap<strin
       const { event, allocationId, recordedAt } = row;
       cumulative += cents(row.amount);
       if (!Number.isSafeInteger(cumulative) || !(row.amount > 0 && row.amount <= event.amount)
-        || !Number.isFinite(Date.parse(event.at)) || !Number.isFinite(Date.parse(recordedAt))) return null;
+        || !Number.isFinite(Date.parse(event.at)) || !Number.isFinite(Date.parse(recordedAt))
+        || Date.parse(recordedAt) < Date.parse(event.at)) return null;
       // 逐笔单独取整会把多笔的余分反复给同一件。按累计值之差拆分，末笔沿用已核总额。
       const last = index === rows.length - 1;
       const shares = last ? null : apportionAssetRent(cumulative / 100, basis.assets);
@@ -84,12 +85,35 @@ export function splitAssetCash(basis: RentCashBasis, assigned: ReadonlyMap<strin
   return totals;
 }
 
-export function assetCashPortions(basis: RentCashBasis, assigned: ReadonlyMap<string, RentCashAsset>, parts: Part[]) {
+/** 原正向费用的退款须由当时已归属的实收覆盖。同一时刻合并，核销冲销另沿原笔保留。 */
+function refundsCoveredByReceipts(rows: readonly AssetCashPortion[]) {
+  let previousAt: number | undefined, balance = 0;
+  for (const row of rows) {
+    const at = Date.parse(row.occurredAt);
+    if (at !== previousAt && balance < 0) return false;
+    if (row.metric === "received") balance += cents(row.amount);
+    else if (row.metric === "refunded") balance -= cents(row.amount);
+    previousAt = at;
+  }
+  return balance >= 0;
+}
+
+/** 到账与归属确认分别保留。自动归属的登记须等原资产份额确认，人工归属须有其后的原登记。 */
+export function assetCashPortions(basis: RentCashBasis & { recordedAt: string },
+  assigned: ReadonlyMap<string, RentCashAsset>, parts: Part[]) {
+  const confirmedAt = Date.parse(basis.recordedAt);
+  if (!Number.isFinite(confirmedAt)) return null;
   const totals = splitAssetCash(basis, assigned, parts);
   if (!totals) return null;
   for (const [id, target] of assigned) {
     const total = totals.get(id)!;
     if (total.voided !== cents(target.voided ?? 0) || total.received - total.refunded - total.voided !== cents(target.net)) return null;
+    if (basis.amount >= 0 && !refundsCoveredByReceipts(total.rows)) return null;
+    for (const row of total.rows) {
+      const registeredAt = Date.parse(row.recordedAt);
+      if (row.allocationId !== null && registeredAt < confirmedAt) return null;
+      row.recordedAt = new Date(Math.max(registeredAt, confirmedAt)).toISOString();
+    }
   }
   return totals;
 }

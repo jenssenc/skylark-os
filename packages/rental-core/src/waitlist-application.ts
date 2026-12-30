@@ -11,7 +11,7 @@ import { RENTAL_APPLICATION_JOB_DESCRIPTORS, type RentalApplicationWorkerAuthori
 import { resolveUserBusinessLocationScope } from "./business-location-scope";
 import { RENTAL_CORE_ID } from "./core-identity";
 import { RENTAL_INDUSTRY_FEATURES, type RentalIndustryEntitlement } from "./industry-entitlements";
-import { effectiveStatus, WaitStore, waitNoticeObservation, waitRow } from "./postgres-waitlist";
+import { confirmedWaitDispatch, effectiveStatus, WaitStore, waitNoticeObservation, waitRow } from "./postgres-waitlist";
 import { batchReceipt, WaitRead } from "./postgres-waitlist-read";
 import { scanWaitlist, waitSupplyUnchanged } from "./postgres-waitlist-scan";
 import { lockWaitApprover, WaitAuthority, waitCustomer, type WaitActor, type WaitTx } from "./waitlist-authority";
@@ -63,7 +63,7 @@ export function createWaitlistApplication(input: Sources, entitlement: RentalInd
         // 再核停新、部署、租期和绑定；不能在配置读取期间把执行器换成另一作业。
         await authority.assertParentCurrent({ ...scope, ...scan, jobId: scan.id }, tx);
         const [entry] = await tx.$queryRaw<Array<{ intentId: string; customerId: string; revision: number; approvedBy: string; supply: number; observedAt: Date; expiresAt: Date; expired: boolean;
-          result: WaitlistMatch & { priceSequence?: number; carrierDigest?: string | null }; previewSource: string; present: boolean; policy: unknown; providerTemplateCode: string;
+          result: WaitlistMatch & { priceSequence?: number; carrierDigest?: string | null; approvalKey?: unknown }; previewSource: string; present: boolean; policy: unknown; providerTemplateCode: string;
           body: string; variableSchema: Record<string,unknown> }>>(sql`
           SELECT p."intentId",p."customerId",p.revision,p."approvedBy",p.supply,p."expiresAt",o."observedAt",o.result,p."previewSource",t."providerTemplateCode",t.body,t."variableSchema",
             p."expiresAt"<=(clock_timestamp() AT TIME ZONE 'UTC') AS expired,
@@ -80,6 +80,7 @@ export function createWaitlistApplication(input: Sources, entitlement: RentalInd
           FOR SHARE OF t,s`);
         if (!entry?.approvedBy) return "notice_unavailable";
         if (entry.expired) return "opportunity_expired";
+        if (!await confirmedWaitDispatch(tx,scope,entry.approvedBy,log.id,entry.result.approvalKey)) return "invalid_source";
         const variableKeys = waitSmsKeys(entry.body, entry.variableSchema);
         if (!variableKeys) return "notice_unavailable";
         const policy = storedWaitPolicy(entry.present ? entry.policy : undefined);
@@ -139,11 +140,14 @@ export function createWaitlistApplication(input: Sources, entitlement: RentalInd
         const currentObservation = latest[0];
         if (!currentObservation || currentObservation.result.observedAt !== currentObservation.observedAt.toISOString()
           || currentObservation.result.observedAt < entry.result.observedAt
-          || latest[1]?.observedAt.getTime() === currentObservation.observedAt.getTime()
-          || currentObservation.result.status !== "available" || !Array.isArray(currentObservation.result.candidates)
+          || latest[1]?.observedAt.getTime() === currentObservation.observedAt.getTime()) return "notice_unavailable";
+        // 失败或未查全只说明原依据待核，不能记成供给已变化/已中断；原任务仍不派发、不重排或续期。
+        if (currentObservation.result.status !== "available") return currentObservation.result.status==="shortage"
+          && currentObservation.result.complete ? "supply_changed" : "notice_unavailable";
+        if (!Array.isArray(currentObservation.result.candidates)
           || !currentObservation.result.candidates.some(current =>
             current.observedAt === currentObservation.result.observedAt && Date.parse(current.expiresAt)>Date.now()
-            && waitSameCandidate(candidate, current))) return "supply_changed";
+            && waitSameCandidate(candidate, current))) return currentObservation.result.complete ? "supply_changed" : "notice_unavailable";
         if (!contact.phone) return "contact_unavailable";
         // 旧消息的纯定位入口仍可核验；不得借本次派发改写服务、清单、观察或截止。
         const service = variables.entry === waitNoticeEntry(id) ? undefined : contact.serviceCode;

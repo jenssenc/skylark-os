@@ -1,11 +1,13 @@
 /**
  * 固定组合多月履约经营趋势引擎与实时交接变更检测模块（REX-ALC-01 / 04 / 06）。
  * 1. 多月趋势履约（buildCompositionTrendFulfillment）：
- *    - 复用意图同事务批量读取的 DEV-2 rentalHandovers，在请求内建立一次索引，绝不逐月逐单查库；
+ *    - 复用同事务批量读取的 DEV-2 rentalHandovers，在请求内建立一次索引，绝不逐月逐单查库；
  *    - 逐月严格按历史观察截止时点（min(monthEnd, effectiveObservedMs)）裁剪归还、部分归还、换货与月末在租余量；
- *    - 跨月汇总严格按原 orderId 去重订单数、按 pickup.batchId 去重业务领取批号、按 pickup.sourceAllocationId 去重分配领取来源，
- *      跨月共同持有时长按精确半开区间交集累计，绝不重复计次或跨月相加；
- *    - 同时输出逐版本履约贡献与全期去重汇总，防止跨版本订单被双计。
+ *    - 跨月换件后，旧成员在换出前已领取的在租订单继续在后续月份追踪期初延续、本期归还与期末在租，
+ *      确保“上月期末在租 === 下月期初延续”与“期初 + 本月新领 === 本月新还 + 期末在租”严格勾稽，同时绝不纳入换出后新领；
+ *    - 沿真实半开交接区间分别累计全员足量共持时长、任一成员持有并集时长（排除全还再领空档、多成员重叠不重复计订单时长）
+ *      以及成员件时（Σ 持有数量 × 时长，件·毫秒），并明确标注 holdingEvidenceStatus（verified / partial / missing）；
+ *    - 跨月汇总严格按原 orderId 去重订单数、按 pickup.batchId 去重业务领取批号、按 pickup.sourceAllocationId 去重分配领取来源。
  * 2. 预览后实时交接变动检测（hasHandoverChangedAfter）：
  *    - 配合 DEV-2 AccountingRentalHandovers.factsVersion，校验预览时点 T1 与当前复核时点 T2 之间是否发生任何新领取、归还、换货或冻结切片变更。
  */
@@ -15,6 +17,7 @@ import type { AccountingRentalHandover, AccountingRentalHandovers } from "./post
 import type {
   CompositionFulfillmentCoverageScope,
   CompositionHandoverLoadStatusContract,
+  CompositionHoldingEvidenceStatus,
   CompositionTrendFulfillmentMonth,
   CompositionTrendFulfillmentSummary,
   CompositionTrendVersionFulfillmentContribution,
@@ -82,8 +85,8 @@ export interface TrendMonthSliceInput {
   financialOrderIds: ReadonlySet<string>;
 }
 
-/** 游标扫描单个订单在指定组合版本有效区间内的足量共同持有区间，返回半开区间数组与是否同批。 */
-function collectOrderVersionCoHeldIntervals(input: {
+/** 游标扫描单个订单在指定组合版本有效区间内的半开持有区间：同步产出全员足量共持区间与任一成员持有并集/件时区间。 */
+function collectOrderVersionHoldingIntervals(input: {
   versionMembers: FixedComposition["members"];
   handoversByMember: ReadonlyMap<string, readonly AccountingRentalHandover[]>;
   registeredByMember: ReadonlyMap<string, ReadonlyArray<{ startMs: number; endMs: number; quantity: number }>>;
@@ -91,14 +94,15 @@ function collectOrderVersionCoHeldIntervals(input: {
   versionEndMs: number;
   cutoffMs: number;
 }): {
-  intervals: Array<{ startMs: number; endMs: number; sameBatch: boolean }>;
+  coHeldIntervals: Array<{ startMs: number; endMs: number; sameBatch: boolean }>;
+  anyHeldIntervals: Array<{ startMs: number; endMs: number; totalQty: number }>;
   sameBatchCoHeld: boolean;
   registeredBelowReq: boolean;
 } {
   const { versionMembers, handoversByMember, registeredByMember, versionStartMs, versionEndMs, cutoffMs } = input;
   const upperMs = Math.min(versionEndMs, cutoffMs);
-  if (versionMembers.length <= 1 || versionStartMs >= upperMs) {
-    return { intervals: [], sameBatchCoHeld: false, registeredBelowReq: false };
+  if (!versionMembers.length || versionStartMs >= upperMs) {
+    return { coHeldIntervals: [], anyHeldIntervals: [], sameBatchCoHeld: false, registeredBelowReq: false };
   }
 
   type Delta = {
@@ -141,25 +145,28 @@ function collectOrderVersionCoHeldIntervals(input: {
       if (Number.isFinite(seg.endMs)) ensure(seg.endMs);
     }
   }
-  if (!timeline.size) return { intervals: [], sameBatchCoHeld: false, registeredBelowReq: false };
+  if (!timeline.size) {
+    return { coHeldIntervals: [], anyHeldIntervals: [], sameBatchCoHeld: false, registeredBelowReq: false };
+  }
 
   ensure(versionStartMs);
   ensure(upperMs);
   const times = [...timeline.keys()].sort((a, b) => a - b);
 
-  // 为每个成员维护排序游标，O(T + R) 线性推进，避免每段重扫全部历史在册段。
   const regCursors = new Map<string, number>();
   for (const vm of versionMembers) regCursors.set(`${vm.source.kind}:${vm.source.id}`, 0);
 
   const activeQty = new Map<string, number>();
   const activeBatch = new Map<string, Map<string, number>>();
-  const intervals: Array<{ startMs: number; endMs: number; sameBatch: boolean }> = [];
+  const coHeldIntervals: Array<{ startMs: number; endMs: number; sameBatch: boolean }> = [];
+  const anyHeldIntervals: Array<{ startMs: number; endMs: number; totalQty: number }> = [];
   let sameBatchCoHeld = false;
   let registeredBelowReq = false;
 
   for (let i = 0; i < times.length; i++) {
     const t = times[i];
     const delta = timeline.get(t)!;
+    // 同一毫秒合并全部领取/归还/换货变化后再判定随后的正时长区间 [t, nextT)
     for (const [mKey, dq] of delta.memberDeltas) {
       activeQty.set(mKey, (activeQty.get(mKey) ?? 0) + dq);
     }
@@ -180,9 +187,12 @@ function collectOrderVersionCoHeldIntervals(input: {
     const nextT = times[i + 1];
     if (nextT <= t || t < versionStartMs || nextT > upperMs) continue;
 
-    let allOk = true;
+    let totalHeldQty = 0;
+    let allOk = versionMembers.length > 1;
     for (const vm of versionMembers) {
       const mKey = `${vm.source.kind}:${vm.source.id}`;
+      const qty = activeQty.get(mKey) ?? 0;
+      if (qty > 0) totalHeldQty += qty;
       const segs = registeredByMember.get(mKey);
       if (segs && segs.length) {
         let cur = regCursors.get(mKey) ?? 0;
@@ -194,10 +204,15 @@ function collectOrderVersionCoHeldIntervals(input: {
           allOk = false;
         }
       }
-      if ((activeQty.get(mKey) ?? 0) < vm.quantity) {
-        allOk = false;
-      }
+      if (qty < vm.quantity) allOk = false;
     }
+
+    if (totalHeldQty > 0) {
+      const lastAny = anyHeldIntervals.at(-1);
+      if (lastAny && lastAny.endMs === t && lastAny.totalQty === totalHeldQty) lastAny.endMs = nextT;
+      else anyHeldIntervals.push({ startMs: t, endMs: nextT, totalQty: totalHeldQty });
+    }
+
     if (!allOk) continue;
 
     let segSameBatch = false;
@@ -208,12 +223,12 @@ function collectOrderVersionCoHeldIntervals(input: {
         break;
       }
     }
-    const last = intervals.at(-1);
+    const last = coHeldIntervals.at(-1);
     if (last && last.endMs === t && last.sameBatch === segSameBatch) last.endMs = nextT;
-    else intervals.push({ startMs: t, endMs: nextT, sameBatch: segSameBatch });
+    else coHeldIntervals.push({ startMs: t, endMs: nextT, sameBatch: segSameBatch });
   }
 
-  return { intervals, sameBatchCoHeld, registeredBelowReq };
+  return { coHeldIntervals, anyHeldIntervals, sameBatchCoHeld, registeredBelowReq };
 }
 
 function overlapMillis(intervals: ReadonlyArray<{ startMs: number; endMs: number }>, winStart: number, winEnd: number): bigint {
@@ -222,6 +237,20 @@ function overlapMillis(intervals: ReadonlyArray<{ startMs: number; endMs: number
     const a = Math.max(iv.startMs, winStart);
     const b = Math.min(iv.endMs, winEnd);
     if (b > a) sum += BigInt(b - a);
+  }
+  return sum;
+}
+
+function overlapQuantityMillis(
+  intervals: ReadonlyArray<{ startMs: number; endMs: number; totalQty: number }>,
+  winStart: number,
+  winEnd: number,
+): bigint {
+  let sum = 0n;
+  for (const iv of intervals) {
+    const a = Math.max(iv.startMs, winStart);
+    const b = Math.min(iv.endMs, winEnd);
+    if (b > a && iv.totalQty > 0) sum += BigInt(b - a) * BigInt(iv.totalQty);
   }
   return sum;
 }
@@ -250,6 +279,9 @@ function emptyFulfillmentMonth(
     firstCoHeldInMonthOrderCount: 0,
     coHeldOrderCount: 0,
     coHeldDurationMillis: "0",
+    anyMemberHeldDurationMillis: "0",
+    memberQuantityHeldDurationMillis: "0",
+    holdingEvidenceStatus: handoverStatus === "loaded" ? "verified" : "missing",
     samePickupBatchCoHeldCount: 0,
     multiPickupCoHeldCount: 0,
     cumulativeNeverCoHeldCount: 0,
@@ -263,7 +295,7 @@ function emptyFulfillmentMonth(
   };
 }
 
-/** 一次遍历构建多月履约趋势、跨月去重汇总及分版本履约贡献（无重复查库、无跨月/跨版双计）。 */
+/** 一次遍历构建多月履约趋势、跨月去重汇总及分版本履约贡献（无重复查库、无跨月/跨版双计、跨版延续勾稽闭环）。 */
 export function buildCompositionTrendFulfillment(input: {
   history: readonly FixedCompositionEvent[];
   months: readonly TrendMonthSliceInput[];
@@ -280,9 +312,12 @@ export function buildCompositionTrendFulfillment(input: {
   summary: CompositionTrendFulfillmentSummary;
   byRevision: Map<number, {
     handoverStatus: CompositionHandoverLoadStatusContract;
+    holdingEvidenceStatus: CompositionHoldingEvidenceStatus;
     distinctRentalOrderCount: number;
     coHeldOrderCount: number;
     coHeldDurationMillis: string;
+    anyMemberHeldDurationMillis: string;
+    memberQuantityHeldDurationMillis: string;
     soloRentalOrderCount: number;
     partialMembersOrderCount: number;
     cumulativeNeverCoHeldCount: number;
@@ -306,9 +341,12 @@ export function buildCompositionTrendFulfillment(input: {
   const byMonth = new Map<string, CompositionTrendFulfillmentMonth>();
   const byRevision = new Map<number, {
     handoverStatus: CompositionHandoverLoadStatusContract;
+    holdingEvidenceStatus: CompositionHoldingEvidenceStatus;
     distinctRentalOrderCount: number;
     coHeldOrderCount: number;
     coHeldDurationMillis: string;
+    anyMemberHeldDurationMillis: string;
+    memberQuantityHeldDurationMillis: string;
     soloRentalOrderCount: number;
     partialMembersOrderCount: number;
     cumulativeNeverCoHeldCount: number;
@@ -341,9 +379,12 @@ export function buildCompositionTrendFulfillment(input: {
     for (const v of nonCloseVersions) {
       byRevision.set(v.version.revision, {
         handoverStatus,
+        holdingEvidenceStatus: "missing",
         distinctRentalOrderCount: 0,
         coHeldOrderCount: 0,
         coHeldDurationMillis: "0",
+        anyMemberHeldDurationMillis: "0",
+        memberQuantityHeldDurationMillis: "0",
         soloRentalOrderCount: 0,
         partialMembersOrderCount: 0,
         cumulativeNeverCoHeldCount: 0,
@@ -373,6 +414,9 @@ export function buildCompositionTrendFulfillment(input: {
         periodFirstCoHeldOrderCount: 0,
         periodCoHeldOrderCount: 0,
         periodCoHeldDurationMillis: "0",
+        periodAnyMemberHeldDurationMillis: "0",
+        periodMemberQuantityHeldDurationMillis: "0",
+        holdingEvidenceStatus: "missing",
         periodSameBatchCoHeldCount: 0,
         periodMultiPickupCoHeldCount: 0,
         periodCumulativeNeverCoHeldCount: 0,
@@ -389,7 +433,22 @@ export function buildCompositionTrendFulfillment(input: {
     };
   }
 
-  // 请求内单次索引：orderId -> memberKey -> handovers；memberKey -> sorted registered segs & gaps & conflicts
+  // 构建每个历史成员在组合中真实生效区间索引，确保换出成员在换出前已领订单继续跨月勾稽归还，且换出后独立新领不混入。
+  const memberEffectiveRanges = new Map<string, Array<{ startMs: number; endMs: number }>>();
+  for (const v of nonCloseVersions) {
+    for (const vm of v.version.members) {
+      const mKey = `${vm.source.kind}:${vm.source.id}`;
+      const list = memberEffectiveRanges.get(mKey) ?? [];
+      list.push({ startMs: v.effectiveFromMs, endMs: v.effectiveToMs });
+      memberEffectiveRanges.set(mKey, list);
+    }
+  }
+  const wasMemberInCompositionAt = (mKey: string, instantMs: number): boolean => {
+    const ranges = memberEffectiveRanges.get(mKey);
+    if (!ranges) return false;
+    return ranges.some(r => instantMs >= r.startMs && instantMs < r.endMs);
+  };
+
   const handoversByOrder = new Map<string, Map<string, AccountingRentalHandover[]>>();
   const registeredByMember = new Map<string, Array<{ startMs: number; endMs: number; quantity: number }>>();
   const gapsByMember = new Map<string, AccountingRentalHandovers["gaps"]>();
@@ -424,10 +483,10 @@ export function buildCompositionTrendFulfillment(input: {
     }
   }
 
-  // 逐版本预计算每笔订单在该版本有效窗内的共同持有区间（确保跨月订单只扫描一次，且不同版本区间互不重叠）
   type OrderVersionEval = {
     revision: number;
-    intervals: Array<{ startMs: number; endMs: number; sameBatch: boolean }>;
+    coHeldIntervals: Array<{ startMs: number; endMs: number; sameBatch: boolean }>;
+    anyHeldIntervals: Array<{ startMs: number; endMs: number; totalQty: number }>;
     firstCoHeldMs: number | null;
     sameBatchCoHeld: boolean;
     registeredBelowReq: boolean;
@@ -441,6 +500,9 @@ export function buildCompositionTrendFulfillment(input: {
     distinctOrders: Set<string>;
     coHeldOrders: Set<string>;
     coHeldMillis: bigint;
+    anyHeldMillis: bigint;
+    qtyHeldMillis: bigint;
+    hasGapOrConflict: boolean;
     soloOrders: Set<string>;
     partialOrders: Set<string>;
     neverCoHeldOrders: Set<string>;
@@ -452,6 +514,9 @@ export function buildCompositionTrendFulfillment(input: {
       distinctOrders: new Set(),
       coHeldOrders: new Set(),
       coHeldMillis: 0n,
+      anyHeldMillis: 0n,
+      qtyHeldMillis: 0n,
+      hasGapOrConflict: false,
       soloOrders: new Set(),
       partialOrders: new Set(),
       neverCoHeldOrders: new Set(),
@@ -464,7 +529,6 @@ export function buildCompositionTrendFulfillment(input: {
   const coverageScope: CompositionFulfillmentCoverageScope =
     handoverWindowStartMs <= earliestCompositionStartMs ? "full_order_covered" : "version_window_covered";
 
-  // 仅针对相关订单与重叠版本计算共持区间
   for (const [orderId, memberMap] of handoversByOrder) {
     const revMap = new Map<number, OrderVersionEval>();
     orderVersionEvals.set(orderId, revMap);
@@ -486,13 +550,12 @@ export function buildCompositionTrendFulfillment(input: {
           if (closedAtMs !== null && pMs >= closedAtMs) return false;
           const rMs = row.returned ? Date.parse(row.returned.occurredAt) : rangeCutoffMs;
           const effR = Number.isFinite(rMs) && rMs <= rangeCutoffMs ? rMs : rangeCutoffMs;
-          return pMs < vUpper && effR > v.effectiveFromMs;
+          return effR > pMs && pMs < vUpper && effR > v.effectiveFromMs;
         });
         if (!rows.length) continue;
         presentMemberCount += 1;
         versionHandoversByMember.set(mKey, rows);
 
-        // 仅检本单及本区间交接的冲突（绝不让同成员其他订单的冲突污染本单）
         const allocIds = new Set(rows.map(r => r.allocationId));
         let minP = Infinity;
         let maxR = -Infinity;
@@ -538,7 +601,7 @@ export function buildCompositionTrendFulfillment(input: {
 
       if (presentMemberCount === 0) continue;
 
-      const sweep = collectOrderVersionCoHeldIntervals({
+      const sweep = collectOrderVersionHoldingIntervals({
         versionMembers: v.version.members,
         handoversByMember: versionHandoversByMember,
         registeredByMember,
@@ -546,10 +609,11 @@ export function buildCompositionTrendFulfillment(input: {
         versionEndMs: v.effectiveToMs,
         cutoffMs: rangeCutoffMs,
       });
-      const firstCoHeldMs = sweep.intervals.length ? sweep.intervals[0].startMs : null;
+      const firstCoHeldMs = sweep.coHeldIntervals.length ? sweep.coHeldIntervals[0].startMs : null;
       const evalObj: OrderVersionEval = {
         revision: v.version.revision,
-        intervals: sweep.intervals,
+        coHeldIntervals: sweep.coHeldIntervals,
+        anyHeldIntervals: sweep.anyHeldIntervals,
         firstCoHeldMs,
         sameBatchCoHeld: sweep.sameBatchCoHeld,
         registeredBelowReq: sweep.registeredBelowReq,
@@ -561,13 +625,18 @@ export function buildCompositionTrendFulfillment(input: {
       revMap.set(v.version.revision, evalObj);
 
       const vStats = versionOrderSets.get(v.version.revision)!;
-      const clippedInRange = overlapMillis(sweep.intervals, rangeStartMs, rangeCutoffMs);
+      const clippedCoHeld = overlapMillis(sweep.coHeldIntervals, rangeStartMs, rangeCutoffMs);
+      const clippedAnyHeld = overlapMillis(sweep.anyHeldIntervals, rangeStartMs, rangeCutoffMs);
+      const clippedQtyHeld = overlapQuantityMillis(sweep.anyHeldIntervals, rangeStartMs, rangeCutoffMs);
       vStats.distinctOrders.add(orderId);
+      vStats.anyHeldMillis += clippedAnyHeld;
+      vStats.qtyHeldMillis += clippedQtyHeld;
       if (hasScopedConflict || Boolean(orders.get(orderId)?.issues.some(iss => iss !== "allocation_reversed"))) {
+        vStats.hasGapOrConflict = true;
         vStats.incompleteOrders.add(orderId);
-      } else if (clippedInRange > 0n) {
+      } else if (clippedCoHeld > 0n) {
         vStats.coHeldOrders.add(orderId);
-        vStats.coHeldMillis += clippedInRange;
+        vStats.coHeldMillis += clippedCoHeld;
       } else if (presentMemberCount === v.version.members.length && v.version.members.length > 1 && sufficientCumulativeCount === v.version.members.length) {
         vStats.neverCoHeldOrders.add(orderId);
       } else if (presentMemberCount > 1) {
@@ -593,6 +662,8 @@ export function buildCompositionTrendFulfillment(input: {
   const periodFirstCoHeldOrders = new Set<string>();
   const periodCoHeldOrders = new Set<string>();
   let periodCoHeldMillis = 0n;
+  let periodAnyMemberHeldMillis = 0n;
+  let periodMemberQuantityHeldMillis = 0n;
   const periodSameBatchOrders = new Set<string>();
   const periodMultiPickupOrders = new Set<string>();
   const periodNeverCoHeldOrders = new Set<string>();
@@ -602,7 +673,6 @@ export function buildCompositionTrendFulfillment(input: {
   const periodIncompleteOrders = new Set<string>();
   const periodAllFinancialOrders = new Set<string>();
 
-  // 按月严格以 [monthStartMs, monthCutoffMs) 裁剪计算
   for (const m of months) {
     const mStartMs = Date.parse(m.startAt);
     const mEndMs = Date.parse(m.endAt);
@@ -635,6 +705,8 @@ export function buildCompositionTrendFulfillment(input: {
     const mFirstCoHeldOrders = new Set<string>();
     const mCoHeldOrders = new Set<string>();
     let mCoHeldMillis = 0n;
+    let mAnyMemberHeldMillis = 0n;
+    let mMemberQuantityHeldMillis = 0n;
     const mSameBatchOrders = new Set<string>();
     const mMultiPickupOrders = new Set<string>();
     const mNeverCoHeldOrders = new Set<string>();
@@ -676,23 +748,26 @@ export function buildCompositionTrendFulfillment(input: {
       let orderHadPartialReturn = false;
       let orderHadExchangeInMonth = false;
 
-      // 仅检查本营业月有效版本成员关联的交接，避免无关成员或组合关闭后新领污染当月统计
+      // 覆盖当月在组成员及换出前已领仍延续跨月的旧成员：仅计入领取时刻属于组合有效成员的记录，保证上月期末 === 下月期初。
       for (const [mKey, rows] of memberMap) {
-        if (!activeRevMemberKeys.has(mKey)) continue;
+        if (!memberEffectiveRanges.has(mKey)) continue;
         const splitsBySrc = new Map<string, AccountingRentalHandover[]>();
         for (const row of rows) {
           const pMs = Date.parse(row.pickup.pickedUpAt);
           if (!Number.isFinite(pMs) || pMs >= mCutoffMs) continue;
           if (closedAtMs !== null && pMs >= closedAtMs) continue;
+          if (!wasMemberInCompositionAt(mKey, pMs)) continue;
+
           const rMs = row.returned ? Date.parse(row.returned.occurredAt) : null;
+          const effRMs = rMs !== null && Number.isFinite(rMs) && rMs <= mCutoffMs ? rMs : mCutoffMs;
+          // 跳过 0ms 无效区间，保证 opening + newPicked === newReturned + endingOpen 严格守恒
+          if (effRMs <= pMs) continue;
+
           const returnedBeforeStart = rMs !== null && Number.isFinite(rMs) && rMs <= mStartMs;
-          const returnedInMonth = rMs !== null && Number.isFinite(rMs) && rMs > mStartMs && rMs <= mCutoffMs;
+          const returnedInMonth = rMs !== null && Number.isFinite(rMs) && (pMs >= mStartMs ? rMs >= mStartMs : rMs > mStartMs) && rMs <= mCutoffMs;
           const openAtCutoff = rMs === null || !Number.isFinite(rMs) || rMs > mCutoffMs;
 
-          if (returnedBeforeStart) {
-            // 早于本月初已归还的交接不计入本月持有活动（但若本月初有换货记录另算）
-            continue;
-          }
+          if (returnedBeforeStart) continue;
 
           orderActiveInMonth = true;
           const list = splitsBySrc.get(row.pickup.sourceAllocationId) ?? [];
@@ -728,9 +803,11 @@ export function buildCompositionTrendFulfillment(input: {
         }
         for (const splits of splitsBySrc.values()) {
           if (splits.length > 1) {
-            const hasRetByCutoff = splits.some(s => s.returned && Date.parse(s.returned.occurredAt) <= mCutoffMs);
-            const hasOpenByCutoff = splits.some(s => !s.returned || Date.parse(s.returned.occurredAt) > mCutoffMs);
-            if (hasRetByCutoff && (hasOpenByCutoff || splits.some(s => s.returned && Date.parse(s.returned.occurredAt) > mStartMs && Date.parse(s.returned.occurredAt) <= mCutoffMs))) {
+            const retTimes = splits
+              .map(s => (s.returned ? Date.parse(s.returned.occurredAt) : null))
+              .filter((ms): ms is number => ms !== null && Number.isFinite(ms) && ms <= mCutoffMs);
+            const openCnt = splits.length - retTimes.length;
+            if ((retTimes.length > 0 && openCnt > 0) || new Set(retTimes).size > 1) {
               orderHadPartialReturn = true;
             }
           }
@@ -768,9 +845,10 @@ export function buildCompositionTrendFulfillment(input: {
         periodExchangedOrders.add(orderId);
       }
 
-      // 归类本单在本月的共持/拆套/独租/证据状态（合并当月有效版本结果，同一订单当月只计一次）
       const revMap = orderVersionEvals.get(orderId);
       let orderCoHeldInMonth = 0n;
+      let orderAnyHeldInMonth = 0n;
+      let orderQtyHeldInMonth = 0n;
       let orderFirstCoHeldInMonth = false;
       let orderSameBatch = false;
       let orderMultiBatch = false;
@@ -783,13 +861,17 @@ export function buildCompositionTrendFulfillment(input: {
       for (const v of m.activeVersions) {
         const ev = revMap?.get(v.version.revision);
         if (!ev) continue;
-        const dur = overlapMillis(ev.intervals, mStartMs, mCutoffMs);
-        orderCoHeldInMonth += dur;
+        const coDur = overlapMillis(ev.coHeldIntervals, mStartMs, mCutoffMs);
+        const anyDur = overlapMillis(ev.anyHeldIntervals, mStartMs, mCutoffMs);
+        const qtyDur = overlapQuantityMillis(ev.anyHeldIntervals, mStartMs, mCutoffMs);
+        orderCoHeldInMonth += coDur;
+        orderAnyHeldInMonth += anyDur;
+        orderQtyHeldInMonth += qtyDur;
         if (ev.firstCoHeldMs !== null && ev.firstCoHeldMs >= mStartMs && ev.firstCoHeldMs < mCutoffMs) {
           orderFirstCoHeldInMonth = true;
         }
         if (ev.hasScopedConflict) orderIncomplete = true;
-        if (dur > 0n) {
+        if (coDur > 0n) {
           if (ev.sameBatchCoHeld) orderSameBatch = true;
           else orderMultiBatch = true;
         } else if (ev.presentMemberCount === ev.requiredMemberCount && ev.requiredMemberCount > 1) {
@@ -803,7 +885,12 @@ export function buildCompositionTrendFulfillment(input: {
       }
 
       mCoHeldMillis += orderCoHeldInMonth;
+      mAnyMemberHeldMillis += orderAnyHeldInMonth;
+      mMemberQuantityHeldMillis += orderQtyHeldInMonth;
       periodCoHeldMillis += orderCoHeldInMonth;
+      periodAnyMemberHeldMillis += orderAnyHeldInMonth;
+      periodMemberQuantityHeldMillis += orderQtyHeldInMonth;
+
       if (orderFirstCoHeldInMonth) {
         mFirstCoHeldOrders.add(orderId);
         periodFirstCoHeldOrders.add(orderId);
@@ -836,11 +923,13 @@ export function buildCompositionTrendFulfillment(input: {
       }
     }
 
-    // 仅资金变化的历史单：当月存在财务分录，但无任何实物持有/领取/归还活动
     let cashOnlyCount = 0;
     for (const oid of m.financialOrderIds) {
       if (!mDistinctOrders.has(oid)) cashOnlyCount += 1;
     }
+
+    const monthHoldingStatus: CompositionHoldingEvidenceStatus =
+      mGapCount > 0 || mIncompleteOrders.size > 0 ? "partial" : "verified";
 
     byMonth.set(m.month, {
       handoverStatus: "loaded",
@@ -861,6 +950,9 @@ export function buildCompositionTrendFulfillment(input: {
       firstCoHeldInMonthOrderCount: mFirstCoHeldOrders.size,
       coHeldOrderCount: mCoHeldOrders.size,
       coHeldDurationMillis: mCoHeldMillis.toString(),
+      anyMemberHeldDurationMillis: mAnyMemberHeldMillis.toString(),
+      memberQuantityHeldDurationMillis: mMemberQuantityHeldMillis.toString(),
+      holdingEvidenceStatus: monthHoldingStatus,
       samePickupBatchCoHeldCount: mSameBatchOrders.size,
       multiPickupCoHeldCount: mMultiPickupOrders.size,
       cumulativeNeverCoHeldCount: mNeverCoHeldOrders.size,
@@ -874,16 +966,19 @@ export function buildCompositionTrendFulfillment(input: {
     });
   }
 
-  // 计算全期期初（rangeStartMs）与期末（rangeCutoffMs）在租订单与件数
+  // 全期期初（rangeStartMs）与期末（rangeCutoffMs）在租订单与件数（严格沿用同一领取归属约束，确保与首月期初/末月期末勾稽）
   for (const [orderId, memberMap] of handoversByOrder) {
     let openStart = 0;
     let openEnd = 0;
-    for (const rows of memberMap.values()) {
+    for (const [mKey, rows] of memberMap) {
+      if (!memberEffectiveRanges.has(mKey)) continue;
       for (const row of rows) {
         const pMs = Date.parse(row.pickup.pickedUpAt);
         if (!Number.isFinite(pMs)) continue;
         if (closedAtMs !== null && pMs >= closedAtMs) continue;
+        if (!wasMemberInCompositionAt(mKey, pMs)) continue;
         const rMs = row.returned ? Date.parse(row.returned.occurredAt) : null;
+        if (rMs !== null && Number.isFinite(rMs) && rMs <= pMs) continue;
         if (pMs < rangeStartMs && (rMs === null || !Number.isFinite(rMs) || rMs > rangeStartMs)) {
           openStart += row.quantity;
         }
@@ -910,11 +1005,18 @@ export function buildCompositionTrendFulfillment(input: {
   const versionContributions: CompositionTrendVersionFulfillmentContribution[] = [];
   for (const v of nonCloseVersions) {
     const st = versionOrderSets.get(v.version.revision)!;
+    const revGapsExist = st.hasGapOrConflict || v.version.members.some(vm => {
+      const mKey = `${vm.source.kind}:${vm.source.id}`;
+      return (gapsByMember.get(mKey) ?? []).some(g => Date.parse(g.startAt) < Math.min(v.effectiveToMs, rangeCutoffMs) && Date.parse(g.endAt) > Math.max(v.effectiveFromMs, rangeStartMs));
+    });
     const revSummary = {
       handoverStatus: "loaded" as const,
+      holdingEvidenceStatus: (revGapsExist ? "partial" : "verified") as CompositionHoldingEvidenceStatus,
       distinctRentalOrderCount: st.distinctOrders.size,
       coHeldOrderCount: st.coHeldOrders.size,
       coHeldDurationMillis: st.coHeldMillis.toString(),
+      anyMemberHeldDurationMillis: st.anyHeldMillis.toString(),
+      memberQuantityHeldDurationMillis: st.qtyHeldMillis.toString(),
       soloRentalOrderCount: st.soloOrders.size,
       partialMembersOrderCount: st.partialOrders.size,
       cumulativeNeverCoHeldCount: st.neverCoHeldOrders.size,
@@ -930,12 +1032,17 @@ export function buildCompositionTrendFulfillment(input: {
         distinctRentalOrderCount: st.distinctOrders.size,
         coHeldOrderCount: st.coHeldOrders.size,
         coHeldDurationMillis: st.coHeldMillis.toString(),
+        anyMemberHeldDurationMillis: st.anyHeldMillis.toString(),
+        memberQuantityHeldDurationMillis: st.qtyHeldMillis.toString(),
         soloRentalOrderCount: st.soloOrders.size,
         partialMembersOrderCount: st.partialOrders.size,
         incompleteEvidenceOrderCount: st.incompleteOrders.size,
       });
     }
   }
+
+  const periodHoldingStatus: CompositionHoldingEvidenceStatus =
+    totalHandoverGapCount > 0 || periodIncompleteOrders.size > 0 ? "partial" : "verified";
 
   return {
     byMonth,
@@ -958,6 +1065,9 @@ export function buildCompositionTrendFulfillment(input: {
       periodFirstCoHeldOrderCount: periodFirstCoHeldOrders.size,
       periodCoHeldOrderCount: periodCoHeldOrders.size,
       periodCoHeldDurationMillis: periodCoHeldMillis.toString(),
+      periodAnyMemberHeldDurationMillis: periodAnyMemberHeldMillis.toString(),
+      periodMemberQuantityHeldDurationMillis: periodMemberQuantityHeldMillis.toString(),
+      holdingEvidenceStatus: periodHoldingStatus,
       periodSameBatchCoHeldCount: periodSameBatchOrders.size,
       periodMultiPickupCoHeldCount: periodMultiPickupOrders.size,
       periodCumulativeNeverCoHeldCount: periodNeverCoHeldOrders.size,

@@ -37,7 +37,10 @@ export function quoteSelectionFacts(selected: WaitlistQuoteSelection, product: (
     "原方案办理截止 · " + (selected.selectionExpiresAt && Number.isFinite(Date.parse(selected.selectionExpiresAt))
       ? formatBusinessDateTime(selected.selectionExpiresAt, selected.demand.timeZone) : "待核实"),
     comparison.allocationNote,
-    ...comparison.allocations.map(row => row.title + " · 原行 " + row.lineId + " · 原数量 " + row.before + " → 已选型号及数量 " + row.after),
+    ...comparison.allocations.flatMap(row => [
+      row.title + " · 原行 " + row.lineId + " · 原数量 " + row.before + " → 已选型号及数量 " + row.after,
+      ...(row.parent ? ["附件所属行 · " + row.parent, "父行已选型号及数量 · " + (row.parentAfter || "待核实")] : [])
+    ]),
     ...comparison.quantities.map(row => row.name + " · 原需求 " + row.before + " → 本方案 " + row.after),
     ...comparison.terms.map(row => row.label + " · 原需求 " + row.before + " → 本方案 " + row.after),
     ...comparison.restrictions,

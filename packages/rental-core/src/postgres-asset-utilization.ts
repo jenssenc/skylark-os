@@ -5,7 +5,7 @@ import { join, sqltag as sql } from "@prisma/client/runtime/library";
 import { isDeepStrictEqual } from "node:util";
 import type { RequestIdentity } from "@rental-os/platform-server/request-identity";
 import type { RentalCoreFactContacts, RentalCoreFactTransaction } from "./core-fact-storage";
-import type { LotRead, LotSourceReader } from "./postgres-asset-utilization-lot";
+import type { LotRead, LotSourceBatchReader, LotSourceReader } from "./postgres-asset-utilization-lot";
 import { verifiedLotHistory } from "./postgres-asset-utilization-lineage";
 import { assetWindows, collectMeasuredBatch, collectUtilization, distinctBatches, readBounded, utilizationReads, UtilizationReadLimit,
   type UtilizationRead } from "./postgres-asset-utilization-batch";
@@ -32,6 +32,7 @@ interface Access {
   orderWhere: () => Prisma.RentalOrderWhereInput;
   workWhere: () => Prisma.RentalWorkOrderWhereInput;
   lot: LotSourceReader;
+  lots?: LotSourceBatchReader;
 }
 const denied = () => new ForbiddenException("资产经营时间需要当前资产、地点和原订单读取范围");
 
@@ -126,7 +127,7 @@ export async function readAssetUtilizationBatch<Tx extends RentalCoreFactTransac
           else if (Date.parse(lot.recordedAt) > history.asOf) history.gap("history_missing");
           else if (Date.parse(lot.effectiveFrom) < until && until > history.start) active.push({ lot, history, until });
         }
-        if (active.length) await readLotUtilization(tx, scope, active, rent);
+        if (active.length) await readLotUtilization(tx, scope, active, rent, access.lots);
         for (const item of items) collectUtilization(item, item.lot.unit, result);
       });
     }

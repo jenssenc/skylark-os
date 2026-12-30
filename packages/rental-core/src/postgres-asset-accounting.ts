@@ -8,7 +8,7 @@ import { ASSET_ACCOUNTING_VIEW, ASSET_ACCOUNTING_EXPORT, ASSET_DEPRECIATION_VIEW
   assetPeriodCommand, assetPeriodTarget, periodMonth, type AssetPeriodAction, type AssetPeriodCommand, type AssetPeriodTarget,
   type AssetPeriodReceipt } from "./asset-accounting-period";
 import { accountingSources, accountingSourcesByTarget, type AccountingSources, type AccountingScope } from "./postgres-asset-accounting-sources";
-import { parseReport, reportResult, reportRow, reportTargets } from "./postgres-asset-report";
+import { lotReportProjection, parseReport, reportResult, reportRow, reportTargets } from "./postgres-asset-report";
 import type { AssetReportRow } from "./asset-accounting-report";
 import { projectStatement, recordPeriod, statement, type PeriodAccess, type PeriodEvent } from "./asset-accounting-statement";
 import { accountingCutoffAt, type AccountingSourceChange } from "./postgres-asset-accounting-cutoff";
@@ -130,7 +130,8 @@ export class RentalAssetAccountingRepository<Tx extends RentalCoreFactTransactio
       throw new ConflictException("原经营币种或时区已变化，须先核对既有期间");
     return { events, facts };
   }
-  /** 内部联查沿调用方原事务。facts/events 保留当前已核版本，各截止仅比较同批变更依据，不重建历史。 */
+  /** 内部联查沿调用方原事务。facts/events 是当前已核版，先核 changedAfter，再按发生与登记时点选择口径。
+   * lotCostBasis 标识原根成本，inheritedPayments 标识承接原款。跨父子追溯按原份额与现金编号核对。 */
   async operatingBasis(tx: Tx, tenantId: string, kind: "asset" | "lot", ids: readonly string[],
     observedAt: string): Promise<Map<string, OperatingBasis>> {
     if (!tx || "$transaction" in tx) throw new BadRequestException("经营来源须沿调用方原事务读取");
@@ -194,10 +195,10 @@ export class RentalAssetAccountingRepository<Tx extends RentalCoreFactTransactio
       if (exporting && !access.exportable) throw forbidden();
       const zone = await this.timeZone(tx,tenantId,workspaceId,false), observedAt = new Date().toISOString();
       const scope = { tenantId,workspaceId,actor,locations,own: dataScope === "own",zone };
-      const targets = await reportTargets(tx,scope,input.filter);
+      const targets = await reportTargets(tx,scope,input.filter,"period");
       if (targets.length > 1000 || targets.length * input.months.length > 12000)
         throw new ConflictException("一次最多核对一千个经营对象、一万二千个对象月，请缩小范围");
-      const { kind } = input.filter;
+      const { kind, basis, targetId } = input.filter;
       const rows: AssetReportRow[] = [], versions: string[] = [];
       for (let offset = 0; offset < targets.length; offset += 100) {
         const batch = targets.slice(offset, offset + 100), ids = batch.map(target => target.id);
@@ -210,11 +211,15 @@ export class RentalAssetAccountingRepository<Tx extends RentalCoreFactTransactio
           if (!events || !facts) throw invalid();
           if (events.some(row => row.currency !== facts.currency || row.zone !== zone))
             throw new ConflictException("原经营币种或时区已变化，须先核对既有期间");
+          const project = kind === "lot" && !targetId ? lotReportProjection(facts) : reportRow;
           for (const month of input.months) {
             const { view, adjustmentPending } = projectStatement(subject,facts,events,month,observedAt,access,
-              input.filter.basis === "recorded" ? "recorded" : "service");
-            rows.push(reportRow(view,input.filter.basis,adjustmentPending));
-            versions.push(view.previewToken);
+              basis === "recorded" ? "recorded" : "service");
+            const row = project(view, basis, adjustmentPending);
+            if (!row) continue;
+            rows.push(row);
+            versions.push(kind === "lot" && !targetId
+              ? requestFingerprint([view.previewToken, row.version, row.amounts, row.taxBasis, row.gaps]) : view.previewToken);
           }
         }
         await current();

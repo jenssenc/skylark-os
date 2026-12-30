@@ -14,11 +14,15 @@ import { requestFingerprint } from "./postgres-idempotency";
 import type { WorkCostRecord } from "./work-order-costs";
 import { accountingCashRecordedAt, accountingOrderCashGaps, type AccountingOrderCashGaps } from "./asset-accounting-order-cash";
 import type { AccountingGapSource } from "./asset-accounting-gaps";
+import { assetProfileId } from "./asset-operating-profile";
 
 type Scope = Omit<AccountingScope, "target">;
 type OrderPortion = { entries: AssetPeriodEntry[]; gaps: Set<string>; gapSources: AccountingGapSource[] };
+type OrderLocation = { locationId: string; returnLocationId: string | null };
 export interface AccountingOrder {
   projection: AssetAccounting;
+  /** 原订单的取还地点，同版核权后透传，实物途中地点沿交接原件读取。 */
+  location: OrderLocation;
   /** 原读口已核的报价行与完整交接，可用于限定冻结行缺证的影响范围。 */
   rentBasis?: OrderRentBasis;
   funds: ConfirmedRentCash;
@@ -140,9 +144,34 @@ async function readOrders<Tx extends RentalCoreFactTransaction>(tx: Tx, scope: S
     originals.set(id, { projection, funds, rentBasis });
   }
   // 完整原单先经原读口核权，再集合读取其原款登记时间。跨块复用同一份已核来源。
+  const versions = new Map(ids.map(id => [id, originals.get(id)?.projection.orderUpdatedAt
+    ?? unavailable.get(id)!.original!.orderUpdatedAt]));
+  const locations = await orderLocations(tx, scope, versions);
   const recorded = await fundingRegistrations(tx, scope, originals);
   const result = new Map<string, AccountingOrder | RentConfirmationSourceInvalid>(unavailable);
-  for (const [id, { projection, funds, rentBasis }] of originals) result.set(id, projectOrder(projection, funds, recorded.get(id)!, rentBasis));
+  for (const [id, { projection, funds, rentBasis }] of originals)
+    result.set(id, projectOrder(projection, funds, recorded.get(id)!, locations.get(id)!, rentBasis));
+  return result;
+}
+
+/** 普通订单可见性核过后，经营金额与经营时长仍共同要求取还两端地点受权。 */
+async function orderLocations(tx: RentalCoreFactTransaction, scope: Scope, versions: ReadonlyMap<string, string>) {
+  const result = new Map<string, OrderLocation>();
+  if (!versions.size) return result;
+  const rows = await tx.$queryRaw<Array<OrderLocation & { id: string; updatedAt: Date }>>(sql`
+    SELECT id,"updatedAt","fulfillmentLocationId" AS "locationId","returnLocationId" FROM rental_orders
+    WHERE "tenantId"=${scope.tenantId} AND "workspaceId"=${scope.workspaceId}
+      AND id IN (SELECT jsonb_array_elements_text(CAST(${JSON.stringify([...versions.keys()])} AS JSONB)))`);
+  for (const row of rows) {
+    if (!versions.has(row.id) || result.has(row.id) || row.updatedAt.toISOString() !== versions.get(row.id)
+      || !assetProfileId.safeParse(row.locationId).success
+      || row.returnLocationId !== null && !assetProfileId.safeParse(row.returnLocationId).success) throw invalid();
+    if (scope.locations && (!scope.locations.includes(row.locationId)
+      || row.returnLocationId !== null && !scope.locations.includes(row.returnLocationId)))
+      throw new ForbiddenException("经营金额需要原订单取还两端地点的当前权限");
+    result.set(row.id, { locationId: row.locationId, returnLocationId: row.returnLocationId });
+  }
+  if (result.size !== versions.size) throw invalid();
   return result;
 }
 
@@ -174,7 +203,7 @@ async function fundingRegistrations(tx: RentalCoreFactTransaction, scope: Scope,
 }
 
 function projectOrder(projection: AssetAccounting, funds: ConfirmedRentCash, recorded: ReadonlyMap<string, string | null>,
-  rentBasis?: OrderRentBasis): AccountingOrder {
+  location: OrderLocation, rentBasis?: OrderRentBasis): AccountingOrder {
   const cashGaps = accountingOrderCashGaps(projection, funds, recorded);
   const sourceEvents = new Map(funds.sources.map(row => [row.id, row]));
   const lines = new Map<string, AssetAccounting["lines"]>();
@@ -204,9 +233,9 @@ function projectOrder(projection: AssetAccounting, funds: ConfirmedRentCash, rec
     ...funds.sources.flatMap(row => [row.at, ...(row.reversal ? [row.reversal.at] : []), ...(row.origin ? [row.origin.paymentAt] : [])])];
   let latest = Number.NEGATIVE_INFINITY;
   for (const time of times) latest = Math.max(latest, time === null ? NaN : Date.parse(time));
-  return { projection, funds, rentBasis, lines, recordedAt: Number.isFinite(latest) ? new Date(latest).toISOString() : "",
+  return { projection, location, funds, rentBasis, lines, recordedAt: Number.isFinite(latest) ? new Date(latest).toISOString() : "",
     sources: sourceEvents, portions: new Map(), cashGaps,
-    version: requestFingerprint({ ...projection, observedAt: undefined, cashRevision: cashGaps.revision }) };
+    version: requestFingerprint({ ...projection, observedAt: undefined, location, cashRevision: cashGaps.revision }) };
 }
 
 /** 哈希保留整单原文。逐对象只遍历本件原行和原款，仍调用原归属算法核日期、差额和冲销。 */

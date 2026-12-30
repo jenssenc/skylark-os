@@ -160,6 +160,9 @@ Page({
   onWaitlist() {
     if (currentSession()?.customer.customerType === "personal") navigate(ROUTES.waitlist);
   },
+  onCycles() {
+    if (currentSession()?.customer.customerType === "personal") navigate(ROUTES.cycles);
+  },
 
   onFavorites() {
     navigate(ROUTES.favorites);

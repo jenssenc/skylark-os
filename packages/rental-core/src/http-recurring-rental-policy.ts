@@ -1,0 +1,10 @@
+/** 后台与员工只允许已登记的周期动作；原订单、财务和客户权限仍分别核定。 */
+import { CYCLE_BILL, CYCLE_MANAGE, CYCLE_RECONCILE, CYCLE_VIEW } from "./recurring-rental";
+export function cyclePermission(method:string,path:string):string | undefined {
+  if (method.toUpperCase()==="GET" && /^\/rental\/v1\/cycles\/(agreements|operations)\/[^/]+$/u.test(path)) return CYCLE_VIEW;
+  if (method.toUpperCase()!=="POST") return;
+  if (path==="/rental/v1/cycles/list") return CYCLE_VIEW;
+  if (/^\/rental\/v1\/cycles\/(preview|draft|withdraw)$/u.test(path)) return CYCLE_MANAGE;
+  if (path==="/rental/v1/cycles/issue") return CYCLE_BILL;
+  if (path==="/rental/v1/cycles/allocate") return CYCLE_RECONCILE;
+}

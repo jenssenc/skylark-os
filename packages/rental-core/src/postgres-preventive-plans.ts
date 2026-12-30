@@ -1,0 +1,187 @@
+/** 养护版本和待办只追加。所有写入都在原业务锁和原幂等事务内，草稿不移动已生效版本。 */
+import { ConflictException, ForbiddenException, NotFoundException, ServiceUnavailableException } from "@nestjs/common";
+import type { Prisma } from "@prisma/client";
+import { join, sqltag as sql } from "@prisma/client/runtime/library";
+import { z } from "zod";
+import { assetProfileId } from "./asset-operating-profile";
+import { isValidTimeZone } from "./business-day";
+import { requestFingerprint } from "./postgres-idempotency";
+import { preventiveCondition, preventiveOperation, preventivePlan, type PreventiveBaseline, type PreventiveDue, type PreventiveList,
+  type PreventiveListInput, type PreventiveVersion } from "./preventive-maintenance";
+import { assertPreventiveInspectionAccess, preventiveAccess, type PreventiveActor, type PreventiveServices } from "./preventive-maintenance-access";
+
+type Tx = Prisma.TransactionClient;
+const versionBody = z.object({ planId: z.string().uuid(), revision: z.number().int().positive(),
+  action: z.enum(["draft", "activate", "disable"]), operationId: preventiveOperation, recordedBy: assetProfileId,
+  recordedAt: z.string().datetime(), reason: z.string().min(1).max(500), plan: preventivePlan,
+  basis: z.object({ categoryCode: assetProfileId, categoryVersionId: assetProfileId,
+    adoptionRevision: z.number().int().nonnegative(), timeZone: z.string().refine(isValidTimeZone),
+    projects: z.array(z.object({ id: assetProfileId, templateCode: assetProfileId, templateHash: z.string().regex(/^[a-f0-9]{64}$/u),
+      conditions: z.array(preventiveCondition).min(1).max(16) }).strict()).min(1).max(32) }).strict()
+}).strict();
+
+type Stored = Pick<PreventiveVersion, "planId" | "revision" | "action" | "operationId" | "recordedBy"> & {
+  createdBy: string; locationId: string; recordedAt: Date; body: unknown; digest: string;
+};
+export const lostPlan = () => new ConflictException("养护计划修订、原项目或到期依据已变化，请重新核对");
+const broken = () => new ServiceUnavailableException("养护计划原件或修订依据不完整");
+const fingerprint = (actor: PreventiveActor, creator: string, version: PreventiveVersion) =>
+  requestFingerprint([actor.tenantId, actor.workspaceId, creator, version]);
+
+function decode(row: Stored, actor: PreventiveActor): PreventiveVersion {
+  const version = versionBody.safeParse(row.body).data;
+  if (!version || version.planId !== row.planId || version.revision !== row.revision || version.action !== row.action
+    || version.operationId !== row.operationId || version.recordedBy !== row.recordedBy || version.recordedAt !== row.recordedAt.toISOString()
+    || version.plan.locationId !== row.locationId || fingerprint(actor, row.createdBy, version) !== row.digest
+    || version.basis.projects.length !== version.plan.projects.length
+    || version.basis.projects.some((project, index) => project.id !== version.plan.projects[index].id)) throw broken();
+  return version;
+}
+
+export async function planVersions(tx: Tx, actor: PreventiveActor, planId: string, revision?: number) {
+  const rows = await tx.$queryRaw<Stored[]>(sql`
+    WITH versions AS NOT MATERIALIZED (
+      SELECT * FROM rental_preventive_versions WHERE "tenantId"=${actor.tenantId} AND "workspaceId"=${actor.workspaceId}
+        AND "planId"=${planId} ${revision === undefined ? sql`` : sql`AND revision<=${revision}`}
+    )
+    SELECT * FROM versions WHERE revision IN (
+      (SELECT max(revision) FROM versions), (SELECT max(revision) FROM versions WHERE action<>'draft')
+    ) ORDER BY revision DESC`);
+  const row = rows[0];
+  if (!row) return;
+  if (actor.own && row.createdBy !== actor.actorId) throw new NotFoundException("未找到当前范围内的养护计划");
+  actor.site(row.locationId);
+  if (revision !== undefined && row.revision !== revision || rows.some(item => item.createdBy !== row.createdBy
+    || item.locationId !== row.locationId)) throw broken();
+  const latest = decode(row, actor);
+  const effective = rows[1] ? decode(rows[1], actor) : latest;
+  return { latest, active: effective.action === "activate" ? effective : null, creator: row.createdBy };
+}
+
+export async function listPlans(tx: Tx, services: PreventiveServices, actor: PreventiveActor,
+  { locationId, after }: PreventiveListInput): Promise<PreventiveList> {
+  actor.site(locationId);
+  const rows = await tx.$queryRaw<(Stored & { activeRevision: number | null })[]>(sql`
+    WITH latest AS (
+      SELECT DISTINCT ON ("planId") * FROM rental_preventive_versions WHERE "tenantId"=${actor.tenantId}
+        AND "workspaceId"=${actor.workspaceId} AND "locationId"=${locationId}
+        ${after ? sql`AND "planId">${after}` : sql``} ${actor.own ? sql`AND "createdBy"=${actor.actorId}` : sql``}
+        ORDER BY "planId",revision DESC LIMIT 51
+    ) SELECT l.*, (SELECT CASE WHEN v.action='activate' THEN v.revision END FROM rental_preventive_versions v
+        WHERE v."tenantId"=l."tenantId" AND v."workspaceId"=l."workspaceId" AND v."planId"=l."planId"
+          AND v.action<>'draft' ORDER BY v.revision DESC LIMIT 1) AS "activeRevision" FROM latest l ORDER BY l."planId"`);
+  const result: PreventiveList = { rows: [], nextAfter: rows.length > 50 ? rows[49].planId : null };
+  for (const row of rows.slice(0, 50)) {
+    const { planId, revision, action, plan, recordedAt } = decode(row, actor);
+    try { await preventiveAccess(services, tx, actor, plan); }
+    catch (error) {
+      if (error instanceof NotFoundException || error instanceof ForbiddenException) continue;
+      throw error;
+    }
+    result.rows.push({ planId, revision, action, locationId, name: plan.name, recordedAt, activeRevision: row.activeRevision });
+  }
+  return result;
+}
+
+export async function authorizedPlan(tx: Tx, services: PreventiveServices, actor: PreventiveActor, plan: PreventiveVersion["plan"]) {
+  const sources = await preventiveAccess(services, tx, actor, plan);
+  await assertPreventiveInspectionAccess(tx, actor, plan.baselines.flatMap(row => row.source.type === "inspection" ? [row.source.id] : []), sources);
+  return sources;
+}
+
+export async function appendPlan(tx: Tx, actor: PreventiveActor, creator: string, version: PreventiveVersion) {
+  if (!versionBody.safeParse(version).success) throw broken();
+  const { tenantId, workspaceId } = actor, { planId, plan, revision, operationId, action, recordedBy, recordedAt } = version;
+  const digest = fingerprint(actor, creator, version);
+  await tx.$executeRaw(sql`INSERT INTO rental_preventive_versions
+    ("tenantId","workspaceId","planId","locationId",revision,action,"operationId","createdBy","recordedBy","recordedAt",body,digest)
+    VALUES (${tenantId},${workspaceId},${planId},${plan.locationId},${revision},${action},${operationId},${creator},
+      ${recordedBy},${new Date(recordedAt)},${JSON.stringify(version)}::jsonb,${digest})`);
+}
+
+type Completion = { generation: number; targetId: string; projectId: string; workOrderId: string; cycleId: string;
+  revision: number; recordedAt: Date; body: { cycleId: string; workOrderId: string; revision: number;
+    result: { cycleId: string; decision: string }; baseline: PreventiveBaseline }; digest: string };
+
+/** 同次观察只读每件每个项目最后一次通过。原工单后续返工其他项目，不能把已通过项再推进。 */
+export async function acceptedBaselines(tx: Tx, actor: PreventiveActor, planId: string, targetIds: string[], projectIds: string[],
+  workWhere: Prisma.RentalWorkOrderWhereInput) {
+  const result = new Map<string, { generation: number; baseline: PreventiveBaseline | null }>();
+  if (!targetIds.length) return result;
+  const rows = await tx.$queryRaw<Completion[]>(sql`
+    SELECT DISTINCT ON (c."targetId",c."projectId") c."targetId",c."projectId",c.generation,c."cycleId",
+      a."workOrderId",a.revision,a."recordedAt",a.body,a.digest
+    FROM rental_preventive_cycles c JOIN rental_preventive_actions a ON a."tenantId"=c."tenantId"
+      AND a."workspaceId"=c."workspaceId" AND a."completedCycleId"=c."cycleId" AND a.action='passed'
+    WHERE c."tenantId"=${actor.tenantId} AND c."workspaceId"=${actor.workspaceId} AND c."planId"=${planId}
+      AND c."targetId" IN (${join(targetIds)}) AND c."projectId" IN (${join(projectIds)})
+    ORDER BY c."targetId",c."projectId",c.generation DESC`);
+  const visible = await visibleWork(tx, actor, workWhere, rows.map(row => row.workOrderId));
+  for (const row of rows) {
+    const baseline = row.body?.baseline;
+    if (!baseline || requestFingerprint(row.body) !== row.digest || row.body.cycleId !== row.cycleId || row.body.workOrderId !== row.workOrderId
+      || row.body.revision !== row.revision || row.body.result?.decision !== "passed" || row.body.result.cycleId !== row.cycleId
+      || baseline.source?.type !== "acceptance" || baseline.source.id !== row.cycleId
+      || baseline.source.revision !== row.revision || baseline.at !== row.recordedAt.toISOString() || !Array.isArray(baseline.readings)) throw broken();
+    const work = visible.get(row.workOrderId);
+    result.set(JSON.stringify([row.targetId, row.projectId]), { generation: row.generation,
+      baseline: work?.assetId === row.targetId ? baseline : null });
+  }
+  return result;
+}
+
+async function visibleWork(tx: Tx, actor: PreventiveActor, where: Prisma.RentalWorkOrderWhereInput, ids: string[]) {
+  const distinct = [...new Set(ids)];
+  const result = new Map<string, { status: string; assetId: string | null }>();
+  for (let i = 0; i < distinct.length; i += 1000) {
+    const rows = await tx.rentalWorkOrder.findMany({ where: { tenantId: actor.tenantId, workspaceId: actor.workspaceId,
+      AND: [where], id: { in: distinct.slice(i, i + 1000) } }, select: { id: true, status: true, assetId: true } });
+    for (const row of rows) result.set(row.id, row);
+  }
+  return result;
+}
+
+export async function markPending(tx: Tx, actor: PreventiveActor, planId: string, due: PreventiveDue[], workWhere: Prisma.RentalWorkOrderWhereInput) {
+  if (!due.length) return;
+  const lookup = new Map(due.map(item => [item.cycleId, item]));
+  const stored = await tx.$queryRaw<{ cycleId: string; planRevision: number; projectId: string; kind: string; targetId: string;
+    generation: number; workOrderId: string | null; controlId: string | null; revision: number | null }[]>(sql`
+    SELECT c."cycleId",c."planRevision",c."projectId",c.kind,c."targetId",c.generation,a."workOrderId",a."controlId",a.revision
+    FROM rental_preventive_cycles c LEFT JOIN LATERAL (
+      SELECT "workOrderId","controlId",revision FROM rental_preventive_actions WHERE "tenantId"=c."tenantId"
+        AND "workspaceId"=c."workspaceId" AND "cycleId"=c."cycleId" ORDER BY revision DESC LIMIT 1
+    ) a ON true WHERE c."tenantId"=${actor.tenantId} AND c."workspaceId"=${actor.workspaceId} AND c."planId"=${planId}
+      AND c."cycleId" IN (SELECT jsonb_array_elements_text(${JSON.stringify([...lookup.keys()])}::jsonb))`);
+  const visible = await visibleWork(tx, actor, workWhere, stored.flatMap(row => row.workOrderId ? [row.workOrderId] : []));
+  for (const row of stored) {
+    const item = lookup.get(row.cycleId);
+    if (!item || item.projectId !== row.projectId || item.target.id !== row.targetId || item.target.kind !== row.kind
+      || item.generation !== row.generation) throw broken();
+    item.pendingRevision = row.planRevision;
+    if (row.workOrderId) {
+      const work = visible.get(row.workOrderId);
+      item.executionRevision = row.revision!;
+      if (work && work.assetId === row.targetId) {
+        item.workOrderId = row.workOrderId;
+        item.workStatus = work.status;
+        item.controlId = row.controlId;
+      } else if (!item.gaps.includes("scope_limited")) item.gaps.push("scope_limited");
+    }
+  }
+}
+
+export async function openDue(tx: Tx, actor: PreventiveActor, active: PreventiveVersion, at: string, due: PreventiveDue[]) {
+  const { tenantId, workspaceId, actorId } = actor;
+  const pending = due.filter(item => item.pendingRevision === null && (item.phase === "due" || item.phase === "overdue"));
+  let opened = 0;
+  for (let start = 0; start < pending.length; start += 100) {
+    const rows = pending.slice(start, start + 100).map(item => ({ item, digest: requestFingerprint(item) }));
+    opened += await tx.$executeRaw(sql`INSERT INTO rental_preventive_cycles
+      ("tenantId","workspaceId","cycleId","planId","planRevision","projectId",generation,kind,"targetId","locationId","recordedAt","recordedBy",observation,digest)
+      SELECT ${tenantId},${workspaceId},item->>'cycleId',${active.planId},${active.revision},item->>'projectId',(item->>'generation')::integer,item#>>'{target,kind}',
+        item#>>'{target,id}',${active.plan.locationId},${new Date(at)},${actorId},item,digest
+      FROM jsonb_to_recordset(${JSON.stringify(rows)}::jsonb) AS source(item jsonb,digest text)
+      ON CONFLICT ("tenantId","workspaceId","cycleId") DO NOTHING`);
+  }
+  return opened;
+}

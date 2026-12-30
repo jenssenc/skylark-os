@@ -49,6 +49,8 @@ export interface WaitlistTradeGroup {
 }
 export interface WaitlistAssetResult {
   target: AssetPeriodTarget; label: string; currency: RentalCurrency;
+  /** 区间内最后一份可核期间。历史批次保留原发生额，期末投入和回本只由后继批次承接。 */
+  ledgerMonth: string; restructuredAt: string | null;
   taxBasis: AssetReportTaxBasis;
   rent: number | null; maintenance: number | null; expense: number | null; contribution: number | null;
   netCash: number | null; afterDepreciation: number | null;
@@ -60,7 +62,8 @@ export interface WaitlistOperatingView extends WaitlistModelKey {
   financeFromMonth: string | null; financeThroughMonth: string | null;
   gaps: string[]; assets: WaitlistAssetResult[];
   totals: Array<Pick<WaitlistAssetResult, "currency" | "taxBasis" | "rent" | "maintenance" | "expense" | "contribution" | "netCash" | "afterDepreciation">
-    & { targets: number; incomplete: number; covered: number; uncovered: number; paybackPending: number }>;
+    & { targets: number; incomplete: number; restructured: number; covered: number; uncovered: number;
+      paybackPending: number; paybackNotApplicable: number }>;
 }
 /** 原需求到选定型号的转单数量，不表示实际交付。原金额只按整单展示。 */
 export interface WaitlistSubstitution {

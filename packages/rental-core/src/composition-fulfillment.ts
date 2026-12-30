@@ -29,8 +29,10 @@ import type {
   CompositionFulfillmentOrder,
   CompositionFulfillmentOrderMember,
   CompositionFulfillmentSummary,
+  CompositionHoldingEvidenceStatus,
   CompositionMemberHandoverStatus,
   CompositionOrderAttributionCoverage,
+  CompositionOrderMemberTaxBasisBreakdown,
   CompositionOrderMonthEventType,
   CompositionTaxBasis,
   CompositionUnassignedMetricBucket,
@@ -152,6 +154,11 @@ function sweepOrderConcurrentHolding(input: {
   coHeldFullQtyMillisObserved: bigint;
   coHeldFullQtyMillisInVersion: bigint;
   coHeldFullQtyMillisInMonth: bigint;
+  anyMemberHeldMillisObserved: bigint;
+  anyMemberHeldMillisInVersion: bigint;
+  anyMemberHeldMillisInMonth: bigint;
+  memberQuantityHeldMillisInVersion: bigint;
+  memberQuantityHeldMillisInMonth: bigint;
   observedFirstCoHeldAt: string | null;
   versionFirstCoHeldAt: string | null;
   monthFirstObservedCoHeldAt: string | null;
@@ -230,6 +237,11 @@ function sweepOrderConcurrentHolding(input: {
       coHeldFullQtyMillisObserved: 0n,
       coHeldFullQtyMillisInVersion: 0n,
       coHeldFullQtyMillisInMonth: 0n,
+      anyMemberHeldMillisObserved: 0n,
+      anyMemberHeldMillisInVersion: 0n,
+      anyMemberHeldMillisInMonth: 0n,
+      memberQuantityHeldMillisInVersion: 0n,
+      memberQuantityHeldMillisInMonth: 0n,
       observedFirstCoHeldAt: null,
       versionFirstCoHeldAt: null,
       monthFirstObservedCoHeldAt: null,
@@ -254,6 +266,11 @@ function sweepOrderConcurrentHolding(input: {
   let coHeldFullQtyMillisObserved = 0n;
   let coHeldFullQtyMillisInVersion = 0n;
   let coHeldFullQtyMillisInMonth = 0n;
+  let anyMemberHeldMillisObserved = 0n;
+  let anyMemberHeldMillisInVersion = 0n;
+  let anyMemberHeldMillisInMonth = 0n;
+  let memberQuantityHeldMillisInVersion = 0n;
+  let memberQuantityHeldMillisInMonth = 0n;
   let observedFirstCoHeldAt: string | null = null;
   let versionFirstCoHeldAt: string | null = null;
   let monthFirstObservedCoHeldAt: string | null = null;
@@ -286,24 +303,30 @@ function sweepOrderConcurrentHolding(input: {
 
     const inVersion = t >= versionStartMs && nextT <= effectiveVersionUpperMs;
     const inMonth = t >= monthStartMs && nextT <= effectiveMonthUpperMs;
+    const dur = BigInt(nextT - t);
 
-    // 仅在正时长区间内更新版本峰值与当月峰值，严禁将版本外峰值或零时长瞬态写入峰值。
-    if (inVersion) {
-      for (const vm of versionMembers) {
-        const mKey = `${vm.source.kind}:${vm.source.id}`;
-        const cur = activeQty.get(mKey) ?? 0;
-        if (cur > (versionPeakConcurrentByMember.get(mKey) ?? 0)) {
-          versionPeakConcurrentByMember.set(mKey, cur);
-        }
+    // 沿真实交接事件累计任一成员持有并集时长（totalHeldQty > 0，排除全还再领空档，多成员重叠不重复计订单时长）与成员件时（Σ qty × dur）
+    let totalHeldQty = 0;
+    for (const vm of versionMembers) {
+      const mKey = `${vm.source.kind}:${vm.source.id}`;
+      const cur = activeQty.get(mKey) ?? 0;
+      if (cur > 0) totalHeldQty += cur;
+      if (inVersion && cur > (versionPeakConcurrentByMember.get(mKey) ?? 0)) {
+        versionPeakConcurrentByMember.set(mKey, cur);
+      }
+      if (inMonth && cur > (monthPeakConcurrentByMember.get(mKey) ?? 0)) {
+        monthPeakConcurrentByMember.set(mKey, cur);
       }
     }
-    if (inMonth) {
-      for (const vm of versionMembers) {
-        const mKey = `${vm.source.kind}:${vm.source.id}`;
-        const cur = activeQty.get(mKey) ?? 0;
-        if (cur > (monthPeakConcurrentByMember.get(mKey) ?? 0)) {
-          monthPeakConcurrentByMember.set(mKey, cur);
-        }
+    if (totalHeldQty > 0) {
+      anyMemberHeldMillisObserved += dur;
+      if (inVersion) {
+        anyMemberHeldMillisInVersion += dur;
+        memberQuantityHeldMillisInVersion += dur * BigInt(totalHeldQty);
+      }
+      if (inMonth && inVersion) {
+        anyMemberHeldMillisInMonth += dur;
+        memberQuantityHeldMillisInMonth += dur * BigInt(totalHeldQty);
       }
     }
 
@@ -328,7 +351,6 @@ function sweepOrderConcurrentHolding(input: {
 
     if (!allMembersSufficientHeld) continue;
 
-    const dur = BigInt(nextT - t);
     coHeldFullQtyMillisObserved += dur;
     if (observedFirstCoHeldAt === null) observedFirstCoHeldAt = new Date(t).toISOString();
 
@@ -359,6 +381,11 @@ function sweepOrderConcurrentHolding(input: {
     coHeldFullQtyMillisObserved,
     coHeldFullQtyMillisInVersion,
     coHeldFullQtyMillisInMonth,
+    anyMemberHeldMillisObserved,
+    anyMemberHeldMillisInVersion,
+    anyMemberHeldMillisInMonth,
+    memberQuantityHeldMillisInVersion,
+    memberQuantityHeldMillisInMonth,
     observedFirstCoHeldAt,
     versionFirstCoHeldAt,
     monthFirstObservedCoHeldAt,
@@ -424,15 +451,31 @@ export function buildCompositionFulfillment(input: {
         : "month_window_only";
 
   const memberByTargetKey = new Map<string, CompositionAccountingMember>();
-  const taxBasisByMember = new Map<string, CompositionTaxBasis>();
   for (const m of members) {
     memberByTargetKey.set(m.source.kind === "lot" ? `lot:${m.source.id}` : m.source.id, m);
-    const mKey = `${m.source.kind}:${m.source.id}`;
-    const firstTb = m.groups[0]?.taxBasis ?? m.entries[0]?.taxBasis ?? "unspecified";
-    taxBasisByMember.set(mKey, firstTb);
   }
 
-  // 请求内索引 1：按 orderId + memberKey 聚合当月成员已归属/待归属条目
+  // 请求内索引 1：按 orderId + memberKey 及原凭证 taxBasis 聚合当月成员已归属/待归属条目（绝不按单成员单一税口径串组！）
+  type MonthOrderTaxBucket = {
+    taxBasis: CompositionTaxBasis;
+    attributedRents: number[];
+    attributedRentReductions: number[];
+    unassignedRents: number[];
+    attributedReceived: number[];
+    attributedRefunded: number[];
+    attributedVoided: number[];
+    unassignedReceived: number[];
+    unassignedRefunded: number[];
+    unassignedVoided: number[];
+    unassignedBuckets: Map<string, {
+      metric: AssetPeriodMetric;
+      currency: string | null;
+      taxBasis: CompositionTaxBasis;
+      reason: string;
+      count: number;
+      amounts: number[];
+    }>;
+  };
   const monthMemberOrderEntries = new Map<string, {
     attributedRents: number[];
     attributedRentReductions: number[];
@@ -443,6 +486,7 @@ export function buildCompositionFulfillment(input: {
     unassignedReceived: number[];
     unassignedRefunded: number[];
     unassignedVoided: number[];
+    byTaxBasis: Map<CompositionTaxBasis, MonthOrderTaxBucket>;
   }>();
   const ensureMonthBucket = (key: string) => {
     let b = monthMemberOrderEntries.get(key);
@@ -457,30 +501,88 @@ export function buildCompositionFulfillment(input: {
         unassignedReceived: [],
         unassignedRefunded: [],
         unassignedVoided: [],
+        byTaxBasis: new Map(),
       };
       monthMemberOrderEntries.set(key, b);
     }
     return b;
+  };
+  const ensureMonthTaxBucket = (
+    parent: ReturnType<typeof ensureMonthBucket>,
+    taxBasis: CompositionTaxBasis,
+  ): MonthOrderTaxBucket => {
+    let tb = parent.byTaxBasis.get(taxBasis);
+    if (!tb) {
+      tb = {
+        taxBasis,
+        attributedRents: [],
+        attributedRentReductions: [],
+        unassignedRents: [],
+        attributedReceived: [],
+        attributedRefunded: [],
+        attributedVoided: [],
+        unassignedReceived: [],
+        unassignedRefunded: [],
+        unassignedVoided: [],
+        unassignedBuckets: new Map(),
+      };
+      parent.byTaxBasis.set(taxBasis, tb);
+    }
+    return tb;
   };
   for (const m of members) {
     const mKey = `${m.source.kind}:${m.source.id}`;
     for (const e of m.entries) {
       if (e.source !== "order") continue;
       const b = ensureMonthBucket(`${e.sourceId}\u0000${mKey}`);
+      const tb = ensureMonthTaxBucket(b, e.taxBasis);
       if (e.metric === "rent") {
         b.attributedRents.push(e.amount);
-        if (e.key.startsWith('["reduction",')) b.attributedRentReductions.push(e.amount);
-      } else if (e.metric === "received") b.attributedReceived.push(e.amount);
-      else if (e.metric === "refunded") b.attributedRefunded.push(e.amount);
-      else if (e.metric === "voided") b.attributedVoided.push(e.amount);
+        tb.attributedRents.push(e.amount);
+        if (e.key.startsWith('["reduction",')) {
+          b.attributedRentReductions.push(e.amount);
+          tb.attributedRentReductions.push(e.amount);
+        }
+      } else if (e.metric === "received") {
+        b.attributedReceived.push(e.amount);
+        tb.attributedReceived.push(e.amount);
+      } else if (e.metric === "refunded") {
+        b.attributedRefunded.push(e.amount);
+        tb.attributedRefunded.push(e.amount);
+      } else if (e.metric === "voided") {
+        b.attributedVoided.push(e.amount);
+        tb.attributedVoided.push(e.amount);
+      }
     }
     for (const u of m.unassigned) {
       if (u.entry.source !== "order") continue;
       const b = ensureMonthBucket(`${u.entry.sourceId}\u0000${mKey}`);
-      if (u.entry.metric === "rent") b.unassignedRents.push(u.entry.amount);
-      else if (u.entry.metric === "received") b.unassignedReceived.push(u.entry.amount);
-      else if (u.entry.metric === "refunded") b.unassignedRefunded.push(u.entry.amount);
-      else if (u.entry.metric === "voided") b.unassignedVoided.push(u.entry.amount);
+      const tb = ensureMonthTaxBucket(b, u.entry.taxBasis);
+      if (u.entry.metric === "rent") {
+        b.unassignedRents.push(u.entry.amount);
+        tb.unassignedRents.push(u.entry.amount);
+      } else if (u.entry.metric === "received") {
+        b.unassignedReceived.push(u.entry.amount);
+        tb.unassignedReceived.push(u.entry.amount);
+      } else if (u.entry.metric === "refunded") {
+        b.unassignedRefunded.push(u.entry.amount);
+        tb.unassignedRefunded.push(u.entry.amount);
+      } else if (u.entry.metric === "voided") {
+        b.unassignedVoided.push(u.entry.amount);
+        tb.unassignedVoided.push(u.entry.amount);
+      }
+      const uk = JSON.stringify([u.entry.metric, m.currency ?? "", u.entry.taxBasis, u.reason]);
+      const ub = tb.unassignedBuckets.get(uk) ?? {
+        metric: u.entry.metric,
+        currency: m.currency ?? null,
+        taxBasis: u.entry.taxBasis,
+        reason: u.reason,
+        count: 0,
+        amounts: [],
+      };
+      ub.count += 1;
+      ub.amounts.push(u.entry.amount);
+      tb.unassignedBuckets.set(uk, ub);
     }
   }
 
@@ -875,6 +977,8 @@ export function buildCompositionFulfillment(input: {
     let anyPartialReturnAsOfCutoff = false;
     let anyExchangeInMonth = false;
     let anyStaggeredReturnAsOfCutoff = false;
+    let anyLateRecordedHandover = false;
+    let anyHandoverRecordedAfterFrozen = false;
     let crossesVersionBoundary = false;
     let closedAfterPickup = false;
     let pickupAfterCloseOnly = false;
@@ -975,9 +1079,32 @@ export function buildCompositionFulfillment(input: {
         if (!Number.isFinite(pMs) || pMs >= observationEndMs) continue;
 
         const rawRMs = row.returned ? Date.parse(row.returned.occurredAt) : null;
+        const effRMs = rawRMs !== null && Number.isFinite(rawRMs) && rawRMs <= observationEndMs ? rawRMs : observationEndMs;
+        // 忽略 0ms 无效持有行，确保期初延续 + 本月新领 === 本月新还 + 期末在租恒等勾稽
+        if (effRMs <= pMs) continue;
         const returnedByCutoff = rawRMs !== null && Number.isFinite(rawRMs) && rawRMs <= observationEndMs;
         const returnedBeforeMonthStart = returnedByCutoff && rawRMs! <= monthStartMs;
-        const returnedInMonth = returnedByCutoff && rawRMs! > monthStartMs && rawRMs! <= observationEndMs;
+        const returnedInMonth = returnedByCutoff && (pMs >= monthStartMs ? rawRMs! >= monthStartMs : rawRMs! > monthStartMs) && rawRMs! <= observationEndMs;
+
+        // 标注迟录归还/交接与冻结快照后登记的交接，提醒经营者区分发生时间与登记时间
+        const returnRecordedMs = row.returned?.recordedAt ? Date.parse(row.returned.recordedAt) : null;
+        if (returnRecordedMs !== null && Number.isFinite(returnRecordedMs) && returnRecordedMs > monthEndMs) {
+          anyLateRecordedHandover = true;
+        }
+        const frozenSnapIso = basis === "adjusted"
+          ? (b.member.adjustedSnapshotObservedAt ?? b.member.closedSnapshotObservedAt)
+          : basis === "closed"
+            ? b.member.closedSnapshotObservedAt
+            : null;
+        if (frozenSnapIso) {
+          const frozenMs = Date.parse(frozenSnapIso);
+          if (
+            (returnRecordedMs !== null && Number.isFinite(returnRecordedMs) && returnRecordedMs > frozenMs)
+            || (row.allocationUpdatedAt && Date.parse(row.allocationUpdatedAt) > frozenMs)
+          ) {
+            anyHandoverRecordedAfterFrozen = true;
+          }
+        }
 
         minPickupMs = Math.min(minPickupMs, pMs);
         if (closedAtMs === null || pMs < closedAtMs) allPickupsAfterClose = false;
@@ -1145,6 +1272,11 @@ export function buildCompositionFulfillment(input: {
           coHeldFullQtyMillisObserved: 0n,
           coHeldFullQtyMillisInVersion: 0n,
           coHeldFullQtyMillisInMonth: 0n,
+          anyMemberHeldMillisObserved: 0n,
+          anyMemberHeldMillisInVersion: 0n,
+          anyMemberHeldMillisInMonth: 0n,
+          memberQuantityHeldMillisInVersion: 0n,
+          memberQuantityHeldMillisInMonth: 0n,
           observedFirstCoHeldAt: null,
           versionFirstCoHeldAt: null,
           monthFirstObservedCoHeldAt: null,
@@ -1257,6 +1389,8 @@ export function buildCompositionFulfillment(input: {
     if (anyPartialReturnAsOfCutoff) evidenceNotes.push("has_partial_return_split");
     if (anyStaggeredReturnAsOfCutoff) evidenceNotes.push("has_staggered_member_return");
     if (anyExchangeInMonth) evidenceNotes.push("has_physical_exchange");
+    if (anyLateRecordedHandover) evidenceNotes.push("has_late_recorded_handover");
+    if (anyHandoverRecordedAfterFrozen) evidenceNotes.push("handover_recorded_after_frozen_snapshot");
     if (crossesVersionBoundary) evidenceNotes.push("crosses_composition_revision_between_pickup_and_return");
     if (closedAfterPickup) evidenceNotes.push("composition_closed_during_order");
     if (hasNonCompositionLines) evidenceNotes.push("order_contains_other_assets");
@@ -1404,6 +1538,94 @@ export function buildCompositionFulfillment(input: {
         if (regBelow) stat.gaps.add("registered_below_kit_requirement");
       }
 
+      // 严格按原凭证税口径分列当月租金与资金明细，防止同成员其他来源（如养护单）税口径串组
+      const financialsByTaxBasis: CompositionOrderMemberTaxBasisBreakdown[] = [];
+      if (mb && mb.byTaxBasis.size > 0) {
+        const sortedTbs = [...mb.byTaxBasis.keys()].sort();
+        for (const tbKey of sortedTbs) {
+          const tb = mb.byTaxBasis.get(tbKey)!;
+          const tbConfirmedRent = isFrozenBasis
+            ? sumNullable([...tb.attributedRents, ...tb.unassignedRents])
+            : sortedTbs.length === 1 && tbKey === "unspecified" && b.monthRents.length > 0
+              ? sumNullable(b.monthRents)
+              : sumNullable([...tb.attributedRents, ...tb.unassignedRents]);
+          const tbAttributedRent = sumNullable(tb.attributedRents);
+          const tbUnassignedRent = sumNullable(tb.unassignedRents);
+          const tbReceived = isFrozenBasis
+            ? sumNullable([...tb.attributedReceived, ...tb.unassignedReceived])
+            : b.cashTimingUnknown && !tb.attributedReceived.length && !tb.unassignedReceived.length
+              ? null
+              : tb.attributedReceived.length || tb.unassignedReceived.length
+                ? sumNullable([...tb.attributedReceived, ...tb.unassignedReceived])
+                : sortedTbs.length === 1 && tbKey === "unspecified"
+                  ? sumNullable(b.monthReceived)
+                  : null;
+          const tbRefunded = isFrozenBasis
+            ? sumNullable([...tb.attributedRefunded, ...tb.unassignedRefunded])
+            : b.cashTimingUnknown && !tb.attributedRefunded.length && !tb.unassignedRefunded.length
+              ? null
+              : tb.attributedRefunded.length || tb.unassignedRefunded.length
+                ? sumNullable([...tb.attributedRefunded, ...tb.unassignedRefunded])
+                : sortedTbs.length === 1 && tbKey === "unspecified"
+                  ? sumNullable(b.monthRefunded)
+                  : null;
+          const tbVoided = isFrozenBasis
+            ? sumNullable([...tb.attributedVoided, ...tb.unassignedVoided])
+            : b.cashTimingUnknown && !tb.attributedVoided.length && !tb.unassignedVoided.length
+              ? null
+              : tb.attributedVoided.length || tb.unassignedVoided.length
+                ? sumNullable([...tb.attributedVoided, ...tb.unassignedVoided])
+                : sortedTbs.length === 1 && tbKey === "unspecified"
+                  ? sumNullable(b.monthVoided)
+                  : null;
+          const tbNetCash =
+            !b.cashTimingUnknown && (tbReceived !== null || tbRefunded !== null || tbVoided !== null)
+              ? sumMoney([tbReceived ?? 0, -(tbRefunded ?? 0), -(tbVoided ?? 0)])
+              : null;
+          financialsByTaxBasis.push({
+            taxBasis: tbKey,
+            confirmedRent: tbConfirmedRent,
+            attributedRent: tbAttributedRent,
+            unassignedRent: tbUnassignedRent,
+            receivedCash: tbReceived,
+            refundedCash: tbRefunded,
+            voidedCash: tbVoided,
+            netCash: tbNetCash,
+            cashTimingUnknown: b.cashTimingUnknown,
+            unassignedByMetric: [...tb.unassignedBuckets.values()]
+              .map(u => ({
+                metric: u.metric,
+                currency: u.currency,
+                taxBasis: u.taxBasis,
+                reason: u.reason,
+                count: u.count,
+                amount: sumNullable(u.amounts),
+              }))
+              .sort((x, y) => x.metric.localeCompare(y.metric) || x.reason.localeCompare(y.reason)),
+          });
+        }
+      } else if (
+        currentMonthRent !== null
+        || currentMonthReceived !== null
+        || currentMonthRefunded !== null
+        || currentMonthVoided !== null
+        || b.cashTimingUnknown
+      ) {
+        // 原订单行本身不含独立税口径字段时归入 unspecified，绝不借用养护单等其他凭证的税口径
+        financialsByTaxBasis.push({
+          taxBasis: "unspecified",
+          confirmedRent: currentMonthRent,
+          attributedRent: currentMonthAttributedRent,
+          unassignedRent: currentMonthUnassignedRent,
+          receivedCash: currentMonthReceived,
+          refundedCash: currentMonthRefunded,
+          voidedCash: currentMonthVoided,
+          netCash: currentMonthNetCash,
+          cashTimingUnknown: b.cashTimingUnknown,
+          unassignedByMetric: windowUnassignedByMetric.filter(u => u.taxBasis === "unspecified"),
+        });
+      }
+
       return {
         kind: b.member.source.kind,
         id: b.member.source.id,
@@ -1448,6 +1670,7 @@ export function buildCompositionFulfillment(input: {
         windowAttributedRefunded,
         windowAttributedVoided,
         windowUnassignedByMetric,
+        financialsByTaxBasis,
         confirmedRent: currentMonthRent,
         rentReduction: currentMonthRentReduction,
         receivedCash: currentMonthReceived,
@@ -1457,6 +1680,19 @@ export function buildCompositionFulfillment(input: {
         attributedToComposition: attributionCoverage === "all_lines_attributed",
       };
     });
+
+    // 精准判定本订单的持有时长证据状态（区分真实零、部分覆盖与缺证）
+    const membersWithHandover = orderMembers.filter(m => m.handoverStatus !== "unverified_missing").length;
+    const holdingEvidenceStatus: CompositionHoldingEvidenceStatus =
+      handoverStatus !== "loaded"
+        ? "missing"
+        : hasCashOnlyInMonth && !hasScopedHandoverConflict
+          ? "verified"
+          : membersWithHandover === 0
+            ? "missing"
+            : membersWithHandover === orderMembers.length && !hasScopedHandoverConflict && orderHandoverGaps.size === 0
+              ? "verified"
+              : "partial";
 
     orderRecords.push({
       orderId,
@@ -1488,6 +1724,12 @@ export function buildCompositionFulfillment(input: {
       coHeldFullQtyMillisInVersion: coHold.coHeldFullQtyMillisInVersion.toString(),
       coHeldFullQtyMillisInMonth: coHold.coHeldFullQtyMillisInMonth.toString(),
       coHeldFullQtyMillisObserved: coHold.coHeldFullQtyMillisObserved.toString(),
+      holdingEvidenceStatus,
+      anyMemberHeldMillisInMonth: holdingEvidenceStatus === "missing" ? null : coHold.anyMemberHeldMillisInMonth.toString(),
+      anyMemberHeldMillisInVersion: holdingEvidenceStatus === "missing" ? null : coHold.anyMemberHeldMillisInVersion.toString(),
+      anyMemberHeldMillisObserved: holdingEvidenceStatus === "missing" ? null : coHold.anyMemberHeldMillisObserved.toString(),
+      memberQuantityHeldMillisInMonth: holdingEvidenceStatus === "missing" ? null : coHold.memberQuantityHeldMillisInMonth.toString(),
+      memberQuantityHeldMillisInVersion: holdingEvidenceStatus === "missing" ? null : coHold.memberQuantityHeldMillisInVersion.toString(),
       firstCoHeldAt: versionFirstCoHeldAt,
       orderFirstCoHeldAt,
       versionFirstCoHeldAt,
@@ -1612,7 +1854,7 @@ export function buildCompositionFulfillment(input: {
     verifiedWholeKitCount = null;
   }
 
-  const splitKitContribution = buildSplitKitContribution(orderRecords, taxBasisByMember);
+  const splitKitContribution = buildSplitKitContribution(orderRecords);
 
   return {
     verifiedWholeKitCount,

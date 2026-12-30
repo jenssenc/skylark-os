@@ -29,6 +29,8 @@ import { assertPublishedRentalCategoryIdentities, rentalCategoryIdentityOptions,
   type RentalCategoryIdentityReader } from "./category-identity";
 import { createRentalIndustryEntitlement } from "./industry-entitlements";
 import { createWaitlistApplication, type WaitlistApplication } from "./waitlist-application";
+import { RecurringRentalApplication } from "./recurring-rental-application";
+import { PreventiveMaintenanceApplication } from "./preventive-maintenance-application";
 
 type Transaction = Prisma.TransactionClient;
 type IntegrationInput = RentalIntegrationFoundationDependencies;
@@ -80,6 +82,8 @@ export interface RentalApplication {
   readonly orderConfirmation: RentalOrderConfirmationService<Transaction>;
   readonly client: ReturnType<typeof createRentalClientApplications>;
   readonly waitlist: WaitlistApplication;
+  readonly cycles: RecurringRentalApplication;
+  readonly preventive: PreventiveMaintenanceApplication;
   readonly exchangePreview: RentalExchangePreviewService<Transaction>;
   readonly enterprise: ReturnType<typeof createRentalEnterpriseApplications>;
   readonly exchangeInspectionMedia: ReturnType<typeof createRentalExchangeInspectionMedia>;
@@ -169,6 +173,9 @@ export function createRentalApplication(input: {
     wechatTransport: integrations.wechatTransport, operationLog });
   const waitlist: WaitlistApplication = createWaitlistApplication({ database, primary, client, customers, integrations, foundation, authSource, secrets },
     industryEntitlement, workerAuthority);
+  const cycles = new RecurringRentalApplication({ database, foundation, client, customers },industryEntitlement);
+  const preventive = new PreventiveMaintenanceApplication({ database, foundation, primary,
+    fileAccess: integrations.fileAccess, entitlement: industryEntitlement });
   const workers = createRentalApplicationParticipants<Transaction>({ database, facts: foundation.coreFacts, ...primary,
     idempotent: foundation.idempotent, serviceCapacities: foundation.serviceCapacities,
     corporateSettlement: customers.corporateSettlement, payments: integrations.payments, scanWaitlist: waitlist.scan,
@@ -187,6 +194,8 @@ export function createRentalApplication(input: {
     confirmation: orderConfirmation, quoteFacts: foundation.businessFacts, originalResults: foundation.idempotent });
   return Object.freeze({ database, configuration, foundation, authSource, auth, tenantAppearance, accountAppearance,
     secrets, operationLog, customers, primary, integrations, workers, orderConfirmation, client, waitlist,
+    cycles,
+    preventive,
     exchangePreview, enterprise, exchangeInspectionMedia, aiSources, subscriptions, officialCalendarSources, category,
     aiMode: input.aiMode, failureEvents: participants.failures });
 }

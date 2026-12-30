@@ -80,11 +80,15 @@ const chosen = { quoteOperationId: op, orderOperationId: op, quotedAt: at, selec
 const chosenRequired = ["quoteOperationId","quotedAt","demand","candidate","quote","stage"];
 const choice = { oneOf: [obj({ ...chosen, source: values("instant") }, [...chosenRequired,"source"]),
   obj({ ...chosen, source: values("intent"), intentId: id, revision: positive }, [...chosenRequired,"source","intentId","revision"])] };
+const reductions = arrayOf(obj({ sequence: positive, appliedAt: at, items: arrayOf(obj({
+  lineId: { ...id, description: "原订单行号，不能当作原需求行号。" }, quantity: positive,
+  itemGroupId: id, originalQuantity: positive }, ["lineId","quantity"])) }));
 const progress = obj({ observedAt: at, orderNo: text, status: text, startAt: at, endAt: at, effectiveEndAt: at,
   carrierRentalStartAt: at, carrierRentalDueAt: at, cancelledAt: at, completedAt: at, cancellation: values("payment_timeout","cancelled","unknown"),
   pickups: arrayOf(obj({ batchId: id, sourceAllocationId: id, orderLineId: id, quantity: positive, pickedUpAt: at, recordedAt: at })),
   returns: arrayOf(obj({ allocationId: id, batchId: id, sourceAllocationId: id, orderLineId: id, quantity: positive, returnedAt: at })),
   warehouseReceipts: arrayOf(obj({ receiptId: id, itemGroupId: id, quantity: positive, receivedAt: at })),
+  reductions: { ...reductions, description: "本人原单部分取消。仅按已生效变更和收据列明，缺省时不可推断为未撤行。" },
   evidenceComplete: { ...bool, description: "只表示履约原件完整性，不表示订单已履约。旧原件缺失或超出有界读取时为 false；空数组不证明尚未取还。" } },
   ["observedAt","orderNo","status","startAt","endAt","pickups","returns","warehouseReceipts","evidenceComplete"]);
 const notice = { opportunityId: id, revision: positive, observedAt: at, expiresAt: at, reason: values(...WAITLIST_NOTICE_REASONS), acceptedAt: at, deliveredAt: at, openedAt: at,
@@ -104,6 +108,7 @@ const nullable = (shape: SchemaObject) => ({ ...shape, nullable: true });
 const inventoryLine = { lineId: id, itemGroupId: id, quantity: positive, unit: nullable(text), status: values("satisfied","blocked","unknown") };
 const grouped = { source: values("instant","intent"), currency: values(...RENTAL_CURRENCY_CODES), taxRate: number, quoted: number, ordered: nullable(number) };
 const origin = { orderId: id, kind: values("original","reschedule","location","substitute"), observedAt: at, selection: choice,
+  associationPending: { ...chosen.associationPending, description: "原单已成立，候补关联待补齐。只能核原单。" },
   selectionUnavailable: { ...bool, enum: [true], description: "原成交可核，旧选择细节缺证；不能由当前匹配结果补造。" }, progress };
 const stage = values("quoted","converted","cancelled");
 const model = { itemGroupId: id, locationId: id };
@@ -123,12 +128,15 @@ const modelImpact = obj({ ...model, intentIds: arrayOf(id), affectedIntentIds: a
 const modelAmounts = { currency: grouped.currency, taxBasis: values(...ASSET_REPORT_TAX_BASES), rent: nullable(number),
   maintenance: nullable(number), expense: nullable(number), contribution: nullable(number), netCash: nullable(number), afterDepreciation: nullable(number) };
 const operatingAsset = obj({ ...modelAmounts, target: obj({ kind: values("asset","lot"), id }), label: text, gaps: arrayOf(text),
+  ledgerMonth: { ...text, description: "本期最后一个计入经营对比的营业月" },
+  restructuredAt: { ...nullable(at), description: "原批次拆并的实际时点。历史发生额计一次，期末回本由后继批次核对。" },
   payback: nullable(obj({ status: values("incomplete","not_applicable","uncovered","covered","uncovered_again"),
     firstCoveredAt: nullable({ ...text, format: "date" }), investment: nullable(number), netReturned: nullable(number), remaining: nullable(number) }))
 } satisfies Record<keyof WaitlistAssetResult,SchemaObject>);
 const operating = obj({ ...model, startAt: at, endAt: at, time: arrayOf(ASSET_TIME_SUMMARY_SCHEMA), gaps: arrayOf(text),
   financeFromMonth: nullable(text), financeThroughMonth: nullable(text), assets: arrayOf(operatingAsset),
-  totals: arrayOf(obj({ ...modelAmounts, targets: count, incomplete: count, covered: count, uncovered: count, paybackPending: count }))
+  totals: arrayOf(obj({ ...modelAmounts, targets: count, incomplete: count, restructured: count, covered: count, uncovered: count,
+    paybackPending: count, paybackNotApplicable: count }))
 } satisfies Record<keyof WaitlistOperatingView,SchemaObject>);
 const part = obj({ lineId: id, itemGroupId: id, quantity: positive });
 const salePlan = obj({ observedAt: at, sameQueue: bool, originalLocationId: id, locationId: id, returnLocationId: id,
@@ -198,9 +206,10 @@ export const WAITLIST_SCHEMAS: Record<string, SchemaObject> = {
       attributedCash: nullable(number) })) }),
   WaitlistConversionQuery: obj({ period, source: grouped.source, intentId: id, stage, page: list.page, pageSize: list.pageSize }, ["period"]),
   WaitlistConversionPage: obj({ period, page: list.page, pageSize: list.pageSize, total: count, items: arrayOf(obj({
-    ...origin, source: grouped.source, intentId: id, revision: positive, quoteId: id, quotedAt: at, quoteExpiresAt: at, stage,
+    orderId: id, kind: origin.kind, observedAt: at, source: grouped.source, intentId: id, revision: positive, quoteId: id, quotedAt: at, quoteExpiresAt: at, stage,
+    orderCreatedAt: { ...at, description: "原订单成立时点，可早于候补关联。" },
     convertedAt: at, cancelledAt: at, cancellation: values("payment_timeout","cancelled","unknown"),
-    reductions: arrayOf(obj({ sequence: positive, appliedAt: at, items: arrayOf(obj({ lineId: id, quantity: positive })) }))
+    reductions
   }, ["source","kind","observedAt","quoteId","quotedAt","quoteExpiresAt","stage","reductions"])) }),
   WaitlistStatistics: obj({ period, registered: count, converted: count, conversionRate: { ...number, nullable: true }, active: count, paused: count, cancelled: count,
     expired: count, cancelledOrders: count, opportunities: count, accepted: count, delivered: count, opened: count, quotes: count, orders: count,

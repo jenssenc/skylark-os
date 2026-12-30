@@ -12,10 +12,10 @@ import { ASSET_PERIOD_ACTIONS, assetPeriodTarget, periodMonth, type AssetPeriodA
   type AssetPeriodReceipt, type AssetPeriodTarget, type AssetPeriodView, type AssetReportRow } from "@rental-os/rental-core";
 import { businessDateKey, isValidTimeZone } from "@rental-os/rental-core/business-day";
 import { useAssetOperation } from "./useAssetOperation";
-import { assetPeriodLocation, rentalAssetLocation, RENTAL_CATALOG_PAGES } from "./pages";
+import { assetPeriodLocation, assetPeriodTab, rentalAssetLocation, RENTAL_CATALOG_PAGES } from "./pages";
 import type { RentalCatalogPageContext } from "./page-context";
 import { AssetPeriodEditor, periodActions, type PeriodEdit } from "./AssetPeriodEditor";
-import { AssetPeriodLedger } from "./AssetPeriodLedger";
+import { AssetPeriodLedger, PERIOD_LEDGER_FILTER_KEYS } from "./AssetPeriodLedger";
 import { AssetAccountingReport } from "./AssetAccountingReport";
 import { AssetTimeReportPanel } from "./AssetTimeReport";
 import { canReadUtilization } from "./UtilizationPanel";
@@ -65,6 +65,7 @@ export function AssetAccountingPage(context: RentalCatalogPageContext) {
     // 同月同口径内查看金额明细仍绑定汇总选中的关期版本，不能随核算项切换读到新调整。
     const changedMonth = Object.hasOwn(patch, "month") && patch.month !== month;
     const changedBasis = Object.hasOwn(patch, "tab") && patch.tab !== params.get("tab");
+    if (changedMonth) for (const key of PERIOD_LEDGER_FILTER_KEYS) next.delete(key);
     if (!target || changedMonth || changedBasis) {
       next.delete("reportVersion");
       next.delete("reportAt");
@@ -149,6 +150,8 @@ function Accounting({ context, target, month, timeZone, params, change }: Props)
     next.delete("reportVersion");
     next.delete("reportAt");
     next.set("month", selectedMonth);
+    if (!subject || !target || !same(subject, target) || selectedMonth !== month)
+      for (const key of PERIOD_LEDGER_FILTER_KEYS) next.delete(key);
     if (tab) next.set("tab", tab);
     else next.delete("tab");
     if (metric) next.set("metric", metric);
@@ -214,7 +217,11 @@ function Accounting({ context, target, month, timeZone, params, change }: Props)
     { id: "list", label: { default: t("返回经营台") }, kind: "open", slot: "navigation", open: () => navigate() },
     { id: "source", label: { default: t(target.kind === "lot" ? "经营批次详情" : "经营档案") }, kind: "open", permissions: backPermissions, open: () => {
       original.check();
-      if (host.canAccess("rental", backPermissions)) host.navigate(resolveCorePageLocation(host.pages, back) + (target.kind === "asset" ? "?tab=operating" : "?month=" + month));
+      const search = new URLSearchParams({ month, ...(target.kind === "asset" && { tab: "operating" }) });
+      const tab = assetPeriodTab(params);
+      if (tab) search.set("accountingTab", tab);
+      if (host.canAccess("rental", backPermissions)) host.navigate(resolveCorePageLocation(host.pages, back) + "?"
+        + search);
     } },
     { id: "refresh", label: { default: t("刷新") }, kind: "command", slot: "tools", pending: query.isFetching, disabled: !!editing, execute: refresh },
     ...(canExport() ? [{ id: "export", label: { default: t("导出经营核对") }, kind: "command" as const, execute: download, disabled: !!editing }] : [])
@@ -239,7 +246,8 @@ function Accounting({ context, target, month, timeZone, params, change }: Props)
           {!target && report && <AssetAccountingReport context={context} month={month} params={params} change={change}
             navigate={navigate} check={original.check} protect={original.protect} />}
           {!target && utilization && (canReadTime
-            ? <AssetTimeReportPanel context={context} month={month} timeZone={timeZone} check={original.check} protect={original.protect} />
+            ? <AssetTimeReportPanel context={context} month={month} timeZone={timeZone} params={params} change={change}
+                check={original.check} protect={original.protect} />
             : <Alert type="warning" title={t("经营读取受限")} />)}
         </RecordDetailStack>
       </ContentTransition>
@@ -257,6 +265,7 @@ function Accounting({ context, target, month, timeZone, params, change }: Props)
               { key: "activated", label: t("启用时间"), value: at(view.activatedAt) }, { key: "exited", label: t("退出时间"), value: at(view.exitedAt) }
             ]} />
             <AssetPeriodLedger context={context} view={view} tabKey={params.get("tab")} metricKey={params.get("metric")}
+              params={params} change={change}
               fromOrder={params.get("fromOrder")} fromExit={params.get("fromExit")} entryKey={params.get("entry")} serviceMonth={params.get("serviceMonth")}
               selectTab={(tab, selected = month, metric) => change({ tab, month: selected, metric })}
               can={can} disabled={disabled} check={() => check(view)} open={edit => {
@@ -285,29 +294,42 @@ function Directory({ context, params, change, navigate }: Pick<Props, "context" 
     queryFn: async ({ signal }) => {
       if (kind === "asset") {
         const rows = await api.assets({ signal });
-        return { rows: rows.map(row => ({ id: row.id, name: row.assetNo, location: row.locationName, product: row.itemGroupName, quantity: row.serialNo })), next: null };
+        return { rows: rows.map(row => ({ id: row.id, name: row.assetNo, locationId: row.locationId, location: row.locationName, product: row.itemGroupName, quantity: row.serialNo })), next: null };
       }
       const page = await api.operatingLots({ after }, { signal });
-      return { rows: page.rows.map(row => ({ id: row.id, name: row.label, location: row.locationId, product: row.itemGroupId, quantity: row.quantity + " " + row.unit })), next: page.nextAfter };
+      return { rows: page.rows.map(row => ({ id: row.id, name: row.label, locationId: row.locationId, location: row.locationId, product: row.itemGroupId, quantity: row.quantity + " " + row.unit })), next: page.nextAfter };
     } });
   if (!assets && !lots) return <Alert type="warning" title={t("经营对象目录读取受限")} />;
   const data = query.isSuccess && !query.isPlaceholderData && query.fetchStatus === "idle" ? query.data : undefined;
   const keyword = params.get("q") ?? "", location = params.get("place");
-  const rows = data?.rows.filter(row => (!location || location === row.location) && [row.id, row.name, row.product, row.quantity].some(value => value?.toLowerCase().includes(keyword.trim().toLowerCase())));
+  const locations = [...new Map(data?.rows.map(row => [row.locationId, row.location]))].map(([value, name]) => ({ value, name }));
+  // 旧单件目录链接按名称筛选，只在当前目录能够唯一对应地点时兼容。
+  const namedLocations = locations.filter(row => row.name === location);
+  const selectedLocation = locations.find(row => row.value === location) ?? (namedLocations.length === 1 ? namedLocations[0] : undefined);
+  const locationId = kind === "lot" ? location : selectedLocation?.value;
+  const invalidLocation = !!data && kind === "asset" && !!location && !locationId;
+  const rows = data?.rows.filter(row => (!location || locationId === row.locationId) && [row.id, row.name, row.product, row.quantity].some(value => value?.toLowerCase().includes(keyword.trim().toLowerCase())));
+  const requestedPage = Number(params.get("directoryPage") ?? 1);
+  const page = Number.isSafeInteger(requestedPage) && requestedPage > 0
+    ? Math.min(requestedPage, Math.max(1, Math.ceil((rows?.length ?? 0) / 20))) : 1;
   return <RecordDetailStack>
     <ListFilterBar>
-      {assets && lots && <Segmented value={kind} onChange={value => change({ type: String(value), after: undefined, q: undefined, place: undefined })}
+      {assets && lots && <Segmented value={kind} onChange={value => change({ type: String(value), after: undefined, q: undefined, place: undefined, directoryPage: undefined })}
         options={[{ value: "asset", label: t("单件资产") }, { value: "lot", label: t("经营批次") }]} />}
       <ListFilterItem width="search"><Input aria-label={t("查找经营对象")} placeholder={t(kind === "lot" ? "在本页查找批次或商品" : "查找资产、商品或序列号")}
-        allowClear value={keyword} onChange={event => change({ q: event.target.value })} /></ListFilterItem>
-      <ListFilterItem><Select allowClear aria-label={t("地点")} placeholder={t("全部地点")} value={location ?? undefined}
-        options={[...new Set(data?.rows.map(row => row.location))].map(value => ({ value, label: value }))} onChange={place => change({ place })} /></ListFilterItem>
+        allowClear value={keyword} onChange={event => change({ q: event.target.value, directoryPage: undefined })} /></ListFilterItem>
+      <ListFilterItem><Select allowClear aria-label={t("地点")} placeholder={t("全部地点")} value={locationId ?? location ?? undefined}
+        options={locations.map(({ value, name }) => ({ value, label: name === value ? name : name + " · " + value }))}
+        onChange={place => change({ place, directoryPage: undefined })} /></ListFilterItem>
     </ListFilterBar>
+    {invalidLocation && <Alert type="warning" title={t("原地点筛选无法唯一定位，请重新选择地点。")} />}
     <QueryState loading={query.isPending} error={query.error} onRetry={() => query.refetch({ throwOnError: true })}>
       <Table dataSource={rows} rowKey="id" loading={query.isFetching} onRefresh={() => query.refetch({ throwOnError: true })}
-        scroll={{ x: "max-content" }} pagination={kind === "lot" ? false : { pageSize: 20 }} columns={[
+        scroll={{ x: "max-content" }} pagination={kind === "lot" ? false : { current: page, pageSize: 20, showSizeChanger: false,
+          onChange: page => change({ directoryPage: page > 1 ? String(page) : undefined }) }} columns={[
           { title: t("经营对象"), render: (_, row) => <DataTableText primary={row.name} secondary={row.id} /> },
-          { title: t("商品"), dataIndex: "product" }, { title: t("地点"), dataIndex: "location" },
+          { title: t("商品"), dataIndex: "product" }, { title: t("地点"), render: (_, row) => <DataTableText
+            primary={row.location} secondary={row.location !== row.locationId ? row.locationId : undefined} /> },
           { title: t(kind === "lot" ? "登记数量" : "序列号"), dataIndex: "quantity" },
           { title: t("操作"), render: (_, row) => <Button onClick={() => navigate({ kind, id: row.id })}>{t("经营核对")}</Button> }
         ]} />

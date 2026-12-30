@@ -437,8 +437,10 @@ export function CompositionTrendSection({
   }, [revisionOptions, effectiveSwapBaseRev, effectiveSwapTargetRev]);
 
   const SWAP_WARNING_LABELS: Record<string, string> = {
-    unequal_operating_duration: "两版有效经营天数不等，建议结合每 30 天折算口径对比",
+    unequal_operating_duration: "两版有效经营天数不等，折算口径须以完整可信覆盖为前提",
     short_observation_window: "至少一版有效观察期不足 7 天，波动代表性有限",
+    effective_duration_below_one_day: "至少一版有效经营不足 1 天，不进行每 30 天折算",
+    partial_trusted_coverage_days: "存在缺口、待归属或币种不明月份导致可信覆盖天数小于有效经营天数，禁止按全期天数折算增益",
     missing_history_or_gaps: "至少一版存在历史缺口或未闭环来源",
     unassigned_entries_present: "至少一版存在待归属原笔，未计入已归属合计",
     handover_coverage_limited: "至少一版原始出租交接凭据受限或未完整覆盖",
@@ -447,25 +449,25 @@ export function CompositionTrendSection({
   };
 
   const renderSwapDelta = (metric: CompositionSwapMetricDelta, currency: string, showNormalized: boolean) => {
+    const rawValuesLine = `${t("基准版")} ${metric.baseAmount != null ? `${metric.baseAmount} ${currency}` : "—"} → ${t("对比版")} ${metric.targetAmount != null ? `${metric.targetAmount} ${currency}` : "—"}`;
     if (metric.raw.status === "missing_both") return "—";
     if (metric.raw.status !== "comparable") {
       return (
         <DataTableText
-          primary={t(metric.raw.status === "missing_base" ? "基准版无该项可核金额" : "对比版无该项可核金额")}
-          secondary={
-            metric.targetAmount != null
-              ? `${t("对比版")}：${metric.targetAmount} ${currency}`
-              : metric.baseAmount != null
-                ? `${t("基准版")}：${metric.baseAmount} ${currency}`
-                : undefined
-          }
+          primary={t(metric.raw.status === "missing_base" ? "基准版无该项可核金额（不计算差额）" : "对比版无该项可核金额（不计算差额）")}
+          secondary={rawValuesLine}
         />
       );
     }
+    const denomText = `${t("分母")} ${metric.denominatorDays.base} ${t("天")} / ${metric.denominatorDays.target} ${t("天")}`;
     const normText =
-      showNormalized && metric.per30DayDelta !== null && metric.per30DayBase !== null && metric.per30DayTarget !== null
-        ? `${t("折算每 30 天")}：${metric.per30DayBase} → ${metric.per30DayTarget}（${metric.per30DayDelta > 0 ? "+" : ""}${metric.per30DayDelta} ${currency}）`
-        : undefined;
+      showNormalized && metric.normalizationStatus === "comparable" && metric.per30DayDelta !== null && metric.per30DayBase !== null && metric.per30DayTarget !== null
+        ? `${rawValuesLine} · ${t("折算每 30 天")}（${denomText}）：${metric.per30DayBase} → ${metric.per30DayTarget}（${metric.per30DayDelta > 0 ? "+" : ""}${metric.per30DayDelta} ${currency}）`
+        : showNormalized && metric.normalizationStatus === "blocked_incomplete_coverage"
+          ? `${rawValuesLine} · ${t("可信覆盖不完整，不折算每 30 天增益")}`
+          : showNormalized && metric.normalizationStatus === "blocked_short_window"
+            ? `${rawValuesLine} · ${t("观察期不足 1 天，不折算每 30 天增益")}`
+            : rawValuesLine;
     return (
       <DataTableText
         primary={
@@ -850,6 +852,12 @@ export function CompositionTrendSection({
                             wide: true,
                           },
                           {
+                            key: "pAnyHeld",
+                            label: t("全期订单持有并集（去空档） / 成员件时"),
+                            value: `${duration(view.fulfillmentSummary.periodAnyMemberHeldDurationMillis)} / ${duration(view.fulfillmentSummary.periodMemberQuantityHeldDurationMillis)}`,
+                            wide: true,
+                          },
+                          {
                             key: "pSplit",
                             label: t("同批共持 / 多次共持 / 累计未共持"),
                             value: `${view.fulfillmentSummary.periodSameBatchCoHeldCount} / ${view.fulfillmentSummary.periodMultiPickupCoHeldCount} / ${view.fulfillmentSummary.periodCumulativeNeverCoHeldCount}`,
@@ -954,7 +962,15 @@ export function CompositionTrendSection({
                               key: "fulCoHeld",
                               label: t("足量共持时长及每 30 天折算小时（基准 → 对比）"),
                               value: swapComparison.fulfillmentDelta.comparable
-                                ? `${duration(swapComparison.fulfillmentDelta.baseCoHeldMillis)}（${swapComparison.fulfillmentDelta.baseCoHeldHoursPer30Days ?? "—"} h/30d）→ ${duration(swapComparison.fulfillmentDelta.targetCoHeldMillis)}（${swapComparison.fulfillmentDelta.targetCoHeldHoursPer30Days ?? "—"} h/30d）`
+                                ? `${duration(swapComparison.fulfillmentDelta.baseCoHeldMillis)}${swapComparison.fulfillmentDelta.normalizationAllowed ? `（${swapComparison.fulfillmentDelta.baseCoHeldHoursPer30Days ?? "—"} h/30d）` : ""} → ${duration(swapComparison.fulfillmentDelta.targetCoHeldMillis)}${swapComparison.fulfillmentDelta.normalizationAllowed ? `（${swapComparison.fulfillmentDelta.targetCoHeldHoursPer30Days ?? "—"} h/30d）` : `（${t("交接覆盖未满，不折算")}）`}`
+                                : "—",
+                              wide: true,
+                            },
+                            {
+                              key: "fulAnyHeld",
+                              label: t("订单持有并集 / 成员件时（基准 → 对比）"),
+                              value: swapComparison.fulfillmentDelta.comparable
+                                ? `${duration(swapComparison.fulfillmentDelta.baseAnyMemberHeldMillis)}（${t("件时")} ${duration(swapComparison.fulfillmentDelta.baseMemberQuantityHeldMillis)}）→ ${duration(swapComparison.fulfillmentDelta.targetAnyMemberHeldMillis)}（${t("件时")} ${duration(swapComparison.fulfillmentDelta.targetMemberQuantityHeldMillis)}）`
                                 : "—",
                               wide: true,
                             },
@@ -976,10 +992,14 @@ export function CompositionTrendSection({
                               items={[
                                 { key: "rent", label: t("归属租金变化"), value: renderSwapDelta(cur.rent, cur.currency, !swapComparison.equalDuration) },
                                 { key: "maint", label: t("养护费用变化"), value: renderSwapDelta(cur.maintenanceExpense, cur.currency, !swapComparison.equalDuration) },
+                                { key: "otherExp", label: t("其他经营费用变化"), value: renderSwapDelta(cur.otherExpense, cur.currency, !swapComparison.equalDuration) },
                                 { key: "contrib", label: t("经营贡献变化"), value: renderSwapDelta(cur.contribution, cur.currency, !swapComparison.equalDuration) },
                                 { key: "afterDep", label: t("折旧后贡献变化"), value: renderSwapDelta(cur.afterDepreciation, cur.currency, !swapComparison.equalDuration) },
+                                { key: "received", label: t("实收变化"), value: renderSwapDelta(cur.received, cur.currency, !swapComparison.equalDuration) },
+                                { key: "refunded", label: t("实退变化"), value: renderSwapDelta(cur.refunded, cur.currency, !swapComparison.equalDuration) },
                                 { key: "netCash", label: t("经营净现金变化"), value: renderSwapDelta(cur.netCash, cur.currency, !swapComparison.equalDuration) },
                                 { key: "cap", label: t("已核资本投入变化"), value: renderSwapDelta(cur.capitalConfirmed, cur.currency, false) },
+                                { key: "capPaid", label: t("资本实付变化"), value: renderSwapDelta(cur.capitalPaid, cur.currency, false) },
                                 { key: "disp", label: t("实际处置回款变化"), value: renderSwapDelta(cur.disposalNetReceived, cur.currency, false) },
                               ]}
                             />
@@ -1223,8 +1243,8 @@ export function CompositionTrendSection({
                       render: (_, row) =>
                         row.fulfillment.handoverStatus === "loaded" ? (
                           <DataTableText
-                            primary={`${t("出租单")} ${row.fulfillment.distinctRentalOrderCount} · ${t("共持")} ${duration(row.fulfillment.coHeldDurationMillis)}`}
-                            secondary={`${t("新领/延续/归还/期末件")} ${row.fulfillment.newPickupOrderCount}/${row.fulfillment.carryoverActiveOrderCount}/${row.fulfillment.fullReturnOrderCount + row.fulfillment.partialReturnOrderCount}/${row.fulfillment.endingOpenQuantity ?? "—"} · ${t("仅资金")} ${row.fulfillment.cashOnlyHistoricalOrderCount}`}
+                            primary={`${t("出租单")} ${row.fulfillment.distinctRentalOrderCount} · ${t("共持")} ${duration(row.fulfillment.coHeldDurationMillis)} · ${t("持有并集")} ${duration(row.fulfillment.anyMemberHeldDurationMillis)}`}
+                            secondary={`${t("新领/延续/归还/期末件")} ${row.fulfillment.newPickupOrderCount}/${row.fulfillment.carryoverActiveOrderCount}/${row.fulfillment.fullReturnOrderCount + row.fulfillment.partialReturnOrderCount}/${row.fulfillment.endingOpenQuantity ?? "—"} · ${t("件时")} ${duration(row.fulfillment.memberQuantityHeldDurationMillis)} · ${t("仅资金")} ${row.fulfillment.cashOnlyHistoricalOrderCount}`}
                           />
                         ) : (
                           <DataTableStatus tone="neutral">{t("交接覆盖受限")}</DataTableStatus>

@@ -12,11 +12,13 @@ import type { RentalCoreFactTransaction } from "./core-fact-storage";
 import { bufferedRentalPeriod, reservedRentalPeriod } from "./occupancy";
 import { postgresUtc } from "./postgres-utc";
 import { cleaningNamespace } from "./work-order-cleaning";
+import { listCleaningProgress } from "./postgres-work-order-cleaning";
 import type { readAssetControlReservations } from "./postgres-asset-control-read";
 import type { WaitlistEquipmentReview } from "./waitlist-matching-compatibility";
 
 export type WaitlistWindow = Pick<RentalOrder, "startAt" | "endAt" | "ruleSnapshot" | "fulfillmentLocationId" | "returnLocationId">
-  & { categoryCode: string; timeZone: string; reviewEquipment?: WaitlistEquipmentReview };
+  & { categoryCode: string; timeZone: string; reviewEquipment?: WaitlistEquipmentReview;
+    fulfillmentMode?: RentalOrder["fulfillmentMode"]; blockedAssets?: ReadonlySet<string> };
 export type WaitlistStockRead = WaitlistWindow & { additional?: WaitlistWindow[]; consumableIds?: string[]; stockIds?: string[] };
 export type WaitlistHold = { locationId: string; turnaround: boolean; partialCleaning: boolean };
 type Asset = Pick<RentalAsset, "id" | "itemGroupId" | "locationId" | "status">;
@@ -93,68 +95,132 @@ function checkBuffers(rule: RentalRuleConfig) {
   }
 }
 
-/** 余额已扣除隔离。部分恢复须同时有原清洁提交收据及缓冲结束后的释放流水，只读取核对结论。 */
-export async function readWaitlistBalances(tx: Pick<RentalCoreFactTransaction, "$queryRaw">,
+/** 对外只说明查货依据待核，不透出其他订单、工单、流水或经办人。 */
+export class WaitlistCleaningUnverified extends ServiceUnavailableException {
+  constructor() { super("部分库存的清洁验收或实际恢复依据待核实"); }
+}
+
+/** 原读口逐修订核验收、已释放和两项余量，校验原请求指纹、实际入账时刻和最终处置状态。 */
+async function verifyCleaningReleases(tx: RentalCoreFactTransaction, tenantId: string, workspaceId: string,
+  locationId: string, pools: readonly { itemGroupId: string; cleaningIds: string[] }[]) {
+  const scope = { tenantId, workspaceId };
+  const expected = new Map<string, string>();
+  for (const pool of pools) for (const id of pool.cleaningIds) {
+    if (!id || expected.has(id)) throw new WaitlistCleaningUnverified();
+    expected.set(id, pool.itemGroupId);
+  }
+  const ids = [...expected.keys()];
+  for (let offset = 0; offset < ids.length; offset += 200) {
+    const batch = ids.slice(offset, offset + 200);
+    const where = { ...scope, locationId, assetId: null, itemGroupId: { in: [...new Set(batch.map(id => expected.get(id)!))] } };
+    const works = await tx.rentalWorkOrder.findMany({ where: { ...where, type: "cleaning", dispositionId: { in: batch } } });
+    if (works.length !== batch.length || works.some(row => !row.dispositionId || expected.get(row.dispositionId) !== row.itemGroupId))
+      throw new WaitlistCleaningUnverified();
+    const progress = await listCleaningProgress(tx, scope, works, where).catch(error => {
+      if (error instanceof ServiceUnavailableException) throw new WaitlistCleaningUnverified();
+      throw error;
+    });
+    if (works.some(row => !progress.get(row.id)?.restoredQuantity)) throw new WaitlistCleaningUnverified();
+  }
+}
+
+/** 余额已扣隔离。只核本池未结处置和最近一次分批释放的原件，不把验收数或恢复数再次加进库存。 */
+export async function readWaitlistBalances(tx: RentalCoreFactTransaction,
   tenantId: string, workspaceId: string, locationId: string, ids: string[], at: Date) {
   if (!ids.length) return [];
   type Balance = WaitlistHold & { tenantId: string; workspaceId: string; itemGroupId: string;
-    onHandQuantity: number; maintenanceQuantity: number; verified: boolean };
-  const scope = sql`"tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND "locationId"=${locationId}
-    AND "itemGroupId" IN (${join(ids)})`;
+    onHandQuantity: number; maintenanceQuantity: number; verified: boolean; cleaningIds: string[]; traced: boolean };
   const rows = await tx.$queryRaw<Balance[]>(sql`
-    WITH balances AS (
-      SELECT "tenantId","workspaceId","itemGroupId","locationId","onHandQuantity","maintenanceQuantity"
-      FROM rental_stock_balances WHERE ${scope}
+    WITH pools AS (
+      SELECT ${tenantId}::text AS "tenantId",${workspaceId}::text AS "workspaceId",${locationId}::text AS "locationId",
+        unnest(ARRAY[${join([...new Set(ids)])}]::text[]) AS "itemGroupId"
+    ), active AS (
+      SELECT d.id,d."itemGroupId",d.quantity,d."restoredQuantity",d."receivedAt",d."bufferUntil",d."restoredAt"
+      FROM pools p JOIN rental_stock_dispositions d USING ("tenantId","workspaceId","locationId","itemGroupId")
+      WHERE d."assetId" IS NULL AND d.status IN ('blocked','buffered')
     ), held AS (
       SELECT "itemGroupId",sum(quantity::bigint-"restoredQuantity") AS remaining,
-        bool_or("receivedAt"<=${postgresUtc(at)} AND "bufferUntil">${postgresUtc(at)}) AS turnaround,
-        bool_or("restoredQuantity">0) AS "partialCleaning",
-        bool_and("bufferUntil">="receivedAt" AND "restoredQuantity">=0 AND "restoredQuantity"<quantity
-          AND CASE WHEN "restoredQuantity"=0 THEN true ELSE "restoredQuantity"=(
-            SELECT coalesce(sum(-l."maintenanceDelta"::bigint),0) FROM rental_stock_ledger_entries l
-            JOIN rental_order_idempotency_records c ON c."tenantId"=l."tenantId" AND c."workspaceId"=l."workspaceId"
-              AND c."orderId"=d."orderId" AND c.action=${cleaningNamespace} AND c.status='succeeded'
-              AND c."idempotencyKey"=l."operationId"
-              AND c.response#>>'{request,source,workOrderId}'=c.response#>>'{receipt,workOrderId}'
-              AND c.response->'request' @> jsonb_build_object('action','restore',
-                'input',jsonb_build_object('operationId',l."operationId",'quantity',-l."maintenanceDelta"::bigint),
-                'source',jsonb_build_object('tenantId',d."tenantId",'workspaceId',d."workspaceId",'orderId',d."orderId",
-                  'dispositionId',d.id,'locationId',d."locationId",'itemGroupId',d."itemGroupId",'quantity',d.quantity,
-                  'returnBatchKey',d."returnBatchKey",'inspectionId',d."inspectionId",
-                  'receivedAt',to_char(d."receivedAt",'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
-                  'bufferUntil',to_char(d."bufferUntil",'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')))
-              AND c.response->'receipt' @> jsonb_build_object(
-                'status','committed','action','restore','dispositionId',d.id,'stockLedgerEntryId',l.id,
-                'operationId',l."operationId",'quantity',-l."maintenanceDelta"::bigint,
-                'bufferUntil',to_char(d."bufferUntil",'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
-                'recordedAt',to_char(l."createdAt",'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'))
-              AND jsonb_typeof(c.response#>'{receipt,acceptedQuantity}')='number'
-              AND jsonb_typeof(c.response#>'{receipt,restoredQuantity}')='number'
-              AND c.response#>'{receipt,acceptedQuantity}' BETWEEN c.response#>'{receipt,restoredQuantity}' AND to_jsonb(d.quantity)
-              AND c.response#>'{receipt,restoredQuantity}' BETWEEN to_jsonb(-l."maintenanceDelta"::bigint) AND to_jsonb(d."restoredQuantity")
-            JOIN rental_work_orders w ON w.id=c.response#>>'{receipt,workOrderId}' AND w.type='cleaning'
-              AND w."tenantId"=d."tenantId" AND w."workspaceId"=d."workspaceId" AND w."dispositionId"=d.id
-              AND w."orderId"=d."orderId" AND w."inspectionId" IS NOT DISTINCT FROM d."inspectionId"
-              AND w."assetId" IS NULL AND w."itemGroupId"=d."itemGroupId" AND w."locationId"=d."locationId"
-              AND w.quantity=d.quantity AND w.quantity>1
-            WHERE l."tenantId"=d."tenantId" AND l."workspaceId"=d."workspaceId" AND l."sourceDispositionId"=d.id
-              AND l."itemGroupId"=d."itemGroupId" AND l."locationId"=d."locationId" AND l."sourceOrderId"=d."orderId"
-              AND l."sourceInspectionId" IS NOT DISTINCT FROM d."inspectionId" AND l."batchNo"=d."returnBatchKey"
-              AND l."entryKind"='single' AND l."operationType"='maintenance_release' AND l."maintenanceDelta"<0
-              AND l."idempotencyKey"=('disposition:' || d.id || ':maintenance-release:' || l."operationId")
-              AND l."quantityDelta"=0 AND l."onHandBefore"=l."onHandAfter" AND l."maintenanceQuantity" BETWEEN 0 AND l."onHandAfter"
-              AND l."createdAt" BETWEEN d."bufferUntil" AND ${postgresUtc(at)}
-          ) END) AS valid
-      FROM rental_stock_dispositions d WHERE ${scope} AND "assetId" IS NULL AND status IN ('blocked','buffered')
-      GROUP BY "itemGroupId"
+        bool_or("bufferUntil">${postgresUtc(at)}) AS turnaround, bool_or("restoredQuantity">0) AS "partialCleaning",
+        bool_and("receivedAt"<=${postgresUtc(at)} AND "bufferUntil">="receivedAt" AND "restoredAt" IS NULL
+          AND "restoredQuantity">=0 AND "restoredQuantity"<quantity) AS valid
+      FROM active GROUP BY "itemGroupId"
+    ), targets AS (
+      SELECT a."itemGroupId",a.id FROM active a WHERE a."restoredQuantity">0 OR EXISTS (
+        SELECT 1 FROM rental_stock_ledger_entries l WHERE l."tenantId"=${tenantId} AND l."workspaceId"=${workspaceId}
+          AND l."sourceDispositionId"=a.id AND l."operationType"='maintenance_release')
+      UNION
+      -- 处置恢复后已不在隔离集合。两端分别取证，兼顾末笔流水缺失和流水找不到原处置，保留同刻全部来源。
+      SELECT b."itemGroupId",closed.id FROM pools b CROSS JOIN LATERAL (
+        SELECT d.id FROM rental_stock_dispositions d
+        WHERE d."tenantId"=b."tenantId" AND d."workspaceId"=b."workspaceId" AND d."locationId"=b."locationId"
+          AND d."itemGroupId"=b."itemGroupId" AND d."assetId" IS NULL AND d.status='restored' AND d.quantity>1
+          AND EXISTS (SELECT 1 FROM rental_work_orders w WHERE w."workspaceId"=d."workspaceId"
+            AND w."tenantId"=d."tenantId" AND w."dispositionId"=d.id AND w.type='cleaning')
+        ORDER BY d."restoredAt" DESC NULLS FIRST FETCH FIRST 1 ROW WITH TIES
+      ) closed
+      UNION
+      SELECT b."itemGroupId",last_release."sourceDispositionId" FROM pools b CROSS JOIN LATERAL (
+        SELECT l."sourceDispositionId" FROM rental_stock_ledger_entries l
+        WHERE l."tenantId"=b."tenantId" AND l."workspaceId"=b."workspaceId" AND l."locationId"=b."locationId"
+          AND l."itemGroupId"=b."itemGroupId" AND l."operationType"='maintenance_release'
+          AND l."idempotencyKey" IS DISTINCT FROM ('disposition:' || l."sourceDispositionId" || ':maintenance-release')
+        ORDER BY l."createdAt" DESC FETCH FIRST 1 ROW WITH TIES
+      ) last_release
+    ), releases AS (
+      SELECT t."itemGroupId",t.id,d."restoredQuantity",l."maintenanceDelta",l."maintenanceQuantity",
+        l."onHandBefore",lag(l."onHandAfter") OVER pool AS prior_hand,lag(l."maintenanceQuantity") OVER pool AS prior_held,
+        lag(l."maintenanceQuantity") OVER (PARTITION BY t.id,l."createdAt" ORDER BY c.response#>'{receipt,revision}') AS prior_revision_held,
+        l."idempotencyKey"=('disposition:' || d.id || ':maintenance-release') AS whole,
+        (d."bufferUntil">=d."receivedAt" AND d."restoredQuantity" BETWEEN 1 AND d.quantity
+          AND (d.status IN ('blocked','buffered','written_off') AND d."restoredQuantity"<d.quantity
+            OR d.status='restored' AND d."restoredQuantity"=d.quantity AND d."restoredAt" BETWEEN d."bufferUntil" AND ${postgresUtc(at)})
+          AND l."locationId"=d."locationId" AND l."itemGroupId"=d."itemGroupId" AND l."sourceOrderId"=d."orderId"
+          AND l."sourceInspectionId" IS NOT DISTINCT FROM d."inspectionId" AND l."batchNo"=d."returnBatchKey"
+          AND l."entryKind"='single' AND l."quantityDelta"=0 AND l."maintenanceDelta"<0 AND l."onHandBefore"=l."onHandAfter"
+          AND l."maintenanceQuantity">=0 AND l."maintenanceQuantity"::bigint-l."maintenanceDelta"<=l."onHandBefore"
+          AND CASE WHEN l."idempotencyKey"=('disposition:' || d.id || ':maintenance-release') THEN
+            -- 旧整批恢复按处置实办时刻核对，旧流水可能取事务起点，且不得与分批原件混用。
+            d.status='restored' AND -l."maintenanceDelta"::bigint=d.quantity AND d."restoredBy"=l.operator
+            AND NOT EXISTS (SELECT 1 FROM rental_order_idempotency_records r WHERE r."tenantId"=d."tenantId"
+              AND r."workspaceId"=d."workspaceId" AND r."orderId"=d."orderId" AND r.action=${cleaningNamespace}
+              AND r.response#>>'{request,source,dispositionId}'=d.id AND r.response#>>'{receipt,status}'='committed')
+          ELSE c.id IS NOT NULL AND jsonb_typeof(c.response#>'{receipt,revision}')='number'
+            AND l."createdAt" BETWEEN d."bufferUntil" AND ${postgresUtc(at)}
+            AND l."idempotencyKey"=('disposition:' || d.id || ':maintenance-release:' || l."operationId") END) IS TRUE AS valid
+      FROM targets t LEFT JOIN rental_stock_dispositions d ON d.id=t.id AND d."tenantId"=${tenantId}
+        AND d."workspaceId"=${workspaceId} AND d."locationId"=${locationId} AND d."itemGroupId"=t."itemGroupId" AND d."assetId" IS NULL
+      LEFT JOIN rental_stock_ledger_entries l ON l."tenantId"=d."tenantId" AND l."workspaceId"=d."workspaceId"
+        AND l."sourceDispositionId"=d.id AND l."operationType"='maintenance_release'
+      LEFT JOIN rental_order_idempotency_records c ON c."tenantId"=d."tenantId" AND c."workspaceId"=d."workspaceId"
+        AND c."orderId"=d."orderId" AND c.action=${cleaningNamespace} AND c."idempotencyKey"=l."operationId" AND c.status='succeeded'
+        AND c.response#>>'{receipt,status}'='committed' AND c.response#>>'{receipt,action}'='restore'
+        AND c.response#>>'{receipt,stockLedgerEntryId}'=l.id
+      WINDOW pool AS (PARTITION BY t."itemGroupId",l."createdAt" ORDER BY l."maintenanceQuantity" DESC)
+    ), reconciled AS (
+      SELECT "itemGroupId",id,bool_or(whole) AS whole,
+        -- 同刻先核同池前后像能否唯一相接，再核同处置的释放顺序与工单修订一致。
+        bool_and(valid AND (prior_held IS NULL OR (prior_hand="onHandBefore" AND prior_held="maintenanceQuantity"::bigint-"maintenanceDelta"))
+          AND (prior_revision_held IS NULL OR prior_revision_held>"maintenanceQuantity"))
+          AND sum(-"maintenanceDelta"::bigint)="restoredQuantity" AS valid
+      FROM releases GROUP BY "itemGroupId",id,"restoredQuantity"
+    ), proofs AS (
+      SELECT "itemGroupId",bool_and(valid IS TRUE) AS traced,array_agg(id) FILTER (WHERE NOT whole) AS ids
+      FROM reconciled GROUP BY "itemGroupId"
     )
-    SELECT b.*,coalesce(h.turnaround,false) AS turnaround,coalesce(h."partialCleaning",false) AS "partialCleaning",
+    SELECT q.*,b."onHandQuantity",b."maintenanceQuantity",
+      coalesce(h.turnaround,false) AS turnaround,coalesce(h."partialCleaning",false) AS "partialCleaning",
       (b."itemGroupId" IS NOT NULL AND b."maintenanceQuantity" BETWEEN 0 AND b."onHandQuantity"
-      AND (h."itemGroupId" IS NULL
-      OR h.valid AND h.remaining<=b."maintenanceQuantity")) AS verified
-    FROM balances b FULL JOIN held h ON b."itemGroupId"=h."itemGroupId"`);
+        AND (h."itemGroupId" IS NULL OR h.valid AND h.remaining<=b."maintenanceQuantity")) AS verified,
+      coalesce(p.ids,ARRAY[]::text[]) AS "cleaningIds",coalesce(p.traced,true) AS traced
+    FROM pools q LEFT JOIN rental_stock_balances b USING ("tenantId","workspaceId","locationId","itemGroupId")
+    LEFT JOIN held h ON h."itemGroupId"=q."itemGroupId"
+    LEFT JOIN proofs p ON p."itemGroupId"=q."itemGroupId"
+    -- 从未建账的池沿原库存规则处理；有处置或释放却丢失余额的池必须留待核对。
+    WHERE b.id IS NOT NULL OR h."itemGroupId" IS NOT NULL OR p."itemGroupId" IS NOT NULL`);
   if (rows.some(row => !row.verified)) throw new ServiceUnavailableException("隔离库存与未恢复的归还处置不一致");
-  return rows;
+  if (rows.some(row => !row.traced)) throw new WaitlistCleaningUnverified();
+  await verifyCleaningReleases(tx, tenantId, workspaceId, locationId, rows);
+  return rows.map(({ cleaningIds, traced, ...balance }) => balance);
 }
 
 /** 原限制随实物，跨店历史仍须排除。只有同店同型号的实际归还处置才能说明本池正在周转。 */
@@ -330,13 +396,16 @@ export async function readWaitlistCapacity(tx: Pick<RentalCoreFactTransaction, "
   const equipmentGroups = new Set<string>();
   const selections = windows.map(window => {
     const period = bufferedRentalPeriod(window.startAt, window.endAt, window.ruleSnapshot);
-    const key = JSON.stringify([period.startAt, period.endAt, window.fulfillmentLocationId, window.returnLocationId ?? window.fulfillmentLocationId]);
+    // 同一批次共用授权快照，但自取、配送和异店归还允许的合作实物可能不同。
+    const key = JSON.stringify([period.startAt, period.endAt, window.fulfillmentLocationId,
+      window.returnLocationId ?? window.fulfillmentLocationId, window.fulfillmentMode]);
     let rows = continuous.get(key);
     if (!rows) {
       const request = { ...window, allocations: [] };
       // 同店、同状态且无占用时，原冲突规则的输入等价。任一有单或管控的实物仍逐件核前后衔接。
       const unassigned = new Map<RentalAssetStatus, boolean>();
       rows = assets.filter(asset => {
+        if (window.blockedAssets?.has(asset.id)) return false;
         const periods = occupancy.get(asset.id);
         if (periods || asset.locationId !== window.fulfillmentLocationId)
           return !allocationConflict(request, asset, periods ?? [], now.getTime());

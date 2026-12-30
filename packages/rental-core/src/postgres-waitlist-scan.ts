@@ -164,6 +164,13 @@ function supplyChanges({ tenantId, workspaceId }: WaitScope, beforeSend = false)
       WHERE r."itemGroupId"=g.item AND a."itemGroupId" IS NULL AND a."updatedAt">d."checkedAt"
         AND (d.places ? o."fulfillmentLocationId" OR d.places ? o."returnLocationId"))
     OR EXISTS (SELECT 1 FROM crossings c WHERE c.id=d.id AND c."occurredAt">d."checkedAt")
+    -- 合作验收、延约或召回可能只修改经营权，原件既不移库也不改余额。按同池唤醒，
+    -- 在核对前不宣布已恢复。合作事件存有时区瞬间，候补观察则为 UTC 墙钟。
+    OR EXISTS (SELECT 1 FROM rental_partner_agreements a JOIN rental_partner_events e
+      ON e."tenantId"=a."tenantId" AND e."workspaceId"=a."workspaceId" AND e."agreementId"=a.id
+      WHERE a."tenantId"=${tenantId} AND a."workspaceId"=${workspaceId} AND a."itemGroupId"=g.item AND d.places ? a."locationId"
+        AND e.action IN ('activate','extend','receive','inspect','recall','return','terminate')
+        AND e."recordedAt">(d."checkedAt" AT TIME ZONE 'UTC'))
     OR EXISTS (SELECT 1 FROM rental_item_groups m WHERE m."tenantId"=${tenantId} AND m."workspaceId"=${workspaceId}
       AND m.id=g.item AND m."updatedAt">d."checkedAt")
     OR EXISTS (SELECT 1 FROM rental_pricing_group_members m JOIN rental_pricing_groups p ON p.id=m."pricingGroupId"
@@ -427,17 +434,26 @@ export async function scanWaitlist(access: WaitAuthority, tenantId: string, work
         WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND status='active' AND NOT ${waitOrderBound}
           AND "expiresAt">(clock_timestamp() AT TIME ZONE 'UTC') AND ("checkedAt" IS NOT NULL OR available)
           AND ("sweptAt" IS NULL OR "sweptAt"<(clock_timestamp() AT TIME ZONE 'UTC')-INTERVAL '1 minute'
-            ${day ? sql`OR "checkedAt"<${postgresUtc(day)}` : sql``})
+            ${day ? sql`OR ("checkedAt"<${postgresUtc(day)} AND "sweptAt"<${postgresUtc(day)})` : sql``})
         ORDER BY "sweptAt" NULLS FIRST,id LIMIT 50 FOR UPDATE SKIP LOCKED),
       ${supplyChanges({ tenantId, workspaceId })}, ${interruptedSupply({ tenantId, workspaceId })}, swept AS (
       UPDATE rental_waitlist_intents i SET "sweptAt"=(clock_timestamp() AT TIME ZONE 'UTC'),
         available=i.available AND loss.id IS NULL,
-        "checkedAt"=CASE WHEN loss.id IS NOT NULL OR d.id IN (SELECT id FROM changed) OR d."checkedAt"<(clock_timestamp() AT TIME ZONE 'UTC')-INTERVAL '15 minutes'
+        -- 定时唤醒不是需求撤回。已入队的短时机会跨营业日时仍沿原观察发送前复核；
+        -- 真实变动优先失效，不能用队列保留旧供给。其它意向仍按营业日及间隔补查。
+        "checkedAt"=CASE WHEN loss.id IS NOT NULL OR d.id IN (SELECT id FROM changed) THEN NULL
+          WHEN i.available AND EXISTS (SELECT 1 FROM rental_waitlist_opportunities p
+            JOIN rental_waitlist_observations o ON ${waitNoticeObservation}
+            WHERE p."tenantId"=i."tenantId" AND p."workspaceId"=i."workspaceId" AND p."intentId"=i.id
+              AND p."customerId"=i."customerId" AND p.revision=i.revision AND p.supply=i.supply AND p."demandKey"=i."demandKey"
+              AND p."logId" IS NOT NULL AND p."queuedAt" IS NOT NULL AND p."dispatchedAt" IS NULL AND p.reason IS NULL
+              AND o."observedAt"=i."checkedAt" AND p."expiresAt">(clock_timestamp() AT TIME ZONE 'UTC')) THEN i."checkedAt"
+          WHEN d."checkedAt"<(clock_timestamp() AT TIME ZONE 'UTC')-INTERVAL '15 minutes'
           ${day ? sql`OR d."checkedAt"<${postgresUtc(day)}` : sql``}
           THEN NULL ELSE i."checkedAt" END FROM due d LEFT JOIN interrupted loss ON loss.id=d.id
         WHERE i.id=d.id AND i."tenantId"=${tenantId} AND i."workspaceId"=${workspaceId}
         RETURNING loss.id AS interrupted,i.supply)
-      UPDATE rental_waitlist_opportunities p SET reason='supply_lost',"previewKey"=NULL FROM swept
+      UPDATE rental_waitlist_opportunities p SET reason='supply_lost' FROM swept
         WHERE p."tenantId"=${tenantId} AND p."workspaceId"=${workspaceId} AND p."intentId"=swept.interrupted
           AND p.supply=swept.supply AND p."dispatchedAt" IS NULL AND p.reason IS NULL`);
       await lockRentalBusinessTenant(tx, tenantId);

@@ -117,6 +117,13 @@ export function assetPeriodLocation(kind: "asset" | "lot", targetId: string): Co
   return { coreId: RENTAL_CATALOG_CORE_ID, pageId: RENTAL_CATALOG_PAGES.period.id, params: { kind, targetId } };
 }
 
+/** 原件往返只保留已登记的期间视图，数据及办理权限仍在目标页重新读取。 */
+export function assetPeriodTab(search: URLSearchParams, key = "tab"): string | undefined {
+  const values = search.getAll(key);
+  return values.length === 1 && ["preview", "recorded", "payments", "investment", "utilization", "close", "closed", "adjusted"].includes(values[0])
+    ? values[0] : undefined;
+}
+
 export function assetExitLocation(exitId?: string): CorePageLocation {
   return exitId ? { coreId: "rental", pageId: RENTAL_CATALOG_PAGES.exitDetail.id, params: { exitId } }
     : { coreId: "rental", pageId: RENTAL_CATALOG_PAGES.exits.id };

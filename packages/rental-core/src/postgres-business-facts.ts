@@ -195,6 +195,9 @@ export interface RentalBusinessFactStore<TTransaction extends RentalBusinessFact
   updateNotificationDelivery(tenantId: string, id: string, patch: RentalNotificationDeliveryPatch): Promise<RentalNotificationSendLogV1 | undefined>;
   /** 已受理（sent）且带服务商回执号、尚未取得最终回执的短信，供回执轮询。 */
   listSentNotificationDeliveries(tenantId: string, workspaceId: string, take: number): Promise<RentalNotificationDeliveryRecord[]>;
+  /** 候补作业只查已受理的原机会，不把其他通知或缺失来源的短信纳入派发。 */
+  listWaitlistReceipts?(tenantId: string, workspaceId: string, through: Date, after: string | undefined,
+    take: number): Promise<RentalNotificationDeliveryRecord[]>;
 }
 
 function iso(value: Date): string {
@@ -1408,9 +1411,32 @@ export class RentalBusinessFactRepository<TTransaction extends RentalBusinessFac
     }, { isolationLevel: "ReadCommitted" });
   }
 
+  async listWaitlistReceipts(tenantId: string, workspaceId: string, through: Date, after: string | undefined, take: number) {
+    // 撤销同意或展示到期不能抹去已经发生的运输；这里没有任何新发送权。
+    // 仅在原平台各渠道可查的时间窗内轮转，窗口外保留原结果，不能据此判成失败。
+    const rows = await this.store.$queryRaw<Prisma.RentalNotificationLogGetPayload<object>[]>(sql`
+      SELECT l.* FROM rental_notification_logs l JOIN rental_waitlist_opportunities p
+        ON p."tenantId"=l."tenantId" AND p."workspaceId"=l."workspaceId" AND p."logId"=l.id AND p.id=l."businessObjectId"
+      WHERE l."tenantId"=${tenantId} AND l."workspaceId"=${workspaceId} AND l.channel='sms'
+        AND l."businessObjectType"='waitlist' AND l."eventCode"='waitlist.available' AND l."idempotencyKey"=l."eventCode"||':'||p.id
+        AND l.status IN ('sent','delivery_pending','delivery_uncertain') AND l."recipientEncrypted" IS NOT NULL
+        AND length(trim(l."providerMessageId"))>0 AND p."acceptedAt"=l."sentAt" AND p."dispatchedAt"<=p."acceptedAt"
+        AND p."queuedAt"<=p."dispatchedAt" AND p."dispatchedAt"<p."expiresAt" AND p."deliveredAt" IS NULL
+        AND l."sentAt"<=${postgresUtc(through)} AND l."sentAt">=(clock_timestamp() AT TIME ZONE 'UTC')-
+          CASE l.provider WHEN 'aliyun_sms' THEN interval '30 days' WHEN 'tencent_sms' THEN interval '7 days' END
+        ${after === undefined ? sql`` : sql`AND l.id>${after}`}
+      ORDER BY l.id LIMIT ${take}`);
+    return rows.map(row => this.notificationDelivery(row));
+  }
+
   async listSentNotificationDeliveries(tenantId: string, workspaceId: string, take: number): Promise<RentalNotificationDeliveryRecord[]> {
     const rows = await this.store.rentalNotificationLog.findMany({
-      where: { tenantId, workspaceId, channel: "sms", status: { in: ["sent", "delivery_pending"] }, providerMessageId: { not: null }, recipientEncrypted: { not: null } },
+      where: { tenantId, workspaceId, channel: "sms", providerMessageId: { not: null }, recipientEncrypted: { not: null },
+        OR: [{ status: { in: ["sent", "delivery_pending"] } },
+          // 候补已有明确受理时间和原回执号时，只读核对可继续收敛；unknown 不取得另一次发送权。
+          // 未取得受理依据的失应答仍留原号待核，不能用查询不到推断可重发。
+          { status: "delivery_uncertain", businessObjectType: "waitlist", eventCode: "waitlist.available",
+            provider: { in: ["aliyun_sms", "tencent_sms"] }, sentAt: { not: null }, providerMessageId: { not: "" } }] },
       orderBy: [{ sentAt: "asc" }, { createdAt: "asc" }],
       take: Math.max(1, Math.min(take, 200))
     });

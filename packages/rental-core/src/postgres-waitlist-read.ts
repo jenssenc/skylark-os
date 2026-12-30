@@ -1,5 +1,5 @@
 /** 当前身份决定可见交集，统计按原登记期与截止时的修订归类，不把后来的通知或撤单倒算进历史。 */
-import { BadRequestException, ConflictException, ForbiddenException, NotFoundException } from "@nestjs/common";
+import { BadRequestException, ConflictException, ForbiddenException, NotFoundException, ServiceUnavailableException } from "@nestjs/common";
 import { sqltag as sql } from "@prisma/client/runtime/library";
 import { postgresUtc } from "./postgres-utc";
 import { getRequestIdentity, getRequestLocationIds, getRequestDataScope, getRequestUserId } from "@rental-os/platform-server/request-identity";
@@ -66,6 +66,7 @@ const noticeEvidence = sql`(
     AND (l.status NOT IN ('delivered','delivery_pending','delivery_failed') OR NULLIF(trim(l."providerMessageId"),'') IS NOT NULL))
 )`;
 const noticeRows = sql`SELECT p.id,p.revision,p."intentId",COALESCE(o."observedAt",p."observedAt") AS "observedAt",p."expiresAt",p.reason,p."logId",
+  p."customerId",o.id AS "observationId",
   o.id IS NOT NULL AND ${noticeEvidence} AS evidence,
   (l.status IN ('sent','delivery_pending','delivery_uncertain') AND l."sentAt" IS NOT NULL
     AND l.provider IN ('aliyun_sms','tencent_sms') AND NULLIF(trim(l."providerMessageId"),'') IS NOT NULL
@@ -177,20 +178,36 @@ async function readNoticeAssessments(tx: WaitTx, actor: WaitActor, rows: readonl
   return result;
 }
 /** 不在幂等收据内冻结运输状态。只认原批次本人确认的每个原任务，范围缩小后不返回残缺的成功清单。 */
-export async function batchReceipt(store: WaitStore, tx: WaitTx, actor: WaitActor, receipt: WaitlistReceipt): Promise<WaitlistReceipt> {
+export async function batchReceipt(store: WaitStore, tx: WaitTx, actor: WaitActor, receipt: WaitlistReceipt, request?: unknown): Promise<WaitlistReceipt> {
   if (actor.client || receipt.action !== "notify" || !receipt.batchId || !receipt.opportunities) throw new ForbiddenException();
+  const missing = () => new ServiceUnavailableException({state:"unknown",operationId:receipt.operationId,retryable:false,
+    message:"原批次入队来源待核对，请保留原操作号，只读核对原通知任务"});
+  const source = await store.notificationSource(tx,actor,receipt,request);
+  if (!source) throw missing();
   const scope = await waitFilter(store, tx, actor);
-  const rows = await tx.$queryRaw<Array<Notice & { intentId: string; currentRevision: number }>>(sql`${noticeRows}
+  const rows = await tx.$queryRaw<Array<Notice & { intentId: string; customerId: string; observationId: string | null; currentRevision: number }>>(sql`${noticeRows}
     WHERE ${scope} AND p."approvedBy"=${actor.actorId} AND p."batchId"=${receipt.batchId} AND p."logId" IS NOT NULL
       ${actor.locations ? sql`AND r.snapshot->'places' <@ CAST(${JSON.stringify(actor.locations)} AS JSONB)` : sql``}
     ORDER BY p."queuedAt",p.id LIMIT ${receipt.opportunities + 1}`);
-  if (rows.length !== receipt.opportunities) throw new ConflictException("候补批次范围或原通知依据不完整，请核对原批次");
+  const byOpportunity = new Map(rows.map(row => [row.id,row]));
+  if (rows.length!==source.items.length || byOpportunity.size!==rows.length
+    || new Set(rows.map(row => row.intentId)).size!==rows.length || new Set(rows.map(row => row.logId)).size!==rows.length
+    || source.items.some(item => {
+      const row = byOpportunity.get(item.opportunityId);
+      return !row || row.intentId!==item.intentId || row.customerId!==item.customerId || row.revision!==item.revision
+        || row.observationId!==item.observationId || row.logId!==item.logId;
+    })) throw missing();
   // 确认和原收据复验都已核本人通知权。原日志管理只在后台开放，不能把任务号带入客户或员工投影。
   const identity = getRequestIdentity();
   const trace = identity?.audience === "operator" && !identity.staffApi
     && identity.permissions?.some(code => code === "*" || code === "system:integration:manage");
-  return { ...receipt, notices: rows.map(row => ({ intentId: row.intentId, ...noticeView(row, row.currentRevision),
-    ...(trace && row.evidence && row.logId ? { notificationLogId: row.logId, receiptQueryable: row.receiptQueryable === true } : {}) })) };
+  // 名单与顺序取原入队清单；运输状态仍用当前可信任务，不能回放首次响应中的旧状态。
+  return { ...receipt, notices: source.items.map(item => {
+    const row = byOpportunity.get(item.opportunityId);
+    if (!row) throw missing();
+    return { intentId: row.intentId, ...noticeView(row, row.currentRevision),
+      ...(trace && row.evidence && row.logId ? { notificationLogId: row.logId, receiptQueryable: row.receiptQueryable === true } : {}) };
+  }) };
 }
 // 分母取截止时的原登记；报价和通知仍各自属于产生时的修订。
 // 不能因后来重排抹掉历史，也不能把旧地点或型号的办理事实归到新条件上。
@@ -245,8 +262,9 @@ async function conversionSources(tx: WaitTx, actor: WaitActor, { base, at, insta
         WHEN s."convertedAt"<=${cutoff} THEN r."orderId"=s."orderId" AND s."orderOperationId" IS NOT NULL
           AND ${waitOrderTimeline}
           AND (s."intentId" IS NULL OR (c.status='converted' AND c.revision=s.revision+1 AND ${waitIntentConverted}))
-        -- 未补关联的建单也不能回写到它消费报价之前的历史。原单已在截止前消费时则必须核清关联。
-        WHEN s."convertedAt">${cutoff} OR q."consumedAt">${cutoff} THEN TRUE
+        -- 只有原消费在截止后，才可还原为当时的纯报价。关联晚补不代表订单晚成交，
+        -- 截止前已消费但关联尚未成立时仍待核，不能用较晚的 convertedAt 抹掉原单。
+        WHEN q."consumedAt">${cutoff} THEN o.id IS NULL OR o."createdAt">${cutoff}
         ELSE s."orderKey" IS NULL AND s."orderOperationId" IS NULL AND s."orderRequest" IS NULL
           AND q."consumedAt" IS NULL AND q."consumedOrderId" IS NULL END AS verified
     ${waitConversionSource}
@@ -449,7 +467,8 @@ export class WaitRead {
       }
       const own = actor.client ? { ...(selection ? { selection } : { selectionUnavailable: true as const }),
         progress: await waitOrderProgress(tx, actor, orderId) } : {};
-      const result = { orderId, kind: source.kind, observedAt: source.observedAt.toISOString(), ...own };
+      const result = { orderId, kind: source.kind, observedAt: source.observedAt.toISOString(),
+        ...(proof.observedReceipt.associationPending ? { associationPending: true as const } : {}), ...own };
       if (!proof.intentId) return { ...result, source: "instant" as const };
       const row = await waitRow(tx, actor, proof.intentId);
       if (!proof.revision || row.customerId !== source.customerId || row.orderId && row.orderId !== orderId) throw missing();
@@ -559,11 +578,14 @@ export class WaitRead {
         JOIN rental_waitlist_revisions origin ON origin."tenantId"=p."tenantId" AND origin."workspaceId"=p."workspaceId"
           AND origin."intentId"=p."intentId" AND origin.revision=p.revision
         -- 确认或仅补同意会把派发依据指向另一次观察。机会产生的时点仍须能核到当时唯一的原预览。
+        -- 定向确认及限频暂缓都沿 preview 来源保存，但不产生新机会，不能冒充出生预览或把同刻依据计为两份。
         CROSS JOIN LATERAL (SELECT count(*) AS sources FROM rental_waitlist_observations first_seen
           JOIN rental_waitlist_revisions initial ON initial."tenantId"=first_seen."tenantId" AND initial."workspaceId"=first_seen."workspaceId"
             AND initial."intentId"=first_seen."intentId" AND initial.revision=first_seen.revision
           WHERE first_seen."tenantId"=p."tenantId" AND first_seen."workspaceId"=p."workspaceId" AND first_seen."intentId"=p."intentId"
             AND first_seen.revision<=LEAST(c.revision,p.revision) AND first_seen."observedAt"=p."observedAt" AND first_seen.source='preview'
+            AND first_seen.result->>'observationScope' IS DISTINCT FROM 'candidate'
+            AND NOT (first_seen.result ? 'noticeAfter')
             AND first_seen."customerId"=p."customerId" AND first_seen."demandKey"=p."demandKey" AND first_seen."locationId"=p."locationId"
             AND first_seen.result->>'status'='available' AND first_seen.result->>'observedAt'=to_char(p."observedAt",'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
             AND initial.snapshot->>'queuedAt'=origin.snapshot->>'queuedAt'

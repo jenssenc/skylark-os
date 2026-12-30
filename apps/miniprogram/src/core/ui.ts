@@ -12,6 +12,7 @@ export const ROUTES = {
   item: "/pages/item/index",
   checkout: "/pages/checkout/index",
   waitlist: "/pages/waitlist/index",
+  cycles: "/pages/cycles/index",
   pay: "/pages/pay/index",
   order: "/pages/order/index",
   extend: "/pages/extend/index",

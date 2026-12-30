@@ -4,8 +4,19 @@ import type { CorePageDescriptor, CorePageLocation } from "@rental-os/core-contr
 
 export const RENTAL_ORDER_CORE_ID = "rental";
 const waitlistRead = [{ resource: "waitlist", action: "view" }, { resource: "member", action: "view" }];
+const cycleRead = [{ resource: "cycle", action: "view" }, { resource: "order", action: "view" }, { resource: "member", action: "view" }];
 
 export const RENTAL_ORDER_PAGES = {
+  cycles: {
+    id: "cycles", path: "/cycles",
+    title: { default: "周期协议", translations: { "en-US": "Recurring agreements" } },
+    permissions: cycleRead,
+    menu: { group: { default: "租赁交易", translations: { "en-US": "Rentals" } }, order: 30 }
+  },
+  cycleDetail: {
+    id: "cycle-detail", path: "/cycles/:agreementId", parent: "cycles",
+    title: { default: "周期协议详情", translations: { "en-US": "Recurring agreement" } }, permissions: cycleRead
+  },
   waitlist: {
     id: "waitlist", path: "/waitlist",
     title: { default: "缺货候补", translations: { "en-US": "Waitlist" } },

@@ -13,38 +13,86 @@ import { waitId } from "./waitlist-validation";
 interface Link { intentId: string | null; quoteId: string; orderId: string | null; cancelled: boolean }
 const changed = () => new ConflictException("转单、原报价或后续变更依据不完整，请核对原单");
 const reductions = z.array(z.object({ lineId: waitId, quantity: z.number().int().positive().safe() }).strict()).min(1).max(200);
+const quantities = z.object({ id: waitId, quantity: z.number().int().positive().safe(), cancelledQuantity: z.number().int().nonnegative().safe() });
+const snapshots = z.array(quantities).min(1).max(200);
+const quotedLine = z.object({ itemGroupId: waitId, pricingGroupId: waitId.nullish(), quantity: quantities.shape.quantity });
+const orderLines = z.array(quotedLine.extend({ id: waitId, cancelledQuantity: quantities.shape.cancelledQuantity.optional() })).min(1).max(200);
+const quotedLines = z.array(quotedLine).min(1).max(200);
+const originalLinks = z.array(waitId).min(1).max(200);
 
-/** 只取已生效的原变更及幂等收据，不能用今日订单行的累计取消量倒推旧截止。 */
-async function reducedLines(tx: WaitTx, { tenantId, workspaceId }: WaitActor, ids: string[], cutoff: Date) {
+/** 两个调用方均已核原订单可见性与候补来源。只用变更时的收据定位型号，后续换货可能改写订单行。
+ * 今日累计量只能提示缺证，不能用它倒推旧截止时的撤行数。缺证时保留本人查原单的能力。 */
+export async function readWaitReductions(tx: WaitTx, actor: WaitActor, ids: string[], cutoff: Date) {
   const grouped = new Map<string, WaitlistConversion["reductions"]>();
   if (!ids.length) return grouped;
+  const { tenantId, workspaceId } = actor;
+  const orders = await tx.rentalOrder.findMany({ where: { tenantId, workspaceId, id: { in: ids },
+    ...(actor.client ? { customerId: actor.actorId } : {}) }, select: { id: true, createdAt: true, cancelledAt: true,
+      lines: { take: 201, select: { id: true, quantity: true, cancelledQuantity: true } } } });
+  if (orders.length !== ids.length || orders.some(row => !row.lines.length || row.lines.length > 200)) return;
+  const originals = new Map(orders.map(order => [order.id,order]));
   const changes = await tx.$queryRaw<Array<{ orderId: string; sequence: number; appliedAt: Date | null;
-    originalAt: string | null; items: unknown; verified: boolean | null }>>(sql`
-    SELECT c."orderId",c.sequence,c."appliedAt",r.response#>>'{change,appliedAt}' AS "originalAt",c.diff->'items' AS items,
+    originalAt: string | null; items: unknown; before: unknown; after: unknown; lines: unknown; quoted: unknown; links: unknown;
+    verified: boolean | null }>>(sql`
+    WITH applied AS (SELECT * FROM rental_order_changes WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId}
+      AND "orderId" IN (${join(ids)}) AND type='partial_line_cancel' AND status='applied'),
+    receipts AS (SELECT "orderId","idempotencyKey",response FROM rental_order_idempotency_records
+      WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND "orderId" IN (${join(ids)})
+        AND action='order.change.partial-cancel' AND status='succeeded' AND response#>>'{change,type}'='partial_line_cancel')
+    SELECT o.id AS "orderId",c.sequence,c."appliedAt",r.response#>>'{change,appliedAt}' AS "originalAt",c.diff->'items' AS items,
+      c."beforeSnapshot"->'lines' AS "before",c."afterSnapshot"->'lines' AS "after",r.response#>'{order,lines}' AS lines,
+      q.request->'lines' AS quoted,jsonb_path_query_array(r.response#>'{order,chargeLines}', '$[*] ? (@.type == "rental").originalOrderLineId') AS links,
       r.response#>>'{change,id}'=c.id AND r.response#>>'{order,id}'=c."orderId"
+        AND r.response#>>'{order,tenantId}'=o."tenantId" AND r.response#>>'{order,customerId}'=o."customerId"
+        AND r.response#>>'{order,quoteId}'=o."quoteId" AND c.request->'customerConfirmed'='true'::jsonb
+        AND c.request->'items'=c.diff->'items' AND r.response#>'{change,request,items}'=c.request->'items'
+        AND r.response#>'{change,beforeSnapshot,lines}'=c."beforeSnapshot"->'lines'
+        AND r.response#>'{change,afterSnapshot,lines}'=c."afterSnapshot"->'lines'
         AND r.response#>>'{change,tenantId}'=c."tenantId" AND r.response#>>'{change,workspaceId}'=c."workspaceId"
         AND r.response#>>'{change,orderId}'=c."orderId" AND r.response#>>'{change,idempotencyKey}'=c."idempotencyKey"
         AND r.response#>'{change,sequence}'=to_jsonb(c.sequence)
         AND r.response#>>'{change,type}'=c.type AND r.response#>>'{change,status}'=c.status
         AND r.response#>'{change,diff,items}'=c.diff->'items' AS verified
-    FROM rental_order_changes c LEFT JOIN rental_order_idempotency_records r
-      ON r."tenantId"=c."tenantId" AND r."workspaceId"=c."workspaceId" AND r."orderId"=c."orderId"
-      AND r.action='order.change.partial-cancel' AND r."idempotencyKey"=c."idempotencyKey" AND r.status='succeeded'
-    WHERE c."tenantId"=${tenantId} AND c."workspaceId"=${workspaceId} AND c."orderId" IN (${join(ids)})
-      AND c.type='partial_line_cancel' AND c.status='applied'
-      AND (c."appliedAt" IS NULL OR c."appliedAt"<=${postgresUtc(cutoff)} OR r.response#>>'{change,appliedAt}'<=${cutoff.toISOString()})
-    ORDER BY c."orderId",c.sequence LIMIT 1001`);
-  if (changes.length > 1000) throw new ConflictException("本页原订单变更过多，请缩小每页条数或查看原订单");
+    FROM applied c FULL JOIN receipts r ON r."orderId"=c."orderId" AND r."idempotencyKey"=c."idempotencyKey"
+    JOIN rental_orders o ON o.id=COALESCE(c."orderId",r."orderId") AND o."tenantId"=${tenantId} AND o."workspaceId"=${workspaceId}
+    LEFT JOIN rental_quotes q ON q."tenantId"=o."tenantId" AND q."workspaceId"=o."workspaceId" AND q.id=o."quoteId" AND q."consumedOrderId"=o.id
+    ORDER BY o.id,c.sequence LIMIT 1001`);
+  if (changes.length > 1000) return;
+  const counts = new Map<string,number>();
   for (const row of changes) {
-    const items = reductions.safeParse(row.items);
-    // 原动作在同一事务把同一 UTC 毫秒写入变更和收据。两方任一落在截止前，都须核到一致的生效时点。
-    if (!row.verified || !row.appliedAt || row.appliedAt > cutoff || row.originalAt !== row.appliedAt.toISOString()
-      || !items.success || !Number.isSafeInteger(row.sequence) || row.sequence < 1
-      || new Set(items.data.map(item => item.lineId)).size !== items.data.length) throw changed();
+    const order = originals.get(row.orderId), items = reductions.safeParse(row.items).data;
+    const before = snapshots.safeParse(row.before).data, after = snapshots.safeParse(row.after).data, lines = orderLines.safeParse(row.lines).data;
+    const quoted = quotedLines.safeParse(row.quoted).data, links = originalLinks.safeParse(row.links).data;
+    if (!row.verified || !order || !row.appliedAt || row.appliedAt < order.createdAt
+      || order.cancelledAt && row.appliedAt > order.cancelledAt || row.originalAt !== row.appliedAt.toISOString()
+      || !items || !before || !after || !lines || !quoted || !links || !Number.isSafeInteger(row.sequence) || row.sequence < 1) return;
+    const prior = new Map(before.map(line => [line.id,line])), next = new Map(after.map(line => [line.id,line]));
+    const receipt = new Map(lines.map(line => [line.id,line])), removed = new Map(items.map(item => [item.lineId,item.quantity]));
+    if (removed.size !== items.length || [before.length,after.length,lines.length,prior.size,next.size,receipt.size,quoted.length,links.length,new Set(links).size]
+      .some(size => size !== order.lines.length)) return;
+    // 原建单按报价请求顺序给租金行绑定 originalOrderLineId。不能按当前订单行顺序或同价型号猜一原一替中撤了哪一件。
+    for (const [index, line] of quoted.entries()) {
+      const item = receipt.get(links[index]);
+      if (!item || line.itemGroupId !== item.itemGroupId || line.quantity !== item.quantity
+        || (line.pricingGroupId ?? null) !== (item.pricingGroupId ?? null)) return;
+    }
+    for (const { id, quantity } of order.lines) {
+      const a = prior.get(id), b = next.get(id), original = receipt.get(id);
+      if (!a || !b || !original || a.quantity !== quantity || b.quantity !== quantity || original.quantity !== quantity
+        || a.cancelledQuantity !== (counts.get(id) ?? 0) || b.cancelledQuantity !== a.cancelledQuantity + (removed.get(id) ?? 0)
+        || b.cancelledQuantity > quantity || b.cancelledQuantity !== (original.cancelledQuantity ?? 0)) return;
+      counts.set(id, b.cancelledQuantity);
+    }
+    if (items.some(item => !receipt.has(item.lineId))) return;
+    if (row.appliedAt > cutoff) continue;
     const list = grouped.get(row.orderId) ?? [];
-    list.push({ sequence: row.sequence, appliedAt: row.appliedAt.toISOString(), items: items.data });
+    list.push({ sequence: row.sequence, appliedAt: row.appliedAt.toISOString(), items: items.map(item => {
+      const original = receipt.get(item.lineId)!;
+      return { ...item, itemGroupId: original.itemGroupId, originalQuantity: original.quantity };
+    }) });
     grouped.set(row.orderId, list);
   }
+  if (orders.some(order => order.lines.some(line => (counts.get(line.id) ?? 0) !== line.cancelledQuantity))) return;
   return grouped;
 }
 
@@ -54,7 +102,7 @@ function stage(link: Link) {
 type Entry = Parameters<typeof assertQuoteReadAccess>[0] & {
   quoteId: string; customerId: string; revision: number | null; kind: WaitlistConversion["kind"];
   quoteExpiresAt: Date; consumedOrderId: string | null;
-  observedAt: Date; quotedAt: Date; convertedAt: Date | null; orderId: string | null;
+  observedAt: Date; quotedAt: Date; orderCreatedAt: Date | null; convertedAt: Date | null; orderId: string | null;
   cancelledAt: Date | null; timeout: boolean; timeoutHash: string | null; timeoutAt: string | null;
 }
 
@@ -70,7 +118,7 @@ export async function readWaitConversions(tx: WaitTx, actor: WaitActor, query: W
   // 作业、手动单笔与批量超时共用动作，但手动操作键可能不同。不能用自由文本或猜测键判定超时。
   const rows = await tx.$queryRaw<Entry[]>(sql`SELECT s."quoteId",s."customerId",s.revision,s.candidate->>'kind' AS kind,
       q."tenantId",q."sourceSnapshot",q.request,q."serviceSnapshots",q."expiresAt" AS "quoteExpiresAt",q."consumedOrderId",
-      v."observedAt",s."createdAt" AS "quotedAt",o.id AS "orderId",s."convertedAt",o."cancelledAt",
+      v."observedAt",s."createdAt" AS "quotedAt",o.id AS "orderId",o."createdAt" AS "orderCreatedAt",s."convertedAt",o."cancelledAt",
       o."cancellationReason"=${RENTAL_PENDING_PAYMENT_TIMEOUT_REASON} AS timeout,
       r."requestHash" AS "timeoutHash",r.response->>'cancelledAt' AS "timeoutAt"
     FROM rental_waitlist_selections s JOIN rental_waitlist_observations v ON v."tenantId"=s."tenantId"
@@ -85,7 +133,8 @@ export async function readWaitConversions(tx: WaitTx, actor: WaitActor, query: W
     WHERE s."tenantId"=${tenantId} AND s."workspaceId"=${workspaceId} AND s."quoteId" IN (${join(slice.map(row => row.quoteId))})`);
   const byQuote = new Map(rows.map(row => [row.quoteId, row]));
   if (rows.length !== slice.length || byQuote.size !== rows.length) throw changed();
-  const changes = await reducedLines(tx, actor, slice.flatMap(link => link.orderId ? [link.orderId] : []), cutoff);
+  const changes = await readWaitReductions(tx, actor, slice.flatMap(link => link.orderId ? [link.orderId] : []), cutoff);
+  if (!changes) throw changed();
   for (const link of slice) {
     const row = byQuote.get(link.quoteId);
     if (!row || row.orderId !== link.orderId || row.observedAt > row.quotedAt || row.quotedAt > cutoff
@@ -101,14 +150,15 @@ export async function readWaitConversions(tx: WaitTx, actor: WaitActor, query: W
       item.revision = row.revision;
     }
     if (row.orderId) {
-      if (!row.convertedAt || row.convertedAt < row.quotedAt || row.convertedAt > cutoff || row.consumedOrderId !== row.orderId) throw changed();
+      // 后补转单不改变原交易时间。原单可能已经部分撤行甚至整单取消，仍须按原建单时刻验后续事实。
+      if (!row.convertedAt || !row.orderCreatedAt || row.orderCreatedAt < row.quotedAt || row.orderCreatedAt > row.convertedAt
+        || row.convertedAt > cutoff || row.consumedOrderId !== row.orderId) throw changed();
       item.orderId = row.orderId;
-      const convertedAt = row.convertedAt.toISOString(), until = (link.cancelled ? row.cancelledAt : cutoff)?.toISOString();
-      item.convertedAt = convertedAt;
+      item.orderCreatedAt = row.orderCreatedAt.toISOString();
+      item.convertedAt = row.convertedAt.toISOString();
       item.reductions = changes.get(row.orderId) ?? [];
-      if (!until || item.reductions.some(change => change.appliedAt < convertedAt || change.appliedAt > until)) throw changed();
       if (link.cancelled) {
-        if (!row.cancelledAt || row.cancelledAt < row.convertedAt || row.cancelledAt > cutoff) throw changed();
+        if (!row.cancelledAt || row.cancelledAt < row.orderCreatedAt || row.cancelledAt > cutoff) throw changed();
         item.cancelledAt = row.cancelledAt.toISOString();
         const timeout = row.timeout && row.timeoutAt === item.cancelledAt && row.timeoutHash === requestFingerprint({
           orderId: row.orderId, reason: RENTAL_PENDING_PAYMENT_TIMEOUT_REASON });

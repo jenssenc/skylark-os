@@ -7,7 +7,7 @@ import type { RentalRuleConfig } from "./contracts";
 import { readReservationTimeline, readStockTimeline, type StockTimeAdjustment, type StockTimeEntry } from "./asset-utilization-history";
 import { carrierEvidence, poolKey, readLotPossessions, readStockPossessions, stockWindows, warehouseReceipt,
   type Shipment, type StockRead, type UtilizationPool, type UtilizationSourceScope } from "./postgres-asset-utilization-possession";
-import { readLotMappings, type LotRead, type LotSourceReader } from "./postgres-asset-utilization-lot";
+import { readLotMappings, type LotRead, type LotSourceBatchReader, type LotSourceReader } from "./postgres-asset-utilization-lot";
 import { exitPhysicalEvidence } from "./postgres-asset-exit-facts";
 import { originalAssetTime } from "./postgres-asset-control-time";
 import { utilizationExitSource, type UtilizationExitAccess } from "./postgres-asset-utilization-exit";
@@ -111,14 +111,15 @@ export async function readLotRegistered(tx: Tx, scope: UtilizationSourceScope, r
 }
 
 /** 按原批次键跨池合读。各批自登记至各自期末核对退出，期初前的部分退出也须扣除。 */
-export async function readLotUtilization(tx: Tx, scope: UtilizationSourceScope, reads: LotRead[], readRentLot?: LotSourceReader) {
+export async function readLotUtilization(tx: Tx, scope: UtilizationSourceScope, reads: LotRead[],
+  readRentLot?: LotSourceReader, readLots?: LotSourceBatchReader) {
   const ending = await readLotRegistered(tx, scope, reads);
   if (!readRentLot) for (const { lot, history, until } of reads) {
     const state = ending.get(lot.id);
     if (state) history.gap("scope_limited", Date.parse(lot.effectiveFrom), state.quantity ? until : state.since);
   }
   if (readRentLot) {
-    const mappings = await readLotMappings(tx, scope, reads, readRentLot);
+    const mappings = await readLotMappings(tx, scope, reads, readRentLot, readLots);
     await readLotPossessions(tx, scope, [...mappings.values()]);
   }
 }

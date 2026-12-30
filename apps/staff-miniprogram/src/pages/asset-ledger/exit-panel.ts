@@ -18,7 +18,7 @@ type State = {
   cursors: Array<string | undefined>;
   next?: string | null;
   detail?: AssetExitView;
-  selection?: Pick<ExitNavigation, "id" | "asOf" | "claimId" | "entry">;
+  selection?: Pick<ExitNavigation, "id" | "asOf" | "claimId" | "entry" | "cashEntry">;
   source?: AssetExitSource;
   edit?: ExitEdit;
   pending?: ReturnType<ExitOwner["pending"]>;
@@ -55,6 +55,7 @@ Component({
         const restore = resume && resume.scope === assetPageScopeKey() && kinds.some(row => row.code === resume.kind)
           && exitUuid.test(resume.id) && (!resume.asOf || Number.isFinite(Date.parse(resume.asOf)))
           && (!resume.claimId || exitUuid.test(resume.claimId)) && (!resume.entry || !!resume.claimId && exitUuid.test(resume.entry))
+          && (!resume.cashEntry || !resume.claimId && !resume.entry && exitUuid.test(resume.cashEntry))
           && (!resume.status || statusCodes.includes(resume.status))
           && (!this.data.assetId || resume.kind === "asset" && resume.targetId === this.data.assetId) ? resume : undefined;
         const target = this.data.assetId || restore?.targetId || "";
@@ -64,7 +65,7 @@ Component({
         states.set(this, { owner, cursors: [undefined], filters: { kind, targetId: target || undefined, status,
           locationId: owner.context.currentLocationId || undefined } });
         this.setData({ kinds, kind, target, targetInput: target, statusIndex: status ? statusCodes.indexOf(status) + 1 : 0, location: currentLocationLabel() });
-        if (restore) void this.open(restore.id, restore.asOf, restore.claimId, restore.entry);
+        if (restore) void this.open(restore.id, restore.asOf, restore.claimId, restore.entry, restore.cashEntry);
         else this.search();
       } catch (error) { this.setData({ error: failure(error) }); }
     },
@@ -189,11 +190,17 @@ Component({
       if (view && row && (!refund || refund.exitId === row.exitId))
         void this.open(row.exitId, view.historical ? view.observedAt : undefined, claim, row.id);
     },
-    async open(id: string, asOf?: string, claimId?: string, entry?: string) {
+    clearCashFocus() {
+      const state = states.get(this), view = state?.detail;
+      if (!state || !view || !current(this, state) || this.data.busy || !state.selection?.cashEntry) return;
+      void this.open(view.record.id, view.historical ? view.observedAt : undefined);
+    },
+    async open(id: string, asOf?: string, claimId?: string, entry?: string, cashEntry?: string) {
       const state = states.get(this);
       if (!state || !current(this, state) || !exitUuid.test(id) || this.data.busy || state.edit) return;
+      if (cashEntry && (claimId || entry || !exitUuid.test(cashEntry))) return;
       state.detail = undefined;
-      state.selection = { id, asOf, claimId, entry };
+      state.selection = { id, asOf, claimId, entry, cashEntry };
       state.source = undefined;
       this.setData({ ...clearRecord(), busy: true, error: "", more: false, asOf: "" });
       try {
@@ -201,11 +208,13 @@ Component({
         if (!current(this, state)) return;
         if (view.record.id !== id || asOf && (!view.historical || Date.parse(view.observedAt) !== Date.parse(asOf))
           || !asOf && view.historical || claimId && !view.origins?.some(row => row.claimId === claimId)
+          || cashEntry && (view.record.fields.target.kind !== state.filters.kind
+            || state.filters.targetId && view.record.fields.target.id !== state.filters.targetId)
           || this.data.assetId && (view.record.fields.target.kind !== "asset" || view.record.fields.target.id !== this.data.assetId))
           throw new Error("退出单与原定位不符，请从当前清单重新核对");
-        const detail = presentExit(view, state.owner, entry);
+        const detail = presentExit(view, state.owner, entry, cashEntry);
         state.detail = view;
-        state.selection = { id, asOf: view.historical ? view.observedAt : undefined, claimId, entry };
+        state.selection = { id, asOf: view.historical ? view.observedAt : undefined, claimId, entry, cashEntry };
         this.setData({ detail, busy: false });
         this.refreshPending();
       } catch (error) { if (current(this, state)) this.fail(error); }

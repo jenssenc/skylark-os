@@ -106,7 +106,26 @@ export function candidateServicesMatchQuote(candidate: Pick<WaitlistCandidate, "
 }
 
 export function compareCandidate(demand: WaitlistDemand, candidate: WaitlistCandidate, labels: Labels) {
-  const { product, place, at, mode } = labels, { request } = candidate;
+  const { product: productName, place, at, mode } = labels, { request } = candidate;
+  const products = new Map(Array.from(new Set([
+    ...demand.lines.flatMap(row => [row.itemGroupId, ...(row.alternativeItemGroupIds ?? [])]),
+    ...request.lines.flatMap(row => row.itemGroupId ? [row.itemGroupId] : [])
+  ]), id => [id, productName(id)]));
+  const product = (id: string) => {
+    const name = products.get(id) ?? productName(id);
+    return [...products].some(([other, label]) => other !== id && label === name) ? name + " · " + id : name;
+  };
+  const parentLine = (id: string) => {
+    const rows = demand.lines.filter(row => row.lineId === id);
+    return rows.length === 1 ? "第 " + (demand.lines.indexOf(rows[0]) + 1) + " 行 · " + product(rows[0].itemGroupId) + " · " + id
+      : "行归属待核实 · " + id;
+  };
+  const locations = (originalId: string, selectedId: string) => {
+    const before = place(originalId), after = place(selectedId), changed = originalId !== selectedId;
+    const sameName = changed && before === after;
+    return { before: sameName ? before + " · " + originalId : before,
+      after: sameName ? after + " · " + selectedId : after, changed };
+  };
   const preview = candidate.pricePreview;
   const currency = typeof preview?.currency === "string" && /^[A-Z]{3}$/.test(preview.currency) ? preview.currency : undefined;
   const previewMoney = (value: unknown) => currency && typeof value === "number" && Number.isFinite(value)
@@ -125,12 +144,15 @@ export function compareCandidate(demand: WaitlistDemand, candidate: WaitlistCand
   const quantities = Array.from(new Set([...before.keys(), ...after.keys()]), id => ({ id, name: product(id),
     before: String(before.get(id) ?? 0), after: complete ? String(after.get(id) ?? 0) : "待核实" }));
   const allocationState = candidateAllocationState(demand, candidate), allocationsComplete = allocationState === "verified";
+  const originalModels = new Map(demand.lines.map(row => [row.lineId, row.itemGroupId]));
   const portions = new Map<string, string[]>();
-  if (allocationsComplete) for (const row of candidate.allocations ?? [])
-    portions.set(row.lineId, [...(portions.get(row.lineId) ?? []), product(row.itemGroupId) + " × " + row.quantity]);
+  if (allocationsComplete) for (const row of candidate.allocations ?? []) {
+    const label = originalModels.get(row.lineId) === row.itemGroupId ? "保留原型号" : "替换为";
+    portions.set(row.lineId, [...(portions.get(row.lineId) ?? []), label + " · " + product(row.itemGroupId) + " × " + row.quantity]);
+  }
   const allocations = demand.lines.map((row, index) => ({ id: row.lineId + ":" + index, lineId: row.lineId,
     title: "第 " + (index + 1) + " 行 · " + product(row.itemGroupId), before: row.quantity,
-    parent: row.parentLineId ?? "", parentAfter: row.parentLineId ? (allocationsComplete ? portions.get(row.parentLineId)?.join(" / ") ?? "待核实" : "待核实") : "",
+    parent: row.parentLineId ? parentLine(row.parentLineId) : "", parentAfter: row.parentLineId ? (allocationsComplete ? portions.get(row.parentLineId)?.join(" / ") ?? "待核实" : "待核实") : "",
     after: allocationsComplete ? portions.get(row.lineId)?.join(" / ") : "行归属待核实" }));
   const allocationNote = allocationsComplete ? "原数量与已选型号数量分别核对，跨型号数量不合计。"
     : allocationState === "conflict" ? "逐行拆配份额与原清单或报价清单不一致，请重新查货。"
@@ -148,6 +170,7 @@ export function compareCandidate(demand: WaitlistDemand, candidate: WaitlistCand
     const selected = serviceState === "conflict" || serviceState === "duplicate" ? undefined : request.services?.[index];
     const title = "附加服务 " + (index + 1) + " · " + row.serviceId;
     const actual = serviceState === "verified" ? candidate.servicePreview?.[index] : undefined;
+    const location = actual && locations(row.serviceLocationId ?? demand.fulfillmentLocationId, actual.serviceLocationId);
     return [
       { label: title + " · 数量", before: String(row.quantity), after: actual ? String(actual.quantity)
         : selected ? String(selected.quantity) + " · 原条件，实际待核" : "待核实", changed: false },
@@ -155,16 +178,17 @@ export function compareCandidate(demand: WaitlistDemand, candidate: WaitlistCand
         : "实际服务时段待核实 · " + serviceTime(selected),
         changed: !!actual && (Date.parse(actual.scheduledStartAt) !== Date.parse(row.scheduledStartAt ?? demand.startAt)
           || Date.parse(actual.scheduledEndAt) !== Date.parse(row.scheduledEndAt ?? demand.endAt)) },
-      { label: title + " · 服务地点", before: servicePlace(row), after: actual ? place(actual.serviceLocationId) : "实际服务地点待核实 · " + servicePlace(selected),
-        changed: !!actual && actual.serviceLocationId !== (row.serviceLocationId ?? demand.fulfillmentLocationId) }
+      { label: title + " · 服务地点", before: location
+        ? (row.serviceLocationId ? "明确指定地点" : "随领取地点") + " · " + location.before : servicePlace(row),
+        after: location ? location.after : "实际服务地点待核实 · " + servicePlace(selected), changed: location?.changed ?? false }
     ];
   });
   const terms = [
-    { label: "起租时间", before: at(demand.startAt), after: at(request.startAt) },
-    { label: "归还时间", before: at(demand.endAt), after: at(request.endAt) },
-    { label: "履约方式", before: mode(demand.fulfillmentMode), after: mode(request.fulfillmentMode) },
-    { label: "履约地点", before: place(demand.fulfillmentLocationId), after: place(request.fulfillmentLocationId) },
-    { label: "归还地点", before: place(demand.returnLocationId ?? demand.fulfillmentLocationId), after: place(request.returnLocationId ?? request.fulfillmentLocationId) },
+    { label: "起租时间", before: at(demand.startAt), after: at(request.startAt), changed: Date.parse(demand.startAt) !== Date.parse(request.startAt) },
+    { label: "归还时间", before: at(demand.endAt), after: at(request.endAt), changed: Date.parse(demand.endAt) !== Date.parse(request.endAt) },
+    { label: "履约方式", before: mode(demand.fulfillmentMode), after: mode(request.fulfillmentMode), changed: demand.fulfillmentMode !== request.fulfillmentMode },
+    { label: "履约地点", ...locations(demand.fulfillmentLocationId, request.fulfillmentLocationId) },
+    { label: "归还地点", ...locations(demand.returnLocationId ?? demand.fulfillmentLocationId, request.returnLocationId ?? request.fulfillmentLocationId) },
     ...serviceTerms,
     ...(demand.deliveryAddressId || request.deliveryAddressId ? [{ label: "送达地址编号", before: demand.deliveryAddressId || "未指定", after: request.deliveryAddressId || "未指定" }] : [])
   ].map(row => ({ ...row, changed: "changed" in row ? row.changed : row.before !== row.after }));
@@ -176,7 +200,7 @@ export function compareCandidate(demand: WaitlistDemand, candidate: WaitlistCand
   ];
   const requirements = demand.lines.map((row, index) => {
     return { id: row.lineId + ":" + index, title: "第 " + (index + 1) + " 行 · " + product(row.itemGroupId) + " × " + row.quantity,
-      text: [row.parentLineId && "必带附件所属行 · " + row.parentLineId,
+      text: [row.parentLineId && "必带附件所属行 · " + parentLine(row.parentLineId),
         row.pricingGroupId && "租赁选项 · " + row.pricingGroupId, row.pricingUnit && "计价单位 · " + row.pricingUnit,
         row.usageQuantity != null && "使用量 · " + row.usageQuantity,
         "必需规格 · " + (Object.entries(row.requirements ?? {}).map(([key, value]) => key + " = " + value).join(" · ") || "未另指定规格"),

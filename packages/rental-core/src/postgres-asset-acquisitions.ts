@@ -5,6 +5,7 @@ import type { RequestIdentity } from "@rental-os/platform-server/request-identit
 import { sqltag as sql, join } from "@prisma/client/runtime/library";
 import { assertConfirmedReceiptCostsRetained } from "./postgres-receipt-costs";
 import { assertPurchaseSourcesRetained } from "./postgres-purchase-return-source";
+import { retainPartnerClaims } from "./postgres-partner-custody";
 import { assertAssetsNotExited, exitHandoverTotals, exitRegistrationAt } from "./postgres-asset-exit-facts";
 import { ACQUISITION_COST_VIEW, acquisitionCostBasis } from "./acquisition-cost-basis";
 import { randomUUID } from "node:crypto";
@@ -550,6 +551,7 @@ export class RentalAssetAcquisitionRepository<Tx extends RentalCoreFactTransacti
       await this.assertLotSourcesRetained(tx, before, after);
       await assertConfirmedReceiptCostsRetained(tx, before, after);
       await assertPurchaseSourcesRetained(tx, before, after);
+      await retainPartnerClaims(tx, before, after);
     }
     await this.visible(tx, scope, after); await scope.current();
     if (before) {

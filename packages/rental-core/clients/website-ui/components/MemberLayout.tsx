@@ -9,6 +9,7 @@ import { useActiveRail } from "../hooks/useActiveRail";
 export type MemberSection =
   | "orders"
   | "waitlist"
+  | "cycles"
   | "profile"
   | "addresses"
   | "coupons"
@@ -36,6 +37,7 @@ export function MemberLayout({
     { id: "orders", label: t("orders"), to: "/orders", Icon: Receipt },
     ...(isRemote && session?.customer.customerType === "personal" ? [
       { id: "waitlist", label: en ? "My waitlist" : "我的候补", to: "/account?section=waitlist", Icon: Bell },
+      { id: "cycles", label: en ? "Recurring agreements" : "周期协议", to: "/account?section=cycles", Icon: Receipt },
     ] : []),
     {
       id: "profile",

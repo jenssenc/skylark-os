@@ -50,19 +50,34 @@ function allocationTotals(shares: LotRentPreview["assets"]) {
   return { totals, quantity };
 }
 
-// 一条归属涉及多个批次时，共同份额也要过原批次及本人范围。拆并后原修订仍可核对。
-async function lotSourceIssue(shares: LotRentPreview["assets"], recorded: number, lot: OperatingLot,
-  sources: Map<string, OperatingLot | null>, readLot: LotSourceReader) {
-  for (const part of shares) {
-    if (!sources.has(part.lotId)) {
-      if (sources.size >= limit) throw overflow();
-      try {
-        sources.set(part.lotId, await readLot(part.lotId));
-      } catch (error) {
-        if (!(error instanceof ForbiddenException || error instanceof NotFoundException)) throw error;
-        sources.set(part.lotId, null);
+// 同一批原确认共享相邻批次。批量读口拒绝整组时只拆分定位受限项，不能把拒绝传播给无关的原交接。
+async function readCompanions(ids: string[], sources: Map<string, OperatingLot | null>,
+  readLot: LotSourceReader, readLots?: LotSourceBatchReader) {
+  if (sources.size + ids.length > limit) throw overflow();
+  async function load(batch: string[]): Promise<void> {
+    try {
+      const rows = readLots ? await readLots(batch) : [await readLot(batch[0])];
+      const byId = new Map(rows.map(lot => [lot.id, lot]));
+      for (const id of batch) sources.set(id, byId.get(id) ?? null);
+    } catch (error) {
+      if (!(error instanceof ForbiddenException || error instanceof NotFoundException)) throw error;
+      if (batch.length === 1) {
+        sources.set(batch[0], null);
+        return;
       }
+      const middle = Math.floor(batch.length / 2);
+      await load(batch.slice(0, middle));
+      await load(batch.slice(middle));
     }
+  }
+  const size = readLots ? 100 : 1;
+  for (let offset = 0; offset < ids.length; offset += size) await load(ids.slice(offset, offset + size));
+}
+
+// 一条归属涉及多个批次时，共同份额也要过原批次及本人范围。拆并后原修订仍可核对。
+function lotSourceIssue(shares: LotRentPreview["assets"], recorded: number, lot: OperatingLot,
+  sources: ReadonlyMap<string, OperatingLot | null>) {
+  for (const part of shares) {
     const source = sources.get(part.lotId);
     if (!source) return "scope_limited";
     // 查询窗可截短占有，实际份额却不能跨过原批次拆并时点。
@@ -155,7 +170,8 @@ export async function readLotMappings(tx: Tx, scope: UtilizationSourceScope, rea
       WHERE r."tenantId"=${tenantId} AND r."workspaceId"=${workspaceId}
       ORDER BY r."orderId",r."quoteLine"`);
     const recordsByKey = new Map(records.map(row => [JSON.stringify([row.orderId, row.quoteLine]), row]));
-    for (const key of batch) {
+    const missing = new Set<string>();
+    const confirmed = batch.flatMap(key => {
       const row = recordsByKey.get(JSON.stringify([key.orderId, key.quoteLine]));
       const record = row && confirmedRentSchema.safeParse(decodePossessionJson(row.body)).data;
       const order = visible.get(key.orderId);
@@ -167,31 +183,23 @@ export async function readLotMappings(tx: Tx, scope: UtilizationSourceScope, rea
           const target = targets.get(id)!;
           target.history.gap("source_conflict", target.from, target.until, id);
         }
-        continue;
+        return [];
       }
       const recorded = Date.parse(record.recordedAt);
-      if (recorded > asOf) continue;
+      if (recorded > asOf) return [];
       const relevant = record.assets.filter(share => {
         const target = targets.get(share.lotId);
         return target && share.slices.some(slice => Date.parse(slice.pickedUpAt) < target.until
           && Date.parse(slice.returnedAt) > target.history.start);
       });
-      if (!relevant.length) continue;
+      if (!relevant.length) return [];
+      for (const { lotId } of record.assets) if (!sources.has(lotId)) missing.add(lotId);
+      return [{ key, row, order, pool, record, recorded, relevant }];
+    });
+    await readCompanions([...missing], sources, readLot, readLots);
+    for (const { key, row, order, pool, record, recorded, relevant } of confirmed) {
       const { totals, quantity } = allocationTotals(record.assets);
-      if (readLots) {
-        const missing = record.assets.map(part => part.lotId).filter(id => !sources.has(id));
-        if (missing.length) {
-          if (sources.size + missing.length > limit) throw overflow();
-          try {
-            const records = new Map((await readLots(missing)).map(lot => [lot.id, lot]));
-            for (const id of missing) sources.set(id, records.get(id) ?? null);
-          } catch (error) {
-            if (!(error instanceof ForbiddenException || error instanceof NotFoundException)) throw error;
-            for (const id of missing) sources.set(id, null);
-          }
-        }
-      }
-      const issue = await lotSourceIssue(record.assets, recorded, pool, sources, readLot);
+      const issue = lotSourceIssue(record.assets, recorded, pool, sources);
       if (observe) {
         const companions = [...new Set(record.assets.map(part => part.lotId))].sort()
           .map(id => ({ id, source: sources.get(id) ?? null }));

@@ -189,6 +189,20 @@ export const COMPOSITION_HANDOVER_LOAD_STATUSES = [
 ] as const;
 export type CompositionHandoverLoadStatusContract = typeof COMPOSITION_HANDOVER_LOAD_STATUSES[number];
 
+export const COMPOSITION_HOLDING_EVIDENCE_STATUSES = [
+  "verified",
+  "partial",
+  "missing",
+] as const;
+export type CompositionHoldingEvidenceStatus = typeof COMPOSITION_HOLDING_EVIDENCE_STATUSES[number];
+
+export const COMPOSITION_FINANCIAL_COVERAGE_STATUSES = [
+  "complete",
+  "partial",
+  "missing",
+] as const;
+export type CompositionFinancialCoverageStatus = typeof COMPOSITION_FINANCIAL_COVERAGE_STATUSES[number];
+
 export const compositionAccountingQuery = z.object({
   revision: z.union([z.number(), z.string().regex(/^[1-9][0-9]{0,2}$/u).transform(Number)]).pipe(z.number().int().min(1).max(200)),
   month: periodMonth,
@@ -584,6 +598,20 @@ export interface CompositionAttributionRow {
   orderHasOtherTargets: boolean;
 }
 
+/** 按原凭证税口径拆分的单订单-单成员当月经营与资金明细，防止不同税口径原笔（如养护单与订单租金）串组。 */
+export interface CompositionOrderMemberTaxBasisBreakdown {
+  taxBasis: CompositionTaxBasis;
+  confirmedRent: number | null;
+  attributedRent: number | null;
+  unassignedRent: number | null;
+  receivedCash: number | null;
+  refundedCash: number | null;
+  voidedCash: number | null;
+  netCash: number | null;
+  cashTimingUnknown: boolean;
+  unassignedByMetric: CompositionUnassignedMetricBucket[];
+}
+
 export interface CompositionFulfillmentOrderMember {
   kind: "asset" | "lot";
   id: string;
@@ -645,6 +673,8 @@ export interface CompositionFulfillmentOrderMember {
   windowAttributedVoided: number | null;
   /** 按指标、币种、税口径与原因分列的待归属金额，严禁把租金与实收等不同指标混加。 */
   windowUnassignedByMetric: CompositionUnassignedMetricBucket[];
+  /** 严格按原凭证税口径分列的当月租金与资金明细，避免单成员单一税口径串组。 */
+  financialsByTaxBasis: CompositionOrderMemberTaxBasisBreakdown[];
   confirmedRent: number | null;
   rentReduction: number | null;
   receivedCash: number | null;
@@ -692,6 +722,18 @@ export interface CompositionFulfillmentOrder {
   coHeldFullQtyMillisInMonth: string;
   /** 完整观察窗口内的足量共同持有时长（ms，受 coverageScope 约束）。 */
   coHeldFullQtyMillisObserved: string;
+  /** 订单级持有时长证据状态：明确区分真实零（verified 且 "0"）、部分覆盖（partial）与缺交接凭据（missing）。 */
+  holdingEvidenceStatus: CompositionHoldingEvidenceStatus;
+  /** 任一成员持有量 > 0 的半开区间并集（裁剪到当月与当版有效期及截止，排除全还再领空档，多成员重叠不重复计订单时长；缺证时为 null）。 */
+  anyMemberHeldMillisInMonth: string | null;
+  /** 任一成员持有量 > 0 的半开区间并集（裁剪到当前组合版本有效期与截止；缺证时为 null）。 */
+  anyMemberHeldMillisInVersion: string | null;
+  /** 任一成员持有量 > 0 的完整观察窗半开区间并集（截至观察截止；缺证时为 null）。 */
+  anyMemberHeldMillisObserved: string | null;
+  /** 成员件时（Σ 持有数量 × 区间时长，单位：件·毫秒，裁剪到当月与当版有效期及截止；区别于订单并集时长；缺证时为 null）。 */
+  memberQuantityHeldMillisInMonth: string | null;
+  /** 成员件时（裁剪到当前组合版本有效期与截止；缺证时为 null）。 */
+  memberQuantityHeldMillisInVersion: string | null;
   /** 兼容字段：等同 versionFirstCoHeldAt（当前版本内首次形成足量共同持有起时）。 */
   firstCoHeldAt: string | null;
   /** 仅当全单交接历史完整覆盖时返回的订单级首次足量共同持有起时；历史仅覆盖单月时为 null。 */
@@ -723,12 +765,20 @@ export interface CompositionFulfillmentOrder {
 export interface CompositionSplitKitContributionCurrency {
   currency: string | null;
   taxBasis: CompositionTaxBasis;
+  memberShareCount: number;
+  rentKnownCount: number;
+  cashKnownCount: number;
+  missingCashCount: number;
+  financialCoverageStatus: CompositionFinancialCoverageStatus;
   confirmedRent: number | null;
   attributedRent: number | null;
   receivedCash: number | null;
   refundedCash: number | null;
   voidedCash: number | null;
+  /** 仅当本币种税口径下全部成员份额均具备完整资金时序依据时返回完整净实收；部分缺证时严格为 null，不冒充完整净额。 */
   netCash: number | null;
+  /** 仅在部分成员具备资金依据时的已核子集净实收（与完整 netCash 严格分列）。 */
+  verifiedPartialNetCash: number | null;
   unassignedByMetric: CompositionUnassignedMetricBucket[];
 }
 
@@ -737,8 +787,17 @@ export interface CompositionSplitKitContributionGroup {
   /** 标记是否为跨维度观察组（如“同单含非本组合设备”与其他主分类有交集，汇总时严禁直接跨组相加）。 */
   isCrossCutDimension: boolean;
   orderCount: number;
+  holdingEvidenceStatus: CompositionHoldingEvidenceStatus;
+  verifiedHoldingOrderCount: number;
+  partialHoldingOrderCount: number;
+  missingHoldingOrderCount: number;
   observedCoHeldMillis: string;
+  /** 兼容字段：按已核订单任一成员持有并集时长合计（排除全还再领空档；全缺证时为 "0"，请结合 holdingEvidenceStatus 与 observedAnyMemberHeldMillis 核对）。 */
   observedHoldingMillis: string;
+  /** 已核订单的任一成员持有并集时长合计（裁剪至当月与当版有效期；全部订单缺证时为 null，绝不把缺证当真实零）。 */
+  observedAnyMemberHeldMillis: string | null;
+  /** 已核订单的成员件时合计（件·毫秒，区别于订单并集时长；全部订单缺证时为 null）。 */
+  observedMemberQuantityHeldMillis: string | null;
   orderIds: string[];
   currencies: CompositionSplitKitContributionCurrency[];
   attributionNote: string;
@@ -1041,6 +1100,11 @@ export interface CompositionTrendFulfillmentMonth {
   firstCoHeldInMonthOrderCount: number;
   coHeldOrderCount: number;
   coHeldDurationMillis: string;
+  /** 当月任一组合相关成员持有量 > 0 的订单并集时长合计（ms，排除全还再领空档与同单多成员重叠重复计次）。 */
+  anyMemberHeldDurationMillis: string;
+  /** 当月成员件时合计（件·毫秒，区别于订单时长与足量共持时长）。 */
+  memberQuantityHeldDurationMillis: string;
+  holdingEvidenceStatus: CompositionHoldingEvidenceStatus;
   samePickupBatchCoHeldCount: number;
   multiPickupCoHeldCount: number;
   cumulativeNeverCoHeldCount: number;
@@ -1061,6 +1125,8 @@ export interface CompositionTrendVersionFulfillmentContribution {
   distinctRentalOrderCount: number;
   coHeldOrderCount: number;
   coHeldDurationMillis: string;
+  anyMemberHeldDurationMillis: string;
+  memberQuantityHeldDurationMillis: string;
   soloRentalOrderCount: number;
   partialMembersOrderCount: number;
   incompleteEvidenceOrderCount: number;
@@ -1085,6 +1151,9 @@ export interface CompositionTrendFulfillmentSummary {
   periodFirstCoHeldOrderCount: number;
   periodCoHeldOrderCount: number;
   periodCoHeldDurationMillis: string;
+  periodAnyMemberHeldDurationMillis: string;
+  periodMemberQuantityHeldDurationMillis: string;
+  holdingEvidenceStatus: CompositionHoldingEvidenceStatus;
   periodSameBatchCoHeldCount: number;
   periodMultiPickupCoHeldCount: number;
   periodCumulativeNeverCoHeldCount: number;
@@ -1109,9 +1178,11 @@ export interface CompositionRevisionOperatingSummary {
   endedBy: CompositionVersionEnding;
   observedStartAt: string;
   observedEndAt: string;
-  /** 本版在查询趋势区间内截至观察时点的真实有效经营天数（保留 2 位小数）。 */
+  /** 本版在查询趋势区间内截至观察时点的精确有效经营毫秒数与天数（保留 2 位小数）。 */
+  effectiveMillis: string;
   effectiveOperatingDays: number;
-  /** 无来源缺口月份覆盖的有效天数；存在缺口时显式小于 effectiveOperatingDays。 */
+  /** 无来源缺口、无待归属且全员币种明确的月份覆盖的精确毫秒数与可信天数。 */
+  trustedMillis: string;
   trustedCoverageDays: number;
   memberCount: number;
   memberKeys: Array<{
@@ -1129,9 +1200,12 @@ export interface CompositionRevisionOperatingSummary {
   unassignedSummary: CompositionUnassignedGroup[];
   fulfillment: {
     handoverStatus: CompositionHandoverLoadStatusContract;
+    holdingEvidenceStatus: CompositionHoldingEvidenceStatus;
     distinctRentalOrderCount: number;
     coHeldOrderCount: number;
     coHeldDurationMillis: string;
+    anyMemberHeldDurationMillis: string;
+    memberQuantityHeldDurationMillis: string;
     soloRentalOrderCount: number;
     partialMembersOrderCount: number;
     cumulativeNeverCoHeldCount: number;

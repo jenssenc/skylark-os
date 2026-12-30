@@ -31,6 +31,8 @@ import { StaffOfflinePaymentController } from "./http-staff-payments.controller"
 import { FilesController } from "./http-files.controller";
 import { AcquisitionEvidenceController } from "./http-acquisition-evidence.controller";
 import { ClientWaitlistController, RentalWaitlistController } from "./http-waitlist.controller";
+import { ClientCyclesController, RentalCyclesController } from "./http-recurring-rental.controller";
+import { RentalPreventiveController } from "./http-preventive.controller";
 import { AssetControlEvidenceController } from "./http-asset-control-evidence.controller";
 import { StaffUploadsController } from "./http-staff-uploads.controller";
 import { PaymentWebhookController } from "./http-payment-webhook.controller";
@@ -85,6 +87,8 @@ const handoff = EnterpriseRentalHandoffMerchantController.prototype;
 const files = FilesController.prototype, staffFiles = StaffUploadsController.prototype;
 const acquisitionFiles = AcquisitionEvidenceController.prototype;
 const personalWait = ClientWaitlistController.prototype, employeeWait = RentalWaitlistController.prototype;
+const personalCycle = ClientCyclesController.prototype, employeeCycle = RentalCyclesController.prototype;
+const preventive = RentalPreventiveController.prototype;
 const controlFiles = AssetControlEvidenceController.prototype;
 const staffAuth = StaffAuthController.prototype, authExtensions = RentalAuthExtensionsController.prototype;
 const webhook = PaymentWebhookController.prototype;
@@ -158,6 +162,23 @@ function unresolved(controller: Type<unknown>, handlers: readonly Function[], re
 /** Only this bounded set has been traced through its current services. Additional
  * declarations must name actual controller functions and their reviewed boundary. */
 export const RENTAL_HTTP_REVIEWED_ACCESS: readonly RentalHttpAccessDeclaration[] = Object.freeze([
+  ...reviewed(RentalPreventiveController, [preventive.options, preventive.list, preventive.detail, preventive.version,
+    preventive.preview, preventive.work], "buffered-read",
+    "计划、读数和到期试算复核当前养护权益、地点和原件范围，读取不登记待办或占用"),
+  ...reviewed(RentalPreventiveController, [preventive.original, preventive.executionOriginal], "buffered-read",
+    "按本人原操作号和当前资产、工单可见范围核对收据，未查明时不触发重办"),
+  ...reviewed(RentalPreventiveController, [preventive.draft, preventive.activate, preventive.disable, preventive.scan], "transactional-write",
+    "租户、当前权益和计划修订在同一事务复核，版本或唯一到期任务与操作收据同步提交"),
+  ...reviewed(RentalPreventiveController, [preventive.arrange, preventive.review], "transactional-write",
+    "按原工单、资产和周期复核安排或验收权限，锁定原周期，业务事实与执行收据同事务写入"),
+  ...reviewed(ClientCyclesController, [personalCycle.detail, personalCycle.list, personalCycle.original], "buffered-read",
+    "本人签名与当前租户、空间、客户复核；原号只回读本人已登记确认"),
+  ...reviewed(ClientCyclesController, [personalCycle.confirm], "transactional-write",
+    "本人会话及周期权益参加原报价与建单事务，确认修订、预占和协议回执同进退"),
+  ...reviewed(RentalCyclesController, [employeeCycle.list, employeeCycle.detail, employeeCycle.original, employeeCycle.preview], "buffered-read",
+    "当前客户、地点、报价和原订单可见交集，资金另核财务权限，原号不重做"),
+  ...reviewed(RentalCyclesController, [employeeCycle.draft, employeeCycle.withdraw, employeeCycle.issue, employeeCycle.allocate], "transactional-write",
+    "原岗位与协议修订在同一事务复验；出账和归集另锁原订单、核资金来源，不扣款"),
   ...reviewed(ClientWaitlistController, [personalWait.detail, personalWait.list, personalWait.original, personalWait.grants,
     personalWait.orderSource, personalWait.selection], "buffered-read",
     "原本人签名、会员、空间及候补权益在读取事务复验；原号只回读本人记录，不执行历史动作"),
@@ -445,6 +466,10 @@ export const RENTAL_HTTP_REVIEWED_ACCESS: readonly RentalHttpAccessDeclaration[]
     "同一快照只读履约与在册，核权益、原对象与地点范围，翻页和导出重核原观察时点与来源，导出另核权限"),
   ...reviewed(RentalCoreController, [core.assetOperatingProfile, core.assetOperatingProfileReceipt, core.assetRentalLineage], "buffered-read",
     "经营档案沿当前资产范围、独立读取权限及同一快照，原键只读本人收据"),
+  ...reviewed(RentalCoreController, [core.partnerAgreements, core.partnerAgreement, core.partnerPreview, core.partnerOperation], "buffered-read",
+    "原空间与合作协议、资产、收付各自核权，预览不写账，恢复只读本人原键"),
+  ...reviewed(RentalCoreController, [core.commandPartner], "transactional-write",
+    "协议修订、原交接、对账和付款核验证据均沿原幂等事务与空间锁追加"),
   ...reviewed(RentalCoreController, [core.assetPurchaseReturns, core.purchaseReturnReceipt], "buffered-read",
     "采购行、退出原件及退款各核当前权限与原对象，恢复只返回本人原操作收据"),
   ...reviewed(RentalCoreController, [core.commandPurchaseReturn], "transactional-write",

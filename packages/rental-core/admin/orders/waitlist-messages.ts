@@ -14,17 +14,40 @@ const noticeLabels = {
   ...waitlistMatchLabels, candidate_expired: "方案已过期", no_new_opportunity: "暂无新机会", not_consented: "客户未同意短信提醒",
   contact_unavailable: "联系方式不可用", contact_changed: "联系方式已变化", channel_unavailable: "短信渠道或模板未就绪",
   frequency_limited: "尚未达到提醒间隔", intent_changed: "候补已变化", opportunity_expired: "机会已过期",
+  earlier_opportunity_pending: "同条件前序机会仍待确认，本条尚未入队",
+  opportunity_in_preview: "原机会已在有效预览中，本条尚未入队",
   supply_lost: "整单已无法满足", supply_changed: "可选方案或报价依据已变化",
   invalid_source: "原提醒来源不一致", notice_unavailable: "原提醒依据暂不可用",
   authority_changed: "发送授权已变化", permission_unavailable: "暂时无法核实发送权限",
   channel_failed: "发送失败", delivery_unknown: "送达结果待核"
 } satisfies Record<WaitlistNoticeReason, string> & Record<string, string>;
-export const waitlistReason = (code: string) => Object.hasOwn(noticeLabels, code) ? noticeLabels[code as keyof typeof noticeLabels] : code;
+export const waitlistReason = (code: string, fallback = code) => Object.hasOwn(noticeLabels, code) ? noticeLabels[code as keyof typeof noticeLabels] : fallback;
 
-export const waitlistNoticeStages = { pending: "待处理", queued: "已排队", accepted: "渠道已受理", delivered: "已送达", failed: "发送失败",
-  unknown: "结果待核", skipped: "已跳过" } satisfies Record<WaitlistOpportunity["status"], string>;
+const historicalNoticeReasons: Partial<Record<WaitlistNoticeReason, string>> = {
+  not_consented: "该次提醒依据为未同意短信", frequency_limited: "该次提醒依据为限频"
+};
+export const waitlistNoticeReason = (code: WaitlistNoticeReason) => historicalNoticeReasons[code] ?? waitlistReason(code);
+
+export const waitlistNoticeStages = { pending: "提醒待处理", queued: "提醒已入队", accepted: "渠道已受理", delivered: "提醒已送达", failed: "提醒发送失败",
+  unknown: "提醒结果待核", skipped: "该次提醒已跳过" } satisfies Record<WaitlistOpportunity["status"], string>;
 
 export const rentalWaitlistMessages: AdminMessages = {
+  "商品资料待核": "Product details unverified",
+  "第 {count} 行": "Line {count}",
+  "正式费用分项": "Formal quote charges",
+  "本次未列其他费用分项。": "No other charge lines were listed.",
+  "费用分项待核实。": "Charge lines need verification.",
+  "该提醒对应其他修订，请核对当前候补条件。": "This alert refers to a different revision. Review the current request.",
+  "通知运输": "Alert delivery",
+  "该次提醒原因": "Reason recorded for this alert",
+  "该次提醒依据为未同意短信": "This alert was evaluated without SMS consent",
+  "该次提醒依据为限频": "This alert was frequency-limited",
+  "提醒待处理": "Alert pending",
+  "提醒已入队": "Alert queued",
+  "提醒已送达": "Alert delivered",
+  "提醒发送失败": "Alert delivery failed",
+  "提醒结果待核": "Alert outcome unverified",
+  "该次提醒已跳过": "This alert was skipped",
   "选前试算": "Estimate before selection",
   "选前试算应付": "Estimated payable before selection",
   "选前试算押金": "Estimated deposit before selection",
@@ -68,6 +91,8 @@ export const rentalWaitlistMessages: AdminMessages = {
   "原行编号": "Original line ID",
   "原数量": "Requested quantity",
   "已选型号及数量": "Selected products and quantities",
+  "保留原型号": "Retained product",
+  "替换为": "Replaced with",
   "行归属待核实": "Line allocation unverified",
   "父行已选型号及数量": "Selected parent products and quantities",
   "明确指定时段": "Fixed time",
@@ -195,6 +220,14 @@ export const rentalWaitlistMessages: AdminMessages = {
   "部分原库存、资格或报价资料暂不可核实": "Some inventory, eligibility or quote details are unavailable",
   "部分方案已过期，请重新查货": "Some options expired. Check availability again.",
   "仅核对了部分方案，尚未查全": "Only some options were checked",
+  "本次核对及展示范围受限": "Check or display scope limited",
+  "本次核对及展示范围受限，请核对原原因。": "The scope of this check or displayed results is limited. Review the original reasons.",
+  "原样优先，同类依次比较偏好预算、改期幅度、换店以及调整的原行和件数，展示兼顾不同变更组合": "Original options are ranked first. Within each type, compare budget preferences, date shifts, location changes, and the original lines and quantities changed. The result includes different combinations of changes.",
+  "原样优先，同类依次比较同币种偏好预算、改期幅度、换店以及调整的原行和件数": "Original options are ranked first. Within each type, compare same-currency budget preferences, date shifts, location changes, and the original lines and quantities changed.",
+  "本次展示包含不同变更组合的已核实方案": "This result includes verified options with different combinations of changes.",
+  "可用方案超过本次展示上限，已保留不同类型的方案": "Available options exceed the display limit. The result includes different types of options.",
+  "已核实且仍有效的可用方案超过本次 8 条展示上限，部分候选未展示": "More verified, still-valid options exist than the 8 shown in this result. Some candidates are omitted.",
+  "本次展示保留已核实的原档期部分换型方案": "This result includes a verified partially substituted option for the original rental period.",
   "必要库存不足": "Insufficient stock for required items",
   "部分方案仍需等待实物归还或承运验收，暂不能确认有货": "Some options still await a physical return or carrier inspection. Availability is unconfirmed.",
   "实物归还或仓库验收尚待确认，恢复时间待核实": "Physical return or warehouse acceptance was pending. Recovery time is unconfirmed.",
@@ -243,6 +276,25 @@ export const rentalWaitlistMessages: AdminMessages = {
   "无法保留通知原操作": "Unable to save the original notification reference",
   "通知批次已登记，送达结果请查通知履历": "Batch recorded. Check notification history for delivery status.",
   "预览通知范围": "Preview recipients",
+  "同条件前序机会仍待确认，本条尚未入队": "An earlier opportunity with the same conditions awaits confirmation. This entry has not been queued.",
+  "原机会已在有效预览中，本条尚未入队": "The original opportunity is already in an active preview. This entry has not been queued.",
+  "重新预览可沿用仍有效的原批次，机会期限沿原记录。": "Previewing again may reuse the active original batch. The original opportunity deadlines still apply.",
+  "通知批次原收据待核，请按原操作号重查": "The batch receipt needs verification. Read it again using the original operation ID.",
+  "原收据确认入队 {count} 条": "The original receipt confirms {count} queued entries",
+  "原收据入队数量待核": "The queued count in the original receipt needs verification",
+  "原收据未提供完整入队数量或名单，请按原操作号重新核对。": "The original receipt does not provide the full queued count or list. Check it again using the original operation ID.",
+  "入队名单与数量取原收据，逐项运输状态见下方。其他候补的当前资格请进入原记录核对。": "The queued entries and count come from the original receipt. Review each delivery status below. Check other requests individually for their current eligibility.",
+  "原批次编号": "Original batch ID",
+  "原批次入队名单": "Entries queued in the original batch",
+  "候补批次范围或原通知依据不完整，请核对原批次": "The batch scope or original notification evidence is incomplete. Check the original batch.",
+  "原批次方案暂未核实，请保留原操作号核对": "The original batch options could not be verified. Keep the original operation ID and check its result.",
+  "通知资格原因待核，请重新预览。": "The eligibility reason needs verification. Preview the recipients again.",
+  "本次预览共 {total} 条，可通知 {eligible} 条，跳过 {skipped} 条。": "This preview contains {total} entries. {eligible} are eligible and {skipped} are skipped.",
+  "本批尚未入队。确认时会重新核对通知资格，送达结果沿通知履历核对。": "This batch has not been queued. Eligibility will be checked again on confirmation. Check delivery results in the notification history.",
+  "本批尚未入队。可按扫描间隔重新预览，逐项原因见下方。": "This batch has not been queued. Preview again subject to the scan interval. Review each entry’s reason below.",
+  "候补批次或方案已变化，请重新预览": "The waitlist batch or options have changed. Preview the recipients again.",
+  "尚未到下一批通知时间": "The next notification batch is not due yet.",
+  "候补短信渠道或有效模板未就绪": "The waitlist SMS channel or an active template is not ready.",
   "批次上限": "Batch limit",
   "展示分钟数": "Display duration (minutes)",
   "扫描间隔分钟数": "Scan interval (minutes)",

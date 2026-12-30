@@ -10,7 +10,7 @@ import { fulfillmentLabel } from "../../core/labels";
 export const currencies: RentalCurrency[] = ["CNY", "HKD", "MOP", "TWD", "SGD", "USD", "EUR"];
 export const labels = { active: "等待中", paused: "已暂停", expired: "已到期", cancelled: "已取消", converted: "已转单" };
 export const statuses = { available: "有可选方案", shortage: "整单缺货", unsupported: "条件不支持", restricted: "资格受限", unavailable: "暂无法核实", incomplete: "尚未查全" };
-export const notices = { pending: "待处理", queued: "已排队", accepted: "渠道已受理", delivered: "已送达", unknown: "结果待核", failed: "发送失败", skipped: "已跳过" };
+export const notices = { pending: "提醒待处理", queued: "提醒已入队", accepted: "渠道已受理", delivered: "提醒已送达", unknown: "提醒结果待核", failed: "提醒发送失败", skipped: "该次提醒已跳过" };
 export type Place = NonNullable<WaitlistDemand["alternativeLocations"]>[number];
 type Service = NonNullable<WaitlistDemand["services"]>[number];
 const times = ["起租", "归还", "最早起租", "最晚起租", "候补截止"];

@@ -1,0 +1,216 @@
+/** 周期协议复用原订单宿主。协议、原单、账期和收退投影分别核对，旧身份及旧修订不能继续办理。 */
+import { useRef, useState } from "react";
+import { useParams, useSearchParams } from "react-router-dom";
+import { useQuery } from "@tanstack/react-query";
+import { resolveCorePageLocation } from "@rental-os/core-contracts";
+import { CoreList, CorePage, QueryState, useCorePageHost } from "@rental-os/platform-admin/core";
+import { useLocale } from "@rental-os/platform-admin/locale";
+import { ActionButton, Alert, Button, DataTableStatus, DataTableText, Input, ListFilterBar, ListFilterItem, ListSection,
+  RecordDetailStack, RecordFacts, Select, Table, useCompactList } from "@rental-os/platform-admin/ui";
+import type { RentalCycleAgreement, RentalCycleListQuery, RentalCycleReceipt } from "@rental-os/rental-core";
+import { CycleActionEditor, type CycleEdit } from "./CycleActionEditor";
+import { CycleDraftForm } from "./CycleDraftForm";
+import { CyclePlan, cycleTime } from "./CyclePlan";
+import { cycleCollections, cycleReviews, cycleStatuses } from "./cycle-messages";
+import { OrderMoney } from "./OrderDetailSummary";
+import { rentalOrderSessionIdentity, rentalRecordRead, useRentalOrderContext } from "./page-context";
+import { RENTAL_ORDER_PAGES, rentalOrderLocation } from "./pages";
+import { cycleId, useCycleOperation } from "./useCycleOperation";
+
+export function RecurringRentalPage() {
+  const { agreementId } = useParams<{ agreementId: string }>();
+  const [params] = useSearchParams();
+  const { session, runtime } = useRentalOrderContext();
+  const scope = rentalOrderSessionIdentity(session, runtime.currentSessionEpoch());
+  return <Agreements key={JSON.stringify([scope, agreementId, params.get("view") === "new"])} scope={scope} agreementId={agreementId} />;
+}
+
+function Agreements({ scope, agreementId }: { scope: string; agreementId?: string }) {
+  const { t } = useLocale(), host = useCorePageHost();
+  const [params, setParams] = useSearchParams();
+  const [denied, setDenied] = useState(false), [editing, setEditing] = useState<CycleEdit>();
+  const [receipt, setReceipt] = useState<RentalCycleReceipt>(), [refreshFailed, setRefreshFailed] = useState(false);
+  const operation = useCycleOperation(scope, () => { setDenied(true); setEditing(undefined); setReceipt(undefined); });
+  const available = () => !denied && operation.allowed() && host.canAccess("rental", RENTAL_ORDER_PAGES.cycles.permissions);
+  const creating = !agreementId && params.get("view") === "new";
+  const page = Number(params.get("page") ?? 1), pageSize = Number(params.get("size") ?? 20);
+  const validPage = Number.isSafeInteger(page) && page > 0 && page <= 100000 && Number.isSafeInteger(pageSize) && pageSize > 0 && pageSize <= 100;
+  const status = params.get("status"), locationId = params.get("locationId") ?? undefined;
+  const filter: RentalCycleListQuery = { page, pageSize, ...(locationId && { locationId }),
+    ...(status && Object.hasOwn(cycleStatuses, status) ? { status: status as RentalCycleListQuery["status"] } : {}) };
+  const valid = validPage && (!status || Object.hasOwn(cycleStatuses, status)) && (!locationId || cycleId(locationId));
+  const query = useQuery({ ...rentalRecordRead, meta: { liveRefresh: false },
+    queryKey: ["rental-core", "cycles", scope, "list", filter], enabled: available() && !agreementId && !creating && valid,
+    queryFn: () => operation.protect(async () => {
+      const result = await operation.api.list(filter);
+      if (!available() || result.page !== page || result.pageSize !== pageSize || !Number.isSafeInteger(result.total) || result.total < 0
+        || !Array.isArray(result.items) || new Set(result.items.map(row => row.agreementId)).size !== result.items.length
+        || result.items.some(row => !cycleId(row.agreementId) || !Object.hasOwn(cycleStatuses, row.status)
+          || filter.status && row.status !== filter.status || locationId && row.locationId !== locationId))
+        throw new Error(t("当前周期原件不可用，请重新读取。"));
+      return { rows: result.items, total: result.total };
+    }) });
+  const detail = useQuery({ ...rentalRecordRead, meta: { liveRefresh: false },
+    queryKey: ["rental-core", "cycles", scope, "detail", agreementId], enabled: available() && !!agreementId && cycleId(agreementId),
+    refetchOnWindowFocus: !editing, refetchOnReconnect: !editing,
+    queryFn: () => operation.protect(async () => {
+      const result = await operation.api.detail(agreementId!);
+      if (!available() || result.agreementId !== agreementId || result.planHash !== result.plan?.planHash
+        || result.quoteId !== result.plan.terms.quoteId || result.currency !== result.plan.currency
+        || !Object.hasOwn(cycleStatuses, result.status) || !Number.isSafeInteger(result.revision) || result.revision < 1
+        || !Number.isFinite(Date.parse(result.observedAt)) || !Array.isArray(result.bills)
+        || new Set(result.bills.map(row => row.billId)).size !== result.bills.length) throw new Error(t("当前周期原件不可用，请重新读取。"));
+      return result;
+    }) });
+  const value = available() && detail.isSuccess && !detail.isPlaceholderData && detail.fetchStatus === "idle" ? detail.data : undefined;
+  const current = useRef(value);
+  current.current = value;
+  const change = (patch: Record<string, string | undefined>) => {
+    operation.check();
+    const next = new URLSearchParams(params);
+    for (const [key, value] of Object.entries(patch)) value ? next.set(key, value) : next.delete(key);
+    setParams(next, { replace: true });
+  };
+  const go = (id?: string, draft = false) => {
+    operation.check();
+    if (!available()) return;
+    const descriptor = id ? RENTAL_ORDER_PAGES.cycleDetail : RENTAL_ORDER_PAGES.cycles;
+    if (!host.canAccess("rental", descriptor.permissions)) return;
+    const next = new URLSearchParams(params);
+    next.delete("view"); next.delete("quoteId");
+    if (draft) next.set("view", "new");
+    const path = resolveCorePageLocation(host.pages, { coreId: "rental", pageId: descriptor.id, params: id ? { agreementId: id } : {} });
+    host.navigate(path + (next.size ? "?" + next : ""));
+  };
+  const complete = async (result: RentalCycleReceipt) => {
+    operation.check();
+    setEditing(undefined); setReceipt(result); setRefreshFailed(false);
+    if (agreementId !== result.agreementId) return go(result.agreementId);
+    try { await detail.refetch({ throwOnError: true }); }
+    catch { if (available()) setRefreshFailed(true); }
+  };
+  if (!available()) return <CorePage title={t("周期协议")}><Alert type="warning" title={t("周期协议读取受限")} /></CorePage>;
+  const headerActions = [
+    ...((agreementId || creating) ? [{ id: "directory", kind: "open" as const, label: { default: t("协议目录") }, slot: "navigation" as const, open: () => go() }] : []),
+    ...(!agreementId && !creating && operation.allowed("draft") ? [{ id: "new", kind: "open" as const, label: { default: t("准备周期协议") }, open: () => go(undefined, true) }] : [])
+  ];
+  const recovery = operation.pending && <Alert type="warning" title={t("周期办理结果待核，只能沿原操作号读取。")}
+    description={operation.pending.operationId} action={<ActionButton label={t("核对周期原操作")} variant="secondary" pending={operation.busy}
+      onAction={async () => { await complete(await operation.run()); }} />} />;
+  return <CorePage title={t(agreementId ? "周期协议详情" : "周期协议")} summary={agreementId} actions={headerActions}>
+    <RecordDetailStack>
+      {recovery}
+      {receipt && <Alert type="success" title={t("周期原操作已核实")} description={receipt.operationId + " · " + receipt.agreementId + " · " + receipt.revision} />}
+      {refreshFailed && <Alert type="warning" title={t("原操作已完成，最新原件读取失败，请重新读取。")} />}
+      {creating && operation.allowed("draft") && <CycleDraftForm operation={operation} scope={scope}
+        quoteId={cycleId(params.get("quoteId")) ? params.get("quoteId")! : undefined} onComplete={result => { go(result.agreementId); }} />}
+      {agreementId && (!cycleId(agreementId) ? <Alert type="warning" title={t("当前周期原件不可用，请重新读取。")} />
+        : <QueryState loading={detail.isPending || detail.isFetching} error={detail.error} onRetry={() => detail.refetch({ throwOnError: true })}>
+          {value && <AgreementDetails view={value} operation={operation} current={() => available() && current.current === value}
+            reload={() => detail.refetch({ throwOnError: true })} disabled={!!editing || !!operation.pending || operation.busy} open={action => {
+              operation.check(action);
+              if (current.current === value && operation.allowed(action)) setEditing({ action, view: value });
+            }} />}
+        </QueryState>)}
+      {!agreementId && !creating && (!valid ? <Alert type="warning" title={t("请核对周期目录筛选与页码")} /> : <>
+        <ListFilterBar>
+          <ListFilterItem label={t("状态")}><Select allowClear value={status ?? undefined} options={Object.entries(cycleStatuses).map(([value, label]) => ({ value, label: t(label) }))}
+            onChange={status => change({ status, page: undefined })} /></ListFilterItem>
+          <ListFilterItem label={t("地点编号")} width="search"><Input allowClear value={locationId ?? ""} onChange={event => change({ locationId: event.target.value, page: undefined })} /></ListFilterItem>
+        </ListFilterBar>
+        <CoreList query={{ ...query, data: query.isSuccess && !query.isPlaceholderData && query.fetchStatus === "idle" ? query.data : undefined }}
+          queryKey={["cycles", scope, filter]} rowKey="agreementId" pagination={{ offset: (page - 1) * pageSize, limit: pageSize,
+            onChange: (offset, size) => change({ page: String(Math.floor(offset / size) + 1), size: String(size) }) }} columns={[
+            { title: t("周期协议编号"), render: (_, row) => <Button type="link" onClick={() => go(row.agreementId)}>{row.agreementId}</Button> },
+            { title: t("状态"), render: (_, row) => <DataTableStatus variant="soft" tone={row.status === "active" ? "success" : "neutral"}>{t(cycleStatuses[row.status])}</DataTableStatus> },
+            { title: t("原报价编号"), dataIndex: "quoteId" },
+            { title: t("有限承诺租期"), render: (_, row) => <DataTableText primary={row.startAt} secondary={row.endAt} /> },
+            { title: t("地点编号"), dataIndex: "locationId" },
+            { title: t("周期计划租金"), render: (_, row) => <OrderMoney value={row.rent} currency={row.currency} /> }
+          ]} />
+      </>)}
+      {editing && (current.current !== editing.view ? <Alert type="warning" title={t("当前周期原件不可用，请重新读取。")}
+        action={<Button onClick={() => setEditing(undefined)}>{t("放弃本次编辑")}</Button>} />
+        : <CycleActionEditor edit={editing} operation={operation} current={() => available() && current.current === editing.view}
+            onClose={() => setEditing(undefined)} onComplete={complete} />)}
+    </RecordDetailStack>
+  </CorePage>;
+}
+
+function AgreementDetails({ view, operation, current, disabled, open, reload }: {
+  view: RentalCycleAgreement; operation: ReturnType<typeof useCycleOperation>; current(): boolean; disabled: boolean;
+  open(action: CycleEdit["action"]): void; reload(): Promise<unknown>;
+}) {
+  const { t, locale } = useLocale(), host = useCorePageHost(), { compact, toggle } = useCompactList();
+  const at = (value: string) => cycleTime(value, view.plan.timeZone, locale) ?? t("待核实");
+  const money = (value: number | null | undefined) => value == null ? t("待核实") : <OrderMoney value={value} currency={view.currency} />;
+  const order = view.orderId && cycleId(view.orderId) ? rentalOrderLocation(view.orderId) : undefined;
+  const mayReadOrder = order && host.canAccess("rental", RENTAL_ORDER_PAGES.orderDetail.permissions);
+  return <RecordDetailStack>
+    <ListSection title={t(cycleStatuses[view.status])} extra={<ActionButton label={t("刷新")} variant="secondary" disabled={disabled} onAction={reload} />}>
+      <RecordFacts items={[
+        { key: "id", label: t("周期协议编号"), value: view.agreementId, wide: true },
+        { key: "revision", label: t("原协议修订"), value: view.revision },
+        { key: "observed", label: t("核对时点"), value: at(view.observedAt) },
+        { key: "order", label: t("原订单"), value: order ? mayReadOrder ? <Button type="link" onClick={() => {
+          if (current() && host.canAccess("rental", RENTAL_ORDER_PAGES.orderDetail.permissions)) host.navigate(resolveCorePageLocation(host.pages, order));
+        }}>{view.orderId}</Button> : view.orderId : t("待核实") },
+        ...(view.confirmedAt ? [{ key: "confirmed", label: t("客户确认时间"), value: at(view.confirmedAt) }] : [])
+      ]} />
+      {view.status === "draft" && <p>{t("等待客户本人确认条款与原报价。")}</p>}
+      {view.review && <Alert type="warning" title={t(cycleReviews[view.review])} />}
+      {view.status === "draft" && operation.allowed("withdraw") && <Button disabled={disabled} onClick={() => open("withdraw")}>{t("撤回协议草稿")}</Button>}
+      {view.nextIssue && operation.allowed("issue") && <Button disabled={disabled} onClick={() => open("issue")}>{t("登记本期出账")} · {view.nextIssue}</Button>}
+      {view.sources?.some(row => row.remaining > 0) && view.bills.length > 0 && operation.allowed("allocate") && <Button disabled={disabled || view.funding?.pending === true}
+        onClick={() => open("allocate")}>{t("分配原款到本期")}</Button>}
+    </ListSection>
+    <CyclePlan plan={view.plan} />
+    {view.funding && <ListSection title={t("原单资金")}><RecordFacts items={[
+      { key: "collected", label: t("原单累计实收"), value: money(view.funding.collected) },
+      { key: "refunded", label: t("原单累计实退"), value: money(view.funding.refunded) },
+      { key: "due", label: t("原单未付"), value: money(view.funding.due) },
+      { key: "deposit", label: t("原单持有押金"), value: money(view.funding.depositHeld) },
+      { key: "preauth", label: t("原单持有预授权"), value: money(view.funding.preauthorizationHeld) },
+      { key: "pending", label: t("原单待核资金"), value: t(view.funding.pending ? "有" : "无") },
+      { key: "unallocated", label: t("待分配收款"), value: money(view.funding.unallocated) },
+      { key: "unallocatedRefund", label: t("待分配退款"), value: money(view.funding.unallocatedRefund) }
+    ]} /></ListSection>}
+    <ListSection title={t("原周期账单与归属")} extra={toggle}>
+      <Table rowKey="billId" dataSource={view.bills} pagination={{ pageSize: 12 }} scroll={{ x: "max-content" }}
+        compactRow={compact ? row => <RecordFacts items={[
+          { key: "id", label: t("账单编号"), value: row.billId, wide: true },
+          { key: "sequence", label: t("期次"), value: row.sequence },
+          { key: "state", label: t("收款状态"), value: t(cycleCollections[row.collection]) },
+          { key: "issue", label: t("出账时点"), value: at(row.issuedAt) },
+          { key: "due", label: t("应付时点"), value: at(row.dueAt) },
+          { key: "amount", label: t("本期租金"), value: money(row.amount) },
+          { key: "collected", label: t("本期已核收款"), value: money(row.collected) },
+          { key: "refunded", label: t("本期已核退款"), value: money(row.refunded) },
+          { key: "unpaid", label: t("本期未付"), value: money(row.unpaid) },
+          { key: "overdue", label: t("逾期"), value: row.overdue == null ? t("待核实") : t(row.overdue ? "本期逾期" : "截至时点未逾期") },
+          ...row.allocations.map(item => ({ key: item.allocationId, label: t("原款编号") + " · " + item.sourceId, value: <DataTableText
+            primary={<>{t(item.kind === "payment" ? "到账" : "退款")} · {money(item.amount)}</>} secondary={item.allocationId + " · " + at(item.allocatedAt)} />, wide: true }))
+        ]} /> : undefined} columns={[
+          { title: t("账单编号"), render: (_, row) => <DataTableText primary={row.billId} secondary={t("期次") + " " + row.sequence} /> },
+          { title: t("收款状态"), render: (_, row) => t(cycleCollections[row.collection]) },
+          { title: t("出账时点"), render: (_, row) => at(row.issuedAt) },
+          { title: t("应付时点"), render: (_, row) => at(row.dueAt) },
+          { title: t("本期租金"), render: (_, row) => money(row.amount) },
+          { title: t("本期已核收款"), render: (_, row) => money(row.collected) },
+          { title: t("本期已核退款"), render: (_, row) => money(row.refunded) },
+          { title: t("本期未付"), render: (_, row) => money(row.unpaid) },
+          { title: t("逾期"), render: (_, row) => row.overdue == null ? t("待核实") : t(row.overdue ? "本期逾期" : "截至时点未逾期") }
+        ]} expandable={compact ? undefined : { expandedRowRender: row => <Table rowKey="allocationId" dataSource={row.allocations} pagination={false}
+          columns={[{ title: t("归属编号"), dataIndex: "allocationId" }, { title: t("原款编号"), dataIndex: "sourceId" },
+            { title: t("类型"), render: (_, item) => t(item.kind === "payment" ? "到账" : "退款") },
+            { title: t("已归属金额"), render: (_, item) => money(item.amount) }, { title: t("分配登记时间"), render: (_, item) => at(item.allocatedAt) }]} /> }} />
+    </ListSection>
+    {view.sources && operation.allowed("allocate") && <ListSection title={t("原款可分配记录")}>
+      <Table rowKey="sourceId" dataSource={view.sources} pagination={{ pageSize: 12 }} scroll={{ x: "max-content" }} columns={[
+        { title: t("原款编号"), dataIndex: "sourceId" }, { title: t("类型"), render: (_, row) => t(row.kind === "payment" ? "到账" : "退款") },
+        { title: t("资金发生时间"), render: (_, row) => at(row.occurredAt) },
+        { title: t("原款金额"), render: (_, row) => money(row.amount) }, { title: t("原款可分配余额"), render: (_, row) => money(row.remaining) }
+      ]} />
+    </ListSection>}
+  </RecordDetailStack>;
+}

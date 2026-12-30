@@ -40,7 +40,7 @@ function LatestMatch({ row, at, detailed = false }: { row: WaitlistIntent; at(va
   // 原样库存与整单匹配各有自己的原观察，缺整单依据时不能借库存状态代填。
   const match = row.lastMatchState === "unknown" || row.lastMatchState === "not_observed" ? undefined : row.lastMatch;
   if (!match) return <span>{t(row.lastMatchState === "not_observed" ? "尚无整单匹配记录" : "整单匹配状态待核")}</span>;
-  const complete = t(match.complete ? "本次匹配已查全" : "本次匹配未查全");
+  const complete = t(match.complete ? "本次匹配已查全" : "本次核对及展示范围受限");
   if (!detailed) return <DataTableText primary={t(matches[match.status])}
     secondary={[at(match.observedAt), t("原观察修订") + " " + match.revision, complete].join(" · ")} />;
   return <RecordFacts items={[
@@ -121,9 +121,9 @@ function Directory({ scope, intentId, customerId }: { scope: string; intentId?: 
   const locations = mayRead && session.hasPermission("rental-os:station:view") && placeQuery.isSuccess && !placeQuery.isPlaceholderData ? placeQuery.data : [];
   const products = mayRead && catalog && itemQuery.isSuccess && !itemQuery.isPlaceholderData ? itemQuery.data : [];
   const places = locations.map(row => ({ value: row.id, label: row.name }));
-  const items = products.map(row => ({ value: row.id, label: row.name }));
+  const items = products.map(row => ({ value: row.id, label: row.name + " · " + (row.code?.trim() || row.id) }));
   const place = (id: string) => places.find(place => place.value === id)?.label ?? id;
-  const product = (id: string) => items.find(item => item.value === id)?.label ?? id;
+  const product = (id: string) => items.find(item => item.value === id)?.label ?? t("商品资料待核") + " · " + id;
   const date = (row: WaitlistIntent, value: string) => {
     const { timeZone } = row.fields.demand;
     if (!isValidTimeZone(timeZone) || !Number.isFinite(Date.parse(value))) return t("待核实");
@@ -186,13 +186,18 @@ function Directory({ scope, intentId, customerId }: { scope: string; intentId?: 
   const quoteId = row?.orderState !== "unknown" && quoteStage && row?.quoteExpiresAt && row.quoteId ? keyOf(row.quoteId) : undefined;
   const delegated = <WaitlistDelegation scope={scope} client={client} row={row} detail={!!intentId} go={go} customerFilter={customerId}
     canManage={can("manage")}
-    items={products.filter(item => item.status === "enabled").map(item => ({ label: item.name, value: item.id }))}
+    items={products.filter(item => item.status === "enabled").map(item => ({ label: product(item.id), value: item.id }))}
     places={locations.filter(item => item.status === "enabled")} />;
   const { compact, toggle } = useCompactList();
   const affectedLines = (pool: NonNullable<typeof last>["shortages"][number]) => pool.lineIds?.length
     ? pool.lineIds.join(" · ") : demand?.lines.length === 1 && demand.lines[0].lineId === pool.lineId ? pool.lineId : t("待核实");
   const specifications = (line: WaitlistIntent["fields"]["demand"]["lines"][number]) => Object.entries(line.requirements ?? {})
     .map(pair => pair.join(" · ")).join("、") || "—";
+  const parentLine = (id: string) => {
+    const lines = demand?.lines ?? [], matches = lines.filter(line => line.lineId === id);
+    if (matches.length !== 1) return t("行归属待核实") + " · " + id;
+    return t("第 {count} 行", { count: lines.indexOf(matches[0]) + 1 }) + " · " + product(matches[0].itemGroupId) + " · " + id;
+  };
   if (!mayRead) return <CorePage title={t("缺货候补")}><Alert type="warning" title={t("候补读取受限")} /></CorePage>;
   if (intentId) return <CorePage title={t("候补详情")} summary={row?.intentId} actions={[
     { id: "list", kind: "open", label: { default: t(tab === "statistics" ? "返回转化统计" : tab === "notify" ? "返回到货通知" : "返回候补清单") },
@@ -235,7 +240,7 @@ function Directory({ scope, intentId, customerId }: { scope: string; intentId?: 
             compactRow={compact ? line => <RecordFacts items={[
               { key: "item", label: t("商品"), value: product(line.itemGroupId) }, { key: "quantity", label: t("数量"), value: line.quantity },
               { key: "id", label: t("需求行"), value: line.lineId, wide: true },
-              ...(line.parentLineId ? [{ key: "parent", label: t("附件所属行"), value: line.parentLineId, wide: true }] : []),
+              ...(line.parentLineId ? [{ key: "parent", label: t("附件所属行"), value: parentLine(line.parentLineId), wide: true }] : []),
               ...(line.pricingGroupId ? [{ key: "group", label: t("租赁选项"), value: line.pricingGroupId, wide: true }] : []),
               { key: "price", label: t("计价单位"), value: line.pricingUnit ? t(RENTAL_PRICING_UNIT_LABELS[line.pricingUnit]) : t("自动") },
               { key: "usage", label: t("使用量"), value: line.usageQuantity },
@@ -243,7 +248,7 @@ function Directory({ scope, intentId, customerId }: { scope: string; intentId?: 
               { key: "alternative", label: t("可接受替代"), value: line.alternativeItemGroupIds?.map(product).join("、") || t("仅原型号"), wide: true }
             ]} /> : undefined} columns={[
             { title: t("需求行"), dataIndex: "lineId" }, { title: t("商品"), render: (_, line) => product(line.itemGroupId) },
-            { title: t("数量"), dataIndex: "quantity" }, { title: t("附件所属行"), render: (_, line) => line.parentLineId ?? "—" },
+            { title: t("数量"), dataIndex: "quantity" }, { title: t("附件所属行"), render: (_, line) => line.parentLineId ? parentLine(line.parentLineId) : "—" },
             { title: t("租赁选项"), render: (_, line) => line.pricingGroupId ?? "—" },
             { title: t("计价单位"), render: (_, line) => line.pricingUnit ? t(RENTAL_PRICING_UNIT_LABELS[line.pricingUnit]) : t("自动") },
             { title: t("使用量"), render: (_, line) => line.usageQuantity ?? "—" },
@@ -283,7 +288,8 @@ function Directory({ scope, intentId, customerId }: { scope: string; intentId?: 
               ]} />}
           </> : <p>{t("尚无原样库存观察")}</p>}
         </ListSection>
-        <ListSection title={t("通知履历")}><WaitlistNotices compact={compact} rows={row.opportunities} at={value => date(row, value)} /></ListSection>
+        <ListSection title={t("通知履历")}><WaitlistNotices compact={compact} rows={row.opportunities}
+          currentRevision={row.revision} at={value => date(row, value)} /></ListSection>
         <ListSection title={t("修订履历")}><Table rowKey="revision" dataSource={row.history} pagination={false} scroll={{ x: "max-content" }}
           compactRow={compact ? entry => <RecordFacts items={[
             { key: "revision", label: t("修订"), value: entry.revision }, { key: "source", label: t("来源"), value: t(sources[entry.source]) },

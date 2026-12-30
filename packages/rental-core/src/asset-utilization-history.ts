@@ -243,8 +243,8 @@ function assetTransitions(rows: readonly AssetStateEntry[], startAt: number) {
       continue;
     }
     let first = next.get(transitions.at(-1)?.last?.toStatus ?? null);
-    if (at < startAt && start > 0) {
-      // 期初前只保留最近的整批。它与首次登记之间可以有其他事件，须从批内唯一链头恢复。
+    if (!first || at < startAt && start > 0) {
+      // 期初前可能省略中间事件，存量也可能缺最初登记。仅从本批唯一的前后像链头恢复。
       const endings = new Set([...next.values()].map(row => row.toStatus));
       const heads = [...next.values()].filter(row => row.fromStatus === null || !endings.has(row.fromStatus));
       first = heads.length === 1 ? heads[0] : undefined;
@@ -301,8 +301,9 @@ function assetSites(history: UtilizationHistory, sites: AssetSiteChange[], start
     timeline.push({ at, locationId: site?.to ?? null });
   }
   // 资料维护也可能改保管地点。当前投影只能揭示断链，不能充当历史交接，更不能覆盖已核实的早期地点。
+  // 半开期间的终点更新归后续期间，期末交接的左侧来源由上面的原链核对。
   const last = timeline.at(-1);
-  if (last && current && current.updatedAt.getTime() >= last.at && current.updatedAt.getTime() <= until
+  if (last && current && current.updatedAt.getTime() >= last.at && current.updatedAt.getTime() < until
     && current.locationId !== last.locationId) last.locationId = null;
   // 先核完整交接链，再合并连续的同店观察。工单或归还本身仍各自保留原件和时间。
   return timeline.filter((site, index) => site.locationId !== timeline[index - 1]?.locationId);
@@ -337,7 +338,7 @@ function readRestrictions(history: UtilizationHistory, sites: AssetSiteChange[],
       const to = Math.min(until, timeline[i]?.at ?? until);
       const locationId = timeline[i - 1]?.locationId ?? null;
       if (!locations || locationId && locations.has(locationId)) history.add(kind, sourceId, locationId, from, to);
-      else history.gap("location_missing", from, to);
+      else history.gap(locationId ? "scope_limited" : "location_missing", from, to);
       from = to;
     }
   }
@@ -358,13 +359,14 @@ export function readAssetTimeline(history: UtilizationHistory, states: readonly 
   if (exitedAt !== null && exitedAt < activatedAt) history.gap("source_conflict", exitedAt, activatedAt);
   if (activatedAt >= until || until <= history.start) return;
   const transitions = assetTransitions(states, history.start);
-  const first = transitions[0]?.first;
+  const first = transitions[0];
   if (states.filter(row => row.source === "onboarding").length > 1) history.gap("source_conflict", start, until);
-  if (!first || first.source !== "onboarding" || first.fromStatus !== null) {
+  if (!first) {
     history.gap("status_missing", start, until);
     return;
   }
-  history.gap("status_missing", start, Math.min(until, first.createdAt.getTime()));
+  // 缺最初登记只留下未证前缀。后续原状态事件可以证明该时点之后，地点仍由原交接独立核实。
+  history.gap("status_missing", start, Math.min(until, first.at));
   let site = 0;
   for (const [i, transition] of transitions.entries()) {
     const state = transition.last, next = transitions[i + 1];
@@ -372,6 +374,12 @@ export function readAssetTimeline(history: UtilizationHistory, states: readonly 
     if (from >= to) continue;
     if (!state) {
       history.gap("source_conflict", from, to);
+      continue;
+    }
+    const initial = transition.first;
+    if (!initial || initial.fromStatus === null && initial.source !== "onboarding"
+      || initial.source === "onboarding" && initial.fromStatus !== null) {
+      history.gap("status_missing", from, to, state.id);
       continue;
     }
     if (next?.first && next.first.fromStatus !== state.toStatus || !next && current && current.status !== state.toStatus)
@@ -385,8 +393,9 @@ export function readAssetTimeline(history: UtilizationHistory, states: readonly 
       while (site < timeline.length && timeline[site].at <= at) site++;
       const end = Math.min(to, timeline[site]?.at ?? to);
       const known = timeline[site - 1]?.locationId ?? null;
-      if (locations && !known) history.gap("location_missing", at, end);
-      else if (!locations || known && locations.has(known)) {
+      // 受限地点的区间也须保留缺口，避免局部分母被当作完整全局分母。缺口仅含原因和区间。
+      if (locations && (!known || !locations.has(known))) history.gap(known ? "scope_limited" : "location_missing", at, end);
+      else {
         history.add("registered", state.id, known, at, end);
         switch (state.toStatus) {
           case "MAINTENANCE": case "INSPECTION": history.add("maintenance", state.id, known, at, end); break;

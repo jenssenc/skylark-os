@@ -5,6 +5,7 @@ import { RentalOrderCreatePage } from "./RentalOrderCreatePage";
 import { RentalOrderDetailPage } from "./RentalOrderDetailPage";
 import { RentalOrdersPage } from "./RentalOrdersPage";
 import { RentalWaitlistPage } from "./WaitlistPage";
+import { RecurringRentalPage } from "./RecurringRentalPage";
 import { RentalOrderPageContextProvider, type RentalOrderPageContext } from "./page-context";
 import { RENTAL_ORDER_CORE_ID, RENTAL_ORDER_PAGES } from "./pages";
 
@@ -52,7 +53,12 @@ export function createRentalOrdersAdminContribution(implementationVersion: strin
   const Waitlist: CoreRouteComponent = () => <RentalOrderPageContextProvider context={usePageContext()}>
     <RentalWaitlistPage />
   </RentalOrderPageContextProvider>;
+  const Cycles: CoreRouteComponent = () => <RentalOrderPageContextProvider context={usePageContext()}>
+    <RecurringRentalPage />
+  </RentalOrderPageContextProvider>;
   return { coreId: RENTAL_ORDER_CORE_ID, implementationVersion, pages: [
+    { ...RENTAL_ORDER_PAGES.cycles, component: Cycles },
+    { ...RENTAL_ORDER_PAGES.cycleDetail, component: Cycles },
     { ...RENTAL_ORDER_PAGES.waitlist, component: Waitlist },
     { ...RENTAL_ORDER_PAGES.waitlistDetail, component: Waitlist },
     { ...RENTAL_ORDER_PAGES.orders, component: List },

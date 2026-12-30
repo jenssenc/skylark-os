@@ -1,6 +1,10 @@
 import type { AdminMessages } from "@rental-os/platform-admin/locale";
 
 export const rentalOperatingComparisonMessages: AdminMessages = {
+  "拆并时间": "Split or merge date", "已拆并原批次": "Lots since split or merged",
+  "本期最后入账月份": "Last month included", "核对期间账": "Review period ledger", "不适用回本": "Payback not applicable",
+  "已拆并，回本见后继批次": "Split or merged. See successor lots for payback.",
+  "拆并前后的批次各列原发生额。承接的成本和实付只用于后继批次核对回本。": "Each lot shows its original transactions. Successor lots include inherited costs and payments only when calculating payback.",
   "换型去向": "Models selected as substitutes", "换型成交订单": "Orders with this substitution",
   "原型号与取货门店": "Requested model and pickup location", "替代型号与取货门店": "Substitute model and pickup location",
   "成交时换型数量": "Units substituted at conversion", "其中整单撤销数量": "Of which units on cancelled orders",

@@ -122,6 +122,8 @@ export type CompositionExportOptions = {
   previewToken?: string;
   previewObservedAt?: string;
   onVerifiedAt?: (verifiedAt: string) => void;
+  filteredAnomaly?: CompositionTrendAnomaly;
+  onFilteredTrendFulfillment?: (summary: CompositionAccountingTrendView["fulfillmentSummary"]) => void;
 };
 
 type Query = z.output<typeof compositionAccountingQuery>;
@@ -3299,7 +3301,11 @@ export async function readCompositionAccountingTrend(
         const oStart = Date.parse(slice.monthOverlap.startAt);
         const oEnd = Math.min(Date.parse(slice.monthOverlap.endAt), observedMs);
         const hasHistoryGap = sliceGaps.some(code => !NON_HISTORY_GAP_CODES.has(code));
-        if (!hasHistoryGap && oEnd > oStart) revAcc.trustedMillis += (oEnd - oStart);
+        // 仅当本切片无历史缺口、无待归属原笔且全部成员币种明确时，该段时长才计入可信覆盖天数
+        const allCurrenciesKnown = members.every(m => m.currency !== undefined);
+        if (!hasHistoryGap && sliceUnassignedMap.size === 0 && allCurrenciesKnown && oEnd > oStart) {
+          revAcc.trustedMillis += (oEnd - oStart);
+        }
       }
 
       for (const m of members) {
@@ -3486,13 +3492,17 @@ export async function readCompositionAccountingTrend(
       const obsStart = Math.max(vStart, rangeStartMs);
       const obsEnd = Math.min(vEnd, rangeEndMs, observedMs);
       const effMs = obsEnd > obsStart ? obsEnd - obsStart : 0;
+      const trustedMs = Math.min(acc.trustedMillis, effMs);
       const effectiveOperatingDays = Math.round((effMs / 86_400_000) * 100) / 100;
-      const trustedCoverageDays = Math.round((Math.min(acc.trustedMillis, effMs) / 86_400_000) * 100) / 100;
+      const trustedCoverageDays = Math.round((trustedMs / 86_400_000) * 100) / 100;
       const revFul = trendFulfillment.byRevision.get(version.revision) ?? {
         handoverStatus: effectiveTrendHandoverStatus,
+        holdingEvidenceStatus: effectiveTrendHandoverStatus === "loaded" ? "verified" as const : "missing" as const,
         distinctRentalOrderCount: 0,
         coHeldOrderCount: 0,
         coHeldDurationMillis: "0",
+        anyMemberHeldDurationMillis: "0",
+        memberQuantityHeldDurationMillis: "0",
         soloRentalOrderCount: 0,
         partialMembersOrderCount: 0,
         cumulativeNeverCoHeldCount: 0,
@@ -3507,7 +3517,9 @@ export async function readCompositionAccountingTrend(
         endedBy: acc.endedBy,
         observedStartAt: new Date(obsStart).toISOString(),
         observedEndAt: new Date(Math.max(obsStart, obsEnd)).toISOString(),
+        effectiveMillis: String(effMs),
         effectiveOperatingDays,
+        trustedMillis: String(trustedMs),
         trustedCoverageDays,
         memberCount: version.members.length,
         memberKeys: version.members.map(m => ({
@@ -3566,6 +3578,27 @@ export async function readCompositionAccountingTrend(
     if (!exportOptions.previewToken || exportOptions.previewToken !== previewToken) {
       throw new ConflictException("固定组合跨期趋势预览或原来源已变化，请重新核对后再导出");
     }
+    if (exportOptions.filteredAnomaly && exportOptions.onFilteredTrendFulfillment) {
+      const matchedMonthSet = new Set(filterTrendMonthsByAnomaly(months, exportOptions.filteredAnomaly).map(m => m.month));
+      if (matchedMonthSet.size > 0 && matchedMonthSet.size < months.length) {
+        const filteredInputs = trendFulfillmentMonthInputs.filter(item => matchedMonthSet.has(item.month));
+        const filteredStartMs = Date.parse(filteredInputs[0].startAt);
+        const filteredEndMs = Date.parse(filteredInputs[filteredInputs.length - 1].endAt);
+        const filteredFul = buildCompositionTrendFulfillment({
+          history,
+          months: filteredInputs,
+          orders,
+          handoversByKey,
+          handoverStatus: effectiveTrendHandoverStatus,
+          handoverWindow: effectiveTrendHandoverWindow,
+          rangeStartMs: filteredStartMs,
+          rangeEndMs: filteredEndMs,
+          effectiveObservedMs: observedMs,
+          closedAtMs,
+        });
+        exportOptions.onFilteredTrendFulfillment(filteredFul.summary);
+      }
+    }
   }
 
   return {
@@ -3600,6 +3633,7 @@ export async function exportCompositionAccountingTrend(
 ): Promise<CompositionAccountingTrendExport> {
   const { previewToken, previewObservedAt, exportScope, anomaly, ...readQuery } = query;
   let verifiedAt = "";
+  let exactFilteredFulfillment: CompositionAccountingTrendView["fulfillmentSummary"] | null = null;
   const fullView = await readCompositionAccountingTrend(tx, identity, history, readQuery, loadBasis, {
     exporting: true,
     previewToken,
@@ -3607,6 +3641,14 @@ export async function exportCompositionAccountingTrend(
     onVerifiedAt: value => {
       verifiedAt = value;
     },
+    ...(exportScope === "filtered" && anomaly
+      ? {
+          filteredAnomaly: anomaly,
+          onFilteredTrendFulfillment: summary => {
+            exactFilteredFulfillment = summary;
+          },
+        }
+      : {}),
   });
   const resolvedPreviewObservedAt = fullView.observedAt;
   const resolvedVerifiedAt = verifiedAt || new Date().toISOString();
@@ -3630,7 +3672,8 @@ export async function exportCompositionAccountingTrend(
   const filteredMonths = filterTrendMonthsByAnomaly(fullView.months, anomaly);
   const filteredTotals = aggregateTrendGroupsByCurrencyTax(filteredMonths);
   const { unassignedSummary: filteredUnassigned, gaps: filteredGaps } = summarizeFilteredTrendUnassignedAndGaps(filteredMonths);
-  const filteredFulfillmentSummary = summarizeFilteredTrendFulfillment(filteredMonths, fullView.fulfillmentSummary);
+  const filteredFulfillmentSummary =
+    exactFilteredFulfillment ?? summarizeFilteredTrendFulfillment(filteredMonths, fullView.fulfillmentSummary);
   const activeFilteredRevs = new Set(filteredMonths.flatMap(m => m.versions.map(v => v.revision)));
   const filteredRevisionSummaries = filteredMonths.length
     ? fullView.revisionSummaries.filter(r => activeFilteredRevs.has(r.revision))

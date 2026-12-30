@@ -7,6 +7,7 @@ import type { RequestIdentity } from "@rental-os/platform-server/request-identit
 import type { RentalCoreFactContacts, RentalCoreFactStorage, RentalCoreFactTransaction } from "./core-fact-storage";
 import { lockRentalBusinessTenant } from "./postgres-business-fence";
 import { postgresUtc } from "./postgres-utc";
+import { retainPartnerLots } from "./postgres-partner-custody";
 import { RENTAL_CURRENCY_CODES, type RentalCurrency } from "./contracts";
 import { exitedQuantity, exitHandoverTotals, type AssetExitSubject } from "./postgres-asset-exit-facts";
 import { requireRentalIndustryEntitlement, RENTAL_INDUSTRY_FEATURES } from "./industry-entitlements";
@@ -35,6 +36,37 @@ type LotCostBatch<Tx extends RentalCoreFactTransaction> = { tx: Tx; scope: LotSc
   roots: Map<string, LotRoot[]>; allRoots: LotRoot[] };
 export interface OperatingLotAccountingSource {
   source: AssetExitSubject["source"]; basis: OperatingLotCosts; inherited: Awaited<ReturnType<typeof lotHandover>>;
+  conflictingSnapshots: ReadonlySet<string>;
+}
+/** 存量关期若跨层冻结了同一接收份额，汇总不能同时采用两层，也不能篡改任一原版。
+ * 只传有歧义的口径和月份，原批次单查继续可追溯。 */
+function conflictingSnapshots(lot: OperatingLot, roots: Map<string, LotRoot[]>,
+  history: Awaited<ReturnType<typeof lotPeriodHistory>>["history"]) {
+  const conflicts = new Set<string>();
+  if (!lot.parentIds.length) return conflicts;
+  const rootIds = new Set(lot.portions.map(row => row.rootId));
+  const snapshots = (id: string) => {
+    const shared = new Set(roots.get(id)!.filter(row => rootIds.has(row.id)).map(row => row.source.claimId));
+    const versions = new Map<string, Set<string>>();
+    for (const { input, snapshot } of history.get(id) ?? []) {
+      if (!snapshot) continue;
+      const keys = new Set(snapshot.entries.filter(entry => entry.source === "receipt" && shared.has(entry.sourceId))
+        .map(entry => entry.metric === "capital" || entry.metric === "expense" ? "cost:" + entry.sourceId : "payment:" + entry.key));
+      if (input.action === "close") versions.set("closed:" + input.month, keys);
+      versions.set("adjusted:" + input.month, keys);
+    }
+    return versions;
+  };
+  const current = snapshots(lot.id);
+  if (!current.size) return conflicts;
+  for (const id of history.keys()) {
+    if (id === lot.id) continue;
+    for (const [period, keys] of snapshots(id)) {
+      const own = current.get(period);
+      if (own && [...keys].some(key => own.has(key))) conflicts.add(period);
+    }
+  }
+  return conflicts;
 }
 function verifyPortions(record: OperatingLot, portions: OperatingLot["portions"]) {
   if (!isDeepStrictEqual(portions, [...record.portions].sort((a,b) => a.rootId.localeCompare(b.rootId)))) throw invalid();
@@ -429,6 +461,12 @@ export class RentalOperatingLotRepository<Tx extends RentalCoreFactTransaction> 
     const parts = await tx.$queryRaw<Array<{ lotId: string; rootId: string; quantity: number }>>(sql`
       SELECT "lotId","rootId",quantity FROM rental_operating_lot_portions WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId}
         AND "lotId" IN (SELECT jsonb_array_elements_text(CAST(${keys} AS JSONB))) ORDER BY "lotId","rootId"`);
+    const portionsByLot = new Map<string, Array<{ rootId: string; quantity: number }>>();
+    for (const { lotId, rootId, quantity } of parts) {
+      const rows = portionsByLot.get(lotId) ?? [];
+      rows.push({ rootId, quantity });
+      portionsByLot.set(lotId, rows);
+    }
     const rootRows = await tx.$queryRaw<RootRow[]>(sql`SELECT r.id,r."acquisitionId",r."claimId",r.quantity,r.body FROM rental_operating_lot_roots r
       WHERE r."tenantId"=${tenantId} AND r."workspaceId"=${workspaceId} AND r."claimId" IN (
         SELECT source."claimId" FROM rental_operating_lot_roots source JOIN rental_operating_lot_portions p
@@ -438,7 +476,7 @@ export class RentalOperatingLotRepository<Tx extends RentalCoreFactTransaction> 
     const rootMap = new Map(rootRows.map(row => [row.id, row]));
     const roots = new Map<string, LotRoot[]>();
     for (const lot of lots.values()) {
-      verifyPortions(lot, parts.filter(part => part.lotId === lot.id).map(({ rootId, quantity }) => ({ rootId, quantity })));
+      verifyPortions(lot, portionsByLot.get(lot.id) ?? []);
       roots.set(lot.id, this.verifyRoots(scope, lot, lot.portions.map(part => {
         const root = rootMap.get(part.rootId);
         if (!root) throw invalid();
@@ -472,20 +510,41 @@ export class RentalOperatingLotRepository<Tx extends RentalCoreFactTransaction> 
     const events = await tx.$queryRaw<Array<LotHistoryRow & { lotId: string }>>(sql`SELECT "lotId",revision,body FROM rental_operating_lot_events
       WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId}
         AND "lotId" IN (SELECT jsonb_array_elements_text(CAST(${keys} AS JSONB))) ORDER BY "lotId",revision`);
+    const eventRows = new Map<string, LotHistoryRow[]>();
+    for (const event of events) {
+      const rows = eventRows.get(event.lotId) ?? [];
+      rows.push(event);
+      eventRows.set(event.lotId, rows);
+    }
+    const histories = new Map<string, OperatingLotEvent[]>();
     const read = async (id: string) => {
       const lot = lots.get(id);
       if (!lot) throw invalid();
       scope.visible(lot);
-      return { lot, history: await this.history(tx, scope, lot, events.filter(event => event.lotId === id)) };
+      if (!histories.has(id)) histories.set(id, await this.history(tx, scope, lot, eventRows.get(id) ?? []));
+      return { lot, history: histories.get(id)! };
     };
     const totals = await exitHandoverTotals(tx, tenantId, workspaceId, "lot", ids);
     const periods = await lotPeriodHistory(tx, scope, ids);
     for (const id of ids) {
-      const lot = lots.get(id)!, basis = await costs(lot);
-      const inherited = await lotHandover(tx, { target: lot, zone, lock: false, read, costs, periods });
+      // 即使尚无实付可承接，跨批汇总采用的原登记和终止边界也必须与同版拆并事件一致。
+      const { lot } = await read(id);
+      const basis = await costs(lot);
+      // 单目标与批读只核同一条祖先链。其他目标的租金或资金不能改变本批次是否展开交接的判断。
+      const related = new Set([id]);
+      for (const key of related) {
+        const original = lots.get(key);
+        if (!original) throw invalid();
+        for (const parentId of original.parentIds) related.add(parentId);
+      }
+      const selected = { history: new Map([...related].flatMap(key => {
+        const rows = periods.history.get(key);
+        return rows ? [[key, rows] as const] : [];
+      })), rented: new Set([...related].filter(key => periods.rented.has(key))), unverified: periods.unverified };
+      const inherited = await lotHandover(tx, { target: lot, zone, lock: false, read, costs, periods: selected });
       if (lot.effectiveTo) inherited.gaps.add("lot_restructured");
       const source = this.exitResult(lot, roots.get(id)!, totals.get(id)?.quantity ?? 0).source;
-      result.set(id, { source, basis, inherited });
+      result.set(id, { source, basis, inherited, conflictingSnapshots: conflictingSnapshots(lot, roots, selected.history) });
     }
     await scope.current();
     return result;
@@ -556,6 +615,7 @@ export class RentalOperatingLotRepository<Tx extends RentalCoreFactTransaction> 
       parents.push(parent);
     }
     // 经营登记、组合、退出与拆并都已先取得同一个空间行锁。在父批次锁内复核，防止审批和拆并同时生效。
+    await retainPartnerLots(tx, { tenantId, workspaceId: scope.workspaceId }, parents.map(row => row.id));
     const pendingExit = await tx.$queryRaw<{ id: string }[]>(sql`SELECT id FROM rental_asset_exits
       WHERE "tenantId"=${tenantId} AND "workspaceId"=${scope.workspaceId} AND kind='lot'
         AND "targetId" IN (${join(parents.map(row => row.id))}) AND status IN ('approved','disposed') LIMIT 1 FOR UPDATE`);

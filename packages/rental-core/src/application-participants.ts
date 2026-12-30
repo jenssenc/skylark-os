@@ -136,12 +136,19 @@ class StandardRentalDueJobs<TTransaction extends RentalApplicationParticipantTra
       refreshWorkspaceContext: dependencies.business.refreshWorkspaceContext.bind(dependencies.business),
       releaseCouponInTransaction: dependencies.business.releaseCouponInTransaction.bind(dependencies.business),
       retryDueNotifications: async (...args) => {
-        requireJob("retry_due_notifications", args[0]);
+        const request = requireJob("retry_due_notifications", args[0]);
         await current();
         this.assertRunningAfterAdmission();
         // 原实现只消费已保存的 queued/确定失败记录。认领、限频和 begin 各自走 dispatchFence；
         // begin 先提交不可重发的 uncertain，再运输；结果 observation 不重新要求新准入。
-        return dependencies.business.retryDueNotifications(...args);
+        const dispatch = await dependencies.business.retryDueNotifications(...args);
+        const signal = args[3];
+        if (dependencies.scanWaitlist && signal && !signal.aborted) {
+          // 仍在原空间的通知执行器中，逐条查询前走同一 dispatchFence；回执不占用发送批次或重试次数。
+          requireJob("retry_due_notifications", request.tenantId);
+          await dependencies.business.pollWaitlistReceipts(request.tenantId, request.workspaceId, signal);
+        }
+        return dispatch;
       },
       runDuePriceAdjustments: async (...args) => {
         requireJob("run_due_price_adjustments", args[0]);

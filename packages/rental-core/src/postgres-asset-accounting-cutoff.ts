@@ -4,6 +4,7 @@ import { sqltag as sql } from "@prisma/client/runtime/library";
 import type { RentalCoreFactTransaction } from "./core-fact-storage";
 import type { AccountingScope } from "./postgres-asset-accounting-sources";
 import { originalAssetTime } from "./postgres-asset-control-time";
+import { transferEvidence } from "./postgres-asset-transfer-read";
 import { z } from "zod";
 
 export interface AccountingSourceReference {
@@ -20,6 +21,7 @@ export interface AccountingSourceReference {
 }
 export interface AccountingSourceChange { latestAt: number; unknown: boolean }
 type ChangeRow = { id: string; recordedAt: Date | null; unknown: boolean };
+type Scope = Pick<AccountingScope, "tenantId" | "workspaceId" | "locations">;
 const cutoffTime = z.string().datetime({ offset: true });
 
 export function accountingCutoffAt(value: string, snapshotAt = Date.now()) {
@@ -32,7 +34,7 @@ export function accountingCutoffAt(value: string, snapshotAt = Date.now()) {
 
 /** 引用来自本次批读。只返回目标标记，不能经版本探测返回其他对象或凭证正文。 */
 export async function accountingSourcesChangedAfter(tx: RentalCoreFactTransaction,
-  scope: Pick<AccountingScope, "tenantId" | "workspaceId">, kind: "asset" | "lot",
+  scope: Scope, kind: "asset" | "lot",
   sources: AccountingSourceReference[], observedAt: string, evidence?: Map<string, AccountingSourceChange>) {
   const cutoff = accountingCutoffAt(observedAt);
   const changes = await accountingSourceChanges(tx, scope, kind, sources);
@@ -46,7 +48,7 @@ export async function accountingSourcesChangedAfter(tx: RentalCoreFactTransactio
 
 /** 只保存同一授权快照内的最晚变更与未知状态，供多个截止复用；原业务发生时点仍沿各原件核对。 */
 export async function accountingSourceChanges(tx: RentalCoreFactTransaction,
-  scope: Pick<AccountingScope, "tenantId" | "workspaceId">, kind: "asset" | "lot", sources: AccountingSourceReference[]) {
+  scope: Scope, kind: "asset" | "lot", sources: AccountingSourceReference[]) {
   const { tenantId, workspaceId } = scope;
   const changes = new Map<string, AccountingSourceChange>(sources.map(source => [source.id, { latestAt: Number.NEGATIVE_INFINITY, unknown: false }]));
   if (!sources.length) return changes;
@@ -155,6 +157,19 @@ export async function accountingSourceChanges(tx: RentalCoreFactTransaction,
         AND reservation."orderId"=o.id AND reservation."orderLineId"=a."orderLineId" AND reservation."itemGroupId"=a."itemGroupId"
       WHERE ${kind}='lot' AND o."tenantId"=${tenantId} AND o."workspaceId"=${workspaceId}
         AND a."assetId" IS NULL AND a.status IN ('picked_up','returned')
+    ), transfer_versions AS MATERIALIZED (
+      -- 发运有独立事件，在途和签收单独参与截止核对。旧无时区列沿原证据规则验证。
+      SELECT r.id,CASE WHEN ${transferEvidence} IS TRUE
+        AND t.body @> jsonb_build_object('id',t.id,'tenantId',t."tenantId",'workspaceId',t."workspaceId",
+          'assetId',t."assetId",'revision',t.revision,'status',t.status)
+        AND length(btrim(t.body->>'fromLocationId'))>0 AND length(btrim(t.body->>'toLocationId'))>0
+        AND t.body->>'fromLocationId'<>t.body->>'toLocationId'
+        AND ${scope.locations === undefined ? sql`true` : sql`
+          t.body->>'fromLocationId' IN (SELECT jsonb_array_elements_text(CAST(${JSON.stringify(scope.locations)} AS JSONB)))
+          AND t.body->>'toLocationId' IN (SELECT jsonb_array_elements_text(CAST(${JSON.stringify(scope.locations)} AS JSONB)))`}
+        THEN ${originalAssetTime(sql`t.body->>'updatedAt'`)} END AS "recordedAt"
+      FROM requested r JOIN rental_asset_transfers t ON t."tenantId"=${tenantId}
+        AND t."workspaceId"=${workspaceId} AND t."assetId"=r.id WHERE ${kind}='asset'
     ), changes AS (
       SELECT r.id,v."recordedAt" FROM claim_targets r LEFT JOIN rental_asset_acquisition_claims c
         ON c."tenantId"=${tenantId} AND c."workspaceId"=${workspaceId} AND c.id=r."claimId"
@@ -182,6 +197,8 @@ export async function accountingSourceChanges(tx: RentalCoreFactTransaction,
       UNION ALL
       SELECT r.id,o."updatedAt" FROM order_targets r LEFT JOIN rental_orders o
         ON o."tenantId"=${tenantId} AND o."workspaceId"=${workspaceId} AND o.id=r."orderId"
+      UNION ALL
+      SELECT id,"recordedAt" FROM transfer_versions
       UNION ALL
       SELECT r.id,${originalAssetTime(sql`e.body->>'updatedAt'`)} AS "recordedAt"
         FROM rental_asset_exits e JOIN requested r ON e."targetId"=r.id

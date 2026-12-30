@@ -6,7 +6,7 @@ import { cachedContext, currentLocation } from "../../core/context";
 import { describeError } from "../../core/errors";
 import { buildUrl, navigate, ROUTES } from "../../core/ui";
 import { can } from "../../core/session";
-import { assetPageScopeKey, canViewExits } from "./exit-operation";
+import { assetPageScopeKey, canReadExitCash, canViewExits, exitUuid } from "./exit-operation";
 import { accountingTime, basisLabels, canReadPeriod, canReadTime, periodSnapshot, presentPeriod, presentTime, timeIssues, timeKinds, type PeriodBasis } from "./accounting-record";
 
 type Kind = "asset" | "lot" | "stock";
@@ -51,7 +51,7 @@ Component({
       this.setData({ placeIndex: Math.max(0, this.data.places.findIndex(row => row.id === placeId)) });
       void listItemGroups().then(rows => {
         if (!this.current()) return;
-        const models = [{ id: "", name: "选择型号" }, ...rows.map(row => ({ id: row.id, name: row.name }))];
+        const models = [{ id: "", name: "选择型号" }, ...rows.map(row => ({ id: row.id, name: row.name + " · " + (row.code?.trim() || row.id) }))];
         this.setData({ models, modelIndex: Math.max(0, models.findIndex(row => row.id === (resume?.modelId ?? this.properties.itemGroupId))) });
       }).catch(error => { if (this.current()) this.setData({ error: describeError(error).message }); });
     },
@@ -258,6 +258,23 @@ Component({
       const entry = view && periodSnapshot(view, this.data.basis)?.entries[index];
       if (!entry || !this.current() || entry.source !== "order" || !can("rental-os:order:view")) return;
       navigate(buildUrl(ROUTES.order, { id: entry.sourceId }));
+    },
+    onCoverageMonth() {
+      const view = state.get(this)?.period, date = view?.payback?.firstCoveredAt;
+      if (!view || !date || !/^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/.test(date)
+        || this.data.busy || !this.current() || !canReadPeriod(view.target.kind)) return;
+      // 经原入口另读该月，返回时由父页保留原对象、月份及读取口径。
+      navigate(buildUrl(ROUTES.assetLedger, { tab: "accounting", targetKind: view.target.kind, targetId: view.target.id,
+        month: date.slice(0, 7), itemGroupId: view.itemGroupId }));
+    },
+    onEntryExit(event: WechatMiniprogram.TouchEvent) {
+      const own = state.get(this), view = own?.period, index = Number(event.currentTarget.dataset.index);
+      const snapshot = view && periodSnapshot(view, this.data.basis), entry = snapshot?.entries[index];
+      if (!own || !view || !snapshot || !entry || this.data.busy || !this.current() || entry.source !== "disposal"
+        || !canViewExits(view.target.kind) || !canReadExitCash() || !exitUuid.test(entry.sourceId) || !exitUuid.test(entry.key)
+        || !Number.isFinite(Date.parse(snapshot.observedAt))) return;
+      this.triggerEvent("exit", { scope: own.scope, id: entry.sourceId, cashEntry: entry.key, asOf: snapshot.observedAt,
+        kind: view.target.kind, targetId: view.target.id });
     },
     onExit(event: WechatMiniprogram.TouchEvent) {
       const own = state.get(this), view = own?.period, index = Number(event.currentTarget.dataset.index), row = view?.handovers?.[index];

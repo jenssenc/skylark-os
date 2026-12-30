@@ -86,13 +86,15 @@ type EventBody = { event?: AssetExitEvent; after?: AssetExitRecord; cash?: Asset
   originalOccurredAt?: string; originalValidUntil?: string; originalHandedOverAt?: string };
 type EventRow = StoredEvent & { body: EventBody; requestHash: string };
 
-/** 两条写入口均沿 Tenant → workspace 原锁序调用。成本付款、退回和处置款不能用同一资金凭证行抵两次。 */
+/** 资金写入口均沿 Tenant → workspace 原锁序调用。同一凭证行只对应一次实际收付。 */
 export async function assertAssetPaymentReferenceAvailable(tx: Tx, tenantId: string, workspaceId: string, reference: string) {
   const found = await tx.$queryRaw<Array<{ id: string }>>(sql`SELECT id FROM rental_asset_exit_cash
     WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND "receiptReference"=${reference}
     UNION ALL SELECT id FROM rental_asset_accounting_events
+    WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND "paymentLine"=${reference}
+    UNION ALL SELECT id FROM rental_partner_events
     WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND "paymentLine"=${reference} LIMIT 1`);
-  if (found.length) throw new ConflictException("该资金凭证行已登记，请核对原支出或处置款");
+  if (found.length) throw new ConflictException("该资金凭证行已登记，请核对原支出、处置款或合作付款");
 }
 
 /** 每个已提交修订都必须有同一事务写入的本人原收据。原始时区偏移在入账时转成 UTC，
@@ -159,6 +161,20 @@ function exitHandover({ record, cashFacts, history }: Awaited<ReturnType<typeof 
  * 未发生退出的目标保留空数组。任一已登记交接不可见或原件不全时，拒绝整批汇总。 */
 export async function readExitHandoversByTarget(tx: Tx, scope: ExitScope, kind: AssetExitKind, ids: readonly string[],
   observedAt = new Date().toISOString()) {
+  return verifiedExitHandovers(tx, scope, kind, ids, observedAt, true);
+}
+
+/** 合作回收只读交接修订与实物去向，不能穿透到处置价格、付款人或后续收款。 */
+export async function readPhysicalExitHandovers(tx: Tx, scope: ExitScope, kind: AssetExitKind, ids: readonly string[]) {
+  const exits = await verifiedExitHandovers(tx, scope, kind, ids, new Date().toISOString(), false);
+  return new Map([...exits].map(([id, rows]) => [id, rows.map(({ record, exitId, revision, handedOverAt,
+    quantity, originalQuantity, remainingQuantity, recordedAt }) => ({ exitId, revision, handedOverAt, recordedAt,
+      quantity, originalQuantity, remainingQuantity, type: record.fields.type, locationId: record.fields.target.locationId,
+      ownerName: record.source.ownerName, recipient: record.fields.recipient }))]));
+}
+
+async function verifiedExitHandovers(tx: Tx, scope: ExitScope, kind: AssetExitKind, ids: readonly string[],
+  observedAt: string, includeCash: boolean) {
   const { tenantId, workspaceId } = scope;
   const identity = structuredClone(getRequestIdentity());
   const access = exitAuthority(identity, tenantId, workspaceId);
@@ -167,7 +183,7 @@ export async function readExitHandoversByTarget(tx: Tx, scope: ExitScope, kind: 
   const asset = access.has(ASSET_PROFILE_READ_CODES) && access.has(["rental-core:asset:view", "rental-core:asset:manage"]);
   const lot = access.has(LOT_READ_CODES);
   const denied = () => new ForbiddenException("当前身份缺少经营对象、交接地点或处置款权限");
-  if (!access.seeCash || !(kind === "asset" ? asset : lot) || access.actor !== scope.actor
+  if (includeCash && !access.seeCash || !(kind === "asset" ? asset : lot) || access.actor !== scope.actor
     || scope.own !== (getRequestDataScope() === "own") || !isDeepStrictEqual(scope.locations, getRequestLocationIds())) throw denied();
   if (!AssetExitReadQuerySchema.shape.asOf.safeParse(observedAt).success || Date.parse(observedAt) > Date.now())
     throw new BadRequestException("处置交接的截至时点无效");
@@ -184,7 +200,7 @@ export async function readExitHandoversByTarget(tx: Tx, scope: ExitScope, kind: 
     ORDER BY e."targetId",d."recordedAt",e.body#>'{source,exitedQuantity}',e.id`);
   if (rows.some(row => !row.visible)) throw denied();
   const totals = await exitHandoverTotals(tx, tenantId, workspaceId, kind, targets, asOf);
-  const versions = await exitHistories(tx, rows.map(row => parseExitRow(row, tenantId, workspaceId)), { asOf, seeCash: true });
+  const versions = await exitHistories(tx, rows.map(row => parseExitRow(row, tenantId, workspaceId)), { asOf, seeCash: includeCash });
   for (const version of versions) {
     const { target } = version.record.source;
     const handovers = result.get(target.id);

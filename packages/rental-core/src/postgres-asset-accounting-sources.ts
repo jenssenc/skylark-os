@@ -12,6 +12,7 @@ import type { ConfirmedRentCash } from "./confirmed-rent-cash";
 import type { OrderRentBasis } from "./order-rent-basis";
 import type { ReceiptCostFields, ReceiptCostRecord, SerializedAcquisitionCost } from "./receipt-costs";
 import type { WorkCostRecord } from "./work-order-costs";
+import type { OperatingLotCosts } from "./operating-lot-costs";
 import { readExitHandovers, readExitHandoversByTarget } from "./postgres-asset-exit-storage";
 import { businessDateKey } from "./business-day";
 import { sumMoney } from "./money";
@@ -19,6 +20,7 @@ import { requestFingerprint } from "./postgres-idempotency";
 import { accountingSourcesChangedAfter, type AccountingSourceChange, type AccountingSourceReference } from "./postgres-asset-accounting-cutoff";
 import { accountingLinks } from "./postgres-asset-accounting-links";
 import { accountingOrderBatch, accountingOrderPortion, type AccountingOrder } from "./postgres-asset-accounting-orders";
+import { rentCashTargetKey } from "./rent-cash-reconciliation";
 import { accountingGapSource, type AccountingGapEvidence, type AccountingGapSource } from "./asset-accounting-gaps";
 import { gapPoolKey, orderDeliveryGapEvidence, pendingWorkGapEvidence, poolGapSources } from "./postgres-asset-accounting-gap-sources";
 
@@ -32,6 +34,11 @@ export interface AccountingSources<Tx extends RentalCoreFactTransaction> {
 }
 export type AccountingScope = { tenantId: string; workspaceId: string; zone: string; actor: string; own: boolean;
   locations: readonly string[] | undefined; target: AssetPeriodTarget };
+/** 原业务单据的地点依据。经营对象当前保管地点和实际调拨、分批归还的地点沿各自原件核对。 */
+export interface AccountingSourceLocation {
+  source: AssetPeriodCost["kind"] | "order" | "disposal";
+  sourceId: string; revision: string; locationId: string; targetLocationId: string | null;
+}
 const invalid = () => new ServiceUnavailableException("原成本、交接或资金依据不一致，无法出具期间明细");
 const forbidden = () => new ForbiddenException("经营核算缺少原对象或地点访问权限");
 type PreparedSources<Tx extends RentalCoreFactTransaction> = {
@@ -50,6 +57,10 @@ export async function accountingSources<Tx extends RentalCoreFactTransaction>(tx
   const gaps = new Set<string>(), entries: AssetPeriodEntry[] = [], revisions: string[] = [];
   const gapSources: AccountingGapSource[] = prepared ? [...prepared.gapSources] : [];
   const inheritedPayments: Payment[] = [];
+  const rentPeriods: Array<{ orderId: string; key: string; from: string; until: string }> = [];
+  // 原根份额用于辨认父子批次的承接余额，实际退出量另沿交接原件核对。
+  let lotCostBasis: OperatingLotCosts | null = null;
+  const sourceLocations = new Map<string, AccountingSourceLocation>();
   const costs = new Map<string, AssetPeriodCost>(), receipts = new Map<string, ReceiptCostRecord>();
   const receipt = async (client: Tx, claim: string) => {
     if (prepared && (client !== tx || !prepared.receipts.has(claim))) throw invalid();
@@ -68,12 +79,15 @@ export async function accountingSources<Tx extends RentalCoreFactTransaction>(tx
   const linked = prepared ? null : await accountingLinks(tx, scope, kind, [id]);
   const owner = single ? single.profile.ownerKind : lot?.ownerKind;
   if (!owner || owner === "unknown" || single?.profile.source === "unknown") gaps.add("ownership_missing");
-  const activatedAt = single ? single.profile.activatedAt : effectiveFrom;
+  const activation = single ? single.profile.activatedAt : effectiveFrom;
+  const activatedAt = activation ? new Date(activation).toISOString() : null;
   let exitedAt: string | null = null;
   if (!activatedAt) gaps.add("activation_missing");
   revisions.push(requestFingerprint(single ?? lot));
-  const add = (kind: AssetPeriodCost["kind"], cost: { id: string; revision: number; recordedAt: string },
+  const add = (kind: AssetPeriodCost["kind"], cost: { id: string; revision: number; recordedAt: string; source: { locationId: string } },
     fields: ReceiptCostFields, capital: number, expense: number, taxBasis: AssetPeriodCost["taxBasis"]) => {
+    sourceLocations.set(JSON.stringify([kind, cost.id]), { source: kind, sourceId: cost.id, revision: String(cost.revision),
+      locationId: cost.source.locationId, targetLocationId: null });
     for (const classification of ["capital", "expense"] as const) {
       if (!fields.allocations.some(row => row.classification === classification)) continue;
       const ref = { kind, classification, id: cost.id, revision: cost.revision };
@@ -108,11 +122,13 @@ export async function accountingSources<Tx extends RentalCoreFactTransaction>(tx
       [...(await pendingWorkGapEvidence(tx, scope, pending)).values()], zone));
   } else if (lot) {
     const basis = prepared ? prepared.lot!.basis : await deps.lots.costs(tenantId, id, lot.target.revision, receipt, tx);
+    lotCostBasis = { ...basis, rows: basis.rows.map(row => ({ ...row })) };
+    revisions.push(requestFingerprint(basis));
     const inherited = prepared ? prepared.lot!.inherited : await deps.lots.accountingHandover(tx, tenantId, basis, zone, lock, receipt);
     inheritedPayments.push(...inherited.inheritedPayments);
     revisions.push(...inherited.revisions);
     for (const code of inherited.gaps) gaps.add(code);
-    exitedAt = basis.effectiveTo;
+    exitedAt = basis.effectiveTo ? new Date(basis.effectiveTo).toISOString() : null;
     for (const portion of basis.rows) {
       const cost = prepared ? prepared.receipts.get(portion.claimId) : receipts.get(portion.claimId);
       if (!cost || portion.capital === null || portion.expense === null) { gaps.add("acquisition_pending"); continue; }
@@ -131,8 +147,15 @@ export async function accountingSources<Tx extends RentalCoreFactTransaction>(tx
   for (const order of projected) {
     if (order.projection.currency !== currency) throw invalid();
     revisions.push(order.version);
+    sourceLocations.set(JSON.stringify(["order", order.projection.orderId]), { source: "order",
+      sourceId: order.projection.orderId, revision: order.version, locationId: order.location.locationId,
+      targetLocationId: order.location.returnLocationId });
     const issues = new Set<string>();
-    entries.push(...accountingOrderPortion(order, single ? id : "lot:" + id, issues, gapSources));
+    const targetKey = single ? id : "lot:" + id;
+    entries.push(...accountingOrderPortion(order, targetKey, issues, gapSources));
+    // 到账可在领取之前或交回之后。出租归属仍须引用本目标在原单的冻结服务段。
+    for (const line of order.lines.get(targetKey) ?? []) if (!line.reductionCode)
+      rentPeriods.push({ orderId: order.projection.orderId, key: rentCashTargetKey(line), from: line.feeStartAt, until: line.feeEndAt });
     for (const code of issues) {
       gaps.add(code);
       if (!single || code !== "line_unconfirmed" && code !== "period_unverified") continue;
@@ -153,21 +176,26 @@ export async function accountingSources<Tx extends RentalCoreFactTransaction>(tx
       || activatedAt && Date.parse(handedOverAt) < Date.parse(activatedAt)) throw invalid();
     remaining = remainingQuantity;
     revisions.push(requestFingerprint({ record, cash }));
-    if (!remaining) exitedAt = handedOverAt;
+    sourceLocations.set(JSON.stringify(["disposal", exitId]), { source: "disposal", sourceId: exitId,
+      revision: String(revision), locationId: record.source.target.locationId, targetLocationId: record.fields.targetLocationId });
+    if (!remaining) exitedAt = new Date(handedOverAt).toISOString();
     // 撤回纠正原收款归属，实际退款留在退款日。原办理的登记时间仍独立展示，不能冲掉退款前的首次回本。
     const payments = cash.map(item => periodEntry(zone, "disposal", exitId, item.id, String(item.revision), "disposal",
       item.action === "receive" ? item.amount : -item.amount, item.effectiveAt, item.recordedAt));
     entries.push(...payments);
-    return { exitId, revision, quantity: count, remainingQuantity, handedOverAt, recordedAt,
+    return { exitId, revision, quantity: count, remainingQuantity,
+      handedOverAt: new Date(handedOverAt).toISOString(), recordedAt: new Date(recordedAt).toISOString(),
       date: businessDateKey(handedOverAt, zone), type: record.fields.type, sale: record.fields.sale, payments };
   });
   if (lot && !restructuredAt && lot.remainingQuantity !== remaining) throw invalid();
   for (const row of costs.values()) entries.push(...costEntries(row, zone));
-  const gapLifetime = { from: lot ? effectiveFrom : null, until: exitedAt };
-  revisions.push(...gapSources.map(source => source.revision), requestFingerprint(gapLifetime));
+  const gapLifetime = { from: lot ? new Date(effectiveFrom).toISOString() : null, until: exitedAt };
+  const locationsBySource = [...sourceLocations.values()].sort((a, b) => a.source.localeCompare(b.source) || a.sourceId.localeCompare(b.sourceId));
+  revisions.push(...gapSources.map(source => source.revision), requestFingerprint(gapLifetime), requestFingerprint(locationsBySource));
   await reader?.current();
-  return { currency, itemGroupId, locationId, label, owner, unit, quantity, activatedAt, exitedAt, entries, inheritedPayments,
-    handovers, restructuredAt, gaps, gapSources, gapLifetime, revisions, costs: [...costs.values()] };
+  return { currency, itemGroupId, locationId, label, owner, unit, quantity, activatedAt, exitedAt, entries, inheritedPayments, lotCostBasis,
+    rentPeriods, conflictingLotSnapshots: prepared?.lot?.conflictingSnapshots,
+    handovers, restructuredAt, gaps, gapSources, gapLifetime, revisions, costs: [...costs.values()], sourceLocations: locationsBySource };
 }
 
 /** 报表先核整批原对象，再按原交易去重读取。逐对象阶段只做投影，全部来源保留在调用方的同一快照。 */
@@ -248,6 +276,7 @@ export async function accountingSourcesByTarget<Tx extends RentalCoreFactTransac
         startAt: sources.single?.profile.effectiveFrom ?? sources.lot!.source.effectiveFrom, endAt: facts.restructuredAt,
         recordedAt: [
           ...(sources.single ? [sources.single.profile.recordedAt] : []),
+          ...facts.costs.map(row => row.recordedAt),
           ...facts.entries.map(row => row.recordedAt), ...facts.inheritedPayments.map(row => row.recordedAt),
           ...sources.exits.map(row => row.record.updatedAt),
           ...sources.orders.map(row => row.recordedAt),

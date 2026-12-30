@@ -9,6 +9,7 @@ import { authApi } from "../data/authClient";
 import { websiteTransientStorage } from "../host";
 import { useToast } from "../components/Toast";
 import { validId, waitlistLoginParams } from "../waitlist/entry";
+import { cycleReturnParams } from "../cycles/entry";
 import { safeDocumentHref } from "@rental-os/shared";
 import {
   parseEnterpriseRoute,
@@ -59,11 +60,12 @@ export function LoginPage() {
   const service = params.get("service");
   let redirect = target;
   if (target === "/account" && params.get("section") === "waitlist") redirect = "/account?" + waitlistLoginParams(params, false);
+  else if (target === "/account" && params.get("section") === "cycles") redirect = "/account?" + cycleReturnParams(params);
   else if (target.startsWith("/orders/") && params.getAll("service").length === 1 && validId(service))
     redirect = target + "?" + new URLSearchParams({ service });
   // 旧会话仍可能有效。仅在本人主动重新登录成功后接续原单或候补，切换账号则回本人列表。
   const renewing = params.get("reauth") === "1" && (target.startsWith("/orders/") || params.get("redirect") === "/orders"
-    || (target === "/account" && params.get("section") === "waitlist"));
+    || (target === "/account" && ["waitlist", "cycles"].includes(params.get("section") ?? "")));
   const [previousCustomer] = useState(session?.customer.customerId);
   const [renewed, setRenewed] = useState(false);
   const returnToTarget = () => {

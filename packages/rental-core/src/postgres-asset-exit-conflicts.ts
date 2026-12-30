@@ -15,8 +15,9 @@ import { ASSET_CONTROL_UNRELEASED_END } from "./asset-control-policy";
 import { reservedQuantityPeriods } from "./occupancy";
 import { readAssetTransfers } from "./postgres-asset-transfer-read";
 import { readAssetControls } from "./postgres-asset-control-read";
-import { linkedExitOrders, uncoveredLotPickups } from "./postgres-asset-exit-orders";
+import { endedExitReservations, linkedExitOrders, uncoveredLotPickups } from "./postgres-asset-exit-orders";
 import { postgresUtc } from "./postgres-utc";
+import { partnerExitPermitted } from "./postgres-partner-custody";
 
 export interface ExitConflictReads<Tx extends RentalCoreFactTransaction> {
   reservations(tenantId: string, tx: Tx): Promise<ActiveReservationRow[]>;
@@ -108,7 +109,7 @@ export async function inspectExitConflicts<Tx extends RentalCoreFactTransaction>
     add("source_changed");
   if (subject.ended) add("exited");
   if (quantity > current.remainingQuantity) add("quantity");
-  if (!subject.ownershipKnown || !exitOwnershipValid(current, fields)) add("ownership");
+  if (!subject.ownershipKnown || !exitOwnershipValid(current, fields) || !await partnerExitPermitted(tx, record, at)) add("ownership");
   if (record.approval && Date.now() >= Date.parse(record.approval.validUntil)) add("expired");
   const since = new Date(at);
   if (kind === "asset") {
@@ -137,6 +138,8 @@ export async function inspectExitConflicts<Tx extends RentalCoreFactTransaction>
     add("source_changed");
     return [...result.values()];
   }
+  // 先拒绝正在办理的原单，再读预占及分批归还后的余量，避免使用取锁前的占用。
+  const linkedOrders = await linkedExitOrders(tx, record, since, lockOrders);
   const resource = kind === "asset" ? { assetId: id } : { assetId: null, itemGroupId, locationId };
   // 补录以实际交接为起点。交接后才结束的养护、归还隔离、调拨等同样与终止事实重叠。
   const works = await tx.rentalWorkOrder.findMany({ where: { ...scope, ...resource, OR: [
@@ -181,9 +184,15 @@ export async function inspectExitConflicts<Tx extends RentalCoreFactTransaction>
     orderConflicts.set(orderId, reasons);
   };
   // 目标单件已从剩余容量扣除，其管控与在途直接查原件，其余单件的限制仍计入占用峰值。
+  const observedAt = new Date();
   const reservations = (await reads.reservations(tenantId, tx)).filter(row => row.itemGroupId === itemGroupId
     && row.locationId === locationId && row.quantity > 0 && Date.parse(row.endAt) > since.getTime()
     && !(kind === "asset" && row.source === "asset_control" && row.assetIds?.includes(id)));
+  if (lockOrders) {
+    const ended = await endedExitReservations(tx, record, since, observedAt);
+    reservations.push(...ended.reservations);
+    for (const orderId of ended.unverified) blockOrder(orderId, "source_changed");
+  }
   // 只返回与不足区间相交的预约。前后两笔共用同一份容量时，不应把另一笔也指作冲突。
   const checkCapacity = (remaining: number, reductions: ReturnType<typeof reservedQuantityPeriods> = []) => {
     const shortages = reservedQuantityPeriods([...reservations, ...reductions], at, ASSET_CONTROL_UNRELEASED_END)
@@ -224,7 +233,8 @@ export async function inspectExitConflicts<Tx extends RentalCoreFactTransaction>
     checkCapacity(assets.filter(row => row.id !== id && !["MAINTENANCE", "DISABLED"].includes(row.status)).length);
     for (const row of reservations) if (row.orderId && row.assetIds?.includes(id)) blockOrder(row.orderId, "reservation");
   } else {
-    for (const pickup of await uncoveredLotPickups(tx, record)) blockOrder(pickup.orderId, "in_use");
+    for (const allocation of await uncoveredLotPickups(tx, record, true))
+      blockOrder(allocation.orderId, allocation.pickedUp ? "in_use" : "reservation");
     const balance = await tx.rentalStockBalance.findFirst({ where: { ...scope, itemGroupId, locationId },
       select: { onHandQuantity: true, maintenanceQuantity: true, reservedQuantity: true } });
     if (!balance || quantity > balance.onHandQuantity - balance.maintenanceQuantity) add("quantity");
@@ -237,7 +247,7 @@ export async function inspectExitConflicts<Tx extends RentalCoreFactTransaction>
     }
   }
 
-  for (const order of await linkedExitOrders(tx, record, since, lockOrders)) {
+  for (const order of linkedOrders) {
     if (order.deposit) blockOrder(order.id, "deposit");
     if (order.handover) blockOrder(order.id, "handover");
   }

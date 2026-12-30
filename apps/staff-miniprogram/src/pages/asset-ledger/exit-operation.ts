@@ -37,7 +37,7 @@ export function canPerformExit(action: AssetExitAction) {
 
 type Pending = { id: string; action: AssetExitAction; expectedRevision: number; operationId: string };
 export type ExitNavigation = {
-  scope: string; id: string; asOf?: string; claimId?: string; entry?: string;
+  scope: string; id: string; asOf?: string; claimId?: string; entry?: string; cashEntry?: string;
   kind: AssetExitKind; targetId?: string; status?: AssetExitStatus;
 };
 /** 令牌轮换保持编辑。本人、实际权限和地点范围变化时，原页面与原操作回包立即失效。 */

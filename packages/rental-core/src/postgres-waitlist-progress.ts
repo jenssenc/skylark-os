@@ -6,6 +6,7 @@ import { z } from "zod";
 import { allocationPickupReceiptSchema } from "./allocation-pickup-evidence";
 import { RENTAL_PENDING_PAYMENT_TIMEOUT_REASON } from "./postgres-core-runtime";
 import { requestFingerprint } from "./postgres-idempotency";
+import { readWaitReductions } from "./postgres-waitlist-conversions";
 import { waitId } from "./waitlist-validation";
 import type { WaitActor, WaitTx } from "./waitlist-authority";
 import type { WaitlistOrderProgress } from "./waitlist";
@@ -91,6 +92,10 @@ export async function waitOrderProgress(tx: WaitTx, actor: WaitActor, orderId: s
     }
     result.warehouseReceipts.push({ receiptId: receipt.id, itemGroupId: receipt.itemGroupId, quantity: receipt.quantity, receivedAt });
   }
+  // 客户原订单展示的是成交数量。撤行另按生效顺序列出，不能从后续实收、整单取消或最新价格推算。
+  const changes = await readWaitReductions(tx, actor, [orderId], clock.at);
+  if (changes) result.reductions = changes.get(orderId) ?? [];
+  else result.evidenceComplete = false;
   if (order.cancelledAt) {
     const original = await tx.rentalOrderIdempotencyRecord.findMany({ where: { tenantId, workspaceId, orderId,
       action: "order.expire_pending", status: "succeeded" }, select: { requestHash: true, response: true }, take: 2 });

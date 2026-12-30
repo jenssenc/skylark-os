@@ -413,6 +413,9 @@ export function summarizeFilteredTrendFulfillment(
       periodFirstCoHeldOrderCount: 0,
       periodCoHeldOrderCount: 0,
       periodCoHeldDurationMillis: "0",
+      periodAnyMemberHeldDurationMillis: "0",
+      periodMemberQuantityHeldDurationMillis: "0",
+      holdingEvidenceStatus: "verified",
       periodSameBatchCoHeldCount: 0,
       periodMultiPickupCoHeldCount: 0,
       periodCumulativeNeverCoHeldCount: 0,
@@ -428,14 +431,28 @@ export function summarizeFilteredTrendFulfillment(
   }
   const activeRevs = new Set<number>();
   let coHeldMs = 0n;
+  let anyHeldMs = 0n;
+  let qtyHeldMs = 0n;
   let gapCount = 0;
+  let anyMissingHolding = false;
+  let anyPartialHolding = false;
   const gaps = new Set<string>();
   for (const m of filteredMonths) {
     for (const v of m.versions) activeRevs.add(v.revision);
     coHeldMs += BigInt(m.fulfillment.coHeldDurationMillis);
+    anyHeldMs += BigInt(m.fulfillment.anyMemberHeldDurationMillis);
+    qtyHeldMs += BigInt(m.fulfillment.memberQuantityHeldDurationMillis);
+    if (m.fulfillment.holdingEvidenceStatus === "missing") anyMissingHolding = true;
+    else if (m.fulfillment.holdingEvidenceStatus === "partial") anyPartialHolding = true;
     gapCount += m.fulfillment.handoverGapCount;
     for (const g of m.fulfillment.gaps) gaps.add(g);
   }
+  const filteredHoldingStatus =
+    anyMissingHolding && filteredMonths.every(m => m.fulfillment.holdingEvidenceStatus === "missing")
+      ? "missing" as const
+      : anyMissingHolding || anyPartialHolding
+        ? "partial" as const
+        : "verified" as const;
   const first = filteredMonths[0];
   const last = filteredMonths[filteredMonths.length - 1];
   // 跨多筛选月订单数不可直接相加，仅单月时取该月精准去重值，多月时以所含版本覆盖并明确说明见全期参考
@@ -456,6 +473,9 @@ export function summarizeFilteredTrendFulfillment(
     periodFirstCoHeldOrderCount: filteredMonths.reduce((s, m) => s + m.fulfillment.firstCoHeldInMonthOrderCount, 0),
     periodCoHeldOrderCount: singleMonth ? singleMonth.coHeldOrderCount : fullSummary.periodCoHeldOrderCount,
     periodCoHeldDurationMillis: coHeldMs.toString(),
+    periodAnyMemberHeldDurationMillis: anyHeldMs.toString(),
+    periodMemberQuantityHeldDurationMillis: qtyHeldMs.toString(),
+    holdingEvidenceStatus: filteredHoldingStatus,
     periodSameBatchCoHeldCount: singleMonth ? singleMonth.samePickupBatchCoHeldCount : fullSummary.periodSameBatchCoHeldCount,
     periodMultiPickupCoHeldCount: singleMonth ? singleMonth.multiPickupCoHeldCount : fullSummary.periodMultiPickupCoHeldCount,
     periodCumulativeNeverCoHeldCount: singleMonth ? singleMonth.cumulativeNeverCoHeldCount : fullSummary.periodCumulativeNeverCoHeldCount,

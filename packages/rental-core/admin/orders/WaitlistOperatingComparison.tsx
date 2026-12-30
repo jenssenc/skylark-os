@@ -100,7 +100,8 @@ export function WaitlistOperatingComparison({ data, product, place, at, compact,
       ]} />
     </>}
   </RecordDetailStack>;
-  const period = (row: WaitlistAssetResult, month: string) => <AssetPeriodLink check={check} basis="current" month={month}
+  const payback = (row: WaitlistAssetResult) => t(row.restructuredAt ? "已拆并，回本见后继批次" : paybackNames[row.payback?.status ?? "incomplete"]);
+  const period = (row: WaitlistAssetResult, month: string) => <AssetPeriodLink check={check} basis="current" month={row.ledgerMonth ?? month}
     assetId={row.target.kind === "lot" ? "lot:" + row.target.id : row.target.id} />;
   const details = (row: WaitlistAssetResult, month: string) => <RecordFacts items={[
     { key: "label", label: t("资产或批次"), value: row.label, wide: true },
@@ -111,11 +112,13 @@ export function WaitlistOperatingComparison({ data, product, place, at, compact,
     { key: "contribution", label: t("经营贡献"), value: money(row.contribution, row.currency) },
     { key: "net", label: t("经营净现金贡献"), value: money(row.netCash, row.currency) },
     { key: "after", label: t("折旧后贡献"), value: money(row.afterDepreciation, row.currency) },
-    { key: "status", label: t("回本状态"), value: t(paybackNames[row.payback?.status ?? "incomplete"]) },
+    { key: "status", label: t("回本状态"), value: payback(row) },
+    ...(row.restructuredAt ? [{ key: "transition", label: t("拆并时间"), value: at(row.restructuredAt) }] : []),
     { key: "first", label: t("首次回本日期"), value: row.payback?.firstCoveredAt ?? "—" },
     { key: "remaining", label: t("回本差额"), value: money(row.payback?.remaining ?? null, row.currency) },
     { key: "gaps", label: t("待核缺口"), value: row.gaps.map(code => t(accountingGap(code))).join(" · ") || "—", wide: true },
-    { key: "link", label: t("期末经营账"), value: period(row, month) }
+    { key: "month", label: t("本期最后入账月份"), value: row.ledgerMonth ?? month },
+    { key: "link", label: t("核对期间账"), value: period(row, month) }
   ]} />;
   const business = (row: WaitlistOperatingView) => <ListSection key={modelKey(row)} title={name(row)}>
     <RecordDetailStack>
@@ -132,6 +135,7 @@ export function WaitlistOperatingComparison({ data, product, place, at, compact,
         ]} />
         <RecordDisclosure title={t("核对数量时长")}><UtilizationTimes data={item} /></RecordDisclosure>
       </RecordDetailStack>)}
+      {row.assets.some(asset => asset.restructuredAt) && <p>{t("拆并前后的批次各列原发生额。承接的成本和实付只用于后继批次核对回本。")}</p>}
       {row.totals.map(group => <RecordFacts key={JSON.stringify([group.currency, group.taxBasis])} items={[
         { key: "basis", label: t("经营口径"), value: group.currency + " · " + t(reportTaxLabel(group.taxBasis)) },
         { key: "targets", label: t("经营对象"), value: group.targets }, { key: "missing", label: t("含待核项"), value: group.incomplete },
@@ -142,7 +146,9 @@ export function WaitlistOperatingComparison({ data, product, place, at, compact,
         { key: "cash", label: t("经营净现金贡献"), value: money(group.netCash, group.currency) },
         { key: "after", label: t("折旧后贡献"), value: money(group.afterDepreciation, group.currency) },
         { key: "covered", label: t("已回本"), value: group.covered }, { key: "outstanding", label: t("尚未回本"), value: group.uncovered },
-        { key: "unknown", label: t("回本待核"), value: group.paybackPending }
+        { key: "unknown", label: t("回本待核"), value: group.paybackPending },
+        ...(group.paybackNotApplicable > 0 ? [{ key: "na", label: t("不适用回本"), value: group.paybackNotApplicable }] : []),
+        ...(group.restructured > 0 ? [{ key: "transition", label: t("已拆并原批次"), value: group.restructured }] : [])
       ]} />)}
       {row.financeThroughMonth && !!row.assets.length && <RecordDisclosure title={t("单件与批次经营账")}>
         <Table rowKey={a => a.target.kind + a.target.id} pagination={{ pageSize: 20 }} dataSource={row.assets} scroll={{ x: "max-content" }}
@@ -152,8 +158,8 @@ export function WaitlistOperatingComparison({ data, product, place, at, compact,
             { title: t("税口径"), render: (_, a) => a.currency + " · " + t(reportTaxLabel(a.taxBasis)) },
             { title: t("已核经营贡献"), render: (_, a) => money(a.contribution, a.currency) },
             { title: t("经营净现金贡献"), render: (_, a) => money(a.netCash, a.currency) },
-            { title: t("回本状态"), render: (_, a) => t(paybackNames[a.payback?.status ?? "incomplete"]) },
-            { title: t("期末经营账"), render: (_, a) => period(a, row.financeThroughMonth!) }
+            { title: t("回本状态"), render: (_, a) => payback(a) },
+            { title: t("核对期间账"), render: (_, a) => period(a, row.financeThroughMonth!) }
           ]} />
       </RecordDisclosure>}
     </RecordDetailStack>

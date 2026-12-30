@@ -9,6 +9,7 @@ import { allocationStatusLabel, orderStatusLabel } from "../i18n";
 import { useAuth } from "../AuthContext";
 import { orderPath, PersonalWorkspace, readPersonalWorkspaces, waitlistRenewPath } from "../components/PersonalWorkspace";
 import { AuthError, captureCustomerHostSession, sessionApi, waitlistApi } from "../data/authClient";
+import { knownMoney } from "../data/money";
 import { originalBookingModeLabel } from "../features/ai-native/booking-handoff";
 import { clientQuoteCatalogTimeZone } from "../features/ai-native/client-quote-time";
 import { DemandEditor, readTime, wallTime } from "./DemandEditor";
@@ -41,13 +42,20 @@ function hasOrderResult(source: WaitlistQuoteSelection) {
 class SelectedOrderResult extends Error {
   constructor(readonly selection: WaitlistQuoteSelection) { super("original_order_result"); }
 }
-const phases = { accepted: ["渠道已受理", "Accepted"], delivered: ["已送达", "Delivered"], pending: ["待处理", "Pending"], queued: ["已排队", "Queued"],
-  failed: ["发送失败", "Failed"], skipped: ["已跳过", "Skipped"], unknown: ["结果待核", "Unconfirmed"] };
+const phases = { accepted: ["渠道已受理", "Accepted by channel"], delivered: ["提醒已送达", "Alert delivered"], pending: ["提醒待处理", "Alert pending"], queued: ["提醒已入队", "Alert queued"],
+  failed: ["提醒发送失败", "Alert delivery failed"], skipped: ["该次提醒已跳过", "This alert was skipped"], unknown: ["提醒结果待核", "Alert outcome unverified"] };
 const matches = { available: ["有可选方案", "Available options"], shortage: ["整单缺货", "Items out of stock"], unsupported: ["条件不支持", "Unsupported request"],
   restricted: ["资格受限", "Eligibility restricted"], unavailable: ["暂时无法核实", "Unable to check"], incomplete: ["未查全", "Partial check"] };
 const types = { original: ["原方案", "As requested"], reschedule: ["调整租期", "Different dates"], location: ["变更地点", "Other location"], substitute: ["替代型号", "Alternative product"] };
 const stockLabels = { satisfied: ["库存已满足", "Stock sufficient"], blocked: ["缺件受阻", "Blocked by shortage"], unknown: ["库存待核", "Stock unverified"] };
 const stockReasons = new Map([
+  ["原样优先，同类依次比较偏好预算、改期幅度、换店以及调整的原行和件数，展示兼顾不同变更组合", "Original options are ranked first. Within each type, compare budget preferences, date shifts, location changes, and the original lines and quantities changed. The result includes different combinations of changes."],
+  ["原样优先，同类依次比较同币种偏好预算、改期幅度、换店以及调整的原行和件数", "Original options are ranked first. Within each type, compare same-currency budget preferences, date shifts, location changes, and the original lines and quantities changed."],
+  ["本次展示包含不同变更组合的已核实方案", "This result includes verified options with different combinations of changes."],
+  ["可用方案超过本次展示上限，已保留不同类型的方案", "Available options exceed the display limit. The result includes different types of options."],
+  ["已核实且仍有效的可用方案超过本次 8 条展示上限，部分候选未展示", "More verified, still-valid options exist than the 8 shown in this result. Some candidates are omitted."],
+  ["本次展示保留已核实的原档期部分换型方案", "This result includes a verified partially substituted option for the original rental period."],
+  ["仅核对了部分方案，尚未查全", "Only some options were checked. This search remains incomplete."],
   ["必要库存不足", "Insufficient stock for the required items"],
   ["实物归还或仓库验收尚待确认，恢复时间待核实", "Return or warehouse acceptance was pending. Restock time is unconfirmed."],
   ["部分库存仍在周转，恢复时间待核实", "Some items were in turnaround. Restock time is unconfirmed."],
@@ -62,7 +70,7 @@ const historyActions: Record<string, [string, string]> = { register: ["登记", 
 const historyOrigins = { personal: ["本人", "Customer"], delegated: ["员工代办", "Staff"], system: ["系统", "System"] };
 const noticeReasons: Record<WaitlistNoticeReason, [string, string]> = {
   intent_changed: ["候补条件已变化", "The request changed"], opportunity_expired: ["机会已过期", "Opportunity expired"],
-  not_consented: ["未开启到货短信", "SMS alerts off"], channel_unavailable: ["短信渠道或模板未就绪", "SMS channel unavailable"],
+  not_consented: ["该次提醒依据为未同意短信", "This alert was evaluated without SMS consent"], channel_unavailable: ["短信渠道或模板未就绪", "SMS channel unavailable"],
   contact_changed: ["联系方式已变化", "Contact changed"], contact_unavailable: ["联系方式不可用", "Contact unavailable"],
   supply_lost: ["整单已无法满足，请重新查货", "The full request is no longer available. Check again."],
   supply_changed: ["可选方案或报价已变化，请重新查货", "Availability or pricing changed. Check again."],
@@ -70,7 +78,7 @@ const noticeReasons: Record<WaitlistNoticeReason, [string, string]> = {
   notice_unavailable: ["暂时无法核实原提醒", "Unable to verify this alert"],
   authority_changed: ["商户的提醒授权已变化", "The merchant’s alert authorization changed"],
   permission_unavailable: ["暂时无法核实提醒权限", "Unable to verify alert permissions"],
-  frequency_limited: ["尚未达到提醒间隔", "Alert interval has not elapsed"], channel_failed: ["发送失败", "Delivery failed"],
+  frequency_limited: ["该次提醒依据为限频", "This alert was frequency-limited"], channel_failed: ["发送失败", "Delivery failed"],
   delivery_unknown: ["送达结果待核", "Delivery pending verification"]
 };
 
@@ -83,7 +91,7 @@ function latestMatch(row: Pick<WaitlistDetail, "lastMatch" | "lastMatchState">, 
   const value = row.lastMatchState === "unknown" ? undefined : row.lastMatch;
   if (!value) return en ? "Full-request match status unverified." : "整单匹配状态待核。";
   return [matches[value.status][en ? 1 : 0], at(value.observedAt), (en ? "Observed revision " : "原观察修订 ") + value.revision,
-    value.complete ? (en ? "This match was fully checked" : "本次匹配已查全") : (en ? "This match was partially checked" : "本次匹配未查全"),
+    value.complete ? (en ? "This match was fully checked" : "本次匹配已查全") : (en ? "Check or display scope limited" : "本次核对及展示范围受限"),
     ...value.reasons.map(reason => en ? stockReasons.get(reason) ?? reason : reason)].join(" · ");
 }
 
@@ -320,12 +328,13 @@ function Personal({ owner, workspaces, onServices }: { owner: Owner; workspaces:
       state: { duplicate: !!result.duplicate } });
     if (result.delegationId) { setSnapshot(undefined); update(n => n + 1); }
     setReceipt(result);
-  }, denied, () => {
+  }, denied, (target, recovered, action) => {
     // 只有原键的明确拒绝才清除选择。重新读取原意向，不能根据竞争失败推断仍在排队。
-    const source = receipt?.intentId ?? (observation && "intentId" in observation.source ? observation.source.intentId : undefined);
     reset();
-    if (source && source !== intentId && validId(source)) navigate(route({ intentId: source }), { replace: true });
-    else if (intentId && !creating && !editing) { setSnapshot(undefined); update(n => n + 1); }
+    if (target) {
+      const destination = target.kind === "intent" ? route({ intentId: target.id }) : route({ view: "quote", quoteId: target.id });
+      navigate(destination, { replace: true, state: { waitlistRejection: action } });
+    } else if (recovered) navigate(route(), { replace: true, state: { waitlistRejection: "source_missing" } });
   });
   const loadFailed = en ? "Details are unavailable. Check the original request." : "暂时无法读取，请核对原清单。";
   useEffect(() => {
@@ -489,7 +498,8 @@ function Personal({ owner, workspaces, onServices }: { owner: Owner; workspaces:
       setError(en ? "Check availability again." : "方案已失效，请重新查货。"); return;
     }
     void command.run("quote", operationId => waitlistApi.quote({ source: observation.source, candidateId: candidate.candidateId,
-      observedAt: candidate.observedAt, confirmed: true, operationId }));
+      observedAt: candidate.observedAt, confirmed: true, operationId }), undefined,
+      "intentId" in observation.source ? { kind: "intent", id: observation.source.intentId } : undefined);
   };
   const catalog = snapshot?.catalog, detail = snapshot?.detail, rows = snapshot?.page;
   const searchedDemand = observation && ("demand" in observation.source ? observation.source.demand : detail?.fields.demand);
@@ -510,7 +520,10 @@ function Personal({ owner, workspaces, onServices }: { owner: Owner; workspaces:
     quoteStatus = quoteStages.expired[index];
   const canResumeQuote = !!(active && detail?.quoteStage === "unconsumed" && detail.quoteId && quoteDeadline
     && !quoteExpired && Date.parse(quoteDeadline) > Date.now());
-  const itemName = (id?: string) => catalog?.items.find(item => item.id === id)?.name ?? id;
+  const itemName = (id?: string) => {
+    const item = catalog?.items.find(item => item.id === id);
+    return item ? item.name + " · " + (item.code?.trim() || id) : (en ? "Product details unverified" : "商品资料待核") + (id ? " · " + id : "");
+  };
   const reasonText = (reason: string) => en ? stockReasons.get(reason) ?? reason : reason;
   const generalReasons = ({ reasons, shortages }: NonNullable<WaitlistDetail["lastObservation"]>) => reasons
     .filter(reason => !shortages.some(pool => pool.recoveryReasons?.includes(reason))).map(reasonText);
@@ -615,11 +628,20 @@ function Personal({ owner, workspaces, onServices }: { owner: Owner; workspaces:
           setSelection(latest); setConfirmed(false);
           setError(en ? "The selection deadline changed. Review the original quote again." : "方案办理截止已变化，请重新核对原报价。"); return false;
         }
-        const reviewed = selection?.source, current = latest.source;
-        if (JSON.stringify(reviewed && [reviewed.demand.services, reviewed.candidate.request.services, reviewed.candidate.servicePreview])
-          !== JSON.stringify(current && [current.demand.services, current.candidate.request.services, current.candidate.servicePreview])) {
+        // 同一原号回读后，完整清单、逐行拆配及取还任一项变化都须重新确认。
+        // 复核仍在原锁内，比较未通过时尚未分配建单操作号。
+        const reviewed = selection && {
+          zone: selection.zone, demand: selection.source?.demand, candidate: selection.source?.candidate,
+          request: selection.data.request, services: selection.data.serviceSnapshots, charges: selection.data.chargeLines
+        };
+        const current = {
+          zone: latest.zone, demand: latest.source?.demand, candidate: latest.source?.candidate,
+          request: latest.data.request, services: latest.data.serviceSnapshots, charges: latest.data.chargeLines
+        };
+        if (JSON.stringify(reviewed) !== JSON.stringify(current)) {
           setSelection(latest); setConfirmed(false);
-          setError(en ? "The service arrangements changed. Review the original quote again." : "附加服务安排已变化，请重新核对原报价。"); return false;
+          setError(en ? "The original items, line allocations, collection or return arrangements, or charges changed. Review the quote again."
+            : "原清单、逐行拆配、取还安排或费用明细已变化，请重新核对原报价。"); return false;
         }
         return true;
       } catch (value) {
@@ -634,7 +656,7 @@ function Personal({ owner, workspaces, onServices }: { owner: Owner; workspaces:
         }
         return false;
       }
-    });
+    }, receipt.intentId ? { kind: "intent", id: receipt.intentId } : { kind: "quote", id: quote.quoteId });
   };
   useEffect(() => {
     const recheck = () => {
@@ -674,7 +696,7 @@ function Personal({ owner, workspaces, onServices }: { owner: Owner; workspaces:
     navigate(route({ service, opportunityId: validId(opportunity) ? opportunity : undefined }));
   };
   const plan = (request: WaitlistCandidate["request"] | RentalQuoteSnapshotV1["request"]) => <>
-    <strong>{request.lines.map(item => [(itemName(item.itemGroupId) ?? item.pricingGroupId ?? (en ? "Item pending" : "型号待核")) + " × " + item.quantity,
+    <strong>{request.lines.map(item => [(item.itemGroupId ? itemName(item.itemGroupId) : item.pricingGroupId ?? (en ? "Item pending" : "型号待核")) + " × " + item.quantity,
       ("pricingGroupName" in item && item.pricingGroupName) || catalog?.pricingGroups.find(group => group.id === item.pricingGroupId)?.name || item.pricingGroupId,
       item.usageQuantity, catalog?.pricingUnits.find(unit => unit.code === item.pricingUnit)?.label ?? item.pricingUnit
     ].filter(value => value != null).join(" ")).join(" · ")}</strong>
@@ -691,6 +713,21 @@ function Personal({ owner, workspaces, onServices }: { owner: Owner; workspaces:
     <p>{en ? "Total due incl. deposit" : "应收含押金"} · {formatRentalMoney(value.receivableAmount, value.currency)} {value.currency}</p>
     <p>{en ? "Preauthorization" : "预授权"} · {formatRentalMoney(value.preAuthAmount, value.currency)} {value.currency}</p>
   </div>;
+  const charges = (value: RentalQuoteSnapshotV1) => {
+    const lines = Array.isArray(value.chargeLines) ? value.chargeLines.filter(line => {
+      if (line.type !== "deposit" && line.type !== "preauthorization") return true;
+      const summary = line.type === "deposit" ? value.depositAmount : value.preAuthAmount;
+      return line.amount !== summary || value.chargeLines.filter(row => row.type === line.type).length !== 1;
+    }) : undefined;
+    return <section className="wait-item">
+      <h5>{en ? "Formal quote charges" : "正式费用分项"}</h5>
+      {lines?.length ? <ul>{lines.map((line, index) => <li key={index}>
+        {line.name || line.code || line.type} · {knownMoney(line.amount, value.currency) ?? (en ? "Pending verification" : "待核实")} {value.currency}
+        {line.detail && <p>{line.detail}</p>}
+      </li>)}</ul> : <p>{lines ? (en ? "No other charge lines were listed." : "本次未列其他费用分项。")
+        : (en ? "Charge lines need verification." : "费用分项待核实。")}</p>}
+    </section>;
+  };
   const formalDifference = (value: WaitlistQuote) => value.comparedQuoteId && typeof value.difference === "number" && Number.isFinite(value.difference)
     ? <p>{en ? "Change from quote " + value.comparedQuoteId : "较原报价 " + value.comparedQuoteId + " 的应付差额"} · {formatRentalMoney(value.difference, value.currency)} {value.currency}</p>
     : <p>{en ? "A comparable payable difference was not provided. Review the formal charges."
@@ -738,6 +775,15 @@ function Personal({ owner, workspaces, onServices }: { owner: Owner; workspaces:
       <button type="button" className="button button-outline" disabled={disabled} onClick={() => open(opportunity)}>
         {en ? "Open the latest request from this alert" : "从提醒打开最新候补"}</button>
     </div>}
+    {location.state?.waitlistRejection === "quote" && <p role="status">{en
+      ? "The original option changed and the quote was declined. Review the request and check availability again."
+      : "原方案已变化，报价未成立。请核对原清单并重新查货。"}</p>}
+    {location.state?.waitlistRejection === "order" && <p role="status">{en
+      ? "The original order attempt was declined. Review the original selection, check availability and get a new quote."
+      : "原建单未成立。请核对原选择，重新查货并核对最新报价。"}</p>}
+    {location.state?.waitlistRejection === "source_missing" && <p role="status">{en
+      ? "The original attempt was declined. This older reference has no source locator. Review your requests."
+      : "原操作已明确拒绝。旧引用未提供原件定位，请从本人候补清单核对。"}</p>}
     {reading && <p role="status">{en ? "Loading…" : "正在读取…"}</p>}
     {renew && <Link className="button button-dark" to={href(waitlistRenewPath(params, owner.workspaceCode))}>
       {en ? "Sign in again and return" : "重新登录并返回候补"}</Link>}
@@ -817,6 +863,7 @@ function Personal({ owner, workspaces, onServices }: { owner: Owner; workspaces:
             <h4>{en ? "Original formal quote" : "原正式报价"} · {pastQuote.data.quoteNo || pastQuote.data.id}</h4>
             <p>{en ? "Formal quote expires" : "正式报价有效至"} · {at(pastQuote.data.expiresAt)} · {zone}</p>
             {amounts(pastQuote.data)}
+            {charges(pastQuote.data)}
             {pastQuote.source && formalDifference(pastQuote.source.quote)}
           </div>}
         </>}
@@ -874,8 +921,10 @@ function Personal({ owner, workspaces, onServices }: { owner: Owner; workspaces:
         <strong>{phases[row.status][index]} · {at(row.observedAt)}</strong>
         <span>{en ? "Opportunity ID" : "机会编号"} · {row.opportunityId}</span>
         <span>{en ? "Opportunity ends" : "展示截止"} {at(row.expiresAt)} · {en ? "Revision" : "修订"} {row.revision}</span>
+        {row.revision !== detail.revision && <span>{en ? "This alert refers to a different revision. Review the current request."
+          : "该提醒对应其他修订，请核对当前候补条件。"}</span>}
         {Date.parse(row.expiresAt) <= Date.now() && <span>{en ? "This opportunity has expired. Check the latest request above." : "这次机会已过期，请以上方最新候补为准。"}</span>}
-        {row.reason && <span>{noticeReasons[row.reason]?.[index] ?? (en ? "Reason pending verification" : "提醒原因待核实")}</span>}
+        {row.reason && <span>{en ? "Reason recorded for this alert" : "该次提醒原因"} · {noticeReasons[row.reason]?.[index] ?? (en ? "Reason pending verification" : "提醒原因待核实")}</span>}
         {row.acceptedAt && <span>{en ? "Accepted" : "受理"} {at(row.acceptedAt)}</span>}
         {row.deliveredAt && <span>{en ? "Delivered" : "送达"} {at(row.deliveredAt)}</span>}
         {row.openedAt && <span>{en ? "Opened" : "打开"} {at(row.openedAt)}</span>}
@@ -895,7 +944,8 @@ function Personal({ owner, workspaces, onServices }: { owner: Owner; workspaces:
     {searching && <p role="status">{en ? "Checking all items…" : "正在核对整单…"}</p>}
     {observation && <section className="wait-item" aria-live="polite">
       <h3>{matches[observation.result.status][index]} · {at(observation.result.observedAt)}</h3>
-      {!observation.result.complete && <p>{en ? "Only some options were checked." : "部分方案尚未查全。"}</p>}
+      {!observation.result.complete && <p>{en ? "The scope of this check or displayed results is limited. Review the original reasons."
+        : "本次核对及展示范围受限，请核对原原因。"}</p>}
       {generalReasons(observation.result).map(reason => <p key={reason}>{reason}</p>)}
       {!!searchedLines?.length && <>
         <h4>{en ? "Stock for your original items" : "原清单库存"}</h4>
@@ -946,6 +996,7 @@ function Personal({ owner, workspaces, onServices }: { owner: Owner; workspaces:
         ? at(selection.selectionExpiresAt) + " · " + zone
         : (en ? "Unverified in this version. Eligibility is checked again when placing the order." : "本版本未提供，下单时仍须重新核对办理资格。")}</p>}
       {original && amounts(original)}
+      {original && charges(original)}
       {original && formalDifference(quote)}
       {original && (!quoteExpired && quoteDeadline && Date.parse(quoteDeadline) > Date.now() ? <>
         <label className="wait-check"><input type="checkbox" checked={confirmed} disabled={disabled} onChange={event => setConfirmed(event.target.checked)} />

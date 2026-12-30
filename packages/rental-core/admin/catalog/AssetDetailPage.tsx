@@ -8,9 +8,9 @@ import { CorePage, QueryState, useCorePageHost, type CoreAdminPageAction } from 
 import { useLocale } from "@rental-os/platform-admin/locale";
 import { ActionButton, Alert, ArrowLeftOutlined, Button, DataTableStatus, DataTableText, ListSection, RecordDetailLayout,
   RecordDetailStack, Table, Tabs } from "@rental-os/platform-admin/ui";
-import type { RentalAssetControl, RentalAssetStatusHistory, RentalWorkOrder, RentalWorkOrderType } from "@rental-os/rental-core";
+import { periodMonth, type RentalAssetControl, type RentalAssetStatusHistory, type RentalWorkOrder, type RentalWorkOrderType } from "@rental-os/rental-core";
 import type { RentalCatalogPageContext } from "./page-context";
-import { assetExitLocation, assetPeriodLocation, rentalAssetLocation, RENTAL_CATALOG_PAGES } from "./pages";
+import { assetExitLocation, assetPeriodLocation, assetPeriodTab, rentalAssetLocation, RENTAL_CATALOG_PAGES } from "./pages";
 import { AssetOperatingProfilePanel } from "./AssetOperatingProfilePanel";
 import { rentalWorkOrderLocation } from "../work-orders/pages";
 
@@ -95,6 +95,9 @@ function AssetDetailBody({ api, scopeKey, currentScopeKey, operationScopeKey, as
     } });
   const schedule = { coreId: "rental", pageId: RENTAL_CATALOG_PAGES.schedule.id };
   const accounting = assetPeriodLocation("asset", assetId);
+  const months = search.getAll("month");
+  const accountingMonth = months.length === 1 ? periodMonth.safeParse(months[0]).data : undefined;
+  const accountingTab = assetPeriodTab(search, "accountingTab");
   if (current && canOpen(assetExitLocation())) actions.push({ id: "asset-exits", kind: "open", label: { default: t("资产退出") },
     permissions: RENTAL_CATALOG_PAGES.exits.permissions, open: () => {
       assertRead();
@@ -102,7 +105,12 @@ function AssetDetailBody({ api, scopeKey, currentScopeKey, operationScopeKey, as
         + "?" + new URLSearchParams({ kind: "asset", targetId: assetId }));
     } });
   if (current && canOpen(accounting)) actions.push({ id: "asset-period", kind: "open", label: { default: t("经营核对") },
-    permissions: RENTAL_CATALOG_PAGES.period.permissions, open: () => navigate(accounting) });
+    permissions: RENTAL_CATALOG_PAGES.period.permissions, open: () => {
+      assertRead();
+      const search = new URLSearchParams({ ...(accountingMonth && { month: accountingMonth }), ...(accountingTab && { tab: accountingTab }) });
+      if (visibleAsset.current && canOpen(accounting)) host.navigate(resolveCorePageLocation(host.pages, accounting)
+        + (search.size ? "?" + search : ""));
+    } });
   if (current && canOpen(schedule)) actions.push({ id: "asset-schedule", kind: "open", label: { default: t("查看排班") },
     permissions: RENTAL_CATALOG_PAGES.schedule.permissions, open: () => navigate(schedule, true) });
   if (current && canReadWork() && canOpen(rentalWorkOrderLocation())) actions.push({ id: "asset-maintenance", kind: "open",

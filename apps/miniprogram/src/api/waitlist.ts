@@ -1,4 +1,4 @@
-/** 当前本人与空间的原操作引用独立于短期草稿。只保留动作与原键，断线重进走原收据。 */
+/** 当前本人与空间的原操作引用独立于短期草稿。保留动作、原键与最小原件定位，断线重进走原收据。 */
 import { createRentalMiniProgramWaitlistApi, type WaitlistAction, type WaitlistReceipt } from "@rental-os/rental-core/clients/miniprogram";
 import { currentSession, contextVersion, principalVersion } from "../core/session";
 import { ApiError, request } from "../core/http";
@@ -7,8 +7,15 @@ import { STORAGE_KEYS, readRequiredStorage, removeStorage, writeRequiredStorage 
 
 export const waitlist = createRentalMiniProgramWaitlistApi({ request });
 const actions: WaitlistAction[] = ["register", "revise", "pause", "resume", "cancel", "delegate", "revoke", "open", "quote", "order"];
-export type Operation = { action: WaitlistAction; send(key: string): Promise<WaitlistReceipt> };
-type Pending = { action: WaitlistAction; operationId: string };
+type ReturnTarget = { kind: "intent" | "quote"; id: string };
+export type Operation = { action: WaitlistAction; send(key: string): Promise<WaitlistReceipt>; target?: ReturnTarget };
+type Pending = { action: WaitlistAction; operationId: string; target?: ReturnTarget };
+function validTarget(value: unknown): value is ReturnTarget {
+  const target = value as ReturnTarget | undefined;
+  return !!target && typeof target === "object" && Object.keys(target).length === 2
+    && (target.kind === "intent" || target.kind === "quote") && typeof target.id === "string"
+    && /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,190}$/.test(target.id);
+}
 function scope() {
   const session = currentSession();
   if (!session || session.customer.customerType !== "personal" || !session.tenantCode || !session.serviceCode || !session.customer.customerId) return "";
@@ -22,7 +29,10 @@ export function captureWaitlist() {
   const pending = () => {
     const saved = readRequiredStorage(key) as Pending | undefined;
     if (saved === undefined) return;
-    if (!saved || Object.keys(saved).length !== 2 || !actions.includes(saved.action) || typeof saved.operationId !== "string"
+    if (!saved || typeof saved !== "object") throw new Error("候补原操作引用暂时无法读取");
+    const targetValid = saved.target === undefined ? Object.keys(saved).length === 2
+      : Object.keys(saved).length === 3 && validTarget(saved.target) && (saved.action === "quote" || saved.action === "order");
+    if (!targetValid || !actions.includes(saved.action) || typeof saved.operationId !== "string"
       || !/^[a-zA-Z0-9_-]{1,128}$/.test(saved.operationId)) throw new Error("候补原操作引用暂时无法读取");
     return saved;
   };
@@ -31,13 +41,17 @@ export function captureWaitlist() {
     check();
     const saved = pending();
     if (operation && saved || !operation && (!saved || saved.operationId !== expected)) throw new Error("请先核对原候补操作");
-    const ref = operation ? { operationId: newKey("wait"), action: operation.action } : saved;
+    if (operation?.target && (!validTarget(operation.target) || operation.action !== "quote" && operation.action !== "order"))
+      throw new Error("原件定位已变化，请重新进入候补");
+    const ref: Pending | undefined = operation
+      ? { operationId: newKey("wait"), action: operation.action, ...(operation.target && { target: operation.target }) } : saved;
     if (!ref || !actions.includes(ref.action)) throw new Error("请重新核对候补");
     if (operation) writeRequiredStorage(key, ref);
     const clear = () => {
       check();
       const original = pending();
-      if (original?.operationId !== ref.operationId || original.action !== ref.action) throw new Error("原操作已变化");
+      if (original?.operationId !== ref.operationId || original.action !== ref.action
+        || JSON.stringify(original.target) !== JSON.stringify(ref.target)) throw new Error("原操作已变化");
       removeStorage(key);
       if (pending()) throw new Error("请继续核对原操作");
     };
@@ -65,7 +79,8 @@ export function captureWaitlist() {
       if (value.action !== "order" || value.status || value.revision != null) throw new Error("请继续核对原操作");
       // 原订单已成立，待补齐关联时仍沿同一原键回读。
       const original = pending();
-      if (original?.operationId !== ref.operationId || original.action !== ref.action) throw new Error("原操作已变化");
+      if (original?.operationId !== ref.operationId || original.action !== ref.action
+        || JSON.stringify(original.target) !== JSON.stringify(ref.target)) throw new Error("原操作已变化");
       return value;
     }
     clear();

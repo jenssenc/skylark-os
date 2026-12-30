@@ -1,4 +1,4 @@
-/** 只持久化本人、当前商户及空间下的动作与原键。失去应答须取原收据，不能重发。 */
+/** 持久化本人、当前商户及空间下的原键和最小原件定位。失去应答须取原收据，定位仅供重新授权读取。 */
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { WaitlistAction, WaitlistReceipt } from "@rental-os/rental-core/clients/website";
 import { websiteBrowser, websiteStorage } from "../host";
@@ -7,22 +7,31 @@ import { validId } from "./entry";
 
 export type Owner = NonNullable<ReturnType<typeof captureCustomerHostSession>>;
 type PersonalAction = Exclude<WaitlistAction, "notify">;
-type Pending = { action: PersonalAction; operationId: string };
+type ReturnTarget = { kind: "intent" | "quote"; id: string };
+type Pending = { action: PersonalAction; operationId: string; target?: ReturnTarget };
 const actions: PersonalAction[] = ["register", "revise", "pause", "resume", "cancel", "delegate", "revoke", "open", "quote", "order"];
+
+function validTarget(value: unknown): value is ReturnTarget {
+  const target = value as ReturnTarget | undefined;
+  return !!target && typeof target === "object" && Object.keys(target).length === 2
+    && (target.kind === "intent" || target.kind === "quote") && validId(target.id);
+}
 
 function restore(key: string): { blocked: boolean; pending?: Pending } {
   try {
     const raw = websiteStorage().getItem(key);
     if (raw === null) return { blocked: !websiteBrowser.locks };
     const ref: Pending = JSON.parse(raw);
-    if (Object.keys(ref).length === 2 && typeof ref.operationId === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(ref.operationId)
+    const targetValid = ref.target === undefined ? Object.keys(ref).length === 2
+      : Object.keys(ref).length === 3 && validTarget(ref.target) && (ref.action === "quote" || ref.action === "order");
+    if (targetValid && typeof ref.operationId === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(ref.operationId)
       && actions.includes(ref.action)) return { blocked: !websiteBrowser.locks, pending: ref };
   } catch { /* 损坏的原引用必须保留。 */ }
   return { blocked: true };
 }
 
 export function useWaitlistCommand(owner: Owner, en: boolean, onResult: (receipt: WaitlistReceipt) => void,
-  onDenied: (status: number) => void, onRejected: () => void) {
+  onDenied: (status: number) => void, onRejected: (target: ReturnTarget | undefined, recovered: boolean, action: "quote" | "order") => void) {
   const key = "rental:waitlist:personal:v1:" + owner.operationScope;
   const current = useRef(false), locked = useRef(false);
   const [busy, setBusy] = useState(false), [error, setError] = useState("");
@@ -37,7 +46,7 @@ export function useWaitlistCommand(owner: Owner, en: boolean, onResult: (receipt
     if (!current.current || !owner.current()) throw new DOMException("Customer session changed", "AbortError");
   };
   const state = restore(key);
-  const run = async (action?: PersonalAction, send?: (id: string) => Promise<WaitlistReceipt>, prepare?: () => Promise<boolean>) => {
+  const run = async (action?: PersonalAction, send?: (id: string) => Promise<WaitlistReceipt>, prepare?: () => Promise<boolean>, target?: ReturnTarget) => {
     if (locked.current) return;
     locked.current = true;
     setBusy(true); setError("");
@@ -49,7 +58,8 @@ export function useWaitlistCommand(owner: Owner, en: boolean, onResult: (receipt
         assertCurrent();
         const saved = restore(key);
         if (!lock || saved.blocked || saved.pending?.operationId !== state.pending?.operationId
-          || saved.pending?.action !== state.pending?.action || (action && saved.pending)) throw new Error(failed);
+          || saved.pending?.action !== state.pending?.action
+          || JSON.stringify(saved.pending?.target) !== JSON.stringify(state.pending?.target) || (action && saved.pending)) throw new Error(failed);
         // 同一浏览器的报价复核与建单共用原锁。复核失败时尚未分配新键，原待核引用保持原样。
         if (action && prepare) {
           if (!await prepare()) return;
@@ -57,7 +67,8 @@ export function useWaitlistCommand(owner: Owner, en: boolean, onResult: (receipt
           const prepared = restore(key);
           if (prepared.blocked || prepared.pending) throw new Error(failed);
         }
-        const ref = action ? { operationId: crypto.randomUUID(), action } : saved.pending;
+        if (target && (!validTarget(target) || action !== "quote" && action !== "order")) throw new Error(failed);
+        const ref: Pending | undefined = action ? { operationId: crypto.randomUUID(), action, ...(target && { target }) } : saved.pending;
         if (!ref) throw new Error(failed);
         const storage = websiteStorage(), encoded = JSON.stringify(ref);
         if (action) storage.setItem(key, encoded);
@@ -87,7 +98,7 @@ export function useWaitlistCommand(owner: Owner, en: boolean, onResult: (receipt
           if (receipt.retryable !== false || (receipt.action === "quote" ? receipt.reason !== "selection_changed" : receipt.reason !== "order_not_accepted"))
             throw new Error(failed);
           clear();
-          onRejected();
+          onRejected(ref.target, !action, receipt.action);
           setError(receipt.action === "quote"
             ? (en ? "This option changed. Check availability again." : "原方案已变化，报价未成立，请重新查货。")
             : (en ? "The order was declined. Check availability and get a new quote." : "本次建单未成立，请重新查货并核对最新报价。"));

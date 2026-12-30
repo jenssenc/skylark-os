@@ -155,8 +155,8 @@ export function AssetAccountingReport({ context, month, params, change, navigate
   };
   const detailAmount = (row: AssetReportRow, metric: keyof AssetPeriodAmounts) => {
     const amount = row.amounts[metric];
-    return amount == null ? "—" : <Button type="link" title={t(accountingMetrics[metric]) + " · " + t("归属明细")}
-      onClick={() => open(row, undefined, metric)}>{money(amount, row.currency)}</Button>;
+    return amount == null ? t("待核实") : <Button type="link" title={t(accountingMetrics[metric]) + " · " + t("归属明细")}
+      onClick={() => open(row, undefined, metric)}><OrderMoney value={amount} currency={row.currency} /></Button>;
   };
   const at = (date: string) => new Date(date).toLocaleString(locale, { timeZone: data?.timeZone });
   const gapOptions = new Set(Object.keys(gapLabels).filter(code => kind === "lot" || !code.startsWith("lot_")));
@@ -196,7 +196,7 @@ export function AssetAccountingReport({ context, month, params, change, navigate
             onChange={event => update({ locationId: event.target.value.trim() })} />}</ListFilterItem>
       <ListFilterItem label={t("当前型号")} active={!!itemGroupId}>{items.length
         ? <Select aria-label={t("当前型号")} value={itemGroupId} allowClear showSearch={{ optionFilterProp: "label" }} placeholder={t("全部型号")}
-            options={items.map(row => ({ value: row.id, label: row.name }))} onChange={itemGroupId => update({ itemGroupId })} />
+            options={items.map(row => ({ value: row.id, label: row.name + " · " + (row.code?.trim() || row.id) }))} onChange={itemGroupId => update({ itemGroupId })} />
         : <Input allowClear value={itemGroupId ?? ""} maxLength={191} aria-label={t("型号编号")} placeholder={t("型号编号")}
             onChange={event => update({ itemGroupId: event.target.value.trim() })} />}</ListFilterItem>
       <ListFilterItem width="search" label={t("对象编号")} active={!!targetId}><Input aria-label={t("对象编号")} placeholder={t("对象编号")}
@@ -205,8 +205,7 @@ export function AssetAccountingReport({ context, month, params, change, navigate
       {!applied && <Button type="primary" disabled={!filter} onClick={() => apply()}>{t("查询")}</Button>}
     </ListFilterBar>
     {!filter && <Alert type="warning" title={t(scope.validRange ? "请核对经营汇总范围和版本" : "起止月份须按顺序选择，最多60个月")} />}
-    {kind === "lot" && !targetId && <p className="muted">{t("仅汇总当前末级批次，已拆并的原批次请按编号单独查询。")}</p>}
-    {kind === "lot" && gap === "lot_restructured" && !targetId && <Alert type="info" title={t("请输入已拆并的原批次编号，核对该批次的历史期间。")}/>}
+    {kind === "lot" && !targetId && <p className="muted">{t("期间汇总包含相关历史批次。按批次编号单查可核对该批完整记录及承接份额。")}</p>}
     {basis === "adjusted" && <p className="muted">{t("取最后一次调整版，无调整时取关期原版，未结月份列为待核。")}</p>}
     {result && expired === result && <Alert type="warning" title={t("请重新读取汇总后再导出")} action={
       <ActionButton label={t("刷新")} onAction={async () => { await query.refetch({ throwOnError: true }); setExpired(undefined); }} />} />}
@@ -269,15 +268,11 @@ export function AssetAccountingReport({ context, month, params, change, navigate
   </RecordDetailStack>;
 }
 
-function money(amount: number | null, currency: string) {
-  return amount == null ? "—" : <OrderMoney value={amount} currency={currency} />;
-}
-
 function ReportGroups({ report, compact }: { report: AssetReport; compact: boolean }) {
   const { t } = useLocale();
   // 覆盖数沿同版全筛选统计，旧结果缺省时保留待核。
   const amount = (group: AssetReport["groups"][number], metric: keyof AssetPeriodAmounts) => <DataTableText
-    primary={money(group.amounts[metric], group.currency)}
+    primary={group.amounts[metric] == null ? t("待核实") : <OrderMoney value={group.amounts[metric]} currency={group.currency} />}
     secondary={<>{t("有值 {count} / 全组 {total} 对象月", { count: group.amountPeriods?.[metric] ?? t("待核实"), total: group.periods })}<br />
       {t("全组待核 {count} 对象月", { count: group.incomplete })}</>} />;
   const details = (group: AssetReport["groups"][number]) => <RecordFacts items={[

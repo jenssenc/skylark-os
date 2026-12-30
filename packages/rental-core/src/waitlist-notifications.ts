@@ -6,10 +6,12 @@ import { postgresUtc } from "./postgres-utc";
 import type { RentalHttpApplications } from "./http-applications";
 import type { TenantIntegrationService } from "@rental-os/platform-server/tenant-integration";
 import type { RentalNotificationTemplateV1, RentalWaitlistPolicy } from "./contracts";
-import { readWaitPolicy } from "./waitlist-policy";
+import { readWaitPolicy, storedWaitPolicy } from "./waitlist-policy";
 import { requestFingerprint as hash } from "./postgres-idempotency";
 import { batchReceipt, waitFilter } from "./postgres-waitlist-read";
-import { effectiveStatus, waitNoticeObservation, waitNoticeSource, waitOrderBound, waitRow, type WaitRow, type WaitStore } from "./postgres-waitlist";
+import { effectiveStatus, waitNoticeObservation, waitNoticeSource, waitNotifyImmutableSource, waitOrderBound, waitRevisionSnapshot, waitRow, type WaitNotifyBinding, type WaitNotifyItem, type WaitRow, type WaitStore } from "./postgres-waitlist";
+import { waitObservationRevision } from "./postgres-waitlist-observations";
+import { waitKey } from "./postgres-waitlist-order";
 import { assertPlaces, waitCustomer, waitCustomerSource, type WaitActor, type WaitScope, type WaitTx } from "./waitlist-authority";
 import { waitLocations } from "./waitlist-validation";
 import { readWaitPricePreview } from "./waitlist-price-preview";
@@ -61,8 +63,10 @@ export function waitSmsKeys(body: string, schema: Record<string, unknown>) {
 const changed = () => new ConflictException("候补批次或方案已变化，请重新预览");
 interface Opportunity {
   id: string; intentId: string; revision: number; observedAt: Date; expiresAt: Date; logId: string | null;
-  previewSource: string | null; previewSize: number; reason: string | null;
+  previewSource: string | null; previewSize: number; reason: string | null; previewKey: string | null; previewBy: string | null;
+  customerId: string; locationId: string; demandKey: string; supply: number; queuedAt: Date | null; dispatchedAt: Date | null;
 }
+type PreviewMatch = WaitlistMatch & { priceSequence?: number; carrierDigest?: string | null };
 type Confirmation = { action: "notify"; input: WaitlistCommand & { locationId: string; batchKey: string } };
 function assertOperator(actor: WaitActor, locationId: string) {
   if (actor.client || actor.permission !== WAITLIST_NOTIFY) throw new ForbiddenException("缺少当前候补通知准入");
@@ -87,6 +91,26 @@ async function lockBatchLocation(tx: WaitTx, { tenantId, workspaceId }: WaitScop
   const [place] = await tx.$queryRaw<{ id: string }[]>(sql`SELECT id FROM rental_fulfillment_locations WHERE "tenantId"=${tenantId}
     AND "workspaceId"=${workspaceId} AND id=${locationId} AND status='enabled' FOR NO KEY UPDATE`);
   if (!place) throw changed();
+}
+/** 补查轮转不改变同条件通知次序。逐项查货与封批之间另一个人也能预览，
+ * 已有合格观察的前序机会不能因尚未封批而被越过。缺件、未同意、过期和已入队均不阻塞。 */
+function earlierWaitOpportunities({ tenantId, workspaceId }: WaitScope, locationId: string,
+  scope: ReturnType<typeof sql>, chosen: readonly string[]) {
+  const ids = sql`SELECT jsonb_array_elements_text(CAST(${JSON.stringify(chosen)} AS JSONB))`;
+  return sql`SELECT DISTINCT picked.id FROM rental_waitlist_intents i
+    JOIN rental_waitlist_intents picked ON picked."tenantId"=i."tenantId" AND picked."workspaceId"=i."workspaceId"
+      AND picked."locationId"=i."locationId" AND picked."demandKey"=i."demandKey"
+      AND (i."queuedAt",i.id)<(picked."queuedAt",picked.id) AND picked.id IN (${ids})
+    JOIN rental_waitlist_opportunities p ON p."tenantId"=i."tenantId" AND p."workspaceId"=i."workspaceId"
+      AND p."intentId"=i.id AND p."customerId"=i."customerId" AND p.revision=i.revision AND p.supply=i.supply
+      AND p."demandKey"=i."demandKey" AND p."locationId"=i."locationId"
+      AND p."logId" IS NULL AND p."queuedAt" IS NULL AND p."dispatchedAt" IS NULL AND p.reason IS NULL
+      AND p."expiresAt">(clock_timestamp() AT TIME ZONE 'UTC')
+    JOIN rental_waitlist_observations o ON ${waitNoticeObservation}
+    WHERE ${scope} AND i."tenantId"=${tenantId} AND i."workspaceId"=${workspaceId} AND i."locationId"=${locationId}
+      AND i.status='active' AND i.available AND NOT ${waitOrderBound} AND i.id NOT IN (${ids})
+      AND i."expiresAt">(clock_timestamp() AT TIME ZONE 'UTC') AND i.fields#>>'{consent,sms}'='true'
+      AND EXISTS (SELECT 1 ${waitCustomerSource({tenantId,workspaceId},sql`i."customerId"`)})`;
 }
 async function nextNoticeAt(tx: WaitTx, row: WaitRow, policy: RentalWaitlistPolicy, exclude?: string) {
   // 同一意向换修订、同一需求取消再登记都沿用原频率；不因换键或改偏好重新取得发送额度。
@@ -156,9 +180,69 @@ export class WaitNotifications {
   }
   private async priorBatch(tx: WaitTx, actor: WaitActor, request: Confirmation) {
     const receipt = await this.store.original(tx, actor, request.input.operationId, request);
-    if (receipt.state === "committed") return batchReceipt(this.store, tx, actor, receipt);
+    if (receipt.state === "committed") return batchReceipt(this.store, tx, actor, receipt, request);
   }
-  private async evaluate(actor: WaitActor, row: WaitRow, result: WaitlistMatch, policy: RentalWaitlistPolicy,
+  /** 保留完整原名单，复用其中仍合法的预览。这里只核原依据，不添新机会、换确认人或延长展示期。 */
+  private async retainedPreview(tx: WaitTx, actor: WaitActor, locationId: string, policy: RentalWaitlistPolicy,
+    template?: NoticeTemplate): Promise<WaitlistBatch | undefined> {
+    if (!template) return;
+    const [head] = await tx.$queryRaw<{ key: string }[]>(sql`SELECT "previewKey" AS key FROM rental_waitlist_opportunities
+      WHERE "tenantId"=${actor.tenantId} AND "workspaceId"=${actor.workspaceId} AND "locationId"=${locationId}
+        AND "previewBy"=${actor.actorId} AND "previewKey" IS NOT NULL AND "logId" IS NULL AND reason IS NULL
+        AND "expiresAt">(clock_timestamp() AT TIME ZONE 'UTC') ORDER BY "observedAt",id LIMIT 1`);
+    if (!head) return;
+    const source = sql`p."tenantId"=${actor.tenantId} AND p."workspaceId"=${actor.workspaceId}
+      AND p."locationId"=${locationId} AND p."previewKey"=${head.key} AND p."previewBy"=${actor.actorId}`;
+    const [count] = await tx.$queryRaw<{ total: number }[]>(sql`SELECT count(*)::int AS total FROM rental_waitlist_opportunities p WHERE ${source}`);
+    const scope = await waitFilter(this.store, tx, actor);
+    const rows = await tx.$queryRaw<Array<WaitRow & { orderBound: boolean; size: number; ready: boolean;
+      opportunityRevision: number; opportunitySupply: number; opportunityExpiresAt: Date; notificationStarted: boolean;
+      previewSource: string | null; result: PreviewMatch | null; phone: string | null }>>(sql`
+      SELECT i.*,${waitOrderBound} AS "orderBound",p."previewSize" AS size,p."previewSource",o.result,
+        p.revision AS "opportunityRevision",p.supply AS "opportunitySupply",p."expiresAt" AS "opportunityExpiresAt",
+        (p."logId" IS NOT NULL OR p."queuedAt" IS NOT NULL OR p."dispatchedAt" IS NOT NULL) AS "notificationStarted",
+        (p.revision=i.revision AND p.supply=i.supply AND p."demandKey"=i."demandKey" AND p."locationId"=i."locationId"
+          AND p.reason IS NULL AND p."logId" IS NULL AND p."expiresAt">(clock_timestamp() AT TIME ZONE 'UTC')) AS ready,
+        (SELECT CASE WHEN NOT a."mustChangePassword" AND trim(a."loginPhone") ~ '^[+]?[0-9][0-9 -]{5,24}$'
+            AND translate(a."loginPhone",' -','') ~ '^[+]?[0-9]{6,20}$'
+            AND translate(c.phone,' -','')=translate(a."loginPhone",' -','') THEN trim(a."loginPhone") END
+          ${waitCustomerSource(actor, sql`i."customerId"`)}) AS phone
+      FROM rental_waitlist_opportunities p JOIN rental_waitlist_intents i ON i."tenantId"=p."tenantId"
+        AND i."workspaceId"=p."workspaceId" AND i.id=p."intentId" AND i."customerId"=p."customerId"
+      LEFT JOIN rental_waitlist_observations o ON ${waitNoticeObservation}
+      WHERE ${source} AND ${scope} ORDER BY i."queuedAt",i.id LIMIT ${storedWaitPolicy(undefined).limit+1}`);
+    // 商户可以收紧上限。仍按系统最大批量核全旧名单，失权或缺原观察一律拒绝。
+    if (!rows.length || rows.length!==count.total || rows.length>storedWaitPolicy(undefined).limit
+      || rows.some(row => !row.result) || new Set(rows.map(row => row.id)).size!==rows.length) throw changed();
+    // 旧名单超限，或某项已沿新修订另行预览：整份旧键作废，不能用其余几行继续确认。
+    let valid = rows.length<=policy.limit && rows.every(row => row.size===rows.length);
+    const entries: WaitlistBatch["entries"] = [];
+    for (const row of rows) {
+      if (!valid) break;
+      const result = row.result, candidate = result && waitNoticeCandidate(result);
+      if (row.notificationStarted) { valid=false; break; }
+      // 单项已明确退出不使合法同伴丢失确认键。展示仍绑定旧轮次，恢复的新机会不混入这里。
+      const ended = row.opportunityExpiresAt.getTime()<=Date.now() ? "opportunity_expired"
+        : row.orderBound || row.revision!==row.opportunityRevision || effectiveStatus(row)!=="active" ? "intent_changed"
+        : !row.fields.consent?.sms ? "not_consented" : !row.available || row.supply!==row.opportunitySupply ? "supply_lost" : undefined;
+      if (ended) { entries.push({intentId:row.id,revision:row.opportunityRevision,eligible:false,reason:ended}); continue; }
+      if (!row.ready || !row.phone
+        || row.contactHash !== this.store.access.contactKey(actor,row.customerId,row.phone)
+        || !result || !candidate || row.previewSource !== previewSource(result,template,policy)
+        || !await waitPriceCurrent(tx,actor,result) || !await waitFrequency(tx,row,policy)
+        || !await waitSupplyUnchanged(tx,row,candidate,result.carrierDigest)) { valid = false; break; }
+      entries.push({intentId:row.id,revision:row.opportunityRevision,eligible:true});
+    }
+    if (valid) {
+      const eligible = entries.filter(entry => entry.eligible).map(entry => entry.intentId);
+      const earlier = eligible.length ? await tx.$queryRaw<{ id: string }[]>(earlierWaitOpportunities(actor,locationId,scope,eligible)) : [];
+      // 前序阻塞可能在确认前解除，不能沿同一键把预览显示为不可发的人重新放入确认名单。
+      if (eligible.length && !earlier.length) return { ...policy,locationId,batchKey:head.key,entries };
+    }
+    // 没有可复用的合法项或办理依据已变，才撤去未入队预览；机会号、原期限和已入队任务保持不变。
+    await tx.$executeRaw(sql`UPDATE rental_waitlist_opportunities p SET "previewKey"=NULL WHERE ${source} AND p."logId" IS NULL`);
+  }
+  private async evaluate(actor: WaitActor, row: WaitRow & { priceSequence: number | null; carrierDigest: string | null | undefined }, result: WaitlistMatch, policy: RentalWaitlistPolicy,
     template?: NoticeTemplate) {
     const { tenantId, workspaceId, actorId } = actor;
     return this.store.access.run(actor, async tx => {
@@ -184,22 +268,38 @@ export class WaitNotifications {
       // 有过明确中断，但上一条提醒仍在限频期：只记本次观察和下次可复核时点。
       // 不能先消耗短展示期，也不能给任何已创建的机会续期。到点仍须重查原整单。
       const blockedUntil = renewed && current.fields.consent?.sms ? await nextNoticeAt(tx, current, policy) : undefined;
-      const evidence = { ...result, withdrawal, ...(blockedUntil && { noticeAfter: blockedUntil.toISOString() }) };
+      const evidence = { ...result, priceSequence: row.priceSequence ?? undefined, carrierDigest: row.carrierDigest, withdrawal,
+        ...(blockedUntil && { noticeAfter: blockedUntil.toISOString() }) };
       const observation = await recordObservation(tx, matchInput(current), evidence, actorId, "preview");
+      if (choice && !renewed && template && current.fields.consent?.sms && contact?.phone
+        && this.store.access.contactKey(actor,row.customerId,contact.phone)===row.contactHash && await waitFrequency(tx,current,policy)) {
+        const [sealed] = await tx.$queryRaw<Opportunity[]>(sql`SELECT * FROM rental_waitlist_opportunities
+          WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND "intentId"=${row.id}
+            AND revision=${current.revision} AND supply=${current.supply} AND "customerId"=${current.customerId}
+            AND "demandKey"=${current.demandKey} AND "locationId"=${current.locationId}
+            AND "previewKey" IS NOT NULL AND "previewBy" IS NOT NULL AND "previewSize">0 AND reason IS NULL
+            AND "logId" IS NULL AND "expiresAt">(clock_timestamp() AT TIME ZONE 'UTC') FOR UPDATE`);
+        // 同方案的并发刷新只落自己的观察，不改原观察号、批次或 checkedAt；
+        // 后者也不能无故使正在做定向复核的原确认失效。原期限若已缩短则回到新预览。
+        if (sealed && sealed.previewSource===previewSource(result,template,policy)
+          && sealed.expiresAt<=current.expiresAt && sealed.expiresAt.getTime()<=Date.parse(choice.expiresAt))
+          return { reason: "opportunity_in_preview" };
+      }
       const supply = current.supply + (renewed && !blockedUntil ? 1 : 0);
       await tx.$executeRaw(sql`UPDATE rental_waitlist_intents SET "checkedAt"=${postgresUtc(observed)},supply=${supply},
         available=${choice ? !blockedUntil : !lost && current.available} WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND id=${row.id}`);
       if (!choice) {
         // 本轮已不能证明上一批未发机会仍可用，撤下其预览。暂时受限不意味着供给消失，
         // 下一次成功复核仍复用原机会和截止，不能借此重发已入队的通知。
+        const reason = result.status==="incomplete" || result.status==="unavailable" ? "notice_unavailable" : "supply_changed";
         if (current.available && !lost) await tx.$executeRaw(sql`UPDATE rental_waitlist_opportunities
-          SET reason=COALESCE(reason,'supply_changed'),"previewKey"=NULL
+          SET reason=COALESCE(reason,${reason})
           WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND "intentId"=${row.id}
             AND revision=${current.revision} AND supply=${current.supply} AND "logId" IS NULL`);
         return { reason: result.status === "available" ? "candidate_expired" : result.status };
       }
       if (renewed) {
-        if (withdrawal) await tx.$executeRaw(sql`UPDATE rental_waitlist_opportunities SET reason='supply_lost',"previewKey"=NULL
+        if (withdrawal) await tx.$executeRaw(sql`UPDATE rental_waitlist_opportunities SET reason='supply_lost'
           WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND "intentId"=${row.id} AND supply=${current.supply}
             AND "dispatchedAt" IS NULL AND reason IS NULL`);
         if (blockedUntil) return { reason: "frequency_limited" };
@@ -209,8 +309,8 @@ export class WaitNotifications {
           VALUES (${randomUUID()},${tenantId},${workspaceId},${row.id},${row.revision},${supply},${observation},${row.demandKey},
             ${row.customerId},${row.locationId},${postgresUtc(observed)},${postgresUtc(expires)})`);
       } else if (current.fields.consent?.sms) {
-        // 本人补充同意时只可复用同一队列时点、从未入队且仍有效的机会。重新查货和预览，
-        // 不改变供给轮次、原展示起点和截止，不复活暂停前的机会，也不重发已排队的任务。
+        // 本人补充同意时只可复用同一排队期、从未入队且仍有效的机会。逐份核原修订，
+        // 不能用同一毫秒的 queuedAt 跨过暂停恢复或改动后又改回的需求。原机会起点/截止不延长。
         await tx.$executeRaw(sql`UPDATE rental_waitlist_opportunities p SET revision=${current.revision},
           "observationId"=${observation},"previewKey"=NULL,"previewBy"=NULL,"previewSize"=NULL,"previewSource"=NULL,
           "expiresAt"=LEAST(p."expiresAt",${postgresUtc(current.expiresAt)},${postgresUtc(new Date(choice.expiresAt))})
@@ -218,20 +318,30 @@ export class WaitNotifications {
             AND p.supply=${supply} AND p."demandKey"=${current.demandKey} AND p.revision<${current.revision}
             AND p."logId" IS NULL AND p."queuedAt" IS NULL AND p."dispatchedAt" IS NULL
             AND p."expiresAt">(clock_timestamp() AT TIME ZONE 'UTC') AND p."observedAt"<=${postgresUtc(observed)}
-            AND EXISTS (SELECT 1 FROM rental_waitlist_revisions r WHERE r."tenantId"=p."tenantId" AND r."workspaceId"=p."workspaceId"
-              AND r."intentId"=p."intentId" AND r.revision=p.revision AND r.snapshot->>'queuedAt'=${current.queuedAt.toISOString()}
-              AND r.snapshot#>'{fields,demand}'=CAST(${JSON.stringify(current.fields.demand)} AS JSONB))`);
+            AND p."customerId"=${current.customerId} AND p."locationId"=${current.locationId}
+            AND EXISTS (SELECT 1 FROM rental_waitlist_observations o
+              JOIN rental_waitlist_revisions v ON v."tenantId"=o."tenantId" AND v."workspaceId"=o."workspaceId"
+                AND v."intentId"=o."intentId" AND v.revision=o.revision
+              WHERE ${waitNoticeObservation} AND ${waitObservationRevision({ id: sql`${current.id}`,
+                customerId: sql`${current.customerId}`, revision: sql`${current.revision}`,
+                snapshot: sql`CAST(${JSON.stringify(waitRevisionSnapshot(current))} AS JSONB)` })})`);
       }
-      const [opp] = await tx.$queryRaw<Opportunity[]>(sql`SELECT * FROM rental_waitlist_opportunities WHERE "tenantId"=${tenantId}
-        AND "workspaceId"=${workspaceId} AND "intentId"=${row.id} AND supply=${supply} FOR UPDATE`);
+      // 同一修订的候选也可能缩短办理期。封定新预览前只收紧未入队机会，
+      // 否则预览展示的期限会晚于候选，确认时必被 waitSmsVariables 拒绝；已入队原件保持不变。
+      const [opp] = await tx.$queryRaw<Opportunity[]>(sql`UPDATE rental_waitlist_opportunities p
+        SET "expiresAt"=LEAST(p."expiresAt",${postgresUtc(current.expiresAt)},${postgresUtc(new Date(choice.expiresAt))})
+        WHERE p."tenantId"=${tenantId} AND p."workspaceId"=${workspaceId} AND p."intentId"=${row.id}
+          AND p.supply=${supply} AND p.revision=${current.revision} AND p."logId" IS NULL
+        RETURNING p.*`);
       if (!opp || opp.revision !== row.revision || opp.logId || opp.expiresAt.getTime()<=Date.now()) return { reason: "no_new_opportunity" };
       const reason = !current.fields.consent?.sms ? "not_consented" : !contact?.phone ? "contact_unavailable"
         : this.store.access.contactKey(actor,row.customerId,contact.phone) !== row.contactHash ? "contact_changed"
         : !template ? "channel_unavailable" : !renewed && !await waitFrequency(tx, current, policy) ? "frequency_limited" : undefined;
+      const source = template && previewSource(result,template,policy);
       // 原机会起点/期限不动；本次未入队原因必须定位到本次真实预览，不能在回读时借用旧观察解释较新原因。
       await tx.$executeRaw(sql`UPDATE rental_waitlist_opportunities SET reason=${reason ?? null},"observationId"=${observation},"previewKey"=NULL
         WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND id=${opp.id} AND "logId" IS NULL`);
-      return { reason, id: opp.id, source: template && previewSource(result, template, policy) };
+      return { reason, id: opp.id, observationId: observation, source };
     });
   }
   async preview(actor: WaitActor, locationId: string): Promise<WaitlistBatch> {
@@ -240,14 +350,22 @@ export class WaitNotifications {
     // 缺配期间不能让同一批记录反复挤占后面的查货名额。
     const policy = await this.store.access.run(actor, tx => checkInterval(tx, actor, locationId));
     const channel = await this.channel(actor.tenantId);
+    const retained = await this.store.access.run(actor,async tx => {
+      await lockBatchLocation(tx,actor,locationId);
+      await checkInterval(tx,actor,locationId,policy);
+      return this.retainedPreview(tx,actor,locationId,policy,channel?.template);
+    });
+    if (retained) return retained;
     const rows = await this.store.access.run(actor, async tx => {
       await checkInterval(tx, actor, locationId, policy);
       const scope = await waitFilter(this.store, tx, actor);
       // 先在获权的同条件队列里计算本轮触发点，再过滤近期查过的行。新登记或补扫命中时，
-      // 排在前面且仅有旧缺货观察的人也要复核。复核过本轮的行不反复占据有限批次。
+      // 排在前面且仅有旧缺货观察的人也要复核。补查按已落库的整单预览轮转；
+      // checkedAt 会被补扫清空，pending/限频待核也不能每轮都将同一前段置为无穷优先。
       const cutoff = beforeMinutes(policy.intervalMinutes);
-      return tx.$queryRaw<Array<WaitRow & { activeCustomer: boolean }>>(sql`WITH RECURSIVE waiting AS MATERIALIZED (
-        SELECT i.id,i.revision,i."demandKey",i."queuedAt",i."checkedAt",p.id IS NOT NULL AS pending,
+      const pending = await tx.$queryRaw<Array<WaitRow & { activeCustomer: boolean; priceSequence: number | null }>>(sql`WITH RECURSIVE waiting AS MATERIALIZED (
+        SELECT i.id,i.revision,i."demandKey",i."queuedAt",i."checkedAt",attempt."previewedAt",p.id IS NOT NULL AS pending,
+          p.id IS NOT NULL AND p."previewKey" IS NULL AS unsealed,
           deferred."readyAt"<=(statement_timestamp() AT TIME ZONE 'UTC') AS ready,deferred.recheck,
           NOT i.available AND i.fields->'consent'->>'sms'='true' AS revisit,
           -- 已有轮次仍要巡检中断，sweptAt 会定期前移，但本身不代表又恢复一次。
@@ -257,6 +375,15 @@ export class WaitNotifications {
             WHEN deferred.recheck THEN i."checkedAt"
             WHEN deferred."readyAt"<=(statement_timestamp() AT TIME ZONE 'UTC') THEN deferred."readyAt" END AS wake
         FROM rental_waitlist_intents i
+        LEFT JOIN LATERAL (
+          -- 仅作本修订的续读位置，不作供给或发送许可；定向确认不能推进整单补查的位置。
+          -- 原观察持久化后即便本轮到达总时限或进程重启，后续未查意向仍先于刚查过的行。
+          SELECT o."observedAt" AS "previewedAt" FROM rental_waitlist_observations o
+          WHERE o."tenantId"=i."tenantId" AND o."workspaceId"=i."workspaceId" AND o."intentId"=i.id
+            AND o.revision=i.revision AND o."customerId"=i."customerId" AND o."demandKey"=i."demandKey"
+            AND o.source='preview' AND o.result->>'observationScope' IS DISTINCT FROM 'candidate'
+          ORDER BY o."observedAt" DESC LIMIT 1
+        ) attempt ON TRUE
         LEFT JOIN rental_waitlist_opportunities p ON p."tenantId"=i."tenantId" AND p."workspaceId"=i."workspaceId"
           AND p."intentId"=i.id AND p.revision=i.revision AND p.supply=i.supply AND p."customerId"=i."customerId" AND p."demandKey"=i."demandKey"
           AND (p.reason IS NULL OR (${!!channel} AND p.reason='channel_unavailable'))
@@ -287,40 +414,57 @@ export class WaitNotifications {
       ), ${waitPreviewChanges(actor, cutoff)}, ranked AS (
         SELECT w.*,c.changed,
           MAX(CASE WHEN c.changed THEN c.wake ELSE w.wake END)
-            OVER (PARTITION BY "demandKey") AS latest,
-          MIN(CASE WHEN pending OR ready OR recheck OR "checkedAt" IS NULL OR c.changed THEN TIMESTAMP '-infinity' ELSE "checkedAt" END)
-            OVER (PARTITION BY "demandKey") AS priority FROM waiting w LEFT JOIN probed c ON c.id=w.id
-      ), batch AS (
-        SELECT id,priority,"queuedAt" FROM ranked WHERE pending OR ready OR recheck OR changed OR "checkedAt" IS NULL
+            OVER (PARTITION BY "demandKey") AS latest FROM waiting w LEFT JOIN probed c ON c.id=w.id
+      ), due_preview AS (
+        SELECT id,"demandKey","queuedAt",COALESCE("previewedAt",TIMESTAMP '-infinity') AS turn,
+          (unsealed OR revisit AND (changed OR ready OR recheck OR "checkedAt" IS NULL OR "checkedAt"<latest)) AS awakened
+        FROM ranked
+        WHERE pending OR ready OR recheck OR changed OR "checkedAt" IS NULL
           OR "checkedAt"<${cutoff}
           OR (revisit AND "checkedAt"<latest)
+      ), batch AS (
+        -- 新人从未查过，不能只凭其补查位置越过同条件刚被唤醒的前序人。
+        -- 仅本轮待核者借用后序的查货位置；已经查过仍缺货的、他人已封批的，继续正常轮转。
+        SELECT id,"queuedAt",CASE WHEN awakened THEN MIN(turn) FILTER (WHERE awakened) OVER (
+          PARTITION BY "demandKey" ORDER BY "queuedAt" DESC,id DESC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
+          ELSE turn END AS priority FROM due_preview
         ORDER BY priority,"queuedAt",id LIMIT ${policy.limit * 3}
-      ) SELECT i.*,EXISTS (SELECT 1 ${waitCustomerSource(actor, sql`i."customerId"`)}) AS "activeCustomer"
+      ) SELECT i.*,EXISTS (SELECT 1 ${waitCustomerSource(actor, sql`i."customerId"`)}) AS "activeCustomer",
+          (SELECT MAX(sequence) FROM rental_price_versions WHERE "tenantId"=${actor.tenantId} AND "workspaceId"=${actor.workspaceId}) AS "priceSequence"
         FROM batch b JOIN rental_waitlist_intents i ON i.id=b.id
         AND i."tenantId"=${actor.tenantId} AND i."workspaceId"=${actor.workspaceId}
         ORDER BY b.priority,b."queuedAt",b.id`);
+      const carrier = pending.length ? await waitCarrierBasis(tx,actor,pending) : new Map<string,string | null>();
+      return pending.map(row => ({ ...row,carrierDigest:carrier.get(row.id) }));
     });
-    const entries: WaitlistBatch["entries"] = [], accepted: { id: string; source: string; intentId: string; revision: number }[] = [];
+    const entries: WaitlistBatch["entries"] = [], accepted: { id: string; observationId: string; source: string; intentId: string; revision: number }[] = [];
     const deadline = Date.now() + 12000;
     for (const row of rows) {
       if (accepted.length >= policy.limit || Date.now() >= deadline) break;
       if (effectiveStatus(row) !== "active") continue;
       // 客户资格已失效时不进入原报价。只记本次资格受限，不据此判断缺货，员工失权仍终止整批。
-      const result: WaitlistMatch = row.activeCustomer ? await this.match(matchInput(row)) : {
-        observedAt: new Date().toISOString(), status: "restricted", complete: false, candidates: [], shortages: [],
-        reasons: ["资格、品类规则或原报价依据受限，请重新核对"]
-      };
-      const { id, source, reason } = await this.evaluate(actor, row, result, policy, channel?.template);
-      if (id && source && !reason) accepted.push({ id, source, intentId: row.id, revision: row.revision });
-      entries.push({ intentId: row.id, revision: row.revision, eligible: !!id && !!source && !reason, reason });
+      const attemptedAt = new Date().toISOString();
+      const result: WaitlistMatch = row.activeCustomer ? await this.match(matchInput(row)).catch(error => {
+        if (!(error instanceof ServiceUnavailableException)) throw error;
+        // 原读口明确不可用仍留一次失败观察，下一轮才能续到后面的人；不推断缺货，不取消原机会或自动发信。
+        return { observedAt: attemptedAt, status: "unavailable" as const, complete: false, candidates: [], shortages: [],
+          reasons: ["本次整单查货暂不可核实，请保留原需求稍后复核"] };
+      }) : { observedAt: attemptedAt, status: "restricted", complete: false, candidates: [], shortages: [],
+        reasons: ["资格、品类规则或原报价依据受限，请重新核对"] };
+      const { id, observationId, source, reason } = await this.evaluate(actor, row, result, policy, channel?.template);
+      if (id && observationId && source && !reason) accepted.push({ id, observationId, source, intentId: row.id, revision: row.revision });
+      entries.push({ intentId: row.id, revision: row.revision, eligible: !!id && !!observationId && !!source && !reason, reason });
     }
     return this.store.access.run(actor, async tx => {
       await lockBatchLocation(tx, actor, locationId);
       await checkInterval(tx, actor, locationId, policy);
+      // 另一份同人预览可能在本次整单查货期间先封定。优先回到完整原批次，不重绑其中几项。
+      const retained = await this.retainedPreview(tx,actor,locationId,policy,channel?.template);
+      if (retained) return retained;
       // 逐项查货完成后再封定可展示范围。复核期间只允许剔除已失效的机会；权限收窄则不返回残缺名单。
       const scope = await waitFilter(this.store, tx, actor);
-      const visible = await tx.$queryRaw<Array<{ id: string; revision: number; opportunity: string | null }>>(sql`
-        SELECT i.id,i.revision,p.id AS opportunity FROM rental_waitlist_intents i
+      const visible = await tx.$queryRaw<Array<{ id: string; revision: number; opportunity: string | null; observationId: string | null }>>(sql`
+        SELECT i.id,i.revision,p.id AS opportunity,p."observationId" FROM rental_waitlist_intents i
         LEFT JOIN rental_waitlist_opportunities p ON p."tenantId"=i."tenantId" AND p."workspaceId"=i."workspaceId"
           AND p."intentId"=i.id AND p.revision=i.revision AND p.supply=i.supply AND p."customerId"=i."customerId"
           AND i.status='active' AND i.available AND i."locationId"=${locationId} AND NOT ${waitOrderBound}
@@ -330,45 +474,71 @@ export class WaitNotifications {
         ORDER BY i."queuedAt",i.id FOR SHARE OF i`);
       if (visible.length !== entries.length) throw changed();
       const latest = new Map(visible.map(row => [row.id, row]));
-      const eligible = accepted.filter(entry => latest.get(entry.intentId)?.opportunity === entry.id
+      // 多份预览可以先后复查同一机会。封批只认本次保存的观察，不能将旧 source 配给较新观察并覆盖其批次。
+      const current = accepted.filter(entry => latest.get(entry.intentId)?.opportunity === entry.id
+        && latest.get(entry.intentId)?.observationId === entry.observationId
         && latest.get(entry.intentId)?.revision === entry.revision);
+      // 未查过的后序项可以先得到查货结果，但不能越过另一份有效预览中的同条件前序人。
+      // 单项暂缓不拖垮本批其他条件的合格项；确认事务还会沿同一原记录再核一次。
+      const predecessors = current.length ? await tx.$queryRaw<{ id: string }[]>(
+        earlierWaitOpportunities(actor, locationId, scope, current.map(entry => entry.intentId))) : [];
+      const blocked = new Set(predecessors.map(row => row.id));
+      const eligible = current.filter(entry => !blocked.has(entry.intentId));
       const batchKey = hash([actor.tenantId, actor.workspaceId, actor.actorId, locationId, policy, eligible, randomUUID()]);
       for (const entry of eligible) {
         if (await tx.$executeRaw(sql`UPDATE rental_waitlist_opportunities SET "previewKey"=${batchKey},"previewBy"=${actor.actorId},
           "previewSource"=${entry.source},"previewSize"=${eligible.length} WHERE "tenantId"=${actor.tenantId} AND "workspaceId"=${actor.workspaceId}
           AND id=${entry.id} AND "intentId"=${entry.intentId} AND revision=${entry.revision}
+          AND "observationId"=${entry.observationId}
           AND "logId" IS NULL AND reason IS NULL AND "expiresAt">(clock_timestamp() AT TIME ZONE 'UTC')`) !== 1) throw changed();
       }
       return { ...policy, locationId, batchKey, entries: entries.map(entry => entry.eligible && !eligible.some(p => p.intentId === entry.intentId)
-        ? { ...entry, eligible: false, reason: "intent_changed" } : entry) };
+        ? { ...entry, eligible: false, reason: blocked.has(entry.intentId) ? "earlier_opportunity_pending" : "intent_changed" } : entry) };
     });
   }
   async notify(actor: WaitActor, input: Confirmation["input"]) {
-    const { operationId, locationId, batchKey } = input, { tenantId, workspaceId, actorId } = actor;
-    assertOperator(actor, locationId);
+    assertOperator(actor, input.locationId);
     const request: Confirmation = { action: "notify", input };
+    try { return await this.confirmBatch(actor, request); }
+    catch (error) {
+      if (!(error instanceof ConflictException)) throw error;
+      // 同键请求可能在预备后才排到地点锁；首个提交已使旧预览或批次间隔失效。
+      // 退出失败事务后只核原号，避免把已入队显示成未办理；不放宽间隔、不再执行发送。
+      const receipt = await this.store.access.run(actor, tx => this.priorBatch(tx, actor, request));
+      if (receipt) return receipt;
+      throw error;
+    }
+  }
+  private async confirmBatch(actor: WaitActor, request: Confirmation) {
+    const { operationId, locationId, batchKey } = request.input, { tenantId, workspaceId, actorId } = actor;
     const preparation = await this.store.access.run(actor, async tx => {
       // 同一员工的写请求沿成员身份锁串行。原号和批次间隔须在同一锁期裁定。
       const receipt = await this.priorBatch(tx, actor, request);
       if (receipt) return { receipt };
       const policy = await checkInterval(tx, actor, locationId);
       const scope = await waitFilter(this.store, tx, actor);
-      const preview = await tx.$queryRaw<Array<WaitRow & { orderBound: boolean; opportunityId: string; previewSize: number; previewSource: string;
+      const preview = await tx.$queryRaw<Array<WaitRow & { orderBound: boolean; ready: boolean; opportunityId: string; opportunityExpiresAt: Date;
+        opportunityRevision: number; opportunitySupply: number; opportunityDemandKey: string; previewSize: number; previewSource: string;
         previewMatch: WaitlistMatch | null }>>(sql`
-        SELECT i.*,${waitOrderBound} AS "orderBound",p.id AS "opportunityId",p."previewSize",p."previewSource",o.result AS "previewMatch" FROM rental_waitlist_intents i
+        SELECT i.*,${waitOrderBound} AS "orderBound",p.id AS "opportunityId",p."expiresAt" AS "opportunityExpiresAt",
+          p.revision AS "opportunityRevision",p.supply AS "opportunitySupply",p."demandKey" AS "opportunityDemandKey",
+          p."previewSize",p."previewSource",o.result AS "previewMatch",
+          (p.revision=i.revision AND p.supply=i.supply AND p."demandKey"=i."demandKey" AND p."locationId"=i."locationId"
+            AND i.status='active' AND i.available AND i.fields#>>'{consent,sms}'='true'
+            AND i."expiresAt">(clock_timestamp() AT TIME ZONE 'UTC') AND p."expiresAt">(clock_timestamp() AT TIME ZONE 'UTC')
+            AND p."logId" IS NULL AND p.reason IS NULL AND EXISTS (SELECT 1 ${waitCustomerSource(actor, sql`i."customerId"`)})) AS ready
+        FROM rental_waitlist_intents i
         JOIN rental_waitlist_opportunities p ON p."tenantId"=i."tenantId" AND p."workspaceId"=i."workspaceId" AND p."intentId"=i.id
-          AND p."customerId"=i."customerId" AND p."locationId"=i."locationId"
-          AND p.revision=i.revision AND p.supply=i.supply AND p."demandKey"=i."demandKey"
+          AND p."customerId"=i."customerId"
         LEFT JOIN rental_waitlist_observations o ON ${waitNoticeObservation}
-        WHERE ${scope} AND i.status='active' AND i."expiresAt">(clock_timestamp() AT TIME ZONE 'UTC')
-          AND i."locationId"=${locationId} AND p."previewKey"=${batchKey} AND p."previewBy"=${actorId}
-          AND EXISTS (SELECT 1 ${waitCustomerSource(actor, sql`i."customerId"`)})
-          AND p."logId" IS NULL AND p.reason IS NULL AND p."expiresAt">(clock_timestamp() AT TIME ZONE 'UTC')
+        WHERE ${scope} AND p."locationId"=${locationId} AND p."previewKey"=${batchKey} AND p."previewBy"=${actorId}
         ORDER BY i."queuedAt",i.id LIMIT ${policy.limit+1}`);
-      if (!preview.length || preview.length > policy.limit || preview.some(p => p.previewSize !== preview.length)) throw changed();
-      // 先核完整原批次，再隔离后来发现的订单绑定。缺原选择/收据不能当作未成交，
-      // 也不能让一项异常占住其他人的确认；原批次已缺项或权限收窄仍整批拒绝，不猜清单。
-      const pending = preview.filter(row => !row.orderBound);
+      if (!preview.length || preview.length > policy.limit || preview.some(p => p.previewSize !== preview.length)
+        || new Set(preview.map(row => row.id)).size!==preview.length
+        || new Set(preview.map(row => row.opportunityId)).size!==preview.length) throw changed();
+      // 先核完整原批次，再剔除已明确结束的项。不能先用状态/截止过滤再把部分过期误判成原名单缺失。
+      // 缺原选择/收据仍不当作未成交；真正缺项或权限收窄仍整批拒绝，不猜清单。
+      const pending = preview.filter(row => row.ready && !row.orderBound);
       if (!pending.length) throw changed();
       const version = await tx.rentalPriceVersion.findFirst({ where: { tenantId, workspaceId },
         orderBy: { sequence: "desc" }, select: { sequence: true } });
@@ -388,6 +558,8 @@ export class WaitNotifications {
     const { context, template } = channel;
     const verified: Array<{ row: typeof rows[number]; result: WaitlistMatch }> = [];
     for (const row of pending) {
+      // 前一项查货可能已跨过本项的原截止；明确到期只撤去这一项，不把整批显示成来源冲突。
+      if (row.opportunityExpiresAt.getTime()<=Date.now()) continue;
       // 批次只确认其原观察中已展示的方案。原方案即使不再位于有限搜索的前列，也不能改选或误报缺货。
       const originalMatch = row.previewMatch, selected = originalMatch && waitNoticeCandidate(originalMatch);
       if (!originalMatch || !selected || previewSource(originalMatch, template, policy) !== row.previewSource) throw changed();
@@ -403,7 +575,8 @@ export class WaitNotifications {
           if (current.customerId !== row.customerId) throw changed();
           await this.store.access.visible(tx, actor, current.customerId, waitLocations(current.fields.demand));
           return { ended: current.orderBound || current.orderId !== null || current.revision !== row.revision
-            || effectiveStatus(current) !== "active" || !current.fields.consent?.sms };
+            || effectiveStatus(current) !== "active" || !current.fields.consent?.sms || !current.available || current.supply!==row.supply
+            || row.opportunityExpiresAt.getTime()<=Date.now() };
         });
         if (recheck.receipt) return recheck.receipt;
         // 可能正是本人刚转单占走了原库存。以当前意向绑定为依据撤去该项，
@@ -419,42 +592,74 @@ export class WaitNotifications {
     return this.store.access.run(actor, tx => this.store.command(tx, actor, operationId, request, async () => {
       // 登记新意向会先锁客户、再由地点外键取锁。按稳定顺序锁定本批客户，再取地点锁；
       // 实际办理仍按预览的队列顺序，不能用取锁顺序重排或越过单项复验。
-      const contacts = new Map<string, Awaited<ReturnType<typeof waitCustomer>>>();
+      const contacts = new Map<string, Awaited<ReturnType<typeof waitCustomer>> | undefined>();
       for (const customerId of [...new Set(verified.map(({ row }) => row.customerId))].sort())
-        contacts.set(customerId, await waitCustomer(tx, actor, customerId));
+        contacts.set(customerId, await waitCustomer(tx, actor, customerId).catch(error => {
+          if (error instanceof ForbiddenException) return undefined;
+          throw error;
+        }));
       await lockBatchLocation(tx, actor, locationId);
       await checkInterval(tx, actor, locationId, policy);
       await channel.lock(tx);
       // 单项结束可以剔除，但原批次的当前可见范围不能因此少核；包括准备时已绑定而未再查货的行。
       const scope = await waitFilter(this.store, tx, actor);
-      const [readable] = await tx.$queryRaw<{ total: number }[]>(sql`SELECT count(*)::int AS total FROM rental_waitlist_intents i
-        WHERE ${scope} AND i.id IN (SELECT jsonb_array_elements_text(CAST(${JSON.stringify(rows.map(row => row.id))} AS JSONB)))`);
-      if (readable?.total !== rows.length) throw changed();
+      const readable = await tx.$queryRaw<Array<WaitRow & { orderBound: boolean }>>(sql`SELECT i.*,${waitOrderBound} AS "orderBound" FROM rental_waitlist_intents i
+        WHERE ${scope} AND i.id IN (SELECT jsonb_array_elements_text(CAST(${JSON.stringify(rows.map(row => row.id))} AS JSONB)))
+        ORDER BY i.id FOR UPDATE OF i`);
+      if (readable.length !== rows.length || rows.some(row => !readable.some(current => current.id===row.id && current.customerId===row.customerId)))
+        throw changed();
+      // 先按稳定的意向→机会锁序核全原名单。不能先过滤 reason/当前 supply 再把明确失效当成缺证，
+      // 也不能在供给恢复时把同意向的新机会替补进旧确认。缺原机会、换批次或已入队均只回查原号。
+      const original = await tx.$queryRaw<Opportunity[]>(sql`SELECT * FROM rental_waitlist_opportunities
+        WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND "locationId"=${locationId}
+          AND "previewKey"=${batchKey} AND "previewBy"=${actorId}
+          AND id IN (SELECT jsonb_array_elements_text(CAST(${JSON.stringify(rows.map(row => row.opportunityId))} AS JSONB)))
+        ORDER BY id FOR UPDATE`);
+      const originals = new Map(original.map(op => [op.id,op]));
+      if (original.length!==rows.length || rows.some(row => {
+        const op = originals.get(row.opportunityId);
+        return !op || op.intentId!==row.id || op.customerId!==row.customerId || op.revision!==row.opportunityRevision
+          || op.supply!==row.opportunitySupply || op.demandKey!==row.opportunityDemandKey || op.previewSize!==rows.length
+          || op.previewSource!==row.previewSource || op.logId!==null || op.queuedAt!==null || op.dispatchedAt!==null;
+      })) throw changed();
       const specifications = await lockWaitSpecifications(tx,this.core,actor);
-      const batchId = randomUUID();
-      const queued: string[] = [];
+      const currents = new Map(readable.map(row => [row.id,row]));
+      const remaining: Array<typeof verified[number] & { current: WaitRow & { orderBound: boolean }; op: Opportunity }> = [];
       for (const { row, result } of verified) {
         const contact = contacts.get(row.customerId);
-        const current = await waitRow(tx, actor, row.id, true);
-        if (!contact || current.customerId !== row.customerId) throw changed();
+        const current = currents.get(row.id), op = originals.get(row.opportunityId);
+        if (!current || !op || current.customerId !== row.customerId) throw changed();
         await this.store.access.visible(tx, actor, current.customerId, waitLocations(current.fields.demand));
         // 查货与最终确认之间可转单、撤回同意或结束意向。当前范围仍逐项核验，
         // 已失效项只撤去本次新通知资格，不回滚其他合法项，也不覆盖任何原运输事实。
-        if (current.orderBound || current.orderId !== null || current.revision !== row.revision
+        if (!contact || current.orderBound || current.orderId !== null || current.revision !== row.revision || !current.available || current.supply !== row.supply
           || effectiveStatus(current) !== "active" || !current.fields.consent?.sms) continue;
-        const [op] = await tx.$queryRaw<Opportunity[]>(sql`SELECT * FROM rental_waitlist_opportunities WHERE "tenantId"=${tenantId}
-          AND "workspaceId"=${workspaceId} AND "intentId"=${row.id} AND id=${row.opportunityId} AND "previewKey"=${batchKey}
-          AND "previewBy"=${actorId} AND "logId" IS NULL AND reason IS NULL AND supply=${current.supply} FOR UPDATE`);
+        if (op.expiresAt.getTime()<=Date.now()) continue;
+        remaining.push({row,result,current,op});
+      }
+      // 失效项的同意向新机会可成为别人的有效前序，但不能替补进旧批次。
+      // 先逐项过滤被挡者，避免把混合条件中其他合法项也整批回滚；提交末尾仍复核前序。
+      const predecessors = remaining.length ? await tx.$queryRaw<{ id: string }[]>(
+        earlierWaitOpportunities(actor,locationId,scope,remaining.map(({row}) => row.id))) : [];
+      const blocked = new Set(predecessors.map(row => row.id));
+      const batchId = randomUUID();
+      const queued: string[] = [];
+      const queuedLocations = new Set<string>();
+      for (const {row,result,current,op} of remaining) {
+        const contact = contacts.get(row.customerId);
+        if (!contact) throw changed();
+        if (blocked.has(row.id) || effectiveStatus(current)!=="active" || op.expiresAt.getTime()<=Date.now()) continue;
         const candidate = waitNoticeCandidate(result);
         const observed = new Date(result.observedAt);
-        if (!op || !candidate || current.orderBound || !current.available || current.supply !== row.supply
+        if (op.reason!==null || !candidate || current.orderBound || !current.available || current.supply !== row.supply
           || op.revision !== current.revision || op.previewSize !== rows.length || op.observedAt > observed
           || current.checkedAt && current.checkedAt > observed || op.previewSource !== previewSource(result, template, policy) || op.expiresAt.getTime()<=Date.now()
           || !current.fields.consent?.sms || !contact.phone || current.contactHash !== this.store.access.contactKey(actor, current.customerId, contact.phone)
           || !await waitFrequency(tx, current, policy)) throw changed();
         specifications(matchInput(current),candidate,Math.min(current.expiresAt.getTime(),op.expiresAt.getTime(),Date.parse(candidate.expiresAt)));
         // 机会起点不随确认平移，实际发送依据单独定位到本次复查。
-        const evidence = { ...result, priceSequence, carrierDigest: carrier.get(row.id) };
+        // 只在内部定向凭证保存原幂等键，供派发者沿唯一索引核对批准的逐项名单。
+        const evidence = { ...result, priceSequence, carrierDigest: carrier.get(row.id), approvalKey: waitKey(actor, operationId) };
         if (await waitRecordedLoss(tx, current, observed) || !await waitPriceCurrent(tx, actor, evidence)
           || !await waitSupplyUnchanged(tx, current, candidate, evidence.carrierDigest)) throw changed();
         const observation = await recordObservation(tx, matchInput(current), evidence, actorId, "preview", undefined, "candidate");
@@ -473,26 +678,39 @@ export class WaitNotifications {
           WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND id=${op.id} AND "logId" IS NULL
           AND (clock_timestamp() AT TIME ZONE 'UTC')<${postgresUtc(expiresAt)}`) !== 1) throw changed();
         queued.push(current.id);
+        for (const place of waitLocations(current.fields.demand)) queuedLocations.add(place);
       }
       if (!queued.length) throw changed();
       // 本批的 logId 已在同一事务中写入。只反查仍待确认的有效预览，不能把缺件、未同意或已通知
       // 的前序客户算作阻塞，也不能默默把另一批人塞进确认范围。冲突时原批次整笔回滚，不派发。
-      const [earlier] = await tx.$queryRaw<{ id: string }[]>(sql`SELECT i.id FROM rental_waitlist_intents i
-        JOIN rental_waitlist_intents picked ON picked."tenantId"=i."tenantId" AND picked."workspaceId"=i."workspaceId"
-          AND picked."locationId"=i."locationId" AND picked."demandKey"=i."demandKey"
-          AND (i."queuedAt",i.id)<(picked."queuedAt",picked.id)
-          AND picked.id IN (SELECT jsonb_array_elements_text(CAST(${JSON.stringify(queued)} AS JSONB)))
-        JOIN rental_waitlist_opportunities p ON p."tenantId"=i."tenantId" AND p."workspaceId"=i."workspaceId"
-          AND p."intentId"=i.id AND p."customerId"=i."customerId" AND p.revision=i.revision AND p.supply=i.supply
-          AND p."previewKey" IS NOT NULL AND p."logId" IS NULL AND p.reason IS NULL
-          AND p."expiresAt">(clock_timestamp() AT TIME ZONE 'UTC')
-        JOIN rental_waitlist_observations o ON ${waitNoticeObservation}
-        WHERE ${scope} AND i."locationId"=${locationId} AND i.status='active' AND i.available AND NOT ${waitOrderBound}
-          AND i."expiresAt">(clock_timestamp() AT TIME ZONE 'UTC') AND i.fields#>>'{consent,sms}'='true' LIMIT 1`);
+      const [earlier] = await tx.$queryRaw<{ id: string }[]>(sql`${earlierWaitOpportunities(actor, locationId, scope, queued)} LIMIT 1`);
       if (earlier) throw changed();
-      return { locations: [...new Set(rows.flatMap(row => waitLocations(row.fields.demand)))],
+      // 收据只计本次实际入队的原机会。对照原通知任务核人数与逐项身份，
+      // 被剔除项、新轮次机会或别人的任务都不能混入本次批次收据。
+      const queuedRows = await tx.$queryRaw<Array<Omit<WaitNotifyItem,"sourceHash"> & {immutableSource: unknown}>>(sql`
+        SELECT p."intentId",p."customerId",p.revision,p.id AS "opportunityId",o.id AS "observationId",l.id AS "logId",
+          ${waitNotifyImmutableSource} AS "immutableSource"
+        FROM rental_waitlist_opportunities p JOIN rental_notification_logs l ON ${waitNoticeSource}
+        JOIN rental_waitlist_revisions r ON r."tenantId"=p."tenantId" AND r."workspaceId"=p."workspaceId" AND r."intentId"=p."intentId" AND r.revision=p.revision
+        JOIN rental_waitlist_observations o ON ${waitNoticeObservation}
+        WHERE p."tenantId"=${tenantId} AND p."workspaceId"=${workspaceId} AND p."batchId"=${batchId}
+          AND p."previewKey"=${batchKey} AND p."previewBy"=${actorId} AND p."approvedBy"=${actorId}
+          AND p."queuedAt" IS NOT NULL AND p."dispatchedAt" IS NULL AND p.reason IS NULL AND l.status='queued'`);
+      if (queuedRows.length!==queued.length || new Set(queuedRows.map(row => row.intentId)).size!==queued.length
+        || new Set(queuedRows.map(row => row.logId)).size!==queued.length || new Set(queuedRows.map(row => row.observationId)).size!==queued.length
+        || queuedRows.some(row => !queued.includes(row.intentId) || originals.get(row.opportunityId)?.intentId!==row.intentId))
+        throw changed();
+      const sources = new Map(queuedRows.map(row => [row.intentId,row]));
+      const notification: WaitNotifyBinding = {version:1,confirmation:{locationId,batchKey,
+        ...(request.input.reason!==undefined ? {reason:request.input.reason} : {})},items:queued.map(intentId => {
+        const source = sources.get(intentId);
+        if (!source) throw changed();
+        return {intentId,customerId:source.customerId,revision:source.revision,opportunityId:source.opportunityId,
+          observationId:source.observationId,logId:source.logId,sourceHash:hash(source.immutableSource)};
+      })};
+      return { locations: [...queuedLocations],notification,
         receipt: { state: "committed", action: "notify", batchId, operationId, opportunities: queued.length } };
-    }).then(receipt => batchReceipt(this.store, tx, actor, receipt)));
+    }).then(receipt => batchReceipt(this.store, tx, actor, receipt, request)));
   }
   async open(actor: WaitActor, input: WaitlistCommand & { opportunityId: string }) {
     if (!actor.client) throw new ForbiddenException();
@@ -516,7 +734,13 @@ export class WaitNotifications {
     if (source.receipt) return source.receipt;
     // 消息只定位本人原记录，不继续使用发信时的候选。和主动查询一样，在原客户锁外查货。
     const { op, demand } = source;
-    const result = demand && source.available ? await this.match(demand) : undefined;
+    const attemptedAt = new Date().toISOString();
+    const result = demand && source.available ? await this.match(demand).catch(error => {
+      // 临时查货失败不抹掉本人已打开的事实；仍须重新入原会话、复核范围及当前修订。
+      if (!(error instanceof ServiceUnavailableException)) throw error;
+      return { observedAt: attemptedAt, status: "unavailable" as const, complete: false, candidates: [], shortages: [],
+        reasons: ["暂时无法核实整单供给，请在本人候补中重新查货"] };
+    }) : undefined;
     return this.store.access.run(actor, tx => this.store.command(tx, actor, operationId, request, async () => {
       const row = await waitRow(tx, actor, op.intentId, true);
       if (row.customerId !== actorId) throw new NotFoundException("提醒来源不可用");
@@ -525,8 +749,14 @@ export class WaitNotifications {
         const current = await this.store.access.currentDemand(tx, actor, actorId, row.fields.demand);
         const observation: WaitlistMatch | undefined = current ? result : { observedAt: new Date().toISOString(),
           status: "unsupported", complete: true, reasons: ["候补地点、商品或地址不可用，请重新选择"], candidates: [], shortages: [] };
-        if (observation && (!row.observation || row.observation.observedAt < observation.observedAt))
-          await recordObservation(tx, demand, observation, actorId, "personal");
+        if (observation && (!row.observation || row.observation.observedAt < observation.observedAt)) {
+          // 摘要只保留原样库存；查货期间的更新也可能是定向确认或不可核实的观察。
+          // 持意向锁时若有更新，保留其原件和本次打开，不让旧查货覆盖它或回滚打开收据。
+          const [newer] = await tx.$queryRaw<{ id: string }[]>(sql`SELECT id FROM rental_waitlist_observations
+            WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND "intentId"=${row.id} AND revision=${row.revision}
+              AND "observedAt">=${postgresUtc(new Date(observation.observedAt))} LIMIT 1`);
+          if (!newer) await recordObservation(tx, demand, observation, actorId, "personal");
+        }
       }
       // 旧消息仍可定位最新状态，但不能办理旧修订或恢复过期机会。只记本人实际打开，不推断送达。
       if (await tx.$executeRaw(sql`UPDATE rental_waitlist_opportunities p SET "openedAt"=COALESCE(p."openedAt",(clock_timestamp() AT TIME ZONE 'UTC'))

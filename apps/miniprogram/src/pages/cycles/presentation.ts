@@ -1,0 +1,43 @@
+/** 周期方案和账单的只读展示，不汇总、不补算原金额。 */
+import type { RentalCycleAgreement } from "@rental-os/rental-core/clients/miniprogram";
+import { formatMoney } from "../../core/money";
+import { formatBusinessDateTime, zoneSupported } from "../../core/time";
+export const cycleStatuses = { draft: "协议草稿", active: "协议已生效", withdrawn: "协议已撤回" };
+const collections = { unknown: "收款待核", unpaid: "本期未收款", partial: "本期部分收款", settled: "本期已结清", excess: "本期超收待处理" };
+const cadences = { fixed_days: "固定日数", calendar_month: "自然月", calendar_quarter: "自然季", monthly_anniversary: "起租日按月周年", yearly_anniversary: "起租日按年周年" };
+const reviews = { original_changed: "原订单已变化，请核对原单", original_cancelled: "原单已撤，账期及收退记录继续保留",
+  funding_pending: "原资金尚待核对", allocation_pending: "原款存在待分配份额" };
+export function cycleMoney(value: unknown, currency: string) {
+  return typeof value === "number" && Number.isFinite(value) && currency ? formatMoney(value, currency) + " " + currency : "待核实";
+}
+export function presentCycle(view: RentalCycleAgreement) {
+  const { plan } = view, money = (value: unknown) => cycleMoney(value, view.currency);
+  const at = (value: string) => !Number.isFinite(Date.parse(value)) ? "待核实"
+    : zoneSupported(plan.timeZone) ? formatBusinessDateTime(value, plan.timeZone) : value;
+  return { title: cycleStatuses[view.status], facts: ["协议编号 " + view.agreementId, "原协议修订 " + view.revision,
+    "核对时点 " + at(view.observedAt), "营业时区 " + plan.timeZone, "原报价 " + plan.quoteNo + " · " + view.quoteId,
+    "原报价有效至 " + at(plan.expiresAt), "有限承诺租期 " + at(plan.startAt) + " 至 " + at(plan.endAt),
+    "原领取地点编号 " + plan.locationId, plan.terms.pricing === "installments" ? "整段租金分期收款" : "逐周期形成租金",
+    cadences[plan.terms.cadence.unit] + (plan.terms.cadence.unit === "fixed_days" ? " · " + plan.terms.cadence.days + " 天" : ""),
+    plan.terms.proration === "whole_period" ? "不足整期按整期收费，须明确确认" : "按原周期实际天数折算", "人工确认续约",
+    "责任约定 " + plan.terms.liability, "终止约定 " + plan.terms.termination].join("\n"),
+    amounts: [{ label: "原租金", value: money(plan.gross) }, { label: "原营销扣减", value: money(plan.marketing) },
+      { label: "原优惠券扣减", value: money(plan.coupon) }, { label: "原会员扣减", value: money(plan.membership) },
+      { label: "周期计划租金", value: money(plan.rent) }, { label: "原报价应付", value: money(plan.payable) },
+      { label: "押金", value: money(plan.deposit) }, { label: "预授权", value: money(plan.preauthorization) }],
+    items: plan.lines.map(row => ({ key: String(row.quoteLine), text: "原报价行索引 " + row.quoteLine + " · " + row.itemGroupId + " · 数量 " + row.quantity })),
+    periods: plan.periods.map(row => ({ key: String(row.sequence), title: "期次 " + row.sequence + " · " + money(row.amount),
+      text: ["服务区间 " + at(row.startAt) + " 至 " + at(row.endAt), "原周期区间 " + at(row.periodStartAt) + " 至 " + at(row.periodEndAt),
+        "服务天数／原周期天数 " + row.days + " / " + row.periodDays, "出账时点 " + at(row.issueAt), "应付时点 " + at(row.dueAt), "原尾差（分） " + row.roundingCent].join("\n") })),
+    review: view.review ? reviews[view.review] : "",
+    funding: view.funding ? ["原单累计实收 " + money(view.funding.collected), "原单累计实退 " + money(view.funding.refunded),
+      "原单未付 " + money(view.funding.due), "原单持有押金 " + money(view.funding.depositHeld),
+      "原单持有预授权 " + money(view.funding.preauthorizationHeld), view.funding.pending && "原资金尚待核对"].filter(Boolean).join("\n") : "",
+    bills: view.bills.map(row => ({ key: row.billId, title: "期次 " + row.sequence + " · " + collections[row.collection] + " · " + money(row.amount),
+      text: ["账单编号 " + row.billId, "出账时点 " + at(row.issuedAt), "应付时点 " + at(row.dueAt),
+        "本期已核收款 " + money(row.collected), "本期已核退款 " + money(row.refunded), "本期未付 " + money(row.unpaid),
+        row.overdue == null ? "逾期待核" : row.overdue ? "已逾期" : "截至时点未逾期",
+        ...row.allocations.map(item => "原款 " + item.sourceId + " · " + (item.kind === "payment" ? "收款 " : "退款 ") + money(item.amount)
+          + " · 归属编号 " + item.allocationId + " · 登记于 " + at(item.allocatedAt))].join("\n") }))
+  };
+}

@@ -118,6 +118,7 @@ import type { ReceiptCostAction } from "./receipt-costs";
 import { RentalAssetAcquisitionApplication } from "./asset-acquisition-application";
 import { RentalOperatingLotApplication } from "./operating-lot-application";
 import { RentalAssetExitApplication } from "./asset-exit-application";
+import { RentalPartnerApplication } from "./partner-application";
 import { RentalPurchaseReturnApplication } from "./purchase-return-application";
 import type { PurchaseReturnAction } from "./asset-purchase-returns";
 import { RentalAssetAccountingApplication } from "./asset-accounting-application";
@@ -771,6 +772,26 @@ export class RentalCoreController {
   assetPeriodReceipt(@Req() req: AuthenticatedRequest, @Param("kind") kind: AssetPeriodTarget["kind"], @Param("id") id: string,
     @Query("action") action: AssetPeriodAction, @Param("operationId") operationId: string) {
     return new RentalAssetAccountingApplication(this.service, this.idempotent).read(req.user.tenantId, req.user.id, { kind, id }, action, operationId);
+  }
+  @Get("partner-agreements")
+  partnerAgreements(@Req() req: AuthenticatedRequest, @Query() query: Record<string, unknown>) {
+    return this.service.partnerAgreements(req.user.tenantId).list(req.user.tenantId, query);
+  }
+  @Get("partner-agreements/:id")
+  partnerAgreement(@Req() req: AuthenticatedRequest, @Param("id") id: string) {
+    return this.service.partnerAgreements(req.user.tenantId).detail(req.user.tenantId, id);
+  }
+  @Get("partner-agreements/:id/preview")
+  partnerPreview(@Req() req: AuthenticatedRequest, @Param("id") id: string, @Query("month") month: string) {
+    return this.service.partnerAgreements(req.user.tenantId).preview(req.user.tenantId, id, month);
+  }
+  @Post("partner-agreements/:id/commands")
+  commandPartner(@Req() req: AuthenticatedRequest, @Param("id") id: string, @Body() body: unknown) {
+    return new RentalPartnerApplication(this.service, this.idempotent).execute(req.user.tenantId, id, body);
+  }
+  @Get("partner-agreements/:id/operations/:operationId")
+  partnerOperation(@Req() req: AuthenticatedRequest, @Param("id") id: string, @Param("operationId") operationId: string) {
+    return new RentalPartnerApplication(this.service, this.idempotent).original(req.user.tenantId, id, operationId);
   }
   @Get("asset-exit-sources/:kind/:id")
   assetExitSource(@Req() req: AuthenticatedRequest, @Param("kind") kind: AssetExitKind, @Param("id") id: string) {

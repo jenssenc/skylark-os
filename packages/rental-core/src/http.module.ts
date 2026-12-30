@@ -16,6 +16,8 @@ import { EnterpriseMerchantController } from "./http-enterprise-merchant.control
 import { EnterpriseRentalHandoffMerchantController } from "./http-enterprise-handoff-merchant.controller";
 import { ClientApiController } from "./http-client.controller";
 import { ClientWaitlistController, RentalWaitlistController } from "./http-waitlist.controller";
+import { ClientCyclesController, RentalCyclesController } from "./http-recurring-rental.controller";
+import { RentalPreventiveController } from "./http-preventive.controller";
 import { ClientChannelProfileController, MiniProgramChannelController, WebsiteChannelProfileController } from "./http-channels.controller";
 import { MembershipController } from "./http-membership.controller";
 import { CustomerAvatarController } from "./http-customer-avatar.controller";
@@ -73,6 +75,8 @@ export interface RentalHttpRegistration
 // 同一原类供旧宿主、完整模块及接口资料消费；应用服务只有宿主供给的一份实例。
 export const RENTAL_HTTP_CONTROLLERS = [
   ClientWaitlistController, RentalWaitlistController,
+  ClientCyclesController, RentalCyclesController,
+  RentalPreventiveController,
   StaffAuthController, CategoryGovernanceController, CategoryAdoptionPreparationController,
   MembershipController, EnterpriseWorkflowsController, EnterpriseReadController, EnterpriseMerchantController,
   EnterpriseRentalHandoffMerchantController, CustomerAvatarController, RentalCoreController, RentalBusinessController,
@@ -136,6 +140,8 @@ export {
   EnterpriseRentalHandoffMerchantController, CustomerAvatarController, RentalCoreController, RentalBusinessController,
   WorkspaceCapabilityController, FilesController, AssetControlEvidenceController, AcquisitionEvidenceController, StaffUploadsController, StaffOfflinePaymentController,
   ClientApiController, ClientWaitlistController, RentalWaitlistController, MiniProgramChannelController, ClientChannelProfileController, WebsiteChannelProfileController,
+  ClientCyclesController, RentalCyclesController,
+  RentalPreventiveController,
 };
 
 export { composeRentalHttpServiceGroups, RENTAL_HTTP_DEPENDENCY_TOKENS } from "./http-assembly";

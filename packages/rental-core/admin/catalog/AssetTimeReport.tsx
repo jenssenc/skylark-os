@@ -6,7 +6,7 @@ import { CoreList, QueryState, useCorePageHost } from "@rental-os/platform-admin
 import { useLocale } from "@rental-os/platform-admin/locale";
 import { ActionButton, Alert, Button, DataTableStatus, DataTableText, DatePicker, Drawer, Input, ListFilterBar, ListFilterItem,
   ListSection, RecordDetailStack, RecordFacts, Segmented, Select, Table, useCompactList } from "@rental-os/platform-admin/ui";
-import { ASSET_TIME_KINDS, RentalInventoryMode, assetTimeFilter, type AssetTimeFilter, type AssetTimeReport,
+import { ASSET_TIME_KINDS, RentalInventoryMode, assetTimeFilter, periodMonth, type AssetTimeFilter, type AssetTimeReport,
   type AssetTimeReportRow, type AssetTimeSummary, type AssetTimeVersion } from "@rental-os/rental-core";
 import { businessDateKey, isValidTimeZone } from "@rental-os/rental-core/business-day";
 import type { RentalCatalogPageContext } from "./page-context";
@@ -39,18 +39,29 @@ function reportFailure(error: unknown) {
   return typeof reason === "string" && reportFailures.includes(reason) ? reason : undefined;
 }
 
-export function AssetTimeReportPanel({ month, ...props }: Props & { month: string }) {
+export function AssetTimeReportPanel({ month, params, change, ...props }: Props & {
+  month: string; params: URLSearchParams; change(patch: Record<string, string | undefined>): void;
+}) {
   const { context, timeZone } = props;
   const { t } = useLocale(), host = useCorePageHost();
   const currentMonth = timeZone ? businessDateKey(new Date().toISOString(), timeZone).slice(0, 7) : undefined;
   const initial = currentMonth && month > currentMonth ? currentMonth : month;
   const defaults: AssetTimeFilter = { kind: "asset", itemGroupId: "", fromMonth: initial, throughMonth: initial };
-  const [draft, setDraft] = useState(defaults);
-  const [run, setRun] = useState(0);
+  const parameter = (key: string) => params.getAll(key).length === 1 ? params.get(key) || undefined : undefined;
+  const draft: AssetTimeFilter = {
+    kind: (["asset", "lot", "stock"] as const).find(kind => kind === parameter("timeKind")) ?? "asset",
+    itemGroupId: parameter("timeItem") ?? "", locationId: parameter("timeLocation"),
+    fromMonth: parameter("timeFromMonth") ?? initial, throughMonth: parameter("timeThroughMonth") ?? initial
+  };
+  // 返回只还原条件。用户重新查询后，分页和钻取仍绑定本次受权快照。
+  const [run, setRun] = useState<{ filter: string; id: number }>();
+  const fingerprint = JSON.stringify(draft), applied = run?.filter === fingerprint;
   const { kind, itemGroupId, locationId, fromMonth, throughMonth } = draft;
   const update = (patch: Partial<AssetTimeFilter>) => {
-    setRun(0);
-    setDraft({ ...draft, ...patch });
+    setRun(undefined);
+    const next = { ...draft, ...patch };
+    change({ timeKind: next.kind, timeItem: next.itemGroupId, timeLocation: next.locationId,
+      timeFromMonth: next.fromMonth, timeThroughMonth: next.throughMonth });
   };
   const placesAllowed = host.canAccess("rental", [{ resource: "station", action: "view" }]);
   const readable = !!context.scopeKey && context.scopeKey === context.currentScopeKey() && canReadUtilization(host);
@@ -63,10 +74,11 @@ export function AssetTimeReportPanel({ month, ...props }: Props & { month: strin
   const items = products.isSuccess && !products.isPlaceholderData ? products.data.filter(item => item.inventoryMode === inventory) : [];
   const locations = placesAllowed && places.isSuccess && !places.isPlaceholderData ? places.data : [];
   const item = items.find(row => row.id === itemGroupId), location = locations.find(row => row.id === locationId);
-  const validRange = fromMonth <= throughMonth && dayjs(throughMonth).diff(dayjs(fromMonth), "month") < 60
+  const validMonths = periodMonth.safeParse(fromMonth).success && periodMonth.safeParse(throughMonth).success;
+  const validRange = validMonths && fromMonth <= throughMonth && dayjs(throughMonth).diff(dayjs(fromMonth), "month") < 60
     && (!currentMonth || throughMonth <= currentMonth);
   const filter = validRange && (kind !== "stock" || locationId) ? assetTimeFilter.safeParse(draft).data : undefined;
-  const submit = () => setRun(value => value + 1);
+  const submit = () => { if (filter) setRun(value => ({ filter: fingerprint, id: (value?.id ?? 0) + 1 })); };
   const placeLabel = t(kind === "asset" ? "历史地点" : "地点");
   return <RecordDetailStack>
     <ListFilterBar>
@@ -74,7 +86,7 @@ export function AssetTimeReportPanel({ month, ...props }: Props & { month: strin
         onChange={value => update({ kind: value as AssetTimeFilter["kind"],
           itemGroupId: (value === "asset") === (kind === "asset") ? itemGroupId : "" })} />
       <ListFilterItem label={t("起止月份")} width="dateRange" priority>
-        <DatePicker.RangePicker picker="month" format="YYYY-MM" allowClear={false} value={[dayjs(fromMonth), dayjs(throughMonth)]}
+        <DatePicker.RangePicker picker="month" format="YYYY-MM" allowClear={false} value={validMonths ? [dayjs(fromMonth), dayjs(throughMonth)] : null}
           disabledDate={date => !!currentMonth && date.format("YYYY-MM") > currentMonth}
           onChange={range => {
             if (range?.[0] && range[1]) update({ fromMonth: range[0].format("YYYY-MM"), throughMonth: range[1].format("YYYY-MM") });
@@ -95,11 +107,11 @@ export function AssetTimeReportPanel({ month, ...props }: Props & { month: strin
               onChange={event => update({ locationId: event.target.value.trim() || undefined })} />}
       </ListFilterItem>
       <Button onClick={() => update({ ...defaults, locationId: undefined })}>{t("清除筛选")}</Button>
-      <Button type="primary" disabled={!filter} onClick={submit}>{t(run ? "重新查询" : "查询")}</Button>
+      <Button type="primary" disabled={!filter} onClick={submit}>{t(applied ? "重新查询" : "查询")}</Button>
     </ListFilterBar>
     <p className="muted">{timeZone && timeZone + " · "}{t(timeHints[kind])}</p>
     {!validRange && <Alert type="warning" title={t("请选择截至当前营业月的一至六十个月")} />}
-    {!!run && filter && <TimeResults key={run} {...props} filter={filter} itemName={item?.name ?? itemGroupId}
+    {applied && run && filter && <TimeResults key={run.id} {...props} filter={filter} itemName={item?.name ?? itemGroupId}
       placeName={location?.name ?? locationId ?? t("全部地点")} />}
   </RecordDetailStack>;
 }

@@ -27,10 +27,12 @@ import {
 import {
   COMPOSITION_FULFILLMENT_CLASSIFICATIONS,
   type CompositionAccountingView,
+  type CompositionFinancialCoverageStatus,
   type CompositionFulfillmentClassification,
   type CompositionFulfillmentCoverageScope,
   type CompositionFulfillmentMemberSummary,
   type CompositionFulfillmentOrder,
+  type CompositionHoldingEvidenceStatus,
   type CompositionMemberHandoverStatus,
   type CompositionOrderAttributionCoverage,
   type CompositionOrderMonthEventType,
@@ -123,6 +125,18 @@ const SPLIT_KIT_CATEGORY_META: Record<CompositionSplitKitCategory, { label: stri
   incomplete_or_unassigned: { label: "证据不足或待核订单", tone: "error" },
 };
 
+const HOLDING_EVIDENCE_META: Record<CompositionHoldingEvidenceStatus, { label: string; tone: DataTableStatusTone }> = {
+  verified: { label: "持有时长已核", tone: "success" },
+  partial: { label: "持有部分覆盖", tone: "warning" },
+  missing: { label: "持有时长缺证", tone: "neutral" },
+};
+
+const FINANCIAL_COVERAGE_META: Record<CompositionFinancialCoverageStatus, { label: string; tone: DataTableStatusTone }> = {
+  complete: { label: "财务完整", tone: "success" },
+  partial: { label: "财务部分覆盖", tone: "warning" },
+  missing: { label: "财务缺证", tone: "neutral" },
+};
+
 const EVIDENCE_NOTE_LABELS: Record<string, string> = {
   same_pickup_batch_not_kit_identity: "同批足量共同持有且持续时长大于零，但原件未登记固定组合身份",
   multi_pickup_co_held_not_kit_identity: "经多次领取后形成足量共同持有，不自动等同明确组合身份整套交付",
@@ -131,6 +145,8 @@ const EVIDENCE_NOTE_LABELS: Record<string, string> = {
   registered_below_kit_requirement: "批次实际退出后剩余在册余量已低于本版组合要求数量，不能认定足量",
   handover_month_window_only_history_limited: "仅读取当月交接窗口，无法据此推断此前月份是否曾形成共同持有",
   partial_lot_share_unassigned: "批次仅部分数量入组，实物交接数量已保留，财务归属份额维持待核不猜分",
+  has_late_recorded_handover: "存在跨月迟录的归还或交接记录，实际发生时间与登记时间不同",
+  handover_recorded_after_frozen_snapshot: "存在晚于关期/调整冻结快照才登记的交接记录，实物按观察截止核对而金额保持原快照",
   pickup_after_composition_close: "领取发生于固定组合关闭之后，不计入组合出租次数",
   cash_or_adjustment_only_not_rental_count: "本月仅发生收款、退款、冲回或租金核减，不计入本月出租与领取次数",
   same_order_not_kit_proof: "同单含全部成员，但尚缺实物交接凭据",
@@ -354,7 +370,21 @@ export function CompositionFulfillmentSection({
                           ),
                           wide: true,
                         },
-                        { key: "cnt", label: t("订单数 / 本月共持时长"), value: `${row.orderCount} / ${duration(row.observedCoHeldMillis)}` },
+                        {
+                          key: "cnt",
+                          label: t("订单数 / 本月共持 / 任一成员持有（去空档） / 成员件时"),
+                          value: `${row.orderCount} / ${duration(row.observedCoHeldMillis)} / ${row.observedAnyMemberHeldMillis != null ? duration(row.observedAnyMemberHeldMillis) : t("交接缺证")} / ${row.observedMemberQuantityHeldMillis != null ? duration(row.observedMemberQuantityHeldMillis) : t("交接缺证")}`,
+                          wide: true,
+                        },
+                        {
+                          key: "holdEv",
+                          label: t("持有证据状态"),
+                          value: (
+                            <DataTableStatus tone={HOLDING_EVIDENCE_META[row.holdingEvidenceStatus].tone}>
+                              {`${t(HOLDING_EVIDENCE_META[row.holdingEvidenceStatus].label)}（${row.verifiedHoldingOrderCount}/${row.partialHoldingOrderCount}/${row.missingHoldingOrderCount}）`}
+                            </DataTableStatus>
+                          ),
+                        },
                         {
                           key: "money",
                           label: t("按币种与税口径金额"),
@@ -362,7 +392,7 @@ export function CompositionFulfillmentSection({
                             ? row.currencies
                                 .map(
                                   c =>
-                                    `${c.currency ?? t("币种待核")}·${t(TAX_LABELS[c.taxBasis])}：${t("确认")} ${c.confirmedRent ?? "—"} / ${t("已归属")} ${c.attributedRent ?? "—"} / ${t("净实收")} ${c.netCash ?? "—"}`,
+                                    `${c.currency ?? t("币种待核")}·${t(TAX_LABELS[c.taxBasis])}（${t(FINANCIAL_COVERAGE_META[c.financialCoverageStatus].label)}）：${t("确认")} ${c.confirmedRent ?? "—"} / ${t("已归属")} ${c.attributedRent ?? "—"} / ${c.missingCashCount > 0 ? `${t("净实收待核")}（${t("已核子集")} ${c.verifiedPartialNetCash ?? "—"}）` : `${t("净实收")} ${c.netCash ?? "—"}`}`,
                                 )
                                 .join("；")
                             : "—",
@@ -388,19 +418,42 @@ export function CompositionFulfillmentSection({
               },
               { title: t("可证订单数"), dataIndex: "orderCount" },
               {
-                title: t("本月共持 / 观察持有时长"),
-                render: (_, row) => `${duration(row.observedCoHeldMillis)} / ${duration(row.observedHoldingMillis)}`,
+                title: t("本月共持 / 任一成员持有（去空档） / 成员件时"),
+                render: (_, row) => (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                    <DataTableStatus tone={HOLDING_EVIDENCE_META[row.holdingEvidenceStatus].tone}>
+                      {t(HOLDING_EVIDENCE_META[row.holdingEvidenceStatus].label)}
+                    </DataTableStatus>
+                    <span>{`${t("足量共持")}：${duration(row.observedCoHeldMillis)}`}</span>
+                    <span>{`${t("订单持有并集")}：${row.observedAnyMemberHeldMillis != null ? duration(row.observedAnyMemberHeldMillis) : t("交接缺证")}`}</span>
+                    <span>{`${t("成员件时")}：${row.observedMemberQuantityHeldMillis != null ? duration(row.observedMemberQuantityHeldMillis) : t("交接缺证")}`}</span>
+                  </div>
+                ),
               },
               {
-                title: t("确认租金 / 已归属租金 / 净实收（按币种与税口径）"),
+                title: t("确认租金 / 已归属租金 / 净实收（按原凭证币种与税口径）"),
                 render: (_, row) =>
                   row.currencies.length ? (
                     <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
                       {row.currencies.map(c => (
                         <div key={`${c.currency ?? ""}:${c.taxBasis}`} style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                          <span style={{ display: "inline-flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                            <strong>{`${c.currency ?? t("币种待核")}·${t(TAX_LABELS[c.taxBasis])}`}</strong>
+                            <DataTableStatus tone={FINANCIAL_COVERAGE_META[c.financialCoverageStatus].tone}>
+                              {t(FINANCIAL_COVERAGE_META[c.financialCoverageStatus].label)}
+                            </DataTableStatus>
+                          </span>
                           <span>
-                            {`${c.currency ?? t("币种待核")}·${t(TAX_LABELS[c.taxBasis])}：`}
-                            {t("确认")} {moneyCell(c.confirmedRent, c.currency)} · {t("已归属")} {moneyCell(c.attributedRent, c.currency)} · {t("净实收")} {moneyCell(c.netCash, c.currency)}
+                            {t("确认")} {moneyCell(c.confirmedRent, c.currency)} · {t("已归属")} {moneyCell(c.attributedRent, c.currency)} ·{" "}
+                            {c.missingCashCount > 0 ? (
+                              <>
+                                {t("净实收待核")}（{t("已核子集")} {moneyCell(c.verifiedPartialNetCash, c.currency)}，{c.cashKnownCount}/{c.memberShareCount}）
+                              </>
+                            ) : (
+                              <>
+                                {t("净实收")} {moneyCell(c.netCash, c.currency)}
+                              </>
+                            )}
                           </span>
                           {c.unassignedByMetric.length > 0 && (
                             <span>
@@ -702,16 +755,23 @@ export function CompositionFulfillmentSection({
                   ),
                 },
                 {
-                  title: t("足量共同持有与交接时间"),
+                  title: t("足量共同持有、订单持有并集与交接时间"),
                   render: (_, row) => (
-                    <DataTableText
-                      primary={`${t("本月共持")} ${duration(row.coHeldFullQtyMillisInMonth)} / ${t("本版共持")} ${duration(row.coHeldFullQtyMillisInVersion)}`}
-                      secondary={[
-                        row.orderFirstCoHeldAt ? `${t("全单首次共持")} ${at(row.orderFirstCoHeldAt)}` : null,
-                        row.versionFirstCoHeldAt ? `${t("本版首次共持")} ${at(row.versionFirstCoHeldAt)}` : t("未形成同时足量持有"),
-                        row.pickupStartAt ? `${t("实领")} ${at(row.pickupStartAt)} — ${row.returnEndAt ? at(row.returnEndAt) : t("截至仍在租")}` : null,
-                      ].filter(Boolean).join(" · ")}
-                    />
+                    <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                      <DataTableStatus tone={HOLDING_EVIDENCE_META[row.holdingEvidenceStatus].tone}>
+                        {t(HOLDING_EVIDENCE_META[row.holdingEvidenceStatus].label)}
+                      </DataTableStatus>
+                      <DataTableText
+                        primary={`${t("本月共持")} ${duration(row.coHeldFullQtyMillisInMonth)} / ${t("本版共持")} ${duration(row.coHeldFullQtyMillisInVersion)}`}
+                        secondary={[
+                          `${t("订单持有并集")} ${row.anyMemberHeldMillisInMonth != null ? duration(row.anyMemberHeldMillisInMonth) : t("交接缺证")}`,
+                          `${t("成员件时")} ${row.memberQuantityHeldMillisInMonth != null ? duration(row.memberQuantityHeldMillisInMonth) : t("交接缺证")}`,
+                          row.orderFirstCoHeldAt ? `${t("全单首次共持")} ${at(row.orderFirstCoHeldAt)}` : null,
+                          row.versionFirstCoHeldAt ? `${t("本版首次共持")} ${at(row.versionFirstCoHeldAt)}` : t("未形成同时足量持有"),
+                          row.pickupStartAt ? `${t("实领")} ${at(row.pickupStartAt)} — ${row.returnEndAt ? at(row.returnEndAt) : t("截至仍在租")}` : null,
+                        ].filter(Boolean).join(" · ")}
+                      />
+                    </div>
                   ),
                 },
                 {

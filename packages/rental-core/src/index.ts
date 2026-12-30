@@ -1,12 +1,17 @@
 /** Rental正式领域出口；提供真实合同、常量与纯缺省函数，不初始化服务或注册业务权限。 */
 export * from "./core-identity";
 export * from "./waitlist";
+export * from "./recurring-rental";
 export * from "./contracts";
 export * from "./asset-schedule";
 export * from "./asset-controls";
 export * from "./asset-transfers";
 export * from "./asset-exit";
+export * from "./partner-assets";
+export * from "./partner-client";
 export * from "./asset-operating-profile";
+export * from "./preventive-maintenance";
+export * from "./preventive-execution";
 export * from "./asset-rental-lineage";
 export * from "./asset-utilization";
 export * from "./asset-time-report";

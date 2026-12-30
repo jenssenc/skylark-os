@@ -15,9 +15,12 @@ function personalKey(scope: WaitScope, customerId: string, operationId: string) 
 function tradeKey(scope: WaitScope, customerId: string, operationId: string) {
   return "waitlist:" + personalKey(scope, customerId, operationId);
 }
+export function waitEmployeeKey(scope: WaitScope, actorId: string, operationId: string) {
+  return hash([scope.tenantId, scope.workspaceId, "employee", actorId, operationId]);
+}
 export function waitKey(actor: WaitActor, operationId: string) {
   return actor.client ? personalKey(actor, actor.actorId, operationId)
-    : hash([actor.tenantId, actor.workspaceId, "employee", actor.actorId, operationId]);
+    : waitEmployeeKey(actor, actor.actorId, operationId);
 }
 // 这里只作单向阻断。即便选择投影不完整，原报价消费或原订单也不允许同一意向/当次观察换号再成交。
 // 不能用此条件认领成功，成功另查原始请求、报价、订单和收据。
@@ -314,12 +317,24 @@ interface OrderProof {
 // 原号和汇总共用关联判定。不能只凭成交历史把尚待修复的当前意向算成已关联。
 export const waitIntentSource = sql`LEFT JOIN rental_waitlist_intents i ON i."tenantId"=s."tenantId" AND i."workspaceId"=s."workspaceId"
   AND i.id=s."intentId" AND i."customerId"=s."customerId"`;
-export const waitIntentConverted = sql`i."orderId"=s."orderId" AND i.status='converted'
+// 后补关联只能推进原报价锁定的排队期。相同客户、商品和地点无法证明数量、附件、租期及同意未变。
+const originalQueue = sql`i."demandKey"=v."demandKey" AND i.fields=source_revision.snapshot->'fields'
+  AND i.places=v.places AND i.items=v.items AND i."locationId"=v."locationId"
+  AND source_revision.snapshot->>'intentId'=i.id AND source_revision.snapshot->'revision'=to_jsonb(s.revision)
+  AND source_revision.snapshot->>'queuedAt'=to_char(i."queuedAt",'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
+  AND source_revision.snapshot->>'expiresAt'=to_char(i."expiresAt",'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')`;
+const currentOrderIntent = sql`${originalQueue} AND (
+    (i.status='active' AND i."orderId" IS NULL AND i.revision=s.revision AND i."updatedAt"=source_revision."occurredAt")
+    OR (i.status='converted' AND i."orderId"=o.id AND i.revision=s.revision+1 AND i."updatedAt">=o."createdAt"
+      AND (s."convertedAt" IS NULL OR i."updatedAt"=s."convertedAt")))`;
+export const waitIntentConverted = sql`${originalQueue} AND i."orderId"=s."orderId" AND i.status='converted'
   AND i.revision=s.revision+1 AND i."updatedAt"=s."convertedAt" AND EXISTS (SELECT 1 FROM rental_waitlist_revisions h
   WHERE h."tenantId"=s."tenantId" AND h."workspaceId"=s."workspaceId" AND h."intentId"=s."intentId"
     AND h.revision=s.revision+1 AND h.action='order' AND h."operationId"=s."orderOperationId" AND h."actorId"=s."customerId"
     AND h.source IN ('personal','system') AND h."delegationId" IS NULL
-    AND h."occurredAt"=s."convertedAt" AND h.snapshot->>'status'='converted' AND h.snapshot->>'orderId'=s."orderId")`;
+    AND h."occurredAt"=s."convertedAt" AND h.snapshot->>'status'='converted' AND h.snapshot->>'orderId'=s."orderId"
+    AND h.snapshot->>'intentId'=i.id AND h.snapshot->'revision'=to_jsonb(i.revision) AND h.snapshot->'fields'=i.fields
+    AND h.snapshot->'queuedAt'=source_revision.snapshot->'queuedAt' AND h.snapshot->'expiresAt'=source_revision.snapshot->'expiresAt')`;
 // 订单、选择和意向的唯一约束不能覆盖尚未写完的投影。当次选择没有意向，按原观察排除同源竞争。
 const unambiguousOrder = sql`NOT EXISTS (SELECT 1 FROM rental_waitlist_selections linked
     WHERE linked."tenantId"=s."tenantId" AND linked."workspaceId"=s."workspaceId" AND linked."quoteId"<>s."quoteId"
@@ -372,8 +387,7 @@ export async function listedWaitOrders(tx: WaitTx, scope: WaitScope, intentIds: 
       AND s."intentId" IN (${page}) AND o.id IN (SELECT jsonb_array_elements_text(CAST(${JSON.stringify([...visible])} AS JSONB)))
       AND s."quoteId" IN (SELECT jsonb_array_elements_text(CAST(${JSON.stringify(selected)} AS JSONB)))
       AND r."orderId"=o.id AND s."orderOperationId" IS NOT NULL
-      AND ((i.status='active' AND i."orderId" IS NULL AND i.revision=s.revision)
-        OR (i.status='converted' AND i."orderId"=o.id AND i.revision=s.revision+1))
+      AND ${currentOrderIntent}
       AND ${unambiguousOrder}`);
   const proofs = await tradeEvidence(tx, scope, rows);
   const counts = new Map<string, number>();
@@ -398,7 +412,7 @@ export async function waitOrderProofs(tx: WaitTx, scope: WaitScope,
     JOIN jsonb_to_recordset(CAST(${JSON.stringify(keys)} AS JSONB)) k("customerId" text,"operationId" text,key text)
       ON s."customerId"=k."customerId" AND s."orderOperationId"=k."operationId" AND s."orderKey"=k.key
     WHERE s."tenantId"=${tenantId} AND s."workspaceId"=${workspaceId} AND r."orderId" IS NOT NULL
-      AND (s."intentId" IS NULL OR i.id IS NOT NULL AND (i."orderId" IS NULL OR i."orderId"=o.id))
+      AND (s."intentId" IS NULL OR (${currentOrderIntent}))
       AND ${unambiguousOrder}`);
   const evidence = await tradeEvidence(tx, scope, rows);
   return rows.filter(row => evidence.has(row.quoteId));

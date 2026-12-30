@@ -70,6 +70,12 @@
       <view class="subtitle">审批与实物交接</view>
       <template is="facts" data="{{rows: detail.handover}}" />
     </view>
+    <view wx:if="{{detail.cashEntry}}" class="notice">
+      <view>{{detail.cashLocated ? '已定位原处置款' : '当前无法核对这笔处置款，请核对原记录和资金读取权限。'}}</view>
+      <text selectable="true">{{detail.cashEntry}}</text>
+      <view class="note">原单资金汇总涵盖该截至时点的整笔退出单，逐笔明细仅定位原资金记录。</view>
+      <button class="btn mt-8" disabled="{{busy}}" bindtap="clearCashFocus">清除回款定位</button>
+    </view>
     <view class="card" wx:if="{{detail.funds.length}}">
       <view class="exit-heading"><view class="subtitle">处置回款</view><text>{{detail.payment}}</text></view>
       <template is="facts" data="{{rows: detail.funds}}" />

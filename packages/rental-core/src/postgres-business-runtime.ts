@@ -482,6 +482,8 @@ function serviceType(name: string): RentalValueAddedService["serviceType"] {
 export class RentalBusinessService<TTransaction extends RentalBusinessRuntimeTransaction = RentalBusinessRuntimeTransaction> implements OnModuleInit, OnApplicationBootstrap {
   /** SPACE-03：业务状态以**经营空间**为键，与核心服务同构。 */
   private readonly states = new Map<string, RentalBusinessState>();
+  // 仅调度位置，重启从头核原号，不保存任何授权或运输结论。轮次有固定上界，持续入队也会回到前页。
+  private readonly waitReceiptPages = new Map<string, { through: Date; after: string }>();
   /** 「租户 → 默认经营空间」。state() 是同步的，无会话路径需要它解析空间。 */
   private readonly defaultWorkspaceByTenant = new Map<string, string>();
   /** 启动预热时按经营空间收集品类，用于业务快照行丢失后重建状态。 */
@@ -5389,16 +5391,34 @@ export class RentalBusinessService<TTransaction extends RentalBusinessRuntimeTra
   }
 
   /**
-   * 回执轮询：把 sent/delivery_pending 且带服务商回执号的短信交给运行时查询，
+   * 回执轮询：把 sent/delivery_pending，以及已核受理且保存原回执号的候补 uncertain 交给运行时查询，
    * 落成 delivered / delivery_failed（无最终回执保持 delivery_pending）。
    * 由调度器按空间调用；查询结果未知时记 delivery_uncertain，单条失败不中断其余行。
    * 签名固定：pollNotificationReceipts(tenantId, workspaceId, take)。
    */
   async pollNotificationReceipts(tenantId: string, workspaceId: string, take = 50) {
+    return this.pollReceipts(tenantId, workspaceId, take);
+  }
+
+  /** 原到期作业每次只补查少量候补原任务。人工重试接口不进入此路径。 */
+  async pollWaitlistReceipts(tenantId: string, workspaceId: string, signal: AbortSignal) {
+    if (getRequestTenantId() !== tenantId || getRequestWorkspaceId() !== workspaceId)
+      throw new ForbiddenException("候补回执查询偏离原作业范围");
+    signal.throwIfAborted();
+    return this.pollReceipts(tenantId, workspaceId, 5, signal);
+  }
+
+  private async pollReceipts(tenantId: string, workspaceId: string, take: number, waitlist?: AbortSignal) {
     const results: RentalNotificationSendLogV1[] = [];
     const errors: Array<{ id: string; message: string }> = [];
     if (!this.notificationRuntime || !this.secretBox) return { polled: 0, delivered: 0, deliveryFailed: 0, pending: 0, uncertain: 0, ids: [], errors };
-    const rows = await this.factStore.listSentNotificationDeliveries(tenantId, workspaceId, take);
+    const key = JSON.stringify([tenantId, workspaceId]);
+    const cursor = waitlist && this.waitReceiptPages.get(key);
+    const through = cursor?.through ?? new Date();
+    const rows = waitlist
+      ? await this.factStore.listWaitlistReceipts?.(tenantId, workspaceId, through, cursor?.after, take) ?? []
+      : await this.factStore.listSentNotificationDeliveries(tenantId, workspaceId, take);
+    if (waitlist && !rows.length) this.waitReceiptPages.delete(key);
     const cache = this.states.get(workspaceId);
     const remember = (log: RentalNotificationSendLogV1) => {
       results.push(log);
@@ -5407,11 +5427,21 @@ export class RentalBusinessService<TTransaction extends RentalBusinessRuntimeTra
       if (index >= 0) cache.notificationLogs[index] = log;
     };
     for (const row of rows) {
+      if (waitlist) {
+        waitlist.throwIfAborted();
+        // 一条坏回执或缺配也应让出下轮名额。只在原轮次结束后重新开始，避免首页长期 pending 挤掉后页。
+        if (rows.length < take && row === rows[rows.length-1]) this.waitReceiptPages.delete(key);
+        else this.waitReceiptPages.set(key, { through, after: row.log.id });
+        if (row.observation?.tenantId !== tenantId || row.observation.workspaceId !== workspaceId || row.observation.id !== row.log.id
+          || row.log.businessObjectType !== "waitlist" || row.log.eventCode !== "waitlist.available"
+          || !["sent", "delivery_pending", "delivery_uncertain"].includes(row.log.status)) continue;
+      }
       if (!row.log.providerMessageId || !row.recipientEncrypted) continue;
       let queried: Awaited<ReturnType<RentalBusinessNotifications["queryNotificationDelivery"]>>;
       try {
         const decrypted = this.secretBox.decrypt(row.recipientEncrypted);
         await this.assertNotificationReceiptAccess(tenantId);
+        waitlist?.throwIfAborted();
         queried = await this.notificationRuntime.queryNotificationDelivery(
           tenantId,
           decrypted.recipient,

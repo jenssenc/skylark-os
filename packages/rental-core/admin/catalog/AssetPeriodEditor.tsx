@@ -177,6 +177,8 @@ export function AssetPeriodEditor({ edit, disabled, onClose, submit, recovery }:
           { key: "opening", label: t("起点在册数量"), value: openingQuantity == null ? t("待核实") : openingQuantity + " " + view.unit },
           ...(lastHandover ? [{ key: "exit", label: t("退出单号"), value: lastHandover.exitId + " · " + at(lastHandover.handedOverAt), wide: true }] : [])
         ]} />}
+        {showOpening && lastHandover && !priorPolicy && <Alert type="warning" title={t("政策起点前的交接未补算净值")}
+          description={t("首次政策前交接净值待核。合计与逐月净值以原政策覆盖范围为准，后续政策只承接在册净值。")} />}
         <Form.Item name="months" label={t("折旧月数")} rules={required}><InputNumber min={1} max={600} precision={0} changeOnBlur={false} /></Form.Item>
         <Form.Item name="residual" label={t("起点在册份额预计残值") + " (" + view.currency + ")"} rules={required}><InputNumber min={0} precision={2} changeOnBlur={false} /></Form.Item>
         <Form.Item name="impairment" label={t("起点在册份额减值") + " (" + view.currency + ")"} rules={required}><InputNumber min={0} precision={2} changeOnBlur={false} /></Form.Item>

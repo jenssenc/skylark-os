@@ -18,9 +18,12 @@ import { RENTAL_ORDER_COMPONENT_SCHEMAS, shipmentBillingStageSchema } from "./ht
 import { RENTAL_ASSET_SCHEDULE_SCHEMAS } from "./http-openapi-asset-schedule";
 import { RENTAL_ACQUISITION_SCHEMAS } from "./http-openapi-asset-acquisitions";
 import { WAITLIST_SCHEMAS } from "./http-openapi-waitlist";
+import { CYCLE_SCHEMAS } from "./http-openapi-recurring-rental";
+import { PREVENTIVE_SCHEMAS } from "./http-openapi-preventive";
 import { RENTAL_LOT_SCHEMAS } from "./http-openapi-operating-lots";
 import { RENTAL_EXIT_SCHEMAS } from "./http-openapi-asset-exit";
 import { PURCHASE_RETURN_SCHEMAS } from "./http-openapi-purchase-returns";
+import { PARTNER_SCHEMAS } from "./http-openapi-partner";
 import { ASSET_PERIOD_SCHEMAS } from "./http-openapi-asset-accounting";
 import { ASSET_TIME_REPORT_SCHEMA, ASSET_UTILIZATION_SCHEMA } from "./http-openapi-asset-utilization";
 import { RENTAL_RECEIPT_COST_SCHEMAS } from "./http-openapi-receipt-costs";
@@ -48,9 +51,12 @@ export const RENTAL_HTTP_COMPONENT_SCHEMAS: Record<string, SchemaObject> = {
   ...RENTAL_ASSET_SCHEDULE_SCHEMAS,
   ...RENTAL_ACQUISITION_SCHEMAS,
   ...WAITLIST_SCHEMAS,
+  ...CYCLE_SCHEMAS,
+  ...PREVENTIVE_SCHEMAS,
   ...RENTAL_LOT_SCHEMAS,
   ...RENTAL_EXIT_SCHEMAS,
   ...PURCHASE_RETURN_SCHEMAS,
+  ...PARTNER_SCHEMAS,
   ...ASSET_PERIOD_SCHEMAS,
   AssetUtilizationView: ASSET_UTILIZATION_SCHEMA,
   AssetTimeReport: ASSET_TIME_REPORT_SCHEMA,

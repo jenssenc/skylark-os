@@ -13,10 +13,12 @@ import { sumMoney } from "./money";
 export const assetMonth = (time: string, zone: string) => businessDateKey(time, zone).slice(0,7);
 export const costKey = (row: Pick<AssetPeriodCost,"kind"|"id"|"classification">) => JSON.stringify([row.kind, row.id, row.classification]);
 export type Payment = AssetPeriodView["payments"][number];
+/** 分录按 UTC 时刻投影，原请求及原件中的时区文字仍由原修订保管。 */
 export function periodEntry(zone: string, source: AssetPeriodEntry["source"], sourceId: string, key: string, revision: string,
   metric: AssetPeriodMetric, amount: number, occurredAt: string, recordedAt: string, month = assetMonth(occurredAt,zone)): AssetPeriodEntry {
-  return { source, sourceId, key, revision, metric, amount: sumMoney([amount]), occurredAt, recordedAt, month,
-    recordedMonth: assetMonth(recordedAt, zone) };
+  const occurred = new Date(occurredAt).toISOString(), registered = new Date(recordedAt).toISOString();
+  return { source, sourceId, key, revision, metric, amount: sumMoney([amount]), occurredAt: occurred, recordedAt: registered, month,
+    recordedMonth: assetMonth(registered, zone) };
 }
 
 /** 费用按原完整服务期累计至每个边界再相减。资本化只在起点记录，不冲减贡献。 */
@@ -94,7 +96,7 @@ export function orderEntries(order: AssetAccounting, cash: ConfirmedRentCash, id
     const key = line.reductionCode ? JSON.stringify(["reduction", line.reductionCode, line.quoteLine]) : rentCashTargetKey(line);
     for (const slice of asset.months) entries.push(periodEntry(zone, "order", order.orderId, key, line.recordedAt, "rent", slice.amount,
       new Date(Math.max(Date.parse(line.feeStartAt), Date.parse(periodInstant(slice.month,zone)))).toISOString(), line.recordedAt, slice.month));
-    if (line.reductionCode) continue;
+    if (line.reductionCode || gaps.has("cash_conflict") || gaps.has("cash_unverified")) continue;
     if (!asset.cash) {
       if (!cashGaps && (!order.cash || order.cash.source.collected || order.cash.source.refunded)) gaps.add("cash_unassigned");
       continue;

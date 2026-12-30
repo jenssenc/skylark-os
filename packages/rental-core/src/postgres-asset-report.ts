@@ -5,11 +5,13 @@ import { z } from "zod";
 import { isDeepStrictEqual } from "node:util";
 import type { RentalCoreFactTransaction } from "./core-fact-storage";
 import { assetReportFilter, type AssetReport, type AssetReportFilter, type AssetReportRow } from "./asset-accounting-report";
-import { ASSET_PERIOD_METRICS, type AssetPeriodAmounts, type AssetPeriodView } from "./asset-accounting-period";
+import { ASSET_PERIOD_METRICS, type AssetPeriodAmounts, type AssetPeriodEntry, type AssetPeriodView } from "./asset-accounting-period";
 import { addAccountingMonths, periodInstant } from "./asset-depreciation";
-import { periodTotals } from "./asset-accounting-ledger";
+import { costKey, periodTotals } from "./asset-accounting-ledger";
 import { requestFingerprint } from "./postgres-idempotency";
-import type { AccountingScope } from "./postgres-asset-accounting-sources";
+import type { accountingSources, AccountingScope } from "./postgres-asset-accounting-sources";
+import { LOT_RENT_METHOD } from "./order-rent-confirmation";
+import { postgresUtc } from "./postgres-utc";
 import { sumMoney } from "./money";
 import { periodAdjustmentPending } from "./asset-accounting-statement";
 
@@ -28,7 +30,37 @@ export function parseReport(value: unknown, exporting: boolean) {
 }
 
 type Scope = Omit<AccountingScope,"target">;
-export async function reportTargets(tx: RentalCoreFactTransaction, scope: Scope, filter: AssetReportFilter) {
+
+/** 拆并只结束批次在册区间。原单的预收、迟到核销、退款仍可落在区间外，须由完整原单裁定月份。
+ * 取得费用也可能跨过拆并边界，登记口径还须查到旧批次晚登的未映射交接。这里只找候选，金额沿原批读核权。 */
+function periodLots({ tenantId, workspaceId, zone }: Scope, { fromMonth, throughMonth, basis }: AssetReportFilter) {
+  const start = new Date(periodInstant(fromMonth, zone)), end = new Date(periodInstant(addAccountingMonths(throughMonth, 1), zone));
+  const interval = basis === "recorded" ? sql`a."effectiveFrom" < ${postgresUtc(end)}`
+    : sql`a."effectiveFrom" < ${postgresUtc(end)} AND (a."effectiveTo" IS NULL OR a."effectiveTo" > ${postgresUtc(start)})`;
+  const first = basis === "recorded" ? sql`c.body->>'recordedAt'` : sql`c.body#>>'{fields,serviceFrom}'`;
+  const last = basis === "recorded" ? first : sql`c.body#>>'{fields,serviceTo}'`;
+  const costs = sql`CASE WHEN pg_input_is_valid(${first}, 'timestamp with time zone')
+                   AND pg_input_is_valid(${last}, 'timestamp with time zone')
+              THEN (${first})::timestamptz < ${end} AND (${last})::timestamptz >= ${start} ELSE true END`;
+  return sql`AND ((${interval}) OR a.id IN (
+      SELECT member.body->>'lotId' FROM rental_confirmed_rent r
+        CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(r.body->'assets')='array' THEN r.body->'assets' END) member(body)
+      WHERE r."tenantId"=${tenantId} AND r."workspaceId"=${workspaceId} AND r.body->>'method'=${LOT_RENT_METHOD}
+    ) OR a.id IN (
+      SELECT e."targetId" FROM rental_asset_accounting_events e
+      WHERE e."tenantId"=${tenantId} AND e."workspaceId"=${workspaceId} AND e.kind='lot'
+        AND (e.month BETWEEN ${fromMonth} AND ${throughMonth} OR (e."recordedAt">=${start} AND e."recordedAt"<${end}))
+    ) OR EXISTS (
+      SELECT 1 FROM rental_operating_lot_portions p JOIN rental_operating_lot_roots root
+        ON root."tenantId"=p."tenantId" AND root."workspaceId"=p."workspaceId" AND root.id=p."rootId"
+      JOIN rental_receipt_costs c ON c."tenantId"=root."tenantId" AND c."workspaceId"=root."workspaceId" AND c.id=root."claimId"
+      WHERE p."tenantId"=a."tenantId" AND p."workspaceId"=a."workspaceId" AND p."lotId"=a.id AND c.status='confirmed'
+        AND (p."rootId"=a.id OR a."effectiveFrom"<${postgresUtc(end)}) AND (${costs})
+    ))`;
+}
+
+export async function reportTargets(tx: RentalCoreFactTransaction, scope: Scope, filter: AssetReportFilter,
+  lots: "leaf" | "period" = "leaf") {
   const { tenantId, workspaceId, locations, actor, own } = scope;
   const { kind, targetId, itemGroupId, locationId } = filter;
   if (locationId && locations && !locations.includes(locationId)) throw new ForbiddenException("地点超出当前核对范围");
@@ -37,9 +69,9 @@ export async function reportTargets(tx: RentalCoreFactTransaction, scope: Scope,
     ${targetId ? sql`AND a.id=${targetId}` : sql``}
     ${itemGroupId ? sql`AND a."itemGroupId"=${itemGroupId}` : sql``}
     ${locationId ? sql`AND a."locationId"=${locationId}` : locations ? sql`AND a."locationId" IN (${join(locations)})` : sql``}`;
-  // 拆并前后成本来自同一接收份额。跨批次只汇当前叶批次，原批次按其自身编号单独查。
+  // 按编号仍可查完整单批。只有配套逐笔去重的期间汇总才展开历史层级。
   const query = kind === "lot" ? sql`SELECT a.id FROM rental_operating_lots a WHERE ${where}
-    ${targetId ? sql`` : sql`AND a."effectiveTo" IS NULL`}
+    ${targetId ? sql`` : lots === "period" ? periodLots(scope,filter) : sql`AND a."effectiveTo" IS NULL`}
     ${own ? sql`AND a."createdBy"=${actor}` : sql``}`
     : sql`SELECT a.id FROM rental_assets a JOIN rental_asset_operating_profiles p ON p."tenantId"=a."tenantId"
       AND p."workspaceId"=a."workspaceId" AND p."assetId"=a.id WHERE ${where}
@@ -50,13 +82,67 @@ export async function reportTargets(tx: RentalCoreFactTransaction, scope: Scope,
   return ids.map(({ id }) => ({ kind, id }));
 }
 
+/** 跨批次汇总只取原发生分录。单批查账、余额和回本仍需要全部承接份额。
+ * 同一分类的跨月费用沿服务起点的原份额一次分期，不能在拆并月切换分母重算尾分。
+ * 早于首次批次登记的取得只认原根。后继自己登记的退款、原单晚到账等按原键保留。 */
+export function lotPeriodEntries(facts: Awaited<ReturnType<typeof accountingSources>>) {
+  const lot = facts.lotCostBasis;
+  if (!lot) throw new ConflictException("经营汇总缺少批次来源");
+  const from = Date.parse(lot.effectiveFrom), until = lot.effectiveTo ? Date.parse(lot.effectiveTo) : Infinity;
+  const physicalEnd = facts.exitedAt ? Date.parse(facts.exitedAt) : until;
+  const root = lot.rows.length === 1 && lot.rows[0].rootId === lot.lotId;
+  const inherited = new Set(facts.inheritedPayments.map(row => row.id));
+  const hasOrder = facts.sourceLocations.some(source => source.source === "order");
+  const originalCosts = new Set(facts.costs.filter(cost => {
+    const at = Date.parse(cost.serviceFrom);
+    return (root || from <= at) && at < until;
+  }).map(costKey));
+  const original = (entry: AssetPeriodEntry) => {
+    if (entry.source !== "receipt") return true;
+    if (entry.metric === "capitalPaid" || entry.metric === "expensePaid") return !inherited.has(entry.key);
+    return originalCosts.has(entry.key);
+  };
+  return (view: AssetPeriodView, basis: AssetReportFilter["basis"]) => {
+    if (view.target.id !== lot.lotId || view.target.kind !== "lot") throw new ConflictException("经营批次与原份额不一致");
+    const entries = (basis === "recorded" ? view.recorded : view.current.entries).filter(original);
+    const start = Date.parse(view.startAt), end = Date.parse(view.endAt);
+    const active = Math.max(from, start) < Math.min(physicalEnd, end);
+    const handover = facts.handovers.some(row => {
+      const at = Date.parse(basis === "recorded" ? row.recordedAt : row.handedOverAt);
+      return start <= at && at < end;
+    });
+    const gap = hasOrder && view.current.gaps.some(code => code.startsWith("cash_"))
+      || basis === "recorded" && facts.gapSources.some(source => source.recordedPeriods.has(view.month)
+        && view.current.gaps.includes(source.code));
+    // 在册之外只保留实际有据的分录、原关期或相应月份的待核来源，避免父子各生成整窗空行。
+    if (!active && !entries.length && !view.closed && !handover && !gap) return null;
+    return entries;
+  };
+}
+
+export function lotReportProjection(facts: Awaited<ReturnType<typeof accountingSources>>) {
+  const original = lotPeriodEntries(facts);
+  return (view: AssetPeriodView, basis: AssetReportFilter["basis"], adjustmentPending: boolean) => {
+    const entries = original(view, basis);
+    if (entries === null) return null;
+    // 已关期的原件由该月冻结快照裁定，不用今天的分类、服务日期或继承关系重写。
+    if (basis === "closed" || basis === "adjusted") {
+      if (facts.conflictingLotSnapshots?.has(basis + ":" + view.month))
+        throw new ConflictException("该期父子批次冻结了重复的接收或付款份额，请按原批次分别核对");
+      return reportRow(view, basis, adjustmentPending);
+    }
+    return reportRow(view, basis, adjustmentPending, entries);
+  };
+}
+
 /** 登记视图的完整性差异由同版服务期投影提供，旧两参调用保留原金额差额判断。 */
 export function reportRow(view: AssetPeriodView, basis: AssetReportFilter["basis"],
-  adjustmentPending = basis === "recorded" ? view.pendingAdjustment.length > 0 : periodAdjustmentPending(view)): AssetReportRow {
+  adjustmentPending = basis === "recorded" ? view.pendingAdjustment.length > 0 : periodAdjustmentPending(view),
+  originalEntries?: AssetPeriodEntry[]): AssetReportRow {
   const { target, label, itemGroupId, locationId, month, currency, pendingAdjustment } = view;
   const snapshot = basis === "closed" ? view.closed : basis === "adjusted" ? view.adjusted ?? view.closed : view.current;
-  const entries = basis === "recorded" ? view.recorded : snapshot?.entries ?? [];
-  const amounts = basis === "recorded" || !snapshot ? periodTotals(entries, !!view.depreciation) : snapshot.amounts;
+  const entries = originalEntries ?? (basis === "recorded" ? view.recorded : snapshot?.entries ?? []);
+  const amounts = originalEntries || basis === "recorded" || !snapshot ? periodTotals(entries, !!view.depreciation) : snapshot.amounts;
   const gaps = new Set(snapshot?.gaps ?? ["not_closed"]);
   if (adjustmentPending) gaps.add("adjustment_pending");
   const handovers = new Map(view.handovers.map(row => [row.exitId,row]));

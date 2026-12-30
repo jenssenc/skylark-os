@@ -3,14 +3,14 @@ import { ConflictException, ForbiddenException } from "@nestjs/common";
 import type { Prisma } from "@prisma/client";
 import { addAccountingMonths, periodInstant } from "./asset-depreciation";
 import { assetMonth, periodTotals } from "./asset-accounting-ledger";
-import { statement } from "./asset-accounting-statement";
+import { projectStatement } from "./asset-accounting-statement";
 import { RENTAL_CURRENCY_CODES } from "./contracts";
 import type { RentalCoreFactContacts, RentalCoreFactTransaction } from "./core-fact-storage";
 import type { AssetUtilization, AssetUtilizationQuery, AssetUtilizationWindow } from "./asset-utilization";
 import type { AssetPeriodEntry } from "./asset-accounting-period";
 import type { RentalAssetAccountingRepository } from "./postgres-asset-accounting";
 import { periodAuthority } from "./postgres-asset-accounting";
-import { reportRow, reportTargets } from "./postgres-asset-report";
+import { lotPeriodEntries, reportRow, reportTargets } from "./postgres-asset-report";
 import { timeSubjects, summarizeTime } from "./postgres-asset-time-report";
 import { utilizationContext } from "./postgres-asset-utilization";
 import { requestFingerprint } from "./postgres-idempotency";
@@ -36,7 +36,9 @@ function totals(assets: WaitlistAssetResult[]): WaitlistOperatingView["totals"] 
     const covered = rows.filter(r => r.payback?.status === "covered").length;
     const uncovered = rows.filter(r => r.payback?.status === "uncovered" || r.payback?.status === "uncovered_again").length;
     return { currency, taxBasis, targets: rows.length, covered, uncovered,
-      paybackPending: rows.filter(r => !r.payback || r.payback.status === "incomplete").length,
+      restructured: rows.filter(r => r.restructuredAt !== null).length,
+      paybackNotApplicable: rows.filter(r => r.payback?.status === "not_applicable").length,
+      paybackPending: rows.filter(r => !r.restructuredAt && (!r.payback || r.payback.status === "incomplete")).length,
       incomplete: rows.filter(r => r.gaps.length > 0).length, rent: sum(rows.map(r => r.rent)),
       expense: sum(rows.map(r => r.expense)), maintenance: sum(rows.map(r => r.maintenance)),
       contribution: sum(rows.map(r => r.contribution)), netCash: sum(rows.map(r => r.netCash)),
@@ -53,33 +55,41 @@ function monthsIn({ startAt, endAt, asOf }: AssetUtilizationWindow, zone: string
 }
 
 /** 成本和租金沿原期间。现金回本是末期时点指标，不能把多个月的剩余投入相加。 */
-function summarizeAsset(basis: Basis, months: string[], asOf: string, versions: string[]): WaitlistAssetResult {
+function summarizeAsset(basis: Basis, months: string[], window: AssetUtilizationWindow, versions: string[]): WaitlistAssetResult | null {
   const { facts, scope, events, access } = basis;
-  const cutoff = Date.parse(asOf);
+  const { asOf, endAt } = window;
+  const cutoff = Date.parse(asOf), end = Date.parse(endAt);
+  const original = scope.target.kind === "lot" ? lotPeriodEntries(facts) : undefined;
+  const transition = facts.lotCostBasis?.effectiveTo;
+  const restructuredAt = transition && Date.parse(transition) < end ? transition : null;
+  let ledgerMonth: string | undefined;
   const gaps = new Set<string>(), tax = new Set<WaitlistAssetResult["taxBasis"]>();
   const entries: AssetPeriodEntry[] = [];
   let payback: WaitlistAssetResult["payback"] = null, depreciated = access.depreciation;
   for (const month of months) {
-    const view = statement(scope, facts, events, month, asOf, access);
+    const { view, adjustmentPending } = projectStatement(scope, facts, events, month, asOf, access);
     versions.push(view.previewToken);
-    const row = reportRow(view, "current");
+    // 先与原经营汇总按相同的取得/支付份额去重。已拆并的批次仍可有晚到账、退款或跨期原分录。
+    const source = original ? original(view, "current") : view.current.entries;
+    if (source === null) continue;
+    const selected = source.filter(entry => Date.parse(entry.recordedAt) <= cutoff && Date.parse(entry.occurredAt) < end);
+    if (source.length !== selected.length) gaps.add("later_attribution");
+    const row = reportRow(view, "current", adjustmentPending, selected);
+    ledgerMonth = month;
     for (const code of row.gaps) gaps.add(code);
-    if (view.current.entries.some(e => e.source !== "depreciation")) tax.add(row.taxBasis);
-    for (const entry of view.current.entries) {
-      // 已关期间的原分录可带时区偏移。按真实时点比较，不能把偏移文本当作 UTC 排序。
-      if (!(Date.parse(entry.recordedAt) <= cutoff && Date.parse(entry.occurredAt) <= cutoff)) {
-        gaps.add("later_attribution"); continue;
-      }
-      entries.push(entry);
-    }
-    if (!view.depreciation && (view.current.entries.length || view.activatedAt && Date.parse(view.activatedAt) < Date.parse(view.endAt))) depreciated = false;
-    payback = view.payback;
+    if (selected.some(e => e.source !== "depreciation")) tax.add(row.taxBasis);
+    entries.push(...selected);
+    if (!view.depreciation && (selected.length || view.activatedAt && Date.parse(view.activatedAt) < Date.parse(view.endAt))) depreciated = false;
+    // 承接的实付影响后继回本，不能同时将原批次也作为一项在管投资。
+    if (!restructuredAt) payback = view.payback;
   }
+  if (!ledgerMonth) return null;
   const { rent, expense, contribution, afterDepreciation, netCash } = periodTotals(entries, depreciated);
   const maintenance = sum(entries.filter(e => e.source === "work_order" && e.metric === "expense").map(e => e.amount));
   const currency = RENTAL_CURRENCY_CODES.find(value => value === facts.currency);
   if (!currency) throw mismatch();
-  return { target: scope.target, label: facts.label, currency, taxBasis: tax.size > 1 ? "mixed" : [...tax][0] ?? "unspecified",
+  return { target: scope.target, label: facts.label, currency, ledgerMonth, restructuredAt,
+    taxBasis: tax.size > 1 ? "mixed" : [...tax][0] ?? "unspecified",
     rent, expense, maintenance, contribution, afterDepreciation, netCash, payback, gaps: [...gaps].sort() };
 }
 
@@ -153,7 +163,7 @@ export async function readOperatingComparison<Tx extends RentalCoreFactTransacti
   if (!result.time.length) issues.add("time_missing");
   if (!months.length) { issues.add("partial_business_month"); return finish(); }
   const scope = { tenantId, workspaceId, actor, locations, own: dataScope === "own", zone };
-  const ids = (await reportTargets(tx, scope, { ...key, kind, fromMonth: months[0], throughMonth: months.at(-1)!, basis: "current" }))
+  const ids = (await reportTargets(tx, scope, { ...key, kind, fromMonth: months[0], throughMonth: months.at(-1)!, basis: "current" }, "period"))
     .map(t => t.id).filter(id => kind === "lot" || eligible.has(id));
   if (kind === "asset" && eligible.size !== ids.length) issues.add("profile_or_location_missing");
   if (!ids.length) { issues.add("accounting_missing"); return finish(); }
@@ -166,8 +176,10 @@ export async function readOperatingComparison<Tx extends RentalCoreFactTransacti
         || basis.scope.target.id !== id || basis.facts.itemGroupId !== itemGroupId || basis.facts.locationId !== locationId) throw mismatch();
       if (basis.changedAfterCutoff) { issues.add("changed_after_cutoff"); continue; }
       const { activatedAt, exitedAt } = basis.facts;
-      if (activatedAt && Date.parse(activatedAt) >= Date.parse(endAt) || exitedAt && Date.parse(exitedAt) <= Date.parse(startAt)) continue;
-      result.assets.push(summarizeAsset(basis, months, asOf, versions));
+      if (kind === "asset" && (activatedAt && Date.parse(activatedAt) >= Date.parse(endAt)
+        || exitedAt && Date.parse(exitedAt) <= Date.parse(startAt))) continue;
+      const summary = summarizeAsset(basis, months, window, versions);
+      if (summary) result.assets.push(summary);
     }
   }
   if (!result.assets.length) issues.add("accounting_missing");

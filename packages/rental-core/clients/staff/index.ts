@@ -1,6 +1,11 @@
 /** 员工业务客户端入口。宿主端口与调用链见同目录 README.md。 */
 export { createRentalStaffMiniProgramWaitlistApi as createRentalStaffWaitlistApi } from "../waitlist";
 export type * from "../../src/waitlist";
+export { createRentalStaffCycleApi } from "../recurring-rental";
+export type * from "../../src/recurring-rental";
+export { createRentalStaffPreventiveApi } from "../preventive-maintenance";
+export type * from "../../src/preventive-maintenance";
+export type * from "../../src/preventive-execution";
 export {
   createRentalStaffOrdersApi,
   type RentalOrderInternalNote,
@@ -11,6 +16,8 @@ export { createRentalStaffAssetsApi } from "./assets";
 export { createRentalStaffAssetAccountingApi } from "./asset-accounting";
 export type { AssetPeriodTarget, AssetPeriodView, AssetTimeFilter, AssetTimeQuery, AssetTimeReport, AssetTimeReportRow, AssetTimeVersion, AssetUtilizationView } from "@rental-os/rental-core";
 export type * from "../../src/asset-exit";
+export { createRentalPartnerClient as createRentalStaffPartnerApi } from "../../src/partner-client";
+export type * from "../../src/partner-assets";
 export { createRentalStaffWorkOrdersApi } from "./workOrders";
 export { createRentalStaffCustomersApi, matchCustomer } from "./customers";
 export { createRentalStaffWorkbenchApi } from "./workbench";

@@ -41,6 +41,11 @@ export function DemandEditor({ catalog, addresses, initial, detail, disabled, bu
   const [places, setPlaces] = useState<Partial<Place>[]>(() => [draft, ...draft.alternativeLocations ?? []]);
   const [sms, setSms] = useState(!!previous?.consent?.sms);
   const [error, setError] = useState("");
+  const productLabel = (id: string) => {
+    const item = catalog.items.find(row => row.id === id);
+    return item ? item.name + " · " + (item.code?.trim() || id)
+      : (en ? "Product details unverified" : "商品资料待核") + " · " + id;
+  };
   const needsAddress = catalog.fulfillment.deliveryDestination === "customer_address" && places.some(requiresDelivery);
   const pickupOptions = (place: Partial<Place>) => catalog.locations.filter(item =>
     !item.capabilities || item.capabilities.includes(requiresDelivery(place) ? "delivery" : "pickup"));
@@ -121,17 +126,19 @@ export function DemandEditor({ catalog, addresses, initial, detail, disabled, bu
       {lines.map((line, index) => {
         const product = catalog.items.find(item => item.id === line.itemGroupId);
         const children = lines.some(item => item.parentLineId === line.lineId);
+        const parents = lines.filter(parent => parent !== line && (!parent.parentLineId || parent.lineId === line.parentLineId));
         const specs = Object.entries({ ...product?.attributes, ...line.requirements }).filter(([key, v]) =>
           ["string", "number", "boolean"].includes(typeof v) && key.trim() && key.length <= 64 && String(v).trim() && String(v).length <= 128
           && !["__proto__", "constructor", "prototype"].includes(key));
         const pricing = catalog.pricingGroups.filter(group => group.enabled && group.memberItemGroupIds.includes(line.itemGroupId));
         return <section className="wait-item" key={line.lineId}>
+          <p>{en ? "Request line" : "需求行"} · {line.lineId}</p>
           <div className="wait-grid">
             <label>{en ? "Product" : "商品"} {index + 1}
               <select required value={product?.id ?? ""} onChange={e => update(line, { itemGroupId: e.target.value, requirements: undefined,
                 alternativeItemGroupIds: undefined, pricingGroupId: undefined, pricingUnit: undefined, usageQuantity: undefined })}>
                 <option value="">{line.itemGroupId || (en ? "Select an item" : "请选择商品")}</option>
-                {catalog.items.map(item => <option value={item.id} key={item.id}>{item.name} · {item.code}</option>)}
+                {catalog.items.map(item => <option value={item.id} key={item.id}>{productLabel(item.id)}</option>)}
               </select>
             </label>
             <label>{en ? "Total units" : "总数量"}<input type="number" required min={1} max={100000} step={1} value={line.quantity || ""}
@@ -157,11 +164,13 @@ export function DemandEditor({ catalog, addresses, initial, detail, disabled, bu
               <input type="number" min={0} max={10000000} step="any" required={line.pricingUnit === "usage"} value={line.usageQuantity ?? ""}
                 onChange={event => update(line, { usageQuantity: event.target.value ? Number(event.target.value) : undefined })} />
             </label>}
-            {!children && lines.length > 1 && <label>{en ? "Required accessory for" : "必带附件所属商品"}
-              <select value={line.parentLineId ?? ""} onChange={e => update(line, { parentLineId: e.target.value || undefined })}>
+            {(lines.length > 1 || !!line.parentLineId) && <label>{en ? "Required accessory for" : "必带附件所属商品"}
+              <select disabled={children} value={line.parentLineId ?? ""} onChange={e => update(line, { parentLineId: e.target.value || undefined })}>
                 <option value="">{en ? "Standalone" : "独立商品"}</option>
-                {lines.map((parent, i) => parent !== line && !parent.parentLineId && <option key={parent.lineId} value={parent.lineId}>
-                  {i + 1} · {catalog.items.find(item => item.id === parent.itemGroupId)?.name ?? parent.itemGroupId}</option>)}
+                {line.parentLineId && !parents.some(parent => parent.lineId === line.parentLineId) && <option disabled value={line.parentLineId}>
+                  {en ? "Line allocation unverified" : "行归属待核实"} · {line.parentLineId}</option>}
+                {parents.map(parent => <option key={parent.lineId} value={parent.lineId}>
+                  {lines.indexOf(parent) + 1} · {productLabel(parent.itemGroupId)} · {parent.lineId}</option>)}
               </select></label>}
           </div>
           {product && <details><summary>{en ? "Required specifications and permitted alternatives" : "必需规格及允许替代的型号"}</summary>
@@ -173,7 +182,7 @@ export function DemandEditor({ catalog, addresses, initial, detail, disabled, bu
               <select multiple size={4} value={line.alternativeItemGroupIds ?? []} onChange={e => {
                 const options = Array.from(e.target.selectedOptions, item => item.value);
                 if (options.length <= 12) update(line, { alternativeItemGroupIds: options.length ? options : undefined });
-              }}>{catalog.items.filter(item => item.id !== product.id).map(item => <option value={item.id} key={item.id}>{item.name} · {item.code}</option>)}</select>
+              }}>{catalog.items.filter(item => item.id !== product.id).map(item => <option value={item.id} key={item.id}>{productLabel(item.id)}</option>)}</select>
             </label>
           </details>}
           {lines.length > 1 && !children && <button type="button" className="button button-outline" onClick={() => {

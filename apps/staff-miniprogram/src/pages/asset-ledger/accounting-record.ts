@@ -3,7 +3,8 @@ import type { AssetPeriodView, AssetTimeReportRow } from "@rental-os/rental-core
 import { formatMoney } from "../../core/money";
 import { formatBusinessDateTime } from "../../core/time";
 import { can, currentSession } from "../../core/session";
-import { canReadRefunds } from "./exit-operation";
+import { canReadExitCash, canReadRefunds, canViewExits } from "./exit-operation";
+import { taxTypes } from "./exit-editor";
 
 export const timeStatuses = { complete: "完整", partial: "部分覆盖", missing: "缺失", conflict: "有冲突", not_applicable: "不适用" };
 export const timeKinds: Record<string, string> = { registered: "在册", rented: "实际出租", reserved: "预占", buffer: "缓冲",
@@ -60,6 +61,8 @@ export function presentPeriod(view: AssetPeriodView, basis: PeriodBasis,
   const snapshot = periodSnapshot(view, basis), money = (value: number | null | undefined) => accountingMoney(value, view.currency);
   const at = (value: string) => accountingTime(value, view.timeZone);
   const ended = Date.parse(view.endAt) <= Date.parse(view.observedAt);
+  const firstCoverageFallback = view.payback?.status === "uncovered" || view.payback?.status === "not_applicable"
+    ? paybackLabels[view.payback.status] : "待核实";
   const readDepreciation = can("rental-core:asset:depreciation:view");
   const depreciation = readDepreciation ? view.depreciation : null;
   const unknownBookValue = depreciation && (depreciation.disposedBookValue === null || depreciation.bookValue === null
@@ -115,15 +118,18 @@ export function presentPeriod(view: AssetPeriodView, basis: PeriodBasis,
       title: (metricLabels[row.metric] ?? row.metric) + " · " + money(row.amount),
       text: ["原分录 " + row.key, "原件 " + row.sourceId + " · 修订 " + row.revision,
         "归属月份 " + row.month + " · 登记月份 " + row.recordedMonth, "发生于 " + at(row.occurredAt), "登记于 " + at(row.recordedAt)].join("\n"),
-      canOrder: row.source === "order" && can("rental-os:order:view") })) ?? [],
+      canOrder: row.source === "order" && can("rental-os:order:view"),
+      canExit: row.source === "disposal" && canViewExits(view.target.kind) && canReadExitCash() })) ?? [],
     payback: view.payback ? [paybackLabels[view.payback.status], (ended ? "回本截止（不含） " : "回本截至 ") + at(ended ? view.endAt : view.observedAt) + " · " + view.timeZone,
       "已核投入 " + money(view.payback.investment),
-      "已核净回收 " + money(view.payback.netReturned), "投入减净回款 " + money(view.payback.remaining),
-      "首次回本 " + (view.payback.firstCoveredAt ? at(view.payback.firstCoveredAt) : "待核实")].join("\n") : "回本依据待核实",
+      "已核净回收 " + money(view.payback.netReturned), "投入减净回款 " + (view.payback.status === "not_applicable" && view.payback.remaining === null
+        ? "不适用" : money(view.payback.remaining)),
+      "首次回本 " + (view.payback.firstCoveredAt || firstCoverageFallback)].join("\n") : "回本依据待核实",
+    firstCoverageMonth: view.payback?.firstCoveredAt?.slice(0, 7) ?? "",
     costs: (view.costs ?? []).slice((pages.costs - 1) * 20, pages.costs * 20).map((row, index) => ({
       id: row.kind + ":" + row.id + ":" + row.revision + ":" + row.classification + ":" + index,
       text: ["原成本 " + row.id + " · 修订 " + row.revision, row.classification === "capital" ? "资本化" : "经营费用",
-        "原成本金额 " + money(row.amount), row.taxBasis === "tax_included" ? "原价含税" : "原税口径未指定",
+        "原成本金额 " + money(row.amount), row.taxBasis === "tax_included" ? "原价含税" : row.taxBasis === "unspecified" ? "原税口径未指定" : "原税口径待核实",
         "当前已核实付 " + money(row.paid), "当前待核验余额 " + money(row.paid == null || view.current.gaps.includes("lot_payment_unassigned") ? null : row.outstanding),
         "服务期间 " + at(row.serviceFrom) + " 至 " + at(row.serviceTo), "登记于 " + at(row.recordedAt)].join("\n") })),
     payments: (view.payments ?? []).slice((pages.payments - 1) * 20, pages.payments * 20).map(row => ({ id: row.id, text: [row.action === "spend" ? "支出" : row.action === "refund" ? "实际退回" : "冲回",
@@ -136,7 +142,7 @@ export function presentPeriod(view: AssetPeriodView, basis: PeriodBasis,
         "交接 " + row.quantity + " " + view.unit + " · 剩余 " + quantity(row.remainingQuantity),
         "实际交接于 " + at(row.handedOverAt), "登记于 " + at(row.recordedAt),
         readDepreciation && "处置净值 " + money(row.bookValue), readDepreciation && "处置残值 " + money(row.residual),
-        row.type === "sell" && "原售价 " + money(row.saleAmount), row.type === "sell" && (row.saleTaxBasis === "tax_included" ? "售价原价含税" : "售价原税口径未指定"),
+        row.type === "sell" && "原售价 " + money(row.saleAmount), row.type === "sell" && "售价税口径 " + (row.saleTaxBasis && taxTypes[row.saleTaxBasis] || "待核实"),
         readDepreciation && row.type === "sell" && "原价差额（未调税） " + money(row.saleDifference),
         row.type === "sell" && "处置净实收 " + money(row.netReceived),
         row.type === "sell" && "待收 " + money(row.outstanding)].filter(Boolean).join("\n") }))

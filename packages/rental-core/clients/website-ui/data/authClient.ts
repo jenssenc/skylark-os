@@ -13,7 +13,7 @@ import {
 // 令牌按租户隔离存储（每个租户官网是独立品牌，会话不跨租户），并在 401 时用 refresh token 自动续期一次。
 
 import { CLIENT_V1 } from '../host';
-import { createRentalWebsiteAccountClient, createRentalWebsiteAuthClient, createRentalWebsiteSessionClient, createRentalWebsiteWaitlistClient } from '@rental-os/rental-core/clients/website';
+import { createRentalWebsiteAccountClient, createRentalWebsiteAuthClient, createRentalWebsiteSessionClient, createRentalWebsiteWaitlistClient, createRentalWebsiteCycleClient } from '@rental-os/rental-core/clients/website';
 import type { AiBookingHandoff, AiBookingSubmissionAcceptance, AiBookingSubmissionDecision, AiBookingSubmissionReceipt,
   AiBookingAcceptanceReadRequest, AiBookingAcceptanceReadResponse }
   from '@rental-os/shared';
@@ -150,6 +150,7 @@ async function authedJson<T>(path: string, init: RequestInit = {}): Promise<T> {
 }
 
 export const waitlistApi = createRentalWebsiteWaitlistClient(authedJson);
+export const cycleApi = createRentalWebsiteCycleClient(authedJson);
 const accountApi = createRentalWebsiteAccountClient({
   get clientV1() { return CLIENT_V1; },
   authedJson,

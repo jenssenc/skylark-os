@@ -9,10 +9,13 @@ import { RENTAL_REVENUE_CONFIRM } from "./order-rent-confirmation";
 import { ACQUISITION_READ_CODES } from "./asset-acquisitions";
 import { LOT_READ_CODES } from "./operating-lots";
 import { WAITLIST_ANALYZE, WAITLIST_MANAGE, WAITLIST_NOTIFY, WAITLIST_VIEW } from "./waitlist";
+import { CYCLE_BILL, CYCLE_MANAGE, CYCLE_RECONCILE, CYCLE_VIEW } from "./recurring-rental";
+import { PREVENTIVE_ARRANGE, PREVENTIVE_EDIT, PREVENTIVE_PUBLISH, PREVENTIVE_VIEW } from "./preventive-maintenance";
 import { COMPOSITION_READ_CODES } from "./fixed-compositions";
 import { ASSET_TRANSFER_READ_CODES } from "./asset-transfers";
 import { ASSET_CONTROL_READ_CODES } from "./asset-controls";
 import { ASSET_EXIT_APPROVE, ASSET_EXIT_CASH, ASSET_EXIT_DISPOSE, ASSET_EXIT_MANAGE, ASSET_EXIT_READ_CODES } from "./asset-exit";
+import { PARTNER_VIEW, PARTNER_MANAGE, PARTNER_RECEIVE, PARTNER_SETTLE, PARTNER_ACCOUNT, PARTNER_PAY } from "./partner-assets";
 
 const legacyModules: PermissionModule[] = [
     {
@@ -24,6 +27,10 @@ const legacyModules: PermissionModule[] = [
         { code: WAITLIST_MANAGE, name: "候补受托代办", description: "仅本人授权的地点与客户，不可代同意、报价或下单" },
         { code: WAITLIST_NOTIFY, name: "候补批次通知", description: "另需外部接入权限，逐项核验当前同意、供给与频率" },
         { code: WAITLIST_ANALYZE, name: "候补成交分析", description: "按实际登记与原订单可见范围核对转化" },
+        { code: CYCLE_VIEW, name: "周期协议查看", description: "限当前可见客户、地点与原订单，不含资金分配明细" },
+        { code: CYCLE_MANAGE, name: "周期协议拟约", description: "按正式报价试算、拟约和撤回草稿，不代客户确认" },
+        { code: CYCLE_BILL, name: "周期账单出账", description: "关联原单租金及明确服务期，不重复创建应收" },
+        { code: CYCLE_RECONCILE, name: "周期账款核销", description: "按受权的原单收退款流水分配，不发起扣款" },
         { code: "rental-core:catalog:manage", name: "通用商品目录管理" },
         { code: "rental-core:asset:view", name: "通用资产库存查看" },
         { code: "rental-core:asset:manage", name: "通用资产库存管理" },
@@ -32,6 +39,12 @@ const legacyModules: PermissionModule[] = [
         { code: ASSET_EXIT_APPROVE, name: "资产退出审批", description: "独立复核权属、处分依据、售价和审批期限" },
         { code: ASSET_EXIT_DISPOSE, name: "资产实物处置", description: "同时具有库存管理权限时核实交接并结束对应实物的经营" },
         { code: ASSET_EXIT_CASH, name: "处置款核验", description: "结合原财务权限核验处置实收、撤回和原款退款" },
+        { code: PARTNER_VIEW, name: "合作供给查看", description: "当前空间内受权的协议、供给、召回及实物关系" },
+        { code: PARTNER_MANAGE, name: "合作协议管理", description: "登记双方确认、期限、召回与终止依据" },
+        { code: PARTNER_RECEIVE, name: "合作实物交接", description: "关联原接收、检验与退回签收" },
+        { code: PARTNER_SETTLE, name: "合作对账", description: "按原资金和资产权限归集、确认、争议及追加调整" },
+        { code: PARTNER_ACCOUNT, name: "合作收款账户核验", description: "核对收款主体、账户引用及尾号的版本" },
+        { code: PARTNER_PAY, name: "合作付款凭证核对", description: "按已确认应付和原账户登记真实付款或凭证冲回" },
         { code: "rental-core:asset:acquisition:view", name: "取得凭证查看", description: "受权地点及本人范围的来源方、金额和原接收关联" },
         { code: "rental-core:asset:acquisition:manage", name: "取得凭证录入", description: "草稿、提交核对、取消及原接收关联，不含确认、库存或资金" },
         { code: "rental-core:asset:cost:manage", name: "实收成本登记", description: "保存成本分类、服务期间与证据并提交核对" },
@@ -60,6 +73,10 @@ const legacyModules: PermissionModule[] = [
         { code: "rental-core:asset:control:configure", name: "人工管控类型配置" },
         { code: "rental-core:asset:control:emergency", name: "紧急停租", description: "明确确认后记录不可用事实与待处理订单冲突，不自动取消、退款或调车" },
         { code: "rental-core:maintenance:view", name: "养护工单查看", description: "查看归还处置和养护工单" },
+        { code: PREVENTIVE_VIEW, name: "预防养护查看", description: "按资产、原工单及地点范围核对计划、周期和到期依据" },
+        { code: PREVENTIVE_EDIT, name: "养护计划编辑", description: "试算与保存养护草稿" },
+        { code: PREVENTIVE_PUBLISH, name: "养护计划发布", description: "核定原基线并启用或停用计划" },
+        { code: PREVENTIVE_ARRANGE, name: "养护到期安排", description: "核对到期项目，原工单和管控分别核权" },
         { code: "rental-core:maintenance:manage", name: "养护工单处理", description: "创建、派工、开始和提交养护工单" },
         { code: "rental-core:maintenance:review", name: "养护工单验收", description: "审核养护结果并恢复库存可用状态" },
         { code: "rental-core:capability:view", name: "经营空间能力查看" },

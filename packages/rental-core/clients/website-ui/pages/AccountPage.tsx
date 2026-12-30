@@ -14,6 +14,8 @@ import type {
 import { Address, Bell, Plus, Ticket, Trash } from "../components/SiteIcon";
 import { MemberLayout, type MemberSection } from "../components/MemberLayout";
 import { PersonalWaitlist } from "../waitlist/PersonalWaitlist";
+import { PersonalCycles } from "../cycles/PersonalCycles";
+import { cycleReturnParams } from "../cycles/entry";
 import { waitlistLoginParams } from "../waitlist/entry";
 import { LoadingState, PageState } from "../components/PageState";
 import { useSite } from "../SiteContext";
@@ -760,7 +762,9 @@ export function AccountPage() {
   const navigate = useNavigate();
   const [params] = useSearchParams();
   const active: MemberSection =
-    params.get("section") === "waitlist" && isRemote && session?.customer.customerType === "personal"
+    params.get("section") === "cycles" && isRemote && session?.customer.customerType === "personal"
+      ? "cycles"
+      : params.get("section") === "waitlist" && isRemote && session?.customer.customerType === "personal"
       ? "waitlist"
       : params.get("section") === "profile"
       ? "profile"
@@ -777,8 +781,9 @@ export function AccountPage() {
   useEffect(() => {
     if (isRemote && !isAuthenticated) {
       const waitlist = params.get("section") === "waitlist";
-      const query = waitlist ? waitlistLoginParams(params, true) : new URLSearchParams();
-      query.set("redirect", waitlist ? "/account" : "/account?" + params);
+      const cycles = params.get("section") === "cycles";
+      const query = waitlist ? waitlistLoginParams(params, true) : cycles ? cycleReturnParams(params) : new URLSearchParams();
+      query.set("redirect", waitlist || cycles ? "/account" : "/account?" + params);
       navigate(href("/login?" + query), { replace: true });
     }
   }, [isRemote, isAuthenticated, params]);
@@ -797,11 +802,16 @@ export function AccountPage() {
       <Link className="button button-outline" to={href("/account")}>{language === "en" ? "My account" : "个人中心"}</Link>
     </PageState>
   );
+  if (params.get("section") === "cycles" && isRemote && active !== "cycles") return (
+    <PageState title={language === "en" ? "Use your personal account to view recurring agreements." : "请使用本人个人账号查看周期协议。"}>
+      <Link className="button button-outline" to={href("/account")}>{language === "en" ? "My account" : "个人中心"}</Link>
+    </PageState>
+  );
   return (
     <MemberLayout
       active={active}
       title={
-        active === "waitlist" ? (language === "en" ? "My waitlist" : "我的候补") : active === "profile"
+        active === "cycles" ? (language === "en" ? "Recurring agreements" : "周期协议") : active === "waitlist" ? (language === "en" ? "My waitlist" : "我的候补") : active === "profile"
           ? language === "en"
             ? "My profile"
             : "本人资料"
@@ -813,7 +823,9 @@ export function AccountPage() {
       }
       description={t("accountSubtitle")}
     >
-      {active === "waitlist" ? (
+      {active === "cycles" ? (
+        <PersonalCycles key={identity} />
+      ) : active === "waitlist" ? (
         <PersonalWaitlist key={identity} />
       ) : active === "profile" ? (
         <OwnProfile key={identity} demo={!isRemote} />

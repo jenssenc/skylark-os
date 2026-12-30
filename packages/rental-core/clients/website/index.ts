@@ -17,6 +17,8 @@ import { assertSupportedCatalogVersion } from "./catalog";
 export { assertSupportedCatalogVersion } from "./catalog";
 export { createRentalWebsiteWaitlistClient } from "../waitlist";
 export type * from "../../src/waitlist";
+export { createRentalWebsiteCycleClient } from "../recurring-rental";
+export type * from "../../src/recurring-rental";
 export { createRentalWebsiteSessionClient, type RentalWebsiteSessionRequest } from "./session";
 export { createRentalWebsiteAuthClient, createRentalWebsiteAccountClient } from "./auth";
 export type { OwnProfileReadView, RentalWebsiteAuthPorts, RentalWebsiteAccountPorts,

@@ -5,7 +5,9 @@ import { join, sqltag as sql } from "@prisma/client/runtime/library";
 import { z } from "zod";
 import type { RentalCoreFactTransaction } from "./core-fact-storage";
 import type { AssetExitRecord } from "./asset-exit";
-import { RENTAL_OFFLINE_PAYMENT_METHOD_CODES } from "./contracts";
+import type { ActiveReservationRow } from "./postgres-core-facts";
+import { RENTAL_OFFLINE_PAYMENT_METHOD_CODES, type RentalRuleConfig } from "./contracts";
+import { bufferedRentalPeriod } from "./occupancy";
 import { carrierBillableWindow, carrierShipmentInventoryMutationBlocked } from "./carrier-shipment";
 import { pendingExtensionCountsAsDue } from "./extension-lifecycle";
 import { assertActionApplies, deriveFundingLedgers, isRealFundingEvent, resolveOfflineFundingEvents } from "./funding-events";
@@ -16,6 +18,8 @@ const eventSchema = z.object({ id: z.string(), tenantId: z.string(), workspaceId
   instrument: z.enum(["deposit", "preauthorization"]), action: z.enum(["initiate", "append", "capture", "refund", "release", "fail"]),
   amount: z.number().finite().nonnegative(), at: z.date(), provider: z.enum(["mock", "offline", "alipay", "wechat_pay", "stripe"]),
   paymentMethod: z.enum(RENTAL_OFFLINE_PAYMENT_METHOD_CODES).optional(), idempotencyKey: z.string().min(1) });
+const reservationBuffers = z.object({ fulfillment: z.object({ pickupBufferMinutes: z.number().int().nonnegative().optional(),
+  returnBufferMinutes: z.number().int().nonnegative().optional() }).optional() });
 
 function securitySelection(tenantId: string, workspaceId: string) {
   const scope = { tenantId, workspaceId };
@@ -126,27 +130,114 @@ function unresolvedSecurity(order: OrderSecurity, at: Date, logs: DepositAudit[]
   return due > deposit.collected || authorization > preauthorization.frozen;
 }
 
-/** 原履约预占已计入库存峰值，只找未被它覆盖的实领数量。旧分配没有 reservationId 时须能唯一回到原行。
- * 分批归还会拆出 returned 行，原 picked_up 行只剩未交回的数量。 */
-export async function uncoveredLotPickups(tx: RentalCoreFactTransaction, record: AssetExitRecord) {
+/** 原预占已计入库存峰值，只找未被它覆盖的分配量。旧分配须能唯一回到原行。
+ * 实际退出还核待领分配，采购原交接回读保留实领范围。分批归还按未交回余量核对。 */
+export async function uncoveredLotPickups(tx: RentalCoreFactTransaction, record: AssetExitRecord, includeAssigned = false) {
   const { tenantId, workspaceId, source: { itemGroupId, target: { locationId } } } = record;
   const observedAt = record.disposition ? new Date(record.disposition.recordedAt) : new Date();
-  return tx.$queryRaw<Array<{ orderId: string }>>(sql`
+  return tx.$queryRaw<Array<{ orderId: string; pickedUp: boolean }>>(sql`
     WITH pickups AS (
-      SELECT a."orderId", a.quantity, r.id, r.quantity-r."releasedQuantity" AS remaining,
+      SELECT a."orderId", a.quantity, a.status='picked_up' AS picked_up, r.id, r.quantity-r."releasedQuantity" AS remaining,
         COUNT(r.id) OVER (PARTITION BY a.id) AS matches
       FROM rental_allocations a JOIN rental_orders o ON o.id=a."orderId"
       LEFT JOIN rental_reservations r ON r."tenantId"=o."tenantId" AND r."workspaceId"=o."workspaceId"
         AND r."orderId"=o.id AND r."orderLineId"=a."orderLineId" AND r."itemGroupId"=a."itemGroupId"
         AND (a.metadata->>'reservationId' IS NULL OR r.id=a.metadata->>'reservationId')
-        AND r.status='fulfilled' AND (r."expiresAt" IS NULL OR r."expiresAt">=${postgresUtc(observedAt)})
+        AND (r.status='fulfilled' OR ${includeAssigned} AND a.status<>'picked_up' AND r.status='confirmed')
+        AND (r."expiresAt" IS NULL OR r."expiresAt">=${postgresUtc(observedAt)})
       WHERE o."tenantId"=${tenantId} AND o."workspaceId"=${workspaceId} AND a."assetId" IS NULL
         ${record.disposition ? sql`AND o."createdAt"<=${postgresUtc(observedAt)}` : sql``}
-        AND a."itemGroupId"=${itemGroupId} AND a.status='picked_up'
+        AND a."itemGroupId"=${itemGroupId}
+        AND (a.status='picked_up' OR ${includeAssigned} AND a.status IN ('pre_assigned','locked','allocated'))
         AND COALESCE(r."locationId",a.metadata->>'locationId',o."fulfillmentLocationId")=${locationId}
     )
-    SELECT "orderId" FROM pickups GROUP BY "orderId",id,remaining
+    SELECT "orderId", BOOL_OR(picked_up) AS "pickedUp" FROM pickups GROUP BY "orderId",id,remaining
     HAVING BOOL_OR(matches<>1 OR quantity<=0) OR SUM(quantity)>remaining LIMIT 201`);
+}
+
+/** 原取消、部分取消及软预占到期保留释放之前的占用。原变更前后像按预占键核数量。 */
+export async function endedExitReservations(tx: RentalCoreFactTransaction, record: AssetExitRecord, since: Date, observedAt: Date) {
+  const { tenantId, workspaceId, fields: { target }, source: { itemGroupId } } = record;
+  const checkedAt = new Date();
+  type Cancellation = { reservationId: string; at: Date; quantity: unknown; verified: boolean };
+  const partials = await tx.$queryRaw<Cancellation[]>(sql`
+    SELECT r.id AS "reservationId",c."appliedAt" AS at,post->'releasedQuantity' AS quantity,
+      (prior->'quantity'=to_jsonb(r.quantity) AND post->'quantity'=to_jsonb(r.quantity)
+        AND prior->'releasedQuantity'='0'::jsonb AND c."appliedAt">=r."createdAt"
+        AND c."appliedAt"<=coalesce(o."cancelledAt",${postgresUtc(checkedAt)})) AS verified
+    FROM rental_reservations r JOIN rental_orders o ON o.id=r."orderId"
+      AND o."tenantId"=r."tenantId" AND o."workspaceId"=r."workspaceId"
+    JOIN rental_order_changes c ON c."tenantId"=r."tenantId" AND c."workspaceId"=r."workspaceId" AND c."orderId"=r."orderId"
+      AND c.type='partial_line_cancel' AND c.status='applied' AND c.request->'lineIds' @> jsonb_build_array(r."orderLineId")
+    LEFT JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(c."beforeSnapshot"->'reservations')='array'
+      THEN c."beforeSnapshot"->'reservations' END) prior ON prior->>'id'=r.id
+    LEFT JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(c."afterSnapshot"->'reservations')='array'
+      THEN c."afterSnapshot"->'reservations' END) post ON post->>'id'=r.id
+    WHERE r."tenantId"=${tenantId} AND r."workspaceId"=${workspaceId} AND r."itemGroupId"=${itemGroupId}
+      AND r."locationId"=${target.locationId} AND (c."appliedAt">${postgresUtc(since)} OR o."cancelledAt">${postgresUtc(since)})
+    ORDER BY r.id,c.id LIMIT 10001`);
+  if (partials.length > 10000) throw new ServiceUnavailableException("原部分取消超过一次可核范围，未确认退出");
+  const cancellations = new Map<string, Cancellation>();
+  for (const part of partials) {
+    if (cancellations.has(part.reservationId)) part.verified = false;
+    cancellations.set(part.reservationId, part);
+  }
+  const rows = await tx.rentalReservation.findMany({ where: { tenantId, workspaceId, itemGroupId, locationId: target.locationId,
+    order: { tenantId, workspaceId }, OR: [
+      { status: "CANCELLED", order: { status: { in: ["CANCELLED", "NO_SHOW"] }, cancelledAt: { gt: since } } },
+      { status: { in: ["SOFT", "EXPIRED"] }, expiresAt: { gt: since, lt: checkedAt } },
+      { id: { in: [...cancellations.keys()] } }
+    ] },
+    select: { id: true, orderId: true, orderLineId: true, status: true, quantity: true, releasedQuantity: true, startAt: true, endAt: true, createdAt: true, expiresAt: true,
+      orderLine: { select: { orderId: true, cancelledQuantity: true } },
+      order: { select: { cancelledAt: true, actualRentalStartAt: true, ruleSnapshot: true,
+        allocations: { where: { assetId: { in: target.kind === "asset" ? [target.id] : [] } }, select: { orderLineId: true } } } } },
+    orderBy: { id: "asc" }, take: 10001 });
+  if (rows.length > 10000) throw new ServiceUnavailableException("原释放预约超过一次可核范围，未确认退出");
+  const reservations: ActiveReservationRow[] = [], unverified = new Set<string>();
+  for (const row of rows) {
+    const terminal = ["CANCELLED", "SOFT", "EXPIRED"].includes(row.status);
+    const releasedAt = terminal ? row.order.cancelledAt ?? row.expiresAt : null;
+    const part = cancellations.get(row.id), cancelled = part ? part.quantity : 0;
+    if (!reservationBuffers.safeParse(row.order.ruleSnapshot).success || terminal && (!releasedAt || row.createdAt > releasedAt)
+      || row.orderLine.orderId !== row.orderId || row.startAt >= row.endAt || !Number.isSafeInteger(row.quantity) || row.quantity <= 0
+      || typeof cancelled !== "number" || !Number.isSafeInteger(cancelled) || cancelled < 0 || cancelled > row.quantity
+      || part && (!part.verified || part.at > checkedAt || cancelled === 0) || row.orderLine.cancelledQuantity > 0 && !part) {
+      unverified.add(row.orderId);
+      continue;
+    }
+    const rule = row.order.ruleSnapshot as unknown as RentalRuleConfig;
+    const before = rule.fulfillment?.pickupBufferMinutes ?? 0, after = rule.fulfillment?.returnBufferMinutes ?? 0;
+    if (!Number.isSafeInteger(before) || !Number.isSafeInteger(after)
+      || !Number.isFinite(new Date(row.startAt.getTime() - before * 60000).getTime())
+      || !Number.isFinite(new Date(row.endAt.getTime() + after * 60000).getTime())) {
+      unverified.add(row.orderId);
+      continue;
+    }
+    const period = bufferedRentalPeriod(row.startAt.toISOString(), row.endAt.toISOString(), rule);
+    const released = Math.min(releasedAt?.getTime() ?? part!.at.getTime(), row.expiresAt?.getTime() ?? Infinity);
+    // 明确分配在计划起租前也须释放。缺少绑定起止时，不能用尚未进入租期或池内余量放行。
+    if (Math.max(since.getTime(), row.createdAt.getTime()) < released
+      && row.order.allocations.some(allocation => allocation.orderLineId === row.orderLineId)) {
+      unverified.add(row.orderId);
+      continue;
+    }
+    const from = Math.max(since.getTime(), row.createdAt.getTime(), Date.parse(period.startAt));
+    const until = Math.min(released, Date.parse(period.endAt));
+    if (from >= until) continue;
+    // 到期恰跨当前预占的读取边界时，原读口未提供逐行键，须保留待核以守住去重。
+    if (row.releasedQuantity !== cancelled || terminal && row.order.actualRentalStartAt
+      || terminal && row.status !== "CANCELLED" && row.expiresAt && row.expiresAt >= observedAt) {
+      unverified.add(row.orderId);
+      continue;
+    }
+    if (terminal && row.quantity > cancelled) reservations.push({ orderId: row.orderId, itemGroupId, locationId: target.locationId,
+      quantity: row.quantity - cancelled, startAt: new Date(from).toISOString(), endAt: new Date(until).toISOString() });
+    const partialEnd = Math.min(until, part?.at.getTime() ?? until);
+    if (cancelled > 0 && from < partialEnd) reservations.push({ orderId: row.orderId, itemGroupId, locationId: target.locationId,
+      quantity: cancelled, startAt: new Date(from).toISOString(), endAt: new Date(partialEnd).toISOString() });
+  }
+  return { reservations, unverified };
 }
 
 export async function linkedExitOrders(tx: RentalCoreFactTransaction, record: AssetExitRecord, at: Date, lock: boolean) {
@@ -161,6 +252,10 @@ export async function linkedExitOrders(tx: RentalCoreFactTransaction, record: As
       AND d."assetId"=${target.id})`
     : sql`o.id IN (SELECT r."orderId" FROM rental_reservations r WHERE r."tenantId"=${tenantId} AND r."workspaceId"=${workspaceId}
         AND r."itemGroupId"=${itemGroupId} AND r."locationId"=${target.locationId}
+      UNION SELECT a."orderId" FROM rental_allocations a JOIN rental_orders assigned ON assigned.id=a."orderId"
+        WHERE assigned."tenantId"=${tenantId} AND assigned."workspaceId"=${workspaceId} AND a."assetId" IS NULL
+        AND a."itemGroupId"=${itemGroupId} AND a.status IN ('pre_assigned','locked','allocated','picked_up')
+        AND COALESCE(a.metadata->>'locationId',assigned."fulfillmentLocationId")=${target.locationId}
       UNION SELECT d."orderId" FROM rental_stock_dispositions d WHERE d."tenantId"=${tenantId} AND d."workspaceId"=${workspaceId}
         AND d."assetId" IS NULL AND d."itemGroupId"=${itemGroupId} AND d."locationId"=${target.locationId})
       AND COALESCE(o."completedAt", o."cancelledAt", o."noShowAt", 'infinity'::timestamp)>${postgresUtc(new Date(effectiveFrom))}
@@ -168,14 +263,25 @@ export async function linkedExitOrders(tx: RentalCoreFactTransaction, record: As
   const refs = await tx.$queryRaw<Array<{ id: string }>>(sql`SELECT o.id FROM rental_orders o
     WHERE o."tenantId"=${tenantId} AND o."workspaceId"=${workspaceId} AND ${link} ORDER BY o.id LIMIT 10001`);
   if (refs.length > 10_000) throw new ServiceUnavailableException("原订单关系超出一次可核范围，未确认退出");
-  if (!refs.length) return [];
   const ids = refs.map(row => row.id);
   if (lock) {
+    // 单件处置也依赖同型号的未分配预约。锁住它们的原单，以免取消/到期在两次占用读取之间提交。
+    const capacityRefs = target.kind === "asset" && !record.disposition ? await tx.$queryRaw<Array<{ id: string }>>(sql`
+      SELECT DISTINCT r."orderId" AS id FROM rental_reservations r JOIN rental_orders o ON o.id=r."orderId"
+        AND o."tenantId"=r."tenantId" AND o."workspaceId"=r."workspaceId"
+      WHERE r."tenantId"=${tenantId} AND r."workspaceId"=${workspaceId}
+        AND r."itemGroupId"=${itemGroupId} AND r."locationId"=${target.locationId}
+        AND (r.status IN ('soft','confirmed','fulfilled','expired') AND r.quantity>r."releasedQuantity"
+          AND (r."expiresAt" IS NULL OR r."expiresAt">${postgresUtc(at)}) OR o."cancelledAt">${postgresUtc(at)})
+      ORDER BY id LIMIT 10001`) : [];
+    const lockIds = [...new Set([...ids, ...capacityRefs.map(row => row.id)])].sort();
+    if (lockIds.length > 10000) throw new ServiceUnavailableException("原订单关系超出一次可核范围，未确认退出");
     // 原订单先锁订单再拿资产。此处已持资产锁，遇在办原单直接拒绝，禁止等锁反转或跳过未核订单。
-    const locked = await tx.$queryRaw<Array<{ id: string }>>(sql`SELECT id FROM rental_orders WHERE "tenantId"=${tenantId}
-      AND "workspaceId"=${workspaceId} AND id IN (${join(ids)}) ORDER BY id FOR UPDATE SKIP LOCKED`);
-    if (locked.length !== refs.length) throw new ConflictException("关联订单正在办理，未能核全原交接和保证金");
+    const locked = lockIds.length ? await tx.$queryRaw<Array<{ id: string }>>(sql`SELECT id FROM rental_orders WHERE "tenantId"=${tenantId}
+      AND "workspaceId"=${workspaceId} AND id IN (${join(lockIds)}) ORDER BY id FOR UPDATE SKIP LOCKED`) : [];
+    if (locked.length !== lockIds.length) throw new ConflictException("关联订单正在办理，未能核全原交接和保证金");
   }
+  if (!refs.length) return [];
   const orders = await tx.rentalOrder.findMany({ where: { tenantId, workspaceId, id: { in: ids } },
     select: securitySelection(tenantId, workspaceId), orderBy: { id: "asc" } });
   if (orders.length !== refs.length) throw new ConflictException("原交接或保证金关系已变化");
