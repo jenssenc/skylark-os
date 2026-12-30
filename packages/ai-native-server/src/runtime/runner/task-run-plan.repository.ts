@@ -5,10 +5,11 @@ import type { Prisma, PrismaClient, AiTaskStatus } from '@prisma/client';
 import { z } from 'zod';
 import type { AiTaskPreparationDefinition, AiTaskRunnerLease, AiTaskRunnerPlan, AiTaskRunnerTaskMetadata } from '@rental-os/platform-server/ai-runtime';
 import { requestFingerprint } from '@rental-os/platform-contracts/request-fingerprint';
-import { isAiGoalPlan, isAiGoalPlanBoundToRun, type AiGoalPlanDraft } from '@rental-os/platform-contracts/ai-goal-plan';
+import { isAiGoalPlan, isAiGoalPlanBoundToRun, isAiTaskPlanVersion, type AiGoalPlanDraft, type AiTaskPlanVersionDraft } from '@rental-os/platform-contracts/ai-goal-plan';
 import { isStrictAiTaskTransactionBoundary, type AiTaskTransactionBoundary } from '../../task-transactions';
 import { AiTaskExecutionBudgetError, isRecoveryTimeLease } from '../task-execution-budget.ports';
 import type { AiTaskExecutionScopeSource } from './task-execution-budget.repository';
+import { preparePartialReplan, type PartialReplanInput, type ObservedPlanNodeStatus } from '../plan-graph-replan';
 
 type Db = Pick<PrismaClient, '$transaction' | 'aiTask' | 'aiRun' | 'aiTaskRunPlan' | 'aiTaskInputRequest' | 'aiTaskInputReceipt'>;
 type Tx = Prisma.TransactionClient;
@@ -42,6 +43,12 @@ export interface TaskRunPlanAuthority {
   /** Required whenever goalPlan is present, including before each new action.
    * Original receipt-only reconciliation does not require today's new-work policy. */
   authorizeGoalPlan?(plan: Readonly<AiTaskRunnerPlan>, lease: Readonly<AiTaskRunnerLease>, tx?: Tx): Promise<void>;
+  /** Current facts, checkpoints and approval scope for the exact successor.
+   * Step progress and cumulative usage are read by the repository, never by a model.
+   * A receipt may satisfy a new dependency only after its Core verifies it here. */
+  authorizeReplan?(previous: Readonly<AiTaskRunnerPlan>, proposed: Readonly<AiTaskRunnerPlan>,
+    lease: Readonly<AiTaskRunnerLease>, tx: Tx): Promise<Pick<PartialReplanInput,
+      'catalogue' | 'attestedCheckpoints' | 'revalidatedApprovalGates'> & { verifiedReceipts?: ReadonlyMap<string, string> }>;
 }
 
 /** Optional server-owned proof for an explicit operator model-control Run.
@@ -495,7 +502,113 @@ export class TaskRunPlanRepository<Database extends Db = Db> {
     const task = await (native ?? this.db).aiTask.findFirst({ where: { AND: [access.taskWhere, { scopeId: access.scopeId, status: 'RUNNING', cancelRequestedAt: null }] },
       select: { id: true, scopeId: true, status: true, cancelRequestedAt: true } });
     if (!task || task.id !== lease.taskId || task.scopeId !== access.scopeId || task.status !== 'RUNNING' || task.cancelRequestedAt !== null) throw denied();
+    const saved = await (native ?? this.db).aiTaskRunPlan.findUnique({ where: { scopeId_taskId_runId: {
+      scopeId: access.scopeId, taskId: lease.taskId, runId: lease.runId } } });
+    if (saved) await this.currentPlan(native ?? this.db, lease, access.scopeId, false, native);
     await this.held(native ?? this.db, lease, access, false, 'work', native);
+  }
+
+  private async publishedHead(db: Pick<PrismaClient, 'aiRun'>, scopeId: string, taskId: string) {
+    const row = await db.aiRun.findFirst({ where: { scopeId, taskId, executionPlan: { isNot: null } },
+      orderBy: { sequence: 'desc' }, select: { id: true, scopeId: true, taskId: true, sequence: true, executionPlan: true } });
+    if (row && (row.scopeId !== scopeId || row.taskId !== taskId || !Number.isSafeInteger(row.sequence) || row.sequence < 1
+      || !row.executionPlan || row.executionPlan.scopeId !== scopeId || row.executionPlan.taskId !== taskId
+      || row.executionPlan.runId !== row.id || requestFingerprint(row.executionPlan.payload) !== row.executionPlan.planHash)) throw denied();
+    return row;
+  }
+
+  /** The Task row lock serializes publication across Runs. The unique original
+   * Run sequence is the head; no mutable second plan pointer or scheduler exists. */
+  private async publishGoalPlan(tx: Tx, plan: AiTaskRunnerPlan, lease: AiTaskRunnerLease, scopeId: string, replay: boolean) {
+    const head = await this.publishedHead(tx, scopeId, lease.taskId);
+    const previous = head?.executionPlan && aiTaskRunPlanSchema.parse(head.executionPlan.payload);
+    if (!plan.goalPlan) {
+      // An older producer cannot erase an established GoalSpec lineage.
+      if (previous?.goalPlan) throw conflict();
+      return;
+    }
+    if (!this.nativeScope || !isStrictAiTaskTransactionBoundary(this.transactions)) throw unavailable();
+    const run = await tx.aiRun.findFirst({ where: { scopeId, taskId: lease.taskId, id: lease.runId } });
+    if (!run || run.scopeId !== scopeId || run.taskId !== lease.taskId || run.id !== lease.runId
+      || run.sequence !== plan.goalPlan.graph.planRevision) throw conflict();
+    if (replay) {
+      if (!head || head.id !== lease.runId) throw conflict();
+      return;
+    }
+    if (run.sequence === 1) {
+      if (head || run.inputReceiptId != null || run.resourceOriginRunId != null) throw conflict();
+      return;
+    }
+    if (!head || !previous?.goalPlan || previous.taskId !== plan.taskId || previous.runId !== head.id
+      || head.sequence + 1 !== run.sequence || plan.goalPlan.graph.parentRunId !== head.id
+      || plan.goalPlan.graph.parentPlanRevision !== previous.goalPlan.graph.planRevision
+      || run.resourceOriginRunId !== plan.goalPlan.goal.budgetCeiling.resourceOriginRunId
+      || typeof this.planAuthority.authorizeReplan !== 'function') throw conflict();
+    const facts = await this.planAuthority.authorizeReplan(structuredClone(previous), structuredClone(plan), structuredClone(lease), tx);
+    const observations = await this.originalNodeStatuses(tx, scopeId, previous.goalPlan, facts.verifiedReceipts);
+    // The original ledger reader validates plans with this module's schema.
+    // Load it after schema initialization rather than creating an import cycle.
+    const { readOriginalTaskResourceUsageOn } = await import('../../collaboration-resource-budget');
+    const usage = await readOriginalTaskResourceUsageOn(tx, { scopeId, taskId: lease.taskId,
+      runId: plan.goalPlan.goal.budgetCeiling.resourceOriginRunId });
+    if (!usage) throw unavailable();
+    const resource = (name: typeof usage[number]['resource']) => {
+      const row = usage.find(item => item.resource === name);
+      if (!row) throw unavailable();
+      return { used: row.consumed, held: row.reserved + row.pending };
+    };
+    const steps = resource('steps'), calls = resource('calls'), time = resource('active_ms'), output = resource('output_bytes');
+    const checked = preparePartialReplan({ previous: previous.goalPlan, proposed: plan.goalPlan,
+      observedStatuses: observations, catalogue: facts.catalogue, attestedCheckpoints: facts.attestedCheckpoints,
+      revalidatedApprovalGates: facts.revalidatedApprovalGates, cumulativeUsage: { rootTaskId: lease.taskId,
+        completedSteps: steps.used, usedCalls: calls.used, elapsedMs: time.used, outputBytes: output.used,
+        reservedSteps: steps.held, reservedCalls: calls.held, reservedMs: time.held, reservedOutputBytes: output.held,
+        unresolvedUnknownCount: observations.filter(item => item.status === 'unknown').length } });
+    if (!checked.ok || checked.planHash !== requestFingerprint(plan.goalPlan)) throw conflict();
+  }
+
+  private async originalNodeStatuses(tx: Tx, scopeId: string, previous: AiGoalPlanDraft,
+    verifiedReceipts: ReadonlyMap<string, string> | undefined): Promise<ObservedPlanNodeStatus[]> {
+    const nodes = previous.graph.nodes.filter(node => node.disposition !== 'superseded');
+    const runIds = [...new Set(nodes.map(node => node.binding.runId))];
+    if (runIds.length > 32) throw unavailable();
+    const key = { scopeId, taskId: previous.goal.rootTaskId };
+    const runs = await tx.aiRun.findMany({ where: { ...key, id: { in: runIds } },
+      select: { id: true, scopeId: true, taskId: true, executionPlan: true }, take: 33 });
+    const originals = new Map<string, AiTaskRunnerPlan>();
+    for (const run of runs) {
+      const saved = run.executionPlan, parsed = aiTaskRunPlanSchema.safeParse(saved?.payload);
+      if (run.scopeId !== scopeId || run.taskId !== key.taskId || !runIds.includes(run.id) || !saved || !parsed.success
+        || saved.scopeId !== scopeId || saved.taskId !== key.taskId || saved.runId !== run.id
+        || parsed.data.runId !== run.id || parsed.data.taskId !== key.taskId || !parsed.data.goalPlan
+        || saved.planHash !== requestFingerprint(parsed.data)) throw denied();
+      originals.set(run.id, parsed.data);
+    }
+    if (originals.size !== runIds.length) throw unavailable();
+    const rows = await tx.aiStep.findMany({ where: { ...key, runId: { in: runIds } }, orderBy: [{ runId: 'asc' }, { sequence: 'asc' }],
+      take: 1001, include: { executionCharges: { select: { chargeId: true }, take: 1 },
+        gatewayInvocations: { select: { id: true }, take: 1 }, resultArtifacts: { select: { id: true }, take: 1 },
+        executionPhases: { select: { id: true }, take: 1 } } });
+    if (rows.length > 1000 || rows.some(row => row.scopeId !== scopeId || row.taskId !== key.taskId || !originals.has(row.runId))) throw unavailable();
+    const indexed = new Map(rows.map(row => [JSON.stringify([row.runId, row.sequence]), row]));
+    if (indexed.size !== rows.length) throw denied();
+    return nodes.map(node => {
+      const original = originals.get(node.binding.runId)!;
+      const position = original.goalPlan!.graph.executionNodeIds.indexOf(node.id);
+      const registration = original.steps[position];
+      if (position < 0 || !registration || registration.registrationRef !== node.binding.registrationRef
+        || registration.toolCode !== node.tool.code || registration.toolVersion !== node.tool.version) throw denied();
+      const row = indexed.get(JSON.stringify([node.binding.runId, position + 1]));
+      // Under the original Task lock, absence of the required Step proves it
+      // was never dispatched. Existing admissions/markers freeze its locator.
+      if (!row) return { nodeId: node.id, status: 'pending' as const };
+      if (row.toolCode !== registration.toolCode || row.toolVersion !== registration.toolVersion) throw denied();
+      const untouched = row.status === 'PENDING' && row.effect === 'NONE' && row.resultRef === null
+        && !row.executionCharges.length && !row.gatewayInvocations.length && !row.resultArtifacts.length && !row.executionPhases.length;
+      const status = row.status === 'PENDING' && !untouched ? 'unknown' : row.status.toLowerCase() as ObservedPlanNodeStatus['status'];
+      return { nodeId: node.id, status, ...(row.resultRef && verifiedReceipts?.get(node.id) === row.resultRef
+        ? { originalReceiptRef: row.resultRef } : {}) };
+    });
   }
 
   async savePlan(value: AiTaskRunnerPlan, lease: AiTaskRunnerLease,
@@ -516,6 +629,7 @@ export class TaskRunPlanRepository<Database extends Db = Db> {
       if (prior && (prior.planHash !== hash || prior.authorityHash !== proof.authorityHash || prior.policyVersion !== proof.policyVersion)) throw conflict();
       const current = planProofSchema.parse(await this.authorize(plan, lease, tx));
       if (current.authorityHash !== proof.authorityHash || current.policyVersion !== proof.policyVersion || Date.parse(current.expiresAt) <= this.wall().getTime()) throw denied();
+      await this.publishGoalPlan(tx, plan, lease, access.scopeId, prior !== null);
       if (!prior) {
         // Validate the exact JSON persisted by Prisma. Domain interfaces stay
         // closed, and serialization cannot silently change the original hash.
@@ -549,6 +663,30 @@ export class TaskRunPlanRepository<Database extends Db = Db> {
     if (plan.taskId !== task.taskId) throw denied();
     await this.held(db, lease, access, false, mode, native);
     return { ...plan, taskRevision: task.revision };
+  }
+
+  /** A consumer reads/checks the exact published version on the same current
+   * work authority. Keep resolve's legacy rebased Task revision unchanged;
+   * hashes here always cover the immutable original payload, never that rebase. */
+  async resolveVersion(task: AiTaskRunnerTaskMetadata, lease: AiTaskRunnerLease,
+    expected?: AiTaskPlanVersionDraft, transaction?: Tx): Promise<{ plan: AiTaskRunnerPlan; version: AiTaskPlanVersionDraft }> {
+    task = structuredClone(task); lease = structuredClone(lease); expected = expected && structuredClone(expected);
+    if (!this.nativeScope || expected && !isAiTaskPlanVersion(expected)) throw denied();
+    if (!transaction) return this.withRunObservation(lease, tx => this.resolveVersion(task, lease, expected, tx));
+    const access = await this.access(lease, 'work', transaction);
+    await this.held(transaction, lease, access, false, 'work', transaction);
+    const current = await this.preparationTask(transaction, lease, access);
+    if (current.id !== task.taskId || current.revision !== task.revision || current.status.toLowerCase() !== task.status
+      || current.cancelRequestedAt !== null || task.cancelRequestedAt !== null || !['QUEUED', 'RUNNING'].includes(current.status)) throw conflict();
+    const plan = await this.currentPlan(transaction, lease, access.scopeId, false, transaction);
+    if (!plan.goalPlan) throw unavailable();
+    const graph = plan.goalPlan.graph;
+    const version: AiTaskPlanVersionDraft = { taskId: plan.taskId, runId: plan.runId, taskRevision: current.revision,
+      publishedTaskRevision: plan.taskRevision, planRevision: graph.planRevision, parentPlanRevision: graph.parentPlanRevision,
+      parentRunId: graph.parentRunId, planHash: requestFingerprint(plan), goalPlanHash: requestFingerprint(plan.goalPlan) };
+    if (!isAiTaskPlanVersion(version) || expected && requestFingerprint(expected) !== requestFingerprint(version)) throw conflict();
+    await this.finishPreparationRead(transaction, lease, 'work', access, current);
+    return { plan: { ...plan, taskRevision: current.revision }, version };
   }
 
   async resourceOrigin(plan: AiTaskRunnerPlan, lease: AiTaskRunnerLease, accountingOnly = false, transaction?: Tx): Promise<AiTaskRunnerPlan> {
@@ -614,7 +752,7 @@ export class TaskRunPlanRepository<Database extends Db = Db> {
     return original;
   }
 
-  protected async currentPlan(db: Pick<PrismaClient, 'aiTaskRunPlan'>, lease: AiTaskRunnerLease, scopeId: string, originalOnly = false, transaction?: Tx) {
+  protected async currentPlan(db: Pick<PrismaClient, 'aiTaskRunPlan' | 'aiRun'>, lease: AiTaskRunnerLease, scopeId: string, originalOnly = false, transaction?: Tx) {
     const row = await db.aiTaskRunPlan.findUnique({ where: { scopeId_taskId_runId: { scopeId, taskId: lease.taskId, runId: lease.runId } } });
     if (!row) throw unavailable();
     if (row.scopeId !== scopeId || row.taskId !== lease.taskId || row.runId !== lease.runId
@@ -626,6 +764,10 @@ export class TaskRunPlanRepository<Database extends Db = Db> {
     // closed or replaced *new execution* policy must not erase old debt.
     // Only normal execution/capture reauthorizes a fresh plan here.
     if (!originalOnly) {
+      if (plan.goalPlan) {
+        const head = await this.publishedHead(db, scopeId, lease.taskId);
+        if (!head || head.id !== lease.runId || head.sequence !== plan.goalPlan.graph.planRevision) throw conflict();
+      }
       const proof = planProofSchema.parse(await this.authorize(plan, lease, transaction));
       if (proof.authorityHash !== row.authorityHash || proof.policyVersion !== row.policyVersion || Date.parse(proof.expiresAt) <= this.wall().getTime()) throw denied();
     }

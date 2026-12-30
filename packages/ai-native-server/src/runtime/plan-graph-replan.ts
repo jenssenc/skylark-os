@@ -74,6 +74,12 @@ export interface TaskCumulativeResourceSnapshot {
   readonly elapsedMs: number;
   readonly outputBytes: number;
   readonly unresolvedUnknownCount: number;
+  /** Original reservations, including unknown effects, remain unavailable to
+   * a successor. Older callers without reservations retain their old shape. */
+  readonly reservedSteps?: number;
+  readonly reservedCalls?: number;
+  readonly reservedMs?: number;
+  readonly reservedOutputBytes?: number;
 }
 
 export type PlanGraphGuardrailErrorCode =
@@ -195,13 +201,14 @@ function computeRemainingLimits(
   plannedCalls: number,
   issues: PlanGraphGuardrailIssue[],
 ) {
-  const remainingSteps = limits.maxSteps - usage.completedSteps - plannedCount;
-  const remainingCalls = limits.maxCalls - usage.usedCalls;
-  const remainingMs = limits.maxTotalMs - usage.elapsedMs;
-  const remainingOutputBytes = limits.maxOutputBytes - usage.outputBytes;
+  const held = [usage.reservedSteps ?? 0, usage.reservedCalls ?? 0, usage.reservedMs ?? 0, usage.reservedOutputBytes ?? 0];
+  const remainingSteps = limits.maxSteps - usage.completedSteps - held[0] - plannedCount;
+  const remainingCalls = limits.maxCalls - usage.usedCalls - held[1];
+  const remainingMs = limits.maxTotalMs - usage.elapsedMs - held[2];
+  const remainingOutputBytes = limits.maxOutputBytes - usage.outputBytes - held[3];
 
   if (
-    [usage.completedSteps, usage.usedCalls, usage.elapsedMs, usage.outputBytes, usage.unresolvedUnknownCount]
+    [usage.completedSteps, usage.usedCalls, usage.elapsedMs, usage.outputBytes, usage.unresolvedUnknownCount, ...held]
       .some(value => !Number.isSafeInteger(value) || value < 0) ||
     remainingSteps < 0 ||
     remainingCalls < plannedCalls ||

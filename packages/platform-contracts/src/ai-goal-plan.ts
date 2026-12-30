@@ -50,6 +50,13 @@ export interface AiPlanGraphDraft {
   executionNodeIds: string[];
 }
 export interface AiGoalPlanDraft { goal: AiGoalSpecDraft; graph: AiPlanGraphDraft }
+/** Original plan identity plus the current Task CAS waterline. A hash or
+ * version read is not authorization to dispatch or to read original results. */
+export interface AiTaskPlanVersionDraft {
+  taskId: string; runId: string; taskRevision: number; publishedTaskRevision: number;
+  planRevision: number; parentPlanRevision: number | null; parentRunId: string | null;
+  planHash: string; goalPlanHash: string;
+}
 export interface AiGoalPlanRunShape {
   taskId: string; runId: string; limits: AiTaskPlanLimitsDraft;
   steps: readonly { registrationRef: string; toolCode: string; toolVersion: string; operation: 'readonly' | 'idempotent' | 'external_unknown' }[];
@@ -61,6 +68,10 @@ const unique = (schema: AiLeafSchemaDraft, limit: number): AiLeafSchemaDraft => 
 const coreId = { ...leafText(64), pattern: '^[a-z](?:[a-z0-9]|-(?=[a-z0-9])){0,63}$(?![\\s\\S])' };
 const capability = leafClosed({ coreId, id: identifier, version: leafText(64) });
 export const AI_GOAL_PLAN_SCHEMAS: Readonly<Record<string, AiLeafSchemaDraft>> = Object.freeze({
+  AiTaskPlanVersionDraft: leafClosed({ taskId: identifier, runId: identifier, taskRevision: revision, publishedTaskRevision: revision,
+    planRevision: revision, parentPlanRevision: nullable(revision), parentRunId: nullable(identifier),
+    planHash: { ...leafText(64, 64), pattern: '^[a-f0-9]{64}$(?![\\s\\S])' },
+    goalPlanHash: { ...leafText(64, 64), pattern: '^[a-f0-9]{64}$(?![\\s\\S])' } }),
   AiGoalSpecDraft: leafClosed({ contractVersion: leafEnum(AI_GOAL_SPEC_VERSION), rootTaskId: identifier,
     objective: leafClosed({ source: leafEnum('original_task_input'), kind: leafEnum('human_goal', 'structured_request') }),
     source: leafClosed({ inputRef: identifier, inputRevision: revision,
@@ -96,6 +107,14 @@ const same = (left: unknown, right: unknown): boolean => {
 };
 /** Equality of a frozen goal description, never a grant to read or execute. */
 export const aiGoalSpecEquals = (left: AiGoalSpecDraft, right: AiGoalSpecDraft): boolean => same(left, right);
+
+export function isAiTaskPlanVersion(value: unknown): value is AiTaskPlanVersionDraft {
+  if (!validateAiLeafSchemaValue(AI_GOAL_PLAN_SCHEMAS.AiTaskPlanVersionDraft, value, AI_GOAL_PLAN_SCHEMAS)) return false;
+  const version = value as AiTaskPlanVersionDraft;
+  return version.publishedTaskRevision <= version.taskRevision && (version.planRevision === 1
+    ? version.parentPlanRevision === null && version.parentRunId === null
+    : version.parentPlanRevision === version.planRevision - 1 && version.parentRunId !== null && version.parentRunId !== version.runId);
+}
 
 /** Kahn traversal is bounded and deterministic; it cannot invoke tool code. */
 export function aiPlanGraphOrder(graph: AiPlanGraphDraft): string[] | null {
