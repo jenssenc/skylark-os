@@ -5,7 +5,7 @@ import type { PrismaClient } from '@prisma/client';
 import { prismaRuntime } from '@rental-os/platform-server/prisma-runtime';
 import { requestFingerprint } from '@rental-os/platform-contracts/request-fingerprint';
 import { AI_TASK_DRAFT_VERSION, type AiTaskStatusDraft, type AiStepStatusDraft } from '@rental-os/platform-contracts/ai-task';
-import { AI_TASK_PLAN_OBSERVATION_LIMITS, AI_TASK_PLAN_OBSERVATION_VERSION, isAiTaskPlanRead,
+import { AI_TASK_PLAN_OBSERVATION_LIMITS, AI_TASK_PLAN_OBSERVATION_VERSION, AI_TASK_PLAN_VERSION_PROOF, isAiTaskPlanRead,
   AI_ORIGINAL_TASK_PLAN_ARTIFACT_RENDERER, type AiTaskPlanObservationDraft, type AiTaskPlanReadDraft, type AiTaskRunPlanObservationDraft }
   from '@rental-os/platform-contracts/ai-task-plan';
 import { AiTaskListRepository, type AiTaskListAuthority } from './runtime/ai-task-list.repository';
@@ -53,7 +53,8 @@ export class TaskPlanObservationReader {
 
   async read(query: AiTaskPlanReadDraft): Promise<AiTaskPlanObservationDraft> {
     if (!isAiTaskPlanRead(query)) throw new AiTaskRepositoryError('AI_INVALID_INPUT');
-    const taskId = query.taskId, operations = ['read_metadata', 'read_events', 'read_step_terminal'] as const;
+    const taskId = query.taskId, versionProof = query.versionProof === AI_TASK_PLAN_VERSION_PROOF;
+    const operations = ['read_metadata', 'read_events', 'read_step_terminal'] as const;
     const access = await this.tasks.resolveAccess(taskId, operations[0]);
     const check = async () => {
       for (const operation of operations) {
@@ -117,9 +118,11 @@ export class TaskPlanObservationReader {
               const byAction = new Map(steps.map(step => [step.actionId, step]));
               if (byAction.size !== steps.length) throw new AiTaskRepositoryError('AI_STORAGE_UNAVAILABLE');
               const used = new Set<string>();
+              const includeVersion = versionProof || original.goalPlan?.goal.assignment !== undefined;
               plan = { state: 'observed', planHash: row.planHash, createdAt: row.createdAt.toISOString(), taskRevision: original.taskRevision,
                 limits: original.limits,
-                ...(original.goalPlan ? { goalPlan: original.goalPlan } : {}),
+                ...(original.goalPlan ? { goalPlan: original.goalPlan,
+                  ...(includeVersion ? { goalPlanHash: requestFingerprint(original.goalPlan) } : {}) } : {}),
                 steps: original.steps.map((definition, index) => {
                   const actionId = aiStepActionId(access.scope, taskId, definition.registrationRef), step = byAction.get(actionId);
                   if (step && (step.toolCode !== definition.toolCode || step.toolVersion !== definition.toolVersion))
@@ -128,7 +131,8 @@ export class TaskPlanObservationReader {
                   return { ...definition, position: index + 1, registration: step ? { state: 'observed', stepId: step.id,
                     sequence: step.sequence, revision: step.revision, status: step.status.toLowerCase() as AiStepStatusDraft,
                     effect: step.effect.toLowerCase() as 'none' | 'possible' | 'committed',
-                    resultId: step.resultRef } : { state: 'not_registered' } };
+                    resultId: step.resultRef } : { state: 'not_registered',
+                      ...(includeVersion ? { originalAbsence: 'verified_in_task_snapshot' as const } : {}) } };
                 }) };
               if (used.size !== steps.length) throw new AiTaskRepositoryError('AI_STORAGE_UNAVAILABLE');
             }

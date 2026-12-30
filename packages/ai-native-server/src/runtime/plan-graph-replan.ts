@@ -11,7 +11,7 @@
  * - Does NOT dispatch models or Core actions, does NOT grant permissions or approvals,
  *   and does NOT create a second task/run/budget ledger outside the original Runner. */
 import {
-  aiGoalSpecEquals,
+  aiGoalSpecRevisionFollows,
   aiPlanGraphOrder,
   AI_AUDIO_MODEL_STEP_CODE,
   AI_IMAGE_MODEL_STEP_CODE,
@@ -435,7 +435,8 @@ export function validatePlanGraphGuardrails(input: {
 }
 
 /** Performs versioned Partial Re-plan (AGW-05.3):
- * - Rejects any mutation to GoalSpec (scope, objective binding, budget ceiling, autonomy boundary).
+ * - Freezes GoalSpec scope, original input, budget ceiling and autonomy boundary.
+ *   An explicitly bound business source can advance independently of planRevision.
  * - Freezes ALL non-pending nodes (succeeded / unknown / running / failed / cancelled) so no
  *   completed or uncertain operation is ever dropped, edited, or re-dispatched under a new key.
  * - Replaces ONLY unexecuted pending subgraph nodes, compiles the new serial Runner slice,
@@ -451,7 +452,7 @@ export function preparePartialReplan(input: PartialReplanInput): PartialReplanRe
     };
   }
 
-  if (!aiGoalSpecEquals(previous.goal, proposed.goal)) {
+  if (!aiGoalSpecRevisionFollows(previous.goal, proposed.goal)) {
     issues.push({
       code: 'PARTIAL_REPLAN_GOAL_MUTATED',
       detail: '局部重规划禁止修改原 GoalSpec 的范围、预算上限或自动边界',

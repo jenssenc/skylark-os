@@ -1,19 +1,42 @@
+/** Original assignment → one root Task/Run, under current source authority.
+ * Stores metadata only; handoff/revision uses the original Task, never creation
+ * as a way to change its principal, retry unknown effects or execute business. */
 import { isStrictAiTaskTransactionBoundary, type AiTaskTransactionBoundary } from '../task-transactions';
 import { randomUUID } from "node:crypto";
-import { prismaRuntime } from '@rental-os/platform-server/prisma-runtime';
+import { isPrismaKnownRequestError, prismaRuntime } from '@rental-os/platform-server/prisma-runtime';
 import type { Prisma, PrismaClient } from "@prisma/client";
 import { z } from "zod";
 import { AI_TASK_DRAFT_VERSION, AI_TASK_STATUSES_DRAFT } from "@rental-os/platform-contracts/ai-task";
 import type { AiExecutionContext } from "@rental-os/platform-contracts/ai-gateway";
 import { requestFingerprint } from "@rental-os/platform-contracts/request-fingerprint";
+import { isAiGoalAssignment, type AiGoalAssignmentDraft } from '@rental-os/platform-contracts/ai-goal-plan';
 import { aiTaskAccessFromContext, AiTaskRepositoryError } from "./task-persistence.repository";
 
 const id = z.string().min(1).max(191).regex(/^[A-Za-z0-9][A-Za-z0-9._:-]*$/u);
 const commandSchema = z.object({ creationKey: id.max(128), sceneCode: id.max(128), inputRef: id }).strict();
 const grantSchema = z.object({
   context: z.unknown(), creationAllowed: z.literal(true), sceneCode: id.max(128), sceneVersion: id.max(64),
-  inputRef: id, inputRevision: z.number().int().positive().max(4294967295), inputHash: z.string().regex(/^[a-f0-9]{64}$/u)
+  inputRef: id, inputRevision: z.number().int().positive().max(4294967295), inputHash: z.string().regex(/^[a-f0-9]{64}$/u),
+  assignment: z.custom<AiGoalAssignmentDraft>(isAiGoalAssignment).optional()
 }).strict();
+
+/** Deterministic storage identity only. The required source authority must
+ * resolve the assignment and current represented scope before this is used.
+ * Keeping the old key untouched for unextended hosts preserves old receipts. */
+export function aiTaskAssignmentCreationKey(assignment: AiGoalAssignmentDraft,
+  owner: Pick<ReturnType<typeof aiTaskAccessFromContext>, 'scope' | 'audience' | 'actorKind' | 'actorId'>): string {
+  if (!isAiGoalAssignment(assignment) || assignment.principal.kind !== owner.actorKind.toLowerCase()
+    || assignment.principal.id !== owner.actorId || assignment.principal.audience !== owner.audience.toLowerCase())
+    throw new AiTaskRepositoryError('AI_ACCESS_DENIED');
+  return `goal-assignment:${requestFingerprint({ assignment, scope: owner.scope, audience: owner.audience,
+    ownerKind: owner.actorKind, ownerId: owner.actorId })}`;
+}
+function storageKey(grant: { assignment?: AiGoalAssignmentDraft },
+  access: Parameters<typeof aiTaskAssignmentCreationKey>[1], creationKey: string) {
+  if (!grant.assignment) return creationKey;
+  if (grant.assignment.originalKey !== creationKey) throw new AiTaskRepositoryError('AI_REVISION_CONFLICT');
+  return aiTaskAssignmentCreationKey(grant.assignment, access);
+}
 
 /** Must authorize the real principal, scene and immutable input reference. No allow-all implementation is supplied. */
 export interface AiTaskCreationAuthority {
@@ -28,6 +51,7 @@ export interface AiTaskCreationAuthority {
   resolve(sceneCode: string, inputRef: string, transaction?: Prisma.TransactionClient): Promise<{
     context: AiExecutionContext; creationAllowed: true; sceneCode: string; sceneVersion: string;
     inputRef: string; inputRevision: number; inputHash: string;
+    assignment?: AiGoalAssignmentDraft;
   }>;
 }
 /** Current read authorization and an ORIGINAL immutable input proof. This
@@ -36,6 +60,7 @@ export interface AiTaskCreationReceiptAuthority {
   resolve(sceneCode: string, inputRef: string): Promise<{
     context: AiExecutionContext; sceneCode: string; sceneVersion: string;
     inputRef: string; inputRevision: number; inputHash: string;
+    assignment?: AiGoalAssignmentDraft;
   }>;
 }
 const receiptGrantSchema = grantSchema.omit({ creationAllowed: true });
@@ -77,13 +102,13 @@ export class TaskCreationPersistenceRepository {
       const parsed = receiptGrantSchema.safeParse(value);
       if (!parsed.success || parsed.data.sceneCode !== input.sceneCode || parsed.data.inputRef !== input.inputRef)
         throw new AiTaskRepositoryError('AI_ACCESS_DENIED');
-      return { grant: parsed.data, access: aiTaskAccessFromContext(parsed.data.context as AiExecutionContext,
-        input.creationKey, this.clock()) };
+      const access = aiTaskAccessFromContext(parsed.data.context as AiExecutionContext, input.creationKey, this.clock());
+      return { grant: parsed.data, access, storageKey: storageKey(parsed.data, access, input.creationKey) };
     };
     const initial = await access();
     const where: Prisma.AiTaskWhereInput = { scope: { is: initial.access.scope }, scopeKind: initial.access.scope.kind,
       audience: initial.access.audience, ownerKind: initial.access.actorKind, ownerId: initial.access.actorId,
-      creationKey: input.creationKey };
+      creationKey: initial.storageKey };
     let row, observed = false;
     try {
       row = structuredClone(await this.db.aiTask.findFirst({ where, select: { ...selectedTask, scope: true, scopeId: true, scopeKind: true,
@@ -93,7 +118,8 @@ export class TaskCreationPersistenceRepository {
     } catch { /* Read uncertainty is not proof that the original write failed. */ }
     const current = await access();
     const proof = (grant: z.infer<typeof receiptGrantSchema>) => ({ sceneCode: grant.sceneCode, sceneVersion: grant.sceneVersion,
-      inputRef: grant.inputRef, inputRevision: grant.inputRevision, inputHash: grant.inputHash });
+      inputRef: grant.inputRef, inputRevision: grant.inputRevision, inputHash: grant.inputHash,
+      ...(grant.assignment ? { assignment: grant.assignment } : {}) });
     if (current.access.bindingKey !== initial.access.bindingKey
       || requestFingerprint(proof(current.grant)) !== requestFingerprint(proof(initial.grant))) throw new AiTaskRepositoryError('AI_ACCESS_DENIED');
     if (!observed || !row) return { state: observed ? 'not_observed' as const : 'unknown' as const,
@@ -102,7 +128,7 @@ export class TaskCreationPersistenceRepository {
     if (!row.scope || row.scope.id !== row.scopeId || row.scope.kind !== initial.access.scope.kind || row.scope.scopeKey !== initial.access.scope.scopeKey
       || row.scope.tenantId !== initial.access.scope.tenantId || row.scope.workspaceId !== initial.access.scope.workspaceId
       || row.scopeKind !== initial.access.scope.kind || row.ownerKind !== initial.access.actorKind || row.ownerId !== initial.access.actorId
-      || row.audience !== initial.access.audience || row.creationKey !== input.creationKey
+      || row.audience !== initial.access.audience || row.creationKey !== initial.storageKey
       || row.sceneCode !== initial.grant.sceneCode || row.sceneVersion !== initial.grant.sceneVersion
       || row.inputRef !== initial.grant.inputRef || row.inputRevision !== initial.grant.inputRevision
       || row.inputHash !== initial.grant.inputHash || typeof originalFingerprint !== 'string' || !/^[a-f0-9]{64}$/u.test(originalFingerprint))
@@ -113,23 +139,25 @@ export class TaskCreationPersistenceRepository {
     // The durable ORIGINAL fingerprint is not recomputed from today's role,
     // model or policy. Current authority still verifies the immutable input.
     return { state: 'observed' as const, creationKey: input.creationKey, retryable: false as const,
-      nextAction: 'read_original_task' as const, task: this.result(row, input.creationKey, originalFingerprint, true) };
+      nextAction: 'read_original_task' as const, task: this.result(row, initial.storageKey, originalFingerprint, true) };
   }
 
-  private async grant(sceneCode: string, inputRef: string, candidateId: string, transaction?: Prisma.TransactionClient) {
+  private async grant(input: z.infer<typeof commandSchema>, candidateId: string, transaction?: Prisma.TransactionClient) {
+    const { sceneCode, inputRef } = input;
     let value: unknown;
-    try { value = await this.authority!.resolve(sceneCode, inputRef, transaction); }
+    try { value = structuredClone(await this.authority!.resolve(sceneCode, inputRef, transaction)); }
     catch { throw new AiTaskRepositoryError("AI_ACCESS_DENIED"); }
     const parsed = grantSchema.safeParse(value);
     if (!parsed.success || parsed.data.sceneCode !== sceneCode || parsed.data.inputRef !== inputRef) throw new AiTaskRepositoryError("AI_ACCESS_DENIED");
     const grant = parsed.data;
     const access = aiTaskAccessFromContext(grant.context as AiExecutionContext, candidateId, this.clock());
-    return { grant, access, fingerprint: requestFingerprint({
+    return { grant, access, storageKey: storageKey(grant, access, input.creationKey), fingerprint: requestFingerprint({
       version: "ai-task-creation-1", scope: access.scope, audience: access.audience, ownerKind: access.actorKind, ownerId: access.actorId,
       // Durable creation fingerprints retain their original owner tuple. Current
       // access.bindingKey separately rechecks rights; never reinterpret old keys.
       authorizationBinding: access.ownershipBindingKey, sceneCode: grant.sceneCode, sceneVersion: grant.sceneVersion,
-      inputRef: grant.inputRef, inputRevision: grant.inputRevision, inputHash: grant.inputHash
+      inputRef: grant.inputRef, inputRevision: grant.inputRevision, inputHash: grant.inputHash,
+      ...(grant.assignment ? { assignment: grant.assignment } : {})
     }) };
   }
 
@@ -146,21 +174,21 @@ export class TaskCreationPersistenceRepository {
     if (!parsed.success) throw new AiTaskRepositoryError("AI_INVALID_INPUT");
     const input = parsed.data;
     if (this.receiptAuthority) return this.readOriginalReceipt(structuredClone(input));
-    const initial = await this.grant(input.sceneCode, input.inputRef, input.creationKey);
+    const initial = await this.grant(input, input.creationKey);
     const where: Prisma.AiTaskWhereInput = {
       scope: { is: initial.access.scope }, scopeKind: initial.access.scope.kind,
-      audience: initial.access.audience, ownerKind: initial.access.actorKind, ownerId: initial.access.actorId, creationKey: input.creationKey
+      audience: initial.access.audience, ownerKind: initial.access.actorKind, ownerId: initial.access.actorId, creationKey: initial.storageKey
     };
     let row: TaskRow | null = null, observed = false;
     try { row = await this.db.aiTask.findFirst({ where, select: selectedTask }); observed = true; }
     catch { /* A failed read cannot prove that the original creation did not commit. */ }
-    const current = await this.grant(input.sceneCode, input.inputRef, input.creationKey);
+    const current = await this.grant(input, input.creationKey);
     if (current.access.bindingKey !== initial.access.bindingKey) throw new AiTaskRepositoryError("AI_ACCESS_DENIED");
     if (current.fingerprint !== initial.fingerprint) throw new AiTaskRepositoryError("AI_REVISION_CONFLICT");
     if (!observed || !row) return { state: observed ? "not_observed" as const : "unknown" as const,
       creationKey: input.creationKey, retryable: false as const, nextAction: "reconcile" as const, task: null };
     return { state: "observed" as const, creationKey: input.creationKey, retryable: false as const,
-      nextAction: "read_original_task" as const, task: this.result(row, input.creationKey, initial.fingerprint, true) };
+      nextAction: "read_original_task" as const, task: this.result(row, initial.storageKey, initial.fingerprint, true) };
   }
 
   async create(value: unknown, native?: Prisma.TransactionClient) {
@@ -171,13 +199,13 @@ export class TaskCreationPersistenceRepository {
     if (!parsed.success) throw new AiTaskRepositoryError("AI_INVALID_INPUT");
     const input = parsed.data, candidateId = this.newId();
     if (!z.string().uuid().safeParse(candidateId).success) throw new AiTaskRepositoryError("AI_STORAGE_UNAVAILABLE");
-    const initial = await this.grant(input.sceneCode, input.inputRef, candidateId, native);
+    const initial = await this.grant(input, candidateId, native);
     const where: Prisma.AiTaskWhereInput = {
       scope: { is: initial.access.scope }, scopeKind: initial.access.scope.kind,
-      audience: initial.access.audience, ownerKind: initial.access.actorKind, ownerId: initial.access.actorId, creationKey: input.creationKey
+      audience: initial.access.audience, ownerKind: initial.access.actorKind, ownerId: initial.access.actorId, creationKey: initial.storageKey
     };
     const verifyCurrent = async (transaction?: Prisma.TransactionClient) => {
-      const current = await this.grant(input.sceneCode, input.inputRef, candidateId, transaction);
+      const current = await this.grant(input, candidateId, transaction);
       if (current.access.bindingKey !== initial.access.bindingKey) throw new AiTaskRepositoryError("AI_ACCESS_DENIED");
       if (current.fingerprint !== initial.fingerprint) throw new AiTaskRepositoryError("AI_REVISION_CONFLICT");
     };
@@ -195,7 +223,7 @@ export class TaskCreationPersistenceRepository {
           scopeId: scope.id, sceneVersion: initial.grant.sceneVersion, inputRevision: initial.grant.inputRevision, inputHash: initial.grant.inputHash });
         const existing = await tx.aiTask.findFirst({ where: { ...where, scopeId: scope.id }, select: selectedTask });
         if (existing) {
-          const result = this.result(existing, input.creationKey, initial.fingerprint, true);
+          const result = this.result(existing, initial.storageKey, initial.fingerprint, true);
           await verifyCurrent(this.verifyInTransaction ? tx : undefined);
           return result;
         }
@@ -208,7 +236,7 @@ export class TaskCreationPersistenceRepository {
           ownerKind: initial.access.actorKind, ownerId: initial.access.actorId, ...policy,
           contractVersion: AI_TASK_DRAFT_VERSION, sceneCode: initial.grant.sceneCode, sceneVersion: initial.grant.sceneVersion,
           traceId: initial.access.requestId, inputRef: initial.grant.inputRef, inputRevision: initial.grant.inputRevision, inputHash: initial.grant.inputHash,
-          creationKey: input.creationKey, creationFingerprint: initial.fingerprint, status: "QUEUED", revision: 1, eventCursor: 0n
+          creationKey: initial.storageKey, creationFingerprint: initial.fingerprint, status: "QUEUED", revision: 1, eventCursor: 0n
         }, select: { id: true } });
         const runId = this.newId();
         if (!z.string().uuid().safeParse(runId).success) throw new AiTaskRepositoryError("AI_STORAGE_UNAVAILABLE");
@@ -228,14 +256,14 @@ export class TaskCreationPersistenceRepository {
       // A failed statement on a held Native must abort the entire wakeup, including its event marker.
       if (native) throw error;
       if (error instanceof AiTaskRepositoryError) throw error;
-      if (error instanceof prismaRuntime.PrismaClientKnownRequestError && error.code === "P2002") {
+      if (isPrismaKnownRequestError(error) && ['P2002', 'P2034'].includes(error.code)) {
         // A concurrent winner may have committed. Reauthorize and only read it; never retry a write.
         await verifyCurrent();
         let winner: TaskRow | null;
         try { winner = await this.db.aiTask.findFirst({ where, select: selectedTask }); }
         catch { throw new AiTaskRepositoryError("AI_STORAGE_UNAVAILABLE"); }
         if (!winner) throw new AiTaskRepositoryError("AI_REVISION_CONFLICT");
-        const result = this.result(winner, input.creationKey, initial.fingerprint, true);
+        const result = this.result(winner, initial.storageKey, initial.fingerprint, true);
         await verifyCurrent();
         return result;
       }

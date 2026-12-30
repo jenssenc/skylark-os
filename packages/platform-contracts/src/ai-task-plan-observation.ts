@@ -7,14 +7,18 @@ import { leafClosed, leafEnum, leafId, leafInt, leafList, leafRef, leafTime, lea
   type AiLeafSchemaDraft } from './ai-leaf-schema';
 import { validateAiLeafSchemaValue } from './ai-leaf-schema-validation';
 import { AI_TASK_PLAN_LIMITS_SCHEMA, type AiTaskPlanLimitsDraft } from './ai-task-plan-limits';
-import { AI_GOAL_PLAN_SCHEMAS, aiGoalSpecEquals, isAiGoalPlanBoundToRun, isAiPlanGraphSuccessor,
-  type AiGoalPlanDraft, type AiGoalSpecDraft } from './ai-goal-plan';
+import { AI_GOAL_PLAN_SCHEMAS, aiGoalSpecEquals, isAiGoalPlanBoundToRun, isAiPlanGraphSuccessor, isAiTaskPlanVersion,
+  type AiGoalPlanDraft, type AiGoalSpecDraft, type AiTaskPlanVersionDraft } from './ai-goal-plan';
 export { AI_TASK_PLAN_LIMITS_SCHEMA, type AiTaskPlanLimitsDraft } from './ai-task-plan-limits';
 
 export const AI_TASK_PLAN_OBSERVATION_VERSION = 'task-plan-observation-1' as const;
+export const AI_TASK_PLAN_VERSION_PROOF = 'original-plan-version-1' as const;
 export const AI_TASK_PLAN_OBSERVATION_LIMITS = Object.freeze({ runs: 32, steps: 1000, goalCharacters: 4096, bytes: 1048576 });
-export interface AiTaskPlanReadDraft { taskId: string }
-export type AiTaskPlanRegistrationDraft = { state: 'not_registered' } | {
+export interface AiTaskPlanReadDraft { taskId: string; versionProof?: typeof AI_TASK_PLAN_VERSION_PROOF }
+export type AiTaskPlanRegistrationDraft = { state: 'not_registered';
+  /** The original reader covered every Step in the same Task snapshot. This
+   * is not inferred from a missing response or an unavailable source. */
+  originalAbsence?: 'verified_in_task_snapshot' } | {
   state: 'observed'; stepId: string; sequence: number; revision: number; status: AiStepStatusDraft;
   effect: 'none' | 'possible' | 'committed'; resultId: string | null;
 };
@@ -26,6 +30,8 @@ export type AiTaskRunPlanObservationDraft = { state: 'not_published' | 'material
   state: 'observed'; planHash: string; createdAt: string; taskRevision: number;
   limits: AiTaskPlanLimitsDraft; steps: AiTaskPlanStepObservationDraft[];
   goalPlan?: AiGoalPlanDraft;
+  /** Exact original goalPlan hash supplied by its current authorized reader. */
+  goalPlanHash?: string;
 };
 export type AiTaskOriginalGoalObservationDraft = { state: 'not_recorded' | 'material_erased' } | {
   state: 'observed'; text: string; inputRef: string; inputRevision: number; inputHash: string;
@@ -55,18 +61,19 @@ const hash = { ...leafText(64, 64), pattern: '^[a-f0-9]{64}$(?![\\s\\S])' };
 const revision = leafInt(1, 4294967295);
 export const AI_TASK_PLAN_OBSERVATION_SCHEMAS: Readonly<Record<string, AiLeafSchemaDraft>> = Object.freeze({
   ...AI_GOAL_PLAN_SCHEMAS,
-  AiTaskPlanReadDraft: leafClosed({ taskId: leafId() }),
+  AiTaskPlanReadDraft: leafClosed({ taskId: leafId(), versionProof: leafEnum(AI_TASK_PLAN_VERSION_PROOF) }, ['taskId']),
   AiTaskOriginalGoalObservationDraft: { oneOf: [leafClosed({ state: leafEnum('not_recorded', 'material_erased') }),
     leafClosed({ state: leafEnum('observed'), text: leafText(AI_TASK_PLAN_OBSERVATION_LIMITS.goalCharacters), inputRef: leafId(), inputRevision: revision, inputHash: hash,
       trust: leafEnum('original_human_goal_not_business_fact_or_authority') })] },
-  AiTaskPlanRegistrationDraft: { oneOf: [leafClosed({ state: leafEnum('not_registered') }),
+  AiTaskPlanRegistrationDraft: { oneOf: [leafClosed({ state: leafEnum('not_registered'),
+    originalAbsence: leafEnum('verified_in_task_snapshot') }, ['state']),
     leafClosed({ state: leafEnum('observed'), stepId: leafId(), sequence: revision, revision,
       status: leafEnum(...AI_STEP_STATUSES_DRAFT), effect: leafEnum('none', 'possible', 'committed'), resultId: nullable(leafId()) })] },
   AiTaskPlanStepObservationDraft: leafClosed({ position: leafInt(1, 1000), registrationRef: leafId(), toolCode: leafId(), toolVersion: leafId(),
     operation: leafEnum('readonly', 'idempotent', 'external_unknown'), registration: leafRef('AiTaskPlanRegistrationDraft') }),
   AiTaskRunPlanObservationDraft: { oneOf: [leafClosed({ state: leafEnum('not_published', 'material_erased') }),
     leafClosed({ state: leafEnum('observed'), planHash: hash, createdAt: leafTime, taskRevision: revision, limits: AI_TASK_PLAN_LIMITS_SCHEMA,
-      steps: leafList(leafRef('AiTaskPlanStepObservationDraft'), AI_TASK_PLAN_OBSERVATION_LIMITS.steps), goalPlan: leafRef('AiGoalPlanDraft') },
+      steps: leafList(leafRef('AiTaskPlanStepObservationDraft'), AI_TASK_PLAN_OBSERVATION_LIMITS.steps), goalPlan: leafRef('AiGoalPlanDraft'), goalPlanHash: hash },
       ['state', 'planHash', 'createdAt', 'taskRevision', 'limits', 'steps'])] },
   AiTaskPlanObservationDraft: leafClosed({ observationVersion: leafEnum(AI_TASK_PLAN_OBSERVATION_VERSION),
     contractVersion: leafEnum(AI_TASK_DRAFT_VERSION),
@@ -113,16 +120,18 @@ export function isAiTaskPlanObservation(value: unknown, taskId: string): value i
     if (plan.taskRevision > observation.task.revision || plan.limits.maxStepMs > plan.limits.maxTotalMs
       || plan.steps.length > plan.limits.maxSteps || new Set(plan.steps.map(step => step.registrationRef)).size !== plan.steps.length) return false;
     if (!isAiGoalPlanBoundToRun({ taskId, runId: run.runId, limits: plan.limits, steps: plan.steps, goalPlan: plan.goalPlan })
+      || plan.goalPlanHash !== undefined && !plan.goalPlan
       || plan.goalPlan && (plan.goalPlan.graph.planRevision !== run.sequence || !rootGoal)
       || rootGoal && !plan.goalPlan) return false;
     if (plan.goalPlan && run.sequence > 1) {
       const parent = observation.runs[run.sequence - 2].plan;
       if (parent.state !== 'observed' || !parent.goalPlan) return false;
-      // Bind the previous execution slice to its own registrations. Missing
-      // evidence freezes a node, even if a newer plan labels it replaceable.
+      // Bind to the original registrations or an explicit complete-snapshot
+      // absence proof. Legacy missing evidence still freezes the locator.
       const ids = parent.goalPlan.graph.executionNodeIds;
       const statuses = parent.steps.flatMap(({ registration }, index) => registration.state === 'observed'
-        ? [{ nodeId: ids[index], status: registration.status }] : []);
+        ? [{ nodeId: ids[index], status: registration.status }]
+        : registration.originalAbsence === 'verified_in_task_snapshot' ? [{ nodeId: ids[index], status: 'pending' as const }] : []);
       if (!isAiPlanGraphSuccessor(parent.goalPlan, plan.goalPlan, statuses)) return false;
     }
     for (const id of plan.goalPlan?.graph.executionNodeIds ?? []) {
@@ -183,6 +192,24 @@ export function aiTaskOriginalGoalPlan(observation: AiTaskPlanObservationDraft):
   for (let index = observation.runs.length - 1; index >= 0; index--) {
     const plan = observation.runs[index].plan;
     if (plan.state === 'observed' && plan.goalPlan) return plan.goalPlan;
+  }
+  return undefined;
+}
+
+/** Business pages and the workbench share the original read-only observation,
+ * without claiming an execution lease. Missing/erased version proof stays
+ * unavailable; this projection never authorizes execution of the saved plan. */
+export function aiTaskOriginalPlanVersion(observation: AiTaskPlanObservationDraft): AiTaskPlanVersionDraft | undefined {
+  if (!isAiTaskPlanObservation(observation, observation.task.taskId) || observation.status !== 'observed') return undefined;
+  for (let index = observation.runs.length - 1; index >= 0; index--) {
+    const run = observation.runs[index], plan = run.plan;
+    if (plan.state === 'not_published') continue;
+    if (plan.state !== 'observed' || !plan.goalPlan || !plan.goalPlanHash) return undefined;
+    const graph = plan.goalPlan.graph;
+    const version: AiTaskPlanVersionDraft = { taskId: observation.task.taskId, runId: run.runId, taskRevision: observation.task.revision,
+      publishedTaskRevision: plan.taskRevision, planRevision: graph.planRevision, parentPlanRevision: graph.parentPlanRevision,
+      parentRunId: graph.parentRunId, planHash: plan.planHash, goalPlanHash: plan.goalPlanHash };
+    return isAiTaskPlanVersion(version) ? version : undefined;
   }
   return undefined;
 }

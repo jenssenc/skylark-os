@@ -8,15 +8,29 @@ import { validateAiLeafSchemaValue } from './ai-leaf-schema-validation';
 
 export const AI_GOAL_SPEC_VERSION = 'agent-goal-spec-1' as const;
 export const AI_PLAN_GRAPH_VERSION = 'agent-plan-graph-1' as const;
+export const AI_GOAL_ASSIGNMENT_VERSION = 'original-goal-assignment-1' as const;
 export const AI_GOAL_PLAN_LIMITS = Object.freeze({ nodes: 1000, criteria: 32, cores: 32, objects: 128, bytes: 524288 });
 export const AI_PLAN_NODE_KINDS = ['fact_read', 'clarify', 'analysis', 'draft_prepare', 'approval_gate', 'core_commit', 'external_wait', 'verify'] as const;
 export interface AiGoalCapabilityReference { coreId: string; id: string; version: string }
+/** The producer resolves this identity from the original assignment. Entry
+ * pages, role labels and model text cannot mint a different root binding. */
+export interface AiGoalAssignmentDraft {
+  contractVersion: typeof AI_GOAL_ASSIGNMENT_VERSION; providerId: string; goalId: string;
+  originalKey: string; representedScopeHash: string;
+  principal: { kind: 'user' | 'saas_admin' | 'customer' | 'automation'; id: string;
+    audience: 'operator' | 'staff' | 'client' | 'automation' };
+}
+export interface AiGoalBusinessSourceDraft { reference: string; revision: number; contentHash: string }
 export interface AiGoalSpecDraft {
   contractVersion: typeof AI_GOAL_SPEC_VERSION; rootTaskId: string;
   /** The exact objective lives in the original input body. Persist its binding,
    * not another prompt copy that cannot be erased without changing planHash. */
   objective: { source: 'original_task_input'; kind: 'human_goal' | 'structured_request' };
   source: { inputRef: string; inputRevision: number; inputHash: string };
+  /** Optional paired extension. The immutable initial input stays in source;
+   * current business revisions are independent of execution planRevision. */
+  assignment?: AiGoalAssignmentDraft;
+  businessSource?: AiGoalBusinessSourceDraft;
   frozenScope: { tenantId: string; workspaceId: string | null; coreIds: string[];
     /** Explicit locators only, never evidence or permission inferred from text. */
     objects: Array<{ coreId: string; resourceType: string; resourceId: string }> };
@@ -68,6 +82,10 @@ const unique = (schema: AiLeafSchemaDraft, limit: number): AiLeafSchemaDraft => 
 const coreId = { ...leafText(64), pattern: '^[a-z](?:[a-z0-9]|-(?=[a-z0-9])){0,63}$(?![\\s\\S])' };
 const capability = leafClosed({ coreId, id: identifier, version: leafText(64) });
 export const AI_GOAL_PLAN_SCHEMAS: Readonly<Record<string, AiLeafSchemaDraft>> = Object.freeze({
+  AiGoalAssignmentDraft: leafClosed({ contractVersion: leafEnum(AI_GOAL_ASSIGNMENT_VERSION), providerId: identifier, goalId: identifier,
+    originalKey: { ...identifier, maxLength: 128 }, representedScopeHash: { ...leafText(64, 64), pattern: '^[a-f0-9]{64}$(?![\\s\\S])' },
+    principal: leafClosed({ kind: leafEnum('user', 'saas_admin', 'customer', 'automation'), id: identifier,
+      audience: leafEnum('operator', 'staff', 'client', 'automation') }) }),
   AiTaskPlanVersionDraft: leafClosed({ taskId: identifier, runId: identifier, taskRevision: revision, publishedTaskRevision: revision,
     planRevision: revision, parentPlanRevision: nullable(revision), parentRunId: nullable(identifier),
     planHash: { ...leafText(64, 64), pattern: '^[a-f0-9]{64}$(?![\\s\\S])' },
@@ -76,6 +94,8 @@ export const AI_GOAL_PLAN_SCHEMAS: Readonly<Record<string, AiLeafSchemaDraft>> =
     objective: leafClosed({ source: leafEnum('original_task_input'), kind: leafEnum('human_goal', 'structured_request') }),
     source: leafClosed({ inputRef: identifier, inputRevision: revision,
       inputHash: { ...leafText(64, 64), pattern: '^[a-f0-9]{64}$(?![\\s\\S])' } }),
+    assignment: leafRef('AiGoalAssignmentDraft'), businessSource: leafClosed({ reference: identifier, revision,
+      contentHash: { ...leafText(64, 64), pattern: '^[a-f0-9]{64}$(?![\\s\\S])' } }),
     frozenScope: leafClosed({ tenantId: identifier, workspaceId: nullable(identifier), coreIds: { ...unique(coreId, AI_GOAL_PLAN_LIMITS.cores), minItems: 1 },
       objects: unique(leafClosed({ coreId, resourceType: identifier, resourceId: identifier }), AI_GOAL_PLAN_LIMITS.objects) }),
     budgetCeiling: leafClosed({ resourceOriginRunId: identifier, limits: AI_TASK_PLAN_LIMITS_SCHEMA, financial: leafEnum('original_gateway_single_ledger') }),
@@ -83,7 +103,9 @@ export const AI_GOAL_PLAN_SCHEMAS: Readonly<Record<string, AiLeafSchemaDraft>> =
       commitApproval: leafEnum('original_proposal_required') }), criteriaState: leafEnum('defined', 'requires_clarification'),
     completionCriteria: leafList(leafClosed({ id: identifier, title: leafText(512), kind: leafEnum('scheme_output', 'business_commit', 'external_terminal'),
       capability, evidencePolicy: identifier, verificationSource: leafEnum('original_input_operation') },
-      ['id', 'title', 'kind', 'capability', 'evidencePolicy']), AI_GOAL_PLAN_LIMITS.criteria) }),
+      ['id', 'title', 'kind', 'capability', 'evidencePolicy']), AI_GOAL_PLAN_LIMITS.criteria) },
+    ['contractVersion', 'rootTaskId', 'objective', 'source', 'frozenScope', 'budgetCeiling', 'deadline', 'autonomyBoundary',
+      'criteriaState', 'completionCriteria']),
   AiPlanNodeDraft: leafClosed({ id: identifier, kind: leafEnum(...AI_PLAN_NODE_KINDS), title: leafText(512),
     dependsOn: unique(identifier, AI_GOAL_PLAN_LIMITS.nodes), capability, checkpoints: unique(identifier, 64),
     effectLevel: leafEnum('read', 'simulate', 'draft', 'commit'),
@@ -107,6 +129,19 @@ const same = (left: unknown, right: unknown): boolean => {
 };
 /** Equality of a frozen goal description, never a grant to read or execute. */
 export const aiGoalSpecEquals = (left: AiGoalSpecDraft, right: AiGoalSpecDraft): boolean => same(left, right);
+
+export function isAiGoalAssignment(value: unknown): value is AiGoalAssignmentDraft {
+  return validateAiLeafSchemaValue(AI_GOAL_PLAN_SCHEMAS.AiGoalAssignmentDraft, value, AI_GOAL_PLAN_SCHEMAS);
+}
+
+/** A business revision changes only its original source proof, within the same
+ * assignment and frozen goal boundary. Current source/approval authority is
+ * still required by the server before any successor can be published. */
+export function aiGoalSpecRevisionFollows(previous: AiGoalSpecDraft, next: AiGoalSpecDraft): boolean {
+  if (same(previous, next)) return true;
+  const { businessSource: before, ...original } = previous, { businessSource: after, ...proposed } = next;
+  return !!previous.assignment && !!before && !!after && same(original, proposed) && after.revision > before.revision;
+}
 
 export function isAiTaskPlanVersion(value: unknown): value is AiTaskPlanVersionDraft {
   if (!validateAiLeafSchemaValue(AI_GOAL_PLAN_SCHEMAS.AiTaskPlanVersionDraft, value, AI_GOAL_PLAN_SCHEMAS)) return false;
@@ -139,7 +174,8 @@ export function isAiGoalPlan(value: unknown): value is AiGoalPlanDraft {
   catch { return false; }
   if (!validateAiLeafSchemaValue(AI_GOAL_PLAN_SCHEMAS.AiGoalPlanDraft, value, AI_GOAL_PLAN_SCHEMAS)) return false;
   const { goal, graph } = value as AiGoalPlanDraft;
-  if (goal.rootTaskId !== graph.rootTaskId || goal.budgetCeiling.limits.maxStepMs > goal.budgetCeiling.limits.maxTotalMs
+  if (Boolean(goal.assignment) !== Boolean(goal.businessSource)
+    || goal.rootTaskId !== graph.rootTaskId || goal.budgetCeiling.limits.maxStepMs > goal.budgetCeiling.limits.maxTotalMs
     || graph.nodes.filter(node => node.disposition !== 'superseded').length > goal.budgetCeiling.limits.maxSteps || !aiPlanGraphOrder(graph)
     || new Set(goal.completionCriteria.map(item => item.id)).size !== goal.completionCriteria.length
     || goal.criteriaState === 'defined' && !goal.completionCriteria.length
@@ -198,7 +234,7 @@ export function isAiGoalPlanBoundToRun(plan: AiGoalPlanRunShape): boolean {
  * Non-pending nodes are frozen even when failed/cancelled, not silently replayed. */
 export function isAiPlanGraphSuccessor(previous: AiGoalPlanDraft, next: AiGoalPlanDraft,
   observations: readonly { nodeId: string; status: AiStepStatusDraft }[]): boolean {
-  if (!isAiGoalPlan(previous) || !isAiGoalPlan(next) || !same(previous.goal, next.goal)
+  if (!isAiGoalPlan(previous) || !isAiGoalPlan(next) || !aiGoalSpecRevisionFollows(previous.goal, next.goal)
     || next.graph.parentRunId !== previous.graph.runId || next.graph.parentPlanRevision !== previous.graph.planRevision
     || new Set(observations.map(item => item.nodeId)).size !== observations.length) return false;
   const before = new Map(previous.graph.nodes.map(node => [node.id, node])), after = new Map(next.graph.nodes.map(node => [node.id, node]));

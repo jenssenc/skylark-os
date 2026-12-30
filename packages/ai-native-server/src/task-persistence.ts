@@ -11,6 +11,7 @@ import { AiTaskRepositoryError } from './task-errors';
 
 export type { AiTaskRepositoryAuthority, AiTaskRepositoryOperation } from './runtime/task-persistence.repository';
 export type { AiTaskCreationAuthority, AiTaskCreationReceiptAuthority, AiTaskResultProjection, AiTaskResultSourceAuthority };
+export { aiTaskAssignmentCreationKey } from './runtime/task-creation-persistence.repository';
 /** Direct scene participants inherit the selected AI body's protected view. */
 export { bindAiBodyStorageTransaction, createAiBodyStorageDatabase } from './runtime/privacy/prisma-ai-body-storage';
 export { AI_RETENTION_POLICY, retentionDeadline } from './privacy/retention-policy';
