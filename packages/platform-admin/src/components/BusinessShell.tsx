@@ -213,7 +213,8 @@ function BusinessShellContents({ fullWidth, referenceSidebar = fullWidth, identi
     ? "Drag to resize navigation sidebar; double-click to reset width"
     : "拖动调整左侧导航宽度，双击恢复默认宽度";
   const stopRailResize = useRef<(() => void) | null>(null);
-  useLayoutEffect(() => () => stopRailResize.current?.(), [isMobile, state]);
+  // 宿主可原位换人。写宽度的回调绑定偏好键，切换后不能让旧指针继续写旧键或改变新界面。
+  useLayoutEffect(() => () => stopRailResize.current?.(), [isMobile, state, identity, onSidebarWidthChange]);
   const handleRailPointerDown = (event: ReactPointerEvent<HTMLButtonElement>) => {
     if (isMobile || state !== "expanded" || event.button !== 0) return;
     event.preventDefault();
@@ -272,7 +273,7 @@ function BusinessShellContents({ fullWidth, referenceSidebar = fullWidth, identi
         onPointerDown={handleRailPointerDown}
         onKeyDown={handleRailKeyDown}
         onClick={state === "collapsed" ? toggleSidebar : event => event.preventDefault()}
-        onDoubleClick={state === "expanded" ? onSidebarWidthReset : undefined}
+        onDoubleClick={!isMobile && state === "expanded" ? onSidebarWidthReset : undefined}
       />
     </Sidebar>
     <SidebarInset className="app-workspace min-h-0">{wrapContent ? wrapContent(column, { header, body }) : <div className="workspace-main-panel">{column}</div>}</SidebarInset>
