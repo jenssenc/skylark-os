@@ -66,16 +66,48 @@ const intentInput = z.object({
   originalIntentId: locator
 }).strict();
 
-/** Use with the tenant/member creation ledger. A matching key and different
- * fingerprint is a conflict. The key is deliberately independent of input. */
+/** The operation locator remains unique even if the proposed goal, represented
+ * scope or mode changes. It is not necessarily the Task's storage key. */
 export function identifyAiCollaborationCreation(input: z.input<typeof keyInput>) {
   const parsed = keyInput.safeParse(input);
   if (!parsed.success) throw invalid();
   const { tenantId, ownerId, operationKey, scopeId, mode, inputHash } = parsed.data;
   return Object.freeze({
     creationKey: `ai-collaboration:${requestFingerprint([tenantId, ownerId, operationKey])}`,
-    creationFingerprint: requestFingerprint([template.id, template.version, scopeId, mode, inputHash])
+    creationFingerprint: originalFingerprint(scopeId, mode, inputHash)
   });
+}
+
+const isCreationKey = (value: string) => /^ai-collaboration:[a-f0-9]{64}$(?![\s\S])/u.test(value);
+const originalFingerprint = (scopeId: string, mode: AiCollaborationMode, inputHash: string) =>
+  requestFingerprint([template.id, template.version, scopeId, mode, inputHash]);
+type RootTask = { id: string; scopeId: string; ownerId: string; inputRef: string | null; inputRevision: number | null;
+  inputHash: string | null; creationKey: string | null; creationFingerprint: string | null };
+type Root = { id: string; scopeId: string; scopeKind: string; ownerId: string; rootTaskId: string; templateId: string; templateVersion: number;
+  mode: string; confirmedInputHash: string; creationKey: string; creationFingerprint: string };
+
+/** Only after the Native has verified the original assignment and Task creation
+ * evidence. Keep the external locator unique; seal the actual Task and original
+ * input in the existing association digest, without persisting another goal. */
+export function aiCollaborationCreationFingerprint(creationKey: string, mode: AiCollaborationMode, task: RootTask) {
+  if (!isCreationKey(creationKey) || !task.inputHash || !task.creationKey) throw conflict();
+  const original = originalFingerprint(task.scopeId, mode, task.inputHash);
+  if (task.creationKey === creationKey) return original;
+  if (!task.creationFingerprint || !task.inputRef || !task.inputRevision) throw conflict();
+  return requestFingerprint(['ai-collaboration-assignment-1', creationKey, original, task.id, task.ownerId,
+    task.creationKey, task.creationFingerprint, task.inputRef, task.inputRevision]);
+}
+
+/** 宿主复权后按原操作查协作行，再用同一事务的根 Task 核对关联。
+ * 返回协调者实际 taskKey；识别旧记录不能只看前缀。重建各版计划时
+ * 始终传 root.creationKey 和 rootBinding，不把 taskKey 当作原操作键。
+ * 此核对不授予读取或执行权限，也不把历史 Task 补绑到新目标。 */
+export function verifyAiCollaborationRootTask(root: Root, task: RootTask): string {
+  if (root.scopeKind !== 'TENANT' || root.id !== task.id || root.rootTaskId !== task.id || root.ownerId !== task.ownerId || root.scopeId !== task.scopeId
+    || root.confirmedInputHash !== task.inputHash || root.templateId !== template.id || root.templateVersion !== template.version
+    || (root.mode !== 'single' && root.mode !== 'multi') || !task.creationKey
+    || root.creationFingerprint !== aiCollaborationCreationFingerprint(root.creationKey, root.mode, task)) throw conflict();
+  return task.creationKey;
 }
 
 const invalid = () => new AiTaskRepositoryError('AI_INVALID_INPUT');
@@ -95,6 +127,8 @@ export function identifyAiCollaborationCustomerTaskIntent(input: z.input<typeof 
 export function prepareAiCollaborationPlan(input: {
   collaborationId: string;
   rootCreationKey: string;
+  /** Required for assignment-backed plans, including reconstruction. */
+  rootBinding?: { root: Root; task: RootTask };
   mode: AiCollaborationMode;
   currentPlan: AiCollaborationPlan | null;
   /** Includes every node with a durable dispatch or an unknown dispatch outcome. */
@@ -106,13 +140,17 @@ export function prepareAiCollaborationPlan(input: {
   // authorization, source locators, model settings, tools or execution keys.
   const parsed = planProposalSchema.safeParse(input.proposal);
   if (!parsed.success || !locator.safeParse(collaborationId).success || !['single', 'multi'].includes(mode)
-    || !/^ai-collaboration:[a-f0-9]{64}$(?![\s\S])/u.test(rootCreationKey)) throw invalid();
+    || !isCreationKey(rootCreationKey)) throw invalid();
   const proposal = parsed.data;
+  const binding = input.rootBinding;
+  if (binding && (binding.root.id !== collaborationId || binding.root.mode !== mode
+    || binding.root.creationKey !== rootCreationKey)) throw conflict();
+  const rootTaskKey = binding ? verifyAiCollaborationRootTask(binding.root, binding.task) : rootCreationKey;
   if (proposal.expectedRevision !== (currentPlan?.revision ?? 0) || currentPlan && (
     currentPlan.collaborationId !== collaborationId || currentPlan.mode !== mode ||
     currentPlan.templateId !== proposal.templateId || currentPlan.templateVersion !== proposal.templateVersion ||
     currentPlan.contractVersion !== proposal.contractVersion ||
-    currentPlan.nodes.find(node => node.nodeId === coordinator)?.taskKey !== rootCreationKey)) throw conflict();
+    currentPlan.nodes.find(node => node.nodeId === coordinator)?.taskKey !== rootTaskKey)) throw conflict();
 
   const nodes = new Map<AiCollaborationNodeId, AiCollaborationPlanNode>();
   let edges = 0;
@@ -127,7 +165,7 @@ export function prepareAiCollaborationPlan(input: {
     nodes.set(nodeId, Object.freeze({
       nodeId, role, roleVersion: candidate.roleVersion, generation, required,
       dependsOn: Object.freeze([...dependencies].sort()),
-      taskKey: nodeId === coordinator ? rootCreationKey : `ai-collaboration-task:${key}`,
+      taskKey: nodeId === coordinator ? rootTaskKey : `ai-collaboration-task:${key}`,
       dispatchKey: `ai-collaboration-dispatch:${key}`
     }));
   }

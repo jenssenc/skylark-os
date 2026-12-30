@@ -85,10 +85,12 @@ export interface AiTaskCreationAuthority {
    * explicit unstarted closure. This is not a caller-supplied authorization.
    * Command and context are detached snapshots, never mutable creation state. */
   assertCreationOpen?(tx: Prisma.TransactionClient, command: { creationKey: string; sceneCode: string; inputRef: string },
-    grant: { context: AiExecutionContext; scopeId: string; sceneVersion: string; inputRevision: number; inputHash: string }): Promise<void>;
+    grant: { context: AiExecutionContext; scopeId: string; sceneVersion: string; inputRevision: number; inputHash: string;
+      assignment?: AiGoalAssignmentDraft }): Promise<void>;
   /** Persist the server-owned action policy with the first Task/Run. This
    * participant shares the original transaction and never executes the Task. */
-  registerActions?(tx: Prisma.TransactionClient, created: { taskId: string; runId: string; scopeId: string; inputRef: string }): Promise<void>;
+  registerActions?(tx: Prisma.TransactionClient, created: { taskId: string; runId: string; scopeId: string; inputRef: string },
+    assignment?: AiGoalAssignmentDraft): Promise<void>;
   /** If supplied, use this transaction for original source/current authority reads. */
   resolve(sceneCode: string, inputRef: string, transaction?: Prisma.TransactionClient): Promise<{
     context: AiExecutionContext; creationAllowed: true; sceneCode: string; sceneVersion: string;
@@ -249,7 +251,8 @@ export class TaskCreationPersistenceRepository {
         const exact = initial.access.scope;
         if (scope.kind !== exact.kind || scope.scopeKey !== exact.scopeKey || scope.tenantId !== exact.tenantId || scope.workspaceId !== exact.workspaceId) throw new AiTaskRepositoryError("AI_ACCESS_DENIED");
         await this.authority!.assertCreationOpen?.(tx, structuredClone(input), { context: structuredClone(initial.grant.context) as AiExecutionContext,
-          scopeId: scope.id, sceneVersion: initial.grant.sceneVersion, inputRevision: initial.grant.inputRevision, inputHash: initial.grant.inputHash });
+          scopeId: scope.id, sceneVersion: initial.grant.sceneVersion, inputRevision: initial.grant.inputRevision, inputHash: initial.grant.inputHash,
+          ...(initial.grant.assignment ? { assignment: structuredClone(initial.grant.assignment) } : {}) });
         const existing = await tx.aiTask.findFirst({ where: { ...where, scopeId: scope.id }, select: selectedTask });
         if (existing) {
           const result = this.result(existing, initial.storageKey, initial.fingerprint, true);
@@ -274,7 +277,8 @@ export class TaskCreationPersistenceRepository {
           authorizedAt: initial.access.authorizedAt, sequence: 1, revision: 1, status: "QUEUED", fencingToken: new prismaRuntime.Decimal(0),
           leaseOwnerId: null, leaseExpiresAt: null
         }, select: { id: true } });
-        await this.authority!.registerActions?.(tx, { taskId: candidateId, runId, scopeId: scope.id, inputRef: input.inputRef });
+        await this.authority!.registerActions?.(tx, { taskId: candidateId, runId, scopeId: scope.id, inputRef: input.inputRef },
+          structuredClone(initial.grant.assignment));
         await verifyCurrent(this.verifyInTransaction ? tx : undefined);
         return { taskId: candidateId, runId, status: "queued", revision: 1, replayed: false };
 

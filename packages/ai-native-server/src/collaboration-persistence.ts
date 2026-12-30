@@ -11,7 +11,11 @@ import { AI_TEXT_MODEL_STEP_CODE, AI_TOOL_DRAFT_VERSION } from '@rental-os/platf
 import { requestFingerprint } from '@rental-os/platform-contracts/request-fingerprint';
 import { z } from 'zod';
 import type { createPublicTenantTaskAuthority } from './public-tenant-task-authority';
-import { AI_CRM_RENEWAL_TEMPLATE_V1, identifyAiCollaborationCreation, prepareAiCollaborationPlan } from './collaboration-plan';
+import { AI_CRM_RENEWAL_TEMPLATE_V1, identifyAiCollaborationCreation, prepareAiCollaborationPlan,
+  verifyAiCollaborationRootTask } from './collaboration-plan';
+import type { AiGoalAssignmentDraft } from '@rental-os/platform-contracts/ai-goal-plan';
+import { aiTaskAssignmentCreationKey } from './runtime/task-creation-persistence.repository';
+import { aiPersistenceScopeColumns } from './runtime/persistence-scope';
 import { AiTaskRepositoryError } from './task-errors';
 import type { AiTaskCreationAuthority } from './task-persistence';
 import type { AiApprovalRecord } from './runtime/approval-persistence.repository';
@@ -136,7 +140,7 @@ export function createPublicAiCollaborationPersistence(input: {
       ownerId: context.actor.userId, audience: 'OPERATOR', archivedAt: null,
       scope: { kind: 'TENANT', tenantId: context.scope.tenantId, workspaceId: null },
       sceneCode: template.id, sceneVersion: String(template.version)
-    }, select: { id: true, scopeId: true, ownerId: true, inputHash: true, inputRevision: true, creationKey: true } });
+    }, select: rootTaskEvidence });
     if (!task || task.id !== taskId || task.ownerId !== context.actor.userId || !task.inputHash || !task.creationKey) throw denied();
     return { task, tenantId: context.scope.tenantId };
   }
@@ -148,12 +152,11 @@ export function createPublicAiCollaborationPersistence(input: {
     // registration. The scheduler must use this lock before a node claim.
     await tx.$queryRaw`SELECT "id" FROM "ai_collaborations" WHERE "scopeId" = ${task.scopeId} AND "id" = ${collaborationId} FOR UPDATE`;
     const row = await tx.aiCollaboration.findUnique({ where: { scopeId_id: { scopeId: task.scopeId, id: collaborationId } } });
-    if (!row || row.id !== collaborationId || row.scopeId !== task.scopeId
-      || row.rootTaskId !== task.id || row.ownerId !== task.ownerId || row.scopeKind !== 'TENANT'
-      || row.confirmedInputHash !== task.inputHash || row.creationKey !== task.creationKey
-      || row.templateId !== template.id || row.templateVersion !== template.version) throw denied();
-    return row;
+    if (!row || row.id !== collaborationId) throw denied();
+    verifyAiCollaborationRootTask(row, task);
+    return { ...row, originalTask: task };
   }
+  type LockedRoot = Awaited<ReturnType<typeof locked>>;
 
   async function change(tx: Tx, row: Collaboration, data: Prisma.AiCollaborationUpdateManyMutationInput) {
     const changed = await tx.aiCollaboration.updateMany({ where: { id: row.id, scopeId: row.scopeId,
@@ -179,7 +182,16 @@ export function createPublicAiCollaborationPersistence(input: {
     }
   }
 
-  async function planOn(tx: Tx, row: Collaboration): Promise<AiCollaborationPlan | null> {
+  function assertPlanRoot(row: LockedRoot, content: AiCollaborationPlan, revision: number) {
+    if (content.collaborationId !== row.id || content.revision !== revision
+      || content.templateId !== template.id || content.templateVersion !== template.version
+      || content.mode !== row.mode || !Array.isArray(content.nodes)) throw unavailable();
+    const leads = content.nodes.filter(node => node.role === 'coordinator' || node.nodeId === 'coordinator:1');
+    if (leads.length !== 1 || leads[0].role !== 'coordinator' || leads[0].nodeId !== 'coordinator:1'
+      || leads[0].taskKey !== row.originalTask.creationKey) throw denied();
+  }
+
+  async function planOn(tx: Tx, row: LockedRoot): Promise<AiCollaborationPlan | null> {
     if (!row.planRevision) return null;
     const plan = await tx.aiCollaborationPlan.findUnique({ where: { scopeId_collaborationId_revision: {
       scopeId: row.scopeId, collaborationId: row.id, revision: row.planRevision
@@ -187,9 +199,7 @@ export function createPublicAiCollaborationPersistence(input: {
     if (!plan || plan.scopeId !== row.scopeId || plan.collaborationId !== row.id || plan.revision !== row.planRevision
       || plan.contentHash !== requestFingerprint(plan.content)) throw unavailable();
     const content = plan.content as unknown as AiCollaborationPlan;
-    if (content.collaborationId !== row.id || content.revision !== row.planRevision
-      || content.templateId !== template.id || content.templateVersion !== template.version
-      || content.mode !== row.mode || !Array.isArray(content.nodes)) throw unavailable();
+    assertPlanRoot(row, content, row.planRevision);
     return content;
   }
 
@@ -224,7 +234,8 @@ export function createPublicAiCollaborationPersistence(input: {
     const source = await authority.observeCollaborationGrantSourceOn(tx, { rootTaskId: row.rootTaskId,
       operationKey: initialGrant.operationKey,
       mode: row.mode as 'single' | 'multi', policyDeadline: row.expiresAt });
-    if (source.sourceSessionId !== grant.sourceSessionId || source.sourceSessionWorkspaceId !== grant.sourceSessionWorkspaceId
+    if (source.creationFingerprint !== row.creationFingerprint || source.sourceSessionId !== grant.sourceSessionId
+      || source.sourceSessionWorkspaceId !== grant.sourceSessionWorkspaceId
       || source.actorId !== row.ownerId || source.actionPolicyRevision !== grant.actionPolicyRevision) throw denied();
     if (purpose === 'work') {
       const fence = await createPrismaGuiFenceStore({ db: tx, clock }).get(source.tenantId, row.id);
@@ -364,7 +375,7 @@ export function createPublicAiCollaborationPersistence(input: {
 
   // 持有原根锁后，按固定顺序停止同一计划仍在队列或执行中的专业任务。
   // 已完成的岗位保留原结论。已持有 Run 或未知效果只登记停止请求。
-  async function stopCoordinatorOn(tx: Tx, row: Collaboration, operation: StopOperation = 'transition_task') {
+  async function stopCoordinatorOn(tx: Tx, row: LockedRoot, operation: StopOperation = 'transition_task') {
     const taskId = row.rootTaskId;
     await stopTaskOn(tx, row, taskId, operation);
     const children = await tx.aiCollaborationDispatch.findMany({ where: { scopeId: row.scopeId, collaborationId: row.id,
@@ -773,7 +784,7 @@ export function createPublicAiCollaborationPersistence(input: {
         if (expectedRevision !== undefined && row.revision !== expectedRevision) throw conflict();
         const grant = await currentGrant(tx, row), plan = await planOn(tx, row);
         const node = plan?.nodes.find(item => item.role === 'coordinator');
-        if (!node || !plan || node.taskKey !== row.creationKey) throw denied();
+        if (!node || !plan || node.taskKey !== row.originalTask.creationKey) throw denied();
         const original = await tx.aiCollaborationDispatch.findUnique({ where: { scopeId_collaborationId_nodeId: {
           scopeId: row.scopeId, collaborationId: row.id, nodeId: node.nodeId
         } } });
@@ -947,23 +958,28 @@ export function createPublicAiCollaborationPersistence(input: {
     },
     /** Called from original Task creation's registerActions, after its action
      * policies. It shares the first Task/Run transaction and records no dispatch. */
-    async registerRootOn(tx: Tx, value: unknown, initial?: InitialPlan) {
+    async registerRootOn(tx: Tx, value: unknown, initial?: InitialPlan, assignment?: AiGoalAssignmentDraft) {
       const command = parse(rootCommand, value);
+      const originalAssignment = structuredClone(assignment);
       const proposal = initial && structuredClone(initial.proposal);
       return transactions.withHeldAiTaskTransaction(tx, { kind: 'task_control', taskId: command.rootTaskId }, async () => {
         await input.assertDataAvailable(tx);
-        const source = await authority.observeCollaborationGrantSourceOn(tx, command);
+        const source = await authority.observeCollaborationGrantSourceOn(tx, command, originalAssignment);
         const currentPolicy = await policy(tx, source.scopeId, command.policyRevision);
-        const creation = identifyAiCollaborationCreation({ tenantId: source.tenantId, ownerId: source.actorId,
+        const { creationKey } = identifyAiCollaborationCreation({ tenantId: source.tenantId, ownerId: source.actorId,
           scopeId: source.scopeId, mode: command.mode, inputHash: source.inputHash, operationKey: command.operationKey });
+        const creation = { creationKey, creationFingerprint: source.creationFingerprint };
         const previous = await tx.aiCollaboration.findUnique({ where: { scopeId_rootTaskId: {
           scopeId: source.scopeId, rootTaskId: command.rootTaskId
         } } });
         if (previous) {
-          if (previous.creationFingerprint !== creation.creationFingerprint || previous.creationKey !== creation.creationKey
+          if (previous.id !== command.rootTaskId || previous.rootTaskId !== command.rootTaskId || previous.scopeId !== source.scopeId
+            || previous.creationFingerprint !== creation.creationFingerprint || previous.creationKey !== creation.creationKey
             || previous.ownerId !== source.actorId) throw conflict();
           return { collaborationId: previous.id, revision: previous.revision, replayed: true };
         }
+        const { task } = await locate(tx, command.rootTaskId, 'transition_task');
+        if (!originalAssignment && task.creationKey !== creationKey) throw denied();
         const configuration = parseAiCollaborationPolicy(currentPolicy.configuration);
         const expiresAt = new Date(Math.min(command.policyDeadline.getTime(), currentPolicy.expiresAt.getTime(),
           clock().getTime() + configuration.maxWallMs));
@@ -977,6 +993,7 @@ export function createPublicAiCollaborationPersistence(input: {
           templateVersion: template.version, mode: command.mode, confirmedInputHash: source.inputHash,
           policyRevision: command.policyRevision, policySnapshot: json(configuration), policyHash: requestFingerprint(configuration),
           activeGrantId: grantId, expiresAt } });
+        verifyAiCollaborationRootTask(row, task);
         await tx.aiCollaborationGrant.create({ data: { id: grantId, scopeId: source.scopeId, collaborationId,
           actorId: source.actorId, sourceSessionId: source.sourceSessionId,
           sourceSessionWorkspaceId: source.sourceSessionWorkspaceId, operationKey: command.operationKey,
@@ -985,7 +1002,7 @@ export function createPublicAiCollaborationPersistence(input: {
           actionPolicyRevision: source.actionPolicyRevision, purpose: 'crm_customer_renewal', expiresAt: grantExpiresAt } });
         if (initial) {
           const plan = prepareAiCollaborationPlan({ collaborationId, rootCreationKey: creation.creationKey, mode: command.mode,
-            currentPlan: null, dispatchedNodes: new Set(), proposal });
+            rootBinding: { root: row, task }, currentPlan: null, dispatchedNodes: new Set(), proposal });
           const inputs = new Map([...initial.inputs(plan)].map(([id, source]) => [id, parse(nodeInput, source)]));
           const requestHash = planRequestHash({ collaborationId, expectedRevision: row.revision }, proposal, inputs);
           const saved = await savePlanOn(tx, row, plan, requestHash, inputs);
@@ -1010,6 +1027,7 @@ export function createPublicAiCollaborationPersistence(input: {
           if (original.requestHash !== requestHash) throw conflict();
           if (original.contentHash !== requestFingerprint(original.content)) throw unavailable();
           const plan = original.content as unknown as AiCollaborationPlan;
+          assertPlanRoot(row, plan, original.revision);
           for (const node of plan.nodes) {
             const source = inputs.get(node.nodeId);
             if (!source) throw unavailable();
@@ -1022,11 +1040,14 @@ export function createPublicAiCollaborationPersistence(input: {
         if (row.revision !== command.expectedRevision) throw conflict();
         const dispatched = await tx.aiCollaborationDispatch.findMany({ where: { scopeId: row.scopeId, collaborationId: row.id } });
         const plan = prepareAiCollaborationPlan({ collaborationId: row.id, rootCreationKey: row.creationKey,
-          mode: row.mode as 'single' | 'multi', currentPlan: current,
+          mode: row.mode as 'single' | 'multi', currentPlan: current, rootBinding: { root: row, task: row.originalTask },
           dispatchedNodes: new Set(dispatched.map(node => node.nodeId as AiCollaborationNodeId)), proposal: copied });
         for (const original of dispatched) {
+          const node = plan.nodes.find(item => item.nodeId === original.nodeId);
           const source = inputs.get(original.nodeId as AiCollaborationNodeId);
-          if (!source || original.inputHash !== source.inputHash || original.inputRevision !== source.inputRevision) throw conflict();
+          if (!node || !source || original.dispatchKey !== node.dispatchKey || original.planRevision > row.planRevision
+            || (original.taskId === row.rootTaskId) !== (node.role === 'coordinator')
+            || original.inputHash !== source.inputHash || original.inputRevision !== source.inputRevision) throw conflict();
         }
         return savePlanOn(tx, row, plan, requestHash, inputs);
       });
@@ -1159,7 +1180,8 @@ export function createPublicAiCollaborationPersistence(input: {
           operationKey: command.creationOperationKey, mode: row.mode as 'single' | 'multi', policyDeadline: row.expiresAt });
         const prior = await attachedGrant(tx, row);
         if (!prior || prior.actionPolicyRevision !== source.actionPolicyRevision || source.actorId !== row.ownerId
-          || source.scopeId !== row.scopeId || source.inputHash !== row.confirmedInputHash) throw denied();
+          || source.scopeId !== row.scopeId || source.inputHash !== row.confirmedInputHash
+          || source.creationFingerprint !== row.creationFingerprint) throw denied();
         const currentPolicy = await policy(tx, row.scopeId, row.policyRevision);
         readAiCollaborationOriginalPolicy(row);
         if (currentPolicy.configurationHash !== row.policyHash) throw denied();
@@ -1213,7 +1235,7 @@ export function createPublicAiCollaborationPersistence(input: {
           if (nodes.length !== plan.nodes.length) throw unavailable();
           for (const node of plan.nodes) {
             const source = nodes.find(item => item.nodeId === node.nodeId);
-            if (!source) throw unavailable();
+            if (!source || source.taskKey !== node.taskKey || source.dispatchKey !== node.dispatchKey) throw unavailable();
             await input.assertNodeInput(tx, row, node, source);
           }
         }
@@ -1260,9 +1282,12 @@ export function bindPublicAiCollaborationDispatchAuthority(input: {
   return transaction;
 }
 
-/** Direct consumer of original Task creation. Host selection reads its stored,
- * authorized input; client/model fields cannot select a parent or grant. The
- * same creation transaction registers action policies, then the association. */
+const rootTaskEvidence = { id: true, scopeId: true, ownerId: true, inputRef: true, inputRevision: true,
+  inputHash: true, creationKey: true, creationFingerprint: true } satisfies Prisma.AiTaskSelect;
+
+/** 服务端从已授权输入选择根或子任务。根交办使用 identifyAiCollaborationCreation
+ * 的 creationKey 作为命令键与 assignment.originalKey。创建和原收据解析必须
+ * 提供相同的原交办依据。原事务先登记动作政策，再登记关联；子任务沿用派发键。 */
 export function bindPublicAiCollaborationTaskCreation(input: {
   original: AiTaskCreationAuthority;
   collaboration: ReturnType<typeof createPublicAiCollaborationPersistence>;
@@ -1276,26 +1301,45 @@ export function bindPublicAiCollaborationTaskCreation(input: {
   return Object.freeze<AiTaskCreationAuthority>({
     resolve: input.original.resolve.bind(input.original),
     async assertCreationOpen(tx, command, grant) {
-      await input.original.assertCreationOpen!(tx, command, grant);
+      await input.original.assertCreationOpen!(tx, structuredClone(command), structuredClone(grant));
       if (command.sceneCode !== template.id || grant.sceneVersion !== String(template.version)
-        || grant.context.scope.kind !== 'tenant' || grant.context.actor.kind !== 'user') throw denied();
+        || grant.context.scope.kind !== 'tenant' || grant.context.actor.kind !== 'user' || grant.context.audience !== 'operator') throw denied();
       const selected = await input.select(tx, command.inputRef);
       if (selected.kind === 'root') {
         const creation = identifyAiCollaborationCreation({ tenantId: grant.context.scope.tenantId,
           ownerId: grant.context.actor.userId, scopeId: grant.scopeId, inputHash: grant.inputHash,
           mode: selected.command.mode, operationKey: selected.command.operationKey });
-        if (creation.creationKey !== command.creationKey) throw conflict();
+        if (creation.creationKey !== command.creationKey || grant.assignment && grant.assignment.originalKey !== creation.creationKey) throw conflict();
+        // Look up the operation independently of the proposed goal. A changed
+        // goal must not insert a second Task before discovering the conflict.
+        const ownerId = grant.context.actor.userId;
+        const taskKey = grant.assignment ? aiTaskAssignmentCreationKey(grant.assignment, {
+          scope: aiPersistenceScopeColumns(grant.context.scope), actorKind: 'USER', actorId: ownerId, audience: 'OPERATOR'
+        }) : creation.creationKey;
+        const previous = await tx.aiCollaboration.findUnique({ where: { scopeId_ownerId_creationKey: {
+          scopeId: grant.scopeId, ownerId, creationKey: creation.creationKey
+        } }, include: { rootTask: { select: rootTaskEvidence } } });
+        if (previous && (previous.ownerId !== ownerId || previous.scopeId !== grant.scopeId || previous.creationKey !== creation.creationKey
+          || previous.mode !== selected.command.mode || previous.confirmedInputHash !== grant.inputHash
+          || !previous.rootTask || verifyAiCollaborationRootTask(previous, previous.rootTask) !== taskKey)) throw conflict();
+        // Registration and Task creation commit together. An unassociated Task
+        // (including a pre-extension locator) is evidence to reconcile, not an
+        // invitation to bind it or create another root under a different key.
+        if (!previous && await tx.aiTask.findFirst({ where: { scopeId: grant.scopeId, scopeKind: 'TENANT',
+          ownerId, ownerKind: 'USER', audience: 'OPERATOR', creationKey: { in: [creation.creationKey, taskKey] }
+        }, select: { id: true } })) throw conflict();
       } else if (selected.kind === 'node') {
+        if (grant.assignment) throw denied();
         const source = await input.collaboration.prepareDispatchOn(tx, selected.command);
         if (source.scopeId !== grant.scopeId || source.inputHash !== grant.inputHash
           || source.inputRevision !== grant.inputRevision || source.taskKey !== command.creationKey) throw denied();
       } else throw denied();
     },
-    async registerActions(tx, created) {
-      await input.original.registerActions!(tx, created);
+    async registerActions(tx, created, assignment) {
+      await input.original.registerActions!(tx, structuredClone(created), structuredClone(assignment));
       const selected = await input.select(tx, created.inputRef);
-      if (selected.kind === 'root') await input.collaboration.registerRootOn(tx, { ...selected.command, rootTaskId: created.taskId }, selected.initialPlan);
-      else if (selected.kind === 'node') await input.collaboration.registerDispatchOn(tx, { ...selected.command, taskId: created.taskId });
+      if (selected.kind === 'root') await input.collaboration.registerRootOn(tx, { ...selected.command, rootTaskId: created.taskId }, selected.initialPlan, assignment);
+      else if (selected.kind === 'node' && !assignment) await input.collaboration.registerDispatchOn(tx, { ...selected.command, taskId: created.taskId });
       else throw denied();
     }
   });

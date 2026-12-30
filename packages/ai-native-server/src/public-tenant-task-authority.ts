@@ -10,7 +10,10 @@ import { AI_CONTRACT_DRAFT_VERSION, type AiExecutionContext } from '@rental-os/p
 import type { SystemUserRow } from '@rental-os/platform-contracts';
 import { requestFingerprint } from '@rental-os/platform-contracts/request-fingerprint';
 import type { AiCollaborationMode, AiCollaborationNodeId } from '@rental-os/platform-contracts/ai-collaboration';
-import { AI_CRM_RENEWAL_TEMPLATE_V1, identifyAiCollaborationCreation, prepareAiCollaborationPlan } from './collaboration-plan';
+import type { AiGoalAssignmentDraft } from '@rental-os/platform-contracts/ai-goal-plan';
+import { AI_CRM_RENEWAL_TEMPLATE_V1, identifyAiCollaborationCreation, prepareAiCollaborationPlan,
+  aiCollaborationCreationFingerprint, verifyAiCollaborationRootTask } from './collaboration-plan';
+import { aiTaskAssignmentCreationKey, aiTaskCreationEvidenceSelect, aiTaskOriginalCreationFingerprint } from './runtime/task-creation-persistence.repository';
 import { captureAiRequestBinding } from './request-binding';
 import { isAiStepExecutionContext } from './execution-context-validation';
 import { AiTaskRepositoryError } from './task-errors';
@@ -237,7 +240,8 @@ function createAccountTaskAuthority<Audience extends 'operator' | 'client'>(inpu
         return held.resolve(taskId, operation);
       };
       type CollaborationRoot = { rootTaskId: string; mode: AiCollaborationMode; operationKey: string };
-      const observeCollaborationRoot = async (tx: Tx, { rootTaskId, mode, operationKey }: CollaborationRoot) => {
+      const observeCollaborationRoot = async (tx: Tx, { rootTaskId, mode, operationKey }: CollaborationRoot,
+        assignment?: AiGoalAssignmentDraft) => {
         active();
         const held = grants.get(tx);
         if (!held) throw denied();
@@ -247,19 +251,34 @@ function createAccountTaskAuthority<Audience extends 'operator' | 'client'>(inpu
           const access = aiTaskAccessFromContext(observed.context, taskId, clock());
           return tx.aiTask.findFirst({ where: { ...access.where, scopeId: root.scopeId,
             sceneCode: AI_CRM_RENEWAL_TEMPLATE_V1.id, sceneVersion: String(AI_CRM_RENEWAL_TEMPLATE_V1.version)
-          }, select: { id: true, creationKey: true, inputHash: true } });
+          }, select: { id: true, ...aiTaskCreationEvidenceSelect } });
         };
         const task = await readTask(rootTaskId, root);
-        if (!task?.inputHash) throw denied();
-        const creation = identifyAiCollaborationCreation({ tenantId: tenantId!, ownerId: userId!, scopeId: root.scopeId,
+        if (!task?.inputHash || task.id !== rootTaskId || task.scopeId !== root.scopeId || task.ownerId !== userId
+          || task.ownerKind !== 'USER' || task.audience !== 'OPERATOR' || task.scope.tenantId !== tenantId) throw denied();
+        const locator = identifyAiCollaborationCreation({ tenantId: tenantId!, ownerId: userId!, scopeId: root.scopeId,
           mode, inputHash: task.inputHash, operationKey });
-        if (task.creationKey !== creation.creationKey) throw denied();
+        // Only first registration receives the original source assignment. A
+        // later session must prove the already committed association instead.
+        let rootBinding: Parameters<typeof prepareAiCollaborationPlan>[0]['rootBinding'];
+        if (assignment) {
+          const owner = aiTaskAccessFromContext(root.context, rootTaskId, clock());
+          if (assignment.originalKey !== locator.creationKey || task.creationKey !== aiTaskAssignmentCreationKey(assignment, owner)
+            || aiTaskOriginalCreationFingerprint(task, assignment) !== task.creationFingerprint) throw denied();
+        } else if (task.creationKey !== locator.creationKey) {
+          const saved = await tx.aiCollaboration.findUnique({ where: { scopeId_rootTaskId: { scopeId: root.scopeId, rootTaskId } } });
+          if (!saved || saved.creationKey !== locator.creationKey || saved.mode !== mode) throw denied();
+          verifyAiCollaborationRootTask(saved, task);
+          rootBinding = { root: saved, task };
+        } else if (aiTaskOriginalCreationFingerprint(task) !== task.creationFingerprint) throw denied();
+        const creation = Object.freeze({ creationKey: locator.creationKey,
+          creationFingerprint: aiCollaborationCreationFingerprint(locator.creationKey, mode, task) });
         const assertHeld = () => {
           active();
           if (grants.get(tx) !== held) throw denied();
         };
         assertHeld();
-        return { held, scopeId: root.scopeId, taskId: task.id, inputHash: task.inputHash, creation, readTask, assertHeld };
+        return { held, scopeId: root.scopeId, taskId: task.id, inputHash: task.inputHash, creation, rootBinding, readTask, assertHeld };
       };
       /** The host must read the plan and all possible dispatches under its
        * revision lock before calling this participant on the same Native. */
@@ -270,11 +289,12 @@ function createAccountTaskAuthority<Audience extends 'operator' | 'client'>(inpu
         dispatches: ReadonlyMap<AiCollaborationNodeId, string | undefined>;
       }) => {
         const { rootTaskId, operationKey, collaborationId, mode } = input;
+        if (collaborationId !== rootTaskId) throw denied();
         const currentPlan = structuredClone(input.currentPlan), proposal = structuredClone(input.proposal);
         const dispatches = new Map(input.dispatches);
         const root = await observeCollaborationRoot(tx, { rootTaskId, operationKey, mode });
         const plan = prepareAiCollaborationPlan({ collaborationId, rootCreationKey: root.creation.creationKey, mode, currentPlan, proposal,
-          dispatchedNodes: new Set(dispatches.keys()) });
+          rootBinding: root.rootBinding, dispatchedNodes: new Set(dispatches.keys()) });
 
         for (const node of plan.nodes) {
           const taskId = dispatches.get(node.nodeId);
@@ -292,9 +312,10 @@ function createAccountTaskAuthority<Audience extends 'operator' | 'client'>(inpu
       };
       /** Source facts for the host to persist with the single-task grant.
        * The output is server-only and does not authenticate a worker. */
-      const observeCollaborationGrantSourceOn = async (tx: Tx, input: CollaborationRoot & { policyDeadline: Date }) => {
+      const observeCollaborationGrantSourceOn = async (tx: Tx, input: CollaborationRoot & { policyDeadline: Date },
+        assignment?: AiGoalAssignmentDraft) => {
         const policyDeadline = input.policyDeadline.getTime();
-        const root = await observeCollaborationRoot(tx, input);
+        const root = await observeCollaborationRoot(tx, input, structuredClone(assignment));
         const now = clock(), session = accessSession!;
         const sessionWorkspaceId = session.workspaceId ?? null;
         // The original tenant principal lock already holds this session
