@@ -111,10 +111,12 @@ function Exits({ context, exitId, filters }: { context: RentalCatalogPageContext
         throw new Error(t("经营范围已变化"));
       return value;
     } });
-  const read = useQuery({ ...base, queryKey: ["rental-core", "asset-exit", scopeKey, exitId, filters.asOf, filters.claimId], enabled: mayRead() && !!exitId,
+  const read = useQuery({ ...base, queryKey: ["rental-core", "asset-exit", scopeKey, exitId, filters.asOf, filters.claimId, filters.kind, filters.targetId], enabled: mayRead() && !!exitId,
     queryFn: async ({ signal }) => {
       const value = await api.exit(exitId!, { signal }, { asOf: filters.asOf, claimId: filters.claimId });
       if (signal.aborted || !mayRead() || !matchesTime(value) || value.record.id !== exitId
+        || filters.kind && value.record.fields.target.kind !== filters.kind
+        || filters.targetId && value.record.fields.target.id !== filters.targetId
         || filters.claimId && !value.origins?.some(row => row.claimId === filters.claimId)
         || Date.parse(value.record.updatedAt) > Date.parse(value.observedAt)
         || value.cash?.some(row => Date.parse(row.recordedAt) > Date.parse(value.observedAt))) throw new Error(t("经营范围已变化"));
@@ -148,7 +150,10 @@ function Exits({ context, exitId, filters }: { context: RentalCatalogPageContext
     const next = new URLSearchParams(params);
     next.delete("cashEntry");
     next.delete("returnEntryId");
-    if (originalReceipt) { next.delete("claimId"); next.delete("asOf"); }
+    if (originalReceipt) {
+      // 原操作可能由另一页办理，不能套用当前清单的对象和历史时点。
+      for (const field of ["claimId", "asOf", "kind", "targetId", "after"]) next.delete(field);
+    }
     host.navigate(resolveCorePageLocation(host.pages, assetExitLocation(id)) + (next.size ? "?" + next.toString() : ""));
   };
   const change = (patch: AssetExitListQuery) => {

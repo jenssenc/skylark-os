@@ -15,7 +15,8 @@ import { useAssetOperation } from "./useAssetOperation";
 import { assetPeriodLocation, assetPeriodTab, rentalAssetLocation, RENTAL_CATALOG_PAGES } from "./pages";
 import type { RentalCatalogPageContext } from "./page-context";
 import { AssetPeriodEditor, periodActions, type PeriodEdit } from "./AssetPeriodEditor";
-import { AssetPeriodLedger, PERIOD_LEDGER_FILTER_KEYS } from "./AssetPeriodLedger";
+import { AssetPeriodLedger } from "./AssetPeriodLedger";
+import { PERIOD_LEDGER_FILTER_KEYS, periodDownload, periodLedgerSelection } from "./asset-period-selection";
 import { AssetAccountingReport } from "./AssetAccountingReport";
 import { AssetTimeReportPanel } from "./AssetTimeReport";
 import { canReadUtilization } from "./UtilizationPanel";
@@ -124,8 +125,10 @@ function Accounting({ context, target, month, timeZone, params, change }: Props)
     && (reportVersion === "unclosed" ? !snapshot : !!snapshot && String(snapshot.version) === reportVersion
       && Date.parse(snapshot.observedAt) === Date.parse(reportAt));
   const view = matchesReport ? result : undefined;
-  const live = useRef({ view, editing });
-  live.current = { view, editing };
+  const selection = view && periodLedgerSelection(view, params);
+  const selected = view && selection && view.canExport ? periodDownload(view, selection) : null;
+  const live = useRef({ view, editing, params });
+  live.current = { view, editing, params };
   const check = (expected: AssetPeriodView | undefined) => {
     original.check();
     if (!expected || expected !== live.current.view) throw new Error(t("期间预览已变化，请重新核对"));
@@ -190,10 +193,11 @@ function Accounting({ context, target, month, timeZone, params, change }: Props)
     }, send: () => api.assetPeriodCommand(target, command) });
     await complete(response);
   };
-  const canExport = () => view?.canExport && host.canAccess("rental", [{ resource: "asset.profit", action: "export" }]);
+  const canExport = () => !!selected && live.current.params === params && view?.canExport
+    && host.canAccess("rental", [{ resource: "asset.profit", action: "export" }]);
   const download = async () => {
     check(view);
-    if (!view || !canExport()) throw new Error(t("经营导出受限"));
+    if (!view || !selected || !canExport()) throw new Error(t("经营导出受限"));
     const data = await original.protect(() => api.exportAssetPeriod(view.target, month, view.previewToken));
     check(view);
     if (!canExport() || !data.canExport || !same(view.target, data.target) || data.month !== month || data.previewToken !== view.previewToken
@@ -201,7 +205,11 @@ function Accounting({ context, target, month, timeZone, params, change }: Props)
       || data.closed?.version !== view.closed?.version || data.closed?.observedAt !== view.closed?.observedAt
       || data.adjusted?.version !== view.adjusted?.version || data.adjusted?.observedAt !== view.adjusted?.observedAt)
       throw new Error(t("期间预览已变化，请重新核对"));
-    downloadAccounting(data);
+    // 重新授权的读口会返回新的查询时刻。保留预览时点，其余原件及筛选结果须逐项相同。
+    const verified = { ...data, observedAt: view.observedAt, current: { ...data.current, observedAt: view.current.observedAt } };
+    const file = periodDownload(verified, periodLedgerSelection(verified, params));
+    if (!file || JSON.stringify(file) !== JSON.stringify(selected)) throw new Error(t("期间预览已变化，请重新核对"));
+    downloadAccounting(file);
   };
   const back = target?.kind === "asset" ? rentalAssetLocation(target.id) : { coreId: "rental", pageId: RENTAL_CATALOG_PAGES.operatingLotDetail.id, params: { lotId: target?.id ?? "" } };
   const backPermissions = target?.kind === "asset" ? RENTAL_CATALOG_PAGES.assetDetail.permissions : RENTAL_CATALOG_PAGES.operatingLotDetail.permissions;
@@ -224,7 +232,8 @@ function Accounting({ context, target, month, timeZone, params, change }: Props)
         + search);
     } },
     { id: "refresh", label: { default: t("刷新") }, kind: "command", slot: "tools", pending: query.isFetching, disabled: !!editing, execute: refresh },
-    ...(canExport() ? [{ id: "export", label: { default: t("导出经营核对") }, kind: "command" as const, execute: download, disabled: !!editing }] : [])
+    ...(canExport() ? [{ id: "export", label: { default: t(selected === view ? "导出整月经营核对" : "导出当前明细") },
+      kind: "command" as const, execute: download, disabled: !!editing }] : [])
   ] : [{ id: "compositions", label: { default: t("固定组合") }, kind: "navigate",
     permissions: RENTAL_CATALOG_PAGES.fixedCompositions.permissions, to: { coreId: "rental", pageId: RENTAL_CATALOG_PAGES.fixedCompositions.id } }]}>
     <RecordDetailStack>
@@ -255,7 +264,7 @@ function Accounting({ context, target, month, timeZone, params, change }: Props)
         <QueryState loading={query.isFetching || query.isPending} error={query.error} onRetry={refresh}>
           {result && !matchesReport && <Alert type="warning" title={t("汇总中的期间版本已变化，请返回期间汇总重新核对")}
             action={<Button onClick={() => navigate()}>{t("返回期间汇总")}</Button>} />}
-          {view && <RecordDetailStack>
+          {view && selection && <RecordDetailStack>
             <RecordFacts items={[
               { key: "id", label: t(target.kind === "asset" ? "资产编号" : "经营批次"), value: view.target.id },
               { key: "place", label: t("地点"), value: view.locationId }, { key: "product", label: t("商品"), value: view.itemGroupId },
@@ -264,9 +273,7 @@ function Accounting({ context, target, month, timeZone, params, change }: Props)
               { key: "at", label: t("截至时点"), value: at(view.observedAt) }, { key: "zone", label: t("时区"), value: view.timeZone },
               { key: "activated", label: t("启用时间"), value: at(view.activatedAt) }, { key: "exited", label: t("退出时间"), value: at(view.exitedAt) }
             ]} />
-            <AssetPeriodLedger context={context} view={view} tabKey={params.get("tab")} metricKey={params.get("metric")}
-              params={params} change={change}
-              fromOrder={params.get("fromOrder")} fromExit={params.get("fromExit")} entryKey={params.get("entry")} serviceMonth={params.get("serviceMonth")}
+            <AssetPeriodLedger context={context} view={view} selection={selection} change={change}
               selectTab={(tab, selected = month, metric) => change({ tab, month: selected, metric })}
               can={can} disabled={disabled} check={() => check(view)} open={edit => {
               check(edit.view);
