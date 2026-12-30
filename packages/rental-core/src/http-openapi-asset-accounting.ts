@@ -61,10 +61,10 @@ export const ASSET_PERIOD_SCHEMAS: Record<string,SchemaObject> = {
       originLotId: uuid,originAmount: positive },[...Object.keys(proof),"id","action","originalId","recordedAt"],false)),
     handovers: arr(handover),
     depreciation: opt(obj({ policies: arr(objectOf({ ...frozen,quantity: revision,sourceCapital: amount },Object.keys(frozen),false)),
-      expense: amount,impairment: amount,accumulated: amount,bookValue: amount,remainingQuantity: version,
-      remainingBookValue: amount,remainingResidual: amount,disposedBookValue: amount,
+      expense: amount,impairment: amount,accumulated: amount,bookValue: opt(amount),remainingQuantity: version,
+      remainingBookValue: amount,remainingResidual: amount,disposedBookValue: opt(amount),
       schedule: arr(obj({ month,days: version,calendarDays: revision,quantityDays: version,
-        expense: amount,impairment: amount,bookValue: amount,revision })) } satisfies Record<keyof AssetDepreciation,SchemaObject>)),
+        expense: amount,impairment: amount,bookValue: opt(amount),revision })) } satisfies Record<keyof AssetDepreciation,SchemaObject>)),
     payback: obj({ status: en("incomplete","not_applicable","uncovered","covered","uncovered_again"),firstCoveredAt: opt(date),
       investment: opt(amount),netReturned: opt(amount),remaining: opt(amount) }),closed: opt(snapshot),adjusted: opt(snapshot),current: snapshot,
     adjustments: arr(obj({ month,adjustmentMonth: month,revision,recordedAt: at,entries: arr(entry) })),recorded: arr(entry),pendingAdjustment: arr(entry)

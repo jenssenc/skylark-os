@@ -53,11 +53,11 @@ export interface AssetDepreciationPolicy {
   sourceCapital?: number;
 }
 export interface AssetDepreciation {
-  /** bookValue 保留原口径，含截至交接时冻结的净值。后续政策仅承接 remainingBookValue。 */
-  policies: AssetDepreciationPolicy[]; expense: number; impairment: number; accumulated: number; bookValue: number;
-  remainingQuantity: number; remainingBookValue: number; remainingResidual: number; disposedBookValue: number;
+  /** 合计含交接时冻结的净值。首次政策前有交接时，退出合计与各期总净值均待核，前向政策只承接在册净值。 */
+  policies: AssetDepreciationPolicy[]; expense: number; impairment: number; accumulated: number; bookValue: number | null;
+  remainingQuantity: number; remainingBookValue: number; remainingResidual: number; disposedBookValue: number | null;
   schedule: { month: string; days: number; calendarDays: number; quantityDays: number; expense: number; impairment: number;
-    bookValue: number; revision: number }[];
+    bookValue: number | null; revision: number }[];
 }
 /** 截至所选期末或当前观察时刻的实物交接。售价与账面差额按原价列示，不调税、不计入租金和实收。 */
 export interface AssetPeriodHandover {

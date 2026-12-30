@@ -91,6 +91,8 @@ export function AssetPeriodLedger({ context, view, can, check, open, disabled, t
   const { current, closed, adjusted, payback, policy } = view;
   const readDepreciation = host.canAccess("rental", [{ resource: "asset.depreciation", action: "view" }]);
   const depreciation = readDepreciation ? view.depreciation : null;
+  const unknownBookValue = depreciation && (depreciation.disposedBookValue === null || depreciation.bookValue === null
+    || depreciation.schedule.some(row => row.bookValue === null));
   const valuationIssues = readDepreciation ? current.gaps.filter(code => code === "depreciation_handover_changed"
     || code === "depreciation_cost_changed") : [];
   const isLot = view.target.kind === "lot";
@@ -451,8 +453,8 @@ export function AssetPeriodLedger({ context, view, can, check, open, disabled, t
           { key: "residual", label: t("在册残值"), value: money(depreciation.remainingResidual) },
           { key: "disposed", label: t("已退出净值"), value: money(depreciation.disposedBookValue) }
         ]} />
-        {depreciation.disposedBookValue === null ? <Alert type="warning" title={t("政策起点前的交接未补算净值")}
-          description={t("合计净值仅覆盖已纳入政策的数量。后续政策只承接在册净值。")} />
+        {unknownBookValue ? <Alert type="warning" title={t("政策起点前的交接未补算净值")}
+          description={t("首次政策前交接净值待核。合计与逐月净值以原政策覆盖范围为准，后续政策只承接在册净值。")} />
           : <p className="muted">{t(depreciation.disposedBookValue === undefined
             ? "本次核对未提供分项净值，请按原政策和交接记录核对。"
             : "合计净值包含已退出份额在交接时的净值。后续政策只承接在册净值。")}</p>}

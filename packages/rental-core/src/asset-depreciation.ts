@@ -47,6 +47,9 @@ export function managementDepreciation(policies: AssetDepreciationPolicy[], asOf
   }
   if (active !== initial || initial < 1 || openingCapital(first.sourceCapital ?? first.before, source.quantity, initial) !== first.before)
     return null;
+  // 起点以前的交接没有可冻结的处置净值。此后每期的整批合计都缺这部分，但在册计提仍可独立复算。
+  const missingExitValue = cursor > 0;
+  const totalBookValue = () => missingExitValue ? null : Number(disposed + residual + remaining) / 100;
   for (const [index, policy] of versions.entries()) {
     const { startDate, impairment, before, basis, months, revision } = policy;
     const successor = versions[index + 1];
@@ -109,7 +112,7 @@ export function managementDepreciation(policies: AssetDepreciationPolicy[], asOf
         remaining = 0n;
       }
       if (at > from || !i && impairment) schedule.push({ month, days: days(from, at), calendarDays, quantityDays,
-        expense: Number(expense) / 100, impairment: i ? 0 : impairment, revision, bookValue: Number(disposed + residual + remaining) / 100 });
+        expense: Number(expense) / 100, impairment: i ? 0 : impairment, revision, bookValue: totalBookValue() });
     }
     // 已摊至残值后仍可能交接。变更日已核实的交接归前一版，之后新登记的同日交接由后继版消费。
     while (active > closingQuantity) {
@@ -119,9 +122,9 @@ export function managementDepreciation(policies: AssetDepreciationPolicy[], asOf
     if (active !== closingQuantity) return null;
   }
   const selected = schedule.filter(row => row.month === selectedMonth);
-  const depreciation: AssetDepreciation = { policies: versions, schedule, bookValue: Number(disposed + residual + remaining) / 100,
+  const depreciation: AssetDepreciation = { policies: versions, schedule, bookValue: totalBookValue(),
     remainingQuantity: active, remainingBookValue: Number(residual + remaining) / 100, remainingResidual: Number(residual) / 100,
-    disposedBookValue: Number(disposed) / 100, accumulated: sumMoney(schedule.map(row => row.expense)),
+    disposedBookValue: missingExitValue ? null : Number(disposed) / 100, accumulated: sumMoney(schedule.map(row => row.expense)),
     expense: sumMoney(selected.map(row => row.expense)), impairment: sumMoney(selected.map(row => row.impairment)) };
   return { depreciation, releases };
 }

@@ -58,6 +58,7 @@ export function statement(scope: AccountingScope, facts: Sources, events: Period
   if (access.depreciation && !depreciation)
     gaps.add(policies.some(row => row.startDate <= day) ? "depreciation_handover_changed" : "depreciation_missing");
   if (depreciation) {
+    if (depreciation.disposedBookValue === null) gaps.add("depreciation_unvalued_exit");
     const first = policies[0];
     const capital = first.sourceCapital ?? first.before;
     if (capital !== capitalAt(facts, first.startDate, timeZone) || capitalAt(facts, day, timeZone) !== capital)

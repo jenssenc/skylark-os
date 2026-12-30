@@ -31,6 +31,8 @@ export const gapLabels: Record<string, string> = {
   partial_exit: "部分数量已退出", payment_conflict: "实付与成本不符", payment_incomplete: "实付核验未完成",
   payment_source_changed: "原付款成本来源已变化",
   depreciation_missing: "折旧政策待登记", depreciation_cost_changed: "折旧成本依据已变化",
+  depreciation_unvalued_exit: "政策起点前的交接未补算净值",
+  lot_work_unlinked: "养护成本未归属到本批次",
   depreciation_handover_changed: "交接与已确认期初净值不符，需复核"
 };
 export const accountingGap = (code: string) => Object.hasOwn(gapLabels, code) ? gapLabels[code] : code;
@@ -159,6 +161,7 @@ export const rentalAssetAccountingMessages: AdminMessages = {
   "折旧政策待登记": "Depreciation policy pending",
   "折旧成本依据已变化": "The depreciation cost basis changed",
   "交接与已确认期初净值不符，需复核": "Review the handovers against the confirmed opening book value.",
+  "养护成本未归属到本批次": "Maintenance costs have not been attributed to this lot.",
   "实际出租": "In use",
   "预占": "Reserved",
   "养护": "Maintenance",
@@ -398,6 +401,7 @@ export const rentalAssetAccountingMessages: AdminMessages = {
   "原资本化额": "Original capitalized cost",
   "合计净值包含已退出份额在交接时的净值。后续政策只承接在册净值。": "Total book value includes the value of disposed units at handover. Later policies carry forward only the remaining book value.",
   "政策起点前的交接未补算净值": "Book value is unknown for handovers before the policy start.",
+  "首次政策前交接净值待核。合计与逐月净值以原政策覆盖范围为准，后续政策只承接在册净值。": "Book value for handovers before the first policy is unverified. Total and monthly values cover the original policy scope. Later policies carry forward only the remaining book value.",
   "合计净值仅覆盖已纳入政策的数量。后续政策只承接在册净值。": "Total book value covers only units included in the policy. Later policies carry forward only the remaining book value.",
   "本次核对未提供分项净值，请按原政策和交接记录核对。": "This version provides no book-value breakdown. Review the original policy and handover records.",
   "数量日": "Unit-days",
