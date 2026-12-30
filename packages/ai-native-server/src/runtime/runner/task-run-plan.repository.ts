@@ -556,6 +556,13 @@ export class TaskRunPlanRepository<Database extends Db = Db> {
     const run = await tx.aiRun.findFirst({ where: { scopeId, taskId: lease.taskId, id: lease.runId } });
     if (!run || run.scopeId !== scopeId || run.taskId !== lease.taskId || run.id !== lease.runId
       || run.sequence !== plan.goalPlan.graph.planRevision) throw conflict();
+    // A removed pending node may be absent from the immediate parent graph,
+    // but its original registration still owns the Task-wide action key. Read
+    // only this execution slice through ai_steps_action, under the Task lock.
+    // An unissued registration is not an effect; it simply cannot be rebound.
+    const actionIds = plan.steps.map(step => aiStepActionId(scope, plan.taskId, step.registrationRef));
+    if (actionIds.length && await tx.aiStep.findFirst({ where: { scopeId, taskId: plan.taskId,
+      actionId: { in: actionIds }, runId: { not: plan.runId } }, select: { id: true } })) throw conflict();
     if (replay) {
       if (!head || head.id !== lease.runId) throw conflict();
       return;
