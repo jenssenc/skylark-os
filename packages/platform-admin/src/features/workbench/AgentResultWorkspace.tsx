@@ -25,6 +25,8 @@ export interface AgentWorkspaceControlValue {
   toggle: () => void;
   draft: string;
   setDraft: (value: string) => void;
+  /** 同一技能下，只有发起回调的这次编辑仍可切换会话。 */
+  isDraftCurrent?(): boolean;
   /** Apply an example or preference only to the unchanged draft shown with it. */
   applyDraftSuggestion(value: string): boolean;
   mandateNote?: {

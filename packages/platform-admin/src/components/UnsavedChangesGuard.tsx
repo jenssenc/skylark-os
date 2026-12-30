@@ -15,14 +15,23 @@ export function inspectSessionDrafts() {
   } };
 }
 
+/** 内存草稿随路由保留，只在刷新或关闭页面时使用浏览器的离开提醒。 */
+export function useUnsavedUnloadWarning(active: boolean) {
+  useLayoutEffect(() => {
+    if (!active) return;
+    const leave = (event: BeforeUnloadEvent) => { event.preventDefault(); event.returnValue = ""; };
+    window.addEventListener("beforeunload", leave);
+    return () => window.removeEventListener("beforeunload", leave);
+  }, [active]);
+}
+
 /** One mounted editor per route. Keep native unload and SPA navigation separate. */
 export function UnsavedChangesGuard({ dirty, busy = false }: { dirty: boolean; busy?: boolean }) {
   const { t } = useLocale();
   const blocker = useBlocker(dirty || busy);
+  useUnsavedUnloadWarning(dirty || busy);
   useLayoutEffect(() => {
     if (!dirty && !busy) return;
-    const leave = (event: BeforeUnloadEvent) => { event.preventDefault(); event.returnValue = ""; };
-    window.addEventListener("beforeunload", leave);
     // Native account/space controls cannot discard a route's draft before the SPA blocker can run.
     const identity = Symbol();
     const sessionChange = (event: Event) => {
@@ -30,10 +39,7 @@ export function UnsavedChangesGuard({ dirty, busy = false }: { dirty: boolean; b
       else event.detail.add(identity);
     };
     window.addEventListener(sessionChangeEvent, sessionChange);
-    return () => {
-      window.removeEventListener("beforeunload", leave);
-      window.removeEventListener(sessionChangeEvent, sessionChange);
-    };
+    return () => window.removeEventListener(sessionChangeEvent, sessionChange);
   }, [dirty, busy]);
   useEffect(() => {
     // A save completed while navigation was pending: stay on the saved page.

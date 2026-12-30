@@ -13,6 +13,7 @@ import { Alert, AnimatedIcon, Button, Empty, EmptyScene, Input, Segmented, Selec
 import { ArrowRightOutlined, SendOutlined } from "../../components/ui/icons";
 import { QueryState } from "../../components/QueryState";
 import { AgentCapabilityScope } from "./AgentCapabilityScope";
+import { UnsentDraftNotice } from "./AgentConversationIntro";
 import { useWorkPreferences } from "./preferences";
 import { coreWorkLocation } from "../../core/work-sources";
 import { usePreparationPage } from "../../core/AgentPreparationNavigation";
@@ -628,6 +629,7 @@ function PrepareSkillGoal({ role, skill }: { role: AssistantProfile; skill: Agen
       : Panel ? en ? "This skill checks records. Follow up manually on the business page." : "当前技能可核对业务资料。跟进待办由你在原业务页办理。"
       : en ? "Draft only. No model or task will run. Reopen this draft in My tasks until you refresh or sign out."
       : "这里只准备目标，不会调用模型或执行任务。离开后可从「我的任务」继续编辑，刷新或退出会清除草稿。"}</p>
+    {Panel && <UnsentDraftNotice />}
     <div className="agent-role-tools">
       <Button onClick={() => navigate(back)}>{en ? "Back to assistant" : "返回助手"}</Button>
       <Button type="primary" disabled={!value.trim() || !!occupied || !workspace.returnPreparedGoal} onClick={() => {
@@ -748,6 +750,7 @@ export function AssistantDesk({ id }: { id: string }) {
       ? en ? "Preview only. You can prepare a goal here. No task will run." : "当前仅供预览。可以准备目标，不会创建或执行任务。"
       : selected && !selected.conversationScene ? en ? "Choose the records to review in the next step." : "下一步选择本次要核对的业务记录。"
       : en ? "Check details in the conversation before sending." : "进入对话后核对范围、资料和模型，再发送目标。"}</p>
+    <UnsentDraftNotice />
     {unfinished.length > 0 && <div className="agent-resume"><h2>{en ? "Continue editing" : "继续编辑"}</h2>
       {unfinished.map(item => <Button key={agentCapabilityKey(item)} onClick={() => openSkill(item)}>{title(item)}<ArrowRightOutlined /></Button>)}</div>}
     </>}
@@ -864,7 +867,8 @@ function HomeAssignment() {
       ? en ? `Preview with ${role.name}. No work will be submitted.` : `已选${role.name}。当前为预览，不会执行任务。`
       : role.skills.every(item => !item.conversationScene)
       ? en ? "Choose a skill and review the records in the assistant." : "进入助手后选择技能，核对本次业务资料。"
-      : en ? "Review the skill and materials in the assistant before sending." : "进入助手后再选择技能、核对资料和发送。"}</p></>}
+      : en ? "Review the skill and materials in the assistant before sending." : "进入助手后再选择技能、核对资料和发送。"}</p>
+    <UnsentDraftNotice /></>}
   </section>;
 }
 
@@ -986,6 +990,7 @@ export function AgentWorkbench({ view = "home", conversationId, admissionKey, ta
   const capabilitySource = useAgentCapabilityDirectory();
   const capabilities = capabilitySource.data;
   const capability = capabilities.find(item => agentCapabilityKey(item) === capabilityId && capabilitySource.isCurrent(item));
+  const chatCurrent = () => Boolean(capability && capabilitySource.isCurrent(capability) && workspace.isDraftCurrent?.() !== false);
   const available = useMemo(() => cores.data ? coreNavigationEntries(pages, cores.data, locale) : [], [pages, cores.data, locale]);
   const ids = agentWorkbenchScopeCoreIds(available.map(entry => entry.coreId), options.agentTaskSources ?? [], pages, cores, view);
   const chosen = selected;
@@ -1051,9 +1056,10 @@ export function AgentWorkbench({ view = "home", conversationId, admissionKey, ta
     {compose && Chat ? <section className="agent-chat-stage" aria-label={text("任务对话", "Task conversation")}>
       <Chat key={capability ? agentCapabilityKey(capability) : "new"} home={home}
         draft={workspace.draft} onDraftChange={workspace.setDraft} contextDraft={workspace.contextDraft} capability={capability}
-        isCapabilityCurrent={() => Boolean(capability && capabilitySource.isCurrent(capability))}
+        isCapabilityCurrent={chatCurrent}
         conversationId={conversationId} admissionKey={admissionKey} taskId={taskId}
         onConversationChange={(id, origin) => {
+          if (!chatCurrent()) return;
           if (id && origin === "created" && workspace.beginDraftHandoff
             && !workspace.beginDraftHandoff()?.({ conversationId: id })) return;
           onConversationChange(id);
@@ -1077,6 +1083,7 @@ export function AgentWorkbench({ view = "home", conversationId, admissionKey, ta
         <div className="agent-composer-footer">
           <Select aria-label={text("选择模型", "Select a model")} placeholder={text("暂无可用模型", "No model available")} options={[]} disabled />
           <span id="agent-execution-state" role="status">{text("Agent 执行尚未接通 · 输入不会发送", "Agent execution is not connected · Input will not be sent")}</span>
+          <UnsentDraftNotice />
           <Button type="primary" disabled icon={<SendOutlined />}>{text("开始任务", "Start task")}</Button>
         </div>
       </div>

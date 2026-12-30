@@ -8,7 +8,7 @@ import { PlatformApplicationContext, type PlatformAgentDraftTarget } from "./app
 import { matchRoutes, useLocation, useNavigate } from "react-router-dom";
 import { coreAccessiblePage, coreBreadcrumbEntries, coreNavigationEntries, corePageKey, corePageText, type CoreRegisteredPage, type CoreScopeReference } from "@rental-os/core-contracts";
 import { BusinessShell } from "./components/BusinessShell";
-import { inspectSessionDrafts } from "./components/UnsavedChangesGuard";
+import { inspectSessionDrafts, useUnsavedUnloadWarning } from "./components/UnsavedChangesGuard";
 import { filterNavigationSections, NativeNavigation, type ShellNavigationSection } from "./components/animate-sidebar/NativeNavigation";
 import { NativeAccountMenuView } from "./components/animate-sidebar/NativeAccountMenuView";
 import { NativeContextSwitcher, type ShellContextGroup } from "./components/animate-sidebar/NativeContextSwitcher";
@@ -422,7 +422,14 @@ function ShellContents({ children, brandName, brand, publicSections, pages = noP
         updateDraftState({ ...current, drafts });
       };
     },
-    discard: () => editDraft(() => undefined),
+    discard: () => {
+      if (!canUpdateDraft()) return;
+      // 清空使这次编辑结束。即使原地址不变，迟到的输入、附件或回执也不能接走下一份草稿。
+      const drafts = { ...draftStore.current.drafts };
+      delete drafts[currentDraftKey()];
+      draftRoute.current = { ...draftOrigin };
+      updateDraftState({ drafts });
+    },
   };
   useEffect(() => {
     const clear = () => { if (Object.keys(draftStore.current.drafts).length || draftStore.current.handoff) updateDraftState({ drafts: {} }); };
@@ -451,6 +458,7 @@ function ShellContents({ children, brandName, brand, publicSections, pages = noP
   const beginDraftHandoff = (): PlatformAgentDraftHandoff | undefined => {
     if (!canUpdateDraft() || demo || !preset
       || currentDraftKey() !== requestedDraftKey || !capabilitySource.isCurrent(preset)) return;
+    const revision = matchingDraft(draftStore.current.drafts[requestedDraftKey])?.textRevision;
     let adopted = false;
     return target => {
       const task = "taskId" in target ? target : undefined;
@@ -463,11 +471,12 @@ function ShellContents({ children, brandName, brand, publicSections, pages = noP
           || !agentLocatorId.test(closed.taskId) || taskId !== null && closed.taskId !== taskId)) return false;
       const to = agentDraftKey(capabilityId, target.conversationId, task?.admissionKey ?? null, task?.taskId ?? null);
       const current = draftStore.current;
-      if (to !== requestedDraftKey && matchingDraft(current.drafts[to])) return false;
+      // 原上传进度和受理定位可更新不透明字段，用户重填的文字不能由上一笔回执迁移。
+      const from = matchingDraft(current.drafts[requestedDraftKey]);
+      if (from?.textRevision !== revision || to !== requestedDraftKey && matchingDraft(current.drafts[to])) return false;
       adopted = true;
       if (to === requestedDraftKey) return true;
       const drafts = { ...current.drafts };
-      const from = matchingDraft(drafts[requestedDraftKey]);
       if (from) drafts[to] = from;
       delete drafts[requestedDraftKey];
       // Keep editing the migrated draft while the acknowledged route is being updated.
@@ -489,12 +498,6 @@ function ShellContents({ children, brandName, brand, publicSections, pages = noP
   useEffect(() => {
     if (!demo) setAgentPanelOpen(false);
   }, [demo]);
-  useEffect(() => {
-    if (!hasDraft) return;
-    const warn = (event: BeforeUnloadEvent) => { event.preventDefault(); event.returnValue = ""; };
-    window.addEventListener("beforeunload", warn);
-    return () => window.removeEventListener("beforeunload", warn);
-  }, [hasDraft]);
   // Move only the already registered tenant route. Hosts without Agent keep their original group.
   const automation = agentAvailable && !workbenchIntegrated && canManageAutomation(session.user)
     ? publicSections.find(section => section.key === "automation")?.routes.find(route => route.path === AUTOMATION_PAGE_PATH)
@@ -605,6 +608,7 @@ function ShellContents({ children, brandName, brand, publicSections, pages = noP
   const latestBusinesses = useRef(businessChoices);
   latestBusinesses.current = businessChoices;
   const goalShelf = useContext(WorkspaceGoalContext);
+  useUnsavedUnloadWarning(hasDraft || Boolean(goalShelf?.saved.length));
   const goalGrant = (coreId: string) => {
     const grant = cores.data?.cores.find(entry => entry.core.id === coreId);
     if (!grant || !cores.isCurrent(coreId) || !cores.canAccess(coreId, []) || !sameDraftSession()) return;
@@ -1127,7 +1131,8 @@ function ShellContents({ children, brandName, brand, publicSections, pages = noP
     title={documentTitle} brandName={displayBrandName} context={documentContext}>
     <BusinessAgentProvider value={companion.bridge}>
     <AgentWorkspaceControls.Provider value={{ open: resultOpen, toggle: () => changeResultPanel(!resultOpen), workspaceTaskId,
-    draft: agentDraft, setDraft: setAgentDraft, applyDraftSuggestion, mandateNote, contextDraft, beginDraftHandoff, demoStage, demoController,
+    draft: agentDraft, setDraft: setAgentDraft, isDraftCurrent: canUpdateDraft, applyDraftSuggestion, mandateNote, contextDraft,
+    beginDraftHandoff, demoStage, demoController,
     composerScope: composerBusiness && (composerBusiness.tenantWide || composerWorkspace)
       ? [composerBusiness.name, composerWorkspace?.name ?? t("整个企业")].join(" · ") : undefined,
     businessNames: Object.fromEntries(businessChoices.map(item => [item.id, item.name])),

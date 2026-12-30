@@ -49,15 +49,24 @@ export function AgentConversationIntro({ title, description, actions = [], searc
   </div>;
 }
 
+/** 仅提示当前内存输入，不判断原任务或附件的提交结果。 */
+export function UnsentDraftNotice({ compact = false }: { compact?: boolean }) {
+  const { draft, contextDraft } = useAgentWorkspaceControls(), { locale } = useLocale();
+  if (!draft && !contextDraft?.read()) return null;
+  return <span role="status" className={compact ? undefined : "agent-desk-hint"}>{locale === "en-US"
+    ? "Unsent input is not saved. Refreshing or signing out clears it."
+    : "未发送的输入尚未保存，刷新或退出后会清除。"}</span>;
+}
+
 /** Reopen the original, permission-scoped business search. It does not attach results to a task. */
 export function AgentConversationSearch() {
   const navigate = useNavigate(), { locale } = useLocale();
-  const { composerScope } = useAgentWorkspaceControls();
+  const { composerScope, draft, contextDraft } = useAgentWorkspaceControls();
   const search = <Button type="text" size="small" className="agent-conversation-search" icon={<SearchOutlined size={15} />}
     onClick={() => navigate("/work?view=search")}>
     {locale === "en-US" ? "Search your workspace" : "搜索业务空间"}
   </Button>;
-  return composerScope ? <div className="agent-conversation-context">
-    <span title={composerScope}>{composerScope}</span>{search}
+  return composerScope || draft || contextDraft?.read() ? <div className="agent-conversation-context">
+    {composerScope && <span title={composerScope}>{composerScope}</span>}<UnsentDraftNotice compact />{search}
   </div> : search;
 }
