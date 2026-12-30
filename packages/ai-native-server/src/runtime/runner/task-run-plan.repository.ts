@@ -256,7 +256,7 @@ export class TaskRunPlanRepository<Database extends Db = Db> {
       // the full first graph against its frozen limits, including on new work
       // from a saved graph. No predecessor is charged here: actual preparation
       // and execution still use the original ledger, never a new allowance.
-      if (native && plan.goalPlan.graph.planRevision === 1 && (plan.goalPlan.goal.assignment || facts)) {
+      if (plan.goalPlan.goal.delegation || native && plan.goalPlan.graph.planRevision === 1 && (plan.goalPlan.goal.assignment || facts)) {
         if (!facts?.catalogue) throw unavailable();
         const checked = validatePlanGraphGuardrails({ plan: plan.goalPlan, runLimits: plan.limits,
           catalogue: facts.catalogue, attestedCheckpoints: facts.attestedCheckpoints,
@@ -649,6 +649,13 @@ export class TaskRunPlanRepository<Database extends Db = Db> {
       || task.inputRevision !== goal.source.inputRevision || task.inputHash !== goal.source.inputHash) throw conflict();
     if (scope.tenantId !== goal.frozenScope.tenantId
       || scope.workspaceId !== goal.frozenScope.workspaceId) throw conflict();
+    // A foreground assignment or a different automation revision cannot
+    // acquire a worker route by attaching a delegation to a proposed graph.
+    const delegation = goal.delegation;
+    if (delegation && (task.ownerKind !== 'AUTOMATION' || task.audience !== 'AUTOMATION'
+      || task.policyId !== delegation.mandateId || task.policyRevision !== delegation.mandateRevision
+      || task.creationKey !== delegation.dispatchKey || !task.policyExpiresAt || !goal.deadline
+      || !(Date.parse(goal.deadline) <= task.policyExpiresAt.getTime()))) throw denied();
     if (goal.assignment) {
       if (task.creationKey !== aiTaskAssignmentCreationKey(goal.assignment,
           { scope, audience: task.audience, actorKind: task.ownerKind, actorId: task.ownerId })) throw conflict();

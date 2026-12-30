@@ -21,6 +21,12 @@ export interface AiGoalAssignmentDraft {
     audience: 'operator' | 'staff' | 'client' | 'automation' };
 }
 export interface AiGoalBusinessSourceDraft { reference: string; revision: number; contentHash: string }
+/** Original event and mandate policy locators, never approval or a grant.
+ * The execution channel must obtain the live decision for each action. */
+export interface AiGoalDelegationDraft {
+  mandateId: string; mandateRevision: number; policyRevision: number; policyHash: string;
+  wakeupId: string; dispatchKey: string;
+}
 export interface AiGoalSpecDraft {
   contractVersion: typeof AI_GOAL_SPEC_VERSION; rootTaskId: string;
   /** The exact objective lives in the original input body. Persist its binding,
@@ -31,12 +37,14 @@ export interface AiGoalSpecDraft {
    * current business revisions are independent of execution planRevision. */
   assignment?: AiGoalAssignmentDraft;
   businessSource?: AiGoalBusinessSourceDraft;
+  delegation?: AiGoalDelegationDraft;
   frozenScope: { tenantId: string; workspaceId: string | null; coreIds: string[];
     /** Explicit locators only, never evidence or permission inferred from text. */
     objects: Array<{ coreId: string; resourceType: string; resourceId: string }> };
   budgetCeiling: { resourceOriginRunId: string; limits: AiTaskPlanLimitsDraft; financial: 'original_gateway_single_ledger' };
   deadline: string | null;
-  autonomyBoundary: { automaticEffectCeiling: 'read' | 'simulate' | 'draft' | 'commit'; commitApproval: 'original_proposal_required' };
+  autonomyBoundary: { automaticEffectCeiling: 'read' | 'simulate' | 'draft' | 'commit';
+    commitApproval: 'original_proposal_required' | 'delegated_low_risk' };
   criteriaState: 'defined' | 'requires_clarification';
   completionCriteria: Array<{ id: string; title: string; kind: 'scheme_output' | 'business_commit' | 'external_terminal';
     capability: AiGoalCapabilityReference; evidencePolicy: string;
@@ -50,7 +58,7 @@ export interface AiPlanNodeDraft {
   effectLevel: 'read' | 'simulate' | 'draft' | 'commit';
   tool: { code: string; version: string };
   operation: 'readonly' | 'idempotent' | 'external_unknown';
-  approval: 'none' | 'original_proposal_required';
+  approval: 'none' | AiGoalSpecDraft['autonomyBoundary']['commitApproval'];
   binding: { runId: string; registrationRef: string };
   /** Plan annotations only. Runtime status is always read from original Step. */
   disposition: 'planned' | 'retained' | 'superseded';
@@ -96,11 +104,14 @@ export const AI_GOAL_PLAN_SCHEMAS: Readonly<Record<string, AiLeafSchemaDraft>> =
       inputHash: { ...leafText(64, 64), pattern: '^[a-f0-9]{64}$(?![\\s\\S])' } }),
     assignment: leafRef('AiGoalAssignmentDraft'), businessSource: leafClosed({ reference: identifier, revision,
       contentHash: { ...leafText(64, 64), pattern: '^[a-f0-9]{64}$(?![\\s\\S])' } }),
+    delegation: leafClosed({ mandateId: identifier, mandateRevision: revision, policyRevision: leafInt(0, Number.MAX_SAFE_INTEGER),
+      policyHash: { ...leafText(64, 64), pattern: '^[a-f0-9]{64}$' },
+      wakeupId: { ...identifier, pattern: '^wkp_[a-f0-9]{32}$' }, dispatchKey: { ...identifier, pattern: '^dsp_[a-f0-9]{32}$' } }),
     frozenScope: leafClosed({ tenantId: identifier, workspaceId: nullable(identifier), coreIds: { ...unique(coreId, AI_GOAL_PLAN_LIMITS.cores), minItems: 1 },
       objects: unique(leafClosed({ coreId, resourceType: identifier, resourceId: identifier }), AI_GOAL_PLAN_LIMITS.objects) }),
     budgetCeiling: leafClosed({ resourceOriginRunId: identifier, limits: AI_TASK_PLAN_LIMITS_SCHEMA, financial: leafEnum('original_gateway_single_ledger') }),
     deadline: nullable(leafTime), autonomyBoundary: leafClosed({ automaticEffectCeiling: leafEnum('read', 'simulate', 'draft', 'commit'),
-      commitApproval: leafEnum('original_proposal_required') }), criteriaState: leafEnum('defined', 'requires_clarification'),
+      commitApproval: leafEnum('original_proposal_required', 'delegated_low_risk') }), criteriaState: leafEnum('defined', 'requires_clarification'),
     completionCriteria: leafList(leafClosed({ id: identifier, title: leafText(512), kind: leafEnum('scheme_output', 'business_commit', 'external_terminal'),
       capability, evidencePolicy: identifier, verificationSource: leafEnum('original_input_operation') },
       ['id', 'title', 'kind', 'capability', 'evidencePolicy']), AI_GOAL_PLAN_LIMITS.criteria) },
@@ -110,7 +121,7 @@ export const AI_GOAL_PLAN_SCHEMAS: Readonly<Record<string, AiLeafSchemaDraft>> =
     dependsOn: unique(identifier, AI_GOAL_PLAN_LIMITS.nodes), capability, checkpoints: unique(identifier, 64),
     effectLevel: leafEnum('read', 'simulate', 'draft', 'commit'),
     tool: leafClosed({ code: identifier, version: identifier }), operation: leafEnum('readonly', 'idempotent', 'external_unknown'),
-    approval: leafEnum('none', 'original_proposal_required'), binding: leafClosed({ runId: identifier, registrationRef: identifier }),
+    approval: leafEnum('none', 'original_proposal_required', 'delegated_low_risk'), binding: leafClosed({ runId: identifier, registrationRef: identifier }),
     disposition: leafEnum('planned', 'retained', 'superseded') }),
   AiPlanGraphDraft: leafClosed({ contractVersion: leafEnum(AI_PLAN_GRAPH_VERSION), rootTaskId: identifier, runId: identifier, planRevision: revision,
     parentPlanRevision: nullable(revision), parentRunId: nullable(identifier), reason: leafClosed({
@@ -174,6 +185,14 @@ export function isAiGoalPlan(value: unknown): value is AiGoalPlanDraft {
   catch { return false; }
   if (!validateAiLeafSchemaValue(AI_GOAL_PLAN_SCHEMAS.AiGoalPlanDraft, value, AI_GOAL_PLAN_SCHEMAS)) return false;
   const { goal, graph } = value as AiGoalPlanDraft;
+  const { delegation, autonomyBoundary } = goal;
+  const delegated = autonomyBoundary.commitApproval === 'delegated_low_risk';
+  // An independent mandate uses the original dispatch key, never an alias
+  // for a member's single-session assignment. One event owns one root pair.
+  if (delegation && (goal.assignment || !goal.deadline || !goal.frozenScope.objects.length
+      || delegation.wakeupId !== goal.source.inputRef || delegation.mandateRevision !== goal.source.inputRevision
+      || delegation.dispatchKey.slice(4) !== delegation.wakeupId.slice(4))
+    || delegated && (!delegation || autonomyBoundary.automaticEffectCeiling !== 'commit')) return false;
   if (Boolean(goal.assignment) !== Boolean(goal.businessSource)
     || goal.rootTaskId !== graph.rootTaskId || goal.budgetCeiling.limits.maxStepMs > goal.budgetCeiling.limits.maxTotalMs
     || graph.nodes.filter(node => node.disposition !== 'superseded').length > goal.budgetCeiling.limits.maxSteps || !aiPlanGraphOrder(graph)
@@ -199,7 +218,8 @@ export function isAiGoalPlan(value: unknown): value is AiGoalPlanDraft {
     || node.disposition === 'planned' && node.binding.runId !== graph.runId
     || node.disposition === 'retained' && node.binding.runId === graph.runId
     || (node.kind === 'core_commit') !== (node.effectLevel === 'commit')
-    || node.kind === 'core_commit' && (node.operation !== 'idempotent' || node.approval !== 'original_proposal_required')
+    || node.approval === 'delegated_low_risk' && (node.kind !== 'core_commit' || !delegated)
+    || node.kind === 'core_commit' && (node.operation !== 'idempotent' || node.approval === 'none')
     || node.kind === 'draft_prepare' && node.effectLevel !== 'draft'
     || effects.indexOf(node.effectLevel) > effects.indexOf(goal.autonomyBoundary.automaticEffectCeiling)
       && node.approval !== 'original_proposal_required')) return false;

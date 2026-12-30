@@ -43,6 +43,8 @@ export interface RegisteredPlanCapability {
   readonly modelCall?: boolean;
   /** The Core has registered this exact capability version as a review boundary. */
   readonly approvalGate?: boolean;
+  /** Only the installed Core declaration for this exact version may opt in. */
+  readonly delegatedLowRisk?: boolean;
 }
 
 export interface RegisteredPlanCheckpoint {
@@ -55,6 +57,9 @@ export interface RegisteredPlanCheckpoint {
 export interface RegisteredPlanCapabilityCatalogue {
   readonly capabilities: readonly RegisteredPlanCapability[];
   readonly checkpoints: readonly RegisteredPlanCheckpoint[];
+  /** Live policy decisions for this plan's nodes. Empty/absent is never an
+   * exemption; the original commit transaction must check each decision again. */
+  readonly delegatedCommitNodes?: readonly string[];
 }
 
 export interface ObservedPlanNodeStatus {
@@ -114,6 +119,7 @@ export interface CompiledRunnerStepSlice {
   readonly operation: AiPlanNodeDraft['operation'];
   readonly effectLevel: AiPlanNodeDraft['effectLevel'];
   readonly requiresOriginalApproval: boolean;
+  readonly requiresDelegation?: true;
   readonly checkpoints: readonly string[];
 }
 
@@ -341,7 +347,14 @@ export function validatePlanGraphGuardrails(input: {
     if (node.kind === 'approval_gate' && cap.approvalGate !== true) {
       issues.push({ code: 'MANDATORY_APPROVAL_BYPASSED', nodeId: node.id, detail: '该能力版本未登记为审批关口' });
     }
-    if (cap.approvalPolicy === 'mandatory_proposal' || node.kind === 'core_commit' || node.effectLevel === 'commit') {
+    if (node.approval === 'delegated_low_risk') {
+      if (cap.delegatedLowRisk !== true || !['none', 'policy_conditional'].includes(cap.approvalPolicy)
+        || node.disposition === 'planned' && (!Array.isArray(catalogue.delegatedCommitNodes)
+          || !catalogue.delegatedCommitNodes.includes(node.id))) {
+        issues.push({ code: 'MANDATORY_APPROVAL_BYPASSED', nodeId: node.id,
+          detail: '自动办理须有该版本的低风险委托声明及本次无需逐笔批准的判定' });
+      }
+    } else if (cap.approvalPolicy === 'mandatory_proposal' || node.kind === 'core_commit' || node.effectLevel === 'commit') {
       if (node.approval !== 'original_proposal_required') {
         issues.push({
           code: 'MANDATORY_APPROVAL_BYPASSED',
@@ -402,6 +415,7 @@ export function validatePlanGraphGuardrails(input: {
         operation: node.operation,
         effectLevel: node.effectLevel,
         requiresOriginalApproval: node.approval === 'original_proposal_required',
+        ...(node.approval === 'delegated_low_risk' && { requiresDelegation: true as const }),
         checkpoints: [...node.checkpoints],
       };
     });
