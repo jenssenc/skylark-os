@@ -227,6 +227,10 @@ Runner 原有可选 `diagnostic` 同时观察准备计量的原单时钟样本�
 
 ### 正式提交、原批准与原收据
 
+跨 Core 办理通过 [createCrossCoreCandidateLinkCoordinator](src/runtime/cross-core-candidate-link.ts) 核关联。只读候选须保留原观察的两端版本和证据字段。缺版、撤权或未遍历完时不能报告全量。人工确认只可通过原 `SaveCollaborationMapping` 从修订 0 新建，改已有关系走原修正入口。保存异常仅按原操作键查收据。
+
+新写时，宿主在原事务的 `assertActionEvidence` 中通过 `assertActiveCollaborationMappingForCommit` 传入原检查点的定义、双方对象及版本。已选定关系时一并传入 `mappingId` 和 `mappingRevision`。映射和两端权限参加者须绑定同一事务并持有原保护至写入完成。只返回匹配的生效映射，不能用候选、查到的当前版本或一次读权代替原批准与业务写权。
+
 正式 `runtime/goal-delivery-coordinator` 出口提供 `createApprovedCommitDispatcher` 与 `createPrismaOriginalCommitOperationSource`。派发器必须装配 `originalOperations`，从原 Core、Task／Run／Step 与原批准消费读取状态。定位绑定租户、原运行、原步骤、能力版本、规范载荷摘要和原业务键。没有原来源时拒绝构造，不保存第二份执行账，也不提供把 unknown 改成可重试的本地入口。
 
 新提交分别携带以下原定位，各自从所属权威取得：

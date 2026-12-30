@@ -3,12 +3,12 @@
  * Never synthesizes ACL permissions, never leaks unauthorized target counts,
  * and fail-closes commit actions whenever only an unverified candidate exists. */
 import { z } from 'zod';
+import { SaveCollaborationMappingSchema } from '@rental-os/core-contracts/collaboration';
 import {
   AI_CANDIDATE_LINK_LIMITS,
   AI_CANDIDATE_LINK_VERSION,
   isValidCrossCoreObjectRefDraft,
   validateAiCandidateLinkDraft,
-  type AiCandidateLinkConfirmationRequestDraft,
   type AiCandidateLinkConfirmationResultDraft,
   type AiCandidateLinkDraft,
   type AiCandidateLinkListResultDraft,
@@ -20,7 +20,7 @@ const coreIdSchema = z.string().min(1).max(64).regex(/^[a-z][a-z0-9-]*$/u);
 const idSchema = z.string().min(1).max(191).regex(/^[A-Za-z0-9][A-Za-z0-9._:-]*$/u);
 const definitionIdSchema = z.string().min(1).max(128).regex(/^[a-z][a-z0-9._-]*$/u);
 const positiveRevisionSchema = z.number().int().min(1).max(2_000_000_000);
-const expectedRevisionSchema = z.number().int().min(0).max(1_999_999_999);
+const actorSchema = z.object({ tenantId: idSchema, subjectId: idSchema, audience: z.enum(['operator', 'staff']) });
 const reasonSchema = z.string().trim().min(1).max(AI_CANDIDATE_LINK_LIMITS.maxReasonLength);
 
 const objectRefSchema = z.object({
@@ -37,7 +37,7 @@ const objectRefWithRevisionSchema = objectRefSchema.extend({ revision: idSchema 
 const confirmationRequestSchema = z.object({
   contractVersion: z.literal(AI_CANDIDATE_LINK_VERSION),
   operationId: idSchema,
-  expectedRevision: expectedRevisionSchema,
+  expectedRevision: z.number(),
   existingMappingId: idSchema.optional(),
   candidateId: idSchema,
   definitionId: definitionIdSchema,
@@ -45,11 +45,7 @@ const confirmationRequestSchema = z.object({
   sourceRef: objectRefWithRevisionSchema,
   targetRef: objectRefWithRevisionSchema,
   reason: reasonSchema
-}).strict().superRefine((value, ctx) => {
-  if (Boolean(value.existingMappingId) !== (value.expectedRevision > 0)) {
-    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['expectedRevision'], message: 'New mapping starts at revision 0; update requires existingMappingId' });
-  }
-});
+}).strict();
 
 export interface CrossCoreLiveActor {
   tenantId: string;
@@ -147,6 +143,13 @@ function matchesVersion(reference: Readonly<AiCrossCoreObjectRefDraft>, current:
   return sameObjectIdentity(reference, current) && (reference.revision === undefined || reference.revision === current.revision);
 }
 
+// Keep owner callbacks separate from the selected objects and the snapshot
+// checked by the other side. Only an explicit, current decision is usable.
+async function checkAccess(port: CrossCoreObjectAccessPort, input: Parameters<CrossCoreObjectAccessPort['verifyObjectAccess']>[0]) {
+  const result = await port.verifyObjectAccess(structuredClone(input));
+  return { allowed: result?.allowed === true, currentRevision: idSchema.safeParse(result?.currentRevision).data };
+}
+
 /** Coordinates exploratory read-only CandidateLinks, human-confirmed promotion
  * to formal CollaborationMappings, and hard commit-time mapping gates. */
 export function createCrossCoreCandidateLinkCoordinator(ports: CrossCoreCandidateLinkPorts) {
@@ -173,9 +176,11 @@ export function createCrossCoreCandidateLinkCoordinator(ports: CrossCoreCandidat
     cursor?: string;
     limit?: number;
   }): Promise<AiCandidateLinkListResultDraft> {
+    const actor = actorSchema.safeParse(input.actor);
     const parsedSource = objectRefSchema.safeParse(input.sourceRef);
     const limit = Math.min(input.limit ?? 20, AI_CANDIDATE_LINK_LIMITS.maxCandidatesPerPage);
-    if (!parsedSource.success || parsedSource.data.tenantId !== input.actor.tenantId
+    if (!actor.success || !parsedSource.success || parsedSource.data.tenantId !== actor.data.tenantId
+      || !idSchema.optional().safeParse(input.cursor).success
       || !Number.isSafeInteger(input.limit ?? 20) || limit < 1
       || !idSchema.safeParse(input.taskId).success
       || !definitionIdSchema.safeParse(input.definitionId).success
@@ -185,61 +190,59 @@ export function createCrossCoreCandidateLinkCoordinator(ports: CrossCoreCandidat
 
     const sourcePort = resolveAccessPort(parsedSource.data.coreId);
     if (!sourcePort) throw new Error('AI_CROSS_CORE_AUTHORITY_UNAVAILABLE');
-    const sourceAccess = await sourcePort.verifyObjectAccess({
-      actor: input.actor,
+    const { taskId, definitionId, definitionVersion, cursor } = input;
+    const sourceAccess = await checkAccess(sourcePort, {
+      actor: actor.data,
       reference: parsedSource.data,
       intent: 'read'
     });
     if (!sourceAccess.allowed) throw new Error('AI_SOURCE_OBJECT_ACCESS_DENIED');
-    if (parsedSource.data.revision && parsedSource.data.revision !== sourceAccess.currentRevision) {
+    if (!sourceAccess.currentRevision || (parsedSource.data.revision && parsedSource.data.revision !== sourceAccess.currentRevision)) {
       throw new Error('AI_SOURCE_OBJECT_REVISION_CONFLICT');
     }
 
-    const rawPage = await ports.discovery.findCandidates({
-      actor: input.actor,
-      taskId: input.taskId,
-      sourceRef: parsedSource.data,
-      definitionId: input.definitionId,
-      definitionVersion: input.definitionVersion,
-      cursor: input.cursor,
-      limit
-    });
+    const rawPage = await ports.discovery.findCandidates(structuredClone({
+      actor: actor.data, taskId, sourceRef: parsedSource.data, definitionId, definitionVersion, cursor, limit
+    }));
+    if (!Array.isArray(rawPage?.candidates) || typeof rawPage.hasMore !== 'boolean'
+      || !idSchema.nullable().safeParse(rawPage.nextCursor).success) throw new Error('AI_CROSS_CORE_AUTHORITY_UNAVAILABLE');
+    const { hasMore, nextCursor } = rawPage;
+    const size = rawPage.candidates.length;
+    const candidates = structuredClone(rawPage.candidates.slice(0, limit));
 
-    const visible: AiCandidateLinkDraft[] = [];
-    for (const candidate of rawPage.candidates.slice(0, limit)) {
-      if (!validateAiCandidateLinkDraft(candidate)) continue;
-      if (candidate.tenantId !== input.actor.tenantId || candidate.taskId !== input.taskId
-        || candidate.definitionId !== input.definitionId || candidate.definitionVersion !== input.definitionVersion
-        || !matchesVersion(parsedSource.data, candidate.sourceRef)) continue;
-
+    const stillVisible = async (candidate: AiCandidateLinkDraft) => {
       const targetPort = resolveAccessPort(candidate.targetRef.coreId);
-      if (!targetPort) continue;
+      if (!targetPort) return false;
 
       const sourceFields = candidate.evidenceFields.filter(f => f.side === 'source' || f.side === 'both').map(f => f.fieldName);
       const targetFields = candidate.evidenceFields.filter(f => f.side === 'target' || f.side === 'both').map(f => f.fieldName);
       const [recheckedSource, targetAccess] = await Promise.all([
-        sourcePort.verifyObjectAccess({ actor: input.actor, reference: candidate.sourceRef, intent: 'read', fields: sourceFields }),
-        targetPort.verifyObjectAccess({ actor: input.actor, reference: candidate.targetRef, intent: 'read', fields: targetFields })
+        checkAccess(sourcePort, { actor: actor.data, reference: candidate.sourceRef, intent: 'read', fields: sourceFields }),
+        checkAccess(targetPort, { actor: actor.data, reference: candidate.targetRef, intent: 'read', fields: targetFields })
       ]);
-      // A newer version cannot vouch for facts observed on an older record.
-      if (!recheckedSource.allowed || !targetAccess.allowed
-        || (sourceAccess.currentRevision && sourceAccess.currentRevision !== recheckedSource.currentRevision)
-        || (candidate.sourceRef.revision && candidate.sourceRef.revision !== recheckedSource.currentRevision)
-        || (candidate.targetRef.revision && candidate.targetRef.revision !== targetAccess.currentRevision)) continue;
+      return recheckedSource.allowed && targetAccess.allowed
+        && candidate.sourceRef.revision === recheckedSource.currentRevision
+        && candidate.targetRef.revision === targetAccess.currentRevision;
+    };
 
-      visible.push(structuredClone({
-        ...candidate,
-        status: 'unverified_candidate' as const,
-        sourceRef: recheckedSource.currentRevision ? { ...candidate.sourceRef, revision: recheckedSource.currentRevision } : candidate.sourceRef,
-        targetRef: targetAccess.currentRevision ? { ...candidate.targetRef, revision: targetAccess.currentRevision } : candidate.targetRef
-      }));
+    const selected: AiCandidateLinkDraft[] = [];
+    for (const candidate of candidates) {
+      // A live ACL decision cannot supply a missing historical version.
+      if (!validateAiCandidateLinkDraft(candidate) || candidate.tenantId !== actor.data.tenantId || candidate.taskId !== taskId
+        || candidate.definitionId !== definitionId || candidate.definitionVersion !== definitionVersion
+        || !candidate.sourceRef.revision || !candidate.targetRef.revision
+        || candidate.sourceRef.revision !== sourceAccess.currentRevision || !matchesVersion(parsedSource.data, candidate.sourceRef)) continue;
+      if (await stillVisible(candidate)) selected.push(candidate);
     }
 
-    const partial = rawPage.hasMore || rawPage.nextCursor !== null || rawPage.candidates.length !== visible.length;
+    // A later row may have waited on another Core while an earlier grant expired.
+    const visible: AiCandidateLinkDraft[] = [];
+    for (const candidate of selected) if (await stillVisible(candidate)) visible.push(candidate);
+    const partial = hasMore || nextCursor !== null || size !== visible.length;
     return {
       contractVersion: AI_CANDIDATE_LINK_VERSION,
       coverage: partial ? 'partial' : 'complete',
-      nextCursor: partial ? rawPage.nextCursor : null,
+      nextCursor,
       candidates: visible
     };
   }
@@ -252,12 +255,19 @@ export function createCrossCoreCandidateLinkCoordinator(ports: CrossCoreCandidat
   }): Promise<AiCandidateLinkConfirmationResultDraft> {
     const parsed = confirmationRequestSchema.safeParse(input.request);
     if (!parsed.success) {
-      const opId = typeof (input.request as { operationId?: unknown })?.operationId === 'string'
-        ? (input.request as { operationId: string }).operationId : 'invalid';
+      const opId = idSchema.safeParse((input.request as { operationId?: unknown })?.operationId).data ?? 'invalid';
       return { status: 'rejected', operationId: opId, reason: 'invalid_request' };
     }
-    const req: AiCandidateLinkConfirmationRequestDraft = parsed.data;
-    if (req.sourceRef.tenantId !== input.actor.tenantId || req.targetRef.tenantId !== input.actor.tenantId) {
+    const req = parsed.data;
+    const actor = actorSchema.safeParse(input.actor);
+    // The formal flow permits candidates only when creating a new mapping.
+    // An invalid update is a pre-write refusal, not a lost response.
+    const command = { candidateId: req.candidateId, operationId: req.operationId, id: req.existingMappingId,
+      expectedRevision: req.expectedRevision, definitionId: req.definitionId, definitionVersion: req.definitionVersion,
+      source: req.sourceRef, target: req.targetRef, active: true as const, reason: req.reason };
+    if (!actor.success || !SaveCollaborationMappingSchema.safeParse(command).success)
+      return { status: 'rejected', operationId: req.operationId, reason: 'invalid_request' };
+    if (req.sourceRef.tenantId !== actor.data.tenantId || req.targetRef.tenantId !== actor.data.tenantId) {
       return { status: 'rejected', operationId: req.operationId, reason: 'tenant_mismatch' };
     }
     if (req.sourceRef.coreId === req.targetRef.coreId) {
@@ -271,8 +281,8 @@ export function createCrossCoreCandidateLinkCoordinator(ports: CrossCoreCandidat
     }
 
     const [sourceAccess, targetAccess] = await Promise.all([
-      sourcePort.verifyObjectAccess({ actor: input.actor, reference: req.sourceRef, intent: 'link' }),
-      targetPort.verifyObjectAccess({ actor: input.actor, reference: req.targetRef, intent: 'link' })
+      checkAccess(sourcePort, { actor: actor.data, reference: req.sourceRef, intent: 'link' }),
+      checkAccess(targetPort, { actor: actor.data, reference: req.targetRef, intent: 'link' })
     ]);
     if (!sourceAccess.allowed) return { status: 'rejected', operationId: req.operationId, reason: 'source_access_denied' };
     if (!targetAccess.allowed) return { status: 'rejected', operationId: req.operationId, reason: 'target_access_denied' };
@@ -283,29 +293,18 @@ export function createCrossCoreCandidateLinkCoordinator(ports: CrossCoreCandidat
     const unknown = { status: 'unknown', operationId: req.operationId, retryable: false, nextAction: 'reconcile' } as const;
     let saved: Awaited<ReturnType<FormalCollaborationMappingPort['saveMapping']>>;
     try {
-      saved = await ports.mappings.saveMapping({
-        actor: input.actor,
-        candidateId: req.candidateId,
-        operationId: req.operationId,
-        id: req.existingMappingId,
-        expectedRevision: req.expectedRevision,
-        definitionId: req.definitionId,
-        definitionVersion: req.definitionVersion,
-        source: req.sourceRef,
-        target: req.targetRef,
-        active: true,
-        reason: req.reason
-      });
+      saved = await ports.mappings.saveMapping(structuredClone({ actor: actor.data, ...command }));
     } catch {
       // A failed response cannot distinguish a lost receipt from a rejected transaction.
       return unknown;
     }
     if (saved?.status === 'conflict') {
+      if (saved.kind !== 'revision_conflict' && saved.kind !== 'idempotency_conflict') return unknown;
       return { status: 'rejected', operationId: req.operationId, reason: saved.kind };
     }
     if (saved?.status !== 'saved' || typeof saved.replayed !== 'boolean') return unknown;
     const { mapping } = saved;
-    if (mapping?.active !== true || !idSchema.safeParse(mapping.id).success || mapping.tenantId !== input.actor.tenantId
+    if (mapping?.active !== true || !idSchema.safeParse(mapping.id).success || mapping.tenantId !== actor.data.tenantId
       || mapping.definitionId !== req.definitionId || mapping.definitionVersion !== req.definitionVersion
       || mapping.revision !== req.expectedRevision + 1 || (req.existingMappingId && req.existingMappingId !== mapping.id)
       || !isValidCrossCoreObjectRefDraft(mapping.source, true) || !isValidCrossCoreObjectRefDraft(mapping.target, true)
@@ -331,20 +330,26 @@ export function createCrossCoreCandidateLinkCoordinator(ports: CrossCoreCandidat
     sourceRef: Readonly<AiCrossCoreObjectRefDraft>;
     targetRef: Readonly<AiCrossCoreObjectRefDraft>;
     mappingId?: string;
+    /** When the original checkpoint selected a mapping, pin its revision too. */
+    mappingRevision?: number;
     /** Explicit guard against callers accidentally passing an exploratory candidate link. */
     candidateStatus?: 'unverified_candidate';
   }): Promise<AiCrossCoreCommitMappingGateDraft> {
     if (input.candidateStatus === 'unverified_candidate') {
       return { allowed: false, reason: 'unverified_candidate_only' };
     }
-    const parsedSource = objectRefSchema.safeParse(input.sourceRef);
-    const parsedTarget = objectRefSchema.safeParse(input.targetRef);
-    if (!parsedSource.success || !parsedTarget.success
+    const actor = actorSchema.safeParse(input.actor);
+    const parsedSource = objectRefWithRevisionSchema.safeParse(input.sourceRef);
+    const parsedTarget = objectRefWithRevisionSchema.safeParse(input.targetRef);
+    if (!actor.success || !parsedSource.success || !parsedTarget.success
+      || !idSchema.optional().safeParse(input.mappingId).success
+      || !positiveRevisionSchema.optional().safeParse(input.mappingRevision).success
+      || (input.mappingRevision !== undefined && !input.mappingId)
       || !definitionIdSchema.safeParse(input.definitionId).success
       || !positiveRevisionSchema.safeParse(input.definitionVersion).success) {
       return { allowed: false, reason: 'invalid_request' };
     }
-    if (parsedSource.data.tenantId !== input.actor.tenantId || parsedTarget.data.tenantId !== input.actor.tenantId) {
+    if (parsedSource.data.tenantId !== actor.data.tenantId || parsedTarget.data.tenantId !== actor.data.tenantId) {
       return { allowed: false, reason: 'tenant_mismatch' };
     }
     if (parsedSource.data.coreId === parsedTarget.data.coreId) {
@@ -357,24 +362,21 @@ export function createCrossCoreCandidateLinkCoordinator(ports: CrossCoreCandidat
       return { allowed: false, reason: 'authority_unavailable' };
     }
 
-    const mapping = await ports.mappings.findMapping({
-      tenantId: input.actor.tenantId,
-      definitionId: input.definitionId,
-      definitionVersion: input.definitionVersion,
-      sourceRef: parsedSource.data,
-      targetRef: parsedTarget.data,
-      mappingId: input.mappingId
-    });
+    const { definitionId, definitionVersion, mappingId, mappingRevision } = input;
+    const query = { tenantId: actor.data.tenantId, definitionId, definitionVersion, mappingId,
+      sourceRef: parsedSource.data, targetRef: parsedTarget.data };
+    const readMapping = async () => structuredClone(await ports.mappings.findMapping(structuredClone(query)));
+    const matches = (row: FormalCollaborationMappingRecord) => row.tenantId === query.tenantId
+      && row.definitionId === definitionId && row.definitionVersion === definitionVersion
+      && isValidCrossCoreObjectRefDraft(row.source, true) && isValidCrossCoreObjectRefDraft(row.target, true)
+      && matchesVersion(query.sourceRef, row.source) && matchesVersion(query.targetRef, row.target);
+    const mapping = await readMapping();
     if (!mapping) {
       return { allowed: false, reason: 'mapping_missing' };
     }
-    if (mapping.tenantId !== input.actor.tenantId
-      || !idSchema.safeParse(mapping.id).success || !positiveRevisionSchema.safeParse(mapping.revision).success
-      || (input.mappingId !== undefined && input.mappingId !== mapping.id)
-      || mapping.definitionId !== input.definitionId
-      || mapping.definitionVersion !== input.definitionVersion
-      || !isValidCrossCoreObjectRefDraft(mapping.source, true) || !isValidCrossCoreObjectRefDraft(mapping.target, true)
-      || !matchesVersion(parsedSource.data, mapping.source) || !matchesVersion(parsedTarget.data, mapping.target)) {
+    if (!matches(mapping) || !idSchema.safeParse(mapping.id).success || !positiveRevisionSchema.safeParse(mapping.revision).success
+      || (mappingId !== undefined && mappingId !== mapping.id)
+      || (mappingRevision !== undefined && mappingRevision !== mapping.revision)) {
       return { allowed: false, reason: 'mapping_reference_mismatch' };
     }
     if (mapping.active !== true) {
@@ -382,14 +384,22 @@ export function createCrossCoreCandidateLinkCoordinator(ports: CrossCoreCandidat
     }
 
     const [sourceAccess, targetAccess] = await Promise.all([
-      sourcePort.verifyObjectAccess({ actor: input.actor, reference: mapping.source, intent: 'execute' }),
-      targetPort.verifyObjectAccess({ actor: input.actor, reference: mapping.target, intent: 'execute' })
+      checkAccess(sourcePort, { actor: actor.data, reference: mapping.source, intent: 'execute' }),
+      checkAccess(targetPort, { actor: actor.data, reference: mapping.target, intent: 'execute' })
     ]);
     if (!sourceAccess.allowed) return { allowed: false, reason: 'source_access_denied' };
     if (!targetAccess.allowed) return { allowed: false, reason: 'target_access_denied' };
     if (sourceAccess.currentRevision !== mapping.source.revision || targetAccess.currentRevision !== mapping.target.revision) {
       return { allowed: false, reason: 'mapping_reference_mismatch' };
     }
+
+    // Resolve again under the host's original transaction after both Core
+    // callbacks. Another mapping for the same pair is not this checkpoint.
+    const current = await readMapping();
+    if (!current) return { allowed: false, reason: 'mapping_missing' };
+    if (!matches(current) || current.id !== mapping.id || current.revision !== mapping.revision)
+      return { allowed: false, reason: 'mapping_reference_mismatch' };
+    if (current.active !== true) return { allowed: false, reason: 'mapping_inactive' };
 
     return {
       allowed: true,
