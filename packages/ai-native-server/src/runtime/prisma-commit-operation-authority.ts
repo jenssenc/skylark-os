@@ -158,8 +158,7 @@ export function createPrismaOriginalCommitOperationSource<Output>(
       throw new CapabilityChannelError('AI_ACCESS_DENIED', '原操作核验已中止');
     }
     const context = structuredClone(await ports.resolveExecutionContext(reference.taskId, mode, tx));
-    const wall = now();
-    const access = aiTaskAccessFromContext(context, reference.taskId, wall);
+    const access = aiTaskAccessFromContext(context, reference.taskId, now());
     if (!access.scope.tenantId || access.scope.tenantId !== reference.tenantId) {
       throw new CapabilityChannelError('AI_ACCESS_DENIED', '原操作租户范围与当前执行主体不一致');
     }
@@ -177,7 +176,10 @@ export function createPrismaOriginalCommitOperationSource<Output>(
       await ports.assertPrincipalRelationship(structuredClone(context), structuredClone(principal), mode, tx, signal);
     }
     if (signal?.aborted) throw new CapabilityChannelError('AI_ACCESS_DENIED', '原操作核验已中止');
-    return { context, access, wall };
+    // The relationship lookup may outlive the original automation identity.
+    // Recheck that same server context with this authority's current clock.
+    const wall = now();
+    return { context, access: aiTaskAccessFromContext(context, reference.taskId, wall), wall };
   };
 
   const inspectSnapshot = async (
