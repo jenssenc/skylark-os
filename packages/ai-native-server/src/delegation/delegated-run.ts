@@ -10,9 +10,18 @@ import { isValidQuotaSliceDraft, validateAiWakeupTriggerEnvelopeDraft, type AiDe
   type AiDelegationQuotaSliceDraft as Quota, type AiWakeupTriggerEnvelopeDraft as Envelope } from '@rental-os/platform-contracts/ai-delegation-mandate';
 import type { AiGoalDelegationDraft } from '@rental-os/platform-contracts/ai-goal-plan';
 import { requestFingerprint as hash } from '@rental-os/platform-contracts/request-fingerprint';
+import { AiTaskRunnerError, createPersistentAiTaskRunner, withAiTaskHeldPreparationDefinition, type AiTaskRunnerPlan, type AiTaskRunnerLease,
+  type AiTaskPreparationDefinition, type AiTaskRunnerOutcome } from '@rental-os/platform-server/ai-runtime';
+import { aiTaskRunPlanSchema, type TaskRunPlanAuthority } from '../task-runner-resources';
+import { createPublicAiTaskMeasuredRunnerPorts } from '../task-measured-effects';
+import { createPublicAiTaskSteps, createPublicAiTaskRunnerStepPorts, type AiTaskRunnerRepositoryCommandFactory } from '../task-steps';
+import { createPublicAiTaskTransitions, createPublicAiTaskRunnerOutcomePort } from '../task-transitions';
+import { aiTaskAccessFromContext, type AiTaskRepositoryAuthority, type AiTaskRepositoryOperation } from '../runtime/task-persistence.repository';
+import { createPrismaGuiFenceStore } from '../runtime/gui-takeover-fence';
 import { isAiStepExecutionContext } from '../execution-context-validation';
 import { AiTaskRepositoryError } from '../task-errors';
-import { isStrictAiTaskTransactionBoundary, type AiTaskTransactionBoundary } from '../task-transactions';
+import { isStrictAiTaskTransactionBoundary, type AiTaskTransactionBoundary, type AiTaskTransactionAuthority,
+  type AiTaskTransactionReference } from '../task-transactions';
 import { aiTaskCreationEvidenceSelect, aiTaskOriginalCreationFingerprint, TaskCreationPersistenceRepository }
   from '../runtime/task-creation-persistence.repository';
 import { createAiEventWakeupBridge, matchesDispatch, type EventWakeupBridgeStore,
@@ -173,6 +182,298 @@ async function originalOn(tx: Tx, scene: DelegatedRunPorts['scene'], mandate: Ma
     || parsed.data.delegation.mandateId !== mandateId || parsed.data.delegation.mandateRevision !== task.policyRevision
     || parsed.data.delegation.wakeupId !== record.wakeupId || parsed.data.delegation.dispatchKey !== record.dispatchKey) throw denied();
   return { task, run, source: parsed.data };
+}
+
+type Measured = Parameters<typeof createPublicAiTaskMeasuredRunnerPorts>[0];
+type Key = Pick<Receipt, 'tenantId' | 'mandateId' | 'eventKey'>;
+type Bound = NonNullable<Awaited<ReturnType<typeof originalOn>>>;
+/** Only original references and ceilings. Not a principal or a dispatch grant. */
+export type DelegatedRunSource = Readonly<Bound['source'] & {
+  taskId: string; scopeId: string; runId: string; inputHash: string; tenantId: string;
+  workspaceId: string | null; mandate: Mandate;
+}>;
+type Evidence = NonNullable<Awaited<ReturnType<NonNullable<TaskRunPlanAuthority['authorizeGoalPlan']>>>>;
+export interface DelegatedWorkerPorts {
+  leaseMs: number;
+  /** Select the registered, bounded template. No model or tool execution. */
+  defineIn(tx: Tx, source: DelegatedRunSource): Promise<Omit<AiTaskRunnerPlan, 'taskRevision'>>;
+  /** Reopen the installed catalogue and check the original checkpoints. */
+  authorizePlanIn(tx: Tx, source: DelegatedRunSource, plan: Readonly<AiTaskPreparationDefinition>): Promise<Evidence>;
+  /** Registered server adapters only. Gateway registration and Core inputs
+   * must join the original Task transaction; never enqueue a second call. */
+  bind(source: DelegatedRunSource, authority: {
+    actions: AiTaskRepositoryAuthority; actionOn(tx: Tx, taskId: string, operation: AiTaskRepositoryOperation): Promise<Automation>;
+    planAuthority: Measured['planAuthority'];
+  }): Pick<Measured, 'tools' | 'invocations' | 'toolCatalog' | 'dispatchEvidence' | 'capabilities' | 'commits'> &
+    Pick<Parameters<typeof createPublicAiTaskSteps>[0], 'registration' | 'transition' | 'admitsTool'> & {
+      publishInputsIn(tx: Tx, plan: Readonly<AiTaskRunnerPlan>): Promise<void>;
+      commands: AiTaskRunnerRepositoryCommandFactory;
+    };
+}
+
+async function observeOn(ports: DelegatedRunPorts, tx: Tx, key: Key, expected?: Mandate) {
+  if (!tx || '$transaction' in tx) throw denied();
+  const { tenantId, mandateId, eventKey } = key;
+  const record = await ports.store.findWakeupByEventKeyIn(tx, tenantId, mandateId, eventKey);
+  if (!record || record.status !== 'dispatched' || !record.occurredAt || !matchesDispatch(record, tenantId, mandateId, eventKey)) throw denied();
+  if (!expected) {
+    const gate = await ports.mandates.authorizeMandateDispatchIn(tx, { tenantId, mandateId });
+    if (!gate.allowed) throw denied();
+    expected = gate.mandate;
+  }
+  const live = await liveOn(ports, tx, expected, record, record.occurredAt);
+  const bound = await originalOn(tx, ports.scene, expected, record);
+  if (!bound || !same(bound.source, originalInput(expected, record, live.envelope, live.sourceHash, bound.source.limit, bound.source.period))
+    || !same(bound.source.period, live.gate.budgetPeriod)
+    || await ports.store.verifyTriggerIn(tx, structuredClone(expected), structuredClone(live.envelope)) !== 'current') throw denied();
+  const { task, run } = bound;
+  const control = await createPrismaGuiFenceStore({ db: tx, clock: ports.clock }).get(tenantId, task.id);
+  const now = ports.clock();
+  const access = aiTaskAccessFromContext(live.context, task.id, now);
+  const until = Math.min(Date.parse(live.expiresAt), Date.parse(expected.expiresAt), Date.parse(bound.source.period.end));
+  if (control && (control.controlState !== 'active' || control.inFlightUnknownKeys.length > 0)
+    || !task.inputHash || task.cancelRequestedAt || !inside(now.getTime(), bound.source.period) || !(until > now.getTime())
+    || !same({ ...access.scope, id: task.scopeId }, task.scope)) throw denied();
+  const source: DelegatedRunSource = { ...bound.source, taskId: task.id, runId: run.id, scopeId: task.scopeId,
+    tenantId, inputHash: task.inputHash, workspaceId: task.scope.workspaceId, mandate: expected };
+  const binding = hash({ inputHash: source.inputHash, scopeId: source.scopeId, taskId: task.id, runId: run.id,
+    access: access.bindingKey, control: control?.fencingToken ?? 1 });
+  return { source, binding, until, context: live.context, access, task, run };
+}
+
+type Observation = Awaited<ReturnType<typeof observeOn>>;
+type Template = Omit<AiTaskRunnerPlan, 'taskRevision'>;
+function validateTemplate(plan: Template, source: DelegatedRunSource) {
+  const { taskId, runId, tenantId, workspaceId, mandate, delegation, inputHash, limit } = source;
+  const { goal, graph } = plan.goalPlan ?? {}, target = mandate.target!;
+  const levels = ['read', 'simulate', 'draft', 'commit'];
+  const allowed = (cap: { coreId: string; id: string; version: string }) => cap.coreId === target.coreId
+    && mandate.allowedCapabilities.some(c => c.id === cap.id && c.version === cap.version);
+  if (!goal || !graph || !plan.steps.length || plan.taskId !== taskId || plan.runId !== runId || graph.planRevision !== 1
+    || goal.criteriaState !== 'defined' || goal.assignment || !goal.deadline || !same(goal.delegation ?? null, delegation)
+    || Date.parse(goal.deadline) > Date.parse(mandate.expiresAt) || goal.budgetCeiling.resourceOriginRunId !== runId
+    || goal.source.inputRef !== delegation.wakeupId || goal.source.inputHash !== inputHash || goal.source.inputRevision !== mandate.revision
+    || goal.frozenScope.tenantId !== tenantId || goal.frozenScope.workspaceId !== workspaceId
+    || !same(goal.frozenScope.coreIds, [target.coreId]) || !same(goal.frozenScope.objects, [
+      { coreId: target.coreId, resourceType: target.objectType, resourceId: target.objectId }])
+    || levels.indexOf(goal.autonomyBoundary.automaticEffectCeiling) > levels.indexOf(mandate.autonomyBoundary)
+    || goal.completionCriteria.some(c => !allowed(c.capability)) || !goal.completionCriteria.length
+    || graph.nodes.some(node => !allowed(node.capability) || levels.indexOf(node.effectLevel) > levels.indexOf(mandate.autonomyBoundary)
+      || node.binding.registrationRef === sourceId(delegation.wakeupId))
+    || plan.limits.maxCalls > limit.maxCalls) throw denied();
+}
+
+async function selectOn(tx: Tx, worker: DelegatedWorkerPorts, start: Observation) {
+  const { task, run, source } = start, { scopeId, taskId, runId } = source;
+  if (!['QUEUED', 'RUNNING', 'WAITING_EXTERNAL'].includes(task.status) || !['QUEUED', 'RUNNING'].includes(run.status)
+    || await tx.aiRun.findFirst({ where: { scopeId, taskId, sequence: { gt: 1 } }, select: { id: true } })) throw denied();
+  const where = { scopeId, taskId, runId };
+  const saved = await tx.aiTaskRunPlan.findUnique({ where: { scopeId_taskId_runId: where } });
+  const restart = run.fencingToken.toFixed(0) !== '0';
+  if (saved && (!restart || saved.scopeId !== scopeId || saved.taskId !== taskId || saved.runId !== runId
+    || saved.planHash !== hash(saved.payload)) || !restart && task.status !== 'QUEUED') throw denied();
+  // No template re-selection after publication. A lost effect or charge is
+  // observation-only even after a lease expires; PENDING alone proves nothing.
+  const recovery = task.status === 'WAITING_EXTERNAL' || restart && Boolean(
+    await tx.aiStep.findFirst({ where: { ...where, OR: [{ status: { in: ['RUNNING', 'UNKNOWN'] } },
+      { effect: 'POSSIBLE' }] }, select: { id: true } })
+    || await tx.aiTaskExecutionCharge.findFirst({ where: { ...where, status: { in: ['RESERVED', 'UNKNOWN'] } }, select: { chargeId: true } })
+    || await tx.aiApprovalConsumption.findFirst({ where: { scopeId, taskId, status: { in: ['RESERVED', 'UNKNOWN'] } }, select: { actionId: true } }));
+  if (!saved && (recovery || await tx.aiStep.findFirst({ where: { scopeId, taskId }, select: { id: true } })))
+    throw new AiTaskRunnerError('AI_RESULT_UNKNOWN');
+  const selected = aiTaskRunPlanSchema.parse(saved ? saved.payload : {
+    ...structuredClone(await worker.defineIn(tx, structuredClone(source))), taskRevision: task.revision });
+  const { taskRevision: _, ...template } = selected;
+  validateTemplate(template, source);
+  const definition: AiTaskPreparationDefinition = { taskId, runId, steps: template.steps, limits: template.limits,
+    bindingHash: hash({ inputHash: source.inputHash, template }) };
+  if (restart && !saved) {
+    const prior = await tx.aiTaskRunPreparation.findFirst({ where, orderBy: { fencingToken: 'desc' } });
+    if (prior && (prior.definitionHash !== hash(definition) || !same(prior.definition, definition)
+      || !prior.completedAt || prior.prepared || prior.planHash)) throw new AiTaskRunnerError('AI_RESULT_UNKNOWN');
+  }
+  return { template, definition, recovery, published: !!saved };
+}
+
+type Selection = Awaited<ReturnType<typeof selectOn>>;
+const serial = { isolationLevel: 'Serializable', maxWait: 2500, timeout: 5000 } as const;
+
+/** Each invocation owns just the generation it is about to claim. A stale
+ * callback cannot borrow a successor's lease by resolving the Task again. */
+function jobAuthority(ports: DelegatedRunPorts, worker: DelegatedWorkerPorts, start: Observation, key: Key,
+  selected: Selection, holderId: string, signal?: AbortSignal) {
+  const { db, clock, transactions } = ports, { source } = start;
+  const { taskId, runId, scopeId, mandate } = source;
+  const { template, definition, recovery } = selected;
+  const prior = start.run.fencingToken.toFixed(0), generation = String(BigInt(prior) + 1n);
+  const deadline = Date.parse(template.goalPlan!.goal.deadline!);
+  const held = new WeakMap<Tx, Observation>();
+  let closed = false;
+  const check = (state: Observation) => {
+    const { run } = state, now = clock().getTime();
+    if (closed || state.binding !== start.binding || !(now < Math.min(state.until, start.until))
+      || !recovery && !(now < deadline)) throw denied();
+    const token = run.fencingToken.toFixed(0);
+    if (token === prior && run.revision === start.run.revision && state.task.revision === start.task.revision
+      && (!run.leaseOwnerId && !run.leaseExpiresAt || run.leaseOwnerId && run.leaseExpiresAt && run.leaseExpiresAt.getTime() <= now)) return 'prior';
+    if (token !== generation) throw denied();
+    if (!run.leaseOwnerId && !run.leaseExpiresAt) return 'released';
+    if (run.leaseOwnerId !== holderId || !run.leaseExpiresAt || !(run.leaseExpiresAt.getTime() > now)) throw denied();
+    return 'held';
+  };
+  const verify = async (tx: Tx, state: Observation, ref: AiTaskTransactionReference) => {
+    const phase = check(state);
+    if (ref.kind === 'task' || ref.kind === 'task_control') {
+      if (ref.taskId !== taskId || ref.kind === 'task' && (phase === 'released' || recovery || signal?.aborted)
+        || ref.kind === 'task_control' && ref.operation === 'claim_recovery_run' && (!recovery || phase !== 'prior')
+        || ref.kind === 'task_control' && ref.operation === 'release_run' && phase !== 'held') throw denied();
+      return;
+    }
+    if (phase !== 'held' || ref.kind === 'creation' || recovery || signal?.aborted) throw denied();
+    if (ref.kind === 'step') {
+      if (!await tx.aiStep.findFirst({ where: { id: ref.stepId, taskId, scopeId, runId }, select: { id: true } })) throw denied();
+    } else {
+      if (!ref.tenantSubject || ref.tenantSubject.tenantId !== source.tenantId || ref.tenantSubject.actorId !== mandate.principal.userId
+        || !await tx.aiGatewayInvocation.findFirst({ where: { taskId, scopeId, runId, callId: ref.callId,
+          actorId: mandate.principal.userId, leaseOwnerId: holderId, fencingToken: generation }, select: { id: true } })) throw denied();
+    }
+  };
+  const transaction: AiTaskTransactionAuthority<Tx> = {
+    binding: hash({ binding: start.binding, holderId, generation }),
+    async begin(tx, ref) {
+      if (closed) throw denied();
+      const state = await observeOn(ports, tx, key, mandate);
+      await verify(tx, state, ref);
+      held.set(tx, state);
+      return { verifyReference: next => verify(tx, state, next),
+        async revalidate() { check(await observeOn(ports, tx, key, mandate)); }, close() { held.delete(tx); } };
+    }
+  };
+  const observe = async <T>(tx: Tx | undefined, work: (native: Tx, state: Observation) => Promise<T>) => {
+    if (closed) throw denied();
+    const on = (native: Tx) => transactions.withAiTaskTransaction(native, { kind: 'task_control', taskId }, async () => {
+      const state = held.get(native);
+      if (!state) throw denied();
+      check(state);
+      return work(native, state);
+    });
+    return tx ? on(tx) : db.$transaction(on, serial);
+  };
+  const action = (id: string, operation: AiTaskRepositoryOperation, tx?: Tx) => observe(tx, async (_, state) => {
+    const phase = check(state);
+    if (id !== taskId || !['read_metadata', 'claim_run', 'claim_recovery_run', 'release_run', 'read_step_terminal', 'transition_task'].includes(operation)
+      || operation === 'claim_run' && (recovery || phase === 'released' || signal?.aborted)
+      || operation === 'claim_recovery_run' && (!recovery || phase === 'released')
+      || operation === 'release_run' && phase === 'prior'
+      || operation === 'transition_task' && (phase !== 'held' || recovery || signal?.aborted)) throw denied();
+    return structuredClone(state.context);
+  });
+  const actionOn = (tx: Tx, id: string, op: AiTaskRepositoryOperation) => action(id, op, tx);
+  const actions = { resolve: (id: string, op: AiTaskRepositoryOperation) => action(id, op),
+    readMetadataInTransaction: (id: string, tx: Tx) => action(id, 'read_metadata', tx) };
+  const requireLease = (lease: Pick<AiTaskRunnerLease, 'taskId' | 'runId' | 'holderId' | 'fencingToken'>) => {
+    if (!lease || lease.taskId !== taskId || lease.runId !== runId || lease.holderId !== holderId
+      || lease.fencingToken !== generation) throw denied();
+  };
+  const scopes: Measured['scopes'] = {
+    resolve(id, lease, operation, tx) {
+      requireLease(lease);
+      return observe(tx, async (_, state) => {
+        const phase = check(state);
+        if (id !== taskId || phase === 'prior' || phase === 'released' && operation !== 'settle_released_run'
+          || operation === 'write' && (recovery || signal?.aborted) || operation === 'recovery_time' && !recovery) throw denied();
+        return { taskWhere: structuredClone(state.access.where), scopeId, bindingKey: start.binding };
+      });
+    }
+  };
+  const evidence = (lease: AiTaskRunnerLease, tx?: Tx) => observe(tx, async (native, state) => {
+    requireLease(lease);
+    if (recovery || signal?.aborted || check(state) !== 'held') throw denied();
+    const facts = structuredClone(await worker.authorizePlanIn(native, structuredClone(source),
+      structuredClone({ ...definition, goalPlan: template.goalPlan })));
+    if (!facts?.catalogue || signal?.aborted || check(state) !== 'held') throw denied();
+    return { facts, proof: { authorityHash: hash({ binding: start.binding, definition }), policyVersion: 'delegated-run-1',
+      expiresAt: new Date(Math.min(deadline, state.until, start.until)).toISOString() } };
+  });
+  const match = ({ taskRevision: _, ...plan }: Readonly<AiTaskRunnerPlan>) => {
+    if (!same(plan, template)) throw denied();
+  };
+  const planAuthority: Measured['planAuthority'] = {
+    async authorizePreparation(plan, lease, tx) {
+      if (!same(plan, definition)) throw denied();
+      return (await evidence(lease, tx)).proof;
+    },
+    async authorizeGoalPlan(plan, lease, tx) { match(plan); return (await evidence(lease, tx)).facts; },
+    async authorize(plan, lease, tx) { match(plan); return (await evidence(lease, tx)).proof; }
+  };
+  const execution: Measured['execution'] = { authorize: (id, tx) => action(id, 'transition_task', tx) };
+  return { transaction, actions, actionOn, execution, scopes, planAuthority, close() { closed = true; } };
+}
+
+/** Consume one reliable event key. The host supplies neither a lease nor an
+ * execution decision. No timer, private queue or in-process retry is installed. */
+export function createDelegatedRunWorker(input: DelegatedRunPorts, worker: DelegatedWorkerPorts) {
+  const { db, transactions } = input;
+  const leaseMs = worker.leaseMs;
+  if (!Number.isSafeInteger(leaseMs) || leaseMs < 1 || leaseMs > 120000 || !isStrictAiTaskTransactionBoundary(transactions)
+    || typeof worker.authorizePlanIn !== 'function' || typeof worker.bind !== 'function' || typeof worker.defineIn !== 'function') throw denied();
+  const ports = { ...input, scene: structuredClone(input.scene), clock: input.clock.bind(input),
+    authorizeIn: input.authorizeIn.bind(input), canReadRunIn: input.canReadRunIn.bind(input) };
+  const id = z.string().min(1).max(191).regex(/^[A-Za-z0-9][A-Za-z0-9._:-]*$/u);
+  const coordinate = z.object({ tenantId: id, mandateId: id, eventKey: id }).strict();
+  return async function runOriginal(value: Readonly<Key>, signal?: AbortSignal): Promise<AiTaskRunnerOutcome> {
+    const key = coordinate.parse(value);
+    if (signal?.aborted) throw denied();
+    const { start, selected } = await db.$transaction(async tx => {
+      const start = await observeOn(ports, tx, key);
+      if (start.run.leaseExpiresAt && start.run.leaseExpiresAt > ports.clock()) throw new AiTaskRepositoryError('AI_REVISION_CONFLICT');
+      if (['WAITING_INPUT', 'WAITING_CONFIRMATION'].includes(start.task.status)) return { start, selected: null };
+      return { start, selected: await selectOn(tx, worker, start) };
+    }, serial);
+    if (!selected) return { status: 'paused', completedSteps: 0, cleanupFailed: 0 };
+    const { taskId, runId, scopeId } = start.source;
+    const command = { taskId, runId, holderId: randomUUID(), expectedTaskRevision: start.task.revision,
+      expectedRunRevision: start.run.revision, expectedFencingToken: start.run.fencingToken.toFixed(0),
+      leaseMs: Math.min(leaseMs, start.until - ports.clock().getTime()) };
+    if (signal?.aborted || command.leaseMs < 1) throw denied();
+    const auth = jobAuthority(ports, worker, start, key, selected, command.holderId, signal);
+    const { actions, actionOn, scopes, execution, transaction, planAuthority } = auth;
+    try {
+      return await transactions.withAiTaskTransactionAuthority(transaction, async () => {
+        const adapters = worker.bind(structuredClone(start.source), { actions, actionOn, planAuthority });
+        const { tools, invocations, toolCatalog, dispatchEvidence, capabilities, commits } = adapters;
+        const nodes = selected.template.goalPlan!.graph.nodes;
+        if (nodes.some(node => node.approval === 'original_proposal_required' || node.kind === 'approval_gate'))
+          throw new AiTaskRepositoryError('AI_RESOURCE_UNAVAILABLE');
+        if (nodes.some(node => node.effectLevel === 'commit') && (!capabilities?.delegation || !commits?.delegatedReceipts)
+          || nodes.some(node => node.effectLevel === 'draft') && !capabilities?.drafts?.length
+          || capabilities?.delegation && capabilities.delegation.mandates !== ports.mandates
+          || commits?.delegatedReceipts && commits.delegatedReceipts.mandates !== ports.mandates) throw denied();
+        const measured = createPublicAiTaskMeasuredRunnerPorts({ db, scopes, transactions, actions, execution, planAuthority,
+          tools, invocations, toolCatalog, dispatchEvidence, capabilities, commits, wall: ports.clock });
+        const steps = createPublicAiTaskSteps({ db, transactions, registration: adapters.registration,
+          replay: { resolve: (ref, tx) => tx ? actionOn(tx, ref.taskId, 'read_step_terminal')
+            : actions.resolve(ref.taskId, 'read_step_terminal') }, delivery: actions,
+          transition: adapters.transition, admitsTool: adapters.admitsTool.bind(adapters), clock: ports.clock });
+        const transitions = createPublicAiTaskTransitions({ db, transactions, authority: { actions, actionOn, transaction }, clock: ports.clock });
+        const runner = createPersistentAiTaskRunner({
+          ...createPublicAiTaskRunnerStepPorts(steps, { tasks: measured.tasks, commands: adapters.commands }),
+          plan: measured.plans, effects: measured.effects, resources: measured.resources,
+          taskOutcome: createPublicAiTaskRunnerOutcomePort(transitions, measured.tasks, { observeMetadata: true })
+        });
+        if (selected.published) return runner.run({ ...command, recovery: selected.recovery }, signal);
+        const prepare = withAiTaskHeldPreparationDefinition(async held => {
+          const plan = { ...selected.template, taskRevision: held.taskRevision };
+          await measured.plans.savePlan(plan, held.lease, async (tx, scope) => {
+            if (scope !== scopeId || held.signal?.aborted || signal?.aborted) throw denied();
+            await adapters.publishInputsIn(tx, structuredClone(plan));
+            if (held.signal?.aborted || signal?.aborted) throw denied();
+          });
+        }, selected.definition);
+        return runner.runPrepared(command, prepare, signal);
+      });
+    } finally { auth.close(); }
+  };
 }
 
 /** Enqueue through the original bridge. The dispatcher itself is private: a
