@@ -100,8 +100,21 @@ export type GuiEvidenceFreshnessDecision =
       readonly detail: string;
     };
 
-function businessObjectKey(coreId: string, resourceType: string, resourceId: string): string {
-  return `${coreId}:${resourceType}:${resourceId}`;
+type GuiObjectIdentity = Pick<GuiBusinessObjectFingerprint, 'coreId' | 'resourceType' | 'resourceId'>;
+
+function businessObjectKey({ coreId, resourceType, resourceId }: GuiObjectIdentity): string {
+  const parts = [coreId, resourceType, resourceId];
+  return parts.some(part => part.includes(':')) ? JSON.stringify(parts) : parts.join(':');
+}
+
+// Older records joined even colon-bearing IDs with ':'. Match their stored
+// fields, not that ambiguous index, and keep the original slot on update.
+function observationKey(record: GuiTaskFenceRecord, object: GuiObjectIdentity): string {
+  const { coreId, resourceType, resourceId } = object;
+  const legacy = [coreId, resourceType, resourceId].join(':');
+  const prior = record.observedBusinessObjects[legacy];
+  return prior && prior.coreId === coreId && prior.resourceType === resourceType && prior.resourceId === resourceId
+    ? legacy : businessObjectKey(object);
 }
 
 export interface GuiTakeoverFenceCoordinator {
@@ -336,7 +349,7 @@ export function createGuiTakeoverFenceCoordinator(deps: {
       const current = await deps.store.get(identity.tenantId, taskId);
       if (!await deps.authority.authorizeTaskControl(identity, taskId, 'control')) return denied();
       const base = current ?? defaultRecord(identity, taskId);
-      const key = businessObjectKey(object.coreId, object.resourceType, object.resourceId);
+      const key = observationKey(base, object);
       const observed = base.observedBusinessObjects[key];
       // A delayed GUI response cannot roll the freshness fence backwards or
       // replace the content of an already observed business revision. Exact
@@ -412,15 +425,16 @@ export function createGuiTakeoverFenceCoordinator(deps: {
 
       // Every GUI-mutated business object must be re-acknowledged at its latest revision & stateHash
       const ackMap = new Map(
-        acknowledgedBusinessObjects.map(obj => [businessObjectKey(obj.coreId, obj.resourceType, obj.resourceId), obj]),
+        acknowledgedBusinessObjects.map(obj => [businessObjectKey(obj), obj]),
       );
-      for (const [key, latest] of Object.entries(current.observedBusinessObjects)) {
+      for (const latest of Object.values(current.observedBusinessObjects)) {
+        const key = businessObjectKey(latest);
         const ack = ackMap.get(key);
         if (!ack || ack.revision !== latest.revision || ack.stateHash !== latest.stateHash) {
           return rejectAndPersist(identity, taskId, 'resume', operationId, current, {
             ok: false,
             code: 'AI_BUSINESS_OBJECT_STALE_ON_RESUME',
-            detail: `业务对象 ${key} 已被人工修改至修订 ${latest.revision}，须重读并重新确认依据后方可续接`,
+            detail: '业务对象已被人工修改，须重读最新修订并重新确认依据后方可续接',
           });
         }
       }
@@ -523,7 +537,7 @@ export function createGuiTakeoverFenceCoordinator(deps: {
       if (!current) return { fresh: true };
       const mutatedKeys: string[] = [];
       for (const snap of evidenceSnapshots) {
-        const key = businessObjectKey(snap.coreId, snap.resourceType, snap.resourceId);
+        const key = observationKey(current, snap);
         const latest = current.observedBusinessObjects[key];
         if (latest && (latest.revision !== snap.revision || latest.stateHash !== snap.stateHash)) {
           mutatedKeys.push(key);

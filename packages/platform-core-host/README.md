@@ -58,6 +58,8 @@
 
 人工接管、暂停、取消与续接复用[原 GUI 围栏](../ai-native-server/src/runtime/gui-takeover-fence.ts)。宿主的 `authorizeTaskControl` 必须在原 Task 事务中逐次核当前权威；协调器在原收据、在途键和续接依据的等待之后、保存控制状态或拒绝回执之前，以及交付正文之前复核原用途。`inspect`、`control`、`resume`、`reconcile` 各沿原权限，不以接管权代替原结果读权。若原状态和操作收据已提交，后续撤权不证明已回滚；当前失权时拒绝交付正文，重获相应用途的授权后只读原回执，不再次推进围栏或重做业务。
 
+人工保存后，宿主须在原事务登记业务对象的 `coreId`、`resourceType`、`resourceId`、修订与摘要。续接须逐笔重读并确认；另一对象即便修订和摘要相同也不能代替。按记录里的三个定位字段匹配，勿拆分或拼接围栏存储键，标识本身可以含冒号。历史记录按原字段继续核对。
+
 核对交付时，从 [任务观察出口](../ai-native-server/src/task-observation.ts) 选装 [原账来源](../ai-native-server/src/task-delivery-evidence.ts)。将 `createPublicTaskDeliveryEvidenceSource({ readAuthorityOn: bound.readActionOn, clock })` 传入 `verification.delivery` 的前提，是原策略已允许通过 `read_step_terminal` 核本人的任务和用量。若账务另有授权，须在同一回调中一并核准，不能借任务读取或执行资格查看原账。
 
 `db`、`planDb` 和 `verification.db` 指向同一原库视图。启用正文保护时三处传同一份 `bodyDatabase`，回调直接使用传入的包装事务。每次核账均按本次名单逐项复权，原业务依据回读后再核一遍。单人协作仍核协作版本；缺范围、少成员、缺原账、仍在途或工作空间未装配相应来源时不显示全清，撤权或改版须撤回旧结论。已释放是已核实的原尝试；只有完整核过调用登记与预占关联才可报告零调用。
