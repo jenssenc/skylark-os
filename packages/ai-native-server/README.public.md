@@ -2,6 +2,8 @@
 
 通用编排、审批、预算与原结果读取沿公共 AI Native 接口演进。Rental 的现有请求工厂保留兼容和缺陷修复。已提交或结果未知的操作仅按原业务键核对，禁止由另一运行时接手重发。
 
+[knowledge-persistence](src/knowledge-persistence.ts) 的 `knowledgePersistenceValidation` 复用原 C06 schema、持久化证据和授权响应校验，`throwKnowledgeUnavailable`、`assertKnowledgePort` 沿用原错误类。公共事实类型保留原六类及 `AI_CORE_FACT_RESOURCE_TYPE_PATTERN`；兼容宿主仍须收窄自己的事实边界，并配套制备公共包与宿主。schema 和指纹不授予来源或正文访问权，指纹保持原 JSON 属性顺序。
+
 `model-configuration` 提供配置校验、原连接、Profile 仓储与原操作收据。宿主须核实当前权限，在原事务内提交，按原主体和工作空间核对保存结果。`model-adapters` 提供 Responses 和 Messages 编解码、流式解析、用量校验与计数材料生成。宿主提供已授权工具、选择计数范围并控制实际调用，材料摘要不能替代用量收据。`task-transitions` 和 `task-steps` 校验转换条件及检查点，提交仍须原租约、修订和授权。`request-binding` 的 `withRequestAbort` 只停止等待。断线后须按原操作核对执行结果。
 
 委托管理、原控制回执与事件唤醒沿用原有公共出口。宿主须自行装配可信事件源、当前授权、预算和原派发收据，安装本包不会自动启动巡检。CRM 通过 `runtime/plan-graph-replan` 的 `validatePlanGraphGuardrails` 核对续租计划，Rental 通过 `preparePartialReplan` 校验局部重规划。两者均须配套构建，校验本身不触发执行。跨 Core 候选和批次交付核验仍保留在源码内。依赖早期开发版这些入口的接入方须保持原版配对。

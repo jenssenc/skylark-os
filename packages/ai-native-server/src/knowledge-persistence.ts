@@ -4,6 +4,8 @@ export { KnowledgeModule, composeKnowledgeServices, type KnowledgeModulePorts } 
 export { createPersistedKnowledgePorts, composePersistedKnowledge, type PersistentKnowledgeDependencies } from './runtime/knowledge/persisted-knowledge';
 export { bindPrismaKnowledgeRetention, type KnowledgeSourceRetention } from './runtime/knowledge/knowledge-retention-participant';
 export { KnowledgeError, KnowledgeCommitUnknownError } from './runtime/knowledge/knowledge-errors';
+export { unavailable as throwKnowledgeUnavailable, requiredPort as assertKnowledgePort } from './runtime/knowledge/knowledge-errors';
+export { knowledgePersistenceValidation } from './runtime/knowledge/knowledge-validation';
 /** Host adapters use the same repository transactions and ACL checks as the composed services. */
 export { PrismaKnowledgeRepository, type KnowledgePrismaClient } from './runtime/knowledge/prisma-knowledge.repository';
 export { PrismaStructuredMemoryRepository, type MemoryPrismaClient } from './runtime/knowledge/prisma-memory.repository';

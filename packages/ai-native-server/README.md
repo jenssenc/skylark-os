@@ -12,6 +12,8 @@
 
 [知识服务](src/knowledge-persistence.ts)共用文档检索、来源重读和模型上下文构造。宿主可在来源解析和检索前分别限制业务事实类型。来源授权、正文读取与调用前复核仍使用本次请求的端口。
 
+同一出口的 `knowledgePersistenceValidation` 复用原 C06 schema、持久化证据和授权响应校验，`throwKnowledgeUnavailable`、`assertKnowledgePort` 沿用原错误类。公共事实校验支持原六类及 `AI_CORE_FACT_RESOURCE_TYPE_PATTERN`；Rental 从同一 schema 收窄为封闭六类，嵌套引用继续使用本宿主边界。指纹保留原 JSON 属性顺序，旧删除收据的轻量指纹依赖独立保留。这些接点不授予事实或正文读取权，升级须配套制备公共包、兼容包与所选宿主。
+
 委托管理、原控制回执与事件唤醒沿用原有公共出口。宿主须自行装配可信事件源、当前授权、预算和原派发收据，安装本包不会自动启动巡检。CRM 通过 `runtime/plan-graph-replan` 的 `validatePlanGraphGuardrails` 核对续租计划，Rental 通过 `preparePartialReplan` 校验局部重规划。两者均须配套构建，校验本身不触发执行。跨 Core 候选和批次交付核验仍保留在源码内。依赖早期开发版这些入口的接入方须保持原版配对。
 
 `@rental-os/ai-native-server/collaboration-plan` 按固定续租模板核对提案、依赖和原派发记录，生成受限的计划修订及原客户待办意图标识。默认单人协调，多角色模式只支持客户、租赁、政策知识三项分析。已派发或结果未明的节点保留原绑定。宿主必须核验当前权限、计划修订、原批准与业务收据，本模块不启动任务或创建待办。
