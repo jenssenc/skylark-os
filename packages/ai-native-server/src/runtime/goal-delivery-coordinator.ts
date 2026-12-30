@@ -10,6 +10,8 @@ import {
   type CapabilityCheckpointEvidence,
   type CommitPathExecutionRequest,
   type CommitPathExecutionResult,
+  type ReconcileReadRequest,
+  type ReconcileReadResult,
   type RuntimeCapabilityRef,
 } from './capability-execution-channel';
 import { requestFingerprint } from '@rental-os/platform-contracts/request-fingerprint';
@@ -192,6 +194,9 @@ export type BatchCommitDispatchReport<Output> = Readonly<{
 }>;
 
 export interface CommitChannelAdapter {
+  executeReconcileRead<Output>(request: ReconcileReadRequest,
+    reader: (args: Readonly<{ idempotencyKey: string; reconcileRead: RuntimeCapabilityRef; projectionPolicy: string;
+      signal?: AbortSignal }>) => Promise<Output>, transaction?: object): Promise<ReconcileReadResult<Output>>;
   executeCommitIn?<Input, Output>(tx: object, request: CommitPathExecutionRequest<Input>,
     executor: (tx: object, args: Readonly<{ input: Input; idempotencyKey: string; expectedRevision: string;
       projectionPolicy: string; signal?: AbortSignal }>) => Promise<Output>): Promise<CommitPathExecutionResult<Output>>;
@@ -242,7 +247,10 @@ export type OriginalCommitOperationObservation<Output> = Readonly<{
  * dispatchable. The original Core still commits its idempotent operation and
  * receipt atomically; assertDispatchableIn must use that same transaction. */
 export interface OriginalCommitOperationSource<Output> {
-  read(reference: OriginalCommitOperationReference, signal?: AbortSignal, transaction?: object): Promise<OriginalCommitOperationObservation<Output>>;
+  /** Pure comparison with the Core's current resolver; never an execution grant. */
+  assertReconcileRead(capability: RuntimeCapabilityRef, expected: RuntimeCapabilityRef): void;
+  read(reference: OriginalCommitOperationReference, signal?: AbortSignal, transaction?: object,
+    expectedReconcileRead?: RuntimeCapabilityRef): Promise<OriginalCommitOperationObservation<Output>>;
   assertCurrent(reference: OriginalCommitOperationReference, observation: OriginalCommitOperationObservation<Output>, signal?: AbortSignal,
     transaction?: object): Promise<void>;
   assertDispatchableIn(tx: object, reference: OriginalCommitOperationReference,
@@ -263,7 +271,9 @@ export function createApprovedCommitDispatcher<Output = unknown>(ports: {
   fenceInTransaction?: (tx: object) => Pick<GuiTakeoverFenceCoordinator, 'assertDispatchAllowed' | 'assertEvidenceFreshForCommit'>;
   originalOperations: OriginalCommitOperationSource<Output>;
 }) {
-  if (typeof ports.originalOperations?.read !== 'function'
+  if (typeof ports.channel?.executeReconcileRead !== 'function'
+    || typeof ports.originalOperations?.assertReconcileRead !== 'function'
+    || typeof ports.originalOperations?.read !== 'function'
     || typeof ports.originalOperations.assertCurrent !== 'function'
     || typeof ports.originalOperations.assertDispatchableIn !== 'function')
     throw new CapabilityChannelError('AI_RECONCILE_UNAVAILABLE', '原操作及收据权威未接入，不能派发或以内存状态恢复');
@@ -275,16 +285,28 @@ export function createApprovedCommitDispatcher<Output = unknown>(ports: {
       .some(value => typeof value !== 'string' || !value.trim() || value.length > 191)
       || !/^[a-f0-9]{64}$/u.test(reference.payloadHash))
       throw new CapabilityChannelError('AI_RECONCILE_UNAVAILABLE', '原操作定位不完整');
-    const observation = structuredClone(await ports.originalOperations.read(structuredClone(reference), signal, transaction));
-    if (!observation || requestFingerprint(observation.reference) !== requestFingerprint(reference)
-      || !['dispatchable', 'committed', 'AI_RESULT_UNKNOWN'].includes(observation.status)
-      || [observation.reconcileRead?.id, observation.reconcileRead?.version]
-        .some(value => typeof value !== 'string' || !value.trim() || value.length > 191)
-      || observation.originalBindingHash !== undefined && !/^[a-f0-9]{64}$/u.test(observation.originalBindingHash))
-      throw new CapabilityChannelError('AI_RECONCILE_UNAVAILABLE', '原操作定位或收据不匹配');
-    await ports.originalOperations.assertCurrent(structuredClone(reference), structuredClone(observation), signal, transaction);
-    if (signal?.aborted) throw new CapabilityChannelError('AI_ACCESS_DENIED', '读取原操作已中止');
-    return observation;
+    const result = await ports.channel.executeReconcileRead({ commitCapability: reference.capability,
+      idempotencyKey: reference.idempotencyKey, signal }, async ({ reconcileRead }) => {
+      const observation = structuredClone(await ports.originalOperations.read(structuredClone(reference), signal, transaction,
+        structuredClone(reconcileRead)));
+      if (!observation || requestFingerprint(observation.reference) !== requestFingerprint(reference)
+        || !['dispatchable', 'committed', 'AI_RESULT_UNKNOWN'].includes(observation.status)
+        || [observation.reconcileRead?.id, observation.reconcileRead?.version]
+          .some(value => typeof value !== 'string' || !value.trim() || value.length > 191)
+        || observation.originalBindingHash !== undefined && !/^[a-f0-9]{64}$/u.test(observation.originalBindingHash))
+        throw new CapabilityChannelError('AI_RECONCILE_UNAVAILABLE', '原操作定位或收据不匹配');
+      if (requestFingerprint(observation.reconcileRead) !== requestFingerprint(reconcileRead))
+        throw new CapabilityChannelError('AI_RECONCILE_UNAVAILABLE', '原操作读口与登记能力不一致');
+      await ports.originalOperations.assertCurrent(structuredClone(reference), structuredClone(observation), signal, transaction);
+      if (signal?.aborted) throw new CapabilityChannelError('AI_ACCESS_DENIED', '读取原操作已中止');
+      return observation;
+    }, transaction);
+    if (result.status !== 'reconciled' || result.idempotencyKey !== reference.idempotencyKey
+      || requestFingerprint(result.commitCapability) !== requestFingerprint(reference.capability)
+      || requestFingerprint(result.reconcileRead) !== requestFingerprint(result.output.reconcileRead))
+      throw new CapabilityChannelError('AI_RECONCILE_UNAVAILABLE', '通道核回的原收据读口不一致');
+    ports.originalOperations.assertReconcileRead(reference.capability, result.reconcileRead);
+    return result.output;
   };
 
   return Object.freeze({
@@ -474,6 +496,7 @@ export function createApprovedCommitDispatcher<Output = unknown>(ports: {
               }
               if (executionEntered || params.signal?.aborted)
                 throw new CapabilityChannelError('AI_ACCESS_DENIED', '操作已派发或调用已中止，请核对原收据');
+              ports.originalOperations.assertReconcileRead(reference.capability, existing.reconcileRead);
               executionEntered = true;
               return params.executor(tx, structuredClone(step), args);
             },

@@ -128,7 +128,7 @@ export function createPrismaOriginalCommitOperationSource<Output>(
     lease: structuredClone(ports.currentRun.lease), plans: ports.currentRun.plans, transactions: ports.currentRun.transactions,
   };
 
-  const requireReconcileCapability = (capability: RuntimeCapabilityRef): RuntimeCapabilityRef => {
+  const requireReconcileCapability = (capability: RuntimeCapabilityRef, expected?: RuntimeCapabilityRef): RuntimeCapabilityRef => {
     const reconcile = ports.coreReceipts.resolveReconcileRead(capability);
     if (!reconcile || !reconcile.id?.trim() || !reconcile.version?.trim()) {
       throw new CapabilityChannelError(
@@ -136,7 +136,13 @@ export function createPrismaOriginalCommitOperationSource<Output>(
         `写能力 ${capability.id}@${capability.version} 未登记原收据回查能力`,
       );
     }
-    return Object.freeze({ id: reconcile.id, version: reconcile.version });
+    const current = Object.freeze({ id: reconcile.id, version: reconcile.version });
+    if (expected !== undefined && requestFingerprint(current) !== requestFingerprint(expected))
+      throw new CapabilityChannelError('AI_RECONCILE_UNAVAILABLE', 'Core 原收据读口与登记版本不一致');
+    return current;
+  };
+  const assertReconcileRead = (capability: RuntimeCapabilityRef, expected: RuntimeCapabilityRef) => {
+    requireReconcileCapability(capability, expected);
   };
 
   const inspectSnapshot = async (
@@ -313,9 +319,9 @@ export function createPrismaOriginalCommitOperationSource<Output>(
   };
 
   async function readSnapshot(reference: OriginalCommitOperationReference, signal?: AbortSignal,
-    native?: Prisma.TransactionClient): Promise<OriginalCommitOperationObservation<Output>> {
+    native?: Prisma.TransactionClient, expectedReconcileRead?: RuntimeCapabilityRef): Promise<OriginalCommitOperationObservation<Output>> {
     reference = structuredClone(reference);
-    const reconcileRead = requireReconcileCapability(reference.capability);
+    const reconcileRead = requireReconcileCapability(reference.capability, structuredClone(expectedReconcileRead));
     const before = await inspectSnapshot(native ?? ports.db, reference, 'read_step_terminal', native, signal);
     const coreObservation = structuredClone(
       native ? await ports.coreReceipts.readOriginalReceiptIn!(native, structuredClone(reference), signal)
@@ -404,21 +410,22 @@ export function createPrismaOriginalCommitOperationSource<Output>(
   }
 
   const source: OriginalCommitOperationSource<Output> = {
-    async read(reference, signal, transaction) {
-      if (!transaction) return readSnapshot(reference, signal);
+    assertReconcileRead,
+    async read(reference, signal, transaction, expectedReconcileRead) {
+      if (!transaction) return readSnapshot(reference, signal, undefined, expectedReconcileRead);
       const readTransactions = ports.readTransactions ?? currentRun?.transactions;
       if (!isTransactionClient(transaction) || !readTransactions || !isStrictAiTaskTransactionBoundary(readTransactions)
         || typeof ports.coreReceipts.readOriginalReceiptIn !== 'function')
         throw new CapabilityChannelError('AI_ACCESS_DENIED', '缺少同一原 Native 的收据读口或任务参加者');
       return withRequiredHeldAiTaskTransaction(readTransactions, transaction, { kind: 'task_control', taskId: reference.taskId },
-        () => readSnapshot(reference, signal, transaction));
+        () => readSnapshot(reference, signal, transaction, expectedReconcileRead));
     },
 
     async assertCurrent(reference, observation, signal, transaction) {
       reference = structuredClone(reference); observation = structuredClone(observation);
       if (requestFingerprint(reference) !== requestFingerprint(observation.reference))
         throw new CapabilityChannelError('AI_RECONCILE_UNAVAILABLE', '原操作观察定位已变化');
-      const current = await source.read(reference, signal, transaction);
+      const current = await source.read(reference, signal, transaction, observation.reconcileRead);
       if (current.originalBindingHash !== observation.originalBindingHash
         || requestFingerprint(current.reconcileRead) !== requestFingerprint(observation.reconcileRead)
         || observation.status === 'dispatchable' && current.status !== 'dispatchable'
@@ -442,6 +449,7 @@ export function createPrismaOriginalCommitOperationSource<Output>(
       }
       const originalApproval = requireOriginalCommitApprovalBinding(approvalProof, { actionId: reference.actionId,
         payloadHash: reference.payloadHash, targetVersion: reference.expectedRevision });
+      assertReconcileRead(reference.capability, observation.reconcileRead);
       return withRequiredHeldAiTaskTransaction(currentRun.transactions, tx, { kind: 'task', taskId: reference.taskId }, async () => {
         const { task, run, step, consumption, wall, access, context } = await inspectSnapshot(
           tx,
@@ -531,6 +539,7 @@ export function createPrismaOriginalCommitOperationSource<Output>(
         if (contextIdentity(current) !== contextIdentity(context)
           || aiTaskAccessFromContext(current, reference.taskId, now()).bindingKey !== access.bindingKey)
           throw new CapabilityChannelError('AI_ACCESS_DENIED', '原提交主体在核验期间已变化');
+        assertReconcileRead(reference.capability, observation.reconcileRead);
       });
     },
   };

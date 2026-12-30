@@ -1070,6 +1070,7 @@ export function createCapabilityExecutionCoordinator<CommitTx extends object = o
         projectionPolicy: string;
         signal?: AbortSignal;
       }>) => Promise<Output>,
+      transaction?: CommitTx,
     ): Promise<ReconcileReadResult<Output>> {
       const { signal, ...data } = request;
       assertLive(signal);
@@ -1085,7 +1086,7 @@ export function createCapabilityExecutionCoordinator<CommitTx extends object = o
       if (readDescriptor.effectLevel !== 'read') {
         throw new CapabilityChannelError('AI_CHANNEL_MISMATCH', 'reconcileRead 必须指向只读能力');
       }
-      const principal = structuredClone(await ports.readCurrentPrincipal());
+      const principal = structuredClone(await ports.readCurrentPrincipal(transaction));
       const canRead = (snapshot: RuntimePrincipalSnapshot) => !!snapshot.tenantId && !!snapshot.userId
         && inScope(readDescriptor, snapshot) && readDescriptor.permissions.length > 0
         && principalHasAllPermissions(snapshot, readDescriptor.permissions);
@@ -1099,7 +1100,7 @@ export function createCapabilityExecutionCoordinator<CommitTx extends object = o
         projectionPolicy: readDescriptor.projectionPolicy,
         signal: request.signal,
       });
-      const latest = await ports.readCurrentPrincipal();
+      const latest = await ports.readCurrentPrincipal(transaction);
       assertLive(signal);
       if (!samePrincipal(principal, latest) || !canRead(latest))
         throw new CapabilityChannelError('AI_ACCESS_DENIED', '原结果读取范围已变化');
