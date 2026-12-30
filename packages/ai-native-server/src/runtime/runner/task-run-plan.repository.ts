@@ -10,7 +10,7 @@ import { isStrictAiTaskTransactionBoundary, type AiTaskTransactionBoundary } fro
 import { AiTaskExecutionBudgetError, isRecoveryTimeLease } from '../task-execution-budget.ports';
 import type { AiTaskExecutionScopeSource } from './task-execution-budget.repository';
 import { preparePartialReplan, type PartialReplanInput, type ObservedPlanNodeStatus } from '../plan-graph-replan';
-import { aiTaskAssignmentCreationKey, aiTaskCreationFingerprint } from '../task-creation-persistence.repository';
+import { aiTaskAssignmentCreationKey, aiTaskCreationEvidenceSelect, aiTaskOriginalCreationFingerprint } from '../task-creation-persistence.repository';
 import { aiStepActionId } from '../task-step-registration.repository';
 
 type Db = Pick<PrismaClient, '$transaction' | 'aiTask' | 'aiRun' | 'aiTaskRunPlan' | 'aiTaskInputRequest' | 'aiTaskInputReceipt'>;
@@ -524,29 +524,15 @@ export class TaskRunPlanRepository<Database extends Db = Db> {
   private async publishGoalPlan(tx: Tx, plan: AiTaskRunnerPlan, lease: AiTaskRunnerLease, scopeId: string, replay: boolean) {
     const head = await this.publishedHead(tx, scopeId, lease.taskId);
     const previous = head?.executionPlan && aiTaskRunPlanSchema.parse(head.executionPlan.payload);
-    const task = await tx.aiTask.findFirst({ where: { id: lease.taskId, scopeId }, select: { id: true, scopeId: true, scopeKind: true,
-      audience: true, ownerKind: true, ownerId: true, policyId: true, policyRevision: true, policyExpiresAt: true,
-      sceneCode: true, sceneVersion: true, inputRef: true, inputRevision: true, inputHash: true,
-      creationKey: true, creationFingerprint: true, scope: true } });
+    const task = await tx.aiTask.findFirst({ where: { id: lease.taskId, scopeId }, select: { id: true, ...aiTaskCreationEvidenceSelect } });
     if (!task || task.id !== lease.taskId || task.scopeId !== scopeId || task.scope.id !== scopeId
       || task.scopeKind !== task.scope.kind) throw denied();
     const scope = { kind: task.scope.kind, scopeKey: task.scope.scopeKey, tenantId: task.scope.tenantId, workspaceId: task.scope.workspaceId };
     const assignment = plan.goalPlan?.goal.assignment;
-    const beforeCreationEvidence = task.creationKey === null && task.creationFingerprint === null
-      && task.inputRevision === null && task.inputHash === null;
-    if (beforeCreationEvidence) {
+    const fingerprint = aiTaskOriginalCreationFingerprint(task, assignment);
+    if (fingerprint === undefined) {
       if (assignment) throw conflict();
     } else {
-      if (!task.creationKey || !task.creationFingerprint || !task.inputRef || task.inputRevision === null || task.inputHash === null) throw unavailable();
-      const policy = task.ownerKind === 'AUTOMATION' ? (() => {
-        if (!task.policyId || task.policyRevision === null || !(task.policyExpiresAt instanceof Date)
-          || !Number.isFinite(task.policyExpiresAt.getTime())) throw unavailable();
-        return [task.policyId, task.policyRevision, task.policyExpiresAt.toISOString()];
-      })() : null;
-      const authorizationBinding = JSON.stringify([scope, task.audience.toLowerCase(), task.ownerKind, task.ownerId, policy]);
-      const fingerprint = aiTaskCreationFingerprint({ scope, audience: task.audience, ownerKind: task.ownerKind, ownerId: task.ownerId,
-        authorizationBinding, sceneCode: task.sceneCode, sceneVersion: task.sceneVersion, inputRef: task.inputRef,
-        inputRevision: task.inputRevision, inputHash: task.inputHash, ...(assignment ? { assignment } : {}) });
       // The original digest proves whether assignment participated in creation.
       // Missing metadata cannot downgrade a bound Task; old opaque keys retain
       // their original meaning. No current policy or source revision is used.

@@ -47,6 +47,38 @@ export function aiTaskCreationFingerprint(input: { scope: Parameters<typeof aiTa
   return requestFingerprint({ version: 'ai-task-creation-1', ...input });
 }
 
+export const aiTaskCreationEvidenceSelect = {
+  scope: { select: { id: true, kind: true, scopeKey: true, tenantId: true, workspaceId: true } }, scopeId: true, scopeKind: true,
+  audience: true, ownerKind: true, ownerId: true, policyId: true, policyRevision: true, policyExpiresAt: true,
+  sceneCode: true, sceneVersion: true, inputRef: true, inputRevision: true, inputHash: true,
+  creationKey: true, creationFingerprint: true
+} satisfies Prisma.AiTaskSelect;
+type CreationEvidence = Prisma.AiTaskGetPayload<{ select: typeof aiTaskCreationEvidenceSelect }>;
+
+/** Reconstruct the ORIGINAL v1 owner tuple, never today's role or automation
+ * policy. Undefined identifies pre-evidence rows, without proving an identity
+ * or granting read/dispatch permission. Callers must compare the saved digest. */
+export function aiTaskOriginalCreationFingerprint(task: CreationEvidence, assignment?: AiGoalAssignmentDraft): string | undefined {
+  if (!task.scope || task.scope.id !== task.scopeId || task.scopeKind !== task.scope.kind)
+    throw new AiTaskRepositoryError('AI_STORAGE_UNAVAILABLE');
+  if (task.creationKey === null && task.creationFingerprint === null && task.inputRevision === null && task.inputHash === null) return undefined;
+  if (!id.max(128).safeParse(task.creationKey).success || typeof task.creationFingerprint !== 'string'
+    || !/^[a-f0-9]{64}$/u.test(task.creationFingerprint) || !id.safeParse(task.inputRef).success
+    || !z.number().int().positive().max(4294967295).safeParse(task.inputRevision).success
+    || typeof task.inputHash !== 'string' || !/^[a-f0-9]{64}$/u.test(task.inputHash))
+    throw new AiTaskRepositoryError('AI_STORAGE_UNAVAILABLE');
+  const scope = { kind: task.scope.kind, scopeKey: task.scope.scopeKey, tenantId: task.scope.tenantId, workspaceId: task.scope.workspaceId };
+  const policy = task.ownerKind === 'AUTOMATION' ? (() => {
+    if (!task.policyId || task.policyRevision === null || !(task.policyExpiresAt instanceof Date)
+      || !Number.isFinite(task.policyExpiresAt.getTime())) throw new AiTaskRepositoryError('AI_STORAGE_UNAVAILABLE');
+    return [task.policyId, task.policyRevision, task.policyExpiresAt.toISOString()];
+  })() : null;
+  return aiTaskCreationFingerprint({ scope, audience: task.audience, ownerKind: task.ownerKind, ownerId: task.ownerId,
+    authorizationBinding: JSON.stringify([scope, task.audience.toLowerCase(), task.ownerKind, task.ownerId, policy]),
+    sceneCode: task.sceneCode, sceneVersion: task.sceneVersion, inputRef: task.inputRef!, inputRevision: task.inputRevision!,
+    inputHash: task.inputHash, ...(assignment ? { assignment } : {}) });
+}
+
 /** Must authorize the real principal, scene and immutable input reference. No allow-all implementation is supplied. */
 export interface AiTaskCreationAuthority {
   /** Original request hosts may fence creation under the same row lock as
@@ -78,6 +110,7 @@ const selectedTask = {
   runs: { where: { sequence: 1 }, select: { id: true }, take: 1 }
 } satisfies Prisma.AiTaskSelect;
 type TaskRow = Prisma.AiTaskGetPayload<{ select: typeof selectedTask }>;
+const receiptTask = { ...selectedTask, ...aiTaskCreationEvidenceSelect } satisfies Prisma.AiTaskSelect;
 
 /** Creates metadata only. No tool, provider call, input body or business transaction is executed. */
 export class TaskCreationPersistenceRepository {
@@ -106,9 +139,9 @@ export class TaskCreationPersistenceRepository {
   private async readOriginalReceipt(input: z.infer<typeof commandSchema>) {
     const access = async () => {
       let value: unknown;
-      try { value = structuredClone(await this.receiptAuthority!.resolve(input.sceneCode, input.inputRef)); }
+      try { value = structuredClone(await (this.receiptAuthority ?? this.authority!).resolve(input.sceneCode, input.inputRef)); }
       catch { throw new AiTaskRepositoryError('AI_ACCESS_DENIED'); }
-      const parsed = receiptGrantSchema.safeParse(value);
+      const parsed = (this.receiptAuthority ? receiptGrantSchema : grantSchema).safeParse(value);
       if (!parsed.success || parsed.data.sceneCode !== input.sceneCode || parsed.data.inputRef !== input.inputRef)
         throw new AiTaskRepositoryError('AI_ACCESS_DENIED');
       const access = aiTaskAccessFromContext(parsed.data.context as AiExecutionContext, input.creationKey, this.clock());
@@ -118,11 +151,9 @@ export class TaskCreationPersistenceRepository {
     const where: Prisma.AiTaskWhereInput = { scope: { is: initial.access.scope }, scopeKind: initial.access.scope.kind,
       audience: initial.access.audience, ownerKind: initial.access.actorKind, ownerId: initial.access.actorId,
       creationKey: initial.storageKey };
-    let row, observed = false;
+    let row: Prisma.AiTaskGetPayload<{ select: typeof receiptTask }> | null = null, observed = false;
     try {
-      row = structuredClone(await this.db.aiTask.findFirst({ where, select: { ...selectedTask, scope: true, scopeId: true, scopeKind: true,
-        audience: true, ownerKind: true, ownerId: true, sceneCode: true, sceneVersion: true,
-        inputRef: true, inputHash: true, inputRevision: true } }));
+      row = structuredClone(await this.db.aiTask.findFirst({ where, select: receiptTask }));
       observed = true;
     } catch { /* Read uncertainty is not proof that the original write failed. */ }
     const current = await access();
@@ -133,20 +164,20 @@ export class TaskCreationPersistenceRepository {
       || requestFingerprint(proof(current.grant)) !== requestFingerprint(proof(initial.grant))) throw new AiTaskRepositoryError('AI_ACCESS_DENIED');
     if (!observed || !row) return { state: observed ? 'not_observed' as const : 'unknown' as const,
       creationKey: input.creationKey, retryable: false as const, nextAction: 'reconcile' as const, task: null };
-    const originalFingerprint = row.creationFingerprint;
+    const originalFingerprint = aiTaskOriginalCreationFingerprint(row, initial.grant.assignment);
     if (!row.scope || row.scope.id !== row.scopeId || row.scope.kind !== initial.access.scope.kind || row.scope.scopeKey !== initial.access.scope.scopeKey
       || row.scope.tenantId !== initial.access.scope.tenantId || row.scope.workspaceId !== initial.access.scope.workspaceId
       || row.scopeKind !== initial.access.scope.kind || row.ownerKind !== initial.access.actorKind || row.ownerId !== initial.access.actorId
       || row.audience !== initial.access.audience || row.creationKey !== initial.storageKey
       || row.sceneCode !== initial.grant.sceneCode || row.sceneVersion !== initial.grant.sceneVersion
       || row.inputRef !== initial.grant.inputRef || row.inputRevision !== initial.grant.inputRevision
-      || row.inputHash !== initial.grant.inputHash || typeof originalFingerprint !== 'string' || !/^[a-f0-9]{64}$/u.test(originalFingerprint))
+      || row.inputHash !== initial.grant.inputHash || !originalFingerprint || originalFingerprint !== row.creationFingerprint)
       throw new AiTaskRepositoryError('AI_ACCESS_DENIED');
     if (!id.max(36).safeParse(row.id).success || !Number.isInteger(row.revision) || row.revision < 1 || row.revision > 4294967295
       || typeof row.status !== 'string' || !z.enum(AI_TASK_STATUSES_DRAFT).safeParse(row.status.toLowerCase()).success
       || row.runs.length !== 1 || !id.max(36).safeParse(row.runs[0].id).success) throw new AiTaskRepositoryError('AI_STORAGE_UNAVAILABLE');
-    // The durable ORIGINAL fingerprint is not recomputed from today's role,
-    // model or policy. Current authority still verifies the immutable input.
+    // Frozen creation evidence identifies the receipt. Before/after authority
+    // checks govern its current read; neither empty nor failed reads grant retry.
     return { state: 'observed' as const, creationKey: input.creationKey, retryable: false as const,
       nextAction: 'read_original_task' as const, task: this.result(row, initial.storageKey, originalFingerprint, true) };
   }
@@ -178,26 +209,14 @@ export class TaskCreationPersistenceRepository {
     return { taskId: row.id, runId: row.runs[0].id, status: row.status.toLowerCase(), revision: row.revision, replayed };
   }
 
+  /** Observations only: not_observed means an authorized query found no row;
+   * unknown means that query did not complete. Neither proves non-acceptance
+   * or permits resend. Authority failure/mismatched evidence throws instead
+   * of masquerading as an empty receipt. No query here starts creation. */
   async readCreation(value: unknown) {
     const parsed = commandSchema.safeParse(value);
     if (!parsed.success) throw new AiTaskRepositoryError("AI_INVALID_INPUT");
-    const input = parsed.data;
-    if (this.receiptAuthority) return this.readOriginalReceipt(structuredClone(input));
-    const initial = await this.grant(input, input.creationKey);
-    const where: Prisma.AiTaskWhereInput = {
-      scope: { is: initial.access.scope }, scopeKind: initial.access.scope.kind,
-      audience: initial.access.audience, ownerKind: initial.access.actorKind, ownerId: initial.access.actorId, creationKey: initial.storageKey
-    };
-    let row: TaskRow | null = null, observed = false;
-    try { row = await this.db.aiTask.findFirst({ where, select: selectedTask }); observed = true; }
-    catch { /* A failed read cannot prove that the original creation did not commit. */ }
-    const current = await this.grant(input, input.creationKey);
-    if (current.access.bindingKey !== initial.access.bindingKey) throw new AiTaskRepositoryError("AI_ACCESS_DENIED");
-    if (current.fingerprint !== initial.fingerprint) throw new AiTaskRepositoryError("AI_REVISION_CONFLICT");
-    if (!observed || !row) return { state: observed ? "not_observed" as const : "unknown" as const,
-      creationKey: input.creationKey, retryable: false as const, nextAction: "reconcile" as const, task: null };
-    return { state: "observed" as const, creationKey: input.creationKey, retryable: false as const,
-      nextAction: "read_original_task" as const, task: this.result(row, initial.storageKey, initial.fingerprint, true) };
+    return this.readOriginalReceipt(structuredClone(parsed.data));
   }
 
   async create(value: unknown, native?: Prisma.TransactionClient) {
