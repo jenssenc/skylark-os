@@ -38,6 +38,15 @@ function storageKey(grant: { assignment?: AiGoalAssignmentDraft },
   return aiTaskAssignmentCreationKey(grant.assignment, access);
 }
 
+/** Exact v1 creation evidence. Sharing its original encoding lets publication
+ * prove an unextended Task without interpreting caller-chosen key prefixes. */
+export function aiTaskCreationFingerprint(input: { scope: Parameters<typeof aiTaskAssignmentCreationKey>[1]['scope'];
+  audience: Parameters<typeof aiTaskAssignmentCreationKey>[1]['audience'];
+  ownerKind: Parameters<typeof aiTaskAssignmentCreationKey>[1]['actorKind']; ownerId: string; authorizationBinding: string;
+  sceneCode: string; sceneVersion: string; inputRef: string; inputRevision: number; inputHash: string; assignment?: AiGoalAssignmentDraft }) {
+  return requestFingerprint({ version: 'ai-task-creation-1', ...input });
+}
+
 /** Must authorize the real principal, scene and immutable input reference. No allow-all implementation is supplied. */
 export interface AiTaskCreationAuthority {
   /** Original request hosts may fence creation under the same row lock as
@@ -151,8 +160,8 @@ export class TaskCreationPersistenceRepository {
     if (!parsed.success || parsed.data.sceneCode !== sceneCode || parsed.data.inputRef !== inputRef) throw new AiTaskRepositoryError("AI_ACCESS_DENIED");
     const grant = parsed.data;
     const access = aiTaskAccessFromContext(grant.context as AiExecutionContext, candidateId, this.clock());
-    return { grant, access, storageKey: storageKey(grant, access, input.creationKey), fingerprint: requestFingerprint({
-      version: "ai-task-creation-1", scope: access.scope, audience: access.audience, ownerKind: access.actorKind, ownerId: access.actorId,
+    return { grant, access, storageKey: storageKey(grant, access, input.creationKey), fingerprint: aiTaskCreationFingerprint({
+      scope: access.scope, audience: access.audience, ownerKind: access.actorKind, ownerId: access.actorId,
       // Durable creation fingerprints retain their original owner tuple. Current
       // access.bindingKey separately rechecks rights; never reinterpret old keys.
       authorizationBinding: access.ownershipBindingKey, sceneCode: grant.sceneCode, sceneVersion: grant.sceneVersion,
