@@ -110,5 +110,6 @@ export function useCycleOperation(scope: string, onDenied: () => void) {
       if (alive.current) { setBusy(false); redraw(n => n + 1); }
     }
   };
-  return { api, allowed, check, protect, run, pending: pending.pending, busy, blocked };
+  const canViewFinance = () => allowed() && getSession().hasPermission("rental-os:finance:view");
+  return { api, allowed, canViewFinance, check, protect, run, pending: pending.pending, busy, blocked };
 }

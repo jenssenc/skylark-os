@@ -31,7 +31,9 @@ export async function cycleCorrection(tx:CycleTx,{tenantId,workspaceId}:CycleSco
       c."afterSnapshot"->>'finalPayableAmount' AS after,c."refundAmount"::text AS reduction,
       NOT EXISTS (SELECT 1 FROM rental_order_changes x WHERE x."tenantId"=c."tenantId" AND x."workspaceId"=c."workspaceId"
         AND x."orderId"=c."orderId" AND x.status='applied' AND x.id<>c.id) AS single,
-      (${cycleChangeReceipt(row)} AND c."refundAmount">0 AND c."additionalAmount"=0
+      (${cycleChangeReceipt(row)} AND c."refundAmount">=0 AND c."additionalAmount"=0
+        AND c.request->'items'=c.diff->'items' AND jsonb_typeof(c.diff->'items')='array' AND c.diff->'items'->0 IS NOT NULL
+        AND c.diff->'differenceAmount'=to_jsonb(-c."refundAmount")
         AND c."beforeSnapshot"->'adjustmentAmount'='0'::jsonb
         AND c."beforeSnapshot"->'finalPayableAmount'=to_jsonb(${plan.payable}::numeric)
         AND c."afterSnapshot"->'adjustmentAmount'=to_jsonb(-c."refundAmount")
@@ -43,12 +45,20 @@ export async function cycleCorrection(tx:CycleTx,{tenantId,workspaceId}:CycleSco
         AND c.diff#>'{pricingSnapshot,differenceAmount}'=to_jsonb(-c."refundAmount")
         AND r.response#>'{order,finalPayableAmount}'=c."afterSnapshot"->'finalPayableAmount'
         AND r.response#>>'{order,currency}'=${plan.currency}
-        AND 1=(SELECT count(*) FROM jsonb_array_elements(CASE WHEN jsonb_typeof(o."chargeLines")='array' THEN o."chargeLines" ELSE '[]'::jsonb END) line
-          WHERE line->>'code'='order-change:'||c.sequence::text AND line->>'type'='order_change'
-            AND line->'amount'=to_jsonb(-c."refundAmount") AND r.response#>'{order,chargeLines}' @> jsonb_build_array(line))) AS valid
+        -- 原费用域省略零差额行。仅当原收据和当前原单都没有该笔行时才可确认零差额；
+        -- 非零时须两边各有且只有同一笔，后续原单的其他追加费用不改写该次调整。
+        AND jsonb_typeof(o."chargeLines")='array' AND o."chargeLines"->0 IS NOT NULL
+        AND jsonb_typeof(r.response#>'{order,chargeLines}')='array' AND r.response#>'{order,chargeLines,0}' IS NOT NULL
+        AND fees.current_lines=fees.saved_lines AND CASE WHEN c."refundAmount"=0 THEN fees.saved_lines='[]'::jsonb
+          ELSE jsonb_array_length(fees.saved_lines)=1 AND fees.saved_lines#>>'{0,type}'='order_change'
+            AND fees.saved_lines#>'{0,amount}'=to_jsonb(-c."refundAmount") END) AS valid
     FROM rental_order_changes c JOIN rental_orders o ON o."tenantId"=c."tenantId" AND o."workspaceId"=c."workspaceId" AND o.id=c."orderId"
     LEFT JOIN rental_order_idempotency_records r ON r."tenantId"=c."tenantId" AND r."workspaceId"=c."workspaceId"
       AND r."orderId"=c."orderId" AND r."idempotencyKey"=c."idempotencyKey" AND r.action='order.change.partial-cancel'
+    CROSS JOIN LATERAL (SELECT
+      jsonb_path_query_array(o."chargeLines",'$[*] ? (@.code == $key)',jsonb_build_object('key','order-change:'||c.sequence::text)) AS current_lines,
+      jsonb_path_query_array(r.response#>'{order,chargeLines}','$[*] ? (@.code == $key)',jsonb_build_object('key','order-change:'||c.sequence::text)) AS saved_lines
+    ) fees
     WHERE c."tenantId"=${tenantId} AND c."workspaceId"=${workspaceId} AND c."orderId"=${orderId}
       AND c.type='partial_line_cancel' AND c.status='applied' LIMIT 2`);
   const [source]=rows;

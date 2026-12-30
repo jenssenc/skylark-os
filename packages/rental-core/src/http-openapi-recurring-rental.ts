@@ -38,7 +38,7 @@ const collection=values("unknown","unpaid","partial","settled","excess");
 const review=values("original_changed","original_cancelled","funding_pending","allocation_pending");
 const billFields={billId:id,sequence,issuedAt:at,dueAt:at,amount,collected:optionalAmount,
   refunded:optionalAmount,unpaid:optionalAmount,overdue:{...bool,nullable:true},collection};
-const bill=obj({...billFields,allocations:arrayOf(allocation),issuedAmount:amount,corporateApplied:amount,contactReminderId:planHash},[...Object.keys(billFields),"allocations"]);
+const bill=obj({...billFields,allocations:arrayOf(allocation),issuedAmount:amount,corporateApplied:amount,excess:amount,contactReminderId:planHash},[...Object.keys(billFields),"allocations"]);
 const correction={changeId:id,appliedAt:at,originalRent:amount,revisedRent:amount,
   periods:arrayOf(obj({sequence,originalAmount:amount,amount,delta:{type:"number",multipleOf:0.01}}))};
 const contactFields={billId:id,reminderId:planHash,channel:values("phone","in_person"),outcome:values("reached","unanswered","disputed")};
@@ -48,7 +48,7 @@ const reminder=obj({reminderId:planHash,kind:values("issue","bill_issued","payme
 const closeout=obj({payable:amount,outstanding:optionalAmount,excess:optionalAmount,feeReviewPending:{...bool,nullable:true},
   cancelledAt:at,completedAt:at,cancellation:obj({fee:amount,unperformedReduction:amount})},
   ["payable","outstanding","excess","feeReviewPending"]);
-const settlement=obj({closeout,billedUnpaid:optionalAmount,dueNow:optionalAmount,overdue:optionalAmount,pendingRenewal:amount,
+const settlement=obj({closeout,billedUnpaid:optionalAmount,billedExcess:optionalAmount,dueNow:optionalAmount,overdue:optionalAmount,pendingRenewal:amount,
   basis:values("order_balance","different_balance","none_due","review"),
   transactions:arrayOf(obj({kind,occurredAt:at,amount,reversedAt:at,applied:arrayOf(obj({sequence,amount,allocatedAt:at}))},
     ["kind","occurredAt","amount","applied"]))},["billedUnpaid","dueNow","overdue","pendingRenewal","basis","transactions"]);
@@ -66,7 +66,8 @@ const progress=obj({effectiveEndAt:at,changesComplete:bool,originalServices:ref(
     exchange:obj({orderLineId:id,returnedItemGroupId:id,replacementItemGroupId:id,quantity:positive,receivedAt:at})},Object.keys(change))),
   periods:arrayOf(obj({sequence,startAt:at,endAt:at,phase:values("future","current","elapsed"),
     issue:values("issued","scheduled","due","review"),billId:id},["sequence","startAt","endAt","phase","issue"])),
-  handovers:obj({evidenceComplete:bool,pickups:arrayOf(obj({orderLineId:id,itemGroupId:id,quantity:positive,pickedUpAt:at},["orderLineId","quantity","pickedUpAt"])),
+  handovers:obj({evidenceComplete:bool,pickups:arrayOf(obj({orderLineId:id,itemGroupId:id,quantity:positive,pickedUpAt:at,
+    pendingReturnQuantity:{...count,description:"按本次领取及其实际分批实收核定，缺省时待核。"}},["orderLineId","quantity","pickedUpAt"])),
     returns:arrayOf(obj({orderLineId:id,itemGroupId:id,quantity:positive,returnedAt:at},["orderLineId","quantity","returnedAt"])),
     warehouseReceipts:arrayOf(obj({itemGroupId:id,quantity:positive,receivedAt:at}))})},
     ["effectiveEndAt","changesComplete","changes","periods","handovers"]);
@@ -89,9 +90,9 @@ export const CYCLE_SCHEMAS: Record<string,SchemaObject> = {
   CycleBills:obj(billQuery,[]),CycleStaffBills:obj({...billQuery,customerId:id},[]),
   CycleEnterpriseBills:obj({corporateCustomerId:id,orderId:id,dueFrom:at,dueBefore:at,collection,overdue:bool,after:cursor},["corporateCustomerId"]),
   CycleEnterpriseBillPage:obj({corporateCustomerId:id,workspaceId:id,permissionRevision:text,observedAt:at,
-    items:arrayOf(obj({...enterpriseBill,corporateApplied:amount,issuedAmount:amount,review},Object.keys(enterpriseBill))),next:cursor},
+    items:arrayOf(obj({...enterpriseBill,corporateApplied:amount,issuedAmount:amount,excess:amount,review},Object.keys(enterpriseBill))),next:cursor},
     ["corporateCustomerId","workspaceId","permissionRevision","observedAt","items"]),
-  CycleBillPage:obj({observedAt:at,items:arrayOf(obj({...billItem,issuedAmount:amount,corporateApplied:amount,review,contactReminderId:planHash},Object.keys(billItem))),next:cursor},["observedAt","items"]),
+  CycleBillPage:obj({observedAt:at,items:arrayOf(obj({...billItem,issuedAmount:amount,corporateApplied:amount,excess:amount,review,contactReminderId:planHash},Object.keys(billItem))),next:cursor},["observedAt","items"]),
   CyclePage:obj({items:arrayOf(obj({...head,orderId:id},Object.keys(head))),total:count,page:positive,pageSize:positive}),
   CycleDetail:obj({...head,orderId:id,confirmedAt:at,plan,observedAt:at,orderStatus:text,bills:arrayOf(bill),nextIssue:sequence,renewals:arrayOf(renewal),
     review,progress,settlement,contacts:arrayOf(contact),reminders:arrayOf(reminder),

@@ -20,7 +20,8 @@ export function matchesCycleRefusal(result: RentalCycleOriginal, reference: {
   if (reference.action === "confirm") return result.action === "confirm" && result.reason === "supply_not_approved"
     && result.observedRevision === reference.revision;
   return result.action === "contact" && result.billId === reference.billId
-    && ["revision_changed", "bill_settled", "already_contacted"].includes(result.reason);
+    && (result.reason === "revision_changed" ? result.observedRevision > reference.revision
+      : result.observedRevision === reference.revision && (result.reason === "bill_settled" || result.reason === "already_contacted"));
 }
 function common(call: Call) {
   return {

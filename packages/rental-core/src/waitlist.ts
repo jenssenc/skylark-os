@@ -98,8 +98,10 @@ export interface WaitlistOrderProgress {
   observedAt: string; orderNo: string; status: string; startAt: string; endAt: string;
   effectiveEndAt?: string; carrierRentalStartAt?: string; carrierRentalDueAt?: string;
   cancelledAt?: string; completedAt?: string; cancellation?: "payment_timeout" | "cancelled" | "unknown";
-  /** itemGroupId 是领取或归还时的实际分配型号。旧件缺省，不以当前订单行的套装或替代型号补填。 */
-  pickups: Array<{ batchId: string; sourceAllocationId: string; orderLineId: string; itemGroupId?: string; quantity: number; pickedUpAt: string; recordedAt: string }>;
+  /** itemGroupId 是领取或归还时的实际分配型号。旧件缺省，不以当前订单行的套装或替代型号补填。
+   * pendingReturnQuantity 按原分配与本次所有实收拆分核定，缺省表示待核。数量归零不表示已恢复可租或已结算。 */
+  pickups: Array<{ batchId: string; sourceAllocationId: string; orderLineId: string; itemGroupId?: string; quantity: number;
+    pendingReturnQuantity?: number; pickedUpAt: string; recordedAt: string }>;
   returns: Array<{ allocationId: string; batchId: string; sourceAllocationId: string; orderLineId: string; itemGroupId?: string; quantity: number; returnedAt: string }>;
   /** 实收商品为本批实际组成件或换出件，未必等于订单行现有商品。只有原预占和分配唯一一致才附关联。 */
   warehouseReceipts: Array<{ receiptId: string; itemGroupId: string; quantity: number; receivedAt: string;

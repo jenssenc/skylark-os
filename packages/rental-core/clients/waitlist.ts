@@ -48,9 +48,17 @@ export function waitlistOrderHandovers(source: WaitlistOrderSource | undefined,
     return line && line.itemGroupId === item && line.itemGroupName || item;
   };
   const returned = new Map(progress.returns.map(row => [row.allocationId, row]));
+  const currentQuantity = ({ sourceAllocationId, quantity, pendingReturnQuantity: pending }: WaitlistOrderProgress["pickups"][number]) => {
+    if (pending === undefined) return true;
+    if (!Number.isSafeInteger(pending) || pending < 0 || pending > quantity) return false;
+    // 两个详情可能在分批交回前后分别读取。只接受与当前分配一致的服务端余量，不能在客户端重新推算。
+    const source = allocations.get(sourceAllocationId);
+    return order.allocations === undefined || (pending === 0 ? source?.status === "returned"
+      : source?.status === "picked_up" && source.quantity === pending);
+  };
   if (returned.size !== progress.returns.length || new Set(progress.pickups.map(row => row.sourceAllocationId)).size !== progress.pickups.length
     || new Set(progress.warehouseReceipts.map(row => row.receiptId)).size !== progress.warehouseReceipts.length
-    || progress.pickups.some(row => !linked(row.orderLineId,row.sourceAllocationId)
+    || progress.pickups.some(row => !linked(row.orderLineId,row.sourceAllocationId) || !currentQuantity(row)
     || !valid(row.quantity,row.pickedUpAt) || !(Date.parse(row.pickedUpAt) <= Date.parse(row.recordedAt) && Date.parse(row.recordedAt) <= at))
     || progress.returns.some(row => !linked(row.orderLineId,row.allocationId,row.quantity) || !linked(row.orderLineId,row.sourceAllocationId)
       || !valid(row.quantity,row.returnedAt))) return;

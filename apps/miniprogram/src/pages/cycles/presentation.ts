@@ -63,6 +63,7 @@ export function presentCycle(view: RentalCycleAgreement) {
     bills: view.bills.map(row => ({ key: row.billId, title: "期次 " + row.sequence + " · " + collections[row.collection] + " · " + money(row.amount),
       text: ["账单编号 " + row.billId, "出账时点 " + at(row.issuedAt), "应付时点 " + at(row.dueAt),
         ...(row.issuedAmount == null ? [] : ["原出账金额 " + money(row.issuedAmount)]),
+        ...(row.collection === "excess" ? ["本期超收 " + money(row.excess ?? null)] : []),
         ...(row.corporateApplied == null ? [] : ["本期企业净核销 " + money(row.corporateApplied)]),
         "本期已核收款 " + money(row.collected), "本期已核退款 " + money(row.refunded), "本期未付 " + money(row.unpaid),
         row.overdue == null ? "逾期待核" : row.overdue ? "已逾期" : "截至时点未逾期",

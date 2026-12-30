@@ -9,7 +9,7 @@ import { cycleId, cycleHash, cycleOperation, cycleInputs } from "./recurring-ren
 import { CYCLE_BILL, CYCLE_CONTACT, CYCLE_MANAGE, CYCLE_RECONCILE, type RentalCycleSummary, type RentalCycleVersion,
   type RentalCyclePlan, type RentalCycleReceipt, type RentalCycleOriginal, type RentalCycleRejection, type RentalCycleStatus } from "./recurring-rental";
 import { cycleClock, cycleConflict, type CycleTx } from "./postgres-recurring-source";
-import { cycleLedger } from "./postgres-recurring-billing";
+import { contactKey, cycleLedger } from "./postgres-recurring-billing";
 import { cycleRenewals } from "./postgres-recurring-renewal";
 import { EnterpriseOrderReaderService } from "./postgres-enterprise-orders";
 
@@ -118,6 +118,20 @@ export class CycleStore {
       cyclePermit(actor,CYCLE_CONTACT);
       if (row.status!=="active" || !row.orderId || !await this.orderBound(tx,actor,row)
         || (input.revision<revision)!==(refusal.reason==="revision_changed")) return;
+      // 拒绝仍须确实引用那张账单的提醒，不能拿当前余额推断旧请求，也不能借同协议下另一期销掉待核。
+      const [bill]=await tx.$queryRaw<Array<{id:string;sequence:number;dueAt:Date}>>(sql`
+        SELECT b.id,b.sequence,b."dueAt" FROM rental_cycle_bills b
+        JOIN rental_cycle_revisions v ON v."tenantId"=b."tenantId" AND v."workspaceId"=b."workspaceId"
+          AND v."agreementId"=b."agreementId" AND v.revision=b.revision AND v.action='issue' AND v."occurredAt"=b."issuedAt"
+        JOIN rental_order_idempotency_records r ON r."tenantId"=v."tenantId" AND r."workspaceId"=v."workspaceId"
+          AND r."orderId"=b."orderId" AND r."idempotencyKey"=v."operationKey" AND r.action=${command} AND r.status='succeeded'
+          AND r."requestHash"=v."requestHash" AND r.response=v.evidence->'receipt' AND r.response->>'billId'=b.id
+        WHERE b."tenantId"=${tenantId} AND b."workspaceId"=${workspaceId} AND b."agreementId"=${row.id}
+          AND b."orderId"=${row.orderId} AND b.id=${refusal.input.billId} AND b.revision<=${input.revision}
+          AND b."issuedAt"<=${postgresUtc(at)} AND b."dueAt"<${postgresUtc(at)}
+          AND v.evidence#>>'{period,sequence}'=b.sequence::text
+          AND v.evidence#>>'{period,dueAt}'=to_char(b."dueAt",'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')`);
+      if (!bill || contactKey(row.orderId,bill)!==refusal.input.reminderId) return;
     }
     const [anchor]=await tx.$queryRaw<Array<{requestHash:string; receipt:unknown}>>(sql`
       SELECT v."requestHash",r.response AS receipt FROM rental_cycle_revisions v
@@ -131,10 +145,7 @@ export class CycleStore {
         AND NOT EXISTS (SELECT 1 FROM rental_cycle_revisions t WHERE t."tenantId"=v."tenantId"
           AND t."workspaceId"=v."workspaceId" AND t."operationKey"=${key})
         AND NOT EXISTS (SELECT 1 FROM rental_order_idempotency_records a WHERE a."tenantId"=v."tenantId"
-          AND a."workspaceId"=v."workspaceId" AND a."idempotencyKey"=${key} AND a.action IN ('rental.order.create','order.extend'))
-        ${refusal.action==="contact"?sql`AND EXISTS (SELECT 1 FROM rental_cycle_bills b WHERE b."tenantId"=v."tenantId"
-          AND b."workspaceId"=v."workspaceId" AND b."agreementId"=v."agreementId" AND b."orderId"=r."orderId"
-          AND b.id=${refusal.input.billId} AND b.revision<=v.revision AND b."issuedAt"<=v."occurredAt")`:sql``}`);
+          AND a."workspaceId"=v."workspaceId" AND a."idempotencyKey"=${key} AND a.action IN ('rental.order.create','order.extend'))`);
     if (anchor) return hash([key,row.customerId,row.quoteHash,anchor]);
   }
   private async verifyRejection(tx:CycleTx, actor:CycleActor, row:AgreementRow, decision:Decision, requestHash:string):Promise<RentalCycleRejection|undefined> {

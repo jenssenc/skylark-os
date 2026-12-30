@@ -100,13 +100,14 @@ export async function cycleProgress(tx:CycleTx,scope:CycleScope,agreement:Agreem
   const review=state.review==="original_changed" || state.review==="original_cancelled";
   const now=at.toISOString();
   return {effectiveEndAt:state.endAt,changes,changesComplete,originalServices:facts.originalServices,
-    usage:await cycleUsage(tx,scope,agreement,facts,state.periods,replacements),
+    usage:await cycleUsage(tx,scope,agreement,facts,state.periods,replacements,changesComplete),
     periods:state.periods.map(({sequence,startAt,endAt,issueAt})=>{
     const bill=state.issued[sequence-1];
     return {sequence,startAt,endAt,phase:now<startAt?"future":now<endAt?"current":"elapsed",
       issue:bill?"issued":review?"review":now<issueAt?"scheduled":"due",...(bill?{billId:bill.id}:{})};
   }),handovers:{evidenceComplete:facts.evidenceComplete,
-    pickups:facts.pickups.map(({orderLineId,itemGroupId,quantity,pickedUpAt})=>({orderLineId,itemGroupId,quantity,pickedUpAt})),
+    pickups:facts.pickups.map(({orderLineId,itemGroupId,quantity,pendingReturnQuantity,pickedUpAt})=>
+      ({orderLineId,itemGroupId,quantity,pickedUpAt,...(changesComplete && pendingReturnQuantity!==undefined?{pendingReturnQuantity}:{})})),
     returns:facts.returns.map(({orderLineId,itemGroupId,quantity,returnedAt})=>({orderLineId,itemGroupId,quantity,returnedAt})),
     warehouseReceipts:facts.warehouseReceipts.map(({itemGroupId,quantity,receivedAt})=>({itemGroupId,quantity,receivedAt}))}};
 }

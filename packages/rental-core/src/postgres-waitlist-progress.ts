@@ -287,6 +287,7 @@ export async function orderHandovers(tx:WaitTx,{ tenantId, workspaceId }:WaitSco
   // 分批拆分继承同一领取凭据，只列一次原领取。归还凭据则精确绑定本批拆出的数量。
   const pickups = new Map<string, { hash: string; allocated: number; value: WaitlistOrderProgress["pickups"][number] }>();
   const conflicted = new Set<string>();
+  const whole = new Map<string, number>();
   const sources = new Map(order.allocations.slice(0, limit).map(allocation => [allocation.id, allocation]));
   const warehouse = new Map(order.stockDispositions.slice(0, limit).map(row => [row.dedupeKey, row]));
   for (const allocation of order.allocations.slice(0, limit)) {
@@ -340,6 +341,10 @@ export async function orderHandovers(tx:WaitTx,{ tenantId, workspaceId }:WaitSco
         || stock.receivedAt.getTime() < Date.parse(receipt.data.returnedAt)) result.evidenceComplete = false;
       result.returns.push({ allocationId: allocation.id, batchId: receipt.data.batchId, sourceAllocationId: receipt.data.sourceAllocationId,
         orderLineId: allocation.orderLineId, ...item, quantity: allocation.quantity, returnedAt: receipt.data.returnedAt });
+    } else if (allocation.status === "returned" && metadata?.returnReceipt === undefined && coherentPickup && pickup.success
+      && pickup.data.sourceAllocationId === allocation.id && (order.status === "SETTLING" || order.status === "COMPLETED")) {
+      // finishReturn 不写分批交回时刻。这里只标出必须由整单实收原件证明的余量，不生成客户交回记录。
+      whole.set(allocation.id, Date.parse(pickup.data.recordedAt));
     } else if (metadata?.returnReceipt !== undefined || allocation.status === "returned"
       || pickup.success && pickup.data.sourceAllocationId !== allocation.id) result.evidenceComplete = false;
   }
@@ -376,6 +381,20 @@ export async function orderHandovers(tx:WaitTx,{ tenantId, workspaceId }:WaitSco
     seen.add(suffix);
   }
   const byReturn = new Map(result.returns.map(row => [row.allocationId, row]));
+  const receivedBySource = new Map<string, number>();
+  // 免检走原订单规则和交接批号；有检查时只认同单、无拆分明细的归还检查。
+  // 分批缺收据不能仅凭后来关单补成整单，换出也不能借另一件的检查。
+  const fullReceipts = new Set(bounded && whole.size ? (await tx.$queryRaw<{id:string}[]>(sql`
+    SELECT d.id FROM rental_stock_dispositions d
+    JOIN rental_orders o ON o."tenantId"=d."tenantId" AND o."workspaceId"=d."workspaceId" AND o.id=d."orderId"
+    LEFT JOIN rental_inspection_records i ON i."tenantId"=d."tenantId" AND i."workspaceId"=d."workspaceId"
+      AND i."orderId"=d."orderId" AND i.id=d."inspectionId" AND i.stage='return'
+    WHERE d."tenantId"=${tenantId} AND d."workspaceId"=${workspaceId} AND d."orderId"=${orderId} AND o."customerId"=${customerId}
+      AND d."returnBatchKey" NOT LIKE 'exchange:%' AND (
+        (d."inspectionId" IS NULL AND d."returnBatchKey" ~ '^handover-return_[0-9a-f]{8}$'
+          AND o."ruleSnapshot"#>'{fulfillment,returnInspectionRequired}'='false'::jsonb)
+        OR (i."createdAt" BETWEEN o."createdAt" AND d."receivedAt" AND i.results#>'{__r1InspectionMeta,returnedItems}'='[]'::jsonb
+          AND i.results#>>'{__r1InspectionMeta,exchangeId}' IS NULL))`)).map(row=>row.id) : []);
   // 仓库实收不是客户归还或结算完成；整单/分批实收均保留自己的原数量和时点。
   for (const receipt of order.stockDispositions.slice(0, limit)) {
     const receivedAt = instant(receipt.receivedAt);
@@ -392,11 +411,30 @@ export async function orderHandovers(tx:WaitTx,{ tenantId, workspaceId }:WaitSco
     const linked = part && r && (quantityByReservation.get(r.id) ?? Infinity) <= r.releasedQuantity
       && part.itemGroupId === receipt.itemGroupId && part.assetId === receipt.assetId && part.quantity === receipt.quantity
       && (handover ? handover.batchId === receipt.returnBatchKey && Date.parse(handover.returnedAt) <= receipt.receivedAt.getTime()
-        : !receipt.returnBatchKey.startsWith("exchange:") && metadata?.returnReceipt === undefined
-          && (order.status === "SETTLING" || order.status === "COMPLETED"));
-    if (!linked) result.evidenceComplete = false;
+        : fullReceipts.has(receipt.id) && (whole.get(part.id) ?? Infinity) <= receipt.receivedAt.getTime());
+    if (linked) {
+      const sourceId = handover?.sourceAllocationId ?? part.id;
+      receivedBySource.set(sourceId, (receivedBySource.get(sourceId) ?? 0) + receipt.quantity);
+      if (!handover) whole.delete(part.id);
+    } else result.evidenceComplete = false;
     result.warehouseReceipts.push({ receiptId: receipt.id, itemGroupId: receipt.itemGroupId, quantity: receipt.quantity, receivedAt,
       ...(linked ? { allocation: { orderLineId: part.orderLineId, allocationId: part.id } } : {}) });
+  }
+  if (whole.size) result.evidenceComplete = false;
+  // 余量以原分配当前状态为准，逐份核到实收。分批原交回与仓库入库是同一份数量，不能各减一次。
+  // 拆出的归还分配以 sourceAllocationId 回到原领取；换入另起分配，不能按订单行净额互抵。
+  if (result.evidenceComplete) {
+    const pending = new Map<string, number>();
+    for (const part of result.pickups) {
+      const source = sources.get(part.sourceAllocationId);
+      const remaining = source?.status === "returned" ? 0 : source?.status === "picked_up" ? source.quantity : undefined;
+      if (!part.itemGroupId || remaining === undefined || remaining + (receivedBySource.get(part.sourceAllocationId) ?? 0) !== part.quantity) {
+        result.evidenceComplete = false;
+        break;
+      }
+      pending.set(part.sourceAllocationId, remaining);
+    }
+    if (result.evidenceComplete) for (const part of result.pickups) part.pendingReturnQuantity = pending.get(part.sourceAllocationId);
   }
   return result;
 }

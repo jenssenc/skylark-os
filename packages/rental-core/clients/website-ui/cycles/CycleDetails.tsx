@@ -176,6 +176,7 @@ export function CycleDetails({ view }: { view: RentalCycleAgreement }) {
         {pair(en ? "Issued" : "出账时点", at(row.issuedAt))}
         {pair(en ? "Payment due" : "应付时点", at(row.dueAt))}
         {row.issuedAmount != null && pair(en ? "Originally billed" : "原出账金额", money(row.issuedAmount))}
+        {row.collection === "excess" && pair(en ? "Overpaid this period" : "本期超收", money(row.excess ?? null))}
         {row.corporateApplied != null && pair(en ? "Net corporate credit" : "本期企业净核销", money(row.corporateApplied))}
         {pair(en ? "Verified collections" : "本期已核收款", money(row.collected))}
         {pair(en ? "Verified refunds" : "本期已核退款", money(row.refunded))}

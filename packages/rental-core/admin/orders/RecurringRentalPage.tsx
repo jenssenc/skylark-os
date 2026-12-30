@@ -11,6 +11,7 @@ import { formatRentalMoney, type RentalCycleAgreement, type RentalCycleListQuery
 import { cycleBalance, cycleCashLabel } from "@rental-os/rental-core/clients/staff";
 import { availableCycleSources, canLogContact, CycleActionEditor, type CycleEdit } from "./CycleActionEditor";
 import { CycleDraftForm } from "./CycleDraftForm";
+import { CycleBillDirectory } from "./CycleBillDirectory";
 import { CyclePlan, CycleRenewals, cycleTime, useCycleExpired } from "./CyclePlan";
 import { detailStatusLabels } from "./orderDetailPresentation";
 import { cycleChannels, cycleCollections, cycleOutcomes, cycleReviews, cycleStatuses } from "./cycle-messages";
@@ -36,6 +37,8 @@ function Agreements({ scope, agreementId }: { scope: string; agreementId?: strin
   const operation = useCycleOperation(scope, () => { setDenied(true); setEditing(undefined); setReceipt(undefined); });
   const available = () => !denied && operation.allowed() && host.canAccess("rental", RENTAL_ORDER_PAGES.cycles.permissions);
   const creating = !agreementId && params.get("view") === "new";
+  const bills = !agreementId && !creating && params.get("tab") === "bills";
+  const mayReadBills = () => available() && operation.canViewFinance();
   const page = Number(params.get("page") ?? 1), pageSize = Number(params.get("size") ?? 20);
   const validPage = Number.isSafeInteger(page) && page > 0 && page <= 100000 && Number.isSafeInteger(pageSize) && pageSize > 0 && pageSize <= 100;
   const status = params.get("status"), locationId = params.get("locationId") ?? undefined;
@@ -43,7 +46,7 @@ function Agreements({ scope, agreementId }: { scope: string; agreementId?: strin
     ...(status && Object.hasOwn(cycleStatuses, status) ? { status: status as RentalCycleListQuery["status"] } : {}) };
   const valid = validPage && (!status || Object.hasOwn(cycleStatuses, status)) && (!locationId || cycleId(locationId));
   const query = useQuery({ ...rentalRecordRead, meta: { liveRefresh: false },
-    queryKey: ["rental-core", "cycles", scope, "list", filter], enabled: available() && !agreementId && !creating && valid,
+    queryKey: ["rental-core", "cycles", scope, "list", filter], enabled: available() && !agreementId && !creating && !bills && valid,
     queryFn: () => operation.protect(async () => {
       const result = await operation.api.list(filter);
       if (!available() || result.page !== page || result.pageSize !== pageSize || !Number.isSafeInteger(result.total) || result.total < 0
@@ -74,13 +77,15 @@ function Agreements({ scope, agreementId }: { scope: string; agreementId?: strin
     for (const [key, value] of Object.entries(patch)) value ? next.set(key, value) : next.delete(key);
     setParams(next, { replace: true });
   };
-  const go = (id?: string, draft = false) => {
+  const go = (id?: string, draft = false, billId?: string) => {
     operation.check();
     if (!available()) return;
     const descriptor = id ? RENTAL_ORDER_PAGES.cycleDetail : RENTAL_ORDER_PAGES.cycles;
     if (!host.canAccess("rental", descriptor.permissions)) return;
     const next = new URLSearchParams(params);
     next.delete("view"); next.delete("quoteId");
+    next.delete("selectedBill");
+    if (id && billId && mayReadBills()) next.set("selectedBill", billId);
     if (draft) next.set("view", "new");
     const path = resolveCorePageLocation(host.pages, { coreId: "rental", pageId: descriptor.id, params: id ? { agreementId: id } : {} });
     host.navigate(path + (next.size ? "?" + next : ""));
@@ -99,13 +104,15 @@ function Agreements({ scope, agreementId }: { scope: string; agreementId?: strin
   }, [nextAgreement]);
   if (!available()) return <CorePage title={t("周期协议")}><Alert type="warning" title={t("周期协议读取受限")} /></CorePage>;
   const headerActions = [
-    ...((agreementId || creating) ? [{ id: "directory", kind: "open" as const, label: { default: t("协议目录") }, slot: "navigation" as const, open: () => go() }] : []),
-    ...(!agreementId && !creating && operation.allowed("draft") ? [{ id: "new", kind: "open" as const, label: { default: t("准备周期协议") }, open: () => go(undefined, true) }] : [])
+    ...((agreementId || creating) ? [{ id: "directory", kind: "open" as const, label: { default: t(params.get("tab") === "bills" ? "返回账单" : "协议目录") }, slot: "navigation" as const, open: () => go() }] : []),
+    ...(!agreementId && !creating && (bills || mayReadBills()) ? [{ id: "billing", kind: "open" as const,
+      label: { default: t(bills ? "协议目录" : "周期账单") }, slot: "navigation" as const, open: () => change({ tab: bills ? undefined : "bills" }) }] : []),
+    ...(!agreementId && !creating && !bills && operation.allowed("draft") ? [{ id: "new", kind: "open" as const, label: { default: t("准备周期协议") }, open: () => go(undefined, true) }] : [])
   ];
   const recovery = operation.pending && <Alert type="warning" title={t("周期办理结果待核，只能沿原操作号读取。")}
     description={operation.pending.operationId} action={<ActionButton label={t("核对周期原操作")} variant="secondary" pending={operation.busy}
       onAction={async () => { await complete(await operation.run()); }} />} />;
-  return <CorePage title={t(agreementId ? "周期协议详情" : "周期协议")} summary={agreementId} actions={headerActions}>
+  return <CorePage title={t(agreementId ? "周期协议详情" : bills ? "周期账单" : "周期协议")} summary={agreementId} actions={headerActions}>
     <RecordDetailStack>
       {recovery}
       {receipt && <Alert type="success" title={t("周期原操作已核实")} description={receipt.operationId + " · " + receipt.agreementId + " · " + receipt.revision} />}
@@ -117,10 +124,17 @@ function Agreements({ scope, agreementId }: { scope: string; agreementId?: strin
           {value && <AgreementDetails view={value} operation={operation} current={() => available() && current.current === value}
             reload={() => detail.refetch({ throwOnError: true })} disabled={!!editing || !!operation.pending || operation.busy} open={action => {
               operation.check(action);
-              if (current.current === value && operation.allowed(action)) setEditing({ action, view: value });
+              if (current.current === value && operation.allowed(action)) {
+                const bill = value.bills.find(row => row.billId === params.get("selectedBill"));
+                const eligible = bill && (action === "contact" && canLogContact(bill)
+                  || action === "allocate" && availableCycleSources(value, bill).length > 0);
+                setEditing({ action, view: value, billId: eligible ? bill.billId : undefined });
+              }
             }} />}
         </QueryState>)}
-      {!agreementId && !creating && (!valid ? <Alert type="warning" title={t("请核对周期目录筛选与页码")}
+      {bills && (mayReadBills() ? <CycleBillDirectory scope={scope} operation={operation} params={params} change={change}
+        open={row => { if (mayReadBills()) go(row.agreementId, false, row.billId); }} /> : <Alert type="warning" title={t("当前范围不能查看周期账单")} />)}
+      {!agreementId && !creating && !bills && (!valid ? <Alert type="warning" title={t("请核对周期目录筛选与页码")}
         action={<Button onClick={() => change({ page: undefined, size: undefined, status: undefined, locationId: undefined })}>{t("重置")}</Button>} /> : <>
         <ListFilterBar>
           <ListFilterItem label={t("状态")}><Select allowClear value={status ?? undefined} options={Object.entries(cycleStatuses).map(([value, label]) => ({ value, label: t(label) }))}
@@ -159,6 +173,9 @@ function AgreementDetails({ view, operation, current, disabled, open, reload }: 
   open(action: CycleEdit["action"]): void; reload(): Promise<unknown>;
 }) {
   const { t, locale } = useLocale(), host = useCorePageHost(), { compact, toggle } = useCompactList();
+  const [params] = useSearchParams();
+  const selected = operation.canViewFinance() ? params.get("selectedBill") : null;
+  const focus = selected && view.bills.find(row => row.billId === selected);
   const at = (value: string) => cycleTime(value, view.plan.timeZone, locale) ?? t("待核实");
   const money = (value: number | null | undefined) => value == null ? t("待核实") : <OrderMoney value={value} currency={view.currency} />;
   const order = view.orderId && cycleId(view.orderId) ? rentalOrderLocation(view.orderId) : undefined;
@@ -180,6 +197,14 @@ function AgreementDetails({ view, operation, current, disabled, open, reload }: 
       {view.status === "draft" && (expired ? <Alert type="warning" title={t("已到起租时间或报价已过期，请重新报价。")} />
         : <p>{t("等待客户本人确认条款与原报价。")}</p>)}
       {view.review && <Alert type="warning" title={t(cycleReviews[view.review])} />}
+      {focus ? <RecordFacts items={[
+        { key: "bill", label: t("所选账单"), value: focus.billId, wide: true },
+        { key: "period", label: t("期次"), value: focus.sequence },
+        { key: "due", label: t("应付时点"), value: at(focus.dueAt) },
+        { key: "collection", label: t("收款状态"), value: t(cycleCollections[focus.collection]) },
+        { key: "amount", label: t("本期未付"), value: money(focus.unpaid) },
+        ...(focus.collection === "excess" ? [{ key: "excess", label: t("本期超收"), value: money(focus.excess) }] : [])
+      ]} /> : selected && <Alert type="warning" title={t("所选账单已不可见，请返回账单重新核对。")} />}
       {view.pendingCorrection && !view.correction && operation.allowed("correct") && <Button
         disabled={disabled || view.funding?.pending !== false || !!view.settlement?.pendingRenewal}
         onClick={() => open("correct")}>{t("追加账期更正")}</Button>}
@@ -233,6 +258,7 @@ function AgreementDetails({ view, operation, current, disabled, open, reload }: 
           { key: "due", label: t("应付时点"), value: at(row.dueAt) },
           { key: "amount", label: t("本期租金"), value: money(row.amount) },
           ...(row.issuedAmount == null ? [] : [{ key: "issued", label: t("原出账金额"), value: money(row.issuedAmount) }]),
+          ...(row.collection === "excess" ? [{ key: "excess", label: t("本期超收"), value: money(row.excess ?? null) }] : []),
           ...(row.corporateApplied == null ? [] : [{ key: "corporate", label: t("本期企业净核销"), value: money(row.corporateApplied) }]),
           { key: "collected", label: t("本期已核收款"), value: money(row.collected) },
           { key: "refunded", label: t("本期已核退款"), value: money(row.refunded) },
@@ -250,7 +276,8 @@ function AgreementDetails({ view, operation, current, disabled, open, reload }: 
           { title: t("本期已核收款"), render: (_, row) => <DataTableText primary={money(row.collected)}
             secondary={row.corporateApplied != null ? <>{t("本期企业净核销")} · {money(row.corporateApplied)}</> : undefined} /> },
           { title: t("本期已核退款"), render: (_, row) => money(row.refunded) },
-          { title: t("本期未付"), render: (_, row) => money(row.unpaid) },
+          { title: t("本期未付"), render: (_, row) => <DataTableText primary={money(row.unpaid)}
+            secondary={row.collection === "excess" ? <>{t("本期超收")} · {money(row.excess ?? null)}</> : undefined} /> },
           { title: t("逾期"), render: (_, row) => row.overdue == null ? t("待核实") : t(row.overdue ? "本期逾期" : "截至时点未逾期") }
         ]} expandable={compact ? undefined : { expandedRowRender: row => <Table rowKey="allocationId" dataSource={row.allocations} pagination={false}
           columns={[{ title: t("归属编号"), dataIndex: "allocationId" }, { title: t("原款编号"), dataIndex: "sourceId" },

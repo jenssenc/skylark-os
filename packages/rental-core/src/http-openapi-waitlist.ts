@@ -85,7 +85,8 @@ const reductions = arrayOf(obj({ sequence: positive, appliedAt: at, items: array
   itemGroupId: id, originalQuantity: positive }, ["lineId","quantity"])) }));
 const progress = obj({ observedAt: at, orderNo: text, status: text, startAt: at, endAt: at, effectiveEndAt: at,
   carrierRentalStartAt: at, carrierRentalDueAt: at, cancelledAt: at, completedAt: at, cancellation: values("payment_timeout","cancelled","unknown"),
-  pickups: arrayOf(obj({ batchId: id, sourceAllocationId: id, orderLineId: id, itemGroupId: id, quantity: positive, pickedUpAt: at, recordedAt: at },
+  pickups: arrayOf(obj({ batchId: id, sourceAllocationId: id, orderLineId: id, itemGroupId: id, quantity: positive, pickedUpAt: at, recordedAt: at,
+    pendingReturnQuantity: { ...count, description: "原分配尚待归还的数量。缺省时待核；实收不代表恢复可租。" } },
     ["batchId","sourceAllocationId","orderLineId","quantity","pickedUpAt","recordedAt"])),
   returns: arrayOf(obj({ allocationId: id, batchId: { ...text, minLength: 1, maxLength: 191, description: "原归还批次，可含业务文本。" },
     sourceAllocationId: id, orderLineId: id, itemGroupId: id, quantity: positive, returnedAt: at },

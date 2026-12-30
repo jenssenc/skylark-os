@@ -129,6 +129,7 @@ async function orderBilling(tx:CycleTx,store:CycleStore,actor:CycleActor,row:Agr
     funding.unallocated>0 || funding.unallocatedRefund>0 || balance.rental.securityCaptured>0 || funding.unallocatedCorporate ? "allocation_pending" : undefined;
   const {sources,issued,allocations,appliedPayments,renewals,periods,contacts}=ledger;
   return {orderStatus,review,funding,ending,terminal,sources,issued,allocations,appliedPayments,orderId,renewals,periods,endAt,contacts,
+    billedExcess:ledger.billedExcess,
     orderPayable:balance.rental.payable,orderBalance:balance.rental.balance,preauthorizationFrozen:balance.preauthorization.frozen,
     pendingCorrection,correction:ledger.correction,
     unlinkedChange:changes.unlinked, pendingRenewal:balance.rental.pendingExtensionAmount, creditSettlement:balance.rental.creditSettlement};
@@ -374,11 +375,13 @@ async function readLedger(tx:CycleTx,store:CycleStore,actor:CycleActor,row:Agree
       pendingExtensionDeposit:balance.deposit.pendingExtensionAmount,
       pendingExtensionPreauthorization:balance.preauthorization.pendingExtensionAmount},
     unallocated:total("payment","remaining"),unallocatedRefund:total("refund","remaining")};
-  return {balance,uncertain,funding,sources,issued,allocations,appliedPayments,renewals,periods,payable,endAt,contacts,
+  // 更正可能使一期超收而另一期仍欠款。只计本期已入账的净分配，绝不将它转作另一期实收。
+  const billedExcess=sumMoney(issued.map(b=>Math.max(0,sumMoney([appliedByBill.get(b.id) ?? 0,-periods[b.sequence-1].amount]))));
+  return {balance,uncertain,funding,sources,issued,allocations,appliedPayments,renewals,periods,payable,endAt,contacts,billedExcess,
     correction,accountedChange,pendingCorrection};
 }
 
-function contactKey(orderId:string,bill:Issued) {
+export function contactKey(orderId:string,bill:Pick<Issued,"id"|"sequence"|"dueAt">) {
   return hash(["cycle-overdue",orderId,bill.id,bill.sequence,bill.dueAt.toISOString()]);
 }
 
@@ -499,9 +502,10 @@ export function cycleSettlement(state:CycleBilling, bills:readonly RentalCycleBi
   }
   const transactions=[...state.sources.values()].sort((a,b)=>Date.parse(a.occurredAt)-Date.parse(b.occurredAt) || a.sourceId.localeCompare(b.sourceId))
     .map(({kind,occurredAt,amount,sourceId,reversedAt})=>({kind,occurredAt,amount,...(reversedAt?{reversedAt}:{}),applied:applied.get(sourceId) ?? []}));
-  const dueNow=known?sumMoney(due):null;
+  const dueNow=known && state.billedExcess===0 && state.orderBalance>=0 ? sumMoney(due) : null;
   const pendingRenewal=state.pendingRenewal;
-  return {transactions,pendingRenewal,billedUnpaid:known?sumMoney(unpaid):null,dueNow,overdue:known?sumMoney(overdue):null,
+  return {transactions,pendingRenewal,billedUnpaid:known?sumMoney(unpaid):null,billedExcess:known?state.billedExcess:null,
+    dueNow,overdue:known?sumMoney(overdue):null,
     basis:dueNow===null?"review":dueNow===0?"none_due":!state.creditSettlement && pendingRenewal===0 && state.funding.due===dueNow
       && !state.renewals.some(renewal=>renewal.status==="pending_payment") ? "order_balance" : "different_balance"};
 }
@@ -514,10 +518,11 @@ export function cycleBillView(state: CycleBilling, bill: Issued, at:Date, mayCon
   const amount=state.periods[bill.sequence-1].amount, delta=sumMoney([amount,-collected,-corporateApplied,refunded]);
   const settled=delta===0 && !state.funding.unallocatedRefund && state.review==="allocation_pending";
   const known=state.review===undefined || settled;
-  const contact=mayContact && known && delta>0 && at>bill.dueAt && state.funding.due>=delta && !state.creditSettlement
+  const contact=mayContact && known && state.billedExcess===0 && delta>0 && at>bill.dueAt && state.funding.due>=delta && !state.creditSettlement
     && !state.contacts.has(bill.id) && !state.pendingRenewal && !state.renewals.some(r=>r.status==="pending_payment");
   return {billId:bill.id,sequence:bill.sequence,issuedAt:bill.issuedAt.toISOString(),dueAt:bill.dueAt.toISOString(),amount,
     ...(state.creditSettlement?{corporateApplied}:{}),
+    ...(known && delta<0?{excess:-delta}:{}),
     ...(state.correction && bill.revision<state.correction.revision?{issuedAmount:money(bill.amount)}:{}),
     ...(contact?{contactReminderId:contactKey(state.orderId,bill)}:{}),
     allocations,collected,refunded,unpaid:known?Math.max(0,delta):null,overdue:known?delta>0 && at>bill.dueAt:null,

@@ -31,6 +31,8 @@ export function cycleBalance(view: RentalCycleAgreement, money: (amount: number 
   const add = (cn: string, english: string, amount?: number | null) => facts.push({ label: en ? english : cn,
     value: typeof amount === "number" && Number.isFinite(amount) ? money(amount) : missing });
   add("已出账未付租金", "Unpaid billed rent", settlement?.billedUnpaid);
+  if (settlement?.billedExcess !== undefined || view.bills.some(row => row.collection === "excess"))
+    add("已出账各期超收合计", "Overpayments across bills", settlement?.billedExcess);
   add("其中已到期", "Due now", settlement?.dueNow);
   add("其中已逾期", "Overdue", settlement?.overdue);
   // 旧版可能在原单取消后仍返回原约定作为待收。只隐藏失效的催收提示，真实收退与解冻沿原账展示。
@@ -84,7 +86,10 @@ export function cycleBalance(view: RentalCycleAgreement, money: (amount: number 
     : "无需再补押金或预授权。核减和超收不代表已经退款，请按原单核对收退与解冻。")
     : settling ? (en ? "Check the deposit and preauthorization history before closing the order. Verify refunds separately."
       : "归还待结，请核对押金和预授权是否曾经足额，退款及解冻另核。") : rentNote;
-  return { facts, note, transactions, reminders };
+  const caution = settlement?.billedExcess || view.bills.some(row => row.collection === "excess")
+    ? (en ? " A period overpayment does not settle another period. Check the order balance separately."
+      : " 各期超收不能自动抵扣其他账期，也不能与整单超收相加。") : "";
+  return { facts, note: note + caution, transactions, reminders };
 }
 
 export function cycleBalanceText(view: RentalCycleAgreement, money: (amount: number | null) => string, at: (time: string) => string) {

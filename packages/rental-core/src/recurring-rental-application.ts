@@ -7,7 +7,7 @@ import { postgresUtc } from "./postgres-utc";
 import type { RentalIndustryEntitlement } from "./industry-entitlements";
 import { cycleClock, cycleQuote, type CycleSources, type CycleTx } from "./postgres-recurring-source";
 import { CycleAccess, cycleAllowed, cyclePermit, type CycleActor } from "./recurring-rental-access";
-import { cycleBillView, cycleBilling, cycleCloseout, cycleReminders, cycleSettlement, cycleStatementHeaders, enterpriseCycleBilling, type CycleBilling } from "./postgres-recurring-billing";
+import { contactKey, cycleBillView, cycleBilling, cycleCloseout, cycleReminders, cycleSettlement, cycleStatementHeaders, enterpriseCycleBilling, type CycleBilling } from "./postgres-recurring-billing";
 import { EnterpriseReaderAuditService } from "./postgres-enterprise-reader-audit";
 import { EnterpriseOrderReaderService } from "./postgres-enterprise-orders";
 import type { RentalEnterpriseCycleBillPage, RentalEnterpriseCycleBillQuery } from "./recurring-rental";
@@ -174,7 +174,7 @@ export class RecurringRentalApplication {
         if (input.collection!==undefined && input.collection!==view.collection || input.overdue!==undefined && input.overdue!==view.overdue) continue;
         const item={orderId:key.orderId,billId:bill.id,sequence:bill.sequence,currency:bill.currency,
           startAt:bill.startAt.toISOString(),endAt:bill.endAt.toISOString(),issuedAt:view.issuedAt,dueAt:view.dueAt,
-          amount:view.amount,issuedAmount:view.issuedAmount,collected:view.collected,refunded:view.refunded,corporateApplied:view.corporateApplied,
+          amount:view.amount,issuedAmount:view.issuedAmount,collected:view.collected,refunded:view.refunded,corporateApplied:view.corporateApplied,excess:view.excess,
           unpaid:view.unpaid,collection:view.collection,overdue:view.overdue,review:state.review};
         page.items.push(item);
         orders.get(key.orderId)!.push(item);
@@ -429,7 +429,8 @@ export class RecurringRentalApplication {
       view.bills=state.issued.map(b=>{
         const bill=cycleBillView(state,b,at,mayContact);
         if (financial) return bill;
-        return {...bill,allocations:[],collected:null,refunded:null,unpaid:null,overdue:null,collection:"unknown" as const};
+        const {billId,sequence,issuedAt,dueAt,amount,issuedAmount}=bill;
+        return {billId,sequence,issuedAt,dueAt,amount,issuedAmount,allocations:[],collected:null,refunded:null,unpaid:null,overdue:null,collection:"unknown" as const};
       });
       if (financial) {
         view.settlement=cycleSettlement(state,view.bills,at);
@@ -498,7 +499,7 @@ export class RecurringRentalApplication {
       if (input.planHash!==row.planHash || input.revision>row.revision) throw cycleConflict();
       const state=await cycleBilling(tx,this.store,actor,row,true);
       const bill=state.issued.find(b=>b.id===input.billId);
-      if (!bill) throw cycleConflict();
+      if (!bill || bill.revision>input.revision || contactKey(state.orderId,bill)!==input.reminderId) throw cycleConflict();
       const at=await cycleClock(tx), current=cycleBillView(state,bill,at,true);
       const reason=input.revision!==row.revision?"revision_changed":current.collection==="settled"?"bill_settled":
         state.contacts.has(bill.id)?"already_contacted":undefined;

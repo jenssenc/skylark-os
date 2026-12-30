@@ -3,6 +3,7 @@ import { BadRequestException, ConflictException } from "@nestjs/common";
 import { sqltag as sql } from "@prisma/client/runtime/library";
 import { z } from "zod";
 import { readFrozenInspectionTemplates } from "./inspection-template-snapshot";
+import { matchesRentalCategoryCode, readRentalCategoryCode } from "./category-identity";
 import { optionalUsageReading, usageDelta } from "./usage-reading";
 import type { RentalCycleProgress, RentalCyclePeriod } from "./recurring-rental";
 import type { WaitlistOrderProgress } from "./waitlist";
@@ -20,7 +21,7 @@ const observation=z.object({readings:z.array(reading).max(100),corrections:z.arr
 interface Inspection {
   id:string;revision:number;at:Date;stage:string;templateId:string;code:string;version:string;
   originals:unknown;readings:unknown;corrections:unknown;baselineId:string|null;
-  allocationId:string|null;receiptId:string|null;exchangeId:string|null;
+  allocationId:string|null;receiptId:string|null;exchangeId:string|null;assetId:string|null;bound:boolean|null;
 }
 
 // 更正只追加，当前值必须由原始观察沿原修正链得到；未知/换表不转为零消耗。
@@ -47,7 +48,7 @@ function validReading(row:Inspection,code:string,cutoff:number) {
 /** 同一协议快照批读。只取已冻结计量字段，返回的检查必须和实收入库行一起指向原分配。 */
 export async function cycleUsage(tx:CycleTx,{tenantId,workspaceId}:CycleScope,row:AgreementRow,
   facts:WaitlistOrderProgress,periods:readonly RentalCyclePeriod[],
-  replacements:ReadonlyMap<string,Replacement<unknown> & {category:string|null}>):Promise<Usage|undefined> {
+  replacements:ReadonlyMap<string,Replacement<unknown> & {category:string|null}>,changesComplete:boolean):Promise<Usage|undefined> {
   const {orderId,customerId,quoteId}=row;
   if (!orderId || !facts.pickups.length && !facts.warehouseReceipts.length && !["renting","return_inspection","settling","completed"].includes(facts.status)) return;
   const result:Usage={state:"incomplete",intervals:[]};
@@ -59,20 +60,22 @@ export async function cycleUsage(tx:CycleTx,{tenantId,workspaceId}:CycleScope,ro
     WHERE o."tenantId"=${tenantId} AND o."workspaceId"=${workspaceId} AND o.id=${orderId}
       AND o."customerId"=${customerId} AND o."quoteId"=${quoteId}`);
   if (!order) return result;
-  const frozen=(value:unknown)=>readFrozenInspectionTemplates(value,tenantId,order.category).filter(t=>t.enabled);
   const exchanged=new Map<string,Replacement<Templates>>();
   let templates:Templates;
   try {
+    const category=readRentalCategoryCode(order.category);
+    const frozen=(value:unknown)=>readFrozenInspectionTemplates(value,tenantId,category).filter(t=>t.enabled);
     templates=frozen(order.templates);
-    for (const [key,source] of replacements) if (source.category===order.category) {
+    for (const [key,source] of replacements) if (matchesRentalCategoryCode(source.category,category)) {
       exchanged.set(key,{allocationId:source.allocationId,templates:frozen(source.templates)});
     }
   }
   catch (error) { if (error instanceof ConflictException) return result; throw error; }
   const all=[...templates,...[...exchanged.values()].flatMap(r=>r.templates)];
+  const evidenceComplete=facts.evidenceComplete && changesComplete && exchanged.size===replacements.size;
   const metrics=[...new Set(all.flatMap(t=>t.fields.filter(f=>f.usageMetric).map(f=>f.code)))];
   if (!metrics.length) {
-    if (exchanged.size===replacements.size && row.plan.pricingBasis && !row.plan.pricingBasis.rates.some(r=>r.unit==="usage"))
+    if (evidenceComplete && row.plan.pricingBasis && !row.plan.pricingBasis.rates.some(r=>r.unit==="usage"))
       result.state="not_applicable";
     return result;
   }
@@ -82,24 +85,33 @@ export async function cycleUsage(tx:CycleTx,{tenantId,workspaceId}:CycleScope,ro
       i.results#>>'{__r1InspectionMeta,baselineInspectionId}' AS "baselineId",i.results#>>'{__r1InspectionMeta,exchangeId}' AS "exchangeId",
       i.results#>'{__r1InspectionMeta,usageReadings}' AS readings,i.results#>'{__r1InspectionMeta,usageCorrections}' AS corrections,
       (SELECT jsonb_object_agg(k,i.results->k) FROM jsonb_array_elements_text(${JSON.stringify(metrics)}::jsonb) AS keys(k)) AS originals,
-      a.id AS "allocationId",d.id AS "receiptId"
+      a.id AS "allocationId",a."assetId",d.id AS "receiptId",
+      CASE WHEN i.stage='pickup' THEN CASE WHEN a.metadata#>>'{pickupReceipt,basis}'='exchange'
+        THEN i.results#>'{__r1InspectionMeta,pickupItems}'=jsonb_build_array(jsonb_build_object('allocationId',a.id,'quantity',1,
+          'itemGroupId',a."itemGroupId",'assetId',a."assetId"))
+        ELSE i.results#>'{__r1InspectionMeta,pickupItems}'='[]'::jsonb AND NOT EXISTS (
+          SELECT 1 FROM rental_allocations other WHERE other."orderId"=i."orderId" AND other.id<>a.id
+            AND other.metadata#>>'{pickupReceipt,batchId}'=i.id) END
+      WHEN i.results#>'{__r1InspectionMeta,returnedItems}'='[]'::jsonb THEN a.metadata->'returnReceipt' IS NULL
+      WHEN jsonb_typeof(i.results#>'{__r1InspectionMeta,returnedItems}')='array' THEN
+        jsonb_array_length(i.results#>'{__r1InspectionMeta,returnedItems}')=1
+        AND i.results#>'{__r1InspectionMeta,returnedItems,0}' @> jsonb_build_object('allocationId',a.id,'quantity',1)
+        AND a.metadata#>>'{returnReceipt,batchId}'=d."returnBatchKey" END AS bound
     FROM rental_inspection_records i LEFT JOIN rental_stock_dispositions d ON i.stage='return' AND d."inspectionId"=i.id
       AND d."tenantId"=i."tenantId" AND d."workspaceId"=i."workspaceId" AND d."orderId"=i."orderId"
     LEFT JOIN rental_allocations a ON a."orderId"=i."orderId" AND a."assetId" IS NOT NULL AND a.quantity=1
       AND (i.stage='pickup' AND (i.id=a.metadata#>>'{pickupReceipt,batchId}' AND a.metadata#>>'{pickupReceipt,basis}' IN ('inspection','carrier_signature')
-          OR a.metadata#>>'{pickupReceipt,basis}'='exchange' AND i.results#>>'{__r1InspectionMeta,exchangeId}'=a.metadata#>>'{pickupReceipt,batchId}'
-            AND i.results#>'{__r1InspectionMeta,pickupItems}'=jsonb_build_array(jsonb_build_object('allocationId',a.id,'quantity',1,
-              'itemGroupId',a."itemGroupId",'assetId',a."assetId")))
+          OR a.metadata#>>'{pickupReceipt,basis}'='exchange' AND i.results#>>'{__r1InspectionMeta,exchangeId}'=a.metadata#>>'{pickupReceipt,batchId}')
         OR i.stage='return' AND a."assetId"=d."assetId" AND a."itemGroupId"=d."itemGroupId" AND d.quantity=1
           AND d."dedupeKey"=d."returnBatchKey"||':'||(a.metadata->>'reservationId')||':'||a.id)
     WHERE i."tenantId"=${tenantId} AND i."workspaceId"=${workspaceId} AND i."orderId"=${orderId}
       AND i.stage IN ('pickup','return') ORDER BY i."createdAt",i.id LIMIT 801`);
   if (records.length>800) return result;
-  return measuredIntervals(records,templates,exchanged,facts,periods);
+  return measuredIntervals(records,templates,exchanged,facts,periods,evidenceComplete);
 }
 
 function measuredIntervals(records:Inspection[],templates:Templates,exchanged:ReadonlyMap<string,Replacement<Templates>>,
-  facts:WaitlistOrderProgress,periods:readonly RentalCyclePeriod[]):Usage {
+  facts:WaitlistOrderProgress,periods:readonly RentalCyclePeriod[],evidenceComplete:boolean):Usage {
   const intervals:Usage["intervals"]=[], cutoff=Date.parse(facts.observedAt);
   const fields=(record:Inspection)=>{
     const frozen=record.exchangeId?exchanged.get(record.exchangeId)?.templates:templates;
@@ -110,7 +122,7 @@ function measuredIntervals(records:Inspection[],templates:Templates,exchanged:Re
   // 一次读数覆盖多件、两次实收共用领取基线或换入件缺专属模板时，不把同一增量归到任一件。
   const unique=new Map<string,Inspection|null>();
   for (const record of records) unique.set(record.id,unique.has(record.id)?null:record);
-  let complete=true;
+  let complete=evidenceComplete;
   for (const part of facts.pickups) {
     const {orderLineId,itemGroupId,sourceAllocationId,batchId}=part;
     const replacement=exchanged.get(batchId);
@@ -118,9 +130,10 @@ function measuredIntervals(records:Inspection[],templates:Templates,exchanged:Re
     if (batch.length!==1 || replacement && replacement.allocationId!==sourceAllocationId) {complete=false;continue;}
     const first=batch[0], last=records.filter(r=>r.stage==="return" && r.baselineId===first.id);
     const end=last[0];
-    if (!unique.get(first.id) || !itemGroupId || part.quantity!==1 || first.allocationId!==sourceAllocationId
+    if (!unique.get(first.id) || !first.bound || !first.assetId || !itemGroupId || part.quantity!==1 || first.allocationId!==sourceAllocationId
       || facts.pickups.filter(p=>p.batchId===batchId).length!==1 || last.length!==1 || !unique.get(end.id) || end.exchangeId!==first.exchangeId
-      || end.allocationId!==sourceAllocationId || first.at.getTime()!==Date.parse(replacement?part.pickedUpAt:part.recordedAt) || end.at<=first.at
+      || !end.bound || end.assetId!==first.assetId || end.allocationId!==sourceAllocationId
+      || first.at.getTime()!==Date.parse(replacement?part.pickedUpAt:part.recordedAt) || end.at<=first.at
       || !facts.warehouseReceipts.some(r=>r.receiptId===end.receiptId && r.allocation?.allocationId===sourceAllocationId
         && r.itemGroupId===itemGroupId && r.quantity===1 && r.allocation.orderLineId===orderLineId)) {complete=false;continue;}
     const startFields=fields(first),endFields=fields(end);

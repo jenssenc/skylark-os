@@ -12,6 +12,17 @@ export const cycleReviews = { original_changed: "原订单已变化，请先核�
   funding_pending: "原资金尚待核对", allocation_pending: "原款存在待分配份额" };
 export const cycleRenewalStates = { pending_payment: "待补款，尚未生效", effective: "续约已生效", cancelled: "续约已取消", expired: "续约已过期" };
 export const rentalCycleMessages: AdminMessages = {
+  "周期账单": "Recurring bills",
+  "返回账单": "Back to bills",
+  "所选账单": "Selected bill",
+  "所选账单已不可见，请返回账单重新核对。": "This bill is no longer available. Return to the bill list to check again.",
+  "当前范围不能查看周期账单": "Recurring bills are unavailable within your current scope",
+  "请核对账单筛选和应付区间": "Check your bill filters and due date range",
+  "应付区间": "Due date range",
+  "按应付时间核对": "Bills by due date",
+  "按设备时区筛选，包含起点，不含终点。": "Device time zone. The start time is included and the end time is excluded.",
+  "这批没有匹配的账单，请继续读取下一批。": "No matches in this batch. Continue to the next batch.",
+  "这批没有匹配的账单。": "No matching bills in this batch.",
   "追加账期更正": "Record a billing correction",
   "企业合同及付款主体": "Contracting company and payer",
   "原变更编号": "Original change ID",
@@ -20,6 +31,7 @@ export const rentalCycleMessages: AdminMessages = {
   "更正后租金": "Corrected rent",
   "更正登记时间": "Correction recorded at",
   "原出账金额": "Originally billed",
+  "本期超收": "Overpaid this period",
   "差额": "Difference",
   "账期更正记录": "Billing correction",
   "按原单已生效的变更追加更正，保留原出账金额。不会再次扣款或退款。": "Keep the original bill and record the change already applied to the order. No new payment or refund will be made.",

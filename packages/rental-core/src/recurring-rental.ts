@@ -184,6 +184,8 @@ export interface RentalCycleBill {
   collected: number | null; refunded: number | null; unpaid: number | null;
   /** 单列企业本单净核销，不并入个人实收。 */
   corporateApplied?:number;
+  /** 仅已核超收期返回，不表示已经退款或同意抵扣其他期间。 */
+  excess?:number;
   collection: "unknown" | "unpaid" | "partial" | "settled" | "excess";
   overdue: boolean | null;
   /** 只向可登记沟通的岗位返回，入账或撤权后以提交时复核为准。 */
@@ -200,6 +202,8 @@ export interface RentalCycleSettlement {
   };
   /** 已出账期的剩余租金、其中已到期、其中已逾期。待核不表示没有欠款。 */
   billedUnpaid: number | null;
+  /** 逐期超收之和，与整单超收不可相加。未核清前不给出可催缴的到期合计。 */
+  billedExcess?: number | null;
   dueNow: number | null;
   overdue: number | null;
   /** 原单总待收已包含待补续租款。该增量在续租实际生效前不归入已出账期。 */
@@ -228,7 +232,7 @@ export interface RentalCycleProgress {
     appliedAt:string;amounts?:{additional:number;refund:number;depositDelta:number;preauthorizationDelta:number}}>;
   changesComplete:boolean;
   /** 分次归还不重复领取，同日换出、换入也分列。无原件时不能从空列表推断已经交清。 */
-  handovers:{pickups:Array<{orderLineId:string;itemGroupId?:string;quantity:number;pickedUpAt:string}>;
+  handovers:{pickups:Array<{orderLineId:string;itemGroupId?:string;quantity:number;pendingReturnQuantity?:number;pickedUpAt:string}>;
     returns:Array<{orderLineId:string;itemGroupId?:string;quantity:number;returnedAt:string}>;
     warehouseReceipts:Array<{itemGroupId:string;quantity:number;receivedAt:string}>;evidenceComplete:boolean};
 }

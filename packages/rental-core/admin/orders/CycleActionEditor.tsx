@@ -13,7 +13,7 @@ import { cycleActions, cycleChannels, cycleOutcomes } from "./cycle-messages";
 import { cycleTime } from "./CyclePlan";
 import { OrderMoney } from "./OrderDetailSummary";
 
-export type CycleEdit = { action: Exclude<CycleAction, "draft">; view: RentalCycleAgreement };
+export type CycleEdit = { action: Exclude<CycleAction, "draft">; view: RentalCycleAgreement; billId?: string };
 type Fields = { reason?: string; billId?: string; sourceId?: string; amount?: number; confirmed: boolean }
   & Partial<Pick<RentalCycleContactInput, "channel" | "outcome">>;
 type Bill = RentalCycleAgreement["bills"][number];
@@ -141,7 +141,7 @@ export function CycleActionEditor({ edit, operation, current, onClose, onComplet
     <Alert type="info" title={change ? t("按原单已生效的变更追加更正，保留原出账金额。不会再次扣款或退款。")
       : action === "contact" ? t("仅登记已经发生的沟通，不会发送消息或扣款。")
       : t("出账引用原债权，分配只关联已核原款。付款与退款仍沿原订单办理。")} />
-    <Form form={form} layout="vertical" disabled={disabled} {...editor.formProps} onValuesChange={(changed, values) => {
+    <Form form={form} layout="vertical" disabled={disabled} initialValues={{ billId: edit.billId }} {...editor.formProps} onValuesChange={(changed, values) => {
       editor.formProps.onValuesChange?.(changed, values);
       if ("billId" in changed) form.setFieldValue("sourceId", undefined);
       if ("billId" in changed || "sourceId" in changed) form.setFieldValue("amount", undefined);
