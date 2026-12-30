@@ -32,7 +32,7 @@ import type {
 import { aiTaskAccessFromContext } from './task-owner-access';
 import { aiStepActionId } from './task-step-registration.repository';
 import { AiTaskExecutionBudgetError } from './task-execution-budget.ports';
-import type { TaskRunPlanRepository } from './runner/task-run-plan.repository';
+import { aiTaskRunPlanSchema, type TaskRunPlanRepository } from './runner/task-run-plan.repository';
 import { readCurrentAiTaskFirstEffectIn } from '../task-measured-effects';
 
 export type CommitOperationPrismaReader = Pick<
@@ -47,7 +47,8 @@ export type CoreOriginalCommitReceiptObservation<Output> = OriginalReceiptObserv
 export interface CoreOriginalCommitReceiptPort<Output> {
   resolveReconcileRead(capability: RuntimeCapabilityRef): RuntimeCapabilityRef | null;
   /** Current original-result ACL and exact original operation binding only;
-   * do not require a current approval, enabled write capability or live lease. */
+   * the Core verifies its original key/input/target and object/field read ACL
+   * through delivery. No current approval, enabled write or live lease required. */
   readOriginalReceipt(
     reference: OriginalCommitOperationReference,
     signal?: AbortSignal,
@@ -75,6 +76,8 @@ export interface PrismaOriginalCommitOperationPorts<Output> {
     tx?: Prisma.TransactionClient,
   ) => Promise<AiExecutionContext>;
   readonly coreReceipts: CoreOriginalCommitReceiptPort<Output>;
+  /** Optional held read participant. Receipt reads need no currentRun lease. */
+  readonly readTransactions?: AiTaskTransactionBoundary<Prisma.TransactionClient>;
   /** Supplied by the original Runner for new work only. Existing receipts
    * remain readable without an active lease or an enabled plan. */
   readonly currentRun?: Readonly<{
@@ -152,8 +155,8 @@ export function createPrismaOriginalCommitOperationSource<Output>(
     if (signal?.aborted) {
       throw new CapabilityChannelError('AI_ACCESS_DENIED', '原操作核验已中止');
     }
-    const wall = now();
     const context = structuredClone(await ports.resolveExecutionContext(reference.taskId, mode, tx));
+    const wall = now();
     const access = aiTaskAccessFromContext(context, reference.taskId, wall);
     if (!access.scope.tenantId || access.scope.tenantId !== reference.tenantId) {
       throw new CapabilityChannelError('AI_ACCESS_DENIED', '原操作租户范围与当前执行主体不一致');
@@ -189,6 +192,9 @@ export function createPrismaOriginalCommitOperationSource<Output>(
       where: { scopeId: task.scopeId, taskId: task.id, id: reference.runId },
       select: {
         id: true,
+        scopeId: true,
+        taskId: true,
+        executionPlan: { select: { scopeId: true, taskId: true, runId: true, planHash: true, payload: true } },
         status: true,
         revision: true,
         fencingToken: true,
@@ -207,6 +213,9 @@ export function createPrismaOriginalCommitOperationSource<Output>(
       },
       select: {
         id: true,
+        scopeId: true,
+        taskId: true,
+        runId: true,
         actionId: true,
         sequence: true,
         requestFingerprint: true,
@@ -219,8 +228,34 @@ export function createPrismaOriginalCommitOperationSource<Output>(
         resultRef: true,
       },
     });
-    if (!run || !step || reference.actionId !== undefined && step.actionId !== reference.actionId) {
+    if (!run || !step || run.id !== reference.runId || run.scopeId !== task.scopeId || run.taskId !== task.id
+      || step.id !== reference.stepId || step.scopeId !== task.scopeId || step.taskId !== task.id || step.runId !== run.id
+      || reference.actionId !== undefined && step.actionId !== reference.actionId) {
       throw new CapabilityChannelError('AI_RECONCILE_UNAVAILABLE', '原 Run/Step 与登记动作不匹配');
+    }
+    // Read the immutable original Run plan, never today's active plan or policy.
+    // The stored registration owns tool/capability versions even after replanning.
+    const saved = run.executionPlan;
+    let registration: Readonly<{ planHash: string; capabilityBound: boolean }> | null = null;
+    if (saved) {
+      const parsed = aiTaskRunPlanSchema.safeParse(saved.payload);
+      if (!parsed.success || saved.scopeId !== task.scopeId || saved.taskId !== task.id || saved.runId !== run.id
+        || parsed.data.taskId !== task.id || parsed.data.runId !== run.id || requestFingerprint(parsed.data) !== saved.planHash)
+        throw new CapabilityChannelError('AI_REVISION_CONFLICT', '原保存计划与收据登记不一致');
+      const original = parsed.data, definition = original.steps[step.sequence - 1];
+      if (!definition || definition.toolCode !== step.toolCode || definition.toolVersion !== step.toolVersion
+        || aiStepActionId(access.scope, task.id, definition.registrationRef) !== step.actionId)
+        throw new CapabilityChannelError('AI_REVISION_CONFLICT', '原步骤登记的工具、版本或动作键不一致');
+      const goal = original.goalPlan;
+      if (goal) {
+        const node = goal.graph.nodes.find(item => item.id === goal.graph.executionNodeIds[step.sequence - 1]);
+        if (goal.goal.frozenScope.tenantId !== access.scope.tenantId || goal.goal.frozenScope.workspaceId !== access.scope.workspaceId
+          || !node || node.binding.runId !== run.id || node.binding.registrationRef !== definition.registrationRef
+          || node.tool.code !== step.toolCode || node.tool.version !== step.toolVersion || node.effectLevel !== 'commit'
+          || node.capability.id !== reference.capability.id || node.capability.version !== reference.capability.version)
+          throw new CapabilityChannelError('AI_REVISION_CONFLICT', '原计划的能力版本与原提交步骤不一致');
+      }
+      registration = { planHash: saved.planHash, capabilityBound: goal !== undefined };
     }
     const consumption = await reader.aiApprovalConsumption.findFirst({
       where: {
@@ -229,6 +264,8 @@ export function createPrismaOriginalCommitOperationSource<Output>(
         actionId: step.actionId,
       },
       select: {
+        scopeId: true,
+        taskId: true,
         actionId: true,
         status: true,
         actionFingerprint: true,
@@ -236,16 +273,31 @@ export function createPrismaOriginalCommitOperationSource<Output>(
         approvalId: true,
         proposalId: true,
         proposalRevision: true,
+        resultRef: true,
       },
     });
     // AI registration identity and the Core business key have separate owners.
     // Their original approval-consumption row binds them; never equate the keys.
-    if (consumption && (consumption.actionId !== step.actionId
+    if (consumption && (consumption.scopeId !== task.scopeId || consumption.taskId !== task.id || consumption.actionId !== step.actionId
       || consumption.actionFingerprint !== step.requestFingerprint
       || consumption.businessIdempotencyKey !== reference.idempotencyKey))
       throw new CapabilityChannelError('AI_RECONCILE_UNAVAILABLE', '原批准消费与动作或业务幂等键不匹配');
 
-    return { context, access, wall, task, run, step, consumption };
+    // Mutable Task/Run/Step progress and leases do not invalidate an original
+    // receipt. Identity, registration and the original approval tuple must stay
+    // fixed; consumption transitions during a read require a fresh original read.
+    const originalBindingHash = requestFingerprint({ context: contextIdentity(context),
+      task: { id: task.id, scopeId: task.scopeId }, run: { id: run.id, scopeId: run.scopeId, taskId: run.taskId },
+      step: { id: step.id, scopeId: step.scopeId, taskId: step.taskId, runId: step.runId, sequence: step.sequence,
+        actionId: step.actionId, fingerprint: step.requestFingerprint, inputRef: step.inputRef,
+        toolCode: step.toolCode, toolVersion: step.toolVersion }, registration, consumption });
+    if (mode === 'read_step_terminal') {
+      const latest = structuredClone(await ports.resolveExecutionContext(reference.taskId, mode, tx));
+      if (contextIdentity(latest) !== contextIdentity(context)
+        || aiTaskAccessFromContext(latest, reference.taskId, now()).bindingKey !== access.bindingKey || signal?.aborted)
+        throw new CapabilityChannelError('AI_ACCESS_DENIED', '读取原登记期间当前读权已变化');
+    }
+    return { context, access, wall, task, run, step, consumption, registration, originalBindingHash };
   };
 
   async function readSnapshot(reference: OriginalCommitOperationReference, signal?: AbortSignal,
@@ -258,24 +310,30 @@ export function createPrismaOriginalCommitOperationSource<Output>(
         : await ports.coreReceipts.readOriginalReceipt(structuredClone(reference), signal),
     );
     const after = await inspectSnapshot(native ?? ports.db, reference, 'read_step_terminal', native, signal);
-    if (contextIdentity(before.context) !== contextIdentity(after.context)) {
-      throw new CapabilityChannelError('AI_REVISION_CONFLICT', '读取原操作期间执行主体发生变化');
+    if (before.originalBindingHash !== after.originalBindingHash
+      || requestFingerprint(requireReconcileCapability(reference.capability)) !== requestFingerprint(reconcileRead)) {
+      throw new CapabilityChannelError('AI_REVISION_CONFLICT', '读取原操作期间原登记、批准消费或读取绑定已变化');
     }
+    const basis = { reference: structuredClone(reference), reconcileRead, originalBindingHash: after.originalBindingHash };
 
     // 1. Business Core receipt is the single source of truth for committed business state.
     if (coreObservation.state === 'committed') {
+      if (after.consumption?.status === 'FAILED_NO_EFFECT')
+        throw new CapabilityChannelError('AI_REVISION_CONFLICT', '原批准消费的无副作用结论与 Core 已提交收据冲突');
+      if (!after.registration?.capabilityBound || !after.consumption
+        || after.consumption.status === 'COMMITTED' && !after.consumption.resultRef)
+        return Object.freeze({ ...basis, status: 'AI_RESULT_UNKNOWN' as const,
+          reason: '已发现 Core 原结果，但原能力版本或批准消费绑定尚不可核实，只能继续核原键' });
       return Object.freeze({
-        reference: structuredClone(reference),
+        ...basis,
         status: 'committed' as const,
-        reconcileRead,
         output: coreObservation.output,
       });
     }
     if (coreObservation.state !== 'not_found') {
       return Object.freeze({
-        reference: structuredClone(reference),
+        ...basis,
         status: 'AI_RESULT_UNKNOWN' as const,
-        reconcileRead,
         reason: coreObservation.reason || '业务 Core 原收据状态未决，禁止重复派发',
       });
     }
@@ -294,9 +352,8 @@ export function createPrismaOriginalCommitOperationSource<Output>(
       consumption !== null && consumption.status !== 'FAILED_NO_EFFECT'
     ) {
       return Object.freeze({
-        reference: structuredClone(reference),
+        ...basis,
         status: 'AI_RESULT_UNKNOWN' as const,
-        reconcileRead,
         reason: '原步骤或批准消费存在未核清的持久副作用标记，须按原键核对业务收据',
       });
     }
@@ -329,19 +386,19 @@ export function createPrismaOriginalCommitOperationSource<Output>(
     }
 
     return Object.freeze({
-      reference: structuredClone(reference),
+      ...basis,
       status: 'dispatchable' as const,
-      reconcileRead,
     });
   }
 
   const source: OriginalCommitOperationSource<Output> = {
     async read(reference, signal, transaction) {
       if (!transaction) return readSnapshot(reference, signal);
-      if (!isTransactionClient(transaction) || !currentRun || !isStrictAiTaskTransactionBoundary(currentRun.transactions)
+      const readTransactions = ports.readTransactions ?? currentRun?.transactions;
+      if (!isTransactionClient(transaction) || !readTransactions || !isStrictAiTaskTransactionBoundary(readTransactions)
         || typeof ports.coreReceipts.readOriginalReceiptIn !== 'function')
         throw new CapabilityChannelError('AI_ACCESS_DENIED', '缺少同一原 Native 的收据读口或任务参加者');
-      return withRequiredHeldAiTaskTransaction(currentRun.transactions, transaction, { kind: 'task', taskId: reference.taskId },
+      return withRequiredHeldAiTaskTransaction(readTransactions, transaction, { kind: 'task_control', taskId: reference.taskId },
         () => readSnapshot(reference, signal, transaction));
     },
 
@@ -350,7 +407,8 @@ export function createPrismaOriginalCommitOperationSource<Output>(
       if (requestFingerprint(reference) !== requestFingerprint(observation.reference))
         throw new CapabilityChannelError('AI_RECONCILE_UNAVAILABLE', '原操作观察定位已变化');
       const current = await source.read(reference, signal, transaction);
-      if (requestFingerprint(current.reconcileRead) !== requestFingerprint(observation.reconcileRead)
+      if (current.originalBindingHash !== observation.originalBindingHash
+        || requestFingerprint(current.reconcileRead) !== requestFingerprint(observation.reconcileRead)
         || observation.status === 'dispatchable' && current.status !== 'dispatchable'
         || observation.status === 'committed' && (current.status !== 'committed'
           || requestFingerprint(current.output) !== requestFingerprint(observation.output)))

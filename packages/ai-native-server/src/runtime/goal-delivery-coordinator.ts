@@ -228,6 +228,9 @@ export type OriginalCommitOperationReference = Readonly<{
 export type OriginalCommitOperationObservation<Output> = Readonly<{
   reference: OriginalCommitOperationReference;
   reconcileRead: RuntimeCapabilityRef;
+  /** Read-only original binding proof across read/assertCurrent; never a grant.
+   * Prisma sources include the persisted registration and approval consumption. */
+  originalBindingHash?: string;
 }> & (
   | Readonly<{ status: 'dispatchable' }>
   | Readonly<{ status: 'committed'; reconcileRead: RuntimeCapabilityRef; output: Output }>
@@ -276,7 +279,8 @@ export function createApprovedCommitDispatcher<Output = unknown>(ports: {
     if (!observation || requestFingerprint(observation.reference) !== requestFingerprint(reference)
       || !['dispatchable', 'committed', 'AI_RESULT_UNKNOWN'].includes(observation.status)
       || [observation.reconcileRead?.id, observation.reconcileRead?.version]
-        .some(value => typeof value !== 'string' || !value.trim() || value.length > 191))
+        .some(value => typeof value !== 'string' || !value.trim() || value.length > 191)
+      || observation.originalBindingHash !== undefined && !/^[a-f0-9]{64}$/u.test(observation.originalBindingHash))
       throw new CapabilityChannelError('AI_RECONCILE_UNAVAILABLE', '原操作定位或收据不匹配');
     await ports.originalOperations.assertCurrent(structuredClone(reference), structuredClone(observation), signal, transaction);
     if (signal?.aborted) throw new CapabilityChannelError('AI_ACCESS_DENIED', '读取原操作已中止');
