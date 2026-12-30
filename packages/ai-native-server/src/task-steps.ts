@@ -6,7 +6,7 @@ import { AiTaskRepositoryError } from './task-errors';
 import { TaskStepRegistrationRepository, type AiStepRegistrationAuthority, type AiStepReplayAuthority } from './runtime/task-step-registration.repository';
 import { TaskStepTransitionRepository, type AiStepTransitionAuthority } from './runtime/task-step-transition.repository';
 import { isPublicAiStepState } from './runtime/task-step-state-validation';
-import type { AiStepStateDraft } from '@rental-os/platform-contracts/ai-task';
+import type { AiStepStateDraft, AiStepStatusDraft, AiTaskEventDraft } from '@rental-os/platform-contracts/ai-task';
 import { createAiTaskRunnerRepositoryPorts, type AiTaskRunnerRepositoryAdapters } from './runtime/runner/ai-task-runner.repository-adapter';
 import type { AiTaskRepositoryAuthority } from './task-persistence';
 
@@ -23,6 +23,36 @@ export { TaskStepEvidenceAuthority } from './runtime/runner/task-step-evidence.a
 /** Existing hosts bind their own registration, transition and confirmation repositories. */
 export { createAiTaskRunnerRepositoryPorts, type AiTaskRunnerRepositoryCommandFactory,
   type AiTaskRunnerConfirmationCheckpointPort, type AiTaskRunnerRepositoryAdapters } from './runtime/runner/ai-task-runner.repository-adapter';
+
+/** Name the receipt at the formal boundary so downstream declaration emit never
+ * needs a private repository path to express an inferred registration method. */
+export interface IndependentAiTaskStepRegistrations {
+  register(value: unknown, existingOnly?: boolean): Promise<{
+    stepId: string; runId: string; sequence: number; stepRevision: number; taskRevision: number;
+  } & ({ replayed: true; event: null; runRevision: null } | {
+    replayed: false; event: Extract<AiTaskEventDraft, { type: 'step.registered' }>; runRevision: number;
+  })>;
+  readReplay(value: unknown): Promise<{
+    stepId: string; runId: string; sequence: number; stepRevision: number; taskRevision: number;
+    status: AiStepStatusDraft; resultRef: string | null; errorCode: string | null;
+  }>;
+}
+
+/** Original independent-host registration and receipt reads, with a fixed
+ * customer-only client policy. This port exposes no borrowed-transaction write. */
+export function createIndependentAiTaskStepRegistrations(input: {
+  db: Pick<PrismaClient, '$transaction'>;
+  registration: AiStepRegistrationAuthority;
+  clock: () => Date;
+  newId?: () => string;
+  replay?: AiStepReplayAuthority;
+  transactions: Pick<AiTaskTransactionBoundary<Prisma.TransactionClient>, 'withAiTaskTransaction'>;
+  admitsTool(toolCode: string, toolVersion: string): boolean;
+  nativeScope?: boolean;
+}): IndependentAiTaskStepRegistrations {
+  return TaskStepRegistrationRepository.forCustomerClient(input.db, input.registration, input.clock, input.newId, input.replay,
+    input.transactions, input.admitsTool, input.nativeScope ?? false);
+}
 
 export function createPublicAiTaskSteps(input: {
   db: Pick<PrismaClient, '$transaction'>;

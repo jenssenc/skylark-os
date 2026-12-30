@@ -44,6 +44,7 @@
 - `task-resource-ledger` 的公共工厂以同一严格事务边界维护 Task 的累计步骤数、调用数、活动耗时和输出字节，参数不能关闭 strict 校验。注入当前 Scope、已保存的计划上限及原计量证据，新工作与原结清分别核权。独立宿主使用 `createIndependentAiTaskResourceLedger`，保留原 `nativeScope` 模式（缺省 `false`），不按事务对象推断；恢复计时携带原 `recoveryRunId`，不接入公共协作预算或读取观察。Gateway 继续拥有模型金额账。
 - `task-runner-resources` 将原计划、准备、预占和计量接到 `createPersistentAiTaskRunner` 的 `plan` 与 `resources`。使用同一严格事务边界和当前请求的 `resourceScopes`，通过 `bindEffectEvidence` 绑定原计量证据。领取恢复与释放租约也使用当次 Task 事务权威。实际工具、步骤转换与唯一 Gateway 仍由宿主显式登记。`taskPreparationDefinitionSchema` 只核准备定义和额度上限。执行仍须核实原 Run、当前政策和有效租约。
 - `task-steps` 将原 Step 登记、转换和回执接到同一 Runner。实例要求宿主的原证据、当前动作与收据权限、明确发布的工具及版本。写入复用原事务和原 CAS，重开只观察已登记 Step；提交后撤权保留原操作待核对。
+- 同一出口的 `createIndependentAiTaskStepRegistrations` 只提供原登记和 `readReplay`，固定独立宿主的客户专用客户端身份策略；此策略与 `nativeScope`（缺省 `false`）分开，不按事务边界推断。登记仅转发两参，不接收外部事务；缺原 Step 不补登记，失应答只核原键。公共严格工厂仍核真实 strict boundary，`registerPendingOn` 只使用同一边界已持有的原事务；这些检查不能由参数关闭。公共包、兼容包与所选宿主须同一提交配套制备。
 - `task-transitions` 的 `taskTransitionProjection` 只依据宿主读取的事实计算修订、租约条件、原计量查询和事件字段。它不持有数据库连接，也不授予执行权。宿主须在原事务内加锁，重新核对当前权限，检查实际更新行数并写入原事件。
 - 独立宿主可经 `task-runner-resources` 复用已保存计划政策、准备计量、非业务 charge、原准备来源，以及计划载荷和证明校验。载荷、摘要、计量及准备原行／前代值校验不读写数据库；前代需要核原计划时仍由宿主在原事务位置读取，保留原短路。证明仍调用原授权端口，不授予新的读写权限。查询、保存、具体 Step 复核和发布由原宿主办理。兼容服务、公共包与所选宿主须按同一提交配套制备，旧公共包不能单独承接新兼容服务。
 - `task-measured-effects` 在实际调用前保存原开始标记，测量原注册工具的活动时间与正文 UTF-8 字节，并与同一 Runner 资源账结清。恢复只读原 Artifact。模型步骤须接原 Gateway 调用准备与同一账本的 `readDispatch`，该模块不会选供应商或派发模型。
