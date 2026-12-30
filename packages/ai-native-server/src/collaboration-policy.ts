@@ -90,6 +90,16 @@ export function assertAiCollaborationPolicyPlan(policy: AiCollaborationPolicyCon
     || plan.nodes.some(node => !policy.roles[node.role]?.enabled
       || node.generation === 2 && (node.role === 'coordinator' || !policy.supplementsPerRole)
       || !node.required && !policy.roles[node.role].allowOptionalFailure)) throw invalid();
+  // 首期每个节点有一次分析，负责人另有一步原待办。按整张图核初版和补充版，
+  // 不把已保留的节点再扣一次；实际用量与未决占用仍由原 Run、Gateway 同事务裁定。
+  const calls = plan.nodes.length, professionals = calls - 1;
+  const { resources, model } = policy;
+  if (policy.roles.coordinator.resources.steps < 2
+    || resources.total.steps < calls + 1 || resources.total.calls < calls
+    || resources.professionals.steps < professionals || resources.professionals.calls < professionals
+    || model.maximumReservations < calls
+    || model.total.unit === 'calls' && model.total.value < calls
+    || model.professionals.unit === 'calls' && model.professionals.value < professionals) throw unavailable();
 }
 
 /** Uses the policy on the already locked original root; does not look up live

@@ -490,8 +490,42 @@ export function createPublicAiCollaborationPersistence(input: {
     const row = await locked(tx, command.collaborationId, 'transition_task');
     const plan = await planOn(tx, row), grant = await currentGrant(tx, row);
     const node = plan?.nodes.find(item => item.nodeId === command.nodeId);
-    if (!node) throw conflict();
-    return { row, grant, node, source: await nodeInputOn(tx, row, node) };
+    if (!plan || !node) throw conflict();
+    return { row, grant, plan, node, source: await nodeInputOn(tx, row, node) };
+  }
+
+  // 登记后可能跨进程等待。只在新派发前核原依赖，不用 Task 成功代替原 Run
+  // 与计量结清，也不让失去新工作资格的任务无法回查原操作。
+  async function assertDispatchPlanOn(tx: Tx, row: Collaboration, plan: AiCollaborationPlan, node: AiCollaborationPlanNode) {
+    const policy = readAiCollaborationOriginalPolicy(row);
+    assertAiCollaborationPolicyPlan(policy, plan);
+    if (!node.dependsOn.length) return;
+    const where = { scopeId: row.scopeId, collaborationId: row.id, nodeId: { in: [...node.dependsOn] } };
+    const assigned = await tx.aiCollaborationDispatch.findMany({ where, include: { task: { select: {
+      ...rootTaskEvidence, status: true, archivedAt: true, audience: true, ownerKind: true, scopeKind: true,
+      sceneCode: true, sceneVersion: true, scope: { select: { tenantId: true, workspaceId: true } }
+    } } } });
+    const sources = await tx.aiCollaborationPlanNode.findMany({ where: { ...where, planRevision: row.planRevision } });
+    const completed = await tx.aiRun.findMany({ where: { scopeId: row.scopeId, taskId: { in: assigned.map(item => item.taskId) },
+      actorKind: 'USER', actorId: row.ownerId, status: 'SUCCEEDED', endedAt: { not: null } },
+      distinct: ['taskId'], select: { taskId: true } });
+    for (const id of node.dependsOn) {
+      const parent = plan.nodes.find(item => item.nodeId === id);
+      const dispatch = assigned.find(item => item.nodeId === id);
+      const source = sources.find(item => item.nodeId === id);
+      if (!parent || !dispatch || !source || source.taskKey !== parent.taskKey || source.dispatchKey !== parent.dispatchKey
+        || dispatch.dispatchKey !== parent.dispatchKey || dispatch.planRevision > row.planRevision
+        || dispatch.inputHash !== source.inputHash || dispatch.inputRevision !== source.inputRevision) throw conflict();
+      const task = dispatch.task;
+      if (task.id !== dispatch.taskId || task.status !== 'SUCCEEDED' || task.archivedAt || task.ownerKind !== 'USER'
+        || task.audience !== 'OPERATOR' || task.scopeKind !== row.scopeKind || task.sceneCode !== row.templateId
+        || task.sceneVersion !== String(row.templateVersion)) throw conflict();
+      assertTaskInput(row, parent, source, task);
+      if (!completed.some(run => run.taskId === task.id)
+        || await aiTaskHasUnresolvedEffects(tx, row.scopeId, task.id, { kind: 'TENANT',
+          tenantId: task.scope.tenantId, workspaceId: task.scope.workspaceId })
+        || !await isStoppedRunAccountedOn(tx, row, task.id, policy.resources.total)) throw conflict();
+    }
   }
 
   /** 持有租户 scope 和根锁后核对。原步骤、未决占用与运行租约各自构成在途证据。
@@ -952,7 +986,7 @@ export function createPublicAiCollaborationPersistence(input: {
       return transact(command.collaborationId, async tx => {
         const row = await locked(tx, command.collaborationId, 'read_metadata');
         const plan = await planOn(tx, row), node = plan?.nodes.find(item => item.nodeId === command.nodeId);
-        if (!node) throw conflict();
+        if (!plan || !node) throw conflict();
         const original = await tx.aiCollaborationDispatch.findUnique({ where: { scopeId_collaborationId_nodeId: {
           scopeId: row.scopeId, collaborationId: row.id, nodeId: command.nodeId
         } } });
@@ -1025,7 +1059,10 @@ export function createPublicAiCollaborationPersistence(input: {
         if (row.revision !== command.expectedRevision || row.planRevision !== command.planRevision
           || original.fence !== BigInt(command.expectedFence)
           || original.holderId !== command.holderId && original.leaseExpiresAt > now) throw conflict();
-        if (purpose === 'new_work') await assertDispatchCapacity(tx, row, original.taskId, now);
+        if (purpose === 'new_work') {
+          await assertDispatchPlanOn(tx, row, plan, node);
+          await assertDispatchCapacity(tx, row, original.taskId, now);
+        }
         if (approvalCheck && taskRevision) {
           // 同一原生事务完成复权、恢复和领取。任何一步不成立，任务仍停在原审批等待点。
           const caller = await authority.actionOn(tx, row.id, 'transition_task');
@@ -1169,7 +1206,7 @@ export function createPublicAiCollaborationPersistence(input: {
       const command = parse(dispatchCommand, value);
       return transactions.withHeldAiTaskTransaction(tx, { kind: 'task_control', taskId: command.collaborationId }, async () => {
         await input.assertDataAvailable(tx);
-        const { row, grant, node, source } = await dispatchInputOn(tx, command);
+        const { row, grant, plan, node, source } = await dispatchInputOn(tx, command);
         const child = await locate(tx, command.taskId, 'transition_task');
         assertTaskInput(row, node, source, child.task);
         const previous = await tx.aiCollaborationDispatch.findUnique({ where: { scopeId_collaborationId_nodeId: {
@@ -1181,13 +1218,7 @@ export function createPublicAiCollaborationPersistence(input: {
           return { taskId: previous.taskId, dispatchKey: previous.dispatchKey, fence: String(previous.fence), replayed: true };
         }
         if (row.revision !== command.expectedRevision || row.planRevision !== command.planRevision) throw conflict();
-        // Dependencies are original Tasks. Unknown, input waits and approval
-        // waits cannot be treated as completed by a collaboration row.
-        const dependencies = await tx.aiCollaborationDispatch.findMany({ where: {
-          scopeId: row.scopeId, collaborationId: row.id, nodeId: { in: [...node.dependsOn] }
-        }, include: { task: { select: { status: true } } } });
-        if (dependencies.length !== node.dependsOn.length
-          || dependencies.some(item => item.task.status !== 'SUCCEEDED')) throw conflict();
+        await assertDispatchPlanOn(tx, row, plan, node);
         await assertDispatchCapacity(tx, row, child.task.id, clock());
         const until = Math.min(command.leaseExpiresAt.getTime(), grant.expiresAt.getTime(), row.expiresAt.getTime());
         if (!Number.isFinite(until) || until <= clock().getTime()
