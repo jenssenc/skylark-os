@@ -15,6 +15,7 @@
         </view>
       </view>
       <view wx:if="{{funding}}" class="card"><view class="subtitle">原单资金</view><text selectable="true">{{funding}}</text></view>
+      <view wx:if="{{balance}}" class="card"><view class="subtitle">到期租金与收退明细</view><text selectable="true">{{balance}}</text></view>
       <view class="card"><view class="subtitle">原周期账单</view><view wx:if="{{!bills.length}}" class="note">本次未返回已出账记录。</view>
         <view wx:for="{{bills}}" wx:key="id" class="entry"><view class="strong">{{item.title}}</view><text selectable="true">{{item.text}}</text></view></view>
       <button wx:if="{{orderId && canOrder}}" class="btn btn--primary" bindtap="onOrder">核对原订单</button>

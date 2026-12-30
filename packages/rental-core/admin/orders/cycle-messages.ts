@@ -4,12 +4,32 @@ export const cycleStatuses = { draft: "协议草稿", withdrawn: "协议已撤�
 export const cyclePricing = { installments: "整段租金分期收款", per_cycle: "逐周期形成租金" };
 export const cycleCadences = { fixed_days: "固定日数", calendar_month: "自然月", calendar_quarter: "自然季",
   monthly_anniversary: "起租日按月周年", yearly_anniversary: "起租日按年周年" };
-export const cycleActions = { draft: "保存协议草稿", withdraw: "撤回协议草稿", issue: "登记本期出账", allocate: "分配原款到本期" };
+export const cycleActions = { draft: "保存协议草稿", withdraw: "撤回协议草稿", issue: "登记本期出账", allocate: "分配原款到本期", contact: "登记逾期沟通" };
+export const cycleChannels = { phone: "电话沟通", in_person: "当面沟通" };
+export const cycleOutcomes = { reached: "已联系", unanswered: "未接听", disputed: "客户有异议" };
 export const cycleCollections = { unknown: "收款待核", unpaid: "本期未收款", partial: "本期部分收款", settled: "本期已结清", excess: "本期超收待处理" };
 export const cycleReviews = { original_changed: "原订单已变化，请先核对原单", original_cancelled: "原订单已撤单，保留原账期与收退记录",
   funding_pending: "原资金尚待核对", allocation_pending: "原款存在待分配份额" };
 export const cycleRenewalStates = { pending_payment: "待补款，尚未生效", effective: "续约已生效", cancelled: "续约已取消", expired: "续约已过期" };
 export const rentalCycleMessages: AdminMessages = {
+  "登记逾期沟通": "Log overdue follow-up",
+  "逾期沟通记录": "Overdue follow-up history",
+  "沟通方式": "Contact method",
+  "沟通结果": "Contact outcome",
+  "电话沟通": "Phone call",
+  "当面沟通": "In person",
+  "已联系": "Reached",
+  "未接听": "No answer",
+  "客户有异议": "Customer disputed the bill",
+  "登记时未付": "Unpaid when logged",
+  "逾期账单或沟通条件已变化，请重新核对。": "The overdue bill or follow-up conditions have changed. Check again.",
+  "仅登记已经发生的沟通，不会发送消息或扣款。": "Record a past contact only. This will not send a message or collect payment.",
+  "到期租金与收退明细": "Rent due, payments and refunds",
+  "此笔收退尚无已核分配。": "No confirmed allocation for this transaction.",
+  "账期提醒": "Billing reminders",
+  "本期可分配上限": "Most that can be applied to this period",
+  "退款对应的原收款": "Original payment for this refund",
+  "请填写精确到分且不超过本期可分配上限的金额": "Use up to two decimals and stay within the allocation limit for this period.",
   "原报价费率": "Quoted rate",
   "计费步长（分钟）": "Billing increment (minutes)",
   "最低计费单位数": "Minimum billable units",

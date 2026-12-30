@@ -17,6 +17,7 @@
       <view class="card"><view class="subtitle">计价与优惠依据</view><text selectable="true">{{detail.pricing}}</text></view>
       <view class="card"><view class="subtitle">原账期计划</view><view wx:for="{{detail.periods}}" wx:key="key" class="entry"><view class="strong">{{item.title}}</view><text selectable="true">{{item.text}}</text></view></view>
       <view wx:if="{{detail.funding}}" class="card"><view class="subtitle">原单资金</view><text selectable="true">{{detail.funding}}</text></view>
+      <view wx:if="{{detail.balance}}" class="card"><view class="subtitle">到期租金与收退明细</view><text selectable="true">{{detail.balance}}</text></view>
       <view class="card"><view class="subtitle">原周期账单</view><view wx:if="{{!detail.bills.length}}" class="note">本次未返回已出账记录。</view>
         <view wx:for="{{detail.bills}}" wx:key="key" class="entry"><view class="strong">{{item.title}}</view><text selectable="true">{{item.text}}</text></view></view>
       <view wx:if="{{detail.renewalNote || detail.renewals.length}}" class="card"><view class="subtitle">续约申请</view>

@@ -19,6 +19,7 @@ export { createRentalWebsiteWaitlistClient } from "../waitlist";
 export type * from "../../src/waitlist";
 export { createRentalWebsiteCycleClient } from "../recurring-rental";
 export { cycleQuoteBreakdown } from "../cycle-pricing";
+export { cycleBalance } from "../cycle-balance";
 export type * from "../../src/recurring-rental";
 export { createRentalWebsiteSessionClient, type RentalWebsiteSessionRequest } from "./session";
 export { createRentalWebsiteAuthClient, createRentalWebsiteAccountClient } from "./auth";

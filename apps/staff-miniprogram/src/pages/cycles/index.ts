@@ -1,6 +1,6 @@
 /** 员工按当前地点核对原周期协议、账单与原单。本人确认保留在客户侧，财务字段按原投影展示。 */
 import type { RentalCycleAgreement, RentalCyclePeriod } from "@rental-os/rental-core/clients/staff";
-import { cycleQuoteText } from "@rental-os/rental-core/clients/staff";
+import { cycleBalanceText, cycleQuoteText } from "@rental-os/rental-core/clients/staff";
 import { canReadCycles, cycles } from "../../api/cycles";
 import { contextEvents, currentLocation, loadContext } from "../../core/context";
 import { describeError } from "../../core/errors";
@@ -17,7 +17,7 @@ const collections = { unknown: "收款待核", unpaid: "本期未收款", partia
 const reviews = { original_changed: "原订单已变化，请核对原单", original_cancelled: "原单已撤，账期及收退记录继续保留",
   funding_pending: "原资金尚待核对", allocation_pending: "原款存在待分配份额" };
 const idValid = (value: unknown): value is string => typeof value === "string" && /^[A-Za-z0-9_.:-]{1,191}$/u.test(value);
-const initial = () => ({ loading: false, error: "", title: "", facts: "", items: "", funding: "", review: "", location: "", orderId: "",
+const initial = () => ({ loading: false, error: "", title: "", facts: "", items: "", funding: "", balance: "", review: "", location: "", orderId: "",
   rows: [] as Array<{ id: string; title: string; text: string }>, periods: [] as Array<{ key: string; title: string; text: string }>,
   renewalNote: "", renewals: [] as Array<{ id: string; title: string; facts: string; periods: Array<{ key: string; title: string; text: string }> }>,
   bills: [] as Array<{ id: string; title: string; text: string }>, page: 1, pages: 0, loaded: false, canOrder: false });
@@ -95,6 +95,7 @@ Page({
         "责任约定 " + plan.terms.liability, "终止约定 " + plan.terms.termination,
         "周期计划租金 " + money(plan.rent), "原报价应付 " + money(plan.payable), "押金 " + money(plan.deposit), "预授权 " + money(plan.preauthorization)].join("\n"),
       items: [...pricing.lines.map(row => row.text), pricing.summary].join("\n\n"),
+      balance: can("rental-os:finance:view") ? cycleBalanceText(view, money, at) : "",
       funding: view.funding && can("rental-os:finance:view") ? ["原单累计实收 " + money(view.funding.collected), "原单累计实退 " + money(view.funding.refunded),
         "原单未付 " + money(view.funding.due), "原单持有押金 " + money(view.funding.depositHeld), "原单持有预授权 " + money(view.funding.preauthorizationHeld),
         view.funding.pending && "原资金尚待核对"].filter(Boolean).join("\n") : "",

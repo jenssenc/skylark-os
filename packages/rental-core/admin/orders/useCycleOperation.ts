@@ -2,13 +2,13 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useLocale } from "@rental-os/platform-admin/locale";
 import { createRentalStaffCycleApi, type RentalCycleOriginal, type RentalCycleReceipt } from "@rental-os/rental-core/clients/staff";
-import { CYCLE_BILL, CYCLE_MANAGE, CYCLE_RECONCILE, CYCLE_VIEW } from "@rental-os/rental-core";
+import { CYCLE_BILL, CYCLE_CONTACT, CYCLE_MANAGE, CYCLE_RECONCILE, CYCLE_VIEW } from "@rental-os/rental-core";
 import { rentalOrderSessionIdentity, rentalOrderSessionScope, useRentalOrderContext } from "./page-context";
 
-export type CycleAction = Extract<RentalCycleReceipt["action"], "draft" | "withdraw" | "issue" | "allocate">;
+export type CycleAction = Extract<RentalCycleReceipt["action"], "draft" | "withdraw" | "issue" | "allocate" | "contact">;
 export type CycleReference = { action: CycleAction; operationId: string; planHash: string;
   agreementId?: string; revision?: number; sequence?: number; billId?: string };
-const actions: CycleAction[] = ["draft", "withdraw", "issue", "allocate"];
+const actions: CycleAction[] = ["draft", "withdraw", "issue", "allocate", "contact"];
 export const cycleId = (id: unknown): id is string => typeof id === "string" && /^[A-Za-z0-9_.:-]{1,191}$/u.test(id);
 function parse(value: unknown): CycleReference | null {
   const ref = value as CycleReference | null;
@@ -17,7 +17,7 @@ function parse(value: unknown): CycleReference | null {
   if (ref.action === "draft") return Object.keys(ref).length === 3 ? ref : null;
   if (!cycleId(ref.agreementId) || !Number.isSafeInteger(ref.revision) || !ref.revision || ref.revision < 1) return null;
   if (ref.action === "issue") return Object.keys(ref).length === 6 && Number.isSafeInteger(ref.sequence) && !!ref.sequence && ref.sequence > 0 ? ref : null;
-  if (ref.action === "allocate") return Object.keys(ref).length === 6 && cycleId(ref.billId) ? ref : null;
+  if (ref.action === "allocate" || ref.action === "contact") return Object.keys(ref).length === 6 && cycleId(ref.billId) ? ref : null;
   return Object.keys(ref).length === 5 ? ref : null;
 }
 
@@ -44,6 +44,7 @@ export function useCycleOperation(scope: string, onDenied: () => void) {
     if (action === "issue" || action === "allocate") required.push(action === "issue" ? CYCLE_BILL : CYCLE_RECONCILE,
       "rental-os:finance:view", "rental-os:order:settle");
     if (action === "allocate") required.push("rental-os:finance:reconcile");
+    if (action === "contact") required.push(CYCLE_CONTACT, "rental-os:finance:view", "rental-os:order:operate");
     return required.every(code => current.hasPermission(code));
   };
   const check = (action?: CycleAction) => {
@@ -84,9 +85,10 @@ export function useCycleOperation(scope: string, onDenied: () => void) {
         const saved = read(), ref = submission?.reference ?? saved.pending;
         if (!lock || saved.blocked || !ref || !parse(ref) || (submission ? !!saved.pending : JSON.stringify(ref) !== JSON.stringify(pending.pending)))
           throw new Error(t("原操作已变化，请重新核对"));
+        check(ref.action);
         if (submission) { submission.check(); references.retain(storage, key, ref); redraw(n => n + 1); }
         const result = await protect(() => submission ? submission.send() : api.original(ref.operationId));
-        check();
+        check(ref.action);
         if (result.state !== "committed" || result.operationId !== ref.operationId || result.action !== ref.action
           || !cycleId(result.agreementId) || result.planHash !== ref.planHash
           || result.revision !== (ref.action === "draft" ? 1 : ref.revision! + 1)

@@ -1,6 +1,6 @@
 /** 本人周期方案与账单只展示服务端原值，押金、租金及实收各自列示。 */
 import type { RentalCycleAgreement, RentalCyclePeriod, RentalCycleRenewalPreview } from "@rental-os/rental-core/clients/website";
-import { cycleQuoteBreakdown } from "@rental-os/rental-core/clients/website";
+import { cycleBalance, cycleQuoteBreakdown } from "@rental-os/rental-core/clients/website";
 import { originalBookingUnitLabel } from "../features/ai-native/booking-handoff";
 import { useSite } from "../SiteContext";
 import { knownMoney } from "../data/money";
@@ -60,6 +60,7 @@ export function CycleDetails({ view }: { view: RentalCycleAgreement }) {
   const at = (value: string) => cycleDate(value, plan.timeZone, en);
   const pair = (label: string, value: string | number) => <p>{label} · {value}</p>;
   const basis = cycleQuoteBreakdown(plan);
+  const balance = cycleBalance(view, money, at, en);
   return <>
     <section className="wait-item">
       <h3>{statuses[view.status]?.[index] ?? missing} · {view.agreementId}</h3>
@@ -146,6 +147,17 @@ export function CycleDetails({ view }: { view: RentalCycleAgreement }) {
       {pair(en ? "Deposit held" : "原单持有押金", money(view.funding.depositHeld))}
       {pair(en ? "Preauthorization held" : "原单持有预授权", money(view.funding.preauthorizationHeld))}
       {view.funding.pending && <p role="status">{en ? "Original funding needs verification" : "原资金尚待核对"}</p>}
+    </section>}
+    {balance && <section className="wait-item">
+      <h3>{en ? "Rent due, payments and refunds" : "到期租金与收退明细"}</h3>
+      <div className="wait-grid">{balance.facts.map(item => <p key={item.label}>{item.label} · {item.value}</p>)}</div>
+      <p role="status">{balance.note}</p>
+      {balance.reminders.map((label, i) => <p key={i}>{label}</p>)}
+      {balance.transactions.map((row, i) => <details className="wait-item" key={i}>
+        <summary>{row.title}</summary>
+        {row.entries.length ? row.entries.map(entry => <p key={entry}>{entry}</p>)
+          : <p>{en ? "No confirmed allocation for this transaction." : "此笔收退尚无已核分配。"}</p>}
+      </details>)}
     </section>}
     <section className="wait-item"><h3>{en ? "Original period bills" : "原周期账单"}</h3>
       {!view.bills.length && <p>{en ? "No issued bills were returned." : "本次未返回已出账记录。"}</p>}

@@ -7,12 +7,13 @@ import { CoreList, CorePage, QueryState, useCorePageHost } from "@rental-os/plat
 import { useLocale } from "@rental-os/platform-admin/locale";
 import { ActionButton, Alert, Button, DataTableStatus, DataTableText, Input, ListFilterBar, ListFilterItem, ListSection,
   RecordDetailStack, RecordFacts, Select, Table, useCompactList } from "@rental-os/platform-admin/ui";
-import type { RentalCycleAgreement, RentalCycleListQuery, RentalCycleReceipt } from "@rental-os/rental-core";
-import { availableCycleSources, CycleActionEditor, type CycleEdit } from "./CycleActionEditor";
+import { formatRentalMoney, type RentalCycleAgreement, type RentalCycleListQuery, type RentalCycleReceipt } from "@rental-os/rental-core";
+import { cycleBalance } from "@rental-os/rental-core/clients/staff";
+import { availableCycleSources, canLogContact, CycleActionEditor, type CycleEdit } from "./CycleActionEditor";
 import { CycleDraftForm } from "./CycleDraftForm";
 import { CyclePlan, CycleRenewals, cycleTime, useCycleExpired } from "./CyclePlan";
 import { detailStatusLabels } from "./orderDetailPresentation";
-import { cycleCollections, cycleReviews, cycleStatuses } from "./cycle-messages";
+import { cycleChannels, cycleCollections, cycleOutcomes, cycleReviews, cycleStatuses } from "./cycle-messages";
 import { OrderMoney } from "./OrderDetailSummary";
 import { rentalOrderSessionIdentity, rentalRecordRead, useRentalOrderContext } from "./page-context";
 import { RENTAL_ORDER_PAGES, rentalOrderLocation } from "./pages";
@@ -163,6 +164,7 @@ function AgreementDetails({ view, operation, current, disabled, open, reload }: 
   const order = view.orderId && cycleId(view.orderId) ? rentalOrderLocation(view.orderId) : undefined;
   const mayReadOrder = order && host.canAccess("rental", RENTAL_ORDER_PAGES.orderDetail.permissions);
   const expired = useCycleExpired(view.status === "draft" ? view.plan : undefined);
+  const balance = cycleBalance(view, amount => amount == null ? t("待核实") : formatRentalMoney(amount, view.currency), at, locale === "en-US");
   return <RecordDetailStack>
     <ListSection title={t(cycleStatuses[view.status])} extra={<ActionButton label={t("刷新")} variant="secondary" disabled={disabled} onAction={reload} />}>
       <RecordFacts items={[
@@ -182,7 +184,21 @@ function AgreementDetails({ view, operation, current, disabled, open, reload }: 
       {view.nextIssue && operation.allowed("issue") && <Button disabled={disabled} onClick={() => open("issue")}>{t("登记本期出账")} · {view.nextIssue}</Button>}
       {operation.allowed("allocate") && availableCycleSources(view).length > 0 && <Button disabled={disabled}
         onClick={() => open("allocate")}>{t("分配原款到本期")}</Button>}
+      {operation.allowed("contact") && view.bills.some(canLogContact) && <Button disabled={disabled}
+        onClick={() => open("contact")}>{t("登记逾期沟通")}</Button>}
     </ListSection>
+    {balance && <ListSection title={t("到期租金与收退明细")}>
+      <RecordFacts items={balance.facts.map(row => ({ key: row.label, label: row.label, value: row.value }))} />
+      <Alert type={view.settlement?.basis === "review" ? "warning" : "info"} title={balance.note} />
+      {!!balance.reminders.length && <RecordFacts items={balance.reminders.map((value, i) => ({ key: String(i), label: t("账期提醒"), value }))} />}
+      {!!balance.transactions.length && <RecordFacts items={balance.transactions.map((row, i) => ({ key: String(i), label: row.title,
+        value: row.entries.length ? row.entries.map(entry => <div key={entry}>{entry}</div>) : t("此笔收退尚无已核分配。"), wide: true }))} />}
+    </ListSection>}
+    {operation.allowed("contact") && !!view.contacts?.length && <ListSection title={t("逾期沟通记录")}>
+      <RecordFacts items={view.contacts.map(row => ({ key: row.reminderId, label: t("期次") + " " + row.sequence + " · " + at(row.recordedAt),
+        value: <DataTableText primary={t(cycleChannels[row.channel]) + " · " + t(cycleOutcomes[row.outcome])}
+          secondary={<>{t("登记时未付")} · {money(row.unpaidAtContact)} · {row.billId}</>} />, wide: true }))} />
+    </ListSection>}
     <CyclePlan plan={view.plan} />
     <CycleRenewals view={view} />
     {view.funding && <ListSection title={t("原单资金")}><RecordFacts items={[

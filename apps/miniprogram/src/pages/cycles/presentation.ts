@@ -1,6 +1,6 @@
 /** 周期方案和账单的只读展示，不汇总、不补算原金额。 */
 import type { RentalCycleAgreement, RentalCyclePeriod, RentalCycleRenewalPreview } from "@rental-os/rental-core/clients/miniprogram";
-import { cycleQuoteText } from "@rental-os/rental-core/clients/miniprogram";
+import { cycleBalanceText, cycleQuoteText } from "@rental-os/rental-core/clients/miniprogram";
 import { formatMoney } from "../../core/money";
 import { formatBusinessDateTime, zoneSupported } from "../../core/time";
 export const cycleStatuses = { draft: "协议草稿", active: "协议已生效", withdrawn: "协议已撤回" };
@@ -51,6 +51,7 @@ export function presentCycle(view: RentalCycleAgreement) {
       title: renewalStates[row.status] ?? "续约状态待核", time: ["申请确认时间 " + at(row.confirmedAt),
         row.status === "effective" && "生效时间 " + (row.effectiveAt ? at(row.effectiveAt) : "待核实")].filter(Boolean).join("\n") })),
     review: view.review ? reviews[view.review] : "",
+    balance: cycleBalanceText(view, money, at),
     funding: view.funding ? ["原单累计实收 " + money(view.funding.collected), "原单累计实退 " + money(view.funding.refunded),
       "原单未付 " + money(view.funding.due), "原单持有押金 " + money(view.funding.depositHeld),
       "原单持有预授权 " + money(view.funding.preauthorizationHeld), view.funding.pending && "原资金尚待核对"].filter(Boolean).join("\n") : "",
