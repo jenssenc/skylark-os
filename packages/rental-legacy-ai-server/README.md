@@ -18,6 +18,10 @@
 
 通用任务 Runner 已由[公共服务出口](../platform-server/src/ai-runtime/README.md)持有。本包的原 Runner 路径转接同一类和端口；其他 Core 可从公共出口供给自己的受控业务与存储参加者，无需加载 Rental 场景。完整请求工厂、所选数据、Gateway与业务适配继续按下面的实际宿主范围装配。
 
+[累计资源账](src/task-resource-ledger.ts)经公共 `task-resource-ledger` 复用原预占、结清、恢复和收据校验。旧仓储七参数构造器保留 `nativeScope = false`、原型方法及派生类 `super` 调用；本包严格工厂先核真实 strict boundary、证据及原政策读口，再显式传 `true`，不按事务对象推断旧模式。Rental 继续持有原事务与交付复权，恢复计时携带原 `recoveryRunId`，不取得公共协作预算、共享读取观察或新模型账。
+
+[原计划](src/runtime/runner/task-run-plan.repository.ts)和[准备](src/runtime/runner/prisma-task-run-preparation.ts)经公共 `task-runner-resources` 复用政策构造、载荷与证明、计量指纹、非业务 charge 及来源链校验。准备原行及前代值校验只处理已获权读取的值；前代的原计划读取留在本宿主原事务位置，同定义和失败分支保留原短路。准备、metadata、计划与原来源仍按原顺序独立读取，具体 Step 的执行前事务和订单确认扩展留在本宿主。值校验不授予读取或发布权，停新后的原债不能成为新执行额度。上述出口要求公共包、兼容包及所选宿主按同一提交成套制备；旧公共包不能单独承接新兼容服务。
+
 明确保存报价的 Task 完成已通过[公共原输入交付接点](../ai-native-server/README.md#原输入交付的-core-接入)办理；[Rental适配](src/runtime/scenes/saved-quote-completion.ts)只提供原报价权限、输入和回答谱系及旧事件兼容读取。事务边界和 Task 错误类从公共正式出口再导出，保证参加者及 `instanceof` 的同一身份；Task／Run CAS、原计量和新完成见证不复制到业务包。原读口不回填旧事件或重发报价，真实数据库验收仍按宿主办理。
 
 排序请求摘要从 `@rental-os/platform-contracts/request-fingerprint` 使用，原 Rental 幂等出口再导出同一函数。[公共实现](../platform-contracts/src/request-fingerprint.ts)保留已保存摘要的排序与 JSON 语义。摘要用于内容绑定；当前权限、业务执行和原操作收据仍由各自真实参加者核对。

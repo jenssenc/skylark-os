@@ -39,10 +39,11 @@
 - `task-transitions` 的 `completeOriginalInputDeliveryIn` 将单一原输入草稿交付接到原 Task／Run CAS、冻结目标、累计计量和原事件。Core 必须在同一原业务 Native 进入真实 Task 参加者，提供当前业务权限、准确原操作及完整人类回答证据；缺参加者或已有执行／未知占用拒绝。`readOriginalInputDeliveryCompletion` 只观察原完成事件，须先经 Core 原收据权威读取准确结果；不补事件、不重派业务，不表示金融结清。该入口不包含行业规则，多条件／正式提交／外部终态须各自原路径。
 - `task-observation` 的 `TaskPlanObservationReader` 只读原保存计划与登记步骤，复用当前元数据、事件和原结果权限。`createPublicTaskObservation` 的计划读取须显式提供同一个数据库的 `planDb`；缺件保持不可用，不建计划或额度。运行／步骤超过封闭合同窗口时不交付局部计划，原目标由所属Core按原输入授权提供。计划不是执行许可或目标完成证明；新增读口的HTTP、审计及客户端消费须同版配对。
 - 新计划的 `goalPlan` 使用 `@rental-os/platform-contracts/ai-goal-plan`，只保存原目标定位、冻结边界和版本图，不复制目标正文或建立新账。原计划仓储的 `prepareGoalPlan`／`authorizeGoalPlan` 由所属宿主供给；扩展计划须在发布及新工作前复权，旧计划不回填。准备资源定义继续排除目标元数据，入库 JSON 重新校验原指纹。预期完成条件、结构性后继校验与实际交付核验分开，原结果恢复保持原键和原资源来源。
-- `task-resource-ledger` 以同一严格事务边界维护 Task 的累计步骤数、调用数、活动耗时和输出字节。注入当前 Scope、已保存的计划上限及原计量证据。宿主须分别核新工作和原结清的权限，并在写入时复用传入事务。此出口可供 Runner 装配；Gateway 继续拥有模型金额账。
+- `task-resource-ledger` 的公共工厂以同一严格事务边界维护 Task 的累计步骤数、调用数、活动耗时和输出字节，参数不能关闭 strict 校验。注入当前 Scope、已保存的计划上限及原计量证据，新工作与原结清分别核权。独立宿主使用 `createIndependentAiTaskResourceLedger`，保留原 `nativeScope` 模式（缺省 `false`），不按事务对象推断；恢复计时携带原 `recoveryRunId`，不接入公共协作预算或读取观察。Gateway 继续拥有模型金额账。
 - `task-runner-resources` 将原计划、准备、预占和计量接到 `createPersistentAiTaskRunner` 的 `plan` 与 `resources`。使用同一严格事务边界和当前请求的 `resourceScopes`，通过 `bindEffectEvidence` 绑定原计量证据。领取恢复与释放租约也使用当次 Task 事务权威。实际工具、步骤转换与唯一 Gateway 仍由宿主显式登记。`taskPreparationDefinitionSchema` 只核准备定义和额度上限。执行仍须核实原 Run、当前政策和有效租约。
 - `task-steps` 将原 Step 登记、转换和回执接到同一 Runner。实例要求宿主的原证据、当前动作与收据权限、明确发布的工具及版本。写入复用原事务和原 CAS，重开只观察已登记 Step；提交后撤权保留原操作待核对。
 - `task-transitions` 的 `taskTransitionProjection` 只依据宿主读取的事实计算修订、租约条件、原计量查询和事件字段。它不持有数据库连接，也不授予执行权。宿主须在原事务内加锁，重新核对当前权限，检查实际更新行数并写入原事件。
+- 独立宿主可经 `task-runner-resources` 复用已保存计划政策、准备计量、非业务 charge、原准备来源，以及计划载荷和证明校验。载荷、摘要、计量及准备原行／前代值校验不读写数据库；前代需要核原计划时仍由宿主在原事务位置读取，保留原短路。证明仍调用原授权端口，不授予新的读写权限。查询、保存、具体 Step 复核和发布由原宿主办理。兼容服务、公共包与所选宿主须按同一提交配套制备，旧公共包不能单独承接新兼容服务。
 - `task-measured-effects` 在实际调用前保存原开始标记，测量原注册工具的活动时间与正文 UTF-8 字节，并与同一 Runner 资源账结清。恢复只读原 Artifact。模型步骤须接原 Gateway 调用准备与同一账本的 `readDispatch`，该模块不会选供应商或派发模型。
 - `runtime/budget/public-budget-ledger` 的 `OperatorTenantInvocationStore` 复用原调用登记、租约和预算绑定。该适配入口仅接受运营人员的租户身份。工作空间、平台仍按各自的当前主体核定。宿主须提供原 Task 事务、冻结输入和工具校验。`readGatewayConfigurationProfile` 只供服务端核对当前配置，不授予发送权限。
 - `OperatorTenantCallPricing` 和 `OperatorTenantRecordedPricing` 沿同一预算出口复核当前身份、原调用、价格版本与有效期。租户入口限运营人员，工作空间保留原受众。`GatewayPricingHistory` 只返回原价和输入上界凭据，读取凭据不授予新预占或派发权。

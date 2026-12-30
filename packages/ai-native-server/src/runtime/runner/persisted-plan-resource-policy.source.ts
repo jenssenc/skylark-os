@@ -17,6 +17,23 @@ export function savedPlanResourcePolicy(taskId: string, plan: Pick<AiTaskRunnerP
     steps: BigInt(maxSteps), calls: BigInt(maxCalls), active_ms: BigInt(maxTotalMs), output_bytes: BigInt(maxOutputBytes) } };
 }
 
+/** Independent readers retain preparation -> metadata -> plan/origin. Project
+ * only those ports: a same-named observation method cannot opt the host into a
+ * public Native or expose the public readInTransaction capability. */
+export function createIndependentTaskResourcePolicy(
+  tasks: Pick<TaskPersistenceRepository, 'readMetadata'>,
+  plans: Pick<TaskRunPlanRepository, 'resolve'> & Partial<Pick<TaskRunPlanRepository, 'resourceOrigin'>>,
+  preparation?: import('./task-run-preparation.ports').AiTaskPreparationPolicySource,
+) {
+  if (typeof tasks?.readMetadata !== 'function' || typeof plans?.resolve !== 'function')
+    throw new AiTaskExecutionBudgetError('AI_RESOURCE_UNAVAILABLE');
+  const source = new PersistedPlanResourcePolicySource(tasks, {
+    resolve: (...args) => plans.resolve(...args),
+    ...(plans.resourceOrigin ? { resourceOrigin: (...args: Parameters<TaskRunPlanRepository['resourceOrigin']>) => plans.resourceOrigin!(...args) } : {}),
+  }, preparation);
+  return Object.freeze({ resolve: source.resolve.bind(source), resolveReconciliation: source.resolveReconciliation.bind(source) });
+}
+
 /** New reservations require today's execution policy. Original accounting
  * reads the immutable saved bounds under current task/lease authorization.
  * Neither mode grants permission; recovery cannot mint a fresh allowance.

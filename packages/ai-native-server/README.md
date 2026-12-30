@@ -94,9 +94,11 @@
 - `task-persistence` 复用原 Task/Run 仓储和结果读取。宿主注入当前动作权限、原输入和独立收据权威，使用与原预算账相同的 `createAiTaskTransactionBoundary()`。新建和领取受当次事务约束；原结果继续由宿主按来源和字段权限投影，读取不会启动任务。
 - 保留独立任务策略的宿主可以复用 [Runner 回执适配](src/runtime/runner/ai-task-runner.repository-adapter.ts)、[资源预占与结清](src/runtime/runner/persistent-task-runner-resource-gate.ts)和[原计量读取](src/runtime/runner/prisma-task-resource-recovery.source.ts)。分别由 `task-steps` 与 `task-runner-resources` 导出。宿主仍须传入当前授权、原仓储和原账，恢复租约只允许核对已发生的计时。
 - `task-runner-resources` 还导出[独立宿主计时](src/runtime/runner/prisma-task-run-overhead.ts) `IndependentTaskRunOverhead`、`readOriginalRunTimeCharges` 和 `taskOverheadNonEffectChargeIds`。宿主保留原计划读取、持有者校验和写入事务。第五个构造参数启用恢复计时时，账本必须提供 `reserveRecoveryTime`。启用计时不会接入公共宿主的共享读取事务，也不授予工具或模型调用权限。
-- `task-resource-ledger` 以同一严格事务边界维护 Task 的累计步骤数、调用数、活动耗时和输出字节。注入当前 Scope、已保存的计划上限及原计量证据。宿主须分别核新工作和原结清的权限，并在写入时复用传入事务。此出口可供 Runner 装配；Gateway 继续拥有模型金额账。
+- `task-resource-ledger` 的 `createPublicAiTaskResourceLedger` 以同一严格事务边界维护 Task 的累计步骤数、调用数、活动耗时和输出字节。注入当前 Scope、已保存的计划上限及原计量证据。宿主须分别核新工作和原结清的权限，并在写入时复用传入事务；参数不能关闭此工厂的 strict 校验。独立宿主使用 `createIndependentAiTaskResourceLedger`，按原 `nativeScope` 模式分别核权，缺省为 `false`，不按事务对象推断。恢复计时仍携带原 `recoveryRunId`，不接入公共协作预算或读取观察，也不暴露内部仓储写方法。Gateway 继续拥有模型金额账。
 - [本地幂等工具](src/runtime/runner/task-measured-effects.ts)可在服务端登记 `commitWithResult: true`。仅限严格事务工厂、已登记的同库动作和原三项资源预占。工具须在传入的事务中完成业务提交与收据核对，计量仓储在同一事务写入原步骤结果。应答丢失时只读原结果，缺少完整计量时继续待核。
 - `task-runner-resources` 将原计划、准备、预占和计量接到 `createPersistentAiTaskRunner` 的 `plan` 与 `resources`。使用同一严格事务边界和当前请求的 `resourceScopes`，通过 `bindEffectEvidence` 绑定原计量证据。领取恢复与释放租约也使用当次 Task 事务权威。实际工具、步骤转换与唯一 Gateway 仍由宿主显式登记。`taskPreparationDefinitionSchema` 只核准备定义和额度上限。执行仍须核实原 Run、当前政策和有效租约。
+
+独立宿主可经同一出口复用 `createIndependentTaskResourcePolicy`、`savedPlanResourcePolicy`、准备计量与非业务 charge 校验，以及[计划载荷和证明处理](src/runtime/runner/task-run-plan-values.ts)。载荷、摘要和计量值校验不读写数据库；准备原行及前代值校验也只处理已获权读取的值，前代需要核原计划时仍由宿主在原事务位置读取，保留同定义和失败分支的短路。证明仍调用原宿主的授权端口，准备来源读取沿原独立通道，不选择公共 Native。宿主保留原计划保存事务、当前 Scope／持有者、具体 Step 检查及发布权。`readSavedTaskRunPlanValue` 只能校验已获权读取的原行，不能替代读权。Rental 兼容包与本包须按同一提交配套制备；旧公共包缺少这些出口时不能单独替换兼容服务。
 
 公共 Runner 的根计划、准备政策及准备／执行区间交接前读取，在一次原 Native 参加者内逐次核对 scope、持有者、计划和资源来源，避免同一次观察反复开启权限事务。已有 Native 的调用继续复用该连接；旧 `nativeScope=false` 消费者保持原路径。此窗口只读，不调用持有者的 no-op 更新，不包裹预算提交、计量交接或业务／模型执行。原主体锁、逐次复权、5 秒仓储事务与原计量起点保持；观察耗时仍计入累计资源，不缓存授权或用扩大额度处理 unknown。
 

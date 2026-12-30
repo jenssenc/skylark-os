@@ -1,5 +1,6 @@
-/** Public Task cumulative accounting. Reuses the original charge rows and
- * lease/CAS rules; model financial accounting remains in the separate ledger. */
+/** Strict Rental accounting uses the shared checked ledger and this host's
+ * transaction participant. Public collaboration and read observations stay out;
+ * model financial accounting remains in the separate Gateway ledger. */
 import { isStrictAiTaskTransactionBoundary } from './task-transactions';
 import { AiTaskExecutionBudgetError, type AiTaskExecutionPolicySource } from './runtime/task-execution-budget.ports';
 import { TaskExecutionBudgetRepository } from './runtime/runner/task-execution-budget.repository';

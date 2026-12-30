@@ -178,6 +178,7 @@
     "src/runtime/runner/task-model-count-charge.ts",
     "src/runtime/runner/task-observed-result.ts",
     "src/runtime/runner/task-run-evidence.repository.ts",
+    "src/runtime/runner/task-run-plan-values.ts",
     "src/runtime/runner/task-run-plan.repository.ts",
     "src/runtime/runner/task-run-preparation.ports.ts",
     "src/runtime/runner/task-step-evidence.authority.ts",

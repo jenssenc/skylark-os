@@ -39,11 +39,45 @@ export function bindOriginalPreparationObservation(preparation: object, reposito
   if (token) registered.bind(token);
 }
 
-function preparationMeasurement(row: Row) {
+export function taskPreparationMeasurement(row: Row) {
   return requestFingerprint({ version: 'run-preparation-measurement-1', scopeId: row.scopeId, taskId: row.taskId, runId: row.runId,
     definitionHash: row.definitionHash, authorityHash: row.authorityHash, policyVersion: row.policyVersion,
     leaseOwnerId: row.leaseOwnerId, fencingToken: row.fencingToken.toFixed(0), runRevision: row.runRevision,
     chargeId: row.chargeId, requestFingerprint: row.requestFingerprint, prepared: row.prepared, planHash: row.planHash, activeMs: row.activeMs?.toString() });
+}
+
+/** Values from an already-authorized preparation read only; no store or lease
+ * authority is supplied here. Hosts retain their original read participant. */
+export function readTaskPreparationDefinition(row: Row, key: { scopeId: string; taskId: string; runId: string }) {
+  const definition = taskPreparationDefinitionSchema.parse(structuredClone(row.definition));
+  if (Object.entries(key).some(([name, value]) => row[name as keyof Row] !== value)
+    || definition.taskId !== key.taskId || requestFingerprint(definition) !== row.definitionHash
+    || !/^[a-f0-9]{64}$/u.test(row.authorityHash) || !row.policyVersion
+    || !(row.startedAt instanceof Date) || !(row.expiresAt instanceof Date)
+    || !Number.isSafeInteger(row.runRevision) || row.runRevision < 1) throw denied();
+  return definition;
+}
+
+/** Preserves predecessor short-circuits before any plan read. A true result
+ * requires the host's original plan-absence read on its selected database or
+ * transaction; it is not admission.
+ * The measurement remains lazy at its original position in the value checks. */
+export function taskPreparationPredecessorNeedsPlanRead(previous: Row, prior: AiTaskPreparationDefinition,
+  definition: AiTaskPreparationDefinition, lease: AiTaskRunnerLease,
+  origin: Pick<AiTaskPreparationDefinition, 'runId' | 'steps' | 'limits'>, measurement: () => string) {
+  if (!previous.completedAt || previous.activeMs === null || previous.chargeId !== previous.id) throw unknown();
+  if (previous.definitionHash === requestFingerprint(definition)) return false;
+  // A measured, unpublished rejection only permits a different formal action
+  // under a later held generation, never replay of its old callback or debt.
+  if (definition.runId !== lease.runId || origin.runId === lease.runId
+    || prior.runId !== origin.runId || previous.prepared || previous.planHash !== null
+    || previous.measurementHash !== measurement()
+    || BigInt(previous.fencingToken.toFixed(0)) >= BigInt(lease.fencingToken)
+    || previous.runRevision >= lease.revision
+    || requestFingerprint(prior.steps) !== requestFingerprint(origin.steps)
+    || requestFingerprint(prior.limits) !== requestFingerprint(origin.limits)
+    || requestFingerprint(prior.steps) === requestFingerprint(definition.steps)) throw conflict();
+  return true;
 }
 
 /** Only verified original preparation charges are non-dispatch traces. Never
@@ -66,7 +100,7 @@ export async function taskPreparationNonEffectChargeIds(db: Partial<Pick<PrismaC
       || charge.stepFingerprint !== null || charge.gatewayInvocationId !== null || charge.requestFingerprint !== row.requestFingerprint
       || charge.leaseOwnerId !== row.leaseOwnerId || charge.fencingToken.toFixed(0) !== row.fencingToken.toFixed(0)) throw denied();
     if (row.completedAt) {
-      if (row.activeMs === null || row.measurementHash !== preparationMeasurement(row) || charge.status !== 'RECORDED'
+      if (row.activeMs === null || row.measurementHash !== taskPreparationMeasurement(row) || charge.status !== 'RECORDED'
         || charge.actualAmount !== row.activeMs || row.activeMs > charge.amount) throw unknown();
     } else if (row.leaseOwnerId !== lease.holderId || row.fencingToken.toFixed(0) !== lease.fencingToken
       || row.runRevision !== lease.revision || charge.status !== 'RESERVED') throw unknown();
@@ -104,13 +138,7 @@ export class PrismaTaskRunPreparation {
       ? this.evidence.assertAccountingRun(current, native) : this.evidence.assertHeldRun(current, native);
   }
   private definition(row: Row, key: { scopeId: string; taskId: string; runId: string }) {
-    const definition = taskPreparationDefinitionSchema.parse(structuredClone(row.definition));
-    if (Object.entries(key).some(([name, value]) => row[name as keyof Row] !== value)
-      || definition.taskId !== key.taskId || requestFingerprint(definition) !== row.definitionHash
-      || !/^[a-f0-9]{64}$/u.test(row.authorityHash) || !row.policyVersion
-      || !(row.startedAt instanceof Date) || !(row.expiresAt instanceof Date)
-      || !Number.isSafeInteger(row.runRevision) || row.runRevision < 1) throw denied();
-    return definition;
+    return readTaskPreparationDefinition(row, key);
   }
   private origin(definition: AiTaskPreparationDefinition, lease: AiTaskRunnerLease, scopeId: string, transaction?: Prisma.TransactionClient) {
     return readOriginalPreparationOrigin(this.db, this.authority, this.controlResourceOrigin, this.nativeScope,
@@ -120,20 +148,8 @@ export class PrismaTaskRunPreparation {
     definition: AiTaskPreparationDefinition, lease: AiTaskRunnerLease, origin: Awaited<ReturnType<PrismaTaskRunPreparation['origin']>>,
     db: Pick<Db, 'aiTaskRunPlan'> = this.db) {
     const prior = this.definition(previous, key);
-    if (!previous.completedAt || previous.activeMs === null || previous.chargeId !== previous.id) throw unknown();
-    if (previous.definitionHash === requestFingerprint(definition)) return;
-    // A rejected model continuation can leave a measured, unpublished phase on
-    // the answer Run. Only a newly authorized, different formal action may follow
-    // it under a later held generation; it cannot replay the old callback or debt.
-    if (definition.runId !== lease.runId || origin.runId === lease.runId
-      || prior.runId !== origin.runId || previous.prepared || previous.planHash !== null
-      || previous.measurementHash !== this.measurement(previous)
-      || BigInt(previous.fencingToken.toFixed(0)) >= BigInt(lease.fencingToken)
-      || previous.runRevision >= lease.revision
-      || requestFingerprint(prior.steps) !== requestFingerprint(origin.steps)
-      || requestFingerprint(prior.limits) !== requestFingerprint(origin.limits)
-      || requestFingerprint(prior.steps) === requestFingerprint(definition.steps)
-      || await db.aiTaskRunPlan.findUnique({ where: { scopeId_taskId_runId: key } })) throw conflict();
+    if (taskPreparationPredecessorNeedsPlanRead(previous, prior, definition, lease, origin, () => this.measurement(previous))
+      && await db.aiTaskRunPlan.findUnique({ where: { scopeId_taskId_runId: key } })) throw conflict();
   }
   private async admission(definition: AiTaskPreparationDefinition, lease: AiTaskRunnerLease, tx?: Prisma.TransactionClient) {
     if (this.authority.authorizePreparation) return proofSchema.parse(await this.authority.authorizePreparation(structuredClone(definition), structuredClone(lease), tx));
@@ -288,7 +304,7 @@ export class PrismaTaskRunPreparation {
       throw error;
     }
   }
-  private measurement(row: Row) { return preparationMeasurement(row); }
+  private measurement(row: Row) { return taskPreparationMeasurement(row); }
 
   private async measure(ticket: AiTaskPreparationTicket, lease: AiTaskRunnerLease, scopeId: string,
     tx: Prisma.TransactionClient, requirePrepared = false) {

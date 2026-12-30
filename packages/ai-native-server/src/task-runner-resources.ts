@@ -16,8 +16,17 @@ import { originalTaskMetadataObservation, type TaskPersistenceRepository } from 
 import { originalTaskRunEvidenceObservation } from './runtime/runner/task-run-evidence.repository';
 
 export { aiTaskRunPlanSchema, aiTaskRunnerLimitsSchema } from './runtime/runner/task-run-plan.repository';
+export { aiTaskRunPlanObjectSchema, isAiTaskRunPlanBounded, taskRunPlanProofSchema, prepareTaskRunPlanValue,
+  authorizeTaskRunPlanValue, readTaskRunPlanProof, readSavedTaskRunPlanValue, serializeTaskRunPlanValue }
+  from './runtime/runner/task-run-plan-values';
 /** Validate preparation data only. The host still checks the original Run, lease and current policy. */
 export { taskPreparationDefinitionSchema } from './runtime/runner/task-run-preparation.ports';
+/** Independent-host value/evidence reuse; these ports never join a public
+ * observation, publish a plan or create a preparation/reservation. */
+export { createIndependentTaskResourcePolicy, savedPlanResourcePolicy } from './runtime/runner/persisted-plan-resource-policy.source';
+export { taskPreparationMeasurement, taskPreparationNonEffectChargeIds, readTaskPreparationDefinition,
+  taskPreparationPredecessorNeedsPlanRead } from './runtime/runner/prisma-task-run-preparation';
+export { readIndependentTaskPreparationOrigin } from './runtime/runner/task-run-plan.repository';
 /** A host using its own plan/ledger still supplies live scope, lease and evidence checks. */
 export { PersistentTaskRunnerResourceGate, type AiTaskRunnerResourceEvidenceSource }
   from './runtime/runner/persistent-task-runner-resource-gate';
