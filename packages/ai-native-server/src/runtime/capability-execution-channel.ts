@@ -9,6 +9,10 @@ import { isAiTaskPlanVersion, type AiTaskPlanVersionDraft } from '@rental-os/pla
 import type { AiTaskRunnerLease } from '@rental-os/platform-server/ai-runtime';
 import type { AiExecutionContext } from '@rental-os/platform-contracts/ai-gateway';
 import { readCurrentAiTaskFirstEffectIn } from '../task-measured-effects';
+import type { AutomationTransaction } from '@rental-os/platform-server/automation';
+import { PostgresCollaborationStore } from '@rental-os/platform-server/collaboration';
+import { CROSS_CORE_MAPPING_CHECKPOINT, matchesCrossCoreMapping, selectCrossCoreMapping,
+  type CrossCoreActionEvidence } from './cross-core-candidate-link';
 
 export type RuntimeCapabilityEffectLevel = 'read' | 'simulate' | 'draft' | 'commit';
 export type RuntimeCapabilityApprovalPolicy = 'none' | 'policy_conditional' | 'mandatory_proposal';
@@ -675,7 +679,9 @@ export interface CapabilityExecutionPorts<CommitTx extends object = object> {
     Promise<Omit<FastPathExecutionRequest<unknown>, 'capability' | 'signal'>>;
   /** Read the original decision and checkpoint records using current authority.
    * For conditional policies the owner also evaluates whether approval applies.
-   * Throws on missing, revoked, stale or mismatched evidence. */
+   * Throws on missing, revoked, stale or mismatched evidence. For a declared
+   * collaboration.mapping write return the original action's pinned pair and
+   * participants. The channel keeps both authorizations around the write. */
   assertActionEvidence?(context: Readonly<{
     descriptor: RuntimeCapabilityDescriptor;
     principal: RuntimePrincipalSnapshot;
@@ -693,7 +699,7 @@ export interface CapabilityExecutionPorts<CommitTx extends object = object> {
     firstEffect?: OriginalFirstEffect;
     approvalProof?: CapabilityApprovalProof;
     checkpoints: readonly CapabilityCheckpointEvidence[];
-  }>, tx?: CommitTx): Promise<void>;
+  }>, tx?: CommitTx): Promise<void | CrossCoreActionEvidence<CommitTx>>;
   /** 仅用于正式提交。草稿保存使用所属 Core 的原事务。 */
   withCommitTransaction?<T>(
     context: Readonly<{ capability: RuntimeCapabilityRef; idempotencyKey: string; expectedRevision: string; commitStep: CommitStepBinding }>,
@@ -831,16 +837,70 @@ export function createCapabilityExecutionCoordinator<CommitTx extends object = o
       throw new CapabilityChannelError('AI_ACCESS_DENIED', '缺少原审批、策略或检查点核验服务');
     if (commitStep && !tx) throw new CapabilityChannelError('AI_ACCESS_DENIED', '正式提交缺少原 Native');
     const firstEffect = commitStep && tx ? await requireCommitFirstEffectIn(tx, commitStep, descriptor) : undefined;
-    await ports.assertActionEvidence(structuredClone({ descriptor, principal, preset, configurationRevision: revision,
+    const evidence = await ports.assertActionEvidence(structuredClone({ descriptor, principal, preset, configurationRevision: revision,
       payloadHash, expectedRevision: request.expectedRevision, idempotencyKey: request.idempotencyKey,
       approvalRequired, approvalProof: proof, checkpoints, ...(draftStep ? { draftStep } : {}),
       ...(fastStep ? { fastStep } : {}),
       ...(originalApproval ? { originalApproval } : {}),
       ...(firstEffect ? { firstEffect } : {}),
       ...(commitStep ? { commitStep } : {}) }), tx);
+    const checkpoint = checkpoints.find(item => item.checkpointId === CROSS_CORE_MAPPING_CHECKPOINT);
+    if (!checkpoint && evidence === undefined) return;
+    if (!checkpoint || !descriptor.preconditions.includes(CROSS_CORE_MAPPING_CHECKPOINT) || !evidence || !tx
+      || !commitStep && !draftStep)
+      throw new CapabilityChannelError('AI_CHECKPOINT_UNSATISFIED', '缺少原动作登记的正式关联依据');
+    const bindingPair = selectCrossCoreMapping(evidence, checkpoint.evidenceRef, principal.tenantId, descriptor.coreId);
+    if (!bindingPair) throw new CapabilityChannelError('AI_CHECKPOINT_UNSATISFIED', '所选关联与原检查点不符');
+    return bindingPair;
+  }
+
+  // 双方参加者只在 withPair 回调内保证对象及字段权。映射行沿同一
+  // Native 锁定，不能交出一次授权结论让调用方在回调外另行写入。
+  async function withMapping<T>(tx: CommitTx, principal: RuntimePrincipalSnapshot,
+    pair: Awaited<ReturnType<typeof verifyEvidence>>, write: (check?: () => Promise<void>) => Promise<T>): Promise<T> {
+    if (!pair) return write();
+    const { tenantId, userId, executionIdentity, businessScope } = principal;
+    const { selection, definition, withPair } = pair;
+    const { sourceRef, targetRef } = selection;
+    const denied = () => new CapabilityChannelError('AI_ACCESS_DENIED', '当前主体无权使用所选关联');
+    const changed = () => new CapabilityChannelError('AI_REVISION_CONFLICT', '原关联或双方对象版本已变化');
+    if (executionIdentity?.audience !== 'operator' || executionIdentity.actor.kind !== 'user'
+      || executionIdentity.actor.userId !== userId || !businessScope
+      || (businessScope.kind === 'tenant' ? targetRef.container !== undefined
+        : targetRef.container?.type !== businessScope.type || targetRef.container.id !== businessScope.id)
+      || '$transaction' in tx || !('$queryRaw' in tx) || !('$executeRaw' in tx)
+      || typeof tx.$queryRaw !== 'function' || typeof tx.$executeRaw !== 'function') throw denied();
+    const store = new PostgresCollaborationStore(tx as CommitTx & AutomationTransaction, tenantId);
+    const check = async () => {
+      const current = await store.uniqueActiveSource({ definitionId: selection.definitionId,
+        definitionVersion: selection.definitionVersion, source: sourceRef });
+      if (!current?.active || !matchesCrossCoreMapping({ tenantId, ...selection }, current)) throw changed();
+    };
+    await check();
+    let entered = false, finished = false, open = true;
+    let value!: T;
+    try {
+      await withPair(tx, definition, { tenantId, userId, audience: 'operator' },
+        structuredClone({ source: sourceRef, target: targetRef }), 'business', 'execute', async observed => {
+          if (entered || !open) throw denied();
+          entered = true;
+          if (computeCanonicalPayloadHash(observed.source.reference) !== computeCanonicalPayloadHash(sourceRef)
+            || computeCanonicalPayloadHash(observed.target.reference) !== computeCanonicalPayloadHash(targetRef)) throw changed();
+          await check();
+          if (!open) throw denied();
+          value = await write(check);
+          finished = true;
+        }, true);
+      if (!finished) throw denied();
+      return value;
+    } catch (error) {
+      if (!entered && !(error instanceof CapabilityChannelError)) throw denied();
+      throw error;
+    } finally { open = false; }
   }
 
   type CommitExecutor<Input, Output> = (tx: CommitTx, args: Readonly<{ input: Input; idempotencyKey: string;
+    assertMappingCurrent?: () => Promise<void>;
     principal: RuntimePrincipalSnapshot;
     expectedRevision: string; projectionPolicy: string; signal?: AbortSignal }>) => Promise<Output>;
   async function executeCommit<Input, Output>(request: CommitPathExecutionRequest<Input>,
@@ -896,7 +956,7 @@ export function createCapabilityExecutionCoordinator<CommitTx extends object = o
           if (started) throw new CapabilityChannelError('AI_REVISION_CONFLICT', '原操作已派发，请先核对原收据');
           assertLive(signal);
           const current = await revalidate(selection, request.capability, tx);
-          await verifyEvidence(current, request, tx, { commitStep: binding });
+          const pair = await verifyEvidence(current, request, tx, { commitStep: binding });
           const executing = await revalidate(current, request.capability, tx);
           assertLive(signal);
           if (started) throw new CapabilityChannelError('AI_REVISION_CONFLICT', '原操作已派发，请先核对原收据');
@@ -904,18 +964,24 @@ export function createCapabilityExecutionCoordinator<CommitTx extends object = o
           const consumed = consumedCommitCallbacks.get(tx) ?? new Set<string>();
           if (consumed.has(first.markerId))
             throw new CapabilityChannelError('AI_REVISION_CONFLICT', '本次原回调已派发，只能核对原收据');
-          consumed.add(first.markerId); consumedCommitCallbacks.set(tx, consumed);
-          started = true;
-          const result = await executor(tx, {
-            principal: structuredClone(executing.principal),
-            input: request.input,
-            idempotencyKey: request.idempotencyKey,
-            expectedRevision: request.expectedRevision,
-            projectionPolicy: descriptor.projectionPolicy,
-            signal: request.signal,
+          return withMapping(tx, executing.principal, pair, async assertMappingCurrent => {
+            assertLive(signal);
+            if (isOriginalCommitCallbackConsumed(tx, first.markerId))
+              throw new CapabilityChannelError('AI_REVISION_CONFLICT', '本次原回调已派发，只能核对原收据');
+            consumed.add(first.markerId); consumedCommitCallbacks.set(tx, consumed);
+            started = true;
+            const result = await executor(tx, {
+              principal: structuredClone(executing.principal),
+              input: request.input,
+              idempotencyKey: request.idempotencyKey,
+              expectedRevision: request.expectedRevision,
+              projectionPolicy: descriptor.projectionPolicy,
+              ...(assertMappingCurrent && { assertMappingCurrent }),
+              signal: request.signal,
+            });
+            returned = true;
+            return result;
           });
-          returned = true;
-          return result;
         },
       );
       if (!returned) throw new CapabilityChannelError('AI_RECONCILE_UNAVAILABLE', '未取得原操作结果');
@@ -1108,10 +1174,13 @@ export function createCapabilityExecutionCoordinator<CommitTx extends object = o
       }
       if (previous.state !== 'not_found')
         throw new CapabilityChannelError('AI_RECONCILE_UNAVAILABLE', '草稿结果待核，只能按原键查询');
-      await verifyEvidence(selection, { ...source, capability }, tx, { draftStep: step });
+      const pair = await verifyEvidence(selection, { ...source, capability }, tx, { draftStep: step });
       await revalidate(selection, capability, tx);
       assertLive(signal);
-      const saved = receiptOf(await save({ ...basis }));
+      const saved = receiptOf(await withMapping(tx, principal, pair, async () => {
+        assertLive(signal);
+        return save({ ...basis });
+      }));
       assertLive(signal);
       const original = await read();
       if (original.state !== 'committed')

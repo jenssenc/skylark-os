@@ -112,21 +112,22 @@ export function createPublicTenantTaskGateway(input: {
     if (!parsed.success) throw new ModelGatewayError('FORBIDDEN');
     return parsed.data;
   };
-  const revalidateSources = async (tx: Tx, step: TenantModelStep, context: AiExecutionContext) => {
+  const sources = input.sourceAuthority?.revalidateOn?.bind(input.sourceAuthority);
+  const revalidateSources = async (tx: Tx, step: TenantModelStep, context: AiExecutionContext, frozen: TenantModelInput) => {
     const task = await tx.aiTask.findFirst({ where: { scopeId: step.scopeId, id: step.taskId },
       select: { id: true, scopeId: true, sceneCode: true, sceneVersion: true } });
     if (!task || task.id !== step.taskId || task.scopeId !== step.scopeId) throw denied();
-    if (task.sceneCode === 'crm-customer-renewal') {
-      if (task.sceneVersion !== '1' || scene.sceneCode !== task.sceneCode || !input.sourceAuthority) throw denied();
-      await input.sourceAuthority.revalidateOn(tx, { step: structuredClone(step), context: structuredClone(context) });
-    }
+    const renewal = task.sceneCode === 'crm-customer-renewal';
+    if (!renewal && frozen.sourceManifest === undefined && !sources) return;
+    if (renewal && task.sceneVersion !== '1' || scene.sceneCode !== task.sceneCode || !sources) throw denied();
+    await sources(tx, { step: structuredClone(step), context: structuredClone(context) });
   };
   const bindings = new GatewayInvocationStore(db, scopes, clock, transactions, {
     ...(authority.audience === 'client' ? { tenantPrincipal: (tx: Tx) => authority.principalOn(tx) } : {}),
     async prepare(tx, step, context, command) {
       if (!tx.aiTaskActionInput) throw denied();
       const frozen = await readPublicTenantModelInput({ aiTaskActionInput: tx.aiTaskActionInput }, step, context, scene, clock);
-      await revalidateSources(tx, step, context);
+      await revalidateSources(tx, step, context, frozen);
       if (frozen.mode !== command.mode || frozen.priceVersion !== command.priceVersion || command.expiresAt > frozen.expiresAt
         || requestFingerprint(frozen.intent) !== requestFingerprint(command.intent)
         || requestFingerprint(frozen.configuration) !== requestFingerprint(command.configuration)) throw denied();
@@ -218,7 +219,7 @@ export function createPublicTenantTaskGateway(input: {
           const context = await authority.principalOn(tx);
           const fresh = await readPublicTenantModelInput(tx, initial.step, context, scene, clock);
           if (stableInput(fresh) !== stableInput(stored)) throw denied();
-          await revalidateSources(tx, initial.step, context);
+          await revalidateSources(tx, initial.step, context, fresh);
           if (dispatch) await accounting.assertDispatch(tx, dispatch.reservationId, { scope: initial.context.scope, config: stored.configuration,
             requestId: invocation.callId, idempotencyKey: invocation.callId, stepId: invocation.stepId, runId: invocation.runId,
             actionId: invocation.actionId, priceVersion: invocation.priceVersion });

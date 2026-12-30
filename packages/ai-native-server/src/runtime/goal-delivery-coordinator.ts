@@ -206,6 +206,7 @@ export interface CommitChannelAdapter {
       principal: RuntimePrincipalSnapshot; signal?: AbortSignal }>) => Promise<Output>, transaction?: object): Promise<ReconcileReadResult<Output>>;
   executeCommitIn?<Input, Output>(tx: object, request: CommitPathExecutionRequest<Input>,
     executor: (tx: object, args: Readonly<{ input: Input; idempotencyKey: string; expectedRevision: string;
+      assertMappingCurrent?: () => Promise<void>;
       projectionPolicy: string; principal: RuntimePrincipalSnapshot; signal?: AbortSignal }>) => Promise<Output>): Promise<CommitPathExecutionResult<Output>>;
   executeCommitPath<Input, Output>(
     request: CommitPathExecutionRequest<Input>,
@@ -553,10 +554,12 @@ export function createApprovedCommitDispatcher<Output = unknown>(ports: {
               // The fence/evidence reads above may outlive a delegation. This
               // last read reuses its original authority, never consumes C05 again.
               await ports.originalOperations.assertPrincipalCurrent(reference, args.principal, 'transition_task', params.signal, tx);
+              // 接管和批准核对都可能等待。仍在双方对象回调内，按原检查点核最后一次关联。
+              await args.assertMappingCurrent?.();
               if (executionEntered || params.signal?.aborted)
                 throw new CapabilityChannelError('AI_ACCESS_DENIED', '操作已派发或调用已中止，请核对原收据');
               ports.originalOperations.assertReconcileRead(reference.capability, existing.reconcileRead);
-              const { principal: _principal, ...businessArgs } = args;
+              const { principal: _principal, assertMappingCurrent: _mapping, ...businessArgs } = args;
               const businessStep = structuredClone(step);
               // Nothing asynchronous may separate this original-clock check
               // from executor entry. It neither reauthorizes nor consumes C05.

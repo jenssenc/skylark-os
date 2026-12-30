@@ -1,9 +1,10 @@
 import { prismaRuntime } from '@rental-os/platform-server/prisma-runtime';
 import type { Prisma, PrismaClient } from '@prisma/client';
 import { z } from 'zod';
-import { AI_TASK_DRAFT_VERSION } from '@rental-os/platform-contracts/ai-task';
+import { AI_TASK_DRAFT_VERSION, AI_TEXT_MODEL_STEP_CODE, AI_TOOL_DRAFT_VERSION } from '@rental-os/platform-contracts/ai-task';
 import { requestFingerprint } from '@rental-os/platform-contracts/request-fingerprint';
 import { AiTaskRepositoryError, type TaskPersistenceRepository } from '../task-persistence.repository';
+import { taskModelInputBindingSchema } from '../model-input/task-model-input-binding';
 
 const id = z.string().min(1).max(191).regex(/^[A-Za-z0-9][A-Za-z0-9._:-]*$/u);
 const inputSchema = z.object({ taskId: id, resultId: id }).strict();
@@ -18,7 +19,8 @@ const artifactSelect = {
   stepFingerprint: true, outcome: true, errorCode: true, payload: true, contentHash: true,
   outputBytes: true, activeMs: true, completeMeasurement: true, createdAt: true
 } satisfies Prisma.AiTaskResultArtifactSelect;
-const stepSelect = { id: true, runId: true, actionId: true, requestFingerprint: true, resultRef: true, status: true } satisfies Prisma.AiStepSelect;
+const stepSelect = { id: true, runId: true, actionId: true, requestFingerprint: true, resultRef: true, status: true,
+  toolCode: true, toolVersion: true, inputRef: true } satisfies Prisma.AiStepSelect;
 const taskSelect = { id: true, scopeId: true, contractVersion: true, sceneCode: true, sceneVersion: true } satisfies Prisma.AiTaskSelect;
 type Db = Pick<PrismaClient, '$transaction' | 'aiTask' | 'aiStep' | 'aiTaskResultArtifact'> & Partial<Pick<PrismaClient, 'aiRun'>>;
 type SourceTask = { id: string; scopeId: string; sceneCode: string; sceneVersion: string };
@@ -149,7 +151,7 @@ export class AiTaskResultRepository {
       projection = await this.db.$transaction(async tx => {
         const task = await tx.aiTask.findFirst({ where: initial.where, select: taskSelect });
         if (!task || task.id !== input.taskId || task.contractVersion !== AI_TASK_DRAFT_VERSION) throw new AiTaskRepositoryError('AI_RESOURCE_UNAVAILABLE');
-        if (task.sceneCode === 'crm-customer-renewal') sourceTask = task;
+        if (task.sceneCode === 'crm-customer-renewal' || this.sources !== undefined) sourceTask = task;
         const artifact = await tx.aiTaskResultArtifact.findFirst({ where: { scopeId: task.scopeId, taskId: task.id, id: input.resultId }, select: artifactSelect });
         if (!artifact || artifact.scopeId !== task.scopeId || artifact.taskId !== task.id) throw new AiTaskRepositoryError('AI_RESOURCE_UNAVAILABLE');
         const step = await tx.aiStep.findFirst({ where: { scopeId: task.scopeId, taskId: task.id, id: artifact.stepId }, select: stepSelect });
@@ -171,6 +173,19 @@ export class AiTaskResultRepository {
         const parsedStatus = terminal.safeParse(status);
         if (!parsedStatus.success || step.status !== artifact.outcome || step.resultRef !== artifact.id)
           throw new AiTaskRepositoryError('AI_STORAGE_UNAVAILABLE');
+        // 缺少场景参加者时只能交付确知无来源依赖的原模型结果。正文或引用
+        // 可能省略全部来源；必须沿原 Step 的不可变输入判定，不能由输出决定。
+        if (!sourceTask && artifact.payload !== null && step.toolCode === AI_TEXT_MODEL_STEP_CODE) {
+          if (!step.inputRef || step.toolVersion !== AI_TOOL_DRAFT_VERSION)
+            throw new AiTaskRepositoryError('AI_RESOURCE_UNAVAILABLE');
+          const key = { scopeId: task.scopeId, taskId: task.id, runId: step.runId, id: step.inputRef,
+            toolCode: step.toolCode, toolVersion: step.toolVersion, fingerprint: step.requestFingerprint };
+          const original = await tx.aiTaskActionInput.findFirst({ where: key });
+          const frozen = taskModelInputBindingSchema.safeParse(original?.payload);
+          if (!original || Object.entries(key).some(([k, v]) => original[k as keyof typeof key] !== v)
+            || !frozen.success || frozen.data.sourceManifest !== undefined)
+            throw new AiTaskRepositoryError('AI_RESOURCE_UNAVAILABLE');
+        }
         const encoded = JSON.stringify(artifact.payload);
         if (typeof encoded !== 'string' || BigInt(Buffer.byteLength(encoded, 'utf8')) !== artifact.outputBytes) throw new AiTaskRepositoryError('AI_STORAGE_UNAVAILABLE');
         return {
@@ -196,9 +211,10 @@ export class AiTaskResultRepository {
 
   private async revalidateSources(source: SourceTask, access: ResultAccess, results: readonly AiTaskResultProjection[]) {
     const bodies = results.filter(result => result.payload !== null);
-    if (source.sceneCode !== 'crm-customer-renewal' || !bodies.length) return;
+    const renewal = source.sceneCode === 'crm-customer-renewal';
+    if (!bodies.length || !renewal && this.sources === undefined) return;
     const revalidate = this.sources?.revalidateOn?.bind(this.sources);
-    if (source.sceneVersion !== '1' || !revalidate) throw new AiTaskRepositoryError('AI_RESOURCE_UNAVAILABLE');
+    if (renewal && source.sceneVersion !== '1' || !revalidate) throw new AiTaskRepositoryError('AI_RESOURCE_UNAVAILABLE');
     try {
       // A batch must revalidate all dependencies after its last result read.
       // No payload is delivered until this bounded current-source pass finishes.

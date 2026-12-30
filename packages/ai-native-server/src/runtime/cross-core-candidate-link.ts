@@ -3,7 +3,9 @@
  * Never synthesizes ACL permissions, never leaks unauthorized target counts,
  * and fail-closes commit actions whenever only an unverified candidate exists. */
 import { z } from 'zod';
-import { SaveCollaborationMappingSchema } from '@rental-os/core-contracts/collaboration';
+import { CollaborationIdSchema, CollaborationReferenceSchema, SaveCollaborationMappingSchema,
+  type CollaborationRegistry } from '@rental-os/core-contracts/collaboration';
+import type { CollaborationObjects } from '@rental-os/platform-server/collaboration';
 import {
   AI_CANDIDATE_LINK_LIMITS,
   AI_CANDIDATE_LINK_VERSION,
@@ -33,6 +35,38 @@ const objectRefSchema = z.object({
 }).strict();
 
 const objectRefWithRevisionSchema = objectRefSchema.extend({ revision: idSchema }).strict();
+
+/** 由已登记能力声明，原动作权威从所选检查点读回。候选和模型输入均不能提供执行依据。 */
+export const CROSS_CORE_MAPPING_CHECKPOINT = 'collaboration.mapping' as const;
+const selectedMapping = z.object({
+  definitionId: definitionIdSchema, definitionVersion: positiveRevisionSchema,
+  mappingId: CollaborationIdSchema, mappingRevision: positiveRevisionSchema,
+  sourceRef: CollaborationReferenceSchema, targetRef: CollaborationReferenceSchema,
+}).strict();
+export type CrossCoreActionEvidence<Tx> = Readonly<{
+  registry: CollaborationRegistry;
+  objects: Pick<CollaborationObjects<Tx>, 'withPair'>;
+  evidenceRef: string;
+  mapping: z.infer<typeof selectedMapping>;
+}>;
+
+/** Capture the original checkpoint before waiting on the principal or either
+ * Core. This only identifies the pair; the channel still owns dispatch. */
+export function selectCrossCoreMapping<Tx>(evidence: CrossCoreActionEvidence<Tx>, evidenceRef: string,
+  tenantId: string, targetCoreId: string) {
+  const parsed = selectedMapping.safeParse(evidence?.mapping);
+  if (!parsed.success || !evidenceRef || evidence.evidenceRef !== evidenceRef
+    || typeof evidence.registry?.resolve !== 'function' || typeof evidence.objects?.withPair !== 'function') return null;
+  const { sourceRef, targetRef, definitionId, definitionVersion } = parsed.data;
+  const definition = structuredClone(evidence.registry.resolve(definitionId, definitionVersion));
+  if (!definition || definition.id !== definitionId || definition.version !== definitionVersion
+    || sourceRef.coreId === targetRef.coreId || targetRef.coreId !== targetCoreId
+    || sourceRef.tenantId !== tenantId || targetRef.tenantId !== tenantId
+    || definition.source.coreId !== sourceRef.coreId || definition.target.coreId !== targetRef.coreId
+    || definition.source.objectType !== sourceRef.objectType || definition.target.objectType !== targetRef.objectType
+    || definition.source.containerType !== sourceRef.container?.type || definition.target.containerType !== targetRef.container?.type) return null;
+  return { definition, selection: parsed.data, withPair: evidence.objects.withPair.bind(evidence.objects) };
+}
 
 const confirmationRequestSchema = z.object({
   contractVersion: z.literal(AI_CANDIDATE_LINK_VERSION),
@@ -141,6 +175,19 @@ function sameObjectIdentity(a: Readonly<AiCrossCoreObjectRefDraft>, b: Readonly<
 
 function matchesVersion(reference: Readonly<AiCrossCoreObjectRefDraft>, current: Readonly<AiCrossCoreObjectRefDraft>) {
   return sameObjectIdentity(reference, current) && (reference.revision === undefined || reference.revision === current.revision);
+}
+
+/** The ID and both observed versions belong to the checkpoint, not to the
+ * latest row returned by the store. A replacement for the same pair differs. */
+export function matchesCrossCoreMapping(query: Parameters<FormalCollaborationMappingPort['findMapping']>[0]
+  & { mappingRevision?: number }, row: FormalCollaborationMappingRecord) {
+  return row.tenantId === query.tenantId && row.definitionId === query.definitionId
+    && row.definitionVersion === query.definitionVersion
+    && idSchema.safeParse(row.id).success && positiveRevisionSchema.safeParse(row.revision).success
+    && (query.mappingId === undefined || query.mappingId === row.id)
+    && (query.mappingRevision === undefined || query.mappingRevision === row.revision)
+    && isValidCrossCoreObjectRefDraft(row.source, true) && isValidCrossCoreObjectRefDraft(row.target, true)
+    && matchesVersion(query.sourceRef, row.source) && matchesVersion(query.targetRef, row.target);
 }
 
 // Keep owner callbacks separate from the selected objects and the snapshot
@@ -366,17 +413,12 @@ export function createCrossCoreCandidateLinkCoordinator(ports: CrossCoreCandidat
     const query = { tenantId: actor.data.tenantId, definitionId, definitionVersion, mappingId,
       sourceRef: parsedSource.data, targetRef: parsedTarget.data };
     const readMapping = async () => structuredClone(await ports.mappings.findMapping(structuredClone(query)));
-    const matches = (row: FormalCollaborationMappingRecord) => row.tenantId === query.tenantId
-      && row.definitionId === definitionId && row.definitionVersion === definitionVersion
-      && isValidCrossCoreObjectRefDraft(row.source, true) && isValidCrossCoreObjectRefDraft(row.target, true)
-      && matchesVersion(query.sourceRef, row.source) && matchesVersion(query.targetRef, row.target);
+    const matches = (row: FormalCollaborationMappingRecord) => matchesCrossCoreMapping({ ...query, mappingRevision }, row);
     const mapping = await readMapping();
     if (!mapping) {
       return { allowed: false, reason: 'mapping_missing' };
     }
-    if (!matches(mapping) || !idSchema.safeParse(mapping.id).success || !positiveRevisionSchema.safeParse(mapping.revision).success
-      || (mappingId !== undefined && mappingId !== mapping.id)
-      || (mappingRevision !== undefined && mappingRevision !== mapping.revision)) {
+    if (!matches(mapping)) {
       return { allowed: false, reason: 'mapping_reference_mismatch' };
     }
     if (mapping.active !== true) {

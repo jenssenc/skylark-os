@@ -29,7 +29,8 @@ export function createPublicAiTaskPersistence(input: {
   creation: AiTaskCreationAuthority;
   creationReceipt: AiTaskCreationReceiptAuthority;
   transactions: AiTaskTransactionBoundary<Prisma.TransactionClient>;
-  /** Required before exposing CRM collaboration payloads. Other scenes keep their original policy. */
+  /** Applied to every body on this reader. Mandatory for CRM renewal and
+   * for model steps with an original source manifest, even without citations. */
   resultSources?: AiTaskResultSourceAuthority;
   clock?: () => Date;
   newId?: () => string;

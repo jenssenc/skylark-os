@@ -233,13 +233,13 @@ Runner 原有可选 `diagnostic` 同时观察准备计量的原单时钟样本�
 
 ## 审批、知识与保留
 
-`createPublicAiTaskPersistence({ resultSources })` 对续租协作正文新增强制来源门禁，原单项/批次读取均在交付前复核服务器完整输入依赖，模型删除引用不减少权限。缺少参加者、版本不支持或来源撤权拒绝正文，unknown保留无正文状态；其他场景保持原读取。见[原结果读取器](src/runtime/runner/ai-task-result.repository.ts)。来源清单持久化与真实Core/知识参加者仍须装配，不能用恒真回调代替。
+`createPublicAiTaskPersistence({ resultSources })` 和 `verification.resultSources` 共用[原结果读取器](src/runtime/runner/ai-task-result.repository.ts)。已装配的参加者按原场景和版本逐份核验正文，整批交付前再次复权。续租协作和原文本模型输入带 `sourceManifest` 的成果必须装配；缺原输入、版本不支持、来源撤权时拒绝正文，unknown 只给状态。模型登记和发送前用 `sourceAuthority` 另核外发权。双方都须从原步骤追查服务端完整依赖（含父成果、对象字段、文件绑定和知识片段），不能依赖回答保留引用。`AiFactReference` 只描述获权事实的范围、观察时间及原快照或缺项，模型推断、建议和未确认的关系都不是原事实。
 
 ### 正式提交、原批准与原收据
 
 跨 Core 办理通过 [createCrossCoreCandidateLinkCoordinator](src/runtime/cross-core-candidate-link.ts) 核关联。只读候选须保留原观察的两端版本和证据字段。缺版、撤权或未遍历完时不能报告全量。人工确认只可通过原 `SaveCollaborationMapping` 从修订 0 新建，改已有关系走原修正入口。保存异常仅按原操作键查收据。
 
-新写时，宿主在原事务的 `assertActionEvidence` 中通过 `assertActiveCollaborationMappingForCommit` 传入原检查点的定义、双方对象及版本。已选定关系时一并传入 `mappingId` 和 `mappingRevision`。映射和两端权限参加者须绑定同一事务并持有原保护至写入完成。只返回匹配的生效映射，不能用候选、查到的当前版本或一次读权代替原批准与业务写权。
+跨 Core 草稿和提交在能力 `preconditions` 及对应版本的 `checkpoints` 登记 `collaboration.mapping`。宿主在原事务 `assertActionEvidence` 中核对原动作、批准、载荷及检查点，持有原租户锁，返回 `CrossCoreActionEvidence<Tx>`：原 `evidenceRef`、`registry`、`objects` 和已选 `mapping`（定义、映射 ID 与修订、原两端定位及版本）。公共通道沿同一事务锁定唯一生效关系，在 `objects.withPair` 双方字段与执行授权回调内办理。缺依据、仅有候选、失权、多个有效关系或版本变化时禁止新写。`assertActiveCollaborationMappingForCommit` 的预查结果不能带出回调充当授权；原收据仍按原键及当前读权核回。
 
 正式 `runtime/goal-delivery-coordinator` 出口提供 `createApprovedCommitDispatcher` 与 `createPrismaOriginalCommitOperationSource`。派发器必须装配 `originalOperations`，从原 Core、Task／Run／Step 与原批准消费读取状态。定位绑定租户、原运行、原步骤、能力版本、规范载荷摘要和原业务键。没有原来源时拒绝构造，不保存第二份执行账，也不提供把 unknown 改成可重试的本地入口。
 
