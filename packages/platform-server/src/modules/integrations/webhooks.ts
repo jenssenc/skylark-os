@@ -6,6 +6,7 @@ import { ConflictException, ForbiddenException, NotFoundException, UnauthorizedE
 import { AutomationEventEnvelopeSchema, isPlatformEvent, type AutomationEventEnvelope } from "@rental-os/core-contracts/platform-events";
 import { WEBHOOK_FORMAT, WebhookConnectionDefinitionSchema, WebhookEnvelopeSchema, WebhookIdSchema, WebhookReceiptSchema, WebhookSubscriptionSchema,
   webhookEventSource, type WebhookEnvelope, type WebhookReceipt } from "@rental-os/core-contracts/external-webhooks";
+import type { ServiceIdentityLease } from "@rental-os/core-contracts/service-identities";
 import type { PlatformEventState } from "@rental-os/platform-contracts/events";
 import type { WebhookConnectionSummary, WebhookDeliverySummary, WebhookDeliveryState, WebhookReceiptSummary } from "@rental-os/platform-contracts/external-webhooks";
 import { requestFingerprint } from "@rental-os/platform-contracts/request-fingerprint";
@@ -25,6 +26,20 @@ import { WEBHOOK_POLICY, webhookTenant, webhookConnection, webhookVersion, webho
 type Keyring = { current: WebhookSigningKey; previous?: WebhookSigningKey };
 const digest = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
 const businessFinished = (receipt: WebhookReceipt) => receipt.acceptance === "rejected" || ["succeeded", "failed", "denied"].includes(receipt.business);
+const receiptResult = WebhookReceiptSchema.pick({ business: true, resultReference: true });
+/** 两端都在锁住原记录后比较；迟到的非终态不能冲掉已确认的业务事实或重置保留期。 */
+function keepConfirmed(previous: WebhookReceipt, next: WebhookReceipt): boolean {
+  if (previous.deliveryId !== next.deliveryId || previous.eventId !== next.eventId
+    || previous.receiptId !== next.receiptId || previous.originalKey !== next.originalKey)
+    throw new ConflictException("原接收回执或动作键发生变化，请人工核对");
+  const confirmed = businessFinished(previous), referenceChanged = previous.resultReference?.type !== next.resultReference?.type
+    || previous.resultReference?.id !== next.resultReference?.id;
+  if (previous.acceptance !== next.acceptance || confirmed && businessFinished(next)
+    && (previous.business !== next.business || referenceChanged)
+    || referenceChanged && (confirmed ? next.resultReference !== null : previous.resultReference !== null))
+    throw new ConflictException("原回执的业务结果或结果引用冲突，请人工核对");
+  return confirmed;
+}
 export const WEBHOOK_DIAGNOSTIC_OPERATIONS = ["external.webhook.delivery", "external.webhook.receipt"] as const;
 export class WebhookApplication<Tx extends WebhookTransaction = WebhookTransaction> {
   private readonly connectors: ReadonlyMap<string, WebhookConnector<Tx>>;
@@ -186,8 +201,8 @@ export class WebhookApplication<Tx extends WebhookTransaction = WebhookTransacti
     }
   }
   private async bound(tx: Tx, row: StoredWebhookConnection, version: number, purpose: "business" | "original_receipt") {
-    const current = await webhookConnection(tx, row.tenantId, row.id, purpose === "business");
-    if (current.serviceId !== row.serviceId || purpose === "business" && current.version !== version) throw new ForbiddenException("Webhook目标已变化，旧积压禁止投向新地址");
+    const current = await webhookConnection(tx, row.tenantId, row.id, false);
+    if (current.serviceId !== row.serviceId || purpose === "business" && (!current.enabled || current.version !== version)) throw new ForbiddenException("Webhook连接已停用或目标变化，旧积压不得派发");
   }
   private async event(tx: Tx, row: StoredWebhookDelivery): Promise<AutomationEventEnvelope> {
     const events = await tx.$queryRaw<Array<{ envelope: unknown; fingerprint: string }>>`SELECT "envelope", "fingerprint" FROM automation_events WHERE "tenantId" = ${row.tenantId} AND "id" = ${row.eventId}`;
@@ -198,11 +213,13 @@ export class WebhookApplication<Tx extends WebhookTransaction = WebhookTransacti
     return event;
   }
   private async projected(tx: Tx, delivery: StoredWebhookDelivery, purpose: "business" | "original_receipt") {
-    const row = await webhookConnection(tx, delivery.tenantId, delivery.connectionId, purpose === "business"), version = await webhookVersion(tx, row.tenantId, row.id, delivery.targetVersion);
+    const row = await webhookConnection(tx, delivery.tenantId, delivery.connectionId, false), version = await webhookVersion(tx, row.tenantId, row.id, delivery.targetVersion);
     const definition = WebhookConnectionDefinitionSchema.parse(webhookJson(version.definition)), connector = this.connector(definition), event = await this.event(tx, delivery);
     const selection = definition.subscriptions.find(value => webhookEventSource(value) === webhookEventSource(event) && value.type === event.type && value.version === event.version);
     if (!selection || !definition.target) throw new Error("webhook_event_selection_changed");
     const target = connector.eventTarget(event, selection.fields, purpose);
+    if (target.purpose !== purpose || purpose === "business" && definition.serviceId !== row.serviceId)
+      throw new ForbiddenException("Webhook出站用途或服务不符");
     if (isPlatformEvent(event) ? !("source" in target) || target.source !== event.source
       : !("coreId" in target) || target.coreId !== event.coreId) throw new ForbiddenException("Webhook事件必须由同一原来源复权");
     const envelope = await this.services.withConnection(tx, { tenantId: row.tenantId, serviceId: definition.serviceId, connectionId: row.id, version: version.version },
@@ -221,21 +238,26 @@ export class WebhookApplication<Tx extends WebhookTransaction = WebhookTransacti
   }
   async advance(limit: number) {
     if (!Number.isInteger(limit) || limit < 1 || limit > WEBHOOK_POLICY.batch) throw new ConflictException("每轮最多20条");
-    const tenantId = await this.database.$transaction(tx => this.management.withCurrent(tx, async user => user.tenantId));
-    const ids = await this.database.$transaction(async tx => {
+    const { tenantId, userId, ids } = await this.database.$transaction(tx => this.management.withCurrent(tx, async user => {
+      const { tenantId } = user;
       await webhookTenant(tx, tenantId);
       // 租约到期只说明领取失效；请求可能已发送，必须转原结果核对。
       await tx.$executeRaw`UPDATE webhook_deliveries SET "state" = 'unknown', "claimToken" = NULL, "leaseUntil" = NULL, "reason" = 'transport_result_unknown'
-        WHERE "tenantId" = ${tenantId} AND "state" = 'sending' AND "leaseUntil" < (CURRENT_TIMESTAMP(3) AT TIME ZONE 'UTC')`;
-      return tx.$queryRaw<Array<{ id: string }>>`SELECT "id" FROM webhook_deliveries WHERE "tenantId" = ${tenantId}
-        AND "state" IN ('queued', 'retry_wait') AND "nextAttemptAt" <= (CURRENT_TIMESTAMP(3) AT TIME ZONE 'UTC') ORDER BY "nextAttemptAt", "id" LIMIT 20`;
-    });
+        WHERE "tenantId" = ${tenantId} AND "state" = 'sending' AND "leaseUntil" <= (statement_timestamp() AT TIME ZONE 'UTC')`;
+      const ids = await tx.$queryRaw<Array<{ id: string }>>`SELECT "id" FROM webhook_deliveries WHERE "tenantId" = ${tenantId}
+        AND "state" IN ('queued', 'retry_wait') AND "nextAttemptAt" <= (statement_timestamp() AT TIME ZONE 'UTC') ORDER BY "nextAttemptAt", "id" LIMIT 20`;
+      return { tenantId, userId: user.id, ids };
+    }));
     let advanced = 0;
-    for (const value of ids.slice(0, limit)) { await this.dispatch(tenantId, value.id); advanced++; }
+    for (const value of ids.slice(0, limit)) { await this.dispatch(tenantId, userId, value.id); advanced++; }
     return { advanced };
   }
-  private async dispatch(tenantId: string, id: string): Promise<void> {
-    const claimed = await this.database.$transaction(async tx => {
+  private async dispatch(tenantId: string, userId: string, id: string): Promise<void> {
+    const withManager = <T>(work: (tx: Tx) => Promise<T>) => this.database.$transaction(tx => this.management.withCurrent(tx, async user => {
+      if (user.tenantId !== tenantId || user.id !== userId) throw new ForbiddenException("原投递处理人已变化");
+      return work(tx);
+    }));
+    const claimed = await withManager(async tx => {
       await webhookTenant(tx, tenantId);
       const rows = await tx.$queryRaw<StoredWebhookDelivery[]>`SELECT * FROM webhook_deliveries WHERE "tenantId" = ${tenantId} AND "id" = ${id} FOR UPDATE`;
       const row = rows[0], now = await webhookClock(tx);
@@ -248,7 +270,8 @@ export class WebhookApplication<Tx extends WebhookTransaction = WebhookTransacti
       const token = randomUUID(), until = new Date(now.getTime() + WEBHOOK_POLICY.claimSeconds * 1000), hash = digest(projection.bytes);
       await tx.$executeRaw`UPDATE webhook_deliveries SET "state" = 'sending', "claimToken" = ${token}, "leaseUntil" = ${until}, "attempt" = "attempt" + 1, "payloadHash" = ${hash}, "reason" = 'transport_started'
         WHERE "tenantId" = ${tenantId} AND "id" = ${id}`;
-      return { ...projection, token, attempt: row.attempt + 1 };
+      return { token, attempt: row.attempt + 1, eventId: row.eventId, connectionId: row.connectionId, targetVersion: row.targetVersion,
+        backoffSeconds: projection.definition.backoffSeconds, maxAttempts: projection.definition.maxAttempts };
     });
     if (!claimed) return;
     const started = this.diagnostics?.policy.enabled ? performance.now() : null;
@@ -256,42 +279,52 @@ export class WebhookApplication<Tx extends WebhookTransaction = WebhookTransacti
     let observedReceipt: WebhookReceipt | null = null;
     try {
       // 外部等待前再次短事务复权；发送动作不持有数据库连接。
-      await this.database.$transaction(async tx => { await webhookTenant(tx, tenantId);
+      const prepared = await withManager(async tx => {
+        await webhookTenant(tx, tenantId);
         const rows = await tx.$queryRaw<StoredWebhookDelivery[]>`SELECT * FROM webhook_deliveries WHERE "tenantId" = ${tenantId} AND "id" = ${id} FOR UPDATE`;
-        if (rows[0]?.claimToken !== claimed.token) throw new ForbiddenException("Webhook领取已失效");
-        await this.projected(tx, rows[0], "business"); });
-      const key = this.keys(claimed.version).current;
-      const headers = signWebhook(claimed.bytes, { keyId: key.id, timestamp: Math.floor(Date.now() / 1000), deliveryId: id,
-        eventId: claimed.envelope.eventId, connectionId: claimed.row.id, targetVersion: claimed.version.version }, key);
-      const result = await this.transport.request({ url: claimed.definition.target!, method: "POST", headers: { ...headers, "content-type": "application/json" },
-        body: claimed.bytes, allowedOrigins: [new URL(claimed.definition.target!).origin], maxResponseBytes: 8192 });
+        const row = rows[0];
+        if (!row || row.claimToken !== claimed.token || row.state !== "sending") return null;
+        if (row.connectionId !== claimed.connectionId || row.targetVersion !== claimed.targetVersion || row.eventId !== claimed.eventId)
+          throw new ForbiddenException("Webhook领取目标已变化");
+        const projection = await this.projected(tx, row, "business"), now = await webhookClock(tx);
+        if (!row.leaseUntil || row.leaseUntil <= now) { await this.terminal(tx, row, "unknown", "transport_result_unknown"); return null; }
+        if (row.expiresAt <= now) { await this.terminal(tx, row, "expired", "delivery_expired"); return null; }
+        return { ...projection, now };
+      });
+      if (!prepared) return;
+      const key = this.keys(prepared.version).current;
+      const headers = signWebhook(prepared.bytes, { keyId: key.id, timestamp: Math.floor(prepared.now.getTime() / 1000), deliveryId: id,
+        eventId: claimed.eventId, connectionId: claimed.connectionId, targetVersion: claimed.targetVersion }, key);
+      const result = await this.transport.request({ url: prepared.definition.target!, method: "POST", headers: { ...headers, "content-type": "application/json" },
+        body: prepared.bytes, allowedOrigins: [new URL(prepared.definition.target!).origin], maxResponseBytes: 8192 });
       status = result.status;
       if ([200, 201, 202].includes(status)) {
         const receipt = WebhookReceiptSchema.parse(JSON.parse(result.bytes.toString("utf8")));
-        if (receipt.deliveryId !== id || receipt.eventId !== claimed.envelope.eventId) throw new Error("webhook_receipt_identity_mismatch");
+        if (receipt.deliveryId !== id || receipt.eventId !== claimed.eventId) throw new Error("webhook_receipt_identity_mismatch");
         observedReceipt = receipt;
         receiptId = receipt.receiptId; state = receipt.acceptance === "accepted" ? "accepted" : "rejected";
         reason = receipt.acceptance === "accepted" ? "durably_received" : "receiver_rejected";
       }
     } catch (error) {
       if (error instanceof IntegrationTransportError && !error.submitted) {
-        state = claimed.attempt < claimed.definition.maxAttempts ? "retry_wait" : "manual";
+        state = claimed.attempt < claimed.maxAttempts ? "retry_wait" : "manual";
         reason = state === "retry_wait" ? "transport_not_submitted" : "retry_exhausted";
       } else if (error instanceof ForbiddenException) { state = "denied"; reason = "current_access_or_target_denied"; }
     }
     const recorded = await this.database.$transaction(async tx => {
       await webhookTenant(tx, tenantId);
       const now = await webhookClock(tx), next = state === "retry_wait" ? new Date(now.getTime()
-        + Math.min(86400, claimed.definition.backoffSeconds * 2 ** (claimed.attempt - 1)) * 1000) : null;
+        + Math.min(86400, claimed.backoffSeconds * 2 ** (claimed.attempt - 1)) * 1000) : null;
       const finished = state === "denied" || observedReceipt && businessFinished(observedReceipt) ? now : null;
       const originalResult = observedReceipt ? JSON.stringify(observedReceipt) : null;
       const changed = await tx.$executeRaw`UPDATE webhook_deliveries SET "state" = ${state}, "reason" = ${reason}, "lastStatus" = ${status}, "originalReceiptId" = ${receiptId}, "originalResult" = CAST(${originalResult} AS JSONB),
         "claimToken" = NULL, "leaseUntil" = NULL, "nextAttemptAt" = ${next}, "finishedAt" = ${finished}
         WHERE "tenantId" = ${tenantId} AND "id" = ${id} AND "claimToken" = ${claimed.token} AND "state" = 'sending'`;
+      if (changed !== 1) return false;
       await webhookAudit(tx, tenantId, null, "webhook.transport_observed", id, { state, reason, httpStatus: status, attempt: claimed.attempt });
-      return changed === 1;
+      return true;
     });
-    if (recorded) this.observe(tenantId, claimed.envelope.eventId, "external.webhook.delivery",
+    if (recorded) this.observe(tenantId, claimed.eventId, "external.webhook.delivery",
       state === "unknown" || state === "manual" ? "unknown" : state === "denied" || state === "rejected" ? "rejected"
         : state === "retry_wait" ? "pending" : "succeeded", started === null ? null : Math.round((performance.now() - started) * 1000) / 1000);
   }
@@ -300,8 +333,31 @@ export class WebhookApplication<Tx extends WebhookTransaction = WebhookTransacti
     await tx.$executeRaw`UPDATE webhook_deliveries SET "state" = ${state}, "reason" = ${reason}, "finishedAt" = ${finished}, "claimToken" = NULL, "leaseUntil" = NULL
       WHERE "tenantId" = ${row.tenantId} AND "id" = ${row.id}`;
   }
+  private withInbound<T>(tx: Tx, connection: StoredWebhookConnection, version: StoredWebhookVersion, definition: WebhookConnectionDefinition,
+    envelope: WebhookEnvelope, purpose: "business" | "original_receipt",
+    work: (connector: WebhookConnector<Tx>, lease: ServiceIdentityLease) => Promise<T>) {
+    if (connection.direction !== "inbound" || definition.direction !== "inbound" || definition.sourceConnectionId !== envelope.connectionId
+      || definition.sourceVersion !== envelope.targetVersion || purpose === "business" && connection.serviceId !== definition.serviceId)
+      throw new ForbiddenException("Webhook入站连接与原来源或服务不符");
+    const connector = this.connector(definition);
+    const registered = connector.events.find(value => webhookEventSource(value) === webhookEventSource(envelope.event)
+      && value.type === envelope.event.type && value.version === envelope.event.version);
+    if (!registered || Object.keys(envelope.event.payload).some(field => !registered.fields.includes(field)))
+      throw new UnauthorizedException("入站事件版本或字段未登记");
+    const target = connector.target(envelope, purpose);
+    if (target.purpose !== purpose) throw new ForbiddenException("Webhook服务用途不符");
+    return this.services.withConnection(tx, { tenantId: connection.tenantId, serviceId: definition.serviceId,
+      connectionId: connection.id, version: version.version }, target, () => this.bound(tx, connection, version.version, purpose),
+      lease => work(connector, lease));
+  }
+  private originalEnvelope(row: StoredWebhookReceipt) {
+    const envelope = WebhookEnvelopeSchema.parse(JSON.parse(this.secrets.decrypt(row.envelopeEncrypted).envelope));
+    if (row.deliveryId !== envelope.deliveryId || row.eventId !== envelope.eventId)
+      throw new ConflictException("入站报文与原回执不符");
+    return envelope;
+  }
   private receipt(row: StoredWebhookReceipt): WebhookReceipt {
-    const result = row.result ? webhookJson<Pick<WebhookReceipt, "business" | "resultReference">>(row.result) : null;
+    const result = row.result === null ? null : receiptResult.parse(webhookJson(row.result));
     return { format: WEBHOOK_FORMAT, receiptId: row.id, deliveryId: row.deliveryId, eventId: row.eventId,
       acceptance: "accepted", business: result?.business ?? (row.dispatchedAt ? "unknown" : "pending"),
       originalKey: row.originalKey, resultReference: result?.resultReference ?? null };
@@ -324,19 +380,15 @@ export class WebhookApplication<Tx extends WebhookTransaction = WebhookTransacti
       const envelope = WebhookEnvelopeSchema.parse(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)));
       if (envelope.connectionId !== signed.connectionId || envelope.targetVersion !== signed.targetVersion
         || envelope.deliveryId !== signed.deliveryId || envelope.eventId !== signed.eventId) throw new UnauthorizedException("Webhook报文与签名身份不同");
-      const connector = this.connector(definition);
-      const registered = connector.events.find(value => webhookEventSource(value) === webhookEventSource(envelope.event) && value.type === envelope.event.type && value.version === envelope.event.version);
-      if (!registered || Object.keys(envelope.event.payload).some(field => !registered.fields.includes(field))) throw new UnauthorizedException("入站事件版本或字段未登记");
       if (old.length) {
-        if (old[0].payloadHash !== digest(bytes)) throw new ConflictException("原投递身份不能绑定不同字节");
-        return this.services.withConnection(tx, { tenantId, serviceId: definition.serviceId, connectionId, version: version.version },
-          connector.target(envelope, "original_receipt"), () => this.bound(tx, row, version.version, "original_receipt"), async () => this.receipt(old[0]));
+        if (old[0].payloadHash !== digest(bytes) || old[0].deliveryId !== envelope.deliveryId || old[0].eventId !== envelope.eventId)
+          throw new ConflictException("原投递身份不能绑定不同字节");
+        return this.withInbound(tx, row, version, definition, envelope, "original_receipt", async () => this.receipt(old[0]));
       }
       if (!row.enabled || Date.parse(envelope.occurredAt) > now.getTime() + 60000
         || Date.parse(envelope.occurredAt) < now.getTime() - definition.lifetimeSeconds * 1000)
         throw new UnauthorizedException("Webhook入口停用或原事件已超出接收时效");
-      await this.services.withConnection(tx, { tenantId, serviceId: row.serviceId, connectionId, version: version.version },
-        connector.target(envelope, "business"), () => this.bound(tx, row, version.version, "business"), async () => undefined);
+      await this.withInbound(tx, row, version, definition, envelope, "business", async () => undefined);
       const id = randomUUID(), key = `webhook:${connectionId}:${envelope.deliveryId}`, hash = digest(bytes), encrypted = this.secrets.encrypt({ envelope: JSON.stringify(envelope) });
       await tx.$executeRaw`INSERT INTO webhook_receipts
         ("id", "tenantId", "connectionId", "targetVersion", "deliveryId", "eventId", "payloadHash", "envelopeEncrypted", "originalKey", "state", "receivedAt")
@@ -361,11 +413,8 @@ export class WebhookApplication<Tx extends WebhookTransaction = WebhookTransacti
       const signature = verifyWebhook(Buffer.alloc(0), headers, [keys.current, ...(keys.previous ? [keys.previous] : [])], await webhookClock(tx));
       if (signature.connectionId !== definition.sourceConnectionId || signature.targetVersion !== definition.sourceVersion) throw new UnauthorizedException("Webhook来源版本不匹配");
       if (rows.length !== 1) return { state: "unknown" as const, receipt: null };
-      const row = rows[0], originalVersion = await webhookVersion(tx, tenantId, connectionId, row.targetVersion);
-      const original = WebhookConnectionDefinitionSchema.parse(webhookJson(originalVersion.definition));
-      const envelope = WebhookEnvelopeSchema.parse(JSON.parse(this.secrets.decrypt(row.envelopeEncrypted).envelope)), connector = this.connector(original);
-      return this.services.withConnection(tx, { tenantId, serviceId: original.serviceId, connectionId, version: row.targetVersion },
-        connector.target(envelope, "original_receipt"), () => this.bound(tx, connection, row.targetVersion, "original_receipt"), async () => this.receipt(row));
+      const row = rows[0];
+      return this.withInbound(tx, connection, version, definition, this.originalEnvelope(row), "original_receipt", async () => this.receipt(row));
     });
   }
   async reconcile(id: string) {
@@ -396,18 +445,7 @@ export class WebhookApplication<Tx extends WebhookTransaction = WebhookTransacti
       await this.projected(tx, rows[0], "original_receipt");
       const oldReceipt = rows[0].originalResult ? WebhookReceiptSchema.parse(webhookJson(rows[0].originalResult)) : null;
       if (receipt) {
-        if (oldReceipt && (oldReceipt.receiptId !== receipt.receiptId || oldReceipt.originalKey !== receipt.originalKey))
-          throw new ConflictException("原接收回执或动作键发生变化，请人工核对");
-        if (oldReceipt) {
-          const referenceChanged = oldReceipt.resultReference?.type !== receipt.resultReference?.type
-            || oldReceipt.resultReference?.id !== receipt.resultReference?.id;
-          // 网络响应可能乱序；只依据持锁后的原结果收敛，不凭请求或完成时间覆盖已知事实。
-          if (oldReceipt.acceptance !== receipt.acceptance || businessFinished(oldReceipt) && businessFinished(receipt)
-            && (oldReceipt.business !== receipt.business || referenceChanged)
-            || referenceChanged && (businessFinished(oldReceipt) ? receipt.resultReference !== null : oldReceipt.resultReference !== null))
-            throw new ConflictException("原回执的业务结果或结果引用冲突，请人工核对");
-          if (businessFinished(oldReceipt)) return { id, state: "observed" as const, receipt: oldReceipt };
-        }
+        if (oldReceipt && keepConfirmed(oldReceipt, receipt)) return { id, state: "observed" as const, receipt: oldReceipt };
         if (!["unknown", "manual", "accepted"].includes(rows[0].state))
           throw new ConflictException("原投递状态已变化，请重新读取");
         const state = receipt.acceptance === "accepted" ? "accepted" : "rejected";
@@ -466,37 +504,55 @@ export class WebhookApplication<Tx extends WebhookTransaction = WebhookTransacti
       return { items, nextCursor: rows.length > 50 ? items.at(-1)!.id : null };
     }));
   }
+  private async lockReceipt(tx: Tx, tenantId: string, id: string) {
+    await webhookTenant(tx, tenantId);
+    const rows = await tx.$queryRaw<StoredWebhookReceipt[]>`SELECT * FROM webhook_receipts WHERE "tenantId" = ${tenantId} AND "id" = ${id} FOR UPDATE`;
+    if (rows.length !== 1) throw new ConflictException("Webhook原回执不存在");
+    const row = rows[0], connection = await webhookConnection(tx, tenantId, row.connectionId, false);
+    const version = await webhookVersion(tx, tenantId, row.connectionId, row.targetVersion);
+    const definition = WebhookConnectionDefinitionSchema.parse(webhookJson(version.definition)), envelope = this.originalEnvelope(row);
+    return { row, connection, version, definition, envelope };
+  }
   async processReceipt(id: string) {
     WebhookIdSchema.parse(id);
-    const tenantId = await this.database.$transaction(tx => this.management.withCurrent(tx, async user => user.tenantId));
-    // 派发标记先提交；提交应答丢失时不执行第二次，下一次只读原键结果。
-    const shouldExecute = await this.database.$transaction(async tx => {
-      await webhookTenant(tx, tenantId);
-      const rows = await tx.$queryRaw<StoredWebhookReceipt[]>`SELECT * FROM webhook_receipts WHERE "tenantId" = ${tenantId} AND "id" = ${id} FOR UPDATE`;
-      const row = rows[0]; if (!row) throw new ConflictException("Webhook原回执不存在");
-      if (row.dispatchedAt || row.state !== "accepted") return false;
-      await tx.$executeRaw`UPDATE webhook_receipts SET "dispatchedAt" = (CURRENT_TIMESTAMP(3) AT TIME ZONE 'UTC'), "state" = 'unknown' WHERE "tenantId" = ${tenantId} AND "id" = ${id}`;
-      return true;
-    });
-    const observed = await this.database.$transaction(async tx => {
-      await webhookTenant(tx, tenantId);
-      const rows = await tx.$queryRaw<StoredWebhookReceipt[]>`SELECT * FROM webhook_receipts WHERE "tenantId" = ${tenantId} AND "id" = ${id} FOR UPDATE`;
-      const receipt = rows[0]; if (!receipt) throw new ConflictException("Webhook原回执不存在");
-      const connection = await webhookConnection(tx, tenantId, receipt.connectionId, shouldExecute), version = await webhookVersion(tx, tenantId, connection.id, receipt.targetVersion);
-      const definition = WebhookConnectionDefinitionSchema.parse(webhookJson(version.definition)), connector = this.connector(definition);
-      const envelope = WebhookEnvelopeSchema.parse(JSON.parse(this.secrets.decrypt(receipt.envelopeEncrypted).envelope));
-      const purpose = shouldExecute ? "business" : "original_receipt";
-      const result = await this.services.withConnection(tx, { tenantId, serviceId: definition.serviceId, connectionId: connection.id, version: version.version },
-        connector.target(envelope, purpose), () => this.bound(tx, connection, version.version, purpose), async lease => {
-          if (shouldExecute) await connector.accept(tx, lease, envelope, receipt.originalKey);
-          return connector.readOriginalResult(tx, lease, envelope, receipt.originalKey);
-        });
-      const state = result.business === "pending" ? "accepted" : result.business, finished = ["succeeded", "failed", "denied"].includes(state) ? await webhookClock(tx) : null;
-      const encoded = JSON.stringify(result);
-      await tx.$executeRaw`UPDATE webhook_receipts SET "state" = ${state}, "result" = CAST(${encoded} AS JSONB), "finishedAt" = ${finished} WHERE "tenantId" = ${tenantId} AND "id" = ${id}`;
-      await webhookAudit(tx, tenantId, null, "webhook.original_result_observed", id, { state, originalKey: receipt.originalKey });
-      return this.receipt({ ...receipt, state, result });
-    });
+    // 先核当前管理人、连接和服务范围再提交标记。没有拿到该次提交确认的调用只可查原键。
+    const claim = await this.database.$transaction(tx => this.management.withCurrent(tx, async user => {
+      const { row, connection, version, definition, envelope } = await this.lockReceipt(tx, user.tenantId, id);
+      const execute = !row.dispatchedAt && row.state === "accepted" && row.result === null && !row.finishedAt;
+      if (execute) await this.withInbound(tx, connection, version, definition, envelope, "business", async () => {
+        const changed = await tx.$executeRaw`UPDATE webhook_receipts SET "dispatchedAt" = (clock_timestamp() AT TIME ZONE 'UTC'), "state" = 'unknown'
+          WHERE "tenantId" = ${user.tenantId} AND "id" = ${id} AND "dispatchedAt" IS NULL AND "state" = 'accepted'`;
+        if (changed !== 1) throw new ConflictException("原回执已派发，请核对原结果");
+      });
+      return { tenantId: user.tenantId, userId: user.id, execute, originalKey: row.originalKey, connectionId: row.connectionId,
+        targetVersion: row.targetVersion, deliveryId: row.deliveryId, eventId: row.eventId, payloadHash: row.payloadHash };
+    }));
+    const { tenantId } = claim;
+    const observed = await this.database.$transaction(tx => this.management.withCurrent(tx, async user => {
+      if (user.tenantId !== tenantId || user.id !== claim.userId) throw new ForbiddenException("原回执处理人已变化");
+      const { row, connection, version, definition, envelope } = await this.lockReceipt(tx, tenantId, id);
+      if (claim.originalKey !== row.originalKey || claim.connectionId !== row.connectionId || claim.targetVersion !== row.targetVersion
+        || claim.deliveryId !== row.deliveryId || claim.eventId !== row.eventId || claim.payloadHash !== row.payloadHash)
+        throw new ConflictException("原回执与派发记录不符");
+      const previous = this.receipt(row);
+      // 另一笔核对可能先读到原结果；只允许写入标记的调用办理，且已核到的结果不能再触发办理。
+      if (claim.execute && row.dispatchedAt && row.state === "unknown" && row.result === null && !row.finishedAt)
+        await this.withInbound(tx, connection, version, definition, envelope, "business",
+          (connector, lease) => connector.accept(tx, lease, envelope, row.originalKey));
+      const result = await this.withInbound(tx, connection, version, definition, envelope, "original_receipt",
+        (connector, lease) => connector.readOriginalResult(tx, lease, envelope, row.originalKey));
+      const parsed = receiptResult.safeParse(result);
+      if (!parsed.success) throw new ConflictException("原业务结果格式不符，请核对原回执");
+      const next = { ...previous, ...parsed.data };
+      if (keepConfirmed(previous, next)) return previous;
+      const state = next.business === "pending" ? "accepted" : next.business;
+      const finished = businessFinished(next) ? await webhookClock(tx) : null, encoded = JSON.stringify(parsed.data);
+      const changed = await tx.$executeRaw`UPDATE webhook_receipts SET "state" = ${state}, "result" = CAST(${encoded} AS JSONB), "finishedAt" = ${finished}
+        WHERE "tenantId" = ${tenantId} AND "id" = ${id}`;
+      if (changed !== 1) throw new ConflictException("原回执状态已变化，请重新读取");
+      await webhookAudit(tx, tenantId, null, "webhook.original_result_observed", id, { state, originalKey: row.originalKey });
+      return next;
+    }));
     this.observe(tenantId, observed.eventId, "external.webhook.receipt", observed.business === "pending" ? "pending"
       : observed.business === "denied" ? "rejected" : observed.business);
     return observed;
