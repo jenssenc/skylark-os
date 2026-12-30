@@ -12,7 +12,7 @@ import { PersistedPlanResourcePolicySource } from './runtime/runner/persisted-pl
 import { PrismaTaskRunnerResourceSource, type AiTaskToolResourceCatalog,
   type AiTaskModelInvocationPreparation } from './runtime/runner/prisma-task-runner-resource.source';
 import { PersistentTaskRunnerResourceGate } from './runtime/runner/persistent-task-runner-resource-gate';
-import { originalTaskMetadataObservation, type TaskPersistenceRepository } from './runtime/task-persistence.repository';
+import { originalTaskMetadataObservation, TaskPersistenceRepository, type AiTaskRepositoryAuthority } from './runtime/task-persistence.repository';
 import { originalTaskRunEvidenceObservation } from './runtime/runner/task-run-evidence.repository';
 
 export { aiTaskRunPlanSchema, aiTaskRunnerLimitsSchema } from './runtime/runner/task-run-plan.repository';
@@ -22,6 +22,10 @@ export function createPublicAiTaskRunnerResources(input: {
   db: PrismaClient;
   scopes: AiTaskExecutionScopeSource;
   tasks: Pick<TaskPersistenceRepository, 'readMetadata'>;
+  /** For publishSuccessor only. Bind the host's original actionOn: a root
+   * resolver can try to re-lock the principal already held by this Native. */
+  actionOn?(tx: Prisma.TransactionClient, taskId: string, operation: 'claim_run' | 'release_run'):
+    ReturnType<AiTaskRepositoryAuthority['resolve']>;
   transactions: AiTaskTransactionBoundary<Prisma.TransactionClient>;
   collaborationBudget?: object;
   planAuthority: TaskRunPlanAuthority & Required<Pick<TaskRunPlanAuthority, 'authorizePreparation'>>;
@@ -40,7 +44,13 @@ export function createPublicAiTaskRunnerResources(input: {
     || typeof input.bindEffectEvidence !== 'function') throw new AiTaskExecutionBudgetError('AI_RESOURCE_UNAVAILABLE');
   const { db, scopes, transactions, planAuthority, controlResourceOrigin, monotonic } = input;
   const wall = input.wall ?? (() => new Date());
-  const plans = new TaskRunPlanRepository(db, scopes, planAuthority, wall, controlResourceOrigin, transactions, true);
+  const actionOn = input.actionOn?.bind(input);
+  const successor = planAuthority.authorizeReplan && actionOn
+    ? (tx: Prisma.TransactionClient) => new TaskPersistenceRepository(db, { resolve(taskId, operation) {
+      if (operation !== 'claim_run' && operation !== 'release_run') throw new AiTaskExecutionBudgetError('AI_ACCESS_DENIED');
+      return actionOn(tx, taskId, operation);
+    } }, wall, transactions) : undefined;
+  const plans = new TaskRunPlanRepository(db, scopes, planAuthority, wall, controlResourceOrigin, transactions, true, successor);
   const planObservation = originalTaskRunPlanObservation(plans, transactions);
   const preparation = new PrismaTaskRunPreparation(db, plans, planAuthority, wall, monotonic, controlResourceOrigin, true, input.diagnostic);
   if (!controlResourceOrigin) bindOriginalPreparationObservation(preparation, plans, transactions);
