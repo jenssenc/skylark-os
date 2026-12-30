@@ -89,7 +89,8 @@ webhooks: {
 | [配置服务](tenant-integration.service.ts)、[窄存储](integration-store.ts) | 原配置行锁、同毫秒修订防重、默认平台切换、测试 CAS 与字段存在性观察 |
 | [凭据保管](../../common/secret-box.ts)、[出站校验](../../common/outbound-url.ts) | 原 AES-GCM v1/v2 信封、历史密钥与稳定指纹，原 HTTPS／DNS／重定向限制 |
 | [连接测试](tenant-integration.connectivity.service.ts)、[支付探针](integration-probe.ts) | 先核配置与修订，再原子占用 30 秒窗口，供应商错误按原安全投影返回 |
-| [短信运行](tenant-integration.runtime.service.ts)、[投递结果](../../common/notification-delivery.ts) | 阿里云／腾讯云的原发送、确定性 nonce 与原回执查询，unknown 保留原操作 |
+| [短信运行](tenant-integration.runtime.service.ts)、[投递结果](../../common/notification-delivery.ts) | 阿里云／腾讯云的原发送和原回执查询，unknown 保留原操作 |
+| [提供方运输](../../common/provider-http.ts)、[固定连接](../../common/pinned-http.ts) | 短信和 Webhook 共用固定连接，验证原域名，拒绝重定向和超限正文 |
 | [邮箱运行](tenant-email.runtime.service.ts)、[SMTP](smtp-transport.ts)、[IMAP](imap-reader.ts)、[安全邮件解析](inbound-mail-codec.ts) | `/integration-email`、`/integration-smtp`、`/integration-imap`、`/integration-inbound-mail`共用原加密连接、投递结果、只读收信和文本投影 |
 | [对象存储](object-storage.provider.service.ts)、[OSS V4](aliyun-oss-v4.ts) | 原 OSS／COS／S3 签名与受控 HTTP，连接测试使用随机对象 HEAD |
 | [支付运输](payment-provider-transport.ts)、[Stripe验签](stripe-signature.ts)、[回调限流](payment-webhook-rate-limit.ts) | 原RSA/HMAC签名、精确微信验签材料、受控请求、供应商错误分类和只读连接探针，业务资金及回调归属由实际Core裁定 |
@@ -125,6 +126,14 @@ IMAP 使用 `EXAMINE` 和 `BODY.PEEK`。超过 1 MB 的邮件只读取最多 64 
 测试账通过窄存储的 `updateTestConfiguration` 核对租户、配置 ID、修订时间、启用与默认标志、设置、凭据密文和秘密字段。`integrationTestWhere` 将 JSON `null` 映射为当前宿主生成客户端的 `Prisma.JsonNull`，其余条件按原值传递。[公共数据库](../../../../../apps/platform-api/src/database.ts)与[Rental 兼容入口](https://github.com/JinPen-G/Zelo/blob/46db0945dee92ac916f7265e95948943fc8b641d/apps/api/src/modules/integrations/tenant-integration.service.ts)分别使用自身客户端，空对象与空数组仍按原值比较。
 
 凭据使用原 `INTEGRATION_ENCRYPTION_KEY`、密钥 ID／历史环及稳定指纹设置。公共宿主只消费进程配置，密钥由部署人员维护。历史信封、存储前缀和 nonce 前缀沿原格式。
+
+## 短信投递与回执
+
+短信一次只允许一个号码。腾讯云发送、模板检查和回执查询使用 2021-01-11 接口，TC3 使用 UTC 日期（`yyyy-MM-dd`）。发送须有明确的成功码、原收件人和流水号。回执按原号码、原流水号、发送时间和提供方查询；缺原依据不得使用当前默认平台或查询日替代。[签名](https://cloud.tencent.com/document/api/382/52072) · [模板检查](https://cloud.tencent.com/document/api/382/52067) · [回执查询](https://cloud.tencent.com/document/api/382/55976)
+
+[阿里云 SendSms](https://help.aliyun.com/zh/sms/developer-reference/api-dysmsapi-2017-05-25-sendsms) 的 `SignatureNonce` 用于防重放。两家平台的请求标识均不能替代业务幂等。供应商受理只记 `sent`；阿里云按原 BizId 查到的单一收件人记录须同时为 3 和 DELIVERED 才记送达。缺可信发送应答、超时或回执相矛盾保留 `delivery_uncertain`，业务 outbox 只核原记录，不切换渠道重发。适配日志不保留模板变量值或原始错误正文。
+
+短信请求限官方 HTTPS 公网地址，单次解析后固定连接，8 秒期限覆盖解析到正文结束，响应上限 256 KiB。Webhook 保留原宿主静态地址例外及 1 MiB 上限。
 
 ## 支付运输
 
