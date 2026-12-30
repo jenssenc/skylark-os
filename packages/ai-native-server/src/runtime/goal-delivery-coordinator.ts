@@ -14,6 +14,7 @@ import {
 } from './capability-execution-channel';
 import { requestFingerprint } from '@rental-os/platform-contracts/request-fingerprint';
 import { isAiTaskPlanVersion, type AiTaskPlanVersionDraft } from '@rental-os/platform-contracts/ai-goal-plan';
+import type { AiTaskRunnerLease } from '@rental-os/platform-server/ai-runtime';
 import type { GuiBusinessObjectFingerprint, GuiTakeoverFenceCoordinator } from './gui-takeover-fence';
 
 // ---------------------------------------------------------------------------
@@ -191,6 +192,9 @@ export type BatchCommitDispatchReport<Output> = Readonly<{
 }>;
 
 export interface CommitChannelAdapter {
+  executeCommitIn?<Input, Output>(tx: object, request: CommitPathExecutionRequest<Input>,
+    executor: (tx: object, args: Readonly<{ input: Input; idempotencyKey: string; expectedRevision: string;
+      projectionPolicy: string; signal?: AbortSignal }>) => Promise<Output>): Promise<CommitPathExecutionResult<Output>>;
   executeCommitPath<Input, Output>(
     request: CommitPathExecutionRequest<Input>,
     executor: (tx: object, args: Readonly<{
@@ -235,8 +239,9 @@ export type OriginalCommitOperationObservation<Output> = Readonly<{
  * dispatchable. The original Core still commits its idempotent operation and
  * receipt atomically; assertDispatchableIn must use that same transaction. */
 export interface OriginalCommitOperationSource<Output> {
-  read(reference: OriginalCommitOperationReference, signal?: AbortSignal): Promise<OriginalCommitOperationObservation<Output>>;
-  assertCurrent(reference: OriginalCommitOperationReference, observation: OriginalCommitOperationObservation<Output>, signal?: AbortSignal): Promise<void>;
+  read(reference: OriginalCommitOperationReference, signal?: AbortSignal, transaction?: object): Promise<OriginalCommitOperationObservation<Output>>;
+  assertCurrent(reference: OriginalCommitOperationReference, observation: OriginalCommitOperationObservation<Output>, signal?: AbortSignal,
+    transaction?: object): Promise<void>;
   assertDispatchableIn(tx: object, reference: OriginalCommitOperationReference,
     observation: OriginalCommitOperationObservation<Output>, signal?: AbortSignal,
     checkpoints?: readonly CapabilityCheckpointEvidence[], approvalProof?: CapabilityApprovalProof): Promise<void>;
@@ -260,20 +265,20 @@ export function createApprovedCommitDispatcher<Output = unknown>(ports: {
     || typeof ports.originalOperations.assertDispatchableIn !== 'function')
     throw new CapabilityChannelError('AI_RECONCILE_UNAVAILABLE', '原操作及收据权威未接入，不能派发或以内存状态恢复');
 
-  const readOriginal = async (reference: OriginalCommitOperationReference, signal?: AbortSignal) => {
+  const readOriginal = async (reference: OriginalCommitOperationReference, signal?: AbortSignal, transaction?: object) => {
     reference = structuredClone(reference);
     if (!reference || [reference.tenantId, reference.taskId, reference.runId, reference.stepId,
       reference.idempotencyKey, reference.capability?.id, reference.capability?.version]
       .some(value => typeof value !== 'string' || !value.trim() || value.length > 191)
       || !/^[a-f0-9]{64}$/u.test(reference.payloadHash))
       throw new CapabilityChannelError('AI_RECONCILE_UNAVAILABLE', '原操作定位不完整');
-    const observation = structuredClone(await ports.originalOperations.read(structuredClone(reference), signal));
+    const observation = structuredClone(await ports.originalOperations.read(structuredClone(reference), signal, transaction));
     if (!observation || requestFingerprint(observation.reference) !== requestFingerprint(reference)
       || !['dispatchable', 'committed', 'AI_RESULT_UNKNOWN'].includes(observation.status)
       || [observation.reconcileRead?.id, observation.reconcileRead?.version]
         .some(value => typeof value !== 'string' || !value.trim() || value.length > 191))
       throw new CapabilityChannelError('AI_RECONCILE_UNAVAILABLE', '原操作定位或收据不匹配');
-    await ports.originalOperations.assertCurrent(structuredClone(reference), structuredClone(observation), signal);
+    await ports.originalOperations.assertCurrent(structuredClone(reference), structuredClone(observation), signal, transaction);
     if (signal?.aborted) throw new CapabilityChannelError('AI_ACCESS_DENIED', '读取原操作已中止');
     return observation;
   };
@@ -288,6 +293,9 @@ export function createApprovedCommitDispatcher<Output = unknown>(ports: {
       taskId: string;
       runId: string;
       expectedFencingToken: number;
+      /** Server-only original measured Native and its exact lease. */
+      transaction?: object;
+      lease?: AiTaskRunnerLease;
       steps: readonly ApprovedCommitStep<Input>[];
       signal?: AbortSignal;
       executor: (
@@ -302,7 +310,7 @@ export function createApprovedCommitDispatcher<Output = unknown>(ports: {
         }>,
       ) => Promise<Output>;
     }): Promise<BatchCommitDispatchReport<Output>> {
-      params = { ...params, steps: structuredClone(params.steps) };
+      params = { ...params, steps: structuredClone(params.steps), lease: params.lease && structuredClone(params.lease) };
       if (!params.steps.length || params.steps.length > 1000 || typeof params.executor !== 'function'
         || new Set(params.steps.map(step => step.stepId)).size !== params.steps.length
         || new Set(params.steps.map(step => step.idempotencyKey)).size !== params.steps.length)
@@ -340,7 +348,7 @@ export function createApprovedCommitDispatcher<Output = unknown>(ports: {
           ...(step.planVersion === undefined ? {} : { planVersion: step.planVersion }),
         };
         let existing: OriginalCommitOperationObservation<Output>;
-        try { existing = await readOriginal(reference, params.signal); }
+        try { existing = await readOriginal(reference, params.signal, params.transaction); }
         catch (error) {
           hadFailure = true;
           haltedReason = error instanceof CapabilityChannelError ? error.code : 'AI_RECONCILE_UNAVAILABLE';
@@ -366,7 +374,9 @@ export function createApprovedCommitDispatcher<Output = unknown>(ports: {
         let executionEntered = false;
         try {
           // Only new dispatch is gated by current takeover and business freshness.
-          const fenceCheck = await ports.fence.assertDispatchAllowed({
+          const initialFence = params.transaction && ports.fenceInTransaction
+            ? ports.fenceInTransaction(params.transaction) : ports.fence;
+          const fenceCheck = await initialFence.assertDispatchAllowed({
             tenantId: params.tenantId,
             taskId: params.taskId,
             expectedFencingToken: params.expectedFencingToken,
@@ -386,7 +396,7 @@ export function createApprovedCommitDispatcher<Output = unknown>(ports: {
 
           // 1b. 核对 GUI 人工修改导致的业务对象新鲜度（若有绑定证据快照）
           if (step.evidenceSnapshots && step.evidenceSnapshots.length > 0) {
-            const freshness = await ports.fence.assertEvidenceFreshForCommit({
+            const freshness = await initialFence.assertEvidenceFreshForCommit({
               tenantId: params.tenantId,
               taskId: params.taskId,
               evidenceSnapshots: step.evidenceSnapshots,
@@ -415,16 +425,19 @@ export function createApprovedCommitDispatcher<Output = unknown>(ports: {
             || planVersion.runId !== params.runId || planVersion.planRevision !== planRevision)
             throw new CapabilityChannelError('AI_REVISION_CONFLICT', '缺少原计划、步骤或审批目标版本');
           requireOriginalCommitApprovalBinding(step.approvalProof, { actionId, targetVersion: expectedRevision, payloadHash: reference.payloadHash });
+          if (!params.transaction || !params.lease || params.lease.taskId !== params.taskId || params.lease.runId !== params.runId
+            || typeof ports.channel.executeCommitIn !== 'function')
+            throw new CapabilityChannelError('AI_ACCESS_DENIED', '正式提交须在原计量首次回调的 Native 内执行');
           if (typeof ports.fenceInTransaction !== 'function')
             throw new CapabilityChannelError('AI_ACCESS_DENIED', '原事务内的接管与业务依据读口未接入');
-          const result = await ports.channel.executeCommitPath(
+          const result = await ports.channel.executeCommitIn(params.transaction,
             {
               capability: step.capability,
               input: step.input,
               idempotencyKey: step.idempotencyKey,
               expectedRevision,
               commitStep: { tenantId: params.tenantId, taskId: params.taskId, runId: params.runId,
-                stepId: step.stepId, actionId, stepRevision, planRevision, planVersion },
+                stepId: step.stepId, actionId, stepRevision, planRevision, planVersion, lease: params.lease },
               satisfiedCheckpoints: step.satisfiedCheckpoints,
               approvalProof: step.approvalProof,
               signal: params.signal,
@@ -468,7 +481,7 @@ export function createApprovedCommitDispatcher<Output = unknown>(ports: {
             || requestFingerprint(result.reconcileRead) !== requestFingerprint(existing.reconcileRead))
             throw new CapabilityChannelError('AI_RECONCILE_UNAVAILABLE', '提交回执与原派发定位不匹配');
           if (result.status === 'committed') {
-            const receipt = await readOriginal(reference, params.signal);
+            const receipt = await readOriginal(reference, params.signal, params.transaction);
             if (receipt.status !== 'committed'
               || requestFingerprint(receipt.output) !== requestFingerprint(result.output)
               || requestFingerprint(receipt.reconcileRead) !== requestFingerprint(result.reconcileRead))

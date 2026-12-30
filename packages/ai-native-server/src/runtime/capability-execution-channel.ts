@@ -6,6 +6,8 @@ import { createHash } from 'node:crypto';
 import { hasEffectivePermission } from '@rental-os/platform-server/permission-match';
 import { isAiExtensibleProposalTarget } from '@rental-os/platform-contracts';
 import { isAiTaskPlanVersion, type AiTaskPlanVersionDraft } from '@rental-os/platform-contracts/ai-goal-plan';
+import type { AiTaskRunnerLease } from '@rental-os/platform-server/ai-runtime';
+import { readCurrentAiTaskFirstEffectIn } from '../task-measured-effects';
 
 export type RuntimeCapabilityEffectLevel = 'read' | 'simulate' | 'draft' | 'commit';
 export type RuntimeCapabilityApprovalPolicy = 'none' | 'policy_conditional' | 'mandatory_proposal';
@@ -144,6 +146,24 @@ export type OriginalCommitApprovalBinding = Readonly<{
   actionId: string;
   target: Readonly<{ resourceType: string; resourceId: string; version: string }>;
 }>;
+type OriginalFirstEffect = NonNullable<Awaited<ReturnType<typeof readCurrentAiTaskFirstEffectIn>>>;
+// One process-local callback slot, not a durable execution or billing ledger.
+// Never clear on error; the original marker and Core receipt own later recovery.
+const consumedCommitCallbacks = new WeakMap<object, Set<string>>();
+export function isOriginalCommitCallbackConsumed(transaction: object, markerId: string): boolean {
+  return consumedCommitCallbacks.get(transaction)?.has(markerId) === true;
+}
+
+async function requireCommitFirstEffectIn(transaction: object, binding: CommitStepBinding,
+  descriptor: RuntimeCapabilityDescriptor): Promise<OriginalFirstEffect> {
+  const first = await readCurrentAiTaskFirstEffectIn(transaction as Parameters<typeof readCurrentAiTaskFirstEffectIn>[0],
+    { taskId: binding.taskId, runId: binding.runId, stepId: binding.stepId, stepRevision: binding.stepRevision,
+      actionId: binding.actionId }, binding.lease);
+  if (!first || isOriginalCommitCallbackConsumed(transaction, first.markerId)
+    || first.toolCode !== descriptor.tool.code || first.toolVersion !== descriptor.tool.version)
+    throw new CapabilityChannelError('AI_ACCESS_DENIED', '缺少本次原计量回调的一次性执行依据，须核对原收据');
+  return first;
+}
 
 export class CapabilityChannelError extends Error {
   constructor(
@@ -534,6 +554,7 @@ export type CommitStepBinding = Readonly<{
   stepRevision: number;
   planRevision: number;
   planVersion: AiTaskPlanVersionDraft;
+  lease: AiTaskRunnerLease;
 }>;
 
 export type CommitPathExecutionRequest<Input> = Readonly<{
@@ -588,7 +609,7 @@ export type OriginalReceiptObservation<Output> =
 
 /** The measured Runner supplies this from its held Task, original Step and
  * current PlanGraph. The caller cannot substitute another tool or revision. */
-export type DraftStepBinding = Omit<CommitStepBinding, 'planVersion'> & Readonly<{
+export type DraftStepBinding = Omit<CommitStepBinding, 'planVersion' | 'lease'> & Readonly<{
   userId: string;
   workspaceId: string | null;
   inputRef: string;
@@ -645,6 +666,8 @@ export interface CapabilityExecutionPorts<CommitTx extends object = object> {
     draftStep?: DraftStepBinding;
     commitStep?: CommitStepBinding;
     originalApproval?: OriginalCommitApprovalBinding;
+    /** Original meter witness only; never approval or business permission. */
+    firstEffect?: OriginalFirstEffect;
     approvalProof?: CapabilityApprovalProof;
     checkpoints: readonly CapabilityCheckpointEvidence[];
   }>, tx?: CommitTx): Promise<void>;
@@ -717,10 +740,9 @@ export function createCapabilityExecutionCoordinator<CommitTx extends object = o
       target: ref,
       draftReady: drafts.has(refKey(ref)),
     });
-    const needsAuthority = projection.approvalRequired || descriptor.approvalPolicy === 'policy_conditional'
+    const needsAuthority = descriptor.effectLevel === 'commit' || projection.approvalRequired || descriptor.approvalPolicy === 'policy_conditional'
       || descriptor.preconditions.length > 0;
-    if (projection.flags.executable && ((needsAuthority && typeof ports.assertActionEvidence !== 'function')
-      || (descriptor.effectLevel === 'commit' && typeof ports.withCommitTransaction !== 'function'))) {
+    if (projection.flags.executable && needsAuthority && typeof ports.assertActionEvidence !== 'function') {
       return { descriptor, principal, revision: tenantConfig?.revision, projection: {
         ...projection, state: 'preview_only' as const, unavailableReason: 'runtime_not_ready' as const,
         flags: { ...projection.flags, executable: false, previewOnly: true }
@@ -781,11 +803,118 @@ export function createCapabilityExecutionCoordinator<CommitTx extends object = o
     }
     if (!ports.assertActionEvidence || revision === undefined)
       throw new CapabilityChannelError('AI_ACCESS_DENIED', '缺少原审批、策略或检查点核验服务');
+    if (commitStep && !tx) throw new CapabilityChannelError('AI_ACCESS_DENIED', '正式提交缺少原 Native');
+    const firstEffect = commitStep && tx ? await requireCommitFirstEffectIn(tx, commitStep, descriptor) : undefined;
     await ports.assertActionEvidence(structuredClone({ descriptor, principal, preset, configurationRevision: revision,
       payloadHash, expectedRevision: request.expectedRevision, idempotencyKey: request.idempotencyKey,
       approvalRequired, approvalProof: proof, checkpoints, ...(draftStep ? { draftStep } : {}),
       ...(originalApproval ? { originalApproval } : {}),
+      ...(firstEffect ? { firstEffect } : {}),
       ...(commitStep ? { commitStep } : {}) }), tx);
+  }
+
+  type CommitExecutor<Input, Output> = (tx: CommitTx, args: Readonly<{ input: Input; idempotencyKey: string;
+    expectedRevision: string; projectionPolicy: string; signal?: AbortSignal }>) => Promise<Output>;
+  async function executeCommit<Input, Output>(request: CommitPathExecutionRequest<Input>,
+    executor: CommitExecutor<Input, Output>, currentTransaction?: CommitTx): Promise<CommitPathExecutionResult<Output>> {
+    const { signal, ...data } = request;
+    assertLive(signal);
+    request = { ...structuredClone(data), signal };
+    const selection = await resolveCurrentProjection(request.capability, currentTransaction);
+    const { descriptor, projection } = selection;
+    if (descriptor.effectLevel !== 'commit') {
+      throw new CapabilityChannelError('AI_CHANNEL_MISMATCH', `非 commit 能力无需走重型提交通道: ${refKey(request.capability)}`);
+    }
+    const binding = request.commitStep;
+    if (!binding || binding.tenantId !== selection.principal.tenantId
+      || [binding.taskId, binding.runId, binding.stepId, binding.actionId]
+        .some(value => typeof value !== 'string' || !value.trim() || value.length > 191)
+      || typeof request.expectedRevision !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,190}$/u.test(request.expectedRevision)
+      || [binding.stepRevision, binding.planRevision].some(value => !Number.isSafeInteger(value) || value < 1)
+      || !binding.lease || binding.lease.taskId !== binding.taskId || binding.lease.runId !== binding.runId
+      || !isAiTaskPlanVersion(binding.planVersion) || binding.planVersion.taskId !== binding.taskId
+      || binding.planVersion.runId !== binding.runId || binding.planVersion.planRevision !== binding.planRevision)
+      throw new CapabilityChannelError('AI_REVISION_CONFLICT', '提交缺少当前租户的计划、步骤和目标版本');
+    if (!request.idempotencyKey || !request.idempotencyKey.trim()) {
+      throw new CapabilityChannelError('AI_IDEMPOTENCY_REQUIRED', 'commit 写入必须携带不可变幂等键');
+    }
+    if (!descriptor.reconcileRead) {
+      throw new CapabilityChannelError('AI_RECONCILE_UNAVAILABLE', `commit 能力缺少原结果核对口: ${refKey(request.capability)}`);
+    }
+    if (projection.state !== 'executable') {
+      const code = projection.unavailableReason === 'tenant_disabled' || projection.unavailableReason === 'not_in_tenant_restriction'
+        ? 'AI_CAPABILITY_DISABLED'
+        : 'AI_ACCESS_DENIED';
+      throw new CapabilityChannelError(code, `commit 能力当前不可执行 (${projection.state}/${projection.unavailableReason ?? 'unknown'})`);
+    }
+
+    if (!currentTransaction && !ports.withCommitTransaction)
+      throw new CapabilityChannelError('AI_RECONCILE_UNAVAILABLE', '正式提交事务未接入');
+    // Snapshot first. Approval and checkpoint authority is re-read inside
+    // the original transaction, bound to the exact input passed to executor.
+    assertLive(signal);
+    let started = false, returned = false;
+    try {
+      const inTransaction: NonNullable<CapabilityExecutionPorts<CommitTx>['withCommitTransaction']> = currentTransaction
+        ? (_context, run) => run(currentTransaction) : ports.withCommitTransaction!;
+      const output = await inTransaction(
+        {
+          capability: structuredClone(request.capability),
+          commitStep: structuredClone(binding),
+          idempotencyKey: request.idempotencyKey,
+          expectedRevision: request.expectedRevision,
+        },
+        async tx => {
+          if (started) throw new CapabilityChannelError('AI_REVISION_CONFLICT', '原操作已派发，请先核对原收据');
+          assertLive(signal);
+          const current = await revalidate(selection, request.capability, tx);
+          await verifyEvidence(current, request, tx, undefined, binding);
+          await revalidate(current, request.capability, tx);
+          assertLive(signal);
+          if (started) throw new CapabilityChannelError('AI_REVISION_CONFLICT', '原操作已派发，请先核对原收据');
+          const first = await requireCommitFirstEffectIn(tx, binding, descriptor);
+          const consumed = consumedCommitCallbacks.get(tx) ?? new Set<string>();
+          if (consumed.has(first.markerId))
+            throw new CapabilityChannelError('AI_REVISION_CONFLICT', '本次原回调已派发，只能核对原收据');
+          consumed.add(first.markerId); consumedCommitCallbacks.set(tx, consumed);
+          started = true;
+          const result = await executor(tx, {
+            input: request.input,
+            idempotencyKey: request.idempotencyKey,
+            expectedRevision: request.expectedRevision,
+            projectionPolicy: descriptor.projectionPolicy,
+            signal: request.signal,
+          });
+          returned = true;
+          return result;
+        },
+      );
+      if (!returned) throw new CapabilityChannelError('AI_RECONCILE_UNAVAILABLE', '未取得原操作结果');
+      assertLive(signal);
+      await revalidate(selection, request.capability, currentTransaction);
+      assertLive(signal);
+      return Object.freeze({
+        status: 'committed' as const,
+        channel: 'commit_path' as const,
+        capability: request.capability,
+        idempotencyKey: request.idempotencyKey,
+        reconcileRead: structuredClone(descriptor.reconcileRead),
+        output,
+      });
+    } catch (error) {
+      if (started && (returned || signal?.aborted || uncertain(error))) {
+        // 超时/断线/未知结果一律落 AI_RESULT_UNKNOWN，绝不换幂等键重试或假设已回滚
+        return Object.freeze({
+          status: 'AI_RESULT_UNKNOWN' as const,
+          channel: 'commit_path' as const,
+          capability: request.capability,
+          idempotencyKey: request.idempotencyKey,
+          reconcileRead: structuredClone(descriptor.reconcileRead),
+          reason: 'commit_outcome_uncertain',
+        });
+      }
+      throw error;
+    }
   }
 
   return Object.freeze({
@@ -922,106 +1051,13 @@ export function createCapabilityExecutionCoordinator<CommitTx extends object = o
       return confirmed;
     },
 
-    async executeCommitPath<Input, Output>(
-      request: CommitPathExecutionRequest<Input>,
-      executor: (tx: CommitTx, args: Readonly<{
-        input: Input;
-        idempotencyKey: string;
-        expectedRevision: string;
-        projectionPolicy: string;
-        signal?: AbortSignal;
-      }>) => Promise<Output>,
-    ): Promise<CommitPathExecutionResult<Output>> {
-      const { signal, ...data } = request;
-      assertLive(signal);
-      request = { ...structuredClone(data), signal };
-      const selection = await resolveCurrentProjection(request.capability);
-      const { descriptor, projection } = selection;
-      if (descriptor.effectLevel !== 'commit') {
-        throw new CapabilityChannelError('AI_CHANNEL_MISMATCH', `非 commit 能力无需走重型提交通道: ${refKey(request.capability)}`);
-      }
-      const binding = request.commitStep;
-      if (!binding || binding.tenantId !== selection.principal.tenantId
-        || [binding.taskId, binding.runId, binding.stepId, binding.actionId]
-          .some(value => typeof value !== 'string' || !value.trim() || value.length > 191)
-        || typeof request.expectedRevision !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,190}$/u.test(request.expectedRevision)
-        || [binding.stepRevision, binding.planRevision].some(value => !Number.isSafeInteger(value) || value < 1)
-        || !isAiTaskPlanVersion(binding.planVersion) || binding.planVersion.taskId !== binding.taskId
-        || binding.planVersion.runId !== binding.runId || binding.planVersion.planRevision !== binding.planRevision)
-        throw new CapabilityChannelError('AI_REVISION_CONFLICT', '提交缺少当前租户的计划、步骤和目标版本');
-      if (!request.idempotencyKey || !request.idempotencyKey.trim()) {
-        throw new CapabilityChannelError('AI_IDEMPOTENCY_REQUIRED', 'commit 写入必须携带不可变幂等键');
-      }
-      if (!descriptor.reconcileRead) {
-        throw new CapabilityChannelError('AI_RECONCILE_UNAVAILABLE', `commit 能力缺少原结果核对口: ${refKey(request.capability)}`);
-      }
-      if (projection.state !== 'executable') {
-        const code = projection.unavailableReason === 'tenant_disabled' || projection.unavailableReason === 'not_in_tenant_restriction'
-          ? 'AI_CAPABILITY_DISABLED'
-          : 'AI_ACCESS_DENIED';
-        throw new CapabilityChannelError(code, `commit 能力当前不可执行 (${projection.state}/${projection.unavailableReason ?? 'unknown'})`);
-      }
+    executeCommitPath<Input, Output>(request: CommitPathExecutionRequest<Input>, executor: CommitExecutor<Input, Output>) {
+      return executeCommit(request, executor);
+    },
 
-      if (!ports.withCommitTransaction)
-        throw new CapabilityChannelError('AI_RECONCILE_UNAVAILABLE', '正式提交事务未接入');
-      // Snapshot first. Approval and checkpoint authority is re-read inside
-      // the original transaction, bound to the exact input passed to executor.
-      assertLive(signal);
-      let started = false, returned = false;
-      try {
-        const output = await ports.withCommitTransaction(
-          {
-            capability: structuredClone(request.capability),
-            commitStep: structuredClone(binding),
-            idempotencyKey: request.idempotencyKey,
-            expectedRevision: request.expectedRevision,
-          },
-          async tx => {
-            if (started) throw new CapabilityChannelError('AI_REVISION_CONFLICT', '原操作已派发，请先核对原收据');
-            assertLive(signal);
-            const current = await revalidate(selection, request.capability, tx);
-            await verifyEvidence(current, request, tx, undefined, binding);
-            await revalidate(current, request.capability, tx);
-            assertLive(signal);
-            if (started) throw new CapabilityChannelError('AI_REVISION_CONFLICT', '原操作已派发，请先核对原收据');
-            started = true;
-            const result = await executor(tx, {
-              input: request.input,
-              idempotencyKey: request.idempotencyKey,
-              expectedRevision: request.expectedRevision,
-              projectionPolicy: descriptor.projectionPolicy,
-              signal: request.signal,
-            });
-            returned = true;
-            return result;
-          },
-        );
-        if (!returned) throw new CapabilityChannelError('AI_RECONCILE_UNAVAILABLE', '未取得原操作结果');
-        assertLive(signal);
-        await revalidate(selection, request.capability);
-        assertLive(signal);
-        return Object.freeze({
-          status: 'committed' as const,
-          channel: 'commit_path' as const,
-          capability: request.capability,
-          idempotencyKey: request.idempotencyKey,
-          reconcileRead: structuredClone(descriptor.reconcileRead),
-          output,
-        });
-      } catch (error) {
-        if (started && (returned || signal?.aborted || uncertain(error))) {
-          // 超时/断线/未知结果一律落 AI_RESULT_UNKNOWN，绝不换幂等键重试或假设已回滚
-          return Object.freeze({
-            status: 'AI_RESULT_UNKNOWN' as const,
-            channel: 'commit_path' as const,
-            capability: request.capability,
-            idempotencyKey: request.idempotencyKey,
-            reconcileRead: structuredClone(descriptor.reconcileRead),
-            reason: 'commit_outcome_uncertain',
-          });
-        }
-        throw error;
-      }
+    /** Reuse the original measured callback Native; never open another transaction. */
+    executeCommitIn<Input, Output>(tx: CommitTx, request: CommitPathExecutionRequest<Input>, executor: CommitExecutor<Input, Output>) {
+      return executeCommit(request, executor, tx);
     },
 
     /** 历史/unknown 结果核对口：即使原 commit 能力被租户后续停用，只要当前主体仍具备
