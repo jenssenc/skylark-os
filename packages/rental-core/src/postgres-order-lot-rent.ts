@@ -114,11 +114,10 @@ export async function previewLotRent<Tx extends RentalCoreFactTransaction>(tx: T
   const ids = [...new Set(portions.map(part => part.lotId))].sort();
   if (portions.some(part => !byId.has(part.allocationId))) throw mismatch();
   const shares = new Map<string, Share>(), capacity = new Map<string, number>();
-  const sources = new Map<string, import("./operating-lots").OperatingLot>();
+  const sources = await lots.rentSources(tx, tenantId, ids, lock, true);
   for (const id of ids) {
-    const record = await lots.rentSource(tx, tenantId, id, lock, true);
+    const record = sources.get(id)!;
     if (record.currency !== currency || record.itemGroupId !== line.itemGroupId) throw mismatch();
-    sources.set(id, record);
     capacity.set(id, record.quantity);
     shares.set(id, { lotId: id, assetId: "lot:" + id, assetNo: null, lotRevision: record.revision,
       slices: [], weightMillis: 0, amount: 0, roundingCent: 0 });

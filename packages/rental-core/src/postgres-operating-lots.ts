@@ -395,11 +395,45 @@ export class RentalOperatingLotRepository<Tx extends RentalCoreFactTransaction> 
     await scope.current();
     return records;
   }
-  /** 原交接可以早于拆并。新归集与拆并、处置共用批次行锁。 */
-  async rentSource(tx: Tx, tenantId: string, id: string, lock: boolean, mapping: boolean) {
-    const scope = this.scope(tx, tenantId, mapping);
+  /** 多批分配须先核全体范围，再按稳定顺序锁定。锁后核对原修订和祖先份额，旁支只参与守恒校验。 */
+  private async verifiedTargets(tx: Tx, scope: LotScope<Tx>, ids: readonly string[], lock: boolean) {
+    const keys = [...new Set(ids)].sort();
+    if (!keys.length || keys.some(id => !uuid.safeParse(id).success)) throw new BadRequestException("经营批次标识无效");
     await scope.current();
-    const record = await this.load(tx, scope, id, lock);
+    const rows = await tx.$queryRaw<Row[]>(sql`SELECT * FROM rental_operating_lots WHERE "tenantId"=${scope.tenantId}
+      AND "workspaceId"=${scope.workspaceId} AND id IN (${join(keys)})`);
+    const targets = new Map<string, OperatingLot>();
+    for (const row of rows) {
+      const record = this.parse(row);
+      scope.visible(record);
+      targets.set(record.id, record);
+    }
+    if (rows.length !== keys.length || keys.some(id => !targets.has(id))) throw new NotFoundException("经营批次不在当前范围");
+    if (lock) {
+      await scope.current();
+      const locked = await tx.$queryRaw<Row[]>(sql`SELECT * FROM rental_operating_lots WHERE "tenantId"=${scope.tenantId}
+        AND "workspaceId"=${scope.workspaceId} AND id IN (${join(keys)}) ORDER BY id FOR UPDATE`);
+      if (locked.length !== keys.length || locked.some(row => !isDeepStrictEqual(this.parse(row), targets.get(row.id))))
+        throw new ConflictException("经营批次已变化，请重新核对原分配");
+    }
+    for (let offset = 0; offset < keys.length; offset += 100) {
+      const batch = keys.slice(offset, offset + 100).map(id => targets.get(id)!);
+      const verified = await verifiedLotHistory(tx, scope, batch);
+      if (batch.some(record => !verified.has(record.id))) throw invalid();
+    }
+    await scope.current();
+    return targets;
+  }
+  /** 原交接可早于拆并。原费用行及收退只核当时的目标，不能把原批替换成现在的子批。 */
+  rentSources(tx: Tx, tenantId: string, ids: readonly string[], lock: boolean, mapping: boolean) {
+    return this.verifiedTargets(tx, this.scope(tx, tenantId, mapping), ids, lock);
+  }
+  /** 时长等查询在收集一组对象后另行核祖先并分项标缺，单条定位阶段只核本批及相邻份额。 */
+  async rentSource(tx: Tx, tenantId: string, id: string, lock: boolean, mapping: boolean) {
+    if (lock || mapping) return (await this.rentSources(tx, tenantId, [id], lock, mapping)).get(id)!;
+    const scope = this.scope(tx, tenantId);
+    await scope.current();
+    const record = await this.load(tx, scope, id);
     if (!record) throw new NotFoundException("经营批次不在当前范围");
     await this.roots(tx, scope, record);
     await this.lineage(tx, scope, record);
@@ -610,18 +644,14 @@ export class RentalOperatingLotRepository<Tx extends RentalCoreFactTransaction> 
     }
     const change=input as RestructureLot;
     if(!change.parents.some(parent=>parent.id===id&&parent.revision===input.expectedRevision))throw new BadRequestException("拆并缺少原目标与修订");
-    const parents:OperatingLot[]=[];
-    for(const ref of [...change.parents].sort((a,b)=>a.id.localeCompare(b.id))){const parent=await this.load(tx,scope,ref.id,true);
-      if(!parent)throw new NotFoundException("原批次不在当前范围");
-      if(parent.revision!==ref.revision||parent.effectiveTo!==null||Date.parse(parent.effectiveFrom)>Date.parse(now))throw new ConflictException("原批次已变化或已结束");
-      parents.push(parent);
-    }
-    // 全部父批次按固定顺序锁定后再核原件。两支重新合并时同一祖先只核一次。
-    const parentIds = parents.map(parent => parent.id);
+    const parentIds = change.parents.map(parent => parent.id).sort((a, b) => a.localeCompare(b));
+    const targets = await this.verifiedTargets(tx, scope, parentIds, true);
+    const parents = parentIds.map(parentId => targets.get(parentId)!);
+    if (change.parents.some(ref => targets.get(ref.id)!.revision !== ref.revision)
+      || parents.some(parent => parent.effectiveTo !== null || Date.parse(parent.effectiveFrom) > Date.parse(now)))
+      throw new ConflictException("原批次已变化或已结束");
     if ((await exitHandoverTotals(tx, tenantId, scope.workspaceId, "lot", parentIds)).size)
       throw new ConflictException("原批次已有实际处置份额，不能按原登记全量拆并");
-    const verified = await verifiedLotHistory(tx, scope, parents);
-    if (parentIds.some(parentId => !verified.has(parentId))) throw invalid();
     // 经营登记、组合、退出与拆并都已先取得同一个空间行锁。在父批次锁内复核，防止审批和拆并同时生效。
     await retainPartnerLots(tx, { tenantId, workspaceId: scope.workspaceId }, parentIds);
     const pendingExit = await tx.$queryRaw<{ id: string }[]>(sql`SELECT id FROM rental_asset_exits

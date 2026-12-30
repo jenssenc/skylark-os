@@ -74,9 +74,11 @@ export class RentalOrderRentConfirmationRepository<Tx extends RentalCoreFactTran
       if ("lotId" in item) lots.set(item.lotId, Math.max(lots.get(item.lotId) ?? 0, item.lotRevision));
       else ids.add(item.assetId);
     }
-    for (const id of [...lots.keys()].sort()) {
-      const lot = await this.lots.rentSource(tx, tenantId, id, lock, false);
-      if (lot.revision < lots.get(id)! || ids.has("lot:" + id)) throw new ConflictException("批次修订或归集身份不一致");
+    if (lots.size) {
+      const sources = await this.lots.rentSources(tx, tenantId, [...lots.keys()], lock, false);
+      for (const [id, revision] of lots) {
+        if (sources.get(id)!.revision < revision || ids.has("lot:" + id)) throw new ConflictException("批次修订或归集身份不一致");
+      }
     }
     return [...ids].sort();
   }
