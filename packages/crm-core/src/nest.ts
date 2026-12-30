@@ -1649,6 +1649,20 @@ export class CrmController {
       return this.matterRuntime().businessEvidence(who, { objectType: "lead", objectId }, matterId, body);
     });
   }
+  @Post(CRM_HTTP.customerMatterTaskEvidence.path) @HttpCode(200)
+  customerMatterTaskEvidence(@Param() params: unknown, @Body() body: unknown) {
+    return this.invoke(who => {
+      const { objectId, matterId } = CRM_HTTP.customerMatterTaskEvidence.params.parse(params);
+      return this.matterRuntime().taskEvidence(who, { objectType: "customer", objectId }, matterId, body);
+    });
+  }
+  @Post(CRM_HTTP.leadMatterTaskEvidence.path) @HttpCode(200)
+  leadMatterTaskEvidence(@Param() params: unknown, @Body() body: unknown) {
+    return this.invoke(who => {
+      const { objectId, matterId } = CRM_HTTP.leadMatterTaskEvidence.params.parse(params);
+      return this.matterRuntime().taskEvidence(who, { objectType: "lead", objectId }, matterId, body);
+    });
+  }
   @Post(CRM_HTTP.customerMatterRequestEvidence.path) @HttpCode(200)
   customerMatterRequestEvidence(@Param() params: unknown, @Body() body: unknown) {
     return this.invoke(who => {

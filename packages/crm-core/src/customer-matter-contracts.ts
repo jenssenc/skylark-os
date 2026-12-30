@@ -4,6 +4,7 @@ import { CoreObjectReferenceSchema } from "@rental-os/core-contracts";
 import { CrmMatterBusinessLinkSchema, CrmMatterBusinessSourceSchema } from "./customer-matter-business-contracts";
 export * from "./customer-matter-business-contracts";
 import { CrmCustomerNameSchema } from "./customer-contracts";
+import { CrmLeadTaskDestinationSchema } from "./lead-task-contracts";
 import { CrmIdSchema as id, CrmMemberIdSchema as member, CrmRevisionSchema as revision,
   CrmTaskReminderTimeSchema as instant, CrmTimeZoneSchema as zone } from "./contract-values";
 
@@ -25,6 +26,18 @@ const closure = { references: z.array(reference.extend({ disposition: z.enum(["i
 const origin = z.object({ scope: CrmMatterScopeSchema, id, revision }).strict();
 export const CrmMatterTaskSchema = origin;
 export type CrmMatterTask = z.infer<typeof CrmMatterTaskSchema>;
+// 原待办逐次核权。事项只携带最小核对结果，完成待办不证明行业交付。
+export const CrmMatterTaskObservationSchema = z.discriminatedUnion("status", [
+  z.object({ status: z.literal("unavailable") }).strict(),
+  z.object({ status: z.literal("observed"), source: CrmMatterTaskSchema, title: text(160),
+    state: z.enum(["pending", "completed", "cancelled", "transferred"]), assigneeId: member, dueAt: instant,
+    destination: CrmLeadTaskDestinationSchema.optional() }).strict()
+]);
+export type CrmMatterTaskObservation = z.infer<typeof CrmMatterTaskObservationSchema>;
+export const CrmMatterTaskEvidenceQuerySchema = z.object({ revision }).strict();
+export const CrmMatterTaskEvidenceSchema = z.object({ matterId: id, revision,
+  rows: z.array(z.object({ task: CrmMatterTaskSchema, observation: CrmMatterTaskObservationSchema }).strict()) }).strict();
+export type CrmMatterTaskEvidence = z.infer<typeof CrmMatterTaskEvidenceSchema>;
 export const CrmMatterActivitySchema = origin;
 export type CrmMatterActivity = z.infer<typeof CrmMatterActivitySchema>;
 const continuationEnd = z.object({ matterId: id, requestId: id, expectedRevision: revision, revision }).strict();

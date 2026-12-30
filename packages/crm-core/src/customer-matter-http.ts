@@ -1,6 +1,7 @@
 /** 事项和原收据复用主关联的客户或线索权限，不开放共享资料或商机旁路。 */
 import { z } from "zod";
 import { CrmIdSchema } from "./contract-values";
+import { CrmMatterTaskEvidenceQuerySchema, CrmMatterTaskEvidenceSchema } from "./customer-matter-contracts";
 import { CrmMatterBusinessQuerySchema, CrmMatterBusinessOptionsSchema, CrmMatterBusinessEvidenceSchema } from "./customer-matter-business-contracts";
 import { CrmPromiseInboxQuerySchema, CrmPromiseInboxPageSchema, CreateCrmMattersSchema, ChangeCrmMatterSchema, CrmMatterQuerySchema, CrmMatterPageSchema, CrmMatterSummarySchema,
   CrmMatterHistoryQuerySchema, CrmMatterHistorySchema, CrmMatterReceiptSchema, CrmMatterLookupSchema, CrmLeadPromiseInboxPageSchema,
@@ -11,6 +12,7 @@ function routes(resource: "customer" | "lead") {
   const params = z.object({ objectId: CrmIdSchema }).strict(), record = params.extend({ matterId: CrmIdSchema });
   const read = { method: "POST", purpose: "business", resource, permission: "read", startsNewBusiness: false, params } as const;
   return {
+    taskEvidence: { ...read, params: record, path: [root, "records/:matterId/task-evidence"].join("/"), summary: "逐笔核对原事项关联待办的当前修订、状态、责任人与去向", body: CrmMatterTaskEvidenceQuerySchema, response: CrmMatterTaskEvidenceSchema },
     summary: { ...read, method: "GET", path: `${root}/summary`, summary: "查看本人当前待答复承诺和超期概况", response: CrmMatterSummarySchema },
     record: { ...read, method: "GET", params: record, path: `${root}/records/:matterId`, summary: "核对原事项当前修订", response: CrmMatterPageSchema },
     businessOptions: { ...read, params: record, path: `${root}/records/:matterId/business-options`, summary: "按当前本人事项核对原项目及单据关联候选", body: CrmMatterBusinessQuerySchema, response: CrmMatterBusinessOptionsSchema },
@@ -35,6 +37,7 @@ export const CRM_MATTER_HTTP = {
   customerMatterBusinessEvidence: customer.businessEvidence, leadMatterBusinessEvidence: lead.businessEvidence,
   customerMatterReplyEvidence: customer.replyEvidence, leadMatterReplyEvidence: lead.replyEvidence,
   customerMatterRequestEvidence: customer.requestEvidence, leadMatterRequestEvidence: lead.requestEvidence,
+  customerMatterTaskEvidence: customer.taskEvidence, leadMatterTaskEvidence: lead.taskEvidence,
   customerMatterSummary: customer.summary, customerMatterList: customer.list, customerMatterCreate: customer.create, customerMatterChange: customer.change,
   customerMatterHistory: customer.history, customerMatterReceipt: customer.receipt,
   leadMatterSummary: lead.summary, leadMatterList: lead.list, leadMatterCreate: lead.create, leadMatterChange: lead.change,

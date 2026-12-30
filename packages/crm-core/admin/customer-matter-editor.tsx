@@ -6,6 +6,7 @@ import { UnsavedChangesGuard, useLocale } from "@rental-os/platform-admin/core";
 import { CreateCrmMattersSchema, ChangeCrmMatterSchema, CrmTimeZoneSchema, type CrmMatter, type ChangeCrmMatter,
   crmMatterReferences, type CrmMatterScope, type CrmMatterTask } from "@rental-os/crm-core/contracts";
 import { MatterTaskChoice } from "./customer-matter-tasks";
+import { MatterTaskReview } from "./customer-matter-task-review";
 import { MatterBusinessChoice } from "./customer-matter-business";
 import { MatterContinuationChoice } from "./customer-matter-continuation";
 import { MatterFulfillmentChoice } from "./customer-matter-fulfillment";
@@ -299,6 +300,7 @@ export function MatterEditor({ edit, scope, busy, issue, disabled, commitmentsAv
         {awaitingResult && <Alert type="warning" title={t("当前只能引用原编号。请回原业务核实结果，先保留本事项跟进。",
           "The original result cannot be verified here. Keep this request open and check the source.")} />}
         {Boolean(row?.crmTasks?.length) && <>
+          {row && <MatterTaskReview row={row} scope={scope} disabled={locked} />}
           {row?.crmTasks?.map(task => <p key={task.scope.objectType + task.id}>{t("关联待办", "Linked task")} · {task.id} · v{task.revision}</p>)}
           {field(t("待办后续去向（原待办仍独立办理）", "Follow-up for linked tasks, managed separately"), taskFollowup, setTaskFollowup)}
         </>}

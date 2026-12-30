@@ -8,6 +8,7 @@ import { CrmMatterBusinessCandidatesSchema, CrmMatterBusinessOptionsSchema, CrmM
 import { crmMatterBusinessContext, crmMatterBusinessFingerprint, observeCrmMatterBusiness, validateCrmMatterBusinessProof } from "./customer-matter-business";
 import { acceptCrmMatterContinuation, verifyCrmMatterContinuation } from "./customer-matter-continuation";
 import { verifyCrmMatterFulfillment, verifyCrmMatterProgress } from "./customer-matter-fulfillment";
+import { CrmMatterTaskEvidenceQuerySchema, CrmMatterTaskEvidenceSchema, type CrmMatterTaskObservation } from "./customer-matter-contracts";
 import { CrmError, CrmIdSchema } from "./contracts";
 import { ChangeCrmMatterSchema, CreateCrmMattersSchema, CrmMatterHistoryQuerySchema, CrmMatterPageSchema,
   CrmPromiseInboxQuerySchema, CrmPromiseInboxPageSchema, CrmLeadPromiseInboxPageSchema, type CrmLeadPromiseInboxRow, type CrmPromiseInboxQuery, type CrmPromiseInboxRow,
@@ -37,7 +38,7 @@ export interface CrmMatterUnit {
   list(query: CrmMatterQuery): Promise<CrmMatter[]>;
   summary(asOf: string): Promise<CrmMatterSummary>;
   history(id: string, before: number | undefined, limit: number): Promise<CrmMatterVersion[]>;
-  checkTasks(references: readonly CrmMatterTask[]): Promise<void>;
+  checkTasks(references: readonly CrmMatterTask[], mode?: "link" | "review"): Promise<CrmMatterTaskObservation[]>;
   checkActivity(reference: CrmMatterActivity, occurredAt: string, channel?: CrmMatter["source"]["channel"]): Promise<void>;
   observeRequest?(reference: CrmMatterRequestFollowup): Promise<CrmMatterRequestObservation>;
   write(version: CrmMatterVersion): Promise<void>;
@@ -356,6 +357,23 @@ export class CrmCustomerMatterService {
       await this.current(unit, id);
       const found = await unit.history(id, before, limit + 1), entries = found.slice(0, limit);
       return { entries, next: found.length > limit ? entries.at(-1)?.matter.revision : undefined };
+    });
+  }
+  taskEvidence(principal: CorePrincipal, scope: CrmMatterScope, id: string, input: unknown) {
+    const query = CrmMatterTaskEvidenceQuerySchema.parse(input);
+    return this.run(principal, scope, "read", async unit => {
+      const row = await this.current(unit, id);
+      requireRevision(row.revision, query.revision);
+      const rows = [];
+      for (const task of row.crmTasks ?? []) {
+        let observation: CrmMatterTaskObservation = { status: "unavailable" };
+        try { observation = (await unit.checkTasks([task], "review"))[0] ?? observation; }
+        catch (error) {
+          if (!(error instanceof CrmError) || !["denied", "not_found", "state_conflict", "revision_conflict"].includes(error.code)) throw error;
+        }
+        rows.push({ task, observation });
+      }
+      return CrmMatterTaskEvidenceSchema.parse({ matterId: row.id, revision: row.revision, rows });
     });
   }
   private async current(unit: CrmMatterUnit, id: string) {
