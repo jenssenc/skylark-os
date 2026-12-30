@@ -544,9 +544,9 @@ function loginRoutes() {
 
 type EntryOptions = Pick<ApplicationOptions, "session" | "brandName" | "brand" | "loginDisplay" | "messages" | "federationLoginPage">;
 type WorkspaceMount = { element: ReactNode; dispose(): void };
-const workspaceEntrances = ["/", "/work", "/agent"];
+const workspaceEntrances = ["/", "/work", "/agent", "/settings/profile"];
 
-/** 仅为首次访问工作台或显式登录网址的 Web 宿主延迟业务装配。别名、行业深链和桌面桥接
+/** 首次访问工作台、个人资料或显式登录网址的 Web 宿主先核原会话，再装配业务。别名、行业深链和桌面桥接
  * 直接交完整路由。原登录收到回执并完成导航后才退出，不能按缓存或登录中的状态切换。 */
 export function createPlatformAdminEntry(options: EntryOptions, load: () => Promise<
   (create: typeof createPlatformAdminApplication) => WorkspaceMount

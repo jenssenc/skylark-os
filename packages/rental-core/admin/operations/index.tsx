@@ -1,10 +1,15 @@
-/** 工作台和经营报表以同一 Rental 贡献登记，正文沿当前宿主接点读取原业务事实。 */
+/** 工作台和经营报表同步登记原菜单与上下文，正文首次访问时加载，仍沿原宿主接点读取业务事实。 */
 import type { CoreAdminContribution } from "@rental-os/core-contracts";
 import type { CoreRouteComponent } from "@rental-os/platform-admin/core";
-import { WorkbenchPage } from "./WorkbenchPage";
-import { WorkspaceOperationReportPage } from "./WorkspaceOperationReportPage";
+import { lazyAdminPage } from "@rental-os/platform-admin/application";
 import { RentalOperationsPageProvider, type RentalOperationsPageContext } from "./page-context";
 import { RENTAL_OPERATIONS_CORE_ID, RENTAL_OPERATIONS_PAGES } from "./pages";
+
+const WorkbenchContent = lazyAdminPage(() => import("./WorkbenchPage").then(module => module.WorkbenchPage));
+const OperationReportContent = lazyAdminPage(() => import("./WorkspaceOperationReportPage").then(module => module.WorkspaceOperationReportPage));
+
+function WorkbenchPage() { return <WorkbenchContent />; }
+function WorkspaceOperationReportPage() { return <OperationReportContent />; }
 
 export const rentalOperationsPageComponents: Readonly<Record<string, CoreRouteComponent>> = {
   [RENTAL_OPERATIONS_PAGES.workbench.id]: WorkbenchPage,

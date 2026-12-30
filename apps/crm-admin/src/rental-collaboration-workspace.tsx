@@ -10,9 +10,6 @@ import { useCoreSession, type CoreRouteComponent } from "@rental-os/platform-adm
 import { useLocale } from "@rental-os/platform-admin/locale";
 import { ADMIN_BRAND_NAME, AdminBrandMark } from "@rental-os/platform-admin/shell";
 import { AnimatedIcon, type AnimatedIconName } from "@rental-os/platform-admin/ui";
-import { CollaborationPage } from "@rental-os/platform-admin/collaboration";
-import { AutomationPage } from "@rental-os/platform-admin/automation";
-import { ExternalIntegrationsPage, FederationSettingsPage, FederationLoginPage, EnterpriseAccountPage } from "@rental-os/platform-admin/external-integrations";
 import { createRentalAdminContribution, createRentalBrowserAdminHost, createRentalNavigation,
   createRentalNavigationPresentation, createRentalShell, rentalPublicManagement,
   rentalPublicPageContent, createRentalWorkSources } from "@rental-os/rental-core/admin";
@@ -25,6 +22,14 @@ import { createRentalAgentPresets, createRentalAssistantAdminContribution } from
 import { createRentalAssistant } from '@rental-os/rental-core/admin/assistant';
 import { createRentalAssistantNavigation } from '@rental-os/rental-core/admin/assistant-navigation';
 import { aiRuntime, crm, rental, multimodal, coreOrder } from "virtual:crm-core-manifest";
+
+// CRM 也从协作入口同步使用关联控件。单独加载管理页，避免控件把整页带入工作区。
+const CollaborationPage = lazyAdminPage(() => import("@rental-os/platform-admin/collaboration/page").then(module => module.CollaborationPage));
+const AutomationPage = lazyAdminPage(() => import("@rental-os/platform-admin/automation").then(module => module.AutomationPage));
+const ExternalIntegrationsPage = lazyAdminPage(() => import("@rental-os/platform-admin/external-integrations").then(module => module.ExternalIntegrationsPage));
+const FederationSettingsPage = lazyAdminPage(() => import("@rental-os/platform-admin/external-integrations").then(module => module.FederationSettingsPage));
+const FederationLoginPage = lazyAdminPage(() => import("@rental-os/platform-admin/external-integrations").then(module => module.FederationLoginPage));
+const EnterpriseAccountPage = lazyAdminPage(() => import("@rental-os/platform-admin/external-integrations").then(module => module.EnterpriseAccountPage));
 
 export function createCollaborationWorkspace(session: RentalBrowserAdminSession, create: typeof createPlatformAdminApplication) {
   if (!rental) throw new Error("组合后台缺少已核定的 Rental 清单");

@@ -10,6 +10,7 @@
   "description": "公共 React 后台外壳、UIArc 适配和声明式 Core 页面接入",
   "exports": {
     "./collaboration": "./src/features/collaboration/index.ts",
+    "./collaboration/page": "./src/features/collaboration/CollaborationPage.tsx",
     ".": "./src/index.ts",
     "./core": "./src/core/index.ts",
     "./ui": "./src/components/ui/index.ts",
@@ -313,6 +314,7 @@
     "*": {
       "files": ["src/runtime/browser-files.ts"],
       "collaboration": ["src/features/collaboration/index.ts"],
+      "collaboration/page": ["src/features/collaboration/CollaborationPage.tsx"],
       "appearance": [
         "src/features/appearance/index.ts"
       ],
