@@ -2,10 +2,12 @@
 import { BadRequestException, ConflictException, ForbiddenException, NotFoundException, ServiceUnavailableException } from "@nestjs/common";
 import type { Prisma } from "@prisma/client";
 import { join, sqltag as sql } from "@prisma/client/runtime/library";
+import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { requestFingerprint } from "./postgres-idempotency";
 import { readAssetControls } from "./postgres-asset-control-read";
 import { assertAssetsNotExited } from "./postgres-asset-exit-facts";
+import { lotProgress, lotTrails, type LotMove } from "./postgres-preventive-lot";
 import { authorizedPlan, lostPlan, planVersions } from "./postgres-preventive-plans";
 import { assertPreventiveInspectionAccess, preventiveAccess, type PreventiveActor, type PreventiveServices } from "./preventive-maintenance-access";
 import type { PreventiveBaseline, PreventiveDue, PreventivePlan, PreventiveProject, PreventiveVersion } from "./preventive-maintenance";
@@ -13,13 +15,14 @@ import type { PreventiveExecution, PreventiveResult, PreventiveWorkView } from "
 
 type Tx = Prisma.TransactionClient;
 type Arrange = Extract<PreventiveExecution, { action: "arrange" }>;
-type ActionBody = { cycleId: string; revision: number; operationId: string; workOrderId: string; controlId: string | null;
+export type PreventiveAction = { cycleId: string; revision: number; operationId: string; workOrderId: string; controlId: string | null;
   recordedAt: string; recordedBy: string; result: PreventiveResult | null; baseline: PreventiveBaseline | null;
   reason: string; submissionHash: string | null; submittedAt: string | null;
   files: { id: string; checksum: string; uploadedBy: string; uploadScene: string }[] };
 interface Cycle {
   planId: string; planRevision: number; projectId: string; cycleId: string; targetId: string; locationId: string; generation: number;
-  observation: PreventiveDue; digest: string; event: ActionBody | null; eventHash: string | null; eventRevision: number | null;
+  kind: "asset" | "lot"; observation: PreventiveDue; digest: string; event: PreventiveAction | null; eventHash: string | null; eventRevision: number | null;
+  lotMoves?: Map<number, LotMove>; lotProgress?: PreventiveDue["lotProgress"];
   workOrderId: string | null; controlId: string | null; action: string | null;
 }
 export interface PreventiveTask extends Cycle { project: PreventiveProject; version: PreventiveVersion }
@@ -28,13 +31,13 @@ async function loadCycles(tx: Tx, actor: PreventiveActor, query: { ids: string[]
   const { tenantId, workspaceId } = actor;
   const forWork = "workOrderId" in query;
   const rows = await tx.$queryRaw<Cycle[]>(sql`SELECT c."planId",c."planRevision",c."projectId",c."cycleId",c."targetId",
-      c."locationId",c.generation,c.observation,c.digest,a.body AS event,a.digest AS "eventHash",a.revision AS "eventRevision",
+      c.kind,c."locationId",c.generation,c.observation,c.digest,a.body AS event,a.digest AS "eventHash",a.revision AS "eventRevision",
       a.action,a."workOrderId",a."controlId"
     FROM rental_preventive_cycles c LEFT JOIN LATERAL (
       SELECT * FROM rental_preventive_actions e WHERE e."tenantId"=c."tenantId" AND e."workspaceId"=c."workspaceId"
         AND e."cycleId"=c."cycleId" ${forWork ? sql`AND e."workOrderId"=${query.workOrderId}` : sql``}
         ORDER BY e.revision DESC LIMIT 1
-    ) a ON true WHERE c."tenantId"=${tenantId} AND c."workspaceId"=${workspaceId} AND c.kind='asset'
+    ) a ON true WHERE c."tenantId"=${tenantId} AND c."workspaceId"=${workspaceId}
       AND c."cycleId" IN (${forWork ? sql`SELECT "cycleId" FROM rental_preventive_actions WHERE "tenantId"=${tenantId}
         AND "workspaceId"=${workspaceId} AND "workOrderId"=${query.workOrderId}` : join(query.ids)})
     ORDER BY c."cycleId" LIMIT 33 ${forWork || query.readOnly ? sql`` : sql`FOR UPDATE OF c`}`);
@@ -44,12 +47,34 @@ async function loadCycles(tx: Tx, actor: PreventiveActor, query: { ids: string[]
     const { observation, event } = row;
     if (!observation?.target || requestFingerprint(observation) !== row.digest || observation.generation !== row.generation
       || !["due", "overdue"].includes(observation.phase) || !observation.baseline
-      || observation.target.kind !== "asset" || observation.target.id !== row.targetId || observation.target.locationId !== row.locationId
-      || observation.target.quantity !== 1 || observation.projectId !== row.projectId || observation.cycleId !== row.cycleId
-      || row.cycleId !== requestFingerprint([tenantId, workspaceId, row.planId, row.projectId, "asset", row.targetId, row.generation])
+      || observation.target.kind !== row.kind || observation.target.id !== row.targetId || observation.target.locationId !== row.locationId
+      || row.kind === "asset" && observation.target.quantity !== 1 || row.kind === "lot" && (rows.length !== 1 || row.controlId !== null)
+      || observation.projectId !== row.projectId || observation.cycleId !== row.cycleId
+      || row.cycleId !== requestFingerprint([tenantId, workspaceId, row.planId, row.projectId, row.kind, row.targetId, row.generation])
       || event && (requestFingerprint(event) !== row.eventHash || event.cycleId !== row.cycleId || event.revision !== row.eventRevision
         || event.workOrderId !== row.workOrderId || event.controlId !== row.controlId || (event.result?.decision ?? "arrange") !== row.action)
       || !event && row.eventRevision !== null) throw new ServiceUnavailableException("养护待办的对象、进度或原依据不一致");
+  }
+  const row = rows[0];
+  if (row.kind === "lot") {
+    const trail = (await lotTrails(tx, actor, [row.cycleId])).get(row.cycleId);
+    if (!!row.event !== !!trail) throw lostPlan();
+    if (trail) {
+      row.lotMoves = trail.moves;
+      // 历史工单只看到取消时已办的份额。重排仍属于原周期，不能重占已经隔离的余量。
+      let progress = lotProgress(row.observation);
+      for (const { event, progress: current } of trail.moves.values()) {
+        if (event.revision <= row.eventRevision!) progress = current;
+        if (event.workOrderId !== row.workOrderId || event.revision <= row.eventRevision!) continue;
+        if (!current.remainingQuantity) throw lostPlan();
+        row.event = event;
+        row.eventRevision = event.revision;
+        row.action = "partial";
+        progress = current;
+      }
+      if ((row.action === "passed") !== (progress.remainingQuantity === 0)) throw lostPlan();
+      row.lotProgress = progress;
+    }
   }
   return rows;
 }
@@ -72,7 +97,10 @@ async function resolveProjects(tx: Tx, actor: PreventiveActor, services: Prevent
       versions.set(key, version);
     }
     const project = version.plan.projects.find(item => item.id === row.projectId);
-    if (!project) throw lostPlan();
+    const target = version.plan.target;
+    if (!project || row.kind === "lot" && (target.kind !== "lot" || target.lotId !== row.targetId
+      || target.unit !== row.observation.target.unit || target.quantity !== row.observation.target.quantity)
+      || row.kind === "asset" && target.kind === "lot") throw lostPlan();
     tasks.push({ ...row, project, version });
   }
   return tasks;
@@ -92,6 +120,7 @@ export function verifyPendingTask(task: PreventiveTask, due?: PreventiveDue) {
 
 // 合并安排只重读选中实物的历史，保留待办创建时的项目与采用版本。
 export function taskPlan(version: PreventiveVersion, assetId: string): PreventivePlan {
+  if (version.plan.target.kind === "lot") return version.plan;
   return { ...version.plan, target: { kind: "asset", assetId },
     baselines: version.plan.baselines.filter(row => row.targetId === assetId) };
 }
@@ -104,26 +133,40 @@ export async function arrangeTasks(tx: Tx, actor: PreventiveActor, services: Pre
   const rows = await loadCycles(tx, actor, { ids: [...selected.keys()] });
   const tasks = await resolveProjects(tx, actor, services, rows, true);
   const { locationId, project, observation } = tasks[0];
-  const { assetId, operationId, reason, control } = input, { tenantId, workspaceId } = actor;
-  const sources = await preventiveAccess(services, tx, actor, { locationId, target: { kind: "asset", assetId } });
+  const { operationId, reason, control } = input, { tenantId, workspaceId } = actor;
+  const target = "lot" in input ? input.lot : { kind: "asset" as const, assetId: input.assetId };
+  const targetId = target.kind === "asset" ? target.assetId : target.lotId;
+  if (target.kind === "lot" && !isDeepStrictEqual(target, tasks[0].version.plan.target)) throw lostPlan();
+  const sources = await preventiveAccess(services, tx, actor, { locationId, target });
   const previous = new Set<string>();
   for (const task of tasks) {
     const expected = selected.get(task.cycleId)!;
     if (task.planId !== expected.planId || task.planRevision !== expected.planRevision || (task.eventRevision ?? 0) !== expected.expectedRevision
-      || task.targetId !== assetId || task.locationId !== locationId || task.observation.target.itemGroupId !== observation.target.itemGroupId
+      || task.kind !== target.kind || task.targetId !== targetId || task.locationId !== locationId || task.observation.target.itemGroupId !== observation.target.itemGroupId
       || task.project.workType !== project.workType || task.action === "passed") throw lostPlan();
     if (task.workOrderId) previous.add(task.workOrderId);
   }
   if (previous.size) {
-    const cancelled = await tx.rentalWorkOrder.count({ where: { tenantId, workspaceId, locationId, assetId,
+    const cancelled = await tx.rentalWorkOrder.count({ where: { tenantId, workspaceId, locationId, assetId: target.kind === "asset" ? targetId : null,
       id: { in: [...previous] }, status: "cancelled", AND: [sources.workWhere()] } });
     if (cancelled !== previous.size) throw new ConflictException("该周期已有原工单，请核对原执行进度");
   }
-  await assertAssetsNotExited(tx, tenantId, workspaceId, [assetId]);
+  if (target.kind === "asset") await assertAssetsNotExited(tx, tenantId, workspaceId, [targetId]);
   await verifyDue(tasks);
   if (tasks.some(task => task.version.plan.assigneeId && task.version.plan.assigneeId !== input.assigneeId))
     throw new ConflictException("请按原计划负责人安排，负责人不同的项目请分开办理");
   const assigneeId = input.assigneeId ?? undefined;
+  if (target.kind === "lot") {
+    const quantity = (tasks[0].lotProgress ?? lotProgress(observation)).remainingQuantity;
+    const now = new Date().toISOString(), suffix = randomUUID();
+    const work = await services.foundation.coreFacts.createPreventiveLotWork(tx, {
+      tenantId, workspaceId, locationId, itemGroupId: observation.target.itemGroupId, id: "work_" + suffix,
+      workNo: "WO" + now.replace(/\D/g, "").slice(0, 14) + suffix.slice(0, 8).toUpperCase(),
+      type: project.workType, quantity, assigneeId, status: "pending", reason, attachments: [],
+      createdBy: actor.actorId, createdAt: now, updatedAt: now });
+    return { tasks, workOrderId: work.id, controlId: null };
+  }
+  const assetId = target.assetId;
   const core = services.primary.core;
   let workOrderId: string, controlId: string | null = null;
   if (control) {
@@ -150,13 +193,16 @@ export async function readPreventiveWork(tx: Tx, actor: PreventiveActor, service
   const { tenantId, workspaceId } = actor;
   const source = services.foundation.coreFacts.preventiveSources(tx, tenantId, workspaceId);
   const work = await tx.rentalWorkOrder.findFirst({ where: { tenantId, workspaceId, id: workOrderId, AND: [source.workWhere()] } });
-  if (!work?.assetId || work.orderId || work.dispositionId || work.quantity !== 1) throw new NotFoundException("原工单不在养护范围");
-  await preventiveAccess(services, tx, actor, { locationId: work.locationId, target: { kind: "asset", assetId: work.assetId } });
+  if (!work || work.orderId || work.dispositionId || work.assetId && work.quantity !== 1) throw new NotFoundException("原工单不在养护范围");
+  if (work.assetId) await preventiveAccess(services, tx, actor, { locationId: work.locationId, target: { kind: "asset", assetId: work.assetId } });
   const tasks = await resolveProjects(tx, actor, services, await loadCycles(tx, actor, { workOrderId }), false);
   const controlId = tasks[0].controlId;
-  if (tasks.some(task => task.targetId !== work.assetId || task.project.workType !== work.type || task.locationId !== work.locationId
+  const progress = tasks[0].lotProgress;
+  if (progress && (work.assetId !== null || work.quantity > progress.quantity || work.quantity < progress.remainingQuantity)) throw lostPlan();
+  if (tasks.some(task => task.targetId !== (progress?.lotId ?? work.assetId) || task.project.workType !== work.type || task.locationId !== work.locationId
     || task.observation.target.itemGroupId !== work.itemGroupId || task.controlId !== controlId || !task.event)) throw lostPlan();
   if (controlId) {
+    if (!work.assetId) throw lostPlan();
     const linked = await readAssetControls(tx, tenantId, workspaceId, [work.assetId], work.status === "pending_review");
     if (!linked.some(row => row.id === controlId && row.workOrderId === workOrderId && row.policy.releaseRequiresAcceptance)) throw lostPlan();
   }
@@ -174,12 +220,13 @@ export async function readPreventiveWork(tx: Tx, actor: PreventiveActor, service
   const references = tasks.flatMap(task => task.event?.result?.inspection ? [task.event.result.inspection.id] : []);
   await assertPreventiveInspectionAccess(tx, actor, references, source);
   const view: PreventiveWorkView = { workOrderId, status: work.status, controlId, submissionHash,
+    ...(progress && { lotProgress: progress }),
     projects: tasks.map(({ planId, planRevision, cycleId, project, event }) => ({ planId, planRevision, cycleId, project,
       revision: event!.revision, result: event!.result, recordedAt: event!.recordedAt, recordedBy: event!.recordedBy })) };
   return { view, work, tasks, submitter };
 }
 
-export async function recordPreventiveActions(tx: Tx, actor: PreventiveActor, actions: ActionBody[]) {
+export async function recordPreventiveActions(tx: Tx, actor: PreventiveActor, actions: PreventiveAction[]) {
   const rows = actions.map(body => ({ body, digest: requestFingerprint(body) }));
   const count = await tx.$executeRaw(sql`INSERT INTO rental_preventive_actions
     ("tenantId","workspaceId","cycleId",revision,action,"workOrderId","controlId","operationId","recordedBy","recordedAt","completedCycleId",body,digest)

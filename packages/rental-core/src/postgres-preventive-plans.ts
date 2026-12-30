@@ -9,6 +9,7 @@ import { matchesRentalCategoryCode } from "./category-identity";
 import { exitHandoverTotals } from "./postgres-asset-exit-facts";
 import { isValidTimeZone } from "./business-day";
 import { requestFingerprint } from "./postgres-idempotency";
+import { lotProgress, lotTrails, type LotBaseline } from "./postgres-preventive-lot";
 import { preventiveCondition, preventiveOperation, preventivePlan, type PreventiveBaseline, type PreventiveDue, type PreventiveList,
   type PreventiveAssetQuery, type PreventiveListInput, type PreventiveSource, type PreventiveVersion } from "./preventive-maintenance";
 import { assertPreventiveInspectionAccess, preventiveAccess, type PreventiveActor, type PreventiveServices } from "./preventive-maintenance-access";
@@ -182,17 +183,27 @@ export async function appendPlan(tx: Tx, actor: PreventiveActor, creator: string
       ${recordedBy},${new Date(recordedAt)},${JSON.stringify(version)}::jsonb,${digest})`);
 }
 
-type Completion = { generation: number; targetId: string; projectId: string; workOrderId: string; cycleId: string;
+type LotOrigin = { kind: string; snapshot: PreventiveDue | null; signature: string };
+function originalLot(row: LotOrigin & { cycleId: string; targetId: string }) {
+  const due = row.snapshot;
+  if (!due || due.cycleId !== row.cycleId || due.target.kind !== "lot" || due.target.id !== row.targetId
+    || requestFingerprint(due) !== row.signature || !due.baseline) throw broken();
+  return due;
+}
+
+type Completion = LotOrigin & { generation: number; targetId: string; projectId: string; workOrderId: string; cycleId: string;
   revision: number; recordedAt: Date; body: { cycleId: string; workOrderId: string; revision: number;
     result: { cycleId: string; decision: string }; baseline: PreventiveBaseline }; digest: string };
 
 /** 同次观察只读每件每个项目最后一次通过。原工单后续返工其他项目，不能把已通过项再推进。 */
 export async function acceptedBaselines(tx: Tx, actor: PreventiveActor, planId: string, targetIds: string[], projectIds: string[],
   workWhere: Prisma.RentalWorkOrderWhereInput) {
-  const result = new Map<string, { generation: number; baseline: PreventiveBaseline | null; workOrderId: string | null }>();
+  const result = new Map<string, { generation: number; baseline: PreventiveBaseline | null; workOrderId: string | null;
+    portions?: LotBaseline[] }>();
   if (!targetIds.length) return result;
   const rows = await tx.$queryRaw<Completion[]>(sql`
     SELECT DISTINCT ON (c."targetId",c."projectId") c."targetId",c."projectId",c.generation,c."cycleId",
+      c.kind,CASE WHEN c.kind='lot' THEN c.observation END AS snapshot,c.digest AS signature,
       a."workOrderId",a.revision,a."recordedAt",a.body,a.digest
     FROM rental_preventive_cycles c JOIN rental_preventive_actions a ON a."tenantId"=c."tenantId"
       AND a."workspaceId"=c."workspaceId" AND a."completedCycleId"=c."cycleId" AND a.action='passed'
@@ -200,7 +211,9 @@ export async function acceptedBaselines(tx: Tx, actor: PreventiveActor, planId: 
       AND c."targetId" IN (${join(targetIds)})
       AND c."projectId" IN (SELECT jsonb_array_elements_text(${JSON.stringify(projectIds)}::jsonb))
     ORDER BY c."targetId",c."projectId",c.generation DESC`);
-  const visible = await visibleWork(tx, actor, workWhere, rows.map(row => row.workOrderId));
+  const trails = await lotTrails(tx, actor, rows.filter(row => row.kind === "lot").map(row => row.cycleId));
+  const visible = await visibleWork(tx, actor, workWhere, [...rows.map(row => row.workOrderId),
+    ...[...trails.values()].flatMap(trail => [...trail.moves.values()].map(move => move.event.workOrderId))]);
   for (const row of rows) {
     const baseline = row.body?.baseline;
     if (!baseline || requestFingerprint(row.body) !== row.digest || row.body.cycleId !== row.cycleId || row.body.workOrderId !== row.workOrderId
@@ -208,6 +221,19 @@ export async function acceptedBaselines(tx: Tx, actor: PreventiveActor, planId: 
       || baseline.source?.type !== "acceptance" || baseline.source.id !== row.cycleId
       || baseline.source.revision !== row.revision || baseline.at !== row.recordedAt.toISOString() || !Array.isArray(baseline.readings)) throw broken();
     const work = visible.get(row.workOrderId);
+    if (row.kind === "lot") {
+      const due = originalLot(row), trail = trails.get(row.cycleId);
+      if (!trail || trail.progress.remainingQuantity || !isDeepStrictEqual(trail.moves.get(row.revision)?.event, row.body)) throw broken();
+      // 本次只为到期的份额建单。其余按上次实际通过日期继续，不能将末次通过日覆盖到整批。
+      const kept = due.portions?.filter(item => item.phase !== "due" && item.phase !== "overdue") ?? [];
+      const portions = [...kept.map(({ quantity, baseline }) => ({ quantity, baseline })), ...trail.portions];
+      if (portions.reduce((sum, part) => sum + part.quantity, 0) !== due.target.quantity) throw broken();
+      const allowed = [...trail.moves.values()].every(move => visible.get(move.event.workOrderId)?.assetId === null);
+      result.set(JSON.stringify([row.targetId, row.projectId]), { generation: row.generation,
+        baseline: allowed ? portions[0].baseline : null, workOrderId: allowed ? row.workOrderId : null,
+        ...(allowed && { portions }) });
+      continue;
+    }
     result.set(JSON.stringify([row.targetId, row.projectId]), { generation: row.generation,
       baseline: work?.assetId === row.targetId ? baseline : null,
       workOrderId: work?.assetId === row.targetId ? row.workOrderId : null });
@@ -227,23 +253,32 @@ async function visibleWork(tx: Tx, actor: PreventiveActor, where: Prisma.RentalW
 }
 
 export async function markPending(tx: Tx, actor: PreventiveActor, planId: string, due: PreventiveDue[], workWhere: Prisma.RentalWorkOrderWhereInput) {
-  if (!due.length) return;
+  const partials = new Map<string, LotBaseline[]>();
+  if (!due.length) return partials;
   const lookup = new Map(due.map(item => [item.cycleId, item]));
-  const stored = await tx.$queryRaw<{ cycleId: string; planRevision: number; projectId: string; kind: string; targetId: string;
-    generation: number; automatic: string | null; workOrderId: string | null; controlId: string | null; revision: number | null }[]>(sql`
+  const stored = await tx.$queryRaw<(LotOrigin & { cycleId: string; planRevision: number; projectId: string; targetId: string;
+    generation: number; automatic: string | null; workOrderId: string | null; controlId: string | null; revision: number | null })[]>(sql`
     SELECT c."cycleId",c."planRevision",c."projectId",c.kind,c."targetId",c.generation,
+      CASE WHEN c.kind='lot' THEN c.observation END AS snapshot,c.digest AS signature,
       c.observation->>'automaticOperationId' AS automatic,a."workOrderId",a."controlId",a.revision
     FROM rental_preventive_cycles c LEFT JOIN LATERAL (
       SELECT "workOrderId","controlId",revision FROM rental_preventive_actions WHERE "tenantId"=c."tenantId"
         AND "workspaceId"=c."workspaceId" AND "cycleId"=c."cycleId" ORDER BY revision DESC LIMIT 1
     ) a ON true WHERE c."tenantId"=${actor.tenantId} AND c."workspaceId"=${actor.workspaceId} AND c."planId"=${planId}
       AND c."cycleId" IN (SELECT jsonb_array_elements_text(${JSON.stringify([...lookup.keys()])}::jsonb))`);
-  const visible = await visibleWork(tx, actor, workWhere, stored.flatMap(row => row.workOrderId ? [row.workOrderId] : []));
+  const trails = await lotTrails(tx, actor, stored.filter(row => row.kind === "lot" && row.workOrderId).map(row => row.cycleId));
+  const visible = await visibleWork(tx, actor, workWhere, [...stored.flatMap(row => row.workOrderId ? [row.workOrderId] : []),
+    ...[...trails.values()].flatMap(trail => [...trail.moves.values()].map(move => move.event.workOrderId))]);
   for (const row of stored) {
     const item = lookup.get(row.cycleId);
     if (!item || item.projectId !== row.projectId || item.target.id !== row.targetId || item.target.kind !== row.kind
       || item.generation !== row.generation) throw broken();
     item.pendingRevision = row.planRevision;
+    if (row.kind === "lot") {
+      const original = originalLot(row);
+      item.lotProgress = lotProgress(original);
+      if (original.target.quantity !== item.target.quantity || original.target.unit !== item.target.unit) throw broken();
+    }
     if (row.automatic !== null) {
       if (row.automatic !== automaticOperation(row.cycleId) || row.kind !== "asset") throw broken();
       item.automaticOperationId = row.automatic;
@@ -251,13 +286,34 @@ export async function markPending(tx: Tx, actor: PreventiveActor, planId: string
     if (row.workOrderId) {
       const work = visible.get(row.workOrderId);
       item.executionRevision = row.revision!;
-      if (work && work.assetId === row.targetId) {
+      const trail = trails.get(row.cycleId);
+      if (row.kind === "lot" && (!trail || !trail.progress.remainingQuantity)) throw broken();
+      const allowed = trail ? [...trail.moves.values()].every(move => visible.get(move.event.workOrderId)?.assetId === null)
+        : work?.assetId === row.targetId;
+      if (work && allowed) {
+        if (trail) {
+          item.lotProgress = trail.progress;
+          for (const revision of trail.moves.keys()) item.executionRevision = Math.max(item.executionRevision, revision);
+          if (trail.portions.length) {
+            const original = originalLot(row);
+            const kept = original.portions?.filter(item => item.phase !== "due" && item.phase !== "overdue") ?? [];
+            const previous = original.portions?.filter(item => item.phase === "due" || item.phase === "overdue");
+            const portions: LotBaseline[] = [...kept, ...trail.portions];
+            if (!previous || previous.length === 1) portions.push({ quantity: trail.progress.remainingQuantity, baseline: original.baseline! });
+            else item.gaps.push("partial_quantity");
+            partials.set(row.cycleId, portions);
+          }
+        }
         item.workOrderId = row.workOrderId;
         item.workStatus = work.status;
         item.controlId = row.controlId;
-      } else if (!item.gaps.includes("scope_limited")) item.gaps.push("scope_limited");
+      } else {
+        delete item.lotProgress;
+        if (!item.gaps.includes("scope_limited")) item.gaps.push("scope_limited");
+      }
     }
   }
+  return partials;
 }
 
 export async function openDue(tx: Tx, actor: PreventiveActor, active: PreventiveVersion, at: string, due: PreventiveDue[]) {

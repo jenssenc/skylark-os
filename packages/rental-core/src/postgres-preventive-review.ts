@@ -1,12 +1,14 @@
 /** 逐项复核原提交、工单证据与已授权的检查。通过项冻结验收基线，其他项留在同一原工单返工。 */
 import { BadRequestException, ConflictException, ForbiddenException } from "@nestjs/common";
+import { isDeepStrictEqual } from "node:util";
 import type { Prisma } from "@prisma/client";
 import type { PreventiveActor, PreventiveServices } from "./preventive-maintenance-access";
-import { preventiveDue } from "./preventive-maintenance-due";
+import { checkPreventiveReadings, preventiveDue } from "./preventive-maintenance-due";
 import type { PreventiveBaseline, PreventiveReading } from "./preventive-maintenance";
 import type { PreventiveExecution, PreventiveResult } from "./preventive-execution";
 import { preventiveHistory } from "./postgres-preventive-history";
 import { lostPlan } from "./postgres-preventive-plans";
+import { changeLotHold, type LotMove } from "./postgres-preventive-lot";
 import { readPreventiveWork, recordPreventiveActions, taskPlan, type PreventiveTask } from "./postgres-preventive-work";
 
 type Tx = Prisma.TransactionClient;
@@ -40,6 +42,10 @@ function verifyResult(task: PreventiveTask, result: PreventiveResult, work: Work
     || task.event?.result && Date.parse(task.event.recordedAt) > occurred)
     throw new ConflictException("项目实际时点须在本次处理开始或返工后、工单提交前");
   if (result.expectedRevision !== task.eventRevision || task.action === "passed") throw lostPlan();
+  if (task.kind === "lot" && result.decision === "passed") {
+    if (!result.quantity || !task.lotProgress || result.quantity > task.lotProgress.remainingQuantity)
+      throw new ConflictException("请按原批次单位填写本次通过数量，不能超过尚未验收的份额");
+  } else if (result.quantity !== undefined) throw new BadRequestException("仅批次项目通过时填写实际验收数量");
   const supplied = new Set(result.evidence.map(row => row.requirement));
   if (supplied.size !== result.evidence.length || result.evidence.some(row => !task.project.evidence.includes(row.requirement))
     || result.decision === "passed" && supplied.size !== task.project.evidence.length)
@@ -79,6 +85,16 @@ async function approvedReadings(tx: Tx, actor: PreventiveActor, services: Preven
     if (!current || !origin || origin.revision !== inspection.revision || origin.templateId !== task.project.templateId
       || origin.templateVersion !== task.project.templateVersion || Date.parse(current.at) > Date.parse(result.occurredAt)
       || Date.parse(current.at) < Date.parse(task.observation.baseline!.at)) throw lostPlan();
+    // 日期先到期时，待办可能没有可用的当前读数。从本次提交往后查会漏掉中途换表或归零。
+    const baseline = task.observation.baseline!;
+    for (const rule of rules) {
+      const initial = baseline.readings.find(row => row.fieldCode === rule.fieldCode);
+      if (initial && !history.inspections.get(initial.source.id)?.readings.some(row => isDeepStrictEqual(row, initial)))
+        throw new ConflictException("原验收或登记引用的检查读数已经更正，请先核对原基线");
+      const chain = checkPreventiveReadings(rule, history, baseline, recordedAt);
+      if (chain.gap || chain.latest.source.id !== inspection.id || chain.latest.source.revision !== inspection.revision)
+        throw new ConflictException("本周期读数有缺项、倒退或更新，请先核对原检查与调整依据");
+    }
     const checked = preventiveDue(actor, task.planId, task.projectId, rules, history, current, undefined,
       recordedAt, task.version.basis.timeZone, task.generation);
     const values: PreventiveReading[] = [];
@@ -95,7 +111,7 @@ async function approvedReadings(tx: Tx, actor: PreventiveActor, services: Preven
   return readings;
 }
 
-export async function reviewTasks(tx: Tx, actor: PreventiveActor, services: PreventiveServices, input: Review, recordedAt: string) {
+export async function reviewTasks(tx: Tx, actor: PreventiveActor, services: PreventiveServices, input: Review, recordedAt: string, key: string) {
   const { workOrderId, results, operationId, reason, submissionHash } = input;
   const { view, work, tasks, submitter } = await readPreventiveWork(tx, actor, services, workOrderId);
   if (work.status !== "pending_review" || !submitter || submissionHash !== view.submissionHash)
@@ -119,9 +135,21 @@ export async function reviewTasks(tx: Tx, actor: PreventiveActor, services: Prev
       recordedBy: actor.actorId, reason, submissionHash, submittedAt: work.submittedAt!.toISOString(),
       files: result.evidence.map(row => files.get(row.attachment)!) };
   });
-  // 原工单通过前在同一事务校验所有周期均有通过依据。任何一步失败一并撤销本轮项目写入。
-  await recordPreventiveActions(tx, actor, actions);
-  const decision = results.every(row => row.decision === "passed") ? "approved" : "rejected";
-  await services.foundation.coreFacts.transitionWorkOrder(actor.tenantId, workOrderId, "review", actor.actorId, { decision, reason }, tx);
-  return { workOrderId, controlId: view.controlId, cycles: actions.map(({ cycleId, revision }) => ({ cycleId, revision })) };
+  let progress = view.lotProgress, move: LotMove | undefined;
+  if (progress && results[0].decision === "passed") {
+    const [task] = pending, { target } = task.version.plan;
+    if (target.kind !== "lot") throw lostPlan();
+    const release = await changeLotHold(tx, actor, target, task.observation, actions[0], key, progress);
+    progress = release.progress;
+    move = release.move;
+  }
+  // 分次通过仍须继续处理余量，原验收与本次恢复流水一起留在同事务收据。末次才登记唯一整项通过。
+  if (!move?.progress.remainingQuantity) await recordPreventiveActions(tx, actor, actions);
+  const decision = !progress?.remainingQuantity && results.every(row => row.decision === "passed") ? "approved" : "rejected";
+  const lotReview = progress && { workOrderId, submittedAt: work.submittedAt!, accepted: results[0].quantity ?? 0,
+    remaining: progress.remainingQuantity };
+  await services.foundation.coreFacts.transitionWorkOrder(actor.tenantId, workOrderId, "review", actor.actorId, { decision, reason }, tx, lotReview);
+  const outcome = { workOrderId, controlId: view.controlId, cycles: actions.map(({ cycleId, revision }) => ({ cycleId, revision })),
+    ...(progress && { lotProgress: progress }) };
+  return { outcome, move };
 }

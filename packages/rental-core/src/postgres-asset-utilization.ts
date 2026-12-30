@@ -128,7 +128,8 @@ export async function readAssetUtilizationBatch<Tx extends RentalCoreFactTransac
           else if (Date.parse(lot.recordedAt) > history.asOf) history.gap("history_missing");
           else if (Date.parse(lot.effectiveFrom) < until && until > history.start) active.push({ lot, history, until, read });
         }
-        if (active.length) await readLotUtilization(tx, scope, active, rent, access.lots);
+        if (active.length) await readLotUtilization(tx, scope, active, rent, access.lots,
+          allowed("rental-core:maintenance:view") ? access.workWhere() : undefined);
         for (const item of items) collectUtilization(item, item.lot.unit, result);
       });
     }

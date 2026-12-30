@@ -124,7 +124,6 @@ function Plan({ view, operation, open, reload, historical }: { view: PreventiveV
         {row.automaticOperationId && <AutomaticReceipt row={row} operation={operation} open={open} />}
         {operation.allowed("arrange") && canArrange(row) && <Button disabled={operation.disabled}
           onClick={() => open({ planId, action: "arrange", cycle: row.cycleId })}>{t(pmActions.arrange)}</Button>}
-        {row.target.kind === "lot" && row.pendingRevision !== null && <span>{t("批次待办保留原数量，当前仅支持单件工单安排。")}</span>}
       </>} />
     </>}
   </RecordDetailStack>;
@@ -193,6 +192,11 @@ function Workspace({ context, planId, workId }: { context: PreventiveContext; pl
   const complete = async (result: PreventiveResultRecord, recovery = false) => {
     operation.check();
     const content = [t(pmActions[result.action]), result.operationId, "planId" in result ? t("新增到期待办数") + " " + result.opened : result.workOrderId];
+    if ("lotProgress" in result && result.lotProgress) {
+      const { acceptedQuantity, remainingQuantity, unit } = result.lotProgress;
+      if (result.acceptedNow !== undefined) content.push(t("本次通过数量") + " " + result.acceptedNow + " " + unit);
+      content.push(t("本期累计通过") + " " + acceptedQuantity + " " + unit, t("本期剩余") + " " + remainingQuantity + " " + unit);
+    }
     message.success(content.join(" · "));
     if ("planId" in result) {
       if (!action && !revision && result.planId === planId) { await detail.refetch(); return; }

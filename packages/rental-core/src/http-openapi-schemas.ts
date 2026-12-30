@@ -2009,6 +2009,7 @@ export const RENTAL_HTTP_COMPONENT_SCHEMAS: Record<string, SchemaObject> = {
     ["timeStamp", "nonceStr", "package", "signType", "paySign"], false
   ),
   RentalWorkOrder: objectOf({ id: stringSchema, tenantId: stringSchema, workspaceId: stringSchema, workNo: stringSchema,
+    preventiveReview: booleanSchema,
     cleaning: ref("RentalCleaningProgress"),
     type: { type: "string", enum: [...RENTAL_WORK_ORDER_TYPES] }, status: { type: "string", enum: [...RENTAL_WORK_ORDER_STATUSES] },
     dispositionId: stringSchema, orderId: stringSchema, inspectionId: stringSchema, itemGroupId: stringSchema, locationId: stringSchema,

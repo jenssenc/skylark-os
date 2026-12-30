@@ -5,6 +5,7 @@ import { UnsavedChangesGuard } from "@rental-os/platform-admin/core";
 import { useLocale } from "@rental-os/platform-admin/locale";
 import { Alert, App, Checkbox, DatePicker, Form, Input, ListSection, RecordDetailStack, RecordFacts, SaveButton, Select } from "@rental-os/platform-admin/ui";
 import type { PreventiveDue, PreventiveExecution, PreventiveResult, PreventiveView } from "@rental-os/rental-core";
+import { canArrangePreventive as canArrange, preventiveArrangementTarget } from "@rental-os/rental-core/clients/staff";
 import { businessDateBinding, businessInstantValid } from "../business-date";
 import { rentalRecordRead } from "../orders/page-context";
 import { useOrderEditor } from "../orders/useOrderEditor";
@@ -17,7 +18,7 @@ export type DecisionFields = {
   reason: string; confirmed: boolean; additional?: string[]; assigneeId?: string; controlMode?: "none" | "ordinary" | "emergency";
   typeCode?: string; startAt?: string; plannedEndAt?: string; emergencyConfirmed?: boolean; confirmAutomaticWorkOrders?: boolean;
   results?: Array<{ decision: PreventiveResult["decision"]; occurredAt: string; description: string;
-    inspectionId?: string; inspectionRevision?: number; attachments?: string[] }>;
+    quantity?: number; inspectionId?: string; inspectionRevision?: number; attachments?: string[] }>;
 };
 type Command = Parameters<PreventiveOperation["run"]>[0];
 export type DecisionProps = { operation: PreventiveOperation; onComplete(result: PreventiveResultRecord): Promise<void> };
@@ -110,10 +111,7 @@ export function PreventivePublish({ operation, view, action, onComplete }: Decis
   </RecordDetailStack>;
 }
 
-export function canArrange(row: PreventiveDue) {
-  return row.target.kind === "asset" && !!row.pendingRevision && (row.phase === "due" || row.phase === "overdue")
-    && (row.executionRevision === 0 && !row.workOrderId || !!row.workOrderId && row.workStatus === "cancelled");
-}
+export { canArrange };
 function ArrangementFields({ choices, zone, mandatoryCycles, ordinary, emergency }: {
   choices: Array<{ code: string; name: string; revision: number }>; zone: string; mandatoryCycles: string[]; ordinary: boolean; emergency: boolean;
 }) {
@@ -153,25 +151,27 @@ export function PreventiveArrange({ operation, view, due, onComplete }: Decision
   const ordinary = orders.session.hasPermission("rental-core:asset:control:manage");
   const emergency = !!orders.session.user?.permissions?.includes("rental-core:asset:control:emergency");
   const query = useQuery({ ...rentalRecordRead, meta: { liveRefresh: false }, refetchOnWindowFocus: false, refetchOnReconnect: false,
-    queryKey: ["rental-core", "preventive-arrange", catalog.scopeKey, latest.planId, due.cycleId, due.pendingRevision],
+    queryKey: ["rental-core", "preventive-arrange", catalog.scopeKey, latest.planId, due.cycleId, due.pendingRevision, due.executionRevision],
     enabled: operation.allowed("arrange") && canArrange(due),
     queryFn: () => operation.protect(async () => {
       const version = due.pendingRevision === active?.revision ? active : (await operation.api.detail(latest.planId, due.pendingRevision!)).latest;
       if (version.action !== "activate" || version.planId !== latest.planId || version.revision !== due.pendingRevision
         || due.target.locationId !== version.plan.locationId) throw new Error(t("养护原件读取失败"));
       const project = version.plan.projects.find(row => row.id === due.projectId);
-      if (!project) throw new Error(t("养护原件读取失败"));
+      const target = preventiveArrangementTarget(due, version.plan);
+      if (!project || !target) throw new Error(t("养护原件读取失败"));
       const [staff, policies] = await Promise.all([work.api.workOrderAssignees(due.target.locationId),
-        ordinary || emergency ? catalog.api.assetControlTypes() : []]);
-      return { version, project, staff, policies: policies.filter(item => item.enabled && item.blocksRental && item.requiresWorkOrder
+        target.kind === "asset" && (ordinary || emergency) ? catalog.api.assetControlTypes() : []]);
+      return { version, project, staff, target, policies: policies.filter(item => item.enabled && item.blocksRental && item.requiresWorkOrder
         && item.releaseRequiresAcceptance && item.workOrderType === project.workType) };
     }) });
   const data = query.isSuccess && !query.isPlaceholderData && query.fetchStatus === "idle" ? query.data : undefined;
   if (!active || !preview || !canArrange(due) || !operation.allowed("arrange")) return <Alert type="warning" title={t("当前修订不可办理，请重新读取原计划。")} />;
   if (!data) return <Alert type={query.isError ? "error" : "info"} title={t(query.isError ? "养护原件读取失败" : "正在读取原件")} />;
-  const { version, project, staff, policies } = data;
+  const { version, project, staff, policies, target } = data;
+  const progress = due.lotProgress;
   const assignee = version.plan.assigneeId;
-  const additional = preview.rows.filter(row => row.cycleId !== due.cycleId && row.target.id === due.target.id && canArrange(row)
+  const additional = target.kind === "lot" ? [] : preview.rows.filter(row => row.target.kind === "asset" && row.cycleId !== due.cycleId && row.target.id === due.target.id && canArrange(row)
     && row.pendingRevision === version.revision && version.plan.projects.some(item => item.id === row.projectId && item.workType === project.workType));
   const title = (row: PreventiveDue) => version.plan.projects.find(item => item.id === row.projectId)?.name ?? row.projectId;
   const blocked = !!assignee && !staff.some(row => row.id === assignee);
@@ -179,17 +179,21 @@ export function PreventiveArrange({ operation, view, due, onComplete }: Decision
   return <RecordDetailStack>
     <RecordFacts items={[
       { key: "target", label: "养护对象", value: due.target.label + " · " + due.target.id, wide: true },
+      ...(progress ? [{ key: "left", label: "本次安排数量", value: progress.remainingQuantity + " " + progress.unit },
+        { key: "done", label: "本期累计通过", value: progress.acceptedQuantity + " " + progress.unit }] : []),
       { key: "project", label: "养护项目", value: project.name }, { key: "type", label: "工单类型", value: t(WORK_ORDER_TYPE_LABELS[project.workType]) },
       { key: "version", label: "待办原计划修订", value: version.revision }, { key: "location", label: "地点编号", value: due.target.locationId }
     ]} />
     {blocked && <Alert type="warning" title={t("原计划负责人已不在可派范围")} />}
-    <PreventiveDecision identity={due.cycleId} action="arrange" operation={operation} onComplete={onComplete} disabled={blocked}
+    <PreventiveDecision identity={due.cycleId + ":" + due.executionRevision} action="arrange" operation={operation} onComplete={onComplete} disabled={blocked}
       initialValues={{ assigneeId: assignee ?? undefined, controlMode: "none" }} command={fields => {
         const chosen = fields.additional ?? [];
         const selected = [due, ...additional.filter(item => chosen.includes(item.cycleId))];
         if (selected.length !== 1 + chosen.length || assignee && fields.assigneeId !== assignee
           || fields.assigneeId && !staff.some(item => item.id === fields.assigneeId)) throw new Error(t("养护范围已变化，请重新读取。"));
         const cycles = selected.map(item => ({ cycleId: item.cycleId, planId: version.planId, planRevision: version.revision, expectedRevision: item.executionRevision }));
+        if (target.kind === "lot") return { action: "arrange", lot: target, cycles, control: null, assigneeId: fields.assigneeId ?? null,
+          operationId: crypto.randomUUID(), reason: fields.reason.trim(), confirmed: true };
         const mandatory = selected.some(row => version.plan.projects.some(item => item.id === row.projectId && item.mandatory));
         let control: Extract<PreventiveExecution, { action: "arrange" }>["control"] = null;
         if (fields.controlMode && fields.controlMode !== "none") {
@@ -209,8 +213,11 @@ export function PreventiveArrange({ operation, view, due, onComplete }: Decision
         options={additional.map(item => ({ value: item.cycleId, label: title(item) + " · " + item.projectId }))} /></Form.Item>}
       <Form.Item name="assigneeId" label={t("负责人")}><Select allowClear disabled={!!assignee || operation.disabled} placeholder={t("未指派")}
         options={staff.map(item => ({ value: item.id, label: item.displayName + " · " + item.account }))} /></Form.Item>
-      <ArrangementFields choices={policies} zone={version.basis.timeZone} mandatoryCycles={project.mandatory ? [""] : mandatoryCycles} ordinary={ordinary} emergency={emergency} />
-      <Alert type="info" title={t("提醒、工单与阻租分别核对。预计结束时间不自动解除限制。")} />
+      {target.kind === "lot" ? <Alert type="info" title={t(due.workStatus === "cancelled"
+        ? "沿用原周期仍在隔离的余量，重排不重复扣减库存。" : "仅隔离本期到期数量。验收通过多少，解除多少养护隔离。")} /> : <>
+        <ArrangementFields choices={policies} zone={version.basis.timeZone} mandatoryCycles={project.mandatory ? [""] : mandatoryCycles} ordinary={ordinary} emergency={emergency} />
+        <Alert type="info" title={t("提醒、工单与阻租分别核对。预计结束时间不自动解除限制。")} />
+      </>}
     </PreventiveDecision>
   </RecordDetailStack>;
 }

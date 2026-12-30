@@ -13,6 +13,7 @@ import { exitPhysicalEvidence } from "./postgres-asset-exit-facts";
 import { originalAssetTime } from "./postgres-asset-control-time";
 import { utilizationExitSource, type UtilizationExitAccess } from "./postgres-asset-utilization-exit";
 import { listCleaningProgress } from "./postgres-work-order-cleaning";
+import { lotTrails } from "./postgres-preventive-lot";
 import { cleaningNamespace } from "./work-order-cleaning";
 import { postgresUtc } from "./postgres-utc";
 import { markLimitedViews, UtilizationReadLimit } from "./postgres-asset-utilization-batch";
@@ -111,10 +112,76 @@ export async function readLotRegistered(tx: Tx, scope: UtilizationSourceScope, r
   return ending;
 }
 
+/** 跨月只查一次实际隔离。取消和重排都不动库存，分次通过只在对应释放时点扣减。 */
+async function readLotMaintenance(tx: Tx, scope: UtilizationSourceScope, reads: LotRead[], workWhere?: Prisma.RentalWorkOrderWhereInput) {
+  const { tenantId, workspaceId } = scope;
+  const windows = reads.map(({ lot, history, until }) => sql`(${lot.id}::text,${new Date(history.start)}::timestamptz,${new Date(until)}::timestamptz)`);
+  const cycles = bounded(await tx.$queryRaw<{ cycleId: string; id: string; start: Date; finish: Date | null }[]>(sql`
+    SELECT c."cycleId",q.id,a."recordedAt" AS start,b."recordedAt" AS finish FROM (VALUES ${join(windows)}) q(id,lo,hi)
+    JOIN rental_preventive_cycles c ON c."tenantId"=${tenantId} AND c."workspaceId"=${workspaceId} AND c.kind='lot'
+      AND c."targetId"=q.id AND c."recordedAt"<q.hi
+    JOIN rental_preventive_actions a ON a."tenantId"=c."tenantId" AND a."workspaceId"=c."workspaceId"
+      AND a."cycleId"=c."cycleId" AND a.revision=1 AND a.action='arrange' AND a."recordedAt"<q.hi
+    LEFT JOIN rental_preventive_actions b ON b."tenantId"=c."tenantId" AND b."workspaceId"=c."workspaceId"
+      AND b."completedCycleId"=c."cycleId" AND b."recordedAt"<q.hi
+    WHERE b."recordedAt" IS NULL OR b."recordedAt">q.lo ORDER BY q.id,a."recordedAt",c."cycleId" LIMIT ${maxRows + 1}`));
+  if (!cycles.length) return;
+  const selected = new Map(reads.map(item => [item.lot.id, item]));
+  if (!workWhere) {
+    for (const row of cycles) {
+      const { history, until } = selected.get(row.id)!;
+      history.gap("scope_limited", row.start.getTime(), row.finish?.getTime() ?? until);
+    }
+    return;
+  }
+  const lastInstant = Math.max(...reads.map(item => item.until)) - 1;
+  const trails = await lotTrails(tx, scope, cycles.map(row => row.cycleId), new Date(lastInstant));
+  const workIds = new Set<string>();
+  for (const row of cycles) {
+    const trail = trails.get(row.cycleId), item = selected.get(row.id)!;
+    if (trail) for (const move of trail.moves.values()) {
+      if (Date.parse(move.event.recordedAt) < item.until) workIds.add(move.event.workOrderId);
+    }
+  }
+  const ids = bounded([...workIds]), visible = new Set<string>();
+  for (let offset = 0; offset < ids.length; offset += 1000) {
+    const works = await tx.rentalWorkOrder.findMany({ where: { tenantId, workspaceId,
+      AND: [workWhere], id: { in: ids.slice(offset, offset + 1000) } }, select: { id: true } });
+    for (const work of works) visible.add(work.id);
+  }
+  for (const row of cycles) {
+    const { lot, history, until } = selected.get(row.id)!;
+    const end = row.finish?.getTime() ?? until;
+    const trail = trails.get(row.cycleId);
+    if (!trail || trail.progress.lotId !== lot.id || trail.progress.unit !== lot.unit
+      || trail.moves.get(1)?.event.recordedAt !== row.start.toISOString()) {
+      history.gap("ledger_conflict", row.start.getTime(), end);
+      continue;
+    }
+    let from = row.start.getTime(), quantity = 0, source = "";
+    for (const { event, progress, ledgerId } of trail.moves.values()) {
+      const at = Date.parse(event.recordedAt);
+      if (at >= until) break;
+      if (source) history.add("maintenance", source, lot.locationId, from, at, quantity);
+      if (!visible.has(event.workOrderId)) {
+        history.gap("scope_limited", at, end);
+        source = "";
+        break;
+      }
+      from = at;
+      quantity = progress.remainingQuantity;
+      source = ledgerId;
+    }
+    if (source && row.finish && (from !== end || quantity)) history.gap("ledger_conflict", row.start.getTime(), end);
+    else if (source && quantity) history.add("maintenance", source, lot.locationId, from, end, quantity);
+  }
+}
+
 /** 按原批次键跨池合读。各批自登记至各自期末核对退出，期初前的部分退出也须扣除。 */
 export async function readLotUtilization(tx: Tx, scope: UtilizationSourceScope, reads: LotRead[],
-  readRentLot?: LotSourceReader, readLots?: LotSourceBatchReader) {
+  readRentLot?: LotSourceReader, readLots?: LotSourceBatchReader, workWhere?: Prisma.RentalWorkOrderWhereInput) {
   const ending = await readLotRegistered(tx, scope, reads);
+  await readLotMaintenance(tx, scope, reads, workWhere);
   if (!readRentLot) for (const { lot, history, until } of reads) {
     const state = ending.get(lot.id);
     if (state) history.gap("scope_limited", Date.parse(lot.effectiveFrom), state.quantity ? until : state.since);
@@ -273,7 +340,7 @@ async function stockCancellations(tx: Tx, { tenantId, workspaceId }: Utilization
   return result;
 }
 
-type LedgerEntry = StockTimeEntry & UtilizationPool & { operationType: string; assetExit: boolean; timingOnly: boolean };
+type LedgerEntry = StockTimeEntry & UtilizationPool & { operationType: string; assetExit: boolean; timingOnly: boolean; preventiveCycle: string | null };
 
 /** 一批池共享查询，各池通过范围索引取期初、窗内和期末后首批。同毫秒的前后像须保留整组。 */
 async function readLedgers(tx: Tx, scope: UtilizationSourceScope, stocks: StockRead[], carrier: ReadonlyMap<string, Shipment>) {
@@ -285,6 +352,8 @@ async function readLedgers(tx: Tx, scope: UtilizationSourceScope, stocks: StockR
       WITH ledger AS NOT MATERIALIZED (
         SELECT id,"operationType","createdAt","onHandBefore","onHandAfter","quantityDelta","maintenanceQuantity","maintenanceDelta",
           "sourceOrderId","sourceDispositionId","batchNo","idempotencyKey",
+          CASE WHEN starts_with("idempotencyKey",'preventive:') AND "operationType" IN ('maintenance_quarantine','maintenance_release')
+            THEN "sourceDocumentNo" END AS "preventiveCycle",
           starts_with("idempotencyKey",'asset-exit:') AS "assetExit"
         FROM rental_stock_ledger_entries l WHERE l."tenantId"=${tenantId} AND l."workspaceId"=${workspaceId}
           AND l."itemGroupId"=requested."itemGroupId" AND l."locationId"=requested."locationId" AND l."createdAt"<=${asOf}
@@ -312,16 +381,22 @@ async function readLedgers(tx: Tx, scope: UtilizationSourceScope, stocks: StockR
           )
       )
       SELECT id,"operationType","createdAt","onHandBefore","onHandAfter","quantityDelta","maintenanceQuantity","maintenanceDelta",
-        "assetExit","timingOnly" FROM relevant LIMIT ${maxRows + 1}
+        "assetExit","timingOnly","preventiveCycle" FROM relevant LIMIT ${maxRows + 1}
     ) entries LIMIT ${maxRows + 1}`));
   const batches = new Map(stocks.map(({ pool, history }) => [poolKey(pool), { pool, history,
     entries: [] as LedgerEntry[], timings: [] as StockTimeAdjustment[] }]));
   const timingPools = new Map<string, StockTimeAdjustment[]>();
+  const cycles = new Set(entries.flatMap(row => row.preventiveCycle ? [row.preventiveCycle] : []));
+  const moves = await lotTrails(tx, scope, [...cycles], new Date(stocks[0].history.asOf));
+  const verified = new Set([...moves.values()].flatMap(trail => [...trail.moves.values()].map(move => move.ledgerId)));
   const adjusted = new Set(["transfer", "return_transfer", "maintenance_quarantine", "maintenance_release", "maintenance_write_off"]);
   for (const entry of entries) {
     const batch = batches.get(poolKey(entry))!;
     if (!entry.timingOnly) batch.entries.push(entry);
-    if (adjusted.has(entry.operationType)) timingPools.set(entry.id, batch.timings);
+    if (entry.preventiveCycle) {
+      // 养护按本次入账时间生效，不能套用归还处置的缓冲或末次恢复时点。
+      if (!verified.has(entry.id)) batch.history.gap("ledger_conflict", batch.history.start, batch.history.end, entry.id);
+    } else if (adjusted.has(entry.operationType)) timingPools.set(entry.id, batch.timings);
   }
   const openings = new Map<string, number>(), current: UtilizationPool[] = [];
   for (const [key, { history, pool, entries }] of batches) {

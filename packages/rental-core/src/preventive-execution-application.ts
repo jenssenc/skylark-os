@@ -3,19 +3,20 @@ import { BadRequestException, ConflictException, ForbiddenException } from "@nes
 import type { Prisma } from "@prisma/client";
 import { sqltag as sql } from "@prisma/client/runtime/library";
 import { z } from "zod";
+import { isDeepStrictEqual } from "node:util";
 import { assetProfileId } from "./asset-operating-profile";
 import { requestFingerprint } from "./postgres-idempotency";
 import { lockActiveCategoryBinding } from "./postgres-category-write";
 import { preventiveExecutionRecord, type PreventiveExecution, type PreventiveExecutionReceipt } from "./preventive-execution";
 import { arrangeTasks, automaticSource, readPreventiveWork, recordPreventiveActions, type PreventiveTask } from "./postgres-preventive-work";
 import { automaticOperation } from "./postgres-preventive-plans";
+import { changeLotHold, preventiveExecutionAction as action, type LotMove } from "./postgres-preventive-lot";
 import { RENTAL_DUE_JOB_OPERATOR } from "./postgres-due-jobs";
 import type { PreventiveVersion } from "./preventive-maintenance";
 import { reviewTasks } from "./postgres-preventive-review";
-import type { PreventiveActor, PreventiveServices } from "./preventive-maintenance-access";
+import { preventiveAccess, type PreventiveActor, type PreventiveServices } from "./preventive-maintenance-access";
 
 type Tx = Prisma.TransactionClient;
-const action = "rental.preventive.execution";
 const keyOf = (actor: Pick<PreventiveActor, "audience" | "actorId">, operationId: string) =>
   requestFingerprint([actor.audience, actor.actorId, operationId]);
 const automaticKey = (operationId: string) => keyOf({ audience: "scan_preventive", actorId: RENTAL_DUE_JOB_OPERATOR }, operationId);
@@ -38,20 +39,35 @@ export async function unattemptedCycles(tx: Tx, actor: PreventiveActor, ids: str
   }
   return selected;
 }
-const record = z.object({ locationId: assetProfileId, assetId: assetProfileId,
+const record = z.object({ locationId: assetProfileId, assetId: assetProfileId.nullable(), lotId: z.string().uuid().optional(),
+  lotMove: z.unknown().optional(),
   originalWorkId: assetProfileId.nullable(), receipt: preventiveExecutionRecord }).strict();
 type RecordValue = z.infer<typeof record>;
 
 async function subject(tx: Tx, actor: PreventiveActor, services: PreventiveServices,
-  assetId: string | null, originalWorkId: string | null) {
+  assetId: string | null, originalWorkId: string | null, lotId?: string) {
   const { tenantId, workspaceId } = actor;
   const sources = services.foundation.coreFacts.preventiveSources(tx, tenantId, workspaceId);
   if (originalWorkId) {
     const work = await tx.rentalWorkOrder.findFirst({ where: { tenantId, workspaceId, id: originalWorkId,
       AND: [sources.workWhere()] }, select: { assetId: true, locationId: true } });
-    if (!work?.assetId || assetId && assetId !== work.assetId) throw new ForbiddenException("原养护工单不在当前范围");
+    if (!work || assetId && assetId !== work.assetId) throw new ForbiddenException("原养护工单不在当前范围");
     actor.site(work.locationId);
+    if (!work.assetId) {
+      const links = await tx.$queryRaw<{ targetId: string }[]>(sql`SELECT c."targetId" FROM rental_preventive_actions a
+        JOIN rental_preventive_cycles c USING ("tenantId","workspaceId","cycleId")
+        WHERE a."tenantId"=${tenantId} AND a."workspaceId"=${workspaceId} AND a."workOrderId"=${originalWorkId}
+          AND a.action='arrange' AND c.kind='lot' AND c."locationId"=${work.locationId} LIMIT 2`);
+      if (links.length !== 1 || lotId && links[0].targetId !== lotId) throw new ForbiddenException("无法核对原养护批次");
+      lotId = links[0].targetId;
+    }
     assetId = work.assetId;
+  }
+  if (lotId && !assetId) {
+    const lot = await sources.lot(lotId);
+    await preventiveAccess(services, tx, actor, { locationId: lot.locationId, target: { kind: "lot", lotId,
+      revision: lot.revision, quantity: lot.quantity, unit: lot.unit } }, true);
+    return { assetId: null, lotId, locationId: lot.locationId, originalWorkId };
   }
   if (!assetId) throw new ForbiddenException("缺少养护原实物依据");
   const asset = await tx.rentalAsset.findFirst({ where: { tenantId, workspaceId, id: assetId,
@@ -65,12 +81,28 @@ async function recover(tx: Tx, actor: PreventiveActor, services: PreventiveServi
   recordedBy = actor.actorId) {
   const saved = record.safeParse(value).data;
   if (!saved || saved.receipt.operationId !== operationId) return;
-  const { receipt, assetId, locationId, originalWorkId } = saved;
+  const { receipt, assetId, lotId, locationId, originalWorkId } = saved;
+  if (!!assetId === !!lotId) return;
   actor.site(locationId);
-  await subject(tx, actor, services, assetId, originalWorkId);
+  await subject(tx, actor, services, assetId, originalWorkId, lotId);
   if (receipt.status === "rejected") return saved;
   const { work, tasks } = await readPreventiveWork(tx, actor, services, receipt.workOrderId);
   if (work.assetId !== assetId || work.locationId !== locationId || originalWorkId && originalWorkId !== work.id) return;
+  if (lotId) {
+    const [task] = tasks, [cycle] = receipt.cycles;
+    if (tasks.length !== 1 || receipt.cycles.length !== 1 || task.targetId !== lotId || task.cycleId !== cycle.cycleId
+      || receipt.lotProgress?.lotId !== lotId || receipt.controlId !== null) return;
+    const move = task.lotMoves?.get(cycle.revision);
+    if (!isDeepStrictEqual(move, saved.lotMove)) return;
+    if (receipt.acceptedNow !== undefined && receipt.acceptedNow !== move?.event.result?.quantity) return;
+    if (move) {
+      if (move.event.workOrderId !== work.id || move.event.recordedBy !== recordedBy || move.event.operationId !== operationId
+        || (receipt.action === "review") !== !!move.event.result || !isDeepStrictEqual(move.progress, receipt.lotProgress)) return;
+      // 旧收据按原修订关联的实际放行量回显。后续重排或整批办结不会改变当次结果。
+      if (move.event.result?.quantity) receipt.acceptedNow = move.event.result.quantity;
+      if (move.event.result && move.progress.remainingQuantity) return saved;
+    }
+  } else if (receipt.lotProgress || receipt.acceptedNow !== undefined || saved.lotMove) return;
   const events = await tx.$queryRaw<{ cycleId: string; revision: number; controlId: string | null; action: string;
     body: unknown; digest: string }[]>(sql`SELECT "cycleId",revision,"controlId",action,body,digest FROM rental_preventive_actions
       WHERE "tenantId"=${actor.tenantId} AND "workspaceId"=${actor.workspaceId} AND "workOrderId"=${work.id}
@@ -117,11 +149,11 @@ export async function executePreventive(tx: Tx, actor: PreventiveActor, services
     run: async () => {
       if (actor.audience !== "scan_preventive" && automaticPattern.test(operationId))
         throw new BadRequestException("自动养护原号仅用于查询该周期结果");
-      const origin = await subject(tx, actor, services, request.action === "arrange" ? request.assetId : null,
-        request.action === "review" ? request.workOrderId : null);
+      const origin = await subject(tx, actor, services, "assetId" in request ? request.assetId : null,
+        request.action === "review" ? request.workOrderId : null, "lot" in request ? request.lot.lotId : undefined);
       await tx.$executeRaw(sql`SAVEPOINT rental_preventive_execution`);
       try {
-        let outcome;
+        let outcome, lotMove: LotMove | undefined;
         if (request.action === "arrange") {
           const { binding } = await lockActiveCategoryBinding(tx, actor.tenantId, actor.workspaceId);
           const { tasks, workOrderId, controlId } = await arrangeTasks(tx, actor, services, request, async rows => {
@@ -131,13 +163,26 @@ export async function executePreventive(tx: Tx, actor: PreventiveActor, services
           });
           const recordedAt = await clock();
           const cycles = tasks.map(task => ({ cycleId: task.cycleId, revision: (task.eventRevision ?? 0) + 1 }));
-          await recordPreventiveActions(tx, actor, cycles.map(cycle => ({ ...cycle, operationId, workOrderId, controlId,
-            recordedAt, recordedBy: actor.actorId, result: null, baseline: null, reason, submissionHash: null, submittedAt: null, files: [] })));
+          const events = cycles.map(cycle => ({ ...cycle, operationId, workOrderId, controlId,
+            recordedAt, recordedBy: actor.actorId, result: null, baseline: null, reason, submissionHash: null, submittedAt: null, files: [] }));
           outcome = { workOrderId, controlId, cycles };
-        } else outcome = await reviewTasks(tx, actor, services, request, await clock());
-        const receipt = preventiveExecutionRecord.parse({ ...outcome, status: "committed", operationId, action: request.action });
+          if ("lot" in request) {
+            const { progress, move } = await changeLotHold(tx, actor, request.lot, tasks[0].observation, events[0], key, tasks[0].lotProgress);
+            outcome = { ...outcome, lotProgress: progress };
+            lotMove = move;
+          }
+          // 先对账已经办结安排的原周期，新安排与其库存流水在本事务一起生效。
+          await recordPreventiveActions(tx, actor, events);
+        } else {
+          const review = await reviewTasks(tx, actor, services, request, await clock(), key);
+          outcome = review.outcome;
+          lotMove = review.move;
+        }
+        const acceptedNow = lotMove?.event.result?.quantity;
+        const receipt = preventiveExecutionRecord.parse({ ...outcome, ...(acceptedNow !== undefined && { acceptedNow }),
+          status: "committed", operationId, action: request.action });
         await tx.$executeRaw(sql`RELEASE SAVEPOINT rental_preventive_execution`);
-        return { ...origin, receipt };
+        return { ...origin, receipt, ...(lotMove && { lotMove }) };
       } catch (error) {
         if (!(error instanceof ConflictException || error instanceof BadRequestException)) throw error;
         await tx.$executeRaw(sql`ROLLBACK TO SAVEPOINT rental_preventive_execution`);

@@ -77,12 +77,15 @@ import { RentalWorkOrderCostRepository } from "./postgres-work-order-costs";
 import { applyCleaningBatch, checkCleaningHolds, checkCleaningWriteOff, cleaningOrigin,
   hasCleaningBatches, listCleaningProgress, verifyCleaningReceipt } from "./postgres-work-order-cleaning";
 import { cleaningActor, cleaningReleaseKey, type CleaningOriginal, type CleaningRequest } from "./work-order-cleaning";
+import { preventivePoolHolds } from "./postgres-preventive-lot";
 import { RentalReceiptCostRepository } from "./postgres-receipt-costs";
 import type { ReceiptCostAction } from "./receipt-costs";
 import { RentalFixedCompositionRepository } from "./postgres-fixed-compositions";
 import { lockActiveCategoryBinding, replaceCategoryUniqueClaims, validateActiveCategoryWrite, type CategoryWriteBinding } from "./postgres-category-write";
 import { readRentalFulfillmentAdmission } from "./postgres-fulfillment-admission";
 import { bufferedRentalPeriod, peakReservedQuantity, reservedRentalPeriod } from "./occupancy";
+import { ACTIVE_RESERVATION_STATES, readInventoryReservations } from "./postgres-inventory-reservations";
+import { ACTIVE_ASSIGNMENTS as IN_USE_ALLOCATION_STATES } from "./allocation-policy";
 import type { RentalAssetSchedule, RentalAssetScheduleQuery } from "./asset-schedule";
 import { readRentalAssetSchedule } from "./postgres-asset-schedule";
 import { RentalAssetOperatingProfileRepository } from "./postgres-asset-operating-profile";
@@ -507,9 +510,6 @@ export interface RentalCoreFactStore<TTransaction extends RentalCoreFactTransact
   cancelExtensions(tenantId: string, extensionIds: string[], tx?: TTransaction): Promise<void>;
   updateExtensionPricingSnapshot(tenantId: string, orderId: string, extensionId: string, snapshot: NonNullable<RentalOrderExtension["pricingSnapshot"]>, tx: TTransaction): Promise<void>;
 }
-
-const ACTIVE_RESERVATION_STATES: $Enums.RentalReservationState[] = ["SOFT", "CONFIRMED", "FULFILLED"];
-const IN_USE_ALLOCATION_STATES = ["pre_assigned", "locked", "allocated", "picked_up"];
 
 function iso(value: Date): string {
   return value.toISOString();
@@ -2089,7 +2089,10 @@ export class RentalCoreFactRepository<TTransaction extends RentalCoreFactTransac
     const nextMaintenance = balance.maintenanceQuantity + delta;
     if (nextMaintenance < 0) throw new ConflictException("库存维修隔离量不足，不能恢复可租数量");
     // 整批恢复也不能从同池清洁工单尚未验收的份额中借用隔离余额。
-    if (operationType === "maintenance_release") await checkCleaningHolds(client, tenantId, workspaceId, change, balance.maintenanceQuantity);
+    if (operationType === "maintenance_release") {
+      const held = await preventivePoolHolds(client, { tenantId, workspaceId }, change.locationId, [change.itemGroupId]);
+      await checkCleaningHolds(client, tenantId, workspaceId, change, balance.maintenanceQuantity - (held.get(change.itemGroupId) ?? 0));
+    }
     // 坏货已实际归还，未来预占冲突不能使本次检查/隔离回滚为仍在租。
     if (nextMaintenance > balance.onHandQuantity) throw new ConflictException("维修隔离量不能超过实际在手库存");
     const updated = await client.rentalStockBalance.updateMany({
@@ -2154,33 +2157,7 @@ export class RentalCoreFactRepository<TTransaction extends RentalCoreFactTransac
     const now = new Date();
     const client = tx ?? this.store;
     const workspaceId = await this.contacts.resolveWorkspaceId(client, tenantId);
-    const rows = await client.rentalReservation.findMany({
-      where: {
-        tenantId,
-        workspaceId,
-        status: { in: ACTIVE_RESERVATION_STATES },
-        OR: [{ expiresAt: null }, { expiresAt: { gte: now } }]
-      },
-      select: {
-        orderId: true, orderLineId: true, itemGroupId: true, locationId: true,
-        quantity: true, releasedQuantity: true, startAt: true, endAt: true, status: true,
-        order: { select: {
-          ruleSnapshot: true,
-          allocations: { where: { status: { in: IN_USE_ALLOCATION_STATES } }, select: { orderLineId: true, itemGroupId: true, assetId: true } }
-        } }
-      }
-    });
-    const reservations: ActiveReservationRow[] = rows.map((row) => ({
-      orderId: row.orderId,
-      assetIds: row.order.allocations
-        .filter((allocation) => allocation.orderLineId === row.orderLineId && (!allocation.itemGroupId || allocation.itemGroupId === row.itemGroupId))
-        .map((allocation) => allocation.assetId).filter((assetId): assetId is string => Boolean(assetId)),
-      itemGroupId: row.itemGroupId,
-      locationId: row.locationId,
-      quantity: Math.max(0, row.quantity - row.releasedQuantity),
-      ...reservedRentalPeriod(iso(row.startAt), iso(row.endAt), row.status, row.order.ruleSnapshot as unknown as RentalRuleConfig, now)
-    }));
-    return [...reservations, ...await readAssetControlReservations(client, tenantId, workspaceId)];
+    return readInventoryReservations(client, tenantId, workspaceId, now);
   }
 
   /** 按原权益和经营范围读取同一快照。候补不新增库存锁或预占。 */
@@ -3246,7 +3223,8 @@ export class RentalCoreFactRepository<TTransaction extends RentalCoreFactTransac
     if (!balance || balance.maintenanceQuantity < quantity || balance.onHandQuantity < quantity) {
       throw new ConflictException("维修隔离量或在手量不足，无法安全核销；请先核对库存台账");
     }
-    await checkCleaningHolds(client, tenantId, workspaceId, row, balance.maintenanceQuantity);
+    const held = await preventivePoolHolds(client, { tenantId, workspaceId }, row.locationId, [row.itemGroupId]);
+    await checkCleaningHolds(client, tenantId, workspaceId, row, balance.maintenanceQuantity - (held.get(row.itemGroupId) ?? 0));
     const reservations = await this.activeReservations(tenantId, client);
     const reservedQuantity = reservations
       .filter((item) => item.itemGroupId === row.itemGroupId && item.locationId === row.locationId)
@@ -3389,9 +3367,20 @@ export class RentalCoreFactRepository<TTransaction extends RentalCoreFactTransac
     });
     const result = rows.map(toWorkOrder), sources = await readWorkOrderControlSources(client, tenantId, workspaceId, result);
     const cleaning = await listCleaningProgress(client, { tenantId, workspaceId }, rows, this.stockDispositionVisibilityWhere());
+    // 选验收入口只需知道原工单是否按计划安排。普通单件维修也有资产号，批次养护则没有。
+    const preventive = new Set<string>();
+    const ids = rows.filter(row => !row.orderId && !row.dispositionId).map(row => row.id);
+    for (let offset = 0; offset < ids.length; offset += 1000) {
+      const arranged = await client.$queryRaw<Array<{ workOrderId: string }>>(sql
+        `SELECT DISTINCT "workOrderId" FROM rental_preventive_actions
+          WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND action='arrange'
+            AND "workOrderId" IN (${join(ids.slice(offset, offset + 1000))})`);
+      for (const row of arranged) preventive.add(row.workOrderId);
+    }
     if (!isDeepStrictEqual(identity, this.contacts.getRequestIdentity()) || !isDeepStrictEqual(locations, this.contacts.getRequestLocationIds())
       || await this.contacts.resolveWorkspaceId(client, tenantId) !== workspaceId) throw new ForbiddenException("工单读取身份或范围已变化");
-    return result.map(work => ({ ...work, ...(sources.has(work.id) ? { assetControl: sources.get(work.id) } : {}),
+    return result.map(work => ({ ...work, preventiveReview: preventive.has(work.id),
+      ...(sources.has(work.id) ? { assetControl: sources.get(work.id) } : {}),
       ...(cleaning.has(work.id) ? { cleaning: cleaning.get(work.id) } : {}) }));
   }
 
@@ -3663,6 +3652,42 @@ export class RentalCoreFactRepository<TTransaction extends RentalCoreFactTransac
     if (!workOrder.assetId && workOrder.dispositionId && workOrder.orderId && await hasCleaningBatches(client, {
       tenantId: workOrder.tenantId, workspaceId, id: workOrder.dispositionId, orderId: workOrder.orderId
     })) throw new ConflictException("该处置已分批验收，不能再按原总量创建工单");
+    const row = await this.insertWorkOrder(client, workspaceId, workOrder);
+    const asset = workOrder.assetId ? assets.get(workOrder.assetId) : undefined;
+    if (!control && asset && !["DISABLED", "MAINTENANCE", "INSPECTION"].includes(asset.status)
+      && ["pending", "in_progress", "pending_review"].includes(workOrder.status)) {
+      const updated = await client.rentalAsset.updateMany({ where: { id: asset.id, tenantId: workOrder.tenantId,
+        workspaceId, status: asset.status }, data: { status: "MAINTENANCE" } });
+      if (updated.count !== 1) throw new ConflictException("养护资产状态已变化，不能提交失去可租限制的工单");
+      await appendAssetStatusHistory(client, { tenantId: workOrder.tenantId, workspaceId, assetId: asset.id,
+        assetNo: asset.assetNo, fromStatus: asset.status, toStatus: RentalAssetStatus.Maintenance,
+        source: workOrder.orderId ? "order" : "manual", sourceId: workOrder.orderId ?? workOrder.id,
+        reason: workOrder.reason, operator: workOrder.createdBy });
+    }
+    if (!control && asset?.status === "MAINTENANCE" && !workOrder.orderId && !workOrder.dispositionId
+      && await this.independentWorkOrderOwnsAssetHold(client, workOrder.tenantId, workspaceId, asset.id)) {
+      // 后续独立养护可接手同一工单来源的隔离；不能接管资料维护或归还处置施加的限制。
+      await appendAssetStatusHistory(client, { tenantId: workOrder.tenantId, workspaceId, assetId: asset.id,
+        assetNo: asset.assetNo, fromStatus: asset.status, toStatus: RentalAssetStatus.Maintenance,
+        source: "manual", sourceId: workOrder.id, reason: workOrder.reason,
+        operator: workOrder.createdBy, recordUnchanged: true });
+    }
+    return toWorkOrder(row);
+  }
+
+  /** 只由同事务内已核定批次、周期和隔离份额的养护安排调用。 */
+  async createPreventiveLotWork(client: TTransaction, work: RentalWorkOrder) {
+    const { tenantId, locationId, workspaceId, assigneeId } = work;
+    if (work.assetId || work.orderId || work.dispositionId || work.status !== "pending" || work.quantity < 1
+      || !Number.isInteger(work.quantity) || work.createdBy !== this.contacts.getRequestUserId()
+      || await this.contacts.resolveWorkspaceId(client, tenantId) !== workspaceId)
+      throw new ConflictException("批次养护原件或当前人员已变化");
+    const assignee = assigneeId && (await this.listWorkOrderAssignees(tenantId, locationId, client)).find(row => row.id === assigneeId);
+    if (assigneeId && !assignee) throw new ConflictException("处理人范围已变化，请重新选择");
+    return this.insertWorkOrder(client, workspaceId, { ...work, assigneeName: assignee ? assignee.displayName : undefined });
+  }
+
+  private async insertWorkOrder(client: TTransaction, workspaceId: string, workOrder: RentalWorkOrder) {
     const row = await client.rentalWorkOrder.create({
       data: {
         id: workOrder.id,
@@ -3693,31 +3718,12 @@ export class RentalCoreFactRepository<TTransaction extends RentalCoreFactTransac
         updatedAt: new Date(workOrder.updatedAt)
       }
     });
-    const asset = workOrder.assetId ? assets.get(workOrder.assetId) : undefined;
-    if (!control && asset && !["DISABLED", "MAINTENANCE", "INSPECTION"].includes(asset.status)
-      && ["pending", "in_progress", "pending_review"].includes(workOrder.status)) {
-      const updated = await client.rentalAsset.updateMany({ where: { id: asset.id, tenantId: workOrder.tenantId,
-        workspaceId, status: asset.status }, data: { status: "MAINTENANCE" } });
-      if (updated.count !== 1) throw new ConflictException("养护资产状态已变化，不能提交失去可租限制的工单");
-      await appendAssetStatusHistory(client, { tenantId: workOrder.tenantId, workspaceId, assetId: asset.id,
-        assetNo: asset.assetNo, fromStatus: asset.status, toStatus: RentalAssetStatus.Maintenance,
-        source: workOrder.orderId ? "order" : "manual", sourceId: workOrder.orderId ?? workOrder.id,
-        reason: workOrder.reason, operator: workOrder.createdBy });
-    }
-    if (!control && asset?.status === "MAINTENANCE" && !workOrder.orderId && !workOrder.dispositionId
-      && await this.independentWorkOrderOwnsAssetHold(client, workOrder.tenantId, workspaceId, asset.id)) {
-      // 后续独立养护可接手同一工单来源的隔离；不能接管资料维护或归还处置施加的限制。
-      await appendAssetStatusHistory(client, { tenantId: workOrder.tenantId, workspaceId, assetId: asset.id,
-        assetNo: asset.assetNo, fromStatus: asset.status, toStatus: RentalAssetStatus.Maintenance,
-        source: "manual", sourceId: workOrder.id, reason: workOrder.reason,
-        operator: workOrder.createdBy, recordUnchanged: true });
-    }
     if (!workOrder.orderId && !workOrder.dispositionId) await client.operationLog.create({ data: {
       tenantId: workOrder.tenantId, workspaceId, action: "rental.work_order.create",
       detail: { workOrderId: row.id, workNo: row.workNo, assetId: row.assetId,
-        operator: workOrder.createdBy, reason: workOrder.reason, source: "manual_asset" } as Prisma.InputJsonValue
+        operator: workOrder.createdBy, reason: workOrder.reason, source: row.assetId ? "manual_asset" : "preventive_lot" } as Prisma.InputJsonValue
     } });
-    return toWorkOrder(row);
+    return row;
   }
 
   private async independentWorkOrderOwnsAssetHold(client: TTransaction, tenantId: string, workspaceId: string, assetId: string,
@@ -3790,7 +3796,8 @@ export class RentalCoreFactRepository<TTransaction extends RentalCoreFactTransac
     action: "start" | "submit" | "review" | "cancel",
     operator: string,
     input: { result?: string; attachments?: string[]; decision?: "approved" | "rejected"; reason?: string } = {},
-    tx?: TTransaction
+    tx?: TTransaction,
+    lotReview?: { workOrderId: string; submittedAt: Date; accepted: number; remaining: number }
   ): Promise<RentalWorkOrder> {
     const run = async (client: TTransaction) => {
       await lockRentalBusinessTenant(client, tenantId);
@@ -3843,6 +3850,10 @@ export class RentalCoreFactRepository<TTransaction extends RentalCoreFactTransac
       } else if (action === "review") {
         if (row.status !== "pending_review") throw new ConflictException("只有待验收工单可以审核");
         if (!input.decision || !input.reason?.trim()) throw new ConflictException("工单审核必须提供结论和原因");
+        // 批次通过量已在同一事务沿原周期核定。普通工单接口无权直接将整批标为完成。
+        if (!row.assetId && !row.orderId && !row.dispositionId && (!tx || lotReview?.workOrderId !== row.id
+          || lotReview.submittedAt.getTime() !== row.submittedAt?.getTime() || (lotReview.remaining === 0) !== (input.decision === "approved")))
+          throw new ConflictException("批次养护须按原周期核对本次验收数量");
         // 计划合并工单须先在本次事务逐项核准。普通工单和归还处置继续沿原验收办理。
         if (row.assetId && !row.dispositionId && !row.orderId) {
           const outstanding = await client.$queryRaw<Array<{ id: string }>>(sql`SELECT a."cycleId" AS id FROM rental_preventive_actions a
@@ -3896,6 +3907,7 @@ export class RentalCoreFactRepository<TTransaction extends RentalCoreFactTransac
           action: `rental.work_order.${action}`,
           ...(action === "submit" && { userId: this.contacts.getRequestUserId() }),
           detail: { workOrderId: row.id, workNo: row.workNo, from, to, operator, reason: input.reason ?? input.result ?? null,
+            ...(lotReview && { acceptedQuantity: lotReview.accepted, remainingQuantity: lotReview.remaining }),
             ...(action === "submit" && { submittedAt: now.toISOString() }) } as Prisma.InputJsonValue
         }
       });

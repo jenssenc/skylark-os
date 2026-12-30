@@ -86,20 +86,32 @@ function Reading({ row, at }: { row: PreventiveReading; at: (value: string) => s
 
 export function DueFacts({ row, at }: { row: PreventiveDue; at: (value: string) => string }) {
   const { t } = useLocale();
-  const { baseline } = row;
+  const { baseline, lotProgress } = row;
+  const portions = row.portions?.length ? row.portions : undefined;
   return <RecordDetailStack>
     <RecordFacts items={[
       { key: "cycle", label: "养护周期编号", value: row.cycleId, wide: true },
       { key: "location", label: "地点编号", value: row.target.locationId }, { key: "model", label: "型号编号", value: row.target.itemGroupId },
       { key: "project", label: "养护项目编号", value: row.projectId }, { key: "generation", label: "周期序号", value: row.generation },
-      { key: "baseline", label: "本周期基线", value: baseline ? [t(pmSources[baseline.source.type]), baseline.source.id,
-        t("修订") + " " + baseline.source.revision, at(baseline.at)].join(" · ") : t("依据不足"), wide: true },
+      ...(lotProgress ? [{ key: "quantity", label: "本期数量", value: lotProgress.quantity + " " + lotProgress.unit },
+        { key: "accepted", label: "本期累计通过", value: lotProgress.acceptedQuantity + " " + lotProgress.unit },
+        { key: "remaining", label: "本期剩余", value: lotProgress.remainingQuantity + " " + lotProgress.unit }] : []),
+      ...(!portions ? [{ key: "baseline", label: "本周期基线", value: baseline ? [t(pmSources[baseline.source.type]), baseline.source.id,
+        t("修订") + " " + baseline.source.revision, at(baseline.at)].join(" · ") : t("依据不足"), wide: true }] : []),
       ...(row.pendingRevision !== null ? [{ key: "pending", label: "待办原计划修订", value: row.pendingRevision }] : []),
       ...(row.workOrderId ? [{ key: "work", label: "工单编号", value: row.workOrderId }] : []),
       ...(row.automaticOperationId ? [{ key: "automatic", label: "自动建单原号", value: row.automaticOperationId, wide: true }] : []),
       ...(row.controlId ? [{ key: "control", label: "管控编号", value: row.controlId }] : [])
     ]} />
-    {row.triggers.map(trigger => {
+    {(portions ?? [row]).map((part, index) => <RecordDetailStack key={index}>
+    {"quantity" in part && <RecordFacts items={[
+      { key: "part", label: "分次基线数量", value: part.quantity + " " + row.target.unit },
+      { key: "phase", label: "到期状态", value: t(pmPhases[part.phase]) },
+      { key: "baseline", label: "本周期基线", value: [t(pmSources[part.baseline.source.type]), part.baseline.source.id,
+        t("修订") + " " + part.baseline.source.revision, at(part.baseline.at)].join(" · "), wide: true },
+      ...(part.gaps.length ? [{ key: "gaps", label: "待核原因", value: part.gaps.map(code => t(pmGaps[code])).join(" · ") }] : [])
+    ]} />}
+    {part.triggers.map(trigger => {
       const rule = trigger.condition;
       const unit = rule.kind === "meter" ? rule.unit : t(pmConditions[rule.kind]);
       return <RecordFacts key={rule.kind === "meter" ? rule.fieldCode + ":meter" : rule.kind} items={[
@@ -114,6 +126,7 @@ export function DueFacts({ row, at }: { row: PreventiveDue; at: (value: string) 
         ...(trigger.reading ? [{ key: "reading", label: "最近读数", value: <Reading row={trigger.reading} at={at} />, wide: true }] : [])
       ]} />;
     })}
+    </RecordDetailStack>)}
   </RecordDetailStack>;
 }
 
@@ -125,11 +138,14 @@ export function PreventiveObservations({ preview, projects, actions, title }: {
   const [phase, setPhase] = useState<PreventivePhase>(), [keyword, setKeyword] = useState("");
   const [gap, setGap] = useState<PreventiveGap>(), [from, setFrom] = useState(""), [to, setTo] = useState("");
   const name = (row: PreventiveDue) => projects.find(item => item.id === row.projectId)?.name ?? row.projectId;
-  const dates = (row: PreventiveDue) => row.triggers.flatMap(item => item.dueDate ? [item.dueDate] : []);
-  const rows = preview.rows.filter(row => (!phase || row.phase === phase) && (!gap || row.gaps.includes(gap))
-    && (!from && !to || dates(row).some(day => (!from || day >= from) && (!to || day <= to)))
+  const parts = (row: PreventiveDue) => row.portions?.length ? row.portions : [row];
+  const dates = (row: PreventiveDue) => [...new Set(parts(row).flatMap(part => part.triggers.flatMap(item => item.dueDate ? [item.dueDate] : [])))].sort();
+  const rows = preview.rows.filter(row => parts(row).some(part => (!phase || part.phase === phase)
+    && (!gap || part.gaps.includes(gap) || row.gaps.includes(gap) && !row.portions?.some(item => item.gaps.includes(gap)))
+    && (!from && !to || part.triggers.some(({ dueDate }) => dueDate && (!from || dueDate >= from) && (!to || dueDate <= to))))
     && [row.target.label, row.target.id, row.target.itemGroupId, name(row), row.workOrderId].join(" ").toLocaleLowerCase().includes(keyword.trim().toLocaleLowerCase()));
-  const target = (row: PreventiveDue) => <DataTableText primary={row.target.label + " × " + row.target.quantity + " " + row.target.unit} secondary={row.target.id} />;
+  const target = (row: PreventiveDue) => <DataTableText primary={row.target.label + " × " + row.target.quantity + " " + row.target.unit}
+    secondary={row.lotProgress ? [row.target.id, t("本期剩余") + " " + row.lotProgress.remainingQuantity + " " + row.target.unit].join(" · ") : row.target.id} />;
   const due = (row: PreventiveDue) => <><DataTableStatus variant="soft" tone={row.phase === "overdue" ? "error" : row.phase === "normal" ? "success" : "warning"}>
     {t(pmPhases[row.phase])}</DataTableStatus>{dates(row).length > 0 && <div>{dates(row).join(" · ")}</div>}
     {row.gaps.length > 0 && <div>{row.gaps.map(code => t(pmGaps[code] ?? "待核实")).join(" · ")}</div>}</>;

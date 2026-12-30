@@ -489,7 +489,10 @@ export function MaintenanceWorkOrdersPage({
     }
     if (action.kind === "start") return run.mutateAsync({ kind: "start", id: row.id });
     if (action.kind === "review") {
-      openDialog("review", row, { reviewDecision: action.decision });
+      if (current.preventiveReview) {
+        if (canCheckProjects(current)) checkProjects(current);
+        else message.warning(t("当前账号无权执行此操作"));
+      } else openDialog("review", current, { reviewDecision: action.decision });
       return;
     }
     openDialog(action.kind, row);
@@ -565,7 +568,9 @@ export function MaintenanceWorkOrdersPage({
     ? <Alert type="warning" showIcon title={t("清洁进度已变化，请重新打开工单")} /> : null);
   const canReadPlan = () => currentScopeKey() === boardScope && host.canAccess("rental", PREVENTIVE_PAGES.plans.permissions)
     && (host.canAccess("rental", [{ resource: "asset", action: "view" }]) || host.canAccess("rental", [{ resource: "asset", action: "manage" }]));
-  const canCheckProjects = (row: RentalWorkOrder) => !!row.assetId && !row.orderId && !row.dispositionId
+  const canCheckProjects = (row: RentalWorkOrder) => (row.preventiveReview ?? !!row.assetId) && !row.orderId && !row.dispositionId
+    && (!!row.assetId || host.canAccess("rental", [{ resource: "asset.batch", action: "view" }])
+      || host.canAccess("rental", [{ resource: "asset.batch", action: "manage" }]))
     && host.pages.has(corePageKey("rental", PREVENTIVE_PAGES.work.id)) && canReadPlan();
   function checkProjects(row: RentalWorkOrder) {
     if (!activePage.current || !canCheckProjects(row) || saving || workOrders.isError || workOrders.isFetching
@@ -578,10 +583,11 @@ export function MaintenanceWorkOrdersPage({
     if (canManage && ["pending", "in_progress"].includes(row.status)) actions.push({ id: "assign", label: t("派工"), icon: UserRoundPen, onSelect: () => openDialog("assign", row) });
     if (canManage && row.status === "pending") actions.push({ id: "start", label: t("开始处理"), icon: Play, onSelect: () => run.mutate({ kind: "start", id: row.id }) });
     if (canManage && row.status === "in_progress") actions.push({ id: "submit", label: t("提交验收"), icon: ClipboardCheck, onSelect: () => openDialog("submit", row) });
-    if (canReview && row.status === "pending_review") actions.push({ id: "review", label: t(row.cleaning ? "分批验收" : "验收"), icon: ClipboardCheck, onSelect: () => openDialog("review", row) });
+    if (canReview && row.status === "pending_review" && !row.preventiveReview) actions.push({ id: "review", label: t(row.cleaning ? "分批验收" : "验收"), icon: ClipboardCheck, onSelect: () => openDialog("review", row) });
     if (canCheckProjects(row)) actions.push({ id: "preventive-work", label: t("核对养护项目"), icon: ClipboardCheck, onSelect: () => checkProjects(row) });
     if (showCleaningRestore(row)) actions.push({ id: "cleaningRestore", label: t("分批恢复"), icon: ClipboardCheck, onSelect: () => openDialog("cleaningRestore", row) });
-    const primary = actions.find(action => ["start", "submit", "review", "cleaningRestore"].includes(action.id));
+    const primary = actions.find(action => ["start", "submit", "review", "cleaningRestore"].includes(action.id)
+      || row.status === "pending_review" && row.preventiveReview && action.id === "preventive-work");
     if (primary) actions.push({ id: "detail", label: t("详情"), icon: FileText, onSelect: () => openDialog("detail", row) });
     actions.push({ id: "history", label: t("历史"), icon: History, onSelect: () => openDialog("history", row) });
     if (canCancel(row)) actions.push({ id: "cancel", label: t("取消"), icon: X, danger: true, onSelect: () => openDialog("cancel", row) });
@@ -631,7 +637,7 @@ export function MaintenanceWorkOrdersPage({
       id: "submit", kind: "open", label: t("提交验收"), emphasis: "primary", disabled: detailDisabled,
       permissions: [{ resource: "maintenance", action: "manage" }], open: () => openDialog("submit", activeWorkOrder)
     });
-    if (canReview && activeWorkOrder.status === "pending_review") detailActions.push({
+    if (canReview && activeWorkOrder.status === "pending_review" && !activeWorkOrder.preventiveReview) detailActions.push({
       id: "review", kind: "open", label: t(activeWorkOrder.cleaning ? "分批验收" : "验收"), emphasis: "primary", disabled: detailDisabled,
       permissions: [{ resource: "maintenance", action: "review" }], open: () => openDialog("review", activeWorkOrder)
     });
@@ -718,7 +724,7 @@ export function MaintenanceWorkOrdersPage({
 
         {workView === "board" ? <WorkOrderBoard key={boardScope} scope={boardScope} rows={filteredWorkOrders} people={assignees.data ?? []}
           pending={run.isPending} disabled={Boolean(dialog) || workOrders.isError} hasFilters={hasFilters} onClearFilters={clearFilters}
-          canManage={canManage} canReview={canReview} statusLabel={value => t(WORK_ORDER_STATUS_LABELS[value]?.label ?? value)}
+          canManage={canManage} canReview={canReview} canCheckProjects={canCheckProjects} statusLabel={value => t(WORK_ORDER_STATUS_LABELS[value]?.label ?? value)}
           typeLabel={value => t(WORK_ORDER_TYPE_LABELS[value as RentalWorkOrderType] ?? value)} actions={rowActions} onAction={handleBoardAction}
           onOpen={row => openDialog("detail", row)} onCreate={assigneeId => openDialog("create", undefined, { assigneeId })}
           onRestoreCleaning={canRestoreCleaning ? row => openDialog("cleaningRestore", row) : undefined} />

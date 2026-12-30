@@ -18,6 +18,7 @@ import { assertPreventiveInspectionAccess, canPublishAutomatic, enterPreventive,
 import { preventiveDue } from "./preventive-maintenance-due";
 import { preventiveBasis, preventiveOptions } from "./postgres-preventive-basis";
 import { preventiveHistory } from "./postgres-preventive-history";
+import { lotProgress, type LotBaseline } from "./postgres-preventive-lot";
 import { preventiveExecution, type PreventiveExecution } from "./preventive-execution";
 import { executePreventive, originalExecution } from "./preventive-execution-application";
 import { readPreventiveWork, taskPlan, verifyPendingTask } from "./postgres-preventive-work";
@@ -90,6 +91,7 @@ async function observeCycles(tx: Tx, services: PreventiveServices, actor: Preven
     [...new Set(projects.map(project => project.id))], sources.workWhere());
   const currentProjects = new Map(basis.projects.map(project => [project.id, project]));
   const rows: PreventiveDue[] = [];
+  const projectPortions = new Map<string, (parts: LotBaseline[]) => void>();
   const refs: PreventivePreview["sources"] = [];
   let missingBaselineCount = 0;
   for (const item of targets) {
@@ -123,8 +125,24 @@ async function observeCycles(tx: Tx, services: PreventiveServices, actor: Preven
         baseline = { ...baseline, readings };
       }
       const problem = previous && !baseline ? "scope_limited" : source && !baseline ? "baseline_changed" : undefined;
-      const due = preventiveDue(actor, planId, project.id, project.conditions, history, baseline,
+      const calculate = (value: typeof baseline) => preventiveDue(actor, planId, project.id, project.conditions, history, value,
         problem, observedAt, cycle?.timeZone ?? basis.timeZone, (previous?.generation ?? 0) + 1);
+      const due = calculate(baseline);
+      if (due.target.kind === "lot" && baseline) {
+        const projectParts = (parts: LotBaseline[]) => {
+          due.portions = parts.map(({ quantity, baseline }) => {
+            const { phase, triggers, gaps } = calculate(baseline);
+            return { quantity, baseline, phase, triggers, gaps };
+          });
+        };
+        if (previous?.portions) {
+          projectParts(previous.portions);
+          // 上次分批通过的日期可能不同。最早一份决定最早到期日，只有已到期的数量可进本期待办。
+          const quantity = due.portions!.reduce((sum, part) => sum + (part.phase === "due" || part.phase === "overdue" ? part.quantity : 0), 0);
+          if (quantity) due.lotProgress = { ...lotProgress(due), quantity, remainingQuantity: quantity };
+        }
+        projectPortions.set(due.cycleId, projectParts);
+      }
       if (cycle && due.cycleId !== cycle.cycleId) throw lostPlan();
       // 登记时点只能为日历和次数提供起点，不能替代该项目的里程或工时基线。
       if (!baseline || due.triggers.some(row => row.condition.kind === "meter" && !row.baselineReading)) missing = true;
@@ -133,7 +151,8 @@ async function observeCycles(tx: Tx, services: PreventiveServices, actor: Preven
     if (missing) missingBaselineCount++;
   }
   if (mode === "confirm" && selected.size) throw new ConflictException("计划基线涉及当前范围以外或已退出的对象");
-  await markPending(tx, actor, planId, rows, sources.workWhere());
+  const partials = await markPending(tx, actor, planId, rows, sources.workWhere());
+  for (const [cycleId, portions] of partials) projectPortions.get(cycleId)?.(portions);
   // 只略过随时钟自然移动的观察时刻。跨营业日发生阶段变化时仍须重新确认。
   const previewHash = requestFingerprint([actor.tenantId, actor.workspaceId, planId, revision, plan, basis, rows, refs]);
   const preview = { planId, revision, observedAt, previewHash, basis, targetCount: targets.length, missingBaselineCount, rows, sources: refs };
@@ -153,8 +172,9 @@ export class PreventiveMaintenanceApplication {
       await enterPreventive(this.services, tx, actor, original);
       return value;
     }, { isolationLevel: mode === "plan" || mode === "execution" ? "Serializable" : "RepeatableRead", timeout: 15000 });
-    if (mode !== "plan") return transact();
-    // 仅计划事务明确回滚的并发冲突可以重取快照。原主体、原键和请求不变，先核已提交收据。
+    if (mode !== "plan" && mode !== "execution") return transact();
+    // 仅数据库明确回滚时重取快照。执行与计划均在原事务内核权、先读原键，
+    // 另一人已验收时按原提交修订留下拒绝收据。断线和提交结果不明不能重做。
     for (let attempt = 0; ; attempt++) {
       try { return await transact(); }
       catch (error) {

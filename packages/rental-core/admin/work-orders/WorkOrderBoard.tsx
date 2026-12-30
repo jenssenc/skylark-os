@@ -15,7 +15,8 @@ type WorkOrderCard = KanbanCard & { revision: string };
 const boardRevision = (row: RentalWorkOrder) => row.cleaning ? `${row.updatedAt}:${row.cleaning.revision}` : row.updatedAt;
 
 export function WorkOrderBoard({ rows, people, scope, pending, disabled = false, hasFilters = false, onClearFilters, canManage, canReview,
-  statusLabel, typeLabel, actions, onAction, onOpen, onCreate, onRestoreCleaning }: {
+  statusLabel, typeLabel, actions, onAction, onOpen, onCreate, onRestoreCleaning, canCheckProjects }: {
+  canCheckProjects: (row: RentalWorkOrder) => boolean;
   rows: RentalWorkOrder[]; people: RentalWorkOrderAssignee[]; scope: string; pending: boolean; disabled?: boolean; hasFilters?: boolean; onClearFilters?: () => void; canManage: boolean; canReview: boolean;
   statusLabel: (status: string) => string; typeLabel: (type: string) => string;
   actions: (row: RentalWorkOrder) => ReactNode;
@@ -104,7 +105,9 @@ export function WorkOrderBoard({ rows, people, scope, pending, disabled = false,
         {canManage && preview.status === "in_progress" && <Button type="primary" disabled={pending} onClick={() => trigger(preview, { kind: "submit" })}>{t("提交验收")}</Button>}
         {onRestoreCleaning && !!preview.cleaning?.awaitingRestoreQuantity && <Button disabled={pending || disabled}
           onClick={() => afterClose(() => onRestoreCleaning(preview))}>{t("分批恢复")}</Button>}
-        {canReview && preview.status === "pending_review" && <Button type="primary" disabled={pending} onClick={() => trigger(preview, { kind: "review", decision: "approved" })}>{t(preview.cleaning ? "分批验收" : "验收")}</Button>}
+        {canReview && preview.status === "pending_review" && (!preview.preventiveReview || canCheckProjects(preview)) &&
+          <Button type="primary" disabled={pending} onClick={() => trigger(preview, { kind: "review", decision: "approved" })}>
+            {t(preview.preventiveReview ? "核对养护项目" : preview.cleaning ? "分批验收" : "验收")}</Button>}
       </div> : null}>
       {preview && <div className={styles.detail}>
         <DataTableStatus variant="soft" tone={preview.status === "completed" ? "success" : preview.status === "pending_review" ? "warning" : "neutral"}>{statusLabel(preview.status)}</DataTableStatus>

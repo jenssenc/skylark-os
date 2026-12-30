@@ -2,6 +2,7 @@
 import type { PreventiveCondition, PreventiveDue, PreventiveGap, PreventivePhase, PreventiveProject, PreventiveReading,
   PreventiveResult, PreventiveVersion } from "@rental-os/rental-core/clients/staff";
 import { workOrderStatusLabel, workOrderTypeLabel } from "../../core/labels";
+export { canArrangePreventive as mayArrange } from "@rental-os/rental-core/clients/staff";
 import { zoneSupported, zonedParts } from "../../core/time";
 
 export const phases: Record<PreventivePhase, string> = {
@@ -51,12 +52,12 @@ function readingText(row: PreventiveReading, zone: string) {
   return [row.fieldCode, row.value + " " + row.unit, row.quality === "corrected" ? "已更正" : "已核实",
     "采集 " + momentText(row.collectedAt, zone), "接收 " + momentText(row.receivedAt, zone), row.source.id + " · 修订 " + row.source.revision].join(" · ");
 }
-export function mayArrange(row: PreventiveDue) {
-  return row.target.kind === "asset" && !!row.pendingRevision && (row.phase === "due" || row.phase === "overdue")
-    && (row.executionRevision === 0 && !row.workOrderId || !!row.workOrderId && row.workStatus === "cancelled");
+export function progressText(lot: NonNullable<PreventiveDue["lotProgress"]>) {
+  return "本期 " + lot.quantity + " " + lot.unit + " · 累计通过 " + lot.acceptedQuantity + " " + lot.unit
+    + " · 剩余 " + lot.remainingQuantity + " " + lot.unit;
 }
 export function dueText(row: PreventiveDue, zone: string) {
-  const baseline = row.baseline;
+  const parts = row.portions?.length ? row.portions : [row];
   const work = row.workOrderId ? workOrderStatusLabel(row.workStatus ?? "") + " · " + row.workOrderId
     : row.executionRevision > 0 ? "工单依据受限" : row.pendingRevision === null ? "暂无本期待办" : "待安排";
   return ["养护对象 " + row.target.id, "型号 " + row.target.itemGroupId, "项目 " + row.projectId,
@@ -64,9 +65,14 @@ export function dueText(row: PreventiveDue, zone: string) {
     ...(row.pendingRevision !== null ? ["待办原计划修订 " + row.pendingRevision] : []),
     ...(row.automaticOperationId ? ["自动建单原号 " + row.automaticOperationId] : []),
     ...(row.controlId ? ["关联管控 " + row.controlId] : []),
-    "基线 " + (baseline ? [sources[baseline.source.type], baseline.source.id, "修订 " + baseline.source.revision, momentText(baseline.at, zone)].join(" · ") : "待核实"),
+    ...(row.lotProgress ? [progressText(row.lotProgress)] : []),
     ...row.gaps.map(code => "待核 · " + (gaps[code] ?? "原依据待核实")),
-    ...row.triggers.flatMap(trigger => {
+    ...parts.flatMap(part => {
+      const { baseline } = part;
+      return [ ...("quantity" in part ? [part.quantity + " " + row.target.unit + " · " + phases[part.phase],
+        ...part.gaps.map(code => "待核 · " + (gaps[code] ?? "原依据待核实"))] : []),
+        "基线 " + (baseline ? [sources[baseline.source.type], baseline.source.id, "修订 " + baseline.source.revision, momentText(baseline.at, zone)].join(" · ") : "待核实"),
+        ...part.triggers.flatMap(trigger => {
       const rule = trigger.condition;
       const unit = rule.kind === "meter" ? rule.unit : units[rule.kind];
       return [ruleText(rule) + " · " + phases[trigger.phase],
@@ -75,5 +81,6 @@ export function dueText(row: PreventiveDue, zone: string) {
           : ["当前 " + (trigger.current ?? "待核实") + " / 阈值 " + (trigger.threshold ?? "待核实") + " " + unit]),
         ...(trigger.baselineReading ? ["基线读数 " + readingText(trigger.baselineReading, zone)] : []),
         ...(trigger.reading ? ["最近读数 " + readingText(trigger.reading, zone)] : [])];
+        })];
     })].join("\n");
 }

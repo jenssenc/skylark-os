@@ -10,7 +10,8 @@ import { can, isSignedIn, sessionEvents } from "../../core/session";
 import { themeBehavior } from "../../core/theme-behavior";
 import { buildUrl, confirmDialog, navigate, relaunch, ROUTES } from "../../core/ui";
 import { assetPageScopeKey } from "../asset-ledger/exit-operation";
-import { decisions, dueText, mayArrange, momentText, phases, planActions, projectText, versionText } from "./presentation";
+import { preventiveArrangementTarget } from "@rental-os/rental-core/clients/staff";
+import { decisions, dueText, mayArrange, momentText, phases, planActions, progressText, projectText, versionText } from "./presentation";
 import { decisionChoices, mayReview, readWorkBasis, reviewInput, reviewRows, type ReviewRow, type WorkBasis } from "./review";
 
 const phaseKeys = Object.keys(phases) as PreventiveDue["phase"][];
@@ -101,7 +102,8 @@ Page({
         const { work, projects, view } = basis, zone = projects[0].zone;
         const review = mayReview(basis) && canReadMaintenance("review");
         this.setData({ workId, work: [work.workNo + " · " + workOrderStatusLabel(work.status), "地点 " + work.locationId + " · " + zone,
-          "单件 " + work.assetId, "负责人 " + (work.assigneeName || work.assigneeId || "未指派"),
+          ...(view.lotProgress ? ["批次 " + view.lotProgress.lotId, "工单数量 " + work.quantity + " " + view.lotProgress.unit,
+            progressText(view.lotProgress)] : ["单件 " + work.assetId]), "负责人 " + (work.assigneeName || work.assigneeId || "未指派"),
           ...(work.startedAt ? ["开始 " + momentText(work.startedAt, zone)] : []), ...(work.submittedAt ? ["提交 " + momentText(work.submittedAt, zone)] : []),
           ...(work.result ? ["处理结果 " + work.result] : []), ...(view.controlId ? ["原管控 " + view.controlId] : []),
           ...(work.status === "pending_review" && !review ? ["当前仅可核对原件。须由非处理人持本次提交依据及验收权限办理。"] : [])].join("\n"),
@@ -148,7 +150,8 @@ Page({
     const preview = this.view?.preview, active = this.view?.active;
     if (!preview || !active) return;
     const filter = phaseKeys[this.phaseIndex - 1];
-    const rows = preview.rows.filter(row => (!filter || row.phase === filter) && (!this.query.assetId || row.target.id === this.query.assetId));
+    const rows = preview.rows.filter(row => (!filter || (row.portions?.length ? row.portions : [row]).some(part => part.phase === filter))
+      && (!this.query.assetId || row.target.kind === "asset" && row.target.id === this.query.assetId));
     const pages = Math.ceil(rows.length / 10);
     this.page = Math.max(1, Math.min(pages, this.page));
     this.setData({ phaseIndex: this.phaseIndex, page: this.page, pages, rows: rows.slice((this.page - 1) * 10, this.page * 10).map(row => ({
@@ -221,7 +224,8 @@ Page({
     if (index < 0) return;
     const value = String(event.detail.value);
     const entries = this.data.entries.slice(), row = { ...entries[index] };
-    if (field === "decision") row.decision = Number(value);
+    if (field === "decision") { row.decision = Number(value); row.quantity = ""; }
+    else if (field === "quantity" && row.remaining && row.decision === 1) row.quantity = value;
     else if (field === "file") row.files = row.files.map((item, i) => i === Number(file) ? { ...item, selection: Number(value) } : item);
     else if (field === "day" || field === "clock" || field === "seconds" || field === "description" || field === "inspectionId" || field === "inspectionRevision") row[field] = value;
     entries[index] = row; this.setData({ entries });
@@ -237,7 +241,8 @@ Page({
       if (action === "review" && this.data.canReview && this.basis) {
         input = reviewInput(this.basis, this.data.entries, reason);
         content = [this.basis.work.workNo, ...input.results.map(item => this.basis!.projects.find(row => row.item.cycleId === item.cycleId)!.item.project.name
-          + " · " + decisions[item.decision]), "仅合格项目推进基线。独立限制及管控另行核对。"].join("\n");
+          + " · " + decisions[item.decision] + (item.quantity ? " " + item.quantity + " " + this.basis!.view.lotProgress!.unit : "")),
+          "仅合格项目推进基线。独立限制及管控另行核对。"].join("\n");
       } else if (this.view?.active && this.view.preview && !this.query.revision) {
         const { active, latest } = this.view;
         const shared = { reason, confirmed: true as const, operationId: newKey("maintenance") };
@@ -252,10 +257,14 @@ Page({
           const project = version.plan.projects.find(item => item.id === row.projectId);
           if (!project || version.planId !== active.planId || version.revision !== row.pendingRevision || version.action !== "activate"
             || version.plan.locationId !== this.locationId) throw new Error("请重新核对原待办版本");
-          input = { ...shared, action: "arrange", assetId: row.target.id, assigneeId: version.plan.assigneeId, control: null,
-            cycles: [{ cycleId: row.cycleId, expectedRevision: row.executionRevision, planId: active.planId, planRevision: version.revision }] };
+          const target = preventiveArrangementTarget(row, version.plan);
+          if (!target) throw new Error("待办与原计划不符，请重新核对");
+          const cycle = { cycleId: row.cycleId, expectedRevision: row.executionRevision, planId: active.planId, planRevision: version.revision };
+          const arrange = { ...shared, action: "arrange" as const, assigneeId: version.plan.assigneeId, control: null, cycles: [cycle] };
+          input = target.kind === "lot" ? { ...arrange, lot: target } : { ...arrange, assetId: target.assetId };
           content = [row.target.label + " · " + row.target.id, version.plan.name + " · 修订 " + version.revision, project.name,
-            "负责人 " + (version.plan.assigneeId ?? "未指派"), "立即安排本件工单。需要指定阻租管控时请在管理端安排。"].join("\n");
+            "负责人 " + (version.plan.assigneeId ?? "未指派"), ...(row.lotProgress ? [progressText(row.lotProgress), row.workStatus === "cancelled"
+              ? "沿用原周期未验收的隔离余量。" : "仅隔离本期到期数量。"] : ["立即安排本件工单。需要指定阻租管控时请在管理端安排。"])].join("\n");
         } else return;
       } else return;
       if (!canReadMaintenance(input.action) || !await confirmDialog({ title: actionNames[input.action], content, confirmText: "确认办理" }) || !this.current(generation)) return;
@@ -278,7 +287,10 @@ Page({
       this.recoverable(); this.setData({ error: result.message, receipt: "原操作已明确拒绝 · " + result.operationId }); return;
     }
     const text = [actionNames[result.action as keyof typeof actionNames], result.operationId,
-      "opened" in result ? "生效版 " + result.revision + " · 新增待办 " + result.opened : "原工单 " + result.workOrderId].join("\n");
+      "opened" in result ? "生效版 " + result.revision + " · 新增待办 " + result.opened : "原工单 " + result.workOrderId,
+      ...("lotProgress" in result && result.lotProgress ? [
+        ...(result.acceptedNow !== undefined ? ["本次通过 " + result.acceptedNow + " " + result.lotProgress.unit] : []),
+        progressText(result.lotProgress)] : [])].join("\n");
     const origin = "recover" in request ? {} : { locationId: this.locationId, ...(this.query.assetId && { assetId: this.query.assetId }) };
     this.query = "planId" in result ? { ...origin, planId: result.planId } : { ...origin, workId: result.workOrderId };
     await this.load(text);

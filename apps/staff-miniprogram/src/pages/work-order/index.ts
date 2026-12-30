@@ -112,8 +112,9 @@ Page({
         canClaim: workOrder.status === "pending" && !workOrder.assigneeId && can("rental-core:maintenance:manage"),
         canStart: workOrder.status === "pending" && mine && can("rental-core:maintenance:manage"),
         canSubmit: workOrder.status === "in_progress" && mine && can("rental-core:maintenance:manage"),
-        canReview: workOrder.status === "pending_review" && can("rental-core:maintenance:review"),
-        canPreventive: !!workOrder.assetId && !workOrder.dispositionId && !workOrder.orderId && canReadMaintenance(),
+        canReview: workOrder.status === "pending_review" && !workOrder.preventiveReview && can("rental-core:maintenance:review"),
+        canPreventive: (workOrder.preventiveReview ?? !!workOrder.assetId) && !workOrder.dispositionId && !workOrder.orderId
+          && (!!workOrder.assetId || can("rental-core:asset:batch:view", "rental-core:asset:batch:manage")) && canReadMaintenance(),
         history: history.map(row => ({ id: row.id, action: row.action, detail: row.detail, createdAt: formatBusinessDateTime(row.createdAt, timeZone) })) });
       const cover = itemGroupCover(group);
       if (cover) void resolveImage(cover).then(path => { if (path && this.current(generation)) this.setData({ imagePath: path }); }).catch(() => undefined);

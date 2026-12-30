@@ -14,8 +14,9 @@ const number = { type: "number", minimum: 0 }, nullable = (schema: SchemaObject)
 const bounded = (maxLength: number) => ({ ...text, minLength: 1, maxLength, pattern: "\\S" });
 const values = (...items: string[]) => ({ ...text, enum: items });
 const list = (item: SchemaObject, maxItems: number, minItems = 0) => ({ ...arrayOf(item), minItems, maxItems });
+const lot = obj({ kind: values("lot"), lotId: uuid, revision: positive, quantity: positive, unit: bounded(191) });
 const target = { oneOf: [obj({ kind: values("category"), categoryCode: id }), obj({ kind: values("model"), itemGroupId: id }),
-  obj({ kind: values("asset"), assetId: id }), obj({ kind: values("lot"), lotId: uuid, revision: positive, quantity: positive, unit: bounded(191) })] };
+  obj({ kind: values("asset"), assetId: id }), lot] };
 const meter = { precision: { ...count, maximum: 6 }, maxAgeDays: { ...count, maximum: 36500 } };
 const condition = { oneOf: [
   obj({ kind: values("days"), every: { ...positive, maximum: 36500 }, advance: { ...count, maximum: 36500 } }),
@@ -47,7 +48,9 @@ const subject = obj({ kind: values("asset", "lot"), id, itemGroupId: id, locatio
 const dueFields = { target: subject, projectId: id, cycleId: token, phase, gaps: arrayOf(gap), baseline,
   triggers: arrayOf(trigger), pendingRevision: nullable(positive), generation: positive, executionRevision: count,
   workOrderId: nullable(id), controlId: nullable(id), workStatus: nullable(text) };
-const due = obj({ ...dueFields, automaticOperationId: operationId }, Object.keys(dueFields));
+const lotProgress = obj({ lotId: uuid, unit: bounded(191), quantity: positive, acceptedQuantity: count, remainingQuantity: count });
+const due = obj({ ...dueFields, automaticOperationId: operationId, lotProgress,
+  portions: arrayOf(obj({ quantity: positive, baseline, phase, gaps: arrayOf(gap), triggers: arrayOf(trigger) })) }, Object.keys(dueFields));
 const heading = { planId: uuid, revision: positive, recordedAt: time, action: values("draft", "activate", "disable") };
 const version = obj({ ...heading, operationId, recordedBy: id, reason: bounded(500), plan: ref("PreventivePlan"), basis });
 const preview = obj({ planId: uuid, revision: count, observedAt: time, previewHash: token, basis, targetCount: count,
@@ -56,9 +59,11 @@ const command = { planId: uuid, expectedRevision: positive, operationId, reason:
 const receipt = { planId: uuid, operationId, action: values("draft", "activate", "disable", "scan") };
 const execution = { operationId, reason: bounded(500), confirmed: command.confirmed };
 const cycle = { cycleId: token, expectedRevision: count };
-const result = obj({ ...cycle, decision: values("passed", "failed", "not_performed"), occurredAt: time,
+const pending = obj({ ...cycle, planId: uuid, planRevision: positive });
+const resultFields = { ...cycle, decision: values("passed", "failed", "not_performed"), occurredAt: time,
   description: bounded(1000), inspection: nullable(obj({ id, revision: positive })),
-  evidence: list(obj({ requirement: bounded(120), attachment: id }), 32) });
+  evidence: list(obj({ requirement: bounded(120), attachment: id }), 32) };
+const result = obj({ ...resultFields, quantity: { ...positive, description: "批次通过时填写本次实际验收数量" } }, Object.keys(resultFields));
 const executionRef = { operationId, action: values("arrange", "review") };
 const template = obj({ id, code: text, name: text, version: text,
   fields: arrayOf(obj({ code: id, label: text, unit: text, type: text, usageMetric: bool }, ["code", "label", "type"])) });
@@ -82,16 +87,19 @@ export const PREVENTIVE_SCHEMAS: Record<string, SchemaObject> = {
     [...Object.keys(command), "action", "previewHash"]),
   PreventiveDisable: obj({ ...command, action: values("disable") }),
   PreventiveScan: obj({ ...command, action: values("scan") }),
-  PreventiveArrange: obj({ ...execution, action: values("arrange"), assetId: id, assigneeId: nullable(id),
-    cycles: list(obj({ ...cycle, planId: uuid, planRevision: positive }), 32, 1),
+  PreventiveArrange: { oneOf: [obj({ ...execution, action: values("arrange"), assetId: id, assigneeId: nullable(id),
+    cycles: list(pending, 32, 1),
     control: nullable(obj({ typeCode: id, revision: count, startAt: nullable(time), plannedEndAt: nullable(time), emergency: bool })) }),
+    obj({ ...execution, action: values("arrange"), lot, assigneeId: nullable(id), cycles: list(pending, 1, 1),
+      control: { type: "object", nullable: true, enum: [null] } })] },
   PreventiveReview: obj({ ...execution, action: values("review"), workOrderId: id, submissionHash: token, results: list(result, 32, 1) }),
-  PreventiveWork: obj({ workOrderId: id, status: text, controlId: nullable(id), submissionHash: nullable(token),
+  PreventiveWork: obj({ workOrderId: id, status: text, controlId: nullable(id), submissionHash: nullable(token), lotProgress,
     projects: list(obj({ planId: uuid, planRevision: positive, cycleId: token, project, revision: positive, result: nullable(result),
-      recordedAt: time, recordedBy: id }), 32, 1) }),
+      recordedAt: time, recordedBy: id }), 32, 1) }, ["workOrderId", "status", "controlId", "submissionHash", "projects"]),
   PreventiveExecutionReceipt: { oneOf: [obj({ status: values("unknown") }),
-    obj({ ...executionRef, status: values("committed"), workOrderId: id, controlId: nullable(id),
-      cycles: list(obj({ cycleId: token, revision: positive }), 32, 1) }),
+    obj({ ...executionRef, status: values("committed"), workOrderId: id, controlId: nullable(id), lotProgress, acceptedNow: positive,
+      cycles: list(obj({ cycleId: token, revision: positive }), 32, 1) },
+      [...Object.keys(executionRef), "status", "workOrderId", "controlId", "cycles"]),
     obj({ ...executionRef, status: values("rejected"), message: text })] },
   PreventiveReceipt: { oneOf: [obj({ status: values("unknown") }), obj({ ...receipt, status: values("committed"), revision: positive, opened: count }),
     obj({ ...receipt, status: values("rejected"), expectedRevision: count, message: text })] }

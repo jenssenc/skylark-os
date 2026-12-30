@@ -5883,6 +5883,8 @@ export interface RentalWorkOrder {
   assigneeName?: string;
   /** 仅投影本工单的原管控来源；工单完成不代表这条管控已解除。 */
   assetControl?: { id: string; status: "active" | "cancelled" | "released"; startAt: string; releaseRequiresAcceptance: boolean };
+  /** 列表按原安排标明是否必须逐项验收。读取计划、批次及办理仍须另行核权。 */
+  preventiveReview?: boolean;
   /** 只针对支持分批的数量清洁工单。已启用分批后，旧整批按钮须停用。 */
   cleaning?: RentalCleaningProgress;
   reason: string;

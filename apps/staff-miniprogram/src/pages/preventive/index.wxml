@@ -55,7 +55,7 @@
           <button wx:if="{{item.automatic}}" data-id="{{item.id}}" class="btn" bindtap="onAutomatic" disabled="{{busy}}">核对自动建单</button>
           <text wx:if="{{item.automaticText}}" selectable="true">{{item.automaticText}}</text>
           <button wx:if="{{item.automaticWorkId && item.automaticWorkId !== item.workId}}" data-id="{{item.automaticWorkId}}" class="btn" bindtap="onWork" disabled="{{busy}}">查看自动创建的原工单</button>
-          <button wx:if="{{item.arrange && !pending && !blocked}}" data-id="{{item.id}}" data-action="arrange" class="btn btn--primary" bindtap="onPerform" disabled="{{busy}}">安排本件工单</button>
+          <button wx:if="{{item.arrange && !pending && !blocked}}" data-id="{{item.id}}" data-action="arrange" class="btn btn--primary" bindtap="onPerform" disabled="{{busy}}">安排养护工单</button>
         </view>
         <view class="actions" wx:if="{{pages > 1}}">
           <button class="btn" disabled="{{page <= 1 || busy}}" data-delta="-1" bindtap="onPage">上一页</button>
@@ -76,6 +76,11 @@
           <picker range="{{decisionChoices}}" value="{{item.decision}}" data-id="{{item.id}}" data-field="decision" bindchange="onField" disabled="{{busy}}">
             <view class="choice">{{decisionChoices[item.decision]}} ›</view>
           </picker>
+          <block wx:if="{{item.remaining && item.decision === 1}}">
+            <view>本次通过数量（最多 {{item.remaining}} {{item.unit}}）</view>
+            <input class="choice" type="number" maxlength="10" placeholder="填写本次实际通过数量" data-id="{{item.id}}" data-field="quantity" value="{{item.quantity}}" bindinput="onField" disabled="{{busy}}" />
+            <view>余量继续隔离并留在原工单。</view>
+          </block>
           <view class="note">项目实际时点 · {{item.zone}}</view>
           <picker mode="date" value="{{item.day}}" data-id="{{item.id}}" data-field="day" bindchange="onField" disabled="{{busy}}"><view class="choice">{{item.day || '选择日期'}} ›</view></picker>
           <view class="actions">

@@ -13,6 +13,7 @@ import { bufferedRentalPeriod, reservedRentalPeriod } from "./occupancy";
 import { postgresUtc } from "./postgres-utc";
 import { cleaningNamespace } from "./work-order-cleaning";
 import { listCleaningProgress } from "./postgres-work-order-cleaning";
+import { preventivePoolHolds } from "./postgres-preventive-lot";
 import type { readAssetControlReservations } from "./postgres-asset-control-read";
 import type { WaitlistEquipmentReview } from "./waitlist-matching-compatibility";
 
@@ -129,7 +130,7 @@ export async function readWaitlistBalances(tx: RentalCoreFactTransaction,
   tenantId: string, workspaceId: string, locationId: string, ids: string[], at: Date) {
   if (!ids.length) return [];
   type Balance = WaitlistHold & { tenantId: string; workspaceId: string; itemGroupId: string;
-    onHandQuantity: number; maintenanceQuantity: number; verified: boolean; cleaningIds: string[]; traced: boolean };
+    onHandQuantity: number; maintenanceQuantity: number; verified: boolean; cleaningIds: string[]; traced: boolean; returnHeld: bigint };
   const rows = await tx.$queryRaw<Balance[]>(sql`
     WITH pools AS (
       SELECT ${tenantId}::text AS "tenantId",${workspaceId}::text AS "workspaceId",${locationId}::text AS "locationId",
@@ -163,6 +164,7 @@ export async function readWaitlistBalances(tx: RentalCoreFactTransaction,
         SELECT l."sourceDispositionId" FROM rental_stock_ledger_entries l
         WHERE l."tenantId"=b."tenantId" AND l."workspaceId"=b."workspaceId" AND l."locationId"=b."locationId"
           AND l."itemGroupId"=b."itemGroupId" AND l."operationType"='maintenance_release'
+          AND NOT starts_with(l."idempotencyKey",'preventive:')
           AND l."idempotencyKey" IS DISTINCT FROM ('disposition:' || l."sourceDispositionId" || ':maintenance-release')
         ORDER BY l."createdAt" DESC FETCH FIRST 1 ROW WITH TIES
       ) last_release
@@ -207,7 +209,7 @@ export async function readWaitlistBalances(tx: RentalCoreFactTransaction,
       SELECT "itemGroupId",bool_and(valid IS TRUE) AS traced,array_agg(id) FILTER (WHERE NOT whole) AS ids
       FROM reconciled GROUP BY "itemGroupId"
     )
-    SELECT q.*,b."onHandQuantity",b."maintenanceQuantity",
+    SELECT q.*,b."onHandQuantity",b."maintenanceQuantity",coalesce(h.remaining,0)::bigint AS "returnHeld",
       coalesce(h.turnaround,false) AS turnaround,coalesce(h."partialCleaning",false) AS "partialCleaning",
       (b."itemGroupId" IS NOT NULL AND b."maintenanceQuantity" BETWEEN 0 AND b."onHandQuantity"
         AND (h."itemGroupId" IS NULL OR h.valid AND h.remaining<=b."maintenanceQuantity")) AS verified,
@@ -219,8 +221,17 @@ export async function readWaitlistBalances(tx: RentalCoreFactTransaction,
     WHERE b.id IS NOT NULL OR h."itemGroupId" IS NOT NULL OR p."itemGroupId" IS NOT NULL`);
   if (rows.some(row => !row.verified)) throw new ServiceUnavailableException("隔离库存与未恢复的归还处置不一致");
   if (rows.some(row => !row.traced)) throw new WaitlistCleaningUnverified();
+  const preventive = await preventivePoolHolds(tx, { tenantId, workspaceId }, locationId, ids, true);
+  if (preventive.size) {
+    const pools = new Map(rows.map(row => [row.itemGroupId, row]));
+    for (const [id, quantity] of preventive) {
+      const pool = pools.get(id);
+      if (!pool || quantity + Number(pool.returnHeld) > pool.maintenanceQuantity)
+        throw new ServiceUnavailableException("养护与归还的原隔离份额无法核对");
+    }
+  }
   await verifyCleaningReleases(tx, tenantId, workspaceId, locationId, rows);
-  return rows.map(({ cleaningIds, traced, ...balance }) => balance);
+  return rows.map(({ cleaningIds, traced, returnHeld, ...balance }) => balance);
 }
 
 /** 原限制随实物，跨店历史仍须排除。只有同店同型号的实际归还处置才能说明本池正在周转。 */

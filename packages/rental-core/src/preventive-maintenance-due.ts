@@ -76,6 +76,32 @@ function phase(remaining: number, advance: number): PreventivePhase {
   return remaining <= advance ? "upcoming" : "normal";
 }
 
+/** 验收也须从本周期起点核对整条读数链。初次登记没有读数时只核时序，不能把首个读数补成登记基线。 */
+export function checkPreventiveReadings(condition: Extract<PreventiveCondition, { kind: "meter" }>,
+  history: PreventiveHistory, baseline: PreventiveBaseline, at: string) {
+  const start = Date.parse(baseline.at);
+  const issue = history.readingGaps?.get(condition.fieldCode);
+  const gap = history.readingGap ?? (issue && issue.at >= start ? issue.reason : undefined);
+  if (gap) return { gap };
+  let latest = baseline.readings.find(row => row.fieldCode === condition.fieldCode);
+  let current = latest && scaled(latest.value, condition.precision);
+  if (latest && (current === undefined || latest.unit !== condition.unit)) return { gap: "unit_mismatch" as const };
+  const end = Date.parse(at);
+  for (const row of history.readings.get(condition.fieldCode) ?? []) {
+    const instant = Date.parse(row.collectedAt);
+    if (instant < start) continue;
+    if (instant > end || Date.parse(row.receivedAt) > end) return { gap: "history_missing" as const };
+    const value = scaled(row.value, condition.precision);
+    if (value === undefined || row.unit !== condition.unit) return { gap: "unit_mismatch" as const };
+    if (latest && instant === Date.parse(latest.collectedAt) && value !== current) return { gap: "reading_ambiguous" as const };
+    if (current !== undefined && value < current) return { gap: "reading_backwards" as const };
+    latest = row;
+    current = value;
+  }
+  if (!latest || current === undefined) return { gap: "reading_missing" as const };
+  return { latest, current };
+}
+
 function trigger(condition: PreventiveCondition, history: PreventiveHistory, baseline: PreventiveBaseline | null,
   problem: PreventiveGap | undefined, at: string, zone: string): PreventiveTrigger {
   const result: PreventiveTrigger = { condition, phase: "insufficient", gap: null, dueDate: null, threshold: null,
@@ -95,29 +121,17 @@ function trigger(condition: PreventiveCondition, history: PreventiveHistory, bas
     for (const ended of history.completed.values()) if (ended > start && ended <= Date.parse(at)) count++;
     return { ...result, threshold: condition.every, current: count, phase: phase(condition.every - count, condition.advance) };
   }
-  const issue = history.readingGaps?.get(condition.fieldCode);
-  const readingGap = history.readingGap ?? (issue && issue.at >= start ? issue.reason : undefined);
+  const chain = checkPreventiveReadings(condition, history, baseline, at);
   const initial = baseline.readings.find(row => row.fieldCode === condition.fieldCode);
-  if (!initial) return missing(readingGap ?? "reading_missing");
+  if (!initial) return missing(chain.gap ?? "reading_missing");
   const base = scaled(initial.value, condition.precision);
   const every = scaled(condition.every, condition.precision), lead = scaled(condition.advance, condition.precision);
   if (base === undefined || every === undefined || lead === undefined || !Number.isSafeInteger(base + every)
     || initial.unit !== condition.unit) return missing("unit_mismatch");
   result.baselineReading = initial;
   result.threshold = (base + every) / (10 ** condition.precision);
-  if (readingGap) return missing(readingGap);
-  let current = base, latest = initial;
-  for (const row of history.readings.get(condition.fieldCode) ?? []) {
-    const instant = Date.parse(row.collectedAt);
-    if (instant < start) continue;
-    if (instant > Date.parse(at) || Date.parse(row.receivedAt) > Date.parse(at)) return missing("history_missing");
-    const value = scaled(row.value, condition.precision);
-    if (value === undefined || row.unit !== condition.unit) return missing("unit_mismatch");
-    if (instant === Date.parse(latest.collectedAt) && value !== current) return missing("reading_ambiguous");
-    if (value < current) return missing("reading_backwards");
-    latest = row;
-    current = value;
-  }
+  if (chain.gap) return missing(chain.gap);
+  const { current, latest } = chain;
   result.reading = latest;
   if (businessDayIndex(at, zone) - businessDayIndex(latest.collectedAt, zone) > condition.maxAgeDays) return missing("reading_stale");
   return { ...result, current: latest.value, phase: phase(base + every - current, lead) };
