@@ -59,6 +59,25 @@ function takeRun(db: Pick<Prisma.TransactionClient, 'aiRun'>, where: Prisma.AiRu
   } });
 }
 
+/** A C05 decision advances an idle automation Task under the original lock.
+ * Never hand this control lease to the Runner. It must be released on the
+ * same transaction; a later execution competes for its own generation. */
+export async function holdDelegatedDecisionOn(tx: Prisma.TransactionClient, access: ReturnType<typeof aiTaskAccessFromContext>,
+  run: Pick<Prisma.AiRunGetPayload<{}>, 'id' | 'taskId' | 'scopeId' | 'revision' | 'fencingToken'>, until: Date) {
+  if ('$transaction' in tx || access.actorKind !== 'AUTOMATION' || access.where.id !== run.taskId || !(until > access.now)
+    || !revision.safeParse(run.revision).success || run.fencingToken.isZero()
+    || BigInt(run.fencingToken.toFixed(0)) >= maxFence) throw new AiTaskRepositoryError('AI_ACCESS_DENIED');
+  const holderId = randomUUID();
+  const held = await takeRun(tx, { scopeId: run.scopeId, taskId: run.taskId, id: run.id, sequence: 1, status: 'RUNNING',
+    actorKind: 'AUTOMATION', actorId: access.actorId, leaseOwnerId: null, leaseExpiresAt: null,
+    startedAt: { not: null }, endedAt: null, revision: run.revision, fencingToken: run.fencingToken,
+    task: { is: { ...access.where, scopeId: run.scopeId, status: 'WAITING_CONFIRMATION', cancelRequestedAt: null } } },
+  holderId, until);
+  if (held.count !== 1) throw new AiTaskRepositoryError('AI_REVISION_CONFLICT');
+  return { taskId: run.taskId, runId: run.id, holderId, revision: run.revision + 1,
+    fencingToken: run.fencingToken.plus(1).toFixed(0), expiresAt: until.toISOString() };
+}
+
 /** Only after the original collaboration and published lineage were verified.
  * Close this specific, released successor inside the stop transaction. An open
  * ancestor or another successor must be reconciled separately, never retired here. */

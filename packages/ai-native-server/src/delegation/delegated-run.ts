@@ -6,17 +6,24 @@ import { randomUUID } from 'node:crypto';
 import type { Prisma, PrismaClient } from '@prisma/client';
 import { AI_CONTRACT_DRAFT_VERSION, type AiExecutionContext, type AiOperatorAccess } from '@rental-os/platform-contracts/ai-gateway';
 import { AI_TASK_DRAFT_VERSION } from '@rental-os/platform-contracts/ai-task';
+import { AI_PROPOSAL_DRAFT_VERSION } from '@rental-os/platform-contracts';
 import { isValidQuotaSliceDraft, validateAiWakeupTriggerEnvelopeDraft, type AiDelegationMandateDraft as Mandate,
   type AiDelegationQuotaSliceDraft as Quota, type AiWakeupTriggerEnvelopeDraft as Envelope } from '@rental-os/platform-contracts/ai-delegation-mandate';
 import type { AiGoalDelegationDraft } from '@rental-os/platform-contracts/ai-goal-plan';
 import { requestFingerprint as hash } from '@rental-os/platform-contracts/request-fingerprint';
 import { AiTaskRunnerError, createPersistentAiTaskRunner, withAiTaskHeldPreparationDefinition, type AiTaskRunnerPlan, type AiTaskRunnerLease,
-  type AiTaskPreparationDefinition, type AiTaskRunnerOutcome } from '@rental-os/platform-server/ai-runtime';
+  type AiTaskPreparationDefinition, type AiTaskRunnerOutcome, type AiTaskRunnerStepPort } from '@rental-os/platform-server/ai-runtime';
 import { aiTaskRunPlanSchema, type TaskRunPlanAuthority } from '../task-runner-resources';
 import { createPublicAiTaskMeasuredRunnerPorts } from '../task-measured-effects';
-import { createPublicAiTaskSteps, createPublicAiTaskRunnerStepPorts, type AiTaskRunnerRepositoryCommandFactory } from '../task-steps';
+import { aiStepActionId, createPublicAiTaskSteps, createPublicAiTaskRunnerStepPorts, type AiTaskRunnerRepositoryCommandFactory } from '../task-steps';
 import { createPublicAiTaskTransitions, createPublicAiTaskRunnerOutcomePort } from '../task-transitions';
-import { aiTaskAccessFromContext, type AiTaskRepositoryAuthority, type AiTaskRepositoryOperation } from '../runtime/task-persistence.repository';
+import { aiTaskAccessFromContext, holdDelegatedDecisionOn, type AiTaskRepositoryAuthority,
+  type AiTaskRepositoryOperation } from '../runtime/task-persistence.repository';
+import { createAiProposalBinding, ProposalPersistenceRepository, type ProposalCatalogue,
+  type AiProposalCreateInput } from '../approval-persistence';
+import { lockTaskTransition, recordTaskTransition, releaseIdleTaskRun, taskTransitionSelect,
+  type TaskTransitionCommand } from '../runtime/task-transition-commit';
+import { aiTaskHasUnsettledExecution } from '../runtime/task-unresolved-effects';
 import { createPrismaGuiFenceStore } from '../runtime/gui-takeover-fence';
 import { isAiStepExecutionContext } from '../execution-context-validation';
 import { AiTaskRepositoryError } from '../task-errors';
@@ -195,6 +202,16 @@ export type DelegatedRunSource = Readonly<Bound['source'] & {
 type Evidence = NonNullable<Awaited<ReturnType<NonNullable<TaskRunPlanAuthority['authorizeGoalPlan']>>>>;
 export interface DelegatedWorkerPorts {
   leaseMs: number;
+  /** The installed Core supplies immutable review snapshots, never a decision.
+   * Use the registered Step ID for proposalId. Reopen the same review on resume. */
+  approvals?: {
+    catalogue: ProposalCatalogue;
+    reviewIn(tx: Tx, source: DelegatedRunSource, step: Readonly<{ stepId: string; actionId: string; inputRef: string;
+      registrationRef: string; requestFingerprint: string; toolCode: string; toolVersion: string }>): Promise<AiProposalCreateInput['payload']>;
+    /** Current, independent member relationship and right to approve this action. */
+    approverIn(tx: Tx, source: DelegatedRunSource, original: Readonly<{ approvalId: string; proposalId: string;
+      actionId: string; actorId: string; payloadHash: string }>): Promise<AiExecutionContext | null>;
+  };
   /** Select the registered, bounded template. No model or tool execution. */
   defineIn(tx: Tx, source: DelegatedRunSource): Promise<Omit<AiTaskRunnerPlan, 'taskRevision'>>;
   /** Reopen the installed catalogue and check the original checkpoints. */
@@ -211,7 +228,7 @@ export interface DelegatedWorkerPorts {
     };
 }
 
-async function observeOn(ports: DelegatedRunPorts, tx: Tx, key: Key, expected?: Mandate) {
+async function observeOn(ports: DelegatedRunPorts, tx: Tx, key: Key, expected?: Mandate, settlingRejection = false) {
   if (!tx || '$transaction' in tx) throw denied();
   const { tenantId, mandateId, eventKey } = key;
   const record = await ports.store.findWakeupByEventKeyIn(tx, tenantId, mandateId, eventKey);
@@ -232,7 +249,7 @@ async function observeOn(ports: DelegatedRunPorts, tx: Tx, key: Key, expected?: 
   const access = aiTaskAccessFromContext(live.context, task.id, now);
   const until = Math.min(Date.parse(live.expiresAt), Date.parse(expected.expiresAt), Date.parse(bound.source.period.end));
   if (control && (control.controlState !== 'active' || control.inFlightUnknownKeys.length > 0)
-    || !task.inputHash || task.cancelRequestedAt || !inside(now.getTime(), bound.source.period) || !(until > now.getTime())
+    || !task.inputHash || task.cancelRequestedAt && !settlingRejection || !inside(now.getTime(), bound.source.period) || !(until > now.getTime())
     || !same({ ...access.scope, id: task.scopeId }, task.scope)) throw denied();
   const source: DelegatedRunSource = { ...bound.source, taskId: task.id, runId: run.id, scopeId: task.scopeId,
     tenantId, inputHash: task.inputHash, workspaceId: task.scope.workspaceId, mandate: expected };
@@ -265,7 +282,7 @@ function validateTemplate(plan: Template, source: DelegatedRunSource) {
 
 async function selectOn(tx: Tx, worker: DelegatedWorkerPorts, start: Observation) {
   const { task, run, source } = start, { scopeId, taskId, runId } = source;
-  if (!['QUEUED', 'RUNNING', 'WAITING_EXTERNAL'].includes(task.status) || !['QUEUED', 'RUNNING'].includes(run.status)
+  if (!['QUEUED', 'RUNNING', 'WAITING_EXTERNAL', 'WAITING_CONFIRMATION'].includes(task.status) || !['QUEUED', 'RUNNING'].includes(run.status)
     || await tx.aiRun.findFirst({ where: { scopeId, taskId, sequence: { gt: 1 } }, select: { id: true } })) throw denied();
   const where = { scopeId, taskId, runId };
   const saved = await tx.aiTaskRunPlan.findUnique({ where: { scopeId_taskId_runId: where } });
@@ -287,6 +304,8 @@ async function selectOn(tx: Tx, worker: DelegatedWorkerPorts, start: Observation
   validateTemplate(template, source);
   const definition: AiTaskPreparationDefinition = { taskId, runId, steps: template.steps, limits: template.limits,
     bindingHash: hash({ inputHash: source.inputHash, template }) };
+  if (saved && !recovery && (saved.policyVersion !== 'delegated-run-1'
+    || saved.authorityHash !== hash({ binding: start.binding, definition }))) throw denied();
   if (restart && !saved) {
     const prior = await tx.aiTaskRunPreparation.findFirst({ where, orderBy: { fencingToken: 'desc' } });
     if (prior && (prior.definitionHash !== hash(definition) || !same(prior.definition, definition)
@@ -410,6 +429,155 @@ function jobAuthority(ports: DelegatedRunPorts, worker: DelegatedWorkerPorts, st
   return { transaction, actions, actionOn, execution, scopes, planAuthority, close() { closed = true; } };
 }
 
+type ApprovalPorts = NonNullable<DelegatedWorkerPorts['approvals']>;
+
+/** Bind a single current C05 review to its original unstarted Step. A wait
+ * records no consumption. Only the original commit channel consumes approval. */
+async function reviewOn(tx: Tx, ports: DelegatedRunPorts, approvals: ApprovalPorts, state: Observation, selected: Selection,
+  stepId: string, publish: boolean) {
+  const { scopeId, taskId, runId, mandate } = state.source;
+  const key = { scopeId, taskId, runId }, target = mandate.target!;
+  const { goal, graph } = selected.template.goalPlan!;
+  const step = await tx.aiStep.findFirst({ where: { ...key, id: stepId } });
+  const index = (step?.sequence ?? 0) - 1;
+  const node = graph.nodes.find(n => n.id === graph.executionNodeIds[index]);
+  if (!step?.inputRef || step.revision !== 1 || step.status !== 'PENDING' || step.effect !== 'NONE'
+    || step.resultRef !== null || step.errorCode !== null || !node || node.kind !== 'core_commit'
+    || node.approval !== 'original_proposal_required' || node.tool.code !== step.toolCode || node.tool.version !== step.toolVersion
+    || step.actionId !== aiStepActionId(state.access.scope, taskId, node.binding.registrationRef)
+    || await tx.aiTaskExecutionCharge.findFirst({ where: { ...key, stepId } })
+    || await tx.aiTaskExecutionPhaseStart.findFirst({ where: { ...key, stepId } })
+    || await tx.aiGatewayInvocation.findFirst({ where: { ...key, stepId } })
+    || await tx.aiTaskResultArtifact.findFirst({ where: { ...key, stepId } })
+    || await tx.aiApprovalConsumption.findFirst({ where: { scopeId, taskId, actionId: step.actionId } })) throw denied();
+  const { actionId, requestFingerprint, inputRef, toolCode, toolVersion } = step;
+  const binding = createAiProposalBinding(approvals.catalogue);
+  const payload = structuredClone(await approvals.reviewIn(tx, structuredClone(state.source), { stepId, actionId,
+    registrationRef: node.binding.registrationRef, inputRef, requestFingerprint, toolCode, toolVersion }));
+  const payloadHash = binding.fingerprintAiProposalDraft(payload), [action] = payload.actions;
+  const expires = Date.parse(payload.expiresAt);
+  if (payload.proposalId !== stepId || payload.taskId !== taskId || !same(payload.scope, state.context.scope)
+    || !['operator', 'staff'].includes(payload.audience) || payload.atomicity !== 'single_action'
+    || action.actionId !== actionId || action.toolCode !== toolCode || action.toolVersion !== toolVersion
+    || action.target.resourceType !== target.objectType || action.target.resourceId !== target.objectId
+    || action.target.version !== target.revision || !(expires <= Date.parse(goal.deadline!))) throw denied();
+  const proposal = { scopeId, taskId, proposalId: stepId };
+  const original = await tx.aiProposal.findFirst({ where: { scopeId, taskId, id: stepId } });
+  if (!original) {
+    if (!publish || !(ports.clock().getTime() < expires)) throw denied();
+    await new ProposalPersistenceRepository(ports.db, binding, ports.transactions).createPending({ scopeId, taskId,
+      payload, actions: [{ actionId, requestFingerprint }] }, tx);
+    return { status: 'waiting', expires } as const;
+  }
+  const version = await tx.aiProposalVersion.findFirst({ where: { ...proposal, revision: payload.revision } });
+  const [link, extra] = await tx.aiProposalAction.findMany({ where: { scopeId, taskId, actionId }, take: 2 });
+  const [decision, other] = await tx.aiApproval.findMany({ where: proposal, take: 2 });
+  if (!version || version.payloadHash !== payloadHash || version.expiresAt.getTime() !== expires || !same(version.payload, payload)
+    || !link || extra || link.proposalId !== stepId || link.proposalRevision !== payload.revision || link.sequence !== 1
+    || link.requestFingerprint !== requestFingerprint || other) throw denied();
+  if (!decision) {
+    if (publish || original.status !== 'PENDING_CONFIRMATION' || original.currentRevision !== null
+      || !(ports.clock().getTime() < expires)) throw denied();
+    return { status: 'waiting', expires } as const;
+  }
+  const { actorId, issuedAt } = decision;
+  if (original.currentRevision !== payload.revision || decision.proposalRevision !== payload.revision
+    || decision.actorKind !== 'USER' || decision.audience !== payload.audience.toUpperCase() || decision.payloadHash !== payloadHash
+    || decision.expiresAt.getTime() !== expires || !(issuedAt <= ports.clock() && issuedAt.getTime() < expires)) throw denied();
+  if (original.status === 'CANCELLED' && decision.decision === 'REJECTED' && !publish)
+    return { status: 'rejected', expires } as const;
+  const member = await approvals.approverIn(tx, structuredClone(state.source), { approvalId: decision.id,
+    proposalId: stepId, actionId, actorId, payloadHash });
+  if (original.status !== 'CONFIRMED' || decision.decision !== 'APPROVED' || !member || !isAiStepExecutionContext(member)
+    || !binding.checkAiApprovalBindingDraft({ payload, payloadHash, status: 'confirmed' }, {
+      contractVersion: AI_PROPOSAL_DRAFT_VERSION, approvalId: decision.id, proposalId: stepId, proposalRevision: payload.revision,
+      payloadHash, audience: payload.audience, scope: payload.scope, actor: { kind: 'user', userId: actorId }, decision: 'approved',
+      issuedAt: issuedAt.toISOString(), expiresAt: decision.expiresAt.toISOString()
+    }, member, actionId, ports.clock().toISOString()).valid) throw denied();
+  return { status: 'approved', expires } as const;
+}
+
+async function transitionReviewOn(tx: Tx, state: Observation, stepId: string, command: TaskTransitionCommand,
+  recheck: () => Promise<Observation['access']>) {
+  const { scopeId, runId } = state.source;
+  const task = await tx.aiTask.findFirst({ where: { ...state.access.where, scopeId }, select: taskTransitionSelect });
+  const from = command.to === 'waiting_confirmation' ? 'RUNNING' : command.to === 'cancelled' ? 'CANCEL_REQUESTED' : 'WAITING_CONFIRMATION';
+  if (!task || task.status !== from || !!task.cancelRequestedAt !== (from === 'CANCEL_REQUESTED')) throw denied();
+  const rows = await lockTaskTransition(tx, state.access, task, command, () => {});
+  const pending = rows.at(-1);
+  if (pending?.id !== stepId || pending.status !== 'PENDING' || pending.revision !== 1 || pending.effect !== 'NONE'
+    || rows.some((row, i) => row.runId !== runId || row.sequence !== i + 1 || i + 1 < rows.length && row.status !== 'SUCCEEDED')) throw denied();
+  return recordTaskTransition(tx, state.access, task, rows, command, command.to === 'cancelled', recheck);
+}
+
+function pendingReview(ports: DelegatedRunPorts, approvals: ApprovalPorts, start: Observation,
+  selected: Selection, authority: ReturnType<typeof jobAuthority>): NonNullable<AiTaskRunnerStepPort['pausePending']> {
+  const { taskId, runId } = start.source;
+  return async ({ plan, registered }, lease) => {
+    const { graph } = selected.template.goalPlan!;
+    const node = graph.nodes.find(n => n.binding.registrationRef === plan.registrationRef);
+    if (!node || node.id !== graph.executionNodeIds[registered.sequence - 1]) throw denied();
+    if (node.approval !== 'original_proposal_required') return null;
+    const { stepId, taskRevision } = registered;
+    if (lease.taskId !== taskId || lease.runId !== runId || registered.runId !== runId || registered.stepRevision !== 1) throw denied();
+    let prepared = false;
+    try {
+      return await ports.db.$transaction(tx => ports.transactions.withAiTaskTransaction(tx, { kind: 'task', taskId }, async () => {
+        const access = async () => aiTaskAccessFromContext(await authority.actionOn(tx, taskId, 'transition_task'), taskId, ports.clock());
+        const choice = await reviewOn(tx, ports, approvals, start, selected, stepId, true);
+        if (choice.status === 'approved') return null;
+        if (choice.status !== 'waiting') throw denied();
+        const result = await transitionReviewOn(tx, start, stepId, { to: 'waiting_confirmation', reason: 'confirmation_required',
+          taskId, expectedRevision: taskRevision, lease }, access);
+        if (!result.runRevision || !(ports.clock().getTime() < choice.expires)) throw denied();
+        prepared = true;
+        return { lease: { ...lease, revision: result.runRevision }, taskRevision: result.event.taskRevision };
+      }), serial);
+    } catch (error) {
+      if (prepared) throw new AiTaskRunnerError('AI_RESULT_UNKNOWN', 'approval wait requires original decision read');
+      throw error;
+    }
+  };
+}
+
+/** Only settle the original wait here. A successful decision does not grant
+ * work: the Runner must compete again and the commit channel repeats C05. */
+async function decisionOn(tx: Tx, ports: DelegatedRunPorts, approvals: ApprovalPorts, key: Key,
+  start: Observation, selected: Selection, signal?: AbortSignal) {
+  const { scopeId, taskId, runId, tenantId, workspaceId, mandate } = start.source;
+  const { task, run } = start;
+  if (!selected.published || selected.recovery || run.status !== 'RUNNING' || run.leaseOwnerId || run.leaseExpiresAt
+    || await aiTaskHasUnsettledExecution(tx, scopeId, taskId, { tenantId, workspaceId,
+      ...(workspaceId === null ? { kind: 'TENANT' as const } : {}) })) throw denied();
+  const [pending, extra] = await tx.aiStep.findMany({ where: { scopeId, taskId, runId, status: 'PENDING' }, take: 2 });
+  if (!pending || extra) throw denied();
+  const decision = await reviewOn(tx, ports, approvals, start, selected, pending.id, false);
+  const completedSteps = pending.sequence - 1;
+  if (decision.status === 'waiting') return { status: 'paused', completedSteps, cleanupFailed: 0 } as const;
+  const stop = decision.status === 'rejected';
+  const deadline = Math.min(start.until, stop ? Infinity : decision.expires);
+  const current = async () => {
+    const next = await observeOn(ports, tx, key, mandate, stop);
+    if (next.binding !== start.binding || signal?.aborted || !(ports.clock().getTime() < deadline)) throw denied();
+    return next.access;
+  };
+  const access = await current();
+  const lease = await holdDelegatedDecisionOn(tx, access, run, new Date(Math.min(deadline, access.now.getTime() + 5000)));
+  const expectedRevision = task.revision;
+  if (stop) await transitionReviewOn(tx, start, pending.id, {
+    taskId, expectedRevision, to: 'cancel_requested', reason: 'cancel_requested' }, current);
+  const result = await transitionReviewOn(tx, start, pending.id, stop
+    ? { taskId, expectedRevision: expectedRevision + 1, lease, to: 'cancelled', reason: 'cancel_settled' }
+    : { taskId, expectedRevision, lease, to: 'running', reason: 'resume' }, current);
+  if (!result.runRevision) throw denied();
+  await releaseIdleTaskRun(tx, scopeId, lease, result.runRevision, ports.clock());
+  await current();
+  if (!stop) return null;
+  const status = result.event.data.to;
+  if (status !== 'cancelled' && status !== 'partially_succeeded') throw denied();
+  return { status, completedSteps, cleanupFailed: 0 } as const;
+}
+
 /** Consume one reliable event key. The host supplies neither a lease nor an
  * execution decision. No timer, private queue or in-process retry is installed. */
 export function createDelegatedRunWorker(input: DelegatedRunPorts, worker: DelegatedWorkerPorts) {
@@ -424,13 +592,21 @@ export function createDelegatedRunWorker(input: DelegatedRunPorts, worker: Deleg
   return async function runOriginal(value: Readonly<Key>, signal?: AbortSignal): Promise<AiTaskRunnerOutcome> {
     const key = coordinate.parse(value);
     if (signal?.aborted) throw denied();
-    const { start, selected } = await db.$transaction(async tx => {
-      const start = await observeOn(ports, tx, key);
+    const job = await db.$transaction(async tx => {
+      let start = await observeOn(ports, tx, key);
       if (start.run.leaseExpiresAt && start.run.leaseExpiresAt > ports.clock()) throw new AiTaskRepositoryError('AI_REVISION_CONFLICT');
-      if (['WAITING_INPUT', 'WAITING_CONFIRMATION'].includes(start.task.status)) return { start, selected: null };
+      if (start.task.status === 'WAITING_INPUT') return { outcome: { status: 'paused', completedSteps: 0, cleanupFailed: 0 } as const };
+      if (start.task.status === 'WAITING_CONFIRMATION') {
+        if (!worker.approvals) throw denied();
+        const outcome = await decisionOn(tx, ports, worker.approvals, key, start, await selectOn(tx, worker, start), signal);
+        if (outcome) return { outcome };
+        start = await observeOn(ports, tx, key);
+        if (start.task.status !== 'RUNNING') throw denied();
+      }
       return { start, selected: await selectOn(tx, worker, start) };
     }, serial);
-    if (!selected) return { status: 'paused', completedSteps: 0, cleanupFailed: 0 };
+    if (job.outcome) return job.outcome;
+    const { start, selected } = job;
     const { taskId, runId, scopeId } = start.source;
     const command = { taskId, runId, holderId: randomUUID(), expectedTaskRevision: start.task.revision,
       expectedRunRevision: start.run.revision, expectedFencingToken: start.run.fencingToken.toFixed(0),
@@ -443,7 +619,11 @@ export function createDelegatedRunWorker(input: DelegatedRunPorts, worker: Deleg
         const adapters = worker.bind(structuredClone(start.source), { actions, actionOn, planAuthority });
         const { tools, invocations, toolCatalog, dispatchEvidence, capabilities, commits } = adapters;
         const nodes = selected.template.goalPlan!.graph.nodes;
-        if (nodes.some(node => node.approval === 'original_proposal_required' || node.kind === 'approval_gate'))
+        const approval = nodes.some(node => node.approval === 'original_proposal_required');
+        if (approval && (!worker.approvals?.catalogue || typeof worker.approvals.reviewIn !== 'function'
+          || typeof worker.approvals.approverIn !== 'function')
+          || nodes.some(node => node.approval === 'original_proposal_required' && node.kind !== 'core_commit'
+            || node.kind === 'approval_gate' && (node.operation !== 'readonly' || !approval)))
           throw new AiTaskRepositoryError('AI_RESOURCE_UNAVAILABLE');
         if (nodes.some(node => node.effectLevel === 'commit') && (!capabilities?.delegation || !commits?.delegatedReceipts)
           || nodes.some(node => node.effectLevel === 'draft') && !capabilities?.drafts?.length
@@ -456,8 +636,10 @@ export function createDelegatedRunWorker(input: DelegatedRunPorts, worker: Deleg
             : actions.resolve(ref.taskId, 'read_step_terminal') }, delivery: actions,
           transition: adapters.transition, admitsTool: adapters.admitsTool.bind(adapters), clock: ports.clock });
         const transitions = createPublicAiTaskTransitions({ db, transactions, authority: { actions, actionOn, transaction }, clock: ports.clock });
+        const executionPorts = createPublicAiTaskRunnerStepPorts(steps, { tasks: measured.tasks, commands: adapters.commands });
+        if (approval && worker.approvals) executionPorts.steps.pausePending = pendingReview(ports, worker.approvals, start, selected, auth);
         const runner = createPersistentAiTaskRunner({
-          ...createPublicAiTaskRunnerStepPorts(steps, { tasks: measured.tasks, commands: adapters.commands }),
+          ...executionPorts,
           plan: measured.plans, effects: measured.effects, resources: measured.resources,
           taskOutcome: createPublicAiTaskRunnerOutcomePort(transitions, measured.tasks, { observeMetadata: true })
         });

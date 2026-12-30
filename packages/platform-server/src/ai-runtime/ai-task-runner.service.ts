@@ -709,6 +709,21 @@ export class AiTaskRunner {
         if (registered.replayed && !unstarted && !continuing && !(reconcile && ['unknown', 'running'].includes(registered.existingStatus ?? ''))) return { status: "unavailable", completedSteps, cleanupFailed };
         if (recovery && (!registered.replayed || !reconcile)) return { status: 'unavailable', completedSteps, cleanupFailed };
         if (reconcile && !this.deps.effects.reconcile) return { status: "unavailable", completedSteps, cleanupFailed };
+        if (this.deps.steps.pausePending && !recovery && !continuing) {
+          // The proposal needs the original action ID. Its wait consumes only
+          // orchestration time, never the Step's admission or execution ticket.
+          if (!this.deps.resources || registered.resultRef || registered.existingStatus !== 'pending')
+            throw new AiTaskRunnerError('AI_RESOURCE_UNAVAILABLE');
+          const wait = await this.callWriteBounded(() => this.deps.steps.pausePending!(structuredClone(ref),
+            structuredClone(lease)), workMs(), 'pending_approval');
+          if (wait !== null) {
+            if (wait?.taskRevision !== taskRevision + 1) throw new AiTaskRunnerError('AI_RESULT_UNKNOWN');
+            advance(wait);
+            await closeOverhead(true);
+            return { status: 'paused', completedSteps, cleanupFailed };
+          }
+          if (signal?.aborted) return { status: 'unavailable', completedSteps, cleanupFailed };
+        }
         let resourceTicket: AiTaskRunnerResourceTicket | undefined;
         if (this.deps.resources) {
           // Recovery reads original charges and never reserves a fresh allowance.

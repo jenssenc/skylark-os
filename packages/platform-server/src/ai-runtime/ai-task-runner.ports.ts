@@ -138,6 +138,9 @@ export interface AiTaskRunnerLeasePort {
  */
 export interface AiTaskRunnerStepPort {
   register(plan: AiTaskRunnerStepPlan, lease: AiTaskRunnerLease, existingOnly?: boolean): Promise<AiTaskRunnerRegisteredStep>;
+  /** A registered, unstarted action can enter a durable approval wait before
+   * reserving its Step. Null leaves admission to the existing work gates. */
+  pausePending?(step: AiTaskRunnerStepRef, lease: AiTaskRunnerLease): Promise<AiTaskRunnerStepCommit | null>;
   start(step: AiTaskRunnerStepRef, lease: AiTaskRunnerLease): Promise<AiTaskRunnerStepCommit>;
   succeed(step: AiTaskRunnerStepRef, lease: AiTaskRunnerLease, resultRef: string | null): Promise<AiTaskRunnerStepCommit>;
   fail(step: AiTaskRunnerStepRef, lease: AiTaskRunnerLease, errorCode: string, resultRef: string | null): Promise<AiTaskRunnerStepCommit>;
