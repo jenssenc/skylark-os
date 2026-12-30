@@ -52,6 +52,12 @@
 
 受托计划逐节点选择提交依据。同一工具可以在一笔使用原 C05 批准，另一笔按明示的低风险委托办理。Worker 使用已绑定的 `capabilities` 提供准确版本声明、当前 `automation` 主体、原企业限制、`delegation.mandates` 及 `delegation.decideIn`；`commits` 提供原代表关系、业务输入和收据。执行和本人查询复用原委托服务。登录成员的 `bindTaskRuntime` 和只读巡检均不签发后台执行权。`readInputIn` 只对原计划的 `delegated_low_risk` 省略批准，其余正式提交仍须原 C05。模板或企业要求逐笔批准时，禁止按低风险执行。
 
+在 `createReadMandates` 选装[原待办接手来源](../ai-native-server/src/delegation/mandate-handoff.ts)后，调度方在持有原 `task_control` 的事务中调用 `handoff.advanceIn`。`lockIn` 按用途锁定原对象、委托、任务和待办，核实租户、当前业务范围、原事件、版本及权限。首次应办时间不能随重启、提醒或改版变化。每级按原事项和级别去重，`escalateIn` 返回原待办的新修订；`noticeIn` 分别核对送达、已读、失败及当前候选资格。未知只查原通知。原巡检成功或有漏检记录都不能据此创建待办。
+
+末级提醒时刻与末级响应截止是两项依据。`lockIn` 从原待办的生效政策取 `finalResponse`（`policyHash` 对应原政策 `sourceHash`，`deadline` 是晚于末次计划提醒的绝对 UTC 毫秒时间）。缺失、错版或不合法时末级响应待核，不能用委托或通知到期时间代替。明确失败、失权且名单用尽，或已送达乃至已读但截止仍无人接手，`restrictIn` 按原键在管理者待处理清单登记一条受限告警，保留原责任并提供仅限该任务的暂停授权。原 GUI 围栏同步暂停，失败须回滚整笔。
+
+候选成员在本人持有的原事务用 `offerIn` 核接手资格，`acceptIn` 重核当前岗位、原通知接收人、对象与期限，同一次提交写原接手记录和 GUI 围栏。失应答只用 `receiptIn` 按原命令和当前读权查原操作，原来源须按接受前的定位提供该次接手凭据。接手不继承委托人的批准或执行权限。未装接手来源的宿主仍可按权查看原委托。
+
 本人核对已过期或已撤销委托的原业务结果时，另按当前本人和业务范围装配 `commits.delegatedReceipts`。在已获权的原任务事务调用 `effects.readDelegatedReceiptIn`，由 `readReferenceIn` 和 `resolveOriginalIn` 从原操作只读取键和事件，再核本人、原收据权及 Core 投影。仅核回业务结果，不会恢复委托或结清计量。见[原收据接入](../ai-native-server/README.md#长期委托与事件唤醒)。
 
 正式提交及原收据通道的 `readCurrentPrincipal` 须从当前原服务端主体权威提供 `executionIdentity`，原操作权威逐次核其 audience、actor 和业务范围与原 Task 当前授权一致。成员代表另一主体时，宿主经 `commits.assertPrincipalRelationship(context, principal, operation, native, signal)` 接入原关系／政策权威。工厂把同一个核验来源分别交给新提交和原收据权威，并保留原方法绑定与同一 Native；核验实际收到 `transition_task` 或 `read_step_terminal`，不把读权升级成写权，不因停新撤下仍合法的原读权。缺关系证据、撤权、主体或用途错配时拒绝执行和正文返回；Task 字段、客户端输入和旧委托记录不能补出当前身份或关系。本人对应同一用户时不额外要求代表关系回调，普通 read／simulate 预览也不因此增加提交依赖。

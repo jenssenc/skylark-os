@@ -66,7 +66,44 @@ export const CoreReadWakeupReceiptSchema = z.discriminatedUnion("status", [
     wakeupId: mandateIdSchema, dispatchKey: mandateIdSchema, round: mandateRound }).strict(),
   z.object({ status: z.literal("unknown"), retryable: z.literal(false) }).strict(),
 ]);
+/** 原待办对本人的可见状态。通知已读不表示已接手；不传岗位、候选人或原操作键。 */
+export const CoreMandateHandoffViewSchema = z.object({
+  firstDueAt: timestamp,
+  nextDeadline: timestamp.nullable(),
+  level: z.number().int().min(0).max(1000),
+  status: z.enum(["waiting", "offered", "restricted", "accepted", "unknown"]),
+  notification: z.enum(["none", "delivered", "read", "failed", "unknown"]),
+  ownerLabel: mandateText(160).nullable(),
+  acceptedAt: timestamp.nullable(),
+}).strict();
+export type CoreMandateHandoffView = z.infer<typeof CoreMandateHandoffViewSchema>;
+
+/** 接手只能引用当前待办及修订。租户、委托、计时、接收岗位和人均从服务端取。 */
+export const CoreMandateHandoffLocatorSchema = z.object({
+  taskId: mandateIdSchema.max(36), taskRevision: revision, itemId: mandateIdSchema, itemRevision: revision,
+}).strict();
+export const CoreMandateHandoffCommandSchema = CoreMandateHandoffLocatorSchema.extend({
+  operationId: mandateIdSchema.max(64), level: z.number().int().min(1).max(1000),
+});
+export const CoreMandateHandoffOfferSchema = CoreMandateHandoffCommandSchema.omit({ operationId: true }).extend({
+  checkedAt: timestamp, validUntil: timestamp,
+});
+export type CoreMandateHandoffOffer = z.infer<typeof CoreMandateHandoffOfferSchema>;
+export type CoreMandateHandoffLocator = z.infer<typeof CoreMandateHandoffLocatorSchema>;
+export type CoreMandateHandoffCommand = z.infer<typeof CoreMandateHandoffCommandSchema>;
+export const CoreMandateHandoffReceiptSchema = z.discriminatedUnion("status", [
+  z.object({ status: z.literal("accepted"), operationId: mandateIdSchema.max(64), acceptedAt: timestamp }).strict(),
+  z.object({ status: z.literal("unknown"), operationId: mandateIdSchema.max(64), retryable: z.literal(false) }).strict(),
+]);
+export type CoreMandateHandoffReceipt = z.infer<typeof CoreMandateHandoffReceiptSchema>;
+
 export const CoreReadMandateItemSchema = z.object({
+  /** 服务端只投影已固化的计时依据。省略为旧来源，null 表示当前无法核实。 */
+  continuity: z.object({ timeZone: mandateText(100),
+    localTime: z.string().regex(/^(?:[01][0-9]|2[0-3]):[0-5][0-9]$/).optional(),
+    catchUpHours: z.number().int().safe().positive().optional(),
+    handoff: CoreMandateHandoffViewSchema.nullable().optional(),
+  }).strict().nullable().optional(),
   targetLabel: z.string().trim().min(1).max(160).optional(),
   canResume: z.boolean().optional(),
   coverage: z.object({ from: timestamp, through: timestamp, nextAt: timestamp.nullable(), firstDeadline: timestamp.nullable().optional(),

@@ -10,6 +10,7 @@ import { CoreReadMandateDraftSchema, type CoreCreateReadMandateSchema, type Core
   type CoreReadWakeupReceiptSchema, type CoreReadWakeupPageSchema, type CoreReadMandatePageSchema } from '@rental-os/core-contracts/ai';
 import type { PlatformPrincipalAuthority, PlatformPrincipalLease } from '@rental-os/platform-server/principal';
 import { createDelegationMandateService, type DelegationManagementActor } from './delegation-mandate.service';
+import { createMandateHandoffs, type MandateHandoffSource } from './mandate-handoff';
 import { selectReadMandatePolicy, watchCallLimit, type ReadMandatePolicy, type WatchConfiguration } from './mandate-policy';
 import { createPrismaDelegationMandateStore, readDelegationWakeupRecord } from './prisma-delegation-mandate.store';
 import type { AiTaskTransactionBoundary } from '../task-transactions';
@@ -26,6 +27,8 @@ export interface ReadMandateOptions<Request, Fact extends ReadWatchFact> {
   clock(): Date;
   definition: ReadWatchDefinition;
   watch?: ReadWatchHost<Fact>;
+  /** Original item and notification participants, never inferred from a watch. */
+  handoff?: MandateHandoffSource;
   principals: Principals;
   managedPreset(id: string): boolean;
   policy(tx: Tx, tenantId: string, delegated?: PlatformPrincipalLease): Promise<ReadMandatePolicy>;
@@ -37,6 +40,7 @@ export interface ReadMandateOptions<Request, Fact extends ReadWatchFact> {
 }
 interface MandatesService<Request> {
   watch?: ReadWatchLifecycle;
+  handoff?: Omit<ReturnType<typeof createMandateHandoffs>, 'projectIn'>;
   listMandates(request: Request, principal: Principal, query: z.infer<typeof CoreReadMandateQuerySchema>):
     Promise<z.infer<typeof CoreReadMandatePageSchema> & { watchPolicy?: Pick<ReadMandatePolicy, 'revision' | 'limits'> }>;
   createMandate(request: Request, principal: Principal, command: z.infer<typeof CoreCreateReadMandateSchema>):
@@ -99,6 +103,12 @@ export function createReadMandates<Request, Fact extends ReadWatchFact>(input: R
   const { readWatchUsage, readRecoveredWakeups, readWatchCoverage, watchReceipt, watchable, roleDigest } = ledger;
   const reader = watch?.mapping(principals);
   const enabled = watch?.enabled === true;
+  const handoff = input.handoff && createMandateHandoffs(input.handoff, { coreId, transactions: input.transactions, clock, principals,
+    async mandateIn(tx, tenantId, id) {
+      await input.assertDataAvailable(tx);
+      const original = await storeFor(tenantId, tx).lockMandateIn(tx, tenantId, id);
+      return original && managedPreset(original.presetRef.presetId) ? original : null;
+    } });
   const auditPrefix = coreId + '-mandate:';
   const creationId = (principal: Principal, operationId: string) =>
     coreId + '-mnd-' + hash([principal.tenantId, principal.subjectId, operationId]).slice(0, 28);
@@ -140,7 +150,7 @@ export function createReadMandates<Request, Fact extends ReadWatchFact>(input: R
   /** 失去业务对象读取权后仍可停止委托，但隐藏对象和派生摘要。 */
   async function projectMandateItem(tx: Tx, principal: Principal, mandate: AiDelegationMandateDraft, now: Date,
     current: WatchAccess,
-    coverageSource: AiDelegationMandateDraft, policy: ReadMandatePolicy | null): Promise<MandateItem> {
+    coverageSource: AiDelegationMandateDraft, policy: ReadMandatePolicy | null, member: PlatformPrincipalLease): Promise<MandateItem> {
     if (principal.audience !== 'operator') throw conflict();
     // 公共委托允许时区偏移。仅对外投影统一成 毫秒 UTC 格式，原定义和操作摘要仍用原值核验。
     // The server's immutable policy and escalation roles are not member-facing evidence.
@@ -179,6 +189,7 @@ export function createReadMandates<Request, Fact extends ReadWatchFact>(input: R
     let nextWakeupSummary: string;
     if (mandate.status === 'revoked') nextWakeupSummary = '委托已撤销，不再派发，无法恢复';
     else if (mandate.status === 'expired') nextWakeupSummary = '委托已到期，不再派发，无法恢复';
+    else if (mandate.autonomyBoundary !== 'read') nextWakeupSummary = '请在原任务中核对派发和办理结果';
     else if (!supported) nextWakeupSummary = '旧委托缺少已授权的巡检范围，请重新选择对象创建委托';
     else if (!policy) nextWakeupSummary = '企业巡检限制暂时无法核对';
     else if (trigger.kind === 'schedule' && !policy.limits.schedule) nextWakeupSummary = '企业已停用定时巡检';
@@ -227,7 +238,18 @@ export function createReadMandates<Request, Fact extends ReadWatchFact>(input: R
       nextWakeupSummary = nextWakeupSummary ? nextWakeupSummary + '。原触发或派发结果仍待核对' : '请核对原触发和派发结果';
     }
     if (paused && !canResume) nextWakeupSummary = '已暂停，暂不能恢复。' + nextWakeupSummary;
+    const continuity: MandateItem['continuity'] = storedPolicy && { timeZone: storedPolicy.timeZone,
+      ...(storedPolicy.schedule && { localTime: storedPolicy.schedule.localTime }),
+      catchUpHours: storedPolicy.schedule?.catchUp === 'skip' ? undefined
+        : storedPolicy.schedule?.catchUpHours ?? storedPolicy.eventCatchUpHours };
+    if (continuity && storedPolicy?.escalation) {
+      // A delegated Task is not a read-only watch. Its original item checks
+      // independent read access; it cannot unhide a target or grant execution.
+      continuity.handoff = handoff && (mandate.autonomyBoundary !== 'read' || observation?.eligible)
+        ? await handoff.projectIn(tx, coverageSource, member).catch(() => null) : null;
+    }
     return { mandate: original, targetLabel, waitState, nextWakeupSummary, canResume, ...(coverage && { coverage }),
+      ...(continuity && { continuity }),
       activeRunningCount: slots.activeRunningCount, waitingCount: slots.waitingHumanOrExternalCount,
       lastRound, recentWakeups, hasMoreWakeups: hasMore, pendingUnknownOperation: null,
       budgetUsage: { observed: usage.available, ...(usage.available && { period: usage.period }),
@@ -388,6 +410,8 @@ export function createReadMandates<Request, Fact extends ReadWatchFact>(input: R
   }
 
   return {
+    ...(handoff && { handoff: { advanceIn: handoff.advanceIn, offerIn: handoff.offerIn,
+      acceptIn: handoff.acceptIn, receiptIn: handoff.receiptIn } }),
     watch: watch && startReadWatch({ db, clock, host: watch, transactions: input.transactions, definition, ledger,
       async authorize(tx, held, actor) {
         const lease = await input.authorize(tx, held, actor, 'run');
@@ -428,7 +452,7 @@ export function createReadMandates<Request, Fact extends ReadWatchFact>(input: R
           const visible = item.status !== 'revoked' && Date.parse(item.expiresAt) <= now.getTime()
             ? { ...item, status: 'expired' as const } : item;
           if (visible.status !== item.status && query.statusFilter !== 'all') throw conflict();
-          items.push(await projectMandateItem(tx, principal, visible, now, current, source, watchPolicy));
+          items.push(await projectMandateItem(tx, principal, visible, now, current, source, watchPolicy, lease));
         }
         await lease.revalidate();
         return { items, nextCursor: encodeCursor(page.next), checkedAt: now.toISOString(), hostReady: true, watchEnabled,
