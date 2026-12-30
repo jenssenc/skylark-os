@@ -30,7 +30,7 @@
 
 `composePlatformCoreApplication(...).aiConfiguration.bindTaskRuntime(persistedBinding, originalSources)` 将同一配置服务接到公共 Runner 的 `capabilities`。返回值仅含准确贡献的无 schema 能力声明、模板元数据、`readCurrentPrincipal(tx?)` 与 `readCurrentTenantConfig(tx?)`，不包含执行函数。所选宿主继续提供真实 `readHostReadiness`、Core 的 `drafts` 与适用的原证据权威；缺项不会生成可执行动作。零 Core 组合不装配任何行业能力，也不依赖 AI 服务端包。
 
-`readHostReadiness` 仍是新工作的必需宿主合同；`bindTaskRuntime` 不提供或推定它。读口缺配与原读口返回未就绪须区分：公共计量工厂对运行时缺配保留独立原收据读取，但包含该 Core 已登记工具的新工作／准备计划在资源预留前以 `AI_RESOURCE_UNAVAILABLE` 拒绝，不新增保存、提交或计量，不转交普通工具。读口正常提供时，装配、数据、Runtime 和模型的实际就绪值继续由原通道裁定。原收据仍只按当前主体、准确能力、原定位及完整原证据核原键；缺证、失权或结果不符不返回正文，不因缺就绪读口补造就绪或执行。完整装配的普通预览和零 Core 原路径保持。
+`readCurrentPrincipal`、`readCurrentTenantConfig` 和 `readHostReadiness` 仍是新工作的必需宿主合同；`bindTaskRuntime` 不提供或推定就绪值。公共计量工厂各绑定一次原读口，保留其原 `this`。运行时缺租户配置或就绪读口时，独立原收据读取仍逐次核当前主体与读权；缺主体读口明确拒绝读写。包含该 Core 已登记工具的新工作／准备计划在任一必需读口缺配时，均在资源预留前以 `AI_RESOURCE_UNAVAILABLE` 拒绝，不新增保存、提交或计量，不转交普通工具。读口存在时，配置返回 `null`、已停用或抛错，以及装配、数据、Runtime 和模型未就绪，继续沿原通道分别裁定；不会把缺读口换成空配置或就绪值。原收据仍只按当前主体、准确能力、原定位及完整原证据核原键；缺证、失权或结果不符不返回正文。完整装配的普通预览和零 Core 原路径保持。
 
 `originalSources.readBindingIn(tx)` 必须从当前获权的原 Task／会话读取已保存绑定，`readScopeIn(tx, binding)` 必须核原业务范围并返回正式 `CoreScopeReference` 和适用的原 `workspaceId`。两者只读并使用传入的同一事务，不把浏览器预设、成员目录或登录空间转成授权。绑定缺失、被替换、摘要不符、配置回退及当前成员撤权均拒绝；旧任务不补捕获新绑定。原精确权限投影只输出已登记的权限码，不能在 Runtime 重新解释为更宽的通配授权。
 

@@ -98,17 +98,22 @@ export function createPublicAiTaskMeasuredRunnerPorts<Answer = TaskInputAnswer>(
       readInputIn, readReceiptIn });
   }
   const configuredChannel = input.capabilities;
+  const readPrincipal = typeof configuredChannel?.readCurrentPrincipal === 'function'
+    ? configuredChannel.readCurrentPrincipal.bind(configuredChannel) : undefined;
+  const readTenant = typeof configuredChannel?.readCurrentTenantConfig === 'function'
+    ? configuredChannel.readCurrentTenantConfig.bind(configuredChannel) : undefined;
   const readHost = typeof configuredChannel?.readHostReadiness === 'function'
     ? configuredChannel.readHostReadiness.bind(configuredChannel) : undefined;
-  // New work still requires this host port. A runtime omission must not tear
-  // down independent original reads, which never ask for new-work readiness.
-  const requireHostReadiness: CapabilityExecutionPorts<Prisma.TransactionClient>['readHostReadiness'] = readHost
-    ?? (() => { throw new AiTaskExecutionBudgetError('AI_RESOURCE_UNAVAILABLE'); });
+  // Bind once for both channels. New work requires every port; original reads
+  // use only current identity, never a fabricated tenant policy or readiness.
+  const unavailable = () => { throw new AiTaskExecutionBudgetError('AI_RESOURCE_UNAVAILABLE'); };
+  const readers: Pick<CapabilityExecutionPorts<Prisma.TransactionClient>,
+    'readCurrentPrincipal' | 'readCurrentTenantConfig' | 'readHostReadiness'> = {
+    readCurrentPrincipal: readPrincipal ?? (() => { throw new AiTaskExecutionBudgetError('AI_ACCESS_DENIED'); }),
+    readCurrentTenantConfig: readTenant ?? unavailable, readHostReadiness: readHost ?? unavailable };
   const channel = configuredChannel && createCapabilityExecutionCoordinator({
     registeredCapabilities: configuredChannel.registeredCapabilities, preset: configuredChannel.preset, drafts: installedDrafts,
-    readCurrentPrincipal: configuredChannel.readCurrentPrincipal.bind(configuredChannel),
-    readCurrentTenantConfig: configuredChannel.readCurrentTenantConfig.bind(configuredChannel),
-    readHostReadiness: requireHostReadiness,
+    ...readers,
     assertActionEvidence: configuredChannel.assertActionEvidence?.bind(configuredChannel),
     withCommitTransaction: configuredChannel.withCommitTransaction?.bind(configuredChannel),
     isUncertainCommitError: configuredChannel.isUncertainCommitError?.bind(configuredChannel),
@@ -122,7 +127,7 @@ export function createPublicAiTaskMeasuredRunnerPorts<Answer = TaskInputAnswer>(
     .map(item => JSON.stringify([item.tool.code, item.tool.version])));
   const assertEffectAdmission = (steps: readonly AiTaskRunnerStepPlan[]) => {
     for (const step of steps) {
-      if (!readHost && declaredTools.has(JSON.stringify([step.toolCode, step.toolVersion])))
+      if ((!readPrincipal || !readTenant || !readHost) && declaredTools.has(JSON.stringify([step.toolCode, step.toolVersion])))
         throw new AiTaskExecutionBudgetError('AI_RESOURCE_UNAVAILABLE');
       channel?.draftForTool(step.toolCode, step.toolVersion);
       const selected = commits?.forTool(step.toolCode, step.toolVersion);
@@ -239,16 +244,15 @@ export function createPublicAiTaskMeasuredRunnerPorts<Answer = TaskInputAnswer>(
   }
   if (input.nativeEffectReads && input.invocations) throw new AiTaskExecutionBudgetError('AI_RESOURCE_UNAVAILABLE');
   let originalResults: TaskOriginalResultReader | undefined;
-  if (input.capabilities) {
-    const configured = input.capabilities, registeredCapabilities = structuredClone(configured.registeredCapabilities),
-      preset = structuredClone(configured.preset), readPrincipal = configured.readCurrentPrincipal.bind(configured);
-    const readTenant = configured.readCurrentTenantConfig.bind(configured);
+  if (configuredChannel) {
+    const registeredCapabilities = structuredClone(configuredChannel.registeredCapabilities),
+      preset = structuredClone(configuredChannel.preset);
     originalResults = { async readIn(native, { binding, measurement, measuredPayload }, userId, signal) {
       const key = JSON.stringify([binding.capability.id, binding.capability.version]);
-      const principal = structuredClone(await readPrincipal(native));
+      const principal = structuredClone(await readers.readCurrentPrincipal(native));
       // Formal reads bind the represented actor through the original operation
       // authority below; member equality would deny a verified representative.
-      if (principal.tenantId !== binding.tenantId || binding.effectLevel === 'draft' && principal.userId !== userId
+      if (!principal || principal.tenantId !== binding.tenantId || binding.effectLevel === 'draft' && principal.userId !== userId
         || (principal.workspaceId ?? null) !== binding.workspaceId || signal.aborted)
         throw new AiTaskExecutionBudgetError('AI_ACCESS_DENIED');
       const draftReadAuthority = (value: RuntimePrincipalSnapshot) => requestFingerprint({
@@ -260,15 +264,15 @@ export function createPublicAiTaskMeasuredRunnerPorts<Answer = TaskInputAnswer>(
       // Bind the existing read coordinator to this observation's Native.
       // It checks only current reconcileRead permission, never tenant enable,
       // readiness, GUI dispatch state or a write-purpose Task participant.
-      const reader = createCapabilityExecutionCoordinator({ registeredCapabilities, preset,
+      const reader = createCapabilityExecutionCoordinator({ registeredCapabilities, preset, ...readers,
         async readCurrentPrincipal() {
-          const current = structuredClone(await readPrincipal(native));
+          const current = structuredClone(await readers.readCurrentPrincipal(native));
           // Bind both channel observations to the earlier authority actually
           // used by the Core's draft projection, including its business scope.
           if (draftPrincipalKey !== undefined && draftReadAuthority(current) !== draftPrincipalKey)
             throw new AiTaskExecutionBudgetError('AI_ACCESS_DENIED');
           return current;
-        }, readCurrentTenantConfig: readTenant, readHostReadiness: requireHostReadiness });
+        } });
       if (binding.effectLevel === 'draft') {
         const readReceipt = draftReads.get(key);
         // A complete public draft receipt retains its original Core key/base.
