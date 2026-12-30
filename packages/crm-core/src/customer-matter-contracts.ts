@@ -22,6 +22,19 @@ export const CrmMatterTaskSchema = origin;
 export type CrmMatterTask = z.infer<typeof CrmMatterTaskSchema>;
 export const CrmMatterActivitySchema = origin;
 export type CrmMatterActivity = z.infer<typeof CrmMatterActivitySchema>;
+export const CrmMatterReplyInputSchema = z.object({ recipient: note, channel: z.enum(["call", "meeting", "message", "communication"]),
+  at: instant, summary: note, evidence: note, activity: CrmMatterActivitySchema.optional(),
+  outreach: z.object({ intentId: id, contactId: id.optional() }).strict().optional() }).strict();
+export const CrmMatterReplySchema = CrmMatterReplyInputSchema.extend({ id, revision, recordedBy: member, recordedAt: instant,
+  confirmation: z.object({ by: member, at: instant, recordedAt: instant, evidence: note, activity: CrmMatterActivitySchema }).strict().optional() }).strict();
+export type CrmMatterReply = z.infer<typeof CrmMatterReplySchema>;
+const replyStage = z.object({ state: z.enum(["verified", "not_accepted", "pending", "unavailable", "not_applicable"]),
+  at: instant.optional(), reference: id.optional() }).strict();
+export const CrmMatterReplyEvidenceQuerySchema = z.object({ replyId: id, revision }).strict();
+export const CrmMatterReplyEvidenceSchema = z.object({ replyId: id, revision,
+  employeeRecord: z.object({ by: member, at: instant }).strict(), channelAccepted: replyStage, delivered: replyStage,
+  customerConfirmation: z.enum(["employee_recorded", "unavailable"]) }).strict();
+export type CrmMatterReplyEvidence = z.infer<typeof CrmMatterReplyEvidenceSchema>;
 const source = z.object({ channel: z.enum(["call", "meeting", "message", "communication"]), occurredAt: instant,
   words: text(1000), activity: CrmMatterActivitySchema.optional() }).strict();
 const promise = z.object({ reply: note, evidence: note, dueAt: instant, timeZone: zone }).strict();
@@ -39,6 +52,7 @@ export const CrmMatterSchema = request.omit({ crmTask: true }).extend({ id, scop
   source: source.extend({ id, recordedBy: member }), createdAt: instant, updatedAt: instant,
   state: z.enum(["open", "resolved"]), blocker: note.optional(), waitingFor: waiting.optional(), commitment: commitment.optional(),
   otherReferences: z.array(reference).optional(),
+  lastReply: CrmMatterReplySchema.optional(),
   marketingPause: CrmMatterMarketingPauseSchema.optional(),
   resolution: observation.extend({ by: member, ...closure }).optional() });
 export type CrmMatter = z.infer<typeof CrmMatterSchema>;
@@ -49,6 +63,8 @@ export const CreateCrmMattersSchema = z.object({ operationId: id, expectedParent
   items: z.array(request.extend({ commitment: promise.optional(), marketingPause: pause.optional() })).min(1).max(10) }).strict();
 const change = z.object({ operationId: id, expectedRevision: revision, expectedParentRevision: revision }).strict();
 export const ChangeCrmMatterSchema = z.discriminatedUnion("action", [
+  change.extend({ action: z.literal("reply"), reply: CrmMatterReplyInputSchema }),
+  change.extend({ action: z.literal("reply_confirmation"), replyId: id, at: instant, evidence: note, activity: CrmMatterActivitySchema }),
   change.extend({ action: z.literal("promise"), commitment: promise }),
   change.extend({ action: z.literal("reschedule"), dueAt: instant, timeZone: zone, reason: note, agreement: note }),
   change.extend({ action: z.literal("settle"), ...settlement.omit({ by: true }).shape }),
@@ -62,7 +78,7 @@ export const ChangeCrmMatterSchema = z.discriminatedUnion("action", [
   change.extend({ action: z.literal("reopen"), checkAt: instant, reason: note })
 ]);
 export type ChangeCrmMatter = z.infer<typeof ChangeCrmMatterSchema>;
-const action = z.enum(["created", "promise", "reschedule", "settle", "progress", "correct", "resolve", "reopen", "pause_marketing", "release_marketing"]);
+const action = z.enum(["created", "promise", "reschedule", "settle", "progress", "correct", "resolve", "reopen", "pause_marketing", "release_marketing", "reply", "reply_confirmation"]);
 export const CrmMatterVersionSchema = z.object({ matter: CrmMatterSchema, actorId: member, at: instant,
   previousDeadline: promise.pick({ dueAt: true, timeZone: true }).optional(),
   action: z.union([action, z.enum(["transferred", "converted", "merged"])]), reason: note.optional(), agreement: note.optional() }).strict();

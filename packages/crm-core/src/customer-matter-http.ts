@@ -2,7 +2,8 @@
 import { z } from "zod";
 import { CrmIdSchema } from "./contract-values";
 import { CrmPromiseInboxQuerySchema, CrmPromiseInboxPageSchema, CreateCrmMattersSchema, ChangeCrmMatterSchema, CrmMatterQuerySchema, CrmMatterPageSchema, CrmMatterSummarySchema,
-  CrmMatterHistoryQuerySchema, CrmMatterHistorySchema, CrmMatterReceiptSchema, CrmMatterLookupSchema, CrmLeadPromiseInboxPageSchema } from "./customer-matter-contracts";
+  CrmMatterHistoryQuerySchema, CrmMatterHistorySchema, CrmMatterReceiptSchema, CrmMatterLookupSchema, CrmLeadPromiseInboxPageSchema,
+  CrmMatterReplyEvidenceQuerySchema, CrmMatterReplyEvidenceSchema } from "./customer-matter-contracts";
 
 function routes(resource: "customer" | "lead") {
   const root = resource === "customer" ? "customers/:objectId/matters" : "leads/:objectId/matters";
@@ -15,6 +16,7 @@ function routes(resource: "customer" | "lead") {
     create: { ...read, permission: "update", path: root, summary: "按原沟通登记所选事项与明确的答复承诺", body: CreateCrmMattersSchema, response: CrmMatterReceiptSchema },
     change: { ...read, permission: "update", params: record, path: `${root}/records/:matterId/change`, summary: "按原修订登记改约、答复或问题处理进度", body: ChangeCrmMatterSchema, response: CrmMatterReceiptSchema },
     history: { ...read, params: record, path: `${root}/records/:matterId/history`, summary: "回读事项原期限、依据与各次处理", body: CrmMatterHistoryQuerySchema, response: CrmMatterHistorySchema },
+    replyEvidence: { ...read, params: record, path: `${root}/records/:matterId/reply-evidence`, summary: "分别核对员工登记、原渠道受理、送达与客户确认", body: CrmMatterReplyEvidenceQuerySchema, response: CrmMatterReplyEvidenceSchema },
     receipt: { ...read, method: "GET", purpose: "original_receipt", path: `${root}/operations/:operationId`, params: params.extend({ operationId: CrmIdSchema }), summary: "核对本人原事项操作", response: CrmMatterLookupSchema }
   } as const;
 }
@@ -25,6 +27,7 @@ export const CRM_MATTER_HTTP = {
   leadPromiseInbox: { method: "POST", purpose: "business", resource: "lead", permission: "read", startsNewBusiness: false,
     path: "lead-promises/query", summary: "按答复期限查询本人线索的待答复或超期承诺", body: CrmPromiseInboxQuerySchema, response: CrmLeadPromiseInboxPageSchema },
   customerMatterRecord: customer.record, leadMatterRecord: lead.record,
+  customerMatterReplyEvidence: customer.replyEvidence, leadMatterReplyEvidence: lead.replyEvidence,
   customerMatterSummary: customer.summary, customerMatterList: customer.list, customerMatterCreate: customer.create, customerMatterChange: customer.change,
   customerMatterHistory: customer.history, customerMatterReceipt: customer.receipt,
   leadMatterSummary: lead.summary, leadMatterList: lead.list, leadMatterCreate: lead.create, leadMatterChange: lead.change,

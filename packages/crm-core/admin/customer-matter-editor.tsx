@@ -12,11 +12,12 @@ export type MatterEdit = { parent: number } & ({ action: "create" } | { action: 
 export type MatterCommand = ReturnType<typeof CreateCrmMattersSchema.parse> | ChangeCrmMatter;
 export const actions = {
   create: ["登记客户事项", "Record requests"], promise: ["登记我方承诺", "Record our commitment"], reschedule: ["双方改约", "Change by agreement"],
+  reply: ["登记实际答复", "Record an actual reply"], reply_confirmation: ["登记客户确认", "Record customer confirmation"],
   settle: ["登记承诺结果", "Record outcome"], progress: ["更新进度", "Update progress"], correct: ["更正事项", "Correct request"],
   pause_marketing: ["暂停相关营销", "Pause marketing"], release_marketing: ["解除本项营销暂停", "Release this hold"],
   resolve: ["登记解决依据", "Record resolution"], reopen: ["重新处理", "Reopen"]
 } as const;
-export const outcomeNames = { fulfilled: ["已实际答复", "Replied"], withdrawn: ["客户撤回", "Withdrawn by customer"], unfulfilled: ["未履行", "Not fulfilled"] } as const;
+export const outcomeNames = { fulfilled: ["员工登记已答复", "Reply recorded by staff"], withdrawn: ["客户撤回", "Withdrawn by customer"], unfulfilled: ["未履行", "Not fulfilled"] } as const;
 export const waitingNames = { customer: ["等客户", "Customer"], internal: ["等内部协作", "Internal team"],
   business_result: ["等原业务结果", "Original result"], approval: ["等批准", "Approval"] } as const;
 export const dispositionNames = { independent: ["本项可独立解决", "Independent resolution"],
@@ -40,6 +41,8 @@ export function MatterEditor({ edit, scope, busy, issue, disabled, onClose, onSu
   const [blocker, setBlocker] = useState(row?.blocker ?? ""), [invalid, setInvalid] = useState(false), [discard, setDiscard] = useState(false);
   const [waiting, setWaiting] = useState(row?.waitingFor ?? []), [clearBlocker, setClearBlocker] = useState(false);
   const [taskFollowup, setTaskFollowup] = useState("");
+  const [recipient, setRecipient] = useState(""), [replySummary, setReplySummary] = useState("");
+  const [intentId, setIntentId] = useState(""), [contactId, setContactId] = useState("");
   const [reviews, setReviews] = useState(() => (action === "resolve" && row ? crmMatterReferences(row) : [])
     .map(item => ({ ...item, disposition: "", reason: "" })));
   const changeReview = (index: number, input: { disposition?: string; reason?: string }) =>
@@ -61,7 +64,13 @@ export function MatterEditor({ edit, scope, busy, issue, disabled, onClose, onSu
         marketingPause: item.pause ? { basis: item.pause, reason: item.pauseReason } : undefined,
         commitment: item.promised ? commitment(item) : undefined })) });
     const item = items[0];
+    if (action === "reply_confirmation" && (!activity || !row?.lastReply)) throw Error("Original confirmation activity required");
     const fields = action === "promise" ? { commitment: commitment(item) }
+      : action === "reply" ? { reply: { recipient, summary: replySummary, channel: activity?.kind ?? channel,
+        at: activity?.occurredAt ?? time(at), evidence: basis, activity: link,
+        outreach: !activity && channel === "message" && intentId.trim()
+          ? { intentId: intentId.trim(), contactId: contactId.trim() || undefined } : undefined } }
+      : action === "reply_confirmation" ? { replyId: row!.lastReply!.id, at: activity!.occurredAt, evidence: basis, activity: link }
       : action === "reschedule" ? { reason, agreement: basis, dueAt: time(item.dueAt), timeZone }
       : action === "settle" ? { outcome, evidence: basis, at: activity?.occurredAt ?? time(at), activity: link }
       : action === "pause_marketing" ? { marketingPause: { basis: item.pause, reason: item.pauseReason } }
@@ -97,12 +106,30 @@ export function MatterEditor({ edit, scope, busy, issue, disabled, onClose, onSu
       {row?.commitment && !row.commitment.settlement && <p>{row.commitment.reply} · {matterTime(row.commitment.dueAt, row.commitment.timeZone)}</p>}
       {!["correct", "pause_marketing", "release_marketing"].includes(action) && (row && action !== "reschedule" ? <p>{t("办理时区", "Time zone")} · {zone}</p>
         : field(t("当地时区（IANA）", "Local time zone (IANA)"), zone, setZone, "text", 80))}
-      {(action === "create" || action === "settle") && <MatterActivityChoice scope={scope} value={activity} disabled={locked} onChange={setActivity} />}
+      {["create", "settle", "reply", "reply_confirmation"].includes(action) && <MatterActivityChoice scope={scope} value={activity} disabled={locked} onChange={setActivity} />}
+      {action === "reply" && <>
+        {field(t("答复对象", "Reply recipient"), recipient, setRecipient)}
+        {!activity && choose(t("实际答复方式", "Reply channel"), channel, setChannel,
+          [["call", t("电话", "Call")], ["meeting", t("面谈", "Meeting")], ["message", t("消息", "Message")]])}
+        {field(t("实际答复要点", "Reply summary"), replySummary, setReplySummary)}
+        {field(t("员工登记依据", "Evidence recorded by staff"), basis, setBasis)}
+        {!activity && channel === "message" && <>
+          {field(t("原 CRM 邮件意图号（可选，仅核原结果）", "Original CRM email intent ID (optional)"), intentId, setIntentId, "text", 36)}
+          {scope.objectType === "customer" && intentId.trim() && field(t("原企业联系人号（如有）", "Original contact ID (if any)"), contactId, setContactId, "text", 36)}
+        </>}
+        <p>{t("此处只记录员工答复事实。原消息的受理、送达和客户确认分别核对，不发送消息，也不自动履行承诺或结案。",
+          "Record the staff reply here. Acceptance, delivery and confirmation are checked separately. No message is sent and no commitment or request is closed.")}</p>
+      </>}
+      {action === "reply_confirmation" && <>
+        <p>{row?.lastReply?.summary}</p>
+        <p>{t("请选择客户确认所对应的原活动及修订。登记人和客户确认依据会单独保存。", "Select the original activity supporting confirmation. The recording employee and confirmation evidence are stored separately.")}</p>
+        {field(t("客户确认了哪些内容", "What the customer confirmed"), basis, setBasis)}
+      </>}
       {action === "create" && <>
         {!activity && choose(t("沟通来源", "Source"), channel, setChannel, [["call", t("电话", "Call")], ["meeting", t("面谈", "Meeting")], ["message", t("消息", "Message")]])}
         {field(t("客户原话", "Customer's words"), words, setWords, "note", 1000)}
       </>}
-      {!activity && ["create", "settle", "resolve"].includes(action) && field(t("实际发生时间", "Occurred at"), at, setAt, "time")}
+      {!activity && ["create", "settle", "resolve", "reply"].includes(action) && field(t("实际发生时间", "Occurred at"), at, setAt, "time")}
       {items.map((item, index) => <div key={index} className="crm-uxd-stack">
         {action === "create" && <div className="crm-uxd-row-actions"><strong>{t("事项", "Request")} {index + 1}</strong>
           {items.length > 1 && <Button disabled={locked} onClick={() => setItems(items.filter((_, i) => i !== index))}>{t("移除此项", "Remove")}</Button>}</div>}

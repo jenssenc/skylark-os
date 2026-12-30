@@ -7,7 +7,8 @@ import { ChangeCrmMatterSchema, CreateCrmMattersSchema, CrmMatterHistoryQuerySch
   CrmPromiseInboxQuerySchema, CrmPromiseInboxPageSchema, CrmLeadPromiseInboxPageSchema, type CrmLeadPromiseInboxRow, type CrmPromiseInboxQuery, type CrmPromiseInboxRow,
   CrmMatterQuerySchema, CrmMatterReceiptSchema, CrmMatterSchema, CrmMatterScopeSchema, type ChangeCrmMatter,
   type CrmMatter, type CrmMatterDestination, type CrmMatterQuery, type CrmMatterReceipt, type CrmMatterScope, type CrmMatterSummary, type CrmMatterTask,
-  crmMatterReferences, type CrmMatterVersion, type CrmMatterActivity } from "./customer-matter-contracts";
+  crmMatterReferences, CrmMatterReplyEvidenceQuerySchema, CrmMatterReplyEvidenceSchema,
+  type CrmMatterReply, type CrmMatterReplyEvidence, type CrmMatterVersion, type CrmMatterActivity } from "./customer-matter-contracts";
 
 export type CrmMatterRequest = { principal: CorePrincipal; scope: CrmMatterScope; action: "read" | "update"; purpose: "original_receipt" | "business" };
 export interface CrmMatterUnit {
@@ -49,6 +50,17 @@ function advance(current: CrmMatter, change: ChangeCrmMatter, by: string, now: s
   const next: CrmMatter = { ...current, revision: current.revision + 1, updatedAt: now };
   const active = !current.commitment?.settlement ? current.commitment : undefined;
   switch (change.action) {
+    case "reply":
+      recorded(change.reply.at, now, current.source.occurredAt);
+      if (change.reply.outreach && change.reply.channel !== "message") throw new CrmError("state_conflict", "原邮件只能用于消息答复核对");
+      next.lastReply = { ...change.reply, id: change.operationId, revision: next.revision, recordedBy: by, recordedAt: now };
+      break;
+    case "reply_confirmation":
+      if (!current.lastReply || current.lastReply.id !== change.replyId || current.lastReply.confirmation)
+        throw new CrmError("revision_conflict", "请核对本条答复和已有客户确认");
+      recorded(change.at, now, current.lastReply.at);
+      next.lastReply = { ...current.lastReply, confirmation: { by, at: change.at, recordedAt: now, evidence: change.evidence, activity: change.activity } };
+      break;
     case "promise":
       if (active) throw new CrmError("state_conflict", "尚有未处置的答复承诺，请先履行或核对改约依据");
       next.commitment = promised(change.commitment, by, now);
@@ -133,7 +145,8 @@ function advance(current: CrmMatter, change: ChangeCrmMatter, by: string, now: s
 
 export class CrmCustomerMatterService {
   constructor(private readonly execution: CrmMatterExecution, private readonly now: () => Date = () => new Date(),
-    private readonly id: () => string = randomUUID) {}
+    private readonly id: () => string = randomUUID,
+    private readonly observeReply?: (principal: CorePrincipal, scope: CrmMatterScope, reply: CrmMatterReply) => Promise<Pick<CrmMatterReplyEvidence, "channelAccepted" | "delivered">>) {}
 
   private run<T>(principal: CorePrincipal, scope: CrmMatterScope, action: CrmMatterRequest["action"],
     work: (unit: CrmMatterUnit) => Promise<T>, purpose: CrmMatterRequest["purpose"] = "business") {
@@ -162,6 +175,29 @@ export class CrmCustomerMatterService {
   }
   summary(principal: CorePrincipal, scope: CrmMatterScope) {
     return this.run(principal, scope, "read", unit => unit.summary(this.now().toISOString()));
+  }
+  async replyEvidence(principal: CorePrincipal, scope: CrmMatterScope, id: string, input: unknown) {
+    const query = CrmMatterReplyEvidenceQuerySchema.parse(input);
+    const read = () => this.run(principal, scope, "read", async unit => {
+      const current = await this.current(unit, id);
+      const row = current.revision === query.revision ? current
+        : query.revision < Number.MAX_SAFE_INTEGER ? (await unit.history(id, query.revision + 1, 1))[0]?.matter : undefined;
+      if (!row?.lastReply || row.revision !== query.revision || row.lastReply.id !== query.replyId)
+        throw new CrmError("not_found", "未核到原答复修订");
+      return row.lastReply;
+    });
+    const reply = await read(), unavailable = { state: "unavailable" as const };
+    let stages: Pick<CrmMatterReplyEvidence, "channelAccepted" | "delivered"> = reply.channel === "message"
+      ? { channelAccepted: unavailable, delivered: unavailable }
+      : { channelAccepted: { state: "not_applicable" }, delivered: { state: "not_applicable" } };
+    if (reply.channel === "message" && reply.outreach && this.observeReply) {
+      try { stages = await this.observeReply(principal, scope, reply); }
+      catch { /* 原消息无权、未接或失联只影响消息证据，不抹掉员工登记和其他事项。 */ }
+    }
+    const latest = await read();
+    return CrmMatterReplyEvidenceSchema.parse({ replyId: reply.id, revision: query.revision,
+      employeeRecord: { by: reply.recordedBy, at: reply.recordedAt }, ...stages,
+      customerConfirmation: latest.confirmation ? "employee_recorded" : "unavailable" });
   }
   list(principal: CorePrincipal, scope: CrmMatterScope, input: unknown) {
     const query = CrmMatterQuerySchema.parse(input);
@@ -218,6 +254,10 @@ export class CrmCustomerMatterService {
       if ("items" in command && command.source.activity)
         await unit.checkActivity(command.source.activity, command.source.occurredAt, command.source.channel);
       if ("action" in command && command.action === "settle" && command.activity)
+        await unit.checkActivity(command.activity, command.at);
+      if ("action" in command && command.action === "reply" && command.reply.activity)
+        await unit.checkActivity(command.reply.activity, command.reply.at, command.reply.channel);
+      if ("action" in command && command.action === "reply_confirmation")
         await unit.checkActivity(command.activity, command.at);
       const references = "items" in command ? command.items.flatMap(item => item.crmTask ? [item.crmTask] : [])
         : command.action === "progress" && command.crmTask ? [command.crmTask] : [];

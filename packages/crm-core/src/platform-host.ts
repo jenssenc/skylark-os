@@ -387,7 +387,26 @@ export function composeCrmPlatformHost<Tx extends PlatformCoreTransaction>(input
     authorize: (tx, { principal, action, purpose, scope }) => scope.objectType === "lead"
       ? leadAuthority.authorize(tx, { principal, action, purpose })
       : customerAuthority.authorize(tx, { principal, action, purpose, mutation: action === "update", customerMatter: true })
-  }));
+  }), undefined, undefined, async (principal, scope, reply) => {
+    const unavailable = { state: "unavailable" as const }, original = reply.outreach;
+    if (!original || scope.objectType === "lead" && original.contactId) return { channelAccepted: unavailable, delivered: unavailable };
+    // 复用原邮件的获权读口。各阶段独立读取，反馈缺失不能解释为未送达，更不能重发。
+    const [sent, feedback] = await Promise.allSettled([
+      scope.objectType === "lead" ? leadOutreachDelivery.read(principal, scope.objectId, original.intentId)
+        : outreachDelivery.read(principal, scope.objectId, original.intentId, { contactId: original.contactId }),
+      scope.objectType === "lead" ? outreachFeedback.queryLead(principal, scope.objectId, { intentId: original.intentId, kind: "delivered", limit: 1 })
+        : outreachFeedback.query(principal, scope.objectId, { contactId: original.contactId, intentId: original.intentId, kind: "delivered", limit: 1 })
+    ]);
+    const delivery = sent.status === "fulfilled" ? sent.value.delivery : undefined;
+    const report = feedback.status === "fulfilled" ? feedback.value.rows[0] : undefined;
+    const channelAccepted = delivery?.state === "accepted" ? { state: "verified" as const, at: delivery.finishedAt ?? undefined, reference: delivery.operationId }
+      : delivery?.state === "not_accepted" ? { state: "not_accepted" as const, at: delivery.finishedAt ?? undefined, reference: delivery.operationId }
+      : delivery ? { state: "pending" as const, reference: delivery.operationId } : unavailable;
+    const delivered = report?.report.kind === "delivered" && report.report.intentId === original.intentId
+      && (!delivery || report.report.messageId === delivery.messageId)
+      ? { state: "verified" as const, at: report.report.occurredAt, reference: report.id } : unavailable;
+    return { channelAccepted, delivered };
+  });
   const customerTasks = new CrmCustomerTaskService(createPostgresCrmCustomerTaskExecution({ database: input.database, audit: input.audit,
     verifyRenewalOn: input.verifyRenewalOn,
     authorize: (tx, request) => customerAuthority.authorize(tx, {

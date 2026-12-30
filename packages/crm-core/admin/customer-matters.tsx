@@ -11,6 +11,7 @@ import { CRM_CORE_ID, CRM_DATA_READABLE, CRM_MATTER_DATA_VERSION, CrmCustomerSch
 import { useRecordOperation } from "./record-operation";
 import { MatterTaskLink } from "./customer-matter-tasks";
 import { MatterActivityEvidence } from "./customer-matter-activity";
+import { MatterReplyEvidence } from "./customer-matter-replies";
 import { actions, dispositionNames, MatterEditor, matterTime, outcomeNames, waitingNames, type MatterCommand, type MatterEdit } from "./customer-matter-editor";
 
 type Labels = (...pair: readonly [string, string]) => string;
@@ -33,6 +34,18 @@ function Facts({ row, asOf, t, current }: { row: CrmMatter; asOf: string; t: Lab
   return <>
     <p>{t("期望结果", "Expected")} · {row.expected}</p>
     {row.source.activity && <MatterActivityEvidence reference={row.source.activity} current={current} />}
+    {row.lastReply && <>
+      <p><strong>{t("员工登记的实际答复", "Actual reply recorded by staff")}</strong> · {row.lastReply.summary}</p>
+      <p>{t("答复对象", "Recipient")} · {row.lastReply.recipient} · {row.lastReply.channel} · {matterTime(row.lastReply.at, row.timeZone)}</p>
+      <p>{t("登记人及依据", "Recorded by and evidence")} · {row.lastReply.recordedBy} · {row.lastReply.evidence}</p>
+      {row.lastReply.activity && <MatterActivityEvidence reference={row.lastReply.activity} current={current} />}
+      <MatterReplyEvidence scope={current} matterId={row.id} revision={row.revision} reply={row.lastReply} />
+      {row.lastReply.confirmation && <>
+        <p>{t("员工登记的客户确认", "Customer confirmation recorded by staff")} · {row.lastReply.confirmation.evidence}
+          {" · "}{row.lastReply.confirmation.by} · {matterTime(row.lastReply.confirmation.at, row.timeZone)}</p>
+        <MatterActivityEvidence reference={row.lastReply.confirmation.activity} current={current} />
+      </>}
+    </>}
     {row.requestedBy && <p>{t("客户期望期限", "Requested by")} · {matterTime(row.requestedBy, row.timeZone)}</p>}
     {row.state === "open" && <p>{row.checkAt <= asOf ? t("已到检查时间", "Check due") : t("下次检查", "Next check")} · {matterTime(row.checkAt, row.timeZone)}</p>}
     {row.marketingPause && <>
@@ -342,6 +355,7 @@ function MatterPanel({ scope, userId, journalKey, writable, focus, redirect }: {
           <div className="crm-uxd-row-actions"><Button onClick={() => select(selected === row.id ? undefined : row.id)}>{t("来源与历史", "Source and history")}</Button>
             {canEdit && (row.marketingPause && !row.marketingPause.released ? start("release_marketing") : row.state === "open" && start("pause_marketing"))}
             {canEdit && (row.state === "resolved" ? start("reopen") : <>{start("progress")}{start("correct")}
+              {start("reply")}{row.lastReply && !row.lastReply.confirmation && start("reply_confirmation")}
               {pending ? <>{start("reschedule")}{start("settle")}</> : <>{start("promise")}
                 {row.blocker ? <span>{t("请先在更新进度中核对阻碍，再登记解决依据。", "Review outstanding blockers before resolving.")}</span> : start("resolve")}</>}</>)}
           </div>
