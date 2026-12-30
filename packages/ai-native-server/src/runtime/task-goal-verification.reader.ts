@@ -5,6 +5,7 @@
 import type { Prisma } from '@prisma/client';
 import { z } from 'zod';
 import { callAiTaskRunnerDependency } from '@rental-os/platform-server/ai-runtime';
+import type { AiCollaborationNodeId, AiCollaborationPlan } from '@rental-os/platform-contracts/ai-collaboration';
 import type { AiGoalSpecDraft, AiPlanNodeDraft } from '@rental-os/platform-contracts/ai-goal-plan';
 import { AI_GOAL_VERIFICATION_VERSION, aiGoalCriterionNodeIndex, aiTaskGoalVerificationState, createAiGoalCriterionVerificationValidator,
   isAiTaskGoalVerification, isAiTaskGoalVerificationRead, type AiGoalCriterionEvidenceDraft,
@@ -14,7 +15,10 @@ import { aiTaskOriginalGoalPlan, aiTaskOriginalGoalSpec, isAiTaskPlanObservation
   type AiTaskPlanObservationDraft, type AiTaskPlanStepObservationDraft } from '@rental-os/platform-contracts/ai-task-plan';
 import { requestFingerprint as hash } from '@rental-os/platform-contracts/request-fingerprint';
 import { AiTaskRepositoryError } from '../task-errors';
+import { AI_CRM_RENEWAL_TEMPLATE_V1 as initialTemplate, prepareAiCollaborationPlan, verifyAiCollaborationRootTask }
+  from '../collaboration-plan';
 import { aiTaskHasUnresolvedEffects } from './task-unresolved-effects';
+import { aiTaskAssignmentCreationKey } from './task-creation-persistence.repository';
 import { evaluateThreeAxisDeliveryVerification, type LedgerSettlementEvidence, type ThreeAxisDeliveryVerificationReport,
   type DeclaredDeliveryCriterion, type ObservedDeliveryEvidence } from './goal-delivery-coordinator';
 import type { readOriginalTaskResourceUsageOn } from '../collaboration-resource-budget';
@@ -135,6 +139,66 @@ const fail = (error: unknown, delivery = false): void => {
   if (value?.code === 'AI_REVISION_CONFLICT' || delivery && value?.code === 'revision_conflict') throw changed();
 };
 
+type RootBinding = NonNullable<Parameters<typeof prepareAiCollaborationPlan>[0]['rootBinding']>;
+
+/** Reconstruct only a supported, immutable version. A dispatch stays bound to
+ * the revision that created it, including its input on every retained node. */
+async function originalMembers(tx: Prisma.TransactionClient, root: RootBinding['root'] & { planRevision: number },
+  task: RootBinding['task'] & { sceneCode: string; sceneVersion: string }) {
+  if (root.templateId !== initialTemplate.id || root.templateVersion !== initialTemplate.version
+    || task.sceneCode !== root.templateId || task.sceneVersion !== String(root.templateVersion)
+    || root.mode !== 'single' && root.mode !== 'multi') return null;
+  const { limits } = initialTemplate;
+  if (root.planRevision < 1 || root.planRevision > limits.revisions) return null;
+  let rootKey: string;
+  try { rootKey = verifyAiCollaborationRootTask(root, task); }
+  catch (error) { if (error instanceof AiTaskRepositoryError && error.code === 'AI_REVISION_CONFLICT') return null; throw error; }
+  const saved = await tx.aiCollaboration.findUnique({ where: { scopeId_id: { scopeId: root.scopeId, id: root.id } }, select: {
+    plans: { orderBy: { revision: 'asc' }, take: limits.revisions + 1, select: { revision: true, content: true, contentHash: true,
+      nodes: { orderBy: { nodeId: 'asc' }, take: limits.nodes + 1, select: {
+        nodeId: true, taskKey: true, dispatchKey: true, inputRevision: true, inputHash: true } } } },
+    dispatches: { orderBy: { nodeId: 'asc' }, take: limits.nodes + 1, select: {
+      nodeId: true, taskId: true, planRevision: true, dispatchKey: true, inputRevision: true, inputHash: true } },
+  } });
+  if (!saved || saved.plans.length !== root.planRevision || saved.dispatches.length > limits.nodes) return null;
+  const dispatches = new Map(saved.dispatches.map(d => [d.nodeId, d]));
+  if (dispatches.size !== saved.dispatches.length) return null;
+  const members = new Map<string, { taskKey: string; inputRevision: number; inputHash: string }>();
+  const dispatchedNodes = new Set<AiCollaborationNodeId>();
+  let currentPlan: AiCollaborationPlan | null = null;
+  for (const [index, version] of saved.plans.entries()) {
+    const stored = version.content as unknown as AiCollaborationPlan;
+    if (version.revision !== index + 1 || !Array.isArray(stored?.nodes) || stored.nodes.length > limits.nodes
+      || stored.nodes.some(node => !node) || hash(stored) !== version.contentHash) return null;
+    try {
+      currentPlan = prepareAiCollaborationPlan({ collaborationId: root.id, rootCreationKey: root.creationKey,
+        rootBinding: { root, task }, mode: root.mode, currentPlan, dispatchedNodes,
+        proposal: { contractVersion: stored.contractVersion, templateId: stored.templateId, templateVersion: stored.templateVersion,
+          expectedRevision: index, nodes: stored.nodes.map(({ role, roleVersion, generation, required, dependsOn }) =>
+            ({ role, roleVersion, generation, required, dependsOn })) } });
+    } catch (error) {
+      if (error instanceof AiTaskRepositoryError && ['AI_INVALID_INPUT', 'AI_REVISION_CONFLICT'].includes(error.code)) return null;
+      throw error;
+    }
+    if (hash(currentPlan) !== version.contentHash || version.nodes.length !== currentPlan.nodes.length) return null;
+    const inputs = new Map(version.nodes.map(n => [n.nodeId, n]));
+    for (const node of currentPlan.nodes) {
+      const source = inputs.get(node.nodeId), dispatch = dispatches.get(node.nodeId);
+      if (!source || source.taskKey !== node.taskKey || source.dispatchKey !== node.dispatchKey) return null;
+      if (!dispatch || dispatch.planRevision > version.revision) continue;
+      if (dispatch.planRevision !== version.revision && !dispatchedNodes.has(node.nodeId)
+        || dispatch.dispatchKey !== node.dispatchKey || dispatch.inputRevision !== source.inputRevision
+        || dispatch.inputHash !== source.inputHash || (dispatch.taskId === task.id) !== (node.taskKey === rootKey)) return null;
+      dispatchedNodes.add(node.nodeId);
+      if (version.revision === root.planRevision)
+        members.set(dispatch.taskId, { taskKey: node.taskKey, inputRevision: source.inputRevision, inputHash: source.inputHash });
+    }
+  }
+  if (!currentPlan || currentPlan.nodes.length !== dispatches.size || dispatchedNodes.size !== dispatches.size) return null;
+  if (!members.has(task.id) || members.size !== dispatches.size) return null;
+  return { members, binding: hash({ root, saved }) };
+}
+
 /** The host must reauthorize the original members and ledgers before the
  * platform checks the covered Tasks for outstanding effects. */
 async function originalFacts(tx: Prisma.TransactionClient, readOn: TaskDeliveryEvidenceSource['readOn'],
@@ -142,38 +206,53 @@ async function originalFacts(tx: Prisma.TransactionClient, readOn: TaskDeliveryE
   const { task } = plans, { taskId, revision, cursor } = task;
   const row = await tx.aiTask.findFirst({ where: access.where, select: {
     id: true, scopeId: true, revision: true, eventCursor: true, status: true,
+    ownerId: true, sceneCode: true, sceneVersion: true, inputRef: true, inputRevision: true,
+    inputHash: true, creationKey: true, creationFingerprint: true,
     collaborationDispatches: { select: { collaborationId: true }, take: 2 },
-    rootCollaborations: { select: { id: true, ownerId: true, planRevision: true, revision: true,
-      dispatches: { select: { taskId: true, nodeId: true, dispatchKey: true, inputHash: true, inputRevision: true },
-        orderBy: { nodeId: 'asc' }, take: 8 } }, take: 2 },
+    rootCollaborations: { select: { id: true, scopeId: true, scopeKind: true, rootTaskId: true, ownerId: true,
+      templateId: true, templateVersion: true, mode: true, planRevision: true, revision: true,
+      creationKey: true, creationFingerprint: true, confirmedInputHash: true }, take: 2 },
   } });
   if (!row || row.id !== taskId) throw new AiTaskRepositoryError('AI_ACCESS_DENIED');
   if (row.revision !== revision || String(row.eventCursor) !== cursor || row.status.toLowerCase() !== task.status) throw changed();
   const { scopeId } = row, [group] = row.rootCollaborations;
   if (row.rootCollaborations.length > 1 || row.collaborationDispatches.some(d => d.collaborationId !== group?.id))
     return missingFacts('incomplete');
-  const members = new Set([taskId]);
+  if (group && (access.scope.kind !== 'TENANT' || group.ownerId !== access.actorId))
+    throw new AiTaskRepositoryError('AI_ACCESS_DENIED');
+  const goal = aiTaskOriginalGoalSpec(plans);
   if (group) {
-    if (access.scope.kind !== 'TENANT' || group.ownerId !== access.actorId) throw new AiTaskRepositoryError('AI_ACCESS_DENIED');
-    const nodes = await tx.aiCollaborationPlanNode.findMany({ where: { scopeId, collaborationId: group.id,
-      planRevision: group.planRevision }, select: { nodeId: true, dispatchKey: true, inputHash: true, inputRevision: true }, take: 8 });
-    if (!nodes.length || nodes.length > 7 || nodes.length !== group.dispatches.length
-      || !nodes.every(n => group.dispatches.some(d => d.nodeId === n.nodeId && d.dispatchKey === n.dispatchKey
-        && d.inputRevision === n.inputRevision && d.inputHash === n.inputHash
-        && (d.taskId === taskId) === (n.nodeId === 'coordinator:1'))))
-      return missingFacts('incomplete');
-    for (const d of group.dispatches) members.add(d.taskId);
-    if (members.size !== nodes.length) return missingFacts('incomplete');
+    if (row.sceneCode !== task.sceneCode || row.sceneVersion !== task.sceneVersion) return missingFacts('incomplete');
+    // A published assignment binds both the original operation and the Task
+    // storage key. Legacy roots used the original operation as their Task key.
+    const assignment = goal?.assignment;
+    if (assignment ? assignment.originalKey !== group.creationKey || aiTaskAssignmentCreationKey(assignment, access) !== row.creationKey
+      : row.creationKey !== group.creationKey) return missingFacts('incomplete');
   }
+  const collaboration = group ? await originalMembers(tx, group, row) : null;
+  if (group && !collaboration) return missingFacts('incomplete');
+  const members = new Set(collaboration?.members.keys() ?? [taskId]);
   if (signal.aborted) throw unavailable();
-  const resourceOriginRunId = aiTaskOriginalGoalSpec(plans)?.budgetCeiling.resourceOriginRunId ?? null;
+  const resourceOriginRunId = goal?.budgetCeiling.resourceOriginRunId ?? null;
   const raw = structuredClone(await readOn(tx, { scopeId, task: structuredClone(task), resourceOriginRunId,
     access: structuredClone(access), signal }));
   if (raw == null) return missingFacts('unavailable');
   if (raw.scopeId !== scopeId || raw.taskId !== taskId) throw new AiTaskRepositoryError('AI_ACCESS_DENIED');
   if (raw.revision !== revision || raw.cursor !== cursor || raw.collaborationPlanRevision !== (group?.planRevision ?? null)) throw changed();
   const facts = projectFacts(raw, members);
-  const binding = hash({ scopeId, group: group ?? null, raw });
+  // The root's confirmed goal and its plan node have distinct inputs. Only
+  // children are created from node inputs, and only the host can admit them.
+  if (collaboration && members.size > 1 && facts.coverage === 'complete') {
+    if (signal.aborted) throw unavailable();
+    const children = await tx.aiTask.findMany({ where: { ...access.where, scopeId,
+      id: { in: [...members].filter(id => id !== taskId) }, sceneCode: task.sceneCode, sceneVersion: task.sceneVersion },
+      select: { id: true, creationKey: true, inputHash: true, inputRevision: true } });
+    if (children.length !== members.size - 1 || children.some(child => {
+      const node = collaboration.members.get(child.id);
+      return !node || node.taskKey !== child.creationKey || node.inputHash !== child.inputHash || node.inputRevision !== child.inputRevision;
+    })) return missingFacts('incomplete');
+  }
+  const binding = hash({ scopeId, group: collaboration?.binding ?? null, raw });
   if (facts.coverage === 'complete' && facts.operations === 'clear') {
     const { kind, tenantId, workspaceId } = access.scope;
     for (const id of members) {
