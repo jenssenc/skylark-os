@@ -56,7 +56,8 @@ export function WorkspacePanel({ open, onClose, label, id, panel, children, head
   open: boolean; onClose: () => void; label: string; id: string; panel: ReactNode; children: ReactNode; header?: ReactNode;
   defaultWidth?: number; minWidth?: number; maxWidth?: number; storageKey?: string;
 }) {
-  const root = useRef<HTMLDivElement>(null), pane = useRef<HTMLDivElement>(null), headerSlot = useRef<HTMLDivElement>(null);
+  const root = useRef<HTMLDivElement>(null), headerSlot = useRef<HTMLDivElement>(null);
+  const dock = useRef<HTMLDivElement>(null), pane = useRef<HTMLDivElement>(null);
   const sharedFrame = header != null;
   const viewport = useRef<MediaQueryList | null>(null), stopResize = useRef<(() => void) | null>(null);
   const [narrow, setNarrow] = useState(false);
@@ -121,7 +122,8 @@ export function WorkspacePanel({ open, onClose, label, id, panel, children, head
       }
       if (event.key === "Escape") {
         event.preventDefault();
-        if (sharedFrame && !narrow && pane.current?.contains(document.activeElement)) trigger?.focus({ preventScroll: true });
+        // 分隔条与正文一起变为 inert；从主区收起时则保留原输入焦点。
+        if (sharedFrame && !narrow && dock.current?.contains(document.activeElement)) trigger?.focus({ preventScroll: true });
         onClose();
         return;
       }
@@ -138,7 +140,7 @@ export function WorkspacePanel({ open, onClose, label, id, panel, children, head
     document.addEventListener("keydown", keys);
     return () => {
       document.removeEventListener("keydown", keys);
-      if (!movesFocus && !pane.current?.contains(document.activeElement)) return;
+      if (!movesFocus && !dock.current?.contains(document.activeElement)) return;
       const restore = sharedFrame ? trigger : previous instanceof HTMLElement ? previous : undefined;
       if (restore?.isConnected) restore.focus({ preventScroll: true });
     };
@@ -189,7 +191,7 @@ export function WorkspacePanel({ open, onClose, label, id, panel, children, head
     className={`workspace-panel-host${sharedFrame ? " is-embedded" : ""}${open ? " is-open" : ""}${narrow ? " is-sheet" : ""}${resizing ? " is-resizing" : ""}`}>
     <div className="workspace-panel-content" inert={open && narrow || undefined}>{children}</div>
     {open && narrow && <div className="workspace-panel-scrim" aria-hidden="true" onClick={onClose} />}
-    <div className="workspace-panel-dock" inert={!open || undefined} aria-hidden={!open || undefined}>
+    <div ref={dock} className="workspace-panel-dock" inert={!open || undefined} aria-hidden={!open || undefined}>
       {!narrow && <div role="separator" aria-orientation="vertical" aria-controls={id} aria-label={resizeLabel} title={resizeLabel}
         aria-valuemin={minWidth} aria-valuemax={Math.round(dynamicMax)} aria-valuenow={effectiveWidth} tabIndex={open ? 0 : -1}
         className="workspace-panel-resizer" data-resizing={resizing || undefined}
