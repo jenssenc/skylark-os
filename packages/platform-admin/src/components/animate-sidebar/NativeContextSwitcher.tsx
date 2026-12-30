@@ -13,12 +13,16 @@ export interface ShellContextGroup {
   options: ShellContextOption[]; value: string; label: string;
   onChange: (id: string) => void | Promise<void>;
 }
+// 原宿主命令成功时无返回值。外壳在确认取消或复权失败时显式返回 false，保留移动抽屉。
+type PickerGroup = Omit<ShellContextGroup, "onChange"> & {
+  onChange: (id: string) => void | boolean | Promise<void | boolean>;
+};
 export function NativeContextSwitcher({ title, fullTitle = title, subtitle, brand, platformLogo, brandUnframed, compact = true, options, value, label, onChange, onError, secondary }: {
   title: string; fullTitle?: string; subtitle: string; brand: ReactNode; platformLogo?: boolean; brandUnframed?: boolean; compact?: boolean;
   options: ShellContextOption[]; value: string; label: string;
-  onChange: (id: string) => void | Promise<void>; onError?: () => void;
+  onChange: PickerGroup["onChange"]; onError?: () => void;
   /** 当前 Core 的空间组；宿主提供原受权切换，不把空间当作另一个 Core。 */
-  secondary?: ShellContextGroup;
+  secondary?: PickerGroup;
 }) {
   const { isMobile, state, setOpenMobile } = useSidebar();
   const [switching, setSwitching] = useState(false), switchingNow = useRef(false);
@@ -33,10 +37,10 @@ export function NativeContextSwitcher({ title, fullTitle = title, subtitle, bran
       <span className="rental-workspace-tenant-name" title={fullTitle}>{platformLogo && (title === ADMIN_BRAND_NAME || title === ADMIN_BRAND_NAME_EN) ? <img className="tenant-wordmark" src="/brand/skylark-wordmark-black.svg" alt={title} /> : title}</span>
       <span className="rental-workspace-name" title={subtitle}>{subtitle}</span>
     </span> : <div className="grid flex-1 text-left text-sm leading-tight"><span className="truncate font-medium" title={fullTitle}>{title}</span><span className="truncate text-xs">{subtitle}</span></div>}</>;
-  const change = async (group: ShellContextGroup, id: string) => {
+  const change = async (group: PickerGroup, id: string) => {
     if (id === group.value || switchingNow.current || !group.options.some(option => option.id === id)) return;
     switchingNow.current = true; setSwitching(true);
-    try { await group.onChange(id); setOpenMobile(false); }
+    try { if (await group.onChange(id) !== false) setOpenMobile(false); }
     catch { onError?.(); }
     finally { switchingNow.current = false; setSwitching(false); }
   };

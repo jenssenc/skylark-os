@@ -1,6 +1,8 @@
 # 公共后台
 
-[业务与空间切换](src/components/animate-sidebar/BusinessSpaceSwitcher.tsx)只预览当前目录。切换空间由[公共外壳](src/PlatformShell.tsx)核对目标、未保存输入和正在办理的操作，确认后交原宿主。结果不明时仅可重新核对当前身份和空间或退出。重新核对不会再次提交切换。
+[业务与空间切换](src/components/animate-sidebar/BusinessSpaceSwitcher.tsx)只预览当前目录。切换业务按实际获权菜单定位，停新时可进入已登记的独立原记录页。租户级业务和停新业务不提供经营空间切换。切换空间由[公共外壳](src/PlatformShell.tsx)核对目标、未保存输入和正在办理的操作，确认后交原宿主。结果不明时仅可重新核对当前身份和空间或退出。重新核对不会再次提交切换。
+
+方向键向右进入空间列表，向左返回原业务。定制导航复用[原切换器](src/components/animate-sidebar/NativeContextSwitcher.tsx)时，取消或复权失败返回 `false` 可保留移动抽屉；原宿主命令成功时仍可不返回值。
 
 [未发送的目标](src/features/workbench/WorkspaceGoals.tsx)仅在本标签页内存中保留。只有原切换成功、同一成员进入指定空间且会话代次符合预期时才暂存。返回相同业务和空间组合后，重新核对目录授权及岗位技能版本，不覆盖新输入。刷新、退出或身份变化会清除。表单、会话、附件和业务引用不随目标迁移。
 

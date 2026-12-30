@@ -6,7 +6,7 @@ import { Breadcrumb } from "antd";
 import { useCallback, useContext, useEffect, useMemo, useRef, useState, type ComponentProps, type ReactNode } from "react";
 import { PlatformApplicationContext, type PlatformAgentDraftTarget } from "./application-context";
 import { matchRoutes, useLocation, useNavigate } from "react-router-dom";
-import { coreBreadcrumbEntries, coreNavigationEntries, coreOriginalReadPage, corePageKey, corePageText, type CoreRegisteredPage, type CoreScopeReference } from "@rental-os/core-contracts";
+import { coreAccessiblePage, coreBreadcrumbEntries, coreNavigationEntries, corePageKey, corePageText, type CoreRegisteredPage, type CoreScopeReference } from "@rental-os/core-contracts";
 import { BusinessShell } from "./components/BusinessShell";
 import { inspectSessionDrafts } from "./components/UnsavedChangesGuard";
 import { filterNavigationSections, NativeNavigation, type ShellNavigationSection } from "./components/animate-sidebar/NativeNavigation";
@@ -567,21 +567,29 @@ function ShellContents({ children, brandName, brand, publicSections, pages = noP
   // 独立读页保留同一业务的获权菜单，不因此授予切换空间或新办的权限。
   const canOpenPage = (page: CoreRegisteredPage<CoreRouteComponent>) => pages.get(page.key) === page
     && (page.definition.purpose === "original_read" ? cores.canReadPage(page) : cores.canAccess(page.coreId, page.definition.permissions));
+  // 菜单保留原登记键，但路径可能已经指向独立读页。消息和业务切换都核实际目标。
+  const menuTarget = useCallback((entry: typeof entries[number]) => {
+    const page = pages.get(entry.key);
+    const target = page && cores.data && coreAccessiblePage(pages, cores.data, page);
+    return target?.path === entry.path ? target : undefined;
+  }, [pages, cores.data]);
   const selectedCoreId = registered
     ? canOpenPage(registered) ? registered.coreId : undefined
     : permittedCoreIds.includes(preference.coreId ?? "") ? preference.coreId : permittedCoreIds[0];
   const selectedCore = cores.data?.cores.find(entry => entry.core.id === selectedCoreId)?.core;
-  const selectedWorkspace = selectedCoreId ? coreWorkspaces?.[selectedCoreId] : undefined;
   const multipleCores = useMemo(() => new Set([...pages.values()].map(page => page.coreId)).size > 1, [pages]);
   const corePicker = !session.user?.isSaasAdmin && (coreWorkspaces !== undefined || multipleCores);
   const sidebarPicker = corePicker && !layout?.navigation;
   const businessChoices: BusinessChoice[] = corePicker ? permittedCoreIds.flatMap(id => {
     const core = cores.data?.cores.find(item => item.core.id === id)?.core;
-    if (!core || !cores.canAccess(id, [])) return [];
+    if (!core || !cores.isCurrent(id)) return [];
     const display = businessPresentation?.[id];
+    // 有原读页的业务仍可定位。经营空间切换仅属于已准入的容器型业务。
+    const workspaces = core.scope.kind === "container" && cores.canAccess(id, []) ? coreWorkspaces?.[id] : undefined;
     return [{ id, name: display?.name ?? core.name, icon: display?.icon ?? <AnimatedIcon name="layers" />,
-      workspaces: coreWorkspaces?.[id], tenantWide: core.scope.kind === "tenant" }];
+      workspaces, tenantWide: core.scope.kind === "tenant" }];
   }) : [];
+  const selectedWorkspace = businessChoices.find(item => item.id === selectedCoreId)?.workspaces;
   const latestBusinesses = useRef(businessChoices);
   latestBusinesses.current = businessChoices;
   const goalShelf = useContext(WorkspaceGoalContext);
@@ -618,13 +626,11 @@ function ShellContents({ children, brandName, brand, publicSections, pages = noP
   const composerBusiness = agent && preset && !demo && !conversationId && !taskId && !admissionKey
     && capabilitySource.isCurrent(preset) ? businessChoices.find(item => item.id === preset.coreId) : undefined;
   const composerWorkspace = composerBusiness?.workspaces?.options.find(option => option.id === composerBusiness.workspaces?.value);
-  // 菜单保留原登记键，但停新后路径可能已指向独立读页。只让实际消息页承接原消息源。
   const inboxEntries = useMemo(() => entries.flatMap(entry => {
-    const page = pages.get(entry.key);
-    if (page?.definition.workEntry?.kind !== "notifications") return [];
-    const target = page.path === entry.path ? page : coreOriginalReadPage(pages, page);
-    return target?.path === entry.path ? [target] : [];
-  }), [entries, pages]).filter(canOpenPage);
+    if (pages.get(entry.key)?.definition.workEntry?.kind !== "notifications") return [];
+    const target = menuTarget(entry);
+    return target ? [target] : [];
+  }), [entries, pages, menuTarget]).filter(canOpenPage);
   const notificationEntry = notifications.center && inboxEntries.find(entry => entry.definition.workEntry?.kind === "notifications"
     && entry.coreId === notifications.center?.coreId && entry.definition.id === notifications.center?.pageId);
   const inboxEntry = notificationEntry || inboxEntries.find(entry => entry.coreId === selectedCoreId) || inboxEntries[0];
@@ -818,14 +824,16 @@ function ShellContents({ children, brandName, brand, publicSections, pages = noP
   const canPlatformSettings = canManagePublicResource(session.user, "saas", "system:params:manage");
   const billingPermission = saas ? "system:tenant:subscription:manage" : "rental-os:subscription:view";
   const coreSwitch = (coreId: string) => {
-    const available = entries.filter(entry => entry.coreId === coreId &&
-      cores.canAccess(coreId, pages.get(entry.key)?.definition.permissions ?? []));
-    if (!available.length) return;
+    const available = entries.filter(entry => {
+      const page = entry.coreId === coreId && menuTarget(entry);
+      return page && canOpenPage(page);
+    });
+    if (!available.length) return false;
     if (!agent) {
       // 导航可能被未保存表单拦下。只有路由真正切换后，才由 registered 更新菜单偏好。
       const target = available.find(entry => entry.path === preference.paths[coreId]) ?? available[0];
-      if (target) navigate(target.path);
-      return;
+      navigate(target.path);
+      return true;
     }
     setPreference(previous => {
       if (previous.coreId === coreId) return previous;
@@ -833,6 +841,7 @@ function ShellContents({ children, brandName, brand, publicSections, pages = noP
       try { window.sessionStorage.setItem(preferenceKey, JSON.stringify(next)); } catch { /* 偏好不可写不影响原授权导航。 */ }
       return next;
     });
+    return true;
   };
   const switchingSpace = useRef(false);
   const [spacePhase, setSpacePhase] = useState<"switching" | "unknown" | "checking">();
@@ -856,17 +865,14 @@ function ShellContents({ children, brandName, brand, publicSections, pages = noP
   }
   const chooseBusiness = async (id: string, space?: string) => {
     const current = () => {
-      if (!sameDraftSession() || draftRoute.current !== draftOrigin || !cores.isCurrent(id) || !cores.canAccess(id, [])) return;
+      if (!sameDraftSession() || draftRoute.current !== draftOrigin || !cores.isCurrent(id) || (space && !cores.canAccess(id, []))) return;
       return latestBusinesses.current.find(item => item.id === id);
     };
     const target = current();
     if (!target || newTaskPending || spacePhase || switchingSpace.current) return false;
     const group = target.workspaces;
     if (space && !group?.options.some(option => option.id === space)) return false;
-    if (!space || group?.value === space) {
-      coreSwitch(id);
-      return true;
-    }
+    if (!space || group?.value === space) return coreSwitch(id);
     if (!group) return false;
     const forms = inspectSessionDrafts();
     if (!forms.ready) {
@@ -953,9 +959,8 @@ function ShellContents({ children, brandName, brand, publicSections, pages = noP
     if (sameDraftSession()) { setSpacePhase("unknown"); return false; }
     return true;
   };
-  const workspaceSwitch = selectedWorkspace && selectedCoreId ? { ...selectedWorkspace, onChange: async (id: string) => {
-    await chooseBusiness(selectedCoreId, id);
-  } } : undefined;
+  const workspaceSwitch = selectedWorkspace && selectedCoreId ? { ...selectedWorkspace,
+    onChange: (id: string) => chooseBusiness(selectedCoreId, id) } : undefined;
   const demoStage = demoController.phase === "verified" ? 2 : demoController.phase === "awaiting_approval" ? 1 : 0;
   const nonAgentSelectedKey = agent ? "" : (runList || runDetail) && adminSections.some(section => section.routes.some(route => route.path === runListPath))
     ? runListPath : current?.path ?? publicPathname;
@@ -1207,8 +1212,8 @@ function ShellContents({ children, brandName, brand, publicSections, pages = noP
       subtitle={[selectedCore?.name, selectedWorkspace?.options.find(option => option.id === selectedWorkspace.value)?.name
         ?? (selectedCore?.scope.kind === "tenant" ? t("整个企业") : undefined)].filter(Boolean).join(" · ") || t("管理后台")}
       brand={brand} brandUnframed={brandIcon.isPlatformMark} compact label={t("业务 Core")} value={selectedCoreId ?? ""}
-      options={permittedCoreIds.map(id => ({ id, name: cores.data!.cores.find(entry => entry.core.id === id)!.core.name }))}
-      onChange={async id => { await chooseBusiness(id); }} secondary={workspaceSwitch} onError={notifyWorkspaceFailure} />
+      options={businessChoices.map(({ id, name }) => ({ id, name }))}
+      onChange={id => chooseBusiness(id)} secondary={workspaceSwitch} onError={notifyWorkspaceFailure} />
       : (sidebarPicker ? undefined : contextSwitcher) ?? <NativeContextSwitcher title={saas || platformIdentity ? displayBrandName : session.tenant?.tenantName || displayBrandName}
       subtitle={platformIdentity ? session.tenant!.tenantName : t(saas ? "平台管理面" : "管理后台")}
       brand={brand} platformLogo={brandIcon.isPlatformMark && brandName === ADMIN_BRAND_NAME} brandUnframed={brandIcon.isPlatformMark} compact options={[]} value="" label={t("业务 Core")} onChange={() => undefined} />}
