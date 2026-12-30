@@ -247,6 +247,18 @@ export function createPrismaOriginalCommitOperationSource<Output>(
         || aiStepActionId(access.scope, task.id, definition.registrationRef) !== step.actionId)
         throw new CapabilityChannelError('AI_REVISION_CONFLICT', '原步骤登记的工具、版本或动作键不一致');
       const goal = original.goalPlan;
+      // Explicit read locators must match the immutable published version.
+      // Task/Step CAS revisions may advance after commit; historical reads do
+      // not use today's waterline or active-plan authority as a new read gate.
+      const version = reference.planVersion;
+      if (reference.planRevision !== undefined && reference.planRevision !== goal?.graph.planRevision
+        || version !== undefined && (!isAiTaskPlanVersion(version) || !goal
+          || version.taskId !== original.taskId || version.runId !== original.runId
+          || version.publishedTaskRevision !== original.taskRevision
+          || version.planRevision !== goal.graph.planRevision
+          || version.parentPlanRevision !== goal.graph.parentPlanRevision || version.parentRunId !== goal.graph.parentRunId
+          || version.planHash !== saved.planHash || version.goalPlanHash !== requestFingerprint(goal)))
+        throw new CapabilityChannelError('AI_REVISION_CONFLICT', '读取引用的发布版本与原保存计划不一致');
       if (goal) {
         const node = goal.graph.nodes.find(item => item.id === goal.graph.executionNodeIds[step.sequence - 1]);
         if (goal.goal.frozenScope.tenantId !== access.scope.tenantId || goal.goal.frozenScope.workspaceId !== access.scope.workspaceId
