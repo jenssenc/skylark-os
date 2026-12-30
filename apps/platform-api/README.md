@@ -2,7 +2,9 @@
 
 已有公共租户账号的客户身份可沿 [client-main](src/client-main.ts) 显式选择：构建后运行 `npm run start:client -w @rental-os/platform-api`，或在受信宿主贡献中登记 `clientIdentity`。使用原数据库和请求生命周期，默认 `start` 不开放客户 HTTP；不自动建号、授 Core 或迁移。实际账户范围、五项 HTTP、客户业务准入及未接浏览器端口见[公共客户身份](../../packages/platform-server/src/modules/client-auth/README.md)。
 
-首次自部署从[零 Core 安装、首次登录与选装导航](../../scripts/ops/self-host/README.md#从零开始自部署)开始；发行接手见[公开顺序](../../scripts/ops/deployment/README.md#自部署开源版发行接手)。本页含当前源码候选及历史固定验证，二者不能代替已发布 Tag/资产。当前 PostgreSQL 17 公共数据版本 `0.2.0`、完整迁移集合与摘要由[唯一数据计划](src/platform-data.ts)提供，模型定义由[同源 schema](prisma/schema.prisma)提供；新装使用[独立空 schema 初始迁移](prisma/migrations/20261219000000_pg_public_foundation/migration.sql)。下述 `0.1.x` 候选份数与版本映射为历史来源，原 MySQL 8.4 已归档；部署前按所选提交读取，不手填文档中的历史计数。
+首次自部署从[零 Core 安装、首次登录与选装导航](../../scripts/ops/self-host/README.md#从零开始自部署)开始；发行接手见[公开顺序](../../scripts/ops/deployment/README.md#自部署开源版发行接手)。本页含当前源码候选及历史固定验证，二者不能代替已发布 Tag/资产。当前 PostgreSQL 17 公共数据版本 `0.2.1`、完整迁移集合与摘要由[唯一数据计划](src/platform-data.ts)提供，模型定义由[同源 schema](prisma/schema.prisma)提供；新装使用[独立空 schema 初始迁移](prisma/migrations/20261219000000_pg_public_foundation/migration.sql)和[本人通知增量](prisma/migrations/20261231000000_pg_personal_notifications/migration.sql)。下述 `0.1.x` 候选份数与版本映射为历史来源，原 MySQL 8.4 已归档；部署前按所选提交读取，不手填文档中的历史计数。
+
+旧版 `0.2.0` 仅含初始迁移。升级须先核原账、备份和恢复方案，再按同版部署锁追加增量；未核增量不启用新版。处理状态随原通知清理，操作收据和停止记录独立保留。恢复时须配对恢复送达账、状态和收据，不能删收据重发。选装 AI 或 MCP 时逐包核其平台数据前置与实际组合，旧版仍按原合同核验。
 
 历史公共数据候选 `0.1.14` 在固定第18基线后追加[第19份外部系统接入迁移](https://github.com/JinPen-G/Zelo/blob/4889d53b63003f48fa1604756eeab62a2d4ba7a2/apps/platform-api/prisma/migrations/20261129040000_public_external_integrations/migration.sql)，共75个公共模型、19份前进SQL。新组合为AI数据包 `0.2.16` / SDK `0.2.17`、MCP `0.1.7`，均拒绝未知公共数据 `0.1.15`；前18份SQL及旧发行兼容范围不变。新表存在不启用外发或SSO，所有能力仍由 selected 宿主显式装配。[服务身份](../../packages/platform-server/src/modules/service-identities/README.md) · [Webhook与SMTP](../../packages/platform-server/src/modules/integrations/README.md) · [企业联邦登录](../../packages/platform-server/src/modules/federation/README.md)。
 
@@ -314,7 +316,7 @@ node scripts/prepare-platform-public-ai.cjs --repo . --repository https://github
 
 默认零 Core 的数据库仍沿原 `onModuleInit` 可选连接和 `onModuleDestroy` 断开。所选宿主若需统一等待权限登记及在途请求，可在任何生命周期钩子开始前调用 `PlatformDatabaseClient.manageLifecycle`，绑定唯一实际宿主。数据库自己的 init/destroy 随后只委托该宿主，接管者在 HTTP dispose 后的 shutdown 断开同一池；重复绑定同一对象保持原归属，其他对象或晚到的接管拒绝。[公共数据库接点](src/database.ts) · [单工单实际接管](../example-tickets-api/src/lifecycle.ts)
 
-Client 输出在本宿主 `generated/client`，运行产物从同一宿主目录读取。公共构建消费 `platform-contracts`、`platform-server` 和标准 `core-contracts` / `core-host` / `platform-core-host`。当前 schema 的75个模型均属平台，在原41模型后新增7个自动化模型、10个经营模型、4个协作引用模型和13个外部系统接入模型；原41模型包含6个 Core 授权/绑定及原收据表、2个统一期限表、5个订阅办理表、2个基础集成表、2个官方日历来源表、2个文件/上传表、2个通知表、1个异步任务表、3个邀请/客服邮件表、1个官网演示申请表和1个公共限流桶表。当前 PostgreSQL 17 公共数据版本为 `0.2.0`，独立初始迁移摘要由数据计划固定；文件、通知与任务的原字段、唯一键、清理收据及外键保留。官网演示申请、SaaS预约列表和租户筛选预设已由公共模块挂载。匿名预约使用公共持久限流桶，完整Rental组合继续其原表与计数。[预约接入](../../packages/platform-server/src/modules/demo-requests/README.md) · [筛选预设](../../packages/platform-server/src/modules/platform-tools/README.md#筛选预设)。命令是否可执行取决于当前环境许可。
+Client 输出在本宿主 `generated/client`，运行产物从同一宿主目录读取。公共构建消费 `platform-contracts`、`platform-server` 和标准 `core-contracts` / `core-host` / `platform-core-host`。当前 schema 的77个模型均属平台，在原41模型后新增7个自动化模型、10个经营模型、4个协作引用模型、13个外部系统接入模型和2个本人通知处理模型；原41模型包含6个 Core 授权/绑定及原收据表、2个统一期限表、5个订阅办理表、2个基础集成表、2个官方日历来源表、2个文件/上传表、2个通知表、1个异步任务表、3个邀请/客服邮件表、1个官网演示申请表和1个公共限流桶表。当前 PostgreSQL 17 公共数据版本为 `0.2.1`，初始和增量迁移摘要由数据计划固定；文件、通知与任务的原字段、唯一键、清理收据及外键保留。官网演示申请、SaaS预约列表和租户筛选预设已由公共模块挂载。匿名预约使用公共持久限流桶，完整Rental组合继续其原表与计数。[预约接入](../../packages/platform-server/src/modules/demo-requests/README.md) · [筛选预设](../../packages/platform-server/src/modules/platform-tools/README.md#筛选预设)。命令是否可执行取决于当前环境许可。
 
 新公共库按 `npm run prisma:migrate:deploy -w @rental-os/platform-api` 应用本链。**不能把本基线套在已有 Rental 组合库**，已有库切换须先按原迁移来源和数据所有权演练兼容迁移。
 

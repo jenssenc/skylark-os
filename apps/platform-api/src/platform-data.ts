@@ -7,13 +7,14 @@ import { postgresStructureFromMigrations, readPostgresPhysicalData, extendPostgr
   type PostgresForeignKeyExtension } from "@rental-os/platform-core-host";
 import type { CorePostgresDataPlan } from "@rental-os/core-host/postgres-deployment";
 
-export const PUBLIC_PLATFORM_DATA_VERSION = "0.2.0";
+export const PUBLIC_PLATFORM_DATA_VERSION = "0.2.1";
 const migrations = [
-  { id: "platform.foundation", name: "20261219000000_pg_public_foundation", sha256: "9fb8987c2ffaae6898b09ea70a3cb2a54b8413cfecfd781683327601e61c5c93" }
+  { id: "platform.foundation", name: "20261219000000_pg_public_foundation", sha256: "9fb8987c2ffaae6898b09ea70a3cb2a54b8413cfecfd781683327601e61c5c93" },
+  { id: "platform.personal-notifications", name: "20261231000000_pg_personal_notifications", sha256: "fbbf4ac095642337d2452f4c8433966eb31b23401dda1fe41a64655490126136" }
 ] as const;
 const baseDataContract = CoreDataContractSchema.parse({
   version: PUBLIC_PLATFORM_DATA_VERSION,
-  readable: { minInclusive: "0.2.0", maxExclusive: "0.3.0" },
+  readable: { minInclusive: PUBLIC_PLATFORM_DATA_VERSION, maxExclusive: "0.3.0" },
   migrations: migrations.map(migration => ({
     id: migration.id,
     file: `prisma/migrations/${migration.name}/migration.sql`,

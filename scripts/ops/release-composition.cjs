@@ -21,6 +21,14 @@ const MCP_MANIFEST = "data-contribution.json";
 const MCP_SQL = /^postgres-[a-z0-9-]+\.sql$/u;
 const CAPABILITY_ROOTS = { "ai-native": "packages/ai-native-data/", mcp: "packages/mcp-server/" };
 // 仅接受逐版核定的 PG 原件。旧发行的 schema、迁移及来源材料保持同一组摘要。
+// 离线发行核验不加载宿主 SDK。保留 PG 原锁，只认可同版清单中的完整有序前缀。
+const PG_PLATFORM_MIGRATIONS = [
+  { id: "platform.foundation", file: "prisma/migrations/20261219000000_pg_public_foundation/migration.sql",
+    sha256: "9fb8987c2ffaae6898b09ea70a3cb2a54b8413cfecfd781683327601e61c5c93" },
+  { id: "platform.personal-notifications", file: "prisma/migrations/20261231000000_pg_personal_notifications/migration.sql",
+    sha256: "fbbf4ac095642337d2452f4c8433966eb31b23401dda1fe41a64655490126136" },
+];
+const PG_PLATFORM_MIGRATION_COUNT = new Map([["0.2.0", 1], ["0.2.1", 2]]);
 const POSTGRES_AI_ASSETS = [
   ["prisma-public/schema.prisma", "6576f1c843fdef4068fad22adcdb3c59b1b06cad677dc2d5d6274e913c872072"],
   ["prisma-public/20261219000000-pg-initial.sql", "163ec517537ec038858f1d44f260380010728e097644f14fc9e0cf341572d29c"],
@@ -316,8 +324,11 @@ function verifyDeployment(files, deployment, lock, capabilities, digests, phased
       : { id: "rental.20261127000000-ai-extension", file: "prisma/ai-extension/20261127000000-initial.sql",
       sha256: "11954e36e6553b70d8613d5b4f00f44f7a2bb3abbf16b758919a331e87e4d86b", source: lock.cores[0].manifest.source };
     const rentalRange = FRESH_RENTAL_DATA_RANGES.get(lock.cores[0].manifest.data.version);
-    requireEvidence(rentalRange && (!postgres || lock.cores[0].manifest.data.version === "0.2.0"
-      && lock.platform.data.version === "0.2.0"), "v2 后置扩展不支持所选 Rental 或平台数据版本");
+    const platform = lock.platform.data, count = PG_PLATFORM_MIGRATION_COUNT.get(platform.version);
+    requireEvidence(rentalRange && (postgres ? lock.cores[0].manifest.data.version === "0.2.0" && count !== undefined
+      && isDeepStrictEqual(platform.readable, { minInclusive: platform.version, maxExclusive: "0.3.0" })
+      && isDeepStrictEqual(platform.migrations, PG_PLATFORM_MIGRATIONS.slice(0, count))
+      : !count), "v2 后置扩展不支持所选 Rental 或平台数据版本、迁移链");
     const prerequisites = { core: { version: rentalRange,
       migration: postgres ? { id: "rental.20261219000000-pg-initial", sha256: "ba367a7a49c15b151b0a771a06f51b88f7be0b61b6776370a207b84dee79283d" }
         : { id: "rental.20261119030000-initial", sha256: "59e69aadf4db0138561ec9233955941da32a2f27f576583bd7915b9f1a7d05ae" } },

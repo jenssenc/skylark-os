@@ -996,9 +996,40 @@ model NotificationSendLog {
   sentAt       DateTime?
   createdAt    DateTime  @default(now())
 
+  personalStates PersonalNotificationState[]
+
   @@index([tenantId, businessType, businessId])
   @@index([tenantId, templateCode, createdAt])
   @@index([tenantId, status, createdAt])
+  @@index([tenantId, targetName, sentAt, id], map: "NotificationSendLog_personal_sent_idx")
+}
+
+/// 仅保存原消息的本人处理状态。由原送达记录级联清理，不能改变投递结果。
+model PersonalNotificationState {
+  notificationId String
+  notification   NotificationSendLog @relation(fields: [notificationId], references: [id], onDelete: Cascade)
+  tenantId       String
+  userId         String
+  isRead         Boolean
+  archived       Boolean
+  revision       Int
+  updatedAt      DateTime
+
+  @@id([notificationId, tenantId, userId])
+  @@map("personal_notification_states")
+}
+
+/// 无正文的本人原操作收据。清理通知不删除收据或停止围栏。
+model PersonalNotificationOperation {
+  tenantId    String
+  userId      String
+  operationId String   @db.VarChar(36)
+  requestHash String   @db.VarChar(64)
+  receipt     Json
+  createdAt   DateTime
+
+  @@id([tenantId, userId, operationId])
+  @@map("personal_notification_operations")
 }
 
 model ExternalAdapterLog {

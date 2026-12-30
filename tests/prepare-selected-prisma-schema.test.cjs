@@ -77,9 +77,9 @@ Module._load = function(name, ...rest) {
   const api = require(path.join(fixture, script));
   const prepared = [];
   const expected = {
-    platform: { models: 75, enums: 14, sha256: "031930eb884d81352d211b4c8cdc22f33e24e99a1827788d0b80474b2fc61c9a" },
-    rental: { models: 196, enums: 19, sha256: "e06bf2c10f05ab377b627ba85a533b7169f3f4a623aba1712f759c0afcfc8d4e" },
-    "rental-ai": { models: 282, enums: 35, sha256: "901eead5ad4c515fa82366533cbe84032cfb29d30ede0fd0c877a473f1288f16" },
+    platform: { models: 77, enums: 14, sha256: "62c3a23c6693226ec2909f589311a9beb73b79d386be4329c19f21b64950fb28" },
+    rental: { models: 198, enums: 19, sha256: "0a97675fd1e9271f8de942170cf666e21146f45b37f58298beda72034694624e" },
+    "rental-ai": { models: 284, enums: 35, sha256: "6660dec67f47494d470a3c4c186186db3417f4f731f2f7b19cc912a3a6e132da" },
   };
   const sourceFiles = [
     "packages/core-contracts/src/prisma.ts", "packages/core-contracts/src/manifest.ts",
