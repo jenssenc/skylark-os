@@ -1,6 +1,8 @@
-/** 工作台只读CRM原本人待办和客户查询，不扩大成员/负责人范围，不按名字连接其他Core对象。 */
+/** 工作台只读CRM原本人待办、承诺和客户查询，不扩大成员/负责人范围，不按名字连接其他Core对象。 */
 import type { CoreWorkSource, CoreWorkItem } from "@rental-os/platform-admin/core";
-import { CRM_CORE_ID, CrmCustomerPageSchema, CrmPendingTaskPageSchema, CrmPendingTaskQuerySchema } from "@rental-os/crm-core/contracts";
+import { CRM_CORE_ID, CrmCustomerPageSchema, CrmPendingTaskPageSchema, CrmPendingTaskQuerySchema,
+  CrmPromiseInboxQuerySchema, CrmPromiseInboxPageSchema, CrmLeadPromiseInboxPageSchema } from "@rental-os/crm-core/contracts";
+import { crmMatterLocation } from "./matter-location";
 
 export function createCrmWorkSources(): readonly CoreWorkSource[] {
   return [{ id: "pending-tasks", coreId: CRM_CORE_ID, pageId: "my-tasks", kind: "tasks", pagination: "cursor",
@@ -15,7 +17,26 @@ export function createCrmWorkSources(): readonly CoreWorkSource[] {
           : { coreId: CRM_CORE_ID, pageId: "customer-opportunity", params: { customerId: item.customerId, opportunityId: item.parentId } } })),
         hasMore: !!result.next, nextCursor: result.next ? JSON.stringify(result.next) : undefined };
     }
-  }, { id: "customers", coreId: CRM_CORE_ID, pageId: "customers", kind: "search",
+  }, ...(["customer", "lead"] as const).map((objectType): CoreWorkSource => {
+    const lead = objectType === "lead", path = lead ? "/lead-promises/query" : "/customer-promises/query";
+    return { id: lead ? "lead-promises" : "customer-promises", coreId: CRM_CORE_ID,
+      pageId: lead ? "lead-matter" : "customer-matter", kind: "tasks", pagination: "cursor",
+      label: { default: lead ? "线索待答复" : "客户待答复", translations: { "en-US": lead ? "Lead commitments" : "Customer commitments" } },
+      reads: [{ path, method: "post" }],
+      load: async ({ request, signal, cursor, limit, locale }) => {
+        const data = CrmPromiseInboxQuerySchema.parse({ filter: "pending", after: cursor ? JSON.parse(cursor) : undefined,
+          limit: Math.min(limit, 50) });
+        const response = await request(path, { method: "post", data, signal });
+        const result = lead ? CrmLeadPromiseInboxPageSchema.parse(response) : CrmPromiseInboxPageSchema.parse(response);
+        return { items: result.rows.map((row): CoreWorkItem => ({ id: row.id,
+          title: "leadName" in row ? row.leadName : row.customerName,
+          description: ((locale === "en-US" ? "Due " : "答复期限 ") + new Date(row.dueAt).toLocaleString(locale, { timeZone: row.timeZone })
+            + " " + row.timeZone + " · " + row.reply).slice(0, 500),
+          to: crmMatterLocation("leadId" in row ? { objectType: "lead", objectId: row.leadId }
+            : { objectType: "customer", objectId: row.customerId }, row.id, row.revision) })),
+          hasMore: Boolean(result.next), nextCursor: result.next ? JSON.stringify(result.next) : undefined };
+      } };
+  }), { id: "customers", coreId: CRM_CORE_ID, pageId: "customers", kind: "search",
     label: { default: "客户", translations: { "en-US": "Customers" } },
     reads: [{ path: "/customers/query", method: "post" }],
     load: async ({ request, signal, query, offset, limit }) => {

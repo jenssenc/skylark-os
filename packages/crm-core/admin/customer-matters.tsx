@@ -9,6 +9,7 @@ import { CRM_CORE_ID, CRM_DATA_READABLE, CRM_MATTER_DATA_VERSION, CrmCustomerSch
   CrmMatterHistorySchema, CrmMatterLookupSchema, CrmMatterPageSchema, CrmMatterReceiptSchema, crmMatterReferences,
   type CrmMatter, type CrmMatterDestination, type CrmMatterQuery, type CrmMatterReceipt, type CrmMatterScope, type CrmMatterVersion } from "@rental-os/crm-core/contracts";
 import { useRecordOperation } from "./record-operation";
+import { crmMatterLocation } from "./matter-location";
 import { MatterTaskLink } from "./customer-matter-tasks";
 import { MatterActivityEvidence } from "./customer-matter-activity";
 import { MatterReplyEvidence } from "./customer-matter-replies";
@@ -112,10 +113,11 @@ function OriginalMatter({ objectType }: Pick<CrmMatterScope, "objectType">) {
 }
 
 function FocusedMatter({ objectType, objectId, focus }: CrmMatterScope & { focus: Focus }) {
+  const host = useCorePageHost();
   const { tenant, user } = useAdminSession(), { request, queryKey } = useCoreRequest(), { locale } = useLocale();
   const customer = objectType === "customer", t = (zh: string, en: string) => locale === "en-US" ? en : zh;
   // 旧转化结果中的客户可能已经并入。先走原资料定位，再按当前本人客户读取指定事项。
-  const current = useQuery({ queryKey: [...queryKey, "matter-parent", tenant?.tenantId, user?.id, objectType, objectId],
+  const current = useQuery({ queryKey: [...queryKey, "matter-parent", host.lifetimeKey, tenant?.tenantId, user?.id, objectType, objectId],
     enabled: Boolean(user?.id && tenant?.tenantId), retry: false, gcTime: 0, meta: { liveRefresh: false },
     queryFn: async ({ signal }) => {
       const response = await request(`/${customer ? "customers" : "leads"}/${encodeURIComponent(objectId)}`, { signal, retryAuthentication: false });
@@ -156,7 +158,9 @@ function MatterPanel({ scope, userId, journalKey, writable, focus, redirect }: {
   const host = useCorePageHost();
   const { locale } = useLocale(), t: Labels = (...pair) => pair[locale === "en-US" ? 1 : 0];
   const { request, queryKey } = useCoreRequest(), client = useQueryClient(), { journal, reload, retain, clear } = useRecordOperation(journalKey);
-  const key = [...queryKey, "matters", journalKey], base = `/${scope.objectType === "customer" ? "customers" : "leads"}/${encodeURIComponent(scope.objectId)}/matters`;
+  const [readGeneration, setReadGeneration] = useState(0);
+  // 读取缓存随准入代次失效，原操作号仍按本人和主关联保留，待核操作重新获权后只查原收据。
+  const key = [...queryKey, "matters", host.lifetimeKey, journalKey, readGeneration], base = `/${scope.objectType === "customer" ? "customers" : "leads"}/${encodeURIComponent(scope.objectId)}/matters`;
   const [state, setState] = useState<CrmMatter["state"]>("open"), [after, setAfter] = useState<CrmMatterQuery["after"]>();
   const [reviewed, setReviewed] = useState(focus?.revision);
   const [selected, setSelected] = useState<string>(), [before, setBefore] = useState<number>(), [pinned, setPinned] = useState<number>();
@@ -198,6 +202,7 @@ function MatterPanel({ scope, userId, journalKey, writable, focus, redirect }: {
     } });
   function forget() {
     revoked.current = true;
+    setReadGeneration(value => value + 1);
     setDenied(true); setReceived(undefined); select(); setEdit(undefined); setIssue(undefined); setOriginalId("");
     client.removeQueries({ queryKey: key });
   }
@@ -311,6 +316,14 @@ function MatterPanel({ scope, userId, journalKey, writable, focus, redirect }: {
     else inspecting.current = undefined;
   };
   const summary = data?.summary;
+  const originalPage = (target: CrmMatterScope, id: string, revision: number) => {
+    const location = crmMatterLocation(target, id, revision), page = host.pages.get(corePageKey(CRM_CORE_ID, location.pageId));
+    return page && host.canAccess(CRM_CORE_ID, page.definition.permissions) ? location : undefined;
+  };
+  const openOriginal = (target: CrmMatterScope, id: string, revision: number) => {
+    const location = originalPage(target, id, revision);
+    if (location) host.navigate(resolveCorePageLocation(host.pages, location));
+  };
   return <section className="crm-uxd-card" aria-label={t("事项与承诺", "Requests and commitments")}>
     <div className="crm-uxd-row-actions"><h3 className="crm-uxd-card-title">{t("事项与承诺", "Requests and commitments")}</h3>
       <Button disabled={busy || page.isFetching} onClick={() => void refresh()}>{t("重新读取", "Reload")}</Button>
@@ -326,15 +339,15 @@ function MatterPanel({ scope, userId, journalKey, writable, focus, redirect }: {
     {received && !denied && <Alert type="success" title={t("已核到原收据", "Original receipt confirmed")} description={<>
       <p>{received.operationId} · {label(t, versionNames[received.action])} · {received.at}</p>
       {received.results.map(result => {
-        const target = received.destination, pageId = "customer-matter";
-        if (target?.matterIds.includes(result.id) && (scope.objectType !== "customer" || scope.objectId !== target.customerId)) {
-          const route = host.pages.get(corePageKey(CRM_CORE_ID, pageId));
-          return <Button key={result.id} disabled={!route || !host.canAccess(CRM_CORE_ID, route.definition.permissions)} onClick={() =>
-            host.navigate(resolveCorePageLocation(host.pages, { coreId: CRM_CORE_ID, pageId,
-              params: { customerId: target.customerId, matterId: result.id, revision: String(result.revision) } }))}>
-            {t("在当前客户核对", "Review on customer")} · {result.id} · v{result.revision}</Button>;
-        }
-        return <Button key={result.id} disabled={!data} onClick={() => select(result.id, result.revision)}>{t("查看原修订", "Original revision")} · {result.id} · v{result.revision}</Button>;
+        const target = received.destination;
+        const mapped = Boolean(target?.matterIds.includes(result.id));
+        const current = mapped && target ? { objectType: "customer" as const, objectId: target.customerId } : scope;
+        return <div className="crm-uxd-row-actions" key={result.id}>
+          <Button disabled={busy || !originalPage(current, result.id, result.revision)} onClick={() => openOriginal(current, result.id, result.revision)}>
+            {t("打开原事项", "Open original request")} · {result.id} · v{result.revision}</Button>
+          {current.objectType === scope.objectType && current.objectId === scope.objectId && <Button disabled={!data || busy}
+            onClick={() => select(result.id, result.revision)}>{t("查看当时修订", "View recorded revision")}</Button>}
+        </div>;
       })}
     </>} />}
     {issue && !edit && <Alert type="warning" title={issue} />}
@@ -363,6 +376,8 @@ function MatterPanel({ scope, userId, journalKey, writable, focus, redirect }: {
           <Facts row={row} asOf={summary.asOf} t={t} current={scope} />
           {row.crmTasks?.map(task => <MatterTaskLink key={task.scope.objectType + task.id} task={task} current={scope} />)}
           <div className="crm-uxd-row-actions"><Button onClick={() => select(selected === row.id ? undefined : row.id)}>{t("来源与历史", "Source and history")}</Button>
+            {!focus && <Button disabled={busy || !originalPage(row.scope, row.id, row.revision)} onClick={() => openOriginal(row.scope, row.id, row.revision)}>
+              {t("打开原事项", "Open original request")} · v{row.revision}</Button>}
             {canEdit && row.businessLinks?.some(link => !link.released) && start("business_unlink")}
             {canEdit && (row.marketingPause && !row.marketingPause.released ? start("release_marketing") : row.state === "open" && start("pause_marketing"))}
             {canEdit && (row.state === "resolved" ? start("reopen") : <>{start("progress")}{start("correct")}

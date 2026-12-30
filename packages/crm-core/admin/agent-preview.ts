@@ -57,6 +57,8 @@ export function createCrmAgentPreparation(): PlatformAgentContribution {
     presentation: en => ({ "sales-followup": { icon: "customers", manualPages: [
       { coreId, pageId: "customers", label: en ? "Customer records" : "客户档案", icon: "customers" },
       { coreId, pageId: "my-tasks", label: en ? "My follow-ups" : "我的待办", icon: "orders" },
+      { coreId, pageId: "task-reminders", label: en ? "My customer commitments" : "我的客户待答复", icon: "customers" },
+      { coreId, pageId: "lead-task-reminders", label: en ? "My lead commitments" : "我的线索待答复", icon: "customers" },
     ] } }),
   };
 }

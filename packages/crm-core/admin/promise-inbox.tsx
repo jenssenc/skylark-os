@@ -8,6 +8,7 @@ import { Alert, Button } from "@rental-os/platform-admin/ui";
 import { CRM_CORE_ID, CRM_DATA_READABLE, CRM_MATTER_DATA_VERSION, CrmPromiseInboxPageSchema, CrmLeadPromiseInboxPageSchema,
   type CrmPromiseInboxQuery, type CrmPromiseInboxRow, type CrmLeadPromiseInboxRow } from "@rental-os/crm-core/contracts";
 import { matterTime } from "./customer-matter-editor";
+import { crmMatterLocation } from "./matter-location";
 
 export function CrmPromiseInbox({ objectType = "customer" }: { objectType?: "customer" | "lead" } = {}) {
   const host = useCorePageHost(), { tenant, user } = useAdminSession();
@@ -35,9 +36,9 @@ function Inbox({ account, lead }: { account: string; lead: boolean }) {
   const pageId = lead ? "lead-matter" : "customer-matter", target = host.pages.get(corePageKey(CRM_CORE_ID, pageId));
   const open = (row: CrmPromiseInboxRow | CrmLeadPromiseInboxRow) => {
     if (!target || lead !== ("leadId" in row) || !host.canAccess(CRM_CORE_ID, target.definition.permissions)) return;
-    const params = { matterId: row.id, revision: String(row.revision) };
-    host.navigate(resolveCorePageLocation(host.pages, { coreId: CRM_CORE_ID, pageId,
-      params: "leadId" in row ? { ...params, leadId: row.leadId } : { ...params, customerId: row.customerId } }));
+    const scope = "leadId" in row ? { objectType: "lead" as const, objectId: row.leadId }
+      : { objectType: "customer" as const, objectId: row.customerId };
+    host.navigate(resolveCorePageLocation(host.pages, crmMatterLocation(scope, row.id, row.revision)));
   };
   const title = lead ? t("我的线索答复承诺", "My lead commitments") : t("我的客户答复承诺", "My customer commitments");
   return <section className="crm-uxd-card" aria-label={title}>
