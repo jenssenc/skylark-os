@@ -44,6 +44,10 @@
 
 正式提交另由同一工厂的 `commits` 显式选装，不把普通工具统一改成提交。`commits.ports` 逐项绑定已登记的准确 commit 能力版本；新提交每项必须提供 `readInputIn(native, step)`、独立只读定位 `readReferenceIn(native, originalStep)` 及所属 Core 的 `coreReceipts`。输入读口从原冻结输入核当前对象／字段权限、原业务键、字符串目标版本、检查点和原 C05 批准定位；独立定位从原持久输入／操作核回同一业务键，不能调用输入读口代替。Core 收据参加者须具备 `readOriginalReceiptIn` 和原同事务未提交／批准消费核验。配置还须提供区分新办与原结果读权的 `resolveExecutionContext`、原 GUI 围栏 `fence` 和 `fenceInTransaction`。与草稿复用收据中的原键、基版不同，正式提交恢复需要 Core 交付独立原定位；类型中的 `readReferenceIn?` 仅保留旧来源兼容，不是新提交的可选条件。缺配在原工作／准备计划准入处停相关新提交，早于额外资源预留，原效果入口也继续拒绝；旧来源的获权历史读取、普通工具和其他完整能力保留。
 
+正式提交及原收据通道的 `readCurrentPrincipal` 须从当前原服务端主体权威提供 `executionIdentity`，原操作权威逐次核其 audience、actor 和业务范围与原 Task 当前授权一致。成员代表另一主体时，宿主经 `commits.assertPrincipalRelationship(context, principal, operation, native, signal)` 接入原关系／政策权威。工厂把同一个核验来源分别交给新提交和原收据权威，并保留原方法绑定与同一 Native；核验实际收到 `transition_task` 或 `read_step_terminal`，不把读权升级成写权，不因停新撤下仍合法的原读权。缺关系证据、撤权、主体或用途错配时拒绝执行和正文返回；Task 字段、客户端输入和旧委托记录不能补出当前身份或关系。本人对应同一用户时不额外要求代表关系回调，普通 read／simulate 预览也不因此增加提交依赖。
+
+草稿首次保存复用原通道的主体前后核验，已提供的 `executionIdentity` 变化也会使旧选择失效；没有提供该字段的普通草稿仍保留原路径。草稿回读同时将它纳入首读主体与通道前后观察的绑定，不能先用一种代表身份选正文，再以另一种稳定身份通过回读检查。
+
 实际调用沿[原效果适配器](../ai-native-server/src/runtime/runner/task-measured-effects.ts) → [原计量回调](../ai-native-server/src/runtime/runner/task-run-evidence.repository.ts) → [工厂内的 `dispatchSteps`](../ai-native-server/src/task-measured-effects.ts)。计量器在原 Task／Run 临界区核正式提交节点，并经原计划仓储的 `resolveVersion` 取得 `planVersion`；工厂把本次 Native、准确 lease、计划版本、原 Step 修订与 GUI 代次原样交给原派发器。原登记工具仍是唯一写入者，须声明 `commitWithResult: true`，在同一 Native 使用收到的 `invocation.commit` 业务输入、幂等键与目标版本办理，并返回与原 Core 收据一致的载荷，不能再套一次派发器。只有唯一已核提交结果才能完成计量；拒绝或 unknown 抛出并保留原开始标记，后续只核原键，不能改记成功或重做。缺少 `commits` 的正式提交节点不会回落到普通工具；既有草稿和普通只读工具仍走原分支。
 
 `effects.readOriginalResult(plan, signal, lease)` 复用上述计量仓储的一次只读观察，分别返回 `measurement` 与 `business`。仓储在同一 Native 读取原发布计划、Step、Artifact 和原资源凭证，再用原计划中的准确能力选取 Core 读口；返回前重核原 Task／Run 的当前读权和租约。业务读取复用 `executeReconcileRead`，将主体读取绑定到这个 Native，只要求当前原结果读权与对象／字段投影，不调用模型、工具、写入输入、当前计划准入或 GUI 派发围栏。AI 停新、GUI 接管或关闭新工作配置不抹掉原结果；原读权撤销则不返回正文。Runner 的 `reconcile／readInterrupted` 复用同一观察，只有完整成功计量与当次 Core 收据内容核同才返回成功；旧的普通读取和未使用公共草稿／提交节点的原计量路径保持原读取语义。

@@ -48,6 +48,9 @@ export interface TaskApprovedCommitPort {
 export type TaskApprovedCommitConfiguration = Required<Pick<DispatcherPorts, 'fence' | 'fenceInTransaction'>> & {
   ports: readonly TaskApprovedCommitPort[];
   resolveExecutionContext: PrismaOriginalCommitOperationPorts<unknown>['resolveExecutionContext'];
+  /** Original live server authority for a member representing another actor.
+   * Reads and new commits retain the original operation and same Native. */
+  assertPrincipalRelationship?: PrismaOriginalCommitOperationPorts<unknown>['assertPrincipalRelationship'];
 };
 
 /** Compose resource and effect participants with the same database, clock and
@@ -139,6 +142,7 @@ export function createPublicAiTaskMeasuredRunnerPorts<Answer = TaskInputAnswer>(
   const originalCommitReads = new Map<string, Pick<Required<TaskApprovedCommitPort>, 'readReferenceIn'> & {
     coreReceipts: TaskApprovedCommitPort['coreReceipts'];
     resolveExecutionContext: TaskApprovedCommitConfiguration['resolveExecutionContext'];
+    assertPrincipalRelationship?: TaskApprovedCommitConfiguration['assertPrincipalRelationship'];
     fence: TaskApprovedCommitConfiguration['fence'];
   }>();
   if (input.commits) {
@@ -147,6 +151,8 @@ export function createPublicAiTaskMeasuredRunnerPorts<Answer = TaskInputAnswer>(
       throw new AiTaskExecutionBudgetError('AI_RESOURCE_UNAVAILABLE');
     const resolveExecutionContext = typeof configured.resolveExecutionContext === 'function'
       ? configured.resolveExecutionContext.bind(configured) : undefined;
+    const assertPrincipalRelationship = typeof configured.assertPrincipalRelationship === 'function'
+      ? configured.assertPrincipalRelationship.bind(configured) : undefined;
     const fence = configured.fence, fenceInTransaction = typeof configured.fenceInTransaction === 'function'
       ? configured.fenceInTransaction.bind(configured) : undefined;
     const ready = !!resolveExecutionContext && !!fenceInTransaction && typeof fence?.assertDispatchAllowed === 'function'
@@ -172,7 +178,7 @@ export function createPublicAiTaskMeasuredRunnerPorts<Answer = TaskInputAnswer>(
         const reader = receipts.resolveReconcileRead(capability);
         if (reader?.id === descriptor.reconcileRead.id && reader.version === descriptor.reconcileRead.version)
           originalCommitReads.set(JSON.stringify([capability.id, capability.version]), {
-            readReferenceIn: port.readReferenceIn.bind(port), resolveExecutionContext, fence, coreReceipts: {
+            readReferenceIn: port.readReferenceIn.bind(port), resolveExecutionContext, assertPrincipalRelationship, fence, coreReceipts: {
               resolveReconcileRead: receipts.resolveReconcileRead.bind(receipts),
               readOriginalReceipt: receipts.readOriginalReceipt.bind(receipts),
               readOriginalReceiptIn: receipts.readOriginalReceiptIn.bind(receipts),
@@ -197,7 +203,7 @@ export function createPublicAiTaskMeasuredRunnerPorts<Answer = TaskInputAnswer>(
         if (!source.approvalProof || typeof source.expectedRevision !== 'string')
           throw new AiTaskExecutionBudgetError('AI_ACCESS_DENIED');
         const dispatcher = createApprovedCommitDispatcher({ channel, fence, fenceInTransaction,
-          originalOperations: createPrismaOriginalCommitOperationSource({ db, resolveExecutionContext,
+          originalOperations: createPrismaOriginalCommitOperationSource({ db, resolveExecutionContext, assertPrincipalRelationship,
             coreReceipts: port.coreReceipts, currentRun: { lease: step.lease, plans, transactions }, clock: wall }) });
         const report = await dispatcher.dispatchSteps({ tenantId: step.tenantId, taskId: step.taskId, runId: step.runId,
           transaction, lease: step.lease, expectedFencingToken: guiFence, signal,
@@ -229,11 +235,14 @@ export function createPublicAiTaskMeasuredRunnerPorts<Answer = TaskInputAnswer>(
     originalResults = { async readIn(native, { binding, measurement, measuredPayload }, userId, signal) {
       const key = JSON.stringify([binding.capability.id, binding.capability.version]);
       const principal = structuredClone(await readPrincipal(native));
-      if (principal.tenantId !== binding.tenantId || principal.userId !== userId
+      // Formal reads bind the represented actor through the original operation
+      // authority below; member equality would deny a verified representative.
+      if (principal.tenantId !== binding.tenantId || binding.effectLevel === 'draft' && principal.userId !== userId
         || (principal.workspaceId ?? null) !== binding.workspaceId || signal.aborted)
         throw new AiTaskExecutionBudgetError('AI_ACCESS_DENIED');
       const draftReadAuthority = (value: RuntimePrincipalSnapshot) => requestFingerprint({
         tenantId: value.tenantId, userId: value.userId, workspaceId: value.workspaceId ?? null,
+        executionIdentity: value.executionIdentity ?? null,
         businessScope: value.businessScope ?? null, roleIds: [...new Set(value.roleIds)].sort(),
         effectivePermissions: [...new Set(value.effectivePermissions)].sort() });
       const draftPrincipalKey = binding.effectLevel === 'draft' ? draftReadAuthority(principal) : undefined;
@@ -289,7 +298,8 @@ export function createPublicAiTaskMeasuredRunnerPorts<Answer = TaskInputAnswer>(
         throw new AiTaskExecutionBudgetError('AI_ACCESS_DENIED');
       const dispatcher = createApprovedCommitDispatcher({ channel: reader, fence: source.fence,
         originalOperations: createPrismaOriginalCommitOperationSource({ db, readTransactions: transactions,
-          resolveExecutionContext: source.resolveExecutionContext, coreReceipts: source.coreReceipts, clock: wall }) });
+          resolveExecutionContext: source.resolveExecutionContext, assertPrincipalRelationship: source.assertPrincipalRelationship,
+          coreReceipts: source.coreReceipts, clock: wall }) });
       const result = await reader.executeReconcileRead({ commitCapability: binding.capability, idempotencyKey: reference.idempotencyKey, signal },
         () => dispatcher.getKeyState(reference, signal, native));
       return result.output.status === 'committed' ? { state: 'committed', output: result.output.output }
