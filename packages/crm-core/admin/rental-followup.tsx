@@ -1,27 +1,30 @@
 /** 从关联业务核对复租、续租与原服务回访。只读原页和原操作，
  * 不推算租赁资格、财务结清或联系许可，不补建服务记录与待办。 */
-import type { ReactNode } from "react";
+import { useLayoutEffect, useMemo, type ReactNode } from "react";
 import { corePageKey, resolveCorePageLocation } from "@rental-os/core-contracts";
-import { Button, useCorePageHost, useCoreSession } from "@rental-os/platform-admin/core";
+import { useCorePageHost, useCoreSession } from "@rental-os/platform-admin/core";
+import { Button } from "@rental-os/platform-admin/ui";
 import { CRM_CORE_ID, type CrmCustomer } from "@rental-os/crm-core/contracts";
-import { CrmTimelinePageSchema } from "@rental-os/crm-core/timeline-contracts";
-import { Reading, useLabels, visible } from "./record-reading";
-import { TimelineReceipt as OriginalReceipt } from "./timeline-receipt";
+import { useLabels, visible } from "./record-reading";
+import { RentalServiceResults } from "./rental-service-review";
 
 function OriginalPage({ pageId, customerId, children }: { pageId: string; customerId: string; children: ReactNode }) {
   const host = useCorePageHost(), cores = useCoreSession(), target = host.pages.get(corePageKey(CRM_CORE_ID, pageId));
-  const current = () => target && host.canAccess(CRM_CORE_ID, target.definition.permissions)
+  const observation = useMemo(() => ({ active: false }), [host, target, customerId]);
+  useLayoutEffect(() => { observation.active = true; return () => { observation.active = false; }; }, [observation]);
+  const current = () => target && host.pages.get(corePageKey(CRM_CORE_ID, pageId)) === target && cores.isCurrent(CRM_CORE_ID)
+    && host.canAccess(CRM_CORE_ID, target.definition.permissions)
     && cores.canAccess(CRM_CORE_ID, target.definition.permissions);
   if (!current()) return null;
   return <Button type="link" onClick={() => {
-    if (visible() && current()) host.navigate(resolveCorePageLocation(host.pages, { coreId: CRM_CORE_ID, pageId, params: { customerId } }));
+    if (observation.active && visible() && current()) host.navigate(resolveCorePageLocation(host.pages, { coreId: CRM_CORE_ID, pageId, params: { customerId } }));
   }}>{children}</Button>;
 }
 
 export function CustomerRentalFollowup({ customer, scope }: { customer: CrmCustomer; scope: string }) {
   const { text, time } = useLabels(), host = useCorePageHost(), cores = useCoreSession();
   const timeline = host.pages.get(corePageKey(CRM_CORE_ID, "customer-timeline"));
-  const canRead = timeline && host.canAccess(CRM_CORE_ID, timeline.definition.permissions)
+  const canRead = cores.isCurrent(CRM_CORE_ID) && timeline && host.canAccess(CRM_CORE_ID, timeline.definition.permissions)
     && cores.canAccess(CRM_CORE_ID, timeline.definition.permissions);
   const currentScope = JSON.stringify([scope, cores.data?.cores.find(entry => entry.core.id === CRM_CORE_ID)]);
   return <>
@@ -43,57 +46,6 @@ export function CustomerRentalFollowup({ customer, scope }: { customer: CrmCusto
         "This reader does not provide current rule status or rental financial clearance. It checks existing results only. Starting a new follow-up still requires the original rule and business checks.")}</p>
       <OriginalPage pageId="customer-timeline" customerId={customer.id}>{text("打开原服务记录与跟进", "Open original services and follow-ups")}</OriginalPage>
     </section>
-    {canRead && <Reading key={currentScope} title={text("已登记的租赁服务与回访", "Registered rental services and follow-ups")}
-      scope={currentScope} path="/timeline/query" body={{ customerId: customer.id, offset: 0, limit: 5 }} schema={CrmTimelinePageSchema}
-      matches={data => [...data.activities, ...data.tasks].every(row => row.tenantId === customer.tenantId && row.customerId === customer.id)
-        && data.activities.every(row => row.source.reference.tenantId === customer.tenantId)}
-      unavailable={<p role="status">{text("服务记录或来源读权暂不可核实。其他获权业务仍可单独核对，不能据此认定未登记或重新创建。",
-        "Service records or source access cannot be verified. Other authorized evidence remains independent. This does not establish that records are absent or may be recreated.")}</p>}>
-      {data => {
-        const activities = data.activities.filter(row => !row.revoked && row.source.reference.coreId === "rental"
-          && row.source.reference.objectType === "order");
-        const outside = data.tasks.filter(task => !data.activities.some(activity => activity.id === task.activityId
-          && activity.collaborationId === task.collaborationId));
-        const states = { pending: text("待回访", "Pending"), completed: text("回访待办已完成", "Follow-up task completed"), cancelled: text("回访待办已取消", "Follow-up task cancelled") };
-        return <>
-          <p className="crm-uxd-note">{text("仅核对原页本次每类最多五条记录，不代表全部服务或全部待办。回访完成不能计成续租或复租。",
-            "This review covers at most five records of each kind from the original page. It does not cover all services or tasks. Follow-up completion is not a renewal or repeat rental.")}</p>
-          {!activities.length && <p>{text("本次未读到可核对的租赁服务记录，登记情况仍需回原页核实。",
-            "No rental service record was available in this window. Check registration on the original page.")}</p>}
-          {activities.map(activity => <article className="crm-followup-item" key={activity.id + ":" + activity.revision + ":" + activity.source.factsHash}>
-            <strong>{text("原服务完成", "Original service completed")} · {time(activity.occurredAt, "UTC")} · UTC</strong>
-            <p>{text("来源订单", "Source order")} · {activity.source.reference.objectId} · {text("来源容器", "Source container")} · {activity.source.reference.container?.id ?? text("待核", "Unverified")}</p>
-            <p>{text("登记时原单修订", "Source revision at registration")} · {activity.source.reference.revision ?? text("待核", "Unverified")}
-              {" · "}{text("服务登记时间", "Service registered")} · {time(activity.recordedAt, "UTC")} · UTC</p>
-            <p>{text("原服务收据", "Original service receipt")} · {activity.source.receipt.type} · {activity.source.receipt.id}</p>
-            <OriginalReceipt scope={currentScope} reference={{ customerId: customer.id, operationId: activity.operationId,
-              action: "activity.recordService", objectId: activity.id }} />
-            {!data.tasks.some(task => task.activityId === activity.id && task.collaborationId === activity.collaborationId)
-              && <p role="status">{text("本窗口未核到该服务的关联回访待办，是否已创建仍待原页核实，不会补建。",
-                "This window does not verify a follow-up task for this service. Check its creation on the original page. No task is created here.")}</p>}
-            {data.tasks.filter(task => task.activityId === activity.id && task.collaborationId === activity.collaborationId).map(task =>
-              <div key={task.id + ":" + task.revision}>
-                <p>{task.title} · {states[task.state]} · {text("期限", "Due")} {time(task.dueAt, "UTC")} · UTC</p>
-                <OriginalReceipt scope={currentScope} reference={{ customerId: customer.id, operationId: task.operationId,
-                  action: "task.createFollowUp", objectId: task.id }} />
-              </div>)}
-          </article>)}
-          {!!outside.length && <h3 className="crm-uxd-card-title">{text("服务类型待核的原回访", "Follow-ups with an unverified service type")}</h3>}
-          {outside.map(task => <article className="crm-followup-item" key={"outside:" + task.id + ":" + task.revision}>
-            <strong>{text("服务记录不在同一读取窗口", "Service record outside this window")}</strong>
-            <p>{text("原服务活动号", "Original service activity")} · {task.activityId}</p>
-            <p>{task.title} · {states[task.state]} · {text("期限", "Due")} {time(task.dueAt, "UTC")} · UTC</p>
-            <p role="status">{text("先按原回访操作核对创建收据。原服务的类型、登记收据及与租赁订单的关系仍待原页核实，不据此补建或判定续租。",
-              "Check the original follow-up creation receipt. The service type, registration receipt and rental order relationship still require the original page. No record is recreated or renewal inferred.")}</p>
-            <OriginalReceipt scope={currentScope} reference={{ customerId: customer.id, operationId: task.operationId,
-              action: "task.createFollowUp", objectId: task.id }} />
-            <OriginalPage pageId="customer-timeline" customerId={customer.id}>{text("回原服务页核对", "Review on the original service page")}</OriginalPage>
-          </article>)}
-          {(data.nextOffset !== null || data.tasks.some(task => !activities.some(activity => activity.id === task.activityId
-            && activity.collaborationId === task.collaborationId))) && <p>{text("还有后页或服务记录不在本窗口的跟进，请回原页逐项核对。",
-            "More pages or follow-ups with service records outside this window remain. Review them on the original page.")}</p>}
-        </>;
-      }}
-    </Reading>}
+    {canRead && <RentalServiceResults key={currentScope} customer={customer} scope={currentScope} />}
   </>;
 }

@@ -17,6 +17,9 @@ export interface CrmTimelineStore {
   activity(id: string): Promise<CrmActivity | undefined>;
   task(id: string): Promise<CrmFollowUpTask | undefined>;
   list(customerId: string, offset: number, limit: number): Promise<{ activities: CrmActivity[]; tasks: CrmFollowUpTask[]; nextOffset: number | null }>;
+  /** 同一服务的获权回访。旧存储缺此读口时保持不可核，不用全客户任务拼接。 */
+  listRelated?(customerId: string, activityId: string, collaborationId: string, offset: number, limit: number):
+    Promise<{ tasks: CrmFollowUpTask[]; nextOffset: number | null }>;
   receipt(operationId: string): Promise<CrmStoredTimelineReceipt | undefined>;
   recordActivity(value: CrmActivity): Promise<void>;
   createTask(value: CrmFollowUpTask): Promise<void>;
@@ -104,7 +107,44 @@ export class CrmTimelineService<Tx> {
   list(principal: CorePrincipal, input: unknown) {
     const query = CrmTimelineQuerySchema.parse(input);
     return this.execution.run({ principal, action: "read", purpose: "business", authentication: "session" }, async context => {
-      await this.customer(context, query.customerId);
+      const customer = await this.customer(context, query.customerId);
+      if (query.location) {
+        const location = query.location;
+        if (customer.revision !== location.customerRevision) throw new CrmError("revision_conflict", "客户版本变化，请重读原服务定位");
+        // 沿原收据的先待办、后服务锁顺序，避免并发核对相互反向等待。
+        const rawTask = location.kind === "task" ? await context.store.task(location.taskId) : undefined;
+        const selectedTask = rawTask && CrmFollowUpTaskSchema.parse(rawTask);
+        if (location.kind === "task") {
+          if (!selectedTask || selectedTask.id !== location.taskId || selectedTask.tenantId !== context.access.tenantId
+            || selectedTask.customerId !== query.customerId || selectedTask.activityId !== location.activityId
+            || selectedTask.collaborationId !== location.collaborationId) throw new CrmError("not_found", "原回访不属于当前服务定位");
+          if (selectedTask.revision !== location.taskRevision || selectedTask.operationId !== location.operationId)
+            throw new CrmError("revision_conflict", "原回访已变化，请重读当前版本");
+        }
+        const raw = await context.store.activity(location.activityId);
+        const activity = raw && CrmActivitySchema.parse(raw);
+        if (!activity || activity.id !== location.activityId || activity.revoked || activity.tenantId !== context.access.tenantId || activity.customerId !== query.customerId
+          || activity.collaborationId !== location.collaborationId) throw new CrmError("not_found", "原服务定位当前不可读");
+        await context.observeSource(activity.source);
+        const checkedTask = (raw: CrmFollowUpTask) => {
+          const task = CrmFollowUpTaskSchema.parse(raw);
+          if (task.tenantId !== context.access.tenantId || task.customerId !== query.customerId
+            || task.activityId !== activity.id || task.collaborationId !== activity.collaborationId)
+            throw new CrmError("not_found", "回访不属于当前原服务及协作");
+          return task;
+        };
+        if (location.kind === "task") return { activities: [activity], tasks: [checkedTask(selectedTask!)], nextOffset: null };
+        // 两端经同一来源schema归一后比较，覆盖原订单、容器、修订、事件及完成收据。
+        if (activity.revision !== location.activityRevision || activity.operationId !== location.operationId
+          || JSON.stringify(activity.source) !== JSON.stringify(location.source))
+          throw new CrmError("revision_conflict", "原服务或来源版本变化，请重新定位");
+        if (!context.store.listRelated) throw new CrmError("not_initialized", "当前版本缺少原服务回访定位读口");
+        const page = await context.store.listRelated(query.customerId, activity.id, activity.collaborationId, query.offset, query.limit);
+        if (page.tasks.length > query.limit || new Set(page.tasks.map(task => task.id)).size !== page.tasks.length || page.nextOffset !== null
+          && (!Number.isSafeInteger(page.nextOffset) || page.nextOffset <= query.offset))
+          throw new CrmError("state_conflict", "原服务回访分页不可核实");
+        return { activities: [activity], tasks: page.tasks.map(checkedTask), nextOffset: page.nextOffset };
+      }
       const page = await context.store.list(query.customerId, query.offset, query.limit);
       for (const activity of page.activities) await context.observeSource(activity.source);
       for (const task of page.tasks) {

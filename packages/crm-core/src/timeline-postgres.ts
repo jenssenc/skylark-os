@@ -33,6 +33,13 @@ export class PostgresCrmTimelineStore<Tx extends CoreHostSqlTransaction> impleme
       tasks: tasks.slice(0, limit).map(row => this.own(CrmFollowUpTaskSchema.parse(json(row.value)))),
       nextOffset: activities.length > limit || tasks.length > limit ? offset + limit : null };
   }
+  async listRelated(customerId: string, activityId: string, collaborationId: string, offset: number, limit: number) {
+    const rows = await this.tx.$queryRaw<Array<{ value: unknown }>>`SELECT value FROM "crm_followup_tasks"
+      WHERE "tenant_id"=${this.tenantId} AND "customer_id"=${customerId} AND "activity_id"=${activityId}
+        AND "collaboration_id"=${collaborationId} ORDER BY id LIMIT ${limit + 1} OFFSET ${offset}`;
+    return { tasks: rows.slice(0, limit).map(row => this.own(CrmFollowUpTaskSchema.parse(json(row.value)))),
+      nextOffset: rows.length > limit ? offset + limit : null };
+  }
   async recordActivity(value: CrmActivity) {
     const activity = this.own(CrmActivitySchema.parse(value));
     await this.tx.$executeRaw`INSERT INTO "crm_activities" ("tenant_id",id,"customer_id","collaboration_id","source_event_id",revision,value)

@@ -5,7 +5,7 @@ import { CrmRecordServiceSchema, CrmCreateFollowUpSchema, CrmTimelineReceiptSche
   CrmTimelineReceiptLookupSchema, CrmTimelinePageSchema, CrmTimelineQuerySchema } from "./timeline-contracts";
 export const CRM_TIMELINE_HTTP = {
   timeline: { method: "POST", path: "timeline/query", resource: "activity", permission: "read", purpose: "business", startsNewBusiness: false,
-    summary: "读取当前客户主关联的服务记录和跟进", body: CrmTimelineQuerySchema, response: CrmTimelinePageSchema },
+    summary: "读取当前客户服务与跟进，或按原号及修订核对同一服务", body: CrmTimelineQuerySchema, response: CrmTimelinePageSchema },
   recordService: { method: "POST", path: "activities/service-records", resource: "activity", permission: "record", purpose: "business", startsNewBusiness: true,
     summary: "按原完成事实登记服务记录", body: CrmRecordServiceSchema, response: CrmTimelineReceiptSchema },
   createFollowUp: { method: "POST", path: "tasks/follow-up", resource: "task", permission: "create", purpose: "business", startsNewBusiness: true,

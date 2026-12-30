@@ -36,10 +36,19 @@ export const CrmTimelineReceiptLookupSchema = z.discriminatedUnion("status", [
   z.object({ status: z.literal("recorded"), receipt: CrmTimelineReceiptSchema }).strict(),
   z.object({ status: z.literal("unavailable") }).strict()
 ]);
+/** 定位只接受原页的完整锚点。服务沿原来源版本核对，回访沿原任务版本核回同一服务。 */
+export const CrmTimelineLocationSchema = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("activity"), customerRevision: CrmRevisionSchema, activityId: CrmIdSchema,
+    activityRevision: CrmRevisionSchema, collaborationId: z.string().min(1).max(128), operationId: CrmIdSchema, source }).strict(),
+  z.object({ kind: z.literal("task"), customerRevision: CrmRevisionSchema, activityId: CrmIdSchema, taskId: CrmIdSchema,
+    taskRevision: CrmRevisionSchema, collaborationId: z.string().min(1).max(128), operationId: CrmIdSchema }).strict()
+]);
+export type CrmTimelineLocation = z.infer<typeof CrmTimelineLocationSchema>;
 export const CrmTimelineQuerySchema = z.object({ customerId: CrmIdSchema, offset: z.number().int().min(0).max(1000000).default(0),
-  limit: z.number().int().min(1).max(100).default(30) }).strict();
+  limit: z.number().int().min(1).max(100).default(30), location: CrmTimelineLocationSchema.optional() }).strict();
 export const CrmTimelinePageSchema = z.object({ activities: z.array(CrmActivitySchema).max(100),
   tasks: z.array(CrmFollowUpTaskSchema).max(100), nextOffset: z.number().int().nonnegative().nullable() }).strict();
+export type CrmTimelinePage = z.infer<typeof CrmTimelinePageSchema>;
 export const CRM_TIMELINE_PERMISSIONS = [
   { resource: "customer", action: "link", name: "显式关联获权 CRM 客户" },
   { resource: "customer-field-name", action: "read", name: "读取 CRM 客户名称投影" },
