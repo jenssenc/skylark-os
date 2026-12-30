@@ -17,8 +17,8 @@ export interface AgentTaskPlanProps extends AgentTaskPlanReadOptions {
   /** The selected Core's original contribution entry. Unknown kinds or schemas
    * remain unavailable until the platform implements that registered view. */
   artifactRenderer?: AgentArtifactRendererRegistration;
-  /** A Core can bind its original receipt and ledger observation to this exact
-   * verification read. The renderer receives no decision or execution handler. */
+  /** For verification-only hosts. A delivery read already has its own current
+   * receipt and ledger evidence; do not mix in a separate task snapshot. */
   verificationArtifact?: { coreId: string; registration: AgentArtifactRendererRegistration; context: unknown };
   /** UI locators only. The host rechecks its original result authority and this
    * display lifetime before changing the view after an asynchronous read. */
@@ -119,8 +119,8 @@ export function AgentTaskPlan({ toolLabels = noToolLabels, artifactRenderer, ver
     {shown.verificationFailed && <Alert type="warning" title={label('交付条件暂未核实；下方是重新读取的当前计划，可再次核验。',
       'Deliverable verification failed. The current plan was read again; verification can be retried.')} />}
     {!options.source.delivery && !options.source.verification && <p className={styles.help}>{label('此任务暂未提供交付条件核验。', 'Deliverable verification is unavailable for this task.')}</p>}
-    {shown.delivery && <AgentTaskDeliverySummary report={shown.delivery} />}
-    {shown.verification && (shown.verification.state === 'observed' && verificationArtifact?.registration.view === 'verification-summary'
+    {shown.delivery ? <AgentTaskDeliverySummary report={shown.delivery} />
+      : shown.verification && (shown.verification.state === 'observed' && verificationArtifact?.registration.view === 'verification-summary'
       ? <AgentRegisteredStructuredArtifactView key={shown.verification.observedAt + locale}
           registration={verificationArtifact.registration}
           binding={{ coreId: verificationArtifact.coreId, taskId: options.taskId, artifactId: options.taskId,

@@ -238,6 +238,12 @@ function CriterionEvidence({ evidence, label, observation, resultActions }: { ev
   </p><AgentTaskPlanResultLink reference={reference} actions={resultActions} label={label} /></>;
 }
 
+function verificationOutcome(report: AiTaskGoalVerificationDraft, label: (zh: string, en: string) => string) {
+  if (report.state !== 'observed') return label(...verificationLabels[report.state]);
+  return report.satisfied ? label('已记录的交付条件已核实。', 'Recorded deliverable criteria are verified.')
+    : label('仍有交付条件待核实。', 'Some deliverable criteria still need verification.');
+}
+
 /** Both the plan and results panes consume the same server observation. */
 export function AgentGoalVerificationSummary({ report, includeCriteria = false }: { report: AiTaskGoalVerificationDraft;
   includeCriteria?: boolean }) {
@@ -247,10 +253,8 @@ export function AgentGoalVerificationSummary({ report, includeCriteria = false }
   const goal = aiTaskOriginalGoalSpec(report.plans);
   const definitions = new Map(goal?.completionCriteria.map(item => [item.id, item]));
   return <section aria-label={label('交付条件核验', 'Deliverable verification')}>
-    <p className={styles.help} role="status">{label(...verificationLabels[report.state])}
-      {report.state === 'observed' && <> · {report.satisfied
-        ? label('已记录的交付条件已核实。', 'Recorded deliverable criteria are verified.')
-        : label('仍有交付条件待核实。', 'Some deliverable criteria still need verification.')}</>}
+    <p className={styles.help} role="status">
+      {report.state === 'observed' && <>{label(...verificationLabels.observed)} · </>}{verificationOutcome(report, label)}
     </p>
     {includeCriteria && report.state === 'observed' && <ul className={styles.criteria}>{report.criteria.map(item => <li key={item.criterionId}>
       {agentObservationText(definitions.get(item.criterionId)?.title ?? '', 512)}{' · '}{label(...criterionLabels[item.state])}
@@ -264,6 +268,8 @@ export function AgentTaskDeliverySummary({ report }: { report: AiTaskDeliveryVie
   if (!isAiTaskDeliveryView(report, report?.verification?.plans?.task?.taskId)) return <p className={styles.help} role="status">
     {label('交付与用量暂不可核实，请重新读取。', 'Delivery and usage cannot be verified. Read them again.')}</p>;
   const facts: [string, string][] = [
+    [label('任务执行', 'Task execution'), label(...deliveryTaskLabels[report.verification.plans.task.status])],
+    [label('交付条件', 'Deliverable criteria'), verificationOutcome(report.verification, label)],
     [label('原业务结果', 'Original business result'), label(...deliveryBusinessLabels[report.businessCompletion])],
     [label('用量核对', 'Usage reconciliation'), label(...deliveryAccountingLabels[report.accounting.status])],
     [label('模型财务账', 'Model financial ledger'), label(...deliveryGatewayLabels[report.accounting.gateway])],
@@ -276,6 +282,12 @@ export function AgentTaskDeliverySummary({ report }: { report: AiTaskDeliveryVie
     <dl className={styles.facts}>{facts.map(([name, value]) => <div key={name}><dt>{name}</dt><dd>{value}</dd></div>)}</dl>
   </section>;
 }
+const deliveryTaskLabels: Record<AiTaskPlanObservationDraft['task']['status'], [string, string]> = {
+  queued: ['排队中', 'Queued'], running: ['执行中', 'Running'], waiting_input: ['等待补充资料', 'Awaiting input'],
+  waiting_confirmation: ['等待确认', 'Awaiting confirmation'], waiting_external: ['等待外部结果', 'Awaiting external result'],
+  cancel_requested: ['已请求停止', 'Cancellation requested'], cancelled: ['已取消', 'Cancelled'],
+  succeeded: ['运行成功', 'Run succeeded'], partially_succeeded: ['部分完成', 'Partly completed'], failed: ['执行失败', 'Failed'],
+};
 const deliveryOverallLabels: Record<AiTaskDeliveryViewDraft['overallStatus'], [string, string]> = {
   delivered_verified: ['本次交付与用量已核实。', 'Delivery and usage are verified for this goal.'],
   partially_delivered_pending_verification: ['已有部分原结果，仍有交付或用量待核。', 'Some original results are available; delivery or usage still needs verification.'],

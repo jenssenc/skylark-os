@@ -287,7 +287,9 @@ import { Button } from "@rental-os/platform-admin/ui";
 
 宿主可另提供 `source.delivery(taskId, signal)`，返回 [`/ai-task-delivery`](../../../platform-contracts/src/ai-task-delivery.ts) 的封闭只读投影。它包含同次读取的原 `verification`，其原合同不增加字段。显式核验时优先调用这一个能力，不再另读 `verification` 或 `plans`；旧宿主的读口与调用次数保持。临时故障仍只允许原有的当前计划重读，不退回旧核验结论。宿主须在服务端从同一份获权交付观察生成投影，当前成员、业务收据、Gateway 财务账、任务资源账及协作成员范围各沿原权威，不让后台重算或把根任务当作全体用量。
 
-`AgentTaskDeliverySummary` 复用原核验区，分别显示原目标范围内的业务结果、两账核对与成员覆盖。内部操作键、账目引用和自由文本理由不进入这个投影。缺账、成员未齐或原操作待核时不能标为全部核清。来源能力、身份或原任务水位变化即撤下旧结论；单独使用摘要的成果页仍由宿主管理相同的失效生命周期。
+`AgentTaskDeliverySummary` 复用原核验区，分别显示同次读取的任务执行状态、交付条件、原业务结果、两账核对与成员覆盖。收到 `delivery` 时，计划页只用这份摘要，不再并列显示从旧任务快照推得的 `verificationArtifact` 结论。只接 `verification` 的宿主仍可用原登记视图。两种读口都须按原对象、修订与收据核实业务依据，成果定位继续由 `resultNavigation` 复权。
+
+内部操作键、账目引用和自由文本理由不进入这个投影。缺账、成员未齐或原操作待核时不能标为全部核清。来源能力、身份或原任务水位变化即撤下旧结论；单独使用摘要的成果页仍由宿主管理相同的失效生命周期。
 
 `identity` 必须随 Core、容器、会话准入、读取政策和完整任务依据改变；`current` 实时复核这些原有边界，`onAccessDenied` 通知父级撤下受保护材料。已取得任务快照时传 `taskBasis`，按同一 Task、revision、cursor、状态和场景绑定响应；会话消费者再用 `beforeRead` 于前后核对准确 admission／轮次。公共会话检查不能代替这些 Core／对象校验。真实接法见 [Rental 薄适配](../../../rental-core/admin/task-center/TaskSavedPlans.tsx)，其他 Core 使用自己的原接口与授权。
 
