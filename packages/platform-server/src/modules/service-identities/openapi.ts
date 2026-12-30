@@ -3,6 +3,28 @@ import { coreOpenApiSchema } from "@rental-os/core-contracts";
 import { SERVICE_IDENTITY_REQUEST_SCHEMAS, ServiceIdentityIdSchema, CoreServiceOperationScopeSchema,
   PlatformServiceOperationScopeSchema } from "@rental-os/core-contracts/service-identities";
 import { SERVICE_IDENTITIES_PATH, SERVICE_IDENTITIES_PERMISSION } from "@rental-os/platform-contracts/service-identities";
+
+/** 只生成已登记的服务 POST 文档。请求和 data 来自 Core，外层沿 RequestIdInterceptor。 */
+export function serviceOperationOpenApi(input: {
+  summary: string; description?: string; request: Record<string, unknown>; result: Record<string, unknown>;
+  success: string; invalid: string; notFound?: string; conflict?: string;
+}) {
+  return { post: { tags: ["ServiceIdentity"], security: [{ bearerAuth: [] }], "x-audience": "service",
+    summary: input.summary, ...(input.description ? { description: input.description } : {}),
+    parameters: [{ name: "x-zelo-tenant", in: "header", required: true, schema: { type: "string", minLength: 1, maxLength: 191 } }],
+    requestBody: { required: true, content: { "application/json": { schema: input.request } } },
+    responses: {
+      "201": { description: input.success, content: { "application/json": { schema: { type: "object", required: ["data", "requestId"],
+        properties: { data: input.result, requestId: { type: "string", format: "uuid" } } } } } },
+      "400": { description: input.invalid }, "401": { description: "原服务凭据无效" },
+      "403": { description: "当前服务、负责人、Core、对象或字段不可用" },
+      ...(input.notFound ? { "404": { description: input.notFound } } : {}),
+      ...(input.conflict ? { "409": { description: input.conflict } } : {}),
+      "503": { description: "服务身份权益或原参加者不可用" }
+    }
+  } };
+}
+
 export function createServiceIdentitiesOpenApi<T extends { paths: Record<string, Record<string, unknown>>;
   components: { schemas: Record<string, unknown> } }>(document: T): T {
   const result = structuredClone(document);

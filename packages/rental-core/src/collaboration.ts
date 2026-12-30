@@ -23,7 +23,7 @@ import { memberProjectionKey } from "./application-member-authority";
 import { rentalOrderDueAt } from "./carrier-shipment";
 import type { RentalReceiptCommitted } from "./postgres-idempotency";
 import { createRentalCompletionServices, lockRentalServiceMember } from "./collaboration-services";
-export { RentalServiceCompletionReadSchema } from "./collaboration-services";
+export { RentalServiceCompletionReadSchema, RentalServiceCompletionResultSchema } from "./collaboration-services";
 
 type Tx = Prisma.TransactionClient;
 type Member = { tenantId: string; userId: string };

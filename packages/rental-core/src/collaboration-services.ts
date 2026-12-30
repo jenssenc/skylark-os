@@ -3,6 +3,7 @@
 import { BadRequestException, ForbiddenException } from "@nestjs/common";
 import type { Prisma } from "@prisma/client";
 import { z } from "zod";
+import { WebhookCoreEventSchema } from "@rental-os/core-contracts/external-webhooks";
 import { CoreEventEnvelopeSchema, CoreEventIdSchema, type CoreEventEnvelope } from "@rental-os/core-contracts/events";
 import type { AutomationObservationPurpose } from "@rental-os/core-contracts/automation";
 import type { CollaborationReference } from "@rental-os/core-contracts/collaboration";
@@ -36,9 +37,15 @@ export async function lockRentalServiceMember(tx: Tx, identities: AutomationIden
   return user;
 }
 
-const fields = ["orderId", "completedAt"] as const;
-export const RentalServiceCompletionReadSchema = z.object({ eventId: CoreEventIdSchema, objectId: z.string().min(1).max(191),
-  fields: z.array(z.enum(fields)).max(fields.length), purpose: z.enum(["business", "original_receipt"]).default("business") }).strict();
+const orderId = WebhookCoreEventSchema.shape.object.shape.id;
+const payload = z.object({ orderId, completedAt: z.string().datetime({ precision: 3 }) }).strict();
+const selectedField = payload.keyof(), fields = selectedField.options;
+export const RentalServiceCompletionResultSchema = WebhookCoreEventSchema.extend({
+  coreId: z.literal(RENTAL_CORE_ID), type: z.literal("order.settled"), version: z.literal(1),
+  object: WebhookCoreEventSchema.shape.object.extend({ type: z.literal("order") }), payload: payload.partial()
+});
+export const RentalServiceCompletionReadSchema = z.object({ eventId: CoreEventIdSchema, objectId: orderId,
+  fields: z.array(selectedField).max(fields.length), purpose: z.enum(["business", "original_receipt"]).default("business") }).strict();
 export function createRentalCompletionServices(input: {
   withOrder<T>(tx: Tx, member: Member, orderId: string, purpose: AutomationObservationPurpose,
     work: (value: { reference: CollaborationReference; fields: Record<string, string | null> }) => Promise<T>): Promise<T>;

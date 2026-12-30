@@ -144,7 +144,8 @@ export function prepareCrmHost(lock: Parameters<PrepareCrmHost>[0], handoff: Par
       return { ...connection, services: connection.services, renewalReads, automation: jobs, renewalWatch: bound.renewalTasks?.watch };
     },
     openapi: { manifest: fixed.manifest, contribution: core.createCrmOpenApi() },
-    serviceOpenapi: { coreId: "crm", operation: "service.recorded", schema: coreOpenApiSchema(collaboration.CrmServiceRecordedReadSchema) },
+    serviceOpenapi: { coreId: "crm", operation: "service.recorded", schema: coreOpenApiSchema(collaboration.CrmServiceRecordedReadSchema),
+      result: coreOpenApiSchema(collaboration.CrmServiceRecordedResultSchema) },
     registerHttp<Host>(options: CrmHttpFactory<Host>) {
       const { CrmHttpModule }: typeof import("@rental-os/crm-core/nest") = require("@rental-os/crm-core/nest");
       return CrmHttpModule.registerFactory({ ...options, useFactory: (host: Host) => {

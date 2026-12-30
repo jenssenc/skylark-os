@@ -95,7 +95,7 @@ npm run start:collaboration -w @rental-os/crm-api
 
 ### 显式服务身份与原事件出站
 
-`composeRentalCrmCollaboration().serviceIntegration` 给出两Core各自的 `participants.cores`、`participants.operations` 与 `connectors`。`rental/order.settled/v1` 读取原订单完成事件；`crm/service.recorded/v1` 读取原Activity及其受权Rental来源。只接受显式选定对象，字段从各Core同源schema选取；服务主体始终是 `ServicePrincipal`，负责人仅用于当前委托复权。订单与原服务记录仍是只读投影；CRM另登记下述受信原邮件反馈操作，普通订单、客户、Activity和Task不开放服务写入口。
+`composeRentalCrmCollaboration().serviceIntegration` 给出两Core各自的 `participants.cores`、`participants.operations` 与 `connectors`。`rental/order.settled/v1` 读取原订单完成事件；`crm/service.recorded/v1` 读取原Activity及其受权Rental来源。只接受显式选定对象，字段从各Core同源schema选取；服务主体始终是 `ServicePrincipal`，负责人仅用于当前委托复权。订单与原服务记录仍是只读投影；组合宿主未登记下述单 CRM 邮件反馈操作，普通订单、客户、Activity 和 Task 不开放服务写入口。
 
 选装入口 [rental-external-integrations-main.ts](src/rental-external-integrations-main.ts) 调用 `rentalCrmCollaborationModule(lock, { externalIntegrations: {} })`，将这组 `participants` 传给公共 `createPlatformServiceIdentities`，把 `connectors` 传给 `createPlatformWebhooks`。模块通过Rental的 `additionalHttp(assembly, platform)` 复用唯一公共模块、数据库、原 `PlatformAuthenticationRepository` 与 `SecretBox`；经营模块只创建一份 `PLATFORM_COMMERCE`，服务占用登记沿 `serviceIdentityCommerceAuthority()`。不另建缺extension的身份仓储，不把Rental负责人变成AutomationActor。上述工厂、Guard、模块及OpenAPI分别沿 `@rental-os/platform-server/service-identities`、`/external-webhooks` 正式出口组合。
 
@@ -105,7 +105,11 @@ npm run start:collaboration -w @rental-os/crm-api
 
 请求沿原Rental身份middleware、精确分流和生命周期，选装Guard只接受实际登记的两个服务POST及原签名接收GET/POST；错误方法、未登记服务、staff路径均不借用该入口。服务管理和Webhook管理仍走当前人类租户权限，服务凭据不能进入普通人类API。原Nest `rawBody:true` 与Webhook控制器直接消费原始Buffer，签名/时效/限流及持久回执仍由公共实现负责。
 
-公开输入是各Core的 `RentalServiceCompletionReadSchema` / `CrmServiceRecordedReadSchema`；正式HTTP路由分别为 `/api/integrations/services/rental/order.settled/v1` 与 `/api/integrations/services/crm/service.recorded/v1`。原服务凭据、租户头、租约和服务范围仍由公共运行器验证。当前合成库定向证据只覆盖Core参加者的当前成员/对象/字段及原事实读取，不包括第19迁移、真实凭据管理或外部Webhook投递。
+公开输入是各Core的 `RentalServiceCompletionReadSchema` / `CrmServiceRecordedReadSchema`；正式HTTP路由分别为 `/api/integrations/services/rental/order.settled/v1` 与 `/api/integrations/services/crm/service.recorded/v1`。原服务凭据、租户头、租约和服务范围仍由公共运行器验证。
+
+接口文档从 [Rental](../../packages/rental-core/src/collaboration-services.ts) 和 [CRM](../../packages/crm-core/src/collaboration-services.ts) 的原事件投影生成。提交原 `eventId` 和对应的订单或客户 `objectId`，在 `fields` 中列出授权字段。成功响应的 `data.object` 标明对象类型、编号和原修订，`data.payload` 只带选定字段；空清单返回空对象。核对原结果使用 `purpose: "original_receipt"`，仍核当前读权。`requestId` 仅用于定位请求。
+
+当前合成库定向证据只覆盖Core参加者的当前成员/对象/字段及原事实读取，不包括第19迁移、真实凭据管理或外部Webhook投递。
 
 当前公开接线仍为开发候选；原独占合成库已验证真实双Core原业务、撤权/停用、部分成功和unknown同键恢复。最终纠错/分页/排队换会话页面尚未实页复验；API、内存行为及构建分别留证，不能互相替代。验收组合须列明三个仓库完整固定SHA，无模型调用、外发、发布或生产迁移证据。
 
@@ -113,7 +117,7 @@ npm run start:collaboration -w @rental-os/crm-api
 
 单CRM通过 `CRM_OUTREACH_FEEDBACK_ENABLED=true` 显式选装原公共服务身份与 Commerce 权益权威，复用本宿主唯一数据库、认证、Guard和CRM实例。`outreach.feedback/v1` 接关联回复/退订/送达报告，`outreach.bounce/v1` 接永久退信；请求和最小结果沿[Core同源合同](../../packages/crm-core/src/outreach-feedback-contracts.ts)，宿主只登记[服务OpenAPI](src/service-feedback-openapi.ts)。默认关闭，缺实际服务权益不可调用；该开关不连接邮箱、不启用外发或解除CRM总停发。
 
-双Core的[CRM服务组合](src/service-participants.ts)将原 `service.recorded` 与反馈登记到一个CRM权威，每个操作仍回原参加者复权。原Rental服务参加者保持，CRM反馈不借Rental对象/空间。同一服务权威另登记outreach.feedback.pending/v1与outreach.bounce.pending/v1，至少需数据0.1.43；[待核报告](../../packages/crm-core/README.md#待核邮件报告)保存原内容和来源，原服务用原正式反馈入口完成关联。数据0.4.0另登记lead.outreach.feedback/v1、lead.outreach.bounce/v1及各自.pending/v1，按操作名限定选定线索。当前支持选定客户/线索及完整运输引用，邮箱扫描、提供者验签、未知对象及缺引用的入站处理尚未实现。停止/拒绝与原事件同事务，原SMTP unknown仍需核原结果，不自动重发。
+单 CRM 的[服务组合](src/service-participants.ts)按启用项登记 CRM 权威，每个操作仍回原参加者复权。反馈不借 Rental 对象或空间。开启反馈时同时登记 outreach.feedback.pending/v1与outreach.bounce.pending/v1，至少需数据0.1.43；[待核报告](../../packages/crm-core/README.md#待核邮件报告)保存原内容和来源，原服务用原正式反馈入口完成关联。数据0.4.0另登记lead.outreach.feedback/v1、lead.outreach.bounce/v1及各自.pending/v1，按操作名限定选定线索。当前支持选定客户/线索及完整运输引用，邮箱扫描、提供者验签、未知对象及缺引用的入站处理尚未实现。停止/拒绝与原事件同事务，原SMTP unknown仍需核原结果，不自动重发。
 
 ### 获客被动接入
 

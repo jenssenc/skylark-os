@@ -10,7 +10,7 @@ import { PLATFORM_AUTH_DATA_STORE, PlatformAuthenticationRepository, SecretBox }
 import { createPlatformDiagnosticsRuntime, type PlatformDiagnosticRecorder } from "@rental-os/platform-server/diagnostics";
 import { PLATFORM_COMMERCE, type PlatformCommerceRuntime } from "@rental-os/platform-server/commerce";
 import { createPlatformServiceIdentities, PlatformServiceIdentitiesModule, PLATFORM_SERVICE_IDENTITIES,
-  createServiceIdentitiesOpenApi, serviceIdentityCommerceAuthority, withServiceIdentityGuard, withServiceIdentityHttpAccess,
+  createServiceIdentitiesOpenApi, serviceOperationOpenApi, serviceIdentityCommerceAuthority, withServiceIdentityGuard, withServiceIdentityHttpAccess,
   type ServiceIdentityHttpApplication } from "@rental-os/platform-server/service-identities";
 import { createPlatformWebhooks, PlatformWebhooksModule, createWebhooksOpenApi, withWebhookGuard, withWebhookHttpAccess,
   WEBHOOK_DIAGNOSTIC_OPERATIONS, type WebhookHttpRuntime } from "@rental-os/platform-server/external-webhooks";
@@ -31,7 +31,7 @@ import type { RentalHostCoreContext, RentalHostCoreSetup } from "@rental-os/rent
 import type { createRentalHostModule, RentalAiHostModule } from "@rental-os/rental-api/app-module";
 import type { createRentalHostHttpPolicy } from "@rental-os/rental-api/http-policy";
 import type { createRentalHostOpenApi } from "@rental-os/rental-api/openapi";
-import { createRentalServiceCompletion, RentalServiceCompletionReadSchema } from "@rental-os/rental-core/collaboration";
+import { createRentalServiceCompletion, RentalServiceCompletionReadSchema, RentalServiceCompletionResultSchema } from "@rental-os/rental-core/collaboration";
 import { prepareSelectedCrmHost, type CrmBinding, type PrepareCrmHost } from "./crm-host-selection";
 import { prepareSelectedMultimodalHost, type MultimodalBinding, type PrepareMultimodalHost } from "./multimodal-host-selection";
 import { createRentalAutomationParticipants } from "./rental-automation";
@@ -252,15 +252,16 @@ export function createRentalCrmCollaborationHost<Binding>(driver: RentalCrmHostD
         const document = multimodalSetup ? createPlatformClientAuthOpenApi(federatedDocument) : federatedDocument;
         if (!external) return document;
         const result = createWebhooksOpenApi(createServiceIdentitiesOpenApi(document));
-        for (const { coreId, operation, schema } of [{ coreId: "rental", operation: "order.settled", schema: coreOpenApiSchema(RentalServiceCompletionReadSchema) },
+        for (const { coreId, operation, schema, result: data } of [{ coreId: "rental", operation: "order.settled",
+          schema: coreOpenApiSchema(RentalServiceCompletionReadSchema), result: coreOpenApiSchema(RentalServiceCompletionResultSchema) },
           ...crmSetup ? [crmSetup.serviceOpenapi] : []]) {
           const path = `/api/integrations/services/${coreId}/${operation}/v1`;
           if (result.paths[path]) throw new Error("双Core服务文档路径冲突");
-          result.paths[path] = { post: { tags: ["ServiceIdentity"], security: [{ bearerAuth: [] }], "x-audience": "service",
-            parameters: [{ name: "x-zelo-tenant", in: "header", required: true, schema: { type: "string", minLength: 1, maxLength: 191 } }],
-            requestBody: { required: true, content: { "application/json": { schema } } },
-            responses: { "201": { description: "原受权事实投影；不提交行业写操作" }, "401": { description: "原服务凭据无效" },
-              "403": { description: "当前租户/Core/负责人/对象或字段不可用" } } } };
+          result.paths[path] = serviceOperationOpenApi({
+            summary: coreId === "rental" ? "按订单读取原结算事件" : "按客户读取原服务记录事件",
+            description: "使用独立服务凭据和原事件编号。objectId 须在当前授权对象内，payload 仅返回 fields 所选字段。original_receipt 只核原结果，不发起新操作。",
+            request: schema, result: data, success: "原受权事实投影；不提交行业写操作", invalid: "原事件、对象、字段或用途不符合合同"
+          });
         }
         return result;
       },

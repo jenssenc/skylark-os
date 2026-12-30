@@ -48,7 +48,8 @@ export interface CrmHostSelection {
     source: ReturnType<typeof createRentalServiceCompletion>;
   }, aiCipher?: import("@rental-os/platform-server").SecretBox): CrmHostConnection;
   openapi: NonNullable<Parameters<typeof createRentalHostOpenApi>[2]>[number];
-  serviceOpenapi: { coreId: "crm"; operation: "service.recorded"; schema: ReturnType<typeof coreOpenApiSchema> };
+  serviceOpenapi: { coreId: "crm"; operation: "service.recorded"; schema: ReturnType<typeof coreOpenApiSchema>;
+    result: ReturnType<typeof coreOpenApiSchema> };
   registerHttp<Host>(options: CrmHttpFactory<Host>): DynamicModule;
 }
 export type PrepareCrmHost = (lock: CoreDeploymentLock, handoff?: () => AutomationEventHandoff<Tx>) => CrmHostSelection;

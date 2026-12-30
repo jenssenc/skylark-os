@@ -12,6 +12,8 @@
 
 公共 selected 宿主通过 `PlatformHostContribution.serviceIdentities` 接入，默认不挂载服务路由。配置管理在 `/api/platform/service-identities`，要求当前租户完整 `system:integration:manage`。管理页沿同源 [HTTP](http.ts) 与 [OpenAPI](openapi.ts)；`catalog` 只发现已静态登记操作。
 
+宿主按实际登记的 POST 操作调用 `serviceOperationOpenApi`，传入 Core 的请求与结果定义。服务调用成功返回 HTTP 201，`data` 是原业务投影或收据，`requestId` 沿[公共响应](../../common/request-id.interceptor.ts)标识本次请求。是否已受理、待核或已完成须读对应的 `data`；`requestId` 不能替代业务操作键。
+
 平台来源单独登记 `participants.platform: PlatformServiceIdentityAuthority[]`。其范围使用 `{kind:"platform", source, operation, version, fields, objects}`，Core原范围仍使用 `coreId`；`platform:commerce` 仅是内部索引，不能传入Core授权。正式经营事件可从同一 `PLATFORM_COMMERCE` 的 `events.serviceIdentityAuthority()` 登记7种事件type/version和原4字段；它在同一事务复核管理者、负责人当前 `rental-os:subscription:view`、对象与原事实。负责人只代表委托读权，调用和审计仍是独立service主体。静态HTTP动作继续只接受原明确Core路由，平台来源并未获得通用HTTP执行权。
 
 ## 凭据和恢复

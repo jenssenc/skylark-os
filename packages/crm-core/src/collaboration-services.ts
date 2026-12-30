@@ -4,6 +4,7 @@ import { crmPlatformData } from "./platform-data-port";
 import { BadRequestException, ForbiddenException } from "@nestjs/common";
 import { z } from "zod";
 import type { PlatformCoreTransaction } from "@rental-os/platform-core-host";
+import { WebhookCoreEventSchema } from "@rental-os/core-contracts/external-webhooks";
 import { CoreEventIdSchema, type CoreEventEnvelope } from "@rental-os/core-contracts/events";
 import type { CoreServiceIdentityAuthority, CoreServiceOperationScope, CoreServiceOperationTarget, ServicePrincipal } from "@rental-os/core-contracts/service-identities";
 import type { AutomationObservationPurpose } from "@rental-os/core-contracts/automation";
@@ -11,16 +12,23 @@ import type { AutomationIdentityReader } from "@rental-os/platform-server/automa
 import type { ServiceHttpOperation } from "@rental-os/platform-server/service-identities";
 import type { WebhookConnector } from "@rental-os/platform-server/external-webhooks";
 import { requestFingerprint } from "@rental-os/platform-contracts/request-fingerprint";
-import { CRM_CORE_ID, CrmIdSchema } from "./contracts";
+import { CRM_CORE_ID, CrmIdSchema, CrmRevisionSchema } from "./contracts";
+import { CrmActivitySchema } from "./timeline-contracts";
 
 type Member = { tenantId: string; userId: string };
 /** 仅持有原Auth事实的锁；账号/角色解释沿同根身份仓储，不签发或冒充负责人会话。 */
 export async function lockCrmServiceMember<Tx extends PlatformCoreTransaction>(tx: Tx, identities: AutomationIdentityReader<Tx>, member: Member) {
   return crmPlatformData(tx).lockServiceMember(member, id => identities.findUserByIdInPostgresTransaction(id, tx));
 }
-const fields = ["collaborationId", "activityId", "customerRevision"] as const;
+const payload = z.object({ collaborationId: CrmActivitySchema.shape.collaborationId,
+  activityId: CrmActivitySchema.shape.id, customerRevision: CrmRevisionSchema }).strict();
+const selectedField = payload.keyof(), fields = selectedField.options;
+export const CrmServiceRecordedResultSchema = WebhookCoreEventSchema.extend({
+  coreId: z.literal(CRM_CORE_ID), type: z.literal("service.recorded"), version: z.literal(1),
+  object: WebhookCoreEventSchema.shape.object.extend({ type: z.literal("customer"), id: CrmIdSchema }), payload: payload.partial()
+});
 export const CrmServiceRecordedReadSchema = z.object({ eventId: CoreEventIdSchema, objectId: CrmIdSchema,
-  fields: z.array(z.enum(fields)).max(fields.length), purpose: z.enum(["business", "original_receipt"]).default("business") }).strict();
+  fields: z.array(selectedField).max(fields.length), purpose: z.enum(["business", "original_receipt"]).default("business") }).strict();
 export function createCrmCollaborationServices<Tx extends PlatformCoreTransaction>(input: {
   withCustomer<T>(tx: Tx, member: Member, customerId: string, purpose: AutomationObservationPurpose, work: () => Promise<T>): Promise<T>;
   readEvent(tx: Tx, principal: ServicePrincipal, id: string, purpose: AutomationObservationPurpose): Promise<CoreEventEnvelope>;
