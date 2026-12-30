@@ -151,20 +151,9 @@ export function createPrismaOriginalCommitOperationSource<Output>(
     requireReconcileCapability(capability, expected);
   };
 
-  const inspectSnapshot = async (
-    reader: CommitOperationPrismaReader,
-    reference: OriginalCommitOperationReference,
-    mode: 'read_step_terminal' | 'transition_task',
-    tx?: Prisma.TransactionClient,
-    signal?: AbortSignal,
-    principal?: RuntimePrincipalSnapshot,
-  ) => {
-    if (!reference || [reference.tenantId, reference.taskId, reference.runId, reference.stepId,
-      reference.idempotencyKey, reference.capability?.id, reference.capability?.version]
-      .some(value => typeof value !== 'string' || !value.trim() || value.length > 191)
-      || reference.actionId !== undefined && (typeof reference.actionId !== 'string' || !reference.actionId.trim() || reference.actionId.length > 191)
-      || !/^[a-f0-9]{64}$/u.test(reference.payloadHash))
-      throw new CapabilityChannelError('AI_RECONCILE_UNAVAILABLE', '原操作定位不完整');
+  const resolvePrincipal = async (reference: OriginalCommitOperationReference,
+    mode: 'read_step_terminal' | 'transition_task', tx?: Prisma.TransactionClient,
+    signal?: AbortSignal, principal?: RuntimePrincipalSnapshot) => {
     if (signal?.aborted) {
       throw new CapabilityChannelError('AI_ACCESS_DENIED', '原操作核验已中止');
     }
@@ -187,6 +176,25 @@ export function createPrismaOriginalCommitOperationSource<Output>(
         throw new CapabilityChannelError('AI_ACCESS_DENIED', '缺少原服务端核实的当前代表关系');
       await ports.assertPrincipalRelationship(structuredClone(context), structuredClone(principal), mode, tx, signal);
     }
+    if (signal?.aborted) throw new CapabilityChannelError('AI_ACCESS_DENIED', '原操作核验已中止');
+    return { context, access, wall };
+  };
+
+  const inspectSnapshot = async (
+    reader: CommitOperationPrismaReader,
+    reference: OriginalCommitOperationReference,
+    mode: 'read_step_terminal' | 'transition_task',
+    tx?: Prisma.TransactionClient,
+    signal?: AbortSignal,
+    principal?: RuntimePrincipalSnapshot,
+  ) => {
+    if (!reference || [reference.tenantId, reference.taskId, reference.runId, reference.stepId,
+      reference.idempotencyKey, reference.capability?.id, reference.capability?.version]
+      .some(value => typeof value !== 'string' || !value.trim() || value.length > 191)
+      || reference.actionId !== undefined && (typeof reference.actionId !== 'string' || !reference.actionId.trim() || reference.actionId.length > 191)
+      || !/^[a-f0-9]{64}$/u.test(reference.payloadHash))
+      throw new CapabilityChannelError('AI_RECONCILE_UNAVAILABLE', '原操作定位不完整');
+    const { context, access, wall } = await resolvePrincipal(reference, mode, tx, signal, principal);
     const taskQuery = {
       where: access.where,
       select: {
@@ -330,9 +338,8 @@ export function createPrismaOriginalCommitOperationSource<Output>(
         actionId: step.actionId, fingerprint: step.requestFingerprint, inputRef: step.inputRef,
         toolCode: step.toolCode, toolVersion: step.toolVersion }, registration, consumption });
     if (mode === 'read_step_terminal') {
-      const latest = structuredClone(await ports.resolveExecutionContext(reference.taskId, mode, tx));
-      if (contextIdentity(latest) !== contextIdentity(context)
-        || aiTaskAccessFromContext(latest, reference.taskId, now()).bindingKey !== access.bindingKey || signal?.aborted)
+      const latest = await resolvePrincipal(reference, mode, tx, signal, principal);
+      if (contextIdentity(latest.context) !== contextIdentity(context) || latest.access.bindingKey !== access.bindingKey)
         throw new CapabilityChannelError('AI_ACCESS_DENIED', '读取原登记期间当前读权已变化');
     }
     return { context, access, wall, task, run, step, consumption, registration, originalBindingHash };
@@ -433,6 +440,20 @@ export function createPrismaOriginalCommitOperationSource<Output>(
 
   const source: OriginalCommitOperationSource<Output> = {
     assertReconcileRead,
+    async assertPrincipalCurrent(reference, principal, mode, signal, transaction) {
+      reference = structuredClone(reference); principal = structuredClone(principal);
+      if (!principal?.executionIdentity)
+        throw new CapabilityChannelError('AI_ACCESS_DENIED', '缺少原服务端核实的当前身份');
+      const recheck = async (native?: Prisma.TransactionClient) => {
+        await resolvePrincipal(reference, mode, native, signal, principal);
+      };
+      if (!transaction && mode === 'read_step_terminal') return recheck();
+      const transactions = mode === 'transition_task' ? currentRun?.transactions : ports.readTransactions ?? currentRun?.transactions;
+      if (!transaction || !isTransactionClient(transaction) || !transactions || !isStrictAiTaskTransactionBoundary(transactions))
+        throw new CapabilityChannelError('AI_ACCESS_DENIED', '末次身份与关系核验须复用原 Native 参加者');
+      return withRequiredHeldAiTaskTransaction(transactions, transaction,
+        { kind: mode === 'transition_task' ? 'task' : 'task_control', taskId: reference.taskId }, () => recheck(transaction));
+    },
     async read(reference, signal, transaction, expectedReconcileRead, principal) {
       if (!transaction) return readSnapshot(reference, signal, undefined, expectedReconcileRead, principal);
       const readTransactions = ports.readTransactions ?? currentRun?.transactions;
@@ -556,12 +577,11 @@ export function createPrismaOriginalCommitOperationSource<Output>(
             throw new CapabilityChannelError('AI_CHECKPOINT_UNSATISFIED', '原计划的前置步骤尚未取得原结果');
         }
         await ports.coreReceipts.assertNotCommittedInTransaction(tx, structuredClone(reference), signal, originalApproval);
-        const current = await ports.resolveExecutionContext(reference.taskId, 'transition_task', tx);
+        const current = await resolvePrincipal(reference, 'transition_task', tx, signal, principal);
         if (signal?.aborted || run.leaseExpiresAt.getTime() <= now().getTime()
           || goal.goal.deadline !== null && Date.parse(goal.goal.deadline) <= now().getTime())
           throw new CapabilityChannelError('AI_ACCESS_DENIED', '原提交核验已中止或租约已过期');
-        if (contextIdentity(current) !== contextIdentity(context)
-          || aiTaskAccessFromContext(current, reference.taskId, now()).bindingKey !== access.bindingKey)
+        if (contextIdentity(current.context) !== contextIdentity(context) || current.access.bindingKey !== access.bindingKey)
           throw new CapabilityChannelError('AI_ACCESS_DENIED', '原提交主体在核验期间已变化');
         assertReconcileRead(reference.capability, observation.reconcileRead);
       });

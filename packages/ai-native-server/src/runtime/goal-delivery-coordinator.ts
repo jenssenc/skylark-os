@@ -251,6 +251,9 @@ export type OriginalCommitOperationObservation<Output> = Readonly<{
 export interface OriginalCommitOperationSource<Output> {
   /** Pure comparison with the Core's current resolver; never an execution grant. */
   assertReconcileRead(capability: RuntimeCapabilityRef, expected: RuntimeCapabilityRef): void;
+  /** Recheck current identity/representation only, without Core execution or C05 consumption. */
+  assertPrincipalCurrent(reference: OriginalCommitOperationReference, principal: RuntimePrincipalSnapshot,
+    operation: 'read_step_terminal' | 'transition_task', signal?: AbortSignal, transaction?: object): Promise<void>;
   read(reference: OriginalCommitOperationReference, signal?: AbortSignal, transaction?: object,
     expectedReconcileRead?: RuntimeCapabilityRef, principal?: RuntimePrincipalSnapshot): Promise<OriginalCommitOperationObservation<Output>>;
   assertCurrent(reference: OriginalCommitOperationReference, observation: OriginalCommitOperationObservation<Output>, signal?: AbortSignal,
@@ -275,6 +278,7 @@ export function createApprovedCommitDispatcher<Output = unknown>(ports: {
 }) {
   if (typeof ports.channel?.executeReconcileRead !== 'function'
     || typeof ports.originalOperations?.assertReconcileRead !== 'function'
+    || typeof ports.originalOperations?.assertPrincipalCurrent !== 'function'
     || typeof ports.originalOperations?.read !== 'function'
     || typeof ports.originalOperations.assertCurrent !== 'function'
     || typeof ports.originalOperations.assertDispatchableIn !== 'function')
@@ -287,10 +291,12 @@ export function createApprovedCommitDispatcher<Output = unknown>(ports: {
       .some(value => typeof value !== 'string' || !value.trim() || value.length > 191)
       || !/^[a-f0-9]{64}$/u.test(reference.payloadHash))
       throw new CapabilityChannelError('AI_RECONCILE_UNAVAILABLE', '原操作定位不完整');
+    let originalPrincipal: RuntimePrincipalSnapshot | undefined;
     const result = await ports.channel.executeReconcileRead({ commitCapability: reference.capability,
       idempotencyKey: reference.idempotencyKey, signal }, async ({ reconcileRead, principal }) => {
       if (!principal?.executionIdentity)
         throw new CapabilityChannelError('AI_ACCESS_DENIED', '通道缺少原服务端核实的当前身份');
+      originalPrincipal = structuredClone(principal);
       const observation = structuredClone(await ports.originalOperations.read(structuredClone(reference), signal, transaction,
         structuredClone(reconcileRead), structuredClone(principal)));
       if (!observation || requestFingerprint(observation.reference) !== requestFingerprint(reference)
@@ -306,10 +312,11 @@ export function createApprovedCommitDispatcher<Output = unknown>(ports: {
       if (signal?.aborted) throw new CapabilityChannelError('AI_ACCESS_DENIED', '读取原操作已中止');
       return observation;
     }, transaction);
-    if (result.status !== 'reconciled' || result.idempotencyKey !== reference.idempotencyKey
+    if (!originalPrincipal || result.status !== 'reconciled' || result.idempotencyKey !== reference.idempotencyKey
       || requestFingerprint(result.commitCapability) !== requestFingerprint(reference.capability)
       || requestFingerprint(result.reconcileRead) !== requestFingerprint(result.output.reconcileRead))
       throw new CapabilityChannelError('AI_RECONCILE_UNAVAILABLE', '通道核回的原收据读口不一致');
+    await ports.originalOperations.assertPrincipalCurrent(reference, originalPrincipal, 'read_step_terminal', signal, transaction);
     ports.originalOperations.assertReconcileRead(reference.capability, result.reconcileRead);
     return result.output;
   };
@@ -499,6 +506,9 @@ export function createApprovedCommitDispatcher<Output = unknown>(ports: {
                   taskId: params.taskId, evidenceSnapshots: step.evidenceSnapshots });
                 if (!fresh.fresh) throw new CapabilityChannelError('AI_REVISION_CONFLICT', fresh.detail);
               }
+              // The fence/evidence reads above may outlive a delegation. This
+              // last read reuses its original authority, never consumes C05 again.
+              await ports.originalOperations.assertPrincipalCurrent(reference, args.principal, 'transition_task', params.signal, tx);
               if (executionEntered || params.signal?.aborted)
                 throw new CapabilityChannelError('AI_ACCESS_DENIED', '操作已派发或调用已中止，请核对原收据');
               ports.originalOperations.assertReconcileRead(reference.capability, existing.reconcileRead);
