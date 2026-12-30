@@ -154,13 +154,22 @@ function WorkResults({ source, query, presentation, sourceTitle, expectedContain
     selection.current = lifetime;
     return () => { lifetime.abort(); selection.current = undefined; };
   }, [!!onCandidate, busy, result.error, result.data, result.dataUpdatedAt, offset]);
-  // 失败时不保留旧摘要，授权变化也不能由旧页面缓存延长。
-  const rows = !result.error && current() ? (result.data?.items ?? []).filter(item => href(item.to)) : [];
+  // 列表和详情分别获权。过滤掉不可打开的定位后，剩余条数不能代表原来源总量。
+  const observed = !result.error && current() ? result.data : undefined;
+  const rows = observed?.items.filter(item => href(item.to)) ?? [];
   const text = (zh: string, en: string) => locale === "en-US" ? en : zh;
+  const partial = !!observed && rows.length !== observed.items.length;
+  const taskNotice = !observed ? text("请重新核对当前业务范围", "Check the current business scope again")
+    : partial && !rows.length ? text("本页待办暂时无法打开", "The pending items on this page cannot be opened right now")
+    : partial ? text("部分待办暂时无法打开", "Some pending items cannot be opened right now")
+    : !rows.length && observed.hasMore ? text("本页暂无可显示的待办，请查看后续记录", "No pending items to show on this page. Check the next page.")
+    : undefined;
+  const emptyTasks = taskNotice ?? (offset ? text("本页没有待处理事项", "No pending work on this page")
+    : text("当前范围没有待处理事项", "No pending work in this scope"));
   if (presentation !== "table") {
     const featured = presentation === "featured";
     const limitShown = featured ? 2 : 3;
-    const more = rows.length > limitShown || result.data?.hasMore;
+    const more = rows.length > limitShown || observed?.hasMore;
     return <section className={featured ? "home-priority" : "home-source"} aria-label={sourceTitle}>
       <div className={featured ? "home-section-title" : "home-source-title"}>
         {!featured && <ListTodo aria-hidden="true"/>}
@@ -168,7 +177,7 @@ function WorkResults({ source, query, presentation, sourceTitle, expectedContain
           <button type="button" className="home-source-name" disabled={busy} onClick={() => {
             if (current()) host.navigate("/work?view=tasks");
           }}>{sourceTitle}</button>}
-          {rows.length > 0 && <small>{rows.length}{result.data?.hasMore ? "+" : ""}</small>}
+          {rows.length > 0 && !partial && <small>{rows.length}{observed?.hasMore ? "+" : ""}</small>}
         </h2>
         <button className="home-reload" type="button" aria-label={text("刷新", "Refresh") + " " + sourceTitle} disabled={busy}
           onClick={() => void result.refetch()}><RefreshCw size={14} /></button>
@@ -180,22 +189,23 @@ function WorkResults({ source, query, presentation, sourceTitle, expectedContain
         }}>{text("查看全部", "View all")}<ChevronRight size={14} /></button>}
       </div>
       <div className={featured ? "home-work-card" : undefined}>
-        <QueryState loading={result.isPending} error={result.error} onRetry={result.refetch}>
+        <QueryState loading={result.isPending} error={result.error} onRetry={result.refetch} hasData={!!observed}>
           {rows.length ? <ul className="home-business-list">{rows.slice(0, expanded ? rows.length : limitShown).map((item, index) => <li key={item.id}>
             <span className="home-job-icon" aria-hidden="true">{index === 0 ? <Route /> : <ClipboardList />}</span>
             <div><strong>{item.title}</strong>{item.description && <p>{item.description}</p>}
               {featured && <small><span className="home-item-source"><Building2 size={15} aria-hidden="true"/>{sourceTitle}</span></small>}</div>
             <Button size="small" type={index === 0 && featured ? "primary" : "default"} disabled={busy || !href(item.to)}
               onClick={() => { const target = href(item.to); if (target) host.navigate(target); }}>{text("查看详情", "Details")}</Button>
-          </li>)}</ul> : <p className="agent-source-empty">{text("当前范围没有待处理事项", "No pending work in this scope")}</p>}
+          </li>)}</ul> : <p className="agent-source-empty">{featured && sourceTitle && sourceTitle + " · "}{emptyTasks}</p>}
+          {rows.length > 0 && taskNotice && <p className="agent-source-empty" role="status">{taskNotice}</p>}
         </QueryState>
       </div>
     </section>;
   }
-  return <QueryState loading={result.isPending} error={result.error} onRetry={result.refetch}
+  return <QueryState loading={result.isPending} error={result.error} onRetry={result.refetch} hasData={!!observed}
     transitionKey={JSON.stringify([host.lifetimeKey, offset, Boolean(result.error)])}>
     <><Table rowKey="id" dataSource={rows} loading={result.isPending} refreshing={result.isFetching} onRefresh={result.refetch} pagination={false} sorting={false}
-      locale={{ emptyText: text(source.kind === "tasks" ? "当前范围没有待处理事项" : "没有匹配结果", source.kind === "tasks" ? "No pending work in this scope" : "No matching results") }}
+      locale={{ emptyText: source.kind === "tasks" ? emptyTasks : text("没有匹配结果", "No matching results") }}
       columns={[{ title: text("事项", "Item"), key: "title", render: (_, item) => <DataTableText primary={item.title} secondary={item.description} /> },
         { title: text("操作", "Action"), key: "actions", render: (_, item) => <>
           <Button disabled={busy} onClick={() => { const target = href(item.to); if (target) host.navigate(target); }}>{text("打开", "Open")}</Button>
@@ -204,6 +214,7 @@ function WorkResults({ source, query, presentation, sourceTitle, expectedContain
             onCandidate(item.id, getCoreContainer?.(source.coreId, source.pageId), () => !!href(item.to), selection.current.signal);
           }}>{text("核对关联", "Review link")}</Button>}
         </> }]} />
+    {source.kind === "tasks" && rows.length > 0 && taskNotice && <p className="agent-source-empty" role="status">{taskNotice}</p>}
     <div className="workbench-pager" aria-label={text("来源分页", "Source pagination")}>
       <Button disabled={busy || !!result.error || offset === 0} onClick={() => setPosition(value => ({ ...value, page: Math.max(0, value.page - 1) }))}>{text("上一页", "Previous")}</Button>
       <span>{text(`第 ${offset / limit + 1} 页`, `Page ${offset / limit + 1}`)}</span>
