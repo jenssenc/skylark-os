@@ -170,14 +170,14 @@ export function assertAiCollaborationPolicyPlan(policy: AiCollaborationPolicySna
  * settings for settlement and never stores a parallel usage total. */
 export function createPublicAiCollaborationBudgets(input: { db: PrismaClient; transactions: AiTaskTransactionBoundary<Tx> }) {
   const resourceBudget = createPublicAiCollaborationResourceBudget({ ...input, async readOriginalLimits(_tx, root) {
-    const policy = readAiCollaborationOriginalPolicy(root);
+    const policy = readAiCollaborationPolicySnapshot(root);
     const counters = (value: z.infer<typeof resources>) => ({ steps: BigInt(value.steps), calls: BigInt(value.calls),
       active_ms: BigInt(value.active_ms), output_bytes: BigInt(value.output_bytes) });
     return { total: counters(policy.resources.total), professionals: counters(policy.resources.professionals),
-      roles: { coordinator: counters(policy.roles.coordinator.resources), customer_analysis: counters(policy.roles.customer_analysis.resources),
-        rental_analysis: counters(policy.roles.rental_analysis.resources), policy_knowledge: counters(policy.roles.policy_knowledge.resources) } };
+      roles: Object.fromEntries(Object.entries(policy.roles).filter(([, value]) => value.enabled)
+        .map(([role, value]) => [role, counters(value.resources)])) };
   } });
   const modelBudget = createPublicAiCollaborationModelBudget({ ...input, resourceBudget,
-    async readOriginalLimits(_tx, root) { return readAiCollaborationOriginalPolicy(root).model; } });
+    async readOriginalLimits(_tx, root) { return readAiCollaborationPolicySnapshot(root).model; } });
   return Object.freeze({ resourceBudget, modelBudget });
 }

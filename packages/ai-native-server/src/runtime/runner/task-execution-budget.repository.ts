@@ -3,8 +3,8 @@ import { prismaRuntime } from '@rental-os/platform-server/prisma-runtime';
 import type { Prisma, PrismaClient } from '@prisma/client';
 import { requestFingerprint } from '@rental-os/platform-contracts/request-fingerprint';
 import { consumeOriginalTaskRunEvidenceObservation } from './task-run-evidence.repository';
-import { consumeAiCollaborationResourceBudget, type AiCollaborationResourceParticipant } from '../../collaboration-resource-budget';
-import { AI_CRM_RENEWAL_TEMPLATE_V1 } from '../../collaboration-plan';
+import { collaborationMeterSelect, requiresCollaborationMeter, consumeAiCollaborationResourceBudget,
+  type AiCollaborationResourceParticipant } from '../../collaboration-resource-budget';
 import { originalTaskReservationPolicy } from './persisted-plan-resource-policy.source';
 import {
   AiTaskExecutionBudgetError, AiTaskExecutionPreReservationLimitError, isRecoveryTimeLease, type AiTaskExecutionBudgetPort, type AiTaskExecutionBudgetSnapshot,
@@ -136,9 +136,15 @@ export class TaskExecutionBudgetRepository implements AiTaskExecutionBudgetPort 
   private async currentTask(tx: Tx, taskId: string, lease: AiTaskExecutionLease,
     before: Awaited<ReturnType<AiTaskExecutionScopeSource['resolve']>>,
     operation: Parameters<AiTaskExecutionScopeSource['resolve']>[2] = 'write') {
-    await this.collaboration?.lock(tx, before.scopeId, taskId);
+    // 协作根先于 Task 加锁。预读只决定是否取根锁，锁内依旧按当前权限重读。
+    if (this.collaboration) {
+      const source = await tx.aiTask.findFirst({ where: { AND: [before.taskWhere, { scopeId: before.scopeId }] },
+        select: collaborationMeterSelect });
+      if (!source || source.id !== taskId) throw new AiTaskExecutionBudgetError('AI_ACCESS_DENIED');
+      if (requiresCollaborationMeter(source)) await this.collaboration.lock(tx, before.scopeId, taskId);
+    }
     await tx.$queryRaw(prismaRuntime.sql`SELECT id FROM ai_tasks WHERE "scopeId" = ${before.scopeId} AND id = ${taskId} FOR UPDATE`);
-    await this.verifyCurrentAccess(tx, taskId, lease, before, operation);
+    return this.verifyCurrentAccess(tx, taskId, lease, before, operation);
   }
 
   private async verifyCurrentAccess(tx: Tx, taskId: string, lease: AiTaskExecutionLease,
@@ -146,10 +152,12 @@ export class TaskExecutionBudgetRepository implements AiTaskExecutionBudgetPort 
     operation: Parameters<AiTaskExecutionScopeSource['resolve']>[2] = 'write') {
     const current = await this.access(taskId, lease, operation, this.nativeScope ? tx : undefined);
     if (current.scopeId !== before.scopeId || current.bindingKey !== before.bindingKey) throw new AiTaskExecutionBudgetError('AI_ACCESS_DENIED');
-    const task = await tx.aiTask.findFirst({ where: { AND: [current.taskWhere, { scopeId: current.scopeId }] }, select: { id: true, sceneCode: true } });
-    if (!task) throw new AiTaskExecutionBudgetError('AI_ACCESS_DENIED');
-    if (task.sceneCode === AI_CRM_RENEWAL_TEMPLATE_V1.id && !this.collaboration)
+    const task = await tx.aiTask.findFirst({ where: { AND: [current.taskWhere, { scopeId: current.scopeId }] }, select: collaborationMeterSelect });
+    if (!task || task.id !== taskId) throw new AiTaskExecutionBudgetError('AI_ACCESS_DENIED');
+    if (!requiresCollaborationMeter(task)) return;
+    if (!this.collaboration || this.collaboration.original(tx, current.scopeId, taskId).root.templateId !== task.sceneCode)
       throw new AiTaskExecutionBudgetError('AI_RESOURCE_UNAVAILABLE');
+    return this.collaboration;
   }
 
   private async policy(taskId: string, lease: AiTaskExecutionLease, originalOnly = false) {
@@ -365,7 +373,7 @@ return this.transactions.withAiTaskTransaction(tx, { kind: 'task', taskId }, asy
       || evidence.requestFingerprint !== expected || evidence.resource !== input.resource || !counter(evidence.actualAmount) || !id(evidence.evidenceRef) || !/^[a-f0-9]{64}$/u.test(evidence.evidenceHash))) throw new AiTaskExecutionBudgetError('AI_ACCESS_DENIED');
     const result = await this.db.$transaction(async tx => {
 const originalWork = async () => {
-      await this.currentTask(tx, input.taskId, input.lease, access, operation);
+      const collaboration = await this.currentTask(tx, input.taskId, input.lease, access, operation);
       const held = await this.activeLease(tx, scopeId, input.lease, action !== 'reserve' && input.target.kind === 'run' && input.resource === 'active_ms');
       if (recoveryTime) {
         const marker = await tx.aiTaskRunOverhead.findUnique({ where: { scopeId_taskId_id: { scopeId, taskId: input.taskId, id: input.chargeId } } });
@@ -425,7 +433,7 @@ const originalWork = async () => {
         : await this.reservationLimited(tx, scopeId, input.taskId, input.lease, budget as unknown as Record<string, unknown>, policy,
           { [input.resource]: input.amount }, input.target.kind === 'step');
       if (limited) throw new AiTaskExecutionBudgetError('AI_RUN_LIMIT');
-      if (this.collaboration && !await this.collaboration.permits(tx, scopeId, input.taskId, { [input.resource]: input.amount }))
+      if (collaboration && !await collaboration.permits(tx, scopeId, input.taskId, { [input.resource]: input.amount }))
         throw new AiTaskExecutionBudgetError('AI_RUN_LIMIT');
       const data = { scopeId, taskId: input.taskId, chargeId: input.chargeId, runId: input.lease.runId,
         stepId: input.target.kind === 'step' ? input.target.stepId : null, actionId: input.target.kind === 'step' ? input.target.actionId : null,
@@ -523,7 +531,7 @@ const originalWork = async () => {
     return this.db.$transaction(async tx => {
 checkpoint('rotation_writer_acquired');
 return this.transactions.withAiTaskTransaction(tx, { kind: recoveryTime ? 'task_control' : 'task', taskId: input.taskId }, async () => {
-      await this.currentTask(tx, input.taskId, input.lease, access, operation);
+      const collaboration = await this.currentTask(tx, input.taskId, input.lease, access, operation);
       const held = await this.activeLease(tx, access.scopeId, input.lease);
       if (held.leaseExpiresAt?.getTime() !== Date.parse(input.expiresAt)) throw new AiTaskExecutionBudgetError('AI_ACCESS_DENIED');
       const budget = await this.lockBudget(tx, access.scopeId, input.taskId);
@@ -576,7 +584,7 @@ return this.transactions.withAiTaskTransaction(tx, { kind: recoveryTime ? 'task_
       const maximum = Math.min(input.maximumMs, Date.parse(input.expiresAt) - this.clock().getTime());
       const amount = free < BigInt(Math.max(0, Math.floor(maximum))) ? free : BigInt(Math.max(0, Math.floor(maximum)));
       if (amount < 1n) throw new AiTaskExecutionBudgetError('AI_RUN_LIMIT');
-      if (this.collaboration && !await this.collaboration.permits(tx, access.scopeId, input.taskId,
+      if (collaboration && !await collaboration.permits(tx, access.scopeId, input.taskId,
         { active_ms: evidence.actualAmount + amount - original.amount })) throw new AiTaskExecutionBudgetError('AI_RUN_LIMIT');
       const request: AiTaskExecutionChargeRequest = { taskId: input.taskId, lease: input.lease, chargeId: input.nextChargeId,
         resource: 'active_ms', amount, target: { kind: 'run' } };
@@ -725,7 +733,7 @@ return this.transactions.withAiTaskTransaction(tx, { kind: recoveryTime ? 'task_
     const scopeId = access.scopeId, fingerprints = inputs.map(input => this.fingerprint(input));
     const result = await this.db.$transaction(async tx => {
 return this.transactions.withAiTaskTransaction(tx, { kind: 'task', taskId: first.taskId }, async () => {
-      await this.currentTask(tx, first.taskId, first.lease, access);
+      const collaboration = await this.currentTask(tx, first.taskId, first.lease, access);
       await this.activeLease(tx, scopeId, first.lease);
       const budget = await this.lockBudget(tx, scopeId, first.taskId);
       this.snapshot(budget as unknown as Record<string, unknown>, policy);
@@ -746,7 +754,7 @@ return this.transactions.withAiTaskTransaction(tx, { kind: 'task', taskId: first
       const charges = [...existing];
       const limited = !replayed && (await this.reservationLimited(tx, scopeId, first.taskId, first.lease,
         budget as unknown as Record<string, unknown>, policy, Object.fromEntries(inputs.map(input => [input.resource, input.amount])), true)
-        || Boolean(this.collaboration && !await this.collaboration.permits(tx, scopeId, first.taskId,
+        || Boolean(collaboration && !await collaboration.permits(tx, scopeId, first.taskId,
         Object.fromEntries(inputs.map(input => [input.resource, input.amount])))));
       if (!replayed && !limited) {
         const update: Record<string, unknown> = { revision: { increment: 1 } };

@@ -338,7 +338,7 @@ function buildInstalledPlan(input: Omit<Parameters<typeof prepareInstalledAiColl
     const slot = byRole.get(role), lead = role === definition.coordinator;
     const ids = generations.get(role) ?? new Map<number, string>();
     if (!slot || ids.has(generation) || generation > (lead ? 1 : definition.supplementsPerRole + 1)) throw invalid();
-    const id = lead ? coordinator : 'role-' + compact([role, slot.role]) + ':' + generation;
+    const id = lead ? coordinator : installedRolePrefix(slot) + generation;
     ids.set(generation, id);
     generations.set(role, ids);
   }
@@ -361,10 +361,8 @@ function buildInstalledPlan(input: Omit<Parameters<typeof prepareInstalledAiColl
       if (!members) continue;
       dependsOn.push(...members.values());
     }
-    const hash = requestFingerprint([root.id, root.creationFingerprint, nodeId]);
     result.set(nodeId, Object.freeze({ nodeId, role, reference: slot.role, generation, required: slot.required,
-      dependsOn: Object.freeze(dependsOn.sort()), taskKey: nodeId === coordinator ? rootKey : 'ai-collaboration-task:' + hash,
-      dispatchKey: 'ai-collaboration-dispatch:' + hash }));
+      dependsOn: Object.freeze(dependsOn.sort()), ...installedKeys(root, rootKey, nodeId) }));
   }
 
   const old = new Map(currentPlan?.nodes.map(node => [node.nodeId, node]));
@@ -450,4 +448,38 @@ export function verifyAiCollaborationPlanHistory(input: {
   }
   if (!plan || dispatchedNodes.size !== dispatched.size || members.size !== dispatched.size) throw conflict();
   return { plan, members };
+}
+
+const installedRolePrefix = (slot: CoreAiCollaborationTemplate['nodes'][number]) => 'role-' + compact([slot.id, slot.role]) + ':';
+function installedKeys(root: Root, rootKey: string, nodeId: string) {
+  const hash = requestFingerprint([root.id, root.creationFingerprint, nodeId]);
+  return { taskKey: nodeId === coordinator ? rootKey : 'ai-collaboration-task:' + hash,
+    dispatchKey: 'ai-collaboration-dispatch:' + hash };
+}
+
+/** 计量锁内按已派发的原节点归集岗位。改稿保留派发身份，计量无须反复扫描整条版本链。
+ * 此处只核岗位与原任务，不替代计划复核、授权或新派发的依赖检查。 */
+export function installedAiCollaborationMeter(root: Root & { planRevision: number }, task: RootTask) {
+  const original = originalTemplate(root);
+  if (!original) return;
+  const rootKey = verifyAiCollaborationRootTask(root, task), { definition } = original;
+  const slots = new Map(definition.nodes.filter(slot => slot.id !== definition.coordinator)
+    .map(slot => [installedRolePrefix(slot), slot.id]));
+  return {
+    coordinator: definition.coordinator,
+    role(row: AiCollaborationHistory['dispatches'][number] & {
+      task: Pick<RootTask, 'id' | 'creationKey' | 'inputHash' | 'inputRevision'>
+    }) {
+      const { nodeId } = row, lead = nodeId === coordinator;
+      const start = nodeId.lastIndexOf(':') + 1, generation = Number(nodeId.slice(start));
+      const role = lead ? definition.coordinator : slots.get(nodeId.slice(0, start));
+      const keys = installedKeys(root, rootKey, nodeId);
+      if (!role || !Number.isSafeInteger(generation) || generation < 1 || generation > definition.supplementsPerRole + 1
+        || String(generation) !== nodeId.slice(start) || row.task.id !== row.taskId || lead !== (row.taskId === root.id)
+        || row.dispatchKey !== keys.dispatchKey || row.task.creationKey !== keys.taskKey
+        || !Number.isSafeInteger(row.planRevision) || row.planRevision < 1 || row.planRevision > root.planRevision
+        || !lead && (row.task.inputHash !== row.inputHash || row.task.inputRevision !== row.inputRevision)) throw conflict();
+      return role;
+    }
+  };
 }

@@ -7,8 +7,9 @@ import { savedPlanResourcePolicy } from './runtime/runner/persisted-plan-resourc
 import { aiTaskRunPlanSchema } from './runtime/runner/task-run-plan.repository';
 import { taskPreparationDefinitionSchema } from './runtime/runner/task-run-preparation.ports';
 import { AI_COLLABORATION_ROLES, type AiCollaborationRole } from '@rental-os/platform-contracts/ai-collaboration';
-import { AI_CRM_RENEWAL_TEMPLATE_V1 } from './collaboration-plan';
-import type { AiCollaborationPolicyConfiguration } from './collaboration-policy';
+import { AI_CRM_RENEWAL_TEMPLATE_V1, AI_COLLABORATION_V2_LIMITS, aiCollaborationHistoryLimits,
+  isAiCollaborationScene, installedAiCollaborationMeter } from './collaboration-plan';
+import type { AiCollaborationPolicySnapshot } from './collaboration-policy';
 import { isStrictAiTaskTransactionBoundary, type AiTaskTransactionBoundary } from './task-transactions';
 import { AiTaskExecutionBudgetError, type AiTaskExecutionCounters, type AiTaskExecutionResource } from './runtime/task-execution-budget.ports';
 
@@ -21,7 +22,7 @@ export interface AiCollaborationResourceLimits {
   /** Total professional allowance, leaving an exclusive coordinator share. */
   readonly professionals: AiTaskExecutionCounters;
   /** Role allowance covers both original and supplemental analysis nodes. */
-  readonly roles?: Readonly<Record<AiCollaborationRole, AiTaskExecutionCounters>>;
+  readonly roles?: Readonly<Record<string, AiTaskExecutionCounters>>;
 }
 export interface AiCollaborationResourceParticipant {
   lock(tx: Tx, scopeId: string, taskId: string): Promise<void>;
@@ -34,6 +35,16 @@ const fields = {
   active_ms: ['reservedActiveMs', 'consumedActiveMs'], output_bytes: ['reservedOutputBytes', 'consumedOutputBytes']
 } as const;
 const fail = () => new AiTaskExecutionBudgetError('AI_RESOURCE_UNAVAILABLE');
+
+// 两本账都从原 Task 判断归属。尚未派发的根任务、历史模板及无法解释的新版本
+// 不得因缺少某个场景名而降为普通任务。此投影不授予访问或执行权。
+export const collaborationMeterSelect = { id: true, sceneCode: true, _count: { select: {
+  rootCollaborations: true, collaborationDispatches: true
+} } } as const;
+export function requiresCollaborationMeter(task: Prisma.AiTaskGetPayload<{ select: typeof collaborationMeterSelect }>) {
+  return isAiCollaborationScene(task.sceneCode) || /^ma\.v[0-9]+\./u.test(task.sceneCode)
+    || task._count.rootCollaborations !== 0 || task._count.collaborationDispatches !== 0;
+}
 const max = 18446744073709551615n;
 const amount = (v: unknown): v is bigint => typeof v === 'bigint' && v >= 0n && v <= max;
 
@@ -59,18 +70,20 @@ async function unstartedWithoutBudget(tx: Tx, root: Root, id: string, allowCance
 export async function readAiCollaborationResourceUsage(tx: Tx, root: Root, taskIds: readonly string[],
   limits: Readonly<Record<AiTaskExecutionResource, number>>) {
   if (!taskIds.includes(root.rootTaskId) || new Set(taskIds).size !== taskIds.length
-    || taskIds.length > AI_CRM_RENEWAL_TEMPLATE_V1.limits.nodes) return null;
+    || taskIds.length > aiCollaborationHistoryLimits(root).nodes) return null;
   const rows = await readCountersOn(tx, root, taskIds);
   return rows && summarize(rows, limits);
 }
 
 /** 按原计划岗位汇总，同一岗位的补充节点共享额度。这里的可用量还受总账和专业池约束。 */
-export async function readAiCollaborationResourceBreakdown(tx: Tx, root: Root,
-  members: readonly { role: AiCollaborationRole; taskId?: string }[], policy: AiCollaborationPolicyConfiguration) {
-  const lead = members.filter(member => member.role === 'coordinator');
+export async function readAiCollaborationResourceBreakdown<Role extends string>(tx: Tx, root: Root,
+  members: readonly { role: Role; taskId?: string }[], policy: AiCollaborationPolicySnapshot) {
+  const coordinator = 'template' in policy ? policy.template.coordinator : 'coordinator';
+  const limits: Record<string, { enabled: boolean; resources: typeof policy.resources.total }> = policy.roles;
+  const lead = members.filter(member => member.role === coordinator);
   const taskIds = members.flatMap(member => member.taskId ? [member.taskId] : []);
-  if (lead.length !== 1 || lead[0].taskId !== root.rootTaskId || members.length > AI_CRM_RENEWAL_TEMPLATE_V1.limits.nodes
-    || new Set(taskIds).size !== taskIds.length || members.some(member => !policy.roles[member.role]?.enabled)) return null;
+  if (lead.length !== 1 || lead[0].taskId !== root.rootTaskId || members.length > aiCollaborationHistoryLimits(root).nodes
+    || new Set(taskIds).size !== taskIds.length || members.some(member => !limits[member.role]?.enabled)) return null;
   const rows = await readCountersOn(tx, root, taskIds);
   if (!rows) return null;
   const total = summarize(rows, policy.resources.total);
@@ -79,12 +92,12 @@ export async function readAiCollaborationResourceBreakdown(tx: Tx, root: Root,
   const roles = [];
   for (const role of new Set(members.map(member => member.role))) {
     const ids = members.filter(member => member.role === role).map(member => member.taskId);
-    const resources = summarize(rows.filter(row => ids.includes(row.taskId)), policy.roles[role].resources);
+    const resources = summarize(rows.filter(row => ids.includes(row.taskId)), limits[role].resources);
     if (!resources) return null;
     // 三组都按同一份 fields 顺序生成。
     for (const [index, row] of resources.entries()) {
       row.remaining = Math.min(row.remaining, total[index].remaining);
-      if (role !== 'coordinator') row.remaining = Math.min(row.remaining, professional[index].remaining);
+      if (role !== coordinator) row.remaining = Math.min(row.remaining, professional[index].remaining);
     }
     roles.push({ role, resources });
   }
@@ -138,7 +151,7 @@ async function readCountersOn(tx: Tx, root: Root, taskIds: readonly string[]) {
 async function checkedCounters(tx: Tx, where: Prisma.AiTaskExecutionChargeWhereInput,
   budgets: Prisma.AiTaskExecutionBudgetGetPayload<{}>[]) {
   const initialized = new Set(budgets.map(row => row.taskId));
-  // At most 7 tasks × 4 resources × 3 statuses, regardless of the number of lease rotations.
+  // 按原任务、资源与状态汇总，行数不随租约轮换次数增长。
   const charges = await tx.aiTaskExecutionCharge.groupBy({ by: ['taskId', 'resource', 'status'], where,
     _count: { _all: true, actualAmount: true, outcomeFingerprint: true },
     _min: { amount: true, actualAmount: true }, _sum: { amount: true, actualAmount: true } });
@@ -195,7 +208,7 @@ export function createPublicAiCollaborationResourceBudget(input: {
 }) {
   if (!isStrictAiTaskTransactionBoundary(input.transactions) || typeof input.readOriginalLimits !== 'function') throw fail();
   const held = new WeakMap<Tx, Map<string, { root: Root; taskIds: string[]; limits: AiCollaborationResourceLimits;
-    taskRoles: Map<string, AiCollaborationRole> }>>();
+    taskRoles: Map<string, string> }>>();
   const participant: AiCollaborationResourceParticipant = {
     async lock(tx, scopeId, taskId) {
       if (!tx || '$transaction' in tx) throw fail();
@@ -209,8 +222,7 @@ export function createPublicAiCollaborationResourceBudget(input: {
       await tx.$queryRaw`SELECT "id" FROM "ai_scopes" WHERE "id" = ${scopeId} FOR UPDATE`;
       const task = await tx.aiTask.findUnique({ where: { scopeId_id: { scopeId, id: taskId } } });
       if (!task || task.id !== taskId || task.scopeId !== scopeId || task.scopeKind !== 'TENANT'
-        || task.ownerKind !== 'USER' || task.audience !== 'OPERATOR' || task.sceneCode !== AI_CRM_RENEWAL_TEMPLATE_V1.id
-        || task.sceneVersion !== String(AI_CRM_RENEWAL_TEMPLATE_V1.version)) throw fail();
+        || task.ownerKind !== 'USER' || task.audience !== 'OPERATOR' || !isAiCollaborationScene(task.sceneCode)) throw fail();
       const dispatch = await tx.aiCollaborationDispatch.findUnique({ where: { scopeId_taskId: { scopeId, taskId } } });
       if (dispatch && (dispatch.scopeId !== scopeId || dispatch.taskId !== taskId)) throw fail();
       const rootId = dispatch?.collaborationId ?? taskId;
@@ -220,24 +232,34 @@ export function createPublicAiCollaborationResourceBudget(input: {
       const root = await tx.aiCollaboration.findUnique({ where: { scopeId_id: { scopeId, id: rootId } } });
       if (!root || root.id !== rootId || root.scopeId !== scopeId || root.scopeKind !== 'TENANT'
         || root.rootTaskId !== rootId || root.ownerId !== task.ownerId || root.templateId !== task.sceneCode
-        || root.templateVersion !== AI_CRM_RENEWAL_TEMPLATE_V1.version) throw fail();
+        || task.sceneVersion !== String(root.templateVersion)) throw fail();
       const rootTask = taskId === rootId ? task : await tx.aiTask.findUnique({ where: { scopeId_id: { scopeId, id: rootId } } });
       if (!rootTask || rootTask.id !== rootId || rootTask.scopeId !== scopeId || rootTask.scopeKind !== 'TENANT'
         || rootTask.ownerId !== root.ownerId || rootTask.ownerKind !== 'USER' || rootTask.audience !== 'OPERATOR'
         || rootTask.sceneCode !== root.templateId || rootTask.sceneVersion !== String(root.templateVersion)) throw fail();
+      let meter: ReturnType<typeof installedAiCollaborationMeter>;
+      try { meter = installedAiCollaborationMeter(root, rootTask); } catch { throw fail(); }
+      const bound = meter ? AI_COLLABORATION_V2_LIMITS : AI_CRM_RENEWAL_TEMPLATE_V1.limits;
       const dispatches = await tx.aiCollaborationDispatch.findMany({ where: { scopeId, collaborationId: root.id },
         include: { task: { select: { scopeId: true, scopeKind: true, ownerId: true, ownerKind: true,
-          sceneCode: true, sceneVersion: true, audience: true } } }, take: AI_CRM_RENEWAL_TEMPLATE_V1.limits.nodes + 1 });
-      if (dispatches.length > AI_CRM_RENEWAL_TEMPLATE_V1.limits.nodes || dispatches.some(row =>
+          sceneCode: true, sceneVersion: true, audience: true, id: true, creationKey: true,
+          inputHash: true, inputRevision: true } } }, take: bound.nodes + 1 });
+      if (dispatches.length > bound.nodes || dispatches.some(row =>
         row.scopeId !== scopeId || row.collaborationId !== root.id || row.task.scopeId !== scopeId
         || row.task.scopeKind !== 'TENANT' || row.task.ownerId !== root.ownerId || row.task.ownerKind !== 'USER'
         || row.task.audience !== 'OPERATOR' || row.task.sceneCode !== root.templateId
         || row.task.sceneVersion !== String(root.templateVersion))) throw fail();
       const taskIds = [...new Set([root.rootTaskId, ...dispatches.map(row => row.taskId)])].sort();
-      if (!taskIds.includes(taskId) || taskIds.length > AI_CRM_RENEWAL_TEMPLATE_V1.limits.nodes) throw fail();
+      if (!taskIds.includes(taskId) || taskIds.length > bound.nodes) throw fail();
       const limits = structuredClone(await input.readOriginalLimits(tx, root));
-      const taskRoles = new Map<string, AiCollaborationRole>([[root.rootTaskId, 'coordinator']]);
+      if (meter && !limits?.roles) throw fail();
+      const lead = meter?.coordinator ?? 'coordinator';
+      const taskRoles = new Map<string, string>([[root.rootTaskId, lead]]);
       for (const row of dispatches) {
+        if (meter) {
+          try { taskRoles.set(row.taskId, meter.role(row)); } catch { throw fail(); }
+          continue;
+        }
         const [role, generation] = row.nodeId.split(':');
         if (!AI_COLLABORATION_ROLES.includes(role as AiCollaborationRole) || !['1', '2'].includes(generation)
           || row.nodeId !== `${role}:${generation}` || (role === 'coordinator') !== (row.taskId === root.rootTaskId)) throw fail();
@@ -246,8 +268,8 @@ export function createPublicAiCollaborationResourceBudget(input: {
       for (const resource of Object.keys(fields) as AiTaskExecutionResource[]) {
         if (!amount(limits?.total?.[resource]) || limits.total[resource] === 0n
           || !amount(limits.professionals?.[resource]) || limits.professionals[resource] >= limits.total[resource]) throw fail();
-        if (limits.roles && AI_COLLABORATION_ROLES.some(role => !amount(limits.roles?.[role]?.[resource])
-          || limits.roles[role][resource] > (role === 'coordinator'
+        if (limits.roles && [...taskRoles.values()].some(role => !amount(limits.roles?.[role]?.[resource])
+          || limits.roles[role][resource] > (role === lead
             ? limits.total[resource] - limits.professionals[resource] : limits.professionals[resource]))) throw fail();
       }
       const map = held.get(tx) ?? new Map();

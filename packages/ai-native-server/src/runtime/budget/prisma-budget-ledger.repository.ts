@@ -10,7 +10,7 @@ import { platformCreditScene } from './platform-credit-policy';
 import { assertBudgetPolicyBinding } from './budget-policy-binding';
 import { assertBudgetSettingsPermit, validateBudgetSettings } from './budget-settings';
 import { assertTaskMoneyLimit } from './task-money-limit';
-import { AI_CRM_RENEWAL_TEMPLATE_V1 } from '../../collaboration-plan';
+import { collaborationMeterSelect, requiresCollaborationMeter } from '../../collaboration-resource-budget';
 import type { AiCollaborationModelBudgetInput, AiCollaborationModelBudgetParticipant } from '../../collaboration-model-budget';
 import { requestFingerprint } from '@rental-os/platform-contracts/request-fingerprint';
 import { aiPersistenceScopeColumns } from '../persistence-scope';
@@ -636,10 +636,14 @@ return this.hooks.withTask(tx, record.association.stepId, input.action, original
 
   private async collaborationTarget(tx: Tx, association: BudgetRecord['association'], scopeId: string,
     actorId: string, sceneCode: string): Promise<AiCollaborationModelBudgetInput | null> {
-    if (sceneCode !== AI_CRM_RENEWAL_TEMPLATE_V1.id) return null;
+    // 场景来自报价或原预约，不能代替原 Run 归属。未装协作时也要挡住未知模板。
+    const run = await tx.aiRun.findFirst({ where: { id: association.runId, scopeId }, select: {
+      id: true, taskId: true, scopeId: true, task: { select: collaborationMeterSelect }
+    } });
+    if (!run || run.id !== association.runId || run.scopeId !== scopeId || run.task?.id !== run.taskId
+      || run.task.sceneCode !== sceneCode) throw new BudgetError('FORBIDDEN');
+    if (!requiresCollaborationMeter(run.task)) return null;
     if (!this.hooks.collaborationBudget || association.scope.kind !== 'tenant') throw new BudgetError('UNAVAILABLE');
-    const run = await tx.aiRun.findFirst({ where: { id: association.runId, scopeId }, select: { id: true, taskId: true, scopeId: true } });
-    if (!run || run.id !== association.runId || run.scopeId !== scopeId) throw new BudgetError('FORBIDDEN');
     const target = { scopeId, taskId: run.taskId, actorId, association };
     await this.hooks.collaborationBudget.lock(tx, target);
     return target;

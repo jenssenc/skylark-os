@@ -7,6 +7,9 @@ import { requestFingerprint } from '@rental-os/platform-contracts/request-finger
 import { isGatewayConfig } from '@rental-os/platform-server/ai-gateway';
 import type { AiTaskTransactionBoundary } from './task-transactions';
 import { consumeAiCollaborationResourceBudget } from './collaboration-resource-budget';
+import { aiCollaborationHistoryLimits } from './collaboration-plan';
+import { AiTaskExecutionBudgetError } from './runtime/task-execution-budget.ports';
+import { AiTaskRepositoryError } from './task-errors';
 import { BudgetError } from './runtime/budget/budget.ports';
 import { quantityAtoms, sameUnit } from './runtime/budget/budget-quantity';
 import { readFinalGatewayUsage } from './runtime/task-unresolved-effects';
@@ -39,7 +42,13 @@ export function createPublicAiCollaborationModelBudget(input: {
   if (typeof input.readOriginalLimits !== 'function') throw unavailable();
   const participant: AiCollaborationModelBudgetParticipant = {
     async lock(tx, target) {
-      await resources.lock(tx, target.scopeId, target.taskId);
+      try { await resources.lock(tx, target.scopeId, target.taskId); }
+      catch (error) {
+        // 额度、版本或装配在写入前已明确被拒，不能把它报告成一笔结果不明的扣款。
+        if (error instanceof AiTaskExecutionBudgetError && error.code === 'AI_RESOURCE_UNAVAILABLE'
+          || error instanceof AiTaskRepositoryError && error.code === 'AI_RESOURCE_UNAVAILABLE') throw unavailable();
+        throw error;
+      }
       const { root } = resources.original(tx, target.scopeId, target.taskId);
       const association = target.association;
       const scope = await tx.aiScope.findUnique({ where: { id: target.scopeId } });
@@ -156,7 +165,8 @@ async function readOriginalUsage(tx: Tx, root: Root, taskIds: readonly string[],
 /** Called by an authorized root reader with the complete membership from the same transaction. */
 export async function readAiCollaborationModelUsage(tx: Tx, root: Root, taskIds: readonly string[], tenantId: string,
   limits: { total: AiUsageQuantityDraft; professionals?: AiUsageQuantityDraft; maximumReservations: number }) {
-  if (!taskIds.includes(root.rootTaskId) || taskIds.length > 7 || new Set(taskIds).size !== taskIds.length
+  if (!taskIds.includes(root.rootTaskId) || taskIds.length > aiCollaborationHistoryLimits(root).nodes
+    || new Set(taskIds).size !== taskIds.length
     || !Number.isSafeInteger(limits.maximumReservations) || limits.maximumReservations < 1 || limits.maximumReservations > 256
     || limits.professionals && !sameUnit(limits.total, limits.professionals)) throw unavailable();
   // An incomplete budget projection must not hide a separately authorized Core
