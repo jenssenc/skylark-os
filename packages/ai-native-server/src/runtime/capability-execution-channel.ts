@@ -248,8 +248,10 @@ export function projectRuntimeCapabilityReadiness(input: {
   const assembledFor = (ref: RuntimeCapabilityRef) => includesOnce(preset.capabilities, ref)
     && includesOnce(hostReadiness.assembledCapabilities, ref);
   const assembled = assembledFor(target);
-  const approvalRequired =
-    descriptor.approvalPolicy === 'mandatory_proposal'
+  // The current GoalSpec only admits original_proposal_required for commit.
+  // A missing per-tool approval policy is not evidence of a delegated grant.
+  const approvalRequired = descriptor.effectLevel === 'commit'
+    || descriptor.approvalPolicy === 'mandatory_proposal'
     || preset.requireApprovalFor.some(r => refKey(r) === targetKey)
     || Boolean(tenantConfig?.requireApprovalFor?.some(r => refKey(r) === targetKey));
 
@@ -480,11 +482,22 @@ export type FastPathExecutionResult<Output> = Readonly<{
   output: Output;
 }>;
 
+export type CommitStepBinding = Readonly<{
+  tenantId: string;
+  taskId: string;
+  runId: string;
+  stepId: string;
+  stepRevision: number;
+  planRevision: number;
+}>;
+
 export type CommitPathExecutionRequest<Input> = Readonly<{
   capability: RuntimeCapabilityRef;
   input: Input;
   idempotencyKey: string;
-  expectedRevision?: number;
+  /** Revision of the approved target, independent of Step and PlanGraph. */
+  expectedRevision: number;
+  commitStep: CommitStepBinding;
   satisfiedCheckpoints: readonly CapabilityCheckpointEvidence[];
   approvalProof?: CapabilityApprovalProof;
   signal?: AbortSignal;
@@ -530,15 +543,9 @@ export type OriginalReceiptObservation<Output> =
 
 /** The measured Runner supplies this from its held Task, original Step and
  * current PlanGraph. The caller cannot substitute another tool or revision. */
-export type DraftStepBinding = Readonly<{
-  tenantId: string;
+export type DraftStepBinding = CommitStepBinding & Readonly<{
   userId: string;
   workspaceId: string | null;
-  taskId: string;
-  runId: string;
-  stepId: string;
-  stepRevision: number;
-  planRevision: number;
   actionId: string;
   inputRef: string;
   fingerprint: string;
@@ -592,12 +599,13 @@ export interface CapabilityExecutionPorts<CommitTx extends object = object> {
     expectedRevision?: number;
     approvalRequired: boolean;
     draftStep?: DraftStepBinding;
+    commitStep?: CommitStepBinding;
     approvalProof?: CapabilityApprovalProof;
     checkpoints: readonly CapabilityCheckpointEvidence[];
   }>, tx?: CommitTx): Promise<void>;
   /** 仅用于正式提交。草稿保存使用所属 Core 的原事务。 */
   withCommitTransaction?<T>(
-    context: Readonly<{ capability: RuntimeCapabilityRef; idempotencyKey: string; expectedRevision?: number }>,
+    context: Readonly<{ capability: RuntimeCapabilityRef; idempotencyKey: string; expectedRevision: number; commitStep: CommitStepBinding }>,
     run: (tx: CommitTx) => Promise<T>,
   ): Promise<T>;
   /** 识别超时、断线、传输未知等不确定结果；命中后一律落 AI_RESULT_UNKNOWN 走原键 reconcile。 */
@@ -695,7 +703,7 @@ export function createCapabilityExecutionCoordinator<CommitTx extends object = o
   }
   const uncertain = (error: unknown) => defaultUncertainCommitError(error) || ports.isUncertainCommitError?.(error) === true;
   async function verifyEvidence(selection: Selection, request: FastPathExecutionRequest<unknown>, tx?: CommitTx,
-    draftStep?: DraftStepBinding) {
+    draftStep?: DraftStepBinding, commitStep?: CommitStepBinding) {
     const { descriptor, projection, principal, revision } = selection;
     const checkpoints = request.satisfiedCheckpoints ?? [];
     const proof = request.approvalProof;
@@ -723,7 +731,8 @@ export function createCapabilityExecutionCoordinator<CommitTx extends object = o
       throw new CapabilityChannelError('AI_ACCESS_DENIED', '缺少原审批、策略或检查点核验服务');
     await ports.assertActionEvidence(structuredClone({ descriptor, principal, preset, configurationRevision: revision,
       payloadHash, expectedRevision: request.expectedRevision, idempotencyKey: request.idempotencyKey,
-      approvalRequired, approvalProof: proof, checkpoints, ...(draftStep ? { draftStep } : {}) }), tx);
+      approvalRequired, approvalProof: proof, checkpoints, ...(draftStep ? { draftStep } : {}),
+      ...(commitStep ? { commitStep } : {}) }), tx);
   }
 
   return Object.freeze({
@@ -878,6 +887,11 @@ export function createCapabilityExecutionCoordinator<CommitTx extends object = o
       if (descriptor.effectLevel !== 'commit') {
         throw new CapabilityChannelError('AI_CHANNEL_MISMATCH', `非 commit 能力无需走重型提交通道: ${refKey(request.capability)}`);
       }
+      const binding = request.commitStep;
+      if (!binding || binding.tenantId !== selection.principal.tenantId
+        || [binding.taskId, binding.runId, binding.stepId].some(value => typeof value !== 'string' || !value.trim())
+        || [request.expectedRevision, binding.stepRevision, binding.planRevision].some(value => !Number.isSafeInteger(value) || value < 1))
+        throw new CapabilityChannelError('AI_REVISION_CONFLICT', '提交缺少当前租户的计划、步骤和目标版本');
       if (!request.idempotencyKey || !request.idempotencyKey.trim()) {
         throw new CapabilityChannelError('AI_IDEMPOTENCY_REQUIRED', 'commit 写入必须携带不可变幂等键');
       }
@@ -901,6 +915,7 @@ export function createCapabilityExecutionCoordinator<CommitTx extends object = o
         const output = await ports.withCommitTransaction(
           {
             capability: structuredClone(request.capability),
+            commitStep: structuredClone(binding),
             idempotencyKey: request.idempotencyKey,
             expectedRevision: request.expectedRevision,
           },
@@ -908,7 +923,7 @@ export function createCapabilityExecutionCoordinator<CommitTx extends object = o
             if (started) throw new CapabilityChannelError('AI_REVISION_CONFLICT', '原操作已派发，请先核对原收据');
             assertLive(signal);
             const current = await revalidate(selection, request.capability, tx);
-            await verifyEvidence(current, request, tx);
+            await verifyEvidence(current, request, tx, undefined, binding);
             assertLive(signal);
             if (started) throw new CapabilityChannelError('AI_REVISION_CONFLICT', '原操作已派发，请先核对原收据');
             started = true;

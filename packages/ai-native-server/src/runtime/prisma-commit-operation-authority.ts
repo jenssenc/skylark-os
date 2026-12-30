@@ -16,6 +16,7 @@
  * - Never executes business logic, never synthesizes receipts, and never turns
  *   a missing row, timeout, or expired lease into `dispatchable`. */
 import type { Prisma, PrismaClient } from '@prisma/client';
+import type { AiTaskRunnerLease } from '@rental-os/platform-server/ai-runtime';
 import type { AiExecutionContext } from '@rental-os/platform-contracts/ai-gateway';
 import { requestFingerprint } from '@rental-os/platform-contracts/request-fingerprint';
 import { CapabilityChannelError, type OriginalReceiptObservation, type RuntimeCapabilityRef } from './capability-execution-channel';
@@ -25,6 +26,8 @@ import type {
   OriginalCommitOperationSource,
 } from './goal-delivery-coordinator';
 import { aiTaskAccessFromContext } from './task-owner-access';
+import { aiStepActionId } from './task-step-registration.repository';
+import type { TaskRunPlanRepository } from './runner/task-run-plan.repository';
 
 export type CommitOperationPrismaReader = Pick<
   Prisma.TransactionClient,
@@ -56,6 +59,9 @@ export interface PrismaOriginalCommitOperationPorts<Output> {
     tx?: Prisma.TransactionClient,
   ) => Promise<AiExecutionContext>;
   readonly coreReceipts: CoreOriginalCommitReceiptPort<Output>;
+  /** Supplied by the original Runner for new work only. Existing receipts
+   * remain readable without an active lease or an enabled plan. */
+  readonly currentRun?: Readonly<{ lease: AiTaskRunnerLease; plans: Pick<TaskRunPlanRepository, 'resolve'> }>;
   readonly clock?: () => Date;
 }
 
@@ -92,6 +98,9 @@ export function createPrismaOriginalCommitOperationSource<Output>(
   }
 
   const now = () => ports.clock?.() ?? new Date();
+  const currentRun = ports.currentRun && {
+    lease: structuredClone(ports.currentRun.lease), plans: ports.currentRun.plans,
+  };
 
   const requireReconcileCapability = (capability: RuntimeCapabilityRef): RuntimeCapabilityRef => {
     const reconcile = ports.coreReceipts.resolveReconcileRead(capability);
@@ -157,6 +166,7 @@ export function createPrismaOriginalCommitOperationSource<Output>(
       select: {
         id: true,
         actionId: true,
+        sequence: true,
         requestFingerprint: true,
         toolCode: true,
         toolVersion: true,
@@ -206,7 +216,7 @@ export function createPrismaOriginalCommitOperationSource<Output>(
           output: coreObservation.output,
         });
       }
-      if (coreObservation.state === 'ambiguous') {
+      if (coreObservation.state !== 'not_found') {
         return Object.freeze({
           reference: structuredClone(reference),
           status: 'AI_RESULT_UNKNOWN' as const,
@@ -222,7 +232,7 @@ export function createPrismaOriginalCommitOperationSource<Output>(
         (step.status === 'RUNNING' && step.effect === 'POSSIBLE') ||
         step.effect === 'COMMITTED' ||
         step.status === 'SUCCEEDED' ||
-        consumption?.status === 'UNKNOWN'
+        consumption?.status === 'UNKNOWN' || consumption?.status === 'COMMITTED'
       ) {
         return Object.freeze({
           reference: structuredClone(reference),
@@ -233,10 +243,7 @@ export function createPrismaOriginalCommitOperationSource<Output>(
       }
 
       // 3. Only an actively leased, non-cancelled Run with a clean PENDING/NONE step is dispatchable.
-      if (
-        reference.expectedRevision !== undefined &&
-        step.revision !== reference.expectedRevision
-      ) {
+      if (step.revision !== reference.stepRevision || !reference.planRevision) {
         throw new CapabilityChannelError('AI_REVISION_CONFLICT', '原步骤修订已变化，禁止按旧修订派发');
       }
       const leaseValid =
@@ -274,9 +281,8 @@ export function createPrismaOriginalCommitOperationSource<Output>(
       }
       const current = await inspectSnapshot(ports.db, reference, 'read_step_terminal', undefined, signal);
       if (
-        reference.expectedRevision !== undefined &&
         observation.status === 'dispatchable' &&
-        current.step.revision !== reference.expectedRevision
+        current.step.revision !== reference.stepRevision
       ) {
         throw new CapabilityChannelError('AI_REVISION_CONFLICT', '原步骤修订在复权时已变化');
       }
@@ -312,10 +318,29 @@ export function createPrismaOriginalCommitOperationSource<Output>(
         step.resultRef !== null ||
         consumption?.status === 'UNKNOWN' ||
         consumption?.status === 'COMMITTED' ||
-        (reference.expectedRevision !== undefined && step.revision !== reference.expectedRevision)
+        step.revision !== reference.stepRevision
       ) {
         throw new CapabilityChannelError('AI_REVISION_CONFLICT', '事务内复核发现步骤状态或批准消费已变化');
       }
+      // A positive token in storage is not proof that this caller holds it.
+      // Reuse the Runner's current-plan and lease checks on this transaction.
+      const lease = currentRun?.lease;
+      if (!currentRun || !lease || 'purpose' in lease || lease.taskId !== task.id || lease.runId !== run.id
+        || lease.holderId !== run.leaseOwnerId || lease.revision !== run.revision
+        || lease.fencingToken !== run.fencingToken.toFixed(0) || Date.parse(lease.expiresAt) !== run.leaseExpiresAt.getTime())
+        throw new CapabilityChannelError('AI_ACCESS_DENIED', '当前执行者未持有原运行租约');
+      const plan = await currentRun.plans.resolve({ taskId: task.id, revision: task.revision,
+        status: 'running', cancelRequestedAt: null }, structuredClone(lease), false, false, tx);
+      const goal = plan.goalPlan;
+      const node = goal?.graph.nodes.find(item => item.id === goal.graph.executionNodeIds[step.sequence - 1]);
+      if (!goal || !node || goal.goal.frozenScope.tenantId !== reference.tenantId
+        || goal.goal.frozenScope.workspaceId !== access.scope.workspaceId || goal.graph.planRevision !== reference.planRevision
+        || goal.graph.runId !== run.id || goal.goal.rootTaskId !== task.id || node.disposition !== 'planned'
+        || node.kind !== 'core_commit' || node.operation !== 'idempotent' || node.approval !== 'original_proposal_required'
+        || node.capability.id !== reference.capability.id || node.capability.version !== reference.capability.version
+        || node.tool.code !== step.toolCode || node.tool.version !== step.toolVersion
+        || aiStepActionId(access.scope, task.id, node.binding.registrationRef) !== step.actionId)
+        throw new CapabilityChannelError('AI_REVISION_CONFLICT', '原计划与本次提交步骤不一致');
       await ports.coreReceipts.assertNotCommittedInTransaction(tx, structuredClone(reference), signal);
     },
   };

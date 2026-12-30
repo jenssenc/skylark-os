@@ -7,6 +7,7 @@ import {
   computeCanonicalPayloadHash,
   type CapabilityApprovalProof,
   type CapabilityCheckpointEvidence,
+  type CommitPathExecutionRequest,
   type CommitPathExecutionResult,
   type RuntimeCapabilityRef,
 } from './capability-execution-channel';
@@ -135,7 +136,11 @@ export type ApprovedCommitStep<Input> = Readonly<{
   capability: RuntimeCapabilityRef;
   input: Input;
   idempotencyKey: string;
+  /** Older requests may still observe the original outcome. New dispatch
+   * needs independent revisions for the approved target, Step and plan. */
   expectedRevision?: number;
+  stepRevision?: number;
+  planRevision?: number;
   satisfiedCheckpoints: readonly CapabilityCheckpointEvidence[];
   approvalProof?: CapabilityApprovalProof;
   evidenceSnapshots?: readonly Pick<GuiBusinessObjectFingerprint, 'coreId' | 'resourceType' | 'resourceId' | 'revision' | 'stateHash'>[];
@@ -182,15 +187,7 @@ export type BatchCommitDispatchReport<Output> = Readonly<{
 
 export interface CommitChannelAdapter {
   executeCommitPath<Input, Output>(
-    request: Readonly<{
-      capability: RuntimeCapabilityRef;
-      input: Input;
-      idempotencyKey: string;
-      expectedRevision?: number;
-      satisfiedCheckpoints: readonly CapabilityCheckpointEvidence[];
-      approvalProof?: CapabilityApprovalProof;
-      signal?: AbortSignal;
-    }>,
+    request: CommitPathExecutionRequest<Input>,
     executor: (tx: object, args: Readonly<{
       input: Input;
       idempotencyKey: string;
@@ -212,6 +209,8 @@ export type OriginalCommitOperationReference = Readonly<{
   idempotencyKey: string;
   payloadHash: string;
   expectedRevision?: number;
+  stepRevision?: number;
+  planRevision?: number;
 }>;
 
 export type OriginalCommitOperationObservation<Output> = Readonly<{
@@ -362,6 +361,8 @@ export function createApprovedCommitDispatcher<Output = unknown>(ports: {
           stepId: step.stepId, capability: step.capability, idempotencyKey: step.idempotencyKey,
           payloadHash: computeCanonicalPayloadHash(step.input),
           ...(step.expectedRevision === undefined ? {} : { expectedRevision: step.expectedRevision }),
+          ...(step.stepRevision === undefined ? {} : { stepRevision: step.stepRevision }),
+          ...(step.planRevision === undefined ? {} : { planRevision: step.planRevision }),
         };
         let existing: OriginalCommitOperationObservation<Output>;
         try { existing = await readOriginal(reference, params.signal); }
@@ -409,12 +410,22 @@ export function createApprovedCommitDispatcher<Output = unknown>(ports: {
         // 3. 经重型提交铁笼派发（审批、检查点、payloadHash、二次复权、事务边界）
         let executionEntered = false;
         try {
+          const { stepRevision, planRevision, expectedRevision } = step;
+          if (stepRevision === undefined || planRevision === undefined || expectedRevision === undefined
+            || [stepRevision, planRevision, expectedRevision].some(value => !Number.isSafeInteger(value) || value < 1))
+            throw new CapabilityChannelError('AI_REVISION_CONFLICT', '缺少原计划、步骤或审批目标版本');
+          if (!step.approvalProof || step.approvalProof.status !== 'approved')
+            throw new CapabilityChannelError('AI_APPROVAL_REQUIRED', '正式提交需要原审批决定');
+          if (step.approvalProof.targetVersion !== expectedRevision || step.approvalProof.payloadHash !== reference.payloadHash)
+            throw new CapabilityChannelError('AI_APPROVAL_MISMATCH', '原批准目标版本或内容已变化');
           const result = await ports.channel.executeCommitPath(
             {
               capability: step.capability,
               input: step.input,
               idempotencyKey: step.idempotencyKey,
-              expectedRevision: step.expectedRevision,
+              expectedRevision,
+              commitStep: { tenantId: params.tenantId, taskId: params.taskId, runId: params.runId,
+                stepId: step.stepId, stepRevision, planRevision },
               satisfiedCheckpoints: step.satisfiedCheckpoints,
               approvalProof: step.approvalProof,
               signal: params.signal,
@@ -440,6 +451,8 @@ export function createApprovedCommitDispatcher<Output = unknown>(ports: {
                   taskId: params.taskId, evidenceSnapshots: step.evidenceSnapshots });
                 if (!fresh.fresh) throw new CapabilityChannelError('AI_REVISION_CONFLICT', fresh.detail);
               }
+              if (executionEntered || params.signal?.aborted)
+                throw new CapabilityChannelError('AI_ACCESS_DENIED', '操作已派发或调用已中止，请核对原收据');
               executionEntered = true;
               return params.executor(tx, structuredClone(step), args);
             },
