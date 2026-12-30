@@ -140,6 +140,9 @@ export interface PartialReplanInput {
   readonly proposed: AiGoalPlanDraft;
   readonly observedStatuses: readonly ObservedPlanNodeStatus[];
   readonly cumulativeUsage: TaskCumulativeResourceSnapshot;
+  /** Exact successor bounds may tighten the frozen goal and original ledger.
+   * They do not replace the original limits or turn planned demand into usage. */
+  readonly runLimits?: Readonly<Pick<AiTaskPlanLimitsDraft, 'maxSteps' | 'maxCalls' | 'maxTotalMs' | 'maxOutputBytes'>>;
   readonly catalogue: RegisteredPlanCapabilityCatalogue;
   /** Optional explicit checkpoint IDs already attested by verified prior receipts. */
   readonly attestedCheckpoints?: ReadonlySet<string>;
@@ -203,18 +206,21 @@ function computeRemainingLimits(
   plannedCount: number,
   plannedCalls: number,
   issues: PlanGraphGuardrailIssue[],
+  runLimits?: PartialReplanInput['runLimits'],
 ) {
   const held = [usage.reservedSteps ?? 0, usage.reservedCalls ?? 0, usage.reservedMs ?? 0, usage.reservedOutputBytes ?? 0];
   const original = usage.originalLimits ?? limits;
-  const remainingSteps = Math.min(limits.maxSteps, original.maxSteps) - usage.completedSteps - held[0] - plannedCount;
-  const remainingCalls = Math.min(limits.maxCalls, original.maxCalls) - usage.usedCalls - held[1];
-  const remainingMs = Math.min(limits.maxTotalMs, original.maxTotalMs) - usage.elapsedMs - held[2];
-  const remainingOutputBytes = Math.min(limits.maxOutputBytes, original.maxOutputBytes) - usage.outputBytes - held[3];
+  const current = runLimits ?? limits;
+  const remainingSteps = Math.min(limits.maxSteps, original.maxSteps, current.maxSteps) - usage.completedSteps - held[0] - plannedCount;
+  const remainingCalls = Math.min(limits.maxCalls, original.maxCalls, current.maxCalls) - usage.usedCalls - held[1];
+  const remainingMs = Math.min(limits.maxTotalMs, original.maxTotalMs, current.maxTotalMs) - usage.elapsedMs - held[2];
+  const remainingOutputBytes = Math.min(limits.maxOutputBytes, original.maxOutputBytes, current.maxOutputBytes) - usage.outputBytes - held[3];
 
   if (
     [usage.completedSteps, usage.usedCalls, usage.elapsedMs, usage.outputBytes, usage.unresolvedUnknownCount, ...held]
       .some(value => !Number.isSafeInteger(value) || value < 0) ||
-    [original.maxSteps, original.maxCalls, original.maxTotalMs, original.maxOutputBytes]
+    [original.maxSteps, original.maxCalls, original.maxTotalMs, original.maxOutputBytes,
+      current.maxSteps, current.maxCalls, current.maxTotalMs, current.maxOutputBytes]
       .some(value => !Number.isSafeInteger(value) || value <= 0) ||
     remainingSteps < 0 ||
     remainingCalls < plannedCalls ||
@@ -241,6 +247,7 @@ export function validatePlanGraphGuardrails(input: {
   readonly plan: AiGoalPlanDraft;
   readonly catalogue: RegisteredPlanCapabilityCatalogue;
   readonly cumulativeUsage: TaskCumulativeResourceSnapshot;
+  readonly runLimits?: PartialReplanInput['runLimits'];
   readonly attestedCheckpoints?: ReadonlySet<string>;
   readonly revalidatedApprovalGates?: ReadonlySet<string>;
 }): PlanGraphValidationResult {
@@ -425,6 +432,7 @@ export function validatePlanGraphGuardrails(input: {
     compiledExecutionSlice.length,
     plannedCalls,
     issues,
+    input.runLimits,
   );
 
   if (issues.length > 0) {
@@ -524,6 +532,7 @@ export function preparePartialReplan(input: PartialReplanInput): PartialReplanRe
     plan: proposed,
     catalogue,
     cumulativeUsage,
+    runLimits: input.runLimits,
     attestedCheckpoints,
     revalidatedApprovalGates: input.revalidatedApprovalGates,
   });

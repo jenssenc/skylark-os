@@ -606,7 +606,7 @@ export class TaskRunPlanRepository<Database extends Db = Db> {
       return { limit: row.limit, used: row.consumed, held: row.reserved + row.pending };
     };
     const steps = resource('steps'), calls = resource('calls'), time = resource('active_ms'), output = resource('output_bytes');
-    const checked = preparePartialReplan({ previous: previous.goalPlan, proposed: plan.goalPlan,
+    const checked = preparePartialReplan({ previous: previous.goalPlan, proposed: plan.goalPlan, runLimits: plan.limits,
       observedStatuses: observations, catalogue: facts.catalogue, attestedCheckpoints: facts.attestedCheckpoints,
       revalidatedApprovalGates: facts.revalidatedApprovalGates, cumulativeUsage: { rootTaskId: lease.taskId,
         originalLimits: { maxSteps: steps.limit, maxCalls: calls.limit, maxTotalMs: time.limit, maxOutputBytes: output.limit },
