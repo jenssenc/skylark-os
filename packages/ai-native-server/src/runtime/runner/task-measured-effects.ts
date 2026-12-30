@@ -14,6 +14,8 @@ import type { TaskInputContext, TaskInputReader } from '../task-input/task-input
 export interface AiTaskExecutionAuthorization {
   authorize(taskId: string, transaction?: Prisma.TransactionClient): Promise<AiExecutionContext>;
 }
+type LocalDispatchFence = (taskId: string, tenantId: string | null,
+  transaction?: Prisma.TransactionClient) => Promise<number>;
 
 type NativeEffectBinding = { db: PrismaClient; tasks: Pick<TaskPersistenceRepository, 'resolveAccess'>;
   actions: object; execution: AiTaskExecutionAuthorization;
@@ -68,7 +70,8 @@ export class TaskMeasuredEffects<Answer = TaskInputAnswer> implements AiTaskRunn
     private readonly acceptsConfirmation: (toolCode: string) => boolean,
     private readonly originalRecovery = false, nativeObservation?: object,
     private readonly diagnostic?: (event: EffectReadDiagnostic) => void,
-    private readonly channel?: ReturnType<typeof createCapabilityExecutionCoordinator<Prisma.TransactionClient>>) {
+    private readonly channel?: ReturnType<typeof createCapabilityExecutionCoordinator<Prisma.TransactionClient>>,
+    private readonly localDispatchFence?: LocalDispatchFence) {
     if (typeof tasks?.resolveAccess !== 'function' || typeof evidence?.capture !== 'function'
       || typeof evidence?.recoverResult !== 'function' || typeof evidence?.assertExecutable !== 'function' || typeof tools?.resolve !== 'function'
       || typeof executionAuthorization?.authorize !== 'function') throw new AiTaskExecutionBudgetError('AI_RESOURCE_UNAVAILABLE');
@@ -105,8 +108,8 @@ export class TaskMeasuredEffects<Answer = TaskInputAnswer> implements AiTaskRunn
     const step = await reader.aiStep.findFirst({ where: { scopeId: task.scopeId, taskId: lease.taskId, runId: lease.runId,
       actionId, toolCode: plan.toolCode, toolVersion: plan.toolVersion } });
     if (!step) throw new AiTaskExecutionBudgetError('AI_RESOURCE_UNAVAILABLE');
-    if (native && (step.scopeId !== task.scopeId || step.taskId !== lease.taskId || step.runId !== lease.runId
-      || step.actionId !== actionId || step.toolCode !== plan.toolCode || step.toolVersion !== plan.toolVersion || !step.inputRef))
+    if (step.scopeId !== task.scopeId || step.taskId !== lease.taskId || step.runId !== lease.runId
+      || step.actionId !== actionId || step.toolCode !== plan.toolCode || step.toolVersion !== plan.toolVersion || !step.inputRef)
       throw new AiTaskExecutionBudgetError('AI_ACCESS_DENIED');
     return { step, lease, plan, access };
   }
@@ -122,6 +125,7 @@ export class TaskMeasuredEffects<Answer = TaskInputAnswer> implements AiTaskRunn
   }
   private async runEffect(plan: AiTaskRunnerStepPlan, signal: AbortSignal, lease?: AiTaskRunnerLease,
     continuation?: AiTaskRunnerConfirmationContinuation, prepare?: () => Promise<void>) {
+    if (signal.aborted) throw new AiTaskExecutionBudgetError('AI_RESOURCE_UNAVAILABLE');
     plan = structuredClone(plan); lease = lease && structuredClone(lease);
     const useNative = !!this.nativeReads && !!lease && !continuation && !prepare
       && ['readonly', 'idempotent'].includes(plan.operation)
@@ -131,6 +135,7 @@ export class TaskMeasuredEffects<Answer = TaskInputAnswer> implements AiTaskRunn
     const inputRef = binding.step.inputRef;
     if (!inputRef) throw new AiTaskExecutionBudgetError('AI_RESOURCE_UNAVAILABLE');
     const tool = await this.observed('tool_registration', false, () => this.tools.resolve(binding.plan.toolCode, binding.plan.toolVersion));
+    if (signal.aborted) throw new AiTaskExecutionBudgetError('AI_RESOURCE_UNAVAILABLE');
     if (!tool || tool.operation !== binding.plan.operation || typeof tool.execute !== 'function') throw new AiTaskExecutionBudgetError('AI_RESOURCE_UNAVAILABLE');
     // Capture the validated registered method before persistence/policy awaits.
     // A shared registry object's later mutation must not swap the executable.
@@ -145,6 +150,11 @@ export class TaskMeasuredEffects<Answer = TaskInputAnswer> implements AiTaskRunn
     if (continuation && (phase !== 'confirmation' || continuation.stepId !== binding.step.id
       || continuation.stepRevision !== binding.step.revision)) throw new AiTaskExecutionBudgetError('AI_RESOURCE_UNAVAILABLE');
     if (prepare && (phase || binding.plan.operation !== 'external_unknown')) throw new AiTaskExecutionBudgetError('AI_RESOURCE_UNAVAILABLE');
+    // GUI and Run fences have independent generations. Capture the original
+    // GUI token before the start marker; local writes compare it again inside
+    // the Task's existing commit critical section, without changing Run custody.
+    const guiFence = commitWithResult && this.localDispatchFence
+      ? await this.localDispatchFence(binding.lease.taskId, binding.access.scope.tenantId) : undefined;
     // A persisted human rejection authorizes observation/settlement, not a new
     // execution phase. RecoverResult rechecks the exact original decision and
     // no-submission witness; a missing or later uncertain phase stays unknown.
@@ -161,6 +171,8 @@ export class TaskMeasuredEffects<Answer = TaskInputAnswer> implements AiTaskRunn
           const current = aiTaskAccessFromContext(context, binding.lease.taskId, this.wall());
           if (current.bindingKey !== binding.access.bindingKey) throw new AiTaskExecutionBudgetError('AI_ACCESS_DENIED');
           await this.evidence.assertExecutable(binding.lease, tx);
+          if (guiFence !== undefined && (!tx || await this.localDispatchFence!(binding.lease.taskId,
+            current.scope.tenantId, tx) !== guiFence)) throw new AiTaskExecutionBudgetError('AI_ACCESS_DENIED');
         };
         if (useNative) await this.observation(binding.lease, read);
         else await read(transaction);
@@ -187,7 +199,9 @@ export class TaskMeasuredEffects<Answer = TaskInputAnswer> implements AiTaskRunn
     if (signal.aborted) throw new AiTaskExecutionBudgetError('AI_RESOURCE_UNAVAILABLE');
     const binding = await this.step(plan, lease, true);
     if (signal.aborted) throw new AiTaskExecutionBudgetError('AI_RESOURCE_UNAVAILABLE');
-    return this.evidence.recoverResult(binding.lease, binding.step.id);
+    const result = await this.evidence.recoverResult(binding.lease, binding.step.id);
+    if (signal.aborted) throw new AiTaskExecutionBudgetError('AI_RESOURCE_UNAVAILABLE');
+    return result;
   }
   readInterrupted(plan: AiTaskRunnerStepPlan, signal: AbortSignal, lease: AiTaskRunnerLease) {
     return this.reconcile(plan, signal, lease);

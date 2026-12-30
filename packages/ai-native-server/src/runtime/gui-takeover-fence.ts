@@ -260,7 +260,7 @@ export function createGuiTakeoverFenceCoordinator(deps: {
 
       const current = await deps.store.get(identity.tenantId, taskId);
       const hasCommittedFence = current !== null && current.controlRevision > 0;
-      if (hasCommittedFence && expectedControlRevision !== null && current.controlRevision !== expectedControlRevision) {
+      if (hasCommittedFence && current.controlRevision !== expectedControlRevision) {
         return rejectAndPersist(identity, taskId, operationId, current, {
           ok: false,
           code: 'AI_REVISION_CONFLICT',
@@ -321,12 +321,23 @@ export function createGuiTakeoverFenceCoordinator(deps: {
       const current = await deps.store.get(identity.tenantId, taskId);
       const base = current ?? defaultRecord(identity, taskId);
       const key = businessObjectKey(object.coreId, object.resourceType, object.resourceId);
+      const observed = base.observedBusinessObjects[key];
+      // A delayed GUI response cannot roll the freshness fence backwards or
+      // replace the content of an already observed business revision. Exact
+      // replay is a read of that observation and does not advance control CAS.
+      if (observed && (object.revision < observed.revision
+        || object.revision === observed.revision && object.stateHash !== observed.stateHash))
+        return { ok: false, code: 'AI_REVISION_CONFLICT' };
+      if (observed?.revision === object.revision) {
+        if (!await deps.authority.authorizeTaskControl(identity, taskId, 'control')) return { ok: false, code: 'AI_ACCESS_DENIED' };
+        return { ok: true, record: base };
+      }
       const nextRecord: GuiTaskFenceRecord = {
         ...base,
         controlRevision: current ? base.controlRevision + 1 : 1,
         observedBusinessObjects: {
           ...base.observedBusinessObjects,
-          [key]: object,
+          [key]: { ...object },
         },
       };
       const saved = await deps.store.saveCas(identity.tenantId, taskId, current ? current.controlRevision : null, nextRecord);
@@ -480,12 +491,11 @@ export function createGuiTakeoverFenceCoordinator(deps: {
       const allowed = await deps.authority.authorizeTaskControl(identity, taskId, 'reconcile');
       if (!allowed) return false;
       const current = await deps.store.get(identity.tenantId, taskId);
-      if (current && (current.tenantId !== identity.tenantId || current.taskId !== taskId
-        || current.activeOwnerSubjectId !== identity.subjectId)) return false;
+      if (current && (current.tenantId !== identity.tenantId || current.taskId !== taskId)) return false;
       // The fence may be absent before takeover or stale after settlement. Only the
       // original operation ledger can establish the live key for this exact task.
       const keys = await deps.readOriginalInFlightKeys(identity, taskId);
-      return keys.includes(originalIdempotencyKey);
+      return keys.includes(originalIdempotencyKey) && await deps.authority.authorizeTaskControl(identity, taskId, 'reconcile');
     },
 
     async assertEvidenceFreshForCommit({ tenantId, taskId, evidenceSnapshots }) {

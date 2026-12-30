@@ -28,6 +28,14 @@
 - `readConversationRestrictions(tx, persistedBinding)` 只接原会话记录中的绑定，核当前主体和准确模板，重读启用状态、分配、权限、部署／订阅及限制。配置修订前进时采用当前限制，低于创建时修订、摘要变化或空绑定均拒绝新工作；不补造历史绑定。
 - `readConversationToolRestrictions(tx, persistedBinding, tool)` 在上述检查后核实际工具代码和版本，拒绝已被企业或成员权限排除的工具。`minimumApprovalRequired` 只描述模板和企业配置的审批下限；`policy_conditional` 仍由原政策求值，返回值不证明已获批准。
 
+`composePlatformCoreApplication(...).aiConfiguration.bindTaskRuntime(persistedBinding, originalSources)` 将同一配置服务接到公共 Runner 的 `capabilities`。返回值仅含准确贡献的无 schema 能力声明、模板元数据、`readCurrentPrincipal(tx?)` 与 `readCurrentTenantConfig(tx?)`，不包含执行函数。所选宿主继续提供真实 `readHostReadiness`、Core 的 `drafts` 与适用的原证据权威；缺项不会生成可执行动作。零 Core 组合不装配任何行业能力，也不依赖 AI 服务端包。
+
+`originalSources.readBindingIn(tx)` 必须从当前获权的原 Task／会话读取已保存绑定，`readScopeIn(tx, binding)` 必须核原业务范围并返回正式 `CoreScopeReference` 和适用的原 `workspaceId`。两者只读并使用传入的同一事务，不把浏览器预设、成员目录或登录空间转成授权。绑定缺失、被替换、摘要不符、配置回退及当前成员撤权均拒绝；旧任务不补捕获新绑定。原精确权限投影只输出已登记的权限码，不能在 Runtime 重新解释为更宽的通配授权。
+
+传入 Native 时每次读取及返回前复核均沿该事务，不回退根连接；省略时只开启一个至多五秒的原主体读取事务。配置读口核新业务准入、期限及当前限制。主体读口保留当前 Core 成员与数据可用性核验，但不要求 AI 配置仍启用或部署仍接收新工作，供独立 `reconcileRead` 按当前只读权限核原键。原 Task、对象与字段读权仍由上述原来源和 Core 收据读口核定；失去原读权即拒绝。
+
+公共 `createPublicAiTaskMeasuredRunnerPorts` 的 `commitWithResult` 在开始前读取原 GUI 接管围栏，并在 Core 保存与计量的同一 Task 事务内复核同一围栏代次。暂停、接管、取消或期间发生过续接，均不能让旧派发继续保存。GUI 围栏代次不替代原 Run 租约；只是查看页面不改变派发权。宿主的控制写须沿同一原 Task 临界区办理。恢复仅在原事务内读计划、Artifact、计量和当前原结果权限，核对原执行代次与收据归属，不调用工具、不要求重新启用模型或新工作配置。缺收据或计量不完整仍待核。原人工输入、行业专用工具和未装配公共草稿的旧任务仍沿原入口，不能按工具名称补造执行步骤。
+
 这些接点只适用于原请求的当前 operator。调用方继续核原会话拥有者、AI scope／业务范围、原 Task／Run、对象／用途、批准及资源账；worker须通过原任务主体权威接入，不能伪造 ALS。绑定与限制不可跨事务缓存；受理后的模型／外部调用不能持有这些身份锁。停用后的历史和 unknown 只沿原结果读权核对，不能调用新工作接点重派。尚未由实际 Core 贡献、会话持久层和 Runner 消费时，不能视为业务对话已接通。
 
 本人目录通过 `POST /api/platform/core-host/ai-capabilities/read` 接入原operator Guard，与五个管理员接口分开。只接收Core标识，当前租户／成员来自原会话；SaaS不可读，普通员工不要求企业配置管理权。一个Core最多64个版本模板，当前配置用一次有界SQL读取，角色与Core准入不逐模板重复检查。未装AI贡献的获权Core返回空目录；配置损坏或准入失效明确失败，不构造可用结果。

@@ -391,25 +391,37 @@ export class TaskRunEvidenceRepository<Database extends TaskRunEvidenceDatabase 
    * or incomplete measurements remain unknown even after lease expiry/restart.
    */
   async recoverResult(lease: AiTaskRunnerLease, stepId: string): Promise<AiTaskRunnerEffectResult> {
-    lease = structuredClone(lease); const access = await this.access(lease, 'settle');
-    await this.held(this.db, lease, access, false, 'settle');
-    await this.currentPlan(this.db, lease, access.scopeId, true);
-    const step = await this.db.aiStep.findFirst({ where: { scopeId: access.scopeId, taskId: lease.taskId, runId: lease.runId, id: stepId } });
+    lease = structuredClone(lease);
+    // Strict hosts observe authorization, original plan, artifact and charges
+    // in one Native. No new-work policy, tool lookup, writer or fallback root
+    // read belongs here; revocation still fails the final original-read check.
+    return this.withRunObservation(lease, async native => {
+    const db = native ?? this.db, access = await this.access(lease, 'settle', native);
+    await this.held(db, lease, access, false, 'settle', native);
+    await this.currentPlan(db, lease, access.scopeId, true, native);
+    const step = await db.aiStep.findFirst({ where: { scopeId: access.scopeId, taskId: lease.taskId, runId: lease.runId, id: stepId } });
     if (!step) throw unavailable();
-    const rows = await this.db.aiTaskResultArtifact.findMany({ where: { scopeId: access.scopeId, taskId: lease.taskId, runId: lease.runId, stepId,
+    if (step.scopeId !== access.scopeId || step.taskId !== lease.taskId || step.runId !== lease.runId || step.id !== stepId) throw denied();
+    const rows = await db.aiTaskResultArtifact.findMany({ where: { scopeId: access.scopeId, taskId: lease.taskId, runId: lease.runId, stepId,
       actionId: step.actionId, stepFingerprint: step.requestFingerprint }, take: 2 });
     // Never manufacture a terminal reference when no durable receipt exists.
     // An incomplete started receipt is a real unknown reference, not evidence
     // of zero consumption or permission to execute again.
     if (rows.length !== 1) throw unavailable();
-    if (!rows[0].completeMeasurement || !['SUCCEEDED', 'FAILED'].includes(rows[0].outcome)) {
-      await this.held(this.db, lease, access, false, 'settle');
-      return { kind: 'unknown', resultRef: rows[0].id, outputBytes: 0 };
+    const row = rows[0], fence = row.fencingToken.toFixed(0);
+    if (row.scopeId !== access.scopeId || row.taskId !== lease.taskId || row.runId !== lease.runId || row.stepId !== stepId
+      || row.actionId !== step.actionId || row.stepFingerprint !== step.requestFingerprint
+      || !/^[1-9][0-9]{0,19}$/u.test(fence) || BigInt(fence) > BigInt(lease.fencingToken)
+      || fence === lease.fencingToken && row.leaseOwnerId !== lease.holderId
+      || step.resultRef !== null && step.resultRef !== row.id) throw denied();
+    if (!row.completeMeasurement || !['SUCCEEDED', 'FAILED'].includes(row.outcome)) {
+      await this.held(db, lease, access, false, 'settle', native);
+      return { kind: 'unknown', resultRef: row.id, outputBytes: 0 };
     }
-    const row = rows[0], bytes = Buffer.byteLength(JSON.stringify(row.payload), 'utf8');
+    const bytes = Buffer.byteLength(JSON.stringify(row.payload), 'utf8');
     if (row.contentHash !== requestFingerprint(row.payload) || row.outputBytes !== BigInt(bytes) || bytes > 16777216
-      || (step.resultRef !== null && step.resultRef !== row.id)) throw denied();
-    const charges = await this.db.aiTaskExecutionCharge.findMany({ where: { scopeId: access.scopeId, taskId: lease.taskId, runId: lease.runId, stepId,
+      || row.activeMs < 0n) throw denied();
+    const charges = await db.aiTaskExecutionCharge.findMany({ where: { scopeId: access.scopeId, taskId: lease.taskId, runId: lease.runId, stepId,
       actionId: row.actionId, stepFingerprint: row.stepFingerprint }, take: 6 });
     if (!taskStepChargesValid(charges)
       || charges.some(charge => charge.scopeId !== access.scopeId || charge.taskId !== lease.taskId
@@ -418,11 +430,16 @@ export class TaskRunEvidenceRepository<Database extends TaskRunEvidenceDatabase 
         || charge.fencingToken.toFixed(0) !== row.fencingToken.toFixed(0)
         || !['RESERVED', 'RECORDED', 'UNKNOWN'].includes(charge.status)
         || (charge.resource === 'CALLS' && !charge.gatewayInvocationId))) throw denied();
-    await this.held(this.db, lease, access, false, 'settle');
+    // A later plan may tighten new-work limits. Validate original consumption
+    // against its original reservations, never against the replacement plan.
+    const time = charges.find(charge => charge.resource === 'ACTIVE_MS'), output = charges.find(charge => charge.resource === 'OUTPUT_BYTES');
+    if (!time || !output || row.activeMs > time.amount || row.outputBytes > output.amount) throw denied();
+    await this.held(db, lease, access, false, 'settle', native);
     if (row.outcome === 'FAILED') {
       if (!/^[A-Z][A-Z0-9_]{0,127}$/u.test(row.errorCode ?? '')) throw unavailable();
       return { kind: 'failed', errorCode: row.errorCode!, resultRef: row.id, outputBytes: bytes };
     }
     return { kind: 'succeeded', resultRef: row.id, outputBytes: bytes };
+    });
   }
 }

@@ -4,7 +4,7 @@ import { join, sqltag as sql } from "@prisma/client/runtime/library";
 import { BadRequestException } from "@nestjs/common";
 import { CoreAccessError, type CoreDeployedCatalogue, type CoreDeploymentAvailability } from "@rental-os/core-host";
 import type { CoreHostSqlClient } from "@rental-os/core-host/postgres";
-import { CoreIdSchema, TenantCoreGrantSchema, type CorePrincipal } from "@rental-os/core-contracts";
+import { CoreIdSchema, CoreScopeReferenceSchema, TenantCoreGrantSchema, type CorePrincipal, type CoreScopeReference } from "@rental-os/core-contracts";
 import { ChangeCoreAiTenantConfigurationSchema, CoreAiPresetReferenceSchema, CoreAiConfigurationOperationQuerySchema,
   CoreAiConversationBindingSchema, CoreAiToolReferenceSchema, type CoreAiConversationBinding,
   recoverableCoreAiCapabilities, resolveCoreAiPreset, type CoreAiPresetReference, type CoreAiContribution, type CoreAiConfigurationObservation,
@@ -27,6 +27,13 @@ const recorded = (configuration: CoreAiTenantConfiguration | undefined): CoreAiC
   configuration ? { status: "recorded", configuration } : { status: "unavailable" };
 const capabilityKey = (ref: CoreAiCapabilityReference) => `${ref.id}@${ref.version}`;
 const templateKey = (ref: CoreAiPresetReference) => `${ref.presetId}@${ref.templateVersion}`;
+
+/** The original Task/conversation store supplies both reads under this Native.
+ * A browser preset, cached member catalogue or login workspace is not a source. */
+export interface CoreAiTaskRuntimeSource<Tx> {
+  readBindingIn(transaction: Tx): Promise<unknown>;
+  readScopeIn(transaction: Tx, binding: CoreAiConversationBinding): Promise<{ scope: CoreScopeReference; workspaceId?: string }>;
+}
 
 /** The member catalogue carries no per-action scope overrides. Each declared
  * scope must therefore reach its reader without borrowing a wider scope. */
@@ -121,7 +128,7 @@ export function composePlatformCoreAiConfiguration<Tx extends PlatformCoreTransa
   };
 
   // 员工发现与逐调用限制共用一条身份/权限路径；一个Core目录只读两次原权限和一次启用角色。
-  const memberContext = async (transaction: Tx, coreId: string, delegated?: PlatformPrincipalLease) => {
+  const memberContext = async (transaction: Tx, coreId: string, delegated?: PlatformPrincipalLease, originalReceipt = false) => {
     if (!transaction || "$transaction" in transaction) throw denied();
     const actor = delegated?.principal ?? principals.current(), lease = delegated ?? await principals.lockRead(transaction, actor);
     if (delegated && (projectedCoreId === coreId || actor.audience !== "operator" || actor.subjectId !== lease.user.id
@@ -138,8 +145,12 @@ export function composePlatformCoreAiConfiguration<Tx extends PlatformCoreTransa
     const initial = await readMember(lease.user);
     // 与本人 Core 会话保持相同锁序：公共身份 → 经营空间身份 → Core 授权/成员分配。
     await access.requireMemberRead(transaction, lease.user, coreId);
-    await access.requireBusinessAdmission(transaction, coreId);
-    await access.requireNewBusiness(transaction, actor.tenantId);
+    // Stopping new work must not erase a currently authorized original receipt.
+    // Core membership, deployment/data availability and object ACLs still apply.
+    if (!originalReceipt) {
+      await access.requireBusinessAdmission(transaction, coreId);
+      await access.requireNewBusiness(transaction, actor.tenantId);
+    }
     // 原roleIds含停用角色供管理展示，能力分配只能采用仍启用且属于当前租户的原角色。
     const roles = lease.user.roleIds.length ? await transaction.$queryRaw<Array<{ id: string }>>(sql`
       SELECT "id" FROM "Role" WHERE "tenantId"=${actor.tenantId} AND "id" IN (${join(lease.user.roleIds)})
@@ -149,7 +160,7 @@ export function composePlatformCoreAiConfiguration<Tx extends PlatformCoreTransa
     const assigned = (configuration: CoreAiTenantConfiguration, member: typeof initial) =>
       configuration.assignees.users.includes(member.id) || configuration.assignees.roles.some(id =>
         activeRoles.has(id) && member.roleIds.has(id));
-    return { actor, lease, initial, readMember, assigned };
+    return { actor, lease, initial, readMember, assigned, activeRoles };
   };
   type MemberContext = Awaited<ReturnType<typeof memberContext>>;
   const memberSelection = (context: MemberContext, reference: CoreAiPresetReference, configuration: CoreAiTenantConfiguration | undefined) => {
@@ -193,7 +204,73 @@ export function composePlatformCoreAiConfiguration<Tx extends PlatformCoreTransa
     return { binding: Object.freeze(binding), ...selection };
   };
 
+  /** Schema-free metadata from the installed exact contribution. Every live
+   * read reopens the original binding and current member; no execution ticket,
+   * business callback, scope inference or optional AI dependency is introduced. */
+  const bindTaskRuntime = (value: unknown, source: CoreAiTaskRuntimeSource<Tx>) => {
+    const binding = CoreAiConversationBindingSchema.parse(value);
+    const reference = { coreId: binding.coreId, presetId: binding.presetId, templateVersion: binding.templateVersion };
+    const selected = definition(reference);
+    if (binding.templateDigest !== selected.digest || typeof source?.readBindingIn !== "function"
+      || typeof source.readScopeIn !== "function") throw unavailable();
+    const readBinding = source.readBindingIn.bind(source), readScope = source.readScopeIn.bind(source);
+    const bindingHash = requestFingerprint(binding);
+    const declaredPermissions = [...new Set([...selected.preset.permissions, ...selected.capabilities.flatMap(item => item.permissions)])];
+    const memberFingerprint = (member: MemberContext["initial"]) => requestFingerprint({ id: member.id,
+      roles: [...member.roleIds].sort(), permissions: declaredPermissions.filter(member.permitted) });
+    const verifyBinding = async (tx: Tx) => {
+      if (requestFingerprint(CoreAiConversationBindingSchema.parse(await readBinding(tx))) !== bindingHash) throw denied();
+    };
+    const read = <Result>(tx: Tx | undefined, work: (native: Tx, context: MemberContext) => Promise<Result>, originalReceipt: boolean) => {
+      const observe = async (native: Tx) => {
+        const context = await memberContext(native, binding.coreId, undefined, originalReceipt);
+        if (context.actor.tenantId !== binding.tenantId || context.actor.subjectId !== binding.subjectId
+          || context.actor.audience !== binding.audience) throw denied();
+        await verifyBinding(native);
+        const result = await work(native, context);
+        await verifyBinding(native);
+        if (memberFingerprint(await context.readMember(await context.lease.revalidate())) !== memberFingerprint(context.initial)) throw denied();
+        return result;
+      };
+      return tx ? observe(tx) : input.database.$transaction(observe, { isolationLevel: "ReadCommitted", timeout: 5000 });
+    };
+    const ref = ({ id, version }: CoreAiCapabilityReference) => ({ id, version });
+    const descriptors = selected.capabilities.map(({ inputSchema: _input, outputSchema: _output, resourceTypes: _resources, purposes: _purposes, ...metadata }) =>
+      ({ coreId: binding.coreId, ...metadata }));
+    const preset = { coreId: binding.coreId, presetId: selected.preset.id, templateVersion: selected.preset.version,
+      templateDigest: selected.digest, permissions: [...selected.preset.permissions],
+      capabilities: selected.capabilities.map(ref), requireApprovalFor: selected.preset.requireApprovalFor.map(ref) };
+    return Object.freeze({
+      registeredCapabilities: Object.freeze(descriptors.map(descriptor => Object.freeze(descriptor))), preset: Object.freeze(preset),
+      readCurrentPrincipal: (tx?: Tx) => read(tx, async (native, context) => {
+        const observed = await readScope(native, Object.freeze({ ...binding })), scope = CoreScopeReferenceSchema.parse(observed.scope);
+        if (scope.tenantId !== binding.tenantId || scope.coreId !== binding.coreId
+          || observed.workspaceId !== undefined && !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,190}$/u.test(observed.workspaceId)) throw denied();
+        const current = await context.readMember(await context.lease.revalidate());
+        // Enumerate only declared exact permissions: a projected Core cannot
+        // acquire wildcard semantics from the Runtime's permission matcher.
+        const permissions = declaredPermissions.filter(current.permitted);
+        return { tenantId: binding.tenantId, userId: binding.subjectId,
+          roleIds: [...context.activeRoles].filter(id => current.roleIds.has(id)), effectivePermissions: permissions,
+          ...(observed.workspaceId === undefined ? {} : { workspaceId: observed.workspaceId }),
+          businessScope: scope.container ? { kind: "container" as const, type: scope.container.type, id: scope.container.id }
+            : { kind: "tenant" as const } };
+      }, true),
+      readCurrentTenantConfig: (tx?: Tx) => read(tx, async (native, context) => {
+        const configuration = await new CoreAiConfigurationStore(native, context.actor, binding, true).current();
+        if (!configuration) return null;
+        if (configuration.templateDigest !== binding.templateDigest || configuration.revision < binding.configurationRevision) throw unavailable();
+        const effective = resolveCoreAiPreset(selected.contribution, reference, configuration.restrictions);
+        return { tenantId: binding.tenantId, templateDigest: configuration.templateDigest, coreId: binding.coreId,
+          presetId: binding.presetId, templateVersion: binding.templateVersion, enabled: configuration.enabled, revision: configuration.revision,
+          assignees: structuredClone(configuration.assignees), allowedCapabilities: effective.capabilities.map(ref),
+          requireApprovalFor: effective.limits.requireApprovalFor.map(ref) };
+      }, false),
+    });
+  };
+
   return {
+    bindTaskRuntime,
     /** 不要求企业管理权；只投影本人的配置摘要，整个读取不调用模型或业务执行器。 */
     members(value: unknown) {
       const { coreId } = CORE_AI_MEMBER_CAPABILITIES_HTTP.request.parse(value);

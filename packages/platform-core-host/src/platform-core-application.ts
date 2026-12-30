@@ -25,7 +25,7 @@ export type PlatformCoreApplicationInput<Tx extends PlatformCoreTransaction> = P
   authorizeContainer?(transaction: Tx, user: SystemUserRow, scope: CoreScopeReference): Promise<void>;
 };
 
-export function composePlatformCoreApplication<Tx extends PlatformCoreTransaction>(input: PlatformCoreApplicationInput<Tx>): CoreHostHttpApplication {
+export function composePlatformCoreApplication<Tx extends PlatformCoreTransaction>(input: PlatformCoreApplicationInput<Tx>) {
   const shared = { database: input.database, users: input.users, audit: input.audit,
     term: input.term, deployment: input.catalogue.availability, deploymentForTransaction: input.deploymentForTransaction };
   const aiConfiguration = composePlatformCoreAiConfiguration(input);
@@ -45,5 +45,5 @@ export function composePlatformCoreApplication<Tx extends PlatformCoreTransactio
     scope: composePlatformCoreScopeReader({ ...shared, catalogue: input.catalogue }),
     http: input.catalogue.http,
     authorizeHttp: composePlatformCoreHttpAccess(input)
-  };
+  } satisfies CoreHostHttpApplication;
 }

@@ -12,6 +12,7 @@ import { TaskMeasuredEffects, type TaskInputAnswer, type TaskRegisteredExecutor,
   originalTaskMeasuredEffectObservation, type EffectReadDiagnostic, type AiTaskExecutionAuthorization } from './runtime/runner/task-measured-effects';
 import type { GatewayDispatchEvidenceSource } from './runtime/budget/gateway-dispatch-evidence.ports';
 import type { TaskInputReader } from './runtime/task-input/task-input-context.ports';
+import { createPrismaGuiFenceStore } from './runtime/gui-takeover-fence';
 
 export type { TaskRegisteredExecutor, AiTaskExecutionAuthorization };
 export type { GatewayDispatchEvidenceSource, BudgetEvidenceBinding } from './runtime/budget/gateway-dispatch-evidence.ports';
@@ -52,7 +53,16 @@ export function createPublicAiTaskMeasuredRunnerPorts<Answer = TaskInputAnswer>(
   const nativeObservation = input.nativeEffectReads ? originalTaskMeasuredEffectObservation({
     db, tasks, evidence, transactions, actions: input.actions, execution: input.execution, ...input.nativeEffectReads }) : undefined;
   const effects = new TaskMeasuredEffects(db, tasks, evidence, input.tools, input.execution, input.inputs, wall, () => false, true,
-    nativeObservation, input.effectDiagnostic, input.capabilities && createCapabilityExecutionCoordinator(input.capabilities));
+    nativeObservation, input.effectDiagnostic, input.capabilities && createCapabilityExecutionCoordinator(input.capabilities),
+    async (taskId, tenantId, tx) => {
+      // Platform-only tasks have no tenant GUI fence. Tenant writes read the
+      // original store, in the same Native as their Core receipt when supplied.
+      if (!tenantId) return 0;
+      const fence = await createPrismaGuiFenceStore({ db: tx ?? db, clock: wall }).get(tenantId, taskId);
+      if (fence && fence.controlState !== 'active')
+        throw new AiTaskExecutionBudgetError('AI_ACCESS_DENIED');
+      return fence?.fencingToken ?? 1;
+    });
   return Object.freeze({ plans, resources, effects, tasks: {
     readMetadata: tasks.readMetadata.bind(tasks), claimRun: tasks.claimRun.bind(tasks), claimRecoveryRun: tasks.claimRecoveryRun.bind(tasks),
     assertRecoveryRun: tasks.assertRecoveryRun.bind(tasks), releaseRun: tasks.releaseRun.bind(tasks)
