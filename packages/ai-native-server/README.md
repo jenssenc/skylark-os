@@ -272,6 +272,8 @@ Prisma 原来源的新写装配须提供 `currentRun`：原 Runner 持有的准�
 
 **核对交付。** [createPublicTaskObservation](src/task-observation.ts) 的 `verification({ taskId }, signal)` 仍只核声明条件。要核整次交付，在原 `verification` 配置中注册 [TaskDeliveryEvidenceSource](src/runtime/task-goal-verification.reader.ts)，再调用 `delivery({ taskId }, signal)`。结果保留原条件报告，分别列出目标、原业务收据和账务状态。创建待办的收据只证明待办已建；若目标还要求续租或签收，缺外部终态证据会单列为待核。
 
+同库宿主可从 `/task-observation` 选用 [createPublicTaskDeliveryEvidenceSource](src/task-delivery-evidence.ts)。在原读取事务中，`readAuthorityOn(tx, taskId, 'read_step_terminal')` 须逐个核准该成员任务及其原账的当前读权。若原策略分开授权，宿主还须在同一回调核账务权限。不要传根连接或重开事务。用 [createPublicTaskDeliveryView](src/task-delivery-presentation.ts) 投影同一次读取，内部账目定位和未决操作键不送前端。
+
 - `delivery.readOn(tx, context)` 由宿主在所选原库的同一读取事务中复核当前成员、来源及账务读权。返回原范围、任务、修订、游标和协作计划版本，分别列明 Gateway 原账、任务累计资源、未决操作所覆盖的完整任务集合。单任务使用原资源起始 Run，协作须含根任务和全部原派发成员。原账确认零调用也须有凭证；任务步数、调用数、活动时长、输出字节不能换算费用。
 - 每次回读都向来源单独传入只读快照 `memberTaskIds` 和 `collaboration`。普通任务只含自身，协作为 `null`；单人和多人协作都带原协作的 `id`、`revision`、`planRevision`。这两个可选字段只供服务端核对原派发范围，不授予成员或账务读权，不进入客户端。旧来源仍可独立核实并返回完整集合。
 - 协作只按[计划权威](src/collaboration-plan.ts)已支持的准确模板标识与版本核对。原任务场景、交办和根绑定必须一致。核对每版计划声明及各自节点输入，合法改稿保留已派发的任务、输入和派发键。根任务取原确认目标，子任务按获权后核实的创建键和节点输入认定。未知模板、缺版或错绑时保留独立获权的业务结果，成员覆盖不足，不能判为全部交付。

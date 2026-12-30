@@ -207,6 +207,8 @@
     "src/runtime/tenant-model-config.service.ts",
     "src/runtime/text-capability-probe.ts",
     "src/runtime/vision-capability-challenge.ts",
+    "src/task-delivery-evidence.ts",
+    "src/task-delivery-presentation.ts",
     "src/task-errors.ts",
     "src/task-measured-effects.ts",
     "src/task-observation.ts",

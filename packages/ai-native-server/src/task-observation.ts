@@ -34,6 +34,7 @@ export { createExplicitTaskReadRelationPolicy, prepareExplicitTaskReadRelation, 
 export { TaskGoalVerificationReader, type TaskGoalEvidenceSource, type TaskGoalEvidenceContext,
   type TaskGoalVerificationDatabase, type TaskDeliveryEvidenceSource, type TaskDeliveryEvidence,
   type TaskDeliveryObservation } from './runtime/task-goal-verification.reader';
+export { createPublicTaskDeliveryEvidenceSource } from './task-delivery-evidence';
 
 export type TaskPlanObservationDatabase = Pick<PrismaClient, '$transaction' | 'aiTask' | 'aiRun' | 'aiStep' | 'aiTaskRunPlan'>;
 export function hasTaskPlanObservationDatabase(db: Partial<TaskPlanObservationDatabase>): db is TaskPlanObservationDatabase {

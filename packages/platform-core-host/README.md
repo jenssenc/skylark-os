@@ -58,6 +58,10 @@
 
 人工接管、暂停、取消与续接复用[原 GUI 围栏](../ai-native-server/src/runtime/gui-takeover-fence.ts)。宿主的 `authorizeTaskControl` 必须在原 Task 事务中逐次核当前权威；协调器在原收据、在途键和续接依据的等待之后、保存控制状态或拒绝回执之前，以及交付正文之前复核原用途。`inspect`、`control`、`resume`、`reconcile` 各沿原权限，不以接管权代替原结果读权。若原状态和操作收据已提交，后续撤权不证明已回滚；当前失权时拒绝交付正文，重获相应用途的授权后只读原回执，不再次推进围栏或重做业务。
 
+核对交付时，从 [任务观察出口](../ai-native-server/src/task-observation.ts) 选装 [原账来源](../ai-native-server/src/task-delivery-evidence.ts)。将 `createPublicTaskDeliveryEvidenceSource({ readAuthorityOn: bound.readActionOn, clock })` 传入 `verification.delivery` 的前提，是原策略已允许通过 `read_step_terminal` 核本人的任务和用量。若账务另有授权，须在同一回调中一并核准，不能借任务读取或执行资格查看原账。
+
+`db`、`planDb` 和 `verification.db` 指向同一原库视图。启用正文保护时三处传同一份 `bodyDatabase`，回调直接使用传入的包装事务。每次核账均按本次名单逐项复权，原业务依据回读后再核一遍。单人协作仍核协作版本；缺范围、少成员、缺原账、仍在途或工作空间未装配相应来源时不显示全清，撤权或改版须撤回旧结论。已释放是已核实的原尝试；只有完整核过调用登记与预占关联才可报告零调用。
+
 公共任务核验展示使用可选 [`createPublicTaskDeliveryView`](../ai-native-server/src/task-delivery-presentation.ts)：只把同版 `createPublicTaskObservation` 的原 `delivery` 读口交给它，读取一次后投影同份结果。若已有当次获权的 `TaskDeliveryObservation`，可直接调用 `projectPublicTaskDeliveryView`，不再读取。前端 `AgentTaskPlanSource.delivery` 接受 [`/ai-task-delivery`](../platform-contracts/src/ai-task-delivery.ts) 的封闭投影；原 `verification` 合同不变，也不会同时调用两个核验读口。
 
 展示投影不含内部操作键、账目引用或自由文本理由，不提供业务写入、批准或账目修改。原业务收据、Gateway 财务账、任务资源账与协作全体成员范围继续由原读口核权；任一来源缺失、成员不齐或仍待核时不显示两账全清。它不会给未配业务读口的零 Core 文本诊断补造目标、步骤或财务依据；关闭 AI 与原人工路径仍沿各自已有授权办理。
