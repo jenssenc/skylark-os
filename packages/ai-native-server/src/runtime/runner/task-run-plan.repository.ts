@@ -776,6 +776,8 @@ export class TaskRunPlanRepository<Database extends Db = Db> {
     if (!run || run.id !== lease.runId || run.scopeId !== key.scopeId || run.taskId !== key.taskId
       || plan.runId !== run.id || plan.taskId !== key.taskId) throw denied();
     if (run.inputReceiptId == null && run.resourceOriginRunId == null) {
+      // Missing lineage cannot make a later Run a new resource origin.
+      if (run.sequence !== 1) throw denied();
       if (this.nativeScope) await checkHeld();
       return plan;
     }
