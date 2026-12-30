@@ -45,6 +45,8 @@ export interface GuiFenceIdentity {
 }
 
 export interface GuiFenceAuthorityPort {
+  /** Resolve live authority on every call, in the host's original Task
+   * transaction. The coordinator rechecks after waits and before delivery. */
   authorizeTaskControl(identity: GuiFenceIdentity, taskId: string, action: 'inspect' | 'control' | 'resume' | 'reconcile'): Promise<boolean>;
 }
 
@@ -177,6 +179,7 @@ export function createGuiTakeoverFenceCoordinator(deps: {
   readonly clock?: () => Date;
 }): GuiTakeoverFenceCoordinator {
   const nowIso = () => (deps.clock?.() ?? new Date()).toISOString();
+  const denied = () => ({ ok: false as const, code: 'AI_ACCESS_DENIED' as const, detail: '当前成员无权处理该任务控制' });
 
   function defaultRecord(identity: GuiFenceIdentity, taskId: string): GuiTaskFenceRecord {
     return {
@@ -205,10 +208,12 @@ export function createGuiTakeoverFenceCoordinator(deps: {
   async function rejectAndPersist(
     identity: GuiFenceIdentity,
     taskId: string,
+    action: 'control' | 'resume',
     operationId: string,
     current: GuiTaskFenceRecord | null,
     rejection: Extract<GuiFenceMutationResult, { readonly ok: false }>,
   ): Promise<GuiFenceMutationResult> {
+    if (!await deps.authority.authorizeTaskControl(identity, taskId, action)) return denied();
     if (rejection.code !== 'AI_ACCESS_DENIED') {
       await deps.store.saveOperationReceipt(
         identity.tenantId,
@@ -218,6 +223,7 @@ export function createGuiTakeoverFenceCoordinator(deps: {
         current ?? uninitializedBaselineRecord(identity, taskId),
       );
     }
+    if (!await deps.authority.authorizeTaskControl(identity, taskId, action)) return denied();
     return rejection;
   }
 
@@ -226,6 +232,7 @@ export function createGuiTakeoverFenceCoordinator(deps: {
       const allowed = await deps.authority.authorizeTaskControl(identity, taskId, 'inspect');
       if (!allowed) return { ok: false, code: 'AI_ACCESS_DENIED' };
       const rawCurrent = await deps.store.get(identity.tenantId, taskId);
+      if (!await deps.authority.authorizeTaskControl(identity, taskId, 'inspect')) return denied();
       const existing = rawCurrent ?? defaultRecord(identity, taskId);
       // Viewing GUI is strictly non-destructive: controlState and fencingToken NEVER change.
       const next: GuiTaskFenceRecord = {
@@ -239,7 +246,10 @@ export function createGuiTakeoverFenceCoordinator(deps: {
         rawCurrent ? rawCurrent.controlRevision : null,
         next,
       );
-      if (saved.saved) return { ok: true, record: saved.record };
+      if (saved.saved) {
+        if (!await deps.authority.authorizeTaskControl(identity, taskId, 'inspect')) return denied();
+        return { ok: true, record: saved.record };
+      }
       // A concurrent takeover wins over the read-only visit. Never return the unsaved state.
       const latest = await deps.store.get(identity.tenantId, taskId);
       if (!latest || !await deps.authority.authorizeTaskControl(identity, taskId, 'inspect')) {
@@ -255,20 +265,21 @@ export function createGuiTakeoverFenceCoordinator(deps: {
       }
       const existingReceipt = await deps.store.findOperationReceipt(identity.tenantId, taskId, operationId);
       if (existingReceipt) {
+        if (!await deps.authority.authorizeTaskControl(identity, taskId, 'control')) return denied();
         return existingReceipt.ok ? { ...existingReceipt, idempotentReplay: true } : existingReceipt;
       }
 
       const current = await deps.store.get(identity.tenantId, taskId);
       const hasCommittedFence = current !== null && current.controlRevision > 0;
       if (hasCommittedFence && current.controlRevision !== expectedControlRevision) {
-        return rejectAndPersist(identity, taskId, operationId, current, {
+        return rejectAndPersist(identity, taskId, 'control', operationId, current, {
           ok: false,
           code: 'AI_REVISION_CONFLICT',
           detail: '任务控制修订已变化，请刷新后重试',
         });
       }
       if (!hasCommittedFence && expectedControlRevision !== null && expectedControlRevision !== 0) {
-        return rejectAndPersist(identity, taskId, operationId, current, {
+        return rejectAndPersist(identity, taskId, 'control', operationId, current, {
           ok: false,
           code: 'AI_REVISION_CONFLICT',
           detail: '任务控制基线不存在，请重新核对修订',
@@ -277,7 +288,7 @@ export function createGuiTakeoverFenceCoordinator(deps: {
 
       const base = current ?? defaultRecord(identity, taskId);
       if (base.controlState === 'cancelled' && action !== 'cancel') {
-        return rejectAndPersist(identity, taskId, operationId, current, {
+        return rejectAndPersist(identity, taskId, 'control', operationId, current, {
           ok: false,
           code: 'AI_TASK_CANCELLED_TERMINAL',
           detail: '已取消的任务为终态，无法改为暂停或人工接管',
@@ -289,6 +300,9 @@ export function createGuiTakeoverFenceCoordinator(deps: {
       const currentUnknown = deps.readOriginalInFlightKeys
         ? await deps.readOriginalInFlightKeys(identity, taskId)
         : Array.from(new Set([...base.inFlightUnknownKeys, ...(inFlightUnknownKeys ?? [])]));
+      // Original receipt/key reads may wait across revocation. The host must
+      // revalidate in this same Task transaction before the control CAS.
+      if (!await deps.authority.authorizeTaskControl(identity, taskId, 'control')) return denied();
       const nextRecord: GuiTaskFenceRecord = {
         ...base,
         controlState: nextState,
@@ -304,7 +318,7 @@ export function createGuiTakeoverFenceCoordinator(deps: {
       const saved = await deps.store.saveCas(identity.tenantId, taskId, current ? current.controlRevision : null, nextRecord);
       if (!saved.saved) {
         const latest = await deps.store.get(identity.tenantId, taskId);
-        return rejectAndPersist(identity, taskId, operationId, latest ?? current, {
+        return rejectAndPersist(identity, taskId, 'control', operationId, latest ?? current, {
           ok: false,
           code: 'AI_REVISION_CONFLICT',
           detail: '并发更新冲突，请重新读取任务状态',
@@ -312,6 +326,7 @@ export function createGuiTakeoverFenceCoordinator(deps: {
       }
       const receipt: GuiFenceMutationResult = { ok: true, record: saved.record, idempotentReplay: false };
       await deps.store.saveOperationReceipt(identity.tenantId, taskId, operationId, receipt);
+      if (!await deps.authority.authorizeTaskControl(identity, taskId, 'control')) return denied();
       return receipt;
     },
 
@@ -319,6 +334,7 @@ export function createGuiTakeoverFenceCoordinator(deps: {
       const allowed = await deps.authority.authorizeTaskControl(identity, taskId, 'control');
       if (!allowed) return { ok: false, code: 'AI_ACCESS_DENIED' };
       const current = await deps.store.get(identity.tenantId, taskId);
+      if (!await deps.authority.authorizeTaskControl(identity, taskId, 'control')) return denied();
       const base = current ?? defaultRecord(identity, taskId);
       const key = businessObjectKey(object.coreId, object.resourceType, object.resourceId);
       const observed = base.observedBusinessObjects[key];
@@ -342,6 +358,7 @@ export function createGuiTakeoverFenceCoordinator(deps: {
       };
       const saved = await deps.store.saveCas(identity.tenantId, taskId, current ? current.controlRevision : null, nextRecord);
       if (!saved.saved) return { ok: false, code: 'AI_REVISION_CONFLICT' };
+      if (!await deps.authority.authorizeTaskControl(identity, taskId, 'control')) return denied();
       return { ok: true, record: saved.record };
     },
 
@@ -358,26 +375,27 @@ export function createGuiTakeoverFenceCoordinator(deps: {
       }
       const existingReceipt = await deps.store.findOperationReceipt(identity.tenantId, taskId, operationId);
       if (existingReceipt) {
+        if (!await deps.authority.authorizeTaskControl(identity, taskId, 'resume')) return denied();
         return existingReceipt.ok ? { ...existingReceipt, idempotentReplay: true } : existingReceipt;
       }
 
       const current = await deps.store.get(identity.tenantId, taskId);
       if (!current || current.controlRevision === 0 || current.controlRevision !== expectedControlRevision) {
-        return rejectAndPersist(identity, taskId, operationId, current, {
+        return rejectAndPersist(identity, taskId, 'resume', operationId, current, {
           ok: false,
           code: 'AI_REVISION_CONFLICT',
           detail: '任务控制修订已变化，禁止基于旧状态续接',
         });
       }
       if (current.controlState === 'cancelled') {
-        return rejectAndPersist(identity, taskId, operationId, current, {
+        return rejectAndPersist(identity, taskId, 'resume', operationId, current, {
           ok: false,
           code: 'AI_TASK_CANCELLED_TERMINAL',
           detail: '已取消任务不可恢复，请创建新目标',
         });
       }
       if (current.controlState !== 'paused' && current.controlState !== 'taken_over_by_human') {
-        return rejectAndPersist(identity, taskId, operationId, current, {
+        return rejectAndPersist(identity, taskId, 'resume', operationId, current, {
           ok: false,
           code: 'AI_REVISION_CONFLICT',
           detail: '只有已暂停或已接管的任务可以续接',
@@ -385,7 +403,7 @@ export function createGuiTakeoverFenceCoordinator(deps: {
       }
       const unresolved = await deps.readOriginalInFlightKeys?.(identity, taskId);
       if (!unresolved || unresolved.length > 0) {
-        return rejectAndPersist(identity, taskId, operationId, current, {
+        return rejectAndPersist(identity, taskId, 'resume', operationId, current, {
           ok: false,
           code: 'AI_UNRESOLVED_UNKNOWN_BLOCKS_RESUME',
           detail: '仍有未核清的在途 unknown 操作，必须先完成原收据对账后才可续接',
@@ -399,7 +417,7 @@ export function createGuiTakeoverFenceCoordinator(deps: {
       for (const [key, latest] of Object.entries(current.observedBusinessObjects)) {
         const ack = ackMap.get(key);
         if (!ack || ack.revision !== latest.revision || ack.stateHash !== latest.stateHash) {
-          return rejectAndPersist(identity, taskId, operationId, current, {
+          return rejectAndPersist(identity, taskId, 'resume', operationId, current, {
             ok: false,
             code: 'AI_BUSINESS_OBJECT_STALE_ON_RESUME',
             detail: `业务对象 ${key} 已被人工修改至修订 ${latest.revision}，须重读并重新确认依据后方可续接`,
@@ -409,13 +427,14 @@ export function createGuiTakeoverFenceCoordinator(deps: {
 
       if (deps.checkOriginalResumeBasis) {
         const basis = await deps.checkOriginalResumeBasis(identity, taskId);
-        if (basis === 'stale') return rejectAndPersist(identity, taskId, operationId, current, {
+        if (basis === 'stale') return rejectAndPersist(identity, taskId, 'resume', operationId, current, {
           ok: false,
           code: 'AI_BUSINESS_OBJECT_STALE_ON_RESUME',
           detail: '原业务依据已失效，请重新核对业务资料后再续接',
         });
         if (basis !== 'current') throw new Error('Original resume basis unavailable');
       }
+      if (!await deps.authority.authorizeTaskControl(identity, taskId, 'resume')) return denied();
 
       const nextRecord: GuiTaskFenceRecord = {
         ...current,
@@ -431,7 +450,7 @@ export function createGuiTakeoverFenceCoordinator(deps: {
       const saved = await deps.store.saveCas(identity.tenantId, taskId, current.controlRevision, nextRecord);
       if (!saved.saved) {
         const latest = await deps.store.get(identity.tenantId, taskId);
-        return rejectAndPersist(identity, taskId, operationId, latest ?? current, {
+        return rejectAndPersist(identity, taskId, 'resume', operationId, latest ?? current, {
           ok: false,
           code: 'AI_REVISION_CONFLICT',
           detail: '续接提交发生并发冲突',
@@ -439,6 +458,7 @@ export function createGuiTakeoverFenceCoordinator(deps: {
       }
       const receipt: GuiFenceMutationResult = { ok: true, record: saved.record, idempotentReplay: false };
       await deps.store.saveOperationReceipt(identity.tenantId, taskId, operationId, receipt);
+      if (!await deps.authority.authorizeTaskControl(identity, taskId, 'resume')) return denied();
       return receipt;
     },
 

@@ -56,6 +56,8 @@
 
 首次新保存还在原工具调用前，用同一 Native 的 `evidence.assertExecutable` 复核当前计划、目标截止点和原租约，并在等待前后核取消。读原收据、核证据或复权期间跨过截止点时不再新保存；已存在收据的只读分支不增加这次写权检查。停新后的原结果与未决计量仍经原恢复读口核回，不续开新步骤。
 
+人工接管、暂停、取消与续接复用[原 GUI 围栏](../ai-native-server/src/runtime/gui-takeover-fence.ts)。宿主的 `authorizeTaskControl` 必须在原 Task 事务中逐次核当前权威；协调器在原收据、在途键和续接依据的等待之后、保存控制状态或拒绝回执之前，以及交付正文之前复核原用途。`inspect`、`control`、`resume`、`reconcile` 各沿原权限，不以接管权代替原结果读权。若原状态和操作收据已提交，后续撤权不证明已回滚；当前失权时拒绝交付正文，重获相应用途的授权后只读原回执，不再次推进围栏或重做业务。
+
 实际调用沿[原效果适配器](../ai-native-server/src/runtime/runner/task-measured-effects.ts) → [原计量回调](../ai-native-server/src/runtime/runner/task-run-evidence.repository.ts) → [工厂内的 `dispatchSteps`](../ai-native-server/src/task-measured-effects.ts)。计量器在原 Task／Run 临界区核正式提交节点，并经原计划仓储的 `resolveVersion` 取得 `planVersion`；工厂把本次 Native、准确 lease、计划版本、原 Step 修订与 GUI 代次原样交给原派发器。原登记工具仍是唯一写入者，须声明 `commitWithResult: true`，在同一 Native 使用收到的 `invocation.commit` 业务输入、幂等键与目标版本办理，并返回与原 Core 收据一致的载荷，不能再套一次派发器。只有唯一已核提交结果才能完成计量；拒绝或 unknown 抛出并保留原开始标记，后续只核原键，不能改记成功或重做。缺少 `commits` 的正式提交节点不会回落到普通工具；既有草稿和普通只读工具仍走原分支。
 
 `effects.readOriginalResult(plan, signal, lease)` 复用上述计量仓储的一次只读观察，分别返回 `measurement` 与 `business`。仓储在同一 Native 读取原发布计划、Step、Artifact 和原资源凭证，再用原计划中的准确能力选取 Core 读口；返回前重核原 Task／Run 的当前读权和租约。业务读取复用 `executeReconcileRead`，将主体读取绑定到这个 Native，只要求当前原结果读权与对象／字段投影，不调用模型、工具、写入输入、当前计划准入或 GUI 派发围栏。AI 停新、GUI 接管或关闭新工作配置不抹掉原结果；原读权撤销则不返回正文。Runner 的 `reconcile／readInterrupted` 复用同一观察，只有完整成功计量与当次 Core 收据内容核同才返回成功；旧的普通读取和未使用公共草稿／提交节点的原计量路径保持原读取语义。
