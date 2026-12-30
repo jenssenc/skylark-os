@@ -16,6 +16,12 @@
 
 企业登录页需要同一浏览器会话工厂显式设置 `federation: true`，并由宿主开启相应服务端选装。`session.federation.exchange(signal?, tenantCode?)` 未给租户编码时只请求当前同源 `/api/auth/federation/exchange`，租户专页则请求精确的 `/api/auth/federation/tenant/<编码>/exchange`；`recover(input, signal?)` 使用原 `/api/auth/federation/recovery`。票据只由HttpOnly cookie携带，不接页面token或任意登录URL。迟到响应不采用新身份；确实收到的新刷新凭据沿原logout撤销，网络失应答不谎称已撤销。维护恢复是显式入口，联邦失败不会自动回退密码。
 
+## Webhook 原记录接手
+
+在出站投递或入站回执中选择“查看详情”，地址保留 `?view=webhooks&section=deliveries&record=<原投递UUID>` 或 `?view=webhooks&section=receipts&record=<原回执UUID>`。刷新直接按原编号读账；关闭详情返回对应列表。重复或无效的定位不请求详情。普通宿主未装配 Webhook 时，地址不能开启该能力。
+
+[详情](WebhookRecord.tsx)分开显示运输接收和业务结果，沿原连接编号及目标版本读取，不用当前配置替换历史。接收方回执编号只是外部引用。“刷新原记录”仅读平台账；“查询原结果”沿原投递核对。处理已接收报文需要确认，已派发的待核记录只按原动作键读取。详情不推进投递，也不提供换键重发。
+
 ## 宿主启用三个页面
 
 在原宿主创建唯一会话和公共应用的位置增加以下贡献，保留原 `storageKey`、品牌、Core页面及其它选装项。三个页面分别提供管理、本人绑定和协议返回后的登录；只设置 `externalIntegrationsPage` 不会自动注册后两项。

@@ -1,15 +1,17 @@
 /** Webhook配置、运输和业务回执分别呈现；unknown只提供原结果查询，不给重复业务执行按钮。 */
+import { useSearchParams } from "react-router-dom";
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { ArrowDownLeft, ArrowUpRight, GitBranch, Plus, RefreshCw, Send } from "lucide-react";
-import { WebhookConnectionDefinitionSchema, webhookEventSource, type WebhookConnectionDefinition, type WebhookSubscription } from "@rental-os/core-contracts/external-webhooks";
+import { ArrowDownLeft, ArrowUpRight, GitBranch, Plus } from "lucide-react";
+import { WebhookConnectionDefinitionSchema, WebhookIdSchema, webhookEventSource, type WebhookConnectionDefinition, type WebhookSubscription } from "@rental-os/core-contracts/external-webhooks";
 import type { WebhookOverview, WebhookDeliverySummary, WebhookReceiptSummary } from "@rental-os/platform-contracts/external-webhooks";
-import { ActionButton, Alert, Button, ConfirmAction, DataTableStatus, DataTableText, Drawer, EmptyScene, Form, FormSection, Input, RecordFacts, SaveButton, Segmented, Select, Table, useCompactList, type DataTableStatusTone } from "../../components/ui";
+import { ActionButton, Alert, Button, ConfirmAction, DataTableStatus, DataTableText, EmptyScene, Form, FormSection, Input, SaveButton, Segmented, Select, Table, useCompactList } from "../../components/ui";
 import { QueryState } from "../../shell";
 import { useLocale } from "../../app/locale";
 import { useAdminRuntime } from "../../runtime";
 import { UnsavedChangesGuard } from "../../components/UnsavedChangesGuard";
-import { type WebhookRow, useExternalIntegrationsApi } from "./client";
+import { lookupDelivery, stateTone, useWebhookLabels, WebhookRecord } from "./WebhookRecord";
+import { canManageExternalIntegrations, type WebhookRow, useExternalIntegrationsApi } from "./client";
 import { CommandError, EditorBack, NumericField, OnceSecret, Pager, useExternalCommand, useExternalText } from "./shared";
 import styles from "./ExternalIntegrations.module.css";
 
@@ -101,13 +103,17 @@ export function Webhooks() {
   const { locale } = useLocale();
   const receiptLookup = useExternalCommand(true, "read_original_result");
   const [lookupId, setLookupId] = useState<string>();
-  const [view, setView] = useState("connections"), [editor, setEditor] = useState<WebhookRow | "new">(), [keyEditor, setKeyEditor] = useState<WebhookRow>();
-  const [selectedDelivery, setSelectedDelivery] = useState<string | null>(null);
+  const [search, setSearch] = useSearchParams(), { state } = useWebhookLabels();
+  const views = search.getAll("view"), sections = search.getAll("section"), records = search.getAll("record");
+  const view = sections[0] ?? "connections", recordId = records[0]?.toLowerCase();
+  const valid = views.length <= 1 && sections.length <= 1 && ["connections", "deliveries", "receipts"].includes(view)
+    && records.length <= 1 && (!records.length || views[0] === "webhooks" && view !== "connections" && WebhookIdSchema.safeParse(recordId).success);
+  const [editor, setEditor] = useState<WebhookRow | "new">(), [keyEditor, setKeyEditor] = useState<WebhookRow>();
   const [secret, setSecret] = useState<{ id: string; value: string }>(), [cursors, setCursors] = useState<Record<string, string[]>>({});
   const cursor = cursors[view]?.at(-1), epoch = runtime.currentSessionEpoch();
-  const overview = useQuery({ queryKey: ["external", epoch, "webhooks"], queryFn: ({ signal }) => api.webhooks(signal), refetchOnWindowFocus: false, meta: { liveRefresh: false } });
-  const deliveries = useQuery({ queryKey: ["external", epoch, "deliveries", cursor], queryFn: ({ signal }) => api.deliveries(signal, cursor), enabled: view === "deliveries", refetchOnWindowFocus: false, meta: { liveRefresh: false } });
-  const receipts = useQuery({ queryKey: ["external", epoch, "receipts", cursor], queryFn: ({ signal }) => api.receipts(signal, cursor), enabled: view === "receipts", refetchOnWindowFocus: false, meta: { liveRefresh: false } });
+  const overview = useQuery({ queryKey: ["external", epoch, "webhooks"], queryFn: ({ signal }) => api.webhooks(signal), enabled: valid && !recordId, refetchOnWindowFocus: false, meta: { liveRefresh: false } });
+  const deliveries = useQuery({ queryKey: ["external", epoch, "deliveries", cursor], queryFn: ({ signal }) => api.deliveries(signal, cursor), enabled: valid && !recordId && view === "deliveries", refetchOnWindowFocus: false, meta: { liveRefresh: false } });
+  const receipts = useQuery({ queryKey: ["external", epoch, "receipts", cursor], queryFn: ({ signal }) => api.receipts(signal, cursor), enabled: valid && !recordId && view === "receipts", refetchOnWindowFocus: false, meta: { liveRefresh: false } });
   const refresh = async () => {
     const reads: Promise<unknown>[] = [overview.refetch({ throwOnError: true })];
     if (view === "deliveries") reads.push(deliveries.refetch({ throwOnError: true }));
@@ -115,23 +121,17 @@ export function Webhooks() {
     await Promise.all(reads);
   };
   const saved = async (issued?: { id: string; value: string }) => { setEditor(undefined); setKeyEditor(undefined); setSecret(issued); await refresh(); };
+  const locate = (section: string, id?: string) => {
+    const session = runtime.getSession();
+    if (runtime.currentSessionEpoch() !== epoch || !session.sessionVerified || !canManageExternalIntegrations(session.user)) return;
+    setSecret(undefined);
+    setSearch({ view: "webhooks", section, ...(id ? { record: id } : {}) });
+  };
+  if (!valid) return <div className={styles.stack}><Alert type="warning" title={text("Webhook 记录地址无效", "Invalid Webhook record reference")} />
+    <Button onClick={() => locate("connections")}>{text("返回连接配置", "Back to connections")}</Button></div>;
   if (editor && overview.data) return <WebhookEditor row={editor === "new" ? undefined : editor} overview={overview.data} onSaved={saved} onClose={() => setEditor(undefined)} />;
   if (keyEditor) return <KeyEditor row={keyEditor} onSaved={saved} onClose={() => setKeyEditor(undefined)} />;
   const list = view === "deliveries" ? deliveries : receipts;
-  const state = (value: string) => text(({ queued: "待投递", sending: "发送中", retry_wait: "等待有限重试", accepted: "已持久接收", rejected: "已拒绝", unknown: "结果待核",
-    denied: "权限拒绝", expired: "已过期", manual: "待人工核对", pending: "业务待处理", succeeded: "业务成功", failed: "业务失败", not_observed: "业务未检查" } as Record<string, string>)[value] ?? value, value.replaceAll("_", " "));
-  const stateTone = (value: string): DataTableStatusTone => {
-    if (["accepted", "succeeded"].includes(value)) return "success";
-    if (["sending", "queued"].includes(value)) return "info";
-    if (["retry_wait", "unknown", "manual", "pending"].includes(value)) return "warning";
-    if (["rejected", "denied", "failed"].includes(value)) return "error";
-    return "neutral";
-  };
-  const recoveryLabel = (value: WebhookDeliverySummary["recovery"]) => {
-    if (value === "read_original_result") return text("仅查询原结果", "Read original result only");
-    if (value === "bounded_transport_retry") return text("有限运输重试", "Bounded transport retry");
-    return text("无需重试", "No retry");
-  };
   // 连接可在投递后改名，旧版本只显示原连接编号。
   const targetName = (row: WebhookDeliverySummary | WebhookReceiptSummary) => {
     const match = overview.isSuccess && overview.data.items.find(item => item.id === row.connectionId && item.version === row.targetVersion);
@@ -143,16 +143,12 @@ export function Webhooks() {
     const status = row.state === "accepted" ? "pending" : row.state;
     return <DataTableStatus variant="soft" tone={stateTone(status)}>{state(status)}</DataTableStatus>;
   };
-  const activeDelivery = view === "deliveries" && deliveries.isSuccess && selectedDelivery
-    ? deliveries.data.items.find(item => item.id === selectedDelivery) : undefined;
   // 核对只读取该投递的原回执。超时可按同一编号重查，不能解除推进投递或编辑连接的写入锁。
   const lookupDisabled = command.busy || receiptLookup.busy || !deliveries.isSuccess || deliveries.isFetching;
   const readReceipt = (row: WebhookDeliverySummary) => receiptLookup.run(async () => {
     if (lookupDisabled || row.recovery !== "read_original_result") throw new Error("receipt_lookup_unavailable");
     setLookupId(row.id);
-    const result = await api.reconcileWebhook(row.id);
-    if (!result || typeof result !== "object" || !("id" in result) || result.id !== row.id
-      || !("state" in result) || result.state !== "observed") throw new Error("receipt_not_observed");
+    await lookupDelivery(api, row.id);
   }, async () => { await deliveries.refetch({ throwOnError: true }); });
   const connectionName = (row: WebhookRow) => {
     const inbound = row.definition.direction === "inbound";
@@ -177,19 +173,25 @@ export function Webhooks() {
       onConfirm={() => command.run(() => api.enableWebhook(row, !row.enabled), refresh)} />
   </div>;
   const deliveryActions = (row: WebhookDeliverySummary) => <div className={styles.actions}>
-    <Button type="link" size="small" style={{ paddingInline: 4 }} disabled={!deliveries.isSuccess} onClick={() => setSelectedDelivery(row.id)}>
+    <Button type="link" size="small" style={{ paddingInline: 4 }} disabled={lookupDisabled} onClick={() => locate("deliveries", row.id)}>
       {text("查看详情", "Details")}
     </Button>
     {row.recovery === "read_original_result" && <ActionButton variant="secondary"
       label={text("查询原结果", "Read original result")} successLabel={text("已查到回执", "Receipt found")} disabled={lookupDisabled} onAction={() => readReceipt(row)} />}
-    {lookupId === row.id && !activeDelivery && <CommandError value={receiptLookup.error} />}
+    {lookupId === row.id && !recordId && <CommandError value={receiptLookup.error} />}
   </div>;
-  const receiptAction = (row: WebhookReceiptSummary) => ["accepted", "unknown"].includes(row.state)
-    && <ConfirmAction tone="neutral" disabled={command.locked || !receipts.isSuccess || receipts.isFetching} label={text(row.recovery === "read_original_result" ? "核对原结果" : "处理已接收报文", row.recovery === "read_original_result" ? "Read original result" : "Process received message")}
-      onConfirm={() => command.run(() => api.processWebhook(row.id), refresh)} />;
+  const receiptAction = (row: WebhookReceiptSummary) => <div className={styles.actions}>
+    <Button type="link" size="small" style={{ paddingInline: 4 }} disabled={command.busy || !receipts.isSuccess || receipts.isFetching}
+      onClick={() => locate("receipts", row.id)}>{text("查看详情", "Details")}</Button>
+    {["accepted", "unknown"].includes(row.state)
+    && <ConfirmAction tone="neutral" disabled={command.locked || !receipts.isSuccess || receipts.isFetching}
+      doneLabel={text("已收到处理状态", "Status received")}
+      label={text(row.recovery === "read_original_result" ? "核对原结果" : "处理已接收报文", row.recovery === "read_original_result" ? "Read original result" : "Process received message")}
+      onConfirm={() => command.run(() => api.processWebhook(row.id), refresh)} />}
+  </div>;
   return <div className={styles.stack}><CommandError value={command.error} />{secret && <OnceSecret {...secret} onClose={() => setSecret(undefined)} />}
     <div className={styles.sectionBar}>
-      <Segmented aria-label="Webhook" value={view} onChange={value => { setSecret(undefined); setSelectedDelivery(null); setView(String(value)); }}
+      <Segmented aria-label="Webhook" value={view} onChange={value => locate(String(value))}
         options={[
           { value: "connections", label: text("连接配置", "Connections") },
           { value: "deliveries", label: text("出站投递", "Outbound deliveries") },
@@ -225,7 +227,7 @@ export function Webhooks() {
         <p>{text("旧积压仍指向原来版本的目标。启用前，请先完成接收方密钥配置。", "Existing backlog keeps its original target. Configure the recipient signing key before enabling.")}</p>
       </section>
       <div>
-        <button type="button" className={styles.inlineLink} onClick={() => { setSecret(undefined); setView("deliveries"); }}>
+        <button type="button" className={styles.inlineLink} onClick={() => locate("deliveries")}>
           <span>{text("查看出站投递", "View outbound deliveries")}</span>
           <ArrowUpRight size={14} aria-hidden="true" />
         </button>
@@ -277,35 +279,7 @@ export function Webhooks() {
       <Pager next={list.data?.nextCursor} previous={Boolean(cursor)} onPrevious={() => setCursors(value => ({ ...value, [view]: value[view]?.slice(0, -1) ?? [] }))}
         onNext={() => { if (list.data?.nextCursor) setCursors(value => ({ ...value, [view]: [...(value[view] ?? []), list.data!.nextCursor!] })); }} />
     </QueryState>}
-    <Drawer open={Boolean(activeDelivery)} onClose={() => setSelectedDelivery(null)} destroyOnHidden
-      placement={narrow ? "bottom" : "right"} size={520} style={narrow ? { height: "min(85dvh, 640px)" } : undefined}
-      title={activeDelivery?.recovery === "read_original_result" ? text("核对原投递结果", "Check original delivery result") : text("出站投递详情", "Outbound delivery details")}
-      footer={activeDelivery?.recovery === "read_original_result"
-        ? <ActionButton variant="primary" icon={<RefreshCw size={16} />} style={narrow ? { width: "100%" } : undefined}
-            label={text("查询原结果", "Read original result")} successLabel={text("已查到回执", "Receipt found")}
-            disabled={lookupDisabled} onAction={() => readReceipt(activeDelivery)} />
-        : undefined}>
-      {activeDelivery && <div className={styles.stack}>
-        {activeDelivery.id === lookupId && <CommandError value={receiptLookup.error} />}
-        <div className={styles.identityCell}>
-          <span className="uxd-symbol" aria-hidden="true"><Send size={16} /></span>
-          <DataTableText primary={targetName(activeDelivery)} secondary={activeDelivery.id} />
-        </div>
-        <RecordFacts layout="rows" items={[
-          { key: "targetVersion", label: "目标版本", value: `v${activeDelivery.targetVersion}` },
-          { key: "state", label: "运输状态", value: <DataTableStatus variant="soft" tone={stateTone(activeDelivery.state)}>{state(activeDelivery.state)}</DataTableStatus> },
-          { key: "business", label: "业务结果", value: <DataTableStatus variant="soft" tone={stateTone(activeDelivery.business)}>{state(activeDelivery.business)}</DataTableStatus> },
-          { key: "connectionId", label: "连接编号", value: activeDelivery.connectionId },
-          { key: "eventId", label: "事件编号", value: activeDelivery.eventId },
-          { key: "attempt", label: "尝试次数", value: activeDelivery.attempt },
-          { key: "lastStatus", label: "最近状态码", value: activeDelivery.lastStatus ?? "—" },
-          { key: "recovery", label: "恢复方式", value: recoveryLabel(activeDelivery.recovery) },
-          { key: "originalReceiptId", label: "原回执编号", value: activeDelivery.originalReceiptId ?? "—" },
-          { key: "nextAttemptAt", label: "下次尝试", value: activeDelivery.nextAttemptAt ?? "—" },
-          { key: "expiresAt", label: "接收时效截止", value: activeDelivery.expiresAt },
-          { key: "reason", label: "状态说明", value: activeDelivery.reason || "—", wide: true },
-        ]} />
-      </div>}
-    </Drawer>
+    {recordId && (view === "deliveries" || view === "receipts") && <WebhookRecord key={`${view}:${recordId}`}
+      kind={view} id={recordId} narrow={narrow} onClose={() => locate(view)} />}
   </div>;
 }
