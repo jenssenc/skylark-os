@@ -63,14 +63,15 @@ const defaultRoleDigest = (user: PlatformPrincipalLease['user']) => hash({
 const subject = (m: Mandate): Actor => ({ tenantId: m.tenantId, subjectId: m.principal.userId, audience: 'operator' });
 const activeSince = (m: Mandate) => Math.max(Date.parse(m.updatedAt), Date.parse(m.validFrom));
 
-function schedule(m: Mandate, now: Date): Envelope | undefined {
+function dueSchedules(m: Mandate, now: Date): Envelope[] {
   const trigger = m.triggerAllowlist[0];
-  if (trigger.kind !== 'schedule') return;
-  const [due] = dueAutomationSchedule(calendar(m), new Date(activeSince(m) - 1).toISOString(), now.toISOString()).occurrences;
-  if (!due) return;
-  const eventKey = trigger.scheduleId + ':' + due.localDate;
-  return { contractVersion: AI_DELEGATION_MANDATE_VERSION, tenantId: m.tenantId, trigger,
-    eventKey, occurredAt: due.at, causalityChain: [{ origin: 'schedule', eventId: eventKey }] };
+  if (trigger.kind !== 'schedule') return [];
+  const due = dueAutomationSchedule(calendar(m), new Date(activeSince(m) - 1).toISOString(), now.toISOString());
+  return due.occurrences.map(({ localDate, at }) => {
+    const eventKey = trigger.scheduleId + ':' + localDate;
+    return { contractVersion: AI_DELEGATION_MANDATE_VERSION, tenantId: m.tenantId, trigger,
+      eventKey, occurredAt: at, causalityChain: [{ origin: 'schedule', eventId: eventKey }] };
+  });
 }
 
 const watchTasks = (m: Mandate) => ({ policyId: m.mandateId, ownerId: m.principal.userId,
@@ -380,8 +381,8 @@ export function startReadWatch<Fact extends ReadWatchFact>(input: {
       const now = clock();
       if (!mandate || !watchable(mandate) || mandate.status !== 'active' || mandate.principal.userId !== principal.subjectId
         || now.getTime() >= Date.parse(mandate.expiresAt) || Date.parse(mandate.validFrom) > now.getTime()) return;
-      const scheduled = schedule(mandate, now);
-      if (mandate.triggerAllowlist[0].kind === 'schedule' && !scheduled) return;
+      const due = dueSchedules(mandate, now);
+      if (mandate.triggerAllowlist[0].kind === 'schedule' && !due.length) return;
       // 在读取业务对象前先核企业开关。派发门禁仍需在原事务内核算实际用量。
       const selected = await host.configuration(tx, signed);
       const effectivePeriodCalls = await input.limit(tx, mandate, signed, selected);
@@ -407,7 +408,7 @@ export function startReadWatch<Fact extends ReadWatchFact>(input: {
       const deadlines = new Map<string, Date>();
       // 等待锁、核对用量或读取原对象期间可能跨过补检或事件重放截止时间。
       const open = (event: Envelope, at: Date) => event.trigger.kind === 'schedule'
-        ? schedule(mandate, at)?.eventKey === event.eventKey
+        ? dueSchedules(mandate, at).some(slot => slot.eventKey === event.eventKey && slot.occurredAt === event.occurredAt)
         : (deadlines.get(event.eventKey)?.getTime() ?? 0) > at.getTime();
       const wakeups = createPrismaDelegationWakeupStore<Tx>({ tenantId, withTransaction: work => work(tx), sources: {
         async listCandidateMandatesIn() { return [mandate]; },
@@ -421,7 +422,15 @@ export function startReadWatch<Fact extends ReadWatchFact>(input: {
         async findOpenCoalesceBatchIn() { return null; },
         async appendToCoalesceBatchIn() { throw denied(); }
       } });
-      if (scheduled && await wakeups.findWakeupByEventKeyIn(tx, tenantId, mandateId, scheduled.eventKey)) return;
+      // 原日历先限定补查范围。持锁逐键跳过已有记录，每轮只补一个缺口；
+      // 重启沿同一批原键续查，未决占用仍由下方原账阻断新派发。
+      let scheduled: Envelope | undefined;
+      for (const slot of due) {
+        if (await wakeups.findWakeupByEventKeyIn(tx, tenantId, mandateId, slot.eventKey)) continue;
+        scheduled = slot;
+        break;
+      }
+      if (due.length && !scheduled) return;
       // 先核当前订阅、成员权限及剩余额度。即使本次没有新事件，扫描也不能在失权、
       // 额度耗尽或未知占用期间反复读取业务对象。实际派发前仍由桥接器重新核账。
       const admission = await mandates.authorizeMandateDispatchIn(tx, { tenantId, mandateId });
@@ -529,7 +538,7 @@ export function startReadWatch<Fact extends ReadWatchFact>(input: {
       try {
         const m = (row.content as Prisma.JsonObject)?.mandate;
         if (!validateAiDelegationMandateDraft(m) || m.tenantId !== row.tenantId || !watchable(m)) continue;
-        if (m.triggerAllowlist[0].kind === 'schedule' && !schedule(m, clock())) continue;
+        if (m.triggerAllowlist[0].kind === 'schedule' && !dueSchedules(m, clock()).length) continue;
         await check(row.tenantId, m.mandateId, subject(m));
       }
       catch { console.warn('delegation_watch_round_unavailable'); }
