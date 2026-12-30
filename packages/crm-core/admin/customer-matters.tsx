@@ -9,7 +9,7 @@ import { CRM_CORE_ID, CRM_DATA_READABLE, CRM_MATTER_DATA_VERSION, CrmCustomerSch
   CrmMatterHistorySchema, CrmMatterLookupSchema, CrmMatterPageSchema, CrmMatterReceiptSchema, crmMatterReferences,
   type CrmMatter, type CrmMatterDestination, type CrmMatterQuery, type CrmMatterReceipt, type CrmMatterScope, type CrmMatterVersion } from "@rental-os/crm-core/contracts";
 import { useRecordOperation } from "./record-operation";
-import { crmMatterLocation } from "./matter-location";
+import { crmMatterLocation, crmPromiseInboxLocation } from "./matter-location";
 import { MatterTaskLink } from "./customer-matter-tasks";
 import { MatterActivityEvidence } from "./customer-matter-activity";
 import { MatterReplyEvidence } from "./customer-matter-replies";
@@ -128,7 +128,8 @@ function FocusedMatter({ objectType, objectId, focus }: CrmMatterScope & { focus
     } });
   return <CorePage actions={[{ id: "parent", kind: "navigate", label: customer ? t("返回客户资料", "Customer details") : t("返回线索详情", "Lead details"),
     to: { coreId: CRM_CORE_ID, pageId: customer ? "customer-detail" : "lead-detail",
-      params: customer ? { customerId: current.isSuccess ? current.data.id : objectId } : { leadId: objectId } } }]}>
+      params: customer ? { customerId: current.isSuccess ? current.data.id : objectId } : { leadId: objectId } } },
+    { id: "promise-list", kind: "navigate", label: t("返回本人待答复清单", "My commitments"), to: crmPromiseInboxLocation(objectType) }]}>
     {current.isError ? <Alert type="warning" title={t("当前资料不可读，请核对权限或归属", "Check ownership and access")}
       action={<Button onClick={() => void current.refetch()}>{locale === "en-US" ? "Retry" : "重新读取"}</Button>} />
       : current.isSuccess ? <CustomerMatters objectType={objectType} objectId={current.data.id} focus={focus} readOnly={current.data.readOnly} />

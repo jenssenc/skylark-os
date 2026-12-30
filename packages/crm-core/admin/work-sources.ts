@@ -2,7 +2,7 @@
 import type { CoreWorkSource, CoreWorkItem } from "@rental-os/platform-admin/core";
 import { CRM_CORE_ID, CrmCustomerPageSchema, CrmPendingTaskPageSchema, CrmPendingTaskQuerySchema,
   CrmPromiseInboxQuerySchema, CrmPromiseInboxPageSchema, CrmLeadPromiseInboxPageSchema } from "@rental-os/crm-core/contracts";
-import { crmMatterLocation } from "./matter-location";
+import { crmMatterLocation, crmPromiseInboxLocation } from "./matter-location";
 
 export function createCrmWorkSources(): readonly CoreWorkSource[] {
   return [{ id: "pending-tasks", coreId: CRM_CORE_ID, pageId: "my-tasks", kind: "tasks", pagination: "cursor",
@@ -20,7 +20,7 @@ export function createCrmWorkSources(): readonly CoreWorkSource[] {
   }, ...(["customer", "lead"] as const).map((objectType): CoreWorkSource => {
     const lead = objectType === "lead", path = lead ? "/lead-promises/query" : "/customer-promises/query";
     return { id: lead ? "lead-promises" : "customer-promises", coreId: CRM_CORE_ID,
-      pageId: lead ? "lead-matter" : "customer-matter", kind: "tasks", pagination: "cursor",
+      pageId: crmPromiseInboxLocation(objectType).pageId, kind: "tasks", pagination: "cursor",
       label: { default: lead ? "线索待答复" : "客户待答复", translations: { "en-US": lead ? "Lead commitments" : "Customer commitments" } },
       reads: [{ path, method: "post" }],
       load: async ({ request, signal, cursor, limit, locale }) => {

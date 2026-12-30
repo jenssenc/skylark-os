@@ -4,7 +4,7 @@ import { useQuery } from "@tanstack/react-query";
 import { corePageKey, resolveCorePageLocation, type CoreAdminContribution, type CorePageLocation } from "@rental-os/core-contracts";
 import { CorePage, useCorePageHost, useCoreRequest, useLocale } from "@rental-os/platform-admin/core";
 import { OriginalTaskAttentionInbox } from "@rental-os/platform-admin/notifications";
-import { CrmPromiseInbox } from "./promise-inbox";
+import { CrmPromiseInbox, crmPromiseInboxPages } from "./promise-inbox";
 import { Alert, Button, DataTableText, ListSection, QueryState, Table } from "@rental-os/platform-admin/ui";
 import { CRM_CORE_ID, CRM_DATA_READABLE, CrmTaskReminderPageSchema, CrmTaskReminderSchema, CrmPendingTaskPageSchema,
   type CrmPendingTask, type CrmTaskReminder } from "@rental-os/crm-core/contracts";
@@ -127,7 +127,7 @@ function CrmTaskRemindersPage() {
 }
 
 export function crmTaskReminderPages(): CoreAdminContribution<ComponentType>["pages"] {
-  return [{ id: "my-tasks", path: "/my-tasks", menu: { order: 39 },
+  return [...crmPromiseInboxPages(), { id: "my-tasks", path: "/my-tasks", menu: { order: 39 },
     title: { default: "我的待办", translations: { "en-US": "My tasks" } }, permissions, component: CrmPendingTasksPage },
     { id: "task-reminders", path: "/task-reminders", menu: { order: 40 },
       workEntry: { kind: "notifications", data: { ...CRM_DATA_READABLE, minInclusive: "0.1.18" } },

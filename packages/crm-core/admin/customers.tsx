@@ -9,6 +9,7 @@ import "./crm-admin.css";
 import { isTransientRefreshError, useAdminSession } from "@rental-os/platform-admin/runtime";
 import { CrmExportPreparation, crmExportPermissions, useCrmExportAccess } from "./exports";
 import { CustomerMatters, CrmCustomerMatterPage } from "./customer-matters";
+import { crmPromiseInboxLocation } from "./matter-location";
 import { useRecordOperation, type RecordOperation } from "./record-operation";
 import { contactPointPermissions } from "./contact-points";
 import { customerAccessPermissions } from "./customer-access";
@@ -79,6 +80,7 @@ export function CrmCustomersPage() {
   </DataTableStatus>;
   const details = (row: CrmCustomer) => <Button type="link" style={{ paddingInline: 0 }} onClick={() => navigate(row.id)}>{text("查看详情", "View")}</Button>;
   return <CorePage summary={text("当前获权的客户", "Customers you can access")} actions={[
+    { id: "promises", kind: "navigate", label: text("本人待答复", "My commitments"), permissions: permissions("read"), to: crmPromiseInboxLocation("customer") },
     { id: "handoff-inventory", kind: "navigate", label: text("待接手与交接盘点", "Handoff inventory"), permissions: permissions("read"), to: page("customer-handoff-inventory") },
     { id: "create", kind: "navigate", label: text("新建客户", "Create customer"), emphasis: "primary", permissions: permissions("create"), to: page("customer-create") },
     { id: "imports", kind: "navigate", label: text("导入批次", "Import batches"), permissions: [{ resource: "data", action: "import" }], to: page("imports") },

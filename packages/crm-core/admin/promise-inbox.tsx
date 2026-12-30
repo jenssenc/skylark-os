@@ -1,14 +1,34 @@
 /** 今日经营与待办提醒复用原承诺。客户、线索各走各的授权查询，跳转后由原详情重读。 */
-import { useState } from "react";
+import { useState, type ComponentType } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { corePageKey, isCoreVersionSupported, resolveCorePageLocation } from "@rental-os/core-contracts";
-import { useCorePageHost, useCoreRequest, useLocale } from "@rental-os/platform-admin/core";
+import { corePageKey, isCoreVersionSupported, resolveCorePageLocation, type CoreAdminContribution } from "@rental-os/core-contracts";
+import { CorePage, useCorePageHost, useCoreRequest, useLocale } from "@rental-os/platform-admin/core";
 import { useAdminSession } from "@rental-os/platform-admin/runtime";
 import { Alert, Button } from "@rental-os/platform-admin/ui";
 import { CRM_CORE_ID, CRM_DATA_READABLE, CRM_MATTER_DATA_VERSION, CrmPromiseInboxPageSchema, CrmLeadPromiseInboxPageSchema,
-  type CrmPromiseInboxQuery, type CrmPromiseInboxRow, type CrmLeadPromiseInboxRow } from "@rental-os/crm-core/contracts";
+  type CrmPromiseInboxQuery, type CrmPromiseInboxRow, type CrmLeadPromiseInboxRow, type CrmMatterScope } from "@rental-os/crm-core/contracts";
 import { matterTime } from "./customer-matter-editor";
-import { crmMatterLocation } from "./matter-location";
+import { crmMatterLocation, crmPromiseInboxLocation } from "./matter-location";
+
+function PromiseInboxPage({ objectType }: Pick<CrmMatterScope, "objectType">) {
+  const host = useCorePageHost(), { locale } = useLocale(), customer = objectType === "customer";
+  const supported = host.binding && isCoreVersionSupported(host.binding.dataVersion,
+    { ...CRM_DATA_READABLE, minInclusive: CRM_MATTER_DATA_VERSION });
+  return <CorePage actions={[{ id: "parent-list", kind: "navigate",
+    label: customer ? locale === "en-US" ? "Customer list" : "客户列表" : locale === "en-US" ? "Lead list" : "线索列表",
+    to: { coreId: CRM_CORE_ID, pageId: customer ? "customers" : "leads" } }]}>
+    {supported ? <CrmPromiseInbox objectType={objectType} /> : <Alert type="warning"
+      title={locale === "en-US" ? "Commitments are unavailable for this data version" : "当前数据版本未开放答复清单"} />}
+  </CorePage>;
+}
+
+export function crmPromiseInboxPages(): CoreAdminContribution<ComponentType>["pages"] {
+  return (["customer", "lead"] as const).map(objectType => ({ id: crmPromiseInboxLocation(objectType).pageId,
+    path: objectType === "customer" ? "/customer-promises" : "/lead-promises",
+    title: { default: objectType === "customer" ? "我的客户待答复" : "我的线索待答复",
+      translations: { "en-US": objectType === "customer" ? "My customer commitments" : "My lead commitments" } },
+    permissions: [{ resource: objectType, action: "read" }], component: () => <PromiseInboxPage objectType={objectType} /> }));
+}
 
 export function CrmPromiseInbox({ objectType = "customer" }: { objectType?: "customer" | "lead" } = {}) {
   const host = useCorePageHost(), { tenant, user } = useAdminSession();
@@ -33,6 +53,7 @@ function Inbox({ account, lead }: { account: string; lead: boolean }) {
       return page;
     } });
   const page = query.isSuccess && !query.isFetching ? query.data : undefined;
+  const inbox = crmPromiseInboxLocation(lead ? "lead" : "customer"), inboxPage = host.pages.get(corePageKey(CRM_CORE_ID, inbox.pageId));
   const pageId = lead ? "lead-matter" : "customer-matter", target = host.pages.get(corePageKey(CRM_CORE_ID, pageId));
   const open = (row: CrmPromiseInboxRow | CrmLeadPromiseInboxRow) => {
     if (!target || lead !== ("leadId" in row) || !host.canAccess(CRM_CORE_ID, target.definition.permissions)) return;
@@ -48,6 +69,9 @@ function Inbox({ account, lead }: { account: string; lead: boolean }) {
         type={filter === value ? "primary" : "default"} onClick={() => { setFilter(value); setPages([]); }}>
         {value === "pending" ? t("全部待答复", "All pending") : t("仅超期", "Overdue only")}</Button>)}
       <Button disabled={query.isFetching} onClick={() => pages.length ? setPages([]) : void query.refetch()}>{t("重新读取", "Refresh")}</Button>
+      {host.page.definition.id !== inbox.pageId && inboxPage && host.canAccess(CRM_CORE_ID, inboxPage.definition.permissions) && <Button onClick={() => {
+        if (host.canAccess(CRM_CORE_ID, inboxPage.definition.permissions)) host.navigate(resolveCorePageLocation(host.pages, inbox));
+      }}>{t("打开本人答复清单", "Open my commitments")}</Button>}
     </div>
     {query.isError && <Alert type="warning" title={t("未能读取承诺，请核对当前权限和数据版本后重试。", "Check access and data version, then retry.")} />}
     {query.isFetching && <p role="status">{t("正在核对答复期限…", "Checking deadlines…")}</p>}

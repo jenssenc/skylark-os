@@ -13,6 +13,7 @@ import { CRM_CORE_ID, CrmIdSchema, AssignCrmLeadSchema, ClaimCrmLeadSchema, Crea
   type CrmLead, type CrmLeadPoolEntry, type CrmLeadVersion, type CrmLeadTask, type CrmLeadTaskDisposition } from "@rental-os/crm-core/contracts";
 import { taskTimeFromZone, taskWallTime } from "./task-schedule-time";
 import { CustomerMatters, CrmLeadMatterPage } from "./customer-matters";
+import { crmPromiseInboxLocation } from "./matter-location";
 import { LeadOperationNotice, useLeadOperation } from "./lead-operation";
 import { CrmExportPreparation, crmExportPermissions, useCrmExportAccess } from "./exports";
 import type { z } from "zod";
@@ -61,6 +62,7 @@ function LeadList() {
   const query = useQuery({ queryKey: key, retry: false, refetchOnWindowFocus: false, meta: { liveRefresh: false }, queryFn: async ({ signal }) =>
     CrmLeadPageSchema.parse(await request("/leads/query", { method: "post", data: { scope, state, sourceId, search, offset, limit, ...(includeArchived ? { includeArchived: true } : {}) }, signal })) });
   return <CorePage summary={text("线索保留原始来源；资格确认后再转为客户。", "Leads retain their original source until qualification.")} actions={[
+    { id: "promises", kind: "navigate", label: text("本人待答复", "My commitments"), permissions: permissions("read"), to: crmPromiseInboxLocation("lead") },
     { id: "create", kind: "navigate", label: text("新建线索", "Create lead"), emphasis: "primary", permissions: permissions("create"), to: page("lead-create") },
     { id: "pool", kind: "navigate", label: text("线索公海", "Lead pool"), permissions: permissions("pool-read"), to: page("lead-pool") },
     { id: "imports", kind: "navigate", label: text("导入批次", "Import batches"), permissions: [{ resource: "data", action: "import" }], to: page("imports") },
