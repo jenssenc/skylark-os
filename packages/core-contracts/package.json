@@ -54,6 +54,7 @@
       "development-ai": [
         "dist/development-ai.d.ts"
       ],
+      "blueprint": ["dist/blueprint.d.ts"],
       "scaffold": [
         "dist/scaffold.d.ts"
       ],
@@ -142,6 +143,10 @@
       "types": "./dist/development-ai.d.ts",
       "default": "./dist/development-ai.js"
     },
+    "./blueprint": {
+      "types": "./dist/blueprint.d.ts",
+      "default": "./dist/blueprint.js"
+    },
     "./scaffold": {
       "types": "./dist/scaffold.d.ts",
       "default": "./dist/scaffold.js"
@@ -180,6 +185,7 @@
     "lint": "tsc -p tsconfig.json --noEmit",
     "test": "node --test test/core-contracts.test.cjs",
     "check": "node dist/check.js",
+    "blueprint:check": "node dist/blueprint-check.js",
     "create": "node dist/create.js",
     "capabilities": "node dist/capabilities.js",
     "plan": "node dist/plan.js",

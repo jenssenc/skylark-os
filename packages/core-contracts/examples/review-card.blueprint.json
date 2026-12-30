@@ -1,0 +1,45 @@
+{
+  "format": "zelo-core-blueprint-1",
+  "coreId": "review-card",
+  "packageName": "@example/review-card",
+  "version": "0.1.0",
+  "scope": { "kind": "container", "containerType": "workspace" },
+  "entities": [{
+    "id": "card", "name": "审阅卡", "keyPrefix": "card-", "initialState": "open",
+    "states": [{ "id": "open", "terminal": false }, { "id": "closed", "terminal": true }],
+    "precision": [],
+    "storage": { "table": "cards", "indexes": ["cards-state"], "constraints": ["cards-pkey"] }
+  }],
+  "permissions": [
+    { "resource": "card", "action": "read", "name": "核对可见卡片的原结果", "grant": "member" },
+    { "resource": "card", "action": "close", "name": "提交关闭审阅卡", "grant": "tenant_admin" }
+  ],
+  "actions": [
+    {
+      "actionId": "card.close", "version": "1.0.0", "entity": "card",
+      "inputSchema": "card.close-input", "outputSchema": "card.receipt", "sideEffect": "commit",
+      "approvalPolicy": "mandatory_proposal", "approvalBasis": "card.close-revision",
+      "permissions": ["review-card:card:close"], "scopeKinds": ["container"],
+      "projectionPolicy": "card.visible", "preconditions": ["card.access", "card.revision"],
+      "audiences": ["operator"], "entries": ["gui", "http", "agent"],
+      "from": ["open"], "to": "closed", "events": [], "purpose": "business",
+      "idempotencyPolicy": "card.operation", "receiptReaderActionId": "card.receipt"
+    },
+    {
+      "actionId": "card.receipt", "version": "1.0.0", "entity": "card",
+      "inputSchema": "card.operation-key", "outputSchema": "card.receipt", "sideEffect": "read",
+      "approvalPolicy": "none", "permissions": ["review-card:card:read"], "scopeKinds": ["container"],
+      "projectionPolicy": "card.visible", "preconditions": ["card.access"],
+      "audiences": ["operator"], "entries": ["gui", "http", "agent"],
+      "from": [], "events": [], "purpose": "original_receipt"
+    }
+  ],
+  "events": [],
+  "pages": [{
+    "id": "card.detail", "host": "admin", "container": "core-page", "path": "/cards/:cardId",
+    "title": "审阅卡详情", "permissions": [{ "resource": "card", "action": "read" }],
+    "actions": [{ "actionId": "card.close", "slot": "actions" }, { "actionId": "card.receipt", "slot": "actions" }]
+  }],
+  "pendingRules": ["关闭后保留期限由业务负责人确认"],
+  "suggestions": [{ "id": "core-detail", "description": "核对公共详情页能否满足卡片的展示要求" }]
+}

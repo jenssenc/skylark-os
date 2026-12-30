@@ -218,6 +218,23 @@ AI工具可选，不提供时不要扫描API或数据库自行补工具。
 
 查功能从下方能力索引开始；查字段和注册规则沿正式源码；查宿主、数据或界面分别看对应模块README。后续章节提供包检查、服务端/HTTP/页面贡献、独立更新和GitHub发现的详细参考。
 
+## 先审阅领域蓝图
+
+构建本包后，在公开工作区根目录用[审阅卡示例](examples/review-card.blueprint.json)核对业务声明。新项目可从该文件起步；已有实现可只对照已选范围，无需改写已有服务。编程接入从 `@rental-os/core-contracts/blueprint` 导入 [defineCoreBlueprint、CoreDomainBlueprintSchema 和类型](src/blueprint.ts)，不加载业务入口。
+
+```sh
+node packages/core-contracts/dist/blueprint-check.js packages/core-contracts/examples/review-card.blueprint.json
+npm run blueprint:check -w @rental-os/core-contracts -- examples/review-card.blueprint.json --json
+node packages/core-contracts/dist/blueprint-check.js proposed.json --before original.json --project packages/my-core --json
+```
+
+[命令](src/blueprint-check.ts)默认输出 Markdown，`--json` 返回同一次核对的结构化结果。路径相对 `--workspace`（默认当前目录），仅用公开的普通 JSON 文件，每份最多 4 MiB。退出码 0 表示声明通过，1 表示声明无效、无法读取或存量冲突，2 表示用法错误。不会读库、执行 Core 或写文件。
+
+- 按实体声明初态、终态、动作允许的前态与目标，非终态必须可达并可推进至终态。只为新建表声明 `storage`，局部名中的点和连字符转为下划线，完整名称统一检查 63 字节及冲突。原迁移仍归原账。
+- `entries: []` 表示未开放。页面按端和插槽关联动作。保存和提交须声明原键策略及同对象、同版本、覆盖所选入口、范围和受众的只读恢复口。Agent 写动作由 `blueprintReconcileRead` 映射到原 `reconcileRead` 引用。只读恢复仍要查当前读权。审批策略 `none` 不授予执行权。未知规则写入 `pendingRules`，由业务负责人确认。
+- `--before` 按[规范化业务内容](src/blueprint-review.ts)显示变化。合同版本、权限、引用、审批依据、检查点和发出事件的先后参与 `blueprintHash`。显示文案、集合排列、复用建议及其采纳状态不参与。业务变化须重新确认。业务摘要、生成计划指纹与逐笔审批各自独立。
+- `--project` 只核对所选包的 `package.json`、已有的 `core.scaffold.json` 和 `core.manifest.json`。列出可核映射、缺少的选装入口、存量冲突及拟新增的 `core.blueprint.json`。缺静态清单、实际入口、宿主注入、业务授权和原结果均留给原实现核实。
+
 ## 安全生成最小 Core
 
 在固定公开底座工作区准备同版开发依赖并构建本包后，可直接使用包内命令。`platform-source.json` 是显式提供的来源 JSON，包含 `repository` 和 40 位小写 `commit`；官方底座的稳定来源使用 `https://github.com/JinPen-G/Nativark`。Git 工作区须位于该提交，接入合同、根锁与共用 TS 配置没有未提交差异；公开底座归档则按原 `platform.source.json` 回执核来源和合同文件摘要。命令不访问网络。
