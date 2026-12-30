@@ -6,13 +6,14 @@ import { preventiveCommand, type PreventiveCommand, type PreventiveListInput, ty
 import { readPreventive } from "./preventive-maintenance-application";
 import { preventiveExecution, type PreventiveExecution } from "./preventive-execution";
 import { preventiveMaterialCommand, type PreventiveMaterialsQuery, type PreventiveTaskQuery } from "./preventive-materials";
-import type { PreventiveAssetQuery } from "./preventive-maintenance";
+import type { PreventiveAssetQuery, PreventiveScheduleQuery } from "./preventive-maintenance";
 
 type Request = { headers?: Record<string, unknown> };
 @Controller("rental/v1/preventive")
 export class RentalPreventiveController {
   constructor(@Inject(RENTAL_HTTP_PREVENTIVE) private readonly app: RentalHttpApplications["preventive"]) {}
   @Get("options/:locationId") options(@Param("locationId") id: string) { return this.app.options(id); }
+  @Post("schedule") @HttpCode(200) schedule(@Body() query: PreventiveScheduleQuery) { return this.app.schedule(query); }
   @Post("asset-schedule") @HttpCode(200) assetSchedule(@Body() query: PreventiveAssetQuery) { return this.app.assetSchedule(query); }
   @Get("plans/:planId") detail(@Param("planId") id: string) { return this.app.detail(id); }
   @Get("plans/:planId/versions/:revision") version(@Param("planId") id: string, @Param("revision") revision: string) {

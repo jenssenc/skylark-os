@@ -9,6 +9,9 @@ const files = z.array(id).max(32).refine(ids => new Set(ids).size === ids.length
 const detail = { cycleId: z.string().regex(/^[0-9a-f]{64}$/u).nullable(), fileIds: files };
 const part = { ...detail, itemGroupId: id, unit: text(191), quantity: positive };
 
+// 独立领用由库存仓储生成 UUID。订单领取也写 consume/out，旧流水只有 consume:<订单号>，可缺 sourceOrderId。
+export const preventiveStockOperationId = z.string().uuid();
+
 export const preventiveMaterialEntry = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("consume"), ...part, ledgerEntryId: id }).strict(),
   z.object({ kind: z.literal("purchase"), ...part, acquisitionId: z.string().uuid(), revision: positive, lineId: z.string().uuid() }).strict(),

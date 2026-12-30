@@ -9,7 +9,7 @@ import { canArrangePreventive as canArrange, preventiveArrangementTarget } from 
 import { businessDateBinding, businessInstantValid } from "../business-date";
 import { rentalRecordRead } from "../orders/page-context";
 import { useOrderEditor } from "../orders/useOrderEditor";
-import { PreventiveObservations, PreventiveVersionFacts } from "./PreventiveFacts";
+import { PreventiveObservations, PreventiveVersionFacts, usePreventiveTime } from "./PreventiveFacts";
 import { pmActions } from "./preventive-messages";
 import type { PreventiveOperation, PreventiveResultRecord } from "./usePreventiveOperation";
 import { WORK_ORDER_TYPE_LABELS } from "./work-order-labels";
@@ -17,6 +17,7 @@ import { WORK_ORDER_TYPE_LABELS } from "./work-order-labels";
 export type DecisionFields = {
   reason: string; confirmed: boolean; additional?: string[]; assigneeId?: string; controlMode?: "none" | "ordinary" | "emergency";
   typeCode?: string; startAt?: string; plannedEndAt?: string; emergencyConfirmed?: boolean; confirmAutomaticWorkOrders?: boolean;
+  confirmCommercialDeferral?: boolean;
   results?: Array<{ decision: PreventiveResult["decision"]; occurredAt: string; description: string;
     quantity?: number; inspectionId?: string; inspectionRevision?: number; attachments?: string[] }>;
 };
@@ -48,10 +49,9 @@ export function PreventiveDecision({ identity, action, children, disabled, activ
       if (Object.hasOwn(changed, "controlMode")) {
         for (const field of ["typeCode", "startAt", "plannedEndAt", "emergencyConfirmed"] as const) form.setFieldValue(field, undefined);
       }
-      if (Object.hasOwn(changed, "additional")) form.setFieldValue("startAt", undefined);
     }}>
       {children}
-      <Form.Item name="reason" label={t("办理原因")} rules={[{ required: true, whitespace: true }]}><Input.TextArea maxLength={500} /></Form.Item>
+      <Form.Item name="reason" label={t(action === "arrange" ? "办理原因（延期时说明调整理由）" : "办理原因")} rules={[{ required: true, whitespace: true }]}><Input.TextArea maxLength={500} /></Form.Item>
       <Form.Item name="confirmed" valuePropName="checked" rules={[{ validator: async (_, value) => { if (value !== true) throw new Error(t("请确认本次办理")); } }]}>
         <Checkbox>{t("已核对养护对象、原件修订和本次办理内容")}</Checkbox>
       </Form.Item>
@@ -80,6 +80,7 @@ export function PreventivePublish({ operation, view, action, onComplete }: Decis
   if (!eligible || !version) return <Alert type="warning" title={t("当前修订不可办理，请重新读取原计划。")} />;
   const automatic = version.plan.projects.filter(project => project.automaticWorkOrder);
   const confirmAutomatic = action === "activate" && automatic.length > 0;
+  const confirmDeferral = action === "activate" && version.plan.projects.some(project => project.commercialDeferral);
   const canSchedule = () => operation.allowed("arrange") && operation.context.orders.getSession().user?.dataScope !== "own";
   const missingAccess = confirmAutomatic && !canSchedule();
   return <RecordDetailStack>
@@ -96,14 +97,19 @@ export function PreventivePublish({ operation, view, action, onComplete }: Decis
     {missingAccess && <Alert type="warning" title={t("启用自动建单须同时具备计划发布、安排和原工单处理权限及相应地点范围")} />}
     <PreventiveDecision operation={operation} onComplete={onComplete} action={action} activeRevision={active?.revision}
       identity={JSON.stringify([planId, revision, action, preview?.previewHash])} disabled={missingAccess || action === "activate" && !preview?.targetCount}
-      command={({ reason, confirmAutomaticWorkOrders }) => {
+      command={({ reason, confirmAutomaticWorkOrders, confirmCommercialDeferral }) => {
         const base = { planId, expectedRevision: revision, operationId: crypto.randomUUID(), confirmed: true as const, reason: reason.trim() };
         if (action !== "activate") return { ...base, action };
         if (!preview?.targetCount) throw new Error(t("养护条件或基线已变化，请重新试算。"));
         if (confirmAutomatic && (!canSchedule() || confirmAutomaticWorkOrders !== true))
           throw new Error(t("请按草稿明确核对本计划的自动建单项目"));
-        return { ...base, action, previewHash: preview.previewHash, ...(confirmAutomatic && { confirmAutomaticWorkOrders: true as const }) };
+        if (confirmDeferral && confirmCommercialDeferral !== true) throw new Error(t("请核对各项目的延期依据和最晚开始时间"));
+        return { ...base, action, previewHash: preview.previewHash, ...(confirmAutomatic && { confirmAutomaticWorkOrders: true as const }),
+          ...(confirmDeferral && { confirmCommercialDeferral: true as const }) };
       }}>
+      {confirmDeferral && <Form.Item name="confirmCommercialDeferral" valuePropName="checked" rules={[{
+        validator: async (_, value) => { if (value !== true) throw new Error(t("请核对各项目的延期依据和最晚开始时间")); }
+      }]}><Checkbox>{t("已核对各项目的延期依据和最晚开始时间，同意按本版办理")}</Checkbox></Form.Item>}
       {confirmAutomatic && <Form.Item name="confirmAutomaticWorkOrders" valuePropName="checked" rules={[{
         validator: async (_, value) => { if (value !== true) throw new Error(t("请按草稿明确核对本计划的自动建单项目")); }
       }]}><Checkbox>{t("我已核对适用资产，同意上述项目到期时自动创建普通工单")}</Checkbox></Form.Item>}
@@ -112,13 +118,16 @@ export function PreventivePublish({ operation, view, action, onComplete }: Decis
 }
 
 export { canArrange };
-function ArrangementFields({ choices, zone, mandatoryCycles, ordinary, emergency }: {
-  choices: Array<{ code: string; name: string; revision: number }>; zone: string; mandatoryCycles: string[]; ordinary: boolean; emergency: boolean;
+function ArrangementFields({ choices, zone, limitFor, ordinary, emergency }: {
+  choices: Array<{ code: string; name: string; revision: number }>; zone: string;
+  limitFor(ids: string[]): string | null; ordinary: boolean; emergency: boolean;
 }) {
   const { t } = useLocale(), form = Form.useFormInstance<DecisionFields>();
   const mode = Form.useWatch("controlMode", form);
   const additional = Form.useWatch("additional", form);
-  const mandatory = mandatoryCycles.some(id => !id || additional?.includes(id));
+  const limit = limitFor(additional ?? []);
+  const start = Form.useWatch("startAt", form);
+  const at = usePreventiveTime(zone);
   const dateRule = { validator: async (_: unknown, value?: string) => {
     if (!businessInstantValid(value)) throw new Error(t("请核对营业时区与安排时间"));
   } };
@@ -132,8 +141,13 @@ function ArrangementFields({ choices, zone, mandatoryCycles, ordinary, emergency
     {(mode === "ordinary" || mode === "emergency") && <>
       <Form.Item name="typeCode" label={t("管控类型与修订")} rules={[{ required: true }]}><Select options={choices.map(row => ({
         value: row.code, label: [row.name, row.code, row.revision].join(" · ") }))} /></Form.Item>
-      {mode === "ordinary" && !mandatory && <Form.Item name="startAt" label={t("开始时间（留空立即开始）") + " · " + zone}
-        rules={[dateRule]} {...businessDateBinding(zone)}><DatePicker showTime needConfirm showNow={false} format="YYYY-MM-DD HH:mm:ss" /></Form.Item>}
+      {mode === "ordinary" && <>
+        <p>{limit ? t("最晚开始时间") + " · " + at(limit) + " · " + zone : t("所选项目须立即办理，不能延期")}</p>
+        {(limit || start) && <Form.Item name="startAt" label={t("开始时间（留空立即开始）") + " · " + zone}
+          rules={[dateRule, { validator: async (_, value?: string) => {
+            if (value && (!limit || Date.parse(value) > Date.parse(limit))) throw new Error(t("请核对各项目的延期依据和最晚开始时间"));
+          } }]} {...businessDateBinding(zone)}><DatePicker showTime needConfirm showNow={false} format="YYYY-MM-DD HH:mm:ss" /></Form.Item>}
+      </>}
       <Form.Item name="plannedEndAt" label={t("预计结束时间") + " · " + zone} rules={[dateRule]} {...businessDateBinding(zone)}>
         <DatePicker showTime needConfirm showNow={false} format="YYYY-MM-DD HH:mm:ss" /></Form.Item>
       {mode === "emergency" && <Form.Item name="emergencyConfirmed" valuePropName="checked"
@@ -144,7 +158,7 @@ function ArrangementFields({ choices, zone, mandatoryCycles, ordinary, emergency
   </>;
 }
 
-export function PreventiveArrange({ operation, view, due, onComplete }: DecisionProps & { view: PreventiveView; due: PreventiveDue }) {
+export function PreventiveArrange({ operation, view, due, onComplete, startAt }: DecisionProps & { view: PreventiveView; due: PreventiveDue; startAt?: string }) {
   const { t } = useLocale();
   const { orders, catalog, work } = operation.context;
   const { latest, active, preview } = view;
@@ -169,13 +183,33 @@ export function PreventiveArrange({ operation, view, due, onComplete }: Decision
   if (!active || !preview || !canArrange(due) || !operation.allowed("arrange")) return <Alert type="warning" title={t("当前修订不可办理，请重新读取原计划。")} />;
   if (!data) return <Alert type={query.isError ? "error" : "info"} title={t(query.isError ? "养护原件读取失败" : "正在读取原件")} />;
   const { version, project, staff, policies, target } = data;
+  // 日程只能预填普通管控的将来时点。依据失效时不允许静默改成当场建单。
+  if (startAt !== undefined && (!ordinary || !policies.length || project.mandatory || target.kind !== "asset"
+    || !businessInstantValid(startAt) || Date.parse(startAt) <= Date.now() || new Date(startAt).toISOString() !== startAt))
+    return <Alert type="warning" title={t("拟定时间或管控条件已变化，请回日程重新核对")} />;
   const progress = due.lotProgress;
   const assignee = version.plan.assigneeId;
   const additional = target.kind === "lot" ? [] : preview.rows.filter(row => row.target.kind === "asset" && row.cycleId !== due.cycleId && row.target.id === due.target.id && canArrange(row)
     && row.pendingRevision === version.revision && version.plan.projects.some(item => item.id === row.projectId && item.workType === project.workType));
   const title = (row: PreventiveDue) => version.plan.projects.find(item => item.id === row.projectId)?.name ?? row.projectId;
   const blocked = !!assignee && !staff.some(row => row.id === assignee);
-  const mandatoryCycles = additional.filter(row => version.plan.projects.some(item => item.id === row.projectId && item.mandatory)).map(row => row.cycleId);
+  const limitFor = (ids: string[]) => {
+    const rows = [due, ...additional.filter(row => ids.includes(row.cycleId))];
+    if (rows.length !== ids.length + 1) return null;
+    const projects = rows.map(row => version.plan.projects.find(item => item.id === row.projectId)!);
+    // 新版不能替旧待办补签。收紧或删除的原政策也不能继续预填。
+    if (!projects.every(item => {
+      const current = active?.plan.projects.find(p => p.id === item.id);
+      return current && !current.mandatory && current.workType === item.workType
+        && current.commercialDeferral?.basis === item.commercialDeferral?.basis
+        && current.commercialDeferral?.latestStartAt === item.commercialDeferral?.latestStartAt;
+    })) return null;
+    const limit = operation.api.deferralLimit(projects);
+    return limit && Date.parse(limit) > Date.now() ? limit : null;
+  };
+  const limit = limitFor([]);
+  if (startAt && (!limit || Date.parse(startAt) > Date.parse(limit)))
+    return <Alert type="warning" title={t("拟定时间或管控条件已变化，请回日程重新核对")} />;
   return <RecordDetailStack>
     <RecordFacts items={[
       { key: "target", label: "养护对象", value: due.target.label + " · " + due.target.id, wide: true },
@@ -186,7 +220,7 @@ export function PreventiveArrange({ operation, view, due, onComplete }: Decision
     ]} />
     {blocked && <Alert type="warning" title={t("原计划负责人已不在可派范围")} />}
     <PreventiveDecision identity={due.cycleId + ":" + due.executionRevision} action="arrange" operation={operation} onComplete={onComplete} disabled={blocked}
-      initialValues={{ assigneeId: assignee ?? undefined, controlMode: "none" }} command={fields => {
+      initialValues={{ assigneeId: assignee ?? undefined, controlMode: startAt ? "ordinary" : "none", startAt }} command={fields => {
         const chosen = fields.additional ?? [];
         const selected = [due, ...additional.filter(item => chosen.includes(item.cycleId))];
         if (selected.length !== 1 + chosen.length || assignee && fields.assigneeId !== assignee
@@ -194,14 +228,15 @@ export function PreventiveArrange({ operation, view, due, onComplete }: Decision
         const cycles = selected.map(item => ({ cycleId: item.cycleId, planId: version.planId, planRevision: version.revision, expectedRevision: item.executionRevision }));
         if (target.kind === "lot") return { action: "arrange", lot: target, cycles, control: null, assigneeId: fields.assigneeId ?? null,
           operationId: crypto.randomUUID(), reason: fields.reason.trim(), confirmed: true };
-        const mandatory = selected.some(row => version.plan.projects.some(item => item.id === row.projectId && item.mandatory));
         let control: Extract<PreventiveExecution, { action: "arrange" }>["control"] = null;
         if (fields.controlMode && fields.controlMode !== "none") {
           const policy = policies.find(item => item.code === fields.typeCode);
           const urgent = fields.controlMode === "emergency";
           if (!policy || (urgent ? !emergency || !fields.emergencyConfirmed : !ordinary)) throw new Error(t("请核对管控类型、授权与确认"));
           const start = fields.startAt;
-          if (start && (urgent || mandatory || !(Date.parse(start) > Date.now()))) throw new Error(t("请核对养护开始时间"));
+          const latest = limitFor(chosen);
+          if (start && (urgent || !latest || !(Date.parse(start) > Date.now()) || Date.parse(start) > Date.parse(latest)))
+            throw new Error(t("请核对养护开始时间"));
           if (fields.plannedEndAt && !(Date.parse(fields.plannedEndAt) > (start ? Date.parse(start) : Date.now())))
             throw new Error(t("计划结束须晚于开始时间"));
           control = { typeCode: policy.code, revision: policy.revision, emergency: urgent, startAt: start ?? null, plannedEndAt: fields.plannedEndAt ?? null };
@@ -215,7 +250,8 @@ export function PreventiveArrange({ operation, view, due, onComplete }: Decision
         options={staff.map(item => ({ value: item.id, label: item.displayName + " · " + item.account }))} /></Form.Item>
       {target.kind === "lot" ? <Alert type="info" title={t(due.workStatus === "cancelled"
         ? "沿用原周期仍在隔离的余量，重排不重复扣减库存。" : "仅隔离本期到期数量。验收通过多少，解除多少养护隔离。")} /> : <>
-        <ArrangementFields choices={policies} zone={version.basis.timeZone} mandatoryCycles={project.mandatory ? [""] : mandatoryCycles} ordinary={ordinary} emergency={emergency} />
+        {project.commercialDeferral && <RecordFacts items={[{ key: "basis", label: "延期依据", value: project.commercialDeferral.basis, wide: true }]} />}
+        <ArrangementFields choices={policies} zone={version.basis.timeZone} limitFor={limitFor} ordinary={ordinary} emergency={emergency} />
         <Alert type="info" title={t("提醒、工单与阻租分别核对。预计结束时间不自动解除限制。")} />
       </>}
     </PreventiveDecision>

@@ -24,8 +24,13 @@ export const preventiveExecution = z.union([
 ]);
 export type PreventiveExecution = z.infer<typeof preventiveExecution>;
 export type PreventiveResult = z.infer<typeof result>;
+/** 原管控创建时的安排。预计结束后仍须原工单验收和单独解除。 */
+const deferral = z.object({ reason: command.shape.reason, startAt: time, plannedEndAt: time.nullable(), latestStartAt: time,
+  typeCode: id, typeRevision: revision, releaseRequiresAcceptance: z.literal(true) }).strict();
+export type PreventiveDeferral = z.infer<typeof deferral>;
 export interface PreventiveWorkView {
   lotProgress?: PreventiveLotProgress;
+  deferral?: PreventiveDeferral;
   workOrderId: string; status: string; controlId: string | null; submissionHash: string | null;
   projects: { planId: string; planRevision: number; cycleId: string; project: PreventiveProject;
     revision: number; result: PreventiveResult | null; recordedAt: string; recordedBy: string }[];
@@ -37,7 +42,7 @@ export const preventiveLotProgress = z.object({ lotId: z.string().uuid(), unit: 
 export const preventiveExecutionRecord = z.discriminatedUnion("status", [
   receipt.extend({ status: z.literal("rejected"), message: z.string().min(1) }),
   receipt.extend({ status: z.literal("committed"), workOrderId: id, controlId: id.nullable(),
-    lotProgress: preventiveLotProgress.optional(), acceptedNow: revision.min(1).optional(),
+    lotProgress: preventiveLotProgress.optional(), acceptedNow: revision.min(1).optional(), deferral: deferral.optional(),
     cycles: z.array(z.object({ cycleId: hash, revision: revision.min(1) }).strict()).min(1).max(32) })
 ]);
 export type PreventiveExecutionReceipt = { status: "unknown" } | z.infer<typeof preventiveExecutionRecord>;

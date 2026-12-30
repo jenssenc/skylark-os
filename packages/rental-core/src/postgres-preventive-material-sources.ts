@@ -7,7 +7,7 @@ import { ACQUISITION_COST_VIEW } from "./acquisition-cost-basis";
 import { requestFingerprint } from "./postgres-idempotency";
 import { preventiveLotAccess, type PreventiveActor, type PreventiveServices } from "./preventive-maintenance-access";
 import { workCycles } from "./postgres-preventive-work";
-import type { PreventiveMaterialEntry, PreventiveMaterialsView } from "./preventive-materials";
+import { preventiveStockOperationId, type PreventiveMaterialEntry, type PreventiveMaterialsView } from "./preventive-materials";
 
 type Tx = Prisma.TransactionClient;
 type Part = Extract<PreventiveMaterialEntry, { kind: "consume" | "purchase" }>;
@@ -24,7 +24,7 @@ export async function materialWork(tx: Tx, actor: PreventiveActor, services: Pre
       AND id=${workOrderId} FOR UPDATE`);
   }
   const work = await tx.rentalWorkOrder.findFirst({ where: { tenantId, workspaceId, id: workOrderId, AND: [sources.workWhere()] },
-    select: { id: true, locationId: true, assetId: true, orderId: true, dispositionId: true, itemGroupId: true, quantity: true,
+    select: { id: true, workNo: true, locationId: true, assetId: true, orderId: true, dispositionId: true, itemGroupId: true, quantity: true,
       status: true, type: true, updatedAt: true, reviewedAt: true, reviewedBy: true, attachments: true } });
   if (!work) throw unavailable();
   actor.site(work.locationId);
@@ -53,7 +53,8 @@ export async function materialCost(actor: PreventiveActor, { work, sources }: Wo
     const cost = await sources.confirmedCost(work.id);
     if (!cost) return { status: "unconfirmed" };
     const { source } = cost;
-    if (work.status !== "completed" || source.workOrderId !== work.id || source.quantity !== work.quantity || source.type !== work.type
+    if (work.status !== "completed" || source.workOrderId !== work.id || source.workNo !== work.workNo
+      || source.quantity !== work.quantity || source.type !== work.type
       || source.itemGroupId !== work.itemGroupId || source.updatedAt !== work.updatedAt.toISOString()
       || source.reviewedBy !== work.reviewedBy || source.reviewedAt !== work.reviewedAt?.toISOString())
       throw new ServiceUnavailableException("原工单与已确认成本的验收依据不一致");
@@ -71,7 +72,7 @@ export async function materialSources(tx: Tx, actor: PreventiveActor, services: 
   const ids = [...new Set(entries.flatMap(entry => entry.kind === "consume" ? [entry.ledgerEntryId] : []))];
   const ledgers = ids.length ? await tx.rentalStockLedgerEntry.findMany({ where: { tenantId, workspaceId, id: { in: ids },
     locationId: work.locationId, entryKind: "out", operationType: "consume", sourceOrderId: null, sourceInspectionId: null,
-    sourceDispositionId: null, maintenanceDelta: 0, quantityDelta: { lt: 0 },
+    sourceDispositionId: null, maintenanceDelta: 0, quantityDelta: { lt: 0 }, idempotencyKey: { not: "" },
     itemGroup: { is: { tenantId, workspaceId, inventoryMode: "CONSUMABLE" } } },
     select: { id: true, operationId: true, itemGroupId: true, itemGroup: { select: { unit: true } }, createdAt: true,
       requestFingerprint: true, quantityDelta: true, onHandBefore: true, onHandAfter: true, maintenanceQuantity: true, reservedQuantity: true }
@@ -81,10 +82,11 @@ export async function materialSources(tx: Tx, actor: PreventiveActor, services: 
   async function part(entry: Part) {
     if (entry.kind === "consume") {
       const row = stock.get(entry.ledgerEntryId);
-      if (!row || row.itemGroupId !== entry.itemGroupId || row.itemGroup.unit !== entry.unit
+      if (!row || !preventiveStockOperationId.safeParse(row.operationId).success || !/^[a-f0-9]{64}$/u.test(row.requestFingerprint)
+        || row.itemGroupId !== entry.itemGroupId || row.itemGroup.unit !== entry.unit
         || row.onHandAfter !== row.onHandBefore + row.quantityDelta || row.reservedQuantity < 0 || row.maintenanceQuantity < 0
-        || row.onHandAfter < row.reservedQuantity + row.maintenanceQuantity || !row.operationId || !row.requestFingerprint)
-        throw new ConflictException("请核对同地点原耗材出库流水、型号和计量单位");
+        || row.onHandAfter < row.reservedQuantity + row.maintenanceQuantity)
+        throw new ConflictException("请核对同地点的独立耗材领用流水、型号和计量单位，订单领取不能作为工单领用");
       return { quantity: -row.quantityDelta, hash: requestFingerprint({ ...row, createdAt: row.createdAt.toISOString() }) };
     }
     const key = entry.acquisitionId + ":" + entry.revision;

@@ -13,11 +13,14 @@ import { assetPageScopeKey } from "../asset-ledger/exit-operation";
 import { preventiveArrangementTarget } from "@rental-os/rental-core/clients/staff";
 import { decisions, dueText, mayArrange, momentText, phases, planActions, progressText, projectText, versionText } from "./presentation";
 import { decisionChoices, mayReview, readWorkBasis, reviewInput, reviewRows, type ReviewRow, type WorkBasis } from "./review";
+import { controls, initialFilter, readSchedule, type Schedule } from "./schedule";
 
 const phaseKeys = Object.keys(phases) as PreventiveDue["phase"][];
 const phaseChoices = ["全部到期状态", ...phaseKeys.map(code => phases[code])];
 const actionNames = { scan: "生成到期待办", arrange: "安排养护工单", review: "逐项验收" };
 const initial = () => ({
+  schedule: false, controls, filter: initialFilter(), filtered: false, incomplete: false, more: false, back: false,
+  items: [] as Schedule["rows"],
   phaseChoices, decisionChoices, phaseIndex: 0, page: 1, pages: 0, loaded: false, loading: false, busy: false, error: "", receipt: "",
   location: "", locationIndex: 0, places: ["请选择履约地点"], manualLocation: "", directory: false, after: "", next: "",
   pending: "", pendingLabel: "", blocked: "", plan: "", active: "", projects: [] as Array<{ id: string; text: string }>, observation: "", asset: "",
@@ -27,19 +30,21 @@ const initial = () => ({
   work: "", workId: "", canReview: false, inspectionAllowed: false, entries: [] as ReviewRow[], files: [] as string[], reason: ""
 });
 function projectList({ plan, basis }: PreventiveVersion) {
-  return plan.projects.map(project => ({ id: project.id, text: projectText(project, basis.projects.find(row => row.id === project.id)?.conditions ?? []) }));
+  return plan.projects.map(project => ({ id: project.id, text: projectText(project, basis.projects.find(row => row.id === project.id)?.conditions ?? [], basis.timeZone) }));
 }
 Page({
   behaviors: [themeBehavior], data: initial(),
   generation: 0, visible: false, scope: "", locationId: "", phaseIndex: 0, page: 1,
   query: {} as Record<string, string>, sites: [] as string[], view: undefined as PreventiveView | undefined,
   basis: undefined as WorkBasis | undefined, directory: undefined as PreventiveList | undefined,
+  schedule: undefined as Schedule | undefined, scheduleScope: "", filter: initialFilter(), cursor: null as Schedule["next"],
   offSession: undefined as (() => void) | undefined, offContext: undefined as (() => void) | undefined,
   onLoad(query: Record<string, string>) { this.query = query; },
   onShow() { this.visible = true; void this.load(); },
   onHide() { this.visible = false; this.withdraw(); },
   onUnload() { this.visible = false; this.withdraw(); },
   withdraw() {
+    this.schedule = undefined;
     this.generation++; this.scope = ""; this.locationId = ""; this.view = undefined; this.basis = undefined; this.directory = undefined; this.sites = [];
     this.offSession?.(); this.offContext?.(); this.offSession = undefined; this.offContext = undefined;
     this.setData(initial());
@@ -106,6 +111,10 @@ Page({
             progressText(view.lotProgress)] : ["单件 " + work.assetId]), "负责人 " + (work.assigneeName || work.assigneeId || "未指派"),
           ...(work.startedAt ? ["开始 " + momentText(work.startedAt, zone)] : []), ...(work.submittedAt ? ["提交 " + momentText(work.submittedAt, zone)] : []),
           ...(work.result ? ["处理结果 " + work.result] : []), ...(view.controlId ? ["原管控 " + view.controlId] : []),
+          ...(view.deferral ? ["延期原因 " + view.deferral.reason, "管控开始 " + momentText(view.deferral.startAt, zone),
+            "最晚开始 " + momentText(view.deferral.latestStartAt, zone),
+            "原预计结束 " + (view.deferral.plannedEndAt ? momentText(view.deferral.plannedEndAt, zone) : "未设置"),
+            "管控 " + view.deferral.typeCode + " · 修订 " + view.deferral.typeRevision + " · 验收后另行解除"] : []),
           ...(work.status === "pending_review" && !review ? ["当前仅可核对原件。须由非处理人持本次提交依据及验收权限办理。"] : [])].join("\n"),
           canReview: review, inspectionAllowed: can("rental-os:order:view"), entries: reviewRows(basis), files: ["请选择原工单附件", ...work.attachments] });
       } else if (planId !== undefined) {
@@ -127,6 +136,16 @@ Page({
           observation: preview ? ["核对时点 " + momentText(preview.observedAt, preview.basis.timeZone) + " · " + preview.basis.timeZone,
             "适用对象 " + preview.targetCount + " · 缺基线 " + preview.missingBaselineCount, "到期提醒、工单进度和实际阻租分别核对。"].join("\n") : "" });
         this.showRows();
+      } else if (this.query.schedule === "1") {
+        const scheduleScope = JSON.stringify([scope, site, assetId]);
+        if (this.scheduleScope !== scheduleScope) {
+          this.cursor = null; this.page = 1; this.filter = initialFilter(); this.scheduleScope = scheduleScope;
+        }
+        this.setData({ schedule: true, filter: this.filter, back: !!this.cursor });
+        const schedule = await readSchedule(site, assetId, this.filter, this.cursor);
+        if (!this.current(generation)) return;
+        this.schedule = schedule;
+        this.showSchedule();
       } else {
         this.setData({ directory: true });
         if (site) {
@@ -162,6 +181,47 @@ Page({
     })) });
   },
   onReload() { if (!this.data.busy) void this.load(); },
+  onSchedule() {
+    if (!this.current() || !this.locationId || this.data.busy || this.data.loading) return;
+    navigate(buildUrl(ROUTES.preventive, { locationId: this.locationId, assetId: this.query.assetId, schedule: "1" }));
+  },
+  showSchedule() {
+    if (!this.current() || !this.schedule) return;
+    const { rows, incomplete, next } = this.schedule;
+    const pages = Math.ceil(rows.length / 10);
+    this.page = Math.max(1, Math.min(this.page, pages));
+    this.setData({ items: rows.slice((this.page - 1) * 10, this.page * 10), incomplete, more: !!next, pages, page: this.page });
+  },
+  onFilter(event: WechatMiniprogram.PickerChange | WechatMiniprogram.Input) {
+    if (!this.current() || this.data.loading || !this.data.schedule || this.data.busy) return;
+    const key = String(event.currentTarget.dataset.field);
+    const value = String(event.detail.value).trim();
+    const spec = controls.find(item => item.field === key);
+    if (spec && spec.choices[Number(value)]) this.filter[spec.field] = Number(value);
+    else if (key === "from" || key === "to" || key === "categoryCode") this.filter[key] = value;
+    else return;
+    this.schedule = undefined; this.cursor = null; this.page = 1;
+    this.setData({ filter: this.filter, items: [], filtered: true, incomplete: false, error: "", pages: 0, more: false, back: false });
+  },
+  onReadSchedule(event: WechatMiniprogram.TouchEvent) {
+    if (!this.current() || this.data.busy || this.data.loading || !this.data.schedule) return;
+    const action = event.currentTarget.dataset.action;
+    if (action === "next" && !this.schedule?.next) return;
+    if (action === "reset") this.filter = initialFilter();
+    this.cursor = action === "next" ? this.schedule!.next : null;
+    this.page = 1; void this.load();
+  },
+  onScheduleLink(event: WechatMiniprogram.TouchEvent) {
+    if (!this.current() || !this.schedule || this.data.loading || this.data.busy) return;
+    const { cycle, work, action } = event.currentTarget.dataset;
+    const row = this.data.items.find(item => item.id === cycle);
+    if (!row) return;
+    const scope = { locationId: this.locationId, assetId: row.assetId || undefined };
+    if (work && (row.workId === work || row.origins.includes(work))) navigate(buildUrl(ROUTES.preventive, { ...scope, workId: work }));
+    else if (action === "asset" && row.assetId) navigate(buildUrl(ROUTES.asset, { id: row.assetId }));
+    else if (action === "plan" || action === "origin") navigate(buildUrl(ROUTES.preventive, { ...scope, planId: row.planId,
+      revision: action === "origin" ? row.revision : undefined }));
+  },
   async onAutomatic(event: WechatMiniprogram.TouchEvent) {
     const generation = this.generation;
     if (!this.current() || this.data.busy || this.data.loading) return;
@@ -207,7 +267,10 @@ Page({
   onPhase(event: WechatMiniprogram.PickerChange) {
     this.phaseIndex = Number(event.detail.value); this.page = 1; this.showRows();
   },
-  onPage(event: WechatMiniprogram.TouchEvent) { this.page += Number(event.currentTarget.dataset.delta); this.showRows(); },
+  onPage(event: WechatMiniprogram.TouchEvent) {
+    this.page += Number(event.currentTarget.dataset.delta);
+    if (this.schedule) this.showSchedule(); else this.showRows();
+  },
   onWork(event: WechatMiniprogram.TouchEvent) {
     if (!this.current() || this.data.busy) return;
     const id = event.currentTarget.dataset.id;

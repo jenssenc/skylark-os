@@ -265,7 +265,7 @@ async function lotCompletions(tx: Tx, access: UtilizationSourceScope, sources: S
 }
 
 export async function preventiveHistory(tx: Tx, scope: Scope, sources: Sources, plan: PreventivePlan,
-  basis: PreventiveBasis, asOf: string, canReadOrders: boolean, hasPriorInspection = false) {
+  basis: PreventiveBasis, asOf: string, canReadOrders: boolean, hasPriorInspection = false, assetIds?: string[]) {
   const { tenantId, workspaceId } = scope, { locationId, target } = plan;
   const access = possessionScope(scope, sources);
   if (target.kind === "lot") {
@@ -293,6 +293,7 @@ export async function preventiveHistory(tx: Tx, scope: Scope, sources: Sources, 
     throw new BadRequestException("养护品类与当前空间不一致");
   const where = await sources.assetWhere(target.kind === "asset" ? target.assetId : undefined);
   const assets = await tx.rentalAsset.findMany({ where: { tenantId, workspaceId, locationId, AND: [where],
+    ...(assetIds && { id: { in: assetIds } }),
     ...(target.kind === "asset" && { id: target.assetId }), ...(target.kind === "model" && { itemGroupId: target.itemGroupId }) },
     select: { id: true, assetNo: true, itemGroupId: true, createdAt: true, itemGroup: {
       select: { tenantId: true, workspaceId: true, inventoryMode: true, categoryCode: true, unit: true } } },

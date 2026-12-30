@@ -1,7 +1,8 @@
 /** 养护计划仅冻结周期、原项目和基线依据。到期观察独立于工单进度、管控及实际库存。 */
 import { z } from "zod";
 import { assetProfileId as id, ASSET_PROFILE_OPERATION_PATTERN } from "./asset-operating-profile";
-import { RENTAL_WORK_ORDER_TYPES } from "./contracts";
+import { RENTAL_WORK_ORDER_STATUSES, RENTAL_WORK_ORDER_TYPES, type RentalWorkOrder } from "./contracts";
+import { isCalendarDateKey } from "./business-day";
 
 export const PREVENTIVE_VIEW = "rental-core:preventive:view";
 export const PREVENTIVE_EDIT = "rental-core:preventive:edit";
@@ -47,6 +48,9 @@ export const preventiveSchedule = z.discriminatedUnion("source", [
 export const preventiveProject = z.object({ id, name: text(120), workType: z.enum(RENTAL_WORK_ORDER_TYPES),
   templateId: id, templateVersion: text(191), fieldCodes: z.array(id).min(1).max(100),
   schedule: preventiveSchedule, mandatory: z.boolean(), automaticWorkOrder: z.boolean().optional(),
+  // 租户随项目版本显式核定最晚起点。重扫、取消重排均不能重新起算宽限期。
+  commercialDeferral: z.object({ basis: text(500), latestStartAt: z.string().datetime({ offset: true })
+    .refine(value => Number.isFinite(Date.parse(value))) }).strict().optional(),
   treatment: text(1000), acceptance: text(1000),
   qualifications: z.array(text(120)).max(32), estimatedMinutes: positive,
   supplies: z.array(z.object({ itemGroupId: id, unit: text(191), quantity: positive }).strict()).max(100),
@@ -58,6 +62,8 @@ export const preventivePlan = z.object({ name: text(120), locationId: id, target
     const projects = new Set(plan.projects.map(project => project.id));
     if (plan.target.kind === "lot" && plan.projects.some(project => project.automaticWorkOrder))
       ctx.addIssue({ code: "custom", message: "批次养护须先核定本次办理的原份额" });
+    if (plan.projects.some(project => project.commercialDeferral && (project.mandatory || plan.target.kind === "lot")))
+      ctx.addIssue({ code: "custom", message: "商业延期只适用于非强制的单件养护管控" });
     if (projects.size !== plan.projects.length || plan.projects.some(project =>
       new Set(project.fieldCodes).size !== project.fieldCodes.length || new Set(project.supplies.map(row => row.itemGroupId)).size !== project.supplies.length
       || new Set(project.evidence).size !== project.evidence.length || new Set(project.qualifications).size !== project.qualifications.length))
@@ -74,7 +80,7 @@ const command = z.object({ planId: z.string().uuid(), operationId: preventiveOpe
 export const preventiveCommand = z.discriminatedUnion("action", [
   command.extend({ action: z.literal("draft"), plan: preventivePlan }),
   command.extend({ action: z.literal("activate"), expectedRevision: positive, previewHash: token,
-    confirmAutomaticWorkOrders: z.literal(true).optional() }),
+    confirmAutomaticWorkOrders: z.literal(true).optional(), confirmCommercialDeferral: z.literal(true).optional() }),
   command.extend({ action: z.literal("disable"), expectedRevision: positive }),
   command.extend({ action: z.literal("scan"), expectedRevision: positive })
 ]);
@@ -97,6 +103,8 @@ export interface PreventiveSubject {
 }
 export interface PreventivePortion {
   quantity: number; baseline: PreventiveBaseline; phase: PreventivePhase; gaps: PreventiveGap[]; triggers: PreventiveTrigger[];
+  /** 日程回读按这份数量的原验收链接，登记基线为 null。 */
+  baselineWorkOrderId?: string | null;
 }
 export interface PreventiveLotProgress {
   lotId: string; unit: string; quantity: number; acceptedQuantity: number; remainingQuantity: number;
@@ -135,6 +143,26 @@ export interface PreventiveAssetSchedule {
   assetId: string; locationId: string; observedAt: string; nextAfter: string | null;
   rows: { planId: string; revision: number; planName: string; projectName: string; mandatory: boolean;
     timeZone: string; baselineWorkOrderId: string | null; due: PreventiveDue }[];
+}
+const day = z.string().refine(isCalendarDateKey);
+const scheduleCursor = z.object({ planOffset: revision, assetId: id.nullable(), anchor: token }).strict();
+/** 日期按每个项目原营业时区，含首尾。负责人省略时查全部，显式 null 只查已核实未指派的项目。 */
+export const preventiveScheduleQuery = z.object({ locationId: id, categoryCode: id.optional(),
+  workType: z.enum(RENTAL_WORK_ORDER_TYPES).optional(), assigneeId: id.nullable().optional(),
+  phase: z.enum(PREVENTIVE_PHASES).optional(), workStatus: z.enum(RENTAL_WORK_ORDER_STATUSES).optional(),
+  from: day.optional(), to: day.optional(), after: scheduleCursor.optional()
+}).strict().refine(row => !row.from || !row.to || row.from <= row.to, "到期营业日范围无效");
+export type PreventiveScheduleQuery = z.infer<typeof preventiveScheduleQuery>;
+export type PreventiveScheduleRow = PreventiveAssetSchedule["rows"][number] & {
+  categoryCode: string; workType: PreventiveProject["workType"]; assigneeId: string | null;
+  /** 本期原项目与生效版均认可的最晚起点。尚须原安排动作核实物、预约与权限。 */
+  latestStartAt: string | null;
+  assigneeSource: "work" | "plan" | "restricted"; control: NonNullable<RentalWorkOrder["assetControl"]> | null;
+};
+export interface PreventiveSchedulePage {
+  locationId: string; observedAt: string; rows: PreventiveScheduleRow[];
+  /** 本页有原件待核时单列。筛选后空页仍须依 nextAfter 判断是否还有下一批。 */
+  incomplete: boolean; nextAfter: z.infer<typeof scheduleCursor> | null;
 }
 export interface PreventiveList {
   rows: { planId: string; revision: number; action: PreventiveVersion["action"]; name: string;

@@ -30,12 +30,13 @@ function ruleText(condition: PreventiveCondition) {
     + "，提前 " + condition.advance + " " + (condition.kind === "months" ? "天" : unit)
     + (condition.kind === "meter" ? " · 精度 " + condition.precision + " · 最长有效 " + condition.maxAgeDays + " 天" : "");
 }
-export function projectText(item: PreventiveProject, conditions: PreventiveCondition[]) {
+export function projectText(item: PreventiveProject, conditions: PreventiveCondition[], zone: string) {
   return [item.name + " · " + workOrderTypeLabel(item.workType) + (item.mandatory ? " · 强制" : ""), "项目编号 " + item.id,
     "模板 " + item.templateId + " · " + item.templateVersion, "检查项 " + item.fieldCodes.join("、"),
     item.automaticWorkOrder ? "到期安排 · 自动创建普通工单" : "到期安排 · 人工安排",
     "触发条件（任一满足） " + conditions.map(ruleText).join(" / "), "预计工时 " + item.estimatedMinutes + " 分钟",
     "处理标准 " + item.treatment, "验收标准 " + item.acceptance,
+    ...(item.commercialDeferral ? ["延期依据 " + item.commercialDeferral.basis, "最晚开始 " + momentText(item.commercialDeferral.latestStartAt, zone) + " · " + zone] : []),
     ...(item.qualifications.length ? ["必要资质 " + item.qualifications.join("、")] : []),
     ...(item.evidence.length ? ["必需凭证 " + item.evidence.join("、")] : []),
     ...item.supplies.map(row => "计划耗材 " + row.itemGroupId + " × " + row.quantity + " " + row.unit)].join("\n");

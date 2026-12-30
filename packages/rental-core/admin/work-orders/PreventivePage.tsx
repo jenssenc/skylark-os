@@ -17,23 +17,27 @@ import { PreventiveObservations, PreventiveVersionFacts } from "./PreventiveFact
 import { canArrange, PreventiveArrange, PreventivePublish } from "./PreventiveDecision";
 import { PreventiveReview } from "./PreventiveReview";
 import { PreventiveMaterials } from "./PreventiveMaterials";
+import { PreventiveSchedule } from "./PreventiveSchedule";
 import { planIdValid, usePreventiveOperation, type PreventiveContext, type PreventiveOperation, type PreventiveResultRecord } from "./usePreventiveOperation";
 
-type Destination = { planId?: string; workId?: string; assetId?: string; revision?: number; action?: string; cycle?: string };
+export type Destination = { planId?: string; workId?: string; assetId?: string; controlId?: string; revision?: number; action?: string;
+  cycle?: string; startAt?: string; planRevision?: number; execution?: number };
 const queryDefaults = { ...rentalRecordRead, meta: { liveRefresh: false }, refetchOnWindowFocus: false, refetchOnReconnect: false };
 
-function Directory({ operation, locationId, after, change, open }: {
+function Directory({ operation, locationId, after, change, open, schedule }: {
+  schedule: boolean;
   operation: PreventiveOperation; locationId: string; after?: string; change(location: string, after?: string): void; open(to: Destination): void;
 }) {
   const { t } = useLocale(), { compact, toggle } = useCompactList();
   const { catalog, orders } = operation.context;
+  const host = useCorePageHost();
   const [input, setInput] = useState(locationId), [keyword, setKeyword] = useState("");
   const canListLocations = orders.session.hasPermission("rental-os:station:view");
   const sites = useQuery({ ...queryDefaults, queryKey: ["rental-core", "preventive-sites", catalog.scopeKey],
     queryFn: () => operation.protect(() => catalog.api.locations()), enabled: canListLocations });
   const locations = sites.isSuccess && sites.fetchStatus === "idle" && !sites.isPlaceholderData ? sites.data : undefined;
-  const valid = assetProfileId.safeParse(locationId).success && (!after || planIdValid(after));
-  const list = useQuery({ ...queryDefaults, queryKey: ["rental-core", "preventive-list", catalog.scopeKey, locationId, after], enabled: valid,
+  const valid = assetProfileId.safeParse(locationId).success && (schedule || !after || planIdValid(after));
+  const list = useQuery({ ...queryDefaults, queryKey: ["rental-core", "preventive-list", catalog.scopeKey, locationId, after], enabled: valid && !schedule,
     queryFn: () => operation.protect(async () => {
       const result = await operation.api.list({ locationId, ...(after && { after }) });
       if (result.rows.some(row => row.locationId !== locationId || !planIdValid(row.planId))
@@ -51,12 +55,16 @@ function Directory({ operation, locationId, after, change, open }: {
         options={locations.map(item => ({ value: item.id, label: item.name + " · " + item.code }))} onChange={value => change(value ?? "")} /></ListFilterItem>
         : <><ListFilterItem label={t("地点编号")}><Input allowClear maxLength={191} value={input} onChange={e => setInput(e.target.value)} /></ListFilterItem>
           <Button disabled={!assetProfileId.safeParse(input.trim()).success} onClick={() => change(input.trim())}>{t("查询")}</Button></>}
-      <ListFilterItem width="search"><Input allowClear value={keyword} aria-label={t("在本页查找养护计划")} placeholder={t("在本页查找养护计划")} onChange={e => setKeyword(e.target.value)} /></ListFilterItem>
-      {valid && <ActionButton label={t("刷新")} variant="secondary" pending={list.isFetching} onAction={() => list.refetch({ throwOnError: true })} />}
-      {valid && operation.allowed("draft") && <Button type="primary" disabled={operation.disabled || !data || !locations && input.trim() !== locationId} onClick={() => open({ action: "new" })}>{t("新建养护计划")}</Button>}
+      {!schedule && <ListFilterItem width="search"><Input allowClear value={keyword} aria-label={t("在本页查找养护计划")} placeholder={t("在本页查找养护计划")} onChange={e => setKeyword(e.target.value)} /></ListFilterItem>}
+      {!schedule && valid && <ActionButton label={t("刷新")} variant="secondary" pending={list.isFetching} onAction={() => list.refetch({ throwOnError: true })} />}
+      {!schedule && valid && operation.allowed("draft") && <Button type="primary" disabled={operation.disabled || !data || !locations && input.trim() !== locationId} onClick={() => open({ action: "new" })}>{t("新建养护计划")}</Button>}
     </ListFilterBar>
     {!locationId ? <p>{t("请选择履约地点查看养护计划。")}</p> : !valid ? <Alert type="warning" title={t("请核对养护地点和目录页码")}
-      action={<Button onClick={() => change("")}>{t("重置")}</Button>} /> : <ListSection title={t("计划目录")} extra={toggle}>
+      action={<Button onClick={() => change("")}>{t("重置")}</Button>} /> : schedule ? !locations && input.trim() !== locationId
+        ? <p role="status">{t("筛选已变化，请重新查询")}</p>
+        : <PreventiveSchedule key={JSON.stringify([catalog.scopeKey, locationId])} operation={operation} locationId={locationId} open={open}
+          controls={host.canAccess("rental", RENTAL_CATALOG_PAGES.controls.permissions)} assets={host.canAccess("rental", RENTAL_CATALOG_PAGES.assetDetail.permissions)} />
+        : <ListSection title={t("计划目录")} extra={toggle}>
       {list.isError && <Alert type="error" title={t("养护原件读取失败")} />}
       <Table rowKey="planId" dataSource={rows} loading={list.isFetching} pagination={false} scroll={{ x: "max-content" }}
         compactRow={compact ? row => <RecordFacts items={[
@@ -143,6 +151,7 @@ function Workspace({ context, planId, workId }: { context: PreventiveContext; pl
   const [completed, setCompleted] = useState<{ target: Destination; recovery: boolean }>();
   const locationId = params.get("locationId") ?? "", after = params.get("after") ?? undefined;
   const action = params.get("action"), revision = params.has("revision") ? Number(params.get("revision")) : undefined;
+  const schedule = action === "schedule" && !planId && !workId;
   const validId = !!planId && planIdValid(planId) && (revision === undefined || Number.isSafeInteger(revision) && revision > 0 && revision <= 2147483647);
   const canRead = operation.allowed() && host.canAccess("rental", PREVENTIVE_PAGES.plans.permissions);
   const detail = useQuery({ ...queryDefaults, enabled: canRead && validId,
@@ -160,10 +169,16 @@ function Workspace({ context, planId, workId }: { context: PreventiveContext; pl
   const view = canRead && validId && detail.isSuccess && detail.fetchStatus === "idle" && !detail.isPlaceholderData ? detail.data : undefined;
   const change = (location: string, cursor?: string) => {
     operation.check();
-    setParams({ ...(location && { locationId: location }), ...(cursor && { after: cursor }) }, { replace: true });
+    setParams({ ...(location && { locationId: location }), ...(cursor && { after: cursor }), ...(schedule && { action: "schedule" }) }, { replace: true });
   };
-  const open = ({ planId: plan, workId: order, assetId, revision, action, cycle }: Destination, recovery = false) => {
+  const open = ({ planId: plan, workId: order, assetId, controlId, revision, action, cycle, startAt, planRevision, execution }: Destination, recovery = false) => {
     operation.check();
+    if (controlId && assetId) {
+      const page = RENTAL_CATALOG_PAGES.controls;
+      if (host.canAccess("rental", page.permissions)) host.navigate(resolveCorePageLocation(host.pages, { coreId: "rental", pageId: page.id })
+        + "?" + new URLSearchParams({ assetId, controlId }));
+      return;
+    }
     if (assetId) {
       const target = rentalAssetLocation(assetId);
       const assetPage = host.pages.get(corePageKey(target.coreId, target.pageId));
@@ -176,7 +191,10 @@ function Workspace({ context, planId, workId }: { context: PreventiveContext; pl
     const location = locationId || view?.latest.plan.locationId;
     const next = new URLSearchParams();
     if (location && !recovery) next.set("locationId", location);
-    if (after && !recovery) next.set("after", after);
+    if (after && !recovery && action !== "schedule") next.set("after", after);
+    if (planRevision !== undefined) next.set("planRevision", String(planRevision));
+    if (execution !== undefined) next.set("execution", String(execution));
+    if (startAt) next.set("startAt", startAt);
     if (revision) next.set("revision", String(revision));
     if (action) next.set("action", action);
     if (cycle) next.set("cycle", cycle);
@@ -216,18 +234,21 @@ function Workspace({ context, planId, workId }: { context: PreventiveContext; pl
   if (!canRead) return <CorePage title={t("预防性养护")}><Alert type="warning" title={t("养护计划或原工单读取受限")} /></CorePage>;
   if (completed) return <CorePage title={t("预防性养护")}><Button onClick={() => open(completed.target, completed.recovery)}>{t("查看详情")}</Button></CorePage>;
   const materials = workId && action === "materials";
-  const title = materials ? "用料与外协" : workId ? "养护项目与验收" : planId ? "养护计划详情" : action === "new" ? "新建养护计划" : "预防性养护";
+  const title = schedule ? "养护日程" : materials ? "用料与外协" : workId ? "养护项目与验收" : planId ? "养护计划详情" : action === "new" ? "新建养护计划" : "预防性养护";
   const due = view?.preview?.rows.find(item => item.cycleId === params.get("cycle"));
   const unavailable = <Alert type="warning" title={t("当前修订不可办理，请重新读取原计划。")} />;
   const planPanel = (data: PreventiveView) => {
     if (action && revision) return unavailable;
     if (!action) return <Plan view={data} open={open} operation={operation} historical={revision !== undefined} reload={() => detail.refetch({ throwOnError: true })} />;
     if (action === "edit" && operation.allowed("draft")) return <PreventiveDraft operation={operation} locationId={data.latest.plan.locationId} version={data.latest} onComplete={complete} />;
+    if (params.has("planRevision") && params.get("planRevision") !== String(action === "arrange" ? due?.pendingRevision : data.active?.revision)) return unavailable;
     if (action === "activate" || action === "scan" || action === "disable") return <PreventivePublish operation={operation} view={data} action={action} onComplete={complete} />;
-    if (action === "arrange" && due) return <PreventiveArrange operation={operation} view={data} due={due} onComplete={complete} />;
+    if (action === "arrange" && due && (!params.has("execution") || params.get("execution") === String(due.executionRevision)))
+      return <PreventiveArrange operation={operation} view={data} due={due} startAt={params.get("startAt") ?? undefined} onComplete={complete} />;
     return unavailable;
   };
   return <CorePage title={t(title)} actions={[
+    ...(!schedule ? [{ id: "schedule", kind: "open" as const, slot: "navigation" as const, label: t("养护日程"), open: () => open({ action: "schedule" }) }] : []),
     ...(workId && !materials && assetProfileId.safeParse(workId).success ? [{ id: "materials", kind: "open" as const, slot: "tools" as const,
       label: t("用料与外协"), open: () => open({ workId, action: "materials" }) }] : []),
     ...(planId && (action || revision) ? [{ id: "latest", kind: "open" as const, slot: "navigation" as const, label: t("返回最新修订"), open: () => open({ planId }) }] : []),
@@ -241,13 +262,14 @@ function Workspace({ context, planId, workId }: { context: PreventiveContext; pl
         openProjects={() => open({ workId })} openOriginal={id => open({ workId: id, action: "materials" }, true)} />
         : <PreventiveReview operation={operation} workOrderId={workId} onComplete={complete} openWork={openWork}
         openAsset={host.canAccess("rental", RENTAL_CATALOG_PAGES.assetDetail.permissions) ? assetId => open({ assetId }) : undefined}
+        openControl={host.canAccess("rental", RENTAL_CATALOG_PAGES.controls.permissions) ? (assetId, controlId) => open({ assetId, controlId }) : undefined}
         openPlan={(planId, revision) => open({ planId, revision })} /> : unavailable
         : planId ? !validId ? unavailable : view ? planPanel(view) : <Alert type={detail.isError ? "error" : "info"}
           title={t(detail.isError ? "养护原件读取失败" : "正在读取原件")} action={detail.isError ? <ActionButton variant="secondary" label={t("重新读取")}
             onAction={() => detail.refetch({ throwOnError: true })} /> : undefined} />
-          : action ? action === "new" && operation.allowed("draft") && assetProfileId.safeParse(locationId).success
+          : action && !schedule ? action === "new" && operation.allowed("draft") && assetProfileId.safeParse(locationId).success
             ? <PreventiveDraft operation={operation} locationId={locationId} onComplete={complete} /> : unavailable
-            : <Directory operation={operation} locationId={locationId} after={after} change={change} open={open} />}
+            : <Directory operation={operation} locationId={locationId} after={after} change={change} open={open} schedule={schedule} />}
     </RecordDetailStack>
   </CorePage>;
 }

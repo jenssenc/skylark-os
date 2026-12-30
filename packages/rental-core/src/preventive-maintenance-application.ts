@@ -10,14 +10,16 @@ import { lockActiveCategoryBinding } from "./postgres-category-write";
 import { requestFingerprint } from "./postgres-idempotency";
 import { PREVENTIVE_ARRANGE, PREVENTIVE_EDIT, PREVENTIVE_PUBLISH, PREVENTIVE_VIEW, preventiveCommand, preventiveList,
   preventiveOperation, preventivePreviewInput, preventiveTarget, preventiveAssetQuery, type PreventiveAssetQuery,
-  type PreventiveAssetSchedule, type PreventiveBasis, type PreventiveCommand,
+  preventiveScheduleQuery, type PreventiveScheduleQuery, type PreventiveAssetSchedule, type PreventiveBasis, type PreventiveCommand,
   type PreventiveDue, type PreventiveListInput, type PreventivePlan, type PreventivePreview, type PreventivePreviewInput,
   type PreventiveReceipt, type PreventiveVersion, type PreventiveView } from "./preventive-maintenance";
-import { assertPreventiveInspectionAccess, canPublishAutomatic, enterPreventive, preventiveAccess, preventiveActor,
+import { assertPreventiveInspectionAccess, canPublishAutomatic, enterPreventive, preventiveAccess, preventiveActor, restrictedScheduleTargets,
   type PreventiveActor, type PreventiveServices } from "./preventive-maintenance-access";
 import { preventiveDue } from "./preventive-maintenance-due";
+import { commercialDeferralLimit } from "./preventive-deferral";
 import { preventiveBasis, preventiveOptions } from "./postgres-preventive-basis";
 import { preventiveHistory } from "./postgres-preventive-history";
+import { readPreventiveSchedule } from "./postgres-preventive-schedule";
 import { lotProgress, type LotBaseline } from "./postgres-preventive-lot";
 import { preventiveExecution, type PreventiveExecution } from "./preventive-execution";
 import { executePreventive, originalExecution } from "./preventive-execution-application";
@@ -78,17 +80,37 @@ export async function observePreventive(tx: Tx, services: PreventiveServices, ac
   return (await observeCycles(tx, services, actor, planId, revision, plan, basis, observedAt, mode)).preview;
 }
 
-// 资产页按本件投影基线和原工单。查旧周期时仍用完整计划的适用对象核对原修订。
+// 单件档案和地点日程只读本页实物。查旧周期时仍用完整计划的适用对象核对原修订。
 async function observeCycles(tx: Tx, services: PreventiveServices, actor: PreventiveActor,
   planId: string, revision: number, plan: PreventivePlan, basis: PreventiveBasis, observedAt: string,
-  mode: "preview" | "confirm" | "current", single?: { active: PreventiveVersion; assetId: string }) {
-  const sources = await authorizedPlan(tx, services, actor, plan);
+  mode: "preview" | "confirm" | "current", page?: { active: PreventiveVersion; assetIds: string[] }) {
+  const sources = await preventiveAccess(services, tx, actor, plan);
   // 编辑时试算拟议条件；生效版仍按每件未结周期的原修订判断。多版共用本次获权的原履约读取。
-  const prior = mode === "current" ? await priorPending(tx, actor, single?.active ?? { planId, revision, plan }, single?.assetId) : undefined;
-  if (prior?.inspections.size) await assertPreventiveInspectionAccess(tx, actor, [...prior.inspections], sources);
-  const projects = prior?.projects.size ? [...basis.projects, ...prior.projects] : basis.projects;
-  const targets = await preventiveHistory(tx, actor, sources, plan, { ...basis, projects }, observedAt,
-    actor.allowed("rental-os:order:view"), !!prior?.inspections.size);
+  const prior = mode === "current" ? await priorPending(tx, actor, page?.active ?? { planId, revision, plan }, page?.assetIds) : undefined;
+  const references = plan.baselines.flatMap(({ targetId, source }) => source.type === "inspection" ? [{ targetId, inspectionId: source.id }] : []);
+  for (const [targetId, cycles] of prior ?? []) {
+    for (const { source } of cycles.values()) if (source?.type === "inspection") references.push({ targetId, inspectionId: source.id });
+  }
+  let assetIds = page?.assetIds;
+  if (assetIds && assetIds.length > 1 && references.length) {
+    const restricted = await restrictedScheduleTargets(tx, actor, sources, references);
+    if (restricted.size) {
+      assetIds = assetIds.filter(id => !restricted.has(id));
+      plan = { ...plan, baselines: plan.baselines.filter(item => !restricted.has(item.targetId)) };
+      for (const id of restricted) prior?.delete(id);
+    }
+  } else await assertPreventiveInspectionAccess(tx, actor, references.map(item => item.inspectionId), sources);
+  const rules = new Set(basis.projects);
+  let priorInspection = false;
+  for (const cycles of prior?.values() ?? []) {
+    for (const { project, source } of cycles.values()) {
+      rules.add(project);
+      if (source?.type === "inspection") priorInspection = true;
+    }
+  }
+  const projects = [...rules];
+  const targets = assetIds?.length === 0 ? [] : await preventiveHistory(tx, actor, sources, plan, { ...basis, projects }, observedAt,
+    actor.allowed("rental-os:order:view"), priorInspection, assetIds);
   const selected = new Map(plan.baselines.map(row => [JSON.stringify([row.targetId, row.projectId]), row.source]));
   const accepted = await acceptedBaselines(tx, actor, planId, targets.map(item => item.target.id),
     [...new Set(projects.map(project => project.id))], sources.workWhere());
@@ -101,7 +123,7 @@ async function observeCycles(tx: Tx, services: PreventiveServices, actor: Preven
     const targetId = item.target.id;
     refs.push({ targetId, registration: item.registration ?? null, latestInspection: [...item.inspections.values()].at(-1) ?? null });
     let missing = false;
-    const continued = prior?.targets.get(targetId);
+    const continued = prior?.get(targetId);
     const rules = continued ? new Map(currentProjects) : currentProjects;
     if (continued) for (const [id, cycle] of continued) rules.set(id, cycle.project);
     for (const project of rules.values()) {
@@ -154,12 +176,54 @@ async function observeCycles(tx: Tx, services: PreventiveServices, actor: Preven
     if (missing) missingBaselineCount++;
   }
   if (mode === "confirm" && selected.size) throw new ConflictException("计划基线涉及当前范围以外或已退出的对象");
-  const partials = await markPending(tx, actor, planId, rows, sources.workWhere());
+  const { partials, assignees } = await markPending(tx, actor, planId, rows, sources.workWhere());
   for (const [cycleId, portions] of partials) projectPortions.get(cycleId)?.(portions);
   // 只略过随时钟自然移动的观察时刻。跨营业日发生阶段变化时仍须重新确认。
   const previewHash = requestFingerprint([actor.tenantId, actor.workspaceId, planId, revision, plan, basis, rows, refs]);
   const preview = { planId, revision, observedAt, previewHash, basis, targetCount: targets.length, missingBaselineCount, rows, sources: refs };
-  return { preview, accepted, prior };
+  return { preview, accepted, prior, assignees, partials, incomplete: assetIds?.length !== page?.assetIds.length };
+}
+
+async function scheduleProjects(tx: Tx, services: PreventiveServices, actor: PreventiveActor, active: PreventiveVersion,
+  observedAt: string, assetIds?: string[]) {
+  const { planId, revision, basis } = active;
+  const selected = assetIds && new Set(assetIds);
+  const plan = selected ? { ...active.plan, baselines: active.plan.baselines.filter(item => selected.has(item.targetId)) } : active.plan;
+  const { preview, accepted, prior, assignees, partials, incomplete } = await observeCycles(tx, services, actor, planId, revision, plan, basis,
+    observedAt, "current", assetIds ? { active, assetIds } : undefined);
+  const projects = preview.rows.map(due => {
+    const { id, locationId } = due.target;
+    const original = prior?.get(id)?.get(due.projectId)?.version ?? active;
+    const project = original.plan.projects.find(row => row.id === due.projectId);
+    if (!project || selected && !selected.has(id) || locationId !== plan.locationId
+      || due.pendingRevision !== null && due.pendingRevision !== original.revision) throw lostPlan();
+    const previous = accepted.get(JSON.stringify([id, due.projectId]));
+    const baselineWorkOrderId = previous?.workOrderId ?? null;
+    if (due.portions) {
+      // 仅给日程投影加导航，原到期观察、已存摘要和正式重核继续使用原周期及验收修订。
+      const origins = new Map<string, string>();
+      for (const part of [...previous?.portions ?? [], ...partials.get(due.cycleId) ?? []]) {
+        const { source } = part.baseline;
+        if (part.workOrderId) origins.set(source.id + ":" + source.revision, part.workOrderId);
+      }
+      const portions = due.portions.map(part => {
+        const { source } = part.baseline;
+        const work = source.type === "acceptance" ? origins.get(source.id + ":" + source.revision) : null;
+        if (work === undefined) throw lostPlan();
+        return { ...part, baselineWorkOrderId: work };
+      });
+      due = { ...due, portions };
+    }
+    const row = { planId, revision: original.revision, planName: original.plan.name, projectName: project.name,
+      mandatory: project.mandatory, timeZone: original.basis.timeZone, baselineWorkOrderId, due };
+    const current = active.plan.projects.find(item => item.id === project.id);
+    const limit = due.target.kind === "asset" && current && current.workType === project.workType
+      && isDeepStrictEqual(current.commercialDeferral, project.commercialDeferral) ? commercialDeferralLimit([project, current]) : null;
+    const latestStartAt = limit && Date.parse(limit) > Date.parse(observedAt) ? limit : null;
+    return { row, categoryCode: original.basis.categoryCode, workType: project.workType, latestStartAt,
+      planAssigneeId: original.plan.assigneeId, workAssigneeId: due.workOrderId ? assignees.get(due.workOrderId) : undefined };
+  });
+  return { projects, incomplete };
 }
 
 export class PreventiveMaintenanceApplication {
@@ -196,6 +260,14 @@ export class PreventiveMaintenanceApplication {
     const query = readPreventive(preventiveList, input);
     return this.run(PREVENTIVE_VIEW, (tx, actor) => listPlans(tx, this.services, actor, query));
   }
+  schedule(input: PreventiveScheduleQuery) {
+    const query = readPreventive(preventiveScheduleQuery, input);
+    return this.run(PREVENTIVE_VIEW, async (tx, actor) => {
+      const at = await preventiveClock(tx);
+      return readPreventiveSchedule(tx, actor, this.services, query, at,
+        (active, ids) => scheduleProjects(tx, this.services, actor, active, at, ids));
+    });
+  }
   assetSchedule(input: PreventiveAssetQuery): Promise<PreventiveAssetSchedule> {
     const query = readPreventive(preventiveAssetQuery, input);
     const { assetId, locationId } = query;
@@ -204,18 +276,8 @@ export class PreventiveMaintenanceApplication {
       const { versions, nextAfter } = await assetPlans(tx, this.services, actor, query);
       const rows: PreventiveAssetSchedule["rows"] = [];
       for (const active of versions) {
-        const { planId, revision, basis } = active;
-        const { preview, accepted, prior } = await observeCycles(tx, this.services, actor, planId, revision,
-          taskPlan(active, assetId), basis, observedAt, "current", { active, assetId });
-        for (const due of preview.rows) {
-          const original = prior?.targets.get(assetId)?.get(due.projectId)?.version ?? active;
-          const project = original.plan.projects.find(row => row.id === due.projectId);
-          if (!project || due.target.id !== assetId || due.target.locationId !== locationId
-            || due.pendingRevision !== null && due.pendingRevision !== original.revision) throw lostPlan();
-          const baselineWorkOrderId = accepted.get(JSON.stringify([assetId, due.projectId]))?.workOrderId ?? null;
-          rows.push({ planId, revision: original.revision, planName: original.plan.name, projectName: project.name,
-            mandatory: project.mandatory, timeZone: original.basis.timeZone, baselineWorkOrderId, due });
-        }
+        const { projects } = await scheduleProjects(tx, this.services, actor, active, observedAt, [assetId]);
+        for (const { row } of projects) rows.push(row);
       }
       return { assetId, locationId, observedAt, nextAfter, rows };
     });
@@ -366,6 +428,11 @@ export class PreventiveMaintenanceApplication {
         && !definition.defaultCapabilities.includes("usage_reading")) return reject("当前采用的品类缺少计划所需读数能力");
       const preview = await observePreventive(tx, this.services, actor, planId, expectedRevision, plan, basis, recordedAt, "confirm");
       if (input.action === "activate") {
+        const deferrable = plan.projects.filter(project => project.commercialDeferral);
+        if ((deferrable.length > 0) !== !!input.confirmCommercialDeferral)
+          return reject("请按草稿明确确认商业养护的延期依据和最晚开始时间");
+        if (deferrable.some(project => Date.parse(project.commercialDeferral!.latestStartAt) <= Date.parse(recordedAt)))
+          return reject("商业养护延期政策已过期，请核对草稿");
         const automatic = plan.projects.some(project => project.automaticWorkOrder);
         if (automatic !== !!input.confirmAutomaticWorkOrders) return reject("请按草稿明确核对本计划的自动建单项目");
         if (automatic && !canPublishAutomatic(actor.own, actor.allowed))

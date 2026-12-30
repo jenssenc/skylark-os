@@ -5,13 +5,13 @@ import { join, sqltag as sql } from "@prisma/client/runtime/library";
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { requestFingerprint } from "./postgres-idempotency";
-import { readAssetControls } from "./postgres-asset-control-read";
+import { checkCommercialDeferral, frozenDeferral, readPreventiveControl } from "./postgres-preventive-deferral";
 import { assertAssetsNotExited } from "./postgres-asset-exit-facts";
 import { lotProgress, lotTrails, type LotMove } from "./postgres-preventive-lot";
 import { authorizedPlan, lostPlan, planVersions } from "./postgres-preventive-plans";
 import { assertPreventiveInspectionAccess, preventiveAccess, type PreventiveActor, type PreventiveServices } from "./preventive-maintenance-access";
 import type { PreventiveBaseline, PreventiveDue, PreventivePlan, PreventiveProject, PreventiveVersion } from "./preventive-maintenance";
-import type { PreventiveExecution, PreventiveResult, PreventiveWorkView } from "./preventive-execution";
+import type { PreventiveDeferral, PreventiveExecution, PreventiveResult, PreventiveWorkView } from "./preventive-execution";
 
 type Tx = Prisma.TransactionClient;
 type Arrange = Extract<PreventiveExecution, { action: "arrange" }>;
@@ -80,8 +80,9 @@ async function loadCycles(tx: Tx, actor: PreventiveActor, query: { ids: string[]
   return rows;
 }
 
-async function resolveProjects(tx: Tx, actor: PreventiveActor, services: PreventiveServices, rows: Cycle[], arranging: boolean) {
+async function resolveProjects(tx: Tx, actor: PreventiveActor, services: PreventiveServices, rows: Cycle[], arranging?: Arrange) {
   const versions = new Map<string, PreventiveVersion>();
+  const activePlans = new Map<string, PreventivePlan>();
   const tasks: PreventiveTask[] = [];
   for (const row of rows) {
     const key = row.planId + ":" + row.planRevision;
@@ -91,9 +92,10 @@ async function resolveProjects(tx: Tx, actor: PreventiveActor, services: Prevent
       if (!stored || stored.latest.action !== "activate" || stored.latest.plan.locationId !== row.locationId) throw lostPlan();
       version = stored.latest;
       await authorizedPlan(tx, services, actor, version.plan);
-      if (arranging) {
+      if (arranging && !activePlans.has(row.planId)) {
         const current = await planVersions(tx, actor, row.planId);
         if (!current?.active) throw new ConflictException("已停用的计划不能新增工单");
+        activePlans.set(row.planId, current.active.plan);
       }
       versions.set(key, version);
     }
@@ -102,6 +104,14 @@ async function resolveProjects(tx: Tx, actor: PreventiveActor, services: Prevent
     if (!project || row.kind === "lot" && (target.kind !== "lot" || target.lotId !== row.targetId
       || target.unit !== row.observation.target.unit || target.quantity !== row.observation.target.quantity)
       || row.kind === "asset" && target.kind === "lot") throw lostPlan();
+    if (arranging?.control?.startAt) {
+      // 当前授权可以收紧。新版本不能给原本无依据的旧待办补发延期许可。
+      const current = activePlans.get(row.planId)?.projects.find(item => item.id === row.projectId);
+      if (arranging.control.emergency || project.mandatory || current?.mandatory)
+        throw new BadRequestException("紧急管控或已到期的强制项目须立即办理");
+      if (!current || current.workType !== project.workType || !isDeepStrictEqual(current.commercialDeferral, project.commercialDeferral))
+        throw new ConflictException("项目或商业延期政策已变化，请核对当前生效计划");
+    }
     tasks.push({ ...row, project, version });
   }
   return tasks;
@@ -109,7 +119,7 @@ async function resolveProjects(tx: Tx, actor: PreventiveActor, services: Prevent
 
 export async function automaticSource(tx: Tx, actor: PreventiveActor, services: PreventiveServices, cycleId: string) {
   const rows = await loadCycles(tx, actor, { ids: [cycleId], readOnly: true });
-  const [task] = await resolveProjects(tx, actor, services, rows, false);
+  const [task] = await resolveProjects(tx, actor, services, rows);
   return task;
 }
 
@@ -128,12 +138,16 @@ export function taskPlan(version: PreventiveVersion, assetId: string): Preventiv
 }
 
 export async function arrangeTasks(tx: Tx, actor: PreventiveActor, services: PreventiveServices, input: Arrange,
-  verifyDue: (tasks: PreventiveTask[]) => Promise<void>) {
+  verifyDue: (tasks: PreventiveTask[]) => Promise<void>): Promise<{
+    tasks: PreventiveTask[]; workOrderId: string; controlId: string | null; deferral?: PreventiveDeferral;
+  }> {
   if (!actor.allowed("rental-core:maintenance:manage")) throw new ForbiddenException("养护安排须有原工单处理权限");
+  if (input.control?.startAt && !input.control.emergency && !actor.allowed("rental-core:asset:control:manage"))
+    throw new ForbiddenException("商业延期须有原人工管控处理权限");
   const selected = new Map(input.cycles.map(row => [row.cycleId, row]));
   if (selected.size !== input.cycles.length) throw new BadRequestException("养护周期不可重复安排");
   const rows = await loadCycles(tx, actor, { ids: [...selected.keys()] });
-  const tasks = await resolveProjects(tx, actor, services, rows, true);
+  const tasks = await resolveProjects(tx, actor, services, rows, input);
   const { locationId, project, observation } = tasks[0];
   const { operationId, reason, control } = input, { tenantId, workspaceId } = actor;
   const target = "lot" in input ? input.lot : { kind: "asset" as const, assetId: input.assetId };
@@ -170,25 +184,21 @@ export async function arrangeTasks(tx: Tx, actor: PreventiveActor, services: Pre
   }
   const assetId = target.assetId;
   const core = services.primary.core;
-  let workOrderId: string, controlId: string | null = null;
   if (control) {
-    if (control.startAt && (control.emergency || tasks.some(task => task.project.mandatory)))
-      throw new BadRequestException("紧急管控或已到期的强制项目须立即办理");
+    const limit = control.startAt && await checkCommercialDeferral(tx, actor, tasks, control.startAt);
     const original = await core.createAssetControl(tenantId, { assetId, operationId, reason, typeCode: control.typeCode,
       expectedRevision: 0, assigneeId, startAt: control.startAt ?? undefined, plannedEndAt: control.plannedEndAt ?? undefined,
       ...(control.emergency && { confirmed: true as const }) }, control.emergency, tx);
-    if (original.policy.revision !== control.revision || original.policy.workOrderType !== project.workType
+    if (original.policy.code !== control.typeCode || original.policy.revision !== control.revision || original.policy.workOrderType !== project.workType
       || !original.workOrderId || !original.policy.blocksRental || !original.policy.releaseRequiresAcceptance
-      || original.locationId !== locationId || original.itemGroupId !== observation.target.itemGroupId)
+      || original.assetId !== assetId || original.locationId !== locationId || original.itemGroupId !== observation.target.itemGroupId)
       throw new ConflictException("管控版本、实物或原工单验收要求不匹配");
-    workOrderId = original.workOrderId;
-    controlId = original.id;
-  } else {
-    const work = await core.createWorkOrder(tenantId, { assetId, operationId, reason, assigneeId, type: project.workType }, actor.actorId, tx);
-    if (work.locationId !== locationId || work.itemGroupId !== observation.target.itemGroupId || work.assetId !== assetId) throw lostPlan();
-    workOrderId = work.id;
+    return { tasks, workOrderId: original.workOrderId, controlId: original.id,
+      ...(limit && { deferral: frozenDeferral(original, limit, original.plannedEndAt ?? null) }) };
   }
-  return { tasks, workOrderId, controlId };
+  const work = await core.createWorkOrder(tenantId, { assetId, operationId, reason, assigneeId, type: project.workType }, actor.actorId, tx);
+  if (work.locationId !== locationId || work.itemGroupId !== observation.target.itemGroupId || work.assetId !== assetId) throw lostPlan();
+  return { tasks, workOrderId: work.id, controlId: null };
 }
 
 /** 领料和验收共同核原周期、分批放行与取消重排。普通工单只有在没有养护周期时才可省略项目。 */
@@ -219,14 +229,11 @@ export async function readPreventiveWork(tx: Tx, actor: PreventiveActor, service
   const work = await tx.rentalWorkOrder.findFirst({ where: { tenantId, workspaceId, id: workOrderId, AND: [source.workWhere()] } });
   if (!work || work.orderId || work.dispositionId || work.assetId && work.quantity !== 1) throw new NotFoundException("原工单不在养护范围");
   if (work.assetId) await preventiveAccess(services, tx, actor, { locationId: work.locationId, target: { kind: "asset", assetId: work.assetId } });
-  const tasks = await resolveProjects(tx, actor, services, await workCycles(tx, actor, work, false), false);
+  const tasks = await resolveProjects(tx, actor, services, await workCycles(tx, actor, work, false));
   if (tasks.some(task => task.project.workType !== work.type)) throw lostPlan();
   const { controlId, lotProgress: progress } = tasks[0];
-  if (controlId) {
-    if (!work.assetId) throw lostPlan();
-    const linked = await readAssetControls(tx, tenantId, workspaceId, [work.assetId], work.status === "pending_review");
-    if (!linked.some(row => row.id === controlId && row.workOrderId === workOrderId && row.policy.releaseRequiresAcceptance)) throw lostPlan();
-  }
+  if (controlId && !work.assetId) throw lostPlan();
+  const deferral = controlId && await readPreventiveControl(tx, actor, tasks, work.status === "pending_review");
   let submitter: string | null = null, submissionHash: string | null = null;
   if (work.status === "pending_review" && work.submittedAt) {
     const logs = await tx.operationLog.findMany({ where: { tenantId, workspaceId, action: "rental.work_order.submit",
@@ -241,6 +248,7 @@ export async function readPreventiveWork(tx: Tx, actor: PreventiveActor, service
   const references = tasks.flatMap(task => task.event?.result?.inspection ? [task.event.result.inspection.id] : []);
   await assertPreventiveInspectionAccess(tx, actor, references, source);
   const view: PreventiveWorkView = { workOrderId, status: work.status, controlId, submissionHash,
+    ...(deferral && { deferral }),
     ...(progress && { lotProgress: progress }),
     projects: tasks.map(({ planId, planRevision, cycleId, project, event }) => ({ planId, planRevision, cycleId, project,
       revision: event!.revision, result: event!.result, recordedAt: event!.recordedAt, recordedBy: event!.recordedBy })) };

@@ -88,19 +88,38 @@ export async function preventiveAccess(services: PreventiveServices, tx: Tx, act
   return source;
 }
 
-/** 计划可能跨很多件。即便计划地点仍可见，历史检查也须逐单符合当前原范围。 */
-export async function assertPreventiveInspectionAccess(tx: Tx, actor: PreventiveActor, references: string[],
-  sources: Pick<Awaited<ReturnType<typeof preventiveAccess>>, "orderWhere">) {
-  const ids = [...new Set(references)];
-  if (!ids.length) return;
+type InspectionScope = Pick<Awaited<ReturnType<typeof preventiveAccess>>, "orderWhere">;
+
+function inspectionWhere(actor: PreventiveActor, sources: InspectionScope, ids: string[]) {
   if (!actor.allowed("rental-os:order:view")) throw new ForbiddenException("读取养护检查基线须有原订单权限");
   const { tenantId, workspaceId, locations } = actor;
   const scope = locations ? { fulfillmentLocationId: { in: [...locations] },
     OR: [{ returnLocationId: null }, { returnLocationId: { in: [...locations] } }] } : {};
+  return { tenantId, workspaceId, id: { in: ids }, order: { tenantId, workspaceId, AND: [sources.orderWhere(), scope] } };
+}
+
+/** 日程按本页关联分组核权。一个不可见的原检查只影响依赖它的实物，不能过滤掉同页其他项目。 */
+export async function restrictedScheduleTargets(tx: Tx, actor: PreventiveActor, sources: InspectionScope,
+  references: { targetId: string; inspectionId: string }[]) {
+  const ids = [...new Set(references.map(item => item.inspectionId))];
+  const visible = new Set<string>();
+  if (actor.allowed("rental-os:order:view")) {
+    for (let offset = 0; offset < ids.length; offset += 1000) {
+      const rows = await tx.rentalInspectionRecord.findMany({
+        where: inspectionWhere(actor, sources, ids.slice(offset, offset + 1000)), select: { id: true }
+      });
+      for (const row of rows) visible.add(row.id);
+    }
+  }
+  return new Set(references.filter(item => !visible.has(item.inspectionId)).map(item => item.targetId));
+}
+
+/** 计划可能跨很多件。即便计划地点仍可见，历史检查也须逐单符合当前原范围。 */
+export async function assertPreventiveInspectionAccess(tx: Tx, actor: PreventiveActor, references: string[], sources: InspectionScope) {
+  const ids = [...new Set(references)];
   for (let offset = 0; offset < ids.length; offset += 1000) {
     const part = ids.slice(offset, offset + 1000);
-    const found = await tx.rentalInspectionRecord.count({ where: { tenantId, workspaceId, id: { in: part },
-      order: { tenantId, workspaceId, AND: [sources.orderWhere(), scope] } } });
+    const found = await tx.rentalInspectionRecord.count({ where: inspectionWhere(actor, sources, part) });
     if (found !== part.length) throw new ForbiddenException("养护检查原件不在当前业务范围");
   }
 }

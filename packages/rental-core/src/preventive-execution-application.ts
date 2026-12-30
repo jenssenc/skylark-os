@@ -86,8 +86,9 @@ async function recover(tx: Tx, actor: PreventiveActor, services: PreventiveServi
   actor.site(locationId);
   await subject(tx, actor, services, assetId, originalWorkId, lotId);
   if (receipt.status === "rejected") return saved;
-  const { work, tasks } = await readPreventiveWork(tx, actor, services, receipt.workOrderId);
+  const { work, tasks, view } = await readPreventiveWork(tx, actor, services, receipt.workOrderId);
   if (work.assetId !== assetId || work.locationId !== locationId || originalWorkId && originalWorkId !== work.id) return;
+  if (!isDeepStrictEqual(receipt.deferral, receipt.action === "arrange" ? view.deferral : undefined)) return;
   if (lotId) {
     const [task] = tasks, [cycle] = receipt.cycles;
     if (tasks.length !== 1 || receipt.cycles.length !== 1 || task.targetId !== lotId || task.cycleId !== cycle.cycleId
@@ -164,7 +165,7 @@ export async function executePreventive(tx: Tx, actor: PreventiveActor, services
         let outcome, lotMove: LotMove | undefined;
         if (request.action === "arrange") {
           const { binding } = await lockActiveCategoryBinding(tx, actor.tenantId, actor.workspaceId);
-          const { tasks, workOrderId, controlId } = await arrangeTasks(tx, actor, services, request, async rows => {
+          const { tasks, workOrderId, controlId, deferral } = await arrangeTasks(tx, actor, services, request, async rows => {
             if (rows.some(({ version }) => version.basis.categoryVersionId !== binding.categoryVersionId
               || version.basis.adoptionRevision !== binding.adoptionRevision)) throw new ConflictException("养护空间的采用版本已变化");
             await verifyDue(rows);
@@ -173,7 +174,7 @@ export async function executePreventive(tx: Tx, actor: PreventiveActor, services
           const cycles = tasks.map(task => ({ cycleId: task.cycleId, revision: (task.eventRevision ?? 0) + 1 }));
           const events = cycles.map(cycle => ({ ...cycle, operationId, workOrderId, controlId,
             recordedAt, recordedBy: actor.actorId, result: null, baseline: null, reason, submissionHash: null, submittedAt: null, files: [] }));
-          outcome = { workOrderId, controlId, cycles };
+          outcome = { workOrderId, controlId, cycles, ...(deferral && { deferral }) };
           if ("lot" in request) {
             const { progress, move } = await changeLotHold(tx, actor, request.lot, tasks[0].observation, events[0], key, tasks[0].lotProgress);
             outcome = { ...outcome, lotProgress: progress };

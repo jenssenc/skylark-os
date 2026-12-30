@@ -6,6 +6,7 @@ export type * from "../../src/recurring-rental";
 export { canArrangePreventive, createRentalStaffPreventiveApi, matchesPreventiveWork, preventiveArrangementTarget,
   preventiveProjectComplete } from "../preventive-maintenance";
 export type * from "../../src/preventive-maintenance";
+export { matchesPreventiveSchedule, preventiveDates } from "./preventive-schedule";
 export type * from "../../src/preventive-execution";
 export type * from "../../src/preventive-materials";
 export { materialOptions, type PartChoice } from "./preventive-material-options";

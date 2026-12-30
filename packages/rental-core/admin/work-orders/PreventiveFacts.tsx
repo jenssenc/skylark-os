@@ -25,14 +25,19 @@ function Condition({ rule }: { rule: PreventiveCondition }) {
     secondary={rule.kind === "meter" ? [t("读数精度"), rule.precision, t("读数最长有效天数"), rule.maxAgeDays].join(" · ") : undefined} />;
 }
 
-export function PreventiveProjectFacts({ project, conditions }: { project: PreventiveProject; conditions?: PreventiveCondition[] }) {
+export function PreventiveProjectFacts({ project, conditions, zone }: { project: PreventiveProject; conditions?: PreventiveCondition[]; zone: string }) {
   const { t } = useLocale();
+  const at = usePreventiveTime(zone);
   return <RecordFacts items={[
     { key: "id", label: "养护项目编号", value: project.id },
     { key: "type", label: "工单类型", value: t(WORK_ORDER_TYPE_LABELS[project.workType]) },
     { key: "template", label: "检查模板及版本", value: project.templateId + " · " + project.templateVersion },
     { key: "fields", label: "原检查项", value: project.fieldCodes.join(" · ") },
     { key: "mandatory", label: "强制项目", value: t(project.mandatory ? "是" : "否") },
+    ...(project.commercialDeferral ? [
+      { key: "limit", label: "最晚开始时间", value: at(project.commercialDeferral.latestStartAt) + " · " + zone },
+      { key: "basis", label: "延期依据", value: project.commercialDeferral.basis, wide: true }
+    ] : []),
     { key: "arrangement", label: "到期安排", value: t(project.automaticWorkOrder ? "自动创建普通工单" : "人工安排") },
     { key: "duration", label: "预计工时（分钟）", value: project.estimatedMinutes },
     { key: "process", label: "处理标准", value: project.treatment, wide: true },
@@ -66,7 +71,7 @@ export function PreventiveVersionFacts({ version }: { version: PreventiveVersion
       { key: "operation", label: "原操作号", value: version.operationId, wide: true }
     ]} />
     {plan.projects.map(project => <RecordDisclosure key={project.id} title={project.name + " · " + t(WORK_ORDER_TYPE_LABELS[project.workType])}>
-      <PreventiveProjectFacts project={project} conditions={basis.projects.find(row => row.id === project.id)?.conditions} />
+      <PreventiveProjectFacts project={project} zone={basis.timeZone} conditions={basis.projects.find(row => row.id === project.id)?.conditions} />
     </RecordDisclosure>)}
     {!!plan.baselines.length && <RecordDisclosure title={t("核定的初始基线")}>
       <Table rowKey={row => JSON.stringify([row.targetId, row.projectId])} dataSource={plan.baselines} pagination={{ pageSize: 10 }} scroll={{ x: "max-content" }} columns={[

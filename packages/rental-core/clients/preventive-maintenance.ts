@@ -1,7 +1,9 @@
 /** 员工和后台均由宿主提供当前授权，请求失去结果时只能核对原操作号。 */
 import type { PreventiveAssetQuery, PreventiveAssetSchedule, PreventiveCommand, PreventiveDue, PreventiveList, PreventiveListInput, PreventiveOptions, PreventivePreview,
-  PreventiveLotProgress, PreventivePlan, PreventivePreviewInput, PreventiveReceipt, PreventiveView } from "../src/preventive-maintenance";
+  PreventiveLotProgress, PreventivePlan, PreventivePreviewInput, PreventiveReceipt, PreventiveSchedulePage,
+  PreventiveScheduleQuery, PreventiveView } from "../src/preventive-maintenance";
 import type { RentalStaffClientPorts } from "./staff/ports";
+import { commercialDeferralLimit } from "../src/preventive-deferral";
 import type { PreventiveExecution, PreventiveExecutionReceipt, PreventiveWorkView } from "../src/preventive-execution";
 import type { PreventiveMaterialCommand, PreventiveMaterialReceipt, PreventiveMaterialsQuery, PreventiveMaterialsView,
   PreventiveTaskProjection, PreventiveTaskQuery } from "../src/preventive-materials";
@@ -51,8 +53,11 @@ export function preventiveProjectComplete(view: PreventiveWorkView, item: Preven
 export function createRentalStaffPreventiveApi({ request }: RentalStaffClientPorts) {
   const executionOriginal = (id: string) => request<PreventiveExecutionReceipt>(base + "/executions/" + encodeURIComponent(id), { replayAfterRefresh: false });
   return {
+    // 只供展示原项目的共同上限。延期沿 execute 的 arrange 和原操作号处理。
+    deferralLimit: commercialDeferralLimit,
     options: (locationId: string) => request<PreventiveOptions>(base + "/options/" + encodeURIComponent(locationId)),
     list: (data: PreventiveListInput) => request<PreventiveList>(base + "/list", { method: "POST", data }),
+    schedule: (data: PreventiveScheduleQuery) => request<PreventiveSchedulePage>(base + "/schedule", { method: "POST", data }),
     assetSchedule: (data: PreventiveAssetQuery) => request<PreventiveAssetSchedule>(base + "/asset-schedule", { method: "POST", data }),
     detail: (id: string, revision?: number) => request<PreventiveView>(base + "/plans/" + encodeURIComponent(id)
       + (revision === undefined ? "" : "/versions/" + revision)),

@@ -168,6 +168,7 @@ export function PreventiveDraft({ operation, locationId, version, onComplete }: 
               const projects = form.getFieldValue("projects") as PreventivePlan["projects"];
               projects?.forEach((row, index) => {
                 if (row.automaticWorkOrder) form.setFieldValue(["projects", index, "automaticWorkOrder"], false);
+                if (row.commercialDeferral) form.setFieldValue(["projects", index, "commercialDeferral"], undefined);
               });
             }} />
         </Form.Item>

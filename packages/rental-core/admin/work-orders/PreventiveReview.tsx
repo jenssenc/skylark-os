@@ -45,7 +45,8 @@ function ResultFields({ index, item, zone, needMeter, attachments, mayReadInspec
   </FormSection>;
 }
 
-export function PreventiveReview({ operation, workOrderId, openWork, openPlan, openAsset, onComplete }: DecisionProps & {
+export function PreventiveReview({ operation, workOrderId, openWork, openPlan, openAsset, openControl, onComplete }: DecisionProps & {
+  openControl?(assetId: string, controlId: string): void;
   workOrderId: string; openWork(): void; openPlan(id: string, revision: number): void; openAsset?(id: string): void;
 }) {
   const { t } = useLocale(), { work, catalog, orders } = operation.context;
@@ -102,9 +103,17 @@ export function PreventiveReview({ operation, workOrderId, openWork, openPlan, o
       ...(original.startedAt ? [{ key: "start", label: "开始时间", value: at(original.startedAt) }] : []),
       ...(original.submittedAt ? [{ key: "submit", label: "提交时间", value: at(original.submittedAt) }] : []),
       ...(original.result ? [{ key: "result", label: "处理结果", value: original.result, wide: true }] : []),
-      ...(result.controlId ? [{ key: "control", label: "管控编号", value: result.controlId, wide: true }] : [])
+      ...(result.controlId ? [{ key: "control", label: "管控编号", value: openControl && original.assetId
+        ? <Button type="link" onClick={() => openControl(original.assetId!, result.controlId!)}>{result.controlId}</Button> : result.controlId, wide: true }] : []),
+      ...(result.deferral ? [
+        { key: "why", label: "延期原因", value: result.deferral.reason, wide: true },
+        { key: "limit", label: "最晚开始时间", value: at(result.deferral.latestStartAt) },
+        { key: "planned", label: "管控开始时间", value: at(result.deferral.startAt) },
+        { key: "end", label: "原预计结束时间", value: result.deferral.plannedEndAt ? at(result.deferral.plannedEndAt) : t("未设置") },
+        { key: "release", label: "管控类型与修订", value: [result.deferral.typeCode, result.deferral.typeRevision, t("验收后另行解除")].join(" · ") }
+      ] : [])
     ]} />
-    {projects.map(({ item, conditions }) => <RecordDisclosure key={item.cycleId} title={item.project.name + " · " + t(item.result?.decision === "passed"
+    {projects.map(({ item, conditions, zone }) => <RecordDisclosure key={item.cycleId} title={item.project.name + " · " + t(item.result?.decision === "passed"
       && lot?.remainingQuantity ? "部分通过" : item.result ? pmDecisions[item.result.decision] : "待核实")}>
       <RecordFacts items={[
         { key: "cycle", label: "养护周期编号", value: item.cycleId, wide: true },
@@ -117,7 +126,7 @@ export function PreventiveReview({ operation, workOrderId, openWork, openPlan, o
           ...(item.result.inspection ? [{ key: "inspection", label: "原检查及修订", value: item.result.inspection.id + " · " + item.result.inspection.revision }] : []),
           ...item.result.evidence.map((file, i) => ({ key: "attachment" + i, label: file.requirement, value: file.attachment }))] : [])
       ]} />
-      <PreventiveProjectFacts project={item.project} conditions={conditions} />
+      <PreventiveProjectFacts project={item.project} conditions={conditions} zone={zone} />
     </RecordDisclosure>)}
     {reviewable && (self || !submissionHash) && <Alert type="warning" title={t(self ? "处理人不能自行验收养护项目" : "当前工单缺少可验收的提交依据")} />}
     {reviewable && !self && submissionHash && <PreventiveDecision operation={operation} onComplete={onComplete} identity={submissionHash} action="review"

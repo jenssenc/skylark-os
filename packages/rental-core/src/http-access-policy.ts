@@ -163,7 +163,7 @@ function unresolved(controller: Type<unknown>, handlers: readonly Function[], re
  * declarations must name actual controller functions and their reviewed boundary. */
 export const RENTAL_HTTP_REVIEWED_ACCESS: readonly RentalHttpAccessDeclaration[] = Object.freeze([
   ...reviewed(RentalPreventiveController, [preventive.options, preventive.list, preventive.detail, preventive.version,
-    preventive.preview, preventive.work, preventive.assetSchedule], "buffered-read",
+    preventive.preview, preventive.work, preventive.assetSchedule, preventive.schedule], "buffered-read",
     "计划、读数和到期试算复核当前养护权益、地点和原件范围，读取不登记待办或占用"),
   ...reviewed(RentalPreventiveController, [preventive.materials, preventive.providerTask], "buffered-read",
     "沿当前工单范围核材料、原采购或出库、文件和成本，委托按原修订及服务商只投影明确任务"),

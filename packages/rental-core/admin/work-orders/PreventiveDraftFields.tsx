@@ -1,8 +1,9 @@
 /** 仅编辑当前采用品类的项目和周期。模板、读数字段、耗材单位和车辆默认版本均取受权原件。 */
 import { Col, InputNumber, Row } from "antd";
 import { useLocale } from "@rental-os/platform-admin/locale";
-import { Button, Checkbox, Form, FormSection, Input, Select } from "@rental-os/platform-admin/ui";
+import { Button, Checkbox, DatePicker, Form, FormSection, Input, Select } from "@rental-os/platform-admin/ui";
 import type { PreventiveOptions, PreventiveProject, RentalItemGroup } from "@rental-os/rental-core";
+import { businessDateBinding, businessInstantValid } from "../business-date";
 import { WORK_ORDER_TYPE_LABELS } from "./work-order-labels";
 import { pmConditions, pmSources } from "./preventive-messages";
 
@@ -85,7 +86,24 @@ function Project({ index, options, groups, current, lot }: {
         <Button disabled={fields.length >= 16} onClick={() => add({ ...initialRule })}>{t("添加触发条件")}</Button>
       </>}
     </Form.List>}
-    <Form.Item name={[index, "mandatory"]} valuePropName="checked"><Checkbox>{t("强制项目")}</Checkbox></Form.Item>
+    <Form.Item name={[index, "mandatory"]} valuePropName="checked"><Checkbox onChange={event => {
+      if (event.target.checked) set(["commercialDeferral"], undefined);
+    }}>{t("强制项目")}</Checkbox></Form.Item>
+    {!lot && !current?.mandatory && <>
+      <Form.Item name={[index, "commercialDeferral"]} getValueProps={value => ({ checked: !!value })}
+        getValueFromEvent={event => event.target.checked ? { basis: "" } : undefined}>
+        <Checkbox>{t("允许按商业养护政策延期")}</Checkbox>
+      </Form.Item>
+      {current?.commercialDeferral && <>
+        <Form.Item name={[index, "commercialDeferral", "basis"]} label={t("延期依据")} rules={[{ required: true, whitespace: true }]}>
+          <Input.TextArea maxLength={500} /></Form.Item>
+        <Form.Item name={[index, "commercialDeferral", "latestStartAt"]} label={t("最晚开始时间") + " · " + options.timeZone}
+          {...businessDateBinding(options.timeZone)} rules={[{ required: true }, { validator: async (_, value?: string) => {
+            if (value && (!businessInstantValid(value) || Date.parse(value) <= Date.now())) throw new Error(t("请核对养护开始时间"));
+          } }]}><DatePicker showTime needConfirm showNow={false} format="YYYY-MM-DD HH:mm:ss" /></Form.Item>
+        <p className="muted">{t("最晚开始时间随本版固定。补扫和取消重排不延长期限。")}</p>
+      </>}
+    </>}
     {!lot && <Form.Item name={[index, "automaticWorkOrder"]} valuePropName="checked"
       extra={t("启用计划时须单独确认。自动安排只创建普通工单，紧急管控须另行办理。") }>
       <Checkbox>{t("到期后自动安排本项目工单")}</Checkbox>

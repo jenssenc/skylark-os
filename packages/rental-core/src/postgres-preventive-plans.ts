@@ -63,6 +63,22 @@ export async function planVersions(tx: Tx, actor: PreventiveActor, planId: strin
   return { latest, active: effective.action === "activate" ? effective : null, creator: row.createdBy };
 }
 
+/** 只在最后一次启停已确定后分页。草稿不遮蔽已生效版，停用不能回退旧版。 */
+export async function schedulePlans(tx: Tx, actor: PreventiveActor, locationId: string, offset: number) {
+  actor.site(locationId);
+  const { tenantId, workspaceId } = actor;
+  const rows = await tx.$queryRaw<Stored[]>(sql`WITH effective AS (
+      SELECT DISTINCT ON ("planId") "planId",revision,action,"createdBy" FROM rental_preventive_versions
+      WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND "locationId"=${locationId} AND action<>'draft'
+      ORDER BY "planId",revision DESC
+    ), page AS (
+      SELECT "planId",revision FROM effective WHERE action='activate' ${actor.own ? sql`AND "createdBy"=${actor.actorId}` : sql``}
+      ORDER BY "planId" LIMIT 11 OFFSET ${offset}
+    ) SELECT v.* FROM page p JOIN rental_preventive_versions v ON v."tenantId"=${tenantId} AND v."workspaceId"=${workspaceId}
+      AND v."planId"=p."planId" AND v.revision=p.revision ORDER BY v."planId"`);
+  return rows.map(row => decode(row, actor));
+}
+
 /** 先确定计划的最后一次启停，再筛选单件、型号和品类。草稿不遮蔽已生效版，停用不能回退旧版。 */
 export async function assetPlans(tx: Tx, services: PreventiveServices, actor: PreventiveActor,
   { assetId, locationId, after }: PreventiveAssetQuery) {
@@ -103,11 +119,9 @@ type PriorCycle = {
 
 /** 只读仍在办理的旧周期。一个版本即使覆盖千件也只取一次正文，当前实物和检查另按本次范围核对。 */
 export async function priorPending(tx: Tx, actor: PreventiveActor, active: Pick<PreventiveVersion, "planId" | "revision" | "plan">,
-  assetId?: string) {
+  assetIds?: string[]) {
   const targets = new Map<string, Map<string, PriorCycle>>();
-  const projects = new Set<PriorCycle["project"]>();
-  const inspections = new Set<string>();
-  if (active.revision <= 2) return { targets, projects, inspections };
+  if (active.revision <= 2 || assetIds?.length === 0) return targets;
   const { tenantId, workspaceId } = actor;
   const rows = await tx.$queryRaw<(Stored & { pending: [string, string, string][] })[]>(sql`
     SELECT v.*, p.pending FROM rental_preventive_versions v JOIN (
@@ -115,7 +129,7 @@ export async function priorPending(tx: Tx, actor: PreventiveActor, active: Pick<
         ORDER BY c."targetId",c."projectId") AS pending
       FROM rental_preventive_cycles c
       WHERE c."tenantId"=${tenantId} AND c."workspaceId"=${workspaceId} AND c."planId"=${active.planId}
-        ${assetId ? sql`AND c.kind='asset' AND c."targetId"=${assetId}` : sql``}
+        ${assetIds ? sql`AND c.kind='asset' AND c."targetId" IN (${join(assetIds)})` : sql``}
         AND c."planRevision"<${active.revision} AND NOT EXISTS (
           SELECT 1 FROM rental_preventive_actions a WHERE a."tenantId"=c."tenantId" AND a."workspaceId"=c."workspaceId"
             AND a."completedCycleId"=c."cycleId")
@@ -135,11 +149,9 @@ export async function priorPending(tx: Tx, actor: PreventiveActor, active: Pick<
       const source = sources.get(JSON.stringify([targetId, projectId]));
       byProject.set(projectId, { cycleId, source, project, timeZone: version.basis.timeZone, version });
       targets.set(targetId, byProject);
-      projects.add(project);
-      if (source?.type === "inspection") inspections.add(source.id);
     }
   }
-  return { targets, projects, inspections };
+  return targets;
 }
 
 export async function listPlans(tx: Tx, services: PreventiveServices, actor: PreventiveActor,
@@ -239,8 +251,7 @@ export async function acceptedBaselines(tx: Tx, actor: PreventiveActor, planId: 
       if (!trail || trail.progress.remainingQuantity || !isDeepStrictEqual(trail.moves.get(row.revision)?.event, row.body)) throw broken();
       // 本次只为到期的份额建单。其余按上次实际通过日期继续，不能将末次通过日覆盖到整批。
       const kept = retainedPortions(due);
-      const portions = [...kept.map(({ quantity, baseline }) => ({ quantity, baseline })), ...trail.portions];
-      if (portions.reduce((sum, part) => sum + part.quantity, 0) !== due.target.quantity) throw broken();
+      const portions: LotBaseline[] = [];
       let allowed = [...trail.moves.values()].every(move => visible.get(move.event.workOrderId)?.assetId === null);
       const seen = new Set<string>();
       for (const part of kept) {
@@ -250,10 +261,14 @@ export async function acceptedBaselines(tx: Tx, actor: PreventiveActor, planId: 
           || move.progress.lotId !== row.targetId || move.progress.unit !== due.target.unit || move.event.result?.quantity !== part.quantity
           || !isDeepStrictEqual(move.event.baseline, part.baseline)) throw broken();
         seen.add(move.ledgerId);
+        portions.push({ quantity: part.quantity, baseline: part.baseline, workOrderId: move.event.workOrderId });
         if (visible.get(move.event.workOrderId)?.assetId !== null) allowed = false;
       }
+      // 先前未到期的份额仍沿原验收，取消重排不把第一批的原工单改成最后一批。
+      for (const part of trail.portions) portions.push(part);
+      if (portions.reduce((sum, part) => sum + part.quantity, 0) !== due.target.quantity || !portions[0]?.workOrderId) throw broken();
       result.set(JSON.stringify([row.targetId, row.projectId]), { generation: row.generation,
-        baseline: allowed ? portions[0].baseline : null, workOrderId: allowed ? row.workOrderId : null,
+        baseline: allowed ? portions[0].baseline : null, workOrderId: allowed ? portions[0].workOrderId : null,
         ...(allowed && { portions }) });
       continue;
     }
@@ -266,10 +281,10 @@ export async function acceptedBaselines(tx: Tx, actor: PreventiveActor, planId: 
 
 async function visibleWork(tx: Tx, actor: PreventiveActor, where: Prisma.RentalWorkOrderWhereInput, ids: string[]) {
   const distinct = [...new Set(ids)];
-  const result = new Map<string, { status: string; assetId: string | null }>();
+  const result = new Map<string, { status: string; assetId: string | null; assigneeId: string | null }>();
   for (let i = 0; i < distinct.length; i += 1000) {
     const rows = await tx.rentalWorkOrder.findMany({ where: { tenantId: actor.tenantId, workspaceId: actor.workspaceId,
-      AND: [where], id: { in: distinct.slice(i, i + 1000) } }, select: { id: true, status: true, assetId: true } });
+      AND: [where], id: { in: distinct.slice(i, i + 1000) } }, select: { id: true, status: true, assetId: true, assigneeId: true } });
     for (const row of rows) result.set(row.id, row);
   }
   return result;
@@ -277,7 +292,8 @@ async function visibleWork(tx: Tx, actor: PreventiveActor, where: Prisma.RentalW
 
 export async function markPending(tx: Tx, actor: PreventiveActor, planId: string, due: PreventiveDue[], workWhere: Prisma.RentalWorkOrderWhereInput) {
   const partials = new Map<string, LotBaseline[]>();
-  if (!due.length) return partials;
+  const assignees = new Map<string, string | null>();
+  if (!due.length) return { partials, assignees };
   const lookup = new Map(due.map(item => [item.cycleId, item]));
   const stored = await tx.$queryRaw<(LotOrigin & { cycleId: string; planRevision: number; projectId: string; targetId: string;
     generation: number; automatic: string | null; workOrderId: string | null; controlId: string | null; revision: number | null })[]>(sql`
@@ -321,7 +337,7 @@ export async function markPending(tx: Tx, actor: PreventiveActor, planId: string
             const original = originalLot(row);
             const kept = retainedPortions(original);
             const previous = original.portions?.filter(item => item.phase === "due" || item.phase === "overdue");
-            const portions: LotBaseline[] = [...kept, ...trail.portions];
+            const portions: LotBaseline[] = [...kept.map(({ quantity, baseline }) => ({ quantity, baseline })), ...trail.portions];
             if (!previous || previous.length === 1) portions.push({ quantity: trail.progress.remainingQuantity,
               baseline: previous?.[0].baseline ?? original.baseline! });
             else item.gaps.push("partial_quantity");
@@ -331,13 +347,14 @@ export async function markPending(tx: Tx, actor: PreventiveActor, planId: string
         item.workOrderId = row.workOrderId;
         item.workStatus = work.status;
         item.controlId = row.controlId;
+        assignees.set(row.workOrderId, work.assigneeId);
       } else {
         delete item.lotProgress;
         if (!item.gaps.includes("scope_limited")) item.gaps.push("scope_limited");
       }
     }
   }
-  return partials;
+  return { partials, assignees };
 }
 
 export async function openDue(tx: Tx, actor: PreventiveActor, active: PreventiveVersion, at: string, due: PreventiveDue[]) {

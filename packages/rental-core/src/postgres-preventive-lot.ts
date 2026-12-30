@@ -16,7 +16,7 @@ type Tx = Prisma.TransactionClient;
 type Reader = Pick<Tx, "$queryRaw">;
 type Scope = { tenantId: string; workspaceId: string };
 export type LotMove = { ledgerId: string; event: PreventiveAction; progress: PreventiveLotProgress };
-export type LotBaseline = { quantity: number; baseline: PreventiveBaseline };
+export type LotBaseline = { quantity: number; baseline: PreventiveBaseline; workOrderId?: string };
 type Trail = { progress: PreventiveLotProgress; portions: LotBaseline[]; moves: Map<number, LotMove> };
 const invalid = () => new ServiceUnavailableException("批次养护的原工单、验收份额或隔离流水无法核对");
 const movementKey = (row: PreventiveAction) => "preventive:" + row.cycleId + ":" + row.revision;
@@ -94,7 +94,7 @@ export async function lotTrails(tx: Reader, { tenantId, workspaceId }: Scope, id
       || baseline.at !== event.recordedAt || baseline.at < (trail.portions.at(-1)?.baseline.at ?? trail.moves.get(1)!.event.recordedAt)) throw invalid();
     trail.moves.set(event.revision, move);
     trail.progress = move.progress;
-    trail.portions.push({ quantity: -row.delta, baseline });
+    trail.portions.push({ quantity: -row.delta, baseline, workOrderId: event.workOrderId });
   }
   return trails;
 }

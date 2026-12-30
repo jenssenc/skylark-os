@@ -1,7 +1,7 @@
 /** 养护操作与 Guard 同源。预览明确列出缺失的初始基线、已触发条件和仍待核的其他条件。 */
 import { arrayOf, objectOf, ref, type ContractOperation, type SchemaObject } from "./http-openapi-contract";
 import { ASSET_PROFILE_ID_PATTERN, ASSET_PROFILE_OPERATION_PATTERN } from "./asset-operating-profile";
-import { RENTAL_WORK_ORDER_TYPES } from "./contracts";
+import { RENTAL_WORK_ORDER_STATUSES, RENTAL_WORK_ORDER_TYPES } from "./contracts";
 import { PREVENTIVE_GAPS, PREVENTIVE_PHASES } from "./preventive-maintenance";
 import { preventivePermission } from "./http-preventive-policy";
 
@@ -32,7 +32,10 @@ const projectFields = { id, name: bounded(120), workType: values(...RENTAL_WORK_
   fieldCodes: list(id, 100, 1), schedule, mandatory: bool, treatment: bounded(1000), acceptance: bounded(1000),
   qualifications: list(bounded(120), 32), estimatedMinutes: positive, supplies: list(obj({ itemGroupId: id, unit: bounded(191), quantity: positive }), 100),
   evidence: list(bounded(120), 32) };
-const project = obj({ ...projectFields, automaticWorkOrder: { ...bool, description: "到期后由登记作业按本项目生成普通单件工单，缺省由人员安排" } }, Object.keys(projectFields));
+const project = obj({ ...projectFields,
+  commercialDeferral: { ...obj({ basis: bounded(500), latestStartAt: time }),
+    description: "由租户随计划核定的商业延期依据与最晚开始时刻。缺省、强制项目及批次均不可延期" },
+  automaticWorkOrder: { ...bool, description: "到期后由登记作业按本项目生成普通单件工单，缺省由人员安排" } }, Object.keys(projectFields));
 const plan = obj({ name: bounded(120), locationId: id, target, assigneeId: nullable(id), projects: list(project, 32, 1),
   baselines: list(obj({ targetId: id, projectId: id, source }), 32000) });
 const context = { categoryCode: text, categoryVersionId: id, adoptionRevision: count, timeZone: text };
@@ -49,8 +52,12 @@ const dueFields = { target: subject, projectId: id, cycleId: token, phase, gaps:
   triggers: arrayOf(trigger), pendingRevision: nullable(positive), generation: positive, executionRevision: count,
   workOrderId: nullable(id), controlId: nullable(id), workStatus: nullable(text) };
 const lotProgress = obj({ lotId: uuid, unit: bounded(191), quantity: positive, acceptedQuantity: count, remainingQuantity: count });
+const portion = { quantity: positive, baseline, phase, gaps: arrayOf(gap), triggers: arrayOf(trigger) };
 const due = obj({ ...dueFields, automaticOperationId: operationId, lotProgress,
-  portions: arrayOf(obj({ quantity: positive, baseline, phase, gaps: arrayOf(gap), triggers: arrayOf(trigger) })) }, Object.keys(dueFields));
+  portions: arrayOf(obj({ ...portion, baselineWorkOrderId: nullable(id) }, Object.keys(portion))) }, Object.keys(dueFields));
+const scheduleProject = { planId: uuid, revision: positive, planName: text, projectName: text, mandatory: bool,
+  timeZone: text, baselineWorkOrderId: nullable(id), due };
+const scheduleCursor = obj({ planOffset: count, assetId: nullable(id), anchor: token });
 const heading = { planId: uuid, revision: positive, recordedAt: time, action: values("draft", "activate", "disable") };
 const version = obj({ ...heading, operationId, recordedBy: id, reason: bounded(500), plan: ref("PreventivePlan"), basis });
 const preview = obj({ planId: uuid, revision: count, observedAt: time, previewHash: token, basis, targetCount: count,
@@ -58,6 +65,8 @@ const preview = obj({ planId: uuid, revision: count, observedAt: time, previewHa
 const command = { planId: uuid, expectedRevision: positive, operationId, reason: bounded(500), confirmed: { ...bool, enum: [true] } };
 const receipt = { planId: uuid, operationId, action: values("draft", "activate", "disable", "scan") };
 const execution = { operationId, reason: bounded(500), confirmed: command.confirmed };
+const deferral = obj({ reason: bounded(500), startAt: time, plannedEndAt: nullable(time), latestStartAt: time,
+  typeCode: id, typeRevision: count, releaseRequiresAcceptance: { ...bool, enum: [true] } });
 const cycle = { cycleId: token, expectedRevision: count };
 const pending = obj({ ...cycle, planId: uuid, planRevision: positive });
 const resultFields = { ...cycle, decision: values("passed", "failed", "not_performed"), occurredAt: time,
@@ -101,29 +110,38 @@ export const PREVENTIVE_SCHEMAS: Record<string, SchemaObject> = {
   PreventivePlan: plan, PreventiveListInput: obj({ locationId: id, after: uuid }, ["locationId"]),
   PreventiveAssetQuery: obj({ assetId: id, locationId: id, after: uuid }, ["assetId", "locationId"]),
   PreventiveAssetSchedule: obj({ assetId: id, locationId: id, observedAt: time, nextAfter: nullable(uuid),
-    rows: arrayOf(obj({ planId: uuid, revision: positive, planName: text, projectName: text, mandatory: bool,
-      timeZone: text, baselineWorkOrderId: nullable(id), due })) }),
+    rows: arrayOf(obj(scheduleProject)) }),
+  PreventiveScheduleQuery: obj({ locationId: id, categoryCode: id, workType: values(...RENTAL_WORK_ORDER_TYPES),
+    assigneeId: nullable(id), phase, workStatus: values(...RENTAL_WORK_ORDER_STATUSES), from: { ...text, format: "date" },
+    to: { ...text, format: "date" }, after: scheduleCursor }, ["locationId"]),
+  PreventiveSchedulePage: obj({ locationId: id, observedAt: time, incomplete: bool, nextAfter: nullable(scheduleCursor),
+    rows: arrayOf(obj({ ...scheduleProject, categoryCode: id, workType: values(...RENTAL_WORK_ORDER_TYPES),
+      assigneeId: nullable(id), assigneeSource: values("work", "plan", "restricted"), latestStartAt: nullable(time),
+      control: nullable(obj({ id, status: values("active", "cancelled", "released"), startAt: time, releaseRequiresAcceptance: bool })) })) }),
   PreventiveList: obj({ rows: arrayOf(obj({ ...heading, name: text, activeRevision: nullable(positive), locationId: id })), nextAfter: nullable(uuid) }),
   PreventiveView: obj({ latest: version, active: nullable(version), preview: nullable(preview) }),
   PreventivePreviewInput: obj({ planId: uuid, expectedRevision: count, plan: ref("PreventivePlan") }),
   PreventivePreview: preview,
   PreventiveDraft: obj({ ...command, expectedRevision: count, action: values("draft"), plan: ref("PreventivePlan") }),
   PreventiveActivate: obj({ ...command, action: values("activate"), previewHash: token,
+    confirmCommercialDeferral: { ...command.confirmed, description: "含商业延期政策时须由养护发布人显式核定" },
     confirmAutomaticWorkOrders: { ...command.confirmed, description: "草稿包含自动建单项目时须显式确认" } },
     [...Object.keys(command), "action", "previewHash"]),
   PreventiveDisable: obj({ ...command, action: values("disable") }),
   PreventiveScan: obj({ ...command, action: values("scan") }),
   PreventiveArrange: { oneOf: [obj({ ...execution, action: values("arrange"), assetId: id, assigneeId: nullable(id),
     cycles: list(pending, 32, 1),
-    control: nullable(obj({ typeCode: id, revision: count, startAt: nullable(time), plannedEndAt: nullable(time), emergency: bool })) }),
+    control: nullable(obj({ typeCode: id, revision: count, startAt: { ...nullable(time),
+      description: "留空立即办理。未来起点须符合所有项目的已发布商业延期政策，reason 为延期理由" },
+      plannedEndAt: nullable(time), emergency: bool })) }),
     obj({ ...execution, action: values("arrange"), lot, assigneeId: nullable(id), cycles: list(pending, 1, 1),
       control: { type: "object", nullable: true, enum: [null] } })] },
   PreventiveReview: obj({ ...execution, action: values("review"), workOrderId: id, submissionHash: token, results: list(result, 32, 1) }),
-  PreventiveWork: obj({ workOrderId: id, status: text, controlId: nullable(id), submissionHash: nullable(token), lotProgress,
+  PreventiveWork: obj({ workOrderId: id, status: text, controlId: nullable(id), submissionHash: nullable(token), lotProgress, deferral,
     projects: list(obj({ planId: uuid, planRevision: positive, cycleId: token, project, revision: positive, result: nullable(result),
       recordedAt: time, recordedBy: id }), 32, 1) }, ["workOrderId", "status", "controlId", "submissionHash", "projects"]),
   PreventiveExecutionReceipt: { oneOf: [obj({ status: values("unknown") }),
-    obj({ ...executionRef, status: values("committed"), workOrderId: id, controlId: nullable(id), lotProgress, acceptedNow: positive,
+    obj({ ...executionRef, status: values("committed"), workOrderId: id, controlId: nullable(id), lotProgress, acceptedNow: positive, deferral,
       cycles: list(obj({ cycleId: token, revision: positive }), 32, 1) },
       [...Object.keys(executionRef), "status", "workOrderId", "controlId", "cycles"]),
     obj({ ...executionRef, status: values("rejected"), message: text })] },
@@ -150,6 +168,7 @@ export const PREVENTIVE_OPERATIONS: ContractOperation[] = [
   endpoint("plans/{planId}/versions/{revision}", "Version", "按原修订读取养护版本", "View"),
   endpoint("operations/{operationId}", "Original", "按本人原操作号核对养护结果", "Receipt"),
   endpoint("list", "List", "按地点查询养护计划", "List", "ListInput"),
+  endpoint("schedule", "Schedule", "按地点、负责人、作业和到期营业日核对养护日程及原工单管控", "SchedulePage", "ScheduleQuery"),
   endpoint("asset-schedule", "AssetSchedule", "按单件原资产查询适用的生效养护项目和到期依据", "AssetSchedule", "AssetQuery"),
   endpoint("preview", "Preview", "核对适用对象、基线和触发条件", "Preview", "PreviewInput"),
   endpoint("draft", "Draft", "保存养护计划草稿", "Receipt", "Draft"),

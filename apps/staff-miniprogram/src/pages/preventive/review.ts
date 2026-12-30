@@ -33,7 +33,7 @@ export async function readWorkBasis(id: string, current: () => boolean) {
     const conditions = plan?.basis.projects.find(row => row.id === item.project.id)?.conditions;
     if (!plan || !conditions?.length || item.project.workType !== work.type || !/^[a-f0-9]{64}$/.test(item.cycleId)
       || !Number.isSafeInteger(item.revision) || item.revision < 1 || item.result && item.result.cycleId !== item.cycleId) throw invalid();
-    return { item, zone: plan.basis.timeZone, meter: conditions.some(row => row.kind === "meter"), text: projectText(item.project, conditions) };
+    return { item, zone: plan.basis.timeZone, meter: conditions.some(row => row.kind === "meter"), text: projectText(item.project, conditions, plan.basis.timeZone) };
   });
   const pending = projects.filter(({ item }) => !preventiveProjectComplete(view, item));
   return { work, view, projects, pending };

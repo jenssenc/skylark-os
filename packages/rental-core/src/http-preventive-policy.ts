@@ -11,6 +11,7 @@ export function preventivePermission(method: string, path: string) {
     case "/rental/v1/preventive/materials/task": return PREVENTIVE_ARRANGE;
     case "/rental/v1/preventive/materials":
     case "/rental/v1/preventive/list":
+    case "/rental/v1/preventive/schedule":
     case "/rental/v1/preventive/asset-schedule":
     case "/rental/v1/preventive/preview": return PREVENTIVE_VIEW;
     case "/rental/v1/preventive/draft": return PREVENTIVE_EDIT;
