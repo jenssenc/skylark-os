@@ -154,15 +154,18 @@ function advance(current: CrmMatter, change: ChangeCrmMatter, by: string, now: s
       next.checkAt = change.checkAt;
       // 只更新下次检查或补一条引用，不能顺带把其他未结责任消掉。
       if (change.clearBlocker) {
+        const pending = current.requests?.find(crmMatterRequestPending);
+        if (pending) throw new CrmError("state_conflict", "岗位请求 " + pending.id + "（" + pending.recipient + "）仍需追办，请逐项核原修订与依据");
+        if (current.waitingFor?.length) throw new CrmError("state_conflict", "等待 " + current.waitingFor.join("、") + " 仍未逐项核实，不能整组解除");
         if (!current.blocker || change.blocker || change.waitingFor) throw new CrmError("state_conflict", "请核对原阻碍及解除依据");
         delete next.blocker;
-        delete next.waitingFor;
       } else {
         if (change.blocker) next.blocker = change.blocker;
         if (change.waitingFor) {
-          if (!next.blocker || new Set(change.waitingFor).size !== change.waitingFor.length)
+          const waiting = [...new Set([...(current.waitingFor ?? []), ...change.waitingFor])];
+          if (waiting.length && !next.blocker || new Set(change.waitingFor).size !== change.waitingFor.length)
             throw new CrmError("state_conflict", "等待原因须有实际阻碍，且不能重复");
-          next.waitingFor = change.waitingFor.length ? change.waitingFor : undefined;
+          next.waitingFor = waiting.length ? waiting : undefined;
         }
       }
       if (change.reference) {
@@ -198,8 +201,9 @@ function advance(current: CrmMatter, change: ChangeCrmMatter, by: string, now: s
       break;
     case "resolve": {
       if (active) throw new CrmError("state_conflict", "对客承诺尚未处置，不能结案");
-      if (current.requests?.some(item => !item.disposition)) throw new CrmError("state_conflict", "仍有岗位请求需要追办或核原结果，不能结案");
-      if (current.blocker || current.waitingFor?.length) throw new CrmError("state_conflict", "请先核对未结阻碍和后续去向");
+      const pending = current.requests?.find(crmMatterRequestPending);
+      if (pending) throw new CrmError("state_conflict", "岗位请求 " + pending.id + "（" + pending.recipient + "，原修订 " + pending.source.revision + "）仍待追办或核必需原结果，不能结案");
+      if (current.blocker || current.waitingFor?.length) throw new CrmError("state_conflict", "请先核对未结阻碍和后续去向" + (current.waitingFor?.length ? "：" + current.waitingFor.join("、") : ""));
       const refs = crmMatterReferences(current), reviews = change.references ?? [];
       const byReference = new Map(reviews.map(item => [item.kind + ":" + item.reference, item.revision]));
       if (byReference.size !== reviews.length || refs.length !== reviews.length

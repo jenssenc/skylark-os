@@ -4,7 +4,7 @@ import { useAdminSession } from "@rental-os/platform-admin/runtime";
 import { ActionButton, Alert, Button, Checkbox, Input, Modal, Select } from "@rental-os/platform-admin/ui";
 import { UnsavedChangesGuard, useLocale } from "@rental-os/platform-admin/core";
 import { CreateCrmMattersSchema, ChangeCrmMatterSchema, CrmTimeZoneSchema, type CrmMatter, type ChangeCrmMatter,
-  crmMatterReferences, type CrmMatterScope, type CrmMatterTask } from "@rental-os/crm-core/contracts";
+  crmMatterReferences, crmMatterRequestPending, type CrmMatterScope, type CrmMatterTask } from "@rental-os/crm-core/contracts";
 import { MatterTaskChoice } from "./customer-matter-tasks";
 import { MatterTaskReview } from "./customer-matter-task-review";
 import { MatterBusinessChoice } from "./customer-matter-business";
@@ -255,14 +255,18 @@ export function MatterEditor({ edit, scope, busy, issue, disabled, commitmentsAv
           "The response commitment remains in effect. Record an agreed deadline change separately.")}</p>}
       {action === "create" && items.length < 10 && <Button disabled={locked} onClick={() => setItems([...items, blank()])}>{t("从这次沟通再拆一项", "Add another request from this conversation")}</Button>}
       {action === "progress" && <>
-        {row?.blocker && <Checkbox checked={clearBlocker} disabled={locked} onChange={event => setClearBlocker(event.target.checked)}>
-          {t("原阻碍已全部解除，保留下方依据", "All blockers cleared. Record evidence below.")}</Checkbox>}
+        {row?.blocker && !row.waitingFor?.length && !row.requests?.some(crmMatterRequestPending) &&
+          <Checkbox checked={clearBlocker} disabled={locked} onChange={event => setClearBlocker(event.target.checked)}>
+            {t("没有分项等待，解除本段阻碍说明并保留依据", "No outstanding waits. Clear this blocker note with evidence.")}</Checkbox>}
         {!clearBlocker && <>
-          <label className="crm-uxd-field"><span>{t("正在等待（可多选）", "Waiting for")}</span>
-            <Select<typeof waiting> mode="multiple" disabled={locked} value={waiting} onChange={setWaiting}
-              options={Object.entries(waitingNames).map(([value, [cn, en]]) => ({ value, label: t(cn, en) }))} /></label>
+          <label className="crm-uxd-field"><span>{t("已有等待保留，可补记其他等待", "Existing waits are kept. Add other waits as needed.")}</span>
+            <Select<typeof waiting> mode="multiple" disabled={locked} value={waiting}
+              onChange={value => setWaiting([...new Set([...(row?.waitingFor ?? []), ...value])])}
+              options={Object.entries(waitingNames).map(([value, [cn, en]]) => ({ value, label: t(cn, en), disabled: row?.waitingFor?.includes(value as typeof waiting[number]) }))} /></label>
           {field(t("当前阻碍及待核内容", "Blockers and outstanding checks"), blocker, setBlocker)}
           {waiting.length > 0 && <p>{t("等待期间仍按原承诺计时。", "Waiting does not extend the agreed deadline.")}</p>}
+          {(row?.waitingFor?.length || row?.requests?.some(crmMatterRequestPending)) && <p>{t("只改检查时间或清空本次选择均保留原等待。岗位原请求沿分项核原结果、撤回或独立解决，不能整组解除。",
+            "Changing the check time or clearing this selection keeps existing waits. Review each original team request separately for its result, withdrawal or independent resolution.")}</p>}
         </>}
       </>}
       {["progress", "correct", "reopen", "reschedule"].includes(action) && field(clearBlocker ? t("解除阻碍的依据", "Evidence that blockers cleared")

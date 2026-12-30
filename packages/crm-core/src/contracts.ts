@@ -4,7 +4,7 @@ import { CrmIdSchema, CrmMemberIdSchema, CrmRevisionSchema, CrmTimeZoneSchema } 
 export { CrmIdSchema, CrmMemberIdSchema, CrmRevisionSchema, CrmTimeZoneSchema } from "./contract-values";
 
 export const CRM_CORE_ID = "crm";
-export const CRM_CORE_VERSION = "0.24.0";
+export const CRM_CORE_VERSION = "0.24.1";
 export const CRM_MATTER_DATA_VERSION = "0.18.0";
 export const CRM_HANDOFF_DATA_VERSION = "0.19.0";
 export const CRM_MATTER_BUSINESS_DATA_VERSION = "0.20.0";
