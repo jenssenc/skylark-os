@@ -52,6 +52,10 @@
 
 [单对象只读委托](src/delegation/read-mandates.ts)复用上述原账。Core 提供技能、对象取数和摘要复核，宿主提供登录及后台主体、商业准入、配置与生命周期。[巡检](src/delegation/read-watch.ts)在同一事务核实原派发键、任务和本期实际调用。未决派发跨期保留，已失去对象读权的成员仅可按原委托读权回查控制记录和停止委托。
 
+宿主沿[企业配置](../platform-core-host/src/platform-core-ai-configuration.ts)的 `readWatchConfiguration` 传递完整的只读巡检配置。本人用原会话，后台用同一事务签发的只读委托。管理员可通过[原变更合同](../core-contracts/src/ai.ts)设置 `delegationEscalation`：岗位须在本租户启用，期限按首次应处理时刻起算，顺序递增。已有顺序须随配置提交，明确传 `null` 才清除。升级岗位不参与技能分配，成员目录和委托列表均不返回名单。
+
+首次受理分别固定巡检限制修订和升级来源修订 `escalationRevision`。不得同时使用巡检政策和模板两套升级顺序。岗位失效、升级修订或顺序改变后不能恢复或新派发；原操作仍按原键和当前读权核对。非巡检消费者可继续只取自己的模板版本、摘要和修订。
+
 [生效政策](src/delegation/mandate-policy.ts)由 `selectPolicyIn` 在首次受理时从原企业来源选取，随原委托定义固化修订、摘要及适用条件，控制回执仍引用原定义摘要。原委托修订、企业政策修订和模板版本分别核对。同键回放及历史覆盖不取当前政策替换。当前限制可以收窄次数；时区或计划变更时保留原窗口并停止受影响的新派发。缺新政策不妨碍按原权限暂停、撤销或查询收据。
 
 `ReadMandatePolicy.continuity` 为已登记的触发提供 IANA 时区、按计划 ID 选取的日历、事件补查时限及可选升级顺序。旧只读计划保留北京时间每日或工作日 09:00 和 15 小时补查；旧事件按原重放期限。新计划须显式提供原日历条件。`delegationCalendar` 交原自动化预览和到期计算，`delegationCatchUpDeadline` 对业务事件取企业和来源两者较早截止。`delegationEscalationDeadlines` 按首次应处理时刻和各级累计分钟计算；缺升级依据返回 null，不产生通知、接手或办理权。

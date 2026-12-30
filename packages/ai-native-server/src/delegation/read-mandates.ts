@@ -10,7 +10,7 @@ import { CoreReadMandateDraftSchema, type CoreCreateReadMandateSchema, type Core
   type CoreReadWakeupReceiptSchema, type CoreReadWakeupPageSchema, type CoreReadMandatePageSchema } from '@rental-os/core-contracts/ai';
 import type { PlatformPrincipalAuthority, PlatformPrincipalLease } from '@rental-os/platform-server/principal';
 import { createDelegationMandateService, type DelegationManagementActor } from './delegation-mandate.service';
-import { selectReadMandatePolicy, watchCallLimit, type ReadMandatePolicy } from './mandate-policy';
+import { selectReadMandatePolicy, watchCallLimit, type ReadMandatePolicy, type WatchConfiguration } from './mandate-policy';
 import { createPrismaDelegationMandateStore, readDelegationWakeupRecord } from './prisma-delegation-mandate.store';
 import type { AiTaskTransactionBoundary } from '../task-transactions';
 import { createReadWatchLedger, startReadWatch, watchOccupancy, watchRecordSelect, watchWakeups,
@@ -38,7 +38,7 @@ export interface ReadMandateOptions<Request, Fact extends ReadWatchFact> {
 interface MandatesService<Request> {
   watch?: ReadWatchLifecycle;
   listMandates(request: Request, principal: Principal, query: z.infer<typeof CoreReadMandateQuerySchema>):
-    Promise<z.infer<typeof CoreReadMandatePageSchema> & { watchPolicy?: ReadMandatePolicy }>;
+    Promise<z.infer<typeof CoreReadMandatePageSchema> & { watchPolicy?: Pick<ReadMandatePolicy, 'revision' | 'limits'> }>;
   createMandate(request: Request, principal: Principal, command: z.infer<typeof CoreCreateReadMandateSchema>):
     Promise<z.infer<typeof CoreCreateReadMandateReceiptSchema>>;
   mandateCreation(request: Request, principal: Principal, operationId: string): Promise<z.infer<typeof CoreReadMandateCreationLookupSchema>>;
@@ -84,7 +84,7 @@ function projectWakeupRow(row: Prisma.SystemParameterSetGetPayload<{ select: typ
 }
 
 type WatchAccess = { available: false; reason: string }
-  | { available: true; templateVersion: string; templateDigest: string; rolePolicyDigest: string };
+  | { available: true; config: WatchConfiguration; rolePolicyDigest: string };
 
 // 企业可以在本期中途收紧上限。恢复与详情都须扣除整期原用量，暂停不会刷新额度。
 function hasWatchCalls(usage: WatchUsage, ceiling: number) {
@@ -171,7 +171,7 @@ export function createReadMandates<Request, Fact extends ReadWatchFact>(input: R
     const lastRound = head && latest ? (await watchReceipt(tx, mandate, latest.eventKey, observation, head))?.round ?? null : null;
     const pending = usage.pendingUnknown || coverage === null || rows.length !== recentWakeups.length
       || recentWakeups.some(item => item.disposition === 'reconcile_required') || !!head && !lastRound;
-    const effectivePeriodCalls = policy ? watchCallLimit(policy, mandate) : 0;
+    const effectivePeriodCalls = policy && current.available ? watchCallLimit(policy, mandate, current.config) : 0;
     const trigger = mandate.triggerAllowlist[0];
     const paused = mandate.status === 'paused';
     let waitState: MandateItem['waitState'] = 'stopped';
@@ -183,10 +183,10 @@ export function createReadMandates<Request, Fact extends ReadWatchFact>(input: R
     else if (!policy) nextWakeupSummary = '企业巡检限制暂时无法核对';
     else if (trigger.kind === 'schedule' && !policy.limits.schedule) nextWakeupSummary = '企业已停用定时巡检';
     else if (trigger.kind === 'domain_event' && !policy.limits.domainEvent) nextWakeupSummary = '企业已停用业务事件巡检';
-    else if (!effectivePeriodCalls) nextWakeupSummary = policy.limits.periodCalls[mandate.budget.periodWindow] === 0
-      ? '企业已将所选预算周期的次数上限设为零' : '当前政策与原委托不符，请核对原巡检时区和生效条件';
     else if (!current.available) nextWakeupSummary = current.reason;
-    else if (current.templateVersion !== mandate.presetRef.templateVersion || current.templateDigest !== mandate.presetRef.templateDigest)
+    else if (!effectivePeriodCalls) nextWakeupSummary = policy.limits.periodCalls[mandate.budget.periodWindow] === 0
+      ? '企业已将所选预算周期的次数上限设为零' : '当前政策与原委托不符，请核对巡检时区、升级设置和生效条件';
+    else if (current.config.templateVersion !== mandate.presetRef.templateVersion || current.config.templateDigest !== mandate.presetRef.templateDigest)
       nextWakeupSummary = '巡检技能版本已变化，请核对当前技能与原委托';
     else if (current.rolePolicyDigest !== mandate.principal.rolePolicyDigest) nextWakeupSummary = '成员授权或数据范围已变化，请核对原委托';
     else if (!observation?.eligible) nextWakeupSummary = '请核对原委托对象、业务依据与读取权限';
@@ -248,10 +248,12 @@ export function createReadMandates<Request, Fact extends ReadWatchFact>(input: R
       reason = '请核对企业巡检权益和有效期';
       await input.entitlementOn(tx, principal.tenantId);
       reason = '请核对岗位巡检技能和只读能力设置';
-      const { templateVersion, templateDigest } = await watch.configuration(tx);
+      const config = await watch.configuration(tx);
+      if (config.delegationEscalation && 'unavailable' in config.delegationEscalation)
+        return { available: false, reason: '请核对企业巡检升级岗位的启用状态' };
       reason = '请核对当前成员的巡检权限和业务准入';
       await lease.revalidate();
-      return { available: true, templateVersion, templateDigest, rolePolicyDigest: roleDigest(await signed.revalidate()) };
+      return { available: true, config, rolePolicyDigest: roleDigest(await signed.revalidate()) };
     } catch { return { available: false, reason }; }
   }
 
@@ -260,24 +262,26 @@ export function createReadMandates<Request, Fact extends ReadWatchFact>(input: R
       withTransaction: work => held ? work(held) : db.$transaction(work, transactionOptions) });
   }
   function delegationFor(tenantId: string, store = storeFor(tenantId),
-    background?: { verify(mandate: AiDelegationMandateDraft): Promise<void>; effectivePeriodCalls: number }) {
+    background?: { verify(mandate: AiDelegationMandateDraft): Promise<void>; effectivePeriodCalls: number },
+    creation?: WatchConfiguration) {
     return createDelegationMandateService<Tx>({
       store,
       clock: () => clock().toISOString(),
       budgetUsage: {
         async readPeriodUsageIn(tx, { mandate, now }) {
           // 后台轮次与本次企业限制同在持有租户锁的事务里。仅复用限制，每次仍重读原账。
-          const effectivePeriodCalls = background?.effectivePeriodCalls ?? watchCallLimit(await readWatchPolicyOn(tx, tenantId), mandate);
+          const effectivePeriodCalls = background?.effectivePeriodCalls
+            ?? watchCallLimit(await readWatchPolicyOn(tx, tenantId), mandate, await watch?.configuration(tx));
           const usage = await readWatchUsage(tx, mandate, new Date(now));
           return { ...usage, effectivePeriodCalls };
         }
       },
       authority: {
         async selectPolicyIn(tx, mandate) {
-          if (background || tenantId !== mandate.tenantId || !watchable(mandate)) return null;
+          if (background || !creation || tenantId !== mandate.tenantId || !watchable(mandate)) return null;
           try {
             const policy = await readWatchPolicyOn(tx, tenantId);
-            return selectReadMandatePolicy(policy, mandate);
+            return selectReadMandatePolicy(policy, mandate, creation);
           } catch { return null; }
         },
         async authorizeManagementIn(tx, request) {
@@ -322,7 +326,8 @@ export function createReadMandates<Request, Fact extends ReadWatchFact>(input: R
               await background.verify(mandate);
             } else {
               const policy = await readWatchPolicyOn(tx, tenantId);
-              const ceiling = watchCallLimit(policy, mandate);
+              const config = await watch.configuration(tx);
+              const ceiling = watchCallLimit(policy, mandate, config);
               // 创建时必须完全符合用户确认的预算。存量委托保留原定义，每轮取更低的当前上限。
               if (!ceiling || mandate.revision === 1 && (mandate.policy?.revision !== policy.revision
                 || ceiling < mandate.budget.period.maxCalls))
@@ -332,7 +337,6 @@ export function createReadMandates<Request, Fact extends ReadWatchFact>(input: R
               if (usage && !hasWatchCalls(usage, ceiling)) return { allowed: false, reason: 'policy_tightened' };
               const principal = { tenantId, subjectId: mandate.principal.userId, audience: 'operator' as const };
               const lease = await principals.lock(tx, principal, tenantId);
-              const config = await watch.configuration(tx);
               const observation = await reader.readOn(tx, principal, mandate.target.objectId);
               const user = await lease.revalidate();
               if (usage?.available && clock().getTime() >= Date.parse(usage.period.end))
@@ -389,7 +393,10 @@ export function createReadMandates<Request, Fact extends ReadWatchFact>(input: R
         const lease = await input.authorize(tx, held, actor, 'run');
         await lease.revalidate();
       },
-      async limit(tx, mandate, signed) { return watchCallLimit(await readWatchPolicyOn(tx, mandate.tenantId, signed), mandate); },
+      async limit(tx, mandate, signed, config) {
+        const policy = await readWatchPolicyOn(tx, mandate.tenantId, signed);
+        return watchCallLimit(policy, mandate, config);
+      },
       service: (tenantId, tx, verify, effectivePeriodCalls) =>
         delegationFor(tenantId, storeFor(tenantId, tx), { verify, effectivePeriodCalls }) }),
     listMandates(request, principal, query) {
@@ -425,7 +432,7 @@ export function createReadMandates<Request, Fact extends ReadWatchFact>(input: R
         }
         await lease.revalidate();
         return { items, nextCursor: encodeCursor(page.next), checkedAt: now.toISOString(), hostReady: true, watchEnabled,
-          ...(watchPolicy && current.available && { watchPolicy }) };
+          ...(watchPolicy && current.available && { watchPolicy: { revision: watchPolicy.revision, limits: watchPolicy.limits } }) };
       }, transactionOptions));
     },
     createMandate(request, principal, command) {
@@ -441,7 +448,7 @@ export function createReadMandates<Request, Fact extends ReadWatchFact>(input: R
         if (!existing && Date.parse(command.expiresAt) <= clock().getTime())
           return { status: 'rejected' as const, reason: 'invalid_command' };
         const rolePolicyDigest = roleDigest(current);
-        const result = await delegationFor(principal.tenantId, store).createMandate(managementActor(principal), {
+        const result = await delegationFor(principal.tenantId, store, undefined, config).createMandate(managementActor(principal), {
           contractVersion: AI_DELEGATION_MANDATE_VERSION,
           operationId: command.operationId,
           mandateId,

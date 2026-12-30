@@ -220,15 +220,7 @@ export function composeRentalApplication<Binding = never, Additional = unknown>(
       },
       async readWatchConfiguration(tx, preset, capability, delegated) {
         const reference = { coreId: item.coreId, presetId: preset.presetId, templateVersion: preset.templateVersion };
-        const selected = delegated ? await aiConfiguration.readDelegatedRestrictions(tx, reference, delegated)
-          : await aiConfiguration.readMemberRestrictions(tx, reference);
-        const matches = (ref: typeof capability) => ref.id === capability.id && ref.version === capability.version;
-        const read = selected.capabilities.find(matches);
-        if (selected.preset.conversationScene || read?.effectLevel !== "read" || read.approvalPolicy !== "none"
-          || !read.scopeKinds.includes("tenant") || selected.limits.requireApprovalFor.some(matches))
-          throw new ForbiddenException("当前技能不支持委托核对");
-        return { templateVersion: selected.preset.version, templateDigest: selected.configuration.templateDigest,
-          configurationRevision: selected.configuration.revision, resourceLimits: selected.limits.resourceLimits };
+        return aiConfiguration.readWatchConfiguration(tx, reference, capability, delegated);
       },
       async requireApproval(tx, preset, action, receipt, source) {
         const selected = await aiConfiguration.readMemberRestrictions(tx, { coreId: item.coreId,

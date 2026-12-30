@@ -12,7 +12,7 @@ import {
   type CoreOpenApiContribution, type CoreServerContribution
 } from "@rental-os/core-contracts";
 import type { CoreTransaction, CoreScopeReference } from "@rental-os/core-contracts";
-import type { CoreAiCapabilityReference, CoreAiContribution, CoreAiConversationBinding } from "@rental-os/core-contracts/ai";
+import type { CoreAiCapabilityReference, CoreAiContribution, CoreAiConversationBinding, CoreAiReadWatchConfiguration } from "@rental-os/core-contracts/ai";
 import { CORE_ARCHIVE_LIMITS, matchesInstalledCoreArchive } from "@rental-os/core-contracts/archive";
 import { corePrismaMigrationName } from "@rental-os/core-contracts/deployment";
 import { requireCorePackagePin } from "@rental-os/core-contracts/install";
@@ -48,9 +48,7 @@ export interface RentalHostCoreContext {
     readWatchConfiguration?(tx: RentalDatabaseTransaction, preset: { presetId: string; templateVersion: string },
       capability: CoreAiCapabilityReference,
       delegated?: import("@rental-os/platform-server/principal").PlatformPrincipalLease):
-      Promise<Pick<CoreAiConversationBinding, "templateVersion" | "templateDigest" | "configurationRevision"> & {
-        resourceLimits: Readonly<Record<string, number>>;
-      }>;
+      Promise<CoreAiReadWatchConfiguration>;
     /** 仅同宿主原经营空间投影，供已发布知识按空间 ACL 逐次核权，不向租户任务透传空间权限。 */
     workspacePrincipal?: {
       resolveOn(tx: RentalDatabaseTransaction, subject: { tenantId: string; actorId: string }, workspaceId: string): Promise<{

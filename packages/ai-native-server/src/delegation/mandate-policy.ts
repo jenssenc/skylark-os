@@ -1,6 +1,7 @@
 /** 委托沿原自动化日历核对计划。这里只还原生效条件和预算边界，
  * 不创建作业，不推进事件游标，也不授予角色、派发或结算权限。 */
 import { parseAutomationSchedule } from '@rental-os/platform-server/automation';
+import { CoreAiDelegationEscalationSchema, type CoreAiReadWatchConfiguration } from '@rental-os/core-contracts/ai';
 import { requestFingerprint as hash } from '@rental-os/platform-contracts/request-fingerprint';
 import { isValidDelegationPolicyDraft, type AiDelegationMandateDraft as Mandate,
   type AiDelegationPolicyDraft as Policy } from '@rental-os/platform-contracts/ai-delegation-mandate';
@@ -96,9 +97,27 @@ export function delegationBudgetPeriod(m: Mandate, now: Date) {
   return { start: edge(-1), end: edge(1) };
 }
 
+// 旧宿主只提供模板绑定，不能据此生成升级岗位。新宿主须在同一事务读取原分配及启用岗位。
+export type WatchConfiguration = Pick<CoreAiReadWatchConfiguration, 'templateVersion' | 'templateDigest'>
+  & Partial<Pick<CoreAiReadWatchConfiguration, 'configurationRevision' | 'delegationEscalation'>>;
+
+function escalationTerms(m: Mandate, policy: ReadMandatePolicy, config?: WatchConfiguration) {
+  const supplied = policy.continuity?.escalation;
+  if (config?.delegationEscalation === undefined) return supplied === undefined ? {} : { escalation: supplied };
+  const source = config.delegationEscalation, capability = m.allowedCapabilities[0];
+  if (!source || 'unavailable' in source || supplied !== undefined || source.tenantId !== m.tenantId || source.subjectId !== m.principal.userId
+    || source.coreId !== m.presetRef.coreId || source.presetId !== m.presetRef.presetId
+    || source.templateVersion !== m.presetRef.templateVersion || config.templateVersion !== source.templateVersion
+    || config.templateDigest !== m.presetRef.templateDigest || m.allowedCapabilities.length !== 1
+    || source.capability.id !== capability.id || source.capability.version !== capability.version
+    || config.configurationRevision === undefined || !Number.isSafeInteger(config.configurationRevision)
+    || config.configurationRevision < 1) throw unavailable();
+  return { escalation: CoreAiDelegationEscalationSchema.parse(source.levels), escalationRevision: config.configurationRevision };
+}
+
 /** Only a trusted policy reader supplies these terms. The ceiling confirmed by
  * the member is already in the immutable mandate's budget. */
-export function selectReadMandatePolicy(policy: ReadMandatePolicy, m: Mandate): Policy {
+export function selectReadMandatePolicy(policy: ReadMandatePolicy, m: Mandate, config?: WatchConfiguration): Policy {
   const { revision, limits, continuity } = policy;
   const trigger = m.triggerAllowlist[0];
   if (m.triggerAllowlist.length !== 1 || !Number.isSafeInteger(revision) || revision < 0) throw unavailable();
@@ -114,7 +133,7 @@ export function selectReadMandatePolicy(policy: ReadMandatePolicy, m: Mandate): 
   }
   const terms = { timeZone, ...(schedule && { schedule }),
     ...(trigger.kind === 'domain_event' && continuity?.eventCatchUpHours !== undefined && { eventCatchUpHours: continuity.eventCatchUpHours }),
-    ...(continuity?.escalation !== undefined && { escalation: continuity.escalation }) };
+    ...escalationTerms(m, policy, config) };
   const selected = structuredClone({ ...terms, revision,
     sourceHash: hash({ tenantId: m.tenantId, preset: m.presetRef, trigger, revision, terms,
       enabled: trigger.kind === 'schedule' ? limits.schedule : limits.domainEvent, window: m.budget.periodWindow, ceiling }) });
@@ -126,16 +145,19 @@ export function selectReadMandatePolicy(policy: ReadMandatePolicy, m: Mandate): 
 
 /** Changed limits narrow today's admission. A new calendar or escalation path
  * cannot silently change the mandate or start a new accounting period. */
-export function watchCallLimit(policy: ReadMandatePolicy, m: Mandate) {
+export function watchCallLimit(policy: ReadMandatePolicy, m: Mandate, config?: WatchConfiguration) {
   try {
     const trigger = m.triggerAllowlist[0];
     const { limits } = policy;
     if ((trigger.kind === 'schedule' ? limits.schedule : limits.domainEvent) !== true) return 0;
-    const selected = selectReadMandatePolicy(policy, m);
+    const selected = selectReadMandatePolicy(policy, m, config);
     if (m.policy) {
       const { revision, sourceHash, ...original } = m.policy;
       const { revision: current, sourceHash: digest, ...terms } = selected;
       if (current < revision || current === revision && digest !== sourceHash || hash(original) !== hash(terms)) return 0;
+    } else if (selected.escalation) {
+      // 没有固化升级对象的历史委托不能继承今天新增的岗位和期限。
+      return 0;
     } else if (policy.continuity !== undefined) {
       const { revision: _, sourceHash: __, ...old } = selectReadMandatePolicy({ revision: policy.revision, limits }, m);
       if (selected.timeZone !== old.timeZone || hash(selected.schedule ?? null) !== hash(old.schedule ?? null)

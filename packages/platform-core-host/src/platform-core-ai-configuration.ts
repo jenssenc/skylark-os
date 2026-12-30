@@ -1,14 +1,15 @@
 /** 标准能力模板的企业管理与原事务内的成员约束读取。
  * 配置不是执行许可；对象/用途/审批、Runtime资源、Gateway与Core提交仍须各原权威核验。 */
 import { join, sqltag as sql } from "@prisma/client/runtime/library";
-import { BadRequestException } from "@nestjs/common";
+import { BadRequestException, ForbiddenException } from "@nestjs/common";
 import { CoreAccessError, type CoreDeployedCatalogue, type CoreDeploymentAvailability } from "@rental-os/core-host";
 import type { CoreHostSqlClient } from "@rental-os/core-host/postgres";
 import { CoreIdSchema, CoreScopeReferenceSchema, TenantCoreGrantSchema, type CorePrincipal, type CoreScopeReference } from "@rental-os/core-contracts";
 import { ChangeCoreAiTenantConfigurationSchema, CoreAiPresetReferenceSchema, CoreAiConfigurationOperationQuerySchema,
   CoreAiConversationBindingSchema, CoreAiToolReferenceSchema, type CoreAiConversationBinding,
   recoverableCoreAiCapabilities, resolveCoreAiPreset, type CoreAiPresetReference, type CoreAiContribution, type CoreAiConfigurationObservation,
-  type CoreAiCapabilityReference, type CoreAiTenantConfiguration } from "@rental-os/core-contracts/ai";
+  CoreAiCapabilityReferenceSchema, type CoreAiCapabilityReference, type CoreAiTenantConfiguration,
+  type CoreAiReadWatchConfiguration } from "@rental-os/core-contracts/ai";
 import type { SystemUserRow } from "@rental-os/platform-contracts";
 import type { AiExecutionContext } from "@rental-os/platform-contracts/ai-gateway";
 import { requestFingerprint } from "@rental-os/platform-contracts/request-fingerprint";
@@ -118,20 +119,23 @@ export function composePlatformCoreAiConfiguration<Tx extends PlatformCoreTransa
     const grant = TenantCoreGrantSchema.parse({ ...rows[0], revision: Number(rows[0].revision), tenantId, coreId });
     if (enabling && grant.state !== "enabled") throw denied();
   };
-  const requireAssignees = async (transaction: Tx, tenantId: string, assignees: CoreAiTenantConfiguration["assignees"]) => {
+  const recipientsActive = async (transaction: Tx, tenantId: string, assignees: CoreAiTenantConfiguration["assignees"],
+    escalation: CoreAiTenantConfiguration["delegationEscalation"]) => {
     // Tenant父锁已串行化公共成员/角色管理；仍按精确原ID核归属，不用行数代替身份比较。
     const users = assignees.users.length ? await transaction.$queryRaw<Array<{ id: string }>>(sql`
       SELECT "id" FROM "User" WHERE "tenantId"=${tenantId} AND "id" IN (${join(assignees.users)})
         AND "isActive"=TRUE AND "isSaasAdmin"=FALSE ORDER BY "id" FOR SHARE`) : [];
-    const roles = assignees.roles.length ? await transaction.$queryRaw<Array<{ id: string }>>(sql`
-      SELECT "id" FROM "Role" WHERE "tenantId"=${tenantId} AND "id" IN (${join(assignees.roles)})
+    // 仅合并本次锁定的角色集合；接收升级不改变原分配，也不授予任何工具权限。
+    const roleIds = [...new Set([...assignees.roles, ...(escalation ?? []).map(level => level.roleId)])];
+    const roles = roleIds.length ? await transaction.$queryRaw<Array<{ id: string }>>(sql`
+      SELECT "id" FROM "Role" WHERE "tenantId"=${tenantId} AND "id" IN (${join(roleIds)})
         AND "isActive"=TRUE ORDER BY "id" FOR SHARE`) : [];
     const matches = (rows: Array<{ id: string }>, ids: string[]) => {
       if (!Array.isArray(rows) || rows.length !== ids.length) return false;
       const found = new Set(rows.map(row => row.id));
       return ids.every(id => found.has(id));
     };
-    if (!matches(users, assignees.users) || !matches(roles, assignees.roles)) throw denied();
+    return matches(users, assignees.users) && matches(roles, roleIds);
   };
 
   // 员工发现与逐调用限制共用一条身份/权限路径；一个Core目录只读两次原权限和一次启用角色。
@@ -180,7 +184,8 @@ export function composePlatformCoreAiConfiguration<Tx extends PlatformCoreTransa
     const allowed = effective.capabilities.filter(capability => capability.permissions.every(permitted));
     const available = recoverableInDeclaredScopes(allowed);
     if (!available.length) return undefined;
-    return { ...effective, configuration, capabilities: available, limits: { ...effective.limits,
+    const { delegationEscalation: _roles, ...memberConfiguration } = configuration;
+    return { ...effective, configuration: memberConfiguration, capabilities: available, limits: { ...effective.limits,
       capabilities: available.map(({ id, version }) => ({ id, version })) } };
   };
   type MemberSelection = NonNullable<ReturnType<typeof memberSelection>>;
@@ -197,7 +202,7 @@ export function composePlatformCoreAiConfiguration<Tx extends PlatformCoreTransa
     const selection = memberSelection(context, reference, configuration);
     if (!selection) throw denied();
     await revalidateSelections(context, [selection]);
-    return { actor: context.actor, selection };
+    return { actor: context.actor, selection, escalation: configuration?.delegationEscalation };
   };
   const conversationRestrictions = async (transaction: Tx, value: unknown) => {
     // 绑定只来自原会话持久记录。NULL/缺失不能重新捕获当前模板冒充旧会话的绑定。
@@ -351,8 +356,11 @@ export function composePlatformCoreAiConfiguration<Tx extends PlatformCoreTransa
         const current = await store.current();
         if ((current?.revision ?? 0) !== change.expectedRevision)
           throw new CoreAccessError("revision_conflict", "工作能力配置修订已变化，请先读取当前记录");
+        if (current?.delegationEscalation && change.delegationEscalation === undefined)
+          throw new BadRequestException("请保留当前委托升级政策，或明确清除后再保存");
         // 紧急停用只翻转原开关，保留原配置/版本；缺模板、授权过期或分配对象失效不能挡住止损。
         if (!change.enabled && current && requestFingerprint(change.assignees) === requestFingerprint(current.assignees)
+          && requestFingerprint(change.delegationEscalation ?? null) === requestFingerprint(current.delegationEscalation ?? null)
           && requestFingerprint(change.restrictions) === requestFingerprint(current.restrictions))
           return store.save(current, change, current.templateDigest);
         const reference = { coreId: change.coreId, presetId: change.presetId, templateVersion: change.templateVersion };
@@ -368,7 +376,7 @@ export function composePlatformCoreAiConfiguration<Tx extends PlatformCoreTransa
         }
         catch { throw new BadRequestException("企业配置只能收紧模板公开的工具、范围、模型、资源和审批要求，且须保留原结果核对能力"); }
         await requireGrant(transaction, actor.tenantId, change.coreId);
-        await requireAssignees(transaction, actor.tenantId, change.assignees);
+        if (!await recipientsActive(transaction, actor.tenantId, change.assignees, change.delegationEscalation)) throw denied();
         return store.save(current, change, selected.digest);
       });
     },
@@ -382,6 +390,26 @@ export function composePlatformCoreAiConfiguration<Tx extends PlatformCoreTransa
     async readDelegatedRestrictions(transaction: Tx, value: unknown, lease: PlatformPrincipalLease) {
       if (!lease || !isDelegatedOperatorRead(transaction, lease)) throw denied();
       return (await memberRestrictions(transaction, CoreAiPresetReferenceSchema.parse(value), lease)).selection;
+    },
+    /** 由宿主的只读巡检装配调用。按当前业务准入核模板和能力后，原事务再锁定升级岗位。 */
+    async readWatchConfiguration(transaction: Tx, value: unknown, tool: unknown,
+      lease?: PlatformPrincipalLease): Promise<CoreAiReadWatchConfiguration> {
+      if (lease !== undefined && (!lease || !isDelegatedOperatorRead(transaction, lease))) throw denied();
+      const reference = CoreAiPresetReferenceSchema.parse(value);
+      const { actor, selection, escalation } = await memberRestrictions(transaction, reference, lease);
+      const capability = CoreAiCapabilityReferenceSchema.safeParse(tool).data;
+      if (!capability) throw new ForbiddenException("当前技能不支持委托核对");
+      const matches = (item: CoreAiCapabilityReference) => item.id === capability.id && item.version === capability.version;
+      const read = selection.capabilities.find(matches);
+      if (selection.preset.conversationScene || read?.effectLevel !== "read" || read.approvalPolicy !== "none"
+        || !read.scopeKinds.includes("tenant") || selection.limits.requireApprovalFor.some(matches))
+        throw new ForbiddenException("当前技能不支持委托核对");
+      const config = { templateVersion: selection.preset.version, templateDigest: selection.configuration.templateDigest,
+        configurationRevision: selection.configuration.revision, resourceLimits: selection.limits.resourceLimits };
+      if (!escalation) return config;
+      const active = await recipientsActive(transaction, actor.tenantId, { users: [], roles: [] }, escalation);
+      return { ...config, delegationEscalation: active ? { ...reference, tenantId: actor.tenantId, subjectId: actor.subjectId,
+        capability, levels: escalation } : { unavailable: true } };
     },
     /** 仅原会话创建器调用，并在同一Native事务持久保存返回绑定；无独立保存或改绑接口。
      * 原操作重放先读原收据，不调用本方法重新选模板。不会写配置表或新增执行账。 */

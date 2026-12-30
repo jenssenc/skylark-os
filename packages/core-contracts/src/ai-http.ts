@@ -3,6 +3,7 @@
 import { z } from "zod";
 import { CoreIdSchema } from "./manifest";
 import { CoreAiPresetSchema, CoreAiCapabilityReferenceSchema, CoreAiPresetReferenceSchema, ChangeCoreAiTenantConfigurationSchema,
+  CoreAiDelegationEscalationSchema,
   CoreAiTenantConfigurationSchema, CoreAiConfigurationOperationQuerySchema, CoreAiConfigurationObservationSchema,
   CoreAiConfigurationListQuerySchema, CoreAiConfigurationListSchema } from "./ai";
 import { coreOpenApiSchema } from "./schema";
@@ -60,6 +61,8 @@ export function coreAiConfigurationHttpPolicy(method: string, path: string) {
 function schema(value: z.ZodTypeAny): Record<string, unknown> {
   if (value instanceof z.ZodEffects) {
     const original = value.innerType();
+    if (value === CoreAiDelegationEscalationSchema) return { ...schema(original), uniqueItems: true,
+      description: "同租户启用岗位不重复，分钟数从首次应处理时刻起严格递增。传 null 清除，不授予执行权。" };
     if (original instanceof z.ZodArray) return { ...schema(original), uniqueItems: true,
       description: "集合不得重复；非空、精确版本引用及模板上限由服务端正式合同核验。" };
     if (original instanceof z.ZodRecord) return { ...schema(original), maxProperties: 32 };

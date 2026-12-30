@@ -79,6 +79,8 @@ export interface AiDelegationBudgetPolicyDraft {
  * not authorize a notification or a handover. Deadlines share one origin. */
 export interface AiDelegationPolicyDraft {
   revision: number;
+  /** 企业模板与委托限额独立改版。只在升级顺序来自企业模板时固定其修订。 */
+  escalationRevision?: number;
   sourceHash: string;
   timeZone: string;
   schedule?: Omit<NonNullable<AutomationPublicationLabel['schedule']>, 'timeZone'> & AutomationSchedulePreview['policies'];
@@ -298,7 +300,8 @@ export function isValidDelegationScopeDraft(value: unknown, expectedTenantId?: s
 export function isValidDelegationPolicyDraft(value: unknown): value is AiDelegationPolicyDraft {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const p = value as AiDelegationPolicyDraft;
-  if (Object.keys(p).some(k => !['revision', 'sourceHash', 'timeZone', 'schedule', 'eventCatchUpHours', 'escalation'].includes(k))
+  if (Object.keys(p).some(k => !['revision', 'sourceHash', 'timeZone', 'schedule', 'eventCatchUpHours', 'escalation', 'escalationRevision'].includes(k))
+    || p.escalationRevision !== undefined && (!isPositiveSafeInt(p.escalationRevision) || p.escalation === undefined)
     || !isNonNegativeSafeInt(p.revision) || typeof p.sourceHash !== 'string' || !HASH_PATTERN.test(p.sourceHash)
     || !isSafeText(p.timeZone, 100) || p.timeZone.trim() !== p.timeZone) return false;
   if (p.eventCatchUpHours !== undefined && !isPositiveSafeInt(p.eventCatchUpHours)) return false;
@@ -469,6 +472,7 @@ export function createAiDelegationMandateLeafSchemas(): Record<string, AiLeafSch
         overlap: choice('skip', 'queue_one') },
       ['localTime', 'weekdays', 'missingTime', 'repeatedTime', 'catchUp', 'catchUpLimit', 'catchUpHours', 'overlap']),
       eventCatchUpHours: positiveInt,
+      escalationRevision: positiveInt,
       escalation: { type: 'array', minItems: 1, items: obj({ roleId: id(), afterMinutes: positiveInt }) }
     }, ['revision', 'sourceHash', 'timeZone']),
     AiDelegationMandateDraft: obj({

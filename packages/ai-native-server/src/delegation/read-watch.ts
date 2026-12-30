@@ -7,7 +7,7 @@ import { AI_DELEGATION_MANDATE_VERSION, validateAiDelegationMandateDraft,
   type AiDelegationMandateDraft as Mandate, type AiWakeupTriggerEnvelopeDraft as Envelope } from '@rental-os/platform-contracts/ai-delegation-mandate';
 import type { PlatformPrincipalAuthority, PlatformPrincipalLease } from '@rental-os/platform-server/principal';
 import { dueAutomationSchedule, previewAutomationSchedule } from '@rental-os/platform-server/automation';
-import { delegationBudgetPeriod, delegationCalendar as calendar, delegationCatchUpDeadline } from './mandate-policy';
+import { delegationBudgetPeriod, delegationCalendar as calendar, delegationCatchUpDeadline, type WatchConfiguration } from './mandate-policy';
 import { createAiEventWakeupBridge } from './event-wakeup-bridge';
 import { createPrismaDelegationMandateStore, createPrismaDelegationWakeupStore, readDelegationWakeupRecord,
   readDelegationActivePeriodsOn } from './prisma-delegation-mandate.store';
@@ -29,7 +29,7 @@ export interface ReadWatchFact {
 export interface ReadWatchHost<Fact extends ReadWatchFact> {
   enabled: boolean;
   lock(tx: Tx, actor: Actor): Promise<PlatformPrincipalLease>;
-  configuration(tx: Tx, lease?: PlatformPrincipalLease): Promise<{ templateVersion: string; templateDigest: string }>;
+  configuration(tx: Tx, lease?: PlatformPrincipalLease): Promise<WatchConfiguration>;
   mapping(principals: Principals): {
     readOn(tx: Tx, actor: Actor, id: string): Promise<Fact>;
     revalidateOn(tx: Tx, actor: Actor, original: Fact): Promise<Fact>;
@@ -362,7 +362,7 @@ export function startReadWatch<Fact extends ReadWatchFact>(input: {
   definition: ReadWatchDefinition;
   ledger: ReturnType<typeof createReadWatchLedger<Fact>>;
   authorize(tx: Tx, principals: Principals, actor: Actor): Promise<void>;
-  limit(tx: Tx, mandate: Mandate, signed: PlatformPrincipalLease): Promise<number>;
+  limit(tx: Tx, mandate: Mandate, signed: PlatformPrincipalLease, config: WatchConfiguration): Promise<number>;
   service(tenantId: string, tx: Tx, verify: (m: Mandate) => Promise<void>, effectivePeriodCalls: number): DelegationMandateService<Tx>;
 }) {
   const { db, clock, host, transactions } = input;
@@ -383,8 +383,10 @@ export function startReadWatch<Fact extends ReadWatchFact>(input: {
       const scheduled = schedule(mandate, now);
       if (mandate.triggerAllowlist[0].kind === 'schedule' && !scheduled) return;
       // 在读取业务对象前先核企业开关。派发门禁仍需在原事务内核算实际用量。
-      const effectivePeriodCalls = await input.limit(tx, mandate, signed);
+      const selected = await host.configuration(tx, signed);
+      const effectivePeriodCalls = await input.limit(tx, mandate, signed, selected);
       if (!effectivePeriodCalls) return;
+      const configurationHash = hash(selected);
       const principals: Pick<PlatformPrincipalAuthority<Tx>, 'lock'> = { async lock(native, actor, tenant, member) {
         if (native !== tx || tenant !== tenantId || member || actor.subjectId !== principal.subjectId
           || actor.tenantId !== tenantId || actor.audience !== 'operator') throw denied();
@@ -395,7 +397,8 @@ export function startReadWatch<Fact extends ReadWatchFact>(input: {
         const current = await signed.revalidate();
         if (m.principal.rolePolicyDigest !== roleDigest(current)) throw denied();
         const config = await host.configuration(tx, signed);
-        if (m.presetRef.templateDigest !== config.templateDigest || m.presetRef.templateVersion !== config.templateVersion) throw denied();
+        if (m.presetRef.templateDigest !== config.templateDigest || m.presetRef.templateVersion !== config.templateVersion
+          || hash(config) !== configurationHash) throw denied();
         await input.authorize(tx, principals, principal);
       };
       const mandates = input.service(tenantId, tx, verify, effectivePeriodCalls);

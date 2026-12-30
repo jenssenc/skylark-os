@@ -166,11 +166,20 @@ export const CoreAiPresetReferenceSchema = z.object({
 }).strict();
 export type CoreAiPresetReference = z.infer<typeof CoreAiPresetReferenceSchema>;
 
+/** 响应期限均从首次应处理时刻起算。岗位只确定升级顺序，不参加工作能力分配。 */
+export const CoreAiDelegationEscalationSchema = z.array(z.object({
+  roleId: identifier, afterMinutes: z.number().int().min(1).max(2147483647),
+}).strict()).min(1).max(1000).refine(levels => new Set(levels.map(item => item.roleId)).size === levels.length
+  && levels.every((item, index) => !index || item.afterMinutes > levels[index - 1].afterMinutes),
+  "升级岗位不得重复，各级响应期限须严格递增");
+
 /** 租户身份来自原Auth，不能由配置请求指定；分配项引用原成员/角色，不创建新角色。 */
 export const ChangeCoreAiTenantConfigurationSchema = CoreAiPresetReferenceSchema.extend({
   expectedRevision: z.number().int().min(0).max(CORE_AI_CONFIGURATION_MAX_REVISION - 1), operationId: identifier.max(128),
   enabled: z.boolean(),
   assignees: z.object({ users: unique(identifier, 1000), roles: unique(identifier, 1000) }).strict(),
+  /** 未设定的旧配置可省略，清除已设定的升级顺序须显式传 null。 */
+  delegationEscalation: CoreAiDelegationEscalationSchema.nullable().optional(),
   restrictions: CoreAiTenantRestrictionsSchema,
 }).strict();
 export type ChangeCoreAiTenantConfiguration = z.infer<typeof ChangeCoreAiTenantConfigurationSchema>;
@@ -180,6 +189,21 @@ export const CoreAiTenantConfigurationSchema = ChangeCoreAiTenantConfigurationSc
   templateDigest: z.string().length(64).regex(/^[a-f0-9]+$(?![\s\S])/),
 }).strict();
 export type CoreAiTenantConfiguration = z.infer<typeof CoreAiTenantConfigurationSchema>;
+/** 只供宿主在原授权事务内传给只读委托。管理配置、成员目录和委托命令均不能签发该依据。 */
+export interface CoreAiReadWatchConfiguration {
+  templateVersion: string;
+  templateDigest: string;
+  configurationRevision: number;
+  resourceLimits: Readonly<Record<string, number>>;
+  /** 未配置时省略；升级岗位失效只阻止巡检，其他只读消费者仍按原权限读取模板。 */
+  delegationEscalation?: { unavailable: true } | CoreAiPresetReference & {
+    tenantId: string;
+    subjectId: string;
+    capability: CoreAiCapabilityReference;
+    levels: z.infer<typeof CoreAiDelegationEscalationSchema>;
+  };
+}
+
 /** 原会话创建事务保存的不可变绑定，不接受HTTP/模型/目录缓存代替原会话记录。
  * 原会话头仍拥有会话ID、AI scope和业务范围；此对象不授予执行权或保存权限快照。 */
 export const CoreAiConversationBindingSchema = CoreAiPresetReferenceSchema.extend({
