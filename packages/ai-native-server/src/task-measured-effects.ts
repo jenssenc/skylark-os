@@ -98,11 +98,17 @@ export function createPublicAiTaskMeasuredRunnerPorts<Answer = TaskInputAnswer>(
       readInputIn, readReceiptIn });
   }
   const configuredChannel = input.capabilities;
+  const readHost = typeof configuredChannel?.readHostReadiness === 'function'
+    ? configuredChannel.readHostReadiness.bind(configuredChannel) : undefined;
+  // New work still requires this host port. A runtime omission must not tear
+  // down independent original reads, which never ask for new-work readiness.
+  const requireHostReadiness: CapabilityExecutionPorts<Prisma.TransactionClient>['readHostReadiness'] = readHost
+    ?? (() => { throw new AiTaskExecutionBudgetError('AI_RESOURCE_UNAVAILABLE'); });
   const channel = configuredChannel && createCapabilityExecutionCoordinator({
     registeredCapabilities: configuredChannel.registeredCapabilities, preset: configuredChannel.preset, drafts: installedDrafts,
     readCurrentPrincipal: configuredChannel.readCurrentPrincipal.bind(configuredChannel),
     readCurrentTenantConfig: configuredChannel.readCurrentTenantConfig.bind(configuredChannel),
-    readHostReadiness: configuredChannel.readHostReadiness.bind(configuredChannel),
+    readHostReadiness: requireHostReadiness,
     assertActionEvidence: configuredChannel.assertActionEvidence?.bind(configuredChannel),
     withCommitTransaction: configuredChannel.withCommitTransaction?.bind(configuredChannel),
     isUncertainCommitError: configuredChannel.isUncertainCommitError?.bind(configuredChannel),
@@ -111,8 +117,13 @@ export function createPublicAiTaskMeasuredRunnerPorts<Answer = TaskInputAnswer>(
   const declaredCommitTools = new Set((input.capabilities?.registeredCapabilities ?? [])
     .filter(item => item.coreId === input.capabilities!.preset.coreId && item.effectLevel === 'commit')
     .map(item => JSON.stringify([item.tool.code, item.tool.version])));
+  const declaredTools = new Set((input.capabilities?.registeredCapabilities ?? [])
+    .filter(item => item.coreId === input.capabilities!.preset.coreId)
+    .map(item => JSON.stringify([item.tool.code, item.tool.version])));
   const assertEffectAdmission = (steps: readonly AiTaskRunnerStepPlan[]) => {
     for (const step of steps) {
+      if (!readHost && declaredTools.has(JSON.stringify([step.toolCode, step.toolVersion])))
+        throw new AiTaskExecutionBudgetError('AI_RESOURCE_UNAVAILABLE');
       channel?.draftForTool(step.toolCode, step.toolVersion);
       const selected = commits?.forTool(step.toolCode, step.toolVersion);
       if (!selected && declaredCommitTools.has(JSON.stringify([step.toolCode, step.toolVersion])))
@@ -231,7 +242,7 @@ export function createPublicAiTaskMeasuredRunnerPorts<Answer = TaskInputAnswer>(
   if (input.capabilities) {
     const configured = input.capabilities, registeredCapabilities = structuredClone(configured.registeredCapabilities),
       preset = structuredClone(configured.preset), readPrincipal = configured.readCurrentPrincipal.bind(configured);
-    const readTenant = configured.readCurrentTenantConfig.bind(configured), readHost = configured.readHostReadiness.bind(configured);
+    const readTenant = configured.readCurrentTenantConfig.bind(configured);
     originalResults = { async readIn(native, { binding, measurement, measuredPayload }, userId, signal) {
       const key = JSON.stringify([binding.capability.id, binding.capability.version]);
       const principal = structuredClone(await readPrincipal(native));
@@ -257,7 +268,7 @@ export function createPublicAiTaskMeasuredRunnerPorts<Answer = TaskInputAnswer>(
           if (draftPrincipalKey !== undefined && draftReadAuthority(current) !== draftPrincipalKey)
             throw new AiTaskExecutionBudgetError('AI_ACCESS_DENIED');
           return current;
-        }, readCurrentTenantConfig: readTenant, readHostReadiness: readHost });
+        }, readCurrentTenantConfig: readTenant, readHostReadiness: requireHostReadiness });
       if (binding.effectLevel === 'draft') {
         const readReceipt = draftReads.get(key);
         // A complete public draft receipt retains its original Core key/base.
