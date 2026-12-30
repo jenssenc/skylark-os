@@ -10,6 +10,7 @@ import { ChangeCoreAiTenantConfigurationSchema, CoreAiPresetReferenceSchema, Cor
   recoverableCoreAiCapabilities, resolveCoreAiPreset, type CoreAiPresetReference, type CoreAiContribution, type CoreAiConfigurationObservation,
   type CoreAiCapabilityReference, type CoreAiTenantConfiguration } from "@rental-os/core-contracts/ai";
 import type { SystemUserRow } from "@rental-os/platform-contracts";
+import type { AiExecutionContext } from "@rental-os/platform-contracts/ai-gateway";
 import { requestFingerprint } from "@rental-os/platform-contracts/request-fingerprint";
 import { PlatformPrincipalAuthority, isDelegatedOperatorRead, type PlatformPrincipalLease } from "@rental-os/platform-server/principal";
 import { hasEffectivePermission } from "@rental-os/platform-server/permission-match";
@@ -253,10 +254,15 @@ export function composePlatformCoreAiConfiguration<Tx extends PlatformCoreTransa
         if (scope.tenantId !== binding.tenantId || scope.coreId !== binding.coreId
           || observed.workspaceId !== undefined && !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,190}$/u.test(observed.workspaceId)) throw denied();
         const current = await context.readMember(await context.lease.revalidate());
+        // This endpoint proves only the original operator session's own user.
+        // A persisted binding cannot supply a represented customer/automation
+        // or mandate; those need their owning identity/relationship authority.
+        const executionIdentity: Pick<AiExecutionContext, "audience" | "actor"> = {
+          audience: context.actor.audience, actor: { kind: "user", userId: current.id } };
         // Enumerate only declared exact permissions: a projected Core cannot
         // acquire wildcard semantics from the Runtime's permission matcher.
         const permissions = declaredPermissions.filter(current.permitted);
-        return { tenantId: binding.tenantId, userId: binding.subjectId,
+        return { tenantId: context.actor.tenantId, userId: current.id, executionIdentity,
           roleIds: [...context.activeRoles].filter(id => current.roleIds.has(id)), effectivePermissions: permissions,
           ...(observed.workspaceId === undefined ? {} : { workspaceId: observed.workspaceId }),
           businessScope: scope.container ? { kind: "container" as const, type: scope.container.type, id: scope.container.id }
