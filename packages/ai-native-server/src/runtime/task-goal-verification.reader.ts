@@ -5,7 +5,6 @@
 import type { Prisma } from '@prisma/client';
 import { z } from 'zod';
 import { callAiTaskRunnerDependency } from '@rental-os/platform-server/ai-runtime';
-import type { AiCollaborationNodeId, AiCollaborationPlan } from '@rental-os/platform-contracts/ai-collaboration';
 import type { AiGoalSpecDraft, AiPlanNodeDraft } from '@rental-os/platform-contracts/ai-goal-plan';
 import { AI_GOAL_VERIFICATION_VERSION, aiGoalCriterionNodeIndex, aiTaskGoalVerificationState, createAiGoalCriterionVerificationValidator,
   isAiOriginalCommitNode, isAiTaskGoalVerification, isAiTaskGoalVerificationRead, type AiGoalCriterionEvidenceDraft,
@@ -15,8 +14,8 @@ import { aiTaskOriginalGoalPlan, aiTaskOriginalGoalSpec, isAiTaskPlanObservation
   type AiTaskPlanObservationDraft, type AiTaskPlanStepObservationDraft } from '@rental-os/platform-contracts/ai-task-plan';
 import { requestFingerprint as hash } from '@rental-os/platform-contracts/request-fingerprint';
 import { AiTaskRepositoryError } from '../task-errors';
-import { AI_CRM_RENEWAL_TEMPLATE_V1 as initialTemplate, prepareAiCollaborationPlan, verifyAiCollaborationRootTask }
-  from '../collaboration-plan';
+import { aiCollaborationHistoryLimits, verifyAiCollaborationPlanHistory } from '../collaboration-plan';
+import { assertAiCollaborationPolicyPlan, readAiCollaborationPolicySnapshot, type AiCollaborationPolicySource } from '../collaboration-policy';
 import { aiTaskHasUnresolvedEffects } from './task-unresolved-effects';
 import { aiTaskAssignmentCreationKey } from './task-creation-persistence.repository';
 import { evaluateThreeAxisDeliveryVerification, type LedgerSettlementEvidence, type ThreeAxisDeliveryVerificationReport,
@@ -143,64 +142,32 @@ const fail = (error: unknown, delivery = false): void => {
   if (value?.code === 'AI_REVISION_CONFLICT' || delivery && value?.code === 'revision_conflict') throw changed();
 };
 
-type RootBinding = NonNullable<Parameters<typeof prepareAiCollaborationPlan>[0]['rootBinding']>;
+type PlanHistoryInput = Parameters<typeof verifyAiCollaborationPlanHistory>[0];
 
-/** Reconstruct only a supported, immutable version. A dispatch stays bound to
- * the revision that created it, including its input on every retained node. */
-async function originalMembers(tx: Prisma.TransactionClient, root: RootBinding['root'] & { planRevision: number },
-  task: RootBinding['task'] & { sceneCode: string; sceneVersion: string }) {
-  if (root.templateId !== initialTemplate.id || root.templateVersion !== initialTemplate.version
-    || task.sceneCode !== root.templateId || task.sceneVersion !== String(root.templateVersion)
-    || root.mode !== 'single' && root.mode !== 'multi') return null;
-  const { limits } = initialTemplate;
-  if (root.planRevision < 1 || root.planRevision > limits.revisions) return null;
-  let rootKey: string;
-  try { rootKey = verifyAiCollaborationRootTask(root, task); }
-  catch (error) { if (error instanceof AiTaskRepositoryError && error.code === 'AI_REVISION_CONFLICT') return null; throw error; }
-  const saved = await tx.aiCollaboration.findUnique({ where: { scopeId_id: { scopeId: root.scopeId, id: root.id } }, select: {
-    plans: { orderBy: { revision: 'asc' }, take: limits.revisions + 1, select: { revision: true, content: true, contentHash: true,
-      nodes: { orderBy: { nodeId: 'asc' }, take: limits.nodes + 1, select: {
-        nodeId: true, taskKey: true, dispatchKey: true, inputRevision: true, inputHash: true } } } },
-    dispatches: { orderBy: { nodeId: 'asc' }, take: limits.nodes + 1, select: {
-      nodeId: true, taskId: true, planRevision: true, dispatchKey: true, inputRevision: true, inputHash: true } },
-  } });
-  if (!saved || saved.plans.length !== root.planRevision || saved.dispatches.length > limits.nodes) return null;
-  const dispatches = new Map(saved.dispatches.map(d => [d.nodeId, d]));
-  if (dispatches.size !== saved.dispatches.length) return null;
-  const members = new Map<string, { taskKey: string; inputRevision: number; inputHash: string }>();
-  const dispatchedNodes = new Set<AiCollaborationNodeId>();
-  let currentPlan: AiCollaborationPlan | null = null;
-  for (const [index, version] of saved.plans.entries()) {
-    const stored = version.content as unknown as AiCollaborationPlan;
-    if (version.revision !== index + 1 || !Array.isArray(stored?.nodes) || stored.nodes.length > limits.nodes
-      || stored.nodes.some(node => !node) || hash(stored) !== version.contentHash) return null;
-    try {
-      currentPlan = prepareAiCollaborationPlan({ collaborationId: root.id, rootCreationKey: root.creationKey,
-        rootBinding: { root, task }, mode: root.mode, currentPlan, dispatchedNodes,
-        proposal: { contractVersion: stored.contractVersion, templateId: stored.templateId, templateVersion: stored.templateVersion,
-          expectedRevision: index, nodes: stored.nodes.map(({ role, roleVersion, generation, required, dependsOn }) =>
-            ({ role, roleVersion, generation, required, dependsOn })) } });
-    } catch (error) {
-      if (error instanceof AiTaskRepositoryError && ['AI_INVALID_INPUT', 'AI_REVISION_CONFLICT'].includes(error.code)) return null;
-      throw error;
-    }
-    if (hash(currentPlan) !== version.contentHash || version.nodes.length !== currentPlan.nodes.length) return null;
-    const inputs = new Map(version.nodes.map(n => [n.nodeId, n]));
-    for (const node of currentPlan.nodes) {
-      const source = inputs.get(node.nodeId), dispatch = dispatches.get(node.nodeId);
-      if (!source || source.taskKey !== node.taskKey || source.dispatchKey !== node.dispatchKey) return null;
-      if (!dispatch || dispatch.planRevision > version.revision) continue;
-      if (dispatch.planRevision !== version.revision && !dispatchedNodes.has(node.nodeId)
-        || dispatch.dispatchKey !== node.dispatchKey || dispatch.inputRevision !== source.inputRevision
-        || dispatch.inputHash !== source.inputHash || (dispatch.taskId === task.id) !== (node.taskKey === rootKey)) return null;
-      dispatchedNodes.add(node.nodeId);
-      if (version.revision === root.planRevision)
-        members.set(dispatch.taskId, { taskKey: node.taskKey, inputRevision: source.inputRevision, inputHash: source.inputHash });
-    }
+/** 历史核对允许部分派发；交付还须覆盖当前计划全部节点，并由宿主逐项复权。 */
+async function originalMembers(tx: Prisma.TransactionClient,
+  root: PlanHistoryInput['root'] & AiCollaborationPolicySource, task: PlanHistoryInput['task']) {
+  try {
+    const limits = aiCollaborationHistoryLimits(root);
+    if (root.planRevision < 1 || root.planRevision > limits.revisions) return null;
+    const saved = await tx.aiCollaboration.findUnique({ where: { scopeId_id: { scopeId: root.scopeId, id: root.id } }, select: {
+      plans: { orderBy: { revision: 'asc' }, take: limits.revisions + 1, select: { revision: true, content: true, contentHash: true,
+        nodes: { orderBy: { nodeId: 'asc' }, take: limits.nodes + 1, select: {
+          nodeId: true, taskKey: true, dispatchKey: true, inputRevision: true, inputHash: true } } } },
+      dispatches: { orderBy: { nodeId: 'asc' }, take: limits.nodes + 1, select: {
+        nodeId: true, taskId: true, planRevision: true, dispatchKey: true, inputRevision: true, inputHash: true } },
+    } });
+    if (!saved) return null;
+    const { members, plan } = verifyAiCollaborationPlanHistory({ root, task, saved });
+    if (!members.has(task.id) || members.size !== plan.nodes.length) return null;
+    // 仅首期完全没有政策快照的历史记录兼容旧读法。不能用当前配置补齐或放宽原限制。
+    if ('template' in plan || root.policySnapshot != null || root.policyHash != null)
+      assertAiCollaborationPolicyPlan(readAiCollaborationPolicySnapshot(root), plan);
+    return { members, binding: hash({ root, saved }) };
+  } catch (error) {
+    if (error instanceof AiTaskRepositoryError && ['AI_INVALID_INPUT', 'AI_REVISION_CONFLICT'].includes(error.code)) return null;
+    throw error;
   }
-  if (!currentPlan || currentPlan.nodes.length !== dispatches.size || dispatchedNodes.size !== dispatches.size) return null;
-  if (!members.has(task.id) || members.size !== dispatches.size) return null;
-  return { members, binding: hash({ root, saved }) };
 }
 
 /** The host must reauthorize the original members and ledgers before the
@@ -215,7 +182,7 @@ async function originalFacts(tx: Prisma.TransactionClient, readOn: TaskDeliveryE
     collaborationDispatches: { select: { collaborationId: true }, take: 2 },
     rootCollaborations: { select: { id: true, scopeId: true, scopeKind: true, rootTaskId: true, ownerId: true,
       templateId: true, templateVersion: true, mode: true, planRevision: true, revision: true,
-      creationKey: true, creationFingerprint: true, confirmedInputHash: true }, take: 2 },
+      creationKey: true, creationFingerprint: true, confirmedInputHash: true, policySnapshot: true, policyHash: true }, take: 2 },
   } });
   if (!row || row.id !== taskId) throw new AiTaskRepositoryError('AI_ACCESS_DENIED');
   if (row.revision !== revision || String(row.eventCursor) !== cursor || row.status.toLowerCase() !== task.status) throw changed();
