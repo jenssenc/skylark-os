@@ -152,6 +152,7 @@ function ShellContents({ children, brandName, brand, publicSections, pages = noP
   const inline = !agent && sideChat?.route === route && sideChat.current() ? sideChat : undefined;
   useEffect(() => { if (sideChat && !inline) setSideChat(undefined); }, [inline, sideChat]);
   const search = new URLSearchParams(location.search);
+  const agentView = search.get("view");
   // Draft changes and unread counts do not change the Router's page match.
   const coreRoutes = useMemo(() => [...pages.values()].map(page => ({ path: page.path, handle: page })), [pages]);
   const matched = useMemo(() => matchRoutes(coreRoutes, location.pathname)?.at(-1), [coreRoutes, location.pathname]);
@@ -327,6 +328,16 @@ function ShellContents({ children, brandName, brand, publicSections, pages = noP
   const noteKey = JSON.stringify(["role-mandate", requestedDraftKey]);
   const roleCurrent = (role: typeof assistants[number]) => sameDraftSession() && assistants.includes(role)
     && role.skills.length > 0 && role.skills.every(item => capabilitySource.isCurrent(item));
+  // 示例、偏好与技能选择只能作用于当时展示的输入；普通连续键入仍沿原受控输入处理。
+  const unchangedGoal = () => agent && !demo && !conversationId && !admissionKey && !taskId
+    && canUpdateDraft() && !!activeRole && roleCurrent(activeRole) && currentDraftKey() === requestedDraftKey
+    && draftStore.current.drafts[requestedDraftKey] === draftState.drafts[requestedDraftKey];
+  const preparingSkill = !!preset && !preset.conversationScene && (agentView === null || agentView === "home" || agentView === "new");
+  const applyDraftSuggestion = (text: string) => {
+    if (!unchangedGoal() || !text.trim() || text.length > 4000) return false;
+    setAgentDraft(text);
+    return draftStore.current.drafts[requestedDraftKey]?.text === text;
+  };
   const stageAssistant = (role: typeof assistants[number]) => {
     if (!canUpdateDraft() || !roleCurrent(role) || requestedDraftKey !== JSON.stringify(["assistant-home-goal"])
       || currentDraftKey() !== requestedDraftKey) return false;
@@ -361,8 +372,7 @@ function ShellContents({ children, brandName, brand, publicSections, pages = noP
       }
     } : undefined;
   const stageGoal = (item: typeof presets[number]) => {
-    if (!canUpdateDraft() || !activeRole?.skills.includes(item) || !capabilitySource.isCurrent(item)
-      || capabilityId || conversationId || taskId || admissionKey || demo || search.get("view") !== "assistant") return false;
+    if (!unchangedGoal() || !activeRole?.skills.includes(item) || capabilityId || search.get("view") !== "assistant") return false;
     const key = currentDraftKey(), previous = draftStore.current, source = previous.drafts[key];
     if (!source?.text.trim()) return true;
     const target = agentDraftKey(agentCapabilityKey(item), null, null, null);
@@ -533,7 +543,8 @@ function ShellContents({ children, brandName, brand, publicSections, pages = noP
     ...(automation ? [{ ...automation, label: t(automation.label), displayLabel: t("自动化规则"), icon: <AnimatedIcon name="automation" /> }] : []),
   ] }];
   const navigateAgent = async (path: string, onNavigate: (path: string) => void) => {
-    if (newTaskPending || !session.sessionVerified || runtime.currentSessionEpoch() !== epoch) return;
+    if (newTaskPending || !sameDraftSession() || draftRoute.current !== draftOrigin) return;
+    if (path.startsWith("/agent?view=assistant&role=") && !pins.some(role => assistantPath(role.id) === path && roleCurrent(role))) return;
     if (path === AUTOMATION_PAGE_PATH && (!automation || !canManageAutomation(runtime.getSession().user))) return;
     if (path.startsWith("/agent?view=new&capability=")) {
       const requested = new URL(path, window.location.origin), key = requested.searchParams.get('capability');
@@ -774,7 +785,6 @@ function ShellContents({ children, brandName, brand, publicSections, pages = noP
     "/settings/tenant-appearance": t("外观与音效"),
   };
   const personalPage = personalPages[location.pathname];
-  const agentView = search.get("view");
   const agentSubLabel = demo
     ? (locale === "en-US" ? "Multimodal plan · Demo" : "多式联运方案 · 演示")
     : preset
@@ -1110,19 +1120,16 @@ function ShellContents({ children, brandName, brand, publicSections, pages = noP
     title={documentTitle} brandName={displayBrandName} context={documentContext}>
     <BusinessAgentProvider value={companion.bridge}>
     <AgentWorkspaceControls.Provider value={{ open: resultOpen, toggle: () => changeResultPanel(!resultOpen), workspaceTaskId,
-    draft: agentDraft, setDraft: setAgentDraft, mandateNote, contextDraft, beginDraftHandoff, demoStage, demoController,
+    draft: agentDraft, setDraft: setAgentDraft, applyDraftSuggestion, mandateNote, contextDraft, beginDraftHandoff, demoStage, demoController,
     composerScope: composerBusiness && (composerBusiness.tenantWide || composerWorkspace)
       ? [composerBusiness.name, composerWorkspace?.name ?? t("整个企业")].join(" · ") : undefined,
     businessNames: Object.fromEntries(businessChoices.map(item => [item.id, item.name])),
     assistants, pinnedAssistants, stageGoal, stageAssistant, reportDecisions,
     resetPreparedGoal: async () => {
       const before = matchingDraft(draftStore.current.drafts[requestedDraftKey]);
-      if (newTaskPending || !before?.text || before.presentation || before.note
-        || !activeRole || !preset || preset.conversationScene || !before.capability
-        || demo || conversationId || taskId || admissionKey || search.get("view") !== "new") return;
+      if (newTaskPending || !before?.text || before.presentation || before.note || !before.capability || !preparingSkill) return;
       const href = window.location.href;
-      const unchanged = () => canUpdateDraft() && roleCurrent(activeRole) && window.location.href === href
-        && currentDraftKey() === requestedDraftKey && draftStore.current.drafts[requestedDraftKey] === before;
+      const unchanged = () => unchangedGoal() && window.location.href === href;
       if (!unchanged()) return;
       setNewTaskPending(true);
       try {
@@ -1136,9 +1143,7 @@ function ShellContents({ children, brandName, brand, publicSections, pages = noP
       } finally { setNewTaskPending(false); }
     },
     returnPreparedGoal: (role, skill) => {
-      if (!canUpdateDraft() || activeRole !== role || !roleCurrent(role) || skill !== preset
-        || skill.conversationScene || !role.skills.includes(skill) || demo || conversationId || taskId || admissionKey
-        || search.get("view") !== "new" || currentDraftKey() !== requestedDraftKey) return false;
+      if (!preparingSkill || !unchangedGoal() || activeRole !== role || skill !== preset || !role.skills.includes(skill)) return false;
       const previous = draftStore.current, target = roleKey(role);
       const source = matchingDraft(previous.drafts[requestedDraftKey]);
       // Keep both edits if either side changed while a business page was open.

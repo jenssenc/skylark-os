@@ -25,6 +25,8 @@ export interface AgentWorkspaceControlValue {
   toggle: () => void;
   draft: string;
   setDraft: (value: string) => void;
+  /** Apply an example or preference only to the unchanged draft shown with it. */
+  applyDraftSuggestion(value: string): boolean;
   mandateNote?: {
     value?: MandateNote;
     edit(value?: MandateNote): void;
@@ -77,6 +79,7 @@ export const AgentWorkspaceControls = createContext<AgentWorkspaceControlValue>(
   toggle: () => undefined,
   draft: "",
   setDraft: () => undefined,
+  applyDraftSuggestion: () => false,
   demoStage: 0,
 });
 export const useAgentWorkspaceControls = () => useContext(AgentWorkspaceControls);

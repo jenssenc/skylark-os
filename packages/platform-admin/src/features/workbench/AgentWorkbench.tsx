@@ -21,7 +21,7 @@ import { WorkEntries } from "./WorkEntries";
 import { AgentTaskCollection, supportsTaskDelivery } from './AgentTaskCollection';
 import { useAgentTaskCollectionCoreSelection, useAgentTaskCollectionViewLink } from './agent-task-collection-location';
 import { agentTaskSourcesForView, agentWorkbenchScopeCoreIds } from './agent-task-collection-scope';
-import { agentTaskContainerKeyForCore, canReadAgentMandates, resolveAgentTaskDestination, visibleAgentTaskSources } from './agent-task-sources';
+import { agentTaskContainerKeyForCore, canReadAgentMandates, isAgentRecentTaskId, resolveAgentTaskDestination, visibleAgentTaskSources } from './agent-task-sources';
 import { AssistantWorkScope, useAgentWorkspaceControls, useAssistantTaskScene, type RolePreferences } from "./AgentResultWorkspace";
 import { AgentDemoConversation } from "./AgentDemo";
 import { useMemo, useState, useSyncExternalStore } from "react";
@@ -604,13 +604,13 @@ function PrepareSkillGoal({ role, skill }: { role: AssistantProfile; skill: Agen
           ? <Button type="text" size="small" onClick={() => void workspace.resetPreparedGoal?.()}>
             {en ? "Start over" : "重新填写"}</Button>
           : <Button type="text" size="small" disabled={!!value || example.length > 4000}
-            onClick={() => { if (!value) change(example); }}>{en ? "Use example" : "填入目标示例"}</Button>}
+            onClick={() => { if (!value && current() && workspace.applyDraftSuggestion(example)) setConflict(false); }}>{en ? "Use example" : "填入目标示例"}</Button>}
         <span>{value.length} / 4000</span>
       </div>
     </section>
     {style && <div className="agent-role-tools"><span>{style}</span>
       <Button type="text" size="small" disabled={!value.trim() || value.includes(style) || styled.length > 4000}
-        onClick={() => change(styled)}>{en ? "Apply preferences" : "填入工作偏好"}</Button></div>}
+        onClick={() => { if (current() && workspace.applyDraftSuggestion(styled)) setConflict(false); }}>{en ? "Apply preferences" : "填入工作偏好"}</Button></div>}
     {Panel && skill.configuration && current() && <>
       <AgentCapabilityScope skill={skill} />
       <Panel configuration={skill.configuration} returned={transfer.returned} draft={workspace.contextDraft}
@@ -740,7 +740,7 @@ export function AssistantDesk({ id }: { id: string }) {
       : "原技能已不可用，请重新选择办理技能。工作目标不会自动转交。"}</p>}
     {style && <div className="agent-role-tools"><span>{style}</span><Button type="text" size="small"
       disabled={workspace.draft.includes(style) || withStyle.length > 4000}
-      onClick={() => workspace.setDraft(withStyle)}>{en ? "Apply to draft" : "把偏好填入目标"}</Button></div>}
+      onClick={() => workspace.applyDraftSuggestion(withStyle)}>{en ? "Apply to draft" : "把偏好填入目标"}</Button></div>}
     {selected && conflict && <Alert type="warning" title={en ? "Existing draft kept" : "该技能已有草稿，两份输入都已保留"}
       action={<Button onClick={() => { if (directory.isCurrent(selected)) navigate(agentCapabilityPath(selected)); }}>
         {en ? "Open existing draft" : "查看已有草稿"}</Button>} />}
@@ -776,7 +776,8 @@ export function AssistantDesk({ id }: { id: string }) {
       <span className="agent-skill-icon"><AnimatedIcon name={item.icon ?? "ai"} /></span>
       <div className="agent-skill-copy"><h2>{title(item)}</h2><p>{corePageText(item.description, locale)}</p></div>
       <Button size="small" type="text" disabled={!!workspace.draft} onClick={() => {
-        if (directory.isCurrent(item) && !workspace.draft) { workspace.setDraft(corePageText(item.prompt, locale)); select(agentCapabilityKey(item)); }
+        if (!workspace.draft && directory.isCurrent(item) && workspace.applyDraftSuggestion(corePageText(item.prompt, locale)))
+          select(agentCapabilityKey(item));
       }}>{en ? "Use example" : "填入示例"}</Button>
       <Button size="small" type="text" onClick={() => reviewGoal(item)}>
         {workspace.draft.trim() ? en ? "Review goal" : "带入目标" : item.conversationScene ? en ? "Open chat" : "打开对话" : en ? "Draft goal" : "准备目标"}<ArrowRightOutlined /></Button>
@@ -984,7 +985,7 @@ export function AgentWorkbench({ view = "home", conversationId, admissionKey, ta
   const preferences = useWorkPreferences();
   const capabilitySource = useAgentCapabilityDirectory();
   const capabilities = capabilitySource.data;
-  const capability = capabilities.find(item => agentCapabilityKey(item) === capabilityId);
+  const capability = capabilities.find(item => agentCapabilityKey(item) === capabilityId && capabilitySource.isCurrent(item));
   const available = useMemo(() => cores.data ? coreNavigationEntries(pages, cores.data, locale) : [], [pages, cores.data, locale]);
   const ids = agentWorkbenchScopeCoreIds(available.map(entry => entry.coreId), options.agentTaskSources ?? [], pages, cores, view);
   const chosen = selected;
@@ -1011,13 +1012,21 @@ export function AgentWorkbench({ view = "home", conversationId, admissionKey, ta
     onChange={next => { if (next === "*" || ids.includes(next)) setSelected(next); }} /></div>;
   const tasks = sources.map((source, index) => <WorkSource key={JSON.stringify([source.coreId, source.id, chosen])}
     source={source} query="" presentation={index === 0 ? "featured" : "summary"} />);
-  if (conversationId && !(Chat && capability?.configuration && capability.conversationScene)) return <main className="platform-agent-workbench" aria-label={text("Agent 任务不可用", "Agent task unavailable")}>
+  // 历史定位只沿同一已登记会话读取。残缺或歧义定位不能回退成新对话。
+  const invalidLocation = composeRequested && (
+    ["view", "capability", "conversation", "admission", "task"].some(key => search.getAll(key).length > 1)
+    || conversationId !== undefined && (!isAgentRecentTaskId(conversationId) || !Chat || !capability?.configuration || !capability.conversationScene)
+    || admissionKey !== undefined && (!conversationId || !isAgentRecentTaskId(admissionKey) || admissionKey.length > 128)
+    || taskId !== undefined && (!admissionKey || !isAgentRecentTaskId(taskId)));
+  if (invalidLocation) return <main className="platform-agent-workbench" aria-label={text("Agent 任务不可用", "Agent task unavailable")}>
     <Alert type="info" title={text("当前环境无法读取此 Agent 任务", "This Agent task is unavailable here")}
       description={text("任务没有重新创建或执行。接通原任务来源后，才能按原记录继续。", "The task has not been recreated or executed. Its original source is required to continue.")} />
     <Button onClick={() => navigate("/agent")}>{text("返回首页", "Back to Home")}</Button>
   </main>;
   if (demo) return <AgentDemoConversation />;
-  if (capabilityId && !capability) return <main className="platform-agent-workbench">
+  const preparation = composeRequested && capability && (!capability.configuration || options.preparationFor?.(capability));
+  const owner = preparation && workspace.assistants?.find(item => item.skills.includes(capability));
+  if (capabilityId !== undefined && (!capability || preparation && !owner)) return <main className="platform-agent-workbench">
     <QueryState loading={capabilitySource.isPending} error={capabilitySource.errors[0]} onRetry={capabilitySource.refetch}>
       <Empty description={text("此工作能力当前不可用", "This work capability is unavailable")}>
         <Button onClick={() => navigate("/agent")}>{text("返回首页", "Back to Home")}</Button>
@@ -1025,12 +1034,8 @@ export function AgentWorkbench({ view = "home", conversationId, admissionKey, ta
     </QueryState>
   </main>;
   if (view === "new" && !capability) return <main className="platform-agent-workbench agent-directory-page"><AssistantDirectory /></main>;
-  if (view === "new" && capability && (!capability.configuration || options.preparationFor?.(capability)) && !conversationId && !admissionKey && !taskId) {
-    const role = workspace.assistants?.find(item => item.skills.includes(capability));
-    if (role && capabilitySource.isCurrent(capability)) {
-      return <PrepareSkillGoal key={JSON.stringify([agentCapabilityKey(capability), capabilitySource.draftBasis(capability)])} role={role} skill={capability} />;
-    }
-  }
+  if (capability && owner)
+    return <PrepareSkillGoal key={JSON.stringify([agentCapabilityKey(capability), capabilitySource.draftBasis(capability)])} role={owner} skill={capability} />;
   const connected = Boolean(options.agentTaskSources?.length);
   const hasAssistant = workspace.assistants?.some(role => role.skills.some(item => capabilitySource.isCurrent(item)));
   const coreReadPaused = cores.isPending && cores.fetchStatus === "paused";
@@ -1039,7 +1044,7 @@ export function AgentWorkbench({ view = "home", conversationId, admissionKey, ta
     {capability && !Chat && <header className="agent-capability-heading"><h1>{corePageText(capability.title, locale)}</h1>
       <p className="agent-subtitle">{corePageText(capability.description, locale)}</p>
       <Button size="small" disabled={Boolean(workspace.draft)} onClick={() => {
-        if (capabilitySource.isCurrent(capability)) workspace.setDraft(corePageText(capability.prompt, locale));
+        if (!workspace.draft && capabilitySource.isCurrent(capability)) workspace.applyDraftSuggestion(corePageText(capability.prompt, locale));
       }}>
         {text("使用目标示例", "Use suggested goal")}</Button>
     </header>}
