@@ -235,6 +235,18 @@ node packages/core-contracts/dist/blueprint-check.js proposed.json --before orig
 - `--before` 按[规范化业务内容](src/blueprint-review.ts)显示变化。合同版本、权限、引用、审批依据、检查点和发出事件的先后参与 `blueprintHash`。显示文案、集合排列、复用建议及其采纳状态不参与。业务变化须重新确认。业务摘要、生成计划指纹与逐笔审批各自独立。
 - `--project` 只核对所选包的 `package.json`、已有的 `core.scaffold.json` 和 `core.manifest.json`。列出可核映射、缺少的选装入口、存量冲突及拟新增的 `core.blueprint.json`。缺静态清单、实际入口、宿主注入、业务授权和原结果均留给原实现核实。
 
+### 按蓝图预览或新增
+
+固定底座须提供同版 `/blueprint` 出口。使用[原生成器](src/create.ts)，`--from-blueprint` 相对所选工作区，`--id` 和 `--package` 必须与蓝图一致。底座来源文件和固定工作区的要求见下节。
+
+```sh
+node packages/core-contracts/dist/create.js --plan --workspace . --target packages/review-card-core --id review-card --package @example/review-card --from-blueprint packages/core-contracts/examples/review-card.blueprint.json --platform-source platform-source.json
+```
+
+1. 新项目的计划只生成 `core.blueprint.json`、读取该声明的 `src/blueprint.ts`、包与类型配置、README 和 `core.scaffold.json`。命名空间为预留前缀。生成来源记录底座提交、合同版本、蓝图版本、业务摘要和生成文件摘要。实际接口、服务、页面和迁移由 Core 实现。
+2. 存量项目先用 `blueprint:check --project` 对照。确需新增时，在同一条预览命令中选择已有目标并加入 `--add-blueprint`，仅拟新增 `core.blueprint.json`。原静态清单或脚手架必须能核定身份，包名、版本和可核的声明须一致。原蓝图已存在时拒绝新增。原脚手架、手写源码和迁移均不重写。
+3. 核对文件清单、来源和指纹后，把 `--plan` 替换为 `--expect-plan <fingerprint>`。蓝图模式必须给出原计划指纹；生成材料或据以核对的存量文件变化须重新预览。建议采纳状态不改变业务授权，但若写入的文件字节不同，生成指纹会改变。
+
 ## 安全生成最小 Core
 
 在固定公开底座工作区准备同版开发依赖并构建本包后，可直接使用包内命令。`platform-source.json` 是显式提供的来源 JSON，包含 `repository` 和 40 位小写 `commit`；官方底座的稳定来源使用 `https://github.com/JinPen-G/Nativark`。Git 工作区须位于该提交，接入合同、根锁与共用 TS 配置没有未提交差异；公开底座归档则按原 `platform.source.json` 回执核来源和合同文件摘要。命令不访问网络。

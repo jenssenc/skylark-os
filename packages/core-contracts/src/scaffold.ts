@@ -7,19 +7,21 @@ import { createHash } from "node:crypto";
 import { closeSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import { z } from "zod";
-import { CoreIdSchema, CorePackagePathSchema, CoreSourceSchema } from "./manifest";
+import { CORE_CONTRACT_VERSION, CoreIdSchema, CorePackagePathSchema, CoreSourceSchema } from "./manifest";
+import { CoreBlueprintPackageNameSchema, coreSqlPrefix } from "./blueprint";
+import { BlueprintError, CORE_BLUEPRINT_FILE, blueprintHash, inspectBlueprintProject, readBlueprint } from "./blueprint-review";
 import { ordinaryPackageDirectory } from "./package-directory";
 import { buildRepositoryCapabilityIndex } from "./repository-index";
 import { CORE_GUIDE_SOURCE_FILE } from "./guide";
 import { CoreReleaseVersionSchema, isCoreVersionSupported } from "./version";
 
-const packageNameSchema = z.string().max(214).regex(/^(?:@[a-z0-9][a-z0-9-]*\/)?[a-z][a-z0-9]*(?:-[a-z0-9]+)*$(?![\s\S])/)
-  .refine(value => !["node_modules", "favicon.ico"].includes(value));
 export const CoreScaffoldOptionsSchema = z.object({
   workspace: z.string().min(1),
   target: CorePackagePathSchema.refine(value => /^packages\/[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/.test(value), "目标使用 packages/<小写字母数字连字符新目录>"),
   coreId: CoreIdSchema,
-  packageName: packageNameSchema,
+  packageName: CoreBlueprintPackageNameSchema,
+  fromBlueprint: CorePackagePathSchema.optional(),
+  addBlueprint: z.literal(true).optional(),
   platformSource: CoreSourceSchema.refine(value => /^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(value.repository), "底座来源使用固定公开 GitHub 仓库地址")
 }).strict();
 export type CoreScaffoldOptions = z.infer<typeof CoreScaffoldOptionsSchema>;
@@ -54,7 +56,7 @@ function readJson(file: string): unknown {
   }
 }
 
-function platformMaterials(workspace: string, source: CoreScaffoldOptions["platformSource"]) {
+function platformMaterials(workspace: string, source: CoreScaffoldOptions["platformSource"], blueprint = false) {
   const receiptFile = join(workspace, "platform.source.json");
   let readPinned: (file: string) => Buffer;
   if (lstatSync(receiptFile, { throwIfNoEntry: false })) {
@@ -93,7 +95,15 @@ function platformMaterials(workspace: string, source: CoreScaffoldOptions["platf
   const lock = z.object({ lockfileVersion: z.literal(3), packages: z.record(z.object({ version: z.string().optional() }).passthrough()) })
     .passthrough().parse(JSON.parse(readPinned("package-lock.json").toString("utf8")));
   const dependencies: Record<string, string> = {}, devDependencies: Record<string, string> = {};
+  if (blueprint) {
+    const manifest = JSON.parse(readPinned("packages/core-contracts/package.json").toString("utf8"));
+    const entry = manifest.exports?.["./blueprint"];
+    if (entry?.default !== "./dist/blueprint.js" || entry.types !== "./dist/blueprint.d.ts"
+        || !manifest.typesVersions?.["*"]?.blueprint?.includes("dist/blueprint.d.ts"))
+      return fail("blueprint_unavailable", "packages/core-contracts/package.json", "exports", "所选底座未提供领域蓝图，请核定同版公开合同");
+  }
   for (const name of ["core-contracts", "core-host", "platform-contracts", "platform-core-host", "platform-server", "platform-admin", "platform-api"]) {
+    if (blueprint && name !== "core-contracts") continue;
     const directory = `${name === "platform-api" ? "apps" : "packages"}/${name}`;
     const metadata = z.object({ name: z.literal(`@rental-os/${name}`), version: CoreReleaseVersionSchema }).passthrough()
       .parse(JSON.parse(readPinned(`${directory}/package.json`).toString("utf8")));
@@ -107,9 +117,12 @@ function platformMaterials(workspace: string, source: CoreScaffoldOptions["platf
     if (!version || !/^\d+\.\d+\.\d+$/.test(version)) return fail("dependency_unpinned", "package-lock.json", name, "缺少可复用的固定直接依赖版本");
     return [name, version];
   }));
-  Object.assign(dependencies, pin(["zod", "@prisma/client", "@nestjs/common", "@nestjs/core", "@nestjs/config", "@nestjs/platform-express",
+  if (blueprint) Object.assign(devDependencies, pin(["typescript"]));
+  else {
+    Object.assign(dependencies, pin(["zod", "@prisma/client", "@nestjs/common", "@nestjs/core", "@nestjs/config", "@nestjs/platform-express",
     "class-validator", "class-transformer", "reflect-metadata", "rxjs", "react", "react-dom", "react-router-dom", "@tanstack/react-query", "motion"]));
-  Object.assign(devDependencies, pin(["@types/node", "@types/react", "@types/react-dom", "typescript", "vite", "@vitejs/plugin-react", "tailwindcss", "@tailwindcss/vite"]));
+    Object.assign(devDependencies, pin(["@types/node", "@types/react", "@types/react-dom", "typescript", "vite", "@vitejs/plugin-react", "tailwindcss", "@tailwindcss/vite"]));
+  }
   const guide = readPinned(CORE_GUIDE_SOURCE_FILE);
   // 公开 Markdown 的检出换行可随系统变化；迁移/源码回执仍核原字节。
   return { dependencies, devDependencies, guideSha256: hash(Buffer.from(guide.toString("utf8").replace(/\r\n/g, "\n"))) };
@@ -182,13 +195,73 @@ function templateFiles(values: Readonly<Record<string, string>>): Map<string, Bu
   return files;
 }
 
+/** 领域骨架只接声明合同。不能为一个未实现的领域套用条目样板的租户范围、权限或迁移。 */
+function prepareBlueprint(input: CoreScaffoldOptions, workspace: string, parent: string) {
+  const { coreId, packageName, platformSource, target, fromBlueprint, addBlueprint } = input;
+  if (!fromBlueprint) return fail("blueprint_required", "create", "fromBlueprint", "显式新增须指定原蓝图");
+  const directory = join(workspace, target);
+  try {
+    const b = readBlueprint(workspace, fromBlueprint);
+    if (b.coreId !== coreId || b.packageName !== packageName)
+      return fail("identity_mismatch", fromBlueprint, b.coreId !== coreId ? "coreId" : "packageName", "蓝图须与所选 Core 和包名一致");
+    const existing: Record<string, string> = {};
+    if (addBlueprint) {
+      const project = inspectBlueprintProject(b, directory);
+      const conflict = project.conflicts[0];
+      if (conflict) return fail("project_conflict", conflict.file, conflict.field, conflict.reason);
+      if (project.additions.some(item => item.action === "conflict"))
+        return fail("target_not_empty", CORE_BLUEPRINT_FILE, "", "原蓝图已存在，禁止覆盖");
+      for (const file of ["package.json", "core.manifest.json", "core.scaffold.json"]) {
+        const path = join(directory, file);
+        if (lstatSync(path, { throwIfNoEntry: false })) existing[file] = hash(readFile(path));
+      }
+      if (!existing["core.manifest.json"] && !existing["core.scaffold.json"])
+        return fail("identity_unresolved", target, "id", "原 Core 身份未经原清单或脚手架核定，仅支持只读对照");
+    } else checkConflicts(workspace, target, coreId, packageName);
+    const materials = platformMaterials(workspace, platformSource, true);
+    const files = new Map<string, Buffer>();
+    const bytes = Buffer.from(json(b));
+    files.set(CORE_BLUEPRINT_FILE, bytes);
+    const blueprint = { format: b.format, version: b.version, contractVersion: CORE_CONTRACT_VERSION,
+      file: CORE_BLUEPRINT_FILE, sha256: hash(bytes), blueprintHash: blueprintHash(b),
+      mode: addBlueprint ? "add" as const : "new" as const, existing };
+    const namespaces = { api: "/api/cores/" + coreId, permission: coreId + ":", schema: coreId + ".",
+      migration: "core." + coreId + ".", table: coreSqlPrefix(coreId) + "_" };
+    if (!addBlueprint) {
+      files.set("package.json", Buffer.from(json({ name: packageName, version: b.version, private: true,
+        scripts: { lint: "tsc -p tsconfig.json --noEmit" }, dependencies: materials.dependencies, devDependencies: materials.devDependencies })));
+      files.set("tsconfig.json", Buffer.from(json({ extends: "../../tsconfig.base.json", compilerOptions: {
+        noEmit: true, resolveJsonModule: true }, include: ["src/**/*.ts"] })));
+      files.set("src/blueprint.ts", Buffer.from([
+        '/** 只读声明；业务服务、权限和原收据由所属 Core 接入。 */',
+        'import { CoreDomainBlueprintSchema, type CoreDomainBlueprint } from "@rental-os/core-contracts/blueprint";',
+        'import input from "../core.blueprint.json";',
+        'export const blueprint: CoreDomainBlueprint = CoreDomainBlueprintSchema.parse(input);', ""
+      ].join("\n")));
+      files.set("core.scaffold.json", Buffer.from(json({ format: "zelo-core-scaffold-1", id: coreId, packageName,
+        platform: { source: platformSource, ...materials }, namespaces, blueprint })));
+      files.set("README.md", Buffer.from(["# " + coreId, "", "在底座工作区根目录复核[领域蓝图](core.blueprint.json)：", "",
+        "    node packages/core-contracts/dist/blueprint-check.js " + target + "/" + CORE_BLUEPRINT_FILE + " --project " + target,
+        "", "原始版本与摘要见 [生成来源](core.scaffold.json)。此骨架仅包含声明。核清待确认项后，按[固定版接入手册]("
+        + platformSource.repository.replace(/\.git$/, "") + "/blob/" + platformSource.commit + "/" + CORE_GUIDE_SOURCE_FILE
+        + ")实现原业务事务、读权、原收据与所选入口，再登记到宿主。", ""].join("\n")));
+    }
+    return { workspace, parent, target, coreId, packageName, platformSource, namespaces, files, blueprint };
+  } catch (error) {
+    if (!(error instanceof BlueprintError)) throw error;
+    const issue = error.issues[0];
+    return fail("blueprint_invalid", issue.file, issue.field, issue.reason);
+  }
+}
+
 function prepareCoreProject(input: CoreScaffoldOptions) {
   const parsed = CoreScaffoldOptionsSchema.safeParse(input);
   if (!parsed.success) return fail("input_invalid", "create", parsed.error.issues[0].path.join("."), parsed.error.issues[0].message);
   const { coreId, packageName, target, platformSource } = parsed.data;
   const workspace = ordinaryPackageDirectory(parsed.data.workspace);
   const parent = ordinaryPackageDirectory(join(workspace, "packages"));
-  const tablePrefix = `core_${coreId.replace(/-/g, "_")}`;
+  if (parsed.data.fromBlueprint || parsed.data.addBlueprint) return prepareBlueprint(parsed.data, workspace, parent);
+  const tablePrefix = coreSqlPrefix(coreId);
   const namespaces = { api: `/api/cores/${coreId}`, permission: `${coreId}:item:read`,
     schema: `${coreId}.`, migration: `core.${coreId}.items.initial`, table: `${tablePrefix}_items` };
   checkConflicts(workspace, target, coreId, packageName);
@@ -213,12 +286,13 @@ function prepareCoreProject(input: CoreScaffoldOptions) {
   files.set("src/manifest.ts", Buffer.from(manifestFile.toString("utf8").replace("MIGRATION_SHA256", hash(migration))));
   files.set("core.scaffold.json", Buffer.from(json({ format: "zelo-core-scaffold-1", id: coreId, packageName,
     platform: { source: platformSource, ...materials }, namespaces })));
-  return { workspace, parent, target, coreId, packageName, platformSource, namespaces, files };
+  return { workspace, parent, target, coreId, packageName, platformSource, namespaces, files, blueprint: undefined };
 }
 
 function describePlan(prepared: ReturnType<typeof prepareCoreProject>) {
   const { target, coreId, packageName, platformSource, namespaces, files } = prepared;
   const plan = { format: "zelo-core-scaffold-plan-1" as const, target, coreId, packageName, platformSource, namespaces,
+    ...(prepared.blueprint && { blueprint: prepared.blueprint }),
     files: [...files].map(([path, bytes]) => ({ path: `${target}/${path}`, bytes: bytes.length, sha256: hash(bytes), action: "create" as const })),
     effects: { overwrite: false, install: false, database: false, defaultGrants: false, modelCalls: false } as const };
   return { ...plan, fingerprint: hash(Buffer.from(json(plan))) };
@@ -227,13 +301,15 @@ function describePlan(prepared: ReturnType<typeof prepareCoreProject>) {
 /** 生成前只读预览。实际生成重新核来源、目标与冲突，不将预览摘要当成写权。 */
 export function planCoreProject(input: CoreScaffoldOptions) {
   const prepared = prepareCoreProject(input);
-  checkConflicts(prepared.workspace, prepared.target, prepared.coreId, prepared.packageName, true);
+  if (prepared.blueprint?.mode !== "add") checkConflicts(prepared.workspace, prepared.target, prepared.coreId, prepared.packageName, true);
   return describePlan(prepared);
 }
 
 export function createCoreProject(input: CoreScaffoldOptions, expectedPlan?: string) {
   const prepared = prepareCoreProject(input);
   const { workspace, parent, target, coreId, packageName, platformSource, namespaces, files } = prepared;
+  if (prepared.blueprint && !expectedPlan)
+    return fail("plan_required", "create", "expectedPlan", "先预览蓝图生成计划，再指定该计划指纹");
   if (expectedPlan !== undefined && (!/^[a-f0-9]{64}$/u.test(expectedPlan) || describePlan(prepared).fingerprint !== expectedPlan))
     return fail("plan_changed", "create", "expectedPlan", "生成材料与已查看的计划不同，请重新预览；未写入文件");
 
@@ -244,7 +320,10 @@ export function createCoreProject(input: CoreScaffoldOptions, expectedPlan?: str
   catch { return fail("workspace_busy", "packages/.core-scaffold.lock", "", "已有生成操作或不可写；等待原操作结束，残锁须核明后处理"); }
   const written: string[] = [], directories: string[] = [];
   try {
-    checkConflicts(workspace, target, coreId, packageName, true);
+    // 索引读取可能较慢。锁内在落盘前复核来源、蓝图和存量清单，拒绝失效的预览。
+    if (prepared.blueprint?.mode !== "add") checkConflicts(workspace, target, coreId, packageName, true);
+    if (prepared.blueprint && describePlan(prepareCoreProject(input)).fingerprint !== expectedPlan)
+      return fail("plan_changed", "create", "expectedPlan", "来源或目标已变化，请重新预览");
     if (!lstatSync(directory, { throwIfNoEntry: false })) { mkdirSync(directory); directories.push(directory); }
     for (const [name, bytes] of files) {
       const output = join(directory, name), ancestors: string[] = [];
@@ -255,7 +334,9 @@ export function createCoreProject(input: CoreScaffoldOptions, expectedPlan?: str
       try { writeFileSync(fd, bytes); } finally { closeSync(fd); }
     }
     return { status: "created" as const, directory, coreId, packageName, platformSource, namespaces,
-      files: [...files.keys()], next: "按生成 README 显式装配 workspace 与固定锁；构建和静态检查后再准备宿主授权与数据" };
+      ...(prepared.blueprint && { blueprint: prepared.blueprint }), files: [...files.keys()],
+      next: prepared.blueprint ? "按原清单核对蓝图、待确认业务规则及实际动作和原收据。声明不代表实现或批准。"
+        : "按生成 README 显式装配 workspace 与固定锁；构建和静态检查后再准备宿主授权与数据" };
   } catch (error) {
     // 只撤销本次独占创建的文件及空目录，不递归清理，更不删除调用方原有的空目标。
     for (const file of written.reverse()) {

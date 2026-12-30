@@ -2,21 +2,25 @@
 import { readFileSync } from "node:fs";
 import { CoreScaffoldError, createCoreProject, planCoreProject } from "./scaffold";
 
-const usage = "用法：node packages/core-contracts/dist/create.js [--plan | --expect-plan <已查看计划摘要>] --workspace <固定底座目录> --target packages/<新目录> --id <Core-ID> --package <npm包名> --platform-source <底座来源JSON>";
+const usage = "用法：node packages/core-contracts/dist/create.js [--plan | --expect-plan <已查看计划摘要>] [--from-blueprint <蓝图.json> [--add-blueprint]] --workspace <固定底座目录> --target packages/<目录> --id <Core-ID> --package <npm包名> --platform-source <底座来源JSON>";
 try {
   const args = process.argv.slice(2), options = new Map<string, string>();
   if (args.length === 1 && args[0] === "--help") process.stdout.write(`${usage}\n`);
   else {
-    const allowed = new Set(["--workspace", "--target", "--id", "--package", "--platform-source", "--expect-plan"]);
-    let preview = false;
-    for (let index = 0; index < args.length; index += 2) {
-      if (args[index] === "--plan" && !preview) { preview = true; index--; continue; }
-      if (!allowed.has(args[index]) || options.has(args[index]) || !args[index + 1] || args[index + 1].startsWith("--")) throw new Error(usage);
-      options.set(args[index], args[index + 1]);
+    const required = ["--workspace", "--target", "--id", "--package", "--platform-source"];
+    const allowed = new Set([...required, "--expect-plan", "--plan", "--from-blueprint", "--add-blueprint"]);
+    for (let index = 0; index < args.length; index++) {
+      const key = args[index];
+      if (!allowed.has(key) || options.has(key)) throw new Error(usage);
+      const value = key === "--plan" || key === "--add-blueprint" ? "yes" : args[++index];
+      if (!value || value.startsWith("--")) throw new Error(usage);
+      options.set(key, value);
     }
-    if ([...allowed].filter(key => key !== "--expect-plan").some(key => !options.has(key)) || preview && options.has("--expect-plan")) throw new Error(usage);
+    const preview = options.has("--plan");
+    if (required.some(key => !options.has(key)) || preview && options.has("--expect-plan")) throw new Error(usage);
     const input = { workspace: options.get("--workspace")!, target: options.get("--target")!,
       coreId: options.get("--id")!, packageName: options.get("--package")!,
+      fromBlueprint: options.get("--from-blueprint"), addBlueprint: options.has("--add-blueprint") ? true as const : undefined,
       platformSource: JSON.parse(readFileSync(options.get("--platform-source")!, "utf8")) };
     const result = preview ? planCoreProject(input) : createCoreProject(input, options.get("--expect-plan"));
     process.stdout.write(`${JSON.stringify(result)}\n`);
