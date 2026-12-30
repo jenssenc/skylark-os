@@ -45,6 +45,7 @@ type Principal = Parameters<Reader['read']>[1];
 type Options = Pick<Parameters<typeof createPublicTenantTaskAuthority>[0], 'auth' | 'assertDataAvailable' | 'clock'> & {
   db: PrismaClient; crm: Parameters<typeof createCrmRenewalTaskParticipant<Tx>>[0];
   mapping: Parameters<typeof createCrmRenewalInputParticipant>[0]['sources']['mapping'];
+  orderReturn?: Parameters<typeof createRenewalAssignments>[0]['orderReturn'];
   configurationOn: NonNullable<Parameters<typeof createCrmRenewalInputParticipant>[0]['configurationOn']>;
   cipher: SecretBox;
   subscriptions: RenewalSubscriptions;
@@ -322,6 +323,10 @@ export function createCrmRenewalHistory(input: Options): Reader & Pick<ReturnTyp
   function coordinator(authority: Bound, principal: Principal, taskId: string) {
     const sources = createCrmRenewalInputParticipant({ db: bodyDatabase, transactions, sources: { mapping: input.mapping, knowledge },
       clock, configurationOn: input.configurationOn,
+      async assignmentOn(tx, id) {
+        if (id !== taskId) throw denied();
+        return (await assignments.originalOn(tx, authority, taskId, 'current')).basis;
+      },
       currentOn: (tx, id, purpose) => purpose === 'work' ? authority.actionOn(tx, id, 'transition_task')
         : authority.readActionOn(tx, id, 'read_step_terminal') });
     const collaboration = createPublicAiCollaborationPersistence({ db, authority, transactions, clock,
@@ -355,6 +360,7 @@ export function createCrmRenewalHistory(input: Options): Reader & Pick<ReturnTyp
       async verifyDecisionOn(tx, decision, actor) {
         if (decision.taskId !== taskId || actor.actorId !== principal.subjectId) throw denied();
         await authority.actionOn(tx, taskId, 'transition_task');
+        if (decision.decision === 'approved') await assignments.originalOn(tx, authority, taskId, 'current');
       },
     } });
   }
@@ -602,7 +608,8 @@ export function createCrmRenewalHistory(input: Options): Reader & Pick<ReturnTyp
         const { basis, result, readDrafts, validity } = await analysisOn(tx, authority, principal, taskId);
         const saved = await readDrafts().catch(omitRestrictedCrmData);
         return CrmRenewalResultSchema.parse({ taskId, resultId: result.resultId, contentHash: result.contentHash,
-          recommendation: result.text, generatedAt: result.generatedAt, sources: basis.orders, goal: basis.goal, drafts: saved?.drafts,
+          recommendation: result.text, generatedAt: result.generatedAt, sources: basis.orders, assignedReturn: basis.assignedReturn,
+          goal: basis.goal, drafts: saved?.drafts,
           selection: basis.selection, analyses: result.analyses, actualModel: result.actualModel,
           knowledge: basis.knowledge ?? [],
           customerName: basis.customerName, ...await validity() });
@@ -630,7 +637,7 @@ export function createCrmRenewalHistory(input: Options): Reader & Pick<ReturnTyp
         verifyRenewalDraft(drafts[0], { draft: value.draft, command: fields }, 'frozen');
         return { taskId, approval, ownerId: value.ownerId, planRevision: value.planRevision, resultId: result.resultId,
           target: { customerId: value.customerId, revision: basis.orders.revision },
-          command: value.command, customerName: basis.customerName, drafts, ...await validity() };
+          command: value.command, assignedReturn: basis.assignedReturn, customerName: basis.customerName, drafts, ...await validity() };
       }, { isolationLevel: 'RepeatableRead', maxWait: 2500, timeout: 5000 }));
     },
     compare(request, principal, taskId, query) {

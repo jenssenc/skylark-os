@@ -53,10 +53,13 @@ function analysisIntent({ original, node, parents, runId, manifest }: RenewalRun
   const customer = { revision: basis.orders.revision, kind: original.original.objects.target.fields.kind,
     lifecycle: original.original.objects.target.fields.lifecycle };
   const orders = basis.orders.orders.map(({ orderId, workspaceId, revision, status, startAt, actualRentalStartAt,
-    effectiveEndAt, endAt, carrierRentalDueAt, completedAt }) =>
-    ({ orderId, workspaceId, revision, status, startAt, actualRentalStartAt, effectiveEndAt, endAt, carrierRentalDueAt, completedAt }));
+    effectiveEndAt, endAt, carrierRentalDueAt, completedAt, returnDue }) =>
+    ({ orderId, workspaceId, revision, status, startAt, actualRentalStartAt, effectiveEndAt, endAt, carrierRentalDueAt, completedAt,
+      ...(basis.assignedReturn && { returnDue }) }));
   const scope = { coverage: basis.orders.mappingCoverage, from: basis.selection.from, until: basis.selection.until,
-    timeField: basis.selection.timeField, orders };
+    timeField: basis.selection.timeField, orders,
+    ...(basis.assignedReturn && { returnBasisAt: basis.assignedReturn.assignedAt,
+      returnBasis: '应还结论来自Rental服务端。未核实的判断保持待核，不用约定结束时间重算，不据此推定续租资格。' }) };
   const chunks = original.original.documents.chunks.map(({ documentId, documentVersion, chunkId, locator, text }) =>
     ({ documentId, documentVersion, chunkId, locator, text }));
   // 专业岗位不接收其他岗位的输入和可能含有其他客户信息的自由文本目标。

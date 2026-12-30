@@ -37,6 +37,7 @@ export const prepareCrmAiHost: PrepareCrmHost = (lock, handoff) => prepareCrmHos
   return { contribution, authorize, researchTasks, tasks(mapping, cipher, source, definition) {
     return createCrmRenewalHistory({ db: context.database, auth: history.auth, assertDataAvailable: history.assertDataAvailable,
       mapping, cipher, subscriptions: history.subscriptions, workspacePrincipal: history.workspacePrincipal,
+      orderReturn: typeof rental.rentalMemberOrderReturn === "function" ? rental.rentalMemberOrderReturn : undefined,
       taskMembers: {
         async revision(tx, tenantId, userId) {
           const rows = await platformData(tx).readCrmMemberAssignment3<{ revision: bigint | number }[]>([tenantId, "crm", userId]);

@@ -11,6 +11,7 @@ import { CRM_CORE_ID, CRM_RENEWAL_SCENE, CrmRenewalReviewSchema, CrmRenewalBasis
   type CrmCustomer, type CrmCustomerTaskReceipt, type CrmRenewalReview, type CrmRenewalTaskRecord } from "@rental-os/crm-core/contracts";
 import { LinkedBusiness } from "./business-availability";
 import { Reading, useLabels, visible } from "./record-reading";
+import { RenewalReturnBasis } from "./renewal-plan";
 import { matchesRenewalOrderBasis, renewalReadDeadline, sameRenewalOrder,
   type RenewalOrder, type RetainedRenewalSelection, type RenewalCreationLocator } from "./rental-renewal-evidence";
 
@@ -83,8 +84,8 @@ export function RentalRenewalResults({ customer, scope, retained }: Source & { r
               "The same selected order, order revision, mapping and saved time fields match. Original assignment goal")} · {basis.goal}
               <br />{text("原任务", "Original task")} · {basis.taskId}<br />{text("原业务操作", "Original business operation")} · {basis.operationId}
               <br />{text("这只证明本次读取的原关联，不证明可续租、已联系或已续租。", "This verifies the original link in this read. Renewal eligibility, contact and formal renewal remain separate checks.")}</p>
-              <p className="crm-uxd-note">{text("本页不重现旧建议正文。原交办未留存当次 Rental 应还判断时，历史应还依据仍待核，不能拿当前应还投影补成历史，或从字段相符推定旧建议仍适用。原提案请回原任务核对。",
-                "Prior suggestion bodies are not reproduced here. If the assignment did not retain Rental's return decision at that time, the historical return basis remains unverified. Current return projections cannot fill that gap, and matching saved fields do not establish that prior suggestions remain applicable. Review the original proposal in its original task.")}</p>
+              <RenewalReturnBasis orders={basis.orders} assignedReturn={basis.assignedReturn} />
+              <p className="crm-uxd-note">{text("本页不重现旧建议正文，原提案请回原任务核对。", "Prior suggestion bodies are not reproduced here. Review the original proposal in its original task.")}</p>
             </>}
           </Reading>}
         </>}

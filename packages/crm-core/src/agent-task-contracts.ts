@@ -215,9 +215,15 @@ export function matchesCrmRenewalRoles(command: Pick<CrmRenewalPreparation, "mod
   return !selected || selected.length === roles.length - 1 && new Set(selected).size === selected.length
     && selected.every(role => roles.includes(role));
 }
+/** 只留存原交办流程核过的Rental结论。登记时点取原请求，旧交办不从当前投影补写。 */
+export const CrmRenewalAssignedReturnSchema = z.object({ assignedAt: timestamp,
+  customerId: CrmIdSchema, revision: CrmRevisionSchema,
+  orders: z.array(CrmRenewalReviewSchema.shape.orders.element.pick({ hash: true, workspaceId: true, orderId: true,
+    revision: true, mappingRevision: true, returnDue: true }).required({ returnDue: true })).min(1).max(10) }).strict();
 export const CrmRenewalBasisSchema = z.object({ taskId: CrmIdSchema, customerName: CrmCustomerNameSchema,
   operationId: CrmIdSchema,
   goal: CrmRenewalPreparationSchema.shape.goal, selection: CrmRenewalSelectionSchema, orders: CrmRenewalReviewSchema,
+  assignedReturn: CrmRenewalAssignedReturnSchema.optional(),
   knowledge: knowledgeReferences.optional(),
   limits: CrmRenewalPreparationReviewSchema, visibleUntil: timestamp, needsReauthorization: z.boolean().optional() }).strict();
 // 单独核对已请求停止、还没开始下一步的原运行。空步骤也必须绑定成员看到的运行修订。
@@ -297,6 +303,7 @@ export const CrmRenewalParticipantResultSchema = z.discriminatedUnion("role", [
   participantResult.extend({ role: z.literal("policy_knowledge"), knowledge: knowledgeReferences.min(1) }),
 ]);
 export const CrmRenewalResultSchema = z.object({ taskId: CrmIdSchema, resultId: CrmIdSchema, contentHash: payloadHash,
+  assignedReturn: CrmRenewalAssignedReturnSchema.optional(),
   drafts: drafts.optional(),
   actualModel,
   recommendation: z.string().min(1).max(128000), generatedAt: timestamp, checkedAt: timestamp, visibleUntil: timestamp,
@@ -307,6 +314,7 @@ const decision = proposal.extend({ decision: z.enum(["approved", "rejected"]) })
 export const CrmRenewalDecisionSchema = decision.extend({ expectedRevision: CrmRevisionSchema });
 export const CrmRenewalDecisionReceiptSchema = decision.extend({ taskId: CrmIdSchema, decidedAt: timestamp });
 export const CrmRenewalApprovalReviewSchema = proposal.extend({ taskId: CrmIdSchema, planRevision: CrmRevisionSchema,
+  assignedReturn: CrmRenewalAssignedReturnSchema.optional(),
   collaborationRevision: CrmRevisionSchema,
   drafts: drafts.optional(),
   approvalState: z.enum(["pending", "approved"]),
@@ -414,6 +422,7 @@ export const CrmRenewalApprovalSnapshotSchema = CrmRenewalApprovalReviewSchema.p
   taskId: true, ownerId: true, planRevision: true, resultId: true, customerName: true, command: true,
   drafts: true, checkedAt: true, visibleUntil: true,
 }).extend({ approval: CrmRenewalTaskRecordSchema.shape.approval.unwrap(),
+  assignedReturn: CrmRenewalAssignedReturnSchema.optional(),
   // 旧读口未投影客户定位。缺失时只核对原字段，不从当前主档补写提审版本。
   target: CrmRenewalReviewSchema.pick({ customerId: true, revision: true }).optional() });
 

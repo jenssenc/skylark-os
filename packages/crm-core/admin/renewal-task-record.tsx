@@ -25,7 +25,7 @@ import { useCrmTaskSchedule } from "./task-schedule-time";
 import { RenewalSharing } from "./renewal-sharing";
 import { RenewalComparison } from "./renewal-comparison";
 import { RenewalExcerpts, RenewalLimits, renewalQuantity, renewalRoleNames as roleNames } from "./renewal-review";
-import { DraftHistory, RenewalAnalyses, RenewalEvidence, RenewalModel, RenewalPlan, RenewalMaterialDenied, useRenewalMaterialRequest,
+import { DraftHistory, RenewalAnalyses, RenewalEvidence, RenewalReturnBasis, RenewalModel, RenewalPlan, RenewalMaterialDenied, useRenewalMaterialRequest,
   useRenewalProgress, type OpenRenewalAnalysis, type Progress, type RenewalDraft, type RenewalEdits } from "./renewal-plan";
 
 const statuses = {
@@ -345,6 +345,7 @@ function ApprovalReview({ task, approval, current, refresh, progress }: { task: 
       <div className="crm-uxd-side-col">
         <ListSection title={text("审批依据", "Evidence")}>
           <RenewalEvidence orders={orders} selection={selection} knowledge={knowledge} />
+          <RenewalReturnBasis orders={orders} assignedReturn={review.assignedReturn} />
           {orders.mappingCoverage === "partial" && <Alert type="warning" title={text("仅覆盖部分关联订单", "Partial linked order coverage")} />}
           {!knowledge.length && <p>{text("本次未选知识片段，续租政策需人工确认。", "No knowledge excerpts selected. Confirm renewal terms manually.")}</p>}
         </ListSection>
@@ -396,6 +397,7 @@ function OriginalBasis({ task, current, progress }: { task: CrmRenewalTaskRecord
       { key: "period", label: en ? "Selected dates" : "选定日期", value: at(data.selection.from) + " – " + at(new Date(Date.parse(data.selection.until) - 1).toISOString()) },
       { key: "orders", label: en ? "Orders / workspaces" : "订单 / 空间", value: data.orders.orders.map(row => row.orderId + " / " + row.workspaceId).join("、") },
     ]} />
+    <RenewalReturnBasis orders={data.orders} assignedReturn={data.assignedReturn} />
     <RenewalExcerpts items={data.knowledge} />
     {data.orders.mappingCoverage === "partial" && <Alert type="warning" title={en ? "Only part of the order history is covered." : "本次只覆盖部分订单关联。"} />}
     <RenewalLimits review={data.limits} />

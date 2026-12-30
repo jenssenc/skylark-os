@@ -5,6 +5,7 @@ import { useQuery } from "@tanstack/react-query";
 import { CRM_CORE_ID, crmRenewalAwaitingSummary, crmRenewalProgressBlocker, CrmRenewalDraftHistorySchema, CrmRenewalResultSchema,
   CrmRenewalProgressSchema, CrmRenewalProgressReceiptSchema, CRM_RENEWAL_ARTIFACTS,
   type CrmRenewalTaskRecord, type CrmRenewalProgress, type CrmRenewalFollowupDraft } from "@rental-os/crm-core/contracts";
+import { renewalScheduleTime, type CrmRenewalBasisSchema } from "@rental-os/crm-core/contracts";
 import { AgentRegisteredStructuredArtifactView, Form, ORIGINAL_TASK_DETAIL_READ_WINDOW_MS, useCorePageHost, useCoreRequest, useLocale, useCoreForm,
   useCoreViewLifetime, useOriginalTaskReadExpiry } from "@rental-os/platform-admin/core";
 import { ActionButton, Alert, Button, ConfirmAction, Input, ListSection, QueryState, RecordDisclosure, RecordFacts, SaveButton } from "@rental-os/platform-admin/ui";
@@ -344,6 +345,29 @@ function FollowupFields({ result, progress, current, edits, zone, reload }: { re
   </ListSection>;
 }
 
+/** 当次依据只来自原请求已留存的结论，当前应还由原读取口另行核权。缺证不回填。 */
+export function RenewalReturnBasis({ orders, assignedReturn }: Pick<ReturnType<typeof CrmRenewalBasisSchema.parse>, "orders" | "assignedReturn">) {
+  const { locale } = useLocale(), en = locale === "en-US";
+  const due = (value: Result["sources"]["orders"][number]["returnDue"]) => value?.state === "pending"
+    ? renewalScheduleTime(value.at, locale, "UTC") : value?.state === "not_pending" ? en ? "Outside pending returns" : "不在待还范围" : en ? "Unverified" : "待核";
+  return <div className="crm-uxd-stack">
+    <p>{assignedReturn ? (en ? "Verified when the original assignment was registered" : "原交办登记时核实") + " · " + renewalScheduleTime(assignedReturn.assignedAt, locale, "UTC")
+      : en ? "No Rental return decision was retained in this assignment. Its historical return basis remains unverified." : "原交办未留存当次 Rental 应还结论，历史应还依据仍待核。"}</p>
+    {orders.orders.map(row => {
+      const original = assignedReturn?.orders.find(saved => saved.orderId === row.orderId && saved.workspaceId === row.workspaceId);
+      return <RecordFacts key={row.hash} items={[
+        { key: "order", label: en ? "Order / workspace" : "订单 / 空间", value: row.orderId + " · " + row.workspaceId },
+        { key: "assigned", label: en ? "Return basis at assignment" : "交办当次应还依据", value: due(original?.returnDue) },
+        { key: "current", label: en ? "Current verified return" : "当前核实的有效应还", value: due(row.returnDue) },
+        { key: "revision", label: en ? "Original order / mapping revisions" : "当次订单 / 映射修订",
+          value: original ? original.revision + " · " + original.mappingRevision : en ? "Unverified" : "待核" },
+      ]} />;
+    })}
+    <p className="crm-uxd-note">{en ? "Current return decisions do not fill missing history. Return timing does not establish renewal eligibility. A CRM follow-up creation or completion does not establish a formal renewal."
+      : "当前应还不补成历史。应还时间不证明续租资格，CRM 待办创建或完成不证明正式续租。"}</p>
+  </div>;
+}
+
 export function RenewalEvidence({ orders, selection, knowledge }: {
   orders: Result["sources"]; selection: Result["selection"]; knowledge: Result["knowledge"];
 }) {
@@ -499,6 +523,7 @@ export function RenewalPlan({ task, progress, current, showResult, showDrafts, e
       <div className="crm-renewal-recommendation">{result.recommendation}</div>
       <RecordDisclosure title={text("查看客户与订单依据", "Customer and order evidence")}>
         <RenewalEvidence orders={result.sources} selection={result.selection} knowledge={result.knowledge} />
+        <RenewalReturnBasis orders={result.sources} assignedReturn={result.assignedReturn} />
       </RecordDisclosure>
       <RenewalAnalyses analyses={result.analyses} />
     </ListSection>

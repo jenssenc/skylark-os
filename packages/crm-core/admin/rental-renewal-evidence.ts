@@ -10,6 +10,8 @@ export type RetainedRenewalSelection = { value: RenewalReviewSelection };
 export function sameRenewalOrder(left: RenewalOrder, right: RenewalOrder) {
   return left.workspaceId === right.workspaceId && left.orderId === right.orderId;
 }
+const sameReturn = (left: { state: string; at?: string } | undefined, right: { state: string; at?: string } | undefined) =>
+  left?.state === right?.state && left?.at === right?.at;
 export function matchesRenewalOrderBasis(value: unknown, currentValue: unknown, selected: RenewalOrder, customer: Pick<CrmCustomer, "id" | "revision">, taskId: string) {
   const parsed = CrmRenewalBasisSchema.safeParse(value), current = CrmRenewalReviewSchema.safeParse(currentValue);
   if (!parsed.success || !current.success) return false;
@@ -21,14 +23,22 @@ export function matchesRenewalOrderBasis(value: unknown, currentValue: unknown, 
   const rows = basis.orders.orders.filter(order => sameRenewalOrder(order, selected));
   if (rows.length !== 1) return false;
   const row = rows[0], now = live.orders[0], { orders, timeField, from, until } = basis.selection;
-  // returnDue由Rental另行投影，旧交办快照未携带时不由CRM重算。原订单修订、映射和全部时间须一致。
+  const assigned = basis.assignedReturn;
+  if (assigned && (assigned.customerId !== customer.id || assigned.revision !== customer.revision
+    || assigned.orders.length !== basis.orders.orders.length || assigned.orders.some(saved => {
+      const matching = basis.orders.orders.filter(order => sameRenewalOrder(order, saved));
+      const current = matching[0];
+      return matching.length !== 1 || saved.hash !== current.hash || saved.revision !== current.revision
+        || saved.mappingRevision !== current.mappingRevision || !sameReturn(saved.returnDue, current.returnDue);
+    }))) return false;
+  // 原判断与当前判断各自来自服务端。旧交办缺证仍只核原字段，不从当前结论补成历史。
   return orders.filter(hash => hash === row.hash).length === 1 && new Set(orders).size === orders.length
     && orders.length === basis.orders.orders.length && basis.orders.orders.every(order => orders.includes(order.hash))
     && !!row[timeField] && from < until && row[timeField]! >= from && row[timeField]! < until
     && row.hash === now.hash && row.revision === now.revision && row.mappingRevision === now.mappingRevision
     && row.status === now.status && row.startAt === now.startAt && row.actualRentalStartAt === now.actualRentalStartAt
     && row.endAt === now.endAt && row.effectiveEndAt === now.effectiveEndAt && row.carrierRentalDueAt === now.carrierRentalDueAt
-    && row.completedAt === now.completedAt;
+    && row.completedAt === now.completedAt && (!row.returnDue || sameReturn(row.returnDue, now.returnDue));
 }
 
 export function renewalReadDeadline(checkedAt: string, visibleUntil: string, startedAt: number) {

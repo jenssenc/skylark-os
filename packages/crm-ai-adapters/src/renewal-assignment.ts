@@ -18,7 +18,7 @@ import { aiPersistenceScopeColumns } from '@rental-os/ai-native-server/task-step
 import { AiTaskRepositoryError } from '@rental-os/ai-native-server/task-errors';
 import { createCrmRenewalTaskParticipant, projectCrmRenewalReview } from '@rental-os/crm-core/collaboration';
 import { CrmError, CRM_RENEWAL_SCENE as scene, CrmRenewalAssignmentSchema, CrmRenewalPreparationSchema, CrmRenewalBasisSchema,
-  CrmRenewalPreparationReviewSchema, matchesCrmRenewalRoles,
+  CrmRenewalPreparationReviewSchema, CrmRenewalAssignedReturnSchema, matchesCrmRenewalRoles,
   type CrmRenewalPreparation, type CrmRenewalPreparationReview, type CrmRenewalAssignment } from '@rental-os/crm-core/contracts';
 import { CrmRenewalSourceManifestSchema, type createCrmRenewalInputParticipant } from './renewal-inputs';
 import { createCrmRenewalSources, projectRenewalExcerpts } from './renewal-sources';
@@ -53,7 +53,9 @@ export async function registerRenewalActions(tx: Tx, scopeId: string, taskId: st
     expiresAt: work.includes(operation) ? deadline : readUntil })) });
   if (saved.count !== operations.length) throw conflict();
 }
+const assignedReturn = CrmRenewalAssignedReturnSchema.omit({ assignedAt: true });
 const storedInput = z.object({ command: CrmRenewalPreparationSchema, sourceHash: z.string().regex(/^[a-f0-9]{64}$/),
+  assignedReturn: assignedReturn.optional(),
   organizationModel: CrmRenewalPreparationReviewSchema.shape.organizationModel,
   entitlementRevision: z.number().int().positive(), roles: CrmRenewalPreparationReviewSchema.shape.roles,
   policyExpiresAt: CrmRenewalPreparationReviewSchema.shape.policyExpiresAt }).strict();
@@ -93,6 +95,8 @@ export function createRenewalAssignments(input: {
   db: PrismaClient; bodyDatabase: PrismaClient; transactions: Participant['transactions'];
   assertDataAvailable(tx: Tx): Promise<void>;
   crm: Parameters<typeof createCrmRenewalTaskParticipant<Tx>>[0]; mapping: Participant['sources']['mapping'];
+  /** 只注入同版Rental正式判断，不能来自客户端或CRM自行计时。 */
+  orderReturn?: Parameters<typeof projectCrmRenewalReview>[3];
   knowledge?: Participant['sources']['knowledge'];
   configurationOn: NonNullable<Participant['configurationOn']>; subscriptions: RenewalSubscriptions; clock(): Date;
 }) {
@@ -100,6 +104,14 @@ export function createRenewalAssignments(input: {
   const entitlements = new PrismaSubscriptionBudgetReader(db, subscriptions, clock);
   const tasks = createCrmRenewalTaskParticipant(input.crm);
   const sources = createCrmRenewalSources({ mapping: input.mapping, knowledge: input.knowledge });
+  function returns(original: Awaited<ReturnType<typeof sources.readOn>>) {
+    if (!input.orderReturn) return;
+    const review = projectCrmRenewalReview(original.objects, original.customerId,
+      { expectedRevision: Number(original.objects.target.reference.revision) }, input.orderReturn);
+    return assignedReturn.parse({ customerId: review.customerId, revision: review.revision,
+      orders: review.orders.map(({ hash, workspaceId, orderId, revision, mappingRevision, returnDue }) =>
+        ({ hash, workspaceId, orderId, revision, mappingRevision, returnDue })) });
+  }
   async function entitlementOn(tx: Tx, tenantId: string) {
     await subscriptions.lockCategoryCommercialContext(tenantId, tx, [feature]);
     const current = await entitlements.readIn(tenantId, feature, tx, new AbortController().signal);
@@ -147,7 +159,9 @@ export function createRenewalAssignments(input: {
     if (visibleUntil <= clock().getTime()) throw denied();
     if (original.objects.target.reference.revision !== String(command.expectedRevision)) throw conflict();
     // 交办时展示并冻结租户指定模型。旧记录缺少该字段时只显示原策略版本。
-    const payload = { command, sourceHash: original.hash, entitlementRevision, roles, policyExpiresAt: policy.expiresAt.toISOString(),
+    const returnBasis = returns(original);
+    const payload = { command, sourceHash: original.hash, ...(returnBasis && { assignedReturn: returnBasis }),
+      entitlementRevision, roles, policyExpiresAt: policy.expiresAt.toISOString(),
       organizationModel: { model: route.model, routeRevision: route.routeRevision } };
     const authorizationBindingHash = taskModelIdentity(context);
     const inputHash = hash({ contractVersion, payload, authorizationBindingHash, scopeId: scope.id,
@@ -218,10 +232,11 @@ export function createRenewalAssignments(input: {
       const principal = { tenantId, subjectId: ownerId, audience: 'operator' as const };
       const retentionUntil = task.actionPolicies[0].expiresAt;
       if (retentionUntil <= clock()) throw denied();
-      return { context, principal, root, payload, limits, inputRef, inputRevision: task.inputRevision, retentionUntil, authorizationBindingHash };
+      return { context, principal, root, payload, limits, inputRef, inputRevision: task.inputRevision, retentionUntil,
+        assignedAt: row.createdAt.toISOString(), authorizationBindingHash };
   }
   async function originalOn(tx: Tx, authority: Authority, taskId: string, purpose: 'history' | 'current' | 'resume') {
-      const { context, principal, root, payload, limits, inputRef, inputRevision, retentionUntil, authorizationBindingHash } =
+      const { context, principal, root, payload, limits, inputRef, inputRevision, retentionUntil, assignedAt, authorizationBindingHash } =
         await bindingOn(tx, authority, taskId, purpose === 'history' ? 'history' : 'execution');
       const { command } = payload, { tenantId, subjectId: ownerId } = principal;
       const { scopeId, policyRevision, policyHash, confirmedInputHash: inputHash } = root;
@@ -236,11 +251,18 @@ export function createRenewalAssignments(input: {
       const original = await sources.readOn(tx, principal, command.customerId, command.knowledge ?? [], command.selection,
         until => { visibleUntil = Math.min(visibleUntil, until); });
       if (original.hash !== payload.sourceHash) throw conflict();
-      const orders = projectCrmRenewalReview(original.objects, command.customerId, { expectedRevision: command.expectedRevision });
+      // 旧记录仍按原来源摘要复验。新记录另核原Rental结论，不因规则出口变化沿用旧建议。
+      if (payload.assignedReturn) {
+        const currentReturn = returns(original);
+        if (!currentReturn || hash(currentReturn) !== hash(payload.assignedReturn)) throw conflict();
+      }
+      const orders = projectCrmRenewalReview(original.objects, command.customerId,
+        { expectedRevision: command.expectedRevision }, input.orderReturn);
       await authority.readActionOn(tx, taskId, 'read_step_terminal');
       const now = clock();
       if (visibleUntil <= now.getTime()) throw denied();
       const basis = CrmRenewalBasisSchema.parse({ taskId, goal: command.goal, selection: command.selection, orders,
+        ...(payload.assignedReturn && { assignedReturn: { ...payload.assignedReturn, assignedAt } }),
         ...(original.documents.selection.length ? { knowledge: projectRenewalExcerpts(original.documents) } : {}),
         operationId: renewalOperationId({ tenantId, ownerId, collaborationId: taskId, customerId: command.customerId }),
         customerName: original.objects.target.fields.name, limits: projectLimits(payload, limits, policyRevision, inputHash, now),

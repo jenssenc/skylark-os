@@ -16,7 +16,8 @@ import { AiTaskRepositoryError } from '@rental-os/ai-native-server/task-errors';
 import { createPrismaGuiFenceStore } from '@rental-os/ai-native-server/runtime/gui-takeover-fence';
 import { aiPersistenceScopeColumns, aiStepActionId } from '@rental-os/ai-native-server/task-steps';
 import { projectCrmRenewalReview } from '@rental-os/crm-core/collaboration';
-import { CrmRevisionSchema, CrmRenewalQuerySchema, CRM_FOLLOWUP_PRESET, CRM_RENEWAL_SCENE, type CrmRenewalResultSchema } from '@rental-os/crm-core/contracts';
+import { CrmRevisionSchema, CrmRenewalQuerySchema, CRM_FOLLOWUP_PRESET, CRM_RENEWAL_SCENE,
+  type CrmRenewalBasisSchema, type CrmRenewalResultSchema } from '@rental-os/crm-core/contracts';
 import { prepareCrmRenewalAiAction, CrmRenewalAiActionSchema, CRM_RENEWAL_AI_TOOL, type CrmRenewalAiAction } from './renewal-task';
 import { createCrmRenewalSources, projectRenewalExcerpts } from './renewal-sources';
 import { readRenewalDraftsOn, verifyRenewalDraft } from './renewal-drafts';
@@ -59,6 +60,8 @@ export function createCrmRenewalInputParticipant(input: {
   currentOn(native: Tx, taskId: string, purpose: 'read' | 'work'): Promise<AiExecutionContext>;
   /** 只有重新核准本人强制审批工具后，才能冻结或消费待办。 */
   configurationOn?(native: Tx): Promise<z.infer<typeof configuration>>;
+  /** 宿主原交办复核。新记录的应还结论必须仍与Rental当前判断相符，不能由表单提供。 */
+  assignmentOn?(native: Tx, taskId: string): Promise<z.infer<typeof CrmRenewalBasisSchema>>;
   clock?: () => Date;
 }) {
   if (!isStrictAiTaskTransactionBoundary(input.transactions) || typeof input.currentOn !== 'function') throw denied();
@@ -234,9 +237,13 @@ export function createCrmRenewalInputParticipant(input: {
       ownerId: basis.ownerId, collaborationId: taskId, planRevision: basis.planRevision, planHash: basis.planHash,
       goalHash: basis.goalHash, sourcesHash: renewalFollowupSourcesHash(resultId, contentHash, basis, assignment),
       resultId, customerId, customerRevision: revision, ...(draft && { draft }), command });
+    const assignmentBasis = await input.assignmentOn?.(native, taskId);
+    if (assignmentBasis && (assignmentBasis.taskId !== taskId || assignmentBasis.orders.customerId !== customerId
+      || assignmentBasis.orders.revision !== expectedRevision || hash(assignmentBasis.selection) !== hash(orderSelection))) throw conflict();
     return { ...prepared, contentHash, review: { customerName: objects.target.fields.name, recommendation, analyses, actualModel,
       visibleUntil: new Date(readUntil).toISOString(),
-      orders: projectCrmRenewalReview(objects, customerId, { expectedRevision }), selection: orderSelection,
+      orders: assignmentBasis?.orders ?? projectCrmRenewalReview(objects, customerId, { expectedRevision }),
+      assignedReturn: assignmentBasis?.assignedReturn, selection: orderSelection,
       knowledge: projectRenewalExcerpts(documents) } };
   }
   /** 人工审批沿原负责人已冻结动作追到计量成果，不能据此派发新节点。 */
