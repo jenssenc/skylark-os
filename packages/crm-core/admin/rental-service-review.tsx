@@ -6,11 +6,14 @@ import type { CrmCustomer } from "@rental-os/crm-core/contracts";
 import { CrmTimelinePageSchema, type CrmActivity, type CrmFollowUpTask, type CrmTimelineLocation, type CrmTimelinePage } from "@rental-os/crm-core/timeline-contracts";
 import { Reading, useLabels, visible } from "./record-reading";
 import { TimelineReceipt } from "./timeline-receipt";
+import { FollowUpServiceBasis } from "./followup-service-basis";
 
 const rental = (row: CrmActivity) => !row.revoked && row.source.reference.coreId === "rental" && row.source.reference.objectType === "order";
 function ownPage(page: CrmTimelinePage, customer: CrmCustomer) {
   return [...page.activities, ...page.tasks].every(row => row.tenantId === customer.tenantId && row.customerId === customer.id)
     && page.activities.every(row => row.source.reference.tenantId === customer.tenantId)
+    && page.tasks.every(row => !row.serviceBasis || row.serviceBasis.activityId === row.activityId
+      && row.serviceBasis.collaborationId === row.collaborationId && row.serviceBasis.source.reference.tenantId === customer.tenantId)
     && new Set(page.activities.map(row => row.id)).size === page.activities.length
     && new Set(page.tasks.map(row => row.id)).size === page.tasks.length;
 }
@@ -28,7 +31,7 @@ function ServiceRecord({ row, scope }: { row: CrmActivity; scope: string }) {
   return <>
     <strong>{text("服务登记当前记录", "Current service registration")} · {row.id} · v{row.revision}</strong>
     <p>{text("原单", "Original order")} · {row.source.reference.objectId} · {text("容器", "Container")} · {row.source.reference.container?.id ?? text("待核", "Unverified")}
-      <br />{text("登记时原单修订", "Order revision at registration")} · {row.source.reference.revision ?? text("待核", "Unverified")}
+      <br />{text("当前服务来源修订", "Source revision of the current service")} · {row.source.reference.revision ?? text("待核", "Unverified")}
       <br />{text("协作号", "Collaboration")} · {row.collaborationId}</p>
     <p>{text("原服务完成", "Service completed")} · {time(row.occurredAt, "UTC")} · UTC<br />
       {text("登记时间", "Registered")} · {time(row.recordedAt, "UTC")} · UTC</p>
@@ -36,7 +39,7 @@ function ServiceRecord({ row, scope }: { row: CrmActivity; scope: string }) {
     <TimelineReceipt scope={scope} reference={{ customerId: row.customerId, operationId: row.operationId, action: "activity.recordService", objectId: row.id }} />
   </>;
 }
-function TaskRecord({ row, scope }: { row: CrmFollowUpTask; scope: string }) {
+function TaskRecord({ row, scope, current }: { row: CrmFollowUpTask; scope: string; current?: CrmActivity }) {
   const { text, time } = useLabels();
   const state = row.state === "pending" ? text("待回访", "Pending") : row.state === "completed" ? text("回访待办已完成", "Follow-up task completed") : text("回访待办已取消", "Follow-up task cancelled");
   return <>
@@ -44,6 +47,7 @@ function TaskRecord({ row, scope }: { row: CrmFollowUpTask; scope: string }) {
     <p>{row.title} · {state}<br />{text("办理成员", "Assignee")} · {row.assigneeId}<br />{text("原服务号", "Original service")} · {row.activityId}<br />{text("协作号", "Collaboration")} · {row.collaborationId}</p>
     <p>{text("创建时间", "Created")} · {time(row.createdAt, "UTC")} · UTC<br />{text("当前版本更新时间", "Current revision updated")} · {time(row.updatedAt, "UTC")} · UTC
       <br />{text("期限", "Due")} · {time(row.dueAt, "UTC")} · UTC</p>
+    <FollowUpServiceBasis basis={row.serviceBasis} current={current} />
     <TimelineReceipt scope={scope} reference={{ customerId: row.customerId, operationId: row.operationId, action: "task.createFollowUp", objectId: row.id }} />
   </>;
 }
@@ -86,7 +90,8 @@ function ServiceWindow({ page, customer, scope, offset, choose, move }: { page: 
   const chooseTask = (task: CrmFollowUpTask) => act(() => choose({ kind: "task", customerRevision: customer.revision, activityId: task.activityId, taskId: task.id,
     taskRevision: task.revision, collaborationId: task.collaborationId, operationId: task.operationId }));
   const tasks = (rows: CrmFollowUpTask[]) => rows.map(task => <div className="crm-followup-item" key={task.id + ":" + task.revision}>
-    <TaskRecord row={task} scope={scope} /><Button onClick={() => chooseTask(task)}>{text("按原回访定位服务", "Locate original service")}</Button>
+    <TaskRecord row={task} scope={scope} current={page.activities.find(activity => activity.id === task.activityId && activity.collaborationId === task.collaborationId)} />
+    <Button onClick={() => chooseTask(task)}>{text("按原回访定位服务", "Locate original service")}</Button>
   </div>);
   return <>
     <p className="crm-uxd-note">{text("每页分别读取最多五项服务与回访。选择原记录后重新核对同一服务，跨页资料按原号读取。登记收据、待办创建收据与当前办理状态分开核实，回访不计为续租或复租。",
@@ -113,13 +118,11 @@ function LocatedService({ page, location, offset, scope, move }: { page: CrmTime
       "The current follow-up references this service and collaboration. Read their creation receipts separately. When a rule and watch reference the same service, reconcile these original keys without creating more work.")
       : text("已按原号读到服务登记。回访创建结果继续单独核实，不形成两步均完成的结论。",
         "The service registration was read by its original ID. Follow-up creation remains a separate check. Completion of both steps is unverified.")}</p>
-    {page.activities[0].revision !== 1 && <p role="status">{text("原服务已经换版。回访原记录没有携带创建时的服务修订，历史对应版本待核，当前原记录与收据分别保留。",
-      "The service has changed revision. The follow-up does not retain its service revision at creation. The historical version link remains unverified. Current records and receipts remain separate.")}</p>}
     {(!page.activities[0].source.reference.revision || !page.activities[0].source.reference.container) && <p role="status">{text("原服务来源缺少订单修订或容器，完整原单关联待核。当前服务号、回访号与各自原收据仍分别保留。",
       "The service source lacks an order revision or container. The complete original-order link remains unverified. Current service and task IDs and their original receipts remain separate.")}</p>}
     {!page.tasks.length && <p role="status">{text("本次未核到该服务的回访记录，创建结果仍待原操作核实。保留已读服务登记结果，不会补建。",
       "No follow-up record was verified for this service in this read. Verify creation through the original operation. The service registration remains available. No task is recreated.")}</p>}
-    {page.tasks.map(task => <article className="crm-followup-item" key={task.id + ":" + task.revision}><TaskRecord row={task} scope={scope} /></article>)}
+    {page.tasks.map(task => <article className="crm-followup-item" key={task.id + ":" + task.revision}><TaskRecord row={task} scope={scope} current={page.activities[0]} /></article>)}
     {location.kind === "activity" && <div className="crm-uxd-pager">
       <Button disabled={offset === 0} onClick={() => act(() => move(0), true)}>{text("首批对应回访", "First follow-ups")}</Button>
       <Button disabled={page.nextOffset === null || page.nextOffset > 1000000} onClick={() => { if (page.nextOffset !== null) act(() => move(page.nextOffset!), true); }}>{text("后续对应回访", "More follow-ups")}</Button>

@@ -1,5 +1,6 @@
 /** 原客户业务服务，不执行来源租赁动作。活动与后继待办独立提交，各有同事务原收据。
- * HTTP和自动化共用这些用例；join只能由已授权执行器在活跃原事务调用。 */
+ * HTTP和自动化共用这些用例。回访创建依据仅从当次获权原服务留存，旧记录不回填。
+ * join只能由已授权执行器在活跃原事务调用。 */
 import { createHash, randomUUID } from "node:crypto";
 import type { CorePrincipal } from "@rental-os/core-contracts";
 import { CrmError, CrmIdSchema } from "./contracts";
@@ -88,6 +89,8 @@ export class CrmTimelineService<Tx> {
     const now = this.clock().toISOString();
     const task = CrmFollowUpTaskSchema.parse({ id: this.id(), operationId: command.operationId, tenantId: context.access.tenantId, customerId: command.customerId,
       activityId: activity.id, collaborationId: command.collaborationId, title: command.title, dueAt: command.dueAt,
+      serviceBasis: { activityId: activity.id, activityRevision: activity.revision, activityOperationId: activity.operationId,
+        collaborationId: activity.collaborationId, source: activity.source },
       assigneeId: command.assigneeId, state: "pending", revision: 1, createdBy: context.access.userId, createdAt: now, updatedAt: now });
     await context.store.createTask(task);
     return this.finish(context, { operationId: command.operationId, action: "task.createFollowUp", customerId: command.customerId,
@@ -97,8 +100,10 @@ export class CrmTimelineService<Tx> {
     const command = CrmCreateFollowUpSchema.parse(input);
     await context.confirmFollowUp(command);
     const customer = await this.customer(context, command.customerId, command.customerRevision);
-    const activity = await context.store.activity(command.activityId);
-    if (!activity || activity.revoked || activity.tenantId !== context.access.tenantId || activity.customerId !== command.customerId
+    const raw = await context.store.activity(command.activityId);
+    const activity = raw && CrmActivitySchema.parse(raw);
+    if (!activity || activity.id !== command.activityId || activity.revoked || activity.tenantId !== context.access.tenantId
+      || activity.source.reference.tenantId !== context.access.tenantId || activity.customerId !== command.customerId
       || activity.collaborationId !== command.collaborationId) throw new CrmError("not_found", "后续跟进缺少当前获权的原服务记录");
     await context.observeSource(activity.source);
     await context.assertAssignee(command.customerId, command.assigneeId);
@@ -126,14 +131,7 @@ export class CrmTimelineService<Tx> {
         if (!activity || activity.id !== location.activityId || activity.revoked || activity.tenantId !== context.access.tenantId || activity.customerId !== query.customerId
           || activity.collaborationId !== location.collaborationId) throw new CrmError("not_found", "原服务定位当前不可读");
         await context.observeSource(activity.source);
-        const checkedTask = (raw: CrmFollowUpTask) => {
-          const task = CrmFollowUpTaskSchema.parse(raw);
-          if (task.tenantId !== context.access.tenantId || task.customerId !== query.customerId
-            || task.activityId !== activity.id || task.collaborationId !== activity.collaborationId)
-            throw new CrmError("not_found", "回访不属于当前原服务及协作");
-          return task;
-        };
-        if (location.kind === "task") return { activities: [activity], tasks: [checkedTask(selectedTask!)], nextOffset: null };
+        if (location.kind === "task") return { activities: [activity], tasks: [await this.readTask(context, selectedTask!, activity)], nextOffset: null };
         // 两端经同一来源schema归一后比较，覆盖原订单、容器、修订、事件及完成收据。
         if (activity.revision !== location.activityRevision || activity.operationId !== location.operationId
           || JSON.stringify(activity.source) !== JSON.stringify(location.source))
@@ -143,17 +141,36 @@ export class CrmTimelineService<Tx> {
         if (page.tasks.length > query.limit || new Set(page.tasks.map(task => task.id)).size !== page.tasks.length || page.nextOffset !== null
           && (!Number.isSafeInteger(page.nextOffset) || page.nextOffset <= query.offset))
           throw new CrmError("state_conflict", "原服务回访分页不可核实");
-        return { activities: [activity], tasks: page.tasks.map(checkedTask), nextOffset: page.nextOffset };
+        const tasks: CrmFollowUpTask[] = [];
+        for (const task of page.tasks) tasks.push(await this.readTask(context, task, activity));
+        return { activities: [activity], tasks, nextOffset: page.nextOffset };
       }
       const page = await context.store.list(query.customerId, query.offset, query.limit);
       for (const activity of page.activities) await context.observeSource(activity.source);
+      const tasks: CrmFollowUpTask[] = [];
       for (const task of page.tasks) {
-        const activity = await context.store.activity(task.activityId);
-        if (!activity || activity.customerId !== query.customerId) throw new CrmError("not_found", "原服务记录不可读");
+        const raw = await context.store.activity(task.activityId);
+        const activity = raw && CrmActivitySchema.parse(raw);
+        if (!activity || activity.id !== task.activityId || activity.tenantId !== context.access.tenantId
+          || activity.customerId !== query.customerId) throw new CrmError("not_found", "原服务记录不可读");
         await context.observeSource(activity.source);
+        tasks.push(await this.readTask(context, task, activity));
       }
-      return page;
+      return { ...page, tasks };
     });
+  }
+  private async readTask(context: CrmTimelineContext, raw: CrmFollowUpTask, activity: CrmActivity): Promise<CrmFollowUpTask> {
+    const task = CrmFollowUpTaskSchema.parse(raw);
+    if (task.tenantId !== context.access.tenantId || task.customerId !== activity.customerId
+      || task.activityId !== activity.id || task.collaborationId !== activity.collaborationId)
+      throw new CrmError("not_found", "回访不属于当前原服务及协作");
+    const { serviceBasis, ...current } = task;
+    if (!serviceBasis || activity.revoked) return current;
+    if (serviceBasis.activityId !== task.activityId || serviceBasis.collaborationId !== task.collaborationId
+      || serviceBasis.source.reference.tenantId !== task.tenantId) return current;
+    // 创建时的获权不保留历史来源的读取许可。单独撤下不可核依据，保留已核的当前记录。
+    try { await context.observeSource(serviceBasis.source); } catch { return current; }
+    return task;
   }
   receipt(principal: CorePrincipal, operationId: string) {
     return this.execution.run({ principal, action: "read", purpose: "original_receipt", authentication: "session" },
@@ -168,8 +185,9 @@ export class CrmTimelineService<Tx> {
     if (!value || value.tenantId !== context.access.tenantId || value.actorId !== context.access.userId)
       return { status: "unavailable" as const };
     await this.customer(context, value.customerId);
-    await this.receiptSource(context, value);
-    return { status: "recorded" as const, receipt: this.publicReceipt(value) };
+    const task = await this.receiptSource(context, value);
+    return { status: "recorded" as const, receipt: this.publicReceipt(value),
+      ...(task?.serviceBasis ? { serviceBasis: task.serviceBasis } : {}) };
   }
   private async customer(context: CrmTimelineContext, id: string, revision?: number) {
     const customer = await context.store.customer(id, context.access.userId);
@@ -196,11 +214,19 @@ export class CrmTimelineService<Tx> {
     return this.publicReceipt(value);
   }
   private async receiptSource(context: CrmTimelineContext, value: CrmTimelineReceipt) {
-    const task = value.action === "task.createFollowUp" ? await context.store.task(value.objectId) : undefined;
-    const activity = await context.store.activity(value.action === "activity.recordService" ? value.objectId : task?.activityId ?? "");
-    if (!activity || activity.customerId !== value.customerId || activity.revoked)
+    const rawTask = value.action === "task.createFollowUp" ? await context.store.task(value.objectId) : undefined;
+    const task = rawTask && CrmFollowUpTaskSchema.parse(rawTask);
+    if (value.action === "task.createFollowUp" && (!task || task.id !== value.objectId || task.tenantId !== context.access.tenantId
+      || task.customerId !== value.customerId || task.operationId !== value.operationId))
+      throw new CrmError("not_found", "原回访创建结果不可读");
+    const activityId = value.action === "activity.recordService" ? value.objectId : task!.activityId;
+    const raw = await context.store.activity(activityId);
+    const activity = raw && CrmActivitySchema.parse(raw);
+    if (!activity || activity.id !== activityId || activity.tenantId !== context.access.tenantId || activity.customerId !== value.customerId || activity.revoked
+      || value.action === "activity.recordService" && activity.operationId !== value.operationId)
       throw new CrmError("not_found", "原服务记录不可读");
     await context.observeSource(activity.source);
+    return task ? this.readTask(context, task, activity) : undefined;
   }
   private async finish(context: CrmTimelineContext, value: CrmTimelineReceipt, fingerprint: string, object: CrmActivity | CrmFollowUpTask) {
     const receipt = this.publicReceipt(value);

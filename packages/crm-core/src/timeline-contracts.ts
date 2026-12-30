@@ -15,9 +15,14 @@ export const CrmActivitySchema = z.object({ tenantId: CrmIdSchema, id: CrmIdSche
   recordedAt: z.string().datetime({ precision: 3 }), createdBy: CrmMemberIdSchema, revision: CrmRevisionSchema,
   revoked: z.boolean() }).strict();
 export type CrmActivity = z.infer<typeof CrmActivitySchema>;
+/** 回访原事务从已核权服务取得的创建依据。旧记录可缺省，不能由当前服务回填。 */
+export const CrmFollowUpServiceBasisSchema = z.object({ activityId: CrmIdSchema, activityRevision: CrmRevisionSchema,
+  activityOperationId: CrmIdSchema, collaborationId: z.string().min(1).max(128), source }).strict();
+export type CrmFollowUpServiceBasis = z.infer<typeof CrmFollowUpServiceBasisSchema>;
 export const CrmFollowUpTaskSchema = z.object({ tenantId: CrmIdSchema, id: CrmIdSchema, customerId: CrmIdSchema,
   operationId: CrmIdSchema,
   activityId: CrmIdSchema, collaborationId: z.string().min(1).max(128), title: z.string().min(1).max(160),
+  serviceBasis: CrmFollowUpServiceBasisSchema.optional(),
   assigneeId: CrmMemberIdSchema, dueAt: z.string().datetime({ precision: 3 }),
   state: z.enum(["pending", "completed", "cancelled"]), revision: CrmRevisionSchema,
   createdBy: CrmMemberIdSchema, createdAt: z.string().datetime({ precision: 3 }), updatedAt: z.string().datetime({ precision: 3 }) }).strict();
@@ -33,7 +38,8 @@ export const CrmTimelineReceiptSchema = z.object({ operationId: CrmIdSchema,
   objectId: CrmIdSchema, revision: CrmRevisionSchema }).strict();
 export type CrmTimelineReceipt = z.infer<typeof CrmTimelineReceiptSchema>;
 export const CrmTimelineReceiptLookupSchema = z.discriminatedUnion("status", [
-  z.object({ status: z.literal("recorded"), receipt: CrmTimelineReceiptSchema }).strict(),
+  z.object({ status: z.literal("recorded"), receipt: CrmTimelineReceiptSchema,
+    serviceBasis: CrmFollowUpServiceBasisSchema.optional() }).strict(),
   z.object({ status: z.literal("unavailable") }).strict()
 ]);
 /** 定位只接受原页的完整锚点。服务沿原来源版本核对，回访沿原任务版本核回同一服务。 */
