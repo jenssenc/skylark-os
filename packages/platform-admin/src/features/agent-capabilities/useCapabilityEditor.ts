@@ -131,6 +131,8 @@ export function useCapabilityEditor(reference: CoreAiPresetReference, journalKey
     const input = ChangeCoreAiTenantConfigurationSchema.parse({ ...reference, expectedRevision: fact?.revision ?? 0,
       operationId: crypto.randomUUID(), enabled: stopping ? false : values.enabled,
       assignees: stopping ? fact!.assignees : { users: values.users, roles: values.roles },
+      // 此页不编辑升级顺序。保存和停用均按所读修订保留原值，让恢复摘要与原收据一致。
+      ...(fact?.delegationEscalation !== undefined && { delegationEscalation: fact.delegationEscalation }),
       restrictions: stopping ? fact!.restrictions : capabilityRestrictions(template!.template, values) });
     const original = await recoveryFor(input, stopping ? fact!.templateDigest : template!.templateDigest);
     assertCurrent(signal); assertNoOriginal();
