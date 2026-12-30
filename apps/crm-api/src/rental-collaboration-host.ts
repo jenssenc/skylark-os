@@ -16,7 +16,7 @@ import { createPlatformWebhooks, PlatformWebhooksModule, createWebhooksOpenApi, 
   WEBHOOK_DIAGNOSTIC_OPERATIONS, type WebhookHttpRuntime } from "@rental-os/platform-server/external-webhooks";
 import type { StaticIntegrationNetworkPolicy } from "@rental-os/platform-server/integration-http-transport";
 import { createPlatformConnectors, createConnectorsOpenApi, PlatformConnectorsModule,
-  SMTP_CONNECTOR, withConnectorsHttpAccess } from "@rental-os/platform-server/connectors";
+  NOTIFICATION_CONNECTORS, withConnectorsHttpAccess } from "@rental-os/platform-server/connectors";
 import { createFederationSessionBridge, createPlatformFederation, PlatformFederationModule, FederationSessionAuthority,
   federationHttpRoute, withFederationGuard, withFederationHttpAccess, createPlatformFederationOpenApi } from "@rental-os/platform-server/federation";
 import { PlatformCoreAccess } from "@rental-os/platform-core-host";
@@ -298,7 +298,7 @@ export function createRentalCrmCollaborationHost<Binding>(driver: RentalCrmHostD
         // 发现复用同一个配置服务；不启动投递worker，不创建配置或外部连接。
         PlatformConnectorsModule.register({ imports: [assembly], provider: { provide: "crm.connectors", inject: [RENTAL_HOST_ASSEMBLY],
           useFactory: (host: Host) => createPlatformConnectors({ database: host.rental.database, authentication: host.rental.authSource,
-            integrations: host.platform.integrations, declarations: [SMTP_CONNECTOR] }) } }),
+            integrations: host.platform.integrations, declarations: NOTIFICATION_CONNECTORS }) } }),
         ...multimodalSetup ? [PlatformClientAuthModule.register({ imports: [assembly], provider: { inject: [RENTAL_HOST_ASSEMBLY], useFactory: (host: Host) => {
           if (!host.clientIdentity) throw new Error("多式联运客户身份缺少原同宿主认证实例");
           return host.clientIdentity.auth;

@@ -8,7 +8,7 @@
 
 `@rental-os/platform-admin/external-integrations` 提供服务身份、双向Webhook、连接器目录和企业登录管理页。宿主在原 `createPlatformAdminApplication` 的 `externalIntegrationsPage` 选项启用；页面复用同一个 `AdminRuntime`、原会话查询缓存、UIArc和租户管理权限。未装配的宿主不增加导航或协议入口。
 
-管理页使用 `/settings/external-integrations`，本人企业身份绑定使用 `/settings/enterprise-login`。服务身份范围和Webhook事件字段只从静态登记目录选择，服务端仍逐次核原租户、Core、对象和字段权威。SMTP配置、连接检查和投递结果转到原第三方集成及寄件入口，不建立第二份配置或消息账。
+管理页使用 `/settings/external-integrations`，本人企业身份绑定使用 `/settings/enterprise-login`。服务身份范围和Webhook事件字段只从静态登记目录选择，服务端仍逐次核原租户、Core、对象和字段权威。SMTP 与阿里云、腾讯云短信均按宿主声明定位原第三方配置、连接检查和寄件记录，不建立第二份配置或消息账。
 
 创建与轮换的凭据只在当前组件一次呈现；列表、查询缓存和浏览器存储不保存秘密。关闭显示、离开路由或切换身份后丢弃该组件状态。联邦更新只预填非秘密摘要，新版本重新提交完整可信配置。未保存的编辑须确认放弃；提交中的编辑不能当成已取消的业务操作。
 

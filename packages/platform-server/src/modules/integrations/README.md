@@ -8,6 +8,10 @@
 
 首例 `SMTP_CONNECTOR` 复用 `TenantEmailRuntimeService`、原邀请/通知台账与 `/api/platform/dispatch`；保存和连接检查仍使用上文 `/platform/integrations/email/smtp`。新适配须先在原提供方合同登记字段、在受信宿主装配真实运输及原结果参加者，再给出静态声明。发现不提供任意 send/SQL/HTTP 执行器。文件调用继续原文件 ACL、冻结字节及上传结果；支付继续 `PaymentProviderTransport` 和固定商业/所属 Core 的原金额、幂等及回调账，不能从通用连接器重算或另记资金。
 
+显式开启连接器的公共宿主和 [Rental 组合宿主](../../../../../apps/crm-api/src/rental-collaboration-host.ts)使用 `NOTIFICATION_CONNECTORS`，在 SMTP 之外登记[阿里云、腾讯云短信](#短信投递与回执)。公共宿主明确指定 `declarations` 时只列指定项。目录只读，不保存配置、不执行检查、不发送消息。
+
+租户集成管理员从连接器打开原短信配置，按[原字段清单](../../../../platform-contracts/src/tenant-integrations.ts)填写地域、签名、验证码模板及对应凭据，腾讯云还需短信应用 ID。保存后单独检查模板，业务通知沿原授权与发送策略，验证码和业务短信在[寄件记录](../messaging/tenant-dispatch.service.ts)按原来源与权限核对。
+
 连接错误分为 `configuration_missing`、`runtime_unavailable`、`access_denied`、`rate_limited`、`connection_failed` 和 `result_unknown`。原连接测试保留30秒 CAS 占用；Webhook 接收另用原持久 IP 桶，每分钟120次。运输失败不回显凭据或供应商正文；SMTP DATA 提交后失应答保持 `delivery_uncertain`，Webhook 提交后未知保持 `unknown`，都只核原结果。
 
 公共 selected 宿主明确设置 `connectors` 才挂载目录，并给原唯一邮箱实例注入默认严格的静态网络政策。独占验收或明确的内网部署可通过 `createSmtpNetworkPolicyModule({isolatedEndpoints:[{host,port,addresses,certificateAuthority}]})` 提供最多8个精确端点。连接只用本次核定 IP，证书必须匹配原 Host，STARTTLS/TLS 始终验证；租户输入、CA 文件路径或环境变量不能扩大该政策。普通旧装配不改变原行为。SMTP 标准宿主验证须使用任务独占账号，不能启用转发到真实邮箱。

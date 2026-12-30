@@ -28,7 +28,7 @@ import { createPlatformServiceIdentities, createServiceIdentitiesOpenApi, servic
 import { createPlatformWebhooks, createWebhooksOpenApi, PlatformWebhooksModule, PLATFORM_WEBHOOKS, WEBHOOK_DIAGNOSTIC_OPERATIONS,
   withWebhookGuard, withWebhookHttpAccess, type WebhookConnector, type WebhookHttpRuntime } from "@rental-os/platform-server/external-webhooks";
 import { createPlatformConnectors, createConnectorsOpenApi, createSmtpNetworkPolicyModule, PlatformConnectorsModule,
-  SMTP_CONNECTOR, withConnectorsHttpAccess, type StaticSmtpNetworkPolicy } from "@rental-os/platform-server/connectors";
+  NOTIFICATION_CONNECTORS, withConnectorsHttpAccess, type StaticSmtpNetworkPolicy } from "@rental-os/platform-server/connectors";
 import type { ConnectorDeclaration } from "@rental-os/core-contracts/connectors";
 import { createPlatformCollaboration, createCollaborationRetention, PlatformCollaborationModule, createPlatformCollaborationOpenApi,
   withPlatformCollaborationHttpAccess, type CollaborationCoreParticipants } from "@rental-os/platform-server/collaboration";
@@ -70,7 +70,7 @@ export interface PlatformHostContribution {
   /** 依赖同一个服务身份实例；仅登记固定连接器和网络政策，不默认启外发worker。 */
   webhooks?: { imports?: DynamicModule["imports"]; inject?: import("@nestjs/common").FactoryProvider["inject"];
     useFactory: (...dependencies: any[]) => readonly WebhookConnector<PublicDatabaseTransaction>[]; network?: StaticIntegrationNetworkPolicy };
-  /** 原公共SMTP实例始终为首例；额外声明须由同一宿主先装配相应真实适配。 */
+  /** 显式启用后默认列出公共邮件与短信；声明列表可进一步限定宿主实际装配的适配。 */
   connectors?: { declarations?: readonly ConnectorDeclaration[]; smtpNetwork?: StaticSmtpNetworkPolicy };
   /** 受信静态Core参加者；默认仅定时站内通知、worker关闭，不从HTTP或env登记执行代码。 */
   automation?: {
@@ -211,7 +211,7 @@ export function createSelectedPlatformAppModule(contribution: PlatformHostContri
   const connectors = contribution.connectors ? PlatformConnectorsModule.register({ imports: [platform, PlatformDatabaseModule],
     provider: { provide: "public.connectors", inject: [PlatformDatabaseClient, PlatformAuthenticationRepository, TenantIntegrationService],
       useFactory: (database: PlatformDatabaseClient, authentication: PlatformAuthenticationRepository, integrations: TenantIntegrationService) =>
-        createPlatformConnectors({ database, authentication, integrations, declarations: contribution.connectors!.declarations ?? [SMTP_CONNECTOR] }) }
+        createPlatformConnectors({ database, authentication, integrations, declarations: contribution.connectors!.declarations ?? NOTIFICATION_CONNECTORS }) }
   }) : undefined;
   return { module: SelectedPlatformAppModule, imports: [PlatformLifecycleModule, platform, selectedDiagnostics.runtime, selectedDiagnostics.http,
     selectedAutomation, collaboration(platform, selectedAutomation, contribution.collaboration),

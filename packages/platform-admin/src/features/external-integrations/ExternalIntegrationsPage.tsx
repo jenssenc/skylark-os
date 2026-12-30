@@ -92,7 +92,7 @@ function Connectors() {
             <span className="uxd-symbol" aria-hidden="true"><SlidersHorizontal size={16} /></span>
             <div>
               <strong>{text("核对配置", "Verify configuration")}</strong>
-              <span>{text("检查邮箱、协议与发件人。", "Review mailbox, protocol and sender.")}</span>
+              <span>{text("核对发送账号和渠道设置。", "Check the sender account and channel settings.")}</span>
             </div>
           </div>
           <ArrowRight size={16} className={styles.flowArrow} aria-hidden="true" />
@@ -108,7 +108,7 @@ function Connectors() {
             <span className="uxd-symbol" data-tone="success" aria-hidden="true"><Mail size={16} /></span>
             <div>
               <strong>{text("查看寄件记录", "Read dispatch logs")}</strong>
-              <span>{text("按每次发送的结果核对。", "Verify each delivery against its original record.")}</span>
+              <span>{text("渠道已受理不代表已送达。", "Provider acceptance does not confirm delivery.")}</span>
             </div>
           </div>
         </div>

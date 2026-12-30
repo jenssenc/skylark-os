@@ -20,12 +20,24 @@ import { hasEffectivePermission } from "../../permission-match";
 import type { RegisteredCoreHttpAccess } from "../../platform-auth.guard";
 import { coreOpenApiSchema } from "@rental-os/core-contracts";
 
-export const SMTP_CONNECTOR: Readonly<ConnectorDeclaration> = Object.freeze(ConnectorDeclarationSchema.parse({
-  format: "zelo-connector-1", id: "message.smtp", version: 1, title: "SMTP 邮箱", capability: "email", provider: "smtp",
-  configurationAuthority: "tenant-integration-v1", operations: ["message_send", "message_result"], transport: "smtp_tls",
-  resultAuthority: "original_notification", check: { kind: "original_connection_test", cooldownSeconds: 30, sendsBusinessData: false },
-  unknown: "read_original_result_no_automatic_resend"
-}));
+function messageConnector(id: string, capability: "email" | "sms", provider: TenantIntegrationProvider): Readonly<ConnectorDeclaration> {
+  const definition = findTenantIntegrationProvider(capability, provider);
+  if (!definition) throw new Error("connector_configuration_provider_not_registered");
+  const declaration = ConnectorDeclarationSchema.parse({
+    format: "zelo-connector-1", id, version: 1, title: capability === "email" ? "SMTP 邮箱" : definition.name, capability, provider,
+    configurationAuthority: "tenant-integration-v1", operations: ["message_send", "message_result"], transport: capability === "email" ? "smtp_tls" : "https",
+    resultAuthority: "original_notification", check: { kind: "original_connection_test", cooldownSeconds: 30, sendsBusinessData: false },
+    unknown: "read_original_result_no_automatic_resend"
+  });
+  Object.freeze(declaration.operations);
+  Object.freeze(declaration.check);
+  return Object.freeze(declaration);
+}
+export const SMTP_CONNECTOR = messageConnector("message.smtp", "email", "smtp");
+/** 仅供同时装配原邮件、短信和寄件查询的宿主选择；配置目录本身不授予发送权。 */
+export const NOTIFICATION_CONNECTORS: readonly ConnectorDeclaration[] = Object.freeze([
+  SMTP_CONNECTOR, messageConnector("message.sms.aliyun", "sms", "aliyun_sms"), messageConnector("message.sms.tencent", "sms", "tencent_sms")
+]);
 export const PLATFORM_CONNECTORS = Symbol("platform.connectors.runtime");
 export interface PlatformConnectors { catalog(): Promise<{ items: ConnectorDiscovery<ConnectorDeclaration>[] }> }
 
