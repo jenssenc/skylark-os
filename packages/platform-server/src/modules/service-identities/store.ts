@@ -14,10 +14,16 @@ export interface StoredServiceCredential {
   revokedAt: Date | null; createdAt: Date; lastUsedAt: Date | null;
 }
 export const SERVICE_IDENTITY_POLICY = Object.freeze({ maxDays: 90, maxCredentials: 2, pageSize: 50, maxPerTenant: 100 });
-export async function serviceClock(tx: ServiceIdentityTransaction): Promise<Date> {
-  const rows = await tx.$queryRaw<Array<{ now: Date }>>`SELECT (CURRENT_TIMESTAMP(3) AT TIME ZONE 'UTC') AS "now"`;
+function readTime(rows: { now: Date }[]): Date {
   if (!(rows[0]?.now instanceof Date) || !Number.isFinite(rows[0].now.getTime())) throw new Error("service_clock_unavailable");
   return rows[0].now;
+}
+/** 业务事实沿用原事务时间。授权到期和旧钥过渡必须在等锁、复权后再取实际时刻。 */
+export async function serviceClock(tx: ServiceIdentityTransaction): Promise<Date> {
+  return readTime(await tx.$queryRaw`SELECT (CURRENT_TIMESTAMP(3) AT TIME ZONE 'UTC') AS "now"`);
+}
+export async function serviceAuthorizationClock(tx: ServiceIdentityTransaction): Promise<Date> {
+  return readTime(await tx.$queryRaw`SELECT (clock_timestamp() AT TIME ZONE 'UTC') AS "now"`);
 }
 export async function serviceIdentityRow(tx: ServiceIdentityTransaction, tenantId: string, id: string): Promise<StoredServiceIdentity> {
   const rows = await tx.$queryRaw<StoredServiceIdentity[]>`

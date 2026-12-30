@@ -3,7 +3,7 @@ import { ConflictException, ServiceUnavailableException } from "@nestjs/common";
 import type { PlatformCommerceRuntime, CommerceServiceIdentityAuthority } from "../commerce";
 import { readCommerceSubscriptionTerm } from "../subscription/subscription-commerce-reader";
 import type { ServiceIdentityEntitlements } from "./authority";
-import type { ServiceIdentityTransaction } from "./store";
+import { serviceAuthorizationClock, type ServiceIdentityTransaction } from "./store";
 
 export const SERVICE_IDENTITY_COMMERCE_SOURCE = "platform.service-identities";
 /** 交原PlatformServerModule.commerce.serviceIdentityAuthorities静态登记；不持有第二应用实例。 */
@@ -11,16 +11,17 @@ export function serviceIdentityCommerceAuthority(): CommerceServiceIdentityAutho
   return Object.freeze<CommerceServiceIdentityAuthority>({ source: SERVICE_IDENTITY_COMMERCE_SOURCE, async confirm(tx, input) {
     const rows = await tx.$queryRaw<Array<{ revokedAt: Date | null; expiresAt: Date }>>`SELECT "revokedAt", "expiresAt" FROM service_identities
       WHERE "tenantId" = ${input.tenantId} AND "id" = ${input.subjectId} FOR UPDATE`;
-    if (rows.length !== 1 || input.active !== (rows[0].revokedAt === null && rows[0].expiresAt > new Date()))
+    if (rows.length !== 1 || input.active !== (rows[0].revokedAt === null && rows[0].expiresAt > await serviceAuthorizationClock(tx)))
       throw new ConflictException("服务身份占用与同事务原身份事实不一致");
   } });
 }
 export function createCommerceServiceIdentityEntitlements<Tx extends ServiceIdentityTransaction>(
   commerce: Pick<PlatformCommerceRuntime, "usage" | "seats">): ServiceIdentityEntitlements<Tx> {
   const current = async (tx: Tx, tenantId: string, allowOriginalResult: boolean) => {
-    const term = await readCommerceSubscriptionTerm(tx, tenantId), now = new Date();
+    const now = await serviceAuthorizationClock(tx);
+    const term = await readCommerceSubscriptionTerm(tx, tenantId, now);
     if (!term?.commercePlanVersionId) throw new ServiceUnavailableException("此租户尚无明确服务身份经营政策");
-    const occupancy = await commerce.seats.observe(tx, tenantId);
+    const occupancy = await commerce.seats.observe(tx, tenantId, now);
     if (!occupancy) throw new ServiceUnavailableException("当前服务身份额度不可核定");
     if (!allowOriginalResult && (!term.startAt || !term.endAt || term.startAt > now || term.endAt <= now
       || occupancy.serviceIdentities > occupancy.serviceLimit)) throw new ConflictException("当前服务身份权益受限，保留原结果读取");

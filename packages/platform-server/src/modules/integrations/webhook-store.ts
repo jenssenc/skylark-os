@@ -5,7 +5,7 @@ import type { ServiceIdentityLease, ServiceOperationTarget } from "@rental-os/co
 import type { AutomationEventEnvelope } from "@rental-os/core-contracts/platform-events";
 import type { WebhookDeliveryState } from "@rental-os/platform-contracts/external-webhooks";
 import type { AutomationTransaction, AutomationDatabase } from "../automation/store";
-import { serviceClock } from "../service-identities/store";
+import { serviceAuthorizationClock } from "../service-identities/store";
 export type WebhookTransaction = AutomationTransaction;
 export type WebhookDatabase<Tx extends WebhookTransaction> = AutomationDatabase<Tx>;
 export interface StoredWebhookConnection { id: string; tenantId: string; name: string; serviceId: string; revision: number;
@@ -56,5 +56,5 @@ export async function webhookAudit(tx: WebhookTransaction, tenantId: string, use
   await tx.$executeRaw`INSERT INTO "OperationLog" ("id", "tenantId", "userId", "action", "detail", "createdAt")
     VALUES (${randomUUID()}, ${tenantId}, ${userId}, ${action}, CAST(${detail} AS JSONB), (CURRENT_TIMESTAMP(3) AT TIME ZONE 'UTC'))`;
 }
-export { serviceClock as webhookClock };
+export { serviceAuthorizationClock as webhookClock };
 export type { WebhookConnectionDefinition };

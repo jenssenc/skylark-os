@@ -8,7 +8,7 @@ import { ServiceIdentityDefinitionSchema, ServiceIdentityIdSchema, ServiceOperat
 import type { ServiceCredentialIssued, ServiceIdentitySummary, ServiceIdentityRevoked } from "@rental-os/platform-contracts/service-identities";
 import { hashOpaqueToken } from "../../common/password";
 import type { ServiceIdentityManagement, ServiceIdentityEntitlements } from "./authority";
-import { SERVICE_IDENTITY_POLICY, serviceAudit, serviceClock, serviceIdentityRow, serviceScopes,
+import { SERVICE_IDENTITY_POLICY, serviceAudit, serviceAuthorizationClock, serviceIdentityRow, serviceScopes,
   type ServiceIdentityTransaction, type ServiceIdentityDatabase, type StoredServiceCredential, type StoredServiceIdentity } from "./store";
 
 const credentialPattern = /^zsi1\.([0-9a-f-]{36})\.([0-9a-f-]{36})\.([A-Za-z0-9_-]{43})$(?![\s\S])/;
@@ -95,7 +95,7 @@ export class ServiceIdentitiesApplication<Tx extends ServiceIdentityTransaction 
     }
   }
   private async summary(tx: Tx, row: StoredServiceIdentity): Promise<ServiceIdentitySummary<ServiceOperationScope>> {
-    const now = await serviceClock(tx), credentials = await tx.$queryRaw<CredentialSummaryRow[]>`
+    const now = await serviceAuthorizationClock(tx), credentials = await tx.$queryRaw<CredentialSummaryRow[]>`
       SELECT "id", "createdAt", "expiresAt", "revokedAt", "lastUsedAt" FROM service_identity_credentials
       WHERE "tenantId" = ${row.tenantId} AND "serviceId" = ${row.id} ORDER BY "createdAt" DESC, "id" DESC LIMIT 20`;
     return this.projectSummary(row, now, credentials);
@@ -109,15 +109,18 @@ export class ServiceIdentitiesApplication<Tx extends ServiceIdentityTransaction 
         revokedAt: value.revokedAt?.toISOString() ?? null, lastUsedAt: value.lastUsedAt?.toISOString() ?? null })) };
   }
   private async issue(tx: Tx, row: StoredServiceIdentity, expiresAt: Date) {
+    const now = await serviceAuthorizationClock(tx);
+    assertLive(row, now);
+    expiry(expiresAt.toISOString(), now, row.expiresAt);
     const id = randomUUID(), token = `zsi1.${row.id}.${id}.${randomBytes(32).toString("base64url")}`, hash = hashOpaqueToken(token);
     await tx.$executeRaw`INSERT INTO service_identity_credentials ("id", "tenantId", "serviceId", "tokenHash", "expiresAt", "createdAt")
-      VALUES (${id}, ${row.tenantId}, ${row.id}, ${hash}, ${expiresAt}, (CURRENT_TIMESTAMP(3) AT TIME ZONE 'UTC'))`;
+      VALUES (${id}, ${row.tenantId}, ${row.id}, ${hash}, ${expiresAt}, ${now})`;
     return { id, token, expiresAt: expiresAt.toISOString(), display: "once" as const };
   }
   async create(input: unknown): Promise<ServiceCredentialIssued<ServiceOperationScope>> {
     const definition = ServiceIdentityDefinitionSchema.parse(input);
     return this.database.$transaction(tx => this.management.withCurrent(tx, async user => {
-      const now = await serviceClock(tx), expiresAt = expiry(definition.expiresAt, now);
+      const now = await serviceAuthorizationClock(tx), expiresAt = expiry(definition.expiresAt, now);
       await this.validate(tx, user.tenantId, user.id, definition);
       const counts = await tx.$queryRaw<Array<{ count: bigint | number }>>`
         SELECT COUNT(*) AS "count" FROM service_identities WHERE "tenantId" = ${user.tenantId} AND "revokedAt" IS NULL AND "expiresAt" > ${now}`;
@@ -136,7 +139,7 @@ export class ServiceIdentitiesApplication<Tx extends ServiceIdentityTransaction 
   async update(id: string, revision: number, input: unknown): Promise<ServiceIdentitySummary<ServiceOperationScope>> {
     const definition = ServiceIdentityDefinitionSchema.parse(input); id = ServiceIdentityIdSchema.parse(id);
     return this.database.$transaction(tx => this.management.withCurrent(tx, async user => {
-      const row = await serviceIdentityRow(tx, user.tenantId, id), now = await serviceClock(tx);
+      const row = await serviceIdentityRow(tx, user.tenantId, id), now = await serviceAuthorizationClock(tx);
       assertRevision(row, revision); assertLive(row, now);
       const expiresAt = expiry(definition.expiresAt, now);
       await this.validate(tx, user.tenantId, user.id, definition);
@@ -155,7 +158,7 @@ export class ServiceIdentitiesApplication<Tx extends ServiceIdentityTransaction 
     id = ServiceIdentityIdSchema.parse(id);
     if (!Number.isInteger(overlapSeconds) || overlapSeconds < 0 || overlapSeconds > 600) throw new ConflictException("轮换过渡窗口最多10分钟");
     return this.database.$transaction(tx => this.management.withCurrent(tx, async user => {
-      const row = await serviceIdentityRow(tx, user.tenantId, id), now = await serviceClock(tx);
+      const row = await serviceIdentityRow(tx, user.tenantId, id), now = await serviceAuthorizationClock(tx);
       assertRevision(row, revision); assertLive(row, now);
       await this.entitlement().synchronize(tx, { tenantId: user.tenantId, serviceId: id, active: true });
       await this.validate(tx, user.tenantId, user.id, { name: row.name, ownerUserId: row.ownerUserId,
@@ -180,7 +183,7 @@ export class ServiceIdentitiesApplication<Tx extends ServiceIdentityTransaction 
     id = ServiceIdentityIdSchema.parse(id);
     return this.database.$transaction(tx => this.management.withCurrent(tx, async user => {
       const row = await serviceIdentityRow(tx, user.tenantId, id); assertRevision(row, revision);
-      const now = row.revokedAt ?? await serviceClock(tx);
+      const now = row.revokedAt ?? await serviceAuthorizationClock(tx);
       if (!row.revokedAt) {
         await tx.$executeRaw`UPDATE service_identities SET "revokedAt" = ${now}, "updatedAt" = ${now}, "revision" = "revision" + 1 WHERE "tenantId" = ${user.tenantId} AND "id" = ${id}`;
         await this.entitlement().synchronize(tx, { tenantId: user.tenantId, serviceId: id, active: false });
@@ -193,7 +196,7 @@ export class ServiceIdentitiesApplication<Tx extends ServiceIdentityTransaction 
   async restore(id: string, revision: number, expires: string): Promise<ServiceCredentialIssued<ServiceOperationScope>> {
     id = ServiceIdentityIdSchema.parse(id);
     return this.database.$transaction(tx => this.management.withCurrent(tx, async user => {
-      const row = await serviceIdentityRow(tx, user.tenantId, id), now = await serviceClock(tx);
+      const row = await serviceIdentityRow(tx, user.tenantId, id), now = await serviceAuthorizationClock(tx);
       assertRevision(row, revision);
       if (!row.revokedAt && row.expiresAt > now) throw new ConflictException("当前服务身份仍有效");
       const expiresAt = expiry(expires, now);
@@ -212,8 +215,8 @@ export class ServiceIdentitiesApplication<Tx extends ServiceIdentityTransaction 
   async releaseExpired() {
     return this.database.$transaction(tx => this.management.withCurrent(tx, async user => {
       const rows = await tx.$queryRaw<StoredServiceIdentity[]>`SELECT * FROM service_identities
-        WHERE "tenantId" = ${user.tenantId} AND "revokedAt" IS NULL AND "expiresAt" <= (CURRENT_TIMESTAMP(3) AT TIME ZONE 'UTC') ORDER BY "expiresAt", "id" LIMIT 20 FOR UPDATE`;
-      const now = await serviceClock(tx);
+        WHERE "tenantId" = ${user.tenantId} AND "revokedAt" IS NULL AND "expiresAt" <= (statement_timestamp() AT TIME ZONE 'UTC') ORDER BY "expiresAt", "id" LIMIT 20 FOR UPDATE`;
+      const now = await serviceAuthorizationClock(tx);
       for (const row of rows) {
         await tx.$executeRaw`UPDATE service_identities SET "revokedAt" = ${now}, "revision" = "revision" + 1, "updatedAt" = ${now} WHERE "tenantId" = ${user.tenantId} AND "id" = ${row.id}`;
         await this.entitlement().synchronize(tx, { tenantId: user.tenantId, serviceId: row.id, active: false });
@@ -248,7 +251,7 @@ export class ServiceIdentitiesApplication<Tx extends ServiceIdentityTransaction 
         if (!selected || selected.length >= 20) throw new Error("service_credential_page_mismatch");
         selected.push(value);
       }
-      const now = await serviceClock(tx);
+      const now = await serviceAuthorizationClock(tx);
       const items = page.map(row => this.projectSummary(row, now, credentials.get(row.id)!));
       return { items, nextCursor: rows.length > SERVICE_IDENTITY_POLICY.pageSize ? items.at(-1)!.id : null };
     }));
@@ -273,7 +276,7 @@ export class ServiceIdentitiesApplication<Tx extends ServiceIdentityTransaction 
     ServiceIdentityIdSchema.parse(id); ServiceIdentityIdSchema.parse(credentialId);
     const tenants = await tx.$queryRaw<Array<{ status: string }>>`SELECT "status"::text AS "status" FROM "Tenant" WHERE "id" = ${tenantId} FOR UPDATE`;
     if (tenants.length !== 1 || tenants[0].status.toLowerCase() !== "active") throw new UnauthorizedException("服务租户不可用");
-    const row = await serviceIdentityRow(tx, tenantId, id), now = await serviceClock(tx); assertLive(row, now);
+    const row = await serviceIdentityRow(tx, tenantId, id), now = await serviceAuthorizationClock(tx); assertLive(row, now);
     const credentials = await tx.$queryRaw<StoredServiceCredential[]>`SELECT * FROM service_identity_credentials
       WHERE "tenantId" = ${tenantId} AND "serviceId" = ${id} AND "id" = ${credentialId} FOR UPDATE`;
     const credential = credentials[0];
@@ -288,7 +291,7 @@ export class ServiceIdentitiesApplication<Tx extends ServiceIdentityTransaction 
       throw new ForbiddenException("服务凭据不包含本次操作、对象或字段范围");
     const authority = this.authority(scope);
     const revalidate = async () => {
-      const current = await serviceIdentityRow(tx, tenantId, id), time = await serviceClock(tx);
+      const current = await serviceIdentityRow(tx, tenantId, id), time = await serviceAuthorizationClock(tx);
       assertLive(current, time); assertRevision(current, principal.revision);
       if (time.getTime() >= Date.parse(principal.expiresAt)) throw new UnauthorizedException("服务凭据已到期");
       const keys = await tx.$queryRaw<Array<{ revokedAt: Date | null; expiresAt: Date }>>`
@@ -297,11 +300,16 @@ export class ServiceIdentitiesApplication<Tx extends ServiceIdentityTransaction 
       await this.owner(tx, tenantId, row.ownerUserId);
       await this.entitlement().assertUse(tx, principal, target);
       await authority.assertCurrent(tx, principal, target);
+      // 原授权、对象锁和权益检查都可能等待；在进入办理和交还结果前按最早截止时间再判一次。
+      const checkedAt = await serviceAuthorizationClock(tx);
+      assertLive(current, checkedAt);
+      if (keys[0].expiresAt <= checkedAt || Date.parse(principal.expiresAt) <= checkedAt.getTime())
+        throw new UnauthorizedException("服务凭据已到期");
     };
     await revalidate();
     const result = await work({ principal, scope: structuredClone(scope), revalidate });
     await revalidate();
-    await tx.$executeRaw`UPDATE service_identity_credentials SET "lastUsedAt" = (CURRENT_TIMESTAMP(3) AT TIME ZONE 'UTC') WHERE "tenantId" = ${tenantId} AND "id" = ${credentialId}`;
+    await tx.$executeRaw`UPDATE service_identity_credentials SET "lastUsedAt" = (clock_timestamp() AT TIME ZONE 'UTC') WHERE "tenantId" = ${tenantId} AND "id" = ${credentialId}`;
     // 不把负责人写成该业务动作的执行人；详细服务主体沿原审计的结构化引用留下。
     await serviceAudit(tx, tenantId, null, "service_identity.used", id, { credentialId, source: serviceOperationSource(target),
       operation: target.operation, version: target.version, purpose: target.purpose,
@@ -319,7 +327,7 @@ export class ServiceIdentitiesApplication<Tx extends ServiceIdentityTransaction 
     const tenants = await tx.$queryRaw<Array<{ status: string }>>`SELECT "status"::text AS "status" FROM "Tenant" WHERE "id" = ${input.tenantId} FOR UPDATE`;
     if (tenants.length !== 1 || tenants[0].status.toLowerCase() !== "active") throw new ForbiddenException("服务租户不可用");
     await assertBinding(tx);
-    const row = await serviceIdentityRow(tx, input.tenantId, input.serviceId), now = await serviceClock(tx); assertLive(row, now);
+    const row = await serviceIdentityRow(tx, input.tenantId, input.serviceId), now = await serviceAuthorizationClock(tx); assertLive(row, now);
     const scope = serviceScopes(row).find(value => serviceOperationSource(value) === serviceOperationSource(target) && value.operation === target.operation && value.version === target.version);
     if (!scope || target.fields.some(field => !scope.fields.includes(field))
       || scope.objects.mode === "selected" && (!target.objectId || !scope.objects.ids.includes(target.objectId))) throw new ForbiddenException("服务连接范围已失效");
@@ -328,11 +336,12 @@ export class ServiceIdentitiesApplication<Tx extends ServiceIdentityTransaction 
       ownerUserId: row.ownerUserId, revision: row.revision, expiresAt: row.expiresAt.toISOString() });
     const revalidate = async () => {
       await assertBinding(tx);
-      const current = await serviceIdentityRow(tx, input.tenantId, input.serviceId), time = await serviceClock(tx);
+      const current = await serviceIdentityRow(tx, input.tenantId, input.serviceId), time = await serviceAuthorizationClock(tx);
       assertLive(current, time); assertRevision(current, principal.revision);
       await this.owner(tx, input.tenantId, current.ownerUserId);
       await this.entitlement().assertUse(tx, principal, target);
       await authority.assertCurrent(tx, principal, target);
+      assertLive(current, await serviceAuthorizationClock(tx));
     };
     await revalidate();
     const result = await work({ principal, scope: structuredClone(scope), revalidate });
