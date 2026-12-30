@@ -1,7 +1,9 @@
 /** Original durable effect measurement for a public Runner host. Registered
  * executors own real tool calls; models use the same Gateway and its original
  * dispatch records. Nothing here registers HTTP or starts a provider. */
+import type { Prisma } from '@prisma/client';
 import { isStrictAiTaskTransactionBoundary } from './task-transactions';
+import { createCapabilityExecutionCoordinator, type CapabilityExecutionPorts } from './runtime/capability-execution-channel';
 import { createPublicAiTaskRunnerResources } from './task-runner-resources';
 import { AiTaskExecutionBudgetError } from './task-resource-ledger';
 import { TaskPersistenceRepository, type AiTaskRepositoryAuthority } from './runtime/task-persistence.repository';
@@ -24,6 +26,8 @@ export function createPublicAiTaskMeasuredRunnerPorts<Answer = TaskInputAnswer>(
   actions: AiTaskRepositoryAuthority;
   execution: AiTaskExecutionAuthorization;
   tools: TaskRegisteredExecutor<Answer>;
+  /** Bind the original registered tool to its declared effect and receipt. */
+  capabilities?: CapabilityExecutionPorts<Prisma.TransactionClient>;
   dispatchEvidence?: GatewayDispatchEvidenceSource;
   inputs?: TaskInputReader<Answer>;
   /** Explicit non-model/non-confirmation static tools, using the same bound
@@ -48,7 +52,7 @@ export function createPublicAiTaskMeasuredRunnerPorts<Answer = TaskInputAnswer>(
   const nativeObservation = input.nativeEffectReads ? originalTaskMeasuredEffectObservation({
     db, tasks, evidence, transactions, actions: input.actions, execution: input.execution, ...input.nativeEffectReads }) : undefined;
   const effects = new TaskMeasuredEffects(db, tasks, evidence, input.tools, input.execution, input.inputs, wall, () => false, true,
-    nativeObservation, input.effectDiagnostic);
+    nativeObservation, input.effectDiagnostic, input.capabilities && createCapabilityExecutionCoordinator(input.capabilities));
   return Object.freeze({ plans, resources, effects, tasks: {
     readMetadata: tasks.readMetadata.bind(tasks), claimRun: tasks.claimRun.bind(tasks), claimRecoveryRun: tasks.claimRecoveryRun.bind(tasks),
     assertRecoveryRun: tasks.assertRecoveryRun.bind(tasks), releaseRun: tasks.releaseRun.bind(tasks)

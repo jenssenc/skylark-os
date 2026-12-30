@@ -287,6 +287,10 @@ export function validatePlanGraphGuardrails(input: {
 
     if (node.disposition === 'planned' && (cap.modelCall || gatewayTools.has(cap.tool.code))) plannedCalls++;
     if (
+      // Retained nodes describe old effects. A new draft must never compile
+      // into a read, a fresh approval gate or a non-idempotent external step.
+      (node.disposition === 'planned' && cap.effectLevel === 'draft'
+        && (node.kind !== 'draft_prepare' || node.operation !== 'idempotent')) ||
       cap.effectLevel !== node.effectLevel ||
       cap.tool.code !== node.tool.code ||
       cap.tool.version !== node.tool.version

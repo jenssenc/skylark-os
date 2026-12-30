@@ -33,7 +33,13 @@
 
 - 模板与配置的 `templateDigest` 必须相同，配置所属 `tenantId` 从原租户记录取得。按 Core、模板标识、准确版本、配置修订和成员分配核对。能力声明保留 `scopeKinds`。主体提供已授权的 `businessScope`，租户范围为 `{kind:'tenant'}`，容器范围为 `{kind:'container',type,id}`，逐项核对原容器类型和标识。登录空间不能自动推断业务范围。缺少这些信息时旧快照不能启动新操作。
 - 从每个写入动作沿 `reconcileRead` 找到同一登记、装配和租户允许集合内的只读终点，每一跳均要求当前范围及读权。需要检查点、强制审批或条件审批的动作由 `assertActionEvidence` 回查原证据并验证条件，按原操作、对象、版本、输入摘要和主体核对，缺失或不符须抛错。未接该权威时，协调器只允许预览。提交时各读取器和证据核验须使用传入的同一事务，业务服务继续负责对象权限、幂等和实际写入。
-- 查询、模拟和草稿不占用正式提交事务。保存草稿须提供原 `idempotencyKey` 并交原服务使用。调用方须处理 `FastPathExecutionResult` 新增的草稿 `AI_RESULT_UNKNOWN` 分支。草稿或提交结果未知时，只用原键和登记的读取能力查询。停新后仍以历史准确版本、当前读权和原业务收据恢复，不重新执行写入。权限或范围在回读期间改变时不交付旧内容。
+- `executeFastPath` 仅允许 `read` 和 `simulate`。以前使用它保存草稿的调用方须迁移到 `draft_path`。缺少原事务或收据读口时关闭新保存。`commit_path` 仍负责正式提交。结果未知时只用原键和登记的读取能力核对，停新后按当前读权恢复。
+
+**在原 Runner 保存草稿**
+
+1. 在 [createPublicAiTaskMeasuredRunnerPorts](src/task-measured-effects.ts) 的 `capabilities` 传入服务端登记、模板、当前权限、配置及 `drafts`。用准确版本关联 `draft_prepare` 节点与原工具。工具沿用 `operation: 'idempotent'` 和 `commitWithResult: true`，只在传入的事务写入。已登记的草稿缺少匹配计划或正式接点时拒绝执行。
+2. Core 的 `readInputIn` 复核原主体、对象和字段写权、步骤输入与指纹，返回原载荷、原业务操作键、草稿基版和检查依据。业务键可以不同于步骤的 `actionId`。`readReceiptIn` 按当前读权、原键、基版和载荷摘要核回原草稿。结果不明返回 `ambiguous`。读取和证据检查均不得创建草稿或消费正式提交的批准。
+3. 仅在本次首次派发且原收据明确不存在时，原工具才收到 `invocation.draft`。在 Core 的原子写入中核同键同载、基版和当前权限，返回 `DraftReceipt`。协调器回读同一草稿号与修订后，原 Runner 在同一事务记录结果和计量。重复保存复用已核收据，失联沿[原结果恢复](src/runtime/runner/task-measured-effects.ts)办理。历史人工输入和原批准流程保持原入口。
 
 ## 长期委托与事件唤醒
 

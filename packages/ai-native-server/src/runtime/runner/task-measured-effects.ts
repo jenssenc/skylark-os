@@ -1,4 +1,5 @@
 import type { Prisma, PrismaClient } from '@prisma/client';
+import type { createCapabilityExecutionCoordinator, DraftSaveBasis } from '../capability-execution-channel';
 import { performance } from 'node:perf_hooks';
 import { isStrictAiTaskTransactionBoundary, type AiTaskTransactionBoundary } from '../../task-transactions';
 import { consumePublicTenantEffectAuthority } from '../../public-tenant-task-authority';
@@ -47,7 +48,7 @@ export interface TaskRegisteredExecutor<Answer = TaskInputAnswer> {
     commitWithResult?: true;
     /** Must call the current-authorized business application/Gateway, never a
      * provider SDK or caller-selected HTTP/SQL/terminal. No default executor. */
-    execute(input: { taskId: string; runId: string; stepId: string; actionId: string; inputRef: string; fingerprint: string; lease: AiTaskRunnerLease; clarifications?: readonly TaskInputContext<Answer>[] },
+    execute(input: { taskId: string; runId: string; stepId: string; actionId: string; inputRef: string; fingerprint: string; lease: AiTaskRunnerLease; draft?: DraftSaveBasis; clarifications?: readonly TaskInputContext<Answer>[] },
       signal: AbortSignal, transaction?: Prisma.TransactionClient): Promise<AiTaskRunnerObservedResult>;
   } | null>;
 }
@@ -66,7 +67,8 @@ export class TaskMeasuredEffects<Answer = TaskInputAnswer> implements AiTaskRunn
     private readonly inputs: TaskInputReader<Answer> | undefined, private readonly wall: () => Date,
     private readonly acceptsConfirmation: (toolCode: string) => boolean,
     private readonly originalRecovery = false, nativeObservation?: object,
-    private readonly diagnostic?: (event: EffectReadDiagnostic) => void) {
+    private readonly diagnostic?: (event: EffectReadDiagnostic) => void,
+    private readonly channel?: ReturnType<typeof createCapabilityExecutionCoordinator<Prisma.TransactionClient>>) {
     if (typeof tasks?.resolveAccess !== 'function' || typeof evidence?.capture !== 'function'
       || typeof evidence?.recoverResult !== 'function' || typeof evidence?.assertExecutable !== 'function' || typeof tools?.resolve !== 'function'
       || typeof executionAuthorization?.authorize !== 'function') throw new AiTaskExecutionBudgetError('AI_RESOURCE_UNAVAILABLE');
@@ -133,6 +135,8 @@ export class TaskMeasuredEffects<Answer = TaskInputAnswer> implements AiTaskRunn
     // Capture the validated registered method before persistence/policy awaits.
     // A shared registry object's later mutation must not swap the executable.
     const execute = tool.execute.bind(tool), phase = tool.phase, commitWithResult = tool.commitWithResult;
+    const draftCapability = this.channel?.draftForTool(binding.plan.toolCode, binding.plan.toolVersion);
+    if (draftCapability && !commitWithResult) throw new AiTaskExecutionBudgetError('AI_ACCESS_DENIED');
     if (commitWithResult !== undefined && (commitWithResult !== true || binding.plan.operation !== 'idempotent'
       || useNative || this.inputs || phase !== undefined || continuation || prepare)) throw new AiTaskExecutionBudgetError('AI_ACCESS_DENIED');
     if (useNative && phase !== undefined) throw new AiTaskExecutionBudgetError('AI_RESOURCE_UNAVAILABLE');
@@ -146,7 +150,7 @@ export class TaskMeasuredEffects<Answer = TaskInputAnswer> implements AiTaskRunn
     // no-submission witness; a missing or later uncertain phase stays unknown.
     if (continuation?.decision === 'rejected') return this.evidence.recoverResult(binding.lease, binding.step.id);
     try { this.diagnostic?.({ phase: 'capture_enter', elapsedMs: 0, state: 'returned', native: useNative }); } catch {}
-    return this.evidence.capture(binding.lease, binding.step.id, signal, async transaction => {
+    return this.evidence.capture(binding.lease, binding.step.id, signal, async (transaction, draft) => {
       if (!!transaction !== !!commitWithResult) throw new AiTaskExecutionBudgetError('AI_ACCESS_DENIED');
       const clarifications = this.inputs ? structuredClone(await this.inputs.readForStep(binding.lease, binding.plan.registrationRef)) : undefined;
       if (signal.aborted) throw new AiTaskExecutionBudgetError('AI_RESOURCE_UNAVAILABLE');
@@ -162,10 +166,22 @@ export class TaskMeasuredEffects<Answer = TaskInputAnswer> implements AiTaskRunn
         else await read(transaction);
       });
       if (signal.aborted) throw new AiTaskExecutionBudgetError('AI_RESOURCE_UNAVAILABLE');
-      return execute({ taskId: binding.lease.taskId, runId: binding.lease.runId, stepId: binding.step.id,
+      const invocation = { taskId: binding.lease.taskId, runId: binding.lease.runId, stepId: binding.step.id,
         actionId: binding.step.actionId, inputRef, fingerprint: binding.step.requestFingerprint,
-        lease: structuredClone(binding.lease), ...(clarifications ? { clarifications } : {}) }, signal, transaction);
-    }, continuation ?? phase, prepare, commitWithResult ? binding.plan.registrationRef : undefined);
+        lease: structuredClone(binding.lease), ...(clarifications ? { clarifications } : {}) };
+      if (!draft && !draftCapability) return execute(invocation, signal, transaction);
+      const { access } = binding;
+      if (!draft || !draftCapability || !this.channel || !transaction || access.actorKind !== 'USER'
+        || draft.tenantId !== access.scope.tenantId || draft.workspaceId !== access.scope.workspaceId
+        || draft.inputRef !== inputRef || draft.actionId !== invocation.actionId || draft.fingerprint !== invocation.fingerprint)
+        throw new AiTaskExecutionBudgetError('AI_ACCESS_DENIED');
+      const receipt = await this.channel.executeDraftIn(transaction, { ...draft, userId: access.actorId }, signal, async basis => {
+        const result = await execute({ ...invocation, draft: basis }, signal, transaction);
+        if (result.kind !== 'succeeded') throw new AiTaskExecutionBudgetError('AI_RESULT_UNKNOWN');
+        return result.payload;
+      });
+      return { kind: 'succeeded', payload: { ...receipt } };
+    }, continuation ?? phase, prepare, commitWithResult ? binding.plan.registrationRef : undefined, draftCapability);
   }
   async reconcile(plan: AiTaskRunnerStepPlan, signal: AbortSignal, lease?: AiTaskRunnerLease) {
     if (signal.aborted) throw new AiTaskExecutionBudgetError('AI_RESOURCE_UNAVAILABLE');

@@ -14,6 +14,7 @@ import { AiTaskExecutionBudgetError, type AiTaskExecutionChargeEvidence, type Ai
 import type { AiTaskExecutionScopeSource } from './task-execution-budget.repository';
 import type { AiTaskRunnerLease, AiTaskRunnerEffectResult, AiTaskRunnerConfirmationContinuation } from '@rental-os/platform-server/ai-runtime';
 import type { AiTaskRunnerObservedResult } from './task-observed-result';
+import type { DraftStepBinding, RuntimeCapabilityRef } from '../capability-execution-channel';
 import type { GatewayDispatchEvidenceSource } from '../budget/gateway-dispatch-evidence.ports';
 import { readModelNonDispatchEvidence } from '../model-input/prisma-model-nondispatch.evidence';
 import { isTaskModelCountCharge, taskStepChargesValid } from './task-model-count-charge';
@@ -92,8 +93,8 @@ export class TaskRunEvidenceRepository<Database extends TaskRunEvidenceDatabase 
    * local write can share the final transaction with its measured receipt.
    */
   async capture(lease: AiTaskRunnerLease, stepId: string, signal: AbortSignal,
-    execute: (transaction?: Tx) => Promise<AiTaskRunnerObservedResult>, phase?: 'confirmation' | AiTaskRunnerConfirmationContinuation,
-    prepare?: () => Promise<void>, localRegistration?: string): Promise<AiTaskRunnerEffectResult> {
+    execute: (transaction?: Tx, draft?: Omit<DraftStepBinding, 'userId'>) => Promise<AiTaskRunnerObservedResult>, phase?: 'confirmation' | AiTaskRunnerConfirmationContinuation,
+    prepare?: () => Promise<void>, localRegistration?: string, draftCapability?: RuntimeCapabilityRef): Promise<AiTaskRunnerEffectResult> {
     const commitWithResult = localRegistration !== undefined;
     if (phase !== undefined || commitWithResult && (prepare || !originalEvidenceReaders.has(this))) throw unavailable();
     // Current authorization, charge reads and the original marker COMMIT are
@@ -137,6 +138,24 @@ export class TaskRunEvidenceRepository<Database extends TaskRunEvidenceDatabase 
       const current = await tx.aiStep.findFirst({ where: { scopeId: access.scopeId, taskId: lease.taskId, runId: lease.runId, id: stepId,
         status: 'RUNNING', resultRef: null, revision: step.revision, actionId: step.actionId, requestFingerprint: step.requestFingerprint } });
       if (!current) throw denied();
+      // The graph is reauthorized both before claiming the marker and inside
+      // the original write transaction. Never downgrade an unbound draft to
+      // the ordinary tool callback, including when the host omitted its port.
+      const goalPlan = plan.goalPlan;
+      const node = goalPlan?.graph.nodes.find(item => item.id === goalPlan.graph.executionNodeIds[current.sequence - 1]);
+      if (goalPlan && !node) throw denied();
+      let draft: Omit<DraftStepBinding, 'userId'> | undefined;
+      if (draftCapability || node?.effectLevel === 'draft') {
+        if (!commitWithResult || !draftCapability || !goalPlan || !node || node.kind !== 'draft_prepare'
+          || node.operation !== 'idempotent' || node.effectLevel !== 'draft' || node.disposition !== 'planned'
+          || node.capability.id !== draftCapability.id || node.capability.version !== draftCapability.version
+          || !draftCapability.id.startsWith(node.capability.coreId + '.') || !current.inputRef) throw denied();
+        draft = { tenantId: goalPlan.goal.frozenScope.tenantId, workspaceId: goalPlan.goal.frozenScope.workspaceId,
+          taskId: lease.taskId, runId: lease.runId, stepId, stepRevision: current.revision,
+          planRevision: goalPlan.graph.planRevision, actionId: current.actionId, inputRef: current.inputRef,
+          fingerprint: current.requestFingerprint, capability: draftCapability,
+          approvalRequired: node.approval === 'original_proposal_required', checkpoints: node.checkpoints };
+      }
       if (commitWithResult) {
         const registered = plan.steps[current.sequence - 1];
         if (registered?.operation !== 'idempotent' || registered.registrationRef !== localRegistration
@@ -151,6 +170,7 @@ export class TaskRunEvidenceRepository<Database extends TaskRunEvidenceDatabase 
         || c.leaseOwnerId !== lease.holderId || c.fencingToken.toFixed(0) !== lease.fencingToken
         || !charges.some(before => before.chargeId === c.chargeId && before.resource === c.resource
           && before.amount === c.amount && before.requestFingerprint === c.requestFingerprint))) throw denied();
+      return draft;
     };
     await this.locked(lease, async (tx, currentAccess) => {
       await checkStart(tx, currentAccess);
@@ -178,9 +198,9 @@ export class TaskRunEvidenceRepository<Database extends TaskRunEvidenceDatabase 
       });
       if (signal.aborted) throw unavailable();
     }
-    const measure = async (tx?: Tx) => {
+    const measure = async (tx?: Tx, draft?: Omit<DraftStepBinding, 'userId'>) => {
       if (signal.aborted) throw unavailable();
-      const result = structuredClone(await execute(tx)), ended = this.monotonic(), elapsed = ended - started;
+      const result = structuredClone(await execute(tx, draft)), ended = this.monotonic(), elapsed = ended - started;
       if (signal.aborted || !Number.isFinite(elapsed) || elapsed < 0 || elapsed > 86400000
         || !['succeeded', 'failed', 'unknown'].includes(result.kind)
         || result.kind === 'failed' && !/^[A-Z][A-Z0-9_]{0,127}$/u.test(result.errorCode ?? '')
@@ -214,8 +234,8 @@ export class TaskRunEvidenceRepository<Database extends TaskRunEvidenceDatabase 
     // A lost COMMIT reply must leave both the Core receipt and the measured
     // result, or neither. Recovery never invokes this callback a second time.
     const captureLocal = () => this.locked(lease, async (tx, currentAccess) => {
-      await checkStart(tx, currentAccess);
-      const measured = await measure(tx);
+      const draft = await checkStart(tx, currentAccess);
+      const measured = await measure(tx, draft);
       await save(tx, currentAccess, measured);
       if (signal.aborted) throw unavailable();
       return measured;

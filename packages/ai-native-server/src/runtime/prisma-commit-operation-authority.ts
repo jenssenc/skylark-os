@@ -18,7 +18,7 @@
 import type { Prisma, PrismaClient } from '@prisma/client';
 import type { AiExecutionContext } from '@rental-os/platform-contracts/ai-gateway';
 import { requestFingerprint } from '@rental-os/platform-contracts/request-fingerprint';
-import { CapabilityChannelError, type RuntimeCapabilityRef } from './capability-execution-channel';
+import { CapabilityChannelError, type OriginalReceiptObservation, type RuntimeCapabilityRef } from './capability-execution-channel';
 import type {
   OriginalCommitOperationObservation,
   OriginalCommitOperationReference,
@@ -31,10 +31,7 @@ export type CommitOperationPrismaReader = Pick<
   'aiTask' | 'aiRun' | 'aiStep' | 'aiApprovalConsumption'
 >;
 
-export type CoreOriginalCommitReceiptObservation<Output> =
-  | Readonly<{ state: 'committed'; output: Output }>
-  | Readonly<{ state: 'not_found' }>
-  | Readonly<{ state: 'ambiguous'; reason: string }>;
+export type CoreOriginalCommitReceiptObservation<Output> = OriginalReceiptObservation<Output>;
 
 /** Port supplied by the owning business Core (e.g., Rental Core idempotency /
  * order / quote receipt reader). Uses the Core's own ledger and transaction. */
@@ -119,11 +116,10 @@ export function createPrismaOriginalCommitOperationSource<Output>(
     }
     const wall = now();
     const context = structuredClone(await ports.resolveExecutionContext(reference.taskId, mode, tx));
-    const contextTenantId = 'tenantId' in context ? context.tenantId : undefined;
-    if (contextTenantId !== reference.tenantId) {
+    const access = aiTaskAccessFromContext(context, reference.taskId, wall);
+    if (!access.scope.tenantId || access.scope.tenantId !== reference.tenantId) {
       throw new CapabilityChannelError('AI_ACCESS_DENIED', '原操作租户范围与当前执行主体不一致');
     }
-    const access = aiTaskAccessFromContext(context, reference.taskId, wall);
     const task = await reader.aiTask.findFirst({
       where: access.where,
       select: {

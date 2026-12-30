@@ -1,6 +1,6 @@
 /** AGW-04.1 运行时能力就绪投影与 AGW-04.2 读写冷热执行通道协调器。
- * 负责：模板/企业配置/员工权限三方交集投影、6 态就绪语义、read/simulate/draft 快通道与
- * commit 重型提交通道隔离、审批/检查点/幂等键强门禁，以及停用后的原键 reconcileRead 保留。
+ * 负责：模板/企业配置/员工权限三方交集投影、6 态就绪语义、read/simulate 只读快通道、
+ * 原草稿事务与正式提交通道隔离、审批/检查点/幂等键强门禁，以及停用后的原键 reconcileRead 保留。
  * 不负责：直接持 Prisma 连接、修改业务 Core 规则、绕过原 Auth/Guard/审批或编造执行收据。 */
 import { createHash } from 'node:crypto';
 import { hasEffectivePermission } from '@rental-os/platform-server/permission-match';
@@ -8,7 +8,7 @@ import { isAiExtensibleProposalTarget } from '@rental-os/platform-contracts';
 
 export type RuntimeCapabilityEffectLevel = 'read' | 'simulate' | 'draft' | 'commit';
 export type RuntimeCapabilityApprovalPolicy = 'none' | 'policy_conditional' | 'mandatory_proposal';
-export type RuntimeExecutionChannel = 'fast_path' | 'commit_path';
+export type RuntimeExecutionChannel = 'fast_path' | 'draft_path' | 'commit_path';
 
 export type RuntimeCapabilityRef = Readonly<{
   id: string;
@@ -170,7 +170,13 @@ function inScope(item: RuntimeCapabilityDescriptor, principal: RuntimePrincipalS
 }
 
 export function classifyExecutionChannel(effectLevel: RuntimeCapabilityEffectLevel): RuntimeExecutionChannel {
-  return effectLevel === 'commit' ? 'commit_path' : 'fast_path';
+  switch (effectLevel) {
+    case 'read':
+    case 'simulate': return 'fast_path';
+    case 'draft': return 'draft_path';
+    case 'commit': return 'commit_path';
+    default: throw new CapabilityChannelError('AI_CHANNEL_MISMATCH', '无法确定能力的实际效果');
+  }
 }
 
 export function computeCanonicalPayloadHash(payload: unknown): string {
@@ -211,6 +217,8 @@ export function projectRuntimeCapabilityReadiness(input: {
   principal: RuntimePrincipalSnapshot;
   hostReadiness: RuntimeHostReadiness;
   target: RuntimeCapabilityRef;
+  /** Present only for the exact capability version with a transaction and receipt authority. */
+  draftReady?: boolean;
 }): CapabilityReadinessProjection {
   const { registeredCapabilities, preset, tenantConfig, principal, hostReadiness, target } = input;
   const targetKey = refKey(target);
@@ -405,8 +413,9 @@ export function projectRuntimeCapabilityReadiness(input: {
     });
   }
 
-  if (hostReadiness.runtimeReady !== true || hostReadiness.dataReady !== true || hostReadiness.modelReady !== true) {
-    const unavailableReason = hostReadiness.runtimeReady !== true
+  const runtimeReady = hostReadiness.runtimeReady === true && (channel !== 'draft_path' || input.draftReady === true);
+  if (!runtimeReady || hostReadiness.dataReady !== true || hostReadiness.modelReady !== true) {
+    const unavailableReason = !runtimeReady
       ? 'runtime_not_ready'
       : hostReadiness.dataReady !== true
         ? 'data_not_ready'
@@ -465,17 +474,10 @@ export type FastPathExecutionRequest<Input> = Readonly<{
 export type FastPathExecutionResult<Output> = Readonly<{
   status: 'ok';
   channel: 'fast_path';
-  effectLevel: 'read' | 'simulate' | 'draft';
+  effectLevel: 'read' | 'simulate';
   capability: RuntimeCapabilityRef;
   projectionPolicy: string;
   output: Output;
-}> | Readonly<{
-  status: 'AI_RESULT_UNKNOWN';
-  channel: 'fast_path';
-  effectLevel: 'draft';
-  capability: RuntimeCapabilityRef;
-  idempotencyKey: string;
-  reconcileRead: RuntimeCapabilityRef;
 }>;
 
 export type CommitPathExecutionRequest<Input> = Readonly<{
@@ -521,8 +523,58 @@ export type ReconcileReadResult<Output> = Readonly<{
   output: Output;
 }>;
 
+export type OriginalReceiptObservation<Output> =
+  | Readonly<{ state: 'committed'; output: Output }>
+  | Readonly<{ state: 'not_found' }>
+  | Readonly<{ state: 'ambiguous'; reason: string }>;
+
+/** The measured Runner supplies this from its held Task, original Step and
+ * current PlanGraph. The caller cannot substitute another tool or revision. */
+export type DraftStepBinding = Readonly<{
+  tenantId: string;
+  userId: string;
+  workspaceId: string | null;
+  taskId: string;
+  runId: string;
+  stepId: string;
+  stepRevision: number;
+  planRevision: number;
+  actionId: string;
+  inputRef: string;
+  fingerprint: string;
+  capability: RuntimeCapabilityRef;
+  approvalRequired: boolean;
+  checkpoints: readonly string[];
+}>;
+
+/** Business operation and Step identifiers need not be identical. A Core
+ * resolves the business key and the base revision from its frozen input. */
+export type DraftSaveBasis = Readonly<{
+  idempotencyKey: string;
+  expectedRevision: number;
+  payloadHash: string;
+}>;
+export type DraftReceipt = DraftSaveBasis & Readonly<{ draftId: string; revision: number }>;
+
+export interface DraftExecutionPort<Tx extends object> {
+  readonly capability: RuntimeCapabilityRef;
+  /** Verify current object/field rights, original input and Step fingerprint.
+   * The original service must enforce key, base and source CAS when saving. */
+  readInputIn(tx: Tx, step: DraftStepBinding, principal: RuntimePrincipalSnapshot): Promise<Readonly<{
+    input: unknown;
+    idempotencyKey: string;
+    expectedRevision: number;
+    satisfiedCheckpoints: readonly CapabilityCheckpointEvidence[];
+    approvalProof?: CapabilityApprovalProof;
+  }>>;
+  /** Read the original Core receipt under the current principal, never retry. */
+  readReceiptIn(tx: Tx, step: DraftStepBinding, basis: DraftSaveBasis,
+    principal: RuntimePrincipalSnapshot): Promise<OriginalReceiptObservation<DraftReceipt>>;
+}
+
 export interface CapabilityExecutionPorts<CommitTx extends object = object> {
   readonly registeredCapabilities: readonly RuntimeCapabilityDescriptor[];
+  readonly drafts?: readonly DraftExecutionPort<CommitTx>[];
   readonly preset: RuntimePresetDescriptor;
   readCurrentTenantConfig(tx?: CommitTx): Promise<RuntimeTenantConfigurationSnapshot | null>;
   readCurrentPrincipal(tx?: CommitTx): Promise<RuntimePrincipalSnapshot>;
@@ -539,11 +591,12 @@ export interface CapabilityExecutionPorts<CommitTx extends object = object> {
     idempotencyKey?: string;
     expectedRevision?: number;
     approvalRequired: boolean;
+    draftStep?: DraftStepBinding;
     approvalProof?: CapabilityApprovalProof;
     checkpoints: readonly CapabilityCheckpointEvidence[];
   }>, tx?: CommitTx): Promise<void>;
-  /** 仅用于 commit 级写入的重型事务铁笼（例如 createAiTaskTransactionBoundary）。 */
-  withCommitTransaction<T>(
+  /** 仅用于正式提交。草稿保存使用所属 Core 的原事务。 */
+  withCommitTransaction?<T>(
     context: Readonly<{ capability: RuntimeCapabilityRef; idempotencyKey: string; expectedRevision?: number }>,
     run: (tx: CommitTx) => Promise<T>,
   ): Promise<T>;
@@ -565,7 +618,7 @@ function defaultUncertainCommitError(error: unknown): boolean {
 }
 
 /** 创建冷热分层执行协调器（AGW-04.2）。
- * - read/simulate/draft 走轻量快通道，绝不阻塞于重型提交事务锁；
+ * - read/simulate 走只读快通道，draft 只进入原草稿事务；
  * - commit 强制现场复核授权、刚性检查点、命名空间审批哈希与幂等键，并进入提交事务铁笼；
  * - 即使写入能力被租户后续停用，原键 reconcileRead 仍按当前读权可用，避免历史/unknown 悬空。 */
 export function createCapabilityExecutionCoordinator<CommitTx extends object = object>(
@@ -577,6 +630,17 @@ export function createCapabilityExecutionCoordinator<CommitTx extends object = o
   const registeredCapabilities = structuredClone(ports.registeredCapabilities);
   const preset = structuredClone(ports.preset);
   let activeFastPathCount = 0;
+  const drafts = new Map<string, DraftExecutionPort<CommitTx>>();
+  for (const entry of ports.drafts ?? []) {
+    const descriptor = uniqueDescriptor(registeredCapabilities, preset.coreId, entry.capability);
+    const key = refKey(entry.capability);
+    if (descriptor?.effectLevel !== 'draft' || drafts.has(key))
+      throw new CapabilityChannelError('AI_CHANNEL_MISMATCH', '草稿服务与能力版本不符或重复登记');
+    if (typeof entry.readInputIn !== 'function' || typeof entry.readReceiptIn !== 'function')
+      throw new CapabilityChannelError('AI_RECONCILE_UNAVAILABLE', '原草稿输入和收据读取未接入');
+    drafts.set(key, { capability: { id: descriptor.id, version: descriptor.version },
+      readInputIn: entry.readInputIn.bind(entry), readReceiptIn: entry.readReceiptIn.bind(entry) });
+  }
 
   const findDescriptor = (ref: RuntimeCapabilityRef): RuntimeCapabilityDescriptor => {
     const descriptor = uniqueDescriptor(registeredCapabilities, preset.coreId, ref);
@@ -598,10 +662,12 @@ export function createCapabilityExecutionCoordinator<CommitTx extends object = o
       principal,
       hostReadiness,
       target: ref,
+      draftReady: drafts.has(refKey(ref)),
     });
     const needsAuthority = projection.approvalRequired || descriptor.approvalPolicy === 'policy_conditional'
       || descriptor.preconditions.length > 0;
-    if (projection.flags.executable && needsAuthority && typeof ports.assertActionEvidence !== 'function') {
+    if (projection.flags.executable && ((needsAuthority && typeof ports.assertActionEvidence !== 'function')
+      || (descriptor.effectLevel === 'commit' && typeof ports.withCommitTransaction !== 'function'))) {
       return { descriptor, principal, revision: tenantConfig?.revision, projection: {
         ...projection, state: 'preview_only' as const, unavailableReason: 'runtime_not_ready' as const,
         flags: { ...projection.flags, executable: false, previewOnly: true }
@@ -628,17 +694,20 @@ export function createCapabilityExecutionCoordinator<CommitTx extends object = o
     if (signal?.aborted) throw new CapabilityChannelError('AI_ACCESS_DENIED', '请求已取消');
   }
   const uncertain = (error: unknown) => defaultUncertainCommitError(error) || ports.isUncertainCommitError?.(error) === true;
-  async function verifyEvidence(selection: Selection, request: FastPathExecutionRequest<unknown>, tx?: CommitTx) {
+  async function verifyEvidence(selection: Selection, request: FastPathExecutionRequest<unknown>, tx?: CommitTx,
+    draftStep?: DraftStepBinding) {
     const { descriptor, projection, principal, revision } = selection;
     const checkpoints = request.satisfiedCheckpoints ?? [];
     const proof = request.approvalProof;
-    if (!descriptor.preconditions.length && !projection.approvalRequired
+    const approvalRequired = projection.approvalRequired || draftStep?.approvalRequired === true;
+    const required = draftStep ? [...descriptor.preconditions, ...draftStep.checkpoints] : descriptor.preconditions;
+    if (!required.length && !approvalRequired
       && descriptor.approvalPolicy === 'none' && !proof && !checkpoints.length) return;
     const ids = new Set(checkpoints.map(item => item.checkpointId));
     if (ids.size !== checkpoints.length || checkpoints.some(item => !item.evidenceRef.trim() || !item.checkpointId.trim())
-      || descriptor.preconditions.some(id => !ids.has(id)))
+      || required.some(id => !ids.has(id)))
       throw new CapabilityChannelError('AI_CHECKPOINT_UNSATISFIED', '前置检查点证据不完整或重复');
-    if (projection.approvalRequired && !proof)
+    if (approvalRequired && !proof)
       throw new CapabilityChannelError('AI_APPROVAL_REQUIRED', '本次操作需要原审批决定');
     const payloadHash = computeCanonicalPayloadHash(request.input);
     if (proof) {
@@ -654,7 +723,7 @@ export function createCapabilityExecutionCoordinator<CommitTx extends object = o
       throw new CapabilityChannelError('AI_ACCESS_DENIED', '缺少原审批、策略或检查点核验服务');
     await ports.assertActionEvidence(structuredClone({ descriptor, principal, preset, configurationRevision: revision,
       payloadHash, expectedRevision: request.expectedRevision, idempotencyKey: request.idempotencyKey,
-      approvalRequired: projection.approvalRequired, approvalProof: proof, checkpoints }), tx);
+      approvalRequired, approvalProof: proof, checkpoints, ...(draftStep ? { draftStep } : {}) }), tx);
   }
 
   return Object.freeze({
@@ -674,8 +743,8 @@ export function createCapabilityExecutionCoordinator<CommitTx extends object = o
       request = { ...structuredClone(data), signal };
       const selection = await resolveCurrentProjection(request.capability);
       const { descriptor, projection } = selection;
-      if (descriptor.effectLevel === 'commit') {
-        throw new CapabilityChannelError('AI_CHANNEL_MISMATCH', `commit 能力禁止走快通道: ${refKey(request.capability)}`);
+      if (descriptor.effectLevel !== 'read' && descriptor.effectLevel !== 'simulate') {
+        throw new CapabilityChannelError('AI_CHANNEL_MISMATCH', `持久化能力禁止走快通道: ${refKey(request.capability)}`);
       }
       if (projection.state !== 'executable') {
         const code = projection.unavailableReason === 'tenant_disabled' || projection.unavailableReason === 'not_in_tenant_restriction'
@@ -683,19 +752,15 @@ export function createCapabilityExecutionCoordinator<CommitTx extends object = o
           : 'AI_ACCESS_DENIED';
         throw new CapabilityChannelError(code, `能力当前不可执行 (${projection.state}/${projection.unavailableReason ?? 'unknown'})`);
       }
-      if (descriptor.effectLevel === 'draft' && !request.idempotencyKey?.trim())
-        throw new CapabilityChannelError('AI_IDEMPOTENCY_REQUIRED', '保存草稿必须携带原操作键');
       if (activeFastPathCount >= maxFastPath) {
         throw new CapabilityChannelError('AI_CONCURRENCY_EXCEEDED', `快通道并发已达上限 (${maxFastPath})`);
       }
 
-      let started = false, returned = false;
       activeFastPathCount += 1;
       try {
         await verifyEvidence(selection, request);
         await revalidate(selection, request.capability);
         assertLive(signal);
-        started = true;
         const output = await executor({
           input: request.input,
           projectionPolicy: descriptor.projectionPolicy,
@@ -703,7 +768,6 @@ export function createCapabilityExecutionCoordinator<CommitTx extends object = o
           expectedRevision: request.expectedRevision,
           signal: request.signal,
         });
-        returned = true;
         // Reads may have waited on another service. A lost grant prevents
         // delivery. Never dispatch the operation again on a delivery failure.
         await revalidate(selection, request.capability);
@@ -716,17 +780,84 @@ export function createCapabilityExecutionCoordinator<CommitTx extends object = o
           projectionPolicy: descriptor.projectionPolicy,
           output,
         });
-      } catch (error) {
-        if (descriptor.effectLevel === 'draft' && descriptor.reconcileRead && request.idempotencyKey && started
-          && (returned || signal?.aborted || uncertain(error))) {
-          return Object.freeze({ status: 'AI_RESULT_UNKNOWN' as const, channel: 'fast_path' as const,
-            effectLevel: 'draft' as const, capability: request.capability, idempotencyKey: request.idempotencyKey,
-            reconcileRead: structuredClone(descriptor.reconcileRead) });
-        }
-        throw error;
       } finally {
         activeFastPathCount -= 1;
       }
+    },
+
+    /** Match the exact server tool, including versions with a missing adapter.
+     * An incomplete registration must never fall through to ordinary execution. */
+    draftForTool(code: string, version: string): RuntimeCapabilityRef | undefined {
+      const candidate = registeredCapabilities.find(item => item.coreId === preset.coreId && item.effectLevel === 'draft'
+        && item.tool.code === code && item.tool.version === version);
+      if (!candidate) return undefined;
+      const draft = drafts.get(refKey(candidate));
+      if (!draft) throw new CapabilityChannelError('AI_RECONCILE_UNAVAILABLE', '草稿能力缺少原输入或收据读取');
+      return structuredClone(draft.capability);
+    },
+
+    /** Only the measured Runner enters here after claiming its first attempt.
+     * Save, original receipt and result measurement share the caller's Native.
+     * Throwing aborts that transaction. Recovery never calls the writer. */
+    async executeDraftIn(tx: CommitTx, step: DraftStepBinding, signal: AbortSignal,
+      save: (basis: DraftSaveBasis) => Promise<unknown>): Promise<DraftReceipt> {
+      assertLive(signal);
+      step = structuredClone(step);
+      const { capability } = step;
+      const draft = drafts.get(refKey(capability));
+      if (!tx || !draft || typeof save !== 'function')
+        throw new CapabilityChannelError('AI_CHANNEL_MISMATCH', '草稿须由已登记的事务步骤保存');
+      if ([step.taskId, step.runId, step.stepId, step.inputRef, step.actionId].some(value => !value?.trim())
+        || !/^[a-f0-9]{64}$/u.test(step.fingerprint) || !Number.isSafeInteger(step.stepRevision) || step.stepRevision < 1
+        || !Number.isSafeInteger(step.planRevision) || step.planRevision < 1)
+        throw new CapabilityChannelError('AI_REVISION_CONFLICT', '缺少原任务、输入或步骤版本');
+      const selection = await resolveCurrentProjection(capability, tx);
+      const { descriptor, principal, projection } = selection;
+      if (descriptor.effectLevel !== 'draft' || !projection.flags.executable
+        || principal.userId !== step.userId || principal.tenantId !== step.tenantId || (principal.workspaceId ?? null) !== step.workspaceId)
+        throw new CapabilityChannelError('AI_ACCESS_DENIED', '当前主体、范围或草稿能力不可用');
+      const source = structuredClone(await draft.readInputIn(tx, structuredClone(step), structuredClone(principal)));
+      const { idempotencyKey, expectedRevision } = source;
+      if (typeof idempotencyKey !== 'string' || !idempotencyKey.trim() || idempotencyKey.length > 191)
+        throw new CapabilityChannelError('AI_IDEMPOTENCY_REQUIRED', '草稿缺少原业务操作键');
+      if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0)
+        throw new CapabilityChannelError('AI_REVISION_CONFLICT', '草稿缺少有效基版');
+      const basis = { idempotencyKey, expectedRevision, payloadHash: computeCanonicalPayloadHash(source.input) };
+      const read = () => draft.readReceiptIn(tx, structuredClone(step), { ...basis }, structuredClone(principal));
+      const receiptOf = (value: unknown): DraftReceipt => {
+        const receipt = value as Partial<DraftReceipt> | null;
+        if (typeof receipt?.draftId !== 'string' || !receipt.draftId.trim() || receipt.draftId.length > 191
+          || receipt.idempotencyKey !== idempotencyKey || receipt.payloadHash !== basis.payloadHash
+          || receipt.expectedRevision !== expectedRevision || typeof receipt.revision !== 'number'
+          || !Number.isSafeInteger(receipt.revision) || receipt.revision <= expectedRevision)
+          throw new CapabilityChannelError('AI_REVISION_CONFLICT', '原草稿收据与本次保存不符');
+        return { ...basis, draftId: receipt.draftId, revision: receipt.revision };
+      };
+      assertLive(signal);
+      const previous = await read();
+      assertLive(signal);
+      if (previous.state === 'committed') {
+        const receipt = receiptOf(previous.output);
+        await revalidate(selection, capability, tx);
+        assertLive(signal);
+        return receipt;
+      }
+      if (previous.state !== 'not_found')
+        throw new CapabilityChannelError('AI_RECONCILE_UNAVAILABLE', '草稿结果待核，只能按原键查询');
+      await verifyEvidence(selection, { ...source, capability }, tx, step);
+      await revalidate(selection, capability, tx);
+      assertLive(signal);
+      const saved = receiptOf(await save({ ...basis }));
+      assertLive(signal);
+      const original = await read();
+      if (original.state !== 'committed')
+        throw new CapabilityChannelError('AI_RECONCILE_UNAVAILABLE', '草稿保存后未核回原收据');
+      const confirmed = receiptOf(original.output);
+      if (confirmed.draftId !== saved.draftId || confirmed.revision !== saved.revision)
+        throw new CapabilityChannelError('AI_REVISION_CONFLICT', '草稿保存结果与原收据不一致');
+      await revalidate(selection, capability, tx);
+      assertLive(signal);
+      return confirmed;
     },
 
     async executeCommitPath<Input, Output>(
@@ -760,6 +891,8 @@ export function createCapabilityExecutionCoordinator<CommitTx extends object = o
         throw new CapabilityChannelError(code, `commit 能力当前不可执行 (${projection.state}/${projection.unavailableReason ?? 'unknown'})`);
       }
 
+      if (!ports.withCommitTransaction)
+        throw new CapabilityChannelError('AI_RECONCILE_UNAVAILABLE', '正式提交事务未接入');
       // Snapshot first. Approval and checkpoint authority is re-read inside
       // the original transaction, bound to the exact input passed to executor.
       assertLive(signal);
