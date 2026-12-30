@@ -5,7 +5,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { CorePage, useCorePageHost, useCoreRequest, useLocale } from "@rental-os/platform-admin/core";
 import { useAdminSession } from "@rental-os/platform-admin/runtime";
 import { Alert, Button, Input } from "@rental-os/platform-admin/ui";
-import { CRM_CORE_ID, CRM_DATA_READABLE, CRM_MATTER_DATA_VERSION, CRM_MATTER_CONTINUATION_DATA_VERSION, CRM_MATTER_FULFILLMENT_DATA_VERSION, CRM_MATTER_WAITING_DATA_VERSION, CrmCustomerSchema, CrmLeadSchema, CrmIdSchema, CrmRevisionSchema, CrmMatterWaitingInputSchema,
+import { CRM_CORE_ID, CRM_DATA_READABLE, CRM_MATTER_DATA_VERSION, CRM_MATTER_CONTINUATION_DATA_VERSION, CRM_MATTER_FULFILLMENT_DATA_VERSION, CRM_MATTER_WAITING_DATA_VERSION, CRM_MATTER_REPLY_CONFIRMATION_DATA_VERSION, CrmCustomerSchema, CrmLeadSchema, CrmIdSchema, CrmRevisionSchema, CrmMatterWaitingInputSchema,
   CrmMatterHistorySchema, CrmMatterLookupSchema, CrmMatterPageSchema, CrmMatterReceiptSchema, crmMatterReferences, crmMatterRequestPending,
   type CrmMatter, type CrmMatterDestination, type CrmMatterQuery, type CrmMatterReceipt, type CrmMatterScope, type CrmMatterVersion } from "@rental-os/crm-core/contracts";
 import { useRecordOperation } from "./record-operation";
@@ -13,6 +13,7 @@ import { crmMatterLocation, crmPromiseInboxLocation } from "./matter-location";
 import { MatterTaskLink } from "./customer-matter-tasks";
 import { MatterActivityEvidence } from "./customer-matter-activity";
 import { MatterReplyEvidence } from "./customer-matter-replies";
+import { MatterReplyConfirmationRecord } from "./customer-matter-reply-confirmation";
 import { MatterRequests } from "./customer-matter-requests";
 import { MatterBusinessLinks } from "./customer-matter-business";
 import { MatterContinuations } from "./customer-matter-continuation";
@@ -57,6 +58,10 @@ function Facts({ row, asOf, t, current }: { row: CrmMatter; asOf: string; t: Lab
         <MatterActivityEvidence reference={row.lastReply.confirmation.activity} current={current} />
       </>}
     </>}
+    {row.replyConfirmations?.filter(record => record.replyId !== row.lastReply?.id).map(record => <div className="crm-followup-item" key={record.operationId}>
+      <MatterReplyConfirmationRecord record={record} scope={current} />
+      <MatterReplyEvidence scope={current} matterId={row.id} revision={row.revision} reply={{ id: record.replyId, revision: record.replyRevision }} />
+    </div>)}
     {row.requestedBy && <p>{t("客户期望期限", "Requested by")} · {matterTime(row.requestedBy, row.timeZone)}</p>}
     {row.state === "open" && <p>{row.checkAt <= asOf ? t("已到检查时间", "Check due") : t("下次检查", "Next check")} · {matterTime(row.checkAt, row.timeZone)}</p>}
     {row.marketingPause && <>
@@ -304,6 +309,8 @@ function MatterPanel({ scope, userId, journalKey, writable, focus, redirect }: {
     { ...CRM_DATA_READABLE, minInclusive: CRM_MATTER_FULFILLMENT_DATA_VERSION }));
   const waitingDispositionsAvailable = Boolean(host.binding && isCoreVersionSupported(host.binding.dataVersion,
     { ...CRM_DATA_READABLE, minInclusive: CRM_MATTER_WAITING_DATA_VERSION }));
+  const replyConfirmationsAvailable = Boolean(host.binding && isCoreVersionSupported(host.binding.dataVersion,
+    { ...CRM_DATA_READABLE, minInclusive: CRM_MATTER_REPLY_CONFIRMATION_DATA_VERSION }));
   const save = async (command: MatterCommand) => {
     let confirmed = false;
     await lock(async () => {
@@ -327,6 +334,13 @@ function MatterPanel({ scope, userId, journalKey, writable, focus, redirect }: {
           || transfer && (receipt.results[1].id !== transfer.targetMatterId || receipt.results[1].revision !== transfer.expectedTargetRevision + 1
             || receipt.continuation?.source.requestId !== transfer.requestId || receipt.continuation?.target.expectedRevision !== transfer.expectedTargetRevision))
           throw Error("Result mismatch");
+        if ("action" in command && command.action === "reply_confirmation" && command.replyRevision !== undefined) {
+          const proof = receipt.replyConfirmation;
+          if (!proof || proof.expectedRevision !== command.expectedRevision || proof.replyId !== command.replyId
+            || proof.replyRevision !== command.replyRevision || proof.recipient !== command.replyRecipient || proof.by !== userId
+            || proof.at !== command.at || proof.evidence !== command.evidence || JSON.stringify(proof.activity) !== JSON.stringify(command.activity))
+            throw Error("Original reply confirmation result mismatch");
+        }
         if ("action" in command && command.action === "settle") {
           const result = receipt.settlement, chosen = command.fulfillment, proof = result?.fulfillment;
           if (!result || result.expectedRevision !== command.expectedRevision || result.outcome !== command.outcome
@@ -405,6 +419,8 @@ function MatterPanel({ scope, userId, journalKey, writable, focus, redirect }: {
       action={<Button disabled={busy || denied} onClick={() => void reconcile(journal.pending!.operationId)}>{t("核对原操作", "Check receipt")}</Button>} />}
     {received && !denied && <Alert type="success" title={t("已核到原收据", "Original receipt confirmed")} description={<>
       <p>{received.operationId} · {label(t, versionNames[received.action])} · {received.at}</p>
+      {received.replyConfirmation && <MatterReplyConfirmationRecord record={received.replyConfirmation} scope={scope} />}
+      {received.action === "reply_confirmation" && !received.replyConfirmation && <p>{t("历史收据缺少逐条答复确认依据，请按原事项修订核对，不推断其他答复已确认。", "This historical receipt has no individual reply confirmation evidence. Review its original matter revision. Other replies remain separate.")}</p>}
       {received.waitingDisposition && <MatterWaitingDecision decision={received.waitingDisposition} scope={scope} />}
       {received.requestFollowup && <MatterRequestDecision decision={received.requestFollowup} scope={scope} />}
       {received.outstanding && <>
@@ -474,7 +490,8 @@ function MatterPanel({ scope, userId, journalKey, writable, focus, redirect }: {
               {(row.waitingFor?.length || row.blocker) && (waitingDispositionsAvailable ? start("waiting_release")
                 : <span>{t("逐项解除等待的数据版本尚未准备，原等待仍保留。", "The data version for per-wait decisions is not ready. Original waits remain.")}</span>)}
               {start("business_link")}
-              {start("reply")}{row.lastReply && !row.lastReply.confirmation && start("reply_confirmation")}
+              {start("reply")}{row.lastReply && (replyConfirmationsAvailable ? start("reply_confirmation")
+                : <span>{t("逐条答复确认的数据版本尚未准备，原答复保持可核。", "The data version for individual reply confirmations is not ready. Original replies remain readable.")}</span>)}
               {start("request_link")}{row.requests?.some(item => !item.disposition) && <>{start("request_release")}{start("request_result")}</>}
               {row.requests?.some(item => !item.disposition) && host.binding && isCoreVersionSupported(host.binding.dataVersion,
                 { ...CRM_DATA_READABLE, minInclusive: CRM_MATTER_CONTINUATION_DATA_VERSION }) && start("request_transfer")}

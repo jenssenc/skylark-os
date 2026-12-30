@@ -12,6 +12,7 @@ export { waitingNames } from "./customer-matter-waiting";
 import { MatterBusinessChoice } from "./customer-matter-business";
 import { MatterContinuationChoice } from "./customer-matter-continuation";
 import { MatterFulfillmentChoice } from "./customer-matter-fulfillment";
+import { MatterReplyConfirmationFields, type MatterReplyConfirmationInput } from "./customer-matter-reply-confirmation";
 import type { CrmMatterBusinessChoice } from "@rental-os/crm-core/contracts";
 import { MatterActivityChoice, type ActivityChoice } from "./customer-matter-activity";
 import { taskTimeFromZone, taskWallTime } from "./task-schedule-time";
@@ -55,6 +56,7 @@ export function MatterEditor({ edit, scope, busy, issue, disabled, commitmentsAv
   const [waiting, setWaiting] = useState(row?.waitingFor ?? []);
   const [waitingInput, setWaitingInput] = useState<import("@rental-os/crm-core/contracts").CrmMatterWaitingInput>();
   const [taskReviews, setTaskReviews] = useState<import("@rental-os/crm-core/contracts").CrmMatterTaskReview[]>();
+  const [replyConfirmation, setReplyConfirmation] = useState<MatterReplyConfirmationInput>();
   const [recipient, setRecipient] = useState(""), [replySummary, setReplySummary] = useState("");
   const [intentId, setIntentId] = useState(""), [contactId, setContactId] = useState("");
   const [fulfillmentKind, setFulfillmentKind] = useState(row?.commitment?.kind ?? "");
@@ -88,7 +90,7 @@ export function MatterEditor({ edit, scope, busy, issue, disabled, commitmentsAv
         marketingPause: item.pause ? { basis: item.pause, reason: item.pauseReason } : undefined,
         commitment: item.promised ? commitment(item) : undefined })) });
     const item = items[0];
-    if (action === "reply_confirmation" && (!activity || !row?.lastReply)) throw Error("Original confirmation activity required");
+    if (action === "reply_confirmation" && !replyConfirmation) throw Error("Original reply and confirmation activity required");
     if (action === "request_release" && !activity) throw Error("Original activity required");
     const fields = action === "promise" ? { commitment: commitment(item) }
       : action === "business_link" ? { ...businessSource, reason, replaces: businessLinkId || undefined }
@@ -105,7 +107,7 @@ export function MatterEditor({ edit, scope, busy, issue, disabled, commitmentsAv
         at: activity?.occurredAt ?? time(at), evidence: basis, activity: link,
         outreach: !activity && channel === "message" && intentId.trim()
           ? { intentId: intentId.trim(), contactId: contactId.trim() || undefined } : undefined } }
-      : action === "reply_confirmation" ? { replyId: row!.lastReply!.id, at: activity!.occurredAt, evidence: basis, activity: link }
+      : action === "reply_confirmation" ? replyConfirmation
       : action === "reschedule" ? { reason, agreement: basis, dueAt: time(item.dueAt), timeZone }
       : action === "settle" ? { outcome, evidence: basis, at: outcome === "fulfilled" ? fulfillment?.at : activity?.occurredAt ?? time(at),
         activity: outcome === "fulfilled" ? undefined : link, fulfillment: outcome === "fulfilled" ? fulfillment?.input : undefined }
@@ -123,7 +125,8 @@ export function MatterEditor({ edit, scope, busy, issue, disabled, commitmentsAv
     return ChangeCrmMatterSchema.parse({ ...original, action, ...fields });
   }
   async function submit() {
-    if (locked || awaitingResult || action === "resolve" && row?.crmTasks?.length && !taskReviews || action === "waiting_release" && !waitingInput) throw Error("Matter action unavailable");
+    if (locked || awaitingResult || action === "resolve" && row?.crmTasks?.length && !taskReviews || action === "waiting_release" && !waitingInput
+      || action === "reply_confirmation" && !replyConfirmation) throw Error("Matter action unavailable");
     let input: MatterCommand;
     try { input = command(); } catch { setInvalid(true); throw Error("Matter input invalid"); }
     setInvalid(false);
@@ -154,7 +157,7 @@ export function MatterEditor({ edit, scope, busy, issue, disabled, commitmentsAv
       {row?.commitment && !row.commitment.settlement && <p>{row.commitment.reply} · {matterTime(row.commitment.dueAt, row.commitment.timeZone)}</p>}
       {!["correct", "pause_marketing", "release_marketing"].includes(action) && (row && action !== "reschedule" ? <p>{t("办理时区", "Time zone")} · {zone}</p>
         : field(t("当地时区（IANA）", "Local time zone (IANA)"), zone, setZone, "text", 80))}
-      {(["create", "reply", "reply_confirmation", "request_release"].includes(action) || action === "settle" && outcome !== "fulfilled")
+      {(["create", "reply", "request_release"].includes(action) || action === "settle" && outcome !== "fulfilled")
         && <MatterActivityChoice scope={scope} value={activity} disabled={locked} onChange={setActivity} />}
       {action === "request_link" && <>
         <p>{t("仅关联已经存在的原请求，不向岗位派单、不共享客户资料。接收状态以获权原读口为准。", "Link an existing request only. This sends no work or customer data. Reception is read from its authorized source.")}</p>
@@ -209,11 +212,7 @@ export function MatterEditor({ edit, scope, busy, issue, disabled, commitmentsAv
         <p>{t("此处只记录员工答复事实。原消息的受理、送达和客户确认分别核对，不发送消息，也不自动履行承诺或结案。",
           "Record the staff reply here. Acceptance, delivery and confirmation are checked separately. No message is sent and no commitment or request is closed.")}</p>
       </>}
-      {action === "reply_confirmation" && <>
-        <p>{row?.lastReply?.summary}</p>
-        <p>{t("请选择客户确认所对应的原活动及修订。登记人和客户确认依据会单独保存。", "Select the original activity supporting confirmation. The recording employee and confirmation evidence are stored separately.")}</p>
-        {field(t("客户确认了哪些内容", "What the customer confirmed"), basis, setBasis)}
-      </>}
+      {action === "reply_confirmation" && row && <MatterReplyConfirmationFields row={row} scope={scope} disabled={locked} onChange={setReplyConfirmation} />}
       {action === "create" && <>
         {!activity && choose(t("沟通来源", "Source"), channel, setChannel, [["call", t("电话", "Call")], ["meeting", t("面谈", "Meeting")], ["message", t("消息", "Message")]])}
         {field(t("客户原话", "Customer's words"), words, setWords, "note", 1000)}
@@ -309,7 +308,7 @@ export function MatterEditor({ edit, scope, busy, issue, disabled, commitmentsAv
       <p>{t("只登记所列事实，不发送消息、不改变原单。答复进度后仍需单独核实问题是否解决。", "This only records facts. It sends no messages and changes no orders. Verify resolution separately.")}</p>
       {(invalid || issue) && <Alert type="warning" title={issue || t("请核对必填内容、时区、日期或原引用", "Check required fields, time zone, dates and references")} />}
       {discard ? <div className="crm-uxd-row-actions"><Button onClick={onClose}>{t("放弃填写", "Discard")}</Button><Button onClick={() => setDiscard(false)}>{t("继续编辑", "Keep editing")}</Button></div>
-        : <div className="crm-uxd-row-actions"><ActionButton label={title} intent="save" pending={busy} disabled={locked || awaitingResult || action === "business_link" && !businessSource || action === "resolve" && Boolean(row?.crmTasks?.length) && !taskReviews || action === "waiting_release" && !waitingInput} onAction={submit} />
+        : <div className="crm-uxd-row-actions"><ActionButton label={title} intent="save" pending={busy} disabled={locked || awaitingResult || action === "business_link" && !businessSource || action === "resolve" && Boolean(row?.crmTasks?.length) && !taskReviews || action === "waiting_release" && !waitingInput || action === "reply_confirmation" && !replyConfirmation} onAction={submit} />
           <Button disabled={busy} onClick={() => setDiscard(true)}>{t("取消", "Cancel")}</Button></div>}
     </div>
   </Modal>;

@@ -5,8 +5,9 @@ import { useCorePageHost, useCoreRequest, useLocale } from "@rental-os/platform-
 import { useAdminSession } from "@rental-os/platform-admin/runtime";
 import { Alert, Button } from "@rental-os/platform-admin/ui";
 import { CRM_CORE_ID, CrmMatterReplyEvidenceSchema, type CrmMatterReply, type CrmMatterScope } from "@rental-os/crm-core/contracts";
+import { MatterActivityEvidence } from "./customer-matter-activity";
 
-export function MatterReplyEvidence({ scope, matterId, revision, reply }: { scope: CrmMatterScope; matterId: string; revision: number; reply: CrmMatterReply }) {
+export function MatterReplyEvidence({ scope, matterId, revision, reply }: { scope: CrmMatterScope; matterId: string; revision: number; reply: Pick<CrmMatterReply, "id" | "revision" | "outreach"> }) {
   const { request, queryKey } = useCoreRequest(), { tenant, user } = useAdminSession(), host = useCorePageHost(), { locale } = useLocale();
   const t = (cn: string, en: string) => locale === "en-US" ? en : cn;
   const [open, setOpen] = useState(false);
@@ -15,8 +16,8 @@ export function MatterReplyEvidence({ scope, matterId, revision, reply }: { scop
     enabled: open && allowed, gcTime: 0, staleTime: 0, retry: false, meta: { liveRefresh: false }, queryFn: async ({ signal }) => {
       const path = "/" + (scope.objectType === "customer" ? "customers" : "leads") + "/" + encodeURIComponent(scope.objectId)
         + "/matters/records/" + encodeURIComponent(matterId) + "/reply-evidence";
-      const row = CrmMatterReplyEvidenceSchema.parse(await request(path, { method: "post", data: { replyId: reply.id, revision }, signal, retryAuthentication: false }));
-      if (row.replyId !== reply.id || row.revision !== revision) throw Error("Reply evidence mismatch");
+      const row = CrmMatterReplyEvidenceSchema.parse(await request(path, { method: "post", data: { replyId: reply.id, revision, replyRevision: reply.revision }, signal, retryAuthentication: false }));
+      if (row.replyId !== reply.id || row.revision !== revision || row.replyRevision !== reply.revision) throw Error("Reply evidence mismatch");
       return row;
     } });
   const row = open && allowed && result.isSuccess && !result.isFetching ? result.data : undefined;
@@ -35,6 +36,14 @@ export function MatterReplyEvidence({ scope, matterId, revision, reply }: { scop
       <p>{t("原消息送达", "Message delivery")} · {stage(row.delivered.state)}{row.delivered.at && " · " + row.delivered.at}</p>
       <p>{t("客户确认", "Customer confirmation")} · {row.customerConfirmation === "employee_recorded"
         ? t("员工已登记确认依据，请核原活动", "Confirmation recorded by staff. Review the original activity.") : t("尚无确认依据", "No confirmation evidence")}</p>
+      {row.confirmation && <>
+        <p>{row.recipient} · {row.confirmation.evidence} · {row.confirmation.by} · {row.confirmation.at}</p>
+        <p>{t("本次原确认活动核对", "Confirmation activity checked now")} · {row.confirmationEvidence === "verified"
+          ? t("原活动和引用修订相符", "The original activity and referenced revision match") : row.confirmationEvidence === "changed"
+            ? t("原活动已变化，历史登记保留，当前确认依据待核", "The original activity changed. The staff record is retained and current evidence remains unverified")
+            : t("当前未核到原活动依据", "Original activity evidence is unavailable")}</p>
+        <MatterActivityEvidence reference={row.confirmation.activity} current={scope} />
+      </>}
       {reply.outreach && <p>{t("以上只反映所引用原邮件的状态，请同时核对答复正文与对象。", "These are the referenced email results. Also verify its content and recipient.")}</p>}
     </>}
   </section>;
