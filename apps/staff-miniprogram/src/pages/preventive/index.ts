@@ -21,7 +21,8 @@ const initial = () => ({
   location: "", locationIndex: 0, places: ["请选择履约地点"], manualLocation: "", directory: false, after: "", next: "",
   pending: "", pendingLabel: "", blocked: "", plan: "", active: "", projects: [] as Array<{ id: string; text: string }>, observation: "", asset: "",
   canScan: false, hasPreview: false, plans: [] as Array<{ id: string; title: string; text: string }>,
-  rows: [] as Array<{ id: string; title: string; text: string; workId: string; arrange: boolean }>,
+  rows: [] as Array<{ id: string; title: string; text: string; workId: string; arrange: boolean; automatic: boolean;
+    automaticText?: string; automaticWorkId?: string }>,
   work: "", workId: "", canReview: false, inspectionAllowed: false, entries: [] as ReviewRow[], files: [] as string[], reason: ""
 });
 function projectList({ plan, basis }: PreventiveVersion) {
@@ -151,12 +152,32 @@ Page({
     const pages = Math.ceil(rows.length / 10);
     this.page = Math.max(1, Math.min(pages, this.page));
     this.setData({ phaseIndex: this.phaseIndex, page: this.page, pages, rows: rows.slice((this.page - 1) * 10, this.page * 10).map(row => ({
-      id: row.cycleId, workId: row.workOrderId ?? "", title: [row.target.label + " × " + row.target.quantity + " " + row.target.unit,
+      id: row.cycleId, workId: row.workOrderId ?? "", automatic: !!row.automaticOperationId,
+      title: [row.target.label + " × " + row.target.quantity + " " + row.target.unit,
         active.plan.projects.find(item => item.id === row.projectId)?.name ?? row.projectId, phases[row.phase]].join(" · "),
       text: dueText(row, preview.basis.timeZone), arrange: canReadMaintenance("arrange") && mayArrange(row)
     })) });
   },
   onReload() { if (!this.data.busy) void this.load(); },
+  async onAutomatic(event: WechatMiniprogram.TouchEvent) {
+    const generation = this.generation;
+    if (!this.current() || this.data.busy || this.data.loading) return;
+    const id = event.currentTarget.dataset.id;
+    const row = this.view?.preview?.rows.find(item => item.cycleId === id);
+    if (!row?.automaticOperationId || row.target.locationId !== this.locationId || !inCurrentLocation(this.locationId)
+      || !this.data.rows.some(item => item.id === id && item.automatic)) return;
+    this.setData({ busy: true, error: "", rows: this.data.rows.map(item => item.id === id
+      ? { ...item, automaticText: "", automaticWorkId: "" } : item) });
+    try {
+      const result = await preventive.automaticOriginal(row);
+      if (!this.current(generation) || !this.data.rows.some(item => item.id === id)) return;
+      const outcome = result.status === "committed" ? "自动创建的原工单 " + result.workOrderId
+        : result.status === "rejected" ? "自动建单未通过 · " + result.message : "尚未查到确定结果，请按原号继续核对。";
+      const automaticWorkId = result.status === "committed" && originalId.test(result.workOrderId) ? result.workOrderId : "";
+      this.setData({ rows: this.data.rows.map(item => item.id === id ? { ...item, automaticText: outcome, automaticWorkId } : item) });
+    } catch (error) { this.fail(error, generation); }
+    finally { if (this.current(generation)) this.setData({ busy: false }); }
+  },
   onLocation(event: WechatMiniprogram.PickerChange) {
     const site = this.sites[Number(event.detail.value) - 1];
     if (!this.current() || !site || this.data.busy || this.data.loading) return;
@@ -188,7 +209,8 @@ Page({
     if (!this.current() || this.data.busy) return;
     const id = event.currentTarget.dataset.id;
     if (this.basis && id === this.basis.work.id) navigate(buildUrl(ROUTES.workOrder, { id }));
-    else if (id && this.data.rows.some(row => row.workId === id)) navigate(buildUrl(ROUTES.preventive, { workId: id, locationId: this.locationId, assetId: this.query.assetId }));
+    else if (id && this.data.rows.some(row => row.workId === id || row.automaticWorkId === id))
+      navigate(buildUrl(ROUTES.preventive, { workId: id, locationId: this.locationId, assetId: this.query.assetId }));
   },
   onReason(event: WechatMiniprogram.Input) { if (!this.data.busy) this.setData({ reason: String(event.detail.value) }); },
   onField(event: WechatMiniprogram.PickerChange | WechatMiniprogram.Input) {

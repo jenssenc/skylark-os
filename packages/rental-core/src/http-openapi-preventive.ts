@@ -27,10 +27,11 @@ const conditions = list(condition, 16, 1);
 const schedule = { oneOf: [obj({ source: values("custom"), conditions }), obj({ source: values("fleetCleaning"), version: positive }),
   obj({ source: values("fleetMaintenance"), version: positive, ...meter })] };
 const source = obj({ type: values("registration", "inspection"), id, revision: positive });
-const project = obj({ id, name: bounded(120), workType: values(...RENTAL_WORK_ORDER_TYPES), templateId: id, templateVersion: bounded(191),
+const projectFields = { id, name: bounded(120), workType: values(...RENTAL_WORK_ORDER_TYPES), templateId: id, templateVersion: bounded(191),
   fieldCodes: list(id, 100, 1), schedule, mandatory: bool, treatment: bounded(1000), acceptance: bounded(1000),
   qualifications: list(bounded(120), 32), estimatedMinutes: positive, supplies: list(obj({ itemGroupId: id, unit: bounded(191), quantity: positive }), 100),
-  evidence: list(bounded(120), 32) });
+  evidence: list(bounded(120), 32) };
+const project = obj({ ...projectFields, automaticWorkOrder: { ...bool, description: "到期后由登记作业按本项目生成普通单件工单，缺省由人员安排" } }, Object.keys(projectFields));
 const plan = obj({ name: bounded(120), locationId: id, target, assigneeId: nullable(id), projects: list(project, 32, 1),
   baselines: list(obj({ targetId: id, projectId: id, source }), 32000) });
 const context = { categoryCode: text, categoryVersionId: id, adoptionRevision: count, timeZone: text };
@@ -43,9 +44,10 @@ const trigger = obj({ condition, phase, gap: { ...nullable(gap), enum: [...PREVE
   dueDate: nullable({ ...text, format: "date" }), threshold: nullable(number), current: nullable(number),
   baselineReading: nullable(reading), reading: nullable(reading) });
 const subject = obj({ kind: values("asset", "lot"), id, itemGroupId: id, locationId: id, label: text, unit: text, quantity: positive });
-const due = obj({ target: subject, projectId: id, cycleId: token, phase, gaps: arrayOf(gap), baseline,
+const dueFields = { target: subject, projectId: id, cycleId: token, phase, gaps: arrayOf(gap), baseline,
   triggers: arrayOf(trigger), pendingRevision: nullable(positive), generation: positive, executionRevision: count,
-  workOrderId: nullable(id), controlId: nullable(id), workStatus: nullable(text) });
+  workOrderId: nullable(id), controlId: nullable(id), workStatus: nullable(text) };
+const due = obj({ ...dueFields, automaticOperationId: operationId }, Object.keys(dueFields));
 const heading = { planId: uuid, revision: positive, recordedAt: time, action: values("draft", "activate", "disable") };
 const version = obj({ ...heading, operationId, recordedBy: id, reason: bounded(500), plan: ref("PreventivePlan"), basis });
 const preview = obj({ planId: uuid, revision: count, observedAt: time, previewHash: token, basis, targetCount: count,
@@ -75,7 +77,9 @@ export const PREVENTIVE_SCHEMAS: Record<string, SchemaObject> = {
   PreventivePreviewInput: obj({ planId: uuid, expectedRevision: count, plan: ref("PreventivePlan") }),
   PreventivePreview: preview,
   PreventiveDraft: obj({ ...command, expectedRevision: count, action: values("draft"), plan: ref("PreventivePlan") }),
-  PreventiveActivate: obj({ ...command, action: values("activate"), previewHash: token }),
+  PreventiveActivate: obj({ ...command, action: values("activate"), previewHash: token,
+    confirmAutomaticWorkOrders: { ...command.confirmed, description: "草稿包含自动建单项目时须显式确认" } },
+    [...Object.keys(command), "action", "previewHash"]),
   PreventiveDisable: obj({ ...command, action: values("disable") }),
   PreventiveScan: obj({ ...command, action: values("scan") }),
   PreventiveArrange: obj({ ...execution, action: values("arrange"), assetId: id, assigneeId: nullable(id),

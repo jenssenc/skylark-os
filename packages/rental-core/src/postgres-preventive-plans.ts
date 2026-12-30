@@ -27,6 +27,7 @@ type Stored = Pick<PreventiveVersion, "planId" | "revision" | "action" | "operat
   createdBy: string; locationId: string; recordedAt: Date; body: unknown; digest: string;
 };
 export const lostPlan = () => new ConflictException("养护计划修订、原项目或到期依据已变化，请重新核对");
+export const automaticOperation = (cycleId: string) => "pm_auto_" + cycleId;
 const broken = () => new ServiceUnavailableException("养护计划原件或修订依据不完整");
 const fingerprint = (actor: PreventiveActor, creator: string, version: PreventiveVersion) =>
   requestFingerprint([actor.tenantId, actor.workspaceId, creator, version]);
@@ -229,8 +230,9 @@ export async function markPending(tx: Tx, actor: PreventiveActor, planId: string
   if (!due.length) return;
   const lookup = new Map(due.map(item => [item.cycleId, item]));
   const stored = await tx.$queryRaw<{ cycleId: string; planRevision: number; projectId: string; kind: string; targetId: string;
-    generation: number; workOrderId: string | null; controlId: string | null; revision: number | null }[]>(sql`
-    SELECT c."cycleId",c."planRevision",c."projectId",c.kind,c."targetId",c.generation,a."workOrderId",a."controlId",a.revision
+    generation: number; automatic: string | null; workOrderId: string | null; controlId: string | null; revision: number | null }[]>(sql`
+    SELECT c."cycleId",c."planRevision",c."projectId",c.kind,c."targetId",c.generation,
+      c.observation->>'automaticOperationId' AS automatic,a."workOrderId",a."controlId",a.revision
     FROM rental_preventive_cycles c LEFT JOIN LATERAL (
       SELECT "workOrderId","controlId",revision FROM rental_preventive_actions WHERE "tenantId"=c."tenantId"
         AND "workspaceId"=c."workspaceId" AND "cycleId"=c."cycleId" ORDER BY revision DESC LIMIT 1
@@ -242,6 +244,10 @@ export async function markPending(tx: Tx, actor: PreventiveActor, planId: string
     if (!item || item.projectId !== row.projectId || item.target.id !== row.targetId || item.target.kind !== row.kind
       || item.generation !== row.generation) throw broken();
     item.pendingRevision = row.planRevision;
+    if (row.automatic !== null) {
+      if (row.automatic !== automaticOperation(row.cycleId) || row.kind !== "asset") throw broken();
+      item.automaticOperationId = row.automatic;
+    }
     if (row.workOrderId) {
       const work = visible.get(row.workOrderId);
       item.executionRevision = row.revision!;
@@ -257,9 +263,13 @@ export async function markPending(tx: Tx, actor: PreventiveActor, planId: string
 export async function openDue(tx: Tx, actor: PreventiveActor, active: PreventiveVersion, at: string, due: PreventiveDue[]) {
   const { tenantId, workspaceId, actorId } = actor;
   const pending = due.filter(item => item.pendingRevision === null && (item.phase === "due" || item.phase === "overdue"));
+  const automatic = new Set(active.plan.projects.filter(project => project.automaticWorkOrder).map(project => project.id));
   let opened = 0;
   for (let start = 0; start < pending.length; start += 100) {
-    const rows = pending.slice(start, start + 100).map(item => ({ item, digest: requestFingerprint(item) }));
+    const rows = pending.slice(start, start + 100).map(row => {
+      const item = automatic.has(row.projectId) ? { ...row, automaticOperationId: automaticOperation(row.cycleId) } : row;
+      return { item, digest: requestFingerprint(item) };
+    });
     opened += await tx.$executeRaw(sql`INSERT INTO rental_preventive_cycles
       ("tenantId","workspaceId","cycleId","planId","planRevision","projectId",generation,kind,"targetId","locationId","recordedAt","recordedBy",observation,digest)
       SELECT ${tenantId},${workspaceId},item->>'cycleId',${active.planId},${active.revision},item->>'projectId',(item->>'generation')::integer,item#>>'{target,kind}',

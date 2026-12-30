@@ -13,14 +13,14 @@ import { PREVENTIVE_ARRANGE, PREVENTIVE_EDIT, PREVENTIVE_PUBLISH, PREVENTIVE_VIE
   type PreventiveAssetSchedule, type PreventiveBasis, type PreventiveCommand,
   type PreventiveDue, type PreventiveListInput, type PreventivePlan, type PreventivePreview, type PreventivePreviewInput,
   type PreventiveReceipt, type PreventiveVersion, type PreventiveView } from "./preventive-maintenance";
-import { assertPreventiveInspectionAccess, enterPreventive, preventiveAccess, preventiveActor,
+import { assertPreventiveInspectionAccess, canPublishAutomatic, enterPreventive, preventiveAccess, preventiveActor,
   type PreventiveActor, type PreventiveServices } from "./preventive-maintenance-access";
 import { preventiveDue } from "./preventive-maintenance-due";
 import { preventiveBasis, preventiveOptions } from "./postgres-preventive-basis";
 import { preventiveHistory } from "./postgres-preventive-history";
 import { preventiveExecution, type PreventiveExecution } from "./preventive-execution";
 import { executePreventive, originalExecution } from "./preventive-execution-application";
-import { readPreventiveWork, taskPlan } from "./postgres-preventive-work";
+import { readPreventiveWork, taskPlan, verifyPendingTask } from "./postgres-preventive-work";
 import { acceptedBaselines, appendPlan, assetPlans, authorizedPlan, listPlans, lostPlan, markPending, openDue, planVersions, priorPending } from "./postgres-preventive-plans";
 
 type Tx = Prisma.TransactionClient;
@@ -283,10 +283,7 @@ export class PreventiveMaintenanceApplication {
             observed = new Map(preview.rows.map(row => [row.cycleId, row]));
             byVersion.set(version, observed);
           }
-          const due = observed.get(cycleId);
-          if (!due || due.pendingRevision !== task.planRevision || !["due", "overdue"].includes(due.phase)
-            || due.target.itemGroupId !== task.observation.target.itemGroupId || due.target.unit !== task.observation.target.unit
-            || !isDeepStrictEqual(due.baseline, task.observation.baseline)) throw lostPlan();
+          verifyPendingTask(task, observed.get(cycleId));
         }
       }), "execution");
   }
@@ -329,6 +326,10 @@ export class PreventiveMaintenanceApplication {
         && !definition.defaultCapabilities.includes("usage_reading")) return reject("当前采用的品类缺少计划所需读数能力");
       const preview = await observePreventive(tx, this.services, actor, planId, expectedRevision, plan, basis, recordedAt, "confirm");
       if (input.action === "activate") {
+        const automatic = plan.projects.some(project => project.automaticWorkOrder);
+        if (automatic !== !!input.confirmAutomaticWorkOrders) return reject("请按草稿明确核对本计划的自动建单项目");
+        if (automatic && !canPublishAutomatic(actor.own, actor.allowed))
+          throw new ForbiddenException("启用自动建单须同时具备计划发布、安排和原工单处理权限及相应地点范围");
         if (!preview.targetCount || preview.previewHash !== input.previewHash || !isDeepStrictEqual(current?.latest.basis, basis))
           return reject("适用对象、读数、模板或到期依据已变化，请重查草稿");
         if (current?.active && !preservesMandatory(current.active, plan, preview))

@@ -17,6 +17,7 @@ import { createRentalCustomerApplications, type RentalCustomerApplicationDatabas
 import { createRentalIntegrationFoundation, createRentalIntegrationApplications, createRentalExchangeInspectionMedia,
   type RentalIntegrationFoundationDependencies } from "./application-integrations";
 import { createRentalApplicationParticipants, type RentalApplicationParticipantDependencies } from "./application-participants";
+import { createPreventiveScan } from "./preventive-automatic";
 import { RentalOrderConfirmationService } from "./postgres-order-confirmation";
 import { RentalExchangePreviewService } from "./postgres-exchange-preview";
 import { createRentalClientApplications, type RentalClientApplicationDatabase } from "./application-client";
@@ -174,11 +175,12 @@ export function createRentalApplication(input: {
   const waitlist: WaitlistApplication = createWaitlistApplication({ database, primary, client, customers, integrations, foundation, authSource, secrets },
     industryEntitlement, workerAuthority);
   const cycles = new RecurringRentalApplication({ database, foundation, client, customers, primary },industryEntitlement);
-  const preventive = new PreventiveMaintenanceApplication({ database, foundation, primary,
-    fileAccess: integrations.fileAccess, entitlement: industryEntitlement });
+  const preventiveServices = { database, foundation, primary, fileAccess: integrations.fileAccess, entitlement: industryEntitlement };
+  const preventive = new PreventiveMaintenanceApplication(preventiveServices);
   const workers = createRentalApplicationParticipants<Transaction>({ database, facts: foundation.coreFacts, ...primary,
     idempotent: foundation.idempotent, serviceCapacities: foundation.serviceCapacities,
     corporateSettlement: customers.corporateSettlement, payments: integrations.payments, scanWaitlist: waitlist.scan,
+    scanPreventive: createPreventiveScan(preventiveServices, authSource),
     authority: workerAuthority, failureEvents: participants.allocationFailures });
   const exchangePreview = new RentalExchangePreviewService<Transaction>(primary.core, primary.business,
     workers.allocation, database, foundation.serviceCapacities);

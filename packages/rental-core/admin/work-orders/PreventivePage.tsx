@@ -7,7 +7,7 @@ import { CorePage, useCorePageHost } from "@rental-os/platform-admin/core";
 import { useLocale } from "@rental-os/platform-admin/locale";
 import { ActionButton, Alert, App, Button, DataTableText, Input, ListFilterBar, ListFilterItem, ListSection,
   RecordDetailStack, RecordFacts, Select, Table, useCompactList } from "@rental-os/platform-admin/ui";
-import { assetProfileId, type PreventiveList, type PreventiveView } from "@rental-os/rental-core";
+import { assetProfileId, type PreventiveDue, type PreventiveList, type PreventiveView } from "@rental-os/rental-core";
 import { rentalRecordRead } from "../orders/page-context";
 import { rentalAssetLocation, RENTAL_CATALOG_PAGES } from "../catalog/pages";
 import { PREVENTIVE_PAGES, rentalWorkOrderLocation } from "./pages";
@@ -73,6 +73,22 @@ function Directory({ operation, locationId, after, change, open }: {
   </RecordDetailStack>;
 }
 
+function AutomaticReceipt({ row, operation, open }: { row: PreventiveDue; operation: PreventiveOperation; open(target: Destination): void }) {
+  const { t } = useLocale();
+  const query = useQuery({ ...queryDefaults, enabled: false, gcTime: 0, retry: false,
+    queryKey: ["rental-core", "preventive-automatic", operation.context.catalog.scopeKey, row.target.id, row.automaticOperationId],
+    queryFn: () => operation.protect(() => operation.api.automaticOriginal(row)) });
+  const receipt = query.isSuccess && !query.isPlaceholderData && !query.isFetching ? query.data : undefined;
+  return <>
+    <ActionButton label={t("核对自动建单")} variant="secondary" pending={query.isFetching}
+      onAction={() => query.refetch({ throwOnError: true })} />
+    {receipt?.status === "unknown" && <span role="status">{t("尚未查到确定结果，请按原号继续核对。")}</span>}
+    {receipt?.status === "rejected" && <Alert type="warning" title={t("自动建单未通过")} description={t(receipt.message)} />}
+    {receipt?.status === "committed" && <Button type="link" onClick={() => open({ workId: receipt.workOrderId })}>
+      {t("自动创建的原工单")} · {receipt.workOrderId}</Button>}
+  </>;
+}
+
 function Plan({ view, operation, open, reload, historical }: { view: PreventiveView; operation: PreventiveOperation;
   open(target: Destination): void; reload(): Promise<unknown>; historical: boolean;
 }) {
@@ -105,6 +121,7 @@ function Plan({ view, operation, open, reload, historical }: { view: PreventiveV
         {row.target.kind === "asset" && host.canAccess("rental", RENTAL_CATALOG_PAGES.assetDetail.permissions) &&
           <Button type="link" onClick={() => open({ assetId: row.target.id })}>{t("查看养护档案")}</Button>}
         {row.workOrderId && <Button type="link" onClick={() => open({ workId: row.workOrderId! })}>{t("养护项目与验收")}</Button>}
+        {row.automaticOperationId && <AutomaticReceipt row={row} operation={operation} open={open} />}
         {operation.allowed("arrange") && canArrange(row) && <Button disabled={operation.disabled}
           onClick={() => open({ planId, action: "arrange", cycle: row.cycleId })}>{t(pmActions.arrange)}</Button>}
         {row.target.kind === "lot" && row.pendingRevision !== null && <span>{t("批次待办保留原数量，当前仅支持单件工单安排。")}</span>}

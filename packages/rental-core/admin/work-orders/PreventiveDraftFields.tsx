@@ -13,8 +13,8 @@ export function newProject() {
     evidence: [], supplies: [], qualifications: [], fieldCodes: [] };
 }
 
-function Project({ index, options, groups, current }: {
-  index: number; options: PreventiveOptions; groups: RentalItemGroup[]; current?: PreventiveProject;
+function Project({ index, options, groups, current, lot }: {
+  index: number; options: PreventiveOptions; groups: RentalItemGroup[]; current?: PreventiveProject; lot: boolean;
 }) {
   const { t } = useLocale(), form = Form.useFormInstance();
   const template = options.templates.find(row => row.id === current?.templateId);
@@ -86,6 +86,10 @@ function Project({ index, options, groups, current }: {
       </>}
     </Form.List>}
     <Form.Item name={[index, "mandatory"]} valuePropName="checked"><Checkbox>{t("强制项目")}</Checkbox></Form.Item>
+    {!lot && <Form.Item name={[index, "automaticWorkOrder"]} valuePropName="checked"
+      extra={t("启用计划时须单独确认。自动安排只创建普通工单，紧急管控须另行办理。") }>
+      <Checkbox>{t("到期后自动安排本项目工单")}</Checkbox>
+    </Form.Item>}
     <Form.Item name={[index, "estimatedMinutes"]} label={t("预计工时（分钟）")} rules={required}><InputNumber min={1} precision={0} changeOnBlur={false} /></Form.Item>
     <Form.Item name={[index, "treatment"]} label={t("处理标准")} rules={[{ required: true, whitespace: true }]}><Input.TextArea maxLength={1000} /></Form.Item>
     <Form.Item name={[index, "acceptance"]} label={t("验收标准")} rules={[{ required: true, whitespace: true }]}><Input.TextArea maxLength={1000} /></Form.Item>
@@ -117,9 +121,10 @@ function MeterPrecision({ path }: { path: Array<string | number> }) {
 export function PreventiveProjects({ options, groups, disabled }: { options: PreventiveOptions; groups: RentalItemGroup[]; disabled: boolean }) {
   const { t } = useLocale(), form = Form.useFormInstance();
   const projects: PreventiveProject[] | undefined = Form.useWatch("projects", { form, preserve: true });
+  const lot = Form.useWatch(["target", "kind"], { form, preserve: true }) === "lot";
   return <Form.List name="projects">{(fields, { add, remove }) => <>
     {fields.map(({ key, name }) => <FormSection key={key} title={t("养护项目") + " " + (name + 1)}>
-      <Project index={name} options={options} groups={groups} current={projects?.[name]} />
+      <Project index={name} options={options} groups={groups} current={projects?.[name]} lot={lot} />
       {fields.length > 1 && <Button disabled={disabled} onClick={() => {
         const project = projects?.[name];
         if (!project) return;

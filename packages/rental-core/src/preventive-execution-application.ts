@@ -7,13 +7,37 @@ import { assetProfileId } from "./asset-operating-profile";
 import { requestFingerprint } from "./postgres-idempotency";
 import { lockActiveCategoryBinding } from "./postgres-category-write";
 import { preventiveExecutionRecord, type PreventiveExecution, type PreventiveExecutionReceipt } from "./preventive-execution";
-import { arrangeTasks, readPreventiveWork, recordPreventiveActions, type PreventiveTask } from "./postgres-preventive-work";
+import { arrangeTasks, automaticSource, readPreventiveWork, recordPreventiveActions, type PreventiveTask } from "./postgres-preventive-work";
+import { automaticOperation } from "./postgres-preventive-plans";
+import { RENTAL_DUE_JOB_OPERATOR } from "./postgres-due-jobs";
+import type { PreventiveVersion } from "./preventive-maintenance";
 import { reviewTasks } from "./postgres-preventive-review";
 import type { PreventiveActor, PreventiveServices } from "./preventive-maintenance-access";
 
 type Tx = Prisma.TransactionClient;
 const action = "rental.preventive.execution";
-const keyOf = (actor: PreventiveActor, operationId: string) => requestFingerprint([actor.audience, actor.actorId, operationId]);
+const keyOf = (actor: Pick<PreventiveActor, "audience" | "actorId">, operationId: string) =>
+  requestFingerprint([actor.audience, actor.actorId, operationId]);
+const automaticKey = (operationId: string) => keyOf({ audience: "scan_preventive", actorId: RENTAL_DUE_JOB_OPERATOR }, operationId);
+const automaticPattern = /^pm_auto_([0-9a-f]{64})$/u;
+export function automaticRequest(version: PreventiveVersion, assetId: string, cycleId: string): PreventiveExecution {
+  return { action: "arrange", operationId: automaticOperation(cycleId), confirmed: true, reason: "按已启用的到期项目自动安排养护",
+    assetId, assigneeId: version.plan.assigneeId, control: null,
+    cycles: [{ cycleId, planId: version.planId, planRevision: version.revision, expectedRevision: 0 }] };
+}
+
+/** 已有收据（包括拒绝、待核）不再触发。原动作账仍在实际写入事务中复验键和请求。 */
+export async function unattemptedCycles(tx: Tx, actor: PreventiveActor, ids: string[], take: number) {
+  const selected: string[] = [];
+  for (let start = 0; start < ids.length && selected.length < take; start += 1000) {
+    const keys = new Map(ids.slice(start, start + 1000).map(id => [automaticKey(automaticOperation(id)), id]));
+    const existing = await tx.rentalOrderIdempotencyRecord.findMany({ where: { tenantId: actor.tenantId,
+      workspaceId: actor.workspaceId, action, idempotencyKey: { in: [...keys.keys()] } }, select: { idempotencyKey: true } });
+    for (const row of existing) keys.delete(row.idempotencyKey);
+    selected.push(...[...keys.values()].slice(0, take - selected.length));
+  }
+  return selected;
+}
 const record = z.object({ locationId: assetProfileId, assetId: assetProfileId,
   originalWorkId: assetProfileId.nullable(), receipt: preventiveExecutionRecord }).strict();
 type RecordValue = z.infer<typeof record>;
@@ -37,7 +61,8 @@ async function subject(tx: Tx, actor: PreventiveActor, services: PreventiveServi
   return { assetId: asset.id, locationId: asset.locationId, originalWorkId };
 }
 
-async function recover(tx: Tx, actor: PreventiveActor, services: PreventiveServices, operationId: string, value: unknown) {
+async function recover(tx: Tx, actor: PreventiveActor, services: PreventiveServices, operationId: string, value: unknown,
+  recordedBy = actor.actorId) {
   const saved = record.safeParse(value).data;
   if (!saved || saved.receipt.operationId !== operationId) return;
   const { receipt, assetId, locationId, originalWorkId } = saved;
@@ -49,7 +74,7 @@ async function recover(tx: Tx, actor: PreventiveActor, services: PreventiveServi
   const events = await tx.$queryRaw<{ cycleId: string; revision: number; controlId: string | null; action: string;
     body: unknown; digest: string }[]>(sql`SELECT "cycleId",revision,"controlId",action,body,digest FROM rental_preventive_actions
       WHERE "tenantId"=${actor.tenantId} AND "workspaceId"=${actor.workspaceId} AND "workOrderId"=${work.id}
-      AND "recordedBy"=${actor.actorId} AND "operationId"=${operationId} LIMIT 33`);
+      AND "recordedBy"=${recordedBy} AND "operationId"=${operationId} LIMIT 33`);
   const expected = new Map(receipt.cycles.map(row => [row.cycleId, row.revision]));
   if (events.length !== receipt.cycles.length || events.length !== expected.size) return;
   for (const event of events) {
@@ -64,6 +89,20 @@ async function recover(tx: Tx, actor: PreventiveActor, services: PreventiveServi
 export async function originalExecution(tx: Tx, actor: PreventiveActor, services: PreventiveServices,
   operationId: string): Promise<PreventiveExecutionReceipt> {
   const row = await services.foundation.receipts.find(actor.tenantId, action, keyOf(actor, operationId), tx);
+  // 保留原个人操作号。作业回读须同时证明旧周期、当次发布规则和请求摘要，仍用查询人的当前对象权限。
+  const cycleId = automaticPattern.exec(operationId)?.[1];
+  if (!row && cycleId) {
+    const job = await services.foundation.receipts.find(actor.tenantId, action, automaticKey(operationId), tx);
+    if (job?.status !== "succeeded" || job.orderId !== null) return { status: "unknown" };
+    const task = await automaticSource(tx, actor, services, cycleId);
+    if (!task.project.automaticWorkOrder || task.observation.automaticOperationId !== operationId
+      || job.requestHash !== requestFingerprint(automaticRequest(task.version, task.targetId, cycleId))) return { status: "unknown" };
+    const saved = await recover(tx, actor, services, operationId, job.response, RENTAL_DUE_JOB_OPERATOR);
+    if (!saved || saved.assetId !== task.targetId || saved.locationId !== task.locationId || saved.receipt.action !== "arrange"
+      || saved.receipt.status === "committed" && (saved.receipt.cycles.length !== 1 || saved.receipt.cycles[0].cycleId !== cycleId))
+      return { status: "unknown" };
+    return saved.receipt;
+  }
   if (row?.status !== "succeeded" || row.orderId !== null) return { status: "unknown" };
   return (await recover(tx, actor, services, operationId, row.response))?.receipt ?? { status: "unknown" };
 }
@@ -76,6 +115,8 @@ export async function executePreventive(tx: Tx, actor: PreventiveActor, services
     tenantId: actor.tenantId, action, request, key, fallbackKey: key,
     replay: response => recover(tx, actor, services, operationId, response),
     run: async () => {
+      if (actor.audience !== "scan_preventive" && automaticPattern.test(operationId))
+        throw new BadRequestException("自动养护原号仅用于查询该周期结果");
       const origin = await subject(tx, actor, services, request.action === "arrange" ? request.assetId : null,
         request.action === "review" ? request.workOrderId : null);
       await tx.$executeRaw(sql`SAVEPOINT rental_preventive_execution`);

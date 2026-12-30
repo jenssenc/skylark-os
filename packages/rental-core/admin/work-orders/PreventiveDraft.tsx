@@ -162,7 +162,14 @@ export function PreventiveDraft({ operation, locationId, version, onComplete }: 
         <Form.Item label={t("计划名称")} name="name" rules={[{ required: true, whitespace: true }]}><Input maxLength={120} /></Form.Item>
         <Form.Item label={t("养护对象")} name={["target", "kind"]} rules={[{ required: true }]}>
           <Select disabled={!!version || disabled} options={kinds.map(([value, label]) => ({ value, label: t(label) }))}
-            onChange={kind => form.setFieldValue("target", kind === "category" ? { kind, categoryCode: options.categoryCode } : { kind })} />
+            onChange={kind => {
+              form.setFieldValue("target", kind === "category" ? { kind, categoryCode: options.categoryCode } : { kind });
+              // 切换适用范围不能把之前单件的自动安排选项带给其他资产。
+              const projects = form.getFieldValue("projects") as PreventivePlan["projects"];
+              projects?.forEach((row, index) => {
+                if (row.automaticWorkOrder) form.setFieldValue(["projects", index, "automaticWorkOrder"], false);
+              });
+            }} />
         </Form.Item>
         {target?.kind === "asset" && <Form.Item label={t("单件资产")} name={["target", "assetId"]} rules={[{ required: true }]}>
           <Select showSearch optionFilterProp="label" disabled={!!version || disabled} options={assets.map(item => ({ value: item.id,

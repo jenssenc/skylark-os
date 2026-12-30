@@ -20,6 +20,7 @@ const rentalJobDefinitions = [
   { id: "reconcile_pickup_overdue", purpose: "settlement" },
   { id: "retry_due_notifications", purpose: "original_dispatch" },
   { id: "scan_waitlist", purpose: "new_business" },
+  { id: "scan_preventive", purpose: "new_business" },
   { id: "run_due_price_adjustments", purpose: "new_business" },
   { id: "expire_payment_intents", purpose: "settlement" },
 ] as const;
@@ -60,6 +61,7 @@ export interface RentalApplicationParticipantDependencies<TTransaction extends R
   payments: RentalDueJobPayments;
   authority: RentalApplicationWorkerAuthority<TTransaction>;
   scanWaitlist?(tenantId: string, workspaceId: string): Promise<void>;
+  scanPreventive?(tenantId: string, workspaceId: string): Promise<void>;
   failureEvents?: RentalAllocationFailureEvents<TTransaction>;
 }
 
@@ -187,6 +189,11 @@ class StandardRentalDueJobs<TTransaction extends RentalApplicationParticipantTra
       await current(); this.assertRunningAfterAdmission();
       await scan(tenantId, workspaceId);
     } });
+    const preventive = dependencies.scanPreventive;
+    if (preventive) this.jobs.push({ name: "scan_preventive", run: async (tenantId, workspaceId) => {
+      if (requireJob("scan_preventive", tenantId).workspaceId !== workspaceId) throw new Error("养护到期作业偏离原经营空间");
+      await preventive(tenantId, workspaceId);
+    } });
     for (const job of this.jobs) this.registeredJobs.set(job, Object.freeze({ ...job }));
     this.dispatchFence = createRentalBusinessTenantFence(async (transaction: TTransaction, tenantId: string) => {
       const request = jobContext.getStore();
@@ -258,7 +265,7 @@ class StandardRentalDueJobs<TTransaction extends RentalApplicationParticipantTra
         // 若提前绑定到幂等执行器的 Tenant fence，就会颠倒原订单→空间锁序。
         // 嵌套 HTTP scope 由 fence 明确拒绝，不能改绑为系统作业身份。
         return request.jobId === "retry_due_notifications" || request.jobId === "expire_payment_intents"
-          || request.jobId === "run_due_price_adjustments" || request.jobId === "scan_waitlist"
+          || request.jobId === "run_due_price_adjustments" || request.jobId === "scan_waitlist" || request.jobId === "scan_preventive"
           ? this.dispatchFence.run(consume) : consume();
       }) }, tenantId, workspaceId);
     this.active.add(running);

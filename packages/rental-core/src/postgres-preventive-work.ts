@@ -2,6 +2,7 @@
 import { BadRequestException, ConflictException, ForbiddenException, NotFoundException, ServiceUnavailableException } from "@nestjs/common";
 import type { Prisma } from "@prisma/client";
 import { join, sqltag as sql } from "@prisma/client/runtime/library";
+import { isDeepStrictEqual } from "node:util";
 import { requestFingerprint } from "./postgres-idempotency";
 import { readAssetControls } from "./postgres-asset-control-read";
 import { assertAssetsNotExited } from "./postgres-asset-exit-facts";
@@ -23,7 +24,7 @@ interface Cycle {
 }
 export interface PreventiveTask extends Cycle { project: PreventiveProject; version: PreventiveVersion }
 
-async function loadCycles(tx: Tx, actor: PreventiveActor, query: { ids: string[] } | { workOrderId: string }) {
+async function loadCycles(tx: Tx, actor: PreventiveActor, query: { ids: string[]; readOnly?: boolean } | { workOrderId: string }) {
   const { tenantId, workspaceId } = actor;
   const forWork = "workOrderId" in query;
   const rows = await tx.$queryRaw<Cycle[]>(sql`SELECT c."planId",c."planRevision",c."projectId",c."cycleId",c."targetId",
@@ -36,7 +37,7 @@ async function loadCycles(tx: Tx, actor: PreventiveActor, query: { ids: string[]
     ) a ON true WHERE c."tenantId"=${tenantId} AND c."workspaceId"=${workspaceId} AND c.kind='asset'
       AND c."cycleId" IN (${forWork ? sql`SELECT "cycleId" FROM rental_preventive_actions WHERE "tenantId"=${tenantId}
         AND "workspaceId"=${workspaceId} AND "workOrderId"=${query.workOrderId}` : join(query.ids)})
-    ORDER BY c."cycleId" LIMIT 33 ${forWork ? sql`` : sql`FOR UPDATE OF c`}`);
+    ORDER BY c."cycleId" LIMIT 33 ${forWork || query.readOnly ? sql`` : sql`FOR UPDATE OF c`}`);
   if (!rows.length || rows.length > 32 || !forWork && rows.length !== query.ids.length) throw lostPlan();
   for (const row of rows) {
     actor.site(row.locationId);
@@ -75,6 +76,18 @@ async function resolveProjects(tx: Tx, actor: PreventiveActor, services: Prevent
     tasks.push({ ...row, project, version });
   }
   return tasks;
+}
+
+export async function automaticSource(tx: Tx, actor: PreventiveActor, services: PreventiveServices, cycleId: string) {
+  const rows = await loadCycles(tx, actor, { ids: [cycleId], readOnly: true });
+  const [task] = await resolveProjects(tx, actor, services, rows, false);
+  return task;
+}
+
+export function verifyPendingTask(task: PreventiveTask, due?: PreventiveDue) {
+  if (!due || due.cycleId !== task.cycleId || due.pendingRevision !== task.planRevision || !["due", "overdue"].includes(due.phase)
+    || due.target.itemGroupId !== task.observation.target.itemGroupId || due.target.unit !== task.observation.target.unit
+    || !isDeepStrictEqual(due.baseline, task.observation.baseline)) throw lostPlan();
 }
 
 // 合并安排只重读选中实物的历史，保留待办创建时的项目与采用版本。

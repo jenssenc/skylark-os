@@ -32,6 +32,7 @@ function ruleText(condition: PreventiveCondition) {
 export function projectText(item: PreventiveProject, conditions: PreventiveCondition[]) {
   return [item.name + " · " + workOrderTypeLabel(item.workType) + (item.mandatory ? " · 强制" : ""), "项目编号 " + item.id,
     "模板 " + item.templateId + " · " + item.templateVersion, "检查项 " + item.fieldCodes.join("、"),
+    item.automaticWorkOrder ? "到期安排 · 自动创建普通工单" : "到期安排 · 人工安排",
     "触发条件（任一满足） " + conditions.map(ruleText).join(" / "), "预计工时 " + item.estimatedMinutes + " 分钟",
     "处理标准 " + item.treatment, "验收标准 " + item.acceptance,
     ...(item.qualifications.length ? ["必要资质 " + item.qualifications.join("、")] : []),
@@ -61,6 +62,7 @@ export function dueText(row: PreventiveDue, zone: string) {
   return ["养护对象 " + row.target.id, "型号 " + row.target.itemGroupId, "项目 " + row.projectId,
     "周期 " + row.generation + " · " + row.cycleId, "工单 " + work,
     ...(row.pendingRevision !== null ? ["待办原计划修订 " + row.pendingRevision] : []),
+    ...(row.automaticOperationId ? ["自动建单原号 " + row.automaticOperationId] : []),
     ...(row.controlId ? ["关联管控 " + row.controlId] : []),
     "基线 " + (baseline ? [sources[baseline.source.type], baseline.source.id, "修订 " + baseline.source.revision, momentText(baseline.at, zone)].join(" · ") : "待核实"),
     ...row.gaps.map(code => "待核 · " + (gaps[code] ?? "原依据待核实")),

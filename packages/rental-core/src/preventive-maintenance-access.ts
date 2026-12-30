@@ -6,7 +6,7 @@ import { isDeepStrictEqual } from "node:util";
 import { hasRentalBusinessTenantFence, lockRentalBusinessTenant } from "./postgres-business-fence";
 import { getRentalHumanRequestIdentity } from "./server-fact-context";
 import { RENTAL_INDUSTRY_FEATURES, type RentalIndustryEntitlement } from "./industry-entitlements";
-import { PREVENTIVE_VIEW, type PreventivePlan } from "./preventive-maintenance";
+import { PREVENTIVE_ARRANGE, PREVENTIVE_PUBLISH, PREVENTIVE_VIEW, type PreventivePlan } from "./preventive-maintenance";
 import type { RentalApplication } from "./application";
 import { LOT_READ_CODES } from "./operating-lots";
 
@@ -39,7 +39,15 @@ export function preventiveActor(permission = PREVENTIVE_VIEW) {
     && (!!identity.isPlatformAdmin || allowed("system:params:manage"));
   return { tenantId, workspaceId, actorId, audience: identity.audience, locations, own, allowed, current, site, canAdoptDefaults };
 }
-export type PreventiveActor = ReturnType<typeof preventiveActor>;
+type MemberActor = ReturnType<typeof preventiveActor>;
+export type PreventiveActor = Omit<MemberActor, "audience"> & { audience: MemberActor["audience"] | "scan_preventive" };
+
+/** 发布和执行分别核原发布人的当前权限。本人范围不能向后台作业转授其个人工单关系。 */
+export function canPublishAutomatic(own: boolean, allowed: (code: string) => boolean) {
+  return !own && [PREVENTIVE_VIEW, PREVENTIVE_PUBLISH, PREVENTIVE_ARRANGE,
+    "rental-core:maintenance:view", "rental-core:maintenance:manage"].every(allowed)
+    && (allowed("rental-core:asset:view") || allowed("rental-core:asset:manage"));
+}
 
 export async function enterPreventive(services: PreventiveServices, tx: Tx, actor: PreventiveActor, original = false) {
   actor.current();

@@ -33,6 +33,7 @@ export function PreventiveProjectFacts({ project, conditions }: { project: Preve
     { key: "template", label: "检查模板及版本", value: project.templateId + " · " + project.templateVersion },
     { key: "fields", label: "原检查项", value: project.fieldCodes.join(" · ") },
     { key: "mandatory", label: "强制项目", value: t(project.mandatory ? "是" : "否") },
+    { key: "arrangement", label: "到期安排", value: t(project.automaticWorkOrder ? "自动创建普通工单" : "人工安排") },
     { key: "duration", label: "预计工时（分钟）", value: project.estimatedMinutes },
     { key: "process", label: "处理标准", value: project.treatment, wide: true },
     { key: "accept", label: "验收标准", value: project.acceptance, wide: true },
@@ -95,6 +96,7 @@ export function DueFacts({ row, at }: { row: PreventiveDue; at: (value: string) 
         t("修订") + " " + baseline.source.revision, at(baseline.at)].join(" · ") : t("依据不足"), wide: true },
       ...(row.pendingRevision !== null ? [{ key: "pending", label: "待办原计划修订", value: row.pendingRevision }] : []),
       ...(row.workOrderId ? [{ key: "work", label: "工单编号", value: row.workOrderId }] : []),
+      ...(row.automaticOperationId ? [{ key: "automatic", label: "自动建单原号", value: row.automaticOperationId, wide: true }] : []),
       ...(row.controlId ? [{ key: "control", label: "管控编号", value: row.controlId }] : [])
     ]} />
     {row.triggers.map(trigger => {

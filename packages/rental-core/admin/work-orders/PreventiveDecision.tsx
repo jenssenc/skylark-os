@@ -15,7 +15,7 @@ import { WORK_ORDER_TYPE_LABELS } from "./work-order-labels";
 
 export type DecisionFields = {
   reason: string; confirmed: boolean; additional?: string[]; assigneeId?: string; controlMode?: "none" | "ordinary" | "emergency";
-  typeCode?: string; startAt?: string; plannedEndAt?: string; emergencyConfirmed?: boolean;
+  typeCode?: string; startAt?: string; plannedEndAt?: string; emergencyConfirmed?: boolean; confirmAutomaticWorkOrders?: boolean;
   results?: Array<{ decision: PreventiveResult["decision"]; occurredAt: string; description: string;
     inspectionId?: string; inspectionRevision?: number; attachments?: string[] }>;
 };
@@ -77,21 +77,36 @@ export function PreventivePublish({ operation, view, action, onComplete }: Decis
     }) });
   const preview = action === "activate" && query.isSuccess && query.fetchStatus === "idle" && !query.isPlaceholderData ? query.data : undefined;
   if (!eligible || !version) return <Alert type="warning" title={t("当前修订不可办理，请重新读取原计划。")} />;
+  const automatic = version.plan.projects.filter(project => project.automaticWorkOrder);
+  const confirmAutomatic = action === "activate" && automatic.length > 0;
+  const canSchedule = () => operation.allowed("arrange") && operation.context.orders.getSession().user?.dataScope !== "own";
+  const missingAccess = confirmAutomatic && !canSchedule();
   return <RecordDetailStack>
     <PreventiveVersionFacts version={version} />
     {action === "activate" && !preview && <Alert type={query.isError ? "error" : "info"} title={t(query.isError ? "养护原件读取失败" : "正在读取原件")} />}
     {preview && <PreventiveObservations preview={preview} projects={latest.plan.projects} title={t("启用前复核")} />}
     {preview && !preview.targetCount && <Alert type="warning" title={t("当前范围没有可启用的养护对象")} />}
     {action === "disable" && <Alert type="warning" title={t("停用后保留原工单、到期依据与独立限制。")} />}
-    {action === "scan" && <Alert type="info" title={t("仅为生效版已到期或逾期的项目生成待办。安排工单须另行确认。")} />}
+    {action === "scan" && <Alert type="info" title={t(automatic.length
+      ? "本次仅补充到期待办。已启用自动安排的项目由到期作业核对后建单。"
+      : "仅为生效版已到期或逾期的项目生成待办。安排工单须另行确认。")} />}
+    {confirmAutomatic && <Alert type="warning" title={t("自动创建普通工单")}
+      description={automatic.map(project => project.name + " · " + project.id).join("、")} />}
+    {missingAccess && <Alert type="warning" title={t("启用自动建单须同时具备计划发布、安排和原工单处理权限及相应地点范围")} />}
     <PreventiveDecision operation={operation} onComplete={onComplete} action={action} activeRevision={active?.revision}
-      identity={JSON.stringify([planId, revision, action, preview?.previewHash])} disabled={action === "activate" && !preview?.targetCount}
-      command={({ reason }) => {
+      identity={JSON.stringify([planId, revision, action, preview?.previewHash])} disabled={missingAccess || action === "activate" && !preview?.targetCount}
+      command={({ reason, confirmAutomaticWorkOrders }) => {
         const base = { planId, expectedRevision: revision, operationId: crypto.randomUUID(), confirmed: true as const, reason: reason.trim() };
         if (action !== "activate") return { ...base, action };
         if (!preview?.targetCount) throw new Error(t("养护条件或基线已变化，请重新试算。"));
-        return { ...base, action, previewHash: preview.previewHash };
-      }} />
+        if (confirmAutomatic && (!canSchedule() || confirmAutomaticWorkOrders !== true))
+          throw new Error(t("请按草稿明确核对本计划的自动建单项目"));
+        return { ...base, action, previewHash: preview.previewHash, ...(confirmAutomatic && { confirmAutomaticWorkOrders: true as const }) };
+      }}>
+      {confirmAutomatic && <Form.Item name="confirmAutomaticWorkOrders" valuePropName="checked" rules={[{
+        validator: async (_, value) => { if (value !== true) throw new Error(t("请按草稿明确核对本计划的自动建单项目")); }
+      }]}><Checkbox>{t("我已核对适用资产，同意上述项目到期时自动创建普通工单")}</Checkbox></Form.Item>}
+    </PreventiveDecision>
   </RecordDetailStack>;
 }
 
