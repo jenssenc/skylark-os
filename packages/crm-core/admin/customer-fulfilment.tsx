@@ -10,6 +10,7 @@ import { Reading, useLabels, subscribe, visible } from "./record-reading";
 import { CustomerRentalFollowup } from "./rental-followup";
 import { LinkedBusiness, canReviewLinkedBusiness } from "./business-availability";
 import { MatterChoices } from "./linked-matter-choices";
+import { CustomerCommunicationReview, TransportServiceReview } from "./service-followup-review";
 
 type Source = { customer: CrmCustomer; scope: string };
 type Summary = NonNullable<CrmTransportReview["selected"]>;
@@ -142,6 +143,7 @@ function Transport({ customer, scope }: Source) {
               {detail => detail.selected && <>
                 <p>{text("履约观察时间", "Fulfilment observed")} · {time(detail.observedAt, "UTC")} · UTC</p>
                 <TransportStatus summary={detail.selected} />
+                <TransportServiceReview customer={customer} summary={detail.selected} observedAt={detail.observedAt} />
               </>}
             </Reading>}
           </LinkedBusiness>}
@@ -188,6 +190,7 @@ export function CustomerFulfilment({ customer, matterCheck = false }: { customer
       <Button aria-expanded={expanded} onClick={() => setExpanded(value => !value)}>{expanded ? text("收起", "Collapse") : text("核对履约", "Review fulfilment")}</Button></div>
     {expanded && <>
       {!matterCheck && <MatterChoices customer={customer} scope={scope("crm")} />}
+      <CustomerCommunicationReview key={scope("crm")} customer={customer} scope={scope("crm")} />
       <p className="crm-uxd-note">{text("关联业务按当前角色、人工只读用途和本宿主实际接线分别核对。未显示或暂不可核的来源不表示没有业务，原事项、答复期限与手工工作仍可继续。",
         "Linked business is checked by current role, manual read purpose and actual host assembly. Hidden or unavailable sources do not establish an absence of business. Original requests, reply commitments and manual work remain available.")}</p>
       {rental && transport && <p className="crm-uxd-note">{text("这里只核对同一客户的业务。是否属于同一项目、能否更改时间，需查双方原单。",
