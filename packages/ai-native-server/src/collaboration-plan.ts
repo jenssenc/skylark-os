@@ -74,6 +74,13 @@ export function installedAiCollaboration(binding: AiCollaborationBinding): Insta
   return resolve();
 }
 
+/** 配置、原 Task 和派发共用同一存储标识。只有未指定装配的旧入口才选择首期。 */
+export function aiCollaborationTemplateIdentity(binding?: AiCollaborationBinding) {
+  if (binding === undefined) return template;
+  installedAiCollaboration(binding);
+  return Object.freeze({ id: binding.templateId, version: binding.templateVersion, limits: AI_COLLABORATION_V2_LIMITS });
+}
+
 type StoredTemplate = { templateId: string; templateVersion: number; policySnapshot?: unknown; policyHash?: string | null };
 /** 原账和已受权的历史读取不依赖当前安装。除首期准确版本外，缺原快照一律拒绝。 */
 export function aiCollaborationOriginalReference(root: StoredTemplate): Reference | undefined {

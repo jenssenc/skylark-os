@@ -3,8 +3,9 @@
 import type { Prisma, PrismaClient } from '@prisma/client';
 import { z } from 'zod';
 import { requestFingerprint } from '@rental-os/platform-contracts/request-fingerprint';
-import { AI_CRM_RENEWAL_TEMPLATE_V1 as template } from './collaboration-plan';
-import { parseAiCollaborationPolicy, type AiCollaborationPolicyConfiguration } from './collaboration-policy';
+import { aiCollaborationTemplateIdentity, installedAiCollaboration, type AiCollaborationBinding } from './collaboration-plan';
+import { parseAiCollaborationPolicy, parseInstalledAiCollaborationPolicy,
+  type AiCollaborationPolicyConfiguration, type AiInstalledCollaborationPolicy } from './collaboration-policy';
 import { beginTenantConfigurationTransaction, type TenantConfigurationContext,
   type TenantConfigurationTransactionParticipant } from './tenant-configuration-transactions';
 import { AiTaskRepositoryError } from './task-errors';
@@ -46,21 +47,38 @@ export async function readCollaborationTextRouteOn(tx: Tx, tenantId: string) {
   return { routeRef: profile.id, routeRevision: profile.configRevision, model: profile.model };
 }
 
-export function createPublicAiCollaborationSettings(input: {
+type SettingsInput<Policy> = {
   db: PrismaClient;
   participant: TenantConfigurationTransactionParticipant<Tx>;
   /** Request-bound current read/manage permission, checked before and after. */
   authorize(context: Readonly<TenantConfigurationContext>, operation: 'read' | 'write'): Promise<void>;
   /** Original route, capability and tool registry checks. Missing registries
    * cannot be replaced by an enabled=true setting. No network probes here. */
-  assertConfiguration(tx: Tx, context: Readonly<TenantConfigurationContext>, configuration: AiCollaborationPolicyConfiguration): Promise<void>;
+  assertConfiguration(tx: Tx, context: Readonly<TenantConfigurationContext>, configuration: Policy): Promise<void>;
   clock?: () => Date;
+};
+
+export function createPublicAiCollaborationSettings(input: SettingsInput<AiCollaborationPolicyConfiguration>) {
+  return settings(input, parseAiCollaborationPolicy);
+}
+
+/** 每个已选模板各有原配置修订，管理请求不能指定或替换服务端的装配。 */
+export function createInstalledAiCollaborationSettings(input: SettingsInput<AiInstalledCollaborationPolicy> & {
+  binding: AiCollaborationBinding;
 }) {
+  const { binding } = input;
+  if (!binding) throw unavailable();
+  return settings(input, value => parseInstalledAiCollaborationPolicy(value, binding), binding);
+}
+
+function settings<Policy>(input: SettingsInput<Policy>, parse: (value: unknown) => Policy, binding?: AiCollaborationBinding) {
+  const template = aiCollaborationTemplateIdentity(binding);
   if (typeof input.db?.$transaction !== 'function' || typeof input.participant?.begin !== 'function'
     || typeof input.authorize !== 'function' || typeof input.assertConfiguration !== 'function') throw unavailable();
   const clock = input.clock ?? (() => new Date());
   async function transaction<T>(context: TenantConfigurationContext, writes: boolean,
-    work: (tx: Tx, scopeId: string, context: Readonly<TenantConfigurationContext>) => Promise<T>) {
+    work: (tx: Tx, scopeId: string, context: Readonly<TenantConfigurationContext>) => Promise<T>,
+    requireInstalled = false) {
     const selected = Object.freeze({ ...context });
     if (!selected.tenantId || !selected.actorId || selected.workspaceId !== undefined) throw invalid();
     let completed = false;
@@ -74,6 +92,8 @@ export function createPublicAiCollaborationSettings(input: {
           await tx.$queryRaw`SELECT "id" FROM "ai_scopes" WHERE "id" = ${scope.id} FOR UPDATE`;
           const result = await work(tx, scope.id, selected);
           await lease.revalidate();
+          // 保存或重放不能沿用事务等待前的装配；停用仍允许收回旧版本。
+          if (requireInstalled && binding) installedAiCollaboration(binding);
           completed = true;
           return result;
         } finally { lease.close(); }
@@ -126,13 +146,13 @@ export function createPublicAiCollaborationSettings(input: {
         if (!row) return { ...route, configured: false as const, enabled: false as const, revision: 0 };
         if (row.configurationHash !== requestFingerprint(row.configuration)) throw unavailable();
         return { ...route, configured: true as const, enabled: row.enabled, revision: row.revision,
-          expiresAt: row.expiresAt, configuration: parseAiCollaborationPolicy(row.configuration) };
+          expiresAt: row.expiresAt, configuration: parse(row.configuration) };
       });
     },
     save(context: TenantConfigurationContext, value: unknown) {
       const parsed = save.safeParse(value);
       if (!parsed.success) throw invalid();
-      const command = parsed.data, configuration = parseAiCollaborationPolicy(command.configuration);
+      const command = parsed.data, configuration = parse(command.configuration);
       const configurationHash = requestFingerprint(configuration);
       if (command.expiresAt <= clock()) throw invalid();
       return transaction(context, true, async (tx, scopeId, selected) => {
@@ -152,7 +172,7 @@ export function createPublicAiCollaborationSettings(input: {
         } else await tx.aiCollaborationPolicy.create({ data: { ...data, scopeId, scopeKind: 'TENANT',
           templateId: template.id, templateVersion: template.version } });
         return { revision: data.revision, replayed: false };
-      });
+      }, true);
     },
     disable(context: TenantConfigurationContext, value: unknown) {
       const parsed = disable.safeParse(value);
