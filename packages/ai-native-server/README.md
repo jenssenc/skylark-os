@@ -291,6 +291,8 @@ Prisma 原来源的新写装配须提供 `currentRun`：原 Runner 持有的准�
 
 [原计划仓储](src/runtime/runner/task-run-plan.repository.ts)可在同一 `AiTaskRunPlan.payload` 保存正式 `goalPlan`，不创建第二份 Task、计划表或执行账。宿主的 `prepareGoalPlan` 仅为新计划提供原来源绑定，已有计划不补填；带绑定的计划在发布和每次新工作检查时必须经过 `authorizeGoalPlan`。旧宿主仍只需原授权和准备端口，缺少新绑定权威时不能执行扩展计划。JSON 入库前重验封闭 schema 与原指纹；准备阶段从同一原对象 schema 明确排除 `taskRevision` 和 `goalPlan`，不取得目标执行权。原结果结清及恢复只读沿原政策，不能拿当前新工作配置抹去旧占用。
 
+带原交办 `assignment` 的首版在发布和新工作时，宿主的 `authorizeGoalPlan` 须在同一事务返回当前 Core 的 `catalogue` 和可选 `attestedCheckpoints`。公共层复核必经检查、审批依赖、工具、顺序与计划限额。仅凭目标摘要不能派发。旧版无交办绑定的宿主仍沿原合同核准，原收据与结清不要求新工作授权。
+
 计划观察可呈现保存的目标定位、版本图及预期完成条件。目标正文不复制到计划，原输入被清理后也不能从计划还原；图上的保留标记和 Step 状态不构成目标核验收据。实际完成条件验证及局部重规划的发布仍须所属宿主的原证据与当前权限。
 
 `createPublicTaskObservation` 可显式传入同一个所选数据库的 `planDb` 后使用 `plans({ taskId })`；省略时该读口明确不可用。只读计划不是新执行、通用规划器、目标完成条件或 Gateway 财务额度。公共工厂不默认登记 HTTP；业务宿主仍需配对当前 Guard／DTO／OpenAPI、当前对象授权和敏感正文读取审计。

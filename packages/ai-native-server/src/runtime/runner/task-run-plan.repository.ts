@@ -9,7 +9,7 @@ import { isAiGoalPlan, isAiGoalPlanBoundToRun, isAiTaskPlanVersion, type AiGoalP
 import { isStrictAiTaskTransactionBoundary, type AiTaskTransactionBoundary } from '../../task-transactions';
 import { AiTaskExecutionBudgetError, isRecoveryTimeLease } from '../task-execution-budget.ports';
 import type { AiTaskExecutionScopeSource } from './task-execution-budget.repository';
-import { preparePartialReplan, type PartialReplanInput, type ObservedPlanNodeStatus } from '../plan-graph-replan';
+import { preparePartialReplan, validatePlanGraphGuardrails, type PartialReplanInput, type ObservedPlanNodeStatus } from '../plan-graph-replan';
 import { aiTaskAssignmentCreationKey, aiTaskCreationEvidenceSelect, aiTaskOriginalCreationFingerprint } from '../task-creation-persistence.repository';
 import { aiStepActionId } from '../task-step-registration.repository';
 
@@ -44,8 +44,12 @@ export interface TaskRunPlanAuthority {
    * metadata are detached snapshots; this hook cannot rewrite the Run or lease. */
   prepareGoalPlan?(plan: Readonly<AiTaskRunnerPlan>, lease: Readonly<AiTaskRunnerLease>): Promise<AiGoalPlanDraft | undefined>;
   /** Required whenever goalPlan is present, including before each new action.
+   * For a first graph with an original assignment, return the registered Core
+   * catalogue and current attestations on the Native. Legacy unbound producers
+   * retain their original verification contract. Never use model declarations.
    * Original receipt-only reconciliation does not require today's new-work policy. */
-  authorizeGoalPlan?(plan: Readonly<AiTaskRunnerPlan>, lease: Readonly<AiTaskRunnerLease>, tx?: Tx): Promise<void>;
+  authorizeGoalPlan?(plan: Readonly<AiTaskRunnerPlan>, lease: Readonly<AiTaskRunnerLease>, tx?: Tx):
+    Promise<void | Pick<PartialReplanInput, 'catalogue' | 'attestedCheckpoints'>>;
   /** Current facts, checkpoints and approval scope for the exact successor.
    * Step progress and cumulative usage are read by the repository, never by a model.
    * A receipt may satisfy a new dependency only after its Core verifies it here.
@@ -201,7 +205,19 @@ export class TaskRunPlanRepository<Database extends Db = Db> {
     const native = this.nativeScope ? transaction : undefined;
     if (plan.goalPlan) {
       if (!this.planAuthority.authorizeGoalPlan) throw unavailable();
-      await this.planAuthority.authorizeGoalPlan(structuredClone(plan), structuredClone(lease), transaction);
+      const facts = await this.planAuthority.authorizeGoalPlan(structuredClone(plan), structuredClone(lease), transaction);
+      // An exact source digest alone cannot prove Core preconditions. Check
+      // the full first graph against its frozen limits, including on new work
+      // from a saved graph. No predecessor is charged here: actual preparation
+      // and execution still use the original ledger, never a new allowance.
+      if (native && plan.goalPlan.graph.planRevision === 1 && (plan.goalPlan.goal.assignment || facts)) {
+        if (!facts?.catalogue) throw unavailable();
+        const checked = validatePlanGraphGuardrails({ plan: plan.goalPlan, runLimits: plan.limits,
+          catalogue: facts.catalogue, attestedCheckpoints: facts.attestedCheckpoints,
+          cumulativeUsage: { rootTaskId: plan.taskId, completedSteps: 0, usedCalls: 0,
+            elapsedMs: 0, outputBytes: 0, unresolvedUnknownCount: 0 } });
+        if (!checked.ok) throw conflict();
+      }
     }
     return this.planAuthority.authorize(structuredClone(plan), structuredClone(lease), native);
   }

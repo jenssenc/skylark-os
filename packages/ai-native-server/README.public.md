@@ -35,6 +35,7 @@
 - `task-transitions` 的 `completeOriginalInputDeliveryIn` 将单一原输入草稿交付接到原 Task／Run CAS、冻结目标、累计计量和原事件。Core 必须在同一原业务 Native 进入真实 Task 参加者，提供当前业务权限、准确原操作及完整人类回答证据；缺参加者或已有执行／未知占用拒绝。`readOriginalInputDeliveryCompletion` 只观察原完成事件，须先经 Core 原收据权威读取准确结果；不补事件、不重派业务，不表示金融结清。该入口不包含行业规则，多条件／正式提交／外部终态须各自原路径。
 - `task-observation` 的 `TaskPlanObservationReader` 只读原保存计划与登记步骤，复用当前元数据、事件和原结果权限。`createPublicTaskObservation` 的计划读取须显式提供同一个数据库的 `planDb`；缺件保持不可用，不建计划或额度。运行／步骤超过封闭合同窗口时不交付局部计划，原目标由所属Core按原输入授权提供。计划不是执行许可或目标完成证明；新增读口的HTTP、审计及客户端消费须同版配对。
 - 新计划的 `goalPlan` 使用 `@rental-os/platform-contracts/ai-goal-plan`，只保存原目标定位、冻结边界和版本图，不复制目标正文或建立新账。原计划仓储的 `prepareGoalPlan`／`authorizeGoalPlan` 由所属宿主供给；扩展计划须在发布及新工作前复权，旧计划不回填。准备资源定义继续排除目标元数据，入库 JSON 重新校验原指纹。预期完成条件、结构性后继校验与实际交付核验分开，原结果恢复保持原键和原资源来源。
+- 带原交办 `assignment` 的首版在发布和新工作时，宿主的 `authorizeGoalPlan` 须在同一事务返回当前 Core 的 `catalogue` 和可选 `attestedCheckpoints`。公共层复核必经检查、审批依赖、工具、顺序与计划限额。仅凭目标摘要不能派发。旧版无交办绑定的宿主仍沿原合同核准，原收据与结清不要求新工作授权。
 - `task-resource-ledger` 以同一严格事务边界维护 Task 的累计步骤数、调用数、活动耗时和输出字节。注入当前 Scope、已保存的计划上限及原计量证据。宿主须分别核新工作和原结清的权限，并在写入时复用传入事务。此出口可供 Runner 装配；Gateway 继续拥有模型金额账。
 - `task-runner-resources` 将原计划、准备、预占和计量接到 `createPersistentAiTaskRunner` 的 `plan` 与 `resources`。使用同一严格事务边界和当前请求的 `resourceScopes`，通过 `bindEffectEvidence` 绑定原计量证据。领取恢复与释放租约也使用当次 Task 事务权威。实际工具、步骤转换与唯一 Gateway 仍由宿主显式登记。
 - `task-steps` 将原 Step 登记、转换和回执接到同一 Runner。实例要求宿主的原证据、当前动作与收据权限、明确发布的工具及版本。写入复用原事务和原 CAS，重开只观察已登记 Step；提交后撤权保留原操作待核对。
