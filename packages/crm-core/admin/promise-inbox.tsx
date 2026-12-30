@@ -81,7 +81,7 @@ function Inbox({ account, lead }: { account: string; lead: boolean }) {
     remember({ filter, pages, focusId: row.id });
     host.navigate(resolveCorePageLocation(host.pages, crmMatterLocation(scope, row.id, row.revision)));
   };
-  const title = lead ? t("我的线索答复承诺", "My lead commitments") : t("我的客户答复承诺", "My customer commitments");
+  const title = lead ? t("我的线索承诺", "My lead commitments") : t("我的客户承诺", "My customer commitments");
   return <section className="crm-uxd-card" aria-label={title}>
     <h3 className="crm-uxd-card-title">{title}</h3>
     <div className="crm-uxd-row-actions">
@@ -101,7 +101,7 @@ function Inbox({ account, lead }: { account: string; lead: boolean }) {
       {page.rows.length === 0 && <p>{t("本页没有符合条件的承诺", "No matching commitments on this page")}</p>}
       {page.rows.map(row => <article className="crm-followup-item" key={row.id}>
         <strong>{"leadName" in row ? row.leadName : row.customerName}</strong>
-        <p>{row.reply}</p>
+        <p>{row.kind === "progress" ? t("回复进度", "Progress reply") : row.kind === "delivery" ? t("实际交付", "Business delivery") : t("历史类别未核", "Historical type unconfirmed")} · {row.reply}</p>
         <time dateTime={row.dueAt}>{row.dueAt < page.asOf ? t("已超期", "Overdue") : t("约定答复", "Due")} · {matterTime(row.dueAt, row.timeZone)}</time>
         <div className="crm-uxd-row-actions"><Button ref={button => { if (button) buttons.current.set(row.id, button); else buttons.current.delete(row.id); }}
           disabled={!target || !host.canAccess(CRM_CORE_ID, target.definition.permissions)}

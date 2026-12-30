@@ -5,7 +5,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { CorePage, useCorePageHost, useCoreRequest, useLocale } from "@rental-os/platform-admin/core";
 import { useAdminSession } from "@rental-os/platform-admin/runtime";
 import { Alert, Button, Input } from "@rental-os/platform-admin/ui";
-import { CRM_CORE_ID, CRM_DATA_READABLE, CRM_MATTER_DATA_VERSION, CRM_MATTER_CONTINUATION_DATA_VERSION, CrmCustomerSchema, CrmLeadSchema, CrmIdSchema, CrmRevisionSchema,
+import { CRM_CORE_ID, CRM_DATA_READABLE, CRM_MATTER_DATA_VERSION, CRM_MATTER_CONTINUATION_DATA_VERSION, CRM_MATTER_FULFILLMENT_DATA_VERSION, CrmCustomerSchema, CrmLeadSchema, CrmIdSchema, CrmRevisionSchema,
   CrmMatterHistorySchema, CrmMatterLookupSchema, CrmMatterPageSchema, CrmMatterReceiptSchema, crmMatterReferences, crmMatterRequestPending,
   type CrmMatter, type CrmMatterDestination, type CrmMatterQuery, type CrmMatterReceipt, type CrmMatterScope, type CrmMatterVersion } from "@rental-os/crm-core/contracts";
 import { useRecordOperation } from "./record-operation";
@@ -16,7 +16,7 @@ import { MatterReplyEvidence } from "./customer-matter-replies";
 import { MatterRequests } from "./customer-matter-requests";
 import { MatterBusinessLinks } from "./customer-matter-business";
 import { MatterContinuations } from "./customer-matter-continuation";
-import { actions, dispositionNames, MatterEditor, matterTime, outcomeNames, waitingNames, type MatterCommand, type MatterEdit } from "./customer-matter-editor";
+import { actions, commitmentKinds, dispositionNames, MatterEditor, matterTime, outcomeNames, waitingNames, type MatterCommand, type MatterEdit } from "./customer-matter-editor";
 
 type Labels = (...pair: readonly [string, string]) => string;
 const label = (t: Labels, pair: readonly [string, string]) => t(pair[0], pair[1]);
@@ -75,12 +75,24 @@ function Facts({ row, asOf, t, current }: { row: CrmMatter; asOf: string; t: Lab
         ? t("未核到受理或交付结果，仍由本事项负责人跟进", "No verified acceptance or delivery. The request owner remains responsible.")
         : t("仅记录引用，原工作独立办理", "Reference only. The original work remains separate.")}</p>)}
     {commitment ? <>
-      <p><strong>{settlement ? label(t, outcomeNames[settlement.outcome]) : commitment.dueAt < asOf ? t("答复已超期", "Reply overdue") : t("我方承诺", "Our commitment")}</strong> · {commitment.reply}</p>
-      <p>{t("约定答复", "Due")} · {matterTime(commitment.dueAt, commitment.timeZone)}</p>
+      <p>{t("承诺类型", "Commitment type")} · {commitment.kind ? label(t, commitmentKinds[commitment.kind]) : t("历史类别未核", "Historical type unconfirmed")}</p>
+      <p><strong>{settlement ? settlement.outcome === "fulfilled" && !settlement.fulfillment
+        ? t("历史已履行登记，原依据待核", "Historical fulfillment record, evidence unconfirmed") : label(t, outcomeNames[settlement.outcome])
+        : commitment.dueAt < asOf ? t("承诺已超期", "Commitment overdue") : t("我方承诺", "Our commitment")}</strong> · {commitment.reply}</p>
+      <p>{t("约定履行期限", "Due")} · {matterTime(commitment.dueAt, commitment.timeZone)}</p>
       {(commitment.originalDueAt !== commitment.dueAt || commitment.timeZone !== commitment.originalTimeZone) && <p>{t("最初期限", "Original deadline")} · {matterTime(commitment.originalDueAt, commitment.originalTimeZone)}</p>}
       <p>{t("承诺人及依据", "Made by and evidence")} · {commitment.madeBy} · {commitment.evidence}</p>
       {settlement && <p>{settlement.by} · {matterTime(settlement.at, commitment.timeZone)}
-        {settlement.outcome === "fulfilled" && settlement.at > commitment.dueAt && <strong> · {t("逾期答复", "Replied late")}</strong>} · {settlement.evidence}</p>}
+        {settlement.fulfillment && settlement.at > commitment.dueAt && <strong> · {t("逾期履行", "Fulfilled late")}</strong>} · {settlement.evidence}</p>}
+      {settlement?.fulfillment && <>
+        <p>{t("本次核实的结果", "Verified outcome")} · {label(t, commitmentKinds[settlement.fulfillment.kind])} · {settlement.fulfillment.at}</p>
+        {settlement.fulfillment.kind === "progress" ? <>
+          <p>{t("原实际答复", "Original reply")} · {settlement.fulfillment.replyId} · v{settlement.fulfillment.revision}</p>
+          {settlement.fulfillment.proof.kind === "activity" ? <MatterActivityEvidence reference={settlement.fulfillment.proof.activity} current={current} />
+            : <p>{t("原消息及送达反馈", "Original message and delivery feedback")} · {settlement.fulfillment.proof.intentId} · {settlement.fulfillment.proof.feedbackId}</p>}
+        </> : <p>{t("原业务交付结果", "Original delivery result")} · {settlement.fulfillment.expectedResult.objectId} · {settlement.fulfillment.expectedResult.revision}</p>}
+        <p>{t("承诺履行、事项解决与客户确认分别核对。", "Commitment fulfillment, request resolution and customer confirmation are checked separately.")}</p>
+      </>}
       {settlement?.activity && <MatterActivityEvidence reference={settlement.activity} current={current} />}
     </> : <p>{t("客户请求，尚未登记我方承诺", "Customer request, no commitment recorded")}</p>}
     {row.resolution && <p>{t("解决依据", "Resolution")} · {row.resolution.evidence} · {row.resolution.by} · {matterTime(row.resolution.at, row.timeZone)}</p>}
@@ -273,6 +285,8 @@ function MatterPanel({ scope, userId, journalKey, writable, focus, redirect }: {
   const currentRevision = page.data?.rows[0]?.revision;
   const changed = focus && currentRevision && currentRevision !== reviewed;
   const canEdit = writable && ready && !page.data?.archived && !stale && !changed;
+  const commitmentsAvailable = Boolean(host.binding && isCoreVersionSupported(host.binding.dataVersion,
+    { ...CRM_DATA_READABLE, minInclusive: CRM_MATTER_FULFILLMENT_DATA_VERSION }));
   const save = async (command: MatterCommand) => {
     let confirmed = false;
     await lock(async () => {
@@ -296,6 +310,15 @@ function MatterPanel({ scope, userId, journalKey, writable, focus, redirect }: {
           || transfer && (receipt.results[1].id !== transfer.targetMatterId || receipt.results[1].revision !== transfer.expectedTargetRevision + 1
             || receipt.continuation?.source.requestId !== transfer.requestId || receipt.continuation?.target.expectedRevision !== transfer.expectedTargetRevision))
           throw Error("Result mismatch");
+        if ("action" in command && command.action === "settle") {
+          const result = receipt.settlement, chosen = command.fulfillment, proof = result?.fulfillment;
+          if (!result || result.expectedRevision !== command.expectedRevision || result.outcome !== command.outcome
+            || chosen && (!proof || proof.kind !== chosen.kind
+              || chosen.kind === "progress" && proof.kind === "progress" && (proof.replyId !== chosen.replyId || proof.revision !== chosen.revision)
+              || chosen.kind === "delivery" && proof.kind === "delivery" && (proof.requestId !== chosen.requestId
+                || proof.expectedSourceRevision !== chosen.expectedSourceRevision || JSON.stringify(proof.expectedResult) !== JSON.stringify(chosen.expectedResult))))
+            throw Error("Commitment result mismatch");
+        }
         confirm(receipt, operationId, true);
         confirmed = live.current && !revoked.current;
       } catch (error) {
@@ -345,6 +368,10 @@ function MatterPanel({ scope, userId, journalKey, writable, focus, redirect }: {
       action={<Button disabled={busy || denied} onClick={() => void reconcile(journal.pending!.operationId)}>{t("核对原操作", "Check receipt")}</Button>} />}
     {received && !denied && <Alert type="success" title={t("已核到原收据", "Original receipt confirmed")} description={<>
       <p>{received.operationId} · {label(t, versionNames[received.action])} · {received.at}</p>
+      {received.action === "settle" && <p>{received.settlement
+        ? received.settlement.fulfillment ? label(t, commitmentKinds[received.settlement.fulfillment.kind]) + " · " + received.settlement.fulfillment.at
+          : label(t, outcomeNames[received.settlement.outcome])
+        : t("历史收据未包含履约核对依据，不据此推断已交付。", "The historical receipt has no fulfillment evidence. Delivery remains unconfirmed.")}</p>}
       {received.results.map(result => {
         const target = received.destination;
         const mapped = Boolean(target?.matterIds.includes(result.id));
@@ -376,7 +403,8 @@ function MatterPanel({ scope, userId, journalKey, writable, focus, redirect }: {
       {data.rows.map(row => {
         const start = (action: Exclude<MatterEdit["action"], "create">) => <Button disabled={busy} onClick={() => {
           setIssue(undefined); setEdit({ action, row, parent: data.parentRevision }); }}>{label(t, actions[action])}</Button>;
-        const pending = row.commitment && !row.commitment.settlement;
+        const pending = row.commitment && (!row.commitment.settlement
+          || row.commitment.settlement.outcome === "fulfilled" && !row.commitment.settlement.fulfillment);
         return <article className="crm-followup-item" key={row.id}>
           <strong>{row.request} · v{row.revision} · {row.state === "open" ? t("未结", "Open") : t("已解决", "Resolved")}</strong>
           <span>{row.id} · {t("负责人", "Owner")} {row.ownerId === userId ? t("本人", "Me") : row.ownerId}</span>
@@ -395,7 +423,7 @@ function MatterPanel({ scope, userId, journalKey, writable, focus, redirect }: {
                 { ...CRM_DATA_READABLE, minInclusive: CRM_MATTER_CONTINUATION_DATA_VERSION }) && start("request_transfer")}
               {!row.requests?.some(item => !item.disposition) && row.requests?.some(item => item.disposition?.kind === "transferred" && !item.disposition.result) && start("request_result")}
               {row.requests?.some(item => item.disposition) && start("request_resume")}
-              {pending ? <>{start("reschedule")}{start("settle")}</> : <>{start("promise")}
+              {pending ? <>{start("reschedule")}{commitmentsAvailable && start("settle")}</> : <>{commitmentsAvailable && start("promise")}
                 {row.blocker || row.requests?.some(crmMatterRequestPending) ? <span>{t("请先核对各项等待、必需原结果与阻碍，再登记解决依据。", "Review each outstanding request, required result and blocker before resolving.")}</span> : start("resolve")}</>}</>)}
           </div>
         </article>;
@@ -420,7 +448,7 @@ function MatterPanel({ scope, userId, journalKey, writable, focus, redirect }: {
         onKeyDown={e => { if (e.key === "Enter") { e.preventDefault(); if (!busy && originalId.trim()) void reconcile(originalId); } }} />
       <Button onClick={() => void reconcile(originalId)} disabled={busy || !originalId.trim()}>{t("按号查收据", "Find receipt")}</Button>
     </div>}
-    {edit && !denied && <MatterEditor edit={edit} scope={scope} busy={busy} disabled={!canEdit}
+    {edit && !denied && <MatterEditor edit={edit} scope={scope} busy={busy} disabled={!canEdit} commitmentsAvailable={commitmentsAvailable}
       issue={!busy && journal.pending ? t("另有操作待核。关闭编辑后按原编号核对。", "Another operation needs review. Close the editor to check it.") : issue}
       onClose={() => { setEdit(undefined); if (stale) void refresh(); }} onSubmit={save} />}
   </section>;

@@ -385,6 +385,31 @@ export function composeCrmPlatformHost<Tx extends PlatformCoreTransaction>(input
   }));
   const customerMatters = new CrmCustomerMatterService(createPostgresCrmMatterExecution({ database: input.database, audit: input.audit,
     observeRequest: input.matterRequestObservation,
+    observeMessage: async (tx, { principal, scope, reply }) => {
+      const original = reply.outreach;
+      if (!original || scope.objectType === "lead" && original.contactId) return;
+      // 只调用原派发与受信反馈读口，复用事项事务和当前成员；此处不配置渠道、不发送。
+      const database: CoreHostSqlClient<Tx> = { $transaction: work => work(tx) };
+      const feedback = new CrmOutreachFeedbackService({ database,
+        authorization: createCrmOutreachFeedbackAuthority({ principals, access, users: input.users }) });
+      const delivery = scope.objectType === "lead"
+        ? (await new CrmLeadOutreachDeliveryService(createPostgresCrmLeadOutreachDelivery({ database, audit: input.audit,
+          authorize: (transaction, request) => leadAuthority.authorize(transaction, { principal: request.principal,
+            action: "read", purpose: request.purpose, outreach: { action: request.action } }) }))
+          .read(principal, scope.objectId, original.intentId)).delivery
+        : (await new CrmOutreachDeliveryService(createPostgresCrmOutreachDelivery({ database,
+          authorize: outreachAuthority.authorizeDelivery,
+          audit: async () => { throw new CrmError("denied", "答复核对不能写入派发事实"); } }))
+          .read(principal, scope.objectId, original.intentId, { contactId: original.contactId })).delivery;
+      if (!delivery || delivery.state === "not_accepted") return;
+      const page = scope.objectType === "lead"
+        ? await feedback.queryLead(principal, scope.objectId, { intentId: original.intentId, kind: "delivered", limit: 1 })
+        : await feedback.query(principal, scope.objectId, { intentId: original.intentId, contactId: original.contactId, kind: "delivered", limit: 1 });
+      const row = page.rows[0];
+      if (!row || row.report.kind !== "delivered" || row.report.intentId !== original.intentId
+        || row.report.messageId !== delivery.messageId || row.report.occurredAt < delivery.fencedAt) return;
+      return { intentId: original.intentId, dispatchOperationId: delivery.operationId, feedbackId: row.id, at: row.report.occurredAt };
+    },
     business: input.matterBusiness,
     authorizeActivity: (tx, { principal, scope }) => scope.objectType === "lead"
       ? leadAuthority.authorize(tx, { principal, action: "read", purpose: "business", activity: { action: "read" } })

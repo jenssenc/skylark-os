@@ -11,7 +11,7 @@ import { CrmOutreachControlsInputSchema } from "./outreach-delivery-contracts";
 import { CrmOutreachPendingSchema } from "./outreach-feedback-pending-contracts";
 import { CrmLeadOutreachPendingSchema } from "./lead-outreach-feedback-contracts";
 import { CrmDiscoveryFieldsSchema } from "./acquisition-discovery-contracts";
-import { CrmMatterContinuationSchema, CrmMatterReceiptSchema, CrmMatterRequestFollowupSchema } from "./customer-matter-contracts";
+import { CrmMatterContinuationSchema, CrmMatterReceiptSchema, CrmMatterRequestFollowupSchema, ChangeCrmMatterSchema } from "./customer-matter-contracts";
 
 /** 公共转换器故意拒绝 Effects；只显式记录 CRM 已知校验，不静默丢掉未来的新约束。 */
 function crmOpenApiSchema(schema: z.ZodTypeAny): Record<string, unknown> {
@@ -48,7 +48,8 @@ function crmOpenApiSchema(schema: z.ZodTypeAny): Record<string, unknown> {
       : schema === CrmDiscoveryFieldsSchema ? "查询必须包含名称且字段不得重复"
       : schema === CrmMatterContinuationSchema ? "来源与接收事项和追办项各自不同，两边修订均连续递增一次，接收项号等于原接收操作号"
       : schema === CrmMatterRequestFollowupSchema ? "另案接收处置必须保留可核对的原接收操作号"
-      : schema === CrmMatterReceiptSchema ? "仅另案接收动作包含接收事实，原操作、时间和主关联一致，结果按顺序对应来源与目标两项原修订" : undefined;
+      : schema === CrmMatterReceiptSchema ? "另案接收核原操作、时间、主关联和双边修订，承诺结果核原修订与履约依据，历史缺证结果不推断已交付"
+      : schema === ChangeCrmMatterSchema ? "已履行必须选择实际答复或原业务交付依据，不能仅填说明或活动，撤回须核原沟通，未履行不附履约事实" : undefined;
     if (!rule || schema._def.effect.type !== "refinement") throw new Error("CRM OpenAPI 存在未登记的运行时转换或校验");
     return { ...crmOpenApiSchema(schema.innerType()), "x-crm-runtime-validation": rule };
   }

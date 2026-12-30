@@ -3,7 +3,9 @@ import { empty, join, sqltag as sql } from "@prisma/client/runtime/library";
 import type { CoreHostSqlClient } from "@rental-os/core-host/postgres";
 import type { PlatformCoreBusinessAudit, PlatformCoreTransaction } from "@rental-os/platform-core-host";
 import { CRM_CORE_ID, CrmError } from "./contracts";
-import { CrmMatterReceiptSchema, CrmMatterSummarySchema, CrmMatterVersionSchema } from "./customer-matter-contracts";
+import { CrmMatterReceiptSchema, CrmMatterSummarySchema, CrmMatterVersionSchema, CrmMatterMessageProofSchema,
+  crmMatterCommitmentPending, type CrmMatterReply, type CrmMatterMessageProof } from "./customer-matter-contracts";
+import { requestFingerprint } from "@rental-os/platform-contracts/request-fingerprint";
 import { CrmMatterBusinessRecordSchema } from "./customer-matter-business-contracts";
 import { crmMatterBusinessContext, type CrmMatterBusinessReader } from "./customer-matter-business";
 import { type CrmMatterExecution, type CrmMatterRequest, type CrmMatterUnit, type CrmMatterRequestReader } from "./customer-matter-service";
@@ -14,18 +16,19 @@ import { readCrmManualActivityContext } from "./manual-activity-postgres";
 import { PostgresCrmLeadTasks } from "./lead-task-postgres";
 import { lockCrmLeadParent } from "./lead-postgres";
 import { CrmLeadConversionResultSchema } from "./lead-conversion-contracts";
-import { activeMarketingPause, columns, decode, outstandingMatter, parent, utc, writeCrmMatterVersion, type Row } from "./customer-matter-records";
+import { activeMarketingPause, columns, decode, matterPromiseAt, matterNextAt, outstandingMatter, parent, utc, writeCrmMatterVersion, type Row } from "./customer-matter-records";
 
 const json = (input: unknown) => typeof input === "string" ? JSON.parse(input) : input;
 
 export function createPostgresCrmMatterExecution<Tx extends PlatformCoreTransaction>(input: {
   database: CoreHostSqlClient<Tx>; audit: PlatformCoreBusinessAudit<Tx>;
   observeRequest?: CrmMatterRequestReader<Tx>;
+  observeMessage?(tx: Tx, request: Pick<CrmMatterRequest, "principal" | "scope"> & { reply: CrmMatterReply }): Promise<CrmMatterMessageProof | undefined>;
   business?: CrmMatterBusinessReader<Tx>;
   authorizeTasks(tx: Tx, request: CrmMatterRequest): Promise<{ tenantId: string; userId: string; mattersAvailable?: boolean; revalidate(): Promise<void> }>;
   authorizeActivity?(tx: Tx, request: CrmMatterRequest): Promise<{ tenantId: string; userId: string; mattersAvailable?: boolean; revalidate(): Promise<void> }>;
   authorize(tx: Tx, request: CrmMatterRequest | { principal: CrmMatterRequest["principal"]; action: "read"; purpose: "business";
-    scope: Pick<CrmMatterRequest["scope"], "objectType"> }): Promise<{ tenantId: string; userId: string; mattersAvailable?: boolean; businessLinksAvailable?: boolean; continuationsAvailable?: boolean; revalidate(): Promise<void> }>;
+    scope: Pick<CrmMatterRequest["scope"], "objectType"> }): Promise<{ tenantId: string; userId: string; mattersAvailable?: boolean; businessLinksAvailable?: boolean; continuationsAvailable?: boolean; commitmentEvidenceAvailable?: boolean; revalidate(): Promise<void> }>;
 }): CrmMatterExecution {
   return { run: (request, work) => input.database.$transaction(async tx => {
     const lease = await input.authorize(tx, request), { tenantId, userId } = lease;
@@ -38,7 +41,8 @@ export function createPostgresCrmMatterExecution<Tx extends PlatformCoreTransact
     const customers = new PostgresCrmCustomerRepository(tx, tenantId, async () => { throw Error("Matter cannot update customer"); });
     const record = objectType === "lead" ? await lockCrmLeadParent(tx, tenantId, userId, current, mutation)
       : await customers.customer(current, userId);
-    let targetLease: { revalidate(): Promise<void> } | undefined, taskLease: typeof targetLease, activityLease: typeof targetLease;
+    let targetLease: { revalidate(): Promise<void> } | undefined, taskLease: typeof targetLease;
+    const activityLeases: Array<{ revalidate(): Promise<void> }> = [];
     if (!record || record.tenantId !== tenantId || record.id !== current || record.ownerId !== userId || mutation && record.archived)
       throw new CrmError("not_found", "当前主关联不可用或不允许更新");
     const where = sql`"tenant_id"=${tenantId} AND ${parent(scope)}`;
@@ -47,8 +51,16 @@ export function createPostgresCrmMatterExecution<Tx extends PlatformCoreTransact
       if (value.ownerId !== userId) throw new CrmError("state_conflict", "尚有未确认的事项责任，请核对原交接");
       return value;
     };
+    const messages = new Map<string, { reply: CrmMatterReply; proof: CrmMatterMessageProof }>();
     const unit: CrmMatterUnit = {
       parentRevision: record.revision, archived: record.archived,
+      commitmentEvidenceAvailable: lease.commitmentEvidenceAvailable,
+      async messageEvidence(reply) {
+        const value = await input.observeMessage?.(tx, { principal: request.principal, scope, reply });
+        const proof = value && CrmMatterMessageProofSchema.parse(value);
+        if (proof) messages.set(reply.id, { reply, proof });
+        return proof;
+      },
       businessLinksAvailable: lease.businessLinksAvailable,
       continuationsAvailable: lease.continuationsAvailable,
       businessOptions: row => input.business?.options(tx, crmMatterBusinessContext(request.principal, row, record.revision))
@@ -79,9 +91,9 @@ export function createPostgresCrmMatterExecution<Tx extends PlatformCoreTransact
       },
       async list({ state, after, limit }) {
         const cursor = !after ? empty : after.nextAt === null ? sql`AND id>${after.id}`
-          : sql`AND ("next_at",id)>(${utc(after.nextAt)},${after.id})`;
+          : sql`AND (${matterNextAt()},id)>(${utc(after.nextAt)},${after.id})`;
         const rows = await tx.$queryRaw<Row[]>(sql`SELECT ${columns} FROM "crm_customer_matters" WHERE ${where}
-          AND "owner_id"=${userId} AND state=${state} ${cursor} ORDER BY "next_at",id LIMIT ${limit + 1}`);
+          AND "owner_id"=${userId} AND state=${state} ${cursor} ORDER BY ${matterNextAt()},id LIMIT ${limit + 1}`);
         return rows.map(checked);
       },
       async summary(asOf) {
@@ -90,18 +102,18 @@ export function createPostgresCrmMatterExecution<Tx extends PlatformCoreTransact
           overduePromises: number; marketingPauseCount: number; nextAt: Date | null; other: number }>>(sql`SELECT
           (COUNT(*) FILTER (WHERE state='open'))::int AS "openCount",
           (COUNT(*) FILTER (WHERE ${activeMarketingPause}))::int AS "marketingPauseCount",
-          (COUNT(*) FILTER (WHERE "owner_id"<>${userId}))::int AS other, MIN("next_at") AS "nextAt",
-          (COUNT(*) FILTER (WHERE state='open' AND (value->>'checkAt') COLLATE "C"<=${asOf}))::int AS "checksDue", COUNT("promise_at")::int AS "promiseCount",
-          (COUNT(*) FILTER (WHERE "promise_at"<${utc(asOf)}))::int AS "overduePromises"
+          (COUNT(*) FILTER (WHERE "owner_id"<>${userId}))::int AS other, MIN(${matterNextAt()}) AS "nextAt",
+          (COUNT(*) FILTER (WHERE state='open' AND (value->>'checkAt') COLLATE "C"<=${asOf}))::int AS "checksDue", COUNT(${matterPromiseAt()})::int AS "promiseCount",
+          (COUNT(*) FILTER (WHERE ${matterPromiseAt()}<${utc(asOf)}))::int AS "overduePromises"
           FROM "crm_customer_matters" WHERE ${where} AND ${outstandingMatter}`);
         if (!stats || stats.other !== 0) throw new CrmError("state_conflict", "请先核对事项交接范围");
         let nextPromise;
         if (stats.promiseCount) {
           const [row] = await tx.$queryRaw<Row[]>(sql`SELECT ${columns} FROM "crm_customer_matters" WHERE ${where}
-            AND state='open' AND "promise_at" IS NOT NULL ORDER BY "promise_at",id LIMIT 1`);
+            AND state='open' AND ${matterPromiseAt()} IS NOT NULL ORDER BY ${matterPromiseAt()},id LIMIT 1`);
           const first = row && checked(row), promise = first?.commitment;
-          if (!promise || promise.settlement) throw new CrmError("state_conflict", "未找到当前承诺原件");
-          nextPromise = { id: first.id, revision: first.revision, ownerId: first.ownerId, reply: promise.reply, dueAt: promise.dueAt, timeZone: promise.timeZone };
+          if (!promise || !crmMatterCommitmentPending(promise)) throw new CrmError("state_conflict", "未找到当前承诺原件");
+          nextPromise = { id: first.id, revision: first.revision, ownerId: first.ownerId, reply: promise.reply, kind: promise.kind, dueAt: promise.dueAt, timeZone: promise.timeZone };
         }
         return CrmMatterSummarySchema.parse({ asOf, openCount: stats.openCount, checksDue: stats.checksDue, promiseCount: stats.promiseCount,
           overduePromises: stats.overduePromises, marketingPauseCount: stats.marketingPauseCount,
@@ -117,12 +129,12 @@ export function createPostgresCrmMatterExecution<Tx extends PlatformCoreTransact
         });
       },
       async checkActivity(reference, occurredAt, channel) {
-        if (!mutation || reference.scope.objectType !== objectType || reference.scope.objectId !== current)
+        if (reference.scope.objectType !== objectType || reference.scope.objectId !== current)
           throw new CrmError("state_conflict", "只能引用本次客户或线索的销售活动");
         const access = await input.authorizeActivity?.(tx, request);
         if (!access?.mattersAvailable || access.tenantId !== tenantId || access.userId !== userId)
           throw new CrmError("denied", "当前不能引用销售活动");
-        activityLease = access;
+        activityLeases.push(access);
         const activity = await readCrmManualActivityContext(tx, tenantId, scope, reference.id);
         if (!activity || activity.revoked || activity.revision !== reference.revision || activity.occurredAt !== occurredAt
           || channel !== undefined && activity.kind !== channel)
@@ -215,8 +227,14 @@ export function createPostgresCrmMatterExecution<Tx extends PlatformCoreTransact
       }
     };
     const result = await work(unit);
+    // 原邮件和反馈沿同一事务重读现权，失权或原证据变化使本次事项写入一并回滚。
+    for (const { reply, proof } of messages.values()) {
+      const current = await input.observeMessage?.(tx, { principal: request.principal, scope, reply });
+      if (!current || requestFingerprint(CrmMatterMessageProofSchema.parse(current)) !== requestFingerprint(proof))
+        throw new CrmError("revision_conflict", "原消息送达依据已变化，请核原答复，不重发");
+    }
     await taskLease?.revalidate();
-    await activityLease?.revalidate();
+    for (const activityLease of activityLeases) await activityLease.revalidate();
     await targetLease?.revalidate();
     await lease.revalidate();
     return result;
@@ -233,21 +251,21 @@ export function createPostgresCrmMatterExecution<Tx extends PlatformCoreTransact
           m.revision, m."next_at" AS "nextAt", m."promise_at" AS "promiseAt", m.value, c.id AS "parentId", c.name AS "parentName"
         FROM "crm_customer_matters" m INNER JOIN ${customer ? sql`"crm_customers"` : sql`"crm_leads"`} c
           ON c."tenant_id"=m."tenant_id" AND c.id=${customer ? sql`m."customer_id"` : sql`m."lead_id"`}
-        WHERE m."tenant_id"=${tenantId} AND m."owner_id"=${userId} AND m.state='open' AND m."promise_at" IS NOT NULL
+        WHERE m."tenant_id"=${tenantId} AND m."owner_id"=${userId} AND m.state='open' AND ${matterPromiseAt(true)} IS NOT NULL
           AND c."owner_id"=${userId} AND c.archived=FALSE
           AND ${customer ? sql`c.value->'mergedIntoId' IS NULL` : sql`c.state IN ('new','following') AND c.value->>'state'=c.state`}
           AND c.value->>'tenantId'=c."tenant_id" AND c.value->>'id'=c.id AND c.value->>'ownerId'=c."owner_id"
           AND c.value->>'archived'='false' AND c.value->>'name'=c.name
-          ${filter === "overdue" ? sql`AND m."promise_at"<${utc(asOf)}` : empty}
-          ${after ? sql`AND (m."promise_at",m.id)>(${utc(after.dueAt)},${after.id})` : empty}
-        ORDER BY m."promise_at",m.id LIMIT ${limit + 1}`);
+          ${filter === "overdue" ? sql`AND ${matterPromiseAt(true)}<${utc(asOf)}` : empty}
+          ${after ? sql`AND (${matterPromiseAt(true)},m.id)>(${utc(after.dueAt)},${after.id})` : empty}
+        ORDER BY ${matterPromiseAt(true)},m.id LIMIT ${limit + 1}`);
       const result = found.map(row => {
         const matter = decode(row, { objectType, objectId: row.parentId }), promise = matter.commitment;
-        if (!promise || promise.settlement || matter.state !== "open" || matter.ownerId !== userId)
+        if (!promise || !crmMatterCommitmentPending(promise) || matter.state !== "open" || matter.ownerId !== userId)
           throw new CrmError("state_conflict", "承诺状态和事项不一致，请核对原记录");
         const owner = customer ? { customerId: row.parentId, customerName: row.parentName } : { leadId: row.parentId, leadName: row.parentName };
         return { id: matter.id, revision: matter.revision, ...owner,
-          reply: promise.reply, dueAt: promise.dueAt, timeZone: promise.timeZone };
+          reply: promise.reply, kind: promise.kind, dueAt: promise.dueAt, timeZone: promise.timeZone };
       });
       await lease.revalidate();
       return result;

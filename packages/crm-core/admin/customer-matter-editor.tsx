@@ -8,6 +8,7 @@ import { CreateCrmMattersSchema, ChangeCrmMatterSchema, CrmTimeZoneSchema, type 
 import { MatterTaskChoice } from "./customer-matter-tasks";
 import { MatterBusinessChoice } from "./customer-matter-business";
 import { MatterContinuationChoice } from "./customer-matter-continuation";
+import { MatterFulfillmentChoice } from "./customer-matter-fulfillment";
 import type { CrmMatterBusinessChoice } from "@rental-os/crm-core/contracts";
 import { MatterActivityChoice, type ActivityChoice } from "./customer-matter-activity";
 import { taskTimeFromZone, taskWallTime } from "./task-schedule-time";
@@ -25,17 +26,18 @@ export const actions = {
   pause_marketing: ["暂停相关营销", "Pause marketing"], release_marketing: ["解除本项营销暂停", "Release this hold"],
   resolve: ["登记解决依据", "Record resolution"], reopen: ["重新处理", "Reopen"]
 } as const;
-export const outcomeNames = { fulfilled: ["员工登记已答复", "Reply recorded by staff"], withdrawn: ["客户撤回", "Withdrawn by customer"], unfulfilled: ["未履行", "Not fulfilled"] } as const;
+export const outcomeNames = { fulfilled: ["核实承诺已履行", "Commitment fulfillment verified"], withdrawn: ["客户撤回", "Withdrawn by customer"], unfulfilled: ["未履行", "Not fulfilled"] } as const;
+export const commitmentKinds = { progress: ["回复进度", "Reply with progress"], delivery: ["完成实际交付", "Complete business delivery"] } as const;
 export const waitingNames = { customer: ["等客户", "Customer"], internal: ["等内部协作", "Internal team"],
   business_result: ["等原业务结果", "Original result"], approval: ["等批准", "Approval"] } as const;
 export const dispositionNames = { independent: ["本项可独立解决", "Independent resolution"],
   withdrawn: ["客户已撤回相关要求", "Customer withdrew this request"] } as const;
 export function matterTime(at: string, zone: string) { return taskWallTime(at, zone).replace("T", " ").replace(/:00[.]000$/, "").replace(/[.]000$/, "") + " · " + zone; }
-const blank = () => ({ request: "", expected: "", requestedBy: "", checkAt: "", promised: false, reply: "", evidence: "", dueAt: "",
+const blank = () => ({ request: "", expected: "", requestedBy: "", checkAt: "", promised: false, commitmentKind: "", reply: "", evidence: "", dueAt: "",
   kind: "", reference: "", revision: "", pause: "", pauseReason: "" });
 type Item = ReturnType<typeof blank> & { crmTask?: CrmMatterTask };
-export function MatterEditor({ edit, scope, busy, issue, disabled, onClose, onSubmit }: {
-  edit: MatterEdit; scope: CrmMatterScope; busy: boolean; issue?: string; disabled: boolean; onClose(): void; onSubmit(command: MatterCommand): Promise<void>;
+export function MatterEditor({ edit, scope, busy, issue, disabled, commitmentsAvailable, onClose, onSubmit }: {
+  edit: MatterEdit; scope: CrmMatterScope; busy: boolean; issue?: string; disabled: boolean; commitmentsAvailable: boolean; onClose(): void; onSubmit(command: MatterCommand): Promise<void>;
 }) {
   const { locale } = useLocale(), t = (cn: string, en: string) => locale === "en-US" ? en : cn;
   const row = edit.action === "create" ? undefined : edit.row, action = edit.action;
@@ -52,6 +54,8 @@ export function MatterEditor({ edit, scope, busy, issue, disabled, onClose, onSu
   const [taskFollowup, setTaskFollowup] = useState("");
   const [recipient, setRecipient] = useState(""), [replySummary, setReplySummary] = useState("");
   const [intentId, setIntentId] = useState(""), [contactId, setContactId] = useState("");
+  const [fulfillmentKind, setFulfillmentKind] = useState(row?.commitment?.kind ?? "");
+  const [fulfillment, setFulfillment] = useState<import("./customer-matter-fulfillment").MatterFulfillmentChoice>();
   const [requestId, setRequestId] = useState(""), [coreId, setCoreId] = useState(""), [objectType, setObjectType] = useState("");
   const [sourceId, setSourceId] = useState(""), [sourceRevision, setSourceRevision] = useState("");
   const [containerType, setContainerType] = useState(""), [containerId, setContainerId] = useState("");
@@ -71,7 +75,7 @@ export function MatterEditor({ edit, scope, busy, issue, disabled, onClose, onSu
     const timeZone = CrmTimeZoneSchema.parse(zone.trim());
     const time = (value: string, prior?: string) => taskTimeFromZone(value, timeZone, prior);
     const link = activity && { scope, id: activity.id, revision: activity.revision };
-    const commitment = (item: Item) => ({ reply: item.reply, evidence: item.evidence, dueAt: time(item.dueAt), timeZone });
+    const commitment = (item: Item) => ({ kind: item.commitmentKind, reply: item.reply, evidence: item.evidence, dueAt: time(item.dueAt), timeZone });
     const reference = (item: Item) => item.kind ? { kind: item.kind, reference: item.reference, revision: Number(item.revision) } : undefined;
     const original = { operationId: crypto.randomUUID(), expectedParentRevision: edit.parent, expectedRevision: row?.revision };
     if (action === "create") return CreateCrmMattersSchema.parse({ operationId: original.operationId, expectedParentRevision: edit.parent,
@@ -100,7 +104,8 @@ export function MatterEditor({ edit, scope, busy, issue, disabled, onClose, onSu
           ? { intentId: intentId.trim(), contactId: contactId.trim() || undefined } : undefined } }
       : action === "reply_confirmation" ? { replyId: row!.lastReply!.id, at: activity!.occurredAt, evidence: basis, activity: link }
       : action === "reschedule" ? { reason, agreement: basis, dueAt: time(item.dueAt), timeZone }
-      : action === "settle" ? { outcome, evidence: basis, at: activity?.occurredAt ?? time(at), activity: link }
+      : action === "settle" ? { outcome, evidence: basis, at: outcome === "fulfilled" ? fulfillment?.at : activity?.occurredAt ?? time(at),
+        activity: outcome === "fulfilled" ? undefined : link, fulfillment: outcome === "fulfilled" ? fulfillment?.input : undefined }
       : action === "pause_marketing" ? { marketingPause: { basis: item.pause, reason: item.pauseReason } }
       : action === "release_marketing" ? { evidence: basis }
       : action === "resolve" ? { evidence: basis, at: time(at), references: reviews.length ? reviews : undefined,
@@ -144,7 +149,8 @@ export function MatterEditor({ edit, scope, busy, issue, disabled, onClose, onSu
       {row?.commitment && !row.commitment.settlement && <p>{row.commitment.reply} · {matterTime(row.commitment.dueAt, row.commitment.timeZone)}</p>}
       {!["correct", "pause_marketing", "release_marketing"].includes(action) && (row && action !== "reschedule" ? <p>{t("办理时区", "Time zone")} · {zone}</p>
         : field(t("当地时区（IANA）", "Local time zone (IANA)"), zone, setZone, "text", 80))}
-      {["create", "settle", "reply", "reply_confirmation", "request_release"].includes(action) && <MatterActivityChoice scope={scope} value={activity} disabled={locked} onChange={setActivity} />}
+      {(["create", "reply", "reply_confirmation", "request_release"].includes(action) || action === "settle" && outcome !== "fulfilled")
+        && <MatterActivityChoice scope={scope} value={activity} disabled={locked} onChange={setActivity} />}
       {action === "request_link" && <>
         <p>{t("仅关联已经存在的原请求，不向岗位派单、不共享客户资料。接收状态以获权原读口为准。", "Link an existing request only. This sends no work or customer data. Reception is read from its authorized source.")}</p>
         {field(t("问题及需要核实的内容", "Question"), question, setQuestion)}
@@ -207,7 +213,8 @@ export function MatterEditor({ edit, scope, busy, issue, disabled, onClose, onSu
         {!activity && choose(t("沟通来源", "Source"), channel, setChannel, [["call", t("电话", "Call")], ["meeting", t("面谈", "Meeting")], ["message", t("消息", "Message")]])}
         {field(t("客户原话", "Customer's words"), words, setWords, "note", 1000)}
       </>}
-      {!activity && ["create", "settle", "resolve", "reply"].includes(action) && field(t("实际发生时间", "Occurred at"), at, setAt, "time")}
+      {!activity && ["create", "settle", "resolve", "reply"].includes(action) && !(action === "settle" && outcome === "fulfilled")
+        && field(t("实际发生时间", "Occurred at"), at, setAt, "time")}
       {items.map((item, index) => <div key={index} className="crm-uxd-stack">
         {action === "create" && <div className="crm-uxd-row-actions"><strong>{t("事项", "Request")} {index + 1}</strong>
           {items.length > 1 && <Button disabled={locked} onClick={() => setItems(items.filter((_, i) => i !== index))}>{t("移除此项", "Remove")}</Button>}</div>}
@@ -231,13 +238,16 @@ export function MatterEditor({ edit, scope, busy, issue, disabled, onClose, onSu
             ["uncertain", t("影响范围待核，暂停营销", "Pause pending scope review")]])}
           {item.pause && field(t("暂停依据", "Reason for hold"), item.pauseReason, pauseReason => update(index, { pauseReason }))}
         </>}
-        {action === "create" && choose(t("答复责任", "Response"), item.promised ? "yes" : "no", value => update(index, { promised: value === "yes" }),
-          [["no", t("仅记录客户请求", "Request only")], ["yes", t("本人已明确答应回复", "I committed to reply")]])}
+        {action === "create" && commitmentsAvailable && choose(t("我方明确承诺", "Our explicit commitment"), item.promised ? "yes" : "no", value => update(index, { promised: value === "yes" }),
+          [["no", t("仅记录客户请求", "Request only")], ["yes", t("本人已明确作出承诺", "I made an explicit commitment")]])}
+        {action === "create" && !commitmentsAvailable && <p>{t("当前数据版本未准备承诺分类，仍可登记请求和实际答复。", "This data version supports requests and replies. Commitment evidence requires an upgrade.")}</p>}
         {(item.promised || action === "promise") && <>
-          {field(t("本人答应回复什么", "Promised reply"), item.reply, reply => update(index, { reply }))}
+          {choose(t("本次明确承诺的结果", "Promised outcome"), item.commitmentKind, commitmentKind => update(index, { commitmentKind }),
+            Object.entries(commitmentKinds).map(([key, [cn, en]]) => [key, t(cn, en)]))}
+          {field(t("本人明确答应交付什么", "What I committed to provide"), item.reply, reply => update(index, { reply }))}
           {field(t("明确承诺的依据", "Evidence of commitment"), item.evidence, evidence => update(index, { evidence }))}
         </>}
-        {(item.promised || action === "promise" || action === "reschedule") && field(t("约定答复期限", "Agreed deadline"), item.dueAt, dueAt => update(index, { dueAt }), "time")}
+        {(item.promised || action === "promise" || action === "reschedule") && field(t("约定履行期限", "Agreed deadline"), item.dueAt, dueAt => update(index, { dueAt }), "time")}
       </div>)}
       {action === "correct" && row?.commitment && !row.commitment.settlement &&
         <p>{t("客户期望变化后，原答复承诺继续生效。双方同意改期时请另行登记改约依据。",
@@ -256,7 +266,18 @@ export function MatterEditor({ edit, scope, busy, issue, disabled, onClose, onSu
       </>}
       {["progress", "correct", "reopen", "reschedule"].includes(action) && field(clearBlocker ? t("解除阻碍的依据", "Evidence that blockers cleared")
         : action === "progress" ? t("最新进展", "Update") : t("原因", "Reason"), reason, setReason)}
-      {action === "settle" && choose(t("承诺结果", "Outcome"), outcome, setOutcome, Object.entries(outcomeNames).map(([k, labels]) => [k, labels[locale === "en-US" ? 1 : 0]]))}
+      {action === "settle" && choose(t("承诺结果", "Outcome"), outcome, value => { setOutcome(value); setFulfillment(undefined); }, Object.entries(outcomeNames).map(([k, labels]) => [k, labels[locale === "en-US" ? 1 : 0]]))}
+      {action === "settle" && outcome === "fulfilled" && row && <>
+        {!row.commitment?.kind && <>
+          <p>{t("原承诺没有交付类别，请明确本次核对的承诺类型，不从历史说明推断。", "The original commitment has no outcome type. Explicitly choose what is being verified.")}</p>
+          {choose(t("本次明确核对的承诺", "Commitment being verified"), fulfillmentKind,
+            value => { setFulfillmentKind(value); setFulfillment(undefined); }, Object.entries(commitmentKinds).map(([key, [cn, en]]) => [key, t(cn, en)]))}
+        </>}
+        {(fulfillmentKind === "progress" || fulfillmentKind === "delivery") && <MatterFulfillmentChoice key={fulfillmentKind}
+          row={row} scope={scope} kind={fulfillmentKind} disabled={locked} onChange={setFulfillment} />}
+        <p>{t("本次只核该承诺。索赔追办、其他等待、营销暂停和客户确认各自保留。", "This verifies the selected commitment. Claims, other waits, marketing holds and customer confirmation remain separate.")}</p>
+      </>}
+      {action === "settle" && outcome === "withdrawn" && <p>{t("客户撤回须引用相应原活动及修订，不登记为已履约或客户确认。", "Withdrawal requires its original activity and revision. It records neither fulfillment nor customer confirmation.")}</p>}
       {action === "reschedule" && field(t("客户同意改约的依据", "Evidence of consent"), basis, setBasis)}
       {action === "settle" && field(t("实际答复或处置依据", "Reply or evidence"), basis, setBasis)}
       {action === "release_marketing" && <>

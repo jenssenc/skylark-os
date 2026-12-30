@@ -17,6 +17,9 @@ function crmStructure() {
     return bytes.toString("utf8");
   });
   const tables = postgresStructureFromMigrations(migrations);
+  if (!tables.find(table => table.name === "crm_customer_matters")?.checks.some(check => check.name === "crm_matter_fulfillment_shape")
+    || !tables.find(table => table.name === "crm_customer_matter_versions")?.checks.some(check => check.name === "crm_matter_version_fulfillment_shape"))
+    throw new Error("CRM 固定迁移缺少承诺履约和原版依据约束");
   if (!tables.find(table => table.name === "crm_customer_matters")?.checks.some(check => check.name === "crm_matter_continuations_shape")
     || !tables.find(table => table.name === "crm_customer_matter_versions")?.checks.some(check => check.name === "crm_matter_version_continuations_shape"))
     throw new Error("CRM 固定迁移缺少另案接收及双边留版约束");

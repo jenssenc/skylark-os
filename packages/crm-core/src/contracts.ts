@@ -4,13 +4,14 @@ import { CrmIdSchema, CrmMemberIdSchema, CrmRevisionSchema, CrmTimeZoneSchema } 
 export { CrmIdSchema, CrmMemberIdSchema, CrmRevisionSchema, CrmTimeZoneSchema } from "./contract-values";
 
 export const CRM_CORE_ID = "crm";
-export const CRM_CORE_VERSION = "0.22.0";
+export const CRM_CORE_VERSION = "0.23.0";
 export const CRM_MATTER_DATA_VERSION = "0.18.0";
 export const CRM_HANDOFF_DATA_VERSION = "0.19.0";
 export const CRM_MATTER_BUSINESS_DATA_VERSION = "0.20.0";
 export const CRM_MATTER_CONTINUATION_DATA_VERSION = "0.21.0";
-export const CRM_DATA_VERSION = CRM_MATTER_CONTINUATION_DATA_VERSION;
-export const CRM_DATA_READABLE = Object.freeze({ minInclusive: "0.1.0", maxExclusive: "0.22.0" });
+export const CRM_MATTER_FULFILLMENT_DATA_VERSION = "0.22.0";
+export const CRM_DATA_VERSION = CRM_MATTER_FULFILLMENT_DATA_VERSION;
+export const CRM_DATA_READABLE = Object.freeze({ minInclusive: "0.1.0", maxExclusive: "0.23.0" });
 // CRM 首版录入币种；不表示支付渠道支持，默认币种不会改写历史金额或触发换汇。
 export const CrmCurrencySchema = z.enum(["CNY", "HKD", "USD", "EUR", "JPY", "GBP", "SGD", "AUD", "CAD", "TWD"]);
 export const CrmSettingsInputSchema = z.object({ timeZone: CrmTimeZoneSchema, defaultCurrency: CrmCurrencySchema }).strict();

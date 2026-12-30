@@ -12,14 +12,31 @@ export const columns = sql`id, "customer_id" AS "customerId", "lead_id" AS "lead
 export type Row = { id: string; revision: number | bigint; ownerId: string; customerId: string | null; leadId: string | null;
   state: string; nextAt: Date | null; promiseAt: Date | null; value: unknown };
 export const parent = (scope: CrmMatterScope) => scope.objectType === "customer" ? sql`"customer_id"=${scope.objectId}` : sql`"lead_id"=${scope.objectId}`;
+/** 旧在办履行登记缺依据时继续待核。只修正读取排序，不回写原 JSON、历史或已结事项。 */
+export function matterPromiseAt(qualified = false) {
+  const value = qualified ? sql`m.value` : sql`value`, state = qualified ? sql`m.state` : sql`state`;
+  const stored = qualified ? sql`m."promise_at"` : sql`"promise_at"`;
+  return sql`CASE WHEN ${state}='open' AND ${value}#>>'{commitment,kind}' IS NULL
+    AND ${value}#>>'{commitment,settlement,outcome}'='fulfilled'
+    AND ${value}#>'{commitment,settlement,fulfillment}' IS NULL
+    THEN (CAST(${value}#>>'{commitment,dueAt}' AS TIMESTAMPTZ) AT TIME ZONE 'UTC') ELSE ${stored} END`;
+}
+export function matterNextAt(qualified = false) {
+  return sql`LEAST(${qualified ? sql`m."next_at"` : sql`"next_at"`}, ${matterPromiseAt(qualified)})`;
+}
 export function decode(row: Row, scope: CrmMatterScope) {
   const value = CrmMatterSchema.parse(json(row.value));
   const { nextAt, promiseAt } = crmMatterDeadlines(value);
+  const legacy = value.state === "open" && value.commitment && !value.commitment.kind
+    && value.commitment.settlement?.outcome === "fulfilled" && !value.commitment.settlement.fulfillment
+    ? crmMatterDeadlines({ ...value, commitment: undefined }) : undefined;
+  const matches = (deadline: { nextAt: string | null; promiseAt: string | null }) =>
+    deadline.nextAt === (row.nextAt?.toISOString() ?? null) && deadline.promiseAt === (row.promiseAt?.toISOString() ?? null);
   if (value.scope.objectId !== scope.objectId || value.scope.objectType !== scope.objectType || value.id !== row.id
     || row.customerId !== (scope.objectType === "customer" ? scope.objectId : null) || row.leadId !== (scope.objectType === "lead" ? scope.objectId : null)
     || value.ownerId !== row.ownerId || value.revision !== Number(row.revision) || value.state !== row.state
     || (value.state === "resolved") !== Boolean(value.resolution) || value.state === "resolved" && promiseAt
-    || nextAt !== (row.nextAt?.toISOString() ?? null) || promiseAt !== (row.promiseAt?.toISOString() ?? null))
+    || !(matches({ nextAt, promiseAt }) || legacy && matches(legacy)))
     throw new CrmError("state_conflict", "事项主关联、修订或期限与原记录不一致");
   return value;
 }
