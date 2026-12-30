@@ -5,7 +5,7 @@
   <img src="packages/platform-admin/public/brand/skylark-bilingual-black.svg" alt="云雀SaaS Skylark" width="216">
 </picture>
 
-**面向自主业务 Core 协同、以 Agent 为主入口的开源多租户企业业务操作系统底座。**
+**开源多租户业务底座，提供统一管理后台和 Agent 工作台。**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/jenssenc/skylark-saas?label=Base&color=0F766E)](https://github.com/jenssenc/skylark-saas/releases/latest)
@@ -18,12 +18,12 @@
 
 ---
 
-基础模型解决通用推理问题；**云雀SaaS（Skylark SaaS）** 解决智能如何安全、受控、可核验地进入企业真实业务。
+**云雀SaaS（Skylark SaaS）** 提供租户身份、组织与角色权限、审计和事务内事件交接。Rental、CRM、多式联运和工单示例以 **Business Core（业务包）** 接入。
 
-云雀SaaS 提供零行业耦合的多租户内核（身份认证、组织 RBAC、跨 Core 对象引用、同事务可靠事件、Model Gateway 与统一前端外壳），让租赁（Rental）、CRM、多式联运／TMS、工单等垂直业务以独立 **Business Core（业务包）** 插装运行。每个安装到云雀SaaS 的 Core 同时承担两重职责：
+[Core 清单](packages/core-contracts/src/manifest.ts)要求提供 `server` 入口。`ai` 和 `admin` 可分别选装，由宿主按版本装配。
 
-1. **面向 Agent 的结构化能力扩展包** — 在企业受控配置与标准模板约束下，暴露强类型的 `read / simulate / draft / commit` 能力、领域刚性检查点与版本化审批目标。
-2. **面向人的完整业务管理 GUI** — 在同一外壳下与 Agent 主工作台并存（上方 Agent 导航、下方业务管理折叠菜单组、左上角切换 Core 与经营空间、右侧按需展开独立成果侧窗），随时支持审批、监督、手工接管或无 AI 独立运行。
+1. Core 在 [**Agent 能力**](packages/core-contracts/src/ai.ts)中按需声明 `read / simulate / draft / commit`。实际可用范围取决于宿主登记、租户配置和当前用户权限。
+2. Core 通过[公共组件与插槽](packages/platform-admin/src/core/README.md#ui-与-token-接入)提供**管理页面**。登录、导航、主题和会话由底座管理。
 
 <p align="center">
   <picture>
@@ -36,25 +36,25 @@
 
 ```mermaid
 flowchart TD
-  Actor[人与组织政策 · 目标设定、约束、审批监督与人工接管] --> Workbench[Agent 主工作台 · 目标对话与独立成果工作区]
-  Actor --> GUI[业务管理 GUI · 完整传统业务操作]
-  Workbench --> Runtime[AI Native Runtime · GoalSpec、有界 PlanGraph、恢复与交付核验]
-  Runtime --> Cap[受控能力层 · 能力发现、实时 ACL、版本化审批与 OAuth MCP]
+  Actor[当前租户成员] --> Workbench[Agent 工作台]
+  Actor --> GUI[管理后台 · 已登记的业务页面]
+  Workbench --> Runtime[选装 AI Native · 已登记的工具]
+  Runtime --> Cap[服务端校验 · 当前权限与必要审批]
   GUI --> Cap
-  Cap --> Cores[自主业务 Core · Rental / CRM / 工单 / 行业扩展包]
-  Kernel[云雀SaaS 内核 · 多租户身份、组织 RBAC、CoreObjectReference、可靠事件、Model Gateway、审计]
-  Kernel -.统一底座权威.-> Runtime
-  Kernel -.统一底座权威.-> Cap
-  Kernel -.统一底座权威.-> Cores
+  Cap --> Cores[所选业务 Core · Rental / CRM / 多式联运 / 工单示例]
+  Kernel[公共底座 · 身份、组织 RBAC、事件与审计]
+  Kernel -.提供公共服务.-> Runtime
+  Kernel -.提供公共服务.-> Cap
+  Kernel -.提供公共服务.-> Cores
 ```
 
 ### 核心工程边界
 
-- **零行业入侵与数据主权**：`platform-*` 与 `core-*` 不包含任何行业表（见[公共 schema](apps/platform-api/prisma/schema.prisma)），零 Core 即可独立编译、运行与源码导出。各 Core 独占自身 PostgreSQL 表、SQL 迁移、计价／状态规则与写库事务。
-- **引用 ≠ 权限（`CoreObjectReference`）**：[`CoreObjectReference`](packages/core-contracts/src/reference.ts) 统一跨 Core 对象寻址，但不隐式放行权限。分析态跨 Core 候选线索只读隔离，确认后才沉淀为正式 `CollaborationMapping`；每次跨 Core 读取或事件交接均实时复核源与目标双侧的成员、对象及字段 ACL。
-- **刚性护栏内的两级规划**：Core 声明关键业务的刚性检查点（如拆单／建单前必经校验与人工审批），Runtime 在企业收紧后的模板策略内生成有界 DAG（`GoalSpec` → `PlanGraph`），异常变更时仅对未执行子图做局部重规划，原位冻结已提交收据。
-- **读写冷热分层与原收据对账**：`read / simulate / draft` 走只读快照与请求级 ACL 投影，保障连续查询与右侧成果区低延迟响应；`Proposal`、Model Gateway 预算单账与 Core `commit` 严格进入 Fencing 租约、CAS、载荷哈希审批绑定与幂等原收据核对（`unknown` 只查原收据，绝不盲目重发）。
-- **独立版本锁与可选 AI**：底座与各 Core 通过 `CORE_DEPLOYMENT_LOCK` 独立升级和回退；AI Native 与 OAuth MCP 完全可选，不接通模型时传统 GUI 仍完整可用。
+- 在**零 Core** 配置下，底座可独立构建、运行和[导出源码](packages/core-contracts/README.md#单独取出底座源码)。租户和角色管理使用[公共数据模型](apps/platform-api/prisma/schema.prisma)，无需模型服务。业务表、迁移、领域规则和写入由所属 Core 负责。
+- **跨 Core 权限**由双方分别核验。[`CoreObjectReference`](packages/core-contracts/src/reference.ts) 只定位对象。[候选关联](packages/platform-contracts/src/ai-candidate-link.ts)只供分析。沿该关联提交前，须核实经人工确认且仍有效的 `CollaborationMapping` 和双方当前的成员资格、对象与字段权限。
+- **规划**采用公开的 [`GoalSpec` 和 `PlanGraph`](packages/platform-contracts/src/ai-goal-plan.ts) 描述目标和有界步骤依赖。[公共计划校验](packages/ai-native-server/src/runtime/plan-graph-replan.ts)供 CRM 核对续租计划，供 Rental 校验局部重规划。检查通过不授予执行权。[候选转正式映射](packages/ai-native-server/src/runtime/cross-core-candidate-link.ts)和[批次交付核验](packages/ai-native-server/src/runtime/goal-delivery-coordinator.ts)保留在源码内。
+- **原收据**用于核对写入结果。`draft` 可以保存草稿，正式业务提交另行办理。`draft` 和 `commit` 都须声明幂等策略和只读核对能力 `reconcileRead`。结果为 `unknown` 时只查原操作，不重发。例如，装配[CRM 委托适配器](packages/crm-ai-adapters/src/renewal-mandates.ts)后，可按原 `operationId` [查询创建收据](packages/crm-core/src/agent-goal-http.ts)。
+- AI Native 和 OAuth MCP 是宿主显式接入的**选装服务**。服务端模型调用经 Model Gateway 核验权限和预算。安装 Core 不会自动启用模型或开放 MCP 工具。
 
 ## 仓库目录结构
 
@@ -77,7 +77,7 @@ clients/
   harness-plugin                     # 客户端 MCP / Harness 接入插件
 ```
 
-当前 PostgreSQL 交付采用 L1：公共服务、所选 Core 和可选 AI/MCP 共用宿主数据库及原事务。适用宿主可通过 PostgreSQL URL 选择独立空 schema。L2/L3 的分池与跨机能力归 UB-DND 另行交付；仅修改 URL 不能视为已实现这些隔离。
+PostgreSQL 17 默认采用 L1 部署，平台、所选 Core 和选装的 AI/MCP 共用宿主数据库，可共用本地事务。部分宿主支持用 `?schema=` 选择空 schema。[Rental](apps/rental-api/README.md) 仅支持 L1。[同仓分库演练](tests/core-split-db-fault-isolation.test.cjs)在一个临时集群的独立库中核对平台、CRM 和多式联运的故障隔离与恢复。分池或跨机部署（L2/L3）仍须逐宿主装配和验证，无法仅靠修改 URL 启用。
 
 模块入口：[Core 接入手册](packages/core-contracts/README.md) · [公共服务端](packages/platform-server/README.md) · [公共后台外壳](packages/platform-admin/README.md) · [可靠事件与自动化](packages/platform-server/src/modules/automation/README.md) · [通用业务构件](packages/platform-server/src/modules/business-components/README.md) · [AI Native 服务端](packages/ai-native-server/README.md) · [MCP 服务](packages/mcp-server/README.md)。
 
@@ -109,7 +109,29 @@ npm run dev:migration-status   # 仅在核实备份且明确授权推进数据�
 npm run dev                    # Web: http://127.0.0.1:5175 | API: http://127.0.0.1:3000
 ```
 
-前端页面经 Vite HMR 热更新；契约、后端源码或迁移变更经编译与包边界校验后自动重启。从 GitHub（`zelo-core` 标签）安装的第三方 Core 按 `<Core ID>-<版本>-<SHA256>` 隔离落盘并通过部署锁装配，不覆盖 `packages/` 源码。完整环境变量与宿主说明见 [apps/platform-api](apps/platform-api/README.md)。
+前端页面经 Vite HMR 热更新。契约、后端源码或迁移变更经编译与包边界校验后自动重启。从 GitHub（`zelo-core` 标签）安装的第三方 Core 按 `<Core ID>-<版本>-<SHA256>` 隔离落盘并通过部署锁装配，不覆盖 `packages/` 源码。完整环境变量与宿主说明见 [apps/platform-api](apps/platform-api/README.md)。
+
+[Rental](apps/rental-admin/src/main.tsx) 和[组合 Web 宿主](apps/crm-admin/src/rental-collaboration-main.tsx)通过[公共登录入口](packages/platform-admin/src/application.tsx)延后加载业务模块。首次访问首页、工作台、个人资料（`/settings/profile`）或显式登录地址时，先核验会话，按需登录，再加载业务路由。租户短别名、其他深链和桌面桥接直接加载完整路由。
+
+[同仓准备器](scripts/dev-workspace.cjs)在普通开发收据中记录各组编译输入和产物摘要。处理器和内存充足时，首次准备可在依次生成三个宿主 Client 的同时编译平台合同和 Core 合同。其余编译组和已有收据的复用检查均等待三个 Client 就绪。CRM 和多式联运均需编译公共 AI 声明，普通宿主仍不启用选装 AI 运行入口。首次准备或旧收据无摘要时全量编译。后续启动和监听重建会复核源码、配置与依赖锁、Node 与 TypeScript、所选 Prisma Client 以及实际产物。某组失配时重编该组及下游。例如只改 CRM 服务端源码时，会重编 CRM 和组合 API。各组只核实际使用的配置继承链；选装配置和客户端 Markdown 仍进入完整源码快照与监听，不触发普通编译失效，其余客户端材料只影响原生客户端组。摘要核对逐件读取文件，打包仍独立保留字节快照。每次仍核全部选中包、迁移和部署锁。日志单列 Client 和输入核对的耗时，这段时间包含在编译与核对总耗时内。打包单独计时。固定发行和选装 AI 候选仍按各自流程独立构建。
+
+普通源码 API 完成监听并复核当前子进程、部署锁和编译输入后，输出 `zelo-source-api-ready`。`elapsedMs` 用单调时钟计时，首次从准备开始，重建从该批首个文件监听回调开始，含防抖、旧进程排空、编译、打包和启动。只在摘要复核中发现变更时，`t0` 标为 `input-recheck`，从这次复核起算。`startupMs` 单列等待子进程监听的时间。编辑器保存、健康请求及登录完成时间须另测。
+
+完成同仓 `npm run dev:prepare` 后，`npm run test:payment-provider-currency`、`npm run test:tenant-integration-default`、`npm run test:integration-connectivity` 和 `npm run test:saas-subscription` 分别核对收单币种、原商户与文件依赖、离线探针和订阅。
+
+`node --test tests/rental-coupling.test.cjs` 需要首父提交。[同仓检查](tests/rental-coupling.test.cjs)按文件与目标比较 Rental 公共表静态访问和旧 AI 兼容导入的增量，并核对公共平台与 AI Native 源码的反向导入、`tests/` 下的测试和夹具对退役宿主的直接依赖。模块导入检查只识别字面量路径。历史 Git 原件和独立组合夹具里的路径参数不代表当前宿主已通过回归。
+
+完成同仓 `npm run dev:prepare` 并准备本机 PG17 工具后，`npm run test:saas-foundation` 运行[同仓恢复与租户回归](tests/pg17-workspace-restore.test.cjs)。它自行新建和清理独占集群，分别恢复零 Core、Rental、Rental 选装 AI 和三 Core。单 Rental 还原后通过[真实宿主](tests/fixtures/rental-access.cjs)检查开户、首次改密、撤销空间授权、重置管理员密码和冻结租户。普通 Rental 与三 Core 副本还会检查[库存争抢、退款并发及迟到收款](tests/helpers/rental-pg17-contention.cjs)。
+
+三个含 Rental 的组合都检查[订单附件和读取权限](tests/fixtures/rental-attachment.cjs)。[选装 AI 样本](tests/fixtures/rental-ai-in-flight.cjs)还按原键核对公共和兼容仓储返回的同一订单、批准消费、已结用量和未决预留。演练使用合成数据，不调用模型、访问业务库或办理真实收退款。增量只覆盖同仓 MM 迁移，旧发行升级需要单独验证。
+
+[退役宿主用例](tests/legacy-checkout)按原相对目录保留为只读文本。旧整库流程、内存租户、原宿主打包和旧本地 Prisma 生成器依赖各自版本的宿主与工具，不能在当前树执行。旧版断言可追溯到[归档前的文件](https://github.com/jenssenc/skylark-saas/tree/55b679071c8b4c4d813f681597071bac0af70377/tests)。恢复单项验证时应先核当前消费者与数据来源，历史结果不计入现行覆盖。AI 历史索引只读原提交的本地 Git 对象，浅检出缺少对象会报错。独立 Rental 的 MCP 身份检查仍需显式指定[配套源码](tests/fixtures/mcp/original-identity.cjs)。
+
+`node --test tests/core-split-db-fault-isolation.test.cjs` 依赖 PATH 中的 PG17 工具和同仓构建。它在单个临时集群中分库应用平台、CRM 和多式联运的迁移，验证 CRM 故障期间的隔离、恢复后附件撤权及平台不可用时的拒绝行为。缺少工具会报错，演练不使用外部数据库连接。
+
+同仓准备完成后，`node --test tests/rental-workspace-clients.test.cjs` 构建 [独立 Rental 后台](apps/rental-admin)、[商户官网](apps/tenant-website)、[企业门户](apps/enterprise-portal)、[客户小程序](apps/miniprogram) 和 [员工小程序](apps/staff-miniprogram)。后台与 PG17 恢复演练复用[同一归档生成的单 Rental 部署锁](tests/helpers/rental-workspace-deployment.cjs)。两个小程序仅供本地预览。五端离线构建不覆盖实页、微信审核、真实交易或正式发布。
+
+[同仓 CI](.github/workflows/rental-development-ci.yml) 设置 `RENTAL_WORKSPACE_VERIFY_IMAGES=1`，用本次提交和同一部署锁构建临时 API、Web 镜像，核对镜像 ID、标签和文件摘要。它在[四组 PG17 恢复](tests/helpers/pg17-workspace-restore.cjs)中的普通单 Rental 副本上启动这对镜像，经 HTTPS 核对首页和平台首次登录，再用镜像内的 Rental 仓储[回读原收据](tests/fixtures/rental-image-readback.cjs)。订单读取不经过商户界面。测试使用隔离网络、一次性证书和本地套接字，结束后移除临时资源，不推送镜像。
 
 ### macOS 启动
 
@@ -142,10 +164,10 @@ npm run export:platform -- --repo . --repository https://github.com/jenssenc/sky
 
 ## 验证与兼容约定
 
-日常主线 CI 使用触发提交的完整 SHA，覆盖零 Core、公共 AI、工单 AI/MCP、同仓三 Core 的 PG17 宿主和四个客户端入口。固定独立 Rental 组合与跨正式 PG17 Release 升级通过手动工作流参数选择，继续核验完整 SHA、版本、Tag、真实 Release 和原迁移。[底座与发行升级](.github/workflows/zelo-platform-ci.yml) · [同仓与固定双仓宿主](.github/workflows/rental-development-ci.yml) · [客户端入口](.github/workflows/zelo-client-ci.yml)
+日常主线 CI 使用触发提交的完整 SHA，覆盖零 Core、公共 AI、工单 AI/MCP、同仓三 Core 的 PG17 宿主和五个 Rental 客户端入口。固定独立 Rental 组合与跨正式 PG17 Release 升级通过手动工作流参数选择，继续核验完整 SHA、版本、Tag、真实 Release 和原迁移。[底座与发行升级](.github/workflows/zelo-platform-ci.yml) · [同仓与固定双仓宿主](.github/workflows/rental-development-ci.yml) · [客户端入口](.github/workflows/zelo-client-ci.yml)
 
 - **静态与构建校验**：`npm run lint` · `npm run build` · `npm run contract:validate` · `npm run dto:validate` · `node scripts/check-selected-prisma-types.cjs --mode <platform|rental|rental-ai>` · 独立打包与部署规程见 [scripts/ops/deployment](scripts/ops/deployment/README.md)。
-- **发行与包名兼容**：内部 workspace 包作用域与部署锁元数据保持既有兼容约定，保障存量安装与独立升级（详见[稳定发行来源](packages/core-contracts/README.md#stable-release-source)）。
+- 底座与 Core 沿用 `@rental-os` 包作用域，**分别维护版本**。`CORE_DEPLOYMENT_LOCK` 固定所选组合。[升级预检](packages/core-contracts/src/update.ts)按当前锁核对[发行来源](packages/core-contracts/README.md#stable-release-source)、版本和迁移记录，只支持向前升级。回退须另行验证数据兼容性和恢复方案。
 
 ## 贡献、安全与许可
 

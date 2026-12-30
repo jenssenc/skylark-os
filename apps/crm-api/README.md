@@ -64,6 +64,10 @@ API通过[所选参加者装配](src/automation-participants.ts)登记同一锁�
 
 ## 可选 Rental 服务协作
 
+[单 CRM 构建](tsconfig.json)不编译其他 Core 的协作入口。普通组合只加载所选业务适配器。[AI 组合](tsconfig.rental-collaboration-ai.json)另含 CRM 和多式联运的 AI 适配器，由[宿主登记表](../../scripts/rental-host-lock.cjs)按同一批 Core 选择。未选多式联运时，编译和运行依赖检查都不要求运输巡检包。
+
+普通和 AI 组合均在部署锁选中 CRM、[CRM 适配器](src/crm-collaboration-core.ts)核对固定包后，才将[平台事实端口](src/crm-platform-data.ts)绑定到宿主原数据库事务。Rental＋多式联运组合不加载 CRM 适配器，也不需要 CRM 包的类型声明。
+
 [rental-collaboration.ts](src/rental-collaboration.ts)是普通协作入口，[共享宿主](src/rental-collaboration-host.ts)沿 Rental 唯一 Auth/Guard/Client 和绑定事务实例装配实际选择的 Core。当前支持 Rental＋CRM、Rental＋多式联运及三 Core 组合；默认单 CRM 不导入 Rental。CRM 与多式联运分别通过[CRM 选择器](src/crm-host-selection.ts)和[多式联运选择器](src/multimodal-host-selection.ts)加载，未选中时不读取其实现或登记其 HTTP。显式安装同源 `@rental-os/rental-api`、`@rental-os/rental-core` 后使用：
 
 ```powershell

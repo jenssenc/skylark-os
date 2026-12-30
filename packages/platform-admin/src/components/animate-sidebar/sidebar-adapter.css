@@ -28,8 +28,8 @@
   background: color-mix(in oklab, var(--rental-shell-foreground) 22%, transparent);
 }
 .app-frame-stage[data-sidebar-resizing] { user-select: none; cursor: col-resize; }
-/* Brand/search and mode controls stay outside the menu's only scroll region. */
-.rental-sidebar-colors :is([data-sidebar="header"], [data-sidebar="footer"], .operator-mode-switch) { flex-shrink: 0; }
+/* Header and footer stay outside the menu's only scroll region. */
+.rental-sidebar-colors :is([data-sidebar="header"], [data-sidebar="footer"]) { flex-shrink: 0; }
 /* Remove inherited prose-list margin; the footer's native inset owns bottom spacing. */
 .rental-sidebar-colors [data-sidebar="footer"] > [data-sidebar="menu"] { margin-block: 0; }
 /* The native menu content is the only scroll owner; theme its platform chrome here. */

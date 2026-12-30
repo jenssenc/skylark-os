@@ -5,10 +5,14 @@ import type { Prisma, PrismaClient, AiTaskStatus } from '@prisma/client';
 import { z } from 'zod';
 import type { AiTaskPreparationDefinition, AiTaskRunnerLease, AiTaskRunnerPlan, AiTaskRunnerTaskMetadata } from '@rental-os/platform-server/ai-runtime';
 import { requestFingerprint } from '@rental-os/platform-contracts/request-fingerprint';
-import { isAiGoalPlan, isAiGoalPlanBoundToRun, type AiGoalPlanDraft } from '@rental-os/platform-contracts/ai-goal-plan';
+import type { AiGoalPlanDraft } from '@rental-os/platform-contracts/ai-goal-plan';
 import { isStrictAiTaskTransactionBoundary, type AiTaskTransactionBoundary } from '../../task-transactions';
 import { AiTaskExecutionBudgetError, isRecoveryTimeLease } from '../task-execution-budget.ports';
 import type { AiTaskExecutionScopeSource } from './task-execution-budget.repository';
+
+import { aiTaskRunPlanSchema, taskRunPlanProofSchema as planProofSchema, prepareTaskRunPlanValue,
+  authorizeTaskRunPlanValue, readTaskRunPlanProof, readSavedTaskRunPlanValue, serializeTaskRunPlanValue } from './task-run-plan-values';
+export { aiTaskRunnerLimitsSchema, isAiTaskRunPlanBounded, aiTaskRunPlanObjectSchema, aiTaskRunPlanSchema } from './task-run-plan-values';
 
 type Db = Pick<PrismaClient, '$transaction' | 'aiTask' | 'aiRun' | 'aiTaskRunPlan' | 'aiTaskInputRequest' | 'aiTaskInputReceipt'>;
 type Tx = Prisma.TransactionClient;
@@ -18,19 +22,6 @@ const denied = () => new AiTaskExecutionBudgetError('AI_ACCESS_DENIED');
 const conflict = () => new AiTaskExecutionBudgetError('AI_REVISION_CONFLICT');
 const id = z.string().min(1).max(191).regex(/^[A-Za-z0-9][A-Za-z0-9._:-]*$/u);
 
-export const aiTaskRunnerLimitsSchema = z.object({ maxSteps: z.number().int().min(1).max(1000), maxCalls: z.number().int().min(1).max(1000), maxConcurrent: z.literal(1),
-  maxTotalMs: z.number().int().min(1).max(86400000), maxStepMs: z.number().int().min(1).max(86400000), maxOutputBytes: z.number().int().min(1).max(16777216) }).strict();
-export function isAiTaskRunPlanBounded(plan: Pick<AiTaskRunnerPlan, 'steps' | 'limits'>) {
-  return plan.steps.length <= plan.limits.maxSteps && plan.limits.maxStepMs <= plan.limits.maxTotalMs
-    && new Set(plan.steps.map(step => step.registrationRef)).size === plan.steps.length;
-}
-export const aiTaskRunPlanObjectSchema = z.object({ taskId: id.max(36), runId: id.max(36), taskRevision: z.number().int().min(1).max(4294967294),
-  steps: z.array(z.object({ registrationRef: id, operation: z.enum(['readonly', 'idempotent', 'external_unknown']), toolCode: id, toolVersion: id }).strict()).max(1000),
-  limits: aiTaskRunnerLimitsSchema, goalPlan: z.custom<AiGoalPlanDraft>(isAiGoalPlan).optional()
-}).strict();
-export const aiTaskRunPlanSchema = aiTaskRunPlanObjectSchema.refine(isAiTaskRunPlanBounded).refine(isAiGoalPlanBoundToRun);
-
-const planProofSchema = z.object({ authorityHash: z.string().regex(/^[a-f0-9]{64}$/u), policyVersion: id.max(64), expiresAt: z.string().datetime({ offset: true }) }).strict();
 export interface TaskRunPlanAuthority {
   /** Check the published plan; a supplied Native owns every read for this check. */
   authorize(plan: Readonly<AiTaskRunnerPlan>, lease: Readonly<AiTaskRunnerLease>, tx?: Tx): Promise<z.infer<typeof planProofSchema>>;
@@ -114,6 +105,14 @@ export async function readOriginalPreparationOrigin(database: Pick<Db, 'aiRun' |
     return original;
 }
 
+/** Original independent-host lineage read. No public observation/Native is
+ * selected, including when the owning host uses strict write participation. */
+export function readIndependentTaskPreparationOrigin(database: Parameters<typeof readOriginalPreparationOrigin>[0],
+  authority: TaskRunPlanAuthority, controlResourceOrigin: AiTaskControlResourceOrigin | undefined,
+  definition: AiTaskPreparationDefinition, lease: AiTaskRunnerLease, scopeId: string) {
+  return readOriginalPreparationOrigin(database, authority, controlResourceOrigin, false, definition, lease, scopeId);
+}
+
 type PlanRead = (lease: AiTaskRunnerLease, native: Tx, task?: AiTaskRunnerTaskMetadata) => Promise<{
   scopeId: string; plan: AiTaskRunnerPlan; origin: AiTaskRunnerPlan;
 }>;
@@ -186,13 +185,8 @@ export class TaskRunPlanRepository<Database extends Db = Db> {
       }) });
   }
 
-  private async authorize(plan: AiTaskRunnerPlan, lease: AiTaskRunnerLease, transaction?: Tx) {
-    const native = this.nativeScope ? transaction : undefined;
-    if (plan.goalPlan) {
-      if (!this.planAuthority.authorizeGoalPlan) throw unavailable();
-      await this.planAuthority.authorizeGoalPlan(structuredClone(plan), structuredClone(lease), transaction);
-    }
-    return this.planAuthority.authorize(structuredClone(plan), structuredClone(lease), native);
+  private authorize(plan: AiTaskRunnerPlan, lease: AiTaskRunnerLease, transaction?: Tx) {
+    return authorizeTaskRunPlanValue(this.planAuthority, this.nativeScope, plan, lease, transaction);
   }
 
   protected async access(lease: AiTaskRunnerLease, mode: RunAccess = 'work', transaction?: Tx) {
@@ -500,37 +494,25 @@ export class TaskRunPlanRepository<Database extends Db = Db> {
 
   async savePlan(value: AiTaskRunnerPlan, lease: AiTaskRunnerLease,
     publishInputs?: (tx: Tx, scopeId: string) => Promise<void>) {
-    let plan = aiTaskRunPlanSchema.parse(structuredClone(value)); lease = structuredClone(lease);
-    if (this.planAuthority.prepareGoalPlan) {
-      const goalPlan = await this.planAuthority.prepareGoalPlan(plan, lease);
-      if (plan.goalPlan && requestFingerprint(plan.goalPlan) !== requestFingerprint(goalPlan ?? null)) throw conflict();
-      if (goalPlan) plan = aiTaskRunPlanSchema.parse({ ...plan, goalPlan });
-    }
+    const prepared = await prepareTaskRunPlanValue(value, lease, this.planAuthority), plan = prepared.plan;
+    lease = prepared.lease;
     if (plan.taskId !== lease.taskId || plan.runId !== lease.runId || publishInputs && !this.nativeScope) throw denied();
-    const proof = planProofSchema.parse(await this.authorize(plan, lease));
-    if (Date.parse(proof.expiresAt) <= this.wall().getTime()) throw denied();
+    const proof = readTaskRunPlanProof(await this.authorize(plan, lease), () => this.wall());
     return this.locked(lease, async (tx, access) => {
       const key = { scopeId: access.scopeId, taskId: lease.taskId, runId: lease.runId };
       const hash = requestFingerprint(plan);
       const prior = await tx.aiTaskRunPlan.findUnique({ where: { scopeId_taskId_runId: key } });
       if (prior && (prior.planHash !== hash || prior.authorityHash !== proof.authorityHash || prior.policyVersion !== proof.policyVersion)) throw conflict();
-      const current = planProofSchema.parse(await this.authorize(plan, lease, tx));
-      if (current.authorityHash !== proof.authorityHash || current.policyVersion !== proof.policyVersion || Date.parse(current.expiresAt) <= this.wall().getTime()) throw denied();
+      readTaskRunPlanProof(await this.authorize(plan, lease, tx), () => this.wall(), proof);
       if (!prior) {
-        // Validate the exact JSON persisted by Prisma. Domain interfaces stay
-        // closed, and serialization cannot silently change the original hash.
-        const payload: Prisma.InputJsonObject = JSON.parse(JSON.stringify(plan));
-        aiTaskRunPlanSchema.parse(payload);
-        if (requestFingerprint(payload) !== hash) throw conflict();
+        const payload = serializeTaskRunPlanValue(plan, hash);
         const task = await tx.aiTask.updateMany({ where: { AND: [access.taskWhere, { revision: plan.taskRevision, cancelRequestedAt: null }] }, data: { revision: plan.taskRevision } });
         if (task.count !== 1) throw conflict();
         await publishInputs?.(tx, access.scopeId);
         await tx.aiTaskRunPlan.create({ data: { ...key, planHash: hash, authorityHash: proof.authorityHash, policyVersion: proof.policyVersion, payload } });
       }
       if (this.nativeScope) {
-        const final = planProofSchema.parse(await this.authorize(plan, lease, tx));
-        if (final.authorityHash !== proof.authorityHash || final.policyVersion !== proof.policyVersion
-          || Date.parse(final.expiresAt) <= this.wall().getTime()) throw denied();
+        readTaskRunPlanProof(await this.authorize(plan, lease, tx), () => this.wall(), proof);
       }
       return { planHash: hash, replayed: prior !== null };
     });
@@ -617,17 +599,13 @@ export class TaskRunPlanRepository<Database extends Db = Db> {
   protected async currentPlan(db: Pick<PrismaClient, 'aiTaskRunPlan'>, lease: AiTaskRunnerLease, scopeId: string, originalOnly = false, transaction?: Tx) {
     const row = await db.aiTaskRunPlan.findUnique({ where: { scopeId_taskId_runId: { scopeId, taskId: lease.taskId, runId: lease.runId } } });
     if (!row) throw unavailable();
-    if (row.scopeId !== scopeId || row.taskId !== lease.taskId || row.runId !== lease.runId
-      || !/^[a-f0-9]{64}$/u.test(row.authorityHash) || !id.max(64).safeParse(row.policyVersion).success) throw denied();
-    const plan = aiTaskRunPlanSchema.parse(structuredClone(row.payload));
-    if (plan.taskId !== lease.taskId || plan.runId !== lease.runId || requestFingerprint(plan) !== row.planHash) throw denied();
+    const plan = readSavedTaskRunPlanValue(row, lease, scopeId);
     // The saved plan was authorized before publication. Reconciliation reads
     // that immutable provenance under current owner/action/lease checks; a
     // closed or replaced *new execution* policy must not erase old debt.
     // Only normal execution/capture reauthorizes a fresh plan here.
     if (!originalOnly) {
-      const proof = planProofSchema.parse(await this.authorize(plan, lease, transaction));
-      if (proof.authorityHash !== row.authorityHash || proof.policyVersion !== row.policyVersion || Date.parse(proof.expiresAt) <= this.wall().getTime()) throw denied();
+      readTaskRunPlanProof(await this.authorize(plan, lease, transaction), () => this.wall(), row);
     }
     return plan;
   }

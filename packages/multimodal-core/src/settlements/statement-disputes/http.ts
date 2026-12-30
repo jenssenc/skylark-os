@@ -12,23 +12,23 @@ const base = { audience: "operator", purpose: "business", startsNewBusiness: fal
 const self = { ...base, audience: "client", permission: "settlements:self" } as const;
 export const STATEMENT_DISPUTE_HTTP = {
   statementLineReview: { ...base, method: "GET", path: "enterprises/:enterpriseId/settlements/statements/:recordId/line-review", permission: "settlements:read",
-    summary: "读取原账单逐行认可、异议及往返历史，可带当前付款余额", params: record, query: StatementDisputeHistoryQuery, response: StatementDisputeView },
+    summary: "读取原账单逐行认可、异议及往返历史，可带当前付款余额", params: record, query: StatementDisputeHistoryQuery, response: StatementDisputeView as typeof StatementDisputeView },
   statementVersionExport: { ...base, method: "GET", path: "enterprises/:enterpriseId/settlements/statements/:recordId/line-review/export", permission: "settlements:read",
-    summary: "导出指定原账单版本、观察截止及本账单付款余额", params: record, query: StatementVersionExportQuery, response: SettlementExportSchema },
+    summary: "导出指定原账单版本、观察截止及本账单付款余额", params: record, query: StatementVersionExportQuery, response: SettlementExportSchema as typeof SettlementExportSchema },
   decideStatementLines: { ...base, method: "POST", path: "enterprises/:enterpriseId/settlements/statements/:recordId/line-review/decisions", permission: "settlements:reconcile",
-    summary: "按原外部凭据逐行登记对方认可及异议", params: record, body: DecideStatementLines, response: StatementDisputePublicReceipt },
+    summary: "按原外部凭据逐行登记对方认可及异议", params: record, body: DecideStatementLines, response: StatementDisputePublicReceipt as typeof StatementDisputePublicReceipt },
   respondStatementLines: { ...base, method: "POST", path: "enterprises/:enterpriseId/settlements/statements/:recordId/line-review/responses", permission: "settlements:reconcile",
-    summary: "责任财务逐行维持解释或关联原账真实冲减", params: record, body: RespondStatementLines, response: StatementDisputePublicReceipt },
+    summary: "责任财务逐行维持解释或关联原账真实冲减", params: record, body: RespondStatementLines, response: StatementDisputePublicReceipt as typeof StatementDisputePublicReceipt },
   applyStatementResolution: { ...base, method: "POST", path: "enterprises/:enterpriseId/settlements/statements/:recordId/line-review/resolution", permission: "settlements:confirm",
-    summary: "核准原双方确认账单处理结果或真实零额撤回", params: record, body: ApplyStatementResolution, response: StatementDisputePublicReceipt },
+    summary: "核准原双方确认账单处理结果或真实零额撤回", params: record, body: ApplyStatementResolution, response: StatementDisputePublicReceipt as typeof StatementDisputePublicReceipt },
   statementLineReviewReceipt: { ...base, purpose: "original_receipt", method: "GET", path: "enterprises/:enterpriseId/settlements/statement-reviews/operations/:operationId", permission: "settlements:read",
-    summary: "只读本人当次逐行对账原收据", params: enterprise.extend({ operationId: SettlementId }).strict(), response: StatementDisputeReceiptLookup },
+    summary: "只读本人当次逐行对账原收据", params: enterprise.extend({ operationId: SettlementId }).strict(), response: StatementDisputeReceiptLookup as typeof StatementDisputeReceiptLookup },
   customerStatementLineReview: { ...self, method: "GET", path: "enterprises/:enterpriseId/customers/:customerId/finance/statements/:recordId/line-review",
-    summary: "读取本方原账单逐行金额及财务答复，可带当前付款余额", params: customer, query: StatementDisputeHistoryQuery, response: StatementDisputeView },
+    summary: "读取本方原账单逐行金额及财务答复，可带当前付款余额", params: customer, query: StatementDisputeHistoryQuery, response: StatementDisputeView as typeof StatementDisputeView },
   decideCustomerStatementLines: { ...self, method: "POST", path: "enterprises/:enterpriseId/customers/:customerId/finance/statements/:recordId/line-review/decisions",
-    summary: "当前客户财务逐行认可或再次提出真实异议", params: customer, body: DecideStatementLines, response: StatementDisputePublicReceipt },
+    summary: "当前客户财务逐行认可或再次提出真实异议", params: customer, body: DecideStatementLines, response: StatementDisputePublicReceipt as typeof StatementDisputePublicReceipt },
   customerStatementLineReviewReceipt: { ...self, purpose: "original_receipt", method: "GET", path: "enterprises/:enterpriseId/customers/:customerId/finance/statement-reviews/operations/:operationId",
-    summary: "只读本人当次逐行对账原收据", params: enterprise.extend({ customerId: SettlementId, operationId: SettlementId }).strict(), response: StatementDisputeReceiptLookup }
+    summary: "只读本人当次逐行对账原收据", params: enterprise.extend({ customerId: SettlementId, operationId: SettlementId }).strict(), response: StatementDisputeReceiptLookup as typeof StatementDisputeReceiptLookup }
 } as const satisfies Readonly<Record<string, SubdomainHttpRoute>>;
 function numericQuery(input: unknown) {
   if (!input || typeof input !== "object" || Array.isArray(input)) return input;

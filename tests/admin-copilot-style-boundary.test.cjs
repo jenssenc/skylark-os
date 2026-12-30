@@ -11,7 +11,7 @@ const root = path.resolve(__dirname, '..');
 // 退役宿主沿删除前的固定 Git 对象核验原归档与兼容出口。
 const legacySourceCommit = '322c9d43cce484296da025404b11e298525029cd';
 const read = file => file.startsWith('apps/admin/')
-  ? execFileSync('git', ['show', `${legacySourceCommit}:${file}`], { cwd: root, encoding: 'utf8' })
+  ? execFileSync('git', ['show', `${legacySourceCommit}:${file}`], { cwd: process.env.AI_ADMIN_HISTORY_ROOT || root, encoding: 'utf8' })
   : fs.readFileSync(path.join(root, file), 'utf8');
 function load(file, name) {
   const ast = ts.createSourceFile(file, read(file), ts.ScriptTarget.Latest, true);
@@ -25,7 +25,62 @@ function load(file, name) {
   return exports;
 }
 
+function checkWorkspaceBoundary() {
+  const platform = 'packages/platform-admin/src';
+  const assistant = 'packages/rental-core/admin/assistant';
+  const base = postcss.parse(read(platform + '/base.css'));
+  base.walkRules(rule => assert.doesNotMatch(rule.selector, /[.](?:asp-|copilot-|operator-|ai-operator-)/u,
+    'workspace surfaces cannot depend on a particular assistant or its archive'));
+  const padding = base.nodes.flatMap(node => node.type === 'atrule' ? node.nodes ?? [] : [node])
+    .filter(node => node.type === 'rule' && node.selector === '.app-content')
+    .map(node => node.nodes.find(decl => decl.prop === 'padding')?.value);
+  assert.deepEqual(padding, [
+    'var(--rental-layout-page-top-gap) var(--space-6) var(--space-6)',
+    'var(--rental-layout-page-top-gap) var(--space-4) var(--space-4)',
+  ], 'ordinary content keeps one top gap at both widths');
+  for (const file of ['ai-operator/ai-operator.css', 'ai-operator/archive-adapter.css', 'copilot/copilot.css']) {
+    postcss.parse(read(assistant + '/' + file)).walkRules(rule => {
+      assert.doesNotMatch(rule.selector, /[.](?:app-(?:workspace|content)|content-canvas|workspace-|rental-|arc-|asp-page-column)|\[data-(?:slot|collapsible|sidebar)\b/u, file);
+    });
+  }
+  for (const file of ['-shell.tsx', '/ai-operator/AiOperatorPage.tsx', '/ai-operator/AiOperatorNavigation.tsx',
+    '/ai-operator/AgentWorkbenchChat.tsx', '/ai-operator/NativeOperatorWorkspace.tsx', '/ai-operator/capabilities.ts',
+    '/copilot/CopilotProvider.tsx', '/copilot/CopilotLayout.tsx']) {
+    assert.doesNotMatch(read(assistant + file), /platform-admin\/source\/|@animate-ui\/|@\/registry\/|asp-page-column|workspace-copilot-entry|rental-sidebar-/u, file);
+  }
+}
+
+function checkMenuCapture() {
+  const file = 'packages/platform-admin/src/components/workspace/WorkspaceContextMenu.tsx';
+  const { outputText } = ts.transpileModule(read(file), {
+    fileName: file, compilerOptions: { jsx: ts.JsxEmit.ReactJSX, module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  });
+  const exports = {};
+  vm.runInNewContext(outputText, { exports, require });
+  const { ContextMenu } = require('@animate-ui/react/primitives/base-ui/context-menu');
+  const record = {}, column = require('react').createElement('main');
+  for (const inert of [false, true]) {
+    const menu = exports.WorkspaceContextMenu({ children: column, inert, open: true, onOpenChange: () => {},
+      label: 'Record', items: [], captureTarget: node => { assert.ok(!inert); return node === record; } });
+    const [trigger, portal] = menu.props.children;
+    assert.equal(trigger.type, ContextMenu.Trigger);
+    assert.equal(portal.type, ContextMenu.Portal);
+    assert.equal(trigger.props.children, column, 'keep one live header and body');
+    assert.equal(trigger.props.render.props.inert, inert);
+    assert.equal(menu.props.open, !inert);
+    for (const capture of [trigger.props.onContextMenuCapture, trigger.props.onTouchStartCapture]) {
+      for (const target of [record, null]) {
+        let stopped = false;
+        capture({ target, stopPropagation() { stopped = true; }, preventDefault: () => assert.fail('native menu cancelled') });
+        assert.equal(stopped, inert || target !== record, 'only eligible records reach the menu');
+      }
+    }
+  }
+}
+
 (async () => {
+  checkWorkspaceBoundary();
+  checkMenuCapture();
   const file = 'packages/rental-core/admin/assistant/copilot/archive/ai-side-panel/side-panel.css';
   // The archive manifest records LF source bytes; Windows checkouts may use CRLF.
   const source = read(file).replaceAll('\r\n', '\n');

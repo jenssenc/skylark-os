@@ -21,7 +21,7 @@ type ModelRelations = ReadonlyMap<string, ReadonlyMap<string, string>>;
 export type AiBodyStorageMetadata = { readonly datamodel: { readonly models: readonly {
   readonly name: string; readonly fields: readonly { readonly name: string; readonly kind: string; readonly type: string }[];
 }[] } };
-const nativeClients = new WeakMap<object, { native: object; codec: AiBodyStorageCodec; relations: ModelRelations;
+const nativeClients = new WeakMap<object, { marker: symbol; native: object; codec: AiBodyStorageCodec; relations: ModelRelations;
   bind<C extends object>(client: C): C }>();
 const definitions: Record<string, Definition> = {
   aiTaskActionInput: { keys: ['scopeId', 'taskId', 'id'], paths: ['payload'] },
@@ -252,7 +252,8 @@ function decodeRows(relations: ModelRelations, codec: AiBodyStorageCodec, model:
 
 /** This view is injected only into AI factories. Original Core/Auth/logging
  * keep their existing client; metadata reads do not require a body key. */
-function createAiBodyStorageView<T extends object>(db: T, codec: AiBodyStorageCodec, metadata?: AiBodyStorageMetadata): T {
+function createAiBodyStorageView<T extends object>(marker: symbol, db: T, codec: AiBodyStorageCodec, metadata?: AiBodyStorageMetadata): T {
+  if (nativeClients.has(db)) throw unavailable();
   // A transaction inherits this view's exact model graph. No process-wide DMMF
   // can leak another selected Client's relations into encryption or decoding.
   const relations = modelRelations(db, metadata);
@@ -262,7 +263,7 @@ function createAiBodyStorageView<T extends object>(db: T, codec: AiBodyStorageCo
     if (existing) return existing as C;
     const models = new Map<PropertyKey, object>();
     const proxy = new Proxy(client, { get(target, key) {
-      if (key === AI_BODY_STORAGE) return codec;
+      if (key === marker) return codec;
       const member: unknown = Reflect.get(target, key);
       if (key === '$transaction' && typeof member === 'function') return (callback: unknown, options?: unknown) => {
         if (typeof callback !== 'function') throw unavailable();
@@ -296,25 +297,41 @@ function createAiBodyStorageView<T extends object>(db: T, codec: AiBodyStorageCo
       } });
       models.set(key, delegate); return delegate;
     } });
-    clients.set(client, proxy); nativeClients.set(proxy, { native: client, codec, relations, bind: wrap }); return proxy;
+    clients.set(client, proxy); nativeClients.set(proxy, { marker, native: client, codec, relations, bind: wrap }); return proxy;
   };
   return wrap(db);
 }
 
-export function createAiBodyStorageDatabase<T extends object>(db: T, cipher: AiBodyCipher, metadata?: AiBodyStorageMetadata): T {
-  return createAiBodyStorageView(db, new AiBodyStorageCodec(cipher), metadata);
+/** Each host owns its marker. A view from another host or codec must never be
+ * mistaken for an unprotected legacy store, even inside the same transaction. */
+export function createAiBodyStorageHost(marker: symbol) {
+  if (typeof marker !== 'symbol') throw unavailable();
+  return Object.freeze({
+    createAiBodyStorageDatabase<T extends object>(db: T, cipher: AiBodyCipher, metadata?: AiBodyStorageMetadata): T {
+      return createAiBodyStorageView(marker, db, new AiBodyStorageCodec(cipher), metadata);
+    },
+    bindAiBodyStorageTransaction<T extends object>(db: object, transaction: T): T {
+      return bindTransaction(marker, db, transaction);
+    },
+    protectAiBodyStorageRows(db: PrismaClient, input: AiBodyProtectionPage) {
+      return protectRows(marker, db, input);
+    }
+  });
 }
+export const { createAiBodyStorageDatabase, bindAiBodyStorageTransaction, protectAiBodyStorageRows } =
+  createAiBodyStorageHost(AI_BODY_STORAGE);
 
 /** Original Core transactions arrive from its unchanged PrismaService. Bind
  * only the AI participant's view to this SAME transaction and codec; never
  * start/nest a transaction or copy data. Legacy explicitly plain internal
  * stores retain their original view; all standard AI providers use the codec. */
-export function bindAiBodyStorageTransaction<T extends object>(db: object, transaction: T): T {
+function bindTransaction<T extends object>(marker: symbol, db: object, transaction: T): T {
   const current = nativeClients.get(db);
   if (!current) {
-    if (Reflect.get(db, AI_BODY_STORAGE) !== undefined) throw unavailable();
+    if (Reflect.get(db, marker) !== undefined) throw unavailable();
     return transaction;
   }
+  if (current.marker !== marker) throw unavailable();
   const bound = nativeClients.get(transaction);
   if (bound) {
     if (bound.codec !== current.codec) throw unavailable();
@@ -332,14 +349,15 @@ export type AiBodyStorageCursor = { id: string } | { taskId: string; cursor: str
  * current workspace or independent platform scope/check; no body leaves this port, no hash or
  * lifecycle is rewritten, and already protected cells are never encrypted
  * again. A lost COMMIT is unknown; the same cursor page can be observed again. */
-export async function protectAiBodyStorageRows(db: PrismaClient, input: {
+export type AiBodyProtectionPage = {
   model: AiBodyStorageKind; scopeId: string; tenantId: string | null; workspaceId: string | null;
   limit: number; after?: AiBodyStorageCursor; check(): Promise<void>;
   /** Bind current authority on this Native before taking the storage Scope lock. */
   withAuthority?<T>(tx: Prisma.TransactionClient, protect: (check: () => Promise<void>) => Promise<T>): Promise<T>;
-}) {
+};
+async function protectRows(marker: symbol, db: PrismaClient, input: AiBodyProtectionPage) {
   const stored = nativeClients.get(db), definition = definitions[input.model];
-  if (!stored || !definition || !Number.isInteger(input.limit) || input.limit < 1 || input.limit > 10) throw unavailable();
+  if (!stored || stored.marker !== marker || !definition || !Number.isInteger(input.limit) || input.limit < 1 || input.limit > 10) throw unavailable();
   const native = stored.native as PrismaClient, event = input.model === 'aiTaskEvent', snapshot = input.model === 'aiApprovedOrderSnapshot';
   const platform = input.tenantId === null && input.workspaceId === null;
   const scopeModels = ['aiTaskActionInput', 'aiTaskResultArtifact', 'aiTaskOriginalRequest', 'aiTaskQuoteSelection', 'aiApprovedOrderSnapshot',

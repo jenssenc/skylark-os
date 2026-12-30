@@ -295,7 +295,8 @@ export type SettlementQuery = z.infer<typeof SettlementQuery>;
 export const StatementListQuery = SettlementQuery.extend({ statementState: StatementSchema.shape.state.optional(),
   counterpartySearch: z.string().trim().max(160).optional(), payment: z.literal("current").optional(), paymentStatus: StatementPaymentStatus.optional() }).strict();
 export type StatementRepositoryQuery = Omit<z.infer<typeof StatementListQuery>, "payment" | "paymentStatus">;
-export const ChargePage = z.object({ rows: z.array(ChargeSchema), total: z.number().int().min(0) }).strict();
+export const ChargePage: z.ZodObject<{ rows: z.ZodArray<typeof ChargeSchema>; total: z.ZodNumber }, "strict"> =
+  z.object({ rows: z.array(ChargeSchema), total: z.number().int().min(0) }).strict();
 export const MovementPage = z.object({ rows: z.array(MoneyMovementSchema), total: z.number().int().min(0) }).strict();
 export const RefundPage = z.object({ rows: z.array(RefundSchema), total: z.number().int().min(0) }).strict();
 export const StatementPage = z.object({ rows: z.array(StatementSchema), total: z.number().int().min(0),
@@ -303,12 +304,35 @@ export const StatementPage = z.object({ rows: z.array(StatementSchema), total: z
 export const CostAllocationPage = z.object({ rows: z.array(CostAllocationSchema), total: z.number().int().min(0) }).strict();
 export const StatementChargeCapacity = z.object({ chargeId: SettlementId, confirmedGross: BillingMoney, assignedGross: BillingMoney,
   availableGross: SignedSettlementMoney }).strict();
-export const ChargeDetailSchema = z.object({ charge: ChargeSchema, due: ChargeDueSchema.nullable().optional(), adjustments: z.array(ChargeAdjustmentSchema), revenues: z.array(RevenueRecognitionSchema),
+export const ChargeDetailSchema: z.ZodObject<{
+  charge: typeof ChargeSchema; due: z.ZodOptional<z.ZodNullable<typeof ChargeDueSchema>>;
+  adjustments: z.ZodArray<typeof ChargeAdjustmentSchema>; revenues: z.ZodArray<typeof RevenueRecognitionSchema>;
+  allocations: z.ZodArray<typeof SettlementAllocationSchema>; balance: typeof ChargeBalanceSchema;
+  statementCapacity: z.ZodOptional<typeof StatementChargeCapacity>; quantityChanges: z.ZodOptional<z.ZodArray<typeof ChargeQuantityChangeOption>>;
+  collection: z.ZodOptional<z.ZodNullable<typeof ChargeCollection>>;
+}, "strict"> = z.object({ charge: ChargeSchema, due: ChargeDueSchema.nullable().optional(), adjustments: z.array(ChargeAdjustmentSchema), revenues: z.array(RevenueRecognitionSchema),
   allocations: z.array(SettlementAllocationSchema), balance: ChargeBalanceSchema, statementCapacity: StatementChargeCapacity.optional(),
   quantityChanges: z.array(ChargeQuantityChangeOption).max(200).optional(),
   collection: ChargeCollection.nullable().optional() }).strict();
 export const MovementDetailSchema = z.object({ movement: MoneyMovementSchema, allocations: z.array(SettlementAllocationSchema), refunds: z.array(RefundSchema), balance: MovementBalanceSchema, funding: PaymentFundingSchema }).strict();
-export const SettlementResultSchema = z.discriminatedUnion("kind", [
+type SettlementValue<K extends string, S extends z.ZodTypeAny> = z.ZodObject<{ kind: z.ZodLiteral<K>; value: S }, "strict">;
+export const SettlementResultSchema: z.ZodDiscriminatedUnion<"kind", [
+  z.ZodObject<{ kind: z.ZodLiteral<"charge">; value: typeof ChargeSchema; adjustment: z.ZodNullable<typeof ChargeAdjustmentSchema>;
+    evidence: typeof BillingEvidence; deductionBasis: z.ZodOptional<typeof DeductibleInvoiceBasis> }, "strict">,
+  SettlementValue<"charge_due", typeof ChargeDueSchema>,
+  SettlementValue<"revenue", typeof RevenueRecognitionSchema>,
+  z.ZodObject<{ kind: z.ZodLiteral<"movement">; value: typeof MoneyMovementSchema; evidence: typeof BillingEvidence }, "strict">,
+  z.ZodObject<{ kind: z.ZodLiteral<"allocation">; values: z.ZodArray<typeof SettlementAllocationSchema> }, "strict">,
+  z.ZodObject<{ kind: z.ZodLiteral<"refund">; value: typeof RefundSchema; reversals: z.ZodArray<typeof SettlementAllocationSchema> }, "strict">,
+  z.ZodObject<{ kind: z.ZodLiteral<"statement">; value: typeof StatementSchema; evidence: typeof BillingEvidence }, "strict">,
+  SettlementValue<"cost", typeof CostAllocationSchema>,
+  SettlementValue<"closeout", typeof CloseoutSchema>,
+  SettlementValue<"reconciliation", typeof ReconciliationDraftSchema>,
+  SettlementValue<"payment_order", typeof PaymentOrderSchema>,
+  SettlementValue<"payment_item", typeof SellerPaymentItemSchema>,
+  SettlementValue<"payment_allocation", typeof PaymentAllocationPlanSchema>,
+  SettlementValue<"allocation_reversal", typeof AllocationReversalSchema>
+]> = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("charge"), value: ChargeSchema, adjustment: ChargeAdjustmentSchema.nullable(), evidence: BillingEvidence,
     deductionBasis: DeductibleInvoiceBasis.optional() }).strict(),
   z.object({ kind: z.literal("charge_due"), value: ChargeDueSchema }).strict(),

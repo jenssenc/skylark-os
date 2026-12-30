@@ -32,13 +32,19 @@ export function platformRetentionRestoreKeyHash(keyHash: unknown, configuration:
   return configured.data?.publicKeyHash ?? direct.data;
 }
 
-/** Restore and body protection stay host-only; the three HTTP actions share
- * the original request, bounded wait and closed response contract. */
 export function createPlatformRetentionController(withScope: PlatformRetentionRequestScope):
   new (create: AiPlatformRetentionRequestFactory) => PlatformRetentionHttpController {
+  return createHostPlatformRetentionController(withScope, AI_PLATFORM_RETENTION_REQUESTS);
+}
+
+/** Explicit host binding prevents a missing token or an older transport from
+ * silently selecting the public provider. Restore and protection stay host-only. */
+export function createHostPlatformRetentionController(withScope: PlatformRetentionRequestScope, requests: symbol):
+  new (create: AiPlatformRetentionRequestFactory) => PlatformRetentionHttpController {
+  if (typeof requests !== 'symbol') throw new AiTaskRepositoryError('AI_RESOURCE_UNAVAILABLE');
   @Controller(AI_PLATFORM_RETENTION_HTTP.basePath)
   class AiPlatformRetentionController {
-    constructor(@Inject(AI_PLATFORM_RETENTION_REQUESTS) private readonly create: AiPlatformRetentionRequestFactory) {}
+    constructor(@Inject(requests) private readonly create: AiPlatformRetentionRequestFactory) {}
     private async respond(request: PlatformRetentionRequest, operation: 'cleanup' | 'receipt' | 'receipts', body: unknown) {
       const writing = operation === 'cleanup';
       try {

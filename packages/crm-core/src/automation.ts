@@ -89,7 +89,7 @@ export function createCrmAutomation<Tx extends PlatformCoreTransaction>(input: {
     return customer;
   }
   async function storedEvent(tx: Tx, tenantId: string, eventId: string) {
-    const rows = await crmPlatformData(tx).readAutomationEvent<Array<{ envelope: unknown; fingerprint: string; receiptReference: string | null }>>([tenantId, eventId]);
+    const rows = await crmPlatformData(tx).readAutomationEvent([tenantId, eventId]);
     if (rows.length !== 1 || !rows[0].receiptReference) throw new ForbiddenException("CRM原事件或原收据引用不可用");
     const event = CoreEventEnvelopeSchema.parse(parseAutomationJson(rows[0].envelope));
     if (event.tenantId !== tenantId || event.id !== eventId || requestFingerprint(event) !== rows[0].fingerprint)

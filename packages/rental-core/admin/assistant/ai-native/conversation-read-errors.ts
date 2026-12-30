@@ -1,7 +1,7 @@
 /** Read failures never grant authority. Withdraw the whole current surface for
  * original access/scope refusals, including adapters without an HTTP status. */
 import type { AiConversationTaskResultDraft, AiTaskSnapshotDraft } from '@rental-os/shared';
-import { taskCenterModelResults } from '@rental-os/rental-legacy-ai-admin/source/ai-native/task-center-reader';
+import { taskCenterModelResults } from '@rental-os/rental-core/ai-task-results';
 
 const interruptedReads = new WeakSet<object>();
 

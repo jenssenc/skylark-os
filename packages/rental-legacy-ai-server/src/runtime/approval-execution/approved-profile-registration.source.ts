@@ -4,6 +4,7 @@
 import { hasEffectivePermission } from '@rental-os/platform-server/permission-match';
 import type { Prisma } from '@prisma/client';
 import { requestFingerprint } from '@rental-os/platform-contracts/request-fingerprint';
+import type { AiStepOriginalRegistrationGrant } from '@rental-os/ai-native-server/task-steps';
 import { ApprovedProfileRouteAuthority } from '../profile/approved-profile-route.authority';
 import type { ApprovedProfileOperationReceipt } from '../profile/approved-profile-change.ports';
 import type { AiStepRegistrationCommand, AiStepRegistrationAuthority } from '../ai-step-registration.repository';
@@ -42,7 +43,7 @@ export class ApprovedProfileRegistrationSource implements AiStepRegistrationAuth
     if (before.policyHash !== after.policyHash || requestFingerprint(result.context.scope) !== requestFingerprint(after.context.scope)) throw profileDenied();
     return result;
   }
-  async resolveOriginal(command: Readonly<AiStepRegistrationCommand>, tx?: Prisma.TransactionClient) {
+  async resolveOriginal(command: Readonly<AiStepRegistrationCommand>, tx?: Prisma.TransactionClient): Promise<AiStepOriginalRegistrationGrant> {
     await this.check(command, true, tx);
     return this.inputs.resolveOriginal(command, tx);
   }

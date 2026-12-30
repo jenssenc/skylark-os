@@ -1,9 +1,7 @@
 import { createAiStepDraftSchemas } from '@rental-os/platform-contracts/ai-task';
 import { AI_TASK_DRAFT_VERSION, AI_TASK_STATUSES_DRAFT, AI_STEP_STATUSES_DRAFT, AI_TASK_TRANSITION_REASONS_DRAFT, AI_TASK_STEP_CODES } from "@rental-os/shared";
-import type { SchemaObject } from "@rental-os/rental-core/http-openapi";
 import { AI_TASK_OBSERVATION_DRAFT_SCHEMAS } from '@rental-os/shared';
-import { aiLeafToOpenApi30 } from '@rental-os/rental-core/http-openapi';
-import { AI_GATEWAY_MODEL_OBSERVATION_SCHEMA } from '@rental-os/platform-contracts/ai-gateway';
+import { AI_GATEWAY_MODEL_OBSERVATION_SCHEMA, aiLeafToOpenApi30, type AiOpenApiSchema as SchemaObject } from '@rental-os/platform-contracts/ai-gateway';
 import { AI_TASK_WORKSPACE_REFERENCE_SCHEMA } from '@rental-os/shared';
 import { AI_TASK_PLAN_OBSERVATION_SCHEMAS } from '@rental-os/platform-contracts/ai-task-plan';
 import { AI_GOAL_VERIFICATION_SCHEMAS } from '@rental-os/platform-contracts/ai-goal-verification';

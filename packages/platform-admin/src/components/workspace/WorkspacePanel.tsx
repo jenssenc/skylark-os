@@ -1,7 +1,8 @@
 /** 公共可停靠面板及窄屏浮层。可把唯一顶栏放在分栏正文上方；业务内容和权限由宿主提供。 */
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import { ADMIN_SHELL_METRICS } from "../../app/designTokens";
-import { AnimatedIcon } from "../ui/AnimatedIcon";
+import { AnimatedIcon, type AnimatedIconName } from "../ui/AnimatedIcon";
+import { Button } from "../ui/Button";
 import { AssistantSpark } from "../AssistantMark";
 import { Tooltip } from "../ui/Tooltip";
 import { useLocale } from "../../app/locale";
@@ -38,12 +39,22 @@ function readStoredPanelWidth(storageKey: string | undefined, fallback: number, 
   }
 }
 
-export function WorkspacePanelToggle({ open, onChange, label, controls, attention, companion }: {
+/** Compact commands inside a panel header use the same toolbar hit area. */
+export function WorkspaceToolButton({ icon, ...props }: {
+  icon: AnimatedIconName; "aria-label": string; "aria-expanded"?: boolean; "aria-controls"?: string;
+  disabled?: boolean; onClick: () => void;
+}) {
+  return <Button {...props} title={props["aria-label"]} size="small" type="text" className="workspace-tool-button"
+    icon={<AnimatedIcon name={icon} style={{ fontSize: 16 }} />} />;
+}
+
+export function WorkspacePanelToggle({ open, onChange, label, controls, attention, companion, buttonRef }: {
   open: boolean; onChange: (open: boolean) => void; label: string; controls: string; attention?: string; companion?: boolean;
+  buttonRef?: React.Ref<HTMLButtonElement>;
 }) {
   const description = useId();
   return <Tooltip title={attention ? `${label} · ${attention}` : label}><button type="button" className="workspace-copilot-entry" data-companion={companion || undefined} aria-label={label}
-    aria-describedby={attention ? description : undefined} aria-controls={controls} aria-expanded={open}
+    ref={buttonRef} aria-describedby={attention ? description : undefined} aria-controls={controls} aria-expanded={open}
     data-attention={attention ? '' : undefined} data-sound="press" onClick={() => onChange(!open)}>
     {companion && !open ? <AssistantSpark /> : <AnimatedIcon key={open ? "close" : "open"} name={open ? "panelRightClose" : "panelRightOpen"} style={{ fontSize: 16 }} />}
     {companion && !open && <span className="companion-label">{label}</span>}

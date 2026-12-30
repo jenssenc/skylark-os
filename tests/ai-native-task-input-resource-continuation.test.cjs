@@ -1,17 +1,16 @@
 'use strict';
-const { load } = require('./fixtures/ai-native/rental-compatibility-source.cjs');
+const { load, loadRuntime, authorizedRunnerHarness, taskInputHarness, modelEgressFactorySource } =
+  require('./fixtures/ai-native/task-authorized-runner.cjs').runnerSources();
 const test = require('node:test'), assert = require('node:assert/strict');
-const { taskInputHarness } = require('./fixtures/ai-native/task-input-harness.cjs');
 
 test('original native tool-result selectors bind encrypted calls and authorized receipts without dispatch', async () => {
-  const { authorizedRunnerHarness } = require('./fixtures/ai-native/task-authorized-runner.cjs');
-  const { composePersistedTaskAuthorization } = load('@rental-os/ai-native-server/runtime/task-authorization.composition');
-  const { AiScopeRepository } = load('@rental-os/ai-native-server/runtime/ai-scope.repository');
+  const { composePersistedTaskAuthorization } = loadRuntime('task-authorization.composition');
+  const { AiScopeRepository } = loadRuntime('ai-scope.repository');
   const { SecretBox } = load('@rental-os/platform-server/secret-box');
-  const { PrismaNativeToolCallBindings } = load('@rental-os/ai-native-server/runtime/model-input/prisma-native-tool-call-bindings');
-  const { OriginalNativeToolResultSource } = load('@rental-os/ai-native-server/runtime/model-input/original-native-tool-result.source');
-  const { nativeToolResultReferenceSchema } = load('@rental-os/ai-native-server/runtime/model-input/native-tool-result.ports');
-  const model = load('@rental-os/ai-native-server/runtime/model-input/task-model-input');
+  const { PrismaNativeToolCallBindings } = loadRuntime('model-input/prisma-native-tool-call-bindings');
+  const { OriginalNativeToolResultSource } = loadRuntime('model-input/original-native-tool-result.source');
+  const { nativeToolResultReferenceSchema } = loadRuntime('model-input/native-tool-result.ports');
+  const model = loadRuntime('model-input/task-model-input');
   const shared = load('@rental-os/shared');
   const { requestFingerprint: hash } = load('@rental-os/platform-contracts/request-fingerprint');
   const h = await authorizedRunnerHarness(Object.fromEntries(['aiTaskActionInput', 'aiGatewayToolCallBinding',
@@ -154,8 +153,8 @@ test('original native tool-result selectors bind encrypted calls and authorized 
   h.state.aiStep.find(step => step.id === parent.id).status = 'UNKNOWN';
   await assert.rejects(source.resolve(narrow, reference, signal));
   assert.equal(h.state.aiGatewayToolCallBinding.length, 1); assert.ok(reads > 0);
-  const { ApiAuthGuard } = load('@rental-os/ai-native-server/runtime/rental-adapters/api-auth.guard');
-  const { composePersistedTaskGateway } = load('@rental-os/ai-native-server/runtime/task-model-gateway.composition');
+  const { ApiAuthGuard } = loadRuntime('rental-adapters/api-auth.guard');
+  const { composePersistedTaskGateway } = loadRuntime('task-model-gateway.composition');
   // Inert codec declaration exercises only the production constructor wiring.
   // It is never invoked and is not live capability/Provider evidence.
   let dispatches = 0;
@@ -164,7 +163,7 @@ test('original native tool-result selectors bind encrypted calls and authorized 
     guard: new ApiAuthGuard(h.authorization.auth, undefined, undefined, undefined, {}), secrets,
     taskId: 'task-a', platformProfileId: 'unused-platform', routeScene: 'chat',
     pricing: { kind: 'calls', priceVersion: 'native-price' }, nativeToolResults: true,
-    adapters: [new (load('@rental-os/ai-native-server/runtime/chat-completions.adapter').ChatCompletionsAdapter)(
+    adapters: [new (loadRuntime('chat-completions.adapter').ChatCompletionsAdapter)(
       { post: async () => { dispatches++; throw Error('Inert assembly fixture must not dispatch'); } },
       { orderExplainTool: { name: 'rental_order_explain', version: shared.AI_TOOL_DRAFT_VERSION } })] });
   h.state.aiStep.find(step => step.id === parent.id).status = 'SUCCEEDED';
@@ -185,17 +184,16 @@ test('original native tool-result selectors bind encrypted calls and authorized 
 async function countingRequestHarness(mode = 'tenant_managed', native = false) {
   const { AsyncLocalStorage } = require('node:async_hooks');
   const { AI_TOOL_DRAFT_VERSION, AI_GATEWAY_TOOL_RESULT_REFERENCE_VERSION } = load('@rental-os/shared');
-  const { authorizedRunnerHarness } = require('./fixtures/ai-native/task-authorized-runner.cjs');
-  const { ApiAuthGuard } = load('@rental-os/ai-native-server/runtime/rental-adapters/api-auth.guard');
+  const { ApiAuthGuard } = loadRuntime('rental-adapters/api-auth.guard');
   const { SecretBox } = load('@rental-os/platform-server/secret-box');
-  const { composePersistedTaskAuthorization } = load('@rental-os/ai-native-server/runtime/task-authorization.composition');
-  const { tenantModelCredentialReference } = load('@rental-os/ai-native-server/runtime/tenant-model-config.service');
-  const { PrismaGatewayInvocationBindings } = load('@rental-os/ai-native-server/runtime/budget/prisma-gateway-invocation-bindings');
-  const { PrismaGatewayPricingRecords } = load('@rental-os/ai-native-server/runtime/budget/prisma-gateway-pricing-records');
-  const { countTokensSceneCode } = load('@rental-os/ai-native-server/runtime/input-counting/input-count-tokens.receipt');
-  const { InputCountingRequestFactory } = load('@rental-os/ai-native-server/runtime/input-counting/input-counting-request.factory');
+  const { composePersistedTaskAuthorization } = loadRuntime('task-authorization.composition');
+  const { tenantModelCredentialReference } = loadRuntime('tenant-model-config.service');
+  const { PrismaGatewayInvocationBindings } = loadRuntime('budget/prisma-gateway-invocation-bindings');
+  const { PrismaGatewayPricingRecords } = loadRuntime('budget/prisma-gateway-pricing-records');
+  const { countTokensSceneCode } = loadRuntime('input-counting/input-count-tokens.receipt');
+  const { InputCountingRequestFactory } = loadRuntime('input-counting/input-counting-request.factory');
   const { requestFingerprint: hash } = load('@rental-os/platform-contracts/request-fingerprint');
-  const model = load('@rental-os/ai-native-server/runtime/model-input/task-model-input');
+  const model = loadRuntime('model-input/task-model-input');
   const h = await authorizedRunnerHarness(Object.fromEntries(['aiTaskPlanPolicy', 'aiTaskActionInput', 'aiProviderProfile', 'aiTenantModelConfiguration',
     'aiGatewayToolCallBinding', 'systemParameterSet', 'aiPlatformModelConnection', 'aiGatewayPriceRecord', 'aiGatewayInputBoundRecord',
     'aiBudgetReservation', 'aiBudgetAllocation', 'aiBudgetLedgerEntry', 'aiProviderCapability', 'aiProviderCapabilityEvidence',
@@ -295,9 +293,9 @@ async function countingRequestHarness(mode = 'tenant_managed', native = false) {
   const request = { headers: { authorization: (await h.authorization.credentials.current()).authorization } };
   if (native) {
     const shared = load('@rental-os/shared');
-    const { AiTaskRepository } = load('@rental-os/ai-native-server/runtime/ai-task.repository');
-    const { OriginalNativeToolResultSource } = load('@rental-os/ai-native-server/runtime/model-input/original-native-tool-result.source');
-    const { AiOrderRouteContextAuthority } = load('@rental-os/ai-native-server/runtime/order-route-context.authority');
+    const { AiTaskRepository } = loadRuntime('ai-task.repository');
+    const { OriginalNativeToolResultSource } = loadRuntime('model-input/original-native-tool-result.source');
+    const { AiOrderRouteContextAuthority } = loadRuntime('order-route-context.authority');
     server.configuration.nativeToolResults = true;
     const parentIntent = model.taskModelIntent('task-a', 'run-a', 'native-parent', sceneCode,
       { messages: [{ role: 'user', content: [{ kind: 'text', text: 'Original order question' }] }], maxOutputTokens: 32 }, undefined, true);
@@ -356,11 +354,13 @@ async function countingRequestHarness(mode = 'tenant_managed', native = false) {
 }
 
 test('standard counting factory binds encrypted dispatch, original receipt and history without redispatch', { timeout: 60000 }, async t => {
-  const { AiInputCountingController, AiInputCountingModule } = load('@rental-os/ai-native-server/runtime/input-counting/input-counting-request.module');
-  const { composeStandardInputCounting } = load('@rental-os/ai-native-server/runtime/input-counting/input-counting-standard.application');
+  const { AiInputCountingController, AiInputCountingModule } = loadRuntime('input-counting/input-counting-request.module');
+  const { composeStandardInputCounting } = loadRuntime('input-counting/input-counting-standard.application');
   const h = await countingRequestHarness();
-  const egress = load('@rental-os/ai-native-server/runtime/model-egress.transport');
-  t.mock.method(egress, 'createNativeModelEgressTransport', () => h.server.transport);
+  const egress = modelEgressFactorySource();
+  // Install once so restoration never leaves a previous case's mock on the shared factory.
+  let transport = h.server.transport;
+  t.mock.method(egress, 'createNativeModelEgressTransport', () => transport);
   const deps = { db: h.db, auth: h.server.auth, guard: h.server.guard, subscriptions: h.server.subscriptions,
     clock: h.server.clock, secrets: h.server.connectionConfiguration.secrets };
   const beforeConstruction = h.trace.length;
@@ -411,8 +411,8 @@ test('standard counting factory binds encrypted dispatch, original receipt and h
   assert.equal(costs.summary.groups[0].currency, null); assert.equal(costs.summary.groups[0].settledAtoms, '1');
   // The composite must recheck receipt absence after its summary await. This
   // simulates visibility of the SAME original receipt, not a new count/write.
-  const { InputCountTokensService } = load('@rental-os/ai-native-server/runtime/input-counting/input-count-tokens.service');
-  const { CountTokensReceiptNotFoundError } = load('@rental-os/ai-native-server/runtime/input-counting/input-count-tokens.receipt');
+  const { InputCountTokensService } = loadRuntime('input-counting/input-count-tokens.service');
+  const { CountTokensReceiptNotFoundError } = loadRuntime('input-counting/input-count-tokens.receipt');
   const originalReceiptRead = InputCountTokensService.prototype.readCountReceipt;
   let receiptInitiallyAbsent = false;
   const appearedReceipt = t.mock.method(InputCountTokensService.prototype, 'readCountReceipt', async function(command) {
@@ -452,7 +452,7 @@ test('standard counting factory binds encrypted dispatch, original receipt and h
     assert.throws(() => composeStandardInputCounting(deps, value), e => e.code === 'UNAVAILABLE');
   for (const mode of ['platform_managed', 'tenant_managed']) {
     const native = await countingRequestHarness(mode, true);
-    t.mock.method(egress, 'createNativeModelEgressTransport', () => native.server.transport);
+    transport = native.server.transport;
     const nativeDeps = { db: native.db, auth: native.server.auth, guard: native.server.guard,
       subscriptions: native.server.subscriptions, clock: native.server.clock,
       secrets: native.server.connectionConfiguration.secrets,
@@ -483,11 +483,11 @@ test('standard counting factory binds encrypted dispatch, original receipt and h
     // Verify the actual mixed host supplies ONE resolver to both generation and
     // the fourth preparation argument, and that the actual counting composition
     // receives it. Construction is inert; this is not a full model host run.
-    const gatewayModule = load('@rental-os/ai-native-server/runtime/task-model-gateway.composition');
-    const modelModule = load('@rental-os/ai-native-server/runtime/model-input/persisted-task-model-input.composition');
-    const countModule = load('@rental-os/ai-native-server/runtime/input-counting/input-count-tokens.composition');
-    const { composePersistedModelOrderTaskRunner } = load('@rental-os/ai-native-server/runtime/model-input/persisted-model-order-runner.composition');
-    const { PrismaOriginalRequestRepository } = load('@rental-os/ai-native-server/runtime/task-request/prisma-original-request.repository');
+    const gatewayModule = loadRuntime('task-model-gateway.composition');
+    const modelModule = loadRuntime('model-input/persisted-task-model-input.composition');
+    const countModule = loadRuntime('input-counting/input-count-tokens.composition');
+    const { composePersistedModelOrderTaskRunner } = loadRuntime('model-input/persisted-model-order-runner.composition');
+    const { PrismaOriginalRequestRepository } = loadRuntime('task-request/prisma-original-request.repository');
     const dependencies = { ...native.authorization, db: native.db, guard: native.server.guard,
       clock: native.server.clock, secrets: native.server.connectionConfiguration.secrets, taskId: 'task-a',
       platformProfileId: 'platform-default', routeScene: 'chat', nativeProtocol: 'anthropic_messages', nativeToolResults: true,
@@ -529,8 +529,8 @@ test('standard counting factory binds encrypted dispatch, original receipt and h
     // This fixture intentionally lacks the completed model's persisted receipt;
     // it must reach the real evidence reader and then refuse, never dispatch.
     const missing = await countingRequestHarness(mode, true);
-    t.mock.method(egress, 'createNativeModelEgressTransport', () => missing.server.transport);
-    const { PrismaModelStepEvidenceAuthority } = load('@rental-os/ai-native-server/runtime/model-input/prisma-model-step-evidence.authority');
+    transport = missing.server.transport;
+    const { PrismaModelStepEvidenceAuthority } = loadRuntime('model-input/prisma-model-step-evidence.authority');
     const originalRead = PrismaModelStepEvidenceAuthority.prototype.readCompletedEvidence;
     let completedReads = 0, coreReads = 0;
     const readMock = t.mock.method(PrismaModelStepEvidenceAuthority.prototype, 'readCompletedEvidence', async function (...args) {
@@ -548,7 +548,7 @@ test('standard counting factory binds encrypted dispatch, original receipt and h
     assert.equal(coreReads, 0); assert.equal(missing.effects.sent.length, 0); assert.equal(missing.effects.nativeCreations, 0);
   }
   const fs = require('node:fs'), path = require('node:path');
-  const selectedRoot = process.env.AI_NATIVE_TEST_SOURCE_ROOT;
+  const selectedRoot = process.env.AI_NATIVE_TEST_SOURCE_ROOT ?? path.resolve(__dirname, '..');
   assert.ok(selectedRoot, 'Original HTTP registration must come from the selected Rental host');
   const policy = fs.readFileSync(path.join(selectedRoot, 'apps/rental-api/src/ai-http-policy.ts'), 'utf8');
   const composition = fs.readFileSync(path.join(selectedRoot, 'apps/rental-api/src/ai-composition.ts'), 'utf8');
@@ -557,8 +557,8 @@ test('standard counting factory binds encrypted dispatch, original receipt and h
 });
 
 test('standard counting refuses forged input and revoked or aborted request-local connections', { timeout: 60000 }, async () => {
-  const { AiInputCountingController } = load('@rental-os/ai-native-server/runtime/input-counting/input-counting-request.module');
-  const { InputCountingRequestFactory } = load('@rental-os/ai-native-server/runtime/input-counting/input-counting-request.factory');
+  const { AiInputCountingController } = loadRuntime('input-counting/input-counting-request.module');
+  const { InputCountingRequestFactory } = loadRuntime('input-counting/input-counting-request.factory');
   for (const mode of ['revoked', 'aborted']) {
     const h = await countingRequestHarness(), abort = new AbortController(), controller = new AiInputCountingController(h.factory);
     await assert.rejects(controller.count(h.request, { ...h.command, taskId: 'other-task' }), e => e.getStatus() === 400);
@@ -581,7 +581,7 @@ test('standard counting refuses forged input and revoked or aborted request-loca
   assert.equal(native.effects.nativeCreations, 1); assert.equal(native.effects.coreReads, 0);
   assert.equal(native.effects.sent.length, 0); assert.equal(native.state.aiBudgetReservation.length, 0);
   await assert.rejects(native.effects.nativeCredentials.current(), { code: 'FORBIDDEN' });
-  const { PrismaGatewayInvocationBindings } = load('@rental-os/ai-native-server/runtime/budget/prisma-gateway-invocation-bindings');
+  const { PrismaGatewayInvocationBindings } = loadRuntime('budget/prisma-gateway-invocation-bindings');
   const saved = native.state.aiTaskActionInput.find(row => row.id === 'count-input');
   const unregistered = new PrismaGatewayInvocationBindings(native.db, native.taskAuthorization.scopes, native.server.clock,
     { sceneCode: 'order_explanation', maxOutputTokens: 32, orderExplainTool: true });
@@ -589,7 +589,7 @@ test('standard counting refuses forged input and revoked or aborted request-loca
     lease: { runId: 'run-a', holderId: 'count-worker', fencingToken: native.state.aiRun[0].fencingToken.toFixed(0) },
     intent: saved.payload.intent, configuration: saved.payload.configuration, priceVersion: 'generation-price', expiresAt: saved.expiresAt }), { code: 'FORBIDDEN' });
   assert.equal(native.state.aiGatewayInvocation.length, 1); assert.equal(native.effects.sent.length, 0);
-  const model = load('@rental-os/ai-native-server/runtime/model-input/task-model-input');
+  const model = loadRuntime('model-input/task-model-input');
   const nativePolicy = { sceneCode: 'order_explanation', maxOutputTokens: 32, orderExplainTool: true, nativeToolResults: true };
   const registered = new PrismaGatewayInvocationBindings(native.db, native.taskAuthorization.scopes, native.server.clock, nativePolicy);
   for (const field of ['taskId', 'runId']) {
@@ -630,10 +630,10 @@ test('standard counting platform connection follows current tenant selection and
 
 async function recordedTaskHost(t, mode = 'observed', serviceMode = 'platform_managed') {
   const h = await countingRequestHarness(serviceMode);
-  const { composePersistedTaskModelHost, composePersistedTaskGateway } = load('@rental-os/ai-native-server/runtime/task-model-gateway.composition');
+  const { composePersistedTaskModelHost, composePersistedTaskGateway } = loadRuntime('task-model-gateway.composition');
   const { AI_TOOL_DRAFT_VERSION } = load('@rental-os/shared');
-  const egress = load('@rental-os/ai-native-server/runtime/model-egress.transport');
-  const capabilities = load('@rental-os/ai-native-server/runtime/prisma-text-capability-receipt.repository');
+  const egress = modelEgressFactorySource();
+  const capabilities = loadRuntime('prisma-text-capability-receipt.repository');
   // Explicit capability proof substitute: this exercises orchestration, not a live supplier probe.
   t.mock.method(capabilities, 'createPersistedTextCapabilityEvidence', () => ({ preflight: async (_profile, required) =>
     ({ allowed: true, required, missing: [], stale: [] }) }));
@@ -671,6 +671,20 @@ async function recordedTaskHost(t, mode = 'observed', serviceMode = 'platform_ma
     price.payload.billing = { unit: 'money', currency: 'USD', scale: 6, inputPerMillion: '1.000000',
       outputPerMillion: '1.000000', rounding: 'ceil_total_micro_units' };
     price.payloadHash = requestFingerprint(price.payload);
+    // A provider count is not a monetary upper bound. This separate synthetic certificate
+    // covers only the declared input, schema and price, including the original wire digest.
+    const { prepareCountTokensMaterial, countTokensMaterialHash } = loadRuntime('input-counting/count-tokens.protocol');
+    const { ChatProtocolPolicy } = loadRuntime('chat-completions.adapter');
+    const countRequestHash = countTokensMaterialHash(prepareCountTokensMaterial({ callId: 'summary-counted',
+      model: 'synthetic-model', messages: [{ role: 'user', content: 'Original counted question' }],
+      maxOutputTokens: 32, features: ['tools'] }, new ChatProtocolPolicy(h.server.configuration.toolPolicy)));
+    gateway.certifiedBounds = { readInputBound: async (reference, context, binding) => {
+      assert.equal(context.scope.workspaceId, 'workspace-a'); assert.equal(binding.priceHash, price.payloadHash);
+      return { ...binding, kind: 'gateway-input-bound-1', countRequestHash, maxInputTokens: 32,
+        method: 'certified_tokenizer_bound', modality: 'text', additionalBillingDimensions: 'none',
+        validFrom: price.payload.validFrom, expiresAt: price.payload.expiresAt,
+        provenance: { reference, revision: '1', documentHash: requestFingerprint({ countRequestHash, maxInputTokens: 32 }) } };
+    } };
     h.state.aiTenantAiAllowance.push({ tenantId: 'tenant-a', currency: 'USD', revision: 1,
       grantedAmount: new Prisma.Decimal('100.000000'), allocationsJson: { 'workspace-a': '100.000000' } });
     const policy = h.state.aiBudgetPolicy.find(row => row.scopeKind === 'PLATFORM' && row.sceneCode === 'order_explanation');
@@ -725,7 +739,10 @@ async function recordedTaskHost(t, mode = 'observed', serviceMode = 'platform_ma
     && row.sceneCode === 'order_explanation' && row.sceneVersion === '1');
   assert.equal(policies.length, 1);
   Object.assign(policies[0], { allowedTools: [{ code: 'ai.model.text', version: AI_TOOL_DRAFT_VERSION }], limits });
-  const hostInput = { ...common, gateway, scene: { code: 'order_explanation', version: '1' },
+  // Reuse the fixture's elapsed-time source through recovery. Count each observation
+  // so synthetic database latency cannot consume the plan's remaining orchestration time.
+  // The runner, HTTP wait and test deadlines still use their real timers.
+  const hostInput = { ...common, gateway, monotonic: () => ++h.control.tick, scene: { code: 'order_explanation', version: '1' },
     gatewayScene: { sceneCode: 'order_explanation', routeScene: 'chat', maxOutputTokens: 32, orderExplainTool: true },
     host: { holderId: 'recorded-worker', leaseMs: 100000 }, inputSource: h.source,
     task: { taskId: 'task-a', runId: 'run-a', registrationRef: 'summary-counted', limits,
@@ -818,14 +835,14 @@ test('exhausted cumulative output prevents the next effect and records partial s
 async function countedModelHarness(mode = 'observed', maxCalls = 2) {
   const { prismaRuntime: Prisma } = load('@rental-os/platform-server/prisma-runtime');
   const { requestFingerprint: hash } = load('@rental-os/platform-contracts/request-fingerprint');
-  const { CountingTaskModelInvocationPreparation } = load('@rental-os/ai-native-server/runtime/input-counting/input-count-tokens.task-bound');
-  const { PrismaCountTokensReceipts, countTokensCallId, countTokensSceneCode } = load('@rental-os/ai-native-server/runtime/input-counting/input-count-tokens.receipt');
+  const { CountingTaskModelInvocationPreparation } = loadRuntime('input-counting/input-count-tokens.task-bound');
+  const { PrismaCountTokensReceipts, countTokensCallId, countTokensSceneCode } = loadRuntime('input-counting/input-count-tokens.receipt');
   const h = await taskInputHarness({ aiScope: [{ id: 'scope-a', kind: 'WORKSPACE', tenantId: 'tenant-a', workspaceId: 'workspace-a', scopeKey: 'workspace:8:tenant-a:11:workspace-a' }], aiBudgetReservation: [], aiTaskActionInput: [] });
   const abort = new AbortController(), counts = [], generations = [];
   const config = { configId: 'profile-a', configRevision: 1, credentialRef: 'synthetic-vault', protocol: 'anthropic_messages',
     provider: 'synthetic', model: 'synthetic-model', serviceMode: 'tenant_managed', tenantId: 'tenant-a', configurationScope: { kind: 'tenant', tenantId: 'tenant-a' } };
   const { AI_TOOL_DRAFT_VERSION } = load('@rental-os/shared');
-  const model = load('@rental-os/ai-native-server/runtime/model-input/task-model-input');
+  const model = loadRuntime('model-input/task-model-input');
   const policy = { sceneCode: 'synthetic-clarification', maxOutputTokens: 32 };
   const intent = model.taskModelIntent('task-a', 'run-a', 'clarify', policy.sceneCode,
     { messages: [{ role: 'user', content: [{ kind: 'text', text: 'Synthetic bounded input' }] }], maxOutputTokens: 32 });
@@ -896,12 +913,12 @@ async function countedModelHarness(mode = 'observed', maxCalls = 2) {
         actual: config, evidence: 'mock', status: 'completed', text: 'Synthetic response', toolRequests: [],
         usage: { kind: 'reported', inputTokens: 12, outputTokens: 2 } } };
     } }) } };
-  const { PrismaModelStepEvidenceAuthority } = load('@rental-os/ai-native-server/runtime/model-input/prisma-model-step-evidence.authority');
-  const { AiStepTransitionRepository } = load('@rental-os/ai-native-server/runtime/ai-step-transition.repository');
+  const { PrismaModelStepEvidenceAuthority } = loadRuntime('model-input/prisma-model-step-evidence.authority');
+  const { AiStepTransitionRepository } = loadRuntime('ai-step-transition.repository');
   configuration.transitions = new AiStepTransitionRepository(h.db,
     new PrismaModelStepEvidenceAuthority(h.db, h.taskAuthority, h.planAuthority, policy, configuration.financialEvidence,
       () => new Date(h.control.now)), () => new Date(h.control.now));
-  const root = load('@rental-os/ai-native-server/runtime/runner/persistent-task-runner.composition').composePersistentTaskRunner(configuration);
+  const root = loadRuntime('runner/persistent-task-runner.composition').composePersistentTaskRunner(configuration);
   return { ...h, root, counts, generations, abort };
 }
 

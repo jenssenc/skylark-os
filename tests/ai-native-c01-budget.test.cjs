@@ -1,12 +1,12 @@
 'use strict';
-const { load } = require('./fixtures/ai-native/rental-compatibility-source.cjs');
+const { loadRental } = require('./fixtures/ai-native/rental-workspace-source.cjs');
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { BudgetService } = load('@rental-os/ai-native-server/runtime/budget/budget.service');
-const { BudgetError } = load('@rental-os/ai-native-server/runtime/budget/budget.ports');
-const { quantityAtoms } = load('@rental-os/ai-native-server/runtime/budget/budget-quantity');
-const { validateBudgetSettings } = load('@rental-os/ai-native-server/runtime/budget/budget-settings');
-const { assertBudgetSettingsPermit } = load('@rental-os/ai-native-server/runtime/budget/budget-settings');
+const { BudgetService } = loadRental('@rental-os/rental-legacy-ai-server/runtime/budget/budget.service');
+const { BudgetError } = loadRental('@rental-os/rental-legacy-ai-server/runtime/budget/budget.ports');
+const { quantityAtoms } = loadRental('@rental-os/rental-legacy-ai-server/runtime/budget/budget-quantity');
+const { validateBudgetSettings } = loadRental('@rental-os/rental-legacy-ai-server/runtime/budget/budget-settings');
+const { assertBudgetSettingsPermit } = loadRental('@rental-os/rental-legacy-ai-server/runtime/budget/budget-settings');
 
 const now = new Date('2026-10-04T12:00:00.000Z');
 const association = {
@@ -73,8 +73,8 @@ test('reserve is durable at the port, binds association and rejects changed idem
 });
 
 test('deterministic BYOK and platform-credit policy keys bind the original business scene without accepting arbitrary namespaces', async () => {
-  const { byokMeterScene } = load('@rental-os/ai-native-server/runtime/budget/byok-usage-meter');
-  const { platformCreditScene } = load('@rental-os/ai-native-server/runtime/budget/platform-credit-policy');
+  const { byokMeterScene } = loadRental('@rental-os/rental-legacy-ai-server/runtime/budget/byok-usage-meter');
+  const { platformCreditScene } = loadRental('@rental-os/rental-legacy-ai-server/runtime/budget/platform-credit-policy');
   for (const mode of ['tenant_managed', 'platform_managed']) {
     const request = command(); request.association.config.serviceMode = mode;
     if (mode === 'platform_managed') Object.assign(request.association.config, { tenantId: undefined, configurationScope: { kind: 'platform' } });
@@ -101,11 +101,11 @@ test('deterministic BYOK and platform-credit policy keys bind the original busin
 });
 
 test('namespaced admission still reaches original repository locks, policies and platform allowance', async () => {
-  const { prismaRuntime: Prisma } = load('@rental-os/platform-server/prisma-runtime');
-  const { requestFingerprint } = load('@rental-os/platform-contracts/request-fingerprint');
-  const { PrismaBudgetRepository } = load('@rental-os/ai-native-server/runtime/budget/prisma-budget.repository');
-  const { byokMeterScene } = load('@rental-os/ai-native-server/runtime/budget/byok-usage-meter');
-  const { platformCreditScene } = load('@rental-os/ai-native-server/runtime/budget/platform-credit-policy');
+  const { prismaRuntime: Prisma } = loadRental('@rental-os/platform-server/prisma-runtime');
+  const { requestFingerprint } = loadRental('@rental-os/platform-contracts/request-fingerprint');
+  const { PrismaBudgetRepository } = loadRental('@rental-os/rental-legacy-ai-server/runtime/budget/prisma-budget.repository');
+  const { byokMeterScene } = loadRental('@rental-os/rental-legacy-ai-server/runtime/budget/byok-usage-meter');
+  const { platformCreditScene } = loadRental('@rental-os/rental-legacy-ai-server/runtime/budget/platform-credit-policy');
   for (const mode of ['tenant_managed', 'platform_managed']) {
     const request = command(); request.association.config.serviceMode = mode;
     request.association.requestId = request.callId; request.association.idempotencyKey = request.callId;

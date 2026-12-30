@@ -35,7 +35,7 @@ OVERRIDE_HEADER = "# Nativark hourly update managed images\n"
 PAIR_OVERRIDE = ROOT / "compose.pair-images.yml"
 ACTIVE_PAIR = STATE / "paired-active.json"
 AUTHORIZATION = STATE / "paired-authorization.json"
-REPOSITORY = "JinPen-G/Zelo"
+REPOSITORY = "jenssenc/skylark-saas"
 REPOSITORY_ID = 1332293015
 WORKFLOW_ID = 431931928
 WORKFLOW_PATH = ".github/workflows/rental-release-candidate.yml"
@@ -708,7 +708,7 @@ def check_candidate(run_record, directory, images, apply):
     archives = {}
     for role, repository, prefix, digest in (
         ("platform", REPOSITORY, "platform-source", lock["platform"]["sha256"]),
-        ("rental", "JinPen-G/Zelo-rental-core", "rental", lock["cores"][0]["sha256"]),
+        ("rental", "jenssenc/Zelo-rental-core", "rental", lock["cores"][0]["sha256"]),
     ):
         archives[role] = verify_release(repository, versions[role], record[role + "Commit"], digest, prefix, directory)
     detail = {"platformCommit": record["platformCommit"], "rentalCommit": record["rentalCommit"],

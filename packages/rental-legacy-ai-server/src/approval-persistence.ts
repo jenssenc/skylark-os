@@ -5,7 +5,7 @@ import { isStrictAiTaskTransactionBoundary, type AiTaskTransactionAuthority, typ
 import { AiTaskRepositoryError } from './task-errors';
 import { createAiProposalBinding, ProposalPersistenceRepository, ApprovalDecisionService, ApprovalPersistenceRepository,
   ApprovalConsumptionPersistenceRepository, type ProposalCatalogue, type ProposalPersistenceDatabase, type AiProposalCreateInput,
-  type ApprovalPersistenceDatabase, type AiApprovalAuthority, type AiApprovalDecisionInput, type ApprovalConsumptionDatabase,
+  type AiProposalHead, type ApprovalPersistenceDatabase, type AiApprovalAuthority, type AiApprovalDecisionInput, type ApprovalConsumptionDatabase,
   type ApprovalEffectSource, type HeldApprovalConsumptionInput } from './runtime/public-approval-persistence';
 export * from './runtime/public-approval-persistence';
 
@@ -26,7 +26,7 @@ export function createPublicAiApprovalPersistence(input: { db: Database; catalog
   const held = new HeldConsumption(db, clock);
   const once = transactions.withAiTaskTransactionAuthority;
   return Object.freeze({
-    createPending: (authority: AiTaskTransactionAuthority<Tx>, value: AiProposalCreateInput, native?: Tx) =>
+    createPending: (authority: AiTaskTransactionAuthority<Tx>, value: AiProposalCreateInput, native?: Tx): Promise<AiProposalHead> =>
       once(authority, () => proposals.createPending(value, native)),
     decide: (authority: AiTaskTransactionAuthority<Tx>, value: AiApprovalDecisionInput) =>
       once(authority, () => approvals.decide(value)),

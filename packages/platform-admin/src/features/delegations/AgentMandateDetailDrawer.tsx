@@ -36,6 +36,7 @@ export function AgentMandateDetailDrawer({
   onClose,
   busy = false,
   controlBlocked = false,
+  locksAvailable = true,
   onTransition,
   onReconcile
 }: {
@@ -50,6 +51,7 @@ export function AgentMandateDetailDrawer({
   current?(): boolean;
   busy?: boolean;
   controlBlocked?: boolean;
+  locksAvailable?: boolean;
   onClose(): void;
   onTransition(action: 'pause' | 'resume' | 'revoke'): Promise<void>;
   onReconcile?(operationId: string): Promise<void>;
@@ -154,6 +156,8 @@ export function AgentMandateDetailDrawer({
     unknown: label('本轮结果待核', 'Round unverified') };
   const period = { hourly: label('每小时', 'Hourly'), daily: label('每天', 'Daily'),
     weekly: label('每周', 'Weekly'), monthly: label('每月', 'Monthly') };
+  const controlLocked = busy || !locksAvailable || controlBlocked || !!item?.pendingUnknownOperation
+    || item?.waitState === 'unknown_reconcile_required';
   const calls = item && mandateCalls(item);
   const nextAt = item && mandateNextTime(item);
   const status = { active: label('生效中', 'Active'), paused: label('已暂停', 'Paused'),
@@ -197,7 +201,7 @@ export function AgentMandateDetailDrawer({
                 <ActionButton
                   variant="secondary"
                   label={label('按原键核对', 'Reconcile key')}
-                  disabled={busy || controlBlocked}
+                  disabled={busy || !locksAvailable || controlBlocked}
                   onAction={() => onReconcile(item.pendingUnknownOperation!.operationId)}
                 />
               )}
@@ -257,7 +261,9 @@ export function AgentMandateDetailDrawer({
                 value: [item.budgetUsage.period.start, item.budgetUsage.period.end]
                   .map(date => new Date(date).toLocaleString(locale, { timeZoneName: 'short' })).join(' → ') }
             ] : []),
-            { key: 'slots', label: label('执行中 / 全部未结束', 'Running / all open'), value: `${item.activeRunningCount}/${mandate.concurrency.maxActiveRuns} · ${item.activeRunningCount + item.waitingCount}/${mandate.concurrency.maxTotalPendingTasks}` },
+            { key: 'slots', label: label('执行中 / 全部未结束', 'Running / all open'), value: item.occupancyObserved === false
+              ? label('当前数量未核实', 'Live counts unavailable')
+              : `${item.activeRunningCount}/${mandate.concurrency.maxActiveRuns} · ${item.activeRunningCount + item.waitingCount}/${mandate.concurrency.maxTotalPendingTasks}` },
             { key: 'coalesce', label: label('合并限流窗口', 'Coalesce window'), value: `${mandate.concurrency.coalesceWindowMs} ms (${label('单批最多', 'max')} ${mandate.concurrency.maxCoalescedEventsPerBatch})` }
           ]} />
           {item.lastRound && onRecheckLast && <div className={styles.actions}>
@@ -334,7 +340,7 @@ export function AgentMandateDetailDrawer({
             {mandate.status === 'active' && (
               <ActionButton
                 variant="secondary"
-                disabled={busy || controlBlocked || Boolean(item.pendingUnknownOperation)}
+                disabled={controlLocked}
                 label={label('暂停后续唤醒', 'Pause wakeups')}
                 onAction={() => onTransition('pause')}
               />
@@ -342,7 +348,7 @@ export function AgentMandateDetailDrawer({
             {mandate.status === 'paused' && (
               <ActionButton
                 variant="primary"
-                disabled={busy || controlBlocked || !canResumeMandate(item)}
+                disabled={controlLocked || !canResumeMandate(item)}
                 label={label('恢复委托', 'Resume mandate')}
                 onAction={() => onTransition('resume')}
               />
@@ -353,7 +359,7 @@ export function AgentMandateDetailDrawer({
                 label={label('永久撤销委托', 'Revoke mandate')}
                 confirmLabel={label('确认撤销', 'Confirm revoke')}
                 tone="danger"
-                disabled={busy || controlBlocked || Boolean(item.pendingUnknownOperation)}
+                disabled={controlLocked}
                 onConfirm={() => onTransition('revoke')}
               />
             )}

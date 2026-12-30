@@ -95,6 +95,8 @@ export interface AgentContinuousMandateItem {
   mandate: AiDelegationMandateDraft;
   waitState: AgentMandateWaitState;
   nextWakeupSummary: string;
+  /** Some installed hosts return numeric placeholders without observing any slots. */
+  occupancyObserved?: boolean;
   activeRunningCount: number;
   waitingCount: number;
   lastRound: AgentMandateRoundOutcomeView | null;

@@ -587,7 +587,11 @@ export class CrmController {
   renewalMandateCreation(@Req() request: IncomingMessage, @Param() params: unknown) {
     return this.invoke(async who => {
       const route = CRM_HTTP.renewalMandateCreation, { operationId } = route.params.parse(params);
-      return route.response.parse(await this.renewalRuntime().mandateCreation(request, who, operationId));
+      const runtime = this.renewalRuntime();
+      if (typeof runtime.mandateCreation !== "function") throw new ServiceUnavailableException("当前宿主未装配持续委托创建核对");
+      const result = route.response.safeParse(await runtime.mandateCreation(request, who, operationId));
+      if (!result.success || result.data.operationId !== operationId || result.data.status === "ok" && !result.data.replayed) throw new ServiceUnavailableException("原委托创建结果暂不可核对");
+      return result.data;
     });
   }
   @Post(CRM_HTTP.renewalMandateTransition.path) @HttpCode(200)

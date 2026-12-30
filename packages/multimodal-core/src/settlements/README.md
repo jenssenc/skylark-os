@@ -263,7 +263,7 @@ operator定义在 [PAYMENT_ORDER_HTTP](payment-orders/http.ts)，client定义在
 
 [原采购核准表单](../../admin/settlements/form.tsx)可[选入本费用的来票抵扣凭据](../../admin/settlements/deductible-evidence.tsx)。选择来自实际已匹配蓝票上的已核实抵扣事实。财务仍按真实税务依据填写核准金额和说明；未通过来票账簿登记的合法外部依据仍可使用原人工路径。披露范围沿原应付、票据和文件权限。
 
-[同事务读取参加者](../invoices/cost-deduction.ts)同源复核原应付、原票、有效匹配和原抵扣记录。核准不超过原费用税额，选入凭据时还不能超过这些来票分到本费用的税额减已匹配红票；同一票不会重复增加上限。[原费用](charges.ts)继续保存人工核准，[原收据](receipt-contracts.ts)保留票据、匹配及抵扣记录的标识和当次上限，不复制票面或税务附件。[原费用历史](charge-history.ts)以原命令和收据核对期间成本资料，重放原记录不重算旧金额。
+[同事务读取接口](ports.ts)（`SettlementSources.deductibleInvoice`，由宿主提供）同源复核原应付、原票、有效匹配和原抵扣记录。核准不超过原费用税额，选入凭据时还不能超过这些来票分到本费用的税额减已匹配红票；同一票不会重复增加上限。[原费用](charges.ts)继续保存人工核准，[原收据](receipt-contracts.ts)保留票据、匹配及抵扣记录的标识和当次上限，不复制票面或税务附件。[原费用历史](charge-history.ts)以原命令和收据核对期间成本资料，重放原记录不重算旧金额。
 
 中心将 `createInvoiceCostDeductionSource(invoiceAuthority, ({ store, access }) => financeContext(store, access))` 挂入同一 `financeSources.settlements.deductibleInvoice`，并加入后台组件和服务源码资产；沿原抵扣接口和原收据 JSON，无新路由或数据库迁移。
 

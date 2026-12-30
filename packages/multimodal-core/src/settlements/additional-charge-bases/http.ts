@@ -19,15 +19,15 @@ function pageQuery(input: unknown) {
 }
 export const ADDITIONAL_CHARGE_HTTP = {
   additionalChargeList: { ...base, method: "GET", path: "enterprises/:enterpriseId/settlements/additional-charge-bases",
-    permission: "settlements:read", summary: "按原合同读取本账簿附加费核准依据及入账状态", params: enterprise, query: AdditionalChargeListQuery, response: AdditionalChargeList },
+    permission: "settlements:read", summary: "按原合同读取本账簿附加费核准依据及入账状态", params: enterprise, query: AdditionalChargeListQuery, response: AdditionalChargeList as typeof AdditionalChargeList },
   prepareAdditionalCharge: { ...base, method: "POST", path: "enterprises/:enterpriseId/settlements/additional-charge-bases/prepare",
-    permission: "settlements:confirm", summary: "核对原合同附加费条件、本方科目及实际价税", params: enterprise, body: PrepareAdditionalCharge, response: AdditionalChargePreparation },
+    permission: "settlements:confirm", summary: "核对原合同附加费条件、本方科目及实际价税", params: enterprise, body: PrepareAdditionalCharge, response: AdditionalChargePreparation as typeof AdditionalChargePreparation },
   confirmAdditionalCharge: { ...base, startsNewBusiness: true, method: "POST", path: "enterprises/:enterpriseId/settlements/additional-charge-bases",
-    permission: "settlements:confirm", summary: "财务确认附加或迟来费用，保存不可变依据", params: enterprise, body: ConfirmAdditionalCharge, response: AdditionalChargeReceipt },
+    permission: "settlements:confirm", summary: "财务确认附加或迟来费用，保存不可变依据", params: enterprise, body: ConfirmAdditionalCharge, response: AdditionalChargeReceipt as typeof AdditionalChargeReceipt },
   additionalChargeHistory: { ...base, method: "GET", path: "enterprises/:enterpriseId/settlements/additional-charge-bases/:basisId",
-    permission: "settlements:read", summary: "读取原附加费核准及准确历史", params: basis, query: AdditionalChargeHistoryQuery, response: AdditionalChargeHistory },
+    permission: "settlements:read", summary: "读取原附加费核准及准确历史", params: basis, query: AdditionalChargeHistoryQuery, response: AdditionalChargeHistory as typeof AdditionalChargeHistory },
   additionalChargeReceipt: { ...base, purpose: "original_receipt", method: "GET", path: "enterprises/:enterpriseId/settlements/additional-charge-bases/operations/:operationId",
-    permission: "settlements:read", summary: "只读本人附加费确认原收据", params: enterprise.extend({ operationId: SettlementId }).strict(), response: AdditionalChargeReceiptLookup }
+    permission: "settlements:read", summary: "只读本人附加费确认原收据", params: enterprise.extend({ operationId: SettlementId }).strict(), response: AdditionalChargeReceiptLookup as typeof AdditionalChargeReceiptLookup }
 } as const satisfies Readonly<Record<string, SubdomainHttpRoute>>;
 export function createAdditionalChargeHttpHandlers(service: AdditionalChargeBasisService) {
   return {

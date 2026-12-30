@@ -1,13 +1,13 @@
 'use strict';
-const { load } = require('./fixtures/ai-native/rental-compatibility-source.cjs');
+const { loadRental } = require('./fixtures/ai-native/rental-workspace-source.cjs');
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { prismaRuntime: Prisma } = load('@rental-os/platform-server/prisma-runtime');
-const { PrismaBudgetRepository } = load('@rental-os/ai-native-server/runtime/budget/prisma-budget.repository');
-const { PersistedBudgetEvidenceAdapter, ServerBudgetAuthorityAdapter, SubscriptionBudgetEntitlementAdapter } = load('@rental-os/ai-native-server/runtime/budget/budget-dependency-adapters');
-const { BudgetError } = load('@rental-os/ai-native-server/runtime/budget/budget.ports');
-const { BudgetService } = load('@rental-os/ai-native-server/runtime/budget/budget.service');
-const { requestFingerprint } = load('@rental-os/platform-contracts/request-fingerprint');
+const { prismaRuntime: Prisma } = loadRental('@rental-os/platform-server/prisma-runtime');
+const { PrismaBudgetRepository } = loadRental('@rental-os/rental-legacy-ai-server/runtime/budget/prisma-budget.repository');
+const { PersistedBudgetEvidenceAdapter, ServerBudgetAuthorityAdapter, SubscriptionBudgetEntitlementAdapter } = loadRental('@rental-os/rental-legacy-ai-server/runtime/budget/budget-dependency-adapters');
+const { BudgetError } = loadRental('@rental-os/rental-legacy-ai-server/runtime/budget/budget.ports');
+const { BudgetService } = loadRental('@rental-os/rental-legacy-ai-server/runtime/budget/budget.service');
+const { requestFingerprint } = loadRental('@rental-os/platform-contracts/request-fingerprint');
 
 const association = { requestId: 'req', runId: 'run', stepId: 'step', actionId: 'action', idempotencyKey: 'idem', priceVersion: 'price',
   scope: { kind: 'workspace', tenantId: 'tenant', workspaceId: 'workspace' }, config: { configId: 'cfg', configRevision: 2, credentialRef: 'vault', protocol: 'openai-compatible', provider: 'synthetic', model: 'model', tenantId: 'tenant', serviceMode: 'tenant_managed', configurationScope: { kind: 'tenant', tenantId: 'tenant' } } };
@@ -64,7 +64,7 @@ test('budget settings and indexed unit/currency projections commit together with
   assert.equal(row.moneyCurrency, 'USD'); assert.equal(row.moneyLimit, '10.250000'); assert.equal(row.unitKind, 'money');
   db.aiBudgetPolicy.findMany = async ({ where }) => row.scopeKind === where.scopeKind && row.enabled === where.enabled
     && row.unitKind === where.unitKind && row.moneyCurrency !== null ? [{ moneyCurrency: row.moneyCurrency }] : [];
-  const { readCreditCurrencies } = load('@rental-os/ai-native-server/runtime/budget/platform-credit-administration');
+  const { readCreditCurrencies } = loadRental('@rental-os/rental-legacy-ai-server/runtime/budget/platform-credit-administration');
   assert.deepEqual(await readCreditCurrencies(db), ['USD'], 'the actual credit currency reader discovers the just-saved indexed currency');
   assert.equal((await repository.settings(key)).settings.budget.quantity.currency, 'USD');
   const disabled = { ...settings, gates: { ...settings.gates, scene: { enabled: false, revision: 2 } } };
@@ -88,11 +88,11 @@ test('budget settings and indexed unit/currency projections commit together with
 function platformSettingsHarness() {
   const { createTaskInputStore } = require('./fixtures/ai-native/task-input-store.cjs');
   const { user } = require('./fixtures/ai-native/authorization-baseline.cjs');
-  const { RentalAuthService: AuthService } = load('@rental-os/rental-core/auth-service');
-  const { ApiAuthGuard } = load('@rental-os/ai-native-server/runtime/rental-adapters/api-auth.guard');
-  const { aiPersistenceScopeColumns } = load('@rental-os/ai-native-server/runtime/persistence-scope');
-  const { composeRequestBoundBudgetManagement } = load('@rental-os/ai-native-server/runtime/budget/budget-management.application');
-  const { AiBudgetManagementController } = load('@rental-os/ai-native-server/runtime/budget/budget-management.module');
+  const { RentalAuthService: AuthService } = loadRental('@rental-os/rental-core/auth-service');
+  const { ApiAuthGuard } = loadRental('@rental-os/rental-legacy-ai-server/runtime/rental-adapters/api-auth.guard');
+  const { aiPersistenceScopeColumns } = loadRental('@rental-os/rental-legacy-ai-server/runtime/persistence-scope');
+  const { composeRequestBoundBudgetManagement } = loadRental('@rental-os/rental-legacy-ai-server/runtime/budget/budget-management.application');
+  const { AiBudgetManagementController } = loadRental('@rental-os/rental-legacy-ai-server/runtime/budget/budget-management.module');
   const state = { user: user(), active: true };
   state.user.isSaasAdmin = true; state.user.permissions = ['system:ai-provider:view', 'system:ai-provider:manage'];
   const auth = new AuthService({
@@ -118,12 +118,12 @@ function platformSettingsHarness() {
 
 function tenantSettingsHarness(mode = 'platform_managed') {
   const { createTaskInputStore } = require('./fixtures/ai-native/task-input-store.cjs');
-  const { aiPersistenceScopeColumns } = load('@rental-os/ai-native-server/runtime/persistence-scope');
-  const { SubscriptionService } = load('@rental-os/platform-server/subscription');
-  const { SecretBox } = load('@rental-os/platform-server/secret-box');
-  const { tenantModelCredentialReference } = load('@rental-os/ai-native-server/runtime/tenant-model-config.service');
-  const { composeRequestBoundBudgetManagement } = load('@rental-os/ai-native-server/runtime/budget/budget-management.application');
-  const { AiBudgetManagementController } = load('@rental-os/ai-native-server/runtime/budget/budget-management.module');
+  const { aiPersistenceScopeColumns } = loadRental('@rental-os/rental-legacy-ai-server/runtime/persistence-scope');
+  const { SubscriptionService } = loadRental('@rental-os/platform-server/subscription');
+  const { SecretBox } = loadRental('@rental-os/platform-server/secret-box');
+  const { tenantModelCredentialReference } = loadRental('@rental-os/rental-legacy-ai-server/runtime/tenant-model-config.service');
+  const { composeRequestBoundBudgetManagement } = loadRental('@rental-os/rental-legacy-ai-server/runtime/budget/budget-management.application');
+  const { AiBudgetManagementController } = loadRental('@rental-os/rental-legacy-ai-server/runtime/budget/budget-management.module');
   const h = platformSettingsHarness(), now = new Date();
   h.state.user.isSaasAdmin = false; h.state.user.isPlatformAdmin = true;
   h.state.user.permissions = ['system:params:view', 'system:params:manage'];
@@ -209,7 +209,7 @@ test('tenant budget first configuration refuses BYOK money budgets and keeps mis
 // These are committed-configuration fixtures, not real rotation, capability or
 // PostgreSQL evidence. Rebinding must retain the original budget and financial rows.
 test('tenant budget configuration lifecycle preserves original money, held rows and receipts across modes and revisions', async () => {
-  const { tenantModelCredentialReference } = load('@rental-os/ai-native-server/runtime/tenant-model-config.service');
+  const { tenantModelCredentialReference } = loadRental('@rental-os/rental-legacy-ai-server/runtime/tenant-model-config.service');
   const money = { state: 'limited', quantity: { unit: 'money', amount: '1.000001', currency: 'USD', scale: 6 } };
   for (const scope of ['tenant', 'workspace']) {
     const h = tenantSettingsHarness('tenant_managed'), configuration = () => h.store.state.aiTenantModelConfiguration[0];
@@ -451,7 +451,7 @@ test('settled actual usage remains in the durable budget aggregate', async () =>
 
 test('BYOK configuration and price rotation retain original concurrency and Run call limits', async () => {
   const { createTaskInputStore, clone } = require('./fixtures/ai-native/task-input-store.cjs');
-  const { byokMeterScene, ensureByokMeterPolicy } = load('@rental-os/ai-native-server/runtime/budget/byok-usage-meter');
+  const { byokMeterScene, ensureByokMeterPolicy } = loadRental('@rental-os/rental-legacy-ai-server/runtime/budget/byok-usage-meter');
   const now = new Date('2026-10-04T12:00:00Z');
   for (const scenario of [
     { status: 'pending_reconciliation', count: 4 },
@@ -561,8 +561,8 @@ function callHistoryMatches(row, where) {
   return !where.configuration || row.configuration.serviceMode === where.configuration.equals;
 }
 function callHistoryHarness(rows = [callHistoryRow()]) {
-  const { AiCreditService } = load('@rental-os/ai-native-server/runtime/budget/ai-credit.service');
-  const { AiCreditController } = load('@rental-os/ai-native-server/runtime/budget/ai-credit.controller');
+  const { AiCreditService } = loadRental('@rental-os/rental-legacy-ai-server/runtime/budget/ai-credit.service');
+  const { AiCreditController } = loadRental('@rental-os/rental-legacy-ai-server/runtime/budget/ai-credit.controller');
   const trace = [], current = { user: { id: 'manager', tenantId: 'tenant', isActive: true, isSaasAdmin: false,
     isPlatformAdmin: false, permissions: ['system:params:manage'] }, tenantUser: { isPlatformAdmin: true, permissions: ['system:params:manage'] },
     hasWorkspaces: true, workspaceValid: true, workspaceId: 'workspace' };
@@ -581,9 +581,9 @@ function callHistoryHarness(rows = [callHistoryRow()]) {
     user: { findMany: async args => { trace.push(['users', args]); return [{ id: 'actor', displayName: '操作人' }]; } },
     $queryRaw: async query => {
       trace.push(['counts', query]);
-      assert.ok(query.sql.includes('JOIN business_workspaces w ON w.tenantId = c.tenantId AND w.id = c.workspaceId'));
-      assert.ok(query.sql.includes("s.workspaceId = w.id AND s.kind = 'WORKSPACE'") && query.sql.includes('g.scopeId = s.id'));
-      assert.ok(query.sql.includes('c.tenantId = ?') && query.values.includes('tenant'));
+      assert.ok(query.sql.includes('JOIN business_workspaces w ON w."tenantId" = c."tenantId" AND w.id = c."workspaceId"'));
+      assert.ok(query.sql.includes(`s."workspaceId" = w.id AND s.kind = 'workspace'`) && query.sql.includes('g."scopeId" = s.id'));
+      assert.ok(query.sql.includes('c."tenantId" = ?') && query.values.includes('tenant'));
       const dates = query.values.filter(value => value instanceof Date), [since, until, position] = dates;
       const mode = query.values.find(value => ['platform_managed', 'tenant_managed'].includes(value));
       const lookup = query.sql.includes('AND c.id = ?'), tuple = query.sql.includes('c.id < ?');
@@ -615,7 +615,7 @@ function callHistoryHarness(rows = [callHistoryRow()]) {
 const callHistoryError = code => error => error.getResponse?.().code === code;
 
 function callHistoryCount(parent, receiptState = 'observed', settled = true) {
-  const count = load('@rental-os/ai-native-server/runtime/input-counting/input-count-tokens.receipt');
+  const count = loadRental('@rental-os/rental-legacy-ai-server/runtime/input-counting/input-count-tokens.receipt');
   parent.configuration.protocol = 'anthropic_messages'; parent.configurationHash = requestFingerprint(parent.configuration);
   parent.accountingReceipts[0].reservation.configurationHash = parent.configurationHash;
   refreshCallHistoryEvidence(parent);
@@ -648,8 +648,8 @@ function callHistoryCount(parent, receiptState = 'observed', settled = true) {
 
 function creditCommandHarness(platform = false) {
   const { createTaskInputStore } = require('./fixtures/ai-native/task-input-store.cjs');
-  const { AiCreditService } = load('@rental-os/ai-native-server/runtime/budget/ai-credit.service');
-  const { AiCreditController } = load('@rental-os/ai-native-server/runtime/budget/ai-credit.controller');
+  const { AiCreditService } = loadRental('@rental-os/rental-legacy-ai-server/runtime/budget/ai-credit.service');
+  const { AiCreditController } = loadRental('@rental-os/rental-legacy-ai-server/runtime/budget/ai-credit.controller');
   const h = platformSettingsHarness();
   h.state.user.isSaasAdmin = platform; h.state.user.isPlatformAdmin = !platform;
   h.state.user.permissions = platform ? ['system:ai-provider:view', 'system:ai-provider:manage'] : ['system:params:manage'];
@@ -922,7 +922,7 @@ test('tenant call history uses original money/calls/tokens evidence and never di
 });
 
 test('counted requests reach tenant call history without becoming Tokens or platform money', async () => {
-  const schemas = load('@rental-os/ai-native-server/runtime/contracts/ai-credit').AI_CREDIT_COMPONENT_SCHEMAS;
+  const schemas = loadRental('@rental-os/rental-legacy-ai-server/runtime/contracts/ai-credit').AI_CREDIT_COMPONENT_SCHEMAS;
   const validators = require('./fixtures/ai-native/contract-consumer.cjs').validatorsFor(schemas, {});
   for (const mode of ['platform_managed', 'tenant_managed']) {
     const parent = callHistoryRow('model-counted', mode, mode === 'platform_managed' ? 'money' : 'calls');

@@ -2,7 +2,7 @@ import { use, useReducer, type ComponentType, type ReactNode } from "react";
 import { Alert, Button } from "./components/ui";
 import { useLocale } from "./app/locale";
 
-function PageLoadError({ retry }: { retry: () => void }) {
+export function PageLoadError({ retry }: { retry: () => void }) {
   const { locale, t } = useLocale();
   return <Alert type="error" showIcon
     title={locale === "en-US" ? "Could not load this page." : "页面加载失败"}

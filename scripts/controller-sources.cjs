@@ -71,6 +71,22 @@ function createControllerSourceLoader(repoRoot, dependencyDirectory, selection =
     return checkedPath(repoRoot, file);
   }
 
+  // 可选 peer 在开发宿主内可能以 file: 别名引用。仅在声明它的工作区解析，
+  // 目标须为同树同版本包，子路径仍走目标包的正式 exports。
+  function localPeer(from, name) {
+    if (!name.startsWith("@rental-os/")) return;
+    const source = path.resolve(repoRoot, from);
+    for (const { directory, manifest } of workspacePackages.values()) {
+      if (!source.startsWith(directory + path.sep)) continue;
+      const spec = manifest.devDependencies?.[name], version = manifest.peerDependencies?.[name];
+      if (typeof spec !== "string" || !spec.startsWith("file:") || typeof version !== "string" || !version
+        || manifest.peerDependenciesMeta?.[name]?.optional !== true) continue;
+      const target = path.resolve(directory, spec.slice(5));
+      for (const candidate of workspacePackages.values()) {
+        if (candidate.directory === target && candidate.manifest.version === version) return candidate;
+      }
+    }
+  }
   // Rental's paired host uses a file dependency under an alternate package
   // name. Limit that alias to this consumer and the versioned public exports.
   let rentalPublicData;
@@ -93,7 +109,7 @@ function createControllerSourceLoader(repoRoot, dependencyDirectory, selection =
     const parts = specifier.split("/");
     const packageName = parts.slice(0, specifier.startsWith("@") ? 2 : 1).join("/");
     const workspace = workspacePackages.get(packageName)
-      ?? (packageName === "@rental-os/public-ai-data" ? rentalDataSource(from, packageName) : undefined);
+      ?? (packageName === "@rental-os/public-ai-data" ? rentalDataSource(from, packageName) : localPeer(from, packageName));
     // 第三方依赖可只读复用；本项目包不能退回其他树链接或陈旧 dist。
     if (!workspace) {
       if (specifier.startsWith("@rental-os/")) throw new Error(`本工作树缺少正式包：${packageName}`);

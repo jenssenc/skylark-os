@@ -2,11 +2,13 @@
  * this module owns geometry and motion without importing an authentication runtime. */
 import { Children, isValidElement, useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import { useLocation } from "react-router-dom";
+import { Breadcrumb } from "antd";
 import { toCssTiming, useShouldReduceMotion, useTempoTransition } from "@animate-ui/react/utils/motion";
 import { ADMIN_SHELL_METRICS, ADMIN_SIDEBAR_METRICS, ADMIN_SIDEBAR_REFERENCE_MOTION } from "../app/designTokens";
 import { useAppearance } from "../app/theme";
 import { useLocale } from "../app/locale";
 import { MenuOutlined, RightOutlined } from "./ui/icons";
+import { BusinessUiScopeProvider, useBusinessUiScope, type BusinessUiScope } from "./ui/BusinessUiScope";
 import { Sidebar, SidebarProvider, SidebarHeader, SidebarContent, SidebarFooter, SidebarRail, SidebarTrigger, SidebarInset, SidebarInput, useSidebar } from "./animate-sidebar/runtime/sidebar";
 import { TooltipProvider } from "./animate-sidebar/runtime/tooltip";
 import { Separator } from "./animate-sidebar/runtime/separator";
@@ -22,6 +24,23 @@ export interface ShellNavigation {
   onNavigate: (path: string) => void;
   resetSearch: () => void;
 }
+
+/** A host-supplied section keeps the live page-title target in the shared breadcrumb. */
+export function WorkspaceSectionBreadcrumb({ section, current }: { section: string; current: string }) {
+  const { t } = useLocale();
+  return <Breadcrumb aria-label={t("面包屑")} separator={<RightOutlined size={13} className="workspace-breadcrumb-separator" />}
+    items={[
+      { key: "section", title: <span className="breadcrumb-section">{section}</span> },
+      { key: "current", title: <WorkspaceBreadcrumbCurrent>{current}</WorkspaceBreadcrumbCurrent> },
+    ]} />;
+}
+
+/** Extend the list command only; identity and its currentness always come from the parent. */
+export function WorkspaceSelectionCommand({ command, children }: { command?: BusinessUiScope["selectionCommand"]; children: ReactNode }) {
+  const scope = useBusinessUiScope();
+  return <BusinessUiScopeProvider value={{ ...scope, selectionCommand: command }}>{children}</BusinessUiScopeProvider>;
+}
+
 export interface BusinessShellProps {
   fullWidth?: boolean;
   /** Share logo-slot controls and reference motion independently of the outer frame. */
@@ -44,6 +63,8 @@ export interface BusinessShellProps {
   /** Independent panel toggle stays at the trailing edge after page actions. */
   headerPanelControl?: ReactNode;
   headerClassName?: string;
+  /** A registered canvas scrolls its own panes. The frame still owns all outer spacing. */
+  contentMode?: "page" | "canvas";
   contentClassName?: string;
   /** Frame adapters can use the original column or place its header above a split body. */
   wrapContent?: (column: ReactNode, parts: { header: ReactNode; body: ReactNode }) => ReactNode;
@@ -124,7 +145,7 @@ export function BusinessShell(props: BusinessShellProps) {
 }
 
 function BusinessShellContents({ fullWidth, referenceSidebar = fullWidth, identity, brand, account, selectedKey, navigation: renderNavigation, sidebarExtra, sidebarFooter,
-  headerContext, headerTitleTarget = true, headerActions, headerUtilities, headerTime, headerPanelControl, headerClassName, contentClassName, wrapContent, overlay, children,
+  headerContext, headerTitleTarget = true, headerActions, headerUtilities, headerTime, headerPanelControl, headerClassName, contentMode, contentClassName, wrapContent, overlay, children,
   sidebarWidth, defaultSidebarWidth, resizingSidebar, onSidebarResizeState, onSidebarWidthChange, onSidebarWidthReset }: BusinessShellProps & {
   sidebarWidth: number;
   defaultSidebarWidth: number;
@@ -205,7 +226,8 @@ function BusinessShellContents({ fullWidth, referenceSidebar = fullWidth, identi
       {headerPanelControl && <div className="workspace-header-panel-control">{headerPanelControl}</div>}
     </div>
   </header>;
-  const body = <div ref={contentRef} className={`app-content${contentClassName ? ` ${contentClassName}` : ""}`} data-admin-content tabIndex={-1} style={{ flex: "1 1 auto" }}>
+  const body = <div ref={contentRef} className={`app-content${contentClassName ? ` ${contentClassName}` : ""}`} data-admin-content
+    data-workspace-canvas={contentMode === "canvas" || undefined} tabIndex={-1} style={{ flex: "1 1 auto" }}>
     <div className="content-canvas"><WorkspaceNavigationProvider value={navigation.context}>{children}</WorkspaceNavigationProvider></div>
   </div>;
   const column = <>{header}{body}</>;

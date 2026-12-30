@@ -25,26 +25,26 @@ const execute = { ...base, method: "POST", permission: "settlements:allocate" } 
 const self = { audience: "client", purpose: "business", startsNewBusiness: false, permission: "settlements:self" } as const;
 const root = "enterprises/:enterpriseId/settlements/prepaid-balances", clientRoot = "enterprises/:enterpriseId/customers/:customerId/finance/prepaid-balances";
 export const PREPAID_BALANCE_HTTP = {
-  prepaidSurplus: { ...read, path: `${root}/surplus`, params: scope, query: surplus, response: PrepaidAssessment },
-  prepaidCarryovers: { ...read, path: root, params: scope, query: list, response: PrepaidPage },
-  prepaidCarryoverOperation: { ...read, purpose: "original_receipt", path: `${root}/operations/:operationId`, params: scope.extend({ operationId: SettlementId }), response: PrepaidLookup },
-  prepaidCarryover: { ...read, path: `${root}/records/:recordId`, params: record, response: PrepaidView },
+  prepaidSurplus: { ...read, path: `${root}/surplus`, params: scope, query: surplus, response: PrepaidAssessment as typeof PrepaidAssessment },
+  prepaidCarryovers: { ...read, path: root, params: scope, query: list, response: PrepaidPage as typeof PrepaidPage },
+  prepaidCarryoverOperation: { ...read, purpose: "original_receipt", path: `${root}/operations/:operationId`, params: scope.extend({ operationId: SettlementId }), response: PrepaidLookup as typeof PrepaidLookup },
+  prepaidCarryover: { ...read, path: `${root}/records/:recordId`, params: record, response: PrepaidView as typeof PrepaidView },
   prepaidCarryoverHistory: { ...read, path: `${root}/records/:recordId/history`, params: record, response: z.array(PrepaidEvent) },
-  preparePrepaidCarryover: { ...prepare, path: root, params: scope, body: PreparePrepaidCarryover, response: PrepaidReceipt },
-  confirmPrepaidCarryover: { ...prepare, path: `${root}/:recordId/confirm`, params: record, body: PrepaidCommand, response: PrepaidReceipt },
-  cancelPrepaidCarryover: { ...prepare, path: `${root}/:recordId/cancel`, params: record, body: PrepaidCommand, response: PrepaidReceipt },
-  carryPrepaidBalance: { ...execute, path: `${root}/:recordId/carry`, params: record, body: PrepaidCommand, response: PrepaidReceipt },
-  usePrepaidBalance: { ...execute, path: `${root}/:recordId/use`, params: record, body: UsePrepaidBalance, response: PrepaidReceipt },
-  preparePrepaidRefund: { ...prepare, path: `${root}/refund-drafts`, params: scope, body: PreparePrepaidRefund, response: SettlementReceiptSchema },
-  customerPrepaidSurplus: { ...self, method: "GET", path: `${clientRoot}/surplus`, params: customer, query: clientSurplus, response: CustomerPrepaidAssessment },
-  customerPrepaidCarryovers: { ...self, method: "GET", path: clientRoot, params: customer, query: clientList, response: CustomerPrepaidPage },
-  customerPrepaidCarryoverOperation: { ...self, method: "GET", purpose: "original_receipt", path: `${clientRoot}/operations/:operationId`, params: customer.extend({ operationId: SettlementId }), response: CustomerPrepaidLookup },
-  customerPrepaidCarryover: { ...self, method: "GET", path: `${clientRoot}/records/:recordId`, params: customerRecord, response: CustomerPrepaidView },
-  customerPrepaidCarryoverHistory: { ...self, method: "GET", path: `${clientRoot}/records/:recordId/history`, params: customerRecord, response: CustomerPrepaidHistory },
-  prepareCustomerPrepaidCarryover: { ...self, method: "POST", path: clientRoot, params: customer, body: PreparePrepaidCarryover, response: CustomerPrepaidReceipt },
-  confirmCustomerPrepaidCarryover: { ...self, method: "POST", path: `${clientRoot}/:recordId/confirm`, params: customerRecord, body: PrepaidCommand, response: CustomerPrepaidReceipt },
-  cancelCustomerPrepaidCarryover: { ...self, method: "POST", path: `${clientRoot}/:recordId/cancel`, params: customerRecord, body: PrepaidCommand, response: CustomerPrepaidReceipt },
-  prepareCustomerPrepaidRefund: { ...self, method: "POST", path: `${clientRoot}/refund-drafts`, params: customer, body: PreparePrepaidRefund, response: CustomerSettlementReceiptSchema }
+  preparePrepaidCarryover: { ...prepare, path: root, params: scope, body: PreparePrepaidCarryover, response: PrepaidReceipt as typeof PrepaidReceipt },
+  confirmPrepaidCarryover: { ...prepare, path: `${root}/:recordId/confirm`, params: record, body: PrepaidCommand, response: PrepaidReceipt as typeof PrepaidReceipt },
+  cancelPrepaidCarryover: { ...prepare, path: `${root}/:recordId/cancel`, params: record, body: PrepaidCommand, response: PrepaidReceipt as typeof PrepaidReceipt },
+  carryPrepaidBalance: { ...execute, path: `${root}/:recordId/carry`, params: record, body: PrepaidCommand, response: PrepaidReceipt as typeof PrepaidReceipt },
+  usePrepaidBalance: { ...execute, path: `${root}/:recordId/use`, params: record, body: UsePrepaidBalance, response: PrepaidReceipt as typeof PrepaidReceipt },
+  preparePrepaidRefund: { ...prepare, path: `${root}/refund-drafts`, params: scope, body: PreparePrepaidRefund, response: SettlementReceiptSchema as typeof SettlementReceiptSchema },
+  customerPrepaidSurplus: { ...self, method: "GET", path: `${clientRoot}/surplus`, params: customer, query: clientSurplus, response: CustomerPrepaidAssessment as typeof CustomerPrepaidAssessment },
+  customerPrepaidCarryovers: { ...self, method: "GET", path: clientRoot, params: customer, query: clientList, response: CustomerPrepaidPage as typeof CustomerPrepaidPage },
+  customerPrepaidCarryoverOperation: { ...self, method: "GET", purpose: "original_receipt", path: `${clientRoot}/operations/:operationId`, params: customer.extend({ operationId: SettlementId }), response: CustomerPrepaidLookup as typeof CustomerPrepaidLookup },
+  customerPrepaidCarryover: { ...self, method: "GET", path: `${clientRoot}/records/:recordId`, params: customerRecord, response: CustomerPrepaidView as typeof CustomerPrepaidView },
+  customerPrepaidCarryoverHistory: { ...self, method: "GET", path: `${clientRoot}/records/:recordId/history`, params: customerRecord, response: CustomerPrepaidHistory as typeof CustomerPrepaidHistory },
+  prepareCustomerPrepaidCarryover: { ...self, method: "POST", path: clientRoot, params: customer, body: PreparePrepaidCarryover, response: CustomerPrepaidReceipt as typeof CustomerPrepaidReceipt },
+  confirmCustomerPrepaidCarryover: { ...self, method: "POST", path: `${clientRoot}/:recordId/confirm`, params: customerRecord, body: PrepaidCommand, response: CustomerPrepaidReceipt as typeof CustomerPrepaidReceipt },
+  cancelCustomerPrepaidCarryover: { ...self, method: "POST", path: `${clientRoot}/:recordId/cancel`, params: customerRecord, body: PrepaidCommand, response: CustomerPrepaidReceipt as typeof CustomerPrepaidReceipt },
+  prepareCustomerPrepaidRefund: { ...self, method: "POST", path: `${clientRoot}/refund-drafts`, params: customer, body: PreparePrepaidRefund, response: CustomerSettlementReceiptSchema as typeof CustomerSettlementReceiptSchema }
 } as const;
 
 /** 逐路由绑定路径主体及闭合body；中心无需自行复制这组字段或遗漏path/body一致性核对。 */

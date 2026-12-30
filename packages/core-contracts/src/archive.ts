@@ -42,6 +42,30 @@ function tarName(name: string): { name: string; prefix: string } {
   throw new Error("Core包路径超过USTAR支持的UTF-8长度");
 }
 
+// 只在宿主显式指定的一次同步准备内复用压缩。失败、返回或嵌套调用都不能把缓存带到下次准备。
+let compressionCache: { entries: Map<string, Uint8Array>; remaining: number } | undefined;
+export function withCoreArchiveCompressionCache<T>(prepare: () => T): T {
+  const previous = compressionCache;
+  compressionCache = { entries: new Map(), remaining: 32 * 1024 * 1024 };
+  try { return prepare(); }
+  finally { compressionCache = previous; }
+}
+
+function compressArchive(tar: Buffer): Buffer {
+  const cache = compressionCache;
+  if (!cache) return gzipSync(tar, { level: 9 });
+  // 文件和字节可原地改变。只认本次重建的完整 USTAR，不认 Map 身份、清单或来包自报摘要。
+  const key = digest(tar), cached = cache.entries.get(key);
+  if (cached) return Buffer.from(cached);
+  const bytes = gzipSync(tar, { level: 9 });
+  if (bytes.length <= cache.remaining && cache.entries.size < CORE_ARCHIVE_LIMITS.files) {
+    // 原锁重制会尝试不同的 OS 头，缓存不能和调用者共用可写缓冲区。
+    cache.entries.set(key, Uint8Array.from(bytes));
+    cache.remaining -= bytes.length;
+  }
+  return bytes;
+}
+
 export function createCoreArchive(files: ReadonlyMap<string, Uint8Array>): { bytes: Uint8Array; sha256: string } {
   const paths = [...files.keys()].sort(); names(paths);
   const chunks: Buffer[] = [];
@@ -60,24 +84,32 @@ export function createCoreArchive(files: ReadonlyMap<string, Uint8Array>): { byt
     chunks.push(header, Buffer.from(content), Buffer.alloc(padding(content.length) - content.length));
   }
   chunks.push(Buffer.alloc(2 * block));
-  const bytes = gzipSync(Buffer.concat(chunks), { level: 9 });
+  const bytes = compressArchive(Buffer.concat(chunks));
   return { bytes, sha256: digest(bytes) };
 }
 
-/** 已展开的固定包按原 USTAR 重制。跨平台（Linux/Windows/macOS）只允许标准 gzip OS 字节不同，仍匹配原锁的完整 SHA-256。 */
-export function matchesInstalledCoreArchive(files: ReadonlyMap<string, Uint8Array>, expectedSha256: string): boolean {
+/** 只从固定文件集重制原包。返回值必须逐字节符合原锁摘要，不能用于改写收到的压缩包。 */
+export function rebuildPinnedCoreArchive(files: ReadonlyMap<string, Uint8Array>, expectedSha256: string): Uint8Array | undefined {
   CoreArtifactHashSchema.parse(expectedSha256);
   const { bytes, sha256 } = createCoreArchive(files);
-  if (sha256 === expectedSha256) return true;
+  if (sha256 === expectedSha256) return bytes;
   const level9Header = [0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 2];
   const supportedOsCodes = [3, 10, 19] as const;
   const osOffset = level9Header.length;
   const os = bytes[osOffset];
   if (!supportedOsCodes.includes(os as 3 | 10 | 19) || bytes.length < 18
-    || !level9Header.every((value, index) => bytes[index] === value)) return false;
-  return supportedOsCodes.some(candidate => candidate !== os
-    && createHash("sha256").update(bytes.subarray(0, osOffset)).update(Buffer.from([candidate]))
-      .update(bytes.subarray(osOffset + 1)).digest("hex") === expectedSha256);
+    || !level9Header.every((value, index) => bytes[index] === value)) return undefined;
+  // 只在本次新建的缓冲区复现 Linux、Windows、macOS 头。核验与恢复共用同一个匹配结果。
+  for (const candidate of supportedOsCodes) {
+    if (candidate === os) continue;
+    bytes[osOffset] = candidate;
+    if (digest(bytes) === expectedSha256) return bytes;
+  }
+  return undefined;
+}
+
+export function matchesInstalledCoreArchive(files: ReadonlyMap<string, Uint8Array>, expectedSha256: string): boolean {
+  return rebuildPinnedCoreArchive(files, expectedSha256) !== undefined;
 }
 
 export function readCoreArchive(bytes: Uint8Array, expectedSha256: string): CoreArchive {

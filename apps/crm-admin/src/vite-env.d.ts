@@ -1,4 +1,7 @@
 /// <reference types="vite/client" />
+declare module "virtual:crm-session" {
+  export const rentalOpenApi: string | undefined;
+}
 declare module "virtual:crm-core-manifest" {
   import type { CoreManifest } from "@rental-os/core-contracts";
   const manifest: CoreManifest | null;

@@ -6,7 +6,7 @@ import { PROCUREMENT_RECEIVABLE_SERVICE, ProcurementReceivableController } from 
 import { createProcurementReceivableServices, type ProcurementReceivableModuleContext, type ProcurementReceivableModuleServices } from "./services";
 const files = ["contracts", "http", "index", "integrity", "module", "postgres", "nest", "operations", "ports", "service", "services"];
 export const procurementReceivableModule = {
-  id: "finance-procurement-receivables", createServices: createProcurementReceivableServices, http: PROCUREMENT_RECEIVABLE_HTTP,
+  id: "finance-procurement-receivables", createServices: createProcurementReceivableServices, http: PROCUREMENT_RECEIVABLE_HTTP as typeof PROCUREMENT_RECEIVABLE_HTTP,
   serviceHttp: {}, permissions: [], openApiSchema: () => undefined,
   controllers: [ProcurementReceivableController], providers: [{ provide: PROCUREMENT_RECEIVABLE_SERVICE, inject: [MULTIMODAL_HTTP_SERVICE],
     useFactory(service: ProcurementReceivableModuleServices) {

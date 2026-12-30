@@ -1,9 +1,9 @@
 'use strict';
 const test = require('node:test'), assert = require('node:assert/strict');
-const { load } = require('./fixtures/ai-native/rental-compatibility-source.cjs');
+const { loadRental } = require('./fixtures/ai-native/rental-workspace-source.cjs');
 require('./fixtures/ai-native/contract-consumer.cjs').blockNetwork(test);
-const { PlatformModelConfigService } = load('@rental-os/ai-native-server/runtime/platform-model-config.service');
-const { SecretBox } = load('@rental-os/platform-server/secret-box');
+const { PlatformModelConfigService } = loadRental('@rental-os/rental-legacy-ai-server/runtime/platform-model-config.service');
+const { SecretBox } = loadRental('@rental-os/platform-server/secret-box');
 const context = { tenantId: 'tenant-b02', workspaceId: 'space-b02', actorId: 'admin-b02' };
 const settings = { expectedRevision: 0, enabled: true, protocol: 'openai_chat_completions', baseUrl: 'https://synthetic.example.test/v1', model: 'custom/model', apiKey: 'synthetic-key' };
 function harness(record) { const rows = new Map(record ? [[context.tenantId, structuredClone(record)]] : []), events = []; const ports = { authorize: async (_, action) => events.push(action), repository: { read: async id => rows.get(id) ?? null, compareAndSwap: async (id, revision, next) => { if ((rows.get(id)?.revision ?? 0) !== revision) return false; rows.set(id, structuredClone(next)); return true; } } }; return { rows, events, service: new PlatformModelConfigService(ports, new SecretBox({ get: name => name === 'INTEGRATION_ENCRYPTION_KEY' ? 'synthetic-box-key-only-0123456789012345' : name === 'NODE_ENV' ? 'production' : undefined })) }; }

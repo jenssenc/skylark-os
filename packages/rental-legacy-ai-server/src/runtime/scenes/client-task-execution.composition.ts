@@ -3,7 +3,7 @@ import type { PrismaClient } from '@prisma/client';
 import { z } from 'zod';
 import { AI_TASK_DRAFT_VERSION, type AiExecutionContext } from '@rental-os/shared';
 import { requestFingerprint } from '@rental-os/platform-contracts/request-fingerprint';
-import { AiScopeRepository } from '../ai-scope.repository';
+import { AiScopeRepository, AiScopeResolutionError } from '../ai-scope.repository';
 import { AiTaskRepository, AiTaskRepositoryError, aiTaskAccessFromContext,
   type AiTaskRepositoryAuthority } from '../ai-task.repository';
 import { AiTaskCreationRepository } from '../ai-task-creation.repository';
@@ -83,7 +83,8 @@ export function composePersistedClientTaskAuthorization(dependencies: AiClientTa
     } });
     if (!task || task.id !== id || task.ownerKind !== 'CUSTOMER' || task.ownerId !== access.actorId
       || task.audience !== 'CLIENT' || task.scopeKind !== access.scope.kind
-      || !task.scope || Object.entries(access.scope).some(([key, expected]) => task.scope[key as keyof typeof task.scope] !== expected)
+      || !task.scope || task.scope.id !== task.scopeId
+      || Object.entries(access.scope).some(([key, expected]) => task.scope[key as keyof typeof task.scope] !== expected)
       || task.contractVersion !== AI_TASK_DRAFT_VERSION || task.archivedAt !== null
       || task.sceneCode !== scene.sceneCode || task.sceneVersion !== scene.sceneVersion
       || task.inputRef !== input.id || task.inputHash !== input.inputHash || task.inputRevision !== input.revision
@@ -142,12 +143,12 @@ export function composePersistedClientTaskAuthorization(dependencies: AiClientTa
       'WAITING_EXTERNAL', 'CANCEL_REQUESTED'].includes(task.status)) throw denied();
     if (['request_input', 'submit_input', 'resume_input'].includes(operation) && (task.cancelRequestedAt !== null
       || (operation === 'request_input' ? !['RUNNING', 'WAITING_INPUT'].includes(task.status) : task.status !== 'WAITING_INPUT'))) throw denied();
-    return { policy: grant.policy, context: grant.context, taskId: id, expiresAt: new Date(expiresAt),
+    return { policy: grant.policy, scope: task.scope, context: grant.context, taskId: id, expiresAt: new Date(expiresAt),
       proof: requestFingerprint({ identity: identityHash(grant.context),
       task, originRun, inputHash: input.inputHash, policy: grant.policy,
       gates: grant.policyHash, continuationProof }) };
   };
-  const readGrant = async (taskId: string | null, operation: ClientTaskOperation) => {
+  const readScopedGrant = async (taskId: string | null, operation: ClientTaskOperation) => {
     // One closed read, with no mutation/effect between snapshots. Keep fresh
     // Guard/order/publication reads at entry, between snapshots and after the
     // second business snapshot, then close with a current policy read. The nested readers
@@ -162,9 +163,11 @@ export function composePersistedClientTaskAuthorization(dependencies: AiClientTa
     const closingPolicy = await authority.policy(subject(after), policyOperation(operation));
     if (first.proof !== current.proof || identityHash(first.context) !== identityHash(current.context)
       || middleProof !== afterProof || policyProof(current.policy) !== policyProof(closingPolicy)) throw denied();
-    const { policy: _policy, ...result } = current;
-    return structuredClone(result);
+    const { policy: _policy, scope, ...grant } = current;
+    return structuredClone({ grant, scope });
   };
+  const readGrant = async (taskId: string | null, operation: ClientTaskOperation) =>
+    (await readScopedGrant(taskId, operation)).grant;
   const authorize = async (taskId: string | null, operation: ClientTaskOperation) =>
     (await readGrant(taskId, operation)).context;
   const actions: AiTaskRepositoryAuthority = {
@@ -177,7 +180,21 @@ export function composePersistedClientTaskAuthorization(dependencies: AiClientTa
       return Promise.reject(denied());
     }
   };
-  const scopes = new AiScopeRepository(dependencies.db, { resolve: () => authorize(null, 'read') }, clock);
+  // Both Task snapshots already join the canonical scope. Their proof includes
+  // the entire relation, bounded by three live Guard/order/publication reads.
+  // Use it only for this lookup. Routing still resolves the separate owner.
+  class ClientTaskScopes extends AiScopeRepository {
+    constructor(private readonly taskId: string | null, private readonly operation: 'read' | 'execute') {
+      super(dependencies.db, { resolve: () => authorize(taskId, operation) }, clock);
+    }
+    override async resolveCurrent() {
+      const { grant, scope } = await readScopedGrant(this.taskId, this.operation)
+        .catch(() => { throw new AiScopeResolutionError('AI_ACCESS_DENIED'); });
+      const { context, columns } = this.currentIdentity(grant.context);
+      return { context, scope: this.project(scope, columns) };
+    }
+  }
+  const scopes: AiScopeRepository = new ClientTaskScopes(null, 'read');
   return Object.freeze({ scopes, authority: actions, tasks: new AiTaskRepository(dependencies.db, actions, clock),
     /** Narrow cancellation consumer, not a general transition/execute grant.
      * Only the fixed cancel_requested command can reach this private writer. */
@@ -265,6 +282,7 @@ export function composePersistedClientTaskAuthorization(dependencies: AiClientTa
         retryable: false as const, nextAction: 'read_original_task' as const });
     } }),
     execution: Object.freeze({ authorize: (taskId: string) => authorize(taskId, 'execute'),
+      scopesForTask: (taskId: string): AiScopeRepository => new ClientTaskScopes(taskId, 'execute'),
       readOriginalGrant: () => readGrant(null, 'read'),
       authorizeAccounting: (taskId: string) => authorize(taskId, 'accounting'),
       readGrant: (taskId: string, operation: 'read' | 'execute' | 'accounting') => readGrant(taskId, operation) }) });

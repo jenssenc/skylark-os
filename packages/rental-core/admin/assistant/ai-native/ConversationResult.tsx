@@ -57,11 +57,13 @@ const emptyReviewSnapshot = () => emptyReview;
 class ConversationModelResultRefusal extends Error {
   constructor(cause: unknown) { super('AI_RESOURCE_UNAVAILABLE', { cause }); }
 }
-export const ConversationResult = forwardRef(function ConversationResult({ identity, conversationId, turn, current, onAccessDenied, onAnswerReceipt,
+export const ConversationResult = forwardRef(function ConversationResult({ identity, conversationId, turn, current, canRetainDraft, onAccessDenied, onAnswerReceipt,
   embedded = false, autoRead = false, readOnly = false, onResultChange, view: paneView, onReviewRequested, taskSnapshot,
   presentationVisible = true, resultUnavailable = false, inspectResult, resultNavigation, reviewNavigation, onAdmissionChanged, quoteReturn, onQuoteGuiDeparture,
   onTaskVerificationUnavailable, onOpenPlan, onOpenApprovalPlan, onOpenOrderReceipt, onOpenLinkedOrderReceipt, newWorkAllowed = true }: {
   identity?: string; conversationId: string; turn: AiConversationTurnObservationDraft; current: () => boolean;
+  /** Keeps an editor mounted while hidden. Never permits a read, review or mutation. */
+  canRetainDraft?: () => boolean;
   onAccessDenied?: () => void;
   onAdmissionChanged?: () => void;
   onTaskVerificationUnavailable?: () => void;
@@ -111,8 +113,8 @@ export const ConversationResult = forwardRef(function ConversationResult({ ident
   const request = useRef<AbortController | null>(null), generation = useRef(0), mounted = useRef(false);
   const verifiedReads = useRef(0);
   const renderGeneration = generation.current;
-  const scope = useRef({ owner, basisKey, current, onAccessDenied, onResultChange, onAnswerReceipt, onAdmissionChanged, onTaskVerificationUnavailable, newWorkAllowed });
-  scope.current = { owner, basisKey, current, onAccessDenied, onResultChange, onAnswerReceipt, onAdmissionChanged, onTaskVerificationUnavailable, newWorkAllowed };
+  const scope = useRef({ owner, basisKey, current, canRetainDraft, onAccessDenied, onResultChange, onAnswerReceipt, onAdmissionChanged, onTaskVerificationUnavailable, newWorkAllowed });
+  scope.current = { owner, basisKey, current, canRetainDraft, onAccessDenied, onResultChange, onAnswerReceipt, onAdmissionChanged, onTaskVerificationUnavailable, newWorkAllowed };
   const inputShown = reviewSection === 'input' || !!onAnswerReceipt || paneView === 'reviews';
   const approvalShown = reviewSection === 'approval' || paneView === 'reviews';
   const unavailableScope = useMemo(() => resultUnavailable ? {} : null, [resultUnavailable]);
@@ -128,6 +130,7 @@ export const ConversationResult = forwardRef(function ConversationResult({ ident
   const ownsOriginal = () => scope.current.owner === owner && originalMember()
     && AI_TASK_CENTER_ENTRY_PERMISSIONS.some(useAuthStore.getState().hasPermission);
   const permitted = () => ownsOriginal() && !document.hidden && scope.current.current();
+  const keepEditor = () => permitted() || !readVisible.current && !document.hidden && ownsOriginal() && scope.current.canRetainDraft?.() === true;
   const active = () => mounted.current && permitted();
   const reviewing = () => active() && presentation.current.visible && presentation.current.view !== 'results';
   const displaying = () => active() && presentation.current.visible && presentation.current.view !== 'reviews';
@@ -177,7 +180,7 @@ export const ConversationResult = forwardRef(function ConversationResult({ ident
     publish(emptyView(owner, basisKey));
     setReviewSection(null); setRequestedProposal(null);
     const revoke = () => { clear(); setResultDisclosure(null); };
-    const revoked = () => { if (!permitted()) revoke(); };
+    const revoked = () => { if (!keepEditor()) revoke(); };
     document.addEventListener('visibilitychange', clear); signal.addEventListener('abort', revoke, { once: true });
     const unsubscribe = useAuthStore.subscribe(revoked);
     return () => { mounted.current = false; generation.current++; request.current?.abort(); request.current = null;
@@ -204,7 +207,7 @@ export const ConversationResult = forwardRef(function ConversationResult({ ident
     generation.current++; request.current?.abort(); request.current = null;
     publish(emptyView(owner, basisKey));
   }, [owner, basisKey, autoRead, presentationVisible]);
-  const allowed = permitted();
+  const allowed = keepEditor();
   useEffect(() => { if (!allowed) clear(); }, [allowed, owner]);
   const withdrawModelPresentation = (error: boolean) => {
     host?.port.suspend(); host?.inputReview.clear();

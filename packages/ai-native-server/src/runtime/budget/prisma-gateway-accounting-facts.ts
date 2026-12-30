@@ -55,10 +55,12 @@ export class PrismaGatewayAccountingFacts implements GatewayAccountingFacts, Per
     if (typeof bindings?.resolveForReserve !== 'function' || typeof bindings?.resolveForReservation !== 'function'
       || typeof scopes?.resolveCurrent !== 'function' || typeof pricing?.quantity !== 'function') throw new BudgetError('UNAVAILABLE');
   }
+  // Compatibility hosts can keep a narrower tenant audience on both reads.
+  protected readonly tenantPrincipal = gatewayTenantBudgetPrincipal;
   private async current(reservationId: string) {
     const resolved = structuredClone(await this.scopes.resolveCurrent());
     const principal = resolved.scope.kind === 'PLATFORM' ? gatewayPlatformBudgetPrincipal(resolved.context)
-      : resolved.scope.kind === 'TENANT' && this.tenantTransactions ? gatewayTenantBudgetPrincipal(resolved.context) : gatewayBudgetPrincipal(resolved.context);
+      : resolved.scope.kind === 'TENANT' && this.tenantTransactions ? this.tenantPrincipal(resolved.context) : gatewayBudgetPrincipal(resolved.context);
     const { actorKind: _, ...context } = principal;
     return { context, binding: structuredClone(await this.bindings.resolveForReservation(structuredClone(context), reservationId)) };
   }
@@ -162,7 +164,7 @@ export class PrismaGatewayAccountingFacts implements GatewayAccountingFacts, Per
     // derives ownerKind directly, so no caller can ever read fake attribution.
     let ownerKind: 'USER' | 'CUSTOMER' | 'SAAS_ADMIN' | 'AUTOMATION';
     if ('scopeKind' in call.context) {
-      const principal = gatewayTenantBudgetPrincipal(resolved);
+      const principal = this.tenantPrincipal(resolved);
       if (principal.actorId !== call.context.actorId || principal.tenantId !== call.context.tenantId) throw new BudgetError('FORBIDDEN');
       ownerKind = 'USER';
     } else if ('tenantId' in call.context) {

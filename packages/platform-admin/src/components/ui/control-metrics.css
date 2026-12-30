@@ -16,7 +16,6 @@
  * never override the travelling selection, springs, scroll mask or transitions. */
 .arc-segmented { --segmented-height: var(--rental-segmented-height); --control-height-sm: calc(var(--segmented-height) - var(--rental-segmented-frame-inset)); min-width: 0; max-width: 100%; }
 .arc-segmented[data-size="small"] { --segmented-height:var(--rental-segmented-compact-height); }
-.operator-mode-expanded .arc-segmented { --segmented-height:var(--rental-segmented-compact-height); }
 .arc-segmented-icons { --segmented-height:var(--rental-segmented-icon-height); }
 .arc-segmented-icons button[data-value] { display: inline-flex; align-items: center; justify-content: center; width: var(--control-height-sm); padding: 0; }
 .arc-segmented-icons button[data-value] > span:not([aria-hidden]) { display: inline-flex; align-items: center; justify-content: center; }

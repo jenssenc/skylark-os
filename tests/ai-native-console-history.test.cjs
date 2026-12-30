@@ -6,13 +6,14 @@ const root = path.resolve(__dirname, '..');
 const sourceLoader = require('../scripts/controller-sources.cjs').createControllerSourceLoader(root,
   path.dirname(path.dirname(require.resolve('typescript/package.json'))));
 const source = file => sourceLoader.load(path.join(root, file));
+const fromPackage = name => sourceLoader.load(sourceLoader.resolveSource(__filename, name, true));
 const assistant = file => source(`packages/rental-core/admin/assistant/${file}`);
 const { NativeOperatorSession, nativeAgentRun } = assistant('ai-operator/native-session.ts');
-
 const { reactHost: hookFixture } = require('./fixtures/react-host.cjs');
+
 function compileAssistant(file, imports, globals = {}, expose = '') {
   const fs = require('node:fs'), ts = require('typescript'), vm = require('node:vm'), exports = {};
-  const text = fs.readFileSync(path.join(root, file), 'utf8');
+  const text = fs.readFileSync(file.startsWith('@') ? sourceLoader.resolveSource(__filename, file, true) : path.join(root, file), 'utf8');
   const output = ts.transpileModule(text + expose, { compilerOptions: {
     module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, target: ts.ScriptTarget.ES2022,
   } }).outputText;
@@ -25,7 +26,7 @@ function compileAssistant(file, imports, globals = {}, expose = '') {
 }
 
 test('selected assistant keeps current navigation and the original operation through response loss and late scope changes', async () => {
-  const React = require('react'), hooks = hookFixture(), shared = source('packages/shared/src/index.ts');
+  const React = require('react'), hooks = hookFixture(), shared = fromPackage('@rental-os/shared');
   const values = new Map(), calls = [], navigations = [];
   const storage = { getItem: key => values.get(key) ?? null, setItem: (key, value) => values.set(key, value), removeItem: key => values.delete(key) };
   let epoch = 4, sessionAbort = new AbortController(), reply, context;
@@ -36,8 +37,9 @@ test('selected assistant keeps current navigation and the original operation thr
     http: { post: async (url, data, options) => { calls.push({ url, data, options }); return { data: { data: await reply(url, data) } }; } } };
   session.runtime = { getSession: () => auth, subscribe: () => () => {}, currentSessionEpoch: session.currentSessionEpoch,
     currentSessionSignal: session.currentSessionSignal, request: () => assert.fail('no extra runtime request') };
-  const aiHost = compileAssistant('packages/rental-legacy-ai-admin/src/host.tsx', {
-    react: React, 'react/jsx-runtime': require('react/jsx-runtime'), '@rental-os/platform-admin/runtime': {},
+  const runtime = fromPackage('@rental-os/platform-admin/runtime');
+  const aiHost = compileAssistant('@rental-os/rental-legacy-ai-admin/host', {
+    react: React, 'react/jsx-runtime': require('react/jsx-runtime'), '@rental-os/platform-admin/runtime': runtime,
   });
   const routes = { orders: { path: '/rental/orders', label: '订单', permission: 'order:view', menu: true } };
   const navigation = allowed => ({ routes, canAccess: route => allowed && route === routes.orders,
@@ -45,14 +47,13 @@ test('selected assistant keeps current navigation and the original operation thr
     originalPath: pathname => pathname.replace('/cores/rental/', '/rental/') });
   let currentNavigation = navigation(true);
   const imports = { react: { ...hooks.runtime, createContext: React.createContext, useContext: () => context },
-    '@tanstack/react-query': require('@tanstack/react-query'), '@rental-os/platform-admin/runtime': {},
     'react/jsx-runtime': require('react/jsx-runtime'), 'react-router-dom': {
       useLocation: () => ({ pathname: '/cores/rental/orders/original', search: '?tab=history', hash: '#receipt' }),
       useNavigate: () => (href, options) => navigations.push({ href, options }),
     }, '@rental-os/rental-legacy-ai-admin/host': aiHost,
-    '@rental-os/rental-legacy-ai-admin/source/api/aiTaskCenter': source('packages/rental-legacy-ai-admin/src/api/aiTaskCenter.ts') };
-  for (const name of ['aiConversations', 'aiQuoteSelections', 'aiWorkbenchDisplays', 'aiTaskOrderHandoff', 'aiEntryActions',
-    'aiConversationDraftFiles', 'aiTaskGuiControl'])
+    '@tanstack/react-query': require('@tanstack/react-query'), '@rental-os/platform-admin/runtime': runtime,
+    '@rental-os/rental-legacy-ai-admin/source/api/aiTaskCenter': fromPackage('@rental-os/rental-legacy-ai-admin/source/api/aiTaskCenter') };
+  for (const name of ['aiConversations', 'aiConversationDraftFiles', 'aiQuoteSelections', 'aiWorkbenchDisplays', 'aiTaskOrderHandoff', 'aiEntryActions', 'aiTaskGuiControl'])
     imports[`./api/${name}`] = assistant(`api/${name}.ts`);
   const host = compileAssistant('packages/rental-core/admin/assistant/host.tsx', imports);
   context = host.createRentalAssistantContext({ session, useNavigation: () => currentNavigation });
@@ -103,7 +104,7 @@ test('selected assistant keeps current navigation and the original operation thr
 });
 
 test('actual Operator and Copilot retract on a Core menu change without changing identity or losing original journals', async () => {
-  const React = require('react'), shared = source('packages/shared/src/index.ts');
+  const React = require('react'), shared = fromPackage('@rental-os/shared');
   const operatorHooks = hookFixture(), copilotHooks = hookFixture(), records = new Map(), listeners = new Map();
   const storage = { getItem: key => records.get(key) ?? null, setItem: (key, value) => records.set(key, value), removeItem: key => records.delete(key) };
   const events = { addEventListener: (name, callback) => {
@@ -127,9 +128,8 @@ test('actual Operator and Copilot retract on a Core menu change without changing
     orderDetail: { path: '/rental/orders/:id', label: '订单详情', permission: 'order:view' },
   };
   let menuAllowed = true, releaseHistory, releaseOperation, historyReads = 0, operationReads = 0, observedOperationSignal;
-  const sessionSignal = new AbortController().signal;
-  const ports = { APP_ROUTES, useAuthStore: Object.assign(() => auth, { getState: () => auth }), currentSessionEpoch: () => 7,
-    currentSessionSignal: () => sessionSignal,
+  const signal = new AbortController().signal;
+  const ports = { APP_ROUTES, useAuthStore: Object.assign(() => auth, { getState: () => auth }), currentSessionEpoch: () => 7, currentSessionSignal: () => signal,
     canAccessRoute: route => Boolean(route && menuAllowed), aiTaskCenterApi: {},
     aiConversationsApi: {
       list: () => { historyReads++; return new Promise(resolve => { releaseHistory = resolve; }); },
@@ -137,24 +137,34 @@ test('actual Operator and Copilot retract on a Core menu change without changing
         return new Promise(resolve => { releaseOperation = resolve; }); },
       create: () => assert.fail('unknown operation cannot be resent'),
     } };
+  const react = { ...operatorHooks.runtime, createContext: React.createContext, useSyncExternalStore: (_subscribe, snapshot) => snapshot() };
+  const globals = { window, document, navigator: { onLine: true }, HTMLElement: class {}, requestAnimationFrame: () => {}, cancelAnimationFrame: () => {} };
+  const gateway = fromPackage('@rental-os/platform-contracts/ai-gateway');
+  const reader = '@rental-os/rental-legacy-ai-admin/source/ai-native/task-center-reader';
+  const errors = assistant('ai-native/conversation-read-errors.ts');
+  // Load only the workbench exports used by the original console, without mounting the whole application.
+  const application = { agentChatState: source('packages/platform-admin/src/features/workbench/chat/chat-state.ts'),
+    ...compileAssistant('packages/platform-admin/src/features/workbench/agent-models.ts', { react, '@rental-os/platform-contracts/ai-gateway': gateway }, globals) };
   const operator = compileAssistant('packages/rental-core/admin/assistant/ai-operator/OperatorContext.tsx', {
-    react: { ...operatorHooks.runtime, createContext: React.createContext, useSyncExternalStore: (_, snapshot) => snapshot() },
-    'react/jsx-runtime': require('react/jsx-runtime'),
-    '@rental-os/platform-contracts/ai-gateway': source('packages/platform-contracts/src/ai-gateway.ts'),
-    '@rental-os/platform-contracts/ai-original-result': source('packages/platform-contracts/src/ai-original-result.ts'),
-    '@rental-os/platform-admin/runtime': {}, '@rental-os/rental-core/ai': source('packages/rental-core/src/ai.ts'),
-    './conversation-models': { useConversationModels: () => ({ required: false }) },
-    './task-observation': { useNativeTaskObservation: () => ({}) },
-    '../ai-native/conversation-read-errors': assistant('ai-native/conversation-read-errors.ts'),
-    '../ai-native/conversation-draft-attachments': { readDraftAttachments: () => undefined },
-    '../ai-native/task-gui-control-session': assistant('ai-native/task-gui-control-session.ts'),
-    '@rental-os/rental-legacy-ai-admin/source/ai-native/task-center-reader': source('packages/rental-legacy-ai-admin/src/ai-native/task-center-reader.ts'),
-    '../host': { useRentalAssistant: () => ports, useLocation: () => ({ pathname: '/ai-operator', key: 'default' }) },
+    react, 'react/jsx-runtime': require('react/jsx-runtime'),
+    '../host': { useRentalAssistant: () => ports, useLocation: () => ({ pathname: '/ai-operator', key: 'operator' }) },
     '@rental-os/shared': shared,
     '@rental-os/rental-legacy-ai-admin/source/ai-native/management-locale': { useAiManagementLocale: () => ({ locale: 'zh-CN', t: text => text }) },
-    './archive/ai-chat/chat-state': source('packages/platform-admin/src/features/workbench/chat/chat-state.ts'),
+    '@rental-os/platform-contracts/ai-gateway': gateway, '@rental-os/platform-contracts/ai-original-result': fromPackage('@rental-os/platform-contracts/ai-original-result'),
+    '@rental-os/platform-admin/runtime': fromPackage('@rental-os/platform-admin/runtime'), '@rental-os/rental-core/ai': fromPackage('@rental-os/rental-core/ai'),
+    './archive/ai-chat/chat-state': compileAssistant('packages/rental-core/admin/assistant/ai-operator/archive/ai-chat/chat-state.ts', { '@rental-os/platform-admin/application': application }),
+    './conversation-models': compileAssistant('packages/rental-core/admin/assistant/ai-operator/conversation-models.ts', {
+      '@rental-os/platform-admin/application': application, '@rental-os/shared': shared, '../ai-native/conversation-read-errors': errors }),
+    './task-observation': compileAssistant('packages/rental-core/admin/assistant/ai-operator/task-observation.ts', {
+      react, [reader]: fromPackage(reader), '@tanstack/react-query': { useQuery({ enabled }) { assert.equal(enabled, false); return { isFetching: false }; } } }, globals),
+    [reader]: fromPackage(reader), '../ai-native/conversation-read-errors': errors,
+    '../ai-native/conversation-draft-attachments': compileAssistant('packages/rental-core/admin/assistant/ai-native/conversation-draft-attachments.ts', {
+      '@rental-os/platform-contracts/ai-original-result': fromPackage('@rental-os/platform-contracts/ai-original-result'),
+      '../../orders/original-exchange-inspection-media': { originalEvidencePutTarget: () => assert.fail('history cannot upload attachments') },
+    }),
+    '../ai-native/task-gui-control-session': assistant('ai-native/task-gui-control-session.ts'),
     './capabilities': assistant('ai-operator/capabilities.ts'), './native-session': assistant('ai-operator/native-session.ts'),
-  }, { window, document }, '\nexport { useOperatorState };');
+  }, globals, '\nexport { useOperatorState };');
   operatorHooks.mount(() => operator.useOperatorState());
   const original = operatorHooks.value, native = original.native;
   assert.equal(original.current(), true);
@@ -169,7 +179,6 @@ test('actual Operator and Copilot retract on a Core menu change without changing
 
   const copilotReact = { ...copilotHooks.runtime, createContext: React.createContext,
     useSyncExternalStore: (_subscribe, snapshot) => snapshot() };
-  const globals = { window, document, navigator: { onLine: true }, HTMLElement: class {}, requestAnimationFrame: () => {} };
   const copilotOrder = compileAssistant('packages/rental-core/admin/assistant/copilot/useCopilotOrder.ts', {
     react: copilotReact, '../host': { useRentalAssistant: () => ports }, '@rental-os/shared': shared,
     './copilot-order-session': assistant('copilot/copilot-order-session.ts'),
@@ -203,7 +212,7 @@ test('actual Operator and Copilot retract on a Core menu change without changing
 });
 
 test('actual Copilot controls capture the original page path and transfer the same conversation without starting work', () => {
-  const React = require('react'), hooks = hookFixture(), shared = source('packages/shared/src/index.ts');
+  const React = require('react'), hooks = hookFixture(), shared = fromPackage('@rental-os/shared');
   const captures = [], transfers = [], additions = [], sends = [], listeners = new Map();
   let allowed = true, closed = 0;
   const auth = { token: 'fixture-only', sessionVerified: true, user: { id: 'owner' }, tenant: { tenantId: 'tenant' }, currentWorkspaceId: 'space' };
@@ -213,9 +222,10 @@ test('actual Copilot controls capture the original page path and transfer the sa
     order: { conversationId: 'original-conversation', facts: null, steps: [], hasOriginal: true, complete: false },
     registerVisibleHost: () => () => {}, close: () => { closed++; }, add: rows => additions.push(rows),
     send: (...args) => sends.push(args), clear: () => assert.fail('capture and transfer do not create a new conversation') };
-  const document = { querySelectorAll: () => [record], addEventListener: (event, callback) => listeners.set(event, callback),
+  const document = { addEventListener: (event, callback) => listeners.set(event, callback),
     removeEventListener: event => listeners.delete(event) };
-  const background = { querySelector: () => record };
+  const background = { querySelector: selector => selector === '[data-copilot-detail]' ? record : null,
+    querySelectorAll: selector => selector === '[data-copilot-config], [data-copilot-detail]' ? [record] : [] };
   const leaf = name => props => React.createElement(name, props);
   const ui = { Button: leaf('button'), Modal: leaf('modal'), Select: leaf('select'), AnimatedIcon: leaf('icon') };
   const imports = {
@@ -224,7 +234,7 @@ test('actual Copilot controls capture the original page path and transfer the sa
       canAccessRoute: () => allowed, currentSessionEpoch: () => 3, useAuthStore: Object.assign(() => auth, { getState: () => auth }) }),
       useLocation: () => ({ pathname: '/rental/orders/original' }), useNavigate: () => (href, options) => transfers.push({ href, options }) },
     '@rental-os/platform-admin/locale': { useLocale: () => ({ locale: 'zh-CN', t: text => text }) },
-    '@animate-ui/react/primitives/base-ui/context-menu': {}, 'react-markdown': leaf('markdown'),
+    '@rental-os/platform-admin/shell': { WorkspaceContextMenu: leaf('menu') }, '@rental-os/platform-admin/ui': ui, 'react-markdown': leaf('markdown'),
     'lucide-react': Object.fromEntries(['ArrowUp', 'FileText', 'PanelRightClose', 'Plus', 'RotateCcw', 'ShieldCheck', 'Square', 'X'].map(name => [name, leaf(name)])),
     '@rental-os/rental-legacy-ai-admin/source/ai-native/safe-display': { safeDisplayText: text => text },
     '@rental-os/rental-legacy-ai-admin/source/ai-native/VisibleObservationHost': { useVisibleObservationHost: () => null },
@@ -233,7 +243,6 @@ test('actual Copilot controls capture the original page path and transfer the sa
     './context': { readRecord: (_node, pathname) => { captures.push(pathname); return { ...record, path: pathname }; } },
     './archive/ai-side-panel/side-panel.css': {}, './copilot.css': {},
   };
-  imports['@rental-os/platform-admin/ui'] = ui;
   const module = compileAssistant('packages/rental-core/admin/assistant/copilot/CopilotLayout.tsx', imports, {
     document, window: { location: { pathname: '/cores/rental/orders/original' } }, MutationObserver: class { observe() {} disconnect() {} },
   }, '\nexport { CopilotPanel };');
@@ -260,7 +269,7 @@ test('actual Copilot controls capture the original page path and transfer the sa
 
 
 test('historical quote and original quote or opening controls keep one original journal and never start on reopen', async () => {
-  const React = require('react'), shared = source('packages/shared/src/index.ts');
+  const React = require('react'), shared = fromPackage('@rental-os/shared');
   const sessions = assistant('ai-native/conversation-opening-execution-session.ts');
   const identity = JSON.stringify(['tenant', 'workspace', 'user']);
   for (const kind of ['historical_quote', 'quote', 'opening']) {
@@ -284,16 +293,15 @@ test('historical quote and original quote or opening controls keep one original 
     const document = { hidden: false, addEventListener: (_name, fn) => listeners.add(fn), removeEventListener: (_name, fn) => listeners.delete(fn) };
     const api = { admission: async (query, signal) => { calls.push({ query, signal }); throw Error('original receipt unavailable'); },
       quoteStart: () => assert.fail('reopening cannot start a quote'), openingStart: () => assert.fail('reopening cannot start an opening diagnosis') };
+    const signal = new AbortController().signal, auth = { sessionVerified: true, hasPermission: () => true };
+    const useAuthStore = Object.assign(() => auth, { getState: () => auth });
     const stub = name => props => React.createElement(name, props);
-    const sessionSignal = new AbortController().signal;
-    const auth = { sessionVerified: true, hasPermission: () => true };
     const imports = { react: { ...hooks.runtime, useSyncExternalStore(subscribe, snapshot) {
       const [, update] = hooks.runtime.useState(0);
       hooks.runtime.useEffect(() => subscribe(() => update(value => value + 1)), [subscribe]);
       return snapshot();
     } }, 'react/jsx-runtime': require('react/jsx-runtime'), '@rental-os/shared': shared,
-      '../host': { useRentalAssistant: () => ({ aiConversationsApi: api, useAuthStore: Object.assign(() => auth, { getState: () => auth }),
-        currentSessionEpoch: () => 1, currentSessionSignal: () => sessionSignal }) },
+      '../host': { useRentalAssistant: () => ({ aiConversationsApi: api, useAuthStore, currentSessionEpoch: () => 1, currentSessionSignal: () => signal }) },
       '@rental-os/platform-admin/ui': { ActionButton: stub('action'), Alert: stub('alert'), ConfirmAction: stub('confirm') },
       '@rental-os/rental-legacy-ai-admin/source/ai-native/management-locale': { useAiManagementLocale: () => ({ t: value => value }) },
       '@rental-os/rental-legacy-ai-admin/source/ai-native/formatters': { formatTimestamp: value => ({ value }) },
@@ -302,12 +310,9 @@ test('historical quote and original quote or opening controls keep one original 
       '@rental-os/rental-legacy-ai-admin/source/ai-native/TaskCancellation': { TaskCancellation: stub('task-cancellation') },
       '@rental-os/rental-legacy-ai-admin/source/ai-native/AiManagement.module.css': { default: {} },
       './conversation-opening-execution-session': sessions,
-      './conversation-read-errors': assistant('ai-native/conversation-read-errors.ts'),
-      './useOriginalExecutionConfirmation': compileAssistant('packages/rental-core/admin/assistant/ai-native/useOriginalExecutionConfirmation.ts',
-        { react: hooks.runtime, './conversation-read-errors': assistant('ai-native/conversation-read-errors.ts') }),
-      './review-draft-lifetime': assistant('ai-native/review-draft-lifetime.ts'),
-      '@rental-os/rental-legacy-ai-admin/source/ai-native/workbench-display-host': source('packages/rental-legacy-ai-admin/src/ai-native/workbench-display-host.ts'),
     };
+    imports['./conversation-read-errors'] = assistant('ai-native/conversation-read-errors.ts');
+    imports['./useOriginalExecutionConfirmation'] = compileAssistant('packages/rental-core/admin/assistant/ai-native/useOriginalExecutionConfirmation.ts', imports);
     for (const name of ['ConversationResult', 'ConversationAdmission', 'ConversationOrderExecution', 'ConversationOpeningExecution', 'ConversationExecutionStatus',
       'ConversationQuoteConfirmation', 'ConversationQuoteSelection', 'TaskClarification']) imports['./' + name] = { [name]: stub(name) };
     for (const name of ['TaskReadPolicy', 'ReadinessDiagnosticsCard', 'TaskRuleDraft']) imports['../../task-center/' + name] = { [name]: stub(name) };
@@ -335,7 +340,7 @@ test('historical quote and original quote or opening controls keep one original 
 
 
 test('restored calendar rule and notification entry controls retain original locators across remount and session changes', async () => {
-  const React = require('react'), shared = source('packages/shared/src/index.ts');
+  const React = require('react'), shared = fromPackage('@rental-os/shared');
   for (const kind of ['calendar', 'rule', 'notification']) {
     const hooks = hookFixture(), records = new Map(), calls = [], listeners = new Set();
     let epoch = 1, sessionAbort = new AbortController(), allowed = true, sensitive = false, finish;
@@ -343,7 +348,7 @@ test('restored calendar rule and notification entry controls retain original loc
     const auth = { token: 'fixture-only', sessionVerified: true, tenant: { tenantId: 'tenant' }, currentWorkspaceId: 'workspace',
       user: { id: 'user', isSaasAdmin: false }, hasPermission: () => true, hasTenantMembershipPermission: () => sensitive };
     const useAuthStore = Object.assign(() => auth, { getState: () => auth,
-      subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); } });
+      subscribe: listener => { listeners.add(listener); return () => listeners.delete(listener); } });
     const session = { useAuthStore, currentSessionEpoch: () => epoch, currentSessionSignal: () => sessionAbort.signal,
       http: { post: async (url, data, options) => { calls.push({ url, data, options }); return { data: { data: await response() } }; } },
       runtime: { request: () => assert.fail('an unresolved draft cannot read templates or send business') } };
@@ -368,21 +373,19 @@ test('restored calendar rule and notification entry controls retain original loc
       '@rental-os/rental-legacy-ai-admin/source/ai-native/formatters': { formatTimestamp: value => ({ value }) },
       '@rental-os/rental-legacy-ai-admin/source/ai-native/safe-display': { safeDisplayText: value => value, displayTextContent: value => value },
       '@rental-os/rental-legacy-ai-admin/source/ai-native/AiManagement.module.css': { default: {} },
-      './conversation-read-errors': assistant('ai-native/conversation-read-errors.ts'),
-      './review-draft-lifetime': assistant('ai-native/review-draft-lifetime.ts'),
-      '@rental-os/rental-legacy-ai-admin/source/ai-native/workbench-display-host': source('packages/rental-legacy-ai-admin/src/ai-native/workbench-display-host.ts'),
-      './useOriginalExecutionConfirmation': compileAssistant('packages/rental-core/admin/assistant/ai-native/useOriginalExecutionConfirmation.ts',
-        { react: runtime, './conversation-read-errors': assistant('ai-native/conversation-read-errors.ts') }),
-      '@rental-os/rental-legacy-ai-admin/source/ai-native/VisibleObservationHost': { useVisibleObservationHost: () => null },
       '../../task-center/task-calendar-draft-session': source('packages/rental-core/admin/task-center/task-calendar-draft-session.ts'),
       '../../task-center/CalendarDraftPreparation': { CalendarDraftPreparation: stub('calendar-preparation'), useCalendarDraftLocale: () => ({ t: value => value }) },
       '../../task-center/TaskCalendarDraft': { TaskCalendarDraft: stub('calendar-draft') },
       '../../task-center/TaskRuleDraft': { TaskRuleDraft: stub('rule-draft') },
       './rule-source-entry-session': assistant('ai-native/rule-source-entry-session.ts'),
       './notification-draft-session': assistant('ai-native/notification-draft-session.ts'),
+      './conversation-read-errors': assistant('ai-native/conversation-read-errors.ts'),
+      './review-draft-lifetime': assistant('ai-native/review-draft-lifetime.ts'),
+      '@rental-os/rental-legacy-ai-admin/source/ai-native/workbench-display-host': fromPackage('@rental-os/rental-legacy-ai-admin/source/ai-native/workbench-display-host'),
       '../api/aiNotificationDrafts': assistant('api/aiNotificationDrafts.ts'),
       '../../governance/client': source('packages/rental-core/admin/governance/client.ts'),
     };
+    if (kind === 'notification') imports['./useOriginalExecutionConfirmation'] = compileAssistant('packages/rental-core/admin/assistant/ai-native/useOriginalExecutionConfirmation.ts', imports);
     const name = kind === 'calendar' ? 'CalendarSourceEntry' : kind === 'rule' ? 'RuleSourceEntry' : 'NotificationDraftFlow';
     const module = compileAssistant('packages/rental-core/admin/assistant/ai-native/' + name + '.tsx', imports,
       { document, window: { localStorage: storage }, setTimeout, clearTimeout });
@@ -411,7 +414,7 @@ test('restored calendar rule and notification entry controls retain original loc
 });
 
 test('restored category controls keep platform and workspace ownership and the original unknown operation', async () => {
-  const React = require('react'), shared = source('packages/shared/src/index.ts');
+  const React = require('react'), shared = fromPackage('@rental-os/shared');
   const sessionSource = assistant('ai-native/category-assist-session.ts');
   for (const mode of ['platform', 'workspace']) {
     const hooks = hookFixture(), records = new Map(), calls = [], listeners = new Set();
@@ -452,6 +455,7 @@ test('restored category controls keep platform and workspace ownership and the o
       '../../governance/categoryPreparationFields': source('packages/rental-core/admin/governance/categoryPreparationFields.ts'),
       '@rental-os/platform-admin/ui': Object.fromEntries(['ActionButton', 'Alert', 'App', 'Button', 'ConfirmAction', 'Form', 'Input', 'Select', 'Switch', 'Tabs'].map(name => [name, stub(name)])),
       '@rental-os/platform-admin/forms': { UnsavedChangesGuard: stub('guard') },
+      '@rental-os/platform-admin/source/components/workspace/ContentTransition': { ContentTransition: stub('transition') },
       '@rental-os/platform-admin/locale': { useLocale: () => ({ t: value => value, locale: 'zh-CN' }) },
       '@rental-os/rental-legacy-ai-admin/source/ai-native/safe-display': { safeDisplayText: value => value },
       '@rental-os/rental-legacy-ai-admin/source/ai-native/AiManagement.module.css': { default: {} },
@@ -479,9 +483,9 @@ test('restored category controls keep platform and workspace ownership and the o
   }
 });
 
-const archived = { draftVersion: source('packages/shared/src/index.ts').AI_CONVERSATION_DRAFT_VERSION,
-  conversationId: 'original', revision: 2, capabilityCode: 'order_explanation', status: 'archived', currentTurn: null,
-  createdAt: '2026-11-03T00:00:00Z', updatedAt: '2026-11-04T00:00:00Z',
+const archivedHead = { draftVersion: fromPackage('@rental-os/shared').AI_CONVERSATION_DRAFT_VERSION,
+  conversationId: 'original', capabilityCode: 'order_explanation', status: 'archived', revision: 1, currentTurn: null,
+  createdAt: '2026-01-01T00:00:00Z', updatedAt: '2026-01-01T00:00:00Z',
   taskCancellation: 'separate_original_operation', businessRecords: 'not_modified' };
 
 test('archived history and later pages remain readable with a full journal of unresolved sends', async () => {
@@ -490,7 +494,8 @@ test('archived history and later pages remain readable with a full journal of un
   const storage = { getItem: () => JSON.stringify(originals), setItem: () => assert.fail('history wrote to the journal') };
   const session = new NativeOperatorSession({ storage, identity: 'owner', current: () => true, tasks: {}, api: {
     list: async query => { assert.equal(query.status, 'archived'); assert.equal(query.beforeId, 'cursor'); return { items: [], nextBeforeId: null }; },
-    read: async () => archived, detail: async () => ({ conversation: archived, turns: { items: [] } }),
+    detail: async () => ({ conversation: { ...archivedHead }, turns: { items: [] } }),
+    read: async () => ({ ...archivedHead }),
   } });
   assert.equal((await session.history(scene, signal, 'archived', 'cursor')).nextBeforeId, null);
   assert.equal((await session.open('history', 'original', scene, signal)).historical, true);
@@ -506,10 +511,10 @@ test('the actual run distinguishes partial completion and an unknown step', () =
 test('retracting the console permanently rejects a late original read while a fresh read remains available', async () => {
   let release, observedSignal, changed = 0, first = true;
   const delayed = new Promise(resolve => { release = resolve; });
-  const detail = { conversation: archived, turns: { items: [] } };
+  const detail = { conversation: { ...archivedHead }, turns: { items: [] } };
   const session = new NativeOperatorSession({ identity: 'owner', current: () => true,
     storage: { getItem: () => null, setItem: () => assert.fail('a historical read changed a journal') }, tasks: {},
-    changed: () => { changed++; }, api: { read: async () => archived, detail: async (_query, _scene, signal) => {
+    changed: () => { changed++; }, api: { read: async () => ({ ...archivedHead }), detail: async (_query, _scene, signal) => {
       observedSignal = signal;
       if (first) { first = false; return delayed; }
       return detail;
@@ -527,10 +532,8 @@ test('retracting the console permanently rejects a late original read while a fr
 });
 
 test('native work area callbacks expire on hide, selection change and unmount without reviving on reopen', () => {
-  const fs = require('node:fs'), path = require('node:path'), vm = require('node:vm'), ts = require('typescript'), React = require('react');
-  const source = fs.readFileSync(path.join(root, 'packages/rental-core/admin/assistant/ai-operator/NativeOperatorWorkspace.tsx'), 'utf8');
-  const output = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX } }).outputText;
-  const slots = [], effects = [], layouts = [], cleaners = new Map(), admissions = []; let cursor = 0, closureKey;
+  const React = require('react'), signal = new AbortController().signal;
+  const slots = [], effects = [], layouts = [], cleaners = new Map(), admissions = []; let cursor = 0, contentKey, closureKey;
   const hooks = {
     useState(initial) { const index = cursor++; if (!(index in slots)) slots[index] = typeof initial === 'function' ? initial() : initial;
       return [slots[index], value => { slots[index] = typeof value === 'function' ? value(slots[index]) : value; }]; },
@@ -550,53 +553,54 @@ test('native work area callbacks expire on hide, selection change and unmount wi
       }
     },
   };
-  const operator = { activeId: 'chat', active: { native: { conversationId: 'conversation', phase: 'result', turn: { turnId: 'turn' } } },
-    capability: { nativeScene: 'order_explanation' }, taskObservation: { status: 'idle' }, current: () => true, permitsTaskGuiDispatch: () => false };
-  const sessionSignal = new AbortController().signal;
-  const exports = {}, leaf = name => props => React.createElement(name, props);
-  const leaves = ['ConversationResult', 'ConversationQuoteConfirmation', 'ConversationQuoteSelection', 'ConversationOrderHandoff',
-    'ConversationClosure', 'TaskCancellation', 'ContentTransition', 'AgentRun', 'ConversationOrderPicker', 'ConversationResultHistory',
-    'ConversationOriginalFiles', 'ConversationModelRecord', 'QuoteReprepare', 'ConversationBusinessResults', 'ConversationTaskActivity',
-    'ConversationTaskGuiControl', 'ConversationTaskHandoff', 'ConversationClosedRoundRecovery', 'ConversationTaskRecovery',
-    'ConversationTaskPlan', 'TaskUsageObservation', 'TaskModelSummary'];
-  vm.runInNewContext(output, { exports, sessionStorage: { getItem: () => null }, require(name) {
-    if (name === 'react') return hooks;
-    if (name === 'react/jsx-runtime') return require(name);
-    if (name === './OperatorContext') return { useOperator: () => operator };
-    if (name === '../host') return { useNavigate: () => () => {}, useRentalAssistant: () => ({ aiConversationsApi: {},
-      currentSessionEpoch: () => 1, currentSessionSignal: () => sessionSignal }) };
-    if (name === '@rental-os/rental-legacy-ai-admin/source/ai-native/management-locale') return { useAiManagementLocale: () => ({ locale: 'zh-CN', t: value => value }) };
-    if (name === '@rental-os/platform-admin/ui') return { Button: leaf('button'), Input: leaf('input'), Select: leaf('select'),
-      ActionButton: leaf('action'), ContentTransition: leaf('transition'), Tabs: leaf('tabs') };
-    if (name === './native-session') return assistant('ai-operator/native-session.ts');
-    if (name === '../ai-native/conversation-context-draft') return { useConversationContextDraft: () => ({}) };
-    if (name === '../ai-native/review-draft-lifetime') return assistant('ai-native/review-draft-lifetime.ts');
-    if (name === '../ai-native/quote-workbench-return') return {};
-    if (name === '@rental-os/rental-legacy-ai-admin/source/ai-native/task-center-reader') return {};
-    if (name === '../ai-native/conversation-admission-session') return { ConversationAdmissionSession: class {
-      constructor(_conversationId, _api, current) { this.current = current; admissions.push(this); }
-      activate() {} dispose() {} canClose() { return false; }
-    } };
-    const component = leaves.find(value => name.endsWith(`/${value}`));
-    if (component) return { [component]: leaf(component) };
-    throw Error(`Unexpected work area dependency: ${name}`);
-  } });
+  const operator = { activeId: 'chat', identity: 'owner', active: { native: { conversationId: 'conversation', phase: 'result', turn: { turnId: 'turn' } } },
+    capability: { id: 'orders', nativeScene: 'order_explanation' }, current: () => true,
+    taskObservation: { status: 'paused' }, permitsTaskGuiDispatch: () => true };
+  const host = { useNavigate: () => () => {}, useRentalAssistant: () => ({ aiConversationsApi: {}, currentSessionEpoch: () => 1, currentSessionSignal: () => signal }) };
+  const context = { useOperator: () => operator }, leaf = name => props => React.createElement(name, props);
+  const { ConversationAdmissionSession } = assistant('ai-native/conversation-admission-session.ts');
+  const reader = '@rental-os/rental-legacy-ai-admin/source/ai-native/task-center-reader';
+  const imports = {
+    react: hooks, 'react/jsx-runtime': require('react/jsx-runtime'), './OperatorContext': context, '../host': host,
+    '@rental-os/rental-legacy-ai-admin/source/ai-native/management-locale': { useAiManagementLocale: () => ({ locale: 'zh-CN', t: value => value }) },
+    '@rental-os/platform-admin/ui': Object.fromEntries(['ActionButton', 'Button', 'ContentTransition', 'Input', 'Select', 'Tabs'].map(name => [name, leaf(name)])),
+    './native-session': assistant('ai-operator/native-session.ts'), [reader]: fromPackage(reader),
+    '../ai-native/conversation-context-draft': compileAssistant('packages/rental-core/admin/assistant/ai-native/conversation-context-draft.ts',
+      { react: hooks, '../host': host, '../ai-operator/OperatorContext': context }),
+    '../ai-native/review-draft-lifetime': assistant('ai-native/review-draft-lifetime.ts'),
+    '../ai-native/quote-workbench-return': assistant('ai-native/quote-workbench-return.ts'),
+    '../ai-native/conversation-admission-session': { ConversationAdmissionSession: class extends ConversationAdmissionSession {
+      constructor(...args) { super(...args); admissions.push(this); }
+    } },
+  };
+  for (const file of ['ConversationOrderPicker', 'ConversationResult', 'ConversationResultHistory', 'ConversationOriginalFiles',
+    'ConversationModelRecord', 'ConversationQuoteConfirmation', 'ConversationQuoteSelection', 'QuoteReprepare', 'ConversationOrderHandoff',
+    'ConversationBusinessResults', 'ConversationTaskActivity', 'ConversationTaskGuiControl', 'ConversationTaskHandoff', 'ConversationClosure',
+    'ConversationClosedRoundRecovery', 'ConversationTaskRecovery', 'ConversationTaskPlan']) imports['../ai-native/' + file] = { [file]: leaf(file) };
+  for (const file of ['@rental-os/rental-legacy-ai-admin/source/ai-native/TaskCancellation', '../../task-center/TaskUsageObservation',
+    './archive/agent-run/AgentRun', './TaskModelSummary']) {
+    const name = file.split('/').at(-1); imports[file] = { [name]: leaf(name) };
+  }
+  const { NativeOperatorWorkspace } = compileAssistant('packages/rental-core/admin/assistant/ai-operator/NativeOperatorWorkspace.tsx', imports,
+    { sessionStorage: { getItem: () => null }, document: { hidden: false } });
+  const unmountChild = () => {
+    for (const [index, cleanup] of cleaners) if (index >= cursor) { cleanup?.(); cleaners.delete(index); }
+    slots.splice(cursor);
+  };
   const render = visible => {
     cursor = 0;
-    const workspace = exports.NativeOperatorWorkspace({ visible });
-    const tree = workspace.type(workspace.props);
+    const content = NativeOperatorWorkspace({ visible });
+    if (contentKey !== content.key) { unmountChild(); contentKey = content.key; closureKey = undefined; }
+    const tree = content.type(content.props);
     let current, closure;
     const walk = value => React.Children.forEach(value, child => {
       if (!React.isValidElement(child)) return;
-      if (child.props.conversationId) current = child.props.current;
+      if (child.type === imports['../ai-native/ConversationResult'].ConversationResult) current = child.props.current;
       if (child.type.name === 'NativeRoundClosure') closure = child;
       walk(child.props.children);
     });
     walk(tree);
-    if (closureKey !== closure?.key || !closure) {
-      for (const [index, cleanup] of cleaners) if (index >= cursor) { cleanup?.(); cleaners.delete(index); }
-      slots.splice(cursor); closureKey = closure?.key;
-    }
+    if (closureKey !== closure?.key || !closure) { unmountChild(); closureKey = closure?.key; }
     if (closure) closure.type(closure.props);
     layouts.splice(0).forEach(effect => effect());
     if (visible) assert.equal(current(), true, 'Child passive effects can read the original result before parent passive effects');
@@ -628,7 +632,7 @@ test('English task steps, their accessible names and historical results follow t
 test('Copilot verifies the original order, closure and idle revision before releasing a local conversation', async () => {
   const { CopilotOrderSession } = assistant('copilot/copilot-order-session.ts');
   const { commandHash } = assistant('ai-native/budget-settings-session.ts');
-  const shared = source('packages/shared/src/index.ts');
+  const shared = fromPackage('@rental-os/shared');
   const draftVersion = shared.AI_CONVERSATION_DRAFT_VERSION, conversationId = 'conversation';
   const requestHash = await commandHash({sceneCode:'order_explanation',input:{orderId:'order',question:'fees'}});
   const proof = {operationKey:'close',admissionKey:'admit',turnId:'turn',originalInputRef:'input',requestHash};

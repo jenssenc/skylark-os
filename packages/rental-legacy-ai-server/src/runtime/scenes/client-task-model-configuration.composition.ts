@@ -1,7 +1,7 @@
 import { createTaskProviderDispatchCheck } from '../task-provider-dispatch';
 import type { SecretBox } from '@rental-os/platform-server/secret-box';
 import type { PrismaClient } from '@prisma/client';
-import { AiScopeRepository } from '../ai-scope.repository';
+import type { AiScopeRepository } from '../ai-scope.repository';
 import { gatewayBudgetPrincipal } from '../budget/gateway-budget-principal';
 import { ModelGatewayError, modelAdapterSupportsCapabilities } from '../model-gateway.ports';
 import { createPersistedTenantModelConfiguration, createScopeBoundTenantModelConnection } from '../tenant-model-config.composition';
@@ -22,7 +22,8 @@ import { PrismaGatewayRecordedPricing } from '../budget/prisma-gateway-recorded-
 import { gatewayPricingSelectionSchema, type GatewayPricingSelection } from '../budget/gateway-pricing-evidence';
 import { createPersistedGatewayBudget } from '../budget/gateway-budget.composition';
 import { RoutedModelTransport, type GatewayConnectionResolver } from '../routed-model-transport';
-import type { ModelAdapter } from '../model-gateway.ports';
+import type { ModelAdapter, WorkspaceGatewayContext } from '../model-gateway.ports';
+import type { TenantModelConfigService } from '../tenant-model-config.service';
 import type { PublicGatewayRuntime } from '../public-ai-gateway.service';
 import type { UnifiedGatewayAudit } from '../unified-ai-gateway.ports';
 import type { AiRouteScene } from '../provider-router.ports';
@@ -111,10 +112,8 @@ export async function composeClientTaskModelConfiguration(input: AiClientTaskDep
   // A queued/paused task can build an inert assembly for startup/input handling.
   // This neither reads a model/credential nor permits invocation before RUNNING.
   await authorization.authority.resolve(taskId, 'read_metadata');
-  const scopes = new AiScopeRepository(dependencies.db, {
-    resolve: () => authorization.execution.authorize(taskId)
-  }, clock);
-  const configuration = createPersistedTenantModelConfiguration({ db: dependencies.db, secrets,
+  const scopes = authorization.execution.scopesForTask(taskId);
+  const configuration: TenantModelConfigService<WorkspaceGatewayContext> = createPersistedTenantModelConfiguration({ db: dependencies.db, secrets,
     authorize: async (value, action) => {
       const expected = structuredClone(value);
       if (action !== 'invoke') throw new ModelGatewayError('FORBIDDEN');

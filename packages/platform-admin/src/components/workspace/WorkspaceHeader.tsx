@@ -26,9 +26,11 @@ export function WorkspaceHeaderScope({ active, children }: { active: boolean; ch
   return <Active.Provider value={parent && active}>{children}</Active.Provider>;
 }
 
-export function WorkspacePageTitle({ children }: { children: ReactNode }) {
+export function WorkspacePageTitle({ children, as: Title }: { children: ReactNode; as?: "h1" | "span" }) {
   const slots = useWorkspaceHeader(), active = useContext(Active);
-  return slots?.title ? createPortal(<span data-workspace-page-title="" hidden={!active}>{children}</span>, slots.title) : null;
+  return slots?.title ? createPortal(<span data-workspace-page-title="" hidden={!active}>
+    {Title ? <Title className="workspace-page-title">{children}</Title> : children}
+  </span>, slots.title) : null;
 }
 
 export function WorkspacePageActions({ children, label }: { children: ReactNode; label?: string }) {

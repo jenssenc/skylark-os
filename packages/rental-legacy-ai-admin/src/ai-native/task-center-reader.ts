@@ -2,6 +2,7 @@
  * result references; the server's source-aware reader owns payload access.
  * No execution, automatic pagination, retry, or fallback to raw artifacts. */
 import { AI_TASK_DRAFT_VERSION, AI_TASK_STATUSES_DRAFT, AI_STEP_STATUSES_DRAFT,
+  isRentalModelResultScene, taskCenterModelResults, type TaskCenterModelResultReference,
   type AiTaskSnapshotDraft, type AiTaskEventPageDraft, type AiTaskEventResetDraft,
   type AiTaskModelObservationDraft } from "@rental-os/shared/ai-admin";
 import { isAiGatewayModelObservation } from '@rental-os/platform-contracts/ai-gateway';
@@ -12,7 +13,7 @@ type Reads = {
   result(taskId: string, resultId: string, signal: AbortSignal): Promise<AiTaskModelObservationDraft>;
 };
 export type TaskCenterReadIssue = 'not_granted' | 'unavailable' | 'unknown';
-export type TaskCenterModelResultReference = Readonly<{ runId: string; stepId: string; resultId: string }>;
+export { taskCenterModelResults, type TaskCenterModelResultReference };
 type TaskCenterResultReadIssue = TaskCenterReadIssue | 'not_retained';
 type OptionalSourceFailure = (source: 'events' | 'result', error: unknown) => TaskCenterReadIssue | undefined;
 const cursor = (value: unknown): value is string => typeof value === "string" && /^(0|[1-9][0-9]{0,19})$/u.test(value);
@@ -37,20 +38,6 @@ export function validateTaskCenterSnapshot(value: AiTaskSnapshotDraft, taskId: s
       || !AI_STEP_STATUSES_DRAFT.includes(step.status) || step.kind !== undefined && !['model', 'confirmation'].includes(step.kind)
       || step.resultId !== undefined && !identifier(step.resultId))) throw invalid();
   return value;
-}
-
-const modelResultScenes = new Set(['order_explanation', 'opening_diagnosis', 'quote_clarification']);
-
-/** Only unique result keys on retained model steps can be opened precisely. */
-export function taskCenterModelResults(snapshot: AiTaskSnapshotDraft): (TaskCenterModelResultReference & { sequence: number })[] {
-  if (!modelResultScenes.has(snapshot.sceneCode)) return [];
-  const counts = new Map<string, number>();
-  for (const { resultId } of snapshot.steps) {
-    if (resultId) counts.set(resultId, (counts.get(resultId) ?? 0) + 1);
-  }
-  return snapshot.steps.flatMap(({ kind, status, resultId, runId, stepId, sequence }) =>
-    kind === 'model' && (status === 'succeeded' || status === 'failed') && resultId && counts.get(resultId) === 1
-      ? [{ runId, stepId, resultId, sequence }] : []);
 }
 
 /** Stable persisted projection, independent of JSON property and row order. */
@@ -147,7 +134,7 @@ export async function readTaskCenterDetail(reads: Reads, taskId: string, signal:
     resultRunId = selected?.runId;
     if (!selected) resultIssue = 'not_retained';
   }
-  if (modelResultScenes.has(first.sceneCode) && resultId) {
+  if (isRentalModelResultScene(first.sceneCode) && resultId) {
     try {
       result = await reads.result(taskId, resultId, signal);
       if (!result) throw invalid();

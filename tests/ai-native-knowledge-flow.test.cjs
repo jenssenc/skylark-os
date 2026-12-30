@@ -4,8 +4,7 @@ const test = require('node:test'), assert = require('node:assert/strict');
 const h = require('./fixtures/ai-native/knowledge-service.cjs');
 const { KnowledgeModule } = h.load('knowledge.module');
 const { validatorsFor } = require('./fixtures/ai-native/contract-consumer.cjs');
-const { load } = require('./fixtures/ai-native/rental-compatibility-source.cjs');
-const { AI_NATIVE_COMPONENT_SCHEMAS } = load('@rental-os/ai-native-server/runtime/contracts/ai-native-schemas');
+const { AI_NATIVE_COMPONENT_SCHEMAS } = h.loadRuntime('contracts/ai-native-schemas');
 const validators = validatorsFor(h.shared.AI_GATEWAY_DRAFT_SCHEMAS, AI_NATIVE_COMPONENT_SCHEMAS);
 const resultBase = intent => ({ draftVersion: h.shared.AI_GATEWAY_DRAFT_VERSION, requestId: intent.requestId, evidence: 'mock',
   actual: { configId: 'synthetic-config', configRevision: 1, credentialRef: 'synthetic-ref', protocol: 'synthetic', provider: 'synthetic', model: 'synthetic', tenantId: 'tenant-1', serviceMode: 'platform_managed', configurationScope: { kind: 'platform' } },

@@ -4,9 +4,25 @@ import type { SystemUserRow } from "@rental-os/platform-contracts";
 import { SERVICE_IDENTITIES_PERMISSION } from "@rental-os/platform-contracts/service-identities";
 import type { ServicePrincipal, ServiceOperationTarget } from "@rental-os/core-contracts/service-identities";
 import type { PlatformAuthTransaction } from "../platform/platform-auth-data-store";
+import { lockOperatorRoles } from "../platform/platform-operator-roles";
 import type { PlatformPrincipalAuthority } from "../platform/platform-principal.authority";
 import { hasEffectivePermission } from "../../permission-match";
 import type { ServiceIdentityTransaction } from "./store";
+
+/** 只锁定原负责人身份事实，不切换当前请求主体、不创建会话。调用方仍须复读本人及业务对象权限。
+ * 与服务授予、投递和原结果核对共用原事务，不能按普通页面读取降为共享锁。 */
+export async function lockServiceOwnerFacts(tx: ServiceIdentityTransaction, { tenantId, userId }: { tenantId: string; userId: string }) {
+  if (!tx || "$transaction" in tx || typeof tx.$queryRaw !== "function" || typeof tx.$executeRaw !== "function")
+    throw new ForbiddenException("服务读取必须在原事务内");
+  const tenants = await tx.$queryRaw<Array<{ status: string }>>
+    `SELECT "status"::text AS status FROM "Tenant" WHERE "id" = ${tenantId} FOR UPDATE`;
+  const users = await tx.$queryRaw<Array<{ roleId: string | null }>>
+    `SELECT "roleId" FROM "User" WHERE "tenantId" = ${tenantId} AND "id" = ${userId} FOR UPDATE`;
+  if (tenants.length !== 1 || tenants[0].status.toLowerCase() !== "active" || users.length !== 1)
+    throw new ForbiddenException("服务负责人当前租户或账号不可用");
+  if (!await lockOperatorRoles(tx, tenantId, userId, users[0].roleId))
+    throw new ForbiddenException("服务负责人角色或权限已变化");
+}
 
 export interface ServiceIdentityManagement<Tx extends ServiceIdentityTransaction> {
   withCurrent<T>(transaction: Tx, work: (user: SystemUserRow) => Promise<T>): Promise<T>;

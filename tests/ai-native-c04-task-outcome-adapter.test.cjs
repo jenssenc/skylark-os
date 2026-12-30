@@ -1,10 +1,9 @@
 'use strict';
+const { loadRental } = require('./fixtures/ai-native/rental-workspace-source.cjs');
 const test = require('node:test'), assert = require('node:assert/strict');
 require('./fixtures/ai-native/contract-consumer.cjs').blockNetwork(test);
-const path = require('node:path');
-const loader = require('../scripts/controller-sources.cjs').createControllerSourceLoader(path.resolve(__dirname, '..'));
-const { createAiTaskRunnerOutcomePort } = loader.load(path.resolve(__dirname,
-  '../packages/ai-native-server/src/runtime/runner/ai-task-runner-outcome-adapter.ts'));
+
+const { createAiTaskRunnerOutcomePort } = loadRental('@rental-os/rental-legacy-ai-server/runtime/runner/ai-task-runner-outcome-adapter');
 
 const lease = { taskId: 'task-1', runId: 'run-1', holderId: 'worker-1', revision: 4, fencingToken: '5' };
 function harness() {
@@ -13,7 +12,7 @@ function harness() {
     commands: { transition: input => { calls.push(['command', input]); return { ...input, taskId: input.taskId, expectedRevision: input.expectedRevision }; } },
     transitions: { transition: async command => { calls.push(['transition', command]); return {
       event: { contractVersion: 'ain-c04-draft-1', type: 'task.transition', taskId: command.taskId,
-        cursor: String(command.expectedRevision + 1), occurredAt: '2026-10-03T00:01:00.000Z',
+        cursor: String(command.expectedRevision + 1), occurredAt: '2026-10-01T00:00:00.000Z',
         taskRevision: command.expectedRevision + 1, data: { to: command.to, reason: command.reason } }, runRevision: 5 }; } }
   };
   return { calls, port: createAiTaskRunnerOutcomePort(adapters) };

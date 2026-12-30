@@ -13,6 +13,7 @@
 | 页面状态投影 | `@rental-os/platform-contracts/automation`、`/events` |
 | 一次静态装配 | `@rental-os/platform-server/automation`：[工厂](runtime.ts)、[模块与HTTP](http.ts) |
 | 提交与恢复 | [事件](events.ts) → [领取](queue.ts) → [原动作与结果](engine.ts) |
+| 核对原事件 | [原事务读取](store.ts)按租户和事件 ID 返回信封、带指纹的信封或收据投影。仅核对收据时不读取正文。Core 仍负责事件版本、指纹、原业务及当前读权 |
 | 管理与观察 | [规则](rules.ts)、[列表](observations.ts)、[暂停/恢复/清理](controls.ts) |
 
 一个应用根调用一次`createPlatformAutomation({ database,identities,principals,diagnostics,cores?,platform?,worker? })`，供给已有数据库、原PlatformIdentityRepository/PlatformPrincipalAuthority和诊断Recorder。通过PlatformAutomationModule.register注册返回实例，其他模块导入同一DynamicModule并注入PLATFORM_AUTOMATION取得同一handoff。不另建连接池、会话或Recorder。

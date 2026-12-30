@@ -35,10 +35,12 @@ const select = {
   status: true, resultRef: true
 } satisfies Prisma.AiApprovalConsumptionSelect;
 
+// Prisma 返回枚举成员名。只在投影时转换为业务状态，原子更新条件仍使用数据库 Client 的枚举。
 type ConsumptionRow = Prisma.AiApprovalConsumptionGetPayload<{ select: typeof select }>;
 const consumptionStatus = {
   RESERVED: 'reserved', COMMITTED: 'committed', UNKNOWN: 'unknown', FAILED_NO_EFFECT: 'failed_no_effect'
-} satisfies Record<ConsumptionRow['status'], AiApprovalConsumptionRecord['status']>;
+} as const satisfies { [K in ConsumptionRow['status']]: Lowercase<K> };
+
 const project = (row: ConsumptionRow): AiApprovalConsumptionRecord => ({
   scopeId: row.scopeId, taskId: row.taskId, actionId: row.actionId, approvalId: row.approvalId,
   proposalId: row.proposalId, proposalRevision: row.proposalRevision, actionFingerprint: row.actionFingerprint,

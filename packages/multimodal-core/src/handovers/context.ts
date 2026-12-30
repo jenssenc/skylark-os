@@ -11,6 +11,7 @@ import { ReverseTransferSnapshot } from "../transport-plans/reverse-execution-co
 import { isReverseHandoverExecution, type HandoverExecutionReference } from "./execution-contracts";
 import type { ProjectExecutionStage } from "../transport-plans/project-execution-scope";
 import type { Waybill } from "../waybills/contracts";
+import type { Order } from "../orders/contracts";
 import { projectCargoBalances } from "../transport-plans/project-rules";
 import { cargoBalances } from "../transport-plans/rules";
 import { assertPickupHandoverReadIn } from "./pickup-context";
@@ -48,7 +49,7 @@ export class HandoversWorkflow {
     const value = await context.store.handovers.get(kind, Id.parse(id));
     if (!value || value.tenantId !== context.access.tenantId) throw new MultimodalError("not_found", "原交接或检验对象不存在"); return value;
   }
-  async order(context: HandoversContext, orderId: string) {
+  async order(context: HandoversContext, orderId: string): Promise<Order> {
     const order = await context.store.orders.get("order", Id.parse(orderId));
     if (!order || order.tenantId !== context.access.tenantId || order.kind !== "transport" || order.payload.kind !== "transport") handoverDenied("原运输合同不存在或范围不符"); return order!;
   }

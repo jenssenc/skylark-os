@@ -35,7 +35,7 @@ export class PostgresOrdersRepository implements OrdersRepository {
   lockProject(id: string) { return this.projects().lock(id); }
   saveProject(value: TransportProject, revision: number) { return this.projects().save(value, revision); }
   projectShares(id: string) { return this.related("share", sql`COALESCE((v.body #>> '{value,projectScope,projectId}'), jsonb_typeof((v.body #> '{value,projectScope,projectId}')))=${id}`); }
-  projectOrders(id: string) { return this.related("order", sql`COALESCE((v.body #>> '{value,projectScope,projectId}'), jsonb_typeof((v.body #> '{value,projectScope,projectId}')))=${id}`); }
+  projectOrders(id: string): ReturnType<OrdersRepository["projectOrders"]> { return this.related("order", sql`COALESCE((v.body #>> '{value,projectScope,projectId}'), jsonb_typeof((v.body #> '{value,projectScope,projectId}')))=${id}`); }
   constructor(private readonly tx: MultimodalSqlTransaction, private readonly tenantId: string, private readonly writable: boolean,
     private readonly original: { enterprise(id: string): Promise<Enterprise | undefined>; audit(receipt: StoredOrdersReceipt): Promise<void> }) {}
   private write(tenantId = this.tenantId) { if (!this.writable || tenantId !== this.tenantId) throw new MultimodalError("denied", "当前事务不能修改该需求或订单"); }
@@ -58,7 +58,7 @@ export class PostgresOrdersRepository implements OrdersRepository {
     return rows[0] ? this.decode(rows[0]).value as OrderRecordOf<Kind> : undefined;
   }
   /** 只分页本人有效任职的运输合同。索引用于候选定位，交付前仍由原业务逐条核读权。 */
-  async watchCandidates(access: EnterpriseAccess, search: string, offset: number) {
+  async watchCandidates(access: EnterpriseAccess, search: string, offset: number): Promise<{ rows: OrderDocument[]; nextOffset: number | null }> {
     if (access.tenantId !== this.tenantId || access.globalRead || !access.enterpriseRead)
       throw new MultimodalError("denied", "请使用责任企业成员身份");
     const scope = access.dataScope === "own" ? sql`AND e.created_by=${access.userId}`
@@ -74,7 +74,7 @@ export class PostgresOrdersRepository implements OrdersRepository {
       ORDER BY c.updated_at DESC NULLS LAST,c.id LIMIT 21 OFFSET ${offset}`);
     return { rows: rows.slice(0, 20).map(row => this.decode(row)), nextOffset: rows.length > 20 ? offset + 20 : null };
   }
-  async page(query: OrderPageQuery, scope: OrdersReadScope) {
+  async page(query: OrderPageQuery, scope: OrdersReadScope): ReturnType<OrdersRepository["page"]> {
     const visibility = scope.kind === "customer" ? sql`c.requester_user_id=${scope.userId} AND c.kind<>'inquiry'
       AND (c.kind<>'quote' OR c.state IN ('approved','accepted','expired','superseded') AND jsonb_typeof((v.body #> '{value,releasedAt}'))='string')
       AND (c.enterprise_id IS NULL OR EXISTS (SELECT 1 FROM "multimodal_customer_members" member JOIN "multimodal_parties" party
@@ -135,7 +135,7 @@ export class PostgresOrdersRepository implements OrdersRepository {
       throw new MultimodalError("state_conflict", "当前正式报价版本不一致，请核对原发送记录");
     return rows[0];
   }
-  async previousPublishedQuote(inquiryId: string, version: number) {
+  async previousPublishedQuote(inquiryId: string, version: number): ReturnType<OrdersRepository["previousPublishedQuote"]> {
     const rows = await this.tx.$queryRaw<Indexed[]>(sql`SELECT ${columns} FROM "multimodal_order_records" c JOIN "multimodal_order_versions" v
       ON v.tenant_id=c.tenant_id AND v.id=c.id AND v.revision=c.revision
       WHERE c.tenant_id=${this.tenantId} AND c.kind='quote' AND c.quote_inquiry_id=${inquiryId} AND c.quote_version<${version}

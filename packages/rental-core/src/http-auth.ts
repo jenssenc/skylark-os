@@ -1263,8 +1263,6 @@ class RentalApiAuthGuard implements CanActivate {
     if (staffApiRequest && !isStaffBusinessRouteAllowed(request.method, path)) {
       throw new ForbiddenException("该接口未向员工小程序开放");
     }
-    const permissions = staffApiRequest && isStaffAuthPath(path) ? [] : requiredPermissions(request.method, path);
-
     if (request.method === "POST" && path === "/public/demo-requests") {
       if (!this.clientRateLimit) throw new UnauthorizedException("预约提交安全策略未就绪");
       await this.clientRateLimit.assertAllowed({ method: request.method, path, ip: request.ip });
@@ -1326,6 +1324,9 @@ class RentalApiAuthGuard implements CanActivate {
       return true;
     }
 
+    // Internal customer reads revalidate their own session on every pass.
+    // Only the operator and staff branches consume the permission catalogue.
+    const permissions = staffApiRequest && isStaffAuthPath(path) ? [] : requiredPermissions(request.method, path);
     const authorization = request.headers.authorization;
     const token = Array.isArray(authorization) ? authorization[0] : authorization;
     const tenantMembershipRoute = isTenantMembershipRoute(path);

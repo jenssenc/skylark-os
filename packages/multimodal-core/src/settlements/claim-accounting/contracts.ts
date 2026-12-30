@@ -29,12 +29,20 @@ export const ClaimAccountingPreparation = z.object({ enterpriseId: SettlementId,
 export type ClaimAccountingPreparation = z.infer<typeof ClaimAccountingPreparation>;
 export const ClaimAccountingHistoryQuery = z.object({ offset: z.number().int().min(0).max(1000000).default(0),
   limit: z.number().int().min(1).max(100).default(20) }).strict();
-export const ClaimAccountingHistory = z.object({ enterpriseId: SettlementId, claimId: SettlementId,
+export const ClaimAccountingHistory: z.ZodObject<{
+  enterpriseId: typeof SettlementId; claimId: typeof SettlementId;
+  rows: z.ZodArray<typeof ClaimAccountingPublicRecord>; total: z.ZodNumber;
+}, "strict"> = z.object({ enterpriseId: SettlementId, claimId: SettlementId,
   rows: z.array(ClaimAccountingPublicRecord).max(100), total: z.number().int().min(0) }).strict();
-export const ClaimAccountingReceipt = z.object({ operationId: SettlementId, enterpriseId: SettlementId,
+export const ClaimAccountingReceipt: z.ZodObject<{
+  operationId: typeof SettlementId; enterpriseId: typeof SettlementId; value: typeof ClaimAccountingPublicRecord;
+}, "strict"> = z.object({ operationId: SettlementId, enterpriseId: SettlementId,
   value: ClaimAccountingPublicRecord }).strict();
 export type ClaimAccountingReceipt = z.infer<typeof ClaimAccountingReceipt>;
-export const ClaimAccountingReceiptLookup = z.discriminatedUnion("status", [
+export const ClaimAccountingReceiptLookup: z.ZodDiscriminatedUnion<"status", [
+  z.ZodObject<{ status: z.ZodLiteral<"absent"> }, "strict">,
+  z.ZodObject<{ status: z.ZodLiteral<"recorded">; receipt: typeof ClaimAccountingReceipt }, "strict">
+]> = z.discriminatedUnion("status", [
   z.object({ status: z.literal("absent") }).strict(),
   z.object({ status: z.literal("recorded"), receipt: ClaimAccountingReceipt }).strict()
 ]);

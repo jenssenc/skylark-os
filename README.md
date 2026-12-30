@@ -5,7 +5,7 @@
   <img src="packages/platform-admin/public/brand/skylark-logo-black.svg" alt="Skylark SaaS" width="240">
 </picture>
 
-**Open-source, Agent-first multi-tenant Business OS foundation for autonomous Business Cores.**
+**An open-source platform for multi-tenant applications with a shared admin shell and Agent workbench.**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/jenssenc/skylark-saas?label=Base&color=0F766E)](https://github.com/jenssenc/skylark-saas/releases/latest)
@@ -18,12 +18,12 @@
 
 ---
 
-Foundation models solve general reasoning; **Skylark SaaS** solves how reasoning executes safely inside real enterprise operations.
+**Skylark SaaS** provides tenant identity, organization and role management, auditing, and transactional event handoff. Rental, CRM, Multimodal Transport and the Tickets example plug in as **Business Cores**.
 
-Skylark SaaS provides an industry-agnostic multi-tenant kernel (identity, org RBAC, cross-Core object references, transactional events, Model Gateway, and shared UI shell) onto which vertical domains—Rental, CRM, Multimodal/TMS, Ticketing, or custom packages—mount as isolated **Business Cores**. Every installed Core acts simultaneously as:
+The [Core manifest](packages/core-contracts/src/manifest.ts) requires a `server` entry. `ai` and `admin` are optional. The host chooses compatible entries for each deployment.
 
-1. **A structured capability pack for Agents** — exposing typed `read / simulate / draft / commit` capabilities, mandatory domain checkpoints, and versioned proposal targets under enterprise-governed templates.
-2. **A complete operational GUI for humans** — mounted in the same unified shell beneath the Agent Workbench for supervision, approval, manual takeover, or zero-AI operation without re-login.
+1. Cores expose **Agent tools** through [capabilities](packages/core-contracts/src/ai.ts) with a `read`, `simulate`, `draft` or `commit` effect. Host registration, tenant policy and current user permissions determine which tools are available.
+2. Cores contribute **admin pages** through [shared components and slots](packages/platform-admin/src/core/README.md#ui-与-token-接入). The platform manages sign-in, navigation, themes and sessions.
 
 <p align="center">
   <picture>
@@ -36,25 +36,25 @@ Skylark SaaS provides an industry-agnostic multi-tenant kernel (identity, org RB
 
 ```mermaid
 flowchart TD
-  Actor[Human & Org Policy · Goals, Constraints, Approvals, Takeover] --> Workbench[Agent Workbench · Primary Entry & Results Side Panel]
-  Actor --> GUI[Business Management GUI · Full Manual Operations]
-  Workbench --> Runtime[AI Native Runtime · GoalSpec, Bounded PlanGraph, Recovery & Verification]
-  Runtime --> Cap[Governed Capability Layer · Discovery, Live ACLs, Proposals & OAuth MCP]
+  Actor[Tenant member] --> Workbench[Agent workbench]
+  Actor --> GUI[Admin shell · Registered pages]
+  Workbench --> Runtime[Optional AI Native runtime · Registered tools]
+  Runtime --> Cap[Server checks · Current permissions and required approvals]
   GUI --> Cap
-  Cap --> Cores[Autonomous Business Cores · Rental / CRM / Tickets / Custom Cores]
-  Kernel[Skylark SaaS Kernel · Multi-Tenancy, Org RBAC, CoreObjectReference, Reliable Events, Model Gateway, Audit]
-  Kernel -.Shared Authority.-> Runtime
-  Kernel -.Shared Authority.-> Cap
-  Kernel -.Shared Authority.-> Cores
+  Cap --> Cores[Selected Cores · Rental / CRM / Multimodal Transport / Tickets example]
+  Kernel[Platform · Identity, org RBAC, events and audit]
+  Kernel -.Shared services.-> Runtime
+  Kernel -.Shared services.-> Cap
+  Kernel -.Shared services.-> Cores
 ```
 
 ### Core Design Invariants
 
-- **Zero-Core Kernel & Data Sovereignty**: `platform-*` and `core-*` define zero industry tables ([public schema](apps/platform-api/prisma/schema.prisma)). The base builds, runs, and exports with zero Cores installed. Each Core owns its PostgreSQL tables, raw SQL migrations, pricing/state rules, and write transactions.
-- **Reference ≠ Authority**: [`CoreObjectReference`](packages/core-contracts/src/reference.ts) standardizes cross-Core addressing without granting access. Exploratory cross-Core candidates stay read-only until confirmed as explicit `CollaborationMapping`; every cross-Core read or handoff re-verifies live membership and object/field ACLs on both source and target Cores.
-- **Two-Tier Planning with Rigid Checkpoints**: Cores declare non-bypassable domain checkpoints (e.g., capacity verification and human approval before splitting orders); Runtime plans bounded DAGs (`GoalSpec` → `PlanGraph`) within tenant-tightened capability policies and supports partial re-planning while freezing settled step receipts.
-- **Hot/Cold Execution Split**: `read / simulate / draft` run through snapshot reads and request-scoped ACL projection for interactive streaming; `Proposal`, Model Gateway budget accounting, and Core `commit` enforce fencing leases, CAS, payload-hash approval binding, and original-receipt reconciliation (`unknown` states reconcile against original receipts—never blind retries).
-- **Pinned Lifecycle & Opt-In AI**: Base and Cores upgrade or roll back independently via `CORE_DEPLOYMENT_LOCK`. AI Native and OAuth MCP are opt-in; the operational GUI never depends on model availability.
+- The **zero-Core platform** can build, run and [export its source](packages/core-contracts/README.md#单独取出底座源码) on its own. Tenant and role management use the [public schema](apps/platform-api/prisma/schema.prisma) and need no model provider. Each Core owns its business tables, migrations, rules and writes.
+- **Cross-Core access** requires authorization on both sides. A [`CoreObjectReference`](packages/core-contracts/src/reference.ts) only identifies an object. [Candidate links](packages/platform-contracts/src/ai-candidate-link.ts) are for analysis only. A commit based on a link requires an active, human-confirmed `CollaborationMapping` and current checks of membership, object access and field permissions on both sides.
+- **Planning** uses the public [`GoalSpec` and `PlanGraph` contracts](packages/platform-contracts/src/ai-goal-plan.ts) to describe goals and bounded step dependencies. [Plan validation](packages/ai-native-server/src/runtime/plan-graph-replan.ts) checks CRM renewal plans and partial replanning in Rental. Execution still requires authorization. [Candidate mapping](packages/ai-native-server/src/runtime/cross-core-candidate-link.ts) and [batch delivery verification](packages/ai-native-server/src/runtime/goal-delivery-coordinator.ts) remain internal.
+- **Writes and receipts** follow the effect of each tool. A `draft` can persist data before the business action is committed. Both `draft` and `commit` must declare an idempotency policy and a read-only `reconcileRead` capability. For `unknown` outcomes, look up the original operation without resubmitting it. For example, hosts with the [CRM mandate adapter](packages/crm-ai-adapters/src/renewal-mandates.ts) can [retrieve the creation receipt](packages/crm-core/src/agent-goal-http.ts) by the original `operationId`.
+- AI Native and OAuth MCP are **optional services** enabled by the host. Server-side model calls go through Model Gateway for permission and budget checks. Installing a Core does not enable a model or publish MCP tools.
 
 ## Workspace Layout
 
@@ -77,7 +77,7 @@ clients/
   harness-plugin                     # Client-side MCP / Harness integration
 ```
 
-The current PostgreSQL delivery uses L1: public services, selected Cores, and optional AI/MCP share the host database and transaction. Supported hosts may select an empty schema through the PostgreSQL URL. Separate pools and hosts (L2/L3) belong to UB-DND and require their own delivery; a URL change does not establish those boundaries.
+Under the default PostgreSQL 17 deployment (L1), the platform, selected Cores and optional AI/MCP modules share the host database and can participate in local transactions. Supported hosts can select an empty schema with `?schema=`. [Rental](apps/rental-api/README.md) supports L1 only. The [workspace drill](tests/core-split-db-fault-isolation.test.cjs) tests fault isolation and recovery across separate platform, CRM and Multimodal databases in one temporary cluster. Separate pools or servers (L2/L3) require host integration and verification beyond changing the URL.
 
 Module documentation: [Core Integration Guide](packages/core-contracts/README.md) · [Platform Server](packages/platform-server/README.md) · [Platform Admin Shell](packages/platform-admin/README.md) · [Events & Automation](packages/platform-server/src/modules/automation/README.md) · [Business Components](packages/platform-server/src/modules/business-components/README.md) · [AI Native Server](packages/ai-native-server/README.md) · [MCP Server](packages/mcp-server/README.md).
 
@@ -113,6 +113,12 @@ npm run dev                    # Web: http://127.0.0.1:5175 | API: http://127.0.
 
 Frontend TSX/CSS hot-reloads via Vite; contract or backend edits rebuild and verify package boundaries before restarting. Third-party Cores installed from GitHub (`zelo-core` topic) are unpacked immutably under `<install-root>/<coreId>-<version>-<sha256>` and wired via deployment locks without touching `packages/`. See [apps/platform-api](apps/platform-api/README.md) and [README.zh-CN.md](README.zh-CN.md#同仓开发-rental-与-crm) for host configuration details.
 
+The [Rental](apps/rental-admin/src/main.tsx) and [combined Web hosts](apps/crm-admin/src/rental-collaboration-main.tsx) use the [shared sign-in entry](packages/platform-admin/src/application.tsx) to defer business modules. On the home, workbench, profile (`/settings/profile`) and explicit sign-in routes, they check the session and complete sign-in if needed before loading business routes. Tenant aliases, other deep links and desktop integrations load the full router directly.
+
+The [workspace builder](scripts/dev-workspace.cjs) records compiler inputs and output digests in the local development receipt. On a first build with enough CPU and memory, the builder can compile the platform and Core contracts while it generates the three host clients in sequence. Other groups and all reuse checks wait for the three clients. Both CRM and multimodal transport compile against the public AI declarations. This does not activate the optional AI runtime. A first run or an older receipt without these digests requires a full build. On restart or a watched change, it checks sources, configuration, dependency locks, Node, TypeScript, generated Prisma clients and actual outputs. A CRM-only source edit rebuilds CRM and the combined API. Each group checks the configuration inheritance chain it uses. Optional configurations and client Markdown remain in the complete source snapshot and watch set without invalidating compilation. Other client materials affect the native client group. Digest checks read one file at a time; packaging retains its own byte snapshots. Every run still checks the complete packages, migrations and deployment lock. Compilation time includes the separately logged client preparation and input checks. Packaging is timed independently. Fixed releases and opt-in AI candidates use their own builders.
+
+The source API supervisor logs `zelo-source-api-ready` after confirming the current child, deployment lock and build inputs. The monotonic `elapsedMs` starts at preparation for the initial run or at the first observed file event for a rebuild. A rebuild includes debounce, shutdown, compilation, packaging and startup. If an input check discovers the change first, `t0` is `input-recheck` and timing starts at that check. `startupMs` measures the wait for the child to listen. Editor saves, health responses and sign-in require separate measurements.
+
 ### macOS Launcher
 
 Run [start-dev.sh](start-dev.sh) from the project directory, or double-click [start-dev.command](start-dev.command) in Finder:
@@ -145,7 +151,7 @@ npm run export:platform -- --repo . --repository https://github.com/jenssenc/sky
 ## Verification & Compatibility
 
 - **Checks**: `npm run lint` · `npm run build` · `npm run contract:validate` · `npm run dto:validate` · `node scripts/check-selected-prisma-types.cjs --mode <platform|rental|rental-ai>` · deployment & packaging docs in [scripts/ops/deployment](scripts/ops/deployment/README.md).
-- **Compatibility Note**: Internal workspace package scopes and lock metadata remain pinned for upgrade compatibility ([details](packages/core-contracts/README.md#stable-release-source)).
+- The base and Cores keep the `@rental-os` package scope and maintain **separate versions**. `CORE_DEPLOYMENT_LOCK` pins the combination. The [update planner](packages/core-contracts/src/update.ts) checks the [release source](packages/core-contracts/README.md#stable-release-source), versions and migration history for forward upgrades only. Rollback requires separate checks of data compatibility and recovery procedures.
 
 ## Contributing, Security & License
 

@@ -1,10 +1,12 @@
 /** 人工核实收付及退款结果；仅保存真实银行依据和原核销正反流水，不调用支付、不把凭证当到账。 */
+import type { z } from "zod";
 import type { CorePrincipal } from "@rental-os/core-contracts";
 import { Id, MultimodalError } from "../contracts";
 import { AllocateMoney, CancelRefundDraft, MoneyMovementSchema, MovementDetailSchema, RecordRefundResult, RefundSchema, ReverseAllocation,
   SaveMoneyMovement, SaveRefund, SettlementAllocationSchema, SettlementQuery, SubmitRefund, VerifyMoneyMovement,
   type MoneyMovement, type Refund, type SettlementAllocation, type SettlementResult } from "./contracts";
 import type { SettlementContext, SettlementContextRunner } from "./context";
+import type { SettlementReceipt } from "./receipt-contracts";
 import { activeRefund, allocationRefundHeld, allocationRemaining, chargeAmounts, moneyCents, movementBalance, netAllocated, positiveMoney, requirePositiveAmount, settlementConflict } from "./ledger";
 import { paymentFunding } from "./payment-orders/funding";
 import { allocationDebtHeld, paymentDebtHeld } from "./payment-orders/rules";
@@ -22,15 +24,15 @@ import type { StatementDisputeRepository } from "./statement-disputes/ports";
 export class SettlementMoneyService {
   constructor(private readonly runner: SettlementContextRunner,
     private readonly assertReconciliationAllocation?: SettlementReconciliationService["assertAllocationIn"]) {}
-  page(principal: CorePrincipal, enterpriseId: string, input: unknown) {
+  page(principal: CorePrincipal, enterpriseId: string, input: unknown): Promise<{ rows: MoneyMovement[]; total: number }> {
     const query = SettlementQuery.parse(input); return this.runner.read(principal, enterpriseId, async context =>
       context.store.settlements.movements(enterpriseId, query, await readSettlementScopeIn(context, this.runner.sources)));
   }
-  async find(context: SettlementContext, id: string) {
+  async find(context: SettlementContext, id: string): Promise<MoneyMovement> {
     Id.parse(id); const value = await context.store.settlements.movement(context.enterprise.id, id);
     if (!value) throw new MultimodalError("not_found", "收付款记录不存在或不可见"); return value;
   }
-  async detailIn(context: SettlementContext, id: string) {
+  async detailIn(context: SettlementContext, id: string): Promise<z.infer<typeof MovementDetailSchema>> {
     const movement = await this.find(context, id), allocations = await context.store.settlements.allocations(context.enterprise.id, { movementId: id }),
       refunds = await context.store.settlements.movementRefunds(context.enterprise.id, id);
     return MovementDetailSchema.parse({ movement, allocations, refunds, balance: movementBalance(movement, allocations, refunds),
@@ -57,7 +59,7 @@ export class SettlementMoneyService {
     return { ...original, purposeHeldAmount: current!.purposeHeldAmount, availableUnallocatedAmount: current!.availableUnallocatedAmount,
       availableForRefund: current!.availableForRefund };
   }
-  get(principal: CorePrincipal, enterpriseId: string, id: string) {
+  get(principal: CorePrincipal, enterpriseId: string, id: string): Promise<z.infer<typeof MovementDetailSchema>> {
     return this.runner.read(principal, enterpriseId, async context => {
       const detail = await this.detailIn(context, id); await assertMovementDetailRead(context, this.runner.sources, detail); return detail;
     });
@@ -67,7 +69,7 @@ export class SettlementMoneyService {
     if (!account || account.partyId !== null || account.state !== "verified" || account.currency !== "CNY") settlementConflict("须使用本企业已核实的人民币银行账户");
     return account!;
   }
-  save(principal: CorePrincipal, enterpriseId: string, input: unknown) {
+  save(principal: CorePrincipal, enterpriseId: string, input: unknown): Promise<SettlementReceipt> {
     const parsed = SaveMoneyMovement.parse(input);
     return this.runner.change(principal, enterpriseId, "settlements:money", "money-save", parsed, context => this.saveIn(context, parsed));
   }
@@ -97,7 +99,7 @@ export class SettlementMoneyService {
         bankReference: null, verificationEvidence: null, verifiedBy: null, verifiedAt: null });
       await context.store.settlements.saveMovement(value, parsed.expectedRevision); return { kind: "movement", value, evidence: parsed.voucherEvidence };
   }
-  verify(principal: CorePrincipal, enterpriseId: string, id: string, input: unknown) {
+  verify(principal: CorePrincipal, enterpriseId: string, id: string, input: unknown): Promise<SettlementReceipt> {
     Id.parse(id); const parsed = VerifyMoneyMovement.parse(input);
     return this.runner.change(principal, enterpriseId, "settlements:money", `money-${parsed.decision}:${id}`, parsed, async context => {
       const previous = await this.find(context, id); this.runner.expected(previous, parsed.expectedRevision);
@@ -131,7 +133,7 @@ export class SettlementMoneyService {
     }
     return charge!;
   }
-  allocate(principal: CorePrincipal, enterpriseId: string, input: unknown) {
+  allocate(principal: CorePrincipal, enterpriseId: string, input: unknown): Promise<SettlementReceipt> {
     const parsed = AllocateMoney.parse(input);
     return this.runner.change(principal, enterpriseId, "settlements:allocate", "money-allocate", parsed, context => this.allocateIn(context, parsed));
   }
@@ -191,7 +193,7 @@ export class SettlementMoneyService {
       }
       return { kind: "allocation", values };
   }
-  reverseAllocation(principal: CorePrincipal, enterpriseId: string, input: unknown) {
+  reverseAllocation(principal: CorePrincipal, enterpriseId: string, input: unknown): Promise<SettlementReceipt> {
     const parsed = ReverseAllocation.parse(input);
     return this.runner.change(principal, enterpriseId, "settlements:allocate", "allocation-correct", parsed, async context => {
       requirePositiveAmount(parsed.amount);
@@ -234,7 +236,7 @@ export class SettlementMoneyService {
     }
     return detail;
   }
-  saveRefund(principal: CorePrincipal, enterpriseId: string, input: unknown) {
+  saveRefund(principal: CorePrincipal, enterpriseId: string, input: unknown): Promise<SettlementReceipt> {
     const parsed = SaveRefund.parse(input);
     return this.runner.change(principal, enterpriseId, "settlements:prepare", "refund-draft", parsed, context => this.saveRefundIn(context, parsed));
   }
@@ -250,7 +252,7 @@ export class SettlementMoneyService {
       await this.validateRefund(context, value); await context.store.settlements.saveRefund(value, parsed.expectedRevision);
       return { kind: "refund", value, reversals: [] };
   }
-  submitRefund(principal: CorePrincipal, enterpriseId: string, id: string, input: unknown) {
+  submitRefund(principal: CorePrincipal, enterpriseId: string, id: string, input: unknown): Promise<SettlementReceipt> {
     Id.parse(id); const parsed = SubmitRefund.parse(input);
     return this.runner.change(principal, enterpriseId, "settlements:refund", `refund-submit:${id}`, parsed, async context => {
       const previous = await this.refund(context, id); this.runner.expected(previous, parsed.expectedRevision);
@@ -276,7 +278,7 @@ export class SettlementMoneyService {
       await context.store.settlements.saveRefund(value, previous.revision); return { kind: "refund", value, reversals: [] };
     });
   }
-  cancelDraft(principal: CorePrincipal, enterpriseId: string, id: string, input: unknown) {
+  cancelDraft(principal: CorePrincipal, enterpriseId: string, id: string, input: unknown): Promise<SettlementReceipt> {
     Id.parse(id); const parsed = CancelRefundDraft.parse(input);
     return this.runner.change(principal, enterpriseId, "settlements:prepare", `refund-cancel-draft:${id}`, parsed, async context => {
       const previous = await this.refund(context, id); this.runner.expected(previous, parsed.expectedRevision);
@@ -285,7 +287,7 @@ export class SettlementMoneyService {
       await context.store.settlements.saveRefund(value, previous.revision); return { kind: "refund", value, reversals: [] };
     });
   }
-  recordRefundResult(principal: CorePrincipal, enterpriseId: string, id: string, input: unknown) {
+  recordRefundResult(principal: CorePrincipal, enterpriseId: string, id: string, input: unknown): Promise<SettlementReceipt> {
     Id.parse(id); const parsed = RecordRefundResult.parse(input);
     return this.runner.change(principal, enterpriseId, "settlements:refund", `refund-result:${id}`, parsed, async context => {
       const previous = await this.refund(context, id); this.runner.expected(previous, parsed.expectedRevision);

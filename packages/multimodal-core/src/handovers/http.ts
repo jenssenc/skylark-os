@@ -15,8 +15,8 @@ function paginationInput(query: unknown) {
   return input;
 }
 export const MULTIMODAL_HANDOVERS_HTTP = {
-  handoversPage: { ...read, path: "enterprises/:enterpriseId/handovers", params: enterprise, query: HandoversQuery, response: HandoversPage, summary: "查询原交接和货物检验" },
-  handoversGet: { ...read, path: "enterprises/:enterpriseId/handovers/:kind/:id", params: target.extend({ kind: HandoverRecordKind }), response: HandoverRecordSchema, summary: "读取当前受权交接对象" },
+  handoversPage: { ...read, path: "enterprises/:enterpriseId/handovers", params: enterprise, query: HandoversQuery, response: HandoversPage as typeof HandoversPage, summary: "查询原交接和货物检验" },
+  handoversGet: { ...read, path: "enterprises/:enterpriseId/handovers/:kind/:id", params: target.extend({ kind: HandoverRecordKind }), response: HandoverRecordSchema as typeof HandoverRecordSchema, summary: "读取当前受权交接对象" },
   handoversProjectReceiving: { ...read, path: "enterprises/:enterpriseId/project-receiving-options/:id", params: target, query: ProjectReceivingQuery,
     response: ProjectReceivingOptions, summary: "按本方真实下段合同或委托读取最小上段接收资料" },
   handoversReverseReceiving: { ...read, path: "enterprises/:enterpriseId/reverse-receiving-options/:id", params: target, query: ReverseReceivingQuery,

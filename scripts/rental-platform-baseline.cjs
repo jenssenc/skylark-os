@@ -101,22 +101,20 @@ function inspectLegacyPlatformBaseline(options = {}) {
 }
 
 async function readFixedPlatformSource(source) {
-  const { readPlatformSourceFromGit, packPlatformSource } = require('@rental-os/core-contracts/platform-source');
+  const { readPlatformSourceFromGit } = require('@rental-os/core-contracts/platform-source');
   const names = ['GIT_NO_LAZY_FETCH', 'GIT_NO_REPLACE_OBJECTS'];
   const values = names.map(name => process.env[name]);
   for (const name of names) process.env[name] = '1';
-  let fixed;
-  try { fixed = await readPlatformSourceFromGit(root, source); }
+  try { return await readPlatformSourceFromGit(root, source); }
   finally {
     names.forEach((name, index) => {
       if (values[index] === undefined) delete process.env[name]; else process.env[name] = values[index];
     });
   }
-  return { fixed, archive: packPlatformSource(fixed) };
 }
 
 async function readPinnedPlatformArchive(previous, previousPath, archivePath) {
-  const { CORE_ARCHIVE_LIMITS, matchesInstalledCoreArchive, readCoreArchive } = require('@rental-os/core-contracts/archive');
+  const { CORE_ARCHIVE_LIMITS, rebuildPinnedCoreArchive, readCoreArchive } = require('@rental-os/core-contracts/archive');
   if (samePath(previousPath, legacyLock)) {
     let legacy;
     try { legacy = readLegacyWorkspace(); } catch { /* Standard locks still follow the exact archive check. */ }
@@ -126,15 +124,11 @@ async function readPinnedPlatformArchive(previous, previousPath, archivePath) {
   let archive;
   if (archivePath) archive = pack.readOrdinary(archivePath, CORE_ARCHIVE_LIMITS.totalBytes);
   else {
-    const material = await readFixedPlatformSource(previous.platform.source);
-    archive = material.archive.bytes;
-    if (hash(archive) !== previous.platform.sha256 && matchesInstalledCoreArchive(material.fixed.files, previous.platform.sha256)) {
-      // 原归档合同仅允许历史 Linux/Windows gzip 的 OS 字节差异；交付仍回读完整原 SHA。
-      archive = Buffer.from(archive);
-      archive[9] = archive[9] === 3 ? 10 : 3;
-    }
+    // 只有缺少原归档时才从固定 Git 重制。提供的压缩包始终直接核对完整原件。
+    const fixed = await readFixedPlatformSource(previous.platform.source);
+    archive = rebuildPinnedCoreArchive(fixed.files, previous.platform.sha256);
   }
-  if (hash(archive) !== previous.platform.sha256)
+  if (!archive || hash(archive) !== previous.platform.sha256)
     throw Error(archivePath ? '所提供完整底座归档与原 v1 pin 不同。'
       : '从原固定源码重制的归档与原 v1 pin 不同。保留原锁并核对原归档；若为旧开发材料，先检查编译所在工作区的旧基线。');
   return { archive, platformFiles: readCoreArchive(archive, previous.platform.sha256).files };
@@ -557,7 +551,9 @@ async function preparePlatformBaseline({ candidate, installed, baseline, sourceC
   if (old.installedReceipt) requireOriginalHistoryContinuity(previous, input.observed.originalMigrations, old.installedReceipt.verified,
     loadCandidateActivationContract(old.installedDirectory).requireCoreActivationHistory);
   const corePackages = pack.readFixedCorePackages(old.installedDirectory ?? root, previous, { previousCoreArchives, previousRentalPackage }, old.coreArchives);
-  const { fixed, archive } = await readFixedPlatformSource({ ...previous.platform.source, commit: sourceCommit });
+  const fixed = await readFixedPlatformSource({ ...previous.platform.source, commit: sourceCommit });
+  const { packPlatformSource } = require('@rental-os/core-contracts/platform-source');
+  const archive = packPlatformSource(fixed);
   if (fixed.version !== forwardVersion) throw Error('实际底座归档版本与固定提交的根版本不同');
   const prefix = 'apps/platform-api/prisma/';
   const archivedPrisma = new Map([...fixed.files].filter(([file]) => file.startsWith(prefix))

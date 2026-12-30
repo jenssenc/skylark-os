@@ -1,4 +1,5 @@
 /** 询价、报价与合同的模块入口；宿主供原身份事务，客户读取逐对象核原成员关系并采用专用字段投影。 */
+import type { z } from "zod";
 import type { CorePrincipal } from "@rental-os/core-contracts";
 import { MultimodalError } from "../contracts";
 import { InquirySummary, OrderDocumentSchema, OrdersQuery, QuoteCollectionChoices, type DemandPayload, type OrderDocument, type OrderRecordKind } from "./contracts";
@@ -106,7 +107,10 @@ export class MultimodalOrdersService {
     }
     return CustomerOrderDocument.parse(document);
   }
-  page(principal: CorePrincipal, input: unknown, mode: "customer" | "enterprise" | "pool") {
+  page(principal: CorePrincipal, input: unknown, mode: "customer" | "enterprise" | "pool"): Promise<
+    { rows: OrderDocument[]; total: number; inquirySummaries: z.infer<typeof InquirySummary>[] } |
+    { rows: Awaited<ReturnType<MultimodalOrdersService["getIn"]>>[]; total: number; inquirySummaries?: undefined }
+  > {
     const query = OrdersQuery.parse(input), permission = mode === "customer" ? "orders:self" : mode === "pool" ? "inquiries:assign" : "orders:read";
     return this.workflow.execution.run({ principal, permission, purpose: "business" }, async (store, access) => {
       const context = this.workflow.context(principal, { store, access }); this.workflow.require(context, permission);
@@ -164,7 +168,7 @@ export class MultimodalOrdersService {
       return { rows, total: page.total };
     });
   }
-  get(principal: CorePrincipal, kind: OrderRecordKind, id: string, mode: "customer" | "enterprise" | "pool", enterpriseId?: string) {
+  get(principal: CorePrincipal, kind: OrderRecordKind, id: string, mode: "customer" | "enterprise" | "pool", enterpriseId?: string): ReturnType<MultimodalOrdersService["getIn"]> {
     const permission = mode === "customer" ? "orders:self" : mode === "pool" ? "inquiries:assign" : "orders:read";
     return this.workflow.execution.run({ principal, permission, purpose: "business" }, async (store, access) => {
       return this.getIn(this.workflow.context(principal, { store, access }), kind, id, mode, enterpriseId);

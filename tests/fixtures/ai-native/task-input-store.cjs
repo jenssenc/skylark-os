@@ -5,11 +5,16 @@ const { Decimal } = require('@prisma/client/runtime/library');
 const Prisma = { Decimal };
 
 function clone(value) {
+  if (value === null || typeof value !== 'object') return value;
   if (value instanceof Prisma.Decimal) return new Prisma.Decimal(value);
   if (value instanceof Date) return new Date(value);
   if (Array.isArray(value)) return value.map(clone);
-  if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, clone(v)]));
-  return value;
+  const copy = {};
+  for (const key of Object.keys(value)) {
+    if (key === '__proto__') Object.defineProperty(copy, key, { value: clone(value[key]), writable: true, enumerable: true, configurable: true });
+    else copy[key] = clone(value[key]);
+  }
+  return copy;
 }
 function matches(value, where) {
   if (where instanceof Date) return value instanceof Date && value.getTime() === where.getTime();
@@ -59,13 +64,15 @@ function createTaskInputStore(initial, constraints = {}) {
   };
   function related(row, name, data) {
     if (!row) return row;
-    const out = clone(row);
-    if (name === 'aiTask' && data.aiScope) out.scope = clone(data.aiScope.find(scope => scope.id === row.scopeId) ?? row.scope);
+    // Relations are internal read views. Only hydrate() returns values to a
+    // caller, cloning the selected fields instead of every linked task body.
+    const out = { ...row };
+    if (name === 'aiTask' && data.aiScope) out.scope = data.aiScope.find(scope => scope.id === row.scopeId) ?? row.scope;
     if (name === 'aiRun') {
       const task = data.aiTask.find(t => t.id === row.taskId);
-      out.task = task ? { ...clone(task), scope: clone(data.aiScope?.find(scope => scope.id === task.scopeId) ?? task.scope),
+      out.task = task ? { ...task, scope: data.aiScope?.find(scope => scope.id === task.scopeId) ?? task.scope,
         runs: data.aiRun.filter(r => r.taskId === task.id).map(r => ({
-        ...clone(r), steps: data.aiStep.filter(s => s.runId === r.id),
+        ...r, steps: data.aiStep.filter(s => s.runId === r.id),
         executionCharges: data.aiTaskExecutionCharge.filter(c => c.runId === r.id),
         executionPlan: data.aiTaskRunPlan.find(p => p.runId === r.id) ?? null
       })) } : null;
@@ -217,6 +224,12 @@ function createTaskInputStore(initial, constraints = {}) {
           trace.push('row.lock');
           return data.tenant.filter(row => row.id === values[0]).map(row => ({ id: row.id }));
         }
+        if (text.trim() === 'SELECT id, "scopeId" FROM ai_tasks WHERE "scopeId" = ? AND id = ? FOR UPDATE') {
+          if (readOnly || values.length !== 2) throw Error('invalid original task lock');
+          trace.push('row.lock');
+          return data.aiTask.filter(row => row.scopeId === values[0] && row.id === values[1])
+            .map(({ id, scopeId }) => ({ id, scopeId }));
+        }
         if (text.includes('FROM business_workspaces')) {
           if (!Array.isArray(data.businessWorkspace)) throw Error('workspace lock facts not configured');
           // Raw SQL returns the schema's mapped enum value, not Prisma's
@@ -280,12 +293,13 @@ function createTaskInputStore(initial, constraints = {}) {
     // transaction holds policy locks. Never publish this snapshot or permit
     // writes; this models read visibility, not PostgreSQL lock behavior.
     if (options?.isolationLevel === 'RepeatableRead') {
-      const readers = delegates(clone(state));
+      // Delegates and raw queries must see the same point-in-time snapshot.
+      const snapshot = clone(state), readers = delegates(snapshot);
       for (const delegate of Object.values(readers)) for (const method of ['create', 'createMany', 'updateMany', 'upsert']) {
         delegate[method] = async () => { throw Error('read-only authorization snapshot cannot write'); };
       }
       trace.push('transaction.readSnapshot');
-      return Promise.resolve().then(() => callback({ ...readers, ...raw(clone(state), true) }));
+      return Promise.resolve().then(() => callback({ ...readers, ...raw(snapshot, true) }));
     }
     const work = tail.then(async () => {
       const draft = clone(state); trace.push('transaction.begin');

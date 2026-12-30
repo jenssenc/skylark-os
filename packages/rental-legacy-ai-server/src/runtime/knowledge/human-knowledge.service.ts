@@ -2,7 +2,7 @@ import { z } from 'zod';
 import type { AiExecutionContext } from '@rental-os/shared';
 import type { AuthService } from '../rental-adapters/auth.service';
 import type { AiTaskCredentialSource } from '../task-current-action.authority';
-import type { KnowledgeAuthorizationPort, KnowledgeClock, KnowledgeFilePort, KnowledgeRecord } from './knowledge.ports';
+import type { KnowledgeAuthorizationPort, KnowledgeClock, KnowledgeFilePort, KnowledgeIndexJob, KnowledgeRecord } from './knowledge.ports';
 import { KnowledgeCurrentSession } from './knowledge-current-session';
 import { KnowledgeDocumentService } from './knowledge-document.service';
 import { KnowledgePublicationService } from './knowledge-publication.service';
@@ -31,7 +31,7 @@ export function knowledgeManagementView(record: KnowledgeRecord) {
     aclRevision: d.aclRevision, publication: d.publication, parsing: d.parsing, indexing: d.indexing,
     parseOperation: record.parseOperationId ? 'pending' as const : 'not_pending' as const,
     ...(record.failure ? { failure: record.failure } : {}),
-    ...(record.indexJob ? { indexJob: structuredClone(record.indexJob) } : {}), nextStep,
+    ...(record.indexJob ? { indexJob: structuredClone<KnowledgeIndexJob>(record.indexJob) } : {}), nextStep,
     // This is guidance, not permission to execute the suggested action.
     actionAuthorization: 'required' as const };
 }

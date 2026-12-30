@@ -15,7 +15,7 @@ import type { AiTaskTransactionBoundary } from '../../task-transactions';
 import { AiTaskRepositoryError } from '../../task-errors';
 import { requestFingerprint } from '@rental-os/platform-contracts/request-fingerprint';
 import { BudgetError } from './budget.ports';
-import { gatewayBudgetPrincipal, gatewayPlatformBudgetPrincipal, gatewayTenantBudgetPrincipal } from './gateway-budget-principal';
+import { gatewayBudgetPrincipal, gatewayOperatorTenantBudgetPrincipal, gatewayPlatformBudgetPrincipal, gatewayTenantBudgetPrincipal } from './gateway-budget-principal';
 import type { BudgetGatewayContext, BudgetGatewayBindingSource, BudgetGatewayInvocationBinding, GatewayBudgetReserveRequest } from './budget-gateway-adapter';
 
 type Db = Pick<PrismaClient, '$transaction' | 'aiGatewayInvocation' | 'aiBudgetReservation' | 'aiTask' | 'aiRun' | 'aiStep' | 'aiScope' | 'aiProviderProfile'>
@@ -38,6 +38,34 @@ export interface RegisterGatewayInvocation {
   intent: AiGatewayIntentDraft; configuration: AiGatewayConfigReferenceDraft; priceVersion: string; expiresAt: Date;
 }
 
+/** Same current profile check for Invocation registration and template model
+ * restrictions. Internal server result only; no credential read or dispatch. */
+export async function readGatewayConfigurationProfile(db: Pick<GatewayInvocationReader, 'aiScope' | 'aiProviderProfile'>,
+  configuration: AiGatewayConfigReferenceDraft, owner: 'platform' | { tenantId: string }) {
+  if (!isGatewayConfig(configuration)) throw new BudgetError('FORBIDDEN');
+  if ('consumerScope' in configuration && configuration.consumerScope?.kind === 'platform') {
+    if (owner !== 'platform') throw new BudgetError('FORBIDDEN');
+    if (configuration.serviceMode !== 'platform_managed' || configuration.configurationScope.kind !== 'platform') throw new BudgetError('FORBIDDEN');
+    const scopeRow = await db.aiScope.findFirst({ where: aiPersistenceScopeColumns({ kind: 'platform' }) });
+    const profile = await db.aiProviderProfile.findFirst({ where: { id: configuration.configId, enabled: true, disabledAt: null } });
+    if (!scopeRow || !profile || profile.scopeId !== scopeRow.id || profile.scopeKind !== scopeRow.kind
+      || profile.configRevision !== configuration.configRevision || profile.credentialRef !== configuration.credentialRef
+      || profile.protocol !== configuration.protocol || profile.provider !== configuration.provider || profile.model !== configuration.model
+      || profile.serviceMode !== 'platform_managed') throw new BudgetError('FORBIDDEN');
+    return profile;
+  }
+  if (!('tenantId' in configuration) || typeof owner === 'string' || configuration.tenantId !== owner.tenantId) throw new BudgetError('FORBIDDEN');
+  const scopeRow = await db.aiScope.findFirst({ where: aiPersistenceScopeColumns(configuration.configurationScope) });
+  const profile = await db.aiProviderProfile.findFirst({ where: { id: configuration.configId, enabled: true, disabledAt: null } });
+  if (!scopeRow || !profile || profile.id !== configuration.configId || profile.scopeId !== scopeRow.id || profile.scopeKind !== scopeRow.kind
+    || profile.configRevision !== configuration.configRevision || profile.credentialRef !== configuration.credentialRef
+    || profile.protocol !== configuration.protocol || profile.provider !== configuration.provider || profile.model !== configuration.model
+    || profile.serviceMode !== configuration.serviceMode
+    || (profile.serviceMode === 'platform_managed' ? scopeRow.kind !== 'PLATFORM'
+      : scopeRow.kind !== 'TENANT' || scopeRow.tenantId !== owner.tenantId)) throw new BudgetError('FORBIDDEN');
+  return profile;
+}
+
 export class GatewayInvocationStore implements BudgetGatewayBindingSource {
   constructor(private readonly db: Db, private readonly scopes: Pick<AiScopeRepository, 'resolveCurrent'>,
     private readonly clock: () => Date, private readonly transactions: Pick<AiTaskTransactionBoundary<Prisma.TransactionClient>, 'withAiTaskTransaction'>,
@@ -49,12 +77,13 @@ export class GatewayInvocationStore implements BudgetGatewayBindingSource {
     if (!(now instanceof Date) || !Number.isFinite(now.getTime())) throw new BudgetError('UNAVAILABLE');
     return now;
   }
+  protected tenantSubject(context: AiExecutionContext) { return gatewayTenantBudgetPrincipal(context); }
   private async current(context?: Readonly<BudgetGatewayContext>) {
     const resolved = structuredClone(await this.scopes.resolveCurrent());
     const { scope, context: principal } = resolved;
     if ((scope.kind === 'TENANT') !== (this.consumer === 'tenant')) throw new BudgetError('FORBIDDEN');
     const subject = scope.kind === 'PLATFORM' ? gatewayPlatformBudgetPrincipal(principal)
-      : scope.kind === 'TENANT' ? gatewayTenantBudgetPrincipal(principal) : gatewayBudgetPrincipal(principal);
+      : scope.kind === 'TENANT' ? this.tenantSubject(principal) : gatewayBudgetPrincipal(principal);
     const columns = aiPersistenceScopeColumns(principal.scope);
     const expected = scope.kind === 'PLATFORM' ? context === undefined || isPlatformGatewayContext(context)
       : scope.kind === 'TENANT' ? context === undefined || (tenantGatewayContextSchema.safeParse(context).success
@@ -73,30 +102,6 @@ export class GatewayInvocationStore implements BudgetGatewayBindingSource {
   private configuration(row: AiGatewayInvocation): AiGatewayConfigReferenceDraft {
     if (!isGatewayConfig(row.configuration) || requestFingerprint(row.configuration) !== row.configurationHash) throw new BudgetError('UNAVAILABLE');
     return structuredClone(row.configuration);
-  }
-  private async profile(db: Reader, configuration: AiGatewayConfigReferenceDraft, owner: 'platform' | { tenantId: string }) {
-    if ('consumerScope' in configuration && configuration.consumerScope?.kind === 'platform') {
-      if (owner !== 'platform') throw new BudgetError('FORBIDDEN');
-      // Explicit SaaS/platform consumer config; no tenant attribution exists to borrow.
-      if (configuration.serviceMode !== 'platform_managed' || configuration.configurationScope.kind !== 'platform') throw new BudgetError('FORBIDDEN');
-      const scopeRow = await db.aiScope.findFirst({ where: aiPersistenceScopeColumns({ kind: 'platform' }) });
-      const profile = await db.aiProviderProfile.findFirst({ where: { id: configuration.configId, enabled: true, disabledAt: null } });
-      if (!scopeRow || !profile || profile.scopeId !== scopeRow.id || profile.scopeKind !== scopeRow.kind
-        || profile.configRevision !== configuration.configRevision || profile.credentialRef !== configuration.credentialRef
-        || profile.protocol !== configuration.protocol || profile.provider !== configuration.provider || profile.model !== configuration.model
-        || profile.serviceMode !== 'platform_managed') throw new BudgetError('FORBIDDEN');
-      return profile;
-    }
-    if (!('tenantId' in configuration) || typeof owner === 'string' || configuration.tenantId !== owner.tenantId) throw new BudgetError('FORBIDDEN');
-    const scopeRow = await db.aiScope.findFirst({ where: aiPersistenceScopeColumns(configuration.configurationScope) });
-    const profile = await db.aiProviderProfile.findFirst({ where: { id: configuration.configId, enabled: true, disabledAt: null } });
-    if (!scopeRow || !profile || profile.id !== configuration.configId || profile.scopeId !== scopeRow.id || profile.scopeKind !== scopeRow.kind
-      || profile.configRevision !== configuration.configRevision || profile.credentialRef !== configuration.credentialRef
-      || profile.protocol !== configuration.protocol || profile.provider !== configuration.provider || profile.model !== configuration.model
-      || profile.serviceMode !== configuration.serviceMode
-      || (profile.serviceMode === 'platform_managed' ? scopeRow.kind !== 'PLATFORM'
-        : scopeRow.kind !== 'TENANT' || scopeRow.tenantId !== owner.tenantId)) throw new BudgetError('FORBIDDEN');
-    return profile;
   }
   private async task(db: Reader, scopeId: string, taskId: string, actorId: string, audience: string, ownerKind: 'USER' | 'CUSTOMER' | 'SAAS_ADMIN' | 'AUTOMATION') {
     const task = await db.aiTask.findFirst({ where: { id: taskId, scopeId, ownerId: actorId, ownerKind } });
@@ -144,7 +149,7 @@ export class GatewayInvocationStore implements BudgetGatewayBindingSource {
             leaseOwnerId: candidate.leaseOwnerId, fencingToken: candidate.fencingToken, status: 'RUNNING', leaseExpiresAt: { gt: this.now() } }, data: { revision: active.run.revision } });
           const stepLock = await tx.aiStep.updateMany({ where: { id: step.id, scopeId: candidate.scopeId, revision: step.revision, status: 'RUNNING', requestFingerprint: candidate.stepFingerprint }, data: { revision: step.revision } });
           if (taskLock.count !== 1 || runLock.count !== 1 || stepLock.count !== 1) throw new BudgetError('FORBIDDEN');
-          const profile = await this.profile(tx, input.configuration, principal.scope.kind === 'PLATFORM' ? 'platform' : { tenantId: principal.scope.tenantId! });
+          const profile = await readGatewayConfigurationProfile(tx, input.configuration, principal.scope.kind === 'PLATFORM' ? 'platform' : { tenantId: principal.scope.tenantId! });
           await this.checks.profile?.(tx, step, input, profile);
           if (this.consumer === 'tenant') await this.assertSelection(tx, principal.scope.tenantId!, input.configuration);
           const profileLock = await tx.aiProviderProfile.updateMany({ where: { id: profile.id, configRevision: profile.configRevision, enabled: true, disabledAt: null }, data: { configRevision: profile.configRevision } });
@@ -247,7 +252,7 @@ export class GatewayInvocationStore implements BudgetGatewayBindingSource {
     // Historical callers remain operator-only. Client callers must supply the
     // original same-Native authority, and Task audience is checked separately.
     await this.active(tx, invocation, audience, 'USER');
-    const profile = await this.profile(tx, configuration, { tenantId });
+    const profile = await readGatewayConfigurationProfile(tx, configuration, { tenantId });
     if (requireCurrentSelection) await this.assertSelection(tx, tenantId, configuration);
     if (request.profileHash !== undefined) {
       if (requestFingerprint(parseAiProviderProfileRecord(profile)) !== request.profileHash)
@@ -270,7 +275,7 @@ export class GatewayInvocationStore implements BudgetGatewayBindingSource {
     const binding = this.binding(row, principal);
     if (binding.association.config.model !== request.model) throw new BudgetError('FORBIDDEN');
     await this.active(this.db, row, principal.context.audience, principal.actorKind);
-    await this.profile(this.db, binding.association.config, principal.scope.kind === 'PLATFORM' ? 'platform' : { tenantId: principal.scope.tenantId! });
+    await readGatewayConfigurationProfile(this.db, binding.association.config, principal.scope.kind === 'PLATFORM' ? 'platform' : { tenantId: principal.scope.tenantId! });
     await this.revalidate(principal);
     if (row.expiresAt <= this.now()) throw new BudgetError('FORBIDDEN');
     return binding;
@@ -292,4 +297,21 @@ export class GatewayInvocationStore implements BudgetGatewayBindingSource {
     await this.revalidate(principal);
     return binding;
   }
+}
+
+export interface OperatorTenantInvocationChecks extends Pick<GatewayInvocationChecks, 'verify' | 'profile'> {
+  prepare(db: Reader, step: AiStep, context: AiExecutionContext, input: RegisterGatewayInvocation): Promise<string>;
+}
+
+/** Hosts without a client authority keep operator-only TENANT registration and
+ * accounting. Forward only the original hooks, never a caller's tenantPrincipal. */
+export class OperatorTenantInvocationStore extends GatewayInvocationStore {
+  constructor(db: Db, scopes: Pick<AiScopeRepository, 'resolveCurrent'>, clock: () => Date,
+    transactions: Pick<AiTaskTransactionBoundary<Prisma.TransactionClient>, 'withAiTaskTransaction'>,
+    checks: OperatorTenantInvocationChecks, consumer: 'tenant' | 'legacy' = 'legacy') {
+    super(db, scopes, clock, transactions, {
+      prepare: checks.prepare.bind(checks), verify: checks.verify.bind(checks), profile: checks.profile?.bind(checks)
+    }, consumer);
+  }
+  protected override tenantSubject(context: AiExecutionContext) { return gatewayOperatorTenantBudgetPrincipal(context); }
 }

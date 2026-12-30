@@ -32,6 +32,13 @@ export function gatewayTenantBudgetPrincipal(value: AiExecutionContext): TenantG
   return { scopeKind: 'TENANT', tenantId: value.scope.tenantId, actorId: value.actor.userId, actorKind: 'USER' };
 }
 
+/** Compatibility tenant callers have no client authority on their original transaction. */
+export function gatewayOperatorTenantBudgetPrincipal(value: AiExecutionContext) {
+  const principal = gatewayTenantBudgetPrincipal(value);
+  if (value.audience !== 'operator') throw new BudgetError('FORBIDDEN');
+  return principal;
+}
+
 /** Platform-scope counterpart of gatewayBudgetPrincipal for the SaaS operator
  * audience only. A workspace/customer context stays FORBIDDEN here, so a
  * platform ledger row can never be attributed to a tenant member. */

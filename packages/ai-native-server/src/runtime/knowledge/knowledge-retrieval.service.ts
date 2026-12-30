@@ -3,14 +3,15 @@ import { type AiExecutionContext } from '@rental-os/platform-contracts/ai-gatewa
 import { AI_KNOWLEDGE_DRAFT_VERSION, type AiKnowledgeRecallDraft, type AiKnowledgeSourceDraft } from '@rental-os/platform-contracts';
 import type { KnowledgeSearchAuthorizationPort, KnowledgeSearchPort, KnowledgeDocumentConstraint } from './knowledge.ports';
 import { KnowledgeDocumentService } from './knowledge-document.service';
-import { KnowledgeSourceService } from './knowledge-source.service';
+import type { KnowledgeSourceService } from './knowledge-source.service';
 import { requiredPort, unavailable } from './knowledge-errors';
 import { authorize, fingerprint, id, parse, sameScope, visible } from './knowledge-validation';
 
 const inputSchema = z.object({ requestId: id, query: z.string().trim().min(1).max(1000), limit: z.number().int().min(1).max(20) }).strict();
 const constraintsSchema = z.array(z.object({ documentId: id, documentVersion: id, aclRevision: z.number().int().positive() }).strict()).max(100);
 export class KnowledgeRetrievalService {
-  constructor(private readonly documents: KnowledgeDocumentService, private readonly sources: KnowledgeSourceService, private readonly selection: KnowledgeSearchAuthorizationPort, private readonly search: KnowledgeSearchPort) {
+  constructor(private readonly documents: KnowledgeDocumentService, private readonly sources: Pick<KnowledgeSourceService, 'readChunk' | 'resolve'>,
+    private readonly selection: KnowledgeSearchAuthorizationPort, private readonly search: KnowledgeSearchPort) {
     requiredPort(selection, ['select']); requiredPort(search, ['search']);
   }
   async recall(context: AiExecutionContext, value: unknown): Promise<AiKnowledgeRecallDraft> {

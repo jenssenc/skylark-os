@@ -113,7 +113,7 @@ export class MultimodalDirectoryService {
     const query = PartyQuery.parse(input); return this.read(principal, enterpriseId, "parties:read", ({ store }) => store.directory.page(enterpriseId, query));
   }
   get(principal: CorePrincipal, enterpriseId: string, id: string) { return this.read(principal, enterpriseId, "parties:read", context => this.party(context, id)); }
-  saveParty(principal: CorePrincipal, enterpriseId: string, input: unknown) {
+  saveParty(principal: CorePrincipal, enterpriseId: string, input: unknown): Promise<Receipt> {
     const parsed = SaveParty.parse(input);
     let approved:CustomerRegistration|undefined;
     let registrations:LinkStore["registrations"]|undefined;
@@ -156,7 +156,7 @@ export class MultimodalDirectoryService {
       await registrations.record(approved,receipt.party,receipt.operationId);
     });
   }
-  decideParty(principal: CorePrincipal, enterpriseId: string, id: string, input: unknown) {
+  decideParty(principal: CorePrincipal, enterpriseId: string, id: string, input: unknown): Promise<Receipt> {
     Id.parse(id); const parsed = PartyDecision.parse(input);
     return this.change(principal, enterpriseId, "parties:manage", `party-state:${id}`, parsed, parsed.state === "active", async context => {
       const previous = await this.party(context, id); this.expected(previous, parsed.expectedRevision);
@@ -195,7 +195,7 @@ export class MultimodalDirectoryService {
         legalName:party.legalName,creditCode:party.registrationCode,targetId});
     });
   }
-  linkCarrier(principal: CorePrincipal, enterpriseId: string, id: string, input: unknown) {
+  linkCarrier(principal: CorePrincipal, enterpriseId: string, id: string, input: unknown): Promise<Receipt> {
     Id.parse(id); const parsed = LinkCarrier.parse(input);
     return this.change(principal, enterpriseId, "parties:manage", `link-carrier:${id}`, parsed, true, async context => {
       const previous = await this.party(context, id); this.expected(previous, parsed.expectedRevision);
@@ -210,7 +210,7 @@ export class MultimodalDirectoryService {
       await context.store.directory.saveParty(party, parsed.expectedRevision); return { party };
     });
   }
-  linkCustomer(principal: CorePrincipal, enterpriseId: string, id: string, input: unknown) {
+  linkCustomer(principal: CorePrincipal, enterpriseId: string, id: string, input: unknown): Promise<Receipt> {
     Id.parse(id); const parsed = LinkCustomer.parse(input);
     return this.change(principal, enterpriseId, "parties:manage", `link-customer:${id}`, parsed, true, async context => {
       const previous = await this.party(context, id); this.expected(previous, parsed.expectedRevision);
@@ -234,7 +234,7 @@ export class MultimodalDirectoryService {
       await this.subject(context, partyId); return (await context.store.directory.qualifications(enterpriseId, partyId)).map(value => ({ ...value, validity: qualificationValidity(value, this.clock()) }));
     });
   }
-  saveQualification(principal: CorePrincipal, enterpriseId: string, input: unknown) {
+  saveQualification(principal: CorePrincipal, enterpriseId: string, input: unknown): Promise<Receipt> {
     const parsed = SaveQualification.parse(input);
     return this.change(principal, enterpriseId, "qualifications:manage", "save-qualification", parsed, !parsed.id, async context => {
       await this.subject(context, parsed.partyId);
@@ -247,7 +247,7 @@ export class MultimodalDirectoryService {
       await context.store.directory.saveQualification(qualification, parsed.expectedRevision); return { qualification };
     });
   }
-  verifyQualification(principal: CorePrincipal, enterpriseId: string, id: string, input: unknown) {
+  verifyQualification(principal: CorePrincipal, enterpriseId: string, id: string, input: unknown): Promise<Receipt> {
     Id.parse(id); const parsed = VerifyQualification.parse(input);
     return this.change(principal, enterpriseId, "qualifications:manage", `verify-qualification:${id}`, parsed, parsed.decision === "verify", async context => {
       const previous = await context.store.directory.qualification(enterpriseId, id);
@@ -261,7 +261,7 @@ export class MultimodalDirectoryService {
   accounts(principal: CorePrincipal, enterpriseId: string, partyId: string | null) {
     return this.read(principal, enterpriseId, "accounts:read", async context => { await this.subject(context, partyId); return context.store.directory.accounts(enterpriseId, partyId); });
   }
-  saveAccount(principal: CorePrincipal, enterpriseId: string, input: unknown) {
+  saveAccount(principal: CorePrincipal, enterpriseId: string, input: unknown): Promise<Receipt> {
     const parsed = SaveAccount.parse(input);
     return this.change(principal, enterpriseId, "accounts:manage", "save-account", parsed, !parsed.id, async context => {
       const subject = await this.subject(context, parsed.partyId);
@@ -275,7 +275,7 @@ export class MultimodalDirectoryService {
       await context.store.directory.saveAccount(account, parsed.expectedRevision); return { account };
     });
   }
-  verifyAccount(principal: CorePrincipal, enterpriseId: string, id: string, input: unknown) {
+  verifyAccount(principal: CorePrincipal, enterpriseId: string, id: string, input: unknown): Promise<Receipt> {
     Id.parse(id); const parsed = VerifyAccount.parse(input);
     return this.change(principal, enterpriseId, "accounts:manage", `verify-account:${id}`, parsed, parsed.decision === "verify", async context => {
       const previous = await context.store.directory.account(enterpriseId, id);
@@ -294,7 +294,7 @@ export class MultimodalDirectoryService {
       return context.store.directory.customerMembers(enterpriseId, partyId);
     });
   }
-  setCustomerMember(principal: CorePrincipal, enterpriseId: string, partyId: string, input: unknown) {
+  setCustomerMember(principal: CorePrincipal, enterpriseId: string, partyId: string, input: unknown): Promise<Receipt> {
     Id.parse(partyId); const parsed = SetCustomerMember.parse(input);
     let pending: { repo: LinkStore; value: LinkRecord } | undefined;
     return this.change(principal, enterpriseId, "customer-members:manage", `customer-member:${partyId}`, parsed, parsed.active, async context => {

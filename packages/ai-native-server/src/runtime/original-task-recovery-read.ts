@@ -7,7 +7,7 @@ import { AI_ORIGINAL_RESULT_LOCATOR_SCHEMAS, AI_ORIGINAL_TASK_RECOVERY_SCHEMAS, 
   type AiSceneRequestRecoveryDraft, type AiSceneTaskReceiptDraft } from '@rental-os/platform-contracts/ai-original-result';
 import { requestFingerprint } from '@rental-os/platform-contracts/request-fingerprint';
 import { AiTaskRepositoryError } from '../task-errors';
-import { aiTaskAccessFromContext } from './task-owner-access';
+import { aiTaskAccessFromContext, customerOnlyClientTaskAccess } from './task-owner-access';
 import type { AiOriginalResultReadLease } from './original-result-reads';
 
 const ajv = new Ajv({ strict: true });
@@ -29,6 +29,16 @@ export interface AiOriginalTaskRecoverySources extends AiOriginalResultReadLease
 
 export function createOriginalTaskRecoveryRead(db: Pick<Prisma.TransactionClient, 'aiStep'>, source: AiOriginalTaskRecoverySources,
   clock: () => Date = () => new Date()) {
+  return bindOriginalTaskRead(db, source, clock, aiTaskAccessFromContext);
+}
+
+/** The initial queued Task has no action policy yet. Apply the same customer-only
+ * owner check as the host uses for all later metadata reads. */
+export const createCustomerOnlyClientTaskRecoveryRead: typeof createOriginalTaskRecoveryRead =
+  (db, source, clock = () => new Date()) => bindOriginalTaskRead(db, source, clock, customerOnlyClientTaskAccess);
+
+function bindOriginalTaskRead(db: Pick<Prisma.TransactionClient, 'aiStep'>, source: AiOriginalTaskRecoverySources,
+  clock: () => Date, ownerAccess: typeof aiTaskAccessFromContext) {
   const readReceipt = source.readTaskReceipt.bind(source), locate = source.readTaskLocator.bind(source);
   const taskAccess = source.resolveMetadataAccess.bind(source), currentAuthority = source.assertCurrent.bind(source);
   const findSteps = db.aiStep.findMany.bind(db.aiStep);
@@ -58,7 +68,7 @@ export function createOriginalTaskRecoveryRead(db: Pick<Prisma.TransactionClient
           || requestFingerprint(observation.task) !== requestFingerprint(task)) throw changed();
       };
       verify(before);
-      const access = aiTaskAccessFromContext(before.context, task.taskId, clock());
+      const access = ownerAccess(before.context, task.taskId, clock());
       const existing = await steps(() => findSteps({ where: { taskId: task.taskId, task: { is: access.where } }, take: 1, select: { id: true } }));
       const after = await locate(ref); verify(after);
       if (identity(before.context) !== identity(after.context)) throw changed();

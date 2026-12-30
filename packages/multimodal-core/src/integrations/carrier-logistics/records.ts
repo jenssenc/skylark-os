@@ -12,7 +12,12 @@ import { fail } from "../carriers/rules";
 import type { CarrierSourceNative } from "../carrier-sources/ports";
 import type { LogisticsRepositories } from "./ports";
 import { railwayBookingResultRelationsIn, type RailwayReadFacts, type WaybillResultRelations } from "./railway-result-relations";
-export const SourceRecord = z.discriminatedUnion("family", [
+type SourceBranch<K extends string, S extends z.ZodTypeAny> = z.ZodObject<{ family: z.ZodLiteral<K>; record: S }, "strip">;
+export const SourceRecord: z.ZodDiscriminatedUnion<"family", [
+  SourceBranch<"plans", typeof PlanRecordSchema>, SourceBranch<"project_plans", typeof ProjectPlanRecordSchema>,
+  SourceBranch<"waybills", typeof WaybillRecordSchema>, SourceBranch<"handovers", typeof HandoverRecordSchema>,
+  SourceBranch<"containers", typeof ContainerRecordSchema>
+]> = z.discriminatedUnion("family", [
   z.object({ family: z.literal("plans"), record: PlanRecordSchema }), z.object({ family: z.literal("project_plans"), record: ProjectPlanRecordSchema }),
   z.object({ family: z.literal("waybills"), record: WaybillRecordSchema }), z.object({ family: z.literal("handovers"), record: HandoverRecordSchema }),
   z.object({ family: z.literal("containers"), record: ContainerRecordSchema })]);

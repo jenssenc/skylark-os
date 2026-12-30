@@ -1,5 +1,7 @@
 # Rental 独立管理后台
 
+[Web 入口](src/main.tsx)持有唯一会话。登录后按需装配[工作区](src/workspace.tsx)与原订单详情入口。桌面端由正式 preload 识别，直接装配带桥接的完整路由。两种入口都按同一部署锁选取业务包。
+
 > 本文件按当前同仓源码布局导航；公共底座链接固定到已核 Zelo 提交。原组合调用链与历史验证记录保留拆分前 `322c9d43` 的源码链接，不能据此调用现行已退场入口。当前宿主与合同以 [Core 接入指南](../../packages/core-contracts/README.md) 和本仓正式出口为准。
 
 这个宿主把所选 Rental 标准包的十二组业务页面接入公共管理应用。登录、主题、语言、公共设置、导航、休息与通知控件沿公共后台运行，业务页面取得同一浏览器会话、请求和 QueryClient。[应用入口](src/main.tsx) · [浏览器供给](../../packages/rental-core/admin/browser/README.md) · [页面贡献](../../packages/rental-core/admin/README.md)

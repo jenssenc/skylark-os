@@ -7,6 +7,7 @@ import { ActionButton, Alert, DataTableStatus, Form, FormSection, Input, SaveBut
 import { SettingsWorkspace } from '@rental-os/platform-admin/forms';
 import { PlatformBudgetSettingsSession, type PlatformBudgetForm } from './platform-budget-settings-session';
 import styles from '../ai-native/AiManagement.module.css';
+import type { FinanceViewProps } from '../settings-views';
 
 const messages = { idle: '读取平台全局场景政策；不查询供应商、不调用模型。',
   saved: '平台预算政策已保存；租户、空间、场景、能力和计数仍分别校验，不代表模型已可执行。',
@@ -16,7 +17,14 @@ const messages = { idle: '读取平台全局场景政策；不查询供应商、
   denied: '当前平台权限或身份已变化，已清除旧政策。', invalid: '请核对精确额度、上限、白名单及明确确认。',
   unavailable: '预算、配置或原引用存储不可用，未视为零费用或不限额。' };
 export function PlatformBudgetSettings({ identity }: { identity: string }) {
-  const { t } = useLocale(), label = useId();
+  return <PlatformBudgetView identity={identity} ports={usePlatformModelSettingsRuntime()} language={useLocale()} styles={styles} summary="status" />;
+}
+
+type BudgetViewProps = FinanceViewProps & { summary: 'status' | 'text' };
+
+export function PlatformBudgetView(view: BudgetViewProps) {
+  const { identity, language: { t }, styles } = view;
+  const label = useId();
   const [scene, setScene] = useState(''), [selected, setSelected] = useState('');
   return <section className={styles.stack} aria-label={t('平台 AI 预算')}>
     <FormSection title={t('平台 AI 预算')} description={t('此处管理平台全局的场景政策；服务器绑定正式配置，未配置、零额度或停用均不放行。')}>
@@ -28,13 +36,14 @@ export function PlatformBudgetSettings({ identity }: { identity: string }) {
       }} />
     </div>
     </FormSection>
-    {selected && <PlatformBudgetEditor key={`${identity}:${selected}`} identity={identity} sceneCode={selected} />}
+    {selected && <PlatformBudgetEditor key={`${identity}:${selected}`} view={view} sceneCode={selected} />}
   </section>;
 }
-function PlatformBudgetEditor({ identity, sceneCode }: { identity: string; sceneCode: string }) {
-  const { t, locale } = useLocale(), [form] = Form.useForm<PlatformBudgetForm>();
+function PlatformBudgetEditor({ view, sceneCode }: { view: BudgetViewProps; sceneCode: string }) {
+  const { identity, language: { t, locale }, styles, ports, summary } = view;
+  const [form] = Form.useForm<PlatformBudgetForm>();
   const moneyText = (zh: string, en: string) => locale.startsWith('en') ? en : t(zh);
-  const { auth, getSession, currentSessionEpoch, aiBudgetSettingsApi, runtime } = usePlatformModelSettingsRuntime();
+  const { auth, getSession, currentSessionEpoch, aiBudgetSettingsApi, runtime } = ports;
   const canManage = auth.hasPermission('system:ai-provider:manage');
   const session = useMemo(() => {
     const epoch = currentSessionEpoch(), actor = getSession().user?.id; let storage: Storage | undefined;
@@ -67,7 +76,7 @@ function PlatformBudgetEditor({ identity, sceneCode }: { identity: string; scene
     </div>
     {!canManage && <p role="status">{t('当前仅可读取平台政策与本人原保存收据，不能发布新政策。')}</p>}
     {policy && <>
-      <div className={styles.profileHero}>
+      {summary === 'status' ? <div className={styles.profileHero}>
         <div className={styles.profileHeroMeta}>
           <span className={styles.profileHeroTitle}><code>{sceneCode}</code></span>
           <DataTableStatus variant="soft" tone={policy.state === 'not_configured' ? 'neutral' : 'success'}>
@@ -75,7 +84,7 @@ function PlatformBudgetEditor({ identity, sceneCode }: { identity: string; scene
           </DataTableStatus>
           <span className={styles.help}>{t('政策修订')}: {policy.revision ?? t('未配置')}</span>
         </div>
-      </div>
+      </div> : <p>{t('场景')}: <code>{sceneCode}</code>；{t('政策修订')}: {policy.revision ?? t('未配置')}</p>}
       <Form form={form} layout="vertical" disabled={disabled} onFinish={session.save}
         onValuesChange={changes => { if (Object.keys(changes).some(key => key !== 'confirmed')) form.setFieldValue('confirmed', false); }}>
         <SettingsWorkspace sections={[

@@ -6,6 +6,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const os = require('node:os');
 const { createRequire } = require('node:module');
 const { isDeepStrictEqual } = require('node:util');
 const { spawn, execFileSync } = require('node:child_process');
@@ -67,16 +68,21 @@ function dependencies(publicAi = false) {
   }
   for (const name of ['typescript', 'prisma', 'vite']) ordinary(require.resolve(name + '/package.json', { paths: [root] }));
 }
-function walk(directory, filter = () => true, prefix = '') {
-  const files = new Map();
+function* walkFiles(directory, filter = () => true, prefix = '') {
   for (const item of fs.readdirSync(directory, { withFileTypes: true })) {
     const relative = prefix + item.name, absolute = path.join(directory, item.name);
     if (item.isSymbolicLink()) throw Error('开发材料不能经过链接：' + absolute);
     if (!filter(relative, item.isDirectory())) continue;
-    if (item.isDirectory()) for (const [name, bytes] of walk(absolute, filter, relative + '/')) files.set(name, bytes);
-    else if (item.isFile()) files.set(relative, fs.readFileSync(absolute));
+    if (item.isDirectory()) yield* walkFiles(absolute, filter, relative + '/');
+    else if (item.isFile()) yield [relative, absolute];
   }
-  return files;
+}
+function walk(directory, filter, prefix) {
+  return new Map(Array.from(walkFiles(directory, filter, prefix), ([name, file]) => [name, fs.readFileSync(file)]));
+}
+// 摘要只保留路径和哈希；打包需要的不可变字节快照仍由 walk 单独读取。
+function* fileDigests(directory, filter) {
+  for (const [name, file] of walkFiles(directory, filter)) yield [name, hash(fs.readFileSync(file))];
 }
 function write(file, bytes) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -99,10 +105,15 @@ async function ensureClient(mode, options = {}) {
   }
   const { samePrismaSchema } = require('./build-selected-prisma.cjs');
   const schema = path.join(client, 'schema.prisma');
+  const declaration = path.join(client, 'index.d.ts');
+  const ready = () => [path.join(client, 'index.js'), declaration, schema].every(file => fs.existsSync(file))
+    && samePrismaSchema(fs.readFileSync(schema, 'utf8'), expected);
   write(input, expected);
-  if (!fs.existsSync(path.join(client, 'index.js')) || !samePrismaSchema(fs.readFileSync(schema, 'utf8'), expected))
+  if (!ready()) {
     await run(['node_modules/prisma/build/index.js', 'generate', '--schema', input], offline);
-  return path.join(client, 'index.d.ts');
+    if (!ready()) throw Error('宿主 Client 生成后材料缺失或与源码不符：' + mode);
+  }
+  return declaration;
 }
 /** 源码选择只来自明确工作区；已有开发锁的 Core 不得因删工作区而消失或重排。 */
 function sourceCoreSelection() {
@@ -144,31 +155,65 @@ function sourceCoreSelection() {
     if ([...sourceTools].some(([file, bytes]) => !unchanged(file, bytes)))
       throw Error('源码准备工具已变化，须重新启动原开发入口以加载同一版生产者');
   };
-  return { coreOrder, has: id => coreOrder.includes(id), requireConfigurationUnchanged, requireUnchanged() {
+  return { coreOrder, has: id => coreOrder.includes(id), previousCompilation: previous && JSON.parse(previous.receiptBytes).compilation,
+    requireConfigurationUnchanged, requireUnchanged() {
     requireConfigurationUnchanged();
     if (!unchanged(lockFile, previous?.previousBytes) || !unchanged(receiptFile, previous?.receiptBytes))
       throw Error('准备期间根工作区、npm 锁或原开发记录变化，停止发布混合材料');
   } };
 }
-function buildStages(publicAi, selection) {
-  const rentalMode = publicAi ? 'rental-ai' : 'rental';
-  return [
-    ['packages/platform-contracts'], ['packages/core-contracts'], ['packages/core-host'],
-    ['packages/platform-server', 'tsconfig.json', 'platform'], ['packages/platform-core-host', 'tsconfig.json', 'platform'],
-    ['apps/platform-api', 'tsconfig.json', 'platform'],
-    ['packages/rental-core', 'tsconfig.contracts.json'], ['packages/shared'],
-    ['packages/shared', 'tsconfig.agent-desktop.json'], ['packages/rental-legacy-ai-data'],
-    ['packages/rental-core', 'tsconfig.json', rentalMode], ['packages/rental-core', 'tsconfig.native-clients.json'],
-    ['apps/rental-api', 'tsconfig.json', rentalMode],
-    ...(publicAi || selection.has('crm') ? [['packages/ai-native-data'], ['packages/ai-native-server', 'tsconfig.json', 'rental-ai']] : []),
-    ...(selection.has('crm') ? [['packages/crm-core', 'tsconfig.json', 'rental-ai']] : []),
-    ...(selection.has('multimodal') ? [['packages/platform-client-contracts'], ['packages/multimodal-core']] : []),
-    ...(publicAi ? [
-      ...(selection.has('crm') ? [['packages/crm-ai-adapters', 'tsconfig.json', rentalMode]] : []),
-      ['packages/rental-ai-adapters', 'tsconfig.json', rentalMode], ['packages/rental-legacy-ai-server', 'tsconfig.json', rentalMode],
-      ['apps/rental-api', 'tsconfig.ai.json', rentalMode], ['apps/crm-api', 'tsconfig.rental-collaboration-ai.json', rentalMode],
-    ] : [['apps/crm-api', 'tsconfig.rental-collaboration.json', rentalMode]]),
-  ];
+/** 普通开发按实际声明依赖编译。每个最终输出目录归一组，收据失配也按同一依赖关系向下游传播。 */
+function buildGroups(selection) {
+  const crm = selection.has('crm'), multimodal = selection.has('multimodal');
+  const group = (requires, ...stages) => ({ requires, stages });
+  return {
+    contracts: group([], ['packages/platform-contracts']),
+    coreContracts: group([], ['packages/core-contracts']),
+    server: group(['contracts', 'coreContracts'], ['packages/platform-server', 'tsconfig.json', 'platform']),
+    coreHost: group(['coreContracts'], ['packages/core-host']),
+    // shared 只读两类公共合同和 Rental 合同，可与服务端并行。完整 Rental 必须等 shared 读完再写 dist。
+    shared: group(['contracts', 'coreContracts'], ['packages/rental-core', 'tsconfig.contracts.json'], ['packages/shared']),
+    platformHost: group(['server', 'coreHost'], ['packages/platform-core-host', 'tsconfig.json', 'platform']),
+    // CRM 和多式联运都消费公共 AI 声明。普通宿主只编译这些依赖，不装配 AI 运行入口。
+    aiServer: group(['server'], ['packages/ai-native-server', 'tsconfig.json', 'rental-ai']),
+    ...(multimodal ? { clientContracts: group(['coreContracts'], ['packages/platform-client-contracts']),
+      // 运输巡检引用 Prisma 事务类型。与 CRM 共用宿主已核定的声明，不能依赖本机默认 Client。
+      multimodal: group(['platformHost', 'aiServer', 'clientContracts'], ['packages/multimodal-core', 'tsconfig.json', 'rental-ai']) } : {}),
+    rental: group(['platformHost', 'shared'], ['packages/rental-core', 'tsconfig.json', 'rental']),
+    ...(crm ? { crm: group(['platformHost', 'aiServer'], ['packages/crm-core', 'tsconfig.json', 'rental-ai']) } : {}),
+    platformApi: group(['platformHost'], ['apps/platform-api', 'tsconfig.json', 'platform']),
+    rentalData: group(['platformHost'], ['packages/rental-legacy-ai-data']),
+    rentalApi: group(['rental', 'platformApi', 'rentalData'], ['apps/rental-api', 'tsconfig.json', 'rental']),
+    host: group(['rentalApi', ...(crm ? ['crm'] : []), ...(multimodal ? ['multimodal'] : [])],
+      ['apps/crm-api', 'tsconfig.rental-collaboration.json', 'rental']),
+    aiData: group(['platformHost'], ['packages/ai-native-data']),
+    desktop: group(['rental'], ['packages/shared', 'tsconfig.agent-desktop.json']),
+    native: group(['rental'], ['packages/rental-core', 'tsconfig.native-clients.json']),
+  };
+}
+
+/** 只调度前置全部完成的组。失败时等其余编译子进程退出，以免下一轮重建与旧写入交叠。 */
+async function compileGroups(groups, compile) {
+  const memory = Math.min(process.constrainedMemory() || os.totalmem(), os.totalmem());
+  const limit = os.availableParallelism() < 4 || memory < 8 * 1024 ** 3 ? 1 : memory < 12 * 1024 ** 3 ? 2 : 3;
+  const waiting = new Set(Object.keys(groups)), active = new Map(), completed = new Map();
+  try {
+    while (waiting.size || active.size) {
+      for (const name of waiting) {
+        if (active.size >= limit) break;
+        const { requires } = groups[name];
+        if (!requires.every(key => completed.has(key))) continue;
+        waiting.delete(name);
+        active.set(name, compile(name, requires.some(key => completed.get(key))).then(changed => ({ name, changed })));
+      }
+      if (!active.size) throw Error('编译依赖缺失或循环：' + [...waiting].join(', '));
+      const { name, changed } = await Promise.race(active.values());
+      active.delete(name);
+      completed.set(name, changed);
+    }
+  } finally {
+    await Promise.allSettled(active.values());
+  }
 }
 
 const sourcePreparationFiles = [
@@ -178,33 +223,35 @@ const sourcePreparationFiles = [
   'scripts/package-rental-host.cjs', 'scripts/rental-platform-build.cjs',
 ];
 
-/** 准备、打包与监听核同一批编译输入和生产工具；派生的 dist/Client/锁不进入摘要。 */
+/** 准备、打包与监听核完整输入和生产工具，编译再按消费范围取值；派生的 dist/Client/锁不进入摘要。 */
 function sourceBuildInputs(selection) {
-  const inputs = [...new Set(buildStages(false, selection).map(([directory]) => directory))].flatMap(directory => [
+  const groups = buildGroups(selection);
+  const inputs = [...new Set(Object.values(groups).flatMap(group => group.stages).map(([directory]) => directory))].flatMap(directory => [
     path.join(directory, 'src'), path.join(directory, 'package.json'),
     ...fs.readdirSync(path.join(root, directory)).filter(name => /^tsconfig.*\.json$/.test(name)).map(name => path.join(directory, name))]);
   inputs.push('package.json', 'package-lock.json', 'tsconfig.base.json', 'apps/crm-admin/package.json', ...sourcePreparationFiles,
     'packages/rental-core/clients', 'packages/rental-core/prisma', 'apps/platform-api/prisma',
     ...(selection.has('crm') ? ['packages/crm-core/migrations'] : []),
     ...(selection.has('multimodal') ? ['packages/multimodal-core/migrations'] : []));
-  const signature = () => hash(inputs.map(input => {
+  const snapshot = () => new Map(inputs.map(input => {
     const source = path.join(root, input);
-    if (!fs.existsSync(source)) return input + '\0missing';
-    const files = fs.statSync(source).isDirectory() ? walk(source) : new Map([['', fs.readFileSync(source)]]);
-    return input + '\0' + hash([...files].sort(([a], [b]) => a.localeCompare(b))
-      .map(([name, bytes]) => name + '\0' + hash(bytes)).join('\n'));
-  }).join('\n'));
-  return { inputs, signature };
+    if (!fs.existsSync(source)) return [input, 'missing'];
+    const files = fs.statSync(source).isDirectory() ? fileDigests(source) : [['', hash(fs.readFileSync(source))]];
+    return [input, hash([...files].sort(([a], [b]) => a.localeCompare(b))
+      .map(([name, sha]) => name + '\0' + sha).join('\n'))];
+  }));
+  const signature = (values = snapshot()) => hash(JSON.stringify([...values]));
+  return { inputs, signature, snapshot, groups };
 }
 
 /** 收据记录当次全部工作区源码；后台、说明和包资产也须在打包期间保持同一快照。 */
 function sourceSnapshotSha256() {
   const sourceFiles = new Map();
   for (const directory of json(path.join(root, 'package.json')).workspaces) {
-    for (const [name, bytes] of walk(path.join(root, directory), name =>
+    for (const [name, sha] of fileDigests(path.join(root, directory), name =>
       !/(^|\/)(?:node_modules|dist[^/]*|generated|output|prisma-development[^/]*|\.git)(\/|$)/.test(name)
       && !/(^|\/)(?:core\.manifest\.json|CORE_GUIDE\.md|openapi\.json|\.env[^/]*|tsconfig\.tsbuildinfo)$/.test(name)))
-      sourceFiles.set(directory + '/' + name, hash(bytes));
+      sourceFiles.set(directory + '/' + name, sha);
   }
   for (const file of ['package.json', 'package-lock.json', 'tsconfig.base.json', ...sourcePreparationFiles])
     sourceFiles.set(file, hash(fs.readFileSync(path.join(root, file))));
@@ -214,7 +261,7 @@ function sourceSnapshotSha256() {
 /** 同仓入口只编译已选择的静态适配叶。仍用原 Client 校验和 tsc 诊断/emit，
  * 未选模块也从编译读取中排除，意外的静态导入必须报错，不能从残留依赖补齐。 */
 function compileCollaboration(args) {
-  const { parseArguments, selectedCompilerOptions, compileTypeScriptProgram } = require('./build-selected-prisma.cjs');
+  const { parseArguments, compileSelectedProject } = require('./build-selected-prisma.cjs');
   const input = parseArguments(args), { project, mode } = input;
   const config = mode === 'rental' ? 'tsconfig.rental-collaboration.json'
     : mode === 'rental-ai' ? 'tsconfig.rental-collaboration-ai.json' : undefined;
@@ -243,14 +290,14 @@ function compileCollaboration(args) {
   const parsed = ts.getParsedCommandLineOfConfigFile(project, {}, { ...ts.sys,
     onUnRecoverableConfigFileDiagnostic: diagnostic => { throw Error(ts.flattenDiagnosticMessageText(diagnostic.messageText, '\n')); } });
   if (!parsed) throw Error('无法读取协作宿主原 tsconfig');
-  const selected = selectedCompilerOptions(ts, project, parsed.options, input);
-  const options = input.noEmit ? { ...selected.options, noEmit: true, incremental: false, tsBuildInfoFile: undefined } : selected.options;
-  const original = ts.createCompilerHost(options);
-  const host = { ...original, fileExists: file => !omitted.has(key(file)) && original.fileExists(file),
-    readFile: file => omitted.has(key(file)) ? undefined : original.readFile(file),
-    getSourceFile: (file, ...args) => omitted.has(key(file)) ? undefined : original.getSourceFile(file, ...args) };
   const fileNames = parsed.fileNames.filter(file => !omitted.has(key(file)));
-  const { program, diagnostics, failed } = compileTypeScriptProgram(ts, { ...parsed, fileNames }, options, host);
+  const { selected, program, diagnostics, failed } = compileSelectedProject(ts, { ...parsed, fileNames }, input, options => {
+    const original = ts.createCompilerHost(options);
+    return { ...original, fileExists: file => !omitted.has(key(file)) && original.fileExists(file),
+      readFile: file => omitted.has(key(file)) ? undefined : original.readFile(file),
+      getSourceFile: (file, ...args) => omitted.has(key(file)) ? undefined : original.getSourceFile(file, ...args) };
+  });
+  const { options } = selected;
   if (diagnostics.length) console.error(ts.formatDiagnosticsWithColorAndContext(diagnostics, {
     getCanonicalFileName: name => name, getCurrentDirectory: ts.sys.getCurrentDirectory, getNewLine: () => ts.sys.newLine,
   }));
@@ -260,48 +307,159 @@ function compileCollaboration(args) {
   if (failed) throw Error('所选 Core 的协作宿主编译失败');
 }
 
+// 摘要只用于本树开发编译。对照真实字节，不能把已有 dist、时间戳或上次锁当作编译成功。
+function compilationInputs(selection, groups, sources) {
+  const ts = require('typescript');
+  const configurations = Object.fromEntries(Object.entries(groups).map(([name, { stages }]) => {
+    const files = new Map();
+    for (const [directory, config = 'tsconfig.json'] of stages) {
+      const parsed = ts.getParsedCommandLineOfConfigFile(path.join(root, directory, config), {}, { ...ts.sys,
+        readFile(file) {
+          const relative = path.relative(root, ordinary(file));
+          if (!sources.has(relative)) throw Error('编译配置未纳入源码快照与监听：' + relative);
+          files.set(relative, sources.get(relative));
+          return ts.sys.readFile(file);
+        },
+        onUnRecoverableConfigFileDiagnostic(diagnostic) { throw Error(ts.flattenDiagnosticMessageText(diagnostic.messageText, '\n')); },
+      });
+      if (!parsed || parsed.errors.length) throw Error('无法核定普通编译配置：' + path.join(directory, config));
+    }
+    return [name, [...files]];
+  }));
+  const clientSources = 'packages/rental-core/clients';
+  // 所有配置与客户端资产仍进入完整快照和监听；编译只消费本组配置链。
+  // 原生客户端保守核其余全部材料，Markdown 说明只参与打包，不让 README 触发重编。
+  const nativeSources = hash(JSON.stringify([...fileDigests(path.join(root, clientSources), (name, isDirectory) => isDirectory || !name.endsWith('.md'))]
+    .sort(([a], [b]) => a.localeCompare(b))));
+  const common = [...sources].filter(([file]) => !file.endsWith(path.sep + 'src') && file !== clientSources
+    && !/^tsconfig.*\.json$/.test(path.basename(file)));
+  const compiler = ordinary(require.resolve('typescript'));
+  const installed = path.join(root, 'node_modules/.package-lock.json');
+  const clients = ['apps/platform-api/generated/client', 'apps/rental-api/generated/client', 'apps/rental-api/generated/client-ai'];
+  const environment = hash(JSON.stringify([root, process.version, process.platform, process.arch, selection.coreOrder,
+    common, hash(fs.readFileSync(compiler)), fs.existsSync(installed) && hash(fs.readFileSync(installed)),
+    clients.map(directory => directoryDigest(directory))]));
+  return Object.fromEntries(Object.entries(groups).map(([name, { stages }]) => [name, hash(JSON.stringify([
+    environment, stages.map(([directory]) => sources.get(path.join(directory, 'src'))), configurations[name],
+    stages.some(([, config]) => config === 'tsconfig.native-clients.json') ? nativeSources : null,
+  ]))]));
+}
+
+function directoryDigest(directory) {
+  const target = path.join(root, directory);
+  if (!fs.existsSync(target)) return null;
+  if (path.relative(target, ordinary(target))) throw Error('编译目录不能经过链接：' + directory);
+  // 两份接口资料由打包工厂重新生成，仍由原包逐字节核对。
+  const files = [...fileDigests(target, name => directory !== 'packages/rental-core/dist'
+    || !['http-openapi.json', 'http-openapi-portable.json'].includes(name))];
+  if (!files.length) return null;
+  return hash(JSON.stringify(files.sort(([a], [b]) => a.localeCompare(b))));
+}
+
+function groupOutput(stages) {
+  // 合同预编译只为 shared 提供中间输入。最终 dist 的全部文件由 rental 组在完整发射后核对。
+  const outputs = new Set(stages.filter(([, config]) => config !== 'tsconfig.contracts.json').map(([directory, config]) => {
+    const name = config === 'tsconfig.agent-desktop.json' ? 'dist-agent-desktop'
+      : config === 'tsconfig.native-clients.json' ? 'dist-clients'
+      : config === 'tsconfig.rental-collaboration.json' ? 'dist-collaboration' : 'dist';
+    return directory + '/' + name;
+  }));
+  const digests = [...outputs].map(directoryDigest);
+  return digests.includes(null) ? null : hash(JSON.stringify(digests));
+}
+
+function compilationProof(groups, inputs) {
+  return Object.fromEntries(Object.entries(groups).map(([name, { stages }]) => {
+    const output = groupOutput(stages);
+    if (!output) throw Error('同仓编译缺少产物：' + name);
+    return [name, { input: inputs[name], output }];
+  }));
+}
+
 async function build() {
+  const started = Date.now();
   const selection = sourceCoreSelection();
   dependencies();
-  const { signature } = sourceBuildInputs(selection), buildInputSha256 = signature();
-  const publicClient = await ensureClient('platform');
-  const rentalClient = await ensureClient('rental');
-  const rentalAiClient = selection.has('crm')
-    ? await ensureClient('rental-ai-public', { schemaPath: 'prisma-development-schema/ai/schema.prisma', clientDir: 'generated/client-ai' })
-    : undefined;
-  for (const [directory, config = 'tsconfig.json', mode] of buildStages(false, selection)) {
+  const { signature, snapshot, groups } = sourceBuildInputs(selection), sources = snapshot(), buildInputSha256 = signature(sources);
+  // 首次生成可能补齐同一个 Prisma 引擎，三个模式仍串行。没有上次编译收据时，
+  // 只提前编译两份不读生成物的公共合同，限制生成期间的内存竞争。
+  const plan = { clients: { requires: [] } };
+  for (const [name, { requires }] of Object.entries(groups)) {
+    const independent = !selection.previousCompilation && (name === 'contracts' || name === 'coreContracts');
+    plan[name] = { requires: independent ? requires : ['clients', ...requires] };
+  }
+  let publicClient, rentalClient, rentalAiClient, inputs;
+  const outputs = {};
+  async function prepareClients() {
+    const begin = Date.now();
+    publicClient = await ensureClient('platform');
+    rentalClient = await ensureClient('rental');
+    rentalAiClient = await ensureClient('rental-ai-public', { schemaPath: 'prisma-development-schema/ai/schema.prisma', clientDir: 'generated/client-ai' });
+    inputs = compilationInputs(selection, groups, sources);
+    console.log('[源码准备] Client 与编译输入核对 ' + (Date.now() - begin) + ' ms');
+    return false; // 是否重编仍取决于包含 Client 实际字节的输入摘要。
+  }
+  async function compile([directory, config = 'tsconfig.json', mode]) {
     console.log('[源码构建] ' + directory + '/' + config);
     const project = path.join(directory, config);
     if (mode) {
       const client = mode === 'platform' ? publicClient : mode === 'rental-ai' ? rentalAiClient : rentalClient;
       const compiler = directory === 'apps/crm-api' ? ['scripts/dev-workspace.cjs', 'compile-collaboration'] : ['scripts/build-selected-prisma.cjs'];
       await run([...compiler, '--project', project, '--mode', mode, '--client', client], offline);
+    } else if (directory === 'packages/shared' && config === 'tsconfig.json') {
+      // composite 的旧 tsbuildinfo 可能仍在，缺少产物时须重新发射全部文件。
+      await run(['node_modules/typescript/bin/tsc', '--build', project, '--force'], offline);
     } else await run(['node_modules/typescript/bin/tsc', '-p', project], offline);
   }
+  async function group(name, upstreamChanged) {
+    if (name === 'clients') return prepareClients();
+    const begin = Date.now();
+    const { stages } = groups[name], previous = selection.previousCompilation?.[name];
+    const reusable = previous && !upstreamChanged && !process.env.RENTAL_PRISMA_CLIENT && !process.env.RENTAL_PRISMA_LEGACY
+      && previous.input === inputs[name] && previous.output && previous.output === groupOutput(stages);
+    if (!reusable) for (const stage of stages) await compile(stage);
+    const output = reusable ? previous.output : groupOutput(stages);
+    if (!output) throw Error('同仓编译缺少产物：' + name);
+    outputs[name] = output;
+    if (stages.length) console.log('[源码分组] ' + name + (reusable ? ' 已核对并复用 ' : ' 已编译 ') + stages.length + ' 项，' + (Date.now() - begin) + ' ms');
+    return !reusable;
+  }
+  await compileGroups(plan, group);
   selection.requireUnchanged();
   if (signature() !== buildInputSha256) throw Error('编译期间源码输入已变化，停止发布开发锁与准备收据。');
   // 每次用新进程读取刚编译的正式工厂，避免 Node 模块缓存保留上一版清单。
-  await run(['scripts/dev-workspace.cjs', 'materialize', '--build-input-sha256', buildInputSha256], offline);
+  const compiled = hash(JSON.stringify(Object.keys(groups).map(name => ({ input: inputs[name], output: outputs[name] }))));
+  const built = Date.now();
+  await run(['scripts/dev-workspace.cjs', 'materialize', '--build-input-sha256', buildInputSha256, '--compiled-sha256', compiled], offline);
   if (signature() !== buildInputSha256) throw Error('准备期间源码输入已变化，不能沿该准备结果启动。');
+  console.log('[源码准备] 编译与核对 ' + (built - started) + ' ms，打包与核对 ' + (Date.now() - built) + ' ms');
   return json(receiptFile);
 }
-function preparePackages(expectedBuildInputSha256) {
+function preparePackages(expectedBuildInputSha256, compiledSha256) {
   const selection = sourceCoreSelection();
-  const { signature } = sourceBuildInputs(selection), buildInputSha256 = expectedBuildInputSha256 ?? signature();
+  const { signature, snapshot, groups } = sourceBuildInputs(selection), buildInputSha256 = expectedBuildInputSha256 ?? signature();
   const requireBuildInputs = () => {
     if (!/^[a-f0-9]{64}$/u.test(buildInputSha256) || signature() !== buildInputSha256)
       throw Error('打包输入与当次编译不同，停止发布开发锁与准备收据。');
   };
   requireBuildInputs();
+  const checkCompilation = () => {
+    if (!compiledSha256) return undefined; // 独立物化不能为下一次启动背书。
+    const proof = compilationProof(groups, compilationInputs(selection, groups, snapshot()));
+    if (hash(JSON.stringify(Object.values(proof))) !== compiledSha256)
+      throw Error('源码编译输入、所选 Client 或实际编译产物发生变化，停止发布。');
+    return proof;
+  };
+  const compilation = checkCompilation();
   const sourceSha256 = sourceSnapshotSha256();
   // 此记录明确是工作目录材料：HEAD 只标基础提交，实际可变源码另记摘要，不冒充固定发行。
   const commit = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8', windowsHide: true }).trim();
-  const source = { repository: 'https://github.com/JinPen-G/Zelo', commit };
+  const source = { repository: 'https://github.com/jenssenc/skylark-saas', commit };
   const api = require('../packages/core-contracts/dist/index.js');
   const { renderCoreGuide } = api;
   const { corePackageFiles, readCorePackageFiles } = require('../packages/core-contracts/dist/package.js');
   const { packCoreDirectory } = require('../packages/core-contracts/dist/install.js');
-  const { CORE_ARCHIVE_LIMITS, readCoreArchive } = require('../packages/core-contracts/dist/archive.js');
+  const { CORE_ARCHIVE_LIMITS, readCoreArchive, withCoreArchiveCompressionCache } = require('../packages/core-contracts/dist/archive.js');
   const { createPublicPlatformDataPlan } = require('../apps/platform-api/dist/platform-data.js');
   const { createRentalManifest } = require('../packages/rental-core/dist/manifest.js');
   const { rentalHostReleaseOpenApi, rentalHostLegacyApiRoutes } = require('../apps/rental-api/dist/openapi.js');
@@ -310,8 +468,8 @@ function preparePackages(expectedBuildInputSha256) {
   const rentalRoot = path.join(root, 'packages/rental-core');
   for (const file of ['dist/http-openapi.json', 'dist/http-openapi-portable.json'])
     generated(path.join(rentalRoot, file), rentalHostReleaseOpenApi(file));
-  const files = walk(rentalRoot, relative => /^(?:dist\/|dist-clients\/|src\/|admin\/|clients\/|prisma\/|(?:dist|dist-clients|src|admin|clients|prisma)$|package\.json$|README\.md$|LICENSE$)/u.test(relative));
-  const rental = createRentalManifest({ source, assets: [...files.keys()].filter(name => !['README.md', 'LICENSE'].includes(name)),
+  const files = Array.from(walkFiles(rentalRoot, relative => /^(?:dist\/|dist-clients\/|src\/|admin\/|clients\/|prisma\/|(?:dist|dist-clients|src|admin|clients|prisma)$|package\.json$|README\.md$|LICENSE$)/u.test(relative)), ([name]) => name);
+  const rental = createRentalManifest({ source, assets: files.filter(name => !['README.md', 'LICENSE'].includes(name)),
     contributions: { openapi: 'dist/http-openapi-portable.json' } });
   const additional = [];
   for (const id of selection.coreOrder) {
@@ -333,12 +491,7 @@ function preparePackages(expectedBuildInputSha256) {
   const publicPlan = createPublicPlatformDataPlan();
   const versions = { platform: json(path.join(root, 'package.json')).version, contract: api.CORE_CONTRACT_VERSION,
     node: process.versions.node, capabilities: {} };
-  const packedRental = packCoreDirectory(rentalRoot, versions, rentalHostLegacyApiRoutes());
-  const packedAdditional = additional.map(item => ({ ...item, packed: packCoreDirectory(item.directory, versions) }));
   const read = directory => readCorePackageFiles(directory, CORE_ARCHIVE_LIMITS.fileBytes, CORE_ARCHIVE_LIMITS.totalBytes);
-  // 部署计划和原包保全消费同一 TGZ，不在打包之后从活动目录拼入另一版材料。
-  const packaged = new Map([{ directory: rentalRoot, packed: packedRental }, ...packedAdditional].map(item =>
-    [item.packed.manifest.id, { ...item, files: readCoreArchive(item.packed.bytes, item.packed.sha256).files }]));
   const platformInputs = walk(path.join(root, 'apps/platform-api/prisma'));
   const publicInput = file => {
     const bytes = platformInputs.get(file);
@@ -347,15 +500,23 @@ function preparePackages(expectedBuildInputSha256) {
   };
   const platformDigest = hash([...platformInputs].sort(([a], [b]) => a.localeCompare(b)).map(([name, bytes]) => name + '\0' + hash(bytes)).join('\n'));
   const release = { versions, source, sha256: platformDigest, data: publicPlan.data };
-  const prepared = createRentalDeploymentFiles({ release, pin: { manifest: rental, sha256: packedRental.sha256 }, coreOrder: selection.coreOrder,
-    coreFiles: packaged.get(rental.id).files, publicSchema: publicInput('schema.prisma').toString('utf8'),
-    publicMigrations: publicPlan.migrationNames.map((name, index) => ({ name,
-      sql: publicInput(path.posix.relative('prisma', publicPlan.data.migrations[index].file)) })),
-    additionalCores: packedAdditional.map(item => ({ pin: { manifest: item.manifest, sha256: item.packed.sha256 },
-      files: packaged.get(item.manifest.id).files })) });
-  // materialize 也可独立调用；旧 dist 不得忽略 coreOrder 后写出另一组合法但错配的锁。
-  const pins = new Map([[rental.id, { manifest: rental, sha256: packedRental.sha256 }],
-    ...packedAdditional.map(item => [item.manifest.id, { manifest: item.manifest, sha256: item.packed.sha256 }])]);
+  const { packaged, prepared, pins } = withCoreArchiveCompressionCache(() => {
+    const packedRental = packCoreDirectory(rentalRoot, versions, rentalHostLegacyApiRoutes());
+    const packedAdditional = additional.map(item => ({ ...item, packed: packCoreDirectory(item.directory, versions) }));
+    // 部署计划和原包保全消费同一 TGZ，不在打包之后从活动目录拼入另一版材料。
+    const packaged = new Map([{ directory: rentalRoot, packed: packedRental }, ...packedAdditional].map(item =>
+      [item.packed.manifest.id, { ...item, files: readCoreArchive(item.packed.bytes, item.packed.sha256).files }]));
+    const prepared = createRentalDeploymentFiles({ release, pin: { manifest: rental, sha256: packedRental.sha256 }, coreOrder: selection.coreOrder,
+      coreFiles: packaged.get(rental.id).files, publicSchema: publicInput('schema.prisma').toString('utf8'),
+      publicMigrations: publicPlan.migrationNames.map((name, index) => ({ name,
+        sql: publicInput(path.posix.relative('prisma', publicPlan.data.migrations[index].file)) })),
+      additionalCores: packedAdditional.map(item => ({ pin: { manifest: item.manifest, sha256: item.packed.sha256 },
+        files: packaged.get(item.manifest.id).files })) });
+    // materialize 也可独立调用；旧 dist 不得忽略 coreOrder 后写出另一组合法但错配的锁。
+    const pins = new Map([[rental.id, { manifest: rental, sha256: packedRental.sha256 }],
+      ...packedAdditional.map(item => [item.manifest.id, { manifest: item.manifest, sha256: item.packed.sha256 }])]);
+    return { packaged, prepared, pins };
+  });
   const expectedLock = { lockVersion: 1, platform: release, cores: selection.coreOrder.map(id => pins.get(id)) };
   const lockBytes = prepared.files.get('core.deployment.lock.json');
   if (!isDeepStrictEqual(prepared.lock, expectedLock) || !lockBytes
@@ -371,7 +532,7 @@ function preparePackages(expectedBuildInputSha256) {
     if (name.endsWith('/migration.sql') && fs.existsSync(file) && !fs.readFileSync(file).equals(Buffer.from(bytes)))
       throw Error('已准备的迁移原文变化，拒绝覆盖：' + name);
   }
-  const receipt = { format: 'zelo-source-development-1', sourceRoot: root, baseCommit: commit, release: false, sourceSha256,
+  const receipt = { format: 'zelo-source-development-1', sourceRoot: root, baseCommit: commit, release: false, sourceSha256, compilation,
     lock: path.join(target, 'core.deployment.lock.json'), cores: prepared.lock.cores.map(({ manifest: m }) => ({ id: m.id, version: m.version,
       dataVersion: m.data.version, migrations: m.data.migrations.length })),
     platform: versions.platform, generatedAt: new Date().toISOString(),
@@ -393,6 +554,7 @@ function preparePackages(expectedBuildInputSha256) {
   receipt.coreArchives = require('./development-core-archives.cjs').preserveSourceCoreArchives(root, lockBytes,
     selection.coreOrder.map(id => packaged.get(id).packed));
   requireOriginalMaterials();
+  checkCompilation();
   require('./development-workspace-publication.cjs').publishSourcePreparation(root, prepared.files, receipt,
     requireOriginalMaterials, requireCurrentMaterials);
   console.log(JSON.stringify(receipt));
@@ -604,6 +766,7 @@ async function develop(command, selected, sourceStartupTimeoutMs) {
     console.log(`已核对固定候选：${directory}`);
     return;
   }
+  const preparationStartedAt = performance.now();
   const sourceSelection = sourceCoreSelection();
   if (command === 'admin') {
     dependencies();
@@ -613,9 +776,9 @@ async function develop(command, selected, sourceStartupTimeoutMs) {
   if (command !== 'admin') {
     const { inputs, signature } = sourceBuildInputs(sourceSelection);
     let attemptedInput = signature();
-    let timer, pending = false, busy = true;
+    let timer, changeObservedAt, pending = false, busy = true;
     const readSourceLockDigest = () => hash(require('./package-rental-host.cjs').readOrdinary(env.RENTAL_DEPLOYMENT_LOCK, 8 * 1024 * 1024));
-    async function startSourceApi(expectedInput) {
+    async function startSourceApi(expectedInput, timing) {
       sourceSelection.requireConfigurationUnchanged();
       const lockSha256 = readSourceLockDigest();
       // 可变源码收据不是固定运行上下文，只协商本次准备锁及同一应用的监听/关闭通道。
@@ -631,7 +794,13 @@ async function develop(command, selected, sourceStartupTimeoutMs) {
         pending = signature() !== expectedInput;
         if (candidateApis.get(child).shutdown !== 'graceful-v1')
           throw Error('普通源码 API 未确认原生命周期关闭通道，停止启动。');
+        // 监听回执只属于这一个子进程；后继源码、取消或过时进程不能成为本轮就绪证据。
+        if (pending || closing || apiProcess !== child || child.exitCode !== null || child.signalCode !== null || !child.connected) return;
+        changeObservedAt = undefined; // 已复核为同一输入的重复事件不遗留到下一次真实改动。
         console.log(`本次源码 API 已监听：${env.API_PROXY_TARGET}（启动等待 ${listening.elapsedMs} ms）`);
+        console.log(JSON.stringify({ type: 'zelo-source-api-ready', trigger: timing.trigger, clock: 'monotonic', t0: timing.t0,
+          elapsedMs: Math.round(performance.now() - timing.startedAt), startupMs: listening.elapsedMs,
+          supervisorPid: process.pid, pid: child.pid, port: Number(env.API_PORT), lockSha256, buildInputSha256: expectedInput }));
       } catch (error) {
         if (!closing) {
           const cooperative = candidateApis.get(child).shutdown === 'graceful-v1';
@@ -659,6 +828,9 @@ async function develop(command, selected, sourceStartupTimeoutMs) {
     async function rebuild() {
       if (closing) return;
       if (busy) { pending = true; return; }
+      const timing = { trigger: 'rebuild', startedAt: changeObservedAt ?? performance.now(),
+        t0: changeObservedAt === undefined ? 'input-recheck' : 'watch-observed' };
+      changeObservedAt = undefined;
       let input;
       try { input = signature(); }
       catch (error) { console.error('无法核定开发源码：' + error.message); return; }
@@ -676,7 +848,7 @@ async function develop(command, selected, sourceStartupTimeoutMs) {
         if (signature() !== input) { pending = true; return; }
         sourceSelection.requireConfigurationUnchanged();
         if (!closing) {
-          await startSourceApi(input);
+          await startSourceApi(input, timing);
           if (web && !pending && !closing) webProcess = startWeb();
         }
       }
@@ -686,7 +858,12 @@ async function develop(command, selected, sourceStartupTimeoutMs) {
     for (const input of inputs) {
       const source = path.join(root, input);
       if (!fs.existsSync(source) || watchers.some(w => w.source === source)) continue;
-      const watcher = fs.watch(source, { recursive: fs.statSync(source).isDirectory() }, () => { clearTimeout(timer); timer = setTimeout(() => void rebuild(), 500); });
+      const watcher = fs.watch(source, { recursive: fs.statSync(source).isDirectory() }, () => {
+        // T0 是本批首个监听回调的单调时刻，并非编辑器保存时间；含后续防抖、排空及完整准备。
+        // 没有监听事件而由摘要发现的后继输入另标 input-recheck，不补造观察时间。
+        changeObservedAt ??= performance.now();
+        clearTimeout(timer); timer = setTimeout(() => void rebuild(), 500);
+      });
       watcher.on('error', error => { console.error('开发源码监听失败：' + error.message); void shutdown(1); });
       watchers.push({ source, watcher });
     }
@@ -705,7 +882,7 @@ async function develop(command, selected, sourceStartupTimeoutMs) {
       if (!pending) {
         if (!prepared) throw Error('首次构建未完成，停止启动。');
         if (!fs.existsSync(receiptFile)) throw Error('源码准备未返回完整包收据，停止启动。');
-        await startSourceApi(attemptedInput);
+        await startSourceApi(attemptedInput, { trigger: 'initial', t0: 'preparation-start', startedAt: preparationStartedAt });
         if (web && !pending && !closing) webProcess = startWeb();
       }
     } finally { busy = false; }
@@ -811,9 +988,12 @@ async function main() {
   // 保留原构建子进程生命周期；tsc 同步编译不能阻塞父启动器处理停止与清理。
   if (command === 'compile-collaboration') { compileCollaboration(args); return; }
   if (command === 'materialize') {
-    const options = namedArguments(args, { '--build-input-sha256': 'buildInputSha256' }, ['buildInputSha256']);
+    const options = namedArguments(args, { '--build-input-sha256': 'buildInputSha256', '--compiled-sha256': 'compiledSha256' },
+      ['buildInputSha256', 'compiledSha256']);
     if (options.buildInputSha256 !== undefined && !/^[a-f0-9]{64}$/u.test(options.buildInputSha256)) throw Error('编译输入摘要须为完整 SHA-256');
-    preparePackages(options.buildInputSha256);
+    if (options.compiledSha256 !== undefined && (!options.buildInputSha256 || !/^[a-f0-9]{64}$/u.test(options.compiledSha256)))
+      throw Error('编译产物摘要须与源码输入摘要配对');
+    preparePackages(options.buildInputSha256, options.compiledSha256);
     return;
   }
   if (command === 'check-platform-baseline') {

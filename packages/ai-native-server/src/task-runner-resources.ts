@@ -16,6 +16,23 @@ import { originalTaskMetadataObservation, type TaskPersistenceRepository } from 
 import { originalTaskRunEvidenceObservation } from './runtime/runner/task-run-evidence.repository';
 
 export { aiTaskRunPlanSchema, aiTaskRunnerLimitsSchema } from './runtime/runner/task-run-plan.repository';
+export { aiTaskRunPlanObjectSchema, isAiTaskRunPlanBounded, taskRunPlanProofSchema, prepareTaskRunPlanValue,
+  authorizeTaskRunPlanValue, readTaskRunPlanProof, readSavedTaskRunPlanValue, serializeTaskRunPlanValue }
+  from './runtime/runner/task-run-plan-values';
+/** Validate preparation data only. The host still checks the original Run, lease and current policy. */
+export { taskPreparationDefinitionSchema } from './runtime/runner/task-run-preparation.ports';
+/** Independent-host value/evidence reuse; these ports never join a public
+ * observation, publish a plan or create a preparation/reservation. */
+export { createIndependentTaskResourcePolicy, savedPlanResourcePolicy } from './runtime/runner/persisted-plan-resource-policy.source';
+export { taskPreparationMeasurement, taskPreparationNonEffectChargeIds, readTaskPreparationDefinition,
+  taskPreparationPredecessorNeedsPlanRead } from './runtime/runner/prisma-task-run-preparation';
+export { readIndependentTaskPreparationOrigin } from './runtime/runner/task-run-plan.repository';
+/** A host using its own plan/ledger still supplies live scope, lease and evidence checks. */
+export { PersistentTaskRunnerResourceGate, type AiTaskRunnerResourceEvidenceSource }
+  from './runtime/runner/persistent-task-runner-resource-gate';
+export { IndependentTaskRunOverhead, readOriginalRunTimeCharges, taskOverheadNonEffectChargeIds }
+  from './runtime/runner/prisma-task-run-overhead';
+export { PrismaTaskResourceRecoverySource } from './runtime/runner/prisma-task-resource-recovery.source';
 export type { TaskRunPlanAuthority, AiTaskControlResourceOrigin, AiTaskToolResourceCatalog, AiTaskModelInvocationPreparation };
 
 export function createPublicAiTaskRunnerResources(input: {
@@ -35,7 +52,7 @@ export function createPublicAiTaskRunnerResources(input: {
   monotonic?: () => number;
   /** Explicit bounded original-time observation; never an accounting authority. */
   diagnostic?: ConstructorParameters<typeof PrismaTaskRunOverhead>[5];
-}) {
+}): Readonly<{ plans: TaskRunPlanRepository<PrismaClient>; resources: PersistentTaskRunnerResourceGate }> {
   if (!isStrictAiTaskTransactionBoundary(input?.transactions) || typeof input.planAuthority?.authorizePreparation !== 'function'
     || typeof input.bindEffectEvidence !== 'function') throw new AiTaskExecutionBudgetError('AI_RESOURCE_UNAVAILABLE');
   const { db, scopes, transactions, planAuthority, controlResourceOrigin, monotonic } = input;
@@ -44,7 +61,7 @@ export function createPublicAiTaskRunnerResources(input: {
   const planObservation = originalTaskRunPlanObservation(plans, transactions);
   const preparation = new PrismaTaskRunPreparation(db, plans, planAuthority, wall, monotonic, controlResourceOrigin, true, input.diagnostic);
   if (!controlResourceOrigin) bindOriginalPreparationObservation(preparation, plans, transactions);
-  const overhead = new PrismaTaskRunOverhead(db, plans, wall, monotonic, true, input.diagnostic, planObservation);
+  const overhead = new PrismaTaskRunOverhead(db, plans, wall, monotonic, 'native', input.diagnostic, planObservation);
   const effects = input.bindEffectEvidence(overhead.excludeToolActivity.bind(overhead));
   if (typeof effects?.read !== 'function') throw new AiTaskExecutionBudgetError('AI_RESOURCE_UNAVAILABLE');
   // The metadata port is registered only by the original repository with an

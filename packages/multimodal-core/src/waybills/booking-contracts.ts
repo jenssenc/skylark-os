@@ -47,7 +47,12 @@ export type OriginalBookingFailure = z.infer<typeof OriginalBookingFailure>;
 export const BookingQuery = z.object({ state: BookingSchema.shape.state.optional(), orderId: Id.optional(), bookingType: z.enum(["schedule", "railway_bulk"]).optional(),
   offset: z.number().int().min(0).max(1000000).default(0), limit: z.number().int().min(1).max(100).default(20) }).strict();
 export type BookingQuery = z.infer<typeof BookingQuery>;
-export const CustomerBooking = BookingSchema.omit({ createdBy: true, updatedBy: true, capacityReservationIds: true, failureOperation: true, offer: true, railwayRequest: true }).extend({
+export const CustomerBooking: z.ZodObject<Omit<typeof BookingSchema.shape,
+  "createdBy" | "updatedBy" | "capacityReservationIds" | "failureOperation" | "offer" | "railwayRequest"> & {
+  railwayRequest: z.ZodOptional<typeof CustomerRailwayRequest>;
+  offer: z.ZodNullable<z.ZodObject<Omit<typeof BookingOffer.shape, "offeredBy">, "strict">>;
+  unfulfilled: z.ZodArray<typeof BookingCapacity>;
+}, "strict"> = BookingSchema.omit({ createdBy: true, updatedBy: true, capacityReservationIds: true, failureOperation: true, offer: true, railwayRequest: true }).extend({
   railwayRequest: CustomerRailwayRequest.optional(),
   offer: BookingOffer.omit({ offeredBy: true }).nullable(), unfulfilled: z.array(BookingCapacity).max(7) }).strict();
 export function bookingGaps(value: Pick<Booking, "requested" | "offer">) {
@@ -56,7 +61,9 @@ export function bookingGaps(value: Pick<Booking, "requested" | "offer">) {
     return compare(decimal(requested.quantity), decimal(offered)) > 0 ? [{ unit: requested.unit, quantity: fixed(subtract(decimal(requested.quantity), decimal(offered)), 6, "down").replace(/\.?0+$/, "") }] : [];
   }) : [];
 }
-export const CustomerBookingsPage = z.object({ rows: z.array(CustomerBooking), total: z.number().int().min(0) }).strict();
+export const CustomerBookingsPage: z.ZodObject<{
+  rows: z.ZodArray<typeof CustomerBooking>; total: z.ZodNumber;
+}, "strict"> = z.object({ rows: z.array(CustomerBooking), total: z.number().int().min(0) }).strict();
 export const BookingPreview = z.object({ schedule: BookingScheduleSnapshot, enterpriseId: Id, enterpriseName: title,
   contract: BookingContractSnapshot.nullable().optional(), contractChoices: z.object({ rows: z.array(BookingContractSnapshot).max(20),
     offset: z.number().int().min(0), total: z.number().int().min(0), reasons: z.array(z.string()) }).strict().optional(),

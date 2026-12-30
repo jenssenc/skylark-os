@@ -8,7 +8,7 @@ import type { GatewayInvocationStore } from './prisma-gateway-invocation.store';
 import { BudgetError, type BudgetGrant, type BudgetQuotePort, type BudgetRecord, type BudgetReserveCommand } from './budget.ports';
 import type { GatewayActualUsagePricing } from './prisma-gateway-accounting-facts';
 import type { ModelUsage } from '@rental-os/platform-server/ai-gateway';
-import { gatewayBudgetPrincipal, gatewayTenantBudgetPrincipal } from './gateway-budget-principal';
+import { gatewayBudgetPrincipal, gatewayOperatorTenantBudgetPrincipal, gatewayTenantBudgetPrincipal } from './gateway-budget-principal';
 import { byokMeterScene, ensureByokMeterPolicy } from './byok-usage-meter';
 
 const identity = (context: AiExecutionContext) => {
@@ -29,10 +29,11 @@ export class GatewayCallPricing implements BudgetQuotePort, GatewayActualUsagePr
     if (!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/u.test(priceVersion)
       || typeof db?.aiBudgetPolicy?.findFirst !== 'function') throw new BudgetError('UNAVAILABLE');
   }
+  protected tenantSubject(context: AiExecutionContext) { return gatewayTenantBudgetPrincipal(context); }
   private async current() {
     const result = structuredClone(await this.scopes.resolveCurrent());
     const context = result.context;
-    const principal = this.consumer === 'tenant' ? gatewayTenantBudgetPrincipal(context) : gatewayBudgetPrincipal(context);
+    const principal = this.consumer === 'tenant' ? this.tenantSubject(context) : gatewayBudgetPrincipal(context);
     const columns = aiPersistenceScopeColumns(context.scope);
     if (result.scope.kind !== columns.kind || result.scope.tenantId !== columns.tenantId
       || (result.scope.workspaceId ?? null) !== columns.workspaceId) throw new BudgetError('FORBIDDEN');
@@ -102,4 +103,9 @@ export class GatewayCallPricing implements BudgetQuotePort, GatewayActualUsagePr
     if (before.scope.id !== after.scope.id || identity(before.context) !== identity(after.context)) throw new BudgetError('FORBIDDEN');
     return { unit: 'calls' as const, value: 1 };
   }
+}
+
+/** This host has no client grant on the tenant transaction. */
+export class OperatorTenantCallPricing extends GatewayCallPricing {
+  protected override tenantSubject(context: AiExecutionContext) { return gatewayOperatorTenantBudgetPrincipal(context); }
 }

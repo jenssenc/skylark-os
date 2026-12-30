@@ -76,7 +76,14 @@ export type EnterpriseMember = z.infer<typeof EnterpriseMemberSchema>;
 export const SetEnterpriseMember = z.object({ operationId: Id, userId: PlatformId, role: MemberRole, active: z.boolean(),
   evidence: z.string().trim().min(1).max(2000), expectedRevision: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER) }).strict();
 export const EnterpriseMembers = z.array(EnterpriseMemberSchema);
-export const ReceiptSchema = z.object({ operationId: Id, enterprise: EnterpriseSchema, member: EnterpriseMemberSchema.optional(), party: PartySchema.optional(),
+export const ReceiptSchema: z.ZodObject<{
+  operationId: typeof Id; enterprise: typeof EnterpriseSchema;
+  member: z.ZodOptional<typeof EnterpriseMemberSchema>; party: z.ZodOptional<typeof PartySchema>;
+  qualification: z.ZodOptional<typeof QualificationSchema>; account: z.ZodOptional<typeof AccountSchema>;
+  customerMember: z.ZodOptional<typeof CustomerMemberSchema>; billing: z.ZodOptional<typeof BillingResultSchema>;
+  benefits: z.ZodOptional<typeof BenefitsResultSchema>; settlement: z.ZodOptional<typeof SettlementResultSchema>;
+  invoice: z.ZodOptional<typeof InvoiceResultSchema>; reporting: z.ZodOptional<typeof ReportingResultSchema>;
+}, "strict"> = z.object({ operationId: Id, enterprise: EnterpriseSchema, member: EnterpriseMemberSchema.optional(), party: PartySchema.optional(),
   qualification: QualificationSchema.optional(), account: AccountSchema.optional(), customerMember: CustomerMemberSchema.optional(), billing: BillingResultSchema.optional(), benefits: BenefitsResultSchema.optional(), settlement: SettlementResultSchema.optional(), invoice: InvoiceResultSchema.optional(), reporting: ReportingResultSchema.optional() }).strict();
 export type Receipt = z.infer<typeof ReceiptSchema>;
 type RecordedReceipt = z.ZodObject<{ status: z.ZodLiteral<"recorded">; receipt: typeof ReceiptSchema }, "strict">;

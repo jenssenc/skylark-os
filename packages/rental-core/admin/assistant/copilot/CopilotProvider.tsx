@@ -3,7 +3,7 @@ import { useRentalAssistant } from "../host";
 /** Business Copilot using the original current-order conversation and Task chain.
  * Context fields remain local locators. Explicit confirmation owns model starts. */
 import { createContext, useContext, useRef, useState, useEffect, useLayoutEffect, useCallback, useMemo, type ReactNode } from 'react';
-import { BusinessUiScopeProvider, useBusinessUiScope } from "@rental-os/platform-admin/shell";
+import { WorkspaceSelectionCommand } from "@rental-os/platform-admin/shell";
 import { App } from "@rental-os/platform-admin/ui";
 import { useLocale } from "@rental-os/platform-admin/locale";
 import { readSelection } from './context';
@@ -36,6 +36,7 @@ function useCopilotState() {
   const reviewRef = useRef<CopilotReview | null>(null), viewVersion = useRef(0);
   const [notice, setNotice] = useState('');
   const opener = useRef<HTMLElement | null>(null);
+  const toggleRef = useRef<HTMLButtonElement>(null);
   const bindings = useRef(new Map<string, CopilotConfigBinding>());
   const [feedback, setFeedback] = useState('');
   const visible = useRef<LiveVisibleObservationSession | null>(null);
@@ -116,7 +117,7 @@ function useCopilotState() {
   function close() {
     order.close(); retractView(); setContexts([]);
     setOpen(false);
-    requestAnimationFrame(() => (opener.current?.isConnected ? opener.current : document.querySelector<HTMLElement>('.workspace-copilot-entry'))?.focus({ preventScroll: true }));
+    requestAnimationFrame(() => (opener.current?.isConnected && opener.current !== document.body ? opener.current : toggleRef.current)?.focus({ preventScroll: true }));
   }
   function add(incoming: CopilotRecord[], focus = false) {
     if (!available) return;
@@ -163,7 +164,7 @@ function useCopilotState() {
     try { await order.clear(); if (viewVersion.current === version) { retractView(); setContexts([]); } }
     catch (error) { if (viewVersion.current === version) report(error); }
   }
-  return { open, contexts, turns, draft, setDraft, focusVersion, notice, available, page, routes, busy, show, close, add, send, stop,
+  return { open, contexts, turns, draft, setDraft, focusVersion, toggleRef, notice, available, page, routes, busy, show, close, add, send, stop,
     registerConfiguration, navigateTo, feedback, order: order.state, orderId, identity: order.identity, readOriginal,
     registerVisibleHost, observationScope: order.observationScope, observationCurrent: order.observationCurrent,
     review: review?.source === source ? review : null, confirm, clear,
@@ -179,14 +180,14 @@ type CopilotState = ReturnType<typeof useCopilotState>;
 const Context = createContext<CopilotState | null>(null);
 function ScopedProvider({ children }: { children: ReactNode }) {
   const value = useCopilotState();
-  const scope = useBusinessUiScope(), { pathname } = useLocation(), { t } = useLocale();
+  const { pathname } = useLocation(), { t } = useLocale();
   const { message } = App.useApp();
   const selectionCommand = value.available ? { label: t('添加到 Copilot'), run: (host: HTMLElement, count: number) => {
     const records = readSelection(host, pathname);
     if (records.length !== count) { message.warning(t('部分所选记录不在当前视图，请重新选择后添加。')); return; }
     value.add(records, true);
   } } : undefined;
-  return <Context.Provider value={value}><BusinessUiScopeProvider value={{ ...scope, selectionCommand }}>{children}</BusinessUiScopeProvider></Context.Provider>;
+  return <Context.Provider value={value}><WorkspaceSelectionCommand command={selectionCommand}>{children}</WorkspaceSelectionCommand></Context.Provider>;
 }
 export function CopilotProvider({ children }: { children: ReactNode }) {
   const { currentSessionEpoch, useAuthStore } = useRentalAssistant();

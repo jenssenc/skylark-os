@@ -7,7 +7,7 @@ import { BudgetError, isOriginalBudgetLifecycleAction, type BudgetAction, type B
 import { assertPositiveQuantity, quantityAtoms } from './budget-quantity';
 import { validateBudgetSettings } from './budget-settings';
 import { modelRequestSchema } from '@rental-os/platform-server/ai-gateway';
-import type { BudgetRevalidate, BudgetSettingsOperation } from './budget.ports';
+import type { BudgetReserveRevalidate, BudgetRevalidate, BudgetSettingsOperation } from './budget.ports';
 import { assertBudgetPolicyBinding } from './budget-policy-binding';
 
 function fingerprint(value: unknown): string {
@@ -112,9 +112,9 @@ export class BudgetService {
     assertBudgetPolicyBinding(quote, command.sceneCode);
     // A slow proof lookup or policy lock can outlive the gateway claim.
     // Its deadline must not become part of the durable quote fingerprint.
-    const revalidate: BudgetRevalidate = async tx => {
+    const revalidate: BudgetReserveRevalidate = async (tx, claimTx = tx) => {
       await session.revalidate(tx);
-      await checkClaim?.(tx);
+      await checkClaim?.(claimTx);
     };
     await revalidate();
     if (!unexpired(quote.expiresAt, this.now())) throw new BudgetError('UNAVAILABLE');

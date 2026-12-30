@@ -9,8 +9,7 @@
 import { z } from 'zod';
 import type { ModelProtocolPolicy } from '../model-protocol-policy';
 import type { ModelJsonTransport } from '../model-egress.transport';
-import { normalizeTenantModelBaseUrl } from '../tenant-model-config.service';
-import { ModelGatewayError, modelProtocolRequestSchema, resolvedNativeToolResultSchema, type ResolvedNativeToolResult,
+import { ModelGatewayError, normalizeModelBaseUrl, modelProtocolRequestSchema, resolvedNativeToolResultSchema, type ResolvedNativeToolResult,
   type ModelProtocolRequest } from '@rental-os/platform-server/ai-gateway';
 import { MODEL_REQUEST_BYTES } from '../model-response-limits';
 import { ModelResponseSecretGuard } from '../model-response-secret';
@@ -59,11 +58,13 @@ export interface CountTokensMaterial {
  * declared features; media parts and unregistered structured-output schemas
  * are rejected here, before any admission or egress. */
 export function prepareCountTokensMaterial(input: Readonly<ModelProtocolRequest>, policy: ModelProtocolPolicy<unknown>,
-  protocol: CountTokensProtocol = 'anthropic_messages'): CountTokensMaterial {
+  protocol: CountTokensProtocol = 'anthropic_messages', allowStreaming = true): CountTokensMaterial {
   const parsed = modelProtocolRequestSchema.safeParse(structuredClone(input));
   if (!parsed.success) throw new ModelGatewayError('INVALID_REQUEST');
   const request = parsed.data;
   const features = request.features ?? [];
+  // A host can require an invocation-only receipt even when its transport can stream.
+  if (!allowStreaming && features.includes('streaming')) throw new ModelGatewayError('CAPABILITY_UNSUPPORTED');
   if (protocol === 'openai_responses') {
     if (features.some(feature => feature !== 'streaming') || request.structuredSchemaHash !== undefined || request.messages.some(m => typeof m.content !== 'string'))
       throw new ModelGatewayError('CAPABILITY_UNSUPPORTED');
@@ -107,13 +108,13 @@ export function prepareCountTokensMaterial(input: Readonly<ModelProtocolRequest>
  * generation. Only the original resolver supplies value; no caller native IDs,
  * task authorization, dispatch or additional request is created by this codec. */
 export function prepareNativeCountTokensMaterial(input: Readonly<ModelProtocolRequest>, policy: ModelProtocolPolicy<unknown>,
-  value: ResolvedNativeToolResult): CountTokensMaterial {
+  value: ResolvedNativeToolResult, allowStreaming = true): CountTokensMaterial {
   if (!policy.nativeToolResults) throw new ModelGatewayError('CAPABILITY_UNSUPPORTED');
   const parsed = resolvedNativeToolResultSchema.safeParse(structuredClone(value));
   if (!parsed.success) throw new ModelGatewayError('INVALID_REQUEST');
   const selected = policy.selected(input.features ?? []);
   selected.parse('', [parsed.data.call]);
-  const original = prepareCountTokensMaterial(input, selected);
+  const original = prepareCountTokensMaterial(input, selected, 'anthropic_messages', allowStreaming);
   const body = encodeNativeToolResultBody('anthropic_messages', input,
     JSON.stringify({ ...JSON.parse(original.body), stream: false }), parsed.data);
   return { pathname: original.pathname, body: nativeMessagesCountBody(body) };
@@ -172,7 +173,7 @@ export function messagesGenerationInputHash(body: string) {
  * already serialized and bound before admission dispatch. */
 export function anthropicCountTokensRequest(material: Readonly<CountTokensMaterial>, baseUrl: string): CountTokensRequest {
   if (material.pathname !== '/messages/count_tokens') throw new ModelGatewayError('CONFIG_INVALID');
-  const base = normalizeTenantModelBaseUrl(baseUrl);
+  const base = normalizeModelBaseUrl(baseUrl);
   const url = `${base}${new URL(base).pathname.endsWith('/v1') ? '' : '/v1'}${material.pathname}`;
   return { url, headers: { 'x-api-key': '', 'anthropic-version': '2023-06-01', 'Content-Type': 'application/json' },
     body: material.body, requestHash: countTokensMaterialHash(material) };
@@ -180,7 +181,7 @@ export function anthropicCountTokensRequest(material: Readonly<CountTokensMateri
 
 export function responsesCountTokensRequest(material: Readonly<CountTokensMaterial>, baseUrl: string): CountTokensRequest {
   if (material.pathname !== '/responses/input_tokens') throw new ModelGatewayError('CONFIG_INVALID');
-  return { url: normalizeTenantModelBaseUrl(baseUrl) + material.pathname,
+  return { url: normalizeModelBaseUrl(baseUrl) + material.pathname,
     headers: { Authorization: '', 'Content-Type': 'application/json' },
     body: material.body, requestHash: countTokensMaterialHash(material) };
 }

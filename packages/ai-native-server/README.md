@@ -1,5 +1,21 @@
 # Zelo 公共 AI 服务端
 
+[平台模型设置](src/public-platform-model-settings.ts)统一管理控制器、注入标识、权限映射和能力观测。[平台财务](src/public-platform-finance.ts)提供预算配置、费率审核与额度原单处理。服务端宿主负责绑定当前主体和原数据源，在同一事务内复核写入权限与目标租户。导入这些接口不会注册路由、发起模型调用或授予额度。
+
+选装宿主用 [createAiBodyStorageHost](src/runtime/public-rental-adapter-ports.ts) 绑定自己的正文视图标识。编解码、字段清单和原事务绑定共用[正文存储实现](src/runtime/privacy/prisma-ai-body-storage.ts)。跨宿主或不同编解码器的视图不能混用。恢复清单通过[公共出口](src/platform-retention.ts)复用[签名、验签和许可检查](src/runtime/privacy/restore-permit.ts)，平台与工作空间分别保留自己的清单格式和许可。
+
+通用编排、审批、预算与原结果读取沿公共 AI Native 接口演进。Rental 的现有请求工厂保留兼容和缺陷修复。已提交或结果未知的操作仅按原业务键核对，禁止由另一运行时接手重发。
+
+`model-configuration` 提供配置校验、原连接、Profile 仓储与原操作收据。宿主须核实当前权限，在原事务内提交，按原主体和工作空间核对保存结果。`model-adapters` 提供 Chat Completions、Responses 和 Messages 编解码、流式解析、用量校验与计数材料生成。`createPublicModelAdapters` 对 Chat 文本按实际报文核对摘要。既有独立认证宿主通过 `createIntentBoundModelAdapters` 和 `ChatCompletionsCodec` 保留按原意图认证的文本上界，原生工具结果仍按回传报文核对。宿主提供已授权工具、选择计数范围并控制实际调用，材料摘要不能替代用量收据。`task-transitions` 和 `task-steps` 校验转换条件及检查点，提交仍须原租约、修订和授权。`request-binding` 的 `withRequestAbort` 只停止等待。断线后须按原操作核对执行结果。
+
+选装宿主须配套构建公共包和兼容包。知识、批准消费与预算参加者分别从 [knowledge-persistence](src/knowledge-persistence.ts)、[public-approval-persistence](src/runtime/public-approval-persistence.ts) 和 [public-budget-ledger](src/runtime/budget/public-budget-ledger.ts) 引用原类型。预算的 `isOriginalBudgetLifecycleAction` 仅分类既有预留动作，每次处理仍核原关联、权限与凭据。[task-observation](src/task-observation.ts) 的 `projectAiTaskWireEvent` 仅投影已获准的事件行，读取与正文擦除使用同一字段清单。它不查询数据库，也不判定访问权。
+
+[知识服务](src/knowledge-persistence.ts)共用文档检索、来源重读和模型上下文构造。宿主可在来源解析和检索前分别限制业务事实类型。来源授权、正文读取与调用前复核仍使用本次请求的端口。
+
+同一出口的 `knowledgePersistenceValidation` 复用原 C06 schema、持久化证据和授权响应校验，`throwKnowledgeUnavailable`、`assertKnowledgePort` 沿用原错误类。公共事实校验支持原六类及 `AI_CORE_FACT_RESOURCE_TYPE_PATTERN`；Rental 从同一 schema 收窄为封闭六类，嵌套引用继续使用本宿主边界。指纹保留原 JSON 属性顺序，旧删除收据的轻量指纹依赖独立保留。这些接点不授予事实或正文读取权，升级须配套制备公共包、兼容包与所选宿主。
+
+委托管理、原控制回执与事件唤醒沿用原有公共出口。宿主须自行装配可信事件源、当前授权、预算和原派发收据，安装本包不会自动启动巡检。CRM 通过 `runtime/plan-graph-replan` 的 `validatePlanGraphGuardrails` 核对续租计划，Rental 通过 `preparePartialReplan` 校验局部重规划。两者均须配套构建，校验本身不触发执行。跨 Core 候选和批次交付核验仍保留在源码内。依赖早期开发版这些入口的接入方须保持原版配对。
+
 `@rental-os/ai-native-server/collaboration-plan` 按固定续租模板核对提案、依赖和原派发记录，生成受限的计划修订及原客户待办意图标识。默认单人协调，多角色模式只支持客户、租赁、政策知识三项分析。已派发或结果未明的节点保留原绑定。宿主必须核验当前权限、计划修订、原批准与业务收据，本模块不启动任务或创建待办。
 
 <a id="agent-service-boundaries"></a>
@@ -18,12 +34,12 @@
 | --- | --- | --- |
 | 发布与准入 | 先核已安装 Core、精确贡献版本与 schema，再核模板、场景、配置修订和当前成员目录。通过 `/request-binding`、`/execution-context-validation` 绑定请求身份 | 声明受众、所需页面、权限、允许工具与最大范围。组织配置只能收窄，任何客户端传入的成员、角色、模型和对象均不可直接采信。 |
 | 输入与外发 | 文件、知识、历史和表单引用按原来源、版本和读取权限重新取材。输入发布、提供方计数和实际派发均要有目的地及字段外发依据 | 提供原对象、字段白名单、脱敏投影与当前修订。文件权限不能替代目标地址的传输许可。未获许可时只允许原页查看。 |
-| 计划与草稿 | 用 `/task-transactions`、`/task-steps`、`/runtime/plan-graph-replan` 关联原 Task、Run、Step 和计划修订。模型输出先按原合同解析 | 提供可验证的业务事实与草稿。改对象、数量、价格、收件人或有效期时重核差异和受影响批准，绝不把自由文本当命令。 |
+| 计划与草稿 | 用 `/task-transactions`、`/task-steps` 关联原 Task、Run、Step 和计划修订。模型输出先按原合同解析 | 提供可验证的业务事实与草稿。改对象、数量、价格、收件人或有效期时重核差异和受影响批准，绝不把自由文本当命令。 |
 | 模型与预算 | `/gateway-admission` 核当前模型权限、路由、凭据、计价与可用余额。`/runtime/budget/public-budget-ledger` 负责财务，`/task-resource-ledger` 负责资源 | 限定可用模型、输入用途和资源上限。明确选择失效时要求用户重新选择。禁止静默换模型、私设计费或恢复时重置消耗。 |
 | 人的决定 | `/approval-persistence` 与 `/runtime/gui-takeover-fence` 核当前操作者、目标、操作键、原修订及有效期。接管后核对在途操作与续接均要求宿主在原事务提供 `readOriginalInFlightKeys` | 确认、批准、接管、恢复和实际执行业务分开。旧的批准不能放行新内容。停止接收、撤销后续派发和已产生的业务效果必须区分。 |
 | 执行与证据 | 经 `/runtime/capability-execution-channel` 回到原受控服务，通过 `/task-measured-effects` 和 `/runtime/original-result-reads` 核对效果 | 仍由原服务执行并返回原对象版本、操作号和结果引用。重复提交按原幂等规则处理。超时、断线、进程退出和丢失响应均不证明未执行。 |
 | 历史与协作 | `/task-observation`、`/runtime/original-task-recovery-read` 逐次复核本人、参与或审批关系及源记录权限 | 原 Task 可见不代表客户、文件和资金明细可见。明确撤权移除相应内容，暂不可读标注不完整。停新与原键恢复按正式处理器分别准入。 |
-| 成果与跟进 | `/runtime/goal-delivery-coordinator` 按原结果核验目标，`/delegation` 只在授权期限、触发和限额内恢复 | 提供可核对的完成条件、停止条件和差异说明。部分成功保留未完成项，确认收据不证明目标已达成。定时或事件触发也需要当前授权。 |
+| 成果与跟进 | 由宿主回读原业务结果，`/delegation` 管理委托和原控制回执 | 提供可核对的完成条件、停止条件和差异说明。部分成功保留未完成项，确认收据不证明目标已达成。定时或事件触发也需要当前授权。 |
 
 **接入验收** 至少区分仅 GUI、已登记无发布、可获权读取、可准备、已批准、已执行、有原收据、已验证目标。对照申请与撤权两种身份状态，记录版本、任务和原操作对应关系。失败须能回到原键查证。诊断仅保留必要标识与错误分类，禁止记录凭据、原始提示词、客户正文和私有附件。进程健康、接口可达、登录成功、业务读取及交易成功应分别验证。
 
@@ -78,9 +94,13 @@
 - `public-platform-finance` 在同一宿主上显式登记原八条 SaaS 财务路由。向 `PublicPlatformFinanceModule.register` 提供同一个 `PlatformServerModule` 和数据库模块，工厂返回 `{ db, profileId, assertDataAvailable }`。`profileId` 由服务器固定选择，`assertDataAvailable` 使用同一个所选数据能力的原账与结构观察。用 `withPublicPlatformFinanceHttpAccess(existingHttpAccess)` 登记原 Guard 政策，并用 `createPlatformFinanceOpenApi(existingDocument)` 合并同版文档。
 - `model-configuration` 供宿主接原租户和平台配置服务，写入依赖真实的当前事务参加者。
 - `task-persistence` 复用原 Task/Run 仓储和结果读取。宿主注入当前动作权限、原输入和独立收据权威，使用与原预算账相同的 `createAiTaskTransactionBoundary()`。新建和领取受当次事务约束；原结果继续由宿主按来源和字段权限投影，读取不会启动任务。
-- `task-resource-ledger` 以同一严格事务边界维护 Task 的累计步骤数、调用数、活动耗时和输出字节。注入当前 Scope、已保存的计划上限及原计量证据。宿主须分别核新工作和原结清的权限，并在写入时复用传入事务。此出口可供 Runner 装配；Gateway 继续拥有模型金额账。
+- 保留独立任务策略的宿主可以复用 [Runner 回执适配](src/runtime/runner/ai-task-runner.repository-adapter.ts)、[资源预占与结清](src/runtime/runner/persistent-task-runner-resource-gate.ts)和[原计量读取](src/runtime/runner/prisma-task-resource-recovery.source.ts)。分别由 `task-steps` 与 `task-runner-resources` 导出。宿主仍须传入当前授权、原仓储和原账，恢复租约只允许核对已发生的计时。
+- `task-runner-resources` 还导出[独立宿主计时](src/runtime/runner/prisma-task-run-overhead.ts) `IndependentTaskRunOverhead`、`readOriginalRunTimeCharges` 和 `taskOverheadNonEffectChargeIds`。宿主保留原计划读取、持有者校验和写入事务。第五个构造参数启用恢复计时时，账本必须提供 `reserveRecoveryTime`。启用计时不会接入公共宿主的共享读取事务，也不授予工具或模型调用权限。
+- `task-resource-ledger` 的 `createPublicAiTaskResourceLedger` 以同一严格事务边界维护 Task 的累计步骤数、调用数、活动耗时和输出字节。注入当前 Scope、已保存的计划上限及原计量证据。宿主须分别核新工作和原结清的权限，并在写入时复用传入事务；参数不能关闭此工厂的 strict 校验。独立宿主使用 `createIndependentAiTaskResourceLedger`，按原 `nativeScope` 模式分别核权，缺省为 `false`，不按事务对象推断。恢复计时仍携带原 `recoveryRunId`，不接入公共协作预算或读取观察，也不暴露内部仓储写方法。Gateway 继续拥有模型金额账。
 - [本地幂等工具](src/runtime/runner/task-measured-effects.ts)可在服务端登记 `commitWithResult: true`。仅限严格事务工厂、已登记的同库动作和原三项资源预占。工具须在传入的事务中完成业务提交与收据核对，计量仓储在同一事务写入原步骤结果。应答丢失时只读原结果，缺少完整计量时继续待核。
-- `task-runner-resources` 将原计划、准备、预占和计量接到 `createPersistentAiTaskRunner` 的 `plan` 与 `resources`。使用同一严格事务边界和当前请求的 `resourceScopes`，通过 `bindEffectEvidence` 绑定原计量证据。领取恢复与释放租约也使用当次 Task 事务权威。实际工具、步骤转换与唯一 Gateway 仍由宿主显式登记。
+- `task-runner-resources` 将原计划、准备、预占和计量接到 `createPersistentAiTaskRunner` 的 `plan` 与 `resources`。使用同一严格事务边界和当前请求的 `resourceScopes`，通过 `bindEffectEvidence` 绑定原计量证据。领取恢复与释放租约也使用当次 Task 事务权威。实际工具、步骤转换与唯一 Gateway 仍由宿主显式登记。`taskPreparationDefinitionSchema` 只核准备定义和额度上限。执行仍须核实原 Run、当前政策和有效租约。
+
+独立宿主可经同一出口复用 `createIndependentTaskResourcePolicy`、`savedPlanResourcePolicy`、准备计量与非业务 charge 校验，以及[计划载荷和证明处理](src/runtime/runner/task-run-plan-values.ts)。载荷、摘要和计量值校验不读写数据库；准备原行及前代值校验也只处理已获权读取的值，前代需要核原计划时仍由宿主在原事务位置读取，保留同定义和失败分支的短路。证明仍调用原宿主的授权端口，准备来源读取沿原独立通道，不选择公共 Native。宿主保留原计划保存事务、当前 Scope／持有者、具体 Step 检查及发布权。`readSavedTaskRunPlanValue` 只能校验已获权读取的原行，不能替代读权。Rental 兼容包与本包须按同一提交配套制备；旧公共包缺少这些出口时不能单独替换兼容服务。
 
 公共 Runner 的根计划、准备政策及准备／执行区间交接前读取，在一次原 Native 参加者内逐次核对 scope、持有者、计划和资源来源，避免同一次观察反复开启权限事务。已有 Native 的调用继续复用该连接；旧 `nativeScope=false` 消费者保持原路径。此窗口只读，不调用持有者的 no-op 更新，不包裹预算提交、计量交接或业务／模型执行。原主体锁、逐次复权、5 秒仓储事务与原计量起点保持；观察耗时仍计入累计资源，不缓存授权或用扩大额度处理 unknown。
 
@@ -115,7 +135,12 @@
 逐份 ledger 结清的外部证据先在观察外读取，再核原 charge 与 `access→policy`。正式 strict 工厂持有原 `TaskRunEvidenceRepository` 时，可将该实例的非模型原收据读取与这段前置合为一个5秒 Native：模块私有登记核同一数据库、scope／计划权威及事务边界，ledger 另核同一政策来源，不接受同名方法、子类、可注入回调或序列化标记。无外部 controlResourceOrigin 的 exact 原实例，其非模型收据组按 settle 目的首尾完整当前授权，保留原计划、Artifact／Step／Charge 绑定、哈希、长度与计量和各处 held 行检查。它与后续 accounting 政策组分别完成出口复权，不共享授权；三个资源仍分别提交、分别交付复权，原计时和15秒区间不变。`overhead:`、`preparation:` 与未登记外部证据保持原路径。读到真实 Gateway 标记时完成当前读组出口核验，仅返回内部路线信号，退出 Native 后从当前授权重新走完整模型收据；查询异常、失权或 unknown 不能触发回退，Gateway／financial 与所有写入均不进入这个观察。
 
 - `task-steps` 将原 Step 登记、转换和回执接到同一 Runner。实例要求宿主的原证据、当前动作与收据权限、明确发布的工具及版本。写入复用原事务和原 CAS，重开只观察已登记 Step；提交后撤权保留原操作待核对。
+- 同一出口的 `createIndependentAiTaskStepRegistrations` 只提供原登记和 `readReplay`，固定独立宿主的客户专用客户端身份策略；此策略与 `nativeScope`（缺省 `false`）分开，不按事务边界推断。登记仅转发两参，不接收外部事务；缺原 Step 不补登记，失应答只核原键。公共严格工厂仍核真实 strict boundary，`registerPendingOn` 只使用同一边界已持有的原事务；这些检查不能由参数关闭。公共包、兼容包与所选宿主须同一提交配套制备。
+- `task-transitions` 的 `taskTransitionProjection` 只依据宿主读取的事实计算修订、租约条件、原计量查询和事件字段。它不持有数据库连接，也不授予执行权。宿主须在原事务内加锁，重新核对当前权限，检查实际更新行数并写入原事件。
 - `task-measured-effects` 在实际调用前保存原开始标记，测量原注册工具的活动时间与正文 UTF-8 字节，并与同一 Runner 资源账结清。恢复只读原 Artifact。模型步骤须接原 Gateway 调用准备与同一账本的 `readDispatch`，该模块不会选供应商或派发模型。
+- `gateway-admission` 的 [AiScopeRepository](src/runtime/ai-scope.repository.ts) 只解析当前主体的规范作用域和所选配置范围。宿主提供当次身份与权限，不缓存上一次授权。
+- `runtime/budget/public-budget-ledger` 的 `OperatorTenantInvocationStore` 复用原调用登记、租约和预算绑定。该适配入口仅接受运营人员的租户身份。工作空间、平台仍按各自的当前主体核定。宿主须提供原 Task 事务、冻结输入和工具校验。`readGatewayConfigurationProfile` 只供服务端核对当前配置，不授予发送权限。
+- `OperatorTenantCallPricing` 和 `OperatorTenantRecordedPricing` 沿同一预算出口复核当前身份、原调用、价格版本与有效期。租户入口限运营人员，工作空间保留原受众。`GatewayPricingHistory` 只返回原价和输入上界凭据，读取凭据不授予新预占或派发权。
 - `gateway-admission` 提供租户级原调用的 `admission` 和 `dispatch` 参加者。使用同一严格 Task 事务边界和当次 `identities`，新建与领取须先绑定原 Invocation、当前主体、配置及期限；只有原令牌可以记录其终态。实际发送仍需原 Gateway 的路由、单账和末次授权。
 - `public-tenant-gateway` 将已发布文本步骤的原输入、当前路由及预算接入 C03 和原单账。向 `createPublicTenantTaskGateway` 提供同一次已绑定的 `public-tenant-task-authority`、同一个 Task 边界、进程共享容量门、当前预算动作／权益判断、正式连接和注册协议适配器。将 `invocations`、`tools` 和 `dispatchEvidence` 交给原 Runner 测量。`recovery` 只按原调用读账，或按原已证明的未发／用量办理释放与结清。
   - [平台托管](src/runtime/budget/public-tenant-gateway-accounting.ts)要求租户已经采纳有效的金额费率。[价格读取](src/runtime/budget/prisma-gateway-price-store.ts)沿 `platform-rate:<原价格记录 ID>` 比对原平台审核的场景、模型配置、价格版本、计费维度、有效期和来源摘要。调用过程不能代替租户采纳价格。
@@ -124,9 +149,10 @@
 - `model-configuration` 的 `createPublicTenantInvocationConfiguration` 读取原租户模式和加密 BYOK 连接，平台托管连接沿 `PrismaPlatformModelConnection`。两者均需当次执行权。管理设置、正常请求路由、场景输入发布、有效能力证明及正式费率／输入上限由现有授权入口提供。
 - `model-adapters` 注册原 Chat Completions、Responses 和 Messages 编解码器及受控 HTTPS，从服务端挂到同一 Gateway。普通文本和流式沿原错误、取消、用量和终态合同。媒体、结构化结果及 Embedding 探测按显式协议选项启用，仍须当前能力证据。业务工具由其 Core 贡献，不从模型文本注册。
 - `public-tenant-task-authority` 用原签名请求、原主体锁和已保存的 Task action policy 提供当前动作与同事务复核。宿主必须固定实际权限、已发布场景和对象来源，注入真实 `assertTaskAction`、`assertReference` 和数据观察，并在请求结束关闭请求绑定。此入口不登记 HTTP 或任何默认场景。
+- `work-center/contract` 只校验请求和返回值，不注册页面或路由。写入响应不符合契约时保留 `AI_RESULT_UNKNOWN`，须按原操作号核对。宿主仍须核对象、权限和原收据。
 - `public-ai-work-center` 将 `PublicAiWorkCenterModule.register` 接到选装宿主原 `PlatformServerModule` 和 Client。用 `withPublicAiWorkCenterHttpAccess` 和 `createPublicAiWorkCenterOpenApi` 登记同源权限与接口。工作中心入口须有完整租户数据范围与 `system:params:manage`；首次明确创建对话，在原主体锁与同一事务内登记真实 tenant scope、会话及原操作收据。尚无 scope 的历史/政策读取只返回正式空页/未发布，读取不创建记录，查询异常或不匹配的 scope 仍拒绝。文本执行另需在期 `ai.native.use` 订阅权益、已保存的 BYOK 配置、显式文本检测许可和有期限的计划政策，再沿受理、Task 创建和显式启动执行原文本挑战。公共结果只返回原诊断结论。保存、启动或派发失应答时按原定位读取，`reconcile` 只采用原 Run 和效果证据。
-- `runtime/budget/public-budget-ledger` 供正式 Gateway 接入原预算账本。新预占和派发需要同一个 Task 事务边界；平台预算、费率和额度 HTTP 本身只管理原政策及人工操作收据。
-- `runtime/original-result-reads` 和 `runtime/original-task-recovery-read` 只观察真实原结果；租约、审批、原账和发布字段仍由原权威核对。缺当前授权或原证据时不可用。
+- [public-budget-ledger](src/runtime/budget/public-budget-ledger.ts) 供 Gateway 接入原预算账本。新预占和派发使用原 Task 事务边界。持锁时在同一事务复核调用准入，旧宿主的授权读取仍沿原连接。兼容宿主用 `HostBudgetLedgerRepository` 在派发落账前追加人工控制检查。协作预算仅由 `createPublicBudgetLedger` 核对原数据库和任务边界后接入。平台预算、费率和额度 HTTP 只管理原政策及人工操作收据。
+- `runtime/original-result-reads` 和 `runtime/original-task-recovery-read` 只观察真实原结果；租约、审批、原账和发布字段仍由原权威核对。缺当前授权或原证据时不可用。 仅接受客户身份的宿主可选用 `createCustomerOnlyClientTaskRecoveryRead`，在首个排队任务上沿用 `customerOnlyClientTaskAccess`。宿主仍须在后续元数据读取时复核当前权限。
 
 工作中心与受控 MCP 的公共读取使用 `@rental-os/platform-contracts/ai-work-center` 的 `AI_PUBLIC_WORK_CENTER_ORIGINAL_READS` 和 `AI_PUBLIC_WORK_CENTER_SCHEMAS`。其中 Task 摘要、Task 结果、会话摘要、会话原结果均只接受定位字段。已安装的公共诊断仅办理 BYOK 文本检测。平台托管执行需接入经审阅费率与原调用的可信输入上限，其他业务场景继续由 Core 提供。
 
@@ -218,13 +244,16 @@ Runner 原有可选 `diagnostic` 同时观察准备计量的原单时钟样本�
 
 `createPublicAiTaskPersistence({ resultSources })` 对续租协作正文新增强制来源门禁，原单项/批次读取均在交付前复核服务器完整输入依赖，模型删除引用不减少权限。缺少参加者、版本不支持或来源撤权拒绝正文，unknown保留无正文状态；其他场景保持原读取。见[原结果读取器](src/runtime/runner/ai-task-result.repository.ts)。来源清单持久化与真实Core/知识参加者仍须装配，不能用恒真回调代替。
 
-原动作批次协调由正式 `runtime/goal-delivery-coordinator` 出口提供。`createApprovedCommitDispatcher` 必须装配 `originalOperations`，从原 Core 的既有操作、Task／Run／Step 与收据权威读取当前状态；定位同时绑定租户、原运行、步骤、能力版本、载荷摘要和原幂等键。没有原来源时拒绝构造，不保存内存执行账，也不提供本地 `recordReconciledOutcome` 改写 unknown 的入口。
+内部[批次协调实现](src/runtime/goal-delivery-coordinator.ts)保留原收据约束。`createApprovedCommitDispatcher` 必须装配 `originalOperations`，从原 Core 的既有操作、Task／Run／Step 与收据权威读取当前状态；定位同时绑定租户、原运行、步骤、能力版本、载荷摘要和原幂等键。没有原来源时拒绝构造，不保存内存执行账，也不提供本地 `recordReconciledOutcome` 改写 unknown 的入口。
 
 原来源的 `assertCurrent` 负责当前读权与准确收据复核；`assertDispatchableIn` 必须使用提交通道传入的同一原事务，锁定并检查原步骤／租约／操作，幂等动作与原收据仍由 Core 原子提交。空查询、TTL 或超时不能证明未派发。提交返回值须再次与当前原收据核同；已进入执行器后的异常、收据失配或复读失败保留 unknown 和原核对口，停止后续步骤。GUI 围栏与业务依据在事务内执行前再次检查。该接点不自动装配宿主或登记业务能力，真实 Core 参加者和原 Runner 的生产配对仍须明确提供。
 
 - [approval-persistence](src/approval-persistence.ts) 和 [runtime/public-approval-persistence](src/runtime/public-approval-persistence.ts) 复用原提案版本、批准、单次消费、CAS 与原收据。宿主提供原对象权限和同事务业务参加者。
 - [knowledge-persistence](src/knowledge-persistence.ts) 保留原知识版本、索引、来源 ACL、记忆与撤回规则。源文件及读取权威由宿主显式注入。
-- [platform-retention](src/platform-retention.ts) 和 [runtime/platform-retention-http](src/runtime/platform-retention-http.ts) 使用原删除账、正文保护与恢复屏障。观察保持只读，维护在原 Native 事务中末次核权；提交未知按原键读取。
+- [platform-retention](src/platform-retention.ts) 和 [runtime/platform-retention-http](src/runtime/platform-retention-http.ts) 使用原删除账、正文保护与恢复屏障。观察保持只读，维护在原 Native 事务中末次核权；提交未知按原键读取。`createPlatformRetentionController` 沿用公共请求标识。`createHostPlatformRetentionController` 要求宿主显式绑定自己的请求标识。不同宿主各自核实当前权限。
+
+  公共 `PlatformRetentionOperations` 只接受同包 `AiPlatformRetentionRestoreVerifier` 验签产生的许可。需要独立正文视图的宿主使用原存储标记调用一次 `createHostPlatformRetention`，配套使用返回的操作类、请求工厂和验签器。自有重放服务通过 `platform-retention` 的 `createPlatformRetentionRestoreHost` 或 `createWorkspaceRetentionRestoreHost` 创建独立实例，配对使用该实例的 `Verifier` 和 `requirePermit`。即使公钥相同，跨实例、跨范围或复制的许可也不能用于重放。两种清单验签时都核对 30 天备份期限，使用许可时复核当前范围、公钥摘要和 60 秒签发窗口。平台还会在逐条重放时复核备份期限。恢复后仍须逐范围核验。
+
 - [task-observation](src/task-observation.ts) 按当前权限读取原 Task、事件及保存计划；[runtime/public-rental-adapter-ports](src/runtime/public-rental-adapter-ports.ts) 提供 Core 适配需要的窄事务与结果端口，其源码仅依赖公共合同与服务。
 
 `TaskPlanObservationReader` 使用原 `read_metadata`、`read_events`、`read_step_terminal` 权威包围一次 RepeatableRead，只读原 Task／Run／Step 和 `AiTaskRunPlan`。保存计划按原哈希校验，登记状态按原 actionId／工具版本关联；不读取或执行动作输入、模型结果和审批正文，不从当前配置补造历史计划或资源额度。原正文保留标记只显示内容已清理。运行／步骤超出合同窗口时返回 `limit_exceeded`，不交付局部成功。原人类目标由所属 Core 在当前原输入 ACL 下独立供给，不能从模型回答或预设目标回填。
@@ -243,11 +272,11 @@ Runner 原有可选 `diagnostic` 同时观察准备计量的原单时钟样本�
 
 ## 源码与构建边界
 
-[公共保留清单](public-source-files.json) 列出本包的 TypeScript 源、metadata、构建配置、装包函数和说明。入口清单继续标识原7个后继出口，已在正式 metadata 中完整登记；投影仅接受与之完全一致的声明。通过 `projectPublicAiServerSources(sources, ts)` 取得同一次固定公共投影，再以所选115模型 Client 编译和装包。
+[公共保留清单](public-source-files.json) 列出本包的 TypeScript 源、metadata、构建配置、装包函数和说明。[入口清单](public-source-entries.json)中的后继出口已在正式 metadata 中完整登记；投影仅接受与之完全一致的声明。通过 `projectPublicAiServerSources(sources, ts)` 取得同一次固定公共投影，再以匹配宿主公共数据版本的专属 Client 编译和装包。
 
 直接宿主见 [公共 API 选装入口](../../apps/platform-api/src/ai-main.ts)及[公共数据准入](../ai-native-data/README.md)。服务端依赖公共 `platform-contracts`、`platform-server`、NestJS Common、Ajv、Ajv Formats、Zod 和宿主的 Prisma 5.22 Client。包本身不提供依赖默认混合 Client 的构建钩子，固定宿主构建沿 [prepare-platform-public-ai](../../scripts/prepare-platform-public-ai.cjs)。
 
-业务兼容源码和测试由[独立 Rental 仓库](https://github.com/JinPen-G/Zelo-rental-core)维护。源码迁移期间保留清单外的旧叶供固定对照，统一移除由集成方在原兼容验证闭合后办理。公开使用只依赖清单内的源码和正式出口。
+Rental 兼容实现与现行测试由同仓 `packages/rental-legacy-ai-server` 和 `tests` 维护。原独立仓库保留历史快照。新宿主按同一固定版本选取公共包及其消费者，只使用清单内的正式出口。
 
 `collaboration-policy` 校验有限并发、期限、纯读重试、角色配额、上下文/输出、模型总额与专业份额，并把创建时政策保存在协作根。`createPublicAiCollaborationBudgets` 从该原快照绑定两类原账参加者；补充分析与同角色首节点共用角色额度。`collaboration-settings` 的读/保存/停用沿原租户配置主体参加者办理，宿主须检查真实路由和工具登记；未提供这些检查不可启用。默认单 Agent，显式多 Agent仍须当前原权限。管理页面和 HTTP 按宿主选装。
 

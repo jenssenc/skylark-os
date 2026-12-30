@@ -1,5 +1,7 @@
 # CRM 管理端宿主
 
+[组合入口](src/rental-collaboration-main.tsx)从同一部署锁读取 Rental 的 API 入口并持有原会话。进入[业务工作区](src/rental-collaboration-workspace.tsx)时才装配锁选定的 Core、消息和助手。单 CRM 仍使用[原入口](src/main.tsx)。
+
 普通同仓开发预览按当前可用的客户页和运输计划页提供销售续租、延误跟进的目标示例。进入岗位助手的「持续委托」可填写或清除本人会话内的条件草稿。范例不代表已有客户与订单关联、模型授权或事件订阅，不能自动创建客户待办或更改运输安排。
 
 同仓开发从 Zelo 根运行 `npm run dev:prepare`、`npm run dev`；5175 为当前源码 HMR。原 `rental-collaboration` 模式继续服务完整固定包，新增 `monorepo` 只接受显式本机 serve 和本树开发回执。底座统一 Shell/token，Core 仅贡献获权页面。

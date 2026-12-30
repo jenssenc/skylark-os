@@ -191,7 +191,14 @@ export const UncollectedCustodyWork = z.object({ enterpriseId: Id, deliveryId: I
   handoffs: z.array(z.object({ commissionId: Id, supplierEnterpriseId: Id, custodyDispositionId: Id }).strict()).max(1000) }).strict();
 export const ExceptionRecordKind = z.enum(["authority", "delivery", "incident", "incident_draft", "disposition", "change_request", "policy", "claim", "emergency_plan", "emergency"]);
 export type ExceptionRecordKind = z.infer<typeof ExceptionRecordKind>;
-export const ExceptionRecordSchema = z.discriminatedUnion("kind", [
+type ExceptionBranch<K extends string, V extends z.ZodTypeAny> = z.ZodObject<{ kind: z.ZodLiteral<K>; value: V }, "strict">;
+export const ExceptionRecordSchema: z.ZodDiscriminatedUnion<"kind", [
+  ExceptionBranch<"authority", typeof ReceiptAuthoritySchema>, ExceptionBranch<"delivery", typeof DeliverySchema>,
+  ExceptionBranch<"incident", typeof IncidentSchema>, ExceptionBranch<"incident_draft", typeof IncidentDraftSchema>,
+  ExceptionBranch<"disposition", typeof DispositionSchema>, ExceptionBranch<"change_request", typeof TransportChangeRequestSchema>,
+  ExceptionBranch<"policy", typeof InsurancePolicySchema>, ExceptionBranch<"claim", typeof TransportClaimSchema>,
+  ExceptionBranch<"emergency_plan", typeof EmergencyPlanSchema>, ExceptionBranch<"emergency", typeof TransportEmergencySchema>
+]> = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("authority"), value: ReceiptAuthoritySchema }).strict(),
   z.object({ kind: z.literal("delivery"), value: DeliverySchema }).strict(),
   z.object({ kind: z.literal("incident"), value: IncidentSchema }).strict(),
@@ -212,7 +219,8 @@ export type ExceptionsQuery = z.infer<typeof ExceptionsQuery>;
 /** 企业可按原运单收窄已有签收查询；客户查询保留原合同范围。 */
 export const OperatorExceptionsQuery = ExceptionsQuery.extend({ waybillId: Id.optional().describe("仅与 kind=delivery 同用，读取本运单原签收") });
 export type OperatorExceptionsQuery = z.infer<typeof OperatorExceptionsQuery>;
-export const ExceptionsPage = z.object({ rows: z.array(ExceptionRecordSchema), total: z.number().int().min(0) }).strict();
+export const ExceptionsPage: z.ZodObject<{ rows: z.ZodArray<typeof ExceptionRecordSchema>; total: z.ZodNumber }, "strict"> =
+  z.object({ rows: z.array(ExceptionRecordSchema), total: z.number().int().min(0) }).strict();
 export const ExceptionsReceiptSchema = z.object({ operationId: Id, tenantId: PlatformId, enterpriseId: Id, actorEnterpriseId: Id.nullable(),
   orderId: Id, requesterUserId: PlatformId, incidentId: Id.optional(), action: z.enum(["grant_authority", "revoke_authority", "offer_delivery", "issue_delivery_release", "verify_delivery_pickup", "confirm_delivery", "cancel_delivery", "record_delivery_proxy", "verify_delivery_proxy",
     "report_incident", "request_non_collection_supervision", "take_non_collection_supervision", "save_incident_draft", "submit_incident_draft", "withdraw_incident_draft", "propose_disposition", "withdraw_disposition", "decide_disposition", "execute_disposition", "execute_uncollected_unload", "confirm_origin_return", "handover_reverse_return", "confirm_reverse_return", "resolve_incident", "save_change_request", "submit_change_request", "withdraw_change_request", "respond_change_request", "offer_change_agreement", "decide_change_agreement", "apply_change_contract", "apply_change_commissions", "respond_reverse_custody",

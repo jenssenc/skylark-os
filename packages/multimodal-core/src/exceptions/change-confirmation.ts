@@ -4,7 +4,7 @@ import { effectiveOrderAllocations, remainingDeliveryObligations } from "../orde
 import { planConflict } from "../transport-plans/rules";
 import type { TransportPlansRepository } from "../transport-plans/ports";
 import type { Commission } from "../transport-plans/contracts";
-import { TransportChangeAgreementSchema } from "./change-contracts";
+import { TransportChangeAgreementSchema, type TransportChangeAgreement, type TransportChangeRequest } from "./change-contracts";
 import type { TransportChangeRequests } from "./changes";
 import type { ExceptionsContext } from "./ports";
 import { exceptionDenied } from "./context";
@@ -15,7 +15,7 @@ const orderBody = (order: Order) => {
   const { revision: _revision, updatedBy: _by, updatedAt: _at, gateProjection: _gate,
     contractAdjustments: _adjustments, returnedDeliveryTerminations: _terminations, ...body } = order; return body;
 };
-export async function confirmedTransportChangeIn(requests: TransportChangeRequests, context: ExceptionsContext, enterpriseId: string, id: string, write = false) {
+export async function confirmedTransportChangeIn(requests: TransportChangeRequests, context: ExceptionsContext, enterpriseId: string, id: string, write = false): ReturnType<typeof confirmedTransportChangeFactsIn> {
   const workflow = requests.workflow, request = await workflow.get(context, "change_request", id), order = await workflow.order(context, request.orderId);
   await workflow.owner(context, order, enterpriseId, write ? "exceptions:confirm" : "exceptions:read", write);
   if (request.tenantId !== order.tenantId || request.enterpriseId !== order.enterpriseId || request.customerUserId !== order.customerUserId
@@ -26,7 +26,9 @@ export async function confirmedTransportChangeIn(requests: TransportChangeReques
   return confirmedTransportChangeFactsIn(requests, context, id);
 }
 /** 仅核已持有原申请的历史事实；公开入口须先核本企业或准确保管参加关系，不返回整单读取权。 */
-export async function confirmedTransportChangeFactsIn(requests: TransportChangeRequests, context: ExceptionsContext, id: string) {
+export async function confirmedTransportChangeFactsIn(requests: TransportChangeRequests, context: ExceptionsContext, id: string): Promise<{
+  request: TransportChangeRequest; order: Order; agreement: TransportChangeAgreement; baselineOrder: Order;
+}> {
   const workflow = requests.workflow, request = await workflow.get(context, "change_request", id), order = await workflow.order(context, request.orderId);
   if (request.tenantId !== order.tenantId || request.enterpriseId !== order.enterpriseId || request.customerUserId !== order.customerUserId
     || (request.projectId ?? null) !== (order.projectScope?.projectId ?? null) || request.operatorEnterpriseId !== order.enterpriseId

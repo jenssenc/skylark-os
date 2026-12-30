@@ -1,11 +1,11 @@
 'use strict';
-const { load } = require('./fixtures/ai-native/rental-compatibility-source.cjs');
+const { loadRental } = require('./fixtures/ai-native/rental-workspace-source.cjs');
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { prismaRuntime: Prisma } = load('@rental-os/platform-server/prisma-runtime');
-const { PrismaBudgetRepository } = load('@rental-os/ai-native-server/runtime/budget/prisma-budget.repository');
-const { platformCreditScene } = load('@rental-os/ai-native-server/runtime/budget/platform-credit-policy');
-const { requestFingerprint } = load('@rental-os/platform-contracts/request-fingerprint');
+const { prismaRuntime: Prisma } = loadRental('@rental-os/platform-server/prisma-runtime');
+const { PrismaBudgetRepository } = loadRental('@rental-os/rental-legacy-ai-server/runtime/budget/prisma-budget.repository');
+const { platformCreditScene } = loadRental('@rental-os/rental-legacy-ai-server/runtime/budget/platform-credit-policy');
+const { requestFingerprint } = loadRental('@rental-os/platform-contracts/request-fingerprint');
 const money = (amount, currency = 'CNY') => ({ unit: 'money', amount, currency, scale: 6 });
 
 function fixture({ tenant, workspace, prior = '0.000000' } = {}) {
@@ -83,7 +83,7 @@ for (const scope of ['tenant', 'workspace']) test(`platform credit intersects th
   assert.equal(host.state.reservations.length, 0); assert.equal(host.state.allocations.length, 0);
   assert.ok(host.state.policyReads.some(key => key.scopeKind === scope.toUpperCase() && key.sceneCode === 'order_explanation'));
   const locks = host.state.queries.filter(query => query.sql.includes('ai_budget_policies') && query.values.length === 3);
-  assert.deepEqual(locks.map(query => query.values[1]), ['TENANT', 'WORKSPACE']);
+  assert.deepEqual(locks.map(query => query.values[1]), ['tenant', 'workspace']);
 });
 
 test('missing optional task caps inherit the platform cap without adding another ledger allocation', async () => {

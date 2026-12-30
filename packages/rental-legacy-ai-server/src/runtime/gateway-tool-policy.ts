@@ -1,8 +1,7 @@
 /** Rental 原工具格式参加者，运行授权与业务结果仍经原 Task/Core 来源复验。 */
 import type { GatewayToolResultPolicy } from '@rental-os/platform-server/ai-gateway';
-import type { AiLeafSchemaDraft } from '@rental-os/platform-contracts/ai-gateway';
+import type { AiLeafSchemaDraft, AiOpenApiSchema as SchemaObject } from '@rental-os/platform-contracts/ai-gateway';
 import type { AiOrderExplainRequestDraft } from '@rental-os/shared';
-import type { SchemaObject } from '@rental-os/rental-core/http-openapi';
 import { AI_NATIVE_COMPONENT_SCHEMAS } from './contracts/ai-native-schemas';
 import { isGatewayOrderExplainRequest } from './gateway-contract-validation';
 import { nativeOrderToolCallSchema } from './model-input/native-tool-result.ports';

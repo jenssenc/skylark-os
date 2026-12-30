@@ -1,5 +1,5 @@
-import { createCrmPlatformData } from "./crm-platform-data";
 /** 已选 CRM 的固定包、唯一绑定和原协作参加者。未选择时不加载；不另造业务服务或自动发布规则。 */
+import { createCrmPlatformData } from "./crm-platform-data";
 import { PlatformCoreAccess } from "@rental-os/platform-core-host";
 import * as rentalCollaboration from "@rental-os/rental-core/collaboration";
 import { dirname, resolve } from "node:path";
@@ -46,6 +46,7 @@ export function prepareCrmHost(lock: Parameters<PrepareCrmHost>[0], handoff: Par
   const data: typeof import("@rental-os/crm-core/postgres") = require("@rental-os/crm-core/postgres");
   const adapter: typeof import("@rental-os/crm-core/platform-host") = require("@rental-os/crm-core/platform-host");
   const collaboration: typeof import("@rental-os/crm-core/collaboration") = require("@rental-os/crm-core/collaboration");
+  const platformData = createCrmPlatformData<Tx>();
   let connection: ReturnType<typeof createCrmServiceCollaboration<Tx>> | undefined;
   let bound: BoundCrmHost | undefined;
   let memberContext: RentalHostCoreContext | undefined;
@@ -61,7 +62,7 @@ export function prepareCrmHost(lock: Parameters<PrepareCrmHost>[0], handoff: Par
       readPhysical: data.readCrmPhysicalData }, http: core.createCrmHttpContribution(),
     bind(context) {
       if (bound || !handoff) throw new Error("CRM业务绑定须使用唯一协作实例和原事件交接");
-      const host = adapter.composeCrmPlatformHost<Tx>({ ...context, platformData: createCrmPlatformData<Tx>(), automationManifest: fixed.manifest,
+      const host = adapter.composeCrmPlatformHost<Tx>({ ...context, platformData, automationManifest: fixed.manifest,
         async verifyRenewalOn(tx, principal, customerId, check) {
           if (!reviewOn) throw new core.CrmError("denied", "当前宿主未装配续租依据核对");
           try { await reviewOn(tx, principal, customerId, check); }
@@ -86,6 +87,7 @@ export function prepareCrmHost(lock: Parameters<PrepareCrmHost>[0], handoff: Par
     }
   };
   return { setup,
+    bindPlatformData(database) { return adapter.bindCrmPlatformDataClient(database, platformData); },
     connect(binding, input, aiCipher) {
       if (!handoff || !bound || binding !== bound || connection) throw new Error("CRM协作须连接同宿主唯一原绑定");
       connection = collaboration.createCrmServiceCollaboration<Tx>({ ...input, manifest: fixed.manifest, handoff,

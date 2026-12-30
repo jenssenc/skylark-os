@@ -138,3 +138,21 @@ export function memoryConfirmationHash(proof: MemoryConfirmation): string {
     owner: proof.owner, scope: proof.scope, audience: proof.audience, preference: proof.preference, memoryExpiresAt: proof.memoryExpiresAt,
     issuedAt: proof.issuedAt, expiresAt: proof.expiresAt }]);
 }
+
+/** Original C06 validation for host adapters. Fact kinds may be narrowed by
+ * the host; schemas and fingerprints never grant source or content access. */
+export const knowledgePersistenceValidation: Readonly<{
+  id: typeof id; scopeSchema: typeof scopeSchema; documentSourceSchema: typeof documentSourceSchema; factSchema: typeof factSchema;
+  draftInput: typeof draftInput; mutationInput: typeof mutationInput; parse: typeof parse; scopeKey: typeof scopeKey;
+  sameScope: typeof sameScope; actor: typeof actor; authorize: typeof authorize; queueIndex: typeof queueIndex;
+  operationFingerprint: typeof operationFingerprint; visible: typeof visible; assertRecord: typeof assertRecord; validateChunks: typeof validateChunks;
+  persistedKnowledgeChunkSchema: typeof persistedKnowledgeChunkSchema; persistedKnowledgeChunkEvidenceSchema: typeof persistedKnowledgeChunkEvidenceSchema;
+  readKnowledgeChunkEvidence: typeof readKnowledgeChunkEvidence; preferenceSchema: typeof preferenceSchema; confirmationSchema: typeof confirmationSchema;
+  memoryDraftSchema: typeof memoryDraftSchema; knowledgeFailureSchema: typeof knowledgeFailureSchema; knowledgeRecordSchema: typeof knowledgeRecordSchema;
+  parsePersisted: typeof parsePersisted; memoryConfirmationHash: typeof memoryConfirmationHash;
+}> = Object.freeze({
+  id, scopeSchema, documentSourceSchema, factSchema, draftInput, mutationInput, parse, scopeKey, sameScope, actor, authorize, queueIndex,
+  operationFingerprint, visible, assertRecord, validateChunks, persistedKnowledgeChunkSchema, persistedKnowledgeChunkEvidenceSchema,
+  readKnowledgeChunkEvidence, preferenceSchema, confirmationSchema, memoryDraftSchema, knowledgeFailureSchema, knowledgeRecordSchema,
+  parsePersisted, memoryConfirmationHash
+});

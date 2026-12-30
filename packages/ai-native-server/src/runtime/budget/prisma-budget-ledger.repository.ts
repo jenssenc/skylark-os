@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { prismaRuntime } from '@rental-os/platform-server/prisma-runtime';
 import type { Prisma, PrismaClient } from '@prisma/client';
 import type { AiUsageSettingsDraft } from '@rental-os/platform-contracts/ai-usage';
-import { BudgetError, type BudgetPolicy, type BudgetPolicyKey, type BudgetQuote, type BudgetRecord, type BudgetReserveCommand, type BudgetRevalidate, type BudgetTransactionRepository, type BudgetUsageEvidence } from './budget.ports';
+import { BudgetError, type BudgetPolicy, type BudgetPolicyKey, type BudgetQuote, type BudgetRecord, type BudgetReserveCommand, type BudgetReserveRevalidate, type BudgetRevalidate, type BudgetTransactionRepository, type BudgetUsageEvidence } from './budget.ports';
 import { quantityAtoms, sameUnit } from './budget-quantity';
 import { assertPlatformCreditLimit } from './platform-credit-limit';
 import { assertByokMeterLimits, byokMeterScene } from './byok-usage-meter';
@@ -24,6 +24,8 @@ type Tx = Parameters<Parameters<PrismaClient['$transaction']>[0]>[0];
 type LedgerMutation = 'reserve' | 'dispatch' | 'settle' | 'release' | 'unknown' | 'reconcile';
 export interface BudgetLedgerTransactionHooks {
   collaborationBudget?: AiCollaborationModelBudgetParticipant;
+  /** Additional host control, inside the original Task lock, before a new dispatch stamp. */
+  assertDispatch?(tx: Tx, target: Pick<BudgetRecord, 'scopeId' | 'actorId' | 'association'>): Promise<void>;
   beginSettings(tx: Tx, key: BudgetPolicyKey, settings: AiUsageSettingsDraft, operation?: BudgetSettingsOperation):
     Promise<{ revalidate(): Promise<void>; close(): void;
       /** Covers the same request, settings authority, scope and configuration on this Native. */
@@ -403,13 +405,13 @@ export class PrismaBudgetLedgerRepository implements BudgetTransactionRepository
     return { used, concurrent, runCalls: BigInt(runCalls) };
   }
 
-  async reserve(quote: BudgetQuote, command: BudgetReserveCommand, identityHash: string, revalidate: BudgetRevalidate) {
+  async reserve(quote: BudgetQuote, command: BudgetReserveCommand, identityHash: string, revalidate: BudgetReserveRevalidate) {
     quote = structuredClone(quote);
     command = structuredClone(command);
     quantityAtoms(quote.quantity);
     assertBudgetPolicyBinding(quote, command.sceneCode);
     const consumer = quote.consumerScope;
-    const recheck = (tx: Tx) => revalidate(this.hooks.nativeAuthorization ? tx : undefined);
+    const recheck = (tx: Tx) => revalidate(this.hooks.nativeAuthorization ? tx : undefined, tx);
     const tenantId = quote.association.scope.kind === 'platform' ? null : quote.association.scope.tenantId;
     const workspaceId = quote.association.scope.kind === 'workspace' ? quote.association.scope.workspaceId : null;
     const requestHash = hash({ identityHash, association: quote.association, callId: quote.callId, sceneCode: quote.sceneCode, model: quote.model, actorId: quote.actorId, consumerScope: quote.consumerScope, quantity: quote.quantity, policies: quote.policies, evidenceHash: quote.evidenceHash, expiresAt: quote.expiresAt.toISOString() });
@@ -602,6 +604,8 @@ const originalWork = async () => {
         const now = this.clock();
         if (!(now instanceof Date) || !Number.isFinite(now.getTime()) || current.status !== 'reserved' || current.dispatched
           || current.expiresAt <= now) throw new BudgetError('UNAVAILABLE');
+        await this.hooks.assertDispatch?.(tx, { scopeId: current.scopeId, actorId: current.actorId,
+          association: structuredClone(current.association) });
         if (current.reserved.unit === 'money') await assertTaskMoneyLimit(tx, {
           association: current.association, actorId: current.actorId, sceneCode: current.sceneCode,
           consumerScope: { scopeId: current.scopeId, scopeKind: current.scopeKind, sceneCode: current.sceneCode },

@@ -116,7 +116,8 @@ const collaborationCores = new Map([['rental', 'packages/rental-core'], ['crm', 
 const collaborationAdapters = Object.freeze([
   Object.freeze({ id: 'crm', module: 'crm-collaboration-core', selection: 'crm-host-selection' }),
   Object.freeze({ id: 'crm', module: 'crm-collaboration-ai', selection: 'rental-collaboration-ai-main' }),
-  Object.freeze({ id: 'multimodal', module: 'multimodal-core', selection: 'multimodal-host-selection' })
+  Object.freeze({ id: 'multimodal', module: 'multimodal-core', selection: 'multimodal-host-selection' }),
+  Object.freeze({ id: 'multimodal', module: 'multimodal-collaboration-ai', selection: 'rental-collaboration-ai-main' })
 ]);
 const rentalActivationProjects = Object.freeze([
   'packages/platform-client-contracts/tsconfig.json',
@@ -136,6 +137,10 @@ const activationHosts = Object.freeze({
       'apps/crm-api/tsconfig.rental-collaboration-ai.json']), ordinaryEntry: 'apps/crm-api/dist-collaboration/rental-collaboration-main.js',
     ordinaryProjects: Object.freeze([...ordinaryProjects, 'apps/crm-api/tsconfig.rental-collaboration.json']) })
 });
+// 固定候选两次选择以同一个冻结配置核对，CRM 选装组合不能每次构造新对象。
+const crmCollaborationHost = Object.freeze({ ...activationHosts.collaboration,
+  projects: Object.freeze([...rentalActivationProjects, 'packages/crm-ai-adapters/tsconfig.json',
+    'apps/crm-api/tsconfig.rental-collaboration-ai.json']) });
 const publicAiWorkspace = 'packages/ai-native-data';
 const activationWebPackages = Object.freeze(['packages/platform-admin', 'packages/rental-legacy-ai-admin', 'packages/ai-native-admin']);
 
@@ -188,10 +193,7 @@ function selectActivationHost(cores) {
   if (!ids.includes('rental') || new Set(ids).size !== ids.length || ids.some(id => !collaborationCores.has(id)))
     throw Error('公共 AI 缺少能保留全部原 Core 的固定宿主');
   if (ids.length === 1) return activationHosts.rental;
-  if (ids.includes('crm')) return Object.freeze({ ...activationHosts.collaboration,
-    projects: Object.freeze([...rentalActivationProjects, 'packages/crm-ai-adapters/tsconfig.json',
-      'apps/crm-api/tsconfig.rental-collaboration-ai.json']) });
-  return activationHosts.collaboration;
+  return ids.includes('crm') ? crmCollaborationHost : activationHosts.collaboration;
 }
 
 /** 复用原 npm workspace 链接，公共数据 SDK 开发别名仍指向同一正式包。 */

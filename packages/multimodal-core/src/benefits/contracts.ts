@@ -50,14 +50,26 @@ export const ClaimCoupon = z.object({ operationId: Id, ruleId: Id, customerId: I
 export const RevokeCoupon = z.object({ operationId: Id, expectedRevision: Revision, evidence: BillingEvidence }).strict();
 
 export const BenefitAllocation = z.object({ couponId: Id, lineId: z.string().min(1).max(80), gross: BillingMoney }).strict();
-export const BenefitPreviewSchema = z.object({ tenantId: UserId, enterpriseId: Id, quoteId: Id, quoteRevision: Revision, customerId: Id,
+export const BenefitPreviewSchema: z.ZodObject<{
+  tenantId: typeof UserId; enterpriseId: typeof Id; quoteId: typeof Id; quoteRevision: typeof Revision; customerId: typeof Id;
+  basisFingerprint: z.ZodString; calculation: typeof BillingCalculationSchema;
+  couponSnapshots: z.ZodArray<typeof CouponIssueSchema>; allocations: z.ZodArray<typeof BenefitAllocation>;
+  lines: z.ZodArray<z.ZodObject<{
+    lineId: z.ZodString; original: typeof BillingTotals; discountGross: typeof BillingMoney; discounted: typeof BillingTotals;
+  }, "strict">>;
+  original: typeof BillingTotals; discountGross: typeof BillingMoney; discounted: typeof BillingTotals;
+}, "strict"> = z.object({ tenantId: UserId, enterpriseId: Id, quoteId: Id, quoteRevision: Revision, customerId: Id,
   basisFingerprint: z.string().regex(/^[0-9a-f]{64}$/),
   calculation: BillingCalculationSchema, couponSnapshots: z.array(CouponIssueSchema).max(20), allocations: z.array(BenefitAllocation).max(2000),
   lines: z.array(z.object({ lineId: z.string(), original: BillingTotals, discountGross: BillingMoney, discounted: BillingTotals }).strict()).max(100),
   original: BillingTotals, discountGross: BillingMoney, discounted: BillingTotals }).strict();
 export type BenefitPreview = z.infer<typeof BenefitPreviewSchema>;
 export const PreviewBenefits = z.object({ quoteId: Id, couponIds: z.array(Id).max(20) }).strict();
-export const BenefitReservationSchema = z.object({ ...stamp, quoteId: Id, quoteRevision: Revision, customerId: Id,
+export const BenefitReservationSchema: z.ZodObject<typeof stamp & {
+  quoteId: typeof Id; quoteRevision: typeof Revision; customerId: typeof Id;
+  state: z.ZodEnum<["reserved", "consumed", "released"]>; validUntil: z.ZodString; snapshot: typeof BenefitPreviewSchema;
+  orderId: z.ZodNullable<typeof Id>; orderKind: z.ZodNullable<z.ZodEnum<["transport", "service"]>>; evidence: typeof BillingEvidence;
+}, "strict"> = z.object({ ...stamp, quoteId: Id, quoteRevision: Revision, customerId: Id,
   state: z.enum(["reserved", "consumed", "released"]), validUntil: z.string().datetime(), snapshot: BenefitPreviewSchema,
   orderId: Id.nullable(), orderKind: z.enum(["transport", "service"]).nullable(), evidence: BillingEvidence }).strict();
 export type BenefitReservation = z.infer<typeof BenefitReservationSchema>;
@@ -67,7 +79,9 @@ export const BenefitReturnSchema = z.object({ ...stamp, reservationId: Id, order
   allocations: z.array(BenefitAllocation).max(2000),
   restoredCouponIds: z.array(Id).max(20), evidence: BillingEvidence }).strict();
 export type BenefitReturn = z.infer<typeof BenefitReturnSchema>;
-export const BenefitReservationViewSchema = z.object({ reservation: BenefitReservationSchema, returns: z.array(BenefitReturnSchema) }).strict();
+export const BenefitReservationViewSchema: z.ZodObject<{
+  reservation: typeof BenefitReservationSchema; returns: z.ZodArray<typeof BenefitReturnSchema>;
+}, "strict"> = z.object({ reservation: BenefitReservationSchema, returns: z.array(BenefitReturnSchema) }).strict();
 
 export const PointsGrantSchema = z.object({ ...stamp, ruleId: Id, ruleCode: fields.code, rule: PointsRuleSchema, customerId: Id, userId: UserId,
   suggestionId: Id, granted: Points, available: Points, spent: Points, expired: Points, revoked: Points, recoverable: Points,

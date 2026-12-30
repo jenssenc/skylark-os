@@ -18,9 +18,9 @@ import { AI_RETENTION_POLICY } from './retention-policy';
 import { logRetentionPage, retentionCandidate } from './retention-page-observation';
 import { AiRetentionUnknown, aiRetentionReceiptSchema, aiRetentionReceiptsSchema } from './retention-receipt';
 import type { createAiTaskBodyErasure } from './task-body-erasure';
-import { AI_BODY_STORAGE_KINDS, protectAiBodyStorageRows, type AiBodyStorageCursor } from './prisma-ai-body-storage';
+import { AI_BODY_STORAGE_KINDS, createAiBodyStorageHost, protectAiBodyStorageRows, type AiBodyStorageCursor } from './prisma-ai-body-storage';
 import { retentionPublicKeyHash } from './retention-restore';
-import { platformRetentionKinds, requirePlatformRestorePermit, signPlatformRetentionManifest,
+import { createPlatformRetentionRestoreHost, platformRetentionKinds, requirePlatformRestorePermit, signPlatformRetentionManifest,
   type AiPlatformRetentionRestorePermit } from './platform-retention-restore';
 
 const id = z.string().min(1).max(191).regex(/^[A-Za-z0-9][A-Za-z0-9._:-]*$/u);
@@ -52,8 +52,16 @@ export interface PlatformRetentionHost {
     currentUser?(): Promise<SystemUserRow> } | undefined>;
   eraseTaskBodies: ReturnType<typeof createAiTaskBodyErasure>['erasePlatformTaskBodies'];
 }
-export class PlatformRetentionOperations {
-  constructor(private readonly db: PrismaClient, private readonly identity: PlatformRetentionIdentity,
+type RetentionBinding = {
+  requirePermit: typeof requirePlatformRestorePermit;
+  protectRows: typeof protectAiBodyStorageRows;
+};
+
+/** The host selects a body view and a private permit registry together. Neither
+ * a request nor a transaction participant can replace that pair. */
+class BoundPlatformRetentionOperations {
+  constructor(private readonly binding: RetentionBinding,
+    private readonly db: PrismaClient, private readonly identity: PlatformRetentionIdentity,
     private readonly host: PlatformRetentionHost, private readonly clock: () => Date = () => new Date(), private readonly restoreKeyHash?: string) {}
 
   private now() { const value = this.clock(); if (!(value instanceof Date) || !Number.isFinite(value.getTime())) throw unavailable(); return value; }
@@ -191,7 +199,7 @@ export class PlatformRetentionOperations {
   }
   async erase(kind: Kind, resourceId: string, restore?: AiPlatformRetentionRestorePermit) {
     kindSchema.parse(kind); id.parse(resourceId);
-    const before = await this.current(true), expected = restore && requirePlatformRestorePermit(restore, this.restoreKeyHash,
+    const before = await this.current(true), expected = restore && this.binding.requirePermit(restore, this.restoreKeyHash,
       before.scopeId, this.now()).tombstones.find(item => item.kind === kind && item.resourceId === resourceId)?.targetHash;
     if (restore && !expected) throw denied();
     let attempted = false, committed = false;
@@ -268,7 +276,7 @@ export class PlatformRetentionOperations {
         z.object({ recordId: id, revision: z.number().int().min(1).max(4294967294) }).strict()
       ]).optional() }).strict().parse(structuredClone(value));
     const before = await this.current(true);
-    return protectAiBodyStorageRows(this.db, { ...command, after: command.after as AiBodyStorageCursor | undefined,
+    return this.binding.protectRows(this.db, { ...command, after: command.after as AiBodyStorageCursor | undefined,
       scopeId: before.scopeId, tenantId: null, workspaceId: null, check: () => this.check(before, true),
       withAuthority: (tx, protect) => this.inTransaction(tx, before, protect) });
   }
@@ -294,7 +302,7 @@ export class PlatformRetentionOperations {
       tombstones: rows.map(row => ({ kind: row.kind, resourceId: row.resourceId, targetHash: row.targetHash })) }, privateKey);
   }
   async reapplyRestore(permit: AiPlatformRetentionRestorePermit, attestation?: { database: string; privateKey: KeyObject }) {
-    const before = await this.current(true), manifest = requirePlatformRestorePermit(permit, this.restoreKeyHash, before.scopeId, this.now());
+    const before = await this.current(true), manifest = this.binding.requirePermit(permit, this.restoreKeyHash, before.scopeId, this.now());
     const results = [];
     for (const item of manifest.tombstones) { const result = await this.erase(item.kind, item.resourceId, permit);
       if (result.state !== 'erased') throw unavailable(); results.push(result); }
@@ -310,4 +318,23 @@ export class PlatformRetentionOperations {
       policyVersion: AI_RETENTION_POLICY.version });
     return { ...observation, certificate: { payload, signature: sign(null, Buffer.from(payload), attestation.privateKey).toString('base64') } };
   }
+}
+
+const publicBinding = Object.freeze({ requirePermit: requirePlatformRestorePermit, protectRows: protectAiBodyStorageRows });
+export class PlatformRetentionOperations extends BoundPlatformRetentionOperations {
+  constructor(db: PrismaClient, identity: PlatformRetentionIdentity, host: PlatformRetentionHost,
+    clock?: () => Date, restoreKeyHash?: string) {
+    super(publicBinding, db, identity, host, clock, restoreKeyHash);
+  }
+}
+
+/** Mint a separate verifier even when two hosts share the same signing key. */
+export function createPlatformRetentionBinding(storageMarker: symbol) {
+  const { protectAiBodyStorageRows: protectRows } = createAiBodyStorageHost(storageMarker);
+  const restore = createPlatformRetentionRestoreHost();
+  const binding = Object.freeze({ requirePermit: restore.requirePermit, protectRows });
+  const Operations: typeof PlatformRetentionOperations = class extends BoundPlatformRetentionOperations {
+    constructor(...args: ConstructorParameters<typeof PlatformRetentionOperations>) { super(binding, ...args); }
+  };
+  return Object.freeze({ ...restore, PlatformRetentionOperations: Operations });
 }

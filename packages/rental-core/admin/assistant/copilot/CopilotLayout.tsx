@@ -1,6 +1,7 @@
 import { useRentalAssistant } from "../host";
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode, type SyntheticEvent } from 'react';
-import { ContextMenu } from '@animate-ui/react/primitives/base-ui/context-menu';
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { WorkspaceContextMenu } from '@rental-os/platform-admin/shell';
+import { AnimatedIcon, Button, Modal, Select } from '@rental-os/platform-admin/ui';
 import { ArrowUp, FileText, PanelRightClose, Plus, RotateCcw, ShieldCheck, Square, X } from 'lucide-react';
 import Markdown from 'react-markdown';
 import { AI_CONVERSATION_DRAFT_VERSION, formatRentalMoney } from '@rental-os/shared';
@@ -12,7 +13,6 @@ import { useLocale } from "@rental-os/platform-admin/locale";
 import { safeDisplayText } from "@rental-os/rental-legacy-ai-admin/source/ai-native/safe-display";
 import { VisibleObservationHost, useVisibleObservationHost } from "@rental-os/rental-legacy-ai-admin/source/ai-native/VisibleObservationHost";
 import { VisibleObservationBoundary } from "@rental-os/rental-legacy-ai-admin/source/ai-native/VisibleObservationBoundary";
-import { AnimatedIcon, Button, Modal, Select } from "@rental-os/platform-admin/ui";
 import { useCopilot, ORDER_QUESTIONS, type CopilotTurn } from './CopilotProvider';
 import type { OrderQuestion } from './copilot-order-session';
 import { readTarget, readRecord, type CopilotRecord } from './context';
@@ -26,7 +26,8 @@ import './copilot.css';
 export function CopilotLayout({ children, header, suspended = false }: { children: ReactNode; header?: ReactNode; suspended?: boolean }) {
   const copilot = useCopilot(), { t } = useLocale(), location = useLocation(), { pathname } = location;
   const [menuOpen, setMenuOpen] = useState(false), [target, setTarget] = useState<CopilotRecord[]>([]), [narrow, setNarrow] = useState(false);
-  const root = useRef<HTMLDivElement>(null), content = useRef<HTMLDivElement>(null);
+  const root = useRef<HTMLDivElement>(null);
+  const [content, setContent] = useState<HTMLDivElement | null>(null);
   const shown = Boolean(copilot?.open && !suspended && copilot.available);
   useLayoutEffect(() => {
     const node = root.current;
@@ -35,37 +36,32 @@ export function CopilotLayout({ children, header, suspended = false }: { childre
     measure(); const observer = new ResizeObserver(measure); observer.observe(node);
     return () => observer.disconnect();
   }, []);
-  useEffect(() => { setMenuOpen(false); }, [pathname, suspended]);
+  const menuEnabled = !suspended && !!copilot?.available && !(shown && narrow);
+  useLayoutEffect(() => { setMenuOpen(false); setTarget([]); }, [pathname, menuEnabled]);
   useEffect(() => { if (suspended && copilot?.open) copilot.close(); }, [suspended, copilot?.open]);
   useEffect(() => { if (narrow && navigationTarget(location.state, pathname)) copilot?.close(); }, [location.key, narrow]);
-  const capture = (event: SyntheticEvent) => {
-    const items = !suspended && copilot?.available ? readTarget(event.target, pathname) : [];
-    if (!items.length) {
-      // Also stops the primitive's document bubbling listener, preserving native menus.
-      event.stopPropagation(); return;
-    }
+  const captureTarget = (node: EventTarget | null) => {
+    const items = menuEnabled ? readTarget(node, pathname) : [];
+    if (!items.length) return false;
     setTarget(items);
+    return true;
   };
   return <div ref={root} className={`copilot-host${shown ? ' is-open' : ''}${narrow ? ' is-sheet' : ''}`}>
     <CopilotNavigation />
-    <ContextMenu.Root open={menuOpen} onOpenChange={next => setMenuOpen(next)}>
-      <ContextMenu.Trigger render={<div className="asp-page-column" ref={content} inert={shown && narrow || undefined} />}
-        onContextMenuCapture={capture} onTouchStartCapture={capture}>
-        {header}{children}
-      </ContextMenu.Trigger>
-      <ContextMenu.Portal><ContextMenu.Positioner className="copilot-menu-positioner" sideOffset={5} collisionPadding={8}>
-        <ContextMenu.Popup className="copilot-menu" aria-label={t('Copilot 上下文操作')}>
-          <div className="copilot-menu-label">{target.length > 1 ? t('已选 {count} 条记录', { count: target.length }) : target[0]?.label}</div>
-          <ContextMenu.Item className="copilot-menu-item" data-sound="press" onClick={() => copilot?.add(target, true)}><AnimatedIcon name="ai" />{t('询问 Copilot')}</ContextMenu.Item>
-          <ContextMenu.Item className="copilot-menu-item" data-sound="press" onClick={() => copilot?.add(target)}><Plus size={16} />{t('添加到 Copilot')}</ContextMenu.Item>
-        </ContextMenu.Popup>
-      </ContextMenu.Positioner></ContextMenu.Portal>
-    </ContextMenu.Root>
+    <WorkspaceContextMenu contentRef={setContent} inert={shown && narrow} docked={shown && !narrow} captureTarget={captureTarget}
+      open={menuEnabled && menuOpen && target.length > 0} onOpenChange={setMenuOpen} label={t('Copilot 上下文操作')}
+      summary={target.length > 1 ? t('已选 {count} 条记录', { count: target.length }) : target[0]?.label}
+      items={[
+        { key: 'ask', label: t('询问 Copilot'), icon: <AnimatedIcon name="ai" />, onSelect: () => copilot?.add(target, true) },
+        { key: 'add', label: t('添加到 Copilot'), icon: <Plus size={16} />, onSelect: () => copilot?.add(target) },
+      ]}>
+      {header}{children}
+    </WorkspaceContextMenu>
     {shown && narrow && <div className="asp-scrim" aria-hidden="true" onClick={copilot?.close} />}
     <div className="asp-dock" inert={!shown || undefined} aria-hidden={!shown || undefined}><div className="asp-dock-inner ai-side-panel">
       {copilot && <VisibleObservationHost surface="server_conversation" scopeKey={copilot.observationScope}
         current={() => shown && copilot.observationCurrent()}>
-        <CopilotPanel narrow={narrow} open={shown} background={content.current} />
+        <CopilotPanel narrow={narrow} open={shown} background={content} />
       </VisibleObservationHost>}
     </div></div>
   </div>;
@@ -117,7 +113,8 @@ function CopilotPanel({ narrow, open, background }: { narrow: boolean; open: boo
   }, [open, narrow, background, copilot.close]);
   const send = (text = copilot.draft) => copilot.send(text, locale === 'en-US');
   const prepareCurrent = (label: string) => {
-    const candidates = document.querySelectorAll<HTMLElement>('.copilot-host .asp-page-column [data-copilot-config], .copilot-host .asp-page-column [data-copilot-detail]');
+    if (!background) return;
+    const candidates = background.querySelectorAll<HTMLElement>('[data-copilot-config], [data-copilot-detail]');
     const records = Array.from(candidates).map(node => readRecord(node, pathname)).filter((record): record is CopilotRecord => Boolean(record));
     if (!records.length) return;
     copilot.add(records); copilot.send(label, locale === 'en-US', records);

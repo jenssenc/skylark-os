@@ -6,6 +6,8 @@ import type { CoreManifest } from '@rental-os/core-contracts';
 import { AI_TOOL_DRAFT_VERSION, AI_TEXT_MODEL_STEP_CODE } from '@rental-os/platform-contracts/ai-task';
 import { AI_ORIGINAL_TASK_PLAN_ARTIFACT_RENDERER } from '@rental-os/platform-contracts/ai-task-plan';
 import { RENTAL_CORE_ID, RENTAL_CORE_VERSION } from './core-identity';
+import { RENTAL_STANDARD_AI_SCENES } from './ai-task-results';
+export { RENTAL_STANDARD_AI_SCENES } from './ai-task-results';
 
 export const RENTAL_AI_SCOPE_POLICIES = ['rental.current-workspace', 'rental.original-order'] as const;
 export const RENTAL_STANDARD_AI_ENTRY = 'dist/ai.js' as const;
@@ -21,11 +23,6 @@ export const RENTAL_AGENT_DIRECTORY = defineCoreAgentDirectory({
 });
 export const RENTAL_STANDARD_AI_PRESET_IDS = ['orders', 'opening', 'quote'] as const;
 export type RentalStandardAiPresetId = typeof RENTAL_STANDARD_AI_PRESET_IDS[number];
-export const RENTAL_STANDARD_AI_SCENES = Object.freeze({
-  orders: Object.freeze({ code: 'order_explanation', version: '1' }),
-  opening: Object.freeze({ code: 'opening_diagnosis', version: '1' }),
-  quote: Object.freeze({ code: 'quote_clarification', version: '1' }),
-});
 export const RENTAL_STANDARD_AI_PRESET_TOOLS = Object.freeze({
   orders: Object.freeze(['rental.order.explain', AI_TEXT_MODEL_STEP_CODE] as const),
   opening: Object.freeze(['tenant.opening.diagnose', AI_TEXT_MODEL_STEP_CODE] as const),

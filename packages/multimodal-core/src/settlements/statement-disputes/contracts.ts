@@ -21,10 +21,16 @@ export const StatementDisputeRecord = z.object({ id: SettlementId, tenantId: Pla
   acceptedSourceFingerprint: Fingerprint.nullable(), result: z.object({ original: StatementSchema, replacement: StatementSchema.nullable(), handledBy: StatementDisputeActor }).strict().nullable(),
   lastOperationId: SettlementId, createdBy: PlatformId, updatedBy: PlatformId, createdAt: z.string().datetime(), updatedAt: z.string().datetime() }).strict();
 export type StatementDisputeRecord = z.infer<typeof StatementDisputeRecord>;
-export const StatementDisputeEvent = z.object({ statementId: SettlementId, revision: Revision, operationId: SettlementId,
+export const StatementDisputeEvent: z.ZodObject<{
+  statementId: typeof SettlementId; revision: typeof Revision; operationId: typeof SettlementId;
+  action: typeof StatementDisputeAction; evidence: typeof BillingEvidence; record: typeof StatementDisputeRecord;
+}, "strict"> = z.object({ statementId: SettlementId, revision: Revision, operationId: SettlementId,
   action: StatementDisputeAction, evidence: BillingEvidence, record: StatementDisputeRecord }).strict();
 export type StatementDisputeEvent = z.infer<typeof StatementDisputeEvent>;
-export const StatementDisputeReceipt = z.object({ operationId: SettlementId, tenantId: PlatformId, enterpriseId: SettlementId,
+export const StatementDisputeReceipt: z.ZodObject<{
+  operationId: typeof SettlementId; tenantId: typeof PlatformId; enterpriseId: typeof SettlementId;
+  action: typeof StatementDisputeAction; record: typeof StatementDisputeRecord;
+}, "strict"> = z.object({ operationId: SettlementId, tenantId: PlatformId, enterpriseId: SettlementId,
   action: StatementDisputeAction, record: StatementDisputeRecord }).strict();
 export type StatementDisputeReceipt = z.infer<typeof StatementDisputeReceipt>;
 export const StoredStatementDisputeReceipt = StatementDisputeReceipt.extend({ actorId: PlatformId, audience: z.enum(["operator", "client"]),
@@ -57,7 +63,10 @@ export const StatementDisputeProjection = StatementDisputeRecord.omit({ basis: t
 }).strict();
 export type StatementDisputeProjection = z.infer<typeof StatementDisputeProjection>;
 export const StatementDisputePublicReceipt = StatementDisputeReceipt.omit({ record: true }).extend({ record: StatementDisputeProjection }).strict();
-export const StatementDisputeReceiptLookup = z.discriminatedUnion("status", [
+export const StatementDisputeReceiptLookup: z.ZodDiscriminatedUnion<"status", [
+  z.ZodObject<{ status: z.ZodLiteral<"unavailable"> }, "strict">,
+  z.ZodObject<{ status: z.ZodLiteral<"recorded">; receipt: typeof StatementDisputePublicReceipt }, "strict">
+]> = z.discriminatedUnion("status", [
   z.object({ status: z.literal("unavailable") }).strict(),
   z.object({ status: z.literal("recorded"), receipt: StatementDisputePublicReceipt }).strict()
 ]);

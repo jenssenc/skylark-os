@@ -7,6 +7,7 @@ import { AI_TASK_DRAFT_VERSION, type AiTaskEventDraft, type AiStepStatusDraft } 
 import type { AiExecutionContext } from '@rental-os/platform-contracts/ai-gateway';
 import { requestFingerprint } from "@rental-os/platform-contracts/request-fingerprint";
 import { aiTaskAccessFromContext, AiTaskRepositoryError } from "./task-persistence.repository";
+import { customerOnlyClientTaskAccess } from './task-owner-access';
 import { isAiStepExecutionContext } from "../execution-context-validation";
 
 const id = z.string().min(1).max(191).regex(/^[A-Za-z0-9][A-Za-z0-9._:-]*$/u);
@@ -67,6 +68,19 @@ export class AiStepRegistrationCommitUnknownError extends Error {
 
 /** Creates PENDING/NONE metadata, never a business action or a dispatch permit. */
 export class TaskStepRegistrationRepository {
+  #ownerAccess = aiTaskAccessFromContext;
+
+  /** The independent host keeps customer-only clients in all three rechecks.
+   * Its two-argument registration never borrows a caller-supplied Native. */
+  static forCustomerClient(...args: ConstructorParameters<typeof TaskStepRegistrationRepository>) {
+    const repository = new TaskStepRegistrationRepository(...args);
+    repository.#ownerAccess = customerOnlyClientTaskAccess;
+    return Object.freeze({
+      register: (value: unknown, existingOnly = false) => repository.register(value, existingOnly),
+      readReplay: (value: unknown) => repository.readReplay(value),
+    });
+  }
+
   constructor(
     private readonly db: Pick<PrismaClient, "$transaction">,
     private readonly authority: AiStepRegistrationAuthority,
@@ -87,7 +101,7 @@ export class TaskStepRegistrationRepository {
       const grant = historical ? originalGrantSchema.parse(structuredClone(await this.authority.resolveOriginal!(structuredClone(input), tx)))
         : grantSchema.parse(structuredClone(await this.authority.resolve(structuredClone(input), this.nativeScope ? tx : undefined)));
       if (!isAiStepExecutionContext(grant.context) || this.admitsTool(grant.toolCode, grant.toolVersion) !== true) throw denied();
-      const access = aiTaskAccessFromContext(grant.context, input.taskId, this.clock());
+      const access = this.#ownerAccess(grant.context, input.taskId, this.clock());
       if (grant.taskId !== input.taskId || grant.registrationRef !== input.registrationRef
         || grant.registrationAllowed && Date.parse(grant.expiresAt) <= access.now.getTime()) throw denied();
       const { context, ...evidence } = grant;
@@ -110,7 +124,7 @@ export class TaskStepRegistrationRepository {
       const context = await this.readAuthority!.resolve({ ...input, expectedTaskRevision: receipt.taskRevision,
         lease: { ...input.lease, revision: runRevision }, stepId: receipt.stepId, expectedStepRevision: receipt.stepRevision }, native);
       if (!isAiStepExecutionContext(context)
-        || aiTaskAccessFromContext(context, input.taskId, this.clock()).bindingKey !== initial.access.bindingKey) throw denied();
+        || this.#ownerAccess(context, input.taskId, this.clock()).bindingKey !== initial.access.bindingKey) throw denied();
     };
     const verifyCurrent = async (tx: Prisma.TransactionClient) => {
       // Original evidence shares the owning read transaction. A second snapshot
@@ -228,7 +242,7 @@ export class TaskStepRegistrationRepository {
         if (!this.readAuthority) throw denied();
         const context = structuredClone(await this.readAuthority.resolve(structuredClone(input), this.nativeScope ? tx : undefined));
         if (!isAiStepExecutionContext(context)) throw denied();
-        const access = aiTaskAccessFromContext(context, input.taskId, this.clock());
+        const access = this.#ownerAccess(context, input.taskId, this.clock());
         if (access.bindingKey !== initial.access.bindingKey) throw denied();
         const { requestId: _, authorizedAt: __, ...identity } = context;
         return { access, digest: requestFingerprint(identity) };

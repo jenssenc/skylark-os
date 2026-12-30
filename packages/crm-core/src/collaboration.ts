@@ -97,10 +97,10 @@ export function createCrmServiceCollaboration<Tx extends PlatformCoreTransaction
     work: (context: CrmTimelineContext) => Promise<T>): Promise<T> =>
     input.timeline.execution.join(tx, { principal: principal(actor), action, purpose, authentication: "automation" }, work).catch(denied);
   async function event(tx: Tx, tenantId: string, id: string): Promise<CoreEventEnvelope> {
-    const rows = await crmPlatformData(tx).readAutomationEvent2<Array<{ envelope: unknown }>>([tenantId, id]);
+    const rows = await crmPlatformData(tx).readAutomationEvent2([tenantId, id]);
     if (rows.length !== 1) throw new ForbiddenException("协作原事件不可用");
     const value = CoreEventEnvelopeSchema.parse(parseAutomationJson(rows[0].envelope));
-    if (value.tenantId !== tenantId) throw new ForbiddenException("协作原事件不属于当前租户");
+    if (value.tenantId !== tenantId || value.id !== id) throw new ForbiddenException("协作原事件与当前租户或事件编号不符");
     return value;
   }
   const actorOf = (request: CrmTimelineRequest): AutomationActor => ({ tenantId: request.principal.tenantId, userId: request.principal.subjectId, audience: "operator" });
@@ -283,7 +283,7 @@ export function createCrmServiceCollaboration<Tx extends PlatformCoreTransaction
       const value = await event(tx, principal.tenantId, id);
       if (value.coreId !== CRM_CORE_ID || value.type !== "service.recorded" || value.version !== 1)
         throw new ForbiddenException("不是原CRM服务记录事件");
-      const originals = await crmPlatformData(tx).readAutomationEvent3<Array<{ fingerprint: string; receiptReference: string | null }>>([principal.tenantId, id]);
+      const originals = await crmPlatformData(tx).readAutomationEvent3([principal.tenantId, id]);
       if (originals.length !== 1 || requestFingerprint(value) !== originals[0].fingerprint) throw new ForbiddenException("CRM原事件已不一致");
       await ownAuthority.confirm(tx, value, originals[0].receiptReference);
       return input.serviceReads!.withCustomer(tx, { tenantId: principal.tenantId, userId: principal.ownerUserId }, value.object.objectId, purpose, async () => {

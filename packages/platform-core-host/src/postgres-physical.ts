@@ -41,6 +41,18 @@ type CatalogSnapshot = {
   extraConstraints: number | bigint;
 };
 
+// 每份迁移预期只保留上一份已核实的目录材料。传输摘要覆盖完整快照（含枚举、索引属性等），
+// 不能用只含五组行的对外摘要代替。命中后仍按本次调用的预期逐项比对，不保存准入结论。
+const catalogues = new WeakMap<readonly PostgresTableShape[], {
+  digest: string; parsed: CatalogSnapshot; sha256: string;
+}>();
+
+// 宿主在同一事务内锁表时只使用本次查询的目标表。其他绑定值（例如传输摘要）不参与锁表。
+const queryTables = new WeakMap<object, readonly string[]>();
+export function postgresPhysicalQueryTables(query: object): readonly string[] | undefined {
+  return queryTables.get(query);
+}
+
 // 每个声明最多保留一对已匹配的 CHECK 原文。每次先读当前目录，再核原文和验证状态。
 type ExpectedCheck = PostgresTableShape["checks"][number];
 const matchedChecks = new WeakMap<ExpectedCheck, { expected: string; observed: string }>();
@@ -67,8 +79,11 @@ export async function readPostgresPhysicalData(database: Pick<CoreHostSqlTransac
   expected: readonly PostgresTableShape[], version: string): Promise<CorePhysicalDataObservation | undefined> {
   const tableNames = expected.map(table => table.name);
   if (!tableNames.length || new Set(tableNames).size !== tableNames.length) throw new Error("物理平台检查须有唯一的实际表名");
-  // 以文本传输整份快照，避免 Prisma 在跨引擎传递时逐字段反序列化、再编码同一份 JSON。
-  const snapshotRows = await database.$queryRaw<Array<{ snapshot: CatalogSnapshot | string }>>(sql`
+  const previous = catalogues.get(expected);
+  // PG17 仍在同一条语句中读取全部目录。字节相同时只回传摘要，变化时返回本次完整快照。
+  const projection = previous ? sql`CASE WHEN pg_catalog.sha256(pg_catalog.convert_to(snapshot, 'UTF8'))
+    = pg_catalog.decode(${previous.digest}, 'hex') THEN ${previous.digest}::text ELSE snapshot END` : sql`snapshot`;
+  const query = sql`
     WITH target_tables AS (
       SELECT c.oid, c.relname
       FROM pg_catalog.pg_class c
@@ -85,7 +100,12 @@ export async function readPostgresPhysicalData(database: Pick<CoreHostSqlTransac
         i.indclass, i.indcollation, i.indoption
       FROM target_tables t
       JOIN pg_catalog.pg_index i ON i.indrelid = t.oid
-    )
+    ), target_columns AS MATERIALIZED (
+      SELECT a.attrelid, a.attnum, a.attname, a.atttypid, a.atttypmod, a.attnotnull,
+        a.attidentity, a.attgenerated, a.attcollation, t.relname
+      FROM target_tables t
+      JOIN pg_catalog.pg_attribute a ON a.attrelid = t.oid AND a.attnum > 0 AND NOT a.attisdropped
+    ), current_catalogue AS MATERIALIZED (
     SELECT json_build_object(
       'tables', COALESCE((
         SELECT json_agg(q) FROM (
@@ -96,14 +116,13 @@ export async function readPostgresPhysicalData(database: Pick<CoreHostSqlTransac
       ), '[]'::json),
       'columns', COALESCE((
         SELECT json_agg(q) FROM (
-          SELECT t.relname AS "tableName", a.attname AS "name",
+          SELECT a.relname AS "tableName", a.attname AS "name",
             pg_catalog.format_type(a.atttypid, a.atttypmod) AS "type",
             (NOT a.attnotnull) AS "nullable",
             pg_catalog.pg_get_expr(d.adbin, d.adrelid) AS "defaultValue"
-          FROM target_tables t
-          JOIN pg_catalog.pg_attribute a ON a.attrelid = t.oid AND a.attnum > 0 AND NOT a.attisdropped
-          LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid = t.oid AND d.adnum = a.attnum
-          ORDER BY t.relname, a.attnum
+          FROM target_columns a
+          LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+          ORDER BY a.relname, a.attnum
         ) q
       ), '[]'::json),
       'indexes', COALESCE((
@@ -115,14 +134,14 @@ export async function readPostgresPhysicalData(database: Pick<CoreHostSqlTransac
           FROM target_indexes i
           JOIN pg_catalog.pg_class ic ON ic.oid = i.indexrelid
           CROSS JOIN LATERAL unnest(i.indkey::int2[]) WITH ORDINALITY AS ord(attnum, pos)
-          LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ord.attnum
+          LEFT JOIN target_columns a ON a.attrelid = i.indrelid AND a.attnum = ord.attnum
           WHERE i.indisvalid AND NOT i.partial AND ord.pos <= i.indnkeyatts AND ord.attnum > 0
           ORDER BY i.relname, ic.relname, ord.pos
         ) q
       ), '[]'::json),
       -- 同一 schema 内索引名唯一。只传输偏离默认 B-tree 的属性，保留原键列摘要。
       'indexOptions', COALESCE((
-        SELECT json_object_agg(q.name, q) FROM (
+        SELECT json_object_agg(q.name, q ORDER BY q.name) FROM (
           SELECT ic.relname AS name, am.amname AS method, i.indoption::int2[] AS options,
             -- 固定迁移仅声明普通键。非默认操作符类和排序规则会改变可用的比较与索引扫描。
             (i.expression
@@ -135,13 +154,13 @@ export async function readPostgresPhysicalData(database: Pick<CoreHostSqlTransac
         ) q WHERE q.method <> 'btree' OR q."customKeys" OR 0 <> ANY(q.options)
       ), '{}'::json),
       'primaryKeys', COALESCE((
-        SELECT json_object_agg(i.relname, ic.relname)
+        SELECT json_object_agg(i.relname, ic.relname ORDER BY i.relname)
         FROM target_indexes i
         JOIN pg_catalog.pg_class ic ON ic.oid = i.indexrelid
         WHERE i.indisprimary AND i.indisvalid
       ), '{}'::json),
       'enumValues', COALESCE((
-        SELECT json_object_agg(q.type_name, q.labels) FROM (
+        SELECT json_object_agg(q.type_name, q.labels ORDER BY q.type_name) FROM (
           SELECT pg_catalog.format_type(e.enumtypid, NULL) AS type_name,
             json_agg(e.enumlabel ORDER BY e.enumsortorder) AS labels
           FROM pg_catalog.pg_enum e
@@ -164,9 +183,9 @@ export async function readPostgresPhysicalData(database: Pick<CoreHostSqlTransac
       'foreignKeys', COALESCE((
         SELECT json_agg(q) FROM (
           SELECT t.relname AS "tableName", con.conname AS "name", ord.pos::int AS "position",
-            (SELECT attname FROM pg_catalog.pg_attribute WHERE attrelid = con.conrelid AND attnum = ord.attnum) AS "columnName",
+            a.attname AS "columnName",
             ft.relname AS "targetTable",
-            (SELECT attname FROM pg_catalog.pg_attribute WHERE attrelid = con.confrelid AND attnum = ord.fattnum) AS "targetColumn",
+            fa.attname AS "targetColumn",
             (fn.nspname = current_schema()) AS "sameSchema",
             con.confdeltype::text AS "deleteRule", con.confupdtype::text AS "updateRule"
           FROM pg_catalog.pg_constraint con
@@ -174,15 +193,17 @@ export async function readPostgresPhysicalData(database: Pick<CoreHostSqlTransac
           JOIN pg_catalog.pg_class ft ON ft.oid = con.confrelid
           JOIN pg_catalog.pg_namespace fn ON fn.oid = ft.relnamespace
           CROSS JOIN LATERAL unnest(con.conkey, con.confkey) WITH ORDINALITY AS ord(attnum, fattnum, pos)
+          LEFT JOIN target_columns a ON a.attrelid = con.conrelid AND a.attnum = ord.attnum
+          -- 外键可以指向另一模块，目标列不能限定在本计划的列集合内。
+          LEFT JOIN pg_catalog.pg_attribute fa ON fa.attrelid = con.confrelid AND fa.attnum = ord.fattnum
           WHERE con.contype = 'f' AND con.convalidated
           ORDER BY t.relname, con.conname, ord.pos
         ) q
       ), '[]'::json),
       'extraConstraints', (
         -- 当前迁移合同只声明普通列。标识列和生成列会改变可写性，即使 pg_attrdef 表达式相同。
-        (SELECT count(*)::int FROM pg_catalog.pg_attribute a JOIN target_tables t ON t.oid = a.attrelid
-          WHERE a.attnum > 0 AND NOT a.attisdropped AND (a.attidentity <> '' OR a.attgenerated <> ''
-            OR a.attcollation NOT IN (0::oid, 'pg_catalog."default"'::regcollation::oid)))
+        (SELECT count(*)::int FROM target_columns a WHERE a.attidentity <> '' OR a.attgenerated <> ''
+            OR a.attcollation NOT IN (0::oid, 'pg_catalog."default"'::regcollation::oid))
         +
         (SELECT count(*)::int FROM pg_catalog.pg_constraint con JOIN target_tables t ON t.oid = con.conrelid
           WHERE con.contype = 'x' OR con.condeferrable
@@ -192,10 +213,14 @@ export async function readPostgresPhysicalData(database: Pick<CoreHostSqlTransac
           WHERE i.indisunique AND (NOT i.indisvalid OR i.indnullsnotdistinct OR i.partial
             OR 0 = ANY(i.indkey::int2[])))
       )
-    )::text AS "snapshot"`);
+    )::text AS snapshot
+    ) SELECT ${projection} AS "snapshot" FROM current_catalogue`;
+  queryTables.set(query, Object.freeze(tableNames));
+  const snapshotRows = await database.$queryRaw<Array<{ snapshot: CatalogSnapshot | string }>>(query);
   if (!Array.isArray(snapshotRows) || snapshotRows.length !== 1 || !snapshotRows[0]?.snapshot) return;
   const snapshot = snapshotRows[0].snapshot;
-  const parsed: CatalogSnapshot = typeof snapshot === "string" ? JSON.parse(snapshot) : snapshot;
+  const matched = previous && snapshot === previous.digest ? previous : undefined;
+  const parsed: CatalogSnapshot = matched ? matched.parsed : typeof snapshot === "string" ? JSON.parse(snapshot) : snapshot;
   if (parsed.extraConstraints !== 0 || !parsed.primaryKeys || !parsed.enumValues || !parsed.indexOptions) return;
   const { tables, columns, indexes, checks, foreignKeys } = parsed;
   if (tables.length !== expected.length) return;
@@ -247,8 +272,13 @@ export async function readPostgresPhysicalData(database: Pick<CoreHostSqlTransac
     }
   }
   // 原摘要只覆盖五组目录行。文本快照经 JSON.parse 后没有 bigint，避免逐字段调用转换器。
+  if (matched) return { version, observedAt: new Date().toISOString(), sha256: matched.sha256 };
   const material = { tables, columns, indexes, checks, foreignKeys };
   const bytes = typeof snapshot === "string" ? JSON.stringify(material)
     : JSON.stringify(material, (_key, value) => typeof value === "bigint" ? value.toString() : value);
-  return { version, observedAt: new Date().toISOString(), sha256: createHash("sha256").update(bytes).digest("hex") };
+  const sha256 = createHash("sha256").update(bytes).digest("hex");
+  if (typeof snapshot === "string") {
+    catalogues.set(expected, { digest: createHash("sha256").update(snapshot).digest("hex"), parsed, sha256 });
+  }
+  return { version, observedAt: new Date().toISOString(), sha256 };
 }

@@ -350,9 +350,12 @@ export function buildRepositoryCapabilityIndex(directory: string): DevelopmentCa
     if (diagnostic.file) addIssue("source_syntax", repositoryPath(root, diagnostic.file.fileName), ts.flattenDiagnosticMessageText(diagnostic.messageText, " "));
   }
   const corePackages = new Map<string, { id: string; version: string; directory: string; reference: DevelopmentSourceReference }>();
+  const sourcePackages = [...packages].sort((left, right) => right.directory.length - left.directory.length);
+  const owners = new Map<ts.SourceFile, string>();
   for (const file of source.program.getSourceFiles()) {
-    const packageInfo = packages.find(info => packageOwnsSource(root, info.directory, file.fileName));
+    const packageInfo = sourcePackages.find(info => packageOwnsSource(root, info.directory, file.fileName));
     if (!packageInfo || file.isDeclarationFile) continue;
+    owners.set(file, packageInfo.directory);
     const visit = (node: ts.Node) => {
       if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === "parse"
         && node.arguments.length === 1) {
@@ -407,7 +410,6 @@ export function buildRepositoryCapabilityIndex(directory: string): DevelopmentCa
   }
   const callsByDeclaration = new Map<ts.Node, ts.CallExpression[]>();
   const consumersBySymbol = importConsumers(source, paths, callsByDeclaration);
-  const sourcePackages = [...packages].sort((left, right) => right.directory.length - left.directory.length);
 
   for (const entry of entries) {
     const before = capabilities.length;
@@ -726,7 +728,14 @@ export function buildRepositoryCapabilityIndex(directory: string): DevelopmentCa
       sources: entrances, documentation: sourceDocuments(root, moduleDirectory), details: { directory: moduleDirectory } });
   }
 
-  const apiDocumentation = repositoryApiDocumentation(source);
+  // 仅把当前 Core 正式公开的 HTTP 文档入口交给静态读取器，不加载业务模块。
+  const httpEntries = new Map<string, string>();
+  for (const info of packages) {
+    if (!corePackages.has(info.directory)) continue;
+    const entry = info.entries.find(item => item.module === info.name + "/http-openapi");
+    if (entry) httpEntries.set(info.directory, entry.file);
+  }
+  const apiDocumentation = repositoryApiDocumentation(source, httpEntries, owners);
   const registeredControllers = new Map<string, DevelopmentSourceReference>();
   if (extraSources.includes(assembly)) {
     const visit = (node: ts.Node) => {

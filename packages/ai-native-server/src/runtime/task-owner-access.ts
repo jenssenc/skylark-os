@@ -21,6 +21,15 @@ const identitySchema = z.object({
 });
 /** Validate a context already resolved by a required authority; this helper grants no permission. */
 export function aiTaskAccessFromContext(context: AiExecutionContext, taskId: string, now: Date) {
+  return resolveOwner(context, taskId, now, true);
+}
+
+/** Hosts without a tenant-member client must keep customer-only ownership. */
+export function customerOnlyClientTaskAccess(context: AiExecutionContext, taskId: string, now: Date) {
+  return resolveOwner(context, taskId, now, false);
+}
+
+function resolveOwner(context: AiExecutionContext, taskId: string, now: Date, allowTenantUserClient: boolean) {
   if (!id.safeParse(taskId).success) throw new AiTaskRepositoryError("AI_INVALID_INPUT");
   const parsed = identitySchema.safeParse(context);
   if (!parsed.success) throw new AiTaskRepositoryError("AI_ACCESS_DENIED");
@@ -30,7 +39,7 @@ export function aiTaskAccessFromContext(context: AiExecutionContext, taskId: str
   const actor = parsed.data.actor, audience = parsed.data.audience;
   const allowedShape = actor.kind === "saas_admin" ? audience === "operator" && scope.kind === "PLATFORM"
     : scope.kind !== "PLATFORM" && (actor.kind === "user" ? audience === "operator" || audience === "staff"
-      || audience === "client" && scope.kind === "TENANT"
+      || allowTenantUserClient && audience === "client" && scope.kind === "TENANT"
       : actor.kind === "customer" ? audience === "client" : audience === "automation");
   if (!allowedShape || !(now instanceof Date) || !Number.isFinite(now.getTime()) || Date.parse(parsed.data.authorizedAt) > now.getTime()
     || (actor.kind === "automation" && Date.parse(actor.expiresAt) <= now.getTime())) throw new AiTaskRepositoryError("AI_ACCESS_DENIED");

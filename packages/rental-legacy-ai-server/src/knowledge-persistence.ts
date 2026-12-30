@@ -1,5 +1,4 @@
-/** Public C06 relational storage, ACL-bound retrieval and original deletion.
- * Source ACL, file binding, deletion propagation and Gateway remain host ports. */
+/** Share storage, but keep Rental's Nest tokens and six allowed business fact types. */
 export { KnowledgeModule, composeKnowledgeServices, type KnowledgeModulePorts } from './runtime/knowledge/knowledge.module';
 export { createPersistedKnowledgePorts, composePersistedKnowledge, type PersistentKnowledgeDependencies } from './runtime/knowledge/persisted-knowledge';
 export { bindPrismaKnowledgeRetention, type KnowledgeSourceRetention } from './runtime/knowledge/knowledge-retention-participant';

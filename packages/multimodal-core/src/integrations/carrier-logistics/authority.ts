@@ -4,18 +4,21 @@ import { MultimodalError } from "../../contracts";
 import type { CarrierConnection, CarrierDomainScope } from "../carriers/contracts";
 import type { CarrierContext } from "../carriers/ports";
 import { fail } from "../carriers/rules";
-import { assertConnectionScope } from "../carrier-sources/objects";
+import { assertConnectionScope, type CarrierOrderFacts } from "../carrier-sources/objects";
 import type { createCarrierSources } from "../carrier-sources/source";
 import type { CarrierSourceNative } from "../carrier-sources/ports";
 import { CommissionSchema, type Commission } from "../../transport-plans/contracts";
 import { contractFlowIds } from "../../transport-plans/project-rules";
 import { WaybillRecordKind, type Waybill } from "../../waybills/contracts";
 import { LogisticsAnchor, type LogisticsKind } from "./contracts";
-import { logisticsRepositoriesIn, type CarrierLogisticsOptions } from "./ports";
+import { logisticsRepositoriesIn, type CarrierLogisticsOptions, type LogisticsRepositories } from "./ports";
 import { waybillResultRelationsIn, waybillResultEvidenceIn, type WaybillResultKind, type WaybillResultEvidence, type SourceRecord } from "./records";
 export type LogisticsWaybillResultAccess = WaybillResultEvidence | { status: "denied" };
+export type LogisticsFacts<Native extends CarrierSourceNative> = CarrierOrderFacts<LogisticsRepositories<Native>> & {
+  anchor: LogisticsAnchor; commission: Commission | null;
+};
 export function createLogisticsAuthority<Native extends CarrierSourceNative>(options: CarrierLogisticsOptions<Native>, base: ReturnType<typeof createCarrierSources<Native>>) {
-  const anchorIn = async (context: CarrierContext<Native>, connection: CarrierConnection, input: LogisticsAnchor) => {
+  const anchorIn = async (context: CarrierContext<Native>, connection: CarrierConnection, input: LogisticsAnchor): Promise<LogisticsFacts<Native>> => {
     const anchor = LogisticsAnchor.parse(input), source = await logisticsRepositoriesIn(options, context);
     let commission: Commission | null = null;
     if (anchor.kind === "commission") {
@@ -40,8 +43,7 @@ export function createLogisticsAuthority<Native extends CarrierSourceNative>(opt
     assertConnectionScope(connection, scope);
     return { ...facts, source, scope, anchor, commission };
   };
-  type Facts = Awaited<ReturnType<typeof anchorIn>>;
-  const billAllowed = async (facts: Facts, bill: Waybill): Promise<boolean> => {
+  const billAllowed = async (facts: LogisticsFacts<Native>, bill: Waybill): Promise<boolean> => {
     if (bill.tenantId !== facts.order.tenantId || bill.orderId !== facts.order.id || bill.enterpriseId !== facts.order.enterpriseId
       || facts.commission && (bill.operatorEnterpriseId !== facts.scope.enterpriseId || bill.commissionId !== facts.commission.id)) return false;
     const commission = bill.commissionId ? facts.commission ?? await facts.source.plans.get("commission", bill.commissionId) : null;
@@ -75,7 +77,7 @@ export function createLogisticsAuthority<Native extends CarrierSourceNative>(opt
     }
     return true;
   };
-  const recordAllowedIn = async (facts: Facts, source: SourceRecord): Promise<boolean> => {
+  const recordAllowedIn = async (facts: LogisticsFacts<Native>, source: SourceRecord): Promise<boolean> => {
     const { record } = source, value = record.value;
     if (value.tenantId !== facts.order.tenantId) return fail("denied", "原记录租户不符");
     if (source.family === "plans") {
@@ -174,4 +176,3 @@ export function createLogisticsAuthority<Native extends CarrierSourceNative>(opt
     } };
 }
 export type LogisticsAuthority<Native extends CarrierSourceNative> = ReturnType<typeof createLogisticsAuthority<Native>>;
-export type LogisticsFacts<Native extends CarrierSourceNative> = Awaited<ReturnType<LogisticsAuthority<Native>["anchorIn"]>>;

@@ -2,7 +2,10 @@ import { useCallback } from 'react';
 import { useLocale } from '@rental-os/platform-admin/locale';
 import { platformAiEnglish } from './platform-management-locale';
 
-const english: Record<string, string> = {
+export { platformAiEnglish };
+
+// Only the public setup card offers directory access and model-change review.
+const publicSettingsEnglish: Record<string, string> = {
   'AI 服务': 'AI service', '供应商与模型': 'Providers and models', 'AI 服务模式': 'AI service mode',
   '平台 AI': 'Platform AI', '自带密钥': 'Bring your own key',
   '平台管理员统一管理供应商、模型和平台额度。': 'Platform administrators manage providers, models and platform quotas.',
@@ -22,6 +25,9 @@ const english: Record<string, string> = {
   '文本、图像等输入、结构输出和工具调用分别核对原能力证据；旧连接测试不能证明新模型兼容。': 'Verify original capability evidence for input types, structured output and tool calling separately. An earlier connection test does not prove compatibility of the new model.',
   '平台费用、供应商费用与任务累计资源分别核对，切换模型不会重置原额度。结果不明只能读取原结果，不换模型、工具或操作键重做。': 'Check platform charges, provider charges and cumulative task resources separately. Changing a model does not reset allowances. For unknown outcomes, read the original result; do not repeat with another model, tool or operation key.',
   '已核对变更影响，保存后按原入口验证新配置': 'I reviewed the impact and will verify the saved configuration through the original entry',
+};
+
+const sharedEnglish: Record<string, string> = {
   '下一页币种': 'Next currencies', '下一页空间': 'Next workspaces', '返回第一页': 'Back to the first page',
   '放弃本页额度修改': 'Discard changes on this page',
   '未发送通知草稿': 'Unsent notification draft',
@@ -516,8 +522,8 @@ const english: Record<string, string> = {
   '读取本人任务': 'Load my tasks', '刷新任务': 'Refresh tasks', '读取已结束': 'Loaded',
   '任务状态': 'Task status', '任务详情': 'Task details', '无权限查看 AI 任务': 'You do not have access to AI tasks',
   '暂无 AI 任务': 'No AI tasks', 'AI 任务列表': 'AI tasks', '任务分页': 'Task pages',
-  '等待补充信息': 'Needs input', '等待人工确认': 'Needs approval', '等待外部核对': 'Waiting externally',
-  '取消已请求': 'Stop requested', '待核对': 'Needs review', '服务未验证': 'Not verified',
+  '等待补充信息': 'Needs input', '等待外部核对': 'Waiting externally',
+  '取消已请求': 'Stop requested', '服务未验证': 'Not verified',
   '启用 AI 服务': 'Enable AI',
   '自带供应商直接计费；平台额度仅用于平台 AI。': 'Your provider bills you directly. Platform credit applies to platform AI only.',
   '平台尚未发布可申请的 AI 计费配置，请联系 SaaS 管理员。': 'AI credit is not configured. Contact your platform administrator.',
@@ -741,19 +747,6 @@ const english: Record<string, string> = {
   "当前来源不可读取，旧解释已撤回；原收据保留。": "The current source is unavailable. The old explanation is withdrawn; its original receipt remains.",
   "原建议已失效或尚未复查，旧解释已撤回；请核对原业务记录。": "The original suggestion is stale or has not been reviewed. Its text is withdrawn; check the original business record.",
   "将已核对候选填入新条件？已填写的合法输入会保留，关联请求、Core 报价、选单和新批准仍需分别确认。": "Apply the reviewed candidate to the new conditions? Existing valid input will be kept. The linked request, Core quote, selection and new approval each require confirmation.",
-  '已登记，尚未执行': 'Registered, not executed',
-  '运行中': 'Running',
-  '等待补充输入': 'Awaiting additional input',
-  '等待外部结果': 'Awaiting external results',
-  '部分完成': 'Partly completed',
-  '步骤不可用': 'Steps unavailable',
-  '暂无步骤': 'No steps available',
-  '任务步骤时间线': 'Task step timeline',
-  '无法识别／待刷新（待核对）': 'Unrecognized; refresh to verify',
-  '工具动作候选（未执行）': 'Proposed tool action (not executed)',
-  'AI 生成内容（需核对）': 'AI-generated content (verify before use)',
-  '展开剩余文本': 'Expand remaining text',
-  '内容超过展示上限，已截断。请通过受权宿主核对完整记录。': 'The content exceeds the display limit and has been truncated. Check the full record through an authorized view.',
   '仅展示前20个确认步骤，其他记录未加载。': 'Only the first 20 confirmation steps are shown. Other records have not been loaded.',
   'AI 任务工作台': 'AI task workbench',
   '事件未同步，请由宿主重新读取快照后再继续。': 'Events are out of sync. Reload the snapshot through the authorized view before continuing.',
@@ -807,9 +800,15 @@ const english: Record<string, string> = {
   '当前任务不可读取，请重新核对权限或稍后重试。': 'This task cannot currently be read. Check access or try reading again later.',
 };
 
-/** New feature copy shares the existing language preference and dictionary fallback. */
-export function useAiManagementLocale() {
-  const locale = useLocale();
-  const translate = useCallback((text: string) => locale.locale === 'en-US' && english[text] ? english[text] : locale.t(text), [locale.locale, locale.t]);
-  return { ...locale, t: translate };
+/** Bind host copy once; the selected platform still owns locale and fallback. */
+export function createAiManagementLocale(messages: Readonly<Record<string, string>>) {
+  const english: Record<string, string> = { ...messages, ...sharedEnglish };
+  return function useAiManagementLocale() {
+    const locale = useLocale();
+    const translate = useCallback((text: string) => locale.locale === 'en-US' && Object.hasOwn(english, text)
+      ? english[text] : locale.t(text), [locale.locale, locale.t]);
+    return { ...locale, t: translate };
+  };
 }
+
+export const useAiManagementLocale = createAiManagementLocale(publicSettingsEnglish);

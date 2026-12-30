@@ -1,13 +1,12 @@
 'use strict';
 const test = require('node:test'), assert = require('node:assert/strict');
 const { blockNetwork, compileConsumer, validatorsFor } = require('./fixtures/ai-native/contract-consumer.cjs'); blockNetwork(test);
-// Private protocol and Rental tool assertions use the selected compatibility package.
-const { load } = require('./fixtures/ai-native/rental-compatibility-source.cjs');
-const { ChatCompletionsAdapter, ChatProtocolPolicy } = load('@rental-os/ai-native-server/runtime/chat-completions.adapter');
-const { ModelEgressTransport } = load('@rental-os/ai-native-server/runtime/model-egress.transport');
+const { load, loadRuntime, runtime } = require('./fixtures/ai-native/rental-workspace-source.cjs').selectRentalRuntime();
+const { ChatCompletionsAdapter, ChatProtocolPolicy } = loadRuntime('chat-completions.adapter');
+const { ModelEgressTransport } = loadRuntime('model-egress.transport');
 const egress = require('./fixtures/ai-native/model-egress.cjs');
-const { AI_NATIVE_COMPONENT_SCHEMAS: schema } = load('@rental-os/ai-native-server/runtime/contracts/ai-native-schemas');
-const { AI_TOOL_DRAFT_VERSION } = require('./fixtures/ai-native/local-shared.cjs');
+const { AI_NATIVE_COMPONENT_SCHEMAS: schema } = loadRuntime('contracts/ai-native-schemas');
+const { AI_TOOL_DRAFT_VERSION } = load('@rental-os/shared');
 const validators = validatorsFor({ AiOrderExplainRequestDraft: schema.AiOrderExplainRequestDraft }, schema);
 const tool = { name: 'rental_order_explain_v1', version: AI_TOOL_DRAFT_VERSION };
 const output = { name: 'answer', schema: { type: 'object', properties: { summary: { type: 'string', maxLength: 200 } }, required: ['summary'], additionalProperties: false } };
@@ -107,5 +106,6 @@ test('multiple choices/refusal/truncation are never reported as a chosen success
   }
 });
 test('noEmit checks actual Adapter/decoder and public candidate type, no new shared DTO', () => {
-  assert.deepEqual(compileConsumer('import { ChatCompletionsAdapter, ChatProtocolPolicy } from "@rental-os/ai-native-server/runtime/chat-completions.adapter"; import type { AdapterResult } from "@rental-os/ai-native-server/runtime/model-gateway.ports"; declare const result: AdapterResult; result.toolRequests?.[0].input.orderId; new ChatProtocolPolicy();', process.env.AI_NATIVE_TEST_SOURCE_ROOT), []);
+  assert.deepEqual(compileConsumer(`/// <reference types="node" />
+import { ChatCompletionsAdapter, ChatProtocolPolicy } from "${runtime}chat-completions.adapter"; import type { AdapterResult } from "${runtime}model-gateway.ports"; declare const result: AdapterResult; result.toolRequests?.[0].input.orderId; new ChatProtocolPolicy();`, process.env.AI_NATIVE_TEST_SOURCE_ROOT), []);
 });

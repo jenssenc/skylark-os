@@ -5,9 +5,8 @@
 import { z } from 'zod';
 import type { ModelJsonTransport } from './model-egress.transport';
 import { modelEgressEvidence } from './model-egress.transport';
-import { normalizeTenantModelBaseUrl } from './tenant-model-config.service';
 import { MODEL_REQUEST_BYTES, MODEL_RESPONSE_BYTES } from './model-response-limits';
-import { ModelAdapterError, ModelGatewayError, modelProtocolRequestSchema, modelEmbeddingEvidenceSchema,
+import { ModelAdapterError, ModelGatewayError, normalizeModelBaseUrl, modelProtocolRequestSchema, modelEmbeddingEvidenceSchema,
   type AdapterResult, type ModelAdapter, type ModelProtocolInvocation, type ModelUsage } from '@rental-os/platform-server/ai-gateway';
 import { requestFingerprint } from '@rental-os/platform-contracts/request-fingerprint';
 
@@ -41,7 +40,7 @@ export class EmbeddingProbeAdapter implements ModelAdapter {
     const body = JSON.stringify({ model: request.model, input, encoding_format: 'float' });
     if (Buffer.byteLength(body) > MODEL_REQUEST_BYTES) throw new ModelGatewayError('INVALID_REQUEST');
     if (value.signal.aborted) throw new ModelGatewayError('CANCELLED');
-    const response = await this.transport.post({ url: `${normalizeTenantModelBaseUrl(connection.baseUrl)}/embeddings`,
+    const response = await this.transport.post({ url: `${normalizeModelBaseUrl(connection.baseUrl)}/embeddings`,
       headers: { Authorization: `Bearer ${credential}`, 'Content-Type': 'application/json' }, body,
       signal: value.signal, maxResponseBytes: MODEL_RESPONSE_BYTES, redirects: 'error' });
     if (response.status === 401 || response.status === 403) throw new ModelAdapterError('AUTHENTICATION_FAILED');

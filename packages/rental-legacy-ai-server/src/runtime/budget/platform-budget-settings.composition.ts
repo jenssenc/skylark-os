@@ -13,7 +13,7 @@ export function createAuthorizedPlatformBudgetSettings(input: {
   credentials: AiOrderRouteCredentialSource;
   profileId: string;
   clock?: () => Date;
-}) {
+}): ReturnType<typeof createPlatformBudgetSettings> {
   const { db, guard, credentials, profileId, clock } = input;
   const authority = new PlatformModelConfigurationAuthority(guard, credentials, profileId,
     { resolve: async () => { throw new BudgetError('FORBIDDEN'); } }, clock);

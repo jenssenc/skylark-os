@@ -92,8 +92,13 @@ function unseal(bytes, secret) {
   maintenance(payload.maintenanceReference);
   const sql = Buffer.from(payload.sql, 'base64');
   if (sql.length > postgres.MAX_BYTES || hash(sql) !== payload.sqlSha256) throw Error('backup_sql_digest');
+  validateFiles(payload.files);
+  return payload;
+}
+function validateFiles(entries) {
+  if (!Array.isArray(entries) || entries.length > 4096) throw Error('backup_files');
   const seen = new Set(); let total = 0;
-  for (const entry of payload.files) {
+  for (const entry of entries) {
     if (typeof entry.path !== 'string' || seen.has(entry.path) || typeof entry.data !== 'string') throw Error('backup_files');
     // 路径在实际写入根下还会复核；这里仅规范相对文件名，拒绝隐式目录或环境文件。
     files.relativeFile(process.cwd(), entry.path);
@@ -101,7 +106,6 @@ function unseal(bytes, secret) {
     const content = Buffer.from(entry.data, 'base64'); total += content.length;
     if (entry.bytes !== content.length || hash(content) !== entry.sha256 || total > FILE_LIMIT) throw Error('backup_file_digest');
   }
-  return payload;
 }
 function writeNew(file, bytes) {
   if (!path.isAbsolute(file)) throw Error('backup_absolute_output');
@@ -119,6 +123,18 @@ function writeNew(file, bytes) {
     throw error;
   }
   if (!files.read(file, LIMIT).equals(bytes)) throw Error('backup_write_unconfirmed');
+}
+// 文件层也供固定组合的独占演练使用。恢复前再次核对空目录与原件清单，不负责导入数据库或开放访问。
+function restoreFiles(root, entries) {
+  files.ordinary(root, true);
+  if (fs.readdirSync(root).length) throw Error('restore_files_not_empty');
+  validateFiles(entries);
+  for (const entry of entries) {
+    const destination = files.relativeFile(root, entry.path);
+    fs.mkdirSync(path.dirname(destination), { recursive: true, mode: 0o700 });
+    writeNew(destination, Buffer.from(entry.data, 'base64'));
+  }
+  if (!isDeepStrictEqual(fileInventory(root), entries)) throw Error('restore_files_mismatch');
 }
 const summary = (payload, digest) => ({ format: payload.format, engine: payload.engine, serverMajor: payload.serverMajor, sha256: digest, source: payload.source,
   pointInTime: payload.pointInTime, expiresAt: payload.expiresAt, tables: payload.tables.length,
@@ -177,12 +193,7 @@ async function restore(options, environment = process.env) {
   if (!isDeepStrictEqual(await postgres.inventory(config), payload.tables)
     || await postgres.migrationFingerprint(config) !== payload.migrationsSha256
     || await postgres.dataFingerprint(config) !== payload.dataSha256) throw Error('restore_original_data_mismatch');
-  for (const entry of payload.files) {
-    const destination = files.relativeFile(options.files, entry.path);
-    fs.mkdirSync(path.dirname(destination), { recursive: true, mode: 0o700 });
-    writeNew(destination, Buffer.from(entry.data, 'base64'));
-  }
-  if (!isDeepStrictEqual(fileInventory(options.files), payload.files)) throw Error('restore_files_mismatch');
+  restoreFiles(options.files, payload.files);
   await installation(options.root, raw, environment);
   // 原账/文件核同后才停用恢复入口；操作/unknown/动作键与SecretBox材料不改，目标网络仍由维护者隔离。
   const accessIsolation = await postgres.isolateRestoredAccess(config, payload.tables);
@@ -236,4 +247,4 @@ node scripts/ops/platform-backup.cjs restore --root <完全同版归档根> --fi
   }
 }
 if (require.main === module) main().then(code => { process.exitCode = code; });
-module.exports = { fixedSource, fileInventory, seal, unseal, backup, inspect, restore, argsFor, main };
+module.exports = { fixedSource, fileInventory, restoreFiles, seal, unseal, backup, inspect, restore, argsFor, main };

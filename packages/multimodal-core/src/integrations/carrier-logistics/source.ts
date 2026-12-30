@@ -6,10 +6,11 @@ import type { CarrierSourceNative } from "../carrier-sources/ports";
 import type { CarrierContext, CarrierSources } from "../carriers/ports";
 import type { CarrierConnection } from "../carriers/contracts";
 import { capabilityKey, fail, unavailable, validateDefinition } from "../carriers/rules";
-import { createLogisticsAuthority } from "./authority";
+import { createLogisticsAuthority, type LogisticsAuthority } from "./authority";
 import { createLogisticsOperations } from "./queries";
 import { logisticsRepositoriesIn, type CarrierLogisticsOptions } from "./ports";
-export function createCarrierLogisticsSources<Native extends CarrierSourceNative>(options: CarrierLogisticsOptions<Native>) {
+export function createCarrierLogisticsSources<Native extends CarrierSourceNative>(options: CarrierLogisticsOptions<Native>):
+  ReturnType<typeof createCarrierSources<Native>> & { logisticsAuthority: LogisticsAuthority<Native> } {
   const base = createCarrierSources(options), authority = createLogisticsAuthority(options, base), operations = [...base.operations, ...createLogisticsOperations(authority)],
     registry = new Map(operations.map(operation => [capabilityKey(operation.capability), operation]));
   const permissionsIn = async (context: CarrierContext<Native>, connection: CarrierConnection, userId: string) => {

@@ -1,13 +1,12 @@
 'use strict';
+const { loadRental } = require('./fixtures/ai-native/rental-workspace-source.cjs');
 const test = require('node:test'), assert = require('node:assert/strict');
 require('./fixtures/ai-native/contract-consumer.cjs').blockNetwork(test);
-const path = require('node:path');
-const loader = require('../scripts/controller-sources.cjs').createControllerSourceLoader(path.resolve(__dirname, '..'));
-const runtime = name => loader.load(path.resolve(__dirname, '../packages/rental-legacy-ai-server/src/runtime', name + '.ts'));
-const { AuthService } = runtime('rental-adapters/auth.service');
-const { composePersistedTaskList } = runtime('task-list.composition');
+
+const { AuthService } = loadRental('@rental-os/rental-legacy-ai-server/runtime/rental-adapters/auth.service');
+const { composePersistedTaskList } = loadRental('@rental-os/rental-legacy-ai-server/runtime/task-list.composition');
 const { user } = require('./fixtures/ai-native/authorization-baseline.cjs');
-const { aiPersistenceScopeColumns } = runtime('persistence-scope');
+const { aiPersistenceScopeColumns } = loadRental('@rental-os/rental-legacy-ai-server/runtime/persistence-scope');
 const now = new Date('2026-10-06T00:00:00Z');
 function harness() {
   const state = { user: user(), session: true, member: true, policy: true, workspace: 'workspace-a', duringRead: null, duringPolicy: null, queries: [], policyReads: [], deniedTasks: [],
@@ -30,7 +29,8 @@ test('actual AuthService, scope and persisted per-task metadata policy compose o
   const h = harness(), result = await h.repository.readPage({ limit: 5 });
   assert.equal(result.items[0].status, 'waiting_external'); assert.equal(h.state.queries[0].where.ownerId, 'operator-a');
   assert.deepEqual(h.state.policyReads[0].scopeId_taskId_operation, { scopeId: 'scope-a', taskId: 'task-a', operation: 'read_metadata' });
-  // 查询与交付前两轮各自复核同一策略，每轮覆盖读取及返回前的两次检查。
+  // 首次观察和交付前复核各读一次窗口，两轮均由当前授权在读取前后复查政策。
+  assert.equal(h.state.queries.length, 2);
   assert.equal(h.state.policyReads.length, 4);
   // Unknown belongs to a step/outcome, not the persisted Task status enum.
   const queryCount = h.state.queries.length;
@@ -54,8 +54,8 @@ test('pagination sentinel needs its own persisted policy before returning a curs
   const h = harness(); h.state.rows.push({ ...h.state.rows[0], id: 'task-b' });
   const result = await h.repository.readPage({ limit: 1 });
   assert.equal(result.items.length, 1); assert.ok(result.nextCursor);
-  const pass = ['task-a', 'task-a', 'task-b', 'task-b'];
-  assert.deepEqual(h.state.policyReads.map(query => query.scopeId_taskId_operation.taskId), [...pass, ...pass]);
+  assert.deepEqual(h.state.policyReads.map(query => query.scopeId_taskId_operation.taskId), ['task-a', 'task-a', 'task-b', 'task-b',
+    'task-a', 'task-a', 'task-b', 'task-b']);
 });
 for (const taskId of ['task-a', 'task-b']) test(`missing policy for ${taskId} refuses the whole page, including its cursor`, async () => {
   const h = harness(); h.state.rows.push({ ...h.state.rows[0], id: 'task-b' }); h.state.deniedTasks = [taskId];

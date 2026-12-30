@@ -81,6 +81,10 @@ SQL宿主通过 `deploymentForTransaction(tx)` 将同一固定目录的部署观
 
 CHECK 元数据从 `pg_catalog.pg_constraint` 按当前 schema 与所选表限定读取，避免全库扫描；原关联谓词、参数、排序、执行状态及表达式核验保持，返回行和结构摘要含义不变；读取异常仍拒绝就绪，不缓存授权或改变事务、计量期限。
 
+[物理观察器](src/postgres-physical.ts)每次用一条 SQL 读取当前目录。同一份预期上次核实过的完整快照与新快照逐字节摘要相同时，PG17 只返回 64 字符的传输摘要。应用仍按当前预期核对列、枚举、主键、索引选项、检查和外键。首次或摘要变化时在同一次查询返回完整材料。传输摘要与对外结构摘要分别计算，不复用迁移账、授权或就绪结论。
+
+需要在原事务中锁表的宿主可从 `@rental-os/platform-core-host/postgres-physical` 调用 `postgresPhysicalQueryTables(query)` 读取本次公共目录查询的只读表名列表。传入原查询对象，其他对象返回 `undefined`。宿主仍须校验表名并在同一事务中取锁，查询绑定参数还包含传输摘要，不能全部当成表名。
+
 ## 部署准入与存量切换
 
 [部署准入服务](src/platform-core-admission.ts) 使用当前 SaaS 主体及 `system:tenant:manage` 管理同一公共数据库内的 Core 准入。`accepting` 允许继续按原授权检查普通业务，`stopped` 关闭新绑定、普通业务和新的任务准入；缺失、损坏或读失败是 `unknown`，拒绝新准入。三者都不代表物理数据就绪、租户授权或已经排空。原 [availability](../core-host/src/deployment.ts) 继续只核注册和实际数据；已派发结果、原收据和精确登记的善后仍由原对象与权限裁定。

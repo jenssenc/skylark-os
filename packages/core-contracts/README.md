@@ -301,9 +301,11 @@ Controller 参数与请求体沿路由索引的同一父类遍历连接原方法
 
 `openapiSource.errorResponses` 提供原操作表显式错误响应的状态码、说明、schema 和字段出处。字符串 schema 按状态码连接到 `schemas` 中的原定义与递归引用，内联 schema 沿原表的字段及引用读取。动态错误表、成员覆盖和缺失引用在该资料的 `status` / `issues` 中保留，请求、成功响应和生成器默认分支按各自来源核验。[原错误响应生成](https://github.com/JinPen-G/Zelo-rental-core/blob/78edf34dea4ca7ee7d20abe318f6f9696413beb2/src/http-openapi-contract.ts)
 
-`openapiSource.requestOptions` 从原操作的外层展开读取正文必填、媒体类型和 multipart 编码，保留原值、字段及覆盖来源。字符串按原值读取，动态写入和无法核定所属接口的覆盖保留 `source-reference`。`requestRenderer` 定位公共和 Rental 原生成器的正文条件、缺省必填及媒体类型，最终正文沿对应生成器核对。[公共正文生成](../platform-server/src/platform-openapi.ts) · [Rental 正文生成](https://github.com/JinPen-G/Zelo-rental-core/blob/78edf34dea4ca7ee7d20abe318f6f9696413beb2/src/http-openapi-contract.ts)
+开发索引从当前 Core 的 `./http-openapi` 公开出口定位生成器。只有能静态确认 `buildPaths`、`operation` 和 `pathParameters` 在同一文件直接调用时才读取对应默认值。每个包单独解析，优先使用该出口唯一的 `*_HTTP_COMPONENT_SCHEMAS` 本包声明。缺少生成器时保留显式字段和来源缺口，不执行模块或据此确认路由已经挂载。[入口筛选](src/repository-index.ts) · [参数与响应读取](src/repository-openapi.ts)
 
-`openapiSource.responseOptions` 提供成功码、原始响应媒体类型、响应头、302 跳转、限流和不可用原因的原值、表达式、字段及默认出处。媒体类型和说明字符串按原值读取，嵌套 schema 引用继续沿原定义定位。省略的客户端限流选项使用原 `clientOperation` 的默认表达式，显式 false、未知覆盖和成员写入分别保留准确结果。`responseRenderer` 定位所属平台或 Rental 原渲染函数、默认表达式和按源码顺序排列的响应声明。其 `source-reference` 状态保留原响应组合与宿主转换的核对入口，独立贡献的可用性转换沿同源函数读取。[公共响应生成](../platform-server/src/platform-openapi.ts) · [Rental 独立贡献](https://github.com/JinPen-G/Zelo-rental-core/blob/78edf34dea4ca7ee7d20abe318f6f9696413beb2/src/http-openapi.ts)
+`openapiSource.requestOptions` 从原操作的外层展开读取正文必填、媒体类型和 multipart 编码，保留原值、字段及覆盖来源。字符串按原值读取，动态写入和无法核定所属接口的覆盖保留 `source-reference`。`requestRenderer` 定位公共和各 Core 原生成器的正文条件、缺省必填及媒体类型，最终正文沿对应生成器核对。[公共正文生成](../platform-server/src/platform-openapi.ts) · [Rental 历史正文生成](https://github.com/JinPen-G/Zelo-rental-core/blob/78edf34dea4ca7ee7d20abe318f6f9696413beb2/src/http-openapi-contract.ts)
+
+`openapiSource.responseOptions` 提供成功码、原始响应媒体类型、响应头、302 跳转、限流和不可用原因的原值、表达式、字段及默认出处。媒体类型和说明字符串按原值读取，嵌套 schema 引用继续沿原定义定位。省略的客户端限流选项使用原 `clientOperation` 的默认表达式，显式 false、未知覆盖和成员写入分别保留准确结果。`responseRenderer` 定位所属平台或 Core 原渲染函数、默认表达式和按源码顺序排列的响应声明。其 `source-reference` 状态保留原响应组合与宿主转换的核对入口，独立贡献的可用性转换沿同源函数读取。[公共响应生成](../platform-server/src/platform-openapi.ts) · [Rental 历史独立贡献](https://github.com/JinPen-G/Zelo-rental-core/blob/78edf34dea4ca7ee7d20abe318f6f9696413beb2/src/http-openapi.ts)
 
 `apiFieldsStatus=indexed` 表示已登记字段资料可静态读取。正式接口贡献的 `details.openapi` 保留请求体、参数、响应、递归引用和 JSON Pointer，原 `x-schemaStatus`、`x-schemaGaps` 继续表达字段完整性。Controller/DTO 对照、动态资料与实际运行按各自入口核验。CLI 显示来源、状态和缺口，`--json` 保留完整资料。
 
@@ -640,7 +642,9 @@ AI 等公共数据能力通过可省略的 `lock.dataCapabilities` 选择，单�
 
 Node 出口 `@rental-os/core-contracts/platform-data-package` 提供 `readPlatformDataCapabilityPackage(directory, release)` 和 `requirePlatformDataCapabilityFiles(files, release)`，只读取明确文件、校验整个归档与逐文件摘要，不执行包代码或 SQL。宿主兼容检查使用 `coreDeploymentHostVersions(lock)`，数据前置使用 `checkPlatformDataCapabilities(lock)`；缺选装能力仍按原 `manifest.requires` 兼容规则拒绝。
 
-两个读取入口对已展开的固定包使用同一归档核验。跨 Windows/Linux 读取时，仅兼容原确定性 gzip 头的 OS 字节 `10`/`3` 差异，文件集合、逐文件摘要及其余归档字节仍须匹配原发行。下载的压缩包始终由 `readCoreArchive` 按原完整字节 SHA-256 严格核验。
+两个入口都核对已展开包的文件集合和逐文件摘要。提供原 `.tgz` 时，[`readCoreArchive`](src/archive.ts) 始终按原始压缩字节校验完整 SHA-256，失败即拒绝。未提供原包时，`@rental-os/core-contracts/archive` 的 `rebuildPinnedCoreArchive` 可从已展开的固定文件或原锁指定的来源重制归档，无法匹配时返回 `undefined`。重制时只允许还原历史 gzip 头的标准 OS 字节（Linux `3`、Windows `10`、macOS `19`），整包 SHA-256 仍须与原锁一致。
+
+含内层归档摘要的组合包须在同一固定环境中一次成套制备。跨系统读取不保证重新打包得到相同字节，不得用重制结果覆盖原发行或更换原摘要。
 
 `createCoreMigrationDeployment({ lock, platform, cores, dataCapabilities })` 中的能力字节 Map 必须与锁中所选集合完整一致，部署顺序为公共 → `core.*` → `platform-capability.*`。能力迁移用自身 ID 命名空间，保留原摘要与顺序；未选材料、缺包或摘要变化都会拒绝。只有所选数据所有者的真实物理观察和原执行账均就绪，才通过宿主数据门禁。[迁移组合](src/deployment.ts) · [原账观察](../core-host/README.md#读取原迁移账与实际结构)
 
@@ -682,7 +686,9 @@ node packages/core-contracts/dist/generate-guide.js <Core清单JSON绝对路径>
 
 打包时复用正式出口 `pinCoreDocumentationLinks(text, sourceFile, source)`，以原源码文件路径解释相对链接并固定到本次提交，保留外链、围栏及行内代码示例。抽出的章节锚点指回公开手册；完整README可传第四参数true保留本页锚点。链接越出固定源码仓库时拒绝，生成过程不访问网络或执行文档命令。[生成源码](src/guide.ts) · [工单打包消费者](../example-tickets-core/src/package.ts)
 
-Node专用出口 `@rental-os/core-contracts/archive` 提供 `createCoreArchive(files)` 与 `readCoreArchive(bytes, expectedSha256)`，采用USTAR+gzip。相同文件按固定排序、权限和时间打包；校验整个压缩包SHA-256后返回内存文件。首版最多5000文件，包含清单、README/LICENSE/CORE_GUIDE.md、入口、迁移与资源的去重集合；清单资源和归档共用同一总数上限。单文件32MiB、解压总量128MiB，只接普通文件，不接PAX/软硬链接、目录条目、重复或越界路径。包内禁止实际 `.env`、Git元数据和node_modules；保留 `.env.example` 模板入口。
+Node专用出口 `@rental-os/core-contracts/archive` 提供 `createCoreArchive(files)` 与 `readCoreArchive(bytes, expectedSha256)`，采用USTAR+gzip。相同文件按固定排序、权限和时间打包；校验整个压缩包SHA-256后返回内存文件。首版最多5000文件，包含清单、README/LICENSE/CORE_GUIDE.md、入口、迁移与资源的去重集合；清单资源和归档共用同一总数上限。单文件32MiB、解压总量256MiB，只接普通文件，不接PAX/软硬链接、目录条目、重复或越界路径。包内禁止实际 `.env`、Git元数据和node_modules；保留 `.env.example` 模板入口。
+
+普通开发宿主用 `withCoreArchiveCompressionCache` 在一次同步准备内复用 gzip 结果，最多暂存 32 MiB 压缩内容。打包和迁移核对每次都按当前文件重新构造 USTAR，按其完整 SHA-256 查找，压缩包返回独立字节并重新核验原锁。调用结束或抛错即释放缓存。读取外部原包仍直接校验原始压缩字节。
 
 ## 打包与本地安装准备
 

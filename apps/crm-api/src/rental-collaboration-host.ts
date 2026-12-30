@@ -1,7 +1,6 @@
-import { composeSelectedAutomationParticipants } from "./automation-participants";
-import { createCrmPlatformData } from "./crm-platform-data";
 /** 多Core协作的共享静态装配；行业包只在宿主相遇，公共底座不导入行业包。
  * 沿Rental唯一Auth/Guard/Client与绑定实例；构造只核固定包，不连接、迁移或自动发布规则。 */
+import { composeSelectedAutomationParticipants } from "./automation-participants";
 import { type ExecutionContext } from "@nestjs/common";
 import type { ConfigService } from "@nestjs/config";
 import { CoreDeploymentLockSchema, coreOpenApiSchema, type CoreDeploymentLock } from "@rental-os/core-contracts";
@@ -78,7 +77,7 @@ export function prepareRentalCrmCollaborationCores(value: CoreDeploymentLock, op
   prepareMultimodal?: PrepareMultimodalHost;
 } = {}) {
   const { lock } = selectCorePackages(value);
-  const crmSetup = (options.prepareCrm ?? prepareSelectedCrmHost)(lock, options.handoff);
+  const crmSetup = prepareSelectedCrmHost(lock, options.handoff, options.prepareCrm);
   const multimodalSetup = (options.prepareMultimodal ?? prepareSelectedMultimodalHost)(lock, options.handoff);
   const setups = lock.cores.filter(pin => pin.manifest.id !== "rental").map((pin): RentalHostCoreSetup<RentalCrmAdditionalBinding> => {
     const setup = pin.manifest.id === "crm" ? crmSetup?.setup : multimodalSetup?.setup;
@@ -103,16 +102,14 @@ export function createRentalCrmCollaborationHost<Binding>(driver: RentalCrmHostD
     federation?: { publicOrigin: string; localBrowserOrigin?: string; sessions: FederationSessionAuthority };
   }) {
     const { lock, rental: rentalPin } = selection(input.lock);
-    if (lock.cores.some(pin => pin.manifest.id === "crm")) {
-      const { bindCrmPlatformDataClient }: typeof import("@rental-os/crm-core/platform-host") = require("@rental-os/crm-core/platform-host");
-      input = { ...input, database: bindCrmPlatformDataClient(input.database, createCrmPlatformData<Tx>()) };
-    }
     let source: ReturnType<typeof createRentalServiceCompletion> | undefined;
     let automation: PlatformAutomationRuntime<Tx> | undefined;
     const requireHandoff = () => { if (!automation) throw new Error("原事件交接尚未装配"); return automation.handoff; };
     let collaboration: PlatformCollaborationRuntime<Tx> | undefined;
     const { crmSetup, multimodalSetup, setups } = prepareRentalCrmCollaborationCores(lock, {
       handoff: requireHandoff, prepareCrm: driver.prepareCrm, prepareMultimodal: driver.prepareMultimodal });
+    // 主宿主和后续协作、自动化、移除观察必须共用同一个已绑定的 Client。
+    if (crmSetup) input = { ...input, database: crmSetup.bindPlatformData(input.database) };
     const host = driver.compose({ ...input, lock, additionalCores: setups,
       authSessionExtension: input.federation?.sessions,
       receiptCommitted: (tx, receipt) => {

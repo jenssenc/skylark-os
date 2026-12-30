@@ -11,7 +11,7 @@ import { clientOwnsRentalOrder } from '@rental-os/rental-core/client-order-owner
 import { assertRentalBusinessTenantAccessAfterLock, hasRentalBusinessTenantFence } from '@rental-os/rental-core/postgres-business-fence';
 import { getRequestIdentity } from '@rental-os/platform-server/request-identity';
 import { AiTaskRepositoryError } from '../ai-task.repository';
-import { holdAiTaskDeploymentAdmission, withAiTaskTransactionAuthority, type AiTaskTransactionReference } from '../task-transaction-authority';
+import { holdAiTaskDeploymentAdmission, readOriginalRecoveryOrigin, withAiTaskTransactionAuthority, type AiTaskTransactionReference } from '../task-transaction-authority';
 import { TASK_TEXT_MODEL_TOOL } from '../model-input/task-model-input';
 import { requestFingerprint } from '@rental-os/platform-contracts/request-fingerprint';
 import { AiClientPolicyAuthority, type AiClientTaskDependencies } from './client-task.authority';
@@ -419,35 +419,17 @@ export async function withClientSelectedOriginalTask<T>(db: AiClientTaskDependen
   // Recovery can meter its current observation, but cannot add an action or
   // successor. Preserve the original identities across every such transaction;
   // original repositories still own all status/revision/receipt transitions.
-  const recoveryOrigin = async (reader: Pick<PrismaClient, 'aiRun'>
-    & Partial<Pick<PrismaClient, 'aiStep' | 'aiTaskRunPlan'>>) => {
-    if (!reader.aiStep || !reader.aiTaskRunPlan) throw unavailable();
-    const where = { scopeId: task.scopeId, taskId: task.id };
-    const runs = await reader.aiRun.findMany({ where, orderBy: { sequence: 'asc' }, take: 1001,
-      select: { id: true, taskId: true, scopeId: true, sequence: true, actorKind: true, actorId: true,
-        resourceOriginRunId: true, inputReceiptId: true } });
-    const steps = await reader.aiStep.findMany({ where, orderBy: { id: 'asc' }, take: 1001,
-      select: { id: true, taskId: true, scopeId: true, runId: true, actionId: true, requestFingerprint: true,
-        inputRef: true, toolCode: true, toolVersion: true, sequence: true } });
-    const plans = await reader.aiTaskRunPlan.findMany({ where, orderBy: { runId: 'asc' }, take: 1001,
-      select: { taskId: true, scopeId: true, runId: true, planHash: true } });
-    if (!runs.length || runs.length > 1000 || steps.length > 1000 || plans.length > 1000
-      || runs.some(run => run.scopeId !== task.scopeId || run.taskId !== task.id
-        || run.actorKind !== 'CUSTOMER' || run.actorId !== owner)
-      || steps.some(step => step.scopeId !== task.scopeId || step.taskId !== task.id
-        || step.toolCode !== TASK_TEXT_MODEL_TOOL || step.toolVersion !== AI_TOOL_DRAFT_VERSION
-        || !runs.some(run => run.id === step.runId))
-      || plans.some(plan => plan.scopeId !== task.scopeId || plan.taskId !== task.id
-        || !runs.some(run => run.id === plan.runId))) throw denied();
-    return hash({ runs, steps, plans });
-  };
+  const recoveryOrigin = (reader: Pick<PrismaClient, 'aiRun'> & Partial<Pick<PrismaClient, 'aiStep' | 'aiTaskRunPlan'>>) =>
+    readOriginalRecoveryOrigin(reader, task, { kind: 'CUSTOMER', id: owner, toolCode: TASK_TEXT_MODEL_TOOL, toolVersion: AI_TOOL_DRAFT_VERSION });
   const originalRecovery = operation === 'recover' ? await recoveryOrigin(db) : undefined;
   // Cancellation uses only the original Task control mutation. It never opens
   // Step/Invocation writes or requires a new model execution/financial grant.
-  const acceptsReference = (reference: AiTaskTransactionReference) => operation === 'cancel'
-    ? reference.kind === 'task_control'
-    : reference.kind !== 'creation' && reference.kind !== 'task_control'
+  const acceptsReference = (reference: AiTaskTransactionReference) => {
+    if (originalRecovery) return originalRecovery.accepts(reference);
+    if (operation === 'cancel') return reference.kind === 'task_control' && reference.recoveryRunId === undefined;
+    return reference.kind !== 'creation' && reference.kind !== 'task_control'
       && (operation === 'execute' || reference.kind === 'task');
+  };
   return withAiTaskTransactionAuthority({ binding: hash({ scope: scope.materialScope, command, operation }), begin: async (tx, reference) => {
     if (!acceptsReference(reference)) throw denied();
     const material = await new PrismaClientSceneMaterialRepository(db).findSource(scope.materialScope, original.materialRef);
@@ -462,7 +444,7 @@ export async function withClientSelectedOriginalTask<T>(db: AiClientTaskDependen
       const access = await policy.policy({ ...scope.materialScope, identity: scope.input.identity },
         operation === 'recover' ? 'read' : operation, tx, true);
       if (access.id !== original.policyId) throw denied();
-      if (originalRecovery !== undefined && await recoveryOrigin(tx) !== originalRecovery) throw denied();
+      if (originalRecovery !== undefined && (await recoveryOrigin(tx)).fingerprint !== originalRecovery.fingerprint) throw denied();
       // The atomic answer consumer independently requires both current policies.
       if (operation === 'submit_input') await policy.policy({ ...scope.materialScope, identity: scope.input.identity }, 'resume_input', tx, true);
     };

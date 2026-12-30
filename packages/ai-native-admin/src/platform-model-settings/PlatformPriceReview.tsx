@@ -8,8 +8,9 @@ import { SettingsWorkspace } from '@rental-os/platform-admin/forms';
 import { PlatformPriceReviewSession, type PlatformPriceForm } from './platform-price-review-session';
 import { safeDisplayText } from '../ai-native/safe-display';
 import styles from '../ai-native/AiManagement.module.css';
-
-
+import type { AiGatewayPriceReviewResponseDraft } from '@rental-os/platform-contracts/ai-finance';
+import type { ReactNode } from 'react';
+import type { FinanceViewProps } from '../settings-views';
 
 const messages = { idle: '仅登记管理员核对的预算费率，不是供应商账单或计数证明，也不会启用模型。',
   recorded: '原费率审阅已记录。以下是原版本，不证明当前配置仍相同；计数、预算与派发仍独立校验。',
@@ -18,11 +19,17 @@ const messages = { idle: '仅登记管理员核对的预算费率，不是供应
   invalid: '请明确场景、费率版本、带时区的有效期和六位小数费率，并确认已核对。',
   conflict: '配置修订或费率版本冲突，没有覆盖旧费率；请重新读取配置并审阅。',
   unavailable: '当前配置、计价管理依赖或本地原键存储不可用，未发布新的费率。' };
-export function PlatformPriceReview({ profileId, identity, profile, blocked, audience = 'platform' }: {
+export interface PlatformPriceReviewProps {
   profileId: string; identity: string; profile: { profileId: string; revision: number } | null; blocked: boolean; audience?: 'platform' | 'tenant';
-}) {
-  const { auth, getSession, currentSessionEpoch, identityKey, tenantIdentity, aiBudgetSettingsApi, runtime } = usePlatformModelSettingsRuntime();
-  const { t } = useLocale(), [form] = Form.useForm<PlatformPriceForm>();
+}
+export function PlatformPriceReview(props: PlatformPriceReviewProps) {
+  return <PlatformPriceReviewView {...props} ports={usePlatformModelSettingsRuntime()} language={useLocale()} styles={styles} />;
+}
+
+export function PlatformPriceReviewView({ profileId, identity, profile, blocked, audience = 'platform', ports, language, styles, renderReceipt }:
+  PlatformPriceReviewProps & FinanceViewProps & { renderReceipt?: (receipt: AiGatewayPriceReviewResponseDraft) => ReactNode }) {
+  const { auth, getSession, currentSessionEpoch, identityKey, tenantIdentity, aiBudgetSettingsApi, runtime } = ports;
+  const { t } = language, [form] = Form.useForm<PlatformPriceForm>();
   const currentProfile = useRef({ profile, blocked }); currentProfile.current = { profile, blocked };
   const managePermission = audience === 'platform' ? 'system:ai-provider:manage' : 'system:params:manage';
   const canManage = auth.hasPermission(managePermission);
@@ -91,7 +98,7 @@ export function PlatformPriceReview({ profileId, identity, profile, blocked, aud
       ]} footer={<SaveButton form={form} disabled={disabled} label={t('登记已审阅费率')} successLabel={t('费率审阅已记录')} onSave={session.save} />} />
     </Form>
     {result && <FormSection title={t('原费率审阅收据')}>
-      <dl className={styles.facts}>
+      {renderReceipt ? renderReceipt(result) : <dl className={styles.facts}>
         <div><dt>{t('费率引用')}</dt><dd><code>{result.id}</code></dd></div>
         <div><dt>{t('版本')}</dt><dd>{safeDisplayText(result.priceVersion, 64)} · {t('原配置修订')} {result.configRevision}</dd></div>
         <div><dt>{t('原有效期')}</dt><dd>{safeDisplayText(result.validFrom, 64)} — {safeDisplayText(result.expiresAt, 64)}</dd></div>
@@ -99,7 +106,7 @@ export function PlatformPriceReview({ profileId, identity, profile, blocked, aud
           <div><dt>{t('币种')} · {t('每百万输入 / 输出')}</dt><dd>{result.billing.currency} · {result.billing.inputPerMillion} / {result.billing.outputPerMillion}</dd></div>
           {result.billing.inputCache && <div><dt>{t('每百万缓存读取 / 写入')}</dt><dd>{result.billing.inputCache.readPerMillion} / {result.billing.inputCache.writePerMillion}</dd></div>}
         </> : <div><dt>{t('计量方式')}</dt><dd>{t('输入与输出 Token 原量合计，无金额换算。')}</dd></div>}
-      </dl>
+      </dl>}
       <p className={styles.help}>{t('未授予执行权限；不是供应商账单、能力验证或输入计数证明。')}</p>
     </FormSection>}
   </section>;

@@ -1,3 +1,6 @@
+/** Original Task resource rows, limits and receipts shared by both hosts.
+ * Hosts retain their own authority/transaction participants; independent recovery
+ * carries its original Run reference and never joins public read observations. */
 import { isStrictAiTaskTransactionBoundary, type AiTaskTransactionBoundary } from '../../task-transactions';
 import { prismaRuntime } from '@rental-os/platform-server/prisma-runtime';
 import type { Prisma, PrismaClient } from '@prisma/client';
@@ -71,7 +74,8 @@ export class TaskExecutionBudgetRepository implements AiTaskExecutionBudgetPort 
   constructor(private readonly db: Db, private readonly scopes: AiTaskExecutionScopeSource,
     private readonly policies: AiTaskExecutionPolicySource,
     private readonly evidenceSource: AiTaskExecutionEvidenceSource | undefined, private readonly clock: () => Date,
-    private readonly transactions: Pick<AiTaskTransactionBoundary<Tx>, 'withAiTaskTransaction'>, private readonly nativeScope = false) {
+    private readonly transactions: Pick<AiTaskTransactionBoundary<Tx>, 'withAiTaskTransaction'>, private readonly nativeScope = false,
+    private readonly host: 'public' | 'independent' = 'public') {
     if (!db || typeof db.$transaction !== 'function' || typeof scopes?.resolve !== 'function' || typeof policies?.resolve !== 'function'
       || (evidenceSource !== undefined && typeof evidenceSource.read !== 'function')) {
       throw new AiTaskExecutionBudgetError('AI_RESOURCE_UNAVAILABLE');
@@ -141,9 +145,14 @@ export class TaskExecutionBudgetRepository implements AiTaskExecutionBudgetPort 
   private async verifyCurrentAccess(tx: Tx, taskId: string, lease: AiTaskExecutionLease,
     before: Awaited<ReturnType<AiTaskExecutionScopeSource['resolve']>>,
     operation: Parameters<AiTaskExecutionScopeSource['resolve']>[2] = 'write') {
-    const current = await this.access(taskId, lease, operation, this.nativeScope ? tx : undefined);
+    const current = await this.access(taskId, lease, operation, this.nativeScope || this.host === 'independent' && operation === 'recovery_time' ? tx : undefined);
     if (current.scopeId !== before.scopeId || current.bindingKey !== before.bindingKey) throw new AiTaskExecutionBudgetError('AI_ACCESS_DENIED');
-    const task = await tx.aiTask.findFirst({ where: { AND: [current.taskWhere, { scopeId: current.scopeId }] }, select: { id: true, sceneCode: true } });
+    const where = { AND: [current.taskWhere, { scopeId: current.scopeId }] };
+    if (this.host === 'independent') {
+      if (!await tx.aiTask.findFirst({ where, select: { id: true } })) throw new AiTaskExecutionBudgetError('AI_ACCESS_DENIED');
+      return;
+    }
+    const task = await tx.aiTask.findFirst({ where, select: { id: true, sceneCode: true } });
     if (!task) throw new AiTaskExecutionBudgetError('AI_ACCESS_DENIED');
     if (task.sceneCode === AI_CRM_RENEWAL_TEMPLATE_V1.id && !this.collaboration)
       throw new AiTaskExecutionBudgetError('AI_RESOURCE_UNAVAILABLE');
@@ -411,8 +420,9 @@ const originalWork = async () => {
       if (action === 'reserve' && !recoveryTime) return this.transactions.withAiTaskTransaction(tx, { kind: 'task', taskId: input.taskId }, originalWork);
       // Settling old usage cannot require new-work admission. Public hosts
       // still hold a control-only principal/source lease through COMMIT.
-      return this.nativeScope
-        ? this.transactions.withAiTaskTransaction(tx, { kind: 'task_control', taskId: input.taskId }, originalWork)
+      return this.nativeScope || this.host === 'independent' && recoveryTime
+        ? this.transactions.withAiTaskTransaction(tx, { kind: 'task_control', taskId: input.taskId,
+          ...(this.host === 'independent' && recoveryTime ? { recoveryRunId: input.lease.runId } : {}) }, originalWork)
         : originalWork();
 }, { isolationLevel: prismaRuntime.TransactionIsolationLevel.Serializable, maxWait: 2500, timeout: 5000 });
     return this.observeDelivery(input.lease, async native => {
@@ -458,7 +468,7 @@ const originalWork = async () => {
         || !Number.isSafeInteger(input.maximumMs) || input.maximumMs < 1 || !counter(input.retainMs)
         || !Number.isFinite(Date.parse(input.expiresAt)) || typeof participant?.close !== 'function'
         || typeof participant?.open !== 'function') throw new AiTaskExecutionBudgetError('AI_INVALID_INPUT');
-      if (recoveryTime && (!this.nativeScope || !isRecoveryTimeLease(input.lease) || input.retainMs !== 0n))
+      if (recoveryTime && (this.host === 'public' && !this.nativeScope || !isRecoveryTimeLease(input.lease) || input.retainMs !== 0n))
         throw new AiTaskExecutionBudgetError('AI_ACCESS_DENIED');
       return input;
     };
@@ -483,7 +493,9 @@ const originalWork = async () => {
     checkpoint('rotation_read_closed');
     return this.db.$transaction(async tx => {
 checkpoint('rotation_writer_acquired');
-return this.transactions.withAiTaskTransaction(tx, { kind: recoveryTime ? 'task_control' : 'task', taskId: input.taskId }, async () => {
+return this.transactions.withAiTaskTransaction(tx, recoveryTime
+  ? { kind: 'task_control', taskId: input.taskId, ...(this.host === 'independent' ? { recoveryRunId: input.lease.runId } : {}) }
+  : { kind: 'task', taskId: input.taskId }, async () => {
       await this.currentTask(tx, input.taskId, input.lease, access, operation);
       const held = await this.activeLease(tx, access.scopeId, input.lease);
       if (held.leaseExpiresAt?.getTime() !== Date.parse(input.expiresAt)) throw new AiTaskExecutionBudgetError('AI_ACCESS_DENIED');
@@ -641,7 +653,7 @@ return this.transactions.withAiTaskTransaction(tx, { kind: recoveryTime ? 'task_
    * No Step, invocation, new policy or new resource ceiling can use this path. */
   async reserveRecoveryTime(input: AiTaskExecutionChargeRequest) {
     input = structuredClone(input);
-    if (!this.nativeScope || !input?.lease || !isRecoveryTimeLease(input.lease) || input.resource !== 'active_ms' || input.target?.kind !== 'run')
+    if (this.host === 'public' && !this.nativeScope || !input?.lease || !isRecoveryTimeLease(input.lease) || input.resource !== 'active_ms' || input.target?.kind !== 'run')
       throw new AiTaskExecutionBudgetError('AI_ACCESS_DENIED');
     return this.mutate({ charge: input }, 'reserve', undefined, this.fingerprint(input), true);
   }

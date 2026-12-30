@@ -72,7 +72,10 @@ export const OfferTransportChangeAgreement = PreviewTransportChangeAgreement.ext
   expectedPreviewHash: z.string().regex(/^[a-f0-9]{64}$/) }).strict();
 export const DecideTransportChangeAgreement = z.object({ operationId: Id, expectedRevision: Revision,
   expectedPreviewHash: z.string().regex(/^[a-f0-9]{64}$/), decision: z.enum(["accept", "reject"]), evidence: Evidence }).strict();
-export const TransportChangeAgreementPreparation = z.object({ request: TransportChangeRequestSchema, current: TransportChangeImpact,
+type ChangePreparationShape = { request: typeof TransportChangeRequestSchema; current: typeof TransportChangeImpact };
+export const TransportChangeAgreementPreparation: z.ZodObject<ChangePreparationShape & {
+  businessEffect: z.ZodLiteral<"prepare_change_terms_only">;
+}, "strict"> = z.object({ request: TransportChangeRequestSchema, current: TransportChangeImpact,
   businessEffect: z.literal("prepare_change_terms_only") }).strict();
 export const TransportChangeAgreementPreview = z.object({ requestId: Id, requestRevision: Revision, impact: TransportChangeImpact,
   obligations: z.array(TransportChangeRemainingObligation).max(100), costBasis: Evidence, implementationBasis: Evidence, evidence: Evidence,
@@ -81,11 +84,18 @@ export const TransportChangeAgreementPreview = z.object({ requestId: Id, request
 export type TransportChangeAgreementPreview = z.infer<typeof TransportChangeAgreementPreview>;
 export const ApplyTransportChangeContract = z.object({ operationId: Id, expectedRevision: Revision, expectedOrderRevision: Revision,
   expectedAgreementHash: z.string().regex(/^[a-f0-9]{64}$/), evidence: Evidence }).strict();
-export const TransportChangeContractPreparation = z.object({ request: TransportChangeRequestSchema, current: TransportChangeImpact,
+export const TransportChangeContractPreparation: z.ZodObject<ChangePreparationShape & {
+  availability: z.ZodEnum<["available", "not_connected", "unsupported", "already_applied", "source_changed"]>;
+  basisAccepted: z.ZodBoolean; reasons: z.ZodArray<typeof Evidence>;
+  businessEffect: z.ZodEnum<["reduce_unreceived_contract_obligation", "terminate_returned_delivery_obligation"]>;
+}, "strict"> = z.object({ request: TransportChangeRequestSchema, current: TransportChangeImpact,
   availability: z.enum(["available", "not_connected", "unsupported", "already_applied", "source_changed"]), basisAccepted: z.boolean(), reasons: z.array(Evidence),
   businessEffect: z.enum(["reduce_unreceived_contract_obligation", "terminate_returned_delivery_obligation"]) }).strict();
 export type TransportChangeContractPreparation = z.infer<typeof TransportChangeContractPreparation>;
-export const TransportChangeCommissionsPreparation = z.object({ request: TransportChangeRequestSchema, current: TransportChangeImpact,
+export const TransportChangeCommissionsPreparation: z.ZodObject<ChangePreparationShape & {
+  choices: z.ZodArray<typeof TransportChangeCommissionChoice>; previewHash: z.ZodString; reasons: z.ZodArray<typeof Evidence>;
+  businessEffect: z.ZodLiteral<"cancel_original_unexecuted_commissions">;
+}, "strict"> = z.object({ request: TransportChangeRequestSchema, current: TransportChangeImpact,
   choices: z.array(TransportChangeCommissionChoice), previewHash: z.string().regex(/^[a-f0-9]{64}$/), reasons: z.array(Evidence),
   businessEffect: z.literal("cancel_original_unexecuted_commissions") }).strict();
 export type TransportChangeCommissionsPreparation = z.infer<typeof TransportChangeCommissionsPreparation>;

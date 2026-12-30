@@ -6,9 +6,62 @@ import { BudgetError } from './budget.ports';
 import { PrismaBudgetLedgerRepository, type BudgetLedgerDatabase, type BudgetLedgerTransactionHooks } from './prisma-budget-ledger.repository';
 import { consumeAiCollaborationModelBudget } from '../../collaboration-model-budget';
 
-export { BudgetError } from './budget.ports';
-export type { BudgetAuthority, BudgetEvidencePort, BudgetQuotePort } from './budget.ports';
+export { BudgetError, isOriginalBudgetLifecycleAction } from './budget.ports';
+export type { BudgetAction, BudgetStatus, BudgetPolicyKey, BudgetPolicy, BudgetSettingsOperation,
+  BudgetGrant, BudgetAuthority, BudgetRevalidate, BudgetReserveCommand, BudgetQuote, BudgetQuotePort,
+  BudgetRecord, BudgetUsageEvidence, BudgetEvidencePort, BudgetTransactionRepository } from './budget.ports';
 export { BudgetService } from './budget.service';
+export { quantityAtoms, sameUnit, assertPositiveQuantity } from './budget-quantity';
+export { taskMoneyLimitSchema, validateBudgetSettings, presentBudgetSettingsFields,
+  assertBudgetSettingsPermit, presentPlatformBudgetSettings } from './budget-settings';
+export { budgetSettingsOperationSchema, platformBudgetOperationSchema, platformBudgetReceiptSchema,
+  platformBudgetOperationTarget, platformBudgetOperationWhere, budgetSettingsReceiptSchema,
+  settingsOperationId, checkedSettingsOperation } from './budget-settings-operation';
+export { assertBudgetPolicyBinding } from './budget-policy-binding';
+export { byokMeterScene, BYOK_METER_LIMITS, assertByokMeterLimits, ensureByokMeterPolicy }
+  from './byok-usage-meter';
+export { creditAllocations, creditAtoms, creditAmount, creditConsumption, assertPlatformCreditLimit }
+  from './platform-credit-limit';
+export { platformCreditScene, ensurePlatformCreditPolicy } from './platform-credit-policy';
+export { SubscriptionBudgetEntitlementAdapter, ServerBudgetAuthorityAdapter,
+  PersistedBudgetEvidenceAdapter, unavailableBudgetDependencies, type BudgetAuthorizationSource,
+  type BudgetEntitlementSource, type SubscriptionBudgetEntitlementReader, type BudgetEvidenceBinding,
+  type PersistedBudgetEvidenceSource } from './budget-dependency-adapters';
+export { BudgetGatewayAdapter, isPlatformGatewayContext, type GatewayBudgetReserveRequest,
+  type BudgetGatewayInvocationBinding, type PlatformGatewayContext, type BudgetGatewayContext,
+  type BudgetGatewayBindingSource, type BudgetGatewayLifecycle, type BudgetGatewayUsageBoundary }
+  from './budget-gateway-adapter';
+export { gatewayBudgetPrincipal, gatewayOperatorTenantBudgetPrincipal, gatewayPlatformBudgetPrincipal,
+  type GatewayPlatformBudgetPrincipal } from './gateway-budget-principal';
+export { OperatorTenantInvocationStore, readGatewayConfigurationProfile, type GatewayInvocationReader,
+  type OperatorTenantInvocationChecks, type RegisterGatewayInvocation } from './prisma-gateway-invocation.store';
+export { gatewayPricingSelectionSchema, gatewayPriceBillingSchema, gatewayPriceEvidenceSchema,
+  gatewayInputBoundEvidenceSchema, priceGatewayTokens, priceGatewayTokenBound,
+  type GatewayPricingSelection, type GatewayPriceEvidence, type GatewayInputBoundEvidence } from './gateway-pricing-evidence';
+export { GatewayInputBoundNotFoundError, gatewayPricingInvocationSelect,
+  platformReviewedPricePayloadSchema, platformReviewedPriceReference,
+  type GatewayPricingRecordDb, type GatewayPricingEvidenceSource } from './prisma-gateway-price-store';
+export { GatewayPricingHistory } from './prisma-gateway-price-store';
+export { OperatorTenantCallPricing } from './gateway-call-pricing';
+export { OperatorTenantRecordedPricing } from './gateway-recorded-pricing';
+export { PersistentGatewayBudget } from './persistent-gateway-budget';
+export { PrismaGatewayAccountingFacts, checkedAccountingCall, type GatewayActualUsagePricing,
+  type GatewayAccountingFacts } from './prisma-gateway-accounting-facts';
+export { readOriginalBudgetRecord, type BudgetLedgerDatabase } from './prisma-budget-ledger.repository';
+export { assertTaskMoneyLimit } from './task-money-limit';
+
+/** Host hooks cannot supply a collaboration budget. Only createPublicBudgetLedger
+ * below consumes the participant bound to the original database and Task boundary. */
+export type HostBudgetLedgerHooks = Pick<BudgetLedgerTransactionHooks, 'beginSettings' | 'withTask' | 'nativeAuthorization'>;
+export type BudgetDispatchCheck = NonNullable<BudgetLedgerTransactionHooks['assertDispatch']>;
+export class HostBudgetLedgerRepository extends PrismaBudgetLedgerRepository {
+  constructor(db: BudgetLedgerDatabase, hooks: HostBudgetLedgerHooks, assertDispatch: BudgetDispatchCheck, clock?: () => Date) {
+    if (typeof assertDispatch !== 'function' || typeof hooks?.beginSettings !== 'function' || typeof hooks.withTask !== 'function')
+      throw new BudgetError('UNAVAILABLE');
+    super(db, { beginSettings: hooks.beginSettings.bind(hooks), withTask: hooks.withTask.bind(hooks),
+      nativeAuthorization: hooks.nativeAuthorization, assertDispatch }, clock);
+  }
+}
 
 type TaskTransactions = Pick<ReturnType<typeof createAiTaskTransactionBoundary<Prisma.TransactionClient>>, 'withAiTaskTransaction'>;
 

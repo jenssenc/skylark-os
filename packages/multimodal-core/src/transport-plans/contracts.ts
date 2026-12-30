@@ -153,7 +153,14 @@ export const SaveTransportDocumentDraft = z.object({ operationId: Id, id: Id.opt
   proposedNumber: z.string().trim().max(80), evidence: TransportEvidence }).strict();
 export const PlanRecordKind = z.enum(["plan", "reverse_plan", "batch", "position", "movement", "reservation", "hold", "commission", "document"]);
 export type PlanRecordKind = z.infer<typeof PlanRecordKind>;
-export const PlanRecordSchema = z.discriminatedUnion("kind", [
+type PlanBranch<K extends string, V extends z.ZodTypeAny> = z.ZodObject<{ kind: z.ZodLiteral<K>; value: V }, "strict">;
+export const PlanRecordSchema: z.ZodDiscriminatedUnion<"kind", [
+  PlanBranch<"plan", typeof TransportPlanSchema>, PlanBranch<"batch", typeof CargoBatchSchema>,
+  PlanBranch<"reverse_plan", typeof ReverseTransportPlanSchema>, PlanBranch<"position", typeof CargoPositionSchema>,
+  PlanBranch<"movement", typeof CargoMovementSchema>, PlanBranch<"reservation", typeof CargoReservationSchema>,
+  PlanBranch<"hold", typeof CargoHoldSchema>, PlanBranch<"commission", typeof CommissionSchema>,
+  PlanBranch<"document", typeof TransportDocumentDraftSchema>
+]> = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("plan"), value: TransportPlanSchema }).strict(), z.object({ kind: z.literal("batch"), value: CargoBatchSchema }).strict(),
   z.object({ kind: z.literal("reverse_plan"), value: ReverseTransportPlanSchema }).strict(),
   z.object({ kind: z.literal("position"), value: CargoPositionSchema }).strict(), z.object({ kind: z.literal("movement"), value: CargoMovementSchema }).strict(),
@@ -167,7 +174,8 @@ export type PlanRecordOf<Kind extends PlanRecordKind> = PlanRecordMap[Kind];
 export const PlansQuery = z.object({ kind: PlanRecordKind, orderId: Id.optional(), state: z.string().regex(/^[a-z_]+$/).max(32).optional(),
   offset: z.number().int().min(0).max(1000000).default(0), limit: z.number().int().min(1).max(100).default(20) }).strict();
 export type PlansQuery = z.infer<typeof PlansQuery>;
-export const PlansPage = z.object({ rows: z.array(PlanRecordSchema), total: z.number().int().min(0) }).strict();
+export const PlansPage: z.ZodObject<{ rows: z.ZodArray<typeof PlanRecordSchema>; total: z.ZodNumber }, "strict"> =
+  z.object({ rows: z.array(PlanRecordSchema), total: z.number().int().min(0) }).strict();
 export const CargoBalance = z.object({ lineId: Id, unit: CargoQuantityUnit, contracted: TransportQuantity, received: TransportQuantity,
   unreceived: TransportQuantity, atNodes: TransportQuantity, inCustody: TransportQuantity, delivered: TransportQuantity, returned: TransportQuantity,
   lost: TransportQuantity, reserved: TransportQuantity, frozen: TransportQuantity, available: TransportQuantity,

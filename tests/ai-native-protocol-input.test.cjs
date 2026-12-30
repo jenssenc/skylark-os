@@ -37,7 +37,7 @@ test('missing AbortSignal and malformed credentials yield redacted protocol conf
   await assert.rejects(f.adapter.generate({ ...input(), signal: undefined }, credential, connection), e => e.code === 'CONFIG_INVALID'); assert.equal(f.sent.length, 0);
 });
 test('real strict noEmit validates shared INTERNAL request parser used by gateway and adapter', () => {
-  assert.deepEqual(compileConsumer('import { createPublicModelAdapters } from "@rental-os/ai-native-server/model-adapters"; import { ModelGatewayService } from "@rental-os/platform-server/ai-gateway"; createPublicModelAdapters("openai_chat_completions");'), []);
+  assert.deepEqual(compileConsumer('/// <reference types="node" />\nimport { createPublicModelAdapters } from "@rental-os/ai-native-server/model-adapters"; import { ModelGatewayService } from "@rental-os/platform-server/ai-gateway"; createPublicModelAdapters("openai_chat_completions");'), []);
 });
 test('bounded media protocol is opt-in and never opens text-only Gateway ingress', async () => {
   const { createHash } = require('node:crypto');

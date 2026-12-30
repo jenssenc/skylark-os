@@ -36,6 +36,7 @@
     "./source/ai-native/proposal-preview-state": "./src/ai-native/proposal-preview-state.ts",
     "./source/ai-native/resource-action": "./src/ai-native/resource-action.ts",
     "./source/ai-native/safe-display": "./src/ai-native/safe-display.ts",
+    "./source/ai-native/task-display-locale": "./src/ai-native/task-display-locale.ts",
     "./source/ai-native/task-center-reader": "./src/ai-native/task-center-reader.ts",
     "./source/ai-native/visible-observation-session": "./src/ai-native/visible-observation-session.ts",
     "./source/ai-native/workbench-display-frame": "./src/ai-native/workbench-display-frame.ts",
@@ -84,6 +85,7 @@
     "lint": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
+    "@rental-os/ai-native-admin": "0.3.0",
     "@rental-os/platform-admin": "0.1.0",
     "@rental-os/platform-contracts": "0.1.0",
     "@rental-os/shared": "0.1.0",

@@ -24,16 +24,16 @@ function historyQuery(input: unknown) {
 export const CLAIM_ACCOUNTING_HTTP = {
   prepareClaimAccounting: { ...base, method: "POST", path: "enterprises/:enterpriseId/settlements/claims/:claimId/accounting/prepare",
     permission: "settlements:confirm", summary: "准备原理赔的发布赔付科目及实际价税依据", params: claim,
-    body: PrepareClaimAccounting, response: ClaimAccountingPreparation },
+    body: PrepareClaimAccounting, response: ClaimAccountingPreparation as typeof ClaimAccountingPreparation },
   confirmClaimAccounting: { ...base, startsNewBusiness: true, method: "POST", path: "enterprises/:enterpriseId/settlements/claims/:claimId/accounting",
     permission: "settlements:confirm", summary: "财务确认本笔理赔科目及价税，追加不可变依据", params: claim,
-    body: ConfirmClaimAccounting, response: ClaimAccountingReceipt },
+    body: ConfirmClaimAccounting, response: ClaimAccountingReceipt as typeof ClaimAccountingReceipt },
   claimAccountingHistory: { ...base, method: "GET", path: "enterprises/:enterpriseId/settlements/claims/:claimId/accounting",
     permission: "settlements:read", summary: "读取原理赔财务依据及准确历史分页", params: claim,
-    query: ClaimAccountingHistoryQuery, response: ClaimAccountingHistory },
+    query: ClaimAccountingHistoryQuery, response: ClaimAccountingHistory as typeof ClaimAccountingHistory },
   claimAccountingReceipt: { ...base, purpose: "original_receipt", method: "GET", path: "enterprises/:enterpriseId/settlements/claim-accounting/operations/:operationId",
     permission: "settlements:read", summary: "只读本人理赔财务确认原收据", params: enterprise.extend({ operationId: SettlementId }).strict(),
-    response: ClaimAccountingReceiptLookup }
+    response: ClaimAccountingReceiptLookup as typeof ClaimAccountingReceiptLookup }
 } as const satisfies Readonly<Record<string, SubdomainHttpRoute>>;
 export function createClaimAccountingHttpHandlers(service: ClaimAccountingService) {
   return {

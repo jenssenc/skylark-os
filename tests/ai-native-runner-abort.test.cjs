@@ -1,8 +1,7 @@
 'use strict';
-const { load } = require('./fixtures/ai-native/rental-compatibility-source.cjs');
+const { load, loadRuntime, authorizedRunnerHarness } = require('./fixtures/ai-native/task-authorized-runner.cjs').runnerSources();
 const test = require('node:test'), assert = require('node:assert/strict');
 const { getEventListeners } = require('node:events');
-const { authorizedRunnerHarness } = require('./fixtures/ai-native/task-authorized-runner.cjs');
 const deferred = () => { let resolve; const promise = new Promise(r => { resolve = r; }); return { promise, resolve }; };
 
 // Run orchestration is measured separately from the three original Step charges.
@@ -63,7 +62,7 @@ test('host interruption reaches an in-flight executor and late success cannot re
   const h = await authorizedRunnerHarness(), controller = new AbortController(), entered = deferred(), late = deferred(), returned = deferred();
   const timers = new Map();
   const config = h.configuration(); config.clock = { now: () => 0, setTimeout: callback => { timers.set(callback, callback); return callback; }, clearTimeout: handle => timers.delete(handle) };
-  const root = load('@rental-os/ai-native-server/runtime/runner/authorized-persistent-task-input.composition').composeAuthorizedPersistentTaskInputRunner(config);
+  const root = loadRuntime('runner/authorized-persistent-task-input.composition').composeAuthorizedPersistentTaskInputRunner(config);
   let effectSignal;
   h.control.execute = async (_input, signal) => { effectSignal = signal; entered.resolve(); await late.promise; returned.resolve(); return { kind: 'succeeded', payload: { synthetic: 'late' } }; };
   let result, error, settled = false;
@@ -128,8 +127,8 @@ test('abort with a lost artifact COMMIT reply still reads the original result an
 
 test('host abort during execution authorization cannot dispatch when credentials eventually return', { timeout: 10000 }, async () => {
   const h = await authorizedRunnerHarness(), controller = new AbortController(), entered = deferred(), release = deferred();
-  const { composePersistedTaskAuthorization } = load('@rental-os/ai-native-server/runtime/task-authorization.composition');
-  const { composeCurrentAuthorizedPersistentTaskInputRunner } = load('@rental-os/ai-native-server/runtime/runner/authorized-persistent-task-input.composition');
+  const { composePersistedTaskAuthorization } = loadRuntime('task-authorization.composition');
+  const { composeCurrentAuthorizedPersistentTaskInputRunner } = loadRuntime('runner/authorized-persistent-task-input.composition');
   const current = composePersistedTaskAuthorization({ ...h.authorization, db: h.db, clock: h.configuration().wall });
   let executionRead = false;
   const root = composeCurrentAuthorizedPersistentTaskInputRunner(h.configuration(), { ...current,

@@ -1,5 +1,7 @@
 # Zelo Rental Core
 
+[租赁结算事件](src/collaboration-services.ts)经公共服务的 `readAutomationEventRecord` 读取信封和指纹，`lockServiceOwnerFacts` 在同一事务锁定负责人身份事实。组合时须配套提供这两个出口。订单、地点、字段和原收据仍交[租赁协作参加者](src/collaboration.ts)核实。
+
 [寄送运单](admin/orders/ShipmentList.tsx)沿订单页切换。分页读取 GET /rental/v1/orders 时可传 shipment=all、outbound 或 return，按订单分页并返回本页已获权订单对应的承运事件摘要。搜索可匹配当前方向的运单号。同一订单可有寄出和退回两行，合计按订单数显示。可成对传入 shipmentUpdatedFrom（含）和 shipmentUpdatedBefore（不含），按同方向同运单号最新承运事件的发生时间筛选，响应中 shipmentWindow 回显该范围。billingStage 依据整单签收、交寄凭证标记计租阶段。详情回读原订单的承运事件，办理仍在原订单进行。
 
 同仓初始来源为原 `Zelo-rental-core` 已合提交 `0dc7ec61e7f3bd758f873c6eb75ad14a89f25853`。本包继续纳入原行业扩展固定 `f732e8d301bdc718b423d1c4c4fa4a2d13d294c9` 的资产来源、成本及原租金/现金归属成果，保留当前跨 Core 收据交接、会话装配和三行业模板。当前 PostgreSQL 17 数据为 `0.2.0` 的独立空 schema 初始基线；原 `0.1.16` 的十六份迁移属于历史分期，旧发行、七份既有 SQL 与新增九份 SQL 的原字节和身份保留。新开发在本仓 `packages/rental-core` 提交。
@@ -57,6 +59,8 @@ Rental Core 按租户与经营空间（`rental-workspace`）双层边界隔离�
 [租赁岗位定义](admin/assistant/definitions.ts)和[原会话工厂](admin/assistant/index.tsx)通过[底座登记规范](../platform-admin/README.md#agent-contributions-v1)接入。销售、运输与工单由各自来源登记，租赁不替它们提供执行权。原租赁聊天沿[模型读取适配](admin/assistant/ai-operator/conversation-models.ts)使用公共模型选择逻辑，保留原准入和业务收据复核。
 
 ### 标准 Agent 工作能力
+
+对话和任务中心都通过 [ai-task-results](src/ai-task-results.ts) 选择原快照中唯一的模型结果引用。只有这三个场景中已成功或已失败的模型步骤可以提供定位。结果正文仍按原 Run、步骤和当前读权核对，未知结果只能沿原操作查询。
 
 `@rental-os/rental-core/ai` 的 [createRentalStandardAiContribution](src/ai.ts) 提供订单查询、开业检查和租赁方案准备三个有版本的工作模板。模板复用原 `order_explanation`、`opening_diagnosis`、`quote_clarification` 场景及准确工具版本。订单查询和开业检查保留读取／分析；租赁方案准备还声明原报价保存、原报价结果读取、经审批建单和原订单结果读取，仍由现有服务和审批流程执行，选择模板本身不产生业务动作。
 

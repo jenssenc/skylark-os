@@ -8,5 +8,6 @@ export { ApprovalDecisionService, ApprovalPersistenceRepository, AiApprovalRepos
   type AiApprovalAuthority, type AiApprovalDecisionValue } from './approval-persistence.repository';
 export { ApprovalConsumptionPersistenceRepository, AiApprovalConsumptionRepositoryError, type ApprovalConsumptionDatabase,
   type ApprovalEffectSource, type HeldApprovalConsumptionInput } from './approval-consumption-persistence.repository';
-export type { AiApprovalConsumptionInput, AiApprovalConsumptionRecord } from './approval-consumption.ports';
+export type { AiApprovalConsumptionInput, AiApprovalConsumptionRecord, AiApprovalConsumptionStatus,
+  AiApprovalConsumptionAuthority, AiApprovalConsumptionRepository } from './approval-consumption.ports';
 export { AiApprovalConsumptionService } from './approval-consumption.service';

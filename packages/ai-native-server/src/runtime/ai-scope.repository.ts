@@ -46,7 +46,7 @@ export class AiScopeRepository {
     try { return await this.db.aiScope.findFirst({ where: { ...columns }, select }); }
     catch { throw new AiScopeResolutionError('AI_STORAGE_UNAVAILABLE'); }
   }
-  private project(row: ScopeRow | null, columns: ReturnType<typeof aiPersistenceScopeColumns>): AiProfileScope {
+  protected project(row: ScopeRow | null, columns: ReturnType<typeof aiPersistenceScopeColumns>): AiProfileScope {
     if (!row) throw new AiScopeResolutionError('AI_RESOURCE_UNAVAILABLE');
     if (row.kind !== columns.kind || row.scopeKey !== columns.scopeKey
       || row.tenantId !== columns.tenantId || row.workspaceId !== columns.workspaceId) throw new AiScopeResolutionError('AI_SCOPE_CHANGED');
