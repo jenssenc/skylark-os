@@ -10,6 +10,9 @@ import { accountingCutoffAt } from "./postgres-asset-accounting-cutoff";
 import { RENTAL_INDUSTRY_FEATURES, requireRentalIndustryEntitlement } from "./industry-entitlements";
 import { decodePartner, invalidPartner, partnerActor, partnerHistories, type AgreementRow, type PartnerRecord } from "./postgres-partner-storage";
 import { requestFingerprint } from "./postgres-idempotency";
+import { partnerPaymentPosition } from "./partner-payments";
+import { pendingPartnerCash } from "./postgres-partner-settlement";
+import type { PartnerSettlementLine } from "./partner-assets";
 
 type Source = Awaited<ReturnType<typeof accountingSources>>;
 type History = Awaited<ReturnType<typeof partnerHistories>> extends Map<string, infer H> ? H : never;
@@ -25,7 +28,19 @@ function projectCosts(record: PartnerRecord, history: History, targets: Map<stri
   zone: string, cutoff: number, result: Map<string, PartnerCostBasis>) {
   const receipts = new Map(record.receipts.filter(row => row.target.kind === kind && targets.has(row.target.id)).map(row => [row.id, row]));
   const byEvent = new Map(history.timeline.map(row => [row.eventId, row]));
-  const confirmations = new Map(history.timeline.flatMap(row => row.input.action === "confirm" ? [[row.input.settlementId, row] as const] : []));
+  const confirmations = new Map<string, History["timeline"][number]>();
+  const confirmedLines = new Map<string, Map<string, PartnerSettlementLine>>();
+  let terminatedAt = Infinity;
+  const latest = new Map<string, string>(), disputed = new Map<string, string>();
+  for (const row of history.timeline) {
+    if (Date.parse(row.recordedAt) > cutoff) break;
+    const input = row.input;
+    if (input.action === "reconcile") latest.set(input.month, row.eventId);
+    if (input.action === "confirm") confirmations.set(input.settlementId, row);
+    if (input.action === "terminate") terminatedAt = Date.parse(input.effectiveAt);
+    if (input.action === "dispute") disputed.set(input.lineId, row.recordedAt);
+    if (input.action === "resolve") disputed.delete(input.lineId);
+  }
   const changedAt = history.timeline.at(-1)!.recordedAt;
   for (const receipt of receipts.values()) {
     const id = receipt.target.id, facts = targets.get(id)!;
@@ -36,7 +51,9 @@ function projectCosts(record: PartnerRecord, history: History, targets: Map<stri
   for (const bill of record.settlements) {
     if (bill.zone !== zone) throw invalidPartner();
     const confirmation = confirmations.get(bill.id), reconciled = byEvent.get(bill.id);
-    if (!reconciled || Date.parse(reconciled.recordedAt) > cutoff || bill.status === "superseded") continue;
+    const current = latest.get(bill.month) === bill.id;
+    if (!reconciled || Date.parse(reconciled.recordedAt) > cutoff || !confirmation && !current) continue;
+    const position = partnerPaymentPosition(bill, cutoff);
     const byLine = new Map<string, PartnerCostBasis>();
     for (const line of bill.lines) {
       const receipt = receipts.get(line.receiptId);
@@ -46,23 +63,29 @@ function projectCosts(record: PartnerRecord, history: History, targets: Map<stri
       if (line.sources.some(row => row.kind !== "fixed" && !facts.sourceLocations.some(ref =>
         ref.sourceId === row.sourceId && ref.source === (row.kind === "work_order" ? "work_order" : "order"))))
         throw new ForbiddenException("合作分摊原件已不在当前经营范围");
-      const gap = (code: string) => output.gaps.push({ code, month: bill.month, recordedAt: reconciled.recordedAt });
-      if (line.disputed) gap("partner_disputed");
-      if (!line.confirmed || !confirmation || Date.parse(confirmation.recordedAt) > cutoff) {
-        if (bill.status !== "confirmed" || line.disputed) gap("partner_settlement_pending");
+      const gap = (code: string, recordedAt: string) => output.gaps.push({ code, month: bill.month, recordedAt });
+      const disputeAt = disputed.get(line.id);
+      if (disputeAt) gap("partner_disputed", disputeAt);
+      if (!line.confirmed || !confirmation) {
+        // 已解争议的未确认行仍须追加对账，不能在解除冻结时消失。
+        if (current) gap("partner_settlement_pending", reconciled.recordedAt);
         continue;
       }
       if (line.difference === null || !line.sources.length) throw invalidPartner();
+      const months = confirmedLines.get(line.receiptId) ?? new Map<string, PartnerSettlementLine>();
+      months.set(bill.month, line);
+      confirmedLines.set(line.receiptId, months);
       // 一行只归本次已确认差额。原单多次对账和后续退款都保留各自独立的登记时间。
       const at = line.sources.reduce((latest, row) => Math.max(latest, Date.parse(row.occurredAt)), -Infinity);
       if (!Number.isFinite(at) || at > Date.parse(confirmation.recordedAt)) throw invalidPartner();
       const occurredAt = new Date(at).toISOString();
       if (assetMonth(occurredAt, zone) !== bill.month) throw invalidPartner();
-      if (line.difference < 0) gap("partner_recoverable");
-      if (bill.paymentStatus === "overpaid") gap("partner_overpaid");
+      if (line.difference < 0) gap("partner_recoverable", confirmation.recordedAt);
+      const overpaidAt = position.overpaid.size ? position.overpaid.get(line.id) : position.overpaidAt;
+      if (overpaidAt) gap("partner_overpaid", overpaidAt);
       // 已计入取得凭证的费用与租入应付缺少独立性证明时，不再把同一份额重复列为费用。
       if (facts.costs.some(cost => cost.kind === "receipt" && cost.classification === "expense" && cost.amount > 0
-        && receipt.receiptReferences.some(ref => ref.claimId === cost.id))) gap("partner_cost_overlap");
+        && receipt.receiptReferences.some(ref => ref.claimId === cost.id))) gap("partner_cost_overlap", confirmation.recordedAt);
       else output.entries.push({ source: "partner", sourceId: record.id, key: JSON.stringify([bill.id, line.id, confirmation.eventId]),
         revision: String(confirmation.revision), metric: "expense", amount: line.difference, occurredAt,
         recordedAt: confirmation.recordedAt, month: bill.month, recordedMonth: assetMonth(confirmation.recordedAt, zone) });
@@ -84,6 +107,12 @@ function projectCosts(record: PartnerRecord, history: History, targets: Map<stri
   }
   for (const receipt of receipts.values()) {
     const output = result.get(receipt.target.id)!;
+    const pending = pendingPartnerCash(record, receipt, targets.get(receipt.target.id)!, cutoff,
+      confirmedLines.get(receipt.id), terminatedAt);
+    const open = new Set(output.gaps.filter(gap => gap.code === "partner_settlement_pending").map(gap => gap.month));
+    for (const [month, recordedAt] of pending) {
+      if (!open.has(month)) output.gaps.push({ month, code: "partner_settlement_pending", recordedAt });
+    }
     output.version = requestFingerprint([record.id, receipt.id, record.termsRevision, output.entries, output.gaps]);
   }
 }

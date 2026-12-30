@@ -53,19 +53,19 @@ export function decodeAssetTransfer(row: AssetTransferRow): RentalAssetTransfer 
 
 /** 只有作为跨店交接依据时才查原操作。发运以资产为目标，签收和返源以调拨单为目标。
  * 仅验证原收据，不能把两次经办人的身份和操作号带出到退出详情。 */
-async function verifyTransferReceipts(client: Pick<RentalCoreFactTransaction, "$queryRaw">, tenantId: string, workspaceId: string,
-  completed: RentalAssetTransfer[]) {
-  if (!completed.length) return;
+export async function verifyTransferReceipts(client: Pick<RentalCoreFactTransaction, "$queryRaw">, tenantId: string, workspaceId: string,
+  transfers: RentalAssetTransfer[]) {
+  if (!transfers.length) return [];
   const invalid = () => new ServiceUnavailableException("原调拨发运或签收收据不完整，请核对原操作");
-  const byId = new Map(completed.map(row => [row.id, row]));
-  const events = await client.$queryRaw<Array<{ transferId: string; revision: number; operationId: string; actorUserId: string }>>(sql`
-    SELECT "transferId",revision,body->>'operationId' AS "operationId",body->>'actorUserId' AS "actorUserId"
+  const byId = new Map(transfers.map(row => [row.id, row]));
+  const events = await client.$queryRaw<Array<{ id: string; transferId: string; revision: number; operationId: string; actorUserId: string }>>(sql`
+    SELECT id,"transferId",revision,body->>'operationId' AS "operationId",body->>'actorUserId' AS "actorUserId"
     FROM rental_asset_transfer_events WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId}
       AND "transferId" IN (${join([...byId.keys()])}) AND revision IN (1,2)`);
-  if (events.length !== completed.length * 2) throw invalid();
+  if (events.length !== transfers.reduce((count, row) => count + row.revision, 0)) throw invalid();
   const expected = events.map(({ transferId, revision, operationId, actorUserId }) => {
     const transfer = byId.get(transferId);
-    if (!transfer || !actorUserId || !operationId || !/^[A-Za-z0-9_-]{1,128}$/u.test(operationId)) throw invalid();
+    if (!transfer || revision > transfer.revision || !actorUserId || !operationId || !/^[A-Za-z0-9_-]{1,128}$/u.test(operationId)) throw invalid();
     const dispatch = revision === 1;
     const action = dispatch ? "dispatch" : transfer.status === "received" ? "receive" : "return_to_source";
     const response = { tenantId, workspaceId, actorUserId, targetId: dispatch ? transfer.assetId : transferId,
@@ -78,6 +78,7 @@ async function verifyTransferReceipts(client: Pick<RentalCoreFactTransaction, "$
     JOIN rental_order_idempotency_records r ON r."tenantId"=${tenantId} AND r."workspaceId"=${workspaceId}
       AND r.action=e.action AND r."idempotencyKey"=e.key AND r.status='succeeded' AND r."orderId" IS NULL AND r.response=e.response`);
   if (result?.matched !== expected.length) throw invalid();
+  return events.map(({ id, transferId, revision }) => ({ id, transferId, revision }));
 }
 
 export async function readAssetTransfers(client: Pick<RentalCoreFactTransaction, "$queryRaw">, tenantId: string, workspaceId: string,

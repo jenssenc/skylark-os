@@ -12,7 +12,7 @@ import { resolveUserBusinessLocationScope } from "./business-location-scope";
 import { RENTAL_CORE_ID } from "./core-identity";
 import { RENTAL_INDUSTRY_FEATURES, type RentalIndustryEntitlement } from "./industry-entitlements";
 import { readRentalFulfillmentAdmission } from "./postgres-fulfillment-admission";
-import { confirmedWaitDispatch, effectiveStatus, WaitStore, waitNoticeObservation, waitRow } from "./postgres-waitlist";
+import { confirmedWaitDispatch, effectiveStatus, WaitStore, waitClock, waitNoticeObservation, waitRow } from "./postgres-waitlist";
 import { batchReceipt, WaitRead } from "./postgres-waitlist-read";
 import { scanWaitlist, waitSupplyUnchanged, type WaitNoticeBasis } from "./postgres-waitlist-scan";
 import { lockWaitApprover, WaitAuthority, waitCustomer, type WaitActor, type WaitScope, type WaitTx } from "./waitlist-authority";
@@ -87,6 +87,8 @@ export function createWaitlistApplication(input: Sources, entitlement: RentalInd
       // 原任务认领不代表仍具备新业务资格；原员工与作业的权限分别复验，绝不构造员工会话。
       const { tenantId, workspaceId, businessObjectId: id } = log;
       if (!scan || !id || log.eventCode !== waitEvent || log.businessObjectType !== "waitlist" || log.attempts !== 0
+        || log.maxAttempts !== 1 || log.sentAt !== null || log.providerMessageId !== null || log.provider !== "sms_pending"
+        || (log.status !== "queued" && log.status !== "failed")
         || log.idempotencyKey !== waitEvent + ":" + id) return "invalid_source";
       const scope = { tenantId, workspaceId };
       try {
@@ -105,6 +107,7 @@ export function createWaitlistApplication(input: Sources, entitlement: RentalInd
           JOIN rental_tenant_business_settings s ON s."tenantId"=p."tenantId" AND s."workspaceId"=p."workspaceId"
           WHERE p."tenantId"=${tenantId} AND p."workspaceId"=${workspaceId} AND p.id=${id} AND p."logId"=${log.id}
             AND p."dispatchedAt" IS NULL AND p.reason IS NULL
+            AND p."acceptedAt" IS NULL AND p."deliveredAt" IS NULL AND p."openedAt" IS NULL
             AND t.id=${log.templateId} AND t.version=${log.templateVersion}
             AND t."eventCode"=${waitEvent} AND t.channel='sms' AND t.status='enabled' AND length(trim(t."providerTemplateCode"))>0
             AND jsonb_typeof(t."variableSchema")='object'
@@ -124,8 +127,7 @@ export function createWaitlistApplication(input: Sources, entitlement: RentalInd
           || (sms.provider !== "aliyun_sms" && sms.provider !== "tencent_sms")) return "channel_unavailable";
         const template = { id: log.templateId, version: log.templateVersion, providerTemplateCode: entry.providerTemplateCode,
           channelRevision: smsRevision(sms.id, sms.provider, sms.updatedAt) };
-        if (!entry.previewSource || entry.result.observedAt !== entry.observedAt.toISOString()
-          || entry.previewSource !== previewSource(entry.result, template, policy)) return "notice_unavailable";
+        if (!entry.previewSource || entry.result.observedAt !== entry.observedAt.toISOString()) return "notice_unavailable";
         const authorized = await approver(tx,scope,entry.approvedBy,entry.customerId,"dispatch");
         if (typeof authorized === "string") return "authority_changed";
         const { locations } = authorized;
@@ -134,12 +136,15 @@ export function createWaitlistApplication(input: Sources, entitlement: RentalInd
         if (row.customerId !== entry.customerId) return "invalid_source";
         if (locations && waitLocations(row.fields.demand).some(place => !locations.includes(place))) return "authority_changed";
         if (!row.fields.consent?.sms) return "not_consented";
-        if (row.orderBound || row.orderId !== null || row.revision !== entry.revision || effectiveStatus(row) !== "active") return "intent_changed";
+        const at = await waitClock(tx);
+        if (entry.expiresAt<=at) return "opportunity_expired";
+        if (row.orderBound || row.orderId !== null || row.revision !== entry.revision || effectiveStatus(row,at) !== "active") return "intent_changed";
         if (!row.available || row.supply !== entry.supply) return "supply_lost";
         // 补扫清除检查时点只表示原供给须再核实，不代表客户改过清单或整单已经缺货。
         if (!row.checkedAt) return "supply_changed";
-        const variables = log.variables, candidate = waitNoticeCandidate(entry.result);
-        if (!candidate || candidate.observedAt !== entry.result.observedAt || !variables
+        const variables = log.variables, candidate = waitNoticeCandidate(entry.result,at);
+        if (!candidate || entry.previewSource !== previewSource(candidate, template, policy)) return "notice_unavailable";
+        if (candidate.observedAt !== entry.result.observedAt || !variables
           || typeof variables !== "object" || Array.isArray(variables)) return "invalid_source";
         const specifications = await lockWaitSpecifications(tx,primary.core,scope);
         try {
@@ -172,7 +177,7 @@ export function createWaitlistApplication(input: Sources, entitlement: RentalInd
           && currentObservation.result.complete ? "supply_changed" : "notice_unavailable";
         if (!Array.isArray(currentObservation.result.candidates)
           || !currentObservation.result.candidates.some(current =>
-            current.observedAt === currentObservation.result.observedAt && Date.parse(current.expiresAt)>Date.now()
+            current.observedAt === currentObservation.result.observedAt && Date.parse(current.expiresAt)>at.getTime()
             && waitSameCandidate(candidate, current))) return currentObservation.result.complete ? "supply_changed" : "notice_unavailable";
         if (!contact.phone) return "contact_unavailable";
         // 旧消息的纯定位入口仍可核验；不得借本次派发改写服务、清单、观察或截止。
@@ -188,7 +193,7 @@ export function createWaitlistApplication(input: Sources, entitlement: RentalInd
         if (input.secrets.fingerprint(canonicalSmsRecipient(recipient)) !== log.recipientFingerprint) return "invalid_source";
         if (!await waitFrequency(tx, row, policy, id)) return "frequency_limited";
         // 作业无权冒充客户试算；若队列等待期间依据已变化，必须回到真实受权预览。
-        if (!await waitPriceCurrent(tx, scope, entry.result)
+        if (!await waitPriceCurrent(tx, scope, candidate, entry.result.priceSequence)
           || !await waitSupplyUnchanged(tx, row, candidate, entry.result, access)) return "supply_changed";
         await integrations.integrations.assertEnabledInTransaction(tx, tenantId, "sms", sms.provider, { requireDefault: true });
         const selected = await tx.tenantIntegrationConfig.findFirst({ where: { id: sms.id, tenantId, updatedAt: sms.updatedAt,

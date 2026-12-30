@@ -9,7 +9,8 @@ import { RENTAL_CARRIER_SHIPMENT_EVENT_TYPES, RentalAssetStatus, type RentalAsse
 import { readRentalCategoryCode } from "./category-identity";
 import { requestFingerprint } from "@rental-os/platform-contracts/request-fingerprint";
 import type { RentalCoreFactTransaction } from "./core-fact-storage";
-import { bufferedRentalPeriod, reservedRentalPeriod } from "./occupancy";
+import { bufferedRentalPeriod, reservedRentalPeriod, type DispatchLoading } from "./occupancy";
+import { outgoingDispatchForOrder } from "./postgres-dispatch-occupancy";
 import { postgresUtc } from "./postgres-utc";
 import { cleaningNamespace } from "./work-order-cleaning";
 import { listCleaningProgress } from "./postgres-work-order-cleaning";
@@ -286,6 +287,7 @@ export async function readWaitlistReservations(tx: Pick<RentalCoreFactTransactio
       AND r."itemGroupId" IN (${join(groups)}) AND r.status IN ('soft','confirmed','fulfilled')
       AND (r.status<>'soft' OR r."expiresAt" IS NULL OR r."expiresAt">=${postgresUtc(at)})
       AND (o.id IS NULL OR o."fulfillmentMode"='carrier_shipping' OR r.status='fulfilled'
+        OR (r.status='confirmed' AND o."fulfillmentMode" IN ('delivery','onsite_delivery') AND ${outgoingDispatchForOrder})
         OR ${consumables.length ? sql`r."itemGroupId" IN (${join(consumables)})` : sql`false`}
         OR r.quantity<=0 OR r."releasedQuantity" NOT BETWEEN 0 AND r.quantity OR r."endAt"<=r."startAt"
         OR CASE WHEN buffer.prep ~ '^[0-9]{1,5}$' AND buffer.turnaround ~ '^[0-9]{1,5}$'
@@ -360,7 +362,7 @@ async function waitlistInTransit(tx: Pick<RentalCoreFactTransaction, "$queryRaw"
 export async function readWaitlistCapacity(tx: Pick<RentalCoreFactTransaction, "$queryRaw">,
   tenantId: string, workspaceId: string,
   batch: WaitlistStockRead, assets: Asset[], controls: Awaited<ReturnType<typeof readAssetControlReservations>>,
-  carrierOrders: string[], now: Date, limit: number) {
+  carrierOrders: string[], now: Date, limit: number, loads: ReadonlyMap<string, DispatchLoading>) {
   const windows = [batch, ...batch.additional ?? []];
   // 同一件可能跨店归还后再借，须看这件的前后单，不能只读本店的订单。只取分配及原预占时窗，不投影客户资料。
   const assignments = assets.length ? await tx.$queryRaw<Assignment[]>(sql`
@@ -386,6 +388,7 @@ export async function readWaitlistCapacity(tx: Pick<RentalCoreFactTransaction, "
   // 数量库存沿本店预占取承运单，单件还要包括从别店发出、约定在本店归还的在途前单。
   const inTransit = await waitlistInTransit(tx, tenantId, workspaceId,
     [...carrierOrders, ...assignments.filter(row => row.carrier).map(row => row.orderId)], now);
+  for (const [id, load] of loads) if (load.departed) inTransit.add(id);
   const occupancy = new Map<string, AssignmentOccupancy[]>();
   function add(row: AssignmentOccupancy) {
     const rows = occupancy.get(row.assetId);
@@ -398,7 +401,7 @@ export async function readWaitlistCapacity(tx: Pick<RentalCoreFactTransaction, "
       throw new ServiceUnavailableException("候补单件分配缺少唯一有效的原预占");
     checkBuffers(row.rule);
     const period = reservedRentalPeriod(row.startAt.toISOString(), row.endAt.toISOString(),
-      row.fulfilled ? "FULFILLED" : "CONFIRMED", row.rule, now);
+      row.fulfilled ? "FULFILLED" : "CONFIRMED", row.rule, now, loads.get(row.orderId));
     add({ ...period, assetId: row.assetId, orderId: row.orderId, status: row.fulfilled ? "picked_up" : row.status,
       locationId: row.locationId, returnLocationId: row.returnLocationId });
   }

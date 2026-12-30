@@ -8,7 +8,7 @@ import { hasEffectivePermission } from "@rental-os/platform-server/permission-ma
 import { isPrismaKnownRequestError } from "@rental-os/platform-server/prisma-runtime";
 import { canManageWorkspaceWideNotifications } from "./workbench";
 import { canonicalSmsRecipient } from "./business-runtime-ports";
-import { waitNoticeSource, waitReceiptQueryable } from "./postgres-waitlist";
+import { waitClock, waitNoticeSource, waitReceiptQueryable } from "./postgres-waitlist";
 import { hasRentalBusinessTenantFence, lockRentalBusinessTenant } from "./postgres-business-fence";
 import { isNotificationDraftCacheLog, isVerifiedNotificationDraftCacheLog, readNotificationDraftCacheLog, stripNotificationDraftCacheBody } from "./notification-log-cache";
 import type { RentalBusinessRuntimeTransaction, RentalBusinessRuntimeStorage, RentalBusinessMemberships, RentalBusinessNotifications, RentalBusinessSecretBox, RentalBusinessCorporateSettlement } from "./business-runtime-ports";
@@ -313,6 +313,14 @@ function maskRecipient(recipient: string): string {
 function isSmsRecipient(value: string): boolean {
   const normalized = String(value ?? "").trim();
   return /^\+?[0-9][0-9\- ]{5,24}$/u.test(normalized);
+}
+
+/** 人工核对与作业轮询共用。一次候补运输只有一个终态，迟到的受理或待核结果不能覆盖它。 */
+function hasFinalWaitReceipt(previous: RentalNotificationSendLogV1 | undefined, log: RentalNotificationSendLogV1) {
+  return previous?.businessObjectType === "waitlist" && previous.eventCode === "waitlist.available"
+    && previous.id === log.id && previous.tenantId === log.tenantId && previous.businessObjectId === log.businessObjectId
+    && previous.idempotencyKey === log.idempotencyKey && !!previous.providerMessageId && !!previous.sentAt
+    && (previous.status === "delivered" || previous.status === "delivery_failed");
 }
 
 function notificationReceiptProvider(log: RentalNotificationSendLogV1) {
@@ -5076,7 +5084,7 @@ export class RentalBusinessService<TTransaction extends RentalBusinessRuntimeTra
       }
     }
     const render = (source: string) => source.replace(/\{\{(\w+)\}\}/g, (_match, key: string) => String(input.variables[key] ?? ""));
-    const timestamp = rateAt ?? stamp();
+    const timestamp = waitlist && tx ? (await waitClock(tx)).toISOString() : rateAt ?? stamp();
     const log: RentalNotificationSendLogV1 = {
       id: uid("notification"), tenantId, templateId: template.id, templateVersion: template.version,
       eventCode: template.eventCode, channel: template.channel,
@@ -5143,6 +5151,7 @@ export class RentalBusinessService<TTransaction extends RentalBusinessRuntimeTra
   applyNotificationLogToCache(tenantId: string, context: BusinessContext, log: RentalNotificationSendLogV1) {
     const state = this.state(tenantId, context);
     const index = state.notificationLogs.findIndex((item) => item.id === log.id);
+    if (hasFinalWaitReceipt(state.notificationLogs[index], log)) return;
     // This synchronous callback cannot prove a draft's current deletion
     // journal. Keep it bodyless and unavailable until original readback.
     const cached = isNotificationDraftCacheLog(log) ? stripNotificationDraftCacheBody(log) : log;
@@ -5245,7 +5254,8 @@ export class RentalBusinessService<TTransaction extends RentalBusinessRuntimeTra
         if (!waitlist || !rolledBack || !current.observation || current.log.attempts !== 0
           || !["queued","failed"].includes(current.log.status)) throw error;
         const released = await this.factStore.updateNotificationDelivery(tenantId, id, {
-          observation: current.observation, releaseLease: true, nextAttemptAt: stamp()
+          // 认领没有改写原到期时刻。仅释放本次租约，不能用应用节点时间把旧任务提前或延期。
+          observation: current.observation, releaseLease: true
         });
         if (released) return released;
         const latest = await this.factStore.findNotificationDelivery(tenantId, id);
@@ -5278,7 +5288,7 @@ export class RentalBusinessService<TTransaction extends RentalBusinessRuntimeTra
       } else sent = await this.notificationRuntime.sendNotificationSms(...args);
       if (!sent.configured || !sent.provider) throw new ServiceUnavailableException("短信平台尚未配置或未启用");
       providerAccepted = true;
-      // 只在明确受理后记时。若首次落库失应答，原版本的备用写回沿用同一时间和回执号。
+      // 仅明确受理后保留调用侧观察；仓储在原版本首次成功写回时以库时落账，备用写回沿用同一回执号。
       if (waitlist) acceptedAt = stamp();
       // attempts 只在这里（记录结果）递增；认领只占租约。
       const updated = await this.factStore.updateNotificationDelivery(tenantId, id, {
@@ -5319,6 +5329,8 @@ export class RentalBusinessService<TTransaction extends RentalBusinessRuntimeTra
           // 结果本身已经不确定，不能因为写状态再次失败而安排自动重试。
         }
         if (!updated) this.logger.error(`短信结果持久化未确认，须按原记录核对 tenant=${tenantId} notification=${id}`);
+        // begin 已提交不可重发的原状态。缺少落库证明时不把应用时钟、次数或服务商回包写成缓存事实。
+        if (waitlist && !updated) return current.log;
         const result = updated ?? {
           ...current.log,
           status: "delivery_uncertain" as const,
@@ -5466,7 +5478,8 @@ export class RentalBusinessService<TTransaction extends RentalBusinessRuntimeTra
     if (!this.notificationRuntime || !this.secretBox) return { polled: 0, delivered: 0, deliveryFailed: 0, pending: 0, uncertain: 0, ids: [], errors };
     const key = JSON.stringify([tenantId, workspaceId]);
     const cursor = waitlist && this.waitReceiptPages.get(key);
-    const through = cursor?.through ?? new Date();
+    if (waitlist && !this.prisma) throw new ServiceUnavailableException("候补回执轮询缺少原事务权威接点");
+    const through = cursor?.through ?? (waitlist && this.prisma ? await waitClock(this.prisma) : new Date());
     const rows = waitlist
       ? await this.factStore.listWaitlistReceipts?.(tenantId, workspaceId, through, cursor?.after, take) ?? []
       : await this.factStore.listSentNotificationDeliveries(tenantId, workspaceId, take);
@@ -5476,7 +5489,7 @@ export class RentalBusinessService<TTransaction extends RentalBusinessRuntimeTra
       results.push(log);
       if (!cache) return;
       const index = cache.notificationLogs.findIndex((item) => item.id === log.id);
-      if (index >= 0) cache.notificationLogs[index] = log;
+      if (index >= 0 && !hasFinalWaitReceipt(cache.notificationLogs[index], log)) cache.notificationLogs[index] = log;
     };
     for (const row of rows) {
       if (waitlist) {

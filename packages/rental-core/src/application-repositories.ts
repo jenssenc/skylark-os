@@ -11,6 +11,7 @@ import { RentalCoreConfigRepository, type RentalCoreConfigurationStorage,
 import { RentalBusinessConfigRepository, type RentalBusinessConfigurationStorage,
   type RentalBusinessConfigurationTransaction } from "./postgres-business-configuration";
 import { RentalCoreFactRepository, requestRentalOrderVisibilityWhere } from "./postgres-core-facts";
+import { assertPartnerQuoteSupply } from "./postgres-partner-supply";
 import type { RentalCoreFactStorage, RentalCoreFactTransaction, RentalCoreFactContacts } from "./core-fact-storage";
 import { RentalBusinessFactRepository, createRentalQuoteConfigurationReader } from "./postgres-business-facts";
 import type { RentalBusinessFactStorage, RentalBusinessFactTransaction, RentalBusinessFactContacts } from "./business-fact-storage";
@@ -78,6 +79,7 @@ export function createRentalApplicationRepositories<Tx extends RentalRepositoryT
     // 报价和核心使用同一配置仓储；不能另外构造带不同事件或配置来源的实例。
     quoteConfiguration: coreConfiguration,
     quoteConfigurationBasis: createRentalQuoteConfigurationReader<Tx>(coreConfiguration, businessConfiguration),
+    assertPartnerQuoteSupply: (tx, workspaceId, quote, groups) => assertPartnerQuoteSupply(tx, coreFacts, workspaceId, quote, groups),
     ...(notification ? { events: { notification } } : {})
   });
   const state = new RentalStateRepository<Tx>(database, configuration, {

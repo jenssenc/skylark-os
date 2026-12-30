@@ -1,0 +1,51 @@
+/** 调度入口只认当前宿主应用。按原号读取不触发重试，业务字段由服务端逐项复核。 */
+import { BadRequestException, Body, Controller, Get, HttpCode, Inject, Param, Post, Req } from "@nestjs/common";
+import { RENTAL_HTTP_DISPATCH, type RentalHttpApplications } from "./http-applications";
+import { rentalHttpIdempotencyKey } from "./http-context";
+import type { DispatchAssessment, DispatchAssignment, DispatchCancellation, DispatchDecision, DispatchExecution, DispatchList,
+  DispatchResourceCommand, DispatchResourceKey, DispatchResourceList, DispatchRouteKey, DispatchSource } from "./transport-dispatch";
+
+type Request = { headers?: Record<string, unknown> };
+function checked<T extends { operationId: string }>(req: Request, input: T): T {
+  if (!input?.operationId || rentalHttpIdempotencyKey(req) !== input.operationId)
+    throw new BadRequestException("调度原操作号与请求不一致");
+  return input;
+}
+
+@Controller("rental/v1/dispatch")
+export class RentalDispatchController {
+  constructor(@Inject(RENTAL_HTTP_DISPATCH) private readonly app: RentalHttpApplications["dispatch"]) {}
+
+  @Post("origin") @HttpCode(200) origin(@Body() input: DispatchSource) { return this.app.origin(input); }
+  @Post("preview") @HttpCode(200) preview(@Body() input: DispatchAssessment) { return this.app.preview(input); }
+  @Post("routes") @HttpCode(200) routes(@Body() input: DispatchList) { return this.app.routes(input); }
+  @Post("route") @HttpCode(200) route(@Body() input: DispatchRouteKey) { return this.app.route(input); }
+  @Post("resources") @HttpCode(200) resources(@Body() input: DispatchResourceList) { return this.app.resources(input); }
+  @Post("resource") @HttpCode(200) resource(@Body() input: DispatchResourceKey) { return this.app.resource(input); }
+  @Get("operations/:operationId") original(@Param("operationId") id: string) { return this.app.original(id); }
+
+  @Post("resources/record") @HttpCode(200)
+  recordResource(@Req() req: Request, @Body() input: DispatchResourceCommand) {
+    return this.app.recordResource(checked(req, input));
+  }
+
+  @Post("assign") @HttpCode(200)
+  assign(@Req() req: Request, @Body() input: DispatchAssignment) {
+    return this.app.assign(checked(req, input));
+  }
+
+  @Post("decide") @HttpCode(200)
+  decide(@Req() req: Request, @Body() input: DispatchDecision) {
+    return this.app.decide(checked(req, input));
+  }
+
+  @Post("execute") @HttpCode(200)
+  execute(@Req() req: Request, @Body() input: DispatchExecution) {
+    return this.app.execute(checked(req, input));
+  }
+
+  @Post("cancel") @HttpCode(200)
+  cancel(@Req() req: Request, @Body() input: DispatchCancellation) {
+    return this.app.cancel(checked(req, input));
+  }
+}

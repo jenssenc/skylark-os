@@ -3,8 +3,9 @@ import { arrayOf, objectOf, queryParam, type ContractOperation, type SchemaObjec
 import { ASSET_PROFILE_ID_PATTERN, ASSET_PROFILE_OPERATION_PATTERN } from "./asset-operating-profile";
 import { RENTAL_CURRENCY_CODES, RENTAL_FULFILLMENT_MODES } from "./contracts";
 import { PARTNER_ACTIONS, PARTNER_DEDUCTIONS, PARTNER_EXIT_TYPES, PARTNER_STATUSES, PARTNER_PAYMENT_STATES, PARTNER_VIEW, PARTNER_SETTLE,
-  PARTNER_PAY, PARTNER_WRITE_CODES, type PartnerAction, type PartnerAgreement, type PartnerPreview,
-  type PartnerReceipt, type PartnerSettlement, type PartnerTerms } from "./partner-assets";
+  PARTNER_PAY, PARTNER_EXPORT, PARTNER_WRITE_CODES, type PartnerAction, type PartnerAgreement, type PartnerPreview, type PartnerStatement,
+  PARTNER_ASSET_STATES, type PartnerAssetPosition, type PartnerReceipt, type PartnerSettlement, type PartnerSettlementLine, type PartnerSettlementSource,
+  type PartnerTerms } from "./partner-assets";
 
 const obj = (fields: Record<string, SchemaObject>) => objectOf(fields, Object.keys(fields), false);
 const nullable = (schema: SchemaObject) => ({ ...schema, nullable: true });
@@ -33,8 +34,15 @@ const terms = { ...common, fee, qualification: evidenceReference, qualifiedUntil
   recoveryMinutes: minutes, turnaroundMinutes: minutes, liability: evidenceReference, maintenance: evidenceReference,
   insurance: evidenceReference, recallTerms: evidenceReference, currency, splitDisputed: bool } satisfies Record<keyof PartnerTerms, SchemaObject>;
 const receive = { target, receivedAt: at, quantity, replacesReceiptId: nullable(uuid) };
+const replacesAgreement = obj({ id: uuid, revision });
 const handover = { exitId: uuid, exitRevision: revision, quantity, condition: text(500),
   attachmentReferences: { ...arrayOf(text(200)), maxItems: 30, uniqueItems: true } };
+const ownershipChange = { exitId: uuid, exitRevision: revision, quantity, target, effectiveAt: at,
+  counterpartyConfirmation: evidenceReference, evidenceReference, basis: { oneOf: [
+    obj({ type: values("purchase"), claims: { ...arrayOf(obj({ claimId: uuid, revision })), minItems: 1, maxItems: 30 } }),
+    obj({ type: values("transfer"), agreementId: uuid, agreementRevision: revision, receiptId: uuid })
+  ] } };
+const ownershipChanges = { ...arrayOf(obj(ownershipChange)), minItems: 1, maxItems: 100 };
 const visibleTerms = obj({ ...terms, fee: nullable(fee) });
 const account = { beneficiary: text(200), accountReference: id, accountLastFour: { type: "string", pattern: "^[0-9]{4}$" }, verifiedAt: at };
 const allocations = { ...arrayOf(obj({ lineId: uuid, amount: { ...money, minimum: 0.01 } })), minItems: 1, maxItems: 1000 };
@@ -45,59 +53,96 @@ const variants = {
   draft: { terms: obj(terms), expectedRevision: { ...revision, minimum: 0 } },
   activate: { counterpartyConfirmation: evidenceReference, rateConfirmed: yes },
   extend: { endAt: at, qualifiedUntil: at, qualification: evidenceReference, counterpartyConfirmation: evidenceReference },
-  receive: { ...receive, claimIds: { ...arrayOf(uuid), minItems: 1, maxItems: 30, uniqueItems: true }, condition: values("accepted", "damaged") },
+  receive: { ...receive, replacesAgreement, claimIds: { ...arrayOf(uuid), minItems: 1, maxItems: 30, uniqueItems: true }, condition: values("accepted", "damaged") },
   inspect: { receiptId: uuid, inspectedAt: at }, recall: { receiptId: nullable(uuid), effectiveAt: at, notifiedAt: at },
-  return: { receiptId: uuid, ...handover }, terminate: { effectiveAt: at }, account, reconcile: { month, previewToken },
+  return: { receiptId: uuid, ...handover, ownershipChanges }, terminate: { effectiveAt: at, ownershipChanges },
+  account, reconcile: { month, previewToken },
   submit: bill, dispute, resolve: dispute, confirm: bill, pay: { ...bill, ...payment, ...payee },
   reverse_payment: { ...bill, ...payment, paymentId: uuid }
 } satisfies Record<PartnerAction, Record<string, SchemaObject>>;
-const receipt = obj({ ...receive, id: uuid, recordedAt: at, acceptedAt: nullable(at), recalledAt: nullable(at),
+const receiptFields = { ...receive, replacesAgreement: nullable(replacesAgreement), id: uuid, recordedAt: at, acceptedAt: nullable(at), recalledAt: nullable(at),
   receiptReferences: arrayOf(obj({ acquisitionId: uuid, revision, lineId: uuid, claimId: uuid, receiptId: id, quantity })),
-  returns: arrayOf(obj({ ...handover, locationId: id, handedOverAt: at, evidenceReference })) } satisfies Record<keyof PartnerReceipt, SchemaObject>);
-const source = obj({ kind: values("received", "refunded", "voided", "fixed", "work_order"), sourceId: id, key: { type: "string" },
-  revision: { type: "string" }, amount, occurredAt: at, recordedAt: at });
+  returns: arrayOf(obj({ ...handover, locationId: id, handedOverAt: at, evidenceReference })) } satisfies Record<keyof PartnerReceipt, SchemaObject>;
+const receipt = objectOf(receiptFields, Object.keys(receiptFields).filter(key => key !== "replacesAgreement"), false);
+const sourceFields = { kind: values("received", "refunded", "voided", "fixed", "work_order"), sourceId: id, key: { type: "string" },
+  revision: { type: "string" }, amount, occurredAt: at, recordedAt: at,
+  rent: obj({ orderLineId: id, quoteLine: { ...count, minimum: 1 }, feeAmount: amount, attributedAmount: amount,
+    confirmedAt: at, cashEventId: id }),
+  fixed: obj({ quantity, days: count, dailyUnitFee: money, exitId: nullable(uuid), exitRevision: nullable(revision) })
+} satisfies Record<keyof PartnerSettlementSource, SchemaObject>;
+const source = objectOf(sourceFields, Object.keys(sourceFields).filter(key => key !== "rent" && key !== "fixed"), false);
 const line = { receiptId: uuid, target, quantity, base: nullable(amount), deductions: nullable(amount), payable: nullable(amount),
-  previouslyConfirmed: amount, difference: nullable(amount), gaps: arrayOf({ type: "string" }), sources: arrayOf(source) };
-const preview = { month, currency, zone: text(100), termsRevision: revision, lines: arrayOf(obj(line)), difference: nullable(amount), previewToken
-} satisfies Record<keyof PartnerPreview, SchemaObject>;
+  previouslyConfirmed: amount, difference: nullable(amount), gaps: arrayOf({ type: "string" }), sources: arrayOf(source),
+  share: obj({ rateBps: { ...count, maximum: 10000 }, basisBefore: amount, basisAfter: amount, deductionChange: amount })
+} satisfies Record<keyof PartnerSettlementLine, SchemaObject>;
+const settlementLine = (extra: Record<string, SchemaObject>) => objectOf({ ...line, ...extra },
+  [...Object.keys(line).filter(key => key !== "share"), ...Object.keys(extra)], false);
+const preview = { month, currency, zone: text(100), termsRevision: revision, lines: arrayOf(settlementLine({})), difference: nullable(amount), previewToken
+} satisfies Record<Exclude<keyof PartnerPreview, "hasChanges">, SchemaObject>;
 const settlement = obj({ ...preview, id: uuid, status: values("reconciling", "submitted", "confirmed", "superseded"),
   confirmedAt: nullable(at), accountRevision: nullable(revision), paid: nullable(amount), outstanding: nullable(amount),
   paymentStatus: nullable(values(...PARTNER_PAYMENT_STATES)),
-  lines: arrayOf(obj({ ...line, id: uuid, confirmed: bool, disputed: bool })), payments: arrayOf(obj({ ...payment, ...payee, id: uuid,
+  lines: arrayOf(settlementLine({ id: uuid, confirmed: bool, disputed: bool })), payments: arrayOf(obj({ ...payment, ...payee, id: uuid,
     action: values("pay", "reverse_payment"), paymentId: nullable(uuid), recordedAt: at, evidenceReference }))
 } satisfies Record<keyof PartnerSettlement, SchemaObject>);
 const key = { id: uuid, operationId, action };
+const conflicts = arrayOf(objectOf({ receiptId: uuid, poolOnly: yes,
+  code: values("reservation", "work_order", "control", "in_transit", "in_use", "disposition", "source_changed") }, ["receiptId", "code"], false));
+const assetState = values(...PARTNER_ASSET_STATES);
 export const PARTNER_SCHEMAS: Record<string, SchemaObject> = {
   PartnerCommand: { oneOf: PARTNER_ACTIONS.map(name => {
     const fields = { action: values(name), operationId, expectedRevision: revision, reason, confirmed: yes, evidenceReference, ...variants[name] };
-    return objectOf(fields, Object.keys(fields).filter(key => key !== "allocations"), false);
+    return objectOf(fields, Object.keys(fields).filter(key => key !== "allocations" && key !== "ownershipChanges" && key !== "replacesAgreement"), false);
   }) },
   PartnerOperation: { oneOf: [obj({ status: values("unknown") }),
     obj({ ...key, status: values("committed"), revision, eventId: uuid, recordedAt: at }),
     obj({ ...key, status: values("rejected"), expectedRevision: count, message: { type: "string" } })] },
   PartnerList: obj({ rows: arrayOf(obj(summary)), nextAfter: nullable(uuid) }),
-  PartnerPreview: obj(preview),
+  PartnerAssetList: obj({ nextAfter: nullable(uuid), observedAt: at, rows: arrayOf(obj({
+    agreementId: uuid, agreementNo: common.agreementNo, revision, ownerName: common.ownerName, operatorId: id,
+    partnerName: summary.partnerName, receiptId: uuid, target, itemGroupId: id, locationId: nullable(id), status: assetState,
+    receivedAt: at, quantity, remainingQuantity: count, pendingReturnQuantity: count, recalledAt: nullable(at),
+    expiresAt: at, rentalAuthorized: bool, authorizedFrom: nullable(at), conflicts
+  } satisfies Record<keyof PartnerAssetPosition, SchemaObject>)) }),
+  PartnerPreview: obj({ ...preview, hasChanges: bool }),
+  PartnerStatement: obj({ agreementId: uuid, agreementNo: common.agreementNo, operatorId: id, partnerName: summary.partnerName,
+    revision, month, currency, zone: preview.zone, mode: values("share", "fixed"), previewToken, canExport: bool,
+    settlements: arrayOf(obj({ id: uuid, termsRevision: revision, confirmedAt: at, difference: amount, paid: nullable(amount),
+      outstanding: amount, paymentStatus: values(...PARTNER_PAYMENT_STATES),
+      lines: arrayOf(obj({ id: uuid, receiptId: uuid, kind: values("asset", "lot"), quantity, receivedAt: at,
+        base: amount, deductions: nullable(amount), payable: amount, previouslyConfirmed: amount, difference: amount, disputed: bool })) }))
+  } satisfies Record<keyof PartnerStatement, SchemaObject>),
   PartnerAgreement: obj({ ...summary, terms: visibleTerms, termsRevision: revision, receipts: arrayOf(receipt),
     activatedAt: nullable(at), terminatedAt: nullable(at), versions: arrayOf(obj({ revision, recordedAt: at,
       action: values("activate", "extend"), counterpartyConfirmation: evidenceReference, evidenceReference, terms: visibleTerms })),
     handovers: arrayOf(obj({ receiptId: uuid, exitId: uuid, exitRevision: revision, type: values(...PARTNER_EXIT_TYPES),
-      quantity, remainingQuantity: count, handedOverAt: at, recordedAt: at, locationId: id, awaitingAcknowledgement: bool })),
+      quantity, remainingQuantity: count, handedOverAt: at, recordedAt: at, sourceLocationId: id, locationId: id, awaitingAcknowledgement: bool })),
+    ownershipChanges: nullable(arrayOf(obj({ ...ownershipChange, revision, recordedAt: at }))),
     settlements: nullable(arrayOf(settlement)), accounts: nullable(arrayOf(obj({ ...account, revision, evidenceReference }))),
     history: arrayOf(obj({ revision, action, recordedAt: at, recordedBy: id, reason, evidenceReference })),
-    conflicts: arrayOf(obj({ receiptId: uuid, code: values("reservation", "work_order", "control", "in_transit", "in_use", "source_changed") }))
+    conflicts
   } satisfies Record<keyof PartnerAgreement, SchemaObject>)
 };
 const base = "/api/rental/v1/partner-agreements";
 const path = { in: "path" as const, name: "id", required: true, schema: uuid };
 const read = { method: "get" as const, tag: "RentalCore", permissions: [PARTNER_VIEW] };
+const directoryParams = [queryParam("operatorId", id), queryParam("ownerName", common.ownerName), queryParam("locationId", id),
+  queryParam("itemGroupId", id), queryParam("expiresBy", at), queryParam("after", uuid)];
+const statementParams = [path, { ...queryParam("operatorId", id), required: true }, { ...queryParam("month", month), required: true }];
 export const PARTNER_OPERATIONS: ContractOperation[] = [
+  { ...read, path: "/api/rental/v1/partner-assets", operationId: "partnerAssets", summary: "按所有权人、实际保管店、授权截止和状态核对合作实物",
+    parameters: [...directoryParams, queryParam("agreementId", uuid), queryParam("status", assetState)], responseSchema: "PartnerAssetList" },
   { ...read, path: base, operationId: "partnerAgreements", summary: "按主体、地点、型号和到期日查询合作协议", responseSchema: "PartnerList",
-    parameters: [queryParam("operatorId", id), queryParam("locationId", id), queryParam("itemGroupId", id), queryParam("status", status),
-      queryParam("expiresBy", at), queryParam("after", uuid)] },
+    parameters: [...directoryParams, queryParam("status", status)] },
   { ...read, path: base + "/{id}", operationId: "partnerAgreement", summary: "按当前范围核对协议、实物、冲突及受权结算",
     parameters: [path], responseSchema: "PartnerAgreement" },
   { ...read, path: base + "/{id}/preview", operationId: "partnerPreview", summary: "按原归属预览合作应付与待核行",
     permissions: [PARTNER_SETTLE, PARTNER_PAY], parameters: [path, { ...queryParam("month", month), required: true }], responseSchema: "PartnerPreview" },
+  { ...read, path: base + "/{id}/statement", operationId: "partnerStatement", summary: "预览指定合作方及协议当月已确认对账资料",
+    permissions: [PARTNER_SETTLE, PARTNER_PAY], parameters: statementParams, responseSchema: "PartnerStatement" },
+  { ...read, path: base + "/{id}/statement/export", operationId: "exportPartnerStatement", summary: "复核原件后导出同版合作对账资料",
+    permissions: [PARTNER_EXPORT], parameters: [...statementParams, { ...queryParam("previewToken", previewToken), required: true }],
+    responseSchema: "PartnerStatement" },
   { method: "post", tag: "RentalCore", path: base + "/{id}/commands", operationId: "commandPartner", summary: "沿原修订办理合作供给、对账及人工付款核验",
     permissions: [...new Set(Object.values(PARTNER_WRITE_CODES))], parameters: [path], requestSchema: "PartnerCommand", responseSchema: "PartnerOperation" },
   { ...read, path: base + "/{id}/operations/{operationId}", operationId: "partnerOperation", summary: "按本人原号核对合作办理结果",

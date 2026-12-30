@@ -7,6 +7,7 @@ import type { RentalCoreFactContacts, RentalCoreFactTransaction } from "./core-f
 import { RentalAssetStatus, RentalCoreOrderStatus, RENTAL_FULFILLMENT_MODES, RENTAL_WORK_ORDER_TYPES, type RentalRuleConfig } from "./contracts";
 import type { RentalAssetSchedule, RentalAssetScheduleEntry, RentalAssetScheduleQuery } from "./asset-schedule";
 import { peakReservedQuantity, reservedQuantityPeriods, reservedRentalPeriod } from "./occupancy";
+import { isLocalDelivery, readDispatchLoads } from "./postgres-dispatch-occupancy";
 import { readAssetTransfers, assetTransferPeriods } from "./postgres-asset-transfer-read";
 import { readAssetControls } from "./postgres-asset-control-read";
 import { assetControlOccupancies } from "./asset-control-policy";
@@ -68,7 +69,7 @@ export async function readRentalAssetSchedule<Tx extends RentalCoreFactTransacti
       ] },
     select: { id: true, tenantId: true, workspaceId: true, orderId: true, orderLineId: true, itemGroupId: true, locationId: true,
       quantity: true, releasedQuantity: true, startAt: true, endAt: true, status: true,
-      order: { select: { tenantId: true, workspaceId: true, orderNo: true, ruleSnapshot: true } } },
+      order: { select: { tenantId: true, workspaceId: true, orderNo: true, fulfillmentMode: true, ruleSnapshot: true } } },
     orderBy: { id: "asc" }, take: FACT_LIMIT + 1
   }) : [];
   if (reservations.length > FACT_LIMIT)
@@ -108,14 +109,17 @@ export async function readRentalAssetSchedule<Tx extends RentalCoreFactTransacti
     if (!status || !fulfillmentMode) throw new ConflictException("排班订单状态或履约方式无法识别");
     return [row.id, { status, fulfillmentMode, effectiveEndAt: (row.effectiveEndAt ?? row.endAt).toISOString() }] as const;
   }));
+  const loads = await readDispatchLoads(client, tenantId, workspaceId, reservations.flatMap(row =>
+    row.status === "CONFIRMED" && isLocalDelivery(row.order.fulfillmentMode) ? [row.orderId] : []));
   const facts = reservations.map((row, index) => {
     const quantity = Math.max(0, row.quantity - row.releasedQuantity);
     const rule = row.order.ruleSnapshot as unknown as RentalRuleConfig | undefined;
-    const period = reservedRentalPeriod(row.startAt.toISOString(), row.endAt.toISOString(), row.status, rule, now);
+    const loading = loads.get(row.orderId);
+    const period = reservedRentalPeriod(row.startAt.toISOString(), row.endAt.toISOString(), row.status, rule, now, loading);
     const assetIds = [...new Set(allocations.filter(allocation => allocation.orderId === row.orderId && allocation.orderLineId === row.orderLineId
       && (!allocation.itemGroupId || allocation.itemGroupId === row.itemGroupId)).map(row => row.assetId!))];
     const order = readableOrders.get(row.orderId);
-    const overdue = row.status === "FULFILLED" && row.endAt <= now;
+    const overdue = (row.status === "FULFILLED" || !!loading?.departed) && row.endAt <= now;
     const entry: RentalAssetScheduleEntry = { id: `reservation-${index}`, kind: row.status === "FULFILLED" ? "rental" : "reservation",
       startAt: row.startAt.toISOString(), endAt: overdue ? null : row.endAt.toISOString(), plannedEndAt: row.endAt.toISOString(), overdue,
       source: order ? "order" : "restricted", ...(order ? { sourceId: row.orderId, sourceNo: row.order.orderNo, order } : {}),

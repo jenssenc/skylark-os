@@ -9,6 +9,7 @@ import { partnerCommand, type PartnerAccount, type PartnerAgreement, type Partne
 import { useOrderEditor } from "../orders/useOrderEditor";
 import { PartnerAmount, PartnerDraft, PartnerInstant, PartnerTermsFacts, type PartnerDirectory } from "./PartnerTerms";
 import { partnerActions } from "./partner-messages";
+import { PartnerReplacement } from "./PartnerReplacement";
 import type { PartnerReceiptResult, PartnerWork } from "./usePartnerOperation";
 
 type Payment = PartnerSettlement["payments"][number];
@@ -29,7 +30,8 @@ type Fields = Partial<Omit<PartnerTerms, "rentalAuthorized" | "fee" | "splitDisp
   rentalAuthorized?: Flag; earlyReturnRelief?: Flag; splitDisputed?: Flag; dailyUnitFee?: number; rateBps?: number;
   deduction?: PartnerTerms["fee"]["deduction"]; counterpartyConfirmation?: string; targetKind?: string; targetId?: string;
   revision?: number; receivedAt?: string; inspectedAt?: string; quantity?: number; claimIds?: string[]; condition?: string;
-  replacesReceiptId?: string; effectiveAt?: string; notifiedAt?: string; attachmentReferences?: string[];
+  replacementMode?: "new" | "same" | "other"; priorAgreementId?: string; replacement?: string;
+  effectiveAt?: string; notifiedAt?: string; attachmentReferences?: string[];
   beneficiary?: string; accountReference?: string; accountLastFour?: string; verifiedAt?: string; reference?: string; channel?: string;
   occurredAt?: string; amount?: number; portions?: Record<string, number | null>;
 };
@@ -58,9 +60,14 @@ function payload(edit: PartnerEdit, fields: Fields) {
     case "activate": return { rateConfirmed: fields.rateConfirmed, counterpartyConfirmation: fields.counterpartyConfirmation };
     case "extend": return { endAt: fields.endAt, qualifiedUntil: fields.qualifiedUntil, qualification: fields.qualification,
       counterpartyConfirmation: fields.counterpartyConfirmation };
-    case "receive": return { target: { kind: fields.targetKind, id: fields.targetId?.trim(), revision: fields.revision },
-      receivedAt: fields.receivedAt, quantity: fields.quantity, claimIds: fields.claimIds, condition: fields.condition,
-      replacesReceiptId: fields.replacesReceiptId ?? null };
+    case "receive": {
+      // 选中的是原件当时的修订。缺少选择时让合同校验拒绝，避免替换静默变成新增。
+      const [version, receipt] = fields.replacement?.split(":") ?? [];
+      return { target: { kind: fields.targetKind, id: fields.targetId?.trim(), revision: fields.revision },
+        receivedAt: fields.receivedAt, quantity: fields.quantity, claimIds: fields.claimIds, condition: fields.condition,
+        replacesReceiptId: fields.replacementMode === "new" ? null : receipt,
+        ...(fields.replacementMode === "other" && { replacesAgreement: { id: fields.priorAgreementId, revision: Number(version) } }) };
+    }
     case "inspect": return { receiptId: edit.receipt.id, inspectedAt: fields.inspectedAt };
     case "recall": return { receiptId: edit.receipt?.id ?? null, effectiveAt: fields.effectiveAt, notifiedAt: fields.notifiedAt };
     case "return": return { receiptId: edit.handover.receiptId, exitId: edit.handover.exitId, exitRevision: edit.handover.exitRevision,
@@ -103,7 +110,7 @@ function PaymentFields({ edit }: { edit: Extract<PartnerEdit, { account: Partner
     </Form.Item>)}
   </>;
 }
-function ActionFields({ edit, view, zone }: { edit: PartnerEdit; view: PartnerAgreement; zone?: string }) {
+function ActionFields({ edit, view, zone, work }: { edit: PartnerEdit; view: PartnerAgreement; zone?: string; work: PartnerWork }) {
   const { t } = useLocale();
   const { action } = edit;
   const site = "bill" in edit ? edit.bill.zone : zone;
@@ -126,9 +133,7 @@ function ActionFields({ edit, view, zone }: { edit: PartnerEdit; view: PartnerAg
       <Form.Item name="condition" label={t("到货状态")} rules={required}><Select options={[
         { value: "accepted", label: t("到货已验收") }, { value: "damaged", label: t("损坏到货，待验收") }
       ]} /></Form.Item>
-      <Form.Item name="replacesReceiptId" label={t("替换的原接收")}><Select allowClear showSearch optionFilterProp="label"
-        options={view.receipts.filter(item => !view.receipts.some(row => row.replacesReceiptId === item.id)).map(item => ({
-          value: item.id, label: item.target.id + " × " + item.quantity + " · " + item.id }))} /></Form.Item>
+      <PartnerReplacement view={view} work={work} />
     </>}
     {action === "inspect" && <PartnerInstant name="inspectedAt" label="验收发生时点" zone={site} />}
     {action === "recall" && <><p>{edit.receipt?.id ?? t("整份协议")}</p>
@@ -204,10 +209,15 @@ export function PartnerEditor({ work, directory, edit, view, onClose, complete }
       onValuesChange={(changed, values) => {
         editor.formProps.onValuesChange?.(changed, values);
         if (!Object.hasOwn(changed, "confirmed")) form.setFieldValue("confirmed", false);
+        if (action === "receive") {
+          if (Object.hasOwn(changed, "replacementMode")) form.setFieldValue("priorAgreementId", undefined);
+          if (["replacementMode", "priorAgreementId", "targetKind", "quantity", "receivedAt"].some(name => Object.hasOwn(changed, name)))
+            form.setFieldValue("replacement", undefined);
+        }
         if (Object.hasOwn(changed, "source")) form.setFieldsValue({ rateBps: undefined, dailyUnitFee: undefined, earlyReturnRelief: undefined, deduction: undefined });
         if (Object.hasOwn(changed, "locationId")) form.setFieldsValue({ startAt: undefined, endAt: undefined, qualifiedUntil: undefined, expectedAt: undefined });
       }}>
-      {action === "draft" ? <PartnerDraft directory={directory} original={view?.terms} /> : view && <ActionFields edit={edit} view={view} zone={zone} />}
+      {action === "draft" ? <PartnerDraft directory={directory} original={view?.terms} /> : view && <ActionFields edit={edit} view={view} zone={zone} work={work} />}
       <Form.Item name="evidenceReference" label={t("本次操作凭证")} rules={text}><Input.TextArea maxLength={1000} /></Form.Item>
       <Form.Item name="reason" label={t("办理原因")} rules={text}><Input.TextArea maxLength={500} /></Form.Item>
       <Form.Item name="confirmed" valuePropName="checked" rules={[{ validator: async (_, value) => { if (value !== true) throw new Error(t("请确认本次办理")); } }]}>

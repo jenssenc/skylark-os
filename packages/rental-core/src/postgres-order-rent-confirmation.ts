@@ -13,7 +13,7 @@ import type { OrderRentBasis } from "./order-rent-basis";
 import { RentConfirmationSourceInvalid } from "./asset-accounting-rent-source";
 import { confirmedRentSchema, RENTAL_REVENUE_CONFIRM, type ConfirmedRent, type ConfirmRentInput } from "./order-rent-confirmation";
 import { confirmedRentCash, RENT_CASH_FINANCE_READ, type OrderFundingCashSource } from "./confirmed-rent-cash";
-import { readRentCashBases } from "./postgres-rent-cash-basis";
+import { readRentCashBases, type AccountingRentBasis } from "./postgres-rent-cash-basis";
 import { projectOrderAccounting } from "./asset-accounting-projection";
 import { reflectCorporateCashReversals } from "./rent-cash-corporate-reversals";
 import type { RentalOperatingLotRepository } from "./postgres-operating-lots";
@@ -138,7 +138,8 @@ export class RentalOrderRentConfirmationRepository<Tx extends RentalCoreFactTran
 
 
   async accounting(tenantId: string, orderId: string, timeZone: string, readFunding: ReadOrderFunding<Tx>, readOrder: ReadOrder<Tx>, existingTx?: Tx,
-    consume?: (cash: import("./confirmed-rent-cash").ConfirmedRentCash, original?: OrderRentBasis) => void) {
+    consume?: (cash: import("./confirmed-rent-cash").ConfirmedRentCash, original?: OrderRentBasis,
+      bases?: readonly AccountingRentBasis[]) => void) {
     const scope = orderRentScope(this.contacts, tenantId, orderId), { workspaceId } = scope;
     if (!RENT_CASH_FINANCE_READ.some(scope.has) || !(scope.has("rental-core:asset:view") || scope.has("rental-core:asset:manage")))
       throw scope.forbidden();
@@ -183,7 +184,7 @@ export class RentalOrderRentConfirmationRepository<Tx extends RentalCoreFactTran
           AND rate.unit IN ('hour','day_24h','calendar_day','week','month','night','shift')`);
       scope.assertCurrent();
       const projection = projectOrderAccounting(order, quote, bases, cash, timeZone, new Set(duration.map(row => row.line)), originals);
-      consume?.(cash, quote);
+      consume?.(cash, quote, bases);
       return projection;
     };
     return existingTx ? read(existingTx) : this.store.$transaction(read, { isolationLevel: "RepeatableRead" });

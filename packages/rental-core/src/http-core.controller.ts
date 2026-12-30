@@ -773,6 +773,10 @@ export class RentalCoreController {
     @Query("action") action: AssetPeriodAction, @Param("operationId") operationId: string) {
     return new RentalAssetAccountingApplication(this.service, this.idempotent).read(req.user.tenantId, req.user.id, { kind, id }, action, operationId);
   }
+  @Get("partner-assets")
+  partnerAssets(@Req() req: AuthenticatedRequest, @Query() query: Record<string, unknown>) {
+    return this.service.partnerAgreements(req.user.tenantId).assets(req.user.tenantId, query);
+  }
   @Get("partner-agreements")
   partnerAgreements(@Req() req: AuthenticatedRequest, @Query() query: Record<string, unknown>) {
     return this.service.partnerAgreements(req.user.tenantId).list(req.user.tenantId, query);
@@ -784,6 +788,14 @@ export class RentalCoreController {
   @Get("partner-agreements/:id/preview")
   partnerPreview(@Req() req: AuthenticatedRequest, @Param("id") id: string, @Query("month") month: string) {
     return this.service.partnerAgreements(req.user.tenantId).preview(req.user.tenantId, id, month);
+  }
+  @Get("partner-agreements/:id/statement")
+  partnerStatement(@Req() req: AuthenticatedRequest, @Param("id") id: string, @Query() query: Record<string, unknown>) {
+    return this.service.partnerAgreements(req.user.tenantId).statement(req.user.tenantId, id, query, false);
+  }
+  @Get("partner-agreements/:id/statement/export")
+  exportPartnerStatement(@Req() req: AuthenticatedRequest, @Param("id") id: string, @Query() query: Record<string, unknown>) {
+    return this.service.partnerAgreements(req.user.tenantId).statement(req.user.tenantId, id, query, true);
   }
   @Post("partner-agreements/:id/commands")
   commandPartner(@Req() req: AuthenticatedRequest, @Param("id") id: string, @Body() body: unknown) {

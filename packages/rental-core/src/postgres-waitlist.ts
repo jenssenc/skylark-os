@@ -19,14 +19,19 @@ export interface WaitRow extends WaitScope {
   createdAt: Date; updatedAt: Date; queuedAt: Date; expiresAt: Date; available: boolean; supply: number;
   checkedAt: Date | null; observation: WaitlistIntent["lastObservation"] | null;
 }
-export function effectiveStatus(row: WaitRow, now = new Date()) {
+// 取锁后才读取当前 UTC 毫秒。列表筛选、详情、原机会和办理不能混用不同应用节点的时钟。
+export async function waitClock(tx: Pick<WaitTx,"$queryRaw">) {
+  const [{ now }] = await tx.$queryRaw<{ now: Date }[]>(sql`SELECT date_trunc('milliseconds',clock_timestamp() AT TIME ZONE 'UTC') AS now`);
+  return now;
+}
+export function effectiveStatus(row: WaitRow, now: Date) {
   return ["active", "paused"].includes(row.status) && row.expiresAt <= now ? "expired" : row.status;
 }
-export function requireActive(row: WaitRow, revision: number) {
+export function requireActive(row: WaitRow, revision: number, at: Date) {
   // 历史关联不齐时状态可能仍是 active。已记原单号也不能凭旧状态重新报价/成交。
-  if (row.orderId !== null || row.revision !== revision || effectiveStatus(row) !== "active") throw new ConflictException("候补已变化或失效，请读取最新清单");
+  if (row.orderId !== null || row.revision !== revision || effectiveStatus(row, at) !== "active") throw new ConflictException("候补已变化或失效，请读取最新清单");
 }
-export function viewIntent(row: WaitRow, staff = false, at = new Date()): WaitlistIntent {
+export function viewIntent(row: WaitRow, staff: boolean, at: Date): WaitlistIntent {
   return { intentId: row.id, revision: row.revision, status: effectiveStatus(row, at), fields: row.fields, source: row.source,
     createdAt: row.createdAt.toISOString(), queuedAt: row.queuedAt.toISOString(), updatedAt: row.updatedAt.toISOString(),
     expiresAt: row.expiresAt.toISOString(), reserved: false, lastObservation: row.observation ?? undefined,
@@ -52,12 +57,27 @@ export const waitNoticeTask = sql`FROM rental_notification_logs original
   WHERE original."workspaceId"=p."workspaceId" AND original."tenantId"=p."tenantId"
     AND original."idempotencyKey"='waitlist.available:'||p.id`;
 export const waitNoticeUnqueued = sql`(${waitNoticeUnlinked} AND NOT EXISTS (SELECT 1 ${waitNoticeTask}))`;
+// begin 先把任务封为 uncertain，调用渠道后才记一次尝试。失联时允许保持零次，
+// 但它不能证明受理，也不能重新派发。限频暂缓或撤回同意发生在派发之前。
+// 本人打开、原号回读、回执轮询和经营统计共用同一运输顺序。打开只证明本人访问，
+// 可早于受理结果回写；既不能代替受理/送达，也不能发生在真正派发之前。
+export const waitDispatchEvidence = sql`(p."observedAt"<=p."queuedAt" AND p."queuedAt"<=p."dispatchedAt" AND p."dispatchedAt"<p."expiresAt"
+  AND (p."openedAt" IS NULL OR p."openedAt">=p."dispatchedAt")
+  AND p."acceptedAt" IS NOT DISTINCT FROM l."sentAt"
+  AND (p."deliveredAt" IS NOT NULL)=(l.status='delivered')
+  AND (p."deliveredAt" IS NULL OR p."deliveredAt">=p."acceptedAt")
+  AND (l.status NOT IN ('delivered','delivery_pending','delivery_failed') OR NULLIF(trim(l."providerMessageId"),'') IS NOT NULL)
+  AND l."nextAttemptAt" IS NULL AND (
+    (l.attempts=0 AND l.status='delivery_uncertain' AND l."sentAt" IS NULL AND l."providerMessageId" IS NULL)
+    OR (l.attempts=1 AND l."leaseUntil" IS NULL AND (
+      (l."sentAt" IS NULL AND l.status IN ('failed','delivery_uncertain'))
+      OR (l."sentAt">=p."dispatchedAt" AND l.provider IN ('aliyun_sms','tencent_sms')
+        AND l.status IN ('sent','delivery_pending','delivered','delivery_failed','delivery_uncertain'))))))`;
 // 管理端原批次和作业都只提示/选取仍在原平台查询期的受理记录。失去查询条件不改变运输事实。
 // 这里的时间来自同一条语句；作业还须按本轮固定上界续读。真正查询仍由原短信出口复核。
 export const waitReceiptQueryable = sql`(l.status IN ('sent','delivery_pending','delivery_uncertain')
   AND length(trim(l."providerMessageId"))>0 AND l."recipientEncrypted" IS NOT NULL
-  AND p."acceptedAt"=l."sentAt" AND p."queuedAt"<=p."dispatchedAt" AND p."dispatchedAt"<=p."acceptedAt"
-  AND p."dispatchedAt"<p."expiresAt" AND p."deliveredAt" IS NULL
+  AND ${waitDispatchEvidence}
   AND l."sentAt" BETWEEN (statement_timestamp() AT TIME ZONE 'UTC')-
     CASE l.provider WHEN 'aliyun_sms' THEN interval '30 days' WHEN 'tencent_sms' THEN interval '7 days' END
     AND (statement_timestamp() AT TIME ZONE 'UTC'))`;
@@ -66,7 +86,9 @@ export const waitNoticeObservation = sql`o."tenantId"=p."tenantId" AND o."worksp
   AND o."intentId"=p."intentId" AND o.revision=p.revision AND o."customerId"=p."customerId" AND o."demandKey"=p."demandKey"
   AND o."locationId"=p."locationId" AND o.source='preview' AND o.result->>'status'='available'
   AND o."observedAt">=p."observedAt" AND o."observedAt"<p."expiresAt"
-  AND (p."logId" IS NULL OR (o."actorId"=p."approvedBy" AND p."approvedBy"=p."previewBy" AND p."batchId" IS NOT NULL))`;
+  AND o.result->>'observedAt'=to_char(o."observedAt",'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
+  AND (p."logId" IS NULL OR (o."actorId"=p."approvedBy" AND p."approvedBy"=p."previewBy" AND p."batchId" IS NOT NULL
+    AND o."observedAt"<=p."queuedAt" AND p."queuedAt"<p."expiresAt"))`;
 /** 只绑定入队时的不可变来源；不含原因、打开、派发、受理、送达及任务重试状态。 */
 export const waitNotifyImmutableSource = sql`jsonb_build_array(
   jsonb_build_array(p.id,p."intentId",p."customerId",p.revision,p.supply,p."demandKey",p."locationId",
@@ -126,8 +148,16 @@ async function expireWait(tx: WaitTx, row: WaitRow, at: Date) {
   if (!expired) throw new ConflictException("原意向已有交易或状态变化，请先核对原单");
   await saveRevision(tx, expired, { source: "system", actorId: "waitlist.expiry", action: "expire", operationId: row.id });
 }
+type GrantEvidence = { id: string; employeeId: string; locationId: string; createdAt: Date; expiresAt: Date; revokedAt: Date | null };
+const grantFields = sql`id,"employeeId","locationId","createdAt","expiresAt","revokedAt"`;
+// 授权与撤销各自绑定办理时的原件。撤销不会改变签发依据，也不能用同一地点的另一员工或新期限补证。
+function grantHash(row: GrantEvidence, action: "delegate" | "revoke") {
+  return hash([row.id, row.employeeId, row.locationId, row.createdAt.toISOString(), row.expiresAt.toISOString(),
+    action === "revoke" ? row.revokedAt?.toISOString() : null]);
+}
 interface Recorded extends WaitScope {
   actorId: string; customerId?: string; locations: string[]; delegationId?: string; requestHash: string; receipt: WaitlistReceipt | WaitlistRejection;
+  grantHash?: string; selectionHash?: string;
   opened?: { opportunityId: string; logId: string };
   notification?: WaitNotifyBinding;
 }
@@ -363,10 +393,12 @@ export class WaitStore {
     if (action === "delegate" || action === "revoke") {
       if (!record.receipt.delegationId || record.locations.length !== 1) return undefined;
       // 回读本人原授权不续期。后续到期或撤销不抹去授权事实，撤销收据须能核到撤销时间。
-      const [grant] = await tx.$queryRaw<{ revokedAt: Date | null }[]>(sql`SELECT "revokedAt" FROM rental_waitlist_delegations
+      const [grant] = await tx.$queryRaw<GrantEvidence[]>(sql`SELECT ${grantFields} FROM rental_waitlist_delegations
         WHERE "tenantId"=${actor.tenantId} AND "workspaceId"=${actor.workspaceId} AND "customerId"=${actor.actorId}
-          AND id=${record.receipt.delegationId} AND "locationId"=${record.locations[0]}`);
-      if (!grant || action === "revoke" && !grant.revokedAt) return undefined;
+          AND id=${record.receipt.delegationId} AND "locationId"=${record.locations[0]}
+          AND "createdAt"<"expiresAt" AND "expiresAt"<="createdAt"+INTERVAL '30 days'`);
+      if (!grant || action === "revoke" && (!grant.revokedAt || grant.revokedAt < grant.createdAt)
+        || record.grantHash !== undefined && record.grantHash !== grantHash(grant, action)) return undefined;
     }
     // 新收据在内部保留原消息引用，不向客户透出通知任务号。旧收据仍只回放原有意向定位。
     if (action === "open" && !record.receipt.intentId) return undefined;
@@ -377,7 +409,7 @@ export class WaitStore {
         JOIN rental_waitlist_observations o ON ${waitNoticeObservation}
         WHERE p."tenantId"=${actor.tenantId} AND p."workspaceId"=${actor.workspaceId} AND p."customerId"=${actor.actorId}
           AND p."intentId"=${record.receipt.intentId} AND p.id=${record.opened.opportunityId} AND l.id=${record.opened.logId}
-          AND p."dispatchedAt" IS NOT NULL AND p."openedAt" IS NOT NULL`);
+          AND ${waitDispatchEvidence} AND p."openedAt">=p."dispatchedAt"`);
       if (!opened) return undefined;
     }
     let orderReceipt: WaitlistReceipt | undefined;
@@ -408,7 +440,8 @@ export class WaitStore {
     return orderReceipt ? { ...record, receipt: orderReceipt } : notification ? {...record,notification} : record;
   }
   async command(tx: WaitTx, actor: WaitActor, operationId: string, request: { action: string; input: unknown }, run: () => Promise<{
-    receipt: WaitlistReceipt; locations: string[]; customerId?: string; delegationId?: string; opened?: Recorded["opened"]; notification?: WaitNotifyBinding }>) {
+    receipt: WaitlistReceipt; locations: string[]; customerId?: string; delegationId?: string; grantHash?: string;
+    selectionHash?: string; opened?: Recorded["opened"]; notification?: WaitNotifyBinding }>) {
     const key = waitKey(actor, operationId);
     const { result } = await this.actions.executeInTransaction<Recorded>({ tenantId: actor.tenantId, action: "waitlist.command", key,
       fallbackKey: key, request, replay: value => this.verify(tx, actor, operationId, value, request), run: async () => {
@@ -489,7 +522,7 @@ export class WaitStore {
         FROM rental_waitlist_intents i WHERE i."tenantId"=${tenantId} AND i."workspaceId"=${workspaceId}
           AND i."customerId"=${customerId} AND i."activeKey"=${demandKey} FOR UPDATE OF i`) : [];
       // 经营设置和等价需求行都可能等待锁。重新排队要取锁后的时刻，不能把等待期间已到期的旧清单改期复活。
-      const [{ now }] = await tx.$queryRaw<{ now: Date }[]>(sql`SELECT date_trunc('milliseconds',clock_timestamp() AT TIME ZONE 'UTC') AS now`);
+      const now = await waitClock(tx);
       if (prev && prev.expiresAt <= now) throw new ConflictException("原候补已到期，请重新登记");
       const lifetime = days ? now.getTime() + days * 86400000 : Infinity;
       const expiresAt = new Date(Math.min(waitDeadline(fields).getTime(), changed ? lifetime : prev!.expiresAt.getTime()));
@@ -558,23 +591,25 @@ export class WaitStore {
     const action = "delegationId" in input ? "revoke" : "delegate";
     return this.access.run(actor, tx => this.command(tx, actor, operationId, { action, input }, async () => {
       if ("delegationId" in input) {
-        const [row] = await tx.$queryRaw<{ locationId: string }[]>(sql`UPDATE rental_waitlist_delegations
+        const [row] = await tx.$queryRaw<GrantEvidence[]>(sql`UPDATE rental_waitlist_delegations
           SET "revokedAt"=COALESCE("revokedAt",(clock_timestamp() AT TIME ZONE 'UTC')) WHERE "tenantId"=${tenantId}
-          AND "workspaceId"=${workspaceId} AND "customerId"=${customerId} AND id=${input.delegationId} RETURNING "locationId"`);
+          AND "workspaceId"=${workspaceId} AND "customerId"=${customerId} AND id=${input.delegationId} RETURNING ${grantFields}`);
         if (!row) throw new NotFoundException("委托不存在");
-        return { customerId, locations: [row.locationId], receipt: { state: "committed", operationId, action, delegationId: input.delegationId } };
+        return { customerId, locations: [row.locationId], grantHash: grantHash(row,"revoke"),
+          receipt: { state: "committed", operationId, action, delegationId: input.delegationId } };
       }
       const { employeeId, locationId } = input, expires = postgresUtc(new Date(input.expiresAt)), delegationId = randomUUID();
       if (!await tx.workspaceMember.findFirst({ where: { tenantId, workspaceId, userId: employeeId, isActive: true, user: { isActive: true, isSaasAdmin: false } } })
         || !await tx.rentalFulfillmentLocation.findFirst({ where: { tenantId, workspaceId, id: locationId, status: "enabled" } }))
         throw new NotFoundException("受托员工或地点不可用");
       // 受理和员工复权都以库时为准。等锁期间已过期的委托不能返回签发成功。
-      if (await tx.$executeRaw(sql`INSERT INTO rental_waitlist_delegations (id,"tenantId","workspaceId","customerId","employeeId","locationId","createdAt","expiresAt")
+      const [issued] = await tx.$queryRaw<GrantEvidence[]>(sql`INSERT INTO rental_waitlist_delegations (id,"tenantId","workspaceId","customerId","employeeId","locationId","createdAt","expiresAt")
         SELECT ${delegationId},${tenantId},${workspaceId},${customerId},${employeeId},${locationId},at,${expires}
         FROM (SELECT date_trunc('milliseconds',statement_timestamp() AT TIME ZONE 'UTC') AS at) issued
-        WHERE ${expires}>at AND ${expires}<=at+INTERVAL '30 days'`)!==1)
-        throw new BadRequestException("请选择未来30天内的委托截止");
-      return { customerId, locations: [locationId], receipt: { state: "committed", operationId, action, delegationId } };
+        WHERE ${expires}>at AND ${expires}<=at+INTERVAL '30 days' RETURNING ${grantFields}`);
+      if (!issued) throw new BadRequestException("请选择未来30天内的委托截止");
+      return { customerId, locations: [locationId], grantHash: grantHash(issued,"delegate"),
+        receipt: { state: "committed", operationId, action, delegationId } };
     }));
   }
 }

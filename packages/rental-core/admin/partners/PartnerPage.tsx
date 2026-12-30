@@ -13,6 +13,7 @@ import { rentalOrderSessionIdentity, rentalRecordRead } from "../orders/page-con
 import { AgreementVersions, PartnerAssets, type RecordProps } from "./PartnerRecords";
 import { PartnerEditor, type PartnerEdit } from "./PartnerEditor";
 import { PartnerPayments, PartnerStatements } from "./PartnerSettlement";
+import { canReadPositions, PartnerPositions } from "./PartnerPositions";
 import { choice, partnerTime, type PartnerDirectory } from "./PartnerTerms";
 import { partnerActions, partnerStatuses } from "./partner-messages";
 import { isAgreementId, usePartnerOperation, type PartnerContext, type PartnerReceiptResult, type PartnerWork } from "./usePartnerOperation";
@@ -127,7 +128,8 @@ function Detail(props: RecordProps) {
     ]} />
     <Tabs activeKey={tab} onChange={value => change("tab", value)} items={items} />
     {tab === "terms" && <AgreementVersions {...props} />}
-    {(tab === "assets" || tab === "receipts") && <PartnerAssets {...props} receiving={tab === "receipts"} />}
+    {(tab === "assets" || tab === "receipts") && <PartnerAssets {...props} receiving={tab === "receipts"}
+      receiptId={params.get("receiptId")} showAll={() => change("receiptId", "")} />}
     {(tab === "bills" || tab === "disputes") && <PartnerStatements {...props} disputes={tab === "disputes"} month={params.get("month") ?? ""}
       onMonth={month => change("month", month)} />}
     {tab === "payments" && <PartnerPayments {...props} />}
@@ -167,13 +169,15 @@ function Workspace({ context, id }: { context: PartnerContext; id?: string }) {
   const value = id && detail.isSuccess && detail.fetchStatus === "idle" && !detail.isPlaceholderData ? detail.data : undefined;
   const current = useRef(value);
   current.current = value;
-  const go = (agreementId?: string) => {
+  const go = (agreementId?: string, receiptId?: string) => {
     work.check();
     const page = agreementId ? PARTNER_PAGES.detail : PARTNER_PAGES.list;
     if (!host.canAccess("rental", page.permissions)) return;
     const path = resolveCorePageLocation(host.pages, { coreId: "rental", pageId: page.id, params: agreementId ? { agreementId } : {} });
     const next = new URLSearchParams(params);
-    next.delete("tab"); next.delete("month");
+    next.delete("tab"); next.delete("month"); next.delete("receiptId");
+    if (agreementId && receiptId) next.set("receiptId", receiptId);
+    if (agreementId && next.get("view") === "assets") next.set("tab", "assets");
     host.navigate(path + (next.size ? "?" + next : ""));
   };
   const edit = (action: PartnerEdit) => {
@@ -206,10 +210,30 @@ function Workspace({ context, id }: { context: PartnerContext; id?: string }) {
         {directory && (id ? !isAgreementId(id) ? <Alert type="warning" title={t("不在当前协议范围")} /> :
           <QueryState loading={detail.isPending || detail.isFetching} error={detail.error} onRetry={() => detail.refetch({ throwOnError: true })}>
             {value && <Detail agreement={value} work={work} edit={edit} />}
-          </QueryState> : <Agreements directory={directory} work={work} open={go} />)}
+          </QueryState> : <Directory directory={directory} work={work} open={go} />)}
       </QueryState>
       {editing && directory && value === editing.original && <PartnerEditor edit={editing.edit} view={editing.original} directory={directory}
         work={work} onClose={() => setEditing(undefined)} complete={complete} />}
     </RecordDetailStack>
   </CorePage>;
+}
+
+function Directory(props: { work: PartnerWork; directory: PartnerDirectory; open(id: string, receiptId?: string): void }) {
+  const { t } = useLocale(), [params, setParams] = useSearchParams();
+  const assets = params.get("view") === "assets";
+  const visible = canReadPositions(props.work);
+  if (!visible && !assets) return <Agreements {...props} />;
+  return <RecordDetailStack>
+    <Tabs activeKey={assets ? "assets" : "terms"} items={[{ key: "terms", label: t("合作协议目录") },
+      { key: "assets", label: t("合作实物"), disabled: !visible }]} onChange={key => {
+      props.work.check();
+      // 接收地点和实际保管地点不同，两个目录的状态、截止时间及游标也不能互用。
+      const next = new URLSearchParams();
+      if (key === "assets") next.set("view", key);
+      for (const name of ["operatorId", "itemGroupId"]) if (params.get(name)) next.set(name, params.get(name)!);
+      setParams(next);
+    }} />
+    {!assets ? <Agreements {...props} /> : visible ? <PartnerPositions {...props} />
+      : <Alert type="warning" title={t("缺少取得凭证和实物读取权限")} />}
+  </RecordDetailStack>;
 }

@@ -26,7 +26,8 @@ import type { RentalCoreFactStore } from "./postgres-core-facts";
 import type { RentalCoreService } from "./postgres-core-runtime";
 import { resolveScopeWorkspaceId } from "./postgres-workspace-scope";
 import { bufferedRentalPeriod, peakReservedQuantity } from "./occupancy";
-import { partnerPoolKey, type PartnerPool } from "./postgres-partner-supply";
+import { isLocalDelivery, readDispatchLoads } from "./postgres-dispatch-occupancy";
+import { excludedPartnerControl, partnerPoolKey, type PartnerPool } from "./postgres-partner-supply";
 import { readAssetControlReservations } from "./postgres-asset-control-read";
 import { getRequestIdentity, getRequestTenantId, getRequestWorkspaceId, runWithRequestIdentity } from "@rental-os/platform-server/request-identity";
 import { requestFingerprint } from "@rental-os/platform-contracts/request-fingerprint";
@@ -127,20 +128,25 @@ export class RentalAllocationService<TTransaction extends RentalAllocationTransa
         orderId: true, assetId: true, status: true,
         order: { select: {
           startAt: true, effectiveEndAt: true, endAt: true, ruleSnapshot: true,
-          fulfillmentLocationId: true, returnLocationId: true,
+          fulfillmentMode: true, fulfillmentLocationId: true, returnLocationId: true,
         } },
       },
     });
+    const loads = await readDispatchLoads(tx, tenantId, workspaceId, rows.flatMap(row =>
+      row.status !== "picked_up" && isLocalDelivery(row.order.fulfillmentMode) ? [row.orderId] : []));
+    const clock = Date.now();
     const assignments = rows.map((r) => {
+      const loading = loads.get(r.orderId);
       const p = bufferedRentalPeriod(
         r.order.startAt.toISOString(),
         (r.order.effectiveEndAt ?? r.order.endAt).toISOString(),
         r.order.ruleSnapshot as unknown as RentalRuleConfig,
       );
-      // 前单已逾期且实物未回库：不能继续依赖失效的计划归还时刻。
+      if (loading && loading.startAt < p.startAt) p.startAt = loading.startAt;
+      // 原交付实际发出后与已领取的逾期单件共用同一释放门槛。
       if (
-        r.status === "picked_up" &&
-        (r.order.effectiveEndAt ?? r.order.endAt).getTime() <= Date.now()
+        (r.status === "picked_up" || loading?.departed) &&
+        (r.order.effectiveEndAt ?? r.order.endAt).getTime() <= clock
       )
         p.endAt = "9999-12-31T00:00:00.000Z";
       return {
@@ -190,14 +196,18 @@ export class RentalAllocationService<TTransaction extends RentalAllocationTransa
       this.facts.listAssets(tenantId, tx),
       this.occupancies(tenantId, tx)
     ]);
-    const admission = await this.partnerAdmission(tenantId, order, [{ itemGroupId, locationId }], tx);
+    // 换入件只承担交接后的剩余租期。候选按同一时点复核合作授权和冲突，确认时沿锁内重报价的生效时刻再核。
+    const exchangeAt = Date.now();
+    if (!(Date.parse(order.startAt) <= exchangeAt && exchangeAt < Date.parse(order.effectiveEndAt ?? order.endAt))) return [];
+    const replacement = { ...order, startAt: new Date(exchangeAt).toISOString() };
+    const admission = await this.partnerAdmission(tenantId, replacement, [{ itemGroupId, locationId }], tx);
     const assigned = new Set(order.allocations.filter(row => ACTIVE_ASSIGNMENTS.includes(row.status)).map(row => row.assetId));
     return assets
       .filter((asset) => asset.itemGroupId === itemGroupId && asset.locationId === locationId)
       .map((asset) => {
         const reason = assigned.has(asset.id) ? "资产已被当前订单占用"
           : admission?.blockedAssets.has(asset.id) ? "合作授权未覆盖交付期间"
-          : allocationConflict(order, asset, occupancy.get(asset.id) ?? []);
+          : allocationConflict(replacement, asset, occupancy.get(asset.id) ?? [], exchangeAt);
         return { assetId: asset.id, assetNo: asset.assetNo, itemGroupId: asset.itemGroupId, available: !reason, reason };
       })
       .sort((left, right) => left.assetNo.localeCompare(right.assetNo));
@@ -593,7 +603,7 @@ export class RentalAllocationService<TTransaction extends RentalAllocationTransa
       }
       const otherReservations = new Map<string, typeof reservations>();
       for (const row of reservations) {
-        if (row.orderId === order.id) continue;
+        if (row.orderId === order.id || excludedPartnerControl(row, admission)) continue;
         const key = stockKey(row);
         if (!demand.has(key)) continue;
         const bucket = otherReservations.get(key);

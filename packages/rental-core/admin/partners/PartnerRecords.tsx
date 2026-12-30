@@ -13,6 +13,13 @@ import type { BeginPartnerEdit, PartnerEdit } from "./PartnerEditor";
 import type { PartnerWork } from "./usePartnerOperation";
 
 export type RecordProps = { agreement: PartnerAgreement; work: PartnerWork; edit: BeginPartnerEdit };
+export function partnerConflictLabel(item: PartnerAgreement["conflicts"][number]) {
+  if (!item.poolOnly) return exitConflictLabels[item.code] ?? "待核实";
+  if (item.code === "reservation") return "同池有预订，未指定本件";
+  if (item.code === "work_order") return "同池有养护工单，未指定本批";
+  if (item.code === "disposition") return "同池有归还处置，未指定本批";
+  return "同池有未完业务，归属待核";
+}
 export function PartnerButton({ work, edit, target }: Pick<RecordProps, "work" | "edit"> & { target: PartnerEdit }) {
   const { t } = useLocale();
   if (!work.allowed(target.action)) return null;
@@ -70,14 +77,17 @@ export function AgreementVersions({ agreement, work, edit }: RecordProps) {
     </ListSection>
   </RecordDetailStack>;
 }
-export function PartnerAssets({ agreement, work, edit, receiving }: RecordProps & { receiving: boolean }) {
+export function PartnerAssets({ agreement, work, edit, receiving, receiptId, showAll }: RecordProps & {
+  receiving: boolean; receiptId: string | null; showAll(): void;
+}) {
   const { t } = useLocale();
   const actions = { work, edit };
   const active = agreement.status === "active";
+  const receipts = receiptId === null ? agreement.receipts : agreement.receipts.filter(row => row.id === receiptId);
   return <RecordDetailStack>
     <ListSection title={t(receiving ? "接收与退回" : "合作实物")} extra={receiving && active && !agreement.recalledAt &&
       <PartnerButton {...actions} target={{ action: "receive" }} />}>
-      <Alert type="info" title={t("仅预计供给。须沿实际接收、验收和授权窗口核对可租数量。")} />
+      <Alert type="info" title={t("合作实物以已核原接收为准。预计数量不计为现货。")} />
       <RecordFacts items={[
         { key: "expected", label: t("预计到货时间"), value: agreement.terms.expectedAt },
         { key: "plan", label: t("计划数量"), value: agreement.plannedQuantity },
@@ -85,8 +95,11 @@ export function PartnerAssets({ agreement, work, edit, receiving }: RecordProps 
         { key: "out", label: t("已签收退回"), value: agreement.returnedQuantity }
       ]} />
       {!agreement.receipts.length && <p>{t("本协议暂无实际接收")}</p>}
+      {receiptId !== null && <Alert type={receipts.length ? "info" : "warning"}
+        title={t(receipts.length ? "上方为协议合计，下方仅列所选接收" : "当前协议中查不到所选接收")}
+        action={<Button onClick={showAll}>{t("查看全部接收")}</Button>} />}
     </ListSection>
-    {agreement.receipts.map(receipt => {
+    {receipts.map(receipt => {
       const conflicts = agreement.conflicts.filter(row => row.receiptId === receipt.id);
       const handovers = agreement.handovers.filter(row => row.receiptId === receipt.id);
       return <ListSection key={receipt.id} title={t("原接收编号") + " · " + receipt.id} extra={<>
@@ -100,8 +113,12 @@ export function PartnerAssets({ agreement, work, edit, receiving }: RecordProps 
           { key: "recorded", label: t("登记时间"), value: receipt.recordedAt },
           { key: "check", label: t("验收发生时点"), value: receipt.acceptedAt ?? t("到货待验收") },
           ...(receipt.replacesReceiptId ? [{ key: "replacement", label: t("替换的原接收"), value: receipt.replacesReceiptId }] : []),
+          ...(receipt.replacesAgreement && receipt.replacesReceiptId ? [{ key: "prior", label: t("原合作协议"), wide: true,
+            value: <>{receipt.replacesAgreement.id} · {t("修订")} {receipt.replacesAgreement.revision}
+              <SourceLink work={work} to={{ coreId: "rental", pageId: "partner-agreement", params: { agreementId: receipt.replacesAgreement.id } }}
+                query={{ tab: "receipts", receiptId: receipt.replacesReceiptId }} label={t("查看原件")} /></> }] : []),
           ...(receipt.recalledAt ? [{ key: "recall", label: t("召回生效时点"), value: receipt.recalledAt }] : []),
-          { key: "conflicts", label: t("冲突"), value: conflicts.map(item => t(exitConflictLabels[item.code] ?? "待核实")).join(" · ") || t("本次未返回未完冲突"), wide: true }
+          { key: "conflicts", label: t("冲突"), value: conflicts.map(item => t(partnerConflictLabel(item))).join(" · ") || t("本次未返回未完冲突"), wide: true }
         ]} />
         {receiving && receipt.receiptReferences.map(source => <RecordDisclosure key={source.claimId} title={t("原接收份额编号") + " · " + source.claimId}>
           <RecordFacts items={[

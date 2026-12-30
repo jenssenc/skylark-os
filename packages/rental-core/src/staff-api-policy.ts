@@ -4,6 +4,7 @@ import { RENTAL_REVENUE_VIEW } from "./order-rent-basis";
 import { waitlistPermission } from "./http-waitlist-policy";
 import { cyclePermission } from "./http-recurring-rental-policy";
 import { preventivePermission } from "./http-preventive-policy";
+import { dispatchPermission } from "./http-dispatch-policy";
 import { RENTAL_REVENUE_CONFIRM } from "./order-rent-confirmation";
 import { RENT_CASH_FINANCE_READ } from "./confirmed-rent-cash";
 import { ASSET_ACCOUNTING_VIEW, ASSET_ACCOUNTING_EXPORT } from "./asset-accounting-period";
@@ -59,6 +60,7 @@ function isStaffBusinessRouteAllowed(method: string, path: string) {
   if (path.startsWith("/rental/v1/waitlist/")) return !!waitlistPermission(verb, path, "staff");
   if (path.startsWith("/rental/v1/cycles/")) return !!cyclePermission(verb,path);
   if (path.startsWith("/rental/v1/preventive/")) return !!preventivePermission(verb, path);
+  if (path.startsWith("/rental/v1/dispatch/")) return !!dispatchPermission(verb, path);
   if (path.startsWith("/staff/v1/auth/")) return isStaffAuthPath(path);
   if (isHumanAutomationRoute(verb, path, 'staff')) return true;
   if (path === staffSceneCatalogPath) return verb === 'POST';
@@ -106,7 +108,7 @@ function isStaffBusinessRouteAllowed(method: string, path: string) {
   if (path.startsWith("/rental/v1/receipt-costs/") || path.startsWith("/rental/v1/work-order-costs/")) return false;
   if (/^\/rental\/v1\/operating-lots\/[^/]+\/acquisition-costs$/u.test(path)) return verb === "GET";
   if (/^\/rental\/v1\/assets\/[^/]+\/operating-profile\/acquisition-cost$/u.test(path)) return verb === "GET";
-  if (/^\/rental\/v1\/partner-agreements(?:\/[^/]+(?:\/operations\/[^/]+)?)?$/u.test(path)) return verb === "GET";
+  if (path === "/rental/v1/partner-assets" || /^\/rental\/v1\/partner-agreements(?:\/[^/]+(?:\/operations\/[^/]+)?)?$/u.test(path)) return verb === "GET";
   if (/^\/rental\/v1\/partner-agreements\/[^/]+\/commands$/u.test(path)) return verb === "POST";
   if (path === "/rental/v1/asset-purchase-returns") return verb === "GET";
   if (path.startsWith("/rental/v1/asset-purchase-returns/")) return false;
@@ -171,6 +173,8 @@ function staffRoutePermissions(method: string, path: string, body?: unknown) {
   if (cycle) return [cycle];
   const preventive = preventivePermission(method, path);
   if (preventive) return [preventive];
+  const dispatch = dispatchPermission(method, path);
+  if (dispatch) return [dispatch];
   if (method.toUpperCase() === 'POST' && path === staffSceneCatalogPath) return ['rental-os:order:view'];
   if (path === staffUploadObservationPath) {
     const file = body && typeof body === 'object' ? (body as { file?: unknown }).file : undefined;

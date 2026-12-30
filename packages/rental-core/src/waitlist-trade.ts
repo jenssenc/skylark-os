@@ -11,9 +11,10 @@ import type { RentalBusinessContext } from "./configuration-basis";
 import { requestFingerprint as hash } from "./postgres-idempotency";
 import type { WaitActor, WaitTx, WaitScope } from "./waitlist-authority";
 import { assertWaitServiceLines, demandSchema, waitDemandKey, waitItems, waitLocations, waitServiceIdsUnique } from "./waitlist-validation";
-import { WaitStore, waitRow, requireActive, type WaitRow } from "./postgres-waitlist";
+import { WaitStore, waitClock, waitRow, requireActive, type WaitRow } from "./postgres-waitlist";
 import { completeWaitOrderLinks } from "./postgres-waitlist-scan";
-import { bindWaitConsumption, waitKey, waitOrderProof, waitQuoteComparison, waitSelectionBound, waitSelectionSource } from "./postgres-waitlist-order";
+import { bindWaitConsumption, waitActiveObservationRevision, waitKey, waitOrderProof, waitQuoteComparison, waitSelectionBound,
+  waitSelectionHash, waitSelectionSource } from "./postgres-waitlist-order";
 import { assertWaitlistCandidateSpecifications, waitlistCandidateMatchesQuote, type WaitlistMatchInput } from "./waitlist-matching";
 import { waitOriginalStockEvidence } from "./postgres-waitlist-observations";
 import { readWaitPricePreview, waitPricePreviewUnchanged } from "./waitlist-price-preview";
@@ -75,9 +76,11 @@ export async function recordObservation(tx: WaitTx, input: WaitlistMatchInput, r
     const lost = observationScope === "demand" && status === "shortage" && result.complete;
     // 库存可能只因时间推移而恢复。本人或受托人先查到可办方案时，唤醒待复核队列，
     // 不在这里创建机会，也不让重复刷新改写已预览或已入队的同一轮供给。
-    const recovered = observationScope === "demand" && status === "available"
-      && result.candidates.some(candidate => Date.parse(candidate.expiresAt) > Date.now());
-    const wake = sql`(${lost} OR (${recovered} AND NOT available AND observation->>'status' IS DISTINCT FROM 'available'))`;
+    const latest = source !== "preview" && observationScope === "demand" && status === "available"
+      ? result.candidates.reduce((end,candidate) => Math.max(end,Date.parse(candidate.expiresAt)),0) : 0;
+    const recovered = Number.isFinite(latest) && latest>0;
+    const wake = sql`(${lost} OR (${postgresUtc(recovered ? new Date(latest) : null)}>(statement_timestamp() AT TIME ZONE 'UTC')
+      AND NOT available AND observation->>'status' IS DISTINCT FROM 'available'))`;
     // 同毫秒的两次整单观察无法按时间分先后，不能让后写者重置供给轮次或让历史查询按随机 ID 选赢家。
     // 单方案确认仍留原派发凭证，但不替换原样缺件。未知的整单观察也不把旧缺量清零或改写其观察时间。
     const changed = await tx.$executeRaw(sql`UPDATE rental_waitlist_intents i SET observation=CASE
@@ -190,12 +193,11 @@ export class WaitTrade {
     const input = matchInput(row);
     await this.store.access.demand(tx, actor, customerId, input.demand, grant);
     if (row.orderBound && !row.orderId) throw new ConflictException("原建单关联待核对，请查看原操作结果");
-    requireActive(row, source.expectedRevision);
     if (lock && !actor.client) {
       const current = await waitRow(tx, actor, source.intentId, true, customerId);
       if (current.orderBound || hash(matchInput(current)) !== hash(input)) throw conflict();
-      requireActive(current, source.expectedRevision);
-    }
+      requireActive(current, source.expectedRevision, await waitClock(tx));
+    } else requireActive(row, source.expectedRevision, await waitClock(tx));
     return input;
   }
   async search(actor: WaitActor, source: WaitlistSearch, grant?: WaitlistDelegated) {
@@ -211,10 +213,9 @@ export class WaitTrade {
   }
   /** 报价及提交只定向核原选择，不在有限搜索结果中重新挑选。完整查货观察仍由 search 单独写入。 */
   private async confirmChoice(original: WaitlistMatchInput, candidate: WaitlistCandidate) {
-    if (!(Date.parse(candidate.expiresAt) > Date.now())) throw conflict();
     const current = await this.match(original, structuredClone(candidate));
     const choice = current.status === "available" ? current.candidates.find(row => waitSameCandidate(candidate, row)) : undefined;
-    if (choice && Date.parse(choice.expiresAt) > Date.now()) return choice;
+    if (choice && Date.parse(choice.expiresAt) > Date.parse(current.observedAt)) return choice;
     // 超时、缺依赖及旧候选缺映射不能证明原方案失效。保留原号待核，不封存成明确业务拒绝。
     if (current.status === "incomplete" || current.status === "unavailable" || !candidate.allocations
       || current.status === "available" && !choice)
@@ -237,16 +238,28 @@ export class WaitTrade {
       const original = await this.source(tx, actor, source);
       // 历史意向仍可查看/查货并修正；只有这次新报价要求服务行能交给原报价。已提交原号此前已先核回。
       assertWaitServiceLines(original.demand);
-      const rows = await tx.$queryRaw<{ id: string; result: WaitlistMatch }[]>(sql`SELECT id,result FROM rental_waitlist_observations
+      // 原观察只追加。先以本人、原号和观察时间定位，再核整份原件，不能通过过滤坏索引从同刻两份记录中挑一份。
+      const rows = await tx.$queryRaw<{ id: string; result: WaitlistMatch; valid: boolean | null }[]>(sql`SELECT id,result,
+          "locationId"=${original.demand.fulfillmentLocationId} AND places=CAST(${JSON.stringify(waitLocations(original.demand))} AS JSONB)
+          AND items=CAST(${JSON.stringify(waitItems(original.demand))} AS JSONB)
+          AND ${original.intentId ? sql`EXISTS (SELECT 1 FROM rental_waitlist_revisions source_revision
+            WHERE source_revision."tenantId"=v."tenantId" AND source_revision."workspaceId"=v."workspaceId"
+              AND source_revision."intentId"=v."intentId" AND source_revision.revision=v.revision AND ${waitActiveObservationRevision}
+              AND source_revision.snapshot->>'expiresAt'=${original.expiresAt}
+              AND source_revision.snapshot#>'{fields,demand}'=CAST(${JSON.stringify(original.demand)} AS JSONB))` : sql`TRUE`} AS valid
+        FROM rental_waitlist_observations v
         WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND "customerId"=${customerId} AND "actorId"=${customerId}
           AND source='personal' AND result->>'status'='available' AND result->>'observedAt'=${input.observedAt}
+          AND (NOT (result ? 'observationScope') OR result->>'observationScope'='demand')
           AND "observedAt"=${postgresUtc(new Date(input.observedAt))} AND "demandKey"=${waitDemandKey(original.demand)}
           AND "intentId" IS NOT DISTINCT FROM ${original.intentId ?? null} AND revision IS NOT DISTINCT FROM ${original.revision ?? null}::int
           ${original.intentId ? sql`` : sql`AND result->'demand'=CAST(${JSON.stringify(original.demand)} AS JSONB)`}
           AND result->'candidates' @> CAST(${JSON.stringify([{ candidateId: input.candidateId }])} AS JSONB) LIMIT 2`);
+      if (rows.length === 1 && !rows[0].valid) throw new ServiceUnavailableException("候补原清单与观察依据不一致，暂不能报价");
       const matches = rows[0]?.result.candidates.filter(c => c.candidateId === input.candidateId);
       const candidate = matches?.[0];
-      if (rows.length !== 1 || matches?.length !== 1 || !candidate || candidate.observedAt !== input.observedAt || !(Date.parse(candidate.expiresAt) > Date.now())) throw conflict();
+      if (rows.length !== 1 || matches?.length !== 1 || !candidate || candidate.observedAt !== input.observedAt
+        || !(Date.parse(candidate.expiresAt) > (await waitClock(tx)).getTime())) throw conflict();
       if (!original.intentId) await assertInstantAvailable(tx, actor, rows[0].id);
       return { original, candidate, observationId: rows[0].id };
     });
@@ -262,13 +275,19 @@ export class WaitTrade {
         if (!active.intentId) await assertInstantAvailable(tx, actor, observationId);
         const deadline = Math.min(Date.parse(candidate.expiresAt),Date.parse(choice.expiresAt),
           original.expiresAt ? Date.parse(original.expiresAt) : Infinity);
+        if (!(deadline > (await waitClock(tx)).getTime())) throw conflict();
         const specifications = await lockWaitSpecifications(tx,this.core,actor);
         specifications(original,candidate,deadline);
         const quote = await save();
         // 与定向复核共用候选版本判定，不能漏掉新身份绑定的逐行份额。
         if (!waitlistCandidateMatchesQuote(original, candidate, quote)
-          || !quote.currency || quote.request.customerId !== customerId || !(Date.parse(candidate.expiresAt) > Date.now())
-          || !(Date.parse(quote.expiresAt) > Date.now()) || quote.sourceSnapshot?.actor.id !== customerId) throw conflict();
+          || quote.request.customerType !== "personal" || (quote.request.bookingIdentity?.bookingIdentity ?? "personal") !== "personal"
+          || quote.request.bookingIdentity?.corporateCustomerId != null || quote.request.bookingIdentity?.enterpriseContractAndPayer
+          || quote.membershipSnapshot && (quote.membershipSnapshot.personalCustomerId !== customerId
+            || quote.membershipSnapshot.bookingIdentity !== "personal" || quote.membershipSnapshot.corporateCustomerId != null
+            || quote.membershipSnapshot.enterpriseContractAndPayer !== false)
+          || !quote.currency || quote.request.customerId !== customerId || !Number.isFinite(Date.parse(quote.expiresAt))
+          || quote.sourceSnapshot?.actor.id !== customerId) throw conflict();
         const { id, expiresAt, currency, payableAmount, depositAmount, receivableAmount, preAuthAmount } = quote;
         const projection: WaitlistQuote = { quoteId: id, expiresAt, currency, payableAmount, depositAmount, receivableAmount, preAuthAmount };
         await this.store.command(tx, actor, operationId, request, async () => {
@@ -278,8 +297,10 @@ export class WaitTrade {
               ${original.intentId ?? null},${original.revision ?? null},${postgresUtc(new Date(quote.createdAt))})`);
           if (candidate.kind !== "original" && quote.taxRate !== undefined)
             Object.assign(projection, await waitQuoteComparison(tx, actor, projection));
-          return { customerId, locations: waitLocations(active.demand), receipt: { state: "committed", action: "quote", operationId, quote: projection,
-            ...(active.intentId ? { intentId: active.intentId, revision: active.revision } : {}) } };
+          return { customerId, locations: waitLocations(active.demand),
+            selectionHash: waitSelectionHash(active, observationId, candidate, id, hash(quote.request)),
+            receipt: { state: "committed", action: "quote", operationId, quote: projection,
+              ...(active.intentId ? { intentId: active.intentId, revision: active.revision } : {}) } };
         });
         await check();
         specifications(original,candidate,deadline);
@@ -312,7 +333,7 @@ export class WaitTrade {
         source = { demand: demand.data };
       }
       const original = await this.source(tx, actor, source);
-      if (row.demandKey !== waitDemandKey(original.demand)) throw conflict();
+      if (row.demandKey !== waitDemandKey(original.demand) || !(Date.parse(row.candidate.expiresAt) > (await waitClock(tx)).getTime())) throw conflict();
       assertWaitServiceLines(original.demand);
       return { original, source, candidate: row.candidate, observationId: row.observationId, quoteExpiresAt: row.expiresAt };
     });
@@ -348,9 +369,11 @@ export class WaitTrade {
     }, {
       begin: async (tx, binding) => {
         if (binding.tenantId !== tenantId || binding.workspaceId !== workspaceId || binding.idempotencyKey !== key
-          || binding.request.quoteId !== quoteId || binding.request.customerType !== "personal" || binding.request.customerId !== customerId) throw conflict();
+          || binding.request.quoteId !== quoteId || binding.request.customerType !== "personal" || binding.request.customerId !== customerId
+          || (binding.request.bookingIdentity?.bookingIdentity ?? "personal") !== "personal"
+          || binding.request.bookingIdentity?.corporateCustomerId != null || binding.request.bookingIdentity?.enterpriseContractAndPayer) throw conflict();
         const check = await this.store.access.enter(tx, actor);
-        if (!checked || !(checked.expiresAt > Date.now())) throw conflict();
+        if (!checked || !(checked.expiresAt > (await waitClock(tx)).getTime())) throw conflict();
         const confirmed = checked, deadline = new Date(confirmed.expiresAt);
         const specifications = await lockWaitSpecifications(tx,this.core,actor);
         specifications(confirmed.original,confirmed.candidate,confirmed.expiresAt);
@@ -370,7 +393,7 @@ export class WaitTrade {
         const row = selection.intentId ? await waitRow(tx, actor, selection.intentId, true) : undefined;
         if (row) {
           if (row.customerId !== customerId || hash(matchInput(row)) !== hash(confirmed.original)) throw conflict();
-          requireActive(row, selection.revision!);
+          requireActive(row, selection.revision!, await waitClock(tx));
         }
         return { revalidate: async () => {
           // 配置锁仍在原事务内，末次纯内容/时限复核不重开连接，也不把今天配置用于历史原单。

@@ -15,7 +15,7 @@ import type { RentalAvailabilityLine } from "../../src/contracts";
 import { assertSupportedCatalogVersion } from "./catalog";
 
 export { assertSupportedCatalogVersion } from "./catalog";
-export { createRentalWebsiteWaitlistClient } from "../waitlist";
+export { createRentalWebsiteWaitlistClient, waitlistOrderHandovers } from "../waitlist";
 export type * from "../../src/waitlist";
 export { createRentalWebsiteCycleClient } from "../recurring-rental";
 export { cycleQuoteBreakdown } from "../cycle-pricing";

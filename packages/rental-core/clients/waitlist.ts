@@ -6,6 +6,9 @@
  * notify/original 的 notices 只列实际入队的原任务，notQueued 列该批确认时剔除的原预览项，旧收据可缺省。
  * search/selection 的 candidate.pricePreview 仅为原试算；币种、应付、押金、预授权逐项读取，缺省不从 differences 解析。
  * candidate.servicePreview 按原顺序保留实际服务数量、时段和地点；缺省不从 request.services 或 differences 补填，SDK 原样交给消费者。
+ * orderSource 的 progress.originalServices 核原报价发生项、取货前部分核减和实际执行段；缺证不推断已完成或未执行。
+ * warehouseReceipts[].allocation 只定位原订单行和实际分配；实收商品号按原件读取，不用当前型号替代组成件或换出件。
+ * pickups/returns 的 itemGroupId 取实际分配型号。orderLineId 定位原行，不证明该行当前型号就是实际交接商品。
  * quote/order 仍只传原候选号或原报价号，不提交试算金额；原选择回读保留旧值，不用当前价格补齐。 */
 import type { WaitlistBatch, WaitlistCommand, WaitlistControl, WaitlistConversionPage, WaitlistConversionQuery, WaitlistDelegate, WaitlistDelegated, WaitlistDelegation,
   WaitlistDetail, WaitlistListQuery, WaitlistMatch, WaitlistOrderInput, WaitlistOrderSource, WaitlistOriginal, WaitlistPage, WaitlistPeriod,
@@ -13,6 +16,57 @@ import type { WaitlistBatch, WaitlistCommand, WaitlistControl, WaitlistConversio
   WaitlistStatistics, WaitlistInsightQuery, WaitlistInsight } from "@rental-os/rental-core";
 import type { RentalMiniProgramClientPorts } from "./miniprogram/ports";
 import type { RentalStaffClientPorts } from "./staff/ports";
+import type { ClientOrderView } from "../src/client-contracts";
+import type { WaitlistOrderProgress } from "../src/waitlist";
+
+/** 本人两端按原行和分配核对取还。交接缺证不影响原单定位；没有当时的名称时只给实际型号 ID，
+ * 不用现在的套装名或换入件名称解释旧物。拆分归还后原分配余量不能代替领取数量。 */
+export function waitlistOrderHandovers(source: WaitlistOrderSource | undefined,
+  order: Pick<ClientOrderView, "id" | "orderNo" | "status" | "lines" | "allocations">) {
+  if (!source || !order.id || source.orderId !== order.id) return;
+  const progress: WaitlistOrderProgress | undefined = source.progress;
+  if (!progress || progress.orderNo !== order.orderNo || progress.status !== order.status
+    || typeof progress.evidenceComplete !== "boolean" || !Array.isArray(progress.pickups) || !Array.isArray(progress.returns)
+    || !Array.isArray(progress.warehouseReceipts) || !Array.isArray(order.lines)
+    || order.allocations !== undefined && !Array.isArray(order.allocations)) return;
+  const at = Date.parse(progress.observedAt);
+  if (order.lines.some(line => !line?.id) || order.allocations?.some(row => !row?.id)
+    || progress.pickups.some(row => !row?.sourceAllocationId) || progress.returns.some(row => !row?.allocationId)
+    || progress.warehouseReceipts.some(row => !row?.receiptId)) return;
+  const lines = new Map(order.lines.map(line => [line.id, line]));
+  const allocations = new Map(order.allocations?.map(row => [row.id, row]));
+  if (!Number.isFinite(at) || lines.size !== order.lines.length || allocations.size !== (order.allocations?.length ?? 0)) return;
+  const known = (id: string | undefined) => typeof id === "string" && !!id.trim();
+  const valid = (quantity: number, time: string) => Number.isSafeInteger(quantity) && quantity > 0 && Date.parse(time) <= at;
+  const linked = (line: string, id: string, quantity?: number) => {
+    const allocation = allocations.get(id);
+    return known(id) && lines.has(line) && (order.allocations === undefined || !!allocation && allocation.orderLineId === line
+      && (quantity === undefined || allocation.quantity === quantity));
+  };
+  const label = (lineId?: string, item?: string) => {
+    const line = lineId && lines.get(lineId);
+    return line && line.itemGroupId === item && line.itemGroupName || item;
+  };
+  const returned = new Map(progress.returns.map(row => [row.allocationId, row]));
+  if (returned.size !== progress.returns.length || new Set(progress.pickups.map(row => row.sourceAllocationId)).size !== progress.pickups.length
+    || new Set(progress.warehouseReceipts.map(row => row.receiptId)).size !== progress.warehouseReceipts.length
+    || progress.pickups.some(row => !linked(row.orderLineId,row.sourceAllocationId)
+    || !valid(row.quantity,row.pickedUpAt) || !(Date.parse(row.pickedUpAt) <= Date.parse(row.recordedAt) && Date.parse(row.recordedAt) <= at))
+    || progress.returns.some(row => !linked(row.orderLineId,row.allocationId,row.quantity) || !linked(row.orderLineId,row.sourceAllocationId)
+      || !valid(row.quantity,row.returnedAt))) return;
+  for (const row of progress.warehouseReceipts) {
+    if (!valid(row.quantity,row.receivedAt) || !known(row.itemGroupId)) return;
+    if (!row.allocation) continue; // 旧原件可独立证明仓库实收，不能据此认领某一订单行。
+    const { orderLineId, allocationId } = row.allocation, part = returned.get(allocationId);
+    if (!linked(orderLineId,allocationId,row.quantity) || part && (part.orderLineId !== orderLineId || part.quantity !== row.quantity
+      || part.itemGroupId !== undefined && part.itemGroupId !== row.itemGroupId || Date.parse(part.returnedAt) > Date.parse(row.receivedAt))) return;
+  }
+  return { ...progress, evidenceComplete: progress.evidenceComplete && progress.pickups.every(row => known(row.itemGroupId))
+      && progress.returns.every(row => known(row.itemGroupId)) && progress.warehouseReceipts.every(row => !!row.allocation),
+    pickups: progress.pickups.map(row => ({ ...row, itemLabel: label(row.orderLineId,row.itemGroupId) })),
+    returns: progress.returns.map(row => ({ ...row, itemLabel: label(row.orderLineId,row.itemGroupId) })),
+    warehouseReceipts: progress.warehouseReceipts.map(row => ({ ...row, itemLabel: label(row.allocation?.orderLineId,row.itemGroupId) })) };
+}
 
 type Transport = <T>(path: string, body?: object, key?: string) => Promise<T>;
 const id = encodeURIComponent;

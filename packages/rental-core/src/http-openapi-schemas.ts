@@ -20,6 +20,7 @@ import { RENTAL_ACQUISITION_SCHEMAS } from "./http-openapi-asset-acquisitions";
 import { WAITLIST_SCHEMAS } from "./http-openapi-waitlist";
 import { CYCLE_SCHEMAS } from "./http-openapi-recurring-rental";
 import { PREVENTIVE_SCHEMAS } from "./http-openapi-preventive";
+import { DISPATCH_SCHEMAS } from "./http-openapi-dispatch";
 import { RENTAL_LOT_SCHEMAS } from "./http-openapi-operating-lots";
 import { RENTAL_EXIT_SCHEMAS } from "./http-openapi-asset-exit";
 import { PURCHASE_RETURN_SCHEMAS } from "./http-openapi-purchase-returns";
@@ -53,6 +54,7 @@ export const RENTAL_HTTP_COMPONENT_SCHEMAS: Record<string, SchemaObject> = {
   ...WAITLIST_SCHEMAS,
   ...CYCLE_SCHEMAS,
   ...PREVENTIVE_SCHEMAS,
+  ...DISPATCH_SCHEMAS,
   ...RENTAL_LOT_SCHEMAS,
   ...RENTAL_EXIT_SCHEMAS,
   ...PURCHASE_RETURN_SCHEMAS,

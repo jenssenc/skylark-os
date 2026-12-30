@@ -196,7 +196,7 @@ export async function waitNoticeBasis(tx: WaitTx, scope: WaitScope, rows: readon
 
 // 原任务已有定向查货凭据。定时补查或原接收凭证的普通修订不应清除它；真正的占用变化、
 // 硬缺口仍由补扫优先拦截，派发还要用原候选重新核对整段经营授权及实际供给摘要。
-const awaitingDispatch = sql`(i.available AND EXISTS (SELECT 1 FROM rental_waitlist_opportunities p
+export const waitAwaitingDispatch = sql`(i.available AND i."checkedAt" IS NOT NULL AND EXISTS (SELECT 1 FROM rental_waitlist_opportunities p
   JOIN rental_waitlist_observations o ON ${waitNoticeObservation}
   WHERE p."tenantId"=i."tenantId" AND p."workspaceId"=i."workspaceId" AND p."intentId"=i.id
     AND p."customerId"=i."customerId" AND p.revision=i.revision AND p.supply=i.supply AND p."demandKey"=i."demandKey"
@@ -306,13 +306,13 @@ function supplyChanges({ tenantId, workspaceId }: WaitScope, beforeSend = false)
         )))
     ))`;
 }
-/** 人工预览不等下一次 tick。只复查当前受权地点内近期已经查过的有限队列；
+/** 人工预览不等下一次 tick。只复查当前受权地点内近期查过或仍标有供给的有限队列；
  * 事件只唤醒原整单匹配，不能由归还、清洁验收、调拨发出或签收自行签发提醒。 */
 export function waitPreviewChanges(scope: WaitScope, cutoff: ReturnType<typeof sql>) {
   return sql`due AS MATERIALIZED (
-    SELECT i.id,i.items,i.places,i.fields,i."startAt",i."endAt",i."checkedAt",${awaitingDispatch} AS "awaitingDispatch" FROM waiting w
+    SELECT i.id,i.items,i.places,i.fields,i."startAt",i."endAt",i."checkedAt",w."awaitingDispatch" FROM waiting w
     JOIN rental_waitlist_intents i ON i.id=w.id AND i."tenantId"=${scope.tenantId} AND i."workspaceId"=${scope.workspaceId}
-    WHERE NOT w.pending AND w."checkedAt">=${cutoff} AND i.revision=w.revision AND i."checkedAt"=w."checkedAt"
+    WHERE NOT w.pending AND (w."checkedAt">=${cutoff} OR i.available) AND i.revision=w.revision AND i."checkedAt"=w."checkedAt"
     ORDER BY i."sweptAt" NULLS FIRST,w."checkedAt",w."queuedAt",w.id LIMIT 50 FOR UPDATE OF i SKIP LOCKED),
     ${supplyChanges(scope)},
     -- 本批未轮到整单查货的变动也要记住。否则每次预览都会重复查前 50 条，
@@ -537,17 +537,21 @@ function interruptedSupply({ tenantId, workspaceId }: WaitScope) {
     LEFT JOIN rental_stock_balances b ON b."tenantId"=m."tenantId" AND b."workspaceId"=m."workspaceId"
       AND b."locationId"=q."locationId" AND b."itemGroupId"=q.item
     LEFT JOIN LATERAL (
-      SELECT sum(r.quantity-r."releasedQuantity") AS held FROM rental_reservations r
-      JOIN rental_orders ord ON ord."tenantId"=r."tenantId" AND ord."workspaceId"=r."workspaceId" AND ord.id=r."orderId"
-      WHERE r."tenantId"=m."tenantId" AND r."workspaceId"=m."workspaceId" AND r."itemGroupId"=q.item AND r."locationId"=q."locationId"
-        AND r."releasedQuantity">=0 AND r.quantity>r."releasedQuantity" AND r."startAt"<r."endAt" AND ${blocksAllWindows}
-        AND (r.status='soft' AND r."expiresAt">(statement_timestamp() AT TIME ZONE 'UTC')
-          OR r.status IN ('confirmed','fulfilled') AND r."expiresAt" IS NULL)
-      -- 原订单的套装成员与散租件各有预占。只在可证同时生效的组内累加，
-      -- 不叠加不同档期或同件的配货；耗材按原库存合计全部未释放份额。
-      GROUP BY CASE WHEN m."inventoryMode"<>'consumable' THEN r."startAt" END,
-        CASE WHEN m."inventoryMode"<>'consumable' THEN r."endAt" END
-      ORDER BY held DESC LIMIT 1
+      -- 只取与每个可选租期都相交的预占。它们同时生效的交集也必然与每个可选期相交。
+      -- 沿原半开区间口径，同一时刻的进入和离开一起结算；不要求两笔预占同起同止。
+      -- 耗材只记未释放的正量，不依赖计划结束；同一实物的配货不再另加一次。
+      SELECT max(peak.held) AS held FROM (
+        SELECT sum(event.delta) OVER (ORDER BY event.moment RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS held
+        FROM rental_reservations r
+        JOIN rental_orders ord ON ord."tenantId"=r."tenantId" AND ord."workspaceId"=r."workspaceId" AND ord.id=r."orderId"
+        CROSS JOIN LATERAL (VALUES (r."startAt",r.quantity-r."releasedQuantity"),
+          (r."endAt",r."releasedQuantity"-r.quantity)) event(moment,delta)
+        WHERE r."tenantId"=m."tenantId" AND r."workspaceId"=m."workspaceId" AND r."itemGroupId"=q.item AND r."locationId"=q."locationId"
+          AND r."releasedQuantity">=0 AND r.quantity>r."releasedQuantity" AND r."startAt"<r."endAt" AND ${blocksAllWindows}
+          AND (m."inventoryMode"<>'consumable' OR event.delta>0)
+          AND (r.status='soft' AND r."expiresAt">(statement_timestamp() AT TIME ZONE 'UTC')
+            OR r.status IN ('confirmed','fulfilled') AND r."expiresAt" IS NULL)
+      ) peak
     ) occupied ON TRUE
     WHERE CASE
       WHEN m."inventoryMode" IN ('quantity','consumable') AND b."maintenanceQuantity" BETWEEN 0 AND b."onHandQuantity"
@@ -601,7 +605,7 @@ export async function scanWaitlist(access: WaitAuthority, tenantId: string, work
         ? new Date(businessInstantAt(businessDateKey(calendar.at.toISOString(), calendar.zone), 0, calendar.zone)) : undefined;
       // 分段轮转，有限窗口内按组件、地点和租期读取原变动，未观察到恢复仍按固定间隔复查。
       await tx.$executeRaw(sql`WITH RECURSIVE due AS MATERIALIZED (
-        SELECT id,items,places,fields,"startAt","endAt","checkedAt",available,supply,"locationId",${awaitingDispatch} AS "awaitingDispatch"
+        SELECT id,items,places,fields,"startAt","endAt","checkedAt",available,supply,"locationId",${waitAwaitingDispatch} AS "awaitingDispatch"
         FROM rental_waitlist_intents i
         WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND status='active' AND NOT ${waitOrderBound}
           AND "expiresAt">(clock_timestamp() AT TIME ZONE 'UTC') AND ("checkedAt" IS NOT NULL OR available)

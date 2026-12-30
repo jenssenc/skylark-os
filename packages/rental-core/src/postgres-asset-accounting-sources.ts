@@ -21,7 +21,8 @@ import { requestFingerprint } from "./postgres-idempotency";
 import { accountingSourcesChangedAfter, type AccountingSourceChange, type AccountingSourceReference } from "./postgres-asset-accounting-cutoff";
 import { accountingLinks } from "./postgres-asset-accounting-links";
 import type { LotWorkOrigin } from "./postgres-asset-lot-work";
-import { accountingOrderBatch, accountingOrderPortion, type AccountingOrder } from "./postgres-asset-accounting-orders";
+import { accountingOrderBatch, accountingOrderPortion, type AccountingOrder, type AccountingServiceSlice } from "./postgres-asset-accounting-orders";
+import type { AccountingRentBasis } from "./postgres-rent-cash-basis";
 import { rentCashTargetKey } from "./rent-cash-reconciliation";
 import { accountingGapSource, type AccountingGapEvidence, type AccountingGapSource } from "./asset-accounting-gaps";
 import { gapPoolKey, orderDeliveryGapEvidence, pendingWorkGapEvidence, poolGapSources } from "./postgres-asset-accounting-gap-sources";
@@ -32,7 +33,7 @@ export interface AccountingSources<Tx extends RentalCoreFactTransaction> {
   receipts: RentalReceiptCostRepository<Tx>;
   works: RentalWorkOrderCostRepository<Tx>;
   order(tx: Tx, tenant: string, id: string, zone: string,
-    consume: (cash: ConfirmedRentCash, original?: OrderRentBasis) => void): Promise<AssetAccounting>;
+    consume: (cash: ConfirmedRentCash, original?: OrderRentBasis, bases?: readonly AccountingRentBasis[]) => void): Promise<AssetAccounting>;
 }
 export type AccountingScope = { tenantId: string; workspaceId: string; zone: string; actor: string; own: boolean;
   locations: readonly string[] | undefined; target: AssetPeriodTarget };
@@ -59,7 +60,8 @@ export async function accountingSources<Tx extends RentalCoreFactTransaction>(tx
   const gaps = new Set<string>(), entries: AssetPeriodEntry[] = [], revisions: string[] = [];
   const gapSources: AccountingGapSource[] = prepared ? [...prepared.gapSources] : [];
   const inheritedPayments: Payment[] = [];
-  const rentPeriods: Array<{ orderId: string; key: string; from: string; until: string }> = [];
+  const rentPeriods: Array<{ orderId: string; key: string; orderLineId: string; quoteLine: number; feeAmount: number;
+    attributedAmount: number; confirmedAt: string; from: string; until: string; slices: AccountingServiceSlice[] }> = [];
   // 原根份额用于辨认父子批次的承接余额，实际退出量另沿交接原件核对。
   let lotCostBasis: OperatingLotCosts | null = null;
   const sourceLocations = new Map<string, AccountingSourceLocation>();
@@ -163,8 +165,15 @@ export async function accountingSources<Tx extends RentalCoreFactTransaction>(tx
     const targetKey = single ? id : "lot:" + id;
     entries.push(...accountingOrderPortion(order, targetKey, issues, gapSources));
     // 到账可在领取之前或交回之后。出租归属仍须引用本目标在原单的冻结服务段。
-    for (const line of order.lines.get(targetKey) ?? []) if (!line.reductionCode)
-      rentPeriods.push({ orderId: order.projection.orderId, key: rentCashTargetKey(line), from: line.feeStartAt, until: line.feeEndAt });
+    for (const line of order.lines.get(targetKey) ?? []) {
+      if (line.reductionCode) continue;
+      // 原行金额与本目标的冻结份额分别留存，跨月收退不能用当月租金切片反推原分配。
+      const [share] = line.assets;
+      if (line.assets.length !== 1 || share.assetId !== targetKey) throw invalid();
+      rentPeriods.push({ orderId: order.projection.orderId, key: rentCashTargetKey(line), orderLineId: line.orderLineId,
+        quoteLine: line.quoteLine, feeAmount: line.amount, attributedAmount: share.amount, confirmedAt: line.recordedAt,
+        from: line.feeStartAt, until: line.feeEndAt, slices: line.serviceSlices });
+    }
     for (const code of issues) {
       gaps.add(code);
       if (!single || code !== "line_unconfirmed" && code !== "period_unverified") continue;

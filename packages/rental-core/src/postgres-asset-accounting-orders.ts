@@ -9,6 +9,8 @@ import type { OrderRentBasis } from "./order-rent-basis";
 import { RentConfirmationSourceInvalid } from "./asset-accounting-rent-source";
 import type { AssetPeriodEntry } from "./asset-accounting-period";
 import type { ConfirmedRentCash } from "./confirmed-rent-cash";
+import type { AccountingRentBasis } from "./postgres-rent-cash-basis";
+import { rentCashTargetKey } from "./rent-cash-reconciliation";
 import { orderEntries } from "./asset-accounting-ledger";
 import { requestFingerprint } from "./postgres-idempotency";
 import type { WorkCostRecord } from "./work-order-costs";
@@ -19,6 +21,8 @@ import { assetProfileId } from "./asset-operating-profile";
 type Scope = Omit<AccountingScope, "target">;
 type OrderPortion = { entries: AssetPeriodEntry[]; gaps: Set<string>; gapSources: AccountingGapSource[] };
 type OrderLocation = { locationId: string; returnLocationId: string | null };
+export type AccountingServiceSlice = { startAt: string; endAt: string; quantity: number };
+type TargetLine = AssetAccounting["lines"][number] & { serviceSlices: AccountingServiceSlice[] };
 export interface AccountingOrder {
   projection: AssetAccounting;
   /** 原订单的取还地点，同版核权后透传，实物途中地点沿交接原件读取。 */
@@ -28,7 +32,7 @@ export interface AccountingOrder {
   funds: ConfirmedRentCash;
   version: string;
   recordedAt: string;
-  lines: Map<string, AssetAccounting["lines"]>;
+  lines: Map<string, TargetLine[]>;
   sources: Map<string, ConfirmedRentCash["sources"][number]>;
   portions: Map<string, OrderPortion>;
   cashGaps: AccountingOrderCashGaps;
@@ -119,17 +123,19 @@ export async function accountingOrderBatch<Tx extends RentalCoreFactTransaction>
   };
 }
 
-type OriginalOrder = { projection: AssetAccounting; funds: ConfirmedRentCash; rentBasis?: OrderRentBasis };
+type OriginalOrder = { projection: AssetAccounting; funds: ConfirmedRentCash; rentBasis?: OrderRentBasis;
+  bases?: readonly AccountingRentBasis[] };
 async function readOrders<Tx extends RentalCoreFactTransaction>(tx: Tx, scope: Scope, deps: AccountingSources<Tx>, ids: readonly string[]) {
   const originals = new Map<string, OriginalOrder>();
   const unavailable = new Map<string, RentConfirmationSourceInvalid>();
   for (const id of ids) {
-    let funds: ConfirmedRentCash | undefined, rentBasis: OrderRentBasis | undefined;
+    let funds: ConfirmedRentCash | undefined, rentBasis: OrderRentBasis | undefined, bases: readonly AccountingRentBasis[] | undefined;
     let projection: AssetAccounting;
     try {
-      projection = await deps.order(tx, scope.tenantId, id, scope.zone, (cash, original) => {
+      projection = await deps.order(tx, scope.tenantId, id, scope.zone, (cash, original, frozen) => {
         funds = cash;
         rentBasis = original;
+        bases = frozen;
       });
     } catch (error) {
       if (!(error instanceof RentConfirmationSourceInvalid) || !error.original) throw error;
@@ -141,7 +147,7 @@ async function readOrders<Tx extends RentalCoreFactTransaction>(tx: Tx, scope: S
       || projection.currency !== funds.currency || projection.timeZone !== scope.zone) throw invalid();
     if (rentBasis && (rentBasis.orderId !== id || rentBasis.orderUpdatedAt !== projection.orderUpdatedAt
       || rentBasis.currency !== projection.currency)) throw invalid();
-    originals.set(id, { projection, funds, rentBasis });
+    originals.set(id, { projection, funds, rentBasis, bases });
   }
   // 完整原单先经原读口核权，再集合读取其原款登记时间。跨块复用同一份已核来源。
   const versions = new Map(ids.map(id => [id, originals.get(id)?.projection.orderUpdatedAt
@@ -149,8 +155,8 @@ async function readOrders<Tx extends RentalCoreFactTransaction>(tx: Tx, scope: S
   const locations = await orderLocations(tx, scope, versions);
   const recorded = await fundingRegistrations(tx, scope, originals);
   const result = new Map<string, AccountingOrder | RentConfirmationSourceInvalid>(unavailable);
-  for (const [id, { projection, funds, rentBasis }] of originals)
-    result.set(id, projectOrder(projection, funds, recorded.get(id)!, locations.get(id)!, rentBasis));
+  for (const [id, original] of originals)
+    result.set(id, projectOrder(original, recorded.get(id)!, locations.get(id)!));
   return result;
 }
 
@@ -202,12 +208,16 @@ async function fundingRegistrations(tx: RentalCoreFactTransaction, scope: Scope,
   return result;
 }
 
-function projectOrder(projection: AssetAccounting, funds: ConfirmedRentCash, recorded: ReadonlyMap<string, string | null>,
-  location: OrderLocation, rentBasis?: OrderRentBasis): AccountingOrder {
+function projectOrder({ projection, funds, rentBasis, bases }: OriginalOrder,
+  recorded: ReadonlyMap<string, string | null>, location: OrderLocation): AccountingOrder {
   const cashGaps = accountingOrderCashGaps(projection, funds, recorded);
   const sourceEvents = new Map(funds.sources.map(row => [row.id, row]));
-  const lines = new Map<string, AssetAccounting["lines"]>();
+  const lines = new Map<string, TargetLine[]>();
+  const frozen = new Map(bases?.map(basis => [rentCashTargetKey(basis), basis]));
   for (const line of projection.lines) {
+    // 交回、换货可让同一费用行的成员具有不同服务段。只传已核目标的区间，原交接标识仍留在履约域。
+    const basis = line.reductionCode ? undefined : frozen.get(rentCashTargetKey(line));
+    const shares = new Map(basis?.assets.map(share => [share.assetId, share] as const));
     const seen = new Set<string>();
     for (const asset of line.assets) {
       // 原单件算法取同一行的首个匹配。仍由原交易验证份额身份，这里仅建立读取索引。
@@ -223,7 +233,11 @@ function projectOrder(projection: AssetAccounting, funds: ConfirmedRentCash, rec
       // 原收款登记缺证时，不能只把依赖它的冲销投到期间。原总额与缺口仍由完整原单保留。
       const verifiedCashEntries = cashEntries?.filter(part => !part.reversalId
         || receiptKeys.has(JSON.stringify([part.eventId, part.allocationId, part.amount]))) ?? null;
-      rows.push({ ...line, assets: [{ ...asset, cashEntries: verifiedCashEntries }] });
+      const share = shares.get(asset.assetId);
+      const serviceSlices = share && share.amount === asset.amount && basis?.orderLineId === line.orderLineId
+        && basis.recordedAt === line.recordedAt && basis.feeStartAt === line.feeStartAt && basis.feeEndAt === line.feeEndAt
+        ? share.slices.map(({ startAt, endAt, quantity }) => ({ startAt, endAt, quantity })) : [];
+      rows.push({ ...line, serviceSlices, assets: [{ ...asset, cashEntries: verifiedCashEntries }] });
       lines.set(asset.assetId, rows);
     }
   }

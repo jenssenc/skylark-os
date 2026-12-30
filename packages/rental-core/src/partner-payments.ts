@@ -15,23 +15,49 @@ export function paymentState(due: number, paid: number | null): PartnerSettlemen
   return paid === due ? "paid" : "partial";
 }
 
-function balances(bill: PartnerSettlement, input: Input) {
+/** 保留真实超付凭据。某行的多付不抵另一行的欠款，原款冲回后按当前余额解除待核。 */
+export function partnerPaymentPosition(bill: PartnerSettlement, cutoff = Infinity) {
+  const overpaid = new Map<string, string>();
+  let overpaidAt: string | null = null;
+  let paid: number | null = null;
   const remaining = new Map<string, number>();
-  if (input.action === "reverse_payment") {
-    const original = bill.payments.find(row => row.id === input.paymentId && row.action === "pay");
-    if (!original || Date.parse(input.occurredAt) < Date.parse(original.occurredAt))
-      throw new ConflictException("冲回须引用本单原付款，发生时间不得早于原款");
-    for (const row of original.allocations) remaining.set(row.lineId, row.amount);
-  } else {
-    for (const line of bill.lines) if (line.confirmed && !line.disputed && line.difference !== null && line.difference > 0)
-      remaining.set(line.id, line.difference);
-  }
+  for (const line of bill.lines) if (line.confirmed && line.difference !== null && line.difference > 0)
+    remaining.set(line.id, line.difference);
   for (const payment of bill.payments) {
-    if (input.action === "reverse_payment" && payment.paymentId !== input.paymentId) continue;
-    const sign = input.action === "pay" && payment.action === "reverse_payment" ? 1 : -1;
+    if (Date.parse(payment.recordedAt) > cutoff) continue;
+    const sign = payment.action === "pay" ? 1 : -1;
+    paid = sumMoney([paid ?? 0, sign * payment.amount]);
+    if (bill.difference !== null && paid > bill.difference) overpaidAt ??= payment.recordedAt;
+    else overpaidAt = null;
+    for (const { lineId, amount } of payment.allocations) {
+      const balance = remaining.get(lineId);
+      if (balance === undefined) throw new ConflictException("付款分行缺少原确认依据");
+      const next = sumMoney([balance, -sign * amount]);
+      remaining.set(lineId, next);
+      if (next >= 0) overpaid.delete(lineId);
+      else if (!overpaid.has(lineId)) overpaid.set(lineId, payment.recordedAt);
+    }
+  }
+  const state = bill.difference === null || !bill.confirmedAt ? null : paymentState(bill.difference, paid);
+  return { paid, remaining, overpaid, overpaidAt, paymentStatus: overpaid.size ? "overpaid" as const : state };
+}
+
+function balances(bill: PartnerSettlement, input: Input) {
+  if (input.action === "pay") {
+    const { remaining } = partnerPaymentPosition(bill);
+    for (const line of bill.lines) if (line.disputed) remaining.delete(line.id);
+    return remaining;
+  }
+  const original = bill.payments.find(row => row.id === input.paymentId && row.action === "pay");
+  if (!original || Date.parse(input.occurredAt) < Date.parse(original.occurredAt))
+    throw new ConflictException("冲回须引用本单原付款，发生时间不得早于原款");
+  const remaining = new Map(original.allocations.map(row => [row.lineId, row.amount]));
+  for (const payment of bill.payments) {
+    if (payment.paymentId !== input.paymentId) continue;
     for (const { lineId, amount } of payment.allocations) {
       const prior = remaining.get(lineId);
-      if (prior !== undefined) remaining.set(lineId, sumMoney([prior, sign * amount]));
+      if (prior === undefined) throw new ConflictException("冲回行与原付款不一致");
+      remaining.set(lineId, sumMoney([prior, -amount]));
     }
   }
   return remaining;

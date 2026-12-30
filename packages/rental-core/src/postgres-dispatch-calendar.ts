@@ -1,7 +1,7 @@
 /** 只核有实际装卸或交接的经营时段。时区、周模板和已发布例外取自同一次观察。 */
 import { ConflictException } from "@nestjs/common";
 import { z } from "zod";
-import { businessDateKey, businessDayIndex, businessDateKeyFromIndex, businessHoursError,
+import { DEFAULT_BUSINESS_TIME_ZONE, businessDayIndex, businessDateKeyFromIndex, businessHoursError,
   businessTimeOfDay, isValidTimeZone } from "./business-day";
 import type { DispatchActor, DispatchTx } from "./transport-dispatch-access";
 import { matchesRentalCategoryCode } from "./category-identity";
@@ -12,13 +12,14 @@ const hours = z.object({ windows, delivery: windows.optional() });
 const day = z.object({ date: z.string(), closed: z.boolean(), businessStatus: z.enum(["open", "limited", "closed", "self_service"]).optional(),
   hours: hours.optional() });
 const area = z.object({ province: z.string().min(1), city: z.string().min(1), district: z.string().optional() });
-const settings = z.object({ calendar: z.object({ timeZone: z.string().refine(isValidTimeZone), weeklyHours: z.array(hours).optional() }),
+const settings = z.object({ calendar: z.object({ timeZone: z.string().refine(isValidTimeZone).default(DEFAULT_BUSINESS_TIME_ZONE), weeklyHours: z.array(hours).optional() }),
   fulfillment: z.object({ enabledModes: z.array(z.string()), deliveryServiceArea: z.object({ mode: z.enum(["all", "allowlist"]),
     areas: z.array(area) }).optional() }) });
 
 export async function dispatchCalendar(tx: DispatchTx, actor: DispatchActor, categoryCode: string, visits: { from: number; to: number }[]) {
   const { tenantId, workspaceId } = actor;
-  const row = await tx.rentalTenantBusinessSettings.findFirst({ where: { tenantId, workspaceId }, select: { settings: true, categoryCode: true } });
+  const row = await tx.rentalTenantBusinessSettings.findFirst({ where: { tenantId, workspaceId },
+    select: { settings: true, settingsRevision: true, categoryCode: true } });
   const config = settings.safeParse(row?.settings).data;
   if (!config || !row || !matchesRentalCategoryCode(row.categoryCode, categoryCode)) throw new ConflictException("调度缺少有效经营设置或品类依据");
   const { timeZone, weeklyHours } = config.calendar;
@@ -51,5 +52,6 @@ export async function dispatchCalendar(tx: DispatchTx, actor: DispatchActor, cat
       window.start <= part.start && window.end >= part.last) || !schedule.windows.some(window => window.start <= part.start && window.end >= part.last))
       throw new ConflictException(`${part.date} 装卸或交接跨出原营业或配送时段`);
   }
-  return { timeZone, fulfillment: config.fulfillment, versions: calendars.map(({ year, version, revision }) => ({ year, version, revision })) };
+  return { timeZone, fulfillment: config.fulfillment, settingsRevision: row.settingsRevision,
+    versions: calendars.map(({ year, version, revision }) => ({ year, version, revision })) };
 }

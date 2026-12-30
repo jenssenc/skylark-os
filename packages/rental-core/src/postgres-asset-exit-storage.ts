@@ -170,7 +170,7 @@ export async function readPhysicalExitHandovers(tx: Tx, scope: ExitScope, kind: 
   return new Map([...exits].map(([id, rows]) => [id, rows.map(({ record, exitId, revision, handedOverAt,
     quantity, originalQuantity, remainingQuantity, recordedAt }) => ({ exitId, revision, handedOverAt, recordedAt,
       quantity, originalQuantity, remainingQuantity, type: record.fields.type, locationId: record.fields.target.locationId,
-      ownerName: record.source.ownerName, recipient: record.fields.recipient }))]));
+      targetLocationId: record.fields.targetLocationId, ownerName: record.source.ownerName, recipient: record.fields.recipient }))]));
 }
 
 async function verifiedExitHandovers(tx: Tx, scope: ExitScope, kind: AssetExitKind, ids: readonly string[],

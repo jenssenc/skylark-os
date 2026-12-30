@@ -15,6 +15,7 @@ export function createRentalHttpApplications(application: RentalApplication, inp
       waitlist: application.waitlist,
       cycles: application.cycles,
       preventive: application.preventive,
+      dispatch: application.dispatch,
       ...primary, database, allocation: application.workers.allocation, orderConfirmation: application.orderConfirmation,
       idempotent: foundation.idempotent, reports: integrations.reports, serviceCapacities: foundation.serviceCapacities,
       funding: foundation.funding, documents: integrations.documents, operationLogs: application.operationLog,

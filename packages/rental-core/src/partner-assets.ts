@@ -12,6 +12,7 @@ export const PARTNER_MANAGE = "rental-core:partner:manage";
 export const PARTNER_RECEIVE = "rental-core:partner:receive";
 export const PARTNER_SETTLE = "rental-core:partner:settle";
 export const PARTNER_PAY = "rental-core:partner:pay";
+export const PARTNER_EXPORT = "rental-core:partner:export";
 export const PARTNER_ACCOUNT = "rental-core:partner:account";
 export const PARTNER_ACTIONS = ["draft", "activate", "extend", "receive", "inspect", "recall", "return", "terminate",
   "account", "reconcile", "submit", "dispute", "resolve", "confirm", "pay", "reverse_payment"] as const;
@@ -55,6 +56,19 @@ export type PartnerTerms = z.infer<typeof partnerTermsSchema>;
 const command = z.object({ operationId: partnerOperation, expectedRevision: revision, confirmed: z.literal(true),
   reason: text(500), evidenceReference: evidence }).strict();
 const original = z.object({ kind: z.enum(["asset", "lot"]), id: assetProfileId, revision }).strict();
+/** 原签收或终止可同时核对已实际发生的后继来源。引用新取得或新协议，不办理入库、付款或变更原所有权。 */
+const ownershipChange = z.object({
+  exitId: uuid, exitRevision: revision, quantity: positive, target: original, effectiveAt: at,
+  counterpartyConfirmation: evidence, evidenceReference: evidence,
+  basis: z.discriminatedUnion("type", [
+    z.object({ type: z.literal("purchase"), claims: z.array(z.object({ claimId: uuid, revision }).strict())
+      .min(1).max(30).refine(rows => distinct(rows.map(row => row.claimId))) }).strict(),
+    z.object({ type: z.literal("transfer"), agreementId: uuid, agreementRevision: revision, receiptId: uuid }).strict()
+  ])
+}).strict();
+export type PartnerOwnershipChange = z.infer<typeof ownershipChange>;
+const ownershipChanges = z.array(ownershipChange).min(1).max(100).refine(rows => distinct(rows.map(row => row.exitId))
+  && distinct(rows.map(row => JSON.stringify([row.target.kind, row.target.id]))));
 const receipt = command.extend({ receiptId: uuid });
 const settlement = command.extend({ settlementId: uuid });
 const paidAmount = acquisitionMoney.refine(n => n > 0);
@@ -67,12 +81,12 @@ export const partnerCommand = z.discriminatedUnion("action", [
   command.extend({ action: z.literal("extend"), endAt: at, qualifiedUntil: at, qualification: evidence, counterpartyConfirmation: evidence }),
   command.extend({ action: z.literal("receive"), target: original, receivedAt: at, quantity: positive,
     claimIds: z.array(uuid).min(1).max(30).refine(distinct), condition: z.enum(["accepted", "damaged"]),
-    replacesReceiptId: uuid.nullable() }),
+    replacesReceiptId: uuid.nullable(), replacesAgreement: z.object({ id: uuid, revision }).strict().optional() }),
   receipt.extend({ action: z.literal("inspect"), inspectedAt: at }),
   command.extend({ action: z.literal("recall"), receiptId: uuid.nullable(), effectiveAt: at, notifiedAt: at }),
   receipt.extend({ action: z.literal("return"), exitId: uuid, exitRevision: revision, quantity: positive, condition: text(500),
-    attachmentReferences: z.array(text(200)).max(30).refine(distinct) }),
-  command.extend({ action: z.literal("terminate"), effectiveAt: at }),
+    attachmentReferences: z.array(text(200)).max(30).refine(distinct), ownershipChanges: ownershipChanges.optional() }),
+  command.extend({ action: z.literal("terminate"), effectiveAt: at, ownershipChanges: ownershipChanges.optional() }),
   command.extend({ action: z.literal("account"), beneficiary: text(200), accountReference: assetProfileId,
     accountLastFour: z.string().regex(/^[0-9]{4}$/u), verifiedAt: at }),
   command.extend({ action: z.literal("reconcile"), month: partnerMonth, previewToken: z.string().regex(/^[a-f0-9]{64}$/u) }),
@@ -85,9 +99,23 @@ export const partnerCommand = z.discriminatedUnion("action", [
 ]);
 export type PartnerCommand = z.infer<typeof partnerCommand>;
 export type PartnerInput<A extends PartnerAction> = Extract<PartnerCommand, { action: A }>;
-export const partnerListQuery = z.object({ operatorId: assetProfileId.optional(), locationId: assetProfileId.optional(),
+export const partnerListQuery = z.object({ operatorId: assetProfileId.optional(), ownerName: text(200).optional(), locationId: assetProfileId.optional(),
   itemGroupId: assetProfileId.optional(), status: z.enum(PARTNER_STATUSES).optional(), expiresBy: at.optional(), after: uuid.optional() }).strict();
 export type PartnerListQuery = z.input<typeof partnerListQuery>;
+export const PARTNER_ASSET_STATES = ["inspection_pending", "held", "in_use", "in_transit", "return_pending", "exited"] as const;
+export const partnerAssetQuery = partnerListQuery.extend({ agreementId: uuid.optional(), status: z.enum(PARTNER_ASSET_STATES).optional() });
+export type PartnerAssetQuery = z.input<typeof partnerAssetQuery>;
+/** 地点取当前保管店，在途或全部退出时为空。待签收含部分交回，已从在册余量扣除。 */
+export interface PartnerAssetPosition {
+  agreementId: string; agreementNo: string; revision: number; ownerName: string; operatorId: string; partnerName: string;
+  receiptId: string; target: PartnerReceipt["target"]; itemGroupId: string; locationId: string | null;
+  status: typeof PARTNER_ASSET_STATES[number]; receivedAt: string; quantity: number; remainingQuantity: number;
+  pendingReturnQuantity: number; recalledAt: string | null; expiresAt: string;
+  /** rentalAuthorized 为协议条款，authorizedFrom 为双方确认与验收登记后的起点。指定租期仍由报价复核。 */
+  rentalAuthorized: boolean; authorizedFrom: string | null;
+  conflicts: PartnerAgreement["conflicts"];
+}
+export type PartnerAssetList = { rows: PartnerAssetPosition[]; nextAfter: string | null; observedAt: string };
 export interface PartnerAgreementSummary {
   id: string; revision: number; status: typeof PARTNER_STATUSES[number]; agreementNo: string; operatorId: string;
   partnerName: string; ownerName: string; locationId: string; itemGroupId: string; startAt: string; endAt: string;
@@ -95,6 +123,8 @@ export interface PartnerAgreementSummary {
 }
 export interface PartnerReceipt {
   id: string; target: z.infer<typeof original>; quantity: number; receivedAt: string; recordedAt: string; acceptedAt: string | null;
+  /** 替代型号须由新协议单独接收。跨协议时指向原签退已核定的版本，原件不可见时两项引用均为空。 */
+  replacesAgreement?: PartnerInput<"receive">["replacesAgreement"] | null;
   replacesReceiptId: string | null; receiptReferences: Array<{ acquisitionId: string; revision: number; lineId: string;
     claimId: string; receiptId: string; quantity: number }>; recalledAt: string | null;
   returns: Array<{ exitId: string; exitRevision: number; quantity: number; handedOverAt: string; locationId: string;
@@ -103,23 +133,35 @@ export interface PartnerReceipt {
 /** 一次原实物退出。return_to_owner 另核合作方签收，其他授权处置不计作供应方退回。 */
 export interface PartnerHandover {
   receiptId: string; exitId: string; exitRevision: number; type: typeof PARTNER_EXIT_TYPES[number];
-  quantity: number; remainingQuantity: number; handedOverAt: string; recordedAt: string; locationId: string;
+  quantity: number; remainingQuantity: number; handedOverAt: string; recordedAt: string;
+  /** 原库存所在地点与实际处置地点。原单未另指定处置地点时两者相同。 */
+  sourceLocationId: string; locationId: string;
   awaitingAcknowledgement: boolean;
 }
 export interface PartnerAccount {
   revision: number; beneficiary: string; accountReference: string; accountLastFour: string; verifiedAt: string; evidenceReference: string;
 }
+/** 新对账冻结原费用行和逐件份额或上游实租数量日。旧原件缺少这些字段时不按现价或最新交接重建。 */
+export interface PartnerSettlementSource {
+  kind: "received" | "refunded" | "voided" | "fixed" | "work_order";
+  sourceId: string; key: string; revision: string; amount: number; occurredAt: string; recordedAt: string;
+  rent?: { orderLineId: string; quoteLine: number; feeAmount: number; attributedAmount: number; confirmedAt: string; cashEventId: string };
+  fixed?: { quantity: number; days: number; dailyUnitFee: number; exitId: string | null; exitRevision: number | null };
+}
 export interface PartnerSettlementLine {
   receiptId: string; target: PartnerReceipt["target"]; quantity: number; base: number | null; deductions: number | null;
   payable: number | null; previouslyConfirmed: number; difference: number | null; gaps: string[];
-  sources: Array<{ kind: "received" | "refunded" | "voided" | "fixed" | "work_order"; sourceId: string; key: string;
-    revision: string; amount: number; occurredAt: string; recordedAt: string }>;
+  /** 同一接收历次已确认的计提基数及本次更正后的累计基数。扣应付时另列本次扣项变化。 */
+  share?: { rateBps: number; basisBefore: number; basisAfter: number; deductionChange: number };
+  sources: PartnerSettlementSource[];
 }
 export interface PartnerPreview {
   month: string; currency: RentalCurrency; zone: string; termsRevision: number;
   lines: PartnerSettlementLine[]; difference: number | null; previewToken: string;
+  /** 相对各接收当月最后确认的原件和金额。零差额也可有新增退款或更正依据。 */
+  hasChanges: boolean;
 }
-export interface PartnerSettlement extends Omit<PartnerPreview,"lines"> {
+export interface PartnerSettlement extends Omit<PartnerPreview,"lines" | "hasChanges"> {
   id: string; status: "reconciling" | "submitted" | "confirmed" | "superseded"; confirmedAt: string | null; accountRevision: number | null;
   paymentStatus: typeof PARTNER_PAYMENT_STATES[number] | null;
   lines: Array<PartnerSettlementLine & { id: string; disputed: boolean; confirmed: boolean }>;
@@ -133,12 +175,28 @@ export interface PartnerTermsVersion {
   counterpartyConfirmation: string; evidenceReference: string;
   terms: Omit<PartnerTerms,"fee"> & { fee: PartnerTerms["fee"] | null };
 }
+/** 后台代办仅出具指定合作方、协议和月份的已确认行。每次调整只计 difference，实付缺凭据时为 null。 */
+export interface PartnerStatement {
+  agreementId: string; agreementNo: string; operatorId: string; partnerName: string; revision: number;
+  month: string; currency: RentalCurrency; zone: string; mode: PartnerTerms["fee"]["mode"];
+  settlements: Array<{
+    id: string; termsRevision: number; confirmedAt: string; difference: number; paid: number | null;
+    outstanding: number; paymentStatus: NonNullable<PartnerSettlement["paymentStatus"]>;
+    lines: Array<{ id: string; receiptId: string; kind: PartnerReceipt["target"]["kind"]; quantity: number; receivedAt: string;
+      base: number; deductions: number | null; payable: number; previouslyConfirmed: number; difference: number; disputed: boolean }>;
+  }>;
+  previewToken: string; canExport: boolean;
+}
 export interface PartnerAgreement extends PartnerAgreementSummary {
   terms: PartnerTermsVersion["terms"]; termsRevision: number; versions: PartnerTermsVersion[];
   handovers: PartnerHandover[]; activatedAt: string | null; terminatedAt: string | null;
+  /** 读取须同时具备原协议及后继原件的当前权限。 */
+  ownershipChanges: Array<PartnerOwnershipChange & { revision: number; recordedAt: string }> | null;
   receipts: PartnerReceipt[]; settlements: PartnerSettlement[] | null; accounts: PartnerAccount[] | null;
   history: Array<{ revision: number; action: PartnerAction; recordedAt: string; recordedBy: string; reason: string; evidenceReference: string }>;
-  conflicts: Array<{ receiptId: string; code: "reservation" | "work_order" | "control" | "in_transit" | "in_use" | "source_changed" }>;
+  /** poolOnly 表示原单只能定位到地点和型号，不能认定占用的就是该件或该批。 */
+  conflicts: Array<{ receiptId: string; code: "reservation" | "work_order" | "control" | "in_transit" | "in_use" | "disposition" | "source_changed";
+    poolOnly?: true }>;
 }
 export type PartnerList = { rows: PartnerAgreementSummary[]; nextAfter: string | null };
 export type PartnerOperation = { status: "unknown" } | ({ id: string; action: PartnerAction; operationId: string } & (

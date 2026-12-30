@@ -2,11 +2,15 @@
 import { ConflictException, ForbiddenException, ServiceUnavailableException } from "@nestjs/common";
 import { sqltag as sql } from "@prisma/client/runtime/library";
 import type { RentalCoreFactTransaction } from "./core-fact-storage";
-import type { RentalFulfillmentMode, RentalRuleConfig } from "./contracts";
+import type { ActiveReservationRow, RentalAvailabilitySnapshot, RentalCoreFactRepository } from "./postgres-core-facts";
+import { RentalInventoryMode, type RentalAssetStatus, type RentalFulfillmentMode, type RentalQuoteInventoryBasis,
+  type RentalQuoteSnapshotV1, type RentalRuleConfig } from "./contracts";
 import { bufferedRentalPeriod } from "./occupancy";
+import { inventoryPoolDemand, poolAvailableQuantity } from "./inventory-capacity";
+import { readInventoryReservations } from "./postgres-inventory-reservations";
 import { exitHandoverTotals } from "./postgres-asset-exit-facts";
 import { RENTAL_INDUSTRY_FEATURES, requireRentalIndustryEntitlement, type RentalIndustryEntitlement } from "./industry-entitlements";
-import { decodePartner, invalidPartner, type AgreementRow, type PartnerScope } from "./postgres-partner-storage";
+import { decodePartner, invalidPartner, partnerGrantWindows, partnerNamespace, type AgreementRow, type PartnerScope } from "./postgres-partner-storage";
 import { requestFingerprint } from "./postgres-idempotency";
 
 export interface PartnerPool { locationId: string; itemGroupId: string }
@@ -25,20 +29,28 @@ export interface PartnerAvailability {
   blockedAssets: ReadonlySet<string>; withheld: ReadonlyMap<string, number>; evidence: ReadonlyMap<string, string>;
 }
 
+/** 调拨在途或管控的同一单件已从供给剔除后，不能再占另一件。客户预占始终保留。 */
+export function excludedPartnerControl(row: ActiveReservationRow, admission?: PartnerAvailability) {
+  return row.source === "asset_control" && !row.orderId && row.quantity === 1 && row.assetIds?.length === 1
+    && admission?.blockedAssets.has(row.assetIds[0]) === true;
+}
+
 /** 仅过滤本次投影，保护同一库存快照上的其他候补日期。原预约继续按原峰值核算。 */
-export function partnerInventory<A extends PartnerPool & { id?: string }, S extends PartnerPool & { onHandQuantity: number },
-  T extends { assets: A[]; stocks: S[] }>(snapshot: T, admission: PartnerAvailability): T {
+export function partnerInventory<T extends RentalAvailabilitySnapshot>(snapshot: T, admission: PartnerAvailability): T {
   if (!admission.blockedAssets.size && !admission.withheld.size) return snapshot;
-  return { ...snapshot, assets: snapshot.assets.filter(row => {
-    if (!row.id && admission.blockedAssets.size) throw invalidPartner();
-    return !row.id || !admission.blockedAssets.has(row.id);
-  }), stocks: snapshot.stocks.map(row => ({ ...row,
-    onHandQuantity: Math.max(0, row.onHandQuantity - (admission.withheld.get(partnerPoolKey(row)) ?? 0)) })) };
+  return { ...snapshot,
+    assets: snapshot.assets.filter(row => {
+      if (!row.id && admission.blockedAssets.size) throw invalidPartner();
+      return !row.id || !admission.blockedAssets.has(row.id);
+    }),
+    reservations: snapshot.reservations.filter(row => !excludedPartnerControl(row, admission)),
+    stocks: snapshot.stocks.map(row => ({ ...row,
+      onHandQuantity: Math.max(0, row.onHandQuantity - (admission.withheld.get(partnerPoolKey(row)) ?? 0)) })) };
 }
 
 /** 同池数量供给没有单件身份。只允许已证实的原批次余量，拆并和部分退回同用退出原件。 */
 export async function readPartnerSupply<Tx extends RentalCoreFactTransaction>(tx: Tx, scope: PartnerScope,
-  pools: readonly PartnerPool[], entitlement: RentalIndustryEntitlement<Tx> | undefined, strict = false) {
+  pools: readonly PartnerPool[], entitlement: RentalIndustryEntitlement<Tx> | undefined, allSources = false) {
   const { tenantId, workspaceId } = scope;
   const selected = new Map(pools.map(row => [partnerPoolKey(row), { locationId: row.locationId, itemGroupId: row.itemGroupId }]));
   if (!selected.size || selected.size > 10000) throw new ConflictException("供给核对范围无效");
@@ -90,9 +102,11 @@ export async function readPartnerSupply<Tx extends RentalCoreFactTransaction>(tx
     UNION ALL
     -- 数量入库已生效而经营批次尚未全部登记，未登记的差额不能随自有库存一起出租。
     -- 仅扣原接收减去最初登记的根份额。后继拆并和实际退出已由当前批次与原库存反映。
-    SELECT c.id,'unassigned',s."itemGroupId",s."locationId",NULL,(c.quantity-roots.used)::integer,NULL,NULL,NULL,NULL,
+    SELECT c.id,'unassigned',s."itemGroupId",s."locationId",NULL,(c.quantity-roots.used)::integer,NULL,NULL,NULL,b."onHandQuantity",
       false,true,NULL,NULL,false
     FROM pools s JOIN rental_stock_ledger_entries l USING ("itemGroupId","locationId")
+    LEFT JOIN rental_stock_balances b ON b."tenantId"=l."tenantId" AND b."workspaceId"=l."workspaceId"
+      AND b."itemGroupId"=l."itemGroupId" AND b."locationId"=l."locationId"
     JOIN rental_asset_acquisition_claims c ON c."tenantId"=l."tenantId" AND c."workspaceId"=l."workspaceId"
       AND c."sourceType"='stock_receive' AND c."sourceId"=l.id AND c.status='active'
     JOIN rental_asset_acquisitions d ON d."tenantId"=c."tenantId" AND d."workspaceId"=c."workspaceId" AND d.id=c."acquisitionId"
@@ -102,7 +116,7 @@ export async function readPartnerSupply<Tx extends RentalCoreFactTransaction>(tx
       AND d.body#>>'{fields,source}' IN ('entrusted','leased') AND roots.used<>c.quantity
   ) SELECT m.*,r."receiptId",r."agreementId" FROM members m LEFT JOIN rental_partner_receipts r ON r."tenantId"=${tenantId}
     AND r."workspaceId"=${workspaceId} AND r.kind=m.kind AND r."targetId"=m.id
-    WHERE ${strict} OR m.external OR r."receiptId" IS NOT NULL ORDER BY m.kind,m.id LIMIT 10001`);
+    WHERE ${allSources} OR m.external OR r."receiptId" IS NOT NULL ORDER BY m.kind,m.id LIMIT 10001`);
   if (rows.length > 10000) throw new ServiceUnavailableException("合作供给超出单次完整核对范围");
   const agreements = new Map<string, ReturnType<typeof decodePartner>>();
   const ids = [...new Set(rows.flatMap(row => row.agreementId ? [row.agreementId] : []))];
@@ -116,84 +130,158 @@ export async function readPartnerSupply<Tx extends RentalCoreFactTransaction>(tx
     if (licensed) {
       const headers = await tx.$queryRaw<AgreementRow[]>(sql`SELECT a.* FROM rental_partner_agreements a
         JOIN rental_fulfillment_operators o ON o."tenantId"=a."tenantId" AND o."workspaceId"=a."workspaceId"
-          AND o.id=a."operatorId" AND o.type='partner' AND o.status='enabled'
+          AND o.id=a."operatorId" AND o.type='partner' AND o.status='enabled' AND o.name=a.body->>'partnerName'
         JOIN rental_partner_events e ON e."tenantId"=a."tenantId" AND e."workspaceId"=a."workspaceId"
           AND e."agreementId"=a.id AND e.revision=a.revision AND e.fingerprint=a.fingerprint
         JOIN rental_order_idempotency_records i ON i."tenantId"=e."tenantId" AND i."workspaceId"=e."workspaceId"
-          AND i.action='partner_agreement.command' AND i."idempotencyKey"=e."operationKey" AND i.status='succeeded'
+          AND i.action=${partnerNamespace} AND i."idempotencyKey"=e."operationKey" AND i.status='succeeded' AND i."orderId" IS NULL
           AND i."requestHash"=e."requestHash" AND i.response->>'eventId'=e.id
         WHERE a."tenantId"=${tenantId} AND a."workspaceId"=${workspaceId} AND a.status='active'
           AND a.id IN (SELECT jsonb_array_elements_text(CAST(${JSON.stringify(ids)} AS JSONB)))`);
       for (const row of headers) agreements.set(row.id, decodePartner(scope, row));
     }
   }
+  const grants = await partnerGrantWindows(tx, scope, [...agreements.values()]);
+  const receipts = new Map([...agreements.values()].flatMap(record => record.receipts.map(receipt => [receipt.id, receipt] as const)));
   const lots = rows.filter(row => row.kind === "lot");
   const exits = await exitHandoverTotals(tx, tenantId, workspaceId, "lot", lots.map(row => row.id));
   const quantities = new Map<string, number>();
-  for (const lot of lots) {
-    const key = partnerPoolKey(lot);
-    lot.quantity -= exits.get(lot.id)?.quantity ?? 0;
-    if (lot.quantity < 0) throw invalidPartner();
-    quantities.set(key, (quantities.get(key) ?? 0) + lot.quantity);
+  // 未分批的原接收只参加库存勾稽，整段扣留。其余已验份额可单独承接周期需求。
+  for (const row of rows) {
+    if (row.kind === "asset") continue;
+    const key = partnerPoolKey(row);
+    if (row.kind === "lot") row.quantity -= exits.get(row.id)?.quantity ?? 0;
+    if (row.quantity < 0) throw invalidPartner();
+    quantities.set(key, (quantities.get(key) ?? 0) + row.quantity);
   }
+  if (allSources && rows.some(row => row.kind !== "asset" && row.onHand !== quantities.get(partnerPoolKey(row))))
+    throw new ConflictException("原在册批次、未分批实收与库存余额不一致，无法承诺整段供给");
   return (window: PartnerWindow): PartnerAvailability => {
-    const start = Date.parse(window.startAt), end = Date.parse(window.endAt);
+    const start = Date.parse(window.startAt), end = Date.parse(window.endAt), now = Date.now();
     if (!(start < end)) throw new ConflictException("合作供给期间无效");
     const blockedAssets = new Set<string>(), withheld = new Map<string, number>();
     const evidence = new Map<string, unknown[]>();
     for (const row of rows) {
-      if (row.quantity < 0) throw invalidPartner();
       const key = partnerPoolKey(row), record = row.agreementId && agreements.get(row.agreementId);
       const usable = row.effectiveFrom && Date.parse(row.effectiveFrom) <= start && !row.inTransit;
       let allowed = !!usable && row.owned && !row.receiptId;
-      if (record && usable) {
-        const terms = record.terms, receipt = record.receipts.find(item => item.id === row.receiptId);
+      if (record && usable && row.receiptId) {
+        const terms = record.terms, receipt = receipts.get(row.receiptId), grant = grants.get(row.receiptId);
         const from = start - terms.outboundMinutes * 60000;
         const until = end + (terms.recoveryMinutes + terms.turnaroundMinutes) * 60000;
-        allowed = !!receipt?.acceptedAt && receipt.target.kind === row.kind && receipt.target.id === row.id
+        allowed = !!grant && !!receipt && receipt.target.kind === row.kind && receipt.target.id === row.id
           && receipt.target.revision <= (row.revision ?? 0) && terms.itemGroupId === row.itemGroupId && terms.locationId === row.locationId
           && record.partnerName === row.supplier && row.claimIds?.length === receipt.receiptReferences.length
           && receipt.receiptReferences.every(ref => row.claimIds!.includes(ref.claimId))
-          && terms.source === row.source && terms.ownerName === row.owner && terms.rentalAuthorized && !!record.activatedAt
+          && terms.source === row.source && terms.ownerName === row.owner && terms.rentalAuthorized
           && terms.returnLocationIds.includes(window.returnLocationId ?? row.locationId)
           && (!window.fulfillmentMode || terms.modes.includes(window.fulfillmentMode))
-          && from >= Math.max(Date.parse(terms.startAt), Date.parse(record.activatedAt), Date.parse(receipt.acceptedAt), Date.parse(row.effectiveFrom!))
-          && until <= Date.parse(terms.endAt) && (!record.recalledAt || until <= Date.parse(record.recalledAt))
-          && (!receipt.recalledAt || until <= Date.parse(receipt.recalledAt));
+          && from >= Math.max(grant.start, Date.parse(row.effectiveFrom!)) && until <= grant.end && now < grant.end;
       }
-      if (strict && row.kind === "lot" && row.onHand !== quantities.get(key))
-        throw new ConflictException("原在册批次数量与库存余额不一致，无法承诺整段供给");
       if (!row.quantity) continue;
       if (!allowed) {
-        if (strict) throw new ConflictException("上游经营授权未覆盖完整租期、地区、运送及回收周转");
         if (row.kind === "asset") blockedAssets.add(row.id);
         else withheld.set(key, (withheld.get(key) ?? 0) + row.quantity);
       }
       const items = evidence.get(key) ?? [];
-      items.push([row.kind, row.id, row.revision, row.quantity, row.agreementId, record ? record.termsRevision : null, row.receiptId, allowed]);
+      items.push([row.kind, row.id, row.revision, row.quantity, row.agreementId, record ? record.termsRevision : null, row.receiptId,
+        row.receiptId ? grants.get(row.receiptId) ?? null : null, allowed]);
       evidence.set(key, items);
     }
-    if (strict && selected.size !== evidence.size) throw new ConflictException("缺少原预占对应的供给依据");
+    if (allSources && selected.size !== evidence.size) throw new ConflictException("缺少原预占对应的供给依据");
     return { blockedAssets, withheld, evidence: new Map([...evidence].map(([key, value]) => [key, requestFingerprint(value)])) };
   };
+}
+
+/** 仅在原报价新建事务内，用实际命中的规则和组成复验。取还、运送及周转一并落在授权窗内。
+ * 同一型号的散租和套装合计一次，合作供给受限时仍可由本店其他合格实物承接。 */
+export async function assertPartnerQuoteSupply<Tx extends RentalCoreFactTransaction>(tx: Tx,
+  facts: Pick<RentalCoreFactRepository<Tx>, "partnerSupply" | "readAvailabilitySnapshot">,
+  workspaceId: string, quote: RentalQuoteSnapshotV1, groups: RentalQuoteInventoryBasis["groups"]) {
+  const { tenantId, request, ruleSnapshot } = quote;
+  const { fulfillmentLocationId: locationId, returnLocationId, fulfillmentMode } = request;
+  const demand = inventoryPoolDemand(groups, request.lines);
+  if (!demand.size) return;
+  const pools = [...demand.keys()].map(itemGroupId => ({ itemGroupId, locationId }));
+  const project = await facts.partnerSupply(tenantId, workspaceId, pools, tx);
+  const period = bufferedRentalPeriod(request.startAt, request.endAt, ruleSnapshot);
+  const supply = project({ ...period, returnLocationId, fulfillmentMode });
+  const itemGroupIds = pools.filter(pool => supply.evidence.has(partnerPoolKey(pool))).map(pool => pool.itemGroupId);
+  if (!itemGroupIds.length) return;
+  const current = await facts.readAvailabilitySnapshot(tenantId, workspaceId, { locationId, itemGroupIds }, tx);
+  const eligible = partnerInventory(current, supply);
+  for (const id of itemGroupIds) {
+    const { group, quantity } = demand.get(id)!;
+    if (poolAvailableQuantity(eligible, group, locationId, period.startAt, period.endAt) < quantity)
+      throw new ConflictException("新报价的可用供给不足，请复核取还时段、地点、数量及合作授权");
+  }
+}
+
+interface CyclePool extends PartnerPool {
+  mode: RentalInventoryMode.Serialized | RentalInventoryMode.Quantity;
+  status: "enabled" | "disabled";
+  quantity: number;
+}
+
+/** 原单已经锁定库存。混合池只剔除不能覆盖全期的份额，已分配实物则逐件复核，不能靠同型号余量掩盖。 */
+async function checkCycleCapacity(tx: RentalCoreFactTransaction, scope: PartnerScope, orderId: string,
+  pools: CyclePool[], period: PartnerWindow, admission: PartnerAvailability) {
+  const selected = { itemGroupId: { in: [...new Set(pools.map(row => row.itemGroupId))] },
+    locationId: { in: [...new Set(pools.map(row => row.locationId))] } };
+  const where = { tenantId: scope.tenantId, workspaceId: scope.workspaceId, ...selected };
+  const assets = await tx.rentalAsset.findMany({ where: { ...where, status: { not: "DISABLED" } },
+    select: { id: true, locationId: true, itemGroupId: true, status: true } });
+  const stocks = await tx.rentalStockBalance.findMany({ where,
+    select: { itemGroupId: true, locationId: true, onHandQuantity: true, maintenanceQuantity: true } });
+  const reservations = await readInventoryReservations(tx, scope.tenantId, scope.workspaceId, new Date(), {
+    itemGroupIds: selected.itemGroupId.in, locationIds: selected.locationId.in, assetIds: assets.map(row => row.id)
+  });
+  const snapshot = partnerInventory({
+    assets: assets.map(row => ({ ...row, status: row.status.toLowerCase() as RentalAssetStatus })), stocks,
+    reservations: reservations.filter(row => row.orderId !== orderId)
+  }, admission);
+  const assetsById = new Map(snapshot.assets.map(row => [row.id, row]));
+  const required = new Map<string, number>();
+  for (const row of reservations) {
+    if (row.orderId !== orderId || !row.quantity) continue;
+    const key = partnerPoolKey(row);
+    required.set(key, (required.get(key) ?? 0) + row.quantity);
+    for (const id of row.assetIds ?? []) {
+      const asset = assetsById.get(id);
+      if (!asset || partnerPoolKey(asset) !== key || asset.status === "maintenance")
+        throw new ConflictException("原单已分配的实物不能覆盖本次周期，请核对上游授权及当前保管地");
+    }
+  }
+  for (const row of pools) {
+    const group = { id: row.itemGroupId, inventoryMode: row.mode, status: row.status };
+    if (required.get(partnerPoolKey(row)) !== row.quantity
+      || poolAvailableQuantity(snapshot, group, row.locationId, period.startAt, period.endAt) < row.quantity)
+      throw new ConflictException("上游经营授权和剩余供给未覆盖原单完整期间及数量");
+  }
 }
 
 /** 周期建单、续约均须在调用方原预占锁内使用。只返回整池可复核摘要，客户侧不能取得伙伴和账户资料。 */
 export async function partnerCycleSupply<Tx extends RentalCoreFactTransaction>(tx: Tx, scope: PartnerScope,
   orderId: string, start: Date, end: Date, entitlement: RentalIndustryEntitlement<Tx>) {
   const { tenantId, workspaceId } = scope;
-  const rows = await tx.$queryRaw<Array<PartnerPool & { mode: string; rule: RentalRuleConfig; fulfillmentMode: RentalFulfillmentMode;
-    returnLocationId: string | null }>>(sql`SELECT DISTINCT r."itemGroupId",r."locationId",g."inventoryMode"::text AS mode,
+  const rows = await tx.$queryRaw<Array<CyclePool & { rule: RentalRuleConfig; fulfillmentMode: RentalFulfillmentMode;
+    returnLocationId: string | null }>>(sql`SELECT DISTINCT r."itemGroupId",r."locationId",g.status,g."inventoryMode"::text AS mode,
+      (sum(r.quantity-r."releasedQuantity") OVER (PARTITION BY r."itemGroupId",r."locationId"))::integer AS quantity,
       o."ruleSnapshot" AS rule,o."fulfillmentMode",o."returnLocationId" FROM rental_reservations r
     JOIN rental_orders o ON o."tenantId"=r."tenantId" AND o."workspaceId"=r."workspaceId" AND o.id=r."orderId"
     JOIN rental_item_groups g ON g."tenantId"=r."tenantId" AND g."workspaceId"=r."workspaceId" AND g.id=r."itemGroupId"
     WHERE r."tenantId"=${tenantId} AND r."workspaceId"=${workspaceId} AND r."orderId"=${orderId}
-      AND r.quantity>r."releasedQuantity" ORDER BY r."itemGroupId",r."locationId"`);
-  if (!rows.length || !rows[0].rule || rows.some(row => !["serialized", "quantity"].includes(row.mode)))
+      AND r.status IN ('soft','confirmed','fulfilled') AND r.quantity>r."releasedQuantity"
+      ORDER BY r."itemGroupId",r."locationId"`);
+  if (!rows.length || !rows[0].rule || rows.some(row => row.status !== "enabled" || !["serialized", "quantity"].includes(row.mode)))
     throw new ConflictException("缺少可核的原预占与取还规则");
   const eligible = await readPartnerSupply(tx, scope, rows, entitlement, true);
-  const { evidence } = eligible({ ...bufferedRentalPeriod(start.toISOString(), end.toISOString(), rows[0].rule),
-    returnLocationId: rows[0].returnLocationId ?? undefined, fulfillmentMode: rows[0].fulfillmentMode });
+  const period = { ...bufferedRentalPeriod(start.toISOString(), end.toISOString(), rows[0].rule),
+    returnLocationId: rows[0].returnLocationId ?? undefined, fulfillmentMode: rows[0].fulfillmentMode };
+  const admission = eligible(period);
+  if (admission.blockedAssets.size || admission.withheld.size)
+    await checkCycleCapacity(tx, scope, orderId, rows, period, admission);
+  const { evidence } = admission;
   return { startAt: start.toISOString(), endAt: end.toISOString(), pools: rows.map(row => ({ item: row.itemGroupId,
     location: row.locationId, mode: row.mode, sourceHash: evidence.get(partnerPoolKey(row))! })) };
 }

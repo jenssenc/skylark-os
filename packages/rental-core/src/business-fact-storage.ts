@@ -3,6 +3,7 @@ import type { Prisma } from "@prisma/client";
 import type { RentalQuoteInventoryReader } from "./quote-inventory-basis";
 import type { RentalQuoteConfigurationReader } from "./quote-configuration";
 import type { RentalQuoteCapabilityTransaction } from "./postgres-quote-capabilities";
+import type { RentalQuoteInventoryBasis, RentalQuoteSnapshotV1 } from "./contracts";
 import type { WaitlistNoticeReason } from "./waitlist";
 
 export interface RentalBusinessFactTransaction extends RentalQuoteCapabilityTransaction {
@@ -42,6 +43,9 @@ export interface RentalBusinessFactContacts<TTransaction extends RentalBusinessF
   quoteConfiguration: RentalQuoteInventoryReader<TTransaction>;
   /** 缺少该组合读口时只拒绝新报价，已存报价和原收据继续沿历史依据。 */
   quoteConfigurationBasis?: RentalQuoteConfigurationReader<TTransaction>;
+  /** 新报价持有空间锁后复核原供给，历史消费和原号读取不重新签发授权。 */
+  assertPartnerQuoteSupply?(tx: TTransaction, workspaceId: string, quote: RentalQuoteSnapshotV1,
+    groups: RentalQuoteInventoryBasis["groups"]): Promise<void>;
   events?: {
     /** 原事实与事件在同一事务提交；外部短信执行仍由原通知服务负责。 */
     notification(transaction: TTransaction, scope: { tenantId: string; workspaceId: string }, id: string): PromiseLike<unknown>;

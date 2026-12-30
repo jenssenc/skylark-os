@@ -2,6 +2,7 @@
 import { BadRequestException } from "@nestjs/common";
 import { z } from "zod";
 import { requestFingerprint } from "./postgres-idempotency";
+import { isValidTimeZone } from "./business-day";
 import { RENTAL_CURRENCY_CODES, RENTAL_FULFILLMENT_MODES, RENTAL_PRICING_UNIT_CODES } from "./contracts";
 import { WAITLIST_STATUSES, type WaitlistDemand, type WaitlistFields, type WaitlistLine } from "./waitlist";
 
@@ -28,9 +29,8 @@ const service = z.object({ serviceId: waitId, quantity, scheduledStartAt: instan
 // 此结构同时读取历史原件。新办理的服务唯一性在原号回放之后单独核对，不能在这里封死旧意向善后。
 export const demandSchema = place.extend({ lines: z.array(line).min(1).max(100), startAt: instant, endAt: instant,
   earliestStartAt: instant.optional(), latestStartAt: instant.optional(),
-  timeZone: z.string().trim().min(1).max(80).refine(zone => {
-    try { new Intl.DateTimeFormat("en", { timeZone: zone }); return true; } catch { return false; }
-  }), alternativeLocations: z.array(place).max(8).optional(), deliveryAddressId: waitId.optional(),
+  timeZone: z.string().trim().min(1).max(80).refine(isValidTimeZone),
+  alternativeLocations: z.array(place).max(8).optional(), deliveryAddressId: waitId.optional(),
   services: z.array(service).max(50).optional(), budget: z.object({ amount: z.number().finite().nonnegative().max(9999999999.99)
     .refine(n => Number(n.toFixed(2)) === n), currency: z.enum(["CNY", "HKD", "MOP", "TWD", "SGD", "USD", "EUR"]).refine(c => RENTAL_CURRENCY_CODES.includes(c)) }).strict().optional()
 }).strict().refine(d => {
@@ -59,8 +59,9 @@ const list = z.object({ status: z.enum(WAITLIST_STATUSES).optional(), locationId
   from: instant.optional(), before: instant.optional(), reason: z.enum(["available", "shortage", "unsupported", "restricted", "unavailable", "incomplete"]).optional(),
   page: z.number().int().min(1).max(100000).optional(), pageSize: z.number().int().min(1).max(100).optional() }).strict();
 const period = z.object({ from: instant, before: instant, asOf: instant, locationId: waitId.optional(), itemGroupId: waitId.optional() }).strict();
+// 这里仅校验区间形状。统计、明细及联合经营统一在原读事务中按数据库快照上界约束截止。
 const withinPeriod = (p: z.output<typeof period>) => p.from < p.before && p.from <= p.asOf
-  && Date.parse(p.before) - Date.parse(p.from) <= 366 * 86400000 && Date.parse(p.asOf) <= Date.now();
+  && Date.parse(p.before) - Date.parse(p.from) <= 366 * 86400000;
 const statistics = period.refine(withinPeriod);
 const insight = period.extend({
   compare: z.array(z.object({ locationId: waitId, itemGroupId: waitId }).strict()).min(1).max(100).optional(),

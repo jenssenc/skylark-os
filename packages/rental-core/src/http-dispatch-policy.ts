@@ -1,0 +1,21 @@
+/** 运营端、员工端与接口清单共用路径登记。原订单、调拨两端和运力资料另由应用核权。 */
+import { DISPATCH_EXECUTE, DISPATCH_MANAGE, DISPATCH_RESOURCE, DISPATCH_VIEW } from "./transport-dispatch";
+
+export function dispatchPermission(method: string, path: string) {
+  const verb = method.toUpperCase();
+  if (verb === "GET" && /^\/rental\/v1\/dispatch\/operations\/[^/]+$/u.test(path)) return DISPATCH_VIEW;
+  if (verb !== "POST") return;
+  switch (path) {
+    case "/rental/v1/dispatch/origin":
+    case "/rental/v1/dispatch/routes":
+    case "/rental/v1/dispatch/route":
+    case "/rental/v1/dispatch/resources":
+    case "/rental/v1/dispatch/resource": return DISPATCH_VIEW;
+    case "/rental/v1/dispatch/resources/record": return DISPATCH_RESOURCE;
+    case "/rental/v1/dispatch/preview":
+    case "/rental/v1/dispatch/assign":
+    case "/rental/v1/dispatch/cancel": return DISPATCH_MANAGE;
+    case "/rental/v1/dispatch/decide":
+    case "/rental/v1/dispatch/execute": return DISPATCH_EXECUTE;
+  }
+}

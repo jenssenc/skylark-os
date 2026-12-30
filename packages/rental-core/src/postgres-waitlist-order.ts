@@ -6,7 +6,9 @@ import { sumMoney } from "./money";
 import { assertQuoteReadAccess } from "./server-quote-access";
 import { requestFingerprint as hash } from "./postgres-idempotency";
 import { waitServicePreviewMatchesQuote } from "./waitlist-service-preview";
+import { demandSchema, waitDemandKey, waitItems, waitLocations } from "./waitlist-validation";
 import type { WaitActor, WaitScope, WaitTx } from "./waitlist-authority";
+import type { WaitlistMatchInput } from "./waitlist-matching";
 import type { WaitlistCandidate, WaitlistInsight, WaitlistQuote, WaitlistReceipt } from "./waitlist";
 
 function personalKey(scope: WaitScope, customerId: string, operationId: string) {
@@ -66,6 +68,23 @@ export const waitSelectionDeadline = sql`CASE WHEN q."expiresAt" IS NOT NULL AND
 // 缺省是旧原件；有值须与当时原报价逐项一致，不能用当前价格、差异文案或另一笔报价补齐。
 const pricePreviewEvidence = sql`(NOT (s.candidate ? 'pricePreview') OR s.candidate->'pricePreview'=jsonb_build_object(
   'currency',q.currency,'payableAmount',q."payableAmount",'depositAmount',q."depositAmount",'preAuthAmount',q."preAuthAmount"))`;
+// 候补查货只使用个人预约。原客户也可能是企业员工，客户号一致不能证明签约与付款仍属本人。
+// 旧单未启用会员时沿原请求判断，不查今天的会员关系倒填历史。
+function personalMembership(snapshot: ReturnType<typeof sql>) {
+  return sql`(${snapshot} IS NULL OR ${snapshot}='null'::jsonb OR (
+    ${snapshot}->>'bookingIdentity'='personal' AND ${snapshot}->>'personalCustomerId'=s."customerId"
+    AND ${snapshot}->'enterpriseContractAndPayer'='false'::jsonb AND ${snapshot}->>'corporateCustomerId' IS NULL))`;
+}
+const personalQuote = sql`q.request->>'customerId'=s."customerId" AND q.request->>'customerType'='personal'
+  AND COALESCE(q.request#>>'{bookingIdentity,bookingIdentity}','personal')='personal'
+  AND q.request#>>'{bookingIdentity,corporateCustomerId}' IS NULL
+  AND COALESCE(q.request#>'{bookingIdentity,enterpriseContractAndPayer}','false'::jsonb)='false'::jsonb
+  AND ${personalMembership(sql`q."membershipSnapshot"`)}`;
+// 新报价、历史选择、原单及统计都以查货当时的修订为准。即使地点相同，另一修订也不能补证。
+export const waitActiveObservationRevision = sql`source_revision.snapshot->>'intentId'=v."intentId"
+  AND source_revision.snapshot->'revision'=to_jsonb(v.revision) AND source_revision."occurredAt"<=v."observedAt"
+  AND source_revision.snapshot->>'status'='active' AND source_revision.snapshot->'places'=v.places
+  AND source_revision.snapshot->'items'=v.items AND source_revision.snapshot#>>'{fields,demand,fulfillmentLocationId}'=v."locationId"`;
 function selectionSource(join: ReturnType<typeof sql>) {
   return sql`FROM rental_waitlist_selections s
   LEFT JOIN rental_waitlist_revisions source_revision ON source_revision."tenantId"=s."tenantId"
@@ -73,11 +92,10 @@ function selectionSource(join: ReturnType<typeof sql>) {
   ${join} rental_waitlist_observations v ON v.id=s."observationId" AND v."tenantId"=s."tenantId" AND v."workspaceId"=s."workspaceId"
     AND v."intentId" IS NOT DISTINCT FROM s."intentId" AND v.revision IS NOT DISTINCT FROM s.revision
     AND v."customerId"=s."customerId" AND v."actorId"=s."customerId" AND v.source='personal'
+    AND (NOT (v.result ? 'observationScope') OR v.result->>'observationScope'='demand')
     AND v.result->>'status'='available' AND v.result->>'observedAt'=s.candidate->>'observedAt'
     AND v.result->>'observedAt'=to_char(v."observedAt",'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AND v."observedAt"<=s."createdAt"
-    AND (s."intentId" IS NULL OR (source_revision.revision IS NOT NULL AND source_revision."occurredAt"<=v."observedAt"
-        AND source_revision.snapshot->>'status'='active' AND source_revision.snapshot->'places'=v.places AND source_revision.snapshot->'items'=v.items
-        AND source_revision.snapshot#>>'{fields,demand,fulfillmentLocationId}'=v."locationId"))
+    AND (s."intentId" IS NULL OR (${waitActiveObservationRevision}))
     AND s.candidate->>'kind' IN ('original','substitute','location','reschedule')
     AND (SELECT count(*)=1 AND bool_and(choices.plan=s.candidate)
       FROM jsonb_array_elements(CASE WHEN jsonb_typeof(v.result->'candidates')='array'
@@ -85,7 +103,7 @@ function selectionSource(join: ReturnType<typeof sql>) {
       WHERE choices.plan->>'candidateId'=s.candidate->>'candidateId')
   ${join} rental_quotes q ON q.id=s."quoteId" AND q."tenantId"=s."tenantId" AND q."workspaceId"=s."workspaceId"
     AND ${pricePreviewEvidence}
-    AND q.request->>'customerId'=s."customerId" AND q.request->>'customerType'='personal'
+    AND ${personalQuote}
     AND q."createdAt"=s."createdAt" AND ${waitSelectionDeadline}>s."createdAt"
     AND q."sourceSnapshot"->>'version'='rental-quote-source-1'
     AND q."sourceSnapshot"->>'audience'='client' AND q."sourceSnapshot"->'actor'->>'kind'='customer'
@@ -96,6 +114,10 @@ export const waitSelectionSource = selectionSource(sql`JOIN`);
 const orderEvidence = sql`
   LEFT JOIN rental_orders o ON o.id=q."consumedOrderId" AND o."quoteId"=s."quoteId" AND o."tenantId"=s."tenantId"
     AND o."workspaceId"=s."workspaceId" AND o."customerId"=s."customerId" AND q."consumedAt" IS NOT NULL
+    AND o."customerType"='personal' AND o."createdBy"=s."customerId" AND ${personalMembership(sql`o."membershipSnapshot"`)}
+    AND COALESCE(o."contractSubjectCustomerId",o."customerId")=s."customerId"
+    AND COALESCE(o."payerSubjectCustomerId",o."customerId")=s."customerId"
+    AND COALESCE(o."userSubjectCustomerId",o."customerId")=s."customerId" AND o."agentId" IS NULL
     AND (s."orderId" IS NULL OR s."orderId"=o.id)
   LEFT JOIN rental_order_idempotency_records r ON r."tenantId"=s."tenantId" AND r."workspaceId"=s."workspaceId" AND r."orderId"=o.id
     AND r.action='rental.order.create' AND r."idempotencyKey"=s."orderKey" AND r.status='succeeded'
@@ -124,13 +146,20 @@ function quoteKey(scope: WaitScope, customerId: string, operationId: string) {
 export function originalQuote(proof: QuoteProof, scope: WaitScope, customerId: string, operationId: string) {
   return proof.originalOperationKey === quoteKey(scope, customerId, operationId) && proof.originalInputHash === hash(proof.request);
 }
+// 候选号由匹配器核定，选择还包含实际观察、清单、逐行分配和期限。原报价收据只存摘要，
+// 使批量补关联和汇总也能核对本人当时确认的那一份，不复制地址或重新计算价格。
+export function waitSelectionHash(input: WaitlistMatchInput, observationId: string, candidate: WaitlistCandidate,
+  quoteId: string, originalInputHash: string) {
+  return hash(["waitlist-selection-1", input, observationId, candidate, quoteId, originalInputHash]);
+}
 type TradeReference = Pick<WaitConversionSelection, "customerId" | "intentId" | "quoteId" | "quoteOperationId" | "orderId" | "orderOperationId">;
 /** 原号、补关联与统计按同一条件验本人收据。仅核来源，读取报价仍须调用者另验当前读权。
  * 转单收据可在原事务中尚未写入，也可在断线时缺失。若存在，必须指向原消费号，不能以待修复的选择投影作证。 */
 async function tradeEvidence(tx: WaitTx, scope: WaitScope, batch: readonly TradeReference[]) {
   type Proof = QuoteProof & Parameters<typeof assertQuoteReadAccess>[0] & {
     quoteId: string; candidateId: string; revision: number | null; observedAt: Date; demand: unknown;
-    candidate: Pick<WaitlistCandidate,"servicePreview">;
+    demandKey: string; locationId: string; places: unknown; items: unknown;
+    candidate: WaitlistCandidate; observationId: string; intentExpiresAt: string | null; selectionHash: string | null;
     orderKey: string | null; quoteHash: string; orderHash: string | null; valid: boolean | null };
   const proofs = new Map<string, Proof>();
   if (!batch.length) return proofs;
@@ -139,9 +168,13 @@ async function tradeEvidence(tx: WaitTx, scope: WaitScope, batch: readonly Trade
     quoteKey: personalKey(scope, source.customerId, source.quoteOperationId),
     orderKey: source.orderOperationId ? personalKey(scope, source.customerId, source.orderOperationId) : null }));
   const rows = await tx.$queryRaw<Proof[]>(sql`SELECT s."quoteId",s.revision,s."orderKey",s.candidate,s.candidate->>'candidateId' AS "candidateId",
-      v."observedAt",v.result->'demand' AS demand,q.request,q."originalOperationKey",q."originalInputHash",q."tenantId",
+      v.id AS "observationId",v."observedAt",v."demandKey",v."locationId",v.places,v.items,
+      h.snapshot->>'expiresAt' AS "intentExpiresAt",
+      CASE WHEN a.response ? 'selectionHash' THEN COALESCE(a.response->>'selectionHash','') END AS "selectionHash",
+      CASE WHEN s."intentId" IS NULL THEN v.result->'demand' ELSE h.snapshot#>'{fields,demand}' END AS demand,
+      q.request,q."originalOperationKey",q."originalInputHash",q."tenantId",
       q."sourceSnapshot",q."serviceSnapshots",a."requestHash" AS "quoteHash",b."requestHash" AS "orderHash",
-      ${pricePreviewEvidence} AND a.status='succeeded' AND a."orderId" IS NULL AND a.response->>'tenantId'=s."tenantId" AND a.response->>'workspaceId'=s."workspaceId"
+      ${personalQuote} AND ${pricePreviewEvidence} AND a.status='succeeded' AND a."orderId" IS NULL AND a.response->>'tenantId'=s."tenantId" AND a.response->>'workspaceId'=s."workspaceId"
         AND a.response->>'actorId'=s."customerId" AND a.response->>'customerId'=s."customerId" AND a.response->>'requestHash'=a."requestHash"
         AND a.response#>>'{receipt,state}'='committed' AND a.response#>>'{receipt,action}'='quote'
         AND a.response#>>'{receipt,operationId}'=s."quoteOperationId" AND a.response#>>'{receipt,quote,quoteId}'=q.id
@@ -168,6 +201,11 @@ async function tradeEvidence(tx: WaitTx, scope: WaitScope, batch: readonly Trade
       JOIN rental_quotes q ON q.id=s."quoteId" AND q."tenantId"=s."tenantId" AND q."workspaceId"=s."workspaceId"
         AND (k."orderId" IS NULL OR q."consumedOrderId"=k."orderId")
       JOIN rental_waitlist_observations v ON v."tenantId"=s."tenantId" AND v."workspaceId"=s."workspaceId" AND v.id=s."observationId"
+        AND v."customerId"=s."customerId" AND v."actorId"=s."customerId" AND v.source='personal'
+        AND v."intentId" IS NOT DISTINCT FROM s."intentId" AND v.revision IS NOT DISTINCT FROM s.revision
+        AND (NOT (v.result ? 'observationScope') OR v.result->>'observationScope'='demand')
+      LEFT JOIN rental_waitlist_revisions h ON h."tenantId"=s."tenantId" AND h."workspaceId"=s."workspaceId"
+        AND h."intentId"=s."intentId" AND h.revision=s.revision
       LEFT JOIN rental_order_idempotency_records a ON a."tenantId"=s."tenantId" AND a."workspaceId"=s."workspaceId"
         AND a.action='waitlist.command' AND a."idempotencyKey"=k."quoteKey"
       LEFT JOIN rental_order_idempotency_records b ON b."tenantId"=s."tenantId" AND b."workspaceId"=s."workspaceId"
@@ -189,6 +227,17 @@ async function tradeEvidence(tx: WaitTx, scope: WaitScope, batch: readonly Trade
       || !(row.observedAt instanceof Date) || !Number.isFinite(row.observedAt.getTime())
       || (intentId ? !row.revision : !row.demand) || !originalQuote(row, scope, customerId, quoteOperationId)) continue;
     if (!row.candidate || !waitServicePreviewMatchesQuote(row.candidate,row)) continue;
+    // 不能只让两份索引互证。即时找货按原观察、持续候补按选中时的修订复核完整清单，
+    // 即使后来改了地点或已转单也不取当前意向。缺证只隔离本选择，汇总会整批拒绝。
+    const parsed = demandSchema.safeParse(row.demand);
+    if (!parsed.success || row.demandKey !== waitDemandKey(parsed.data) || row.locationId !== parsed.data.fulfillmentLocationId
+      || hash(row.places) !== hash(waitLocations(parsed.data)) || hash(row.items) !== hash(waitItems(parsed.data))) continue;
+    // 旧收据没有该字段，仍逐项核原观察、报价及操作。已有摘要的原件不可用空值回退到旧路径。
+    if (row.selectionHash !== null) {
+      const input = { tenantId: scope.tenantId, workspaceId: scope.workspaceId, customerId, demand: parsed.data,
+        ...(intentId && row.revision && row.intentExpiresAt ? { intentId, revision: row.revision, expiresAt: row.intentExpiresAt } : {}) };
+      if (row.selectionHash !== waitSelectionHash(input,row.observationId,row.candidate,quoteId,row.originalInputHash)) continue;
+    }
     const source = intentId ? { intentId, expectedRevision: row.revision } : { demand: row.demand };
     if (row.quoteHash !== hash({ action: "quote", input: { operationId: quoteOperationId, source,
       candidateId: row.candidateId, observedAt: row.observedAt.toISOString(), confirmed: true } })) continue;

@@ -11,6 +11,8 @@ export type * from "../../src/preventive-maintenance";
 export { matchesPreventiveSchedule, preventiveDates } from "./preventive-schedule";
 export type * from "../../src/preventive-execution";
 export type * from "../../src/preventive-materials";
+export { createRentalStaffDispatchApi } from "./dispatch";
+export type * from "../../src/transport-dispatch";
 export { materialOptions, type PartChoice } from "./preventive-material-options";
 export {
   createRentalStaffOrdersApi,

@@ -33,6 +33,7 @@ import { AcquisitionEvidenceController } from "./http-acquisition-evidence.contr
 import { ClientWaitlistController, RentalWaitlistController } from "./http-waitlist.controller";
 import { ClientCyclesController, RentalCyclesController } from "./http-recurring-rental.controller";
 import { RentalPreventiveController } from "./http-preventive.controller";
+import { RentalDispatchController } from "./http-dispatch.controller";
 import { AssetControlEvidenceController } from "./http-asset-control-evidence.controller";
 import { StaffUploadsController } from "./http-staff-uploads.controller";
 import { PaymentWebhookController } from "./http-payment-webhook.controller";
@@ -89,6 +90,7 @@ const acquisitionFiles = AcquisitionEvidenceController.prototype;
 const personalWait = ClientWaitlistController.prototype, employeeWait = RentalWaitlistController.prototype;
 const personalCycle = ClientCyclesController.prototype, employeeCycle = RentalCyclesController.prototype;
 const preventive = RentalPreventiveController.prototype;
+const dispatch = RentalDispatchController.prototype;
 const controlFiles = AssetControlEvidenceController.prototype;
 const staffAuth = StaffAuthController.prototype, authExtensions = RentalAuthExtensionsController.prototype;
 const webhook = PaymentWebhookController.prototype;
@@ -162,6 +164,18 @@ function unresolved(controller: Type<unknown>, handlers: readonly Function[], re
 /** Only this bounded set has been traced through its current services. Additional
  * declarations must name actual controller functions and their reviewed boundary. */
 export const RENTAL_HTTP_REVIEWED_ACCESS: readonly RentalHttpAccessDeclaration[] = Object.freeze([
+  ...reviewed(RentalDispatchController, [dispatch.origin, dispatch.resources, dispatch.resource, dispatch.routes, dispatch.route], "buffered-read",
+    "原单、承运、调拨和排班按当前经营范围核地点、权益和原件权限，返回前复核身份"),
+  ...reviewed(RentalDispatchController, [dispatch.original], "buffered-read",
+    "依本人原键核收据与当时修订，沿当前权限和地点回读"),
+  ...reviewed(RentalDispatchController, [dispatch.preview], "buffered-read",
+    "仅试算当前获权原单、逐段载荷、人员班次及服务时段，返回前复核当前身份"),
+  ...reviewed(RentalDispatchController, [dispatch.assign, dispatch.decide, dispatch.cancel], "transactional-write",
+    "调度或本人按原版本及原单范围办理，排程、占用与原收据在同一事务提交"),
+  ...reviewed(RentalDispatchController, [dispatch.execute], "transactional-write",
+    "获派人按原修订和站序核实装载、原交付收据、签字及仓库实收，仅登记运输事件和原操作结果"),
+  ...reviewed(RentalDispatchController, [dispatch.recordResource], "transactional-write",
+    "核当前地点、成员与原运力修订，排班原件和本次收据参加同一经营事务"),
   ...reviewed(RentalPreventiveController, [preventive.options, preventive.list, preventive.detail, preventive.version,
     preventive.preview, preventive.work, preventive.assetSchedule, preventive.schedule], "buffered-read",
     "计划、读数和到期试算复核当前养护权益、地点和原件范围，读取不登记待办或占用"),
@@ -474,8 +488,10 @@ export const RENTAL_HTTP_REVIEWED_ACCESS: readonly RentalHttpAccessDeclaration[]
     "同一快照只读履约与在册，核权益、原对象与地点范围，翻页和导出重核原观察时点与来源，导出另核权限"),
   ...reviewed(RentalCoreController, [core.assetOperatingProfile, core.assetOperatingProfileReceipt, core.assetRentalLineage], "buffered-read",
     "经营档案沿当前资产范围、独立读取权限及同一快照，原键只读本人收据"),
-  ...reviewed(RentalCoreController, [core.partnerAgreements, core.partnerAgreement, core.partnerPreview, core.partnerOperation], "buffered-read",
+  ...reviewed(RentalCoreController, [core.partnerAssets, core.partnerAgreements, core.partnerAgreement, core.partnerPreview, core.partnerOperation], "buffered-read",
     "原空间与合作协议、资产、收付各自核权，预览不写账，恢复只读本人原键"),
+  ...reviewed(RentalCoreController, [core.partnerStatement, core.exportPartnerStatement], "buffered-read",
+    "逐次核定协议主体、原件与财务范围，只出具当月已确认行，导出另核权限与同版预览"),
   ...reviewed(RentalCoreController, [core.commandPartner], "transactional-write",
     "协议修订、原交接、对账和付款核验证据均沿原幂等事务与空间锁追加"),
   ...reviewed(RentalCoreController, [core.assetPurchaseReturns, core.purchaseReturnReceipt], "buffered-read",

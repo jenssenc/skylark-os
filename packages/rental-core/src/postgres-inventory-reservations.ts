@@ -4,6 +4,7 @@ import { ACTIVE_ASSIGNMENTS } from "./allocation-policy";
 import type { RentalRuleConfig } from "./contracts";
 import type { RentalCoreFactTransaction } from "./core-fact-storage";
 import { reservedRentalPeriod } from "./occupancy";
+import { isLocalDelivery, readDispatchLoads } from "./postgres-dispatch-occupancy";
 import { readAssetControlReservations } from "./postgres-asset-control-read";
 import type { ActiveReservationRow } from "./postgres-core-facts";
 
@@ -11,6 +12,14 @@ export const ACTIVE_RESERVATION_STATES: $Enums.RentalReservationState[] = ["SOFT
 
 export async function readInventoryReservations(client: RentalCoreFactTransaction, tenantId: string, workspaceId: string,
   now: Date, scope?: { itemGroupIds: string[]; locationIds: string[]; assetIds: string[] }): Promise<ActiveReservationRow[]> {
+  const reservations = await readOrderReservations(client, tenantId, workspaceId, now, scope);
+  const controls = await readAssetControlReservations(client, tenantId, workspaceId, scope?.assetIds);
+  return [...reservations, ...controls];
+}
+
+/** 召回另核原件的管控和在途，不需要重复载入整个空间的限制。 */
+export async function readOrderReservations(client: RentalCoreFactTransaction, tenantId: string, workspaceId: string,
+  now: Date, scope?: { itemGroupIds: string[]; locationIds: string[] }): Promise<ActiveReservationRow[]> {
   const rows = await client.rentalReservation.findMany({
     where: {
       tenantId, workspaceId,
@@ -22,12 +31,14 @@ export async function readInventoryReservations(client: RentalCoreFactTransactio
       orderId: true, orderLineId: true, itemGroupId: true, locationId: true,
       quantity: true, releasedQuantity: true, startAt: true, endAt: true, status: true,
       order: { select: {
-        ruleSnapshot: true,
+        ruleSnapshot: true, fulfillmentMode: true,
         allocations: { where: { status: { in: ACTIVE_ASSIGNMENTS } }, select: { orderLineId: true, itemGroupId: true, assetId: true } }
       } }
     }
   });
-  const reservations = rows.map(row => ({
+  const loads = await readDispatchLoads(client, tenantId, workspaceId, rows.flatMap(row =>
+    row.status === "CONFIRMED" && isLocalDelivery(row.order.fulfillmentMode) ? [row.orderId] : []));
+  return rows.map(row => ({
     orderId: row.orderId,
     assetIds: row.order.allocations
       .filter(allocation => allocation.orderLineId === row.orderLineId && (!allocation.itemGroupId || allocation.itemGroupId === row.itemGroupId))
@@ -35,8 +46,7 @@ export async function readInventoryReservations(client: RentalCoreFactTransactio
     itemGroupId: row.itemGroupId,
     locationId: row.locationId,
     quantity: Math.max(0, row.quantity - row.releasedQuantity),
-    ...reservedRentalPeriod(row.startAt.toISOString(), row.endAt.toISOString(), row.status, row.order.ruleSnapshot as unknown as RentalRuleConfig, now)
+    ...reservedRentalPeriod(row.startAt.toISOString(), row.endAt.toISOString(), row.status, row.order.ruleSnapshot as unknown as RentalRuleConfig,
+      now, loads.get(row.orderId))
   }));
-  const controls = await readAssetControlReservations(client, tenantId, workspaceId, scope?.assetIds);
-  return [...reservations, ...controls];
 }

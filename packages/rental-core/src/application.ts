@@ -32,6 +32,7 @@ import { createRentalIndustryEntitlement } from "./industry-entitlements";
 import { createWaitlistApplication, type WaitlistApplication } from "./waitlist-application";
 import { RecurringRentalApplication } from "./recurring-rental-application";
 import { PreventiveMaintenanceApplication } from "./preventive-maintenance-application";
+import { TransportDispatchApplication } from "./transport-dispatch-application";
 
 type Transaction = Prisma.TransactionClient;
 type IntegrationInput = RentalIntegrationFoundationDependencies;
@@ -85,6 +86,7 @@ export interface RentalApplication {
   readonly waitlist: WaitlistApplication;
   readonly cycles: RecurringRentalApplication;
   readonly preventive: PreventiveMaintenanceApplication;
+  readonly dispatch: TransportDispatchApplication;
   readonly exchangePreview: RentalExchangePreviewService<Transaction>;
   readonly enterprise: ReturnType<typeof createRentalEnterpriseApplications>;
   readonly exchangeInspectionMedia: ReturnType<typeof createRentalExchangeInspectionMedia>;
@@ -177,6 +179,8 @@ export function createRentalApplication(input: {
   const cycles = new RecurringRentalApplication({ database, foundation, client, customers, primary },industryEntitlement);
   const preventiveServices = { database, foundation, primary, fileAccess: integrations.fileAccess, entitlement: industryEntitlement };
   const preventive = new PreventiveMaintenanceApplication(preventiveServices);
+  const dispatch = new TransportDispatchApplication({ database, authSource, foundation, fileAccess: integrations.fileAccess,
+    entitlement: industryEntitlement });
   const workers = createRentalApplicationParticipants<Transaction>({ database, facts: foundation.coreFacts, ...primary,
     idempotent: foundation.idempotent, serviceCapacities: foundation.serviceCapacities,
     corporateSettlement: customers.corporateSettlement, payments: integrations.payments, scanWaitlist: waitlist.scan,
@@ -198,6 +202,7 @@ export function createRentalApplication(input: {
     secrets, operationLog, customers, primary, integrations, workers, orderConfirmation, client, waitlist,
     cycles,
     preventive,
+    dispatch,
     exchangePreview, enterprise, exchangeInspectionMedia, aiSources, subscriptions, officialCalendarSources, category,
     aiMode: input.aiMode, failureEvents: participants.failures });
 }

@@ -12,8 +12,9 @@ import type { RentalApplication } from "./application";
 import { DISPATCH_EXECUTE, DISPATCH_MANAGE, DISPATCH_RESOURCE, DISPATCH_VIEW, type DispatchPlan } from "./transport-dispatch";
 
 export type DispatchTx = Prisma.TransactionClient;
-export type DispatchServices = Pick<RentalApplication, "database" | "authSource" | "foundation" | "primary" | "client"> & {
+export type DispatchServices = Pick<RentalApplication, "database" | "authSource" | "foundation"> & {
   entitlement: RentalIndustryEntitlement<DispatchTx>;
+  fileAccess: Pick<RentalApplication["integrations"]["fileAccess"], "assertRead">;
 };
 const inactive = () => new ForbiddenException("当前身份、经营空间或调度权限不可用");
 export function dispatchActor(permission: string) {
@@ -31,7 +32,9 @@ export function dispatchActor(permission: string) {
   };
   const route = (plan: DispatchPlan, createdBy: string) => {
     site(plan.locationId);
-    if (!allowed("rental-os:order:view") || plan.driverId !== userId && (own && createdBy !== userId || !allowed(DISPATCH_MANAGE)))
+    const manager = allowed(DISPATCH_MANAGE) && (!own || createdBy === userId);
+    const assigned = allowed(DISPATCH_EXECUTE) && plan.driverId === userId;
+    if (!allowed("rental-os:order:view") || !(manager || assigned))
       throw new NotFoundException("当前范围未找到路线");
   };
   const current = () => {
@@ -56,7 +59,8 @@ export async function checkDriver(tx: DispatchTx, actor: DispatchActor, services
   const { tenantId, workspaceId } = actor;
   const principal = await services.authSource.resolveTrustedWorkspacePrincipal({ tenantId, workspaceId, userId }, tx);
   const user = principal?.user;
-  if (!user?.isActive || user.isSaasAdmin || user.mustChangePassword || !user.locationScope || user.id !== userId
+  if (!principal?.workspaceValid || principal.workspaceId !== workspaceId || !user?.isActive || user.tenantId !== tenantId
+    || user.isSaasAdmin || user.mustChangePassword || !user.locationScope || !user.dataScope || user.id !== userId
     || ![DISPATCH_VIEW, DISPATCH_EXECUTE, "rental-os:order:view"].every(code => user.permissions.includes(code) || user.permissions.includes("*")))
     throw new ForbiddenException("接单人缺少有效成员、调度执行或原订单权限");
   const scope = await resolveUserBusinessLocationScope(user, workspaceId, user.locationScope, tx);

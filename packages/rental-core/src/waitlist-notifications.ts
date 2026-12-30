@@ -9,7 +9,7 @@ import type { RentalNotificationTemplateV1, RentalWaitlistPolicy } from "./contr
 import { readWaitPolicy, storedWaitPolicy } from "./waitlist-policy";
 import { requestFingerprint as hash } from "./postgres-idempotency";
 import { batchReceipt, waitFilter } from "./postgres-waitlist-read";
-import { effectiveStatus, waitNoticeObservation, waitNoticeSource, waitNoticeUnlinked, waitNoticeUnqueued as unqueued,
+import { effectiveStatus, waitClock, waitDispatchEvidence, waitNoticeObservation, waitNoticeSource, waitNoticeUnlinked, waitNoticeUnqueued as unqueued,
   waitNotifyImmutableSource, waitOrderBound, waitRevisionSnapshot, waitRow, type WaitNotifyBinding, type WaitNotifyItem, type WaitRow, type WaitStore } from "./postgres-waitlist";
 import { waitObservationRevision } from "./postgres-waitlist-observations";
 import { waitKey } from "./postgres-waitlist-order";
@@ -17,7 +17,7 @@ import { assertPlaces, waitCustomer, waitCustomerSource, type WaitActor, type Wa
 import { waitLocations } from "./waitlist-validation";
 import { readWaitPricePreview } from "./waitlist-price-preview";
 import { lockWaitSpecifications, recordObservation, matchInput, waitSameCandidate, type WaitMatcher } from "./waitlist-trade";
-import { waitNoticeBasis, waitPartnerDigest, waitPreviewChanges, waitRecordedLoss, waitSupplyUnchanged, type WaitNoticeBasis } from "./postgres-waitlist-scan";
+import { waitAwaitingDispatch, waitNoticeBasis, waitPartnerDigest, waitPreviewChanges, waitRecordedLoss, waitSupplyUnchanged, type WaitNoticeBasis } from "./postgres-waitlist-scan";
 import { WAITLIST_NOTIFY, WAITLIST_OMISSION_REASONS, type WaitlistBatchOmission, type WaitlistCandidate, type WaitlistCommand, type WaitlistBatch, type WaitlistMatch } from "./waitlist";
 
 export const waitEvent = "waitlist.available";
@@ -161,28 +161,32 @@ async function nextNoticeAt(tx: WaitTx, row: WaitRow, policy: RentalWaitlistPoli
 export async function waitFrequency(tx: WaitTx, row: WaitRow, policy: RentalWaitlistPolicy, exclude?: string) {
   return !(await nextNoticeAt(tx, row, policy, exclude));
 }
-export function waitNoticeCandidate(result: WaitlistMatch) {
-  const candidate = result.status === "available" ? result.candidates.find(c => Date.parse(c.expiresAt)>Date.now()) : undefined;
+// 锁外逐项查货只用一次数据库采样加单调耗时预筛。原批次能否入队仍由锁后的数据库时刻决定。
+async function batchClock(tx: WaitTx) {
+  const at = (await waitClock(tx)).getTime(), started = performance.now();
+  return () => new Date(at + (performance.now() - started));
+}
+export function waitNoticeCandidate(result: WaitlistMatch, at: Date) {
+  const candidate = result.status === "available" ? result.candidates.find(c => Date.parse(c.expiresAt)>at.getTime()) : undefined;
   if (candidate) readWaitPricePreview(candidate);
   return candidate;
 }
 /** 价格只追加。确认复查前读取原空间序号上界，派发时只核所选租期，不解析展示文案或重算价格。 */
 export async function waitPriceCurrent(tx: WaitTx, { tenantId, workspaceId }: WaitScope,
-  result: WaitlistMatch & { priceSequence?: number }) {
-  const start = waitNoticeCandidate(result)?.request.startAt;
-  if (!start || !result.priceSequence || !Number.isSafeInteger(result.priceSequence)) return false;
+  candidate: WaitlistCandidate, priceSequence?: number) {
+  const start = candidate.request.startAt;
+  if (!start || !priceSequence || !Number.isSafeInteger(priceSequence)) return false;
   const version = await tx.rentalPriceVersion.findFirst({ where: { tenantId, workspaceId, effectiveFrom: { lte: new Date(start) } },
     orderBy: [{ effectiveFrom: "desc" }, { sequence: "desc" }], select: { sequence: true } });
-  return !!version && version.sequence <= result.priceSequence;
+  return !!version && version.sequence <= priceSequence;
 }
 type NoticeTemplate = Pick<RentalNotificationTemplateV1, "id" | "version" | "providerTemplateCode"> & { channelRevision: string };
 export function smsRevision(id: string, provider: string, updatedAt: Date) {
   return hash([id, provider, updatedAt.toISOString()]);
 }
-export function previewSource(result: WaitlistMatch, template: NoticeTemplate,
+export function previewSource(candidate: WaitlistCandidate, template: NoticeTemplate,
   policy: RentalWaitlistPolicy) {
-  const candidate = waitNoticeCandidate(result);
-  return candidate && hash([candidate.candidateId, candidate.basis, template.id, template.version, template.providerTemplateCode,
+  return hash([candidate.candidateId, candidate.basis, template.id, template.version, template.providerTemplateCode,
     template.channelRevision, policy]);
 }
 export class WaitNotifications {
@@ -252,21 +256,22 @@ export class WaitNotifications {
     // 旧名单超限，或某项已沿新修订另行预览：整份旧键作废，不能用其余几行继续确认。
     let valid = rows.length<=policy.limit && rows.every(row => row.size===rows.length);
     const entries: WaitlistBatch["entries"] = [];
+    const at = await waitClock(tx);
     for (const row of rows) {
       if (!valid) break;
-      const result = row.result, candidate = result && waitNoticeCandidate(result);
+      const result = row.result, candidate = result && waitNoticeCandidate(result, at);
       if (row.notificationStarted) { valid=false; break; }
       // 单项已明确退出仍保留其余合法观察；重新展示时只封定当前合格项，不递补新机会。
-      const ended = row.opportunityExpiresAt.getTime()<=Date.now() ? "opportunity_expired"
-        : row.orderBound || row.revision!==row.opportunityRevision || effectiveStatus(row)!=="active" ? "intent_changed"
+      const ended = row.opportunityExpiresAt<=at ? "opportunity_expired"
+        : row.orderBound || row.revision!==row.opportunityRevision || effectiveStatus(row,at)!=="active" ? "intent_changed"
         : !row.fields.consent?.sms ? "not_consented" : !row.available || row.supply!==row.opportunitySupply ? "supply_lost" : undefined;
       if (ended) { entries.push({intentId:row.id,revision:row.opportunityRevision,eligible:false,reason:ended}); continue; }
       if (!row.ready || !row.phone
         || row.contactHash !== this.store.access.contactKey(actor,row.customerId,row.phone)
-        || !result || !candidate || row.previewSource !== previewSource(result,template,policy)
-        || !await waitPriceCurrent(tx,actor,result) || !await waitFrequency(tx,row,policy)
+        || !result || !candidate || row.previewSource !== previewSource(candidate,template,policy)
+        || !await waitPriceCurrent(tx,actor,candidate,result.priceSequence) || !await waitFrequency(tx,row,policy)
         || !await waitSupplyUnchanged(tx,row,candidate,result,this.store.access)
-        || await waitRecordedLoss(tx,row,new Date())) { valid = false; break; }
+        || await waitRecordedLoss(tx,row,at)) { valid = false; break; }
       entries.push({intentId:row.id,revision:row.opportunityRevision,eligible:true});
     }
     if (valid) {
@@ -303,8 +308,9 @@ export class WaitNotifications {
       await this.store.access.visible(tx, actor, current.customerId, waitLocations(current.fields.demand));
       // 逐项查货在事务外进行。已过期、暂停或改过条件的单项不能写回旧观察，也不应挡住后续合格者。
       if (current.customerId !== row.customerId) throw changed();
-      if (current.orderBound || current.revision !== row.revision || effectiveStatus(current) !== "active") return { reason: "intent_changed" };
-      const observed = new Date(result.observedAt), choice = waitNoticeCandidate(result);
+      const at = await waitClock(tx);
+      if (current.orderBound || current.revision !== row.revision || effectiveStatus(current,at) !== "active") return { reason: "intent_changed" };
+      const observed = new Date(result.observedAt), choice = waitNoticeCandidate(result,at);
       // 巡检可在整单查货期间关闭旧轮次；旧结果不能用来开启新轮次。
       if (current.supply !== row.supply || current.available !== row.available
         || current.checkedAt && current.checkedAt >= observed || current.observation && current.observation.observedAt >= result.observedAt)
@@ -332,13 +338,17 @@ export class WaitNotifications {
             AND "expiresAt">(clock_timestamp() AT TIME ZONE 'UTC') FOR UPDATE`);
         // 同方案的并发刷新只落自己的观察，不改原观察号、批次或 checkedAt；
         // 后者也不能无故使正在做定向复核的原确认失效。原期限若已缩短则回到新预览。
-        if (sealed && sealed.previewSource===previewSource(result,template,policy)
+        if (sealed && sealed.previewSource===previewSource(choice,template,policy)
           && sealed.expiresAt<=current.expiresAt && sealed.expiresAt.getTime()<=Date.parse(choice.expiresAt)
           && (!sealed.previewBy || sealed.previewBy===actorId || !await this.previewOwnerRevoked(tx,current,sealed.previewBy)))
           return { reason: "opportunity_in_preview" };
       }
       const supply = current.supply + (renewed && !blockedUntil ? 1 : 0);
-      await tx.$executeRaw(sql`UPDATE rental_waitlist_intents SET "checkedAt"=${postgresUtc(observed)},supply=${supply},
+      // 选页后另一操作者可能已经确认入队。保留本次真实整单观察供派发复验，
+      // 但不能挪动原任务的定向检查时点；明确缺货或已证实的中断仍由新观察接管。
+      const checkedAt = current.available && !lost && !renewed && current.checkedAt?.getTime() !== row.checkedAt?.getTime()
+        ? sql`CASE WHEN ${waitAwaitingDispatch} THEN i."checkedAt" ELSE ${postgresUtc(observed)} END` : postgresUtc(observed);
+      await tx.$executeRaw(sql`UPDATE rental_waitlist_intents i SET "checkedAt"=${checkedAt},supply=${supply},
         available=${choice ? !blockedUntil : !lost && current.available} WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND id=${row.id}`);
       if (!choice) {
         // 本轮已不能证明上一批未发机会仍可用，撤下其预览。暂时受限不意味着供给消失，
@@ -386,12 +396,12 @@ export class WaitNotifications {
           AND p.supply=${supply} AND p.revision=${current.revision} AND ${unqueued}
         RETURNING p.*`);
       // 撤回同意不重排，也不把上一修订的机会改挂到本次。预览解释当前资格，原机会保留当时的原因。
-      if (!opp || opp.revision !== row.revision || opp.logId || opp.expiresAt.getTime()<=Date.now())
+      if (!opp || opp.revision !== row.revision || opp.logId || opp.expiresAt<=at)
         return { reason: current.fields.consent?.sms ? "no_new_opportunity" : "not_consented" };
       const reason = !current.fields.consent?.sms ? "not_consented" : !contact?.phone ? "contact_unavailable"
         : this.store.access.contactKey(actor,row.customerId,contact.phone) !== row.contactHash ? "contact_changed"
         : !template ? "channel_unavailable" : !renewed && !await waitFrequency(tx, current, policy) ? "frequency_limited" : undefined;
-      const source = template && previewSource(result,template,policy);
+      const source = template && previewSource(choice,template,policy);
       // 原机会起点/期限不动；本次未入队原因必须定位到本次真实预览，不能在回读时借用旧观察解释较新原因。
       await tx.$executeRaw(sql`UPDATE rental_waitlist_opportunities p SET reason=${reason ?? null},"observationId"=${observation},"previewKey"=NULL
         WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND id=${opp.id} AND ${unqueued}`);
@@ -410,7 +420,7 @@ export class WaitNotifications {
       return this.retainedPreview(tx,actor,locationId,policy,channel?.template);
     });
     if (retained) return retained;
-    const rows = await this.store.access.run(actor, async tx => {
+    const { rows, now } = await this.store.access.run(actor, async tx => {
       await checkInterval(tx, actor, locationId, policy);
       const scope = await waitFilter(this.store, tx, actor);
       // 先在获权的同条件队列里计算本轮触发点，再过滤近期查过的行。新登记或补扫命中时，
@@ -419,7 +429,7 @@ export class WaitNotifications {
       const cutoff = beforeMinutes(policy.intervalMinutes);
       const pending = await tx.$queryRaw<Array<WaitRow & { activeCustomer: boolean; priceSequence: number | null }>>(sql`WITH RECURSIVE waiting AS MATERIALIZED (
         SELECT i.id,i.revision,i."demandKey",i."queuedAt",i."checkedAt",attempt."previewedAt",p.id IS NOT NULL AS pending,
-          p.id IS NOT NULL AND p."previewKey" IS NULL AS unsealed,
+          p.id IS NOT NULL AND p."previewKey" IS NULL AS unsealed,${waitAwaitingDispatch} AS "awaitingDispatch",
           -- 仅决定有限查货窗口的先后。不具备短信同意或仍在绝对冷却期的意向保留原排队时间，
           -- 不能挤掉本次可能通知的人；留有余量时仍查货并记录实际跳过原因。
           (i.fields#>'{consent,sms}'='true'::jsonb) IS TRUE AND ${outsideCooldown(policy)} AS actionable,
@@ -474,10 +484,15 @@ export class WaitNotifications {
             OVER (PARTITION BY "demandKey") AS latest FROM waiting w LEFT JOIN probed c ON c.id=w.id
       ), due_preview AS (
         SELECT id,"demandKey","queuedAt",actionable,COALESCE("previewedAt",TIMESTAMP '-infinity') AS turn,
-          (unsealed OR revisit AND (changed OR ready OR recheck OR "checkedAt" IS NULL OR "checkedAt"<latest)) AS awakened
+          -- 旧机会过期不等于该需求已退出。同一池可能在两次预览之间失去又恢复，available 仍为真。
+          -- 只有被唤醒、尚未补查的前序人才借位。单纯超过间隔仍按上次预览轮转，避免每批重查同一段。
+          (unsealed OR revisit AND (ready OR recheck OR "checkedAt"<latest)
+            OR NOT pending AND NOT "awaitingDispatch" AND (changed OR "checkedAt" IS NULL)) AS awakened
         FROM ranked
         WHERE pending OR ready OR recheck OR changed OR "checkedAt" IS NULL
-          OR "checkedAt"<${cutoff}
+          -- 下一批可早于上一批的展示截止。例行预览不改写已入队任务的定向检查时点；
+          -- 原池有变仍由 changed 唤醒，派发前也要按该任务的原观察重核。
+          OR (NOT "awaitingDispatch" AND "checkedAt"<${cutoff})
           OR (revisit AND "checkedAt"<latest)
       ), batch AS (
         -- 新人从未查过，不能只凭其补查位置越过同条件刚被唤醒的前序人。
@@ -492,19 +507,21 @@ export class WaitNotifications {
         AND i."tenantId"=${actor.tenantId} AND i."workspaceId"=${actor.workspaceId}
         ORDER BY b.actionable DESC,b.priority,b."queuedAt",b.id`);
       const sources = await waitNoticeBasis(tx,actor,pending);
-      return pending.map(row => {
+      const rows = pending.map(row => {
         const basis = sources.get(row.id);
         if (!basis) throw changed();
         return { ...row,basis };
       });
+      return { rows, now: await batchClock(tx) };
     });
     const entries: WaitlistBatch["entries"] = [], accepted: { id: string; observationId: string; source: string; intentId: string; revision: number }[] = [];
-    const deadline = Date.now() + 12000;
+    const deadline = performance.now() + 12000;
     for (const row of rows) {
-      if (accepted.length >= policy.limit || Date.now() >= deadline) break;
-      if (effectiveStatus(row) !== "active") continue;
+      if (accepted.length >= policy.limit || performance.now() >= deadline) break;
+      const at = now();
+      if (effectiveStatus(row,at) !== "active") continue;
       // 客户资格已失效时不进入原报价。只记本次资格受限，不据此判断缺货，员工失权仍终止整批。
-      const attemptedAt = new Date().toISOString();
+      const attemptedAt = at.toISOString();
       const result: WaitlistMatch = row.activeCustomer ? await this.match(matchInput(row)).catch(error => {
         if (!(error instanceof ServiceUnavailableException)) throw error;
         // 原读口明确不可用仍留一次失败观察，下一轮才能续到后面的人；不推断缺货，不取消原机会或自动发信。
@@ -606,10 +623,10 @@ export class WaitNotifications {
       if (!version) throw changed();
       const supply = await waitNoticeBasis(tx, actor, pending);
       if (pending.some(row => !supply.has(row.id))) throw changed();
-      return { rows: preview, pending, policy, priceSequence: version.sequence, supply };
+      return { rows: preview, pending, policy, priceSequence: version.sequence, supply, now: await batchClock(tx) };
     });
     if (preparation.receipt) return preparation.receipt;
-    const { rows, pending, policy, priceSequence, supply } = preparation;
+    const { rows, pending, policy, priceSequence, supply, now } = preparation;
     const channel = await this.channel(tenantId);
     if (!channel) {
       const receipt = await this.store.access.run(actor, tx => this.priorBatch(tx, actor, request));
@@ -621,21 +638,29 @@ export class WaitNotifications {
     const skipped = new Map<string,WaitlistBatchOmission["reason"]>();
     for (const row of pending) {
       // 前一项查货可能已跨过本项的原截止；明确到期只撤去这一项，不把整批显示成来源冲突。
-      if (row.opportunityExpiresAt.getTime()<=Date.now()) { skipped.set(row.id,"opportunity_expired"); continue; }
+      const before = now();
+      if (row.opportunityExpiresAt<=before) { skipped.set(row.id,"opportunity_expired"); continue; }
       // 批次只确认其原观察中已展示的方案。原方案即使不再位于有限搜索的前列，也不能改选或误报缺货。
-      const originalMatch = row.previewMatch, selected = originalMatch && waitNoticeCandidate(originalMatch);
-      if (!originalMatch || !selected || previewSource(originalMatch, template, policy) !== row.previewSource) throw changed();
-      const matched = await this.match(matchInput(row), structuredClone(selected));
+      const originalMatch = row.previewMatch, selected = originalMatch && waitNoticeCandidate(originalMatch,before);
+      if (!originalMatch || !selected || previewSource(selected, template, policy) !== row.previewSource) throw changed();
+      // 匹配器既可能返回 unavailable，也可能因该行的原库存/规格依据暂缺而抛 503。
+      // 只在锁外隔离此项；原身份、范围拒绝和数据库异常仍使整批退出。
+      const matched = await this.match(matchInput(row), structuredClone(selected)).catch(error => {
+        if (error instanceof ServiceUnavailableException) return undefined;
+        throw error;
+      });
+      const after = now();
+      if (row.opportunityExpiresAt<=after) { skipped.set(row.id,"opportunity_expired"); continue; }
       // 定向复查缺证不等于整单缺货。保留该机会原来的排队位置和截止，仍由前序检查
       // 阻断同条件后来者；不同条件的已核项可继续。权限/原件异常照常抛出。
-      if (matched.status === "incomplete" || matched.status === "unavailable") {
+      if (!matched || matched.status === "incomplete" || matched.status === "unavailable") {
         skipped.set(row.id,"notice_unavailable");
         continue;
       }
       const candidate = matched.status === "available" ? matched.candidates.find(current => waitSameCandidate(selected, current)
-        && Date.parse(current.expiresAt) > Date.now()) : undefined;
+        && Date.parse(current.expiresAt) > after.getTime()) : undefined;
       const result: WaitlistMatch = candidate ? { ...matched, complete: false, candidates: [candidate], shortages: [] } : matched;
-      if (!candidate || previewSource(result, template, policy) !== row.previewSource) {
+      if (!candidate || previewSource(candidate, template, policy) !== row.previewSource) {
         const withdrawn = !!selected.allocations?.length && (result.status === "restricted" || result.status === "unsupported"
           || result.status === "shortage");
         const recheck = await this.store.access.run(actor, async tx => {
@@ -645,9 +670,10 @@ export class WaitNotifications {
           const current = await waitRow(tx, actor, row.id, withdrawn);
           if (current.customerId !== row.customerId) throw changed();
           await this.store.access.visible(tx, actor, current.customerId, waitLocations(current.fields.demand));
+          const at = await waitClock(tx);
           const ended = current.orderBound || current.orderId !== null || current.revision !== row.revision
-            || effectiveStatus(current) !== "active" || !current.fields.consent?.sms || !current.available || current.supply!==row.supply
-            || row.opportunityExpiresAt.getTime()<=Date.now();
+            || effectiveStatus(current,at) !== "active" || !current.fields.consent?.sms || !current.available || current.supply!==row.supply
+            || row.opportunityExpiresAt<=at;
           if (ended || !withdrawn) return { ended };
           // 即使本批无人入队，下次预览也不能反复交回已经明确失效的名单。
           await withdrawPreview(tx,actor,current,batchKey,row.opportunityId,row.previewSource,new Date(result.observedAt));
@@ -657,8 +683,10 @@ export class WaitNotifications {
         // 可能正是本人刚转单占走了原库存。以当前意向绑定为依据撤去该项，
         // 不能让已经不该发信的人把同批其他合法项一起变成“查货失败”。失权仍整批拒绝。
         if (recheck.ended) continue;
-        // 定向结果不代表整单搜索。未知不封存、不写观察，也不关闭本轮供给或重置原机会期限。
-        throw new ServiceUnavailableException("原批次方案暂未核实，请保留原操作号核对");
+        // 有其它方案不等于原方案可发。和缺证一样只从本批剔除，仍挡住同条件后序人；
+        // 未取得任何可入队结果时在锁内统一返回待核，不能把未知封存成已发送或已缺货。
+        skipped.set(row.id,"notice_unavailable");
+        continue;
       }
       verified.push({ row, result });
     }
@@ -697,7 +725,9 @@ export class WaitNotifications {
       })) throw changed();
       const specifications = await lockWaitSpecifications(tx,this.core,actor);
       const currents = new Map(readable.map(row => [row.id,row]));
-      const remaining: Array<typeof verified[number] & { current: WaitRow & { orderBound: boolean }; op: Opportunity }> = [];
+      const lockedAt = await waitClock(tx);
+      const remaining: Array<typeof verified[number] & { current: WaitRow; op: Opportunity;
+        candidate: WaitlistCandidate; observed: Date; expiresAt: Date }> = [];
       for (const { row, result } of verified) {
         const contact = contacts.get(row.customerId);
         const current = currents.get(row.id), op = originals.get(row.opportunityId);
@@ -706,8 +736,8 @@ export class WaitNotifications {
         // 查货与最终确认之间可转单、撤回同意或结束意向。当前范围仍逐项核验，
         // 已失效项只撤去本次新通知资格，不回滚其他合法项，也不覆盖任何原运输事实。
         if (current.orderBound || current.orderId !== null || current.revision !== row.revision || !current.available || current.supply !== row.supply
-          || effectiveStatus(current) !== "active" || !current.fields.consent?.sms) continue;
-        if (op.reason !== null || op.expiresAt.getTime()<=Date.now()) continue;
+          || effectiveStatus(current,lockedAt) !== "active" || !current.fields.consent?.sms) continue;
+        if (op.reason !== null || op.expiresAt<=lockedAt) continue;
         // 确认期间换号、停用或同需求刚被另一轮限频，只撤下原名单中的这一项。
         // 锁内不改收件人、不递补；先记原因再核前序，避免无资格的机会挡住同条件后续客户。
         const reason = !contact?.phone ? "contact_unavailable"
@@ -718,7 +748,27 @@ export class WaitNotifications {
           await withdrawPreview(tx,actor,current,batchKey,op.id,row.previewSource,new Date(result.observedAt),reason);
           continue;
         }
-        remaining.push({row,result,current,op});
+        const at = await waitClock(tx), candidate = waitNoticeCandidate(result,at);
+        if (effectiveStatus(current,at)!=="active" || op.expiresAt<=at || !candidate) { skipped.set(row.id,"opportunity_expired"); continue; }
+        const observed = new Date(result.observedAt);
+        if (op.revision !== current.revision || op.previewSize !== rows.length || op.observedAt > observed
+          || current.checkedAt && current.checkedAt > observed || op.previewSource !== previewSource(candidate, template, policy)) throw changed();
+        const expiresAt = new Date(Math.min(current.expiresAt.getTime(),op.expiresAt.getTime(),Date.parse(candidate.expiresAt),
+          op.observedAt.getTime() + policy.displayMinutes * 60000));
+        if (expiresAt <= at) { skipped.set(row.id,"opportunity_expired"); continue; }
+        // 已锁原配置，这里只做本地规格比较。明确换版才撤下该预览；缺证仍保留前序，
+        // 在下方判定同条件次序前就移出办理名单。身份变化和数据库异常不在此处消化。
+        try { specifications(matchInput(current),candidate,expiresAt.getTime()); }
+        catch (error) {
+          if (error instanceof ServiceUnavailableException) {
+            skipped.set(row.id,expiresAt<=await waitClock(tx) ? "opportunity_expired" : "notice_unavailable");
+          } else if (error instanceof ConflictException) {
+            skipped.set(row.id,"supply_changed");
+            await withdrawPreview(tx,actor,current,batchKey,op.id,row.previewSource,observed);
+          } else throw error;
+          continue;
+        }
+        remaining.push({row,result,current,op,candidate,observed,expiresAt});
       }
       // 失效项的同意向新机会可成为别人的有效前序，但不能替补进旧批次。
       // 先逐项过滤被挡者，避免把混合条件中其他合法项也整批回滚；提交末尾仍复核前序。
@@ -728,25 +778,16 @@ export class WaitNotifications {
       const batchId = randomUUID();
       const queued: string[] = [];
       const queuedLocations = new Set<string>();
-      for (const {row,result,current,op} of remaining) {
+      for (const {row,result,current,op,candidate,observed,expiresAt} of remaining) {
         const contact = contacts.get(row.customerId);
         if (!contact?.phone) throw changed();
         if (blocked.has(row.id)) { skipped.set(row.id,"earlier_opportunity_pending"); continue; }
-        if (effectiveStatus(current)!=="active" || op.expiresAt.getTime()<=Date.now()) { skipped.set(row.id,"opportunity_expired"); continue; }
-        const candidate = waitNoticeCandidate(result);
-        const observed = new Date(result.observedAt);
-        if (!candidate || current.orderBound || !current.available || current.supply !== row.supply
-          || op.revision !== current.revision || op.previewSize !== rows.length || op.observedAt > observed
-          || current.checkedAt && current.checkedAt > observed || op.previewSource !== previewSource(result, template, policy)) throw changed();
-        const expiresAt = new Date(Math.min(current.expiresAt.getTime(),op.expiresAt.getTime(),Date.parse(candidate.expiresAt),
-          op.observedAt.getTime() + policy.displayMinutes * 60000));
-        if (expiresAt.getTime() <= Date.now()) { skipped.set(row.id,"opportunity_expired"); continue; }
-        specifications(matchInput(current),candidate,expiresAt.getTime());
+        if (expiresAt <= await waitClock(tx)) { skipped.set(row.id,"opportunity_expired"); continue; }
         // 机会起点不随确认平移，实际发送依据单独定位到本次复查。
         // 只在内部定向凭证保存原幂等键，供派发者沿唯一索引核对批准的逐项名单。
         const evidence = { ...result, priceSequence, ...supply.get(row.id), partnerDigest: row.previewMatch?.partnerDigest,
           approvalKey: waitKey(actor, operationId) };
-        if (await waitRecordedLoss(tx, current, observed) || !await waitPriceCurrent(tx, actor, evidence)
+        if (await waitRecordedLoss(tx, current, observed) || !await waitPriceCurrent(tx, actor, candidate, priceSequence)
           || !await waitSupplyUnchanged(tx, current, candidate, evidence, this.store.access)) {
           skipped.set(row.id,"supply_changed");
           await withdrawPreview(tx,actor,current,batchKey,op.id,row.previewSource,observed);
@@ -754,7 +795,7 @@ export class WaitNotifications {
         }
         const variables = await waitSmsVariables(tx, actor, candidate, op.id, expiresAt, contact.serviceCode);
         if (!variables || variables.observedAt !== result.observedAt) throw changed();
-        if (expiresAt.getTime() <= Date.now()) { skipped.set(row.id,"opportunity_expired"); continue; }
+        if (expiresAt <= await waitClock(tx)) { skipped.set(row.id,"opportunity_expired"); continue; }
         // 原通知服务在此事务只落任务，不发送。写任务期间跨过截止时，仅撤销该项观察、队列与原事件；
         // 其它冲突和 SQL 错误仍回滚整批，不能吞错或另选客户补位。
         await tx.$executeRaw(sql`SAVEPOINT rental_wait_notice`);
@@ -806,12 +847,13 @@ export class WaitNotifications {
         throw changed();
       const sources = new Map(queuedRows.map(row => [row.intentId,row]));
       // “未入队”只描述这一批。与后续重查共享机会号，但不共享新的原因、任务号或接收人。
+      const confirmedAt = await waitClock(tx);
       const omitted = rows.filter(row => !sources.has(row.id)).map(row => {
         const op = originals.get(row.opportunityId), current = currents.get(row.id);
         if (!op || !current) throw changed();
         const reason = WAITLIST_OMISSION_REASONS.find(value=>value===op.reason)
-          ?? (op.expiresAt.getTime()<=Date.now() ? "opportunity_expired"
-            : current.orderBound || current.revision!==op.revision || effectiveStatus(current)!=="active" ? "intent_changed"
+          ?? (op.expiresAt<=confirmedAt ? "opportunity_expired"
+            : current.orderBound || current.revision!==op.revision || effectiveStatus(current,confirmedAt)!=="active" ? "intent_changed"
             : !current.fields.consent?.sms ? "not_consented" : !current.available || current.supply!==op.supply ? "supply_lost"
             : skipped.get(row.id) ?? "notice_unavailable");
         return {intentId:op.intentId,revision:op.revision,opportunityId:op.id,reason,customerId:op.customerId,observationId:op.observationId};
@@ -846,31 +888,31 @@ export class WaitNotifications {
         JOIN rental_notification_logs l ON ${waitNoticeSource}
         JOIN rental_waitlist_observations o ON ${waitNoticeObservation}
         WHERE p."tenantId"=${tenantId} AND p."workspaceId"=${workspaceId} AND p."customerId"=${actorId} AND p.id=${opportunityId}
-          AND p."dispatchedAt" IS NOT NULL`);
+          AND ${waitDispatchEvidence}`);
       if (!op) throw new NotFoundException("未找到本人提醒");
       const current = await waitRow(tx, actor, op.intentId);
       if (current.customerId !== actorId) throw new NotFoundException("提醒来源不可用");
-      if (current.orderBound || effectiveStatus(current) !== "active") return { op };
+      const at = await waitClock(tx);
+      if (current.orderBound || effectiveStatus(current, at) !== "active") return { op };
       const available = !!await this.store.access.currentDemand(tx, actor, actorId, current.fields.demand);
-      return { op, demand: matchInput(current), available };
+      return { op, demand: matchInput(current), available, attemptedAt: at.toISOString() };
     });
     if (source.receipt) return source.receipt;
     // 消息只定位本人原记录，不继续使用发信时的候选。和主动查询一样，在原客户锁外查货。
     const { op, demand } = source;
-    const attemptedAt = new Date().toISOString();
     const result = demand && source.available ? await this.match(demand).catch(error => {
       // 临时查货失败不抹掉本人已打开的事实；仍须重新入原会话、复核范围及当前修订。
       if (!(error instanceof ServiceUnavailableException)) throw error;
-      return { observedAt: attemptedAt, status: "unavailable" as const, complete: false, candidates: [], shortages: [],
+      return { observedAt: source.attemptedAt, status: "unavailable" as const, complete: false, candidates: [], shortages: [],
         reasons: ["暂时无法核实整单供给，请在本人候补中重新查货"] };
     }) : undefined;
     return this.store.access.run(actor, tx => this.store.command(tx, actor, operationId, request, async () => {
       const row = await waitRow(tx, actor, op.intentId, true);
       if (row.customerId !== actorId) throw new NotFoundException("提醒来源不可用");
-      const status = effectiveStatus(row);
+      const at = await waitClock(tx), status = effectiveStatus(row, at);
       if (demand && status === "active" && !row.orderBound && row.revision === demand.revision) {
         const current = await this.store.access.currentDemand(tx, actor, actorId, row.fields.demand);
-        const observation: WaitlistMatch | undefined = current ? result : { observedAt: new Date().toISOString(),
+        const observation: WaitlistMatch | undefined = current ? result : { observedAt: at.toISOString(),
           status: "unsupported", complete: true, reasons: ["候补地点、商品或地址不可用，请重新选择"], candidates: [], shortages: [] };
         if (observation && (!row.observation || row.observation.observedAt < observation.observedAt)) {
           // 摘要只保留原样库存；查货期间的更新也可能是定向确认或不可核实的观察。
@@ -885,7 +927,7 @@ export class WaitNotifications {
       if (await tx.$executeRaw(sql`UPDATE rental_waitlist_opportunities p SET "openedAt"=COALESCE(p."openedAt",(clock_timestamp() AT TIME ZONE 'UTC'))
         FROM rental_notification_logs l,rental_waitlist_observations o WHERE ${waitNoticeSource} AND ${waitNoticeObservation}
           AND p."tenantId"=${tenantId} AND p."workspaceId"=${workspaceId} AND p."customerId"=${actorId} AND p.id=${opportunityId}
-          AND p."intentId"=${row.id} AND p."logId"=${op.logId} AND p."dispatchedAt" IS NOT NULL`) !== 1) throw new NotFoundException("提醒来源不可用");
+          AND p."intentId"=${row.id} AND p."logId"=${op.logId} AND ${waitDispatchEvidence}`) !== 1) throw new NotFoundException("提醒来源不可用");
       return { customerId: actorId, locations: waitLocations(row.fields.demand), opened: { opportunityId, logId: op.logId },
         receipt: { state: "committed", action: "open",
         operationId, intentId: row.id, revision: row.revision, status } };
