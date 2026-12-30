@@ -65,8 +65,17 @@ export type CrmMatterContinuation = z.infer<typeof CrmMatterContinuationSchema>;
 export const CrmMatterReplyInputSchema = z.object({ recipient: note, channel: z.enum(["call", "meeting", "message", "communication"]),
   at: instant, summary: note, evidence: note, activity: CrmMatterActivitySchema.optional(),
   outreach: z.object({ intentId: id, contactId: id.optional() }).strict().optional() }).strict();
+export const CrmMatterCustomerConfirmationSchema = z.object({ by: member, at: instant, recordedAt: instant,
+  evidence: note, activity: CrmMatterActivitySchema }).strict();
+export const CrmMatterReplyConfirmationSchema = CrmMatterCustomerConfirmationSchema.extend({
+  operationId: id, expectedRevision: revision, replyId: id, replyRevision: revision, recipient: note
+}).strict().superRefine((value, context) => {
+  if (value.replyRevision > value.expectedRevision || value.at > value.recordedAt)
+    context.addIssue({ code: z.ZodIssueCode.custom, message: "客户确认须引用本次事项之前的原答复及实际时间" });
+});
+export type CrmMatterReplyConfirmation = z.infer<typeof CrmMatterReplyConfirmationSchema>;
 export const CrmMatterReplySchema = CrmMatterReplyInputSchema.extend({ id, revision, recordedBy: member, recordedAt: instant,
-  confirmation: z.object({ by: member, at: instant, recordedAt: instant, evidence: note, activity: CrmMatterActivitySchema }).strict().optional() }).strict();
+  confirmation: CrmMatterCustomerConfirmationSchema.optional() }).strict();
 export type CrmMatterReply = z.infer<typeof CrmMatterReplySchema>;
 export const CrmMatterCommitmentKindSchema = z.enum(["progress", "delivery"]);
 export const CrmMatterMessageProofSchema = z.object({ intentId: id, dispatchOperationId: id, feedbackId: id, at: instant }).strict();
@@ -89,10 +98,13 @@ export const CrmMatterFulfillmentSchema = z.discriminatedUnion("kind", [
 export type CrmMatterFulfillment = z.infer<typeof CrmMatterFulfillmentSchema>;
 const replyStage = z.object({ state: z.enum(["verified", "not_accepted", "pending", "unavailable", "not_applicable"]),
   at: instant.optional(), reference: id.optional() }).strict();
-export const CrmMatterReplyEvidenceQuerySchema = z.object({ replyId: id, revision }).strict();
+export const CrmMatterReplyEvidenceQuerySchema = z.object({ replyId: id, revision, replyRevision: revision.optional() }).strict();
 export const CrmMatterReplyEvidenceSchema = z.object({ replyId: id, revision,
   employeeRecord: z.object({ by: member, at: instant }).strict(), channelAccepted: replyStage, delivered: replyStage,
   fulfillment: CrmMatterFulfillmentSchema.options[0].optional(),
+  replyRevision: revision.optional(), recipient: note.optional(), confirmation: CrmMatterCustomerConfirmationSchema.optional(),
+  confirmationRecord: CrmMatterReplyConfirmationSchema.optional(),
+  confirmationEvidence: z.enum(["verified", "changed", "unavailable"]).optional(),
   customerConfirmation: z.enum(["employee_recorded", "unavailable"]) }).strict();
 export type CrmMatterReplyEvidence = z.infer<typeof CrmMatterReplyEvidenceSchema>;
 export const CrmMatterRequestSourceSchema = CoreObjectReferenceSchema.extend({ revision: z.string().min(1).max(200) });
@@ -153,6 +165,7 @@ export const CrmMatterSchema = request.omit({ crmTask: true }).extend({ id, scop
   waitingDispositions: z.array(CrmMatterWaitingDispositionSchema).min(1).max(5).optional(),
   otherReferences: z.array(reference).optional(),
   lastReply: CrmMatterReplySchema.optional(),
+  replyConfirmations: z.array(CrmMatterReplyConfirmationSchema).min(1).optional(),
   requests: z.array(CrmMatterRequestFollowupSchema).optional(),
   continuations: z.array(CrmMatterContinuationSchema).optional(),
   businessLinks: z.array(CrmMatterBusinessLinkSchema).max(100).optional(),
@@ -176,7 +189,8 @@ export const ChangeCrmMatterSchema = z.discriminatedUnion("action", [
     expectedFingerprint: z.string().regex(/^[a-f0-9]{64}$/), reason: note, replaces: id.optional() }),
   change.extend({ action: z.literal("business_unlink"), linkId: id, reason: note }),
   change.extend({ action: z.literal("reply"), reply: CrmMatterReplyInputSchema }),
-  change.extend({ action: z.literal("reply_confirmation"), replyId: id, at: instant, evidence: note, activity: CrmMatterActivitySchema }),
+  change.extend({ action: z.literal("reply_confirmation"), replyId: id, replyRevision: revision.optional(), replyRecipient: note.optional(),
+    at: instant, evidence: note, activity: CrmMatterActivitySchema }),
   change.extend({ action: z.literal("request_link"), request: requestLink }),
   change.extend({ action: z.literal("request_release"), requestId: id, disposition: z.enum(["withdrawn", "independent"]),
     at: instant, reason: note, activity: CrmMatterActivitySchema }),
@@ -198,6 +212,8 @@ export const ChangeCrmMatterSchema = z.discriminatedUnion("action", [
   change.extend({ action: z.literal("resolve"), at: instant, evidence: note, ...closure }),
   change.extend({ action: z.literal("reopen"), checkAt: instant, reason: note })
 ]).superRefine((value, context) => {
+  if (value.action === "reply_confirmation" && (value.replyRevision !== undefined) !== (value.replyRecipient !== undefined))
+    context.addIssue({ code: z.ZodIssueCode.custom, message: "选择原答复须同时核对答复创建修订和原对象" });
   if (value.action === "settle" && ((value.outcome === "fulfilled") !== Boolean(value.fulfillment)
     || value.outcome === "withdrawn" && !value.activity || value.outcome === "fulfilled" && value.activity))
     context.addIssue({ code: z.ZodIssueCode.custom, message: "已履行须选择实际答复或原交付依据，客户撤回须核原沟通，未履行独立记录" });
@@ -209,6 +225,7 @@ export const CrmMatterVersionSchema = z.object({ matter: CrmMatterSchema, actorI
   action: z.union([action, z.enum(["transferred", "converted", "merged", "handoff_attention"])]), reason: note.optional(), agreement: note.optional() }).strict();
 export type CrmMatterVersion = z.infer<typeof CrmMatterVersionSchema>;
 export const CrmMatterReceiptSchema = z.object({ operationId: id, scope: CrmMatterScopeSchema, action, at: instant,
+  replyConfirmation: CrmMatterReplyConfirmationSchema.optional(),
   continuation: CrmMatterContinuationSchema.optional(),
   waitingDisposition: CrmMatterWaitingDispositionSchema.optional(),
   requestFollowup: z.object({ expectedRevision: revision, requestId: id, source: CrmMatterRequestSourceSchema,
@@ -219,6 +236,10 @@ export const CrmMatterReceiptSchema = z.object({ operationId: id, scope: CrmMatt
     fulfillment: CrmMatterFulfillmentSchema.optional() }).strict().optional(),
   results: z.array(z.object({ id, revision }).strict()).min(1).max(10) }).strict().superRefine((value, context) => {
     const link = value.continuation;
+    if (value.replyConfirmation && (value.action !== "reply_confirmation" || value.results.length !== 1
+      || value.replyConfirmation.operationId !== value.operationId || value.replyConfirmation.recordedAt !== value.at
+      || value.replyConfirmation.expectedRevision + 1 !== value.results[0].revision))
+      context.addIssue({ code: z.ZodIssueCode.custom, message: "客户确认收据须对应本次原答复、事项修订和原操作" });
     if (value.waitingDisposition && (value.action !== "waiting_release" || value.results.length !== 1
       || value.results[0].revision !== value.waitingDisposition.expectedRevision + 1 || !value.outstanding)
       || value.action === "waiting_release" && !value.waitingDisposition)
