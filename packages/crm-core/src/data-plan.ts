@@ -17,6 +17,10 @@ function crmStructure() {
     return bytes.toString("utf8");
   });
   const tables = postgresStructureFromMigrations(migrations);
+  if (!tables.find(table => table.name === "crm_customer_matters")?.checks.some(check => check.name === "crm_matter_task_reviews_shape")
+    || !tables.find(table => table.name === "crm_customer_matter_versions")?.checks.some(check => check.name === "crm_matter_version_task_reviews_shape")
+    || !tables.find(table => table.name === "crm_customer_matter_operations")?.checks.some(check => check.name === "crm_matter_operation_closure_shape"))
+    throw new Error("CRM 固定迁移缺少逐条待办核实和原结案收据约束");
   if (!tables.find(table => table.name === "crm_customer_matters")?.checks.some(check => check.name === "crm_matter_fulfillment_shape")
     || !tables.find(table => table.name === "crm_customer_matter_versions")?.checks.some(check => check.name === "crm_matter_version_fulfillment_shape"))
     throw new Error("CRM 固定迁移缺少承诺履约和原版依据约束");

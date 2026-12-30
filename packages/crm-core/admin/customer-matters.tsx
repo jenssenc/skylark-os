@@ -97,7 +97,14 @@ function Facts({ row, asOf, t, current }: { row: CrmMatter; asOf: string; t: Lab
     </> : <p>{t("客户请求，尚未登记我方承诺", "Customer request, no commitment recorded")}</p>}
     {row.resolution && <p>{t("解决依据", "Resolution")} · {row.resolution.evidence} · {row.resolution.by} · {matterTime(row.resolution.at, row.timeZone)}</p>}
     {row.resolution?.references?.map(item => <p key={item.kind + item.reference}>{item.reference} · v{item.revision} · {label(t, dispositionNames[item.disposition])} · {item.reason}</p>)}
-    {row.resolution?.taskFollowup && <p>{t("待办后续去向", "Follow-up for tasks")} · {row.resolution.taskFollowup}</p>}
+    {row.resolution?.taskFollowup && <p>{t("历史待办总说明（未逐条核实）", "Historical task summary, without per-task verification")} · {row.resolution.taskFollowup}</p>}
+    {row.resolution && !row.resolution.taskReviews && Boolean(row.crmTasks?.length) && <p>{t("此历史结案没有逐条待办核实依据，不补造结果。", "This historical closure has no per-task evidence. No results are inferred.")}</p>}
+    {row.resolution?.taskReviews?.map(review => <p key={[review.task.scope.objectType, review.task.scope.objectId, review.task.id].join(":")}>
+      {t("当时逐条核实", "Recorded task review")} · {review.task.id} · v{review.task.revision} → v{review.observed.source.revision}
+      {" · "}{review.observed.state} · {t("责任人", "Assignee")} · {review.observed.assigneeId}
+      {" · "}{review.disposition === "independent" ? t("原责任人继续独立办理", "Continues separately with original assignee") : t("已核原待办处置", "Task disposition reviewed")}
+      {review.observed.receiving && <> · {t("原接收待办", "Receiving task")} · {review.observed.receiving.source.id} · v{review.observed.receiving.source.revision}
+        {" · "}{review.observed.receiving.state} · {review.observed.receiving.assigneeId}</>}{" · "}{review.reason}</p>)}
   </>;
 }
 function Revision({ version, t, current }: { version: CrmMatterVersion; t: Labels; current: CrmMatterScope }) {
@@ -319,6 +326,9 @@ function MatterPanel({ scope, userId, journalKey, writable, focus, redirect }: {
                 || proof.expectedSourceRevision !== chosen.expectedSourceRevision || JSON.stringify(proof.expectedResult) !== JSON.stringify(chosen.expectedResult))))
             throw Error("Commitment result mismatch");
         }
+        if ("action" in command && command.action === "resolve" && (Boolean(command.taskReviews?.length) !== Boolean(receipt.closure)
+          || receipt.closure && (receipt.closure.expectedRevision !== command.expectedRevision
+            || JSON.stringify(receipt.closure.taskReviews) !== JSON.stringify(command.taskReviews)))) throw Error("Closure result mismatch");
         confirm(receipt, operationId, true);
         confirmed = live.current && !revoked.current;
       } catch (error) {
@@ -368,6 +378,13 @@ function MatterPanel({ scope, userId, journalKey, writable, focus, redirect }: {
       action={<Button disabled={busy || denied} onClick={() => void reconcile(journal.pending!.operationId)}>{t("核对原操作", "Check receipt")}</Button>} />}
     {received && !denied && <Alert type="success" title={t("已核到原收据", "Original receipt confirmed")} description={<>
       <p>{received.operationId} · {label(t, versionNames[received.action])} · {received.at}</p>
+      {received.action === "resolve" && <>
+        {received.closure ? received.closure.taskReviews.map(review => <p key={[review.task.scope.objectType, review.task.scope.objectId, review.task.id].join(":")}>
+          {t("同次结案核实", "Verified in this closure")} · {review.task.id} · v{review.observed.source.revision} · {review.observed.state}
+          {" · "}{review.observed.assigneeId} · {review.disposition === "independent" ? t("保留原待办独立办理", "Task continues separately") : t("已核原处置", "Task disposition reviewed")}
+          {review.observed.receiving && <> · {review.observed.receiving.source.id} · v{review.observed.receiving.source.revision} · {review.observed.receiving.state}</>}
+          {" · "}{review.reason}</p>) : <p>{t("原收据未包含逐条待办依据，按原修订核对，不推断各条均已完成。", "This receipt has no per-task evidence. Check the recorded revision. Task completion is not inferred.")}</p>}
+      </>}
       {received.action === "settle" && <p>{received.settlement
         ? received.settlement.fulfillment ? label(t, commitmentKinds[received.settlement.fulfillment.kind]) + " · " + received.settlement.fulfillment.at
           : label(t, outcomeNames[received.settlement.outcome])

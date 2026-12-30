@@ -12,6 +12,7 @@ export interface CrmCustomerAccess extends CrmAccess {
   readonly businessLinksAvailable?: boolean;
   readonly continuationsAvailable?: boolean;
   readonly commitmentEvidenceAvailable?: boolean;
+  readonly taskClosureAvailable?: boolean;
   readonly handoffRequestsAvailable?: boolean;
   readonly profileRead?: CrmCustomerProfileRead;
   readonly opportunityFields?: CrmOpportunityFieldAccess;

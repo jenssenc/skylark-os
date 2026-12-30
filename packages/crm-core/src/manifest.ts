@@ -38,7 +38,8 @@ export const CRM_MIGRATIONS = [
   { id: "crm.handoff-requests", file: "migrations/005-handoff-requests.sql", sha256: "6dc5fe8da0312d7efdff1f636ad78b6d998ef4c6166c5055ab2673e9c0a57848" },
   { id: "crm.matter-business-links", file: "migrations/006-matter-business-links.sql", sha256: "124f9ab48478691f57dd95a863c17cca53d3a41066122ca722346aa6ad476fb4" },
   { id: "crm.matter-continuations", file: "migrations/007-matter-continuations.sql", sha256: "9aa63110abb3c1bb04966a253e9a624a6e2a1ecfa2950453447108f28fc8375d" },
-  { id: "crm.matter-fulfillment", file: "migrations/008-matter-fulfillment.sql", sha256: "349b5247e88e279fca8470700e2550ec116b4c278153d69bdee47e74be506e9c" }
+  { id: "crm.matter-fulfillment", file: "migrations/008-matter-fulfillment.sql", sha256: "349b5247e88e279fca8470700e2550ec116b4c278153d69bdee47e74be506e9c" },
+  { id: "crm.matter-task-reviews", file: "migrations/009-matter-task-reviews.sql", sha256: "806cb6dee097baf009bad4e83430c8076fe61f1f625b705024454521005b4c64" }
 ];
 const modules = ["agent-step-native", "agent-run-contracts", "agent-run-native", "agent-task-contracts", "agent-task-native", "agent-goal-boundary", "agent-goal-contracts", "agent-goal-platform", "agent-goal-postgres", "agent-goal-service", "agent-goal-http", "contracts", "contract-values", "ports", "service", "server", "manifest", "http", "nest", "openapi", "postgres", "platform-host", "package", "metadata",
   "ai", "ai-research-contracts", "ai-research-input", "ai-research-postgres", "ai-research-native", "ai-research-platform",

@@ -8,6 +8,7 @@ import { CrmMatterBusinessCandidatesSchema, CrmMatterBusinessOptionsSchema, CrmM
 import { crmMatterBusinessContext, crmMatterBusinessFingerprint, observeCrmMatterBusiness, validateCrmMatterBusinessProof } from "./customer-matter-business";
 import { acceptCrmMatterContinuation, verifyCrmMatterContinuation } from "./customer-matter-continuation";
 import { verifyCrmMatterFulfillment, verifyCrmMatterProgress } from "./customer-matter-fulfillment";
+import { checkCrmMatterTaskReviews, verifyCrmMatterTaskReviews } from "./customer-matter-task-review";
 import { CrmMatterTaskEvidenceQuerySchema, CrmMatterTaskEvidenceSchema, type CrmMatterTaskObservation } from "./customer-matter-contracts";
 import { CrmError, CrmIdSchema } from "./contracts";
 import { ChangeCrmMatterSchema, CreateCrmMattersSchema, CrmMatterHistoryQuerySchema, CrmMatterPageSchema,
@@ -26,6 +27,7 @@ export type CrmMatterRequestReader<Tx> = (tx: Tx, request: Pick<CrmMatterRequest
 }) => Promise<CrmMatterRequestObservation>;
 export interface CrmMatterUnit {
   parentRevision: number; archived: boolean;
+  taskClosureAvailable?: boolean;
   commitmentEvidenceAvailable?: boolean;
   messageEvidence?(reply: CrmMatterReply): Promise<import("./customer-matter-contracts").CrmMatterMessageProof | undefined>;
   businessLinksAvailable?: boolean;
@@ -203,11 +205,10 @@ function advance(current: CrmMatter, change: ChangeCrmMatter, by: string, now: s
       if (byReference.size !== reviews.length || refs.length !== reviews.length
         || refs.some(item => byReference.get(item.kind + ":" + item.reference) !== item.revision))
         throw new CrmError("state_conflict", "请逐项核对原引用和修订。仍依赖原结果的事项不能结案");
-      if (Boolean(current.crmTasks?.length) !== Boolean(change.taskFollowup))
-        throw new CrmError("state_conflict", "请核对关联待办的后续去向");
+      checkCrmMatterTaskReviews(current, change.taskReviews);
       recorded(change.at, now, current.commitment?.settlement?.at ?? current.source.occurredAt);
       next.state = "resolved";
-      next.resolution = { by, at: change.at, evidence: change.evidence, references: change.references, taskFollowup: change.taskFollowup };
+      next.resolution = { by, at: change.at, evidence: change.evidence, references: change.references, taskReviews: change.taskReviews };
       break;
     }
     case "reopen":
@@ -373,7 +374,7 @@ export class CrmCustomerMatterService {
         }
         rows.push({ task, observation });
       }
-      return CrmMatterTaskEvidenceSchema.parse({ matterId: row.id, revision: row.revision, rows });
+      return CrmMatterTaskEvidenceSchema.parse({ matterId: row.id, revision: row.revision, available: Boolean(unit.taskClosureAvailable), rows });
     });
   }
   private async current(unit: CrmMatterUnit, id: string) {
@@ -482,6 +483,7 @@ export class CrmCustomerMatterService {
             at, reason: command.reason, result: observed.evidence, resultSource: observed.source, observedAt: observed.observedAt } });
         }
         if (command.action === "resolve") {
+          await verifyCrmMatterTaskReviews(unit, current, command.taskReviews);
           const originalProof = current.commitment?.settlement?.fulfillment;
           if (originalProof) {
             const input = originalProof.kind === "progress" ? { kind: "progress" as const, replyId: originalProof.replyId, revision: originalProof.revision }
@@ -513,6 +515,8 @@ export class CrmCustomerMatterService {
         }
       } else throw new CrmError("state_conflict", "事项操作与原对象不一致");
       const receipt = CrmMatterReceiptSchema.parse({ operationId, scope, action, at, continuation,
+        closure: "action" in command && command.action === "resolve" && command.taskReviews?.length
+          ? { expectedRevision: command.expectedRevision, taskReviews: matters[0].resolution?.taskReviews } : undefined,
         settlement: "action" in command && command.action === "settle" ? { expectedRevision: command.expectedRevision,
           outcome: command.outcome, fulfillment: matters[0].commitment?.settlement?.fulfillment } : undefined,
         results: matters.map(({ id, revision }) => ({ id, revision })) });

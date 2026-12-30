@@ -52,7 +52,7 @@ export function MatterEditor({ edit, scope, busy, issue, disabled, commitmentsAv
   const [reason, setReason] = useState(""), [basis, setBasis] = useState(""), [outcome, setOutcome] = useState("");
   const [blocker, setBlocker] = useState(row?.blocker ?? ""), [invalid, setInvalid] = useState(false), [discard, setDiscard] = useState(false);
   const [waiting, setWaiting] = useState(row?.waitingFor ?? []), [clearBlocker, setClearBlocker] = useState(false);
-  const [taskFollowup, setTaskFollowup] = useState("");
+  const [taskReviews, setTaskReviews] = useState<import("@rental-os/crm-core/contracts").CrmMatterTaskReview[]>();
   const [recipient, setRecipient] = useState(""), [replySummary, setReplySummary] = useState("");
   const [intentId, setIntentId] = useState(""), [contactId, setContactId] = useState("");
   const [fulfillmentKind, setFulfillmentKind] = useState(row?.commitment?.kind ?? "");
@@ -110,7 +110,7 @@ export function MatterEditor({ edit, scope, busy, issue, disabled, commitmentsAv
       : action === "pause_marketing" ? { marketingPause: { basis: item.pause, reason: item.pauseReason } }
       : action === "release_marketing" ? { evidence: basis }
       : action === "resolve" ? { evidence: basis, at: time(at), references: reviews.length ? reviews : undefined,
-        taskFollowup: row?.crmTasks?.length ? taskFollowup : undefined }
+        taskReviews: row?.crmTasks?.length ? taskReviews : undefined }
       : action === "correct" ? { request: item.request, expected: item.expected,
         requestedBy: item.requestedBy ? time(item.requestedBy, row?.requestedBy) : null, reason }
       : action === "progress" ? { reason, checkAt: time(item.checkAt, row?.checkAt), clearBlocker: clearBlocker || undefined,
@@ -120,7 +120,7 @@ export function MatterEditor({ edit, scope, busy, issue, disabled, commitmentsAv
     return ChangeCrmMatterSchema.parse({ ...original, action, ...fields });
   }
   async function submit() {
-    if (locked || awaitingResult) throw Error("Matter action unavailable");
+    if (locked || awaitingResult || action === "resolve" && row?.crmTasks?.length && !taskReviews) throw Error("Matter action unavailable");
     let input: MatterCommand;
     try { input = command(); } catch { setInvalid(true); throw Error("Matter input invalid"); }
     setInvalid(false);
@@ -300,16 +300,14 @@ export function MatterEditor({ edit, scope, busy, issue, disabled, commitmentsAv
         {awaitingResult && <Alert type="warning" title={t("当前只能引用原编号。请回原业务核实结果，先保留本事项跟进。",
           "The original result cannot be verified here. Keep this request open and check the source.")} />}
         {Boolean(row?.crmTasks?.length) && <>
-          {row && <MatterTaskReview row={row} scope={scope} disabled={locked} />}
-          {row?.crmTasks?.map(task => <p key={task.scope.objectType + task.id}>{t("关联待办", "Linked task")} · {task.id} · v{task.revision}</p>)}
-          {field(t("待办后续去向（原待办仍独立办理）", "Follow-up for linked tasks, managed separately"), taskFollowup, setTaskFollowup)}
+          {row && <MatterTaskReview row={row} scope={scope} disabled={locked} onChange={setTaskReviews} />}
         </>}
         {field(t("客户问题解决依据", "Resolution evidence"), basis, setBasis)}
       </>}
       <p>{t("只登记所列事实，不发送消息、不改变原单。答复进度后仍需单独核实问题是否解决。", "This only records facts. It sends no messages and changes no orders. Verify resolution separately.")}</p>
       {(invalid || issue) && <Alert type="warning" title={issue || t("请核对必填内容、时区、日期或原引用", "Check required fields, time zone, dates and references")} />}
       {discard ? <div className="crm-uxd-row-actions"><Button onClick={onClose}>{t("放弃填写", "Discard")}</Button><Button onClick={() => setDiscard(false)}>{t("继续编辑", "Keep editing")}</Button></div>
-        : <div className="crm-uxd-row-actions"><ActionButton label={title} intent="save" pending={busy} disabled={locked || awaitingResult || action === "business_link" && !businessSource} onAction={submit} />
+        : <div className="crm-uxd-row-actions"><ActionButton label={title} intent="save" pending={busy} disabled={locked || awaitingResult || action === "business_link" && !businessSource || action === "resolve" && Boolean(row?.crmTasks?.length) && !taskReviews} onAction={submit} />
           <Button disabled={busy} onClick={() => setDiscard(true)}>{t("取消", "Cancel")}</Button></div>}
     </div>
   </Modal>;

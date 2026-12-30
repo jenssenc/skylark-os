@@ -14,6 +14,9 @@ import { resolveCrmCustomerId } from "./customer-merge-location";
 import { readCrmCustomerTaskContext } from "./customer-task-postgres";
 import { readCrmManualActivityContext } from "./manual-activity-postgres";
 import { PostgresCrmLeadTasks } from "./lead-task-postgres";
+import { PostgresCrmOpportunityTasks } from "./opportunity-task-postgres";
+import { lockCrmOpportunityParent } from "./opportunity-postgres";
+import type { CrmLeadTaskDestination } from "./lead-task-contracts";
 import { lockCrmLeadParent } from "./lead-postgres";
 import { CrmLeadConversionResultSchema } from "./lead-conversion-contracts";
 import { activeMarketingPause, columns, decode, matterPromiseAt, matterNextAt, outstandingMatter, parent, utc, writeCrmMatterVersion, type Row } from "./customer-matter-records";
@@ -25,10 +28,11 @@ export function createPostgresCrmMatterExecution<Tx extends PlatformCoreTransact
   observeRequest?: CrmMatterRequestReader<Tx>;
   observeMessage?(tx: Tx, request: Pick<CrmMatterRequest, "principal" | "scope"> & { reply: CrmMatterReply }): Promise<CrmMatterMessageProof | undefined>;
   business?: CrmMatterBusinessReader<Tx>;
-  authorizeTasks(tx: Tx, request: CrmMatterRequest): Promise<{ tenantId: string; userId: string; mattersAvailable?: boolean; revalidate(): Promise<void> }>;
+  authorizeTasks(tx: Tx, request: Omit<CrmMatterRequest, "scope"> & { scope: { objectType: "customer" | "lead" | "opportunity"; objectId: string } }):
+    Promise<{ tenantId: string; userId: string; mattersAvailable?: boolean; opportunityProjections?: boolean; opportunityFields?: unknown; revalidate(): Promise<void> }>;
   authorizeActivity?(tx: Tx, request: CrmMatterRequest): Promise<{ tenantId: string; userId: string; mattersAvailable?: boolean; revalidate(): Promise<void> }>;
   authorize(tx: Tx, request: CrmMatterRequest | { principal: CrmMatterRequest["principal"]; action: "read"; purpose: "business";
-    scope: Pick<CrmMatterRequest["scope"], "objectType"> }): Promise<{ tenantId: string; userId: string; mattersAvailable?: boolean; businessLinksAvailable?: boolean; continuationsAvailable?: boolean; commitmentEvidenceAvailable?: boolean; revalidate(): Promise<void> }>;
+    scope: Pick<CrmMatterRequest["scope"], "objectType"> }): Promise<{ tenantId: string; userId: string; mattersAvailable?: boolean; businessLinksAvailable?: boolean; continuationsAvailable?: boolean; commitmentEvidenceAvailable?: boolean; taskClosureAvailable?: boolean; revalidate(): Promise<void> }>;
 }): CrmMatterExecution {
   return { run: (request, work) => input.database.$transaction(async tx => {
     const lease = await input.authorize(tx, request), { tenantId, userId } = lease;
@@ -53,8 +57,27 @@ export function createPostgresCrmMatterExecution<Tx extends PlatformCoreTransact
       return value;
     };
     const messages = new Map<string, { reply: CrmMatterReply; proof: CrmMatterMessageProof }>();
+    const receivingTask = async (destination: CrmLeadTaskDestination) => {
+      const objectId = destination.objectType === "customer" ? await resolveCrmCustomerId(tx, tenantId, destination.objectId) : destination.objectId;
+      if (!objectId) throw new CrmError("not_found", "原接收待办主关联不可核");
+      const scope = { objectType: destination.objectType, objectId };
+      const access = await input.authorizeTasks(tx, { ...request, action: "read", purpose: "business", scope });
+      if (!access.mattersAvailable || access.tenantId !== tenantId || access.userId !== userId
+        || scope.objectType === "opportunity" && !access.opportunityFields) throw new CrmError("denied", "当前不能核对原接收待办");
+      taskLeases.push(access);
+      const owner = scope.objectType === "opportunity"
+        ? await lockCrmOpportunityParent(tx, tenantId, userId, objectId, false, access.opportunityProjections === true)
+        : await customers.customer(objectId, userId);
+      if (!owner || owner.archived) throw new CrmError("not_found", "原接收待办责任待核");
+      const task = scope.objectType === "opportunity" ? await new PostgresCrmOpportunityTasks(tx, tenantId, owner.id, userId).read(objectId, destination.taskId)
+        : await readCrmCustomerTaskContext(tx, tenantId, objectId, userId, destination.taskId);
+      if (!task || task.state === "pending" && task.assigneeId !== userId) throw new CrmError("not_found", "原待办尚未核到有效接收责任");
+      return { source: { scope, id: task.id, revision: task.revision }, state: task.state, assigneeId: task.assigneeId,
+        title: task.title, dueAt: new Date(task.dueAt).toISOString() };
+    };
     const unit: CrmMatterUnit = {
       parentRevision: record.revision, archived: record.archived,
+      taskClosureAvailable: lease.taskClosureAvailable,
       commitmentEvidenceAvailable: lease.commitmentEvidenceAvailable,
       async messageEvidence(reply) {
         const value = await input.observeMessage?.(tx, { principal: request.principal, scope, reply });
@@ -162,9 +185,17 @@ export function createPostgresCrmMatterExecution<Tx extends PlatformCoreTransact
             : readCrmCustomerTaskContext(tx, tenantId, sourceId, userId, reference.id));
           if (!task || mode === "link" && (task.assigneeId !== userId || task.state !== "pending" || task.revision !== reference.revision))
             throw new CrmError("revision_conflict", "关联待办 " + reference.id + " 的归属、状态或修订已变化，请重新核对");
+          const destination = "conversion" in task ? task.conversion?.destination : undefined;
+          let receiving: Awaited<ReturnType<typeof receivingTask>> | undefined;
+          if (mode === "review" && task.state === "transferred" && destination) {
+            try { receiving = await receivingTask(destination); }
+            catch (error) {
+              if (!(error instanceof CrmError) || !["denied", "not_found", "state_conflict", "revision_conflict"].includes(error.code)) throw error;
+            }
+          }
           result.push({ status: "observed" as const, source: { scope: source, id: task.id, revision: task.revision },
             title: task.title, state: task.state, assigneeId: task.assigneeId, dueAt: task.dueAt,
-            destination: "conversion" in task ? task.conversion?.destination : undefined });
+            destination, receiving });
         }
         return result;
       },

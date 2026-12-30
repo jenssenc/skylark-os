@@ -21,21 +21,33 @@ export const CrmMatterTransferSchema = z.object({ id, expectedRevision: revision
 const reference = z.object({ kind: z.enum(["task", "document"]), reference: z.string().max(128).regex(/^[a-zA-Z0-9_.-]+$/), revision }).strict();
 const waiting = z.array(z.enum(["customer", "internal", "business_result", "approval"])).min(1).max(4);
 // CRM 只登记本项为何能独立结案。原任务是否受理、原单是否交付均不能由此接口认定。
-const closure = { references: z.array(reference.extend({ disposition: z.enum(["independent", "withdrawn"]), reason: note })).min(1).optional(),
-  taskFollowup: note.optional() };
 const origin = z.object({ scope: CrmMatterScopeSchema, id, revision }).strict();
 export const CrmMatterTaskSchema = origin;
 export type CrmMatterTask = z.infer<typeof CrmMatterTaskSchema>;
 // 原待办逐次核权。事项只携带最小核对结果，完成待办不证明行业交付。
+const receivingTask = z.object({ source: origin.extend({ scope: CrmMatterScopeSchema.extend({ objectType: z.enum(["customer", "lead", "opportunity"]) }) }),
+  state: z.enum(["pending", "completed", "cancelled"]), assigneeId: member, title: z.string().trim().min(1).max(160), dueAt: instant }).strict();
 export const CrmMatterTaskObservationSchema = z.discriminatedUnion("status", [
   z.object({ status: z.literal("unavailable") }).strict(),
-  z.object({ status: z.literal("observed"), source: CrmMatterTaskSchema, title: text(160),
+  z.object({ status: z.literal("observed"), source: CrmMatterTaskSchema, title: z.string().trim().min(1).max(160),
     state: z.enum(["pending", "completed", "cancelled", "transferred"]), assigneeId: member, dueAt: instant,
-    destination: CrmLeadTaskDestinationSchema.optional() }).strict()
+    destination: CrmLeadTaskDestinationSchema.optional(), receiving: receivingTask.optional() }).strict()
 ]);
 export type CrmMatterTaskObservation = z.infer<typeof CrmMatterTaskObservationSchema>;
+const taskSnapshot = CrmMatterTaskObservationSchema.options[1].omit({ status: true, title: true, dueAt: true, receiving: true })
+  .extend({ receiving: receivingTask.omit({ title: true, dueAt: true }).optional() });
+export const CrmMatterTaskReviewSchema = z.object({ task: CrmMatterTaskSchema, observed: taskSnapshot,
+  disposition: z.enum(["settled", "independent"]), reason: note }).strict();
+export type CrmMatterTaskReview = z.infer<typeof CrmMatterTaskReviewSchema>;
+export function crmMatterTaskKey(task: Pick<CrmMatterTask, "scope" | "id">) { return [task.scope.objectType, task.scope.objectId, task.id].join(":"); }
+export function crmMatterTaskSnapshot(value: Extract<CrmMatterTaskObservation, { status: "observed" }>): CrmMatterTaskReview["observed"] {
+  const { source, state, assigneeId, destination, receiving } = value;
+  return { source, state, assigneeId, destination, receiving: receiving && { source: receiving.source, state: receiving.state, assigneeId: receiving.assigneeId } };
+}
+const closure = { references: z.array(reference.extend({ disposition: z.enum(["independent", "withdrawn"]), reason: note })).min(1).optional(),
+  taskFollowup: note.optional(), taskReviews: z.array(CrmMatterTaskReviewSchema).min(1).optional() };
 export const CrmMatterTaskEvidenceQuerySchema = z.object({ revision }).strict();
-export const CrmMatterTaskEvidenceSchema = z.object({ matterId: id, revision,
+export const CrmMatterTaskEvidenceSchema = z.object({ matterId: id, revision, available: z.boolean(),
   rows: z.array(z.object({ task: CrmMatterTaskSchema, observation: CrmMatterTaskObservationSchema }).strict()) }).strict();
 export type CrmMatterTaskEvidence = z.infer<typeof CrmMatterTaskEvidenceSchema>;
 export const CrmMatterActivitySchema = origin;
@@ -183,10 +195,15 @@ export const CrmMatterVersionSchema = z.object({ matter: CrmMatterSchema, actorI
 export type CrmMatterVersion = z.infer<typeof CrmMatterVersionSchema>;
 export const CrmMatterReceiptSchema = z.object({ operationId: id, scope: CrmMatterScopeSchema, action, at: instant,
   continuation: CrmMatterContinuationSchema.optional(),
+  closure: z.object({ expectedRevision: revision, taskReviews: z.array(CrmMatterTaskReviewSchema).min(1) }).strict().optional(),
   settlement: z.object({ expectedRevision: revision, outcome: settlement.shape.outcome,
     fulfillment: CrmMatterFulfillmentSchema.optional() }).strict().optional(),
   results: z.array(z.object({ id, revision }).strict()).min(1).max(10) }).strict().superRefine((value, context) => {
     const link = value.continuation;
+    if (value.closure && (value.action !== "resolve" || value.results.length !== 1
+      || value.results[0].revision !== value.closure.expectedRevision + 1
+      || new Set(value.closure.taskReviews.map(row => crmMatterTaskKey(row.task))).size !== value.closure.taskReviews.length))
+      context.addIssue({ code: z.ZodIssueCode.custom, message: "结案收据须对应原事项及各条待办修订，不能重复核销同一条" });
     if (value.settlement && (value.action !== "settle" || value.results.length !== 1
       || value.results[0].revision !== value.settlement.expectedRevision + 1
       || (value.settlement.outcome === "fulfilled") !== Boolean(value.settlement.fulfillment)))
