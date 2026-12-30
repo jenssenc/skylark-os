@@ -57,6 +57,9 @@ export const CoreAiCollaborationTemplateSchema = z.object({
     entry.dependsOn.forEach((parent, at) => {
       const path = ["nodes", index, "dependsOn", at];
       if (used.has(parent) || !byId.has(parent)) issue(path, "依赖节点重复或未声明");
+      // 负责人可以汇总部分成果；必需专业节点不能把可省略的成果作为前置。
+      else if (entry.id !== coordinator && entry.required && !byId.get(parent)!.entry.required)
+        issue(path, "必需专业节点不能依赖可选节点");
       else if (visiting.has(parent)) issue(path, "角色依赖成环");
       else visit(parent);
       used.add(parent);

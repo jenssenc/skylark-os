@@ -5,7 +5,10 @@ import type { Prisma, PrismaClient } from '@prisma/client';
 import { z } from 'zod';
 import { AI_COLLABORATION_ROLES, type AiCollaborationPlan } from '@rental-os/platform-contracts/ai-collaboration';
 import { requestFingerprint } from '@rental-os/platform-contracts/request-fingerprint';
-import { AI_CRM_RENEWAL_TEMPLATE_V1 as template } from './collaboration-plan';
+import { CoreReleaseVersionSchema } from '@rental-os/core-contracts';
+import { CoreAiCollaborationReferenceSchema, CoreAiCollaborationTemplateSchema } from '@rental-os/core-contracts/ai';
+import { AI_CRM_RENEWAL_TEMPLATE_V1 as template, aiCollaborationOriginalReference, installedAiCollaboration,
+  type AiCollaborationBinding, type AiInstalledCollaborationPlan } from './collaboration-plan';
 import { AiTaskRepositoryError } from './task-errors';
 import { quantityAtoms, sameUnit } from './runtime/budget/budget-quantity';
 import { createPublicAiCollaborationResourceBudget } from './collaboration-resource-budget';
@@ -45,6 +48,15 @@ const policySchema = z.object({
   businessAction: z.literal('crm_customer_task_create_self_v1')
 }).strict();
 export type AiCollaborationPolicyConfiguration = z.infer<typeof policySchema>;
+const installedPolicy = policySchema.omit({ businessAction: true }).extend({
+  contractVersion: z.literal('ai-collaboration-policy-v2'),
+  providerVersion: CoreReleaseVersionSchema,
+  reference: CoreAiCollaborationReferenceSchema,
+  template: CoreAiCollaborationTemplateSchema,
+  roles: z.record(role), maxConcurrent: integer(64), supplementsPerRole: z.number().int().min(0).max(63),
+});
+export type AiInstalledCollaborationPolicy = z.infer<typeof installedPolicy>;
+export type AiCollaborationPolicySnapshot = AiCollaborationPolicyConfiguration | AiInstalledCollaborationPolicy;
 const invalid = () => new AiTaskRepositoryError('AI_INVALID_INPUT');
 const unavailable = () => new AiTaskRepositoryError('AI_RESOURCE_UNAVAILABLE');
 
@@ -52,11 +64,7 @@ export function parseAiCollaborationPolicy(value: unknown): AiCollaborationPolic
   const parsed = policySchema.safeParse(value);
   if (!parsed.success) throw invalid();
   const policy = parsed.data;
-  if (!policy.roles.coordinator.enabled || policy.roles.coordinator.allowOptionalFailure
-    || policy.maxConcurrent > policy.maxTenantConcurrent || policy.maxQueueMs > policy.maxWallMs
-    || policy.maxLeaseMs > policy.maxWallMs || policy.model.maximumReservations < policy.resources.total.calls
-    || !sameUnit(policy.model.total, policy.model.professionals)
-    || quantityAtoms(policy.model.professionals) >= quantityAtoms(policy.model.total)) throw invalid();
+  validateLimits(policy, 'coordinator', AI_COLLABORATION_ROLES);
   if (policy.supplementsPerRole) {
     const specialists = AI_COLLABORATION_ROLES.filter(name => name !== 'coordinator' && policy.roles[name].enabled);
     if (!specialists.length || specialists.some(name => {
@@ -64,13 +72,56 @@ export function parseAiCollaborationPolicy(value: unknown): AiCollaborationPolic
       return steps < 2 || calls < 2 || active_ms < 4 || output_bytes < 2;
     })) throw invalid();
   }
+  return policy;
+}
+
+/** 服务端装配决定模板。提交配置只能收紧上限，快照保存完整版本和原依赖，
+ * 不能从浏览器或模型带入另一个模板。审批和业务动作始终由原能力决定。 */
+export function parseInstalledAiCollaborationPolicy(value: unknown, binding: AiCollaborationBinding) {
+  const selected = installedAiCollaboration(binding);
+  const parsed = installedPolicy.safeParse(value);
+  if (!parsed.success || parsed.data.providerVersion !== binding.providerVersion
+    || requestFingerprint(parsed.data.reference) !== requestFingerprint(selected.reference)
+    || requestFingerprint(parsed.data.template) !== requestFingerprint(selected.template)) throw invalid();
+  return validateInstalledPolicy(parsed.data);
+}
+
+function validateInstalledPolicy(policy: AiInstalledCollaborationPolicy) {
+  const { template: definition, reference, roles } = policy;
+  if (definition.id !== reference.id || definition.version !== reference.version || definition.audience !== 'operator'
+    || policy.maxConcurrent > definition.maxConcurrent || policy.supplementsPerRole > definition.supplementsPerRole
+    || Object.keys(roles).length !== definition.nodes.length) throw invalid();
+  for (const node of definition.nodes) {
+    if (!Object.hasOwn(roles, node.id)) throw invalid();
+    const limits = roles[node.id];
+    if (node.required && (!limits.enabled || limits.allowOptionalFailure)) throw invalid();
+  }
+  validateLimits(policy, definition.coordinator, definition.nodes.map(slot => slot.id));
+  return policy;
+}
+
+function validateLimits(policy: Omit<AiCollaborationPolicySnapshot, 'roles'> & { roles: Record<string, z.infer<typeof role>> },
+  coordinator: string, names: readonly string[]) {
+  const lead = policy.roles[coordinator];
+  if (!lead.enabled || lead.allowOptionalFailure
+    || policy.maxConcurrent > policy.maxTenantConcurrent || policy.maxQueueMs > policy.maxWallMs
+    || policy.maxLeaseMs > policy.maxWallMs || policy.model.maximumReservations < policy.resources.total.calls
+    || !sameUnit(policy.model.total, policy.model.professionals)
+    || quantityAtoms(policy.model.professionals) >= quantityAtoms(policy.model.total)) throw invalid();
   for (const resource of Object.keys(policy.resources.total) as (keyof z.infer<typeof resources>)[]) {
     if (policy.resources.professionals[resource] >= policy.resources.total[resource]
-      || policy.roles.coordinator.resources[resource] > policy.resources.total[resource] - policy.resources.professionals[resource]
-      || AI_COLLABORATION_ROLES.some(name => name !== 'coordinator'
+      || lead.resources[resource] > policy.resources.total[resource] - policy.resources.professionals[resource]
+      || names.some(name => name !== coordinator
         && policy.roles[name].resources[resource] > policy.resources.professionals[resource])) throw invalid();
   }
-  return policy;
+}
+
+/** 结清原账不再要求当前安装；仍校验原引用、完整政策指纹与保存时相同的额度约束。 */
+export function readAiCollaborationPolicySnapshot(root: Readonly<Root>): AiCollaborationPolicySnapshot {
+  try {
+    if (!aiCollaborationOriginalReference(root)) return readAiCollaborationOriginalPolicy(root);
+    return validateInstalledPolicy(installedPolicy.parse(root.policySnapshot));
+  } catch { throw unavailable(); }
 }
 
 /** A live policy may stop work. It cannot replace a running root's policy or
@@ -85,8 +136,21 @@ export function collaborationQueueDeadline(createdAt: Date, maxQueueMs: number) 
   return new Date(createdAt.getTime() + maxQueueMs);
 }
 
-export function assertAiCollaborationPolicyPlan(policy: AiCollaborationPolicyConfiguration, plan: AiCollaborationPlan) {
-  if (plan.templateId !== template.id || plan.templateVersion !== template.version
+export function assertAiCollaborationPolicyPlan(policy: AiCollaborationPolicySnapshot,
+  plan: AiCollaborationPlan | AiInstalledCollaborationPlan) {
+  const legacy = policy.contractVersion === 'ai-collaboration-policy-v1';
+  if (!legacy) {
+    if (!('template' in plan) || requestFingerprint(plan.template) !== requestFingerprint(policy.reference)) throw invalid();
+    const slots = new Map(policy.template.nodes.map(slot => [slot.id, slot]));
+    for (const node of plan.nodes) {
+      const selected = slots.get(node.role), limits = policy.roles[node.role];
+      if (!selected || !limits?.enabled || requestFingerprint(selected.role) !== requestFingerprint(node.reference)
+        || node.required !== selected.required || !node.required && !limits.allowOptionalFailure
+        || node.generation > policy.supplementsPerRole + 1) throw invalid();
+      // 每个补充与首代共用同一角色额度；不另发一份。
+      if (limits.resources.steps < node.generation || limits.resources.calls < node.generation) throw unavailable();
+    }
+  } else if (!('templateId' in plan) || plan.templateId !== template.id || plan.templateVersion !== template.version
     || plan.nodes.some(node => !policy.roles[node.role]?.enabled
       || node.generation === 2 && (node.role === 'coordinator' || !policy.supplementsPerRole)
       || !node.required && !policy.roles[node.role].allowOptionalFailure)) throw invalid();
@@ -94,8 +158,8 @@ export function assertAiCollaborationPolicyPlan(policy: AiCollaborationPolicyCon
   // 不把已保留的节点再扣一次；实际用量与未决占用仍由原 Run、Gateway 同事务裁定。
   const calls = plan.nodes.length, professionals = calls - 1;
   const { resources, model } = policy;
-  if (policy.roles.coordinator.resources.steps < 2
-    || resources.total.steps < calls + 1 || resources.total.calls < calls
+  if (legacy && policy.roles.coordinator.resources.steps < 2
+    || resources.total.steps < calls + (legacy ? 1 : 0) || resources.total.calls < calls
     || resources.professionals.steps < professionals || resources.professionals.calls < professionals
     || model.maximumReservations < calls
     || model.total.unit === 'calls' && model.total.value < calls

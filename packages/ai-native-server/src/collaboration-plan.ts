@@ -8,8 +8,10 @@ import {
   type AiCollaborationPlanNode, type AiCollaborationPlanProposal
 } from '@rental-os/platform-contracts/ai-collaboration';
 import { requestFingerprint } from '@rental-os/platform-contracts/request-fingerprint';
-import { resolveCoreAiCollaborationTemplate, type CoreAiCollaborationSelection } from '@rental-os/core-contracts';
-import { CoreAiCollaborationReferenceSchema, type CoreAiCollaborationReference } from '@rental-os/core-contracts/ai';
+import { resolveCoreAiCollaborationTemplate, coreAiCollaborationTemplateReference, CoreReleaseVersionSchema,
+  type CoreAiCollaborationSelection } from '@rental-os/core-contracts';
+import { CORE_AI_CONTRIBUTION_VERSION, CoreAiCollaborationReferenceSchema, CoreAiCollaborationTemplateSchema,
+  type CoreAiCollaborationReference, type CoreAiCollaborationTemplate } from '@rental-os/core-contracts/ai';
 import { z } from 'zod';
 import { AiTaskRepositoryError } from './task-errors';
 
@@ -37,7 +39,7 @@ export type AiInstalledCollaborationPlan = AiCollaborationPlanV2<Reference>;
 export type AiInstalledCollaborationNode = AiCollaborationPlanNodeV2<Reference>;
 type Installed = Extract<CoreAiCollaborationSelection, { status: 'available' }>;
 export type AiCollaborationBinding = Readonly<{
-  reference: Reference; templateId: string; templateVersion: 2;
+  reference: Reference; providerVersion: string; templateId: string; templateVersion: 2;
 }>;
 const installations = new WeakMap<AiCollaborationBinding, () => Installed>();
 
@@ -55,7 +57,9 @@ export function bindAiCollaborationTemplate(registrations: Parameters<typeof res
   reference: Reference): AiCollaborationBinding {
   const selected = resolveCoreAiCollaborationTemplate(registrations, reference);
   if (selected?.status !== 'available') throw new AiTaskRepositoryError('AI_RESOURCE_UNAVAILABLE');
-  const binding = Object.freeze({ reference: selected.reference, templateId: scene(selected.reference), templateVersion: 2 as const });
+  const providerVersion = registrations.get(selected.reference.coreId)!.manifest.version;
+  const binding = Object.freeze({ reference: selected.reference, providerVersion,
+    templateId: scene(selected.reference), templateVersion: 2 as const });
   installations.set(binding, () => {
     if (resolveCoreAiCollaborationTemplate(registrations, binding.reference) !== selected)
       throw new AiTaskRepositoryError('AI_RESOURCE_UNAVAILABLE');
@@ -73,12 +77,21 @@ export function installedAiCollaboration(binding: AiCollaborationBinding): Insta
 type StoredTemplate = { templateId: string; templateVersion: number; policySnapshot?: unknown; policyHash?: string | null };
 /** 原账和已受权的历史读取不依赖当前安装。除首期准确版本外，缺原快照一律拒绝。 */
 export function aiCollaborationOriginalReference(root: StoredTemplate): Reference | undefined {
+  return originalTemplate(root)?.reference;
+}
+
+function originalTemplate(root: StoredTemplate) {
   if (root.templateId === template.id && root.templateVersion === template.version) return;
-  const policy = root.policySnapshot as { reference?: unknown } | null;
+  const policy = root.policySnapshot as { reference?: unknown; providerVersion?: unknown; template?: unknown } | null;
   const pin = CoreAiCollaborationReferenceSchema.safeParse(policy?.reference);
+  const definition = CoreAiCollaborationTemplateSchema.safeParse(policy?.template);
+  const providerVersion = CoreReleaseVersionSchema.safeParse(policy?.providerVersion);
   if (!pin.success || root.templateVersion !== 2 || root.templateId !== scene(pin.data)
+    || !definition.success || !providerVersion.success
+    || requestFingerprint(coreAiCollaborationTemplateReference({ coreId: pin.data.coreId,
+      implementationVersion: providerVersion.data, contractVersion: CORE_AI_CONTRIBUTION_VERSION }, definition.data)) !== requestFingerprint(pin.data)
     || !root.policyHash || root.policyHash !== requestFingerprint(policy)) throw conflict();
-  return Object.freeze(pin.data);
+  return { reference: Object.freeze(pin.data), definition: definition.data };
 }
 
 export function assertAiCollaborationTemplate(root: StoredTemplate, binding?: AiCollaborationBinding) {
@@ -301,10 +314,15 @@ export function prepareInstalledAiCollaborationPlan(input: {
   dispatchedNodes: ReadonlySet<string>;
   proposal: unknown;
 }): AiInstalledCollaborationPlan {
-  const { binding, rootBinding: { root, task }, currentPlan, dispatchedNodes } = input;
+  const { binding, rootBinding: { root } } = input;
   const { template: definition, reference } = installedAiCollaboration(binding);
   assertAiCollaborationTemplate(root, binding);
-  const rootKey = verifyAiCollaborationRootTask(root, task);
+  return buildInstalledPlan(input, definition, reference, verifyAiCollaborationRootTask(root, input.rootBinding.task));
+}
+
+function buildInstalledPlan(input: Omit<Parameters<typeof prepareInstalledAiCollaborationPlan>[0], 'binding'>,
+  definition: CoreAiCollaborationTemplate, reference: Reference, rootKey: string): AiInstalledCollaborationPlan {
+  const { rootBinding: { root }, currentPlan, dispatchedNodes } = input;
   const parsed = installedProposal.safeParse(input.proposal);
   if (!parsed.success || !locator.safeParse(root.id).success || root.mode !== 'multi' && root.mode !== 'single')
     throw invalid();
@@ -338,9 +356,9 @@ export function prepareInstalledAiCollaborationPlan(input: {
       dependsOn.push(previous);
     }
     for (const dependency of slot.dependsOn) {
+      if (slot.required && nodeId !== coordinator && !byRole.get(dependency)!.required) throw invalid();
       const members = generations.get(dependency);
       if (!members) continue;
-      if (slot.required && nodeId !== coordinator && !byRole.get(dependency)!.required) throw invalid();
       dependsOn.push(...members.values());
     }
     const hash = requestFingerprint([root.id, root.creationFingerprint, nodeId]);
@@ -361,4 +379,75 @@ export function prepareInstalledAiCollaborationPlan(input: {
   return Object.freeze({ contractVersion: AI_COLLABORATION_PLAN_V2, collaborationId: root.id, template: reference,
     mode: root.mode, revision: expectedRevision + 1,
     nodes: Object.freeze([...result.values()].sort((a, b) => a.nodeId < b.nodeId ? -1 : a.nodeId === b.nodeId ? 0 : 1)) });
+}
+
+export type AiCollaborationStoredPlan = AiCollaborationPlan | AiInstalledCollaborationPlan;
+type Material = Readonly<{ inputRevision: number; inputHash: string }>;
+type SavedNode = Material & { nodeId: string; taskKey: string; dispatchKey: string };
+export type AiCollaborationHistory = {
+  plans: readonly { revision: number; content: unknown; contentHash: string; nodes: readonly SavedNode[] }[];
+  dispatches: readonly (Material & { nodeId: string; taskId: string; planRevision: number; dispatchKey: string })[];
+};
+
+/** 读取前限制原作用域、协作行和数量。历史仅用于核对，不能提供新派发资格。 */
+export function aiCollaborationHistoryLimits(root: StoredTemplate) {
+  return originalTemplate(root) ? AI_COLLABORATION_V2_LIMITS : template.limits;
+}
+
+/** 逐版重建，只有在该版确已派发的节点才可证明下一版的补充分析。
+ * 返回已派发成员；核收全部成果还须检查 members.size === plan.nodes.length 并逐项复权。 */
+export function verifyAiCollaborationPlanHistory(input: {
+  root: Root & { planRevision: number };
+  task: RootTask & { sceneCode: string; sceneVersion: string };
+  saved: AiCollaborationHistory;
+}) {
+  const { root, task, saved } = input;
+  const original = originalTemplate(root), bounds = original ? AI_COLLABORATION_V2_LIMITS : template.limits;
+  const rootKey = verifyAiCollaborationRootTask(root, task);
+  if (task.sceneCode !== root.templateId || task.sceneVersion !== String(root.templateVersion)
+    || root.mode !== 'single' && root.mode !== 'multi' || saved.plans.length !== root.planRevision
+    || !saved.plans.length || saved.plans.length > bounds.revisions || saved.dispatches.length > bounds.nodes) throw conflict();
+  const dispatched = new Map(saved.dispatches.map(d => [d.nodeId, d]));
+  if (dispatched.size !== saved.dispatches.length) throw conflict();
+  const members = new Map<string, Material & { taskKey: string }>();
+  const dispatchedNodes = new Set<string>();
+  let plan: AiCollaborationStoredPlan | null = null;
+  for (const [index, version] of saved.plans.entries()) {
+    const stored = version.content as AiCollaborationStoredPlan;
+    if (version.revision !== index + 1 || !Array.isArray(stored?.nodes) || stored.nodes.length > bounds.nodes
+      || stored.nodes.some(node => !node) || requestFingerprint(stored) !== version.contentHash) throw conflict();
+    if (original) {
+      if (stored.contractVersion !== AI_COLLABORATION_PLAN_V2 || plan && plan.contractVersion !== stored.contractVersion)
+        throw conflict();
+      plan = buildInstalledPlan({ rootBinding: { root, task }, currentPlan: plan, dispatchedNodes,
+        proposal: { contractVersion: stored.contractVersion, expectedRevision: index,
+          nodes: stored.nodes.map(({ role, generation }) => ({ role, generation })) }
+      }, original.definition, original.reference, rootKey);
+    } else {
+      if (stored.contractVersion !== AI_COLLABORATION_PLAN_VERSION || plan && plan.contractVersion !== stored.contractVersion)
+        throw conflict();
+      plan = prepareAiCollaborationPlan({ rootBinding: { root, task }, collaborationId: root.id, rootCreationKey: root.creationKey,
+        mode: root.mode, currentPlan: plan, dispatchedNodes: dispatchedNodes as ReadonlySet<AiCollaborationNodeId>,
+        proposal: { contractVersion: stored.contractVersion, templateId: stored.templateId, templateVersion: stored.templateVersion,
+          expectedRevision: index, nodes: stored.nodes.map(({ role, roleVersion, generation, required, dependsOn }) =>
+            ({ role, roleVersion, generation, required, dependsOn })) } });
+    }
+    if (requestFingerprint(plan) !== version.contentHash || version.nodes.length !== plan.nodes.length) throw conflict();
+    const sources = new Map(version.nodes.map(n => [n.nodeId, n]));
+    for (const node of plan.nodes) {
+      const source = sources.get(node.nodeId), dispatch = dispatched.get(node.nodeId);
+      if (!source || source.taskKey !== node.taskKey || source.dispatchKey !== node.dispatchKey
+        || !Number.isSafeInteger(source.inputRevision) || source.inputRevision < 1
+        || !/^[a-f0-9]{64}$(?![\s\S])/u.test(source.inputHash)) throw conflict();
+      if (!dispatch || dispatch.planRevision > version.revision) continue;
+      if (dispatch.planRevision !== version.revision && !dispatchedNodes.has(node.nodeId)
+        || dispatch.dispatchKey !== node.dispatchKey || dispatch.inputRevision !== source.inputRevision
+        || dispatch.inputHash !== source.inputHash || (dispatch.taskId === task.id) !== (node.nodeId === coordinator)) throw conflict();
+      dispatchedNodes.add(node.nodeId);
+      if (version.revision === root.planRevision) members.set(dispatch.taskId,
+        { taskKey: node.taskKey, inputRevision: source.inputRevision, inputHash: source.inputHash });
+    }
+  }
+  if (!plan || dispatchedNodes.size !== dispatched.size || members.size !== dispatched.size) throw conflict();
+  return { plan, members };
 }

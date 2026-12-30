@@ -12,7 +12,7 @@ import {
   CoreBindingSchema, type CoreBinding, type CoreOperationReference, type CoreReadiness, type CoreRemovalAssessment, type CoreScopeReference
 } from "./lifecycle";
 export {
-  coreAiCollaborationSkill, coreAiCollaborationRoleReference,
+  coreAiCollaborationSkill, coreAiCollaborationRoleReference, coreAiCollaborationTemplateReference,
   listCoreAiCollaborationTemplates, resolveCoreAiCollaborationTemplate, type CoreAiCollaborationSelection,
 } from "./ai-collaboration-resolution";
 

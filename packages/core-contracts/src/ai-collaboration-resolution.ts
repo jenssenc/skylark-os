@@ -21,7 +21,8 @@ function digest(value: unknown): string {
   return crypto.createHash("sha256").update(payload).digest("hex");
 }
 
-const provider = ({ contractVersion, coreId, implementationVersion }: CoreAiContribution) =>
+type Provider = Pick<CoreAiContribution, "contractVersion" | "coreId" | "implementationVersion">;
+const provider = ({ contractVersion, coreId, implementationVersion }: Provider) =>
   ({ contractVersion, coreId, implementationVersion });
 const metadata = ({ inputSchema: _input, outputSchema: _output, ...declaration }: CoreAiCapability) => declaration;
 
@@ -50,6 +51,11 @@ export function coreAiCollaborationRoleReference(ai: CoreAiContribution, role: R
   const { schema: _schema, ...output } = role.output;
   return { coreId: ai.coreId, id: role.id, version: role.version,
     digest: digest({ ...provider(ai), role: { ...role, output } }) };
+}
+
+/** 原装配和历史复核共用摘要算法。引用本身不能作为当前登记。 */
+export function coreAiCollaborationTemplateReference(ai: Provider, template: CoreAiCollaborationTemplate): CoreAiCollaborationReference {
+  return { coreId: ai.coreId, id: template.id, version: template.version, digest: digest({ ...provider(ai), template }) };
 }
 
 interface FixedRole {
@@ -131,8 +137,7 @@ function bindTemplate(ai: CoreAiContribution, template: CoreAiCollaborationTempl
         return issue("nodes." + index + ".dependsOn." + at, "未开放交接或接收方不接受该成果版本");
     }
   }
-  const reference = Object.freeze({ coreId, id: template.id, version: template.version,
-    digest: digest({ ...provider(ai), template }) });
+  const reference = Object.freeze(coreAiCollaborationTemplateReference(ai, template));
   const base = { reference, template, executionGranted: false as const };
   if (missing.size) return Object.freeze({ ...base, status: "missing_provider", missingCoreIds: Object.freeze([...missing]) });
   return Object.freeze({ ...base, status: "available", nodes: Object.freeze([...nodes.values()]) });
