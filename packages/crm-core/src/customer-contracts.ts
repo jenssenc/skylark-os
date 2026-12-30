@@ -37,6 +37,9 @@ export const CrmTransportContractTimingSchema = z.object({
 export const CrmTransportChoiceSchema = z.object({ selection: renewalHash, internalNumber: z.string().trim().min(1).max(80),
   enterpriseId: z.string().uuid(), orderId: z.string().uuid(), orderRevision: CrmRevisionSchema, acceptedAt: transportTime,
   orderUpdatedAt: transportTime.optional(), contractTiming: CrmTransportContractTimingSchema.optional() }).strict();
+/** 风险数只来自每类至多五条已核权的原记录。零不能证明全合同无风险，旧提供方缺此观察时保持未知。 */
+const observedCount = z.number().int().min(0).max(5);
+export const CrmTransportObservedWindowSchema = z.object({ openIncidents: observedCount, disputedDeliveries: observedCount }).strict();
 export const CrmTransportSummarySchema = z.object({ selection: renewalHash, enterpriseId: z.string().uuid(), orderId: z.string().uuid(),
   orderRevision: CrmRevisionSchema, orderUpdatedAt: transportTime, acceptedAt: transportTime, mappingRevision: CrmRevisionSchema,
   incidentCoverage: coverage, openIncidents: transportCount, incidentState: z.enum(["open", "resolved"]).nullable(),
@@ -44,7 +47,8 @@ export const CrmTransportSummarySchema = z.object({ selection: renewalHash, ente
   incidentOccurredAt: transportTime.nullable(), incidentResolvedAt: transportTime.nullable(),
   deliveryCoverage: coverage, pendingDeliveries: transportCount, disputedDeliveries: transportCount,
   deliveryState: z.enum(["offered", "proxy_pending_verify", "proxy_disputed", "confirmed", "cancelled"]).nullable(),
-  signedAt: transportTime.nullable(), contractTiming: CrmTransportContractTimingSchema.optional()
+  signedAt: transportTime.nullable(), contractTiming: CrmTransportContractTimingSchema.optional(),
+  observedWindow: CrmTransportObservedWindowSchema.optional()
 }).strict();
 export const CrmTransportReviewSchema = z.object({ customerId: CrmIdSchema, revision: CrmRevisionSchema, observedAt: renewalTime,
   coverage, contracts: z.array(CrmTransportChoiceSchema).max(10), selected: CrmTransportSummarySchema.nullable() }).strict();

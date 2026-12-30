@@ -51,10 +51,16 @@ function TransportStatus({ summary: row }: { summary: Summary }) {
     delay: text("延误", "Delay"), loss: text("丢失", "Loss"), return: text("退回", "Return"), other: text("其他异常", "Other incident") };
   const delivery = { offered: text("待签收", "Offered"), confirmed: text("已签收", "Signed"), cancelled: text("已取消", "Cancelled"),
     proxy_pending_verify: text("代签待核验", "Proxy verification pending"), proxy_disputed: text("代签有争议", "Proxy disputed") };
-  const priority = row.incidentState === "open" || (row.openIncidents ?? 0) > 0 || row.deliveryState === "proxy_disputed" || (row.disputedDeliveries ?? 0) > 0;
+  const observed = row.observedWindow;
+  const priority = row.incidentState === "open" || (row.openIncidents ?? 0) > 0 || (observed?.openIncidents ?? 0) > 0
+    || row.deliveryState === "proxy_disputed" || (row.disputedDeliveries ?? 0) > 0 || (observed?.disputedDeliveries ?? 0) > 0;
   return <div className="crm-followup-item">
     {priority && <strong role="status">{text("有未解决异常或签收争议，先找履约负责人核实，再决定是否回访。",
       "An incident or signature dispute is open. Check with the service owner before follow-up.")}</strong>}
+    {observed ? <p>{text("本次可读窗口已见未结异常 ", "Open incidents observed in this readable window ")}{observed.openIncidents}
+      {" · "}{text("签收争议 ", "Signature disputes observed ")}{observed.disputedDeliveries}</p>
+      : <p>{text("当前读口未提供窗口风险观察，较早记录仍需回原服务核实。",
+      "This reader does not provide window risk observations. Check earlier records in the original service.")}</p>}
     {row.incidentCoverage === "partial" ? <p>{text("异常记录仅显示一部分，未结总数待核。", "Incident coverage is partial. The open count is unknown.")}</p>
       : <p>{text("未解决异常 ", "Open incidents ")}{row.openIncidents}</p>}
     {row.incidentCategory && row.incidentOccurredAt && <p>{text("最近更新的异常", "Last updated incident")} · {issue[row.incidentCategory]}
@@ -62,8 +68,8 @@ function TransportStatus({ summary: row }: { summary: Summary }) {
     {row.deliveryCoverage === "partial" ? <p>{text("签收记录仅显示一部分，待核与争议总数未知。", "Partial delivery records. Pending and dispute totals are unknown.")}</p>
       : <p>{text("待签收或核验 ", "Pending or under review ")}{row.pendingDeliveries} · {text("签收争议 ", "Disputed ")}{row.disputedDeliveries}</p>}
     {row.deliveryState && <p>{text("最近更新的签收记录", "Last updated delivery")} · {delivery[row.deliveryState]}{row.signedAt && " · " + time(row.signedAt, "UTC") + " · UTC"}</p>}
-    <p className="crm-uxd-note">{text("单批签收只对应这一批。客户是否认可处理结果，请查原沟通。",
-      "A signature covers one delivery. Check the conversation for customer acceptance of the resolution.")}</p>
+    <p className="crm-uxd-note">{text("窗口没有已见风险不证明全合同无风险。单批签收、原服务处理、投诉解决、客户认可与恢复成交分别核对，签收不能关闭投诉或证明业务恢复。",
+      "A window without observed risks does not establish a risk-free contract. Verify delivery, service handling, complaint resolution, customer acceptance and resumed trade separately.")}</p>
     <TransportLinks source={row} details />
   </div>;
 }
@@ -77,6 +83,8 @@ function Transport({ customer, scope }: Source) {
       <p className="crm-uxd-note">{text("观察时间", "Observed")} · {time(data.observedAt, "UTC")} · UTC · {data.coverage === "partial" ? text("仅部分可核实合同", "Partial contract coverage")
         : text("已关联且有权查看的确认合同", "Linked and accessible confirmed contracts")}</p>
       {!data.contracts.length && <p>{text("本次未读到可核对的合同，不能据此判断客户已停止发运。", "No contract was available. Shipping activity remains unknown.")}</p>}
+      <p className="crm-uxd-note">{text("当前名单没有可比期间和全部发运覆盖，销售沉默不能证明客户停运或成交恢复。",
+        "This list does not cover comparable periods or all shipments. Sales silence does not establish a shipping halt or resumed trade.")}</p>
       {selection && !data.contracts.some(row => row.selection === selection) && <p role="status">
         {text("原合同选择已失效，请按当前名单重新选择。", "The previous selection is no longer valid. Choose from the current list.")}</p>}
       {data.contracts.map(row => <article className="crm-followup-item" key={row.selection}>

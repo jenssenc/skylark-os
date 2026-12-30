@@ -11,6 +11,13 @@ import type { createCrmTransportReads } from "./multimodal-customer-link";
 type Transport<Tx extends PlatformCoreTransaction & AutomationIdentityTransaction> = NonNullable<ReturnType<typeof createCrmTransportReads<Tx>>>;
 const changed = () => new CrmError("revision_conflict", "客户或运输依据已变化，请重新选择合同");
 const unavailable = () => new ServiceUnavailableException("当前无法核实运输依据，请返回原业务核对");
+const observedFields = ["observedOpenIncidents", "observedDisputedDeliveries"] as const;
+function observedWindow(fields: Readonly<Record<string, unknown>>) {
+  const present = observedFields.filter(key => Object.hasOwn(fields, key));
+  if (!present.length) return undefined;
+  if (present.length !== observedFields.length) throw unavailable();
+  return { openIncidents: fields.observedOpenIncidents, disputedDeliveries: fields.observedDisputedDeliveries };
+}
 const timingFields = ["projectId", "projectConfigurationRevision", "projectScopeId", "projectScopeRevision", "segmentId",
   "projectScopeFromAt", "projectScopeUntilAt", "requestedArrivalAt", "promisedArrivalAt"] as const;
 function contractTiming(fields: Readonly<Record<string, unknown>>) {
@@ -56,12 +63,19 @@ export function createCustomerTransportReview<Tx extends PlatformCoreTransaction
         const summary = CrmTransportSummarySchema.safeParse({ selection, enterpriseId, orderId, orderRevision, orderUpdatedAt,
           acceptedAt, mappingRevision: mapping.revision, incidentCoverage, openIncidents, incidentState, incidentCategory,
           incidentOccurredAt, incidentResolvedAt, deliveryCoverage, pendingDeliveries, disputedDeliveries, deliveryState, signedAt,
-          contractTiming: contractTiming(source.fields) });
+          contractTiming: contractTiming(source.fields), observedWindow: observedWindow(source.fields) });
         if (!summary.success || (incidentCoverage === "complete") !== (openIncidents !== null)
           || (deliveryCoverage === "complete") !== (pendingDeliveries !== null)
           || (deliveryCoverage === "complete") !== (disputedDeliveries !== null)
           || (deliveryState === "confirmed") !== (signedAt !== null) || (incidentState === "resolved") !== (incidentResolvedAt !== null)
           || (incidentState === null) !== (incidentOccurredAt === null) || (incidentState === null) !== (incidentCategory === null)) throw unavailable();
+        const window = summary.data.observedWindow;
+        if (window && (incidentState === null && window.openIncidents !== 0
+          || deliveryState === null && window.disputedDeliveries !== 0
+          || incidentState === "open" && window.openIncidents === 0
+          || deliveryState === "proxy_disputed" && window.disputedDeliveries === 0
+          || incidentCoverage === "complete" && window.openIncidents !== openIncidents
+          || deliveryCoverage === "complete" && window.disputedDeliveries !== disputedDeliveries)) throw unavailable();
         selected = summary.data;
       }
       const result = CrmTransportReviewSchema.safeParse({ customerId, revision: expectedRevision, observedAt: new Date().toISOString(),

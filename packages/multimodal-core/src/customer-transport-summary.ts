@@ -12,6 +12,7 @@ export const transportSummaryFields = Object.freeze([
   "incidentCoverage", "openIncidents", "incidentId", "incidentRevision", "incidentState", "incidentCategory",
   "incidentOccurredAt", "incidentResolvedAt", "deliveryCoverage", "pendingDeliveries", "disputedDeliveries",
   "deliveryId", "deliveryRevision", "deliveryState", "signedAt", "recordsHash",
+  "observedOpenIncidents", "observedDisputedDeliveries",
   "projectId", "projectConfigurationRevision", "projectScopeId", "projectScopeRevision", "segmentId",
   "projectScopeFromAt", "projectScopeUntilAt", "requestedArrivalAt", "promisedArrivalAt"
 ] as const);
@@ -126,20 +127,23 @@ export async function customerTransportSummaryIn(service: TransportService,
     }
     return rows.length === total ? "complete" : "partial";
   };
-  // 原分页按修订时间、原号倒序。覆盖不足只报窗口中的最近修订，不推断未见记录已解决。
+  // 原分页按修订时间、原号倒序。已见风险取自逐条核权后的窗口，全量计数仍以完整覆盖为前提。
   const incidentCoverage = await read("incident"), deliveryCoverage = await read("delivery");
   const incident = incidents[0], delivery = deliveries[0];
+  const observedOpenIncidents = incidents.filter(item => item.state === "open").length;
+  const observedPendingDeliveries = deliveries.filter(item => item.state === "offered" || item.state === "proxy_pending_verify").length;
+  const observedDisputedDeliveries = deliveries.filter(item => item.state === "proxy_disputed").length;
   const version = ({ id, revision }: Incident | Delivery) => ({ id, revision });
   return { entityKind, orderId, orderRevision: order.revision, orderUpdatedAt: order.updatedAt, acceptedAt,
     // 原合同与已接受报价的时间分别投影。它们不能冒充当前运输预估或整单实际到货。
     ...originalContractFields(order),
-    incidentCoverage, openIncidents: incidentCoverage === "complete" ? incidents.filter(item => item.state === "open").length : null,
+    observedOpenIncidents, observedDisputedDeliveries,
+    incidentCoverage, openIncidents: incidentCoverage === "complete" ? observedOpenIncidents : null,
     incidentId: incident?.id ?? null, incidentRevision: incident?.revision ?? null, incidentState: incident?.state ?? null,
     incidentCategory: incident?.category ?? null, incidentOccurredAt: incident?.occurredAt ?? null,
     incidentResolvedAt: incident?.state === "resolved" ? incident.resolvedAt : null,
-    deliveryCoverage, pendingDeliveries: deliveryCoverage === "complete"
-      ? deliveries.filter(item => item.state === "offered" || item.state === "proxy_pending_verify").length : null,
-    disputedDeliveries: deliveryCoverage === "complete" ? deliveries.filter(item => item.state === "proxy_disputed").length : null,
+    deliveryCoverage, pendingDeliveries: deliveryCoverage === "complete" ? observedPendingDeliveries : null,
+    disputedDeliveries: deliveryCoverage === "complete" ? observedDisputedDeliveries : null,
     deliveryId: delivery?.id ?? null, deliveryRevision: delivery?.revision ?? null, deliveryState: delivery?.state ?? null,
     signedAt, recordsHash: requestFingerprint({ acceptance, incidents: incidents.map(version), deliveries: deliveries.map(version) })
   } satisfies Record<typeof transportSummaryFields[number], string | number | null>;
