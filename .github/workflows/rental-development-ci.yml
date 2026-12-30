@@ -409,6 +409,8 @@ jobs:
             password: process.env.SEED_PLATFORM_PASSWORD, database: process.env.DATABASE_URL
           }).catch(error => { console.error(error.name + ': ' + error.message); process.exitCode = 1; });
           SMOKE
+          # 保留监督器按本次子进程与部署锁确认的时间，健康检查仍按原入口独立计时。
+          grep -F '{"type":"zelo-source-api-ready","trigger":"initial"' "$task/api.log"
       - name: 核五端、四组 PG17 恢复和同版 API 与 Web 镜像登录
         env:
           RENTAL_WORKSPACE_VERIFY_IMAGES: '1'

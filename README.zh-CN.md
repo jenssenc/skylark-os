@@ -115,6 +115,8 @@ npm run dev                    # Web: http://127.0.0.1:5175 | API: http://127.0.
 
 [同仓准备器](scripts/dev-workspace.cjs)在普通开发收据中记录各组编译输入和产物摘要。处理器和内存充足时，首次准备可在依次生成三个宿主 Client 的同时编译平台合同和 Core 合同。其余编译组和已有收据的复用检查均等待三个 Client 就绪。CRM 和多式联运均需编译公共 AI 声明，普通宿主仍不启用选装 AI 运行入口。首次准备或旧收据无摘要时全量编译。后续启动和监听重建会复核源码、配置与依赖锁、Node 与 TypeScript、所选 Prisma Client 以及实际产物。某组失配时重编该组及下游。例如只改 CRM 服务端源码时，会重编 CRM 和组合 API。各组只核实际使用的配置继承链；选装配置和客户端 Markdown 仍进入完整源码快照与监听，不触发普通编译失效，其余客户端材料只影响原生客户端组。摘要核对逐件读取文件，打包仍独立保留字节快照。每次仍核全部选中包、迁移和部署锁。日志单列 Client 和输入核对的耗时，这段时间包含在编译与核对总耗时内。打包单独计时。固定发行和选装 AI 候选仍按各自流程独立构建。
 
+普通源码 API 完成监听并复核当前子进程、部署锁和编译输入后，输出 `zelo-source-api-ready`。`elapsedMs` 用单调时钟计时，首次从准备开始，重建从该批首个文件监听回调开始，含防抖、旧进程排空、编译、打包和启动。只在摘要复核中发现变更时，`t0` 标为 `input-recheck`，从这次复核起算。`startupMs` 单列等待子进程监听的时间。编辑器保存、健康请求及登录完成时间须另测。
+
 完成同仓 `npm run dev:prepare` 后，`npm run test:payment-provider-currency`、`npm run test:tenant-integration-default`、`npm run test:integration-connectivity` 和 `npm run test:saas-subscription` 分别核对收单币种、原商户与文件依赖、离线探针和订阅。
 
 `node --test tests/rental-coupling.test.cjs` 需要首父提交。[同仓检查](tests/rental-coupling.test.cjs)按文件与目标比较 Rental 公共表静态访问和旧 AI 兼容导入的增量，并核对公共平台与 AI Native 源码的反向导入、`tests/` 下的测试和夹具对退役宿主的直接依赖。模块导入检查只识别字面量路径。历史 Git 原件和独立组合夹具里的路径参数不代表当前宿主已通过回归。

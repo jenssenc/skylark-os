@@ -766,6 +766,7 @@ async function develop(command, selected, sourceStartupTimeoutMs) {
     console.log(`已核对固定候选：${directory}`);
     return;
   }
+  const preparationStartedAt = performance.now();
   const sourceSelection = sourceCoreSelection();
   if (command === 'admin') {
     dependencies();
@@ -775,9 +776,9 @@ async function develop(command, selected, sourceStartupTimeoutMs) {
   if (command !== 'admin') {
     const { inputs, signature } = sourceBuildInputs(sourceSelection);
     let attemptedInput = signature();
-    let timer, pending = false, busy = true;
+    let timer, changeObservedAt, pending = false, busy = true;
     const readSourceLockDigest = () => hash(require('./package-rental-host.cjs').readOrdinary(env.RENTAL_DEPLOYMENT_LOCK, 8 * 1024 * 1024));
-    async function startSourceApi(expectedInput) {
+    async function startSourceApi(expectedInput, timing) {
       sourceSelection.requireConfigurationUnchanged();
       const lockSha256 = readSourceLockDigest();
       // 可变源码收据不是固定运行上下文，只协商本次准备锁及同一应用的监听/关闭通道。
@@ -793,7 +794,13 @@ async function develop(command, selected, sourceStartupTimeoutMs) {
         pending = signature() !== expectedInput;
         if (candidateApis.get(child).shutdown !== 'graceful-v1')
           throw Error('普通源码 API 未确认原生命周期关闭通道，停止启动。');
+        // 监听回执只属于这一个子进程；后继源码、取消或过时进程不能成为本轮就绪证据。
+        if (pending || closing || apiProcess !== child || child.exitCode !== null || child.signalCode !== null || !child.connected) return;
+        changeObservedAt = undefined; // 已复核为同一输入的重复事件不遗留到下一次真实改动。
         console.log(`本次源码 API 已监听：${env.API_PROXY_TARGET}（启动等待 ${listening.elapsedMs} ms）`);
+        console.log(JSON.stringify({ type: 'zelo-source-api-ready', trigger: timing.trigger, clock: 'monotonic', t0: timing.t0,
+          elapsedMs: Math.round(performance.now() - timing.startedAt), startupMs: listening.elapsedMs,
+          supervisorPid: process.pid, pid: child.pid, port: Number(env.API_PORT), lockSha256, buildInputSha256: expectedInput }));
       } catch (error) {
         if (!closing) {
           const cooperative = candidateApis.get(child).shutdown === 'graceful-v1';
@@ -821,6 +828,9 @@ async function develop(command, selected, sourceStartupTimeoutMs) {
     async function rebuild() {
       if (closing) return;
       if (busy) { pending = true; return; }
+      const timing = { trigger: 'rebuild', startedAt: changeObservedAt ?? performance.now(),
+        t0: changeObservedAt === undefined ? 'input-recheck' : 'watch-observed' };
+      changeObservedAt = undefined;
       let input;
       try { input = signature(); }
       catch (error) { console.error('无法核定开发源码：' + error.message); return; }
@@ -838,7 +848,7 @@ async function develop(command, selected, sourceStartupTimeoutMs) {
         if (signature() !== input) { pending = true; return; }
         sourceSelection.requireConfigurationUnchanged();
         if (!closing) {
-          await startSourceApi(input);
+          await startSourceApi(input, timing);
           if (web && !pending && !closing) webProcess = startWeb();
         }
       }
@@ -848,7 +858,12 @@ async function develop(command, selected, sourceStartupTimeoutMs) {
     for (const input of inputs) {
       const source = path.join(root, input);
       if (!fs.existsSync(source) || watchers.some(w => w.source === source)) continue;
-      const watcher = fs.watch(source, { recursive: fs.statSync(source).isDirectory() }, () => { clearTimeout(timer); timer = setTimeout(() => void rebuild(), 500); });
+      const watcher = fs.watch(source, { recursive: fs.statSync(source).isDirectory() }, () => {
+        // T0 是本批首个监听回调的单调时刻，并非编辑器保存时间；含后续防抖、排空及完整准备。
+        // 没有监听事件而由摘要发现的后继输入另标 input-recheck，不补造观察时间。
+        changeObservedAt ??= performance.now();
+        clearTimeout(timer); timer = setTimeout(() => void rebuild(), 500);
+      });
       watcher.on('error', error => { console.error('开发源码监听失败：' + error.message); void shutdown(1); });
       watchers.push({ source, watcher });
     }
@@ -867,7 +882,7 @@ async function develop(command, selected, sourceStartupTimeoutMs) {
       if (!pending) {
         if (!prepared) throw Error('首次构建未完成，停止启动。');
         if (!fs.existsSync(receiptFile)) throw Error('源码准备未返回完整包收据，停止启动。');
-        await startSourceApi(attemptedInput);
+        await startSourceApi(attemptedInput, { trigger: 'initial', t0: 'preparation-start', startedAt: preparationStartedAt });
         if (web && !pending && !closing) webProcess = startWeb();
       }
     } finally { busy = false; }
