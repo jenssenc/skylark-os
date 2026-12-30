@@ -1,5 +1,5 @@
 /**
- * 已受控装配的 Core 服务端贡献；只暴露范围和生命周期接点，不统一业务命令。
+ * 核定受控装配的 Core 服务、生命周期及 AI 贡献，不统一业务命令。
  * 宿主负责身份、Core/成员授权和事务，Core 保留对象权限、业务规则及原收据。
  */
 import { z } from "zod";
@@ -7,9 +7,14 @@ import type { CoreManifest } from "./manifest";
 import type { CoreHostVersions, CoreCompatibilityIssue } from "./compatibility";
 import { checkCoreCombination } from "./compatibility";
 import { parseCoreAiContribution, type CoreAiContribution } from "./ai";
+import { bindCoreAiCollaborations } from "./ai-collaboration-resolution";
 import {
   CoreBindingSchema, type CoreBinding, type CoreOperationReference, type CoreReadiness, type CoreRemovalAssessment, type CoreScopeReference
 } from "./lifecycle";
+export {
+  coreAiCollaborationSkill, coreAiCollaborationRoleReference,
+  listCoreAiCollaborationTemplates, resolveCoreAiCollaborationTemplate, type CoreAiCollaborationSelection,
+} from "./ai-collaboration-resolution";
 
 /** 原认证服务给出的身份定位；这里没有权限数组，也不接受客户端自行构造作为认证。 */
 export interface CorePrincipal {
@@ -120,7 +125,12 @@ export function registerCoreServers(
     let parsedAi: CoreAiContribution | undefined;
     if (ai !== undefined) {
       try { parsedAi = parseCoreAiContribution(manifest, ai); }
-      catch { add("ai_contract", "ai", "AI贡献的版本、命名空间、权限、检查点或恢复声明不符合本Core合同"); }
+      catch (error) {
+        const problem = error instanceof z.ZodError && error.issues.find(item => item.path[0] === "collaboration");
+        if (problem) add("ai_contract", "ai." + problem.path.join("."),
+          problem.code === "custom" ? problem.message : "协作角色、模板或依赖字段不符合合同");
+        else add("ai_contract", "ai", "AI贡献的版本、命名空间、权限、检查点或恢复声明不符合本Core合同");
+      }
       // 宿主按岗位 ID 定位助手，技能则始终按 Core 和技能 ID 分别查找。
       parsedAi?.agentDirectory?.assistants.forEach(({ id }, index) => {
         const owner = assistantOwners.get(id);
@@ -131,5 +141,8 @@ export function registerCoreServers(
     checked.push(ai === undefined ? registration : { ...registration, ai: parsedAi });
   }
   if (issues.length) return { ok: false, issues };
-  return { ok: true, registrations: new Map(checked.map(item => [item.manifest.id, item])) };
+  const registered = new Map(checked.map(item => [item.manifest.id, item]));
+  bindCoreAiCollaborations(registered, issues);
+  if (issues.length) return { ok: false, issues };
+  return { ok: true, registrations: registered };
 }

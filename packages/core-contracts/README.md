@@ -94,6 +94,57 @@ export const agentDirectory = defineCoreAgentDirectory({
 
 管理接口装配与工具执行装配分别核收：仅注册贡献或成功保存企业配置，均不能证明对话持久化、原 Runner 调用前/恢复时检查、业务审批和真实成果已接通。Core 必须通过原工具注册提供实际实现；缺少生产者保持不可用。
 
+### 按提供方装配协作角色和模板
+
+单助手和无 AI 包可省略 [collaboration](src/ai-collaboration.ts)。原后台岗位 ID 仍全局唯一。协作角色和模板各自按 `coreId + id + version + digest` 查询，不同 Core 可以都有名为 `review` 的角色。同一 Core 的同一标识和版本只能声明一次。每个提供方最多 64 个角色和 64 套模板，每套最多 64 个节点。模板只有一个必需的负责人，专业节点沿无环依赖向其直接或间接交付。
+
+下面的服务端示例在已登记 `evaluate` 技能的 Core 增加两套模板。`source` 是外部提供方发布的固定角色引用和输出引用，即使暂未安装也保留在声明中。提供方须在角色的 `consumers` 中明确列出模板所属 Core 和接收方；接收方的 `accepts` 声明允许的成果引用。输出按提供方、标识、版本和结构摘要匹配；原 schema 随包固定，注册不会调用它。
+
+```ts
+import {
+  coreAiCollaborationSkill, coreAiCollaborationRoleReference,
+  type CoreManifest,
+} from "@rental-os/core-contracts";
+import {
+  parseCoreAiContribution, type CoreAiContribution, type CoreAiCollaboration, type CoreAiCollaborationReference,
+} from "@rental-os/core-contracts/ai";
+
+// base 已登记 evaluate 技能和所属岗位。schema 与摘要来自提供方发布的同一份成果合同。
+function contribute(manifest: CoreManifest, base: CoreAiContribution, assistantId: string,
+  source: { role: CoreAiCollaborationReference; output: CoreAiCollaborationReference },
+  output: CoreAiCollaboration["roles"][number]["output"]) {
+  const ai = parseCoreAiContribution(manifest, base);
+  const skill = coreAiCollaborationSkill(ai, {
+    coreId: ai.coreId, presetId: "evaluate", templateVersion: "1.0.0",
+  });
+  const read = skill.capabilities.find(item => item.effectLevel === "read"
+    && item.capability.id === ai.coreId + ".review.read" && item.capability.version === "1.0.0");
+  if (!read) throw new Error("缺少原读取能力");
+  const role: CoreAiCollaboration["roles"][number] = {
+    id: "review", version: "1.0.0", assistantId, preset: skill.preset, capabilities: [read],
+    purpose: "evaluate", scopeKind: "tenant", audiences: ["operator"], consumers: [], accepts: [source.output], output,
+  };
+  const lead = coreAiCollaborationRoleReference(ai, role);
+  const collaboration: CoreAiCollaboration = { version: 1, roles: [role], templates: [{
+    id: "review-case", version: "1.0.0", title: "核对申请", purpose: "evaluate", audience: "operator",
+    coordinator: "lead", maxConcurrent: 1, supplementsPerRole: 0,
+    nodes: [{ id: "lead", role: lead, required: true, dependsOn: [] }],
+  }, {
+    id: "review-with-check", version: "1.0.0", title: "联合核对", purpose: "evaluate", audience: "operator",
+    coordinator: "lead", maxConcurrent: 1, supplementsPerRole: 0,
+    nodes: [
+      { id: "lead", role: lead, required: true, dependsOn: ["check"] },
+      { id: "check", role: source.role, required: true, dependsOn: [] },
+    ],
+  }] };
+  return parseCoreAiContribution(manifest, { ...ai, collaboration });
+}
+```
+
+宿主经 [registerCoreServers](src/server.ts) 核定原贡献。用根出口 `listCoreAiCollaborationTemplates(catalogue.registrations)` 查询固定版本，再用 `resolveCoreAiCollaborationTemplate(catalogue.registrations, reference)` 解析原引用。单包预检及完整部署都允许提供方缺席：此时只有引用它的模板返回 `missing_provider` 和 `missingCoreIds`。本地缺项、已装角色错版、未开放交接、越界引用和循环依赖均拒绝登记。重新装配后按旧引用查不到时返回 `undefined`，不能替换成同名新版本。
+
+`available` 只表示这一版声明已配齐。`nodes[].capabilities` 是角色明确选中的原能力，`preset` 保留原技能约束和批准要求。每次执行仍须核对真实工具、企业配置、当前身份和对象权限；持久化动作须在本角色内保留原键和完整只读收据链。`executionGranted` 始终为 `false`。
+
 ## 单独取出底座源码
 
 已检出的维护者仓库可以从一个完整 Git 提交导出零 Core 源码包。先构建本包，再运行以下命令，将 `<完整SHA>` 替换为要交付的已提交版本。

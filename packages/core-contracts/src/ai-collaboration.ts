@@ -22,7 +22,9 @@ const node = z.object({
 
 const key = (value: { id: string; version: string }) => JSON.stringify([value.id, value.version]);
 const reference = (value: CoreAiCollaborationReference) => JSON.stringify([value.coreId, value.id, value.version]);
-const duplicates = <T>(items: T[], by: (value: T) => string) => new Set(items.map(by)).size !== items.length;
+function duplicates<T>(items: T[], by: (value: T) => string) {
+  return new Set(items.map(by)).size !== items.length;
+}
 const distinct = <T extends z.ZodType<string>>(schema: T, max: number, min = 0) =>
   z.array(schema).min(min).max(max).refine(values => new Set(values).size === values.length, "声明不能重复");
 
