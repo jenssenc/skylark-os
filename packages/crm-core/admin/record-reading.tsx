@@ -23,17 +23,20 @@ export function useLabels() {
       timeStyle: timeZone ? "long" : "short", ...(timeZone ? { timeZone } : {}) }) };
 }
 
-export function Reading<T>({ title, path, body, method = "post", schema, children, filters, scope, matches, unavailable, onUnavailable }: {
+export function Reading<T>({ title, path, body, method = "post", schema, children, filters, scope, matches, unavailable, onUnavailable, validUntil }: {
   scope?: string; matches?(data: T): boolean; unavailable?: ReactNode; onUnavailable?(): void;
+  /** 原来源可见期只收窄公共窗口。以请求开始的单调时钟计算，不受本机时钟偏差或传输耗时放宽。 */
+  validUntil?(data: T, startedAt: number): number;
   title: string; path: string; body?: object; method?: "post" | "get";
   schema: z.ZodType<T>; children(data: T): ReactNode; filters?: ReactNode;
 }) {
   const host = useCorePageHost(), { request, queryKey } = useCoreRequest(), { text } = useLabels();
   const query = useQuery({ queryKey: [...queryKey, "briefing", host.lifetimeKey, scope, method, path, body], retry: false, gcTime: 0,
     refetchOnMount: "always", refetchOnWindowFocus: "always", meta: { liveRefresh: false }, queryFn: async ({ signal }) => {
-      const deadline = performance.now() + ORIGINAL_TASK_DETAIL_READ_WINDOW_MS;
+      const startedAt = performance.now();
       const data = schema.parse(await request(path, { method, ...(method === "post" ? { data: body } : {}), signal, retryAuthentication: false }));
-      if ((matches && !matches(data)) || signal.aborted || !visible() || performance.now() >= deadline) throw new Error("CRM observation expired");
+      const deadline = Math.min(startedAt + ORIGINAL_TASK_DETAIL_READ_WINDOW_MS, validUntil?.(data, startedAt) ?? Infinity);
+      if ((matches && !matches(data)) || signal.aborted || !visible() || !(performance.now() < deadline)) throw new Error("CRM observation expired");
       return { data, deadline };
     } });
   const deadline = query.data?.deadline ?? Infinity;

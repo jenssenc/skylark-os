@@ -1,6 +1,6 @@
 /** 从当前客户或原事项分别核对业务与时间。每条来源独立刷新和撤下，
  * 同一项目、批次或区段及设备的正式关系未核明前，不拼单、不计算跨来源时间差。 */
-import { useCallback, useLayoutEffect, useState, useSyncExternalStore } from "react";
+import { useCallback, useLayoutEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { corePageKey, resolveCorePageLocation } from "@rental-os/core-contracts";
 import { Alert, Button, CorePage, useCorePageHost, useCoreSession } from "@rental-os/platform-admin/core";
 import { useAdminSession } from "@rental-os/platform-admin/runtime";
@@ -8,6 +8,7 @@ import { CrmCustomerSchema, CrmIdSchema, CrmRevisionSchema, CrmMatterPageSchema,
   CrmRenewalReviewSchema, CrmTransportReviewSchema, type CrmCustomer, type CrmTransportReview } from "@rental-os/crm-core/contracts";
 import { Reading, useLabels, subscribe, visible } from "./record-reading";
 import { CustomerRentalFollowup } from "./rental-followup";
+import type { RetainedRenewalSelection } from "./rental-renewal-evidence";
 import { LinkedBusiness, canReviewLinkedBusiness } from "./business-availability";
 import { MatterChoices } from "./linked-matter-choices";
 import { CustomerCommunicationReview, TransportServiceReview } from "./service-followup-review";
@@ -178,8 +179,11 @@ function Rental({ customer, scope }: Source) {
   </Reading>;
 }
 export function CustomerFulfilment({ customer, matterCheck = false }: { customer: CrmCustomer; matterCheck?: boolean }) {
-  const cores = useCoreSession(), host = useCorePageHost(), { text } = useLabels();
+  const cores = useCoreSession(), host = useCorePageHost(), session = useAdminSession(), { text } = useLabels();
   const active = useSyncExternalStore(subscribe, visible, () => false), [expanded, setExpanded] = useState(matterCheck);
+  // 隐藏/断线只保留本人当前客户的原号，恢复时分别重读。Rental授权或客户修订变化不丢CRM原键。
+  const locatorScope = JSON.stringify([host.lifetimeKey, customer.tenantId, customer.id, session.user?.id]);
+  const renewalSelection = useMemo<RetainedRenewalSelection>(() => ({ value: {} }), [locatorScope]);
   const rental = canReviewLinkedBusiness(cores.data, "rental_returns"), transport = canReviewLinkedBusiness(cores.data, "transport_contracts");
   if (!active) return null;
   const scope = (coreId: string) => JSON.stringify([host.lifetimeKey, customer.tenantId, customer.id, customer.revision,
@@ -202,9 +206,7 @@ export function CustomerFulfilment({ customer, matterCheck = false }: { customer
       {rental && <LinkedBusiness key={rentalKey} customer={customer} use="rental_returns" scope={rentalKey}>
         {availability => <Rental customer={customer} scope={availability} />}
       </LinkedBusiness>}
-      {rental && !cores.error && cores.isCurrent("rental") && <>
-        <CustomerRentalFollowup key={"followup:" + rentalKey} customer={customer} scope={rentalKey} />
-      </>}
+      <CustomerRentalFollowup key={"followup:" + scope("crm")} customer={customer} scope={scope("crm")} renewalSelection={renewalSelection} />
     </>}
   </section>;
 }

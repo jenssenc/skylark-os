@@ -7,6 +7,8 @@ import { Button } from "@rental-os/platform-admin/ui";
 import { CRM_CORE_ID, type CrmCustomer } from "@rental-os/crm-core/contracts";
 import { useLabels, visible } from "./record-reading";
 import { RentalServiceResults } from "./rental-service-review";
+import { RentalRenewalResults } from "./rental-renewal-review";
+import type { RetainedRenewalSelection } from "./rental-renewal-evidence";
 
 function OriginalPage({ pageId, customerId, children }: { pageId: string; customerId: string; children: ReactNode }) {
   const host = useCorePageHost(), cores = useCoreSession(), target = host.pages.get(corePageKey(CRM_CORE_ID, pageId));
@@ -21,8 +23,8 @@ function OriginalPage({ pageId, customerId, children }: { pageId: string; custom
   }}>{children}</Button>;
 }
 
-export function CustomerRentalFollowup({ customer, scope }: { customer: CrmCustomer; scope: string }) {
-  const { text, time } = useLabels(), host = useCorePageHost(), cores = useCoreSession();
+export function CustomerRentalFollowup({ customer, scope, renewalSelection }: { customer: CrmCustomer; scope: string; renewalSelection: RetainedRenewalSelection }) {
+  const { text } = useLabels(), host = useCorePageHost(), cores = useCoreSession();
   const timeline = host.pages.get(corePageKey(CRM_CORE_ID, "customer-timeline"));
   const canRead = cores.isCurrent(CRM_CORE_ID) && timeline && host.canAccess(CRM_CORE_ID, timeline.definition.permissions)
     && cores.canAccess(CRM_CORE_ID, timeline.definition.permissions);
@@ -39,6 +41,7 @@ export function CustomerRentalFollowup({ customer, scope }: { customer: CrmCusto
       <div className="crm-uxd-row-actions">
         <OriginalPage pageId="customer-tasks" customerId={customer.id}>{text("核对客户原待办", "Review original customer tasks")}</OriginalPage>
       </div>
+      <RentalRenewalResults customer={customer} scope={currentScope} retained={renewalSelection} />
       <h3 className="crm-uxd-card-title">{text("结算后的服务回访", "Post-settlement service follow-up")}</h3>
       <p>{text("原服务完成、服务记录登记及回访待办分别查原结果。规则须已发布且有效，原订单须已明确关联客户。规则和巡检同时到来时先核原工作，本页不发布规则、不新增记录或联系。完成时间不能证明账款结清，也不授予续租销售许可。",
         "Verify service completion, service registration and follow-up creation separately. The original rule must be published and valid, with an explicit customer link. Check existing work when a rule and watch coincide. This page publishes no rule, creates no record and contacts nobody. Completion time does not establish financial clearance or renewal marketing permission.")}</p>
