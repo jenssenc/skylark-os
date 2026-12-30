@@ -17,6 +17,7 @@ import {
 } from './capability-execution-channel';
 import { requestFingerprint } from '@rental-os/platform-contracts/request-fingerprint';
 import { isAiTaskPlanVersion, type AiTaskPlanVersionDraft } from '@rental-os/platform-contracts/ai-goal-plan';
+import type { AiGoalCriterionVerificationDraft } from '@rental-os/platform-contracts/ai-goal-verification';
 import type { AiTaskRunnerLease } from '@rental-os/platform-server/ai-runtime';
 import type { GuiBusinessObjectFingerprint, GuiTakeoverFenceCoordinator } from './gui-takeover-fence';
 
@@ -738,6 +739,8 @@ export type DeclaredDeliveryCriterion = Readonly<{
   criterionId: string;
   title: string;
   requiredKind: DeliveryCriterionKind;
+  /** Original source did not release a proof. No artificial evidenceRef. */
+  unverified?: Exclude<AiGoalCriterionVerificationDraft['state'], 'verified'>;
 }>;
 
 export type ObservedDeliveryEvidence = Readonly<{
@@ -750,10 +753,10 @@ export type ObservedDeliveryEvidence = Readonly<{
 
 export type LedgerSettlementEvidence = Readonly<{
   /** Gateway 财务单账（模型调用/额度），与任务步数/时长完全分账。 */
-  gatewayFinancialStatus: 'settled' | 'not_applicable_zero_calls' | 'pending_unknown' | 'unsettled';
+  gatewayFinancialStatus: 'settled' | 'not_applicable_zero_calls' | 'pending_unknown' | 'unsettled' | 'unavailable';
   gatewayLedgerRef?: string;
   /** Runner 任务累计资源账（steps/calls/ms/bytes），缺失绝不视作零消耗。 */
-  taskResourceStatus: 'recorded' | 'missing';
+  taskResourceStatus: 'recorded' | 'missing' | 'reserved' | 'pending_unknown';
   taskResourceSummary?: Readonly<{
     steps: number;
     calls: number;
@@ -805,18 +808,32 @@ export function evaluateThreeAxisDeliveryVerification(input: {
   evidences: readonly ObservedDeliveryEvidence[];
   ledger: LedgerSettlementEvidence;
   unresolvedUnknownOperationKeys?: readonly string[];
+  /** Outstanding original Task or accounting checks can only withhold completion. */
+  pendingChecks?: readonly string[];
 }): ThreeAxisDeliveryVerificationReport {
-  const evidenceByCriterion = new Map<string, ObservedDeliveryEvidence>();
-  for (const ev of input.evidences) {
-    if (ev.criterionId.trim() && ev.evidenceRef.trim()) {
-      evidenceByCriterion.set(ev.criterionId, ev);
-    }
-  }
-
   const items: CriterionVerificationItem[] = [];
-  const pendingReasons: string[] = [];
+  const pendingReasons: string[] = [...input.pendingChecks ?? []];
   const groundedLines: string[] = [];
   const verifiedBusinessReceiptRefs: string[] = [];
+
+  // A condition has one original source. Neither ordering nor a later success
+  // may cover a conflicting, stale or unresolved observation.
+  const present = (value: unknown): value is string => typeof value === 'string' && !!value.trim();
+  const declared = new Set<string>(), ambiguous = new Set<string>();
+  for (const { criterionId, title, requiredKind } of input.criteria) {
+    if (!present(criterionId) || !present(title) || declared.has(criterionId)
+      || !['analysis_artifact', 'saved_draft', 'todo_created', 'business_commit', 'external_terminal'].includes(requiredKind))
+      ambiguous.add(criterionId);
+    declared.add(criterionId);
+  }
+  const evidenceByCriterion = new Map<string, ObservedDeliveryEvidence>();
+  for (const ev of input.evidences) {
+    if (!declared.has(ev.criterionId)) { pendingReasons.push('存在无法绑定原条件的证据'); continue; }
+    if (evidenceByCriterion.has(ev.criterionId) || !present(ev.evidenceRef)
+      || !['verified', 'unknown', 'failed'].includes(ev.verificationState)) ambiguous.add(ev.criterionId);
+    evidenceByCriterion.set(ev.criterionId, ev);
+  }
+  if (!declared.size) pendingReasons.push('原目标尚无可核验的完成条件');
 
   let businessTotal = 0;
   let businessSatisfied = 0;
@@ -827,6 +844,25 @@ export function evaluateThreeAxisDeliveryVerification(input: {
     if (isBusinessAxis) businessTotal += 1;
 
     const ev = evidenceByCriterion.get(criterion.criterionId);
+    if (ambiguous.has(criterion.criterionId)) {
+      if (isBusinessAxis) businessUnknown += 1;
+      const explanation = '原条件或对应证据不唯一、缺少定位或状态无法核实，请核对原记录。';
+      items.push(Object.freeze({ criterionId: criterion.criterionId, title: criterion.title,
+        requiredKind: criterion.requiredKind, status: 'pending_verification', explanation }));
+      pendingReasons.push('条件 ' + criterion.criterionId + '：' + explanation);
+      continue;
+    }
+    if (criterion.unverified) {
+      const state = criterion.unverified;
+      if (isBusinessAxis && state === 'unknown') businessUnknown += 1;
+      const reason = { failed: '原操作失败', unknown: '结果未知，需核对原收据', stale: '原证据已失效',
+        pending: '等待原结果', unavailable: '缺少可核实的原证据' }[state];
+      const explanation = '「' + criterion.title + '」' + reason + '。';
+      items.push(Object.freeze({ criterionId: criterion.criterionId, title: criterion.title, requiredKind: criterion.requiredKind,
+        status: state === 'failed' ? 'failed' : state === 'unavailable' ? 'unsatisfied_missing' : 'pending_verification', explanation }));
+      pendingReasons.push(explanation);
+      continue;
+    }
     if (!ev) {
       items.push(Object.freeze({
         criterionId: criterion.criterionId,
@@ -907,38 +943,37 @@ export function evaluateThreeAxisDeliveryVerification(input: {
           ? 'complete'
           : 'partial';
 
-  const unknownOps = Object.freeze([...new Set((input.unresolvedUnknownOperationKeys ?? []).filter(k => k.trim()))]);
+  const keys = input.unresolvedUnknownOperationKeys ?? [];
+  if (!keys.every(present)) pendingReasons.push('未决操作缺少原键，需核对原记录');
+  const unknownOps = Object.freeze([...new Set(keys.filter(present))]);
   if (unknownOps.length > 0) {
     pendingReasons.push(`仍有 ${unknownOps.length} 笔在途未知操作待对账 (${unknownOps.join(', ')})`);
   }
 
-  const gatewayOk =
-    input.ledger.gatewayFinancialStatus === 'settled'
-    || input.ledger.gatewayFinancialStatus === 'not_applicable_zero_calls';
-  const taskResourceOk = input.ledger.taskResourceStatus === 'recorded';
-
-  let ledgerStatus: ThreeAxisDeliveryVerificationReport['axes']['ledgerSettlement']['status'];
-  if (gatewayOk && taskResourceOk) {
-    ledgerStatus = 'settled';
-    const ledgerRefNote = input.ledger.gatewayLedgerRef ? `，财务账凭证 ${input.ledger.gatewayLedgerRef}` : '';
-    const res = input.ledger.taskResourceSummary;
-    const resNote = res ? `，任务资源 ${res.steps} 步 / ${res.calls} 次调用 / ${res.totalMs}ms` : '';
-    groundedLines.push(`[已结清] 财务与任务资源账已核对${ledgerRefNote}${resNote}`);
-  } else if (input.ledger.gatewayFinancialStatus === 'pending_unknown') {
-    ledgerStatus = 'pending_unknown';
-    pendingReasons.push('Gateway 财务账仍有未知预占未结清');
-  } else {
-    ledgerStatus = 'unsettled';
-    if (!gatewayOk) pendingReasons.push(`Gateway 财务账未结清 (${input.ledger.gatewayFinancialStatus})`);
-    if (!taskResourceOk) pendingReasons.push('Task 累计资源账缺失（缺失不视作零消耗）');
+  const { gatewayFinancialStatus: gateway, gatewayLedgerRef, taskResourceStatus: task, taskResourceSummary: res } = input.ledger;
+  const taskResourceOk = task === 'recorded' && res && [res.steps, res.calls, res.totalMs, res.outputBytes]
+    .every(value => Number.isSafeInteger(value) && value >= 0);
+  // The Runner counts attempts, not financial units. A positive count rules
+  // out zero calls, but cannot by itself establish any amount or settlement.
+  const gatewayOk = present(gatewayLedgerRef) && (gateway === 'settled'
+    || gateway === 'not_applicable_zero_calls' && res?.calls === 0);
+  const ledgerStatus = gatewayOk && taskResourceOk ? 'settled'
+    : gateway === 'pending_unknown' || task === 'pending_unknown' ? 'pending_unknown' : 'unsettled';
+  if (ledgerStatus === 'settled' && res) {
+    const financial = gateway === 'settled' ? '财务账凭证 ' + gatewayLedgerRef : '原账确认无模型调用';
+    groundedLines.push('[已结清] ' + financial + '，任务资源 ' + res.steps + ' 步 / ' + res.calls + ' 次调用 / ' + res.totalMs + 'ms');
   }
+  if (!gatewayOk) pendingReasons.push(gateway === 'pending_unknown' ? 'Gateway 财务账仍有未知预占未结清'
+    : gateway === 'unsettled' ? 'Gateway 财务账尚未结清' : 'Gateway 原账凭证缺失或与调用记录不符');
+  if (!taskResourceOk) pendingReasons.push(task === 'reserved' || task === 'pending_unknown'
+    ? '任务资源仍有预占或待核用量' : '任务累计资源账缺失或无效，不能视作零消耗');
 
   let overallStatus: ThreeAxisDeliveryVerificationReport['overallStatus'];
   if (
     allCriteriaSatisfied
     && (businessStatus === 'complete' || businessStatus === 'not_applicable')
     && ledgerStatus === 'settled'
-    && unknownOps.length === 0
+    && pendingReasons.length === 0
   ) {
     overallStatus = 'delivered_verified';
   } else if (
@@ -967,9 +1002,10 @@ export function evaluateThreeAxisDeliveryVerification(input: {
       }),
       ledgerSettlement: Object.freeze({
         status: ledgerStatus,
-        gatewayFinancialStatus: input.ledger.gatewayFinancialStatus,
-        taskResourceStatus: input.ledger.taskResourceStatus,
-        gatewayLedgerRef: input.ledger.gatewayLedgerRef,
+        gatewayFinancialStatus: !gatewayOk && (gateway === 'settled' || gateway === 'not_applicable_zero_calls')
+          ? 'unavailable' : gateway,
+        taskResourceStatus: task === 'recorded' && !taskResourceOk ? 'missing' : task,
+        gatewayLedgerRef: present(gatewayLedgerRef) ? gatewayLedgerRef : undefined,
       }),
     }),
     unresolvedUnknownOperationKeys: unknownOps,

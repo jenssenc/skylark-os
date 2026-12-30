@@ -1,4 +1,4 @@
-/** Owner-scoped original Task list, snapshots, events and saved Run plans.
+/** Owner-scoped original Task list, snapshots, events, saved Run plans and delivery facts.
  * Current read actions and original persistence come from the selected host;
  * none of these observations can start, approve, re-plan or dispatch work. */
 import type { PrismaClient } from '@prisma/client';
@@ -17,7 +17,8 @@ import { aiTaskRunPlanSchema } from './runtime/runner/task-run-plan.repository';
 import { aiStepActionId } from './runtime/task-step-registration.repository';
 import { isAiBodyErasureMark } from './runtime/privacy/ai-body-storage.codec';
 import { AiTaskRepositoryError } from './task-errors';
-import { TaskGoalVerificationReader, type TaskGoalEvidenceSource, type TaskGoalVerificationDatabase } from './runtime/task-goal-verification.reader';
+import { TaskGoalVerificationReader, type TaskGoalEvidenceSource, type TaskGoalVerificationDatabase,
+  type TaskDeliveryEvidenceSource } from './runtime/task-goal-verification.reader';
 import type { AiTaskGoalVerificationReadDraft } from '@rental-os/platform-contracts/ai-goal-verification';
 
 export { aiTaskMetadataQuerySchema, type AiTaskListAuthority } from './runtime/ai-task-list.repository';
@@ -31,7 +32,8 @@ export { createTaskReadRelationManagement, readStoredTaskReadRelation, type Task
   from './runtime/task-read-relation.management';
 export { createExplicitTaskReadRelationPolicy, prepareExplicitTaskReadRelation, EXPLICIT_TASK_RELATION_PRODUCER } from './runtime/task-read-relation.policy';
 export { TaskGoalVerificationReader, type TaskGoalEvidenceSource, type TaskGoalEvidenceContext,
-  type TaskGoalVerificationDatabase } from './runtime/task-goal-verification.reader';
+  type TaskGoalVerificationDatabase, type TaskDeliveryEvidenceSource, type TaskDeliveryEvidence,
+  type TaskDeliveryObservation } from './runtime/task-goal-verification.reader';
 
 export type TaskPlanObservationDatabase = Pick<PrismaClient, '$transaction' | 'aiTask' | 'aiRun' | 'aiStep' | 'aiTaskRunPlan'>;
 export function hasTaskPlanObservationDatabase(db: Partial<TaskPlanObservationDatabase>): db is TaskPlanObservationDatabase {
@@ -170,7 +172,9 @@ export function createPublicTaskObservation(input: { db: TaskEventDatabase;
   /** Exact server-owned Core readers. This adds no HTTP route or execution permission. */
   verification?: { db: TaskGoalVerificationDatabase; sources: readonly TaskGoalEvidenceSource[];
     /** Recheck restricted inputs before the original artifact can serve as evidence. */
-    resultSources?: AiTaskResultSourceAuthority } }) {
+    resultSources?: AiTaskResultSourceAuthority;
+    /** Opt in to original usage and unresolved-effect checks for delivery() only. */
+    delivery?: TaskDeliveryEvidenceSource } }) {
   const { db, actions, list, resultKind } = input, clock = input.clock ?? (() => new Date());
   if (typeof actions?.resolve !== 'function' || typeof list !== 'function' || typeof resultKind !== 'function')
     throw new AiTaskRepositoryError('AI_ACCESS_DENIED');
@@ -186,7 +190,7 @@ export function createPublicTaskObservation(input: { db: TaskEventDatabase;
   const plans = input.planDb ? new TaskPlanObservationReader(input.planDb, access, clock) : undefined;
   if (input.verification && (!plans || !Object.is(input.verification.db, db))) throw new AiTaskRepositoryError('AI_RESOURCE_UNAVAILABLE');
   const verification = input.verification && plans ? new TaskGoalVerificationReader(input.verification.db, access,
-    query => plans.read(query), input.verification.sources, clock, input.verification.resultSources) : undefined;
+    query => plans.read(query), input.verification.sources, clock, input.verification.resultSources, input.verification.delivery) : undefined;
   return Object.freeze({ list: rows.readPage.bind(rows), snapshot: (query: unknown) => read.readSnapshot(query, true), events: read.readPage.bind(read),
     plans: (query: AiTaskPlanReadDraft) => {
       if (!plans) throw new AiTaskRepositoryError('AI_RESOURCE_UNAVAILABLE');
@@ -195,5 +199,9 @@ export function createPublicTaskObservation(input: { db: TaskEventDatabase;
     verification: (query: AiTaskGoalVerificationReadDraft, signal?: AbortSignal) => {
       if (!verification) throw new AiTaskRepositoryError('AI_RESOURCE_UNAVAILABLE');
       return verification.read(query, signal);
+    },
+    delivery: (query: AiTaskGoalVerificationReadDraft, signal?: AbortSignal) => {
+      if (!verification) throw new AiTaskRepositoryError('AI_RESOURCE_UNAVAILABLE');
+      return verification.readDelivery(query, signal);
     } });
 }

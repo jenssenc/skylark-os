@@ -259,6 +259,12 @@ Prisma 原来源的新写装配须提供 `currentRun`：原 Runner 持有的准�
 
 这些接点不自动装配宿主、计量或业务能力。实际 Core、原 Runner 与同事务参加者仍须配对验证；公共源码、类型和离线输入核验不代表真实宿主已接通或业务验收通过。
 
+**核对交付。** [createPublicTaskObservation](src/task-observation.ts) 的 `verification({ taskId }, signal)` 仍只核声明条件。要核整次交付，在原 `verification` 配置中注册 [TaskDeliveryEvidenceSource](src/runtime/task-goal-verification.reader.ts)，再调用 `delivery({ taskId }, signal)`。结果保留原条件报告，分别列出目标、原业务收据和账务状态。创建待办的收据只证明待办已建；若目标还要求续租或签收，缺外部终态证据会单列为待核。
+
+- `delivery.readOn(tx, context)` 由宿主在所选原库的同一读取事务中复核当前成员、来源及账务读权。返回原范围、任务、修订、游标和协作计划版本，分别列明 Gateway 原账、任务累计资源、未决操作所覆盖的完整任务集合。单任务使用原资源起始 Run，协作须含根任务和全部原派发成员。原账确认零调用也须有凭证；任务步数、调用数、活动时长、输出字节不能换算费用。
+- 未装账务来源、成员缺失、原账暂不可用或仍有占用时，保留独立获权的业务证据，不能判为全部交付。宿主须在撤权、换主体或版本冲突时抛出对应错误，不能返回空集合。公共层会在业务证据复读后重查原账、成员和未决状态，再核计划与读权。这是重复核对的只读结果，不保证跨来源原子快照。
+- `pendingStepIds` 仅定位原步骤，`unresolvedUnknownOperationKeys` 仅含获权的原业务键。报告不触发重试、补扣费、结账或任务流转。
+
 - [approval-persistence](src/approval-persistence.ts) 和 [runtime/public-approval-persistence](src/runtime/public-approval-persistence.ts) 复用原提案版本、批准、单次消费、CAS 与原收据。宿主提供原对象权限和同事务业务参加者。
 - [knowledge-persistence](src/knowledge-persistence.ts) 保留原知识版本、索引、来源 ACL、记忆与撤回规则。源文件及读取权威由宿主显式注入。
 - [platform-retention](src/platform-retention.ts) 和 [runtime/platform-retention-http](src/runtime/platform-retention-http.ts) 使用原删除账、正文保护与恢复屏障。观察保持只读，维护在原 Native 事务中末次核权；提交未知按原键读取。
