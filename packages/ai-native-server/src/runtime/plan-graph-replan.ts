@@ -80,6 +80,9 @@ export interface TaskCumulativeResourceSnapshot {
   readonly reservedCalls?: number;
   readonly reservedMs?: number;
   readonly reservedOutputBytes?: number;
+  /** Frozen original-ledger ceilings can be stricter than the GoalSpec. They
+   * constrain known new demand without changing usage or estimating effects. */
+  readonly originalLimits?: Readonly<Pick<AiTaskPlanLimitsDraft, 'maxSteps' | 'maxCalls' | 'maxTotalMs' | 'maxOutputBytes'>>;
 }
 
 export type PlanGraphGuardrailErrorCode =
@@ -202,14 +205,17 @@ function computeRemainingLimits(
   issues: PlanGraphGuardrailIssue[],
 ) {
   const held = [usage.reservedSteps ?? 0, usage.reservedCalls ?? 0, usage.reservedMs ?? 0, usage.reservedOutputBytes ?? 0];
-  const remainingSteps = limits.maxSteps - usage.completedSteps - held[0] - plannedCount;
-  const remainingCalls = limits.maxCalls - usage.usedCalls - held[1];
-  const remainingMs = limits.maxTotalMs - usage.elapsedMs - held[2];
-  const remainingOutputBytes = limits.maxOutputBytes - usage.outputBytes - held[3];
+  const original = usage.originalLimits ?? limits;
+  const remainingSteps = Math.min(limits.maxSteps, original.maxSteps) - usage.completedSteps - held[0] - plannedCount;
+  const remainingCalls = Math.min(limits.maxCalls, original.maxCalls) - usage.usedCalls - held[1];
+  const remainingMs = Math.min(limits.maxTotalMs, original.maxTotalMs) - usage.elapsedMs - held[2];
+  const remainingOutputBytes = Math.min(limits.maxOutputBytes, original.maxOutputBytes) - usage.outputBytes - held[3];
 
   if (
     [usage.completedSteps, usage.usedCalls, usage.elapsedMs, usage.outputBytes, usage.unresolvedUnknownCount, ...held]
       .some(value => !Number.isSafeInteger(value) || value < 0) ||
+    [original.maxSteps, original.maxCalls, original.maxTotalMs, original.maxOutputBytes]
+      .some(value => !Number.isSafeInteger(value) || value <= 0) ||
     remainingSteps < 0 ||
     remainingCalls < plannedCalls ||
     remainingMs <= 0 ||

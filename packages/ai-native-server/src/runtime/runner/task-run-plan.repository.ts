@@ -581,18 +581,27 @@ export class TaskRunPlanRepository<Database extends Db = Db> {
     // The original ledger reader validates plans with this module's schema.
     // Load it after schema initialization rather than creating an import cycle.
     const { readOriginalTaskResourceUsageOn } = await import('../../collaboration-resource-budget');
-    const usage = await readOriginalTaskResourceUsageOn(tx, { scopeId, taskId: lease.taskId,
-      runId: plan.goalPlan.goal.budgetCeiling.resourceOriginRunId });
+    const originKey = { scopeId, taskId: lease.taskId, runId: plan.goalPlan.goal.budgetCeiling.resourceOriginRunId };
+    const storedOrigin = await tx.aiTaskRunPlan.findUnique({ where: { scopeId_taskId_runId: originKey } });
+    const origin = aiTaskRunPlanSchema.safeParse(storedOrigin?.payload);
+    if (!storedOrigin || storedOrigin.scopeId !== scopeId || storedOrigin.taskId !== lease.taskId || storedOrigin.runId !== originKey.runId
+      || !origin.success || origin.data.taskId !== lease.taskId || origin.data.runId !== originKey.runId
+      || requestFingerprint(origin.data) !== storedOrigin.planHash) throw unavailable();
+    // The original Run can be stricter than the frozen GoalSpec. Replanning
+    // cannot expand any of its bounds and leave rejection to later admission.
+    if (Object.entries(origin.data.limits).some(([name, ceiling]) => plan.limits[name as keyof typeof plan.limits] > ceiling)) throw conflict();
+    const usage = await readOriginalTaskResourceUsageOn(tx, originKey);
     if (!usage) throw unavailable();
     const resource = (name: typeof usage[number]['resource']) => {
       const row = usage.find(item => item.resource === name);
       if (!row) throw unavailable();
-      return { used: row.consumed, held: row.reserved + row.pending };
+      return { limit: row.limit, used: row.consumed, held: row.reserved + row.pending };
     };
     const steps = resource('steps'), calls = resource('calls'), time = resource('active_ms'), output = resource('output_bytes');
     const checked = preparePartialReplan({ previous: previous.goalPlan, proposed: plan.goalPlan,
       observedStatuses: observations, catalogue: facts.catalogue, attestedCheckpoints: facts.attestedCheckpoints,
       revalidatedApprovalGates: facts.revalidatedApprovalGates, cumulativeUsage: { rootTaskId: lease.taskId,
+        originalLimits: { maxSteps: steps.limit, maxCalls: calls.limit, maxTotalMs: time.limit, maxOutputBytes: output.limit },
         completedSteps: steps.used, usedCalls: calls.used, elapsedMs: time.used, outputBytes: output.used,
         reservedSteps: steps.held, reservedCalls: calls.held, reservedMs: time.held, reservedOutputBytes: output.held,
         unresolvedUnknownCount: observations.filter(item => item.status === 'unknown').length } });
