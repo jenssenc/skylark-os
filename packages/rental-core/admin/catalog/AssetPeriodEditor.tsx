@@ -45,12 +45,18 @@ export function AssetPeriodEditor({ edit, disabled, onClose, submit, recovery }:
   const observedDay = businessDateKey(view.observedAt, view.timeZone);
   const currentMonth = observedDay.slice(0, 7);
   const priorPolicy = action === "depreciation" ? view.depreciation?.policies.at(-1) : undefined;
+  const startDate = Form.useWatch("startDate", form);
+  const showOpening = action === "depreciation" && startDate && startDate.slice(0, 7) === view.month
+    && startDate <= observedDay && view.activatedAt && startDate >= businessDateKey(view.activatedAt, view.timeZone);
+  // 只回显起始营业日已生效的最后一笔交接余额。旧预览缺交接投影时不以当前数量替代。
+  const lastHandover = showOpening && view.handovers?.filter(row => businessDateKey(row.handedOverAt, view.timeZone) <= startDate).at(-1);
+  const openingQuantity = lastHandover ? lastHandover.remainingQuantity : Array.isArray(view.handovers) ? view.quantity : undefined;
   const clock = new Intl.DateTimeFormat(locale, { timeZone: view.timeZone, dateStyle: "medium", timeStyle: "medium" });
   const at = (value: string) => clock.format(new Date(value));
   const ref = cost ?? payment?.source;
   const source: AssetCostReference | undefined = ref && { id: ref.id, kind: ref.kind, revision: ref.revision, classification: ref.classification };
   const editor = useOrderEditor({ form, identity: JSON.stringify([view.target, view.month, view.previewToken, action, source, payment?.id]), disabled,
-    onError: error => message.error(error instanceof Error ? error.message : t("请核对办理内容")),
+    onError: error => message.error(error instanceof Error ? t(error.message) : t("请核对办理内容")),
     onSave: async values => {
       if (action === "reverse" && !canReversePayment(edit.payment)) throw new Error(t("仅完整承接原付款时可冲回登记"));
       const input = assetPeriodCommand.safeParse({ ...values, action, month: view.month, previewToken: view.previewToken,
@@ -151,7 +157,11 @@ export function AssetPeriodEditor({ edit, disabled, onClose, submit, recovery }:
         <p>{t("按直线法和实际日历计提，管理折旧单独列示。")}</p>
         <Alert type="info" title={t("残值与减值请填写折旧起始日仍在册份额的合计金额。")}
           description={t("后续变更从新起始日承接在册净值。已交接份额按交接时的原政策核对。")}/>
-        {priorPolicy && <p>{t("前版折旧政策")} · {t("修订")} {priorPolicy.revision} · {priorPolicy.startDate} · {priorPolicy.timeZone}</p>}
+        {priorPolicy && <RecordFacts items={[
+          { key: "previous", label: t("前版折旧政策"), value: t("修订") + " " + priorPolicy.revision + " · " + priorPolicy.startDate + " · " + priorPolicy.timeZone },
+          { key: "capital", label: t("原资本化额"), value: priorPolicy.sourceCapital == null ? t("待核实")
+            : <OrderMoney value={priorPolicy.sourceCapital} currency={view.currency} /> }
+        ]} />}
         <Form.Item name="startDate" label={t("折旧起始日")} rules={[...required, { validator: async (_, value?: string) => {
           if (!value) return;
           if (value.slice(0, 7) !== view.month || value > observedDay || view.activatedAt && value < businessDateKey(view.activatedAt, view.timeZone))
@@ -161,6 +171,10 @@ export function AssetPeriodEditor({ edit, disabled, onClose, submit, recovery }:
         } }]} getValueFromEvent={(_, text) => text} getValueProps={value => ({ value: value ? dayjs(value) : null })}>
           <DatePicker format="YYYY-MM-DD" defaultPickerValue={dayjs(view.month + "-01")} />
         </Form.Item>
+        {showOpening && <RecordFacts items={[
+          { key: "opening", label: t("起点在册数量"), value: openingQuantity == null ? t("待核实") : openingQuantity + " " + view.unit },
+          ...(lastHandover ? [{ key: "exit", label: t("退出单号"), value: lastHandover.exitId + " · " + at(lastHandover.handedOverAt), wide: true }] : [])
+        ]} />}
         <Form.Item name="months" label={t("折旧月数")} rules={required}><InputNumber min={1} max={600} precision={0} changeOnBlur={false} /></Form.Item>
         <Form.Item name="residual" label={t("起点在册份额预计残值") + " (" + view.currency + ")"} rules={required}><InputNumber min={0} precision={2} changeOnBlur={false} /></Form.Item>
         <Form.Item name="impairment" label={t("起点在册份额减值") + " (" + view.currency + ")"} rules={required}><InputNumber min={0} precision={2} changeOnBlur={false} /></Form.Item>

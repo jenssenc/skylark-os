@@ -9,7 +9,7 @@ import { useLocale } from "@rental-os/platform-admin/locale";
 import { ActionButton, Alert, Button, ContentTransition, DataTableText, DatePicker, Input, ListFilterBar, ListFilterItem, RecordDetailStack,
   RecordFacts, Segmented, Select, Table, Tabs } from "@rental-os/platform-admin/ui";
 import { ASSET_PERIOD_ACTIONS, assetPeriodTarget, periodMonth, type AssetPeriodAction, type AssetPeriodCommand,
-  type AssetPeriodReceipt, type AssetPeriodTarget, type AssetPeriodView } from "@rental-os/rental-core";
+  type AssetPeriodReceipt, type AssetPeriodTarget, type AssetPeriodView, type AssetReportRow } from "@rental-os/rental-core";
 import { businessDateKey, isValidTimeZone } from "@rental-os/rental-core/business-day";
 import { useAssetOperation } from "./useAssetOperation";
 import { assetPeriodLocation, rentalAssetLocation, RENTAL_CATALOG_PAGES } from "./pages";
@@ -62,6 +62,13 @@ export function AssetAccountingPage(context: RentalCatalogPageContext) {
     next.delete("fromExit");
     next.delete("entry");
     next.delete("serviceMonth");
+    // 同月同口径内查看金额明细仍绑定汇总选中的关期版本，不能随核算项切换读到新调整。
+    const changedMonth = Object.hasOwn(patch, "month") && patch.month !== month;
+    const changedBasis = Object.hasOwn(patch, "tab") && patch.tab !== params.get("tab");
+    if (!target || changedMonth || changedBasis) {
+      next.delete("reportVersion");
+      next.delete("reportAt");
+    }
     for (const [key, value] of Object.entries(patch)) value ? next.set(key, value) : next.delete(key);
     setParams(next, { replace: true });
   };
@@ -105,7 +112,17 @@ function Accounting({ context, target, month, timeZone, params, change }: Props)
         throw new Error(t("经营范围已变化"));
       return result;
     } });
-  const view = !denied && mayRead() && query.isSuccess && !query.isPlaceholderData && query.fetchStatus === "idle" ? query.data : undefined;
+  const result = !denied && mayRead() && query.isSuccess && !query.isPlaceholderData && query.fetchStatus === "idle" ? query.data : undefined;
+  const fromReport = params.has("reportVersion") || params.has("reportAt");
+  const reportTab = params.get("tab");
+  const reportVersion = params.get("reportVersion"), reportAt = params.get("reportAt");
+  const snapshot = reportTab === "adjusted" ? result?.adjusted ?? result?.closed : result?.closed;
+  // 关期和调整版只能复读汇总当时选中的原版本。最新政策或新调整不能悄悄替换原金额。
+  const matchesReport = !fromReport || params.getAll("reportVersion").length === 1 && params.getAll("reportAt").length === 1
+    && (reportTab === "closed" || reportTab === "adjusted") && !!reportAt && Number.isFinite(Date.parse(reportAt))
+    && (reportVersion === "unclosed" ? !snapshot : !!snapshot && String(snapshot.version) === reportVersion
+      && Date.parse(snapshot.observedAt) === Date.parse(reportAt));
+  const view = matchesReport ? result : undefined;
   const live = useRef({ view, editing });
   live.current = { view, editing };
   const check = (expected: AssetPeriodView | undefined) => {
@@ -121,18 +138,25 @@ function Accounting({ context, target, month, timeZone, params, change }: Props)
   const utilization = params.get("view") === "utilization";
   const tab = utilization ? "utilization" : report ? "report" : "directory";
   const canReadTime = canReadUtilization(host);
-  const navigate = (subject?: AssetPeriodTarget, selectedMonth = month, tab?: string, metric?: string) => {
+  const navigate = (subject?: AssetPeriodTarget, selectedMonth = month, tab?: string, metric?: string,
+    snapshot?: Pick<AssetReportRow, "version" | "observedAt">) => {
     original.check();
     const next = new URLSearchParams(params);
     next.delete("fromOrder");
     next.delete("fromExit");
     next.delete("entry");
     next.delete("serviceMonth");
+    next.delete("reportVersion");
+    next.delete("reportAt");
     next.set("month", selectedMonth);
     if (tab) next.set("tab", tab);
     else next.delete("tab");
     if (metric) next.set("metric", metric);
     else next.delete("metric");
+    if (subject && snapshot && (tab === "closed" || tab === "adjusted")) {
+      next.set("reportVersion", snapshot.version === null ? "unclosed" : String(snapshot.version));
+      next.set("reportAt", snapshot.observedAt);
+    }
     if (subject && !report) next.set("type", subject.kind);
     const page = subject ? assetPeriodLocation(subject.kind, subject.id) : { coreId: "rental", pageId: RENTAL_CATALOG_PAGES.accounting.id };
     host.navigate(resolveCorePageLocation(host.pages, page) + "?" + next.toString());
@@ -170,7 +194,9 @@ function Accounting({ context, target, month, timeZone, params, change }: Props)
     const data = await original.protect(() => api.exportAssetPeriod(view.target, month, view.previewToken));
     check(view);
     if (!canExport() || !data.canExport || !same(view.target, data.target) || data.month !== month || data.previewToken !== view.previewToken
-      || data.revision !== view.revision || data.timeZone !== view.timeZone || data.startAt !== view.startAt || data.endAt !== view.endAt || data.currency !== view.currency)
+      || data.revision !== view.revision || data.timeZone !== view.timeZone || data.startAt !== view.startAt || data.endAt !== view.endAt || data.currency !== view.currency
+      || data.closed?.version !== view.closed?.version || data.closed?.observedAt !== view.closed?.observedAt
+      || data.adjusted?.version !== view.adjusted?.version || data.adjusted?.observedAt !== view.adjusted?.observedAt)
       throw new Error(t("期间预览已变化，请重新核对"));
     downloadAccounting(data);
   };
@@ -219,11 +245,13 @@ function Accounting({ context, target, month, timeZone, params, change }: Props)
       </ContentTransition>
       {target &&
         <QueryState loading={query.isFetching || query.isPending} error={query.error} onRetry={refresh}>
+          {result && !matchesReport && <Alert type="warning" title={t("汇总中的期间版本已变化，请返回期间汇总重新核对")}
+            action={<Button onClick={() => navigate()}>{t("返回期间汇总")}</Button>} />}
           {view && <RecordDetailStack>
             <RecordFacts items={[
               { key: "id", label: t(target.kind === "asset" ? "资产编号" : "经营批次"), value: view.target.id },
               { key: "place", label: t("地点"), value: view.locationId }, { key: "product", label: t("商品"), value: view.itemGroupId },
-              { key: "count", label: t("数量"), value: view.quantity + " " + view.unit }, { key: "currency", label: t("币种"), value: view.currency },
+              { key: "count", label: t("登记数量"), value: view.quantity + " " + view.unit }, { key: "currency", label: t("币种"), value: view.currency },
               { key: "window", label: t("经营期间"), value: at(view.startAt) + " — " + at(view.endAt) },
               { key: "at", label: t("截至时点"), value: at(view.observedAt) }, { key: "zone", label: t("时区"), value: view.timeZone },
               { key: "activated", label: t("启用时间"), value: at(view.activatedAt) }, { key: "exited", label: t("退出时间"), value: at(view.exitedAt) }

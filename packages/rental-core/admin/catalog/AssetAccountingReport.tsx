@@ -5,7 +5,7 @@ import dayjs from "dayjs";
 import { CoreList, useCorePageHost } from "@rental-os/platform-admin/core";
 import { useLocale } from "@rental-os/platform-admin/locale";
 import { ActionButton, Alert, Button, DataTableText, DatePicker, Input, ListFilterBar, ListFilterItem,
-  ListSection, RecordDetailStack, RecordFacts, Segmented, Select, Table, useCompactList } from "@rental-os/platform-admin/ui";
+  ListSection, RecordDetailStack, RecordDisclosure, RecordFacts, Segmented, Select, Table, useCompactList } from "@rental-os/platform-admin/ui";
 import { ASSET_REPORT_BASES, assetReportFilter, periodMonth, type AssetPeriodAmounts, type AssetPeriodTarget,
   type AssetReport, type AssetReportFilter, type AssetReportRow } from "@rental-os/rental-core";
 import { isValidTimeZone } from "@rental-os/rental-core/business-day";
@@ -15,12 +15,25 @@ import { accountingGap, accountingMetrics, gapLabels, reportBases as bases, repo
 import { downloadAccounting } from "./accounting-export";
 
 type Patch = Record<string, string | undefined>;
+const capacityFailures = [
+  "一次最多核对一百个经营对象，请按地点、型号或具体对象缩小范围",
+  "一次最多核对一千个经营对象，请按地点、型号或具体对象缩小范围",
+  "一次最多核对一千二百个对象月，请缩小范围",
+  "一次最多核对一万二千个对象月，请缩小范围"
+];
+function capacityFailure(error: unknown) {
+  const response = (error as { response?: { status?: number; data?: { message?: unknown } } })?.response;
+  if (response?.status !== undefined && response.status !== 409) return;
+  const message = response?.data?.message ?? (error instanceof Error ? error.message : undefined);
+  return typeof message === "string" && capacityFailures.includes(message) ? message : undefined;
+}
 type ReportProps = {
   context: RentalCatalogPageContext;
   month: string;
   params: URLSearchParams;
   change(patch: Patch): void;
-  navigate(target: AssetPeriodTarget, month: string, tab: string, metric?: keyof AssetPeriodAmounts): void;
+  navigate(target: AssetPeriodTarget, month: string, tab: string, metric?: keyof AssetPeriodAmounts,
+    snapshot?: Pick<AssetReportRow, "version" | "observedAt">): void;
   check(): void;
   protect<T>(request: () => Promise<T>): Promise<T>;
 };
@@ -90,6 +103,7 @@ export function AssetAccountingReport({ context, month, params, change, navigate
   const [expired, setExpired] = useState<AssetReport>();
   const result = applied && query.isSuccess && !query.isPlaceholderData && query.fetchStatus === "idle" ? query.data : undefined;
   const data = result === expired ? undefined : result;
+  const capacity = query.isError ? capacityFailure(query.error) : undefined;
   const current = useRef(data);
   useLayoutEffect(() => {
     current.current = data;
@@ -114,7 +128,9 @@ export function AssetAccountingReport({ context, month, params, change, navigate
   const open = (row: AssetReportRow, tab?: string, metric?: keyof AssetPeriodAmounts) => {
     check();
     if (!data || current.current !== data || !data.rows.includes(row)) return;
-    navigate(row.target, row.month, tab ?? (data.filter.basis === "current" ? "preview" : data.filter.basis), metric);
+    const selectedTab = tab ?? (data.filter.basis === "current" ? "preview" : data.filter.basis);
+    const snapshot = selectedTab === data.filter.basis && ["closed", "adjusted"].includes(selectedTab) ? row : undefined;
+    navigate(row.target, row.month, selectedTab, metric, snapshot);
   };
   const detailAmount = (row: AssetReportRow, metric: keyof AssetPeriodAmounts) => {
     const amount = row.amounts[metric];
@@ -167,7 +183,8 @@ export function AssetAccountingReport({ context, month, params, change, navigate
     {basis === "adjusted" && <p className="muted">{t("取最后一次调整版，无调整时取关期原版，未结月份列为待核。")}</p>}
     {result && expired === result && <Alert type="warning" title={t("请重新读取汇总后再导出")} action={
       <ActionButton label={t("刷新")} onAction={async () => { await query.refetch({ throwOnError: true }); setExpired(undefined); }} />} />}
-    {query.isError && applied && <p className="muted">{t("一次最多核对100个对象和1200个对象月，可按月份、地点、型号或对象编号缩小范围。")}</p>}
+    {applied && capacity && <Alert type="warning" title={t(capacity)}
+      description={t("可按月份、地点、型号或对象编号缩小范围后重新查询。")} />}
     {data && <>
       <ListSection title={t("全筛选汇总")} extra={data.canExport && has("asset.profit", "export") &&
         <ActionButton variant="secondary" label={t("导出全部明细")} onAction={download} />}>
@@ -182,7 +199,7 @@ export function AssetAccountingReport({ context, month, params, change, navigate
           { key: "product", label: t("当前型号"), value: itemGroupId ? product(itemGroupId) : t("全部型号") },
           { key: "gap", label: t("待核原因"), value: gap ? t(gap === "any" ? "仅看待核" : accountingGap(gap)) : t("全部完整度") }
         ]} />
-        {!!data.groups.length && <ReportGroups report={data} />}
+        {!!data.groups.length && <ReportGroups report={data} compact={compact} />}
       </ListSection>
       {!!data.gaps.length && <ListSection title={t("按待核原因筛选前的对象月数")}>
         {data.gaps.map(item => <Button key={item.code} type="link" onClick={() => apply({ gap: item.code })}>
@@ -226,9 +243,25 @@ function money(amount: number | null, currency: string) {
   return amount == null ? "—" : <OrderMoney value={amount} currency={currency} />;
 }
 
-function ReportGroups({ report }: { report: AssetReport }) {
+function ReportGroups({ report, compact }: { report: AssetReport; compact: boolean }) {
   const { t } = useLocale();
+  const details = (group: AssetReport["groups"][number]) => <RecordFacts items={Object.entries(accountingMetrics).map(([key, label]) => ({
+    key, label: t(label), value: money(group.amounts[key as keyof AssetPeriodAmounts], group.currency)
+  }))} />;
   return <Table dataSource={report.groups} rowKey={group => group.currency + "/" + group.taxBasis} pagination={false}
+    compactRow={compact ? group => <RecordDetailStack>
+      <RecordFacts items={[
+        { key: "currency", label: t("币种"), value: group.currency },
+        { key: "tax", label: t("税口径"), value: t(taxes[group.taxBasis]) },
+        { key: "targets", label: t("对象数"), value: group.targets },
+        { key: "periods", label: t("对象月数"), value: group.periods },
+        { key: "incomplete", label: t("待核对象月数"), value: group.incomplete },
+        ...(["rent", "contribution", "afterDepreciation", "netCash"] as const).map(key => ({
+          key, label: t(accountingMetrics[key]), value: money(group.amounts[key], group.currency)
+        }))
+      ]} />
+      <RecordDisclosure title={t("核对全部金额")}>{details(group)}</RecordDisclosure>
+    </RecordDetailStack> : undefined}
     scroll={{ x: "max-content" }} columns={[
       { title: t("币种"), dataIndex: "currency" }, { title: t("税口径"), render: (_, row) => t(taxes[row.taxBasis]) },
       { title: t("对象数"), dataIndex: "targets" }, { title: t("对象月数"), dataIndex: "periods" },
@@ -237,7 +270,5 @@ function ReportGroups({ report }: { report: AssetReport }) {
       { title: t("经营贡献"), render: (_, group) => money(group.amounts.contribution, group.currency) },
       { title: t("折旧后贡献"), render: (_, group) => money(group.amounts.afterDepreciation, group.currency) },
       { title: t("经营净现金贡献"), render: (_, group) => money(group.amounts.netCash, group.currency) }
-    ]} expandable={{ expandedRowRender: group => <RecordFacts items={Object.entries(accountingMetrics).map(([key, label]) => ({
-      key, label: t(label), value: money(group.amounts[key as keyof AssetPeriodAmounts], group.currency)
-    }))} /> }} />;
+    ]} expandable={compact ? undefined : { expandedRowRender: details }} />;
 }

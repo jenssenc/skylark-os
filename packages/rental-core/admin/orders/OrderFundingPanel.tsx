@@ -8,7 +8,10 @@ import styles from "./OrderDetail.module.css";
 
 const instruments: Record<RentalFundingInstrument, string> = { rental: "租金与费用", deposit: "押金", preauthorization: "预授权" };
 const actionLabels: Record<RentalFundingAction, string> = { initiate: "发起", append: "追加", capture: "抵扣", refund: "退款", release: "释放", fail: "记录失败" };
-const methods: Record<RentalOfflinePaymentMethod, string> = { offline_cash: "线下现金", offline_transfer: "线下转账" };
+export const fundingPaymentMethodLabels: Record<RentalOfflinePaymentMethod, string> = { offline_cash: "线下现金", offline_transfer: "线下转账" };
+export const fundingProviderLabels: Record<RentalFundingEvent["provider"], string> = {
+  mock: "模拟", offline: "线下确认", alipay: "支付宝", wechat_pay: "微信支付", stripe: "Stripe"
+};
 
 /** Three independent server ledgers. No net-paid, due or security target is
  * reconstructed here; pending extensions retain their separate server field. */
@@ -42,12 +45,12 @@ export function OrderFundingPanel({ order, funding, loading, error, refresh, dep
         { title: t("发生时间"), dataIndex: "at", render: value => value && Number.isFinite(Date.parse(String(value))) ? new Date(String(value)).toLocaleString() : "—" },
         { title: t("账户"), dataIndex: "instrument", render: value => t(instruments[value as RentalFundingInstrument]) },
         { title: t("动作"), dataIndex: "action", render: (value, row) => t(row.instrument === "preauthorization" && value === "initiate" ? "冻结" : row.instrument === "preauthorization" && value === "capture" ? "转扣" : row.instrument === "deposit" && value === "initiate" ? "收取" : actionLabels[value as RentalFundingAction]) },
-        { title: t("方式"), dataIndex: "paymentMethod", render: value => value ? t(methods[value as RentalOfflinePaymentMethod]) : "—" },
+        { title: t("方式"), dataIndex: "paymentMethod", render: value => value ? t(fundingPaymentMethodLabels[value as RentalOfflinePaymentMethod]) : "—" },
         { title: t("金额"), dataIndex: "amount", align: "right", render: value => <OrderMoney value={value} currency={order.currency} /> },
         { title: t("事件后余额"), dataIndex: "balanceAfter", align: "right", render: value => <OrderMoney value={value} currency={order.currency} /> },
         { title: t("原资金流水号"), dataIndex: "id", render: id => <span className={styles.location}>{id}</span> },
         { title: t("原因"), dataIndex: "reason" },
-        { title: t("来源"), dataIndex: "provider", render: value => t(({ mock: "模拟", offline: "线下确认", alipay: "支付宝", wechat_pay: "微信支付", stripe: "Stripe" } as Record<string, string>)[String(value)] ?? "待核对") },
+        { title: t("来源"), dataIndex: "provider", render: value => t(fundingProviderLabels[value as RentalFundingEvent["provider"]] ?? "待核对") },
         { title: t("状态"), render: (_, row) => row.action === "fail" ? <span>{t("失败")} · {row.failureCode ?? "—"}</span> : t(row.provider === "mock" ? "模拟记录" : "已记录") },
       ]} />
       <p className={styles.note}>{t("按发生时间倒序；押金和预授权仅在抵扣或转扣后计入已付。")}</p>

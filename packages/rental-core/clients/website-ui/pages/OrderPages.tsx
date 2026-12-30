@@ -13,7 +13,7 @@ import { validId } from "../waitlist/entry";
 import { Breadcrumbs, PageHeading } from "../components/PageHeader";
 import { LoadingState, PageState } from "../components/PageState";
 import { useSite } from "../SiteContext";
-import { orderStatusLabel } from "../i18n";
+import { allocationStatusLabel, orderStatusLabel } from "../i18n";
 import { useAuth } from "../AuthContext";
 import { AuthError, captureCustomerHostSession, sessionApi, waitlistApi } from "../data/authClient";
 import { siteRepository } from "../data/siteRepository";
@@ -63,6 +63,7 @@ export function OrdersPage() {
   useEffect(() => {
     setPage(1);
     setSearch("");
+    setOpening(undefined);
   }, [identity]);
   useEffect(() => {
     let cancelled = false;
@@ -165,7 +166,7 @@ export function OrdersPage() {
       if (!remote || event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
       event.preventDefault();
       if (transfer.switching || !rowsOwner || rowsOwner !== identity || !order.workspaceCode) return;
-      setOpening(order.id);
+      setOpening(to);
       if (await transfer.enter(order.workspaceCode, rowsOwner)) navigate(to);
     };
     return { to, onClick, "aria-disabled": transfer.switching };
@@ -266,12 +267,12 @@ export function OrdersPage() {
                     </div>
                   </div>
                   <div className="reservation-card-actions">
-                    {opening === order.id && transfer.error && <p role="alert">{transfer.error}</p>}
-                    {order.workspaceCode && !transfer.switching && opening === order.id && transfer.error && (
-                      <Link className="button button-outline" to={href(orderLoginPath(order.id, order.workspaceCode, true))}>
+                    {order.workspaceCode && transfer.error && opening === href(orderPath(order.id, order.workspaceCode)) && <>
+                      <p role="alert">{transfer.error}</p>
+                      {!transfer.switching && <Link className="button button-outline" to={href(orderLoginPath(order.id, order.workspaceCode, true))}>
                         {en ? "Sign in again and return" : "重新登录并返回原单"}
-                      </Link>
-                    )}
+                      </Link>}
+                    </>}
                     <Link
                       className="button button-outline"
                       {...orderLink(order)}
@@ -557,6 +558,11 @@ function OrderDetail() {
     snapshot?.cover || currentProduct?.cover || "/media/image-unavailable.svg";
   const currency = remote ? order?.currency : (demo?.currency ?? "CNY");
   const facts = order ? customerOrderFacts(order, orderId ?? "") : null;
+  const orderLines = new Map(order?.lines.map(line => [line.id, line]) ?? []);
+  const allocations = order?.allocations;
+  const verifiedAllocations = Array.isArray(allocations)
+    && new Set(allocations.map(row => row.id)).size === allocations.length
+    && allocations.every(row => row.id && orderLines.has(row.orderLineId) && Number.isSafeInteger(row.quantity) && row.quantity > 0);
   // 同一担保要求可能同时投影为费用行和订单汇总。只合并同类型、同金额的单行，保留多笔或有差异的原始明细。
   const charges = order?.chargeLines.filter(line => {
     if (line.type !== "deposit" && line.type !== "preauthorization") return true;
@@ -688,8 +694,12 @@ function OrderDetail() {
                     </div>
                     <div>
                       <dt>{t("endDate")}</dt>
-                      <dd>{date(order.effectiveEndAt || order.endAt)}</dd>
+                      <dd>{date(order.endAt)}</dd>
                     </div>
+                    {order.effectiveEndAt && order.effectiveEndAt !== order.endAt && <div>
+                      <dt>{en ? "Current agreed return" : "现约定归还"}</dt>
+                      <dd>{date(order.effectiveEndAt)}</dd>
+                    </div>}
                   </dl>
                 </section>
                 <section className="order-section">
@@ -731,6 +741,18 @@ function OrderDetail() {
                       </div>
                     )}
                   </dl>
+                </section>
+                <section className="order-section">
+                  <h2><Receipt aria-hidden="true" />{en ? "Fulfillment records" : "原单履约记录"}</h2>
+                  {verifiedAllocations && allocations.length > 0 ? <dl className="spec-list">
+                    {allocations.map(row => <div key={row.id}>
+                      <dt>{orderLines.get(row.orderLineId)!.itemGroupName} × {row.quantity}</dt>
+                      <dd>{allocationStatusLabel(row.status, language)}{row.assetNo && " · " + row.assetNo}</dd>
+                    </div>)}
+                  </dl> : <p>{verifiedAllocations
+                    ? (en ? "No fulfillment allocations yet." : "尚无履约分配。")
+                    : (en ? "Fulfillment records are pending verification." : "履约明细待核实。")}</p>}
+                  <p>{en ? "Actual collection and return times are pending verification." : "实际领取与归还时刻待核实。"}</p>
                 </section>
                 {facts && (
                   <details className="original-order-facts">

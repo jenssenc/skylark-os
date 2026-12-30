@@ -11,6 +11,8 @@ import { RENTAL_CATALOG_PAGES } from "./pages";
 import { useAssetOperation } from "./useAssetOperation";
 
 export const returnActions = { handover: "关联实物退回", refund: "关联采购退款" };
+/** 业务拒绝由原收据提示。表单和核对按钮仍需收到拒绝，避免显示保存成功。 */
+export class PurchaseReturnRejected extends Error {}
 type Reference = { action: PurchaseReturnAction; claimId: string; operationId: string; expectedRevision: number };
 const uuid = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i;
 function parseReference(value: unknown) {
@@ -26,10 +28,14 @@ export function usePurchaseAccess(context: RentalCatalogPageContext) {
   const read = () => !!context.scopeKey && context.currentScopeKey() === context.scopeKey
     && host.canAccess("rental", RENTAL_CATALOG_PAGES.acquisitionDetail.permissions)
     && host.canAccess("rental", RENTAL_CATALOG_PAGES.exitDetail.permissions);
+  const has = (resource: string, action: string) => host.canAccess("rental", [{ resource, action }]);
+  const readRefunds = () => read() && host.canAccess("rental", RENTAL_CATALOG_PAGES.period.permissions)
+    && has("asset.cost", "view") && (has("asset.exit", "view") || has("asset.exit", "cash"))
+    && (has("finance", "view") || has("finance", "reconcile"));
   const write = (claim: PurchaseReturnClaim, action: PurchaseReturnAction) => read() && (action === "handover"
-    ? claim.handovers.canLink && host.canAccess("rental", [{ resource: "asset.acquisition", action: "confirm" }])
-    : !!claim.refunds?.canLink && host.canAccess("rental", [{ resource: "asset.cost", action: "payment" }]));
-  return { read, write };
+    ? claim.handovers.canLink && has("asset.acquisition", "confirm")
+    : readRefunds() && !!claim.refunds?.canLink && has("asset.cost", "payment"));
+  return { read, readRefunds, write };
 }
 
 export function usePurchaseReturnOperation(context: RentalCatalogPageContext) {
@@ -50,6 +56,7 @@ export function usePurchaseReturnOperation(context: RentalCatalogPageContext) {
     if (result.status === "rejected") message.warning(t(result.message));
     else message.success(t("已追加采购退回关联") + " · " + result.id);
     await cache.invalidateQueries({ queryKey });
+    if (result.status === "rejected") throw new PurchaseReturnRejected(t(result.message));
   };
   const submit = async (claim: PurchaseReturnClaim, data: PurchaseReturnCommand, current: () => boolean) => {
     const { action, operationId, expectedRevision } = data;

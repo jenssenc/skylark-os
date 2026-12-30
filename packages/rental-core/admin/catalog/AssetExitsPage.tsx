@@ -29,10 +29,15 @@ function parseExit(value: unknown) {
 export function AssetExitsPage(context: RentalCatalogPageContext) {
   const { exitId } = useParams(), [params, setParams] = useSearchParams(), { t } = useLocale();
   const listParams = new URLSearchParams(params);
-  const entry = params.get("cashEntry");
-  if (exitId) listParams.delete("cashEntry");
+  const entry = params.get("cashEntry"), returned = params.get("returnEntryId");
+  // 流水定位只筛选已获权的退出详情，不能作为清单或服务端筛选条件。
+  if (exitId) {
+    listParams.delete("cashEntry");
+    listParams.delete("returnEntryId");
+  }
   const filters = AssetExitListQuerySchema.safeParse(Object.fromEntries(listParams));
-  if (!filters.success || new Set(params.keys()).size !== params.size || exitId && !uuid.test(exitId) || entry !== null && !uuid.test(entry))
+  if (!filters.success || new Set(params.keys()).size !== params.size || exitId && !uuid.test(exitId)
+    || entry !== null && !uuid.test(entry) || returned !== null && (!filters.data.claimId || entry !== null || !uuid.test(returned)))
     return <CorePage title={t("资产退出")}><Alert type="warning" title={t("资产退出筛选无效")}
     action={<Button onClick={() => setParams({})}>{t("清空筛选")}</Button>} /></CorePage>;
   return <Exits key={JSON.stringify([context.scopeKey, exitId, filters.data])} context={context} exitId={exitId} filters={filters.data} />;
@@ -142,6 +147,7 @@ function Exits({ context, exitId, filters }: { context: RentalCatalogPageContext
     original.check();
     const next = new URLSearchParams(params);
     next.delete("cashEntry");
+    next.delete("returnEntryId");
     if (originalReceipt) { next.delete("claimId"); next.delete("asOf"); }
     host.navigate(resolveCorePageLocation(host.pages, assetExitLocation(id)) + (next.size ? "?" + next.toString() : ""));
   };
@@ -150,6 +156,7 @@ function Exits({ context, exitId, filters }: { context: RentalCatalogPageContext
     if (busy || editing) return;
     const next = new URLSearchParams(params);
     next.delete("after");
+    if ("claimId" in patch || "asOf" in patch) next.delete("returnEntryId");
     for (const [key, value] of Object.entries(patch)) value ? next.set(key, value) : next.delete(key);
     setParams(next, { replace: true });
   };

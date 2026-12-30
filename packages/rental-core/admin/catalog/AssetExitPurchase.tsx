@@ -1,10 +1,11 @@
 /** 退出详情中的原接收、退回和退款核对。办理回到原凭证，待核结果沿采购原操作读取。 */
 import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useSearchParams } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { CorePageLocation } from "@rental-os/core-contracts";
-import { QueryState, useCorePageHost } from "@rental-os/platform-admin/core";
+import { QueryState } from "@rental-os/platform-admin/core";
 import { useLocale } from "@rental-os/platform-admin/locale";
-import { Alert, DataTableStatus, DataTableText, ListSection, RecordDetailStack, RecordFacts, Select, Table } from "@rental-os/platform-admin/ui";
+import { Alert, Button, DataTableStatus, DataTableText, ListSection, RecordDetailStack, RecordFacts, Select, Table } from "@rental-os/platform-admin/ui";
 import { exitPurchaseRefunds, type AssetExitOrigin, type AssetExitView, type PurchaseRefund } from "@rental-os/rental-core";
 import { businessDateKey } from "@rental-os/rental-core/business-day";
 import { OrderMoney } from "../orders/OrderDetailSummary";
@@ -25,9 +26,11 @@ export function AssetExitPurchase({ context, view, at, link, compact }: Props) {
   const cache = useQueryClient();
   const work = usePurchaseReturnOperation(context);
   const { record, historical, purchaseHandover } = view;
+  const [params, setParams] = useSearchParams();
+  const focus = params.get("returnEntryId"), claimId = params.get("claimId");
   const sources = view.origins?.filter(row => row.purchase) ?? [];
   const [selection, select] = useState(historical ? undefined : work.pending?.claimId);
-  const origin = sources.find(row => row.claimId === selection) ?? sources[0];
+  const origin = claimId ? sources.find(row => row.claimId === claimId) : sources.find(row => row.claimId === selection) ?? sources[0];
   const purchase = origin?.purchase;
   const pending = work.pending?.claimId;
   const pendingHere = !historical && sources.some(row => row.claimId === pending);
@@ -39,15 +42,26 @@ export function AssetExitPurchase({ context, view, at, link, compact }: Props) {
     }
     recovering.current = pendingHere || recovering.current && work.busy;
   }, [cache, context.scopeKey, record.id, pendingHere, pending, work.busy, work.blocked]);
-  if (!work.read() || !purchase || !origin || !record.disposition) return null;
+  if (!work.read()) return null;
   if (work.denied) return historical ? null : work.recovery;
+  const clear = <Button disabled={work.busy} onClick={() => {
+    work.check();
+    const next = new URLSearchParams(params);
+    next.delete("returnEntryId");
+    setParams(next, { replace: true });
+  }}>{t("清除退回定位")}</Button>;
+  // 份额读口包含其它退出单的历史。只接纳当前交接下的原关联编号。
+  const entries = focus ? purchase?.entries.filter(row => row.id === focus && row.exitId === record.id
+    && row.physicalId === record.disposition?.sourceId && row.exitRevision === record.disposition.revision) : purchase?.entries;
+  if (focus && entries?.length !== 1) return <Alert type="warning" title={t("当前无法核对这笔实物退回")} action={clear} />;
+  if (!purchase || !origin || !record.disposition || !entries) return null;
   const units = (quantity: number) => quantity + " " + record.source.unit;
   const openClaim = link({ coreId: "rental", pageId: RENTAL_CATALOG_PAGES.acquisitionDetail.id,
-    params: { acquisitionId: origin.acquisitionId } }, t("核对接收份额"), { returnClaimId: origin.claimId });
-  const exit = (id: string) => {
-    if (id === record.id) return id;
+    params: { acquisitionId: origin.acquisitionId } }, t("核对接收份额"), { returnClaimId: origin.claimId, ...(focus && { returnEntryId: focus }) });
+  const exit = (id: string, returnEntryId: string | null) => {
+    if (id === record.id && returnEntryId === focus) return id;
     const action = link(assetExitLocation(id), compact ? t("查看详情") : id,
-      { claimId: origin.claimId, ...(historical && { asOf: view.observedAt }) });
+      { claimId: origin.claimId, ...(returnEntryId && { returnEntryId }), ...(historical && { asOf: view.observedAt }) });
     return compact ? <>{id} {action}</> : action ?? id;
   };
   return <RecordDetailStack>
@@ -60,7 +74,7 @@ export function AssetExitPurchase({ context, view, at, link, compact }: Props) {
         ...(purchaseHandover.availableQuantity === null ? [] : [{ key: "available", label: t("本次最多可关联"),
           value: units(purchaseHandover.availableQuantity) }])
       ]} />}
-      {sources.length > 1 && <Select aria-label={t("原接收份额")} value={origin.claimId} onChange={select} disabled={work.busy}
+      {!claimId && sources.length > 1 && <Select aria-label={t("原接收份额")} value={origin.claimId} onChange={select} disabled={work.busy}
         options={sources.map(row => ({ value: row.claimId, label: [row.sourceReference, row.supplierName, row.claimId].join(" · ") }))} />}
       <RecordFacts items={[
         { key: "line", label: t("凭证行"), value: origin.sourceReference + " · " + origin.lineId },
@@ -75,13 +89,15 @@ export function AssetExitPurchase({ context, view, at, link, compact }: Props) {
       ]} />
       {purchase.options && purchase.options.length > 0 && <>
         <p>{t("按供应方和原交接凭据核对，每笔可关联数量以原接收和拆并份额为限。")}</p>
-        {purchase.options.map(row => <div key={row.rootId ?? "asset"}>
+        {purchase.options.length > 1 && <p>{t("各根份额共用同一交接余量，请逐笔核对可关联数量。")}</p>}
+        {purchase.options.map(row => <div key={"option:" + (row.rootId ?? "asset")}>
           {row.rootId ?? t("单件资产")} · {t("本次最多可关联")} {units(row.availableQuantity)}
         </div>)}
       </>}
-      {purchase.entries.length > 0 && <Table rowKey="id" dataSource={purchase.entries} pagination={{ pageSize: 10 }} scroll={{ x: "max-content" }}
+      {focus && <Alert type="info" title={t("已定位本次退回，汇总仍按原范围显示")} description={focus} action={clear} />}
+      {entries.length > 0 && <Table key={focus ?? origin.claimId} rowKey="id" dataSource={entries} pagination={{ pageSize: 10 }} scroll={{ x: "max-content" }}
         compactRow={compact ? row => <RecordFacts items={[
-          { key: "exit", label: t("退出单"), value: exit(row.exitId), wide: true },
+          { key: "exit", label: t("退出单"), value: exit(row.exitId, row.id), wide: true },
           { key: "revision", label: t("原交接修订"), value: row.exitRevision }, { key: "qty", label: t("退回数量"), value: units(row.quantity) },
           { key: "recipient", label: t("接收方"), value: row.recipient },
           { key: "place", label: t("地点"), value: row.targetLocationId ? row.locationId + " → " + row.targetLocationId : row.locationId },
@@ -91,7 +107,7 @@ export function AssetExitPurchase({ context, view, at, link, compact }: Props) {
           { key: "version", label: t("关联修订"), value: row.revision }, { key: "document", label: t("原凭证修订"), value: row.acquisitionRevision },
           { key: "operation", label: t("原操作号"), value: row.operationId, wide: true }
         ]} /> : undefined} columns={[
-        { title: t("退出单"), render: (_, row) => <DataTableText primary={exit(row.exitId)} secondary={t("原交接修订") + " " + row.exitRevision} /> },
+        { title: t("退出单"), render: (_, row) => <DataTableText primary={exit(row.exitId, row.id)} secondary={t("原交接修订") + " " + row.exitRevision} /> },
         { title: t("退回数量"), render: (_, row) => units(row.quantity) },
         { title: t("接收方"), render: (_, row) => <DataTableText primary={row.recipient}
           secondary={row.targetLocationId ? row.locationId + " → " + row.targetLocationId : row.locationId} /> },
@@ -107,13 +123,10 @@ export function AssetExitPurchase({ context, view, at, link, compact }: Props) {
 }
 
 function ExitRefunds({ context, view, at, link, origin, work, exit, compact }: Props & {
-  origin: AssetExitOrigin; work: ReturnType<typeof usePurchaseReturnOperation>; exit(id: string): ReactNode;
+  origin: AssetExitOrigin; work: ReturnType<typeof usePurchaseReturnOperation>; exit(id: string, returnEntryId: string | null): ReactNode;
 }) {
-  const host = useCorePageHost(), { t } = useLocale();
-  const has = (resource: string, action: string) => host.canAccess("rental", [{ resource, action }]);
-  const readable = () => work.read() && host.canAccess("rental", RENTAL_CATALOG_PAGES.period.permissions)
-    && has("asset.cost", "view") && (has("asset.exit", "view") || has("asset.exit", "cash"))
-    && (has("finance", "view") || has("finance", "reconcile"));
+  const { t } = useLocale();
+  const readable = work.readRefunds;
   const { claimId } = origin;
   const read = useQuery({ queryKey: [...work.queryKey, "exit-refunds", view.record.id, claimId, view.observedAt, view.historical],
     enabled: readable(), retry: false, gcTime: 0, refetchOnMount: "always", meta: { liveRefresh: false },
@@ -141,7 +154,7 @@ function ExitRefunds({ context, view, at, link, origin, work, exit, compact }: P
       {rows === null && <Alert type="info" title={t("原资金凭证待核对")} />}
       {rows && <Table rowKey="id" dataSource={rows} pagination={{ pageSize: 10 }} scroll={{ x: "max-content" }}
         compactRow={compact ? row => <RecordFacts items={[
-          { key: "physical", label: t("对应实物退回"), wide: true, value: row.exitId ? <>{exit(row.exitId)}<div>{row.returnId}</div></>
+          { key: "physical", label: t("对应实物退回"), wide: true, value: row.exitId ? <>{exit(row.exitId, row.returnId)}<div>{row.returnId}</div></>
             : <DataTableStatus variant="soft" tone="neutral">{t("仅退款")}</DataTableStatus> },
           { key: "amount", label: t("退款金额"), value: <OrderMoney value={row.refund.amount} currency={row.refund.currency} /> },
           { key: "time", label: t("发生时间"), value: at(row.refund.occurredAt) },
@@ -151,7 +164,7 @@ function ExitRefunds({ context, view, at, link, origin, work, exit, compact }: P
           { key: "operation", label: t("原操作号"), value: row.operationId, wide: true }
         ]} /> : undefined} columns={[
         { title: t("对应实物退回"), render: (_, row) => row.exitId
-          ? <DataTableText primary={exit(row.exitId)} secondary={row.returnId} />
+          ? <DataTableText primary={exit(row.exitId, row.returnId)} secondary={row.returnId} />
           : <DataTableStatus variant="soft" tone="neutral">{t("仅退款")}</DataTableStatus> },
         { title: t("退款金额"), render: (_, row) => <OrderMoney value={row.refund.amount} currency={row.refund.currency} /> },
         { title: t("原退款凭证"), render: (_, row) => <DataTableText primary={period(row.refund, false)} secondary={at(row.refund.occurredAt)} /> },

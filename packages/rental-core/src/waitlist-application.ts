@@ -63,22 +63,24 @@ export function createWaitlistApplication(input: Sources, entitlement: RentalInd
         // 原投递 fence 已按 retry_due_notifications 锁定同一工作区并复核配置。
         // 再核停新、部署、租期和绑定；不能在配置读取期间把执行器换成另一作业。
         await authority.assertParentCurrent({ ...scope, ...scan, jobId: scan.id }, tx);
-        const [entry] = await tx.$queryRaw<Array<{ intentId: string; customerId: string; revision: number; approvedBy: string; supply: number; observedAt: Date; expiresAt: Date;
+        const [entry] = await tx.$queryRaw<Array<{ intentId: string; customerId: string; revision: number; approvedBy: string; supply: number; observedAt: Date; expiresAt: Date; expired: boolean;
           result: WaitlistMatch & { priceSequence?: number; carrierDigest?: string | null }; previewSource: string; present: boolean; policy: unknown; providerTemplateCode: string;
           body: string; variableSchema: Record<string,unknown> }>>(sql`
           SELECT p."intentId",p."customerId",p.revision,p."approvedBy",p.supply,p."expiresAt",o."observedAt",o.result,p."previewSource",t."providerTemplateCode",t.body,t."variableSchema",
+            p."expiresAt"<=(clock_timestamp() AT TIME ZONE 'UTC') AS expired,
             s.settings ? 'waitlist' AS present,s.settings->'waitlist' AS policy FROM rental_waitlist_opportunities p
           JOIN rental_waitlist_observations o ON ${waitNoticeObservation}
           JOIN rental_notification_templates t ON t."tenantId"=p."tenantId" AND t."workspaceId"=p."workspaceId"
           JOIN rental_tenant_business_settings s ON s."tenantId"=p."tenantId" AND s."workspaceId"=p."workspaceId"
           WHERE p."tenantId"=${tenantId} AND p."workspaceId"=${workspaceId} AND p.id=${id} AND p."logId"=${log.id}
             AND p."dispatchedAt" IS NULL AND p.reason IS NULL
-            AND p."expiresAt">(clock_timestamp() AT TIME ZONE 'UTC') AND t.id=${log.templateId} AND t.version=${log.templateVersion}
+            AND t.id=${log.templateId} AND t.version=${log.templateVersion}
             AND t."eventCode"=${waitEvent} AND t.channel='sms' AND t.status='enabled' AND length(trim(t."providerTemplateCode"))>0
             AND jsonb_typeof(t."variableSchema")='object'
             AND s.settings->'notifications'->'enabledEvents' ? ${waitEvent} AND s.settings->'notifications'->'editableChannels' ? 'sms'
           FOR SHARE OF t,s`);
         if (!entry?.approvedBy) return "notice_unavailable";
+        if (entry.expired) return "opportunity_expired";
         const variableKeys = waitSmsKeys(entry.body, entry.variableSchema);
         if (!variableKeys) return "notice_unavailable";
         const policy = storedWaitPolicy(entry.present ? entry.policy : undefined);

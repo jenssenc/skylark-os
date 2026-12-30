@@ -1373,10 +1373,19 @@ export class RentalBusinessFactRepository<TTransaction extends RentalBusinessFac
         // 复权、双桶限频、机会和原任务状态共同提交。限频等待不算派发，也不消耗尝试次数。
         if (!current.recipientFingerprint) return skip({ reason: "contact_unavailable" });
         const rate = await this.reserveSmsRate(tenantId, workspaceId, current.recipientFingerprint, new Date().toISOString(), tx);
-        if (!rate.allowed) return skip({ retryAt: rate.retryAt });
-        const won = await tx.$executeRaw(sql`UPDATE rental_waitlist_opportunities SET "dispatchedAt"=(clock_timestamp() AT TIME ZONE 'UTC')
+        if (!rate.allowed) {
+          // 双桶的下一窗口可能比本次机会更晚。只在仍有有效时间时等待，不能延期或另排一条提醒。
+          return Date.parse(rate.retryAt) < decision.channel.expiresAt.getTime()
+            ? skip({ retryAt: rate.retryAt }) : skip({ reason: "frequency_limited" });
+        }
+        // 复权和限频可能等锁。沿同一个数据库毫秒核认领与机会，失效时连同两桶额度整笔回滚。
+        const won = await tx.$executeRaw(sql`WITH dispatch AS MATERIALIZED (
+            SELECT date_trunc('milliseconds',clock_timestamp() AT TIME ZONE 'UTC') AS moment
+          ) UPDATE rental_waitlist_opportunities SET "dispatchedAt"=dispatch.moment FROM dispatch
           WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND id=${current.businessObjectId} AND "logId"=${id}
-            AND reason IS NULL AND "dispatchedAt" IS NULL AND "expiresAt">(clock_timestamp() AT TIME ZONE 'UTC')`);
+            AND reason IS NULL AND "dispatchedAt" IS NULL AND "queuedAt"<=dispatch.moment
+            AND "expiresAt"=${postgresUtc(decision.channel.expiresAt)} AND "expiresAt">dispatch.moment
+            AND dispatch.moment<${postgresUtc(current.leaseUntil)}`);
         if (won !== 1) throw new ConflictException("候补机会已变化，本次未派发");
         waitlistTemplate = decision;
       }

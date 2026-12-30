@@ -93,7 +93,8 @@ import { readAssetTransfers } from "./postgres-asset-transfer-read";
 import type { DispatchRentalAssetTransferRequest, RentalAssetTransferCommand } from "./asset-transfers";
 import { RentalAssetControlRepository } from "./postgres-asset-controls";
 import { readAssetControlReservations, readAssetControls, readWorkOrderControlSources } from "./postgres-asset-control-read";
-import { readWaitlistBalances, readWaitlistCapacity, readWaitlistReservations, type WaitlistStockRead } from "./postgres-waitlist-matching";
+import { readWaitlistAssetHolds, readWaitlistBalances, readWaitlistCapacity, readWaitlistReservations,
+  type WaitlistHold, type WaitlistStockRead } from "./postgres-waitlist-matching";
 import { requireRentalIndustryEntitlement, RENTAL_INDUSTRY_FEATURES } from "./industry-entitlements";
 import type { CreateRentalAssetControlRequest, EmergencyRentalAssetControlRequest, ExtendRentalAssetControlRequest,
   RentalAssetControlCommand, SaveRentalAssetControlTypeRequest } from "./asset-controls";
@@ -136,6 +137,7 @@ export interface RentalAvailabilitySnapshot {
   reservations: ActiveReservationRow[];
   waitlistCapacity?: Awaited<ReturnType<typeof readWaitlistCapacity>>["capacity"];
   waitlistAlternatives?: Awaited<ReturnType<typeof readWaitlistCapacity>>["additional"];
+  waitlistHolds?: ReadonlyMap<string, WaitlistHold>;
   assets: Array<Pick<RentalAsset, 'itemGroupId' | 'locationId' | 'status'>>;
   stocks: Array<Pick<RentalStockBalance, 'itemGroupId' | 'locationId' | 'onHandQuantity' | 'maintenanceQuantity'>>;
 }
@@ -2156,18 +2158,25 @@ export class RentalCoreFactRepository<TTransaction extends RentalCoreFactTransac
       || row.releasedQuantity > row.quantity || row.startAt >= row.endAt)
       || stocks.some(row => row.maintenanceQuantity < 0 || row.maintenanceQuantity > row.onHandQuantity)))
       throw new ServiceUnavailableException("候补库存数量或原占用时段需要核对");
-    if (waitlist && assets.length) {
-      // 不能凭预计验收时间发有货机会。先排除原实物限制，再合并同一资产的管控和调拨，避免重复扣减。
-      const held = await client.$queryRaw<Array<{ id: string }>>(sql`SELECT a.id FROM rental_assets a
-        WHERE a."tenantId"=${tenantId} AND a."workspaceId"=${workspaceId} AND a.id IN (${join(assets.map(row => row.id))})
-        AND (a.status='inspection' OR EXISTS (SELECT 1 FROM rental_stock_dispositions d WHERE d."tenantId"=a."tenantId"
-          AND d."workspaceId"=a."workspaceId" AND d."assetId"=a.id AND d.status IN ('blocked','buffered'))
-          OR EXISTS (SELECT 1 FROM rental_work_orders w WHERE w."tenantId"=a."tenantId" AND w."workspaceId"=a."workspaceId"
-            AND w."assetId"=a.id AND w.status IN ('pending','in_progress','pending_review')
-            AND NOT EXISTS (SELECT 1 FROM rental_asset_controls c WHERE c."tenantId"=w."tenantId" AND c."workspaceId"=w."workspaceId"
-              AND c."assetId"=a.id AND c."workOrderId"=w.id AND c.status='active')))`);
-      const excluded = new Set(held.map(row => row.id));
-      assets = assets.filter(row => !excluded.has(row.id));
+    const waitlistHolds = waitlist && new Map<string, WaitlistHold>();
+    if (waitlistHolds) {
+      for (const stock of stocks) {
+        if (stock.maintenanceQuantity > 0 && "turnaround" in stock) waitlistHolds.set(stock.itemGroupId, {
+          locationId: stock.locationId, turnaround: stock.turnaround, partialCleaning: stock.partialCleaning
+        });
+      }
+      // 仅汇总当前范围内已排除的实物。恢复限制用于解释缺口，不能当成新的预占再扣一次。
+      const held = await readWaitlistAssetHolds(client, tenantId, workspaceId, assets.map(row => row.id), at);
+      const excluded = new Map(held.map(row => [row.id, row]));
+      assets = assets.filter(asset => {
+        const hold = excluded.get(asset.id);
+        if (!hold) return true;
+        const prior = waitlistHolds.get(asset.itemGroupId);
+        if (!prior || hold.turnaround) waitlistHolds.set(asset.itemGroupId, {
+          locationId: asset.locationId, turnaround: hold.turnaround, partialCleaning: false
+        });
+        return false;
+      });
     }
     const controls = await readAssetControlReservations(client, tenantId, workspaceId, assets.map(row => row.id));
     const supply = waitlist && await readWaitlistCapacity(client, tenantId, workspaceId, waitlist,
@@ -2177,7 +2186,7 @@ export class RentalCoreFactRepository<TTransaction extends RentalCoreFactTransac
         && row.quantity > row.releasedQuantity ? [row.order.id] : []), at, AVAILABILITY_FACT_LIMIT);
     if (!isDeepStrictEqual(identity, this.contacts.getRequestIdentity()) || await this.contacts.resolveWorkspaceId(client, tenantId) !== workspaceId)
       throw new ForbiddenException('库存读取身份或范围变化');
-    return { ...(supply && { waitlistCapacity: supply.capacity, waitlistAlternatives: supply.additional }),
+    return { ...(supply && { waitlistCapacity: supply.capacity, waitlistAlternatives: supply.additional, waitlistHolds }),
       reservations: [...reservations.map(row => ({ itemGroupId: row.itemGroupId, locationId: row.locationId,
         quantity: Math.max(0, row.quantity - row.releasedQuantity),
         ...(supply && (row.status === "FULFILLED" || "id" in row.order && supply.inTransit.has(row.order.id)) && row.releasedQuantity < row.quantity

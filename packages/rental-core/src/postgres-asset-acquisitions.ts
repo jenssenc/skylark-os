@@ -5,7 +5,7 @@ import type { RequestIdentity } from "@rental-os/platform-server/request-identit
 import { sqltag as sql, join } from "@prisma/client/runtime/library";
 import { assertConfirmedReceiptCostsRetained } from "./postgres-receipt-costs";
 import { assertPurchaseSourcesRetained } from "./postgres-purchase-return-source";
-import { assertAssetsNotExited } from "./postgres-asset-exit-facts";
+import { assertAssetsNotExited, exitHandoverTotals, exitRegistrationAt } from "./postgres-asset-exit-facts";
 import { ACQUISITION_COST_VIEW, acquisitionCostBasis } from "./acquisition-cost-basis";
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
@@ -411,6 +411,13 @@ export class RentalAssetAcquisitionRepository<Tx extends RentalCoreFactTransacti
           WHERE "tenantId"=${tenantId} AND "workspaceId"=${scope.workspaceId} AND "sourceType"=${source.type} AND "sourceId"=${source.id} AND status='active' FOR UPDATE`);
         const used = occupied.reduce((sum, row) => sum + row.quantity, 0);
         if (occupied.some(row => !Number.isSafeInteger(row.quantity) || row.quantity <= 0) || !Number.isSafeInteger(used) || used < 0 || used + link.quantity > source.quantity) throw new ConflictException("原接收数量已关联或本次超过原实收数量");
+        if (source.assetId) {
+          // 旧版可能在退出后撤销了已经占用的关联。允许给未关联的历史单件补件，但不能把已消耗的份额再交另一行。
+          const exits = await exitHandoverTotals(tx, tenantId, scope.workspaceId, "asset", [source.assetId]);
+          const exit = exits.get(source.assetId);
+          if (exit && (await exitRegistrationAt(tx, after, source.assetId, source.id, exit.lastHandoverAt)).claimId)
+            throw new ConflictException("退出交接已有原接收关联，不能再次占用同一登记");
+        }
         after.links.push({ id: randomUUID(), lineId: line.id, quantity: link.quantity, source, status: "active", recordedAt: now,
           recordedBy: scope.actor, voidedAt: null, voidedBy: null });
       }

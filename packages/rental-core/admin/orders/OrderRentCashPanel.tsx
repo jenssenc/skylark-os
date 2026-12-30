@@ -1,14 +1,16 @@
+import { useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { RENTAL_REVENUE_VIEW, RENT_CASH_FINANCE_READ, type RentalOrder } from "@rental-os/rental-core";
+import { RENTAL_REVENUE_VIEW, RENT_CASH_FINANCE_READ, type ConfirmedRentCash, type RentalOrder } from "@rental-os/rental-core";
 import { isValidTimeZone } from "@rental-os/rental-core/business-day";
 import { QueryState } from "@rental-os/platform-admin/core";
 import { useLocale } from "@rental-os/platform-admin/locale";
-import { ActionButton, ListSection, RecordFacts, Table } from "@rental-os/platform-admin/ui";
+import { ActionButton, Button, ListSection, RecordFacts, Table } from "@rental-os/platform-admin/ui";
 import { rentalOrderSessionIdentity, rentalRecordRead, useRentalOrderContext } from "./page-context";
 import { OrderMoney } from "./OrderDetailSummary";
 import { OrderRentCashReconciliation } from "./OrderRentCashReconciliation";
 import { OrderAssetAccounting } from "./OrderAssetAccounting";
 import { RentAssetLink } from "./RentAssetShares";
+import { OriginalFundingEvent } from "./OriginalFundingEvent";
 
 const pending = {
   cash_unverified: "原资金凭证待核对",
@@ -23,6 +25,8 @@ export function OrderRentCashPanel({ order, scopeKey, refreshOrder, pendingReaso
   pendingReason(quoteLine: number, reason: string): string;
 }) {
   const { api, session, getSession, runtime } = useRentalOrderContext(), { t } = useLocale();
+  const [fundingSource, setFundingSource] = useState<{ cash: ConfirmedRentCash; source: ConfirmedRentCash["sources"][number] }>();
+  const liveCash = useRef<ConfirmedRentCash | undefined>(undefined);
   const allowed = session.authenticated && session.sessionVerified && session.hasPermission(RENTAL_REVENUE_VIEW) && session.hasPermission("rental-os:order:view")
     && (session.hasPermission("rental-core:asset:view") || session.hasPermission("rental-core:asset:manage"))
     && RENT_CASH_FINANCE_READ.some(code => session.hasPermission(code));
@@ -51,8 +55,20 @@ export function OrderRentCashPanel({ order, scopeKey, refreshOrder, pendingReaso
     ...rentalRecordRead, queryKey: [...queryKey, "cash-only", accounting.dataUpdatedAt, accounting.errorUpdatedAt], enabled: separate,
     queryFn: async ({ signal }) => check(await api.confirmedOriginalRentCash(order.id, { signal }), signal)
   });
+  const cash = allowed ? snapshot?.cashDetail ?? (separate && query.isSuccess && query.fetchStatus === "idle" && !query.isPlaceholderData ? query.data : undefined) : undefined;
+  liveCash.current = cash;
   if (!allowed) return null;
-  const cash = snapshot?.cashDetail ?? (separate && query.isSuccess && query.fetchStatus === "idle" && !query.isPlaceholderData ? query.data : undefined);
+  const currentCash = (value: ConfirmedRentCash) => liveCash.current === value
+    && rentalOrderSessionIdentity(getSession(), runtime.currentSessionEpoch()) === scopeKey;
+  const originalFunding = (eventId: string) => {
+    const matches = cash?.sources.filter(row => row.id === eventId);
+    const source = matches?.length === 1 ? matches[0] : undefined;
+    if (!cash || !source || source.origin) return eventId;
+    return <Button type="link" aria-label={t("查看原资金流水") + " · " + eventId} onClick={() => {
+      if (currentCash(cash) && cash.sources.includes(source)) setFundingSource({ cash, source });
+    }}>{eventId}</Button>;
+  };
+  const selectedFunding = fundingSource && fundingSource.cash === cash ? fundingSource : undefined;
   const money = (value: number) => <OrderMoney value={value} currency={cash?.currency} />;
   const refresh = async () => {
     const fresh = await refreshOrder();
@@ -64,7 +80,7 @@ export function OrderRentCashPanel({ order, scopeKey, refreshOrder, pendingReaso
     <ListSection title={t("订单经营核对")} extra={<ActionButton variant="secondary" label={t("刷新记录")}
       pending={query.isFetching || accounting.isFetching} onAction={refresh} />}>
       <QueryState loading={accounting.isPending || accounting.isFetching} error={accounting.error} onRetry={refresh}>
-        {snapshot && <OrderAssetAccounting key={scopeKey + order.id} snapshot={snapshot} pendingReason={pendingReason} />}
+        {snapshot && <OrderAssetAccounting key={scopeKey + order.id} snapshot={snapshot} pendingReason={pendingReason} renderFundingSource={originalFunding} />}
       </QueryState>
     </ListSection>
     <ListSection title={t("原租金实收与实退归属")}>
@@ -87,7 +103,7 @@ export function OrderRentCashPanel({ order, scopeKey, refreshOrder, pendingReaso
         ]} />}
         {cash.sources.length > 0 && <details><summary>{t("核对原实收实退流水")}</summary>
           <Table rowKey="id" dataSource={cash.sources} pagination={{ pageSize: 10 }} scroll={{ x: 520 }} columns={[
-            { title: t("原资金流水号"), render: (_, row) => row.origin?.allocationId ?? row.id },
+            { title: t("原资金流水号"), render: (_, row) => row.origin?.allocationId ?? originalFunding(row.id) },
             { title: t("资金来源"), render: (_, row) => t(row.origin ? "企业本单核销" : "订单原资金") },
             { title: t("原企业回款号"), render: (_, row) => row.origin?.paymentId ?? "—" },
             { title: t("原回款时间"), render: (_, row) => row.origin?.paymentAt ?? "—" },
@@ -106,5 +122,9 @@ export function OrderRentCashPanel({ order, scopeKey, refreshOrder, pendingReaso
     </QueryState>
     <OrderRentCashReconciliation key={`${scopeKey}:${order.id}`} orderId={order.id} scopeKey={scopeKey} cash={cash} refresh={refresh} />
     </ListSection>
+    <OriginalFundingEvent orderId={order.id} scopeKey={scopeKey} source={selectedFunding?.source} currency={selectedFunding?.cash.currency}
+      timeZone={snapshot?.timeZone} close={() => setFundingSource(undefined)} check={() => {
+        if (!selectedFunding || !currentCash(selectedFunding.cash)) throw new DOMException(t("订单范围已变化"), "AbortError");
+      }} />
   </>;
 }

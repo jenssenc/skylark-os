@@ -7,7 +7,7 @@ import { AssetAcquisitionSchema } from "./asset-acquisitions";
 import { exitInvalid } from "./asset-exit-policy";
 import type { RentalCoreFactTransaction } from "./core-fact-storage";
 import type { RentalAssetAcquisitionRepository } from "./postgres-asset-acquisitions";
-import type { AssetExitSubject } from "./postgres-asset-exit-facts";
+import { exitRegistrationAt, type AssetExitSubject } from "./postgres-asset-exit-facts";
 import type { RentalAssetExitRepository } from "./postgres-asset-exit";
 import { checkCustody, purchaseHandovers } from "./postgres-purchase-handover";
 import { purchaseSource } from "./postgres-purchase-return-source";
@@ -84,20 +84,29 @@ async function readPurchaseShare<Tx extends RentalCoreFactTransaction>(tx: Tx, a
   exits: RentalAssetExitRepository<Tx>, record: AssetExitRecord, origin: Claim, locations: readonly string[] | undefined,
   observedAt: string, historical: boolean, unlinkedQuantity: number): Promise<AssetExitOrigin["purchase"]> {
   const { claim, basis, line } = origin;
-  const { tenantId, fields, disposition } = record;
+  const { tenantId, workspaceId, fields, disposition } = record;
   if (!disposition || fields.type !== "retire" && fields.type !== "return_to_owner" || !fields.recipient
-    || basis.fields.source !== "purchased" || basis.fields.supplierName !== fields.recipient || claim.status !== "active"
+    || basis.fields.source !== "purchased" || basis.fields.supplierName !== fields.recipient
     || !line.unit || line.amount === null || !record.source.acquisitionSources.includes("purchased")) return null;
-
+  const asOf = new Date(observedAt);
+  if (historical) {
+    // 当时的有效接收可在后来更正或撤销。原时点没有返还关联时，不应用后来凭证的供应方和状态重新判定。
+    const prior = await tx.$queryRaw<Array<{ id: string }>>(sql`SELECT id FROM rental_asset_purchase_returns
+      WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND "claimId"=${claim.id} AND action='handover'
+        AND "recordedAt"<=${asOf} LIMIT 1`);
+    if (!prior.length) return { entries: [], returnedQuantity: 0, remainingQuantity: claim.quantity,
+      linkedQuantity: 0, availableQuantity: null, options: null };
+  }
+  if (claim.status !== "active") throw exitInvalid();
   const source = await purchaseSource(tx, acquisitions, tenantId, claim.id, false);
   if (source.record.id !== basis.id || source.line.id !== line.id || source.record.workspaceId !== record.workspaceId
     || !historical && (source.record.revision !== basis.revision || source.receivedQuantity !== origin.receivedQuantity)) throw exitInvalid();
-  const { handovers, returnedQuantity } = await purchaseHandovers(tx, source, exits, locations, false, undefined, historical);
+  const { handovers, returnedQuantity } = await purchaseHandovers(tx, source, exits, locations, false, historical ? { asOf } : undefined);
   await source.current();
-  const entries = handovers.entries.filter(row => Date.parse(row.recordedAt) <= Date.parse(observedAt)).map(row => {
+  const entries = handovers.entries.map(row => {
     const { id, revision, acquisitionRevision, operationId, recordedAt, quantity, handover } = row;
     const { exitId, exitRevision, targetId, rootId, physicalId, handedOverAt, recipient, locationId, targetLocationId } = handover;
-    if (acquisitionRevision > basis.revision || exitId === record.id && (physicalId !== disposition.sourceId
+    if (Date.parse(recordedAt) > asOf.getTime() || acquisitionRevision > basis.revision || exitId === record.id && (physicalId !== disposition.sourceId
       || exitRevision !== disposition.revision || targetId !== fields.target.id || handedOverAt !== disposition.handedOverAt
       || locationId !== fields.target.locationId || targetLocationId !== fields.targetLocationId || recipient !== fields.recipient)) throw exitInvalid();
     return { id, revision, acquisitionRevision, operationId, recordedAt, quantity, exitId, exitRevision, targetId, rootId,
@@ -105,7 +114,7 @@ async function readPurchaseShare<Tx extends RentalCoreFactTransaction>(tx: Tx, a
   });
   const returned = entries.reduce((total, row) => total + row.quantity, 0);
   const linkedQuantity = entries.reduce((total, row) => row.exitId === record.id ? total + row.quantity : total, 0);
-  if (!historical && returned !== returnedQuantity || returned > claim.quantity || linkedQuantity + unlinkedQuantity > disposition.quantity)
+  if (returned !== returnedQuantity || returned > claim.quantity || linkedQuantity + unlinkedQuantity > disposition.quantity)
     throw exitInvalid();
   const options = historical ? null : handovers.options.filter(row => row.exitId === record.id)
     .map(({ rootId, availableQuantity }) => ({ rootId, availableQuantity }));
@@ -147,26 +156,21 @@ export async function exitOrigins<Tx extends RentalCoreFactTransaction>(tx: Tx, 
     && (record.fields.type === "retire" || record.fields.type === "return_to_owner") && record.fields.recipient;
   const unlinkedQuantity = purchaseExit ? await handoverBalance(tx, record, observedAt) : null;
   if (target.kind === "asset" && subject.registrationId) {
-    const rows = await tx.$queryRaw<Array<{ id: string }>>(sql`SELECT id FROM rental_asset_acquisition_claims
-      WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND "sourceType"='asset_onboarding'
-        AND "sourceId"=${subject.registrationId} ORDER BY id`);
-    for (const row of rows) claimIds.add(row.id);
+    const { claimId } = await exitRegistrationAt(tx, record, target.id, subject.registrationId, new Date(observedAt));
+    if (claimId) claimIds.add(claimId);
   }
   if (required && !claimIds.has(required.claim.id)) throw new NotFoundException("退出单未关联该接收份额");
   for (const claimId of required ? [required.claim.id] : claimIds) {
     try {
       const origin = required ?? await readExitClaim(tx, acquisitions, tenantId, workspaceId, claimId, observedAt);
-      if (!origin) {
-        if (target.kind === "lot") throw exitInvalid();
-        continue;
-      }
+      if (!origin) throw exitInvalid();
       const { claim, line, id, revision, basis, receivedQuantity } = origin;
       let quantity = 0;
       let transfers: AssetExitOrigin["transfers"] = null;
       if (target.kind === "asset") {
         if (claim.source.assetId !== target.id || claim.source.id !== subject.registrationId || claim.quantity !== 1
           || origins.length) throw exitInvalid();
-        if (disposition && Date.parse(claim.recordedAt) <= Date.parse(disposition.handedOverAt)) {
+        if (disposition) {
           const custody = await checkCustody(tx, origin, record, locations);
           if (detail?.canReadTransfers) transfers = custody;
         }

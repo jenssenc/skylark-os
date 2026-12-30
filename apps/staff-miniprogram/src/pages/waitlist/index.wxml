@@ -6,6 +6,11 @@
     <view wx:if="{{busy}}" class="note">正在核对…</view>
     <view wx:if="{{pending}}" class="card">结果待核 · {{pending}}
       <button class="btn mt-16" bindtap="onRecover" disabled="{{busy}}">核对原操作</button></view>
+    <view wx:if="{{receipt}}" class="card">
+      <text selectable="true">{{receipt.text}}</text>
+      <view wx:if="{{receiptNote}}" class="note">{{receiptNote}}</view>
+      <button class="btn mt-16" bindtap="onReceipt" disabled="{{busy || pending}}">查看原候补</button>
+    </view>
     <view wx:if="{{note}}" class="note">{{note}}</view>
     <view wx:if="{{directoryIssue && !editing}}" class="notice">{{directoryIssue}}
       <button class="btn mt-16" bindtap="load" disabled="{{busy}}">重新读取</button></view>
@@ -24,8 +29,8 @@
       </view>
       <block wx:if="{{editing}}">
         <view class="card"><view class="strong">履约与租期</view>
-          <picker range="{{places}}" range-key="name" data-field="place" bindchange="onPick" disabled="{{detail || busy}}" class="field">{{placeName || place || '选择委托地点'}}</picker>
-          <picker range="{{modes}}" range-key="name" data-field="mode" bindchange="onPick" disabled="{{busy}}" class="field">{{modeName || '选择履约方式'}}</picker>
+          <picker range="{{placeChoices}}" value="{{placeIndex}}" data-field="place" bindchange="onPick" disabled="{{detail || busy}}" class="field">{{placeName || place || '选择委托地点'}}</picker>
+          <picker range="{{modeChoices}}" value="{{modeIndex}}" data-field="mode" bindchange="onPick" disabled="{{busy}}" class="field">{{modeName || '选择履约方式'}}</picker>
           <view wx:if="{{zone}}" class="note">营业时区 · {{zone}}</view>
           <view wx:if="{{retained.length}}" class="note">保留以下原服务与备选方式，变更请由客户本人办理。</view>
           <text wx:if="{{retained}}" class="note">{{retained}}</text>
@@ -42,14 +47,14 @@
             <view wx:for="{{specs[index]}}" wx:for-item="entry" wx:for-index="spec" wx:key="key" class="note" data-index="{{index}}" data-spec="{{spec}}" bindtap="onSpec">
               {{item.requirements[entry.key] === entry.value ? '✓' : '○'}} {{entry.key}} · {{entry.value}}
             </view>
-            <view class="actions"><picker range="{{materials}}" range-key="name" data-field="product" data-index="{{index}}" bindchange="onPick"><view class="btn">加附件</view></picker>
-              <picker range="{{materials}}" range-key="name" data-field="alt" data-index="{{index}}" bindchange="onPick"><view class="btn">增减备选</view></picker>
+            <view class="actions"><picker range="{{materialChoices}}" value="{{0}}" data-field="product" data-index="{{index}}" bindchange="onPick" disabled="{{busy}}"><view class="btn">加附件</view></picker>
+              <picker range="{{materialChoices}}" value="{{0}}" data-field="alt" data-index="{{index}}" bindchange="onPick" disabled="{{busy}}"><view class="btn">增减备选</view></picker>
               <button class="btn" data-index="{{index}}" bindtap="onRemove">移除</button></view>
           </view>
-          <picker class="field" range="{{materials}}" range-key="name" data-field="product" bindchange="onPick">添加商品</picker>
+          <picker class="field" range="{{materialChoices}}" value="{{0}}" data-field="product" bindchange="onPick" disabled="{{busy}}">添加商品</picker>
           <view class="pair"><label class="field"><input placeholder="偏好预算" type="digit" value="{{budget}}" data-field="budget" bindinput="onInput"/></label>
-            <picker class="field" range="{{currencies}}" data-field="currency" bindchange="onPick">{{currency || '币种'}}</picker></view>
-          <view class="actions"><button class="btn" bindtap="search" disabled="{{busy}}">整单查货</button>
+            <picker class="field" range="{{currencies}}" value="{{currencyIndex}}" data-field="currency" bindchange="onPick" disabled="{{busy}}">{{currency || '币种'}}</picker></view>
+          <view class="actions"><button class="btn" bindtap="search" disabled="{{busy || pending}}">{{detail ? '按草稿查货' : '整单查货'}}</button>
             <button class="btn btn--primary" data-action="save" bindtap="onSave" disabled="{{busy || pending}}">{{detail ? '确认修订' : '确认登记'}}</button></view>
         </view>
       </block>
@@ -58,7 +63,7 @@
           <view wx:if="{{readOnly}}" class="note">{{detail.intentId}}</view>
           <view wx:elif="{{editable && !single}}" class="note">原清单跨地点，请由客户本人办理。</view>
           <view class="actions" wx:elif="{{editable}}">
-            <button class="btn" wx:if="{{detail.status === 'active'}}" bindtap="search" disabled="{{busy}}">整单查货</button>
+            <button class="btn" wx:if="{{detail.status === 'active'}}" bindtap="search" disabled="{{busy || pending}}">按原清单查货</button>
             <button wx:if="{{canEditDemand}}" class="btn" bindtap="onEdit" disabled="{{busy || pending}}">修订</button>
             <button class="btn" data-action="{{detail.status === 'paused' ? 'resume' : 'pause'}}" bindtap="onSave" disabled="{{busy || pending}}">{{detail.status === 'paused' ? '恢复' : '暂停'}}</button>
             <button class="btn" data-action="cancel" bindtap="onSave" disabled="{{busy || pending}}">取消候补</button>

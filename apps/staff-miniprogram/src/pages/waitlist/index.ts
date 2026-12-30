@@ -5,7 +5,7 @@ import { listItemGroups } from "../../api/context";
 import { getCustomer } from "../../api/customers";
 import { getOrder } from "../../api/orders";
 import { captureWaitlist, mayDelegate, mayReadCustomerWaitlist, takeWaitlistBooking, waitlist, type Operation } from "../../api/waitlist";
-import { loadContext } from "../../core/context";
+import { cachedContext, contextEvents, loadContext } from "../../core/context";
 import { serverNow } from "../../core/clock";
 import { can, currentSession, sessionEvents } from "../../core/session";
 import { ApiError } from "../../core/http";
@@ -23,9 +23,15 @@ function editable(row: WaitlistDetail) {
 }
 const matches = { available: "有可选方案", incomplete: "尚未查全", shortage: "整单缺货", unsupported: "条件不支持", restricted: "资格受限", unavailable: "暂时无法核对" };
 const plans = { original: "原清单方案", reschedule: "改期方案", location: "其他履约地点", substitute: "替代型号" };
+const stockLabels = { satisfied: "库存已满足", blocked: "缺件受阻", unknown: "库存待核" };
 const stages = { accepted: "渠道已受理", delivered: "已送达", skipped: "已跳过", pending: "待处理", queued: "已排队", failed: "发送失败", unknown: "结果待核" };
 const actions: Record<string, string> = { register: "登记", revise: "修订", pause: "暂停", resume: "恢复", cancel: "取消", expire: "到期", convert: "转单", order: "转单" };
 const origins = { personal: "本人", delegated: "员工代办", system: "系统" };
+function locationScope() {
+  const context = cachedContext();
+  return context && JSON.stringify([context.workspaceId, context.currentLocationId,
+    context.locations.map(row => [row.id, row.status]).sort((a, b) => a[0].localeCompare(b[0]))]);
+}
 const noticeReasons: Record<WaitlistNoticeReason, string> = {
   supply_lost: "整单已无法满足", supply_changed: "可选方案或报价依据已变化",
   invalid_source: "原提醒来源不一致", notice_unavailable: "原提醒依据暂不可用",
@@ -45,20 +51,24 @@ const fresh = () => ({
   busy: false, error: "", pending: "", customer: "", employee: "", delegation: "", page: 1, more: false, note: "", match: "", readOnly: false,
   rows: [] as Array<{ id: string; text: string }>, materials: [] as Array<{ id: string; name: string; specs: Specification[] }>,
   places: [] as Array<{ id: string; name: string; zone: string }>, modes: [] as Array<{ id: RentalFulfillmentMode; name: string }>,
+  materialChoices: [] as string[], placeChoices: [] as string[], modeChoices: [] as string[], placeIndex: 0, modeIndex: 0, currencyIndex: 0,
   editing: false, place: "", placeName: "", mode: "", modeName: "", zone: "", clocks: [] as ReturnType<typeof clocks>,
   lines: [] as WaitlistLine[], descriptions: [] as string[], specs: [] as Specification[][], budget: "", currency: "",
   customerAddress: false, retained: "", directoryIssue: "", canEditDemand: false, bookingPending: false,
   detail: null as WaitlistDetail | null, summary: "", history: [] as string[], notices: [] as Array<{ id: string; text: string }>,
-  order: "", fulfillment: "", returnToOrder: false, single: false, editable: false
+  order: "", fulfillment: "", returnToOrder: false, single: false, editable: false,
+  receipt: null as { intentId: string; operationId: string; text: string } | null, receiptCustomer: "", receiptNote: ""
 });
 Page({
-  behaviors: [themeBehavior], data: { ...fresh(), currencies },
-  customerId: "", intent: "", booking: "", generation: 0, visible: false, unsubscribe: undefined as (() => void) | undefined,
+  behaviors: [themeBehavior], data: { ...fresh(), currencies: ["选择币种", ...currencies] },
+  customerId: "", intent: "", focusIntent: "", booking: "", generation: 0, visible: false, unsubscribe: undefined as (() => void) | undefined,
+  unsubscribeLocation: undefined as (() => void) | undefined, locationScope: undefined as string | undefined,
   sourceOrder: "", sourceWorkspace: "",
   owner: undefined as ReturnType<typeof captureWaitlist> | undefined,
   onLoad(query: Record<string, string>) {
     this.customerId = query.id;
     this.intent = query.intent ?? "";
+    this.focusIntent = query.focus ?? "";
     this.sourceOrder = query.order ?? "";
     this.sourceWorkspace = query.workspace ?? "";
     this.booking = query.booking ?? "";
@@ -67,11 +77,22 @@ Page({
       this.generation++; this.owner = undefined;
       this.setData({ ...fresh(), error: "身份、空间或权限范围已变化，请重新核对客户" });
     });
+    this.unsubscribeLocation = contextEvents.on(() => {
+      if (!this.visible || !this.owner) return;
+      const scope = locationScope();
+      // 首次加载地点目录只补齐本次读取的范围，已有范围改变则丢弃旧清单和表单。
+      if (this.locationScope === undefined) { this.locationScope = scope; return; }
+      if (scope === this.locationScope) return;
+      this.generation++; this.owner = undefined;
+      this.setData({ ...fresh(), error: "地点范围已变化，请重新核对客户和原候补" });
+    });
   },
   onShow() { this.visible = true; if (requireSignIn(ROUTES.customers)) void this.load(); },
   onHide() { this.visible = false; this.generation++; this.owner = undefined; this.setData(fresh()); },
-  onUnload() { this.visible = false; this.unsubscribe?.(); this.generation++; this.owner = undefined; },
-  current(version: number) { return this.visible && version === this.generation && !!this.owner?.current(); },
+  onUnload() { this.visible = false; this.unsubscribe?.(); this.unsubscribeLocation?.(); this.generation++; this.owner = undefined; },
+  current(version: number) {
+    return this.visible && version === this.generation && !!this.owner?.current() && this.locationScope === locationScope();
+  },
   fail(error: unknown) {
     if (error instanceof ApiError && [401, 403, 404].includes(error.status)) {
       const pending = error.status !== 401 && this.owner?.current() ? this.data.pending : "";
@@ -81,27 +102,28 @@ Page({
   },
   async load() {
     const version = ++this.generation;
+    this.locationScope = locationScope();
     this.setData({ ...fresh(), busy: true });
     try {
       this.owner = captureWaitlist();
       if (this.sourceWorkspace && this.sourceWorkspace !== currentSession()?.currentWorkspaceId)
         throw new Error("经营空间已变化，请在原空间重新进入候补");
       if (!/^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,190}$/.test(this.customerId)) throw new Error("请从客户资料重新进入");
+      // 原收据只带定位。普通客户清单的读取权和原客户校验仍在后续逐次执行。
+      if (this.focusIntent && (this.intent || this.booking || !/^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,190}$/.test(this.focusIntent)))
+        throw new Error("原候补定位无效，请从原客户清单重新进入");
       if (this.intent) {
         if (!can("rental-os:order:view") || !/^[a-zA-Z0-9_.:-]{1,191}$/.test(this.intent)) throw new Error("请从订单重新打开原候补");
         this.setData({ readOnly: true });
-        return await this.detail(this.intent);
-      }
-      if (!mayReadCustomerWaitlist()) throw new Error("请核对客户和候补查看权限");
-      this.setData({ readOnly: !mayDelegate(), pending: this.owner.pending()?.operationId ?? "" });
-      const customer = await getCustomer(this.customerId);
-      if (!this.current(version)) return;
-      if (customer.id !== this.customerId || customer.customerType !== "personal" || customer.status !== "active") throw new Error("请选择当前可办理的普通个人客户");
-      if (this.data.readOnly) {
+      } else {
+        if (!mayReadCustomerWaitlist()) throw new Error("请核对客户和候补查看权限");
+        this.setData({ readOnly: !mayDelegate(), pending: this.owner.pending()?.operationId ?? "" });
+        const customer = await getCustomer(this.customerId);
+        if (!this.current(version)) return;
+        if (customer.id !== this.customerId || customer.customerType !== "personal" || customer.status !== "active") throw new Error("请选择当前可办理的普通个人客户");
         this.setData({ customer: customer.name });
-        return await this.list(1);
       }
-      // 目录只用于选择和核对新条件。旧意向、委托控制和原操作各自向正式入口核权。
+      // 目录辅助辨认型号和地点，并供新条件选择。原意向、报价及取还依据仍沿原件读取。
       const [settings, catalog] = await Promise.allSettled([
         loadContext(),
         can("rental-core:catalog:view", "rental-core:catalog:manage", "rental-os:order:view", "rental-os:order:create")
@@ -115,15 +137,21 @@ Page({
       const products = catalog.status === "fulfilled" ? catalog.value.filter(row => row.status === "enabled") : [];
       const places = context?.locations.map(item => ({ id: item.id, name: item.name, zone: item.timezone ?? "" })) ?? [];
       const modes = context?.fulfillmentModes.map(id => ({ id, name: fulfillmentModeLabel(id) })) ?? [];
-      const canEditDemand = !!products.length && !!modes.length && places.some(p => p.zone && zoneSupported(p.zone));
-      this.setData({ customer: customer.name, employee: currentSession()!.user.id,
-        places, modes, canEditDemand, bookingPending: !!this.booking,
-        directoryIssue: canEditDemand ? "" : "暂时无法核对可办的型号、地点或履约方式。可查看原候补，登记或修改条件前请重新读取。",
+      const canEditDemand = !this.data.readOnly && !!products.length && !!modes.length && places.some(p => p.zone && zoneSupported(p.zone));
+      // 原生选择器以空项起步，首个实际选项从索引 1 开始。
+      this.setData({ employee: currentSession()!.user.id,
+        places, modes, canEditDemand, bookingPending: !this.data.readOnly && !!this.booking,
+        materialChoices: ["选择商品", ...products.map(row => row.name)],
+        placeChoices: ["选择委托地点", ...places.map(row => row.name)], modeChoices: ["选择履约方式", ...modes.map(row => row.name)],
+        directoryIssue: this.data.readOnly || canEditDemand ? "" : "暂时无法核对可办的型号、地点或履约方式。可查看原候补，登记或修改条件前请重新读取。",
         customerAddress: context?.deliveryDestination === "customer_address",
         materials: products.map(({ id, name, attributes }) => ({ id, name,
           specs: Object.entries(attributes ?? {}).filter(([key, value]) => ["string", "boolean", "number"].includes(typeof value)
             && !!key.trim() && key.length <= 64 && !!String(value).trim() && String(value).length <= 128
             && !["__proto__", "prototype", "constructor"].includes(key)).map(([key, value]) => ({ key, value: String(value) })) })) });
+      if (this.intent) return await this.detail(this.intent);
+      if (this.focusIntent) return await this.detail(this.focusIntent);
+      if (this.data.readOnly) return await this.list(1);
       if (this.booking && !this.data.pending && canEditDemand) {
         const demand = takeWaitlistBooking(this.booking);
         this.booking = "";
@@ -133,7 +161,8 @@ Page({
         if (!demand || !place || !mode || place.zone !== demand.timeZone || !zoneSupported(place.zone)
           || demand.lines.some(line => !this.data.materials.some(item => item.id === line.itemGroupId)))
           throw new Error("原接待清单、营业时区或权限已变化，请返回订单核对");
-        this.setData({ editing: true, place: place.id, placeName: place.name, mode: mode.id, modeName: mode.name,
+        this.setData({ editing: true, place: place.id, placeName: place.name, placeIndex: places.findIndex(row => row.id === place.id) + 1,
+          mode: mode.id, modeName: mode.name, modeIndex: modes.findIndex(row => row.id === mode.id) + 1,
           zone: place.zone, clocks: clocks(place.zone, { demand }), note: "已带入接待清单，请核对客户、委托地点和租期" });
         this.renderLines(demand.lines);
         return;
@@ -143,6 +172,18 @@ Page({
     finally { if (this.visible && version === this.generation) this.setData({ busy: false }); }
   },
   product(id?: string) { return this.data.materials.find(item => item.id === id)?.name ?? id ?? "待核"; },
+  stockNotes({ reasons, shortages }: NonNullable<WaitlistDetail["lastObservation"]>, lines?: WaitlistLine[]) {
+    const general = reasons.filter(reason => !shortages.some(pool => pool.recoveryReasons?.includes(reason)));
+    return [...general, ...shortages.map(pool => {
+      const ids = pool.lineIds?.length ? pool.lineIds : lines?.length === 1 && lines[0].lineId === pool.lineId ? [pool.lineId] : [];
+      const affected = (lines ?? []).flatMap((line, index) => ids.includes(line.lineId)
+        ? ["第 " + (index + 1) + " 行 · " + this.product(line.itemGroupId)] : []);
+      const references = ids.length > 0 && new Set(ids).size === ids.length && affected.length === ids.length
+        ? affected.join("、") : "待核实";
+      const basis = pool.recoveryReasons?.length ? "查货时 · " + pool.recoveryReasons.join(" · ") : "缺少预计恢复依据";
+      return [this.product(pool.itemGroupId), "整池缺量 " + (pool.missingQuantity ?? "待核"), pool.reason, "涉及原清单行 " + references, basis].join(" · ");
+    })];
+  },
   location(id: string) { return this.data.places.find(item => item.id === id)?.name ?? id; },
   services(rows: WaitlistFields["demand"]["services"], zone: string) {
     return (rows ?? []).map(row => ["增值服务 " + row.serviceId + " × " + row.quantity,
@@ -170,6 +211,7 @@ Page({
     if (this.data.busy || !this.data.customer) return;
     if (this.data.editing && !await confirmDialog({ title: "放弃本次编辑？", content: "返回清单将丢弃未保存的候补条件。" })) return;
     if (this.current(version)) {
+      this.focusIntent = "";
       this.setData({ note: "" });
       await this.list(page);
     }
@@ -186,13 +228,21 @@ Page({
   async detail(id: string, page = 1) {
     const version = this.generation;
     if (!this.current(version)) return;
-    this.setData({ busy: true, error: "", match: "", detail: null, editing: false, order: "", fulfillment: "", summary: "", history: [], notices: [] });
+    this.setData({ busy: true, error: "", match: "", detail: null, editing: false, order: "", fulfillment: "", summary: "", history: [], notices: [], receiptCustomer: "", receiptNote: "" });
     try {
       const row = await waitlist.detail(id, { page, pageSize: 10 });
       if (!this.current(version)) return;
-      if (row.customerId !== this.customerId || row.intentId !== id || row.page !== page || row.pageSize !== 10) throw new Error("请重新选择原客户");
+      if (row.intentId !== id || row.page !== page || row.pageSize !== 10) throw new Error("请重新核对原候补和页码");
+      if (row.customerId !== this.customerId) {
+        if (this.data.receipt?.intentId !== id || !mayReadCustomerWaitlist() || !row.customerId
+          || !/^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,190}$/.test(row.customerId)) throw new Error("请重新选择原客户");
+        this.setData({ receiptCustomer: row.customerId, receiptNote: "已核实的原操作属于另一位客户，请进入该客户的原候补核对。" });
+        return;
+      }
       if (this.sourceOrder && (!can("rental-os:order:view") || row.orderId !== this.sourceOrder))
         throw new Error("原订单与候补的关联暂时无法核实，请返回原订单核对");
+      // 离开到原订单再回来仍复读选中的意向，不能悄悄退回客户清单第一页。
+      if (!this.intent) this.focusIntent = id;
       const d = row.fields.demand;
       const at = (iso: string) => formatBusinessDateTime(iso, d.timeZone);
       const single = (!d.returnLocationId || d.returnLocationId === d.fulfillmentLocationId)
@@ -203,16 +253,19 @@ Page({
         summary: [statuses[row.status] + " · 修订 " + row.revision, this.location(d.fulfillmentLocationId) + " → " + this.location(d.returnLocationId ?? d.fulfillmentLocationId),
           order && row.associationPending && "订单已成立，候补关联待补齐，请核对原订单。",
           fulfillmentModeLabel(d.fulfillmentMode), "原候补租期 " + at(d.startAt) + " 至 " + at(d.endAt) + " · " + d.timeZone, "截止 " + at(row.expiresAt),
-          ...d.lines.map(line => this.describe(line, d.lines)), d.budget && "预算 " + d.budget.amount + " " + d.budget.currency,
+          "登记清单行数 " + d.lines.length, ...d.lines.map(line => this.describe(line, d.lines)), d.budget && "预算 " + d.budget.amount + " " + d.budget.currency,
           "入队 " + at(row.queuedAt), row.fields.consent?.sms ? "本人已同意提醒" : "未开启提醒",
           (d.earliestStartAt || d.latestStartAt) && "弹性起租 " + at(d.earliestStartAt ?? d.startAt) + " 至 " + at(d.latestStartAt ?? d.startAt),
           ...this.services(d.services, d.timeZone),
           ...(d.alternativeLocations ?? []).map(option => "备选 " + fulfillmentModeLabel(option.fulfillmentMode) + " · " + this.location(option.fulfillmentLocationId) + " → " + this.location(option.returnLocationId ?? option.fulfillmentLocationId)),
           row.lastObservation && matches[row.lastObservation.status] + " · " + at(row.lastObservation.observedAt),
-          ...row.lastObservation?.reasons ?? [], ...row.lastObservation?.shortages.map(line => "原清单缺件 · " + this.product(line.itemGroupId) + " × " + (line.missingQuantity ?? "待核") + " · " + line.reason) ?? [],
+          ...(row.lastObservation ? this.stockNotes(row.lastObservation, d.lines) : []),
           row.status === "active" && editable(row) && "原候补仍在排队。机会过期或库存变化后，可重新核对整单。"].filter(Boolean).join("\n"),
-        history: row.history.map(event => [event.revision, origins[event.source], actions[event.action] ?? event.action, at(event.occurredAt)].join(" · ")),
-        notices: row.opportunities.map(notice => ({ id: notice.opportunityId, text: [stages[notice.status], "修订 " + notice.revision, at(notice.observedAt), "截止 " + at(notice.expiresAt),
+        history: row.history.map(event => ["修订 " + event.revision, origins[event.source], actions[event.action] ?? event.action,
+          "办理时间 " + at(event.occurredAt),
+          "原入队时间 " + (event.queuedAt && Number.isFinite(Date.parse(event.queuedAt)) ? at(event.queuedAt) : "待核实")].join(" · ")),
+        notices: row.opportunities.map(notice => ({ id: notice.opportunityId, text: [stages[notice.status], "机会编号 " + notice.opportunityId,
+          "修订 " + notice.revision, "观察于 " + at(notice.observedAt), "截止 " + at(notice.expiresAt),
           Date.parse(notice.expiresAt) <= serverNow() && "该机会已过期",
           notice.reason && (noticeReasons[notice.reason] ?? "提醒原因待核实"), notice.acceptedAt && "受理 " + at(notice.acceptedAt),
           notice.deliveredAt && "送达 " + at(notice.deliveredAt), notice.openedAt && "已打开 " + at(notice.openedAt)].filter(Boolean).join(" · ") })) });
@@ -268,7 +321,9 @@ Page({
     navigate(url);
   },
   describe(line: WaitlistLine, lines: WaitlistLine[]) {
-    return [this.product(line.itemGroupId) + " × " + line.quantity, line.parentLineId && "配套于 " + this.product(lines.find(p => p.lineId === line.parentLineId)?.itemGroupId),
+    const index = lines.findIndex(row => row.lineId === line.lineId), parent = lines.findIndex(row => row.lineId === line.parentLineId);
+    return [index < 0 ? "原行编号 " + line.lineId : "第 " + (index + 1) + " 行", this.product(line.itemGroupId) + " × " + line.quantity,
+      line.parentLineId && (parent < 0 ? "配套主行待核 · " + line.parentLineId : "配套于第 " + (parent + 1) + " 行 · " + this.product(lines[parent].itemGroupId)),
       line.pricingGroupId && "租赁选项 " + line.pricingGroupId, line.usageQuantity && "使用量 " + line.usageQuantity, line.pricingUnit,
       ...Object.entries(line.requirements ?? {}).map(([key, value]) => key + " " + value), ...(line.alternativeItemGroupIds ?? []).map(id => "可替代 " + this.product(id))].filter(Boolean).join(" · ");
   },
@@ -280,6 +335,8 @@ Page({
     const zone = d?.timeZone ?? place?.zone ?? "", lines = d ? d.lines.map(item => ({ ...item })) : [];
     if (row && (!zone || !zoneSupported(zone))) return toast("原营业时区不可用");
     this.setData({ editing: true, error: "", match: "", note: "", zone, place: d?.fulfillmentLocationId ?? "", placeName: place?.name ?? "",
+      placeIndex: this.data.places.findIndex(row => row.id === d?.fulfillmentLocationId) + 1,
+      modeIndex: this.data.modes.findIndex(row => row.id === d?.fulfillmentMode) + 1, currencyIndex: currencies.findIndex(code => code === d?.budget?.currency) + 1,
       mode: d?.fulfillmentMode ?? "", modeName: d ? fulfillmentModeLabel(d.fulfillmentMode) : "", clocks: zone ? clocks(zone, row?.fields) : [],
       retained: d ? [...this.services(d.services, zone), ...(d.alternativeLocations ?? []).map(p => "备选 " + fulfillmentModeLabel(p.fulfillmentMode))].join("\n") : "",
       budget: d?.budget?.amount.toString() ?? "", currency: d?.budget?.currency ?? "" });
@@ -316,17 +373,23 @@ Page({
     const i = Number(event.detail.value), { field, index } = event.currentTarget.dataset;
     this.setData({ match: "" });
     if (field === "place" && !this.data.detail) {
-      const place = this.data.places[i];
+      if (i === 0) return this.setData({ place: "", placeName: "", placeIndex: 0, zone: "", clocks: [] });
+      const place = this.data.places[i - 1];
       if (!place?.zone || !zoneSupported(place.zone)) return toast("请核对营业时区");
-      this.setData({ place: place.id, placeName: place.name, zone: place.zone, clocks: clocks(place.zone) });
-    } else if (field === "mode") this.setData({ mode: this.data.modes[i].id, modeName: this.data.modes[i].name });
-    else if (field === "currency") this.setData({ currency: currencies[i] });
+      this.setData({ place: place.id, placeName: place.name, placeIndex: i, zone: place.zone, clocks: clocks(place.zone) });
+    } else if (field === "mode") {
+      const mode = this.data.modes[i - 1];
+      if (i !== 0 && !mode) return;
+      this.setData({ mode: mode?.id ?? "", modeName: mode?.name ?? "", modeIndex: i });
+    } else if (field === "currency") this.setData({ currency: currencies[i - 1] ?? "", currencyIndex: i });
     else if (field === "date" || field === "time") {
       const values = this.data.clocks;
+      if (!values[index]) return;
       values[index][field as "date" | "time"] = String(event.detail.value);
       this.setData({ clocks: values });
     } else if (field === "product" || field === "alt") {
-      const lines = this.data.lines, parent = lines[index], id = this.data.materials[i].id;
+      const lines = this.data.lines, parent = lines[index], id = this.data.materials[i - 1]?.id;
+      if (!id) return;
       if (field === "alt" && parent) {
         const selected = new Set(parent.alternativeItemGroupIds);
         if (!selected.delete(id) && selected.size < 12 && id !== parent.itemGroupId) selected.add(id);
@@ -382,18 +445,28 @@ Page({
   },
   async search() {
     const version = this.generation, row = this.data.detail;
-    if (this.data.busy || !this.current(version) || this.data.readOnly || !mayDelegate()) return;
+    if (this.data.busy || this.data.pending || !this.current(version) || this.data.readOnly || !mayDelegate()) return;
     if (row && (!this.data.single || !editable(row)) || !this.data.editing && row?.status !== "active") return;
     this.setData({ busy: true, error: "", match: "" });
     try {
-      const source = this.data.editing ? { demand: this.fields().demand } : { intentId: row!.intentId, expectedRevision: row!.revision };
+      const demand = this.data.editing ? this.fields().demand : row!.fields.demand;
+      const source = this.data.editing ? { demand } : { intentId: row!.intentId, expectedRevision: row!.revision };
       const result = await waitlist.search({ ...this.grant(), ...source });
       if (!this.current(version)) return;
       const zone = this.data.editing ? this.data.zone : row!.fields.demand.timeZone;
       const at = (value: string) => formatBusinessDateTime(value, zone);
+      const inventory = result.originalInventory?.map(line => {
+        const index = demand.lines.findIndex(sourceLine => sourceLine.lineId === line.lineId
+          && sourceLine.itemGroupId === line.itemGroupId && sourceLine.quantity === line.quantity);
+        return [index < 0 ? "原行对应待核 · " + line.lineId : "第 " + (index + 1) + " 行",
+          this.product(line.itemGroupId) + " × " + line.quantity + " " + (line.unit || "单位待核"),
+          index < 0 ? stockLabels.unknown : stockLabels[line.status] ?? stockLabels.unknown].join(" · ");
+      });
       this.setData({ match: [matches[result.status], "观察于 " + at(result.observedAt) + " · " + zone,
-        ...(!result.complete ? ["部分方案尚未查全"] : []), ...result.reasons,
-        ...result.shortages.map(item => this.product(item.itemGroupId) + " · " + item.reason + " · 缺 " + (item.missingQuantity ?? "待核")),
+        ...(!result.complete ? ["部分方案尚未查全"] : []),
+        ...(inventory?.length ? inventory : ["本次查货未提供原清单逐行库存，已满足行仍待核实"]),
+        ...this.stockNotes(result, demand.lines),
+        ...(result.originalInventory?.length ? ["逐行库存以查货时点为准。整单可租性和客户资格须在本人下单时重新核对。"] : []),
         ...result.candidates.map(({ request, kind, differences, basis, expiresAt }) => [plans[kind],
           request.lines.map(item => [this.product(item.itemGroupId) + " × " + item.quantity, item.pricingGroupId, item.usageQuantity, item.pricingUnit].filter(Boolean).join(" ")).join("、"),
           at(request.startAt) + " 至 " + at(request.endAt), fulfillmentModeLabel(request.fulfillmentMode),
@@ -406,18 +479,17 @@ Page({
   async operate(command?: Operation) {
     const version = this.generation, owner = this.owner;
     if (!owner || this.data.busy || !this.current(version)) return;
-    this.setData({ busy: true, error: "" });
+    this.setData({ busy: true, error: "", ...(command ? { receipt: null, receiptCustomer: "", receiptNote: "" } : {}) });
     try {
       const receipt = await owner.run(() => this.current(version), this.data.pending, command);
       if (!this.current(version)) return;
-      if (!command) {
-        this.setData({ note: "原操作已核实，请从原客户清单核对结果" });
-        if (this.data.customer) await this.list(1);
-      }
-      else if (receipt.intentId) {
-        this.setData({ note: receipt.duplicate ? "已有相同有效需求，保留原排队时间" : "已登记本次办理" });
-        await this.detail(receipt.intentId);
-      }
+      const id = receipt.intentId;
+      if (!id) throw new Error("原收据缺少候补编号，请核对原操作");
+      this.setData({ receipt: { intentId: id, operationId: receipt.operationId,
+        text: [actions[receipt.action] ?? receipt.action, "原操作已核实", "候补编号 " + id, "修订 " + receipt.revision,
+          receipt.status && "收据状态 " + statuses[receipt.status], receipt.operationId].filter(Boolean).join(" · ") },
+        receiptCustomer: "", receiptNote: "", note: receipt.duplicate ? "已有相同有效需求，保留原排队时间" : "" });
+      await this.detail(id);
     } catch (error) { if (this.current(version)) this.fail(error); }
     finally {
       if (this.current(version)) {
@@ -427,6 +499,13 @@ Page({
     }
   },
   onRecover() { void this.operate(); },
+  onReceipt() {
+    const receipt = this.data.receipt, customerId = this.data.receiptCustomer;
+    if (!receipt || !this.current(this.generation) || this.data.busy || this.data.pending || !mayReadCustomerWaitlist()) return;
+    if (customerId && customerId !== this.customerId) {
+      navigate(buildUrl(ROUTES.waitlist, { id: customerId, focus: receipt.intentId, workspace: currentSession()!.currentWorkspaceId }));
+    } else void this.detail(receipt.intentId);
+  },
   async onSave(event: Tap) {
     const action = String(event.currentTarget.dataset.action), row = this.data.detail, version = this.generation;
     if (this.data.busy || this.data.pending || this.data.readOnly || !mayDelegate() || !this.current(version)) return;

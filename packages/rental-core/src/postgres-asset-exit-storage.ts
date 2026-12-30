@@ -5,10 +5,11 @@ import { getRequestDataScope, getRequestIdentity, getRequestLocationIds } from "
 import { isDeepStrictEqual } from "node:util";
 import type { RentalCoreFactTransaction as Tx } from "./core-fact-storage";
 import { postgresUtc } from "./postgres-utc";
-import { AssetExitReadQuerySchema, type AssetExitCashEntry, type AssetExitCommand, type AssetExitEvent, type AssetExitRecord } from "./asset-exit";
-import { ASSET_PROFILE_READ_CODES } from "./asset-operating-profile";
+import { ASSET_EXIT_KINDS, AssetExitReadQuerySchema, type AssetExitCashEntry, type AssetExitCommand, type AssetExitEvent,
+  type AssetExitKind, type AssetExitRecord } from "./asset-exit";
+import { ASSET_PROFILE_READ_CODES, assetProfileId } from "./asset-operating-profile";
 import { LOT_READ_CODES } from "./operating-lots";
-import { exitedQuantity, exitPhysicalEvidence } from "./postgres-asset-exit-facts";
+import { exitedQuantity, exitHandoverTotals, exitPhysicalEvidence } from "./postgres-asset-exit-facts";
 import { utilizationExitSource } from "./postgres-asset-utilization-exit";
 import { cashAction, exitAuthority, ExitEventSchema, exitFundHistory, exitFunds, exitInvalid, exitNamespace, exitOperationKey,
   exitOwnershipValid, ExitRecordSchema, nextExitStatus } from "./asset-exit-policy";
@@ -36,6 +37,7 @@ export function parseExitRow(row: ExitRow, tenantId: string, workspaceId: string
     || source.remainingQuantity < fields.quantity || (fields.target.kind === "asset" && source.quantity !== 1)
     || (record.status === "disposed") !== !!disposition || (record.status === "approved" && !approval) || (!!disposition && !!fields.sale) !== !!funds
     || (approval && (!exitOwnershipValid(source, fields) || approval.approvedBy === record.createdBy || approval.revision > record.revision
+      || Date.parse(source.effectiveFrom) > Date.parse(approval.approvedAt)
       || !["approved", "cancelled", "disposed"].includes(record.status) || Date.parse(approval.validUntil) <= Date.parse(approval.approvedAt)))
     || (disposition && (!approval || disposition.quantity !== fields.quantity || disposition.revision !== approval.revision + 1
       || Date.parse(disposition.handedOverAt) < Date.parse(approval.approvedAt) || Date.parse(disposition.handedOverAt) > Date.parse(disposition.recordedAt)
@@ -59,6 +61,11 @@ export async function loadExit(tx: Tx, tenantId: string, workspaceId: string, id
   return parseExitRow(rows[0], tenantId, workspaceId);
 }
 
+// 一个批次可有多次交接；整份报表的退出单数不受目标数限制，避免逐单展开绑定参数。
+function idSelection(ids: readonly string[]) {
+  return ids.length === 1 ? sql`${ids[0]}` : sql`SELECT jsonb_array_elements_text(CAST(${JSON.stringify(ids)} AS JSONB))`;
+}
+
 async function verifyHandovers(tx: Tx, records: AssetExitRecord[]) {
   const { tenantId, workspaceId } = records[0];
   const expected = new Set(records.filter(record => record.disposition).map(record => record.id));
@@ -66,7 +73,7 @@ async function verifyHandovers(tx: Tx, records: AssetExitRecord[]) {
   const matches = await tx.$queryRaw<Array<{ exitId: string; valid: boolean }>>(sql`SELECT d."exitId",
       CASE x.kind WHEN 'asset' THEN ${exitPhysicalEvidence("asset")} WHEN 'lot' THEN ${exitPhysicalEvidence("lot")} ELSE FALSE END AS valid
     ${utilizationExitSource}
-    WHERE d."tenantId"=${tenantId} AND d."workspaceId"=${workspaceId} AND d."exitId" IN (${join(records.map(record => record.id))})`);
+    WHERE d."tenantId"=${tenantId} AND d."workspaceId"=${workspaceId} AND d."exitId" IN (${idSelection(records.map(record => record.id))})`);
   for (const row of matches) if (!row.valid || !expected.delete(row.exitId)) throw exitInvalid();
   if (expected.size) throw exitInvalid();
 }
@@ -120,7 +127,7 @@ export async function exitHistory(tx: Tx, record: AssetExitRecord, projection?: 
   return (await exitHistories(tx, [record], projection))[0];
 }
 
-type ExitScope = { tenantId: string; workspaceId: string; actor: string; own: boolean; locations: readonly string[] | undefined };
+export type ExitScope = { tenantId: string; workspaceId: string; actor: string; own: boolean; locations: readonly string[] | undefined };
 
 /** e 是退出单。清单在翻页前收窄，经营期间则要求该对象截至当时的全部交接均可读。 */
 export function exitVisibility({ actor, own, locations }: ExitScope, canReadAsset: boolean, canReadLot: boolean) {
@@ -139,13 +146,24 @@ export function exitVisibility({ actor, own, locations }: ExitScope, canReadAsse
         ${own ? sql`AND l."createdBy"=${actor}` : sql``}))))`;
 }
 
-/** 经营期间在已核权益和原对象的同一事务内调用。按登记时点截取，按实际交接顺序交付。
- * revision 固定为实物修订，record.revision 可随之后的收款变化。经营金额仍从逐笔 cash 读取。 */
-export async function readExitHandovers(tx: Tx, scope: ExitScope & { target: Pick<AssetExitRecord["fields"]["target"], "kind" | "id"> },
+/** revision 固定为实物修订，record.revision 可随之后的收款变化。经营金额只从逐笔 cash 读取。 */
+function exitHandover({ record, cashFacts, history }: Awaited<ReturnType<typeof exitHistory>>) {
+  const { disposition, approval, source } = record;
+  if (!disposition || !approval || record.status !== "disposed") throw exitInvalid();
+  return { ...disposition, exitId: record.id, originalQuantity: source.quantity, remainingQuantity: source.remainingQuantity - disposition.quantity,
+    operationId: history[disposition.revision - 1].operationId, approvalOperationId: history[approval.revision - 1].operationId,
+    approval, record: { ...record, disposition, approval }, cash: cashFacts };
+}
+
+/** 经营期间在已核权益和原对象的同一事务内调用。按登记时点截取，逐目标按实际交接顺序交付。
+ * 未发生退出的目标保留空数组。任一已登记交接不可见或原件不全时，拒绝整批汇总。 */
+export async function readExitHandoversByTarget(tx: Tx, scope: ExitScope, kind: AssetExitKind, ids: readonly string[],
   observedAt = new Date().toISOString()) {
-  const { tenantId, workspaceId, target: { kind, id } } = scope;
+  const { tenantId, workspaceId } = scope;
   const identity = structuredClone(getRequestIdentity());
   const access = exitAuthority(identity, tenantId, workspaceId);
+  if (!ASSET_EXIT_KINDS.includes(kind) || !Array.isArray(ids) || ids.some(id => !assetProfileId.safeParse(id).success))
+    throw new BadRequestException("处置交接的经营对象无效");
   const asset = access.has(ASSET_PROFILE_READ_CODES) && access.has(["rental-core:asset:view", "rental-core:asset:manage"]);
   const lot = access.has(LOT_READ_CODES);
   const denied = () => new ForbiddenException("当前身份缺少经营对象、交接地点或处置款权限");
@@ -154,26 +172,40 @@ export async function readExitHandovers(tx: Tx, scope: ExitScope & { target: Pic
   if (!AssetExitReadQuerySchema.shape.asOf.safeParse(observedAt).success || Date.parse(observedAt) > Date.now())
     throw new BadRequestException("处置交接的截至时点无效");
   const asOf = new Date(observedAt).toISOString();
+  const targets = [...new Set(ids)];
+  const result = new Map<string, ReturnType<typeof exitHandover>[]>();
+  for (const id of targets) result.set(id, []);
+  if (!targets.length) return result;
   const rows = await tx.$queryRaw<Array<ExitRow & { visible: boolean }>>(sql`
     SELECT e.*, ${exitVisibility(scope, asset, lot)} AS visible FROM rental_asset_exits e
     JOIN rental_asset_exit_dispositions d ON d."tenantId"=e."tenantId" AND d."workspaceId"=e."workspaceId" AND d."exitId"=e.id
-    WHERE e."tenantId"=${tenantId} AND e."workspaceId"=${workspaceId} AND e.kind=${kind} AND e."targetId"=${id}
+    WHERE e."tenantId"=${tenantId} AND e."workspaceId"=${workspaceId} AND e.kind=${kind} AND e."targetId" IN (${idSelection(targets)})
       AND d."recordedAt"<=${postgresUtc(new Date(asOf))}
-    ORDER BY d."recordedAt",e.body#>'{source,exitedQuantity}',e.id`);
+    ORDER BY e."targetId",d."recordedAt",e.body#>'{source,exitedQuantity}',e.id`);
   if (rows.some(row => !row.visible)) throw denied();
-  const total = await exitedQuantity(tx, tenantId, workspaceId, kind, id, asOf);
+  const totals = await exitHandoverTotals(tx, tenantId, workspaceId, kind, targets, asOf);
   const versions = await exitHistories(tx, rows.map(row => parseExitRow(row, tenantId, workspaceId)), { asOf, seeCash: true });
-  const handovers = versions.map(({ record, cashFacts, history }) => {
-    const { disposition, approval, source } = record;
-    if (!disposition || !approval || record.status !== "disposed" || source.target.kind !== kind || source.target.id !== id) throw exitInvalid();
-    return { ...disposition, exitId: record.id, originalQuantity: source.quantity, remainingQuantity: source.remainingQuantity - disposition.quantity,
-      operationId: history[disposition.revision - 1].operationId, approvalOperationId: history[approval.revision - 1].operationId,
-      approval, record: { ...record, disposition, approval }, cash: cashFacts };
-  });
-  const last = handovers.at(-1);
-  if ((last ? last.originalQuantity - last.remainingQuantity : 0) !== total) throw exitInvalid();
-  if (!isDeepStrictEqual(identity, getRequestIdentity())) throw denied();
-  return handovers;
+  for (const version of versions) {
+    const { target } = version.record.source;
+    const handovers = result.get(target.id);
+    if (!handovers || target.kind !== kind) throw exitInvalid();
+    handovers.push(exitHandover(version));
+  }
+  for (const [id, handovers] of result) {
+    const last = handovers.at(-1), total = totals.get(id);
+    if ((last ? last.originalQuantity - last.remainingQuantity : 0) !== (total?.quantity ?? 0)
+      || last && Date.parse(last.handedOverAt) !== total?.lastHandoverAt.getTime()) throw exitInvalid();
+  }
+  if (!isDeepStrictEqual(identity, getRequestIdentity()) || scope.own !== (getRequestDataScope() === "own")
+    || !isDeepStrictEqual(scope.locations, getRequestLocationIds())) throw denied();
+  return result;
+}
+
+export async function readExitHandovers(tx: Tx, scope: ExitScope & { target: Pick<AssetExitRecord["fields"]["target"], "kind" | "id"> },
+  observedAt = new Date().toISOString()) {
+  const { kind, id } = scope.target;
+  const byTarget = await readExitHandoversByTarget(tx, scope, kind, [id], observedAt);
+  return byTarget.get(id)!;
 }
 
 /** 清单、详情和期间使用相同的实物及回款核验。按页加载原件，避免每张退出单单独往返数据库。 */
@@ -185,7 +217,7 @@ export async function exitHistories(tx: Tx, records: AssetExitRecord[], projecti
     if (tenantId !== record.tenantId || workspaceId !== record.workspaceId || groups.has(record.id)) throw exitInvalid();
     groups.set(record.id, { events: [], payments: [] });
   }
-  const ids = join([...groups.keys()]);
+  const ids = idSelection([...groups.keys()]);
   const stored = await tx.$queryRaw<StoredEvent[]>(sql`SELECT "exitId", revision, action, "operationId", "recordedBy", "recordedAt", body
     FROM rental_asset_exit_events WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND "exitId" IN (${ids})
     ORDER BY "exitId",revision`);

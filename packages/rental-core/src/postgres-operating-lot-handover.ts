@@ -73,19 +73,31 @@ async function periodHistory(tx: Tx, scope: Scope, ids: string[]) {
         AND c.status='confirmed' AND c.body->'revision'=to_jsonb(c.revision)
       WHERE e."tenantId"=${tenantId} AND e."workspaceId"=${workspaceId} AND e.kind='lot'
       ORDER BY e."targetId",e.revision`);
+  // 实付沿祖先交接时也须有原办理收据，正文指纹本身不能证明该操作已提交。
+  const keys = rows.map(row => requestFingerprint([workspaceId, row.recordedBy, row.operationId]));
+  const receipts = rows.length ? await tx.$queryRaw<{ key: string; requestHash: string; response: unknown }[]>(sql`
+    SELECT "idempotencyKey" AS key, "requestHash", response FROM rental_order_idempotency_records
+    WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND "orderId" IS NULL AND action='asset_period.command'
+      AND status='succeeded' AND "idempotencyKey" IN (SELECT jsonb_array_elements_text(CAST(${JSON.stringify(keys)} AS JSONB)))`) : [];
+  if (receipts.length !== rows.length) throw invalid();
+  const byKey = new Map(receipts.map(row => [row.key, row]));
   const history = new Map<string, PeriodEvent[]>();
   const unverified = new Set<string>();
-  for (const row of rows) {
+  for (const [index, row] of rows.entries()) {
     const target = { kind: "lot", id: row.targetId };
     const events = history.get(row.targetId) ?? [];
     const event = row.body?.event;
+    const original = byKey.get(keys[index]);
+    const receipt = { target, action: row.action, operationId: row.operationId, status: "committed", revision: row.revision, eventId: row.id };
     if (!event || !assetPeriodCommand.safeParse(event.input).success || row.id !== event.id || row.revision !== events.length + 1
       || event.revision !== row.revision || row.body.fingerprint !== requestFingerprint({ tenantId, workspaceId, target, event })
       || row.action !== event.input.action || row.operationId !== event.input.operationId || row.month !== event.input.month
       || row.recordedBy !== event.recordedBy || row.recordedAt.toISOString() !== event.recordedAt
       || row.closedMonth !== (row.action === "close" ? row.month : null)
       || row.adjustmentMonth !== (event.input.action === "adjust" ? event.input.adjustmentMonth : null)
-      || row.paymentLine !== ("reference" in event.input ? event.input.reference : null)) throw invalid();
+      || row.paymentLine !== ("reference" in event.input ? event.input.reference : null)
+      || !original || original.requestHash !== requestFingerprint({ tenantId, workspaceId, actorId: row.recordedBy, target, input: event.input })
+      || !isDeepStrictEqual(original.response, { tenantId, workspaceId, actorId: row.recordedBy, receipt })) throw invalid();
     if (!paymentSourceMatches(row, scope)) unverified.add(event.id);
     events.push(event);
     history.set(row.targetId, events);

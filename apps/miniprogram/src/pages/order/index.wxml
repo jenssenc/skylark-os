@@ -216,7 +216,7 @@
         <view class="chips mt-8">
           <view class="chip {{cancelReason === item ? 'chip--active' : ''}} {{pendingCancelKey ? 'option--disabled' : ''}}" wx:for="{{cancelReasons}}" wx:key="*this" data-reason="{{item}}" hover-class="btn-hover" bindtap="onPickReason">{{item}}</view>
         </view>
-        <view class="input-box mt-16"><input placeholder="补充说明（可选）" maxlength="200" value="{{cancelReason}}" disabled="{{pendingCancelKey}}" bindinput="onReasonInput" /></view>
+        <view class="input-box mt-16"><input placeholder="补充说明（可选）" maxlength="200" value="{{cancelReason}}" disabled="{{pendingCancelKey || cancelSubmitting}}" bindinput="onReasonInput" /></view>
       </block>
       <view wx:if="{{cancelError}}" class="notice notice--danger mt-16">{{cancelError}}</view>
       <view slot="footer">
@@ -244,7 +244,7 @@
         <view class="chips mt-8">
           <view class="chip {{feeReason === item ? 'chip--active' : ''}} {{feePendingKey ? 'option--disabled' : ''}}" wx:for="{{feeReasons}}" wx:key="*this" data-reason="{{item}}" hover-class="btn-hover" bindtap="onPickFeeReason">{{item}}</view>
         </view>
-        <view class="input-box mt-16"><input placeholder="补充说明（可选）" maxlength="200" value="{{feeReason}}" disabled="{{feePendingKey}}" bindinput="onFeeReasonInput" /></view>
+        <view class="input-box mt-16"><input placeholder="补充说明（可选）" maxlength="200" value="{{feeReason}}" disabled="{{feePendingKey || feeSubmitting}}" bindinput="onFeeReasonInput" /></view>
       </block>
       <view wx:else class="notice notice--neutral mt-8">确认后该费用将计入你的结算，且不可再改为异议；如有疑问请先选择“有异议”。</view>
       <view wx:if="{{feeError}}" class="notice notice--danger mt-16">{{feeError}}</view>

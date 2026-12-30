@@ -1,4 +1,4 @@
-/** 候补在原库存事务内逐件核对连续租期。只返回各型号可连续交付的上限，原预占峰值仍须独立满足。 */
+/** 候补在原库存事务内核对连续租期和未释放份额。周转和交接只解释占用，原预占峰值仍须独立满足。 */
 import { ServiceUnavailableException } from "@nestjs/common";
 import { join, sqltag as sql } from "@prisma/client/runtime/library";
 import { ACTIVE_ASSIGNMENTS, allocationConflict, type AssignmentOccupancy } from "./allocation-policy";
@@ -16,6 +16,7 @@ import type { WaitlistEquipmentReview } from "./waitlist-matching-compatibility"
 export type WaitlistWindow = Pick<RentalOrder, "startAt" | "endAt" | "ruleSnapshot" | "fulfillmentLocationId" | "returnLocationId">
   & { categoryCode: string; timeZone: string; reviewEquipment?: WaitlistEquipmentReview };
 export type WaitlistStockRead = WaitlistWindow & { additional?: WaitlistWindow[]; consumableIds?: string[]; stockIds?: string[] };
+export type WaitlistHold = { locationId: string; turnaround: boolean; partialCleaning: boolean };
 type Asset = Pick<RentalAsset, "id" | "itemGroupId" | "locationId" | "status">;
 type Assignment = {
   id: string; assetId: string; orderId: string; status: string; locationId: string | null; returnLocationId: string;
@@ -39,7 +40,7 @@ function checkBuffers(rule: RentalRuleConfig) {
 export async function readWaitlistBalances(tx: Pick<RentalCoreFactTransaction, "$queryRaw">,
   tenantId: string, workspaceId: string, locationId: string, ids: string[], at: Date) {
   if (!ids.length) return [];
-  type Balance = { tenantId: string; workspaceId: string; itemGroupId: string; locationId: string;
+  type Balance = WaitlistHold & { tenantId: string; workspaceId: string; itemGroupId: string;
     onHandQuantity: number; maintenanceQuantity: number; verified: boolean };
   const scope = sql`"tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND "locationId"=${locationId}
     AND "itemGroupId" IN (${join(ids)})`;
@@ -49,6 +50,8 @@ export async function readWaitlistBalances(tx: Pick<RentalCoreFactTransaction, "
       FROM rental_stock_balances WHERE ${scope}
     ), held AS (
       SELECT "itemGroupId",sum(quantity::bigint-"restoredQuantity") AS remaining,
+        bool_or("receivedAt"<=${postgresUtc(at)} AND "bufferUntil">${postgresUtc(at)}) AS turnaround,
+        bool_or("restoredQuantity">0) AS "partialCleaning",
         bool_and("bufferUntil">="receivedAt" AND "restoredQuantity">=0 AND "restoredQuantity"<quantity
           AND CASE WHEN "restoredQuantity"=0 THEN true ELSE "restoredQuantity"=(
             SELECT coalesce(sum(-l."maintenanceDelta"::bigint),0) FROM rental_stock_ledger_entries l
@@ -88,12 +91,32 @@ export async function readWaitlistBalances(tx: Pick<RentalCoreFactTransaction, "
       FROM rental_stock_dispositions d WHERE ${scope} AND "assetId" IS NULL AND status IN ('blocked','buffered')
       GROUP BY "itemGroupId"
     )
-    SELECT b.*, (b."itemGroupId" IS NOT NULL AND b."maintenanceQuantity" BETWEEN 0 AND b."onHandQuantity"
+    SELECT b.*,coalesce(h.turnaround,false) AS turnaround,coalesce(h."partialCleaning",false) AS "partialCleaning",
+      (b."itemGroupId" IS NOT NULL AND b."maintenanceQuantity" BETWEEN 0 AND b."onHandQuantity"
       AND (h."itemGroupId" IS NULL
       OR h.valid AND h.remaining<=b."maintenanceQuantity")) AS verified
     FROM balances b FULL JOIN held h ON b."itemGroupId"=h."itemGroupId"`);
   if (rows.some(row => !row.verified)) throw new ServiceUnavailableException("隔离库存与未恢复的归还处置不一致");
   return rows;
+}
+
+/** 原限制随实物，跨店历史仍须排除。只有同店同型号的实际归还处置才能说明本池正在周转。 */
+export async function readWaitlistAssetHolds(tx: Pick<RentalCoreFactTransaction, "$queryRaw">,
+  tenantId: string, workspaceId: string, assetIds: string[], at: Date) {
+  if (!assetIds.length) return [];
+  return tx.$queryRaw<Array<{ id: string; turnaround: boolean }>>(sql`
+    SELECT a.id,coalesce(bool_or(d."locationId"=a."locationId" AND d."itemGroupId"=a."itemGroupId"
+      AND d.quantity=1 AND d."restoredQuantity"=0 AND d."receivedAt"<=${postgresUtc(at)}
+      AND d."bufferUntil">${postgresUtc(at)}),false) AS turnaround
+    FROM rental_assets a LEFT JOIN rental_stock_dispositions d
+      ON d."tenantId"=a."tenantId" AND d."workspaceId"=a."workspaceId" AND d."assetId"=a.id AND d.status IN ('blocked','buffered')
+    WHERE a."tenantId"=${tenantId} AND a."workspaceId"=${workspaceId} AND a.id IN (${join(assetIds)})
+      AND (a.status='inspection' OR d.id IS NOT NULL OR EXISTS (SELECT 1 FROM rental_work_orders w
+        WHERE w."tenantId"=a."tenantId" AND w."workspaceId"=a."workspaceId" AND w."assetId"=a.id
+          AND w.status IN ('pending','in_progress','pending_review')
+          AND NOT EXISTS (SELECT 1 FROM rental_asset_controls c WHERE c."tenantId"=w."tenantId" AND c."workspaceId"=w."workspaceId"
+            AND c."assetId"=a.id AND c."workOrderId"=w.id AND c.status='active')))
+    GROUP BY a.id`);
 }
 
 /** 同一取货店的一批方案共用原预占。按双方冻结缓冲筛半开区间，耗材、在租、承运和异常行留给原规则核对。 */

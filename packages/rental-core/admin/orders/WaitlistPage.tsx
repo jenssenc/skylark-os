@@ -12,6 +12,7 @@ import { OriginalQuote, useWaitlistClient } from "./WaitlistOrderSource";
 import { waitlistStatuses as status } from "./WaitlistInsightPanel";
 import { WaitlistDelegation } from "./WaitlistDelegation";
 import { WaitlistFulfillment } from "./WaitlistFulfillment";
+import { generalMatchReasons, PoolRecoveryBasis } from "./WaitlistInventoryImpact";
 import { timeSpanParts } from "./orderListPresentation";
 import { RENTAL_PRICING_UNIT_LABELS, WAITLIST_STATUSES, type WaitlistIntent, type WaitlistStaffListQuery, type WaitlistStatus } from "@rental-os/rental-core";
 import { isValidTimeZone } from "@rental-os/rental-core/business-day";
@@ -20,7 +21,7 @@ import { detailFulfillmentLabels } from "./orderDetailPresentation";
 import { RENTAL_ORDER_PAGES } from "./pages";
 import { OrderMoney } from "./OrderDetailSummary";
 import { WaitlistBatchPanel, WaitlistNotices, WaitlistStatisticsPanel } from "./WaitlistOperations";
-import { waitlistMatchLabels as matches } from "./waitlist-messages";
+import { waitlistMatchLabels as matches, waitlistReason } from "./waitlist-messages";
 
 const actions: Record<string, string> = { register: "登记", revise: "修订", pause: "暂停", resume: "恢复", cancel: "取消",
   quote: "报价", order: "转单", expire: "到期", convert: "转单", notify: "通知" };
@@ -50,7 +51,8 @@ function Directory({ scope, intentId, customerId }: { scope: string; intentId?: 
   const [params, setParams] = useSearchParams();
   const [historyPage, setHistoryPage] = useState(1);
   const [expandedQuote, setExpandedQuote] = useState<string>();
-  const can = (action: string) => session.authenticated && session.sessionVerified && host.canAccess("rental", [{ resource: "waitlist", action }]);
+  const can = (action: string) => session.authenticated && session.sessionVerified && session.hasPermission("rental-core:waitlist:" + action)
+    && host.canAccess("rental", [{ resource: "waitlist", action }]);
   const canNotify = can("notify") && session.hasPermission("system:integration:manage") && session.user?.locationScope?.mode === "all"
     && (session.user.dataScope === "all" || session.user.dataScope === "store");
   const canAnalyze = can("analyze") && session.hasPermission("rental-os:order:view");
@@ -143,10 +145,14 @@ function Directory({ scope, intentId, customerId }: { scope: string; intentId?: 
   const quoteStage = row?.quoteStage && mayReadOrder() ? quoteStages[row.quoteStage] : undefined;
   const quoteId = quoteStage && row?.quoteExpiresAt && row.quoteId ? keyOf(row.quoteId) : undefined;
   const delegated = <WaitlistDelegation scope={scope} client={client} row={row} detail={!!intentId} go={go} customerFilter={customerId}
-    canManage={can("manage") && session.hasPermission("rental-core:waitlist:manage")}
+    canManage={can("manage")}
     items={products.filter(item => item.status === "enabled").map(item => ({ label: item.name, value: item.id }))}
     places={locations.filter(item => item.status === "enabled")} />;
   const { compact, toggle } = useCompactList();
+  const affectedLines = (pool: NonNullable<typeof last>["shortages"][number]) => pool.lineIds?.length
+    ? pool.lineIds.join(" · ") : demand?.lines.length === 1 && demand.lines[0].lineId === pool.lineId ? pool.lineId : t("待核实");
+  const specifications = (line: WaitlistIntent["fields"]["demand"]["lines"][number]) => Object.entries(line.requirements ?? {})
+    .map(pair => pair.join(" · ")).join("、") || "—";
   if (!mayRead) return <CorePage title={t("缺货候补")}><Alert type="warning" title={t("候补读取受限")} /></CorePage>;
   if (intentId) return <CorePage title={t("候补详情")} summary={row?.intentId} actions={[
     { id: "list", kind: "open", label: { default: t(tab === "statistics" ? "返回转化统计" : tab === "notify" ? "返回到货通知" : "返回候补清单") },
@@ -158,7 +164,7 @@ function Directory({ scope, intentId, customerId }: { scope: string; intentId?: 
       {row && demand && <RecordDetailStack>
         {orderId && row.associationPending && <Alert type="warning" title={t("订单已成立，候补关联待补齐")}
           description={t("请核对原订单和原操作，刷新后查看关联进度。")} />}
-        <ListSection title={t("候补条件")} extra={<Badge value={row.status} />}>
+        <ListSection title={t("候补条件")} extra={<>{toggle}<Badge value={row.status} /></>}>
           <RecordFacts items={[
             { key: "created", label: t("登记时间"), value: date(row, row.createdAt) },
             { key: "customer", label: t("客户编号"), value: row.customerId ?? "—" },
@@ -178,16 +184,26 @@ function Directory({ scope, intentId, customerId }: { scope: string; intentId?: 
               onClick={() => { if (mayReadOrder()) setExpandedQuote(expandedQuote === quoteId ? undefined : quoteId); }}>
               {t(expandedQuote === quoteId ? "收起原报价" : "查看原报价")}</Button></> }] : []),
             ...(quoteStage && row.quoteExpiresAt ? [{ key: "quoteExpires", label: t("报价有效至"), value: date(row, row.quoteExpiresAt) }] : []),
-            ...(orderId ? [{ key: "order", label: t("关联订单"), value:
-              <Button onClick={() => { if (mayReadOrder()) navigation.openOrder(orderId); }}>{orderId}</Button> }] : [])
+            ...(orderId ? [{ key: "order", label: t("关联订单"), wide: true, value: <>{compact && <div>{orderId}</div>}
+              <Button onClick={() => { if (mayReadOrder()) navigation.openOrder(orderId); }}>{compact ? t("查看原订单") : orderId}</Button></> }] : [])
           ]} />
-          <Table rowKey="lineId" dataSource={demand.lines} pagination={false} scroll={{ x: "max-content" }} columns={[
+          <Table rowKey="lineId" dataSource={demand.lines} pagination={false} scroll={{ x: "max-content" }}
+            compactRow={compact ? line => <RecordFacts items={[
+              { key: "item", label: t("商品"), value: product(line.itemGroupId) }, { key: "quantity", label: t("数量"), value: line.quantity },
+              { key: "id", label: t("需求行"), value: line.lineId, wide: true },
+              ...(line.parentLineId ? [{ key: "parent", label: t("附件所属行"), value: line.parentLineId, wide: true }] : []),
+              ...(line.pricingGroupId ? [{ key: "group", label: t("租赁选项"), value: line.pricingGroupId, wide: true }] : []),
+              { key: "price", label: t("计价单位"), value: line.pricingUnit ? t(RENTAL_PRICING_UNIT_LABELS[line.pricingUnit]) : t("自动") },
+              { key: "usage", label: t("使用量"), value: line.usageQuantity },
+              { key: "spec", label: t("必要规格"), value: specifications(line), wide: true },
+              { key: "alternative", label: t("可接受替代"), value: line.alternativeItemGroupIds?.map(product).join("、") || t("仅原型号"), wide: true }
+            ]} /> : undefined} columns={[
             { title: t("需求行"), dataIndex: "lineId" }, { title: t("商品"), render: (_, line) => product(line.itemGroupId) },
             { title: t("数量"), dataIndex: "quantity" }, { title: t("附件所属行"), render: (_, line) => line.parentLineId ?? "—" },
             { title: t("租赁选项"), render: (_, line) => line.pricingGroupId ?? "—" },
             { title: t("计价单位"), render: (_, line) => line.pricingUnit ? t(RENTAL_PRICING_UNIT_LABELS[line.pricingUnit]) : t("自动") },
             { title: t("使用量"), render: (_, line) => line.usageQuantity ?? "—" },
-            { title: t("必要规格"), render: (_, line) => Object.entries(line.requirements ?? {}).map(pair => pair.join(" · ")).join("、") || "—" },
+            { title: t("必要规格"), render: (_, line) => specifications(line) },
             { title: t("可接受替代"), render: (_, line) => line.alternativeItemGroupIds?.map(product).join("、") || t("仅原型号") }
           ]} />
           {demand.services?.map((service, index) => <p key={index}>{t("增值服务")} · {service.serviceId} × {service.quantity}
@@ -196,25 +212,40 @@ function Directory({ scope, intentId, customerId }: { scope: string; intentId?: 
           </p>)}
         </ListSection>
         {orderId && <WaitlistFulfillment client={client} detail={row} intentId={row.intentId} orderId={orderId} quoteId={quoteId}
-          scope={scope} product={product} place={place} allowed={mayReadOrder} />}
+          scope={scope} product={product} place={place} allowed={mayReadOrder} compact={compact} />}
         {quoteId && quoteId === expandedQuote && <OriginalQuote row={row} scope={scope} allowed={mayReadOrder}
           date={value => date(row, value)} timeZone={demand.timeZone} product={product} place={place} />}
         <ListSection title={t("最近匹配")}>
-          {last ? <><p>{date(row, last.observedAt)} · {t(matches[last.status])} · {last.reasons.map(reason => t(reason)).join("、")}</p>
+          {last ? <><p>{[date(row, last.observedAt), t(matches[last.status]), ...generalMatchReasons(last).map(reason => t(waitlistReason(reason)))].join(" · ")}</p>
             {last.shortages.length > 0 && <Table rowKey={(shortage) => JSON.stringify([shortage.lineId, shortage.itemGroupId, shortage.reason])}
-              dataSource={last.shortages} scroll={{ x: "max-content" }} pagination={false} columns={[
-                { title: t("涉及需求行"), render: (_, pool) => pool.lineIds?.length ? pool.lineIds.join(" · ")
-                  : demand.lines.length === 1 ? pool.lineId : t("待核实") },
+              dataSource={last.shortages} scroll={{ x: "max-content" }} pagination={false}
+              compactRow={compact ? pool => <RecordFacts items={[
+                { key: "goods", label: t("缺件商品"), value: product(pool.itemGroupId) },
+                { key: "missing", label: t("整池缺量"), value: pool.missingQuantity ?? t("待核实") },
+                { key: "lines", label: t("涉及需求行"), value: affectedLines(pool), wide: true },
+                { key: "reason", label: t("原因"), value: t(pool.reason), wide: true },
+                { key: "basis", label: t("预计恢复依据"), value: <PoolRecoveryBasis pool={pool} />, wide: true }
+              ]} /> : undefined} columns={[
+                { title: t("涉及需求行"), render: (_, pool) => affectedLines(pool) },
                 { title: t("缺件商品"), render: (_, line) => product(line.itemGroupId) },
-                { title: t("整池缺量"), render: (_, line) => line.missingQuantity ?? t("待核实") }, { title: t("原因"), render: (_, line) => t(line.reason) }
+                { title: t("整池缺量"), render: (_, line) => line.missingQuantity ?? t("待核实") },
+                { title: t("原因"), render: (_, line) => t(line.reason) },
+                { title: t("预计恢复依据"), render: (_, pool) => <PoolRecoveryBasis pool={pool} /> }
               ]} />}
           </> : <p>{t("尚无观察记录")}</p>}
         </ListSection>
-        <ListSection title={t("通知履历")}><WaitlistNotices rows={row.opportunities} at={value => date(row, value)} /></ListSection>
-        <ListSection title={t("修订履历")}><Table rowKey="revision" dataSource={row.history} pagination={false} scroll={{ x: "max-content" }} columns={[
+        <ListSection title={t("通知履历")}><WaitlistNotices compact={compact} rows={row.opportunities} at={value => date(row, value)} /></ListSection>
+        <ListSection title={t("修订履历")}><Table rowKey="revision" dataSource={row.history} pagination={false} scroll={{ x: "max-content" }}
+          compactRow={compact ? entry => <RecordFacts items={[
+            { key: "revision", label: t("修订"), value: entry.revision }, { key: "source", label: t("来源"), value: t(sources[entry.source]) },
+            { key: "action", label: t("动作"), value: t(actions[entry.action] ?? entry.action) },
+            { key: "time", label: t("办理时间"), value: date(row, entry.occurredAt) },
+            { key: "queued", label: t("原入队时间"), value: entry.queuedAt ? date(row, entry.queuedAt) : t("待核实") }
+          ]} /> : undefined} columns={[
           { title: t("修订"), dataIndex: "revision" }, { title: t("来源"), render: (_, entry) => t(sources[entry.source]) },
           { title: t("动作"), render: (_, entry) => t(actions[entry.action] ?? entry.action) },
-          { title: t("时间"), render: (_, entry) => date(row, entry.occurredAt) }
+          { title: t("办理时间"), render: (_, entry) => date(row, entry.occurredAt) },
+          { title: t("原入队时间"), render: (_, entry) => entry.queuedAt ? date(row, entry.queuedAt) : t("待核实") }
         ]} /></ListSection>
         {(historyPage > 1 || row.moreOpportunities || row.moreHistory) && <div>
           <Button disabled={historyPage === 1} onClick={() => setHistoryPage(historyPage - 1)}>{t("上一页")}</Button>

@@ -7,7 +7,7 @@ import { App, Checkbox, Drawer, Form, Input, RecordFacts, SaveButton, Select } f
 import { PurchaseReturnCommandSchema, type PurchaseRefund, type PurchaseReturnClaim, type PurchaseReturnCommand } from "@rental-os/rental-core";
 import { OrderMoney } from "../orders/OrderDetailSummary";
 import { useOrderEditor } from "../orders/useOrderEditor";
-import { returnActions } from "./PurchaseReturnOperation";
+import { PurchaseReturnRejected, returnActions } from "./PurchaseReturnOperation";
 
 export type PurchaseEdit = { claim: PurchaseReturnClaim } & (
   { action: "handover"; item: PurchaseReturnClaim["handovers"]["options"][number] } |
@@ -33,7 +33,9 @@ export function PurchaseReturnEditor({ edit, disabled, recovery, at, onClose, su
   const identity = JSON.stringify([claim.claimId, claim.acquisitionRevision, action, expectedRevision,
     handover?.exitId, handover?.rootId, handover?.exitRevision, handover?.physicalId, refund?.refundId, refund?.refundRevision]);
   const editor = useOrderEditor({ form, identity, disabled,
-    onError: error => message.error(error instanceof Error ? error.message : t("请核对办理内容")),
+    onError: error => {
+      if (!(error instanceof PurchaseReturnRejected)) message.error(error instanceof Error ? t(error.message) : t("请核对办理内容"));
+    },
     async onSave(values) {
       const common = { action, operationId: crypto.randomUUID(), expectedRevision, acquisitionId: claim.acquisitionId,
         acquisitionRevision: claim.acquisitionRevision, lineId: claim.lineId, reason: values.reason,

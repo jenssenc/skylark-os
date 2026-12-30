@@ -29,7 +29,7 @@ const linesAtRevision = z.array(requested.extend({ parentLineId: waitId.optional
 const observedLines = z.array(requested.extend({ unit: z.string().min(1).max(191).nullable(),
   status: z.enum(["satisfied", "blocked", "unknown"]) }).strict()).min(1).max(100);
 const observedPools = z.array(z.object({ itemGroupId: waitId, lineId: waitId, lineIds: z.array(waitId).min(1).max(100).optional(),
-  missingQuantity: z.number().int().positive().safe().optional() })).min(1);
+  missingQuantity: z.number().int().positive().safe().optional(), recoveryReasons: z.array(z.string().trim().min(1)).optional() })).min(1);
 type Snapshot = { requested: unknown; inventoryAt: Date | null; inventoryRevision: number | null;
   inventoryComplete: boolean | null; observed: unknown; parts: unknown; observedAt: string | null };
 
@@ -55,7 +55,9 @@ function inventoryAtShortage(row: Snapshot) {
     // 旧版只有一行的清单可唯一确定来源。多行的旧说明文字不作结构化依据。
     const lineIds = ids ?? (lines.size === 1 ? [pool.lineId] : []);
     for (const id of lineIds) affected.add(id);
-    inventoryPools.push({ itemGroupId: pool.itemGroupId, lineIds, missingQuantity: pool.missingQuantity ?? null });
+    // 不把同轮其他地点、改期或替代件的原因记在这个池上。
+    inventoryPools.push({ itemGroupId: pool.itemGroupId, lineIds, missingQuantity: pool.missingQuantity ?? null,
+      ...(pool.recoveryReasons?.length && { recoveryReasons: [...new Set(pool.recoveryReasons)] }) });
   }
   if (row.observed === null) return { ...result, inventoryComplete: null };
   const observations = observedLines.safeParse(row.observed).data;

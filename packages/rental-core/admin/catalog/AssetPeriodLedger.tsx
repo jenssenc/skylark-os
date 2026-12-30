@@ -4,7 +4,7 @@ import { corePageKey, resolveCorePageLocation, type CorePageLocation } from "@re
 import { useCorePageHost } from "@rental-os/platform-admin/core";
 import { useLocale } from "@rental-os/platform-admin/locale";
 import { ActionButton, Alert, Button, DataTableText, Input, ListFilterBar, ListFilterItem, ListSection, RecordDetailStack,
-  RecordFacts, Select, Table, Tabs, useCompactList } from "@rental-os/platform-admin/ui";
+  RecordDisclosure, RecordFacts, Select, Table, Tabs, useCompactList } from "@rental-os/platform-admin/ui";
 import type { AssetCostReference, AssetPeriodAction, AssetPeriodAmounts, AssetPeriodEntry, AssetPeriodHandover,
   AssetPeriodSnapshot, AssetPeriodView } from "@rental-os/rental-core";
 import { businessDateKey } from "@rental-os/rental-core/business-day";
@@ -91,10 +91,13 @@ export function AssetPeriodLedger({ context, view, can, check, open, disabled, t
   const { current, closed, adjusted, payback, policy } = view;
   const readDepreciation = host.canAccess("rental", [{ resource: "asset.depreciation", action: "view" }]);
   const depreciation = readDepreciation ? view.depreciation : null;
+  const valuationIssues = readDepreciation ? current.gaps.filter(code => code === "depreciation_handover_changed"
+    || code === "depreciation_cost_changed") : [];
   const isLot = view.target.kind === "lot";
   const handoverGaps = isLot ? current.gaps.filter(code => Object.hasOwn(lotHandoverGaps, code)) : [];
   const unassigned = handoverGaps.includes("lot_payment_unassigned");
   const ended = Date.parse(view.endAt) <= Date.parse(view.observedAt);
+  const exitFilter = { kind: view.target.kind, targetId: view.target.id };
   // 汇总中的含调整版沿最后一次调整或原关期版本钻取。未结月份只能进入月结核对。
   const tab = tabKey === "adjusted" && adjusted ? "adjusted"
     : tabKey === "adjusted" || tabKey === "closed" ? closed ? "closed" : "close"
@@ -115,7 +118,7 @@ export function AssetPeriodLedger({ context, view, can, check, open, disabled, t
     params: { lotId } }, label, { month });
   const lineage = (month: string) => lotLink(view.target.id, month, "核对父子批次");
   const reviewGap = (code: string) => {
-    if (code === "partial_exit") return origin(assetExitLocation(), "资产退出", { kind: view.target.kind, targetId: view.target.id });
+    if (code === "partial_exit") return origin(assetExitLocation(), "资产退出", exitFilter);
     if (isLot && Object.hasOwn(lotHandoverGaps, code)) return lineage(view.month);
     if (code.startsWith("payment_")) return <Button type="link" onClick={() => {
       check();
@@ -161,23 +164,31 @@ export function AssetPeriodLedger({ context, view, can, check, open, disabled, t
         carried.set(itemKey(entry), entry);
     }
   }
-  const entries = (rows: AssetPeriodEntry[]) => <Table rowKey={itemKey} dataSource={rows} pagination={{ pageSize: 10 }} scroll={{ x: "max-content" }} columns={[
+  const entryOriginal = (row: AssetPeriodEntry) => {
+    if (row.source === "depreciation") return openMonth(row.month, "investment", t("管理折旧") + " · " + row.revision);
+    if (carried.has(itemKey(row))) return <>{row.key} {lineage(row.month)}</>;
+    if (byId.has(row.key) && (row.metric === "capitalPaid" || row.metric === "expensePaid")) return <Button type="link" onClick={() => {
+      check();
+      setCostFilter({ keyword: row.key });
+      selectTab("payments");
+    }}>{row.key}</Button>;
+    return row.key;
+  };
+  const entries = (rows: AssetPeriodEntry[]) => <Table rowKey={itemKey} dataSource={rows} pagination={{ pageSize: 10 }} scroll={{ x: "max-content" }}
+    compactRow={compact ? row => <RecordFacts items={[
+      { key: "source", label: t("原始来源"), value: <>{t(periodOrigins[row.source])} · {link(row.source, row.sourceId, row)}</>, wide: true },
+      { key: "revision", label: t("修订"), value: row.revision }, { key: "metric", label: t("核算项"), value: t(metrics[row.metric]) },
+      { key: "amount", label: t("金额"), value: money(row.amount) },
+      { key: "serviceMonth", label: t("归属月份"), value: row.month }, { key: "occurred", label: t("发生时间"), value: at(row.occurredAt) },
+      { key: "recordedMonth", label: t("登记月份"), value: row.recordedMonth }, { key: "recorded", label: t("登记时间"), value: at(row.recordedAt) },
+      { key: "original", label: t("原始记录"), value: entryOriginal(row), wide: true }
+    ]} /> : undefined} columns={[
     { title: t("原始来源"), render: (_, row) => <>{t(periodOrigins[row.source])} · {link(row.source, row.sourceId, row)}</> },
     { title: t("修订"), dataIndex: "revision" }, { title: t("核算项"), render: (_, row) => t(metrics[row.metric]) },
     { title: t("金额"), render: (_, row) => money(row.amount) },
     { title: t("归属月份"), render: (_, row) => <DataTableText primary={row.month} secondary={at(row.occurredAt)} /> },
     { title: t("登记月份"), render: (_, row) => <DataTableText primary={row.recordedMonth} secondary={at(row.recordedAt)} /> },
-    { title: t("原始记录"), render: (_, row) => {
-      if (row.source === "depreciation") return openMonth(row.month, "investment", t("管理折旧") + " · " + row.revision);
-      if (carried.has(itemKey(row))) return <>{row.key} {lineage(row.month)}</>;
-      if (!byId.has(row.key)) return row.key;
-      if (row.metric === "capitalPaid" || row.metric === "expensePaid") return <Button type="link" onClick={() => {
-        check();
-        setCostFilter({ keyword: row.key });
-        selectTab("payments");
-      }}>{row.key}</Button>;
-      return row.key;
-    } }
+    { title: t("原始记录"), render: (_, row) => entryOriginal(row) }
   ]} />;
   const exitEntries = (rows: AssetPeriodEntry[]) => {
     // 仅在已授权的本月分录内交叉核对原退出单与原款，不用金额或发生时间猜一笔相近的回款。
@@ -194,7 +205,7 @@ export function AssetPeriodLedger({ context, view, can, check, open, disabled, t
     const focused = fromOrder !== null && (tab === "preview" || tab === "recorded");
     const shown = focused ? scoped.filter(row => row.source === "order" && row.sourceId === fromOrder
       && (entryKey === null || row.key === entryKey) && (serviceMonth === null || row.month === serviceMonth)) : scoped;
-    return <ListSection title={t("归属明细")} controls={
+    return <ListSection title={t("归属明细")} extra={toggle} controls={
       <Select allowClear aria-label={t("核算项")} placeholder={t("全部核算项")} value={metric}
         options={Object.entries(metrics).map(([value, label]) => ({ value, label: t(label) }))} onChange={selectMetric} />}>
       {focused && <Alert type={shown.length ? "info" : "warning"}
@@ -275,6 +286,11 @@ export function AssetPeriodLedger({ context, view, can, check, open, disabled, t
       {canReversePayment(row) ? act({ ...entry, action: "reverse" }) : can("reverse") && <p>{t("仅完整承接原付款时可冲回登记")}</p>}
     </>;
   };
+  const originalPayment = (row: AssetPeriodView["payments"][number]) => {
+    const original = row.originalId && byId.get(row.originalId);
+    return original && original.action === "spend"
+      ? <DataTableText primary={original.reference} secondary={original.id} /> : row.originalId ?? "—";
+  };
   const shares = [...carried.values()].filter(row => focusPayment ? row.key === entryKey : paymentMatches(shareCost(row), row));
   const choice = (key: "kind" | "classification" | "status" | "period", label: string, options: Record<string, string>) =>
     <ListFilterItem label={t(label)} active={!!costFilter[key]} width="selectWide">
@@ -297,8 +313,20 @@ export function AssetPeriodLedger({ context, view, can, check, open, disabled, t
     <p>{t("余额读取时点")} · {at(view.observedAt)} · {view.timeZone}　{t("期间筛选只定位原成本与关联流水。实付状态和余额按当前全期记录核对。")}</p>
     {unassigned && <p>{t("仅列已核实的实付份额。原批次款项尚未全部归属，待核验余额暂无法确认。")}</p>}
     {!unassigned && view.payments.some(row => row.originLotId) && <p>{t("当前已核实付包含已承接的原批次份额。")}</p>}
-    {!focusPayment && <ListSection title={t("已确认成本")}>
-      <Table rowKey={costKey} dataSource={costRows} scroll={{ x: "max-content" }} pagination={{ pageSize: 10 }} columns={[
+    {!focusPayment && <ListSection title={t("已确认成本")} extra={toggle}>
+      <Table rowKey={costKey} dataSource={costRows} scroll={{ x: "max-content" }} pagination={{ pageSize: 10 }}
+        compactRow={compact ? row => <RecordFacts items={[
+          { key: "source", label: t("成本来源"), value: <>{t(periodOrigins[row.kind])} · {link(row.kind, row.id)}</>, wide: true },
+          { key: "revision", label: t("修订"), value: row.revision },
+          { key: "classification", label: t("分类"), value: t(row.classification === "capital" ? "资本化成本" : "日常费用") },
+          { key: "from", label: t("成本服务期间"), value: <>{at(row.serviceFrom)}<br />{at(row.serviceTo)}</>, wide: true },
+          { key: "recorded", label: t("登记时间"), value: at(row.recordedAt) },
+          { key: "tax", label: t("含税口径"), value: t(row.taxBasis === "tax_included" ? "含税" : "未指定") },
+          { key: "amount", label: t("确认金额"), value: money(row.amount) },
+          { key: "paid", label: t("当前已核实付"), value: row.paid == null && !unassigned ? t("缺实付记录") : money(row.paid) },
+          { key: "balance", label: t("当前待核验余额"), value: unassigned ? t("待核实") : money(row.outstanding) },
+          { key: "actions", label: t("操作"), value: row.outstanding > 0 && act({ action: "spend", view, cost: row }), wide: true }
+        ]} /> : undefined} columns={[
         { title: t("成本来源"), render: (_, row) => <>{t(periodOrigins[row.kind])} · {link(row.kind, row.id)}</> },
         { title: t("修订"), dataIndex: "revision" }, { title: t("分类"), render: (_, row) => t(row.classification === "capital" ? "资本化成本" : "日常费用") },
         { title: t("成本服务期间"), render: (_, row) => <>{at(row.serviceFrom)}<br />{at(row.serviceTo)}</> },
@@ -314,8 +342,25 @@ export function AssetPeriodLedger({ context, view, can, check, open, disabled, t
       <p>{t("本月发生或登记的承接份额沿用原付款标识。请回原批次核对收据。")}</p>
       {entries(shares)}
     </ListSection>}
-    <ListSection title={t(isLot ? "本批次支出核验履历" : "支出核验履历")}>
-      <Table<typeof payments[number]> rowKey="id" dataSource={payments} scroll={{ x: "max-content" }} pagination={{ pageSize: 10 }} columns={[
+    <ListSection title={t(isLot ? "本批次支出核验履历" : "支出核验履历")} extra={focusPayment ? toggle : undefined}>
+      <Table<typeof payments[number]> rowKey="id" dataSource={payments} scroll={{ x: "max-content" }} pagination={{ pageSize: 10 }}
+        compactRow={compact ? row => <RecordDetailStack>
+          <RecordFacts items={[
+            { key: "reference", label: t("资金凭证编号"), value: <DataTableText primary={row.reference} secondary={row.id} />, wide: true },
+            { key: "action", label: t("动作"), value: t(periodActions[row.action]) },
+            ...(isLot ? [{ key: "lot", label: t("登记批次"), value: row.originLotId
+              ? lotLink(row.originLotId, view.month, row.originLotId) ?? row.originLotId : t("本批次"), wide: true }] : []),
+            { key: "amount", label: t(isLot ? "本批次金额" : "金额"), value: money(row.amount) },
+            ...(row.originLotId ? [{ key: "originalAmount", label: t("原行全额"), value: money(row.originAmount) }] : []),
+            { key: "available", label: t("可退余额"), value: row.action === "spend" && !restructured ? money(row.available) : "—" },
+            { key: "actions", label: t("操作"), value: paymentActions(row), wide: true },
+            { key: "original", label: t("原付款"), value: originalPayment(row), wide: true },
+            { key: "source", label: t("成本来源"), value: <>{link(row.source.kind, row.source.id)} · {row.source.revision} · {t(row.source.classification === "capital" ? "资本化成本" : "日常费用")}</>, wide: true },
+            { key: "occurred", label: t("资金发生月"), value: <>{openMonth(businessDateKey(row.occurredAt, view.timeZone).slice(0, 7), "investment")}<br />{at(row.occurredAt)}</> },
+            { key: "recorded", label: t("登记月份"), value: <>{openMonth(businessDateKey(row.recordedAt, view.timeZone).slice(0, 7), "recorded")}<br />{at(row.recordedAt)}</> }
+          ]} />
+          <RecordDisclosure title={t("核对依据")}>{row.evidence}</RecordDisclosure>
+        </RecordDetailStack> : undefined} columns={[
         { title: t("资金凭证编号"), render: (_, row) => <DataTableText primary={row.reference} secondary={row.id} /> },
         { title: t("动作"), render: (_, row) => t(periodActions[row.action]) },
         ...(isLot ? [{ title: t("登记批次"), render: (_: unknown, row: typeof payments[number]) => row.originLotId
@@ -324,14 +369,11 @@ export function AssetPeriodLedger({ context, view, can, check, open, disabled, t
           ? <DataTableText primary={money(row.amount)} secondary={<>{t("原行全额")} · {money(row.originAmount ?? null)}</>} /> : money(row.amount) },
         { title: t("可退余额"), render: (_, row) => row.action === "spend" && !restructured ? money(row.available) : "—" },
         { title: t("操作"), render: (_, row) => paymentActions(row) },
-        { title: t("原付款"), render: (_, row) => {
-          const original = row.originalId && byId.get(row.originalId);
-          return original && original.action === "spend" ? <DataTableText primary={original.reference} secondary={original.id} /> : row.originalId ?? "—";
-        } },
+        { title: t("原付款"), render: (_, row) => originalPayment(row) },
         { title: t("成本来源"), render: (_, row) => <>{link(row.source.kind, row.source.id)} · {row.source.revision} · {t(row.source.classification === "capital" ? "资本化成本" : "日常费用")}</> },
         { title: t("资金发生月"), render: (_, row) => <>{openMonth(businessDateKey(row.occurredAt, view.timeZone).slice(0, 7), "investment")}<br />{at(row.occurredAt)}</> },
         { title: t("登记月份"), render: (_, row) => <>{openMonth(businessDateKey(row.recordedAt, view.timeZone).slice(0, 7), "recorded")}<br />{at(row.recordedAt)}</> }
-      ]} expandable={{ expandedRowRender: row => <p>{t("核对依据")} · {row.evidence}</p> }} />
+      ]} expandable={compact ? undefined : { expandedRowRender: row => <p>{t("核对依据")} · {row.evidence}</p> }} />
     </ListSection>
   </RecordDetailStack>;
   const cashEvents = current.entries.filter(row => ["capitalPaid", "expensePaid", "received", "refunded", "voided", "disposal"].includes(row.metric)
@@ -348,7 +390,8 @@ export function AssetPeriodLedger({ context, view, can, check, open, disabled, t
         ? openMonth(payback.firstCoveredAt.slice(0, 7), "investment", payback.firstCoveredAt) : "—" }
     ]} /></ListSection>
     <ListSection title={t("本月回本相关流水")}>{fromExit !== null && tab === "investment" ? exitEntries(cashEvents) : entries(cashEvents)}</ListSection>
-    <ListSection title={t("实际交接与处置回款")}>
+    <ListSection title={t("实际交接与处置回款")} extra={origin(assetExitLocation(), "资产退出", exitFilter)}>
+      {current.gaps.includes("partial_exit") && <Alert type="warning" title={t(accountingGap("partial_exit"))} />}
       {!Array.isArray(view.handovers) ? <p>{t("本次核对未提供交接明细")}</p> : <>
         {view.handovers.some(row => row.type === "sell") && <p className="muted">
           {t("原价差额按出售原价与处置净值比较，未调税。处置净实收只计截至时点已核实的收款、撤回和退款。")}
@@ -356,8 +399,7 @@ export function AssetPeriodLedger({ context, view, can, check, open, disabled, t
         <Table<AssetPeriodHandover> rowKey="exitId" dataSource={view.handovers} pagination={{ pageSize: 10 }} scroll={{ x: "max-content" }}
           locale={{ emptyText: t("截至该时点暂无实际交接") }}
           compactRow={compact ? row => <RecordFacts items={[
-            { key: "exit", label: t("退出单号"), value: <>{row.exitId} {origin(assetExitLocation(row.exitId), "查看原件", {
-              kind: view.target.kind, targetId: view.target.id })}</>, wide: true },
+            { key: "exit", label: t("退出单号"), value: <>{row.exitId} {origin(assetExitLocation(row.exitId), "查看原件", exitFilter)}</>, wide: true },
             { key: "type", label: t("退出方式"), value: t(exitTypes[row.type]) },
             { key: "revision", label: t("原交接修订"), value: row.revision },
             { key: "at", label: t("实际交接时间"), value: at(row.handedOverAt), wide: true },
@@ -376,7 +418,7 @@ export function AssetPeriodLedger({ context, view, can, check, open, disabled, t
               { key: "due", label: t("待收金额"), value: money(row.outstanding) }
             ] : [])
           ]} /> : undefined} columns={[
-            { title: t("退出单号"), render: (_, row) => link("disposal", row.exitId) },
+            { title: t("退出单号"), render: (_, row) => origin(assetExitLocation(row.exitId), row.exitId, exitFilter) ?? row.exitId },
             { title: t("退出方式"), render: (_, row) => <DataTableText primary={t(exitTypes[row.type])} secondary={t("原交接修订") + " " + row.revision} /> },
             { title: t("实际交接时间"), render: (_, row) => at(row.handedOverAt) },
             { title: t("登记时间"), render: (_, row) => at(row.recordedAt) },
@@ -395,7 +437,11 @@ export function AssetPeriodLedger({ context, view, can, check, open, disabled, t
       </>}
     </ListSection>
     <ListSection title={t("管理折旧")} extra={readDepreciation && act({ action: "depreciation", view })}>
-      {!depreciation ? <p>{t(readDepreciation ? "暂无可读取的折旧依据" : "折旧读取受限")}</p> : <RecordDetailStack>
+      {valuationIssues.map(code => <Alert key={code} type="warning" title={t(accountingGap(code))}
+        action={code === "depreciation_handover_changed" ? origin(assetExitLocation(), "资产退出", exitFilter)
+          : openMonth(view.month, "payments", t("成本与支出"))} />)}
+      {!depreciation && !valuationIssues.length && <p>{t(readDepreciation ? "暂无可读取的折旧依据" : "折旧读取受限")}</p>}
+      {depreciation && <RecordDetailStack>
         <RecordFacts items={[
           { key: "expense", label: t("本期折旧"), value: money(depreciation.expense) }, { key: "impairment", label: t("减值"), value: money(depreciation.impairment) },
           { key: "accumulated", label: t("累计折旧"), value: money(depreciation.accumulated) },
@@ -405,7 +451,11 @@ export function AssetPeriodLedger({ context, view, can, check, open, disabled, t
           { key: "residual", label: t("在册残值"), value: money(depreciation.remainingResidual) },
           { key: "disposed", label: t("已退出净值"), value: money(depreciation.disposedBookValue) }
         ]} />
-        <p className="muted">{t("合计净值包含已退出份额在交接时的净值。后续政策只承接在册净值。")}</p>
+        {depreciation.disposedBookValue === null ? <Alert type="warning" title={t("政策起点前的交接未补算净值")}
+          description={t("合计净值仅覆盖已纳入政策的数量。后续政策只承接在册净值。")} />
+          : <p className="muted">{t(depreciation.disposedBookValue === undefined
+            ? "本次核对未提供分项净值，请按原政策和交接记录核对。"
+            : "合计净值包含已退出份额在交接时的净值。后续政策只承接在册净值。")}</p>}
         <Table rowKey="revision" dataSource={depreciation.policies} pagination={{ pageSize: 10 }} scroll={{ x: "max-content" }}
           compactRow={compact ? row => <RecordFacts items={[
             { key: "revision", label: t("修订"), value: row.revision },
@@ -458,12 +508,20 @@ export function AssetPeriodLedger({ context, view, can, check, open, disabled, t
       ]} /> : <p>{t("尚未配置关期规则")}</p>}
       {!closed && policy?.closeEnabled && (!current.gaps.length || policy.allowPartial) && act({ action: "close", view })}
     </ListSection>
-    <ListSection title={t("待调差额")} extra={view.pendingAdjustment.length > 0 && act({ action: "adjust", view })}>{entries(view.pendingAdjustment)}</ListSection>
-    <ListSection title={t("调整履历")}><Table dataSource={view.adjustments} rowKey="revision" scroll={{ x: "max-content" }} pagination={{ pageSize: 10 }} columns={[
+    <ListSection title={t("待调差额")} extra={<>{toggle}{view.pendingAdjustment.length > 0 && act({ action: "adjust", view })}</>}>{entries(view.pendingAdjustment)}</ListSection>
+    <ListSection title={t("调整履历")}><Table dataSource={view.adjustments} rowKey="revision" scroll={{ x: "max-content" }} pagination={{ pageSize: 10 }}
+      compactRow={compact ? row => <RecordDetailStack>
+        <RecordFacts items={[
+          { key: "month", label: t("归属月份"), value: openMonth(row.month, "adjusted") },
+          { key: "adjustment", label: t("调整月份"), value: openMonth(row.adjustmentMonth, "close") },
+          { key: "revision", label: t("修订"), value: row.revision }, { key: "recorded", label: t("登记时间"), value: at(row.recordedAt) }
+        ]} />
+        <RecordDisclosure title={t("归属明细")}>{entries(row.entries)}</RecordDisclosure>
+      </RecordDetailStack> : undefined} columns={[
       { title: t("归属月份"), render: (_, row) => openMonth(row.month, "adjusted") },
       { title: t("调整月份"), render: (_, row) => openMonth(row.adjustmentMonth, "close") }, { title: t("修订"), dataIndex: "revision" },
       { title: t("登记时间"), render: (_, row) => at(row.recordedAt) }
-    ]} expandable={{ expandedRowRender: row => entries(row.entries) }} /></ListSection>
+    ]} expandable={compact ? undefined : { expandedRowRender: row => entries(row.entries) }} /></ListSection>
   </RecordDetailStack>;
   return <>
     {handoverGaps.length > 0 && tab !== "preview" && <Alert type="warning" title={t("批次交接待核")}

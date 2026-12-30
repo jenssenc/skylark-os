@@ -47,7 +47,7 @@ export function parseExitCommand<A extends AssetExitAction>(action: A, value: un
   return result.data as AssetExitCommand<A>;
 }
 
-const instant = z.string().datetime({ offset: true });
+const instant = z.string().datetime({ offset: true }).refine(value => Number.isFinite(Date.parse(value)));
 const timeZone = z.string().min(1).max(100).refine(isValidTimeZone);
 const revision = z.number().int().positive().max(2_000_000_000);
 const amount = z.number().finite().nonnegative().refine(value => roundMoney(value) === value && Number.isSafeInteger(Math.round(value * 100)));

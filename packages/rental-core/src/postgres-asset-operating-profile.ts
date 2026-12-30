@@ -1,14 +1,14 @@
 /** 经营资料独立版本链；沿原资产可见性和 Tenant/空间/资产锁提交，历史不会由当前资料回填。 */
 import { BadRequestException, ConflictException, ForbiddenException, NotFoundException, ServiceUnavailableException } from "@nestjs/common";
 import type { Prisma } from "@prisma/client";
-import { sqltag as sql } from "@prisma/client/runtime/library";
+import { join, sqltag as sql } from "@prisma/client/runtime/library";
 import { isDeepStrictEqual } from "node:util";
 import type { RequestIdentity } from "@rental-os/platform-server/request-identity";
 import type { RentalCoreFactContacts, RentalCoreFactStorage, RentalCoreFactTransaction } from "./core-fact-storage";
 import { lockRentalBusinessTenant } from "./postgres-business-fence";
 import { postgresUtc } from "./postgres-utc";
 import { RENTAL_INDUSTRY_FEATURES, requireRentalIndustryEntitlement } from "./industry-entitlements";
-import { readAssetRegistrationSource } from "./postgres-asset-receiving-sources";
+import { readAssetRegistrationSource, readAssetRegistrationSources } from "./postgres-asset-receiving-sources";
 import { ACQUISITION_COST_VIEW } from "./acquisition-cost-basis";
 import { ACQUISITION_READ_CODES } from "./asset-acquisitions";
 import type { ReceiptCostRecord, SerializedAcquisitionCost } from "./receipt-costs";
@@ -28,19 +28,30 @@ export function assertAssetProfileAuthority(identity: Partial<RequestIdentity> |
   return identity.userId;
 }
 type Row = { tenantId: string; workspaceId: string; assetId: string; revision: number; body: unknown };
+type MemberAsset = { id: string; tenantId: string; workspaceId: string; assetNo: string; itemGroupId: string;
+  locationId: string; itemGroup: { inventoryMode: string } };
+type AcquisitionLink = { id: string; acquisitionId: string; quantity: number };
 const decode = (body: unknown) => typeof body === "string" ? JSON.parse(body) as unknown : body;
 export class RentalAssetOperatingProfileRepository<Tx extends RentalCoreFactTransaction> {
   constructor(private readonly store: RentalCoreFactStorage<Tx>, private readonly contacts: RentalCoreFactContacts<Tx>,
-    private readonly assetWhere: (tx: Tx, tenantId: string, workspaceId: string, assetId: string) => Promise<Prisma.RentalAssetWhereInput>) {}
+    private readonly assetWhere: (tx: Tx, tenantId: string, workspaceId: string, assetId: string | string[]) => Promise<Prisma.RentalAssetWhereInput>) {}
   private scope(tx: Tx, tenantId: string, assetId: string, write: boolean) {
     if (!assetProfileId.safeParse(assetId).success) throw new BadRequestException("资产引用无效");
     const identity = structuredClone(this.contacts.getRequestIdentity()) as Partial<RequestIdentity> | undefined;
     const workspaceId = this.contacts.getRequestWorkspaceId() ?? "", locations = structuredClone(this.contacts.getRequestLocationIds());
+    const userId = this.contacts.getRequestUserId(), dataScope = this.contacts.getRequestDataScope();
     const actor = assertAssetProfileAuthority(identity, tenantId, workspaceId, write);
-    const current = async () => {
+    const assertCurrent = () => {
       assertAssetProfileAuthority(this.contacts.getRequestIdentity() as Partial<RequestIdentity>, tenantId, workspaceId, write);
       if (!isDeepStrictEqual(identity, this.contacts.getRequestIdentity()) || !isDeepStrictEqual(locations, this.contacts.getRequestLocationIds())
-        || await this.contacts.resolveWorkspaceId(tx, tenantId) !== workspaceId) throw new ForbiddenException("资产经营档案身份或范围已变化");
+        || userId !== this.contacts.getRequestUserId() || dataScope !== this.contacts.getRequestDataScope()
+        || workspaceId !== this.contacts.getRequestWorkspaceId()) throw new ForbiddenException("资产经营档案身份或范围已变化");
+    };
+    const current = async () => {
+      assertCurrent();
+      const resolved = await this.contacts.resolveWorkspaceId(tx, tenantId);
+      assertCurrent();
+      if (resolved !== workspaceId) throw new ForbiddenException("资产经营档案身份或范围已变化");
     };
     return { workspaceId, actor, current };
   }
@@ -48,9 +59,29 @@ export class RentalAssetOperatingProfileRepository<Tx extends RentalCoreFactTran
     const asset = await tx.rentalAsset.findFirst({ where: { id: assetId, tenantId, workspaceId,
       AND: [await this.assetWhere(tx, tenantId, workspaceId, assetId)] },
       include: { itemGroup: { select: { inventoryMode: true } }, location: { select: { name: true } } } });
+    return this.assetResult(asset, tenantId, workspaceId, assetId);
+  }
+  private assetResult<T extends MemberAsset>(asset: T | null, tenantId: string, workspaceId: string, assetId: string): T {
     if (!asset || asset.id !== assetId || asset.tenantId !== tenantId || asset.workspaceId !== workspaceId) throw new NotFoundException("资产不在当前经营档案范围");
     if (asset.itemGroup.inventoryMode !== "SERIALIZED") throw new ConflictException("经营档案当前仅支持有单件身份的资产，批次来源尚未接入");
     return asset;
+  }
+  private assetIds(tx: Tx, ids: readonly string[]) {
+    if (!tx || "$transaction" in tx) throw new ServiceUnavailableException("资产批读须使用调用方的原事务");
+    if (!Array.isArray(ids) || ids.length > 1000 || Array.from(ids).some(id => !assetProfileId.safeParse(id).success))
+      throw new BadRequestException("资产批量引用无效，单次最多读取1000件");
+    return [...new Set(ids)];
+  }
+  private async assets(tx: Tx, tenantId: string, workspaceId: string, ids: string[]) {
+    const rows = await tx.rentalAsset.findMany({ where: { tenantId, workspaceId, id: { in: ids },
+      AND: [await this.assetWhere(tx, tenantId, workspaceId, ids)] },
+      select: { id: true, tenantId: true, workspaceId: true, assetNo: true, itemGroupId: true, locationId: true,
+        itemGroup: { select: { tenantId: true, workspaceId: true, inventoryMode: true, unit: true } } },
+      orderBy: { id: "asc" } });
+    const assets = new Map(rows.map(row => [row.id, row]));
+    if (rows.length !== ids.length || assets.size !== ids.length) throw new NotFoundException("资产不在当前经营档案范围");
+    for (const id of ids) this.assetResult(assets.get(id) ?? null, tenantId, workspaceId, id);
+    return assets;
   }
   private profile(row: Row, tenantId: string, workspaceId: string, assetId: string) {
     const result = AssetOperatingProfileSchema.safeParse(decode(row.body));
@@ -99,21 +130,47 @@ export class RentalAssetOperatingProfileRepository<Tx extends RentalCoreFactTran
     if(rows.length!==1)throw new ConflictException("单件成员须先登记经营档案");
     const profile=this.profile(rows[0],tenantId,scope.workspaceId,assetId);
     const group=await tx.rentalItemGroup.findFirst({where:{id:asset.itemGroupId,tenantId,workspaceId:scope.workspaceId},select:{unit:true}});
-    if(!group?.unit)throw new ConflictException("单件成员计量单位缺失");
     await scope.current();
-    return {profile,member:{kind:"asset" as const,id:assetId,revision:profile.revision,label:asset.assetNo,itemGroupId:asset.itemGroupId,locationId:asset.locationId,
-      unit:group.unit,quantity:1,effectiveFrom:profile.effectiveFrom,sourceRecordedAt:profile.recordedAt}};
+    return this.memberResult(profile, asset, group?.unit);
+  }
+  private memberResult(profile: RentalAssetOperatingProfile, asset: MemberAsset, unit: string | undefined) {
+    if (!unit) throw new ConflictException("单件成员计量单位缺失");
+    return { profile, member: { kind: "asset" as const, id: asset.id, revision: profile.revision, label: asset.assetNo,
+      itemGroupId: asset.itemGroupId, locationId: asset.locationId, unit, quantity: 1,
+      effectiveFrom: profile.effectiveFrom, sourceRecordedAt: profile.recordedAt } };
+  }
+  /** 与单件来源共用裁定；调用方持有本次事务与经营权益，任何一件不可见或缺档案均拒绝整批。 */
+  async accountingSources(tx: Tx, tenantId: string, value: readonly string[]) {
+    const ids = this.assetIds(tx, value);
+    const results = new Map<string, Awaited<ReturnType<typeof this.memberSource>>>();
+    if (!ids.length) return results;
+    const scope = this.scope(tx, tenantId, ids[0], false), { workspaceId } = scope;
+    const identity = this.contacts.getRequestIdentity() as Partial<RequestIdentity>;
+    if (!identity.permissions?.some(code => ["rental-core:asset:view", "rental-core:asset:manage", "*"].includes(code)))
+      throw new ForbiddenException("单件来源需要当前资产读取权限");
+    await scope.current();
+    const assets = await this.assets(tx, tenantId, workspaceId, ids);
+    const rows = await tx.$queryRaw<Row[]>(sql`SELECT "tenantId","workspaceId","assetId",revision,body
+      FROM rental_asset_operating_profiles WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId}
+      AND "assetId" IN (${join(ids)}) ORDER BY "assetId"`);
+    const profiles = new Map<string, RentalAssetOperatingProfile>();
+    for (const row of rows) {
+      if (!assets.has(row.assetId) || profiles.has(row.assetId)) throw new ServiceUnavailableException("经营档案原事实不唯一或范围不符");
+      profiles.set(row.assetId, this.profile(row, tenantId, workspaceId, row.assetId));
+    }
+    for (const id of ids) {
+      const profile = profiles.get(id), asset = assets.get(id)!;
+      if (!profile) throw new ConflictException("单件成员须先登记经营档案");
+      const group = asset.itemGroup;
+      const unit = group.tenantId === tenantId && group.workspaceId === workspaceId ? group.unit : undefined;
+      results.set(id, this.memberResult(profile, asset, unit));
+    }
+    await scope.current();
+    return results;
   }
   acquisitionCost(tenantId: string, assetId: string, confirmed: (tx: Tx, claimId: string) => Promise<ReceiptCostRecord | null>, existingTx?: Tx): Promise<SerializedAcquisitionCost> {
     const read = async (tx: Tx): Promise<SerializedAcquisitionCost> => {
-      const scope = this.scope(tx, tenantId, assetId, false), { workspaceId } = scope;
-      const current = async () => {
-        await scope.current();
-        const identity = this.contacts.getRequestIdentity() as Partial<RequestIdentity>;
-        const has = (codes: readonly string[]) => identity.permissions?.some(code => code === "*" || codes.includes(code));
-        if (!has([ACQUISITION_COST_VIEW]) || !has(ACQUISITION_READ_CODES) || !has(["rental-core:asset:view", "rental-core:asset:manage"]))
-          throw new ForbiddenException("单件取得成本需要资产、凭证及成本读取权限");
-      };
+      const { workspaceId, current } = this.acquisitionScope(tx, tenantId, assetId);
       await current();
       await requireRentalIndustryEntitlement(this.contacts.industryEntitlement, tx, { tenantId, workspaceId }, RENTAL_INDUSTRY_FEATURES.assetLifecycle);
       await this.asset(tx, tenantId, workspaceId, assetId);
@@ -131,16 +188,80 @@ export class RentalAssetOperatingProfileRepository<Tx extends RentalCoreFactTran
       const { id: claimId, acquisitionId } = links[0];
       const cost = await confirmed(tx, claimId);
       await current();
-      if (!cost) return { assetId, registrationId, acquisitionId, claimId, status: "pending" };
-      if (cost.id !== claimId || cost.source.acquisitionId !== acquisitionId || cost.source.receiptType !== "asset_onboarding" ||
-        cost.source.receiptId !== registrationId || cost.source.assetId !== assetId || cost.source.quantity !== 1)
-        throw new ServiceUnavailableException("单件已确认成本与原登记不一致");
-      const allocation = (kind: "capital" | "expense") => cost.fields.allocations.find(row => row.classification === kind)?.amount ?? 0;
-      return { assetId, registrationId, acquisitionId, claimId, status: "confirmed", acquisitionRevision: cost.source.acquisitionRevision,
-        costRevision: cost.revision, recordedAt: cost.recordedAt, currency: cost.source.currency, amount: cost.source.amount,
-        capital: allocation("capital"), expense: allocation("expense") };
+      return this.acquisitionResult(assetId, registrationId, { id: claimId, acquisitionId, quantity: 1 }, cost);
     };
     return existingTx ? read(existingTx) : this.store.$transaction(read, { isolationLevel: "RepeatableRead" });
+  }
+  private acquisitionScope(tx: Tx, tenantId: string, assetId: string) {
+    const scope = this.scope(tx, tenantId, assetId, false);
+    return { workspaceId: scope.workspaceId, current: async () => {
+      await scope.current();
+      const identity = this.contacts.getRequestIdentity() as Partial<RequestIdentity>;
+      const has = (codes: readonly string[]) => identity.permissions?.some(code => code === "*" || codes.includes(code));
+      if (!has([ACQUISITION_COST_VIEW]) || !has(ACQUISITION_READ_CODES) || !has(["rental-core:asset:view", "rental-core:asset:manage"]))
+        throw new ForbiddenException("单件取得成本需要资产、凭证及成本读取权限");
+    } };
+  }
+  private acquisitionResult(assetId: string, registrationId: string, link: AcquisitionLink,
+    cost: ReceiptCostRecord | null): SerializedAcquisitionCost {
+    const { id: claimId, acquisitionId } = link;
+    if (!cost) return { assetId, registrationId, acquisitionId, claimId, status: "pending" };
+    if (cost.id !== claimId || cost.source.acquisitionId !== acquisitionId || cost.source.receiptType !== "asset_onboarding" ||
+      cost.source.receiptId !== registrationId || cost.source.assetId !== assetId || cost.source.quantity !== 1)
+      throw new ServiceUnavailableException("单件已确认成本与原登记不一致");
+    const allocation = (kind: "capital" | "expense") => cost.fields.allocations.find(row => row.classification === kind)?.amount ?? 0;
+    return { assetId, registrationId, acquisitionId, claimId, status: "confirmed", acquisitionRevision: cost.source.acquisitionRevision,
+      costRevision: cost.revision, recordedAt: cost.recordedAt, currency: cost.source.currency, amount: cost.source.amount,
+      capital: allocation("capital"), expense: allocation("expense") };
+  }
+  /** 批读原登记及有效接收关联；已关联成本仍逐份调用原确认读口，不以关联存在替代成本已确认。 */
+  async acquisitionCosts(tx: Tx, tenantId: string, value: readonly string[],
+    confirmed: (tx: Tx, claimId: string) => Promise<ReceiptCostRecord | null>): Promise<Map<string, SerializedAcquisitionCost>> {
+    const ids = this.assetIds(tx, value), results = new Map<string, SerializedAcquisitionCost>();
+    if (!ids.length) return results;
+    const { workspaceId, current } = this.acquisitionScope(tx, tenantId, ids[0]);
+    await current();
+    await requireRentalIndustryEntitlement(this.contacts.industryEntitlement, tx,
+      { tenantId, workspaceId }, RENTAL_INDUSTRY_FEATURES.assetLifecycle);
+    await this.assets(tx, tenantId, workspaceId, ids);
+    const registrations = await readAssetRegistrationSources(tx, tenantId, workspaceId, ids);
+    const links = new Map<string, AcquisitionLink[]>();
+    for (const registration of registrations.values()) {
+      if (registration.status === "recorded") links.set(registration.eventId, []);
+    }
+    if (links.size) {
+      // 仍按每份原登记取两条以发现冲突，不能让异常重复关联耗尽全批限额后把其余件误判未关联。
+      const rows = await tx.$queryRaw<Array<AcquisitionLink & { sourceId: string }>>(sql`
+        SELECT requested.id AS "sourceId",c.id,c."acquisitionId",c.quantity
+        FROM unnest(ARRAY[${join([...links.keys()])}]::text[]) AS requested(id)
+        CROSS JOIN LATERAL (
+          SELECT id,"acquisitionId",quantity FROM rental_asset_acquisition_claims
+          WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId}
+            AND "sourceType"='asset_onboarding' AND "sourceId"=requested.id AND status='active'
+          ORDER BY id LIMIT 2
+        ) c`);
+      for (const row of rows) {
+        const claims = links.get(row.sourceId);
+        if (!claims) throw new ServiceUnavailableException("原单件接收关联超出本次登记范围");
+        claims.push(row);
+      }
+      for (const claims of links.values()) {
+        if (claims.length > 1 || claims.length === 1 && claims[0].quantity !== 1)
+          throw new ServiceUnavailableException("原单件接收关联不唯一或数量不符");
+      }
+    }
+    for (const assetId of ids) {
+      const registration = registrations.get(assetId)!;
+      if (registration.status !== "recorded") {
+        results.set(assetId, { assetId, status: registration.status === "missing" ? "registration_missing" : "registration_conflict" });
+        continue;
+      }
+      const registrationId = registration.eventId, [link] = links.get(registrationId)!;
+      if (!link) results.set(assetId, { assetId, registrationId, status: "unlinked" });
+      else results.set(assetId, this.acquisitionResult(assetId, registrationId, link, await confirmed(tx, link.id)));
+    }
+    await current();
+    return results;
   }
   accountingSource(tx: Tx, tenantId: string, assetId: string, lock: boolean) {
     return this.memberSource(tx, tenantId, assetId, lock);

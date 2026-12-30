@@ -127,7 +127,16 @@ export class WaitAuthority {
     assertPlaces(actor, ids);
     if (actor.client) {
       if (actor.actorId !== customerId) throw new NotFoundException("候补不存在");
-    } else await this.customers.assertWaitlistCustomerAccess(tx, actor.tenantId, actor.workspaceId, customerId);
+      return;
+    }
+    await this.customers.assertWaitlistCustomerAccess(tx, actor.tenantId, actor.workspaceId, customerId);
+    // 客户主档直读也可能来自合同主体、付款人或使用人关系。候补只认当前队列允许的主档/订单客户，
+    // 不能从旧链接、原操作号或本人委托取得列表之外的办理范围。
+    const customers = this.customerScope(actor);
+    if (customers) {
+      const [hit] = await tx.$queryRaw<{ visible: boolean }[]>(sql`SELECT ${customerId}::text IN (${customers}) AS visible`);
+      if (hit?.visible !== true) throw new NotFoundException("候补不存在或不在当前客户范围内");
+    }
   }
   async delegate(tx: WaitTx, actor: WaitActor, customerId: string, ids: string[], grant?: WaitlistDelegated) {
     // 受托查货、写入和按原号核对共用这道检查。查看权或客户委托本身都不能替代当前岗位代办权。
@@ -136,10 +145,11 @@ export class WaitAuthority {
     await this.visible(tx, actor, customerId, ids);
     if (actor.client) return;
     if (!grant || grant.customerId !== customerId || ids.length !== 1) throw new ForbiddenException("代办限本人委托的单个地点");
-    const [grantRow] = await tx.$queryRaw<{ expiresAt: Date }[]>(sql`SELECT "expiresAt" FROM rental_waitlist_delegations
-      WHERE "tenantId"=${actor.tenantId} AND "workspaceId"=${actor.workspaceId} AND id=${grant.delegationId}
-      AND "customerId"=${customerId} AND "employeeId"=${actor.actorId} AND "locationId"=${ids[0]}
-      AND "revokedAt" IS NULL AND "expiresAt">(clock_timestamp() AT TIME ZONE 'UTC') FOR SHARE`);
+    const [grantRow] = await tx.$queryRaw<{ expiresAt: Date }[]>(sql`SELECT g."expiresAt" FROM rental_waitlist_delegations g
+      WHERE g."tenantId"=${actor.tenantId} AND g."workspaceId"=${actor.workspaceId} AND g.id=${grant.delegationId}
+      AND g."customerId"=${customerId} AND g."employeeId"=${actor.actorId} AND g."locationId"=${ids[0]}
+      AND g."revokedAt" IS NULL AND g."createdAt"<=(clock_timestamp() AT TIME ZONE 'UTC')
+      AND g."expiresAt">(clock_timestamp() AT TIME ZONE 'UTC') FOR SHARE OF g`);
     if (!grantRow) throw new ForbiddenException("原候补委托不存在、已撤销或已到期");
     const previous = this.delegatedUntil.get(tx);
     if (!previous || grantRow.expiresAt < previous) this.delegatedUntil.set(tx, grantRow.expiresAt);

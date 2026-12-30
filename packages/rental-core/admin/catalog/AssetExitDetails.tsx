@@ -64,6 +64,7 @@ export function AssetExitDetails({ context, view, check, control }: { context: R
   const focusPayment = (id?: string) => {
     check();
     const next = new URLSearchParams(params);
+    next.delete("returnEntryId");
     if (id) next.set("cashEntry", id);
     else next.delete("cashEntry");
     setParams(next, { replace: true });
@@ -122,6 +123,11 @@ export function AssetExitDetails({ context, view, check, control }: { context: R
     params: { acquisitionId: row.acquisitionId } }, compact ? t("查看原件") : row.sourceReference, { claimId: row.claimId });
   const claimExits = (row: AssetExitOrigin) => link(assetExitLocation(), t("资产退出"), {
     claimId: row.claimId, ...(historical && { asOf: view.observedAt }) });
+  const transferPage = { coreId: "rental", pageId: RENTAL_CATALOG_PAGES.transfers.id };
+  const transfers = target.kind === "asset" && host.canAccess("rental", RENTAL_CATALOG_PAGES.transfers.permissions)
+    && host.canAccess("rental", RENTAL_CATALOG_PAGES.acquisitionDetail.permissions)
+    ? origins?.find(origin => origin.receiptType === "asset_onboarding")?.transfers : null;
+  const transferLink = (id: string) => link(transferPage, compact ? t("调拨详情") : id, { assetId: target.id, transferId: id });
   const paymentSource = (row: CashRow) => {
     const { basisReceipt, correctsReversalId } = row;
     const reversal = correctsReversalId ? byId.get(correctsReversalId) : undefined;
@@ -162,6 +168,7 @@ export function AssetExitDetails({ context, view, check, control }: { context: R
     const next = new URLSearchParams(params);
     next.set("asOf", recordedAt);
     next.delete("cashEntry");
+    next.delete("returnEntryId");
     next.delete("after");
     setParams(next);
   }}>{t("截至时点")}</Button>;
@@ -225,6 +232,25 @@ export function AssetExitDetails({ context, view, check, control }: { context: R
           { title: t("操作"), render: (_, row) => claimExits(row) }
         ]} /> : <p>{t("暂未查到匹配的原接收份额")}</p>}
       </ListSection>}
+    {transfers && transfers.length > 0 && <ListSection title={t("原接收至交接期间的调拨")}>
+      <Table rowKey="id" dataSource={transfers} pagination={{ pageSize: 10 }} scroll={{ x: "max-content" }}
+        compactRow={compact ? row => <RecordFacts items={[
+          { key: "id", label: t("调拨记录"), value: <>{row.id} {transferLink(row.id)}</>, wide: true },
+          { key: "status", label: t("状态"), value: t(row.status === "returned" ? "已返源" : "已签收") },
+          { key: "revision", label: t("修订"), value: row.revision },
+          { key: "from", label: t("调出地点"), value: row.fromLocationId, wide: true },
+          { key: "to", label: t("目的地点"), value: row.toLocationId, wide: true },
+          { key: "end", label: t("调拨结束地点"), value: row.status === "returned" ? row.fromLocationId : row.toLocationId, wide: true },
+          { key: "startAt", label: t("实际调出"), value: at(row.dispatchedAt) },
+          { key: "endAt", label: t("结束时间"), value: at(row.endedAt) }
+        ]} /> : undefined} columns={[
+          { title: t("调拨记录"), render: (_, row) => <DataTableText primary={transferLink(row.id) ?? row.id} secondary={t("修订") + " " + row.revision} /> },
+          { title: t("实际调出"), render: (_, row) => at(row.dispatchedAt) },
+          { title: t("调出地点"), dataIndex: "fromLocationId" }, { title: t("目的地点"), dataIndex: "toLocationId" },
+          { title: t("状态"), render: (_, row) => <DataTableText primary={t(row.status === "returned" ? "已返源" : "已签收")} secondary={at(row.endedAt)} /> },
+          { title: t("调拨结束地点"), render: (_, row) => row.status === "returned" ? row.fromLocationId : row.toLocationId }
+        ]} />
+    </ListSection>}
     {approval && <ListSection title={t("审批与实物交接")} extra={control({ view, action: "dispose" })}>
       <RecordFacts items={[
         { key: "approver", label: t("批准人"), value: approval.approvedBy }, { key: "version", label: t("批准修订"), value: approval.revision },
@@ -239,7 +265,7 @@ export function AssetExitDetails({ context, view, check, control }: { context: R
       {!historical && disposition && source.acquisitionSources.includes("purchased") && (fields.type === "retire" || fields.type === "return_to_owner") &&
         <PurchaseReturnLookup context={context} source={{ exitId: record.id }} />}
     </ListSection>}
-    {disposition && source.acquisitionSources.includes("purchased") && (fields.type === "retire" || fields.type === "return_to_owner") &&
+    {(params.has("returnEntryId") || disposition && source.acquisitionSources.includes("purchased") && (fields.type === "retire" || fields.type === "return_to_owner")) &&
       <AssetExitPurchase context={context} view={view} at={at} link={link} compact={compact} />}
     {focus && !selected && <Alert type="warning" title={t("当前无法核对这笔处置款")} action={<Button onClick={clear}>{t("清除回款定位")}</Button>} />}
     {funds && cash && <ListSection title={t("处置回款")} extra={control({ view, action: "receive" })}>

@@ -12,7 +12,7 @@ import { rentalRecordRead, useRentalOrderContext } from "./page-context";
 import { useOrderEditor } from "./useOrderEditor";
 import { delegatedActions, useWaitlistOperation, waitlistResponseStatus, type DelegatedAction } from "./useWaitlistOperation";
 import { planLabels, type WaitlistClient, type WaitlistDetail } from "./WaitlistOrderSource";
-import { InventoryStatus } from "./WaitlistInventoryImpact";
+import { generalMatchReasons, InventoryStatus, PoolRecoveryBasis } from "./WaitlistInventoryImpact";
 import { waitlistMatchLabels, waitlistReason } from "./waitlist-messages";
 import { detailFulfillmentLabels } from "./orderDetailPresentation";
 import { delegatedDemand, inputLine, newLine, WaitlistDemandFields, type DelegatedFields, type PickOption } from "./WaitlistDemandFields";
@@ -22,7 +22,7 @@ type Props = {
   canManage: boolean; items: PickOption[]; places: RentalFulfillmentLocation[]; customerFilter?: string;
   booking?: { demand: WaitlistDemand; dismiss(): void };
 };
-type Edit = { action: "register" } | { action: Exclude<DelegatedAction, "register">; original: WaitlistDetail };
+type Edit = { action: "register" } | { action: Exclude<DelegatedAction, "register"> | "search"; original: WaitlistDetail };
 // 订单可能先于候补转单修订落账，旧的等待状态不能继续用于代办。
 const active = (row: WaitlistDetail) => !row.orderId && !row.associationPending && (row.status === "active" || row.status === "paused");
 function singleLocation(row: WaitlistDetail) {
@@ -31,11 +31,26 @@ function singleLocation(row: WaitlistDetail) {
     && !demand.services?.some(service => service.serviceLocationId && service.serviceLocationId !== id);
 }
 
+function sameTarget(edit: Edit, row?: WaitlistDetail) {
+  if (edit.action === "register") return true;
+  return !!row && row.intentId === edit.original.intentId && row.revision === edit.original.revision
+    && !!row.customerId && row.customerId === edit.original.customerId && row.status === edit.original.status
+    && active(row) && singleLocation(row) && (edit.action !== "search" || row.status === "active");
+}
+
 export function WaitlistDelegation(props: Props) {
   const { t } = useLocale(), { message } = App.useApp(), cache = useQueryClient();
   const { client, scope, row, canManage, detail, go } = props;
   const [edit, setEdit] = useState<Edit | undefined>(() => props.booking ? { action: "register" } : undefined);
-  const close = () => { setEdit(undefined); props.booking?.dismiss(); };
+  const close = () => {
+    setEdit(undefined);
+    props.booking?.dismiss();
+    if (edit?.action === "search") {
+      // 原清单查货会更新最近观察，关抽屉时重新核读，避免刷新详情中断当前查货。
+      void cache.invalidateQueries({ queryKey: ["rental-core", "waitlist", scope, "detail", edit.original.intentId] });
+      void cache.invalidateQueries({ queryKey: ["rental-core", "waitlist", scope, "list"] });
+    }
+  };
   const operation = useWaitlistOperation(scope, client, "manage");
   const { busy, pending, blocked } = operation;
   const current = useRef({ edit, row, canManage });
@@ -43,8 +58,7 @@ export function WaitlistDelegation(props: Props) {
   const check = () => {
     operation.check();
     const live = current.current;
-    if (!edit || live.edit !== edit || !live.canManage || (edit.action !== "register" &&
-      (!live.row || live.row.intentId !== edit.original.intentId || live.row.revision !== edit.original.revision || !active(live.row))))
+    if (!edit || live.edit !== edit || !live.canManage || !sameTarget(edit, live.row))
       throw new Error(t("候补范围已变化"));
   };
   const complete = (receipt: WaitlistReceipt) => {
@@ -56,9 +70,13 @@ export function WaitlistDelegation(props: Props) {
     if (receipt.intentId && row?.intentId !== receipt.intentId) go(receipt.intentId);
   };
   const recover = pending && <Alert type="warning" title={t("办理结果待核，请查询原操作")} description={pending.operationId}
-    action={<ActionButton label={t("核对原操作")} disabled={blocked} pending={busy} onAction={async () => complete(await operation.run())} />} />;
-  const unchanged = edit?.action === "register" || edit && row && row.revision === edit.original.revision
-    && row.intentId === edit.original.intentId && active(row);
+    action={<ActionButton label={t("核对原操作")} disabled={blocked} pending={busy} onAction={async () => complete(await operation.run())}
+      onActionError={error => {
+        if (error instanceof DOMException && error.name === "AbortError") return;
+        const status = waitlistResponseStatus(error);
+        message.error(t(status === 401 || status === 403 ? "请重新核对客户、委托与当前权限" : "办理结果待核，请查询原操作"));
+      }} />} />;
+  const unchanged = edit && sameTarget(edit, row);
   const mutable = row && active(row) && row.customerId;
   const disabled = busy || blocked || !!pending;
   if (!canManage) return recover || null;
@@ -67,12 +85,13 @@ export function WaitlistDelegation(props: Props) {
     {!edit && recover}
     {!detail && !props.booking && <div><Button disabled={disabled} onClick={() => setEdit({ action: "register" })}>{t("受托登记")}</Button></div>}
     {row && mutable && (singleLocation(row) ? <div>
+      {row.status === "active" && <Button disabled={disabled} onClick={() => setEdit({ action: "search", original: row })}>{t("按原清单查货")}</Button>}
       <Button disabled={disabled} onClick={() => setEdit({ action: "revise", original: row })}>{t("受托修订")}</Button>
       <Button disabled={disabled} onClick={() => setEdit({ action: row.status === "active" ? "pause" : "resume", original: row })}>
         {t(row.status === "active" ? "暂停候补" : "恢复候补")}</Button>
       <Button disabled={disabled} onClick={() => setEdit({ action: "cancel", original: row })}>{t("取消候补")}</Button>
     </div> : <Alert type="info" title={t("跨地点需求请由客户本人办理")} />)}
-    {edit && unchanged && <Editor {...props} edit={edit} check={check} operation={operation} complete={complete} close={close}>{recover}</Editor>}
+    {edit && unchanged && <Editor key={edit.action} {...props} edit={edit} check={check} operation={operation} complete={complete} close={close}>{recover}</Editor>}
     {edit && !unchanged && <Alert type="warning" title={t("候补范围已变化")} action={<Button onClick={close}>{t("关闭")}</Button>} />}
   </>;
 }
@@ -84,6 +103,8 @@ function Editor({ scope, edit, client, items, places, check, operation, close, c
   const { t, locale } = useLocale(), { modal, message } = App.useApp();
   const { session, requestOriginal, api } = useRentalOrderContext();
   const { action } = edit;
+  const originalSearch = action === "search";
+  const title = t(originalSearch ? "按原清单查货" : delegatedActions[action]);
   const row = edit.action === "register" ? undefined : edit.original;
   const previous = row?.fields.demand ?? booking?.demand, editing = action === "register" || action === "revise";
   const [form] = Form.useForm<DelegatedFields>();
@@ -124,7 +145,8 @@ function Editor({ scope, edit, client, items, places, check, operation, close, c
   const serviceOptions = services.isSuccess && !services.isPlaceholderData ? services.data.filter(service =>
     service.status === "enabled" && service.customerScope !== "corporate" && (!service.applicableLocationIds.length || service.applicableLocationIds.includes(place))
       && (!service.applicableFulfillmentModes.length || service.applicableFulfillmentModes.includes(mode))) : [];
-  const at = (value: string) => new Date(value).toLocaleString(locale, { timeZone: zone });
+  const at = (value: string) => isValidTimeZone(zone) && Number.isFinite(Date.parse(value))
+    ? new Date(value).toLocaleString(locale, { timeZone: zone }) : t("待核实");
   const product = (id?: string) => items.find(item => item.value === id)?.label ?? id;
   const location = (id: string) => places.find(place => place.id === id)?.name ?? id;
   const addresses = useQuery({ ...rentalRecordRead, queryKey: ["rental-core", "waitlist", scope, "addresses", customerId],
@@ -152,24 +174,36 @@ function Editor({ scope, edit, client, items, places, check, operation, close, c
       throw new Error(t("请核对本人收货地址"));
     return delegatedDemand(values, zone, previous, t);
   };
-  const handleError = (failure: unknown) => {
+  const handleError = (failure: unknown, lookup = originalSearch) => {
+    if (failure && typeof failure === "object" && ("errorFields" in failure || "name" in failure && failure.name === "AbortError")) return;
     const status = waitlistResponseStatus(failure);
     setResult(undefined);
     if (status === 401 || status === 403 || status === 404) {
       close();
       message.error(t("请重新核对客户、委托与当前权限"));
-    } else setError(status === 409 ? t("候补条件或修订已变化，请重新核对") : failure instanceof Error ? failure.message : t("办理结果待核，请查询原操作"));
+    } else if (status === 409) setError(t("候补条件或修订已变化，请重新核对"));
+    else setError(failure instanceof Error ? failure.message : t(lookup ? "暂时无法核对库存，请重新查货" : "办理结果待核，请查询原操作"));
   };
   const disabled = !!operation.pending || operation.blocked || operation.busy || searching;
   const editor = useOrderEditor({ form, identity: JSON.stringify([scope, action, row?.intentId, row?.revision]), disabled,
     onError: handleError, onSave: async () => {
       // Form.List 内未登记输入框的原行号、附件关系和计价条件也必须带回。
       const values = form.getFieldsValue(true);
+      if (action === "search") {
+        // 传原意向及修订，服务端按原委托复核整单。传 demand 会另计一次即时找货。
+        setResult(undefined);
+        setError("");
+        const version = attempt.current;
+        const match = await client.search({ ...grant(values), intentId: edit.original.intentId, expectedRevision: edit.original.revision });
+        check();
+        if (version === attempt.current) setResult(match);
+        return;
+      }
       if (!values.confirmed) throw new Error(t("请先确认委托和办理内容"));
       const operationId = crypto.randomUUID();
       const base = { ...grant(values), operationId, confirmed: true as const, reason: values.reason?.trim() || undefined };
-      const reference = edit.action === "register" ? { operationId, action: edit.action } : {
-        operationId, action: edit.action, intentId: edit.original.intentId, revision: edit.original.revision };
+      const reference = action === "register" ? { operationId, action } : {
+        operationId, action, intentId: edit.original.intentId, revision: edit.original.revision };
       const request = editing ? fields(values) : undefined;
       const version = attempt.current;
       setError("");
@@ -177,10 +211,10 @@ function Editor({ scope, edit, client, items, places, check, operation, close, c
         check();
         if (version !== attempt.current) throw new Error(t("候补条件或修订已变化，请重新核对"));
       }, send: () => {
-        if (edit.action === "register") return client.register({ ...base, fields: request! });
+        if (action === "register") return client.register({ ...base, fields: request! });
         const target = { ...base, intentId: edit.original.intentId, expectedRevision: edit.original.revision };
-        if (edit.action === "revise") return client.revise({ ...target, fields: request! });
-        return client.control({ ...target, action: edit.action });
+        if (action === "revise") return client.revise({ ...target, fields: request! });
+        return client.control({ ...target, action });
       } });
       complete(receipt);
     } });
@@ -195,22 +229,29 @@ function Editor({ scope, edit, client, items, places, check, operation, close, c
       const match = await client.search({ ...grant(values), demand: fields(values).demand });
       check();
       if (token === attempt.current && editor.isCurrent()) setResult(match);
-    } catch (failure) { if (token === attempt.current && editor.isCurrent()) handleError(failure); }
-    finally { if (editor.isCurrent()) setSearching(false); }
+    } catch (failure) {
+      if (token === attempt.current && editor.isCurrent()) handleError(failure, true);
+      throw failure;
+    } finally { if (editor.isCurrent()) setSearching(false); }
   };
   const dismiss = () => editor.dismiss(() => {
-    if (!editor.dirty) return close();
+    if (originalSearch || !editor.dirty) return close();
     modal.confirm({ title: t("放弃本次编辑？"), okText: t("放弃"), cancelText: t("继续编辑"), onOk: () => editor.dismiss(close) });
   });
   const [initial] = useState(() => ({ ...previous, customerId: customerFilter, lines: previous?.lines.map(inputLine) ?? [newLine()], expiresAt: row?.fields.expiresAt }));
-  return <Drawer open title={t(delegatedActions[action])} onClose={dismiss} footer={
-    <SaveButton label={t(delegatedActions[action])} form={saveForm} pending={editor.busy} disabled={disabled} onSave={editor.submit} />}>
-    <UnsavedChangesGuard dirty={editor.dirty} busy={editor.busy} />
+  return <Drawer open title={title} onClose={dismiss} footer={originalSearch
+    ? <ActionButton label={title} pending={editor.busy} disabled={disabled} onAction={editor.confirm} onActionError={editor.onActionError} />
+    : <SaveButton label={title} form={saveForm} pending={editor.busy} disabled={disabled} onSave={editor.submit} onActionError={editor.onActionError} />}>
+    <UnsavedChangesGuard dirty={!originalSearch && editor.dirty} busy={editor.busy} />
     {children}
     <RecordFacts items={[
       { key: "staff", label: t("受托员工编号"), value: session.user?.id },
       ...(row ? [{ key: "customer", label: t("客户编号"), value: row.customerId }, { key: "id", label: t("候补编号"), value: row.intentId },
-        { key: "revision", label: t("原修订"), value: row.revision }, { key: "place", label: t("委托地点"), value: previous?.fulfillmentLocationId }] : [])
+        { key: "revision", label: t("原修订"), value: row.revision }, { key: "place", label: t("委托地点"), value: location(row.fields.demand.fulfillmentLocationId) }] : []),
+      ...(originalSearch && previous ? [
+        { key: "items", label: t("候补原清单"), value: previous.lines.map(line => product(line.itemGroupId) + " × " + line.quantity).join("、"), wide: true },
+        { key: "period", label: t("原候补租期"), value: at(previous.startAt) + " — " + at(previous.endAt) + " · " + zone, wide: true }
+      ] : [])
     ]} />
     {error && <Alert type="error" title={error} />}
     {booking && <Alert type="info" title={t("已带入本单租期、地点和清单。请核对准确型号，优惠及金额以客户本人新报价为准。")}/>}
@@ -233,19 +274,24 @@ function Editor({ scope, edit, client, items, places, check, operation, close, c
       {editing && <WaitlistDemandFields items={items} places={places} initial={row?.fields ?? booking} zone={zone} addresses={locations}
         groups={groups} services={serviceOptions} modes={activeSettings?.fulfillment.enabledModes} units={activeSettings?.pricing.enabledUnits} />}
       {editing && delivery && addresses.isError && <Alert type="warning" title={t("请核对本人收货地址")} />}
-      {editing && <ActionButton label={t("整单查货")} variant="secondary" pending={searching} disabled={disabled || editor.busy} onAction={search} />}
+      {editing && <ActionButton label={t(action === "revise" ? "按草稿查货" : "整单查货")} variant="secondary" pending={searching} disabled={disabled || editor.busy} onAction={search} />}
       {result && <Alert type="info" title={t(waitlistMatchLabels[result.status])} description={<>
         {!result.complete && <p>{t("尚未查全")}</p>}
         <p>{at(result.observedAt)} · {zone} · {t("查货不锁货，须客户本人重新报价并确认下单。")}</p>
-        {result.reasons.map(reason => <p key={reason}>{t(waitlistReason(reason))}</p>)}
+        {generalMatchReasons(result).map(reason => <p key={reason}>{t(waitlistReason(reason))}</p>)}
         {!!result.originalInventory?.length && <>
           <strong>{t("原清单库存")}</strong>
           {result.originalInventory.map(line => <p key={line.lineId}>{product(line.itemGroupId)} × {line.quantity} {line.unit ?? t("单位待核")} {" "}
-            <InventoryStatus status={line.status} />
+            <InventoryStatus status={line.status} /> · {t("需求行")} {line.lineId}
           </p>)}
           <p>{t("逐行状态只反映当时的库存。整单可租性和客户资格须在下单时重新核对。")}</p>
         </>}
-        {result.shortages.map(pool => <p key={pool.itemGroupId}>{product(pool.itemGroupId)} · {t("整池缺量")} {pool.missingQuantity ?? t("待核实")} · {t(pool.reason)}</p>)}
+        {result.shortages.map(pool => <section key={pool.itemGroupId}>
+          <strong>{product(pool.itemGroupId)} · {t("整池缺量")} {pool.missingQuantity ?? t("待核实")}</strong>
+          <div>{t(pool.reason)}</div>
+          <div>{t("涉及需求行")} · {pool.lineIds?.length ? pool.lineIds.join(" · ") : t("待核实")}</div>
+          <PoolRecoveryBasis pool={pool} />
+        </section>)}
         {result.candidates.map(({ request, kind, candidateId, differences, expiresAt, basis }) => <section key={candidateId}>
           <strong>{t(planLabels[kind])} · {t("有效期至")} {at(expiresAt)}</strong>
           <p>{request.lines.map(line => [product(line.itemGroupId) + " × " + line.quantity,
@@ -260,8 +306,10 @@ function Editor({ scope, edit, client, items, places, check, operation, close, c
           <p>{[...differences, ...basis].map(text => t(text)).join(" · ")}</p>
         </section>)}
       </>} />}
-      <Form.Item name="reason" label={t("办理原因")}><Input.TextArea maxLength={240} /></Form.Item>
-      <Form.Item name="confirmed" valuePropName="checked"><Checkbox>{t("已核对客户委托、办理内容与地点")}</Checkbox></Form.Item>
+      {!originalSearch && <>
+        <Form.Item name="reason" label={t("办理原因")}><Input.TextArea maxLength={240} /></Form.Item>
+        <Form.Item name="confirmed" valuePropName="checked"><Checkbox>{t("已核对客户委托、办理内容与地点")}</Checkbox></Form.Item>
+      </>}
     </Form>
   </Drawer>;
 }

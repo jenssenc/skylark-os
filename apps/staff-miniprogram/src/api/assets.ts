@@ -11,6 +11,12 @@ export const {
   saveAsset,
   listStockBalances,
   listStockLedger,
+  assetExitSource,
+  assetExits,
+  assetExit,
+  assetExitPurchaseRefunds,
+  commandAssetExit,
+  assetExitReceipt,
 } = createRentalStaffAssetsApi({
   request,
   contextVersion,

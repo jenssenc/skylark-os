@@ -6,7 +6,7 @@ import { useQuery } from "@tanstack/react-query";
 import { corePageKey, resolveCorePageLocation } from "@rental-os/core-contracts";
 import { CorePage, QueryState, useCorePageHost } from "@rental-os/platform-admin/core";
 import { useLocale } from "@rental-os/platform-admin/locale";
-import { ActionButton, Alert, App, Button, Checkbox, DatePicker, Drawer, Form, Input, ListSection, RecordDetailStack, RecordFacts, SaveButton, Select, Table } from "@rental-os/platform-admin/ui";
+import { ActionButton, Alert, App, Button, Checkbox, DatePicker, Drawer, Form, Input, ListSection, RecordDetailStack, RecordFacts, SaveButton, Select, Table, useCompactList } from "@rental-os/platform-admin/ui";
 import { lotActionSchema, periodMonth, type OperatingLot, type OperatingLotView, type LotAction, type RegisterLot, type RestructureLot } from "@rental-os/rental-core";
 import { useOrderEditor } from "../orders/useOrderEditor";
 import { businessDateKey, isValidTimeZone } from "@rental-os/rental-core/business-day";
@@ -25,6 +25,7 @@ export function OperatingLotsPage(context:RentalCatalogPageContext) {
 }
 function LotsBody(context:RentalCatalogPageContext&{lotId:string;acquisitionId:string;month?:string}) {
   const {api,scopeKey,currentScopeKey,lotId,acquisitionId}=context,host=useCorePageHost(),{t,locale}=useLocale(),{message}=App.useApp();
+  const { compact, toggle } = useCompactList();
   const active=useRef(false),live=useRef({host,scopeKey,lotId});live.current={host,scopeKey,lotId};
   useLayoutEffect(()=>{active.current=true;return()=>{active.current=false;};},[]);
   const canRead=()=>Boolean(scopeKey&&currentScopeKey()===scopeKey&&live.current.scopeKey===scopeKey&&live.current.lotId===lotId&&live.current.host.canAccess("rental",RENTAL_CATALOG_PAGES.operatingLots.permissions));
@@ -89,7 +90,12 @@ function LotsBody(context:RentalCatalogPageContext&{lotId:string;acquisitionId:s
       const value = await api.operatingLotCosts(lotId, record!.revision, {signal});
       current();
       if (signal.aborted || value.lotId !== lotId || value.lotRevision !== record!.revision || value.currency !== record!.currency ||
-          value.rows.length !== record!.portions.length || !record!.portions.every(part => value.rows.some(row => row.rootId === part.rootId && row.quantity === part.quantity)))
+          value.rows.length !== record!.portions.length || !record!.portions.every(part => value.rows.some(row => row.rootId === part.rootId && row.quantity === part.quantity))
+          || value.rows.some(row => {
+            const root = data?.roots.find(root => root.id === row.rootId);
+            return !root || row.acquisitionId !== root.source.acquisitionId || row.claimId !== root.source.claimId
+              || row.claimQuantity !== root.source.claimQuantity;
+          }))
         throw new Error(t("批次成本来源谱系不一致"));
       return value;
     } });
@@ -107,6 +113,27 @@ function LotsBody(context:RentalCatalogPageContext&{lotId:string;acquisitionId:s
     if (!page || !live.current.host.canAccess(target.coreId, page.definition.permissions)) throw new Error(t("经营批次读取受限"));
     const search = context.month ? "?month=" + context.month : "";
     live.current.host.navigate(resolveCorePageLocation(live.current.host.pages, target) + search);
+  };
+  const rootReference = (id: string) => {
+    const page = live.current.host.pages.get(corePageKey("rental", RENTAL_CATALOG_PAGES.operatingLotDetail.id));
+    if (record?.id === id || !data?.roots.some(root => root.id === id) || !page
+      || !live.current.host.canAccess("rental", page.definition.permissions)) return id;
+    return <Button type="link" disabled={detail.isFetching} onClick={() => {
+      assertRead();
+      if (record && snapshot.current === record && data.roots.some(root => root.id === id)) navigate(id);
+    }}>{id}</Button>;
+  };
+  const claimReference = (rootId: string, label?: string) => {
+    const root = data?.roots.find(row => row.id === rootId);
+    const page = live.current.host.pages.get(corePageKey("rental", RENTAL_CATALOG_PAGES.acquisitionDetail.id));
+    const text = label ?? root?.source.claimId ?? t("待核实");
+    if (!root || !page || !live.current.host.canAccess("rental", page.definition.permissions)) return text;
+    return <Button type="link" disabled={detail.isFetching} onClick={() => {
+      assertRead();
+      if (!record || snapshot.current !== record || !live.current.host.canAccess("rental", page.definition.permissions)) return;
+      const to = { coreId: "rental", pageId: page.definition.id, params: { acquisitionId: root.source.acquisitionId } };
+      live.current.host.navigate(resolveCorePageLocation(live.current.host.pages, to) + "?" + new URLSearchParams({ claimId: root.source.claimId }));
+    }}>{text}</Button>;
   };
   const canReadPeriod = () => canRead() && live.current.host.pages.has(corePageKey("rental", RENTAL_CATALOG_PAGES.period.id))
     && live.current.host.canAccess("rental", RENTAL_CATALOG_PAGES.period.permissions);
@@ -184,22 +211,37 @@ function LotsBody(context:RentalCatalogPageContext&{lotId:string;acquisitionId:s
       }}>{t("资产退出")}</Button>}
       {!detail.isFetching && <UtilizationSection context={context} effectiveTo={record.effectiveTo} subject={{ kind: "lot", id: record.id,
         itemGroupId: record.itemGroupId, locationId: record.locationId, timeZone: data.timeZone }} />}
-      <ListSection title={t("原来源份额")}><Table rowKey="rootId" dataSource={record.portions} pagination={false} scroll={{x:600}} columns={[
-        {title:t("原根批次"),dataIndex:"rootId"},{title:t("份额数量"),dataIndex:"quantity"},{title:t("根登记数量"),render:(_v,row)=>data.roots.find(root=>root.id===row.rootId)?.quantity},
+      <ListSection title={t("原来源份额")}><Table rowKey="rootId" dataSource={record.portions} pagination={false} scroll={{x:600}} toolbarAction={toggle}
+        compactRow={compact ? row => {
+          const root = data.roots.find(root => root.id === row.rootId);
+          return <RecordFacts items={[
+            { key: "root", label: t("原根批次"), value: rootReference(row.rootId), wide: true },
+            { key: "quantity", label: t("份额数量"), value: row.quantity + " " + record.unit },
+            { key: "registered", label: t("根登记数量"), value: root ? root.quantity + " " + root.source.unit : t("待核实") },
+            { key: "receipt", label: t("原接收流水"), value: root?.source.receiptId ?? t("待核实"), wide: true },
+            { key: "source", label: t("原凭证与修订"), value: root
+              ? claimReference(row.rootId, root.source.acquisitionId + " / " + root.source.acquisitionRevision) : t("待核实"), wide: true },
+            { key: "claim", label: t("接收关联标识"), value: claimReference(row.rootId), wide: true }
+          ]} />;
+        } : undefined} columns={[
+        {title:t("原根批次"),render:(_v,row)=>rootReference(row.rootId)},{title:t("份额数量"),dataIndex:"quantity"},{title:t("根登记数量"),render:(_v,row)=>data.roots.find(root=>root.id===row.rootId)?.quantity ?? t("待核实")},
         {title:t("原接收流水"),render:(_v,row)=>data.roots.find(root=>root.id===row.rootId)?.source.receiptId},
-        {title:t("原凭证与修订"),render:(_v,row)=>{const source=data.roots.find(root=>root.id===row.rootId)?.source;return source?`${source.acquisitionId} / ${source.acquisitionRevision}`:"—";}}
+        {title:t("原凭证与修订"),render:(_v,row)=>{const source=data.roots.find(root=>root.id===row.rootId)?.source;return source?claimReference(row.rootId, `${source.acquisitionId} / ${source.acquisitionRevision}`):t("待核实");}}
       ]}/></ListSection>
       {canReadCost() && !detail.isFetching && <ListSection title={t("批次取得成本")}>
         <QueryState loading={costs.isLoading || costs.isFetching} error={costs.error} onRetry={() => costs.refetch({throwOnError:true})}>
           {currentCosts && <><p>{t("按当前确认的成本修订展示本批次份额；父批次与后继批次的金额分别对应各自的有效期间。")}</p>
-            <Table rowKey="rootId" dataSource={currentCosts.rows} pagination={false} scroll={{x:660}} columns={[
-              {title:t("原根批次"),dataIndex:"rootId"},{title:t("接收关联标识"),render:(_, row) =>
-                host.canAccess("rental", RENTAL_CATALOG_PAGES.acquisitionDetail.permissions) ? <Button type="link" onClick={() => {
-                  assertRead();
-                  if (snapshot.current !== record || !canReadCost() || !live.current.host.canAccess("rental", RENTAL_CATALOG_PAGES.acquisitionDetail.permissions)) return;
-                  const to = { coreId: "rental", pageId: RENTAL_CATALOG_PAGES.acquisitionDetail.id, params: { acquisitionId: row.acquisitionId } };
-                  live.current.host.navigate(resolveCorePageLocation(live.current.host.pages, to) + "?" + new URLSearchParams({ claimId: row.claimId }));
-                }}>{row.claimId}</Button> : row.claimId},
+            <Table rowKey="rootId" dataSource={currentCosts.rows} pagination={false} scroll={{x:660}} toolbarAction={toggle}
+              compactRow={compact ? row => <RecordFacts items={[
+                { key: "root", label: t("原根批次"), value: rootReference(row.rootId), wide: true },
+                { key: "claim", label: t("接收关联标识"), value: claimReference(row.rootId, row.claimId), wide: true },
+                { key: "quantity", label: t("份额数量"), value: row.quantity + " " + currentCosts.unit },
+                { key: "revision", label: t("已确认成本修订"), value: row.confirmedCostRevision ?? t("取得成本待核") },
+                { key: "capital", label: t("资本化成本"), value: costAmount(row.capital) },
+                { key: "expense", label: t("日常费用"), value: costAmount(row.expense) }
+              ]} /> : undefined} columns={[
+              {title:t("原根批次"),render:(_v,row)=>rootReference(row.rootId)},
+              {title:t("接收关联标识"),render:(_v,row)=>claimReference(row.rootId, row.claimId)},
               {title:t("份额数量"),render:(_v,row)=>`${row.quantity} ${currentCosts.unit}`},
               {title:t("已确认成本修订"),render:(_v,row)=>row.confirmedCostRevision ?? t("取得成本待核")},
               {title:t("资本化成本"),render:(_v,row)=>costAmount(row.capital)},{title:t("日常费用"),render:(_v,row)=>costAmount(row.expense)}

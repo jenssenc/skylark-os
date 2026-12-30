@@ -7,7 +7,7 @@ import type { RequestIdentity } from "@rental-os/platform-server/request-identit
 import type { RentalCoreFactContacts, RentalCoreFactTransaction } from "./core-fact-storage";
 import type { LotRead, LotSourceReader } from "./postgres-asset-utilization-lot";
 import { verifiedLotHistory } from "./postgres-asset-utilization-lineage";
-import { assetWindows, collectUtilization, distinctBatches, readBounded, utilizationReads, UtilizationReadLimit,
+import { assetWindows, collectMeasuredBatch, collectUtilization, distinctBatches, readBounded, utilizationReads, UtilizationReadLimit,
   type UtilizationRead } from "./postgres-asset-utilization-batch";
 import { assertAssetProfileAuthority } from "./postgres-asset-operating-profile";
 import { ASSET_ACCOUNTING_VIEW } from "./asset-accounting-period";
@@ -23,6 +23,7 @@ import type { AssetUtilization, AssetUtilizationQuery } from "./asset-utilizatio
 import { UtilizationHistory, readAssetTimeline, type AssetSiteChange, type AssetStateEntry } from "./asset-utilization-history";
 import { poolKey, readAssetPossessions, type StockRead, type UtilizationSourceScope } from "./postgres-asset-utilization-possession";
 import { utilizationExitSource, type UtilizationExitAccess } from "./postgres-asset-utilization-exit";
+import { exitPhysicalEvidence } from "./postgres-asset-exit-facts";
 import { readStockUtilization, readLotUtilization } from "./postgres-asset-utilization-stock";
 import { postgresUtc } from "./postgres-utc";
 
@@ -82,7 +83,7 @@ export async function readAssetUtilizationBatch<Tx extends RentalCoreFactTransac
   const result: AssetUtilization[] = [];
   const assets: Array<UtilizationRead & { assetId: string }> = [];
   const stocks: Array<UtilizationRead & StockRead> = [];
-  const lots = new Map<string, Array<UtilizationRead & Pick<LotRead, "lot">>>();
+  const lots: Array<UtilizationRead & Pick<LotRead, "lot">> = [];
   const sources = new Map<string, LotRead["lot"]>();
   for (const read of reads) {
     const { target } = read;
@@ -95,10 +96,7 @@ export async function readAssetUtilizationBatch<Tx extends RentalCoreFactTransac
       if (lot.id !== target.lotId || lot.tenantId !== tenantId || lot.workspaceId !== workspaceId
         || dataScope === "own" && lot.recordedBy !== identity.userId || locations && !locations.includes(lot.locationId)) throw denied();
       sources.set(lot.id, lot);
-      const key = JSON.stringify([lot.itemGroupId, lot.locationId, lot.currency, lot.unit]);
-      const batch = lots.get(key) ?? [];
-      batch.push({ ...read, lot });
-      lots.set(key, batch);
+      lots.push({ ...read, lot });
     }
   }
   const sites = [...new Set(queries.flatMap(row => row.kind !== "lot" && row.locationId ? [row.locationId] : []))];
@@ -108,17 +106,18 @@ export async function readAssetUtilizationBatch<Tx extends RentalCoreFactTransac
   for (const batch of distinctBatches(stocks, item => poolKey(item.pool))) {
     await readBounded(batch, async items => {
       const units = await readStockUtilization(tx, scope, items);
-      for (const item of items) collectUtilization(item, units.get(item.pool.itemGroupId)!, result);
+      await collectMeasuredBatch(tx, tenantId, workspaceId, items.map(read => ({ read, itemGroupId: read.pool.itemGroupId,
+        measure: units.get(read.pool.itemGroupId)! })), result);
     });
   }
   for (const batch of distinctBatches(assets, item => item.assetId)) {
     await readBounded(batch, items => serialized(tx, scope, items.map(item => ({ ...item, sites: [] })),
       access, !!allowed("rental-core:maintenance:view"), result));
   }
-  if (lots.size) {
+  if (lots.length) {
     const verified = await verifiedLotHistory(tx, scope, [...sources.values()]);
     const rent = allowed(RENTAL_REVENUE_VIEW) ? access.lot : undefined;
-    for (const group of lots.values()) for (const batch of distinctBatches(group, item => item.lot.id)) {
+    for (const batch of distinctBatches(lots, item => item.lot.id)) {
       await readBounded(batch, async items => {
         const active: LotRead[] = [];
         for (const { lot, history } of items) {
@@ -154,8 +153,8 @@ async function serialized(tx: RentalCoreFactTransaction, scope: UtilizationSourc
   const { tenantId, workspaceId, locations } = scope;
   const ids = items.map(row => row.assetId);
   const rows = await tx.rentalAsset.findMany({ where: { tenantId, workspaceId, id: { in: ids },
-    AND: [await access.assetWhere(ids)] }, select: { id: true, status: true, locationId: true, updatedAt: true,
-    itemGroup: { select: { tenantId: true, workspaceId: true, unit: true, inventoryMode: true } } } });
+    AND: [await access.assetWhere(ids)] }, select: { id: true, itemGroupId: true, status: true, locationId: true, updatedAt: true,
+    itemGroup: { select: { tenantId: true, workspaceId: true, unit: true, inventoryMode: true, updatedAt: true } } } });
   const assets = new Map(rows.map(row => [row.id, row]));
   if (ids.some(id => !assets.has(id)) || rows.some(asset => asset.itemGroup.tenantId !== tenantId
     || asset.itemGroup.workspaceId !== workspaceId || asset.itemGroup.inventoryMode !== "SERIALIZED"
@@ -176,36 +175,41 @@ async function serialized(tx: RentalCoreFactTransaction, scope: UtilizationSourc
     WHERE p."tenantId"=${tenantId} AND p."workspaceId"=${workspaceId} AND p."assetId" IN (${join(ids)})
       AND (p."updatedAt"<=${postgresUtc(asOf)} OR e.revision IS NOT NULL)`);
   const profiles = new Map(revisions.map(row => [row.assetId, row]));
-  // 各件单独找期初、期末及登记处置。一个成员的边界不得截断另一件的状态链。
+  // 按实物和时间索引取三个边界，保留同毫秒整组、全部登记和终止。跨月合读只找一次期初和期末。
   const windows = assetWindows(items);
-  const statusRows = await tx.$queryRaw<Array<AssetStateEntry & { assetId: string; operator: string }>>(sql`
-    WITH states AS NOT MATERIALIZED (
-      SELECT s.id,s."assetId",s.source,s."sourceId",s."createdAt",s."fromStatus",s."toStatus",s.operator,requested.lo,requested.hi
-      FROM ${windows} JOIN rental_asset_status_history s USING ("assetId")
-      WHERE s."tenantId"=${tenantId} AND s."workspaceId"=${workspaceId} AND s."createdAt"<=${postgresUtc(asOf)}
-    ), bounds AS (
-      SELECT "assetId",min("createdAt") AS first_at, max("createdAt") FILTER (WHERE "createdAt"<lo) AS opening,
-        min("createdAt") FILTER (WHERE "createdAt">=hi) AS closing FROM states GROUP BY "assetId"
-    )
-    SELECT id,"assetId",source,"sourceId","createdAt",upper("fromStatus"::text) AS "fromStatus",upper("toStatus"::text) AS "toStatus",operator
-    FROM states JOIN bounds USING ("assetId") WHERE source='onboarding' OR (source='disposition' AND "toStatus"='disabled')
-      OR "createdAt"=first_at OR "createdAt" BETWEEN coalesce(opening,lo) AND coalesce(closing,${postgresUtc(asOf)})
-    ORDER BY "assetId","createdAt",id LIMIT 10001`);
+  const statusRows = await tx.$queryRaw<Array<AssetStateEntry & { assetId: string }>>(sql`
+    SELECT requested."assetId",events.* FROM ${windows} CROSS JOIN LATERAL (
+      WITH states AS NOT MATERIALIZED (
+        SELECT id,source,"sourceId","createdAt","fromStatus","toStatus" FROM rental_asset_status_history
+        WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND "assetId"=requested."assetId"
+          AND "createdAt"<=${postgresUtc(asOf)}
+      ), bounds AS MATERIALIZED (
+        SELECT (SELECT min("createdAt") FROM states) AS first_at,
+          coalesce((SELECT max("createdAt") FROM states WHERE "createdAt"<requested.lo),requested.lo) AS opening,
+          coalesce((SELECT min("createdAt") FROM states WHERE "createdAt">=requested.hi),${postgresUtc(asOf)}) AS closing
+      )
+      SELECT id,source,"sourceId","createdAt",upper("fromStatus"::text) AS "fromStatus",upper("toStatus"::text) AS "toStatus"
+      FROM states,bounds WHERE "createdAt" BETWEEN opening AND closing OR "createdAt"=first_at
+        OR source='onboarding' OR (source='disposition' AND "toStatus"='disabled')
+      LIMIT 10001
+    ) events ORDER BY requested."assetId",events."createdAt",events.id LIMIT 10001`);
   if (statusRows.length > 10000) throw new UtilizationReadLimit("单件状态历史");
   const histories = byAsset(statusRows);
   // 交接行和状态行同时缺失时，仍须从原退出单发现缺口。失配只反馈本件依据冲突。
-  type Exit = UtilizationExitAccess & { assetId: string; exitId: string; assetHistoryId: string; handedOverAt: Date;
-    recordedAt: Date; recordedBy: string; verified: true };
+  type Exit = UtilizationExitAccess & { assetId: string; itemGroupId: string; assetHistoryId: string; handedOverAt: Date;
+    unit: string | null; verified: true };
   const exitRows = await tx.$queryRaw<Array<Exit | { assetId: string; verified: false }>>(sql`
-    SELECT d."assetId",d."exitId",d."assetHistoryId",d."handedOverAt",d."recordedAt",d."recordedBy",x.id IS NOT NULL AS verified,
+    SELECT d."assetId",x."itemGroupId",d."assetHistoryId",d."handedOverAt",x.body#>>'{source,unit}' AS unit,
+      (x.id IS NOT NULL AND d."handedOverAt"<=d."recordedAt" AND ${exitPhysicalEvidence("asset")}) AS verified,
       x."createdBy",x."locationId",x."targetLocationId"
     ${utilizationExitSource}
     WHERE d."tenantId"=${tenantId} AND d."workspaceId"=${workspaceId} AND d."assetId" IN (${join(ids)})
       AND d."recordedAt"<=${postgresUtc(asOf)}
     UNION ALL
-    SELECT x."targetId",NULL,NULL,NULL,NULL,NULL,false,NULL,NULL,NULL FROM rental_asset_exits x
+    SELECT x."targetId",NULL,NULL,NULL,NULL,false,NULL,NULL,NULL FROM rental_asset_exits x
     WHERE x."tenantId"=${tenantId} AND x."workspaceId"=${workspaceId} AND x.kind='asset'
       AND x.status='disposed' AND x."targetId" IN (${join(ids)})
+      AND (${originalAssetTime(sql`x.body#>>'{disposition,recordedAt}'`)}>${postgresUtc(asOf)}) IS NOT TRUE
       AND NOT EXISTS (SELECT 1 FROM rental_asset_exit_dispositions d WHERE d."tenantId"=x."tenantId"
         AND d."workspaceId"=x."workspaceId" AND d."assetId"=x."targetId" AND d."exitId"=x.id)
     LIMIT 10001`);
@@ -229,7 +233,7 @@ async function serialized(tx: RentalCoreFactTransaction, scope: UtilizationSourc
   const orders = await readAssetPossessions(tx, scope, items);
   await readMaintenance(tx, scope, items, workVisible ? access.workWhere() : undefined);
   const authorized = locations && new Set(locations);
-  for (const [i, item] of items.entries()) {
+  const batch = items.map((item, i) => {
     const { assetId, history, sites } = item;
     const asset = assets.get(assetId)!, revision = profiles.get(assetId);
     const states = histories.get(assetId) ?? [], exits = handovers.get(assetId) ?? [];
@@ -244,13 +248,18 @@ async function serialized(tx: RentalCoreFactTransaction, scope: UtilizationSourc
     const exit = exits.find(row => row.verified);
     const retired = states.filter(row => row.source === "disposition" && row.toStatus === "DISABLED");
     if (exit) scope.assertExit(exit);
-    // 早期状态历史按事务的默认时刻落库。双方按原件键和操作人核对，终点只取实际交接时刻。
-    const provenExit = exit?.verified && exits.length === 1 && exit.handedOverAt <= exit.recordedAt && retired.length === 1
-      && retired[0].id === exit.assetHistoryId && retired[0].sourceId === exit.exitId && retired[0].operator === exit.recordedBy
-      && (retired[0].fromStatus === "AVAILABLE" || retired[0].fromStatus === "DISABLED");
+    // 原件键、操作人和状态前后像由退出读口共同核实。经营终点只取实际交接时刻。
+    const provenExit = exit?.verified && exits.length === 1 && retired.length === 1 && retired[0].id === exit.assetHistoryId;
     if (!provenExit && (exits.length || retired.length)) history.gap("source_conflict");
-    if (provenExit) sites.push({ at: exit.handedOverAt.getTime(), locationId: exit.locationId, sourceId: exit.assetHistoryId });
-    applyTransfers(scope, transfers.get(assetId) ?? [], history, sites);
+    if (provenExit) {
+      const at = exit.handedOverAt.getTime();
+      if (exit.itemGroupId !== asset.itemGroupId || !exit.unit
+        || asset.itemGroup.updatedAt.getTime() <= at && asset.itemGroup.unit !== exit.unit)
+        history.gap("source_conflict", history.start, at);
+      sites.push({ at, locationId: exit.locationId, sourceId: exit.assetHistoryId });
+    }
+    const exitedAt = provenExit ? exit.handedOverAt.getTime() : null;
+    applyTransfers(scope, transfers.get(assetId) ?? [], history, sites, asset.itemGroupId, exitedAt);
     for (const control of restrictions.get(assetId) ?? []) {
       if (!control.linked) {
         history.gap(control.linked === null ? "history_missing" : "source_conflict");
@@ -265,13 +274,19 @@ async function serialized(tx: RentalCoreFactTransaction, scope: UtilizationSourc
       }
       const period = assetControlPeriod(row);
       if (!row.locationId || locations && !locations.includes(row.locationId)) throw denied();
+      if (row.itemGroupId !== asset.itemGroupId)
+        history.gap("source_conflict", Date.parse(row.createdAt), row.endedAt ? Date.parse(row.endedAt) : history.end, row.id);
       sites.push({ sourceId: row.id, locationId: row.locationId, at: Date.parse(row.createdAt),
         restriction: period && { kind: "control", start: Date.parse(period.startAt), end: Date.parse(period.endAt) } });
     }
     readAssetTimeline(history, states, sites, profile?.activatedAt ? Date.parse(profile.activatedAt) : null,
-      provenExit ? exit.handedOverAt.getTime() : null, authorized, orders[i], asset.updatedAt <= asOf ? asset : undefined);
-    collectUtilization(item, asset.itemGroup.unit, result);
-  }
+      exitedAt, authorized, orders[i], asset.updatedAt <= asOf ? asset : undefined);
+    // 交接冻结的是退出时的单位。退出后即使目录换了单位，也必须逐笔核早期订单。
+    const measure = provenExit && exit.itemGroupId === asset.itemGroupId && exit.unit
+      ? { unit: exit.unit, updatedAt: asset.itemGroup.updatedAt } : asset.itemGroup;
+    return { read: item, itemGroupId: asset.itemGroupId, measure };
+  });
+  await collectMeasuredBatch(tx, tenantId, workspaceId, batch, result);
 }
 
 /** 保留期初前最后一次交接和窗内在途。原调出、签收或退回的前后像一致才有地点切换依据。 */
@@ -295,7 +310,7 @@ async function readTransfers(tx: RentalCoreFactTransaction, { tenantId, workspac
 }
 
 function applyTransfers({ locations }: UtilizationSourceScope, rows: AssetTransferRow[],
-  history: UtilizationHistory, sites: AssetSiteChange[]) {
+  history: UtilizationHistory, sites: AssetSiteChange[], itemGroupId: string, exitedAt: number | null) {
   let lastEnd = -Infinity;
   for (const transfer of rows) {
     if (!transfer.linked) {
@@ -311,12 +326,15 @@ function applyTransfers({ locations }: UtilizationSourceScope, rows: AssetTransf
     }
     if (locations && (!locations.includes(row.fromLocationId) || !locations.includes(row.toLocationId))) throw denied();
     const at = Date.parse(row.dispatchedAt), ended = row.endedAt ? Date.parse(row.endedAt) : history.end;
+    if (row.itemGroupId !== itemGroupId) history.gap("source_conflict", at, ended, row.id);
+    if (exitedAt !== null && ended > exitedAt) history.gap("source_conflict", Math.max(at, exitedAt), ended, row.id);
     if (at < lastEnd) history.gap("source_conflict", at, Math.min(lastEnd, ended), row.id);
     lastEnd = Math.max(lastEnd, ended);
     sites.push({ at, locationId: row.fromLocationId, sourceId: row.id });
     if (row.endedAt && ended <= history.end) sites.push({ at: ended, fromLocationId: row.fromLocationId,
       locationId: row.status === "received" ? row.toLocationId : row.fromLocationId, sourceId: row.id });
-    history.add("transit", row.id, row.fromLocationId, at, ended);
+    const until = Math.min(ended, exitedAt ?? history.end);
+    if (at < until) history.add("transit", row.id, row.fromLocationId, at, until);
   }
 }
 

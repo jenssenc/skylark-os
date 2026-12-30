@@ -1,7 +1,8 @@
 /** 登记已查实的回款或人工核定一笔债权的到期时点。金额和到期日均由经办人明确填写。 */
 import { InputNumber } from "antd";
+import { UnsavedChangesGuard } from "@rental-os/platform-admin/core";
 import { useLocale } from "@rental-os/platform-admin/locale";
-import { Alert, Checkbox, DatePicker, Drawer, Form, Input, RecordFacts, SaveButton } from "@rental-os/platform-admin/ui";
+import { Alert, App, Checkbox, DatePicker, Drawer, Form, Input, RecordFacts, SaveButton } from "@rental-os/platform-admin/ui";
 import { formatRentalMoney, type CustomerCorporateCreditAccountSummary, type CustomerCorporateCreditLedgerEntry } from "@rental-os/rental-core";
 import { businessDateBinding, businessInstantValid } from "../business-date";
 import { useOrderEditor } from "../orders/useOrderEditor";
@@ -18,16 +19,23 @@ export function CorporateCreditEditor({ company, account, debt, disabled, onSave
   close(): void;
 }) {
   const { t } = useLocale();
+  const { modal } = App.useApp();
   const [form] = Form.useForm<CreditInput>();
   const editor = useOrderEditor({ form, identity: JSON.stringify([account.customerId, debt?.id]), disabled, onSave });
   // 原账跨经营空间。按明确标注的经办人时区录入合同时间，不借当前空间的账期推导。
   const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
   const money = (amount: number) => formatRentalMoney(amount, account.currency);
   const title = t(debt ? "核定债权到期日" : "登记企业回款");
+  const dismiss = () => editor.dismiss(() => {
+    if (!editor.dirty) return close();
+    modal.confirm({ title: t("有未保存的改动，确定放弃吗？"), okText: t("放弃并离开"), cancelText: t("继续编辑"),
+      onOk: () => { if (editor.isCurrent()) editor.dismiss(close); } });
+  });
   return <Drawer presentation="dialog" title={title} size={520} open destroyOnHidden
-    closable={!editor.busy} onClose={() => editor.dismiss(close)}
+    closable={!editor.busy} onClose={dismiss}
     footer={<SaveButton label={title} form={{ ...form, validateFields: editor.validate }}
       pending={editor.busy} disabled={disabled} onSave={editor.submit} />}>
+    <UnsavedChangesGuard dirty={editor.dirty} busy={editor.busy} />
     <RecordFacts items={[
       { key: "company", label: t("企业会员"), value: company },
       { key: "customer", label: t("企业编号"), value: account.customerId },

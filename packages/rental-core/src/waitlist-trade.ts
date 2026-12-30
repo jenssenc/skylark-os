@@ -8,7 +8,7 @@ import { requestFingerprint as hash } from "./postgres-idempotency";
 import type { WaitActor, WaitTx, WaitScope } from "./waitlist-authority";
 import { demandSchema, waitDemandKey, waitItems, waitLocations } from "./waitlist-validation";
 import { WaitStore, waitRow, requireActive, saveRevision, type WaitRow } from "./postgres-waitlist";
-import { bindWaitConsumption, waitKey, waitOrderProof, waitQuoteComparison, waitSelectionSource } from "./postgres-waitlist-order";
+import { bindWaitConsumption, waitKey, waitOrderProof, waitQuoteComparison, waitSelectionBound, waitSelectionSource } from "./postgres-waitlist-order";
 import { waitlistQuoteTerms, type WaitlistMatchInput } from "./waitlist-matching";
 import type { WaitlistCandidate, WaitlistDelegated, WaitlistMatch, WaitlistOrderInput, WaitlistQuote,
   WaitlistQuoteInput, WaitlistReceipt, WaitlistSearch } from "./waitlist";
@@ -29,10 +29,16 @@ export async function recordObservation(tx: WaitTx, input: WaitlistMatchInput, r
     const { observedAt, status, shortages, reasons } = result;
     // 本人主动查货只记原观察；明确整单缺货使旧提醒失效，独立出现的再次有货仍须先预览。
     const lost = status === "shortage" && result.complete;
+    // 库存可能只因时间推移而恢复。本人或受托人先查到可办方案时，唤醒待复核队列，
+    // 不在这里创建机会，也不让重复刷新改写已预览或已入队的同一轮供给。
+    const recovered = status === "available" && result.candidates.some(candidate => Date.parse(candidate.expiresAt) > Date.now());
+    const wake = sql`(${lost} OR (${recovered} AND NOT available AND observation->>'status' IS DISTINCT FROM 'available'))`;
     // 同毫秒的两次整单观察无法按时间分先后，不能让后写者重置供给轮次或让历史查询按随机 ID 选赢家。
     const changed = await tx.$executeRaw(sql`UPDATE rental_waitlist_intents SET observation=CAST(${JSON.stringify({ observedAt, status, shortages, reasons })} AS JSONB),
       available=CASE WHEN ${lost} THEN FALSE ELSE available END
-      ${lost && source !== "preview" ? sql`,"checkedAt"=NULL,"sweptAt"=(clock_timestamp() AT TIME ZONE 'UTC')` : sql``}
+      ${source !== "preview" && (lost || recovered) ? sql`,
+        "checkedAt"=CASE WHEN ${wake} THEN NULL ELSE "checkedAt" END,
+        "sweptAt"=CASE WHEN ${wake} THEN clock_timestamp() AT TIME ZONE 'UTC' ELSE "sweptAt" END` : sql``}
       WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND id=${intentId} AND revision=${revision}
         AND (observation IS NULL OR observation->>'observedAt' < ${observedAt})`);
     if (changed !== 1) throw new ConflictException("候补已有同时或更新的观察，请重新查询");
@@ -50,6 +56,22 @@ interface Selection extends WaitScope {
   intentId: string | null; revision: number | null; orderId: string | null; quoteId: string; customerId: string;
   orderOperationId: string | null; orderKey: string | null; orderRequest: { fingerprint: string } | null;
 }
+// 原建单已经锁住本次实际使用的库存池。仅在本单内部留存每笔预占当时的实物上限，
+// 供两次巡检之间占走末件又释放时核实中断。上限不扣其他人的预占，不作任何可售判定。
+function lockedPoolLimits({ tenantId, workspaceId }: WaitScope, orderId: string) {
+  return sql`(SELECT COALESCE(jsonb_object_agg(r.id,jsonb_build_object(
+    'item',r."itemGroupId",'place',r."locationId",'quantity',r.quantity,'mode',m."inventoryMode",
+    'ceiling',CASE WHEN m."inventoryMode"='serialized' THEN (SELECT count(*) FROM rental_assets a
+      WHERE a."tenantId"=r."tenantId" AND a."workspaceId"=r."workspaceId" AND a."locationId"=r."locationId"
+        AND a."itemGroupId"=r."itemGroupId")
+      WHEN b."maintenanceQuantity" BETWEEN 0 AND b."onHandQuantity" THEN b."onHandQuantity"-b."maintenanceQuantity" END)), '{}'::jsonb)
+    FROM rental_reservations r JOIN rental_item_groups m ON m."tenantId"=r."tenantId" AND m."workspaceId"=r."workspaceId"
+      AND m.id=r."itemGroupId" AND m."inventoryMode" IN ('serialized','quantity','consumable')
+    LEFT JOIN rental_stock_balances b ON b."tenantId"=r."tenantId" AND b."workspaceId"=r."workspaceId"
+      AND b."locationId"=r."locationId" AND b."itemGroupId"=r."itemGroupId"
+    WHERE r."tenantId"=${tenantId} AND r."workspaceId"=${workspaceId} AND r."orderId"=${orderId}
+      AND r.status='soft' AND r."releasedQuantity"=0 AND r.quantity>0 AND r."expiresAt">(clock_timestamp() AT TIME ZONE 'UTC'))`;
+}
 const conflict = () => new ConflictException("原候选或报价依据已变化，请回原清单重新选择");
 // 等锁、价格复核、落收据和最终复权均会耗时。只在新交易的原事务末尾核数据库时钟，
 // 已提交的历史原号不受今天的期限影响。
@@ -60,9 +82,9 @@ async function assertTradeDeadline(tx: WaitTx, deadline: Date) {
 // 当次找货没有可置为 converted 的意向行。已成交或仍在核对原单的观察不能在另一标签继续报新价。
 // 只封这一份本人观察；重新找货产生的新观察仍可选。原号回读先于这里，不受后续成交影响。
 async function assertInstantAvailable(tx: WaitTx, actor: WaitActor, observationId: string) {
-  const [linked] = await tx.$queryRaw<{ id: string }[]>(sql`SELECT s."quoteId" AS id FROM rental_waitlist_selections s
-    WHERE s."tenantId"=${actor.tenantId} AND s."workspaceId"=${actor.workspaceId} AND s."customerId"=${actor.actorId}
-      AND s."observationId"=${observationId} AND (s."orderKey" IS NOT NULL OR s."orderId" IS NOT NULL) LIMIT 1`);
+  const [linked] = await tx.$queryRaw<{ id: string }[]>(sql`SELECT linked."quoteId" AS id FROM rental_waitlist_selections linked
+    WHERE linked."tenantId"=${actor.tenantId} AND linked."workspaceId"=${actor.workspaceId} AND linked."customerId"=${actor.actorId}
+      AND linked."observationId"=${observationId} AND ${waitSelectionBound} LIMIT 1`);
   if (linked) throw conflict();
 }
 function samePlan(a: WaitlistCandidate, b: WaitlistCandidate) {
@@ -237,7 +259,7 @@ export class WaitTrade {
           AND NOT EXISTS (SELECT 1 FROM rental_waitlist_selections linked WHERE linked."tenantId"=s."tenantId"
             AND linked."workspaceId"=s."workspaceId" AND linked."customerId"=s."customerId"
             AND (linked."intentId"=s."intentId" OR linked."observationId"=s."observationId")
-            AND (linked."orderKey" IS NOT NULL OR linked."orderId" IS NOT NULL)) RETURNING s.*`);
+            AND ${waitSelectionBound}) RETURNING s.*`);
         if (!selection) throw conflict();
         bindWaitConsumption(tx, key, quoteId);
         const row = selection.intentId ? await waitRow(tx, actor, selection.intentId, true) : undefined;
@@ -250,7 +272,8 @@ export class WaitTrade {
           await this.store.command(tx, actor, operationId, request, async () => {
             const now = new Date();
             // 原订单准备时刻早于库存锁等待。重查不延长原报价；转化时已过任一截止就由原事务整体回滚。
-            if (await tx.$executeRaw(sql`UPDATE rental_waitlist_selections SET "orderId"=${orderId},"convertedAt"=${postgresUtc(now)},"convertedIntent"="intentId"
+            if (await tx.$executeRaw(sql`UPDATE rental_waitlist_selections SET "orderId"=${orderId},"convertedAt"=${postgresUtc(now)},"convertedIntent"="intentId",
+                "orderRequest"="orderRequest"||jsonb_build_object('poolLimits',${lockedPoolLimits(actor, orderId)})
               WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND "quoteId"=${quoteId} AND "orderKey"=${key} AND "orderId" IS NULL
                 AND (clock_timestamp() AT TIME ZONE 'UTC')<${postgresUtc(deadline)}`) !== 1) throw conflict();
             if (row) {

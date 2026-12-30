@@ -32,7 +32,11 @@ export interface WaitlistCandidate {
   differences: string[]; basis: string[];
 }
 /** lineId 兼容旧读口；共用池的缺量只计一次，不能把首行当成完整来源。 */
-export interface WaitlistShortage { lineId: string; lineIds?: string[]; itemGroupId: string; missingQuantity?: number; reason: string }
+export interface WaitlistShortage {
+  lineId: string; lineIds?: string[]; itemGroupId: string; missingQuantity?: number; reason: string;
+  /** 仅取原样查货当时该缺件池可核的恢复限制。旧观察缺省，不能从其他候选或当前库存补写。 */
+  recoveryReasons?: string[];
+}
 /** 原样清单在同次查货中的库存判定，不承诺整单可租、资格通过或已预留。 */
 export interface WaitlistInventoryLine {
   lineId: string; itemGroupId: string; quantity: number; unit: string | null;
@@ -96,7 +100,8 @@ export interface WaitlistDetail extends WaitlistIntent {
   quoteStage?: "not_quoted" | "unconsumed" | "expired" | "consumed";
   quoteExpiresAt?: string;
   page: number; pageSize: number; moreHistory: boolean; moreOpportunities: boolean;
-  history: Array<{ revision: number; action: string; occurredAt: string; source: "personal" | "delegated" | "system" }>;
+  /** queuedAt 取各次原修订。缺历史依据时不以今天的队列或登记时间代填。 */
+  history: Array<{ revision: number; action: string; occurredAt: string; queuedAt?: string; source: "personal" | "delegated" | "system" }>;
   opportunities: WaitlistOpportunity[];
 }
 export interface WaitlistListQuery extends WaitlistPaging {
@@ -161,7 +166,8 @@ export interface WaitlistInsight {
     /** 仅还原同一排队清单末次缺件观察。无原件不按当前商品补单位，不推定其余行有货。 */
     inventoryAt: string | null; inventoryRevision: number | null; inventoryComplete: boolean | null;
     requestedLines: Array<WaitlistInventoryLine & { parentLineId?: string }>;
-    inventoryPools: Array<{ itemGroupId: string; lineIds: string[]; missingQuantity: number | null }>;
+    /** 恢复依据只来自此池的原样观察。备选方案或当前占用不补历史。 */
+    inventoryPools: Array<{ itemGroupId: string; lineIds: string[]; missingQuantity: number | null; recoveryReasons?: string[] }>;
     /** 同一库存池仅列一次。原数量为首次缺件量，恢复取末次缺件后首次观察到的原样整单。 */
     shortages: Array<WaitlistShortage & { firstMissingAt: string; lastMissingAt: string;
       lastMissingQuantity: number | null; recoveredAt: string | null }> }>;

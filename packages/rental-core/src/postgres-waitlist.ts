@@ -1,13 +1,13 @@
 /** 需求行保留原内容，队列按当前可办理条件定位。锁、范围、快照和原收据均沿调用者事务。 */
 import { BadRequestException, ConflictException, ForbiddenException, NotFoundException, UnprocessableEntityException } from "@nestjs/common";
 import { randomUUID } from "node:crypto";
-import { sqltag as sql } from "@prisma/client/runtime/library";
+import { join, sqltag as sql } from "@prisma/client/runtime/library";
 import { postgresUtc } from "./postgres-utc";
 import type { RentalIdempotentActionService } from "./postgres-idempotent-actions";
 import { requestFingerprint as hash } from "./postgres-idempotency";
 import { assertPlaces, waitActor, WaitAuthority, type WaitActor, type WaitScope, type WaitTx } from "./waitlist-authority";
 import { WAITLIST_NOTIFY } from "./waitlist";
-import { waitKey, waitOrderProof, waitQuoteProof, waitTradeStarted } from "./postgres-waitlist-order";
+import { waitKey, waitOrderProof, waitQuoteProof, waitSelectionBound, waitTradeStarted } from "./postgres-waitlist-order";
 import { waitDeadline, waitDemandKey, waitItems, waitLocations } from "./waitlist-validation";
 import { readWaitPolicy } from "./waitlist-policy";
 import type { WaitlistCommand, WaitlistControl, WaitlistDelegate, WaitlistDelegated, WaitlistDelegation, WaitlistFields, WaitlistOrderInput, WaitlistQuoteInput,
@@ -37,7 +37,7 @@ function intentReceipt(row: WaitRow) {
 // 原操作已绑定但意向尚未转化时，保留原修订给建单核对；不以超时、未见关联或换键放行。
 export const waitOrderBound = sql`EXISTS (SELECT 1 FROM rental_waitlist_selections linked
   WHERE linked."tenantId"=i."tenantId" AND linked."workspaceId"=i."workspaceId" AND linked."intentId"=i.id
-    AND (linked."orderKey" IS NOT NULL OR linked."orderId" IS NOT NULL))`;
+    AND ${waitSelectionBound})`;
 // 机会 p 只认原任务 l。外键保证同一空间，不足以证明渠道、业务事件和去重键也属于这次机会。
 export const waitNoticeSource = sql`l."tenantId"=p."tenantId" AND l."workspaceId"=p."workspaceId" AND l.id=p."logId"
   AND l."businessObjectType"='waitlist' AND l."businessObjectId"=p.id AND l."eventCode"='waitlist.available'
@@ -62,16 +62,27 @@ export function waitRevisionSnapshot(row: WaitRow) {
   // 修订记录办理时刻的状态。即使落历史前跨过截止，原号也必须能核对到同一修订。
   return { ...viewIntent(row, false, row.updatedAt), places: waitLocations(row.fields.demand), items: waitItems(row.fields.demand) };
 }
-export async function saveRevision(tx: WaitTx, row: WaitRow, event: { source: "personal" | "delegated" | "system";
-  action: string; actorId: string; operationId: string; delegationId?: string; reason?: string }) {
-  const { tenantId, workspaceId, id, revision } = row;
-  const snapshot = waitRevisionSnapshot(row);
-  await tx.$executeRaw(sql`INSERT INTO rental_waitlist_revisions ("tenantId","workspaceId","intentId",revision,"actorId",source,
-    "delegationId","operationId",action,reason,"occurredAt",snapshot) VALUES (${tenantId},${workspaceId},${id},${revision},
+type RevisionEvent = { source: "personal" | "delegated" | "system";
+  action: string; actorId: string; operationId: string; delegationId?: string; reason?: string };
+export function saveRevision(tx: WaitTx, row: WaitRow, event: RevisionEvent) {
+  return saveWaitRevisions(tx, [{ row, event }]);
+}
+export async function saveWaitRevisions(tx: WaitTx, entries: readonly { row: WaitRow; event: RevisionEvent }[]) {
+  if (!entries.length) return;
+  const values = entries.map(({ row, event }) => sql`(${row.tenantId},${row.workspaceId},${row.id},${row.revision},
     ${event.actorId},${event.source},${event.delegationId ?? null},${event.operationId},${event.action},${event.reason ?? null},
-    ${postgresUtc(row.updatedAt)},CAST(${JSON.stringify(snapshot)} AS JSONB))`);
-  await tx.$executeRaw(sql`UPDATE rental_waitlist_opportunities SET reason=COALESCE(reason,'intent_changed')
-    WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND "intentId"=${id} AND revision<${revision} AND "logId" IS NULL`);
+    ${postgresUtc(row.updatedAt)},CAST(${JSON.stringify(waitRevisionSnapshot(row))} AS JSONB))`);
+  // 排队后撤回同意也要在同一修订立即关闭未派发的机会。原通知任务留给派发者收尾，
+  // 一旦已开始运输，就只能沿原任务核实受理/送达，不能用撤回覆盖运输事实。
+  await tx.$executeRaw(sql`WITH saved AS (
+      INSERT INTO rental_waitlist_revisions ("tenantId","workspaceId","intentId",revision,"actorId",source,
+        "delegationId","operationId",action,reason,"occurredAt",snapshot) VALUES ${join(values)}
+      RETURNING "tenantId","workspaceId","intentId",revision,"occurredAt",action,snapshot)
+    UPDATE rental_waitlist_opportunities p SET reason=CASE WHEN p."expiresAt"<=s."occurredAt" THEN 'opportunity_expired'
+      WHEN s.action='revise' AND s.snapshot#>>'{fields,consent,sms}' IS DISTINCT FROM 'true' THEN 'not_consented'
+      ELSE 'intent_changed' END, "previewKey"=CASE WHEN p."logId" IS NOT NULL THEN p."previewKey" END
+    FROM saved s WHERE p."tenantId"=s."tenantId" AND p."workspaceId"=s."workspaceId" AND p."intentId"=s."intentId"
+      AND p.revision<s.revision AND p."dispatchedAt" IS NULL AND p.reason IS NULL`);
 }
 export async function expireWait(tx: WaitTx, row: WaitRow) {
   if (row.status === "expired" || effectiveStatus(row) !== "expired") return;
@@ -96,9 +107,15 @@ export class WaitStore {
       throw new ConflictException("原交易关联待核对，请查询原操作");
   }
   async original(tx: WaitTx, actor: WaitActor, operationId: string, request?: unknown): Promise<WaitlistOriginal> {
-    const record = await this.actions.readReceipt({ tenantId: actor.tenantId, action: "waitlist.command", key: waitKey(actor, operationId), orderId: null,
-      replay: value => this.verify(tx, actor, operationId, value, request) }, tx);
-    if (record) {
+    // 区分原号未见、已有收据但缺证及已核定的明确拒绝。缺证的读请求只能待核，写请求不能落入新建分支。
+    const original = await this.actions.readReceipt({ tenantId: actor.tenantId, action: "waitlist.command", key: waitKey(actor, operationId), orderId: null,
+      replay: async value => ({ record: await this.verify(tx, actor, operationId, value, request) }) }, tx);
+    if (original) {
+      const { record } = original;
+      if (!record) {
+        if (request !== undefined) throw new ConflictException("原候补收据待核对，禁止重新执行");
+        return { state: "unknown", operationId, retryable: false };
+      }
       if (request !== undefined && record.receipt.state === "rejected") throw rejected(record.receipt);
       return record.receipt;
     }
@@ -111,7 +128,13 @@ export class WaitStore {
   private async verify(tx: WaitTx, actor: WaitActor, operationId: string, value: unknown, request?: unknown) {
     const record = value as Recorded | undefined;
     if (!record || record.tenantId !== actor.tenantId || record.workspaceId !== actor.workspaceId || record.actorId !== actor.actorId
-      || !record.receipt || record.receipt.operationId !== operationId || !Array.isArray(record.locations)) return undefined;
+      || !record.receipt || record.receipt.operationId !== operationId || !Array.isArray(record.locations)
+      || record.locations.some(id => typeof id !== "string" || !id) || !/^[a-f0-9]{64}$/u.test(record.requestHash)) return undefined;
+    // 原通用读口只把 response 交给 replay，不能拿投影内的摘要自证原账成功。
+    const saved = await tx.rentalOrderIdempotencyRecord.findFirst({ where: { tenantId: actor.tenantId, workspaceId: actor.workspaceId,
+      action: "waitlist.command", idempotencyKey: waitKey(actor, operationId), orderId: null, status: "succeeded", requestHash: record.requestHash },
+      select: { id: true } });
+    if (!saved) return undefined;
     if (request !== undefined && record.requestHash !== hash(request)) throw new ConflictException("原候补操作已绑定其他请求");
     assertPlaces(actor, record.locations);
     if (record.receipt.state === "rejected") {
@@ -121,8 +144,9 @@ export class WaitStore {
         || await waitTradeStarted(tx, actor, operationId)) return undefined;
       return record;
     }
-    if (record.receipt.state !== "committed") return undefined;
+    if (record.receipt.state !== "committed" || !record.locations.length) return undefined;
     const { action } = record.receipt;
+    if (!["register", "revise", "pause", "resume", "cancel", "delegate", "revoke", "notify", "open", "quote", "order"].includes(action)) return undefined;
     if (["register", "revise", "pause", "resume", "cancel"].includes(action)) {
       const { intentId, revision, status, expiresAt, reserved, duplicate } = record.receipt;
       if (!intentId || !revision || !status || !record.customerId || (duplicate && action !== "register")) return undefined;
@@ -152,6 +176,7 @@ export class WaitStore {
       if (!grant || action === "revoke" && !grant.revokedAt) return undefined;
     }
     // 新收据在内部保留原消息引用，不向客户透出通知任务号。旧收据仍只回放原有意向定位。
+    if (action === "open" && !record.receipt.intentId) return undefined;
     if (action === "open" && record.opened !== undefined) {
       if (!record.receipt.intentId || !record.opened?.opportunityId || !record.opened.logId) return undefined;
       const [opened] = await tx.$queryRaw<{ id: string }[]>(sql`SELECT p.id FROM rental_waitlist_opportunities p
@@ -178,7 +203,11 @@ export class WaitStore {
         customerId: record.customerId, delegationId: record.delegationId } : undefined);
       if (record.receipt.intentId) {
         const row = await waitRow(tx, actor, record.receipt.intentId);
-        await this.access.visible(tx, actor, row.customerId, waitLocations(row.fields.demand));
+        const currentPlaces = waitLocations(row.fields.demand);
+        // 原委托只覆盖一个地点。即便员工仍有跨店查看权，也不能用旧委托跟随已改店的需求。
+        if (!actor.client && (currentPlaces.length !== 1 || currentPlaces[0] !== record.locations[0]))
+          throw new ForbiddenException("候补已超出原委托地点");
+        await this.access.visible(tx, actor, row.customerId, currentPlaces);
         if (row.customerId !== record.customerId || row.revision < (record.receipt.revision ?? 1) - (record.receipt.action === "order" ? 1 : 0)) return undefined;
         if (record.receipt.action === "order" && row.orderId && row.orderId !== record.receipt.orderId) return undefined;
       }

@@ -5,9 +5,11 @@ import { join, sqltag as sql } from "@prisma/client/runtime/library";
 import type { RentalCoreFactTransaction as Tx } from "./core-fact-storage";
 import type { RentalRuleConfig } from "./contracts";
 import { readReservationTimeline, readStockTimeline, type StockTimeAdjustment, type StockTimeEntry } from "./asset-utilization-history";
-import { poolKey, readLotPossessions, readStockPossessions, stockWindows, type StockRead, type UtilizationPool,
-  type UtilizationSourceScope } from "./postgres-asset-utilization-possession";
+import { carrierEvidence, poolKey, readLotPossessions, readStockPossessions, stockWindows, warehouseReceipt,
+  type Shipment, type StockRead, type UtilizationPool, type UtilizationSourceScope } from "./postgres-asset-utilization-possession";
 import { readLotMappings, type LotRead, type LotSourceReader } from "./postgres-asset-utilization-lot";
+import { exitPhysicalEvidence } from "./postgres-asset-exit-facts";
+import { originalAssetTime } from "./postgres-asset-control-time";
 import { utilizationExitSource, type UtilizationExitAccess } from "./postgres-asset-utilization-exit";
 import { listCleaningProgress } from "./postgres-work-order-cleaning";
 import { cleaningNamespace } from "./work-order-cleaning";
@@ -25,37 +27,30 @@ async function stockHandovers(tx: Tx, { tenantId, workspaceId, assertExit }: Uti
   target: { lots: LotRead[] } | { stocks: StockRead[]; openings: Map<string, number> }) {
   const lots = "lots" in target;
   const through = postgresUtc(new Date((lots ? target.lots : target.stocks)[0].history.asOf));
-  const selected = lots ? sql`AND l."itemGroupId"=${target.lots[0].lot.itemGroupId} AND l."locationId"=${target.lots[0].lot.locationId}
-    JOIN (VALUES ${join(target.lots.map(({ lot, history }) => sql`(${lot.id}::text,${postgresUtc(new Date(history.end))})`))}
+  const selected = lots ? sql`JOIN (VALUES ${join(target.lots.map(({ lot, until }) => sql`(${lot.id}::text,${postgresUtc(new Date(until))})`))}
     ) AS requested(id,hi) ON requested.id=d."lotId" AND d."handedOverAt"<requested.hi`
     : sql`JOIN ${stockWindows(target.stocks, target.openings)} ON requested."itemGroupId"=l."itemGroupId" AND requested."locationId"=l."locationId"
         AND LEAST(d."handedOverAt",l."createdAt")<requested.hi AND GREATEST(d."handedOverAt",l."createdAt")>=requested.lo`;
-  type Handover = UtilizationExitAccess & { lotId: string; id: string; at: Date; postedAt: Date | null; quantity: number;
-    itemGroupId: string; stockLocationId: string; verified: boolean };
+  type Handover = UtilizationExitAccess & { lotId: string; id: string; at: Date; recordedAt: Date; postedAt: Date | null;
+    quantity: number; prior: unknown; remaining: unknown; itemGroupId: string; stockLocationId: string; verified: boolean };
   const rows = bounded(await tx.$queryRaw<Handover[]>(sql`
-    SELECT d."lotId",d."stockLedgerEntryId" AS id,d."handedOverAt" AS at,l."createdAt" AS "postedAt",d.quantity,
+    SELECT d."lotId",d."stockLedgerEntryId" AS id,d."handedOverAt" AS at,d."recordedAt",l."createdAt" AS "postedAt",d.quantity,
+      x.body#>'{source,exitedQuantity}' AS prior,x.body#>'{source,remainingQuantity}' AS remaining,
       x."createdBy",x."locationId",x."targetLocationId",l."itemGroupId",l."locationId" AS "stockLocationId",
-      (x.id IS NOT NULL AND x."itemGroupId"=l."itemGroupId" AND x."locationId"=l."locationId"
-        AND l."quantityDelta"=-d.quantity AND l."batchNo"=d."lotId" AND l."sourceDocumentNo"=d."exitId"
-        AND l."operationType"=CASE x.type WHEN 'scrap' THEN 'scrap' ELSE 'retire' END
-        AND l."entryKind"='single' AND d."handedOverAt"<=d."recordedAt"
-        AND l."idempotencyKey"=('asset-exit:' || d."exitId") AND l.operator=d."recordedBy" AND l."maintenanceDelta"=0
-        AND l."maintenanceQuantity">=0 AND l."reservedQuantity">=0
-        AND l."onHandAfter">=l."maintenanceQuantity"::bigint+l."reservedQuantity"
-        AND l."onHandBefore"::bigint-l."onHandAfter"=d.quantity AND l."createdAt"<=${through}) AS verified
+      (x.id IS NOT NULL AND ${exitPhysicalEvidence("lot")} AND d."handedOverAt"<=d."recordedAt"
+        AND l."createdAt"<=${through}) AS verified
     ${utilizationExitSource}
     LEFT JOIN rental_stock_ledger_entries l ON l."tenantId"=d."tenantId"
       AND l."workspaceId"=d."workspaceId" AND l.id=d."stockLedgerEntryId"
       ${selected}
     WHERE d."tenantId"=${tenantId} AND d."workspaceId"=${workspaceId} AND d."recordedAt"<=${through}
-    ORDER BY d."handedOverAt",d."exitId" LIMIT ${maxRows + 1}`));
+    ORDER BY d."recordedAt",prior,d."exitId" LIMIT ${maxRows + 1}`));
   for (const row of rows) if (row.verified) assertExit(row);
   return rows;
 }
 
-/** 同型号和地点共用退出、订单行和分配查询。各批自登记至各自期末核对退出，期初前的部分退出也须扣除。 */
+/** 按原批次键跨池合读。各批自登记至各自期末核对退出，期初前的部分退出也须扣除。 */
 export async function readLotUtilization(tx: Tx, scope: UtilizationSourceScope, reads: LotRead[], readRentLot?: LotSourceReader) {
-  const { lot: pool } = reads[0];
   const ids = reads.map(read => read.lot.id);
   const exits = await stockHandovers(tx, scope, { lots: reads });
   const byLot = new Map<string, typeof exits>();
@@ -68,19 +63,23 @@ export async function readLotUtilization(tx: Tx, scope: UtilizationSourceScope, 
   const missing = await tx.$queryRaw<{ id: string }[]>(sql`SELECT DISTINCT x."targetId" AS id FROM rental_asset_exits x
     WHERE x."tenantId"=${scope.tenantId} AND x."workspaceId"=${scope.workspaceId} AND x.kind='lot'
       AND x.status='disposed' AND x."targetId" IN (${join(ids)})
+      AND (${originalAssetTime(sql`x.body#>>'{disposition,recordedAt}'`)}>${postgresUtc(new Date(reads[0].history.asOf))}) IS NOT TRUE
       AND NOT EXISTS (SELECT 1 FROM rental_asset_exit_dispositions d WHERE d."tenantId"=x."tenantId"
         AND d."workspaceId"=x."workspaceId" AND d."lotId"=x."targetId" AND d."exitId"=x.id)`);
   const unlinked = new Set(missing.map(row => row.id));
   for (const { lot, history, until } of reads) {
     const activated = Date.parse(lot.effectiveFrom);
-    let from = activated, quantity = lot.quantity, sourceId = lot.id;
+    let from = activated, quantity = lot.quantity, sourceId = lot.id, lastRecorded = -Infinity;
     if (unlinked.has(lot.id)) {
       history.gap("ledger_conflict", activated, until, lot.id);
       continue;
     }
+    // 先核每次登记冻结的已退量和余量。同毫秒的前后次由原余量决定，只有实际交接切分在册时间。
     for (const exit of byLot.get(lot.id) ?? []) {
       const at = exit.at.getTime();
-      if (!exit.verified || at < from || at >= until || exit.quantity <= 0 || exit.quantity > quantity) {
+      if (!exit.verified || exit.itemGroupId !== lot.itemGroupId || exit.stockLocationId !== lot.locationId
+        || exit.prior !== lot.quantity - quantity || exit.remaining !== quantity || at < lastRecorded
+        || at < from || at >= until || exit.quantity <= 0 || exit.quantity > quantity) {
         history.gap("ledger_conflict", from, until, lot.id);
         quantity = 0;
         break;
@@ -88,6 +87,7 @@ export async function readLotUtilization(tx: Tx, scope: UtilizationSourceScope, 
       history.add("registered", sourceId, lot.locationId, from, at, quantity);
       quantity -= exit.quantity;
       from = at;
+      lastRecorded = exit.recordedAt.getTime();
       sourceId = exit.id;
     }
     history.add("registered", sourceId, lot.locationId, from, until, quantity);
@@ -95,21 +95,27 @@ export async function readLotUtilization(tx: Tx, scope: UtilizationSourceScope, 
   }
   if (readRentLot) {
     const mappings = await readLotMappings(tx, scope, reads, readRentLot);
-    await readLotPossessions(tx, scope, pool, [...mappings.values()]);
+    await readLotPossessions(tx, scope, [...mappings.values()]);
   }
 }
 
 /** 旧整批恢复按处置时点修正流水默认时间。清洁分次恢复的流水时间即本次交接时间，不能套用最后一次恢复时点。 */
-async function stockTimings(tx: Tx, { tenantId, workspaceId, orders, locations }: UtilizationSourceScope,
-  pools: UtilizationPool[], ids: string[]): Promise<StockTimeAdjustment[]> {
+async function stockTimings(tx: Tx, scope: UtilizationSourceScope, stocks: StockRead[], ids: string[],
+  carrier: ReadonlyMap<string, Shipment>): Promise<StockTimeAdjustment[]> {
   if (!ids.length) return [];
-  type Adjustment = StockTimeAdjustment & { cleaningId: string | null; peerLocation: string | null };
+  const { tenantId, workspaceId, orders, locations } = scope;
+  const pools = stocks.map(row => row.pool);
+  type Adjustment = StockTimeAdjustment & { cleaningId: string | null; peerLocation: string | null; carrierOrder: string | null };
   const rows = await tx.$queryRaw<Adjustment[]>(sql`
     WITH requested AS (
       SELECT l.id,l."tenantId",l."workspaceId",l."itemGroupId",l."locationId",l."operationType",l."operationId",l."entryKind",l."createdAt",
         l."sourceDispositionId",l."sourceOrderId",l."sourceInspectionId",l."batchNo",l."idempotencyKey",l."requestFingerprint",
-        l."quantityDelta",l."maintenanceDelta",l."sourceDocumentNo",l.operator,
-        (o.id IS NOT NULL AND (l."sourceInspectionId" IS NULL OR i.id IS NOT NULL)) AS "verifiedOrder"
+        l."quantityDelta",l."maintenanceDelta",l."sourceDocumentNo",l.operator,o."fulfillmentMode",
+        coalesce(o."returnLocationId",o."fulfillmentLocationId") AS "returnLocationId",
+        (o.id IS NOT NULL AND (l."sourceInspectionId" IS NULL OR i.id IS NOT NULL)
+          AND l."onHandAfter"::bigint-l."onHandBefore"=l."quantityDelta"
+          AND l."maintenanceQuantity" BETWEEN 0 AND l."onHandAfter"
+          AND l."maintenanceQuantity"::bigint-l."maintenanceDelta" BETWEEN 0 AND l."onHandBefore") AS "verifiedOrder"
       FROM rental_stock_ledger_entries l
       LEFT JOIN rental_orders o ON o.id=l."sourceOrderId" AND o."tenantId"=l."tenantId" AND o."workspaceId"=l."workspaceId"
         AND o."orderNo"=l."sourceDocumentNo"
@@ -131,7 +137,7 @@ async function stockTimings(tx: Tx, { tenantId, workspaceId, orders, locations }
             AND d."restoredBy"=l.operator AND d."restoredAt">=d."bufferUntil"
           ELSE l."quantityDelta"=0 AND c.response#>>'{request,source,workOrderId}' IS NOT NULL
             AND l."createdAt">=d."bufferUntil" AND -l."maintenanceDelta"::bigint<=d."restoredQuantity" END) AS verified,
-      c.response#>>'{request,source,workOrderId}' AS "cleaningId",NULL::text AS "peerLocation"
+      c.response#>>'{request,source,workOrderId}' AS "cleaningId",NULL::text AS "peerLocation",NULL::text AS "carrierOrder"
     FROM requested l LEFT JOIN rental_stock_dispositions d ON d.id=l."sourceDispositionId"
       AND d."tenantId"=l."tenantId" AND d."workspaceId"=l."workspaceId" AND d."assetId" IS NULL
       AND d."orderId"=l."sourceOrderId" AND d."itemGroupId"=l."itemGroupId" AND d."locationId"=l."locationId"
@@ -151,10 +157,13 @@ async function stockTimings(tx: Tx, { tenantId, workspaceId, orders, locations }
       ELSE peer.id IS NOT NULL AND peer."locationId"<>l."locationId" AND peer."quantityDelta"=-l."quantityDelta"::bigint
         AND l."quantityDelta"<>0 AND (l."entryKind"='out')=(l."quantityDelta"<0) AND l."maintenanceDelta"=0 AND peer."maintenanceDelta"=0
         AND peer."onHandAfter"::bigint-peer."onHandBefore"=peer."quantityDelta" AND peer."requestFingerprint"=l."requestFingerprint"
-        AND CASE WHEN l."operationType"='transfer' THEN l."sourceOrderId" IS NULL AND peer."createdAt"=l."createdAt"
+        AND peer."createdAt"=l."createdAt"
+        AND CASE WHEN l."operationType"='transfer' THEN l."sourceOrderId" IS NULL
           ELSE l."verifiedOrder" AND d.received=d.latest AND d.quantity=abs(l."quantityDelta"::bigint)
+            AND l."returnLocationId"=CASE WHEN l."entryKind"='out' THEN peer."locationId" ELSE l."locationId" END
             AND d.quantity<=r."releasedQuantity" AND r."releasedQuantity"<=r.quantity END
-      END,NULL::text,peer."locationId"
+      END,NULL::text,peer."locationId",
+      CASE WHEN l."operationType"='return_transfer' AND l."fulfillmentMode"='carrier_shipping' THEN l."sourceOrderId" END
     FROM requested l LEFT JOIN rental_stock_ledger_entries peer ON l."operationType" IN ('transfer','return_transfer')
       AND peer."workspaceId"=l."workspaceId" AND peer."tenantId"=l."tenantId" AND peer."idempotencyKey"=l."idempotencyKey"
       AND peer."entryKind"=CASE l."entryKind" WHEN 'out' THEN 'in' WHEN 'in' THEN 'out' END
@@ -184,6 +193,21 @@ async function stockTimings(tx: Tx, { tenantId, workspaceId, orders, locations }
     throw new ConflictException("调拨、归还或处置与库存流水无法逐项对应");
   if (locations && rows.some(row => row.peerLocation !== null && !locations.includes(row.peerLocation)))
     throw new ForbiddenException("库存调拨涉及当前授权以外的地点");
+  // 只查收货店时，本批可能没有原店的领取分配。补获权订单的里程碑，让转出、转入使用同一验收边界。
+  const shipments = [...new Set(rows.flatMap(row => row.carrierOrder ? [row.carrierOrder] : []))];
+  if (shipments.length) {
+    const visible = await tx.rentalOrder.findMany({ where: { tenantId, workspaceId, id: { in: shipments }, AND: [orders] },
+      select: { id: true, actualRentalStartAt: true } });
+    if (visible.length !== shipments.length) throw new ForbiddenException("异地归还的原承运订单不在当前范围");
+    const starts = new Map(visible.map(row => [row.id, row.actualRentalStartAt]));
+    const more = await carrierEvidence(tx, scope, shipments.filter(id => !carrier.has(id)), stocks[0].history.asOf);
+    for (const row of rows) {
+      if (!row.carrierOrder) continue;
+      const arrival = warehouseReceipt(carrier.get(row.carrierOrder) ?? more.get(row.carrierOrder), starts.get(row.carrierOrder)!, row.at);
+      if (arrival === undefined) row.verified = false;
+      else row.at = new Date(arrival);
+    }
+  }
   // 多次恢复只核一次原工单修订链。复用原校验核操作指纹、每次验收余量、释放键及对应流水的数量和时间。
   const cleaningIds = [...new Set(rows.flatMap(row => row.cleaningId === null ? [] : [row.cleaningId]))];
   if (cleaningIds.length) {
@@ -223,10 +247,10 @@ async function stockCancellations(tx: Tx, { tenantId, workspaceId }: Utilization
   return result;
 }
 
-type LedgerEntry = StockTimeEntry & UtilizationPool & { operationType: string; assetExit: boolean };
+type LedgerEntry = StockTimeEntry & UtilizationPool & { operationType: string; assetExit: boolean; timingOnly: boolean };
 
 /** 一批池共享查询，各池通过范围索引取期初、窗内和期末后首批。同毫秒的前后像须保留整组。 */
-async function readLedgers(tx: Tx, scope: UtilizationSourceScope, stocks: StockRead[]) {
+async function readLedgers(tx: Tx, scope: UtilizationSourceScope, stocks: StockRead[], carrier: ReadonlyMap<string, Shipment>) {
   const { tenantId, workspaceId } = scope;
   const asOf = postgresUtc(new Date(stocks[0].history.asOf));
   const entries = bounded(await tx.$queryRaw<LedgerEntry[]>(sql`
@@ -234,14 +258,35 @@ async function readLedgers(tx: Tx, scope: UtilizationSourceScope, stocks: StockR
     CROSS JOIN LATERAL (
       WITH ledger AS NOT MATERIALIZED (
         SELECT id,"operationType","createdAt","onHandBefore","onHandAfter","quantityDelta","maintenanceQuantity","maintenanceDelta",
+          "sourceOrderId","sourceDispositionId","batchNo","idempotencyKey",
           starts_with("idempotencyKey",'asset-exit:') AS "assetExit"
         FROM rental_stock_ledger_entries l WHERE l."tenantId"=${tenantId} AND l."workspaceId"=${workspaceId}
           AND l."itemGroupId"=requested."itemGroupId" AND l."locationId"=requested."locationId" AND l."createdAt"<=${asOf}
+      ), bounds AS (
+        SELECT coalesce((SELECT max("createdAt") FROM ledger WHERE "createdAt"<requested.lo),requested.lo) AS first_at,
+          coalesce((SELECT min("createdAt") FROM ledger WHERE "createdAt">=requested.hi),${asOf}) AS last_at
+      ), relevant AS (
+        SELECT l.*,false AS "timingOnly" FROM ledger l,bounds WHERE l."createdAt" BETWEEN first_at AND last_at
+        UNION ALL
+        -- 两个边界之外的记账也可能足月错位。只补有相交原交接的差量，不能把孤立后像接入连续余额链。
+        SELECT l.*,true FROM ledger l,bounds WHERE l."createdAt" NOT BETWEEN first_at AND last_at
+          AND l."operationType" IN ('return_transfer','maintenance_quarantine','maintenance_release')
+          AND EXISTS (
+            SELECT 1 FROM rental_stock_dispositions d
+            WHERE d."tenantId"=${tenantId} AND d."workspaceId"=${workspaceId} AND d."assetId" IS NULL
+              AND d."orderId"=l."sourceOrderId" AND d."itemGroupId"=requested."itemGroupId" AND d."returnBatchKey"=l."batchNo"
+              AND CASE WHEN l."operationType"='maintenance_release' THEN d.id=l."sourceDispositionId"
+                AND l."idempotencyKey"='disposition:' || d.id || ':maintenance-release'
+                AND CASE WHEN l."createdAt"<first_at THEN d."restoredAt">requested.lo ELSE d."restoredAt"<requested.hi END
+              WHEN l."createdAt"<first_at THEN d."receivedAt">requested.lo
+              ELSE d."receivedAt"<requested.hi OR l."operationType"='return_transfer' AND EXISTS (
+                SELECT 1 FROM rental_carrier_shipment_events e WHERE e."tenantId"=d."tenantId" AND e."workspaceId"=d."workspaceId"
+                  AND e."orderId"=d."orderId" AND e.type='warehouse_received' AND e."createdAt"<=${asOf} AND e."occurredAt"<requested.hi
+              ) END
+          )
       )
-      SELECT * FROM ledger
-      WHERE "createdAt">=coalesce((SELECT max("createdAt") FROM ledger WHERE "createdAt"<requested.lo),requested.lo)
-        AND "createdAt"<=coalesce((SELECT min("createdAt") FROM ledger WHERE "createdAt">=requested.hi),${asOf})
-      ORDER BY "createdAt",id LIMIT ${maxRows + 1}
+      SELECT id,"operationType","createdAt","onHandBefore","onHandAfter","quantityDelta","maintenanceQuantity","maintenanceDelta",
+        "assetExit","timingOnly" FROM relevant LIMIT ${maxRows + 1}
     ) entries LIMIT ${maxRows + 1}`));
   const batches = new Map(stocks.map(({ pool, history }) => [poolKey(pool), { pool, history,
     entries: [] as LedgerEntry[], timings: [] as StockTimeAdjustment[] }]));
@@ -249,7 +294,7 @@ async function readLedgers(tx: Tx, scope: UtilizationSourceScope, stocks: StockR
   const adjusted = new Set(["transfer", "return_transfer", "maintenance_quarantine", "maintenance_release", "maintenance_write_off"]);
   for (const entry of entries) {
     const batch = batches.get(poolKey(entry))!;
-    batch.entries.push(entry);
+    if (!entry.timingOnly) batch.entries.push(entry);
     if (adjusted.has(entry.operationType)) timingPools.set(entry.id, batch.timings);
   }
   const openings = new Map<string, number>(), current: UtilizationPool[] = [];
@@ -267,7 +312,7 @@ async function readLedgers(tx: Tx, scope: UtilizationSourceScope, stocks: StockR
     const batch = batches.get(poolKey({ itemGroupId: exit.itemGroupId, locationId: exit.stockLocationId }))!;
     batch.timings.push({ ...exit, quantityDelta: -exit.quantity, maintenanceDelta: 0 });
   }
-  const timings = await stockTimings(tx, scope, stocks.map(row => row.pool), [...timingPools.keys()]);
+  const timings = await stockTimings(tx, scope, stocks, [...timingPools.keys()], carrier);
   for (const timing of timings) timingPools.get(timing.id)!.push(timing);
   for (const [key, { history, pool, entries, timings }] of batches) {
     for (const row of entries) {
@@ -282,10 +327,10 @@ export async function readStockUtilization(tx: Tx, scope: UtilizationSourceScope
   const { tenantId, workspaceId } = scope;
   const groups = [...new Set(stocks.map(({ pool }) => pool.itemGroupId))];
   const units = await tx.rentalItemGroup.findMany({ where: { id: { in: groups }, tenantId, workspaceId, inventoryMode: "QUANTITY" },
-    select: { id: true, unit: true } });
+    select: { id: true, unit: true, updatedAt: true } });
   if (units.length !== groups.length) throw new NotFoundException("当前范围内没有此数量库存型号");
-  await readLedgers(tx, scope, stocks);
-  const pickups = await readStockPossessions(tx, scope, stocks);
+  const { pickups, carrier } = await readStockPossessions(tx, scope, stocks);
+  await readLedgers(tx, scope, stocks, carrier);
   const histories = new Map(stocks.map(({ pool, history }) => [poolKey(pool), history]));
   // 实际逾期可跨过整个查询窗。即使计划到期在窗前，也要核对未释放份额和窗内才释放的原领取凭据。
   const reservationWindow: Prisma.RentalReservationWhereInput = { tenantId, workspaceId, OR: stocks.map(({ pool, history }) => ({
@@ -371,5 +416,5 @@ export async function readStockUtilization(tx: Tx, scope: UtilizationSourceScope
     orderBy: { id: "asc" }, take: maxRows + 1 });
   for (const row of bounded(returns)) histories.get(poolKey(row))!.add("buffer", row.id, row.locationId,
     row.receivedAt.getTime(), row.bufferUntil.getTime(), row.quantity);
-  return new Map(units.map(row => [row.id, row.unit]));
+  return new Map(units.map(row => [row.id, row]));
 }

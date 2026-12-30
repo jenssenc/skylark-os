@@ -9,6 +9,7 @@ import type { PurchaseSource } from "./postgres-purchase-return-source";
 import { OperatingLotRootSchema } from "./operating-lots";
 import { invalidReturn } from "./purchase-return-policy";
 import { returnHistory, verifyReturnFact } from "./postgres-purchase-return-storage";
+import { exitRegistrationAt } from "./postgres-asset-exit-facts";
 import { linkedExitOrders, uncoveredLotPickups } from "./postgres-asset-exit-orders";
 import { readAssetTransfers } from "./postgres-asset-transfer-read";
 import { postgresUtc } from "./postgres-utc";
@@ -33,10 +34,17 @@ export async function exitClaimIds(tx: Tx, exit: AssetExitRecord) {
 }
 
 /** 原登记不存历史地点，跨店须有原调拨签收或异店归还验收。只核对该单件，禁止借同款别件证明。 */
-export async function checkCustody(tx: Tx, source: { claim: { recordedAt: string }; line: { locationId: string; itemGroupId: string } },
+export async function checkCustody(tx: Tx, source: { claim: PurchaseSource["claim"]; line: { locationId: string; itemGroupId: string } },
   exit: AssetExitRecord, locations: readonly string[] | undefined) {
   const { tenantId, workspaceId, fields: { target } } = exit;
   const since = new Date(source.claim.recordedAt), until = new Date(exit.disposition!.handedOverAt);
+  if (since > until) {
+    // 事后首次补件仅说明现在的来源；不能以当前地点推算交接前的调拨，或替代交接时已占用的另一行。
+    const original = await exitRegistrationAt(tx, exit, target.id, source.claim.source.id, until);
+    if (original.claimId || source.line.locationId !== target.locationId)
+      throw new ConflictException("补录接收与原退出交接时的份额或地点不符");
+    return null;
+  }
   const changes = await tx.$queryRaw<{ fromId: string; toId: string; at: Date; valid: boolean; transfer?: AssetExitTransfer }[]>(sql`
       SELECT r."locationId" AS "fromId", d."locationId" AS "toId", d."receivedAt" AS at,
         d.quantity=1 AND d.status='restored' AND d."restoredQuantity"=1
@@ -94,12 +102,13 @@ async function checkFulfillment(tx: Tx, exit: AssetExitRecord) {
   if (orders.some(row => row.handover || row.deposit)) throw new ConflictException("原交接或保证金仍待核对");
 }
 
-async function candidates(tx: Tx, source: PurchaseSource) {
+async function candidates(tx: Tx, source: PurchaseSource, asOf?: Date) {
   const { record: { tenantId, workspaceId, fields }, claim } = source;
   return tx.$queryRaw<{ id: string; targetId: string; rootId: string | null; quantity: number; root: unknown; taken: bigint }[]>(sql`
     SELECT e.id, e."targetId", p."rootId", COALESCE(p.quantity,1) AS quantity, r.body AS root,
       (SELECT COALESCE(SUM(h.quantity),0) FROM rental_asset_purchase_returns h WHERE h."tenantId"=e."tenantId"
-        AND h."workspaceId"=e."workspaceId" AND h."exitId"=e.id AND h.action='handover') AS taken
+        AND h."workspaceId"=e."workspaceId" AND h."exitId"=e.id AND h.action='handover'
+        ${asOf ? sql`AND h."recordedAt"<=${asOf}` : sql``}) AS taken
     FROM rental_asset_exits e
     LEFT JOIN rental_operating_lot_portions p ON e.kind='lot' AND p."lotId"=e."targetId"
       AND p."tenantId"=e."tenantId" AND p."workspaceId"=e."workspaceId"
@@ -112,15 +121,17 @@ async function candidates(tx: Tx, source: PurchaseSource) {
 }
 
 export async function purchaseHandovers<T extends Tx>(tx: T, source: PurchaseSource, exits: RentalAssetExitRepository<T>,
-  locations: readonly string[] | undefined, canLink: boolean, command?: PurchaseReturnCommand, receiptOnly = false) {
+  locations: readonly string[] | undefined, canLink: boolean, input?: PurchaseReturnCommand | { asOf: Date }, receiptOnly = false) {
   const { record: { tenantId, fields }, claim, line } = source;
-  const writing = command?.action === "handover" ? command.exitId : undefined;
-  const history = await returnHistory(tx, source, "handover");
+  const writing = input && "action" in input && input.action === "handover" ? input.exitId : undefined;
+  // 历史查询先截取当时已登记的修订，再按原件核权。后续另一店的退回不能改变旧时点的占用和可见性。
+  const asOf = input && "asOf" in input ? input.asOf : undefined;
+  const history = await returnHistory(tx, source, "handover", asOf);
   const returnedQuantity = history.reduce((sum, row) => sum + row.input.quantity, 0);
   const remainingQuantity = claim.quantity - returnedQuantity;
   if (remainingQuantity < 0) throw invalidReturn();
   const handovers: PurchaseReturnClaim["handovers"] = { revision: history.length, canLink, entries: [], options: [] };
-  const rows = await candidates(tx, source);
+  const rows = await candidates(tx, source, asOf);
   // 同次交接的同根份额可分次核对。每笔关联有自己的修订、原操作及可被退款引用的 id。
   const priorByExit = new Map<string, typeof history>();
   for (const item of history) {
@@ -143,7 +154,7 @@ export async function purchaseHandovers<T extends Tx>(tx: T, source: PurchaseSou
   const seen = new Map<string, Awaited<ReturnType<typeof exits.purchaseExit>>>();
   for (const row of rows) {
     const prior = priorByExit.get(JSON.stringify([row.id, row.rootId]));
-    const candidate = !receiptOnly && (!command || writing === row.id);
+    const candidate = !receiptOnly && (!input || writing === row.id);
     if (!prior && !candidate) continue;
     const first = !seen.has(row.id);
     if (first) {

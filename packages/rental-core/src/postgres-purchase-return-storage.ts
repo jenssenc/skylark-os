@@ -22,13 +22,14 @@ function references(input: PurchaseReturnCommand) {
         originalId: input.originalId, refundId: input.refundId, returnId: input.returnId };
 }
 
-export async function returnHistory<A extends PurchaseReturnAction>(tx: Tx, source: PurchaseSource, action: A) {
+export async function returnHistory<A extends PurchaseReturnAction>(tx: Tx, source: PurchaseSource, action: A, asOf?: Date) {
   const { tenantId, workspaceId, id: acquisitionId } = source.record;
   const { id: claimId, lineId } = source.claim;
   const rows = await tx.$queryRaw<EntryRow[]>(sql`SELECT p.*, r."requestHash", r.response FROM rental_asset_purchase_returns p
     LEFT JOIN rental_order_idempotency_records r ON r."tenantId"=p."tenantId" AND r."workspaceId"=p."workspaceId"
       AND r.action=${purchaseReturnNamespace} AND r."idempotencyKey"=p.body->>'key' AND r.status='succeeded' AND r."orderId" IS NULL
     WHERE p."tenantId"=${tenantId} AND p."workspaceId"=${workspaceId} AND p."claimId"=${claimId} AND p.action=${action}
+      ${asOf ? sql`AND p."recordedAt"<=${asOf}` : sql``}
     ORDER BY p.revision`);
   const entries = [] as { entry: PurchaseReturnEntry; input: Extract<PurchaseReturnCommand, { action: A }>; fingerprint: string }[];
   for (const [index, row] of rows.entries()) {

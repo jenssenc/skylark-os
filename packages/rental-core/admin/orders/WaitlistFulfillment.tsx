@@ -12,10 +12,10 @@ import { planLabels, type WaitlistClient, type WaitlistDetail } from "./Waitlist
 
 type Props = {
   scope: string; client: WaitlistClient; intentId: string; orderId: string; quoteId?: string; detail?: WaitlistDetail;
-  allowed(): boolean; product(id: string): string; place(id: string): string;
+  compact: boolean; allowed(): boolean; product(id: string): string; place(id: string): string;
 };
 
-export function WaitlistFulfillment({ scope, client, intentId, orderId, quoteId, detail, allowed, product, place }: Props) {
+export function WaitlistFulfillment({ scope, client, intentId, orderId, quoteId, detail, allowed, product, place, compact }: Props) {
   const { api, getSession, navigation } = useRentalOrderContext();
   const { t, locale } = useLocale(), host = useCorePageHost();
   const canRead = () => allowed() && host.canAccess("rental", RENTAL_ORDER_PAGES.orderDetail.permissions);
@@ -75,7 +75,15 @@ export function WaitlistFulfillment({ scope, client, intentId, orderId, quoteId,
         ]} />
         {value.status === "cancelled" && <Alert type="warning" title={value.reason ? t(value.reason) : t("已撤单")}
           description={at(value.cancelledAt) + " · " + t("撤单后原候补保留转单记录。再次找货需另行确认。")}/>}
-        {value.handovers.length > 0 && <Table rowKey="id" dataSource={value.handovers} pagination={{ pageSize: 10 }} scroll={{ x: "max-content" }} columns={[
+        {value.handovers.length > 0 && <Table rowKey="id" dataSource={value.handovers} pagination={{ pageSize: 10 }} scroll={{ x: "max-content" }}
+          compactRow={compact ? line => <RecordFacts items={[
+            { key: "name", label: t("商品"), value: line.name, wide: true },
+            { key: "quantity", label: t("数量"), value: line.quantity },
+            { key: "status", label: t("状态"), value: t(detailResourceLabels[line.status]) },
+            { key: "pickup", label: t("实际领取时间"), value: at(line.pickup) },
+            { key: "return", label: t("实际归还时间"), value: at(line.returned) },
+            { key: "batch", label: t("归还批次"), value: line.batch ?? t("未提供"), wide: true }
+          ]} /> : undefined} columns={[
           { title: t("商品"), dataIndex: "name" }, { title: t("数量"), dataIndex: "quantity" },
           { title: t("状态"), render: (_, line) => t(detailResourceLabels[line.status]) },
           { title: t("实际领取时间"), render: (_, line) => at(line.pickup) },

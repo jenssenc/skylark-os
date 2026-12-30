@@ -31,7 +31,7 @@ import type { CreateRentalAssetControlRequest, EmergencyRentalAssetControlReques
 import type { RentalBusinessContext as BusinessContext } from "./configuration-basis";
 import { capabilityRequirementRoots, resolveCapabilityRequirements } from "./capability-conditions";
 import { validateNewQuoteCapabilitySnapshot, validateQuotedCapabilityRequirements } from "./postgres-quote-capabilities";
-import { WAITLIST_SUPPLY_BATCH_SIZE, type WaitlistDeficit } from "./waitlist-matching";
+import { WAITLIST_SUPPLY_BATCH_SIZE, waitlistRecoveryEvidence, type WaitlistDeficit } from "./waitlist-matching";
 import type { WaitlistEquipmentReview } from "./waitlist-matching-compatibility";
 import { readRentalCategoryCode, rentalDefaultWorkspaceName } from "./category-identity";
 import { normalizeBusinessOptionsForCategory, normalizeBusinessSettingsForCategory } from "./business-settings";
@@ -7307,7 +7307,8 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
       const dependency = this.group(state, itemGroupId);
       const available = capacity(dependency);
       if (available < requested) {
-        deficits?.push({ itemGroupId, missingQuantity: requested - available, indexes });
+        deficits?.push({ itemGroupId, missingQuantity: requested - available, indexes,
+          recovery: waitlistRecoveryEvidence(pools.get(itemGroupId) ?? snapshot, snapshot.waitlistHolds?.get(itemGroupId), dependency, input) });
         for (const index of indexes) {
           lines[index].available = false;
           lines[index].reasons.push(`${dependency.name} 合并需求 ${requested}，可用 ${available}`);

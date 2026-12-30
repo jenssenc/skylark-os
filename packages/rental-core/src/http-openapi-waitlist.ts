@@ -30,7 +30,8 @@ const filters = { locationId: id, itemGroupId: id, from: at, before: at };
 const list = { ...filters, status: state, reason: status, page: { ...positive, maximum: 100000 }, pageSize: { ...positive, maximum: 100 } };
 const period = obj({ ...filters, asOf: at }, ["from","before","asOf"]);
 const observation = { observedAt: at, status, reasons: arrayOf(text),
-  shortages: arrayOf(obj({ lineId: id, lineIds: arrayOf(id), itemGroupId: id, missingQuantity: positive, reason: text }, ["lineId","itemGroupId","reason"])) };
+  shortages: arrayOf(obj({ lineId: id, lineIds: arrayOf(id), itemGroupId: id, missingQuantity: positive, reason: text,
+    recoveryReasons: arrayOf(text) }, ["lineId","itemGroupId","reason"])) };
 const intent = { intentId: id, revision: positive, status: state, fields, createdAt: at, updatedAt: at, queuedAt: at, expiresAt: at,
   source: values("personal","delegated"), reserved: { ...bool, enum: [false] } };
 const summary = { ...intent, orderId: id, quoteId: id, customerId: id, lastObservation: obj(observation),
@@ -74,7 +75,8 @@ export const WAITLIST_SCHEMAS: Record<string, SchemaObject> = {
   WaitlistDetail: obj({ ...summary, page: list.page, pageSize: list.pageSize, moreHistory: bool, moreOpportunities: bool,
     quoteStage: { ...values("not_quoted","unconsumed","expired","consumed"), description: "本修订的最新正式报价或成交原报价。未返回不表示未报价。" },
     quoteExpiresAt: at,
-    history: arrayOf(obj({ revision: positive, action: text, occurredAt: at, source: values("personal","delegated","system") })),
+    history: arrayOf(obj({ revision: positive, action: text, occurredAt: at, source: values("personal","delegated","system"),
+      queuedAt: { ...at, description: "本次修订保存的排队时点；原件缺失时省略。" } }, ["revision","action","occurredAt","source"])),
     opportunities: arrayOf(obj(notice, noticeFields)) },
     [...Object.keys(intent),"page","pageSize","moreHistory","moreOpportunities","history","opportunities"]),
   WaitlistDelegations: arrayOf(obj({ delegationId: id, employeeId: id, locationId: id, expiresAt: at, state: values("active","revoked","expired") })),
@@ -89,7 +91,8 @@ export const WAITLIST_SCHEMAS: Record<string, SchemaObject> = {
       missingAt: nullable(at), recoveredAt: nullable(at), expectedAt: nullable(at), lines: positive,
       inventoryAt: nullable(at), inventoryRevision: nullable(positive), inventoryComplete: nullable(bool),
       requestedLines: arrayOf(obj({ ...inventoryLine, parentLineId: id }, Object.keys(inventoryLine))),
-      inventoryPools: arrayOf(obj({ itemGroupId: id, lineIds: arrayOf(id), missingQuantity: nullable(positive) })),
+      inventoryPools: arrayOf(obj({ itemGroupId: id, lineIds: arrayOf(id), missingQuantity: nullable(positive),
+        recoveryReasons: arrayOf(text) }, ["itemGroupId","lineIds","missingQuantity"])),
       shortages: arrayOf(obj({ lineId: id, itemGroupId: id, missingQuantity: positive, reason: text,
         firstMissingAt: at, lastMissingAt: at, lastMissingQuantity: nullable(positive), recoveredAt: nullable(at) },
       ["lineId","itemGroupId","reason","firstMissingAt","lastMissingAt","lastMissingQuantity","recoveredAt"])) })),

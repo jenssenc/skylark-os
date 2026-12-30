@@ -5,7 +5,7 @@ import type { Prisma } from "@prisma/client";
 import { sqltag as sql } from "@prisma/client/runtime/library";
 import type { AssetExitConflict, AssetExitRecord } from "./asset-exit";
 import { ExitBlocked, exitInvalid, exitOwnershipValid } from "./asset-exit-policy";
-import { exitPhysicalEvidence, type AssetExitSubject } from "./postgres-asset-exit-facts";
+import { exitPhysicalEvidence, exitRegistrationAt, type AssetExitSubject } from "./postgres-asset-exit-facts";
 import { utilizationExitSource } from "./postgres-asset-utilization-exit";
 import type { RentalCoreFactTransaction } from "./core-fact-storage";
 import type { ActiveReservationRow } from "./postgres-core-facts";
@@ -112,6 +112,11 @@ export async function inspectExitConflicts<Tx extends RentalCoreFactTransaction>
   if (record.approval && Date.now() >= Date.parse(record.approval.validUntil)) add("expired");
   const since = new Date(at);
   if (kind === "asset") {
+    // 原接收重挂同类凭证时，经营档案修订可能不变。
+    if (record.approval && subject.registrationId) {
+      const basis = await exitRegistrationAt(tx, record, id, subject.registrationId, new Date(record.approval.approvedAt));
+      if (basis.changed) add("source_changed");
+    }
     // 审批后可能已签收到另一店并再次发运。即使地点变化，仍应给有权者提供在途原件入口。
     const transfers = await readAssetTransfers(tx, tenantId, workspaceId, [id], !lockOrders, since);
     for (const transfer of transfers) {

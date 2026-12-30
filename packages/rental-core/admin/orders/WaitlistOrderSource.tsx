@@ -3,7 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import { resolveCorePageLocation } from "@rental-os/core-contracts";
 import { QueryState, useCorePageHost } from "@rental-os/platform-admin/core";
 import { useLocale } from "@rental-os/platform-admin/locale";
-import { ActionButton, Alert, Button, ListSection, RecordFacts, Table } from "@rental-os/platform-admin/ui";
+import { ActionButton, Alert, Button, ListSection, RecordFacts, Table, useCompactList } from "@rental-os/platform-admin/ui";
 import { createRentalStaffWaitlistApi } from "../../clients/waitlist";
 import { rentalOrderSessionIdentity, rentalRecordRead, useRentalOrderContext } from "./page-context";
 import { detailFulfillmentLabels } from "./orderDetailPresentation";
@@ -29,6 +29,7 @@ export function OriginalQuote({ row, scope, allowed, date, timeZone, product, pl
 }) {
   const { t } = useLocale();
   const { api, getSession } = useRentalOrderContext();
+  const { compact, toggle } = useCompactList();
   const quoteId = row.quoteId && /^[A-Za-z0-9_.:-]{1,191}$/u.test(row.quoteId) ? row.quoteId : undefined;
   const fromReport = "quotedAt" in row;
   const query = useQuery({ ...rentalRecordRead, meta: { liveRefresh: false },
@@ -70,7 +71,12 @@ export function OriginalQuote({ row, scope, allowed, date, timeZone, product, pl
         { key: "total", label: t("应收含押金"), value: <OrderMoney value={value.receivable} currency={value.currency} /> },
         { key: "hold", label: t("应冻结预授权"), value: <OrderMoney value={value.preAuth} currency={value.currency} /> }
       ]} />
-      <Table rowKey="index" dataSource={value.lines} pagination={false} scroll={{ x: "max-content" }} columns={[
+      <Table rowKey="index" dataSource={value.lines} pagination={false} scroll={{ x: "max-content" }} toolbarAction={toggle}
+        compactRow={compact ? line => <RecordFacts items={[
+          { key: "goods", label: t("商品"), value: line.item ? product(line.item) : "—" },
+          { key: "quantity", label: t("数量"), value: line.quantity },
+          { key: "pricing", label: t("租赁选项"), value: line.pricing, wide: true }
+        ]} /> : undefined} columns={[
         { title: t("商品"), render: (_, line) => line.item ? product(line.item) : "—" },
         { title: t("租赁选项"), render: (_, line) => line.pricing ?? "—" }, { title: t("数量"), dataIndex: "quantity" }
       ]} />
@@ -90,10 +96,10 @@ export function WaitlistOrderSource({ orderId }: { orderId: string }) {
       && user.hasPermission("rental-os:member:view") && user.hasPermission("rental-os:order:view");
   };
   const query = useQuery({ queryKey: ["rental-core", "waitlist-source", scope, orderId], gcTime: 0, enabled: false,
-    retry: false, meta: { liveRefresh: false }, queryFn: async () => {
+    retry: false, meta: { liveRefresh: false }, queryFn: async ({ signal }) => {
       if (!available()) throw new Error(t("候补读取受限"));
       const value = await client.orderSource(orderId);
-      if (!available() || value.orderId !== orderId || !Number.isFinite(Date.parse(value.observedAt)) || !Object.hasOwn(planLabels, value.kind)
+      if (signal.aborted || !available() || value.orderId !== orderId || !Number.isFinite(Date.parse(value.observedAt)) || !Object.hasOwn(planLabels, value.kind)
         || !(value.source === "instant" || value.source === "intent" && /^[A-Za-z0-9_.:-]{1,191}$/u.test(value.intentId) && value.revision > 0))
         throw new Error(t("候补范围已变化"));
       return value;
@@ -101,7 +107,7 @@ export function WaitlistOrderSource({ orderId }: { orderId: string }) {
   if (!available()) return null;
   const source = query.isSuccess && !query.isPlaceholderData && query.fetchStatus === "idle" ? query.data : undefined;
   return <div>
-    <ActionButton label={t("核对找货来源")} variant="secondary" pending={query.isFetching} onAction={async () => { await query.refetch(); }} />
+    <ActionButton label={t("核对找货来源")} variant="secondary" pending={query.isFetching} onAction={() => query.refetch({ throwOnError: true })} />
     {query.isError && <Alert type="warning" title={t("暂未查到可核对的找货来源")} />}
     {source && <Alert type="info" title={t(source.source === "instant" ? "当次找货成交" : "候补成交")}
       description={t(planLabels[source.kind]) + " · " + new Date(source.observedAt).toLocaleString(locale)}

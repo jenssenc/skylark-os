@@ -22,6 +22,7 @@ import { ensureCurrentZone, zoneOf } from "../../core/zones";
  * 缩略图只在订单属于当前服务时从目录缓存解析（图片接口按当前空间鉴权），其他服务显示品类图标。
  */
 interface OrderRow {
+  rowKey: string;
   orderId: string;
   orderNo: string;
   serviceCode: string;
@@ -48,14 +49,17 @@ interface OrdersData {
   page: number;
   hasMore: boolean;
   loadingMore: boolean;
+  refreshing: boolean;
+  moreError: string;
   signedIn: boolean;
 }
 
 const PAGE_SIZE = 20;
+const orderRowKey = (item: MyOrderIndex) => JSON.stringify([item.workspaceCode, item.orderId]);
 
 Page({
   behaviors: [themeBehavior],
-  data: { view: loadingState(), filters: ORDER_FILTERS, filter: "all", rows: [], visible: [], page: 0, hasMore: false, loadingMore: false, signedIn: false } as OrdersData,
+  data: { view: loadingState(), filters: ORDER_FILTERS, filter: "all", rows: [], visible: [], page: 0, hasMore: false, loadingMore: false, refreshing: false, moreError: "", signedIn: false } as OrdersData,
   unsubscribe: undefined as (() => void) | undefined,
   loadVersion: 0,
   busy: false,
@@ -71,7 +75,7 @@ Page({
         if (this.data.rows.length) this.applyFilter();
       } else if (event.type === "signed-in" || event.type === "signed-out") {
         this.loadVersion++;
-        this.setData({ rows: [], visible: [], page: 0, hasMore: false, loadingMore: false });
+        this.setData({ rows: [], visible: [], page: 0, hasMore: false, loadingMore: false, refreshing: false, moreError: "" });
         if (this.shown) void this.load(true);
       }
     });
@@ -96,23 +100,23 @@ Page({
   },
 
   onReachBottom() {
-    if (this.data.hasMore && !this.data.loadingMore) void this.loadMore();
+    if (!this.data.moreError) void this.onLoadMore();
   },
 
   async load(reset: boolean) {
     if (!isSignedIn()) {
-      this.setData({ view: emptyState("登录后查看订单", "你在本商户所有服务的订单都会显示在这里。", "去登录", "", "login"), rows: [], visible: [] });
+      this.setData({ view: emptyState("登录后查看订单", "你在本商户所有服务的订单都会显示在这里。", "去登录", "", "login"), rows: [], visible: [], page: 0, hasMore: false, loadingMore: false, refreshing: false, moreError: "" });
       return;
     }
     const token = ++this.loadVersion;
-    this.setData({ loadingMore: false });
+    this.setData({ loadingMore: false, refreshing: true, moreError: "" });
     if (reset && !this.data.rows.length) this.setData({ view: loadingState() });
     try {
       const [response] = await Promise.all([fetchMyOrders(1, PAGE_SIZE), ensureCurrentZone()]);
       if (token !== this.loadVersion) return;
       if (response.page !== 1 || response.pageSize !== PAGE_SIZE) throw new Error("本人订单分页已变化");
       const rows = response.items.map((item) => this.toRow(item));
-      this.setData({ rows, page: 1, hasMore: response.total > rows.length });
+      this.setData({ rows, page: 1, hasMore: response.total > rows.length && response.items.length > 0, refreshing: false });
       this.applyFilter();
       void this.ensureFilterFilled();
       this.hydrate(rows);
@@ -121,35 +125,38 @@ Page({
       if (this.withdrawUnauthorized(error)) return;
       if (!this.data.rows.length) this.setData({ view: errorState(error) });
       else toast("刷新失败，已保留之前加载的订单");
+    } finally {
+      if (token === this.loadVersion) this.setData({ refreshing: false });
     }
   },
 
   withdrawUnauthorized(error: unknown) {
     if (!isApiError(error) || ![401, 403].includes(error.status)) return false;
     this.loadVersion++;
-    this.setData({ rows: [], visible: [], page: 0, hasMore: false, loadingMore: false, view: errorState(error) });
+    this.setData({ rows: [], visible: [], page: 0, hasMore: false, loadingMore: false, refreshing: false, moreError: "", view: errorState(error) });
     return true;
   },
 
   async loadMore() {
-    this.setData({ loadingMore: true });
+    if (!this.shown || !isSignedIn() || !this.data.page || !this.data.hasMore || this.data.loadingMore || this.data.refreshing) return false;
+    this.setData({ loadingMore: true, moreError: "" });
     const token = this.loadVersion;
     try {
       const next = this.data.page + 1;
       const response = await fetchMyOrders(next, PAGE_SIZE);
       if (token !== this.loadVersion) return false;
       if (response.page !== next || response.pageSize !== PAGE_SIZE) throw new Error("本人订单分页已变化");
-      const existing = new Set(this.data.rows.map((row) => row.orderId));
-      const added = response.items.filter((item) => !existing.has(item.orderId)).map((item) => this.toRow(item));
+      const existing = new Set(this.data.rows.map((row) => row.rowKey));
+      const added = response.items.filter((item) => !existing.has(orderRowKey(item))).map((item) => this.toRow(item));
       const rows = [...this.data.rows, ...added];
       this.setData({ rows, page: next, hasMore: response.total > next * PAGE_SIZE && response.items.length > 0 });
       this.applyFilter();
       this.hydrate(added);
       return true;
     } catch (error) {
-      if (token !== this.loadVersion || this.withdrawUnauthorized(error)) return false;
+      if (token !== this.loadVersion || isApiError(error, "STALE_CONTEXT") || this.withdrawUnauthorized(error)) return false;
+      this.setData({ moreError: describeError(error).message });
       if (!this.data.visible.length) this.setData({ view: errorState(error) });
-      else toast("加载更多失败，请稍后再试");
       return false;
     } finally {
       if (token === this.loadVersion) this.setData({ loadingMore: false });
@@ -162,8 +169,10 @@ Page({
     const zone = serviceZone ?? "UTC";
     const presentation = presentOrder({ status: item.status, startAt: item.startAt, endAt: item.endAt, effectiveEndAt: item.effectiveEndAt, currency: item.currency, now: serverNow() });
     const summary = item.itemSummary;
-    const previous = this.data.rows.find((row) => row.orderId === item.orderId);
+    const rowKey = orderRowKey(item);
+    const previous = this.data.rows.find((row) => row.rowKey === rowKey && row.firstItemGroupId === summary?.firstItemGroupId);
     return {
+      rowKey,
       orderId: item.orderId,
       orderNo: item.orderNo,
       serviceCode: item.workspaceCode,
@@ -211,9 +220,15 @@ Page({
 
   applyFilter() {
     const visible = this.data.rows.filter((row) => matchesFilter(row.presentation, this.data.filter));
+    const empty = this.data.rows.length
+      ? emptyState("该分类下没有订单", "", "查看全部", "", "none")
+      : emptyState("还没有订单", "去挑选要租的设备吧。", "去租设备", "", "none");
+    if (this.data.rows.length && this.data.hasMore) {
+      Object.assign(empty, { title: "暂未找到该分类订单", message: "后续分页尚未查完，请继续查找。", actionText: "继续查找" });
+    }
     this.setData({
       visible,
-      view: visible.length ? readyState() : this.data.rows.length ? emptyState("该分类下没有订单", "", "查看全部", "", "none") : emptyState("还没有订单", "去挑选要租的设备吧。", "去租设备", "", "none")
+      view: visible.length ? readyState() : empty
     });
   },
 
@@ -224,9 +239,13 @@ Page({
   async ensureFilterFilled() {
     const token = this.loadVersion;
     while (this.shown && token === this.loadVersion && this.data.filter !== "all" && this.data.visible.length < PAGE_SIZE
-      && this.data.hasMore && !this.data.loadingMore) {
+      && this.data.hasMore && !this.data.loadingMore && !this.data.refreshing && !this.data.moreError) {
       if (!await this.loadMore()) break;
     }
+  },
+
+  async onLoadMore() {
+    if (await this.loadMore()) await this.ensureFilterFilled();
   },
 
   onFilterTap(event: WechatMiniprogram.TouchEvent) {
@@ -264,14 +283,13 @@ Page({
 
   async onOpen(event: WechatMiniprogram.TouchEvent) {
     if (this.busy) return;
-    const id = String(event.currentTarget.dataset.id ?? "");
-    const row = this.data.rows.find((item) => item.orderId === id);
+    const row = this.data.visible.find(item => item.rowKey === event.currentTarget.dataset.key);
     if (!row) return;
     this.busy = true;
     try {
       const current = await this.enterOrderService(row);
       if (!current?.()) return;
-      navigate(buildUrl(ROUTES.order, { id, service: row.serviceCode }));
+      navigate(buildUrl(ROUTES.order, { id: row.orderId, service: row.serviceCode }));
     } catch (error) {
       toast(isApiError(error) ? error.message : "无法打开该订单，请稍后重试或联系商户", { duration: 3000 });
     } finally {
@@ -282,9 +300,9 @@ Page({
   /** 再次下单：只复制商品与数量的选择意图，价格、优惠券与租期由本次报价重新决定。 */
   async onReorder(event: WechatMiniprogram.TouchEvent) {
     if (this.busy) return;
-    const id = String(event.currentTarget.dataset.id ?? "");
-    const row = this.data.rows.find((item) => item.orderId === id);
-    if (!row) return;
+    const row = this.data.visible.find(item => item.rowKey === event.currentTarget.dataset.key);
+    if (!row?.canReorder) return;
+    const id = row.orderId;
     this.busy = true;
     try {
       if (cartLocked()) throw new CartLocked();
@@ -333,6 +351,10 @@ Page({
 
   onViewAction() {
     if (handleCommonViewAction(this.data.view, { redirect: ROUTES.orders })) return;
+    if (this.data.moreError || this.data.view.actionText === "继续查找") {
+      void this.onLoadMore();
+      return;
+    }
     if (this.data.view.actionText === "查看全部") {
       this.setData({ filter: "all" });
       this.applyFilter();

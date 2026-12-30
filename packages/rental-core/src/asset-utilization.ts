@@ -81,7 +81,6 @@ const counts = (): AssetTimeQuantities => ({ registered: 0, rented: 0, reserved:
   maintenance: 0, control: 0, transit: 0, disabled: 0 });
 const kinds = ASSET_TIME_KINDS;
 const conflicts = new Set<AssetTimeGapReason>(["over_capacity", "ledger_conflict", "source_conflict", "overlapping_rent"]);
-const iso = (at: number) => new Date(at).toISOString();
 const instant = (value: string) => {
   const time = Date.parse(value);
   if (!Number.isFinite(time) || !/(?:Z|[+-]\d\d:?\d\d)$/u.test(value)) throw new RangeError("经营时间须含明确时区");
@@ -99,6 +98,16 @@ export function calculateAssetUtilization(target: AssetUtilizationTarget, unit: 
   facts: readonly AssetTimeFact[], missing: readonly AssetTimeGap[]): AssetUtilization {
   const { start, end } = assetUtilizationBounds(window);
   const sources: AssetTimeFact[] = [], gaps: AssetTimeGap[] = [], slices: AssetTimeSlice[] = [];
+  // 事件、来源和切片共用归一化的时刻。原请求的偏移量仍原样保留在 window 中。
+  const labels = new Map<number, string>();
+  const iso = (at: number) => {
+    let label = labels.get(at);
+    if (label === undefined) {
+      label = new Date(at).toISOString();
+      labels.set(at, label);
+    }
+    return label;
+  };
   type Boundary = { at: number; delta: number; kind: AssetTimeKind } | { at: number; delta: number; issue: AssetTimeGapReason };
   const events: Boundary[] = [];
   const clip = (range: AssetTimeRange) => {

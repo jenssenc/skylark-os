@@ -9,8 +9,8 @@ import { assertQuoteReadAccess } from "./server-quote-access";
 import { assertPlaces, type WaitActor, type WaitTx } from "./waitlist-authority";
 import { waitLocations } from "./waitlist-validation";
 import { WaitStore, waitNoticeObservation, waitNoticeSource, waitRow, viewIntent, type WaitRow } from "./postgres-waitlist";
-import { listedWaitOrders, originalQuote, verifyWaitTradeKeys, waitConversionSource, waitIntentConverted, waitIntentSource,
-  waitOrderProof, type WaitConversionSelection } from "./postgres-waitlist-order";
+import { listedWaitOrders, originalQuote, readableWaitQuote, verifyWaitTradeKeys, waitConversionSource, waitIntentConverted, waitIntentSource,
+  waitOrderProof, waitOrderTimeline, waitQuoteHasOtherOrder, type WaitConversionSelection } from "./postgres-waitlist-order";
 import { rentalInsight, type InsightCore } from "./postgres-rental-insight";
 import { WAITLIST_ANALYZE, WAITLIST_NOTICE_REASONS, type WaitlistConversionPage, type WaitlistConversionQuery } from "./waitlist";
 import { readWaitConversions } from "./postgres-waitlist-conversions";
@@ -43,6 +43,11 @@ const noticeEvidence = sql`(
   (p."logId" IS NULL AND p."queuedAt" IS NULL AND p."dispatchedAt" IS NULL
     AND p."acceptedAt" IS NULL AND p."deliveredAt" IS NULL AND p."openedAt" IS NULL)
   OR (l.id IS NOT NULL AND p."queuedAt" IS NOT NULL AND p."acceptedAt" IS NOT DISTINCT FROM l."sentAt"
+    AND p."queuedAt">=o."observedAt" AND p."queuedAt"<p."expiresAt"
+    AND (p."dispatchedAt" IS NULL OR p."dispatchedAt">=p."queuedAt" AND p."dispatchedAt"<p."expiresAt")
+    AND (p."openedAt" IS NULL OR p."openedAt">=p."dispatchedAt")
+    AND (p."acceptedAt" IS NULL OR p."acceptedAt">=p."dispatchedAt")
+    AND (p."deliveredAt" IS NULL OR p."deliveredAt">=p."acceptedAt")
     AND (p."dispatchedAt" IS NOT NULL OR (l.status IN ('queued','failed') AND p."openedAt" IS NULL))
     AND ((l."sentAt" IS NULL AND l.status IN ('queued','failed','delivery_uncertain'))
       OR (l."sentAt" IS NOT NULL AND l.provider IN ('aliyun_sms','tencent_sms')
@@ -96,7 +101,10 @@ export async function batchReceipt(store: WaitStore, tx: WaitTx, actor: WaitActo
   return { ...receipt, notices: rows.map(row => ({ intentId: row.intentId, ...noticeView(row, row.currentRevision),
     ...(trace && row.evidence && row.logId ? { notificationLogId: row.logId, receiptQueryable: row.receiptQueryable === true } : {}) })) };
 }
-async function cohort(store: WaitStore, tx: WaitTx, actor: WaitActor, period: WaitlistPeriod) {
+// 分母取截止时的原登记；报价和通知仍各自属于产生时的修订。
+// 不能因后来重排抹掉历史，也不能把旧地点或型号的办理事实归到新条件上。
+async function cohort(store: WaitStore, tx: WaitTx, actor: WaitActor, period: WaitlistPeriod,
+  filter?: Pick<WaitlistConversionQuery, "source" | "intentId">) {
   const scope = await waitFilter(store, tx, actor);
   const at = new Date(period.asOf), from = new Date(period.from), end = new Date(period.before);
   const locations = JSON.stringify(actor.locations), place = JSON.stringify([period.locationId]), item = JSON.stringify([period.itemGroupId]);
@@ -104,21 +112,32 @@ async function cohort(store: WaitStore, tx: WaitTx, actor: WaitActor, period: Wa
   const base = sql`WITH cohort AS (
     SELECT i.id, i."createdAt", i."customerId", r.snapshot, r.revision, CASE WHEN r.snapshot->>'status' IN ('active','paused') AND r.snapshot->>'expiresAt'<=${period.asOf}
       THEN 'expired' ELSE r.snapshot->>'status' END AS status
-    FROM rental_waitlist_intents i CROSS JOIN LATERAL (SELECT revision,snapshot FROM rental_waitlist_revisions
-      WHERE "tenantId"=i."tenantId" AND "workspaceId"=i."workspaceId" AND "intentId"=i.id AND "occurredAt"<=${postgresUtc(at)} ORDER BY revision DESC LIMIT 1) r
+    FROM rental_waitlist_intents i LEFT JOIN LATERAL (SELECT revision,snapshot FROM rental_waitlist_revisions
+      WHERE "tenantId"=i."tenantId" AND "workspaceId"=i."workspaceId" AND "intentId"=i.id AND "occurredAt"<=${postgresUtc(at)} ORDER BY revision DESC LIMIT 1) r ON TRUE
     WHERE ${scope} AND i."createdAt">=${postgresUtc(from)} AND i."createdAt"<${postgresUtc(end)} AND i."createdAt"<=${postgresUtc(at)}
-      ${actor.locations ? sql`AND r.snapshot->'places' <@ CAST(${locations} AS JSONB)` : sql``}
-      ${period.locationId ? sql`AND r.snapshot->'places' @> CAST(${place} AS JSONB)` : sql``}
-      ${period.itemGroupId ? sql`AND r.snapshot->'items' @> CAST(${item} AS JSONB)` : sql``})`;
+      ${filter?.source === "instant" ? sql`AND FALSE` : filter?.intentId ? sql`AND i.id=${filter.intentId}` : sql``}
+      ${actor.locations ? sql`AND (r.snapshot IS NULL OR r.snapshot->'places' <@ CAST(${locations} AS JSONB))` : sql``}
+      ${period.locationId ? sql`AND (r.snapshot IS NULL OR r.snapshot->'places' @> CAST(${place} AS JSONB))` : sql``}
+      ${period.itemGroupId ? sql`AND (r.snapshot IS NULL OR r.snapshot->'items' @> CAST(${item} AS JSONB))` : sql``})`;
+  // 意向的创建时间已落在截止前，却没有当时的修订时，不能让内连接把这条登记从分母中抹掉。
+  // 同一合法范围只核一次，不逐意向往返，也不按今天的清单补造历史。
+  const [history] = await tx.$queryRaw<{ incomplete: boolean }[]>(sql`${base} SELECT EXISTS (
+    SELECT 1 FROM cohort WHERE revision IS NULL OR snapshot IS NULL) AS incomplete`);
+  if (history?.incomplete !== false) throw new ConflictException("候补登记历史不完整，请核对原修订后再统计");
   const instant = sql`SELECT i.id FROM rental_waitlist_observations i WHERE ${scope} AND i."intentId" IS NULL
+    ${filter?.source === "intent" || filter?.intentId ? sql`AND FALSE` : sql``}
     AND i."observedAt">=${postgresUtc(from)} AND i."observedAt"<${postgresUtc(end)} AND i."observedAt"<=${postgresUtc(at)}
     ${period.locationId ? sql`AND i.places @> CAST(${place} AS JSONB)` : sql``}
     ${period.itemGroupId ? sql`AND i.items @> CAST(${item} AS JSONB)` : sql``}`;
-  return { at, base, instant, locations };
+  const eventScope = sql`TRUE
+    ${actor.locations ? sql`AND origin.snapshot->'places' <@ CAST(${locations} AS JSONB)` : sql``}
+    ${period.locationId ? sql`AND origin.snapshot->'places' @> CAST(${place} AS JSONB)` : sql``}
+    ${period.itemGroupId ? sql`AND origin.snapshot->'items' @> CAST(${item} AS JSONB)` : sql``}`;
+  return { at, base, instant, locations, eventScope };
 }
 /** 先选原登记期内可见的来源，再验完整证据。只有未来的成交可还原为截至当日的纯报价；
  * 原单已消费而选择或意向未关联时，保留原操作待核，不按未成交或成功汇总。 */
-async function conversionSources(tx: WaitTx, actor: WaitActor, { base, at, instant, locations }: Awaited<ReturnType<typeof cohort>>,
+async function conversionSources(tx: WaitTx, actor: WaitActor, { base, at, instant, locations, eventScope }: Awaited<ReturnType<typeof cohort>>,
   projection: "counts" | "details" | "insight") {
   const cutoff = postgresUtc(at), limit = projection === "insight" ? 1000 : 10000;
   const totals = await tx.$queryRaw<Array<WaitConversionSelection & { verified: boolean | null }>>(sql`${base}
@@ -128,15 +147,10 @@ async function conversionSources(tx: WaitTx, actor: WaitActor, { base, at, insta
       CASE WHEN s."convertedAt"<=${cutoff} THEN s."orderOperationId" END AS "orderOperationId",
       COALESCE(s."convertedAt"<=${cutoff} AND o."cancelledAt"<=${cutoff},FALSE) AS cancelled,
       CASE WHEN v.id IS NULL OR q.id IS NULL OR q."originalOperationKey" IS NULL OR q."originalInputHash" IS NULL THEN FALSE
-        WHEN s."intentId" IS NOT NULL AND (c."customerId"<>s."customerId" OR c.revision<s.revision) THEN FALSE
-        -- 订单按租户与报价号索引，但报价号不是订单唯一键。反向发现另一笔或无消费依据的单只能待核。
-        WHEN EXISTS (SELECT 1 FROM rental_orders actual WHERE actual."tenantId"=s."tenantId" AND actual."workspaceId"=s."workspaceId"
-          AND actual."quoteId"=s."quoteId" AND actual."createdAt"<=${cutoff} AND actual.id IS DISTINCT FROM o.id) THEN FALSE
+        WHEN s."intentId" IS NOT NULL AND (origin.revision IS NULL OR c."customerId"<>s."customerId" OR c.revision<s.revision) THEN FALSE
+        WHEN ${waitQuoteHasOtherOrder(cutoff)} THEN FALSE
         WHEN s."convertedAt"<=${cutoff} THEN r."orderId"=s."orderId" AND s."orderOperationId" IS NOT NULL
-          AND o."createdAt" BETWEEN s."createdAt" AND s."convertedAt" AND s."convertedAt"<q."expiresAt"
-          AND q."consumedAt" BETWEEN s."createdAt" AND s."convertedAt" AND o.currency=q.currency AND o."taxRate"=q."taxRate"
-          AND (o.status IN ('cancelled','no_show'))=(o."cancelledAt" IS NOT NULL)
-          AND (o."cancelledAt" IS NULL OR o."cancelledAt">=s."convertedAt")
+          AND ${waitOrderTimeline}
           AND (s."intentId" IS NULL OR (c.status='converted' AND c.revision=s.revision+1 AND ${waitIntentConverted}))
         -- 未补关联的建单也不能回写到它消费报价之前的历史。原单已在截止前消费时则必须核清关联。
         WHEN s."convertedAt">${cutoff} OR q."consumedAt">${cutoff} THEN TRUE
@@ -145,8 +159,11 @@ async function conversionSources(tx: WaitTx, actor: WaitActor, { base, at, insta
     ${waitConversionSource}
     ${waitIntentSource}
     LEFT JOIN cohort c ON c.id=s."intentId"
+    LEFT JOIN rental_waitlist_revisions origin ON origin."tenantId"=s."tenantId" AND origin."workspaceId"=s."workspaceId"
+      AND origin."intentId"=s."intentId" AND origin.revision=s.revision
     WHERE s."tenantId"=${actor.tenantId} AND s."workspaceId"=${actor.workspaceId} AND s."createdAt"<=${cutoff}
       AND (c.id IS NOT NULL OR (s."intentId" IS NULL AND s."observationId" IN (${instant})))
+      AND (s."intentId" IS NULL OR origin.revision IS NULL OR (${eventScope}) IS NOT FALSE)
       ${actor.locations ? sql`AND (v.id IS NULL OR v.places <@ CAST(${locations} AS JSONB))` : sql``}
     ORDER BY s."createdAt" DESC,s."quoteId" LIMIT ${limit + 1}`);
   const orders = totals.flatMap(row => row.orderId ? [row.orderId] : []);
@@ -185,8 +202,8 @@ export class WaitRead {
     const [selection] = await tx.$queryRaw<Array<{ quoteId: string; quoteOperationId: string; valid: boolean; expired: boolean;
       originalOperationKey: string | null; originalInputHash: string | null }>>(sql`
       SELECT s."quoteId",s."quoteOperationId",q."originalOperationKey",q."originalInputHash",
-        v.id IS NOT NULL AND q.id IS NOT NULL
-          AND ${orderId ? sql`o.id=${orderId} AND r."orderId"=${orderId}` : sql`s."orderKey" IS NULL AND q."consumedAt" IS NULL`} AS valid,
+        v.id IS NOT NULL AND q.id IS NOT NULL AND NOT ${waitQuoteHasOtherOrder()}
+          AND ${orderId ? sql`o.id=${orderId} AND r."orderId"=${orderId}` : sql`s."orderKey" IS NULL AND q."consumedAt" IS NULL AND q."consumedOrderId" IS NULL`} AS valid,
         q."expiresAt"<=(clock_timestamp() AT TIME ZONE 'UTC') AS expired ${waitConversionSource}
       WHERE s."tenantId"=${actor.tenantId} AND s."workspaceId"=${actor.workspaceId} AND s."customerId"=${row.customerId}
         AND s."intentId"=${row.id} AND ${orderId ? sql`s."orderKey" IS NOT NULL` : sql`s.revision=${row.revision}`}
@@ -197,7 +214,12 @@ export class WaitRead {
     const quote = await this.quotes.findQuote(actor.tenantId, selection.quoteId, tx);
     if (!quote || quote.id !== selection.quoteId || quote.request.customerId !== row.customerId || quote.consumedOrderId !== orderId
       || !originalQuote({ originalOperationKey, originalInputHash, request: quote.request }, actor, row.customerId, quoteOperationId)) return;
-    try { assertQuoteReadAccess(quote); }
+    try {
+      assertQuoteReadAccess(quote);
+      // 已转单的报价随 pageOrders 成批核过收据。未转单不能单靠报价表展示为可用或过期。
+      if (!orderId && !await readableWaitQuote(tx, actor, { customerId: row.customerId, intentId: row.id,
+        quoteId: quote.id, quoteOperationId })) return;
+    }
     catch (error) { if (error instanceof ForbiddenException) return; throw error; }
     return { quoteId: quote.id, quoteExpiresAt: quote.expiresAt, quoteStage: orderId ? "consumed" : selection.expired ? "expired" : "unconsumed" };
   }
@@ -264,8 +286,9 @@ export class WaitRead {
       const row = await waitRow(tx, actor, id);
       await this.store.access.visible(tx, actor, row.customerId, waitLocations(row.fields.demand));
       const where = sql`"tenantId"=${actor.tenantId} AND "workspaceId"=${actor.workspaceId} AND "intentId"=${id}`;
-      const history = await tx.$queryRaw<Array<Omit<WaitlistDetail["history"][number], "occurredAt"> & { occurredAt: Date }>>(sql`
-        SELECT revision,action,source,"occurredAt" FROM rental_waitlist_revisions WHERE ${where}
+      const history = await tx.$queryRaw<Array<Omit<WaitlistDetail["history"][number], "occurredAt" | "queuedAt"> & {
+        occurredAt: Date; queuedAt: string | null }>>(sql`
+        SELECT revision,action,source,"occurredAt",snapshot->>'queuedAt' AS "queuedAt" FROM rental_waitlist_revisions WHERE ${where}
         ${actor.locations ? sql`AND snapshot->'places' <@ CAST(${JSON.stringify(actor.locations)} AS JSONB)` : sql``}
         ORDER BY revision DESC LIMIT ${pageSize+1} OFFSET ${(page-1)*pageSize}`);
       const notices = await tx.$queryRaw<Notice[]>(sql`${noticeRows}
@@ -276,7 +299,12 @@ export class WaitRead {
       return { ...viewIntent(row, !actor.client), ...await this.visibleQuote(tx, actor, row, order?.orderId),
         orderId: order?.orderId, associationPending: order?.associationPending,
         page, pageSize, moreHistory: history.length > pageSize, moreOpportunities: notices.length > pageSize,
-        history: history.slice(0,pageSize).map(h => ({ ...h, occurredAt: h.occurredAt.toISOString() })),
+        history: history.slice(0,pageSize).map(h => {
+          const queued = h.queuedAt && new Date(h.queuedAt);
+          const queuedAt = queued && queued >= row.createdAt && queued <= h.occurredAt && queued.toISOString() === h.queuedAt
+            ? h.queuedAt : undefined;
+          return { ...h, occurredAt: h.occurredAt.toISOString(), queuedAt };
+        }),
         opportunities: notices.slice(0,pageSize).map(n => noticeView(n, row.revision)) };
     }, "RepeatableRead");
   }
@@ -287,7 +315,7 @@ export class WaitRead {
       || identity.staffApi || identity.dataScope === "own") throw new ForbiddenException("转单明细需要后台原报价与订单读权");
     if (query.period.locationId) assertPlaces(actor, [query.period.locationId]);
     return this.store.access.run(actor, async tx => {
-      const range = await cohort(this.store, tx, actor, query.period);
+      const range = await cohort(this.store, tx, actor, query.period, query);
       const totals = await conversionSources(tx, actor, range, "details");
       return readWaitConversions(tx, actor, query, totals);
     }, "RepeatableRead");
@@ -297,23 +325,36 @@ export class WaitRead {
     if (period.locationId) assertPlaces(actor, [period.locationId]);
     return this.store.access.run(actor, async tx => {
       const range = await cohort(this.store, tx, actor, period);
-      const { at, base, instant, locations } = range;
+      const { at, base, instant, eventScope } = range;
       const [counts] = await tx.$queryRaw<Pick<WaitlistStatistics,"registered"|"active"|"paused"|"cancelled"|"expired">[]>(sql`${base}
         SELECT COUNT(*)::int AS registered, COUNT(*) FILTER (WHERE status='active')::int AS active, COUNT(*) FILTER (WHERE status='paused')::int AS paused,
         COUNT(*) FILTER (WHERE status='expired')::int AS expired,COUNT(*) FILTER (WHERE status='cancelled')::int AS cancelled FROM cohort`);
       const [stages] = await tx.$queryRaw<(Pick<WaitlistStatistics,"opportunities"|"accepted"|"opened"|"delivered"> & { incomplete: boolean })[]>(sql`${base}
         SELECT COUNT(*)::int AS opportunities,COUNT(*) FILTER (WHERE p."acceptedAt"<=${postgresUtc(at)})::int AS accepted,
-          COALESCE(bool_or(p."customerId"<>c."customerId" OR o.id IS NULL OR
+          COALESCE(bool_or(p."customerId"<>c."customerId" OR birth.sources<>1 OR
             (LEAST(p."queuedAt",p."dispatchedAt",p."acceptedAt",p."deliveredAt",p."openedAt",l."sentAt")<=${postgresUtc(at)}
-              AND ${noticeEvidence} IS NOT TRUE) OR
+              AND (o.id IS NULL OR p.revision>c.revision OR o."observedAt">${postgresUtc(at)} OR ${noticeEvidence} IS NOT TRUE)) OR
             (LEAST(p."dispatchedAt",p."acceptedAt",p."deliveredAt",p."openedAt")<=${postgresUtc(at)} AND
               (l.id IS NULL OR p."dispatchedAt" IS NULL OR p."dispatchedAt">${postgresUtc(at)}))),false) AS incomplete,
           COUNT(*) FILTER (WHERE p."deliveredAt"<=${postgresUtc(at)})::int AS delivered,COUNT(*) FILTER (WHERE p."openedAt"<=${postgresUtc(at)})::int AS opened
         FROM cohort c JOIN rental_waitlist_opportunities p ON p."intentId"=c.id AND p."tenantId"=${actor.tenantId} AND p."workspaceId"=${actor.workspaceId}
         LEFT JOIN rental_waitlist_observations o ON ${waitNoticeObservation}
         LEFT JOIN rental_notification_logs l ON ${waitNoticeSource}
-        JOIN rental_waitlist_revisions r ON r."tenantId"=p."tenantId" AND r."workspaceId"=p."workspaceId" AND r."intentId"=p."intentId" AND r.revision=p.revision
-        WHERE p."observedAt"<=${postgresUtc(at)} ${actor.locations ? sql`AND r.snapshot->'places' <@ CAST(${locations} AS JSONB)` : sql``}`);
+        JOIN rental_waitlist_revisions origin ON origin."tenantId"=p."tenantId" AND origin."workspaceId"=p."workspaceId"
+          AND origin."intentId"=p."intentId" AND origin.revision=p.revision
+        -- 确认或仅补同意会把派发依据指向另一次观察。机会产生的时点仍须能核到当时唯一的原预览。
+        CROSS JOIN LATERAL (SELECT count(*) AS sources FROM rental_waitlist_observations first_seen
+          JOIN rental_waitlist_revisions initial ON initial."tenantId"=first_seen."tenantId" AND initial."workspaceId"=first_seen."workspaceId"
+            AND initial."intentId"=first_seen."intentId" AND initial.revision=first_seen.revision
+          WHERE first_seen."tenantId"=p."tenantId" AND first_seen."workspaceId"=p."workspaceId" AND first_seen."intentId"=p."intentId"
+            AND first_seen.revision<=LEAST(c.revision,p.revision) AND first_seen."observedAt"=p."observedAt" AND first_seen.source='preview'
+            AND first_seen."customerId"=p."customerId" AND first_seen."demandKey"=p."demandKey" AND first_seen."locationId"=p."locationId"
+            AND first_seen.result->>'status'='available' AND first_seen.result->>'observedAt'=to_char(p."observedAt",'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
+            AND initial.snapshot->>'queuedAt'=origin.snapshot->>'queuedAt'
+            AND initial.snapshot#>'{fields,demand}'=origin.snapshot#>'{fields,demand}'
+            AND initial.snapshot->'places'=first_seen.places AND initial.snapshot->'items'=first_seen.items
+            AND initial."occurredAt"<=p."observedAt" AND initial.snapshot->>'status'='active') birth
+        WHERE p."observedAt"<=${postgresUtc(at)} AND (${eventScope}) IS NOT FALSE`);
       if (stages.incomplete) throw new ConflictException("候补通知来源不完整，请核对原任务");
       // 当次找货沿同一登记时间窗，独立计数。
       const [searches] = await tx.$queryRaw<{ n: number }[]>(sql`SELECT COUNT(*)::int n FROM (${instant}) x`);

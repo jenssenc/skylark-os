@@ -5,7 +5,7 @@ import { formatRentalMoney, type ClientDeliveryAddressView, type ClientOrderView
 import type { PublicCatalogResponse, WaitlistCandidate, WaitlistDelegation, WaitlistDemand, WaitlistDetail, WaitlistMatch,
   WaitlistNoticeReason, WaitlistPage, WaitlistReceipt, WaitlistSearch, WaitlistStatus } from "@rental-os/rental-core/clients/website";
 import { useSite } from "../SiteContext";
-import { orderStatusLabel } from "../i18n";
+import { allocationStatusLabel, orderStatusLabel } from "../i18n";
 import { useAuth } from "../AuthContext";
 import { orderPath, PersonalWorkspace, readPersonalWorkspaces, waitlistRenewPath } from "../components/PersonalWorkspace";
 import { AuthError, captureCustomerHostSession, sessionApi, waitlistApi } from "../data/authClient";
@@ -28,6 +28,17 @@ const phases = { accepted: ["渠道已受理", "Accepted"], delivered: ["已送�
 const matches = { available: ["有可选方案", "Available options"], shortage: ["整单缺货", "Items out of stock"], unsupported: ["条件不支持", "Unsupported request"],
   restricted: ["资格受限", "Eligibility restricted"], unavailable: ["暂时无法核实", "Unable to check"], incomplete: ["未查全", "Partial check"] };
 const types = { original: ["原方案", "As requested"], reschedule: ["调整租期", "Different dates"], location: ["变更地点", "Other location"], substitute: ["替代型号", "Alternative product"] };
+const stockLabels = { satisfied: ["库存已满足", "Stock sufficient"], blocked: ["缺件受阻", "Blocked by shortage"], unknown: ["库存待核", "Stock unverified"] };
+const stockReasons = new Map([
+  ["必要库存不足", "Insufficient stock for the required items"],
+  ["实物归还或仓库验收尚待确认，恢复时间待核实", "Return or warehouse acceptance was pending. Restock time is unconfirmed."],
+  ["部分库存仍在周转，恢复时间待核实", "Some items were in turnaround. Restock time is unconfirmed."],
+  ["清洁库存仅部分恢复，剩余恢复时间待核实", "Only some items were back from cleaning. Restock time for the rest is unconfirmed."],
+  ["部分库存尚未解除限制，恢复时间待核实", "Some items were restricted. Restock time is unconfirmed."],
+  ["部分库存仍被预占，恢复时间待核实", "Some items were reserved. Restock time is unconfirmed."],
+  ["当前可用库存不足，补足时间待核实", "Stock was insufficient. Restock time is unconfirmed."],
+  ["部分方案仍需等待实物归还或承运验收，暂不能确认有货", "Some options still require a return or carrier inspection before availability can be confirmed."]
+]);
 const historyActions: Record<string, [string, string]> = { register: ["登记", "Register"], revise: ["修订", "Revise"],
   pause: ["暂停", "Pause"], resume: ["恢复", "Resume"], cancel: ["取消", "Cancel"], expire: ["到期", "Expired"], order: ["转单", "Ordered"] };
 const historyOrigins = { personal: ["本人", "Customer"], delegated: ["员工代办", "Staff"], system: ["系统", "System"] };
@@ -48,28 +59,42 @@ const noticeReasons: Record<WaitlistNoticeReason, [string, string]> = {
 type Snapshot = { catalog?: PublicCatalogResponse; addresses: ClientDeliveryAddressView[]; page?: WaitlistPage; detail?: WaitlistDetail; grants?: WaitlistDelegation[] };
 type Observation = { source: WaitlistSearch; result: WaitlistMatch };
 
-/** 原单独立核权。仅展示已核对的订单行和约定时间，取消原因以本人可见投影为限。 */
+/** 原单独立核权。展示本人可见的原行、逐笔履约和约定时间，实际时刻缺失时保留待核。 */
 function LinkedOrder({ owner, id, at }: { owner: Owner; id: string; at(value: string): string }) {
   const { language, t } = useSite(), en = language === "en";
-  const [order, setOrder] = useState<Pick<ClientOrderView, "orderNo" | "status" | "startAt" | "endAt" | "effectiveEndAt" | "lines"> | null>();
+  const [order, setOrder] = useState<Pick<ClientOrderView, "orderNo" | "status" | "startAt" | "endAt" | "effectiveEndAt" | "lines" | "allocations"> | null>();
   useEffect(() => {
     if (!owner.current()) return;
     let active = true;
+    setOrder(undefined);
     void sessionApi.order(id).then(value => {
       if (!active || !owner.current()) return;
       if (value?.id !== id || !Array.isArray(value.lines) || !value.lines.length || !value.orderNo) throw new Error();
-      const { orderNo, status, startAt, endAt, effectiveEndAt, lines } = value;
-      setOrder({ orderNo, status, startAt, endAt, effectiveEndAt, lines });
+      const { orderNo, status, startAt, endAt, effectiveEndAt, lines, allocations } = value;
+      setOrder({ orderNo, status, startAt, endAt, effectiveEndAt, lines, allocations });
     }).catch(() => { if (active && owner.current()) setOrder(null); });
     return () => { active = false; };
   }, [owner.identity, id]);
   if (order === undefined) return <p role="status">{en ? "Checking the order…" : "正在核对原订单…"}</p>;
   if (!order) return <p role="status">{en ? "Check the latest status in My orders." : "暂时无法读取原单，请到我的订单核对最新状态。"}</p>;
+  const lines = new Map(order.lines.map(line => [line.id, line]));
+  const allocations = order.allocations;
+  const verified = Array.isArray(allocations)
+    && new Set(allocations.map(row => row.id)).size === allocations.length
+    && allocations.every(row => row.id && lines.has(row.orderLineId) && Number.isSafeInteger(row.quantity) && row.quantity > 0);
   return <div className="wait-item">
     <h4>{en ? "Original order" : "原订单"} · {order.orderNo} · {orderStatusLabel(order.status, t)}</h4>
     <p>{order.lines.map(line => line.itemGroupName + " × " + line.quantity).join(" · ")}</p>
     <p>{en ? "Dates at booking" : "下单约定租期"} · {at(order.startAt)} — {at(order.endAt)}</p>
     {order.effectiveEndAt && order.effectiveEndAt !== order.endAt && <p>{en ? "Return due" : "约定归还"} · {at(order.effectiveEndAt)}</p>}
+    <h5>{en ? "Fulfillment records" : "原单履约记录"}</h5>
+    {verified && allocations.length > 0 ? <ul>{allocations.map(row => <li key={row.id}>
+      {lines.get(row.orderLineId)!.itemGroupName} × {row.quantity} · {allocationStatusLabel(row.status, language)}
+      {row.assetNo && " · " + row.assetNo}
+    </li>)}</ul> : <p>{verified
+      ? (en ? "No fulfillment allocations yet." : "尚无履约分配。")
+      : (en ? "Fulfillment records are pending verification." : "履约明细待核实。")}</p>}
+    <p>{en ? "Actual collection and return times are pending verification." : "实际领取与归还时刻待核实。"}</p>
     {order.status === "cancelled" && <p role="status">{en ? "Order cancelled. Use Find these items again to submit a new request."
       : "订单已取消，原候补保留转单记录。仍有需要可按原清单重新找货。"}</p>}
   </div>;
@@ -292,6 +317,7 @@ function Personal({ owner, workspaces, onServices }: { owner: Owner; workspaces:
       observedAt: candidate.observedAt, confirmed: true, operationId }));
   };
   const catalog = snapshot?.catalog, detail = snapshot?.detail, rows = snapshot?.page;
+  const searchedLines = observation && ("demand" in observation.source ? observation.source.demand.lines : detail?.fields.demand.lines);
   // 转单修订可晚于原建单收据。原操作待核期间不能将同一候补重新带入报价。
   const linkingOrder = detail?.associationPending || !!(pendingOrder && detail && receipt?.intentId === detail.intentId);
   const enteredOrder = linkingOrder || !!detail?.orderId || detail?.quoteStage === "consumed";
@@ -300,6 +326,24 @@ function Personal({ owner, workspaces, onServices }: { owner: Owner; workspaces:
   const repeatable = detail && !linkingOrder && ["cancelled", "expired", "converted"].includes(detail.status);
   const quoteStatus = detail?.quoteStage && quoteStages[detail.quoteStage]?.[index];
   const itemName = (id?: string) => catalog?.items.find(item => item.id === id)?.name ?? id;
+  const reasonText = (reason: string) => en ? stockReasons.get(reason) ?? reason : reason;
+  const generalReasons = ({ reasons, shortages }: NonNullable<WaitlistDetail["lastObservation"]>) => reasons
+    .filter(reason => !shortages.some(pool => pool.recoveryReasons?.includes(reason))).map(reasonText);
+  const shortage = (pool: WaitlistMatch["shortages"][number], lines?: Pick<WaitlistDemand["lines"][number], "lineId" | "itemGroupId">[]) => {
+    const ids = pool.lineIds?.length ? pool.lineIds : lines?.length === 1 && lines[0].lineId === pool.lineId ? [pool.lineId] : [];
+    const affected = (lines ?? []).flatMap((line, index) => ids.includes(line.lineId)
+      ? [(en ? "Line " + (index + 1) : "第 " + (index + 1) + " 行") + " · " + itemName(line.itemGroupId)] : []);
+    const references = ids.length > 0 && new Set(ids).size === ids.length && affected.length === ids.length
+      ? affected.join(en ? ", " : "、") : (en ? "Pending verification" : "待核实");
+    return <div key={pool.itemGroupId}>
+      <p>{itemName(pool.itemGroupId)} · {en ? "Shortage in this stock pool" : "整池缺量"} {pool.missingQuantity ?? (en ? "Pending" : "待核")}
+        {" · "}{reasonText(pool.reason)}</p>
+      <p>{en ? "Affected original request lines" : "涉及原清单行"} · {references}</p>
+      {pool.recoveryReasons?.length
+        ? <p>{en ? "At the time of the check" : "查货时"} · {pool.recoveryReasons.map(reasonText).join(" · ")}</p>
+        : <p>{en ? "No restock estimate was available for this item." : "本次查货缺少该商品的预计恢复依据。"}</p>}
+    </div>;
+  };
   const placeName = (id: string) => catalog?.locations.find(item => item.id === id)?.name ?? id;
   const zone = selection?.zone ?? detail?.fields.demand.timeZone ?? catalog?.timeZone ?? "UTC";
   const at = (value: string, timeZone = zone) => {
@@ -457,18 +501,26 @@ function Personal({ owner, workspaces, onServices }: { owner: Owner; workspaces:
         </>}
         {mutable && <p>{en ? "Waitlisting does not reserve stock. Availability is checked again at checkout." : "候补不锁库存，提交订单时会再次核对整单可用性。"}</p>}
         {plan(detail.fields.demand)}
-        {detail.fields.demand.lines.map(line => <div key={line.lineId}>{itemName(line.itemGroupId)} {line.parentLineId && (en ? "Accessory of " : "配套于 ") + itemName(detail.fields.demand.lines.find(parent => parent.lineId === line.parentLineId)?.itemGroupId)}
-          {Object.entries(line.requirements ?? {}).map(([k, v]) => <span key={k}> · {k} {v}</span>)}
-          {!!line.alternativeItemGroupIds?.length && <p>{en ? "Allowed alternatives" : "允许替代"} · {line.alternativeItemGroupIds.map(itemName).join("、")}</p>}
-        </div>)}
+        <p>{en ? "Registered request lines" : "登记清单行数"} · {detail.fields.demand.lines.length}</p>
+        {detail.fields.demand.lines.map((line, position) => {
+          const parent = detail.fields.demand.lines.findIndex(row => row.lineId === line.parentLineId);
+          const relation = parent < 0 ? (en ? "Parent line pending verification" : "配套主行待核") + " · " + line.parentLineId
+            : (en ? "Accessory of line " : "配套于第 ") + (parent + 1) + (en ? "" : " 行") + " · " + itemName(detail.fields.demand.lines[parent].itemGroupId);
+          return <div key={line.lineId}>
+            {en ? "Line " + (position + 1) : "第 " + (position + 1) + " 行"} · {itemName(line.itemGroupId)} × {line.quantity}
+            {line.parentLineId && <span> · {relation}</span>}
+            {Object.entries(line.requirements ?? {}).map(([k, v]) => <span key={k}> · {k} {v}</span>)}
+            {!!line.alternativeItemGroupIds?.length && <p>{en ? "Allowed alternatives" : "允许替代"} · {line.alternativeItemGroupIds.map(itemName).join("、")}</p>}
+          </div>;
+        })}
         {detail.fields.demand.alternativeLocations?.map((place, i) => <p key={i}>{originalBookingModeLabel(place.fulfillmentMode, en)} · {placeName(place.fulfillmentLocationId)} → {placeName(place.returnLocationId ?? place.fulfillmentLocationId)}</p>)}
         {(detail.fields.demand.earliestStartAt || detail.fields.demand.latestStartAt) && <p>{en ? "Flexible start" : "弹性起租"} · {at(detail.fields.demand.earliestStartAt ?? detail.fields.demand.startAt)} — {at(detail.fields.demand.latestStartAt ?? detail.fields.demand.startAt)}</p>}
         {detail.fields.demand.budget && <p>{en ? "Budget" : "偏好预算"} · {detail.fields.demand.budget.amount} {detail.fields.demand.budget.currency}</p>}
         <p>{en ? "Queued" : "入队"} {at(detail.queuedAt)} · {en ? "Wait until" : "候补截止"} {at(detail.expiresAt)}</p>
         <p>{detail.fields.consent?.sms ? (en ? "SMS enabled" : "已同意短信提醒") : (en ? "SMS off" : "未开启短信提醒")}
           {detail.fields.consent?.intervalHours && " · " + detail.fields.consent.intervalHours + (en ? " h" : " 小时")}</p>
-        {detail.lastObservation && <p>{matches[detail.lastObservation.status][index]} · {at(detail.lastObservation.observedAt)} · {detail.lastObservation.reasons.join(" · ")}</p>}
-        {detail.lastObservation?.shortages.map((line, i) => <p key={i}>{itemName(line.itemGroupId)} · {en ? "Missing" : "缺件数量"} {line.missingQuantity ?? (en ? "Pending" : "待核")} · {line.reason}</p>)}
+        {detail.lastObservation && <p>{[matches[detail.lastObservation.status][index], at(detail.lastObservation.observedAt), ...generalReasons(detail.lastObservation)].join(" · ")}</p>}
+        {detail.lastObservation?.shortages.map(pool => shortage(pool, detail.fields.demand.lines))}
         {catalog && active && !command.pending && <p>{en ? "Your request is still in the queue. Check all items again when an option expires or stock changes."
           : "原候补仍在排队。机会过期或库存变化后，可在这里重新核对整单。"}</p>}
         <div className="wait-actions">
@@ -490,6 +542,7 @@ function Personal({ owner, workspaces, onServices }: { owner: Owner; workspaces:
       </section>
       {detail.opportunities.map(row => <section className="wait-item" key={row.opportunityId}>
         <strong>{phases[row.status][index]} · {at(row.observedAt)}</strong>
+        <span>{en ? "Opportunity ID" : "机会编号"} · {row.opportunityId}</span>
         <span>{en ? "Opportunity ends" : "展示截止"} {at(row.expiresAt)} · {en ? "Revision" : "修订"} {row.revision}</span>
         {Date.parse(row.expiresAt) <= Date.now() && <span>{en ? "This opportunity has expired. Check the latest request above." : "这次机会已过期，请以上方最新候补为准。"}</span>}
         {row.reason && <span>{noticeReasons[row.reason]?.[index] ?? (en ? "Reason pending verification" : "提醒原因待核实")}</span>}
@@ -499,7 +552,10 @@ function Personal({ owner, workspaces, onServices }: { owner: Owner; workspaces:
         {(row.acceptedAt || row.deliveredAt) && <button className="button button-outline" disabled={disabled} onClick={() => open(row.opportunityId)}>{en ? "Open latest" : "打开最新候补"}</button>}
       </section>)}
       <details open={page > 1}><summary>{en ? "History" : "修订履历"}</summary>{detail.history.map(row => <p key={row.revision}>
-        {row.revision} · {historyActions[row.action]?.[index] ?? row.action} · {historyOrigins[row.source][index]} · {at(row.occurredAt)}</p>)}</details>
+        {en ? "Revision" : "修订"} {row.revision} · {historyActions[row.action]?.[index] ?? row.action} · {historyOrigins[row.source][index]}
+        {" · "}{en ? "Handled" : "办理时间"} {at(row.occurredAt)}<br />
+        {en ? "Queue time on this revision" : "原入队时间"} · {row.queuedAt ? at(row.queuedAt) : (en ? "Pending verification" : "待核实")}
+      </p>)}</details>
       {(page > 1 || detail.moreHistory || detail.moreOpportunities) && <nav className="wait-actions">
         {page > 1 && <Link to={route({ intentId: detail.intentId, page: String(page - 1) })}>{en ? "Previous" : "上一页"}</Link>}
         <span>{en ? "History page" : "履历页"} {page}</span>
@@ -510,8 +566,25 @@ function Personal({ owner, workspaces, onServices }: { owner: Owner; workspaces:
     {observation && <section className="wait-item" aria-live="polite">
       <h3>{matches[observation.result.status][index]} · {at(observation.result.observedAt)}</h3>
       {!observation.result.complete && <p>{en ? "Only some options were checked." : "部分方案尚未查全。"}</p>}
-      <p>{observation.result.reasons.join(" · ")}</p>
-      {observation.result.shortages.map(line => <p key={JSON.stringify([line.lineId, line.itemGroupId, line.reason])}>{itemName(line.itemGroupId)} · {en ? "Missing from the original request" : "原清单缺件数量"} {line.missingQuantity ?? (en ? "Pending" : "待核")} · {line.reason}</p>)}
+      {generalReasons(observation.result).map(reason => <p key={reason}>{reason}</p>)}
+      {!!observation.result.originalInventory?.length && <>
+        <h4>{en ? "Stock for your original items" : "原清单库存"}</h4>
+        {observation.result.originalInventory.map(line => {
+          const position = searchedLines?.findIndex(sourceLine => sourceLine.lineId === line.lineId
+            && sourceLine.itemGroupId === line.itemGroupId && sourceLine.quantity === line.quantity) ?? -1;
+          return <p key={line.lineId}>
+            {position < 0 ? (en ? "Original line pending verification" : "原行对应待核") + " · " + line.lineId
+              : (en ? "Line " + (position + 1) : "第 " + (position + 1) + " 行")}
+            {" · "}{itemName(line.itemGroupId)} × {line.quantity} {line.unit || (en ? "Unit pending" : "单位待核")}
+            {" · "}{position < 0 ? stockLabels.unknown[index] : stockLabels[line.status]?.[index] ?? stockLabels.unknown[index]}</p>;
+        })}
+        <small>{en ? "Stock is checked at the time shown. We verify the full order and eligibility again at checkout."
+          : "库存以本次查货时点为准。下单时还会核对整单可租性和租赁资格。"}</small>
+      </>}
+      {!observation.result.originalInventory?.length && <p>{en
+        ? "This check did not provide stock by original request line. Satisfied items remain unverified."
+        : "本次查货未提供原清单逐行库存，已满足行仍待核实。"}</p>}
+      {observation.result.shortages.map(pool => shortage(pool, searchedLines))}
       {observation.result.candidates.map(candidate => <article className="wait-item" key={candidate.candidateId}>
         <h4>{types[candidate.kind][index]}</h4>{plan(candidate.request)}
         {candidate.differences.map((text, i) => <p key={i}>{text}</p>)}

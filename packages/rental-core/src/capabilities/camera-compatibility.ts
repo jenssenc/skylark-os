@@ -93,6 +93,9 @@ function matchesAccessoryPair(row: RentalCompatibilityRelation, accessory: Renta
 /** 只决定是否继续查单件。目录阶段没有单件号，不能直接据此承诺可交付。 */
 export function cameraAccessoryNeedsUnit(config: RentalCapabilityConfig, accessory: RentalCapabilityEquipmentLine,
   parent: RentalCapabilityEquipmentLine): boolean {
+  // 已登记的单件卡口覆盖只能在选定可排机身后核实；缺画幅依据仍不能靠卡口放行。
+  if (parent.inventoryMode === "serialized" && parent.attributes.role === "body" && accessory.attributes.role === "lens"
+    && str(accessory.attributes.mount) && str(accessory.attributes.coversFormat) && str(parent.attributes.sensorFormat)) return true;
   const possible = (ref: RentalCompatibilityEntityRef, line: RentalCapabilityEquipmentLine) => ref.kind === "asset"
     ? !!ref.id && line.inventoryMode === "serialized" : refMatches(ref, line);
   return relationsOf(config).some(row => row.outcome === "allow" && row.relationType !== "equipment_target"
@@ -101,11 +104,20 @@ export function cameraAccessoryNeedsUnit(config: RentalCapabilityConfig, accesso
 
 /** 候补的附件替换必须能正向证明与实际主件适配。不能把没有触发报价阻断当作存在适配依据。 */
 export function cameraAccessoryFits(config: RentalCapabilityConfig, accessory: RentalCapabilityEquipmentLine,
-  parent: RentalCapabilityEquipmentLine): boolean {
-  const matches = relationsOf(config).filter(row => matchesAccessoryPair(row, accessory, parent, refMatches));
+  parent: RentalCapabilityEquipmentLine, equipment?: readonly RentalCapabilityEquipmentLine[]): boolean {
+  const relations = relationsOf(config);
+  const matches = relations.filter(row => matchesAccessoryPair(row, accessory, parent, refMatches));
   if (matches.some(row => row.outcome !== "allow")) return false;
-  if (matches.some(row => row.relationType === "model_fit")) return true;
+  // 兼容关系与配对目标是两项事实。同单已点名另一台同类主件时，通用卡口不能替代指定配对。
+  if (equipment && !matches.some(row => row.relationType === "equipment_target")
+    && relations.some(row => row.relationType === "equipment_target" && row.outcome !== "block"
+      && refMatches(row.source, accessory) && equipment.some(other => other.attributes.role === parent.attributes.role
+        && refMatches(row.target, other)))) return false;
   const body = parent.attributes, item = accessory.attributes;
+  // 与原整单电池规则共用型号事实。另一行带了正确型号，不能替这块指定给父行的电池作证。
+  if (item.role === "battery" && body.role === "body" && str(body.batteryModel))
+    return str(item.batteryModel) === body.batteryModel;
+  if (matches.some(row => row.relationType === "model_fit")) return true;
   if (item.role === "lens" && body.role === "body") {
     const mount = str(body.assetMountOverride) ?? str(body.mount), format = str(body.sensorFormat), covers = str(item.coversFormat);
     return !!mount && !!format && !!covers && FORMAT_RANK[covers] >= FORMAT_RANK[format]

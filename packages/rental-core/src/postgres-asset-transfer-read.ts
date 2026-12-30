@@ -5,6 +5,7 @@ import type { RentalCoreFactTransaction } from "./core-fact-storage";
 import type { RentalAssetTransfer } from "./asset-transfers";
 import { ASSET_CONTROL_UNRELEASED_END } from "./asset-control-policy";
 import { matchesAssetTime, originalAssetTime } from "./postgres-asset-control-time";
+import { requestFingerprint } from "./postgres-idempotency";
 export interface AssetTransferRow {
   id: string; tenantId: string; workspaceId: string; assetId: string; activeAssetId: string | null;
   status: string; revision: number; dispatchedAt: Date; endedAt: Date | null; updatedAt: Date; body: unknown;
@@ -49,6 +50,36 @@ export function decodeAssetTransfer(row: AssetTransferRow): RentalAssetTransfer 
     || body.endedAt && Date.parse(body.endedAt) < Date.parse(body.dispatchedAt)) throw new ConflictException("调拨原事实与索引不一致");
   return body;
 }
+
+/** 只有作为跨店交接依据时才查原操作。发运以资产为目标，签收和返源以调拨单为目标。
+ * 仅验证原收据，不能把两次经办人的身份和操作号带出到退出详情。 */
+async function verifyTransferReceipts(client: Pick<RentalCoreFactTransaction, "$queryRaw">, tenantId: string, workspaceId: string,
+  completed: RentalAssetTransfer[]) {
+  if (!completed.length) return;
+  const invalid = () => new ServiceUnavailableException("原调拨发运或签收收据不完整，请核对原操作");
+  const byId = new Map(completed.map(row => [row.id, row]));
+  const events = await client.$queryRaw<Array<{ transferId: string; revision: number; operationId: string; actorUserId: string }>>(sql`
+    SELECT "transferId",revision,body->>'operationId' AS "operationId",body->>'actorUserId' AS "actorUserId"
+    FROM rental_asset_transfer_events WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId}
+      AND "transferId" IN (${join([...byId.keys()])}) AND revision IN (1,2)`);
+  if (events.length !== completed.length * 2) throw invalid();
+  const expected = events.map(({ transferId, revision, operationId, actorUserId }) => {
+    const transfer = byId.get(transferId);
+    if (!transfer || !actorUserId || !operationId || !/^[A-Za-z0-9_-]{1,128}$/u.test(operationId)) throw invalid();
+    const dispatch = revision === 1;
+    const action = dispatch ? "dispatch" : transfer.status === "received" ? "receive" : "return_to_source";
+    const response = { tenantId, workspaceId, actorUserId, targetId: dispatch ? transfer.assetId : transferId,
+      ...(dispatch && { locationIds: [transfer.fromLocationId, transfer.toLocationId] }),
+      receipt: { status: "committed", operationId, action, objectId: transferId, revision } };
+    return { action: "asset_transfer." + action, key: requestFingerprint([workspaceId, actorUserId, operationId]), response };
+  });
+  const [result] = await client.$queryRaw<Array<{ matched: number }>>(sql`
+    SELECT COUNT(*)::int AS matched FROM jsonb_to_recordset(CAST(${JSON.stringify(expected)} AS JSONB)) e(action text, key text, response jsonb)
+    JOIN rental_order_idempotency_records r ON r."tenantId"=${tenantId} AND r."workspaceId"=${workspaceId}
+      AND r.action=e.action AND r."idempotencyKey"=e.key AND r.status='succeeded' AND r."orderId" IS NULL AND r.response=e.response`);
+  if (result?.matched !== expected.length) throw invalid();
+}
+
 export async function readAssetTransfers(client: Pick<RentalCoreFactTransaction, "$queryRaw">, tenantId: string, workspaceId: string,
   assetIds?: readonly string[], activeOnly = false, evidenceSince?: Date): Promise<RentalAssetTransfer[]> {
   if (assetIds && !assetIds.length) return [];
@@ -63,9 +94,15 @@ export async function readAssetTransfers(client: Pick<RentalCoreFactTransaction,
   if (activeOnly && rows.some(row => !row.linked)) throw new ServiceUnavailableException("在途调拨缺少一致的发运依据");
   const transfers = rows.map(decodeAssetTransfer);
   // 退出及采购返还以原文时刻重建保管链。即使索引恰好对时，也须有对应的发运和签收事件。
-  if (evidenceSince && transfers.some((row, index) => !rows[index].linked
-    && (!row.endedAt || Date.parse(row.endedAt) >= evidenceSince.getTime())))
-    throw new ServiceUnavailableException("调拨发运或签收依据不完整，请核对原交接");
+  if (evidenceSince) {
+    const completed: RentalAssetTransfer[] = [];
+    for (const [index, row] of transfers.entries()) {
+      if (row.endedAt && Date.parse(row.endedAt) < evidenceSince.getTime()) continue;
+      if (!rows[index].linked) throw new ServiceUnavailableException("调拨发运或签收依据不完整，请核对原交接");
+      if (row.endedAt) completed.push(row);
+    }
+    await verifyTransferReceipts(client, tenantId, workspaceId, completed);
+  }
   return transfers;
 }
 export function assetTransferPeriods(transfers: readonly RentalAssetTransfer[]) {
