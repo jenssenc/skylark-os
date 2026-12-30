@@ -80,6 +80,8 @@
 
 `db`、`planDb` 和 `verification.db` 指向同一原库视图。启用正文保护时三处传同一份 `bodyDatabase`，回调直接使用传入的包装事务。每次核账均按本次名单逐项复权，原业务依据回读后再核一遍。单人协作仍核协作版本；缺范围、少成员、缺原账、仍在途或工作空间未装配相应来源时不显示全清，撤权或改版须撤回旧结论。已释放是已核实的原尝试；只有完整核过调用登记与预占关联才可报告零调用。
 
+协作任务按[创建时的模板与计划](../ai-native-server/src/collaboration-plan.ts)核对全部已派发成员，补充节点也计入人数。首版最多 7 个节点，新版最多 256 个，不能按当前并发数截断。Gateway 依据[原政策快照](../ai-native-server/src/collaboration-policy.ts)限制核账笔数。缺原额度依据时账务仍待核，独立获权的业务结果可继续读取；两次核账间政策修订变化须重新核对。
+
 若原任务属于工作空间，`readAuthorityOn` 须从当前空间成员权威返回完整的 `workspace` 上下文，不能从任务记录补填空间或沿用租户级授权。通用来源仅核 `operator` 或 `staff` 本人的独立任务。模型配置可以来自租户或平台，财务凭证必须逐笔匹配原空间。另有独立计数预占时，须由配套来源在同一事务核全原回执，否则显示待核。
 
 公共任务核验展示使用可选 [`createPublicTaskDeliveryView`](../ai-native-server/src/task-delivery-presentation.ts)：只把同版 `createPublicTaskObservation` 的原 `delivery` 读口交给它，读取一次后投影同份结果。若已有当次获权的 `TaskDeliveryObservation`，可直接调用 `projectPublicTaskDeliveryView`，不再读取。前端 `AgentTaskPlanSource.delivery` 接受 [`/ai-task-delivery`](../platform-contracts/src/ai-task-delivery.ts) 的封闭投影；原 `verification` 合同不变，也不会同时调用两个核验读口。

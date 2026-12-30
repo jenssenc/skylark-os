@@ -6,6 +6,8 @@ import type { Prisma } from '@prisma/client';
 import type { AiExecutionContext } from '@rental-os/platform-contracts/ai-gateway';
 import { requestFingerprint as hash } from '@rental-os/platform-contracts/request-fingerprint';
 import type { TaskDeliveryEvidence, TaskDeliveryEvidenceSource } from './runtime/task-goal-verification.reader';
+import { AI_COLLABORATION_V2_LIMITS, aiCollaborationHistoryLimits } from './collaboration-plan';
+import { readAiCollaborationPolicySnapshot } from './collaboration-policy';
 import { readOriginalTaskResourceUsageOn } from './collaboration-resource-budget';
 import { originalGatewayReservationConfig, readFinalGatewayUsage } from './runtime/task-unresolved-effects';
 import { aiTaskAccessFromContext } from './runtime/task-owner-access';
@@ -22,7 +24,7 @@ type Task = Prisma.AiTaskGetPayload<{ select: typeof taskSelect }>;
 type Run = Prisma.AiRunGetPayload<{ select: typeof runSelect }>;
 type Gateway = NonNullable<TaskDeliveryEvidence['gateway']>;
 type Resources = NonNullable<TaskDeliveryEvidence['resources']>;
-const limits = Object.freeze({ members: 32, runs: 800, invocations: 256 });
+const limits = Object.freeze({ runs: 800, invocations: 256 });
 const terminal = new Set(['SUCCEEDED', 'PARTIALLY_SUCCEEDED', 'FAILED', 'CANCELLED']);
 const resources = ['steps', 'calls', 'active_ms', 'output_bytes'] as const;
 const identifier = (value: unknown): value is string => typeof value === 'string'
@@ -50,7 +52,7 @@ export function createPublicTaskDeliveryEvidenceSource(input: {
     const basis = structuredClone({ scopeId: context.scopeId, task: context.task, access: context.access,
       memberTaskIds: context.memberTaskIds, collaboration: context.collaboration, resourceOriginRunId: context.resourceOriginRunId });
     const ids = basis.memberTaskIds;
-    if (!identifier(basis.scopeId) || !Array.isArray(ids) || !ids.length || ids.length > limits.members
+    if (!identifier(basis.scopeId) || !Array.isArray(ids) || !ids.length || ids.length > AI_COLLABORATION_V2_LIMITS.nodes
       || ids.some(id => !identifier(id)) || new Set(ids).size !== ids.length || !ids.includes(basis.task.taskId)
       || basis.collaboration === undefined || basis.collaboration === null && (ids.length !== 1 || ids[0] !== basis.task.taskId)) return null;
     const taskIds = [...ids].sort(), snapshots = new Map<string, Task>();
@@ -81,8 +83,12 @@ export function createPublicTaskDeliveryEvidenceSource(input: {
         if (!original || !identifier(original.id) || !Number.isSafeInteger(original.revision) || original.revision < 1
           || !Number.isSafeInteger(original.planRevision) || original.planRevision < 1) throw unavailable();
         const row = await tx.aiCollaboration.findUnique({ where: { scopeId_id: { scopeId: basis.scopeId, id: original.id } } });
-        if (!row || row.id !== original.id || row.scopeId !== basis.scopeId || row.rootTaskId !== basis.task.taskId
-          || row.ownerId !== basis.access.actorId || row.revision !== original.revision || row.planRevision !== original.planRevision) throw changed();
+        if (!row || row.id !== original.id || row.scopeId !== basis.scopeId || row.scopeKind !== basis.access.scope.kind
+          || row.rootTaskId !== basis.task.taskId || row.mode !== (taskIds.length === 1 ? 'single' : 'multi')
+          || row.ownerId !== basis.access.actorId || row.revision !== original.revision || row.planRevision !== original.planRevision
+          || row.templateId !== basis.task.sceneCode || String(row.templateVersion) !== basis.task.sceneVersion) throw changed();
+        check();
+        return row;
       }
       check();
     };
@@ -91,7 +97,18 @@ export function createPublicTaskDeliveryEvidenceSource(input: {
     // Neither a customer with the same ID nor a collaboration inherits it.
     if (basis.access.scope.kind === 'WORKSPACE' && (basis.collaboration !== null || basis.access.actorKind !== 'USER'
       || !['OPERATOR', 'STAFF'].includes(basis.access.audience))) return null;
-    await membership();
+    const root = await membership();
+    // 原读取器已重建派发和岗位。这里只核该版本的读取边界，不按当前安装或并发槽推算成员数。
+    let maxInvocations: number = limits.invocations;
+    if (root) {
+      if (!root.policySnapshot || !root.policyHash || !Number.isSafeInteger(root.policyRevision) || root.policyRevision < 1) return null;
+      const bounds = aiCollaborationHistoryLimits(root);
+      if (taskIds.length > bounds.nodes || root.planRevision > bounds.revisions) return null;
+      maxInvocations = Math.min(maxInvocations, readAiCollaborationPolicySnapshot(root).model.maximumReservations);
+    }
+    // 两次核账可能跨事务，额度值相同也不能把另一版政策的凭证拼到原结果上。
+    const collaboration = root && basis.collaboration ? { ...basis.collaboration,
+      policyRevision: root.policyRevision, policyHash: root.policyHash } : null;
     for (const taskId of taskIds) if (taskId !== basis.task.taskId) await authorize(taskId);
     const runs = await tx.aiRun.findMany({ where: { scopeId: basis.scopeId, taskId: { in: taskIds } }, select: runSelect,
       orderBy: [{ taskId: 'asc' }, { sequence: 'asc' }], take: limits.runs + 1 });
@@ -103,14 +120,15 @@ export function createPublicTaskDeliveryEvidenceSource(input: {
         const original = runs.filter(run => run.taskId === taskId);
         return !original.length || original.some((run, index) => run.sequence !== index + 1);
       })) return null;
-    const readContext = { ...basis, memberTaskIds: taskIds };
+    const readContext = { ...basis, collaboration, memberTaskIds: taskIds };
     // Each independent ledger can be unavailable without erasing separately
     // authorized Core criteria. The outer reader still owns result ACL/expiry.
-    const gateway = await readGateway(tx, readContext, snapshots, runs);
+    const gateway = await readGateway(tx, readContext, snapshots, runs, maxInvocations);
     check();
     const usage = await readResources(tx, readContext, runs);
     check();
-    await membership();
+    const current = await membership();
+    if (collaboration?.policyHash !== current?.policyHash || collaboration?.policyRevision !== current?.policyRevision) throw changed();
     for (const taskId of taskIds) await authorize(taskId);
     const pending = gateway?.status === 'pending_unknown' || gateway?.status === 'unsettled'
       || usage?.usage.some(row => row.reserved > 0 || row.pending > 0)
@@ -125,16 +143,16 @@ export function createPublicTaskDeliveryEvidenceSource(input: {
 }
 
 async function readGateway(tx: Tx, context: Omit<Context, 'signal'> & { memberTaskIds: string[] },
-  tasks: ReadonlyMap<string, Task>, runs: Run[]): Promise<Gateway | null> {
+  tasks: ReadonlyMap<string, Task>, runs: Run[], maxInvocations: number): Promise<Gateway | null> {
   const { scopeId, access, memberTaskIds: taskIds } = context, { kind: scopeKind, tenantId, workspaceId } = access.scope;
   const invocations = await tx.aiGatewayInvocation.findMany({ where: { scopeId, taskId: { in: taskIds } },
-    orderBy: { id: 'asc' }, take: limits.invocations + 1 });
+    orderBy: { id: 'asc' }, take: maxInvocations + 1 });
   const reservations = await tx.aiBudgetReservation.findMany({ where: { OR: [
     { runId: { in: runs.map(run => run.id) } }, { accountingReceipts: { some: { scopeId, taskId: { in: taskIds } } } }
-  ] }, orderBy: { id: 'asc' }, take: limits.invocations + 1 });
+  ] }, orderBy: { id: 'asc' }, take: maxInvocations + 1 });
   // Separate input-counting reservations can share a Run with generation.
   // They need their own original receipt; never drop extra rows to make a match.
-  if (invocations.length > limits.invocations || reservations.length > limits.invocations
+  if (invocations.length > maxInvocations || reservations.length > maxInvocations
     || invocations.length !== reservations.length || new Set(invocations.map(row => row.callId)).size !== invocations.length
     || new Set(reservations.map(row => row.callId)).size !== reservations.length) return null;
   const evidence = [], byCall = new Map(reservations.map(row => [row.callId, row]));
