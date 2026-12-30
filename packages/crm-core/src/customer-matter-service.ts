@@ -315,6 +315,9 @@ export class CrmCustomerMatterService {
     try {
       const disposition = item.disposition;
       if (!disposition || crmMatterRequestPending(item)) throw new CrmError("state_conflict", "仍待受理、追办或核必需原结果");
+      // 旧记录保持可读，结案和据此解除等待时仍须遵守原项的必需结果条件。
+      if (item.requiredResult && disposition.kind === "independent")
+        throw new CrmError("state_conflict", "必需原业务结果尚未核实，旧独立解决登记不能代替原结果，请恢复本项追办");
       if (disposition.kind === "transferred") await verifyCrmMatterContinuation(unit, current, item);
       if (disposition.kind === "result_verified" || disposition.kind === "transferred" && item.requiredResult) {
         if (!disposition.result || !disposition.resultSource)

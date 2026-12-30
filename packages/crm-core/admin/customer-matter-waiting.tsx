@@ -4,7 +4,7 @@ import { useCorePageHost, useLocale } from "@rental-os/platform-admin/core";
 import { useAdminSession } from "@rental-os/platform-admin/runtime";
 import { Input, Select } from "@rental-os/platform-admin/ui";
 import { CrmMatterWaitingInputSchema, crmMatterRequestPending, type CrmMatter, type CrmMatterScope,
-  type CrmMatterWaitingInput, type CrmMatterWaitingDisposition } from "@rental-os/crm-core/contracts";
+  type CrmMatterWaitingInput, type CrmMatterWaitingDisposition, type CrmMatterReceipt } from "@rental-os/crm-core/contracts";
 import { MatterActivityChoice, MatterActivityEvidence, type ActivityChoice } from "./customer-matter-activity";
 
 export const waitingNames = { customer: ["等客户", "Customer"], internal: ["等内部协作", "Internal team"],
@@ -75,5 +75,25 @@ export function MatterWaitingDecision({ decision, scope }: { decision: CrmMatter
       <MatterActivityEvidence reference={decision.basis.activity} current={scope} />
     </> : <p>{t("引用原请求处置，原结果须按现权复核", "Original request decision referenced. Recheck results under current access")}
       {" · "}{decision.basis.requestId} · v{decision.basis.expectedSourceRevision} · {label(dispositions[decision.basis.expectedDispositionKind])} · {decision.basis.expectedDispositionAt}</p>}
+  </section>;
+}
+
+export function MatterRequestDecision({ decision, scope }: {
+  decision: NonNullable<CrmMatterReceipt["requestFollowup"]>; scope: CrmMatterScope;
+}) {
+  const { locale } = useLocale(), t = (cn: string, en: string) => locale === "en-US" ? en : cn;
+  const proof = decision.disposition;
+  return <section className="crm-uxd-stack">
+    <p>{t("同次原请求处置", "Request decision recorded in this operation")} · {decision.requestId}
+      {" · "}{t("原事项修订", "Matter revision")} · v{decision.expectedRevision} → v{decision.expectedRevision + 1}</p>
+    <p>{t("原请求引用", "Original request reference")} · {decision.source.coreId} · {decision.source.objectType}
+      {" · "}{decision.source.objectId} · v{decision.source.revision}</p>
+    {proof ? <>
+      <p>{dispositions[proof.kind][locale === "en-US" ? 1 : 0]} · {proof.by} · {proof.at} · {proof.reason}</p>
+      {proof.activity && <MatterActivityEvidence reference={proof.activity} current={scope} />}
+      {proof.result && <p>{t("当时核到的原结果", "Original result recorded at that time")} · {proof.result.coreId}
+        {" · "}{proof.result.objectType} · {proof.result.objectId} · v{proof.result.revision ?? t("未留修订", "No revision recorded")}</p>}
+      {proof.continuationId && <p>{t("原另案接收号", "Original continuation operation")} · {proof.continuationId}</p>}
+    </> : <p>{t("本项已恢复追办，其他责任保持。", "This follow-up was resumed. Other responsibilities remain.")}</p>}
   </section>;
 }

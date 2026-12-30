@@ -16,7 +16,7 @@ import { MatterReplyEvidence } from "./customer-matter-replies";
 import { MatterRequests } from "./customer-matter-requests";
 import { MatterBusinessLinks } from "./customer-matter-business";
 import { MatterContinuations } from "./customer-matter-continuation";
-import { MatterWaitingDecision } from "./customer-matter-waiting";
+import { MatterRequestDecision, MatterWaitingDecision } from "./customer-matter-waiting";
 import { actions, commitmentKinds, dispositionNames, MatterEditor, matterTime, outcomeNames, waitingNames, type MatterCommand, type MatterEdit } from "./customer-matter-editor";
 
 type Labels = (...pair: readonly [string, string]) => string;
@@ -406,12 +406,7 @@ function MatterPanel({ scope, userId, journalKey, writable, focus, redirect }: {
     {received && !denied && <Alert type="success" title={t("已核到原收据", "Original receipt confirmed")} description={<>
       <p>{received.operationId} · {label(t, versionNames[received.action])} · {received.at}</p>
       {received.waitingDisposition && <MatterWaitingDecision decision={received.waitingDisposition} scope={scope} />}
-      {received.requestFollowup && <>
-        <p>{t("同次原请求处置", "Request decision recorded in this operation")} · {received.requestFollowup.requestId}
-          {" · "}v{received.requestFollowup.source.revision} · {t("原事项修订", "Matter revision")} · v{received.requestFollowup.expectedRevision}</p>
-        <p>{received.requestFollowup.disposition ? received.requestFollowup.disposition.reason + " · " + received.requestFollowup.disposition.at
-          : t("本项已恢复追办，其他责任保持。", "This follow-up was resumed. Other responsibilities remain.")}</p>
-      </>}
+      {received.requestFollowup && <MatterRequestDecision decision={received.requestFollowup} scope={scope} />}
       {received.outstanding && <>
         <p>{t("同次处置后仍在等待", "Outstanding waits recorded in this operation")} · {received.outstanding.waitingFor.length
           ? received.outstanding.waitingFor.map(value => label(t, waitingNames[value])).join(" · ") : t("未登记类别等待", "No category waits recorded")}

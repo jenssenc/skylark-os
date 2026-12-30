@@ -224,7 +224,11 @@ export const CrmMatterReceiptSchema = z.object({ operationId: id, scope: CrmMatt
       || value.action === "waiting_release" && !value.waitingDisposition)
       context.addIssue({ code: z.ZodIssueCode.custom, message: "等待解除收据须保留选中的原修订、分项依据及其他未清责任" });
     if (value.requestFollowup && (!["request_release", "request_result", "request_resume"].includes(value.action)
-      || value.results.length !== 1 || value.results[0].revision !== value.requestFollowup.expectedRevision + 1 || !value.outstanding))
+      || value.results.length !== 1 || value.results[0].revision !== value.requestFollowup.expectedRevision + 1 || !value.outstanding
+      || (value.action === "request_resume") !== (value.requestFollowup.disposition === null)
+      || value.action === "request_release" && !["withdrawn", "independent"].includes(value.requestFollowup.disposition?.kind ?? "")
+      || value.action === "request_result" && (!["result_verified", "transferred"].includes(value.requestFollowup.disposition?.kind ?? "")
+        || !value.requestFollowup.disposition?.result || !value.requestFollowup.disposition.resultSource)))
       context.addIssue({ code: z.ZodIssueCode.custom, message: "请求处置收据须对应本次原项、修订和其他未清责任" });
     if (value.closure && (value.action !== "resolve" || value.results.length !== 1
       || value.results[0].revision !== value.closure.expectedRevision + 1
