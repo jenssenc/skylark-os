@@ -4,20 +4,20 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { corePageKey, resolveCorePageLocation, type CoreAdminContribution } from "@rental-os/core-contracts";
 import { Alert, Button, CoreList, CorePage, DataTableText, Form, Input, ListSection, QueryState, Select, UnsavedChangesGuard,
   useCorePageHost, useCoreRequest, useCoreForm, useCoreBinding, useLocale, type CoreAdminPageAction } from "@rental-os/platform-admin/core";
-import { CORE_ID, CORE_VERSION, ItemViewSchema, type ItemView } from "{{PACKAGE_NAME}}/contracts";
+import { CORE_ID, CORE_VERSION, type ItemView, type Permission } from "{{PACKAGE_NAME}}/contracts";
 import { HTTP } from "{{PACKAGE_NAME}}/http";
 
 const page = (pageId: string, itemId?: string) => ({ coreId: CORE_ID, pageId, ...(itemId ? { params: { itemId } } : {}) });
-const permission = (action: string) => [{ resource: "item", action }];
+const permission = (action: Permission) => HTTP[action === "read" ? "get" : action].route.permissions;
 const stateNames = { active: "未归档", archived: "已归档" };
-const pathFor = (path: string, id?: string) => "/" + path.replace(":itemId", encodeURIComponent(id ?? ""));
 /** 只有本Core明确在提交前拒绝的错误才释放当前编辑；网络/500/无原收据继续保持未知。 */
-function rejectedBeforeCommit(error: unknown): boolean {
+function rejection(error: unknown) {
   const response = (error as { response?: { status?: number; data?: { code?: string } } } | undefined)?.response;
+  if (response?.status === 409 && response.data?.code === "OPERATION_PAYLOAD_MISMATCH") return "mismatch";
   return response?.status === 400 && response.data?.code === "input_invalid"
     || response?.status === 403 && response.data?.code === "denied"
     || response?.status === 404 && response.data?.code === "not_found"
-    || response?.status === 409 && ["revision_conflict", "state_conflict"].includes(response.data?.code ?? "");
+    || response?.status === 409 && ["revision_conflict", "state_conflict"].includes(response.data?.code ?? "") ? "rejected" : undefined;
 }
 
 function useItemNavigation() {
@@ -31,18 +31,18 @@ function useItemNavigation() {
 
 export function ItemsPage() {
   const { request, queryKey } = useCoreRequest(), navigate = useItemNavigation(), { t } = useLocale();
-  const [offset, setOffset] = useState(0), [limit, setLimit] = useState(20), [state, setState] = useState<string>();
+  const [offset, setOffset] = useState(0), [limit, setLimit] = useState(20), [state, setState] = useState<ItemView["state"]>();
   const [title, setTitle] = useState("");
   const listKey = [...queryKey, "list", offset, limit, state, title.trim()];
-  const query = useQuery({ queryKey: listKey, queryFn: async ({ signal }) => HTTP.list.response.parse(await request(pathFor(HTTP.list.path),
-    { params: { offset, limit, state, title: title.trim() || undefined }, signal })), meta: { liveRefresh: false } });
+  const query = useQuery({ queryKey: listKey, queryFn: async ({ signal }) => HTTP.list.call(request,
+    { offset, limit, state, title: title.trim() || undefined }, signal), meta: { liveRefresh: false } });
   return <CorePage summary={t("仅显示当前账号创建的条目")} actions={[{ id: "create", kind: "navigate", label: "新建条目", emphasis: "primary",
     permissions: permission("create"), to: page("create") }]}>
     <CoreList<ItemView> query={query} queryKey={listKey} rowKey="id" pagination={{ offset, limit, onChange: (next, size) => { setOffset(next); setLimit(size); } }}
       controls={<><Input allowClear aria-label={t("条目标题")} placeholder={t("搜索标题")} maxLength={160} value={title}
         onChange={event => { setTitle(event.target.value); setOffset(0); }} />
         <Select allowClear aria-label={t("条目状态")} placeholder={t("全部状态")} value={state}
-          options={Object.entries(stateNames).map(([value, label]) => ({ value, label: t(label) }))}
+          options={(Object.keys(stateNames) as ItemView["state"][]).map(value => ({ value, label: t(stateNames[value]) }))}
           onChange={value => { setState(value); setOffset(0); }} /></>}
       columns={[
         { title: t("标题"), key: "title", render: (_, row) => <DataTableText primary={row.title} secondary={row.description || undefined} /> },
@@ -61,13 +61,13 @@ export function CreateItemPage() {
   const completed = useRef<string | undefined>(undefined);
   const uncertain = useRef(false);
   const [unknown, setUnknown] = useState(false), [reconciling, setReconciling] = useState(false);
-  const [rejected, setRejected] = useState(false);
+  const [rejected, setRejected] = useState<ReturnType<typeof rejection>>();
   const [createdId, setCreatedId] = useState<string>();
   const reconcile = async () => {
     if (!original.current) throw new Error("没有原操作可核对");
     setReconciling(true);
     try {
-      const result = HTTP.receipt.response.parse(await request(`/operations/${original.current.operationId}`));
+      const result = await HTTP.receipt.call(request, { operationId: original.current.operationId });
       if (result.status !== "recorded") throw new Error("原收据暂不可用，请保留此页稍后再核对");
       if (result.receipt.operationId !== original.current.operationId) throw new Error("条目回执与原操作不一致");
       completed.current = result.receipt.item.id;
@@ -80,19 +80,19 @@ export function CreateItemPage() {
   const save = (values: CreateValues) => {
     if (uncertain.current) return Promise.reject(new Error("请先核对原提交结果"));
     if (completed.current) return Promise.reject(new Error("条目已经创建，请查看原条目"));
-    const input = HTTP.create.body.parse({ ...values, operationId: original.current?.operationId ?? crypto.randomUUID() });
+    const input = HTTP.create.definition.inputSchema.parse({ ...values, operationId: original.current?.operationId ?? crypto.randomUUID() });
     if (original.current && JSON.stringify(input) !== JSON.stringify(original.current)) return Promise.reject(new Error("请先核对原提交结果"));
     original.current = input;
-    setRejected(false);
-    return request(pathFor(HTTP.create.path), { method: "post", data: input, retryAuthentication: false }).then(result => {
-      const receipt = HTTP.create.response.parse(result);
+    setRejected(undefined);
+    return HTTP.create.call(request, input).then(receipt => {
       if (receipt.operationId !== input.operationId) throw new Error("条目回执与原操作不一致");
       completed.current = receipt.item.id;
       setUnknown(false); setCreatedId(completed.current);
       void client.invalidateQueries({ queryKey: ["core", CORE_ID] });
       return receipt;
     }).catch(error => {
-      if (rejectedBeforeCommit(error)) { original.current = undefined; setRejected(true); }
+      const reason = rejection(error);
+      if (reason) { original.current = undefined; setRejected(reason); }
       else { uncertain.current = true; setUnknown(true); }
       throw error;
     });
@@ -108,7 +108,8 @@ export function CreateItemPage() {
     <UnsavedChangesGuard dirty={editor.dirty || unknown} busy={sending} />
     <CorePage<CreateValues> actions={actions}>
       {createdId && <Alert type="success" title={t("条目已创建")} />}
-      {rejected && <Alert type="error" title={t("创建被拒绝，请核对输入和当前权限后再提交")} />}
+      {rejected === "mismatch" && <Alert type="error" title={t("操作编号已用于其他内容，本次修改未提交。请核对原记录。")}/>}
+      {rejected === "rejected" && <Alert type="error" title={t("创建被拒绝，请核对输入和当前权限后再提交")} />}
       {Boolean(editor.error) && !unknown && !rejected && <Alert type="error" title={t("创建未完成，请核对标题和说明")} />}
       {unknown && <Alert type="warning" title={t("未能确认条目创建结果")}
         description={`${t("保留此页并使用同一请求核对，不要重新创建。")} ${original.current?.operationId}`} />}
@@ -120,7 +121,7 @@ export function CreateItemPage() {
 
 
 type EditValues = { title: string; description: string };
-type Operation = { action: "update" | "archive"; data: Record<string, unknown> };
+type Operation = { action: "update" | "archive"; operationId: string };
 function RegisteredItemDetailPage() {
   const id = useCorePageHost().params?.itemId;
   if (!id) throw new Error("条目详情缺少已登记的对象参数");
@@ -132,10 +133,10 @@ export function ItemDetailPage({ itemId }: { itemId: string }) {
   const [editing, setEditing] = useState<ItemView>();
   const [unknown, setUnknown] = useState<Operation>(), original = useRef<Operation | undefined>(undefined);
   const [sending, setSending] = useState(false), inFlight = useRef(false);
-  const [rejected, setRejected] = useState(false), [refreshError, setRefreshError] = useState<unknown>();
+  const [rejected, setRejected] = useState<ReturnType<typeof rejection>>(), [refreshError, setRefreshError] = useState<unknown>();
   const confirmedRevision = useRef(0);
   const query = useQuery({ queryKey: [...queryKey, "detail", itemId], queryFn: async ({ signal }) =>
-    ItemViewSchema.parse(await request(pathFor(HTTP.get.path, itemId), { signal })), meta: { liveRefresh: false } });
+    HTTP.get.call(request, { itemId }, signal), meta: { liveRefresh: false } });
   const current = query.data;
   const refresh = async () => {
     await client.invalidateQueries({ queryKey: ["core", CORE_ID], refetchType: "none" });
@@ -154,9 +155,9 @@ export function ItemDetailPage({ itemId }: { itemId: string }) {
     inFlight.current = true; setSending(true);
     try {
       const operation = original.current;
-      const result = HTTP.receipt.response.parse(await request(`/operations/${String(operation.data.operationId)}`));
+      const result = await HTTP.receipt.call(request, { operationId: operation.operationId });
       if (result.status !== "recorded") throw new Error("原回执暂不可用，请保留原操作键稍后核对");
-      if (result.receipt.operationId !== operation.data.operationId || result.receipt.item.id !== itemId) throw new Error("原回执不属于当前操作");
+      if (result.receipt.operationId !== operation.operationId || result.receipt.item.id !== itemId) throw new Error("原回执不属于当前操作");
       await recorded(result.receipt); return result.receipt;
     } finally { inFlight.current = false; setSending(false); }
   };
@@ -164,17 +165,21 @@ export function ItemDetailPage({ itemId }: { itemId: string }) {
     if (inFlight.current || original.current) throw new Error("请先等待或核对原操作");
     if (!current || query.error || query.isFetching || refreshError || current.revision < confirmedRevision.current
       || !host.canAccess(CORE_ID, permission(action))) throw new Error("请先重新读取条目并核对当前权限");
-    const route = HTTP[action];
-    const data = route.body.parse({ ...values, operationId: crypto.randomUUID(), expectedRevision: action === "update" ? editing?.revision : current.revision });
-    inFlight.current = true; setSending(true); setRejected(false);
+    const operationId = crypto.randomUUID();
+    const edit = action === "update" ? HTTP.update.definition.inputSchema.parse({
+      ...values, itemId, operationId, expectedRevision: editing?.revision
+    }) : undefined;
+    inFlight.current = true; setSending(true); setRejected(undefined);
     try {
       let receipt;
       try {
-        receipt = route.response.parse(await request(pathFor(route.path, itemId), { method: "post", data, retryAuthentication: false }));
-        if (receipt.operationId !== data.operationId || receipt.item.id !== itemId) throw new Error("回执与原操作不符");
+        receipt = edit ? await HTTP.update.call(request, edit)
+          : await HTTP.archive.call(request, { itemId, operationId, expectedRevision: current.revision });
+        if (receipt.operationId !== operationId || receipt.item.id !== itemId) throw new Error("回执与原操作不符");
       } catch (error) {
-        if (rejectedBeforeCommit(error)) { setRejected(true); void client.invalidateQueries({ queryKey }); }
-        else { original.current = { action, data }; setUnknown(original.current); }
+        const reason = rejection(error);
+        if (reason) { setRejected(reason); void client.invalidateQueries({ queryKey }); }
+        else { original.current = { action, operationId }; setUnknown(original.current); }
         throw error;
       }
       await recorded(receipt); return receipt;
@@ -206,8 +211,9 @@ export function ItemDetailPage({ itemId }: { itemId: string }) {
       {Boolean(refreshError) && <Alert type="warning" title={t("操作已记录，当前资料未更新")}
         action={<Button onClick={() => { void refresh().catch(setRefreshError); }}>{t("重新读取")}</Button>} />}
       {unknown && <Alert type="warning" title={t("未能确认操作结果")}
-        description={`${t("保留此页并核对原操作，不要换键重新提交。")} ${String(unknown.data.operationId)}`} />}
-      {rejected && <Alert type="error" title={t("操作被拒绝，请读取当前状态并核对权限")} />}
+        description={`${t("保留此页并核对原操作，不要换键重新提交。")} ${String(unknown.operationId)}`} />}
+      {rejected === "mismatch" && <Alert type="error" title={t("操作编号已用于其他内容，本次修改未提交。请核对原记录。")}/>}
+      {rejected === "rejected" && <Alert type="error" title={t("操作被拒绝，请读取当前状态并核对权限")} />}
       {Boolean(editor.error) && !unknown && !rejected && <Alert type="error" title={t("保存未完成，请核对输入或重新读取条目")} />}
       <QueryState loading={query.isPending} error={query.error} onRetry={refresh}>
         {current && <ListSection title={current.title}>
@@ -252,7 +258,7 @@ export function createAdmin(detail: ComponentType = RegisteredItemDetailPage): C
     { id: "items", path: "/items", title: "条目", menu: {}, permissions: permission("read"), component: ItemsPage },
     { id: "setup", path: "/setup", title: { default: "条目设置", translations: { "en-US": "Item setup" } },
       purpose: "configuration", menu: { order: 10 }, permissions: [], component: ItemsSetupPage },
-    { id: "create", path: "/items/new", title: "新建条目", parent: "items", permissions: [...permission("read"), ...permission("create")], component: CreateItemPage },
+    { id: "create", path: "/items/new", title: "新建条目", parent: "items", permissions: permission("create"), component: CreateItemPage },
     { id: "detail", path: "/items/:itemId", title: "条目详情", parent: "items", permissions: permission("read"), component: detail }
   ] };
 }

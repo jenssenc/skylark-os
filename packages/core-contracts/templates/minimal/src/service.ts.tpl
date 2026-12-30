@@ -1,105 +1,103 @@
-/** 条目业务与原操作回执同事务提交；未知结果只查原回执，不更换键重做。 */
-import { createHash, randomUUID } from "node:crypto";
+/** 身份及授权由宿主按原事务注入；只核本人对象和原账，读取不改变当前业务状态。 */
+import { randomUUID } from "node:crypto";
 import type { CorePrincipal } from "@rental-os/core-contracts";
-import { ArchiveItemSchema, CreateItemSchema, UpdateItemSchema, IdSchema, ItemError, ItemSchema, ItemViewSchema,
-  ListQuerySchema, ListResponseSchema, ReceiptSchema, type Item, type ListQuery, type Permission, type Receipt } from "./contracts";
+import { bindCoreResource, readCoreOperationReceipt, type CoreActionContext,
+  type CoreActionHost, type CoreOperationStore } from "@rental-os/core-contracts/server-sdk";
+import { ItemError, ItemSchema, ItemViewSchema, type Item, type ListQuery, type Receipt } from "./contracts";
+import { items } from "./http";
 
 export interface StoredReceipt { operationId: string; actorId: string; fingerprint: string; item: Item }
 export interface ItemRepository {
-  page(query: ListQuery, ownerId: string): Promise<{ rows: Item[]; total: number }>;
+  authorizeNew(): Promise<void>;
+  page(query: ListQuery): Promise<{ rows: Item[]; total: number }>;
   find(id: string): Promise<Item | undefined>;
   create(item: Item): Promise<void>;
   update(item: Item, expectedRevision: number): Promise<void>;
   receipt(operationId: string): Promise<StoredReceipt | undefined>;
   saveReceipt(receipt: StoredReceipt): Promise<void>;
 }
-export interface ItemAccess { readonly tenantId: string; readonly userId: string }
-export interface ExecutionRequest { principal: CorePrincipal; permission: Permission; purpose: "business" | "original_receipt" }
-export interface ItemExecution {
-  /** 先核原身份/Core/成员/权限并取得授权锁，再取得业务锁；提交前复核，异常全部回滚。 */
-  run<T>(request: ExecutionRequest, work: (store: ItemRepository, access: ItemAccess) => Promise<T>): Promise<T>;
+export type ItemExecution = CoreActionHost<ItemRepository>;
+type Context = CoreActionContext<ItemRepository>;
+type Original = CoreOperationStore<StoredReceipt, Receipt>;
+type Write = "create" | "update" | "archive";
+function visible(value: Item | undefined, ctx: Context) {
+  if (!value || value.tenantId !== ctx.tenantId || value.createdBy !== ctx.actorId)
+    throw new ItemError("not_found", "条目不存在或不属于当前成员");
+  return ItemSchema.parse(value);
 }
+function view(item: Item) { const { tenantId: _tenantId, ...fields } = item; return ItemViewSchema.parse(fields); }
+
+function original(ctx: Context): Pick<Original, "read" | "project"> {
+  const store = ctx.transaction;
+  return {
+    read: id => store.receipt(id),
+    async project({ actorId, fingerprint, operationId, item }) {
+      if (actorId !== ctx.actorId) throw new ItemError("denied", "当前成员无权读取原操作");
+      // 当前对象只用于确定可见性。原结果必须是当时的字段，不能用最新修订回填。
+      visible(await store.find(item.id), ctx);
+      return { operationId, fingerprint, result: { operationId, item: view(visible(item, ctx)) } };
+    }
+  };
+}
+
+type Input<K extends Write> = ReturnType<typeof items.actions[K]["definition"]["inputSchema"]["parse"]>;
+function change<K extends Write>(action: K, apply: (ctx: Context, input: Input<K>) => Promise<Item>) {
+  return {
+    // 保留原指纹字段顺序；动作属于意图，不改变原 tenant_id + operation_id 唯一性。
+    encodeIntent: (ctx: Context, input: Input<K>) => JSON.stringify([ctx.actorId, action, input]),
+    operation(ctx: Context, input: Input<K>): Original {
+      return { ...original(ctx), authorizeNew: () => ctx.transaction.authorizeNew(), async record({ operationId, fingerprint }) {
+        const item = visible(await apply(ctx, input), ctx);
+        const fact = { operationId, item, actorId: ctx.actorId, fingerprint };
+        await ctx.transaction.saveReceipt(fact);
+        return fact;
+      } };
+    }
+  };
+}
+
 export class ItemService {
-  constructor(private readonly execution: ItemExecution, private readonly clock: () => Date = () => new Date()) {
+  readonly run;
+  constructor(execution: ItemExecution, private readonly clock: () => Date = () => new Date()) {
     if (typeof execution?.run !== "function") throw new Error("item_execution_unavailable");
-  }
-  list(principal: CorePrincipal, input: unknown = {}) {
-    const query = ListQuerySchema.parse(input);
-    return this.withAccess(principal, "read", async (store, access) => {
-      const page = await store.page(query, access.userId);
-      return ListResponseSchema.parse({ total: page.total, rows: page.rows.map(row => this.view(this.visible(row, access))) });
+    this.run = bindCoreResource(items, execution, {
+      list: { async handler(ctx, query) {
+        const page = await ctx.transaction.page(query);
+        return { total: page.total, rows: page.rows.map(row => view(visible(row, ctx))) };
+      } },
+      get: { async handler(ctx, { itemId }) { return view(visible(await ctx.transaction.find(itemId), ctx)); } },
+      receipt: { async handler(ctx, { operationId }) {
+        const reader = original(ctx);
+        // 查无记录与他人记录均不向本调用者提供执行或重试依据。
+        const previous = await readCoreOperationReceipt(operationId, { ...reader, async read(id) {
+          const fact = await reader.read(id);
+          return fact?.actorId === ctx.actorId ? fact : undefined;
+        } });
+        return previous ? { status: "recorded" as const, receipt: previous.result } : { status: "unavailable" as const };
+      } },
+      create: change("create", async (ctx, input) => {
+        const now = this.clock().toISOString();
+        const item = ItemSchema.parse({ id: randomUUID(), tenantId: ctx.tenantId, createdBy: ctx.actorId,
+          title: input.title, description: input.description, state: "active", revision: 1, createdAt: now, updatedAt: now });
+        await ctx.transaction.create(item); return item;
+      }),
+      update: change("update", (ctx, input) => this.edit(ctx, input, { title: input.title, description: input.description })),
+      archive: change("archive", (ctx, input) => this.edit(ctx, input, { state: "archived" }))
     });
   }
-  get(principal: CorePrincipal, itemId: string) {
-    IdSchema.parse(itemId);
-    return this.withAccess(principal, "read", async (store, access) => this.view(this.visible(await store.find(itemId), access)));
-  }
-  receipt(principal: CorePrincipal, operationId: string): Promise<{ status: "recorded"; receipt: Receipt } | { status: "unavailable" }> {
-    IdSchema.parse(operationId);
-    return this.withAccess(principal, "read", async (store, access) => {
-      const previous = await store.receipt(operationId);
-      if (!previous || previous.actorId !== access.userId) return { status: "unavailable" };
-      this.visible(await store.find(previous.item.id), access);
-      return { status: "recorded", receipt: ReceiptSchema.parse({ operationId, item: this.view(this.visible(previous.item, access)) }) };
-    }, "original_receipt");
-  }
-  create(principal: CorePrincipal, input: unknown): Promise<Receipt> {
-    const parsed = CreateItemSchema.parse(input);
-    return this.change(principal, "create", parsed, async (store, access) => {
-      const now = this.clock().toISOString();
-      const item = ItemSchema.parse({ id: randomUUID(), tenantId: access.tenantId, createdBy: access.userId,
-        title: parsed.title, description: parsed.description, state: "active", revision: 1, createdAt: now, updatedAt: now });
-      await store.create(item); return item;
-    });
-  }
-  update(principal: CorePrincipal, input: unknown): Promise<Receipt> {
-    const parsed = UpdateItemSchema.parse(input);
-    return this.change(principal, "update", parsed, (store, access) => this.edit(store, access, parsed,
-      { title: parsed.title, description: parsed.description }));
-  }
-  archive(principal: CorePrincipal, input: unknown): Promise<Receipt> {
-    const parsed = ArchiveItemSchema.parse(input);
-    return this.change(principal, "archive", parsed, (store, access) => this.edit(store, access, parsed, { state: "archived" }));
-  }
-  private async edit(store: ItemRepository, access: ItemAccess, input: { itemId: string; expectedRevision: number },
-    update: Partial<Pick<Item, "title" | "description" | "state">>) {
-    const item = this.visible(await store.find(input.itemId), access);
+  list(principal: CorePrincipal, input: unknown = {}) { return this.run(principal, "list", input); }
+  get(principal: CorePrincipal, itemId: string) { return this.run(principal, "get", { itemId }); }
+  receipt(principal: CorePrincipal, operationId: string) { return this.run(principal, "receipt", { operationId }); }
+  create(principal: CorePrincipal, input: unknown) { return this.run(principal, "create", input); }
+  update(principal: CorePrincipal, input: unknown) { return this.run(principal, "update", input); }
+  archive(principal: CorePrincipal, input: unknown) { return this.run(principal, "archive", input); }
+
+  private async edit(ctx: Context, input: Input<"archive">, update: Partial<Pick<Item, "title" | "description" | "state">>) {
+    const item = visible(await ctx.transaction.find(input.itemId), ctx);
     if (item.revision !== input.expectedRevision || item.revision >= Number.MAX_SAFE_INTEGER)
       throw new ItemError("revision_conflict", "条目已变化，请重新读取后操作");
     if (item.state !== "active") throw new ItemError("state_conflict", "已归档条目不能编辑或再次归档");
     const next = ItemSchema.parse({ ...item, ...update, revision: item.revision + 1, updatedAt: this.clock().toISOString() });
-    await store.update(next, input.expectedRevision); return next;
+    await ctx.transaction.update(next, input.expectedRevision); return next;
   }
-  private withAccess<T>(principal: CorePrincipal, permission: Permission,
-    work: (store: ItemRepository, access: ItemAccess) => Promise<T>, purpose: ExecutionRequest["purpose"] = "business"): Promise<T> {
-    if (!principal || principal.audience !== "operator" || !IdSchema.safeParse(principal.tenantId).success || !IdSchema.safeParse(principal.subjectId).success)
-      return Promise.reject(new ItemError("denied", "条目仅供获权租户成员使用"));
-    return this.execution.run({ principal, permission, purpose }, (store, access) => {
-      if (access.tenantId !== principal.tenantId || access.userId !== principal.subjectId) throw new ItemError("denied", "事务主体与当前身份不一致");
-      return work(store, access);
-    });
-  }
-  private change<T extends { operationId: string }>(principal: CorePrincipal, permission: Exclude<Permission, "read">,
-    input: T, apply: (store: ItemRepository, access: ItemAccess) => Promise<Item>): Promise<Receipt> {
-    // 唯一schema固定字段顺序；同一键不能用于不同主体、动作或输入。
-    const fingerprint = createHash("sha256").update(JSON.stringify([principal?.subjectId, permission, input])).digest("hex");
-    return this.withAccess(principal, permission, async (store, access) => {
-      const previous = await store.receipt(input.operationId);
-      if (previous) {
-        if (previous.actorId !== access.userId || previous.fingerprint !== fingerprint)
-          throw new ItemError("operation_conflict", "原操作键对应不同请求，请核对原操作");
-        this.visible(await store.find(previous.item.id), access);
-        return ReceiptSchema.parse({ operationId: input.operationId, item: this.view(this.visible(previous.item, access)) });
-      }
-      const item = this.visible(await apply(store, access), access);
-      await store.saveReceipt({ operationId: input.operationId, item, actorId: access.userId, fingerprint });
-      return ReceiptSchema.parse({ operationId: input.operationId, item: this.view(item) });
-    });
-  }
-  private visible(value: Item | undefined, access: ItemAccess): Item {
-    if (!value || value.tenantId !== access.tenantId || value.createdBy !== access.userId)
-      throw new ItemError("not_found", "条目不存在或不属于当前成员");
-    return ItemSchema.parse(value);
-  }
-  private view(item: Item) { const { tenantId: _tenantId, ...view } = item; return ItemViewSchema.parse(view); }
 }

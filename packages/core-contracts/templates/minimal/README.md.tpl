@@ -38,6 +38,16 @@ node packages/core-contracts/dist/capabilities.js --repo {{TARGET}} --query Item
 | 显式宿主组合 | [API装配](host/api/src/assembly.ts)、[模块](host/api/src/app.module.ts)、[Web入口](host/admin/src/main.tsx) |
 | 清单与原迁移 | [manifest](src/manifest.ts)、[SQL](migrations/001-items.sql)，已应用迁移只追加，不能修改原文 |
 
+## 核对动作和原结果
+
+[条目蓝图和六个动作](src/http.ts)用同版 `@rental-os/core-contracts/resource` 绑定原 DTO。只读需要当前读权；新建、编辑和归档也要有对应写权。页面调用 `HTTP.<动作>.call(request, input)`，传入宿主请求函数。路径参数取同一输入，持久动作禁用刷新后自动重发。若在具备原合同检查器的完整仓库中生成，可从工作区根核对 Nest 实际注册与文档：
+
+```sh
+node scripts/validate-api-contracts.cjs --source-root . --app-module {{TARGET}}/src/nest.ts --module-export ItemsHttpModule --contracts {{TARGET}}/src/openapi.ts --document-factory createCoreApiDocument
+```
+
+[业务服务](src/service.ts)经 `@rental-os/core-contracts/server-sdk` 在同一事务内读取原操作、核对当前本人读权、写入条目与原收据、记录审计。唯一键仍是 `(tenant_id, operation_id)`；原键最长 36 位，动作属于请求指纹，同一租户换动作不能重复使用该键。原收据只返回当时的快照。异载返回 `409 OPERATION_PAYLOAD_MISMATCH`，旧修订返回 `409 revision_conflict`。应答未知只读核对原键。条目不发布业务事件；扩展声明事件时，须在同一事务接入已有可靠投递交接。
+
 ## 制作并准备标准包
 
 提交本 Core 实际源码，固定仓库 HTTPS 地址和完整 SHA。`package.json.version` 与 `CORE_VERSION` 保持一致；Core 来源属于自己的项目，不能用底座 SHA 代替。以下第三个参数是生成时同源的 `packages/core-contracts/README.md`，打包按保存的 LF 文本摘要核验。
@@ -120,7 +130,7 @@ description: z.string().trim().max(160).optional(),
 ${query.description ? sql`AND STRPOS("description", ${query.description}) > 0` : empty}
 ```
 
-最后在 [列表页面](admin/index.tsx) 增加 `description` 输入状态、把 `description.trim()` 加入 `listKey`，请求 `params` 加 `description: description.trim() || undefined`，并在 `controls` 加同款带 `aria-label` 的 Input。输入变化同标题一样执行 `setOffset(0)`，保持原页大小、本人范围和当前请求代次。OpenAPI 与 Nest 自动沿同一个 ListQuerySchema 接收字段，不另外抄 DTO。
+最后在 [列表页面](admin/index.tsx) 增加 `description` 输入状态、把 `description.trim()` 加入 `listKey`，在 `HTTP.list.call` 的输入中加 `description: description.trim() || undefined`，并在 `controls` 加同款带 `aria-label` 的 Input。输入变化同标题一样执行 `setOffset(0)`，保持原页大小、本人范围和当前请求代次。OpenAPI 与 Nest 自动沿同一个 ListQuerySchema 接收字段，不另外抄 DTO。
 
 沿上述 build/lint/lint:admin 和标准包检查复验；在获准环境确认“同标题、不同说明”的本人条目可筛出正确正文与总数，清空恢复列表，其他成员/租户仍不可见。已发行 Core 升 `package.json.version` 和 `CORE_VERSION`（例如 `0.1.1`），数据版本保持不变；提交并打包新的固定 SHA，按原更新预检准备新组合，不修改旧包或旧迁移。
 

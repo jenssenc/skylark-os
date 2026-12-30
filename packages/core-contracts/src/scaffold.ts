@@ -95,12 +95,13 @@ function platformMaterials(workspace: string, source: CoreScaffoldOptions["platf
   const lock = z.object({ lockfileVersion: z.literal(3), packages: z.record(z.object({ version: z.string().optional() }).passthrough()) })
     .passthrough().parse(JSON.parse(readPinned("package-lock.json").toString("utf8")));
   const dependencies: Record<string, string> = {}, devDependencies: Record<string, string> = {};
-  if (blueprint) {
-    const manifest = JSON.parse(readPinned("packages/core-contracts/package.json").toString("utf8"));
-    const entry = manifest.exports?.["./blueprint"];
-    if (entry?.default !== "./dist/blueprint.js" || entry.types !== "./dist/blueprint.d.ts"
-        || !manifest.typesVersions?.["*"]?.blueprint?.includes("dist/blueprint.d.ts"))
-      return fail("blueprint_unavailable", "packages/core-contracts/package.json", "exports", "所选底座未提供领域蓝图，请核定同版公开合同");
+  const manifest = JSON.parse(readPinned("packages/core-contracts/package.json").toString("utf8"));
+  for (const name of blueprint ? ["blueprint"] : ["blueprint", "resource", "server-sdk"]) {
+    const entry = manifest.exports?.["./" + name];
+    if (entry?.default !== "./dist/" + name + ".js" || entry.types !== "./dist/" + name + ".d.ts"
+        || !manifest.typesVersions?.["*"]?.[name]?.includes("dist/" + name + ".d.ts"))
+      return fail(name === "blueprint" ? "blueprint_unavailable" : "dependency_mismatch", "packages/core-contracts/package.json",
+        "exports", "所选底座未提供 " + name + "，请核定同版公开合同");
   }
   for (const name of ["core-contracts", "core-host", "platform-contracts", "platform-core-host", "platform-server", "platform-admin", "platform-api"]) {
     if (blueprint && name !== "core-contracts") continue;

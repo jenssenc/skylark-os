@@ -1,8 +1,10 @@
 /** 本 Core 的参数化 SQL 与原操作仓储；原身份锁先于租户写锁，审计与业务同事务。 */
 import { empty, sqltag as sql, type Sql } from "@prisma/client/runtime/library";
-import type { CoreRemovalAssessment } from "@rental-os/core-contracts";
-import { IdSchema, ItemError, ItemSchema, type Item, type ListQuery } from "./contracts";
-import type { ItemAccess, ItemExecution, ExecutionRequest, ItemRepository, StoredReceipt } from "./service";
+import type { CorePrincipal, CoreRemovalAssessment } from "@rental-os/core-contracts";
+import type { CoreActionContext } from "@rental-os/core-contracts/server-sdk";
+import { CORE_ID, IdSchema, ItemError, ItemSchema, type Item, type ListQuery } from "./contracts";
+import type { ItemExecution, ItemRepository, StoredReceipt } from "./service";
+import { HTTP } from "./http";
 import { readPhysicalData } from "./data-plan";
 
 export interface SqlTransaction {
@@ -19,15 +21,21 @@ const item = (row: Row): Item => ItemSchema.parse({ ...row, revision: Number(row
   createdAt: row.createdAt.toISOString(), updatedAt: row.updatedAt.toISOString() });
 
 class Repository implements ItemRepository {
-  constructor(private readonly tx: SqlTransaction, private readonly tenantId: string, private readonly audit: (receipt: StoredReceipt) => Promise<void>) {}
+  private canWrite = false;
+  constructor(private readonly tx: SqlTransaction, private readonly tenantId: string, private readonly ownerId: string,
+    private readonly checkNew: () => Promise<void>, private readonly audit: (receipt: StoredReceipt) => Promise<void>) {}
+  async authorizeNew() {
+    await this.checkNew();
+    this.canWrite = true;
+  }
   async lock() {
     await this.tx.$executeRaw`INSERT INTO {{TABLE_PREFIX}}_locks (tenant_id) VALUES (${this.tenantId}) ON CONFLICT (tenant_id) DO NOTHING`;
     await this.tx.$queryRaw`SELECT tenant_id FROM {{TABLE_PREFIX}}_locks WHERE tenant_id = ${this.tenantId} FOR UPDATE`;
   }
-  async page(query: ListQuery, ownerId: string) {
+  async page(query: ListQuery) {
     // 一次语句观察同时返回正文/总数；空末页仍有total，字面搜索不把%/_解释成通配。
     const rows = await this.tx.$queryRaw<Array<(Row | { id: null }) & { total: bigint | number }>>(sql`
-      WITH visible_items AS (SELECT ${columns} FROM {{TABLE}} WHERE tenant_id = ${this.tenantId} AND created_by = ${ownerId}
+      WITH visible_items AS (SELECT ${columns} FROM {{TABLE}} WHERE tenant_id = ${this.tenantId} AND created_by = ${this.ownerId}
         ${query.title ? sql`AND STRPOS(title, ${query.title}) > 0` : empty} ${query.state ? sql`AND state = ${query.state}` : empty})
       SELECT page.*, totals.total FROM (SELECT COUNT(*) AS total FROM visible_items) totals
       LEFT JOIN (SELECT * FROM visible_items ORDER BY "createdAt" DESC, id DESC LIMIT ${query.limit} OFFSET ${query.offset}) page ON TRUE
@@ -37,49 +45,69 @@ class Repository implements ItemRepository {
       const { total: _total, ...value } = row; return [item(value)]; }) };
   }
   async find(id: string) {
-    const rows = await this.tx.$queryRaw<Row[]>(sql`SELECT ${columns} FROM {{TABLE}} WHERE tenant_id = ${this.tenantId} AND id = ${id}`);
+    const rows = await this.tx.$queryRaw<Row[]>(sql`SELECT ${columns} FROM {{TABLE}}
+      WHERE tenant_id = ${this.tenantId} AND created_by = ${this.ownerId} AND id = ${id}`);
     return rows[0] ? item(rows[0]) : undefined;
   }
   async create(value: Item) {
-    this.own(value);
+    this.writable(value);
     await this.tx.$executeRaw`INSERT INTO {{TABLE}} (tenant_id, id, created_by, title, description, state, revision, created_at, updated_at)
       VALUES (${this.tenantId}, ${value.id}, ${value.createdBy}, ${value.title}, ${value.description}, ${value.state}, ${value.revision},
         ${new Date(value.createdAt)}, ${new Date(value.updatedAt)})`;
   }
   async update(value: Item, expectedRevision: number) {
-    this.own(value);
+    this.writable(value);
     const changed = await this.tx.$executeRaw`UPDATE {{TABLE}} SET title = ${value.title}, description = ${value.description},
       state = ${value.state}, revision = ${value.revision}, updated_at = ${new Date(value.updatedAt)}
-      WHERE tenant_id = ${this.tenantId} AND id = ${value.id} AND revision = ${expectedRevision}`;
+      WHERE tenant_id = ${this.tenantId} AND created_by = ${this.ownerId} AND id = ${value.id} AND revision = ${expectedRevision}`;
     if (changed !== 1) throw new ItemError("revision_conflict", "条目已变化，请重新读取后操作");
   }
   async receipt(operationId: string): Promise<StoredReceipt | undefined> {
-    const rows = await this.tx.$queryRaw<Array<{ actorId: string; fingerprint: string; result: unknown }>>`
-      SELECT actor_id AS "actorId", fingerprint, result FROM {{TABLE_PREFIX}}_operations WHERE tenant_id = ${this.tenantId} AND operation_id = ${operationId}`;
+    const rows = await this.tx.$queryRaw<Array<{ actorId: string; itemId: string; fingerprint: string; result: unknown }>>`
+      SELECT actor_id AS "actorId", item_id AS "itemId", fingerprint, result FROM {{TABLE_PREFIX}}_operations
+      WHERE tenant_id = ${this.tenantId} AND operation_id = ${operationId}`;
     if (!rows[0]) return undefined;
     const value = ItemSchema.parse(rows[0].result); this.own(value);
+    if (rows.length !== 1 || rows[0].itemId !== value.id || rows[0].actorId !== value.createdBy)
+      throw new Error("原收据主体或条目与快照不一致");
     return { operationId, actorId: rows[0].actorId, fingerprint: rows[0].fingerprint, item: value };
   }
   async saveReceipt(value: StoredReceipt) {
-    this.own(value.item);
+    this.writable(value.item);
+    if (value.actorId !== this.ownerId) throw new ItemError("denied", "原收据主体不符");
     await this.tx.$executeRaw`INSERT INTO {{TABLE_PREFIX}}_operations (tenant_id, operation_id, actor_id, fingerprint, item_id, result)
       VALUES (${this.tenantId}, ${value.operationId}, ${value.actorId}, ${value.fingerprint}, ${value.item.id}, CAST(${JSON.stringify(value.item)} AS JSONB))`;
     await this.audit(value);
   }
+  private writable(value: Item) {
+    this.own(value);
+    if (!this.canWrite || value.createdBy !== this.ownerId) throw new ItemError("denied", "仅获权的新操作可以写入本人条目");
+  }
   private own(value: Item) { if (value.tenantId !== this.tenantId) throw new ItemError("denied", "条目不属于当前事务租户"); }
 }
+type Action = typeof HTTP[keyof typeof HTTP];
 export interface PostgresAuthority<Tx extends SqlTransaction> {
-  authorize(tx: Tx, request: ExecutionRequest): Promise<ItemAccess & { revalidate(): Promise<void> }>;
+  authorize(tx: Tx, principal: CorePrincipal, action: Action): Promise<{
+    context: Omit<CoreActionContext<ItemRepository>, "transaction">;
+    authorizeNew(): Promise<void>;
+    revalidate(): Promise<void>;
+  }>;
   audit(tx: Tx, receipt: StoredReceipt): Promise<void>;
 }
 export function createPostgresExecution<Tx extends SqlTransaction>(database: SqlClient<Tx>, authority: PostgresAuthority<Tx>): ItemExecution {
-  return { run: (request, work) => database.$transaction(async tx => {
-    const access = await authority.authorize(tx, request);
-    if (access.tenantId !== request.principal.tenantId || access.userId !== request.principal.subjectId)
+  return { run: (principal, descriptor, work) => database.$transaction(async tx => {
+    const action = HTTP[descriptor.actionId as keyof typeof HTTP];
+    if (!principal || principal.audience !== "operator" || !IdSchema.safeParse(principal.tenantId).success
+      || !IdSchema.safeParse(principal.subjectId).success || !action || action !== descriptor)
+      throw new ItemError("denied", "条目仅供获权租户成员使用");
+    const { context, authorizeNew, revalidate } = await authority.authorize(tx, principal, action);
+    if (context.coreId !== CORE_ID || context.tenantId !== principal.tenantId || context.actorId !== principal.subjectId)
       throw new ItemError("denied", "原身份与事务主体不一致");
-    const store = new Repository(tx, access.tenantId, receipt => authority.audit(tx, receipt));
-    if (request.permission !== "read") await store.lock();
-    const result = await work(store, access); await access.revalidate(); return result;
+    const store = new Repository(tx, context.tenantId, context.actorId, authorizeNew, receipt => authority.audit(tx, receipt));
+    if (action.policy.sideEffect === "commit") await store.lock();
+    const result = await work(Object.freeze({ ...context, transaction: store }));
+    await revalidate();
+    return result;
   }, { isolationLevel: "ReadCommitted" }) };
 }
 

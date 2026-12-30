@@ -30,7 +30,7 @@ export type ListQuery = z.infer<typeof ListQuerySchema>;
 export type Receipt = z.infer<typeof ReceiptSchema>;
 export type Permission = "read" | "create" | "update" | "archive";
 export class ItemError extends Error {
-  constructor(readonly code: "denied" | "not_found" | "revision_conflict" | "state_conflict" | "operation_conflict", message: string) {
+  constructor(readonly code: "denied" | "not_found" | "revision_conflict" | "state_conflict", message: string) {
     super(message); this.name = "ItemError";
   }
 }

@@ -1,6 +1,8 @@
 /** 当前绑定与业务就绪由真实宿主提供；没有权威时不可用，注册不创建绑定或授予角色。 */
 import { isCoreVersionSupported, type CoreBinding, type CoreScopeRequest, type CoreServerContribution } from "@rental-os/core-contracts";
-import { CORE_ID, CORE_VERSION, DATA_READABLE } from "./contracts";
+import { coreResourceServer } from "@rental-os/core-contracts/server-sdk";
+import { CORE_ID, DATA_READABLE } from "./contracts";
+import { items } from "./http";
 
 export interface ScopeAuthority {
   resolveAuthorizedBinding(request: CoreScopeRequest): Promise<CoreBinding | undefined>;
@@ -8,8 +10,7 @@ export interface ScopeAuthority {
   assessRemoval?: CoreServerContribution["assessRemoval"];
 }
 export function createServer(authority: ScopeAuthority): CoreServerContribution {
-  return {
-    coreId: CORE_ID, implementationVersion: CORE_VERSION,
+  return coreResourceServer(items, {
     async resolveScope(request) {
       if (request.scope.coreId !== CORE_ID || request.scope.tenantId !== request.principal.tenantId
         || request.scope.container || request.principal.audience !== "operator") return { status: "denied" };
@@ -27,5 +28,5 @@ export function createServer(authority: ScopeAuthority): CoreServerContribution 
       return authority.readReadiness(binding);
     },
     ...(authority?.assessRemoval ? { assessRemoval: authority.assessRemoval.bind(authority) } : {})
-  };
+  });
 }
