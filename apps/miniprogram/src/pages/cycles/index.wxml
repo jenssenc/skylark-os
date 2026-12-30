@@ -50,8 +50,9 @@
       <view wx:if="{{confirmExpired}}" class="note">原办理截止已过或缺少截止依据，请联系门店重新核对原报价。</view>
       <view wx:if="{{canConfirm}}" class="card"><view class="note">确认时重新核对原报价、资格和资源，并沿原流程建立租赁订单。</view>
         <checkbox-group bindchange="onAccept"><label class="check"><checkbox value="terms" checked="{{accepted}}" disabled="{{busy || pending}}" />我已核对并接受原条款、租期与报价金额</label>
+          <label wx:if="{{detail.enterprisePayer}}" class="check"><checkbox value="enterprise" checked="{{acceptedEnterprise}}" disabled="{{busy || pending}}" />我确认本协议由以下企业签约并付款 · {{detail.enterprisePayer}}</label>
           <label wx:if="{{wholePeriod}}" class="check"><checkbox value="whole" checked="{{acceptedWhole}}" disabled="{{busy || pending}}" />我明确接受不足整期也按整期收费</label></checkbox-group>
-        <button class="btn btn--primary" loading="{{busy}}" disabled="{{busy || pending || !accepted || wholePeriod && !acceptedWhole}}" bindtap="onConfirm">确认协议并建立原订单</button>
+        <button class="btn btn--primary" loading="{{busy}}" disabled="{{busy || pending || !accepted || wholePeriod && !acceptedWhole || detail.enterprisePayer && !acceptedEnterprise}}" bindtap="onConfirm">确认协议并建立原订单</button>
       </view>
     </block>
     <view wx:for="{{rows}}" wx:key="id" class="card"><view class="subtitle">{{item.title}}</view><text selectable="true">{{item.text}}</text>

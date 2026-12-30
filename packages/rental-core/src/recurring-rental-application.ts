@@ -2,22 +2,45 @@
 import { ConflictException, ForbiddenException, HttpException, ServiceUnavailableException } from "@nestjs/common";
 import { CoreAccessError } from "@rental-os/core-host";
 import { randomUUID } from "node:crypto";
-import { sqltag as sql } from "@prisma/client/runtime/library";
+import { join, sqltag as sql } from "@prisma/client/runtime/library";
 import { postgresUtc } from "./postgres-utc";
 import type { RentalIndustryEntitlement } from "./industry-entitlements";
 import { cycleClock, cycleQuote, type CycleSources, type CycleTx } from "./postgres-recurring-source";
 import { CycleAccess, cycleAllowed, cyclePermit, type CycleActor } from "./recurring-rental-access";
-import { cycleBillView, cycleBilling, cycleReminders, cycleSettlement, type CycleBilling } from "./postgres-recurring-billing";
-import type { RentalCycleBillPage, RentalStaffCycleBillQuery } from "./recurring-rental";
+import { cycleBillView, cycleBilling, cycleCloseout, cycleReminders, cycleSettlement, cycleStatementHeaders, enterpriseCycleBilling, type CycleBilling } from "./postgres-recurring-billing";
+import { EnterpriseReaderAuditService } from "./postgres-enterprise-reader-audit";
+import { EnterpriseOrderReaderService } from "./postgres-enterprise-orders";
+import type { RentalEnterpriseCycleBillPage, RentalEnterpriseCycleBillQuery } from "./recurring-rental";
+import type { RentalCycleBillPage, RentalStaffCycleBillQuery, RentalCycleCorrectInput } from "./recurring-rental";
 import { prepareCycleRenewal } from "./postgres-recurring-renewal";
 import { cycleProgress } from "./postgres-recurring-progress";
 import type { RentalCycleRenewalInput, RentalCycleRenewalQuery } from "./recurring-rental";
 import { sumMoney } from "./money";
-import { CycleStore, cycleKey, cycleConflict, checkCyclePlan, cycleSummary, type AgreementRow } from "./postgres-recurring-rental";
+import { CycleStore, cycleKey, cycleConflict, cycleRejected, checkCyclePlan, cycleSummary, type AgreementRow } from "./postgres-recurring-rental";
 import { partnerCycleSupply } from "./postgres-partner-supply";
 import { CYCLE_BILL, CYCLE_CONTACT, CYCLE_MANAGE, CYCLE_RECONCILE, type RentalCycleContactInput, type RentalCycleAllocateInput, type RentalCycleAgreement, type RentalCycleConfirmInput,
   type RentalCycleDraftInput, type RentalCycleIssueInput, type RentalCycleListQuery, type RentalCycleOriginal,
   type RentalCyclePage, type RentalCycleReceipt, type RentalCycleTerms, type RentalCycleWithdrawInput } from "./recurring-rental";
+
+function billWindow({after,dueFrom,dueBefore}:RentalEnterpriseCycleBillQuery | RentalStaffCycleBillQuery) {
+  return sql`${dueFrom?sql`AND b."dueAt">=${postgresUtc(new Date(dueFrom))}`:sql``}
+    ${dueBefore?sql`AND b."dueAt"<${postgresUtc(new Date(dueBefore))}`:sql``}
+    ${after?sql`AND (b."dueAt",b.id)>(${postgresUtc(new Date(after.dueAt))},${after.billId})`:sql``}`;
+}
+
+// 原企业回款/冲销先逐单锁定，再锁授信账户。按应付时刻边读边取锁会和跨单回款互等。
+// 只锁本页受权的企业付款单；多企业的后台页也按付款方顺序核账，展示顺序始终沿原游标。
+async function lockBillOrders(tx:CycleTx,actor:CycleActor,ids:string[]) {
+  const orders=[...new Set(ids)];
+  if (!orders.length) return [];
+  const locked=await tx.$queryRaw<Array<{id:string;payer:string}>>(sql`
+    SELECT id,"payerSubjectCustomerId" AS payer FROM rental_orders
+    WHERE "tenantId"=${actor.tenantId} AND "workspaceId"=${actor.workspaceId} AND id IN (${join(orders)})
+      AND "payerSubjectCustomerId"="contractSubjectCustomerId" AND "membershipSnapshot"->'enterpriseContractAndPayer'='true'::jsonb
+    ORDER BY id COLLATE "C" FOR UPDATE`);
+  if (locked.length!==orders.length) throw cycleConflict();
+  return locked.sort((a,b)=>a.payer<b.payer?-1:a.payer>b.payer?1:0);
+}
 
 export class RecurringRentalApplication {
   private readonly access: CycleAccess;
@@ -33,6 +56,7 @@ export class RecurringRentalApplication {
   private async previous(tx: CycleTx, actor: CycleActor, operationId: string, request: object) {
     const prior = await this.store.original(tx,actor,operationId,request);
     if (prior?.state === "unknown") throw cycleConflict();
+    if (prior?.state === "rejected") throw cycleRejected(prior);
     return prior;
   }
   list(actor: CycleActor, input: RentalCycleListQuery): Promise<RentalCyclePage> {
@@ -50,7 +74,7 @@ export class RecurringRentalApplication {
     if (actor.client ? input.customerId!==undefined : !cycleAllowed(actor,"rental-os:finance:view"))
       throw new ForbiddenException("周期账单仅供本人或当前财务可见范围核对");
     return this.access.run(actor,async tx=>{
-      const at=await cycleClock(tx), {after,dueFrom,dueBefore,locationId,agreementId,customerId}=input;
+      const at=await cycleClock(tx), {locationId,agreementId,customerId}=input;
       // 先按账单日索引读有界区间，再按同一快照的原资金做状态筛选。不能把未核销或回包未知当欠费。
       const limit=12;
       const candidates=await tx.$queryRaw<Array<{agreementId:string;billId:string;dueAt:Date;sequence:number}>>(sql`
@@ -60,18 +84,37 @@ export class RecurringRentalApplication {
           ${agreementId?sql`AND a.id=${agreementId}`:sql``}
           ${customerId?sql`AND a."customerId"=${customerId}`:sql``}
           ${locationId?sql`AND a."locationId"=${locationId}`:sql``}
-          ${dueFrom?sql`AND b."dueAt">=${postgresUtc(new Date(dueFrom))}`:sql``}
-          ${dueBefore?sql`AND b."dueAt"<${postgresUtc(new Date(dueBefore))}`:sql``}
-          ${after?sql`AND (b."dueAt",b.id)>(${postgresUtc(new Date(after.dueAt))},${after.billId})`:sql``}
+          ${billWindow(input)}
         ORDER BY b."dueAt",b.id LIMIT ${limit+1}`);
       const checked=new Map<string,{agreement:AgreementRow;state:CycleBilling}>();
+      const headers=new Map<string,{agreement:AgreementRow;bills:RentalCycleAgreement["bills"]}>();
       const page:RentalCycleBillPage={observedAt:at.toISOString(),items:[]};
-      for (const key of candidates.slice(0,limit)) {
-        let entry=checked.get(key.agreementId);
+      const selected=candidates.slice(0,limit), corporate=new Map<string,AgreementRow>();
+      for (const id of new Set(selected.map(k=>k.agreementId))) {
+        const agreement=await this.store.get(tx,actor,id);
+        if (!agreement.orderId || agreement.status!=="active") throw cycleConflict();
+        if (!agreement.plan.enterprisePayer) checked.set(id,{agreement,state:await cycleBilling(tx,this.store,actor,agreement,false)});
+        else if (actor.client) headers.set(id,{agreement,...await cycleStatementHeaders(tx,this.store,actor,agreement)});
+        else {
+          if (corporate.has(agreement.orderId)) throw cycleConflict();
+          corporate.set(agreement.orderId,agreement);
+        }
+      }
+      for (const order of await lockBillOrders(tx,actor,[...corporate.keys()])) {
+        const agreement=corporate.get(order.id)!;
+        checked.set(agreement.id,{agreement,state:await cycleBilling(tx,this.store,actor,agreement,false)});
+      }
+      for (const key of selected) {
+        const entry=checked.get(key.agreementId);
         if (!entry) {
-          const agreement=await this.store.get(tx,actor,key.agreementId);
-          entry={agreement,state:await cycleBilling(tx,this.store,actor,agreement,false)};
-          checked.set(key.agreementId,entry);
+          const {agreement,bills}=headers.get(key.agreementId)!;
+          const bill=bills[key.sequence-1], period=agreement.plan.periods[key.sequence-1];
+          if (!period || !bill || bill.billId!==key.billId || bill.dueAt!==key.dueAt.toISOString() || !agreement.orderId) throw cycleConflict();
+          if (input.collection && input.collection!=="unknown" || input.overdue!==undefined) continue;
+          const {allocations:_,...view}=bill;
+          page.items.push({...view,agreementId:agreement.id,revision:agreement.revision,planHash:agreement.planHash,
+            orderId:agreement.orderId,locationId:agreement.locationId,currency:agreement.plan.currency,startAt:period.startAt,endAt:period.endAt});
+          continue;
         }
         const {agreement,state}=entry, bill=state.issued[key.sequence-1];
         if (!bill || bill.id!==key.billId || bill.dueAt.getTime()!==key.dueAt.getTime()) throw cycleConflict();
@@ -88,10 +131,81 @@ export class RecurringRentalApplication {
       return page;
     });
   }
+  /** 企业财务按原付款单分页，不借普通客户的本人范围读同事的协议和个人收款明细。 */
+  async enterpriseBills(actor:CycleActor,input:RentalEnterpriseCycleBillQuery):Promise<RentalEnterpriseCycleBillPage> {
+    const {client,tenantId,workspaceId}=actor, {corporateCustomerId,orderId}=input;
+    if (!client) throw new ForbiddenException("企业财务须从企业客户入口核对");
+    const authority=this.sources.customers.enterpriseAccess;
+    const requireGrant=async(tx:CycleTx)=>{
+      const grant=await authority.requireWorkspaceAction(client,corporateCustomerId,"finance:read",tx);
+      if (!grant.actions.includes("orders:read")) throw new ForbiddenException("缺少企业订单查看权限");
+      return grant;
+    };
+    const {page,membershipId,orders}=await this.access.run(actor,async tx=>{
+      const grant=await requireGrant(tx), at=await cycleClock(tx), limit=12;
+      const page:RentalEnterpriseCycleBillPage={corporateCustomerId,workspaceId,permissionRevision:grant.permissionRevision,
+        observedAt:at.toISOString(),items:[]};
+      const keys=await tx.$queryRaw<Array<{billId:string;agreementId:string;orderId:string;sequence:number;dueAt:Date}>>(sql`
+        SELECT b.id AS "billId",b."agreementId",b."orderId",b.sequence,b."dueAt" FROM rental_cycle_bills b
+        JOIN rental_cycle_agreements a ON a."tenantId"=b."tenantId" AND a."workspaceId"=b."workspaceId"
+          AND a.id=b."agreementId" AND a."orderId"=b."orderId" AND a.status='active'
+        JOIN rental_orders o ON o."tenantId"=b."tenantId" AND o."workspaceId"=b."workspaceId" AND o.id=b."orderId"
+        WHERE b."tenantId"=${tenantId} AND b."workspaceId"=${workspaceId} AND o."contractSubjectCustomerId"=${corporateCustomerId}
+          AND o."payerSubjectCustomerId"=${corporateCustomerId} ${orderId?sql`AND b."orderId"=${orderId}`:sql``}
+          ${billWindow(input)} ORDER BY b."dueAt",b.id LIMIT ${limit+1}`);
+      const orders=new Map<string,RentalEnterpriseCycleBillPage["items"]>();
+      const checked=new Map<string,CycleBilling>();
+      const selected=keys.slice(0,limit);
+      await lockBillOrders(tx,actor,selected.map(k=>k.orderId));
+      for (const key of selected) {
+        let state=checked.get(key.agreementId);
+        if (!state) {
+          const observed=await enterpriseCycleBilling(tx,this.store,actor,corporateCustomerId,key.orderId,key.agreementId);
+          if (observed.grant.membershipId!==grant.membershipId || observed.grant.permissionRevision!==grant.permissionRevision)
+            throw new ForbiddenException("企业财务授权已变化");
+          state=observed.state;
+          checked.set(key.agreementId,state);
+          if (orders.has(key.orderId)) throw cycleConflict();
+          orders.set(key.orderId,[]);
+        }
+        const bill=state.issued[key.sequence-1];
+        if (!bill || state.orderId!==key.orderId || bill.id!==key.billId || bill.dueAt.getTime()!==key.dueAt.getTime()) throw cycleConflict();
+        const view=cycleBillView(state,bill,at);
+        if (input.collection!==undefined && input.collection!==view.collection || input.overdue!==undefined && input.overdue!==view.overdue) continue;
+        const item={orderId:key.orderId,billId:bill.id,sequence:bill.sequence,currency:bill.currency,
+          startAt:bill.startAt.toISOString(),endAt:bill.endAt.toISOString(),issuedAt:view.issuedAt,dueAt:view.dueAt,
+          amount:view.amount,issuedAmount:view.issuedAmount,collected:view.collected,refunded:view.refunded,corporateApplied:view.corporateApplied,
+          unpaid:view.unpaid,collection:view.collection,overdue:view.overdue,review:state.review};
+        page.items.push(item);
+        orders.get(key.orderId)!.push(item);
+      }
+      if (keys.length>limit) page.next={dueAt:keys[limit-1].dueAt.toISOString(),billId:keys[limit-1].billId};
+      return {page,membershipId:grant.membershipId,orders};
+    });
+    // 审计按原单计数，不在持有客户/授信锁时再开日志事务。最后一单审计完才允许交付整页。
+    const audit=new EnterpriseReaderAuditService(this.sources.database,authority);
+    for (const [id,items] of orders) {
+      const projection={corporateCustomerId,workspaceId,orderId:id,permissionRevision:page.permissionRevision,observedAt:page.observedAt,items};
+      await audit.record(client,corporateCustomerId,"finance.order.read",id,null,1,projection);
+    }
+    return this.access.run(actor,async tx=>{
+      const current=await requireGrant(tx);
+      if (current.membershipId!==membershipId || current.permissionRevision!==page.permissionRevision)
+        throw new ForbiddenException("企业财务授权已变化");
+      const reader=new EnterpriseOrderReaderService(this.sources.database,authority);
+      for (const id of orders.keys()) await reader.assertHistoryOrder(client,corporateCustomerId,id,tx,true);
+      return page;
+    });
+  }
   private async previewIn(tx: CycleTx, actor: CycleActor, terms: RentalCycleTerms) {
     cyclePermit(actor,CYCLE_MANAGE);
     const source = await cycleQuote(this.sources,tx,actor,terms,true);
     await this.access.customer(tx,actor,source.customerId);
+    if (source.corporateId) {
+      if (!cycleAllowed(actor,"rental-os:corporate:view") && !cycleAllowed(actor,"rental-os:corporate:manage"))
+        throw new ForbiddenException("缺少企业客户查看权");
+      await this.access.customer(tx,actor,source.corporateId);
+    }
     return source;
   }
   preview(actor: CycleActor, terms: RentalCycleTerms) {
@@ -142,7 +256,7 @@ export class RecurringRentalApplication {
   async confirm(actor: CycleActor, input: RentalCycleConfirmInput): Promise<RentalCycleReceipt> {
     if (!actor.client || input.acceptTerms !== true) throw new ForbiddenException("须由当前客户本人明确确认协议");
     const { tenantId,workspaceId,userId,client } = actor, { agreementId,operationId } = input;
-    const request = { action:"confirm",input }, orderKey = cycleKey(actor,operationId);
+    const request = { action:"confirm" as const,input }, orderKey = cycleKey(actor,operationId);
     const pending = await this.access.run(actor, async tx => {
       const prior = await this.previous(tx,actor,operationId,request);
       if (prior) return { prior };
@@ -150,21 +264,27 @@ export class RecurringRentalApplication {
       if (row.status !== "draft" || row.planHash !== input.planHash || row.revision !== input.revision) throw cycleConflict();
       if ((row.plan.terms.proration === "whole_period") !== (input.acceptWholePeriod === true))
         throw new ConflictException("整期收费必须单独确认，折算方式不得变更");
+      if (!!row.plan.enterprisePayer !== (input.acceptEnterprisePayer===true))
+        throw new ConflictException("企业合同与付款主体须由本人另行确认，不能改变原付款选择");
       return { quoteId:row.quoteId };
     });
     if (pending.prior) return pending.prior;
     const { quoteId } = pending;
     let expectedId: string | undefined;
+    let supplyRefusal: ConflictException | undefined;
     const submit = () => this.sources.client.api.createOrder(client,{quoteId},{headers:{"idempotency-key":orderKey}},undefined,{
       begin: async (tx,binding) => {
         if (binding.tenantId !== tenantId || binding.workspaceId !== workspaceId || binding.idempotencyKey !== orderKey
           || binding.request.quoteId !== quoteId || binding.request.customerId !== userId || binding.request.customerType !== "personal"
-          || binding.request.bookingIdentity?.enterpriseContractAndPayer) throw cycleConflict();
+          || !!binding.request.bookingIdentity?.enterpriseContractAndPayer!==(input.acceptEnterprisePayer===true)) throw cycleConflict();
         const check = await this.access.enter(tx,actor);
         const row = await this.store.get(tx,actor,agreementId,input);
+        // 本人锁外的预检与建单间可能已有同号拒绝落账，不能让迟到请求重新执行。
+        if (await this.previous(tx,actor,operationId,request)) throw cycleConflict();
         if (row.status !== "draft" || row.quoteId !== quoteId) throw cycleConflict();
         const source = await cycleQuote(this.sources,tx,actor,row.plan.terms,true,row.plan);
-        if (source.plan.planHash !== input.planHash || source.customerId !== userId) throw cycleConflict();
+        if (source.plan.planHash !== input.planHash || source.customerId !== userId
+          || source.corporateId && source.corporateId!==binding.request.bookingIdentity?.corporateCustomerId) throw cycleConflict();
         return { revalidate: async () => {
           // 原预占、券、资格、容量与建单幂等已写入同一未提交事务。只接收本次原键，不按最新订单猜测。
           const created = await cycleQuote(this.sources,tx,actor,row.plan.terms,false,row.plan);
@@ -178,7 +298,12 @@ export class RecurringRentalApplication {
             || order.fulfillmentLocationId !== row.locationId || order.finalPayableAmount == null
             || Number(order.finalPayableAmount) !== row.plan.payable) throw cycleConflict();
           // 持有原本人会话、租户与预占锁。由合作域按同一有限区间核自有和外部供给，不能靠自报权属放行。
-          const supply = await partnerCycleSupply(tx,{tenantId,workspaceId},orderId,order.startAt,order.endAt,this.entitlement);
+          const supply = await partnerCycleSupply(tx,{tenantId,workspaceId},orderId,order.startAt,order.endAt,this.entitlement)
+            .catch(error=>{
+              // 只记下本次供给门禁明确拒绝的异常实例；原事务必须退出，不能留下任何建单或预占。
+              if (error instanceof ConflictException) supplyRefusal=error;
+              throw error;
+            });
           const at = await cycleClock(tx);
           const deadline = new Date(Math.min(Date.parse(row.plan.expiresAt),order.startAt.getTime()));
           if (at < order.createdAt || at >= deadline) throw cycleConflict();
@@ -201,10 +326,29 @@ export class RecurringRentalApplication {
       || error instanceof CoreAccessError && error.code==="denied";
     const unknown = () => new ServiceUnavailableException({state:"unknown",operationId,retryable:false,
       message:"协议确认结果尚未核齐，请保留原操作号只读核对"});
-    const result=await submit().catch((error:unknown) => {
+    const result=await submit().catch(async (error:unknown) => {
+      if (supplyRefusal && error===supplyRefusal && !expectedId) {
+        // 重新取得本人和原协议锁。无原消费只是附加条件，超时、并发冲突和旧号未见不进入此分支。
+        const decision=await this.access.run(actor,async tx=>{
+          const prior=await this.previous(tx,actor,operationId,request);
+          if (prior) return prior;
+          const row=await this.store.get(tx,actor,agreementId,input);
+          if (row.status!=="draft" || row.quoteId!==quoteId) throw cycleConflict();
+          const [unused]=await tx.$queryRaw<{id:string}[]>(sql`SELECT q.id FROM rental_quotes q
+            WHERE q."tenantId"=${tenantId} AND q."workspaceId"=${workspaceId} AND q.id=${quoteId}
+              AND q."consumedAt" IS NULL AND q."consumedOrderId" IS NULL AND q.request->>'customerId'=${userId}
+              AND NOT EXISTS (SELECT 1 FROM rental_orders o WHERE o."tenantId"=q."tenantId" AND o."workspaceId"=q."workspaceId"
+                AND o."quoteId"=q.id) FOR SHARE OF q`);
+          if (!unused) throw cycleConflict();
+          return this.store.refuse(tx,actor,row,{...request,reason:"supply_not_approved"});
+        },false,true);
+        if (decision.state==="rejected") throw cycleRejected(decision);
+        return decision;
+      }
       if (!expectedId || denied(error)) throw error;
       return undefined;
     });
+    if (result && "state" in result) return result;
     if (result && expectedId && expectedId!==result.order.id) throw unknown();
     expectedId ??=result?.order.id;
     if (!expectedId) throw unknown();
@@ -220,6 +364,7 @@ export class RecurringRentalApplication {
   private async prepareRenewal(tx:CycleTx,actor:CycleActor,input:RentalCycleRenewalQuery) {
     if (!actor.client) throw new ForbiddenException("请由本人办理续约");
     const row=await this.store.get(tx,actor,input.agreementId,input);
+    if (row.plan.enterprisePayer) throw new ForbiddenException("企业续租须沿原企业支出与授权办理");
     if ("acceptTerms" in input && (row.plan.terms.proration==="whole_period")!==("acceptWholePeriod" in input && input.acceptWholePeriod===true))
       throw new ConflictException("续约整期收费必须单独确认，折算方式不得变更");
     const current=await cycleBilling(tx,this.store,actor,row,true);
@@ -261,11 +406,18 @@ export class RecurringRentalApplication {
   detail(actor: CycleActor, id: string): Promise<RentalCycleAgreement> {
     return this.access.run(actor,async tx => {
       const row = await this.store.get(tx,actor,id);
+      if (row.status==="active" && row.plan.enterprisePayer && (actor.client || !cycleAllowed(actor,"rental-os:finance:view"))) {
+        const headers=await cycleStatementHeaders(tx,this.store,actor,row);
+        return {...cycleSummary(row),plan:row.plan,observedAt:(await cycleClock(tx)).toISOString(),confirmedAt:row.confirmedAt?.toISOString(),...headers};
+      }
       const state = row.status==="active" ? await cycleBilling(tx,this.store,actor,row,false) : undefined;
       const at = await cycleClock(tx);
       const view: RentalCycleAgreement = { ...cycleSummary(row),plan:row.plan,observedAt:at.toISOString(),bills:[] };
       if (!state) return view;
       const financial = !!actor.client || actor.permissions.some(p=>["*","rental-os:finance:view"].includes(p));
+      if (state.correction) view.correction=state.correction;
+      if (state.pendingCorrection && cycleAllowed(actor,CYCLE_RECONCILE) && cycleAllowed(actor,CYCLE_BILL))
+        view.pendingCorrection=state.pendingCorrection;
       if (financial) view.funding=state.funding;
       view.confirmedAt=row.confirmedAt?.toISOString(); view.orderStatus=state.orderStatus;
       view.renewals=state.renewals;
@@ -279,9 +431,12 @@ export class RecurringRentalApplication {
         if (financial) return bill;
         return {...bill,allocations:[],collected:null,refunded:null,unpaid:null,overdue:null,collection:"unknown" as const};
       });
-      if (financial) view.settlement=cycleSettlement(state,view.bills,at);
+      if (financial) {
+        view.settlement=cycleSettlement(state,view.bills,at);
+        if (state.ending) view.settlement.closeout=await cycleCloseout(tx,actor,row,state,at);
+      }
       const next=state.periods[state.issued.length];
-      if (next && Date.parse(next.issueAt)<=at.getTime() && cycleAllowed(actor,CYCLE_BILL)
+      if (next && (!row.plan.enterprisePayer || state.creditSettlement!==undefined) && Date.parse(next.issueAt)<=at.getTime() && cycleAllowed(actor,CYCLE_BILL)
         && state.review!=="original_changed" && state.review!=="original_cancelled") view.nextIssue=next.sequence;
       view.reminders=cycleReminders(state,view);
       return view;
@@ -295,7 +450,8 @@ export class RecurringRentalApplication {
       if (prior) return prior;
       const row=await this.store.get(tx,actor,input.agreementId,input);
       const state=await cycleBilling(tx,this.store,actor,row,true);
-      if (state.review==="original_changed" || state.review==="original_cancelled") throw cycleConflict();
+      if (state.review==="original_changed" || state.review==="original_cancelled"
+        || row.plan.enterprisePayer && state.creditSettlement===undefined) throw cycleConflict();
       const at=await cycleClock(tx), p=state.periods[state.issued.length];
       if (!p || p.sequence!==input.sequence || Date.parse(p.issueAt)>at.getTime()) throw new ConflictException("未到出账时点或期次已变化");
       const id=randomUUID(), revision=row.revision+1;
@@ -309,24 +465,52 @@ export class RecurringRentalApplication {
         });
     },false,true);
   }
-  contact(actor:CycleActor,input:RentalCycleContactInput) {
-    cyclePermit(actor,CYCLE_CONTACT);
-    const request={action:"contact",input};
+  correct(actor:CycleActor,input:RentalCycleCorrectInput) {
+    cyclePermit(actor,CYCLE_BILL);
+    cyclePermit(actor,CYCLE_RECONCILE);
+    const request={action:"correct",input};
     return this.access.run(actor,async tx=>{
       const prior=await this.previous(tx,actor,input.operationId,request);
       if (prior) return prior;
-      // 原协议锁串行不同操作号；原订单锁内重取资金和待入账事实。只记已发生的沟通，不触发发送。
       const row=await this.store.get(tx,actor,input.agreementId,input);
+      const state=await cycleBilling(tx,this.store,actor,row,true);
+      const pending=state.pendingCorrection,at=await cycleClock(tx);
+      if (!pending || state.correction || input.confirmed!==true || pending.changeId!==input.changeId
+        || pending.sourceHash!==input.sourceHash || at.getTime()<Date.parse(pending.appliedAt)
+        || state.funding.pending || state.pendingRenewal) throw cycleConflict();
+      const {sourceHash, ...change}=pending;
+      // 只追加同一协议的修订与收据。既不改旧账单，也不向原订单重复追加费用、实退或券调整。
+      return this.store.record(tx,actor,request,{state:"committed",action:"correct",operationId:input.operationId,
+        agreementId:row.id,revision:row.revision+1,planHash:row.planHash,orderId:state.orderId,
+        changeId:change.changeId,occurredAt:at.toISOString()},{input,change},async()=>{});
+    },false,true);
+  }
+  async contact(actor:CycleActor,input:RentalCycleContactInput) {
+    cyclePermit(actor,CYCLE_CONTACT);
+    const request={action:"contact" as const,input};
+    const result=await this.access.run(actor,async tx=>{
+      const prior=await this.previous(tx,actor,input.operationId,request);
+      if (prior) return prior;
+      // 原协议锁串行不同操作号；原订单锁内重取资金和待入账事实。只记已发生的沟通，不触发发送。
+      const row=await this.store.get(tx,actor,input.agreementId,"lock");
+      const recorded=await this.previous(tx,actor,input.operationId,request);
+      if (recorded) return recorded;
+      if (input.planHash!==row.planHash || input.revision>row.revision) throw cycleConflict();
       const state=await cycleBilling(tx,this.store,actor,row,true);
       const bill=state.issued.find(b=>b.id===input.billId);
       if (!bill) throw cycleConflict();
       const at=await cycleClock(tx), current=cycleBillView(state,bill,at,true);
+      const reason=input.revision!==row.revision?"revision_changed":current.collection==="settled"?"bill_settled":
+        state.contacts.has(bill.id)?"already_contacted":undefined;
+      if (reason) return this.store.refuse(tx,actor,row,{...request,reason});
       if (!current.contactReminderId || current.contactReminderId!==input.reminderId || !current.overdue || !current.unpaid)
         throw new ConflictException("本期欠款、跟进记录或收款依据已变化，请核对原账单");
       return this.store.record(tx,actor,request,{state:"committed",action:"contact",agreementId:row.id,revision:row.revision+1,
         planHash:row.planHash,operationId:input.operationId,orderId:state.orderId,billId:bill.id,sequence:bill.sequence,occurredAt:at.toISOString()},
         {input,unpaidAtContact:current.unpaid},async()=>{});
     },false,true);
+    if (result.state==="rejected") throw cycleRejected(result);
+    return result;
   }
   allocate(actor:CycleActor,input:RentalCycleAllocateInput) {
     cyclePermit(actor,CYCLE_RECONCILE);
@@ -338,16 +522,16 @@ export class RecurringRentalApplication {
       const state=await cycleBilling(tx,this.store,actor,row,true);
       const source=state.sources.get(input.sourceId), bill=state.issued.find(b=>b.id===input.billId), at=await cycleClock(tx);
       if (!source || !bill || source.sourceHash!==input.sourceHash || source.remaining<input.amount || state.funding.pending
-        || (source.kind==="payment" && (state.review==="original_cancelled" || state.review==="original_changed"))
+        || source.reversedAt || (source.kind!=="refund" && (state.review==="original_cancelled" || state.review==="original_changed"))
         || Date.parse(source.occurredAt)>at.getTime()) throw cycleConflict();
       const current=cycleBillView(state,bill,at);
       if (current.allocations.some(a=>a.sourceId===source.sourceId) || current.collected===null || current.refunded===null)
         throw cycleConflict();
-      const net=sumMoney([current.collected,-current.refunded]);
+      const net=sumMoney([current.collected,current.corporateApplied ?? 0,-current.refunded]);
       if (source.kind==="refund" && (!source.paymentSourceId ||
         (state.appliedPayments.get(bill.id)?.get(source.paymentSourceId) ?? 0)<input.amount))
         throw new ConflictException("退款必须对应本期已核销的同一笔原收款，且不得超过其剩余分配额");
-      if ((source.kind==="payment" ? sumMoney([current.amount,-net]) : net)<input.amount)
+      if ((source.kind!=="refund" ? sumMoney([current.amount,-net]) : net)<input.amount)
         throw new ConflictException("分配金额超过本期剩余租金或已收金额");
       const id=randomUUID(), revision=row.revision+1;
       return this.store.record(tx,actor,request,{state:"committed",action:"allocate",operationId:input.operationId,

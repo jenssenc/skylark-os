@@ -1,9 +1,9 @@
 /** 员工业务客户端入口。宿主端口与调用链见同目录 README.md。 */
 export { createRentalStaffMiniProgramWaitlistApi as createRentalStaffWaitlistApi } from "../waitlist";
 export type * from "../../src/waitlist";
-export { createRentalStaffCycleApi } from "../recurring-rental";
+export { createRentalStaffCycleApi, matchesCycleRefusal } from "../recurring-rental";
 export { cycleQuoteBreakdown, cycleQuoteText } from "../cycle-pricing";
-export { cycleBalance, cycleBalanceText } from "../cycle-balance";
+export { cycleBalance, cycleBalanceText, cycleCashLabel } from "../cycle-balance";
 export type * from "../../src/recurring-rental";
 export { canArrangePreventive, createRentalStaffPreventiveApi, matchesPreventiveWork, preventiveArrangementTarget,
   preventiveProjectComplete } from "../preventive-maintenance";

@@ -1,6 +1,6 @@
 /** 员工按当前地点核对原周期协议、账单与原单。本人确认保留在客户侧，财务字段按原投影展示。 */
 import type { RentalCycleAgreement, RentalCyclePeriod } from "@rental-os/rental-core/clients/staff";
-import { cycleBalanceText, cycleQuoteText } from "@rental-os/rental-core/clients/staff";
+import { cycleBalanceText, cycleCashLabel, cycleQuoteText } from "@rental-os/rental-core/clients/staff";
 import { canReadCycles, cycles } from "../../api/cycles";
 import { contextEvents, currentLocation, loadContext } from "../../core/context";
 import { describeError } from "../../core/errors";
@@ -86,6 +86,10 @@ Page({
     this.setData({ loaded: true, title: statuses[view.status], orderId: view.orderId ?? "", canOrder: can("rental-os:order:view"),
       review: view.review ? reviews[view.review] : "",
       facts: ["协议编号 " + view.agreementId, "原协议修订 " + view.revision, "核对时点 " + at(view.observedAt), "营业时区 " + plan.timeZone,
+        ...(plan.enterprisePayer ? ["企业合同及付款主体 " + plan.enterprisePayer.name + " · " + plan.enterprisePayer.noticeVersion] : []),
+        ...(view.correction ? ["原变更编号 " + view.correction.changeId + " · 更正于 " + at(view.correction.recordedAt),
+          "更正前后租金 " + money(view.correction.originalRent) + " → " + money(view.correction.revisedRent),
+          ...view.correction.periods.map(row => "期次 " + row.sequence + " · " + money(row.originalAmount) + " → " + money(row.amount))] : []),
         "原报价 " + plan.quoteNo + " · " + view.quoteId, "原报价有效至 " + at(plan.expiresAt),
         "原协议租期 " + at(plan.startAt) + " 至 " + at(plan.endAt), "原领取地点 " + plan.locationId,
         ...(view.confirmedAt ? ["客户确认时间 " + at(view.confirmedAt)] : []),
@@ -110,9 +114,11 @@ Page({
         periods: periods(row.periods, row.currency) })),
       bills: view.bills.map(row => ({ id: row.billId, title: "期次 " + row.sequence + " · " + collections[row.collection],
         text: ["账单编号 " + row.billId, "出账时点 " + at(row.issuedAt), "应付时点 " + at(row.dueAt), "本期租金 " + money(row.amount),
+          ...(row.issuedAmount == null ? [] : ["原出账金额 " + money(row.issuedAmount)]),
+          ...(row.corporateApplied == null ? [] : ["本期企业净核销 " + money(row.corporateApplied)]),
           "本期已核收款 " + money(row.collected), "本期已核退款 " + money(row.refunded), "本期未付 " + money(row.unpaid),
           row.overdue == null ? "逾期待核" : row.overdue ? "已逾期" : "截至时点未逾期",
-          ...row.allocations.map(item => "原款 " + item.sourceId + " · " + (item.kind === "payment" ? "收款 " : "退款 ") + money(item.amount)
+          ...row.allocations.map(item => "原款 " + item.sourceId + " · " + cycleCashLabel(item, at) + " " + money(item.amount)
             + " · 归属编号 " + item.allocationId + " · 登记于 " + at(item.allocatedAt))].join("\n") }))
     });
   },

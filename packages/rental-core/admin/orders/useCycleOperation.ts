@@ -1,14 +1,14 @@
 /** 周期协议沿正式员工 SDK 和宿主原操作日志办理。断线只读原号，客户确认由本人端独立完成。 */
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useLocale } from "@rental-os/platform-admin/locale";
-import { createRentalStaffCycleApi, type RentalCycleOriginal, type RentalCycleReceipt } from "@rental-os/rental-core/clients/staff";
+import { createRentalStaffCycleApi, matchesCycleRefusal, type RentalCycleOriginal, type RentalCycleReceipt } from "@rental-os/rental-core/clients/staff";
 import { CYCLE_BILL, CYCLE_CONTACT, CYCLE_MANAGE, CYCLE_RECONCILE, CYCLE_VIEW } from "@rental-os/rental-core";
 import { rentalOrderSessionIdentity, rentalOrderSessionScope, useRentalOrderContext } from "./page-context";
 
-export type CycleAction = Extract<RentalCycleReceipt["action"], "draft" | "withdraw" | "issue" | "allocate" | "contact">;
+export type CycleAction = Extract<RentalCycleReceipt["action"], "draft" | "withdraw" | "issue" | "allocate" | "contact" | "correct">;
 export type CycleReference = { action: CycleAction; operationId: string; planHash: string;
-  agreementId?: string; revision?: number; sequence?: number; billId?: string };
-const actions: CycleAction[] = ["draft", "withdraw", "issue", "allocate", "contact"];
+  agreementId?: string; revision?: number; sequence?: number; billId?: string; changeId?: string };
+const actions: CycleAction[] = ["draft", "withdraw", "issue", "allocate", "contact", "correct"];
 export const cycleId = (id: unknown): id is string => typeof id === "string" && /^[A-Za-z0-9_.:-]{1,191}$/u.test(id);
 function parse(value: unknown): CycleReference | null {
   const ref = value as CycleReference | null;
@@ -18,6 +18,7 @@ function parse(value: unknown): CycleReference | null {
   if (!cycleId(ref.agreementId) || !Number.isSafeInteger(ref.revision) || !ref.revision || ref.revision < 1) return null;
   if (ref.action === "issue") return Object.keys(ref).length === 6 && Number.isSafeInteger(ref.sequence) && !!ref.sequence && ref.sequence > 0 ? ref : null;
   if (ref.action === "allocate" || ref.action === "contact") return Object.keys(ref).length === 6 && cycleId(ref.billId) ? ref : null;
+  if (ref.action === "correct") return Object.keys(ref).length === 6 && cycleId(ref.changeId) ? ref : null;
   return Object.keys(ref).length === 5 ? ref : null;
 }
 
@@ -41,9 +42,9 @@ export function useCycleOperation(scope: string, onDenied: () => void) {
       || rentalOrderSessionIdentity(current, runtime.currentSessionEpoch()) !== scope) return false;
     const required = [CYCLE_VIEW, "rental-os:order:view", "rental-os:member:view"];
     if (action === "draft" || action === "withdraw") required.push(CYCLE_MANAGE, "rental-os:order:operate");
-    if (action === "issue" || action === "allocate") required.push(action === "issue" ? CYCLE_BILL : CYCLE_RECONCILE,
-      "rental-os:finance:view", "rental-os:order:settle");
-    if (action === "allocate") required.push("rental-os:finance:reconcile");
+    if (action === "issue" || action === "allocate" || action === "correct") required.push("rental-os:finance:view", "rental-os:order:settle");
+    if (action === "issue" || action === "correct") required.push(CYCLE_BILL);
+    if (action === "allocate" || action === "correct") required.push(CYCLE_RECONCILE, "rental-os:finance:reconcile");
     if (action === "contact") required.push(CYCLE_CONTACT, "rental-os:finance:view", "rental-os:order:operate");
     return required.every(code => current.hasPermission(code));
   };
@@ -89,11 +90,18 @@ export function useCycleOperation(scope: string, onDenied: () => void) {
         if (submission) { submission.check(); references.retain(storage, key, ref); redraw(n => n + 1); }
         const result = await protect(() => submission ? submission.send() : api.original(ref.operationId));
         check(ref.action);
+        if (ref.action === "contact" && result.state === "rejected" && result.action === "contact"
+          && matchesCycleRefusal(result, { ...ref, action: "contact", agreementId: ref.agreementId!, revision: ref.revision!, billId: ref.billId! })) {
+          references.clear(storage, key, ref);
+          throw new Error(t({ revision_changed: "原协议修订已变化，未登记此次沟通。", bill_settled: "账单已结清，未登记此次沟通。",
+            already_contacted: "本期已有沟通记录，未重复登记。" }[result.reason]));
+        }
         if (result.state !== "committed" || result.operationId !== ref.operationId || result.action !== ref.action
           || !cycleId(result.agreementId) || result.planHash !== ref.planHash
           || result.revision !== (ref.action === "draft" ? 1 : ref.revision! + 1)
           || ref.agreementId && ref.agreementId !== result.agreementId || ref.sequence && ref.sequence !== result.sequence
-          || ref.billId && ref.billId !== result.billId) throw new Error(t("办理结果待核，请查询原操作"));
+          || ref.billId && ref.billId !== result.billId || ref.changeId && ref.changeId !== result.changeId)
+          throw new Error(t("办理结果待核，请查询原操作"));
         references.clear(storage, key, ref);
         return result;
       });

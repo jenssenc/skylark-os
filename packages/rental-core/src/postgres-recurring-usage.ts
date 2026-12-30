@@ -1,0 +1,141 @@
+/** 周期协议只读原取还检查。相同型号、相同字段、同一天都不能证明是同一件、同一轮的计量。 */
+import { BadRequestException, ConflictException } from "@nestjs/common";
+import { sqltag as sql } from "@prisma/client/runtime/library";
+import { z } from "zod";
+import { readFrozenInspectionTemplates } from "./inspection-template-snapshot";
+import { optionalUsageReading, usageDelta } from "./usage-reading";
+import type { RentalCycleProgress, RentalCyclePeriod } from "./recurring-rental";
+import type { WaitlistOrderProgress } from "./waitlist";
+import type { CycleScope, CycleTx } from "./postgres-recurring-source";
+import type { AgreementRow } from "./postgres-recurring-rental";
+
+type Usage=NonNullable<RentalCycleProgress["usage"]>;
+type Templates=ReturnType<typeof readFrozenInspectionTemplates>;
+type Replacement<T>={allocationId:string;templates:T};
+const value=z.number().finite().nonnegative();
+const fieldCode=z.string().min(1).max(191);
+const reading=z.object({fieldCode,current:value,baseline:value.optional(),delta:value.optional()});
+const correction=z.object({id:z.string().min(1),fieldCode,from:value,to:value,correctedAt:z.string().datetime({offset:true})});
+const observation=z.object({readings:z.array(reading).max(100),corrections:z.array(correction).max(100),originals:z.record(z.unknown())});
+interface Inspection {
+  id:string;revision:number;at:Date;stage:string;templateId:string;code:string;version:string;
+  originals:unknown;readings:unknown;corrections:unknown;baselineId:string|null;
+  allocationId:string|null;receiptId:string|null;exchangeId:string|null;
+}
+
+// 更正只追加，当前值必须由原始观察沿原修正链得到；未知/换表不转为零消耗。
+function validReading(row:Inspection,code:string,cutoff:number) {
+  const parsed=observation.safeParse(row).data;
+  if (!parsed || !Number.isSafeInteger(row.revision) || row.revision<=parsed.corrections.length
+    || !Number.isFinite(row.at.getTime()) || row.at.getTime()>cutoff || !Object.hasOwn(parsed.originals,code)) return;
+  const matches=parsed.readings.filter(r=>r.fieldCode===code);
+  if (matches.length!==1) return;
+  const changes=parsed.corrections.filter(c=>c.fieldCode===code);
+  let previous=row.at.getTime(),current:number|undefined;
+  try { current=optionalUsageReading(parsed.originals[code],"原检查读数"); }
+  catch (error) { if (error instanceof BadRequestException) return; throw error; }
+  if (current===undefined || new Set(changes.map(c=>c.id)).size!==changes.length) return;
+  for (const change of changes) {
+    const at=Date.parse(change.correctedAt);
+    if (!Number.isFinite(at) || at<previous || at>cutoff || change.from!==current || change.to===current) return;
+    current=change.to;previous=at;
+  }
+  if (current!==matches[0].current) return;
+  return {...matches[0],corrected:changes.length>0};
+}
+
+/** 同一协议快照批读。只取已冻结计量字段，返回的检查必须和实收入库行一起指向原分配。 */
+export async function cycleUsage(tx:CycleTx,{tenantId,workspaceId}:CycleScope,row:AgreementRow,
+  facts:WaitlistOrderProgress,periods:readonly RentalCyclePeriod[],
+  replacements:ReadonlyMap<string,Replacement<unknown> & {category:string|null}>):Promise<Usage|undefined> {
+  const {orderId,customerId,quoteId}=row;
+  if (!orderId || !facts.pickups.length && !facts.warehouseReceipts.length && !["renting","return_inspection","settling","completed"].includes(facts.status)) return;
+  const result:Usage={state:"incomplete",intervals:[]};
+  const [order]=await tx.$queryRaw<Array<{category:string;templates:unknown}>>(sql`
+    SELECT o."categoryCode" AS category,coalesce(nullif(o."inspectionTemplateSnapshots",'null'::jsonb),q."inspectionTemplateSnapshots") AS templates
+    FROM rental_orders o JOIN rental_quotes q ON q."tenantId"=o."tenantId" AND q."workspaceId"=o."workspaceId"
+      AND q.id=o."quoteId" AND q."consumedOrderId"=o.id AND q."categoryCode"=o."categoryCode"
+      AND q."categoryVersionId" IS NOT DISTINCT FROM o."categoryVersionId"
+    WHERE o."tenantId"=${tenantId} AND o."workspaceId"=${workspaceId} AND o.id=${orderId}
+      AND o."customerId"=${customerId} AND o."quoteId"=${quoteId}`);
+  if (!order) return result;
+  const frozen=(value:unknown)=>readFrozenInspectionTemplates(value,tenantId,order.category).filter(t=>t.enabled);
+  const exchanged=new Map<string,Replacement<Templates>>();
+  let templates:Templates;
+  try {
+    templates=frozen(order.templates);
+    for (const [key,source] of replacements) if (source.category===order.category) {
+      exchanged.set(key,{allocationId:source.allocationId,templates:frozen(source.templates)});
+    }
+  }
+  catch (error) { if (error instanceof ConflictException) return result; throw error; }
+  const all=[...templates,...[...exchanged.values()].flatMap(r=>r.templates)];
+  const metrics=[...new Set(all.flatMap(t=>t.fields.filter(f=>f.usageMetric).map(f=>f.code)))];
+  if (!metrics.length) {
+    if (exchanged.size===replacements.size && row.plan.pricingBasis && !row.plan.pricingBasis.rates.some(r=>r.unit==="usage"))
+      result.state="not_applicable";
+    return result;
+  }
+  if (!facts.pickups.length || !facts.warehouseReceipts.length || metrics.length>100) return result;
+  const records=await tx.$queryRaw<Inspection[]>(sql`
+    SELECT i.id,i.revision,i.stage,i."createdAt" AS at,i."templateId",i."templateCode" AS code,i."templateVersion" AS version,
+      i.results#>>'{__r1InspectionMeta,baselineInspectionId}' AS "baselineId",i.results#>>'{__r1InspectionMeta,exchangeId}' AS "exchangeId",
+      i.results#>'{__r1InspectionMeta,usageReadings}' AS readings,i.results#>'{__r1InspectionMeta,usageCorrections}' AS corrections,
+      (SELECT jsonb_object_agg(k,i.results->k) FROM jsonb_array_elements_text(${JSON.stringify(metrics)}::jsonb) AS keys(k)) AS originals,
+      a.id AS "allocationId",d.id AS "receiptId"
+    FROM rental_inspection_records i LEFT JOIN rental_stock_dispositions d ON i.stage='return' AND d."inspectionId"=i.id
+      AND d."tenantId"=i."tenantId" AND d."workspaceId"=i."workspaceId" AND d."orderId"=i."orderId"
+    LEFT JOIN rental_allocations a ON a."orderId"=i."orderId" AND a."assetId" IS NOT NULL AND a.quantity=1
+      AND (i.stage='pickup' AND (i.id=a.metadata#>>'{pickupReceipt,batchId}' AND a.metadata#>>'{pickupReceipt,basis}' IN ('inspection','carrier_signature')
+          OR a.metadata#>>'{pickupReceipt,basis}'='exchange' AND i.results#>>'{__r1InspectionMeta,exchangeId}'=a.metadata#>>'{pickupReceipt,batchId}'
+            AND i.results#>'{__r1InspectionMeta,pickupItems}'=jsonb_build_array(jsonb_build_object('allocationId',a.id,'quantity',1,
+              'itemGroupId',a."itemGroupId",'assetId',a."assetId")))
+        OR i.stage='return' AND a."assetId"=d."assetId" AND a."itemGroupId"=d."itemGroupId" AND d.quantity=1
+          AND d."dedupeKey"=d."returnBatchKey"||':'||(a.metadata->>'reservationId')||':'||a.id)
+    WHERE i."tenantId"=${tenantId} AND i."workspaceId"=${workspaceId} AND i."orderId"=${orderId}
+      AND i.stage IN ('pickup','return') ORDER BY i."createdAt",i.id LIMIT 801`);
+  if (records.length>800) return result;
+  return measuredIntervals(records,templates,exchanged,facts,periods);
+}
+
+function measuredIntervals(records:Inspection[],templates:Templates,exchanged:ReadonlyMap<string,Replacement<Templates>>,
+  facts:WaitlistOrderProgress,periods:readonly RentalCyclePeriod[]):Usage {
+  const intervals:Usage["intervals"]=[], cutoff=Date.parse(facts.observedAt);
+  const fields=(record:Inspection)=>{
+    const frozen=record.exchangeId?exchanged.get(record.exchangeId)?.templates:templates;
+    const matching=frozen?.filter(t=>(t.sourceTemplateId ?? t.id)===record.templateId && t.code===record.code
+      && t.version===record.version && t.stage===record.stage);
+    return matching?.length===1 ? matching[0].fields.filter(f=>f.usageMetric && f.type==="number") : [];
+  };
+  // 一次读数覆盖多件、两次实收共用领取基线或换入件缺专属模板时，不把同一增量归到任一件。
+  const unique=new Map<string,Inspection|null>();
+  for (const record of records) unique.set(record.id,unique.has(record.id)?null:record);
+  let complete=true;
+  for (const part of facts.pickups) {
+    const {orderLineId,itemGroupId,sourceAllocationId,batchId}=part;
+    const replacement=exchanged.get(batchId);
+    const batch=records.filter(r=>r.stage==="pickup" && (replacement?r.exchangeId===batchId:r.id===batchId && !r.exchangeId));
+    if (batch.length!==1 || replacement && replacement.allocationId!==sourceAllocationId) {complete=false;continue;}
+    const first=batch[0], last=records.filter(r=>r.stage==="return" && r.baselineId===first.id);
+    const end=last[0];
+    if (!unique.get(first.id) || !itemGroupId || part.quantity!==1 || first.allocationId!==sourceAllocationId
+      || facts.pickups.filter(p=>p.batchId===batchId).length!==1 || last.length!==1 || !unique.get(end.id) || end.exchangeId!==first.exchangeId
+      || end.allocationId!==sourceAllocationId || first.at.getTime()!==Date.parse(replacement?part.pickedUpAt:part.recordedAt) || end.at<=first.at
+      || !facts.warehouseReceipts.some(r=>r.receiptId===end.receiptId && r.allocation?.allocationId===sourceAllocationId
+        && r.itemGroupId===itemGroupId && r.quantity===1 && r.allocation.orderLineId===orderLineId)) {complete=false;continue;}
+    const startFields=fields(first),endFields=fields(end);
+    if (!startFields.length || startFields.length!==endFields.length) complete=false;
+    const startAt=first.at.toISOString(),endAt=end.at.toISOString();
+    const period=periods.find(p=>p.startAt<=startAt && p.endAt>=endAt);
+    if (!period) complete=false;
+    for (const {code,unit} of startFields) {
+      const before=validReading(first,code,cutoff),after=validReading(end,code,cutoff);
+      if (!unit?.trim() || !endFields.some(f=>f.code===code && f.unit===unit) || !before || !after
+        || before.baseline!==undefined || before.delta!==undefined || after.baseline!==before.current || after.current<before.current
+        || after.delta===undefined || after.delta!==usageDelta(after.current,before.current)) {complete=false;continue;}
+      intervals.push({orderLineId,itemGroupId,fieldCode:code,unit,startAt,endAt,baseline:before.current,current:after.current,
+        delta:after.delta,corrected:before.corrected || after.corrected,...(period?{sequence:period.sequence}:{})});
+    }
+  }
+  return {state:complete && intervals.length ? "recorded" : "incomplete",intervals};
+}

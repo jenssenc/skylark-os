@@ -1,12 +1,27 @@
-/** 客户确认沿原报价建单。无响应时只以 original 查询已保存的操作号，绝不刷新后自动重投。 */
+/** 客户确认沿原报价建单。无响应或冲突时只以 original 查询已保存的操作号，绝不刷新后自动重投。
+ * rejected 是原号已核定的拒绝，核动作、协议和提交版本后才能结束本次待核；unknown 不能按拒绝处理。 */
 import type { RentalCycleAgreement, RentalCycleAllocateInput, RentalCycleConfirmInput, RentalCycleDraftInput, RentalCycleIssueInput,
   RentalCycleListQuery, RentalCycleOriginal, RentalCyclePage, RentalCyclePlan, RentalCycleReceipt,
   RentalCycleTerms, RentalCycleWithdrawInput, RentalCycleRenewalQuery, RentalCycleRenewalInput, RentalCycleRenewalPreview } from "../src/recurring-rental";
 import type { RentalMiniProgramClientPorts } from "./miniprogram/ports";
 import type { RentalStaffClientPorts } from "./staff/ports";
-import type { RentalCycleBillPage, RentalCycleBillQuery, RentalStaffCycleBillQuery, RentalCycleContactInput } from "../src/recurring-rental";
+import type { RentalEnterpriseCycleBillPage, RentalEnterpriseCycleBillQuery } from "../src/recurring-rental";
+import type { RentalCycleBillPage, RentalCycleBillQuery, RentalStaffCycleBillQuery, RentalCycleContactInput, RentalCycleCorrectInput } from "../src/recurring-rental";
 
 type Call = <T>(path: string, body?: object, operationId?: string) => Promise<T>;
+/** 只接受绑定原操作和原协议的明确裁定。旧版未知结果不能解除本地待核。 */
+export function matchesCycleRefusal(result: RentalCycleOriginal, reference: {
+  operationId: string; agreementId: string; revision: number; planHash: string;
+} & ({ action: "confirm" } | { action: "contact"; billId: string })) {
+  if (result.state !== "rejected" || result.retryable !== false || result.operationId !== reference.operationId
+    || result.agreementId !== reference.agreementId || result.planHash !== reference.planHash || result.revision !== reference.revision
+    || !Number.isSafeInteger(result.observedRevision) || result.observedRevision < reference.revision
+    || !Number.isFinite(Date.parse(result.occurredAt))) return false;
+  if (reference.action === "confirm") return result.action === "confirm" && result.reason === "supply_not_approved"
+    && result.observedRevision === reference.revision;
+  return result.action === "contact" && result.billId === reference.billId
+    && ["revision_changed", "bill_settled", "already_contacted"].includes(result.reason);
+}
 function common(call: Call) {
   return {
     list: (query: RentalCycleListQuery = {}) => call<RentalCyclePage>("/list", query),
@@ -16,6 +31,7 @@ function common(call: Call) {
 }
 function personal(call: Call) {
   return { ...common(call), bills: (input: RentalCycleBillQuery={})=>call<RentalCycleBillPage>("/bills",input),
+    enterpriseBills: (input:RentalEnterpriseCycleBillQuery)=>call<RentalEnterpriseCycleBillPage>("/enterprise/bills",input),
     confirm: (input: RentalCycleConfirmInput) => call<RentalCycleReceipt>("/confirm", input, input.operationId),
     renewal: (query: RentalCycleRenewalQuery) => call<RentalCycleRenewalPreview>("/renewal", query),
     renew: (input: RentalCycleRenewalInput) => call<RentalCycleReceipt>("/renew", input, input.operationId) };
@@ -38,6 +54,7 @@ export function createRentalStaffCycleApi({ request }: RentalStaffClientPorts) {
     draft: (input: RentalCycleDraftInput) => call<RentalCycleReceipt>("/draft", input, input.operationId),
     withdraw: (input: RentalCycleWithdrawInput) => call<RentalCycleReceipt>("/withdraw", input, input.operationId),
     issue: (input: RentalCycleIssueInput) => call<RentalCycleReceipt>("/issue", input, input.operationId),
+    correct: (input:RentalCycleCorrectInput) => call<RentalCycleReceipt>("/correct",input,input.operationId),
     contact: (input: RentalCycleContactInput) => call<RentalCycleReceipt>("/contact", input, input.operationId),
     allocate: (input: RentalCycleAllocateInput) => call<RentalCycleReceipt>("/allocate", input, input.operationId)
   };

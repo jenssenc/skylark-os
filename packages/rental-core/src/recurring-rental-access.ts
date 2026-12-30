@@ -69,8 +69,13 @@ export class CycleAccess {
   scope(actor: CycleActor) {
     const { tenantId, workspaceId, userId, locations } = actor;
     const customers = actor.client ? sql`SELECT ${userId}::text` : this.sources.customers.customerOperations.waitlistCustomerScope(tenantId, workspaceId);
+    const corporate = cycleAllowed(actor,"rental-os:corporate:view") || cycleAllowed(actor,"rental-os:corporate:manage");
     return sql`a."tenantId"=${tenantId} AND a."workspaceId"=${workspaceId}
       ${customers ? sql`AND a."customerId" IN (${customers})` : sql``}
+      ${actor.client ? sql`` : sql`AND (a.plan->'enterprisePayer' IS NULL OR (${corporate} AND EXISTS (
+        SELECT 1 FROM rental_quotes q WHERE q."tenantId"=a."tenantId" AND q."workspaceId"=a."workspaceId" AND q.id=a."quoteId"
+          AND q."membershipSnapshot"->>'personalCustomerId'=a."customerId" AND q."membershipSnapshot"->'enterpriseContractAndPayer'='true'::jsonb
+          ${customers ? sql`AND q."membershipSnapshot"->>'corporateCustomerId' IN (${customers})` : sql``})))`}
       ${locations ? sql`AND a.places <@ CAST(${JSON.stringify(locations)} AS JSONB)` : sql``}
       ${actor.own && !actor.client ? sql`AND a."createdBy"=${userId} AND (a."orderId" IS NULL OR EXISTS (
         SELECT 1 FROM rental_orders o WHERE o."tenantId"=a."tenantId" AND o."workspaceId"=a."workspaceId" AND o.id=a."orderId"
@@ -93,7 +98,8 @@ export class CycleAccess {
     const order = await tx.rentalOrder.findFirst({ where: { tenantId: actor.tenantId, workspaceId: actor.workspaceId, id: orderId, customerId,
       ...(actor.client ? {} : requestRentalOrderVisibilityWhere({ getRequestDataScope,getRequestLocationIds,getRequestUserId })) },
       select: { id: true, quoteId: true, currency: true, createdAt: true, status: true, finalPayableAmount: true, updatedAt: true,
-        fulfillmentLocationId: true, startAt: true, endAt: true, membershipSnapshot: true, effectiveEndAt: true, cancelledAt: true } });
+        fulfillmentLocationId: true, startAt: true, endAt: true, membershipSnapshot: true, payerSubjectCustomerId:true,
+        contractSubjectCustomerId:true, effectiveEndAt: true, cancelledAt: true } });
     if (!order) throw new NotFoundException("协议原单不可见");
     return order;
   }

@@ -1,6 +1,7 @@
 /** 原单变更和交接只作协议履约依据。原核减不代替实际退款，账期走完也不是实物交回。 */
 import { sqltag as sql } from "@prisma/client/runtime/library";
 import { orderHandovers } from "./postgres-waitlist-progress";
+import { cycleUsage } from "./postgres-recurring-usage";
 import { cycleConflict } from "./postgres-recurring-source";
 import type { RentalCycleProgress } from "./recurring-rental";
 import type { WaitlistOrderProgress } from "./waitlist";
@@ -9,6 +10,20 @@ import type { CycleBilling } from "./postgres-recurring-billing";
 import type { AgreementRow } from "./postgres-recurring-rental";
 
 type Change=RentalCycleProgress["changes"][number];
+/** 交接和周期更正必须共同追溯同一份已确认的原变更及收据。调用查询负责限定 c/r 的原租户、空间和订单。 */
+export function cycleChangeReceipt(agreement:AgreementRow) {
+  return sql`c.request->'customerConfirmed'='true'::jsonb AND c.request->>'type'=c.type AND c."appliedAt">=c."requestedAt"
+      AND r.status='succeeded' AND r.response#>>'{order,id}'=c."orderId" AND r.response#>>'{order,tenantId}'=c."tenantId"
+      AND r.response#>>'{order,quoteId}'=${agreement.quoteId} AND r.response#>>'{order,customerId}'=${agreement.customerId}
+      AND r.response#>>'{change,id}'=c.id AND r.response#>>'{change,type}'=c.type AND r.response#>>'{change,status}'='applied'
+      AND r.response#>>'{change,orderId}'=c."orderId" AND r.response#>>'{change,tenantId}'=c."tenantId"
+      AND r.response#>>'{change,workspaceId}'=c."workspaceId" AND r.response#>>'{change,idempotencyKey}'=c."idempotencyKey"
+      AND r.response#>'{change,sequence}'=to_jsonb(c.sequence) AND r.response#>'{change,request}'=c.request
+      AND r.response#>'{change,beforeSnapshot}'=c."beforeSnapshot" AND r.response#>'{change,afterSnapshot}'=c."afterSnapshot"
+      AND r.response#>'{change,diff}'=c.diff AND r.response#>>'{change,appliedAt}'=to_char(c."appliedAt",'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
+      AND r.response#>'{change,additionalAmount}'=to_jsonb(c."additionalAmount") AND r.response#>'{change,refundAmount}'=to_jsonb(c."refundAmount")
+      AND r.response#>'{change,depositDelta}'=to_jsonb(c."depositDelta") AND r.response#>'{change,preAuthDelta}'=to_jsonb(c."preAuthDelta")`;
+}
 interface ExchangeSource {
   lineId:string|null; removed:string|null; replacement:string|null; returnedItem:string|null; replacementItem:string|null;
   quantity:string|null;
@@ -37,24 +52,18 @@ export async function cycleProgress(tx:CycleTx,scope:CycleScope,agreement:Agreem
   if (!agreement.orderKey) throw cycleConflict();
   const facts=await orderHandovers(tx,scope,agreement.customerId,orderId,agreement.orderKey,at);
   const changes:Change[]=[];
-  const rows=await tx.$queryRaw<Array<Change & ExchangeSource & {valid:boolean;additional:string;refund:string;deposit:string;preauth:string}>>(sql`
+  const replacements=new Map<string,{allocationId:string;category:string|null;templates:unknown}>();
+  const rows=await tx.$queryRaw<Array<Change & ExchangeSource & {valid:boolean;additional:string;refund:string;deposit:string;preauth:string;
+    category:string|null;templates:unknown}>>(sql`
     SELECT c.id AS "changeId",c.sequence,c.type,to_char(c."appliedAt",'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "appliedAt",
       c."additionalAmount"::text AS additional,c."refundAmount"::text AS refund,
       c."depositDelta"::text AS deposit,c."preAuthDelta"::text AS preauth,
       c.request->>'orderLineId' AS "lineId",c.request->>'allocationId' AS removed,
       c."beforeSnapshot"#>>'{allocation,itemGroupId}' AS "returnedItem",c.request->>'replacementItemGroupId' AS "replacementItem",
       incoming.replacement,incoming.quantity,
-      c.request->'customerConfirmed'='true'::jsonb AND c.request->>'type'=c.type AND c."appliedAt">=c."requestedAt"
-      AND r.status='succeeded' AND r.response#>>'{order,id}'=c."orderId" AND r.response#>>'{order,tenantId}'=c."tenantId"
-      AND r.response#>>'{order,quoteId}'=${agreement.quoteId} AND r.response#>>'{order,customerId}'=${agreement.customerId}
-      AND r.response#>>'{change,id}'=c.id AND r.response#>>'{change,type}'=c.type AND r.response#>>'{change,status}'='applied'
-      AND r.response#>>'{change,orderId}'=c."orderId" AND r.response#>>'{change,tenantId}'=c."tenantId"
-      AND r.response#>>'{change,workspaceId}'=c."workspaceId" AND r.response#>>'{change,idempotencyKey}'=c."idempotencyKey"
-      AND r.response#>'{change,sequence}'=to_jsonb(c.sequence) AND r.response#>'{change,request}'=c.request
-      AND r.response#>'{change,beforeSnapshot}'=c."beforeSnapshot" AND r.response#>'{change,afterSnapshot}'=c."afterSnapshot"
-      AND r.response#>'{change,diff}'=c.diff AND r.response#>>'{change,appliedAt}'=to_char(c."appliedAt",'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
-      AND r.response#>'{change,additionalAmount}'=to_jsonb(c."additionalAmount") AND r.response#>'{change,refundAmount}'=to_jsonb(c."refundAmount")
-      AND r.response#>'{change,depositDelta}'=to_jsonb(c."depositDelta") AND r.response#>'{change,preAuthDelta}'=to_jsonb(c."preAuthDelta") AS valid
+      c.diff#>>'{exchange,executionBasis,categoryCode}' AS category,
+      CASE WHEN c.type='post_pickup_exchange' THEN c.diff#>'{exchange,executionBasis,inspectionTemplateSnapshots}' END AS templates,
+      ${cycleChangeReceipt(agreement)} AS valid
     FROM rental_order_changes c LEFT JOIN rental_order_idempotency_records r ON r."tenantId"=c."tenantId" AND r."workspaceId"=c."workspaceId"
       AND r."orderId"=c."orderId" AND r."idempotencyKey"=c."idempotencyKey" AND r.action=CASE WHEN c.type='post_pickup_exchange'
         THEN 'order.change.post-pickup-exchange' ELSE 'order.change.partial-cancel' END
@@ -85,11 +94,13 @@ export async function cycleProgress(tx:CycleTx,scope:CycleScope,agreement:Agreem
     if (!Object.values(amounts).every(Number.isFinite) || amounts.additional<0 || amounts.refund<0) { changesComplete=false;continue; }
     const exchange=type==="post_pickup_exchange" ? exchangeHandover(row,facts) : undefined;
     if (type==="post_pickup_exchange" && !exchange) changesComplete=false;
+    if (exchange && row.replacement) replacements.set(changeId,{allocationId:row.replacement,category:row.category,templates:row.templates});
     changes.push({changeId,sequence,type,appliedAt,...(financial?{amounts}:{}),...(exchange?{exchange}:{})});
   }
   const review=state.review==="original_changed" || state.review==="original_cancelled";
   const now=at.toISOString();
   return {effectiveEndAt:state.endAt,changes,changesComplete,originalServices:facts.originalServices,
+    usage:await cycleUsage(tx,scope,agreement,facts,state.periods,replacements),
     periods:state.periods.map(({sequence,startAt,endAt,issueAt})=>{
     const bill=state.issued[sequence-1];
     return {sequence,startAt,endAt,phase:now<startAt?"future":now<endAt?"current":"elapsed",

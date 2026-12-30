@@ -1015,8 +1015,10 @@ export class RentalCoreController {
     const remaining = activeLines
       .map((line) => ({ ...line, quantity: line.quantity - (cancellationByLine.get(line.id) ?? 0) }))
       .filter((line) => line.quantity > 0);
-    const priced = await this.business.quoteOrderLineCancellation(tenantId, (await this.context(tenantId)), {
-      order,
+    // 提交已持有订单和空间的访问锁。沿同一事务取配置，避免另一个连接回头等待本次写入。
+    const context = tx ? await this.service.readBusinessContext(tenantId, tx) : await this.context(tenantId);
+    const priced = await this.business.quoteOrderLineCancellation(tenantId, context, {
+      order, tx,
       lines: remaining.map((line) => {
         const original = activeLines.find((row) => row.id === line.id)!;
         return {
@@ -1115,8 +1117,9 @@ export class RentalCoreController {
       return { occurrence, selection: { occurrenceId: selection.occurrenceId, quantity } };
     });
     const normalizedServiceItems = selectedServices.map((row) => row.selection);
-    const priced = await this.business.quoteOrderServiceCancellation(tenantId, (await this.context(tenantId)), {
-      order,
+    const context = tx ? await this.service.readBusinessContext(tenantId, tx) : await this.context(tenantId);
+    const priced = await this.business.quoteOrderServiceCancellation(tenantId, context, {
+      order, tx,
       serviceItems: normalizedServiceItems
     });
     const differenceAmount = priced.payableAmount;

@@ -6,6 +6,7 @@ import { useLocale } from "@rental-os/platform-admin/locale";
 import { Alert, App, Checkbox, Drawer, Form, Input, RecordDisclosure, RecordFacts, SaveButton, Select } from "@rental-os/platform-admin/ui";
 import type { RentalCycleAgreement, RentalCycleContactInput, RentalCycleReceipt } from "@rental-os/rental-core";
 import { roundMoney, sumMoney } from "@rental-os/rental-core/money";
+import { cycleCashLabel } from "@rental-os/rental-core/clients/staff";
 import { useOrderEditor } from "./useOrderEditor";
 import { type CycleAction, type CycleReference, type useCycleOperation } from "./useCycleOperation";
 import { cycleActions, cycleChannels, cycleOutcomes } from "./cycle-messages";
@@ -24,10 +25,14 @@ type Cash = NonNullable<RentalCycleAgreement["sources"]>[number];
 // 待分配时未付会隐藏。可分配额仍按已核分录限制，退款只能冲抵同一笔原款在本期的余额。
 function allocationLimit(bill: Bill, source: Cash, payments: ReadonlyMap<string, string | undefined>) {
   if (bill.collected == null || bill.refunded == null || bill.allocations.some(a => a.sourceId === source.sourceId)) return 0;
-  if (source.kind === "payment") return Math.min(source.remaining, sumMoney([bill.amount, -bill.collected, bill.refunded]));
+  if (source.kind === "payment" || source.kind === "corporate_allocation") {
+    if (bill.corporateApplied == null && (source.kind === "corporate_allocation" || bill.allocations.some(a => a.kind === "corporate_allocation"))) return 0;
+    return Math.min(source.remaining, sumMoney([bill.amount, -bill.collected, -(bill.corporateApplied ?? 0), bill.refunded]));
+  }
   if (!source.paymentSourceId) return 0;
   const amounts: number[] = [];
   for (const entry of bill.allocations) {
+    if (entry.reversedAt || entry.kind === "corporate_allocation") continue;
     if (entry.kind === "refund" && !payments.get(entry.sourceId)) return 0;
     if (payments.get(entry.sourceId) === source.paymentSourceId) amounts.push(entry.kind === "payment" ? entry.amount : -entry.amount);
   }
@@ -40,7 +45,7 @@ export function availableCycleSources(view: RentalCycleAgreement, bill?: Bill) {
   const sources = view.sources ?? [];
   const payments = new Map(sources.map(s => [s.sourceId, s.kind === "payment" ? s.sourceId : s.paymentSourceId]));
   return sources.flatMap(source => {
-    if (!(source.remaining > 0) || (refundOnly && source.kind !== "refund")
+    if (source.reversedAt || !(source.remaining > 0) || (refundOnly && source.kind !== "refund")
       || !(Date.parse(source.occurredAt) <= Date.parse(view.observedAt))) return [];
     const limit = bill ? allocationLimit(bill, source, payments)
       : Math.max(0, ...view.bills.map(row => allocationLimit(row, source, payments)));
@@ -53,6 +58,7 @@ export function CycleActionEditor({ edit, operation, current, onClose, onComplet
 }) {
   const { t, locale } = useLocale(), { message, modal } = App.useApp();
   const { action, view } = edit;
+  const change = action === "correct" ? view.pendingCorrection : undefined;
   const [form] = Form.useForm<Fields>();
   const billId = Form.useWatch("billId", form), sourceId = Form.useWatch("sourceId", form);
   const selectedBill = view.bills.find(row => row.billId === billId);
@@ -64,7 +70,8 @@ export function CycleActionEditor({ edit, operation, current, onClose, onComplet
     ?? view.renewals?.filter(row => row.status === "effective").flatMap(row => row.periods).find(row => row.sequence === sequence);
   const money = (amount: number | null) => amount == null ? t("待核实") : <OrderMoney value={amount} currency={view.currency} />;
   const at = (value: string) => cycleTime(value, view.plan.timeZone, locale) ?? t("待核实");
-  const disabled = !current() || operation.blocked || operation.busy || !!operation.pending || !operation.allowed(action);
+  const disabled = !current() || operation.blocked || operation.busy || !!operation.pending || !operation.allowed(action)
+    || action === "correct" && (!change || !!view.correction || view.funding?.pending !== false || !!view.settlement?.pendingRenewal);
   const editor = useOrderEditor({ form, identity: JSON.stringify([view.agreementId, view.revision, view.planHash, action]), disabled,
     onError: error => message.error(error instanceof Error ? t(error.message) : t("请核对办理内容")),
     onSave: async values => {
@@ -81,12 +88,19 @@ export function CycleActionEditor({ edit, operation, current, onClose, onComplet
       const version = { agreementId: view.agreementId, revision: view.revision, planHash: view.planHash, operationId: crypto.randomUUID() };
       const reference: CycleReference = { ...version, action };
       if (action === "issue") reference.sequence = view.nextIssue;
+      if (action === "correct") {
+        if (!change || !/^[a-f0-9]{64}$/u.test(change.sourceHash) || !change.periods.length || disabled)
+          throw new Error(t("当前周期原件不可用，请重新读取。"));
+        reference.changeId = change.changeId;
+      }
       if (action === "allocate" || action === "contact") reference.billId = values.billId;
       const result = await operation.run({ reference, check: () => {
         if (!current()) throw new Error(t("周期协议范围已变化"));
       }, send: () => {
         if (action === "withdraw") return operation.api.withdraw({ ...version, reason: values.reason!.trim() });
         if (action === "issue" && view.nextIssue) return operation.api.issue({ ...version, sequence: view.nextIssue });
+        if (action === "correct" && change) return operation.api.correct({ ...version, changeId: change.changeId,
+          sourceHash: change.sourceHash, confirmed: true });
         if (action === "contact" && bill?.contactReminderId && values.channel && values.outcome)
           return operation.api.contact({ ...version, billId: bill.billId, reminderId: bill.contactReminderId,
             channel: values.channel, outcome: values.outcome });
@@ -113,10 +127,19 @@ export function CycleActionEditor({ edit, operation, current, onClose, onComplet
     ]} />
     {period && <RecordFacts items={[
       { key: "interval", label: t("服务区间"), value: at(period.startAt) + " — " + at(period.endAt), wide: true },
-      { key: "amount", label: t("本期租金"), value: money(period.amount) },
+      { key: "amount", label: t("本期租金"), value: money(selectedBill?.amount ?? view.correction?.periods.find(p => p.sequence === period.sequence)?.amount ?? period.amount) },
       { key: "due", label: t("应付时点"), value: at(period.dueAt) }
     ]} />}
-    <Alert type="info" title={action === "contact" ? t("仅登记已经发生的沟通，不会发送消息或扣款。")
+    {change && <RecordFacts items={[
+      { key: "change", label: t("原变更编号"), value: change.changeId, wide: true },
+      { key: "applied", label: t("原变更生效时间"), value: at(change.appliedAt) },
+      { key: "before", label: t("原计划租金"), value: money(change.originalRent) },
+      { key: "after", label: t("更正后租金"), value: money(change.revisedRent) },
+      ...change.periods.map(row => ({ key: String(row.sequence), label: t("期次") + " " + row.sequence,
+        value: <>{money(row.originalAmount)} → {money(row.amount)} · {t("差额")} {money(row.delta)}</>, wide: true }))
+    ]} />}
+    <Alert type="info" title={change ? t("按原单已生效的变更追加更正，保留原出账金额。不会再次扣款或退款。")
+      : action === "contact" ? t("仅登记已经发生的沟通，不会发送消息或扣款。")
       : t("出账引用原债权，分配只关联已核原款。付款与退款仍沿原订单办理。")} />
     <Form form={form} layout="vertical" disabled={disabled} {...editor.formProps} onValuesChange={(changed, values) => {
       editor.formProps.onValuesChange?.(changed, values);
@@ -145,12 +168,13 @@ export function CycleActionEditor({ edit, operation, current, onClose, onComplet
           value: row.billId, disabled: !availableCycleSources(view, row).length, label: t("期次") + " " + row.sequence + " · " + row.billId }))} /></Form.Item>
         {selectedBill && <RecordDisclosure title={t("查看原账期")}><RecordFacts items={[
           { key: "collected", label: t("本期已核收款"), value: money(selectedBill.collected) },
+          ...(selectedBill.corporateApplied != null ? [{ key: "corporate", label: t("本期企业净核销"), value: money(selectedBill.corporateApplied) }] : []),
           { key: "refunded", label: t("本期已核退款"), value: money(selectedBill.refunded) },
           { key: "unpaid", label: t("本期未付"), value: money(selectedBill.unpaid) },
-          ...selectedBill.allocations.map(row => ({ key: row.allocationId, label: row.sourceId, value: money(row.amount) }))
+          ...selectedBill.allocations.map(row => ({ key: row.allocationId, label: cycleCashLabel(row, at, locale === "en-US") + " · " + row.sourceId, value: money(row.amount) }))
         ]} /></RecordDisclosure>}
-        <Form.Item name="sourceId" label={t("原到账或退款记录")} rules={[{ required: true }]}><Select disabled={!selectedBill || disabled} options={choices.map(row => ({
-          value: row.sourceId, label: t(row.kind === "payment" ? "到账" : "退款") + " · " + at(row.occurredAt) + " · " + row.sourceId
+        <Form.Item name="sourceId" label={t("原收退或企业核销记录")} rules={[{ required: true }]}><Select disabled={!selectedBill || disabled} options={choices.map(row => ({
+          value: row.sourceId, label: cycleCashLabel(row, at, locale === "en-US") + " · " + at(row.occurredAt) + " · " + row.sourceId
         }))} /></Form.Item>
         {source && <RecordFacts items={[
           { key: "amount", label: t("原款金额"), value: money(source.amount) },

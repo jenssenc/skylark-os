@@ -9368,7 +9368,7 @@ export class RentalBusinessService<TTransaction extends RentalBusinessRuntimeTra
         throw new ConflictException("当前会员风险读取不可用，不能以原保证金权益批准新业务");
       }
       try {
-        if (await this.memberships.hasOpenRiskForBooking(tenantId, this.workspaceOf(tenantId), originalQuote.membershipSnapshot)) {
+        if (await this.memberships.hasOpenRiskForBooking(tenantId, this.workspaceOf(tenantId), originalQuote.membershipSnapshot, args.tx)) {
           throw new ConflictException("会员存在未关闭风险，不能自动办理保留保证金减免的新业务");
         }
       } catch (error) {
@@ -10554,6 +10554,7 @@ export class RentalBusinessService<TTransaction extends RentalBusinessRuntimeTra
     tenantId: string,
     context: BusinessContext,
     args: {
+      tx?: TTransaction;
       order: Pick<RentalOrder, "id" | "startAt" | "endAt" | "effectiveEndAt" | "quoteId" | "depositAmount" | "preAuthAmount" | "serviceSnapshots" | "lines">;
       lines: Array<Pick<RentalOrderLine, "itemGroupId" | "pricingGroupId" | "quantity"> & Partial<Pick<RentalOrderLine, "id" | "inventoryMode" | "amount">>>;
       appliedAt: string;
@@ -10562,7 +10563,7 @@ export class RentalBusinessService<TTransaction extends RentalBusinessRuntimeTra
       customerType: "personal" | "corporate";
     }
   ) {
-    return this.quoteOrderExtension(tenantId, context, {
+    const calculate = () => this.quoteOrderExtension(tenantId, context, {
       ...args,
       previousExtensions: [],
       newEndAt: args.order.endAt,
@@ -10570,6 +10571,22 @@ export class RentalBusinessService<TTransaction extends RentalBusinessRuntimeTra
       settlementMode: "immediate",
       mode: "line_cancellation"
     });
+    const { tx } = args;
+    if (!tx) return calculate();
+    const workspaceId = this.workspaceOf(tenantId);
+    if (!context.categoryVersionId || context.categoryAdoptionRevision === undefined) {
+      if (this.hasAuthoritativeConfiguration()) throw new ConflictException("部分取消缺少经营空间的品类版本");
+      return calculate();
+    }
+    // 原日历、优惠历史及原报价都在调用方事务内核验。未提交的配置不发布到共享缓存。
+    if (!this.configStore.loadWorkspaceSnapshot) throw new ServiceUnavailableException("部分取消缺少事务内配置读取器");
+    const config = await this.configStore.loadWorkspaceSnapshot(tenantId, workspaceId,
+      { categoryVersionId: context.categoryVersionId, adoptionRevision: context.categoryAdoptionRevision }, tx);
+    if (config.tenantId !== tenantId || config.workspaceId !== workspaceId || config.categoryCode !== context.category.code || !config.hasPersistedConfig)
+      throw new ConflictException("部分取消的空间或品类配置已变化");
+    const state: RentalBusinessState = { ...config, categoryCode: context.category.code, quotes: [],
+      customerCoupons: [], rewardLedger: [], benefitAccounts: [], referrals: [], notificationLogs: [], configPersisted: true };
+    return extensionPricingContext.run({ tenantId, workspaceId, tx, state }, calculate);
   }
 
   /**
@@ -10583,12 +10600,13 @@ export class RentalBusinessService<TTransaction extends RentalBusinessRuntimeTra
     tenantId: string,
     context: BusinessContext,
     args: {
+      tx?: TTransaction;
       order: Pick<RentalOrder, "id" | "quoteId" | "endAt" | "payableAmount" | "finalPayableAmount" | "rentalAmount" | "serviceAmount" | "currency" | "priceVersionId" | "priceVersion" | "ruleVersion" | "calendarSnapshot" | "serviceSnapshots">;
       serviceOccurrenceIds?: string[];
       serviceItems?: ServiceCancellationSelection[];
     }
   ): Promise<RentalOrderExtensionPreview & { rateSnapshot: RentalPricingRate[]; ruleSnapshot: RentalRuleConfig }> {
-    const quote = await this.loadQuote(tenantId, context, args.order.quoteId);
+    const quote = await this.loadQuote(tenantId, context, args.order.quoteId, args.tx);
     const snapshots = args.order.serviceSnapshots ?? [];
     const selections = args.serviceItems?.length
       ? args.serviceItems

@@ -17,7 +17,7 @@ type Owner = NonNullable<ReturnType<typeof captureCustomerHostSession>>;
 
 // 只按原申请已经生效的期限续办。缺历史、待补款或原账待核时，先回原单。
 function renewableThrough(view?: RentalCycleAgreement) {
-  if (view?.status !== "active" || !validId(view.orderId) || !Array.isArray(view.renewals)
+  if (view?.status !== "active" || view.plan.enterprisePayer || !validId(view.orderId) || !Array.isArray(view.renewals)
     || view.review && view.review !== "allocation_pending" || view.funding?.pending !== false) return;
   let end = view.plan.endAt;
   for (const item of view.renewals) {
@@ -60,7 +60,8 @@ function Agreements({ owner }: { owner: Owner }) {
   const [loading, setLoading] = useState(false), [error, setError] = useState(""), [revision, update] = useState(0);
   const [accepted, setAccepted] = useState(false), [wholePeriod, setWholePeriod] = useState(false), [expired, setExpired] = useState(false);
   const [proposed, setProposed] = useState(""), [offer, setOffer] = useState<RentalCycleRenewalPreview>();
-  const resetOffer = () => { setOffer(undefined); setAccepted(false); setWholePeriod(false); };
+  const [enterpriseAccepted, acceptEnterprise] = useState(false);
+  const resetOffer = () => { setOffer(undefined); setAccepted(false); setWholePeriod(false); acceptEnterprise(false); };
   const lifetime = useRef({ active: false, generation: 0 }), currentView = useRef(view);
   currentView.current = view;
   const command = useCycleConfirmation(owner);
@@ -71,6 +72,12 @@ function Agreements({ owner }: { owner: Owner }) {
     setView(undefined); setList(undefined); setProposed(""); resetOffer(); setLoading(false);
   };
   const fail = (failure: unknown) => {
+    if (failure instanceof Error && failure.message === "cycle_supply_refused") {
+      resetOffer();
+      setError(en ? "The store could not confirm supply for the requested period. No order was created."
+        : "原操作已拒绝，门店未能确认该租期的供给，未建立订单。");
+      return;
+    }
     if (failure instanceof AuthError && [401, 403].includes(failure.status)) clear();
     setError(command.pending || failure instanceof Error && failure.message === "cycle_original"
       ? (en ? "Check the saved original operation before continuing." : "请先沿已保存的原操作号核对结果。")
@@ -84,7 +91,7 @@ function Agreements({ owner }: { owner: Owner }) {
   useEffect(() => {
     const generation = ++lifetime.current.generation;
     if (!current(generation)) return;
-    setLoading(true); setError(""); setView(undefined); setList(undefined); setAccepted(false); setWholePeriod(false);
+    setLoading(true); setError(""); setView(undefined); setList(undefined); resetOffer();
     const read = async () => {
       if (agreementId !== null) {
         if (!validId(agreementId) || params.getAll("agreementId").length !== 1) throw new Error("cycle_scope");
@@ -130,11 +137,11 @@ function Agreements({ owner }: { owner: Owner }) {
   };
   const confirm = async () => {
     const original = view, generation = lifetime.current.generation;
-    if (!original || !accepted || original.status !== "draft" || original.orderId || command.busy || command.pending
+    if (!original || !accepted || original.plan.enterprisePayer && !enterpriseAccepted || original.status !== "draft" || original.orderId || command.busy || command.pending
       || command.blocked || !current(generation) || original.plan.terms.proration === "whole_period" && !wholePeriod) return;
     setError("");
     try {
-      const result = await command.run({ view: original, wholePeriod, prepare: async () => {
+      const result = await command.run({ view: original, wholePeriod, enterpriseAccepted, prepare: async () => {
         const latest = await cycleApi.detail(original.agreementId);
         if (!current(generation) || currentView.current !== original) return false;
         if (latest.agreementId !== original.agreementId || latest.revision !== original.revision || latest.planHash !== original.planHash
@@ -226,7 +233,10 @@ function Agreements({ owner }: { owner: Owner }) {
         {expired ? <p role="status">{en ? "The original confirmation deadline passed. Ask the store to review the original quote." : "原办理截止已过，请联系门店重新核对原报价。"}</p> : <>
           <label className="wait-check"><input type="checkbox" checked={accepted} disabled={disabled} onChange={event => setAccepted(event.target.checked)} />{en ? "I accept the original terms, rental period and quoted amounts" : "我已核对并接受原条款、租期与报价金额"}</label>
           {view.plan.terms.proration === "whole_period" && <label className="wait-check"><input type="checkbox" checked={wholePeriod} disabled={disabled} onChange={event => setWholePeriod(event.target.checked)} />{en ? "I accept whole-period charges for partial periods" : "我明确接受不足整期也按整期收费"}</label>}
-          <button type="button" className="button button-dark" disabled={disabled || !accepted || view.plan.terms.proration === "whole_period" && !wholePeriod}
+          {view.plan.enterprisePayer && <label className="wait-check"><input type="checkbox" checked={enterpriseAccepted} disabled={disabled}
+            onChange={event => acceptEnterprise(event.target.checked)} />{en ? "I confirm the contracting company and payer" : "我确认本协议由以下企业签约并付款"}
+            {" · "}{view.plan.enterprisePayer.name} · {view.plan.enterprisePayer.noticeVersion}</label>}
+          <button type="button" className="button button-dark" disabled={disabled || !accepted || !!view.plan.enterprisePayer && !enterpriseAccepted || view.plan.terms.proration === "whole_period" && !wholePeriod}
             onClick={() => void confirm()}>{command.busy ? (en ? "Confirming…" : "正在确认…") : (en ? "Confirm agreement and create order" : "确认协议并建立原订单")}</button>
         </>}
       </section>}

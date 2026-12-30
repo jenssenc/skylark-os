@@ -43,6 +43,8 @@ export interface RentalCyclePricingBasis {
 }
 export interface RentalCyclePlan {
   terms: RentalCycleTerms;
+  /** 缺省为本人付款。仅来自原企业报价，既不是企业总账读权，也不是授信成功证明。 */
+  enterprisePayer?: { name:string; noticeVersion:string };
   timeZone: string; startAt: string; endAt: string;
   locationId: string; quoteNo: string; expiresAt: string;
   currency: string; taxRate: number;
@@ -64,6 +66,7 @@ export interface RentalCycleVersion {
 }
 export interface RentalCycleConfirmInput extends RentalCycleVersion {
   operationId: string; acceptTerms: true; acceptWholePeriod?: true;
+  acceptEnterprisePayer?: true;
 }
 /** 同一订单的下一段有限承诺。身份、原到期时间、费用与保障均取原单；不能通过续期提交另一份租金。 */
 export interface RentalCycleRenewalQuery extends RentalCycleVersion { newEndAt: string }
@@ -81,6 +84,14 @@ export interface RentalCycleRenewal extends RentalCycleRenewalPreview {
 }
 export interface RentalCycleIssueInput extends RentalCycleVersion {
   operationId: string; sequence: number;
+}
+/** 只承接原订单已经生效、租金差额可单独核实的变更。客户不提交金额，不产生第二笔应收或退款。 */
+export interface RentalCycleCorrectInput extends RentalCycleVersion {
+  operationId:string; changeId:string; sourceHash:string; confirmed:true;
+}
+export interface RentalCycleCorrection {
+  changeId:string; appliedAt:string; originalRent:number; revisedRent:number;
+  periods:{sequence:number;originalAmount:number;amount:number;delta:number}[];
 }
 /** 已发生的人工沟通。不接收联系方式、自由文本、应收金额或发送指令。 */
 export interface RentalCycleContactInput extends RentalCycleVersion {
@@ -100,26 +111,36 @@ export interface RentalCycleReminder {
 export interface RentalCycleAllocateInput extends RentalCycleVersion {
   operationId: string; billId: string; sourceId: string; sourceHash: string; amount: number;
 }
+export type RentalCycleCashKind = "payment" | "refund" | "corporate_allocation";
 export interface RentalCycleCashSource {
-  sourceId: string; sourceHash: string; kind: "payment" | "refund"; occurredAt: string; amount: number; remaining: number;
+  sourceId: string; sourceHash: string; kind: RentalCycleCashKind; occurredAt: string; amount: number; remaining: number;
+  /** 原企业核销被冲销，原分配保留但不能再次使用，不等于向客户退款。 */
+  reversedAt?:string;
   /** 仅核销岗的退款来源可见。它是原实收流水号，不是支付渠道交易号。 */
   paymentSourceId?:string;
 }
 export interface RentalCycleAllocation {
-  allocationId: string; sourceId: string; kind: "payment" | "refund"; allocatedAt: string; amount: number;
+  allocationId: string; sourceId: string; kind: RentalCycleCashKind; allocatedAt: string; amount: number;
+  reversedAt?:string;
 }
 export interface RentalCycleWithdrawInput extends RentalCycleVersion {
   operationId: string; reason: string;
 }
 export type RentalCycleStatus = "draft" | "withdrawn" | "active";
 export interface RentalCycleReceipt extends RentalCycleVersion {
-  operationId: string; action: "draft" | "withdraw" | "confirm" | "issue" | "allocate" | "renew" | "contact";
+  operationId: string; action: "draft" | "withdraw" | "confirm" | "issue" | "allocate" | "renew" | "contact" | "correct";
+  changeId?:string;
   state: "committed"; occurredAt: string;
   orderId?: string; sequence?: number; billId?: string; allocationId?: string;
   /** 申请原收据不因后来补款而变化，当前生效状态读协议明细。 */
   extensionId?: string; extensionState?: "pending_payment" | "effective";
 }
-export type RentalCycleOriginal = RentalCycleReceipt | { state: "unknown"; operationId: string; retryable: false };
+/** 只有本次原号已封存的业务裁定才是拒绝。revision 是提交版本，observedRevision 是裁定依据；不推进协议。 */
+export type RentalCycleRejection = RentalCycleVersion & {
+  state: "rejected"; operationId: string; occurredAt: string; observedRevision: number; retryable: false;
+} & ({action:"confirm"; reason:"supply_not_approved"} |
+  {action:"contact"; reason:"revision_changed"|"bill_settled"|"already_contacted"; billId:string});
+export type RentalCycleOriginal = RentalCycleReceipt | RentalCycleRejection | { state: "unknown"; operationId: string; retryable: false };
 export interface RentalCycleListQuery {
   page?: number; pageSize?: number; status?: RentalCycleStatus; locationId?: string;
 }
@@ -137,6 +158,15 @@ export interface RentalCycleBillQuery {
   after?: RentalCycleBillCursor;
 }
 export interface RentalStaffCycleBillQuery extends RentalCycleBillQuery { customerId?:string }
+/** 本空间内由同一企业承担合同且实际付款的原单。只交付账期金额，不含原使用人、核销流水和经营端操作依据。 */
+export interface RentalEnterpriseCycleBillQuery extends Omit<RentalCycleBillQuery,"agreementId"|"locationId"> {
+  corporateCustomerId:string; orderId?:string;
+}
+export interface RentalEnterpriseCycleBillPage {
+  corporateCustomerId:string; workspaceId:string; permissionRevision:string; observedAt:string;
+  items:Array<Omit<RentalCycleBillItem,"agreementId"|"revision"|"planHash"|"locationId"|"contactReminderId">>;
+  next?:RentalCycleBillCursor;
+}
 export interface RentalCycleBillItem extends RentalCycleVersion, Omit<RentalCycleBill,"allocations"> {
   orderId:string; locationId:string; currency:string; startAt:string; endAt:string;
   review?: RentalCycleAgreement["review"];
@@ -148,8 +178,12 @@ export interface RentalCycleBillPage {
 }
 export interface RentalCycleBill {
   billId: string; sequence: number; issuedAt: string; amount: number;
+  /** 更正前开出的原账单保留开单金额；amount 为已追加有效差额后的当期金额。 */
+  issuedAmount?:number;
   dueAt: string; allocations: RentalCycleAllocation[];
   collected: number | null; refunded: number | null; unpaid: number | null;
+  /** 单列企业本单净核销，不并入个人实收。 */
+  corporateApplied?:number;
   collection: "unknown" | "unpaid" | "partial" | "settled" | "excess";
   overdue: boolean | null;
   /** 只向可登记沟通的岗位返回，入账或撤权后以提交时复核为准。 */
@@ -157,6 +191,13 @@ export interface RentalCycleBill {
 }
 /** 仅供核对。原订单线上收款按整单余额处理，不能把某期金额作为支付指令。 */
 export interface RentalCycleSettlement {
+  /** 仅原单取消、归还待结或已关闭。核减是费用变化，超收是当前账面余额，两者都不是资金已退。
+   * 仅在原费用行和原资金可核时给出对应金额。未付和超收按整单列一次，不得按期再累计。 */
+  closeout?: {
+    payable:number; outstanding:number|null; excess:number|null; feeReviewPending:boolean|null;
+    cancelledAt?:string; completedAt?:string;
+    cancellation?:{fee:number; unperformedReduction:number};
+  };
   /** 已出账期的剩余租金、其中已到期、其中已逾期。待核不表示没有欠款。 */
   billedUnpaid: number | null;
   dueNow: number | null;
@@ -166,7 +207,7 @@ export interface RentalCycleSettlement {
   /** 原订单收款口径与本次到期租金的关系，不表示渠道可用或可自动扣款。 */
   basis: "order_balance" | "different_balance" | "none_due" | "review";
   /** 只列真实收退及已经核实的分配。不返回渠道单号、操作键、内部摘要或经办人。 */
-  transactions: { kind: "payment" | "refund"; occurredAt:string; amount:number;
+  transactions: { kind: RentalCycleCashKind; occurredAt:string; amount:number; reversedAt?:string;
     applied: { sequence:number; amount:number; allocatedAt:string }[] }[];
 }
 /** 时段经过不代表已经交付。变更的原费用差额和资金实退分开列示。 */
@@ -174,6 +215,11 @@ export interface RentalCycleProgress {
   effectiveEndAt:string;
   /** 原服务逐次列出，不按账期复制，不从预定时段推断已完成。 */
   originalServices?: RentalOriginalServiceProgress;
+  /** 已核的原检查读数。仅在两个读数落在同一账期时标注该期；跨期绝不平均分摊。
+   * 缺读数、换件缺交接或修正依据不全时为 incomplete；读数本身不是一笔应收。 */
+  usage?: {state:"recorded"|"incomplete"|"not_applicable";
+    intervals:Array<{orderLineId:string;itemGroupId:string;fieldCode:string;unit:string;
+      startAt:string;endAt:string;baseline:number;current:number;delta:number;corrected:boolean;sequence?:number}>};
   periods:Array<{sequence:number; startAt:string; endAt:string; phase:"future"|"current"|"elapsed";
     issue:"issued"|"scheduled"|"due"|"review";billId?:string}>;
   changes:Array<{changeId:string;sequence:number;type:"partial_line_cancel"|"service_cancel"|"post_pickup_exchange";
@@ -187,6 +233,8 @@ export interface RentalCycleProgress {
     warehouseReceipts:Array<{itemGroupId:string;quantity:number;receivedAt:string}>;evidenceComplete:boolean};
 }
 export interface RentalCycleAgreement extends RentalCycleSummary {
+  correction?:RentalCycleCorrection & {revision:number;recordedAt:string};
+  pendingCorrection?:RentalCycleCorrection & {sourceHash:string};
   plan: RentalCyclePlan; observedAt: string;
   confirmedAt?: string; orderStatus?: string;
   bills: RentalCycleBill[];
@@ -199,9 +247,12 @@ export interface RentalCycleAgreement extends RentalCycleSummary {
   reminders?: RentalCycleReminder[];
   /** 仅原单范围内的真实资金投影。未完成核对时不展示推测的本期付款入口。 */
   funding?: { collected: number; refunded: number; due: number; depositHeld: number; preauthorizationHeld: number;
+    corporatePaid?:number; unallocatedCorporate?:number;
     pending: boolean; unallocated: number; unallocatedRefund: number;
-    /** 原单应保含待补款续期的增量。预授权持有额仅为原账记录，不能据此推断渠道尚未解冻或可继续扣款。 */
+    /** 原约定见 plan。取消、爽约和关单后不再补收；归还待结仍沿原结算核对保障是否曾足额。
+     * 实际持有、已退款和已释放分别沿原账；不能因履约结束推断资金已退或渠道已解冻。 */
     security?: { depositRequired: number; depositDue: number; preauthorizationRequired: number; captured: number;
+      depositRefunded?:number; preauthorizationReleased?:number;
       pendingExtensionDeposit: number; pendingExtensionPreauthorization: number } };
   /** 仅受权核销人员可见，客户不可取得待分配流水。 */
   sources?: RentalCycleCashSource[];

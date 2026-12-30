@@ -11,7 +11,7 @@ import { splitInstant, zonedToInstant, zoneSupported } from "../../core/time";
 import { cycleAt, cycleMoney, cycleStatuses, presentCycle, presentRenewal } from "./presentation";
 
 function renewalEnd(view: RentalCycleAgreement) {
-  if (view.status !== "active" || !cycleId(view.orderId) || !Array.isArray(view.renewals)
+  if (view.status !== "active" || view.plan.enterprisePayer || !cycleId(view.orderId) || !Array.isArray(view.renewals)
     || view.review && view.review !== "allocation_pending" || view.funding?.pending !== false) return;
   let end = view.plan.endAt;
   for (const row of view.renewals) {
@@ -39,7 +39,7 @@ const initial = () => ({ loading: false, busy: false, error: "", pending: "", pe
   directory: false, canRenew: false, renewalNote: "", renewalDate: "", renewalTime: "", renewalStart: "", currentEnd: "",
   offer: null as ReturnType<typeof presentRenewal> | null, requiresPayment: false,
   rows: [] as Array<{ id: string; title: string; text: string }>, detail: null as ReturnType<typeof presentCycle> | null,
-  page: 1, pages: 0, orderId: "", canConfirm: false, confirmExpired: false, wholePeriod: false, accepted: false, acceptedWhole: false });
+  page: 1, pages: 0, orderId: "", canConfirm: false, confirmExpired: false, wholePeriod: false, accepted: false, acceptedWhole: false, acceptedEnterprise: false });
 
 Page({
   behaviors: [themeBehavior], data: initial(),
@@ -161,11 +161,13 @@ Page({
   },
   onAccept(event: WechatMiniprogram.CheckboxGroupChange) {
     if (this.data.busy || this.data.pending || !this.current(this.generation)) return;
-    this.setData({ accepted: event.detail.value.includes("terms"), acceptedWhole: event.detail.value.includes("whole") });
+    this.setData({ accepted: event.detail.value.includes("terms"), acceptedWhole: event.detail.value.includes("whole"),
+      acceptedEnterprise: event.detail.value.includes("enterprise") });
   },
   async onConfirm() {
     const original = this.original, owner = this.owner, generation = this.generation, renewal = this.preview;
     if (!original || !owner || !this.current(generation) || this.data.busy || this.data.pending || !this.data.accepted
+      || original.plan.enterprisePayer && !this.data.acceptedEnterprise
       || this.data.wholePeriod && !this.data.acceptedWhole || !(renewal ? this.data.canRenew : this.data.canConfirm)) return;
     const live = () => this.current(generation) && this.original === original;
     this.setData({ busy: true, error: "" });
@@ -189,7 +191,7 @@ Page({
         this.original = undefined; this.setData({ detail: null, accepted: false, acceptedWhole: false, canConfirm: false });
         throw new Error("原协议、报价或办理截止已变化，请重新读取并确认。");
       }
-      const result = await owner.run(live, { view: original, wholePeriod: this.data.acceptedWhole });
+      const result = await owner.run(live, { view: original, wholePeriod: this.data.acceptedWhole, enterpriseAccepted: this.data.acceptedEnterprise });
       if (live()) this.complete(result);
     } catch (error) {
       if (!this.current(generation)) return;
@@ -207,7 +209,11 @@ Page({
       const result = await owner.run(() => this.current(generation), undefined, expected);
       if (!this.current(generation)) return;
       this.complete(result);
-    } catch (error) { if (this.current(generation)) this.fail(error); }
+    } catch (error) {
+      if (this.current(generation)) this.fail(error);
+      if (this.current(generation) && this.retained() && !this.data.pending)
+        this.setData({ accepted: false, acceptedWhole: false, acceptedEnterprise: false });
+    }
     finally { if (this.current(generation)) this.setData({ busy: false }); }
   },
   complete(result: RentalCycleReceipt) {

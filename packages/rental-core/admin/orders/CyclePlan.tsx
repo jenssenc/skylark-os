@@ -53,6 +53,7 @@ export function CyclePlan({ plan }: { plan: RentalCyclePlan }) {
     <ListSection title={t("原周期方案")}>
       <RecordFacts items={[
         { key: "quote", label: t("原报价"), value: <DataTableText primary={plan.quoteNo} secondary={plan.terms.quoteId} /> },
+        ...(plan.enterprisePayer ? [{ key: "payer", label: t("企业合同及付款主体"), value: plan.enterprisePayer.name + " · " + plan.enterprisePayer.noticeVersion, wide: true }] : []),
         { key: "expiry", label: t("原报价有效至"), value: at(plan.expiresAt) },
         { key: "range", label: t("有限承诺租期"), value: at(plan.startAt) + " — " + at(plan.endAt), wide: true },
         { key: "zone", label: t("营业时区"), value: plan.timeZone },

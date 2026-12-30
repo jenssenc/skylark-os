@@ -8,7 +8,7 @@ import { useLocale } from "@rental-os/platform-admin/locale";
 import { ActionButton, Alert, Button, DataTableStatus, DataTableText, Input, ListFilterBar, ListFilterItem, ListSection,
   RecordDetailStack, RecordFacts, Select, Table, useCompactList } from "@rental-os/platform-admin/ui";
 import { formatRentalMoney, type RentalCycleAgreement, type RentalCycleListQuery, type RentalCycleReceipt } from "@rental-os/rental-core";
-import { cycleBalance } from "@rental-os/rental-core/clients/staff";
+import { cycleBalance, cycleCashLabel } from "@rental-os/rental-core/clients/staff";
 import { availableCycleSources, canLogContact, CycleActionEditor, type CycleEdit } from "./CycleActionEditor";
 import { CycleDraftForm } from "./CycleDraftForm";
 import { CyclePlan, CycleRenewals, cycleTime, useCycleExpired } from "./CyclePlan";
@@ -180,6 +180,9 @@ function AgreementDetails({ view, operation, current, disabled, open, reload }: 
       {view.status === "draft" && (expired ? <Alert type="warning" title={t("已到起租时间或报价已过期，请重新报价。")} />
         : <p>{t("等待客户本人确认条款与原报价。")}</p>)}
       {view.review && <Alert type="warning" title={t(cycleReviews[view.review])} />}
+      {view.pendingCorrection && !view.correction && operation.allowed("correct") && <Button
+        disabled={disabled || view.funding?.pending !== false || !!view.settlement?.pendingRenewal}
+        onClick={() => open("correct")}>{t("追加账期更正")}</Button>}
       {view.status === "draft" && operation.allowed("withdraw") && <Button disabled={disabled} onClick={() => open("withdraw")}>{t("撤回协议草稿")}</Button>}
       {view.nextIssue && operation.allowed("issue") && <Button disabled={disabled} onClick={() => open("issue")}>{t("登记本期出账")} · {view.nextIssue}</Button>}
       {operation.allowed("allocate") && availableCycleSources(view).length > 0 && <Button disabled={disabled}
@@ -187,6 +190,15 @@ function AgreementDetails({ view, operation, current, disabled, open, reload }: 
       {operation.allowed("contact") && view.bills.some(canLogContact) && <Button disabled={disabled}
         onClick={() => open("contact")}>{t("登记逾期沟通")}</Button>}
     </ListSection>
+    {view.correction && <ListSection title={t("账期更正记录")}><RecordFacts items={[
+      { key: "change", label: t("原变更编号"), value: view.correction.changeId, wide: true },
+      { key: "time", label: t("更正登记时间"), value: at(view.correction.recordedAt) },
+      { key: "revision", label: t("原协议修订"), value: view.correction.revision },
+      { key: "original", label: t("原计划租金"), value: money(view.correction.originalRent) },
+      { key: "revised", label: t("更正后租金"), value: money(view.correction.revisedRent) },
+      ...view.correction.periods.map(row => ({ key: String(row.sequence), label: t("期次") + " " + row.sequence,
+        value: <>{money(row.originalAmount)} → {money(row.amount)} · {t("差额")} {money(row.delta)}</>, wide: true }))
+    ]} /></ListSection>}
     {balance && <ListSection title={t("到期租金与收退明细")}>
       <RecordFacts items={balance.facts.map(row => ({ key: row.label, label: row.label, value: row.value }))} />
       <Alert type={view.settlement?.basis === "review" ? "warning" : "info"} title={balance.note} />
@@ -220,30 +232,34 @@ function AgreementDetails({ view, operation, current, disabled, open, reload }: 
           { key: "issue", label: t("出账时点"), value: at(row.issuedAt) },
           { key: "due", label: t("应付时点"), value: at(row.dueAt) },
           { key: "amount", label: t("本期租金"), value: money(row.amount) },
+          ...(row.issuedAmount == null ? [] : [{ key: "issued", label: t("原出账金额"), value: money(row.issuedAmount) }]),
+          ...(row.corporateApplied == null ? [] : [{ key: "corporate", label: t("本期企业净核销"), value: money(row.corporateApplied) }]),
           { key: "collected", label: t("本期已核收款"), value: money(row.collected) },
           { key: "refunded", label: t("本期已核退款"), value: money(row.refunded) },
           { key: "unpaid", label: t("本期未付"), value: money(row.unpaid) },
           { key: "overdue", label: t("逾期"), value: row.overdue == null ? t("待核实") : t(row.overdue ? "本期逾期" : "截至时点未逾期") },
           ...row.allocations.map(item => ({ key: item.allocationId, label: t("原款编号") + " · " + item.sourceId, value: <DataTableText
-            primary={<>{t(item.kind === "payment" ? "到账" : "退款")} · {money(item.amount)}</>} secondary={item.allocationId + " · " + at(item.allocatedAt)} />, wide: true }))
+            primary={<>{cycleCashLabel(item, at, locale === "en-US")} · {money(item.amount)}</>} secondary={item.allocationId + " · " + at(item.allocatedAt)} />, wide: true }))
         ]} /> : undefined} columns={[
           { title: t("账单编号"), render: (_, row) => <DataTableText primary={row.billId} secondary={t("期次") + " " + row.sequence} /> },
           { title: t("收款状态"), render: (_, row) => t(cycleCollections[row.collection]) },
           { title: t("出账时点"), render: (_, row) => at(row.issuedAt) },
           { title: t("应付时点"), render: (_, row) => at(row.dueAt) },
-          { title: t("本期租金"), render: (_, row) => money(row.amount) },
-          { title: t("本期已核收款"), render: (_, row) => money(row.collected) },
+          { title: t("本期租金"), render: (_, row) => <DataTableText primary={money(row.amount)}
+            secondary={row.issuedAmount != null ? <>{t("原出账金额")} · {money(row.issuedAmount)}</> : undefined} /> },
+          { title: t("本期已核收款"), render: (_, row) => <DataTableText primary={money(row.collected)}
+            secondary={row.corporateApplied != null ? <>{t("本期企业净核销")} · {money(row.corporateApplied)}</> : undefined} /> },
           { title: t("本期已核退款"), render: (_, row) => money(row.refunded) },
           { title: t("本期未付"), render: (_, row) => money(row.unpaid) },
           { title: t("逾期"), render: (_, row) => row.overdue == null ? t("待核实") : t(row.overdue ? "本期逾期" : "截至时点未逾期") }
         ]} expandable={compact ? undefined : { expandedRowRender: row => <Table rowKey="allocationId" dataSource={row.allocations} pagination={false}
           columns={[{ title: t("归属编号"), dataIndex: "allocationId" }, { title: t("原款编号"), dataIndex: "sourceId" },
-            { title: t("类型"), render: (_, item) => t(item.kind === "payment" ? "到账" : "退款") },
+            { title: t("类型"), render: (_, item) => cycleCashLabel(item, at, locale === "en-US") },
             { title: t("已归属金额"), render: (_, item) => money(item.amount) }, { title: t("分配登记时间"), render: (_, item) => at(item.allocatedAt) }]} /> }} />
     </ListSection>
     {view.sources && operation.allowed("allocate") && <ListSection title={t("原款可分配记录")}>
       <Table rowKey="sourceId" dataSource={view.sources} pagination={{ pageSize: 12 }} scroll={{ x: "max-content" }} columns={[
-        { title: t("原款编号"), dataIndex: "sourceId" }, { title: t("类型"), render: (_, row) => t(row.kind === "payment" ? "到账" : "退款") },
+        { title: t("原款编号"), dataIndex: "sourceId" }, { title: t("类型"), render: (_, row) => cycleCashLabel(row, at, locale === "en-US") },
         { title: t("资金发生时间"), render: (_, row) => at(row.occurredAt) },
         { title: t("原款金额"), render: (_, row) => money(row.amount) }, { title: t("原款可分配余额"), render: (_, row) => money(row.remaining) }
       ]} />

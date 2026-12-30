@@ -1,5 +1,5 @@
 /** 本人周期协议沿正式 SDK。原键仅保存协议版本，断线只查原操作，不重新确认或换键。 */
-import { createRentalMiniProgramCycleApi, type RentalCycleAgreement, type RentalCycleRenewalPreview } from "@rental-os/rental-core/clients/miniprogram";
+import { createRentalMiniProgramCycleApi, matchesCycleRefusal, type RentalCycleAgreement, type RentalCycleRenewalPreview } from "@rental-os/rental-core/clients/miniprogram";
 import { request } from "../core/http";
 import { contextVersion, currentSession, principalVersion } from "../core/session";
 import { newKey } from "../core/keys";
@@ -28,12 +28,14 @@ export function captureCycle() {
       || !/^[a-f0-9]{64}$/u.test(ref.planHash)) throw new Error("周期原操作引用无法读取，请保留原记录核对");
     return ref;
   };
-  const run = async (visible: () => boolean, input?: { view: RentalCycleAgreement; wholePeriod: boolean; renewal?: RentalCycleRenewalPreview }, expected?: string) => {
+  const run = async (visible: () => boolean, input?: { view: RentalCycleAgreement; wholePeriod: boolean; enterpriseAccepted?: boolean; renewal?: RentalCycleRenewalPreview }, expected?: string) => {
     const check = () => { if (!current() || !visible()) throw new Error("本人、服务或页面已变化"); };
     check();
     const saved = pending();
     if (input ? !!saved : !saved || saved.operationId !== expected) throw new Error("请先核对周期原操作");
     const renewal = input?.renewal;
+    if (input && (Boolean(input.view.plan.enterprisePayer) !== Boolean(input.enterpriseAccepted)
+      || renewal && input.view.plan.enterprisePayer)) throw new Error("请核对企业合同及付款主体");
     const reference: Reference = input ? { operationId: newKey("cycle"), agreementId: input.view.agreementId,
       revision: input.view.revision, planHash: input.view.planHash, ...(renewal && { orderId: renewal.orderId }) } : saved!;
     if (input) writeRequiredStorage(key, reference);
@@ -43,8 +45,13 @@ export function captureCycle() {
     const acceptance = { ...version, acceptTerms: true as const, ...(input?.wholePeriod && { acceptWholePeriod: true as const }) };
     const result = !input ? await cycles.original(reference.operationId)
       : renewal ? await cycles.renew({ ...acceptance, newEndAt: renewal.newEndAt, previewHash: renewal.previewHash })
-        : await cycles.confirm(acceptance);
+        : await cycles.confirm({ ...acceptance, ...(input.enterpriseAccepted && { acceptEnterprisePayer: true as const }) });
     verify();
+    if (!orderId && result.state === "rejected" && matchesCycleRefusal(result, { ...version, action: "confirm" })) {
+      removeStorage(key);
+      if (pending()) throw new Error("原收据已读取，请继续核对原操作引用");
+      throw new Error("原操作已拒绝，门店未能确认该租期的供给，未建立订单。");
+    }
     if (result.state !== "committed" || result.action !== (orderId ? "renew" : "confirm") || result.operationId !== reference.operationId
       || result.agreementId !== reference.agreementId || result.planHash !== reference.planHash || result.revision !== reference.revision + 1
       || !cycleId(result.orderId) || orderId && (orderId !== result.orderId || !cycleId(result.extensionId)

@@ -58,10 +58,27 @@ export async function cycleQuote(sources: CycleSources, tx: CycleTx, {tenantId,w
   assertQuoteReadAccess(quote);
   const { request, pricingContext, consumedAt, consumedOrderId } = quote;
   const customerId = request.customerId;
+  const member=quote.membershipSnapshot, identity=request.bookingIdentity;
   if (!customerId || !cycleId.safeParse(customerId).success || request.customerType !== "personal"
-    || request.bookingIdentity?.enterpriseContractAndPayer || quote.membershipSnapshot && (
-      quote.membershipSnapshot.personalCustomerId!==customerId || quote.membershipSnapshot.enterpriseContractAndPayer!==false))
-    throw new ForbiddenException("企业协议需沿原企业授权和授信办理，个人通道不可代办");
+    || member && member.personalCustomerId!==customerId || (identity?.enterpriseContractAndPayer ?? false)!==(member?.enterpriseContractAndPayer ?? false))
+    throw new ForbiddenException("协议原报价的本人、合同或付款主体不一致");
+  let enterprisePayer:RentalCyclePlan["enterprisePayer"];
+  if (member?.enterpriseContractAndPayer) {
+    // 经营端仅可引用本人已确认告知的原件。逐单审批、旧版缺政策和商户受托报价不能从这里普通建单。
+    const basis=member.enterpriseBasis;
+    if (quote.sourceSnapshot.audience!=="client" || quote.sourceSnapshot.actor.id!==customerId
+      || identity?.bookingIdentity!=="enterprise_employee" || member.bookingIdentity!==identity.bookingIdentity
+      || !member.corporateCustomerId || member.corporateCustomerId!==identity.corporateCustomerId || !member.corporateMembershipId
+      || !member.corporateCustomerName?.trim() || !basis || basis.approvalMode!=="without_per_order" || basis.employeeRevision<1
+      || !basis.noticeVersion || identity.enterpriseDisclosure?.acknowledged!==true || identity.enterpriseDisclosure.noticeVersion!==basis.noticeVersion)
+      throw new ForbiddenException("企业周期协议须使用本人已告知、明确免逐单审批的企业付款报价");
+    if (current) {
+      const policies=sources.customers.enterprisePolicies;
+      policies.assertSameBasis(basis,await policies.revalidateQuote(tenantId,workspaceId,quote,tx));
+      await policies.assertQuoteAmount(tenantId,member.corporateCustomerId,member.corporateMembershipId,quote,tx);
+    }
+    enterprisePayer={name:member.corporateCustomerName,noticeVersion:basis.noticeVersion};
+  }
   if (!pricingContext?.timeZone || !quote.currency || !Number.isFinite(Date.parse(request.startAt))
     || !Number.isFinite(Date.parse(request.endAt)) || !Number.isFinite(Date.parse(quote.expiresAt))) throw new ConflictException("原计价时区或期限缺失");
   if (quote.taxRate == null || !Number.isFinite(quote.taxRate) || quote.taxRate < 0 ||
@@ -102,7 +119,9 @@ export async function cycleQuote(sources: CycleSources, tx: CycleTx, {tenantId,w
     membership: sumMoney(basis.groups.map(g => g.membership)), coupon: sumMoney(basis.groups.map(g => g.coupon)), rent: basis.net,
     payable: quote.payableAmount, deposit: quote.depositAmount, preauthorization: quote.preAuthAmount, periods };
   if (pricingBasis) snapshot.pricingBasis=pricingBasis;
+  if (enterprisePayer) snapshot.enterprisePayer=enterprisePayer;
   const quoteHash = requestFingerprint({ ...quote, consumedAt: undefined, consumedOrderId: undefined });
   const planHash = requestFingerprint({ tenantId,workspaceId,customerId,places,quoteHash,snapshot });
-  return { customerId, places, quoteHash, consumedAt, consumedOrderId, plan: { ...snapshot, planHash } };
+  return { customerId, places, quoteHash, consumedAt, consumedOrderId,
+    corporateId:enterprisePayer ? member?.corporateCustomerId : undefined, plan: { ...snapshot, planHash } };
 }

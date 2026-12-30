@@ -1,6 +1,6 @@
 /** 本人周期方案与账单只展示服务端原值，押金、租金及实收各自列示。 */
 import type { RentalCycleAgreement, RentalCyclePeriod, RentalCycleRenewalPreview } from "@rental-os/rental-core/clients/website";
-import { cycleBalance, cycleQuoteBreakdown } from "@rental-os/rental-core/clients/website";
+import { cycleBalance, cycleCashLabel, cycleQuoteBreakdown } from "@rental-os/rental-core/clients/website";
 import { originalBookingUnitLabel } from "../features/ai-native/booking-handoff";
 import { useSite } from "../SiteContext";
 import { knownMoney } from "../data/money";
@@ -68,6 +68,7 @@ export function CycleDetails({ view }: { view: RentalCycleAgreement }) {
       {pair(en ? "Read as of" : "核对时点", at(view.observedAt))}
       {pair(en ? "Business time zone" : "营业时区", plan.timeZone)}
       {pair(en ? "Original quote" : "原报价", plan.quoteNo + " · " + view.quoteId)}
+      {plan.enterprisePayer && pair(en ? "Contracting company and payer" : "企业合同及付款主体", plan.enterprisePayer.name + " · " + plan.enterprisePayer.noticeVersion)}
       {pair(en ? "Original quote expires" : "原报价有效至", at(plan.expiresAt))}
       {pair(en ? "Initial term" : "原协议租期", at(plan.startAt) + " — " + at(plan.endAt))}
       {view.confirmedAt && pair(en ? "Confirmed at" : "客户确认时间", at(view.confirmedAt))}
@@ -148,6 +149,13 @@ export function CycleDetails({ view }: { view: RentalCycleAgreement }) {
       {pair(en ? "Preauthorization held" : "原单持有预授权", money(view.funding.preauthorizationHeld))}
       {view.funding.pending && <p role="status">{en ? "Original funding needs verification" : "原资金尚待核对"}</p>}
     </section>}
+    {view.correction && <section className="wait-item">
+      <h3>{en ? "Billing correction" : "账期更正记录"}</h3>
+      {pair(en ? "Order change" : "原变更编号", view.correction.changeId)}
+      {pair(en ? "Recorded at" : "更正登记时间", at(view.correction.recordedAt))}
+      {pair(en ? "Rent before and after" : "更正前后租金", money(view.correction.originalRent) + " → " + money(view.correction.revisedRent))}
+      {view.correction.periods.map(row => <p key={row.sequence}>{en ? "Period " : "期次 "}{row.sequence} · {money(row.originalAmount)} → {money(row.amount)}</p>)}
+    </section>}
     {balance && <section className="wait-item">
       <h3>{en ? "Rent due, payments and refunds" : "到期租金与收退明细"}</h3>
       <div className="wait-grid">{balance.facts.map(item => <p key={item.label}>{item.label} · {item.value}</p>)}</div>
@@ -167,12 +175,14 @@ export function CycleDetails({ view }: { view: RentalCycleAgreement }) {
         {pair(en ? "Bill ID" : "账单编号", row.billId)}
         {pair(en ? "Issued" : "出账时点", at(row.issuedAt))}
         {pair(en ? "Payment due" : "应付时点", at(row.dueAt))}
+        {row.issuedAmount != null && pair(en ? "Originally billed" : "原出账金额", money(row.issuedAmount))}
+        {row.corporateApplied != null && pair(en ? "Net corporate credit" : "本期企业净核销", money(row.corporateApplied))}
         {pair(en ? "Verified collections" : "本期已核收款", money(row.collected))}
         {pair(en ? "Verified refunds" : "本期已核退款", money(row.refunded))}
         {pair(en ? "Amount unpaid" : "本期未付", money(row.unpaid))}
         {pair(en ? "Overdue" : "逾期", row.overdue == null ? missing : row.overdue ? (en ? "Overdue" : "已逾期") : (en ? "Not overdue as of this read" : "截至时点未逾期"))}
         {row.allocations.map(item => <p key={item.allocationId}>{en ? "Original funds" : "原款"} {item.sourceId} · {en ? "Allocation" : "归属编号"} {item.allocationId}
-          {" · "}{item.kind === "payment" ? (en ? "Payment" : "收款") : (en ? "Refund" : "退款")} · {money(item.amount)} · {at(item.allocatedAt)}</p>)}
+          {" · "}{cycleCashLabel(item, at, en)} · {money(item.amount)} · {at(item.allocatedAt)}</p>)}
       </details>)}
     </section>
   </>;

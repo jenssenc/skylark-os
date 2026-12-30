@@ -1,6 +1,7 @@
 /** 本人确认只保留原协议版本和原键。重新加载、双标签及未知结果均读取同一个原操作。 */
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { RentalCycleAgreement, RentalCycleRenewalPreview } from "@rental-os/rental-core/clients/website";
+import { matchesCycleRefusal } from "@rental-os/rental-core/clients/website";
 import { websiteBrowser, websiteStorage } from "../host";
 import { cycleApi, type captureCustomerHostSession } from "../data/authClient";
 import { validId } from "../waitlist/entry";
@@ -31,7 +32,7 @@ export function useCycleConfirmation(owner: Owner) {
   }, [key]);
   const state = restore(key);
   const check = () => { if (!active.current || !owner.current()) throw new DOMException("Customer scope changed", "AbortError"); };
-  const run = async (input?: { view: RentalCycleAgreement; wholePeriod: boolean; renewal?: RentalCycleRenewalPreview; prepare(): Promise<boolean> },
+  const run = async (input?: { view: RentalCycleAgreement; wholePeriod: boolean; enterpriseAccepted?: boolean; renewal?: RentalCycleRenewalPreview; prepare(): Promise<boolean> },
     current: () => boolean = () => true) => {
     const verifyPage = () => { check(); if (!current() || document.hidden) throw new DOMException("Page changed", "AbortError"); };
     verifyPage();
@@ -46,6 +47,8 @@ export function useCycleConfirmation(owner: Owner) {
         verifyPage();
         if (input && (restore(key).blocked || restore(key).pending)) throw new Error("cycle_original");
         const renewal = input?.renewal;
+        if (input && (Boolean(input.view.plan.enterprisePayer) !== Boolean(input.enterpriseAccepted)
+          || renewal && input.view.plan.enterprisePayer)) throw new Error("cycle_scope");
         const reference: Reference | undefined = input ? { operationId: crypto.randomUUID(), agreementId: input.view.agreementId,
           revision: input.view.revision, planHash: input.view.planHash, ...(renewal && { orderId: renewal.orderId }) } : saved.pending;
         if (!reference) throw new Error("cycle_original");
@@ -57,8 +60,13 @@ export function useCycleConfirmation(owner: Owner) {
         const acceptance = { ...version, acceptTerms: true as const, ...(input?.wholePeriod && { acceptWholePeriod: true as const }) };
         const result = !input ? await cycleApi.original(version.operationId)
           : renewal ? await cycleApi.renew({ ...acceptance, newEndAt: renewal.newEndAt, previewHash: renewal.previewHash })
-            : await cycleApi.confirm(acceptance);
+            : await cycleApi.confirm({ ...acceptance, ...(input.enterpriseAccepted && { acceptEnterprisePayer: true as const }) });
         verify();
+        if (!orderId && result.state === "rejected" && matchesCycleRefusal(result, { ...version, action: "confirm" })) {
+          storage.removeItem(key);
+          if (storage.getItem(key) !== null) throw new Error("cycle_original");
+          throw new Error("cycle_supply_refused");
+        }
         if (result.state !== "committed" || result.action !== (orderId ? "renew" : "confirm") || result.operationId !== reference.operationId
           || result.agreementId !== reference.agreementId || result.revision !== reference.revision + 1
           || result.planHash !== reference.planHash || !validId(result.orderId)

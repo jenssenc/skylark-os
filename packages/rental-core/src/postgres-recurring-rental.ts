@@ -7,10 +7,11 @@ import { requestFingerprint as hash } from "./postgres-idempotency";
 import { type CycleActor, CycleAccess, cyclePermit } from "./recurring-rental-access";
 import { cycleId, cycleHash, cycleOperation, cycleInputs } from "./recurring-rental-validation";
 import { CYCLE_BILL, CYCLE_CONTACT, CYCLE_MANAGE, CYCLE_RECONCILE, type RentalCycleSummary, type RentalCycleVersion,
-  type RentalCyclePlan, type RentalCycleReceipt, type RentalCycleOriginal, type RentalCycleStatus } from "./recurring-rental";
-import { cycleConflict, type CycleTx } from "./postgres-recurring-source";
+  type RentalCyclePlan, type RentalCycleReceipt, type RentalCycleOriginal, type RentalCycleRejection, type RentalCycleStatus } from "./recurring-rental";
+import { cycleClock, cycleConflict, type CycleTx } from "./postgres-recurring-source";
 import { cycleLedger } from "./postgres-recurring-billing";
 import { cycleRenewals } from "./postgres-recurring-renewal";
+import { EnterpriseOrderReaderService } from "./postgres-enterprise-orders";
 
 export interface AgreementRow {
   id: string; revision: number; status: RentalCycleStatus; customerId: string; locationId: string; quoteId: string;
@@ -36,17 +37,53 @@ export function checkCyclePlan(actor: CycleActor, row: AgreementRow) {
     || row.planHash !== planHash || planHash !== hash({ tenantId: actor.tenantId, workspaceId: actor.workspaceId, customerId,places,quoteHash,snapshot }))
     throw cycleConflict();
 }
-const receiptSchema = z.object({ action: z.enum(["draft","withdraw","confirm","issue","allocate","renew","contact"]), operationId: cycleOperation,
+const receiptSchema = z.object({ action: z.enum(["draft","withdraw","confirm","issue","allocate","renew","contact","correct"]), operationId: cycleOperation,
+  changeId:cycleId.optional(),
   state: z.literal("committed"), agreementId: cycleId, revision: z.number().int().positive(), planHash: cycleHash,
   occurredAt: z.string().datetime(), orderId: cycleId.optional(), sequence: z.number().int().positive().optional(),
   billId: cycleId.optional(), allocationId: cycleId.optional(), extensionId:cycleId.optional(),
   extensionState:z.enum(["pending_payment","effective"]).optional() }).strict().refine(r=>r.action==="renew"
     ? !!r.extensionId && !!r.extensionState && !!r.orderId && !r.billId && !r.allocationId && !r.sequence
-    : !r.extensionId && !r.extensionState);
+    : !r.extensionId && !r.extensionState).refine(r=>r.action==="correct" ? !!r.changeId && !!r.orderId && !r.billId && !r.allocationId && !r.sequence : !r.changeId);
 const command = "recurring.agreement";
+const refusal = z.object({state:z.literal("rejected"),occurredAt:z.string().datetime(),observedRevision:z.number().int().positive(),
+  basis:cycleHash,decisionHash:cycleHash}).strict();
+const refusalSchema = z.discriminatedUnion("action",[
+  refusal.extend({action:z.literal("confirm"),input:cycleInputs.confirm,reason:z.literal("supply_not_approved")}),
+  refusal.extend({action:z.literal("contact"),input:cycleInputs.contact,reason:z.enum(["revision_changed","bill_settled","already_contacted"])})
+]);
+type Decision = z.output<typeof refusalSchema>;
+type Refused = Pick<Extract<Decision,{action:"confirm"}>,"action"|"input"|"reason"> |
+  Pick<Extract<Decision,{action:"contact"}>,"action"|"input"|"reason">;
+export function cycleRejected(receipt:RentalCycleRejection) {
+  return new ConflictException({...receipt,message:receipt.action==="confirm" ? "本次确认未通过原供给审核，请核对原协议" :
+    "账单版本、结清或跟进状态已变化，本次未登记沟通"});
+}
 export class CycleStore {
   constructor(readonly access: CycleAccess) {}
-  async get(tx: CycleTx, actor: CycleActor, id: string, version?: RentalCycleVersion) {
+  async get(tx: CycleTx, actor: CycleActor, id: string, version?: RentalCycleVersion | "lock") {
+    const row=await this.load(tx,actor,id,this.access.scope(actor),!!version);
+    if (version && version!=="lock" && (version.agreementId !== id || version.revision !== row.revision || version.planHash !== row.planHash)) throw cycleConflict();
+    await this.access.customer(tx, actor,row.customerId);
+    if (row.orderId) await this.access.order(tx,actor,row.orderId,row.customerId);
+    return row;
+  }
+  /** 企业财务一律按当前本人企业资格及实际付款原单定位，不把代查人换成原使用人。 */
+  async enterpriseOrder(tx:CycleTx,actor:CycleActor,corporateId:string,orderId:string,id:string) {
+    const {enterpriseAccess}=this.access.sources.customers;
+    if (!actor.client) throw new ForbiddenException("企业财务须从企业客户入口核对");
+    const grant=await enterpriseAccess.requireWorkspaceAction(actor.client,corporateId,"finance:read",tx);
+    if (!grant.actions.includes("orders:read")) throw new ForbiddenException("缺少企业订单查看权限");
+    const reader=new EnterpriseOrderReaderService(this.access.sources.database,enterpriseAccess);
+    await reader.assertHistoryOrder(actor.client,corporateId,orderId,tx,true);
+    const row=await this.load(tx,actor,id,sql`a."tenantId"=${actor.tenantId} AND a."workspaceId"=${actor.workspaceId}
+      AND a.status='active' AND a."orderId"=${orderId} AND a.plan->'enterprisePayer' IS NOT NULL AND EXISTS (
+        SELECT 1 FROM rental_orders o WHERE o.id=a."orderId" AND o."tenantId"=a."tenantId" AND o."workspaceId"=a."workspaceId"
+          AND o."contractSubjectCustomerId"=${corporateId} AND o."payerSubjectCustomerId"=${corporateId})`,false);
+    if (!row.plan.enterprisePayer || !await this.orderBound(tx,actor,row)) throw cycleConflict();
+    return {row,grant};
+  }
+  private async load(tx:CycleTx, actor:CycleActor, id:string, scope:ReturnType<typeof sql>, lock:boolean) {
     // 所有后续动作都沿首次拟约时的原计划。当前行和摘要自洽仍不能代替最初的经营端操作和收据。
     const [row] = await tx.$queryRaw<(AgreementRow & { createdBy:string; draftAudience:string; draftKey:string;
       draftHash:string; draftReceipt:unknown; draftValid:boolean })[]>(sql`
@@ -58,7 +95,7 @@ export class CycleStore {
         AND v."workspaceId"=a."workspaceId" AND v."agreementId"=a.id AND v.revision=1
       LEFT JOIN rental_order_idempotency_records r ON r."tenantId"=v."tenantId" AND r."workspaceId"=v."workspaceId"
         AND r."idempotencyKey"=v."operationKey" AND r.action=${command} AND r.status='succeeded' AND r."orderId" IS NULL
-      WHERE ${this.access.scope(actor)} AND a.id=${id} ${version ? sql`FOR UPDATE OF a` : sql``}`);
+      WHERE ${scope} AND a.id=${id} ${lock ? sql`FOR UPDATE OF a` : sql``}`);
     if (!row) throw new NotFoundException("周期协议不存在或不可见");
     checkCyclePlan(actor,row);
     const draft=receiptSchema.safeParse(row.draftReceipt).data;
@@ -66,17 +103,68 @@ export class CycleStore {
       || row.draftHash!==hash({action:"draft",input:{operationId:draft.operationId,terms:row.plan.terms,planHash:row.planHash}})
       || hash(draft)!==hash({state:"committed",action:"draft",agreementId:id,revision:1,operationId:draft.operationId,
         planHash:row.planHash,occurredAt:row.createdAt.toISOString()})) throw cycleConflict();
-    if (version && (version.agreementId !== id || version.revision !== row.revision || version.planHash !== row.planHash)) throw cycleConflict();
-    await this.access.customer(tx, actor,row.customerId);
-    if (row.orderId) await this.access.order(tx,actor,row.orderId,row.customerId);
     return row;
+  }
+  // 拒绝不生成协议修订。沿原动作账封存请求和当时的上一份有效修订，不能按今天的草稿或余额反推旧号失败。
+  private async rejectionBasis(tx:CycleTx, actor:CycleActor, row:AgreementRow, refusal:Refused, revision:number, at:Date) {
+    const {tenantId,workspaceId}=actor, {input}=refusal, key=cycleKey(actor,input.operationId);
+    if (row.planHash!==input.planHash || row.id!==input.agreementId || revision>row.revision || input.revision>revision
+      || !Number.isFinite(at.getTime())) return;
+    if (refusal.action==="confirm") {
+      if (!actor.client || row.customerId!==actor.userId || revision!==1 || row.orderKey===key
+        || !!row.plan.enterprisePayer!==(refusal.input.acceptEnterprisePayer===true)
+        || (row.plan.terms.proration==="whole_period")!==(refusal.input.acceptWholePeriod===true)) return;
+    } else {
+      cyclePermit(actor,CYCLE_CONTACT);
+      if (row.status!=="active" || !row.orderId || !await this.orderBound(tx,actor,row)
+        || (input.revision<revision)!==(refusal.reason==="revision_changed")) return;
+    }
+    const [anchor]=await tx.$queryRaw<Array<{requestHash:string; receipt:unknown}>>(sql`
+      SELECT v."requestHash",r.response AS receipt FROM rental_cycle_revisions v
+      JOIN rental_order_idempotency_records r ON r."tenantId"=v."tenantId" AND r."workspaceId"=v."workspaceId"
+        AND r.action=${command} AND r."idempotencyKey"=v."operationKey" AND r.status='succeeded'
+        AND r."requestHash"=v."requestHash" AND r.response=v.evidence->'receipt'
+        AND r."orderId" IS NOT DISTINCT FROM ${refusal.action==="confirm" ? null : row.orderId}::text
+      WHERE v."tenantId"=${tenantId} AND v."workspaceId"=${workspaceId} AND v."agreementId"=${row.id}
+        AND v.revision=${revision} AND v."occurredAt"<=${postgresUtc(at)} AND r.response->>'agreementId'=v."agreementId"
+        AND r.response->>'planHash'=${row.planHash} AND r.response->>'revision'=v.revision::text
+        AND NOT EXISTS (SELECT 1 FROM rental_cycle_revisions t WHERE t."tenantId"=v."tenantId"
+          AND t."workspaceId"=v."workspaceId" AND t."operationKey"=${key})
+        AND NOT EXISTS (SELECT 1 FROM rental_order_idempotency_records a WHERE a."tenantId"=v."tenantId"
+          AND a."workspaceId"=v."workspaceId" AND a."idempotencyKey"=${key} AND a.action IN ('rental.order.create','order.extend'))
+        ${refusal.action==="contact"?sql`AND EXISTS (SELECT 1 FROM rental_cycle_bills b WHERE b."tenantId"=v."tenantId"
+          AND b."workspaceId"=v."workspaceId" AND b."agreementId"=v."agreementId" AND b."orderId"=r."orderId"
+          AND b.id=${refusal.input.billId} AND b.revision<=v.revision AND b."issuedAt"<=v."occurredAt")`:sql``}`);
+    if (anchor) return hash([key,row.customerId,row.quoteHash,anchor]);
+  }
+  private async verifyRejection(tx:CycleTx, actor:CycleActor, row:AgreementRow, decision:Decision, requestHash:string):Promise<RentalCycleRejection|undefined> {
+    const {decisionHash,...saved}=decision, {observedRevision,occurredAt,input}=saved;
+    if (decisionHash!==hash(saved) || hash({action:saved.action,input})!==requestHash
+      || await this.rejectionBasis(tx,actor,row,saved,observedRevision,new Date(occurredAt))!==saved.basis) return;
+    const {operationId,agreementId,planHash,revision}=input;
+    const data={state:"rejected" as const,operationId,agreementId,planHash,revision,observedRevision,occurredAt,retryable:false as const};
+    return saved.action==="confirm" ? {...data,action:saved.action,reason:saved.reason}
+      : {...data,action:saved.action,reason:saved.reason,billId:saved.input.billId};
+  }
+  async refuse(tx:CycleTx, actor:CycleActor, row:AgreementRow, rejected:Refused) {
+    const {action,input}=rejected, key=cycleKey(actor,input.operationId), request={action,input};
+    const at=await cycleClock(tx), basis=await this.rejectionBasis(tx,actor,row,rejected,row.revision,at);
+    if (!basis) throw cycleConflict();
+    const frozen={...rejected,state:"rejected" as const,occurredAt:at.toISOString(),observedRevision:row.revision,basis};
+    const saved=await this.access.sources.foundation.idempotent.executeInTransaction<Decision>({tenantId:actor.tenantId,
+      key,fallbackKey:key,action:command,request,orderId:action==="confirm"?null:row.orderId,
+      replay:async value=>refusalSchema.safeParse(value).data,run:async()=>({...frozen,decisionHash:hash(frozen)})},tx);
+    const result=await this.verifyRejection(tx,actor,row,saved.result,hash(request));
+    if (!result) throw cycleConflict();
+    return result;
   }
   async original(tx: CycleTx, actor: CycleActor, operationId: string, request?: object): Promise<RentalCycleOriginal | undefined> {
     const unknown = (): RentalCycleOriginal => ({ state: "unknown", operationId, retryable: false });
     const { tenantId,workspaceId } = actor, key = cycleKey(actor,operationId);
-    const [record] = await tx.$queryRaw<{ status: string; orderId: string | null; requestHash: string;
+    const [record] = await tx.$queryRaw<{ status: string; orderId: string | null; requestHash: string; refused:boolean;
       agreementId: string; action: string; revision: number; occurredAt: Date; evidence: {receipt?: unknown; reason?: unknown}; valid: boolean }[]>(sql`
       SELECT r.status,r."orderId",r."requestHash",v."agreementId",v.action,v.revision,v."occurredAt",v.evidence,
+        v."operationKey" IS NULL AND r.response->>'state'='rejected' AS refused,
         v."actorId"=${actor.userId} AND v.audience=${actor.audience} AND r."requestHash"=v."requestHash"
         AND r.response=v.evidence->'receipt' AS valid
       FROM (SELECT "idempotencyKey",status,"orderId","requestHash",response FROM rental_order_idempotency_records
@@ -85,6 +173,19 @@ export class CycleStore {
         AND "operationKey"=${key}) v ON r."idempotencyKey"=v."operationKey"`);
     if (!record) return;
     if (request && record.requestHash !== hash(request)) throw cycleConflict();
+    if (record.refused && record.status==="succeeded") {
+      const decision=await this.access.sources.foundation.idempotent.readReceipt({ tenantId,action:command,key,orderId:record.orderId,
+        replay:async value=>refusalSchema.safeParse(value).data ?? null },tx);
+      if (!decision || decision.input.operationId!==operationId) return unknown();
+      try {
+        const row=await this.get(tx,actor,decision.input.agreementId);
+        if (record.orderId!==(decision.action==="confirm" ? null : row.orderId)) return unknown();
+        return await this.verifyRejection(tx,actor,row,decision,record.requestHash) ?? unknown();
+      } catch (error) {
+        if (error instanceof ConflictException) return unknown();
+        throw error;
+      }
+    }
     if (!record.valid || record.status !== "succeeded") return unknown();
     const verified = await this.access.sources.foundation.idempotent.readReceipt({ tenantId, action: command, key, orderId: record.orderId,
       replay: async value => receiptSchema.safeParse(value).data ?? null },tx);
@@ -93,8 +194,9 @@ export class CycleStore {
       || (verified.orderId ?? null) !== record.orderId) return unknown();
     if (verified.action === "confirm" || verified.action === "renew") {
       if (!actor.client) throw new ForbiddenException("客户确认结果仅供本人核对");
-    } else cyclePermit(actor, verified.action === "issue" ? CYCLE_BILL : verified.action === "allocate" ? CYCLE_RECONCILE
+    } else cyclePermit(actor, verified.action === "issue" ? CYCLE_BILL : verified.action === "allocate" || verified.action==="correct" ? CYCLE_RECONCILE
       : verified.action === "contact" ? CYCLE_CONTACT : CYCLE_MANAGE);
+    if (verified.action==="correct") cyclePermit(actor,CYCLE_BILL);
     let row: AgreementRow;
     try { row = await this.get(tx,actor,verified.agreementId); }
     catch (error) {
@@ -124,6 +226,8 @@ export class CycleStore {
         // 只核到本次修订。之后的退款、冲正或下一期出账不改写这次办理的原结果。
         try {
           const ledger = await cycleLedger(tx,this,actor,row,verified.revision);
+          if (verified.action==="correct") return ledger.correction?.revision===verified.revision
+            && ledger.correction.changeId===verified.changeId ? verified : unknown();
           const bill = ledger.issued.find(b=>b.id===verified.billId && b.sequence===verified.sequence);
           if (!bill || (verified.action==="issue" ? bill.revision!==verified.revision
             : verified.action==="contact" ? ledger.contacts.get(bill.id)?.revision!==verified.revision
@@ -147,17 +251,34 @@ export class CycleStore {
       WHERE o."tenantId"=${actor.tenantId} AND o."workspaceId"=${actor.workspaceId} AND o.id=${row.orderId}
         AND o."customerId"=${row.customerId} AND o."quoteId"=${row.quoteId} AND o.currency=${row.plan.currency}
         AND o."customerType"='personal' AND o."createdBy"=${row.customerId}
+        AND COALESCE(o."userSubjectCustomerId",o."customerId")=o."customerId" AND o."agentId" IS NULL
+        AND q.request->>'customerId'=o."customerId" AND q.request->>'customerType'='personal'
+        ${row.plan.enterprisePayer ? sql`AND o."contractSubjectCustomerId"=o."payerSubjectCustomerId"
+          AND o."userSubjectCustomerId"=o."customerId" AND o."payerSubjectCustomerId"<>o."customerId"
+          AND q.request#>>'{bookingIdentity,corporateCustomerId}'=o."payerSubjectCustomerId"
+          AND q.request#>'{bookingIdentity,enterpriseContractAndPayer}'='true'::jsonb
+          AND q."membershipSnapshot"->>'corporateCustomerId'=o."payerSubjectCustomerId"
+          AND q."membershipSnapshot"->>'personalCustomerId'=o."customerId"
+          AND q."membershipSnapshot"->>'bookingIdentity'='enterprise_employee'
+          AND q."membershipSnapshot"->'enterpriseContractAndPayer'='true'::jsonb
+          AND q."membershipSnapshot"->>'corporateCustomerName'=${row.plan.enterprisePayer.name}
+          AND q."membershipSnapshot"#>>'{enterpriseBasis,noticeVersion}'=${row.plan.enterprisePayer.noticeVersion}
+          AND q."membershipSnapshot"#>>'{enterpriseBasis,approvalMode}'='without_per_order'
+          AND q."membershipSnapshot"->>'corporateMembershipId'=o."membershipSnapshot"->>'corporateMembershipId'
+          AND q."membershipSnapshot"->'enterpriseBasis'=o."membershipSnapshot"->'enterpriseBasis'
+          AND o."membershipSnapshot"->>'bookingIdentity'='enterprise_employee'
+          AND o."membershipSnapshot"->>'corporateCustomerId'=o."payerSubjectCustomerId"
+          AND o."membershipSnapshot"->>'personalCustomerId'=o."customerId"
+          AND o."membershipSnapshot"->'enterpriseContractAndPayer'='true'::jsonb` : sql`
         AND COALESCE(o."contractSubjectCustomerId",o."customerId")=o."customerId"
         AND COALESCE(o."payerSubjectCustomerId",o."customerId")=o."customerId"
-        AND COALESCE(o."userSubjectCustomerId",o."customerId")=o."customerId" AND o."agentId" IS NULL
         AND (o."membershipSnapshot" IS NULL OR o."membershipSnapshot"='null'::jsonb OR (
           o."membershipSnapshot"->>'personalCustomerId'=o."customerId"
           AND o."membershipSnapshot"->'enterpriseContractAndPayer'='false'::jsonb))
-        AND q.request->>'customerId'=o."customerId" AND q.request->>'customerType'='personal'
         AND COALESCE(q.request#>'{bookingIdentity,enterpriseContractAndPayer}','false'::jsonb)='false'::jsonb
         AND (q."membershipSnapshot" IS NULL OR q."membershipSnapshot"='null'::jsonb OR (
           q."membershipSnapshot"->>'personalCustomerId'=o."customerId"
-          AND q."membershipSnapshot"->'enterpriseContractAndPayer'='false'::jsonb))
+          AND q."membershipSnapshot"->'enterpriseContractAndPayer'='false'::jsonb))`}
         AND NOT EXISTS (SELECT 1 FROM rental_waitlist_selections s WHERE s."tenantId"=o."tenantId"
           AND s."workspaceId"=o."workspaceId" AND s."quoteId"=q.id)
         AND NOT q."legacyDepositUnverified" AND q.currency=o.currency AND q."quoteNo"=${row.plan.quoteNo}
@@ -187,6 +308,7 @@ export class CycleStore {
         AND v.evidence->>'orderKey'=v."operationKey" AND v.evidence->>'orderHash'=${row.orderHash}`);
     const input=cycleInputs.confirm.safeParse(confirmed?.input).data;
     if (!input || input.agreementId!==row.id || input.revision!==1 || input.planHash!==row.planHash
+      || !!row.plan.enterprisePayer!==(input.acceptEnterprisePayer===true)
       || (row.plan.terms.proration==="whole_period")!==(input.acceptWholePeriod===true)
       || row.orderKey!=="cycle:"+hash([actor.tenantId,actor.workspaceId,"client",row.customerId,input.operationId])
       || confirmed.requestHash!==hash({action:"confirm",input})) return false;

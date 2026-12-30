@@ -1,5 +1,5 @@
 /** 受理原身份和对象引用，员工拟约与客户确认分离。原号读取不触发支付或签约。 */
-import { BadRequestException, Body, Controller, Get, HttpCode, Inject, Param, Post, Req, UnauthorizedException } from "@nestjs/common";
+import { BadRequestException, Body, Controller, Get, Header, HttpCode, Inject, Param, Post, Req, UnauthorizedException } from "@nestjs/common";
 import type { ClientRequestContext } from "./client-context";
 import { RENTAL_HTTP_CYCLES, type RentalHttpApplications } from "./http-applications";
 import { rentalHttpIdempotencyKey } from "./http-context";
@@ -30,6 +30,10 @@ export class ClientCyclesController {
   }
   @Post("bills") @HttpCode(200) bills(@Req() req:Request,@Body() input:unknown) {
     return this.cycles.bills(personal(req),readCycleInput(cycleInputs.bills,input));
+  }
+  @Post("enterprise/bills") @HttpCode(200) @Header("Cache-Control","no-store") @Header("Vary","Authorization")
+  enterpriseBills(@Req() req:Request,@Body() input:unknown) {
+    return this.cycles.enterpriseBills(personal(req),readCycleInput(cycleInputs.enterpriseBills,input));
   }
   @Post("confirm") @HttpCode(200) confirm(@Req() req:Request,@Body() input:unknown) {
     return this.cycles.confirm(personal(req),command(req,readCycleInput(cycleInputs.confirm,input)));
@@ -70,6 +74,9 @@ export class RentalCyclesController {
   }
   @Post("allocate") @HttpCode(200) allocate(@Req() req:Request,@Body() input:unknown) {
     return this.cycles.allocate(cycleActor(),command(req,readCycleInput(cycleInputs.allocate,input)));
+  }
+  @Post("correct") @HttpCode(200) correct(@Req() req:Request,@Body() input:unknown) {
+    return this.cycles.correct(cycleActor(),command(req,readCycleInput(cycleInputs.correct,input)));
   }
   @Post("contact") @HttpCode(200) contact(@Req() req:Request,@Body() input:unknown) {
     return this.cycles.contact(cycleActor(),command(req,readCycleInput(cycleInputs.contact,input)));

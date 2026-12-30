@@ -4,7 +4,7 @@ export const cycleStatuses = { draft: "协议草稿", withdrawn: "协议已撤�
 export const cyclePricing = { installments: "整段租金分期收款", per_cycle: "逐周期形成租金" };
 export const cycleCadences = { fixed_days: "固定日数", calendar_month: "自然月", calendar_quarter: "自然季",
   monthly_anniversary: "起租日按月周年", yearly_anniversary: "起租日按年周年" };
-export const cycleActions = { draft: "保存协议草稿", withdraw: "撤回协议草稿", issue: "登记本期出账", allocate: "分配原款到本期", contact: "登记逾期沟通" };
+export const cycleActions = { draft: "保存协议草稿", withdraw: "撤回协议草稿", issue: "登记本期出账", correct: "追加账期更正", allocate: "分配原款到本期", contact: "登记逾期沟通" };
 export const cycleChannels = { phone: "电话沟通", in_person: "当面沟通" };
 export const cycleOutcomes = { reached: "已联系", unanswered: "未接听", disputed: "客户有异议" };
 export const cycleCollections = { unknown: "收款待核", unpaid: "本期未收款", partial: "本期部分收款", settled: "本期已结清", excess: "本期超收待处理" };
@@ -12,6 +12,22 @@ export const cycleReviews = { original_changed: "原订单已变化，请先核�
   funding_pending: "原资金尚待核对", allocation_pending: "原款存在待分配份额" };
 export const cycleRenewalStates = { pending_payment: "待补款，尚未生效", effective: "续约已生效", cancelled: "续约已取消", expired: "续约已过期" };
 export const rentalCycleMessages: AdminMessages = {
+  "追加账期更正": "Record a billing correction",
+  "企业合同及付款主体": "Contracting company and payer",
+  "原变更编号": "Original change ID",
+  "原变更生效时间": "Original change effective at",
+  "原计划租金": "Original planned rent",
+  "更正后租金": "Corrected rent",
+  "更正登记时间": "Correction recorded at",
+  "原出账金额": "Originally billed",
+  "差额": "Difference",
+  "账期更正记录": "Billing correction",
+  "按原单已生效的变更追加更正，保留原出账金额。不会再次扣款或退款。": "Keep the original bill and record the change already applied to the order. No new payment or refund will be made.",
+  "本期企业净核销": "Net corporate credit for this period",
+  "原收退或企业核销记录": "Original payment, refund or corporate credit",
+  "原协议修订已变化，未登记此次沟通。": "The agreement changed. This contact was not recorded.",
+  "账单已结清，未登记此次沟通。": "The bill is settled. This contact was not recorded.",
+  "本期已有沟通记录，未重复登记。": "A contact was already recorded for this period.",
   "登记逾期沟通": "Log overdue follow-up",
   "逾期沟通记录": "Overdue follow-up history",
   "沟通方式": "Contact method",

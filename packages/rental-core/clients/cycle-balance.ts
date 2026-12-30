@@ -1,5 +1,11 @@
 /** 各端只读服务端按受众裁剪的账单快照。每笔原款只出现一次，分配明细既不重记到账也不发起付款。 */
-import type { RentalCycleAgreement } from "../src/recurring-rental";
+import type { RentalCycleAgreement, RentalCycleCashKind } from "../src/recurring-rental";
+
+export function cycleCashLabel(row: { kind: RentalCycleCashKind; reversedAt?: string }, at: (value: string) => string, en = false) {
+  const name = { payment: ["收款", "Payment"], refund: ["退款", "Refund"], corporate_allocation: ["企业核销", "Corporate credit applied"] };
+  const label = name[row.kind]?.[en ? 1 : 0] ?? (en ? "Unverified" : "待核实");
+  return row.reversedAt ? label + (en ? " · Reversed at " : " · 已冲销于 ") + at(row.reversedAt) : label;
+}
 
 const notices = {
   issue: ["待出账", "Ready to bill"], bill_issued: ["账单已生成", "Bill issued"],
@@ -27,22 +33,58 @@ export function cycleBalance(view: RentalCycleAgreement, money: (amount: number 
   add("已出账未付租金", "Unpaid billed rent", settlement?.billedUnpaid);
   add("其中已到期", "Due now", settlement?.dueNow);
   add("其中已逾期", "Overdue", settlement?.overdue);
-  if (settlement?.pendingRenewal) add("尚未生效的续约待收", "Pending renewal balance", settlement.pendingRenewal);
+  // 旧版可能在原单取消后仍返回原约定作为待收。只隐藏失效的催收提示，真实收退与解冻沿原账展示。
+  const status = view.orderStatus?.toLowerCase();
+  const cancelled = view.review === "original_cancelled" || status === "no_show" || status === "cancelled";
+  const ended = cancelled || status === "completed";
+  const settling = status === "settling";
+  const final = settlement?.closeout;
+  if (final) {
+    add("整单核定费用", "Order charges", final.payable);
+    if (final.cancellation) {
+      add("其中取消费", "Cancellation fee included", final.cancellation.fee);
+      add("未履约核减", "Reduction for unfulfilled rental", final.cancellation.unperformedReduction);
+    }
+    add("整单尚欠", "Order balance due", final.outstanding);
+    add("整单超收", "Order overpayment", final.excess);
+    facts.push({ label: en ? "Fees pending review" : "待复核费用", value: final.feeReviewPending == null ? missing
+      : final.feeReviewPending ? (en ? "Yes" : "有") : (en ? "None" : "无") });
+  }
+  if (!ended && !settling && settlement?.pendingRenewal) add("尚未生效的续约待收", "Pending renewal balance", settlement.pendingRenewal);
+  if (funding.corporatePaid != null) add("原单企业净核销", "Net corporate credit applied", funding.corporatePaid);
+  if (view.sources && funding.unallocatedCorporate != null) add("待分配企业核销", "Unallocated corporate credit", funding.unallocatedCorporate);
   const security = funding.security;
-  add("应收押金", "Required deposit", security?.depositRequired);
-  add("未收押金", "Deposit outstanding", security?.depositDue);
-  add("应有预授权", "Required preauthorization", security?.preauthorizationRequired);
+  if (ended) {
+    add("原约定押金", "Original deposit", view.plan.deposit);
+    add("原约定预授权", "Original preauthorization", view.plan.preauthorization);
+  } else {
+    add("应收押金", "Required deposit", security?.depositRequired);
+    if (!settling) add("未收押金", "Deposit outstanding", security?.depositDue);
+    add("应有预授权", "Required preauthorization", security?.preauthorizationRequired);
+    if (!settling && security?.pendingExtensionDeposit) add("其中续约待补押金", "Deposit for pending renewal", security.pendingExtensionDeposit);
+    if (!settling && security?.pendingExtensionPreauthorization) add("其中续约待补预授权", "Preauthorization for pending renewal", security.pendingExtensionPreauthorization);
+  }
+  if (ended || settling || security?.depositRefunded) add("已退押金", "Deposit refunded", security?.depositRefunded);
+  if (ended || settling || security?.preauthorizationReleased) add("已释放预授权", "Preauthorization released", security?.preauthorizationReleased);
   if (security?.captured) add("已抵租金的保障款", "Security applied to rent", security.captured);
-  if (security?.pendingExtensionDeposit) add("其中续约待补押金", "Deposit for pending renewal", security.pendingExtensionDeposit);
-  if (security?.pendingExtensionPreauthorization) add("其中续约待补预授权", "Preauthorization for pending renewal", security.pendingExtensionPreauthorization);
   const period = (n: number) => en ? "Period " + n : "第 " + n + " 期";
-  const reminders = (view.reminders ?? []).map(row => [row.sequence && period(row.sequence), notices[row.kind]?.[i] ?? missing,
+  const reminders = (view.reminders ?? []).filter(({ kind }) => {
+    if (!ended && !settling) return true;
+    if (kind === "security_review") return settling || funding.depositHeld !== 0 || funding.preauthorizationHeld !== 0;
+    if (kind === "renewal_review" || kind === "renewal_pending") return false;
+    return !cancelled || kind === "bill_issued" || kind === "funding_review";
+  }).map(row => [row.sequence && period(row.sequence), notices[row.kind]?.[i] ?? missing,
     row.eventAt && at(row.eventAt)].filter(Boolean).join(" · "));
   const transactions = (settlement?.transactions ?? []).map(row => ({
-    title: [row.kind === "payment" ? (en ? "Payment" : "收款") : (en ? "Refund" : "退款"), money(row.amount), at(row.occurredAt)].join(" · "),
+    title: [cycleCashLabel(row, at, en), money(row.amount), at(row.occurredAt)].join(" · "),
     entries: row.applied.map(item => [period(item.sequence), money(item.amount), (en ? "Allocated " : "分配于 ") + at(item.allocatedAt)].join(" · "))
   }));
-  return { facts, note: settlement && basis[settlement.basis]?.[i] || basis.review[i], transactions, reminders };
+  const rentNote = settlement && basis[settlement.basis]?.[i] || basis.review[i];
+  const note = ended ? (en ? "No additional deposit or preauthorization is due. Check the original order for refunds and releases."
+    : "无需再补押金或预授权。核减和超收不代表已经退款，请按原单核对收退与解冻。")
+    : settling ? (en ? "Check the deposit and preauthorization history before closing the order. Verify refunds separately."
+      : "归还待结，请核对押金和预授权是否曾经足额，退款及解冻另核。") : rentNote;
+  return { facts, note, transactions, reminders };
 }
 
 export function cycleBalanceText(view: RentalCycleAgreement, money: (amount: number | null) => string, at: (time: string) => string) {
