@@ -1,7 +1,7 @@
 /**
  * PG v1.4 数据库架构不变量与反回归总门禁（§3.6、§7.2、§7.3）。
  * 覆盖：
- * 1. 保留 PG 17 原 732 表 / 1,180 外键基线，核完整发行及选装材料的前导索引、标识符和 public.；
+ * 1. 保留 PG 17 原 732 表 / 1,180 外键基线，核逐表归属、继承原行、前导索引、标识符和 public.；
  * 2. 四大独立 Core（CRM/MM/Tickets/Records）零跨平台物理外键；
  * 3. v1.4 §7.2.1 L1 专属双边桥接精确外键台账（rental-core 107、ai-extension 1+9+16、rental-legacy-ai 5+16、平台 0 反向外键）；
  * 4. PgBouncer 事务池友好与反 2PC 门禁（零会话级建议锁、零 PREPARE TRANSACTION、零 TEMP TABLE、零运行期 SET search_path）；
@@ -31,7 +31,7 @@ function walk(dir, filter, out = []) {
 // 固定字面量，未知形状、缺件或目录多出 SQL 都失败，不回退到同目录文件。
 const { createHash } = require("node:crypto");
 const { postgresMigrationStatements, postgresStructureFromMigrations } = require("../packages/platform-core-host/src/postgres-structure.ts");
-const { sources, reconcileTables } = require("../scripts/ops/postgres-table-ownership.cjs");
+const { sources, reconcileTables, checkInheritance } = require("../scripts/ops/postgres-table-ownership.cjs");
 const { MULTIMODAL_MIGRATIONS } = require("../packages/multimodal-core/src/migrations.ts");
 const read = file => fs.readFileSync(path.join(ROOT, file), "utf8");
 const digest = bytes => createHash("sha256").update(bytes).digest("hex");
@@ -138,18 +138,21 @@ function auditStructure(modules, baseline) {
   const tables = postgresStructureFromMigrations([structural.join(";\n") + ";"]);
   const own = new Map(tables.map(table => [table.name, table]));
   // 建表材料决定主责，归属键和外键查安装完后置约束的最终结构。
-  const checked = new Set();
+  const checked = new Map();
   for (const { source, id, statements } of materials) {
     const created = statements.flatMap(sql => {
       const name = /^CREATE\s+TABLE\s+"((?:""|[^"])+)"/i.exec(sql)?.[1].replaceAll('""', '"');
       if (!name) return [];
       assert.ok(own.has(name) && !checked.has(name), source + " 建表来源不唯一：" + name);
-      checked.add(name);
       return [own.get(name)];
     });
-    reconcileTables(source, id, created);
+    for (const [name, rule] of reconcileTables(source, id, created)) checked.set(name, rule);
   }
-  assert.deepEqual(checked, new Set(own.keys()), "有表未核归属");
+  assert.deepEqual(new Set(checked.keys()), new Set(own.keys()), "有表未核归属");
+  const verify = checkInheritance(own, checked);
+  if (!baseline && modules.some(mod => mod.name === "platform")) {
+    auditInheritedRows(own, checked, verify, modules.some(mod => mod.name === "rental-core"));
+  }
   for (const sql of statements) {
     assert.doesNotMatch(sql, /\bpublic\s*\./i);
     for (const [, id] of sql.matchAll(/"((?:""|[^"])+)"/g)) {
@@ -166,7 +169,62 @@ function auditStructure(modules, baseline) {
   return tables;
 }
 
-test("§7.2 原 732 表、1,180 外键及全量增量、选装、后置迁移的结构与索引", () => {
+// 只投影核归属需要的列。按每个组合的真实外键和原主键找行，保留零行、多行及不同快照。
+function auditInheritedRows(tables, registered, verify, hasRental) {
+  const place = { tenantId: "tenant-a", workspaceId: "shop" };
+  const owner = { scope: "container", ...place };
+  const rows = {
+    Role: [{ id: "role", tenantId: place.tenantId }], Permission: [{ id: "permission" }],
+    ai_budget_reservations: [{ id: "hold", scopeId: "consumer", scopeKind: "workspace", ...place }],
+    ai_budget_policies: [{ id: "policy", scopeId: "platform" }],
+    ai_knowledge_documents: [{ id: "doc", ...place }, { id: "other", ...place }],
+    ai_knowledge_versions: [{ id: "version", documentId: "doc" }]
+  };
+  const snapshot = data => (table, where) => data[table].filter(row => Object.keys(where).every(k => row[k] === where[k]));
+  const lookup = snapshot(rows);
+  for (const [name, row, expected, column] of [
+    ["RolePermission", { roleId: "role", permissionId: "permission" }, { scope: "tenant", tenantId: place.tenantId }, "permissionId"],
+    ["ai_budget_allocations", { reservationId: "hold", policyId: "policy" },
+      { scope: "ai-scope", scopeId: "consumer", scopeKind: "workspace", ...place }, "policyId"]
+  ]) {
+    const input = { row, owner: expected, lookup, original: null };
+    verify(name, input);
+    const table = tables.get(name), ref = table.foreignKeys.find(fk => fk.columns[0] === column);
+    assert.throws(() => verify(name, { ...input, lookup: snapshot({ ...rows, [ref.targetTable]: [] }) }), /父行缺失/);
+    // 同一子表再指向同一目标，只有原声明那一列可以不决定归属。
+    const extra = new Map(tables).set(name, { ...table,
+      columns: [...table.columns, { ...table.columns.find(c => c.name === column), name: "otherId" }],
+      foreignKeys: [...table.foreignKeys, { ...ref, name: "additional", columns: ["otherId"] }]
+    });
+    const checkExtra = checkInheritance(extra, registered);
+    assert.throws(() => checkExtra(name, { ...input, row: { ...row, otherId: row[column] } }), /关联行归属冲突/);
+  }
+  const chunk = { id: "chunk", versionId: "version" };
+  const input = { row: chunk, owner, lookup, original: { row: chunk, lookup } };
+  verify("ai_knowledge_chunks", input);
+  const changed = snapshot({ ...rows, ai_knowledge_versions: [{ id: "version", documentId: "other" }] });
+  assert.throws(() => verify("ai_knowledge_chunks", { ...input, lookup: changed }), /原行换父/);
+  if (!hasRental) return;
+
+  const order = { id: "order", ...place }, line = { id: "line", orderId: order.id, itemGroupId: "group", pricingGroupId: null };
+  const rental = {
+    rental_orders: [order, { id: "next", ...place }], rental_order_lines: [line, { ...line, id: "line2", orderId: "next" }],
+    rental_item_groups: [{ id: "group", ...place }, { id: "away", ...place, workspaceId: "other" }],
+    rental_assets: [{ id: "local", ...place, locationId: "loc" }, { id: "foreign", ...place, tenantId: "tenant-b", locationId: "loc" }]
+  };
+  const row = { id: "allocation", orderId: order.id, orderLineId: line.id, itemGroupId: null, assetId: "local" };
+  const original = { row, lookup: snapshot(rental) };
+  const check = (change, current = rental) => verify("rental_allocations", { row: { ...row, ...change }, owner, original, lookup: snapshot(current) });
+  check({});
+  assert.throws(() => check({ orderId: "missing" }), /父行缺失/);
+  assert.throws(() => check({}, { ...rental, rental_orders: [order, order] }), /重复/);
+  assert.throws(() => check({ orderLineId: "line2" }), /指向不同父对象/);
+  assert.throws(() => check({ orderId: "next", orderLineId: "line2" }), /原行换父/);
+  assert.throws(() => check({ assetId: "foreign" }), /关联行归属冲突/);
+  assert.throws(() => check({ itemGroupId: "away" }), /关联行归属冲突/);
+}
+
+test("§7.2 原 732 表、1,180 外键及全量增量、选装、后置迁移的结构、索引与继承归属", () => {
   const actual = ["apps", "packages"].flatMap(dir => walk(path.join(ROOT, dir), file => /\.sql$/i.test(file)))
     .map(file => path.relative(ROOT, file).split(path.sep).join("/"));
   assert.deepEqual(actual.sort(), [...declared].sort(), "实际 SQL 与已审迁移清单必须双向一致");

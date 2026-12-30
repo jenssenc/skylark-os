@@ -12,12 +12,14 @@ const bridge = authority => ({ authority, relocation: "platform+rental:L1", dest
 
 // 键名末尾 ? 表示原列允许空值，需结合非空原键判断范围，不能视为公共授权。
 const group = (scope, keys, tables, parent) => ({ scope, keys, tables, parent });
+const shared = (scope, keys, reason, ...tables) => ({ scope, keys, reason, tables });
 const tenant = (...tables) => group("tenant", ["tenantId"], tables);
 const tenantSql = (...tables) => group("tenant", ["tenant_id"], tables);
 const workspace = (...tables) => group("container", ["tenantId", "workspaceId"], tables);
 const aiScope = (...tables) => group("ai-scope", ["scopeId"], tables);
-const inherited = (table, key, target, column = "id") =>
-  group("inherited", [key], [table], { table: target, keys: [column] });
+const inherited = (table, key, target, referenceOnly) => ({
+  ...group("inherited", [key], [table], { table: target, keys: ["id"] }), referenceOnly
+});
 
 // 三个同号 AI 包共用部分逐表声明。历史公共包不含参与关系及协作表；混装另有十二张行业扩展表。
 const commonAi = [
@@ -35,11 +37,11 @@ const commonAi = [
   aiScope(
     "ai_model_configuration_operations", "ai_provider_profiles", "ai_text_capability_receipts",
     "ai_provider_capability_evidence", "ai_gateway_invocations", "ai_gateway_tool_call_bindings",
-    "ai_gateway_accounting_receipts", "ai_task_execution_budgets", "ai_task_execution_charges",
+    "ai_task_execution_budgets", "ai_task_execution_charges",
     "ai_task_run_preparations", "ai_task_run_overheads", "ai_task_run_plans", "ai_task_plan_policies",
     "ai_task_action_inputs", "ai_task_action_policies", "ai_task_result_artifacts",
     "ai_task_execution_phase_starts", "ai_task_execution_phase_receipts", "ai_task_input_requests",
-    "ai_task_input_receipts", "ai_budget_policies", "ai_budget_reservations", "ai_budget_ledger_entries",
+    "ai_task_input_receipts", "ai_budget_policies",
     "ai_conversations", "ai_conversation_turns", "ai_conversation_operations", "ai_task_original_requests",
     "ai_tasks", "ai_runs", "ai_steps", "ai_proposals", "ai_proposal_versions", "ai_proposal_actions",
     "ai_approvals", "ai_approval_consumptions", "ai_task_events", "ai_gateway_price_records",
@@ -47,8 +49,12 @@ const commonAi = [
   ),
   group("ai-scope", ["kind", "scopeKey", "tenantId?", "workspaceId?"], ["ai_scopes", "ai_legacy_b02_scopes"]),
   group("ai-scope", ["scopeKind", "tenantId?", "workspaceId?", "actorId", "callId"], ["ai_invocation_admissions"]),
+  group("ai-scope", ["scopeId", "scopeKind", "tenantId?", "workspaceId?"], ["ai_gateway_accounting_receipts", "ai_budget_reservations"]),
+  group("ai-scope", ["scopeId", "scopeKind", "tenantId?"], ["ai_budget_ledger_entries"]),
   inherited("ai_platform_model_connections", "profileId", "ai_provider_profiles"),
-  inherited("ai_budget_allocations", "reservationId", "ai_budget_reservations"),
+  // 分配沿预留归属，原计量允许同时引用平台和租户政策。
+  inherited("ai_budget_allocations", "reservationId", "ai_budget_reservations",
+    { columns: ["policyId"], targetTable: "ai_budget_policies", targetColumns: ["id"] }),
   inherited("ai_knowledge_versions", "documentId", "ai_knowledge_documents"),
   inherited("ai_knowledge_chunks", "versionId", "ai_knowledge_versions"),
   inherited("ai_knowledge_acl", "documentId", "ai_knowledge_documents")
@@ -66,20 +72,26 @@ const sources = {
   platform: {
     "platform.foundation": [
       // 租户的登记对象是平台根；只有租户行自身以 id 标识。会话的可切换空间不是归属依据。
-      group("platform", ["id"], ["Tenant", "subscription_standard_prices", "commerce_plan_versions", "commerce_operator_configs",
-        "official_calendar_sources", "platform_demo_requests", "Permission"]),
-      group("platform", ["code"], ["subscription_feature_catalog"]),
-      group("platform", ["loginKeyHash"], ["auth_login_failures"]),
-      group("platform", ["scopeKey", "bucketStart"], ["platform_api_rate_buckets"]),
-      group("platform", ["configId", "eventId"], ["commerce_webhook_receipts"]),
+      shared("platform", ["id"], "平台负责租户根登记，租户行自身由 id 定位", "Tenant"),
+      shared("platform", ["id"], "跨租户使用的权限字典，授予关系在角色侧", "Permission"),
+      shared("platform", ["id"], "平台制定的标准价、方案和收款配置，非租户订阅或支付事实",
+        "subscription_standard_prices", "commerce_plan_versions", "commerce_operator_configs"),
+      shared("platform", ["id"], "按地区发布的公共日历来源", "official_calendar_sources"),
+      shared("platform", ["id"], "未开户访客在平台提交的演示申请", "platform_demo_requests"),
+      shared("platform", ["code"], "平台功能目录，租户开通另有原账", "subscription_feature_catalog"),
+      shared("platform", ["loginKeyHash"], "身份核定前按登录键计数", "auth_login_failures"),
+      shared("platform", ["scopeKey", "bucketStart"], "平台入口按范围和时间窗计数", "platform_api_rate_buckets"),
+      shared("platform", ["configId", "eventId"], "平台通道先按配置和事件去重，再查业务对象", "commerce_webhook_receipts"),
       inherited("official_calendar_source_versions", "sourceId", "official_calendar_sources"),
       inherited("user_appearance_preferences", "userId", "User"),
       inherited("auth_sessions", "userId", "User"),
       inherited("UserRole", "userId", "User"),
-      inherited("RolePermission", "roleId", "Role"),
+      // 权限字典由平台维护，租户归属沿角色。
+      inherited("RolePermission", "roleId", "Role",
+        { columns: ["permissionId"], targetTable: "Permission", targetColumns: ["id"] }),
       // 订阅平台事件及开户前记录允许没有租户，必须核原事件或原开户操作。
-      group("platform-or-tenant", ["id", "tenantId?"], ["subscription_events"]),
-      group("platform-or-tenant", ["operationKey", "tenantId?"], ["commerce_onboardings"]),
+      shared("platform-or-tenant", ["id", "tenantId?"], "平台级订阅变动没有具体租户", "subscription_events"),
+      shared("platform-or-tenant", ["operationKey", "tenantId?"], "开户操作先于租户创建", "commerce_onboardings"),
       tenantSql("platform_core_access_locks", "platform_tenant_core_grants", "platform_member_core_assignments",
         "platform_core_management_operations", "platform_core_binding_operations"),
       group("tenant-binding", ["tenant_id", "core_id", "scope_hash"], ["platform_core_bindings"]),
@@ -104,7 +116,7 @@ const sources = {
   },
   "platform-bridge": {
     "platform-bridge.initial": [tenant("platform_execution_leases", "platform_authority_epochs"),
-      group("platform", ["nodeId", "requestId"], ["platform_bridge_nonces"])]
+      shared("platform", ["nodeId", "requestId"], "桥接节点按请求去重，不依赖业务租户", "platform_bridge_nonces")]
   },
   "ai-native-public": {
     "ai-native.20261219000000-pg-initial": [...commonAi, group("ai-scope", ["scope_id"], ["ai_task_read_relations"])],
@@ -119,10 +131,11 @@ const sources = {
   "rental-core": {
     "rental.20261219000000-pg-initial": [
       // 全部署品类与散列桶不按单个租户搬走。成员和明细依据所属父对象，不以关联的商品、资产反推租户。
-      group("core-shared", ["scopeKey", "bucketStart"], ["client_api_rate_buckets"]),
-      group("core-shared", ["code"], ["rental_category_definitions"]),
-      group("core-shared", ["categoryCode"], ["rental_category_versions", "rental_category_governance_audits"]),
-      group("core-shared", ["versionId"], ["rental_category_version_policies"]),
+      shared("core-shared", ["scopeKey", "bucketStart"], "全部署入口的散列限流桶不能反推单租户", "client_api_rate_buckets"),
+      shared("core-shared", ["code"], "全局品类定义，开放名单不是所有者", "rental_category_definitions"),
+      shared("core-shared", ["categoryCode"], "全局品类的版本和治理历史，租户采用另记",
+        "rental_category_versions", "rental_category_governance_audits"),
+      shared("core-shared", ["versionId"], "版本创建、升级和恢复政策按全局品类版本维护", "rental_category_version_policies"),
       inherited("rental_pricing_group_members", "pricingGroupId", "rental_pricing_groups"),
       inherited("rental_bundle_components", "bundleItemGroupId", "rental_item_groups"),
       inherited("payment_reconciliation_lines", "batchId", "payment_reconciliation_batches"),
@@ -337,10 +350,11 @@ const sources = {
       inherited("mcp_oauth_access", "familyId", "mcp_oauth_families"),
       inherited("mcp_oauth_refresh", "familyId", "mcp_oauth_families"),
       inherited("mcp_oauth_grant_authorizations", "grantId", "mcp_oauth_grants"),
-      group("platform", ["clientId"], ["mcp_oauth_public_clients", "mcp_oauth_public_client_operations", "mcp_oauth_public_client_reviews"]),
-      group("platform", ["resource"], ["mcp_oauth_platform_admissions", "mcp_oauth_consent_reviews"]),
-      group("platform-or-container", ["targetKind", "resource", "tenantId?", "workspaceId?"],
-        ["mcp_oauth_admission_operations", "mcp_oauth_consent_policy_operations"]),
+      shared("platform", ["clientId"], "公共客户端注册、操作和审查归平台，授权另核租户和空间",
+        "mcp_oauth_public_clients", "mcp_oauth_public_client_operations", "mcp_oauth_public_client_reviews"),
+      shared("platform", ["resource"], "平台级资源准入与告知规则", "mcp_oauth_platform_admissions", "mcp_oauth_consent_reviews"),
+      shared("platform-or-container", ["targetKind", "resource", "tenantId?", "workspaceId?"],
+        "政策操作按原目标区分平台或经营空间", "mcp_oauth_admission_operations", "mcp_oauth_consent_policy_operations"),
       group("notice", ["scopeKey"], ["mcp_oauth_notice_reviews", "mcp_oauth_notice_review_drafts"]),
       tenant("mcp_oauth_subject_bindings", "mcp_oauth_public_client_review_drafts"),
       workspace(
@@ -386,19 +400,28 @@ const responsibilities = {
   crm, multimodal
 };
 
+const tenantScopes = new Set(["tenant", "container", "tenant-binding", "member"]);
+const sharedScopes = new Set(["platform", "core-shared", "platform-or-tenant", "platform-or-container"]);
+const controlledScopes = new Set(["ai-scope", "oauth-family", "oauth-authorization", "grant-goal", "notice"]);
+const tenantKey = name => name === "tenantId" || name === "tenant_id";
+const sameKeys = (a, b) => a.length === b.length && a.every((key, i) => key === b[i]);
+const tableRules = (source, migration) => (sources[source] ?? generated[source])?.[migration];
+
 function reconcileTables(source, migration, tables) {
   const label = source + "/" + migration;
   const owner = responsibilities[source];
-  const rules = (sources[source] ?? generated[source])?.[migration];
+  const rules = tableRules(source, migration);
   if (!owner?.authority || !owner.relocation || !owner.destruction || !Array.isArray(rules))
     throw new Error("未经登记的数据来源：" + label);
   const registered = new Map();
-  for (const { scope, keys, tables: names, parent } of rules) {
-    if (!scope || !keys.length || !names.length || (scope === "inherited") !== Boolean(parent))
+  for (const { scope, keys, tables: names, parent, reason } of rules) {
+    if (!keys.length || !names.length || (scope === "inherited") !== Boolean(parent)
+      || (!parent && !tenantScopes.has(scope) && !sharedScopes.has(scope) && !controlledScopes.has(scope)))
       throw new Error("数据范围或归属依据不全：" + label);
+    if (sharedScopes.has(scope) && !reason?.trim()) throw new Error("未说明共享依据：" + label + "." + names[0]);
     for (const name of names) {
       if (registered.has(name)) throw new Error("重复表归属：" + label + "." + name);
-      registered.set(name, { ...owner, scope, keys, parent });
+      registered.set(name, { ...owner, source, migration, scope, keys, parent, reason });
     }
   }
   const actual = new Set(tables.map(table => table.name));
@@ -407,17 +430,132 @@ function reconcileTables(source, migration, tables) {
   if (actual.size !== tables.length || missing.length || stale.length)
     throw new Error(label + " 表归属不符：未分类 [" + missing + "]，已移除 [" + stale + "]，重名 " + (tables.length - actual.size));
   for (const table of tables) {
-    const { keys, parent } = registered.get(table.name);
+    const { scope, keys, parent } = registered.get(table.name);
+    const tenants = table.columns.filter(col => tenantKey(col.name));
+    if (tenants.length > 1 || tenants.some(col => !keys.includes(col.name + (col.nullable ? "?" : "")))
+      || (tenantScopes.has(scope) && (tenants.length !== 1 || tenants[0].nullable))
+      || (parent && tenants.length)) throw new Error("租户归属缺失或冲突：" + label + "." + table.name);
     for (const key of keys) {
       const column = table.columns.find(col => col.name === key.replace(/\?$/, ""));
       if (!column || column.nullable !== key.endsWith("?"))
         throw new Error("归属键缺失或空值条件变化：" + label + "." + table.name + "." + key);
     }
-    if (parent && !table.foreignKeys.some(fk => fk.targetTable === parent.table && fk.columns.length === keys.length
-      && keys.every((key, i) => fk.columns[i] === key && fk.targetColumns[i] === parent.keys[i])))
-      throw new Error("归属外键不符：" + label + "." + table.name + " → " + parent.table);
+    if (parent) {
+      const refs = table.foreignKeys.filter(fk => sameKeys(fk.columns, keys));
+      if (refs.length !== 1 || refs[0].targetTable !== parent.table || !sameKeys(refs[0].targetColumns, parent.keys))
+        throw new Error("归属外键缺失、冲突或换父：" + label + "." + table.name + " → " + parent.table);
+    }
   }
   return registered;
 }
 
-module.exports = { sources, generated, reconcileTables };
+// 父键的唯一性需看完整组合（含后置约束）。外键指向同名的表或列，不代表归属链一定收敛。
+function checkInheritance(tables, registered) {
+  const routes = new Map();
+  for (const [name, rule] of registered) {
+    if (!rule.parent) continue;
+    const shape = tables.get(name);
+    const primary = shape.indexes.find(ix => ix.primary)?.columns;
+    if (!primary?.length) throw new Error("缺少核原行的主键：" + name);
+    const path = new Set([name]);
+    let current = rule;
+    while (current.parent) {
+      const { table, keys } = current.parent;
+      const target = tables.get(table), next = registered.get(table);
+      if (path.has(table) || !target || !next || current.authority !== next.authority)
+        throw new Error("归属链循环、缺失或跨权威：" + name + " → " + table);
+      if (keys.some(key => !target.columns.some(col => col.name === key && !col.nullable))
+        || !target.indexes.some(ix => ix.unique && sameKeys(ix.columns, keys)))
+        throw new Error("归属父键非唯一或可空：" + name + " → " + table);
+      path.add(table);
+      current = next;
+    }
+    const peers = shape.foreignKeys.filter(fk => !sameKeys(fk.columns, rule.keys));
+    // 只绑定该来源、迁移和子表实际声明的那一条引用。原列改指或同列重复也不能沿用。
+    const declared = tableRules(rule.source, rule.migration)?.find(entry => entry.tables.includes(name))?.referenceOnly;
+    let referenceOnly;
+    if (declared) {
+      const target = registered.get(declared.targetTable);
+      const matches = peers.filter(fk => sameKeys(fk.columns, declared.columns));
+      if (!target || target.source !== rule.source || target.migration !== rule.migration
+        || declared.columns.some(c => !shape.columns.some(col => col.name === c && !col.nullable))
+        || matches.length !== 1 || matches[0].targetTable !== declared.targetTable
+        || !sameKeys(matches[0].targetColumns, declared.targetColumns))
+        throw new Error("非归属引用与原声明不符：" + rule.source + "." + name);
+      referenceOnly = matches[0];
+    }
+    routes.set(name, { primary, peers, referenceOnly });
+  }
+  return inheritedRowCheck(tables, registered, routes);
+}
+
+// 供持有同一快照的核对方使用。lookup 按原表及具名键返回匹配行，不能先取第一行。
+// 调用方给出权威归属投影和原快照；新行明确传 original: null。这里不读数据库，也不代替写锁或业务授权。
+function inheritedRowCheck(tables, registered, routes) {
+  function key(row, columns, table) {
+    return columns.map(column => {
+      const value = row?.[column];
+      if (typeof value !== "string" || !value.trim()) throw new Error("缺少原键：" + table + "." + column);
+      return value;
+    });
+  }
+  function one(lookup, table, columns, values) {
+    const rows = lookup(table, Object.fromEntries(columns.map((column, i) => [column, values[i]])));
+    if (!Array.isArray(rows) || rows.length !== 1 || !sameKeys(key(rows[0], columns, table), values))
+      throw new Error("父行缺失、重复或不符：" + table);
+    return rows[0];
+  }
+  function terminal(name, row, rule) {
+    const owner = { scope: rule.scope };
+    for (const k of rule.keys) {
+      const column = k.replace(/\?$/, "");
+      owner[column] = k.endsWith("?") && row[column] === null ? null : key(row, [column], name)[0];
+    }
+    return owner;
+  }
+  function resolve(name, row, lookup, seen = new Set()) {
+    if (seen.has(name)) throw new Error("关联循环：" + name);
+    const rule = registered.get(name);
+    if (!rule.parent) return { owner: terminal(name, row, rule), path: [] };
+    if (Object.hasOwn(row, "tenantId") || Object.hasOwn(row, "tenant_id")) throw new Error("子表附带冲突租户：" + name);
+    const { table, keys } = rule.parent, id = key(row, rule.keys, name);
+    const next = new Set(seen).add(name);
+    const result = resolve(table, one(lookup, table, keys, id), lookup, next);
+    result.path.unshift(...id);
+    const { peers, referenceOnly } = routes.get(name);
+    for (const fk of peers) {
+      if (fk.columns.every(c => row[c] === null && tables.get(name).columns.some(col => col.name === c && col.nullable))) continue;
+      const ref = one(lookup, fk.targetTable, fk.targetColumns, key(row, fk.columns, name));
+      if (fk === referenceOnly) continue; // 仍须查得唯一原行，不能用目标表名豁免其他关联。
+      const related = resolve(fk.targetTable, ref, lookup, next);
+      // 关联可比主归属更细（如资产另有门店），但必须完整包含主归属各键；不能反过来放宽主归属。
+      if (!includesOwner(related.owner, result.owner)) throw new Error("关联行归属冲突：" + name + " → " + fk.targetTable);
+      // 分配和明细都引用订单，即使属于同一空间，也必须指向同一笔订单。
+      if (registered.get(fk.targetTable).parent?.table === table && !sameKeys(result.path, related.path))
+        throw new Error("关联行指向不同父对象：" + name + " → " + fk.targetTable);
+    }
+    return result;
+  }
+  function includesOwner(actual, expected) {
+    return Object.keys(expected).every(k => Object.hasOwn(actual, k) && actual[k] === expected[k]);
+  }
+  function sameOwner(actual, expected) {
+    return Object.keys(actual).length === Object.keys(expected).length && includesOwner(actual, expected);
+  }
+  return function assertInheritedRow(name, { row, lookup, owner, original }) {
+    const route = routes.get(name);
+    if (!route || !owner || typeof lookup !== "function" || original === undefined)
+      throw new Error("缺少继承核对依据：" + name);
+    const identity = key(row, route.primary, name);
+    const current = resolve(name, row, lookup);
+    if (!sameOwner(current.owner, owner)) throw new Error("父行与原授权范围不符：" + name);
+    if (original === null) return;
+    if (!sameKeys(identity, key(original.row, route.primary, name)) || typeof original.lookup !== "function")
+      throw new Error("原行身份不符：" + name);
+    const before = resolve(name, original.row, original.lookup);
+    if (!sameKeys(current.path, before.path) || !sameOwner(before.owner, owner))
+      throw new Error("原行换父或归属变更：" + name);
+  };
+}
+
+module.exports = { sources, generated, reconcileTables, checkInheritance };
