@@ -5,7 +5,7 @@ import type { Prisma } from '@prisma/client';
 import type { AiTaskRunnerStepPlan } from '@rental-os/platform-server/ai-runtime';
 import { requestFingerprint } from '@rental-os/platform-contracts/request-fingerprint';
 import { isStrictAiTaskTransactionBoundary } from './task-transactions';
-import { createCapabilityExecutionCoordinator, type CapabilityExecutionPorts, type DraftReceipt, type RuntimeCapabilityRef, type RuntimePrincipalSnapshot } from './runtime/capability-execution-channel';
+import { createCapabilityExecutionCoordinator, type CapabilityExecutionPorts, type DraftExecutionPort, type DraftReceipt, type RuntimeCapabilityRef, type RuntimePrincipalSnapshot } from './runtime/capability-execution-channel';
 import { createApprovedCommitDispatcher, type ApprovedCommitStep, type OriginalCommitOperationReference } from './runtime/goal-delivery-coordinator';
 import { createPrismaOriginalCommitOperationSource, type CoreOriginalCommitReceiptPort,
   type PrismaOriginalCommitOperationPorts } from './runtime/prisma-commit-operation-authority';
@@ -75,12 +75,42 @@ export function createPublicAiTaskMeasuredRunnerPorts<Answer = TaskInputAnswer>(
     || input.invocations && typeof input.dispatchEvidence?.readDispatch !== 'function')
     throw new AiTaskExecutionBudgetError('AI_RESOURCE_UNAVAILABLE');
   const { db, scopes, transactions, controlResourceOrigin, monotonic, dispatchEvidence } = input;
+  const draftReads = new Map<string, DraftExecutionPort<Prisma.TransactionClient>['readReceiptIn']>();
+  const installedDrafts: DraftExecutionPort<Prisma.TransactionClient>[] = [], draftKeys = new Set<string>();
+  for (const port of input.capabilities?.drafts ?? []) {
+    const capability = port?.capability, configured = input.capabilities!;
+    const matches = configured.registeredCapabilities.filter(item => item.coreId === configured.preset.coreId
+      && item.id === capability?.id && item.version === capability.version);
+    const key = JSON.stringify([capability?.id, capability?.version]);
+    if (matches.length !== 1 || matches[0].effectLevel !== 'draft'
+      || !matches[0].id.startsWith(configured.preset.coreId + '.') || draftKeys.has(key))
+      throw new AiTaskExecutionBudgetError('AI_RESOURCE_UNAVAILABLE');
+    draftKeys.add(key);
+    const readInputIn = typeof port.readInputIn === 'function' ? port.readInputIn.bind(port) : undefined,
+      readReceiptIn = typeof port.readReceiptIn === 'function' ? port.readReceiptIn.bind(port) : undefined;
+    // A missing writer input closes new saves, not an independently usable
+    // historical receipt reader. Only complete ports enter the save channel.
+    if (readReceiptIn) draftReads.set(key, readReceiptIn);
+    if (readInputIn && readReceiptIn) installedDrafts.push({ capability: { id: capability.id, version: capability.version },
+      readInputIn, readReceiptIn });
+  }
+  const configuredChannel = input.capabilities;
+  const channel = configuredChannel && createCapabilityExecutionCoordinator({
+    registeredCapabilities: configuredChannel.registeredCapabilities, preset: configuredChannel.preset, drafts: installedDrafts,
+    readCurrentPrincipal: configuredChannel.readCurrentPrincipal.bind(configuredChannel),
+    readCurrentTenantConfig: configuredChannel.readCurrentTenantConfig.bind(configuredChannel),
+    readHostReadiness: configuredChannel.readHostReadiness.bind(configuredChannel),
+    assertActionEvidence: configuredChannel.assertActionEvidence?.bind(configuredChannel),
+    withCommitTransaction: configuredChannel.withCommitTransaction?.bind(configuredChannel),
+    isUncertainCommitError: configuredChannel.isUncertainCommitError?.bind(configuredChannel),
+    maxFastPathConcurrent: configuredChannel.maxFastPathConcurrent });
   let commits: TaskCommitExecution | undefined;
   const declaredCommitTools = new Set((input.capabilities?.registeredCapabilities ?? [])
     .filter(item => item.coreId === input.capabilities!.preset.coreId && item.effectLevel === 'commit')
     .map(item => JSON.stringify([item.tool.code, item.tool.version])));
-  const assertCommitAdmission = (steps: readonly AiTaskRunnerStepPlan[]) => {
+  const assertEffectAdmission = (steps: readonly AiTaskRunnerStepPlan[]) => {
     for (const step of steps) {
+      channel?.draftForTool(step.toolCode, step.toolVersion);
       const selected = commits?.forTool(step.toolCode, step.toolVersion);
       if (!selected && declaredCommitTools.has(JSON.stringify([step.toolCode, step.toolVersion])))
         throw new AiTaskExecutionBudgetError('AI_RESOURCE_UNAVAILABLE');
@@ -93,8 +123,8 @@ export function createPublicAiTaskMeasuredRunnerPorts<Answer = TaskInputAnswer>(
   // Apply assembly admission at the original work/preparation proof, while
   // accounting and historical receipt reads keep their original-only route.
   const planAuthority: Resources['planAuthority'] = { ...originalAuthority,
-    async authorize(...args) { assertCommitAdmission(args[0].steps); return authorize(...args); },
-    async authorizePreparation(...args) { assertCommitAdmission(args[0].steps); return authorizePreparation(...args); },
+    async authorize(...args) { assertEffectAdmission(args[0].steps); return authorize(...args); },
+    async authorizePreparation(...args) { assertEffectAdmission(args[0].steps); return authorizePreparation(...args); },
     prepareGoalPlan: originalAuthority.prepareGoalPlan?.bind(originalAuthority),
     authorizeGoalPlan: originalAuthority.authorizeGoalPlan?.bind(originalAuthority),
     authorizeReplan: originalAuthority.authorizeReplan?.bind(originalAuthority) };
@@ -106,7 +136,6 @@ export function createPublicAiTaskMeasuredRunnerPorts<Answer = TaskInputAnswer>(
     evidence.bindToolActivityObserver(observe);
     return evidence;
   } });
-  const channel = input.capabilities && createCapabilityExecutionCoordinator(input.capabilities);
   const originalCommitReads = new Map<string, Pick<Required<TaskApprovedCommitPort>, 'readReferenceIn'> & {
     coreReceipts: TaskApprovedCommitPort['coreReceipts'];
     resolveExecutionContext: TaskApprovedCommitConfiguration['resolveExecutionContext'];
@@ -197,8 +226,6 @@ export function createPublicAiTaskMeasuredRunnerPorts<Answer = TaskInputAnswer>(
     const configured = input.capabilities, registeredCapabilities = structuredClone(configured.registeredCapabilities),
       preset = structuredClone(configured.preset), readPrincipal = configured.readCurrentPrincipal.bind(configured);
     const readTenant = configured.readCurrentTenantConfig.bind(configured), readHost = configured.readHostReadiness.bind(configured);
-    const drafts = new Map((configured.drafts ?? []).map(port => [JSON.stringify([port.capability.id, port.capability.version]),
-      port.readReceiptIn.bind(port)]));
     originalResults = { async readIn(native, { binding, measurement, measuredPayload }, userId, signal) {
       const key = JSON.stringify([binding.capability.id, binding.capability.version]);
       const principal = structuredClone(await readPrincipal(native));
@@ -223,7 +250,7 @@ export function createPublicAiTaskMeasuredRunnerPorts<Answer = TaskInputAnswer>(
           return current;
         }, readCurrentTenantConfig: readTenant, readHostReadiness: readHost });
       if (binding.effectLevel === 'draft') {
-        const readReceipt = drafts.get(key);
+        const readReceipt = draftReads.get(key);
         // A complete public draft receipt retains its original Core key/base.
         // An incomplete marker contains neither; never call the input writer
         // to replace that missing historical fact.

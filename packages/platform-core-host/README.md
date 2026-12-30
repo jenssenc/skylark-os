@@ -36,11 +36,13 @@
 
 公共 `createPublicAiTaskMeasuredRunnerPorts` 的 `commitWithResult` 在开始前读取原 GUI 接管围栏，并在 Core 保存与计量的同一 Task 事务内复核同一围栏代次。暂停、接管、取消或期间发生过续接，均不能让旧派发继续保存。GUI 围栏代次不替代原 Run 租约；只是查看页面不改变派发权。宿主的控制写须沿同一原 Task 临界区办理。恢复仅在原事务内读计划、Artifact、计量和当前原结果权限，核对原执行代次与收据归属，不调用工具、不要求重新启用模型或新工作配置。缺收据或计量不完整仍待核。原人工输入、行业专用工具和未装配公共草稿的旧任务仍沿原入口，不能按工具名称补造执行步骤。
 
+草稿保存须按准确能力版本装配 `capabilities.drafts` 的 `readInputIn` 和 `readReceiptIn`：前者从原冻结输入核原业务键和基版，后者独立按该键、基版与输入摘要读取原收据，并核当前对象／字段读权。工厂在原工作及准备计划准入处复用 `draftForTool` 检查完整装配，早于启动时间、准备和步骤资源预留；缺整个端口或任一方法时，包含该保存的计划停新，不回落普通工具。同宿主的无关 read／simulate 预览、无 Core 组合和完整能力继续沿原路。只缺新保存输入时，仍可用的独立收据读口保留给历史读取；缺收据读口时只返回原计量及业务 unavailable，不补造定位或正文。
+
 这些接点只适用于原请求的当前 operator。调用方继续核原会话拥有者、AI scope／业务范围、原 Task／Run、对象／用途、批准及资源账；worker须通过原任务主体权威接入，不能伪造 ALS。绑定与限制不可跨事务缓存；受理后的模型／外部调用不能持有这些身份锁。停用后的历史和 unknown 只沿原结果读权核对，不能调用新工作接点重派。尚未由实际 Core 贡献、会话持久层和 Runner 消费时，不能视为业务对话已接通。
 
 原计量器还经 [`task-measured-effects`](../ai-native-server/src/task-measured-effects.ts) 提供 `readCurrentAiTaskFirstEffectIn(tx, reference, lease)`，只供原提交权威在当前 `commitWithResult` 的首次回调中核对。这里的 `reference` 精确包含 `taskId / runId / stepId / stepRevision / actionId`，`lease` 为本次 Runner 原租约。读口在同一 Native 复核原主体、租约、步骤与未完成开始标记，返回原标记、输入、指纹和工具登记引用；无当前回调时返回 `null`，定位失配则拒绝。返回对象只是本次观察，不可缓存为下一次执行凭据；原批准、业务键、计划和 Core 原收据仍由各原权威检查。首次标记提交失应答、回调抛错或完成后，重启、换事务和重放均不能从持久未完成标记重获此依据。后续只能核原结果。
 
-正式提交另由同一工厂的 `commits` 显式选装，不把普通工具统一改成提交。`commits.ports` 逐项绑定已登记的准确 commit 能力版本；每项提供 `readInputIn(native, step)` 及所属 Core 的 `coreReceipts`。输入读口从原冻结输入核当前对象／字段权限、原业务键、字符串目标版本、检查点和原 C05 批准定位；Core 收据参加者须具备 `readOriginalReceiptIn` 和原同事务未提交／批准消费核验。配置还须提供区分新办与原结果读权的 `resolveExecutionContext`、原 GUI 围栏 `fence` 和 `fenceInTransaction`；缺配拒绝新提交。
+正式提交另由同一工厂的 `commits` 显式选装，不把普通工具统一改成提交。`commits.ports` 逐项绑定已登记的准确 commit 能力版本；新提交每项必须提供 `readInputIn(native, step)`、独立只读定位 `readReferenceIn(native, originalStep)` 及所属 Core 的 `coreReceipts`。输入读口从原冻结输入核当前对象／字段权限、原业务键、字符串目标版本、检查点和原 C05 批准定位；独立定位从原持久输入／操作核回同一业务键，不能调用输入读口代替。Core 收据参加者须具备 `readOriginalReceiptIn` 和原同事务未提交／批准消费核验。配置还须提供区分新办与原结果读权的 `resolveExecutionContext`、原 GUI 围栏 `fence` 和 `fenceInTransaction`。与草稿复用收据中的原键、基版不同，正式提交恢复需要 Core 交付独立原定位；类型中的 `readReferenceIn?` 仅保留旧来源兼容，不是新提交的可选条件。缺配在原工作／准备计划准入处停相关新提交，早于额外资源预留，原效果入口也继续拒绝；旧来源的获权历史读取、普通工具和其他完整能力保留。
 
 实际调用沿[原效果适配器](../ai-native-server/src/runtime/runner/task-measured-effects.ts) → [原计量回调](../ai-native-server/src/runtime/runner/task-run-evidence.repository.ts) → [工厂内的 `dispatchSteps`](../ai-native-server/src/task-measured-effects.ts)。计量器在原 Task／Run 临界区核正式提交节点，并经原计划仓储的 `resolveVersion` 取得 `planVersion`；工厂把本次 Native、准确 lease、计划版本、原 Step 修订与 GUI 代次原样交给原派发器。原登记工具仍是唯一写入者，须声明 `commitWithResult: true`，在同一 Native 使用收到的 `invocation.commit` 业务输入、幂等键与目标版本办理，并返回与原 Core 收据一致的载荷，不能再套一次派发器。只有唯一已核提交结果才能完成计量；拒绝或 unknown 抛出并保留原开始标记，后续只核原键，不能改记成功或重做。缺少 `commits` 的正式提交节点不会回落到普通工具；既有草稿和普通只读工具仍走原分支。
 
