@@ -1,13 +1,14 @@
 /** 原普通上传回执及原暂存PUT续签。终态、过期及unknown仅返回原回执，保持原有效期。
  * 当前业务引用及共享对象范围由所属Core参加者核验；本入口不创建上传或重绑旧对象。 */
 import { ConflictException } from "@nestjs/common";
+import { MAX_FILE_BYTES } from "./file-storage-primitives";
 import { fileStorageLocationHash } from "@rental-os/platform-contracts/file-content-binding";
 import { requestFingerprint } from "@rental-os/platform-contracts/request-fingerprint";
 import type { FileUploadSessionSummary } from "@rental-os/platform-contracts/files";
 import type { TenantIntegrationRuntimeConfig } from "../integrations/tenant-integration.service";
 import type { FileStorageOwner, StoredFileAsset, StoredFileUploadSession } from "./file-storage.store";
 
-type ReceiptAsset = Pick<StoredFileAsset, "id" | "tenantId" | "businessType" | "status" | "storageProvider" | "storageKey" | "mimeType" | "metadata">;
+type ReceiptAsset = Pick<StoredFileAsset, "id" | "tenantId" | "businessType" | "status" | "storageProvider" | "storageKey" | "mimeType" | "sizeBytes" | "metadata">;
 type ReceiptSession = Pick<StoredFileUploadSession, "id" | "tenantId" | "fileAssetId" | "provider" | "storageKey" | "status" | "expiresAt">;
 
 export interface FileUploadReceiptParticipants<Asset, Session> {
@@ -17,7 +18,7 @@ export interface FileUploadReceiptParticipants<Asset, Session> {
   runtimeConfig(): Promise<TenantIntegrationRuntimeConfig | undefined>;
   readSession(): PromiseLike<Session | null>;
   readAsset(): PromiseLike<Asset | null>;
-  signPendingPut(config: TenantIntegrationRuntimeConfig, storageKey: string, mimeType: string, expiresAt: Date): {
+  signPendingPut(config: TenantIntegrationRuntimeConfig, storageKey: string, mimeType: string, expiresAt: Date, sizeBytes: number): {
     url: string;
     headers: Record<string, string>;
   };
@@ -44,11 +45,13 @@ export async function readOriginalFileUploadReceipt<Asset extends ReceiptAsset, 
 
   if (metadata?.fileUploadVersion !== 2) throw new ConflictException("旧上传会话缺少临时对象和原配置依据，须核对原会话");
   const config = await participants.runtimeConfig();
-  if (!config || metadata.storageLocationHash !== fileStorageLocationHash(config)
+  if (!config || config.capability !== "file" || config.provider !== session.provider || metadata.storageLocationHash !== fileStorageLocationHash(config)
     || metadata.uploadConfigHash !== requestFingerprint({ id: config.id, provider: config.provider, settings: config.settings, credentials: config.credentials })) {
     throw new ConflictException("文件平台配置已变化，不能续签原上传会话");
   }
-  const signed = participants.signPendingPut(config, `${asset.storageKey}.pending-upload`, asset.mimeType, session.expiresAt);
+  if (!Number.isSafeInteger(asset.sizeBytes) || asset.sizeBytes < 1 || asset.sizeBytes > MAX_FILE_BYTES)
+    throw new ConflictException("原上传缺少有效文件大小");
+  const signed = participants.signPendingPut(config, `${asset.storageKey}.pending-upload`, asset.mimeType, session.expiresAt, asset.sizeBytes);
   await participants.assertBusinessReference();
   const currentSession = await participants.readSession();
   const currentAsset = await participants.readAsset();
@@ -57,7 +60,7 @@ export async function readOriginalFileUploadReceipt<Asset extends ReceiptAsset, 
   const originalHash = requestFingerprint(JSON.parse(JSON.stringify({ session, asset })));
   const currentHash = requestFingerprint(JSON.parse(JSON.stringify({ session: currentSession, asset: currentAsset })));
   if (!currentSession || !currentAsset || currentHash !== originalHash || session.expiresAt.getTime() <= Date.now()
-    || !currentConfig || metadata.uploadConfigHash !== requestFingerprint({ id: currentConfig.id, provider: currentConfig.provider,
+    || !currentConfig || currentConfig.capability !== "file" || metadata.uploadConfigHash !== requestFingerprint({ id: currentConfig.id, provider: currentConfig.provider,
       settings: currentConfig.settings, credentials: currentConfig.credentials })) {
     throw new ConflictException("原上传会话在续签期间已变化");
   }

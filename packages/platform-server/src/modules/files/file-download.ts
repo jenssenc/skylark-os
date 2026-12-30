@@ -1,6 +1,7 @@
 /** 原受保护文件访问引用。原业务ACL与成功审计均完成，并复核原绑定后才返回短时GET。
  * 专用证据拒绝、本人/业务归属及发布资格由所属原入口裁定，本入口没有公开读取兜底。 */
 import { ConflictException, ServiceUnavailableException } from "@nestjs/common";
+import { isDeepStrictEqual } from "node:util";
 import { frozenFileContentHash } from "@rental-os/platform-contracts/file-content-binding";
 import { requestFingerprint } from "@rental-os/platform-contracts/request-fingerprint";
 import type { FileDownloadUrlSummary } from "@rental-os/platform-contracts/files";
@@ -60,7 +61,8 @@ export async function issueFileDownloadReference<Asset extends FileDownloadAsset
   input: { tenantId: string; fileAssetId: string; asset: Asset },
   participants: FileDownloadParticipants<Asset>
 ): Promise<FileDownloadUrlSummary> {
-  const { tenantId, fileAssetId, asset } = input;
+  const { tenantId, fileAssetId } = input;
+  const asset = structuredClone(input.asset);
   if (asset.id !== fileAssetId || asset.tenantId !== tenantId || asset.status !== "active")
     throw new ConflictException("文件或读取授权已变化");
   if (!participants.access || !participants.recordAudit)
@@ -71,9 +73,9 @@ export async function issueFileDownloadReference<Asset extends FileDownloadAsset
   const binding = (row: Asset) => requestFingerprint({ id: row.id, tenantId: row.tenantId, status: row.status,
     businessType: row.businessType, businessId: row.businessId, uploadScene: row.uploadScene,
     storageKey: row.storageKey, storageProvider: row.storageProvider, mimeType: row.mimeType,
-    updatedAt: row.updatedAt.toISOString(), metadata: row.metadata });
+    checksum: row.checksum, updatedAt: row.updatedAt.toISOString(), metadata: row.metadata });
   const originalBinding = binding(asset);
-  await participants.access.assertRead(tenantId, asset);
+  await participants.access.assertRead(tenantId, structuredClone(asset));
   const recheck = async () => {
     const current = await participants.readAsset();
     if (!current || binding(current) !== originalBinding || participants.access.authorityKey(tenantId) !== authority)
@@ -95,12 +97,19 @@ export async function issueFileDownloadReference<Asset extends FileDownloadAsset
     return result;
   }
 
-  const config = await participants.runtimeConfig();
-  if (!config) throw new ServiceUnavailableException("文件平台已停用，无法生成下载地址");
+  const config = structuredClone(await participants.runtimeConfig());
+  if (!config || config.capability !== "file" || config.provider !== asset.storageProvider)
+    throw new ServiceUnavailableException("原文件存储配置不可用，无法生成下载地址");
+  // 每次都读原提供方，包含精确配置修订。签名和审计等待期间不能切到新配置。
+  const recheckConfig = async () => {
+    if (!isDeepStrictEqual(await participants.runtimeConfig(), config))
+      throw new ConflictException("文件存储配置在签名期间已变化，请重新核对原文件");
+  };
   const metadata = asset.metadata as Record<string, unknown> | null;
   if (metadata?.fileUploadVersion === 2 && !frozenFileContentHash(asset, config))
     throw new ConflictException("正式文件内容版本或原存储位置无法核实");
   await recheck();
+  await recheckConfig();
   const ttlMs = participants.ttlMs ?? 300_000;
   if (!Number.isSafeInteger(ttlMs) || ttlMs < 1_000 || ttlMs > 300_000)
     throw new ServiceUnavailableException("文件下载签名有效期无效");
@@ -111,6 +120,8 @@ export async function issueFileDownloadReference<Asset extends FileDownloadAsset
   await participants.recordAudit({ tenantId, action: "file.download-url.issue", targetType: "file", targetId: fileAssetId,
     detail: "生成短时文件访问签名", ...auditActor, metadata: { mode: result.mode, expiresAt: result.expiresAt,
       audience: actor?.audience ?? "public", actorId: actor?.userId, businessType: asset.businessType, businessId: asset.businessId } });
+  await recheckConfig();
   await recheck();
+  if (expiresAt.getTime() <= Date.now()) throw new ConflictException("文件访问签名已过期，请重新核对原文件");
   return result;
 }
