@@ -1,7 +1,7 @@
 /** 每个来源独立读取原目录/范围，失效立即隐藏；不把跨Core选择当成联合授权。 */
 import { Building2, ChevronRight, ClipboardList, ListTodo, RefreshCw, Route } from "lucide-react";
 import { useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "react-router-dom";
 import { corePageKey, corePageText, type CoreManifest, type CoreScopeReference } from "@rental-os/core-contracts";
 import { usePlatformApplication } from "../../application-context";
@@ -19,15 +19,19 @@ import { agentTaskContainerKeyForCore } from "./agent-task-sources";
 
 type CandidateSelection = (id: string, container: CoreScopeReference["container"], current: () => boolean, lifetime: AbortSignal) => void;
 type WorkSourceProps = { source: CoreWorkSource; query: string; presentation?: "table" | "summary" | "featured";
-  sourceTitle?: string; expectedContainer?: string; onCandidate?: CandidateSelection };
+  sourceTitle?: string; expectedContainer?: string | null; retryContainer?(): void; onCandidate?: CandidateSelection };
+export function workSourceContainerKey(source: CoreWorkSource, scope: CoreManifest["scope"] | undefined,
+  getCoreContainer: ReturnType<typeof usePlatformApplication>["getCoreContainer"]) {
+  if (!scope) return null;
+  try { return agentTaskContainerKeyForCore(scope, getCoreContainer?.(source.coreId, source.pageId)); }
+  catch { return null; }
+}
+
 function useSourceContainer(source: CoreWorkSource) {
   const { getCoreContainer } = usePlatformApplication();
   const runtime = useAdminRuntime(), catalogue = useCoreSession();
   const scope = catalogue.data?.cores.find(entry => entry.core.id === source.coreId)?.core.scope;
-  const read = () => {
-    try { return agentTaskContainerKeyForCore(scope, getCoreContainer?.(source.coreId, source.pageId)); }
-    catch { return null; }
-  };
+  const read = () => workSourceContainerKey(source, scope, getCoreContainer);
   return { key: useSyncExternalStore(runtime.subscribe, read), read, catalogue };
 }
 
@@ -83,7 +87,7 @@ export function WorkSource(props: WorkSourceProps) {
   const [, retry] = useState(0);
   if (key === null || props.expectedContainer !== undefined && key !== props.expectedContainer)
     return <Alert type="info" title={en ? "Check the business workspace" : "请核对当前业务空间"}
-      action={<Button onClick={() => retry(n => n + 1)}>{en ? "Retry" : "重试"}</Button>} />;
+      action={<Button onClick={props.retryContainer ?? (() => retry(n => n + 1))}>{en ? "Retry" : "重试"}</Button>} />;
   return <BoundSource key={key} {...props} catalogue={catalogue} containerKey={key} read={read} />;
 }
 function BoundSource({ source, query, presentation = "table", containerKey, read, catalogue, onCandidate }: WorkSourceProps & {
@@ -134,7 +138,8 @@ function WorkResults({ source, query, presentation, sourceTitle, expectedContain
           && agentTaskContainerKeyForCore(coreScope, getCoreContainer?.(page.coreId, page.definition.id)) === expectedContainer;
       } catch { return false; }
     }) : null;
-  const result = useQuery({ queryKey: [...queryKey, "work-source", source.id, query, offset, cursor, locale],
+  const client = useQueryClient(), key = [...queryKey, "work-source", source.id, query, offset, cursor, locale];
+  const result = useQuery({ queryKey: key,
     queryFn: async ({ signal }) => {
       const combined = AbortSignal.any([signal, runtime.currentSessionSignal()]);
       // 来源可能在分页前筛选，也可能只是在探测备用入口。只记本次读取的范围限制，不推算漏项。
@@ -151,7 +156,13 @@ function WorkResults({ source, query, presentation, sourceTitle, expectedContain
         throw new Error("工作来源没有提供后续游标");
       return { ...checked, limitedTargets };
     }, retry: false, gcTime: 0, meta: { liveRefresh: false } });
-  const busy = result.isPending || result.isFetching;
+  const busy = result.isPending || result.fetchStatus !== "idle";
+  // 旧行的回调可能晚于刷新失败或翻页。目录仍有效也不能再用旧摘要导航。
+  const currentPage = () => {
+    const latest = client.getQueryState(key);
+    return current() && !busy && result.isSuccess && latest?.status === "success" && latest.fetchStatus === "idle"
+      && latest.data === result.data && latest.dataUpdatedAt === result.dataUpdatedAt;
+  };
   // 离开本页、原查询重读或失权时，上一批候选依据同步失效。已发出的保存仍沿原键核对。
   const selection = useRef<AbortController | undefined>(undefined);
   useLayoutEffect(() => {
@@ -175,6 +186,10 @@ function WorkResults({ source, query, presentation, sourceTitle, expectedContain
     taskNotice = rows.length ? text("仅显示当前可打开的待办", "Only pending items you can open are shown")
       : text("本页没有可打开的待办，当前查看范围有限", "No pending items can be opened on this page. Access is limited.");
   }
+  const searchNotice = source.kind !== "search" ? undefined
+    : !observed || observed.limitedTargets || rows.length !== observed.items.length
+      ? text("当前查看范围有限，请核对业务权限和工作空间", "Access is limited. Check permissions and workspace.")
+      : !rows.length && observed.hasMore ? text("本页暂无可显示的结果，请查看后续记录", "No results on this page. Check the next page.") : undefined;
   const emptyTasks = taskNotice ?? (offset ? text("本页没有待处理事项", "No pending work on this page")
     : text("当前范围没有待处理事项", "No pending work in this scope"));
   if (presentation !== "table") {
@@ -206,7 +221,7 @@ function WorkResults({ source, query, presentation, sourceTitle, expectedContain
             <div><strong>{item.title}</strong>{item.description && <p>{item.description}</p>}
               {featured && <small><span className="home-item-source"><Building2 size={15} aria-hidden="true"/>{sourceTitle}</span></small>}</div>
             <Button size="small" type={index === 0 && featured ? "primary" : "default"} disabled={busy || !href(item.to)}
-              onClick={() => { const target = href(item.to); if (target) host.navigate(target); }}>{text("查看详情", "Details")}</Button>
+              onClick={() => { const target = currentPage() && href(item.to); if (target) host.navigate(target); }}>{text("查看详情", "Details")}</Button>
           </li>)}</ul> : <p className="agent-source-empty">{featured && sourceTitle && sourceTitle + " · "}{emptyTasks}</p>}
           {rows.length > 0 && taskNotice && <p className="agent-source-empty" role="status">{taskNotice}</p>}
         </QueryState>
@@ -216,21 +231,21 @@ function WorkResults({ source, query, presentation, sourceTitle, expectedContain
   return <QueryState loading={result.isPending} error={result.error} onRetry={result.refetch} hasData={!!observed}
     transitionKey={JSON.stringify([host.lifetimeKey, offset, Boolean(result.error)])}>
     <><Table rowKey="id" dataSource={rows} loading={result.isPending} refreshing={result.isFetching} onRefresh={result.refetch} pagination={false} sorting={false}
-      locale={{ emptyText: source.kind === "tasks" ? emptyTasks : text("没有匹配结果", "No matching results") }}
+      locale={{ emptyText: source.kind === "tasks" ? emptyTasks : searchNotice ?? text("没有匹配结果", "No matching results") }}
       columns={[{ title: text("事项", "Item"), key: "title", render: (_, item) => <DataTableText primary={item.title} secondary={item.description} /> },
         { title: text("操作", "Action"), key: "actions", render: (_, item) => <>
-          <Button disabled={busy} onClick={() => { const target = href(item.to); if (target) host.navigate(target); }}>{text("打开", "Open")}</Button>
+          <Button disabled={busy} onClick={() => { const target = currentPage() && href(item.to); if (target) host.navigate(target); }}>{text("打开", "Open")}</Button>
           {onCandidate && <Button disabled={busy} onClick={() => {
-            if (!selection.current || !href(item.to)) return;
+            if (!selection.current || !currentPage() || !href(item.to)) return;
             onCandidate(item.id, getCoreContainer?.(source.coreId, source.pageId), () => !!href(item.to), selection.current.signal);
           }}>{text("核对关联", "Review link")}</Button>}
         </> }]} />
-    {source.kind === "tasks" && rows.length > 0 && taskNotice && <p className="agent-source-empty" role="status">{taskNotice}</p>}
+    {rows.length > 0 && (searchNotice ?? taskNotice) && <p className="agent-source-empty" role="status">{searchNotice ?? taskNotice}</p>}
     <div className="workbench-pager" aria-label={text("来源分页", "Source pagination")}>
-      <Button disabled={busy || !!result.error || offset === 0} onClick={() => setPosition(value => ({ ...value, page: Math.max(0, value.page - 1) }))}>{text("上一页", "Previous")}</Button>
+      <Button disabled={busy || !!result.error || offset === 0} onClick={() => { if (currentPage()) setPosition(value => ({ ...value, page: Math.max(0, value.page - 1) })); }}>{text("上一页", "Previous")}</Button>
       <span>{text(`第 ${offset / limit + 1} 页`, `Page ${offset / limit + 1}`)}</span>
       <Button disabled={busy || !!result.error || !result.data?.hasMore} onClick={() => {
-        if (!current() || !result.data?.hasMore) return;
+        if (!currentPage() || !result.data?.hasMore) return;
         const next = result.data.nextCursor;
         setPosition(value => ({ page: value.page + 1, cursors: [...value.cursors.slice(0, value.page + 1), next] }));
       }}>{text("下一页", "Next")}</Button>
