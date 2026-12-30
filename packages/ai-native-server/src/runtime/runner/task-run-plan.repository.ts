@@ -11,6 +11,7 @@ import { AiTaskExecutionBudgetError, isRecoveryTimeLease } from '../task-executi
 import type { AiTaskExecutionScopeSource } from './task-execution-budget.repository';
 import { preparePartialReplan, type PartialReplanInput, type ObservedPlanNodeStatus } from '../plan-graph-replan';
 import { aiTaskAssignmentCreationKey } from '../task-creation-persistence.repository';
+import { aiStepActionId } from '../task-step-registration.repository';
 
 type Db = Pick<PrismaClient, '$transaction' | 'aiTask' | 'aiRun' | 'aiTaskRunPlan' | 'aiTaskInputRequest' | 'aiTaskInputReceipt'>;
 type Tx = Prisma.TransactionClient;
@@ -534,10 +535,11 @@ export class TaskRunPlanRepository<Database extends Db = Db> {
     const goal = plan.goalPlan.goal;
     if (!task || task.id !== lease.taskId || task.scopeId !== scopeId || task.inputRef !== goal.source.inputRef
       || task.inputRevision !== goal.source.inputRevision || task.inputHash !== goal.source.inputHash) throw conflict();
+    const scope = task.scope && { kind: task.scope.kind, scopeKey: task.scope.scopeKey, tenantId: task.scope.tenantId, workspaceId: task.scope.workspaceId };
+    if (!scope || task.scope.id !== scopeId || task.scopeKind !== scope.kind || scope.tenantId !== goal.frozenScope.tenantId
+      || scope.workspaceId !== goal.frozenScope.workspaceId) throw conflict();
     if (goal.assignment) {
-      const scope = task.scope && { kind: task.scope.kind, scopeKey: task.scope.scopeKey, tenantId: task.scope.tenantId, workspaceId: task.scope.workspaceId };
-      if (!scope || task.scope.id !== scopeId || task.scopeKind !== scope.kind || scope.tenantId !== goal.frozenScope.tenantId
-        || scope.workspaceId !== goal.frozenScope.workspaceId || task.creationKey !== aiTaskAssignmentCreationKey(goal.assignment,
+      if (task.creationKey !== aiTaskAssignmentCreationKey(goal.assignment,
           { scope, audience: task.audience, actorKind: task.ownerKind, actorId: task.ownerId })) throw conflict();
     }
     const run = await tx.aiRun.findFirst({ where: { scopeId, taskId: lease.taskId, id: lease.runId } });
@@ -557,7 +559,7 @@ export class TaskRunPlanRepository<Database extends Db = Db> {
       || run.resourceOriginRunId !== plan.goalPlan.goal.budgetCeiling.resourceOriginRunId
       || typeof this.planAuthority.authorizeReplan !== 'function') throw conflict();
     const facts = await this.planAuthority.authorizeReplan(structuredClone(previous), structuredClone(plan), structuredClone(lease), tx);
-    const observations = await this.originalNodeStatuses(tx, scopeId, previous.goalPlan, facts.verifiedReceipts);
+    const observations = await this.originalNodeStatuses(tx, scopeId, previous.goalPlan, facts.verifiedReceipts, scope);
     // The original ledger reader validates plans with this module's schema.
     // Load it after schema initialization rather than creating an import cycle.
     const { readOriginalTaskResourceUsageOn } = await import('../../collaboration-resource-budget');
@@ -580,7 +582,7 @@ export class TaskRunPlanRepository<Database extends Db = Db> {
   }
 
   private async originalNodeStatuses(tx: Tx, scopeId: string, previous: AiGoalPlanDraft,
-    verifiedReceipts: ReadonlyMap<string, string> | undefined): Promise<ObservedPlanNodeStatus[]> {
+    verifiedReceipts: ReadonlyMap<string, string> | undefined, scope: Parameters<typeof aiStepActionId>[0]): Promise<ObservedPlanNodeStatus[]> {
     const nodes = previous.graph.nodes.filter(node => node.disposition !== 'superseded');
     const runIds = [...new Set(nodes.map(node => node.binding.runId))];
     const key = { scopeId, taskId: previous.goal.rootTaskId };
@@ -596,24 +598,27 @@ export class TaskRunPlanRepository<Database extends Db = Db> {
       originals.set(run.id, parsed.data);
     }
     if (originals.size !== runIds.length) throw unavailable();
-    const sequences = new Map<string, number[]>();
+    const actions = new Map<string, string>();
     for (const node of nodes) {
       const original = originals.get(node.binding.runId)!.goalPlan!;
       const position = original.graph.executionNodeIds.indexOf(node.id);
       const compiled = original.graph.nodes.find(item => item.id === node.id);
       if (position < 0 || !compiled || requestFingerprint({ ...compiled, disposition: node.disposition }) !== requestFingerprint(node)) throw denied();
-      sequences.set(node.binding.runId, [...(sequences.get(node.binding.runId) ?? []), position + 1]);
+      actions.set(node.id, aiStepActionId(scope, key.taskId, node.binding.registrationRef));
     }
     // Bound the read by this graph's active original locators, not by the number
     // of historical Runs or replaced, never-dispatched registrations.
-    const rows = nodes.length ? await tx.aiStep.findMany({ where: { ...key, OR: [...sequences].map(([runId, values]) =>
-      ({ runId, sequence: { in: values } })) }, orderBy: [{ runId: 'asc' }, { sequence: 'asc' }],
+    // Registrations are keyed by the original action, not the Runner position.
+    // A displaced registration must be rejected, never mistaken for absence.
+    const rows = nodes.length ? await tx.aiStep.findMany({ where: { ...key, actionId: { in: [...actions.values()] } },
+      orderBy: [{ runId: 'asc' }, { sequence: 'asc' }],
       take: nodes.length + 1, include: { executionCharges: { select: { chargeId: true }, take: 1 },
         gatewayInvocations: { select: { id: true }, take: 1 }, resultArtifacts: { select: { id: true }, take: 1 },
         executionPhases: { select: { id: true }, take: 1 } } }) : [];
-    if (rows.length > nodes.length || rows.some(row => row.scopeId !== scopeId || row.taskId !== key.taskId
-      || !sequences.get(row.runId)?.includes(row.sequence))) throw unavailable();
-    const indexed = new Map(rows.map(row => [JSON.stringify([row.runId, row.sequence]), row]));
+    const expectedActions = new Set(actions.values());
+    if (rows.length > nodes.length || expectedActions.size !== nodes.length || rows.some(row => row.scopeId !== scopeId
+      || row.taskId !== key.taskId || !expectedActions.has(row.actionId))) throw unavailable();
+    const indexed = new Map(rows.map(row => [row.actionId, row]));
     if (indexed.size !== rows.length) throw denied();
     return nodes.map(node => {
       const original = originals.get(node.binding.runId)!;
@@ -621,11 +626,12 @@ export class TaskRunPlanRepository<Database extends Db = Db> {
       const registration = original.steps[position];
       if (position < 0 || !registration || registration.registrationRef !== node.binding.registrationRef
         || registration.toolCode !== node.tool.code || registration.toolVersion !== node.tool.version) throw denied();
-      const row = indexed.get(JSON.stringify([node.binding.runId, position + 1]));
+      const row = indexed.get(actions.get(node.id)!);
       // Under the original Task lock, absence of the required Step proves it
       // was never dispatched. Existing admissions/markers freeze its locator.
       if (!row) return { nodeId: node.id, status: 'pending' as const };
-      if (row.toolCode !== registration.toolCode || row.toolVersion !== registration.toolVersion) throw denied();
+      if (row.runId !== node.binding.runId || row.sequence !== position + 1
+        || row.toolCode !== registration.toolCode || row.toolVersion !== registration.toolVersion) throw denied();
       const untouched = row.status === 'PENDING' && row.effect === 'NONE' && row.resultRef === null
         && !row.executionCharges.length && !row.gatewayInvocations.length && !row.resultArtifacts.length && !row.executionPhases.length;
       const status = row.status === 'PENDING' && !untouched ? 'unknown' : row.status.toLowerCase() as ObservedPlanNodeStatus['status'];
