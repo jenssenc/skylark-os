@@ -4,6 +4,7 @@
 import type { AuthUser } from "@rental-os/platform-contracts";
 import { matchRoutes, type RouteObject } from "react-router-dom";
 import type { PlatformSaasPage } from "./application-context";
+import { canReadPersonalInbox, PERSONAL_INBOX_PAGE_PATH } from "./features/notifications/personal-inbox";
 import { ApiOutlined, AppstoreOutlined, BgColorsOutlined, CalendarOutlined, ControlOutlined, CrownOutlined,
   CustomerServiceOutlined, DashboardOutlined, SafetyCertificateOutlined, SendOutlined,
   SettingOutlined, ShopOutlined, TeamOutlined } from "./components/ui/icons";
@@ -161,6 +162,9 @@ export function createPublicAdminLocationAccess(options: {
     try { url = new URL(href, "https://platform.invalid"); decodeURIComponent(url.pathname); } catch { return; }
     const matched = matchRoutes(options.routes, url.pathname)?.at(-1)?.route;
     if (!matched?.path || matched.path === "*" || matched.id?.startsWith("core:" ) || matched.id?.startsWith("core-alias:")) return;
+    // 本人页须已由宿主登记且当前成员可读，不能借 /work 的前缀通过。
+    if (matched.path === PERSONAL_INBOX_PAGE_PATH)
+      return href === PERSONAL_INBOX_PAGE_PATH && canReadPersonalInbox(state.user) ? { href, original: href } : undefined;
     const original = publicAdminMenuPath(url.pathname);
     const permitted = publicAdminNavigation(state.user, false, options.platformAiAvailable, options.saasPages, options.tenantAiAvailable)
       .flatMap(section => section.routes).some(route => original === route.path || original.startsWith(`${route.path}/`));

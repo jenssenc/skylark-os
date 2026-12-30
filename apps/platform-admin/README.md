@@ -17,9 +17,9 @@
 
 ## 工作台与平台通知
 
-默认公共 App 同时登记原[自动化页面](../../packages/platform-admin/src/features/automation/README.md)，匹配公共 API 已装配的同一模块。具有 `system:integration:manage` 的已验证租户成员可从 `/work` 的“通知与审批”进入“平台 · 我的自动化通知”，读取原本人 inbox，再沿原执行详情核对来源。入口不依赖 Core 或 AI；普通成员、SaaS 和撤权会话不获得自动化管理权限。规则编辑、发布和推进仍是原独立明确操作，打开页面不会启动 worker 或派发任务。
+默认公共 App 选装[我的通知](../../packages/platform-admin/src/features/notifications/PersonalInboxPage.tsx)。已验证的租户成员从“我的工作”、工作台的“通知与审批”或顶栏铃铛进入 `/work/notifications`。页面只读自己已送达、目前仍有权查看的站内通知。没有可见项的页也可能有下一页。读取失败请重试，失权后旧正文不再显示。
 
-未开通 Core 的成员仍从“常用与最近”访问本人资料、外观和安全设置，工作来源显示真实未接入状态。页头铃铛未供给通知时显示“尚未接入通知来源”，不等同原自动化 inbox 为空，也不制造第二份消息账。
+未开通 Core 的成员仍可访问本人资料、外观和安全设置。已选装业务消息时，铃铛保留原消息和计数，弹层底部另有“我的通知”。管理人员仍可凭 `system:integration:manage` 在[自动化页面](../../packages/platform-admin/src/features/automation/README.md)核对执行详情。查看通知不会启动派发。
 
 ## 选装公共 AI 管理
 
@@ -65,7 +65,7 @@ workspace 名来自本宿主 [package.json](package.json)，可直接用于完�
 
 正式交付使用同次构建的 `dist`（选装 AI 使用 `dist-ai`），由部署方静态服务提供 HTTPS、SPA 路由回退及同源 `/api` 反向代理。`API_PROXY_TARGET` 是 Vite 开发代理配置，不能替代生产代理；构建输出不包含 API、数据库或服务端密钥，`VITE_*` 均按公开浏览器配置处理。默认 Git 根包装器与源码发行的 API 端口可能不同，启动前按所选入口核实际端口，再设置代理。运行材料/锁与失败恢复沿[发行接手](../../scripts/ops/deployment/README.md#自部署开源版发行接手)。
 
-平台账号可登录公共后台；租户管理员或普通账号的可见设置由原权限决定，临时密码先完成改密。未开通 Core 的首页提示联系管理员，侧栏、面包屑/页名、铃铛和面板仍存在。休息入口向已验证租户会话开放，SaaS 账号隐藏该入口。通知默认为空；公共 Agent 工作中心按上方显式选装，行业业务工具由 Core 贡献。休息组件沿原本地媒体与选择文件行为，默认录音没有随包分发，缺失保持真实失败。
+平台账号可登录公共后台；租户管理员或普通账号的可见设置由原权限决定，临时密码先完成改密。未开通 Core 的首页提示联系管理员，侧栏、面包屑/页名、铃铛和面板仍存在。休息入口向已验证租户会话开放，SaaS 账号隐藏该入口。公共 Agent 工作中心按上方显式选装，行业业务工具由 Core 贡献。休息组件沿原本地媒体与选择文件行为，默认录音没有随包分发，缺失保持真实失败。
 
 dev、build 和 lint 的前置脚本构建 `@rental-os/platform-core-host`，准备包管理的同版本协议运行时。对应公共 API 已装配十二个包管理接口。发行与候选存储使用宿主配置的绝对 `CORE_PACKAGE_STORAGE_ROOT`，默认零 Core 的实际版本、部署材料和候选规划按可用证据显示 `unavailable`。[服务端配置与前置](../platform-api/README.md)
 

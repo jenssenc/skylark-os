@@ -8,9 +8,10 @@ const CommerceTenantPage = lazyAdminPage(() => import("@rental-os/platform-admin
 const CommerceOperatorPage = lazyAdminPage(() => import("@rental-os/platform-admin/commerce").then(m => m.CommerceOperatorPage));
 const CommerceOnboardingPage = lazyAdminPage(() => import("@rental-os/platform-admin/commerce").then(m => m.CommerceOnboardingPage));
 const AutomationPage = lazyAdminPage(() => import("@rental-os/platform-admin/automation").then(m => m.AutomationPage));
+const PersonalInboxPage = lazyAdminPage(() => import("@rental-os/platform-admin/notifications").then(m => m.PersonalInboxPage));
 
 export function createPublicAdminApp(platformAiPage?: ComponentType, tenantAiPage?: ComponentType,
   agentPage?: ComponentType<PlatformAgentPageProps>, agentLanding?: PlatformAgentLandingReaders) {
   return createPlatformAdminApplication({ brandName: ADMIN_BRAND_NAME, brand: <AdminBrandMark />, session, platformAiPage, tenantAiPage, agentPage, agentLanding, automationPage: AutomationPage,
-    commerce: { tenantPage: CommerceTenantPage, operatorPage: CommerceOperatorPage, onboardingPage: CommerceOnboardingPage } });
+    personalInboxPage: PersonalInboxPage, commerce: { tenantPage: CommerceTenantPage, operatorPage: CommerceOperatorPage, onboardingPage: CommerceOnboardingPage } });
 }

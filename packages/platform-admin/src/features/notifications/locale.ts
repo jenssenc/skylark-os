@@ -1,6 +1,7 @@
 import { useLocale } from "../../app/locale";
 
 const labels: Record<string, string> = {
+  'My notifications': '我的通知',
   'Refresh inbox': '刷新消息',
   '{count} pending · Reading a message does not complete the work.': '{count} 条待办，已读不会改变办理状态。',
   'Try a different category or clear the filters.': '换个分类或清除筛选再看。', 'Clear filters': '清除筛选',

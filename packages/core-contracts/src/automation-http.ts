@@ -11,6 +11,10 @@ const hash = z.string().length(64).regex(/^[a-f0-9]+$(?![\s\S])/);
 /** 停用是止损控制；当前定义不可读时也不能借响应取得草稿/条件/动作字面值。 */
 export const AutomationRuleDisabledSchema = z.object({ id: AutomationRuleIdSchema, revision,
   enabled: z.literal(false), publishedVersion: z.number().int().min(1).max(1000).nullable() }).strict();
+const notificationId = z.string().regex(/^automation_[a-f0-9]{64}$(?![\s\S])/);
+export const PersonalInboxPageSchema = z.object({ rows: z.array(z.object({ id: notificationId,
+  title: z.string().min(1).max(100), text: z.string().min(1).max(1000), sentAt: z.string().datetime({ precision: 3 }) }).strict()).max(50),
+  nextCursor: notificationId.nullable() }).strict();
 export const AUTOMATION_REQUEST_SCHEMAS = {
   Definition: AutomationRuleDefinitionSchema,
   Create: z.object({ definition: AutomationRuleDefinitionSchema }).strict(),
@@ -26,7 +30,7 @@ export const AUTOMATION_REQUEST_SCHEMAS = {
   RulesQuery: z.object({ cursor: AutomationRuleIdSchema.optional() }).strict(),
   EventsQuery: z.object({ cursor: CoreEventIdSchema.optional() }).strict(),
   ExecutionsQuery: z.object({ cursor: AutomationExecutionIdSchema.optional(), ruleId: AutomationRuleIdSchema.optional() }).strict(),
-  InboxQuery: z.object({ cursor: z.string().regex(/^automation_[a-f0-9]{64}$(?![\s\S])/).optional() }).strict(),
+  InboxQuery: z.object({ cursor: notificationId.optional() }).strict(),
   Empty: z.object({}).strict()
 } as const;
 

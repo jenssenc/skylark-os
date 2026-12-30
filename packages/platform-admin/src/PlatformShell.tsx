@@ -20,6 +20,7 @@ import { Empty } from "./components/ui/Empty";
 import { AnimatedIcon, App, Button, Result, useFeedback } from "./components/ui";
 import { RightOutlined } from "./components/ui/icons";
 import { HeaderNotifications, shellInboxMessages, type ShellNotifications } from "./features/notifications/HeaderNotifications";
+import { canReadPersonalInbox, PERSONAL_INBOX_PAGE_PATH } from "./features/notifications/personal-inbox";
 import { RestProvider } from "./features/rest/RestProvider";
 import { WorkspaceUtilities } from "./components/workspace/WorkspaceUtilities";
 import { isTransientRefreshError, useAdminRuntime, useAdminSession } from "./runtime";
@@ -644,10 +645,16 @@ function ShellContents({ children, brandName, brand, publicSections, pages = noP
   }), [entries, pages, menuTarget]).filter(canOpenPage);
   const notificationEntry = notifications.center && inboxEntries.find(entry => entry.definition.workEntry?.kind === "notifications"
     && entry.coreId === notifications.center?.coreId && entry.definition.id === notifications.center?.pageId);
+  // 原消息源与本人页分别复权；失去 Core 入口时不再把原正文或未读数交给顶栏。
+  const headerInbox = notifications.available !== false && (!notifications.center || notificationEntry) ? notifications : undefined;
+  const personalPageEnabled = !!application?.personalInboxPage && session.sessionVerified && canReadPersonalInbox(session.user);
+  const canOpenPersonal = () => personalPageEnabled && runtime.currentSessionEpoch() === epoch && runtime.getSession() === session
+    && !sessionSignal.aborted && session.sessionVerified && canReadPersonalInbox(session.user);
+  const openPersonal = personalPageEnabled ? () => { if (canOpenPersonal()) navigate(PERSONAL_INBOX_PAGE_PATH); } : undefined;
   const inboxEntry = notificationEntry || inboxEntries.find(entry => entry.coreId === selectedCoreId) || inboxEntries[0];
   const inboxPath = inboxEntry?.path ?? "/work?view=entries";
   // 复用工作台的通知与审批。无菜单的工作入口仍按原页和当前成员授权过滤。
-  const canOpenEntries = () => Boolean(application?.automationPage && canManageAutomation(runtime.getSession().user))
+  const canOpenEntries = () => canOpenPersonal() || Boolean(application?.automationPage && canManageAutomation(runtime.getSession().user))
     || [...pages.values()].some(page => page.definition.workEntry && canOpenPage(page));
   const platformInbox = !inboxEntry && canOpenEntries();
   const inboxFallback = location.pathname === "/work" && search.get("view") === "entries" && platformInbox;
@@ -1306,8 +1313,8 @@ function ShellContents({ children, brandName, brand, publicSections, pages = noP
       separator={<RightOutlined size={13} className="workspace-breadcrumb-separator" />} items={items} />)}
     headerUtilities={<><AgentTaskReturn workbenchPath={agentAvailable && workbenchIntegrated ? "/agent" : "/work"} />
       <WorkspaceUtilities focus={focusMode} setFocus={setFocusMode}>
-        {notifications.available !== false && (!notifications.center || notificationEntry) &&
-          <HeaderNotifications inbox={notifications} renderDetails={notificationDetails} />}
+        {(headerInbox || openPersonal) && <HeaderNotifications inbox={headerInbox ?? noMessages}
+          renderDetails={headerInbox ? notificationDetails : undefined} onOpenPersonalInbox={openPersonal} />}
       </WorkspaceUtilities></>}
     headerTime={null}
     headerPanelControl={layout?.headerPanelControl ?? (agent && workbenchIntegrated && !showPanel && agentView !== "new" ? <button type="button"

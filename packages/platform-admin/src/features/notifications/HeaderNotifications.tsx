@@ -1,6 +1,7 @@
-import { useMemo, useState } from 'react';
+import { useLayoutEffect, useMemo, useState } from 'react';
 import { NotificationCenter } from './archive/notification-center/notification-center';
 import { useNotificationText } from './locale';
+import { Button } from '../../components/ui/Button';
 import { useLocale } from "../../app/locale";
 import './notifications.css';
 
@@ -34,19 +35,32 @@ export function shellInboxMessages(inbox: ShellNotifications) {
     .filter(item => item.folder === 'Inbox');
 }
 
-export function HeaderNotifications({ inbox, renderDetails }: { inbox: ShellNotifications; renderDetails?: (id: string) => ReactNode }) {
+export function HeaderNotifications({ inbox, renderDetails, onOpenPersonalInbox }: {
+  inbox: ShellNotifications; renderDetails?: (id: string) => ReactNode; onOpenPersonalInbox?: () => void;
+}) {
   const tr = useNotificationText(), { locale } = useLocale();
   const [open, setOpen] = useState(false);
+  const entry = useMemo(() => ({ active: false }), [onOpenPersonalInbox, inbox.available, inbox.center?.coreId, inbox.center?.pageId]);
+  useLayoutEffect(() => {
+    entry.active = true;
+    return () => { entry.active = false; };
+  }, [entry]);
+  const openPersonal = () => {
+    if (entry.active && onOpenPersonalInbox) { setOpen(false); onOpenPersonalInbox(); }
+  };
   const items = useMemo(() => shellInboxMessages(inbox).map(item => ({
     id: item.id, title: `${item.demo ? `${tr('Local AI demo')} · ` : ''}${item.title}`,
     description: item.description, read: item.read, pending: item.pending,
     time: formatNoticeTime(item.createdAt, locale), tone: item.priority === 'high' ? 'warning' as const : 'info' as const,
   })), [inbox.available, inbox.messages, locale]);
+  if (inbox.available === false && onOpenPersonalInbox) return <NotificationCenter key="personal-inbox-navigation" notifications={items}
+    label="My notifications" open={false} onOpenChange={value => { if (value) openPersonal(); }} />;
   const pending = items.filter(item => item.pending).length;
   const status = inbox.available === false ? tr('No notification source is connected.') : inbox.loading ? tr('Reading messages…') : inbox.error ? tr(items.length ? 'Messages could not be refreshed.' : 'Messages could not be loaded.')
     : pending ? tr('{count} pending · Reading a message does not complete the work.', { count: pending }) : null;
   const refresh = () => { void Promise.resolve().then(() => inbox.refresh()).catch(() => undefined); };
   return <NotificationCenter key={JSON.stringify([inbox.available, inbox.center?.coreId, inbox.center?.pageId])} notifications={items} label={tr('Notifications')} open={open} onOpenChange={value => { setOpen(value); if (value && inbox.available !== false) refresh(); }}
+    footer={onOpenPersonalInbox && <Button type="text" onClick={openPersonal}>{tr('My notifications')}</Button>}
     onRetry={inbox.available !== false && inbox.error && !inbox.loading ? refresh : undefined}
     onReadChange={(item, read) => { if (inbox.available !== false) inbox.update(item.id, { read }); }}
     onDismiss={item => { if (inbox.available !== false) inbox.update(item.id, { folder: 'Archive' }); }}

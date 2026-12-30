@@ -43,6 +43,7 @@ import { PLATFORM_SETTINGS_ROUTES } from "./features/platform-settings/platformS
 import { PLATFORM_TOOLS_ROUTE } from "./features/platform-tools/platformToolsAccess";
 import { createOperatorInvitationApi } from "./features/messaging/client";
 import { AUTOMATION_PAGE_PATH, canManageAutomation } from "./features/automation/access";
+import { PERSONAL_INBOX_PAGE_PATH, canReadPersonalInbox } from "./features/notifications/personal-inbox";
 import { EXTERNAL_INTEGRATIONS_PATH, canManageExternalIntegrations, createExternalIntegrationsApi } from "./features/external-integrations/client";
 import { continueFederation, type FederationLoginPageProps } from "./features/external-integrations/federation-redirect";
 import { clearFederationReturn, loginReturnOwner, matchesLoginReturnOwner, stageFederationReturn, takeFederationReturn,
@@ -121,6 +122,9 @@ function applicationPublicSections(options: ApplicationOptions, user: AuthUser, 
     }
     group.routes.push({ path: clientAuthorizationPath, label: "客户端授权", icon: <SafetyCertificateOutlined /> });
   }
+  if (options.personalInboxPage && canReadPersonalInbox(user)) sections.find(section => section.key === "my-work")?.routes.push({
+    path: PERSONAL_INBOX_PAGE_PATH, label: "我的通知", icon: <AnimatedIcon name="messages" />
+  });
   if (options.automationPage && canManageAutomation(user)) sections.push({ key: "automation", label: "自动化", icon: <AnimatedIcon name="automation" />, routes: [
     { path: AUTOMATION_PAGE_PATH, label: options.agentWorkspace && !options.agentPage ? "自动化规则" : "自动化" }
   ] });
@@ -524,6 +528,7 @@ export function createPlatformAdminApplication(input: ApplicationOptions) {
   const PlatformAiPage = options.platformAiPage;
   const TenantAiPage = options.tenantAiPage;
   const AutomationPage = options.automationPage;
+  const PersonalInboxPage = options.personalInboxPage;
   const ExternalIntegrationsPage = options.externalIntegrationsPage, EnterpriseAccountPage = options.enterpriseAccountPage;
   const FederationSettingsPage = options.federationSettingsPage;
   const CollaborationPage = options.collaborationPage;
@@ -541,6 +546,7 @@ export function createPlatformAdminApplication(input: ApplicationOptions) {
     { path: "/agent", element: <AgentWorkspace /> }, { path: "/settings/profile", element: <SelfProfilePage accountBindingAvailable={Boolean(EnterpriseAccountPage)} /> },
     { path: "/settings/security", element: <AccountSecurity accountBindingAvailable={Boolean(EnterpriseAccountPage)} /> },
     ...(AutomationPage ? [{ path: `${AUTOMATION_PAGE_PATH}/*`, element: <AutomationPage /> }] : []),
+    ...(PersonalInboxPage ? [{ path: PERSONAL_INBOX_PAGE_PATH, element: <PersonalInboxPage /> }] : []),
     ...(ExternalIntegrationsPage ? [{ path: EXTERNAL_INTEGRATIONS_PATH, element: <ExternalIntegrationsPage /> }] : []),
     ...(EnterpriseAccountPage ? [{ path: "/settings/enterprise-login", element: <EnterpriseAccountPage /> }] : []),
     ...(FederationSettingsPage ? [{ path: "/settings/social-login", element: <FederationSettingsPage /> }] : []),

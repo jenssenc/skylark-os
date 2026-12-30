@@ -2,8 +2,8 @@
 import { BadRequestException, Body, Controller, ForbiddenException, Get, Inject, Module, Param, Post, Put, Query,
   type DynamicModule, type FactoryProvider, type ModuleMetadata } from "@nestjs/common";
 import { AUTOMATION_REQUEST_SCHEMAS, AutomationRuleIdSchema, AutomationExecutionIdSchema, AutomationRuleDisabledSchema,
-  automationOpenApiSchema } from "@rental-os/core-contracts/automation/http";
-import { PLATFORM_AUTOMATION_PATH, PLATFORM_AUTOMATION_PERMISSION } from "@rental-os/platform-contracts/automation";
+  automationOpenApiSchema, PersonalInboxPageSchema } from "@rental-os/core-contracts/automation/http";
+import { PLATFORM_AUTOMATION_PATH, PLATFORM_AUTOMATION_PERMISSION, PLATFORM_PERSONAL_INBOX_PATH } from "@rental-os/platform-contracts/automation";
 import { AutomationEventEnvelopeSchema } from "@rental-os/core-contracts/platform-events";
 import { AutomationRuleSuggestionSchema } from "@rental-os/core-contracts/automation";
 import type { RegisteredCoreHttpAccess } from "../../platform-auth.guard";
@@ -78,10 +78,16 @@ export class AutomationController {
   @Post("retention/prune") prune(@Body() input: unknown) { body("Empty", input); return this.application.controls.prune(); }
 }
 
+@Controller(PLATFORM_PERSONAL_INBOX_PATH)
+export class PersonalInboxController {
+  constructor(@Inject(PLATFORM_AUTOMATION) private readonly application: Pick<PlatformAutomationRuntime, "personalInbox">) {}
+  @Get() read(@Query() query: unknown) { return this.application.personalInbox.read(body("InboxQuery", query).cursor); }
+}
+
 @Module({})
 export class PlatformAutomationModule {
   static register<Tx extends AutomationIdentityTransaction>(options: { imports?: ModuleMetadata["imports"]; provider: FactoryProvider<PlatformAutomationRuntime<Tx>> }): DynamicModule {
-    return { module: PlatformAutomationModule, imports: options.imports, controllers: [AutomationController], providers: [
+    return { module: PlatformAutomationModule, imports: options.imports, controllers: [AutomationController, PersonalInboxController], providers: [
       { ...options.provider, provide: PLATFORM_AUTOMATION },
       { provide: "platform.automation.worker", inject: [PLATFORM_AUTOMATION], useFactory: (runtime: PlatformAutomationRuntime<Tx>) => runtime.worker }
     ], exports: [PLATFORM_AUTOMATION] };
@@ -120,8 +126,15 @@ export function platformAutomationHttpPolicy(method: string, path: string) {
   return operation && { ...operation, access: "tenant" as const, permission: PLATFORM_AUTOMATION_PERMISSION };
 }
 export function withPlatformAutomationHttpAccess(previous: RegisteredCoreHttpAccess): RegisteredCoreHttpAccess {
-  return { registered: (method, path, audience) => Boolean(platformAutomationHttpPolicy(method, path)) || previous.registered(method, path, audience),
+  const personal = (method: string, path: string) => normalizeHttpReadMethod(method) === "GET" && path === PLATFORM_PERSONAL_INBOX_PATH;
+  return { registered: (method, path, audience) => personal(method, path) || Boolean(platformAutomationHttpPolicy(method, path)) || previous.registered(method, path, audience),
     async authorize(method, path) {
+      if (personal(method, path)) {
+        const identity = getRequestIdentity();
+        if (!identity || identity.audience !== "operator" || identity.isSaasAdmin || !identity.tenantId || !identity.userId || !identity.accessSession)
+          throw new ForbiddenException("需要当前租户成员原会话");
+        return;
+      }
       if (!platformAutomationHttpPolicy(method, path)) return previous.authorize(method, path);
       const identity = getRequestIdentity();
       if (!identity || identity.audience !== "operator" || identity.isSaasAdmin
@@ -167,6 +180,18 @@ function buildAutomationOpenApi() {
         "400": { description: "合同或计划输入无效" }, "401": { description: "原会话无效" },
         "403": { description: "当前权限、Core或对象不可用" }, "409": { description: "修订/摘要冲突或原动作待核" } } };
   }
+  const personalPath = `/api${PLATFORM_PERSONAL_INBOX_PATH}`;
+  paths[personalPath] ??= {};
+  const inboxQuery = schemas["Automation.InboxQuery"] as { properties: Record<string, unknown> };
+  paths[personalPath].get = { operationId: "readPersonalNotifications", summary: "读取本人已送达且当前仍有权查看的站内通知",
+    tags: ["Notifications"], security: [{ bearerAuth: [] }], "x-audience": "operator", "x-permissions": [],
+    "x-authorization": "当前租户原会话、本人收件人及原业务对象／字段读权；不授予自动化管理权限",
+    parameters: [{ name: "cursor", in: "query", required: false, schema: inboxQuery.properties.cursor }],
+    responses: { "200": { description: "原data/requestId信封；最多50条本人消息，空页可以带后续游标，无全量计数。",
+      content: { "application/json": { schema: { type: "object", required: ["data", "requestId"], properties: {
+        requestId: { type: "string", format: "uuid" }, data: automationOpenApiSchema(PersonalInboxPageSchema)
+      } } } } }, "400": { description: "输入不符合正式查询合同" }, "401": { description: "原会话无效" },
+      "403": { description: "当前租户成员身份不可用" }, "500": { description: "原来源读取失败，不能作为无消息处理" } } };
   cachedAutomationOpenApi = { schemas, paths };
   return cachedAutomationOpenApi;
 }

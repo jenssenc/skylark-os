@@ -2,3 +2,4 @@
 export { useNotificationText } from "./features/notifications/locale";
 export { formatNoticeTime } from "./features/notifications/HeaderNotifications";
 export { OriginalTaskAttentionInbox } from "./features/notifications/OriginalTaskAttentionInbox";
+export { PersonalInboxPage } from "./features/notifications/PersonalInboxPage";

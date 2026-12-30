@@ -68,6 +68,7 @@ Webhook、协作等下游应在未完成、unknown或仍需原键核对时保留
 - GET events/executions扫描最多50条并剔除无权对象，允许空页带nextCursor。详情提供原版、原键、attempt、批准和结果引用，不返回payload/输入/原始错误。
 - POST advance传{limit:1..20}推进本人租户一轮，不常驻启worker；动作仍按发布委托复权。
 - GET inbox读本人仍有对象权限的站内通知，沿原NotificationSendLog，无邮件/SMS运输；通用通知日志不释放正文。
+- 同一模块另挂 `GET /api/platform/me/notifications`，供[公共后台](../../../../../apps/platform-admin/README.md#工作台与平台通知)使用。只接收可选 `cursor`；[读取器](inbox.ts)在同一事务先锁定当前租户 operator 会话和成员，沿原发送账及原执行的对象、字段读权筛选，最后复权。只回通知编号、标题、正文、送达时间。每页最多扫描 50 条，空页可沿 `nextCursor` 继续；依赖失败不返回空页。此入口不授予规则管理或执行权限，原发送器仍只向发布委托人投递。
 
 ## 计划、领取和恢复
 
