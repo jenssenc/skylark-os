@@ -5,7 +5,8 @@ import { lstatSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { z } from "zod";
 import { CORE_CONTRACT_VERSION, CoreManifestSchema, CorePackagePathSchema, corePermissionCode } from "./manifest";
-import { CoreDomainBlueprintSchema, blueprintReconcileRead, coreBlueprintSqlName, type CoreDomainBlueprint } from "./blueprint";
+import { CoreDomainBlueprintSchema, coreBlueprintSqlName, type CoreDomainBlueprint } from "./blueprint";
+import { businessView, canonical, sorted } from "./blueprint-business";
 import { ordinaryPackageDirectory } from "./package-directory";
 
 export const CORE_BLUEPRINT_FILE = "core.blueprint.json";
@@ -39,31 +40,6 @@ export function readBlueprint(workspace: string, file: string): Blueprint {
   if (!parsed.success || !file.endsWith(".json") || /(?:^|\/)(?:\.[^/]+|node_modules|docs|output)(?:\/|$)/i.test(file))
     return reject("blueprint", "file", "请指定工作区内的公开 JSON 相对路径");
   return readDeclaration(resolve(workspace, file), CoreDomainBlueprintSchema, file);
-}
-
-const canonical = (value: unknown) => JSON.stringify(value, (_, item) => item && typeof item === "object" && !Array.isArray(item)
-  ? Object.fromEntries(Object.keys(item).sort().map(name => [name, item[name]])) : item);
-const byKey = <T>(items: T[], key: (item: T) => string) => Object.fromEntries(items.map(item => [key(item), item]));
-const sorted = <T>(values: T[]) => [...values].sort();
-
-// 身份明确的清单项按键比较。检查点和一次动作内的事件保留顺序，不靠排序掩盖先后变化。
-function businessView(b: Blueprint) {
-  const code = (p: { resource: string; action: string }) => corePermissionCode(b.coreId, p);
-  return {
-    contractVersion: CORE_CONTRACT_VERSION, format: b.format, coreId: b.coreId, packageName: b.packageName,
-    version: b.version, scope: b.scope, pendingRules: sorted(b.pendingRules),
-    permissions: Object.fromEntries(b.permissions.map(p => [code(p), p.grant])),
-    entities: byKey(b.entities.map(({ name: _name, states, precision, storage, ...entity }) => ({ ...entity,
-      states: byKey(states, s => s.id), precision: byKey(precision, f => f.field), storage: storage && {
-        table: storage.table, indexes: sorted(storage.indexes), constraints: sorted(storage.constraints) }
-    })), e => e.id),
-    actions: byKey(b.actions.map(a => ({ ...a, reconcileRead: blueprintReconcileRead(a), permissions: sorted(a.permissions), scopeKinds: sorted(a.scopeKinds),
-      audiences: sorted(a.audiences), entries: sorted(a.entries), from: sorted(a.from) })), a => a.actionId),
-    events: byKey(b.events.map(({ title: _title, fields, readPermissions, ...event }) => ({ ...event,
-      fields: byKey(fields, f => f.id), readPermissions: sorted(readPermissions.map(code)) })), e => e.type + "@" + e.version),
-    pages: byKey(b.pages.map(({ title: _title, menu, permissions, actions, ...page }) => ({ ...page,
-      menu: !!menu, permissions: sorted(permissions.map(code)), actions: byKey(actions, a => a.actionId) })), p => p.host + ":" + p.id)
-  };
 }
 
 export function blueprintHash(b: Blueprint) {

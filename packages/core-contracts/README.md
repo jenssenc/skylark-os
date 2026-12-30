@@ -247,6 +247,16 @@ node packages/core-contracts/dist/create.js --plan --workspace . --target packag
 2. 存量项目先用 `blueprint:check --project` 对照。确需新增时，在同一条预览命令中选择已有目标并加入 `--add-blueprint`，仅拟新增 `core.blueprint.json`。原静态清单或脚手架必须能核定身份，包名、版本和可核的声明须一致。原蓝图已存在时拒绝新增。原脚手架、手写源码和迁移均不重写。
 3. 核对文件清单、来源和指纹后，把 `--plan` 替换为 `--expect-plan <fingerprint>`。蓝图模式必须给出原计划指纹；生成材料或据以核对的存量文件变化须重新预览。建议采纳状态不改变业务授权，但若写入的文件字节不同，生成指纹会改变。
 
+## 从蓝图绑定原服务和请求
+
+同一业务动作只维护一份输入和输出。先用 [蓝图](src/blueprint.ts) 声明动作、版本、范围、权限、前置、审批和原收据，再将已有 Zod 3 合同按动作键传给 [资源出口](src/resource.ts)（`@rental-os/core-contracts/resource`）。浏览器只消费这个纯合同出口和原宿主的请求函数。
+
+1. 用 `defineCoreAction` 定义方法、Core 内路径、业务摘要、是否开始新业务、严格输入、返回及错误码到 HTTP 状态的映射。路径参数取原输入同名必填字符串，剩余字段按方法进入查询或正文。输入不得携带当前身份和授权。持久化操作用必填原键，已有对象变化用原修订；冲突分别是 `409 OPERATION_PAYLOAD_MISMATCH` 和 `409 revision_conflict`。
+2. 每个实体调用 `defineCoreResource({ blueprint, entity, actions })`。多实体先调用 `composeCoreResources(...resources)`，覆盖同一蓝图全部开放的 HTTP 动作。业务比较与 [只读审阅](src/blueprint-business.ts) 同源；改标题、调展示顺序或采纳建议不改变业务身份。同名输入或输出必须是同一份合同引用，不按字段形似合并不同名合同。组合使用同版包创建的原描述符，不复制执行对象。
+3. `coreResourceHttp` 和 `registerCoreResources` 复用原权限表与清单登记；`coreResourceOpenApi` 生成本 Core 的 3.0 片段，不支持的 schema 由[原转换器](src/schema.ts)拒绝。实际 Controller、路径、权限及打包文档须在所选 Core 单独核对。页面将宿主 `useCoreRequest().request` 传给 `actions[id].call(request, input, signal)`；持久动作关闭刷新后重发，未知结果只调原只读动作。
+4. 仅服务端使用 [原业务事务适配](src/server-sdk.ts)（`@rental-os/core-contracts/server-sdk`）。`coreResourceServer` 接原生命周期；`bindCoreResource` 将动作绑定到宿主 `run` 和 Core 原实现。宿主须从原 ALS 取当前主体、锁定会话并逐次核权限与范围，传入本次受限仓储，返回前再核。会话代次只作比对，不能代替当前准入。只读入口用 `handler(ctx, input)`，写入用 `operation` 返回原事务内的读、投影、复权、记录及必要的事件交接接点。
+5. `withCoreOperationReceipt` 要求宿主已按原键串行化。`encodeIntent` 按原合同编码主体、动作、目标、修订和已规范化的业务内容，不能重新计价或遗漏精度。已有记录先检查当前读权和字段投影，再比较指纹。新写在原事务内核状态、修订、适用的批准及授权、记录原结果；声明事件时必须提供同事务交接。历史核回仅用 `readCoreOperationReceipt`，查无结果不构成可重发依据。原 Core 有权威实现时适配原账，不更改原键或追加第二套收据。
+
 ## 安全生成最小 Core
 
 在固定公开底座工作区准备同版开发依赖并构建本包后，可直接使用包内命令。`platform-source.json` 是显式提供的来源 JSON，包含 `repository` 和 40 位小写 `commit`；官方底座的稳定来源使用 `https://github.com/JinPen-G/Nativark`。Git 工作区须位于该提交，接入合同、根锁与共用 TS 配置没有未提交差异；公开底座归档则按原 `platform.source.json` 回执核来源和合同文件摘要。命令不访问网络。

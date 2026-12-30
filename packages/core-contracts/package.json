@@ -55,6 +55,8 @@
         "dist/development-ai.d.ts"
       ],
       "blueprint": ["dist/blueprint.d.ts"],
+      "resource": ["dist/resource.d.ts"],
+      "server-sdk": ["dist/server-sdk.d.ts"],
       "scaffold": [
         "dist/scaffold.d.ts"
       ],
@@ -147,6 +149,8 @@
       "types": "./dist/blueprint.d.ts",
       "default": "./dist/blueprint.js"
     },
+    "./resource": { "types": "./dist/resource.d.ts", "default": "./dist/resource.js" },
+    "./server-sdk": { "types": "./dist/server-sdk.d.ts", "default": "./dist/server-sdk.js" },
     "./scaffold": {
       "types": "./dist/scaffold.d.ts",
       "default": "./dist/scaffold.js"
