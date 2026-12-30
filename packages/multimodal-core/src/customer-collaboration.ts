@@ -60,9 +60,10 @@ export function createMultimodalCustomerParticipants<Tx extends PlatformCoreTran
     }
   } });
   // 宿主先核当前经营范围、双方主体类型和唯一映射。这里仍独立复核客户、企业成员和原成交。
-  const listIn = async (tx: Tx, actor: CorePrincipal, sources: readonly CollaborationObjectObservation[]) => {
+  const listIn = async (tx: Tx, actor: CorePrincipal, sources: readonly CollaborationObjectObservation[], orderId?: string) => {
     const principal = structuredClone(actor), selected = structuredClone(sources);
-    if (principal.audience !== "operator" || !selected.length || selected.length > 10) throw denied();
+    if (principal.audience !== "operator" || !selected.length || selected.length > 10
+      || orderId !== undefined && !Id.safeParse(orderId).success) throw denied();
     const parties = new Map<string, Set<string>>();
     try {
       const access = await authorize(tx, { principal, permission: "orders:read", purpose: "business", write: false, startsNewBusiness: false });
@@ -80,7 +81,7 @@ export function createMultimodalCustomerParticipants<Tx extends PlatformCoreTran
         ids.add(reference.objectId);
         parties.set(enterpriseId, ids);
       }
-      const result = await customerTransportListIn(service, { principal, access, store }, parties);
+      const result = await customerTransportListIn(service, { principal, access, store }, parties, orderId);
       await access.revalidate();
       return result;
     } catch (error) {

@@ -48,12 +48,12 @@ async function confirmedOrderIn(service: TransportService, context: ExceptionsCo
   if (order.tenantId !== context.access.tenantId || order.enterpriseId !== enterpriseId || order.customerId !== partyId
     || order.kind !== "transport" || order.payload.kind !== "transport" || order.state !== "customer_confirmed") throw denied();
   await service.orders.assertReadIn(context, row, "enterprise", enterpriseId);
-  await service.exceptions.workflow.project(context, order);
+  const project = await service.exceptions.workflow.project(context, order);
   const acceptance = await service.orders.acceptance.readIn(context, enterpriseId, order.id, { expectedOrderRevision: order.revision });
   if (acceptance.status !== "recorded" || acceptance.stage !== "already_in_original_flow" || !acceptance.confirmed
     || acceptance.enterpriseId !== enterpriseId || acceptance.orderId !== order.id || acceptance.orderRevision !== order.revision
     || acceptance.confirmed.acceptedAt !== order.acceptedAt) throw denied();
-  return { order, acceptance, acceptedAt: acceptance.confirmed.acceptedAt };
+  return { order, project, acceptance, acceptedAt: acceptance.confirmed.acceptedAt };
 }
 function originalContractFields(order: Awaited<ReturnType<typeof confirmedOrderIn>>["order"]) {
   const project = order.projectScope;
@@ -67,27 +67,28 @@ function originalContractFields(order: Awaited<ReturnType<typeof confirmedOrderI
 }
 
 export async function customerTransportListIn(service: TransportService, context: ExceptionsContext,
-  parties: ReadonlyMap<string, ReadonlySet<string>>) {
+  parties: ReadonlyMap<string, ReadonlySet<string>>, orderId?: string) {
   const { access, store } = context;
   if (!parties.size || !access.orderPermissions.includes("orders:read")) throw denied();
   const rows: { enterpriseId: string; partyId: string; orderId: string; orderRevision: number; internalNumber: string;
-    acceptedAt: string; orderUpdatedAt: string; contractFields: ReturnType<typeof originalContractFields> }[] = [];
+    acceptedAt: string; orderUpdatedAt: string; contractFields: ReturnType<typeof originalContractFields> & { projectRevision: number | null } }[] = [];
   let remaining = 10, complete = true;
   for (const [enterpriseId, ids] of parties) {
     if (!remaining) { complete = false; break; }
     await service.orders.workflow.enterprise(context, enterpriseId, "orders:read");
     const page = await store.orders.page({ kind: "order", state: "customer_confirmed", enterpriseId,
-      transportCustomerIds: [...ids], offset: 0, limit: remaining }, { kind: "enterprise", enterpriseId });
+      transportCustomerIds: [...ids], ...(orderId ? { recordId: orderId } : {}), offset: 0, limit: remaining }, { kind: "enterprise", enterpriseId });
     if (!Number.isSafeInteger(page.total) || page.total < 0 || page.rows.length !== Math.min(page.total, remaining)) throw denied();
     // 仅原查询的同范围总数可证明本页覆盖。缺权、缺凭据或版本不符的原单不暴露定位，也不补猜数量。
     if (page.transportVersionsComplete !== true || page.total > page.rows.length) complete = false;
     remaining -= page.rows.length;
     for (const row of page.rows) {
-      if (row.kind !== "order" || !ids.has(row.value.customerId)) throw denied();
+      if (row.kind !== "order" || !ids.has(row.value.customerId) || orderId && row.value.id !== orderId) throw denied();
       try {
-        const { order, acceptedAt } = await confirmedOrderIn(service, context, row, enterpriseId, row.value.customerId);
+        const { order, project, acceptedAt } = await confirmedOrderIn(service, context, row, enterpriseId, row.value.customerId);
         rows.push({ enterpriseId, partyId: order.customerId, orderId: order.id, orderRevision: order.revision,
-          internalNumber: order.internalNumber, acceptedAt, orderUpdatedAt: order.updatedAt, contractFields: originalContractFields(order) });
+          internalNumber: order.internalNumber, acceptedAt, orderUpdatedAt: order.updatedAt,
+          contractFields: { ...originalContractFields(order), projectRevision: project?.revision ?? null } });
       } catch (error) {
         if (!(error instanceof MultimodalError)) throw error;
         complete = false;
