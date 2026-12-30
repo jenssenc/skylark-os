@@ -12,6 +12,7 @@ import {
   type AiLeafSchemaDraft
 } from './ai-leaf-schema';
 import { isValidCrossCoreObjectRefDraft, type AiCrossCoreObjectRefDraft } from './ai-candidate-link';
+import type { AutomationPublicationLabel, AutomationSchedulePreview } from './automation';
 
 export const AI_DELEGATION_MANDATE_VERSION = 'ai-delegation-mandate-1' as const;
 export const AI_DELEGATION_MANDATE_LIMITS = Object.freeze({
@@ -73,6 +74,18 @@ export interface AiDelegationBudgetPolicyDraft {
   period: AiDelegationQuotaSliceDraft;
 }
 
+/** Server-selected terms for this mandate, covered by the original definition
+ * hash. Never accepted from a control command. An absent escalation path does
+ * not authorize a notification or a handover. Deadlines share one origin. */
+export interface AiDelegationPolicyDraft {
+  revision: number;
+  sourceHash: string;
+  timeZone: string;
+  schedule?: Omit<NonNullable<AutomationPublicationLabel['schedule']>, 'timeZone'> & AutomationSchedulePreview['policies'];
+  eventCatchUpHours?: number;
+  escalation?: readonly { roleId: string; afterMinutes: number }[];
+}
+
 export interface AiDelegationConcurrencyPolicyDraft {
   /** Caps actively executing runs (`running`/`claiming`). Waiting human/external runs do NOT occupy slots. */
   maxActiveRuns: number;
@@ -89,6 +102,7 @@ export interface AiDelegationMandateDraft {
   scope: AiDelegationScopeDraft;
   /** Fixed business target, reauthorized on every wakeup. Historical unbound mandates grant no object access. */
   target?: AiCrossCoreObjectRefDraft;
+  policy?: AiDelegationPolicyDraft;
   revision: number;
   title: string;
   purpose: string;
@@ -279,6 +293,42 @@ export function isValidDelegationScopeDraft(value: unknown, expectedTenantId?: s
   return false;
 }
 
+/** Structural check only. The original automation calendar validates the IANA
+ * zone at the server boundary, without relying on the viewer's timezone data. */
+export function isValidDelegationPolicyDraft(value: unknown): value is AiDelegationPolicyDraft {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const p = value as AiDelegationPolicyDraft;
+  if (Object.keys(p).some(k => !['revision', 'sourceHash', 'timeZone', 'schedule', 'eventCatchUpHours', 'escalation'].includes(k))
+    || !isNonNegativeSafeInt(p.revision) || typeof p.sourceHash !== 'string' || !HASH_PATTERN.test(p.sourceHash)
+    || !isSafeText(p.timeZone, 100) || p.timeZone.trim() !== p.timeZone) return false;
+  if (p.eventCatchUpHours !== undefined && !isPositiveSafeInt(p.eventCatchUpHours)) return false;
+  if (p.schedule !== undefined) {
+    const s = p.schedule;
+    const days = (list: number[], min: number, max: number) => Array.isArray(list) && list.length > 0
+      && list.length <= max - min + 1 && new Set(list).size === list.length
+      && list.every(day => Number.isInteger(day) && day >= min && day <= max);
+    if (!s || typeof s !== 'object' || Array.isArray(s) || p.eventCatchUpHours !== undefined
+      || Object.keys(s).some(k => !['localTime', 'weekdays', 'monthDays', 'missingTime', 'repeatedTime', 'catchUp',
+        'catchUpLimit', 'catchUpHours', 'overlap'].includes(k))
+      || typeof s.localTime !== 'string' || !/^(?:[01][0-9]|2[0-3]):[0-5][0-9]$/u.test(s.localTime)
+      || !days(s.weekdays, 0, 6) || (s.monthDays !== undefined && !days(s.monthDays, 1, 31))
+      || s.missingTime !== 'skip' || !['earlier', 'later'].includes(s.repeatedTime)
+      || !['skip', 'latest', 'bounded'].includes(s.catchUp) || !['skip', 'queue_one'].includes(s.overlap)
+      || !isPositiveSafeInt(s.catchUpLimit) || s.catchUpLimit > 24 || !isPositiveSafeInt(s.catchUpHours) || s.catchUpHours > 168) return false;
+  }
+  if (p.escalation !== undefined) {
+    if (!Array.isArray(p.escalation) || !p.escalation.length) return false;
+    let previous = 0;
+    for (const level of p.escalation) {
+      if (!level || typeof level !== 'object' || Object.keys(level).length !== 2
+        || typeof level.roleId !== 'string' || !ID_PATTERN.test(level.roleId)
+        || !isPositiveSafeInt(level.afterMinutes) || level.afterMinutes <= previous) return false;
+      previous = level.afterMinutes;
+    }
+  }
+  return true;
+}
+
 export function validateAiDelegationMandateDraft(value: unknown): value is AiDelegationMandateDraft {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const r = value as Record<string, unknown>;
@@ -291,6 +341,10 @@ export function validateAiDelegationMandateDraft(value: unknown): value is AiDel
   if (Object.hasOwn(r, 'target')) {
     if (!isValidCrossCoreObjectRefDraft(r.target) || r.target.tenantId !== r.tenantId) return false;
     required.add('target');
+  }
+  if (Object.hasOwn(r, 'policy')) {
+    if (!isValidDelegationPolicyDraft(r.policy)) return false;
+    required.add('policy');
   }
   if (Object.keys(r).length !== required.size || Object.keys(r).some(k => !required.has(k))) return false;
   if (r.contractVersion !== AI_DELEGATION_MANDATE_VERSION) return false;
@@ -403,7 +457,22 @@ export function createAiDelegationMandateLeafSchemas(): Record<string, AiLeafSch
         obj({ kind: choice('schedule'), scheduleId: id() })
       ]
     },
+    AiDelegationPolicyDraft: obj({
+      revision: nonNegativeInt,
+      sourceHash: hash,
+      timeZone: text(100),
+      schedule: obj({ localTime: { type: 'string', pattern: '^(?:[01][0-9]|2[0-3]):[0-5][0-9]$' },
+        weekdays: { ...list({ type: 'integer', minimum: 0, maximum: 6 }, 7, 1), uniqueItems: true },
+        monthDays: { ...list({ type: 'integer', minimum: 1, maximum: 31 }, 31, 1), uniqueItems: true },
+        missingTime: choice('skip'), repeatedTime: choice('earlier', 'later'), catchUp: choice('skip', 'latest', 'bounded'),
+        catchUpLimit: { type: 'integer', minimum: 1, maximum: 24 }, catchUpHours: { type: 'integer', minimum: 1, maximum: 168 },
+        overlap: choice('skip', 'queue_one') },
+      ['localTime', 'weekdays', 'missingTime', 'repeatedTime', 'catchUp', 'catchUpLimit', 'catchUpHours', 'overlap']),
+      eventCatchUpHours: positiveInt,
+      escalation: { type: 'array', minItems: 1, items: obj({ roleId: id(), afterMinutes: positiveInt }) }
+    }, ['revision', 'sourceHash', 'timeZone']),
     AiDelegationMandateDraft: obj({
+      policy: ref('AiDelegationPolicyDraft'),
       target: obj({ tenantId: id(), coreId, objectType: id(), objectId: id(), revision: id(),
         container: obj({ type: id(), id: id() }) }, ['tenantId', 'coreId', 'objectType', 'objectId']),
       contractVersion: choice(AI_DELEGATION_MANDATE_VERSION),

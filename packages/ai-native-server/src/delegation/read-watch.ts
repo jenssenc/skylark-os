@@ -7,6 +7,7 @@ import { AI_DELEGATION_MANDATE_VERSION, validateAiDelegationMandateDraft,
   type AiDelegationMandateDraft as Mandate, type AiWakeupTriggerEnvelopeDraft as Envelope } from '@rental-os/platform-contracts/ai-delegation-mandate';
 import type { PlatformPrincipalAuthority, PlatformPrincipalLease } from '@rental-os/platform-server/principal';
 import { dueAutomationSchedule, previewAutomationSchedule } from '@rental-os/platform-server/automation';
+import { delegationBudgetPeriod, delegationCalendar as calendar, delegationCatchUpDeadline } from './mandate-policy';
 import { createAiEventWakeupBridge } from './event-wakeup-bridge';
 import { createPrismaDelegationMandateStore, createPrismaDelegationWakeupStore, readDelegationWakeupRecord,
   readDelegationActivePeriodsOn } from './prisma-delegation-mandate.store';
@@ -53,44 +54,18 @@ export interface ReadWatchDefinition {
   roleDigest?(user: PlatformPrincipalLease['user']): string;
 }
 
-const day = 86400000, offset = 8 * 3600000;
+const day = 86400000;
 const scanIntervalMs = 60000, scanPageSize = 20, roundTimeoutMs = 10000;
 const denied = () => Error('AI_READ_WATCH_UNAVAILABLE');
 const defaultRoleDigest = (user: PlatformPrincipalLease['user']) => hash({
   tenantId: user.tenantId, userId: user.id, permissions: [...user.permissions].sort(), dataScope: user.dataScope,
 });
 const subject = (m: Mandate): Actor => ({ tenantId: m.tenantId, subjectId: m.principal.userId, audience: 'operator' });
-function periodStart(window: Mandate['budget']['periodWindow'], now: Date) {
-  const local = new Date(now.getTime() + offset);
-  local.setUTCMinutes(0, 0, 0);
-  if (window !== 'hourly') local.setUTCHours(0);
-  if (window === 'weekly') local.setUTCDate(local.getUTCDate() - (local.getUTCDay() + 6) % 7);
-  if (window === 'monthly') local.setUTCDate(1);
-  return new Date(local.getTime() - offset);
-}
-
-// 只读投影与扣减沿用同一个北京时间窗口。跨月不能按固定天数折算。
-function periodEnd(window: Mandate['budget']['periodWindow'], start: Date) {
-  const next = new Date(start.getTime() + offset);
-  if (window === 'monthly') next.setUTCMonth(next.getUTCMonth() + 1);
-  else if (window === 'hourly') next.setUTCHours(next.getUTCHours() + 1);
-  else next.setUTCDate(next.getUTCDate() + (window === 'weekly' ? 7 : 1));
-  return new Date(next.getTime() - offset);
-}
-
 const activeSince = (m: Mandate) => Math.max(Date.parse(m.updatedAt), Date.parse(m.validFrom));
-
-function calendar(m: Mandate, startsAt = activeSince(m)) {
-  const trigger = m.triggerAllowlist[0];
-  const daily = trigger.kind === 'schedule' && trigger.scheduleId === 'daily-09-00';
-  return { kind: 'daily', timeZone: 'Asia/Shanghai', weekdays: daily ? [0, 1, 2, 3, 4, 5, 6] : [1, 2, 3, 4, 5], localTime: '09:00',
-    startsAt: new Date(startsAt).toISOString(), endsAt: new Date(m.expiresAt).toISOString(),
-    catchUp: 'latest', catchUpHours: 15, catchUpLimit: 1, missingTime: 'skip', repeatedTime: 'earlier', overlap: 'queue_one' };
-}
 
 function schedule(m: Mandate, now: Date): Envelope | undefined {
   const trigger = m.triggerAllowlist[0];
-  if (trigger.kind !== 'schedule' || !['weekday-09-00', 'daily-09-00'].includes(trigger.scheduleId)) return;
+  if (trigger.kind !== 'schedule') return;
   const [due] = dueAutomationSchedule(calendar(m), new Date(activeSince(m) - 1).toISOString(), now.toISOString()).occurrences;
   if (!due) return;
   const eventKey = trigger.scheduleId + ':' + due.localDate;
@@ -198,7 +173,9 @@ export function createReadWatchLedger<Fact extends ReadWatchFact>(definition: Re
     if (!watchable(m) || m.budget.period.maxCalls > 200 || m.budget.perWakeup.maxCalls !== 1
       || [m.budget.period, m.budget.perWakeup].some(limit => limit.maxMoneyMinorUnits !== undefined
         || limit.maxInputTokens !== 0 || limit.maxOutputTokens !== 0)) return unavailable();
-    const start = periodStart(m.budget.periodWindow, now);
+    let period;
+    try { period = delegationBudgetPeriod(m, now); } catch { return unavailable(); }
+    const start = new Date(period.start);
     const originals = new Map<string, { wakeupId: string; createdAt: Date }>();
     // 200 是单期调用上限，不是整个委托的事件数。失联原键可能跨期或来自同一合并批次。
     // 沿同一事务逐页核实，任一未决即停止新派发，不因翻页或跨期重置占用。
@@ -247,7 +224,7 @@ export function createReadWatchLedger<Fact extends ReadWatchFact>(definition: Re
     }
     return { available: true, readWithoutModel: true, latestRecovered, pendingUnknown: false, recovered,
       periodCallsUsed: tasks.length, periodInputTokensUsed: 0, periodOutputTokensUsed: 0,
-      period: { start: start.toISOString(), end: periodEnd(m.budget.periodWindow, start).toISOString() } } as const;
+      period } as const;
   }
 
   /** 在已核权的委托快照中，按原事件、同一批次和同事务原任务核对。一个合并批次只读一次任务。 */
@@ -323,7 +300,7 @@ export function createReadWatchLedger<Fact extends ReadWatchFact>(definition: Re
         const at = Date.parse(slot.at), period = activeAt(at);
         if (!period) continue;
         const key = trigger.scheduleId + ':' + slot.localDate;
-        expected.set(key, { at: slot.at, deadline: at + timetable.catchUpHours * 3600000, period });
+        expected.set(key, { at: slot.at, deadline: delegationCatchUpDeadline(m, at), period });
       }
     } else {
       if (!observation?.eligible || !host?.events) return;
@@ -332,7 +309,8 @@ export function createReadWatchLedger<Fact extends ReadWatchFact>(definition: Re
       for (const { row } of matches) {
         const period = activeAt(row.occurredAt.getTime());
         if (!period) throw denied();
-        expected.set(row.id, { at: row.occurredAt.toISOString(), deadline: row.replayUntil.getTime(), period });
+        expected.set(row.id, { at: row.occurredAt.toISOString(),
+          deadline: delegationCatchUpDeadline(m, row.occurredAt.getTime(), row.replayUntil.getTime()), period });
       }
     }
     if (!expected.size) return coverage;
@@ -451,7 +429,7 @@ export function startReadWatch<Fact extends ReadWatchFact>(input: {
       else for (const { envelope, replayUntil } of await host.events?.pending(tx, mandate, original, now) ?? []) {
         if (await wakeups.findWakeupByEventKeyIn(tx, tenantId, mandateId, envelope.eventKey)) continue;
         confirmed.set(envelope.eventKey, envelope);
-        deadlines.set(envelope.eventKey, replayUntil);
+        deadlines.set(envelope.eventKey, new Date(delegationCatchUpDeadline(mandate, Date.parse(envelope.occurredAt), replayUntil.getTime())));
       }
       const batch = nextWatchBatch(mandate, [...confirmed.values()], deadlines, clock());
       if (!batch) return;
@@ -477,8 +455,7 @@ export function startReadWatch<Fact extends ReadWatchFact>(input: {
               const task = await database.aiTask.findFirstOrThrow({ where: { ...watchTasks(mandate), creationKey: dispatchKey,
                 inputRef: wakeupId, inputHash }, select: { createdAt: true } });
               // 两张原表均以 PostgreSQL 的事务开始时间入账。锁等待跨期时回滚，留待下次按原事件核对。
-              if (periodStart(mandate.budget.periodWindow, task.createdAt).getTime()
-                !== periodStart(mandate.budget.periodWindow, now).getTime()) throw denied();
+              if (delegationBudgetPeriod(mandate, task.createdAt).start !== delegationBudgetPeriod(mandate, now).start) throw denied();
               if (!current.eligible || original.hash !== current.hash || current.revision !== original.revision) throw denied();
               return { resultHash: host.resultHash(current, task.createdAt) };
             }
@@ -494,7 +471,7 @@ export function startReadWatch<Fact extends ReadWatchFact>(input: {
         if (!receipt || receipt.dispatchKey !== outcome.dispatchKey || receipt.wakeupId !== outcome.wakeupId
           || receipt.round.taskId !== outcome.taskId || receipt.round.runId !== outcome.runId
           || !open(first, finished) || related.some(event => !open(event, finished))
-          || finished < now || now < periodStart(mandate.budget.periodWindow, finished)
+          || finished < now || now.getTime() < Date.parse(delegationBudgetPeriod(mandate, finished).start)
           || finished.getTime() >= Date.parse(mandate.expiresAt) || stopped) throw denied();
       }
     }, { isolationLevel: 'Serializable', maxWait: 2500, timeout: roundTimeoutMs });

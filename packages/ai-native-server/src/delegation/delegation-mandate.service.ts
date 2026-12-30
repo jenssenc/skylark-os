@@ -14,11 +14,13 @@ import {
   validateAiDelegationMandateDraft,
   type AiDelegationCapabilityAllowDraft,
   type AiDelegationMandateDraft,
+  type AiDelegationPolicyDraft,
   type AiDelegationQuotaSliceDraft,
   type CreateAiDelegationMandateCommandDraft,
   type TransitionAiDelegationMandateCommandDraft
 } from '@rental-os/platform-contracts/ai-delegation-mandate';
 import { requestFingerprint } from '@rental-os/platform-contracts/request-fingerprint';
+import { delegationBudgetPeriod } from './mandate-policy';
 
 const idSchema = z.string().min(1).max(191).regex(/^[A-Za-z0-9][A-Za-z0-9._:-]*$/u);
 const hashSchema = z.string().regex(/^[a-f0-9]{64}$/u);
@@ -68,6 +70,9 @@ export interface DelegationBudgetUsageSnapshot {
   readWithoutModel?: true;
   /** Missing fields or `available: false` MUST fail closed, never coerce to zero. */
   available: boolean;
+  /** The original ledger has checked open holds across all periods. Unknown
+   * calls stay with the originating request; never add them to a new period. */
+  pendingUnknown?: boolean;
   /** A host may narrow the original period limit in this transaction. Used calls stay on the original ledger. */
   effectivePeriodCalls?: number;
   /** The owning ledger defines calendar boundaries. Never carry a balance past its exclusive end. */
@@ -80,6 +85,9 @@ export interface DelegationBudgetUsageSnapshot {
 }
 
 export interface DelegationAuthorityPort<Tx> {
+  /** Resolve once after checking the original operation. Never take a policy
+   * snapshot from the caller or refresh it on a pause/resume. */
+  selectPolicyIn?(tx: Tx, mandate: Readonly<AiDelegationMandateDraft>): Promise<AiDelegationPolicyDraft | null>;
   authorizeManagementIn(tx: Tx, input: {
     actor: Readonly<DelegationManagementActor>;
     action: 'create' | 'pause' | 'resume' | 'revoke';
@@ -251,7 +259,9 @@ export function createDelegationMandateService<Tx>(ports: DelegationMandateServi
   async function createMandate(actor: Readonly<DelegationManagementActor>, rawCommand: unknown): Promise<DelegationMutationResult> {
     const parsed = createCommandSchema.safeParse(rawCommand);
     if (!parsed.success) return { status: 'rejected', reason: 'invalid_command' };
-    const cmd = parsed.data;
+    // z.custom leaves nested objects aliased to the caller across awaits.
+    const cmd = structuredClone(parsed.data);
+    actor = structuredClone(actor);
     if (cmd.scope.tenantId !== actor.tenantId || cmd.target && cmd.target.tenantId !== actor.tenantId
       || Date.parse(cmd.validFrom) >= Date.parse(cmd.expiresAt)
       || !quotaWithinPeriodBounds(cmd.budget.perWakeup, cmd.budget.period)) {
@@ -261,9 +271,9 @@ export function createDelegationMandateService<Tx>(ports: DelegationMandateServi
 
     return ports.store.withTransaction(async tx => {
       const auth = await ports.authority.authorizeManagementIn(tx, {
-        actor, action: 'create', mandateId: cmd.mandateId, tenantId: actor.tenantId, proposal: structuredClone(cmd)
+        actor: { ...actor }, action: 'create', mandateId: cmd.mandateId, tenantId: actor.tenantId, proposal: structuredClone(cmd)
       });
-      if (!auth.allowed) return { status: 'rejected', reason: 'unauthorized' };
+      if (auth?.allowed !== true) return { status: 'rejected', reason: 'unauthorized' };
 
       const existingOp = await ports.store.findOperationIn(tx, actor.tenantId, cmd.operationId);
       if (existingOp) {
@@ -305,9 +315,14 @@ export function createDelegationMandateService<Tx>(ports: DelegationMandateServi
       };
 
       if (!validateAiDelegationMandateDraft(mandate)) return { status: 'rejected', reason: 'invalid_command' };
-      const live = await ports.authority.verifyLivePrincipalIn(tx, { mandate, requiredCapabilities: mandate.allowedCapabilities, now });
-      if (!live.allowed || !live.tenantActive) return { status: 'rejected', reason: 'unauthorized' };
-      if (!(Date.parse(ports.clock()) < Date.parse(mandate.expiresAt))) return { status: 'rejected', reason: 'invalid_command' };
+      const selected = await ports.authority.selectPolicyIn?.(tx, structuredClone(mandate));
+      if (!selected) return { status: 'rejected', reason: 'unauthorized' };
+      mandate.policy = structuredClone(selected);
+      if (!validateAiDelegationMandateDraft(mandate)) return { status: 'rejected', reason: 'invalid_command' };
+      const live = await ports.authority.verifyLivePrincipalIn(tx, structuredClone({ mandate, requiredCapabilities: mandate.allowedCapabilities, now }));
+      if (live?.allowed !== true || live.tenantActive !== true) return { status: 'rejected', reason: 'unauthorized' };
+      const verified = Date.parse(ports.clock());
+      if (!(verified >= Date.parse(now) && verified < Date.parse(mandate.expiresAt))) return { status: 'rejected', reason: 'invalid_command' };
       await ports.store.insertMandateIn(tx, mandate);
       await ports.store.saveOperationIn(tx, { tenantId: actor.tenantId, subjectId: actor.subjectId, audience: actor.audience,
         action: 'create', operationId: cmd.operationId, requestHash, mandate });
@@ -316,6 +331,7 @@ export function createDelegationMandateService<Tx>(ports: DelegationMandateServi
   }
 
   async function transitionMandate(actor: Readonly<DelegationManagementActor>, rawCommand: unknown): Promise<DelegationMutationResult> {
+    actor = structuredClone(actor);
     const parsed = transitionCommandSchema.safeParse(rawCommand);
     if (!parsed.success) return { status: 'rejected', reason: 'invalid_command' };
     const cmd: TransitionAiDelegationMandateCommandDraft = parsed.data;
@@ -323,9 +339,9 @@ export function createDelegationMandateService<Tx>(ports: DelegationMandateServi
 
     return ports.store.withTransaction(async tx => {
       const auth = await ports.authority.authorizeManagementIn(tx, {
-        actor, action: cmd.action, mandateId: cmd.mandateId, tenantId: actor.tenantId
+        actor: { ...actor }, action: cmd.action, mandateId: cmd.mandateId, tenantId: actor.tenantId
       });
-      if (!auth.allowed) return { status: 'rejected', reason: 'unauthorized' };
+      if (auth?.allowed !== true) return { status: 'rejected', reason: 'unauthorized' };
 
       const existingOp = await ports.store.findOperationIn(tx, actor.tenantId, cmd.operationId);
       if (existingOp) {
@@ -366,9 +382,9 @@ export function createDelegationMandateService<Tx>(ports: DelegationMandateServi
         nextPauseReason = cmd.reason;
       } else if (cmd.action === 'resume') {
         if (current.status !== 'paused') return refuse('invalid_transition');
-        const live = await ports.authority.verifyLivePrincipalIn(tx, { mandate: current,
-          requiredCapabilities: current.allowedCapabilities, now });
-        if (!live.allowed || !live.tenantActive) return { status: 'rejected', reason: 'unauthorized' };
+        const live = await ports.authority.verifyLivePrincipalIn(tx, structuredClone({ mandate: current,
+          requiredCapabilities: current.allowedCapabilities, now }));
+        if (live?.allowed !== true || live.tenantActive !== true) return { status: 'rejected', reason: 'unauthorized' };
         // 等待复权期间发生的事件仍属于暂停区间。恢复从核准时刻起生效。
         const verifiedAt = ports.clock();
         if (!(Date.parse(verifiedAt) >= Date.parse(now))) throw Error('AI_RESOURCE_UNAVAILABLE');
@@ -407,6 +423,7 @@ export function createDelegationMandateService<Tx>(ports: DelegationMandateServi
     requiredCapabilities?: readonly AiDelegationCapabilityAllowDraft[];
     now?: string;
   }): Promise<DelegationDispatchAuthorizationResult> {
+    input = structuredClone(input);
     const mandate = await ports.store.lockMandateIn(tx, input.tenantId, input.mandateId);
     if (!mandate) return { allowed: false, reason: 'mandate_not_found' };
     if (!matchesMandate(mandate, input.tenantId, input.mandateId)
@@ -431,12 +448,12 @@ export function createDelegationMandateService<Tx>(ports: DelegationMandateServi
       return { allowed: false, reason: 'capability_not_allowed' };
     }
 
-    const live = await ports.authority.verifyLivePrincipalIn(tx, { mandate, requiredCapabilities: requested, now });
-    if (!live.allowed) return { allowed: false, reason: live.reason };
-    if (!live.tenantActive) return { allowed: false, reason: 'tenant_inactive' };
+    const live = await ports.authority.verifyLivePrincipalIn(tx, structuredClone({ mandate, requiredCapabilities: requested, now }));
+    if (live?.allowed !== true) return { allowed: false, reason: live?.reason ?? 'authority_unavailable' };
+    if (live.tenantActive !== true) return { allowed: false, reason: 'tenant_inactive' };
 
-    const usage = await ports.budgetUsage.readPeriodUsageIn(tx, { mandate, now });
-    if (usage.available !== true || !observedUsage(usage.periodCallsUsed)
+    const usage = await ports.budgetUsage.readPeriodUsageIn(tx, { mandate: structuredClone(mandate), now });
+    if (usage?.available !== true || usage.pendingUnknown !== false || !observedUsage(usage.periodCallsUsed)
       || !observedUsage(usage.periodInputTokensUsed)
       || !observedUsage(usage.periodOutputTokensUsed)) {
       return { allowed: false, reason: 'budget_unavailable' };
@@ -445,9 +462,14 @@ export function createDelegationMandateService<Tx>(ports: DelegationMandateServi
     const checkedAt = Date.parse(ports.clock());
     if (!(checkedAt >= nowMs)) return { allowed: false, reason: 'authority_unavailable' };
     if (checkedAt >= Date.parse(mandate.expiresAt)) return { allowed: false, reason: 'mandate_expired' };
-    const budgetPeriod = usage.period === undefined ? undefined : observedPeriod.safeParse(usage.period);
-    if (budgetPeriod && (!budgetPeriod.success || !(Date.parse(budgetPeriod.data.start) <= nowMs
-      && checkedAt < Date.parse(budgetPeriod.data.end)))) return { allowed: false, reason: 'budget_unavailable' };
+    const budgetPeriod = observedPeriod.safeParse(usage.period);
+    if (!budgetPeriod.success) return { allowed: false, reason: 'budget_unavailable' };
+    try {
+      const expected = delegationBudgetPeriod(mandate, new Date(nowMs));
+      if (Date.parse(expected.start) !== Date.parse(budgetPeriod.data.start)
+        || Date.parse(expected.end) !== Date.parse(budgetPeriod.data.end) || checkedAt >= Date.parse(expected.end))
+        return { allowed: false, reason: 'budget_unavailable' };
+    } catch { return { allowed: false, reason: 'budget_unavailable' }; }
     const { period, perWakeup } = mandate.budget;
     const ceiling = usage.effectivePeriodCalls === undefined ? period.maxCalls : usage.effectivePeriodCalls;
     if (!observedUsage(ceiling)) return { allowed: false, reason: 'budget_unavailable' };
@@ -463,6 +485,7 @@ export function createDelegationMandateService<Tx>(ports: DelegationMandateServi
     const noModel = usage.readWithoutModel === true && mandate.autonomyBoundary === 'read'
       && period.maxInputTokens === 0 && period.maxOutputTokens === 0
       && usage.periodInputTokensUsed === 0 && usage.periodOutputTokensUsed === 0;
+    if (!mandate.policy && !noModel) return { allowed: false, reason: 'policy_tightened' };
     if (!noModel && (wakeupLimit.maxInputTokens <= 0 || wakeupLimit.maxOutputTokens <= 0)) {
       return { allowed: false, reason: 'budget_tokens_exhausted' };
     }
@@ -480,7 +503,7 @@ export function createDelegationMandateService<Tx>(ports: DelegationMandateServi
       allowed: true,
       mandate: structuredClone(mandate),
       remainingPeriodCalls,
-      ...(budgetPeriod && { budgetPeriod: Object.freeze(budgetPeriod.data) }),
+      budgetPeriod: Object.freeze(budgetPeriod.data),
       wakeupLimit: Object.freeze(wakeupLimit)
     };
   }
@@ -494,8 +517,8 @@ export function createDelegationMandateService<Tx>(ports: DelegationMandateServi
   }): Promise<DelegationReceiptReadAuthorizationResult> {
     const mandate = await ports.store.lockMandateIn(tx, input.actor.tenantId, input.mandateId);
     if (!matchesMandate(mandate, input.actor.tenantId, input.mandateId)) return { allowed: false, reason: 'mandate_not_found' };
-    const receiptAuth = await ports.authority.verifyOriginalReceiptReadIn(tx, { actor: input.actor, mandate });
-    if (!receiptAuth.allowed) return { allowed: false, reason: 'unauthorized' };
+    const receiptAuth = await ports.authority.verifyOriginalReceiptReadIn(tx, structuredClone({ actor: input.actor, mandate }));
+    if (receiptAuth?.allowed !== true) return { allowed: false, reason: 'unauthorized' };
     // A receipt check never evaluates live capabilities or reserves budget.
     return { allowed: true, mandate: structuredClone(mandate), dispatchPermitted: false };
   }

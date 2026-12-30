@@ -4,6 +4,8 @@
 
 通过 `@rental-os/ai-native-server/delegation` 的 `createPrismaDelegationMandateStore` 接入原租户事务，配合 `createDelegationMandateService` 保存长期委托和控制回执。宿主须提供当前管理权、原收据权、委托主体与预算核验。只读收据不触发派发。
 
+新建委托时，`selectPolicyIn` 在原事务中提供企业政策修订、摘要和生效条件。只读巡检从 `ReadMandatePolicy` 选取，存量计划保留原北京时间规则。使用 `delegationCalendar`、`delegationCatchUpDeadline` 和 `delegationEscalationDeadlines` 核原计划、补查和升级期限。缺升级来源不自动接手。原账必须按 `delegationBudgetPeriod` 提供原时区的准确周期，并确认跨期无未决占用（`pendingUnknown: false`）；切换时区不刷新额度。历史回执只按原操作键核对。
+
 `readDelegationActivePeriodsOn` 供宿主在本人原收据授权事务内核对历史。按最近 32 个生效修订的原回执还原委托有效区间，排除被拒绝的控制命令。缺版、主体不符或定义摘要不同会中断核对。历史区间只用于检查既有触发和回执。
 
 `authorizeMandateDispatchIn` 和 `dispatchWakeupRunIn` 通过 `wakeupLimit` 传递单次上限与周期剩余额度的较小值。调用、输入和输出 token、同币种最小货币单位分别核对。仅已确认为无模型路径的只读巡检可用零 token 额度。宿主按本轮限额执行，模型调用仍须经原 Gateway 预占和结算。

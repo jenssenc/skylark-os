@@ -1,6 +1,8 @@
 /** Public exports for long-lived DelegationMandate governance and independent EventWakeupBridge. */
 export { runDelegatedReadOn } from './read-round';
-export { createReadMandates, type ReadMandateOptions, type ReadMandatePolicy } from './read-mandates';
+export { createReadMandates, type ReadMandateOptions } from './read-mandates';
+export { delegationBudgetPeriod, delegationCalendar, delegationCatchUpDeadline, delegationEscalationDeadlines,
+  type ReadMandatePolicy } from './mandate-policy';
 export { nextWatchBatch, type ReadWatchDefinition, type ReadWatchFact, type ReadWatchHost,
   type ReadWatchLifecycle } from './read-watch';
 export { createPrismaDelegationMandateStore, createPrismaDelegationWakeupStore,

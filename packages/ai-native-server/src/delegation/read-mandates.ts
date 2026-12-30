@@ -10,6 +10,7 @@ import { CoreReadMandateDraftSchema, type CoreCreateReadMandateSchema, type Core
   type CoreReadWakeupReceiptSchema, type CoreReadWakeupPageSchema, type CoreReadMandatePageSchema } from '@rental-os/core-contracts/ai';
 import type { PlatformPrincipalAuthority, PlatformPrincipalLease } from '@rental-os/platform-server/principal';
 import { createDelegationMandateService, type DelegationManagementActor } from './delegation-mandate.service';
+import { selectReadMandatePolicy, watchCallLimit, type ReadMandatePolicy } from './mandate-policy';
 import { createPrismaDelegationMandateStore, readDelegationWakeupRecord } from './prisma-delegation-mandate.store';
 import type { AiTaskTransactionBoundary } from '../task-transactions';
 import { createReadWatchLedger, startReadWatch, watchOccupancy, watchRecordSelect, watchWakeups,
@@ -19,10 +20,6 @@ type Tx = Prisma.TransactionClient;
 type Principals = Pick<PlatformPrincipalAuthority<Tx>, 'lock'>;
 type MandateItem = z.infer<typeof CoreReadMandateItemSchema>;
 type WatchUsage = Awaited<ReturnType<ReturnType<typeof createReadWatchLedger>['readWatchUsage']>>;
-export interface ReadMandatePolicy {
-  revision: number;
-  limits: { schedule: boolean; domainEvent: boolean; periodCalls: Record<AiDelegationMandateDraft['budget']['periodWindow'], number> };
-}
 export interface ReadMandateOptions<Request, Fact extends ReadWatchFact> {
   db: PrismaClient;
   transactions: AiTaskTransactionBoundary<Tx>;
@@ -51,12 +48,6 @@ interface MandatesService<Request> {
     Promise<z.infer<typeof CoreReadWakeupPageSchema>>;
   wakeupReceipt(request: Request, principal: Principal, mandateId: string, eventKey: string): Promise<z.infer<typeof CoreReadWakeupReceiptSchema>>;
   mandateOperation(request: Request, principal: Principal, mandateId: string, operationId: string): Promise<z.infer<typeof CoreReadMandateOutcomeSchema>>;
-}
-
-function watchCallLimit({ limits }: ReadMandatePolicy, mandate: AiDelegationMandateDraft) {
-  const trigger = mandate.triggerAllowlist[0];
-  if (mandate.triggerAllowlist.length !== 1 || !(trigger.kind === 'schedule' ? limits.schedule : limits.domainEvent)) return 0;
-  return Math.min(mandate.budget.period.maxCalls, limits.periodCalls[mandate.budget.periodWindow]);
 }
 
 const cursorSchema = z.object({
@@ -152,7 +143,9 @@ export function createReadMandates<Request, Fact extends ReadWatchFact>(input: R
     coverageSource: AiDelegationMandateDraft, policy: ReadMandatePolicy | null): Promise<MandateItem> {
     if (principal.audience !== 'operator') throw conflict();
     // 公共委托允许时区偏移。仅对外投影统一成 毫秒 UTC 格式，原定义和操作摘要仍用原值核验。
-    const original = CoreReadMandateDraftSchema.parse({ ...mandate,
+    // The server's immutable policy and escalation roles are not member-facing evidence.
+    const { policy: storedPolicy, ...visible } = mandate;
+    const original = CoreReadMandateDraftSchema.parse({ ...visible,
       validFrom: new Date(mandate.validFrom).toISOString(), expiresAt: new Date(mandate.expiresAt).toISOString(),
       createdAt: new Date(mandate.createdAt).toISOString(), updatedAt: new Date(mandate.updatedAt).toISOString(),
       revokedAt: mandate.revokedAt && new Date(mandate.revokedAt).toISOString() });
@@ -190,7 +183,8 @@ export function createReadMandates<Request, Fact extends ReadWatchFact>(input: R
     else if (!policy) nextWakeupSummary = '企业巡检限制暂时无法核对';
     else if (trigger.kind === 'schedule' && !policy.limits.schedule) nextWakeupSummary = '企业已停用定时巡检';
     else if (trigger.kind === 'domain_event' && !policy.limits.domainEvent) nextWakeupSummary = '企业已停用业务事件巡检';
-    else if (!effectivePeriodCalls) nextWakeupSummary = '企业已将所选预算周期的次数上限设为零';
+    else if (!effectivePeriodCalls) nextWakeupSummary = policy.limits.periodCalls[mandate.budget.periodWindow] === 0
+      ? '企业已将所选预算周期的次数上限设为零' : '当前政策与原委托不符，请核对原巡检时区和生效条件';
     else if (!current.available) nextWakeupSummary = current.reason;
     else if (current.templateVersion !== mandate.presetRef.templateVersion || current.templateDigest !== mandate.presetRef.templateDigest)
       nextWakeupSummary = '巡检技能版本已变化，请核对当前技能与原委托';
@@ -224,6 +218,7 @@ export function createReadMandates<Request, Fact extends ReadWatchFact>(input: R
     else {
       waitState = 'waiting_schedule';
       nextWakeupSummary = coverage?.awaiting ? '已到计划时刻，等待本轮核对'
+        : storedPolicy?.schedule ? '按原计划在 ' + storedPolicy.timeZone + ' ' + storedPolicy.schedule.localTime + ' 核对'
         : trigger.scheduleId === 'daily-09-00' ? '每天 09:00（北京时间）核对' : '周一至周五 09:00（北京时间）核对';
     }
     // 停新和历史待核可以同时存在。保留停止原因，也让原键继续出现在提醒中。
@@ -278,6 +273,13 @@ export function createReadMandates<Request, Fact extends ReadWatchFact>(input: R
         }
       },
       authority: {
+        async selectPolicyIn(tx, mandate) {
+          if (background || tenantId !== mandate.tenantId || !watchable(mandate)) return null;
+          try {
+            const policy = await readWatchPolicyOn(tx, tenantId);
+            return selectReadMandatePolicy(policy, mandate);
+          } catch { return null; }
+        },
         async authorizeManagementIn(tx, request) {
           if (background || request.actor.audience !== 'operator' || request.actor.tenantId !== tenantId || request.tenantId !== tenantId) {
             return { allowed: false, reason: 'unauthorized' };
@@ -319,9 +321,11 @@ export function createReadMandates<Request, Fact extends ReadWatchFact>(input: R
             if (background) {
               await background.verify(mandate);
             } else {
-              const ceiling = watchCallLimit(await readWatchPolicyOn(tx, tenantId), mandate);
+              const policy = await readWatchPolicyOn(tx, tenantId);
+              const ceiling = watchCallLimit(policy, mandate);
               // 创建时必须完全符合用户确认的预算。存量委托保留原定义，每轮取更低的当前上限。
-              if (!ceiling || mandate.revision === 1 && ceiling < mandate.budget.period.maxCalls)
+              if (!ceiling || mandate.revision === 1 && (mandate.policy?.revision !== policy.revision
+                || ceiling < mandate.budget.period.maxCalls))
                 return { allowed: false, reason: 'policy_tightened' };
               // 原操作回放在公共服务里先于此处返回。只有新的恢复请求需要重读本期额度。
               const usage = mandate.status === 'paused' ? await readWatchUsage(tx, mandate, new Date(request.now)) : undefined;
