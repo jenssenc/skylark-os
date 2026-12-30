@@ -9,6 +9,7 @@ import { CrmCustomerSchema, CrmIdSchema, CrmRevisionSchema, CrmMatterPageSchema,
 import { Reading, useLabels, subscribe, visible } from "./record-reading";
 import { CustomerRentalFollowup } from "./rental-followup";
 import { LinkedBusiness, canReviewLinkedBusiness } from "./business-availability";
+import { MatterChoices } from "./linked-matter-choices";
 
 type Source = { customer: CrmCustomer; scope: string };
 type Summary = NonNullable<CrmTransportReview["selected"]>;
@@ -98,7 +99,6 @@ function Transport({ customer, scope }: Source) {
   const invalidate = useCallback(() => { forget(); setListVersion(value => value + 1); }, [forget]);
   return <div className="crm-uxd-stack">
     <div className="crm-uxd-row-actions">
-      <TransportLinks />
       <Button onClick={() => { if (visible()) { setFailed(false); reset(); } }}>{text("重新选择合同", "Choose a contract again")}</Button>
     </div>
     {failed && <p role="status">{text("当前无法沿用原合同选择。请按当前名单重新选择，或在已获权的原合同入口核实。其他来源与答复期限分别保留。",
@@ -187,11 +187,12 @@ export function CustomerFulfilment({ customer, matterCheck = false }: { customer
     <div className="crm-followup-head"><h3 className="crm-uxd-card-title">{text("关联业务", "Linked business")}</h3>
       <Button aria-expanded={expanded} onClick={() => setExpanded(value => !value)}>{expanded ? text("收起", "Collapse") : text("核对履约", "Review fulfilment")}</Button></div>
     {expanded && <>
-      {!matterCheck && <MatterChoices customer={customer} scope={JSON.stringify([rentalKey, transportKey])} />}
+      {!matterCheck && <MatterChoices customer={customer} scope={scope("crm")} />}
       <p className="crm-uxd-note">{text("关联业务按当前角色、人工只读用途和本宿主实际接线分别核对。未显示或暂不可核的来源不表示没有业务，原事项、答复期限与手工工作仍可继续。",
         "Linked business is checked by current role, manual read purpose and actual host assembly. Hidden or unavailable sources do not establish an absence of business. Original requests, reply commitments and manual work remain available.")}</p>
       {rental && transport && <p className="crm-uxd-note">{text("这里只核对同一客户的业务。是否属于同一项目、能否更改时间，需查双方原单。",
         "These records share a customer. Verify project links and any schedule changes in the original orders.")}</p>}
+      {transport && <div className="crm-uxd-row-actions"><TransportLinks /></div>}
       {transport && <LinkedBusiness key={transportKey} customer={customer} use="transport_contracts" scope={transportKey}>
         {availability => <Transport customer={customer} scope={availability} />}
       </LinkedBusiness>}
@@ -203,32 +204,6 @@ export function CustomerFulfilment({ customer, matterCheck = false }: { customer
       </>}
     </>}
   </section>;
-}
-
-function MatterChoices({ customer, scope }: Source) {
-  const host = useCorePageHost(), { text, time } = useLabels();
-  const page = host.pages.get(corePageKey("crm", "customer-fulfilment"));
-  if (!page || !host.canAccess("crm", page.definition.permissions)) return null;
-  return <Reading title={text("按原事项核对", "Review by original request")} scope={scope}
-    path={"/customers/" + customer.id + "/matters/query"} body={{ state: "open", limit: 10 }} schema={CrmMatterPageSchema}
-    matches={data => data.parentRevision === customer.revision && !data.archived
-      && data.rows.every(row => row.scope.objectType === "customer" && row.scope.objectId === customer.id && row.state === "open")}
-    unavailable={<p role="status">{text("原事项暂不可读，行业原单仍分别核权。", "Requests are unavailable. Business sources are checked independently.")}</p>}>
-    {data => <>
-      {!data.rows.length && <p>{text("本次未读到开放事项，请先回原沟通核对。", "No open request was read. Check the original conversation.")}</p>}
-      {data.rows.map(row => <article className="crm-followup-item" key={row.id}>
-        <strong>{row.request}</strong>
-        <p>{text("事项修订", "Request revision")} · v{row.revision}</p>
-        {row.commitment && !row.commitment.settlement && <p>{text("约定答复期限", "Reply commitment")} · {time(row.commitment.dueAt, row.commitment.timeZone)} · {row.commitment.timeZone}</p>}
-        <Button onClick={() => { if (visible() && host.canAccess("crm", page.definition.permissions))
-          host.navigate(resolveCorePageLocation(host.pages, { coreId: "crm", pageId: page.definition.id,
-            params: { customerId: customer.id, matterId: row.id, revision: String(row.revision) } })); }}>
-          {text("核对项目与时间", "Review project and timing")}
-        </Button>
-      </article>)}
-      {data.next && <p>{text("这里只显示当前十项，可从原事项列表继续核对其余项目。", "This window contains ten requests. Use the original request list for the rest.")}</p>}
-    </>}
-  </Reading>;
 }
 
 /** 项目依据只消费原事项及行业读口。通用单据编号不能证明同一项目或设备关系。 */
