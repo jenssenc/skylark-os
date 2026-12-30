@@ -44,6 +44,12 @@
 
 实际调用沿[原效果适配器](../ai-native-server/src/runtime/runner/task-measured-effects.ts) → [原计量回调](../ai-native-server/src/runtime/runner/task-run-evidence.repository.ts) → [工厂内的 `dispatchSteps`](../ai-native-server/src/task-measured-effects.ts)。计量器在原 Task／Run 临界区核正式提交节点，并经原计划仓储的 `resolveVersion` 取得 `planVersion`；工厂把本次 Native、准确 lease、计划版本、原 Step 修订与 GUI 代次原样交给原派发器。原登记工具仍是唯一写入者，须声明 `commitWithResult: true`，在同一 Native 使用收到的 `invocation.commit` 业务输入、幂等键与目标版本办理，并返回与原 Core 收据一致的载荷，不能再套一次派发器。只有唯一已核提交结果才能完成计量；拒绝或 unknown 抛出并保留原开始标记，后续只核原键，不能改记成功或重做。缺少 `commits` 的正式提交节点不会回落到普通工具；既有草稿和普通只读工具仍走原分支。
 
+`effects.readOriginalResult(plan, signal, lease)` 复用上述计量仓储的一次只读观察，分别返回 `measurement` 与 `business`。仓储在同一 Native 读取原发布计划、Step、Artifact 和原资源凭证，再用原计划中的准确能力选取 Core 读口；返回前重核原 Task／Run 的当前读权和租约。业务读取复用 `executeReconcileRead`，将主体读取绑定到这个 Native，只要求当前原结果读权与对象／字段投影，不调用模型、工具、写入输入、当前计划准入或 GUI 派发围栏。AI 停新、GUI 接管或关闭新工作配置不抹掉原结果；原读权撤销则不返回正文。Runner 的 `reconcile／readInterrupted` 复用同一观察，只有完整成功计量与当次 Core 收据内容核同才返回成功；旧的普通读取和未使用公共草稿／提交节点的原计量路径保持原读取语义。
+
+草稿的完整成功 Artifact 已保存原 `DraftReceipt`，可据其中的原业务键、基版与输入摘要调用已选装的 `drafts.readReceiptIn`。正式提交的 Core 另提供 `commits.ports[].readReferenceIn(native, originalStep)`，从原持久冻结输入／原操作读取 `OriginalCommitOperationReference`，并复核原 Task、Run、Step、action、输入摘要与业务键的绑定；随后经既有 `getKeyState` 和 Prisma 原操作权威核原发布计划、能力版本及原批准消费，再调用原 `coreReceipts.readOriginalReceiptIn`。该权威选装 `readTransactions` 复用本次 Native，`resolveExecutionContext` 仅接收 `read_step_terminal`，不提供 `currentRun` 执行参加者；Core 继续核当前对象／字段读权和原结果。缺原登记或原批准消费时，即使 Core 有结果也不释放正文。定位读口不能复用要求写权的 `readInputIn`、当前批准或新的目标版本；传入 Step 修订只是当前元数据，不是当时执行版本。旧来源未提供该只读定位、准确能力未装配或收据端口缺失时，仅此业务观察为 unavailable，不补造原键。
+
+本地 `commitWithResult` 的同事务保证覆盖 Core 保存、原业务收据及完整计量 Artifact；它不把预先独立提交的开始标记也变成成功证明。只有开始标记或计量未决时，`measurement` 仍为 unknown，即使 Core 已能核回 committed，也不补计量、不结账或升级步骤。完整计量遇到空查、模糊收据或内容不符时同样不能确认业务成功，空查不表示未提交。读取要求原 Runner 当前有效的读租约，含正式恢复的只读代次；不从过期或已释放的 lease 另造执行权。已终结／释放的 Run 仍经原任务结果入口及所属 Core 的历史结果读取，本读口不自动 claim、续办或改变原收据。
+
 正式行业接入仍须由原持有方交付三件事：原 Task／会话内已持久绑定的准确模板和业务范围；准确登记的原步骤及冻结输入；沿原 Native 核对象／字段写权、业务键与基版 CAS 的保存和只读收据。将它们装配到同一个 Runner 的 `capabilities.drafts` 和原 `commitWithResult` 工具，不能把人工回答补成步骤或同时保留两条执行链。接入时沿同一原操作核连续预览零业务写入、一次保存和重复保存只有一份修订、旧页无覆盖、失应答只核原收据，并分别核撤权、接管和 AI 关闭后的人工路径。类型与离线观察不能代替这份实办证据。
 
 采用[原交办扩展](../platform-contracts/src/ai-goal-plan.ts)时，[任务创建与创建收据](../ai-native-server/src/task-persistence.ts)的 `creation.resolve` 和 `creationReceipt.resolve` 必须从原持久来源返回同一个 `assignment`，核定原主体、提供方、目标、原交办键和代表范围摘要。创建命令仍沿 `assignment.originalKey`，同一交办的改稿在原 Task 内提交业务修订与执行计划修订。成员目录、当前页面或本包的模板绑定均不能补出这些业务事实；旧任务未使用该扩展时保留原键和原收据，不补绑或另建根任务。

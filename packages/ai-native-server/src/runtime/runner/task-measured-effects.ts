@@ -2,7 +2,8 @@
  * and approved-commit bindings share its Native; ordinary tools keep their
  * existing route. Recovery never calls a writer or supplies a fresh lease. */
 import type { Prisma, PrismaClient } from '@prisma/client';
-import type { createCapabilityExecutionCoordinator, DraftSaveBasis, RuntimeCapabilityRef } from '../capability-execution-channel';
+import type { createCapabilityExecutionCoordinator, DraftSaveBasis, OriginalReceiptObservation, RuntimeCapabilityRef } from '../capability-execution-channel';
+import { requestFingerprint } from '@rental-os/platform-contracts/request-fingerprint';
 import { performance } from 'node:perf_hooks';
 import { isStrictAiTaskTransactionBoundary, type AiTaskTransactionBoundary } from '../../task-transactions';
 import { consumePublicTenantEffectAuthority } from '../../public-tenant-task-authority';
@@ -10,9 +11,9 @@ import { aiStepActionId } from '../task-step-registration.repository';
 import { aiTaskAccessFromContext, type TaskPersistenceRepository } from '../task-persistence.repository';
 import type { AiExecutionContext } from '@rental-os/platform-contracts/ai-gateway';
 import { AiTaskExecutionBudgetError } from '../task-execution-budget.ports';
-import type { AiTaskRunnerEffectPort, AiTaskRunnerStepPlan, AiTaskRunnerLease, AiTaskRunnerConfirmationContinuation } from '@rental-os/platform-server/ai-runtime';
+import type { AiTaskRunnerEffectPort, AiTaskRunnerEffectResult, AiTaskRunnerStepPlan, AiTaskRunnerLease, AiTaskRunnerConfirmationContinuation } from '@rental-os/platform-server/ai-runtime';
 import type { AiTaskRunnerObservedResult } from './ai-task-runner.ports';
-import type { TaskCommitStepBinding, TaskRunEvidenceRepository } from './task-run-evidence.repository';
+import type { TaskCommitStepBinding, TaskOriginalResultObservation, TaskRunEvidenceRepository } from './task-run-evidence.repository';
 import type { TaskInputContext, TaskInputReader } from '../task-input/task-input-context.ports';
 export interface AiTaskExecutionAuthorization {
   authorize(taskId: string, transaction?: Prisma.TransactionClient): Promise<AiExecutionContext>;
@@ -52,6 +53,17 @@ export interface TaskCommitExecution {
   executeIn(transaction: Prisma.TransactionClient, step: TaskCommitStepBinding, guiFence: number, signal: AbortSignal,
     execute: (basis: TaskCommitBasis) => Promise<AiTaskRunnerObservedResult>): Promise<AiTaskRunnerObservedResult>;
 }
+export interface TaskOriginalResultReader {
+  /** Current business read authority only. Null means no usable original
+   * locator/reader; not_found also remains unknown, never non-commitment. */
+  readIn(transaction: Prisma.TransactionClient, original: TaskOriginalResultObservation, userId: string,
+    signal: AbortSignal): Promise<OriginalReceiptObservation<Prisma.InputJsonValue> | null>;
+}
+export type TaskOriginalResultRead = {
+  measurement: AiTaskRunnerEffectResult;
+  business: { state: 'not_applicable' | 'unavailable' | 'unknown' }
+    | { state: 'committed'; output: Prisma.InputJsonValue; matchesMeasurement: boolean };
+};
 
 export interface TaskRegisteredExecutor<Answer = TaskInputAnswer> {
   resolve(toolCode: string, toolVersion: string): Promise<{
@@ -84,7 +96,8 @@ export class TaskMeasuredEffects<Answer = TaskInputAnswer> implements AiTaskRunn
     private readonly diagnostic?: (event: EffectReadDiagnostic) => void,
     private readonly channel?: ReturnType<typeof createCapabilityExecutionCoordinator<Prisma.TransactionClient>>,
     private readonly localDispatchFence?: LocalDispatchFence,
-    private readonly commits?: TaskCommitExecution) {
+    private readonly commits?: TaskCommitExecution,
+    private readonly originalResults?: TaskOriginalResultReader) {
     if (typeof tasks?.resolveAccess !== 'function' || typeof evidence?.capture !== 'function'
       || typeof evidence?.recoverResult !== 'function' || typeof evidence?.assertExecutable !== 'function' || typeof tools?.resolve !== 'function'
       || typeof executionAuthorization?.authorize !== 'function') throw new AiTaskExecutionBudgetError('AI_RESOURCE_UNAVAILABLE');
@@ -220,13 +233,38 @@ export class TaskMeasuredEffects<Answer = TaskInputAnswer> implements AiTaskRunn
       return { kind: 'succeeded', payload: { ...receipt } };
     }, continuation ?? phase, prepare, commitWithResult ? binding.plan.registrationRef : undefined, draftCapability, commitCapability);
   }
-  async reconcile(plan: AiTaskRunnerStepPlan, signal: AbortSignal, lease?: AiTaskRunnerLease) {
+  /** Keep the original measured result separate from the current Core receipt.
+   * This read cannot complete measurement, settle debt or resume execution. */
+  async readOriginalResult(plan: AiTaskRunnerStepPlan, signal: AbortSignal, lease?: AiTaskRunnerLease): Promise<TaskOriginalResultRead> {
     if (signal.aborted) throw new AiTaskExecutionBudgetError('AI_RESOURCE_UNAVAILABLE');
     const binding = await this.step(plan, lease, true);
     if (signal.aborted) throw new AiTaskExecutionBudgetError('AI_RESOURCE_UNAVAILABLE');
-    const result = await this.evidence.recoverResult(binding.lease, binding.step.id);
+    let business: TaskOriginalResultRead['business'] = { state: 'not_applicable' };
+    const measurement = await this.evidence.recoverResult(binding.lease, binding.step.id, async (native, original) => {
+      const { access } = binding, originalStep = original.binding;
+      if (access.actorKind !== 'USER' || originalStep.tenantId !== access.scope.tenantId
+        || originalStep.workspaceId !== access.scope.workspaceId || originalStep.actionId !== binding.step.actionId
+        || originalStep.inputRef !== binding.step.inputRef || originalStep.fingerprint !== binding.step.requestFingerprint
+        || signal.aborted) throw new AiTaskExecutionBudgetError('AI_ACCESS_DENIED');
+      const observed = await this.originalResults?.readIn(native, original, access.actorId, signal);
+      if (signal.aborted) throw new AiTaskExecutionBudgetError('AI_ACCESS_DENIED');
+      if (!observed) { business = { state: 'unavailable' }; return; }
+      if (observed.state === 'committed') {
+        business = { state: 'committed', output: structuredClone(observed.output), matchesMeasurement:
+          original.measurement.kind === 'succeeded' && original.measuredPayload !== undefined
+          && requestFingerprint(original.measuredPayload) === requestFingerprint(observed.output) };
+      } else if (observed.state === 'not_found' || observed.state === 'ambiguous') business = { state: 'unknown' };
+      else throw new AiTaskExecutionBudgetError('AI_RESOURCE_UNAVAILABLE');
+    });
     if (signal.aborted) throw new AiTaskExecutionBudgetError('AI_RESOURCE_UNAVAILABLE');
-    return result;
+    return { measurement, business };
+  }
+  async reconcile(plan: AiTaskRunnerStepPlan, signal: AbortSignal, lease?: AiTaskRunnerLease) {
+    const { measurement, business } = await this.readOriginalResult(plan, signal, lease);
+    if (business.state === 'not_applicable' || business.state === 'committed' && business.matchesMeasurement) return measurement;
+    // An original Core receipt cannot supply missing ACTIVE_MS/output evidence;
+    // complete measurement alone cannot replace current business read authority.
+    return { kind: 'unknown' as const, resultRef: measurement.resultRef, outputBytes: 0 };
   }
   readInterrupted(plan: AiTaskRunnerStepPlan, signal: AbortSignal, lease: AiTaskRunnerLease) {
     return this.reconcile(plan, signal, lease);

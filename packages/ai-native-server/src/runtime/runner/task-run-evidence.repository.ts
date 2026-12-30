@@ -39,6 +39,16 @@ export type CurrentTaskFirstEffectReference = Readonly<{
 }>;
 /** Only the original locked plan can supply this formal-commit binding. */
 export type TaskCommitStepBinding = Omit<DraftStepBinding, 'userId'> & Pick<CommitStepBinding, 'lease' | 'planVersion'>;
+/** Read-only original-plan locator, never a dispatch or approval binding. The
+ * Step revision is current metadata; it cannot recreate the executed version. */
+export type TaskOriginalResultBinding = Omit<DraftStepBinding, 'userId'> & {
+  registrationRef: string; effectLevel: 'draft' | 'commit';
+};
+export type TaskOriginalResultObservation = {
+  binding: TaskOriginalResultBinding; measurement: AiTaskRunnerEffectResult;
+  /** Present only after complete original measurement validation. */
+  measuredPayload?: Prisma.InputJsonValue;
+};
 type FirstEffect = {
   reference: CurrentTaskFirstEffectReference; lease: AiTaskRunnerLease; scopeId: string;
   transactions: AiTaskTransactionBoundary<Tx>; assertCurrent(): Promise<void>;
@@ -474,7 +484,8 @@ export class TaskRunEvidenceRepository<Database extends TaskRunEvidenceDatabase 
   /** Reconcile a result committed before a crash, not a provider call. Missing
    * or incomplete measurements remain unknown even after lease expiry/restart.
    */
-  async recoverResult(lease: AiTaskRunnerLease, stepId: string): Promise<AiTaskRunnerEffectResult> {
+  async recoverResult(lease: AiTaskRunnerLease, stepId: string,
+    inspect?: (native: Tx, observation: TaskOriginalResultObservation) => Promise<void>): Promise<AiTaskRunnerEffectResult> {
     lease = structuredClone(lease);
     // Strict hosts observe authorization, original plan, artifact and charges
     // in one Native. No new-work policy, tool lookup, writer or fallback root
@@ -482,10 +493,34 @@ export class TaskRunEvidenceRepository<Database extends TaskRunEvidenceDatabase 
     return this.withRunObservation(lease, async native => {
     const db = native ?? this.db, access = await this.access(lease, 'settle', native);
     await this.held(db, lease, access, false, 'settle', native);
-    await this.currentPlan(db, lease, access.scopeId, true, native);
+    const plan = await this.currentPlan(db, lease, access.scopeId, true, native);
     const step = await db.aiStep.findFirst({ where: { scopeId: access.scopeId, taskId: lease.taskId, runId: lease.runId, id: stepId } });
     if (!step) throw unavailable();
     if (step.scopeId !== access.scopeId || step.taskId !== lease.taskId || step.runId !== lease.runId || step.id !== stepId) throw denied();
+    const finish = async (measurement: AiTaskRunnerEffectResult, measuredPayload?: Prisma.InputJsonValue) => {
+      const goal = plan.goalPlan, node = goal?.graph.nodes.find(item => item.id === goal.graph.executionNodeIds[step.sequence - 1]);
+      if (goal && !node) throw denied();
+      if (inspect && node && (node.effectLevel === 'draft' || node.effectLevel === 'commit')) {
+        const registered = plan.steps[step.sequence - 1];
+        if (!native || !goal || !step.inputRef || !registered || registered.toolCode !== step.toolCode
+          || registered.toolVersion !== step.toolVersion || registered.registrationRef !== node.binding.registrationRef
+          || registered.operation !== 'idempotent' || node.binding.runId !== lease.runId
+          || node.kind !== (node.effectLevel === 'draft' ? 'draft_prepare' : 'core_commit')
+          || node.tool.code !== step.toolCode || node.tool.version !== step.toolVersion)
+          throw denied();
+        await inspect(native, { binding: { tenantId: goal.goal.frozenScope.tenantId, workspaceId: goal.goal.frozenScope.workspaceId,
+          taskId: lease.taskId, runId: lease.runId, stepId, stepRevision: step.revision, planRevision: goal.graph.planRevision,
+          actionId: step.actionId, inputRef: step.inputRef, fingerprint: step.requestFingerprint,
+          capability: { id: node.capability.id, version: node.capability.version },
+          approvalRequired: node.approval === 'original_proposal_required', checkpoints: node.checkpoints,
+          registrationRef: registered.registrationRef, effectLevel: node.effectLevel }, measurement: structuredClone(measurement),
+          ...(measuredPayload === undefined ? {} : { measuredPayload: structuredClone(measuredPayload) }) });
+      }
+      // The Core read may await storage. Recheck the original read authority
+      // after it returns; neither observation is cached as an execution grant.
+      await this.held(db, lease, access, false, 'settle', native);
+      return measurement;
+    };
     const rows = await db.aiTaskResultArtifact.findMany({ where: { scopeId: access.scopeId, taskId: lease.taskId, runId: lease.runId, stepId,
       actionId: step.actionId, stepFingerprint: step.requestFingerprint }, take: 2 });
     // Never manufacture a terminal reference when no durable receipt exists.
@@ -499,8 +534,7 @@ export class TaskRunEvidenceRepository<Database extends TaskRunEvidenceDatabase 
       || fence === lease.fencingToken && row.leaseOwnerId !== lease.holderId
       || step.resultRef !== null && step.resultRef !== row.id) throw denied();
     if (!row.completeMeasurement || !['SUCCEEDED', 'FAILED'].includes(row.outcome)) {
-      await this.held(db, lease, access, false, 'settle', native);
-      return { kind: 'unknown', resultRef: row.id, outputBytes: 0 };
+      return finish({ kind: 'unknown', resultRef: row.id, outputBytes: 0 });
     }
     const bytes = Buffer.byteLength(JSON.stringify(row.payload), 'utf8');
     if (row.contentHash !== requestFingerprint(row.payload) || row.outputBytes !== BigInt(bytes) || bytes > 16777216
@@ -518,12 +552,11 @@ export class TaskRunEvidenceRepository<Database extends TaskRunEvidenceDatabase 
     // against its original reservations, never against the replacement plan.
     const time = charges.find(charge => charge.resource === 'ACTIVE_MS'), output = charges.find(charge => charge.resource === 'OUTPUT_BYTES');
     if (!time || !output || row.activeMs > time.amount || row.outputBytes > output.amount) throw denied();
-    await this.held(db, lease, access, false, 'settle', native);
     if (row.outcome === 'FAILED') {
       if (!/^[A-Z][A-Z0-9_]{0,127}$/u.test(row.errorCode ?? '')) throw unavailable();
-      return { kind: 'failed', errorCode: row.errorCode!, resultRef: row.id, outputBytes: bytes };
+      return finish({ kind: 'failed', errorCode: row.errorCode!, resultRef: row.id, outputBytes: bytes }, row.payload as Prisma.InputJsonValue);
     }
-    return { kind: 'succeeded', resultRef: row.id, outputBytes: bytes };
+    return finish({ kind: 'succeeded', resultRef: row.id, outputBytes: bytes }, row.payload as Prisma.InputJsonValue);
     });
   }
 }

@@ -3,17 +3,17 @@
  * dispatch records. Nothing here registers HTTP or starts a provider. */
 import type { Prisma } from '@prisma/client';
 import { isStrictAiTaskTransactionBoundary } from './task-transactions';
-import { createCapabilityExecutionCoordinator, type CapabilityExecutionPorts, type RuntimeCapabilityRef } from './runtime/capability-execution-channel';
-import { createApprovedCommitDispatcher, type ApprovedCommitStep } from './runtime/goal-delivery-coordinator';
+import { createCapabilityExecutionCoordinator, type CapabilityExecutionPorts, type DraftReceipt, type RuntimeCapabilityRef } from './runtime/capability-execution-channel';
+import { createApprovedCommitDispatcher, type ApprovedCommitStep, type OriginalCommitOperationReference } from './runtime/goal-delivery-coordinator';
 import { createPrismaOriginalCommitOperationSource, type CoreOriginalCommitReceiptPort,
   type PrismaOriginalCommitOperationPorts } from './runtime/prisma-commit-operation-authority';
 import { createPublicAiTaskRunnerResources } from './task-runner-resources';
 import { AiTaskExecutionBudgetError } from './task-resource-ledger';
 import { TaskPersistenceRepository, type AiTaskRepositoryAuthority } from './runtime/task-persistence.repository';
-import { TaskRunEvidenceRepository, type TaskCommitStepBinding } from './runtime/runner/task-run-evidence.repository';
+import { TaskRunEvidenceRepository, type TaskCommitStepBinding, type TaskOriginalResultBinding } from './runtime/runner/task-run-evidence.repository';
 import { TaskMeasuredEffects, type TaskInputAnswer, type TaskRegisteredExecutor,
   originalTaskMeasuredEffectObservation, type EffectReadDiagnostic, type AiTaskExecutionAuthorization,
-  type TaskCommitExecution } from './runtime/runner/task-measured-effects';
+  type TaskCommitExecution, type TaskOriginalResultReader } from './runtime/runner/task-measured-effects';
 import type { GatewayDispatchEvidenceSource } from './runtime/budget/gateway-dispatch-evidence.ports';
 import type { TaskInputReader } from './runtime/task-input/task-input-context.ports';
 import { createPrismaGuiFenceStore } from './runtime/gui-takeover-fence';
@@ -22,6 +22,8 @@ export type { TaskRegisteredExecutor, AiTaskExecutionAuthorization };
 export type { TaskCommitBasis } from './runtime/runner/task-measured-effects';
 export { readCurrentAiTaskFirstEffectIn, type CurrentTaskFirstEffectReference } from './runtime/runner/task-run-evidence.repository';
 export type { TaskCommitStepBinding };
+export type { TaskOriginalResultBinding };
+export type { TaskOriginalResultRead } from './runtime/runner/task-measured-effects';
 export type { GatewayDispatchEvidenceSource, BudgetEvidenceBinding } from './runtime/budget/gateway-dispatch-evidence.ports';
 export type { AiTaskRunnerObservedResult } from './runtime/runner/task-observed-result';
 
@@ -36,6 +38,9 @@ export interface TaskApprovedCommitPort {
     Pick<ApprovedCommitStep<unknown>, 'input' | 'idempotencyKey' | 'satisfiedCheckpoints' | 'evidenceSnapshots'>
     & { expectedRevision: string; approvalProof: NonNullable<ApprovedCommitStep<unknown>['approvalProof']> }>;
   coreReceipts: CoreOriginalCommitReceiptPort<Prisma.InputJsonValue>;
+  /** Read the persisted original business locator under current read rights.
+   * Never reuse readInputIn's work/approval authority or derive a new key. */
+  readReferenceIn?(transaction: Prisma.TransactionClient, step: TaskOriginalResultBinding): Promise<OriginalCommitOperationReference>;
 }
 export type TaskApprovedCommitConfiguration = Required<Pick<DispatcherPorts, 'fence' | 'fenceInTransaction'>> & {
   ports: readonly TaskApprovedCommitPort[];
@@ -75,6 +80,11 @@ export function createPublicAiTaskMeasuredRunnerPorts<Answer = TaskInputAnswer>(
     return evidence;
   } });
   const channel = input.capabilities && createCapabilityExecutionCoordinator(input.capabilities);
+  const originalCommitReads = new Map<string, Pick<Required<TaskApprovedCommitPort>, 'readReferenceIn'> & {
+    coreReceipts: TaskApprovedCommitPort['coreReceipts'];
+    resolveExecutionContext: TaskApprovedCommitConfiguration['resolveExecutionContext'];
+    fence: TaskApprovedCommitConfiguration['fence'];
+  }>();
   let commits: TaskCommitExecution | undefined;
   if (input.commits) {
     const configured = input.commits;
@@ -101,6 +111,18 @@ export function createPublicAiTaskMeasuredRunnerPorts<Answer = TaskInputAnswer>(
       // Keep an unavailable selection so this exact tool cannot fall through;
       // unrelated tools and original artifact reads remain usable.
       selected.set(key, { capability });
+      if (resolveExecutionContext && typeof port.readReferenceIn === 'function' && typeof receipts?.readOriginalReceiptIn === 'function'
+        && typeof receipts.resolveReconcileRead === 'function' && typeof receipts.readOriginalReceipt === 'function'
+        && typeof receipts.assertNotCommittedInTransaction === 'function') {
+        const reader = receipts.resolveReconcileRead(capability);
+        if (reader?.id === descriptor.reconcileRead.id && reader.version === descriptor.reconcileRead.version)
+          originalCommitReads.set(JSON.stringify([capability.id, capability.version]), {
+            readReferenceIn: port.readReferenceIn.bind(port), resolveExecutionContext, fence, coreReceipts: {
+              resolveReconcileRead: receipts.resolveReconcileRead.bind(receipts),
+              readOriginalReceipt: receipts.readOriginalReceipt.bind(receipts),
+              readOriginalReceiptIn: receipts.readOriginalReceiptIn.bind(receipts),
+              assertNotCommittedInTransaction: receipts.assertNotCommittedInTransaction.bind(receipts) } });
+      }
       if (!ready || typeof port.readInputIn !== 'function' || typeof receipts?.resolveReconcileRead !== 'function'
         || typeof receipts.readOriginalReceipt !== 'function' || typeof receipts.readOriginalReceiptIn !== 'function'
         || typeof receipts.assertNotCommittedInTransaction !== 'function') continue;
@@ -151,6 +173,59 @@ export function createPublicAiTaskMeasuredRunnerPorts<Answer = TaskInputAnswer>(
     };
   }
   if (input.nativeEffectReads && input.invocations) throw new AiTaskExecutionBudgetError('AI_RESOURCE_UNAVAILABLE');
+  let originalResults: TaskOriginalResultReader | undefined;
+  if (input.capabilities) {
+    const configured = input.capabilities, registeredCapabilities = structuredClone(configured.registeredCapabilities),
+      preset = structuredClone(configured.preset), readPrincipal = configured.readCurrentPrincipal.bind(configured);
+    const readTenant = configured.readCurrentTenantConfig.bind(configured), readHost = configured.readHostReadiness.bind(configured);
+    const drafts = new Map((configured.drafts ?? []).map(port => [JSON.stringify([port.capability.id, port.capability.version]),
+      port.readReceiptIn.bind(port)]));
+    originalResults = { async readIn(native, { binding, measurement, measuredPayload }, userId, signal) {
+      const key = JSON.stringify([binding.capability.id, binding.capability.version]);
+      const principal = structuredClone(await readPrincipal(native));
+      if (principal.tenantId !== binding.tenantId || principal.userId !== userId
+        || (principal.workspaceId ?? null) !== binding.workspaceId || signal.aborted)
+        throw new AiTaskExecutionBudgetError('AI_ACCESS_DENIED');
+      // Bind the existing read coordinator to this observation's Native.
+      // It checks only current reconcileRead permission, never tenant enable,
+      // readiness, GUI dispatch state or a write-purpose Task participant.
+      const reader = createCapabilityExecutionCoordinator({ registeredCapabilities, preset,
+        readCurrentPrincipal: () => readPrincipal(native), readCurrentTenantConfig: readTenant, readHostReadiness: readHost });
+      if (binding.effectLevel === 'draft') {
+        const readReceipt = drafts.get(key);
+        // A complete public draft receipt retains its original Core key/base.
+        // An incomplete marker contains neither; never call the input writer
+        // to replace that missing historical fact.
+        if (!readReceipt || measurement.kind !== 'succeeded' || !measuredPayload || typeof measuredPayload !== 'object'
+          || Array.isArray(measuredPayload)) return null;
+        const saved = measuredPayload as Partial<DraftReceipt>;
+        if (typeof saved.idempotencyKey !== 'string' || !saved.idempotencyKey.trim() || saved.idempotencyKey.length > 191
+          || typeof saved.payloadHash !== 'string' || !/^[a-f0-9]{64}$/u.test(saved.payloadHash)
+          || !Number.isSafeInteger(saved.expectedRevision) || saved.expectedRevision! < 0)
+          throw new AiTaskExecutionBudgetError('AI_ACCESS_DENIED');
+        const basis = { idempotencyKey: saved.idempotencyKey, expectedRevision: saved.expectedRevision!, payloadHash: saved.payloadHash };
+        const result = await reader.executeReconcileRead({ commitCapability: binding.capability, idempotencyKey: basis.idempotencyKey, signal },
+          () => readReceipt(native, { ...binding, userId }, basis, principal));
+        return result.output.state === 'committed' ? { state: 'committed', output: { ...result.output.output } } : result.output;
+      }
+      const source = originalCommitReads.get(key);
+      if (!source) return null;
+      const reference = structuredClone(await source.readReferenceIn(native, structuredClone(binding)));
+      if (!reference || reference.tenantId !== binding.tenantId || reference.taskId !== binding.taskId
+        || reference.runId !== binding.runId || reference.stepId !== binding.stepId || reference.actionId !== binding.actionId
+        || reference.capability?.id !== binding.capability.id || reference.capability.version !== binding.capability.version
+        || typeof reference.idempotencyKey !== 'string' || !reference.idempotencyKey.trim() || reference.idempotencyKey.length > 191
+        || typeof reference.payloadHash !== 'string' || !/^[a-f0-9]{64}$/u.test(reference.payloadHash))
+        throw new AiTaskExecutionBudgetError('AI_ACCESS_DENIED');
+      const dispatcher = createApprovedCommitDispatcher({ channel: reader, fence: source.fence,
+        originalOperations: createPrismaOriginalCommitOperationSource({ db, readTransactions: transactions,
+          resolveExecutionContext: source.resolveExecutionContext, coreReceipts: source.coreReceipts, clock: wall }) });
+      const result = await reader.executeReconcileRead({ commitCapability: binding.capability, idempotencyKey: reference.idempotencyKey, signal },
+        () => dispatcher.getKeyState(reference, signal, native));
+      return result.output.status === 'committed' ? { state: 'committed', output: result.output.output }
+        : { state: 'ambiguous', reason: 'original_result_not_verified' };
+    } };
+  }
   const nativeObservation = input.nativeEffectReads ? originalTaskMeasuredEffectObservation({
     db, tasks, evidence, transactions, actions: input.actions, execution: input.execution, ...input.nativeEffectReads }) : undefined;
   const effects = new TaskMeasuredEffects(db, tasks, evidence, input.tools, input.execution, input.inputs, wall, () => false, true,
@@ -163,7 +238,7 @@ export function createPublicAiTaskMeasuredRunnerPorts<Answer = TaskInputAnswer>(
       if (fence && fence.controlState !== 'active')
         throw new AiTaskExecutionBudgetError('AI_ACCESS_DENIED');
       return fence?.fencingToken ?? 1;
-    }, commits);
+    }, commits, originalResults);
   return Object.freeze({ plans, resources, effects, tasks: {
     readMetadata: tasks.readMetadata.bind(tasks), claimRun: tasks.claimRun.bind(tasks), claimRecoveryRun: tasks.claimRecoveryRun.bind(tasks),
     assertRecoveryRun: tasks.assertRecoveryRun.bind(tasks), releaseRun: tasks.releaseRun.bind(tasks)
