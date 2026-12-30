@@ -52,6 +52,10 @@
 
 草稿首次保存复用原通道的主体前后核验，已提供的 `executionIdentity` 变化也会使旧选择失效；没有提供该字段的普通草稿仍保留原路径。草稿回读同时将它纳入首读主体与通道前后观察的绑定，不能先用一种代表身份选正文，再以另一种稳定身份通过回读检查。
 
+草稿计量接点保留原通道明确的 `AI_ACCESS_DENIED` 和 `AI_REVISION_CONFLICT`，分别表示本次失权或原基版／收据冲突；原收据待核的 `AI_RECONCILE_UNAVAILABLE` 转为计量器的 `AI_RESULT_UNKNOWN`。只转换原通道错误类型，不透出异常正文，也不按任意异常上的同名 `code` 判断。存储故障仍沿原仓储分类。上述错误码不证明原效果未发生；已留开始标记、结果待核或保存应答丢失时，Runner 仍只核原任务、原操作和原收据，不能据此重做或覆盖旧版。
+
+首次新保存还在原工具调用前，用同一 Native 的 `evidence.assertExecutable` 复核当前计划、目标截止点和原租约，并在等待前后核取消。读原收据、核证据或复权期间跨过截止点时不再新保存；已存在收据的只读分支不增加这次写权检查。停新后的原结果与未决计量仍经原恢复读口核回，不续开新步骤。
+
 实际调用沿[原效果适配器](../ai-native-server/src/runtime/runner/task-measured-effects.ts) → [原计量回调](../ai-native-server/src/runtime/runner/task-run-evidence.repository.ts) → [工厂内的 `dispatchSteps`](../ai-native-server/src/task-measured-effects.ts)。计量器在原 Task／Run 临界区核正式提交节点，并经原计划仓储的 `resolveVersion` 取得 `planVersion`；工厂把本次 Native、准确 lease、计划版本、原 Step 修订与 GUI 代次原样交给原派发器。原登记工具仍是唯一写入者，须声明 `commitWithResult: true`，在同一 Native 使用收到的 `invocation.commit` 业务输入、幂等键与目标版本办理，并返回与原 Core 收据一致的载荷，不能再套一次派发器。只有唯一已核提交结果才能完成计量；拒绝或 unknown 抛出并保留原开始标记，后续只核原键，不能改记成功或重做。缺少 `commits` 的正式提交节点不会回落到普通工具；既有草稿和普通只读工具仍走原分支。
 
 `effects.readOriginalResult(plan, signal, lease)` 复用上述计量仓储的一次只读观察，分别返回 `measurement` 与 `business`。仓储在同一 Native 读取原发布计划、Step、Artifact 和原资源凭证，再用原计划中的准确能力选取 Core 读口；返回前重核原 Task／Run 的当前读权和租约。业务读取复用 `executeReconcileRead`，将主体读取绑定到这个 Native，只要求当前原结果读权与对象／字段投影，不调用模型、工具、写入输入、当前计划准入或 GUI 派发围栏。AI 停新、GUI 接管或关闭新工作配置不抹掉原结果；原读权撤销则不返回正文。Runner 的 `reconcile／readInterrupted` 复用同一观察，只有完整成功计量与当次 Core 收据内容核同才返回成功；旧的普通读取和未使用公共草稿／提交节点的原计量路径保持原读取语义。

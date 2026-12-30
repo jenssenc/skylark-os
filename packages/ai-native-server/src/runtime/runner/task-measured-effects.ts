@@ -2,7 +2,7 @@
  * and approved-commit bindings share its Native; ordinary tools keep their
  * existing route. Recovery never calls a writer or supplies a fresh lease. */
 import type { Prisma, PrismaClient } from '@prisma/client';
-import type { createCapabilityExecutionCoordinator, DraftSaveBasis, OriginalReceiptObservation, RuntimeCapabilityRef } from '../capability-execution-channel';
+import { CapabilityChannelError, type createCapabilityExecutionCoordinator, type DraftSaveBasis, type OriginalReceiptObservation, type RuntimeCapabilityRef } from '../capability-execution-channel';
 import { requestFingerprint } from '@rental-os/platform-contracts/request-fingerprint';
 import { performance } from 'node:perf_hooks';
 import { isStrictAiTaskTransactionBoundary, type AiTaskTransactionBoundary } from '../../task-transactions';
@@ -226,9 +226,24 @@ export class TaskMeasuredEffects<Answer = TaskInputAnswer> implements AiTaskRunn
         || draft.inputRef !== inputRef || draft.actionId !== invocation.actionId || draft.fingerprint !== invocation.fingerprint)
         throw new AiTaskExecutionBudgetError('AI_ACCESS_DENIED');
       const receipt = await this.channel.executeDraftIn(transaction, { ...draft, userId: access.actorId }, signal, async basis => {
+        // Receipt and evidence reads may outlive the goal deadline. Only a
+        // fresh save rechecks work authority; replay keeps its read-only path.
+        if (signal.aborted) throw new AiTaskExecutionBudgetError('AI_RESOURCE_UNAVAILABLE');
+        await this.evidence.assertExecutable(binding.lease, transaction);
+        if (signal.aborted) throw new AiTaskExecutionBudgetError('AI_RESOURCE_UNAVAILABLE');
         const result = await execute({ ...invocation, draft: basis }, signal, transaction);
         if (result.kind !== 'succeeded') throw new AiTaskExecutionBudgetError('AI_RESULT_UNKNOWN');
         return result.payload;
+      }).catch((error: unknown) => {
+        // Preserve the channel's explicit refusal before the meter classifies
+        // transaction errors. A code-shaped storage error is not that evidence.
+        // This neither proves non-execution nor authorizes retry of the marker.
+        if (error instanceof CapabilityChannelError
+          && (error.code === 'AI_ACCESS_DENIED' || error.code === 'AI_REVISION_CONFLICT'))
+          throw new AiTaskExecutionBudgetError(error.code);
+        if (error instanceof CapabilityChannelError && error.code === 'AI_RECONCILE_UNAVAILABLE')
+          throw new AiTaskExecutionBudgetError('AI_RESULT_UNKNOWN');
+        throw error;
       });
       return { kind: 'succeeded', payload: { ...receipt } };
     }, continuation ?? phase, prepare, commitWithResult ? binding.plan.registrationRef : undefined, draftCapability, commitCapability);
