@@ -3,7 +3,8 @@ import { BadRequestException, ConflictException } from "@nestjs/common";
 import type { Prisma } from "@prisma/client";
 import { z } from "zod";
 import { assetProfileId } from "./asset-operating-profile";
-import { matchesRentalCategoryCode, readRentalCategoryCode } from "./category-identity";
+import { matchesRentalCategoryCode } from "./category-identity";
+import { projectInspectionTemplatePolicy, readFrozenInspectionTemplates } from "./inspection-template-snapshot";
 import { isValidTimeZone } from "./business-day";
 import { requestFingerprint } from "./postgres-idempotency";
 import type { PreventiveBasis, PreventiveOptions, PreventivePlan } from "./preventive-maintenance";
@@ -19,33 +20,35 @@ const defaults = z.object({ fleet: z.object({
 const fields = z.array(z.object({ code: assetProfileId, label: z.string().min(1), type: z.string().min(1),
   unit: z.string().optional(), usageMetric: z.boolean().optional() }));
 
-export async function preventiveOptions(tx: Tx, actor: PreventiveActor, locationId: string, includeDefaults: boolean) {
+export async function preventiveOptions(tx: Tx, actor: PreventiveActor, services: PreventiveServices, locationId: string, includeDefaults: boolean) {
   actor.site(locationId);
   const { tenantId, workspaceId } = actor;
-  const workspace = await tx.businessWorkspace.findFirst({ where: { tenantId, id: workspaceId, status: "ACTIVE" },
-    select: { categoryCode: true, categoryVersionId: true, categoryAdoptionRevision: true } });
+  const { categoryVersionId, adoptionRevision, definition } = await services.foundation.categories.forWorkspace(tenantId, workspaceId, tx);
+  const categoryCode = definition.code;
   const location = await tx.rentalFulfillmentLocation.findFirst({ where: { tenantId, workspaceId, id: locationId,
     status: "enabled" }, select: { id: true } });
   const settings = await tx.rentalTenantBusinessSettings.findFirst({ where: { tenantId, workspaceId },
     select: { settings: true, categoryCode: true } });
   const timeZone = z.object({ calendar: z.object({ timeZone: z.string() }) }).safeParse(settings?.settings).data?.calendar.timeZone;
-  if (!workspace?.categoryVersionId || !location || !settings || !timeZone || !isValidTimeZone(timeZone))
+  if (!location || !settings || !timeZone || !isValidTimeZone(timeZone))
     throw new ConflictException("养护地点、品类采用或营业时区尚未就绪");
-  const categoryCode = readRentalCategoryCode(workspace.categoryCode);
   if (!matchesRentalCategoryCode(settings.categoryCode, categoryCode)) throw new ConflictException("经营设置与当前品类不一致");
   const rows = await tx.rentalInspectionTemplate.findMany({ where: { tenantId, workspaceId, enabled: true },
     select: { id: true, categoryCode: true, code: true, version: true, name: true, fields: true, stage: true },
     orderBy: { id: "asc" } });
   const hashes = new Map<string, string>();
   const templates = rows.filter(row => matchesRentalCategoryCode(row.categoryCode, categoryCode)).map(row => {
-    const parsed = fields.safeParse(row.fields);
+    // 与原报价使用同一套已采用品类的默认检查字段。历史读数另从当次冻结模板核验。
+    const [original] = readFrozenInspectionTemplates([{ ...row, tenantId, enabled: true }], tenantId, categoryCode);
+    const parsed = fields.safeParse(projectInspectionTemplatePolicy(definition, original).fields);
     if (!parsed.success || new Set(parsed.data.map(field => field.code)).size !== parsed.data.length)
       throw new ConflictException("养护原检查模板字段缺失或重复");
     hashes.set(row.id, requestFingerprint(row));
-    return { id: row.id, code: row.code, name: row.name, version: row.version, fields: parsed.data };
+    const available = parsed.data.map(field => field.usageMetric && !definition.defaultCapabilities.includes("usage_reading")
+      ? { ...field, usageMetric: false } : field);
+    return { id: row.id, code: row.code, name: row.name, version: row.version, fields: available };
   });
-  const options: PreventiveOptions = { categoryCode, categoryVersionId: workspace.categoryVersionId,
-    adoptionRevision: workspace.categoryAdoptionRevision, timeZone, templates, vehicleDefaults: null };
+  const options: PreventiveOptions = { categoryCode, categoryVersionId, adoptionRevision, timeZone, templates, vehicleDefaults: null };
   if (includeDefaults && categoryCode === "vehicle" && actor.canAdoptDefaults) {
     const row = await tx.systemParameterSet.findFirst({ where: { tenantId, module: "system-rules", status: "EFFECTIVE" },
       orderBy: { versionNo: "desc" }, select: { versionNo: true, content: true } });
@@ -58,7 +61,7 @@ export async function preventiveOptions(tx: Tx, actor: PreventiveActor, location
 export async function preventiveBasis(tx: Tx, actor: PreventiveActor, services: PreventiveServices,
   plan: PreventivePlan): Promise<PreventiveBasis> {
   const { tenantId, workspaceId } = actor;
-  const { options, hashes } = await preventiveOptions(tx, actor, plan.locationId,
+  const { options, hashes } = await preventiveOptions(tx, actor, services, plan.locationId,
     plan.projects.some(row => row.schedule.source !== "custom"));
   const { categoryCode, categoryVersionId, adoptionRevision, timeZone } = options;
   const templates = new Map(options.templates.map(row => [row.id, row]));

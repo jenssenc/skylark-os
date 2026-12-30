@@ -3,11 +3,12 @@ import { ConflictException, ForbiddenException, NotFoundException, ServiceUnavai
 import type { Prisma } from "@prisma/client";
 import { join, sqltag as sql } from "@prisma/client/runtime/library";
 import { z } from "zod";
+import { isDeepStrictEqual } from "node:util";
 import { assetProfileId } from "./asset-operating-profile";
 import { isValidTimeZone } from "./business-day";
 import { requestFingerprint } from "./postgres-idempotency";
 import { preventiveCondition, preventiveOperation, preventivePlan, type PreventiveBaseline, type PreventiveDue, type PreventiveList,
-  type PreventiveListInput, type PreventiveVersion } from "./preventive-maintenance";
+  type PreventiveListInput, type PreventiveSource, type PreventiveVersion } from "./preventive-maintenance";
 import { assertPreventiveInspectionAccess, preventiveAccess, type PreventiveActor, type PreventiveServices } from "./preventive-maintenance-access";
 
 type Tx = Prisma.TransactionClient;
@@ -56,6 +57,50 @@ export async function planVersions(tx: Tx, actor: PreventiveActor, planId: strin
   const latest = decode(row, actor);
   const effective = rows[1] ? decode(rows[1], actor) : latest;
   return { latest, active: effective.action === "activate" ? effective : null, creator: row.createdBy };
+}
+
+type PriorCycle = {
+  cycleId: string; timeZone: string; source?: PreventiveSource;
+  project: PreventiveVersion["basis"]["projects"][number];
+};
+
+/** 只读仍在办理的旧周期。一个版本即使覆盖千件也只取一次正文，当前实物和检查另按本次范围核对。 */
+export async function priorPending(tx: Tx, actor: PreventiveActor, active: Pick<PreventiveVersion, "planId" | "revision" | "plan">) {
+  const targets = new Map<string, Map<string, PriorCycle>>();
+  const projects = new Set<PriorCycle["project"]>();
+  const inspections = new Set<string>();
+  if (active.revision <= 2) return { targets, projects, inspections };
+  const { tenantId, workspaceId } = actor;
+  const rows = await tx.$queryRaw<(Stored & { pending: [string, string, string][] })[]>(sql`
+    SELECT v.*, p.pending FROM rental_preventive_versions v JOIN (
+      SELECT c."planRevision", jsonb_agg(jsonb_build_array(c."targetId",c."projectId",c."cycleId")
+        ORDER BY c."targetId",c."projectId") AS pending
+      FROM rental_preventive_cycles c
+      WHERE c."tenantId"=${tenantId} AND c."workspaceId"=${workspaceId} AND c."planId"=${active.planId}
+        AND c."planRevision"<${active.revision} AND NOT EXISTS (
+          SELECT 1 FROM rental_preventive_actions a WHERE a."tenantId"=c."tenantId" AND a."workspaceId"=c."workspaceId"
+            AND a."completedCycleId"=c."cycleId")
+      GROUP BY c."planRevision"
+    ) p ON p."planRevision"=v.revision
+    WHERE v."tenantId"=${tenantId} AND v."workspaceId"=${workspaceId} AND v."planId"=${active.planId} ORDER BY v.revision`);
+  for (const row of rows) {
+    const version = decode(row, actor);
+    if (version.action !== "activate" || actor.own && row.createdBy !== actor.actorId
+      || version.plan.locationId !== active.plan.locationId || !isDeepStrictEqual(version.plan.target, active.plan.target)) throw broken();
+    const sources = new Map(version.plan.baselines.map(item => [JSON.stringify([item.targetId, item.projectId]), item.source]));
+    const rules = new Map(version.basis.projects.map(project => [project.id, project]));
+    for (const [targetId, projectId, cycleId] of row.pending) {
+      const byProject = targets.get(targetId) ?? new Map<string, PriorCycle>();
+      const project = rules.get(projectId);
+      if (!project || byProject.has(projectId)) throw broken();
+      const source = sources.get(JSON.stringify([targetId, projectId]));
+      byProject.set(projectId, { cycleId, source, project, timeZone: version.basis.timeZone });
+      targets.set(targetId, byProject);
+      projects.add(project);
+      if (source?.type === "inspection") inspections.add(source.id);
+    }
+  }
+  return { targets, projects, inspections };
 }
 
 export async function listPlans(tx: Tx, services: PreventiveServices, actor: PreventiveActor,
@@ -114,7 +159,8 @@ export async function acceptedBaselines(tx: Tx, actor: PreventiveActor, planId: 
     FROM rental_preventive_cycles c JOIN rental_preventive_actions a ON a."tenantId"=c."tenantId"
       AND a."workspaceId"=c."workspaceId" AND a."completedCycleId"=c."cycleId" AND a.action='passed'
     WHERE c."tenantId"=${actor.tenantId} AND c."workspaceId"=${actor.workspaceId} AND c."planId"=${planId}
-      AND c."targetId" IN (${join(targetIds)}) AND c."projectId" IN (${join(projectIds)})
+      AND c."targetId" IN (${join(targetIds)})
+      AND c."projectId" IN (SELECT jsonb_array_elements_text(${JSON.stringify(projectIds)}::jsonb))
     ORDER BY c."targetId",c."projectId",c.generation DESC`);
   const visible = await visibleWork(tx, actor, workWhere, rows.map(row => row.workOrderId));
   for (const row of rows) {

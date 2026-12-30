@@ -43,13 +43,14 @@ const proof = assignment.extend({
   returnReceipt: z.object({ batchId: z.string().min(1).max(191), returnedAt: z.string().datetime({ offset: true }),
     quantity: z.number().int().positive(), sourceAllocationId: assetProfileId, orderLineId: assetProfileId }).optional()
 });
+const legacyReturn = proof.omit({ pickupReceipt: true });
 interface AllocationRow {
   id: string; orderId: string; orderLineId: string; assetId: string | null; quantity: number; status: string; metadata: unknown;
   linkedLine: boolean; itemGroupId: string | null; fulfillmentMode: string; actualRentalStartAt: Date | null; startAt: Date; endAt: Date;
   locationId: string; reservationId: string | null; receivedAt: Date | null; arrival: string | null; orderedAt: Date;
   reservationQuantity: number | null; fullyReleased: boolean;
   dispositionId: string | null; bufferUntil: Date | null; returnBatchKey: string | null;
-  inspectedPickupAt: Date | null; returnInspected: boolean;
+  inspectedPickupAt: Date | null; returnInspected: boolean; returnWithoutPickup: boolean;
   reservedAt: Date | null; rule: RentalRuleConfig; exchangedInAt: Date | null; exchangedOutAt: Date | null;
   cancelledAt: Date | null; expiresAt: Date | null; reservationState: string | null;
   orderUpdatedAt?: Date; allocationCreatedAt?: Date; allocationUpdatedAt?: Date; receiptRecordedAt?: Date | null; basisVersion?: string;
@@ -245,6 +246,12 @@ async function readEvidence(tx: RentalCoreFactTransaction, scope: UtilizationSou
         'returnBufferMinutes',o."ruleSnapshot"#>'{fulfillment,returnBufferMinutes}')) AS rule,
       incoming."appliedAt" AS "exchangedInAt",outgoing."appliedAt" AS "exchangedOutAt",
       pickup."createdAt" AS "inspectedPickupAt",
+      (a."assetId" IS NOT NULL AND a.status='returned' AND a.metadata->'pickupReceipt' IS NULL
+        AND a.metadata->'exchangeId' IS NULL AND (a.metadata IS NULL OR jsonb_typeof(a.metadata)='object' AND octet_length(a.metadata::text)<=16384)
+        AND r."releasedQuantity" BETWEEN 1 AND r.quantity
+        AND (r.status='released' AND r."releasedQuantity"=r.quantity OR r.status='fulfilled' AND r."releasedQuantity"<r.quantity)
+        AND d.id IS NOT NULL AND d."returnBatchKey" NOT LIKE 'exchange:%'
+        AND d."receivedAt" BETWEEN r."createdAt" AND d."createdAt" AND d."createdAt"<=${postgresUtc(new Date(asOf))}) AS "returnWithoutPickup",
       (d.id IS NULL OR d."bufferUntil">=d."receivedAt" AND d."locationId"=CASE WHEN outgoing.id IS NOT NULL
         THEN coalesce(outgoing.request->>'exchangeLocationId',o."fulfillmentLocationId")
         ELSE coalesce(o."returnLocationId",o."fulfillmentLocationId") END
@@ -373,8 +380,8 @@ function possessionSource(evidence: Evidence, key: string, targetId: string, obs
   const rows = evidence.groups.get(key) ?? [];
   const orders = [...new Set(rows.map(row => row.orderId))].sort();
   observe(targetId, "possession:" + key, accountingFactRevision({
-    // 原版本已在 basisVersion 绑定整条预占。供区间判定展开的状态不重复计入经营原件摘要。
-    hidden: evidence.hidden.has(key), rows: accountingFactRows(rows.map(({ reservationState, ...source }) => source), row => row.id),
+    // 原版本已在 basisVersion 绑定分配、预占和处置。区间判定派生值不重复计入经营原件摘要。
+    hidden: evidence.hidden.has(key), rows: accountingFactRows(rows.map(({ reservationState, returnWithoutPickup, ...source }) => source), row => row.id),
     holds: accountingFactRows(evidence.holdFacts.filter(row => row.assetId === key), row => row.id ?? row.orderId),
     releases: accountingFactRows(rows.map(row => ({ id: row.id, at: evidence.releases.get(row.id) ?? null })), row => row.id),
     carriers: orders.map(id => ({ id, version: evidence.carrier.get(id)?.basisVersion ?? null }))
@@ -474,6 +481,19 @@ function indexAllocations(authorized: AllocationRow[]) {
     quantity += row.quantity;
   }
   return { byId, ambiguous, parsed, totals, quantity };
+}
+
+function matchesReturn(row: AllocationRow, sourceId: string, receipt: z.infer<typeof proof>["returnReceipt"]) {
+  if (!receipt) return true;
+  return row.status === "returned" && receipt.sourceAllocationId === sourceId && receipt.quantity === row.quantity
+    && receipt.orderLineId === row.orderLineId && (!row.receivedAt || row.returnBatchKey === receipt.batchId
+      && Date.parse(receipt.returnedAt) <= row.receivedAt.getTime());
+}
+
+function recordArrival(history: UtilizationHistory, sites: AssetSiteChange[], row: AllocationRow, at: number) {
+  if (!row.dispositionId || !row.receivedAt || !row.bufferUntil || !row.arrival) return;
+  sites.push({ sourceId: row.id, fromLocationId: row.locationId, locationId: row.arrival, at });
+  history.add("buffer", row.dispositionId, row.arrival, row.receivedAt.getTime(), row.bufferUntil.getTime(), row.quantity);
 }
 
 function applyEvidence(index: ReturnType<typeof indexAllocations>, { bound, releases, carrier }: Evidence,
@@ -579,8 +599,17 @@ function applyEvidence(index: ReturnType<typeof indexAllocations>, { bound, rele
       continue;
     }
     if (!pickup || !meta) {
-      const until = row.receivedAt?.getTime() ?? history.end;
-      history.gap("pickup_missing", uncertainFrom, until, row.id);
+      // 旧单无领取收据时，独立核实的实收仍能证明收货门店及周转，不能据此补出租起点。
+      let until = row.receivedAt?.getTime();
+      if (serialized) {
+        const original = row.returnWithoutPickup && legacyReturn.safeParse(decodePossessionJson(row.metadata) ?? {}).data;
+        if (!original || original.locationId && original.locationId !== row.locationId
+          || !matchesReturn(row, row.id, original.returnReceipt)
+          || original.returnReceipt && Date.parse(original.returnReceipt.returnedAt) < uncertainFrom) until = undefined;
+        else if (row.fulfillmentMode === "carrier_shipping") until = warehouseReceipt(shipment, row.actualRentalStartAt, row.receivedAt);
+        if (until !== undefined) recordArrival(history, sites, row, until);
+      }
+      history.gap("pickup_missing", uncertainFrom, until ?? history.end, row.id);
       continue;
     }
     const start = Date.parse(pickup.pickedUpAt), source = byId.get(pickup.sourceAllocationId);
@@ -599,11 +628,9 @@ function applyEvidence(index: ReturnType<typeof indexAllocations>, { bound, rele
       || exchangeReturn && row.exchangedOutAt?.getTime() !== Date.parse(receipt.returnedAt)
       || row.returnBatchKey?.startsWith("exchange:") && !exchangeReturn
       || row.dispositionId && row.status !== "returned"
-      || receipt && row.receivedAt && (row.returnBatchKey !== receipt.batchId || row.receivedAt.getTime() < Date.parse(receipt.returnedAt))
       || serialized && source.id !== row.id
       || meta.locationId && meta.locationId !== row.locationId || source.id !== row.id && !receipt
-      || receipt && (row.status !== "returned" || receipt.sourceAllocationId !== source.id
-        || receipt.quantity !== row.quantity || receipt.orderLineId !== row.orderLineId)) {
+      || !matchesReturn(row, source.id, receipt)) {
       history.gap("source_conflict", start, through, row.id);
       continue;
     }
@@ -685,12 +712,7 @@ function applyEvidence(index: ReturnType<typeof indexAllocations>, { bound, rele
     }
     if (serialized) {
       sites.push({ sourceId: row.id, locationId: row.locationId, at: start });
-      if (arrivalAt !== undefined && row.arrival) sites.push({ sourceId: row.id, fromLocationId: row.locationId,
-        locationId: row.arrival, at: arrivalAt });
-    }
-    if (serialized && arrivalAt !== undefined && row.dispositionId && row.receivedAt && row.bufferUntil && row.arrival) {
-      history.add("buffer", row.dispositionId, row.arrival,
-        row.receivedAt.getTime(), row.bufferUntil.getTime(), row.quantity);
+      if (arrivalAt !== undefined) recordArrival(history, sites, row, arrivalAt);
     }
   }
   return { byReservation, reservationOrders, pickupOrders };

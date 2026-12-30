@@ -56,7 +56,8 @@ export interface PreventiveHistory {
   completed: Map<string, number>;
   rentalGap?: PreventiveGap;
   readingGap?: PreventiveGap;
-  readingGaps?: ReadonlyMap<string, PreventiveGap>;
+  /** 同字段最后一次缺证。核定新基线之前的异常不跨周期覆盖后续原件。 */
+  readingGaps?: Map<string, { at: number; reason: PreventiveGap }>;
 }
 
 function dueDate(at: string, zone: string, condition: Extract<PreventiveCondition, { kind: "months" | "days" }>) {
@@ -94,15 +95,17 @@ function trigger(condition: PreventiveCondition, history: PreventiveHistory, bas
     for (const ended of history.completed.values()) if (ended > start && ended <= Date.parse(at)) count++;
     return { ...result, threshold: condition.every, current: count, phase: phase(condition.every - count, condition.advance) };
   }
-  const readingGap = history.readingGaps?.get(condition.fieldCode) ?? history.readingGap;
-  if (readingGap) return missing(readingGap);
+  const issue = history.readingGaps?.get(condition.fieldCode);
+  const readingGap = history.readingGap ?? (issue && issue.at >= start ? issue.reason : undefined);
   const initial = baseline.readings.find(row => row.fieldCode === condition.fieldCode);
-  if (!initial) return missing("reading_missing");
-  result.baselineReading = initial;
+  if (!initial) return missing(readingGap ?? "reading_missing");
   const base = scaled(initial.value, condition.precision);
   const every = scaled(condition.every, condition.precision), lead = scaled(condition.advance, condition.precision);
   if (base === undefined || every === undefined || lead === undefined || !Number.isSafeInteger(base + every)
     || initial.unit !== condition.unit) return missing("unit_mismatch");
+  result.baselineReading = initial;
+  result.threshold = (base + every) / (10 ** condition.precision);
+  if (readingGap) return missing(readingGap);
   let current = base, latest = initial;
   for (const row of history.readings.get(condition.fieldCode) ?? []) {
     const instant = Date.parse(row.collectedAt);
@@ -116,7 +119,6 @@ function trigger(condition: PreventiveCondition, history: PreventiveHistory, bas
     current = value;
   }
   result.reading = latest;
-  result.threshold = (base + every) / (10 ** condition.precision);
   if (businessDayIndex(at, zone) - businessDayIndex(latest.collectedAt, zone) > condition.maxAgeDays) return missing("reading_stale");
   return { ...result, current: latest.value, phase: phase(base + every - current, lead) };
 }
