@@ -60,6 +60,7 @@ import { TenantDispatchController } from "./modules/messaging/tenant-dispatch.co
 import { TenantSupportEmailController } from "./modules/messaging/tenant-support-email.controller";
 import { TENANT_OPERATOR_INVITATIONS_HTTP_APPLICATION, TENANT_DISPATCH_HTTP_APPLICATION, TENANT_SUPPORT_EMAIL_HTTP_APPLICATION,
   type TenantMessagingHttpApplications } from "./modules/messaging/tenant-messaging-http.application";
+import type { TenantDispatchBusinessSource } from "./modules/messaging/messaging-store";
 import { createPublicMessagingApplications, type PublicMessagingDatabase } from "./platform-messaging";
 import { COMMERCE_MEMBER_SEATS, CommerceSeats } from "./modules/commerce/commerce-seats";
 import { createPlatformCommerce, PLATFORM_COMMERCE } from "./modules/commerce/commerce-runtime";
@@ -87,6 +88,8 @@ export interface PlatformApplicationBindings {
   integrationBusiness: TenantIntegrationBusinessParticipant;
   integrationRuntimeProviders: IntegrationRuntimeProviders;
   integrations: TenantIntegrationService;
+  /** 仅提供原业务授权下的通知投递摘要。 */
+  dispatchBusiness?: TenantDispatchBusinessSource;
   notifications: TenantIntegrationRuntimeService;
   email: TenantEmailRuntimeService;
   connectivity: TenantIntegrationConnectivityService;
@@ -201,8 +204,10 @@ export class PlatformServerModule {
         ] : []),
         { provide: PUBLIC_MESSAGING_APPLICATIONS,
           inject: [PLATFORM_AUTH_DATA_STORE, ConfigService, TenantIntegrationService, TenantEmailRuntimeService, PlatformOperationLogService,
-            ...(options.commerce ? [COMMERCE_MEMBER_SEATS] : [])],
-          useFactory: createPublicMessagingApplications },
+            { token: HOST_APPLICATIONS, optional: true }, ...(options.commerce ? [COMMERCE_MEMBER_SEATS] : [])],
+          useFactory: (database: PublicMessagingDatabase, config: ConfigService, integrations: TenantIntegrationService,
+            email: TenantEmailRuntimeService, audit: PlatformOperationLogService, host?: PlatformApplicationBindings, seats?: CommerceSeats) =>
+            createPublicMessagingApplications(database, config, integrations, email, audit, seats, host?.dispatchBusiness) },
         { provide: TENANT_OPERATOR_INVITATIONS_HTTP_APPLICATION, inject: [PUBLIC_MESSAGING_APPLICATIONS],
           useFactory: (applications: TenantMessagingHttpApplications) => applications.invitations },
         { provide: TENANT_DISPATCH_HTTP_APPLICATION, inject: [PUBLIC_MESSAGING_APPLICATIONS],

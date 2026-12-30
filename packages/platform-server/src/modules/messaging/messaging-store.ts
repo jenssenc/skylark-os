@@ -81,6 +81,11 @@ export interface TenantDispatchBusinessParticipant {
   detail(tenantId: string, id: string, channel: TenantDispatchChannel): PromiseLike<StoredTenantDispatchBusinessDetail | null>;
 }
 
+/** 业务读权按次核定。无权时不提供参加者；读取中授权变化则整页作废，包含计数。 */
+export interface TenantDispatchBusinessSource {
+  withCurrent<T>(tenantId: string, read: (participant?: TenantDispatchBusinessParticipant) => Promise<T>): Promise<T>;
+}
+
 interface StoredPlatformDispatch {
   id: string; targetMasked: string | null; templateCode: string | null; channels: PlatformJsonValue;
   status: string; provider: string; businessType: string; businessId: string | null;

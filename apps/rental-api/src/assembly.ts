@@ -406,7 +406,7 @@ export function composeRentalApplication<Binding = never, Additional = unknown>(
     extensions: { auth: rental.auth, subscriptions: rental.subscriptions },
     customers,
     workspaces,
-    platform: createRentalPlatformApplications(rental, { core, coreHttp, legacyGuard: guard,
+    platform: createRentalPlatformApplications(rental, { core, coreHttp, legacyGuard: guard, notificationAccess: access,
       tenantBootstrapHttp: workspaces.tenantBootstrapHttpAccess, externalHttp: input.externalHttp }),
     payments: { runtime: rental.integrations.payments, statements: rental.integrations.statements, core: rental.primary.core },
     jobs: rental.integrations.ledger, notifications: rental.integrations.ledger,

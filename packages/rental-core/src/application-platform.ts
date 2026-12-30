@@ -4,6 +4,9 @@ import type { CanActivate, ExecutionContext } from "@nestjs/common";
 import { PlatformAuthGuard, platformHttpPolicy, type PlatformApplicationBindings, type RegisteredCoreHttpAccess } from "@rental-os/platform-server";
 import { matchableRequestPath } from "@rental-os/platform-server/request-path";
 import { createPlatformCoreHttpAccess, type CoreHostHttpApplication } from "@rental-os/platform-core-host";
+import { createNotificationDispatch } from "./notification-dispatch";
+import type { RentalApplicationAccess } from "./application-access";
+import type { RentalAuthorizationGuard } from "./http-auth";
 import type { RentalApplication } from "./application";
 import { rentalTenantSummaryProjection } from "./public-management-compatibility";
 
@@ -15,7 +18,8 @@ export interface RentalPlatformRequest {
 
 export function createRentalPlatformApplications(application: RentalApplication, input: {
   core: CoreHostHttpApplication;
-  legacyGuard: CanActivate;
+  legacyGuard: CanActivate & Partial<Pick<RentalAuthorizationGuard, "notificationLogReader">>;
+  notificationAccess?: RentalApplicationAccess;
   /** 宿主将实际挂载的公共 Core 管理/包管理政策组成同一准入；不能来自请求或 Core 清单。 */
   coreHttp?: RegisteredCoreHttpAccess;
   /** 精确原SaaS创建入口，由同一初始化应用在原事务复验；不作为普通业务准入豁免。 */
@@ -50,10 +54,16 @@ export function createRentalPlatformApplications(application: RentalApplication,
     return !staff && Boolean(platformHttpPolicy(method, path) || coreAccess.registered(method, path, "operator")
       || input.externalHttp?.registered(method, path));
   };
+  const dispatch = input.notificationAccess && input.legacyGuard.notificationLogReader
+    ? createNotificationDispatch(application.database, input.notificationAccess, input.legacyGuard.notificationLogReader.bind(input.legacyGuard))
+    : undefined;
   const guard: CanActivate = {
     canActivate(context: ExecutionContext) {
       const request = context.switchToHttp().getRequest<RentalPlatformRequest>();
-      if (routesToPlatform(request)) return publicGuard.canActivate(context);
+      if (routesToPlatform(request)) return publicGuard.canActivate(context).then(async allowed => {
+        if (allowed && dispatch) await dispatch.bind(context);
+        return allowed;
+      });
       return input.legacyGuard.canActivate(context);
     }
   };
@@ -67,6 +77,6 @@ export function createRentalPlatformApplications(application: RentalApplication,
     notifications: integrations.notifications, email: integrations.email, connectivity: integrations.connectivity,
     files: integrations.files, payments: integrations.payments, officialCalendarSources: application.officialCalendarSources,
     demoRequestRateLimit: application.client.rateLimit,
-    tenantSummaryProjection: rentalTenantSummaryProjection
+    dispatchBusiness: dispatch?.source, tenantSummaryProjection: rentalTenantSummaryProjection
   };
 }

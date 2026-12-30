@@ -39,9 +39,14 @@ import { createRentalPlatformAiPolicy } from "./platform-ai-access-policy";
 import { RENTAL_MARKETING_READ_PERMISSIONS, RENTAL_MARKETING_EDIT_PERMISSIONS, RENTAL_MARKETING_PUBLISH_PERMISSIONS } from "./marketing-plan";
 export type RentalGuardDatabase = Pick<PrismaClient, "organizationUnit" | "rentalFulfillmentLocation" | "rentalOrder" | "rentalAsset"
   | "rentalWorkOrder" | "rentalStockDisposition" | "fileUploadSession" | "customerProfile" | "customerCorporateMembership">;
+export interface RentalNotificationLogReader {
+  identity: RequestIdentity;
+  request: { method: "GET"; url: "/api/rental/v1/notification-logs"; user: SystemUserRow };
+}
 export interface RentalAuthorizationGuard extends CanActivate {
   canActivate(context: ExecutionContext): Promise<boolean>;
   revalidateClientRead(context: ExecutionContext): Promise<boolean>;
+  notificationLogReader(authorization: string | string[] | undefined): Promise<RentalNotificationLogReader | undefined>;
   withTrustedCatalogRead<T>(limit: number, resolve: () => Promise<TrustedWorkspaceAccess | undefined>, consume: (identity: RequestIdentity) => Promise<T>, signal: AbortSignal): Promise<T>;
   withTrustedAvailabilityRead<T>(locationId: string, lineCount: number, resolve: () => Promise<TrustedWorkspaceAccess | undefined>, consume: (identity: RequestIdentity) => Promise<T>, signal: AbortSignal): Promise<T>;
   withTrustedOrderRead<T>(orderId: string, resolve: () => Promise<TrustedWorkspaceAccess | undefined>, consume: (identity: RequestIdentity) => Promise<T>, signal: AbortSignal): Promise<T>;
@@ -1243,6 +1248,20 @@ class RentalApiAuthGuard implements CanActivate {
       live();
       if (failed) throw failure;
       return result;
+    });
+  }
+
+  /** 寄件投影只复核原日志 GET。隔离公共 ALS，返回值不携带请求头，业务准入仍由原应用读围栏复核。 */
+  async notificationLogReader(authorization: string | string[] | undefined): Promise<RentalNotificationLogReader | undefined> {
+    const url = "/api/rental/v1/notification-logs";
+    return runWithRequestIdentity({}, async () => {
+      const request: RequestLike = { method: "GET", url, headers: { authorization } };
+      if (await this.authorizeRequest(request) !== true) return;
+      const identity = getRequestIdentity();
+      if (identity?.audience !== "operator" || identity.isSaasAdmin !== false || !identity.userId || !identity.tenantId
+        || !identity.workspaceId || !identity.accessSession || !request.user) return;
+      return { identity: { ...identity, userId: identity.userId, tenantId: identity.tenantId, isSaasAdmin: false },
+        request: { method: "GET", url, user: request.user } };
     });
   }
 

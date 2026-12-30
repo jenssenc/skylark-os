@@ -132,6 +132,30 @@ export type RentalOrderReadFacts = Pick<RentalOrder, 'id' | 'tenantId' | 'orderN
     workspaceId: string; ruleSnapshot?: unknown; inspectionTemplateSnapshots?: unknown; calendarFacts?: unknown;
   };
 
+/** 订单分页和关联通知共用当前租户、空间、地点和本人条件。别名 o 仅指原订单表。 */
+export function requestRentalOrderVisibilitySql(tenantId: string, workspaceId: string,
+  request: Pick<RentalFactRequestContext, "getRequestLocationIds" | "getRequestDataScope" | "getRequestUserId">) {
+  const conditions: Prisma.Sql[] = [sql`o."tenantId" = ${tenantId}`, sql`o."workspaceId" = ${workspaceId}`];
+  const locationIds = request.getRequestLocationIds();
+  if (locationIds !== undefined) {
+    if (!locationIds.length) conditions.push(sql`1 = 0`);
+    else conditions.push(sql`(o."fulfillmentLocationId" IN (${join(locationIds)}) OR o."returnLocationId" IN (${join(locationIds)}))`);
+  }
+  if (request.getRequestDataScope() === "own") {
+    const userId = request.getRequestUserId();
+    if (!userId) conditions.push(sql`1 = 0`);
+    else conditions.push(sql`(
+      o."createdBy" = ${userId}
+      OR EXISTS (
+        SELECT 1 FROM "rental_work_orders" wo
+        WHERE wo."tenantId" = ${tenantId} AND wo."workspaceId" = ${workspaceId}
+          AND wo."orderId" = o."id" AND (wo."createdBy" = ${userId} OR wo."assigneeId" = ${userId})
+      )
+    )`);
+  }
+  return conditions;
+}
+
 /** The existing order/detail/export predicate, reused by linked historical
  * quote reads. This supplies no tenant/workspace grant independently of ALS. */
 export function requestRentalOrderVisibilityWhere(request: Pick<RentalFactRequestContext, "getRequestLocationIds" | "getRequestDataScope" | "getRequestUserId">): Prisma.RentalOrderWhereInput {
@@ -1075,24 +1099,7 @@ export class RentalCoreFactRepository<TTransaction extends RentalCoreFactTransac
    */
   async queryOrders(tenantId: string, query: RentalOrderListQuery & { skip?: number; take?: number }): Promise<{ items: RentalOrder[]; total: number; summary?: RentalOrderListSummary }> {
     const workspaceId = await this.contacts.resolveWorkspaceId(this.store, tenantId);
-    const conditions: Prisma.Sql[] = [sql`o.\"tenantId\" = ${tenantId}`, sql`o.\"workspaceId\" = ${workspaceId}`];
-    const locationIds = this.contacts.getRequestLocationIds();
-    if (locationIds !== undefined) {
-      if (!locationIds.length) conditions.push(sql`1 = 0`);
-      else conditions.push(sql`(o.\"fulfillmentLocationId\" IN (${join(locationIds)}) OR o.\"returnLocationId\" IN (${join(locationIds)}))`);
-    }
-    if (this.contacts.getRequestDataScope() === "own") {
-      const userId = this.contacts.getRequestUserId();
-      if (!userId) conditions.push(sql`1 = 0`);
-      else conditions.push(sql`(
-        o.\"createdBy\" = ${userId}
-        OR EXISTS (
-          SELECT 1 FROM \"rental_work_orders\" wo
-          WHERE wo.\"tenantId\" = ${tenantId} AND wo.\"workspaceId\" = ${workspaceId}
-            AND wo.\"orderId\" = o.\"id\" AND (wo.\"createdBy\" = ${userId} OR wo.\"assigneeId\" = ${userId})
-        )
-      )`);
-    }
+    const conditions = requestRentalOrderVisibilitySql(tenantId, workspaceId, this.contacts);
     if (query.locationId) conditions.push(sql`(o.\"fulfillmentLocationId\" = ${query.locationId} OR o.\"returnLocationId\" = ${query.locationId})`);
     if (query.fulfillmentMode) conditions.push(sql`o."fulfillmentMode" = ${query.fulfillmentMode}`);
     if (query.updatedFrom && query.updatedBefore) {

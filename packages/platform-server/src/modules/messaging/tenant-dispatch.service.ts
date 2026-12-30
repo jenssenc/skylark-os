@@ -7,7 +7,7 @@ import type { TenantDispatchChannel, TenantDispatchDetail, TenantDispatchPage, T
 import { getRequestIdentity, requireRequestTenantId } from "../../common/request-identity";
 import type { PlatformOperationLogService } from "../../common/operation-log.service";
 
-import type { StoredTenantDispatchRow, TenantDispatchBusinessParticipant, TenantDispatchDataStore, TenantSensitiveReadAuthority } from "./messaging-store";
+import type { StoredTenantDispatchRow, TenantDispatchBusinessParticipant, TenantDispatchBusinessSource, TenantDispatchDataStore, TenantSensitiveReadAuthority } from "./messaging-store";
 
 const Prisma = { sql: sqltag, empty };
 const status = (value: string): TenantDispatchStatus => value === "mock_success" ? "simulated" : value === "mock_failed" ? "simulation_failed"
@@ -42,7 +42,10 @@ function dispatchOrder(sort: string) {
 
 export class PlatformTenantDispatchService {
   constructor(private readonly prisma: TenantDispatchDataStore, private readonly accounts: TenantSensitiveReadAuthority,
-    private readonly audit: Pick<PlatformOperationLogService, "record">, private readonly business?: TenantDispatchBusinessParticipant) {}
+    private readonly audit: Pick<PlatformOperationLogService, "record">, private readonly business?: TenantDispatchBusinessParticipant | TenantDispatchBusinessSource) {}
+  private withBusiness<T>(tenantId: string, read: (participant?: TenantDispatchBusinessParticipant) => Promise<T>) {
+    return this.business && "withCurrent" in this.business ? this.business.withCurrent(tenantId, read) : read(this.business);
+  }
   private async authorize() {
     const identity = getRequestIdentity();
     if (!identity?.userId || identity.isSaasAdmin || identity.audience !== "operator") throw new ForbiddenException("需要租户寄件查看权限");
@@ -57,7 +60,13 @@ export class PlatformTenantDispatchService {
       createdAt: value.createdAt.toISOString(), sentAt: value.sentAt?.toISOString() };
   }
   async list(query: TenantDispatchQuery = {}): Promise<TenantDispatchPage> {
+    const identity = structuredClone(getRequestIdentity() ?? {});
     const { tenantId } = await this.authorize();
+    const page = await this.withBusiness(tenantId, business => this.readPage(query, tenantId, business));
+    await this.accounts.revalidateTenantManagementRead(identity, "system:integration:manage");
+    return page;
+  }
+  private async readPage(query: TenantDispatchQuery, tenantId: string, business?: TenantDispatchBusinessParticipant) {
     const page = query.page ?? 1, pageSize = query.pageSize ?? 30;
     if (!Number.isInteger(page) || page < 1 || page > 100000 || !Number.isInteger(pageSize) || pageSize < 1 || pageSize > 100)
       throw new BadRequestException("寄件分页无效");
@@ -75,7 +84,7 @@ export class PlatformTenantDispatchService {
         COALESCE("requestJson"->>'subject', "templateCode", '短信通知') AS "subject", "status", "provider",
         CAST(NULL AS TEXT) AS "workspaceName", "businessType", "businessId", "createdAt", "sentAt"
       FROM "NotificationSendLog" WHERE "tenantId" = ${tenantId} AND "channels" @> '["SMS"]'::jsonb
-      ${this.business ? Prisma.sql`UNION ALL ${this.business.query(tenantId)}` : Prisma.empty}
+      ${business ? Prisma.sql`UNION ALL ${business.query(tenantId)}` : Prisma.empty}
       UNION ALL
       SELECT "id", 'verification' AS "source", 'sms' AS "channel", ("requestJson"->>'phone') AS "recipient",
         '验证码短信' AS "subject", CASE WHEN "status" = 'success' THEN 'sent'
@@ -119,8 +128,8 @@ export class PlatformTenantDispatchService {
     }
     if (source === "rental") {
       if (!this.business) throw new ServiceUnavailableException("当前业务寄件来源尚未接入");
-      const row = await this.business.detail(actor.tenantId, id, channel);
-      if (!row) throw new NotFoundException("寄件记录不存在");
+      const row = await this.withBusiness(actor.tenantId, async business => business?.detail(actor.tenantId, id, channel));
+      if (!row || row.source !== source || row.id !== id || row.channel !== channel) throw new NotFoundException("寄件记录不存在");
       return { ...this.row(row), renderedText: row.renderedText,
         templateVersion: row.templateVersion, providerMessageId: row.providerMessageId, errorMessage: row.errorMessage, attempts: row.attempts };
     }

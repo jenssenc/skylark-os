@@ -8,7 +8,7 @@ import { PlatformTenantOperatorInvitationsService } from "./modules/messaging/te
 import { PlatformTenantDispatchService } from "./modules/messaging/tenant-dispatch.service";
 import { PlatformTenantSupportEmailService } from "./modules/messaging/tenant-support-email.service";
 import type { TenantMessagingHttpApplications } from "./modules/messaging/tenant-messaging-http.application";
-import type { TenantInvitationDataStore, TenantInvitationTransaction, TenantDispatchDataStore,
+import type { TenantInvitationDataStore, TenantInvitationTransaction, TenantDispatchDataStore, TenantDispatchBusinessSource,
   TenantSupportEmailDataStore, TenantSupportEmailTransaction } from "./modules/messaging/messaging-store";
 import { PlatformMemberInvitationAuthority } from "./modules/platform/platform-member-invitation.authority";
 import type { PlatformManagementDatabase, PlatformManagementTransaction } from "./modules/platform/platform-management.store";
@@ -26,12 +26,13 @@ export type PublicMessagingApplications = TenantMessagingHttpApplications & {
 export function createPublicMessagingApplications(database: PublicMessagingDatabase, config: Pick<ConfigService, "get">,
   integrations: Pick<TenantIntegrationService, "assertEnabledInTransaction">,
   email: Pick<TenantEmailRuntimeService, "configuration" | "send">,
-  audit: Pick<PlatformOperationLogService, "record">, seats?: CommerceMemberSeats): PublicMessagingApplications {
+  audit: Pick<PlatformOperationLogService, "record">, seats?: CommerceMemberSeats,
+  dispatchBusiness?: TenantDispatchBusinessSource): PublicMessagingApplications {
   const accounts = new PlatformMemberInvitationAuthority(database, seats);
   return {
     invitations: new PlatformTenantOperatorInvitationsService<PublicMessagingTransaction>(database, config,
       { getSecurityBaseline: () => readPlatformSecurityBaseline(database) }, accounts, integrations, email, seats),
-    dispatch: new PlatformTenantDispatchService(database, accounts, audit),
+    dispatch: new PlatformTenantDispatchService(database, accounts, audit, dispatchBusiness),
     support: new PlatformTenantSupportEmailService<PublicMessagingTransaction>(database, accounts, email, audit)
   };
 }
