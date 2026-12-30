@@ -565,6 +565,19 @@ export function createPrismaOriginalCommitOperationSource<Output>(
         const checkpointIds = new Set(checkpoints.map(item => item.checkpointId));
         if (checkpointIds.size !== checkpoints.length || node.checkpoints.some(id => !checkpointIds.has(id)))
           throw new CapabilityChannelError('AI_CHECKPOINT_UNSATISFIED', '原计划的必经检查点未完整核验');
+        // Freeze primitive bounds from this locked Run and validated original
+        // plan. Later callbacks cannot replace them with a renewed lease/goal.
+        const leaseExpiresAt = run.leaseExpiresAt.getTime();
+        const deadline = goal.goal.deadline === null ? null : Date.parse(goal.goal.deadline);
+        const originalReference = requestFingerprint(reference);
+        const assertCommitTime = (transaction: object, currentReference: OriginalCommitOperationReference) => {
+          if (transaction !== tx || requestFingerprint(currentReference) !== originalReference)
+            throw new CapabilityChannelError('AI_ACCESS_DENIED', '末次时限核验须复用原提交事务与定位');
+          const wall = now().getTime();
+          if (signal?.aborted || !Number.isFinite(wall) || !Number.isFinite(leaseExpiresAt)
+            || leaseExpiresAt <= wall || deadline !== null && (!Number.isFinite(deadline) || deadline <= wall))
+            throw new CapabilityChannelError('AI_ACCESS_DENIED', '原提交核验已中止、租约或目标时限已到期');
+        };
         // A caller cannot jump straight to a later commit in the saved DAG.
         // Read only original Step metadata, including retained predecessor Runs.
         for (const dependencyId of node.dependsOn) {
@@ -580,12 +593,11 @@ export function createPrismaOriginalCommitOperationSource<Output>(
         }
         await ports.coreReceipts.assertNotCommittedInTransaction(tx, structuredClone(reference), signal, originalApproval);
         const current = await resolvePrincipal(reference, 'transition_task', tx, signal, principal);
-        if (signal?.aborted || run.leaseExpiresAt.getTime() <= now().getTime()
-          || goal.goal.deadline !== null && Date.parse(goal.goal.deadline) <= now().getTime())
-          throw new CapabilityChannelError('AI_ACCESS_DENIED', '原提交核验已中止或租约已过期');
+        assertCommitTime(tx, reference);
         if (contextIdentity(current.context) !== contextIdentity(context) || current.access.bindingKey !== access.bindingKey)
           throw new CapabilityChannelError('AI_ACCESS_DENIED', '原提交主体在核验期间已变化');
         assertReconcileRead(reference.capability, observation.reconcileRead);
+        return assertCommitTime;
       });
     },
   };

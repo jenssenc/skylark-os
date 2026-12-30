@@ -263,9 +263,12 @@ export interface OriginalCommitOperationSource<Output> {
     expectedReconcileRead?: RuntimeCapabilityRef, principal?: RuntimePrincipalSnapshot): Promise<OriginalCommitOperationObservation<Output>>;
   assertCurrent(reference: OriginalCommitOperationReference, observation: OriginalCommitOperationObservation<Output>, signal?: AbortSignal,
     transaction?: object, principal?: RuntimePrincipalSnapshot): Promise<void>;
+  /** Returns a synchronous last check from the original locked lease/goal and
+   * clock. It grants no authority; call after all final asynchronous reads. */
   assertDispatchableIn(tx: object, reference: OriginalCommitOperationReference,
     observation: OriginalCommitOperationObservation<Output>, signal?: AbortSignal,
-    checkpoints?: readonly CapabilityCheckpointEvidence[], approvalProof?: CapabilityApprovalProof, principal?: RuntimePrincipalSnapshot): Promise<void>;
+    checkpoints?: readonly CapabilityCheckpointEvidence[], approvalProof?: CapabilityApprovalProof, principal?: RuntimePrincipalSnapshot):
+    Promise<(transaction: object, reference: OriginalCommitOperationReference) => void>;
 }
 
 /** 创建受围栏与幂等收据保护的 Core 动作派发器（AGW-05.4）：
@@ -525,8 +528,10 @@ export function createApprovedCommitDispatcher<Output = unknown>(ports: {
                 throw new CapabilityChannelError('AI_REVISION_CONFLICT', '提交事务中的原操作载荷已变化');
               // The original operation authority locks and rechecks its own
               // Step/lease/key here; a prior read is never an execution grant.
-              await ports.originalOperations.assertDispatchableIn(tx, structuredClone(reference), structuredClone(existing),
+              const assertCommitTime = await ports.originalOperations.assertDispatchableIn(tx, structuredClone(reference), structuredClone(existing),
                 params.signal, structuredClone(step.satisfiedCheckpoints), structuredClone(step.approvalProof), structuredClone(args.principal));
+              if (typeof assertCommitTime !== 'function')
+                throw new CapabilityChannelError('AI_ACCESS_DENIED', '缺少原提交时限的末次核验');
               const transactionFence = ports.fenceInTransaction!(tx);
               if (typeof transactionFence?.assertDispatchAllowed !== 'function'
                 || typeof transactionFence.assertEvidenceFreshForCommit !== 'function')
@@ -550,9 +555,13 @@ export function createApprovedCommitDispatcher<Output = unknown>(ports: {
               if (executionEntered || params.signal?.aborted)
                 throw new CapabilityChannelError('AI_ACCESS_DENIED', '操作已派发或调用已中止，请核对原收据');
               ports.originalOperations.assertReconcileRead(reference.capability, existing.reconcileRead);
-              executionEntered = true;
               const { principal: _principal, ...businessArgs } = args;
-              return params.executor(tx, structuredClone(step), businessArgs);
+              const businessStep = structuredClone(step);
+              // Nothing asynchronous may separate this original-clock check
+              // from executor entry. It neither reauthorizes nor consumes C05.
+              assertCommitTime(tx, reference);
+              executionEntered = true;
+              return params.executor(tx, businessStep, businessArgs);
             },
           );
 
