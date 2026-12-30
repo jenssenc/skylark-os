@@ -28,6 +28,7 @@ export type CrmLeadAccess = { tenantId: string; userId: string; readTenant: bool
   continuationsAvailable?: boolean;
   commitmentEvidenceAvailable?: boolean;
   taskClosureAvailable?: boolean;
+  waitingDispositionsAvailable?: boolean;
   leadOutreachAvailable?: boolean; leadOutreachDeliveryAvailable?: boolean; leadOutreachFeedbackAvailable?: boolean;
   leadOutreachTemplatesAvailable?: boolean; leadOutreachRunsAvailable?: boolean; automaticApprovalAllowed?: boolean; outreachTemplateUseAllowed?: boolean;
   leadRecordActivities?: boolean; leadRecordAttachments?: boolean; leadRecordHandoff?: boolean };

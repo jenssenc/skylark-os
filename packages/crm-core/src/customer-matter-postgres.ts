@@ -32,7 +32,7 @@ export function createPostgresCrmMatterExecution<Tx extends PlatformCoreTransact
     Promise<{ tenantId: string; userId: string; mattersAvailable?: boolean; opportunityProjections?: boolean; opportunityFields?: unknown; revalidate(): Promise<void> }>;
   authorizeActivity?(tx: Tx, request: CrmMatterRequest): Promise<{ tenantId: string; userId: string; mattersAvailable?: boolean; revalidate(): Promise<void> }>;
   authorize(tx: Tx, request: CrmMatterRequest | { principal: CrmMatterRequest["principal"]; action: "read"; purpose: "business";
-    scope: Pick<CrmMatterRequest["scope"], "objectType"> }): Promise<{ tenantId: string; userId: string; mattersAvailable?: boolean; businessLinksAvailable?: boolean; continuationsAvailable?: boolean; commitmentEvidenceAvailable?: boolean; taskClosureAvailable?: boolean; revalidate(): Promise<void> }>;
+    scope: Pick<CrmMatterRequest["scope"], "objectType"> }): Promise<{ tenantId: string; userId: string; mattersAvailable?: boolean; businessLinksAvailable?: boolean; continuationsAvailable?: boolean; commitmentEvidenceAvailable?: boolean; taskClosureAvailable?: boolean; waitingDispositionsAvailable?: boolean; revalidate(): Promise<void> }>;
 }): CrmMatterExecution {
   return { run: (request, work) => input.database.$transaction(async tx => {
     const lease = await input.authorize(tx, request), { tenantId, userId } = lease;
@@ -78,6 +78,7 @@ export function createPostgresCrmMatterExecution<Tx extends PlatformCoreTransact
     const unit: CrmMatterUnit = {
       parentRevision: record.revision, archived: record.archived,
       taskClosureAvailable: lease.taskClosureAvailable,
+      waitingDispositionsAvailable: lease.waitingDispositionsAvailable,
       commitmentEvidenceAvailable: lease.commitmentEvidenceAvailable,
       async messageEvidence(reply) {
         const value = await input.observeMessage?.(tx, { principal: request.principal, scope, reply });

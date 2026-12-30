@@ -5,7 +5,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { CorePage, useCorePageHost, useCoreRequest, useLocale } from "@rental-os/platform-admin/core";
 import { useAdminSession } from "@rental-os/platform-admin/runtime";
 import { Alert, Button, Input } from "@rental-os/platform-admin/ui";
-import { CRM_CORE_ID, CRM_DATA_READABLE, CRM_MATTER_DATA_VERSION, CRM_MATTER_CONTINUATION_DATA_VERSION, CRM_MATTER_FULFILLMENT_DATA_VERSION, CrmCustomerSchema, CrmLeadSchema, CrmIdSchema, CrmRevisionSchema,
+import { CRM_CORE_ID, CRM_DATA_READABLE, CRM_MATTER_DATA_VERSION, CRM_MATTER_CONTINUATION_DATA_VERSION, CRM_MATTER_FULFILLMENT_DATA_VERSION, CRM_MATTER_WAITING_DATA_VERSION, CrmCustomerSchema, CrmLeadSchema, CrmIdSchema, CrmRevisionSchema, CrmMatterWaitingInputSchema,
   CrmMatterHistorySchema, CrmMatterLookupSchema, CrmMatterPageSchema, CrmMatterReceiptSchema, crmMatterReferences, crmMatterRequestPending,
   type CrmMatter, type CrmMatterDestination, type CrmMatterQuery, type CrmMatterReceipt, type CrmMatterScope, type CrmMatterVersion } from "@rental-os/crm-core/contracts";
 import { useRecordOperation } from "./record-operation";
@@ -16,6 +16,7 @@ import { MatterReplyEvidence } from "./customer-matter-replies";
 import { MatterRequests } from "./customer-matter-requests";
 import { MatterBusinessLinks } from "./customer-matter-business";
 import { MatterContinuations } from "./customer-matter-continuation";
+import { MatterWaitingDecision } from "./customer-matter-waiting";
 import { actions, commitmentKinds, dispositionNames, MatterEditor, matterTime, outcomeNames, waitingNames, type MatterCommand, type MatterEdit } from "./customer-matter-editor";
 
 type Labels = (...pair: readonly [string, string]) => string;
@@ -32,6 +33,12 @@ function refusal(error: unknown) {
 function accessLost(error: unknown) {
   const status = (error as { response?: { status?: number } })?.response?.status;
   return status === 401 || status === 403 || refusal(error) === "access";
+}
+function businessRefusalMessage(error: unknown) {
+  const result = (error as { response?: { status?: number; data?: { code?: string; message?: unknown } } })?.response;
+  const message = result?.data?.message;
+  return result?.status === 409 && ["revision_conflict", "state_conflict"].includes(result.data?.code ?? "")
+    && typeof message === "string" && message.trim() && message.length <= 1000 ? message : undefined;
 }
 function Facts({ row, asOf, t, current }: { row: CrmMatter; asOf: string; t: Labels; current: CrmMatterScope }) {
   const commitment = row.commitment, settlement = commitment?.settlement;
@@ -67,6 +74,7 @@ function Facts({ row, asOf, t, current }: { row: CrmMatter; asOf: string; t: Lab
     </>}
     {row.blocker && <p>{t("当前阻碍", "Blocker")} · {row.blocker}</p>}
     {row.waitingFor?.length && <p>{row.waitingFor.map(item => label(t, waitingNames[item])).join(" · ")}</p>}
+    {row.waitingDispositions?.map(decision => <MatterWaitingDecision key={decision.target} decision={decision} scope={current} />)}
     <MatterRequests row={row} current={current} asOf={asOf} />
     <MatterContinuations row={row} scope={current} />
     <MatterBusinessLinks row={row} scope={current} />
@@ -294,6 +302,8 @@ function MatterPanel({ scope, userId, journalKey, writable, focus, redirect }: {
   const canEdit = writable && ready && !page.data?.archived && !stale && !changed;
   const commitmentsAvailable = Boolean(host.binding && isCoreVersionSupported(host.binding.dataVersion,
     { ...CRM_DATA_READABLE, minInclusive: CRM_MATTER_FULFILLMENT_DATA_VERSION }));
+  const waitingDispositionsAvailable = Boolean(host.binding && isCoreVersionSupported(host.binding.dataVersion,
+    { ...CRM_DATA_READABLE, minInclusive: CRM_MATTER_WAITING_DATA_VERSION }));
   const save = async (command: MatterCommand) => {
     let confirmed = false;
     await lock(async () => {
@@ -329,6 +339,23 @@ function MatterPanel({ scope, userId, journalKey, writable, focus, redirect }: {
         if ("action" in command && command.action === "resolve" && (Boolean(command.taskReviews?.length) !== Boolean(receipt.closure)
           || receipt.closure && (receipt.closure.expectedRevision !== command.expectedRevision
             || JSON.stringify(receipt.closure.taskReviews) !== JSON.stringify(command.taskReviews)))) throw Error("Closure result mismatch");
+        if ("action" in command && command.action === "waiting_release") {
+          const proof = receipt.waitingDisposition;
+          if (!proof || proof.expectedRevision !== command.expectedRevision || proof.by !== userId
+            || JSON.stringify(CrmMatterWaitingInputSchema.parse({ target: proof.target, at: proof.at, reason: proof.reason, basis: proof.basis }))
+              !== JSON.stringify(command.waiting)) throw Error("Wait disposition result mismatch");
+        }
+        if (waitingDispositionsAvailable && "action" in command && ["request_release", "request_result", "request_resume"].includes(command.action)
+          && "requestId" in command) {
+          const proof = receipt.requestFollowup;
+          if (!proof || proof.expectedRevision !== command.expectedRevision || proof.requestId !== command.requestId
+            || command.action === "request_resume" && proof.disposition !== null
+            || command.action === "request_release" && (proof.disposition?.kind !== command.disposition
+              || proof.disposition?.at !== command.at || proof.disposition?.activity?.id !== command.activity.id
+              || proof.disposition?.activity?.revision !== command.activity.revision)
+            || command.action === "request_result" && proof.disposition?.resultSource?.revision !== command.expectedSourceRevision)
+            throw Error("Request follow-up result mismatch");
+        }
         confirm(receipt, operationId, true);
         confirmed = live.current && !revoked.current;
       } catch (error) {
@@ -341,8 +368,8 @@ function MatterPanel({ scope, userId, journalKey, writable, focus, redirect }: {
         clear({ operationId });
         if (reason === "access") { forget(); return; }
         if (reason === "stale") {
-          setStale(true); setIssue(t("原版本已变化，请关闭后重新读取并核对。", "Version changed. Close and reload to review."));
-        } else setIssue(t("未保存，请核对实际发生时间、承诺状态和各项依据。", "Not saved. Check event times, commitment status and evidence."));
+          setStale(true); setIssue(businessRefusalMessage(error) ?? t("原版本已变化，请关闭后重新读取并核对。", "Version changed. Close and reload to review."));
+        } else setIssue(businessRefusalMessage(error) ?? t("未保存，请核对实际发生时间、承诺状态和各项依据。", "Not saved. Check event times, commitment status and evidence."));
       }
     });
     // 公共动作按钮只在核到原收据后完成。锁失败、确定拒绝及结果待核都保留各自的页面提示。
@@ -378,6 +405,22 @@ function MatterPanel({ scope, userId, journalKey, writable, focus, redirect }: {
       action={<Button disabled={busy || denied} onClick={() => void reconcile(journal.pending!.operationId)}>{t("核对原操作", "Check receipt")}</Button>} />}
     {received && !denied && <Alert type="success" title={t("已核到原收据", "Original receipt confirmed")} description={<>
       <p>{received.operationId} · {label(t, versionNames[received.action])} · {received.at}</p>
+      {received.waitingDisposition && <MatterWaitingDecision decision={received.waitingDisposition} scope={scope} />}
+      {received.requestFollowup && <>
+        <p>{t("同次原请求处置", "Request decision recorded in this operation")} · {received.requestFollowup.requestId}
+          {" · "}v{received.requestFollowup.source.revision} · {t("原事项修订", "Matter revision")} · v{received.requestFollowup.expectedRevision}</p>
+        <p>{received.requestFollowup.disposition ? received.requestFollowup.disposition.reason + " · " + received.requestFollowup.disposition.at
+          : t("本项已恢复追办，其他责任保持。", "This follow-up was resumed. Other responsibilities remain.")}</p>
+      </>}
+      {received.outstanding && <>
+        <p>{t("同次处置后仍在等待", "Outstanding waits recorded in this operation")} · {received.outstanding.waitingFor.length
+          ? received.outstanding.waitingFor.map(value => label(t, waitingNames[value])).join(" · ") : t("未登记类别等待", "No category waits recorded")}
+          {received.outstanding.blocker && " · " + t("原阻碍说明仍在", "Blocker note retained")}</p>
+        {received.outstanding.pendingRequestIds.map(id => <p key={id}>{t("仍需追办的原请求", "Original request still requiring follow-up")} · {id}</p>)}
+        <p>{t("这份收据保留当时分项结果，其他承诺与期限不变，当前状态须回原事项重读。", "This receipt retains the decisions recorded at that time. Other commitments and deadlines remain unchanged. Reopen the matter for its current state.")}</p>
+      </>}
+      {["request_release", "request_result", "request_resume"].includes(received.action) && !received.requestFollowup
+        && <p>{t("历史收据未包含分项依据，按原事项修订回查，不推断其他等待已解除。", "This historical receipt has no itemized evidence. Read its original matter revision. Other waits are not inferred to be released.")}</p>}
       {received.action === "resolve" && <>
         {received.closure ? received.closure.taskReviews.map(review => <p key={[review.task.scope.objectType, review.task.scope.objectId, review.task.id].join(":")}>
           {t("同次结案核实", "Verified in this closure")} · {review.task.id} · v{review.observed.source.revision} · {review.observed.state}
@@ -433,6 +476,8 @@ function MatterPanel({ scope, userId, journalKey, writable, focus, redirect }: {
             {canEdit && row.businessLinks?.some(link => !link.released) && start("business_unlink")}
             {canEdit && (row.marketingPause && !row.marketingPause.released ? start("release_marketing") : row.state === "open" && start("pause_marketing"))}
             {canEdit && (row.state === "resolved" ? start("reopen") : <>{start("progress")}{start("correct")}
+              {(row.waitingFor?.length || row.blocker) && (waitingDispositionsAvailable ? start("waiting_release")
+                : <span>{t("逐项解除等待的数据版本尚未准备，原等待仍保留。", "The data version for per-wait decisions is not ready. Original waits remain.")}</span>)}
               {start("business_link")}
               {start("reply")}{row.lastReply && !row.lastReply.confirmation && start("reply_confirmation")}
               {start("request_link")}{row.requests?.some(item => !item.disposition) && <>{start("request_release")}{start("request_result")}</>}
@@ -441,7 +486,7 @@ function MatterPanel({ scope, userId, journalKey, writable, focus, redirect }: {
               {!row.requests?.some(item => !item.disposition) && row.requests?.some(item => item.disposition?.kind === "transferred" && !item.disposition.result) && start("request_result")}
               {row.requests?.some(item => item.disposition) && start("request_resume")}
               {pending ? <>{start("reschedule")}{commitmentsAvailable && start("settle")}</> : <>{commitmentsAvailable && start("promise")}
-                {row.blocker || row.requests?.some(crmMatterRequestPending) ? <span>{t("请先核对各项等待、必需原结果与阻碍，再登记解决依据。", "Review each outstanding request, required result and blocker before resolving.")}</span> : start("resolve")}</>}</>)}
+                {row.blocker || row.waitingFor?.length || row.requests?.some(crmMatterRequestPending) ? <span>{t("请先核对各项等待、必需原结果与阻碍，再登记解决依据。", "Review each outstanding request, required result and blocker before resolving.")}</span> : start("resolve")}</>}</>)}
           </div>
         </article>;
       })}

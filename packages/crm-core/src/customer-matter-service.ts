@@ -9,6 +9,7 @@ import { crmMatterBusinessContext, crmMatterBusinessFingerprint, observeCrmMatte
 import { acceptCrmMatterContinuation, verifyCrmMatterContinuation } from "./customer-matter-continuation";
 import { verifyCrmMatterFulfillment, verifyCrmMatterProgress } from "./customer-matter-fulfillment";
 import { checkCrmMatterTaskReviews, verifyCrmMatterTaskReviews } from "./customer-matter-task-review";
+import { releaseCrmMatterWaiting, restoreCrmMatterWaiting, verifyCrmMatterWaiting } from "./customer-matter-waiting";
 import { CrmMatterTaskEvidenceQuerySchema, CrmMatterTaskEvidenceSchema, type CrmMatterTaskObservation } from "./customer-matter-contracts";
 import { CrmError, CrmIdSchema } from "./contracts";
 import { ChangeCrmMatterSchema, CreateCrmMattersSchema, CrmMatterHistoryQuerySchema, CrmMatterPageSchema,
@@ -27,6 +28,7 @@ export type CrmMatterRequestReader<Tx> = (tx: Tx, request: Pick<CrmMatterRequest
 }) => Promise<CrmMatterRequestObservation>;
 export interface CrmMatterUnit {
   parentRevision: number; archived: boolean;
+  waitingDispositionsAvailable?: boolean;
   taskClosureAvailable?: boolean;
   commitmentEvidenceAvailable?: boolean;
   messageEvidence?(reply: CrmMatterReply): Promise<import("./customer-matter-contracts").CrmMatterMessageProof | undefined>;
@@ -124,6 +126,9 @@ function advance(current: CrmMatter, change: ChangeCrmMatter, by: string, now: s
     case "request_transfer":
       // 接收必须在原事务内同时核另一事项，不能仅靠客户端给出的编号释放追办。
       break;
+    case "waiting_release":
+      // 解除只在同一事务核过原活动或原请求处置后应用，不能由普通进度覆写。
+      break;
     case "request_resume": {
       const item = current.requests?.find(item => item.id === change.requestId);
       if (!item?.disposition) throw new CrmError("revision_conflict", "本项仍在追办，请核对当前记录");
@@ -132,6 +137,7 @@ function advance(current: CrmMatter, change: ChangeCrmMatter, by: string, now: s
         const { disposition, ...rest } = row;
         return rest;
       });
+      restoreCrmMatterWaiting(current, next, change.requestId);
       break;
     }
     case "promise":
@@ -157,8 +163,7 @@ function advance(current: CrmMatter, change: ChangeCrmMatter, by: string, now: s
         const pending = current.requests?.find(crmMatterRequestPending);
         if (pending) throw new CrmError("state_conflict", "岗位请求 " + pending.id + "（" + pending.recipient + "）仍需追办，请逐项核原修订与依据");
         if (current.waitingFor?.length) throw new CrmError("state_conflict", "等待 " + current.waitingFor.join("、") + " 仍未逐项核实，不能整组解除");
-        if (!current.blocker || change.blocker || change.waitingFor) throw new CrmError("state_conflict", "请核对原阻碍及解除依据");
-        delete next.blocker;
+        throw new CrmError("state_conflict", "请单独核原阻碍及解除依据，普通进度不能清除未清责任");
       } else {
         if (change.blocker) next.blocker = change.blocker;
         if (change.waitingFor) {
@@ -167,6 +172,9 @@ function advance(current: CrmMatter, change: ChangeCrmMatter, by: string, now: s
             throw new CrmError("state_conflict", "等待原因须有实际阻碍，且不能重复");
           next.waitingFor = waiting.length ? waiting : undefined;
         }
+        // 补记某类等待或新的阻碍表示重新追办，其旧解除依据只在原历史和原收据留存。
+        const retained = current.waitingDispositions?.filter(row => row.target === "blocker" ? !change.blocker : !change.waitingFor?.includes(row.target));
+        next.waitingDispositions = retained?.length ? retained : undefined;
       }
       if (change.reference) {
         const item = change.reference, all = crmMatterReferences(current);
@@ -303,6 +311,26 @@ export class CrmCustomerMatterService {
       throw new CrmError("denied", "原请求观察与本次引用不符");
     return observed;
   }
+  private async verifyRequestDisposition(unit: CrmMatterUnit, current: CrmMatter, item: CrmMatterRequestFollowup, tenantId: string) {
+    try {
+      const disposition = item.disposition;
+      if (!disposition || crmMatterRequestPending(item)) throw new CrmError("state_conflict", "仍待受理、追办或核必需原结果");
+      if (disposition.kind === "transferred") await verifyCrmMatterContinuation(unit, current, item);
+      if (disposition.kind === "result_verified" || disposition.kind === "transferred" && item.requiredResult) {
+        if (!disposition.result || !disposition.resultSource)
+          throw new CrmError("state_conflict", "另案承接不解除必需原结果，请先按原请求核实结果");
+        const observed = await this.observeRequest(unit, item, tenantId);
+        if (observed.status !== "observed" || observed.state !== "answered" || !observed.evidence
+          || observed.source.revision !== disposition.resultSource.revision
+          || coreObjectKey(observed.evidence) !== coreObjectKey(disposition.result) || observed.evidence.revision !== disposition.result.revision)
+          throw new CrmError("revision_conflict", "原岗位结果已变化或不可核，须恢复本项追办后重新核实");
+      } else if (disposition.activity) await unit.checkActivity(disposition.activity, disposition.at);
+      else if (disposition.kind !== "transferred") throw new CrmError("state_conflict", "原沟通依据仍待核，不能推断旧处置已解决");
+    } catch (error) {
+      if (!(error instanceof CrmError)) throw error;
+      throw new CrmError(error.code, "岗位请求 " + item.id + "（" + item.recipient + "）待核。" + error.message);
+    }
+  }
   businessOptions(principal: CorePrincipal, scope: CrmMatterScope, id: string, input: unknown) {
     const query = CrmMatterBusinessQuerySchema.parse(input);
     return this.run(principal, scope, "read", async unit => {
@@ -435,6 +463,7 @@ export class CrmCustomerMatterService {
       if (references.length) await unit.checkTasks(references);
       const at = this.now().toISOString();
       let matters: CrmMatter[], previousDeadline: CrmMatterVersion["previousDeadline"], continuation: CrmMatterContinuation | undefined;
+      let waitingDisposition: CrmMatterReceipt["waitingDisposition"];
       if ("items" in command) {
         recorded(command.source.occurredAt, at);
         const source = { ...command.source, id: this.id(), recordedBy: actorId };
@@ -446,6 +475,8 @@ export class CrmCustomerMatterService {
       } else if (target) {
         const current = await this.current(unit, target);
         let next = advance(current, command, actorId, at);
+        if (command.action === "waiting_release") waitingDisposition = await releaseCrmMatterWaiting(unit, current, next,
+          command.waiting, actorId, at, item => this.verifyRequestDisposition(unit, current, item, principal.tenantId));
         if (command.action === "settle" && command.outcome === "fulfilled") {
           if (!command.fulfillment) throw new CrmError("state_conflict", "请选择已登记的实际答复或原业务交付结果，说明不能单独履约");
           const proof = await verifyCrmMatterFulfillment(unit, current, command.fulfillment, at, principal.tenantId,
@@ -497,19 +528,8 @@ export class CrmCustomerMatterService {
             if (requestFingerprint(verified) !== requestFingerprint(originalProof))
               throw new CrmError("revision_conflict", "原承诺履约依据已变化，请核原答复或原交付结果");
           }
-          for (const item of current.requests ?? []) {
-            const disposition = item.disposition;
-            if (disposition?.kind === "transferred") await verifyCrmMatterContinuation(unit, current, item);
-            if (disposition?.kind === "result_verified" || disposition?.kind === "transferred" && item.requiredResult) {
-              if (!disposition.result || !disposition.resultSource)
-                throw new CrmError("state_conflict", "另案承接不解除必需原结果，请先按原请求核实结果");
-              const observed = await this.observeRequest(unit, item, principal.tenantId);
-              if (observed.status !== "observed" || observed.state !== "answered" || !observed.evidence || !disposition.result
-                || observed.source.revision !== disposition.resultSource?.revision
-                || coreObjectKey(observed.evidence) !== coreObjectKey(disposition.result) || observed.evidence.revision !== disposition.result.revision)
-                throw new CrmError("revision_conflict", "原岗位结果已变化或不可核，须恢复本项追办后重新核实");
-            } else if (disposition?.activity) await unit.checkActivity(disposition.activity, disposition.at);
-          }
+          for (const item of current.requests ?? []) await this.verifyRequestDisposition(unit, current, item, principal.tenantId);
+          await verifyCrmMatterWaiting(unit, current, item => this.verifyRequestDisposition(unit, current, item, principal.tenantId));
         }
         matters = [CrmMatterSchema.parse(next), ...(receiving ? [receiving] : [])];
         // 连续改约时，记录这一次替代的有效期限。最初期限不能代表上次双方改定的时间。
@@ -518,14 +538,21 @@ export class CrmCustomerMatterService {
           previousDeadline = { dueAt, timeZone };
         }
       } else throw new CrmError("state_conflict", "事项操作与原对象不一致");
-      const receipt = CrmMatterReceiptSchema.parse({ operationId, scope, action, at, continuation,
+      const requestResult = "action" in command && ["request_release", "request_result", "request_resume"].includes(command.action) && "requestId" in command
+        ? matters[0].requests?.find(item => item.id === command.requestId) : undefined;
+      const receipt = CrmMatterReceiptSchema.parse({ operationId, scope, action, at, continuation, waitingDisposition,
+        requestFollowup: unit.waitingDispositionsAvailable && requestResult && "expectedRevision" in command
+          ? { expectedRevision: command.expectedRevision, requestId: requestResult.id, source: requestResult.source, disposition: requestResult.disposition ?? null } : undefined,
+        outstanding: waitingDisposition || unit.waitingDispositionsAvailable && requestResult
+          ? { waitingFor: matters[0].waitingFor ?? [], blocker: Boolean(matters[0].blocker),
+            pendingRequestIds: matters[0].requests?.filter(crmMatterRequestPending).map(item => item.id) ?? [] } : undefined,
         closure: "action" in command && command.action === "resolve" && command.taskReviews?.length
           ? { expectedRevision: command.expectedRevision, taskReviews: matters[0].resolution?.taskReviews } : undefined,
         settlement: "action" in command && command.action === "settle" ? { expectedRevision: command.expectedRevision,
           outcome: command.outcome, fulfillment: matters[0].commitment?.settlement?.fulfillment } : undefined,
         results: matters.map(({ id, revision }) => ({ id, revision })) });
       for (const matter of matters) await unit.write({ matter, action, actorId, at, previousDeadline,
-        reason: "reason" in command ? command.reason : undefined, agreement: "agreement" in command ? command.agreement : undefined });
+        reason: "reason" in command ? command.reason : waitingDisposition?.reason, agreement: "agreement" in command ? command.agreement : undefined });
       await unit.save(receipt, fingerprint);
       return receipt;
     });

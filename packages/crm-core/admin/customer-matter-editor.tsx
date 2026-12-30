@@ -7,6 +7,8 @@ import { CreateCrmMattersSchema, ChangeCrmMatterSchema, CrmTimeZoneSchema, type 
   crmMatterReferences, crmMatterRequestPending, type CrmMatterScope, type CrmMatterTask } from "@rental-os/crm-core/contracts";
 import { MatterTaskChoice } from "./customer-matter-tasks";
 import { MatterTaskReview } from "./customer-matter-task-review";
+import { MatterWaitingFields, waitingNames } from "./customer-matter-waiting";
+export { waitingNames } from "./customer-matter-waiting";
 import { MatterBusinessChoice } from "./customer-matter-business";
 import { MatterContinuationChoice } from "./customer-matter-continuation";
 import { MatterFulfillmentChoice } from "./customer-matter-fulfillment";
@@ -23,14 +25,13 @@ export const actions = {
   request_link: ["关联岗位原请求", "Link an original request"], request_release: ["独立解除一项等待", "Release one wait"],
   request_result: ["核原结果并结束本项追办", "Verify original result"], request_resume: ["恢复一项追办", "Resume one follow-up"],
   request_transfer: ["另一事项接收一项追办", "Continue one follow-up in another request"],
+  waiting_release: ["逐项核实原类别等待", "Review one original category wait"],
   settle: ["登记承诺结果", "Record outcome"], progress: ["更新进度", "Update progress"], correct: ["更正事项", "Correct request"],
   pause_marketing: ["暂停相关营销", "Pause marketing"], release_marketing: ["解除本项营销暂停", "Release this hold"],
   resolve: ["登记解决依据", "Record resolution"], reopen: ["重新处理", "Reopen"]
 } as const;
 export const outcomeNames = { fulfilled: ["核实承诺已履行", "Commitment fulfillment verified"], withdrawn: ["客户撤回", "Withdrawn by customer"], unfulfilled: ["未履行", "Not fulfilled"] } as const;
 export const commitmentKinds = { progress: ["回复进度", "Reply with progress"], delivery: ["完成实际交付", "Complete business delivery"] } as const;
-export const waitingNames = { customer: ["等客户", "Customer"], internal: ["等内部协作", "Internal team"],
-  business_result: ["等原业务结果", "Original result"], approval: ["等批准", "Approval"] } as const;
 export const dispositionNames = { independent: ["本项可独立解决", "Independent resolution"],
   withdrawn: ["客户已撤回相关要求", "Customer withdrew this request"] } as const;
 export function matterTime(at: string, zone: string) { return taskWallTime(at, zone).replace("T", " ").replace(/:00[.]000$/, "").replace(/[.]000$/, "") + " · " + zone; }
@@ -51,7 +52,8 @@ export function MatterEditor({ edit, scope, busy, issue, disabled, commitmentsAv
   const [at, setAt] = useState(""), [channel, setChannel] = useState(""), [words, setWords] = useState("");
   const [reason, setReason] = useState(""), [basis, setBasis] = useState(""), [outcome, setOutcome] = useState("");
   const [blocker, setBlocker] = useState(row?.blocker ?? ""), [invalid, setInvalid] = useState(false), [discard, setDiscard] = useState(false);
-  const [waiting, setWaiting] = useState(row?.waitingFor ?? []), [clearBlocker, setClearBlocker] = useState(false);
+  const [waiting, setWaiting] = useState(row?.waitingFor ?? []);
+  const [waitingInput, setWaitingInput] = useState<import("@rental-os/crm-core/contracts").CrmMatterWaitingInput>();
   const [taskReviews, setTaskReviews] = useState<import("@rental-os/crm-core/contracts").CrmMatterTaskReview[]>();
   const [recipient, setRecipient] = useState(""), [replySummary, setReplySummary] = useState("");
   const [intentId, setIntentId] = useState(""), [contactId, setContactId] = useState("");
@@ -111,16 +113,17 @@ export function MatterEditor({ edit, scope, busy, issue, disabled, commitmentsAv
       : action === "release_marketing" ? { evidence: basis }
       : action === "resolve" ? { evidence: basis, at: time(at), references: reviews.length ? reviews : undefined,
         taskReviews: row?.crmTasks?.length ? taskReviews : undefined }
+      : action === "waiting_release" ? { waiting: waitingInput }
       : action === "correct" ? { request: item.request, expected: item.expected,
         requestedBy: item.requestedBy ? time(item.requestedBy, row?.requestedBy) : null, reason }
-      : action === "progress" ? { reason, checkAt: time(item.checkAt, row?.checkAt), clearBlocker: clearBlocker || undefined,
-        blocker: !clearBlocker && (row?.blocker || waiting.length || blocker.trim()) ? blocker : undefined,
-        waitingFor: !clearBlocker && (waiting.length || row?.waitingFor) ? waiting : undefined, reference: reference(item), crmTask: item.crmTask }
+      : action === "progress" ? { reason, checkAt: time(item.checkAt, row?.checkAt),
+        blocker: (row?.blocker || waiting.length || blocker.trim()) ? blocker : undefined,
+        waitingFor: (waiting.length || row?.waitingFor) ? waiting : undefined, reference: reference(item), crmTask: item.crmTask }
       : { reason, checkAt: time(item.checkAt, row?.checkAt) };
     return ChangeCrmMatterSchema.parse({ ...original, action, ...fields });
   }
   async function submit() {
-    if (locked || awaitingResult || action === "resolve" && row?.crmTasks?.length && !taskReviews) throw Error("Matter action unavailable");
+    if (locked || awaitingResult || action === "resolve" && row?.crmTasks?.length && !taskReviews || action === "waiting_release" && !waitingInput) throw Error("Matter action unavailable");
     let input: MatterCommand;
     try { input = command(); } catch { setInvalid(true); throw Error("Matter input invalid"); }
     setInvalid(false);
@@ -147,6 +150,7 @@ export function MatterEditor({ edit, scope, busy, issue, disabled, commitmentsAv
           "Only this association and its dependent evidence change. Reply deadlines, other projects and waits remain. Old approvals do not authorize the new association.")}</p>
       </>}
       {row && <p>{row.request} · v{row.revision}</p>}
+      {row && action === "waiting_release" && <MatterWaitingFields row={row} scope={scope} disabled={locked} onChange={setWaitingInput} />}
       {row?.commitment && !row.commitment.settlement && <p>{row.commitment.reply} · {matterTime(row.commitment.dueAt, row.commitment.timeZone)}</p>}
       {!["correct", "pause_marketing", "release_marketing"].includes(action) && (row && action !== "reschedule" ? <p>{t("办理时区", "Time zone")} · {zone}</p>
         : field(t("当地时区（IANA）", "Local time zone (IANA)"), zone, setZone, "text", 80))}
@@ -255,10 +259,6 @@ export function MatterEditor({ edit, scope, busy, issue, disabled, commitmentsAv
           "The response commitment remains in effect. Record an agreed deadline change separately.")}</p>}
       {action === "create" && items.length < 10 && <Button disabled={locked} onClick={() => setItems([...items, blank()])}>{t("从这次沟通再拆一项", "Add another request from this conversation")}</Button>}
       {action === "progress" && <>
-        {row?.blocker && !row.waitingFor?.length && !row.requests?.some(crmMatterRequestPending) &&
-          <Checkbox checked={clearBlocker} disabled={locked} onChange={event => setClearBlocker(event.target.checked)}>
-            {t("没有分项等待，解除本段阻碍说明并保留依据", "No outstanding waits. Clear this blocker note with evidence.")}</Checkbox>}
-        {!clearBlocker && <>
           <label className="crm-uxd-field"><span>{t("已有等待保留，可补记其他等待", "Existing waits are kept. Add other waits as needed.")}</span>
             <Select<typeof waiting> mode="multiple" disabled={locked} value={waiting}
               onChange={value => setWaiting([...new Set([...(row?.waitingFor ?? []), ...value])])}
@@ -267,10 +267,8 @@ export function MatterEditor({ edit, scope, busy, issue, disabled, commitmentsAv
           {waiting.length > 0 && <p>{t("等待期间仍按原承诺计时。", "Waiting does not extend the agreed deadline.")}</p>}
           {(row?.waitingFor?.length || row?.requests?.some(crmMatterRequestPending)) && <p>{t("只改检查时间或清空本次选择均保留原等待。岗位原请求沿分项核原结果、撤回或独立解决，不能整组解除。",
             "Changing the check time or clearing this selection keeps existing waits. Review each original team request separately for its result, withdrawal or independent resolution.")}</p>}
-        </>}
       </>}
-      {["progress", "correct", "reopen", "reschedule"].includes(action) && field(clearBlocker ? t("解除阻碍的依据", "Evidence that blockers cleared")
-        : action === "progress" ? t("最新进展", "Update") : t("原因", "Reason"), reason, setReason)}
+      {["progress", "correct", "reopen", "reschedule"].includes(action) && field(action === "progress" ? t("最新进展", "Update") : t("原因", "Reason"), reason, setReason)}
       {action === "settle" && choose(t("承诺结果", "Outcome"), outcome, value => { setOutcome(value); setFulfillment(undefined); }, Object.entries(outcomeNames).map(([k, labels]) => [k, labels[locale === "en-US" ? 1 : 0]]))}
       {action === "settle" && outcome === "fulfilled" && row && <>
         {!row.commitment?.kind && <>
@@ -311,7 +309,7 @@ export function MatterEditor({ edit, scope, busy, issue, disabled, commitmentsAv
       <p>{t("只登记所列事实，不发送消息、不改变原单。答复进度后仍需单独核实问题是否解决。", "This only records facts. It sends no messages and changes no orders. Verify resolution separately.")}</p>
       {(invalid || issue) && <Alert type="warning" title={issue || t("请核对必填内容、时区、日期或原引用", "Check required fields, time zone, dates and references")} />}
       {discard ? <div className="crm-uxd-row-actions"><Button onClick={onClose}>{t("放弃填写", "Discard")}</Button><Button onClick={() => setDiscard(false)}>{t("继续编辑", "Keep editing")}</Button></div>
-        : <div className="crm-uxd-row-actions"><ActionButton label={title} intent="save" pending={busy} disabled={locked || awaitingResult || action === "business_link" && !businessSource || action === "resolve" && Boolean(row?.crmTasks?.length) && !taskReviews} onAction={submit} />
+        : <div className="crm-uxd-row-actions"><ActionButton label={title} intent="save" pending={busy} disabled={locked || awaitingResult || action === "business_link" && !businessSource || action === "resolve" && Boolean(row?.crmTasks?.length) && !taskReviews || action === "waiting_release" && !waitingInput} onAction={submit} />
           <Button disabled={busy} onClick={() => setDiscard(true)}>{t("取消", "Cancel")}</Button></div>}
     </div>
   </Modal>;
