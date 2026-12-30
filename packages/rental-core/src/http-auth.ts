@@ -127,7 +127,7 @@ function isNewBusinessRoute(method: string, path: string): boolean {
   if (method.toUpperCase() !== "POST") return false;
   if (path === "/rental/v1/orders" || path === "/rental/v1/quotes") return true;
   if (path === "/client/v1/orders" || path === "/client/v1/quotes") return true;
-  if (path === "/client/v1/cycles/confirm" || path === "/rental/v1/cycles/draft" || path === "/rental/v1/cycles/preview") return true;
+  if (/^\/client\/v1\/cycles\/(confirm|renewal|renew)$/u.test(path) || path === "/rental/v1/cycles/draft" || path === "/rental/v1/cycles/preview") return true;
   if (/^\/(client|rental)\/v1\/waitlist\/(register|revise|search|delegate|quote|order|preview|notify)$/u.test(path)) return true;
   if (path === "/client/v1/enterprise/approvals/submit" || path === "/client/v1/enterprise/extension-approvals/submit") return true;
   if (/^\/(?:rental|client)\/v1\/orders\/[^/]+\/extensions$/u.test(path)) return true;

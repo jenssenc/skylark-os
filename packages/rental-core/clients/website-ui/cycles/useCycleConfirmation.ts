@@ -1,17 +1,19 @@
 /** 本人确认只保留原协议版本和原键。重新加载、双标签及未知结果均读取同一个原操作。 */
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import type { RentalCycleAgreement, RentalCycleReceipt } from "@rental-os/rental-core/clients/website";
+import type { RentalCycleAgreement, RentalCycleRenewalPreview } from "@rental-os/rental-core/clients/website";
 import { websiteBrowser, websiteStorage } from "../host";
 import { cycleApi, type captureCustomerHostSession } from "../data/authClient";
 import { validId } from "../waitlist/entry";
 type Owner = NonNullable<ReturnType<typeof captureCustomerHostSession>>;
-type Reference = { operationId: string; agreementId: string; revision: number; planHash: string };
+// 旧版四字段引用只对应首次确认。续约额外绑定原订单，核原号时不能串用两种收据。
+type Reference = { operationId: string; agreementId: string; revision: number; planHash: string; orderId?: string };
 function restore(key: string) {
   try {
     const encoded = websiteStorage().getItem(key);
     if (encoded === null) return { blocked: !websiteBrowser.locks };
     const ref = JSON.parse(encoded) as Reference | null;
-    if (ref && Object.keys(ref).length === 4 && typeof ref.operationId === "string" && /^[A-Za-z0-9_-]{1,128}$/u.test(ref.operationId)
+    if (ref && (ref.orderId === undefined ? Object.keys(ref).length === 4 : validId(ref.orderId) && Object.keys(ref).length === 5)
+      && typeof ref.operationId === "string" && /^[A-Za-z0-9_-]{1,128}$/u.test(ref.operationId)
       && validId(ref.agreementId) && Number.isSafeInteger(ref.revision) && ref.revision > 0 && typeof ref.planHash === "string"
       && /^[a-f0-9]{64}$/u.test(ref.planHash)) return { blocked: !websiteBrowser.locks, pending: ref };
   } catch { /* 原引用无法确认时，保留存储并阻止新办理。 */ }
@@ -29,34 +31,42 @@ export function useCycleConfirmation(owner: Owner) {
   }, [key]);
   const state = restore(key);
   const check = () => { if (!active.current || !owner.current()) throw new DOMException("Customer scope changed", "AbortError"); };
-  const run = async (input?: { view: RentalCycleAgreement; wholePeriod: boolean; prepare(): Promise<boolean> }) => {
-    check();
+  const run = async (input?: { view: RentalCycleAgreement; wholePeriod: boolean; renewal?: RentalCycleRenewalPreview; prepare(): Promise<boolean> },
+    current: () => boolean = () => true) => {
+    const verifyPage = () => { check(); if (!current() || document.hidden) throw new DOMException("Page changed", "AbortError"); };
+    verifyPage();
     if (inFlight.current || state.blocked || !websiteBrowser.locks) throw new Error("cycle_original");
     inFlight.current = true; setBusy(true);
     try {
       return await websiteBrowser.locks.request(key, { ifAvailable: true }, async lock => {
-        check();
+        verifyPage();
         const saved = restore(key);
         if (!lock || saved.blocked || (input ? !!saved.pending : JSON.stringify(saved.pending) !== JSON.stringify(state.pending))) throw new Error("cycle_original");
         if (input && !await input.prepare()) return;
-        check();
+        verifyPage();
         if (input && (restore(key).blocked || restore(key).pending)) throw new Error("cycle_original");
+        const renewal = input?.renewal;
         const reference: Reference | undefined = input ? { operationId: crypto.randomUUID(), agreementId: input.view.agreementId,
-          revision: input.view.revision, planHash: input.view.planHash } : saved.pending;
+          revision: input.view.revision, planHash: input.view.planHash, ...(renewal && { orderId: renewal.orderId }) } : saved.pending;
         if (!reference) throw new Error("cycle_original");
         const storage = websiteStorage(), encoded = JSON.stringify(reference);
         if (input) storage.setItem(key, encoded);
-        const verify = () => { check(); if (storage.getItem(key) !== encoded) throw new Error("cycle_original"); };
+        const verify = () => { verifyPage(); if (storage.getItem(key) !== encoded) throw new Error("cycle_original"); };
         verify();
-        const result = input ? await cycleApi.confirm({ ...reference, acceptTerms: true,
-          ...(input.wholePeriod && { acceptWholePeriod: true }) }) : await cycleApi.original(reference.operationId);
+        const { orderId, ...version } = reference;
+        const acceptance = { ...version, acceptTerms: true as const, ...(input?.wholePeriod && { acceptWholePeriod: true as const }) };
+        const result = !input ? await cycleApi.original(version.operationId)
+          : renewal ? await cycleApi.renew({ ...acceptance, newEndAt: renewal.newEndAt, previewHash: renewal.previewHash })
+            : await cycleApi.confirm(acceptance);
         verify();
-        if (result.state !== "committed" || result.action !== "confirm" || result.operationId !== reference.operationId
+        if (result.state !== "committed" || result.action !== (orderId ? "renew" : "confirm") || result.operationId !== reference.operationId
           || result.agreementId !== reference.agreementId || result.revision !== reference.revision + 1
-          || result.planHash !== reference.planHash || !validId(result.orderId)) throw new Error("cycle_original");
+          || result.planHash !== reference.planHash || !validId(result.orderId)
+          || orderId && (result.orderId !== orderId || !validId(result.extensionId)
+            || result.extensionState !== "pending_payment" && result.extensionState !== "effective")) throw new Error("cycle_original");
         storage.removeItem(key);
         if (storage.getItem(key) !== null) throw new Error("cycle_original");
-        return result as RentalCycleReceipt;
+        return result;
       });
     } finally {
       inFlight.current = false;

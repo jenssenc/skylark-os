@@ -33,27 +33,12 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { useServerFormSync } from "@rental-os/platform-admin/forms";
 import { useLocale } from "@rental-os/platform-admin/locale";
 import type { RentalWorkOrderPageContext } from "./page-context";
-import { rentalWorkOrderLocation } from "./pages";
+import { PREVENTIVE_PAGES, rentalWorkOrderLocation } from "./pages";
+import { WORK_ORDER_STATUS_LABELS, WORK_ORDER_TYPE_LABELS } from "./work-order-labels";
 import { rentalAssetLocation, RENTAL_CATALOG_PAGES } from "../catalog/pages";
 import { UNASSIGNED_WORK_ORDER } from "./workOrderBoardPolicy";
 import { createCleaningRecovery, createManualWorkOrderRecovery, type CleaningReference } from "./manual-creation";
 import styles from "./WorkOrderBoard.module.css";
-
-const WORK_ORDER_TYPE_LABELS: Record<RentalWorkOrderType, string> = {
-  cleaning: "清洁",
-  restock: "补货/缺件",
-  calibration: "校准",
-  repair: "维修"
-};
-
-const WORK_ORDER_STATUS_LABELS: Record<string, { label: string; tone: "neutral" | "info" | "warning" | "success" | "error" }> = {
-  pending: { label: "待处理", tone: "neutral" },
-  in_progress: { label: "处理中", tone: "info" },
-  pending_review: { label: "待验收", tone: "warning" },
-  completed: { label: "已完成", tone: "success" },
-  rejected: { label: "验收驳回", tone: "error" },
-  cancelled: { label: "已取消", tone: "neutral" }
-};
 
 const DISPOSITION_STATUS_LABELS: Record<string, { label: string; tone: "neutral" | "info" | "warning" | "success" | "error" }> = {
   buffered: { label: "周转缓冲", tone: "info" },
@@ -578,12 +563,23 @@ export function MaintenanceWorkOrdersPage({
   const cleaningDialog = dialog === "cleaningRestore" || (dialog === "review" || dialog === "cancel") && Boolean(cleaningTarget);
   const cleaningWarning = cleaningNotice ?? (cleaningStale && !workOrders.isFetching
     ? <Alert type="warning" showIcon title={t("清洁进度已变化，请重新打开工单")} /> : null);
+  const canReadPlan = () => currentScopeKey() === boardScope && host.canAccess("rental", PREVENTIVE_PAGES.plans.permissions)
+    && (host.canAccess("rental", [{ resource: "asset", action: "view" }]) || host.canAccess("rental", [{ resource: "asset", action: "manage" }]));
+  const canCheckProjects = (row: RentalWorkOrder) => !!row.assetId && !row.orderId && !row.dispositionId
+    && host.pages.has(corePageKey("rental", PREVENTIVE_PAGES.work.id)) && canReadPlan();
+  function checkProjects(row: RentalWorkOrder) {
+    if (!activePage.current || !canCheckProjects(row) || saving || workOrders.isError || workOrders.isFetching
+      || !workOrders.data?.includes(row)) return;
+    const path = resolveCorePageLocation(host.pages, { coreId: "rental", pageId: PREVENTIVE_PAGES.work.id, params: { workId: row.id } });
+    host.navigate(path + "?" + new URLSearchParams({ locationId: row.locationId }));
+  }
   function rowActions(row: RentalWorkOrder) {
     const actions: DataTableRowAction[] = [];
     if (canManage && ["pending", "in_progress"].includes(row.status)) actions.push({ id: "assign", label: t("派工"), icon: UserRoundPen, onSelect: () => openDialog("assign", row) });
     if (canManage && row.status === "pending") actions.push({ id: "start", label: t("开始处理"), icon: Play, onSelect: () => run.mutate({ kind: "start", id: row.id }) });
     if (canManage && row.status === "in_progress") actions.push({ id: "submit", label: t("提交验收"), icon: ClipboardCheck, onSelect: () => openDialog("submit", row) });
     if (canReview && row.status === "pending_review") actions.push({ id: "review", label: t(row.cleaning ? "分批验收" : "验收"), icon: ClipboardCheck, onSelect: () => openDialog("review", row) });
+    if (canCheckProjects(row)) actions.push({ id: "preventive-work", label: t("核对养护项目"), icon: ClipboardCheck, onSelect: () => checkProjects(row) });
     if (showCleaningRestore(row)) actions.push({ id: "cleaningRestore", label: t("分批恢复"), icon: ClipboardCheck, onSelect: () => openDialog("cleaningRestore", row) });
     const primary = actions.find(action => ["start", "submit", "review", "cleaningRestore"].includes(action.id));
     if (primary) actions.push({ id: "detail", label: t("详情"), icon: FileText, onSelect: () => openDialog("detail", row) });
@@ -610,7 +606,17 @@ export function MaintenanceWorkOrdersPage({
   });
   const detailActions: CoreAdminPageAction<Record<string, unknown>>[] = [];
   const detailDisabled = run.isPending || Boolean(dialog) || workOrders.isError || workOrders.isFetching;
+  if (host.pages.has(corePageKey("rental", PREVENTIVE_PAGES.plans.id)) && canReadPlan()) listActions.push({
+    id: "preventive", kind: "open", slot: "tools", label: t("预防性养护"), disabled: detailDisabled,
+    open: () => {
+      if (activePage.current && canReadPlan()) host.navigate(resolveCorePageLocation(host.pages, { coreId: "rental", pageId: PREVENTIVE_PAGES.plans.id }));
+    }
+  });
   if (activeWorkOrder) {
+    if (canCheckProjects(activeWorkOrder)) detailActions.push({
+      id: "preventive-work", kind: "open", slot: "tools", label: t("核对养护项目"), disabled: detailDisabled,
+      open: () => checkProjects(activeWorkOrder)
+    });
     if (canManage && ["pending", "in_progress"].includes(activeWorkOrder.status)) detailActions.push({
       id: "assign", kind: "open", slot: "tools", label: t("派工"), disabled: detailDisabled,
       permissions: [{ resource: "maintenance", action: "manage" }], open: () => openDialog("assign", activeWorkOrder)
@@ -871,6 +877,9 @@ export function MaintenanceWorkOrdersPage({
       onConfirm={() => confirmEditor(reviewForm, reviewEditor.submit)}>
       <Descriptions size="small" column={1} style={{ marginBottom: 16 }} items={[{ key: "reason", label: t("处理原因"), children: activeWorkOrder?.reason }, { key: "result", label: t("处理结果"), children: activeWorkOrder?.result || t("尚未提交") }]} />
       {cleaningTarget && cleaningWarning}
+      {activeWorkOrder && canCheckProjects(activeWorkOrder) && <Alert type="info" title={t("预防养护请按本次提交逐项验收。")}
+        action={<Button disabled={saving || workOrders.isFetching || workOrders.isError || !workOrders.data?.includes(activeWorkOrder)}
+          onClick={() => checkProjects(activeWorkOrder)}>{t("核对养护项目")}</Button>} />}
       <Form form={reviewForm} layout="vertical" disabled={saving || cleaningStale || Boolean(cleaningTarget && cleaningState.pending)} {...reviewEditor.formProps}>
         {activeWorkOrder?.assetControl && <Alert type="info" showIcon title={t("人工管控关联工单")}
           description={t("验收完成后仍须解除原管控，其他限制继续保留。")} />}

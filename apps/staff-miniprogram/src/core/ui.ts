@@ -21,6 +21,7 @@ export const ROUTES = {
   return: "/pages/return/index",
   workOrders: "/pages/work-orders/index",
   workOrder: "/pages/work-order/index",
+  preventive: "/pages/preventive/index",
   scanResult: "/pages/scan-result/index",
   scanManual: "/pages/scan-manual/index",
   assets: "/pages/assets/index",

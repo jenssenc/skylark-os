@@ -12,6 +12,7 @@ import { cumulativeCents } from "./acquisition-cost-basis";
 import { assertAssetPaymentReferenceAvailable } from "./postgres-asset-exit-storage";
 import { requestFingerprint } from "./postgres-idempotency";
 import { sumMoney } from "./money";
+import { partnerPaymentAllocations, paymentState } from "./partner-payments";
 import type { PartnerHandover, PartnerInput, PartnerPreview, PartnerReceipt, PartnerSettlementLine } from "./partner-assets";
 import { invalidPartner, partnerConflict, type PartnerActor, type PartnerRecord } from "./postgres-partner-storage";
 
@@ -192,7 +193,7 @@ export async function partnerPreview<Tx extends RentalCoreFactTransaction>(tx: T
   const difference = !lines.length || lines.some(line => line.difference === null) ? null : sumMoney(lines.map(row => row.difference!));
   const result = { month, currency, zone, termsRevision: record.termsRevision, lines, difference };
   const previewToken = requestFingerprint({ id: record.id, termsRevision: record.termsRevision, result,
-    revisions: [...all].map(([id, facts]) => [id, facts.revisions]) });
+    revisions: [...all].map(([id, facts]) => [id, facts.revisions.filter(version => version !== facts.partnerCosts?.version)]) });
   return { ...result, previewToken };
 }
 
@@ -208,7 +209,7 @@ export async function partnerSettle<Tx extends RentalCoreFactTransaction>(tx: Tx
     for (const row of old) if (row.status !== "confirmed") row.status = "superseded";
     record.settlements.push({ ...preview, id: eventId, status: "reconciling", confirmedAt: null, accountRevision: null,
       lines: preview.lines.map(row => ({ ...row, id: randomUUID(), disputed: false, confirmed: false })),
-      payments: [], paid: null, outstanding: null });
+      payments: [], paymentStatus: null, paid: null, outstanding: null });
     return;
   }
   const bill = record.settlements.find(row => row.id === input.settlementId);
@@ -223,13 +224,13 @@ export async function partnerSettle<Tx extends RentalCoreFactTransaction>(tx: Tx
     if (!eligible.length || eligible.length !== bill.lines.length && (!record.terms.splitDisputed || bill.lines.some(line => line.gaps.length)))
       throw new ConflictException("尚有未归集来源或未解争议，当前协议不能确认这些行");
     const total = sumMoney(eligible.map(line => line.difference!));
-    if (total > 0 && !account) throw new ConflictException("须先核验原收款主体与账户");
     for (const line of eligible) line.confirmed = true;
     bill.status = "confirmed";
     bill.confirmedAt = now.toISOString();
     bill.accountRevision = account?.revision ?? null;
     bill.difference = total;
     bill.outstanding = total;
+    bill.paymentStatus = paymentState(total, null);
     return;
   }
   await partnerBases(tx, accounting, actor, record, now);
@@ -242,26 +243,29 @@ export async function partnerSettle<Tx extends RentalCoreFactTransaction>(tx: Tx
   if (!bill.confirmedAt || bill.status !== "confirmed" || bill.difference === null || bill.outstanding === null
     || input.currency !== bill.currency || Date.parse(input.occurredAt) > now.getTime()
     || Date.parse(input.occurredAt) < Date.parse(bill.confirmedAt)) throw partnerConflict();
-  const account = record.accounts.find(row => row.revision === bill.accountRevision);
-  if (!account) throw invalidPartner();
+  // 确认应付独立于实付。未指定账户的原单在首次核款时绑定，之后只沿原账户办理。
+  const account = bill.accountRevision === null ? record.accounts.at(-1) : record.accounts.find(row => row.revision === bill.accountRevision);
+  if (!account || Date.parse(account.verifiedAt) > Date.parse(input.occurredAt))
+    throw new ConflictException("须提供付款发生前已核验的收款主体与账户");
+  const allocations = partnerPaymentAllocations(bill, input);
   let paymentId: string | null = null, channel: string;
   if (input.action === "pay") {
     if (input.accountRevision !== account.revision || input.beneficiary !== account.beneficiary
-      || bill.lines.some(line => line.disputed && line.confirmed) || bill.difference <= 0)
+      || !record.terms.splitDisputed && bill.lines.some(line => line.disputed) || bill.difference <= 0)
       throw new ConflictException("请核对原确认账户、应付差额与冻结争议行");
     channel = input.channel;
   } else {
     const prior = bill.payments.find(row => row.id === input.paymentId && row.action === "pay");
-    const reversed = sumMoney(bill.payments.filter(row => row.paymentId === input.paymentId).map(row => row.amount));
-    if (!prior || Date.parse(input.occurredAt) < Date.parse(prior.occurredAt) || sumMoney([reversed, input.amount]) > prior.amount)
-      throw new ConflictException("冲回须引用本单原付款且不得超过原款剩余金额");
+    if (!prior || prior.accountRevision !== account.revision || prior.beneficiary !== account.beneficiary) throw invalidPartner();
     paymentId = prior.id;
     channel = prior.channel;
   }
   await assertAssetPaymentReferenceAvailable(tx, actor.tenantId, actor.workspaceId, input.reference);
-  bill.payments.push({ id: eventId, action: input.action, paymentId, amount: input.amount, currency: input.currency,
+  bill.accountRevision = account.revision;
+  bill.payments.push({ id: eventId, action: input.action, paymentId, allocations, amount: input.amount, currency: input.currency,
     reference: input.reference, occurredAt: new Date(input.occurredAt).toISOString(), recordedAt: now.toISOString(),
     beneficiary: account.beneficiary, channel, accountRevision: account.revision, evidenceReference: input.evidenceReference });
   bill.paid = sumMoney(bill.payments.map(row => row.action === "pay" ? row.amount : -row.amount));
   bill.outstanding = sumMoney([bill.difference, -bill.paid]);
+  bill.paymentStatus = paymentState(bill.difference, bill.paid);
 }

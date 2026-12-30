@@ -31,6 +31,12 @@ export class ClientCyclesController {
   @Post("confirm") @HttpCode(200) confirm(@Req() req:Request,@Body() input:unknown) {
     return this.cycles.confirm(personal(req),command(req,readCycleInput(cycleInputs.confirm,input)));
   }
+  @Post("renewal") @HttpCode(200) renewal(@Req() req:Request,@Body() input:unknown) {
+    return this.cycles.renewal(personal(req),readCycleInput(cycleInputs.renewal,input));
+  }
+  @Post("renew") @HttpCode(200) renew(@Req() req:Request,@Body() input:unknown) {
+    return this.cycles.renew(personal(req),command(req,readCycleInput(cycleInputs.renew,input)));
+  }
 }
 @Controller("rental/v1/cycles")
 export class RentalCyclesController {

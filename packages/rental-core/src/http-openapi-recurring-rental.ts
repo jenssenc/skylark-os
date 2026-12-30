@@ -23,20 +23,29 @@ const allocation=obj({allocationId:id,sourceId:id,kind,allocatedAt:at,amount});
 const optionalAmount={...amount,nullable:true};
 const bill=obj({billId:id,sequence,issuedAt:at,dueAt:at,amount,allocations:arrayOf(allocation),collected:optionalAmount,
   refunded:optionalAmount,unpaid:optionalAmount,overdue:{...bool,nullable:true},collection:values("unknown","unpaid","partial","settled","excess")});
-const receipt=obj({...version,operationId,state:values("committed"),action:values("draft","withdraw","confirm","issue","allocate"),
+const renewalQuery={...version,newEndAt:at};
+const renewalPreview={...renewalQuery,orderId:id,originalEndAt:at,currency:text,previewHash:planHash,rentalAmount:amount,
+  payableAmount:amount,depositDelta:amount,preAuthDelta:amount,paymentRequired:bool,periods:arrayOf(period)};
+const renewal=obj({...renewalPreview,extensionId:id,confirmedAt:at,effectiveAt:at,status:values("pending_payment","effective","cancelled","expired")},
+  [...Object.keys(renewalPreview),"extensionId","confirmedAt","status"]);
+const receipt=obj({...version,operationId,state:values("committed"),action:values("draft","withdraw","confirm","issue","allocate","renew"),
+  extensionId:id,extensionState:values("pending_payment","effective"),
   occurredAt:at,orderId:id,sequence,billId:id,allocationId:id},[...Object.keys(version),"operationId","state","action","occurredAt"]);
 const command={...version,operationId}, yes={...bool,enum:[true]};
 export const CYCLE_SCHEMAS: Record<string,SchemaObject> = {
   CycleTerms:terms,CyclePlan:plan,CycleReceipt:receipt,CycleOriginal:{oneOf:[receipt,obj({state:values("unknown"),operationId,retryable:{...bool,enum:[false]}})]},
   CycleList:obj({page:{...positive,maximum:100000},pageSize:{...positive,maximum:100},locationId:id,status},[]),
   CyclePage:obj({items:arrayOf(obj({...head,orderId:id},Object.keys(head))),total:count,page:positive,pageSize:positive}),
-  CycleDetail:obj({...head,orderId:id,confirmedAt:at,plan,observedAt:at,orderStatus:text,bills:arrayOf(bill),nextIssue:sequence,
+  CycleDetail:obj({...head,orderId:id,confirmedAt:at,plan,observedAt:at,orderStatus:text,bills:arrayOf(bill),nextIssue:sequence,renewals:arrayOf(renewal),
     review:values("original_changed","original_cancelled","funding_pending","allocation_pending"),
     funding:obj({collected:amount,refunded:amount,due:amount,depositHeld:amount,preauthorizationHeld:amount,
       pending:bool,unallocated:amount,unallocatedRefund:amount}),sources:arrayOf(obj({sourceId:id,sourceHash:planHash,kind,occurredAt:at,amount,remaining:amount}))},
     [...Object.keys(head),"plan","observedAt","bills"]),
   CycleDraft:obj({operationId,terms,planHash}),CycleWithdraw:obj({...command,reason:{...text,minLength:1,maxLength:500}}),
   CycleConfirm:obj({...command,acceptTerms:yes,acceptWholePeriod:yes},[...Object.keys(command),"acceptTerms"]),
+  CycleRenewalQuery:obj(renewalQuery),CycleRenewalPreview:obj(renewalPreview),
+  CycleRenew:obj({...renewalQuery,operationId,previewHash:planHash,acceptTerms:yes,acceptWholePeriod:yes},
+    [...Object.keys(renewalQuery),"operationId","previewHash","acceptTerms"]),
   CycleIssue:obj({...command,sequence}),CycleAllocate:obj({...command,billId:id,sourceId:id,sourceHash:planHash,
     amount:{...amount,exclusiveMinimum:true,maximum:9999999999.99}})
 };
@@ -57,6 +66,8 @@ const common=(personal:boolean)=>[
   endpoint(personal,"list","List","查询当前受权周期协议","List","Page")];
 export const CYCLE_OPERATIONS: ContractOperation[] = [
   ...common(true),...common(false),endpoint(true,"confirm","Confirm","本人确认协议并沿原报价建单","Confirm"),
+  endpoint(true,"renewal","Renewal","本人复核原单下一段有限租期及应补金额，不占货","RenewalQuery","RenewalPreview"),
+  endpoint(true,"renew","Renew","按已确认试算提交原续租申请，待补款不延长租期","Renew"),
   endpoint(false,"preview","Preview","按原报价试算，不占货或产生应收","Terms","Plan"),
   endpoint(false,"draft","Draft","按试算版本拟定协议","Draft"),endpoint(false,"withdraw","Withdraw","撤回未确认协议","Withdraw"),
   endpoint(false,"issue","Issue","按原单租金确认到期账单，不另记应收","Issue"),

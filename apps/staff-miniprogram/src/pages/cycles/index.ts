@@ -1,8 +1,9 @@
 /** 员工按当前地点核对原周期协议、账单与原单。本人确认保留在客户侧，财务字段按原投影展示。 */
-import type { RentalCycleAgreement } from "@rental-os/rental-core/clients/staff";
+import type { RentalCycleAgreement, RentalCyclePeriod } from "@rental-os/rental-core/clients/staff";
 import { canReadCycles, cycles } from "../../api/cycles";
 import { contextEvents, currentLocation, loadContext } from "../../core/context";
 import { describeError } from "../../core/errors";
+import { orderStatusLabel } from "../../core/labels";
 import { can, isSignedIn, sessionEvents } from "../../core/session";
 import { themeBehavior } from "../../core/theme-behavior";
 import { buildUrl, navigate, relaunch, ROUTES } from "../../core/ui";
@@ -10,12 +11,14 @@ import { assetPageScopeKey } from "../asset-ledger/exit-operation";
 import { accountingMoney, accountingTime } from "../asset-ledger/accounting-record";
 
 const statuses = { draft: "协议草稿", active: "协议已生效", withdrawn: "协议已撤回" };
+const renewalStates = { pending_payment: "待补款，尚未生效", effective: "续约已生效", cancelled: "续约已取消", expired: "续约已过期" };
 const collections = { unknown: "收款待核", unpaid: "本期未收款", partial: "本期部分收款", settled: "本期已结清", excess: "本期超收待处理" };
 const reviews = { original_changed: "原订单已变化，请核对原单", original_cancelled: "原单已撤，账期及收退记录继续保留",
   funding_pending: "原资金尚待核对", allocation_pending: "原款存在待分配份额" };
 const idValid = (value: unknown): value is string => typeof value === "string" && /^[A-Za-z0-9_.:-]{1,191}$/u.test(value);
 const initial = () => ({ loading: false, error: "", title: "", facts: "", items: "", funding: "", review: "", location: "", orderId: "",
   rows: [] as Array<{ id: string; title: string; text: string }>, periods: [] as Array<{ key: string; title: string; text: string }>,
+  renewalNote: "", renewals: [] as Array<{ id: string; title: string; facts: string; periods: Array<{ key: string; title: string; text: string }> }>,
   bills: [] as Array<{ id: string; title: string; text: string }>, page: 1, pages: 0, loaded: false, canOrder: false });
 Page({
   behaviors: [themeBehavior], data: initial(),
@@ -62,7 +65,8 @@ Page({
         if (!this.current(generation)) return;
         if (result.page !== page || result.pageSize !== 20 || !Number.isSafeInteger(result.total) || result.total < 0
           || !Array.isArray(result.items) || new Set(result.items.map(row => row.agreementId)).size !== result.items.length
-          || result.items.some(row => locationId && row.locationId !== locationId)) throw new Error("周期目录与当前地点范围不符");
+          || result.items.some(row => !idValid(row.agreementId) || !Object.prototype.hasOwnProperty.call(statuses, row.status)
+            || locationId && row.locationId !== locationId)) throw new Error("周期目录与当前地点范围不符");
         this.setData({ loaded: true, rows: result.items.map(row => ({ id: row.agreementId, title: statuses[row.status],
           text: [row.agreementId, row.startAt + " 至 " + row.endAt, accountingMoney(row.rent, row.currency)].join("\n") })), page, pages: Math.ceil(result.total / result.pageSize) });
       }
@@ -73,11 +77,17 @@ Page({
   },
   present(view: RentalCycleAgreement) {
     const { plan } = view, money = (value: number | null) => accountingMoney(value, view.currency), at = (value: string) => accountingTime(value, plan.timeZone);
+    const periods = (rows: RentalCyclePeriod[], currency: string) => rows.map(row => ({ key: String(row.sequence),
+      title: "期次 " + row.sequence + " · " + accountingMoney(row.amount, currency),
+      text: ["服务区间 " + at(row.startAt) + " 至 " + at(row.endAt), "原周期区间 " + at(row.periodStartAt) + " 至 " + at(row.periodEndAt),
+        "服务天数／原周期天数 " + row.days + " / " + row.periodDays, "出账时点 " + at(row.issueAt), "应付时点 " + at(row.dueAt), "原尾差（分） " + row.roundingCent].join("\n") }));
     this.setData({ loaded: true, title: statuses[view.status], orderId: view.orderId ?? "", canOrder: can("rental-os:order:view"),
       review: view.review ? reviews[view.review] : "",
       facts: ["协议编号 " + view.agreementId, "原协议修订 " + view.revision, "核对时点 " + at(view.observedAt), "营业时区 " + plan.timeZone,
         "原报价 " + plan.quoteNo + " · " + view.quoteId, "原报价有效至 " + at(plan.expiresAt),
-        "有限承诺租期 " + at(plan.startAt) + " 至 " + at(plan.endAt), "原领取地点 " + plan.locationId,
+        "原协议租期 " + at(plan.startAt) + " 至 " + at(plan.endAt), "原领取地点 " + plan.locationId,
+        ...(view.confirmedAt ? ["客户确认时间 " + at(view.confirmedAt)] : []),
+        ...(view.orderId ? ["原订单 " + view.orderId, "原订单当前状态 " + (view.orderStatus ? orderStatusLabel(view.orderStatus) : "待核实")] : []),
         plan.terms.pricing === "installments" ? "整段租金分期收款" : "逐周期形成租金",
         plan.terms.proration === "whole_period" ? "不足整期按整期收费，须客户明确确认" : "按原周期实际天数折算",
         "责任约定 " + plan.terms.liability, "终止约定 " + plan.terms.termination,
@@ -86,9 +96,15 @@ Page({
       funding: view.funding && can("rental-os:finance:view") ? ["原单累计实收 " + money(view.funding.collected), "原单累计实退 " + money(view.funding.refunded),
         "原单未付 " + money(view.funding.due), "原单持有押金 " + money(view.funding.depositHeld), "原单持有预授权 " + money(view.funding.preauthorizationHeld),
         view.funding.pending && "原资金尚待核对"].filter(Boolean).join("\n") : "",
-      periods: plan.periods.map(row => ({ key: String(row.sequence), title: "期次 " + row.sequence + " · " + money(row.amount),
-        text: ["服务区间 " + at(row.startAt) + " 至 " + at(row.endAt), "原周期区间 " + at(row.periodStartAt) + " 至 " + at(row.periodEndAt),
-          "服务天数／原周期天数 " + row.days + " / " + row.periodDays, "出账时点 " + at(row.issueAt), "应付时点 " + at(row.dueAt), "原尾差（分） " + row.roundingCent].join("\n") })),
+      periods: periods(plan.periods, view.currency),
+      renewalNote: view.status !== "active" ? "" : !view.renewals ? "续约记录待核，请核对原订单。" : view.renewals.length ? "" : "截至核对时点暂无续约申请。",
+      renewals: (view.renewals ?? []).map(row => ({ id: row.extensionId, title: renewalStates[row.status] ?? "续约状态待核",
+        facts: ["原申请 " + row.extensionId, "申请确认时间 " + at(row.confirmedAt),
+          row.status === "effective" && "续约生效时间 " + (row.effectiveAt ? at(row.effectiveAt) : "待核实"),
+          "原到期 " + at(row.originalEndAt), "申请续至 " + at(row.newEndAt), "续约租金 " + accountingMoney(row.rentalAmount, row.currency),
+          "续约应付 " + accountingMoney(row.payableAmount, row.currency), "增加押金 " + accountingMoney(row.depositDelta, row.currency),
+          "增加预授权 " + accountingMoney(row.preAuthDelta, row.currency), row.status === "effective" ? "已接续账期" : "原申请试算账期"].filter(Boolean).join("\n"),
+        periods: periods(row.periods, row.currency) })),
       bills: view.bills.map(row => ({ id: row.billId, title: "期次 " + row.sequence + " · " + collections[row.collection],
         text: ["账单编号 " + row.billId, "出账时点 " + at(row.issuedAt), "应付时点 " + at(row.dueAt), "本期租金 " + money(row.amount),
           "本期已核收款 " + money(row.collected), "本期已核退款 " + money(row.refunded), "本期未付 " + money(row.unpaid),

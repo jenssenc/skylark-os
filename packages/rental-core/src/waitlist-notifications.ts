@@ -16,7 +16,7 @@ import { assertPlaces, waitCustomer, waitCustomerSource, type WaitActor, type Wa
 import { waitLocations } from "./waitlist-validation";
 import { readWaitPricePreview } from "./waitlist-price-preview";
 import { lockWaitSpecifications, recordObservation, matchInput, waitSameCandidate, type WaitMatcher } from "./waitlist-trade";
-import { waitCarrierBasis, waitPreviewChanges, waitRecordedLoss, waitSupplyUnchanged } from "./postgres-waitlist-scan";
+import { waitNoticeBasis, waitPartnerDigest, waitPreviewChanges, waitRecordedLoss, waitSupplyUnchanged, type WaitNoticeBasis } from "./postgres-waitlist-scan";
 import { WAITLIST_NOTIFY, type WaitlistCandidate, type WaitlistCommand, type WaitlistBatch, type WaitlistMatch } from "./waitlist";
 
 export const waitEvent = "waitlist.available";
@@ -66,7 +66,7 @@ interface Opportunity {
   previewSource: string | null; previewSize: number; reason: string | null; previewKey: string | null; previewBy: string | null;
   customerId: string; locationId: string; demandKey: string; supply: number; queuedAt: Date | null; dispatchedAt: Date | null;
 }
-type PreviewMatch = WaitlistMatch & { priceSequence?: number; carrierDigest?: string | null };
+type PreviewMatch = WaitlistMatch & WaitNoticeBasis & { priceSequence?: number };
 type Confirmation = { action: "notify"; input: WaitlistCommand & { locationId: string; batchKey: string } };
 function assertOperator(actor: WaitActor, locationId: string) {
   if (actor.client || actor.permission !== WAITLIST_NOTIFY) throw new ForbiddenException("缺少当前候补通知准入");
@@ -230,7 +230,7 @@ export class WaitNotifications {
         || row.contactHash !== this.store.access.contactKey(actor,row.customerId,row.phone)
         || !result || !candidate || row.previewSource !== previewSource(result,template,policy)
         || !await waitPriceCurrent(tx,actor,result) || !await waitFrequency(tx,row,policy)
-        || !await waitSupplyUnchanged(tx,row,candidate,result.carrierDigest)) { valid = false; break; }
+        || !await waitSupplyUnchanged(tx,row,candidate,result,this.store.access)) { valid = false; break; }
       entries.push({intentId:row.id,revision:row.opportunityRevision,eligible:true});
     }
     if (valid) {
@@ -242,7 +242,7 @@ export class WaitNotifications {
     // 没有可复用的合法项或办理依据已变，才撤去未入队预览；机会号、原期限和已入队任务保持不变。
     await tx.$executeRaw(sql`UPDATE rental_waitlist_opportunities p SET "previewKey"=NULL WHERE ${source} AND p."logId" IS NULL`);
   }
-  private async evaluate(actor: WaitActor, row: WaitRow & { priceSequence: number | null; carrierDigest: string | null | undefined }, result: WaitlistMatch, policy: RentalWaitlistPolicy,
+  private async evaluate(actor: WaitActor, row: WaitRow & { priceSequence: number | null; basis: WaitNoticeBasis }, result: WaitlistMatch, policy: RentalWaitlistPolicy,
     template?: NoticeTemplate) {
     const { tenantId, workspaceId, actorId } = actor;
     return this.store.access.run(actor, async tx => {
@@ -268,7 +268,9 @@ export class WaitNotifications {
       // 有过明确中断，但上一条提醒仍在限频期：只记本次观察和下次可复核时点。
       // 不能先消耗短展示期，也不能给任何已创建的机会续期。到点仍须重查原整单。
       const blockedUntil = renewed && current.fields.consent?.sms ? await nextNoticeAt(tx, current, policy) : undefined;
-      const evidence = { ...result, priceSequence: row.priceSequence ?? undefined, carrierDigest: row.carrierDigest, withdrawal,
+      const partnerDigest = choice && current.fields.consent?.sms && template && !blockedUntil
+        ? await waitPartnerDigest(tx,current,choice,this.store.access) : undefined;
+      const evidence = { ...result, priceSequence: row.priceSequence ?? undefined, ...row.basis, partnerDigest, withdrawal,
         ...(blockedUntil && { noticeAfter: blockedUntil.toISOString() }) };
       const observation = await recordObservation(tx, matchInput(current), evidence, actorId, "preview");
       if (choice && !renewed && template && current.fields.consent?.sms && contact?.phone
@@ -366,6 +368,13 @@ export class WaitNotifications {
       const pending = await tx.$queryRaw<Array<WaitRow & { activeCustomer: boolean; priceSequence: number | null }>>(sql`WITH RECURSIVE waiting AS MATERIALIZED (
         SELECT i.id,i.revision,i."demandKey",i."queuedAt",i."checkedAt",attempt."previewedAt",p.id IS NOT NULL AS pending,
           p.id IS NOT NULL AND p."previewKey" IS NULL AS unsealed,
+          -- 仅决定有限查货窗口的先后。不具备短信同意或仍在绝对冷却期的意向保留原排队时间，
+          -- 不能挤掉本次可能通知的人；留有余量时仍查货并记录实际跳过原因。
+          (i.fields#>'{consent,sms}'='true'::jsonb) IS TRUE AND NOT EXISTS (
+            SELECT 1 FROM rental_waitlist_opportunities sent WHERE sent."tenantId"=i."tenantId" AND sent."workspaceId"=i."workspaceId"
+              AND sent."customerId"=i."customerId" AND (sent."intentId"=i.id OR sent."demandKey"=i."demandKey")
+              AND GREATEST(sent."queuedAt",sent."dispatchedAt",sent."acceptedAt")>${beforeMinutes(24 * 60)}
+          ) AS actionable,
           deferred."readyAt"<=(statement_timestamp() AT TIME ZONE 'UTC') AS ready,deferred.recheck,
           NOT i.available AND i.fields->'consent'->>'sms'='true' AS revisit,
           -- 已有轮次仍要巡检中断，sweptAt 会定期前移，但本身不代表又恢复一次。
@@ -416,7 +425,7 @@ export class WaitNotifications {
           MAX(CASE WHEN c.changed THEN c.wake ELSE w.wake END)
             OVER (PARTITION BY "demandKey") AS latest FROM waiting w LEFT JOIN probed c ON c.id=w.id
       ), due_preview AS (
-        SELECT id,"demandKey","queuedAt",COALESCE("previewedAt",TIMESTAMP '-infinity') AS turn,
+        SELECT id,"demandKey","queuedAt",actionable,COALESCE("previewedAt",TIMESTAMP '-infinity') AS turn,
           (unsealed OR revisit AND (changed OR ready OR recheck OR "checkedAt" IS NULL OR "checkedAt"<latest)) AS awakened
         FROM ranked
         WHERE pending OR ready OR recheck OR changed OR "checkedAt" IS NULL
@@ -425,17 +434,21 @@ export class WaitNotifications {
       ), batch AS (
         -- 新人从未查过，不能只凭其补查位置越过同条件刚被唤醒的前序人。
         -- 仅本轮待核者借用后序的查货位置；已经查过仍缺货的、他人已封批的，继续正常轮转。
-        SELECT id,"queuedAt",CASE WHEN awakened THEN MIN(turn) FILTER (WHERE awakened) OVER (
-          PARTITION BY "demandKey" ORDER BY "queuedAt" DESC,id DESC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
+        SELECT id,"queuedAt",actionable,CASE WHEN awakened THEN MIN(turn) FILTER (WHERE awakened) OVER (
+          PARTITION BY "demandKey",actionable ORDER BY "queuedAt" DESC,id DESC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
           ELSE turn END AS priority FROM due_preview
-        ORDER BY priority,"queuedAt",id LIMIT ${policy.limit * 3}
+        ORDER BY actionable DESC,priority,"queuedAt",id LIMIT ${policy.limit * 3}
       ) SELECT i.*,EXISTS (SELECT 1 ${waitCustomerSource(actor, sql`i."customerId"`)}) AS "activeCustomer",
           (SELECT MAX(sequence) FROM rental_price_versions WHERE "tenantId"=${actor.tenantId} AND "workspaceId"=${actor.workspaceId}) AS "priceSequence"
         FROM batch b JOIN rental_waitlist_intents i ON i.id=b.id
         AND i."tenantId"=${actor.tenantId} AND i."workspaceId"=${actor.workspaceId}
-        ORDER BY b.priority,b."queuedAt",b.id`);
-      const carrier = pending.length ? await waitCarrierBasis(tx,actor,pending) : new Map<string,string | null>();
-      return pending.map(row => ({ ...row,carrierDigest:carrier.get(row.id) }));
+        ORDER BY b.actionable DESC,b.priority,b."queuedAt",b.id`);
+      const sources = await waitNoticeBasis(tx,actor,pending);
+      return pending.map(row => {
+        const basis = sources.get(row.id);
+        if (!basis) throw changed();
+        return { ...row,basis };
+      });
     });
     const entries: WaitlistBatch["entries"] = [], accepted: { id: string; observationId: string; source: string; intentId: string; revision: number }[] = [];
     const deadline = Date.now() + 12000;
@@ -519,7 +532,7 @@ export class WaitNotifications {
       const scope = await waitFilter(this.store, tx, actor);
       const preview = await tx.$queryRaw<Array<WaitRow & { orderBound: boolean; ready: boolean; opportunityId: string; opportunityExpiresAt: Date;
         opportunityRevision: number; opportunitySupply: number; opportunityDemandKey: string; previewSize: number; previewSource: string;
-        previewMatch: WaitlistMatch | null }>>(sql`
+        previewMatch: PreviewMatch | null }>>(sql`
         SELECT i.*,${waitOrderBound} AS "orderBound",p.id AS "opportunityId",p."expiresAt" AS "opportunityExpiresAt",
           p.revision AS "opportunityRevision",p.supply AS "opportunitySupply",p."demandKey" AS "opportunityDemandKey",
           p."previewSize",p."previewSource",o.result AS "previewMatch",
@@ -543,12 +556,12 @@ export class WaitNotifications {
       const version = await tx.rentalPriceVersion.findFirst({ where: { tenantId, workspaceId },
         orderBy: { sequence: "desc" }, select: { sequence: true } });
       if (!version) throw changed();
-      const carrier = await waitCarrierBasis(tx, actor, pending);
-      if (pending.some(row => !carrier.has(row.id))) throw changed();
-      return { rows: preview, pending, policy, priceSequence: version.sequence, carrier };
+      const supply = await waitNoticeBasis(tx, actor, pending);
+      if (pending.some(row => !supply.has(row.id))) throw changed();
+      return { rows: preview, pending, policy, priceSequence: version.sequence, supply };
     });
     if (preparation.receipt) return preparation.receipt;
-    const { rows, pending, policy, priceSequence, carrier } = preparation;
+    const { rows, pending, policy, priceSequence, supply } = preparation;
     const channel = await this.channel(tenantId);
     if (!channel) {
       const receipt = await this.store.access.run(actor, tx => this.priorBatch(tx, actor, request));
@@ -656,27 +669,41 @@ export class WaitNotifications {
           || current.checkedAt && current.checkedAt > observed || op.previewSource !== previewSource(result, template, policy) || op.expiresAt.getTime()<=Date.now()
           || !current.fields.consent?.sms || !contact.phone || current.contactHash !== this.store.access.contactKey(actor, current.customerId, contact.phone)
           || !await waitFrequency(tx, current, policy)) throw changed();
-        specifications(matchInput(current),candidate,Math.min(current.expiresAt.getTime(),op.expiresAt.getTime(),Date.parse(candidate.expiresAt)));
+        const expiresAt = new Date(Math.min(current.expiresAt.getTime(),op.expiresAt.getTime(),Date.parse(candidate.expiresAt),
+          op.observedAt.getTime() + policy.displayMinutes * 60000));
+        if (expiresAt.getTime() <= Date.now()) continue;
+        specifications(matchInput(current),candidate,expiresAt.getTime());
         // 机会起点不随确认平移，实际发送依据单独定位到本次复查。
         // 只在内部定向凭证保存原幂等键，供派发者沿唯一索引核对批准的逐项名单。
-        const evidence = { ...result, priceSequence, carrierDigest: carrier.get(row.id), approvalKey: waitKey(actor, operationId) };
+        const evidence = { ...result, priceSequence, ...supply.get(row.id), partnerDigest: row.previewMatch?.partnerDigest,
+          approvalKey: waitKey(actor, operationId) };
         if (await waitRecordedLoss(tx, current, observed) || !await waitPriceCurrent(tx, actor, evidence)
-          || !await waitSupplyUnchanged(tx, current, candidate, evidence.carrierDigest)) throw changed();
+          || !await waitSupplyUnchanged(tx, current, candidate, evidence, this.store.access)) throw changed();
+        const variables = await waitSmsVariables(tx, actor, candidate, op.id, expiresAt, contact.serviceCode);
+        if (!variables || variables.observedAt !== result.observedAt) throw changed();
+        if (expiresAt.getTime() <= Date.now()) continue;
+        // 原通知服务在此事务只落任务，不发送。写任务期间跨过截止时，仅撤销该项观察、队列与原事件；
+        // 其它冲突和 SQL 错误仍回滚整批，不能吞错或另选客户补位。
+        await tx.$executeRaw(sql`SAVEPOINT rental_wait_notice`);
         const observation = await recordObservation(tx, matchInput(current), evidence, actorId, "preview", undefined, "candidate");
         // 补扫可使前次预览过期。确认已逐项重查，派发时应从这次观察继续核供给变化。
         await tx.$executeRaw(sql`UPDATE rental_waitlist_intents SET "checkedAt"=${postgresUtc(observed)}
           WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND id=${current.id} AND revision=${current.revision}`);
-        const expiresAt = new Date(Math.min(current.expiresAt.getTime(), op.expiresAt.getTime(), Date.parse(candidate.expiresAt), op.observedAt.getTime() + policy.displayMinutes * 60000));
-        if (expiresAt.getTime() <= Date.now()) throw changed();
-        const variables = await waitSmsVariables(tx, actor, candidate, op.id, expiresAt, contact.serviceCode);
-        if (!variables || variables.observedAt !== result.observedAt) throw changed();
         const log = await this.business.sendNotification(tenantId, context, { templateId: template.id, recipient: contact.phone, variables }, tx,
           { businessObjectType: "waitlist", businessObjectId: op.id, idempotencyKey: waitEvent + ":" + op.id });
         if (!log || log.status !== "queued" || log.businessObjectId !== op.id || log.eventCode !== waitEvent || log.templateVersion !== template.version) throw changed();
-        if (await tx.$executeRaw(sql`UPDATE rental_waitlist_opportunities SET "logId"=${log.id},"queuedAt"=(clock_timestamp() AT TIME ZONE 'UTC'),
-          "approvedBy"=${actorId},"batchId"=${batchId},"observationId"=${observation},"expiresAt"=${postgresUtc(expiresAt)}
-          WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND id=${op.id} AND "logId" IS NULL
-          AND (clock_timestamp() AT TIME ZONE 'UTC')<${postgresUtc(expiresAt)}`) !== 1) throw changed();
+        const [link] = await tx.$queryRaw<{ queued: boolean; expired: boolean }[]>(sql`WITH tick AS MATERIALIZED (
+            SELECT date_trunc('milliseconds',clock_timestamp() AT TIME ZONE 'UTC') AS moment
+          ), linked AS (
+            UPDATE rental_waitlist_opportunities SET "logId"=${log.id},"queuedAt"=tick.moment,
+              "approvedBy"=${actorId},"batchId"=${batchId},"observationId"=${observation},"expiresAt"=${postgresUtc(expiresAt)}
+            FROM tick WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND id=${op.id} AND "logId" IS NULL
+              AND tick.moment>=${postgresUtc(observed)} AND tick.moment<${postgresUtc(expiresAt)} RETURNING id
+          ) SELECT EXISTS (SELECT 1 FROM linked) AS queued, moment>=${postgresUtc(expiresAt)} AS expired FROM tick`);
+        if (!link?.queued && !link?.expired) throw changed();
+        if (link.expired) await tx.$executeRaw(sql`ROLLBACK TO SAVEPOINT rental_wait_notice`);
+        await tx.$executeRaw(sql`RELEASE SAVEPOINT rental_wait_notice`);
+        if (link.expired) continue;
         queued.push(current.id);
         for (const place of waitLocations(current.fields.demand)) queuedLocations.add(place);
       }

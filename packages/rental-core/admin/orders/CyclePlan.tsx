@@ -1,10 +1,10 @@
 /** 只展示原周期试算。区间、账期、优惠和各类金额都由原报价及服务端提供。 */
 import { useLocale } from "@rental-os/platform-admin/locale";
-import { Alert, DataTableText, ListSection, RecordDetailStack, RecordFacts, Table, useCompactList } from "@rental-os/platform-admin/ui";
-import type { RentalCyclePlan } from "@rental-os/rental-core";
+import { Alert, DataTableText, ListSection, RecordDetailStack, RecordDisclosure, RecordFacts, Table, useCompactList } from "@rental-os/platform-admin/ui";
+import type { RentalCycleAgreement, RentalCyclePlan } from "@rental-os/rental-core";
 import { isValidTimeZone } from "@rental-os/rental-core/business-day";
 import { OrderMoney } from "./OrderDetailSummary";
-import { cycleCadences, cyclePricing } from "./cycle-messages";
+import { cycleCadences, cyclePricing, cycleRenewalStates } from "./cycle-messages";
 
 export function cycleTime(value: string, timeZone: string, locale: string) {
   if (!Number.isFinite(Date.parse(value)) || !isValidTimeZone(timeZone)) return;
@@ -44,13 +44,24 @@ export function CyclePlan({ plan }: { plan: RentalCyclePlan }) {
         { key: "tax", label: t("原报价税率"), value: plan.taxRate }
       ]} />
     </ListSection>
-    <ListSection title={t("周期商品")}>
-      <Table rowKey="quoteLine" dataSource={plan.lines} pagination={false} scroll={{ x: "max-content" }} columns={[
+    <ListSection title={t("周期商品")} extra={toggle}>
+      <Table rowKey="quoteLine" dataSource={plan.lines} pagination={false} scroll={{ x: "max-content" }} compactRow={compact ? row => <RecordFacts items={[
+        { key: "index", label: t("原报价行索引"), value: row.quoteLine }, { key: "quantity", label: t("数量"), value: row.quantity },
+        { key: "id", label: t("型号编号"), value: row.itemGroupId, wide: true }
+      ]} /> : undefined} columns={[
         { title: t("原报价行索引"), dataIndex: "quoteLine" },
         { title: t("型号编号"), dataIndex: "itemGroupId" }, { title: t("数量"), dataIndex: "quantity" }
       ]} />
     </ListSection>
-    <ListSection title={t("原账期计划")} extra={toggle}>
+    <CyclePeriods title={t("原账期计划")} plan={plan} />
+  </RecordDetailStack>;
+}
+
+function CyclePeriods({ title, plan }: { title: string; plan: Pick<RentalCyclePlan, "periods" | "timeZone" | "currency"> }) {
+  const { t, locale } = useLocale(), { compact, toggle } = useCompactList();
+  const at = (value: string) => cycleTime(value, plan.timeZone, locale) ?? t("待核实");
+  const money = (value: number) => Number.isFinite(value) ? <OrderMoney value={value} currency={plan.currency} /> : t("待核实");
+  return <ListSection title={title} extra={toggle}>
       <Table rowKey="sequence" dataSource={plan.periods} pagination={{ pageSize: 12 }} scroll={{ x: "max-content" }}
         compactRow={compact ? row => <RecordFacts items={[
           { key: "sequence", label: t("期次"), value: row.sequence },
@@ -71,6 +82,31 @@ export function CyclePlan({ plan }: { plan: RentalCyclePlan }) {
           { title: t("本期租金"), render: (_, row) => money(row.amount) },
           { title: t("原尾差（分）"), dataIndex: "roundingCent" }
         ]} />
-    </ListSection>
-  </RecordDetailStack>;
+    </ListSection>;
+}
+
+export function CycleRenewals({ view }: { view: RentalCycleAgreement }) {
+  const { t, locale } = useLocale(), { timeZone } = view.plan;
+  const at = (value: string) => cycleTime(value, timeZone, locale) ?? t("待核实");
+  if (view.status !== "active") return null;
+  return <ListSection title={t("周期续约申请")}>
+    {!view.renewals && <Alert type="warning" title={t("续约记录待核，请核对原订单。")} />}
+    {view.renewals?.length === 0 && <p>{t("截至核对时点暂无续约申请。")}</p>}
+    {view.renewals?.map(item => {
+      const money = (amount: number) => Number.isFinite(amount) && item.currency ? <OrderMoney value={amount} currency={item.currency} /> : t("待核实");
+      return <RecordDisclosure key={item.extensionId} title={[t(cycleRenewalStates[item.status] ?? "待核实"), at(item.newEndAt), item.extensionId].join(" · ")}>
+        <RecordFacts items={[
+          { key: "previous", label: t("续约前到期时间"), value: at(item.originalEndAt) },
+          { key: "next", label: t("申请续至"), value: at(item.newEndAt) },
+          { key: "confirmed", label: t("申请确认时间"), value: at(item.confirmedAt) },
+          ...(item.status === "effective" ? [{ key: "effective", label: t("续约生效时间"), value: item.effectiveAt ? at(item.effectiveAt) : t("待核实") }] : []),
+          { key: "rent", label: t("续约租金"), value: money(item.rentalAmount) },
+          { key: "amount", label: t("续约应付"), value: money(item.payableAmount) },
+          { key: "deposit", label: t("增加押金"), value: money(item.depositDelta) },
+          { key: "preauth", label: t("增加预授权"), value: money(item.preAuthDelta) }
+        ]} />
+        <CyclePeriods title={t(item.status === "effective" ? "已接续账期" : "原申请试算账期")} plan={{ timeZone, currency: item.currency, periods: item.periods }} />
+      </RecordDisclosure>;
+    })}
+  </ListSection>;
 }

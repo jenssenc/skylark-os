@@ -2,6 +2,7 @@ import type { RentalAsset, RentalAssetStatus, RentalAssetStatusHistory, RentalOr
 import { assetStatusHistory, listAssets, saveAsset } from "../../api/assets";
 import { itemGroupImagePath, listItemGroups } from "../../api/context";
 import { listOrders } from "../../api/orders";
+import { canReadMaintenance } from "../../api/preventive";
 import { categoryIcon, contextEvents, inCurrentLocation, loadContext, terms } from "../../core/context";
 import { describeError } from "../../core/errors";
 import { resolveImage } from "../../core/images";
@@ -58,6 +59,7 @@ Page({
     canManage: false,
     canLedger: false,
     canExit: false,
+    canPreventive: false,
     canAccounting: false,
     canWorkOrders: false,
     canScan: false,
@@ -82,7 +84,7 @@ Page({
     this.asset = undefined;
     this.setData({ view, title: "", categoryName: "", status: "", tone: "neutral", assetNo: "", serialNo: "", locationName: "", entryTime: "",
       images: [], imageCount: 0, imageLabel: "", albumLoop: false, fields: [], modelFields: [], orders: [], ordersMore: false, history: [],
-      canManage: false, canLedger: false, canExit: false, canAccounting: false, canWorkOrders: false, canScan: false, statusBusy: false,
+      canManage: false, canLedger: false, canExit: false, canAccounting: false, canWorkOrders: false, canPreventive: false, canScan: false, statusBusy: false,
       statusTarget: "", statusActionLabel: "", showBottomBar: false });
   },
   async load(force = false) {
@@ -148,6 +150,7 @@ Page({
         ordersMore: matched.length > 5,
         history: history.slice(0, 6).map((row) => ({ id: row.id, action: `${assetStatusLabel(row.fromStatus ?? "")} → ${assetStatusLabel(row.toStatus)}`, detail: row.reason, date: formatBusinessDateTime(row.createdAt, timeZone) })),
         canManage, canLedger: can("rental-core:asset:view", "rental-core:asset:manage"), canExit: canViewExits("asset"),
+        canPreventive: canReadMaintenance(),
         canAccounting: canReadPeriod("asset") || canReadTime("asset"),
         canWorkOrders: can("rental-core:maintenance:view"), canScan,
         statusTarget, statusActionLabel, showBottomBar: Boolean(statusTarget) || canScan
@@ -178,6 +181,10 @@ Page({
       navigate(buildUrl(ROUTES.assetLedger, { itemGroupId: this.asset.itemGroupId, assetId: this.asset.id, tab: "accounting" }));
   },
   onWorkOrders() { if (this.currentAsset() && can("rental-core:maintenance:view")) navigate(ROUTES.workOrders); },
+  onPreventive() {
+    if (this.currentAsset() && this.asset && canReadMaintenance())
+      navigate(buildUrl(ROUTES.preventive, { assetId: this.asset.id, locationId: this.asset.locationId }));
+  },
   onScan() { if (this.currentAsset() && this.data.canScan) navigate(ROUTES.scanner); },
   onOrder(event: WechatMiniprogram.TouchEvent) {
     const id = String(event.currentTarget.dataset.id ?? "");

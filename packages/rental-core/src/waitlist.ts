@@ -244,6 +244,8 @@ export interface WaitlistInsight extends WaitlistModelAnalysis {
       lastMissingQuantity: number | null; recoveredAt: string | null }> }>;
   trades: Array<{ source: "instant" | "intent"; intentId: string | null; quoteId: string; kind: WaitlistCandidate["kind"];
     plan: WaitlistSalePlan; quoted: number; currency: RentalCurrency; taxRate: number; orderId: string | null; ordered: number | null;
+    /** 已转单时，空数组为截至时点无撤行，null 为变更依据待核。未转单不适用。 */
+    reductions: WaitlistConversion["reductions"] | null;
     cancelled: boolean; gaps: string[]; assets: Array<{ assetId: string; month: string; rent: number }>;
     /** 原订单每个经营对象只列一次现金，与跨月租金额分开，时点缺失或不守恒时不提供。 */
     assetCash: Array<{ assetId: string; collected: number; refunded: number; voided: number; net: number }> | null;

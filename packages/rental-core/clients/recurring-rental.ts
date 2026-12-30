@@ -1,7 +1,7 @@
 /** 客户确认沿原报价建单。无响应时只以 original 查询已保存的操作号，绝不刷新后自动重投。 */
 import type { RentalCycleAgreement, RentalCycleAllocateInput, RentalCycleConfirmInput, RentalCycleDraftInput, RentalCycleIssueInput,
   RentalCycleListQuery, RentalCycleOriginal, RentalCyclePage, RentalCyclePlan, RentalCycleReceipt,
-  RentalCycleTerms, RentalCycleWithdrawInput } from "../src/recurring-rental";
+  RentalCycleTerms, RentalCycleWithdrawInput, RentalCycleRenewalQuery, RentalCycleRenewalInput, RentalCycleRenewalPreview } from "../src/recurring-rental";
 import type { RentalMiniProgramClientPorts } from "./miniprogram/ports";
 import type { RentalStaffClientPorts } from "./staff/ports";
 
@@ -14,7 +14,9 @@ function common(call: Call) {
   };
 }
 function personal(call: Call) {
-  return { ...common(call), confirm: (input: RentalCycleConfirmInput) => call<RentalCycleReceipt>("/confirm", input, input.operationId) };
+  return { ...common(call), confirm: (input: RentalCycleConfirmInput) => call<RentalCycleReceipt>("/confirm", input, input.operationId),
+    renewal: (query: RentalCycleRenewalQuery) => call<RentalCycleRenewalPreview>("/renewal", query),
+    renew: (input: RentalCycleRenewalInput) => call<RentalCycleReceipt>("/renew", input, input.operationId) };
 }
 export function createRentalMiniProgramCycleApi({ request }: RentalMiniProgramClientPorts) {
   return personal((path, data, idempotencyKey) => request("/cycles" + path,

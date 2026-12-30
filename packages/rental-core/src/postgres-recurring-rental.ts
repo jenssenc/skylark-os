@@ -9,6 +9,7 @@ import { cycleId, cycleHash, cycleOperation, cycleInputs } from "./recurring-ren
 import { CYCLE_BILL, CYCLE_MANAGE, CYCLE_RECONCILE, type RentalCycleSummary, type RentalCycleVersion,
   type RentalCyclePlan, type RentalCycleReceipt, type RentalCycleOriginal, type RentalCycleStatus } from "./recurring-rental";
 import type { CycleTx } from "./postgres-recurring-source";
+import { cycleRenewals } from "./postgres-recurring-renewal";
 
 export interface AgreementRow {
   id: string; revision: number; status: RentalCycleStatus; customerId: string; locationId: string; quoteId: string;
@@ -33,10 +34,13 @@ export function checkCyclePlan(actor: CycleActor, row: AgreementRow) {
     || row.planHash !== planHash || planHash !== hash({ tenantId: actor.tenantId, workspaceId: actor.workspaceId, customerId,places,quoteHash,snapshot }))
     throw cycleConflict();
 }
-const receiptSchema = z.object({ action: z.enum(["draft","withdraw","confirm","issue","allocate"]), operationId: cycleOperation,
+const receiptSchema = z.object({ action: z.enum(["draft","withdraw","confirm","issue","allocate","renew"]), operationId: cycleOperation,
   state: z.literal("committed"), agreementId: cycleId, revision: z.number().int().positive(), planHash: cycleHash,
   occurredAt: z.string().datetime(), orderId: cycleId.optional(), sequence: z.number().int().positive().optional(),
-  billId: cycleId.optional(), allocationId: cycleId.optional() }).strict();
+  billId: cycleId.optional(), allocationId: cycleId.optional(), extensionId:cycleId.optional(),
+  extensionState:z.enum(["pending_payment","effective"]).optional() }).strict().refine(r=>r.action==="renew"
+    ? !!r.extensionId && !!r.extensionState && !!r.orderId && !r.billId && !r.allocationId && !r.sequence
+    : !r.extensionId && !r.extensionState);
 const command = "recurring.agreement";
 export class CycleStore {
   constructor(readonly access: CycleAccess) {}
@@ -70,14 +74,25 @@ export class CycleStore {
     if (!verified || verified.operationId !== operationId || verified.agreementId !== record.agreementId || verified.action !== record.action
       || verified.revision !== record.revision || verified.occurredAt !== record.occurredAt.toISOString()
       || (verified.orderId ?? null) !== record.orderId) return unknown();
-    if (verified.action === "confirm") {
+    if (verified.action === "confirm" || verified.action === "renew") {
       if (!actor.client) throw new ForbiddenException("客户确认结果仅供本人核对");
     } else cyclePermit(actor, verified.action === "issue" ? CYCLE_BILL : verified.action === "allocate" ? CYCLE_RECONCILE : CYCLE_MANAGE);
     const row = await this.get(tx,actor,verified.agreementId);
     if (verified.revision > row.revision || verified.planHash !== row.planHash || verified.orderId && verified.orderId !== row.orderId) return unknown();
-    if (verified.action === "confirm" || verified.action === "issue" || verified.action === "allocate") {
+    if (verified.action === "confirm" || verified.action === "renew" || verified.action === "issue" || verified.action === "allocate") {
       if (!row.orderId || verified.orderId !== row.orderId || !await this.orderBound(tx,actor,row)) return unknown();
-      if (verified.action !== "confirm") {
+      if (verified.action === "renew") {
+        // 原申请的受理状态不可由当前补款状态替换。缺任一侧原件时不许可重发。
+        try {
+          const { renewals }=await cycleRenewals(tx,actor,row,verified.revision);
+          const original=renewals.at(-1);
+          if (!original || original.revision+1!==verified.revision || original.extensionId!==verified.extensionId
+            || original.paymentRequired!==(verified.extensionState==="pending_payment")) return unknown();
+        } catch (error) {
+          if (error instanceof ConflictException) return unknown();
+          throw error;
+        }
+      } else if (verified.action !== "confirm") {
         const [bill] = await tx.$queryRaw<{ revision: number }[]>(sql`SELECT revision FROM rental_cycle_bills
           WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND "agreementId"=${row.id} AND "orderId"=${row.orderId}
             AND id=${verified.billId ?? null} AND sequence=${verified.sequence ?? null}`);

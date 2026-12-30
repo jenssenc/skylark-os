@@ -156,7 +156,8 @@ export async function uncoveredLotPickups(tx: RentalCoreFactTransaction, record:
 }
 
 /** 原取消、部分取消及软预占到期保留释放之前的占用。原变更前后像按预占键核数量。 */
-export async function endedExitReservations(tx: RentalCoreFactTransaction, record: AssetExitRecord, since: Date, observedAt: Date) {
+export async function endedExitReservations(tx: RentalCoreFactTransaction, record: AssetExitRecord, since: Date,
+  observedAt: Date, capacityAdded: boolean) {
   const { tenantId, workspaceId, fields: { target }, source: { itemGroupId } } = record;
   const checkedAt = new Date();
   type Cancellation = { reservationId: string; at: Date; quantity: unknown; verified: boolean };
@@ -245,8 +246,8 @@ export async function endedExitReservations(tx: RentalCoreFactTransaction, recor
     if (cancelled > 0 && from < partialEnd) reservations.push({ orderId: row.orderId, itemGroupId, locationId: target.locationId,
       quantity: cancelled, startAt: new Date(from).toISOString(), endAt: new Date(partialEnd).toISOString() });
   }
-  if (atHandover.length) {
-    // 只在补录跨过释放时读同池当时已成立且仍保留的预约。后来的替补订单只参与当前峰值。
+  if (atHandover.length || capacityAdded) {
+    // 释放或补货都可能掩盖交接时已承诺的未来租期。后来的替补订单只参与当前峰值。
     const retained = await tx.rentalReservation.findMany({ where: { tenantId, workspaceId, itemGroupId, locationId: target.locationId,
       order: { tenantId, workspaceId }, createdAt: { lte: since }, status: { in: ["SOFT", "CONFIRMED", "FULFILLED"] },
       OR: [{ expiresAt: null }, { expiresAt: { gte: checkedAt } }] },

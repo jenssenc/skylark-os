@@ -189,7 +189,7 @@ export function WaitlistOperatingComparison({ data, product, place, at, compact,
       <p className="muted">{t("同一订单可能涉及多个型号。请按原订单核对成交额，勿跨型号累加。贡献仅含已归属的租金和费用，待核项单列。")}</p>
       {!!data.unmappedSubstitutionOrders && <p>{t("缺少逐行换型依据的订单")} · {data.unmappedSubstitutionOrders}</p>}
       {!!data.substitutions?.length && <ListSection title={t("换型去向")}>
-        <p>{t("按成交时选定的数量统计，整单撤销单列。经营贡献来自替代型号在选定门店的期间账。")}</p>
+        <p>{t("整单撤销后不再重复扣除部分取消。多种来源合并后无法分清撤销去向时，保留数量待核。经营贡献取选定门店的替代型号期间账。")}</p>
         <Table rowKey={row => JSON.stringify([modelKey(row.original), modelKey(row.selected)])} dataSource={data.substitutions}
           pagination={{ pageSize: 10 }} scroll={{ x: "max-content" }} compactRow={compact ? row => <RecordFacts items={[
             { key: "from", label: t("原型号与取货门店"), value: name(row.original), wide: true },
@@ -197,6 +197,8 @@ export function WaitlistOperatingComparison({ data, product, place, at, compact,
             { key: "orders", label: t("成交订单"), value: row.quoteIds.length },
             { key: "quantity", label: t("成交时换型数量"), value: row.quantity },
             { key: "cancelled", label: t("其中整单撤销数量"), value: row.cancelledQuantity },
+            { key: "reduced", label: t("部分取消数量"), value: row.reducedQuantity ?? t("待核实") },
+            { key: "retained", label: t("保留换型数量"), value: row.retainedQuantity ?? t("待核实") },
             { key: "rate", label: t("在册利用率"), value: time(row.selected) },
             { key: "amount", label: t("已核经营贡献"), value: contribution(row.selected) },
             { key: "actions", label: t("操作"), value: substitutionActions(row), wide: true }
@@ -205,6 +207,8 @@ export function WaitlistOperatingComparison({ data, product, place, at, compact,
             { title: t("替代型号与取货门店"), render: (_, row) => name(row.selected) },
             { title: t("成交订单"), render: (_, row) => row.quoteIds.length },
             { title: t("成交时换型数量"), dataIndex: "quantity" }, { title: t("其中整单撤销数量"), dataIndex: "cancelledQuantity" },
+            { title: t("部分取消数量"), render: (_, row) => row.reducedQuantity ?? t("待核实") },
+            { title: t("保留换型数量"), render: (_, row) => row.retainedQuantity ?? t("待核实") },
             { title: t("在册利用率"), render: (_, row) => time(row.selected) },
             { title: t("已核经营贡献"), render: (_, row) => contribution(row.selected) },
             { title: t("操作"), render: (_, row) => substitutionActions(row) }

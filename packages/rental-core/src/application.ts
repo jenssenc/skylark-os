@@ -173,7 +173,7 @@ export function createRentalApplication(input: {
     wechatTransport: integrations.wechatTransport, operationLog });
   const waitlist: WaitlistApplication = createWaitlistApplication({ database, primary, client, customers, integrations, foundation, authSource, secrets },
     industryEntitlement, workerAuthority);
-  const cycles = new RecurringRentalApplication({ database, foundation, client, customers },industryEntitlement);
+  const cycles = new RecurringRentalApplication({ database, foundation, client, customers, primary },industryEntitlement);
   const preventive = new PreventiveMaintenanceApplication({ database, foundation, primary,
     fileAccess: integrations.fileAccess, entitlement: industryEntitlement });
   const workers = createRentalApplicationParticipants<Transaction>({ database, facts: foundation.coreFacts, ...primary,

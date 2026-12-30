@@ -1,5 +1,5 @@
 <page-meta page-style="{{themeStyle}}" root-class="{{themeClass}}"></page-meta>
-<view class="screen {{themeClass}}"><nav-bar title="周期协议" showBack="{{true}}"></nav-bar>
+<view class="screen {{themeClass}}"><nav-bar title="周期协议"></nav-bar>
   <view class="section cycles">
     <view class="muted">{{location}}</view><button class="btn" disabled="{{loading}}" bindtap="onReload">按当前范围重新读取</button>
     <view wx:if="{{error}}" class="card"><text>{{error}}</text></view><view wx:if="{{loading}}" class="muted">正在读取原件…</view>
@@ -7,6 +7,13 @@
       <view class="card"><view class="subtitle">{{title}}</view><text selectable="true">{{facts}}</text><view wx:if="{{review}}" class="note">{{review}}</view></view>
       <view class="card"><view class="subtitle">原周期商品</view><text selectable="true">{{items}}</text></view>
       <view class="card"><view class="subtitle">原账期计划</view><view wx:for="{{periods}}" wx:key="key" class="entry"><view class="strong">{{item.title}}</view><text selectable="true">{{item.text}}</text></view></view>
+      <view wx:if="{{renewalNote || renewals.length}}" class="card"><view class="subtitle">周期续约申请</view>
+        <view wx:if="{{renewalNote}}" class="note">{{renewalNote}}</view>
+        <view wx:for="{{renewals}}" wx:key="id" class="entry">
+          <view class="strong">{{item.title}}</view><text selectable="true">{{item.facts}}</text>
+          <view wx:for="{{item.periods}}" wx:for-item="period" wx:key="key" class="entry"><view>{{period.title}}</view><text selectable="true">{{period.text}}</text></view>
+        </view>
+      </view>
       <view wx:if="{{funding}}" class="card"><view class="subtitle">原单资金</view><text selectable="true">{{funding}}</text></view>
       <view class="card"><view class="subtitle">原周期账单</view><view wx:if="{{!bills.length}}" class="note">本次未返回已出账记录。</view>
         <view wx:for="{{bills}}" wx:key="id" class="entry"><view class="strong">{{item.title}}</view><text selectable="true">{{item.text}}</text></view></view>

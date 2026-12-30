@@ -188,11 +188,6 @@ export async function inspectExitConflicts<Tx extends RentalCoreFactTransaction>
   const reservations = (await reads.reservations(tenantId, tx)).filter(row => row.itemGroupId === itemGroupId
     && row.locationId === locationId && row.quantity > 0 && Date.parse(row.endAt) > since.getTime()
     && !(kind === "asset" && row.source === "asset_control" && row.assetIds?.includes(id)));
-  const ended = lockOrders ? await endedExitReservations(tx, record, since, observedAt) : null;
-  if (ended) {
-    reservations.push(...ended.reservations);
-    for (const orderId of ended.unverified) blockOrder(orderId, "source_changed");
-  }
   // 只返回与不足区间相交的预约。前后两笔共用同一份容量时，不应把另一笔也指作冲突。
   const checkCapacity = (rows: ActiveReservationRow[], remaining: number, reductions: ReturnType<typeof reservedQuantityPeriods> = []) => {
     const shortages = reservedQuantityPeriods([...rows, ...reductions], at, ASSET_CONTROL_UNRELEASED_END)
@@ -206,8 +201,16 @@ export async function inspectExitConflicts<Tx extends RentalCoreFactTransaction>
       if (row.orderId && Date.parse(row.endAt) > Date.parse(shortages[index].startAt)) blockOrder(row.orderId, "reservation");
     }
   };
+  const checkReservations = async (remaining: number, remainingAtHandover: number,
+    reductions: ReturnType<typeof reservedQuantityPeriods> = []) => {
+    if (!lockOrders) return checkCapacity(reservations, remaining);
+    const ended = await endedExitReservations(tx, record, since, observedAt, remainingAtHandover < remaining);
+    for (const orderId of ended.unverified) blockOrder(orderId, "source_changed");
+    checkCapacity([...reservations, ...ended.reservations], remaining, reductions);
+    if (ended.atHandover.length) checkCapacity(ended.atHandover, remainingAtHandover);
+  };
   if (kind === "asset") {
-    const assets = await tx.rentalAsset.findMany({ where: { ...scope, locationId, itemGroupId }, select: { id: true, status: true } });
+    const assets = await tx.rentalAsset.findMany({ where: { ...scope, locationId, itemGroupId }, select: { id: true, status: true, createdAt: true } });
     const asset = assets.find(row => row.id === id);
     if (!asset) throw new ConflictException("原单件位置已变化");
     if (asset.status === "RENTED") add("in_use");
@@ -230,9 +233,8 @@ export async function inspectExitConflicts<Tx extends RentalCoreFactTransaction>
     const allocations = await tx.rentalAllocation.findMany({ where: { assetId: id, order: scope,
       status: { in: ["pre_assigned", "locked", "allocated", "picked_up"] } }, select: { orderId: true, status: true } });
     for (const allocation of allocations) blockOrder(allocation.orderId, allocation.status === "picked_up" ? "in_use" : "reservation");
-    const remaining = assets.filter(row => row.id !== id && !["MAINTENANCE", "DISABLED"].includes(row.status)).length;
-    checkCapacity(reservations, remaining);
-    if (ended?.atHandover.length) checkCapacity(ended.atHandover, remaining);
+    const remaining = assets.filter(row => row.id !== id && !["MAINTENANCE", "DISABLED"].includes(row.status));
+    await checkReservations(remaining.length, remaining.filter(row => row.createdAt <= since).length);
     for (const row of reservations) if (row.orderId && row.assetIds?.includes(id)) blockOrder(row.orderId, "reservation");
   } else {
     for (const allocation of await uncoveredLotPickups(tx, record, true))
@@ -245,8 +247,7 @@ export async function inspectExitConflicts<Tx extends RentalCoreFactTransaction>
       const history = lockOrders ? await lotCapacityHistory(tx, record, since, remaining) : undefined;
       if (history?.shortfall) add("quantity");
       if (remaining < balance.reservedQuantity) add("reservation");
-      checkCapacity(reservations, remaining, history?.reductions);
-      if (ended?.atHandover.length && history) checkCapacity(ended.atHandover, history.remainingAtHandover);
+      await checkReservations(remaining, history?.remainingAtHandover ?? remaining, history?.reductions);
     }
   }
 

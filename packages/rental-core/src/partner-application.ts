@@ -3,6 +3,7 @@ import { BadRequestException, ConflictException } from "@nestjs/common";
 import { sqltag as sql } from "@prisma/client/runtime/library";
 import { z } from "zod";
 import type { RentalHttpApplications } from "./http-applications";
+import { requestFingerprint } from "./postgres-idempotency";
 import { partnerActor, partnerIntent, partnerNamespace, partnerOperationKey } from "./postgres-partner-storage";
 import { PARTNER_ACTIONS, partnerCommand, partnerOperation, type PartnerOperation } from "./partner-assets";
 
@@ -10,9 +11,15 @@ const uuid = z.string().uuid();
 const original = z.object({ id: uuid, action: z.enum(PARTNER_ACTIONS), operationId: partnerOperation }).strict();
 const receipt = z.discriminatedUnion("status", [
   original.extend({ status: z.literal("committed"), revision: z.number().positive().int(), eventId: uuid, recordedAt: z.string().datetime() }),
-  original.extend({ status: z.literal("rejected"), expectedRevision: z.number().nonnegative().int(), message: z.string().min(1) })
+  original.extend({ status: z.literal("rejected"), expectedRevision: z.number().positive().int(), message: z.string().min(1),
+    rejectionFingerprint: z.string().regex(/^[a-f0-9]{64}$/u) })
 ]);
 type Result = z.infer<typeof receipt>;
+function publicReceipt(result: Result): PartnerOperation {
+  if (result.status === "committed") return result;
+  const { rejectionFingerprint: _internal, ...visible } = result;
+  return visible;
+}
 export class RentalPartnerApplication {
   constructor(private readonly core: RentalHttpApplications["core"], private readonly idempotent: RentalHttpApplications["idempotent"]) {}
   private context(tenantId: string, id: string, operationId: string) {
@@ -34,7 +41,7 @@ export class RentalPartnerApplication {
     const { key, replay, actor } = this.context(tenantId, id, operationId);
     const result = await this.idempotent.readReceipt({ tenantId, action: partnerNamespace, orderId: null, key, replay });
     actor.current();
-    return result ?? { status: "unknown" };
+    return result ? publicReceipt(result) : { status: "unknown" };
   }
   async execute(tenantId: string, id: string, body: unknown): Promise<PartnerOperation> {
     const parsed = partnerCommand.safeParse(body);
@@ -43,8 +50,9 @@ export class RentalPartnerApplication {
     const input = parsed.data, { operationId, action, expectedRevision } = input;
     const { actor, repository, key, replay } = this.context(tenantId, id, operationId);
     partnerActor(tenantId, action);
+    const request = partnerIntent(actor, id, input);
     const result = await this.idempotent.execute<Result>({ tenantId, action: partnerNamespace, orderId: null, key, fallbackKey: key,
-      request: partnerIntent(actor, id, input), replay, run: async tx => {
+      request, replay, run: async tx => {
         actor.current();
         await tx.$executeRaw(sql`SAVEPOINT rental_partner_command`);
         try {
@@ -53,15 +61,24 @@ export class RentalPartnerApplication {
           await tx.$executeRaw(sql`RELEASE SAVEPOINT rental_partner_command`);
           return response;
         } catch (error) {
-          // 尚无协议时没有可复验的原对象范围。初次草稿失败整体回滚，不给空对象签发收据。
-          if (!expectedRevision || !(error instanceof ConflictException || error instanceof BadRequestException)) throw error;
+          if (!(error instanceof ConflictException || error instanceof BadRequestException)) throw error;
           await tx.$executeRaw(sql`ROLLBACK TO SAVEPOINT rental_partner_command`);
           await tx.$executeRaw(sql`RELEASE SAVEPOINT rental_partner_command`);
           actor.current();
-          return { id, operationId, action, status: "rejected", expectedRevision, message: error.message };
+          if (!expectedRevision) {
+            // 并发首建等待空间锁后可能已被同键办成。交回原执行器再核指纹和当前读权，空对象不登记拒绝。
+            const [prior] = await tx.$queryRaw<Array<{ response: unknown }>>(sql`SELECT response FROM rental_order_idempotency_records
+              WHERE "tenantId"=${tenantId} AND "workspaceId"=${actor.workspaceId} AND action=${partnerNamespace}
+                AND "idempotencyKey"=${key} AND status='succeeded' AND "orderId" IS NULL`);
+            const existing = receipt.safeParse(prior?.response);
+            if (!existing.success) throw error;
+            return existing.data;
+          }
+          const rejected = { id, operationId, action, status: "rejected" as const, expectedRevision, message: error.message };
+          return { ...rejected, rejectionFingerprint: requestFingerprint({ key, rejected, requestHash: requestFingerprint(request) }) };
         }
       } });
     actor.current();
-    return result;
+    return publicReceipt(result);
   }
 }

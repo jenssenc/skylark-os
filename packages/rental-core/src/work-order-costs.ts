@@ -44,7 +44,8 @@ export const WorkCostFields = z.object({
 export const WorkCostSource = z.object({
   workOrderId: assetProfileId, workNo: reference, type: z.enum(RENTAL_WORK_ORDER_TYPES),
   assetId: assetProfileId.nullable(), itemGroupId: assetProfileId, locationId: assetProfileId,
-  quantity: z.number().int().positive(), reviewedAt: instant, reviewedBy: assetProfileId, updatedAt: instant
+  // 普通验收记录经办人显示名，预防养护记录主体编号。按原文核对，不能作为授权依据。
+  quantity: z.number().int().positive(), reviewedAt: instant, reviewedBy: z.string().max(191).regex(/\S/u), updatedAt: instant
 }).strict();
 const command = z.object({
   operationId: z.string().regex(new RegExp(ASSET_PROFILE_OPERATION_PATTERN)), expectedRevision: revision.or(z.literal(0)),

@@ -12,7 +12,7 @@ import type { RentalApplication } from "./application";
 import type { RentalCyclePlan, RentalCycleTerms } from "./recurring-rental";
 
 export type CycleTx = Prisma.TransactionClient;
-export type CycleSources = Pick<RentalApplication, "database" | "foundation" | "client" | "customers">;
+export type CycleSources = Pick<RentalApplication, "database" | "foundation" | "client" | "customers" | "primary">;
 export type CycleScope = { tenantId: string; workspaceId: string };
 export async function cycleClock(tx: CycleTx) {
   const [clock] = await tx.$queryRaw<{ now: Date }[]>(sql`SELECT date_trunc('milliseconds', clock_timestamp() AT TIME ZONE 'UTC') AS now`);

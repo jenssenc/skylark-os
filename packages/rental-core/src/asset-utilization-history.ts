@@ -57,27 +57,61 @@ export class UtilizationHistory {
   }
 }
 
-/** 起租前的准备和之后的预占在实际领取、撤销或失效时截止。不能把预占算成已出租。 */
+function reservationWindow(start: number, end: number, rule: RentalRuleConfig) {
+  const minutes = rule?.fulfillment?.pickupBufferMinutes ?? 0;
+  const turnaround = rule?.fulfillment?.returnBufferMinutes ?? 0;
+  if (!(start < end) || !Number.isSafeInteger(minutes) || minutes < 0 || minutes > 43200
+    || !Number.isSafeInteger(turnaround) || turnaround < 0 || turnaround > 43200
+    || !Number.isFinite(new Date(start - minutes * 60_000).getTime())
+    || !Number.isFinite(new Date(end + turnaround * 60_000).getTime())) return;
+  const period = bufferedRentalPeriod(new Date(start).toISOString(), new Date(end).toISOString(), rule);
+  return { from: Date.parse(period.startAt), until: Date.parse(period.endAt) };
+}
+
+/** 确认会清空软预占期限。只有未确认即取消的订单可能同时留下原期限和取消时点。 */
+export function reservationCutoff(status: string | null, createdAt: Date | null, expiresAt: Date | null,
+  cancelledAt: Date | null, end: number) {
+  if (!createdAt || !status || expiresAt && expiresAt < createdAt || cancelledAt && cancelledAt < createdAt) return;
+  if (status === "CANCELLED") {
+    if (!cancelledAt) return;
+    return Math.min(end, cancelledAt.getTime(), expiresAt?.getTime() ?? end);
+  }
+  if (status === "SOFT" || status === "EXPIRED") {
+    if (!expiresAt) return;
+    return Math.min(end, expiresAt.getTime(), cancelledAt?.getTime() ?? end);
+  }
+  if (expiresAt || cancelledAt || !["CONFIRMED", "FULFILLED", "RELEASED"].includes(status)) return;
+  return end;
+}
+
+/** 绑定或释放依据缺失时，保留可能受影响的两端缓冲，不把本次未核延伸到以后的营业月。 */
+export function missingReservation(history: UtilizationHistory, sourceId: string, start: number, end: number,
+  created: number | undefined, released: number, rule: RentalRuleConfig) {
+  const period = reservationWindow(start, end, rule);
+  history.gap("reservation_missing", Math.max(created ?? history.start, period?.from ?? history.start),
+    Math.min(released, period?.until ?? history.end), sourceId);
+}
+
+/** 未交接的预约沿原库存保留两端缓冲。领取、撤销或失效即终止，此后只取实际交接和归还处置。 */
 export function readReservationTimeline(history: UtilizationHistory, sourceId: string, locationId: string, quantity: number,
   start: number, end: number, boundAt: number, releasedAt: number, rule: RentalRuleConfig) {
   if (![start, end, boundAt, releasedAt].every(Number.isFinite) || start >= end) {
     history.gap("reservation_missing", history.start, history.end, sourceId);
     return;
   }
-  const until = Math.min(end, releasedAt, history.end);
+  const until = Math.min(releasedAt, history.end);
   if (boundAt >= until || until <= history.start) return;
-  const minutes = rule?.fulfillment?.pickupBufferMinutes ?? 0;
-  const turnaround = rule?.fulfillment?.returnBufferMinutes ?? 0;
-  if (!Number.isSafeInteger(minutes) || minutes < 0 || !Number.isSafeInteger(turnaround) || turnaround < 0
-    || !Number.isFinite(new Date(start - minutes * 60_000).getTime())
-    || !Number.isFinite(new Date(end + turnaround * 60_000).getTime())) {
+  const period = reservationWindow(start, end, rule);
+  if (!period) {
     history.gap("reservation_missing", boundAt, until, sourceId);
     return;
   }
-  const period = bufferedRentalPeriod(new Date(start).toISOString(), new Date(end).toISOString(), rule);
-  const preparation = Math.max(Date.parse(period.startAt), boundAt);
+  const preparation = Math.max(period.from, boundAt);
   if (preparation < Math.min(start, until)) history.add("buffer", sourceId, locationId, preparation, Math.min(start, until), quantity);
-  if (Math.max(start, boundAt) < until) history.add("reserved", sourceId, locationId, Math.max(start, boundAt), until, quantity);
+  const reservedFrom = Math.max(start, boundAt), reservedUntil = Math.min(end, until);
+  if (reservedFrom < reservedUntil) history.add("reserved", sourceId, locationId, reservedFrom, reservedUntil, quantity);
+  const bufferFrom = Math.max(end, boundAt), bufferUntil = Math.min(period.until, until);
+  if (bufferFrom < bufferUntil) history.add("buffer", sourceId, locationId, bufferFrom, bufferUntil, quantity);
 }
 
 export interface StockTimeEntry {

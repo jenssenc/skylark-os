@@ -12,6 +12,7 @@ import { periodInstant } from "./asset-depreciation";
 import { assetMonth } from "./asset-accounting-ledger";
 import { requestFingerprint } from "./postgres-idempotency";
 import { modelImpacts, modelKey, salePlans, substitutionOrders } from "./postgres-waitlist-impact";
+import { readWaitReductions } from "./postgres-waitlist-conversions";
 import { waitObservationRevision, waitOriginalStockEvidence } from "./postgres-waitlist-observations";
 import type { WaitlistModelKey } from "./waitlist";
 import { postgresUtc } from "./postgres-utc";
@@ -241,6 +242,7 @@ export async function rentalInsight(tx: WaitTx, actor: WaitActor, period: Waitli
   })).map(row => [row.id, row]));
   const trades: Trade[] = [];
   const plans = await salePlans(tx, actor, chosen, range.base);
+  const reductions = await readWaitReductions(tx, actor, ids, range.at);
   for (const item of chosen) {
     const { quoteId, currency, intentId, kind, orderId, customerId } = item;
     const taxRate = Number(item.taxRate);
@@ -251,7 +253,8 @@ export async function rentalInsight(tx: WaitTx, actor: WaitActor, period: Waitli
       .some(id => !actor.locations!.includes(id)))
       throw cannotVerify();
     const trade: Trade = { source: intentId ? "intent" : "instant", intentId, kind, quoteId, currency, taxRate, orderId, plan,
-      quoted: sumMoney([Number(item.quoted)]), ordered: null, cancelled: false, gaps: [], assets: [], assetCash: null, attributedCash: null };
+      quoted: sumMoney([Number(item.quoted)]), ordered: null, cancelled: false, reductions: null,
+      gaps: [], assets: [], assetCash: null, attributedCash: null };
     trades.push(trade);
     if (!orderId) continue;
     const order = orders.get(orderId);
@@ -259,6 +262,8 @@ export async function rentalInsight(tx: WaitTx, actor: WaitActor, period: Waitli
       || order.taxRate.toNumber() !== taxRate || item.cancelled !== (!!order.cancelledAt && order.cancelledAt <= range.at)) throw cannotVerify();
     trade.ordered = sumMoney([order.payableAmount.toNumber()]);
     trade.cancelled = item.cancelled;
+    // 变更收据可独立重放，即使当前资产分配已不能代表截止时的分配。
+    trade.reductions = reductions ? reductions.get(orderId) ?? [] : null;
     // 后续履约改变了当前订单时，无从恢复当时的资产分配，不得把今天的明细倒填进历史。
     if (order.updatedAt > range.at) { trade.gaps.push("order_changed_after_cutoff"); continue; }
     const facts = await core.orderAssetAccounting(tenantId, orderId, tx);

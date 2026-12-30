@@ -7,6 +7,8 @@ import type { RentalIndustryEntitlement } from "./industry-entitlements";
 import { cycleClock, cycleQuote, type CycleSources, type CycleTx } from "./postgres-recurring-source";
 import { CycleAccess, cycleAllowed, cyclePermit, type CycleActor } from "./recurring-rental-access";
 import { cycleBillView, cycleBilling } from "./postgres-recurring-billing";
+import { prepareCycleRenewal } from "./postgres-recurring-renewal";
+import type { RentalCycleRenewalInput, RentalCycleRenewalQuery } from "./recurring-rental";
 import { sumMoney } from "./money";
 import { CycleStore, cycleKey, cycleConflict, checkCyclePlan, cycleSummary, type AgreementRow } from "./postgres-recurring-rental";
 import { partnerCycleSupply } from "./postgres-partner-supply";
@@ -144,6 +146,47 @@ export class RecurringRentalApplication {
       || receipt.agreementId !== input.agreementId || receipt.planHash !== input.planHash) throw cycleConflict();
     return receipt;
   }
+  private async prepareRenewal(tx:CycleTx,actor:CycleActor,input:RentalCycleRenewalQuery) {
+    if (!actor.client) throw new ForbiddenException("请由本人办理续约");
+    const row=await this.store.get(tx,actor,input.agreementId,input);
+    if ("acceptTerms" in input && (row.plan.terms.proration==="whole_period")!==("acceptWholePeriod" in input && input.acceptWholePeriod===true))
+      throw new ConflictException("续约整期收费必须单独确认，折算方式不得变更");
+    const current=await cycleBilling(tx,this.store,actor,row,true);
+    if (current.review && current.review!=="allocation_pending" || current.renewals.length>=366) throw cycleConflict();
+    return prepareCycleRenewal(tx,this.sources,actor,row,input,current.periods.length,this.entitlement);
+  }
+  renewal(actor:CycleActor,input:RentalCycleRenewalQuery) {
+    return this.access.run(actor,async tx=>(await this.prepareRenewal(tx,actor,input)).preview);
+  }
+  renew(actor:CycleActor,input:RentalCycleRenewalInput):Promise<RentalCycleReceipt> {
+    if (!actor.client || input.acceptTerms!==true) throw new ForbiddenException("请由本人明确确认续约");
+    const {tenantId,workspaceId,userId}=actor, {operationId,agreementId,newEndAt}=input;
+    const key=cycleKey(actor,operationId), request={action:"renew",input};
+    return this.access.run(actor,async tx=>{
+      const prior=await this.previous(tx,actor,operationId,request);
+      if (prior) return prior;
+      const {preview,priced,basisHash,supply}=await this.prepareRenewal(tx,actor,input);
+      const {orderId}=preview;
+      if (preview.previewHash!==input.previewHash) throw cycleConflict();
+      const result=await this.sources.foundation.idempotent.executeInTransaction({tenantId,orderId,action:"order.extend",key,
+        fallbackKey:key,request:{orderId,newEndAt,services:[]},replay:async()=>undefined,
+        run:async()=>{
+          // 同一次订单锁内使用刚核定的价格和原动作；既不模拟支付，也不把待补款的申请视为已预占。
+          const applied=await this.sources.primary.core.requestOrderExtension(tenantId,orderId,priced,
+            {idempotencyKey:key,operator:"client:"+userId},tx);
+          await this.sources.primary.business.synchronizeExtensionCoupon(tenantId,applied.extension,tx);
+          return applied;
+        }},tx);
+      const {extension}=result.result, at=await cycleClock(tx);
+      if (extension.tenantId!==tenantId || extension.workspaceId!==workspaceId || extension.orderId!==orderId
+        || extension.idempotencyKey!==key || extension.status!==(priced.paymentRequired?"pending_payment":"effective")
+        || extension.newEndAt!==newEndAt || extension.originalEndAt!==preview.originalEndAt || extension.serviceSnapshots?.length
+        || at.getTime()>=Date.parse(preview.originalEndAt)) throw cycleConflict();
+      return this.store.record(tx,actor,request,{state:"committed",action:"renew",agreementId,operationId,orderId,
+        revision:input.revision+1,planHash:input.planHash,extensionId:extension.id,extensionState:priced.paymentRequired?"pending_payment":"effective",
+        occurredAt:at.toISOString()},{input,preview,basisHash,supply},async()=>{});
+    },false,true);
+  }
   detail(actor: CycleActor, id: string): Promise<RentalCycleAgreement> {
     return this.access.run(actor,async tx => {
       const row = await this.store.get(tx,actor,id);
@@ -154,6 +197,7 @@ export class RecurringRentalApplication {
       const financial = !!actor.client || actor.permissions.some(p=>["*","rental-os:finance:view"].includes(p));
       if (financial) view.funding=state.funding;
       view.confirmedAt=row.confirmedAt?.toISOString(); view.orderStatus=state.orderStatus;
+      view.renewals=state.renewals;
       if (financial || state.review==="original_changed" || state.review==="original_cancelled") view.review=state.review;
       if (cycleAllowed(actor,CYCLE_RECONCILE)) view.sources=[...state.sources.values()];
       view.bills=state.issued.map(b=>{
@@ -161,7 +205,7 @@ export class RecurringRentalApplication {
         if (financial) return bill;
         return {...bill,allocations:[],collected:null,refunded:null,unpaid:null,overdue:null,collection:"unknown" as const};
       });
-      const next=row.plan.periods[state.issued.length];
+      const next=state.periods[state.issued.length];
       if (next && Date.parse(next.issueAt)<=at.getTime() && cycleAllowed(actor,CYCLE_BILL)
         && state.review!=="original_changed" && state.review!=="original_cancelled") view.nextIssue=next.sequence;
       return view;
@@ -176,7 +220,7 @@ export class RecurringRentalApplication {
       const row=await this.store.get(tx,actor,input.agreementId,input);
       const state=await cycleBilling(tx,this.store,actor,row,true);
       if (state.review==="original_changed" || state.review==="original_cancelled") throw cycleConflict();
-      const at=await cycleClock(tx), p=row.plan.periods[state.issued.length];
+      const at=await cycleClock(tx), p=state.periods[state.issued.length];
       if (!p || p.sequence!==input.sequence || Date.parse(p.issueAt)>at.getTime()) throw new ConflictException("未到出账时点或期次已变化");
       const id=randomUUID(), revision=row.revision+1;
       return this.store.record(tx,actor,request,{state:"committed",action:"issue",operationId:input.operationId,

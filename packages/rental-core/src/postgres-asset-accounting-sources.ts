@@ -14,6 +14,7 @@ import type { ReceiptCostFields, ReceiptCostRecord, SerializedAcquisitionCost } 
 import type { WorkCostRecord } from "./work-order-costs";
 import type { OperatingLotCosts } from "./operating-lot-costs";
 import { readExitHandovers, readExitHandoversByTarget } from "./postgres-asset-exit-storage";
+import type { PartnerCostBasis } from "./postgres-partner-costs";
 import { businessDateKey } from "./business-day";
 import { sumMoney } from "./money";
 import { requestFingerprint } from "./postgres-idempotency";
@@ -171,8 +172,11 @@ export async function accountingSources<Tx extends RentalCoreFactTransaction>(tx
   const exits = prepared ? prepared.exits : await readExitHandovers(tx, scope, observedAt);
   let remaining = quantity;
   const handovers = exits.map(({ exitId, revision, originalQuantity, quantity: count, remainingQuantity, handedOverAt, recordedAt, record, cash }) => {
+    // 单件实物退役、报损或交回时允许尚未补齐经营币种。无金额的交接只终止在册，补录不改变原件。
+    const physicalOnly = single && record.fields.type !== "sell" && record.source.currency === null
+      && !record.fields.sale && !record.funds && !cash.length;
     if (restructuredAt || originalQuantity !== quantity || count > remaining || remaining - count !== remainingQuantity
-      || record.source.currency !== currency || record.source.itemGroupId !== itemGroupId || record.source.unit !== unit
+      || (!physicalOnly && record.source.currency !== currency) || record.source.itemGroupId !== itemGroupId || record.source.unit !== unit
       || activatedAt && Date.parse(handedOverAt) < Date.parse(activatedAt)) throw invalid();
     remaining = remainingQuantity;
     revisions.push(requestFingerprint({ record, cash }));
@@ -194,7 +198,7 @@ export async function accountingSources<Tx extends RentalCoreFactTransaction>(tx
   revisions.push(...gapSources.map(source => source.revision), requestFingerprint(gapLifetime), requestFingerprint(locationsBySource));
   await reader?.current();
   return { currency, itemGroupId, locationId, label, owner, unit, quantity, activatedAt, exitedAt, entries, inheritedPayments, lotCostBasis,
-    rentPeriods, conflictingLotSnapshots: prepared?.lot?.conflictingSnapshots,
+    rentPeriods, partnerCosts: null as PartnerCostBasis | null, conflictingLotSnapshots: prepared?.lot?.conflictingSnapshots,
     handovers, restructuredAt, gaps, gapSources, gapLifetime, revisions, costs: [...costs.values()], sourceLocations: locationsBySource };
 }
 

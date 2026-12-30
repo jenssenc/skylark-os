@@ -1,18 +1,45 @@
 /** 个人按原空间查周期协议并确认原版本，资金办理仍回原订单。隐藏和失权撤去旧投影。 */
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Link, useLocation, useNavigate, useSearchParams } from "react-router-dom";
-import type { RentalCycleAgreement, RentalCyclePage, RentalCycleReceipt } from "@rental-os/rental-core/clients/website";
+import type { RentalCycleAgreement, RentalCyclePage, RentalCycleReceipt, RentalCycleRenewalPreview } from "@rental-os/rental-core/clients/website";
 import { useAuth } from "../AuthContext";
 import { useSite } from "../SiteContext";
 import { orderPath, PersonalWorkspace } from "../components/PersonalWorkspace";
 import { AuthError, captureCustomerHostSession, cycleApi } from "../data/authClient";
 import { knownMoney } from "../data/money";
 import { validId } from "../waitlist/entry";
-import { CycleDetails } from "./CycleDetails";
+import { readTime } from "../waitlist/DemandEditor";
+import { cycleDate, CycleDetails, RenewalTerms } from "./CycleDetails";
 import { cycleLoginPath } from "./entry";
 import { useCycleConfirmation } from "./useCycleConfirmation";
 import "../waitlist/waitlist.css";
 type Owner = NonNullable<ReturnType<typeof captureCustomerHostSession>>;
+
+// 只按原申请已经生效的期限续办。缺历史、待补款或原账待核时，先回原单。
+function renewableThrough(view?: RentalCycleAgreement) {
+  if (view?.status !== "active" || !validId(view.orderId) || !Array.isArray(view.renewals)
+    || view.review && view.review !== "allocation_pending" || view.funding?.pending !== false) return;
+  let end = view.plan.endAt;
+  for (const item of view.renewals) {
+    if (item.agreementId !== view.agreementId || item.orderId !== view.orderId || item.originalEndAt !== end) return;
+    if (item.status === "effective" && item.effectiveAt) end = item.newEndAt;
+    else if (item.status !== "cancelled" && item.status !== "expired") return;
+  }
+  return end;
+}
+
+async function previewRenewal(view: RentalCycleAgreement, newEndAt: string) {
+  const query = { agreementId: view.agreementId, revision: view.revision, planHash: view.planHash, newEndAt };
+  const result = await cycleApi.renewal(query);
+  if (result.agreementId !== query.agreementId || result.revision !== query.revision || result.planHash !== query.planHash
+    || result.orderId !== view.orderId || result.currency !== view.currency || result.originalEndAt !== renewableThrough(view)
+    || result.newEndAt !== newEndAt || !(Date.parse(result.newEndAt) > Date.parse(result.originalEndAt))
+    || !/^[a-f0-9]{64}$/u.test(result.previewHash) || typeof result.paymentRequired !== "boolean"
+    || ![result.rentalAmount, result.payableAmount, result.depositDelta, result.preAuthDelta].every(Number.isFinite)
+    || !result.periods?.length || result.periods[0].startAt !== result.originalEndAt
+    || result.periods[result.periods.length - 1].endAt !== newEndAt) throw new Error("cycle_scope");
+  return result;
+}
 
 export function PersonalCycles() {
   const { session } = useAuth(), { tenantCode, href, language } = useSite();
@@ -32,12 +59,17 @@ function Agreements({ owner }: { owner: Owner }) {
   const [view, setView] = useState<RentalCycleAgreement>(), [list, setList] = useState<RentalCyclePage>();
   const [loading, setLoading] = useState(false), [error, setError] = useState(""), [revision, update] = useState(0);
   const [accepted, setAccepted] = useState(false), [wholePeriod, setWholePeriod] = useState(false), [expired, setExpired] = useState(false);
+  const [proposed, setProposed] = useState(""), [offer, setOffer] = useState<RentalCycleRenewalPreview>();
+  const resetOffer = () => { setOffer(undefined); setAccepted(false); setWholePeriod(false); };
   const lifetime = useRef({ active: false, generation: 0 }), currentView = useRef(view);
   currentView.current = view;
   const command = useCycleConfirmation(owner);
   useLayoutEffect(() => { lifetime.current.active = true; return () => { lifetime.current.active = false; lifetime.current.generation++; }; }, []);
   const current = (generation: number) => lifetime.current.active && generation === lifetime.current.generation && owner.current() && !document.hidden;
-  const clear = () => { lifetime.current.generation++; currentView.current = undefined; setView(undefined); setList(undefined); setAccepted(false); setWholePeriod(false); setLoading(false); };
+  const clear = () => {
+    lifetime.current.generation++; currentView.current = undefined;
+    setView(undefined); setList(undefined); setProposed(""); resetOffer(); setLoading(false);
+  };
   const fail = (failure: unknown) => {
     if (failure instanceof AuthError && [401, 403].includes(failure.status)) clear();
     setError(command.pending || failure instanceof Error && failure.message === "cycle_original"
@@ -74,15 +106,20 @@ function Agreements({ owner }: { owner: Owner }) {
     void read().catch(failure => { if (current(generation)) fail(failure); }).finally(() => { if (current(generation)) setLoading(false); });
     return () => { if (lifetime.current.generation === generation) lifetime.current.generation++; };
   }, [agreementId, page, revision]);
-  const deadline = view ? Math.min(Date.parse(view.plan.expiresAt), Date.parse(view.plan.startAt)) : NaN;
+  const through = renewableThrough(view);
+  const deadline = view?.status === "draft" ? Math.min(Date.parse(view.plan.expiresAt), Date.parse(view.plan.startAt)) : Date.parse(through ?? "");
   useEffect(() => {
-    const remaining = deadline - Date.now();
-    setExpired(!Number.isFinite(remaining) || remaining <= 0);
-    if (!(remaining > 0)) return;
-    const timer = window.setTimeout(() => { setExpired(Date.now() >= deadline); setAccepted(false); }, Math.min(remaining, 2147483647));
+    let timer: number | undefined;
+    const check = () => {
+      const remaining = deadline - Date.now();
+      setExpired(!(remaining > 0));
+      if (remaining > 0) timer = window.setTimeout(check, Math.min(remaining, 2147483647));
+      else resetOffer();
+    };
+    check();
     return () => window.clearTimeout(timer);
   }, [deadline]);
-  const path = (id?: string, nextPage = 1) => {
+  const path = (id?: string, nextPage = Number.isSafeInteger(page) && page > 0 && page <= 100000 ? page : 1) => {
     const query = new URLSearchParams({ section: "cycles", service: owner.workspaceCode });
     if (id) query.set("agreementId", id);
     if (nextPage > 1) query.set("page", String(nextPage));
@@ -97,7 +134,7 @@ function Agreements({ owner }: { owner: Owner }) {
       || command.blocked || !current(generation) || original.plan.terms.proration === "whole_period" && !wholePeriod) return;
     setError("");
     try {
-      complete(await command.run({ view: original, wholePeriod, prepare: async () => {
+      const result = await command.run({ view: original, wholePeriod, prepare: async () => {
         const latest = await cycleApi.detail(original.agreementId);
         if (!current(generation) || currentView.current !== original) return false;
         if (latest.agreementId !== original.agreementId || latest.revision !== original.revision || latest.planHash !== original.planHash
@@ -108,10 +145,47 @@ function Agreements({ owner }: { owner: Owner }) {
           return false;
         }
         return true;
-      } }));
+      } }, () => current(generation) && currentView.current === original);
+      if (current(generation)) complete(result);
     } catch (failure) { if (current(generation)) fail(failure); }
   };
   const disabled = command.busy || !!command.pending || command.blocked || loading;
+  const preview = async () => {
+    const generation = lifetime.current.generation;
+    if (disabled || !view || !through || !current(generation) || !(deadline > Date.now())) return;
+    resetOffer(); setError("");
+    let newEndAt: string;
+    try { newEndAt = readTime(proposed, view.plan.timeZone); } catch {
+      setError(en ? "Enter an unambiguous time in the business time zone." : "请按营业时区选择唯一、有效的归还时间。"); return;
+    }
+    if (!(Date.parse(newEndAt) > deadline)) {
+      setError(en ? "Choose a time after the current end." : "续约时间须晚于当前到期时间。"); return;
+    }
+    setLoading(true);
+    try {
+      const result = await previewRenewal(view, newEndAt);
+      if (current(generation) && currentView.current === view && deadline > Date.now()) setOffer(result);
+    } catch (failure) { if (current(generation)) fail(failure); }
+    finally { if (current(generation)) setLoading(false); }
+  };
+  const renew = async () => {
+    const generation = lifetime.current.generation;
+    const live = () => current(generation) && currentView.current === view;
+    if (!live() || disabled || !view || !offer || !accepted || !through || !(deadline > Date.now())
+      || view.plan.terms.proration === "whole_period" && !wholePeriod) return;
+    setError("");
+    try {
+      const result = await command.run({ view, wholePeriod, renewal: offer, prepare: async () => {
+        const latest = await previewRenewal(view, offer.newEndAt);
+        if (!live()) return false;
+        if (latest.previewHash !== offer.previewHash || !(deadline > Date.now())) {
+          resetOffer(); setError(en ? "The renewal changed. Preview it again." : "续约依据已变化，请重新试算并确认。"); return false;
+        }
+        return true;
+      } }, live);
+      if (live()) complete(result);
+    } catch (failure) { if (live()) { resetOffer(); fail(failure); } }
+  };
   return <div className="personal-waitlist">
     <div className="wait-actions">
       {agreementId && <Link className="button button-outline" to={path()}>{en ? "Agreement directory" : "协议目录"}</Link>}
@@ -122,7 +196,7 @@ function Agreements({ owner }: { owner: Owner }) {
       <p>{command.pending.operationId} · {command.pending.agreementId}</p>
       <button type="button" className="button button-dark" disabled={command.busy} onClick={() => {
         const generation = lifetime.current.generation; setError("");
-        void command.run().then(result => { if (current(generation)) complete(result); }).catch(failure => { if (current(generation)) fail(failure); });
+        void command.run(undefined, () => current(generation)).then(result => { if (current(generation)) complete(result); }).catch(failure => { if (current(generation)) fail(failure); });
       }}>{en ? "Check original result" : "核对原结果"}</button>
     </section>}
     {error && <p role="alert">{error}</p>}
@@ -130,6 +204,23 @@ function Agreements({ owner }: { owner: Owner }) {
     {view && <>
       <CycleDetails view={view} />
       {view.orderId && validId(view.orderId) && <Link className="button button-dark" to={href(orderPath(view.orderId, owner.workspaceCode))}>{en ? "Original order and payments" : "核对原订单与付款"}</Link>}
+      {through && !expired && <section className="wait-item">
+        <h3>{en ? "Request a renewal" : "申请续约"}</h3>
+        <p>{en ? "Current end" : "当前到期"} · {cycleDate(through, view.plan.timeZone, en)} · {view.plan.timeZone}</p>
+        <label>{en ? "Requested return time" : "申请归还时间"}<input type="datetime-local" step="1" disabled={disabled} value={proposed}
+          onChange={event => { resetOffer(); setProposed(event.target.value); setError(""); }} /></label>
+        <button type="button" className="button button-outline" disabled={disabled || !proposed} onClick={() => void preview()}>{en ? "Preview renewal" : "试算续约"}</button>
+        {offer && <>
+          <RenewalTerms offer={offer} zone={view.plan.timeZone} />
+          <p role="status">{offer.paymentRequired ? (en ? "Payment is required. Check activation on the original order after paying." : "本次需要补款，付款后请回原单核对生效结果。")
+            : (en ? "No additional payment requested. Check the original result after confirmation." : "本次试算无需补款，确认后请核对原申请结果。")}</p>
+          <label className="wait-check"><input type="checkbox" checked={accepted} disabled={disabled} onChange={event => setAccepted(event.target.checked)} />{en ? "I accept these renewal dates, charges and original agreement terms." : "我接受本次续约时段、费用与原协议条款。"}</label>
+          {view.plan.terms.proration === "whole_period" && <label className="wait-check"><input type="checkbox" checked={wholePeriod} disabled={disabled} onChange={event => setWholePeriod(event.target.checked)} />{en ? "I accept whole-period charges for partial periods." : "我明确接受不足整期也按整期收费。"}</label>}
+          <button type="button" className="button button-dark" disabled={disabled || !accepted || view.plan.terms.proration === "whole_period" && !wholePeriod}
+            onClick={() => void renew()}>{en ? "Confirm renewal request" : "确认续约申请"}</button>
+        </>}
+      </section>}
+      {through && expired && <p role="status">{en ? "The renewal window closed. Check the original order." : "续约办理时点已过，请核对原订单。"}</p>}
       {view.status === "draft" && !view.orderId && <section className="wait-item">
         <p>{en ? "Confirmation rechecks the original quote, eligibility and resources and creates the original rental order." : "确认时重新核对原报价、资格和资源，并沿原流程建立租赁订单。"}</p>
         {expired ? <p role="status">{en ? "The original confirmation deadline passed. Ask the store to review the original quote." : "原办理截止已过，请联系门店重新核对原报价。"}</p> : <>

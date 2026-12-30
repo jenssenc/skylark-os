@@ -11,9 +11,10 @@ import { RENTAL_APPLICATION_JOB_DESCRIPTORS, type RentalApplicationWorkerAuthori
 import { resolveUserBusinessLocationScope } from "./business-location-scope";
 import { RENTAL_CORE_ID } from "./core-identity";
 import { RENTAL_INDUSTRY_FEATURES, type RentalIndustryEntitlement } from "./industry-entitlements";
+import { readRentalFulfillmentAdmission } from "./postgres-fulfillment-admission";
 import { confirmedWaitDispatch, effectiveStatus, WaitStore, waitNoticeObservation, waitRow } from "./postgres-waitlist";
 import { batchReceipt, WaitRead } from "./postgres-waitlist-read";
-import { scanWaitlist, waitSupplyUnchanged } from "./postgres-waitlist-scan";
+import { scanWaitlist, waitSupplyUnchanged, type WaitNoticeBasis } from "./postgres-waitlist-scan";
 import { lockWaitApprover, WaitAuthority, waitCustomer, type WaitActor, type WaitTx } from "./waitlist-authority";
 import { lockWaitSpecifications, matchInput, WaitTrade, waitSameCandidate } from "./waitlist-trade";
 import { createWaitlistMatcher } from "./waitlist-matching";
@@ -63,7 +64,7 @@ export function createWaitlistApplication(input: Sources, entitlement: RentalInd
         // 再核停新、部署、租期和绑定；不能在配置读取期间把执行器换成另一作业。
         await authority.assertParentCurrent({ ...scope, ...scan, jobId: scan.id }, tx);
         const [entry] = await tx.$queryRaw<Array<{ intentId: string; customerId: string; revision: number; approvedBy: string; supply: number; observedAt: Date; expiresAt: Date; expired: boolean;
-          result: WaitlistMatch & { priceSequence?: number; carrierDigest?: string | null; approvalKey?: unknown }; previewSource: string; present: boolean; policy: unknown; providerTemplateCode: string;
+          result: WaitlistMatch & WaitNoticeBasis & { priceSequence?: number; approvalKey?: unknown }; previewSource: string; present: boolean; policy: unknown; providerTemplateCode: string;
           body: string; variableSchema: Record<string,unknown> }>>(sql`
           SELECT p."intentId",p."customerId",p.revision,p."approvedBy",p.supply,p."expiresAt",o."observedAt",o.result,p."previewSource",t."providerTemplateCode",t.body,t."variableSchema",
             p."expiresAt"<=(clock_timestamp() AT TIME ZONE 'UTC') AS expired,
@@ -123,10 +124,16 @@ export function createWaitlistApplication(input: Sources, entitlement: RentalInd
           || typeof variables !== "object" || Array.isArray(variables)) return "invalid_source";
         const specifications = await lockWaitSpecifications(tx,primary.core,scope);
         try {
-          // 只核原通知已选方案的规格；作业不调用客户报价，不改选或续期。
+          // 原经营主体可独立停用。复用报价的取还准入，不能仅凭更新时间或仍在售的商品放行。
+          const { fulfillmentLocationId, fulfillmentMode, returnLocationId } = candidate.request;
+          await readRentalFulfillmentAdmission(tx,tenantId,workspaceId,[
+            { locationId: fulfillmentLocationId, capability: ["delivery", "onsite_delivery"].includes(fulfillmentMode) ? "delivery" : "pickup",
+              partner: fulfillmentMode === "partner_pickup_return" },
+            { locationId: returnLocationId ?? fulfillmentLocationId, capability: "return" }
+          ]);
           specifications(matchInput(row),candidate,Math.min(entry.expiresAt.getTime(),Date.parse(candidate.expiresAt)));
         } catch (error) {
-          // 此处只有纯内容比较。明确规格变更退回确认；读库缺证/未知仍抛出并回滚原事务，保留待核任务。
+          // 只处理原履约或规格明确拒绝。数据库异常由原事务回滚，保留待核任务。
           if (error instanceof ConflictException) return "supply_changed";
           throw error;
         }
@@ -163,7 +170,7 @@ export function createWaitlistApplication(input: Sources, entitlement: RentalInd
         if (!await waitFrequency(tx, row, policy, id)) return "frequency_limited";
         // 作业无权冒充客户试算；若队列等待期间依据已变化，必须回到真实受权预览。
         if (!await waitPriceCurrent(tx, scope, entry.result)
-          || !await waitSupplyUnchanged(tx, row, candidate, entry.result.carrierDigest)) return "supply_changed";
+          || !await waitSupplyUnchanged(tx, row, candidate, entry.result, access)) return "supply_changed";
         await integrations.integrations.assertEnabledInTransaction(tx, tenantId, "sms", sms.provider, { requireDefault: true });
         const selected = await tx.tenantIntegrationConfig.findFirst({ where: { id: sms.id, tenantId, updatedAt: sms.updatedAt,
           capability: "sms", provider: sms.provider, enabled: true, isDefault: true }, select: { id: true } });

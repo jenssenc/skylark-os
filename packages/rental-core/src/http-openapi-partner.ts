@@ -2,7 +2,7 @@
 import { arrayOf, objectOf, queryParam, type ContractOperation, type SchemaObject } from "./http-openapi-contract";
 import { ASSET_PROFILE_ID_PATTERN, ASSET_PROFILE_OPERATION_PATTERN } from "./asset-operating-profile";
 import { RENTAL_CURRENCY_CODES, RENTAL_FULFILLMENT_MODES } from "./contracts";
-import { PARTNER_ACTIONS, PARTNER_DEDUCTIONS, PARTNER_EXIT_TYPES, PARTNER_STATUSES, PARTNER_VIEW, PARTNER_SETTLE,
+import { PARTNER_ACTIONS, PARTNER_DEDUCTIONS, PARTNER_EXIT_TYPES, PARTNER_STATUSES, PARTNER_PAYMENT_STATES, PARTNER_VIEW, PARTNER_SETTLE,
   PARTNER_PAY, PARTNER_WRITE_CODES, type PartnerAction, type PartnerAgreement, type PartnerPreview,
   type PartnerReceipt, type PartnerSettlement, type PartnerTerms } from "./partner-assets";
 
@@ -37,7 +37,8 @@ const handover = { exitId: uuid, exitRevision: revision, quantity, condition: te
   attachmentReferences: { ...arrayOf(text(200)), maxItems: 30, uniqueItems: true } };
 const visibleTerms = obj({ ...terms, fee: nullable(fee) });
 const account = { beneficiary: text(200), accountReference: id, accountLastFour: { type: "string", pattern: "^[0-9]{4}$" }, verifiedAt: at };
-const payment = { reference: text(200), amount: { ...money, minimum: 0.01 }, occurredAt: at, currency };
+const allocations = { ...arrayOf(obj({ lineId: uuid, amount: { ...money, minimum: 0.01 } })), minItems: 1, maxItems: 1000 };
+const payment = { reference: text(200), amount: { ...money, minimum: 0.01 }, occurredAt: at, currency, allocations };
 const payee = { channel: text(100), beneficiary: text(200), accountRevision: revision };
 const bill = { settlementId: uuid }, dispute = { ...bill, lineId: uuid };
 const variants = {
@@ -61,13 +62,16 @@ const preview = { month, currency, zone: text(100), termsRevision: revision, lin
 } satisfies Record<keyof PartnerPreview, SchemaObject>;
 const settlement = obj({ ...preview, id: uuid, status: values("reconciling", "submitted", "confirmed", "superseded"),
   confirmedAt: nullable(at), accountRevision: nullable(revision), paid: nullable(amount), outstanding: nullable(amount),
+  paymentStatus: nullable(values(...PARTNER_PAYMENT_STATES)),
   lines: arrayOf(obj({ ...line, id: uuid, confirmed: bool, disputed: bool })), payments: arrayOf(obj({ ...payment, ...payee, id: uuid,
     action: values("pay", "reverse_payment"), paymentId: nullable(uuid), recordedAt: at, evidenceReference }))
 } satisfies Record<keyof PartnerSettlement, SchemaObject>);
 const key = { id: uuid, operationId, action };
 export const PARTNER_SCHEMAS: Record<string, SchemaObject> = {
-  PartnerCommand: { oneOf: PARTNER_ACTIONS.map(name => obj({ action: values(name), operationId, expectedRevision: revision,
-    reason, confirmed: yes, evidenceReference, ...variants[name] })) },
+  PartnerCommand: { oneOf: PARTNER_ACTIONS.map(name => {
+    const fields = { action: values(name), operationId, expectedRevision: revision, reason, confirmed: yes, evidenceReference, ...variants[name] };
+    return objectOf(fields, Object.keys(fields).filter(key => key !== "allocations"), false);
+  }) },
   PartnerOperation: { oneOf: [obj({ status: values("unknown") }),
     obj({ ...key, status: values("committed"), revision, eventId: uuid, recordedAt: at }),
     obj({ ...key, status: values("rejected"), expectedRevision: count, message: { type: "string" } })] },

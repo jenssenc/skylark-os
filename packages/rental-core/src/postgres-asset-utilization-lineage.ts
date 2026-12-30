@@ -63,7 +63,7 @@ function validTransition(node: Node, nodes: Map<string, Node>) {
   catch { return false; }
 }
 
-export async function verifiedLotHistory(tx: RentalCoreFactTransaction, { tenantId, workspaceId }: UtilizationSourceScope,
+export async function verifiedLotHistory(tx: RentalCoreFactTransaction, { tenantId, workspaceId }: Pick<UtilizationSourceScope, "tenantId" | "workspaceId">,
   lots: OperatingLot[], observe?: AccountingFactObserver) {
   const ids = [...new Set(lots.flatMap(lot => [lot.id, ...lot.childIds]))];
   const limit = 10000;

@@ -5,7 +5,7 @@ import { createRentalStaffCycleApi, type RentalCycleOriginal, type RentalCycleRe
 import { CYCLE_BILL, CYCLE_MANAGE, CYCLE_RECONCILE, CYCLE_VIEW } from "@rental-os/rental-core";
 import { rentalOrderSessionIdentity, rentalOrderSessionScope, useRentalOrderContext } from "./page-context";
 
-export type CycleAction = Exclude<RentalCycleReceipt["action"], "confirm">;
+export type CycleAction = Extract<RentalCycleReceipt["action"], "draft" | "withdraw" | "issue" | "allocate">;
 export type CycleReference = { action: CycleAction; operationId: string; planHash: string;
   agreementId?: string; revision?: number; sequence?: number; billId?: string };
 const actions: CycleAction[] = ["draft", "withdraw", "issue", "allocate"];

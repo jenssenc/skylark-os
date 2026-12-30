@@ -17,11 +17,15 @@ const terms = z.object({
   liability: z.string().trim().min(1).max(2000), termination: z.string().trim().min(1).max(2000), renewal: z.literal("manual")
 }).strict().refine(input => input.issueLeadDays >= input.dueLeadDays, "出账不能晚于约定应付时点") satisfies z.ZodType<RentalCycleTerms>;
 const version = z.object({ operationId: cycleOperation, agreementId: cycleId, revision: z.number().int().min(1).max(2147483647), planHash: cycleHash }).strict();
+const renewal = version.omit({operationId:true}).extend({ newEndAt: z.string().datetime({offset:true})
+  .refine(value=>Number.isFinite(Date.parse(value))).transform(value=>new Date(value).toISOString()) });
 export const cycleInputs = {
   terms,
   draft: z.object({ operationId: cycleOperation, terms, planHash: cycleHash }).strict(),
   withdraw: version.extend({ reason: z.string().trim().min(1).max(500) }),
   confirm: version.extend({ acceptTerms: z.literal(true), acceptWholePeriod: z.literal(true).optional() }),
+  renewal,
+  renew: renewal.extend({operationId:cycleOperation,previewHash:cycleHash,acceptTerms:z.literal(true),acceptWholePeriod:z.literal(true).optional()}),
   issue: version.extend({ sequence: z.number().int().min(1).max(366) }),
   allocate: version.extend({ billId: cycleId, sourceId: cycleId, sourceHash: cycleHash,
     amount: z.number().positive().max(9999999999.99).multipleOf(0.01) }),

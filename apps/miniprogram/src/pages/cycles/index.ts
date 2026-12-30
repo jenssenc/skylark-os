@@ -1,5 +1,5 @@
 /** 本人周期协议只在当前服务读取。确认前重读原版本，切店与旧回包立即失效。 */
-import type { RentalCycleAgreement } from "@rental-os/rental-core/clients/miniprogram";
+import type { RentalCycleAgreement, RentalCycleReceipt, RentalCycleRenewalPreview } from "@rental-os/rental-core/clients/miniprogram";
 import { captureCycle, cycleId, cycles } from "../../api/cycles";
 import { serverNow } from "../../core/clock";
 import { ensureServiceForOrder, resolveOrderService, verifyOrderService } from "../../core/flow";
@@ -7,8 +7,37 @@ import { ApiError } from "../../core/http";
 import { currentService, currentSession, principalVersion, sessionEvents } from "../../core/session";
 import { themeBehavior } from "../../core/theme-behavior";
 import { buildUrl, confirmDialog, navigate, requireSignIn, ROUTES } from "../../core/ui";
-import { cycleMoney, cycleStatuses, presentCycle } from "./presentation";
+import { splitInstant, zonedToInstant, zoneSupported } from "../../core/time";
+import { cycleAt, cycleMoney, cycleStatuses, presentCycle, presentRenewal } from "./presentation";
+
+function renewalEnd(view: RentalCycleAgreement) {
+  if (view.status !== "active" || !cycleId(view.orderId) || !Array.isArray(view.renewals)
+    || view.review && view.review !== "allocation_pending" || view.funding?.pending !== false) return;
+  let end = view.plan.endAt;
+  for (const row of view.renewals) {
+    if (row.agreementId !== view.agreementId || row.orderId !== view.orderId || row.originalEndAt !== end) return;
+    if (row.status === "effective" && row.effectiveAt) end = row.newEndAt;
+    else if (row.status !== "cancelled" && row.status !== "expired") return;
+  }
+  return end;
+}
+
+async function readPreview(view: RentalCycleAgreement, newEndAt: string) {
+  const { agreementId, revision, planHash } = view;
+  const offer = await cycles.renewal({ agreementId, revision, planHash, newEndAt });
+  if (offer.agreementId !== agreementId || offer.revision !== revision || offer.planHash !== planHash || offer.orderId !== view.orderId
+    || offer.currency !== view.currency || offer.originalEndAt !== renewalEnd(view) || offer.newEndAt !== newEndAt
+    || !(Date.parse(offer.originalEndAt) > serverNow()) || !(Date.parse(newEndAt) > Date.parse(offer.originalEndAt))
+    || !/^[a-f0-9]{64}$/.test(offer.previewHash) || typeof offer.paymentRequired !== "boolean"
+    || ![offer.rentalAmount, offer.payableAmount, offer.depositDelta, offer.preAuthDelta].every(Number.isFinite)
+    || !offer.periods?.length || offer.periods[0].startAt !== offer.originalEndAt
+    || offer.periods[offer.periods.length - 1].endAt !== newEndAt) throw new Error("续约试算与原协议不符或办理时间已过，请重新核对原订单。");
+  return offer;
+}
+
 const initial = () => ({ loading: false, busy: false, error: "", pending: "", pendingAgreement: "", switchTo: "", serviceName: "",
+  directory: false, canRenew: false, renewalNote: "", renewalDate: "", renewalTime: "", renewalStart: "", currentEnd: "",
+  offer: null as ReturnType<typeof presentRenewal> | null, requiresPayment: false,
   rows: [] as Array<{ id: string; title: string; text: string }>, detail: null as ReturnType<typeof presentCycle> | null,
   page: 1, pages: 0, orderId: "", canConfirm: false, confirmExpired: false, wholePeriod: false, accepted: false, acceptedWhole: false });
 
@@ -17,6 +46,7 @@ Page({
   query: {} as Record<string, string>, visible: false, generation: 0,
   unsubscribe: undefined as (() => void) | undefined, timer: undefined as ReturnType<typeof setTimeout> | undefined,
   owner: undefined as ReturnType<typeof captureCycle> | undefined, original: undefined as RentalCycleAgreement | undefined,
+  preview: undefined as RentalCycleRenewalPreview | undefined,
   onLoad(query: Record<string, string>) {
     this.query = query;
     this.unsubscribe = sessionEvents.on(event => {
@@ -31,12 +61,18 @@ Page({
   withdraw() {
     this.generation++;
     if (this.timer) clearTimeout(this.timer);
-    this.timer = undefined; this.owner = undefined; this.original = undefined; this.setData(initial());
+    this.timer = undefined; this.owner = undefined; this.original = undefined; this.preview = undefined; this.setData(initial());
   },
   current(generation: number) { return this.visible && generation === this.generation && !!this.owner?.current(); },
   retained() {
-    const pending = this.owner?.pending();
-    this.setData({ pending: pending?.operationId ?? "", pendingAgreement: pending?.agreementId ?? "" });
+    try {
+      const pending = this.owner?.pending();
+      this.setData({ pending: pending?.operationId ?? "", pendingAgreement: pending?.agreementId ?? "" });
+      return true;
+    } catch {
+      this.withdraw(); this.setData({ error: "周期原操作引用无法读取，请保留原记录并恢复本机存储。" });
+      return false;
+    }
   },
   fail(error: unknown) {
     if (error instanceof ApiError && [401, 403].includes(error.status)) { this.withdraw(); this.setData({ error: error.message }); return; }
@@ -54,7 +90,9 @@ Page({
         if (!cycleId(this.query.service)) throw new Error("原服务定位无效");
         this.setData({ switchTo: this.query.service, error: "请核对并切换原服务后查看协议。" }); return;
       }
-      this.owner = captureCycle(); this.retained(); this.setData({ loading: true, serviceName: currentService()?.name ?? session.serviceCode });
+      this.owner = captureCycle();
+      if (!this.retained()) return;
+      this.setData({ loading: true, serviceName: currentService()?.name ?? session.serviceCode });
       if (!await verifyOrderService(session.serviceCode) || !this.current(generation)) throw new Error("本人服务绑定待核，请重新进入原服务");
       if (this.query.agreementId !== undefined) {
         if (!cycleId(this.query.agreementId)) throw new Error("周期协议原编号无效");
@@ -71,7 +109,7 @@ Page({
         if (!this.current(generation)) return;
         if (list.page !== page || list.pageSize !== 20 || !Number.isSafeInteger(list.total) || list.total < 0
           || !Array.isArray(list.items) || new Set(list.items.map(row => row.agreementId)).size !== list.items.length) throw new Error("周期协议目录不符，请重新读取");
-        this.setData({ rows: list.items.map(row => ({ id: row.agreementId, title: cycleStatuses[row.status],
+        this.setData({ directory: true, rows: list.items.map(row => ({ id: row.agreementId, title: cycleStatuses[row.status],
           text: row.agreementId + "\n" + row.startAt + " 至 " + row.endAt + "\n" + cycleMoney(row.rent, row.currency) })), page, pages: Math.ceil(list.total / list.pageSize) });
       }
     } catch (error) { if (this.visible && generation === this.generation) this.fail(error); }
@@ -80,26 +118,69 @@ Page({
   deadline() {
     if (this.timer) clearTimeout(this.timer);
     const original = this.original, generation = this.generation;
-    const deadline = original && Math.min(Date.parse(original.plan.expiresAt), Date.parse(original.plan.startAt));
+    if (!original) return;
+    const end = renewalEnd(original), zone = original.plan.timeZone;
+    const deadline = end ? Date.parse(end) : Math.min(Date.parse(original.plan.expiresAt), Date.parse(original.plan.startAt));
     const remaining = deadline ? deadline - serverNow() : NaN;
     const canConfirm = original?.status === "draft" && !original.orderId && remaining > 0;
-    this.setData({ canConfirm, confirmExpired: original?.status === "draft" && !original.orderId && !(remaining > 0) });
-    if (canConfirm) this.timer = setTimeout(() => { if (this.current(generation) && this.original === original) {
-      this.setData({ accepted: false }); this.deadline();
-    } }, Math.min(remaining, 2147483647));
+    const canRenew = !!end && remaining > 0 && zoneSupported(zone);
+    this.setData({ canConfirm, confirmExpired: original.status === "draft" && !original.orderId && !(remaining > 0), canRenew,
+      currentEnd: end ? cycleAt(end, zone) + " · " + zone : "", renewalStart: end && canRenew ? splitInstant(end, zone).date : "",
+      renewalNote: !end || canRenew ? "" : remaining > 0 ? "设备无法核实营业时区，请使用官网办理。" : "续约办理时点已过，请核对原订单。" });
+    if (canConfirm || canRenew) this.timer = setTimeout(() => {
+      if (!this.current(generation) || this.original !== original) return;
+      if (serverNow() >= deadline) this.clearPreview();
+      this.deadline();
+    }, Math.min(remaining, 2147483647));
+  },
+  clearPreview() {
+    this.preview = undefined;
+    this.setData({ offer: null, requiresPayment: false, accepted: false, acceptedWhole: false });
+  },
+  onTime(event: WechatMiniprogram.PickerChange) {
+    if (!this.current(this.generation) || this.data.busy || this.data.pending || !this.data.canRenew) return;
+    this.clearPreview();
+    if (event.currentTarget.dataset.field === "date") this.setData({ renewalDate: String(event.detail.value) });
+    else if (event.currentTarget.dataset.field === "time") this.setData({ renewalTime: String(event.detail.value) });
+  },
+  async onPreview() {
+    const original = this.original, generation = this.generation;
+    if (!original || !this.current(generation) || !this.data.canRenew || this.data.busy || this.data.pending) return;
+    this.clearPreview(); this.setData({ busy: true, error: "" });
+    try {
+      const end = renewalEnd(original), zone = original.plan.timeZone;
+      if (!end || !zoneSupported(zone)) throw new Error("请核对当前到期时间和营业时区");
+      const newEndAt = zonedToInstant(this.data.renewalDate, this.data.renewalTime, zone);
+      if (!(Date.parse(newEndAt) > Date.parse(end))) throw new Error("续约时间须晚于当前到期时间");
+      const offer = await readPreview(original, newEndAt);
+      if (!this.current(generation) || this.original !== original || !this.data.canRenew) return;
+      this.preview = offer;
+      this.setData({ offer: presentRenewal(offer, zone), requiresPayment: offer.paymentRequired });
+    } catch (error) { if (this.current(generation)) this.fail(error); }
+    finally { if (this.current(generation)) this.setData({ busy: false }); }
   },
   onAccept(event: WechatMiniprogram.CheckboxGroupChange) {
     if (this.data.busy || this.data.pending || !this.current(this.generation)) return;
     this.setData({ accepted: event.detail.value.includes("terms"), acceptedWhole: event.detail.value.includes("whole") });
   },
   async onConfirm() {
-    const original = this.original, owner = this.owner, generation = this.generation;
+    const original = this.original, owner = this.owner, generation = this.generation, renewal = this.preview;
     if (!original || !owner || !this.current(generation) || this.data.busy || this.data.pending || !this.data.accepted
-      || this.data.wholePeriod && !this.data.acceptedWhole || !this.data.canConfirm) return;
-    if (!await confirmDialog({ title: "确认周期协议并建立原订单？", content: "按已核原报价、有限租期和责任条款办理，原流程再次核对资源与资格。", confirmText: "确认协议" })) return;
-    if (!this.current(generation) || this.original !== original) return;
+      || this.data.wholePeriod && !this.data.acceptedWhole || !(renewal ? this.data.canRenew : this.data.canConfirm)) return;
+    const live = () => this.current(generation) && this.original === original;
     this.setData({ busy: true, error: "" });
     try {
+      const approved = await confirmDialog(renewal ? { title: "确认本次续约申请？", content: this.data.offer!.facts + "\n" + original.plan.timeZone, confirmText: "确认续约" }
+        : { title: "确认周期协议并建立原订单？", content: "按已核原报价、有限租期和责任条款办理，原流程再次核对资源与资格。", confirmText: "确认协议" });
+      if (!approved || !live() || this.preview !== renewal || !this.data.accepted || this.data.wholePeriod && !this.data.acceptedWhole) return;
+      if (renewal) {
+        const offer = await readPreview(original, renewal.newEndAt);
+        if (!live() || this.preview !== renewal || !this.data.canRenew) return;
+        if (offer.previewHash !== renewal.previewHash) throw new Error("续约依据已变化，请重新试算并确认。");
+        const result = await owner.run(live, { view: original, wholePeriod: this.data.acceptedWhole, renewal });
+        if (live()) this.complete(result);
+        return;
+      }
       const latest = await cycles.detail(original.agreementId);
       if (!this.current(generation) || this.original !== original) return;
       if (latest.agreementId !== original.agreementId || latest.revision !== original.revision || latest.planHash !== original.planHash
@@ -108,10 +189,14 @@ Page({
         this.original = undefined; this.setData({ detail: null, accepted: false, acceptedWhole: false, canConfirm: false });
         throw new Error("原协议、报价或办理截止已变化，请重新读取并确认。");
       }
-      const result = await owner.run(() => this.current(generation), { view: original, wholePeriod: this.data.acceptedWhole });
+      const result = await owner.run(live, { view: original, wholePeriod: this.data.acceptedWhole });
+      if (live()) this.complete(result);
+    } catch (error) {
       if (!this.current(generation)) return;
-      this.setData({ orderId: result.orderId ?? "", canConfirm: false }); this.retained(); this.onOrder();
-    } catch (error) { if (this.current(generation)) { this.fail(error); if (this.current(generation)) this.retained(); } }
+      if (renewal) this.clearPreview();
+      this.fail(error);
+      if (this.current(generation)) this.retained();
+    }
     finally { if (this.current(generation)) this.setData({ busy: false }); }
   },
   async onOriginal() {
@@ -121,12 +206,19 @@ Page({
     try {
       const result = await owner.run(() => this.current(generation), undefined, expected);
       if (!this.current(generation)) return;
-      this.setData({ orderId: result.orderId ?? "", canConfirm: false }); this.retained(); this.onOrder();
+      this.complete(result);
     } catch (error) { if (this.current(generation)) this.fail(error); }
     finally { if (this.current(generation)) this.setData({ busy: false }); }
   },
+  complete(result: RentalCycleReceipt) {
+    if (!cycleId(result.orderId)) return;
+    // 从目录或另一份协议核回原操作时，只跳该收据对应的订单。
+    this.withdraw();
+    navigate(buildUrl(ROUTES.order, { id: result.orderId, service: currentSession()?.serviceCode }));
+  },
   onOrder() {
-    if (this.current(this.generation) && cycleId(this.data.orderId)) navigate(buildUrl(ROUTES.order, { id: this.data.orderId, service: currentSession()?.serviceCode }));
+    if (this.current(this.generation) && !this.data.busy && this.original?.orderId === this.data.orderId && cycleId(this.data.orderId))
+      navigate(buildUrl(ROUTES.order, { id: this.data.orderId, service: currentSession()?.serviceCode }));
   },
   onOpen(event: WechatMiniprogram.TouchEvent) {
     const id = event.currentTarget.dataset.id;

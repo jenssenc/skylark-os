@@ -7,13 +7,14 @@ import type { RentalCoreFactTransaction } from "./core-fact-storage";
 import { assetProfileId } from "./asset-operating-profile";
 import { allocationPickupReceiptSchema } from "./allocation-pickup-evidence";
 import { assetPossession } from "./asset-possession";
-import { readCarrierPossessionEvents } from "./postgres-asset-possession";
+import { conflictingReturn, readAssetReturnDispositions, returnBatchKey } from "./postgres-asset-possession";
+import { carrierEvidence, warehouseReceipt } from "./postgres-asset-utilization-possession";
 import { ASSET_LINEAGE_PAGE_SIZE, type RentalAssetRentalLineageAllocation, type RentalAssetRentalLineageOrder,
   type RentalAssetRentalLineageQuery, type RentalAssetRentalLineageView } from "./asset-rental-lineage";
 
 const instant = z.string().datetime({ offset: true });
 const status = z.enum(["pre_assigned", "locked", "allocated", "picked_up", "consumed", "returned", "released"]);
-const receipt = z.object({ batchId: z.string().min(1).max(191), returnedAt: instant,
+const receipt = z.object({ batchId: returnBatchKey, returnedAt: instant,
   sourceAllocationId: assetProfileId, orderLineId: assetProfileId, quantity: z.literal(1) });
 const allocation = z.object({ id: assetProfileId, orderId: assetProfileId, orderLineId: assetProfileId,
   assetId: assetProfileId.nullish(), itemGroupId: assetProfileId.nullish(), assetNo: z.string().max(191).nullish(),
@@ -31,35 +32,64 @@ const decode = (value: unknown) => { try { return typeof value === "string" ? JS
 const iso = (value: Date) => { if (!(value instanceof Date) || !Number.isFinite(value.getTime())) throw invalid(); return value.toISOString(); };
 
 export async function readAssetRentalLineage(tx: RentalCoreFactTransaction, tenantId: string, workspaceId: string, assetId: string,
-  query: RentalAssetRentalLineageQuery, visibility: Prisma.RentalOrderWhereInput): Promise<RentalAssetRentalLineageView> {
-  // PostgreSQL 17 SQL/JSON path checks the exact assetId inside assignment history arrays.
-  const historyOrderRows = await tx.$queryRaw<Array<{ id: string }>>(sql`
-    SELECT id FROM rental_orders
-    WHERE "tenantId" = ${tenantId} AND "workspaceId" = ${workspaceId}
-      ${query.after ? sql`AND id > ${query.after}` : sql``}
-      AND assignment IS NOT NULL
-      AND (
-        jsonb_path_exists(assignment, '$.history[*].before[*].assetId ? (@ == $id)', jsonb_build_object('id', ${assetId}))
-        OR jsonb_path_exists(assignment, '$.history[*].after[*].assetId ? (@ == $id)', jsonb_build_object('id', ${assetId}))
-      )
-    ORDER BY id ASC LIMIT ${ASSET_LINEAGE_PAGE_SIZE + 1}`);
-  const historyOrderIds = historyOrderRows.map(row => row.id);
-  const parents = await tx.rentalOrder.findMany({ where: { tenantId, workspaceId, AND: [visibility,
+  query: RentalAssetRentalLineageQuery, visibility: Prisma.RentalOrderWhereInput,
+  locations: readonly string[] | undefined): Promise<RentalAssetRentalLineageView> {
+  // 普通订单任一端可见，经营履历还会披露两端的交接。换出旧物的实际接收店也可能与约定归还店不同。
+  const constraints: Prisma.RentalOrderWhereInput[] = [visibility];
+  if (locations !== undefined) {
+    const allowed = [...locations];
+    constraints.push({ fulfillmentLocationId: { in: allowed },
+      OR: [{ returnLocationId: null }, { returnLocationId: { in: allowed } }],
+      stockDispositions: { none: { tenantId, workspaceId, assetId, locationId: { notIn: allowed } } } });
+  }
+  // 历史中被替换的分配不再出现在当前表。按原订单谓词取够可见的下一页标记，隐藏订单不占页额。
+  const historyOrderIds: string[] = [];
+  let cursor = query.after;
+  const batchSize = 100;
+  while (historyOrderIds.length <= ASSET_LINEAGE_PAGE_SIZE) {
+    const candidates: Array<{ id: string }> = await tx.$queryRaw(sql`
+      SELECT id FROM rental_orders
+      WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId}
+        ${cursor ? sql`AND id > ${cursor}` : sql``}
+        AND assignment IS NOT NULL AND (
+          jsonb_path_exists(assignment, '$.history[*].before[*].assetId ? (@ == $id)', jsonb_build_object('id', ${assetId}::text))
+          OR jsonb_path_exists(assignment, '$.history[*].after[*].assetId ? (@ == $id)', jsonb_build_object('id', ${assetId}::text))
+        ) ORDER BY id LIMIT ${batchSize}`);
+    if (!candidates.length) break;
+    const visible = await tx.rentalOrder.findMany({ where: { tenantId, workspaceId, AND: constraints,
+      id: { in: candidates.map(row => row.id) } }, orderBy: { id: "asc" },
+      select: { id: true }, take: ASSET_LINEAGE_PAGE_SIZE + 1 - historyOrderIds.length });
+    historyOrderIds.push(...visible.map(row => row.id));
+    if (candidates.length < batchSize) break;
+    cursor = candidates.at(-1)!.id;
+  }
+  const parents = await tx.rentalOrder.findMany({ where: { tenantId, workspaceId, AND: [...constraints,
     ...(query.after ? [{ id: { gt: query.after } }] : []), { OR: [
       { allocations: { some: { assetId } } },
       ...(historyOrderIds.length ? [{ id: { in: historyOrderIds } }] : [])
     ] }] }, orderBy: { id: "asc" }, take: ASSET_LINEAGE_PAGE_SIZE + 1,
     select: { id: true, tenantId: true, workspaceId: true, orderNo: true, startAt: true, endAt: true,
-      effectiveEndAt: true, actualRentalStartAt: true, fulfillmentMode: true } });
+      effectiveEndAt: true, actualRentalStartAt: true, fulfillmentMode: true,
+      allocations: { where: { assetId }, take: 201, orderBy: { id: "asc" },
+        select: { id: true, orderId: true, orderLineId: true, itemGroupId: true, assetId: true, assetNo: true, quantity: true,
+          status: true, orderLine: { select: { orderId: true } } } } } });
   if (parents.length > ASSET_LINEAGE_PAGE_SIZE + 1) throw invalid();
+  const page = parents.slice(0, ASSET_LINEAGE_PAGE_SIZE);
+  if (page.some(order => order.allocations.length > 200)) throw invalid();
+  const dispositions = await readAssetReturnDispositions(tx, tenantId, workspaceId, page.map(row => row.id),
+    page.flatMap(order => order.allocations.filter(row => row.status === "returned").map(row => row.id)), 200 * page.length);
+  if (!dispositions) throw invalid();
+  const carrierOrders = page.filter(order => order.fulfillmentMode === "carrier_shipping").map(order => order.id);
+  const shipments = await carrierEvidence(tx, {
+    tenantId, workspaceId, locations, orders: { AND: constraints },
+    // 只消费本页获权原单的承运事件。档案读取不授予任何退出原件的读取权。
+    assertExit() { throw invalid(); }
+  }, carrierOrders, Date.now());
   const orders: RentalAssetRentalLineageOrder[] = [];
-  for (const parent of parents.slice(0, ASSET_LINEAGE_PAGE_SIZE)) {
+  for (const parent of page) {
     if (parent.tenantId !== tenantId || parent.workspaceId !== workspaceId || !assetProfileId.safeParse(parent.id).success) throw invalid();
-    const current = await tx.rentalAllocation.findMany({ where: { orderId: parent.id, assetId,
-      order: { tenantId, workspaceId, AND: [visibility] } }, take: 201, orderBy: { id: "asc" },
-      select: { id: true, orderId: true, orderLineId: true, itemGroupId: true, assetId: true, assetNo: true, quantity: true, status: true,
-        orderLine: { select: { orderId: true } } } });
-    if (current.length > 200 || current.some(row => row.orderLine.orderId !== parent.id)) throw invalid();
+    const current = parent.allocations;
+    if (current.some(row => row.orderId !== parent.id || row.orderLine.orderId !== parent.id || row.assetId !== assetId)) throw invalid();
     const sources = await tx.$queryRaw<Array<{ assignment: unknown; available: number | bigint | boolean }>>(sql`
       SELECT CASE WHEN assignment IS NULL OR jsonb_typeof(assignment)='null' OR (jsonb_typeof(assignment)='object' AND OCTET_LENGTH(CAST(assignment AS TEXT))<=1048576)
         THEN assignment ELSE NULL END AS assignment,
@@ -145,13 +175,28 @@ export async function readAssetRentalLineage(tx: RentalCoreFactTransaction, tena
     }
     const isCarrier = parent.fulfillmentMode === "carrier_shipping";
     const carrierRentalStartAt = isCarrier && parent.actualRentalStartAt ? iso(parent.actualRentalStartAt) : null;
-    const shouldReadCarrier = isCarrier && [...byId.values()].some(row => row.pickupReceipt);
-    const carrierEvents = shouldReadCarrier ? await readCarrierPossessionEvents(tx, tenantId, workspaceId, parent.id) : [];
-    if (!carrierEvents) throw invalid();
-    const carrier = isCarrier ? { orderStartAt: carrierRentalStartAt, events: carrierEvents } : undefined;
+    const shipment = shipments.get(parent.id);
+    const carrier = isCarrier ? { orderStartAt: carrierRentalStartAt, events: shipment?.events ?? [] } : undefined;
     orders.push({ orderId: parent.id, orderNo: parent.orderNo, plannedStartAt: iso(parent.startAt),
       plannedEndAt: iso(parent.effectiveEndAt ?? parent.endAt), carrierRentalStartAt,
-      allocations: [...byId.values()].map(row => ({ ...row, possession: assetPossession(row, carrier) })),
+      allocations: [...byId.values()].map(row => {
+        const original = row.current && row.status === "returned" ? dispositions.get(row.id) : undefined;
+        if (conflictingReturn(original, row.returnReceipt)) {
+          // 冲突只归到这次分配，避免一笔实收存疑掩盖同页其余已核交接。
+          return { ...row, returnDisposition: null,
+            possession: { status: "conflict" as const, startAt: null, endAt: null, endSource: null } };
+        }
+        const returnDisposition = original ? { id: original.id, locationId: original.locationId, recordedAt: iso(original.recordedAt) } : null;
+        if (!original || row.returnReceipt) return { ...row, returnDisposition, possession: assetPossession(row, carrier) };
+        // 整单归还以处置键定位该件。承运的实际验收与客户交寄是两个时刻，不能用入账时间代替验收。
+        const receivedAt = isCarrier ? warehouseReceipt(shipment, parent.actualRentalStartAt, original.receivedAt)
+          : original.receivedAt.getTime();
+        if (receivedAt === undefined) return { ...row, returnDisposition, possession: assetPossession(row, carrier) };
+        const returnReceipt = { batchId: original.returnBatchKey, returnedAt: iso(new Date(receivedAt)),
+          sourceAllocationId: row.id, orderLineId: row.orderLineId, quantity: 1 as const };
+        const possession = assetPossession({ ...row, returnReceipt: { ...returnReceipt, batchId: original.id } }, carrier);
+        return { ...row, returnReceipt, returnDisposition, possession };
+      }),
       changes, inspections, unboundInspectionCount });
   }
   return { assetId, after: query.after ?? null, nextAfter: parents.length > ASSET_LINEAGE_PAGE_SIZE ? orders.at(-1)!.orderId : null, orders };

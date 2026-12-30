@@ -220,9 +220,10 @@ export class RentalWorkOrderCostRepository<Tx extends RentalCoreFactTransaction>
     if (order.status !== "completed" || !order.reviewedAt || !order.reviewedBy) throw new ConflictException("成本须关联已验收完成的工单");
     if (order.updatedAt.getTime() !== Date.parse(input.workOrderUpdatedAt) || (before?.revision ?? 0) !== input.expectedRevision)
       throw new ConflictException("工单或成本修订已变化");
-    const source = WorkCostSource.parse({ workOrderId: id, workNo: order.workNo, type: order.type, quantity: order.quantity,
+    const source = WorkCostSource.safeParse({ workOrderId: id, workNo: order.workNo, type: order.type, quantity: order.quantity,
       assetId: order.assetId, itemGroupId: order.itemGroupId, locationId: order.locationId, reviewedAt: order.reviewedAt.toISOString(),
-      reviewedBy: order.reviewedBy, updatedAt: order.updatedAt.toISOString() });
+      reviewedBy: order.reviewedBy, updatedAt: order.updatedAt.toISOString() }).data;
+    if (!source) throw new ConflictException("工单验收来源不完整，请核对原工单");
     if (before && !isDeepStrictEqual(source, before.source)) throw new ConflictException("原工单验收事实已变化");
     const status = nextReceiptCostStatus(action, before?.status);
     if (!status) throw new ConflictException("当前工单成本状态不支持该动作");

@@ -15,6 +15,8 @@ import { frozenFileContentHash } from "@rental-os/platform-contracts/file-conten
 import { ACQUISITION_EVIDENCE_BINDING } from "./acquisition-evidence";
 import type { RentalCoreFactContacts, RentalCoreFactStorage, RentalCoreFactTransaction } from "./core-fact-storage";
 import { lockRentalBusinessTenant } from "./postgres-business-fence";
+import { postgresUtc } from "./postgres-utc";
+import { originalAssetTime } from "./postgres-asset-control-time";
 import { RENTAL_INDUSTRY_FEATURES, requireRentalIndustryEntitlement } from "./industry-entitlements";
 import { readAssetRegistrationSource, readAssetRegistrationSources } from "./postgres-asset-receiving-sources";
 import { OperatingLotRootSchema, type OperatingLotSource } from "./operating-lots";
@@ -46,10 +48,11 @@ export class RentalAssetAcquisitionRepository<Tx extends RentalCoreFactTransacti
     const workspaceId = this.contacts.getRequestWorkspaceId() ?? "", locations = structuredClone(this.contacts.getRequestLocationIds());
     const dataScope = this.contacts.getRequestDataScope(), actor = assertAcquisitionAuthority(identity, tenantId, workspaceId, action);
     const current = async () => {
+      const resolved = await this.contacts.resolveWorkspaceId(tx, tenantId);
       assertAcquisitionAuthority(this.contacts.getRequestIdentity() as Partial<RequestIdentity>, tenantId, workspaceId, action);
       if (!isDeepStrictEqual(identity, this.contacts.getRequestIdentity()) || !isDeepStrictEqual(locations, this.contacts.getRequestLocationIds())
         || dataScope !== this.contacts.getRequestDataScope() || actor !== this.contacts.getRequestUserId()
-        || await this.contacts.resolveWorkspaceId(tx, tenantId) !== workspaceId) throw new ForbiddenException("取得凭证身份或范围已变化");
+        || resolved !== workspaceId || workspaceId !== this.contacts.getRequestWorkspaceId()) throw new ForbiddenException("取得凭证身份或范围已变化");
     };
     const location = (id: string) => { if (locations !== undefined && !locations.includes(id)) throw new ForbiddenException("取得凭证地点不在当前范围"); };
     return { workspaceId, actor, locations, dataScope, current, location };
@@ -375,7 +378,8 @@ export class RentalAssetAcquisitionRepository<Tx extends RentalCoreFactTransacti
         WHERE a."tenantId"=${tenantId} AND a."workspaceId"=${scope.workspaceId} ${scope.dataScope === "own" ? sql`AND a."createdBy"=${scope.actor}` : sql``}
         ${locationClause} ${sourceType ? sql`AND EXISTS (SELECT 1 FROM rental_asset_acquisition_claims c
           WHERE c."tenantId"=a."tenantId" AND c."workspaceId"=a."workspaceId" AND c."acquisitionId"=a.id AND c."sourceType"=${sourceType} AND c."sourceId"=${sourceId})` : sql``}
-        ORDER BY a."createdAt" DESC,a.id DESC LIMIT 51 OFFSET ${offset}`);
+        -- 旧版连接可能按本地时区投影索引列。新旧凭证均按原正文的 UTC 登记时点排序。
+        ORDER BY ${originalAssetTime(sql`a.body->>'createdAt'`)} DESC NULLS LAST,a.id DESC LIMIT 51 OFFSET ${offset}`);
       const visible: AssetAcquisition[] = [];
       for (const row of rows.slice(0, ACQUISITION_LIMITS.page)) {
         const record = this.parse(row, tenantId, scope.workspaceId);
@@ -484,7 +488,9 @@ export class RentalAssetAcquisitionRepository<Tx extends RentalCoreFactTransacti
     if (before) { await this.visible(tx, scope, before); await this.claims(tx, before); }
     if (input.expectedRevision !== (before?.revision ?? 0)) throw new ConflictException("取得凭证已修订，请重新读取");
     if (!before && action !== "save") throw new NotFoundException("取得凭证不存在");
-    const now = new Date().toISOString(); let after: AssetAcquisition;
+    const recordedAt = new Date();
+    const now = recordedAt.toISOString(), recordedTime = postgresUtc(recordedAt);
+    let after: AssetAcquisition;
     if (action === "save" || action === "correct") {
       if (action === "save" && before && before.status !== "draft" || action === "correct" && before?.status !== "confirmed") throw new ConflictException("当前凭证状态不能修改正文");
       const fields = (parsed.data as SaveAcquisition).fields;
@@ -555,11 +561,11 @@ export class RentalAssetAcquisitionRepository<Tx extends RentalCoreFactTransacti
     }
     await this.visible(tx, scope, after); await scope.current();
     if (before) {
-      const count = await tx.$executeRaw(sql`UPDATE rental_asset_acquisitions SET revision=${after.revision},status=${after.status},body=CAST(${JSON.stringify(after)} AS JSONB),"updatedAt"=${new Date(now)}
+      const count = await tx.$executeRaw(sql`UPDATE rental_asset_acquisitions SET revision=${after.revision},status=${after.status},body=CAST(${JSON.stringify(after)} AS JSONB),"updatedAt"=${recordedTime}
         WHERE "tenantId"=${tenantId} AND "workspaceId"=${scope.workspaceId} AND id=${id} AND revision=${before.revision}`);
       if (count !== 1) throw new ConflictException("取得凭证已被其他操作修订");
     } else await tx.$executeRaw(sql`INSERT INTO rental_asset_acquisitions (id,"tenantId","workspaceId",revision,status,"createdBy","createdAt","updatedAt",body)
-      VALUES (${id}, ${tenantId}, ${scope.workspaceId}, ${after.revision}, ${after.status}, ${scope.actor}, ${new Date(now)}, ${new Date(now)}, CAST(${JSON.stringify(after)} AS JSONB))`);
+      VALUES (${id}, ${tenantId}, ${scope.workspaceId}, ${after.revision}, ${after.status}, ${scope.actor}, ${recordedTime}, ${recordedTime}, CAST(${JSON.stringify(after)} AS JSONB))`);
     if (action === "save" || action === "correct") {
       await tx.$executeRaw(sql`DELETE FROM rental_asset_acquisition_lines WHERE "acquisitionId"=${id} AND "tenantId"=${tenantId} AND "workspaceId"=${scope.workspaceId}`);
       for (const line of after.fields.lines) await tx.$executeRaw(sql`INSERT INTO rental_asset_acquisition_lines ("acquisitionId","lineId","tenantId","workspaceId","itemGroupId","locationId")
@@ -575,7 +581,7 @@ export class RentalAssetAcquisitionRepository<Tx extends RentalCoreFactTransacti
     }
     const event: AcquisitionEvent = { action, operationId: input.operationId, reason: input.reason, before, after };
     await tx.$executeRaw(sql`INSERT INTO rental_asset_acquisition_events ("tenantId","workspaceId","acquisitionId",revision,body,"createdAt")
-      VALUES (${tenantId}, ${scope.workspaceId}, ${id}, ${after.revision}, CAST(${JSON.stringify(event)} AS JSONB), ${new Date(now)})`);
+      VALUES (${tenantId}, ${scope.workspaceId}, ${id}, ${after.revision}, CAST(${JSON.stringify(event)} AS JSONB), ${recordedTime})`);
     await scope.current(); return after;
   }
 }

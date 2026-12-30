@@ -5,6 +5,8 @@ import { getRequestIdentity, getRequestLocationIds, type RequestIdentity } from 
 import { isDeepStrictEqual } from "node:util";
 import type { RentalCoreFactTransaction } from "./core-fact-storage";
 import { requestFingerprint } from "./postgres-idempotency";
+import { sumMoney } from "./money";
+import { paymentState } from "./partner-payments";
 import { partnerCommand, partnerTermsSchema, PARTNER_WRITE_CODES, PARTNER_VIEW, PARTNER_MANAGE, PARTNER_ACCOUNT,
   PARTNER_PAY, PARTNER_SETTLE, PARTNER_RECEIVE, type PartnerAction, type PartnerAgreement, type PartnerAgreementSummary,
   type PartnerTerms, type PartnerCommand, type PartnerOperation, type PartnerAccount, type PartnerSettlement } from "./partner-assets";
@@ -23,6 +25,7 @@ export const partnerConflict = () => new ConflictException("协议修订或供�
 export function partnerActor(tenantId: string, action?: PartnerAction) {
   const identity = structuredClone(getRequestIdentity()) as Partial<RequestIdentity> | undefined;
   const locations = structuredClone(getRequestLocationIds());
+  const locationScope = identity?.locationScope ?? (identity?.staffApi ? identity.staffLocationScope : undefined);
   const has = (code: string) => !!identity?.permissions?.some(item => item === "*" || item === code);
   const operator = identity?.audience === "operator" && !identity.staffApi;
   const financial = operator && (has("rental-os:finance:view") || has("rental-os:finance:reconcile"));
@@ -30,9 +33,9 @@ export function partnerActor(tenantId: string, action?: PartnerAction) {
   const seeAccount = financial && has(PARTNER_ACCOUNT);
   const permission = action && PARTNER_WRITE_CODES[action];
   if (!identity?.userId || identity.isSaasAdmin || identity.tenantId !== tenantId || !identity.workspaceId
-    || !["operator", "staff"].includes(identity.audience ?? "") || !identity.dataScope || !identity.locationScope
-    || identity.dataScope === "organization" && identity.locationScope.mode !== "selected"
-    || identity.locationScope.mode === "selected" && !locations?.length || !has(PARTNER_VIEW)
+    || !["operator", "staff"].includes(identity.audience ?? "") || !identity.dataScope || !locationScope
+    || identity.dataScope === "organization" && locationScope.mode !== "selected"
+    || locationScope.mode !== "all" && !locations?.length || !has(PARTNER_VIEW)
     || permission && (!has(permission) || !operator && permission !== PARTNER_RECEIVE)
     || permission === PARTNER_RECEIVE && !has("rental-core:asset:manage")
     || permission === PARTNER_SETTLE && (!seeSettlement || !has("rental-os:finance:reconcile"))
@@ -99,19 +102,38 @@ export async function readPartner(tx: PartnerTx, actor: PartnerActor, id: string
   return record;
 }
 
-type StoredEvent = { id: string; revision: number; actorId: string; action: PartnerAction; recordedAt: Date;
+type StoredEvent = { id: string; agreementId: string; revision: number; actorId: string; action: PartnerAction; recordedAt: Date;
   operationKey: string; requestHash: string; fingerprint: string; body: { input: PartnerCommand; audience: string };
   targetId: string | null; kind: string | null;
   paymentLine: string | null; exitId: string | null; response: PartnerOperation | null; receiptHash: string | null };
 export async function partnerHistory(tx: PartnerTx, actor: PartnerActor, record: PartnerRecord) {
+  return (await partnerHistories(tx, actor, [record])).get(record.id)!;
+}
+
+/** 经营批读与协议详情共用原事件、接收索引和正式收据核验。 */
+export async function partnerHistories(tx: PartnerTx, actor: PartnerActor, records: PartnerRecord[]) {
   const { tenantId, workspaceId } = actor;
+  const grouped = new Map<string, StoredEvent[]>(records.map(record => [record.id, []]));
+  const result = new Map<string, ReturnType<typeof verifiedHistory>>();
+  if (!records.length) return result;
+  if (grouped.size !== records.length) throw invalidPartner();
   const events = await tx.$queryRaw<StoredEvent[]>(sql`SELECT e.*, i.response, i."requestHash" AS "receiptHash", r."targetId", r.kind
     FROM rental_partner_events e LEFT JOIN rental_order_idempotency_records i ON i."tenantId"=e."tenantId"
       AND i."workspaceId"=e."workspaceId" AND i.action=${partnerNamespace} AND i."idempotencyKey"=e."operationKey"
       AND i.status='succeeded' AND i."orderId" IS NULL
     LEFT JOIN rental_partner_receipts r ON r."tenantId"=e."tenantId" AND r."workspaceId"=e."workspaceId" AND r."receiptId"=e.id
       AND r."agreementId"=e."agreementId" AND r.revision=e.revision
-    WHERE e."tenantId"=${tenantId} AND e."workspaceId"=${workspaceId} AND e."agreementId"=${record.id} ORDER BY e.revision`);
+    WHERE e."tenantId"=${tenantId} AND e."workspaceId"=${workspaceId}
+      AND e."agreementId" IN (SELECT jsonb_array_elements_text(CAST(${JSON.stringify([...grouped.keys()])} AS JSONB)))
+    ORDER BY e."agreementId", e.revision`);
+  for (const event of events) grouped.get(event.agreementId)!.push(event);
+  for (const record of records) result.set(record.id, verifiedHistory(actor, record, grouped.get(record.id)!));
+  actor.current();
+  return result;
+}
+
+function verifiedHistory(actor: PartnerActor, record: PartnerRecord, events: StoredEvent[]) {
+  const { tenantId, workspaceId } = actor;
   if (events.length !== record.revision || events.at(-1)?.fingerprint !== digest(actor, record)) throw invalidPartner();
   const receipts = new Map(record.receipts.map(row => [row.id, row]));
   let terms: PartnerTerms | undefined, termsRevision = 0;
@@ -158,7 +180,91 @@ export async function partnerHistory(tx: PartnerTx, actor: PartnerActor, record:
   if (receipts.size || termsRevision !== record.termsRevision || !isDeepStrictEqual(terms, record.terms)
     || activatedAt !== record.activatedAt || record.status !== (terminatedAt ? "terminated" : activatedAt ? "active" : "draft"))
     throw invalidPartner();
+  verifyPartnerFinance(record, events);
   return { timeline, versions, terminatedAt };
+}
+
+/** 结算确认、原账户和每笔核款均有独立操作号。不能只凭最新投影的已付总数支撑经营现金。 */
+function verifyPartnerFinance(record: PartnerRecord, events: StoredEvent[]) {
+  const byId = new Map(events.map(event => [event.id, event]));
+  const confirmations = new Map<string, StoredEvent>();
+  let accountCount = 0, paymentCount = 0, billCount = 0;
+  for (const event of events) {
+    const { input } = event.body;
+    if (input.action === "account") {
+      const account = record.accounts[accountCount++];
+      if (!account || account.revision !== event.revision || account.accountReference !== input.accountReference
+        || account.accountLastFour !== input.accountLastFour || account.beneficiary !== input.beneficiary
+        || account.verifiedAt !== input.verifiedAt || account.evidenceReference !== input.evidenceReference) throw invalidPartner();
+    }
+    if (input.action === "confirm") {
+      if (confirmations.has(input.settlementId)) throw invalidPartner();
+      confirmations.set(input.settlementId, event);
+    }
+    if (input.action === "reconcile") billCount++;
+    if (input.action === "pay" || input.action === "reverse_payment") paymentCount++;
+  }
+  if (record.accounts.length !== accountCount || record.settlements.length !== billCount) throw invalidPartner();
+  const confirmed = new Map<string, number>();
+  for (const bill of record.settlements) {
+    const first = byId.get(bill.id), original = first?.body.input;
+    if (!first || original?.action !== "reconcile" || original.month !== bill.month || original.previewToken !== bill.previewToken
+      || bill.termsRevision >= first.revision || bill.currency !== record.terms.currency
+      || !["activate", "extend"].includes(events[bill.termsRevision - 1]?.action)) throw invalidPartner();
+    byId.delete(bill.id);
+    const confirmation = confirmations.get(bill.id);
+    if (!confirmation) {
+      if (bill.status === "confirmed" || bill.confirmedAt || bill.paymentStatus || bill.payments.length
+        || bill.lines.some(line => line.confirmed)) throw invalidPartner();
+      continue;
+    }
+    confirmations.delete(bill.id);
+    if (bill.status !== "confirmed" || confirmation.revision <= first.revision || bill.confirmedAt !== confirmation.recordedAt.toISOString())
+      throw invalidPartner();
+    const payable = new Map<string, number>();
+    for (const line of bill.lines) if (line.confirmed) {
+      const key = JSON.stringify([bill.month, line.receiptId]);
+      if (line.difference === null || line.payable === null || line.gaps.length || payable.has(line.id)
+        || line.previouslyConfirmed !== (confirmed.get(key) ?? 0) || sumMoney([line.previouslyConfirmed, line.difference]) !== line.payable)
+        throw invalidPartner();
+      confirmed.set(key, line.payable);
+      payable.set(line.id, line.difference);
+    }
+    const due = sumMoney(payable.values());
+    const paid = bill.payments.length ? sumMoney(bill.payments.map(row => row.action === "pay" ? row.amount : -row.amount)) : null;
+    if (!payable.size || bill.difference !== due || bill.paid !== paid || bill.paymentStatus !== paymentState(due, paid)
+      || bill.outstanding !== sumMoney([due, -(paid ?? 0)])) throw invalidPartner();
+    const account = record.accounts.find(row => row.revision === bill.accountRevision);
+    const remaining = new Map<string, Map<string, number>>();
+    for (const payment of bill.payments) {
+      const event = byId.get(payment.id), input = event?.body.input;
+      if (!event || !input || input.action !== "pay" && input.action !== "reverse_payment" || input.action !== payment.action
+        || input.settlementId !== bill.id || event.revision <= confirmation.revision || input.reference !== payment.reference
+        || !account || account.revision >= event.revision || account.revision !== payment.accountRevision
+        || payment.beneficiary !== account.beneficiary || input.evidenceReference !== payment.evidenceReference
+        || input.amount !== payment.amount || input.currency !== bill.currency || payment.currency !== bill.currency
+        || event.recordedAt.toISOString() !== payment.recordedAt || Date.parse(input.occurredAt) !== Date.parse(payment.occurredAt)
+        || Date.parse(payment.occurredAt) > event.recordedAt.getTime() || Date.parse(payment.occurredAt) < confirmation.recordedAt.getTime()
+        || input.allocations && !isDeepStrictEqual(input.allocations, payment.allocations)
+        || sumMoney(payment.allocations.map(row => row.amount)) !== payment.amount) throw invalidPartner();
+      if (input.action === "pay") {
+        if (payment.paymentId || input.channel !== payment.channel || input.accountRevision !== account.revision
+          || input.beneficiary !== account.beneficiary) throw invalidPartner();
+        remaining.set(payment.id, new Map());
+      } else if (payment.paymentId !== input.paymentId) throw invalidPartner();
+      const shares = remaining.get(payment.paymentId ?? payment.id);
+      if (!shares) throw invalidPartner();
+      for (const { lineId, amount } of payment.allocations) {
+        if (!(amount > 0) || (payable.get(lineId) ?? 0) <= 0) throw invalidPartner();
+        const next = sumMoney([shares.get(lineId) ?? 0, payment.paymentId ? -amount : amount]);
+        if (next < 0) throw invalidPartner();
+        shares.set(lineId, next);
+      }
+      byId.delete(payment.id);
+      paymentCount--;
+    }
+  }
+  if (confirmations.size || paymentCount) throw invalidPartner();
 }
 
 export async function persistPartner(tx: PartnerTx, actor: PartnerActor, record: PartnerRecord, input: PartnerCommand,

@@ -8,7 +8,7 @@ import type { UtilizationSourceScope } from "./postgres-asset-utilization-posses
 import { decodePossessionJson } from "./postgres-asset-possession";
 import { confirmedRentSchema, LOT_RENT_METHOD, type LotRentPreview } from "./order-rent-confirmation";
 import { postgresUtc } from "./postgres-utc";
-import { UtilizationReadLimit } from "./postgres-asset-utilization-batch";
+import { UtilizationReadLimit, type UtilizationRead } from "./postgres-asset-utilization-batch";
 import { originalAssetTime } from "./postgres-asset-control-time";
 import { accountingFactRevision, type AccountingFactObserver } from "./asset-accounting-fact-version";
 
@@ -24,9 +24,9 @@ export interface LotPossessionMapping {
 
 const limit = 10000;
 const overflow = () => new UtilizationReadLimit("经营批次的原交接");
-export type LotRead = { lot: OperatingLot; history: UtilizationHistory; until: number };
-type RentKey = { orderId: string; quoteLine: number; lotIds: string[] };
-type FrozenRent = Omit<RentKey, "lotIds"> & { originalLineId: string | null; lineQuantity: number | null; body: unknown; basisVersion?: string };
+export type LotRead = { lot: OperatingLot; history: UtilizationHistory; until: number; read?: UtilizationRead };
+type RentKey = { orderId: string; quoteLine: number; lotIds: string[]; views: number[] };
+type FrozenRent = Pick<RentKey, "orderId" | "quoteLine"> & { originalLineId: string | null; lineQuantity: number | null; body: unknown; basisVersion?: string };
 export type LotSourceReader = (id: string) => Promise<OperatingLot>;
 export type LotSourceBatchReader = (ids: readonly string[]) => Promise<OperatingLot[]>;
 
@@ -98,10 +98,25 @@ export async function readLotMappings(tx: Tx, scope: UtilizationSourceScope, rea
   const { asOf } = reads[0].history;
   const targets = new Map(reads.map(read => [read.lot.id, { ...read, seen: new Set<string>(),
     portions: new Map<string, LotPortion>(), from: Date.parse(read.lot.effectiveFrom) }]));
-  const windows = reads.map(({ lot, history, until }) => sql`(${lot.id}::text,
-    ${postgresUtc(new Date(history.start))},${postgresUtc(new Date(until))})`);
-  const matches = await tx.$queryRaw<RentKey[]>(sql`WITH requested(id,lo,hi) AS (VALUES ${join(windows)})
-    SELECT r."orderId",r."quoteLine",array_agg(DISTINCT w.id ORDER BY w.id) AS "lotIds"
+  // 只有原订单受限且合读多期才按请求号分派。仍按原费用行聚合，一笔跨月领取只核一次份额。
+  const scoped = locations !== undefined || Object.keys(scope.orders).length > 0;
+  const owners = new Map<number, { read: UtilizationRead; startAt: string; endAt: string }>();
+  const windows = reads.flatMap(item => {
+    const { lot, history, until, read } = item;
+    if (!scoped || !read || read.periods.length === 1) return [sql`(${lot.id}::text,
+      ${postgresUtc(new Date(history.start))},${postgresUtc(new Date(until))},NULL::int)`];
+    const owner = { read, startAt: lot.effectiveFrom, endAt: new Date(until).toISOString() };
+    const from = Date.parse(lot.effectiveFrom);
+    return read.periods.flatMap(({ index, start, end }) => {
+      if (end <= from || start >= until) return [];
+      owners.set(index, owner);
+      return [sql`(${lot.id}::text,${postgresUtc(new Date(start))},${postgresUtc(new Date(Math.min(until, end)))},${index}::int)`];
+    });
+  });
+  if (!windows.length) return targets;
+  const matches = await tx.$queryRaw<RentKey[]>(sql`WITH requested(id,lo,hi,idx) AS (VALUES ${join(windows)})
+    SELECT r."orderId",r."quoteLine",array_agg(DISTINCT w.id ORDER BY w.id) AS "lotIds",
+      coalesce(array_agg(DISTINCT w.idx) FILTER (WHERE w.idx IS NOT NULL),ARRAY[]::int[]) AS views
     FROM rental_confirmed_rent r JOIN rental_orders o ON o."tenantId"=r."tenantId" AND o."workspaceId"=r."workspaceId" AND o.id=r."orderId"
     CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(r.body->'assets')='array' THEN r.body->'assets' END) AS parts(share)
     JOIN requested w ON w.id=share->>'lotId' AND o."createdAt"<w.hi
@@ -125,6 +140,10 @@ export async function readLotMappings(tx: Tx, scope: UtilizationSourceScope, rea
   const restricted = new Set<string>();
   const keys = matches.filter(row => {
     if (visible.has(row.orderId)) return true;
+    for (const idx of row.views) {
+      const { read, startAt, endAt } = owners.get(idx)!;
+      read.limitedViews.set(idx, { startAt, endAt });
+    }
     for (const id of row.lotIds) {
       restricted.add(id);
       observe?.(id, "mapping:" + JSON.stringify([row.orderId, row.quoteLine]), accountingFactRevision({ visible: false }));
@@ -133,7 +152,8 @@ export async function readLotMappings(tx: Tx, scope: UtilizationSourceScope, rea
   });
   for (const id of restricted) {
     const target = targets.get(id)!;
-    target.history.gap("scope_limited", target.from, target.until);
+    if (!scoped || !target.read || target.read.periods.length === 1)
+      target.history.gap("scope_limited", target.from, target.until);
   }
   const sources = new Map<string, OperatingLot | null>(reads.map(({ lot }) => [lot.id, lot]));
   // 一笔原确认正文上限 256 KiB。只认报价冻结的唯一型号和原单位，目录改名不能换算历史份额。

@@ -81,6 +81,8 @@ const counts = (): AssetTimeQuantities => ({ registered: 0, rented: 0, reserved:
   maintenance: 0, control: 0, transit: 0, disabled: 0 });
 const kinds = ASSET_TIME_KINDS;
 const conflicts = new Set<AssetTimeGapReason>(["over_capacity", "ledger_conflict", "source_conflict", "overlapping_rent"]);
+// 这些缺口影响占用的完整性，不能抹去已经核实的在册量和超额交接。
+const occupancyGaps = new Set<AssetTimeGapReason>(["reservation_missing", "pickup_missing", "return_missing", "lot_untraced"]);
 const instant = (value: string) => {
   const time = Date.parse(value);
   if (!Number.isFinite(time) || !/(?:Z|[+-]\d\d:?\d\d)$/u.test(value)) throw new RangeError("经营时间须含明确时区");
@@ -174,7 +176,12 @@ export function calculateAssetUtilization(target: AssetUtilizationTarget, unit: 
     }
     // 批次归属只证明被点明的份额。未映射的余量不能按闲置填满，全部有据的区间仍可单独覆盖。
     if (target.kind === "lot" && quantities.rented < quantities.registered) report("lot_untraced", target.lotId);
-    if (quantities.rented > quantities.registered && (target.kind === "lot" || !issues.size)) report("over_capacity");
+    // 批次退出断链时在册数量未知。其他占用待核时，仍可用完整的在册依据识别超额交接。
+    if (quantities.rented > quantities.registered) {
+      const registeredKnown = target.kind === "lot" ? !issues.has("ledger_conflict") && !issues.has("ledger_missing")
+        : problems.every(reason => occupancyGaps.has(reason) || reason === "overlapping_rent");
+      if (registeredKnown) report("over_capacity");
+    }
     if (problems.some(reason => conflicts.has(reason))) conflict = true;
     if (!problems.length) coveredMillis += until - from;
     // 数量池的同时限制可能指向同一件。没有共同实物依据就不把差额判作闲置。
@@ -186,7 +193,10 @@ export function calculateAssetUtilization(target: AssetUtilizationTarget, unit: 
     startAt = endAt;
   }
   const rawRentedMillis = totals.rented + duplicateRentalMillis;
-  const rawPercent = totals.registered > 0n && gaps.every(gap => gap.reason === "over_capacity" || gap.reason === "overlapping_rent")
+  // 只有已核的出租本身就超过完整分母，才在其余占用待核时保留这个异常原值。
+  const excess = rawRentedMillis > totals.registered && conflict;
+  const rawPercent = totals.registered > 0n && gaps.every(gap => gap.reason === "over_capacity" || gap.reason === "overlapping_rent"
+    || excess && occupancyGaps.has(gap.reason))
     ? Number((rawRentedMillis * 10_000n + totals.registered / 2n) / totals.registered) / 100 : null;
   const partialLot = target.kind === "lot" && totals.rented > 0n;
   const status = conflict ? "conflict" : coveredMillis === 0 && !partialLot ? "missing" : coveredMillis < end - start ? "partial"

@@ -10,6 +10,7 @@ import { postgresUtc } from "./postgres-utc";
 import { retainPartnerLots } from "./postgres-partner-custody";
 import { RENTAL_CURRENCY_CODES, type RentalCurrency } from "./contracts";
 import { exitedQuantity, exitHandoverTotals, type AssetExitSubject } from "./postgres-asset-exit-facts";
+import { verifiedLotHistory } from "./postgres-asset-utilization-lineage";
 import { requireRentalIndustryEntitlement, RENTAL_INDUSTRY_FEATURES } from "./industry-entitlements";
 import { inheritedLotCost, legacyLotRanges, type OperatingLotCosts, type OperatingLotCostRow } from "./operating-lot-costs";
 import { lotCostForRestructure, lotHandover, lotPeriodHistory } from "./postgres-operating-lot-handover";
@@ -79,10 +80,11 @@ export class RentalOperatingLotRepository<Tx extends RentalCoreFactTransaction> 
       workspaceId = this.contacts.getRequestWorkspaceId() ?? "", locations = structuredClone(this.contacts.getRequestLocationIds()),
       dataScope = this.contacts.getRequestDataScope(), actor = assertLotAuthority(identity, tenantId, workspaceId, write);
     const current = async () => {
+      const resolved = await this.contacts.resolveWorkspaceId(tx, tenantId);
       assertLotAuthority(this.contacts.getRequestIdentity() as Partial<RequestIdentity>, tenantId, workspaceId, write);
       if (!isDeepStrictEqual(identity, this.contacts.getRequestIdentity()) || !isDeepStrictEqual(locations, this.contacts.getRequestLocationIds())
         || dataScope !== this.contacts.getRequestDataScope() || actor !== this.contacts.getRequestUserId()
-        || await this.contacts.resolveWorkspaceId(tx, tenantId) !== workspaceId) throw new ForbiddenException("经营批次身份或范围已变化");
+        || resolved !== workspaceId || workspaceId !== this.contacts.getRequestWorkspaceId()) throw new ForbiddenException("经营批次身份或范围已变化");
     };
     const visible = (row: OperatingLot) => {
       if (row.tenantId !== tenantId || row.workspaceId !== workspaceId || locations !== undefined && !locations.includes(row.locationId)
@@ -201,7 +203,8 @@ export class RentalOperatingLotRepository<Tx extends RentalCoreFactTransaction> 
       await scope.current(); const record = await this.load(tx, scope, id);
       if (!record) { await scope.current(); if (allowMissing) return null; throw new NotFoundException("经营批次不在当前范围"); }
       const roots = await this.roots(tx, scope, record);
-      await this.lineage(tx, scope, record);
+      // 只返回已获权的本批原文。相邻数量相等仍须能追到每个原接收和历次拆并的前后像。
+      if (!(await verifiedLotHistory(tx, scope, [record])).has(id)) throw invalid();
       const history = await this.history(tx, scope, record);
       await scope.current(); return { record, roots: roots.map(({ claimOffset, ...publicRoot }) => publicRoot), history };
     }, { isolationLevel: "RepeatableRead" });
@@ -600,7 +603,10 @@ export class RentalOperatingLotRepository<Tx extends RentalCoreFactTransaction> 
       scope.visible(record);if(!OperatingLotRootSchema.safeParse(root).success)throw invalid();
       await tx.$executeRaw(sql`INSERT INTO rental_operating_lot_roots (id,"tenantId","workspaceId","acquisitionId","claimId",quantity,body)
         VALUES (${id}, ${tenantId}, ${scope.workspaceId}, ${source.acquisitionId}, ${source.claimId}, ${create.quantity}, CAST(${JSON.stringify(root)} AS JSONB))`);
-      await this.persist(tx,null,record,event);await scope.current();return {revision:1,createdIds:[id]};
+      await this.persist(tx, null, record, event);
+      if (!(await verifiedLotHistory(tx, scope, [record])).has(id)) throw invalid();
+      await scope.current();
+      return { revision: 1, createdIds: [id] };
     }
     const change=input as RestructureLot;
     if(!change.parents.some(parent=>parent.id===id&&parent.revision===input.expectedRevision))throw new BadRequestException("拆并缺少原目标与修订");
@@ -608,21 +614,23 @@ export class RentalOperatingLotRepository<Tx extends RentalCoreFactTransaction> 
     for(const ref of [...change.parents].sort((a,b)=>a.id.localeCompare(b.id))){const parent=await this.load(tx,scope,ref.id,true);
       if(!parent)throw new NotFoundException("原批次不在当前范围");
       if(parent.revision!==ref.revision||parent.effectiveTo!==null||Date.parse(parent.effectiveFrom)>Date.parse(now))throw new ConflictException("原批次已变化或已结束");
-      if (await exitedQuantity(tx, tenantId, scope.workspaceId, "lot", parent.id))
-        throw new ConflictException("原批次已有实际处置份额，不能按原登记全量拆并");
-      await this.roots(tx,scope,parent);await this.lineage(tx,scope,parent);
-      await this.history(tx,scope,parent);
       parents.push(parent);
     }
+    // 全部父批次按固定顺序锁定后再核原件。两支重新合并时同一祖先只核一次。
+    const parentIds = parents.map(parent => parent.id);
+    if ((await exitHandoverTotals(tx, tenantId, scope.workspaceId, "lot", parentIds)).size)
+      throw new ConflictException("原批次已有实际处置份额，不能按原登记全量拆并");
+    const verified = await verifiedLotHistory(tx, scope, parents);
+    if (parentIds.some(parentId => !verified.has(parentId))) throw invalid();
     // 经营登记、组合、退出与拆并都已先取得同一个空间行锁。在父批次锁内复核，防止审批和拆并同时生效。
-    await retainPartnerLots(tx, { tenantId, workspaceId: scope.workspaceId }, parents.map(row => row.id));
+    await retainPartnerLots(tx, { tenantId, workspaceId: scope.workspaceId }, parentIds);
     const pendingExit = await tx.$queryRaw<{ id: string }[]>(sql`SELECT id FROM rental_asset_exits
       WHERE "tenantId"=${tenantId} AND "workspaceId"=${scope.workspaceId} AND kind='lot'
-        AND "targetId" IN (${join(parents.map(row => row.id))}) AND status IN ('approved','disposed') LIMIT 1 FOR UPDATE`);
+        AND "targetId" IN (${join(parentIds)}) AND status IN ('approved','disposed') LIMIT 1 FOR UPDATE`);
     if (pendingExit.length) throw new ConflictException("原批次已有批准或已交接的退出单，请先核对原处置");
     const basis=parents[0],same=(row:OperatingLot)=>({itemGroupId:row.itemGroupId,locationId:row.locationId,unit:row.unit,currency:row.currency,owner:row.owner});
     const composed=await tx.$queryRaw<Array<{memberId:string}>>(sql`SELECT "memberId" FROM rental_fixed_composition_members
-      WHERE "tenantId"=${tenantId} AND "workspaceId"=${scope.workspaceId} AND kind='lot' AND "memberId" IN (${join(parents.map(row=>row.id))})
+      WHERE "tenantId"=${tenantId} AND "workspaceId"=${scope.workspaceId} AND kind='lot' AND "memberId" IN (${join(parentIds)})
       AND "effectiveTo" IS NULL LIMIT 1 FOR UPDATE`);
     if(composed.length)throw new ConflictException("批次仍属于有效固定组合，请先沿原组合结束或重组");
     if(parents.some(row=>!isDeepStrictEqual(same(row),same(basis))))throw new ConflictException("只可合并相同型号、原地点、单位、币种及权属的批次");
@@ -631,7 +639,7 @@ export class RentalOperatingLotRepository<Tx extends RentalCoreFactTransaction> 
     catch { throw new BadRequestException("来源份额数量无效"); }
     if(!conserved)throw new ConflictException("拆并必须逐原来源保留全部数量，不能丢失或重复份额");
     const children:OperatingLot[]=change.children.map(child=>({...basis,id:child.id,revision:1,label:child.label,quantity:child.portions.reduce((sum,part)=>sum+part.quantity,0),
-      portions:child.portions,parentIds:parents.map(row=>row.id),childIds:[],effectiveFrom:now,effectiveTo:null,evidenceReference:change.evidenceReference,
+      portions:child.portions,parentIds,childIds:[],effectiveFrom:now,effectiveTo:null,evidenceReference:change.evidenceReference,
       recordedAt:now,recordedBy:scope.actor,updatedAt:now}));
     for(const child of children){scope.visible(child);if(!OperatingLotSchema.safeParse(child).success)throw new BadRequestException("子批次数量或来源超过上限");
       if(await this.load(tx,scope,child.id,true))throw new ConflictException("子批次标识已经存在");}

@@ -210,6 +210,21 @@ export function WaitlistInsightPanel({ client, period, scope, items, places, ope
   }}>{compact ? t("查看原订单") : orderId}</Button></> : missing;
   const gaps = (trade: Trade) => trade.gaps.map(reason => t(accountingGap(reason))).join(" · ") || "—";
   const cancelled = (trade: Trade) => trade.cancelled ? <DataTableStatus tone="warning" variant="soft">{t("已撤单")}</DataTableStatus> : "—";
+  const reductions = (trade: Trade) => {
+    if (!trade.orderId) return "—";
+    if (!trade.reductions) return t("部分取消依据待核");
+    if (!trade.reductions.length) return "—";
+    return <details>
+      <summary>{t("部分取消记录")} · {count(trade.reductions.length)}</summary>
+      {trade.reductions.map(change => <div key={change.sequence}>
+        {t("变更序号")} {change.sequence} · {at(change.appliedAt)}
+        {change.items.map(item => <div key={item.lineId}>
+          {item.itemGroupId ? product(item.itemGroupId) : t("待核实")} · {t("订单行")} {item.lineId} · {t("取消数量")} {count(item.quantity)}
+          {item.originalQuantity != null && <> / {count(item.originalQuantity)}</>}
+        </div>)}
+      </div>)}
+    </details>;
+  };
   const demandFacts = (row: Demand) => [
     { key: "intent", label: t("候补编号"), value: intent(row.intentId), wide: true },
     { key: "status", label: t("候补状态"), value: t(waitlistStatuses[row.status]) },
@@ -317,6 +332,7 @@ export function WaitlistInsightPanel({ client, period, scope, items, places, ope
           {pool && <p>{selectedName} · {t("受影响报价")} · {t("同单金额可能关联多个缺件池，请勿跨池相加。")}</p>}
           {substitution && <p>{routeName} · {t("金额按整单列示，不代表替代件收入。")}</p>}
           <p>{t("未撤单成交额按原订单计。净现金仅汇总已核实归属的订单，含撤单后的实退。")}</p>
+          <p>{t("部分取消按生效时间列出。原成交金额保留建单时的金额。")}</p>
           <Table<Group> key={substitution ? JSON.stringify([substitution.original, substitution.selected]) : pool ? modelKey(pool) : union ? "affected" : "all"}
             rowKey={row => JSON.stringify([row.source, row.currency, row.taxRate])}
             dataSource={groups ?? []} scroll={{ x: "max-content" }} pagination={{ pageSize: 10 }}
@@ -396,6 +412,7 @@ export function WaitlistInsightPanel({ client, period, scope, items, places, ope
                 { key: "order", label: t("原订单"), value: orderLink(row), wide: true },
                 { key: "ordered", label: t("原成交金额"), value: amount(row.ordered, row.currency) },
                 { key: "cancelled", label: t("成交后撤单"), value: cancelled(row) },
+                { key: "reductions", label: t("订单变更"), value: reductions(row), wide: true },
                 { key: "net", label: t("原单归属净现金"), value: amount(row.attributedCash, row.currency) },
                 { key: "issues", label: t("待核缺口"), value: gaps(row) }
               ]} />
@@ -409,6 +426,7 @@ export function WaitlistInsightPanel({ client, period, scope, items, places, ope
             { title: t("原订单"), render: (_, row) => orderLink(row) },
             { title: t("原成交金额"), render: (_, row) => amount(row.ordered, row.currency) },
             { title: t("成交后撤单"), render: (_, row) => cancelled(row) },
+            { title: t("订单变更"), render: (_, row) => reductions(row) },
             { title: t("原单归属净现金"), render: (_, row) => amount(row.attributedCash, row.currency) },
             { title: t("待核缺口"), render: (_, row) => gaps(row) }
           ]} expandable={compact ? undefined : { rowExpandable: row => !!row.orderId || !!row.plan,

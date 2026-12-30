@@ -1,0 +1,201 @@
+/** 逐次确认实际办理动作。启用核对原草稿的预览版本，安排和验收使用原周期修订。 */
+import { useMemo, type ReactNode } from "react";
+import { useQuery } from "@tanstack/react-query";
+import { UnsavedChangesGuard } from "@rental-os/platform-admin/core";
+import { useLocale } from "@rental-os/platform-admin/locale";
+import { Alert, App, Checkbox, DatePicker, Form, Input, ListSection, RecordDetailStack, RecordFacts, SaveButton, Select } from "@rental-os/platform-admin/ui";
+import type { PreventiveDue, PreventiveExecution, PreventiveResult, PreventiveView } from "@rental-os/rental-core";
+import { businessDateBinding, businessInstantValid } from "../business-date";
+import { rentalRecordRead } from "../orders/page-context";
+import { useOrderEditor } from "../orders/useOrderEditor";
+import { PreventiveObservations, PreventiveVersionFacts } from "./PreventiveFacts";
+import { pmActions } from "./preventive-messages";
+import type { PreventiveOperation, PreventiveResultRecord } from "./usePreventiveOperation";
+import { WORK_ORDER_TYPE_LABELS } from "./work-order-labels";
+
+export type DecisionFields = {
+  reason: string; confirmed: boolean; additional?: string[]; assigneeId?: string; controlMode?: "none" | "ordinary" | "emergency";
+  typeCode?: string; startAt?: string; plannedEndAt?: string; emergencyConfirmed?: boolean;
+  results?: Array<{ decision: PreventiveResult["decision"]; occurredAt: string; description: string;
+    inspectionId?: string; inspectionRevision?: number; attachments?: string[] }>;
+};
+type Command = Parameters<PreventiveOperation["run"]>[0];
+export type DecisionProps = { operation: PreventiveOperation; onComplete(result: PreventiveResultRecord): Promise<void> };
+export function PreventiveDecision({ identity, action, children, disabled, activeRevision, command, operation, onComplete, initialValues }: DecisionProps & {
+  identity: string; action: Exclude<keyof typeof pmActions, "draft">; children?: ReactNode; disabled?: boolean; activeRevision?: number;
+  command(values: DecisionFields): NonNullable<Command>; initialValues?: Partial<DecisionFields>;
+}) {
+  const { t } = useLocale(), { message } = App.useApp();
+  const [form] = Form.useForm<DecisionFields>();
+  const locked = !!disabled || operation.disabled || !operation.allowed(action);
+  const editor = useOrderEditor({ form, identity, disabled: locked,
+    onError: error => message.error(error instanceof Error ? error.message : t("请核对办理内容")),
+    onSave: async values => {
+      if (!editor.isCurrent() || values.confirmed !== true || locked) throw new Error(t("请确认本次办理"));
+      const input = command(values);
+      if (input.action !== action) throw new Error(t("养护范围已变化，请重新读取。"));
+      const result = await operation.run(input, activeRevision);
+      editor.markClean();
+      await onComplete(result);
+    } });
+  const saveForm = useMemo(() => ({ ...form, validateFields: editor.validate }), [form, editor.key]);
+  return <ListSection title={t(pmActions[action])}>
+    <UnsavedChangesGuard dirty={editor.dirty} busy={editor.busy} />
+    <Form form={form} layout="vertical" initialValues={initialValues} disabled={locked} {...editor.formProps} onValuesChange={(changed, values) => {
+      editor.formProps.onValuesChange?.(changed, values);
+      if (!Object.hasOwn(changed, "confirmed")) form.setFieldValue("confirmed", false);
+      if (Object.hasOwn(changed, "controlMode")) {
+        for (const field of ["typeCode", "startAt", "plannedEndAt", "emergencyConfirmed"] as const) form.setFieldValue(field, undefined);
+      }
+      if (Object.hasOwn(changed, "additional")) form.setFieldValue("startAt", undefined);
+    }}>
+      {children}
+      <Form.Item name="reason" label={t("办理原因")} rules={[{ required: true, whitespace: true }]}><Input.TextArea maxLength={500} /></Form.Item>
+      <Form.Item name="confirmed" valuePropName="checked" rules={[{ validator: async (_, value) => { if (value !== true) throw new Error(t("请确认本次办理")); } }]}>
+        <Checkbox>{t("已核对养护对象、原件修订和本次办理内容")}</Checkbox>
+      </Form.Item>
+      <SaveButton label={t(pmActions[action])} pending={editor.busy} form={saveForm} onSave={editor.submit} onActionError={editor.onActionError} disabled={locked} />
+    </Form>
+  </ListSection>;
+}
+
+export function PreventivePublish({ operation, view, action, onComplete }: DecisionProps & {
+  view: PreventiveView; action: "activate" | "disable" | "scan";
+}) {
+  const { t } = useLocale();
+  const { latest, active } = view, { planId, revision } = latest;
+  const version = action === "activate" ? latest : active;
+  const eligible = operation.allowed(action) && !!version && (action === "activate" ? latest.action === "draft"
+    : action === "scan" || !version.plan.projects.some(row => row.mandatory));
+  const query = useQuery({ ...rentalRecordRead, refetchOnWindowFocus: false, refetchOnReconnect: false, meta: { liveRefresh: false },
+    queryKey: ["rental-core", "preventive-activation", operation.context.catalog.scopeKey, planId, revision],
+    enabled: eligible && action === "activate", queryFn: () => operation.protect(async () => {
+      const result = await operation.api.preview({ planId, expectedRevision: revision, plan: latest.plan });
+      if (result.planId !== planId || result.revision !== revision || !/^[a-f0-9]{64}$/u.test(result.previewHash)
+        || result.rows.some(row => row.target.locationId !== latest.plan.locationId)) throw new Error(t("养护条件或基线已变化，请重新试算。"));
+      return result;
+    }) });
+  const preview = action === "activate" && query.isSuccess && query.fetchStatus === "idle" && !query.isPlaceholderData ? query.data : undefined;
+  if (!eligible || !version) return <Alert type="warning" title={t("当前修订不可办理，请重新读取原计划。")} />;
+  return <RecordDetailStack>
+    <PreventiveVersionFacts version={version} />
+    {action === "activate" && !preview && <Alert type={query.isError ? "error" : "info"} title={t(query.isError ? "养护原件读取失败" : "正在读取原件")} />}
+    {preview && <PreventiveObservations preview={preview} projects={latest.plan.projects} title={t("启用前复核")} />}
+    {preview && !preview.targetCount && <Alert type="warning" title={t("当前范围没有可启用的养护对象")} />}
+    {action === "disable" && <Alert type="warning" title={t("停用后保留原工单、到期依据与独立限制。")} />}
+    {action === "scan" && <Alert type="info" title={t("仅为生效版已到期或逾期的项目生成待办。安排工单须另行确认。")} />}
+    <PreventiveDecision operation={operation} onComplete={onComplete} action={action} activeRevision={active?.revision}
+      identity={JSON.stringify([planId, revision, action, preview?.previewHash])} disabled={action === "activate" && !preview?.targetCount}
+      command={({ reason }) => {
+        const base = { planId, expectedRevision: revision, operationId: crypto.randomUUID(), confirmed: true as const, reason: reason.trim() };
+        if (action !== "activate") return { ...base, action };
+        if (!preview?.targetCount) throw new Error(t("养护条件或基线已变化，请重新试算。"));
+        return { ...base, action, previewHash: preview.previewHash };
+      }} />
+  </RecordDetailStack>;
+}
+
+export function canArrange(row: PreventiveDue) {
+  return row.target.kind === "asset" && !!row.pendingRevision && (row.phase === "due" || row.phase === "overdue")
+    && (row.executionRevision === 0 && !row.workOrderId || !!row.workOrderId && row.workStatus === "cancelled");
+}
+function ArrangementFields({ choices, zone, mandatoryCycles, ordinary, emergency }: {
+  choices: Array<{ code: string; name: string; revision: number }>; zone: string; mandatoryCycles: string[]; ordinary: boolean; emergency: boolean;
+}) {
+  const { t } = useLocale(), form = Form.useFormInstance<DecisionFields>();
+  const mode = Form.useWatch("controlMode", form);
+  const additional = Form.useWatch("additional", form);
+  const mandatory = mandatoryCycles.some(id => !id || additional?.includes(id));
+  const dateRule = { validator: async (_: unknown, value?: string) => {
+    if (!businessInstantValid(value)) throw new Error(t("请核对营业时区与安排时间"));
+  } };
+  if (!choices.length || !ordinary && !emergency) return null;
+  return <>
+    <Form.Item label={t("养护安排方式")} name="controlMode" rules={[{ required: true }]}><Select options={[
+      { value: "none", label: t("立即安排原工单") },
+      ...(ordinary ? [{ value: "ordinary", label: t("绑定阻租管控及工单") }] : []),
+      ...(emergency ? [{ value: "emergency", label: t("紧急停租并安排工单") }] : [])
+    ]} /></Form.Item>
+    {(mode === "ordinary" || mode === "emergency") && <>
+      <Form.Item name="typeCode" label={t("管控类型与修订")} rules={[{ required: true }]}><Select options={choices.map(row => ({
+        value: row.code, label: [row.name, row.code, row.revision].join(" · ") }))} /></Form.Item>
+      {mode === "ordinary" && !mandatory && <Form.Item name="startAt" label={t("开始时间（留空立即开始）") + " · " + zone}
+        rules={[dateRule]} {...businessDateBinding(zone)}><DatePicker showTime needConfirm showNow={false} format="YYYY-MM-DD HH:mm:ss" /></Form.Item>}
+      <Form.Item name="plannedEndAt" label={t("预计结束时间") + " · " + zone} rules={[dateRule]} {...businessDateBinding(zone)}>
+        <DatePicker showTime needConfirm showNow={false} format="YYYY-MM-DD HH:mm:ss" /></Form.Item>
+      {mode === "emergency" && <Form.Item name="emergencyConfirmed" valuePropName="checked"
+        rules={[{ validator: async (_, value) => { if (value !== true) throw new Error(t("请确认紧急停租")); } }]}>
+        <Checkbox>{t("已核实须立即停租，冲突订单留待另行处理")}</Checkbox>
+      </Form.Item>}
+    </>}
+  </>;
+}
+
+export function PreventiveArrange({ operation, view, due, onComplete }: DecisionProps & { view: PreventiveView; due: PreventiveDue }) {
+  const { t } = useLocale();
+  const { orders, catalog, work } = operation.context;
+  const { latest, active, preview } = view;
+  const ordinary = orders.session.hasPermission("rental-core:asset:control:manage");
+  const emergency = !!orders.session.user?.permissions?.includes("rental-core:asset:control:emergency");
+  const query = useQuery({ ...rentalRecordRead, meta: { liveRefresh: false }, refetchOnWindowFocus: false, refetchOnReconnect: false,
+    queryKey: ["rental-core", "preventive-arrange", catalog.scopeKey, latest.planId, due.cycleId, due.pendingRevision],
+    enabled: operation.allowed("arrange") && canArrange(due),
+    queryFn: () => operation.protect(async () => {
+      const version = due.pendingRevision === active?.revision ? active : (await operation.api.detail(latest.planId, due.pendingRevision!)).latest;
+      if (version.action !== "activate" || version.planId !== latest.planId || version.revision !== due.pendingRevision
+        || due.target.locationId !== version.plan.locationId) throw new Error(t("养护原件读取失败"));
+      const project = version.plan.projects.find(row => row.id === due.projectId);
+      if (!project) throw new Error(t("养护原件读取失败"));
+      const [staff, policies] = await Promise.all([work.api.workOrderAssignees(due.target.locationId),
+        ordinary || emergency ? catalog.api.assetControlTypes() : []]);
+      return { version, project, staff, policies: policies.filter(item => item.enabled && item.blocksRental && item.requiresWorkOrder
+        && item.releaseRequiresAcceptance && item.workOrderType === project.workType) };
+    }) });
+  const data = query.isSuccess && !query.isPlaceholderData && query.fetchStatus === "idle" ? query.data : undefined;
+  if (!active || !preview || !canArrange(due) || !operation.allowed("arrange")) return <Alert type="warning" title={t("当前修订不可办理，请重新读取原计划。")} />;
+  if (!data) return <Alert type={query.isError ? "error" : "info"} title={t(query.isError ? "养护原件读取失败" : "正在读取原件")} />;
+  const { version, project, staff, policies } = data;
+  const assignee = version.plan.assigneeId;
+  const additional = preview.rows.filter(row => row.cycleId !== due.cycleId && row.target.id === due.target.id && canArrange(row)
+    && row.pendingRevision === version.revision && version.plan.projects.some(item => item.id === row.projectId && item.workType === project.workType));
+  const title = (row: PreventiveDue) => version.plan.projects.find(item => item.id === row.projectId)?.name ?? row.projectId;
+  const blocked = !!assignee && !staff.some(row => row.id === assignee);
+  const mandatoryCycles = additional.filter(row => version.plan.projects.some(item => item.id === row.projectId && item.mandatory)).map(row => row.cycleId);
+  return <RecordDetailStack>
+    <RecordFacts items={[
+      { key: "target", label: "养护对象", value: due.target.label + " · " + due.target.id, wide: true },
+      { key: "project", label: "养护项目", value: project.name }, { key: "type", label: "工单类型", value: t(WORK_ORDER_TYPE_LABELS[project.workType]) },
+      { key: "version", label: "待办原计划修订", value: version.revision }, { key: "location", label: "地点编号", value: due.target.locationId }
+    ]} />
+    {blocked && <Alert type="warning" title={t("原计划负责人已不在可派范围")} />}
+    <PreventiveDecision identity={due.cycleId} action="arrange" operation={operation} onComplete={onComplete} disabled={blocked}
+      initialValues={{ assigneeId: assignee ?? undefined, controlMode: "none" }} command={fields => {
+        const chosen = fields.additional ?? [];
+        const selected = [due, ...additional.filter(item => chosen.includes(item.cycleId))];
+        if (selected.length !== 1 + chosen.length || assignee && fields.assigneeId !== assignee
+          || fields.assigneeId && !staff.some(item => item.id === fields.assigneeId)) throw new Error(t("养护范围已变化，请重新读取。"));
+        const cycles = selected.map(item => ({ cycleId: item.cycleId, planId: version.planId, planRevision: version.revision, expectedRevision: item.executionRevision }));
+        const mandatory = selected.some(row => version.plan.projects.some(item => item.id === row.projectId && item.mandatory));
+        let control: Extract<PreventiveExecution, { action: "arrange" }>["control"] = null;
+        if (fields.controlMode && fields.controlMode !== "none") {
+          const policy = policies.find(item => item.code === fields.typeCode);
+          const urgent = fields.controlMode === "emergency";
+          if (!policy || (urgent ? !emergency || !fields.emergencyConfirmed : !ordinary)) throw new Error(t("请核对管控类型、授权与确认"));
+          const start = fields.startAt;
+          if (start && (urgent || mandatory || !(Date.parse(start) > Date.now()))) throw new Error(t("请核对养护开始时间"));
+          if (fields.plannedEndAt && !(Date.parse(fields.plannedEndAt) > (start ? Date.parse(start) : Date.now())))
+            throw new Error(t("计划结束须晚于开始时间"));
+          control = { typeCode: policy.code, revision: policy.revision, emergency: urgent, startAt: start ?? null, plannedEndAt: fields.plannedEndAt ?? null };
+        }
+        return { action: "arrange", assetId: due.target.id, cycles, control, assigneeId: fields.assigneeId ?? null,
+          operationId: crypto.randomUUID(), reason: fields.reason.trim(), confirmed: true };
+      }}>
+      {additional.length > 0 && <Form.Item name="additional" label={t("合并同件同类到期项目")}><Select mode="multiple" maxCount={31}
+        options={additional.map(item => ({ value: item.cycleId, label: title(item) + " · " + item.projectId }))} /></Form.Item>}
+      <Form.Item name="assigneeId" label={t("负责人")}><Select allowClear disabled={!!assignee || operation.disabled} placeholder={t("未指派")}
+        options={staff.map(item => ({ value: item.id, label: item.displayName + " · " + item.account }))} /></Form.Item>
+      <ArrangementFields choices={policies} zone={version.basis.timeZone} mandatoryCycles={project.mandatory ? [""] : mandatoryCycles} ordinary={ordinary} emergency={emergency} />
+      <Alert type="info" title={t("提醒、工单与阻租分别核对。预计结束时间不自动解除限制。")} />
+    </PreventiveDecision>
+  </RecordDetailStack>;
+}

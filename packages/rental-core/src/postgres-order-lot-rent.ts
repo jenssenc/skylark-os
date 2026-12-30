@@ -11,7 +11,7 @@ import type { RentalCoreFactTransaction } from "./core-fact-storage";
 import { apportionAssetRent } from "./order-asset-rent";
 import type { OrderRentBasis } from "./order-rent-basis";
 import { LOT_RENT_METHOD, confirmedRentSchema, type LotRentPreview, type LotRentPreviewInput } from "./order-rent-confirmation";
-import { decodePossessionJson, readCarrierPossessionEvents } from "./postgres-asset-possession";
+import { decodePossessionJson, readCarrierPossessionEvents, returnBatchKey } from "./postgres-asset-possession";
 import { requestFingerprint } from "./postgres-idempotency";
 import type { RentalOperatingLotRepository } from "./postgres-operating-lots";
 import { postgresUtc } from "./postgres-utc";
@@ -19,11 +19,11 @@ import { postgresUtc } from "./postgres-utc";
 const invalid = () => new ConflictException("原费用行、领取和归还记录无法完整核对，请从原订单核实交接");
 const mismatch = () => new ConflictException("请按每次归还的实物份额完整分配到同地点、同型号的有效批次");
 const metadata = z.object({ reservationId: assetProfileId, locationId: assetProfileId.optional(), exchangeId: z.undefined(),
-  pickupReceipt: allocationPickupReceiptSchema, returnReceipt: z.object({ batchId: assetProfileId,
+  pickupReceipt: allocationPickupReceiptSchema, returnReceipt: z.object({ batchId: returnBatchKey,
     returnedAt: z.string().datetime({ offset: true }), sourceAllocationId: assetProfileId, orderLineId: assetProfileId,
     quantity: z.number().int().positive() }).optional() });
 const allocation = z.object({ id: assetProfileId, locationId: assetProfileId, quantity: z.number().int().positive(), metadata,
-  receivedAt: z.date(), dispositionId: assetProfileId, returnBatchKey: assetProfileId });
+  receivedAt: z.date(), dispositionId: assetProfileId, returnBatchKey });
 type Share = LotRentPreview["assets"][number];
 
 /** 不同订单指认同一批次时，按实际领取到交回的半开区间核数量峰值，处置永久减量。 */

@@ -12,14 +12,15 @@ function monthDate(year: number, month: number, anchor: number) {
 }
 
 export function rentalCyclePeriods(terms: RentalCycleTerms, startAt: string, endAt: string, timeZone: string,
-  rent: number): RentalCyclePeriod[] {
-  if (!isValidTimeZone(timeZone) || !(Date.parse(startAt) < Date.parse(endAt))
+  rent: number, anchorAt = startAt): RentalCyclePeriod[] {
+  if (!isValidTimeZone(timeZone) || !(Date.parse(anchorAt) <= Date.parse(startAt) && Date.parse(startAt) < Date.parse(endAt))
     || Date.parse(startAt) % 1000 !== 0 || Date.parse(endAt) % 1000 !== 0)
     throw new ConflictException("原报价缺少可核的经营时区或整秒租期");
   const { cadence, issueLeadDays, dueLeadDays } = terms;
   const from = businessLocalDateTime(startAt,timeZone), until = businessLocalDateTime(endAt,timeZone);
-  const [year,month,anchor] = from.slice(0,10).split("-").map(Number);
-  const time = from.slice(10), day = businessDayIndex(startAt,timeZone);
+  const origin = businessLocalDateTime(anchorAt,timeZone);
+  const [year,month,anchor] = origin.slice(0,10).split("-").map(Number);
+  const time = origin.slice(10), day = businessDayIndex(anchorAt,timeZone);
   const calendar = cadence.unit === "calendar_month" || cadence.unit === "calendar_quarter";
   if (time !== until.slice(10) || calendar && time !== "T00:00:00")
     throw new BadRequestException("日折算需完整营业日，非整日租期须先核原计费单位与进位规则");
@@ -40,15 +41,17 @@ export function rentalCyclePeriods(terms: RentalCycleTerms, startAt: string, end
     return instant(monthDate(year,startMonth + index * stride,calendar ? 1 : anchor));
   };
   const periods: Omit<RentalCyclePeriod,"amount" | "roundingCent">[] = [];
-  let start = startAt;
-  for (let index = 0; start < endAt; index++) {
+  // 续期保持首次起租的月末/闰日锚点；首段落在短月末不代表后续月份也改到 28 日。
+  let start = startAt, index = 0;
+  while (index < 366 && boundary(index+1) <= startAt) index++;
+  for (; start < endAt; index++) {
     if (index >= 366) throw new BadRequestException("单份协议最多支持 366 期，请按有限租期分段确认");
     const periodStartAt = boundary(index), periodEndAt = boundary(index + 1);
     const end = periodEndAt < endAt ? periodEndAt : endAt;
     const first = businessDayIndex(start,timeZone), days = businessDayIndex(end,timeZone) - first;
     const periodDays = businessDayIndex(periodEndAt,timeZone) - businessDayIndex(periodStartAt,timeZone);
     if (start < periodStartAt || start >= end || days <= 0 || days > periodDays) throw new ConflictException("原计费日无法完整覆盖租期");
-    periods.push({ sequence: index+1, startAt: start, endAt: end, periodStartAt, periodEndAt, days, periodDays,
+    periods.push({ sequence: periods.length+1, startAt: start, endAt: end, periodStartAt, periodEndAt, days, periodDays,
       issueAt: instant(businessDateKeyFromIndex(first - issueLeadDays)), dueAt: instant(businessDateKeyFromIndex(first - dueLeadDays)) });
     start = end;
   }

@@ -6,6 +6,7 @@ import { requestFingerprint as hash } from "./postgres-idempotency";
 import { cycleConflict, type AgreementRow, type CycleStore } from "./postgres-recurring-rental";
 import { type CycleActor } from "./recurring-rental-access";
 import { cycleQuote, type CycleTx } from "./postgres-recurring-source";
+import { cycleRenewals } from "./postgres-recurring-renewal";
 import type { RentalCycleAgreement, RentalCycleAllocation, RentalCycleBill, RentalCycleCashSource } from "./recurring-rental";
 
 type Source = RentalCycleCashSource;
@@ -35,10 +36,11 @@ export async function cycleBilling(tx: CycleTx, store: CycleStore, actor: CycleA
   const original = await cycleQuote(store.access.sources,tx,actor,plan.terms,false);
   if (original.customerId!==row.customerId || original.quoteHash!==row.quoteHash || original.plan.planHash!==row.planHash
     || original.consumedOrderId!==orderId || order.quoteId!==row.quoteId || !await store.orderBound(tx,actor,row)) throw cycleConflict();
+  const { renewals,periods,payable,endAt }=await cycleRenewals(tx,actor,row);
   const cancelled = !!order.cancelledAt || order.status==="CANCELLED" || order.status==="NO_SHOW";
   const changed = order.startAt.toISOString()!==plan.startAt || order.endAt.toISOString()!==plan.endAt
-    || order.effectiveEndAt && order.effectiveEndAt.toISOString()!==plan.endAt || order.fulfillmentLocationId!==plan.locationId
-    || order.finalPayableAmount == null || Number(order.finalPayableAmount)!==plan.payable
+    || (order.effectiveEndAt ?? order.endAt).toISOString()!==endAt || order.fulfillmentLocationId!==plan.locationId
+    || order.finalPayableAmount == null || Number(order.finalPayableAmount)!==payable
     || !!await tx.rentalOrderChange.findFirst({ where:{tenantId,workspaceId,orderId,status:"applied"}, select:{id:true} });
   const proof = sql`v."requestHash"=r."requestHash" AND r.status='succeeded' AND r.response=v.evidence->'receipt'
     AND r.response->>'orderId'=${orderId} AND r.response->>'agreementId'=${row.id} AND r.response->>'planHash'=${row.planHash}
@@ -52,7 +54,7 @@ export async function cycleBilling(tx: CycleTx, store: CycleStore, actor: CycleA
       AND r."orderId"=b."orderId" AND r.action='recurring.agreement' AND r."idempotencyKey"=v."operationKey"
     WHERE b."tenantId"=${tenantId} AND b."workspaceId"=${workspaceId} AND b."agreementId"=${row.id} ORDER BY b.sequence LIMIT 367`);
   for (const [index,b] of issued.entries()) {
-    const p=plan.periods[index];
+    const p=periods[index];
     if (!b.valid || !p || b.sequence!==p.sequence || b.revision>row.revision || b.revision<=(issued[index-1]?.revision ?? 2)
       || b.startAt.toISOString()!==p.startAt || b.endAt.toISOString()!==p.endAt || b.dueAt.toISOString()!==p.dueAt
       || b.issuedAt<row.confirmedAt || b.issuedAt.getTime()<Date.parse(p.issueAt) || money(b.amount)!==p.amount
@@ -113,7 +115,7 @@ export async function cycleBilling(tx: CycleTx, store: CycleStore, actor: CycleA
     unallocated:total("payment","remaining"),unallocatedRefund:total("refund","remaining")};
   const review:RentalCycleAgreement["review"]=cancelled?"original_cancelled":changed?"original_changed":uncertain?"funding_pending":
     funding.unallocated>0 || funding.unallocatedRefund>0 || balance.rental.securityCaptured>0 || balance.rental.corporatePaid ? "allocation_pending" : undefined;
-  return {orderStatus:order.status.toLowerCase(),review,funding,sources,issued,allocations,orderId};
+  return {orderStatus:order.status.toLowerCase(),review,funding,sources,issued,allocations,orderId,renewals,periods,endAt};
 }
 
 export type CycleBilling = Awaited<ReturnType<typeof cycleBilling>>;

@@ -109,11 +109,20 @@ export async function salePlans(tx: WaitTx, actor: WaitActor, chosen: readonly W
 export function substitutionOrders(trades: WaitlistInsight["trades"]) {
   const routes = new Map<string, WaitlistInsight["substitutions"][number]>();
   let unmappedSubstitutionOrders = 0;
-  for (const { orderId, kind, plan, quoteId, cancelled } of trades) {
+  for (const { orderId, kind, plan, quoteId, cancelled, reductions } of trades) {
     if (!orderId || kind !== "substitute") continue;
     if (!plan.allocations) { unmappedSubstitutionOrders++; continue; }
     const requested = new Map(plan.requested.map(line => [line.lineId, line.itemGroupId]));
-    const linked = new Set<string>();
+    const totals = new Map<string, number>(), removed = new Map<string, number>();
+    for (const part of plan.selected) totals.set(part.itemGroupId, (totals.get(part.itemGroupId) ?? 0) + part.quantity);
+    let verified = reductions != null;
+    for (const change of reductions ?? []) for (const item of change.items) {
+      if (!item.itemGroupId) { verified = false; continue; }
+      const quantity = (removed.get(item.itemGroupId) ?? 0) + item.quantity;
+      if (quantity > (totals.get(item.itemGroupId) ?? 0)) verified = false;
+      removed.set(item.itemGroupId, quantity);
+    }
+    const linked = new Map<string, number>();
     for (const part of plan.allocations) {
       const itemGroupId = requested.get(part.lineId);
       if (!itemGroupId) throw invalid();
@@ -123,13 +132,26 @@ export function substitutionOrders(trades: WaitlistInsight["trades"]) {
       const key = JSON.stringify([modelKey(original), modelKey(selected)]);
       let row = routes.get(key);
       if (!row) {
-        row = { original, selected, quantity: 0, cancelledQuantity: 0, quoteIds: [], tradeGroups: [] };
+        row = { original, selected, quantity: 0, cancelledQuantity: 0, reducedQuantity: 0, retainedQuantity: 0,
+          quoteIds: [], tradeGroups: [] };
         routes.set(key, row);
       }
       row.quantity += part.quantity;
-      if (cancelled) row.cancelledQuantity += part.quantity;
-      if (!linked.has(key)) row.quoteIds.push(quoteId);
-      linked.add(key);
+      linked.set(key, (linked.get(key) ?? 0) + part.quantity);
+    }
+    // 同一型号可能由不同型号换入，也可能含未换型行。多种来源合并后只撤掉一部分，无法确定原型号。
+    for (const [key, quantity] of linked) {
+      const row = routes.get(key)!;
+      row.quoteIds.push(quoteId);
+      if (cancelled) { row.cancelledQuantity += quantity; continue; }
+      const id = row.selected.itemGroupId, total = totals.get(id)!, reduction = removed.get(id) ?? 0;
+      if (!verified || reduction > 0 && reduction < total && quantity !== total) {
+        row.reducedQuantity = row.retainedQuantity = null;
+      } else if (row.reducedQuantity !== null && row.retainedQuantity !== null) {
+        const removedHere = reduction === total ? quantity : reduction;
+        row.reducedQuantity += removedHere;
+        row.retainedQuantity += quantity - removedHere;
+      }
     }
   }
   return { substitutions: [...routes.values()], unmappedSubstitutionOrders };

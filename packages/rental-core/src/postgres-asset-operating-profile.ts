@@ -14,7 +14,7 @@ import { ACQUISITION_COST_VIEW } from "./acquisition-cost-basis";
 import { ACQUISITION_READ_CODES } from "./asset-acquisitions";
 import type { ReceiptCostRecord, SerializedAcquisitionCost } from "./receipt-costs";
 import { readAssetRentalLineage } from "./postgres-asset-rental-lineage";
-import { exitedQuantity, type AssetExitSubject } from "./postgres-asset-exit-facts";
+import { exitedQuantity, exitHandoverTotals, type AssetExitSubject } from "./postgres-asset-exit-facts";
 import { AssetRentalLineageQuerySchema, type RentalAssetRentalLineageQuery } from "./asset-rental-lineage";
 import { ASSET_PROFILE_READ_CODES, AssetOperatingProfileSchema, AssetOperatingProfileEventSchema,
   SaveAssetOperatingProfileSchema, assetProfileId, type RentalAssetOperatingProfile,
@@ -40,12 +40,12 @@ export class RentalAssetOperatingProfileRepository<Tx extends RentalCoreFactTran
     if (!assetProfileId.safeParse(assetId).success) throw new BadRequestException("资产引用无效");
     const identity = structuredClone(this.contacts.getRequestIdentity()) as Partial<RequestIdentity> | undefined;
     const workspaceId = this.contacts.getRequestWorkspaceId() ?? "", locations = structuredClone(this.contacts.getRequestLocationIds());
-    const userId = this.contacts.getRequestUserId(), dataScope = this.contacts.getRequestDataScope();
+    const dataScope = this.contacts.getRequestDataScope();
     const actor = assertAssetProfileAuthority(identity, tenantId, workspaceId, write);
     const assertCurrent = () => {
       assertAssetProfileAuthority(this.contacts.getRequestIdentity() as Partial<RequestIdentity>, tenantId, workspaceId, write);
       if (!isDeepStrictEqual(identity, this.contacts.getRequestIdentity()) || !isDeepStrictEqual(locations, this.contacts.getRequestLocationIds())
-        || userId !== this.contacts.getRequestUserId() || dataScope !== this.contacts.getRequestDataScope()
+        || actor !== this.contacts.getRequestUserId() || dataScope !== this.contacts.getRequestDataScope()
         || workspaceId !== this.contacts.getRequestWorkspaceId()) throw new ForbiddenException("资产经营档案身份或范围已变化");
     };
     const current = async () => {
@@ -289,7 +289,8 @@ export class RentalAssetOperatingProfileRepository<Tx extends RentalCoreFactTran
       await scope.current();
       await this.asset(tx, tenantId, workspaceId, assetId);
       const originalOrderWhere = structuredClone(orderWhere());
-      const value = await readAssetRentalLineage(tx, tenantId, workspaceId, assetId, query.data, originalOrderWhere);
+      const value = await readAssetRentalLineage(tx, tenantId, workspaceId, assetId, query.data, originalOrderWhere,
+        this.contacts.getRequestLocationIds());
       await scope.current(); assertOrderRead();
       if (!isDeepStrictEqual(originalOrderWhere, orderWhere())) throw new ForbiddenException("资产租赁追溯订单范围已变化");
       return value;
@@ -331,6 +332,22 @@ export class RentalAssetOperatingProfileRepository<Tx extends RentalCoreFactTran
       return { assetId, profile, registration, custody: { locationId: asset.locationId, locationName: asset.location.name }, history, historyTruncated: events.length > 200 };
     }, { isolationLevel: "RepeatableRead" });
   }
+  /** 档案允许事后补件。锁内按实际交接限定已结束的区间，币种回到原件核对，允许纠正早期误改。 */
+  private async retainExitBasis(tx: Tx, before: RentalAssetOperatingProfile, after: RentalAssetOperatingProfile) {
+    if (before.currency === after.currency && before.acquiredAt === after.acquiredAt && before.activatedAt === after.activatedAt) return;
+    const { tenantId, workspaceId, assetId } = after;
+    const exit = (await exitHandoverTotals(tx, tenantId, workspaceId, "asset", [assetId])).get(assetId);
+    if (!exit) return;
+    if ([after.acquiredAt, after.activatedAt].some(at => at && Date.parse(at) > exit.lastHandoverAt.getTime()))
+      throw new ConflictException("取得和启用时间不能晚于单件实际退出交接，请核对原履历");
+    if (before.currency === after.currency) return;
+    const rows = await tx.$queryRaw<Array<{ currency: string | null }>>(sql`SELECT body#>>'{source,currency}' AS currency
+      FROM rental_asset_exits WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId}
+        AND kind='asset' AND "targetId"=${assetId} AND status='disposed' AND body->'source' ? 'currency'`);
+    if (rows.length !== 1) throw new ServiceUnavailableException("单件退出原币种依据不完整");
+    if (rows[0].currency !== null && rows[0].currency !== after.currency)
+      throw new ConflictException("经营币种与实际退出的原币种不符，请核对原交接");
+  }
   async save(tenantId: string, assetId: string, value: SaveRentalAssetOperatingProfile, tx: Tx) {
     const parsed = SaveAssetOperatingProfileSchema.safeParse(structuredClone(value));
     if (!parsed.success) throw new BadRequestException("经营档案字段或时间关系无效");
@@ -346,14 +363,21 @@ export class RentalAssetOperatingProfileRepository<Tx extends RentalCoreFactTran
       WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND "assetId"=${assetId} FOR UPDATE`);
     const before = rows[0] ? this.profile(rows[0], tenantId, workspaceId, assetId) : null;
     if (rows.length > 1 || input.expectedRevision !== (before?.revision ?? 0)) throw new ConflictException("经营档案已修订，请重新读取后编辑");
-    const recordedAt = new Date().toISOString();
-    if ([input.effectiveFrom, input.acquiredAt, input.activatedAt].some(value => value && Date.parse(value) > Date.parse(recordedAt)))
-      throw new BadRequestException("取得、启用和生效时间须为已发生事实，不能登记未来计划");
+    const now = new Date(), recordedAt = now.toISOString();
+    for (const value of [input.effectiveFrom, input.acquiredAt, input.activatedAt]) {
+      if (value === null) continue;
+      const time = Date.parse(value);
+      if (!Number.isFinite(time) || time > now.getTime())
+        throw new BadRequestException("取得、启用和生效时间须为已发生事实，不能登记未来计划");
+    }
     const { operationId, expectedRevision, reason, confirmed: _confirmed, ...fields } = input;
     const after: RentalAssetOperatingProfile = { ...fields, tenantId, workspaceId, assetId, revision: expectedRevision + 1,
       recordedAt, recordedBy: scope.actor };
-    if (before) await retainPartnerProfile(tx, before, after);
-    const recordedTime = postgresUtc(new Date(recordedAt));
+    if (before) {
+      await this.retainExitBasis(tx, before, after);
+      await retainPartnerProfile(tx, before, after);
+    }
+    const recordedTime = postgresUtc(now);
     await scope.current();
     if (before) {
       const count = await tx.$executeRaw(sql`UPDATE rental_asset_operating_profiles SET revision=${after.revision},body=CAST(${JSON.stringify(after)} AS JSONB),"updatedAt"=${recordedTime}

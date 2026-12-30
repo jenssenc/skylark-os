@@ -24,6 +24,7 @@ export const PARTNER_WRITE_CODES = {
 } as const satisfies Record<PartnerAction, string>;
 export const PARTNER_STATUSES = ["draft", "active", "terminated"] as const;
 export const PARTNER_DEDUCTIONS = ["none", "basis", "payable"] as const;
+export const PARTNER_PAYMENT_STATES = ["unpaid", "partial", "paid", "overpaid", "recoverable", "not_due"] as const;
 export const PARTNER_EXIT_TYPES = ASSET_EXIT_TYPES;
 const text = (max: number) => z.string().trim().min(1).max(max);
 const evidence = text(1000), uuid = z.string().uuid(), positive = z.number().int().positive().max(10_000_000);
@@ -56,7 +57,10 @@ const command = z.object({ operationId: partnerOperation, expectedRevision: revi
 const original = z.object({ kind: z.enum(["asset", "lot"]), id: assetProfileId, revision }).strict();
 const receipt = command.extend({ receiptId: uuid });
 const settlement = command.extend({ settlementId: uuid });
-const payment = settlement.extend({ reference: text(200), occurredAt: at, currency, amount: acquisitionMoney.refine(n => n > 0) });
+const paidAmount = acquisitionMoney.refine(n => n > 0);
+const payment = settlement.extend({ reference: text(200), occurredAt: at, currency, amount: paidAmount,
+  allocations: z.array(z.object({ lineId: uuid, amount: paidAmount }).strict()).min(1).max(1000)
+    .refine(rows => distinct(rows.map(row => row.lineId))).optional() });
 export const partnerCommand = z.discriminatedUnion("action", [
   command.extend({ action: z.literal("draft"), expectedRevision: revision.or(z.literal(0)), terms: partnerTermsSchema }),
   command.extend({ action: z.literal("activate"), counterpartyConfirmation: evidence, rateConfirmed: z.literal(true) }),
@@ -117,10 +121,12 @@ export interface PartnerPreview {
 }
 export interface PartnerSettlement extends Omit<PartnerPreview,"lines"> {
   id: string; status: "reconciling" | "submitted" | "confirmed" | "superseded"; confirmedAt: string | null; accountRevision: number | null;
+  paymentStatus: typeof PARTNER_PAYMENT_STATES[number] | null;
   lines: Array<PartnerSettlementLine & { id: string; disputed: boolean; confirmed: boolean }>;
   paid: number | null; outstanding: number | null; payments: Array<{ id: string; action: "pay" | "reverse_payment";
     paymentId: string | null; amount: number; currency: RentalCurrency; reference: string; occurredAt: string; recordedAt: string;
-    beneficiary: string; channel: string; accountRevision: number; evidenceReference: string }>;
+    beneficiary: string; channel: string; accountRevision: number; evidenceReference: string;
+    allocations: Array<{ lineId: string; amount: number }> }>;
 }
 export interface PartnerTermsVersion {
   revision: number; recordedAt: string; action: "activate" | "extend";

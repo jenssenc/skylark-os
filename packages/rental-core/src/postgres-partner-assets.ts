@@ -6,10 +6,11 @@ import { z } from "zod";
 import type { RentalCoreFactContacts, RentalCoreFactStorage, RentalCoreFactTransaction } from "./core-fact-storage";
 import type { RentalAssetAccountingRepository } from "./postgres-asset-accounting";
 import { lockRentalBusinessTenant } from "./postgres-business-fence";
+import { requestFingerprint } from "./postgres-idempotency";
 import { requireRentalIndustryEntitlement, RENTAL_INDUSTRY_FEATURES } from "./industry-entitlements";
 import { PARTNER_ACCOUNT, PARTNER_PAY, PARTNER_SETTLE, PARTNER_WRITE_CODES, partnerListQuery, partnerMonth,
   type PartnerAgreement, type PartnerCommand, type PartnerList, type PartnerOperation } from "./partner-assets";
-import { decodePartner, partnerActor, partnerConflict, partnerHistory, partnerSummary, persistPartner, readPartner,
+import { decodePartner, partnerActor, partnerConflict, partnerHistory, partnerNamespace, partnerOperationKey, partnerSummary, persistPartner, readPartner,
   type AgreementRow, type PartnerActor, type PartnerRecord } from "./postgres-partner-storage";
 import { partnerEvidence, partnerIdentity, partnerReceipt, partnerReceive, partnerReturn, releasedQuantity,
   type PartnerSources } from "./postgres-partner-receiving";
@@ -95,7 +96,7 @@ export class RentalPartnerRepository<Tx extends RentalCoreFactTransaction> {
       return partnerPreview(tx, this.accounting(), actor, record, month, new Date(), handovers);
     });
   }
-  async verify(tenantId: string, receipt: Exclude<PartnerOperation, { status: "unknown" }>) {
+  async verify(tenantId: string, receipt: Exclude<PartnerOperation, { status: "unknown" }> & { rejectionFingerprint?: string }) {
     const actor = partnerActor(tenantId, receipt.action);
     return this.observe(tenantId, async tx => {
       const record = await readPartner(tx, actor, receipt.id, false);
@@ -105,7 +106,16 @@ export class RentalPartnerRepository<Tx extends RentalCoreFactTransaction> {
       if ([PARTNER_PAY, PARTNER_SETTLE].includes(PARTNER_WRITE_CODES[receipt.action]))
         await partnerBases(tx, this.accounting(), actor, record, new Date());
       actor.current();
-      if (receipt.status === "rejected") return true;
+      if (receipt.status === "rejected") {
+        const { rejectionFingerprint, ...rejected } = receipt;
+        const key = partnerOperationKey(actor, receipt.operationId);
+        const rows = await tx.$queryRaw<Array<{ requestHash: string }>>(sql`SELECT i."requestHash" FROM rental_order_idempotency_records i
+          WHERE i."tenantId"=${tenantId} AND i."workspaceId"=${actor.workspaceId} AND i.action=${partnerNamespace}
+            AND i."idempotencyKey"=${key} AND i.status='succeeded' AND i."orderId" IS NULL AND i.response=CAST(${JSON.stringify(receipt)} AS JSONB)
+            AND NOT EXISTS (SELECT 1 FROM rental_partner_events e WHERE e."tenantId"=i."tenantId"
+              AND e."workspaceId"=i."workspaceId" AND e."operationKey"=i."idempotencyKey")`);
+        return rows.length === 1 && rejectionFingerprint === requestFingerprint({ key, rejected, requestHash: rows[0].requestHash });
+      }
       const event = timeline[receipt.revision - 1];
       return event?.eventId === receipt.eventId && event.operationId === receipt.operationId && event.action === receipt.action
         && event.recordedAt === receipt.recordedAt && event.recordedBy === actor.userId;
@@ -172,7 +182,9 @@ export class RentalPartnerRepository<Tx extends RentalCoreFactTransaction> {
           throw new ConflictException("须先完成并核对全部实物交回");
         record.status = "terminated";
       } else if (input.action === "account") {
-        if (!record.activatedAt || Date.parse(input.verifiedAt) > now.getTime()) throw partnerConflict();
+        const previous = record.accounts.at(-1);
+        if (!record.activatedAt || Date.parse(input.verifiedAt) > now.getTime()
+          || previous && Date.parse(input.verifiedAt) <= Date.parse(previous.verifiedAt)) throw partnerConflict();
         record.accounts.push({ revision: record.revision, beneficiary: input.beneficiary, accountReference: input.accountReference,
           accountLastFour: input.accountLastFour, verifiedAt: input.verifiedAt, evidenceReference: input.evidenceReference });
       } else {

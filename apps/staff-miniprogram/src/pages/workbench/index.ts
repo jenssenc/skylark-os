@@ -13,6 +13,7 @@ import { ROUTES, buildUrl, navigate, relaunch, toast } from "../../core/ui";
 import { describeError } from "../../core/errors";
 import { canViewExits } from "../asset-ledger/exit-operation";
 import { canReadCycles } from "../../api/cycles";
+import { canReadMaintenance } from "../../api/preventive";
 
 /**
  * S03 工作台：英雄卡（当前空间/品类）→ 四个快捷入口 → 今日待办计数 → 待处理事项 → 常用功能。
@@ -130,6 +131,7 @@ Page({
     if (can("rental-core:maintenance:view")) quick.push({ key: "workOrders", label: "工单处理", icon: "tool", color: "purple" });
     const common: QuickAction[] = [];
     if (canReadCycles()) common.push({ key: "cycles", label: "周期协议", icon: "orders", color: "" });
+    if (canReadMaintenance()) common.push({ key: "preventive", label: "预防养护", icon: "tool", color: "" });
     if (canTenant("rental-os:member:view")) common.push({ key: "customers", label: "客户查询", icon: "user-search", color: "" });
     if (canTenant("rental-os:member:review", "rental-os:member:qualification-review")) common.push({ key: "reviews", label: "审核待办", icon: "shield", color: "purple" });
     if (can("rental-core:asset:view", "rental-core:asset:manage")) common.push({ key: "assets", label: `${t.assetLabel}管理`, icon: "box", color: "green" });
@@ -267,6 +269,9 @@ Page({
         if (can("rental-core:asset:view", "rental-core:asset:manage")) navigate(ROUTES.assetLedger);
         else if (canViewExits()) navigate(buildUrl(ROUTES.assetLedger, { tab: "exits" }));
         return;
+      case "preventive":
+        if (canReadMaintenance()) navigate(ROUTES.preventive);
+        break;
       case "cycles":
         if (canReadCycles()) navigate(ROUTES.cycles);
         return;

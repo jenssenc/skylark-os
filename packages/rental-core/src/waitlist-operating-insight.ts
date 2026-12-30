@@ -69,6 +69,8 @@ export interface WaitlistOperatingView extends WaitlistModelKey {
 export interface WaitlistSubstitution {
   original: WaitlistModelKey; selected: WaitlistModelKey;
   quantity: number; cancelledQuantity: number;
+  /** 整单撤销优先。未撤单中因部分取消减少的数量与余量，合并后不能区分原行时均待核。 */
+  reducedQuantity: number | null; retainedQuantity: number | null;
   quoteIds: string[]; tradeGroups: WaitlistTradeGroup[];
 }
 export interface WaitlistModelAnalysis {

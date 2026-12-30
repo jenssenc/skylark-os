@@ -1,0 +1,113 @@
+/** 本人续约只提交原订单续租申请。独立查回首次受理与当前补款/生效结果，不按时间推断生效。 */
+import { ConflictException, ForbiddenException } from "@nestjs/common";
+import { sqltag as sql } from "@prisma/client/runtime/library";
+import { requestFingerprint as hash } from "./postgres-idempotency";
+import { sumMoney } from "./money";
+import { partnerCycleSupply } from "./postgres-partner-supply";
+import { rentalCyclePeriods } from "./recurring-rental-periods";
+import { cycleInputs } from "./recurring-rental-validation";
+import { cycleClock, type CycleSources, type CycleTx } from "./postgres-recurring-source";
+import type { CycleActor } from "./recurring-rental-access";
+import type { AgreementRow } from "./postgres-recurring-rental";
+import type { RentalIndustryEntitlement } from "./industry-entitlements";
+import type { RentalCycleRenewal, RentalCycleRenewalInput, RentalCycleRenewalPreview, RentalCycleRenewalQuery } from "./recurring-rental";
+
+const changed = () => new ConflictException("原协议、续租试算或供给已变化，请核对原订单和本次申请");
+export async function prepareCycleRenewal(tx:CycleTx, sources:CycleSources, actor:CycleActor, row:AgreementRow,
+  request:RentalCycleRenewalQuery, count:number, entitlement:RentalIndustryEntitlement<CycleTx>) {
+  const {tenantId,workspaceId}=actor, {orderId,plan}=row;
+  if (!actor.client || actor.userId!==row.customerId) throw new ForbiddenException("只能由本人准备续约");
+  if (!orderId || row.status!=="active" || request.revision!==row.revision || request.planHash!==row.planHash
+    || request.agreementId!==row.id || count>=366) throw changed();
+  const {core,business}=sources.primary;
+  const order=await core.lockOrderForUpdate(tenantId,orderId,tx);
+  if (order.customerId!==actor.userId || order.customerType!=="personal" || order.membershipSnapshot?.enterpriseContractAndPayer
+    || order.quoteId!==row.quoteId || order.currency!==plan.currency || order.fulfillmentMode==="carrier_shipping") throw changed();
+  const previous=await core.listOrderExtensions(tenantId,orderId,tx);
+  if (previous.some(e=>e.status==="pending_payment")) throw new ConflictException("原续租仍待补款，请先查原申请");
+  const from=order.effectiveEndAt ?? order.endAt;
+  if (Date.parse(from)<=(await cycleClock(tx)).getTime() || Date.parse(request.newEndAt)<=Date.parse(from)) throw changed();
+  await core.assertOrderExtensionAvailable(tenantId,order,request.newEndAt,tx);
+  // 使用续租域已有的事务内价格读取器；不传企业批准，不申请授信或附加新服务。
+  const priced=await business.quoteEnterpriseExtension(tenantId,order,previous,{newEndAt:request.newEndAt},"immediate",tx);
+  if (priced.orderId!==order.id || priced.originalEndAt!==from || priced.newEndAt!==request.newEndAt || priced.currency!==plan.currency
+    || priced.settlementMode!=="immediate" || priced.serviceSnapshots?.length || priced.serviceAmount!==0
+    || ![priced.rentalAmount,priced.payableAmount,priced.depositDelta,priced.preAuthDelta].every(n=>Number.isFinite(n)&&n>=0)
+    || (priced.pricingSnapshot ? priced.pricingSnapshot.refundReview || priced.pricingSnapshot.differenceAmount!==priced.payableAmount
+      || priced.pricingSnapshot.previousPayableAmount!==order.finalPayableAmount || priced.pricingSnapshot.scope==="exchange_line"
+      || order.serviceSnapshots?.length || priced.pricingSnapshot.chargeLines.some(line=>line.code==="prior-balance")
+      : priced.rentalAmount!==priced.payableAmount)) throw changed();
+  const supply=await partnerCycleSupply(tx,{tenantId,workspaceId},orderId,new Date(order.startAt),new Date(request.newEndAt),entitlement);
+  const periods=rentalCyclePeriods(plan.terms,from,request.newEndAt,plan.timeZone,priced.payableAmount,plan.startAt)
+    .map(p=>({...p,sequence:count+p.sequence}));
+  if (plan.terms.proration==="whole_period" && periods[0].periodStartAt!==from)
+    throw new ConflictException("原末期已按整期收费，请先核对原费用，不能重复按同一整期续租");
+  if (count+periods.length>366) throw changed();
+  const view={agreementId:row.id,revision:row.revision,planHash:row.planHash,orderId,originalEndAt:from,newEndAt:request.newEndAt,
+    currency:plan.currency,rentalAmount:priced.rentalAmount,payableAmount:priced.payableAmount,depositDelta:priced.depositDelta,
+    preAuthDelta:priced.preAuthDelta,paymentRequired:priced.paymentRequired,periods};
+  const basisHash=hash({tenantId,workspaceId,customerId:actor.userId,orderUpdatedAt:order.updatedAt,priced,supply});
+  const preview:RentalCycleRenewalPreview={...view,previewHash:hash({basisHash,view})};
+  return {preview,priced,supply,basisHash};
+}
+
+/** 周期修订、原申请幂等记录和当前续租行三方一致，才可以将新增期间接在原计划后面。
+ * 已确认的申请可被随后补款/取消，但不能改写原申请当时的状态。 */
+export async function cycleRenewals(tx: CycleTx,actor: CycleActor,row: AgreementRow,through = row.revision) {
+  const {tenantId,workspaceId}=actor,{orderId,plan}=row;
+  if (!orderId) throw changed();
+  const records=await tx.$queryRaw<Array<{revision:number;occurredAt:Date;operationKey:string;requestHash:string;originalHash:string;
+    preview:RentalCycleRenewalPreview;input:RentalCycleRenewalInput;basisHash:string;extensionId:string;effectiveAt:Date|null;
+    status:RentalCycleRenewal["status"];valid:boolean}>>(sql`SELECT v.revision,v."occurredAt",v."operationKey",v."requestHash",
+      v.evidence->'input' AS input,v.evidence->'preview' AS preview,v.evidence->>'basisHash' AS "basisHash",
+      e.id AS "extensionId",e.status,e."effectiveAt",a."requestHash" AS "originalHash",
+      (v.audience='client' AND v."actorId"=${row.customerId} AND v."requestHash"=r."requestHash"
+        AND r.response=v.evidence->'receipt' AND r.response->>'action'='renew' AND r.response->>'state'='committed'
+        AND r.response->>'revision'=v.revision::text AND r.response->>'agreementId'=v."agreementId"
+        AND r.response->>'operationId'=v.evidence#>>'{input,operationId}' AND r.response->>'planHash'=${row.planHash}
+        AND r.response->>'orderId'=e."orderId" AND r.response->>'extensionId'=e.id
+        AND r.response->>'extensionState'=a.response#>>'{extension,status}' AND a.response#>>'{extension,id}'=e.id
+        AND a.response#>>'{extension,orderId}'=e."orderId" AND e."createdBy"=${"client:"+row.customerId}
+        AND e."settlementMode"='immediate' AND e.currency=${plan.currency} AND e."serviceAmount"=0
+        AND v.evidence#>>'{preview,originalEndAt}'=to_char(e."originalEndAt",'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
+        AND v.evidence#>>'{preview,newEndAt}'=to_char(e."newEndAt",'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
+        AND v.evidence#>'{preview,rentalAmount}'=to_jsonb(e."rentalAmount") AND v.evidence#>'{preview,payableAmount}'=to_jsonb(e."payableAmount")
+        AND v.evidence#>'{preview,depositDelta}'=to_jsonb(e."depositDelta") AND v.evidence#>'{preview,preAuthDelta}'=to_jsonb(e."preAuthDelta")) AS valid
+    FROM rental_cycle_revisions v LEFT JOIN rental_order_idempotency_records r ON r."tenantId"=v."tenantId" AND r."workspaceId"=v."workspaceId"
+      AND r.action='recurring.agreement' AND r."orderId"=${orderId} AND r."idempotencyKey"=v."operationKey" AND r.status='succeeded'
+    LEFT JOIN rental_order_extensions e ON e."tenantId"=v."tenantId" AND e."workspaceId"=v."workspaceId" AND e."orderId"=${orderId}
+      AND e."idempotencyKey"=v."operationKey"
+    LEFT JOIN rental_order_idempotency_records a ON a."tenantId"=e."tenantId" AND a."workspaceId"=e."workspaceId"
+      AND a.action='order.extend' AND a."orderId"=e."orderId" AND a."idempotencyKey"=e."idempotencyKey" AND a.status='succeeded'
+    WHERE v."tenantId"=${tenantId} AND v."workspaceId"=${workspaceId} AND v."agreementId"=${row.id} AND v.action='renew' AND v.revision<=${through}
+    ORDER BY v.revision LIMIT 367`);
+  if (records.length>366) throw changed();
+  const renewals:RentalCycleRenewal[]=[], periods=[...plan.periods];
+  let payable=plan.payable, endAt=plan.endAt;
+  for (const record of records) {
+    const {preview,extensionId,status,effectiveAt,basisHash,revision}=record;
+    const input=cycleInputs.renew.safeParse(record.input).data;
+    if (!record.valid || !input || !preview || !basisHash || !extensionId || revision>row.revision
+      || input.agreementId!==row.id || input.planHash!==row.planHash || input.revision+1!==revision
+      || (plan.terms.proration==="whole_period")!==(input.acceptWholePeriod===true)
+      || input.previewHash!==preview.previewHash || input.newEndAt!==preview.newEndAt || preview.orderId!==orderId
+      || preview.agreementId!==row.id || preview.revision!==input.revision || preview.planHash!==row.planHash
+      || preview.originalEndAt!==endAt || preview.currency!==plan.currency
+      || record.operationKey!=="cycle:"+hash([tenantId,workspaceId,"client",row.customerId,input.operationId])
+      || record.requestHash!==hash({action:"renew",input}) || record.originalHash!==hash({orderId,newEndAt:input.newEndAt,services:[]})
+      || !["pending_payment","effective","cancelled","expired"].includes(status) || (status==="effective")!==!!effectiveAt
+      || !preview.paymentRequired && status!=="effective" || effectiveAt && effectiveAt.getTime()>Date.parse(endAt)) throw changed();
+    const {previewHash,...view}=preview;
+    if (previewHash!==hash({basisHash,view}) || !Array.isArray(preview.periods) || !preview.periods.length
+      || preview.periods[0].startAt!==endAt || preview.periods.at(-1)?.endAt!==preview.newEndAt
+      || preview.periods.some((p,i)=>p.sequence!==periods.length+i+1 || (i>0 && p.startAt!==preview.periods[i-1].endAt))
+      || sumMoney(preview.periods.map(p=>p.amount))!==preview.payableAmount) throw changed();
+    renewals.push({...preview,extensionId,status,confirmedAt:record.occurredAt.toISOString(),effectiveAt:effectiveAt?.toISOString()});
+    if (status==="effective") {
+      periods.push(...preview.periods);
+      endAt=preview.newEndAt;
+      payable=sumMoney([payable,preview.payableAmount]);
+    }
+  }
+  return {renewals,periods,payable,endAt};
+}

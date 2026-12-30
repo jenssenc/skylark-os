@@ -1,12 +1,12 @@
 /** 仅取原分配、实物交接和换货凭据。分批归还按原领取数量守恒，缺少交接时点不采用计划归还时间。 */
-import { assetWindows, UtilizationReadLimit } from "./postgres-asset-utilization-batch";
+import { assetWindows, markLimitedViews, UtilizationReadLimit, type UtilizationRead } from "./postgres-asset-utilization-batch";
 import type { Prisma } from "@prisma/client";
 import { join, sqltag as sql } from "@prisma/client/runtime/library";
 import { z } from "zod";
 import { allocationPickupReceiptSchema } from "./allocation-pickup-evidence";
 import { assetProfileId } from "./asset-operating-profile";
 import { assetPossession, type CarrierPossessionEvent } from "./asset-possession";
-import { readReservationTimeline, type AssetSiteChange, type UtilizationHistory } from "./asset-utilization-history";
+import { missingReservation, readReservationTimeline, reservationCutoff, type AssetSiteChange, type UtilizationHistory } from "./asset-utilization-history";
 import { decodePossessionJson } from "./postgres-asset-possession";
 import { postgresUtc } from "./postgres-utc";
 import type { RentalAllocationPickupReceipt, RentalRuleConfig } from "./contracts";
@@ -18,7 +18,7 @@ import type { UtilizationExitAccess } from "./postgres-asset-utilization-exit";
 import type { LotPossessionMapping, LotPortion } from "./postgres-asset-utilization-lot";
 
 export interface UtilizationPool { itemGroupId: string; locationId: string }
-export interface StockRead { pool: UtilizationPool; history: UtilizationHistory }
+export interface StockRead extends UtilizationRead { pool: UtilizationPool }
 export const poolKey = ({ itemGroupId, locationId }: UtilizationPool) => JSON.stringify([itemGroupId, locationId]);
 
 /** 按精确的型号、地点对传入本批范围，不把两个独立 IN 列表拼成未请求的库存池。 */
@@ -52,7 +52,7 @@ interface AllocationRow {
   dispositionId: string | null; bufferUntil: Date | null; returnBatchKey: string | null;
   inspectedPickupAt: Date | null; returnInspected: boolean;
   reservedAt: Date | null; rule: RentalRuleConfig; exchangedInAt: Date | null; exchangedOutAt: Date | null;
-  cancelledAt: Date | null; expiresAt: Date | null;
+  cancelledAt: Date | null; expiresAt: Date | null; reservationState: string | null;
   orderUpdatedAt?: Date; allocationCreatedAt?: Date; allocationUpdatedAt?: Date; receiptRecordedAt?: Date | null; basisVersion?: string;
 }
 
@@ -184,7 +184,8 @@ function outbound(history: UtilizationHistory, row: AllocationRow, shipment: Shi
 }
 
 type MappedLine = UtilizationPool & { orderId: string; orderLineId: string; until: number };
-type ReadSubject = { assets: { assetId: string; history: UtilizationHistory }[] } | { stocks: StockRead[] }
+type AssetSubject = { assetId: string; history: UtilizationHistory };
+type ReadSubject = { assets: (AssetSubject | (AssetSubject & UtilizationRead))[] } | { stocks: StockRead[] }
   | { mappedLines: MappedLine[] };
 
 function requestedLines(rows: MappedLine[]) {
@@ -200,11 +201,13 @@ async function readEvidence(tx: RentalCoreFactTransaction, scope: UtilizationSou
   const { tenantId, workspaceId } = scope;
   const serialized = "assets" in subject;
   const stocks = "stocks" in subject;
-  const from = serialized ? sql`opening.lo` : sql`requested.lo`;
   const until = serialized ? sql`opening.hi` : sql`requested.hi`;
-  // 同一份领取跨窗分批归还，仍须读齐拆分行对账。计划到期不能证明已归还。
-  const closed = sql`a.status='returned' AND r.status='released' AND r."releasedQuantity"=r.quantity
-    AND r."endAt"<=${from} AND r."updatedAt"<${from} AND d."receivedAt"<=${from}`;
+  const links = sql`LEFT JOIN rental_reservations r ON r."orderId"=o.id AND r."tenantId"=o."tenantId" AND r."workspaceId"=o."workspaceId"
+      AND r."orderLineId"=a."orderLineId" AND (r."itemGroupId"=a."itemGroupId" OR a.status='released' AND r.id=a.metadata->>'reservationId')
+      AND (a.metadata->>'reservationId' IS NULL OR r.id=a.metadata->>'reservationId')
+    LEFT JOIN rental_stock_dispositions d ON d."orderId"=o.id AND d."tenantId"=o."tenantId" AND d."workspaceId"=o."workspaceId"
+      AND d."itemGroupId"=a."itemGroupId" AND d."assetId" IS NOT DISTINCT FROM a."assetId" AND d.quantity=a.quantity
+      AND d."dedupeKey"=concat(d."returnBatchKey",':',r.id,':',a.id)`;
   const poolJoin = stocks ? sql`JOIN ${stockWindows(subject.stocks)} ON requested."itemGroupId"=a."itemGroupId"
     AND requested."locationId"=coalesce(r."locationId",o."fulfillmentLocationId")`
     : serialized ? sql`` : requestedLines(subject.mappedLines);
@@ -215,10 +218,16 @@ async function readEvidence(tx: RentalCoreFactTransaction, scope: UtilizationSou
       AND d."tenantId"=${tenantId} AND d."workspaceId"=${workspaceId} AND d."receivedAt"<=requested.lo
     GROUP BY requested."assetId",requested.lo,requested.hi
   ) opening ON opening."assetId"=a."assetId"` : sql``;
-  const resource = serialized ? sql`(${closed} AND d."bufferUntil"<=${from} AND d."receivedAt"<opening.at) IS NOT TRUE
-      AND (a.status='released' AND r.status='cancelled' AND o."cancelledAt"<=opening.lo AND d.id IS NULL
+  // 同一份领取跨窗分批归还，仍须读齐拆分行对账。合读和受限窗口使用相同的期初裁定。
+  function relevant(from: ReturnType<typeof sql>, lastReceipt: ReturnType<typeof sql>) {
+    const closed = sql`a.status='returned' AND r.status='released' AND r."releasedQuantity"=r.quantity
+      AND r."endAt"<=${from} AND r."updatedAt"<${from} AND d."receivedAt"<=${from}`;
+    return serialized ? sql`(${closed} AND d."bufferUntil"<=${from} AND d."receivedAt"<${lastReceipt}) IS NOT TRUE
+      AND (a.status='released' AND r.status='cancelled' AND o."cancelledAt"<=${from} AND d.id IS NULL
         AND a.metadata->'pickupReceipt' IS NULL AND a.metadata->'returnReceipt' IS NULL) IS NOT TRUE`
-    : stocks ? sql`a."assetId" IS NULL AND (${closed}) IS NOT TRUE` : sql`a."assetId" IS NULL`;
+      : stocks ? sql`a."assetId" IS NULL AND (${closed}) IS NOT TRUE` : sql`a."assetId" IS NULL`;
+  }
+  const resource = relevant(serialized ? sql`opening.lo` : sql`requested.lo`, sql`opening.at`);
   // 签收会把预占平移到实际租期，换出也可能将预占起点改成创建时间。首次交接前仍按原约定起点还原准备期。
   // 换出前像只冻结一条 allocation，后像包含整行 allocations。换入后分批归还仍沿原领取键和原件数核对。
   const all = await tx.$queryRaw<AllocationRow[]>(sql`
@@ -228,6 +237,7 @@ async function readEvidence(tx: RentalCoreFactTransaction, scope: UtilizationSou
       CASE WHEN incoming.id IS NULL AND (outgoing.id IS NOT NULL OR o."fulfillmentMode"='carrier_shipping') THEN o."startAt"
         ELSE coalesce(r."startAt",o."startAt") END AS "startAt",
       coalesce(r."endAt",o."effectiveEndAt",o."endAt") AS "endAt",r."createdAt" AS "reservedAt",r."expiresAt",o."cancelledAt",
+      upper(r.status::text) AS "reservationState",
       jsonb_build_object('fulfillment',jsonb_build_object(
         'pickupBufferMinutes',o."ruleSnapshot"#>'{fulfillment,pickupBufferMinutes}',
         'returnBufferMinutes',o."ruleSnapshot"#>'{fulfillment,returnBufferMinutes}')) AS rule,
@@ -254,13 +264,8 @@ async function readEvidence(tx: RentalCoreFactTransaction, scope: UtilizationSou
     FROM rental_allocations a JOIN rental_orders o ON o.id=a."orderId"
     ${opening}
     LEFT JOIN rental_order_lines l ON l.id=a."orderLineId" AND l."orderId"=o.id
-    LEFT JOIN rental_reservations r ON r."orderId"=o.id AND r."tenantId"=o."tenantId" AND r."workspaceId"=o."workspaceId"
-      AND r."orderLineId"=a."orderLineId" AND (r."itemGroupId"=a."itemGroupId" OR a.status='released' AND r.id=a.metadata->>'reservationId')
-      AND (a.metadata->>'reservationId' IS NULL OR r.id=a.metadata->>'reservationId')
+    ${links}
     ${poolJoin}
-    LEFT JOIN rental_stock_dispositions d ON d."orderId"=o.id AND d."tenantId"=o."tenantId" AND d."workspaceId"=o."workspaceId"
-      AND d."itemGroupId"=a."itemGroupId" AND d."assetId" IS NOT DISTINCT FROM a."assetId" AND d.quantity=a.quantity
-      AND d."dedupeKey"=concat(d."returnBatchKey",':',r.id,':',a.id)
     LEFT JOIN rental_inspection_records pickup ON pickup.id=a.metadata #>> '{pickupReceipt,batchId}'
       AND pickup."tenantId"=o."tenantId" AND pickup."workspaceId"=o."workspaceId" AND pickup."orderId"=o.id AND pickup.stage='pickup'
     LEFT JOIN rental_inspection_records received ON received.id=d."inspectionId" AND received.stage='return'
@@ -295,12 +300,14 @@ async function readEvidence(tx: RentalCoreFactTransaction, scope: UtilizationSou
   }
   const locations = scope.locations && new Set(scope.locations);
   const hidden = new Set<string>(), groups = new Map<string, AllocationRow[]>();
+  const hiddenIds = new Set<string>();
   const assetRows: AllocationRow[] = [], carriers: string[] = [];
   for (const row of all) {
     const key = serialized ? row.assetId! : stocks
       ? poolKey({ itemGroupId: row.itemGroupId!, locationId: row.locationId }) : row.orderLineId;
     if (visible && !visible.has(row.orderId) || locations && (!locations.has(row.locationId) || row.arrival && !locations.has(row.arrival))) {
       hidden.add(key);
+      hiddenIds.add(row.id);
       continue;
     }
     const group = groups.get(key) ?? [];
@@ -308,6 +315,28 @@ async function readEvidence(tx: RentalCoreFactTransaction, scope: UtilizationSou
     groups.set(key, group);
     if (serialized) assetRows.push(row);
     if (row.status !== "released" && row.fulfillmentMode === "carrier_shipping") carriers.push(row.orderId);
+  }
+  if (hidden.size && !detailed && (serialized || stocks)) {
+    // 原经营交接及养护读口没有月份投影，仍沿整窗遮蔽。多月报表只核这批受限分配命中了哪些原请求。
+    const views: UtilizationRead[] = [];
+    for (const item of serialized ? subject.assets : subject.stocks) {
+      const key = "assetId" in item ? item.assetId : poolKey(item.pool);
+      if (!("periods" in item) || !hidden.has(key)) continue;
+      hidden.delete(key);
+      if (item.periods.length === 1) item.limitedViews.set(item.periods[0].index, item.history.window);
+      else views.push(item);
+    }
+    const target = serialized ? sql`a."assetId"=p.id`
+      : sql`a."itemGroupId"=p.id AND coalesce(r."locationId",o."fulfillmentLocationId")=p."locationId"`;
+    const receipt = sql`(SELECT max(received."receivedAt") FROM rental_stock_dispositions received
+      WHERE received."assetId"=p.id AND received."tenantId"=${tenantId} AND received."workspaceId"=${workspaceId}
+        AND received."receivedAt"<=p.lo)`;
+    await markLimitedViews(tx, views, sql`EXISTS (
+      SELECT 1 FROM rental_allocations a JOIN rental_orders o ON o.id=a."orderId" ${links}
+      WHERE o."tenantId"=${tenantId} AND o."workspaceId"=${workspaceId} AND o."createdAt"<p.hi AND ${target}
+        AND a.id IN (SELECT jsonb_array_elements_text(${JSON.stringify([...hiddenIds])}::jsonb))
+        AND ${relevant(sql`p.lo`, receipt)}
+    )`);
   }
   const released = await releasedAssignments(tx, scope, assetRows);
   const carrier = await carrierEvidence(tx, scope, carriers, asOf, detailed);
@@ -342,7 +371,8 @@ function possessionSource(evidence: Evidence, key: string, targetId: string, obs
   const rows = evidence.groups.get(key) ?? [];
   const orders = [...new Set(rows.map(row => row.orderId))].sort();
   observe(targetId, "possession:" + key, accountingFactRevision({
-    hidden: evidence.hidden.has(key), rows: accountingFactRows(rows, row => row.id),
+    // 原版本已在 basisVersion 绑定整条预占。供区间判定展开的状态不重复计入经营原件摘要。
+    hidden: evidence.hidden.has(key), rows: accountingFactRows(rows.map(({ reservationState, ...source }) => source), row => row.id),
     holds: accountingFactRows(evidence.holdFacts.filter(row => row.assetId === key), row => row.id ?? row.orderId),
     releases: accountingFactRows(rows.map(row => ({ id: row.id, at: evidence.releases.get(row.id) ?? null })), row => row.id),
     carriers: orders.map(id => ({ id, version: evidence.carrier.get(id)?.basisVersion ?? null }))
@@ -487,6 +517,7 @@ function applyEvidence(index: ReturnType<typeof indexAllocations>, { bound, rele
     }
     const earliest = row.startAt.getTime();
     const orderHold = reservedAt?.get(row.orderId);
+    const cutoff = serialized ? reservationCutoff(row.reservationState, row.reservedAt, row.expiresAt, row.cancelledAt, history.end) : undefined;
     if (!row.linkedLine || row.quantity <= 0 || serialized && row.quantity !== 1 || !row.returnInspected) {
       history.gap("source_conflict", portion?.pickup ?? row.reservedAt?.getTime(), through, row.id);
       continue;
@@ -498,13 +529,13 @@ function applyEvidence(index: ReturnType<typeof indexAllocations>, { bound, rele
       const from = assigned?.assignedAt ? Date.parse(assigned.assignedAt) : orderHold;
       if (!serialized || pickup || row.dispositionId || assigned?.locationId && assigned.locationId !== row.locationId) {
         history.gap("source_conflict", row.reservedAt?.getTime(), history.end, row.id);
-      } else if (typeof from !== "number" || !row.reservationId || !row.reservedAt || release === undefined
+      } else if (cutoff === undefined || typeof from !== "number" || !row.reservationId || !row.reservedAt || release === undefined
         || !Number.isFinite(release) || release < from || release > history.asOf || row.cancelledAt && release > row.cancelledAt.getTime()) {
-        history.gap("reservation_missing", row.reservedAt?.getTime(), row.endAt.getTime(), row.id);
+        missingReservation(history, row.id, earliest, row.endAt.getTime(), row.reservedAt?.getTime(), cutoff ?? history.end, row.rule);
       } else {
         reservationOrders.add(row.orderId);
         readReservationTimeline(history, row.id, row.locationId, row.quantity, earliest, row.endAt.getTime(),
-          Math.max(from, row.reservedAt.getTime()), Math.min(release, row.expiresAt?.getTime() ?? Infinity), row.rule);
+          Math.max(from, row.reservedAt.getTime()), Math.min(release, cutoff), row.rule);
       }
       continue;
     }
@@ -524,13 +555,12 @@ function applyEvidence(index: ReturnType<typeof indexAllocations>, { bound, rele
       }
       outbound(history, row, shipment, sites);
       const from = assigned?.assignedAt ? Date.parse(assigned.assignedAt) : orderHold;
-      if (serialized && from !== undefined && Number.isFinite(from)) {
+      if (serialized && cutoff !== undefined && from !== undefined && Number.isFinite(from)) {
         reservationOrders.add(row.orderId);
         readReservationTimeline(history, row.reservationId, row.locationId, row.quantity, earliest, row.endAt.getTime(),
-          Math.max(from, row.reservedAt.getTime()),
-          Math.min(row.expiresAt?.getTime() ?? history.end, row.cancelledAt?.getTime() ?? history.end), row.rule);
+          Math.max(from, row.reservedAt.getTime()), cutoff, row.rule);
       } else if (serialized) {
-        history.gap("reservation_missing", row.reservedAt.getTime(), row.endAt.getTime(), row.id);
+        missingReservation(history, row.id, earliest, row.endAt.getTime(), row.reservedAt.getTime(), cutoff ?? history.end, row.rule);
       }
       continue;
     }
@@ -584,7 +614,8 @@ function applyEvidence(index: ReturnType<typeof indexAllocations>, { bound, rele
     if (serialized && row.reservedAt) {
       const assigned = !meta.assignedAt || meta.assignedAt === pickup.recordedAt && orderHold !== undefined
         ? orderHold : Date.parse(meta.assignedAt);
-      if (assigned === undefined || !Number.isFinite(assigned)) history.gap("reservation_missing", row.reservedAt.getTime(), start, row.id);
+      if (cutoff === undefined || assigned === undefined || !Number.isFinite(assigned))
+        missingReservation(history, row.id, earliest, row.endAt.getTime(), row.reservedAt.getTime(), start, row.rule);
       else {
         reservationOrders.add(row.orderId);
         readReservationTimeline(history, row.reservationId, row.locationId, 1, earliest, row.endAt.getTime(),

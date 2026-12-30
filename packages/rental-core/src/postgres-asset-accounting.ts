@@ -8,6 +8,9 @@ import { ASSET_ACCOUNTING_VIEW, ASSET_ACCOUNTING_EXPORT, ASSET_DEPRECIATION_VIEW
   assetPeriodCommand, assetPeriodTarget, periodMonth, type AssetPeriodAction, type AssetPeriodCommand, type AssetPeriodTarget,
   type AssetPeriodReceipt } from "./asset-accounting-period";
 import { accountingSources, accountingSourcesByTarget, type AccountingSources, type AccountingScope } from "./postgres-asset-accounting-sources";
+import { readPartnerCostsByTarget } from "./postgres-partner-costs";
+import { accountingGapSource } from "./asset-accounting-gaps";
+import { addAccountingMonths, periodInstant } from "./asset-depreciation";
 import { lotReportProjection, parseReport, reportResult, reportRow, reportTargets } from "./postgres-asset-report";
 import type { AssetReportRow } from "./asset-accounting-report";
 import { projectStatement, recordPeriod, statement, type PeriodAccess, type PeriodEvent } from "./asset-accounting-statement";
@@ -123,9 +126,27 @@ export class RentalAssetAccountingRepository<Tx extends RentalCoreFactTransactio
     if (settings.length !== 1 || !zone || !isValidTimeZone(zone)) throw new ConflictException("经营核算需要明确有效的营业时区");
     return zone;
   }
+  /** 上游原件在本批订单和工单完成授权后读取，分成只能消费客户原款，不能循环进入合作计费。 */
+  private async partnerCosts(tx: Tx, scope: Omit<AccountingScope, "target">, kind: AssetPeriodTarget["kind"],
+    targets: Map<string, OperatingBasis["facts"]>, observedAt: string) {
+    const costs = await readPartnerCostsByTarget(tx, this.contacts, scope, kind, targets, observedAt);
+    for (const [id, basis] of costs) {
+      const facts = targets.get(id);
+      if (!facts) throw invalid();
+      facts.partnerCosts = basis;
+      facts.revisions.push(basis.version);
+      for (const { month, code, recordedAt } of basis.gaps) {
+        facts.gaps.add(code);
+        if (!month) continue;
+        facts.gapSources.push(accountingGapSource(code, [{ id, revision: basis.version, recordedAt,
+          from: periodInstant(month, scope.zone), until: periodInstant(addAccountingMonths(month, 1), scope.zone) }], scope.zone, "cash"));
+      }
+    }
+  }
   private async inputs(tx: Tx, scope: AccountingScope, lock: boolean, observedAt: string) {
     const events = await history(tx,scope);
     const facts = await accountingSources(tx,scope,this.dependencies,lock,observedAt);
+    await this.partnerCosts(tx, scope, scope.target.kind, new Map([[scope.target.id, facts]]), observedAt);
     if (events.some(row => row.currency !== facts.currency || row.zone !== scope.zone))
       throw new ConflictException("原经营币种或时区已变化，须先核对既有期间");
     return { events, facts };
@@ -148,6 +169,7 @@ export class RentalAssetAccountingRepository<Tx extends RentalCoreFactTransactio
     // 实物余量与当前来源同版核验，登记截止另作批量比较，供调用方识别历史是否仍可证明。
     const factsByTarget = await accountingSourcesByTarget(tx, scope, this.dependencies, kind, targets, snapshotAt,
       { observedAt: new Date(cutoff).toISOString(), changedTargets, changes });
+    await this.partnerCosts(tx, scope, kind, factsByTarget, snapshotAt);
     const result = new Map<string, OperatingBasis>();
     for (const id of targets) {
       const facts = factsByTarget.get(id), events = eventsByTarget.get(id);
@@ -156,6 +178,10 @@ export class RentalAssetAccountingRepository<Tx extends RentalCoreFactTransactio
       if (events.some(row => row.currency !== facts.currency || row.zone !== zone))
         throw new ConflictException("原经营币种或时区已变化，须先核对既有期间");
       let latestAt = change.latestAt, unknown = change.unknown;
+      if (facts.partnerCosts) {
+        if (!facts.partnerCosts.changedAt) unknown = true;
+        else latestAt = Math.max(latestAt, Date.parse(facts.partnerCosts.changedAt));
+      }
       for (const event of events) {
         const at = Date.parse(event.recordedAt);
         if (!Number.isFinite(at)) unknown = true;
@@ -204,6 +230,7 @@ export class RentalAssetAccountingRepository<Tx extends RentalCoreFactTransactio
         const batch = targets.slice(offset, offset + 100), ids = batch.map(target => target.id);
         const eventsByTarget = await histories(tx, scope, kind, ids);
         const sourcesByTarget = await accountingSourcesByTarget(tx, scope, this.dependencies, kind, ids, observedAt);
+        await this.partnerCosts(tx, scope, kind, sourcesByTarget, observedAt);
         for (const target of batch) {
           const subject = { ...scope,target };
           // 各块沿同一快照和观察时点，单个对象的所有月份复用同版来源。

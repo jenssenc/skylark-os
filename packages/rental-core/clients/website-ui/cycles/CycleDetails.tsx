@@ -1,5 +1,5 @@
 /** 本人周期方案与账单只展示服务端原值，押金、租金及实收各自列示。 */
-import type { RentalCycleAgreement } from "@rental-os/rental-core/clients/website";
+import type { RentalCycleAgreement, RentalCyclePeriod, RentalCycleRenewalPreview } from "@rental-os/rental-core/clients/website";
 import { useSite } from "../SiteContext";
 import { knownMoney } from "../data/money";
 import { wallTime } from "../waitlist/DemandEditor";
@@ -14,11 +14,48 @@ const reviews = { original_changed: ["原订单已变化，请核对原单", "Th
 const cadences = { fixed_days: ["固定日数", "Fixed days"], calendar_month: ["自然月", "Calendar month"], calendar_quarter: ["自然季", "Calendar quarter"],
   monthly_anniversary: ["起租日按月周年", "Monthly rental anniversary"], yearly_anniversary: ["起租日按年周年", "Yearly rental anniversary"] };
 
+const renewalStates = {
+  pending_payment: ["待补款，尚未生效", "Awaiting payment, not yet effective"], effective: ["续约已生效", "Renewal effective"],
+  cancelled: ["续约已取消", "Renewal cancelled"], expired: ["续约已过期", "Renewal expired"]
+};
+export function cycleDate(value: string, zone: string, en: boolean) {
+  try { if (value) return wallTime(value, zone).replace("T", " "); } catch { /* 旧记录缺少营业时区。 */ }
+  return en ? "Pending verification" : "待核实";
+}
+function Periods({ rows, currency, zone }: { rows: RentalCyclePeriod[]; currency: string; zone: string }) {
+  const en = useSite().language === "en";
+  const at = (value: string) => cycleDate(value, zone, en);
+  return <>{rows.map(row => <details key={row.sequence} className="wait-item">
+    <summary>{en ? "Period" : "期次"} {row.sequence} · {knownMoney(row.amount, currency) ?? (en ? "Amount unverified" : "金额待核实")} · {at(row.startAt)} — {at(row.endAt)}</summary>
+    <p>{en ? "Original cycle interval" : "原周期区间"} · {at(row.periodStartAt)} — {at(row.periodEndAt)}</p>
+    <p>{en ? "Service / cycle days" : "服务天数／原周期天数"} · {row.days} / {row.periodDays}</p>
+    <p>{en ? "Issue time" : "出账时点"} · {at(row.issueAt)}</p>
+    <p>{en ? "Payment due" : "应付时点"} · {at(row.dueAt)}</p>
+    <p>{en ? "Rounding adjustment (cents)" : "原尾差（分）"} · {row.roundingCent}</p>
+  </details>)}</>;
+}
+export function RenewalTerms({ offer, zone }: { offer: RentalCycleRenewalPreview; zone: string }) {
+  const en = useSite().language === "en";
+  const money = (value: unknown) => knownMoney(value, offer.currency) ?? (en ? "Amount unverified" : "金额待核实");
+  return <>
+    <p>{en ? "Original order" : "原订单"} · {offer.orderId}</p>
+    <p>{en ? "Previous end" : "原到期"} · {cycleDate(offer.originalEndAt, zone, en)} · {zone}</p>
+    <p>{en ? "Requested end" : "申请续至"} · {cycleDate(offer.newEndAt, zone, en)} · {zone}</p>
+    <div className="wait-grid">
+      <p>{en ? "Additional rent" : "续约租金"} · {money(offer.rentalAmount)}</p>
+      <p>{en ? "Additional amount due" : "续约应付"} · {money(offer.payableAmount)}</p>
+      <p>{en ? "Additional deposit" : "增加押金"} · {money(offer.depositDelta)}</p>
+      <p>{en ? "Additional preauthorization" : "增加预授权"} · {money(offer.preAuthDelta)}</p>
+    </div>
+    <Periods rows={offer.periods} currency={offer.currency} zone={zone} />
+  </>;
+}
+
 export function CycleDetails({ view }: { view: RentalCycleAgreement }) {
   const { language, t } = useSite(), en = language === "en", index = en ? 1 : 0;
   const { plan } = view, missing = en ? "Pending verification" : "待核实";
   const money = (amount: unknown) => knownMoney(amount, view.currency) ?? missing;
-  const at = (value: string) => { try { return wallTime(value, plan.timeZone).replace("T", " "); } catch { return missing; } };
+  const at = (value: string) => cycleDate(value, plan.timeZone, en);
   const pair = (label: string, value: string | number) => <p>{label} · {value}</p>;
   return <>
     <section className="wait-item">
@@ -28,7 +65,8 @@ export function CycleDetails({ view }: { view: RentalCycleAgreement }) {
       {pair(en ? "Business time zone" : "营业时区", plan.timeZone)}
       {pair(en ? "Original quote" : "原报价", plan.quoteNo + " · " + view.quoteId)}
       {pair(en ? "Original quote expires" : "原报价有效至", at(plan.expiresAt))}
-      {pair(en ? "Rental term" : "有限承诺租期", at(plan.startAt) + " — " + at(plan.endAt))}
+      {pair(en ? "Initial term" : "原协议租期", at(plan.startAt) + " — " + at(plan.endAt))}
+      {view.confirmedAt && pair(en ? "Confirmed at" : "客户确认时间", at(view.confirmedAt))}
       {pair(en ? "Pickup location ID" : "原领取地点编号", plan.locationId)}
       {pair(en ? "Pricing" : "周期计价", plan.terms.pricing === "installments" ? (en ? "Fixed-term rent in installments" : "整段租金分期收款") : (en ? "Rent charged per cycle" : "逐周期形成租金"))}
       {pair(en ? "Cycle rule" : "周期规则", (cadences[plan.terms.cadence.unit]?.[index] ?? missing)
@@ -54,15 +92,19 @@ export function CycleDetails({ view }: { view: RentalCycleAgreement }) {
       {plan.lines.map(line => <p key={line.quoteLine}>{en ? "Quote line index" : "原报价行索引"} {line.quoteLine} · {line.itemGroupId} · {line.quantity}</p>)}
     </section>
     <section className="wait-item"><h3>{en ? "Original period schedule" : "原账期计划"}</h3>
-      {plan.periods.map(row => <details key={row.sequence} className="wait-item">
-        <summary>{en ? "Period" : "期次"} {row.sequence} · {money(row.amount)} · {at(row.startAt)} — {at(row.endAt)}</summary>
-        {pair(en ? "Original cycle interval" : "原周期区间", at(row.periodStartAt) + " — " + at(row.periodEndAt))}
-        {pair(en ? "Service / cycle days" : "服务天数／原周期天数", row.days + " / " + row.periodDays)}
-        {pair(en ? "Issue time" : "出账时点", at(row.issueAt))}
-        {pair(en ? "Payment due" : "应付时点", at(row.dueAt))}
-        {pair(en ? "Rounding adjustment (cents)" : "原尾差（分）", row.roundingCent)}
-      </details>)}
+      <Periods rows={plan.periods} currency={view.currency} zone={plan.timeZone} />
     </section>
+    {view.status === "active" && <section className="wait-item">
+      <h3>{en ? "Renewal requests" : "续约申请"}</h3>
+      {!view.renewals && <p>{en ? "Renewal history unverified. Check the original order." : "续约记录待核，请核对原订单。"}</p>}
+      {view.renewals?.length === 0 && <p>{en ? "No renewal requests as of this reading." : "截至核对时点暂无续约申请。"}</p>}
+      {view.renewals?.map(row => <details key={row.extensionId} className="wait-item">
+        <summary>{renewalStates[row.status]?.[index] ?? missing} · {at(row.newEndAt)} · {row.extensionId}</summary>
+        {pair(en ? "Request confirmed" : "申请确认时间", at(row.confirmedAt))}
+        {row.status === "effective" && pair(en ? "Effective from" : "生效时间", row.effectiveAt ? at(row.effectiveAt) : missing)}
+        <RenewalTerms offer={row} zone={plan.timeZone} />
+      </details>)}
+    </section>}
     {view.funding && <section className="wait-item"><h3>{en ? "Original order funds" : "原单资金"}</h3>
       {pair(en ? "Total collected" : "原单累计实收", money(view.funding.collected))}
       {pair(en ? "Total refunded" : "原单累计实退", money(view.funding.refunded))}

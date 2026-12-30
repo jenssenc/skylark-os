@@ -1,5 +1,5 @@
 /** 周期方案和账单的只读展示，不汇总、不补算原金额。 */
-import type { RentalCycleAgreement } from "@rental-os/rental-core/clients/miniprogram";
+import type { RentalCycleAgreement, RentalCyclePeriod, RentalCycleRenewalPreview } from "@rental-os/rental-core/clients/miniprogram";
 import { formatMoney } from "../../core/money";
 import { formatBusinessDateTime, zoneSupported } from "../../core/time";
 export const cycleStatuses = { draft: "协议草稿", active: "协议已生效", withdrawn: "协议已撤回" };
@@ -10,13 +10,30 @@ const reviews = { original_changed: "原订单已变化，请核对原单", orig
 export function cycleMoney(value: unknown, currency: string) {
   return typeof value === "number" && Number.isFinite(value) && currency ? formatMoney(value, currency) + " " + currency : "待核实";
 }
+const renewalStates = { pending_payment: "待补款，尚未生效", effective: "续约已生效", cancelled: "续约已取消", expired: "续约已过期" };
+export function cycleAt(value: string, zone: string) {
+  if (!Number.isFinite(Date.parse(value))) return "待核实";
+  return zoneSupported(zone) ? formatBusinessDateTime(value, zone) : value;
+}
+function periods(rows: RentalCyclePeriod[], currency: string, zone: string) {
+  const at = (value: string) => cycleAt(value, zone);
+  return rows.map(row => ({ key: String(row.sequence), title: "期次 " + row.sequence + " · " + cycleMoney(row.amount, currency),
+    text: ["服务区间 " + at(row.startAt) + " 至 " + at(row.endAt), "原周期区间 " + at(row.periodStartAt) + " 至 " + at(row.periodEndAt),
+      "服务天数／原周期天数 " + row.days + " / " + row.periodDays, "出账时点 " + at(row.issueAt), "应付时点 " + at(row.dueAt), "原尾差（分） " + row.roundingCent].join("\n") }));
+}
+export function presentRenewal(row: RentalCycleRenewalPreview, zone: string) {
+  const money = (value: unknown) => cycleMoney(value, row.currency);
+  return { facts: ["原到期 " + cycleAt(row.originalEndAt, zone), "申请续至 " + cycleAt(row.newEndAt, zone),
+    "续约租金 " + money(row.rentalAmount), "续约应付 " + money(row.payableAmount), "增加押金 " + money(row.depositDelta),
+    "增加预授权 " + money(row.preAuthDelta)].join("\n"), periods: periods(row.periods, row.currency, zone) };
+}
 export function presentCycle(view: RentalCycleAgreement) {
   const { plan } = view, money = (value: unknown) => cycleMoney(value, view.currency);
-  const at = (value: string) => !Number.isFinite(Date.parse(value)) ? "待核实"
-    : zoneSupported(plan.timeZone) ? formatBusinessDateTime(value, plan.timeZone) : value;
+  const at = (value: string) => cycleAt(value, plan.timeZone);
   return { title: cycleStatuses[view.status], facts: ["协议编号 " + view.agreementId, "原协议修订 " + view.revision,
     "核对时点 " + at(view.observedAt), "营业时区 " + plan.timeZone, "原报价 " + plan.quoteNo + " · " + view.quoteId,
-    "原报价有效至 " + at(plan.expiresAt), "有限承诺租期 " + at(plan.startAt) + " 至 " + at(plan.endAt),
+    "原报价有效至 " + at(plan.expiresAt), "原协议租期 " + at(plan.startAt) + " 至 " + at(plan.endAt),
+    ...(view.confirmedAt ? ["客户确认时间 " + at(view.confirmedAt)] : []), ...(view.orderId ? ["原订单 " + view.orderId] : []),
     "原领取地点编号 " + plan.locationId, plan.terms.pricing === "installments" ? "整段租金分期收款" : "逐周期形成租金",
     cadences[plan.terms.cadence.unit] + (plan.terms.cadence.unit === "fixed_days" ? " · " + plan.terms.cadence.days + " 天" : ""),
     plan.terms.proration === "whole_period" ? "不足整期按整期收费，须明确确认" : "按原周期实际天数折算", "人工确认续约",
@@ -26,9 +43,11 @@ export function presentCycle(view: RentalCycleAgreement) {
       { label: "周期计划租金", value: money(plan.rent) }, { label: "原报价应付", value: money(plan.payable) },
       { label: "押金", value: money(plan.deposit) }, { label: "预授权", value: money(plan.preauthorization) }],
     items: plan.lines.map(row => ({ key: String(row.quoteLine), text: "原报价行索引 " + row.quoteLine + " · " + row.itemGroupId + " · 数量 " + row.quantity })),
-    periods: plan.periods.map(row => ({ key: String(row.sequence), title: "期次 " + row.sequence + " · " + money(row.amount),
-      text: ["服务区间 " + at(row.startAt) + " 至 " + at(row.endAt), "原周期区间 " + at(row.periodStartAt) + " 至 " + at(row.periodEndAt),
-        "服务天数／原周期天数 " + row.days + " / " + row.periodDays, "出账时点 " + at(row.issueAt), "应付时点 " + at(row.dueAt), "原尾差（分） " + row.roundingCent].join("\n") })),
+    periods: periods(plan.periods, view.currency, plan.timeZone),
+    renewalNote: view.status !== "active" ? "" : !view.renewals ? "续约记录待核，请核对原订单。" : view.renewals.length ? "" : "截至核对时点暂无续约申请。",
+    renewals: (view.renewals ?? []).map(row => ({ ...presentRenewal(row, plan.timeZone), id: row.extensionId,
+      title: renewalStates[row.status] ?? "续约状态待核", time: ["申请确认时间 " + at(row.confirmedAt),
+        row.status === "effective" && "生效时间 " + (row.effectiveAt ? at(row.effectiveAt) : "待核实")].filter(Boolean).join("\n") })),
     review: view.review ? reviews[view.review] : "",
     funding: view.funding ? ["原单累计实收 " + money(view.funding.collected), "原单累计实退 " + money(view.funding.refunded),
       "原单未付 " + money(view.funding.due), "原单持有押金 " + money(view.funding.depositHeld),

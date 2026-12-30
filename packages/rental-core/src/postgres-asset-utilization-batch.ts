@@ -17,6 +17,8 @@ export interface UtilizationRead {
   target: AssetUtilizationTarget;
   history: UtilizationHistory;
   periods: Period[];
+  /** 按请求序号记受限窗口。批次只覆盖其在册期间，相邻或嵌套的查询各自核对。 */
+  limitedViews: Map<number, AssetTimeRange>;
 }
 
 export function utilizationReads(queries: readonly AssetUtilizationQuery[], asOf: string) {
@@ -56,7 +58,7 @@ export function utilizationReads(queries: readonly AssetUtilizationQuery[], asOf
         if (part.end > last.end) last = part;
       }
       const history = new UtilizationHistory({ ...periods[first].window, endAt: last.window.endAt });
-      reads.push({ target, history, periods: periods.slice(first, offset) });
+      reads.push({ target, history, periods: periods.slice(first, offset), limitedViews: new Map() });
     }
   }
   return reads;
@@ -72,7 +74,7 @@ export async function readBounded<T extends UtilizationRead>(batch: T[], run: (i
     if (batch.length > 1) {
       const middle = Math.floor(batch.length / 2);
       for (const part of [batch.slice(0, middle), batch.slice(middle)]) {
-        await readBounded(part.map(item => ({ ...item, history: new UtilizationHistory(item.history.window) })), run);
+        await readBounded(part.map(item => ({ ...item, history: new UtilizationHistory(item.history.window), limitedViews: new Map() })), run);
       }
       return;
     }
@@ -82,7 +84,7 @@ export async function readBounded<T extends UtilizationRead>(batch: T[], run: (i
     for (const part of [periods.slice(0, middle), periods.slice(middle)]) {
       const last = part.reduce((a, b) => a.end > b.end ? a : b);
       const narrower = new UtilizationHistory({ ...part[0].window, endAt: last.window.endAt });
-      await readBounded([{ ...item, history: narrower, periods: part }], run);
+      await readBounded([{ ...item, history: narrower, periods: part, limitedViews: new Map() }], run);
     }
   }
 }
@@ -104,6 +106,24 @@ export function distinctBatches<T>(reads: T[], key: (read: T) => string, size = 
 export function assetWindows(items: { assetId: string; history: UtilizationHistory }[]) {
   const rows = items.map(({ assetId, history }) => sql`(${assetId}::text,${postgresUtc(new Date(history.start))},${postgresUtc(new Date(history.end))})`);
   return sql`(VALUES ${join(rows)}) AS requested("assetId",lo,hi)`;
+}
+
+/** 只把原请求序号从库内带回。受限来源的实际时间、门店、编号均不能进入各月明细。 */
+export async function markLimitedViews(tx: RentalCoreFactTransaction, reads: readonly UtilizationRead[], condition: ReturnType<typeof sql>) {
+  const owners = new Map<number, UtilizationRead>();
+  const periods = reads.flatMap(read => read.periods.map(({ index, target, start, end }) => {
+    owners.set(index, read);
+    const id = target.kind === "asset" ? target.assetId : target.kind === "lot" ? target.lotId : target.itemGroupId;
+    return sql`(${index}::int,${id}::text,${target.kind === "stock" ? target.locationId : null}::text,
+      ${postgresUtc(new Date(start))},${postgresUtc(new Date(end))})`;
+  }));
+  if (!periods.length) return;
+  const hidden = await tx.$queryRaw<{ idx: number }[]>(sql`
+    SELECT p.idx FROM (VALUES ${join(periods)}) AS p(idx,id,"locationId",lo,hi) WHERE ${condition}`);
+  for (const { idx } of hidden) {
+    const owner = owners.get(idx)!;
+    owner.limitedViews.set(idx, owner.history.window);
+  }
 }
 
 // 多月连续时每条原件只分派给实际相交的月份。重叠窗口也各自得到完整原件，异常和百分比按本窗重新核算。
@@ -244,7 +264,9 @@ export function collectUtilization(read: UtilizationRead, unit: string, results:
     const facts = partition(measured, views, ends);
     const gaps = partition(missing.length ? history.gaps.concat(missing) : history.gaps, views, ends);
     for (const [i, { index, window, target, copies }] of views.entries()) {
-      results[index] = calculateAssetUtilization(target, unit, window, facts[i], gaps[i]);
+      const limited = read.limitedViews.get(index);
+      const issues = limited ? gaps[i].concat({ reason: "scope_limited", startAt: limited.startAt, endAt: limited.endAt }) : gaps[i];
+      results[index] = calculateAssetUtilization(target, unit, window, facts[i], issues);
       if (copies) for (const copy of copies) {
         results[copy.index] = { ...structuredClone(results[index]), target: copy.target, window: copy.window };
       }

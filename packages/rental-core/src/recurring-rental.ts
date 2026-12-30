@@ -49,6 +49,20 @@ export interface RentalCycleVersion {
 export interface RentalCycleConfirmInput extends RentalCycleVersion {
   operationId: string; acceptTerms: true; acceptWholePeriod?: true;
 }
+/** 同一订单的下一段有限承诺。身份、原到期时间、费用与保障均取原单；不能通过续期提交另一份租金。 */
+export interface RentalCycleRenewalQuery extends RentalCycleVersion { newEndAt: string }
+export interface RentalCycleRenewalInput extends RentalCycleRenewalQuery {
+  operationId: string; previewHash: string; acceptTerms: true; acceptWholePeriod?: true;
+}
+export interface RentalCycleRenewalPreview extends RentalCycleRenewalQuery {
+  orderId: string; originalEndAt: string; currency: string; previewHash: string;
+  rentalAmount: number; payableAmount: number; depositDelta: number; preAuthDelta: number;
+  paymentRequired: boolean; periods: RentalCyclePeriod[];
+}
+export interface RentalCycleRenewal extends RentalCycleRenewalPreview {
+  extensionId: string; confirmedAt: string; effectiveAt?: string;
+  status: "pending_payment" | "effective" | "cancelled" | "expired";
+}
 export interface RentalCycleIssueInput extends RentalCycleVersion {
   operationId: string; sequence: number;
 }
@@ -66,9 +80,11 @@ export interface RentalCycleWithdrawInput extends RentalCycleVersion {
 }
 export type RentalCycleStatus = "draft" | "withdrawn" | "active";
 export interface RentalCycleReceipt extends RentalCycleVersion {
-  operationId: string; action: "draft" | "withdraw" | "confirm" | "issue" | "allocate";
+  operationId: string; action: "draft" | "withdraw" | "confirm" | "issue" | "allocate" | "renew";
   state: "committed"; occurredAt: string;
   orderId?: string; sequence?: number; billId?: string; allocationId?: string;
+  /** 申请原收据不因后来补款而变化，当前生效状态读协议明细。 */
+  extensionId?: string; extensionState?: "pending_payment" | "effective";
 }
 export type RentalCycleOriginal = RentalCycleReceipt | { state: "unknown"; operationId: string; retryable: false };
 export interface RentalCycleListQuery {
@@ -91,6 +107,8 @@ export interface RentalCycleAgreement extends RentalCycleSummary {
   plan: RentalCyclePlan; observedAt: string;
   confirmedAt?: string; orderStatus?: string;
   bills: RentalCycleBill[];
+  /** 手动续约沿原订单追加；只有 effective 的独立服务区间进入出账计划。 */
+  renewals?: RentalCycleRenewal[];
   /** 仅原单范围内的真实资金投影。未完成核对时不展示推测的本期付款入口。 */
   funding?: { collected: number; refunded: number; due: number; depositHeld: number; preauthorizationHeld: number;
     pending: boolean; unallocated: number; unallocatedRefund: number };

@@ -7,7 +7,7 @@ import type { RequestIdentity } from "@rental-os/platform-server/request-identit
 import type { RentalCoreFactContacts, RentalCoreFactTransaction } from "./core-fact-storage";
 import type { LotRead, LotSourceBatchReader, LotSourceReader } from "./postgres-asset-utilization-lot";
 import { verifiedLotHistory } from "./postgres-asset-utilization-lineage";
-import { assetWindows, collectMeasuredBatch, collectUtilization, distinctBatches, readBounded, utilizationReads, UtilizationReadLimit,
+import { assetWindows, collectMeasuredBatch, collectUtilization, distinctBatches, markLimitedViews, readBounded, utilizationReads, UtilizationReadLimit,
   type UtilizationRead } from "./postgres-asset-utilization-batch";
 import { assertAssetProfileAuthority } from "./postgres-asset-operating-profile";
 import { ASSET_ACCOUNTING_VIEW } from "./asset-accounting-period";
@@ -83,7 +83,7 @@ export async function readAssetUtilizationBatch<Tx extends RentalCoreFactTransac
   if (reads.some(read => read.history.asOf > Date.now())) throw new BadRequestException("不能在未来观察经营期间");
   const result: AssetUtilization[] = [];
   const assets: Array<UtilizationRead & { assetId: string }> = [];
-  const stocks: Array<UtilizationRead & StockRead> = [];
+  const stocks: StockRead[] = [];
   const lots: Array<UtilizationRead & Pick<LotRead, "lot">> = [];
   const sources = new Map<string, LotRead["lot"]>();
   for (const read of reads) {
@@ -121,11 +121,12 @@ export async function readAssetUtilizationBatch<Tx extends RentalCoreFactTransac
     for (const batch of distinctBatches(lots, item => item.lot.id)) {
       await readBounded(batch, async items => {
         const active: LotRead[] = [];
-        for (const { lot, history } of items) {
+        for (const read of items) {
+          const { lot, history } = read;
           const until = Math.min(history.end, lot.effectiveTo ? Date.parse(lot.effectiveTo) : Infinity);
           if (!verified.has(lot.id)) history.gap("source_conflict", history.start, history.end, lot.id);
           else if (Date.parse(lot.recordedAt) > history.asOf) history.gap("history_missing");
-          else if (Date.parse(lot.effectiveFrom) < until && until > history.start) active.push({ lot, history, until });
+          else if (Date.parse(lot.effectiveFrom) < until && until > history.start) active.push({ lot, history, until, read });
         }
         if (active.length) await readLotUtilization(tx, scope, active, rent, access.lots);
         for (const item of items) collectUtilization(item, item.lot.unit, result);
@@ -366,13 +367,13 @@ async function readMaintenance(tx: RentalCoreFactTransaction, { tenantId, worksp
     orderBy: [{ createdAt: "asc" }, { id: "asc" }], take: 10001 }) : [];
   if (works.length > 10000) throw new UtilizationReadLimit("养护历史");
   if (!visibility || Object.keys(visibility).length) {
-    const hidden = await tx.rentalWorkOrder.findMany({ where: { ...scope,
-      ...(works.length && { id: { notIn: works.map(work => work.id) } }),
-      OR: windows.map(({ assetId, start, end }) => ({ assetId, createdAt: { lt: end }, AND: [
-        { OR: [{ startedAt: { lt: end } }, { startedAt: null, status: { notIn: ["pending", "cancelled"] } }] },
-        { OR: [{ status: { notIn: ["completed", "cancelled"] } }, { reviewedAt: null }, { reviewedAt: { gt: start } }] }
-      ] })) }, distinct: ["assetId"], select: { assetId: true }, take: items.length });
-    for (const row of hidden) members.get(row.assetId!)!.history.gap("scope_limited");
+    await markLimitedViews(tx, items, sql`EXISTS (
+      SELECT 1 FROM rental_work_orders w WHERE w."tenantId"=${tenantId} AND w."workspaceId"=${workspaceId}
+        AND w."assetId"=p.id AND w."createdAt"<p.hi
+        AND (w."startedAt"<p.hi OR w."startedAt" IS NULL AND w.status NOT IN ('pending','cancelled'))
+        AND (w.status NOT IN ('completed','cancelled') OR w."reviewedAt" IS NULL OR w."reviewedAt">p.lo)
+        AND w.id NOT IN (SELECT jsonb_array_elements_text(${JSON.stringify(works.map(work => work.id))}::jsonb))
+    )`);
   }
   for (const work of works) {
     const { history, sites } = members.get(work.assetId!)!;

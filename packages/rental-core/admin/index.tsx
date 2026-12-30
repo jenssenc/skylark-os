@@ -4,6 +4,8 @@ import type { CoreAdminContribution, CoreAdminPage } from "@rental-os/core-contr
 import type { CoreRouteComponent } from "@rental-os/platform-admin/core";
 import { createRentalOrdersAdminContribution, type RentalOrderPageContext } from "./orders";
 import { createRentalWorkOrdersAdminContribution, type RentalWorkOrderPageContext } from "./work-orders";
+import { PREVENTIVE_PAGES } from "./work-orders/pages";
+import { PreventivePage } from "./work-orders/PreventivePage";
 import { createRentalCapabilitiesAdminContribution, type RentalCapabilityPageContext } from "./capabilities";
 import { createRentalLocationsAdminContribution, type RentalLocationPageContext } from "./locations";
 import { createRentalCatalogAdminContribution, type RentalCatalogPageContext } from "./catalog";
@@ -44,6 +46,9 @@ export function createRentalAdminContribution(implementationVersion: string,
   contexts: RentalAdminContexts, additionalPages: readonly CoreAdminPage<CoreRouteComponent>[] = []): CoreAdminContribution<CoreRouteComponent> {
   const orders = createRentalOrdersAdminContribution(implementationVersion, contexts.useOrderContext);
   const workOrders = createRentalWorkOrdersAdminContribution(implementationVersion, contexts.useWorkOrderContext);
+  const Preventive: CoreRouteComponent = () => <PreventivePage orders={contexts.useOrderContext()}
+    catalog={contexts.useCatalogContext()} work={contexts.useWorkOrderContext()} />;
+  const preventive = Object.values(PREVENTIVE_PAGES).map(page => ({ ...page, component: Preventive }));
   const capabilities = createRentalCapabilitiesAdminContribution(implementationVersion, contexts.useCapabilityContext);
   const locations = createRentalLocationsAdminContribution(implementationVersion, contexts.useLocationContext);
   const catalog = createRentalCatalogAdminContribution(implementationVersion, contexts.useCatalogContext);
@@ -55,7 +60,7 @@ export function createRentalAdminContribution(implementationVersion: string,
   const setup = createRentalSetupAdminContribution(implementationVersion, contexts.useSetupContext);
   const paymentReconciliation = createRentalPaymentReconciliationAdminContribution(implementationVersion, contexts.usePaymentReconciliationContext);
   return { coreId: orders.coreId, implementationVersion,
-    pages: [...catalog.pages, ...orders.pages, ...workOrders.pages, ...capabilities.pages, ...locations.pages, ...commercial.pages, ...governance.pages, ...membership.pages, ...operations.pages, ...channels.pages, ...setup.pages, ...paymentReconciliation.pages, ...additionalPages] };
+    pages: [...catalog.pages, ...orders.pages, ...workOrders.pages, ...preventive, ...capabilities.pages, ...locations.pages, ...commercial.pages, ...governance.pages, ...membership.pages, ...operations.pages, ...channels.pages, ...setup.pages, ...paymentReconciliation.pages, ...additionalPages] };
 }
 
 export { rentalPublicManagement, RentalOperationsAccountPage, OriginalRentalOperationsAccountPage, RentalTenantManagementPage, RentalOperatorInvitations } from "./access";

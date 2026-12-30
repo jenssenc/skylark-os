@@ -4,7 +4,8 @@ import type { Prisma } from "@prisma/client";
 import { join, sqltag as sql } from "@prisma/client/runtime/library";
 import type { RentalCoreFactTransaction as Tx } from "./core-fact-storage";
 import type { RentalRuleConfig } from "./contracts";
-import { readReservationTimeline, readStockTimeline, type StockTimeAdjustment, type StockTimeEntry } from "./asset-utilization-history";
+import { missingReservation, readReservationTimeline, readStockTimeline, reservationCutoff,
+  type StockTimeAdjustment, type StockTimeEntry } from "./asset-utilization-history";
 import { carrierEvidence, poolKey, readLotPossessions, readStockPossessions, stockWindows, warehouseReceipt,
   type Shipment, type StockRead, type UtilizationPool, type UtilizationSourceScope } from "./postgres-asset-utilization-possession";
 import { readLotMappings, type LotRead, type LotSourceBatchReader, type LotSourceReader } from "./postgres-asset-utilization-lot";
@@ -14,7 +15,7 @@ import { utilizationExitSource, type UtilizationExitAccess } from "./postgres-as
 import { listCleaningProgress } from "./postgres-work-order-cleaning";
 import { cleaningNamespace } from "./work-order-cleaning";
 import { postgresUtc } from "./postgres-utc";
-import { UtilizationReadLimit } from "./postgres-asset-utilization-batch";
+import { markLimitedViews, UtilizationReadLimit } from "./postgres-asset-utilization-batch";
 import { accountingFactRevision, accountingFactRows, type AccountingFactObserver } from "./asset-accounting-fact-version";
 
 const maxRows = 10000;
@@ -348,6 +349,17 @@ async function readLedgers(tx: Tx, scope: UtilizationSourceScope, stocks: StockR
   }
 }
 
+// 期初可能只剩未领取预约的后缓冲。与整单查货使用相同的原单分钟数和半开边界，异常值留待原件核对。
+const reservationOrder = sql`JOIN rental_orders o ON o.id=r."orderId" AND o."tenantId"=r."tenantId" AND o."workspaceId"=r."workspaceId"
+  CROSS JOIN LATERAL (SELECT coalesce(o."ruleSnapshot"#>>'{fulfillment,returnBufferMinutes}','0') AS minutes) buffer`;
+function reservationTail(lo: ReturnType<typeof sql>) {
+  return sql`r."endAt"<=${lo} AND r.status IN ('soft','confirmed','cancelled','expired')
+    AND (r.status='confirmed' OR r."expiresAt" IS NULL OR r."expiresAt"<r."createdAt" OR r."expiresAt">${lo})
+    AND (r.status='confirmed' OR o."cancelledAt" IS NULL OR o."cancelledAt"<r."createdAt" OR o."cancelledAt">${lo})
+    AND CASE WHEN buffer.minutes ~ '^[0-9]{1,5}$' THEN r."endAt">${lo}-make_interval(mins => buffer.minutes::int)
+      ELSE true END`;
+}
+
 export async function readStockUtilization(tx: Tx, scope: UtilizationSourceScope, stocks: StockRead[]) {
   const { tenantId, workspaceId } = scope;
   const groups = [...new Set(stocks.map(({ pool }) => pool.itemGroupId))];
@@ -357,25 +369,29 @@ export async function readStockUtilization(tx: Tx, scope: UtilizationSourceScope
   const { pickups, carrier } = await readStockPossessions(tx, scope, stocks);
   await readLedgers(tx, scope, stocks, carrier);
   const histories = new Map(stocks.map(({ pool, history }) => [poolKey(pool), history]));
+  // 只补相交的预占键，仍由下方原订单范围裁定可见性。
+  const tails = bounded(await tx.$queryRaw<Array<UtilizationPool & { id: string }>>(sql`
+    SELECT r.id,r."itemGroupId",r."locationId" FROM ${stockWindows(stocks)}
+    JOIN rental_reservations r ON r."tenantId"=${tenantId} AND r."workspaceId"=${workspaceId}
+      AND r."itemGroupId"=requested."itemGroupId" AND r."locationId"=requested."locationId"
+    ${reservationOrder}
+    WHERE r."createdAt"<requested.hi AND ${reservationTail(sql`requested.lo`)} LIMIT ${maxRows + 1}`));
+  const tailsByPool = new Map<string, string[]>();
+  for (const tail of tails) {
+    const key = poolKey(tail), ids = tailsByPool.get(key) ?? [];
+    ids.push(tail.id);
+    tailsByPool.set(key, ids);
+  }
   // 实际逾期可跨过整个查询窗。即使计划到期在窗前，也要核对未释放份额和窗内才释放的原领取凭据。
   const reservationWindow: Prisma.RentalReservationWhereInput = { tenantId, workspaceId, OR: stocks.map(({ pool, history }) => ({
     ...pool, createdAt: { lt: new Date(history.end) }, OR: [{ endAt: { gt: new Date(history.start) } },
-      { status: "FULFILLED" }, { status: "RELEASED", updatedAt: { gte: new Date(history.start) } }]
+      { status: "FULFILLED" }, { status: "RELEASED", updatedAt: { gte: new Date(history.start) } },
+      { id: { in: tailsByPool.get(poolKey(pool)) ?? [] } }]
   })) };
   const returnWindow = { tenantId, workspaceId, assetId: null, OR: stocks.map(({ pool, history }) => ({
     ...pool, receivedAt: { lt: new Date(history.end) }, bufferUntil: { gt: new Date(history.start) }
   })) };
   const visible = { tenantId, workspaceId, AND: [scope.orders] };
-  if (Object.keys(scope.orders).length) {
-    // 未分配的预占或异地归还可能没有本池的分配行。只核获权池是否有缺口，不返回受限订单或交接时间。
-    const order = { tenantId, workspaceId, NOT: scope.orders };
-    const select = { itemGroupId: true, locationId: true } as const;
-    const hidden = await tx.rentalReservation.findMany({ where: { ...reservationWindow, order },
-      distinct: ["itemGroupId", "locationId"], select, take: stocks.length });
-    const blocked = await tx.rentalStockDisposition.findMany({ where: { ...returnWindow, order },
-      distinct: ["itemGroupId", "locationId"], select, take: stocks.length });
-    for (const key of new Set([...hidden, ...blocked].map(poolKey))) histories.get(key)!.gap("scope_limited");
-  }
   const reservations = bounded(await tx.rentalReservation.findMany({ where: { ...reservationWindow, order: visible }, select: {
     itemGroupId: true, locationId: true,
     id: true, createdAt: true, startAt: true, endAt: true, expiresAt: true, quantity: true, releasedQuantity: true, status: true,
@@ -402,9 +418,8 @@ export async function readStockUtilization(tx: Tx, scope: UtilizationSourceScope
       continue;
     }
     const start = pickup?.reservedStart ?? row.startAt.getTime();
-    // 超时任务最终写入 CANCELLED。原软预占在 expiresAt 已失效，扫描延迟不能延长占用。
-    const end = Math.min(row.endAt.getTime(), order.cancelledAt?.getTime() ?? Infinity, row.expiresAt?.getTime() ?? Infinity);
-    const until = Math.min(end, pickup?.start ?? history.end, history.end);
+    const through = Math.min(pickup?.start ?? history.end, history.end);
+    const until = reservationCutoff(row.status, row.createdAt, row.expiresAt, order.cancelledAt, through);
     const change = cancellations.get(row.id), cancelled = change ? change.quantity : 0;
     if (row.orderLine.orderId !== row.orderId || row.quantity <= 0 || row.releasedQuantity < 0 || row.releasedQuantity > row.quantity
       || typeof cancelled !== "number" || !Number.isSafeInteger(cancelled) || cancelled < 0 || cancelled > row.releasedQuantity
@@ -413,33 +428,45 @@ export async function readStockUtilization(tx: Tx, scope: UtilizationSourceScope
       history.gap("source_conflict", created, history.end, row.id);
       continue;
     }
-    if (row.orderLine.cancelledQuantity && !pickup?.exchange && !change || (row.status === "EXPIRED" || row.status === "SOFT") && !row.expiresAt
-      || row.status === "CANCELLED" && !order.cancelledAt) {
-      history.gap("reservation_missing", created, end, row.id);
-      continue;
-    }
     const { rule } = order;
-    if (cancelled && change?.at) readReservationTimeline(history, change.id, locationId, cancelled, start, row.endAt.getTime(),
-      created, Math.min(until, change.at.getTime()), rule);
+    const missingChange = row.orderLine.cancelledQuantity > 0 && !pickup?.exchange && !change;
     const kept = row.quantity - cancelled;
-    if (!kept) continue;
+    if (until !== undefined && cancelled && change?.at)
+      readReservationTimeline(history, change.id, locationId, cancelled, start, row.endAt.getTime(), created,
+        Math.min(until, change.at.getTime()), rule);
     // 释放数同时包含起租前取消和各次真实归还。两种来源分别核对，不能用已释放量反推一次整单交接。
-    if (pickup && (pickup.returned + cancelled !== row.releasedQuantity
-      || row.status !== (pickup.returned === kept ? "RELEASED" : "FULFILLED"))) {
-      history.gap("source_conflict", pickup.start, history.end, row.id);
-      continue;
+    const conflict = !missingChange && pickup && (pickup.returned + cancelled !== row.releasedQuantity
+      || row.status !== (pickup.returned === kept ? "RELEASED" : "FULFILLED"));
+    if (conflict) history.gap("source_conflict", pickup.start, history.end, row.id);
+    // 预占缺证不代表已履约的份额在计划归还后空闲。实际领取不全时，准备段与交接后的缺口都要保留。
+    const missingPickup = kept > 0 && (row.status === "FULFILLED" || row.status === "RELEASED") && pickup?.quantity !== kept;
+    if (missingPickup) history.gap("pickup_missing",
+      pickup?.start ?? order.actualRentalStartAt?.getTime() ?? Math.max(start, created), history.end, row.id);
+    if (until === undefined || missingChange || missingPickup || conflict || !pickup && row.releasedQuantity > cancelled) {
+      missingReservation(history, row.id, start, row.endAt.getTime(), created, until ?? through, rule);
+    } else if (kept) {
+      readReservationTimeline(history, row.id, locationId, kept, start, row.endAt.getTime(), created, until, rule);
     }
-    if ((row.status === "FULFILLED" || row.status === "RELEASED") && pickup?.quantity !== kept) {
-      history.gap("pickup_missing", order.actualRentalStartAt?.getTime() ?? Math.max(start, created), history.end, row.id);
-      continue;
-    }
-    if (!pickup && row.releasedQuantity > cancelled) history.gap("reservation_missing", created, until, row.id);
-    else readReservationTimeline(history, row.id, locationId, kept, start, row.endAt.getTime(), created, until, rule);
   }
   const returns = await tx.rentalStockDisposition.findMany({ where: { ...returnWindow, order: visible },
     select: { id: true, itemGroupId: true, locationId: true, receivedAt: true, bufferUntil: true, quantity: true },
     orderBy: { id: "asc" }, take: maxRows + 1 });
   for (const row of bounded(returns)) histories.get(poolKey(row))!.add("buffer", row.id, row.locationId,
     row.receivedAt.getTime(), row.bufferUntil.getTime(), row.quantity);
+  if (Object.keys(scope.orders).length) {
+    // 未分配预占和异地归还未必有本池分配行。按单月原筛选与这批已获权的原件取差，只标受影响的窗口。
+    await markLimitedViews(tx, stocks, sql`EXISTS (
+      SELECT 1 FROM rental_reservations r ${reservationOrder}
+      WHERE r."tenantId"=${tenantId} AND r."workspaceId"=${workspaceId} AND r."itemGroupId"=p.id AND r."locationId"=p."locationId"
+        AND r."createdAt"<p.hi AND (r."endAt">p.lo OR r.status='fulfilled' OR r.status='released' AND r."updatedAt">=p.lo
+          OR (${reservationTail(sql`p.lo`)}))
+        AND r.id NOT IN (SELECT jsonb_array_elements_text(${JSON.stringify(reservations.map(row => row.id))}::jsonb))
+    ) OR EXISTS (
+      SELECT 1 FROM rental_stock_dispositions d WHERE d."tenantId"=${tenantId} AND d."workspaceId"=${workspaceId}
+        AND d."assetId" IS NULL AND d."itemGroupId"=p.id AND d."locationId"=p."locationId"
+        AND d."receivedAt"<p.hi AND d."bufferUntil">p.lo
+        AND d.id NOT IN (SELECT jsonb_array_elements_text(${JSON.stringify(returns.map(row => row.id))}::jsonb))
+    )`);
+  }
   return new Map(units.map(row => [row.id, row]));
 }
