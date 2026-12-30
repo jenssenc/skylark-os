@@ -307,4 +307,6 @@ import { Button } from "@rental-os/platform-admin/ui";
 
 后台从 `@rental-os/platform-admin/core` 使用 [AgentRegisteredStructuredArtifactView](artifacts/AgentStructuredArtifactViews.tsx)，传入原声明 `registration`、`artifact={{ kind, payload }}` 和 `binding={{ coreId, taskId, artifactId, revision, current }}`。有原运行时传 `runId`。由原读口的 `current()` 复核对象、字段、任务和版本，可用 `signal` 立即撤下，`deadline` 采用 `performance.now()` 的本地到期时刻。隐藏、失权、过期或操作失败后，宿主须重新读取并用新的读取代次挂载，不能复用旧投影。
 
-草稿和审批分别用原草稿、原提案的编号与修订作为 `artifactId` 和 `revision`。收据须属于同一任务。五个单独视图只呈现已获权材料。业务操作只在登记入口通过 `callbacks` 提供，原记录只读页只提供到原读页的收据详情入口。跳转只接受已登记且当前可读的同 Core `pageId`，宿主继续校验原对象和路由参数。决定绑定提案、修订和载荷摘要，结果未知只按业务原键核对。服务端继续核验原权限、版本和幂等键。
+草稿和审批分别用原草稿、原提案的编号与修订作为 `artifactId` 和 `revision`。收据须属于同一任务。五个单独视图只呈现已获权材料。业务操作只在登记入口通过 `callbacks` 提供，原记录只读页只提供到原读页的收据详情入口。跳转只接受已登记且当前可读的同 Core `pageId`，宿主继续校验原对象和路由参数。
+
+登记的审批视图在批准和拒绝前都要求本人确认。对象、金额、范围或字段差异变化后，须重新审阅并确认。宿主将提案号、修订和载荷摘要交回原审批，服务端继续核验原权限、版本和幂等键。决定失去应答时只核对原决定；批准不代表业务已执行，执行结果另按原操作键读取。

@@ -2,7 +2,7 @@
  * Strictly uses shared platform UI adapters and semantic CSS tokens; never
  * injects raw HTML, never navigates to model-provided URLs, and never renders
  * missing amounts as zero or unknown states as success. */
-import { useContext, useLayoutEffect, useRef, useState } from 'react';
+import { Fragment, useContext, useLayoutEffect, useRef, useState } from 'react';
 import { corePageKey, CoreIdSchema, CorePageDescriptorSchema } from '@rental-os/core-contracts';
 import type { CoreAiContribution } from '@rental-os/core-contracts/ai';
 import { ActionButton, Alert, ConfirmAction, DataTableStatus, RecordFacts, type DataTableStatusTone } from '../../components/ui';
@@ -199,6 +199,11 @@ function ApprovalDiff({ data, callbacks }: {
   const { locale } = useLocale();
   const label = (zh: string, en: string) => locale === 'en-US' ? en : zh;
   const actionable = data.status === 'pending_confirmation';
+  // ConfirmAction 调用最新回调。即使提案号未变，也不能把旧确认带到变化后的材料上。
+  // 只用本地代次重置按钮，不把金额、范围和字段正文放进 React key。
+  const snapshot = actionable && callbacks?.onApprovalDecision ? JSON.stringify(data) : null;
+  const [review, setReview] = useState({ snapshot, generation: 0 });
+  if (review.snapshot !== snapshot) setReview({ snapshot, generation: review.generation + 1 });
   const statusMap: Record<AgentApprovalDiffArtifact['status'], { text: string; tone: DataTableStatusTone }> = {
     pending_confirmation: { text: label('待人工批准', 'Pending approval'), tone: 'warning' },
     confirmed: { text: label('已确认批准', 'Confirmed'), tone: 'success' },
@@ -239,10 +244,8 @@ function ApprovalDiff({ data, callbacks }: {
       </div>
       <div className={styles.actions}>
         {actionable && callbacks?.onApprovalDecision && (
-          <>
+          <Fragment key={review.generation}>
             <ConfirmAction
-              key={JSON.stringify([data.proposalId, data.proposalRevision, data.payloadHash,
-                data.targetResourceType, data.targetResourceId, data.targetVersion])}
               label={label('批准此版本', 'Approve this revision')}
               confirmLabel={label('确认批准', 'Confirm approval')}
               tone="neutral"
@@ -253,18 +256,18 @@ function ApprovalDiff({ data, callbacks }: {
                 decision: 'approve'
               })}
             />
-            <ActionButton
-              variant="secondary"
-              danger
+            <ConfirmAction
+              tone="danger"
               label={label('拒绝提案', 'Reject proposal')}
-              onAction={() => callbacks.onApprovalDecision!({
+              confirmLabel={label('确认拒绝', 'Confirm rejection')}
+              onConfirm={() => callbacks.onApprovalDecision!({
                 proposalId: data.proposalId,
                 proposalRevision: data.proposalRevision,
                 payloadHash: data.payloadHash,
                 decision: 'reject'
               })}
             />
-          </>
+          </Fragment>
         )}
         {actionable && data.manualRoute && callbacks?.onOpenRegisteredRoute && callbacks.canOpen(data.manualRoute) && (
           <ActionButton
