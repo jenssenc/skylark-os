@@ -13,13 +13,21 @@ import type { AiExecutionContext } from '@rental-os/platform-contracts/ai-gatewa
 import { AiTaskExecutionBudgetError } from '../task-execution-budget.ports';
 import type { AiTaskRunnerEffectPort, AiTaskRunnerEffectResult, AiTaskRunnerStepPlan, AiTaskRunnerLease, AiTaskRunnerConfirmationContinuation } from '@rental-os/platform-server/ai-runtime';
 import type { AiTaskRunnerObservedResult } from './ai-task-runner.ports';
-import type { TaskCommitStepBinding, TaskOriginalResultObservation, TaskRunEvidenceRepository } from './task-run-evidence.repository';
+import type { TaskCommitStepBinding, TaskOriginalResultBinding, TaskOriginalResultObservation, TaskRunEvidenceRepository } from './task-run-evidence.repository';
 import type { TaskInputContext, TaskInputReader } from '../task-input/task-input-context.ports';
 export interface AiTaskExecutionAuthorization {
   authorize(taskId: string, transaction?: Prisma.TransactionClient): Promise<AiExecutionContext>;
 }
 type LocalDispatchFence = (taskId: string, tenantId: string | null,
   transaction?: Prisma.TransactionClient) => Promise<number>;
+
+// Match the original Task owner, not just the represented member ID. Current
+// representation and action/receipt rights are checked by the Core authority.
+function matchesOwner(access: ReturnType<typeof aiTaskAccessFromContext>, delegation?: TaskCommitStepBinding['delegation']) {
+  if (!delegation) return access.actorKind === 'USER';
+  return access.actorKind === 'AUTOMATION' && access.audience === 'AUTOMATION' && access.actor.kind === 'automation'
+    && access.actor.policyId === delegation.mandateId && access.actor.policyRevision === delegation.mandateRevision;
+}
 
 type NativeEffectBinding = { db: PrismaClient; tasks: Pick<TaskPersistenceRepository, 'resolveAccess'>;
   actions: object; execution: AiTaskExecutionAuthorization;
@@ -54,6 +62,8 @@ export interface TaskCommitExecution {
     execute: (basis: TaskCommitBasis) => Promise<AiTaskRunnerObservedResult>): Promise<AiTaskRunnerObservedResult>;
 }
 export interface TaskOriginalResultReader {
+  readDelegatedReceiptIn?(transaction: Prisma.TransactionClient, ref: Pick<TaskOriginalResultBinding, 'taskId' | 'runId' | 'stepId'>,
+    signal: AbortSignal): Promise<{ state: 'committed'; output: Prisma.InputJsonValue } | { state: 'unknown' | 'unavailable' }>;
   /** Current business read authority only. Null means no usable original
    * locator/reader; not_found also remains unknown, never non-commitment. */
   readIn(transaction: Prisma.TransactionClient, original: TaskOriginalResultObservation, userId: string,
@@ -222,7 +232,7 @@ export class TaskMeasuredEffects<Answer = TaskInputAnswer> implements AiTaskRunn
       if (commit || commitCapability) {
         const { access } = binding;
         if (!commit || !commitCapability || !this.commits || !transaction || guiFence === undefined
-          || access.actorKind !== 'USER' || commit.tenantId !== access.scope.tenantId
+          || !matchesOwner(access, commit.delegation) || commit.tenantId !== access.scope.tenantId
           || commit.workspaceId !== access.scope.workspaceId || commit.inputRef !== inputRef
           || commit.actionId !== invocation.actionId || commit.fingerprint !== invocation.fingerprint)
           throw new AiTaskExecutionBudgetError('AI_ACCESS_DENIED');
@@ -286,6 +296,16 @@ export class TaskMeasuredEffects<Answer = TaskInputAnswer> implements AiTaskRunn
       return { kind: 'succeeded', payload: { ...receipt } };
     }, continuation ?? phase, prepare, commitWithResult ? binding.plan.registrationRef : undefined, draftCapability, commitCapability);
   }
+  /** Member-only observation inside the host's original read transaction.
+   * Never claim a Run or substitute this receipt for a measured result. */
+  async readDelegatedReceiptIn(transaction: Prisma.TransactionClient,
+    ref: Pick<TaskOriginalResultBinding, 'taskId' | 'runId' | 'stepId'>, signal: AbortSignal) {
+    if (signal.aborted) throw new AiTaskExecutionBudgetError('AI_ACCESS_DENIED');
+    if (!this.originalResults?.readDelegatedReceiptIn) return { state: 'unavailable' as const };
+    const result = await this.originalResults.readDelegatedReceiptIn(transaction, structuredClone(ref), signal);
+    if (signal.aborted) throw new AiTaskExecutionBudgetError('AI_ACCESS_DENIED');
+    return result;
+  }
   /** Keep the original measured result separate from the current Core receipt.
    * This read cannot complete measurement, settle debt or resume execution. */
   async readOriginalResult(plan: AiTaskRunnerStepPlan, signal: AbortSignal, lease?: AiTaskRunnerLease): Promise<TaskOriginalResultRead> {
@@ -295,7 +315,8 @@ export class TaskMeasuredEffects<Answer = TaskInputAnswer> implements AiTaskRunn
     let business: TaskOriginalResultRead['business'] = { state: 'not_applicable' };
     const measurement = await this.evidence.recoverResult(binding.lease, binding.step.id, async (native, original) => {
       const { access } = binding, originalStep = original.binding;
-      if (access.actorKind !== 'USER' || originalStep.tenantId !== access.scope.tenantId
+      if (!matchesOwner(access, originalStep.effectLevel === 'commit' ? originalStep.delegation : undefined)
+        || originalStep.tenantId !== access.scope.tenantId
         || originalStep.workspaceId !== access.scope.workspaceId || originalStep.actionId !== binding.step.actionId
         || originalStep.inputRef !== binding.step.inputRef || originalStep.fingerprint !== binding.step.requestFingerprint
         || signal.aborted) throw new AiTaskExecutionBudgetError('AI_ACCESS_DENIED');

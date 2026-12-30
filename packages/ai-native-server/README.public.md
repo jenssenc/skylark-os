@@ -8,6 +8,10 @@
 
 `readDelegationActivePeriodsOn` 供宿主在本人原收据授权事务内核对历史。按最近 32 个生效修订的原回执还原委托有效区间，排除被拒绝的控制命令。缺版、主体不符或定义摘要不同会中断核对。历史区间只用于检查既有触发和回执。
 
+`task-measured-effects` 的 `createPublicAiTaskMeasuredRunnerPorts` 从原委托计划逐节点选择提交依据。Worker 必须提供当前自动化主体、`commits.assertPrincipalRelationship`、`capabilities.delegation` 的委托核权与 `decideIn`、原操作和独立收据来源。`original_proposal_required` 仍走原成员的 C05 批准。只有原 Core 版本明示 `delegatedLowRisk: true`，原节点为 `delegated_low_risk`，且当次政策允许时，`readInputIn` 才能且必须省略 `approvalProof`。旧巡检保持只读。
+
+`createDelegatedRunHost` 的 `readOriginalWakeup` 只核对原运行。本人查受托提交时，在当前获权的 `task_control` 事务调用 `effects.readDelegatedReceiptIn(native, { taskId, runId, stepId }, signal)`。`commits.ports` 的 `readReferenceIn` 取原操作键，`commits.delegatedReceipts` 提供 `resolveOriginalIn` 和 `mandates.authorizeMandateReceiptReadIn`，分别核原任务及正文读权、原事件和委托归属。委托到期后不续用后台身份；仅 `committed` 返回当前获权的 Core 投影。`unknown` 和 `unavailable` 都不能重做；失权拒绝。查回业务结果不代表计量或费用已结清。
+
 `authorizeMandateDispatchIn` 和 `dispatchWakeupRunIn` 通过 `wakeupLimit` 传递单次上限与周期剩余额度的较小值。调用、输入和输出 token、同币种最小货币单位分别核对。仅已确认为无模型路径的只读巡检可用零 token 额度。宿主按本轮限额执行，模型调用仍须经原 Gateway 预占和结算。
 
 公共 `0.2.1` 服务包提供模型配置、SaaS 设置、Task／Run／Step、会话与原结果、唯一 Gateway 及预算账、通用审批、知识和正文保留。业务 Core 的场景、工具、授权、业务执行和结果字段由其所属宿主提供。

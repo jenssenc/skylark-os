@@ -6,19 +6,23 @@ import { prismaRuntime } from '@rental-os/platform-server/prisma-runtime';
 import type { Prisma, PrismaClient, AiStepStatus } from '@prisma/client';
 import { z } from 'zod';
 import type { AiGatewayConfigReferenceDraft } from '@rental-os/platform-contracts/ai-gateway';
+import type { AiGoalSpecDraft, AiPlanNodeDraft } from '@rental-os/platform-contracts/ai-goal-plan';
+import { isAiOriginalCommitNode } from '@rental-os/platform-contracts/ai-goal-verification';
 import { isGatewayConfig } from '@rental-os/platform-server/ai-gateway';
 import { requestFingerprint } from '@rental-os/platform-contracts/request-fingerprint';
 import { isStrictAiTaskTransactionBoundary, withRequiredHeldAiTaskTransaction, type AiTaskTransactionBoundary } from '../../task-transactions';
 import { AiTaskExecutionBudgetError, type AiTaskExecutionChargeEvidence, type AiTaskExecutionEvidenceSource, type AiTaskExecutionSettlementRequest,
   type AiTaskExecutionPolicySource } from '../task-execution-budget.ports';
 import type { AiTaskExecutionScopeSource } from './task-execution-budget.repository';
-import type { AiTaskRunnerLease, AiTaskRunnerEffectResult, AiTaskRunnerConfirmationContinuation } from '@rental-os/platform-server/ai-runtime';
+import type { AiTaskRunnerLease, AiTaskRunnerEffectResult, AiTaskRunnerConfirmationContinuation, AiTaskRunnerPlan } from '@rental-os/platform-server/ai-runtime';
 import type { AiTaskRunnerObservedResult } from './task-observed-result';
 import type { CommitStepBinding, DraftStepBinding, RuntimeCapabilityRef } from '../capability-execution-channel';
 import type { GatewayDispatchEvidenceSource } from '../budget/gateway-dispatch-evidence.ports';
 import { readModelNonDispatchEvidence } from '../model-input/prisma-model-nondispatch.evidence';
 import { isTaskModelCountCharge, taskStepChargesValid } from './task-model-count-charge';
-import { TaskRunPlanRepository, type TaskRunPlanAuthority, type AiTaskControlResourceOrigin } from './task-run-plan.repository';
+import { aiTaskRunPlanSchema, TaskRunPlanRepository, type TaskRunPlanAuthority, type AiTaskControlResourceOrigin } from './task-run-plan.repository';
+import { aiStepActionId } from '../task-step-registration.repository';
+import { aiTaskAccessFromContext } from '../task-owner-access';
 
 export type TaskRunEvidenceDatabase = Pick<PrismaClient, '$transaction' | 'aiTask' | 'aiRun' | 'aiStep' | 'aiTaskRunPlan' | 'aiTaskInputRequest' | 'aiTaskInputReceipt' | 'aiTaskResultArtifact' | 'aiTaskExecutionCharge' | 'aiGatewayInvocation' | 'aiGatewayAccountingReceipt' | 'aiInvocationAdmission' | 'aiBudgetReservation'>;
 type Tx = Prisma.TransactionClient;
@@ -38,12 +42,70 @@ export type CurrentTaskFirstEffectReference = Readonly<{
   taskId: string; runId: string; stepId: string; stepRevision: number; actionId: string;
 }>;
 /** Only the original locked plan can supply this formal-commit binding. */
-export type TaskCommitStepBinding = Omit<DraftStepBinding, 'userId'> & Pick<CommitStepBinding, 'lease' | 'planVersion'>;
+export type TaskCommitStepBinding = Omit<DraftStepBinding, 'userId'> & Pick<CommitStepBinding, 'lease' | 'planVersion' | 'delegation'>;
 /** Read-only original-plan locator, never a dispatch or approval binding. The
  * Step revision is current metadata; it cannot recreate the executed version. */
-export type TaskOriginalResultBinding = Omit<DraftStepBinding, 'userId'> & {
+export type TaskOriginalResultBinding = Omit<DraftStepBinding, 'userId'> & Pick<CommitStepBinding, 'delegation'> & {
   registrationRef: string; effectLevel: 'draft' | 'commit';
 };
+
+// The same wakeup may own both C05 and low-risk nodes. Keep its original
+// locator for either route, never a cached policy decision or an approval.
+function commitRoute(goal: AiGoalSpecDraft, node: AiPlanNodeDraft) {
+  if (!isAiOriginalCommitNode(goal, node) || node.approval === 'none') throw denied();
+  return { approvalRequired: node.approval === 'original_proposal_required',
+    ...(goal.delegation && { delegation: { ...goal.delegation, approval: node.approval } }) };
+}
+
+/** Both the held Runner and the member's receipt reader use the saved graph.
+ * This projection neither opens a task nor supplies a new execution lease. */
+function originalResultBinding(plan: AiTaskRunnerPlan, step: Pick<Prisma.AiStepGetPayload<{}>,
+  'id' | 'taskId' | 'runId' | 'revision' | 'sequence' | 'actionId' | 'inputRef' | 'requestFingerprint' | 'toolCode' | 'toolVersion'>
+): TaskOriginalResultBinding | undefined {
+  const goal = plan.goalPlan;
+  if (!goal) return;
+  const node = goal.graph.nodes.find(item => item.id === goal.graph.executionNodeIds[step.sequence - 1]);
+  if (!node || plan.taskId !== step.taskId || plan.runId !== step.runId) throw denied();
+  if (node.effectLevel !== 'draft' && node.effectLevel !== 'commit') return;
+  const registered = plan.steps[step.sequence - 1];
+  if (!step.inputRef || !registered || registered.toolCode !== step.toolCode
+    || registered.toolVersion !== step.toolVersion || registered.registrationRef !== node.binding.registrationRef
+    || registered.operation !== 'idempotent' || node.binding.runId !== step.runId
+    || node.kind !== (node.effectLevel === 'draft' ? 'draft_prepare' : 'core_commit')
+    || node.tool.code !== step.toolCode || node.tool.version !== step.toolVersion) throw denied();
+  return { tenantId: goal.goal.frozenScope.tenantId, workspaceId: goal.goal.frozenScope.workspaceId,
+    taskId: step.taskId, runId: step.runId, stepId: step.id, stepRevision: step.revision, planRevision: goal.graph.planRevision,
+    actionId: step.actionId, inputRef: step.inputRef, fingerprint: step.requestFingerprint,
+    capability: { id: node.capability.id, version: node.capability.version },
+    ...(node.effectLevel === 'commit' ? commitRoute(goal.goal, node)
+      : { approvalRequired: node.approval === 'original_proposal_required' }), checkpoints: node.checkpoints,
+    registrationRef: registered.registrationRef, effectLevel: node.effectLevel };
+}
+
+/** Resolve only the registered operation for a current member's original read.
+ * The operation authority still checks the member, mandate and event before
+ * reading any receipt. No live Run, measured result or quota is requested. */
+export async function delegatedReceiptBindingIn(tx: Tx, ref: Pick<TaskOriginalResultBinding, 'taskId' | 'runId' | 'stepId'>,
+  access: ReturnType<typeof aiTaskAccessFromContext>) {
+  const { taskId, runId, stepId } = ref;
+  if (access.actor.kind !== 'user' || !['OPERATOR', 'STAFF'].includes(access.audience)
+    || !access.scope.tenantId || access.where.id !== taskId || !id.max(36).safeParse(runId).success
+    || !id.max(36).safeParse(stepId).success) throw denied();
+  const step = await tx.aiStep.findFirst({ where: { id: stepId, runId, taskId, task: { is: {
+    archivedAt: null, ownerKind: 'AUTOMATION', ownerId: access.actor.userId, audience: 'AUTOMATION', scope: { is: access.scope } } } },
+    select: { id: true, scopeId: true, taskId: true, runId: true, revision: true, sequence: true, actionId: true,
+      inputRef: true, requestFingerprint: true, toolCode: true, toolVersion: true, run: { select: { executionPlan: true } } } });
+  const saved = step?.run.executionPlan;
+  if (!step || step.id !== stepId || step.taskId !== taskId || step.runId !== runId || !saved
+    || saved.scopeId !== step.scopeId || saved.taskId !== taskId || saved.runId !== runId) throw denied();
+  const plan = aiTaskRunPlanSchema.safeParse(saved.payload);
+  if (!plan.success || requestFingerprint(plan.data) !== saved.planHash) throw conflict();
+  const binding = originalResultBinding(plan.data, step);
+  if (!binding?.delegation || binding.effectLevel !== 'commit' || binding.tenantId !== access.scope.tenantId
+    || binding.workspaceId !== access.scope.workspaceId || aiStepActionId(access.scope, taskId, binding.registrationRef) !== step.actionId)
+    throw denied();
+  return binding;
+}
 export type TaskOriginalResultObservation = {
   binding: TaskOriginalResultBinding; measurement: AiTaskRunnerEffectResult;
   /** Present only after complete original measurement validation. */
@@ -224,21 +286,21 @@ export class TaskRunEvidenceRepository<Database extends TaskRunEvidenceDatabase 
       // Resolve the published version on this same Native; a host input cannot
       // replace it with a rebased Task revision or another saved plan.
       if (commitCapability || node?.effectLevel === 'commit') {
-        if (!commitWithResult || !commitCapability || !goalPlan || !node || node.kind !== 'core_commit'
-          || node.operation !== 'idempotent' || node.effectLevel !== 'commit' || node.disposition !== 'planned'
-          || node.approval !== 'original_proposal_required' || !current.inputRef
+        if (!commitWithResult || !commitCapability || !goalPlan || !node || node.disposition !== 'planned' || !current.inputRef
           || node.capability.id !== commitCapability.id || node.capability.version !== commitCapability.version
           || !commitCapability.id.startsWith(node.capability.coreId + '.')) throw denied();
+        const route = commitRoute(goalPlan.goal, node);
         const task = await tx.aiTask.findFirst({ where: { ...access.taskWhere, scopeId: access.scopeId },
           select: { id: true, revision: true, status: true, cancelRequestedAt: true } });
         if (!task || task.id !== lease.taskId || task.status !== 'RUNNING' || task.cancelRequestedAt) throw denied();
         const { version } = await this.resolveVersion({ taskId: task.id, revision: task.revision,
           status: 'running', cancelRequestedAt: null }, lease, undefined, tx);
+        if (version.goalPlanHash !== requestFingerprint(goalPlan)) throw conflict();
         commit = { tenantId: goalPlan.goal.frozenScope.tenantId, workspaceId: goalPlan.goal.frozenScope.workspaceId,
           taskId: lease.taskId, runId: lease.runId, stepId, stepRevision: current.revision,
           planRevision: goalPlan.graph.planRevision, planVersion: version, lease: structuredClone(lease),
           actionId: current.actionId, inputRef: current.inputRef, fingerprint: current.requestFingerprint,
-          capability: commitCapability, approvalRequired: true, checkpoints: node.checkpoints };
+          capability: commitCapability, ...route, checkpoints: node.checkpoints };
       }
       if (commitWithResult) {
         const registered = plan.steps[current.sequence - 1];
@@ -498,22 +560,10 @@ export class TaskRunEvidenceRepository<Database extends TaskRunEvidenceDatabase 
     if (!step) throw unavailable();
     if (step.scopeId !== access.scopeId || step.taskId !== lease.taskId || step.runId !== lease.runId || step.id !== stepId) throw denied();
     const finish = async (measurement: AiTaskRunnerEffectResult, measuredPayload?: Prisma.InputJsonValue) => {
-      const goal = plan.goalPlan, node = goal?.graph.nodes.find(item => item.id === goal.graph.executionNodeIds[step.sequence - 1]);
-      if (goal && !node) throw denied();
-      if (inspect && node && (node.effectLevel === 'draft' || node.effectLevel === 'commit')) {
-        const registered = plan.steps[step.sequence - 1];
-        if (!native || !goal || !step.inputRef || !registered || registered.toolCode !== step.toolCode
-          || registered.toolVersion !== step.toolVersion || registered.registrationRef !== node.binding.registrationRef
-          || registered.operation !== 'idempotent' || node.binding.runId !== lease.runId
-          || node.kind !== (node.effectLevel === 'draft' ? 'draft_prepare' : 'core_commit')
-          || node.tool.code !== step.toolCode || node.tool.version !== step.toolVersion)
-          throw denied();
-        await inspect(native, { binding: { tenantId: goal.goal.frozenScope.tenantId, workspaceId: goal.goal.frozenScope.workspaceId,
-          taskId: lease.taskId, runId: lease.runId, stepId, stepRevision: step.revision, planRevision: goal.graph.planRevision,
-          actionId: step.actionId, inputRef: step.inputRef, fingerprint: step.requestFingerprint,
-          capability: { id: node.capability.id, version: node.capability.version },
-          approvalRequired: node.approval === 'original_proposal_required', checkpoints: node.checkpoints,
-          registrationRef: registered.registrationRef, effectLevel: node.effectLevel }, measurement: structuredClone(measurement),
+      const binding = inspect && originalResultBinding(plan, step);
+      if (inspect && binding) {
+        if (!native) throw denied();
+        await inspect(native, { binding, measurement: structuredClone(measurement),
           ...(measuredPayload === undefined ? {} : { measuredPayload: structuredClone(measuredPayload) }) });
       }
       // The Core read may await storage. Recheck the original read authority
