@@ -2,7 +2,7 @@
  * Strictly uses shared platform UI adapters and semantic CSS tokens; never
  * injects raw HTML, never navigates to model-provided URLs, and never renders
  * missing amounts as zero or unknown states as success. */
-import { Fragment, useContext, useLayoutEffect, useRef, useState } from 'react';
+import { useContext, useLayoutEffect, useRef, useState } from 'react';
 import { corePageKey, CoreIdSchema, CorePageDescriptorSchema } from '@rental-os/core-contracts';
 import type { CoreAiContribution } from '@rental-os/core-contracts/ai';
 import { ActionButton, Alert, ConfirmAction, DataTableStatus, RecordFacts, type DataTableStatusTone } from '../../components/ui';
@@ -49,7 +49,10 @@ export interface AgentStructuredArtifactCallbacks {
   onOpenRegisteredRoute?(locator: AgentRegisteredRouteLocator): Promise<void> | void;
 }
 
-type ViewActions = AgentStructuredArtifactCallbacks & { canOpen(route: AgentRegisteredRouteLocator): boolean };
+type ViewActions = AgentStructuredArtifactCallbacks & {
+  generation: number;
+  canOpen(route: AgentRegisteredRouteLocator): boolean;
+};
 
 function formatMoney(money: AgentMoneyDisplay | null, label: (zh: string, en: string) => string): string {
   if (!money) return label('未提供（不等于 0）', 'Unavailable (not zero)');
@@ -67,7 +70,7 @@ function sourceBadge(source: AgentDraftFieldSource, label: (zh: string, en: stri
 
 function SchemeComparison({ data, callbacks }: {
   data: AgentSchemeComparisonArtifact;
-  callbacks?: Pick<AgentStructuredArtifactCallbacks, 'onSelectSchemeOption'>;
+  callbacks?: Pick<ViewActions, 'onSelectSchemeOption' | 'generation'>;
 }) {
   const { locale } = useLocale();
   const label = (zh: string, en: string) => locale === 'en-US' ? en : zh;
@@ -101,7 +104,7 @@ function SchemeComparison({ data, callbacks }: {
               <p className={styles.meta}>{label('缺失事实：', 'Missing facts: ')}{option.missingFacts.join('；')}</p>
             )}
             {option.selectable && callbacks?.onSelectSchemeOption && (
-              <div className={styles.actions}>
+              <div key={callbacks.generation} className={styles.actions}>
                 <ActionButton
                   variant="secondary"
                   label={label('采用此方案准备草稿', 'Prepare draft from option')}
@@ -180,7 +183,7 @@ function StructuredDraft({ data, callbacks }: {
         </div>
       )}
       {data.status !== 'superseded' && data.editRoute && callbacks?.onOpenRegisteredRoute && callbacks.canOpen(data.editRoute) && (
-        <div className={styles.actions}>
+        <div key={callbacks.generation} className={styles.actions}>
           <ActionButton
             variant="secondary"
             label={label('在业务页面打开编辑', 'Open in business GUI')}
@@ -199,11 +202,6 @@ function ApprovalDiff({ data, callbacks }: {
   const { locale } = useLocale();
   const label = (zh: string, en: string) => locale === 'en-US' ? en : zh;
   const actionable = data.status === 'pending_confirmation';
-  // ConfirmAction 调用最新回调。即使提案号未变，也不能把旧确认带到变化后的材料上。
-  // 只用本地代次重置按钮，不把金额、范围和字段正文放进 React key。
-  const snapshot = actionable && callbacks?.onApprovalDecision ? JSON.stringify(data) : null;
-  const [review, setReview] = useState({ snapshot, generation: 0 });
-  if (review.snapshot !== snapshot) setReview({ snapshot, generation: review.generation + 1 });
   const statusMap: Record<AgentApprovalDiffArtifact['status'], { text: string; tone: DataTableStatusTone }> = {
     pending_confirmation: { text: label('待人工批准', 'Pending approval'), tone: 'warning' },
     confirmed: { text: label('已确认批准', 'Confirmed'), tone: 'success' },
@@ -242,9 +240,9 @@ function ApprovalDiff({ data, callbacks }: {
           </div>
         ))}
       </div>
-      <div className={styles.actions}>
+      <div key={callbacks?.generation} className={styles.actions}>
         {actionable && callbacks?.onApprovalDecision && (
-          <Fragment key={review.generation}>
+          <>
             <ConfirmAction
               label={label('批准此版本', 'Approve this revision')}
               confirmLabel={label('确认批准', 'Confirm approval')}
@@ -267,7 +265,7 @@ function ApprovalDiff({ data, callbacks }: {
                 decision: 'reject'
               })}
             />
-          </Fragment>
+          </>
         )}
         {actionable && data.manualRoute && callbacks?.onOpenRegisteredRoute && callbacks.canOpen(data.manualRoute) && (
           <ActionButton
@@ -320,7 +318,7 @@ function ExecutionReceipt({ data, callbacks }: {
                   title={label('禁止换键重发：请沿原业务幂等键向 Core 核对真实执行结果。', 'Do not retry with a new key: reconcile against the Core using the original idempotency key.')}
                 />
               )}
-              <div className={styles.actions}>
+              <div key={callbacks?.generation} className={styles.actions}>
                 {action.status === 'unknown' && callbacks?.onReconcileReceipt && (
                   <ActionButton
                     variant="secondary"
@@ -578,12 +576,19 @@ function CurrentArtifact({ artifact, registration, binding, callbacks, current, 
   };
   const parsed = read();
   const snapshot = JSON.stringify(parsed);
+  // ActionButton 延后取最新回调，ConfirmAction 也会保留确认状态。即使修订未变，
+  // 换材料或重读后也只重置动作区；正文和已提交锁保留，React key 不带业务字段。
+  const { signal, deadline } = binding;
+  const [review, setReview] = useState({ snapshot, signal, deadline, generation: 0 });
+  if (review.snapshot !== snapshot || review.signal !== signal || review.deadline !== deadline) {
+    setReview({ snapshot, signal, deadline, generation: review.generation + 1 });
+  }
   const locked = useRef(false);
   const [submitted, setSubmitted] = useState(false);
   const valid = () => current() && snapshot === JSON.stringify(read());
-  const live = useRef<typeof valid | null>(null);
+  const live = useRef<{ review: typeof review; valid: typeof valid } | null>(null);
   useLayoutEffect(() => {
-    live.current = valid;
+    live.current = { review, valid };
     return () => { live.current = null; };
   });
   if (!parsed) return <Unavailable reason="invalid" />;
@@ -591,18 +596,18 @@ function CurrentArtifact({ artifact, registration, binding, callbacks, current, 
   // Recheck after the UI adapter's deferred click. No second decision or draft
   // on the same material, including a lost response. Only the host can re-read it.
   const invoke = async (action: () => void | Promise<void>, write = false) => {
-    if (live.current !== valid || write && locked.current) throw Error('AI_SCOPE_CHANGED');
+    if (live.current?.valid !== valid || write && locked.current) throw Error('AI_SCOPE_CHANGED');
     if (!valid()) { withdraw(); throw Error('AI_SCOPE_CHANGED'); }
     if (write) { locked.current = true; setSubmitted(true); }
     try {
       await action();
-      if (!live.current?.()) throw Error('AI_SCOPE_CHANGED');
+      if (live.current?.review !== review || !live.current.valid()) throw Error('AI_SCOPE_CHANGED');
     } catch (error) {
-      if (live.current !== null) withdraw();
+      if (live.current?.review === review) withdraw();
       throw error;
     }
   };
-  const actions: ViewActions = { canOpen };
+  const actions: ViewActions = { canOpen, generation: review.generation };
   const writable = !submitted && !readOnly;
   const { onSelectSchemeOption, onApprovalDecision, onReconcileReceipt, onOpenRegisteredRoute } = callbacks ?? {};
   if (writable && onSelectSchemeOption) actions.onSelectSchemeOption = id => invoke(() => onSelectSchemeOption(id), true);
