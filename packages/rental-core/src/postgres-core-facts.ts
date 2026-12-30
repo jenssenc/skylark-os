@@ -3884,7 +3884,9 @@ export class RentalCoreFactRepository<TTransaction extends RentalCoreFactTransac
           });
         }
       }
-      const updatedCount = await client.rentalWorkOrder.updateMany({ where: { id: row.id, tenantId, workspaceId, status: from }, data: { ...data, status: to } });
+      // 验收回执的版本会直接用于成本登记。显式写入同一时刻，避免 Prisma 另取更新时间使回执立即过期。
+      const updatedCount = await client.rentalWorkOrder.updateMany({ where: { id: row.id, tenantId, workspaceId, status: from },
+        data: { ...data, status: to, updatedAt: now } });
       if (updatedCount.count === 0) throw new ConflictException("工单已被其他人推进，请刷新后重试");
       if (action === "review" && to === "completed") await this.restoreIndependentWorkOrderAsset(client, row, operator);
       await client.operationLog.create({
