@@ -45,7 +45,6 @@ async function confirmedOrderIn(service: TransportService, context: ExceptionsCo
   if (order.tenantId !== context.access.tenantId || order.enterpriseId !== enterpriseId || order.customerId !== partyId
     || order.kind !== "transport" || order.payload.kind !== "transport" || order.state !== "customer_confirmed") throw denied();
   await service.orders.assertReadIn(context, row, "enterprise", enterpriseId);
-  await service.exceptions.workflow.owner(context, order, enterpriseId, "exceptions:read");
   await service.exceptions.workflow.project(context, order);
   const acceptance = await service.orders.acceptance.readIn(context, enterpriseId, order.id, { expectedOrderRevision: order.revision });
   if (acceptance.status !== "recorded" || acceptance.stage !== "already_in_original_flow" || !acceptance.confirmed
@@ -57,7 +56,7 @@ async function confirmedOrderIn(service: TransportService, context: ExceptionsCo
 export async function customerTransportListIn(service: TransportService, context: ExceptionsContext,
   parties: ReadonlyMap<string, ReadonlySet<string>>) {
   const { access, store } = context;
-  if (!parties.size || !access.orderPermissions.includes("orders:read") || !access.exceptionPermissions.includes("exceptions:read")) throw denied();
+  if (!parties.size || !access.orderPermissions.includes("orders:read")) throw denied();
   const rows: { enterpriseId: string; partyId: string; orderId: string; orderRevision: number; internalNumber: string; acceptedAt: string }[] = [];
   let remaining = 10, complete = true;
   for (const [enterpriseId, ids] of parties) {
@@ -93,6 +92,8 @@ export async function customerTransportSummaryIn(service: TransportService,
   const row = page.rows[0];
   if (page.total !== 1 || page.rows.length !== 1 || row?.kind !== "order" || row.value.id !== orderId) throw denied();
   const { order, acceptance, acceptedAt } = await confirmedOrderIn(service, context, row, enterpriseId, partyId);
+  // 合同名单只核原合同与项目。选择后读取履约，另核责任企业的异常与签收权限。
+  await service.exceptions.workflow.owner(context, order, enterpriseId, "exceptions:read");
 
   const incidents: Incident[] = [], deliveries: Delivery[] = [];
   let signedAt: string | null = null;

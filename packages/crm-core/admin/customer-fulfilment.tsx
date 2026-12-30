@@ -7,9 +7,10 @@ import { Reading, useLabels, subscribe, visible } from "./record-reading";
 
 type Source = { customer: CrmCustomer; scope: string };
 type Summary = NonNullable<CrmTransportReview["selected"]>;
-function TransportLinks({ summary }: { summary: Summary }) {
+type Contract = CrmTransportReview["contracts"][number];
+function TransportLinks({ source, details = false }: { source: Pick<Contract, "enterpriseId" | "orderId">; details?: boolean }) {
   const { text } = useLabels(), host = useCorePageHost(), cores = useCoreSession();
-  const { enterpriseId, orderId } = summary;
+  const { enterpriseId, orderId } = source;
   const link = (pageId: string, params: Record<string, string>, title: string) => {
     const target = host.pages.get(corePageKey("multimodal", pageId));
     const canRead = () => target && cores.canAccess("multimodal", target.definition.permissions);
@@ -19,8 +20,8 @@ function TransportLinks({ summary }: { summary: Summary }) {
     }}>{title}</Button>;
   };
   return <div className="crm-uxd-row-actions">
-    {link("exceptions-order", { enterpriseId, orderId, side: "owner" }, text("核对签收与异常", "Review deliveries and incidents"))}
-    {link("orders-detail", { enterpriseId, kind: "order", recordId: orderId }, text("查看运输合同", "View contract"))}
+    {details ? link("exceptions-order", { enterpriseId, orderId, side: "owner" }, text("核对签收与异常", "Review deliveries and incidents"))
+      : link("orders-detail", { enterpriseId, kind: "order", recordId: orderId }, text("查看运输合同", "View contract"))}
   </div>;
 }
 function TransportStatus({ summary: row }: { summary: Summary }) {
@@ -42,27 +43,40 @@ function TransportStatus({ summary: row }: { summary: Summary }) {
     {row.deliveryState && <p>{text("最近更新的签收记录", "Last updated delivery")} · {delivery[row.deliveryState]}{row.signedAt && " · " + time(row.signedAt)}</p>}
     <p className="crm-uxd-note">{text("单批签收只对应这一批。客户是否认可处理结果，请查原沟通。",
       "A signature covers one delivery. Check the conversation for customer acceptance of the resolution.")}</p>
-    <TransportLinks summary={row} />
+    <TransportLinks source={row} details />
   </div>;
 }
 function Transport({ customer, scope }: Source) {
   const { text, time } = useLabels(), [selection, setSelection] = useState<string>();
   return <Reading title={text("运输合同", "Transport contracts")} scope={scope} path={"/customers/" + customer.id + "/transport-review"}
-    body={{ expectedRevision: customer.revision, selection }} schema={CrmTransportReviewSchema}
-    matches={data => data.customerId === customer.id && data.revision === customer.revision && data.selected?.selection === selection
-      && (!data.selected || data.contracts.filter(item => item.selection === selection && item.orderRevision === data.selected?.orderRevision
-        && item.acceptedAt === data.selected?.acceptedAt).length === 1)}
-    filters={selection && <Button onClick={() => setSelection(undefined)}>{text("重新选择合同", "Choose another contract")}</Button>}
+    body={{ expectedRevision: customer.revision }} schema={CrmTransportReviewSchema}
+    matches={data => data.customerId === customer.id && data.revision === customer.revision && data.selected === null}
     unavailable={<p role="status">{text("无法核实当前合同。请检查客户关联、合同版本和运输读权。", "Check the customer link, contract revision and transport access.")}</p>}>
     {data => <>
       <p className="crm-uxd-note">{time(data.observedAt)} · {data.coverage === "partial" ? text("仅部分可核实合同", "Partial contract coverage")
         : text("已关联且有权查看的确认合同", "Linked and accessible confirmed contracts")}</p>
       {!data.contracts.length && <p>{text("本次未读到可核对的合同，不能据此判断客户已停止发运。", "No contract was available. Shipping activity remains unknown.")}</p>}
-      {data.contracts.filter(row => !selection || row.selection === selection).map(row => <article className="crm-followup-item" key={row.selection}>
+      {selection && !data.contracts.some(row => row.selection === selection) && <p role="status">
+        {text("原合同选择已失效，请按当前名单重新选择。", "The previous selection is no longer valid. Choose from the current list.")}</p>}
+      {data.contracts.map(row => <article className="crm-followup-item" key={row.selection}>
         <div className="crm-followup-head"><strong>{row.internalNumber} · v{row.orderRevision}</strong>
-          {!selection && <Button onClick={() => setSelection(row.selection)}>{text("核对履约", "Review fulfilment")}</Button>}</div>
+          <Button onClick={() => setSelection(value => value === row.selection ? undefined : row.selection)}>
+            {selection === row.selection ? text("收起履约", "Hide fulfilment") : text("核对履约", "Review fulfilment")}</Button></div>
         <span>{text("客户确认合同", "Contract accepted")} · {time(row.acceptedAt)}</span>
-        {data.selected && <TransportStatus summary={data.selected} />}
+        <TransportLinks source={row} />
+        {selection === row.selection && <Reading key={row.selection} title={text("所选合同履约", "Selected contract fulfilment")}
+          scope={scope} path={"/customers/" + customer.id + "/transport-review"}
+          body={{ expectedRevision: customer.revision, selection }} schema={CrmTransportReviewSchema}
+          matches={detail => detail.customerId === customer.id && detail.revision === customer.revision
+            && detail.selected?.selection === row.selection && detail.selected.enterpriseId === row.enterpriseId
+            && detail.selected.orderId === row.orderId && detail.selected.orderRevision === row.orderRevision
+            && detail.selected.acceptedAt === row.acceptedAt && detail.contracts.filter(item => item.selection === row.selection
+              && item.enterpriseId === row.enterpriseId && item.orderId === row.orderId && item.orderRevision === row.orderRevision
+              && item.acceptedAt === row.acceptedAt).length === 1}
+          unavailable={<p role="status">{text("履约依据暂不可核实或读权已变化。合同名单仍单独核权，请返回原单或重新选择。",
+            "Fulfilment is unavailable or access has changed. The contract list is checked separately. Open the original order or choose again.")}</p>}>
+          {detail => detail.selected && <TransportStatus summary={detail.selected} />}
+        </Reading>}
       </article>)}
     </>}
   </Reading>;

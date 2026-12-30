@@ -10,7 +10,8 @@ import type { PlatformPrincipal } from "@rental-os/platform-contracts";
 import { requestFingerprint } from "@rental-os/platform-contracts/request-fingerprint";
 import type { PlatformPrincipalAuthority } from "@rental-os/platform-server/principal";
 import type { AutomationCoreParticipants, AutomationIdentityTransaction } from "@rental-os/platform-server/automation";
-import { CollaborationMemberReads, type CollaborationCoreParticipants, type CollaborationMemberProjection } from "@rental-os/platform-server/collaboration";
+import { CollaborationMemberReads, type CollaborationCoreParticipants, type CollaborationMemberProjection,
+  type CollaborationMemberSource } from "@rental-os/platform-server/collaboration";
 import { hasEffectivePermission } from "@rental-os/platform-server/permission-match";
 
 type ContractWindow = {
@@ -21,6 +22,8 @@ export type CustomerTransportForOrder<Tx> = {
   (orderId: string): { memberObject: CollaborationObjectParticipant<Tx>; projection: CollaborationMemberProjection };
   listIn?(tx: Tx, principal: PlatformPrincipal, sources: readonly CollaborationObjectObservation[]): Promise<ContractWindow>;
 };
+const transportRelationHash = ({ source, target, mapping }: CollaborationMemberSource) =>
+  requestFingerprint({ source: source.reference, target: target.reference, mapping });
 
 /** 按原客户查找或点查运输合同。两端原成员读口独立核权，不借用映射管理员或自动化执行人的身份。 */
 export function createCrmTransportReads<Tx extends PlatformCoreTransaction & AutomationIdentityTransaction>(input: {
@@ -51,7 +54,7 @@ export function createCrmTransportReads<Tx extends PlatformCoreTransaction & Aut
   const { listIn } = input.forOrder;
   const listOn = listIn && (async (tx: Tx, actor: PlatformPrincipal, query: {
     customerId: string; expectedRevision: number;
-  }): Promise<ContractWindow> => {
+  }): Promise<{ coverage: ContractWindow["coverage"]; rows: (ContractWindow["rows"][number] & { relationHash: string })[] }> => {
     const principal = structuredClone(actor), { customerId, expectedRevision } = query;
     if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 1) throw denied();
     const target = { tenantId: principal.tenantId, coreId: "crm", objectType: "customer", objectId: customerId,
@@ -69,10 +72,12 @@ export function createCrmTransportReads<Tx extends PlatformCoreTransaction & Aut
     const page = await listIn(tx, principal, sources);
     if (page.rows.length > 10 || new Set(page.rows.map(row => row.orderId)).size !== page.rows.length) throw denied();
     const rows = page.rows.map(({ enterpriseId, partyId, orderId, orderRevision, internalNumber, acceptedAt }) => {
-      if (!sources.some(({ reference }) => reference.container?.id === enterpriseId && reference.objectId === partyId)
+      const match = observed.sources.find(({ source }) => source.reference.container?.id === enterpriseId && source.reference.objectId === partyId);
+      if (!match
         || !orderId || !Number.isSafeInteger(orderRevision) || orderRevision < 1 || !internalNumber || !Number.isFinite(Date.parse(acceptedAt)))
         throw denied();
-      return { enterpriseId, partyId, orderId, orderRevision, internalNumber, acceptedAt };
+      // 选择键也固定原映射修订。停用再启用同一关系，旧选项仍须重新确认。
+      return { enterpriseId, partyId, orderId, orderRevision, internalNumber, acceptedAt, relationHash: transportRelationHash(match) };
     });
     // 释放候选前重读整组，连未返回合同的关系也要核对，防止改绑、撤权后沿用旧覆盖。
     if (!isDeepStrictEqual(observed, await reads.readTargetOn(tx, principal, target))) throw denied();
@@ -101,7 +106,7 @@ export function createCrmTransportReads<Tx extends PlatformCoreTransaction & Aut
     // 关系修订、双方对象版本和可见履约记录都在原短事务内复核。点查永不声称覆盖客户全部业务。
     const current = await reads.revalidateOn(tx, principal, match);
     await recheckRelation(tx, principal, current.source, current.target);
-    const value = { ...current, mappingCoverage: observed.mappingCoverage };
+    const value = { ...current, mappingCoverage: observed.mappingCoverage, relationHash: transportRelationHash(current) };
     return { ...value, hash: requestFingerprint({ principal, value }) };
   };
   return { ...(listOn ? { listOn } : {}), readOn, async revalidateOn(tx: Tx, principal: PlatformPrincipal, original: Awaited<ReturnType<typeof readOn>>) {

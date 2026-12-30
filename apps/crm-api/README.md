@@ -90,7 +90,7 @@ npm run prepare:multimodal -w @rental-os/crm-api -- '<固定底座发行JSON>' '
 
 准备命令只生成材料。部署方按原流程核定公共和两个 Core 的迁移账及物理结构后，按下方启动配置指定新目录里的 `core.deployment.lock.json`。登记权限目录用 `npm run register:multimodal -w @rental-os/crm-api`，启动用 `npm run start:multimodal -w @rental-os/crm-api`。[管理端](../crm-admin/README.md)选用同一锁。各 Core 仍分别核定租户、成员、绑定、岗位和业务对象。客户认证只进入已登记的客户操作。
 
-两 Core 及含 Rental 的三 Core 组合复用[物流企业客户关联](src/multimodal-customer-link.ts)。`multimodal.customer-link` v1 按 `enterprise` 容器和 `party` 档案定位物流企业的客户，向 CRM `customer` 关联。候选只读物流主体名称、类型和 CRM 客户名称、类型、生命周期。仅关联定义没有执行步骤。关联、修正和停用须有原协作管理权、双方对象办理权及当前版本。提交结果不明时只核原操作号。停止新增后，原收据仍按当前分配和两端对象权限核对。
+两 Core 及含 Rental 的三 Core 组合复用[物流企业客户关联](src/multimodal-customer-link.ts)。`multimodal.customer-link` v1 按 `enterprise` 容器和 `party` 档案定位物流企业的客户，向 CRM `customer` 关联。候选只读物流主体名称、类型和 CRM 客户名称、类型。仅关联定义没有执行步骤。关联、修正和停用须有原协作管理权、双方对象办理权及当前版本。提交结果不明时只核原操作号。停止新增后，原收据仍按当前分配和两端对象权限核对。
 
 该组合共用原 Guard、请求上下文、数据库事务和事件交接。它未提供租赁续租、运输 AI、官网匿名渠道、外部连接或独立物流宿主专用的平台事实适配。依赖这些能力的操作保持不可用，不能依据清单或已有映射推定业务已经完成。
 
@@ -98,7 +98,9 @@ npm run prepare:multimodal -w @rental-os/crm-api -- '<固定底座发行JSON>' '
 
 同版多式联运参加者还提供 `transportReads.listOn(tx, principal, { customerId, expectedRevision })`。客户页无需事先知道承运企业、货主和内部订单号。服务先读取当前可核的客户映射，再按原企业、货主和成交凭据返回最多十份运输合同。`coverage` 只描述本次关系范围内的合同。来源有歧义、权限不足、原版本或收据不齐、关系或合同超过窗口时，返回 `partial` 或拒绝读取，不提供被隐藏的定位和数量。没有可核来源的空列表也标 `partial`。选择后仍须在原事务中按当前成员重查列表、点查合同并复核。旧版缺 `listOn` 时不提供候选。
 
-[CRM 详情适配](src/crm-transport.ts)在两种含 MM 和 CRM 的宿主使用同一协议。只有同时提供授权合同列表和点查的版本才开放读取。`POST customers/:customerId/transport-review` 以客户修订读取最多十份合同，点选后重取原名单、校验选项和原单，再返回最小状态。浏览器不能指定企业或货主来扩大范围。履约内容不含签字人、联系方式、货价和凭证。没有列表读口的旧组合同样不能点查。
+[CRM 详情适配](src/crm-transport.ts)在两种含 MM 和 CRM 的宿主使用同一协议。只有同时提供授权合同列表和点查的版本才开放读取。`POST customers/:customerId/transport-review` 以客户修订读取最多十份合同，点选后重取原名单、校验选项和原单，再返回最小状态。选择键固定当前主体、客户修订、原映射与双方档案修订、合同修订及成交时点，列表与点查之间也要核对同一关系。关系停用、重启或改绑后须重新选择。浏览器不能指定企业或货主来扩大范围。履约内容不含签字人、联系方式、货价和凭证。没有列表读口的旧组合同样不能点查。
+
+合同名单只核双方档案、原合同、成交凭据及项目范围，返回的企业和合同定位用于已登记的原单入口。异常与签收在选择后另核原权限。详情读取失败或撤权时只撤下该履约分区，仍有权的合同名单保留并独立刷新。新合同定位字段须与同一固定候选的 CRM HTTP 合同和后台一起装配。
 
 ## 可选 Rental 服务协作
 

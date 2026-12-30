@@ -3,17 +3,12 @@
 import { ForbiddenException, ServiceUnavailableException } from "@nestjs/common";
 import type { PlatformCoreTransaction } from "@rental-os/platform-core-host";
 import type { AutomationIdentityTransaction } from "@rental-os/platform-server/automation";
-import type { PlatformPrincipal } from "@rental-os/platform-contracts";
 import { requestFingerprint } from "@rental-os/platform-contracts/request-fingerprint";
 import type { CrmHttpApplication } from "@rental-os/crm-core/nest";
 import { CrmError, CrmTransportReviewSchema, CrmTransportSummarySchema } from "@rental-os/crm-core/contracts";
 import type { createCrmTransportReads } from "./multimodal-customer-link";
 
-type Contract = { enterpriseId: string; partyId: string; orderId: string; orderRevision: number; internalNumber: string; acceptedAt: string };
-type Transport<Tx extends PlatformCoreTransaction & AutomationIdentityTransaction> = NonNullable<ReturnType<typeof createCrmTransportReads<Tx>>> & {
-  listOn?(tx: Tx, principal: PlatformPrincipal, query: { customerId: string; expectedRevision: number }):
-    Promise<{ coverage: "complete" | "partial"; rows: readonly Contract[] }>;
-};
+type Transport<Tx extends PlatformCoreTransaction & AutomationIdentityTransaction> = NonNullable<ReturnType<typeof createCrmTransportReads<Tx>>>;
 const changed = () => new CrmError("revision_conflict", "客户或运输依据已变化，请重新选择合同");
 const unavailable = () => new ServiceUnavailableException("当前无法核实运输依据，请返回原业务核对");
 
@@ -28,7 +23,8 @@ export function createCustomerTransportReview<Tx extends PlatformCoreTransaction
       const query = { customerId, expectedRevision };
       const page = await reads.listOn!(tx, principal, query);
       if (page.rows.length > 10 || new Set(page.rows.map(row => row.orderId)).size !== page.rows.length) throw unavailable();
-      const contracts = page.rows.map(row => ({ internalNumber: row.internalNumber, orderRevision: row.orderRevision,
+      const contracts = page.rows.map(row => ({ enterpriseId: row.enterpriseId, orderId: row.orderId,
+        internalNumber: row.internalNumber, orderRevision: row.orderRevision,
         acceptedAt: row.acceptedAt, selection: requestFingerprint({ principal, query, row }) }));
       let selected = null;
       if (selection) {
@@ -36,11 +32,11 @@ export function createCustomerTransportReview<Tx extends PlatformCoreTransaction
         if (!row) throw changed();
         const { enterpriseId, partyId, orderId, orderRevision } = row;
         const original = await reads.readOn(tx, principal, { ...query, enterpriseId, partyId, orderId });
-        const { source, target, mapping } = await reads.revalidateOn(tx, principal, original);
+        const { source, target, mapping, relationHash } = await reads.revalidateOn(tx, principal, original);
         if (target.reference.objectId !== customerId || target.reference.revision !== String(expectedRevision)
           || source.reference.container?.id !== enterpriseId || source.reference.objectId !== partyId
           || source.fields.orderId !== orderId || source.fields.orderRevision !== orderRevision
-          || source.fields.acceptedAt !== row.acceptedAt) throw changed();
+          || source.fields.acceptedAt !== row.acceptedAt || relationHash !== row.relationHash) throw changed();
         const { orderUpdatedAt, acceptedAt, incidentCoverage, openIncidents, incidentState, incidentCategory, incidentOccurredAt,
           incidentResolvedAt, deliveryCoverage, pendingDeliveries, disputedDeliveries, deliveryState, signedAt } = source.fields;
         const summary = CrmTransportSummarySchema.safeParse({ selection, enterpriseId, orderId, orderRevision, orderUpdatedAt,

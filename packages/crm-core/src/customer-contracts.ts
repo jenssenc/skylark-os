@@ -29,7 +29,7 @@ export const CrmTransportQuerySchema = z.object({ expectedRevision: CrmRevisionS
 const coverage = z.enum(["complete", "partial"]), transportTime = z.string().datetime();
 const transportCount = z.number().int().nonnegative().safe().nullable();
 export const CrmTransportChoiceSchema = z.object({ selection: renewalHash, internalNumber: z.string().trim().min(1).max(80),
-  orderRevision: CrmRevisionSchema, acceptedAt: transportTime }).strict();
+  enterpriseId: z.string().uuid(), orderId: z.string().uuid(), orderRevision: CrmRevisionSchema, acceptedAt: transportTime }).strict();
 export const CrmTransportSummarySchema = z.object({ selection: renewalHash, enterpriseId: z.string().uuid(), orderId: z.string().uuid(),
   orderRevision: CrmRevisionSchema, orderUpdatedAt: transportTime, acceptedAt: transportTime, mappingRevision: CrmRevisionSchema,
   incidentCoverage: coverage, openIncidents: transportCount, incidentState: z.enum(["open", "resolved"]).nullable(),
