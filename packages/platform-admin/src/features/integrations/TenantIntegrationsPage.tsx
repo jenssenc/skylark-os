@@ -53,6 +53,8 @@ function ProviderCard({
   providerKey,
   registerForm,
   onDefaultChange,
+  onRefresh,
+  refreshFailed,
   onClose,
 }: {
   definition: TenantIntegrationProviderDefinition;
@@ -60,6 +62,8 @@ function ProviderCard({
   providerKey: string;
   registerForm: (key: string, form?: FormInstance<SaveTenantIntegrationRequest>) => void;
   onDefaultChange: (key: string, checked: boolean) => void;
+  onRefresh: () => Promise<unknown>;
+  refreshFailed: boolean;
   onClose: () => void;
 }) {
   const tenantIntegrationsApi = useTenantIntegrationsApi();
@@ -84,6 +88,16 @@ function ProviderCard({
   const { message } = App.useApp();
   const queryClient = useQueryClient();
   const [testFeedback, setTestFeedback] = useState<"failed" | "live" | "config" | null>(null);
+  const readbackRequired = useRef(false);
+  const [needsReadback, setNeedsReadback] = useState(false);
+  const checking = config?.lastTestMode === "live" && config.lastTestStatus === "not_tested";
+  const refreshRecords = () => execute(async () => {
+    await onRefresh();
+    if (!current()) throw new DOMException("配置页面的原会话已变化", "AbortError");
+    readbackRequired.current = false;
+    setNeedsReadback(false);
+    setTestFeedback(null);
+  });
   const [smtpTab, setSmtpTab] = useState<"send" | "receive" | "credentials">("send");
   const isSmtp = definition.provider === "smtp";
   const [invalidField, setInvalidField] = useState<(string | number)[]>();
@@ -119,9 +133,20 @@ function ProviderCard({
     onError: (error: any) => { if (current()) message.error(error?.response?.data?.message ?? error?.message ?? `${t(definition.name)}${t("配置保存失败")}`); }
   });
   const test = useMutation({
-    mutationFn: () => execute(() => {
+    retry: false,
+    mutationFn: () => execute(async () => {
+      if (readbackRequired.current || refreshFailed) throw new Error(t("检查结果待核对，请刷新检查记录。"));
       if (baseline !== formSnapshotFingerprint(form.getFieldsValue(true))) throw new Error(t("存在未保存的配置，请先保存再测试连接。"));
-      return tenantIntegrationsApi.test(definition.capability, definition.provider);
+      try {
+        return await tenantIntegrationsApi.test(definition.capability, definition.provider);
+      } catch (error: any) {
+        // 在释放互斥前挡住旧回调。只有发出检查后失应答才需核对，表单校验失败不占用。
+        if (current() && (!error?.response || error.response.status >= 500)) {
+          readbackRequired.current = true;
+          setNeedsReadback(true);
+        }
+        throw error;
+      }
     }),
     onSuccess: async (result) => {
       if (!current()) return;
@@ -131,7 +156,12 @@ function ProviderCard({
       ]);
       if (current()) result.ok ? message.success(result.message) : message.warning(result.message);
     },
-    onError: (error: any) => { if (current()) message.error(error?.response?.data?.message ?? t("连接测试失败")); }
+    onError: (error: any) => {
+      if (!current()) return;
+      if (readbackRequired.current) {
+        message.warning(error?.response?.data?.message ?? t("检查结果待核对，请刷新检查记录。"));
+      } else message.error(error?.response?.data?.message ?? error?.message ?? t("连接测试失败"));
+    }
   });
 
   const configCurrent = useServerFormSync(form, config ?? definition, () => {
@@ -177,13 +207,21 @@ function ProviderCard({
     <section>
       <UnsavedChangesGuard dirty={dirty} busy={save.isPending || test.isPending} />
       {dirty && <Alert type="info" showIcon style={{ marginBottom: 14 }} title={t("存在未保存的配置，请先保存再测试连接。")} />}
-      {config?.enabled && !liveVerified ? (
+      {refreshFailed || needsReadback || checking ? (
+        <Alert showIcon type="warning" style={{ marginBottom: 16 }}
+          title={refreshFailed ? t("检查记录刷新失败，当前显示上次读取的配置。")
+            : needsReadback ? t("检查结果待核对，请刷新检查记录。") : t("检查已开始，尚无确认结果。")} />
+      ) : config?.lastTestStatus === "failed" || config?.enabled && !liveVerified ? (
         <Alert
           showIcon
           type={config.lastTestStatus === "failed" ? "error" : "warning"}
           style={{ marginBottom: 16 }}
-          title={config.lastTestStatus === "failed" ? t("连接测试未通过，业务暂不可用") : t("尚未通过真实连接测试，业务暂不可用")}
-          description={t("配置可以先保存，但支付下单、短信和邮件发送、文件上传等新业务调用需先通过连接测试。请补齐配置并点击“测试连接”。")}
+          title={config.lastTestStatus === "failed"
+            ? t(config.enabled ? "连接测试未通过，业务暂不可用" : "上次连接检查未通过")
+            : t("尚未通过真实连接测试，业务暂不可用")}
+          description={config.lastTestStatus === "failed" && config.lastTestError
+            ? config.lastTestError
+            : t("配置可以先保存，但支付下单、短信和邮件发送、文件上传等新业务调用需先通过连接测试。请补齐配置并点击“测试连接”。")}
         />
       ) : null}
       <Form form={form} layout="vertical" onFinishFailed={revealValidation} onFinish={(values) => {
@@ -234,7 +272,7 @@ function ProviderCard({
           {renderFields(group.fields)}
         </FormSection>)}
 
-        {config?.lastTestAt && liveVerified && <div className={directoryStyles.verifiedCard}>
+        {!refreshFailed && !needsReadback && config?.lastTestAt && liveVerified && <div className={directoryStyles.verifiedCard}>
           <div className={directoryStyles.verifiedHead}>
             <CheckCircle2 size={16} aria-hidden="true" />
             <strong>{t("上次连接正常")} · {new Date(config.lastTestAt).toLocaleString(locale, { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false })}</strong>
@@ -245,12 +283,15 @@ function ProviderCard({
         <div className={directoryStyles.providerFooter}>
           <ActionButton variant="secondary" className="arc-action-connect" label={testFeedback === "failed" || config?.lastTestStatus === "failed" ? t("重新测试") : t("测试连接")}
             pendingLabel={t("测试中")} successLabel={testFeedback === "live" ? t("连接成功") : t("配置完整（未联网）")}
-            pending={test.isPending} disabled={dirty || save.isPending} onActionError={() => setTestFeedback("failed")} onAction={async () => {
+            pending={test.isPending} disabled={dirty || save.isPending || needsReadback || refreshFailed} onAction={async () => {
             setTestFeedback(null);
             const result = await test.mutateAsync();
-            if (!result.ok) throw new Error(result.message);
+            if (!current()) throw new DOMException("配置页面的原会话已变化", "AbortError");
+            if (!result.ok) { setTestFeedback("failed"); throw new Error(result.message); }
             setTestFeedback(result.mode === "live" ? "live" : "config");
           }} />
+          <ActionButton type="button" variant="secondary" label={t("刷新检查记录")} pendingLabel={t("读取中")}
+            successLabel={t("已刷新")} disabled={save.isPending || test.isPending} onAction={refreshRecords} />
           <div className={directoryStyles.footerRight}>
             <Button disabled={save.isPending || test.isPending} onClick={onClose}>{t("取消")}</Button>
             <SaveButton label={t("保存配置")} form={form} pending={save.isPending} disabled={test.isPending}
@@ -317,6 +358,7 @@ function TenantIntegrationsContent() {
   return <>
     <PageHeader title={t("第三方服务")}
       note={{ title: t("密钥只在服务端加密保存"), description: t("页面不回显密钥或邮箱凭据。测试连接只检查服务可用性：邮箱验证加密连接与账号登录，不发送邮件；支付、短信和文件使用原有只读探针。") }} />
+    {catalog.error && <Alert type="warning" showIcon title={t("检查记录刷新失败，当前显示上次读取的配置。")} />}
     {catalog.data.configs.some(config => config.enabled && !config.isDefault) && <Alert type="warning" showIcon title={t("已启用但未设为默认")} description={t("业务运行只会使用默认平台，请为该能力指定一个默认平台。")} style={{ marginBottom: "var(--space-4)" }} />}
     {requested && !selected && <Alert type="warning" showIcon title={t("此服务配置不在当前可用目录中。")}
       action={<Button onClick={() => selectProvider()}>{t("返回服务目录")}</Button>} />}
@@ -429,7 +471,8 @@ function TenantIntegrationsContent() {
       destroyOnHidden
     >
       {selected && <div className={directoryStyles.cardEditor}>
-        <ProviderCard key={selectedKey} definition={selected} config={configByProvider.get(selectedKey!)} providerKey={selectedKey!} registerForm={registerProviderForm} onDefaultChange={handleDefaultChange} onClose={() => selectProvider()} />
+        <ProviderCard key={selectedKey} definition={selected} config={configByProvider.get(selectedKey!)} providerKey={selectedKey!} registerForm={registerProviderForm} onDefaultChange={handleDefaultChange}
+          onRefresh={() => catalog.refetch({ throwOnError: true })} refreshFailed={Boolean(catalog.error)} onClose={() => selectProvider()} />
       </div>}
     </Drawer>
   </>;
