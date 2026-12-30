@@ -92,6 +92,12 @@ export function composePlatformCoreAiConfiguration<Tx extends PlatformCoreTransa
     if (!selected) throw unavailable();
     return selected;
   };
+  const requireNative = (transaction: Tx) => {
+    // A root client has the same SQL methods, but each call could commit alone.
+    // Reject it before acquiring identity locks or reading an original binding.
+    if (!transaction || typeof transaction !== "object" || "$transaction" in transaction
+      || typeof transaction.$queryRaw !== "function") throw denied();
+  };
   const manage = <T>(writing: boolean, work: (transaction: Tx, actor: CorePrincipal) => Promise<T>) => {
     const actor = principals.current();
     return input.database.$transaction(async transaction => {
@@ -129,7 +135,7 @@ export function composePlatformCoreAiConfiguration<Tx extends PlatformCoreTransa
 
   // 员工发现与逐调用限制共用一条身份/权限路径；一个Core目录只读两次原权限和一次启用角色。
   const memberContext = async (transaction: Tx, coreId: string, delegated?: PlatformPrincipalLease, originalReceipt = false) => {
-    if (!transaction || "$transaction" in transaction) throw denied();
+    requireNative(transaction);
     const actor = delegated?.principal ?? principals.current(), lease = delegated ?? await principals.lockRead(transaction, actor);
     if (delegated && (projectedCoreId === coreId || actor.audience !== "operator" || actor.subjectId !== lease.user.id
       || actor.tenantId !== lease.user.tenantId)) throw denied();
@@ -232,7 +238,7 @@ export function composePlatformCoreAiConfiguration<Tx extends PlatformCoreTransa
         if (memberFingerprint(await context.readMember(await context.lease.revalidate())) !== memberFingerprint(context.initial)) throw denied();
         return result;
       };
-      return tx ? observe(tx) : input.database.$transaction(observe, { isolationLevel: "ReadCommitted", timeout: 5000 });
+      return tx !== undefined ? observe(tx) : input.database.$transaction(observe, { isolationLevel: "ReadCommitted", timeout: 5000 });
     };
     const ref = ({ id, version }: CoreAiCapabilityReference) => ({ id, version });
     const descriptors = selected.capabilities.map(({ inputSchema: _input, outputSchema: _output, resourceTypes: _resources, purposes: _purposes, ...metadata }) =>

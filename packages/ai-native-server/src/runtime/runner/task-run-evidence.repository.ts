@@ -8,7 +8,7 @@ import { z } from 'zod';
 import type { AiGatewayConfigReferenceDraft } from '@rental-os/platform-contracts/ai-gateway';
 import { isGatewayConfig } from '@rental-os/platform-server/ai-gateway';
 import { requestFingerprint } from '@rental-os/platform-contracts/request-fingerprint';
-import { isStrictAiTaskTransactionBoundary, type AiTaskTransactionBoundary } from '../../task-transactions';
+import { isStrictAiTaskTransactionBoundary, withRequiredHeldAiTaskTransaction, type AiTaskTransactionBoundary } from '../../task-transactions';
 import { AiTaskExecutionBudgetError, type AiTaskExecutionChargeEvidence, type AiTaskExecutionEvidenceSource, type AiTaskExecutionSettlementRequest,
   type AiTaskExecutionPolicySource } from '../task-execution-budget.ports';
 import type { AiTaskExecutionScopeSource } from './task-execution-budget.repository';
@@ -33,6 +33,53 @@ type OriginalEvidenceReader = (input: AiTaskExecutionSettlementRequest, reconcil
 const originalEvidenceReaders = new WeakMap<object, OriginalEvidenceBinding & { read: OriginalEvidenceReader }>();
 const originalEvidenceTokens = new WeakMap<object, OriginalEvidenceBinding & { policies: AiTaskExecutionPolicySource; read: OriginalEvidenceReader }>();
 const boundedOriginalEvidence = Object.freeze({});
+
+export type CurrentTaskFirstEffectReference = Readonly<{
+  taskId: string; runId: string; stepId: string; stepRevision: number; actionId: string;
+}>;
+type FirstEffect = {
+  reference: CurrentTaskFirstEffectReference; lease: AiTaskRunnerLease; scopeId: string;
+  transactions: AiTaskTransactionBoundary<Tx>; assertCurrent(): Promise<void>;
+  evidence: Readonly<{ markerId: string; inputRef: string; fingerprint: string;
+    toolCode: string; toolVersion: string; registrationRef: string }>;
+};
+const currentFirstEffects = new WeakMap<Tx, FirstEffect>();
+
+/** Read-only witness for the original commit authority, on this callback's
+ * exact Native only. A durable RUNNING marker alone never grants dispatch.
+ * No witness survives callback exit, transaction replacement or restart. The
+ * owner still checks current approval, plan, Core rights and original receipt. */
+export async function readCurrentAiTaskFirstEffectIn(transaction: Tx, reference: CurrentTaskFirstEffectReference,
+  lease: AiTaskRunnerLease): Promise<FirstEffect['evidence'] | null> {
+  const first = currentFirstEffects.get(transaction);
+  if (!first) return null;
+  reference = structuredClone(reference); lease = structuredClone(lease);
+  if (requestFingerprint(reference) !== requestFingerprint(first.reference)
+    || requestFingerprint(lease) !== requestFingerprint(first.lease)) throw denied();
+  const result = await withRequiredHeldAiTaskTransaction(first.transactions, transaction,
+    { kind: 'task', taskId: reference.taskId }, async () => {
+      await first.assertCurrent();
+      const row = await transaction.aiTaskResultArtifact.findUnique({ where: { scopeId_taskId_id: {
+        scopeId: first.scopeId, taskId: reference.taskId, id: first.evidence.markerId } } });
+      const step = await transaction.aiStep.findFirst({ where: { scopeId: first.scopeId, taskId: reference.taskId,
+        runId: reference.runId, id: reference.stepId } });
+      if (!row || row.id !== first.evidence.markerId || row.scopeId !== first.scopeId || row.taskId !== reference.taskId
+        || row.runId !== reference.runId || row.stepId !== reference.stepId || row.actionId !== reference.actionId
+        || row.stepFingerprint !== first.evidence.fingerprint || row.leaseOwnerId !== lease.holderId
+        || row.fencingToken.toFixed(0) !== lease.fencingToken || row.outcome !== 'RUNNING' || row.completeMeasurement
+        || row.contentHash !== requestFingerprint({}) || requestFingerprint(row.payload) !== row.contentHash
+        || row.activeMs !== 0n || row.outputBytes !== 0n
+        || !step || step.scopeId !== first.scopeId || step.taskId !== reference.taskId || step.runId !== reference.runId
+        || step.id !== reference.stepId || step.actionId !== reference.actionId || step.revision !== reference.stepRevision
+        || step.requestFingerprint !== first.evidence.fingerprint || step.inputRef !== first.evidence.inputRef
+        || step.toolCode !== first.evidence.toolCode || step.toolVersion !== first.evidence.toolVersion
+        || step.status !== 'RUNNING' || step.effect !== 'POSSIBLE' || step.resultRef !== null) throw denied();
+      if (currentFirstEffects.get(transaction) !== first) throw denied();
+      return Object.freeze({ ...first.evidence });
+    });
+  if (currentFirstEffects.get(transaction) !== first) throw denied();
+  return result;
+}
 
 /** Internal strict-factory capability, not an injectable evidence callback.
  * Only the exact original repository and the same DB/authority/plan/boundary
@@ -64,6 +111,7 @@ export function consumeOriginalTaskRunEvidenceObservation(token: object, binding
  */
 export class TaskRunEvidenceRepository<Database extends TaskRunEvidenceDatabase = TaskRunEvidenceDatabase> extends TaskRunPlanRepository<Database> implements AiTaskExecutionEvidenceSource {
   protected toolActivityObserver?: (lease: AiTaskRunnerLease, chargeId: string, started: number, ended: number) => void;
+  private readonly firstEffectTransactions?: AiTaskTransactionBoundary<Tx>;
 
   /** Composition-only timing handoff. Neither callback data nor a client field
    * can supply an interval; capture derives it from this process's clock and the
@@ -81,6 +129,7 @@ export class TaskRunEvidenceRepository<Database extends TaskRunEvidenceDatabase 
     super(db, scopes, planAuthority, wall, controlResourceOrigin, transactions, nativeScope);
     if (typeof db?.aiTaskResultArtifact?.create !== 'function') throw unavailable();
     if (new.target === TaskRunEvidenceRepository && nativeScope && isStrictAiTaskTransactionBoundary(transactions)) {
+      this.firstEffectTransactions = transactions as AiTaskTransactionBoundary<Tx>;
       const read = this.readOriginal.bind(this);
       originalEvidenceReaders.set(this, { db, scopes, planAuthority, transactions, controlResourceOrigin,
         read: (input, reconcile, native) => read(input, reconcile, native,
@@ -235,7 +284,17 @@ export class TaskRunEvidenceRepository<Database extends TaskRunEvidenceDatabase 
     // result, or neither. Recovery never invokes this callback a second time.
     const captureLocal = () => this.locked(lease, async (tx, currentAccess) => {
       const draft = await checkStart(tx, currentAccess);
-      const measured = await measure(tx, draft);
+      if (currentFirstEffects.has(tx) || !step.inputRef || !this.firstEffectTransactions) throw denied();
+      const first: FirstEffect = { reference: { taskId: lease.taskId, runId: lease.runId, stepId,
+        stepRevision: step.revision, actionId: step.actionId }, lease: structuredClone(lease), scopeId: access.scopeId,
+        transactions: this.firstEffectTransactions,
+        assertCurrent: async () => { await this.held(tx, lease, currentAccess, false, 'work', tx); },
+        evidence: Object.freeze({ markerId: ref, inputRef: step.inputRef, fingerprint: step.requestFingerprint,
+          toolCode: step.toolCode, toolVersion: step.toolVersion, registrationRef: localRegistration! }) };
+      currentFirstEffects.set(tx, first);
+      let measured: Awaited<ReturnType<typeof measure>>;
+      try { measured = await measure(tx, draft); }
+      finally { if (currentFirstEffects.get(tx) === first) currentFirstEffects.delete(tx); }
       await save(tx, currentAccess, measured);
       if (signal.aborted) throw unavailable();
       return measured;

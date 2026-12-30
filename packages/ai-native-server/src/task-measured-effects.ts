@@ -15,6 +15,7 @@ import type { TaskInputReader } from './runtime/task-input/task-input-context.po
 import { createPrismaGuiFenceStore } from './runtime/gui-takeover-fence';
 
 export type { TaskRegisteredExecutor, AiTaskExecutionAuthorization };
+export { readCurrentAiTaskFirstEffectIn, type CurrentTaskFirstEffectReference } from './runtime/runner/task-run-evidence.repository';
 export type { GatewayDispatchEvidenceSource, BudgetEvidenceBinding } from './runtime/budget/gateway-dispatch-evidence.ports';
 export type { AiTaskRunnerObservedResult } from './runtime/runner/task-observed-result';
 
