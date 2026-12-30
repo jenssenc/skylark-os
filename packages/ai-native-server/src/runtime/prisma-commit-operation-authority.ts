@@ -14,6 +14,9 @@
  * Non-responsibilities:
  * - Never executes business logic, never synthesizes receipts, and never turns
  *   a missing row, timeout, or expired lease into `dispatchable`. */
+import { assertCollaborationWriteOn, installedCollaborationScene, originalCollaborationActionOn,
+  type AiCollaborationActionAuthority } from './collaboration-action';
+import type { RuntimeCapabilityDescriptor, RuntimePresetDescriptor } from './capability-execution-channel';
 import type { Prisma, PrismaClient } from '@prisma/client';
 import type { AiTaskRunnerLease } from '@rental-os/platform-server/ai-runtime';
 import type { AiExecutionContext } from '@rental-os/platform-contracts/ai-gateway';
@@ -102,6 +105,7 @@ export interface PrismaOriginalCommitOperationPorts<Output> {
    * remain readable without an active lease or an enabled plan. */
   readonly currentRun?: Readonly<{
     lease: AiTaskRunnerLease;
+    collaboration?: { actions: AiCollaborationActionAuthority; descriptor: RuntimeCapabilityDescriptor; preset: RuntimePresetDescriptor };
     /** Original Native-aware repository over the same selected database. */
     plans: Pick<TaskRunPlanRepository, 'resolveVersion'>;
     transactions: AiTaskTransactionBoundary<Prisma.TransactionClient>;
@@ -150,6 +154,7 @@ export function createPrismaOriginalCommitOperationSource<Output>(
 
   const now = () => ports.clock?.() ?? new Date();
   const currentRun = ports.currentRun && {
+    collaboration: ports.currentRun.collaboration,
     lease: structuredClone(ports.currentRun.lease), plans: ports.currentRun.plans, transactions: ports.currentRun.transactions,
   };
 
@@ -382,6 +387,15 @@ export function createPrismaOriginalCommitOperationSource<Output>(
       }
       registration ??= { planHash: saved.planHash, capabilityBound: goal !== undefined };
     }
+    let collaboration;
+    if (installedCollaborationScene(task.sceneCode)) {
+      if (!tx || !registration?.capabilityBound || registration.delegation || task.ownerKind !== 'USER'
+        || task.audience !== 'OPERATOR' || task.sceneVersion !== '2' || !reference.actionId)
+        throw new CapabilityChannelError('AI_ACCESS_DENIED', '缺少原协作成员或步骤依据');
+      collaboration = await originalCollaborationActionOn(tx, step, reference, 'commit');
+      if (collaboration.root.templateId !== task.sceneCode || collaboration.item.ownerId !== task.ownerId)
+        throw new CapabilityChannelError('AI_REVISION_CONFLICT', '原协作与办理意图不符');
+    }
     if (recovered && !registration?.delegation)
       throw new CapabilityChannelError('AI_ACCESS_DENIED', '原任务未登记受托办理，不能借委托核对');
     const consumption = await reader.aiApprovalConsumption.findFirst({
@@ -417,13 +431,13 @@ export function createPrismaOriginalCommitOperationSource<Output>(
       task: { id: task.id, scopeId: task.scopeId }, run: { id: run.id, scopeId: run.scopeId, taskId: run.taskId },
       step: { id: step.id, scopeId: step.scopeId, taskId: step.taskId, runId: step.runId, sequence: step.sequence,
         actionId: step.actionId, fingerprint: step.requestFingerprint, inputRef: step.inputRef,
-        toolCode: step.toolCode, toolVersion: step.toolVersion }, registration, consumption });
+        toolCode: step.toolCode, toolVersion: step.toolVersion }, registration, consumption, ...(collaboration && { intent: collaboration.item }) });
     if (mode === 'read_step_terminal') {
       const latest = await resolvePrincipal(reference, mode, tx, signal, principal);
       if (contextIdentity(latest.context) !== contextIdentity(context) || latest.access.bindingKey !== access.bindingKey)
         throw new CapabilityChannelError('AI_ACCESS_DENIED', '读取原登记期间当前读权已变化');
     }
-    return { context, access, wall, task, run, step, consumption, registration, originalBindingHash, recovered };
+    return { context, access, wall, task, run, step, consumption, registration, originalBindingHash, recovered, collaboration };
   };
 
   async function readSnapshot(reference: OriginalCommitOperationReference, signal?: AbortSignal,
@@ -449,6 +463,8 @@ export function createPrismaOriginalCommitOperationSource<Output>(
       if (after.consumption?.status === 'FAILED_NO_EFFECT')
         throw new CapabilityChannelError('AI_REVISION_CONFLICT', '原批准消费的无副作用结论与 Core 已提交收据冲突');
       const automatic = after.registration?.delegation?.approval === 'delegated_low_risk';
+      if (after.collaboration && after.consumption?.status !== 'COMMITTED')
+        return Object.freeze({ ...basis, status: 'AI_RESULT_UNKNOWN' as const, reason: '原协作批准消费未核清，只能继续核原键' });
       if (!after.registration?.capabilityBound || (automatic ? after.consumption !== null : !after.consumption
         || after.consumption.status === 'COMMITTED' && !after.consumption.resultRef))
         return Object.freeze({ ...basis, status: 'AI_RESULT_UNKNOWN' as const,
@@ -584,7 +600,7 @@ export function createPrismaOriginalCommitOperationSource<Output>(
         payloadHash: reference.payloadHash, targetVersion: reference.expectedRevision });
       assertReconcileRead(reference.capability, observation.reconcileRead);
       return withRequiredHeldAiTaskTransaction(currentRun.transactions, tx, { kind: 'task', taskId: reference.taskId }, async () => {
-        const { task, run, step, consumption, wall, access, context, registration, originalBindingHash } = await inspectSnapshot(
+        const { task, run, step, consumption, wall, access, context, registration, originalBindingHash, collaboration } = await inspectSnapshot(
           tx,
           reference,
           'transition_task',
@@ -655,6 +671,17 @@ export function createPrismaOriginalCommitOperationSource<Output>(
           || first.fingerprint !== step.requestFingerprint || first.toolCode !== step.toolCode || first.toolVersion !== step.toolVersion
           || aiStepActionId(access.scope, task.id, node.binding.registrationRef) !== step.actionId)
           throw new CapabilityChannelError('AI_REVISION_CONFLICT', '原计划与本次提交步骤不一致');
+        let checkActionTime: (() => void) | undefined;
+        if (collaboration) {
+          const source = currentRun.collaboration;
+          if (!source || !originalApproval || !includesTarget(goal.goal, node.capability.coreId, originalApproval.target)
+            || node.capability.coreId !== collaboration.item.coreId || goal.goal.source.inputRef !== task.inputRef
+            || goal.goal.source.inputRevision !== task.inputRevision || goal.goal.source.inputHash !== task.inputHash
+            || !approvalProof || node.approval !== 'original_proposal_required')
+            throw new CapabilityChannelError('AI_ACCESS_DENIED', '原交办、协作目标或获批执行岗位缺失');
+          checkActionTime = await assertCollaborationWriteOn(tx, source.actions, collaboration, step, source.descriptor,
+            source.preset, principal, approvalProof, now);
+        }
         const checkpointIds = new Set(checkpoints.map(item => item.checkpointId));
         if (checkpointIds.size !== checkpoints.length || node.checkpoints.some(id => !checkpointIds.has(id)))
           throw new CapabilityChannelError('AI_CHECKPOINT_UNSATISFIED', '原计划的必经检查点未完整核验');
@@ -679,6 +706,7 @@ export function createPrismaOriginalCommitOperationSource<Output>(
         // consumption. The approval can outlive both a lease and its policy.
         let approvalDeadline: number | null = null;
         const assertCurrent = () => {
+          checkActionTime?.();
           const wall = now().getTime();
           if (signal?.aborted || !Number.isFinite(wall) || !Number.isFinite(leaseExpiresAt)
             || leaseExpiresAt <= wall || deadline !== null && (!Number.isFinite(deadline) || deadline <= wall))

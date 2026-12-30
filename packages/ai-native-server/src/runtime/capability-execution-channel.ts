@@ -706,6 +706,9 @@ export interface CapabilityExecutionPorts<CommitTx extends object = object> {
   readonly clock?: () => Date;
   readonly registeredCapabilities: readonly RuntimeCapabilityDescriptor[];
   readonly drafts?: readonly DraftExecutionPort<CommitTx>[];
+  /** 原计量入口辨认协作草稿，在所属 Core 保存前复核原派发和办理责任。 */
+  assertDraftOwnerIn?(tx: CommitTx, step: DraftStepBinding, basis: DraftSaveBasis, descriptor: RuntimeCapabilityDescriptor,
+    preset: RuntimePresetDescriptor, principal: RuntimePrincipalSnapshot, proof?: CapabilityApprovalProof): Promise<(() => void) | undefined>;
   readonly preset: RuntimePresetDescriptor;
   readCurrentTenantConfig(tx?: CommitTx): Promise<RuntimeTenantConfigurationSnapshot | null>;
   readCurrentPrincipal(tx?: CommitTx): Promise<RuntimePrincipalSnapshot>;
@@ -1296,6 +1299,10 @@ export function createCapabilityExecutionCoordinator<CommitTx extends object = o
       assertLive(signal);
       const saved = receiptOf(await withMapping(tx, principal, pair, async () => {
         assertLive(signal);
+        const checkTime = await ports.assertDraftOwnerIn?.(tx, structuredClone(step), { ...basis }, structuredClone(descriptor),
+          structuredClone(preset), structuredClone(principal), structuredClone(source.approvalProof));
+        assertLive(signal);
+        checkTime?.();
         return save({ ...basis });
       }));
       assertLive(signal);

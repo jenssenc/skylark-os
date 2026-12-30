@@ -253,6 +253,13 @@ Runner 原有可选 `diagnostic` 同时观察准备计量的原单时钟样本�
 
 ### 正式提交、原批准与原收据
 
+通用协作模板的草稿和正式提交共用 [task-measured-effects](src/task-measured-effects.ts) 的原计量入口。宿主用 `createAiCollaborationActionAuthority({ authority, readIntentOn, work })` 创建 `collaborationActions`，交给 `createPublicAiTaskMeasuredRunnerPorts`。`authority` 来自原租户成员请求。`work` 只供新办理：同版 `binding`、原协作持久层 `collaboration`、它返回的原 `claim` 对象及审批所用 `catalogue`。同一领取也须绑定原 Task 事务。
+
+- 原 Core 用 `{ tenantId, coreId, intentId }` 唯一定位已确认的业务意图。`readIntentOn` 按请求岗位、用途和当前权限返回 `AiCollaborationIntent`，办理时在同一事务锁定意图并核对象和字段。不得因改稿、重提、改派或换模板重分已办理或待核的意图及业务键。
+- 在原事务调用 `resolveOn(tx, 请求岗位的任务号, 定位)`。只有责任岗位在原动作尚未登记时取得 `prepare`；将 `collaborationAction` 和原 `sourceManifest` 一并冻结到步骤输入，提案使用其原记录、完整输入指纹、意图修订和 `core:<coreId>:<resource>` 目标。其他岗位和已有步骤只返回 `read_original`。准备结果不授予执行权。
+- 正式提交须持有该步骤的原批准领取，随同业务办理走原 C05 `authorizeOn`、`prepare` 和 `commit`。不要求批准的草稿用普通新办领取。重放领取、同意图或同业务键出现第二份动作输入、授权或依据失效均停止新办理。
+- 查询正式结果可省略 `work`。先用 `receiptReferenceOn` 定位责任 Task，在其原读取事务内调用计量入口返回的 `readCollaborationReceiptOn(tx, 请求岗位的任务号, 定位, signal)`。保留原版本收据端口和当前成员读权，核对请求岗位、原批准消费与 Core 原收据。`ambiguous` 只可按原键核回。
+
 跨 Core 办理通过 [createCrossCoreCandidateLinkCoordinator](src/runtime/cross-core-candidate-link.ts) 核关联。只读候选须保留原观察的两端版本和证据字段。缺版、撤权或未遍历完时不能报告全量。人工确认只可通过原 `SaveCollaborationMapping` 从修订 0 新建，改已有关系走原修正入口。保存异常仅按原操作键查收据。
 
 跨 Core 草稿和提交在能力 `preconditions` 及对应版本的 `checkpoints` 登记 `collaboration.mapping`。宿主在原事务 `assertActionEvidence` 中核对原动作、批准、载荷及检查点，持有原租户锁，返回 `CrossCoreActionEvidence<Tx>`：原 `evidenceRef`、`registry`、`objects` 和已选 `mapping`（定义、映射 ID 与修订、原两端定位及版本）。公共通道沿同一事务锁定唯一生效关系，在 `objects.withPair` 双方字段与执行授权回调内办理。缺依据、仅有候选、失权、多个有效关系或版本变化时禁止新写。`assertActiveCollaborationMappingForCommit` 的预查结果不能带出回调充当授权；原收据仍按原键及当前读权核回。

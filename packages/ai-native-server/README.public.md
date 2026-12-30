@@ -121,6 +121,13 @@ const taskOutcome = createPublicAiTaskRunnerOutcomePort(transitions, tasks);
 
 跨 Core 草稿和正式提交须为能力版本登记 `collaboration.mapping` 检查点。`assertActionEvidence(context, tx)` 在原事务核原批准、载荷与检查点后，持原租户锁返回 `runtime/cross-core-candidate-link` 的 `CrossCoreActionEvidence<Tx>`。公共通道按 `evidenceRef` 和已选 `mapping` 锁定唯一生效版本，业务回调必须在原双方 `objects.withPair` 授权内完成。只有候选、缺任一端或关系变化均拒绝新写；失联只核原键。
 
+通用协作模板的草稿和正式提交共用 `task-measured-effects` 的原计量入口。宿主用 `createAiCollaborationActionAuthority({ authority, readIntentOn, work })` 创建 `collaborationActions`，交给 `createPublicAiTaskMeasuredRunnerPorts`。`authority` 来自原租户成员请求。`work` 只供新办理：同版 `binding`、原协作持久层 `collaboration`、它返回的原 `claim` 对象及审批所用 `catalogue`。同一领取也须绑定原 Task 事务。
+
+- 原 Core 用 `{ tenantId, coreId, intentId }` 唯一定位已确认的业务意图。`readIntentOn` 按请求岗位、用途和当前权限返回 `AiCollaborationIntent`，办理时在同一事务锁定意图并核对象和字段。不得因改稿、重提、改派或换模板重分已办理或待核的意图及业务键。
+- 在原事务调用 `resolveOn(tx, 请求岗位的任务号, 定位)`。只有责任岗位在原动作尚未登记时取得 `prepare`；将 `collaborationAction` 和原 `sourceManifest` 一并冻结到步骤输入，提案使用其原记录、完整输入指纹、意图修订和 `core:<coreId>:<resource>` 目标。其他岗位和已有步骤只返回 `read_original`。准备结果不授予执行权。
+- 正式提交须持有该步骤的原批准领取，随同业务办理走原 C05 `authorizeOn`、`prepare` 和 `commit`。不要求批准的草稿用普通新办领取。重放领取、同意图或同业务键出现第二份动作输入、授权或依据失效均停止新办理。
+- 查询正式结果可省略 `work`。先用 `receiptReferenceOn` 定位责任 Task，在其原读取事务内调用计量入口返回的 `readCollaborationReceiptOn(tx, 请求岗位的任务号, 定位, signal)`。保留原版本收据端口和当前成员读权，核对请求岗位、原批准消费与 Core 原收据。`ambiguous` 只可按原键核回。
+
 `task-observation` 的 `TaskGoalVerificationReader` 将目标条件、原计划、Step／Artifact 绑定和交付前复权统一在公共层。Core 通过 `TaskGoalEvidenceSource` 登记准确的 Core／能力版本／条件／证据规则／来源及工具版本，提供原业务读取和当前源 ACL。重复、缺件或未登记的来源不能核实，升级须保留历史版本读取规则，不从模型文字或页面状态推断成功。
 
 `createPublicTaskObservation({ ..., planDb, verification: { db, sources } })` 要求数据库引用完全相同；`verification({ taskId }, signal)` 使用原计划和当前权限。需要原目标正文投影的 Core 可直接创建 reader，计划端口仍必须读取同一原库及受权原输入。来源返回值复用正式合同逐条件校验；已核实来源在交付前复读，临时失败仅撤下对应证明，权限拒绝、Task／计划或证据内容变化撤回整份结果。整次读取限制5秒，取消后停止后续读取；没有模型调用、任务转换、重派、批准或金融账结清。

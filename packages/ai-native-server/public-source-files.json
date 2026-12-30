@@ -95,6 +95,7 @@
     "src/runtime/budget/reviewed-gateway-price-input.ts",
     "src/runtime/budget/task-money-limit.ts",
     "src/runtime/capability-execution-channel.ts",
+    "src/runtime/collaboration-action.ts",
     "src/runtime/capability-verification.ts",
     "src/runtime/chat-completions-stream.ts",
     "src/runtime/chat-completions.protocol.ts",
