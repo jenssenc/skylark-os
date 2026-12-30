@@ -8,7 +8,7 @@ import { useAdminRuntime, isTransientRefreshError } from "../../runtime";
 import { Form } from "../../components/ui";
 import { createPublicManagementApi } from "../access/management-client";
 import { canManageAgentCapabilities, useAgentCapabilitiesApi, type TemplateEntry } from "./client";
-import { capabilityRestrictions, capabilityValues, type CapabilityValues } from "./CapabilityFields";
+import { capabilityEscalation, capabilityRestrictions, capabilityValues, type CapabilityValues } from "./CapabilityFields";
 import { configurationRejectedBeforeCommit, readRecovery, recoveryFor, verifyConfigurationReceipt, type ConfigurationRecovery } from "./recovery";
 
 type Basis = { current?: CoreAiTenantConfiguration; template?: TemplateEntry; users: SystemUserRow[]; roles: SystemRoleRow[];
@@ -128,11 +128,12 @@ export function useCapabilityEditor(reference: CoreAiPresetReference, journalKey
     if (!state.ready || !state.basis || !stopping && !state.basis.editable) throw new Error("请先读取当前配置");
     const fact = state.basis.current, template = state.basis.template;
     if (stopping && !fact?.enabled) throw new Error("当前没有已启用的配置");
+    // 紧急停用忽略未保存的表单，保留原收据对应的岗位和期限。
+    const delegationEscalation = stopping ? fact!.delegationEscalation : capabilityEscalation(values, fact);
     const input = ChangeCoreAiTenantConfigurationSchema.parse({ ...reference, expectedRevision: fact?.revision ?? 0,
       operationId: crypto.randomUUID(), enabled: stopping ? false : values.enabled,
       assignees: stopping ? fact!.assignees : { users: values.users, roles: values.roles },
-      // 此页不编辑升级顺序。保存和停用均按所读修订保留原值，让恢复摘要与原收据一致。
-      ...(fact?.delegationEscalation !== undefined && { delegationEscalation: fact.delegationEscalation }),
+      ...(delegationEscalation !== undefined && { delegationEscalation }),
       restrictions: stopping ? fact!.restrictions : capabilityRestrictions(template!.template, values) });
     const original = await recoveryFor(input, stopping ? fact!.templateDigest : template!.templateDigest);
     assertCurrent(signal); assertNoOriginal();

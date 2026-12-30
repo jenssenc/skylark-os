@@ -26,6 +26,14 @@
   line-height: 1.55;
 }
 
+.escalation {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr)) auto;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
 .selector {
   display: flex;
   align-items: center;
@@ -84,6 +92,9 @@
 }
 
 @media (max-width: 640px) {
+  .escalation {
+    grid-template-columns: minmax(0, 1fr);
+  }
   .titleRow {
     flex-direction: column;
     gap: 2px;
