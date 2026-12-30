@@ -45,7 +45,8 @@ import { createOperatorInvitationApi } from "./features/messaging/client";
 import { AUTOMATION_PAGE_PATH, canManageAutomation } from "./features/automation/access";
 import { EXTERNAL_INTEGRATIONS_PATH, canManageExternalIntegrations, createExternalIntegrationsApi } from "./features/external-integrations/client";
 import { continueFederation, type FederationLoginPageProps } from "./features/external-integrations/federation-redirect";
-import { clearFederationReturn, stageFederationReturn, takeFederationReturn } from "./runtime/federation-return";
+import { clearFederationReturn, loginReturnOwner, matchesLoginReturnOwner, stageFederationReturn, takeFederationReturn,
+  type LoginReturnIntent, type LoginReturnOwner } from "./runtime/federation-return";
 import { COMMERCE_TENANT_PATH, COMMERCE_OPERATOR_PATH, COMMERCE_ONBOARDING_PATH, canReadCommerce } from "./features/commerce/client";
 export type PlatformAutomationPageContribution = Pick<PlatformAdminApplicationOptions, "automationPage">;
 export interface PlatformExternalIntegrationPageContribution {
@@ -181,8 +182,6 @@ function ClientAuthorization() {
     ? <Page /> : <PageRecovery status="403" />;
 }
 
-type LoginReturnOwner = { tenantId: string; subjectId: string };
-type LoginReturnIntent = { path: string; owner?: LoginReturnOwner };
 type LoginAttempt = { locationKey: string; intent?: LoginReturnIntent; accepted?: { receipt: PlatformLoginResponse; epoch: number } };
 
 function readLoginReturnIntent(state: unknown, epoch: number): LoginReturnIntent | undefined {
@@ -191,12 +190,13 @@ function readLoginReturnIntent(state: unknown, epoch: number): LoginReturnIntent
   if (intent?.returnEpoch !== epoch || typeof path !== "string" || !path.startsWith("/") || path.startsWith("//")
     || /[\\\u0000-\u001f\u007f]/u.test(path) || path.split(/[?#]/u)[0].startsWith("/login")) return;
   const owner = intent.returnOwner;
-  if (owner !== undefined && (typeof owner?.tenantId !== "string" || typeof owner?.subjectId !== "string")) return;
-  return owner ? { path, owner: { tenantId: owner.tenantId, subjectId: owner.subjectId } } : { path };
+  if (owner === undefined) return { path };
+  if (typeof owner?.tenantId !== "string" || typeof owner.subjectId !== "string" || typeof owner.isSaasAdmin !== "boolean") return;
+  return { path, owner: { tenantId: owner.tenantId, subjectId: owner.subjectId, isSaasAdmin: owner.isSaasAdmin } };
 }
 
-function loginReturnPath(intent: LoginReturnIntent | undefined, tenantId?: string, subjectId?: string) {
-  if (!intent || intent.owner && (intent.owner.tenantId !== tenantId || intent.owner.subjectId !== subjectId)) return "/";
+function loginReturnPath(intent: LoginReturnIntent | undefined, tenantId?: string, user?: AuthUser) {
+  if (!intent || intent.owner && !matchesLoginReturnOwner(intent.owner, tenantId, user)) return "/";
   return intent.path;
 }
 
@@ -211,13 +211,20 @@ function ProtectedLayout() {
   const previousOwner = useRef<LoginReturnOwner | undefined>(undefined);
   const hasBusinessMenu = useMemo(() => Boolean(pages && cores.data && coreNavigationEntries(pages, cores.data, locale).length),
     [pages, cores.data, locale]);
-  useEffect(() => {
-    if (state.sessionVerified && state.tenant && state.user) previousOwner.current = { tenantId: state.tenant.tenantId, subjectId: state.user.id };
-  }, [state]);
+  // 另一标签页换账号时可能直接重验成功。旧定位清除前不能挂载原页面，也不能把它改记给新成员。
+  const tenantId = state.tenant?.tenantId ?? state.user?.tenantId;
+  const cleanHome = location.pathname === "/" && !location.search && !location.hash && location.state == null;
+  const discardLocation = !cleanHome && previousOwner.current !== undefined
+    && !matchesLoginReturnOwner(previousOwner.current, tenantId, state.user);
+  useLayoutEffect(() => {
+    if (!discardLocation && state.ready && !state.verificationError && state.sessionVerified && state.user && tenantId)
+      previousOwner.current = loginReturnOwner(tenantId, state.user);
+  }, [state, tenantId, discardLocation]);
   if (!state.ready || state.verificationError) return <SessionCheck error={state.verificationError} />;
   if (!state.sessionVerified || !state.user) return <Navigate to="/login" replace state={{
     returnTo: location.pathname + location.search + location.hash, returnEpoch: session.currentSessionEpoch(), returnOwner: previousOwner.current,
   }} />;
+  if (discardLocation) return <Navigate to="/" replace />;
   if (state.user.mustChangePassword) return <Suspense fallback={<div className="auth-loader"><LoadingState /></div>}>
     <PasswordChangeGate key={session.currentSessionEpoch()} onChange={session.changePassword}
       name={resolveAdminBrandName(state.tenant, state.user)} logo={resolveAdminLogo(state.tenant, state.user)} />
@@ -361,7 +368,7 @@ function SignIn() {
 
   const ownsReceipt = (result: PlatformLoginResponse) => {
     const current = session.getSnapshot();
-    return current.sessionVerified && current.tenant?.tenantId === result.tenant.tenantId && current.user?.id === result.user.id;
+    return current.sessionVerified && matchesLoginReturnOwner(loginReturnOwner(result.tenant.tenantId, result.user), current.tenant?.tenantId, current.user);
   };
   const startEpoch = session.currentSessionEpoch();
   const startLogin: NonNullable<FederationLoginPageProps["onLoginStart"]> = (start, code) => {
@@ -394,7 +401,7 @@ function SignIn() {
     // Only the accepted receipt from this invocation can consume the route once.
     pending.current = undefined;
     if (attempt.accepted.epoch !== session.currentSessionEpoch() || !ownsReceipt(result)) { setSigningInAt(undefined); return; }
-    navigate(result.needsTenantOnboarding ? "/" : loginReturnPath(attempt.intent, result.tenant.tenantId, result.user.id),
+    navigate(result.needsTenantOnboarding ? "/" : loginReturnPath(attempt.intent, result.tenant.tenantId, result.user),
       { replace: true, state: { needsTenantOnboarding: result.needsTenantOnboarding === true } });
   }
 
@@ -408,7 +415,7 @@ function SignIn() {
       onLoginStart={startLogin} onSignedIn={completeSignIn} />;
   }
   const federationApi = createExternalIntegrationsApi(session.runtime.request);
-  const currentReturn = () => loginReturnPath(readLoginReturnIntent(location.state, session.currentSessionEpoch()), state.tenant?.tenantId, state.user?.id);
+  const currentReturn = () => loginReturnPath(readLoginReturnIntent(location.state, session.currentSessionEpoch()), state.tenant?.tenantId, state.user);
   return state.sessionVerified && sameTenant && signingInAt !== location.key && pending.current?.locationKey !== location.key
     ? <Navigate to={currentReturn()} replace />
     : <AdminLoginPage {...loginDisplay} key={tenantCode} expired={state.expired} brandName={brandName} tenantCode={tenantCode}
