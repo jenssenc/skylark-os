@@ -36,7 +36,8 @@ export const CRM_MIGRATIONS = [
   { id: "crm.matter-replies", file: "migrations/003-matter-replies.sql", sha256: "9ad0802aeadf065736c3a454bd73195473bef2001cc703484f3eab58eece34dc" },
   { id: "crm.matter-requests", file: "migrations/004-matter-requests.sql", sha256: "a538eeb0058a06205e97c20b2427545de1d2fe649c5f1a0826f83ad2eb8513ad" },
   { id: "crm.handoff-requests", file: "migrations/005-handoff-requests.sql", sha256: "6dc5fe8da0312d7efdff1f636ad78b6d998ef4c6166c5055ab2673e9c0a57848" },
-  { id: "crm.matter-business-links", file: "migrations/006-matter-business-links.sql", sha256: "124f9ab48478691f57dd95a863c17cca53d3a41066122ca722346aa6ad476fb4" }
+  { id: "crm.matter-business-links", file: "migrations/006-matter-business-links.sql", sha256: "124f9ab48478691f57dd95a863c17cca53d3a41066122ca722346aa6ad476fb4" },
+  { id: "crm.matter-continuations", file: "migrations/007-matter-continuations.sql", sha256: "9aa63110abb3c1bb04966a253e9a624a6e2a1ecfa2950453447108f28fc8375d" }
 ];
 const modules = ["agent-step-native", "agent-run-contracts", "agent-run-native", "agent-task-contracts", "agent-task-native", "agent-goal-boundary", "agent-goal-contracts", "agent-goal-platform", "agent-goal-postgres", "agent-goal-service", "agent-goal-http", "contracts", "contract-values", "ports", "service", "server", "manifest", "http", "nest", "openapi", "postgres", "platform-host", "package", "metadata",
   "ai", "ai-research-contracts", "ai-research-input", "ai-research-postgres", "ai-research-native", "ai-research-platform",
@@ -82,7 +83,7 @@ const modules = ["agent-step-native", "agent-run-contracts", "agent-run-native",
   "timeline-contracts", "timeline-service", "timeline-postgres", "timeline-platform", "timeline-http", "manual-activity-contracts", "manual-activity-service", "manual-activity-postgres", "manual-activity-http",
   "customer-task-contracts", "customer-task-service", "customer-task-postgres", "customer-task-http",
   "customer-matter-contracts", "customer-matter-service", "customer-matter-postgres", "customer-matter-marketing", "customer-matter-records", "customer-matter-http",
-  "customer-matter-business-contracts", "customer-matter-business",
+  "customer-matter-business-contracts", "customer-matter-business", "customer-matter-continuation",
   "task-reminder-schedule", "task-reminder-postgres", "task-reminder-contracts", "task-reminder-http",
   "customer-history-contracts", "customer-history-service", "customer-history-postgres", "customer-history-http",
   "lead-conversion-contracts", "lead-conversion-service", "lead-conversion-postgres", "lead-conversion-http", "data-plan", "platform-data-port", "collaboration", "collaboration-services",
@@ -103,7 +104,7 @@ export function createCrmManifest(source: CoreManifest["source"]): CoreManifest 
     data: { version: CRM_DATA_VERSION, readable: CRM_DATA_READABLE, migrations: CRM_MIGRATIONS },
     requires: [],
     assets: ["package.json", "admin/agent-preview.ts", "admin/work-sources.ts", "admin/agent-goal-boundary.tsx", "admin/agent-goals.tsx", "admin/agent-goal-operation.tsx", "admin/maintenance-takeover.tsx", "admin/maintenance.tsx", "admin/maintenance-dates.tsx", "admin/maintenance-operation.tsx", "admin/segments.tsx", "admin/acquisition.tsx", "admin/lead-outreach.tsx", "admin/outreach-feedback-pending.tsx", "admin/outreach-feedback.tsx", "admin/outreach-rules.tsx", "admin/outreach-runs.tsx", "admin/outreach-templates.tsx", "admin/outreach-controls.tsx", "admin/outreach.tsx", "admin/automation.tsx", "admin/automation-executions.tsx", "admin/customer-archive.tsx", "admin/customer-merge.tsx", "admin/exports.tsx", "admin/imports.tsx", "admin/duplicates.tsx", "admin/customers.tsx", "admin/leads.tsx", "admin/lead-operation.tsx", "admin/lead-contact-points.tsx", "admin/lead-conversion.tsx", "admin/lead-attachments.tsx", "admin/customer-access.tsx", "admin/customer-handoff.tsx", "admin/customer-handoff-inventory.tsx", "admin/customer-handoff-receive.tsx", "admin/customer-handoff-groups.tsx", "admin/contacts.tsx", "admin/contact-points.tsx",
-      "admin/crm-admin.css", "admin/promise-inbox.tsx", "admin/promise-list-return.ts", "admin/matter-location.ts", "admin/customer-matters.tsx", "admin/customer-matter-editor.tsx", "admin/customer-matter-tasks.tsx", "admin/customer-matter-activity.tsx", "admin/customer-matter-replies.tsx", "admin/customer-matter-requests.tsx", "admin/customer-matter-business.tsx",
+      "admin/crm-admin.css", "admin/promise-inbox.tsx", "admin/promise-list-return.ts", "admin/matter-location.ts", "admin/customer-matters.tsx", "admin/customer-matter-editor.tsx", "admin/customer-matter-tasks.tsx", "admin/customer-matter-activity.tsx", "admin/customer-matter-replies.tsx", "admin/customer-matter-requests.tsx", "admin/customer-matter-business.tsx", "admin/customer-matter-continuation.tsx",
       "admin/timeline.tsx", "admin/customer-history.tsx", "admin/lead-record-history.tsx", "admin/record-operation.ts", "admin/manual-activities.tsx", "admin/customer-tasks.tsx",
       "admin/renewal-review.tsx", "admin/renewal-conversations.tsx", "admin/renewal-task-record.tsx", "admin/renewal-sharing.tsx", "admin/renewal-comparison.tsx",
       "admin/renewal-plan.tsx", "admin/renewal-policy.tsx", "admin/renewal-work.ts", "admin/renewal-mandates.ts",

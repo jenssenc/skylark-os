@@ -5,8 +5,8 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { CorePage, useCorePageHost, useCoreRequest, useLocale } from "@rental-os/platform-admin/core";
 import { useAdminSession } from "@rental-os/platform-admin/runtime";
 import { Alert, Button, Input } from "@rental-os/platform-admin/ui";
-import { CRM_CORE_ID, CRM_DATA_READABLE, CRM_MATTER_DATA_VERSION, CrmCustomerSchema, CrmLeadSchema, CrmIdSchema, CrmRevisionSchema,
-  CrmMatterHistorySchema, CrmMatterLookupSchema, CrmMatterPageSchema, CrmMatterReceiptSchema, crmMatterReferences,
+import { CRM_CORE_ID, CRM_DATA_READABLE, CRM_MATTER_DATA_VERSION, CRM_MATTER_CONTINUATION_DATA_VERSION, CrmCustomerSchema, CrmLeadSchema, CrmIdSchema, CrmRevisionSchema,
+  CrmMatterHistorySchema, CrmMatterLookupSchema, CrmMatterPageSchema, CrmMatterReceiptSchema, crmMatterReferences, crmMatterRequestPending,
   type CrmMatter, type CrmMatterDestination, type CrmMatterQuery, type CrmMatterReceipt, type CrmMatterScope, type CrmMatterVersion } from "@rental-os/crm-core/contracts";
 import { useRecordOperation } from "./record-operation";
 import { crmMatterLocation, crmPromiseInboxLocation } from "./matter-location";
@@ -15,6 +15,7 @@ import { MatterActivityEvidence } from "./customer-matter-activity";
 import { MatterReplyEvidence } from "./customer-matter-replies";
 import { MatterRequests } from "./customer-matter-requests";
 import { MatterBusinessLinks } from "./customer-matter-business";
+import { MatterContinuations } from "./customer-matter-continuation";
 import { actions, dispositionNames, MatterEditor, matterTime, outcomeNames, waitingNames, type MatterCommand, type MatterEdit } from "./customer-matter-editor";
 
 type Labels = (...pair: readonly [string, string]) => string;
@@ -67,6 +68,7 @@ function Facts({ row, asOf, t, current }: { row: CrmMatter; asOf: string; t: Lab
     {row.blocker && <p>{t("当前阻碍", "Blocker")} · {row.blocker}</p>}
     {row.waitingFor?.length && <p>{row.waitingFor.map(item => label(t, waitingNames[item])).join(" · ")}</p>}
     <MatterRequests row={row} current={current} asOf={asOf} />
+    <MatterContinuations row={row} scope={current} />
     <MatterBusinessLinks row={row} scope={current} />
     {crmMatterReferences(row).map(item => <p key={item.kind + item.reference}>{item.kind === "task" ? t("原任务", "Task") : t("原单据", "Document")}
       {" · "}{item.reference} v{item.revision} · {row.state === "open"
@@ -288,8 +290,12 @@ function MatterPanel({ scope, userId, journalKey, writable, focus, redirect }: {
       try {
         const path = target ? `${base}/records/${encodeURIComponent(target.id)}/change` : base;
         const receipt = CrmMatterReceiptSchema.parse(await request(path, { method: "post", data: command, retryAuthentication: false }));
-        if (receipt.action !== ("action" in command ? command.action : "created") || (target ? receipt.results.length !== 1 || receipt.results[0].id !== target.id
-          || receipt.results[0].revision !== target.revision + 1 : !("items" in command) || command.items.length !== receipt.results.length)) throw Error("Result mismatch");
+        const transfer = "action" in command && command.action === "request_transfer" ? command : undefined;
+        if (receipt.action !== ("action" in command ? command.action : "created") || (target ? receipt.results.length !== (transfer ? 2 : 1) || receipt.results[0].id !== target.id
+          || receipt.results[0].revision !== target.revision + 1 : !("items" in command) || command.items.length !== receipt.results.length)
+          || transfer && (receipt.results[1].id !== transfer.targetMatterId || receipt.results[1].revision !== transfer.expectedTargetRevision + 1
+            || receipt.continuation?.source.requestId !== transfer.requestId || receipt.continuation?.target.expectedRevision !== transfer.expectedTargetRevision))
+          throw Error("Result mismatch");
         confirm(receipt, operationId, true);
         confirmed = live.current && !revoked.current;
       } catch (error) {
@@ -385,9 +391,12 @@ function MatterPanel({ scope, userId, journalKey, writable, focus, redirect }: {
               {start("business_link")}
               {start("reply")}{row.lastReply && !row.lastReply.confirmation && start("reply_confirmation")}
               {start("request_link")}{row.requests?.some(item => !item.disposition) && <>{start("request_release")}{start("request_result")}</>}
+              {row.requests?.some(item => !item.disposition) && host.binding && isCoreVersionSupported(host.binding.dataVersion,
+                { ...CRM_DATA_READABLE, minInclusive: CRM_MATTER_CONTINUATION_DATA_VERSION }) && start("request_transfer")}
+              {!row.requests?.some(item => !item.disposition) && row.requests?.some(item => item.disposition?.kind === "transferred" && !item.disposition.result) && start("request_result")}
               {row.requests?.some(item => item.disposition) && start("request_resume")}
               {pending ? <>{start("reschedule")}{start("settle")}</> : <>{start("promise")}
-                {row.blocker || row.requests?.some(item => !item.disposition) ? <span>{t("请先核对各项等待与阻碍，再登记解决依据。", "Review each outstanding request and blocker before resolving.")}</span> : start("resolve")}</>}</>)}
+                {row.blocker || row.requests?.some(crmMatterRequestPending) ? <span>{t("请先核对各项等待、必需原结果与阻碍，再登记解决依据。", "Review each outstanding request, required result and blocker before resolving.")}</span> : start("resolve")}</>}</>)}
           </div>
         </article>;
       })}

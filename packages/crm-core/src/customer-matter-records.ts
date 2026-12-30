@@ -2,7 +2,7 @@
 import { empty, sqltag as sql } from "@prisma/client/runtime/library";
 import type { CoreHostSqlTransaction } from "@rental-os/core-host/postgres";
 import { CrmError } from "./contracts";
-import { CrmMatterSchema, CrmMatterVersionSchema, type CrmMatter, type CrmMatterScope, type CrmMatterVersion } from "./customer-matter-contracts";
+import { CrmMatterSchema, CrmMatterVersionSchema, crmMatterRequestPending, type CrmMatter, type CrmMatterScope, type CrmMatterVersion } from "./customer-matter-contracts";
 import { crmMatterDeadlines } from "./customer-matter-service";
 
 const json = (input: unknown) => typeof input === "string" ? JSON.parse(input) : input;
@@ -67,7 +67,7 @@ export async function lockCrmMatterResponsibilities(tx: CoreHostSqlTransaction, 
 
 export function crmMatterResponsibility(value: CrmMatter) {
   return { id: value.id, revision: value.revision, state: value.state, ...crmMatterDeadlines(value),
-    pendingRequests: value.requests?.filter(item => !item.disposition).length, replyRecordedAt: value.lastReply?.recordedAt,
+    pendingRequests: value.requests?.filter(crmMatterRequestPending).length, replyRecordedAt: value.lastReply?.recordedAt,
     handoffState: value.handoff?.state,
     marketingPaused: Boolean(value.marketingPause && !value.marketingPause.released) };
 }

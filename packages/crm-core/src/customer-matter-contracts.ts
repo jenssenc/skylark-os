@@ -27,6 +27,16 @@ export const CrmMatterTaskSchema = origin;
 export type CrmMatterTask = z.infer<typeof CrmMatterTaskSchema>;
 export const CrmMatterActivitySchema = origin;
 export type CrmMatterActivity = z.infer<typeof CrmMatterActivitySchema>;
+const continuationEnd = z.object({ matterId: id, requestId: id, expectedRevision: revision, revision }).strict();
+// 同一主关联、本人两项原记录的接收事实。历史接收不授予当前读取或原岗位执行权。
+export const CrmMatterContinuationSchema = z.object({ operationId: id, scope: CrmMatterScopeSchema,
+  source: continuationEnd, target: continuationEnd, acceptedBy: member, at: instant, basis: note }).strict().superRefine((value, context) => {
+    if (value.source.matterId === value.target.matterId || value.source.requestId === value.target.requestId
+      || value.source.revision !== value.source.expectedRevision + 1 || value.target.revision !== value.target.expectedRevision + 1
+      || value.target.requestId !== value.operationId)
+      context.addIssue({ code: z.ZodIssueCode.custom, message: "另案接收须保留两项原记录及连续修订" });
+  });
+export type CrmMatterContinuation = z.infer<typeof CrmMatterContinuationSchema>;
 export const CrmMatterReplyInputSchema = z.object({ recipient: note, channel: z.enum(["call", "meeting", "message", "communication"]),
   at: instant, summary: note, evidence: note, activity: CrmMatterActivitySchema.optional(),
   outreach: z.object({ intentId: id, contactId: id.optional() }).strict().optional() }).strict();
@@ -44,10 +54,17 @@ export const CrmMatterRequestSourceSchema = CoreObjectReferenceSchema.extend({ r
 const requestLink = z.object({ source: CrmMatterRequestSourceSchema, question: note, recipient: note,
   waitingFor: waiting.element, dueAt: instant, timeZone: zone, basis: note, requiredResult: z.boolean() }).strict();
 export const CrmMatterRequestFollowupSchema = requestLink.extend({ id, recordedBy: member, recordedAt: instant,
-  disposition: z.object({ kind: z.enum(["withdrawn", "independent", "result_verified"]), by: member, at: instant, reason: note,
+  disposition: z.object({ kind: z.enum(["withdrawn", "independent", "result_verified", "transferred"]), by: member, at: instant, reason: note,
+    continuationId: id.optional(),
     activity: CrmMatterActivitySchema.optional(), result: CoreObjectReferenceSchema.optional(),
-    resultSource: CrmMatterRequestSourceSchema.optional(), observedAt: instant.optional() }).strict().optional() }).strict();
+    resultSource: CrmMatterRequestSourceSchema.optional(), observedAt: instant.optional() }).strict().optional() }).strict().superRefine((value, context) => {
+    if (value.disposition?.kind === "transferred" && !value.disposition.continuationId)
+      context.addIssue({ code: z.ZodIssueCode.custom, message: "另案追办处置须能核对原接收" });
+  });
 export type CrmMatterRequestFollowup = z.infer<typeof CrmMatterRequestFollowupSchema>;
+export function crmMatterRequestPending(item: CrmMatterRequestFollowup) {
+  return !item.disposition || item.disposition.kind === "transferred" && item.requiredResult && !item.disposition.result;
+}
 export const CrmMatterRequestObservationSchema = z.discriminatedUnion("status", [
   z.object({ status: z.literal("unavailable") }).strict(),
   z.object({ status: z.literal("observed"), source: CrmMatterRequestSourceSchema, observedAt: instant,
@@ -76,6 +93,7 @@ export const CrmMatterSchema = request.omit({ crmTask: true }).extend({ id, scop
   otherReferences: z.array(reference).optional(),
   lastReply: CrmMatterReplySchema.optional(),
   requests: z.array(CrmMatterRequestFollowupSchema).optional(),
+  continuations: z.array(CrmMatterContinuationSchema).optional(),
   businessLinks: z.array(CrmMatterBusinessLinkSchema).max(100).optional(),
   handoff: z.object({ state: z.enum(["awaiting", "accepted", "needs_attention"]), fromId: member,
     by: member, at: instant, operationId: id, reason: note, followupOwnerId: member.optional(),
@@ -100,6 +118,8 @@ export const ChangeCrmMatterSchema = z.discriminatedUnion("action", [
     at: instant, reason: note, activity: CrmMatterActivitySchema }),
   change.extend({ action: z.literal("request_result"), requestId: id, expectedSourceRevision: z.string().min(1).max(200), reason: note }),
   change.extend({ action: z.literal("request_resume"), requestId: id, reason: note }),
+  change.extend({ action: z.literal("request_transfer"), requestId: id, targetMatterId: id, expectedTargetRevision: revision,
+    accepted: z.literal(true), basis: note, reason: note }),
   change.extend({ action: z.literal("promise"), commitment: promise }),
   change.extend({ action: z.literal("reschedule"), dueAt: instant, timeZone: zone, reason: note, agreement: note }),
   change.extend({ action: z.literal("settle"), ...settlement.omit({ by: true }).shape }),
@@ -113,13 +133,23 @@ export const ChangeCrmMatterSchema = z.discriminatedUnion("action", [
   change.extend({ action: z.literal("reopen"), checkAt: instant, reason: note })
 ]);
 export type ChangeCrmMatter = z.infer<typeof ChangeCrmMatterSchema>;
-const action = z.enum(["created", "promise", "reschedule", "settle", "progress", "correct", "resolve", "reopen", "pause_marketing", "release_marketing", "reply", "reply_confirmation", "request_link", "request_release", "request_result", "request_resume", "business_link", "business_unlink"]);
+const action = z.enum(["created", "promise", "reschedule", "settle", "progress", "correct", "resolve", "reopen", "pause_marketing", "release_marketing", "reply", "reply_confirmation", "request_link", "request_release", "request_result", "request_resume", "request_transfer", "business_link", "business_unlink"]);
 export const CrmMatterVersionSchema = z.object({ matter: CrmMatterSchema, actorId: member, at: instant,
   previousDeadline: promise.pick({ dueAt: true, timeZone: true }).optional(),
   action: z.union([action, z.enum(["transferred", "converted", "merged", "handoff_attention"])]), reason: note.optional(), agreement: note.optional() }).strict();
 export type CrmMatterVersion = z.infer<typeof CrmMatterVersionSchema>;
 export const CrmMatterReceiptSchema = z.object({ operationId: id, scope: CrmMatterScopeSchema, action, at: instant,
-  results: z.array(z.object({ id, revision }).strict()).min(1).max(10) }).strict();
+  continuation: CrmMatterContinuationSchema.optional(),
+  results: z.array(z.object({ id, revision }).strict()).min(1).max(10) }).strict().superRefine((value, context) => {
+    const link = value.continuation;
+    if ((value.action === "request_transfer") !== Boolean(link) || link && (link.operationId !== value.operationId || link.at !== value.at
+      || link.scope.objectType !== value.scope.objectType || link.scope.objectId !== value.scope.objectId
+      || link.source.matterId === link.target.matterId || link.source.revision !== link.source.expectedRevision + 1
+      || link.target.revision !== link.target.expectedRevision + 1 || value.results.length !== 2
+      || value.results[0].id !== link.source.matterId || value.results[0].revision !== link.source.revision
+      || value.results[1].id !== link.target.matterId || value.results[1].revision !== link.target.revision))
+      context.addIssue({ code: z.ZodIssueCode.custom, message: "另案承接收据须对应同次接收和两项原修订" });
+  });
 export type CrmMatterReceipt = z.infer<typeof CrmMatterReceiptSchema>;
 // 原收据保持提交时的主关联。一次登记可有部分已结事项留在线索，另一些随转化来到客户。
 export const CrmMatterDestinationSchema = z.object({ customerId: id, matterIds: z.array(id).min(1).max(10) }).strict();

@@ -4,7 +4,7 @@ import { useQuery } from "@tanstack/react-query";
 import { useCorePageHost, useCoreRequest, useLocale } from "@rental-os/platform-admin/core";
 import { useAdminSession } from "@rental-os/platform-admin/runtime";
 import { Alert, Button } from "@rental-os/platform-admin/ui";
-import { CRM_CORE_ID, CrmMatterRequestEvidenceSchema, type CrmMatter, type CrmMatterScope } from "@rental-os/crm-core/contracts";
+import { CRM_CORE_ID, CrmMatterRequestEvidenceSchema, crmMatterRequestPending, type CrmMatter, type CrmMatterScope } from "@rental-os/crm-core/contracts";
 import { MatterActivityEvidence } from "./customer-matter-activity";
 import { matterTime, waitingNames } from "./customer-matter-editor";
 
@@ -36,13 +36,15 @@ function MatterRequest({ row, item, scope, asOf }: { row: CrmMatter; item: NonNu
     <p>{item.source.coreId} · {item.source.objectType} · {item.source.objectId} · v{item.source.revision}</p>
     <p>{t("登记的接收岗位（仍须核原受理）", "Recorded receiving team, verify acceptance")} · {item.recipient}</p>
     <p>{t("对客追办人", "Customer follow-up owner")} · {row.ownerId} · {item.basis}</p>
-    <p>{!disposition && item.dueAt < asOf ? t("本项追办已到期", "This follow-up is due") : t("本项跟进期限", "Follow-up deadline")}
+    <p>{crmMatterRequestPending(item) && item.dueAt < asOf ? t("本项追办已到期", "This follow-up is due") : t("本项跟进期限", "Follow-up deadline")}
       {" · "}{matterTime(item.dueAt, item.timeZone)}{item.requiredResult && " · " + t("必需原结果", "Original result required")}</p>
     {disposition ? <>
       <p>{t("本项追办处置", "This follow-up decision")} · {disposition.kind === "withdrawn" ? t("客户撤回", "Withdrawn by customer")
-        : disposition.kind === "independent" ? t("已据原沟通核本项独立解决", "Independently resolved per original communication") : t("已核原岗位结果", "Original result verified")}
+        : disposition.kind === "independent" ? t("已据原沟通核本项独立解决", "Independently resolved per original communication")
+          : disposition.kind === "transferred" ? t("已登记另案接收，仍须核原结果与当前责任", "Continuation recorded. Verify original results and current responsibility") : t("已核原岗位结果", "Original result verified")}
         {" · "}{disposition.reason} · {disposition.by} · {disposition.at}</p>
       {disposition.activity && <MatterActivityEvidence reference={disposition.activity} current={scope} />}
+      {disposition.kind === "transferred" && item.requiredResult && !disposition.result && <p>{t("必需原结果仍待核，不因另案接收认定已履约或解决。", "Required original result remains unverified. Continuation does not fulfill or resolve it.")}</p>}
       {disposition.result && <p>{t("处置时结果引用", "Result reference at decision")} · {disposition.result.coreId} · {disposition.result.objectId} · v{disposition.result.revision ?? "—"}</p>}
     </> : <p>{t("尚未解除本项追办，拒绝、退回或无人受理均不转移对客责任。", "This follow-up remains open. Refusal, return or lack of acceptance does not transfer customer responsibility.")}</p>}
     <div><Button disabled={!allowed} aria-expanded={open} onClick={() => setOpen(!open)}>{open ? t("收起原请求核对", "Hide request check") : t("核对原受理、责任与结果", "Check original acceptance, responsibility and result")}</Button></div>

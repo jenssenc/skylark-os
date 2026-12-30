@@ -7,6 +7,7 @@ import { CreateCrmMattersSchema, ChangeCrmMatterSchema, CrmTimeZoneSchema, type 
   crmMatterReferences, type CrmMatterScope, type CrmMatterTask } from "@rental-os/crm-core/contracts";
 import { MatterTaskChoice } from "./customer-matter-tasks";
 import { MatterBusinessChoice } from "./customer-matter-business";
+import { MatterContinuationChoice } from "./customer-matter-continuation";
 import type { CrmMatterBusinessChoice } from "@rental-os/crm-core/contracts";
 import { MatterActivityChoice, type ActivityChoice } from "./customer-matter-activity";
 import { taskTimeFromZone, taskWallTime } from "./task-schedule-time";
@@ -19,6 +20,7 @@ export const actions = {
   reply: ["登记实际答复", "Record an actual reply"], reply_confirmation: ["登记客户确认", "Record customer confirmation"],
   request_link: ["关联岗位原请求", "Link an original request"], request_release: ["独立解除一项等待", "Release one wait"],
   request_result: ["核原结果并结束本项追办", "Verify original result"], request_resume: ["恢复一项追办", "Resume one follow-up"],
+  request_transfer: ["另一事项接收一项追办", "Continue one follow-up in another request"],
   settle: ["登记承诺结果", "Record outcome"], progress: ["更新进度", "Update progress"], correct: ["更正事项", "Correct request"],
   pause_marketing: ["暂停相关营销", "Pause marketing"], release_marketing: ["解除本项营销暂停", "Release this hold"],
   resolve: ["登记解决依据", "Record resolution"], reopen: ["重新处理", "Reopen"]
@@ -56,6 +58,7 @@ export function MatterEditor({ edit, scope, busy, issue, disabled, onClose, onSu
   const [question, setQuestion] = useState(""), [recipientRole, setRecipientRole] = useState(""), [waitKind, setWaitKind] = useState("");
   const [requestDisposition, setRequestDisposition] = useState(""), [requiredResult, setRequiredResult] = useState(false);
   const [businessSource, setBusinessSource] = useState<CrmMatterBusinessChoice>();
+  const [continuation, setContinuation] = useState<import("./customer-matter-continuation").MatterContinuationChoice>();
   const [businessLinkId, setBusinessLinkId] = useState("");
   const [reviews, setReviews] = useState(() => (action === "resolve" && row ? crmMatterReferences(row) : [])
     .map(item => ({ ...item, disposition: "", reason: "" })));
@@ -90,6 +93,7 @@ export function MatterEditor({ edit, scope, busy, issue, disabled, onClose, onSu
       : action === "request_release" ? { requestId, disposition: requestDisposition, at: activity!.occurredAt, reason, activity: link }
       : action === "request_result" ? { requestId, expectedSourceRevision: sourceRevision.trim(), reason }
       : action === "request_resume" ? { requestId, reason }
+      : action === "request_transfer" ? { requestId, ...continuation, basis, reason }
       : action === "reply" ? { reply: { recipient, summary: replySummary, channel: activity?.kind ?? channel,
         at: activity?.occurredAt ?? time(at), evidence: basis, activity: link,
         outreach: !activity && channel === "message" && intentId.trim()
@@ -157,9 +161,10 @@ export function MatterEditor({ edit, scope, busy, issue, disabled, onClose, onSu
         <Checkbox disabled={locked} checked={requiredResult} onChange={event => setRequiredResult(event.target.checked)}>
           {t("必须核到原业务结果才能解决本项", "This requires the original business result")}</Checkbox>
       </>}
-      {["request_release", "request_result", "request_resume"].includes(action) && <>
-        {choose(t("原请求跟进", "Original request follow-up"), requestId, setRequestId,
-          (row?.requests ?? []).filter(item => action === "request_resume" ? Boolean(item.disposition) : !item.disposition)
+      {["request_release", "request_result", "request_resume", "request_transfer"].includes(action) && <>
+        {choose(t("原请求跟进", "Original request follow-up"), requestId, id => { setRequestId(id); setContinuation(undefined); },
+          (row?.requests ?? []).filter(item => action === "request_resume" ? Boolean(item.disposition) : !item.disposition
+            || action === "request_result" && item.disposition?.kind === "transferred" && !item.disposition.result)
             .map(item => [item.id, item.question + " · " + item.source.objectId]))}
         {action === "request_release" && <>
           {choose(t("仅解除本项的依据", "Reason to release this wait"), requestDisposition, setRequestDisposition,
@@ -170,7 +175,15 @@ export function MatterEditor({ edit, scope, busy, issue, disabled, onClose, onSu
           {field(t("刚核到的原请求修订", "Reviewed source revision"), sourceRevision, setSourceRevision, "text", 200)}
           <p>{t("提交时重新核原岗位结果。缺正式读口、尚未受理、无结果或旧版本会拒绝本次处置。", "The original result is verified again on submit. Missing access, unaccepted work or changed versions prevent completion.")}</p>
         </>}
-        {field(t("本项处置或恢复的依据", "Evidence for this decision"), reason, setReason)}
+        {action !== "request_transfer" && field(t("本项处置或恢复的依据", "Evidence for this decision"), reason, setReason)}
+      </>}
+      {action === "request_transfer" && row && requestId && <>
+        <MatterContinuationChoice key={requestId} row={row} scope={scope} parentRevision={edit.parent}
+          disabled={locked} value={continuation} onChange={setContinuation} />
+        {field(t("逐项接收依据", "Evidence for accepting this item"), basis, setBasis)}
+        {field(t("来源事项的去向说明", "Source follow-up decision"), reason, setReason)}
+        <p>{t("只移交选中的一项。其他等待、对客期限和营销暂停保持。必需原结果仍须核实，取消或拒绝本次接收均保留原追办。",
+          "Only the selected item continues in the receiving request. Other waits, commitments and marketing holds remain. Required original results still need verification. Canceling or declining leaves the original follow-up unchanged.")}</p>
       </>}
       {action === "reply" && <>
         {field(t("答复对象", "Reply recipient"), recipient, setRecipient)}

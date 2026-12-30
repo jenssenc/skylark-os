@@ -11,6 +11,7 @@ import { CrmOutreachControlsInputSchema } from "./outreach-delivery-contracts";
 import { CrmOutreachPendingSchema } from "./outreach-feedback-pending-contracts";
 import { CrmLeadOutreachPendingSchema } from "./lead-outreach-feedback-contracts";
 import { CrmDiscoveryFieldsSchema } from "./acquisition-discovery-contracts";
+import { CrmMatterContinuationSchema, CrmMatterReceiptSchema, CrmMatterRequestFollowupSchema } from "./customer-matter-contracts";
 
 /** 公共转换器故意拒绝 Effects；只显式记录 CRM 已知校验，不静默丢掉未来的新约束。 */
 function crmOpenApiSchema(schema: z.ZodTypeAny): Record<string, unknown> {
@@ -44,7 +45,10 @@ function crmOpenApiSchema(schema: z.ZodTypeAny): Record<string, unknown> {
       : schema === CrmDuplicateQuerySchema ? "名称或至少一个联系方式必填；联系值沿原联系点规范化规则验证"
       : schema === CrmOutreachControlsInputSchema ? "已启用安静时段的开始与结束分钟不得相同；跨午夜按原CRM时区解释"
       : schema === CrmOutreachPendingSchema || schema === CrmLeadOutreachPendingSchema ? "linked状态必须包含原关联结果；pending状态不得包含关联结果"
-      : schema === CrmDiscoveryFieldsSchema ? "查询必须包含名称且字段不得重复" : undefined;
+      : schema === CrmDiscoveryFieldsSchema ? "查询必须包含名称且字段不得重复"
+      : schema === CrmMatterContinuationSchema ? "来源与接收事项和追办项各自不同，两边修订均连续递增一次，接收项号等于原接收操作号"
+      : schema === CrmMatterRequestFollowupSchema ? "另案接收处置必须保留可核对的原接收操作号"
+      : schema === CrmMatterReceiptSchema ? "仅另案接收动作包含接收事实，原操作、时间和主关联一致，结果按顺序对应来源与目标两项原修订" : undefined;
     if (!rule || schema._def.effect.type !== "refinement") throw new Error("CRM OpenAPI 存在未登记的运行时转换或校验");
     return { ...crmOpenApiSchema(schema.innerType()), "x-crm-runtime-validation": rule };
   }

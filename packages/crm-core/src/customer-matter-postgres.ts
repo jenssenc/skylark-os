@@ -25,7 +25,7 @@ export function createPostgresCrmMatterExecution<Tx extends PlatformCoreTransact
   authorizeTasks(tx: Tx, request: CrmMatterRequest): Promise<{ tenantId: string; userId: string; mattersAvailable?: boolean; revalidate(): Promise<void> }>;
   authorizeActivity?(tx: Tx, request: CrmMatterRequest): Promise<{ tenantId: string; userId: string; mattersAvailable?: boolean; revalidate(): Promise<void> }>;
   authorize(tx: Tx, request: CrmMatterRequest | { principal: CrmMatterRequest["principal"]; action: "read"; purpose: "business";
-    scope: Pick<CrmMatterRequest["scope"], "objectType"> }): Promise<{ tenantId: string; userId: string; mattersAvailable?: boolean; businessLinksAvailable?: boolean; revalidate(): Promise<void> }>;
+    scope: Pick<CrmMatterRequest["scope"], "objectType"> }): Promise<{ tenantId: string; userId: string; mattersAvailable?: boolean; businessLinksAvailable?: boolean; continuationsAvailable?: boolean; revalidate(): Promise<void> }>;
 }): CrmMatterExecution {
   return { run: (request, work) => input.database.$transaction(async tx => {
     const lease = await input.authorize(tx, request), { tenantId, userId } = lease;
@@ -50,6 +50,7 @@ export function createPostgresCrmMatterExecution<Tx extends PlatformCoreTransact
     const unit: CrmMatterUnit = {
       parentRevision: record.revision, archived: record.archived,
       businessLinksAvailable: lease.businessLinksAvailable,
+      continuationsAvailable: lease.continuationsAvailable,
       businessOptions: row => input.business?.options(tx, crmMatterBusinessContext(request.principal, row, record.revision))
         ?? Promise.resolve({ status: "unavailable" as const }),
       observeBusiness: (row, source) => input.business?.observe(tx, { ...crmMatterBusinessContext(request.principal, row, record.revision), source })

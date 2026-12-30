@@ -5,7 +5,7 @@ import { PlatformCoreAccess, type PlatformCoreTransaction } from "@rental-os/pla
 import { PlatformPrincipalAuthority } from "@rental-os/platform-server/principal";
 import { hasEffectivePermission } from "@rental-os/platform-server/permission-match";
 import type { SystemUserRow } from "@rental-os/platform-contracts";
-import { CRM_CORE_ID, CRM_DATA_READABLE, CRM_MATTER_DATA_VERSION, CRM_MATTER_BUSINESS_DATA_VERSION, CrmError } from "./contracts";
+import { CRM_CORE_ID, CRM_DATA_READABLE, CRM_MATTER_DATA_VERSION, CRM_MATTER_BUSINESS_DATA_VERSION, CRM_MATTER_CONTINUATION_DATA_VERSION, CrmError } from "./contracts";
 import type { CrmLeadAccess, CrmLeadRequest } from "./lead-ports";
 
 export function createCrmLeadAuthority<Tx extends PlatformCoreTransaction>(input: {
@@ -66,6 +66,7 @@ export function createCrmLeadAuthority<Tx extends PlatformCoreTransaction>(input
         leadArchivesAvailable: Boolean(binding && isCoreVersionSupported(binding.dataVersion, { ...CRM_DATA_READABLE, minInclusive: "0.1.34" })),
         mattersAvailable: Boolean(binding && isCoreVersionSupported(binding.dataVersion, { ...CRM_DATA_READABLE, minInclusive: CRM_MATTER_DATA_VERSION })),
         businessLinksAvailable: Boolean(binding && isCoreVersionSupported(binding.dataVersion, { ...CRM_DATA_READABLE, minInclusive: CRM_MATTER_BUSINESS_DATA_VERSION })),
+        continuationsAvailable: Boolean(binding && isCoreVersionSupported(binding.dataVersion, { ...CRM_DATA_READABLE, minInclusive: CRM_MATTER_CONTINUATION_DATA_VERSION })),
         leadOutreachAvailable: Boolean(binding && isCoreVersionSupported(binding.dataVersion, { ...CRM_DATA_READABLE, minInclusive: "0.2.0" })),
         leadOutreachDeliveryAvailable: Boolean(binding && isCoreVersionSupported(binding.dataVersion, { ...CRM_DATA_READABLE, minInclusive: "0.3.0" })),
         leadOutreachFeedbackAvailable: Boolean(binding && isCoreVersionSupported(binding.dataVersion, { ...CRM_DATA_READABLE, minInclusive: "0.4.0" })),
