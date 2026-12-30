@@ -41,3 +41,33 @@ export interface AiCollaborationPlan {
   readonly revision: number;
   readonly nodes: readonly AiCollaborationPlanNode[];
 }
+
+/** 通用协作只提议模板中的节点及代次。模板、依赖、角色版本和原键由服务端固定。
+ * Reference 由消费方传入 Core 的原引用类型，底层协议不反向依赖 Core 包。 */
+export const AI_COLLABORATION_PLAN_V2 = 'ai-collaboration-plan-v2' as const;
+export interface AiCollaborationPlanProposalV2 {
+  readonly contractVersion: typeof AI_COLLABORATION_PLAN_V2;
+  readonly expectedRevision: number;
+  readonly nodes: readonly { readonly role: string; readonly generation: number }[];
+}
+
+export interface AiCollaborationPlanNodeV2<Reference> {
+  /** 模板内的节点名。相同名称的外部岗位由 reference 区分。 */
+  readonly role: string;
+  readonly reference: Reference;
+  readonly nodeId: string;
+  readonly generation: number;
+  readonly required: boolean;
+  readonly dependsOn: readonly string[];
+  readonly taskKey: string;
+  readonly dispatchKey: string;
+}
+
+export interface AiCollaborationPlanV2<Reference> {
+  readonly contractVersion: typeof AI_COLLABORATION_PLAN_V2;
+  readonly template: Reference;
+  readonly collaborationId: string;
+  readonly mode: AiCollaborationMode;
+  readonly revision: number;
+  readonly nodes: readonly AiCollaborationPlanNodeV2<Reference>[];
+}

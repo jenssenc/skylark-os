@@ -2,11 +2,14 @@
  * persisted plan/dispatch facts. Acceptance and dispatch must share a storage
  * revision fence. This module performs no authorization, I/O or dispatch. */
 import {
-  AI_COLLABORATION_PLAN_VERSION, AI_COLLABORATION_ROLES,
+  AI_COLLABORATION_PLAN_VERSION, AI_COLLABORATION_PLAN_V2, AI_COLLABORATION_ROLES,
+  type AiCollaborationPlanV2, type AiCollaborationPlanNodeV2, type AiCollaborationPlanProposalV2,
   type AiCollaborationMode, type AiCollaborationNodeId, type AiCollaborationPlan,
   type AiCollaborationPlanNode, type AiCollaborationPlanProposal
 } from '@rental-os/platform-contracts/ai-collaboration';
 import { requestFingerprint } from '@rental-os/platform-contracts/request-fingerprint';
+import { resolveCoreAiCollaborationTemplate, type CoreAiCollaborationSelection } from '@rental-os/core-contracts';
+import { CoreAiCollaborationReferenceSchema, type CoreAiCollaborationReference } from '@rental-os/core-contracts/ai';
 import { z } from 'zod';
 import { AiTaskRepositoryError } from './task-errors';
 
@@ -28,6 +31,66 @@ export const AI_CRM_RENEWAL_TEMPLATE_V1 = Object.freeze({
 } as const);
 
 const template = AI_CRM_RENEWAL_TEMPLATE_V1;
+
+type Reference = Readonly<CoreAiCollaborationReference>;
+export type AiInstalledCollaborationPlan = AiCollaborationPlanV2<Reference>;
+export type AiInstalledCollaborationNode = AiCollaborationPlanNodeV2<Reference>;
+type Installed = Extract<CoreAiCollaborationSelection, { status: 'available' }>;
+export type AiCollaborationBinding = Readonly<{
+  reference: Reference; templateId: string; templateVersion: 2;
+}>;
+const installations = new WeakMap<AiCollaborationBinding, () => Installed>();
+
+// Task/Invocation 的最短场景列为 64 字符。50 位 base36 容纳完整 256 位指纹；
+// 正整数列只标识编码，真实版本和摘要始终从原快照读取，不转换或截短版本号。
+const compact = (input: unknown) => BigInt('0x' + requestFingerprint(input)).toString(36).padStart(50, '0');
+const scene = (reference: Reference) => 'ma.v2.' + compact(reference);
+export const AI_COLLABORATION_V2_LIMITS = Object.freeze({ nodes: 256, revisions: 256 });
+export function isAiCollaborationScene(code: string) {
+  return code === template.id || /^ma\.v2\.[0-9a-z]{50}$(?![\s\S])/u.test(code);
+}
+
+/** 由可信宿主按部署目录和企业选择绑定。只有原对象可供新工作使用，JSON 不能代替装配。 */
+export function bindAiCollaborationTemplate(registrations: Parameters<typeof resolveCoreAiCollaborationTemplate>[0],
+  reference: Reference): AiCollaborationBinding {
+  const selected = resolveCoreAiCollaborationTemplate(registrations, reference);
+  if (selected?.status !== 'available') throw new AiTaskRepositoryError('AI_RESOURCE_UNAVAILABLE');
+  const binding = Object.freeze({ reference: selected.reference, templateId: scene(selected.reference), templateVersion: 2 as const });
+  installations.set(binding, () => {
+    if (resolveCoreAiCollaborationTemplate(registrations, binding.reference) !== selected)
+      throw new AiTaskRepositoryError('AI_RESOURCE_UNAVAILABLE');
+    return selected;
+  });
+  return binding;
+}
+
+export function installedAiCollaboration(binding: AiCollaborationBinding): Installed {
+  const resolve = installations.get(binding);
+  if (!resolve) throw new AiTaskRepositoryError('AI_RESOURCE_UNAVAILABLE');
+  return resolve();
+}
+
+type StoredTemplate = { templateId: string; templateVersion: number; policySnapshot?: unknown; policyHash?: string | null };
+/** 原账和已受权的历史读取不依赖当前安装。除首期准确版本外，缺原快照一律拒绝。 */
+export function aiCollaborationOriginalReference(root: StoredTemplate): Reference | undefined {
+  if (root.templateId === template.id && root.templateVersion === template.version) return;
+  const policy = root.policySnapshot as { reference?: unknown } | null;
+  const pin = CoreAiCollaborationReferenceSchema.safeParse(policy?.reference);
+  if (!pin.success || root.templateVersion !== 2 || root.templateId !== scene(pin.data)
+    || !root.policyHash || root.policyHash !== requestFingerprint(policy)) throw conflict();
+  return Object.freeze(pin.data);
+}
+
+export function assertAiCollaborationTemplate(root: StoredTemplate, binding?: AiCollaborationBinding) {
+  const reference = aiCollaborationOriginalReference(root);
+  if (!binding) {
+    if (reference) throw conflict();
+    return;
+  }
+  if (!reference || installedAiCollaboration(binding).reference !== binding.reference
+    || requestFingerprint(reference) !== requestFingerprint(binding.reference)) throw conflict();
+}
+
 const revision = z.number().int().min(0).max(template.limits.revisions - 1);
 const nodeIds = new Set<string>(AI_COLLABORATION_ROLES.flatMap(role => [`${role}:1`, `${role}:2`]));
 const nodeIdSchema = z.custom<AiCollaborationNodeId>(value => typeof value === 'string' && nodeIds.has(value));
@@ -68,30 +131,39 @@ const intentInput = z.object({
 
 /** The operation locator remains unique even if the proposed goal, represented
  * scope or mode changes. It is not necessarily the Task's storage key. */
-export function identifyAiCollaborationCreation(input: z.input<typeof keyInput>) {
+export function identifyAiCollaborationCreation(input: z.input<typeof keyInput>, binding?: AiCollaborationBinding) {
   const parsed = keyInput.safeParse(input);
   if (!parsed.success) throw invalid();
   const { tenantId, ownerId, operationKey, scopeId, mode, inputHash } = parsed.data;
+  const creationKey = `ai-collaboration:${requestFingerprint([tenantId, ownerId, operationKey])}`;
   return Object.freeze({
-    creationKey: `ai-collaboration:${requestFingerprint([tenantId, ownerId, operationKey])}`,
-    creationFingerprint: originalFingerprint(scopeId, mode, inputHash)
+    creationKey,
+    creationFingerprint: originalFingerprint(scopeId, mode, inputHash, creationKey, ownerId,
+      binding && installedAiCollaboration(binding).reference)
   });
 }
 
 const isCreationKey = (value: string) => /^ai-collaboration:[a-f0-9]{64}$(?![\s\S])/u.test(value);
-const originalFingerprint = (scopeId: string, mode: AiCollaborationMode, inputHash: string) =>
-  requestFingerprint([template.id, template.version, scopeId, mode, inputHash]);
+const originalFingerprint = (scopeId: string, mode: AiCollaborationMode, inputHash: string,
+  creationKey: string, ownerId: string, pin?: Reference) => pin
+  ? requestFingerprint([AI_COLLABORATION_PLAN_V2, creationKey, ownerId, scopeId, mode, inputHash, pin])
+  : requestFingerprint([template.id, template.version, scopeId, mode, inputHash]);
 type RootTask = { id: string; scopeId: string; ownerId: string; inputRef: string | null; inputRevision: number | null;
   inputHash: string | null; creationKey: string | null; creationFingerprint: string | null };
-type Root = { id: string; scopeId: string; scopeKind: string; ownerId: string; rootTaskId: string; templateId: string; templateVersion: number;
+type Root = StoredTemplate & { id: string; scopeId: string; scopeKind: string; ownerId: string; rootTaskId: string;
   mode: string; confirmedInputHash: string; creationKey: string; creationFingerprint: string };
 
 /** Only after the Native has verified the original assignment and Task creation
  * evidence. Keep the external locator unique; seal the actual Task and original
  * input in the existing association digest, without persisting another goal. */
-export function aiCollaborationCreationFingerprint(creationKey: string, mode: AiCollaborationMode, task: RootTask) {
+export function aiCollaborationCreationFingerprint(creationKey: string, mode: AiCollaborationMode, task: RootTask,
+  binding?: AiCollaborationBinding) {
+  return creationProof(creationKey, mode, task, binding && installedAiCollaboration(binding).reference);
+}
+
+function creationProof(creationKey: string, mode: AiCollaborationMode, task: RootTask, pin?: Reference) {
   if (!isCreationKey(creationKey) || !task.inputHash || !task.creationKey) throw conflict();
-  const original = originalFingerprint(task.scopeId, mode, task.inputHash);
+  const original = originalFingerprint(task.scopeId, mode, task.inputHash, creationKey, task.ownerId, pin);
   if (task.creationKey === creationKey) return original;
   if (!task.creationFingerprint || !task.inputRef || !task.inputRevision) throw conflict();
   return requestFingerprint(['ai-collaboration-assignment-1', creationKey, original, task.id, task.ownerId,
@@ -104,9 +176,9 @@ export function aiCollaborationCreationFingerprint(creationKey: string, mode: Ai
  * 此核对不授予读取或执行权限，也不把历史 Task 补绑到新目标。 */
 export function verifyAiCollaborationRootTask(root: Root, task: RootTask): string {
   if (root.scopeKind !== 'TENANT' || root.id !== task.id || root.rootTaskId !== task.id || root.ownerId !== task.ownerId || root.scopeId !== task.scopeId
-    || root.confirmedInputHash !== task.inputHash || root.templateId !== template.id || root.templateVersion !== template.version
+    || root.confirmedInputHash !== task.inputHash
     || (root.mode !== 'single' && root.mode !== 'multi') || !task.creationKey
-    || root.creationFingerprint !== aiCollaborationCreationFingerprint(root.creationKey, root.mode, task)) throw conflict();
+    || root.creationFingerprint !== creationProof(root.creationKey, root.mode, task, aiCollaborationOriginalReference(root))) throw conflict();
   return task.creationKey;
 }
 
@@ -143,6 +215,7 @@ export function prepareAiCollaborationPlan(input: {
     || !isCreationKey(rootCreationKey)) throw invalid();
   const proposal = parsed.data;
   const binding = input.rootBinding;
+  if (binding) assertAiCollaborationTemplate(binding.root);
   if (binding && (binding.root.id !== collaborationId || binding.root.mode !== mode
     || binding.root.creationKey !== rootCreationKey)) throw conflict();
   const rootTaskKey = binding ? verifyAiCollaborationRootTask(binding.root, binding.task) : rootCreationKey;
@@ -210,4 +283,82 @@ export function prepareAiCollaborationPlan(input: {
     revision: proposal.expectedRevision + 1,
     nodes: Object.freeze([...nodes.values()].sort((a, b) => a.nodeId < b.nodeId ? -1 : a.nodeId === b.nodeId ? 0 : 1))
   });
+}
+
+const installedProposal: z.ZodType<AiCollaborationPlanProposalV2> = z.object({
+  contractVersion: z.literal(AI_COLLABORATION_PLAN_V2),
+  expectedRevision: z.number().int().min(0).max(AI_COLLABORATION_V2_LIMITS.revisions - 1),
+  nodes: z.array(z.object({ role: z.string().min(1).max(80), generation: z.number().int().min(1).max(64) })
+    .strict()).min(1).max(AI_COLLABORATION_V2_LIMITS.nodes)
+}).strict();
+
+/** 新计划只能来自当前装配。依赖沿已登记的交接关系生成，模型不能提供任务 ID、
+ * 改动必需性、增加收件人或改写已派发的原凭据。生成本身不创建任务或预占用量。 */
+export function prepareInstalledAiCollaborationPlan(input: {
+  binding: AiCollaborationBinding;
+  rootBinding: { root: Root; task: RootTask };
+  currentPlan: AiInstalledCollaborationPlan | null;
+  dispatchedNodes: ReadonlySet<string>;
+  proposal: unknown;
+}): AiInstalledCollaborationPlan {
+  const { binding, rootBinding: { root, task }, currentPlan, dispatchedNodes } = input;
+  const { template: definition, reference } = installedAiCollaboration(binding);
+  assertAiCollaborationTemplate(root, binding);
+  const rootKey = verifyAiCollaborationRootTask(root, task);
+  const parsed = installedProposal.safeParse(input.proposal);
+  if (!parsed.success || !locator.safeParse(root.id).success || root.mode !== 'multi' && root.mode !== 'single')
+    throw invalid();
+  const { expectedRevision, nodes } = parsed.data;
+  if (expectedRevision !== (currentPlan?.revision ?? 0) || currentPlan && (
+    currentPlan.contractVersion !== AI_COLLABORATION_PLAN_V2 || currentPlan.collaborationId !== root.id
+    || currentPlan.mode !== root.mode || requestFingerprint(currentPlan.template) !== requestFingerprint(reference)
+    || currentPlan.nodes.find(node => node.nodeId === coordinator)?.taskKey !== rootKey)) throw conflict();
+
+  const byRole = new Map(definition.nodes.map(slot => [slot.id, slot]));
+  const generations = new Map<string, Map<number, string>>();
+  for (const { role, generation } of nodes) {
+    const slot = byRole.get(role), lead = role === definition.coordinator;
+    const ids = generations.get(role) ?? new Map<number, string>();
+    if (!slot || ids.has(generation) || generation > (lead ? 1 : definition.supplementsPerRole + 1)) throw invalid();
+    const id = lead ? coordinator : 'role-' + compact([role, slot.role]) + ':' + generation;
+    ids.set(generation, id);
+    generations.set(role, ids);
+  }
+  if (definition.nodes.some(slot => slot.required && !generations.has(slot.id))
+    || (root.mode === 'single') !== (nodes.length === 1)) throw invalid();
+
+  const result = new Map<string, AiInstalledCollaborationNode>();
+  for (const { role, generation } of nodes) {
+    const slot = byRole.get(role)!, ids = generations.get(role)!;
+    const nodeId = ids.get(generation)!;
+    const dependsOn: string[] = [];
+    if (generation > 1) {
+      const previous = ids.get(generation - 1);
+      if (!previous || !dispatchedNodes.has(previous)) throw invalid();
+      dependsOn.push(previous);
+    }
+    for (const dependency of slot.dependsOn) {
+      const members = generations.get(dependency);
+      if (!members) continue;
+      if (slot.required && nodeId !== coordinator && !byRole.get(dependency)!.required) throw invalid();
+      dependsOn.push(...members.values());
+    }
+    const hash = requestFingerprint([root.id, root.creationFingerprint, nodeId]);
+    result.set(nodeId, Object.freeze({ nodeId, role, reference: slot.role, generation, required: slot.required,
+      dependsOn: Object.freeze(dependsOn.sort()), taskKey: nodeId === coordinator ? rootKey : 'ai-collaboration-task:' + hash,
+      dispatchKey: 'ai-collaboration-dispatch:' + hash }));
+  }
+
+  const old = new Map(currentPlan?.nodes.map(node => [node.nodeId, node]));
+  for (const id of dispatchedNodes) {
+    if (!old.has(id) || !result.has(id) || requestFingerprint(old.get(id)) !== requestFingerprint(result.get(id)))
+      throw conflict();
+  }
+  // 去掉可选节点后，保留的每个分支仍须能把成果交回负责人。
+  const reachable = new Set<string>([coordinator]);
+  for (const id of reachable) for (const dependency of result.get(id)!.dependsOn) reachable.add(dependency);
+  if (reachable.size !== nodes.length || result.size !== nodes.length) throw invalid();
+  return Object.freeze({ contractVersion: AI_COLLABORATION_PLAN_V2, collaborationId: root.id, template: reference,
+    mode: root.mode, revision: expectedRevision + 1,
+    nodes: Object.freeze([...result.values()].sort((a, b) => a.nodeId < b.nodeId ? -1 : a.nodeId === b.nodeId ? 0 : 1)) });
 }
