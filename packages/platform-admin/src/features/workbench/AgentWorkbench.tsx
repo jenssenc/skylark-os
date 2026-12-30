@@ -9,7 +9,7 @@ import { useOriginalTaskReadLifetime } from "../../core/useOriginalTaskReadLifet
 import { useLocale } from "../../app/locale";
 import { useAdminRuntime, useAdminSession } from "../../runtime";
 import { AGENT_CAPABILITIES_PATH, canManageAgentCapabilities } from "../agent-capabilities/client";
-import { Alert, AnimatedIcon, Button, Empty, EmptyScene, Input, Segmented, Select, Switch } from "../../components/ui";
+import { Alert, AnimatedIcon, Button, ConfirmAction, Empty, EmptyScene, Input, Segmented, Select, Switch } from "../../components/ui";
 import { ArrowRightOutlined, SendOutlined } from "../../components/ui/icons";
 import { QueryState } from "../../components/QueryState";
 import { AgentCapabilityScope } from "./AgentCapabilityScope";
@@ -25,7 +25,7 @@ import { agentTaskSourcesForView, agentWorkbenchScopeCoreIds } from './agent-tas
 import { agentTaskContainerKeyForCore, canReadAgentMandates, isAgentRecentTaskId, resolveAgentTaskDestination, visibleAgentTaskSources } from './agent-task-sources';
 import { AssistantWorkScope, useAgentWorkspaceControls, useAssistantTaskScene, type RolePreferences } from "./AgentResultWorkspace";
 import { AgentDemoConversation } from "./AgentDemo";
-import { useMemo, useState, useSyncExternalStore } from "react";
+import { useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { ChevronRight, LayoutDashboard, LayoutGrid, Pin, Search } from "lucide-react";
 import { assistantPath, manualPageKey, type AssistantProfile, type AgentCapabilityPreset, agentCapabilityKey, agentCapabilityLabel, agentCapabilityPath } from "./agent-capabilities";
 import { useAgentCapabilityDirectory } from "./useAgentCapabilities";
@@ -69,12 +69,30 @@ function useManualPages(roleId?: string) {
   });
 }
 
+/** 确认绑定展开时的原稿。关闭、改稿和重进页面后不能清除另一份输入。 */
+function RestartChat({ skill }: { skill: AgentCapabilityPreset }) {
+  const { restartChatFor } = useAgentWorkspaceControls(), en = useLocale().locale === "en-US";
+  const restart = restartChatFor?.(skill), reviewed = useRef<typeof restart>(undefined);
+  if (!restart) return <small>{en ? "Open the draft to review it before clearing." : "请在原对话中核对后再清空。"}</small>;
+  return <ConfirmAction label={en ? "Clear and start" : "清空并新建"}
+    prompt={en ? "Clear this skill’s unsent text?" : "清空该技能未发送的文字？"}
+    errorLabel={en ? "Draft changed. Review again." : "草稿已变化，请重新确认"}
+    onStateChange={state => {
+      if (state === "confirming") reviewed.current = restart;
+      if (state === "idle") reviewed.current = undefined;
+    }}
+    onConfirm={() => {
+      if (!reviewed.current) throw Error("AI_SCOPE_CHANGED");
+      return reviewed.current();
+    }} />;
+}
+
 /** Personal shortcuts for the shared Agent. The directory and original task
  * pages remain authoritative for access, revisions and execution. */
 export function AgentSkills({ roleId }: { roleId?: string }) {
   const { locale } = useLocale(), navigate = useNavigate(), cores = useCoreSession();
   const { pages, referenceDirectory } = usePlatformApplication();
-  const directory = useAgentCapabilityDirectory(), { skillPreferences, businessNames, assistants } = useAgentWorkspaceControls();
+  const directory = useAgentCapabilityDirectory(), { pendingSkill, skillPreferences, businessNames, assistants } = useAgentWorkspaceControls();
   const { user, sessionVerified } = useAdminSession();
   const text = (zh: string, en: string) => locale === "en-US" ? en : zh;
   const [params, setParams] = useSearchParams();
@@ -156,6 +174,7 @@ export function AgentSkills({ roleId }: { roleId?: string }) {
               const id = agentCapabilityKey(skill), business = name(skill.coreId);
               const title = agentCapabilityLabel(skill, available, locale, business);
               const preview = !skill.configuration;
+              const resume = skill.conversationScene && pendingSkill?.(skill);
               const references = referenceDirectory?.sources(skill).flatMap(binding => {
                 const page = pages?.get(corePageKey(skill.coreId, binding.pageId));
                 if (!page || !cores.canAccess(skill.coreId, page.definition.permissions)
@@ -181,10 +200,11 @@ export function AgentSkills({ roleId }: { roleId?: string }) {
                       : text("实际可读资料按本人权限核对。需要批准的操作将在原任务中单独确认。", "Access is verified for each record. Review approvals in the original task.")}</p>
                   </details>
                   {shared.has(id) && <small>{text("各岗位共用此技能的显示偏好", "Shared display preference across assistants")}</small>}
+                  {resume && <RestartChat skill={skill} />}
                 </div>
-                <Button type="text" size="small" aria-label={text(preview ? "准备" : "使用", preview ? "Prepare " : "Use ") + title}
+                <Button type="text" size="small" aria-label={(resume ? text("继续编辑", "Continue editing ") : text(preview ? "准备" : "使用", preview ? "Prepare " : "Use ")) + title}
                   onClick={() => { if (directory.isCurrent(skill)) navigate(agentCapabilityPath(skill)); }}>
-                  {skill.conversationScene ? text("开始对话", "Start chat") : text("准备目标", "Draft goal")}<ArrowRightOutlined /></Button>
+                  {resume ? text("继续编辑", "Continue editing") : skill.conversationScene ? text("开始对话", "Start chat") : text("准备目标", "Draft goal")}<ArrowRightOutlined /></Button>
                 <Switch aria-label={text("设为常用", "Show in shortcuts: ") + title}
                   disabled={!skillPreferences} checked={!hidden(skill)}
                   onChange={checked => { if (directory.isCurrent(skill)) skillPreferences?.show(id, checked); }} />
@@ -718,7 +738,8 @@ export function AssistantDesk({ id }: { id: string }) {
       <ul className="agent-resume-list">{role.skills.map(item => <li key={agentCapabilityKey(item)}>
         <div><strong>{title(item)}</strong><p>{unfinished.includes(item) ? en ? "Unsent draft" : "有未发送的草稿"
           : item.conversationScene ? en ? "Original history" : "原对话记录" : item.configuration ? en ? "Review records" : "资料核对" : en ? "Preview" : "仅预览"}</p></div>
-        <Button onClick={() => openSkill(item)}>{unfinished.includes(item) ? en ? "Continue" : "继续编辑"
+        {item.conversationScene && unfinished.includes(item) && <RestartChat skill={item} />}
+        <Button onClick={() => openSkill(item)}>{unfinished.includes(item) ? en ? "Continue editing" : "继续编辑"
           : item.conversationScene ? en ? "Open" : "打开对话" : en ? "Draft goal" : "准备目标"}</Button>
       </li>)}</ul>
     </> : <>
@@ -734,7 +755,9 @@ export function AssistantDesk({ id }: { id: string }) {
           onChange={value => { select(value); setConflict(false); }} />
         </div>
         <Button type="primary" disabled={!selected} onClick={() => selected && reviewGoal(selected)}>
-          {(selected ? !selected.conversationScene : !configured) ? en ? "Review goal" : "核对目标" : en ? "Continue" : "进入对话"}<ArrowRightOutlined /></Button>
+          {(selected ? !selected.conversationScene : !configured) ? en ? "Review goal" : "核对目标"
+            : selected && unfinished.includes(selected) && !workspace.draft.trim() ? en ? "Continue editing" : "继续编辑"
+            : en ? "Continue" : "进入对话"}<ArrowRightOutlined /></Button>
       </div>
     </section>
     {choice && !selected && <p role="status" className="agent-desk-hint">{en
@@ -751,8 +774,14 @@ export function AssistantDesk({ id }: { id: string }) {
       : selected && !selected.conversationScene ? en ? "Choose the records to review in the next step." : "下一步选择本次要核对的业务记录。"
       : en ? "Check details in the conversation before sending." : "进入对话后核对范围、资料和模型，再发送目标。"}</p>
     <UnsentDraftNotice />
-    {unfinished.length > 0 && <div className="agent-resume"><h2>{en ? "Continue editing" : "继续编辑"}</h2>
-      {unfinished.map(item => <Button key={agentCapabilityKey(item)} onClick={() => openSkill(item)}>{title(item)}<ArrowRightOutlined /></Button>)}</div>}
+    {unfinished.length > 0 && <section className="agent-resume">
+      <h2>{en ? "Unsent drafts" : "未发送的草稿"}</h2>
+      <ul className="agent-resume-list">{unfinished.map(item => <li key={agentCapabilityKey(item)}>
+        <strong>{title(item)}</strong>
+        <Button onClick={() => openSkill(item)}>{en ? "Continue editing" : "继续编辑"}</Button>
+        {item.conversationScene && <RestartChat skill={item} />}
+      </li>)}</ul>
+    </section>}
     </>}
     {hasTasks && sources.length > 0 && tab === "desk" && <AgentTaskCollection view="home" summary />}
     {(tab === "history" || tab === "desk") && role.skills.map(item => {
@@ -783,7 +812,8 @@ export function AssistantDesk({ id }: { id: string }) {
           select(agentCapabilityKey(item));
       }}>{en ? "Use example" : "填入示例"}</Button>
       <Button size="small" type="text" onClick={() => reviewGoal(item)}>
-        {workspace.draft.trim() ? en ? "Review goal" : "带入目标" : item.conversationScene ? en ? "Open chat" : "打开对话" : en ? "Draft goal" : "准备目标"}<ArrowRightOutlined /></Button>
+        {workspace.draft.trim() ? en ? "Review goal" : "带入目标" : unfinished.includes(item) ? en ? "Continue editing" : "继续编辑"
+          : item.conversationScene ? en ? "Open chat" : "打开对话" : en ? "Draft goal" : "准备目标"}<ArrowRightOutlined /></Button>
     </li>)}</ul> : <p className="agent-subtitle">{en ? "Pin skills from Settings." : "可在技能页选择常用技能。"}</p>}
     <BusinessRecordLinks role={role} manual={manual} />
     </>}

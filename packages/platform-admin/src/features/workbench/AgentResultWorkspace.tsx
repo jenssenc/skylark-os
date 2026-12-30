@@ -51,6 +51,8 @@ export interface AgentWorkspaceControlValue {
   returnPreparedGoal?(role: AssistantProfile, skill: AgentCapabilityPreset): boolean;
   resetPreparedGoal?(): Promise<void>;
   pendingSkill?(skill: AgentCapabilityPreset): boolean;
+  /** 只为可在岗位页清空的未发送文字提供操作。业务材料由原对话核对。 */
+  restartChatFor?(skill: AgentCapabilityPreset): (() => Promise<void>) | undefined;
   hasConversationDraft?(skill: AgentCapabilityPreset, conversationId: string, admissionKey?: string, taskId?: string): boolean;
   rolePreferences?: {
     get(role: AssistantProfile): RolePreferences;

@@ -83,6 +83,8 @@ type AgentDraftState = {
 };
 type AgentDraft = { text: string; textRevision?: symbol; fields?: PlatformAgentDraftFields; presentation?: PlatformAgentDraftFields;
   inlineOwner?: symbol;
+  /** 这份输入已交原适配器核回，离开对话后不能从岗位页清除。 */
+  reviewInChat?: boolean;
   note?: MandateNote;
   roleSkills?: readonly { coreId: string; key: string; version: string }[];
   capability?: { coreId: string; key: string; configuration: string } };
@@ -297,6 +299,12 @@ function ShellContents({ children, brandName, brand, publicSections, pages = noP
     draftStore.current = next;
     setDraftState(next);
   };
+  const clearDraftInput = (key: string, entry: AgentDraft) => {
+    const current = draftStore.current, drafts = { ...current.drafts };
+    if (entry.presentation) drafts[key] = { text: "", capability: entry.capability, presentation: entry.presentation };
+    else delete drafts[key];
+    updateDraftState({ ...current, drafts });
+  };
   const sameDraftSession = () => {
     const current = runtime.getSession();
     return session.sessionVerified && current.sessionVerified && !sessionSignal.aborted
@@ -311,7 +319,7 @@ function ShellContents({ children, brandName, brand, publicSections, pages = noP
     const previous = current.drafts[key], next = change(matchingDraft(previous));
     if (next === previous) return;
     const drafts = { ...current.drafts };
-    if (next && (hasDraftContent(next) || next.presentation)) drafts[key] = next;
+    if (next && (hasDraftContent(next) || next.presentation || next.reviewInChat)) drafts[key] = next;
     else delete drafts[key];
     updateDraftState({ ...current, drafts });
   };
@@ -408,7 +416,10 @@ function ShellContents({ children, brandName, brand, publicSections, pages = noP
       const before = draftStore.current, submittedKey = currentDraftKey(), submitted = matchingDraft(before.drafts[submittedKey]);
       if (!submitted?.text || draftText(submitted) !== text) return;
       const revision = submitted.textRevision ?? Symbol();
-      if (!submitted.textRevision) updateDraftState({ ...before, drafts: { ...before.drafts, [submittedKey]: { ...submitted, textRevision: revision } } });
+      const reviewInChat = !!preset.conversationScene && !conversationId;
+      if (!submitted.textRevision || reviewInChat && !submitted.reviewInChat) {
+        updateDraftState({ ...before, drafts: { ...before.drafts, [submittedKey]: { ...submitted, textRevision: revision, reviewInChat } } });
+      }
       return expectedFields => {
         const origin = draftRoute.current;
         if (!origin.taskDrafts || !sameDraftSession() || !capabilitySource.isCurrent(preset)) return;
@@ -416,10 +427,7 @@ function ShellContents({ children, brandName, brand, publicSections, pages = noP
         // Original receipt handoff preserves this revision. Equal text in a
         // later edit or a different conversation is not the submitted draft.
         if (entry?.textRevision !== revision || entry.fields !== expectedFields) return;
-        const drafts = { ...current.drafts };
-        if (entry.presentation) drafts[key] = { ...entry, text: "", textRevision: undefined, inlineOwner: undefined, fields: undefined };
-        else delete drafts[key];
-        updateDraftState({ ...current, drafts });
+        clearDraftInput(key, entry);
       };
     },
     discard: () => {
@@ -1183,6 +1191,23 @@ function ShellContents({ children, brandName, brand, publicSections, pages = noP
     hasMandateNote: role => sameDraftSession() && assistants.includes(role)
       && role.skills.every(item => capabilitySource.isCurrent(item))
       && !!draftState.drafts[JSON.stringify(["role-mandate", roleKey(role)])]?.note,
+    restartChatFor: item => {
+      if (!agent || !workbenchIntegrated || !Chat || !item.configuration || !item.conversationScene
+        || capabilityId || conversationId || admissionKey || taskId || !["assistant", "skills"].includes(agentView ?? "")
+        || !capabilitySource.isCurrent(item)) return;
+      const skill = agentCapabilityKey(item), key = agentDraftKey(skill, null, null, null);
+      const before = draftState.drafts[key];
+      // 不解释 Core 字段。只在新对话分区清空纯文字，原会话、已交办输入和附件沿原读口核对。
+      if (!before?.text || before.fields || before.inlineOwner || before.note || before.reviewInChat
+        || before.capability?.key !== skill || before.capability.configuration !== draftBasis(item)) return;
+      return async () => {
+        if (!canUpdateDraft() || switchingSpace.current || !capabilitySource.isCurrent(item) || before.capability?.configuration !== draftBasis(item)
+          || location.key !== (window.history.state?.key ?? "default") || window.location.search !== location.search
+          || window.location.pathname !== location.pathname || draftStore.current.drafts[key] !== before) throw Error("AI_SCOPE_CHANGED");
+        clearDraftInput(key, before);
+        navigate(agentCapabilityPath(item));
+      };
+    },
     pendingSkill: item => {
       if (!sameDraftSession() || !capabilitySource.isCurrent(item)) return false;
       const original = draftStore.current.drafts[agentDraftKey(agentCapabilityKey(item), null, null, null)];
