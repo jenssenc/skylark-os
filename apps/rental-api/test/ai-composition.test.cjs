@@ -1,7 +1,7 @@
 'use strict';
 /** 启用 Rental AI 的实际 composition DI 与原请求/知识文件权限回归。只替换持久化与外部运输，
  * 使用真实 Auth → Guard → selected access → 原知识政策/文件 ACL。
- * Prisma 5.22 官方 282/75 模型运行时仅在内存生成及构造，不连接数据库或启动应用。
+ * Prisma 5.22 官方 284/77 模型运行时仅在内存生成及构造，不连接数据库或启动应用。
  * node apps/rental-api/test/ai-composition.test.cjs --deps <只读 node_modules>
  * 临时目录只由本入口创建，拒绝复用已有目录，成功、失败和退出均清理。
  */
@@ -170,7 +170,7 @@ const contribution = data.createAiNativeDataContribution(files),
   prepared = prepare.createAiNativeDataPreparation({ baseSchema: base, contribution });
 const dmmf = JSON.parse(wasm.get_dmmf(JSON.stringify({ prismaSchema: prepared.schema, noColor: true })));
 const generator = rd('@prisma/client/generator-build/index.js');
-assert.equal(dmmf.datamodel.models.length, 282);
+assert.equal(dmmf.datamodel.models.length, 284);
 assert.equal(dmmf.datamodel.enums.length, 35);
 
 const generatorPath = deps + '/@prisma/client/generator-build/index.js';
@@ -292,7 +292,7 @@ const lock = {
 };
 function compositionFixture(selectedLock = lock) {
   const trace = { db: [], life: 0 },
-    // The fixture owns the exact official 282-model graph; no default Client is loaded.
+    // The fixture owns the exact official 284-model graph; no default Client is loaded.
     db = { _runtimeDataModel: { models: Object.fromEntries(
       dmmf.datamodel.models.map(({ name, ...model }) => [name, model]),
     ) } };
@@ -916,13 +916,17 @@ test('启用宿主的实际 DI、知识权限与原结果边界', async (t) => {
         // not an installed archive/root-host test; no package loader or admission is replaced.
         const f = compositionFixture();
         assert.deepEqual(requireRentalAiSelection(f.binding.lock), lock);
-        assert.equal(lock.platform.data.version, '0.2.0');
+        assert.equal(lock.platform.data.version, '0.2.1');
+        assert.deepEqual(lock.platform.data.migrations.map(row => row.id), ['platform.foundation', 'platform.personal-notifications']);
         assert.equal(lock.cores[0].manifest.data.version, '0.2.0');
         assert.deepEqual(aiRelease.prerequisites.platform, { minInclusive: '0.2.0', maxExclusive: '0.3.0' });
         assert.deepEqual(aiRelease.prerequisites.cores[0].version, { minInclusive: '0.2.0', maxExclusive: '0.3.0' });
         // Current PG 17 baseline selection remains valid when stripped to its declared prerequisite migration.
         const legacyLock = structuredClone(lock);
         legacyLock.platform.data.version = '0.2.0';
+        legacyLock.platform.data.readable.minInclusive = '0.2.0';
+        legacyLock.platform.data.migrations = legacyLock.platform.data.migrations.filter(row => row.id === 'platform.foundation');
+        assert.equal(legacyLock.platform.data.migrations.length, 1);
         legacyLock.cores[0].manifest.data.version = '0.2.0';
         legacyLock.cores[0].manifest.data.migrations = legacyLock.cores[0].manifest.data.migrations.filter(row =>
           row.id === prepare.AI_NATIVE_DATA_PREREQUISITES.rental.migrationId);
@@ -935,7 +939,7 @@ test('启用宿主的实际 DI、知识权限与原结果边界', async (t) => {
           const unsupported = structuredClone(lock); change(unsupported);
           assert.throws(() => requireRentalAiSelection(unsupported));
         }
-        assert.equal(Object.keys(f.db._runtimeDataModel.models).length, 282);
+        assert.equal(Object.keys(f.db._runtimeDataModel.models).length, 284);
         for (const name of ['$transaction', '$connect', '$disconnect', '$queryRaw'])
           replace(f.db, name, forbid(name));
         const adapter = (file, name) => require('@rental-os/rental-legacy-ai-server/runtime/rental-adapters/' + file)[name];
@@ -1095,7 +1099,7 @@ test('启用宿主的实际 DI、知识权限与原结果边界', async (t) => {
 
       const publicSchema = fs.readFileSync(root + '/apps/platform-api/prisma/schema.prisma', 'utf8');
       const publicDmmf = JSON.parse(wasm.get_dmmf(JSON.stringify({ prismaSchema: publicSchema, noColor: true })));
-      assert.equal(publicDmmf.datamodel.models.length, 75);
+      assert.equal(publicDmmf.datamodel.models.length, 77);
       const publicClientFile = root + '/apps/platform-api/generated/client/index.js';
       const publicModule = new Module(publicClientFile);
       publicModule.filename = publicClientFile;
@@ -1106,8 +1110,8 @@ test('启用宿主的实际 DI、知识权限与原结果边界', async (t) => {
       // Constructors only: neither Client connects, queries, generates files or runs lifecycle hooks.
       const selectedClient = new generatedModule.exports.PrismaClient();
       const publicClient = new publicModule.exports.PrismaClient();
-      assert.equal(Object.keys(selectedClient._runtimeDataModel.models).length, 282);
-      assert.equal(Object.keys(publicClient._runtimeDataModel.models).length, 75);
+      assert.equal(Object.keys(selectedClient._runtimeDataModel.models).length, 284);
+      assert.equal(Object.keys(publicClient._runtimeDataModel.models).length, 77);
       const { createAiBodyStorageDatabase, bindAiBodyStorageTransaction } =
         require('@rental-os/rental-legacy-ai-server/runtime/privacy/prisma-ai-body-storage');
       const { AiBodyStorageCodec, AI_BODY_TITLE_PLACEHOLDER } =
@@ -1181,7 +1185,7 @@ test('启用宿主的实际 DI、知识权限与原结果边界', async (t) => {
       native.unlistedModel = { create() { throw Error('unlisted delegate must not be called'); } };
       assert.throws(() => view.unlistedModel, bodyUnavailable);
       assert.equal(forbiddenDefaultLoads, 0, 'no default generated Client was loaded');
-      console.log('PASS official SQL/null/Decimal identities, 282+75 graph isolation, nested encryption and fail closed metadata');
+      console.log('PASS official SQL/null/Decimal identities, 284+77 graph isolation, nested encryption and fail closed metadata');
     });
   } finally {
     modelTransport.createNativeModelEgressTransport = originalTransport;
