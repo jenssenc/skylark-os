@@ -174,6 +174,7 @@ export type DispatchedStepRecord<Output> =
   | Readonly<{
       stepId: string;
       idempotencyKey: string;
+      /** May reject delivery of a completed receipt; never proves non-execution. */
       status: 'rejected';
       code: string;
       reason: string;
@@ -190,11 +191,15 @@ export type BatchCommitDispatchReport<Output> = Readonly<{
   fencingToken: number;
   outcome: 'all_committed' | 'partial_with_unknown' | 'partial_with_failure' | 'halted_by_fence' | 'rejected';
   steps: readonly DispatchedStepRecord<Output>[];
+  /** Only receipts still readable at delivery. Absence cannot authorize a retry. */
   committedReceipts: readonly Readonly<{ stepId: string; idempotencyKey: string; output: Output }>[];
   unknownKeysRequiringReconcile: readonly Readonly<{ stepId: string; idempotencyKey: string; reconcileRead: RuntimeCapabilityRef }>[];
 }>;
 
 export interface CommitChannelAdapter {
+  /** Needed only for multi-step delivery; old adapters cannot release cached batch bodies. */
+  readReconcileReadAuthority?(capabilities: readonly RuntimeCapabilityRef[], signal?: AbortSignal, transaction?: object):
+    Promise<Readonly<{ principal: RuntimePrincipalSnapshot; readableCapabilities: readonly RuntimeCapabilityRef[] }>>;
   executeReconcileRead<Output>(request: ReconcileReadRequest,
     reader: (args: Readonly<{ idempotencyKey: string; reconcileRead: RuntimeCapabilityRef; projectionPolicy: string;
       principal: RuntimePrincipalSnapshot; signal?: AbortSignal }>) => Promise<Output>, transaction?: object): Promise<ReconcileReadResult<Output>>;
@@ -267,7 +272,7 @@ export interface OriginalCommitOperationSource<Output> {
  * - 同一原幂等键已成功提交直接返回原收据，不重复执行；
  * - 同一原幂等键处于 AI_RESULT_UNKNOWN 时严禁换键重做或盲目重发，强制先走原键 reconcile；
  * - 每一步派发前均核对服务端接管围栏与审批/复权通道；
- * - 遇部分失败或超时立即止损并保留已完成收据。 */
+ * - 遇部分失败或超时立即止损，保留原键及交付时仍获权的已完成收据。 */
 export function createApprovedCommitDispatcher<Output = unknown>(ports: {
   channel: CommitChannelAdapter;
   fence: GuiTakeoverFenceCoordinator;
@@ -284,7 +289,7 @@ export function createApprovedCommitDispatcher<Output = unknown>(ports: {
     || typeof ports.originalOperations.assertDispatchableIn !== 'function')
     throw new CapabilityChannelError('AI_RECONCILE_UNAVAILABLE', '原操作及收据权威未接入，不能派发或以内存状态恢复');
 
-  const readOriginal = async (reference: OriginalCommitOperationReference, signal?: AbortSignal, transaction?: object) => {
+  const readOriginalWithPrincipal = async (reference: OriginalCommitOperationReference, signal?: AbortSignal, transaction?: object) => {
     reference = structuredClone(reference);
     if (!reference || [reference.tenantId, reference.taskId, reference.runId, reference.stepId,
       reference.idempotencyKey, reference.capability?.id, reference.capability?.version]
@@ -318,8 +323,10 @@ export function createApprovedCommitDispatcher<Output = unknown>(ports: {
       throw new CapabilityChannelError('AI_RECONCILE_UNAVAILABLE', '通道核回的原收据读口不一致');
     await ports.originalOperations.assertPrincipalCurrent(reference, originalPrincipal, 'read_step_terminal', signal, transaction);
     ports.originalOperations.assertReconcileRead(reference.capability, result.reconcileRead);
-    return result.output;
+    return { observation: result.output, principal: originalPrincipal };
   };
+  const readOriginal = async (reference: OriginalCommitOperationReference, signal?: AbortSignal, transaction?: object) =>
+    (await readOriginalWithPrincipal(reference, signal, transaction)).observation;
 
   return Object.freeze({
     // Reconciliation changes only the original authority. There is no local
@@ -356,6 +363,7 @@ export function createApprovedCommitDispatcher<Output = unknown>(ports: {
       const records: DispatchedStepRecord<Output>[] = [];
       const committedReceipts: { stepId: string; idempotencyKey: string; output: Output }[] = [];
       const unknownKeys: { stepId: string; idempotencyKey: string; reconcileRead: RuntimeCapabilityRef }[] = [];
+      const references = new Map<string, OriginalCommitOperationReference>();
 
       let haltedReason: string | null = null;
       let haltedByFence = false;
@@ -385,6 +393,7 @@ export function createApprovedCommitDispatcher<Output = unknown>(ports: {
           ...(step.planRevision === undefined ? {} : { planRevision: step.planRevision }),
           ...(step.planVersion === undefined ? {} : { planVersion: step.planVersion }),
         };
+        references.set(step.stepId, structuredClone(reference));
         let existing: OriginalCommitOperationObservation<Output>;
         try { existing = await readOriginal(reference, params.signal, params.transaction); }
         catch (error) {
@@ -583,6 +592,74 @@ export function createApprovedCommitDispatcher<Output = unknown>(ports: {
             reason,
           }));
         }
+      }
+
+      if (params.steps.length > 1) {
+        // Later work can revoke an earlier receipt's read/representation rights.
+        // Only reread original keys here: never dispatch or consume approval again.
+        const candidates: { index: number; reference: OriginalCommitOperationReference; principal: RuntimePrincipalSnapshot }[] = [];
+        const withhold = (index: number, code: string) => {
+          const record = records[index];
+          records[index] = Object.freeze({ stepId: record.stepId, idempotencyKey: record.idempotencyKey,
+            status: 'rejected' as const, code,
+            reason: '原操作已有成功收据，但交付时当前读权或原收据无法核实；只可按原键核回，不得据此重发' });
+          hadFailure = true;
+        };
+        for (let index = 0; index < records.length; index++) {
+          const record = records[index];
+          if (record.status !== 'committed') continue;
+          const reference = references.get(record.stepId)!;
+          try {
+            const { observation, principal } = await readOriginalWithPrincipal(reference, params.signal, params.transaction);
+            if (observation.status !== 'committed') {
+              hadUnknown = true;
+              records[index] = Object.freeze({ stepId: record.stepId, idempotencyKey: record.idempotencyKey,
+                status: 'AI_RESULT_UNKNOWN' as const, reconcileRead: record.reconcileRead,
+                reason: '交付时原收据未能核实，只可按原键继续核回' });
+              unknownKeys.push(Object.freeze({ stepId: record.stepId, idempotencyKey: record.idempotencyKey, reconcileRead: record.reconcileRead }));
+            } else if (requestFingerprint(observation.output) !== requestFingerprint(record.output)
+              || requestFingerprint(observation.reconcileRead) !== requestFingerprint(record.reconcileRead)) {
+              withhold(index, 'AI_REVISION_CONFLICT');
+            } else {
+              candidates.push({ index, reference, principal });
+            }
+          } catch (error) {
+            withhold(index, error instanceof CapabilityChannelError ? error.code : 'AI_RECONCILE_UNAVAILABLE');
+          }
+        }
+        if (candidates.length) {
+          try {
+            if (typeof ports.channel.readReconcileReadAuthority !== 'function')
+              throw new CapabilityChannelError('AI_RECONCILE_UNAVAILABLE', '缺少整批结果交付的当前读取投影');
+            const authority = await ports.channel.readReconcileReadAuthority(candidates.map(item => item.reference.capability), params.signal, params.transaction);
+            const readable = new Set(authority.readableCapabilities.map(item => requestFingerprint(item)));
+            const identity = (principal: RuntimePrincipalSnapshot) => requestFingerprint({ tenantId: principal.tenantId,
+              userId: principal.userId, workspaceId: principal.workspaceId ?? null,
+              executionIdentity: principal.executionIdentity ?? null, businessScope: principal.businessScope ?? null });
+            const retained = candidates.filter(item => {
+              if (readable.has(requestFingerprint(item.reference.capability)) && identity(item.principal) === identity(authority.principal)) return true;
+              withhold(item.index, 'AI_ACCESS_DENIED'); return false;
+            });
+            // Every reference belongs to these same Task/scope and the same
+            // represented identity. Recheck their common relationship once,
+            // after all asynchronous receipt and channel reads have finished.
+            if (retained.length) await ports.originalOperations.assertPrincipalCurrent(retained[0].reference,
+              authority.principal, 'read_step_terminal', params.signal, params.transaction);
+            for (const item of retained) {
+              const record = records[item.index];
+              if (record.status !== 'committed') continue;
+              try { ports.originalOperations.assertReconcileRead(item.reference.capability,
+                record.reconcileRead); }
+              catch { withhold(item.index, 'AI_RECONCILE_UNAVAILABLE'); }
+            }
+          } catch (error) {
+            for (const item of candidates) if (records[item.index].status === 'committed')
+              withhold(item.index, error instanceof CapabilityChannelError ? error.code : 'AI_RECONCILE_UNAVAILABLE');
+          }
+        }
+        committedReceipts.length = 0;
+        for (const record of records) if (record.status === 'committed')
+          committedReceipts.push(Object.freeze({ stepId: record.stepId, idempotencyKey: record.idempotencyKey, output: record.output }));
       }
 
       const outcome: BatchCommitDispatchReport<Output>['outcome'] =

@@ -926,6 +926,19 @@ export function createCapabilityExecutionCoordinator<CommitTx extends object = o
     }
   }
 
+  function reconcileDescriptors(capability: RuntimeCapabilityRef) {
+    const commitDescriptor = findDescriptor(capability);
+    if (!['draft', 'commit'].includes(commitDescriptor.effectLevel) || !commitDescriptor.reconcileRead)
+      throw new CapabilityChannelError('AI_RECONCILE_UNAVAILABLE', `能力未声明原结果核对口: ${refKey(capability)}`);
+    const readDescriptor = findDescriptor(commitDescriptor.reconcileRead);
+    if (readDescriptor.effectLevel !== 'read')
+      throw new CapabilityChannelError('AI_CHANNEL_MISMATCH', 'reconcileRead 必须指向只读能力');
+    return { commitDescriptor, readDescriptor, reconcileRead: commitDescriptor.reconcileRead };
+  }
+  const canReconcileRead = (descriptor: RuntimeCapabilityDescriptor, principal: RuntimePrincipalSnapshot) =>
+    !!principal.tenantId && !!principal.userId && inScope(descriptor, principal)
+    && descriptor.permissions.length > 0 && principalHasAllPermissions(principal, descriptor.permissions);
+
   return Object.freeze({
     activeFastPathCount: () => activeFastPathCount,
 
@@ -1069,6 +1082,19 @@ export function createCapabilityExecutionCoordinator<CommitTx extends object = o
       return executeCommit(request, executor, tx);
     },
 
+    /** One current read-only projection for all bodies about to be delivered.
+     * No new-work configuration, approval or execution authority is acquired. */
+    async readReconcileReadAuthority(capabilities: readonly RuntimeCapabilityRef[], signal?: AbortSignal, transaction?: CommitTx) {
+      assertLive(signal);
+      if (!capabilities.length || capabilities.length > 1000)
+        throw new CapabilityChannelError('AI_RECONCILE_UNAVAILABLE', '结果交付的读取能力须非空且有界');
+      const descriptors = structuredClone(capabilities).map(capability => reconcileDescriptors(capability));
+      const principal = structuredClone(await ports.readCurrentPrincipal(transaction));
+      assertLive(signal);
+      return { principal, readableCapabilities: descriptors.filter(({ readDescriptor }) => canReconcileRead(readDescriptor, principal))
+        .map(({ commitDescriptor }) => ({ id: commitDescriptor.id, version: commitDescriptor.version })) };
+    },
+
     /** 历史/unknown 结果核对口：即使原 commit 能力被租户后续停用，只要当前主体仍具备
      * reconcileRead 所需读权限，仍可按原幂等键只读对账，避免结果被误删或悬空。 */
     async executeReconcileRead<Output>(
@@ -1088,18 +1114,9 @@ export function createCapabilityExecutionCoordinator<CommitTx extends object = o
       if (!request.idempotencyKey || !request.idempotencyKey.trim()) {
         throw new CapabilityChannelError('AI_IDEMPOTENCY_REQUIRED', '原结果核对必须提供原幂等键');
       }
-      const commitDescriptor = findDescriptor(request.commitCapability);
-      if (!['draft', 'commit'].includes(commitDescriptor.effectLevel) || !commitDescriptor.reconcileRead) {
-        throw new CapabilityChannelError('AI_RECONCILE_UNAVAILABLE', `能力未声明原结果核对口: ${refKey(request.commitCapability)}`);
-      }
-      const readDescriptor = findDescriptor(commitDescriptor.reconcileRead);
-      if (readDescriptor.effectLevel !== 'read') {
-        throw new CapabilityChannelError('AI_CHANNEL_MISMATCH', 'reconcileRead 必须指向只读能力');
-      }
+      const { readDescriptor, reconcileRead } = reconcileDescriptors(request.commitCapability);
       const principal = structuredClone(await ports.readCurrentPrincipal(transaction));
-      const canRead = (snapshot: RuntimePrincipalSnapshot) => !!snapshot.tenantId && !!snapshot.userId
-        && inScope(readDescriptor, snapshot) && readDescriptor.permissions.length > 0
-        && principalHasAllPermissions(snapshot, readDescriptor.permissions);
+      const canRead = (snapshot: RuntimePrincipalSnapshot) => canReconcileRead(readDescriptor, snapshot);
       if (!canRead(principal)) {
         throw new CapabilityChannelError('AI_ACCESS_DENIED', '当前主体缺少原结果核对读权限');
       }
@@ -1107,7 +1124,7 @@ export function createCapabilityExecutionCoordinator<CommitTx extends object = o
       const output = await reader({
         principal: structuredClone(principal),
         idempotencyKey: request.idempotencyKey,
-        reconcileRead: structuredClone(commitDescriptor.reconcileRead),
+        reconcileRead: structuredClone(reconcileRead),
         projectionPolicy: readDescriptor.projectionPolicy,
         signal: request.signal,
       });
@@ -1119,7 +1136,7 @@ export function createCapabilityExecutionCoordinator<CommitTx extends object = o
         status: 'reconciled' as const,
         channel: 'fast_path' as const,
         commitCapability: request.commitCapability,
-        reconcileRead: structuredClone(commitDescriptor.reconcileRead),
+        reconcileRead: structuredClone(reconcileRead),
         idempotencyKey: request.idempotencyKey,
         output,
       });
