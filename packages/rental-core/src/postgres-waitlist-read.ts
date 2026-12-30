@@ -215,7 +215,9 @@ async function cohort(store: WaitStore, tx: WaitTx, actor: WaitActor, period: Wa
   const [history] = await tx.$queryRaw<{ incomplete: boolean }[]>(sql`${base} SELECT EXISTS (
     SELECT 1 FROM cohort WHERE revision IS NULL OR snapshot IS NULL) AS incomplete`);
   if (history?.incomplete !== false) throw new ConflictException("候补登记历史不完整，请核对原修订后再统计");
+  // 当次整单查询独立计数，定向核候选和后台预览不扩大查询分母；旧件没有用途字段时保留原来源读取。
   const instant = sql`SELECT i.id FROM rental_waitlist_observations i WHERE ${scope} AND i."intentId" IS NULL
+    AND i.source IN ('personal','delegated') AND i.result->>'observationScope' IS DISTINCT FROM 'candidate'
     ${filter?.source === "intent" || filter?.intentId ? sql`AND FALSE` : sql``}
     AND i."observedAt">=${postgresUtc(from)} AND i."observedAt"<${postgresUtc(end)} AND i."observedAt"<=${postgresUtc(at)}
     ${period.locationId ? sql`AND i.places @> CAST(${place} AS JSONB)` : sql``}

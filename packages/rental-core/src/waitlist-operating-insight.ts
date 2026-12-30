@@ -1,19 +1,25 @@
 /** 联合经营只在同一次受权观察中比较原履约地点和型号。受影响整单可同时关联多个缺件，金额不能跨行相加。 */
 // 原生候补 SDK 沿公开声明消费这些投影，不能将核算引擎和整型分摊编入小程序。
 import type { AssetPayback, AssetPeriodTarget, AssetTimeSummary } from "@rental-os/rental-core";
-import type { RentalCurrency } from "./contracts";
+import type { RentalCurrency, RentalFulfillmentMode } from "./contracts";
 import type { AssetReportTaxBasis } from "./asset-accounting-tax";
 import type { WaitlistPeriod } from "./waitlist";
 
 export interface WaitlistModelKey { locationId: string; itemGroupId: string }
 export interface WaitlistInsightQuery extends WaitlistPeriod {
-  /** 仅允许对本次已核需求中的原地点、型号下钻。重复读取时连同预览版本核对可导出范围。 */
+  /** 仅核对原需求或已转单且有逐行换型凭据的地点与型号。导出复读同一预览版本。 */
   compare?: WaitlistModelKey[];
   exportVersion?: string;
 }
+/** 主类别只用于原候选排序。经营复盘保留同一份原报价上同时发生的所有变化。 */
+export type WaitlistPlanChange = "reschedule" | "pickup" | "return" | "fulfillment" | "substitute";
 export interface WaitlistSalePlan {
   observedAt: string; sameQueue: boolean;
-  originalLocationId: string; locationId: string; returnLocationId: string;
+  originalLocationId: string; locationId: string; originalReturnLocationId: string; returnLocationId: string;
+  originalFulfillmentMode: RentalFulfillmentMode; fulfillmentMode: RentalFulfillmentMode;
+  changes: WaitlistPlanChange[];
+  /** 同一原行部分保留原型号，部分换型。旧原件没有逐行分配时不能推定为整行替代。 */
+  splitLineIds: string[] | null;
   originalStartAt: string; originalEndAt: string; startAt: string; endAt: string;
   requested: Array<{ lineId: string; itemGroupId: string; quantity: number }>;
   selected: Array<{ itemGroupId: string; quantity: number }>;
@@ -30,6 +36,16 @@ export interface WaitlistModelImpact extends WaitlistModelKey {
   instantSearches: number; instantShortages: number;
   affectedOrders: number; cancelledOrders: number; cashOrders: number;
   intentOrders: number; instantOrders: number; original: number; substitute: number; reschedule: number; location: number;
+  /** 以上四个主类别互斥。下列实际变化按订单分别去重，可重叠。 */
+  adopted: Record<WaitlistPlanChange | "split" | "splitUnknown" | "combined", number>;
+  /** 受影响的整单归属于原地点和缺件池，不得跨池累加。 */
+  tradeGroups: WaitlistTradeGroup[];
+}
+export interface WaitlistTradeGroup {
+  source: "instant" | "intent"; currency: RentalCurrency; taxRate: number; quotes: number; quoted: number;
+  orders: number; ordered: number | null; cancelled: number; cancelledAmount: number | null;
+  /** 未撤单只看原成交。已核净现金按有归属的原流水单独统计，包括撤单后的实退。 */
+  retainedOrders: number; retainedAmount: number | null; cashOrders: number; attributedCash: number | null;
 }
 export interface WaitlistAssetResult {
   target: AssetPeriodTarget; label: string; currency: RentalCurrency;
@@ -46,8 +62,18 @@ export interface WaitlistOperatingView extends WaitlistModelKey {
   totals: Array<Pick<WaitlistAssetResult, "currency" | "taxBasis" | "rent" | "maintenance" | "expense" | "contribution" | "netCash" | "afterDepreciation">
     & { targets: number; incomplete: number; covered: number; uncovered: number; paybackPending: number }>;
 }
+/** 原需求到选定型号的转单数量，不表示实际交付。原金额只按整单展示。 */
+export interface WaitlistSubstitution {
+  original: WaitlistModelKey; selected: WaitlistModelKey;
+  quantity: number; cancelledQuantity: number;
+  quoteIds: string[]; tradeGroups: WaitlistTradeGroup[];
+}
 export interface WaitlistModelAnalysis {
   models: WaitlistModelImpact[];
+  substitutions: WaitlistSubstitution[];
+  unmappedSubstitutionOrders: number;
+  /** 全部受影响报价的并集，原报价和原订单各计一次。 */
+  affectedGroups: WaitlistTradeGroup[];
   operating: WaitlistOperatingView[];
   businessMonthStart: string;
   previewToken: string;

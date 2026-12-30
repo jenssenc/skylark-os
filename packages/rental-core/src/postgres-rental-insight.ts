@@ -11,7 +11,8 @@ import { periodAuthority } from "./postgres-asset-accounting";
 import { periodInstant } from "./asset-depreciation";
 import { assetMonth } from "./asset-accounting-ledger";
 import { requestFingerprint } from "./postgres-idempotency";
-import { modelImpacts, modelKey, salePlans } from "./postgres-waitlist-impact";
+import { modelImpacts, modelKey, salePlans, substitutionOrders } from "./postgres-waitlist-impact";
+import { waitObservationRevision, waitOriginalStockEvidence } from "./postgres-waitlist-observations";
 import type { WaitlistModelKey } from "./waitlist";
 import { postgresUtc } from "./postgres-utc";
 import type { WaitConversionSelection } from "./postgres-waitlist-order";
@@ -85,18 +86,29 @@ async function readDemand(tx: WaitTx, actor: WaitActor, { base, at, locations }:
     requestedAt: Date; lastCheckedAt: Date | null; missingAt: Date | null; recoveredAt: Date | null;
     shortages: Demand["shortages"] | null;
   };
+  const target = { id: sql`c.id`, customerId: sql`c."customerId"`, revision: sql`c.revision`, snapshot: sql`c.snapshot` };
+  const stock = waitOriginalStockEvidence(sql`o.result`, sql`o."observedAt"`, sql`v.snapshot#>'{fields,demand}'`);
   const rows = await tx.$queryRaw<Entry[]>(sql`${base}, selected AS (
       SELECT * FROM cohort ORDER BY "createdAt" DESC,id LIMIT 1001
-    ), observations AS (
-      SELECT c.id,o."observedAt",o.id AS observation,o.result->'shortages' AS parts,
+    ), attempts AS (
+      SELECT c.id,o."observedAt",o.id AS observation,
+        CASE WHEN ${stock} THEN o.result->'shortages' ELSE '[]'::jsonb END AS parts,
         o.revision,o.result->>'observedAt' AS original_at,o.result->'originalInventory' AS observed,o.result->'complete' AS complete,
-        o.result->>'status'='available' AND o.result->'candidates' @> '[{"kind":"original"}]'::jsonb AS original
+        count(*) OVER (PARTITION BY c.id,o."observedAt") AS simultaneous,
+        o.result->>'status'='available' AND o.result->'shortages'='[]'::jsonb
+          AND o.result->'candidates' @> jsonb_build_array(jsonb_build_object('kind','original','observedAt',o.result->>'observedAt')) AS original
       FROM selected c JOIN rental_waitlist_observations o ON o."tenantId"=${actor.tenantId} AND o."workspaceId"=${actor.workspaceId}
         AND o."customerId"=c."customerId" AND o."intentId"=c.id AND o."observedAt"<=${postgresUtc(at)} AND o.revision<=c.revision
         ${actor.locations ? sql`AND o.places <@ CAST(${locations} AS JSONB)` : sql``}
       JOIN rental_waitlist_revisions v ON v."tenantId"=o."tenantId" AND v."workspaceId"=o."workspaceId"
-        AND v."intentId"=o."intentId" AND v.revision=o.revision AND v.snapshot->>'queuedAt'=c.snapshot->>'queuedAt'
-        AND v.snapshot#>'{fields,demand}'=c.snapshot#>'{fields,demand}'
+        AND v."intentId"=o."intentId" AND v.revision=o.revision
+      WHERE ${waitObservationRevision(target)} AND o.result->>'observationScope' IS DISTINCT FROM 'candidate'
+    ), observations AS (
+      -- 同刻的相反结果不能靠 UUID 排先后。保留尝试时间，使较早的缺量不会冒充最新库存。
+      SELECT id,"observedAt",observation,revision,original_at,observed,complete,
+        CASE WHEN simultaneous=1 THEN parts ELSE '[]'::jsonb END AS parts,
+        simultaneous=1 AND original AND original_at=to_char("observedAt",'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS original
+      FROM attempts
     ), checks AS (
       SELECT *,MIN("observedAt") FILTER (WHERE original) OVER (PARTITION BY id ORDER BY "observedAt"
         RANGE BETWEEN INTERVAL '1 millisecond' FOLLOWING AND UNBOUNDED FOLLOWING) AS restored
@@ -235,7 +247,8 @@ export async function rentalInsight(tx: WaitTx, actor: WaitActor, period: Waitli
     if (!RENTAL_CURRENCY_CODES.includes(currency) || !Number.isFinite(taxRate)
       || !["original","substitute","location","reschedule"].includes(kind)) throw cannotVerify();
     const plan = plans.get(quoteId);
-    if (!plan || actor.locations && [plan.locationId, plan.originalLocationId, plan.returnLocationId].some(id => !actor.locations!.includes(id)))
+    if (!plan || actor.locations && [plan.locationId, plan.originalLocationId, plan.returnLocationId, plan.originalReturnLocationId]
+      .some(id => !actor.locations!.includes(id)))
       throw cannotVerify();
     const trade: Trade = { source: intentId ? "intent" : "instant", intentId, kind, quoteId, currency, taxRate, orderId, plan,
       quoted: sumMoney([Number(item.quoted)]), ordered: null, cancelled: false, gaps: [], assets: [], assetCash: null, attributedCash: null };
@@ -266,7 +279,25 @@ export async function rentalInsight(tx: WaitTx, actor: WaitActor, period: Waitli
     trade.gaps = [...gaps].sort();
   }
   const models = await modelImpacts(tx, actor, range.instant, demands, trades, chosen);
+  // 原报价与原订单在 conversionSources 已验唯一。每个缺件池只引用原报价，跨池汇总再取并集。
+  const byQuote = new Map(trades.map(trade => [trade.quoteId, trade]));
+  const affected = new Set<string>();
+  for (const model of models) {
+    model.tradeGroups = groupTrades(model.affectedQuoteIds.map(id => {
+      const trade = byQuote.get(id);
+      if (!trade) throw cannotVerify();
+      affected.add(id);
+      return trade;
+    }));
+  }
+  const affectedGroups = groupTrades(trades.filter(trade => affected.has(trade.quoteId)));
   const visible = new Set(models.map(modelKey));
+  const { substitutions, unmappedSubstitutionOrders } = substitutionOrders(trades);
+  for (const row of substitutions) {
+    // 备选清单和未转单的报价不能扩大资产查询范围。原取还、选定取还均已核权，资产仍须另核权限。
+    visible.add(modelKey(row.selected));
+    row.tradeGroups = groupTrades(row.quoteIds.map(id => byQuote.get(id)!));
+  }
   const operating: WaitlistInsight["operating"] = [], versions: string[] = [];
   const window = { startAt: period.from, endAt: period.before < period.asOf ? period.before : period.asOf, asOf: period.asOf };
   if (compare.length && window.endAt <= window.startAt) throw new BadRequestException("经营区间须早于截至时点");
@@ -276,7 +307,8 @@ export async function rentalInsight(tx: WaitTx, actor: WaitActor, period: Waitli
     operating.push(result);
     versions.push(version);
   }
-  const result = { period, timeZone: setting.zone, demands, trades, groups: groupTrades(trades), models, operating,
+  const result = { period, timeZone: setting.zone, demands, trades, groups: groupTrades(trades), affectedGroups, models, operating,
+    substitutions, unmappedSubstitutionOrders,
     businessMonthStart: periodInstant(assetMonth(period.asOf, setting.zone), setting.zone), canExport: access.exportable };
   const previewToken = requestFingerprint({ tenantId, workspaceId, actor: actor.actorId, locations: actor.locations,
     dataScope: getRequestIdentity()?.dataScope, access, versions, result });

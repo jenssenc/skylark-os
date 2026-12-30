@@ -55,6 +55,7 @@ function monthsIn({ startAt, endAt, asOf }: AssetUtilizationWindow, zone: string
 /** 成本和租金沿原期间。现金回本是末期时点指标，不能把多个月的剩余投入相加。 */
 function summarizeAsset(basis: Basis, months: string[], asOf: string, versions: string[]): WaitlistAssetResult {
   const { facts, scope, events, access } = basis;
+  const cutoff = Date.parse(asOf);
   const gaps = new Set<string>(), tax = new Set<WaitlistAssetResult["taxBasis"]>();
   const entries: AssetPeriodEntry[] = [];
   let payback: WaitlistAssetResult["payback"] = null, depreciated = access.depreciation;
@@ -65,10 +66,13 @@ function summarizeAsset(basis: Basis, months: string[], asOf: string, versions: 
     for (const code of row.gaps) gaps.add(code);
     if (view.current.entries.some(e => e.source !== "depreciation")) tax.add(row.taxBasis);
     for (const entry of view.current.entries) {
-      if (entry.recordedAt > asOf || entry.occurredAt > asOf) { gaps.add("later_attribution"); continue; }
+      // 已关期间的原分录可带时区偏移。按真实时点比较，不能把偏移文本当作 UTC 排序。
+      if (!(Date.parse(entry.recordedAt) <= cutoff && Date.parse(entry.occurredAt) <= cutoff)) {
+        gaps.add("later_attribution"); continue;
+      }
       entries.push(entry);
     }
-    if (!view.depreciation && (view.current.entries.length || view.activatedAt && view.activatedAt < view.endAt)) depreciated = false;
+    if (!view.depreciation && (view.current.entries.length || view.activatedAt && Date.parse(view.activatedAt) < Date.parse(view.endAt))) depreciated = false;
     payback = view.payback;
   }
   const { rent, expense, contribution, afterDepreciation, netCash } = periodTotals(entries, depreciated);
@@ -123,10 +127,16 @@ export async function readOperatingComparison<Tx extends RentalCoreFactTransacti
       if (target.kind === "asset" && !target.locationId) {
         const local = values[i - 1];
         if (local.status !== "not_applicable") {
-          if (local.status === "complete" && value.status === "complete" && local.quantityMillis.registered === value.quantityMillis.registered)
+          // 无地点的在册片段只会进入全空间投影。时长差本身不能证明该件曾在另一门店。
+          const registered = value.sources.filter(source => source.kind === "registered");
+          if (local.status !== "complete" || value.status !== "complete" || !registered.length
+            || registered.some(source => !source.locationId) || !registered.some(source => source.locationId === locationId)) {
+            issues.add("time_unverified");
+          } else if (registered.some(source => source.locationId !== locationId)) {
+            issues.add("location_split");
+          } else if (local.quantityMillis.registered === value.quantityMillis.registered) {
             eligible.add(target.assetId);
-          else if (local.quantityMillis.registered !== value.quantityMillis.registered) issues.add("location_split");
-          else issues.add("time_unverified");
+          } else issues.add("time_unverified");
         }
         continue;
       }
@@ -156,7 +166,7 @@ export async function readOperatingComparison<Tx extends RentalCoreFactTransacti
         || basis.scope.target.id !== id || basis.facts.itemGroupId !== itemGroupId || basis.facts.locationId !== locationId) throw mismatch();
       if (basis.changedAfterCutoff) { issues.add("changed_after_cutoff"); continue; }
       const { activatedAt, exitedAt } = basis.facts;
-      if (activatedAt && activatedAt >= endAt || exitedAt && exitedAt <= startAt) continue;
+      if (activatedAt && Date.parse(activatedAt) >= Date.parse(endAt) || exitedAt && Date.parse(exitedAt) <= Date.parse(startAt)) continue;
       result.assets.push(summarizeAsset(basis, months, asOf, versions));
     }
   }

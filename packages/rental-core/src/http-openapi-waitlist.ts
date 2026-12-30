@@ -108,11 +108,17 @@ const origin = { orderId: id, kind: values("original","reschedule","location","s
 const stage = values("quoted","converted","cancelled");
 const model = { itemGroupId: id, locationId: id };
 const version = { ...text, pattern: "^[a-f0-9]{64}$" };
+const tradeGroup = obj({ ...grouped, quotes: count, orders: count, cancelled: count, cancelledAmount: nullable(number),
+  retainedOrders: count, retainedAmount: nullable(number), cashOrders: count, attributedCash: nullable(number) });
 const modelImpact = obj({ ...model, intentIds: arrayOf(id), affectedIntentIds: arrayOf(id), waitingIntentIds: arrayOf(id),
   affectedQuoteIds: arrayOf(id), registered: count, converted: count, conversionRate: nullable(number), active: count, paused: count,
   expired: count, cancelled: count, waitingMissingQuantity: nullable(positive), inconclusive: count, recovered: count,
   instantSearches: count, instantShortages: count, affectedOrders: count, cancelledOrders: count, cashOrders: count,
-  intentOrders: count, instantOrders: count, original: count, substitute: count, reschedule: count, location: count
+  intentOrders: count, instantOrders: count, original: count, substitute: count, reschedule: count, location: count,
+  adopted: { ...obj({ pickup: count, return: count, fulfillment: count, reschedule: count, substitute: count, split: count,
+    splitUnknown: count, combined: count } satisfies Record<keyof WaitlistModelImpact["adopted"], SchemaObject>),
+    description: "已转单方案的实际变化，可重叠。split 仅指同一原行部分保留并部分换型。" },
+  tradeGroups: { ...arrayOf(tradeGroup), description: "该缺件池关联的整单金额，不能跨池相加。" }
 } satisfies Record<keyof WaitlistModelImpact,SchemaObject>);
 const modelAmounts = { currency: grouped.currency, taxBasis: values(...ASSET_REPORT_TAX_BASES), rent: nullable(number),
   maintenance: nullable(number), expense: nullable(number), contribution: nullable(number), netCash: nullable(number), afterDepreciation: nullable(number) };
@@ -126,6 +132,8 @@ const operating = obj({ ...model, startAt: at, endAt: at, time: arrayOf(ASSET_TI
 } satisfies Record<keyof WaitlistOperatingView,SchemaObject>);
 const part = obj({ lineId: id, itemGroupId: id, quantity: positive });
 const salePlan = obj({ observedAt: at, sameQueue: bool, originalLocationId: id, locationId: id, returnLocationId: id,
+  originalReturnLocationId: id, originalFulfillmentMode: place.fulfillmentMode, fulfillmentMode: place.fulfillmentMode,
+  changes: arrayOf(values("reschedule","pickup","return","fulfillment","substitute")), splitLineIds: nullable(arrayOf(id)),
   originalStartAt: at, originalEndAt: at, startAt: at, endAt: at, requested: arrayOf(part),
   selected: arrayOf(obj({ itemGroupId: id, quantity: positive })), allocations: nullable(arrayOf(part)), deposit: number
 } satisfies Record<keyof WaitlistSalePlan,SchemaObject>);
@@ -169,9 +177,12 @@ export const WAITLIST_SCHEMAS: Record<string, SchemaObject> = {
   WaitlistInsightQuery: obj({ ...filters, asOf: at, compare: { ...arrayOf(obj(model)), minItems: 1, maxItems: 100 },
     exportVersion: version }, ["from","before","asOf"]),
   WaitlistInsight: obj({ period, timeZone: text, models: arrayOf(modelImpact), operating: arrayOf(operating),
+    substitutions: { ...arrayOf(obj({ original: obj(model), selected: obj(model), quantity: positive, cancelledQuantity: count,
+      quoteIds: arrayOf(id), tradeGroups: arrayOf(tradeGroup) })),
+      description: "按原取货地和型号、选定取货地和替代型号列转单时换型数量及其中整单撤销量。金额按关联整单去重，不能跨组合加总。" },
+    unmappedSubstitutionOrders: { ...count, description: "原件缺少逐行分配的换型订单数，不计入换型数量。" },
     businessMonthStart: at, previewToken: version, canExport: bool,
-    groups: arrayOf(obj({ ...grouped, quotes: count, orders: count, cancelled: count, cancelledAmount: nullable(number),
-      retainedOrders: count, retainedAmount: nullable(number), cashOrders: count, attributedCash: nullable(number) })),
+    groups: arrayOf(tradeGroup), affectedGroups: { ...arrayOf(tradeGroup), description: "全部缺件池关联的整单并集，按原报价、原订单去重。" },
     demands: arrayOf(obj({ intentId: id, locationId: id, status: state, revision: positive, requestedAt: at, lastCheckedAt: nullable(at),
       missingAt: nullable(at), recoveredAt: nullable(at), expectedAt: nullable(at), lines: positive,
       inventoryAt: nullable(at), inventoryRevision: nullable(positive), inventoryComplete: nullable(bool),

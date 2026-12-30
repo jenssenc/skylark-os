@@ -5,16 +5,19 @@ import { z } from "zod";
 import type { WaitActor, WaitTx } from "./waitlist-authority";
 import type { WaitlistInsight, WaitlistModelImpact, WaitlistModelKey, WaitlistSalePlan } from "./waitlist";
 import type { WaitConversionSelection } from "./postgres-waitlist-order";
+import { waitObservationRevision } from "./postgres-waitlist-observations";
 import { waitId } from "./waitlist-validation";
 import { sumMoney } from "./money";
+import { RENTAL_FULFILLMENT_MODES } from "./contracts";
 
 const invalid = () => new ConflictException("原清单、查货时点和选定方案不一致，请核对原报价");
 const amount = z.number().int().min(1).max(100000);
 const unit = z.object({ itemGroupId: waitId, quantity: amount });
 const portion = unit.extend({ lineId: waitId });
-const original = z.object({ fulfillmentLocationId: waitId, startAt: z.string().datetime({ offset: true }),
+const original = z.object({ fulfillmentLocationId: waitId, returnLocationId: waitId.nullish(), fulfillmentMode: z.enum(RENTAL_FULFILLMENT_MODES),
+  startAt: z.string().datetime({ offset: true }),
   endAt: z.string().datetime({ offset: true }), lines: z.array(portion).min(1).max(100) });
-const proposed = original.extend({ lines: z.array(unit).min(1).max(100), returnLocationId: waitId.nullish() });
+const proposed = original.extend({ lines: z.array(unit).min(1).max(100) });
 export const modelKey = (key: WaitlistModelKey) => JSON.stringify([key.locationId, key.itemGroupId]);
 
 /** 原报价可能合并同行。旧候选没有数量映射时仅呈现两份清单，不能猜某支镜头替了哪一行。 */
@@ -24,10 +27,13 @@ function verifyPortions(requested: WaitlistSalePlan["requested"], selected: Wait
   if (!rows) throw invalid();
   const demand = new Map(requested.map(item => [item.lineId, item.quantity]));
   const offered = new Map<string, number>();
+  const pairs = new Set<string>();
   for (const { itemGroupId, quantity } of selected) offered.set(itemGroupId, (offered.get(itemGroupId) ?? 0) + quantity);
   for (const { lineId, itemGroupId, quantity } of rows) {
     const need = demand.get(lineId), supply = offered.get(itemGroupId);
-    if (!need || !supply || need < quantity || supply < quantity) throw invalid();
+    const pair = JSON.stringify([lineId, itemGroupId]);
+    if (pairs.has(pair) || !need || !supply || need < quantity || supply < quantity) throw invalid();
+    pairs.add(pair);
     demand.set(lineId, need - quantity);
     offered.set(itemGroupId, supply - quantity);
   }
@@ -35,37 +41,98 @@ function verifyPortions(requested: WaitlistSalePlan["requested"], selected: Wait
   return rows;
 }
 
+// 比较原需求和这一次正式报价。同一地点可以改变履约方式，同一型号可同时出现在附件和散租行。
+function planChanges(from: z.infer<typeof original>, to: z.infer<typeof proposed>, portions: unknown,
+  kind: WaitConversionSelection["kind"]) {
+  const allocations = verifyPortions(from.lines, to.lines, portions);
+  const originalReturnLocationId = from.returnLocationId ?? from.fulfillmentLocationId;
+  const returnLocationId = to.returnLocationId ?? to.fulfillmentLocationId;
+  const changes: WaitlistSalePlan["changes"] = [];
+  if (Date.parse(from.startAt) !== Date.parse(to.startAt) || Date.parse(from.endAt) !== Date.parse(to.endAt)) changes.push("reschedule");
+  if (from.fulfillmentLocationId !== to.fulfillmentLocationId) changes.push("pickup");
+  if (originalReturnLocationId !== returnLocationId) changes.push("return");
+  if (from.fulfillmentMode !== to.fulfillmentMode) changes.push("fulfillment");
+  const splitLineIds: string[] | null = allocations ? [] : null;
+  if (allocations) {
+    const lines = new Map(from.lines.map(line => [line.lineId, line]));
+    let substituted = false;
+    for (const portion of allocations) {
+      const line = lines.get(portion.lineId)!;
+      if (portion.itemGroupId !== line.itemGroupId) substituted = true;
+      else if (portion.quantity < line.quantity) splitLineIds!.push(line.lineId);
+    }
+    if (substituted !== (kind === "substitute")) throw invalid();
+  }
+  if (kind === "substitute") changes.push("substitute");
+  return { originalReturnLocationId, returnLocationId, originalFulfillmentMode: from.fulfillmentMode,
+    fulfillmentMode: to.fulfillmentMode, allocations, splitLineIds, changes };
+}
+
 export async function salePlans(tx: WaitTx, actor: WaitActor, chosen: readonly WaitConversionSelection[], base: ReturnType<typeof sql>) {
   const results = new Map<string, WaitlistSalePlan>();
   if (!chosen.length) return results;
+  const kinds = new Map(chosen.map(row => [row.quoteId, row.kind]));
+  // 即便排队时间相同、清单后来改回原样，也必须逐修订核对这次查货是否仍属于当前排队期。
+  const currentQueue = waitObservationRevision({ id: sql`c.id`, customerId: sql`c."customerId"`,
+    revision: sql`c.revision`, snapshot: sql`c.snapshot` });
   const rows = await tx.$queryRaw<Array<{ quoteId: string; demand: unknown; request: unknown; allocations: unknown; deposit: string;
     observedAt: Date; sameQueue: boolean | null }>>(sql`${base}
-    SELECT s."quoteId",v."observedAt",r.snapshot->>'queuedAt'=c.snapshot->>'queuedAt'
-        AND r.snapshot#>'{fields,demand}'=c.snapshot#>'{fields,demand}' AS "sameQueue",
-      CASE WHEN s."intentId" IS NULL THEN v.result->'demand' ELSE r.snapshot#>'{fields,demand}' END AS demand,
+    SELECT s."quoteId",o."observedAt",c.id IS NOT NULL AND ${currentQueue} AS "sameQueue",
+      CASE WHEN s."intentId" IS NULL THEN o.result->'demand' ELSE v.snapshot#>'{fields,demand}' END AS demand,
       s.candidate->'request' AS request,s.candidate->'allocations' AS allocations,q."depositAmount"::text AS deposit
     FROM rental_waitlist_selections s
     LEFT JOIN cohort c ON c.id=s."intentId" AND c."customerId"=s."customerId"
-    JOIN rental_waitlist_observations v ON v."tenantId"=s."tenantId" AND v."workspaceId"=s."workspaceId"
-      AND v.id=s."observationId" AND v."customerId"=s."customerId" AND v."intentId" IS NOT DISTINCT FROM s."intentId"
-      AND v.revision IS NOT DISTINCT FROM s.revision
+    JOIN rental_waitlist_observations o ON o."tenantId"=s."tenantId" AND o."workspaceId"=s."workspaceId"
+      AND o.id=s."observationId" AND o."customerId"=s."customerId" AND o."intentId" IS NOT DISTINCT FROM s."intentId"
+      AND o.revision IS NOT DISTINCT FROM s.revision
     JOIN rental_quotes q ON q."tenantId"=s."tenantId" AND q."workspaceId"=s."workspaceId" AND q.id=s."quoteId"
-    LEFT JOIN rental_waitlist_revisions r ON r."tenantId"=s."tenantId" AND r."workspaceId"=s."workspaceId"
-      AND r."intentId"=s."intentId" AND r.revision=s.revision
+    LEFT JOIN rental_waitlist_revisions v ON v."tenantId"=s."tenantId" AND v."workspaceId"=s."workspaceId"
+      AND v."intentId"=s."intentId" AND v.revision=s.revision
     WHERE s."tenantId"=${actor.tenantId} AND s."workspaceId"=${actor.workspaceId}
       AND s."quoteId" IN (SELECT jsonb_array_elements_text(CAST(${JSON.stringify(chosen.map(row => row.quoteId))} AS JSONB)))`);
   for (const row of rows) {
     const from = original.safeParse(row.demand).data, to = proposed.safeParse(row.request).data;
-    if (!from || !to || results.has(row.quoteId) || !row.deposit || !Number.isFinite(Number(row.deposit))
+    const kind = kinds.get(row.quoteId);
+    if (!kind || !from || !to || results.has(row.quoteId) || !row.deposit || !Number.isFinite(Number(row.deposit))
       || new Set(from.lines.map(l => l.lineId)).size !== from.lines.length) throw invalid();
     results.set(row.quoteId, { observedAt: row.observedAt.toISOString(), sameQueue: row.sameQueue === true,
       originalLocationId: from.fulfillmentLocationId, locationId: to.fulfillmentLocationId,
-      returnLocationId: to.returnLocationId ?? to.fulfillmentLocationId, originalStartAt: from.startAt, originalEndAt: from.endAt,
+      originalStartAt: from.startAt, originalEndAt: from.endAt,
       startAt: to.startAt, endAt: to.endAt, requested: from.lines, selected: to.lines,
-      allocations: verifyPortions(from.lines, to.lines, row.allocations), deposit: sumMoney([Number(row.deposit)]) });
+      ...planChanges(from, to, row.allocations, kind), deposit: sumMoney([Number(row.deposit)]) });
   }
   if (results.size !== chosen.length) throw invalid();
   return results;
+}
+
+/** 只认正式转单当时的逐行换型。多原行落到同一型号时加数量，原订单仍只关联一次。 */
+export function substitutionOrders(trades: WaitlistInsight["trades"]) {
+  const routes = new Map<string, WaitlistInsight["substitutions"][number]>();
+  let unmappedSubstitutionOrders = 0;
+  for (const { orderId, kind, plan, quoteId, cancelled } of trades) {
+    if (!orderId || kind !== "substitute") continue;
+    if (!plan.allocations) { unmappedSubstitutionOrders++; continue; }
+    const requested = new Map(plan.requested.map(line => [line.lineId, line.itemGroupId]));
+    const linked = new Set<string>();
+    for (const part of plan.allocations) {
+      const itemGroupId = requested.get(part.lineId);
+      if (!itemGroupId) throw invalid();
+      if (part.itemGroupId === itemGroupId) continue;
+      const original = { locationId: plan.originalLocationId, itemGroupId };
+      const selected = { locationId: plan.locationId, itemGroupId: part.itemGroupId };
+      const key = JSON.stringify([modelKey(original), modelKey(selected)]);
+      let row = routes.get(key);
+      if (!row) {
+        row = { original, selected, quantity: 0, cancelledQuantity: 0, quoteIds: [], tradeGroups: [] };
+        routes.set(key, row);
+      }
+      row.quantity += part.quantity;
+      if (cancelled) row.cancelledQuantity += part.quantity;
+      if (!linked.has(key)) row.quoteIds.push(quoteId);
+      linked.add(key);
+    }
+  }
+  return { substitutions: [...routes.values()], unmappedSubstitutionOrders };
 }
 
 interface Instant { id: string; locationId: string; lines: unknown; pools: unknown }
@@ -81,7 +148,8 @@ export async function modelImpacts(tx: WaitTx, actor: WaitActor, instant: Return
         registered: 0, converted: 0, conversionRate: null, active: 0, paused: 0, expired: 0, cancelled: 0,
         waitingMissingQuantity: null, inconclusive: 0, recovered: 0, instantSearches: 0, instantShortages: 0,
         affectedOrders: 0, cancelledOrders: 0, cashOrders: 0, intentOrders: 0, instantOrders: 0,
-        original: 0, substitute: 0, reschedule: 0, location: 0 };
+        original: 0, substitute: 0, reschedule: 0, location: 0, tradeGroups: [],
+        adopted: { pickup: 0, return: 0, fulfillment: 0, reschedule: 0, substitute: 0, split: 0, splitUnknown: 0, combined: 0 } };
       rows.set(key, row);
     }
     return row;
@@ -109,7 +177,9 @@ export async function modelImpacts(tx: WaitTx, actor: WaitActor, instant: Return
           continue;
         }
         row.waitingIntentIds.push(intentId);
-        row.waitingMissingQuantity = (row.waitingMissingQuantity ?? 0) + pool.lastMissingQuantity;
+        const total = (row.waitingMissingQuantity ?? 0) + pool.lastMissingQuantity;
+        if (!Number.isSafeInteger(total)) throw invalid();
+        row.waitingMissingQuantity = total;
       }
     }
     byIntent.set(intentId, affected);
@@ -140,6 +210,11 @@ export async function modelImpacts(tx: WaitTx, actor: WaitActor, instant: Return
       if (!trade.orderId) continue;
       row.affectedOrders++;
       row[trade.kind]++;
+      const { changes, splitLineIds } = trade.plan;
+      for (const change of changes) row.adopted[change]++;
+      if (changes.length > 1) row.adopted.combined++;
+      if (splitLineIds?.length) row.adopted.split++;
+      else if (splitLineIds === null && trade.kind === "substitute") row.adopted.splitUnknown++;
       if (trade.source === "instant") row.instantOrders++; else row.intentOrders++;
       if (trade.cancelled) row.cancelledOrders++;
       if (trade.attributedCash !== null) row.cashOrders++;

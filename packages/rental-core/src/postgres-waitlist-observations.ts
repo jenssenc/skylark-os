@@ -23,8 +23,8 @@ export function waitOriginalStockEvidence(result: Sql, observedAt: Sql, demand: 
       AND jsonb_typeof(part->'reason')='string' AND length(part->>'reason')>0
       AND EXISTS (SELECT 1 FROM jsonb_array_elements(${requested}) line WHERE line->>'lineId'=part->>'lineId')
       AND (NOT (part ? 'lineIds') OR (jsonb_typeof(part->'lineIds')='array' AND jsonb_array_length(${array(sql`part->'lineIds'`)})>0
-        AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements(${array(sql`part->'lineIds'`)}) id
-          WHERE NOT EXISTS (SELECT 1 FROM jsonb_array_elements(${requested}) line WHERE line->'lineId'=id))))
+        AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements(${array(sql`part->'lineIds'`)}) AS affected(line_id)
+          WHERE NOT EXISTS (SELECT 1 FROM jsonb_array_elements(${requested}) line WHERE line->'lineId'=affected.line_id))))
       AND CASE WHEN NOT (part ? 'missingQuantity') THEN TRUE WHEN jsonb_typeof(part->'missingQuantity')='number'
         THEN (part->>'missingQuantity')::numeric BETWEEN 1 AND 9007199254740991
           AND trunc((part->>'missingQuantity')::numeric)=(part->>'missingQuantity')::numeric ELSE FALSE END) IS NOT TRUE)
@@ -47,7 +47,7 @@ function waitObservationIdentity(scope: WaitScope, target: Target, at: Sql) {
     AND o."customerId"=${target.customerId} AND o.revision<=${target.revision} AND o."observedAt"<=${at}`;
 }
 /** 相同清单、截止和排队时点才可跨联系偏好修订沿用。时间始终取原观察，不取通知确认或当前时间。 */
-function waitObservationRevision(target: Target) {
+export function waitObservationRevision(target: Target) {
   return sql`o.source IN ('personal','delegated','preview') AND v."occurredAt"<=o."observedAt" AND v.snapshot->>'status'='active'
       AND v.snapshot->>'queuedAt'=${target.snapshot}->>'queuedAt' AND v.snapshot->>'expiresAt'=${target.snapshot}->>'expiresAt'
       AND v.snapshot#>'{fields,demand}'=${target.snapshot}#>'{fields,demand}'
@@ -85,7 +85,9 @@ export function waitMatchObservationSource(scope: WaitScope, target: Target, at:
     AND o.result->>'observedAt'=to_char(o."observedAt",'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
     AND o.result->>'status' IN ('available','shortage','unsupported','restricted','unavailable','incomplete')
     AND jsonb_typeof(o.result->'complete')='boolean' AND jsonb_typeof(o.result->'reasons')='array'
-    AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements(${array(sql`o.result->'reasons'`)}) reason WHERE jsonb_typeof(reason)<>'string')
+    -- 显式限定数组元素，避免被外层修订表的 reason 文本列遮蔽。
+    AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements(${array(sql`o.result->'reasons'`)}) AS reasons(item)
+      WHERE jsonb_typeof(reasons.item)<>'string')
     AND (o.result->>'observationScope'='demand' OR (NOT (o.result ? 'observationScope')
       AND (o.result->'complete'='true'::jsonb OR (${legacyInventory})
         OR ${waitOriginalStockEvidence(sql`o.result`, sql`o."observedAt"`, demand)})))`;

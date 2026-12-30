@@ -1,6 +1,6 @@
 /** 缺货成交。查货不登记、不锁货。候选只定位完整方案，必须经本人重新报价、确认并走原建单。 */
 import type { ClientCreateQuoteRequest } from "./client-contracts";
-import type { WaitlistModelAnalysis, WaitlistSalePlan } from "./waitlist-operating-insight";
+import type { WaitlistModelAnalysis, WaitlistSalePlan, WaitlistTradeGroup } from "./waitlist-operating-insight";
 export type * from "./waitlist-operating-insight";
 import type { RentalCurrency, RentalFulfillmentMode, RentalPricingUnit, RentalQuoteServiceSnapshot, RentalWaitlistPolicy } from "./contracts";
 
@@ -224,10 +224,7 @@ export interface WaitlistConversionPage {
 export interface WaitlistInsight extends WaitlistModelAnalysis {
   period: WaitlistPeriod;
   timeZone: string;
-  groups: Array<{ source: "instant" | "intent"; currency: RentalCurrency; taxRate: number; quotes: number; quoted: number;
-    orders: number; ordered: number | null; cancelled: number; cancelledAmount: number | null;
-    /** 未撤单只看原成交。已核净现金按有归属的原流水单独统计，包括撤单后的实退。 */
-    retainedOrders: number; retainedAmount: number | null; cashOrders: number; attributedCash: number | null }>;
+  groups: WaitlistTradeGroup[];
   demands: Array<{ intentId: string; locationId: string; status: WaitlistStatus; revision: number; requestedAt: string; lastCheckedAt: string | null;
     missingAt: string | null; recoveredAt: string | null; expectedAt: string | null; lines: number;
     /** 仅还原同一排队清单末次缺件观察。无原件不按当前商品补单位，不推定其余行有货。 */

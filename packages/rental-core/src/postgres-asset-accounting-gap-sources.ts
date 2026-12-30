@@ -207,7 +207,7 @@ async function deliveryRows(tx: RentalCoreFactTransaction, scope: Scope, selecti
       AND (a.metadata->>'reservationId' IS NULL OR r.id=a.metadata->>'reservationId')
     ${pool}
     LEFT JOIN rental_order_lines line ON line.id=a."orderLineId" AND line."orderId"=a."orderId"
-      AND line."itemGroupId"=a."itemGroupId" AND line."inventoryMode"=${serial ? "serialized" : "quantity"}
+      AND line."itemGroupId"=a."itemGroupId" AND line."inventoryMode"=${serial ? sql`'serialized'` : sql`'quantity'`}
     LEFT JOIN rental_allocations origin ON origin.id=a.metadata#>>'{pickupReceipt,sourceAllocationId}'
       AND origin."orderId"=a."orderId" AND origin."orderLineId"=a."orderLineId" AND origin."itemGroupId"=a."itemGroupId"
       AND origin."assetId" IS NOT DISTINCT FROM a."assetId"
