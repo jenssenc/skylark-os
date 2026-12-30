@@ -40,8 +40,7 @@ export const CRM_MIGRATIONS = [
   { id: "crm.matter-continuations", file: "migrations/007-matter-continuations.sql", sha256: "9aa63110abb3c1bb04966a253e9a624a6e2a1ecfa2950453447108f28fc8375d" },
   { id: "crm.matter-fulfillment", file: "migrations/008-matter-fulfillment.sql", sha256: "349b5247e88e279fca8470700e2550ec116b4c278153d69bdee47e74be506e9c" },
   { id: "crm.matter-task-reviews", file: "migrations/009-matter-task-reviews.sql", sha256: "806cb6dee097baf009bad4e83430c8076fe61f1f625b705024454521005b4c64" },
-  { id: "crm.matter-waiting-dispositions", file: "migrations/010-matter-waiting-dispositions.sql", sha256: "8427df917141f43c85a5cf93f0992dbfc911e985cfec9e612998edce13ef70b1" },
-  { id: "crm.matter-reply-confirmations", file: "migrations/011-matter-reply-confirmations.sql", sha256: "8dad1f091cbcad84bdb8dfdc1136388245c681081377254ffe34c55b0d08c1d2" }
+  { id: "crm.matter-waiting-dispositions", file: "migrations/010-matter-waiting-dispositions.sql", sha256: "8427df917141f43c85a5cf93f0992dbfc911e985cfec9e612998edce13ef70b1" }
 ];
 const modules = ["agent-step-native", "agent-run-contracts", "agent-run-native", "agent-task-contracts", "agent-task-native", "agent-goal-boundary", "agent-goal-contracts", "agent-goal-platform", "agent-goal-postgres", "agent-goal-service", "agent-goal-http", "contracts", "contract-values", "ports", "service", "server", "manifest", "http", "nest", "openapi", "postgres", "platform-host", "package", "metadata",
   "ai", "ai-research-contracts", "ai-research-input", "ai-research-postgres", "ai-research-native", "ai-research-platform",
@@ -87,7 +86,7 @@ const modules = ["agent-step-native", "agent-run-contracts", "agent-run-native",
   "timeline-contracts", "timeline-service", "timeline-postgres", "timeline-platform", "timeline-http", "manual-activity-contracts", "manual-activity-service", "manual-activity-postgres", "manual-activity-http",
   "customer-task-contracts", "customer-task-service", "customer-task-postgres", "customer-task-http",
   "customer-matter-contracts", "customer-matter-service", "customer-matter-postgres", "customer-matter-marketing", "customer-matter-records", "customer-matter-http",
-  "customer-matter-business-contracts", "customer-matter-business", "customer-matter-continuation", "customer-matter-fulfillment", "customer-matter-task-review", "customer-matter-waiting", "customer-matter-reply-confirmation",
+  "customer-matter-business-contracts", "customer-matter-business", "customer-matter-continuation", "customer-matter-fulfillment", "customer-matter-task-review", "customer-matter-waiting",
   "task-reminder-schedule", "task-reminder-postgres", "task-reminder-contracts", "task-reminder-http",
   "customer-history-contracts", "customer-history-service", "customer-history-postgres", "customer-history-http",
   "lead-conversion-contracts", "lead-conversion-service", "lead-conversion-postgres", "lead-conversion-http", "data-plan", "platform-data-port", "collaboration", "collaboration-services",
