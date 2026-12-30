@@ -30,9 +30,16 @@ function common(call: Call) {
     original: (operationId: string) => call<RentalCycleOriginal>("/operations/" + encodeURIComponent(operationId))
   };
 }
+/** 企业门户与客户 SDK 复用同一个账单查询；只允许企业授权入口返回原付款单投影。 */
+function enterpriseBills(call: Call, input: RentalEnterpriseCycleBillQuery) {
+  return call<RentalEnterpriseCycleBillPage>("/enterprise/bills", input);
+}
+export function readEnterpriseCycleBills(post: <T>(path: string, body: unknown) => Promise<T>, input: RentalEnterpriseCycleBillQuery) {
+  return enterpriseBills((path, body) => post("/cycles" + path, body), input);
+}
 function personal(call: Call) {
   return { ...common(call), bills: (input: RentalCycleBillQuery={})=>call<RentalCycleBillPage>("/bills",input),
-    enterpriseBills: (input:RentalEnterpriseCycleBillQuery)=>call<RentalEnterpriseCycleBillPage>("/enterprise/bills",input),
+    enterpriseBills: (input:RentalEnterpriseCycleBillQuery)=>enterpriseBills(call,input),
     confirm: (input: RentalCycleConfirmInput) => call<RentalCycleReceipt>("/confirm", input, input.operationId),
     renewal: (query: RentalCycleRenewalQuery) => call<RentalCycleRenewalPreview>("/renewal", query),
     renew: (input: RentalCycleRenewalInput) => call<RentalCycleReceipt>("/renew", input, input.operationId) };
