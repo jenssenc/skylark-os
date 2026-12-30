@@ -36,6 +36,8 @@
 - `executeFastPath` 仅允许 `read` 和 `simulate`。以前使用它保存草稿的调用方须迁移到 `draft_path`。缺少原事务或收据读口时关闭新保存。`commit_path` 仍负责正式提交。结果未知时只用原键和登记的读取能力核对，停新后按当前读权恢复。
 - 历史草稿和正式收据沿同一登记逐跳核当前范围与读权，单笔在读前和返回前核对，批量在交付前再核。停新不要求恢复写入配置。只按原键调用原登记的直接读口，后续只读声明用于核权，不额外派发。
 
+选用平台 Core 宿主时，`createPublicAiTaskMeasuredRunnerPorts` 的 `capabilities` 可直接传 `TaskCoreCapabilities`：`configuration` 取自同一应用的 `aiConfiguration`，`binding`、`source` 取自原任务，另传就绪读口、适用的草稿与动作参加者。工厂调用 `bindTaskRuntime`，不经 HTTP 配置投影。跨 Core 时，`actions.assertActionEvidence` 返回原 `{ evidenceRef, mapping }`，`actions.collaboration` 传同版协作服务，宿主将二者绑定成通道所需的原证据。缺必要接点时仅停相关新写，独立原读权保留。也可沿用已绑定的 `capabilities`；不选 Core 时省略。
+
 **在原 Runner 保存草稿**
 
 1. 在 [createPublicAiTaskMeasuredRunnerPorts](src/task-measured-effects.ts) 的 `capabilities` 传入服务端登记、模板、当前权限、配置及 `drafts`。用准确版本关联 `draft_prepare` 节点与原工具。工具沿用 `operation: 'idempotent'` 和 `commitWithResult: true`，只在传入的事务写入。已登记的草稿缺少匹配计划或正式接点时拒绝执行。

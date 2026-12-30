@@ -6,6 +6,8 @@
 
 [对象参加者](objects.ts) → [版本化关系](mappings.ts) → [协作引用](runs.ts) → [受权观察与原恢复](runtime.ts) → [HTTP](http.ts)。宿主提供双方正式清单、事件、动作版本及 `CollaborationObjectParticipant.withObject`；回调在同一原事务核当前租户、成员、Core、对象、字段与容器范围，并在返回前复核。静态登记和映射历史都不是授权。
 
+已登记协作定义的服务向[所选宿主](../../../../platform-core-host/src/platform-core-ai-configuration.ts)提供 `bindMappingIn(tx, principal, original)`。原动作权威给出已选关系，服务共用映射保存的租户锁，限制 `withPair` 只能服务本事务、本人与原双方。调用方仍须锁定唯一生效版本，并把业务写入放在双方授权回调内。空目录不提供该接点，读取历史收据不借用该执行权。
+
 关系建立、修正和停用使用 `operationId + expectedRevision`。同键异内容拒绝；修正同时检查旧双方当前处置权和新双方处置权。映射版本不可变，已经采用的协作目标保持原版本。一个来源无有效关系或有多个有效关系时进入待人工，不能猜测客户；人工选定只允许尚未派发且当前唯一的关系。容器类型来自 Core 声明，不能把经营空间、门店或组织视为同一种范围。
 
 交办前可在原工作来源选择一条记录，用 `POST /platform/collaboration/mappings/candidate` 核对双方当前获权资料。返回的 `unverified_candidate` 仅供人工审阅。确认时向原保存接口携带 `candidateId`、双方版本、依据和原操作号。服务在同一事务重核本人、双方关联权、原投影和来源尚无有效关联，只有通过后才从修订 0 建立正式关系。失应答沿原业务关联页核对。

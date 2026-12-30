@@ -2,10 +2,15 @@
  * executors own real tool calls; models use the same Gateway and its original
  * dispatch records. Nothing here registers HTTP or starts a provider. */
 import type { Prisma } from '@prisma/client';
+import type { CoreScopeReference } from '@rental-os/core-contracts';
+import type { CoreAiConversationBinding } from '@rental-os/core-contracts/ai';
+import type { CollaborationMapping } from '@rental-os/core-contracts/collaboration';
+import type { PlatformCollaborationRuntime } from '@rental-os/platform-server/collaboration';
 import type { AiTaskRunnerPlan, AiTaskRunnerStepPlan } from '@rental-os/platform-server/ai-runtime';
 import { requestFingerprint } from '@rental-os/platform-contracts/request-fingerprint';
 import { isStrictAiTaskTransactionBoundary } from './task-transactions';
 import { createCapabilityExecutionCoordinator, type CapabilityExecutionPorts, type DraftExecutionPort, type DraftReceipt, type RuntimeCapabilityRef, type RuntimePrincipalSnapshot } from './runtime/capability-execution-channel';
+import { CROSS_CORE_MAPPING_CHECKPOINT } from './runtime/cross-core-candidate-link';
 import { createApprovedCommitDispatcher, type ApprovedCommitStep, type OriginalCommitOperationReference } from './runtime/goal-delivery-coordinator';
 import { createPrismaOriginalCommitOperationSource, type CoreOriginalCommitReceiptPort,
   type PrismaOriginalCommitOperationPorts } from './runtime/prisma-commit-operation-authority';
@@ -31,6 +36,28 @@ export type { AiTaskRunnerObservedResult } from './runtime/runner/task-observed-
 
 type Resources = Omit<Parameters<typeof createPublicAiTaskRunnerResources>[0], 'tasks' | 'bindEffectEvidence'>;
 type DispatcherPorts = Parameters<typeof createApprovedCommitDispatcher>[0];
+type TaskCapabilities = CapabilityExecutionPorts<Prisma.TransactionClient>;
+type BoundCapabilities = Pick<TaskCapabilities, 'registeredCapabilities' | 'preset' | 'readCurrentPrincipal'
+  | 'readCurrentTenantConfig' | 'assertActionEvidence'>;
+
+/** Structural input from the selected Core host. Bind the original task here,
+ * without loading a host package or installing a second execution path. */
+export type TaskCoreCapabilities = Omit<TaskCapabilities, keyof BoundCapabilities> & {
+  configuration: {
+    bindTaskRuntime(binding: CoreAiConversationBinding, source: TaskCoreCapabilities['source'],
+      actions?: TaskCoreCapabilities['actions']): BoundCapabilities;
+  };
+  binding: CoreAiConversationBinding;
+  source: {
+    readBindingIn(tx: Prisma.TransactionClient): Promise<unknown>;
+    readScopeIn(tx: Prisma.TransactionClient, binding: CoreAiConversationBinding): Promise<{ scope: CoreScopeReference; workspaceId?: string }>;
+  };
+  actions?: {
+    assertActionEvidence(...args: Parameters<NonNullable<TaskCapabilities['assertActionEvidence']>>):
+      Promise<void | { evidenceRef: string; mapping: CollaborationMapping }>;
+    collaboration?: Pick<PlatformCollaborationRuntime<Prisma.TransactionClient>, 'bindMappingIn'>;
+  };
+};
 
 /** An exact installed commit capability's original input and receipt readers.
  * No second writer: the registered commitWithResult tool consumes this basis. */
@@ -64,7 +91,7 @@ export function createPublicAiTaskMeasuredRunnerPorts<Answer = TaskInputAnswer>(
    * executor enforces object/field access and the supplied projectionPolicy.
    * For checkpoints or approval provide readFastInput and assertActionEvidence;
    * neither may execute the tool. Unregistered tools retain their own route. */
-  capabilities?: CapabilityExecutionPorts<Prisma.TransactionClient>;
+  capabilities?: TaskCapabilities | TaskCoreCapabilities;
   /** Explicit formal-commit selection. Missing original input, C05, Core
    * receipts or same-Native control/read authority never becomes an executor. */
   commits?: TaskApprovedCommitConfiguration;
@@ -81,15 +108,35 @@ export function createPublicAiTaskMeasuredRunnerPorts<Answer = TaskInputAnswer>(
     || input.invocations && typeof input.dispatchEvidence?.readDispatch !== 'function')
     throw new AiTaskExecutionBudgetError('AI_RESOURCE_UNAVAILABLE');
   const { db, scopes, transactions, controlResourceOrigin, monotonic, dispatchEvidence } = input;
+  const selection = input.capabilities;
+  // An already bound host may have its own private configuration field. Only
+  // the unbound form delegates the exact Task to the selected Core service.
+  const core = selection && !('registeredCapabilities' in selection) ? selection : undefined;
+  const configuredChannel = selection && ('registeredCapabilities' in selection ? selection
+    : selection.configuration?.bindTaskRuntime?.(selection.binding, selection.source, selection.actions));
+  if (selection && !configuredChannel) throw new AiTaskExecutionBudgetError('AI_RESOURCE_UNAVAILABLE');
+  const capabilityKey = (item: RuntimeCapabilityRef) => JSON.stringify([item.id, item.version]);
+  const declared = configuredChannel?.registeredCapabilities.filter(item => item.coreId === configuredChannel.preset.coreId) ?? [];
+  const presetApprovals = new Set(configuredChannel?.preset.requireApprovalFor.map(capabilityKey));
+  // Static gaps stop only the affected writes before work/preparation charges.
+  // Current decisions, mapping versions and both ACLs still belong to the Native.
+  const incompleteWrites = new Set(declared.filter(item => {
+    if (item.effectLevel !== 'draft' && item.effectLevel !== 'commit') return false;
+    if (core && item.preconditions.includes(CROSS_CORE_MAPPING_CHECKPOINT)
+      && typeof core.actions?.collaboration?.bindMappingIn !== 'function') return true;
+    const guarded = item.effectLevel === 'commit' || item.preconditions.length > 0
+      || item.approvalPolicy !== 'none' || presetApprovals.has(capabilityKey(item));
+    return guarded && typeof configuredChannel?.assertActionEvidence !== 'function';
+  }).map(item => JSON.stringify([item.tool.code, item.tool.version])));
   const draftReads = new Map<string, DraftExecutionPort<Prisma.TransactionClient>['readReceiptIn']>();
   const installedDrafts: DraftExecutionPort<Prisma.TransactionClient>[] = [], draftKeys = new Set<string>();
-  for (const port of input.capabilities?.drafts ?? []) {
-    const capability = port?.capability, configured = input.capabilities!;
-    const matches = configured.registeredCapabilities.filter(item => item.coreId === configured.preset.coreId
-      && item.id === capability?.id && item.version === capability.version);
-    const key = JSON.stringify([capability?.id, capability?.version]);
+  for (const port of selection?.drafts ?? []) {
+    const capability = port?.capability;
+    if (!capability) throw new AiTaskExecutionBudgetError('AI_RESOURCE_UNAVAILABLE');
+    const matches = declared.filter(item => item.id === capability.id && item.version === capability.version);
+    const key = capabilityKey(capability);
     if (matches.length !== 1 || matches[0].effectLevel !== 'draft'
-      || !matches[0].id.startsWith(configured.preset.coreId + '.') || draftKeys.has(key))
+      || !matches[0].id.startsWith(matches[0].coreId + '.') || draftKeys.has(key))
       throw new AiTaskExecutionBudgetError('AI_RESOURCE_UNAVAILABLE');
     draftKeys.add(key);
     const readInputIn = typeof port.readInputIn === 'function' ? port.readInputIn.bind(port) : undefined,
@@ -100,13 +147,12 @@ export function createPublicAiTaskMeasuredRunnerPorts<Answer = TaskInputAnswer>(
     if (readInputIn && readReceiptIn) installedDrafts.push({ capability: { id: capability.id, version: capability.version },
       readInputIn, readReceiptIn });
   }
-  const configuredChannel = input.capabilities;
   const readPrincipal = typeof configuredChannel?.readCurrentPrincipal === 'function'
     ? configuredChannel.readCurrentPrincipal.bind(configuredChannel) : undefined;
   const readTenant = typeof configuredChannel?.readCurrentTenantConfig === 'function'
     ? configuredChannel.readCurrentTenantConfig.bind(configuredChannel) : undefined;
-  const readHost = typeof configuredChannel?.readHostReadiness === 'function'
-    ? configuredChannel.readHostReadiness.bind(configuredChannel) : undefined;
+  const readHost = typeof selection?.readHostReadiness === 'function'
+    ? selection.readHostReadiness.bind(selection) : undefined;
   // Bind once for both channels. New work requires every port; original reads
   // use only current identity, never a fabricated tenant policy or readiness.
   const unavailable = () => { throw new AiTaskExecutionBudgetError('AI_RESOURCE_UNAVAILABLE'); };
@@ -117,27 +163,23 @@ export function createPublicAiTaskMeasuredRunnerPorts<Answer = TaskInputAnswer>(
   const channel = configuredChannel && createCapabilityExecutionCoordinator({
     registeredCapabilities: configuredChannel.registeredCapabilities, preset: configuredChannel.preset, drafts: installedDrafts,
     ...readers,
-    readFastInput: configuredChannel.readFastInput?.bind(configuredChannel),
+    readFastInput: selection?.readFastInput?.bind(selection),
     assertActionEvidence: configuredChannel.assertActionEvidence?.bind(configuredChannel),
-    withCommitTransaction: configuredChannel.withCommitTransaction?.bind(configuredChannel),
-    isUncertainCommitError: configuredChannel.isUncertainCommitError?.bind(configuredChannel),
-    maxFastPathConcurrent: configuredChannel.maxFastPathConcurrent });
+    withCommitTransaction: selection?.withCommitTransaction?.bind(selection),
+    isUncertainCommitError: selection?.isUncertainCommitError?.bind(selection),
+    maxFastPathConcurrent: selection?.maxFastPathConcurrent });
   let commits: TaskCommitExecution | undefined;
-  const declaredCommitTools = new Set((input.capabilities?.registeredCapabilities ?? [])
-    .filter(item => item.coreId === input.capabilities!.preset.coreId && item.effectLevel === 'commit')
+  const declaredCommitTools = new Set(declared.filter(item => item.effectLevel === 'commit')
     .map(item => JSON.stringify([item.tool.code, item.tool.version])));
-  const declaredTools = new Set((input.capabilities?.registeredCapabilities ?? [])
-    .filter(item => item.coreId === input.capabilities!.preset.coreId)
-    .map(item => JSON.stringify([item.tool.code, item.tool.version])));
-  const capabilityKey = (item: RuntimeCapabilityRef) => JSON.stringify([item.id, item.version]);
-  const declaredReads = new Set((configuredChannel?.registeredCapabilities ?? [])
-    .filter(item => item.coreId === configuredChannel!.preset.coreId && (item.effectLevel === 'read' || item.effectLevel === 'simulate'))
+  const declaredTools = new Set(declared.map(item => JSON.stringify([item.tool.code, item.tool.version])));
+  const declaredReads = new Set(declared.filter(item => item.effectLevel === 'read' || item.effectLevel === 'simulate')
     .map(capabilityKey));
   const assertEffectAdmission = (steps: readonly AiTaskRunnerStepPlan[], goal?: AiTaskRunnerPlan['goalPlan']) => {
     const graph = goal?.graph;
     const nodes = graph && new Map(graph.nodes.map(node => [node.id, node]));
     for (const [index, step] of steps.entries()) {
-      if ((!readPrincipal || !readTenant || !readHost) && declaredTools.has(JSON.stringify([step.toolCode, step.toolVersion])))
+      const tool = JSON.stringify([step.toolCode, step.toolVersion]);
+      if (incompleteWrites.has(tool) || (!readPrincipal || !readTenant || !readHost) && declaredTools.has(tool))
         throw new AiTaskExecutionBudgetError('AI_RESOURCE_UNAVAILABLE');
       // Match in both directions: a plan cannot relabel a registered read or
       // point that capability at an ordinary tool to bypass its restrictions.
@@ -150,7 +192,7 @@ export function createPublicAiTaskMeasuredRunnerPorts<Answer = TaskInputAnswer>(
       }
       channel?.draftForTool(step.toolCode, step.toolVersion);
       const selected = commits?.forTool(step.toolCode, step.toolVersion);
-      if (!selected && declaredCommitTools.has(JSON.stringify([step.toolCode, step.toolVersion])))
+      if (!selected && declaredCommitTools.has(tool))
         throw new AiTaskExecutionBudgetError('AI_RESOURCE_UNAVAILABLE');
     }
   };
@@ -196,7 +238,7 @@ export function createPublicAiTaskMeasuredRunnerPorts<Answer = TaskInputAnswer>(
       coreReceipts?: CoreOriginalCommitReceiptPort<Prisma.InputJsonValue> }>();
     for (const port of configured.ports) {
       if (!port?.capability) throw new AiTaskExecutionBudgetError('AI_RESOURCE_UNAVAILABLE');
-      const matches = input.capabilities!.registeredCapabilities.filter(item => item.id === port.capability.id
+      const matches = declared.filter(item => item.id === port.capability.id
         && item.version === port.capability.version);
       const descriptor = matches[0], receipts = port.coreReceipts;
       if (matches.length !== 1 || descriptor.effectLevel !== 'commit' || !descriptor.reconcileRead)

@@ -11,6 +11,8 @@ import { ChangeCoreAiTenantConfigurationSchema, CoreAiPresetReferenceSchema, Cor
   CoreAiCapabilityReferenceSchema, type CoreAiCapabilityReference, type CoreAiTenantConfiguration,
   type CoreAiReadWatchConfiguration } from "@rental-os/core-contracts/ai";
 import type { SystemUserRow } from "@rental-os/platform-contracts";
+import type { CollaborationMapping } from "@rental-os/core-contracts/collaboration";
+import type { PlatformCollaborationRuntime } from "@rental-os/platform-server/collaboration";
 import type { AiExecutionContext } from "@rental-os/platform-contracts/ai-gateway";
 import { requestFingerprint } from "@rental-os/platform-contracts/request-fingerprint";
 import { PlatformPrincipalAuthority, isDelegatedOperatorRead, type PlatformPrincipalLease } from "@rental-os/platform-server/principal";
@@ -35,6 +37,15 @@ const templateKey = (ref: CoreAiPresetReference) => `${ref.presetId}@${ref.templ
 export interface CoreAiTaskRuntimeSource<Tx> {
   readBindingIn(transaction: Tx): Promise<unknown>;
   readScopeIn(transaction: Tx, binding: CoreAiConversationBinding): Promise<{ scope: CoreScopeReference; workspaceId?: string }>;
+}
+
+/** The owner reopens the approved payload and checkpoints. Keep its full action
+ * context without introducing a dependency on an optional execution runtime. */
+export interface CoreAiTaskActionSource<Tx extends PlatformCoreTransaction, Action> {
+  assertActionEvidence(context: Action, transaction?: Tx): Promise<void | {
+    evidenceRef: string; mapping: CollaborationMapping;
+  }>;
+  collaboration?: Pick<PlatformCollaborationRuntime<Tx>, "bindMappingIn">;
 }
 
 /** The member catalogue carries no per-action scope overrides. Each declared
@@ -219,7 +230,8 @@ export function composePlatformCoreAiConfiguration<Tx extends PlatformCoreTransa
   /** Schema-free metadata from the installed exact contribution. Every live
    * read reopens the original binding and current member; no execution ticket,
    * business callback, scope inference or optional AI dependency is introduced. */
-  const bindTaskRuntime = (value: unknown, source: CoreAiTaskRuntimeSource<Tx>) => {
+  const bindTaskRuntime = <Action = unknown>(value: unknown, source: CoreAiTaskRuntimeSource<Tx>,
+    actions?: CoreAiTaskActionSource<Tx, Action>) => {
     const binding = CoreAiConversationBindingSchema.parse(value);
     const reference = { coreId: binding.coreId, presetId: binding.presetId, templateVersion: binding.templateVersion };
     const selected = definition(reference);
@@ -227,6 +239,8 @@ export function composePlatformCoreAiConfiguration<Tx extends PlatformCoreTransa
       || typeof source.readScopeIn !== "function") throw unavailable();
     const readBinding = source.readBindingIn.bind(source), readScope = source.readScopeIn.bind(source);
     const bindingHash = requestFingerprint(binding);
+    const assertEvidence = actions?.assertActionEvidence?.bind(actions);
+    const bindMapping = actions?.collaboration?.bindMappingIn?.bind(actions.collaboration);
     const declaredPermissions = [...new Set([...selected.preset.permissions, ...selected.capabilities.flatMap(item => item.permissions)])];
     const memberFingerprint = (member: MemberContext["initial"]) => requestFingerprint({ id: member.id,
       roles: [...member.roleIds].sort(), permissions: declaredPermissions.filter(member.permitted) });
@@ -254,6 +268,22 @@ export function composePlatformCoreAiConfiguration<Tx extends PlatformCoreTransa
       capabilities: selected.capabilities.map(ref), requireApprovalFor: selected.preset.requireApprovalFor.map(ref) };
     return Object.freeze({
       registeredCapabilities: Object.freeze(descriptors.map(descriptor => Object.freeze(descriptor))), preset: Object.freeze(preset),
+      ...(assertEvidence && { async assertActionEvidence(context: Action, tx?: Tx) {
+        if (tx !== undefined) requireNative(tx);
+        const original = await assertEvidence(context, tx);
+        if (original === undefined) return;
+        if (!tx || !bindMapping || !original?.evidenceRef || original.mapping?.target?.coreId !== binding.coreId) return;
+        const { evidenceRef, mapping } = structuredClone(original);
+        const actor = principals.current();
+        if (actor.tenantId !== binding.tenantId || actor.subjectId !== binding.subjectId || actor.audience !== binding.audience) throw denied();
+        await verifyBinding(tx);
+        const bound = await bindMapping(tx, actor, mapping);
+        if (!bound) return;
+        const definition = bound.registry.resolve(mapping.definitionId, mapping.definitionVersion);
+        if (!definition || [definition.source, definition.target].some(side =>
+          input.catalogue.registrations.get(side.coreId)?.manifest.version !== side.implementationVersion)) return;
+        return { ...bound, evidenceRef };
+      } }),
       readCurrentPrincipal: (tx?: Tx) => read(tx, async (native, context) => {
         const observed = await readScope(native, Object.freeze({ ...binding })), scope = CoreScopeReferenceSchema.parse(observed.scope);
         if (scope.tenantId !== binding.tenantId || scope.coreId !== binding.coreId

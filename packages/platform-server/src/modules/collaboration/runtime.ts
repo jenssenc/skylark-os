@@ -1,12 +1,13 @@
 /** 受权关联与协作观察。运行/恢复委托给同一02 runtime，不建立worker或第二份结果账。 */
 import { ForbiddenException, NotFoundException } from "@nestjs/common";
-import { registerCoreCollaborations, CollaborationIdSchema, CollaborationRunSchema,
+import { registerCoreCollaborations, CollaborationIdSchema, CollaborationMappingSchema, CollaborationRunSchema,
   type CollaborationDefinition, type CollaborationObjectParticipant, type CollaborationRegistry, type CollaborationRun } from "@rental-os/core-contracts/collaboration";
 import { registerCoreEvents } from "@rental-os/core-contracts/events";
 import { registerCoreAutomationActions, type AutomationActionInvocation, type AutomationObservationPurpose } from "@rental-os/core-contracts/automation";
-import type { SystemUserRow } from "@rental-os/platform-contracts";
+import type { PlatformPrincipal, SystemUserRow } from "@rental-os/platform-contracts";
+import { requestFingerprint } from "@rental-os/platform-contracts/request-fingerprint";
 import { PlatformAutomationManagementAuthority, type AutomationIdentityTransaction } from "../automation/authority";
-import { AUTOMATION_TRANSACTION_OPTIONS, parseAutomationJson, readAutomationVersion,
+import { AUTOMATION_TRANSACTION_OPTIONS, assertAutomationTransaction, parseAutomationJson, readAutomationVersion,
   type AutomationDatabase, type StoredAutomationExecution } from "../automation/store";
 import type { PlatformPrincipalAuthority } from "../platform/platform-principal.authority";
 import type { PlatformAutomationRuntime } from "../automation/runtime";
@@ -82,7 +83,44 @@ export function createPlatformCollaboration<Tx extends AutomationIdentityTransac
     // 原服务再次核当前身份/对象，未知不得走resume，新动作不借reconcile放行。
     return action === "reconcile" ? options.automation.rules.reconcile(selected.executionId) : options.automation.controls.resume(selected.executionId);
   };
+  /** 绑定原动作选定的关系，不查最新关系来补缺。调用者在同一事务核唯一生效版本，
+   * 必须把原业务回调交给 withPair；此接点不执行动作，也不授予映射管理权。 */
+  const bindMappingIn = async (tx: Tx, principal: PlatformPrincipal, original: unknown) => {
+    assertAutomationTransaction(tx);
+    const parsed = CollaborationMappingSchema.safeParse(original), cores = options.cores;
+    if (!cores || !parsed.success || !parsed.data.active) return;
+    const { id, revision, tenantId, definitionId, definitionVersion, source, target } = parsed.data;
+    const definition = registry.resolve(definitionId, definitionVersion);
+    if (!definition || definition.source.coreId !== source.coreId || definition.target.coreId !== target.coreId) return;
+    const denied = () => new ForbiddenException("当前主体无权使用原协作关系");
+    if (principal.audience !== "operator" || principal.tenantId !== tenantId) throw denied();
+    // 与 mappings.save 共用租户父锁，先于 uniqueActiveSource，避免仅锁已有行时并发新增同源关系。
+    const lease = await options.principals.lock(tx, principal, tenantId);
+    const member = actor(lease.user);
+    if (lease.user.isSaasAdmin || member.tenantId !== tenantId || member.userId !== principal.subjectId) throw denied();
+    const assertCurrent = async () => {
+      const user = await lease.revalidate();
+      if (user.isSaasAdmin || user.id !== member.userId || user.tenantId !== tenantId) throw denied();
+      await cores.assertDefinition(tx, user, structuredClone(definition), "business");
+    };
+    const pair = { source, target };
+    const scoped: Pick<CollaborationObjects<Tx>, "withPair"> = {
+      async withPair(native, selected, caller, references, purpose, intent, work, fields) {
+        if (native !== tx || purpose !== "business" || intent !== "execute" || !fields
+          || caller.audience !== member.audience || caller.tenantId !== tenantId || caller.userId !== member.userId
+          || requestFingerprint(selected) !== requestFingerprint(definition)
+          || requestFingerprint(references) !== requestFingerprint(pair)) throw denied();
+        await assertCurrent();
+        const result = await objects.withPair(tx, definition, member, pair, "business", "execute", work, true);
+        await assertCurrent();
+        return result;
+      }
+    };
+    return { registry, objects: scoped, mapping: { definitionId, definitionVersion, mappingId: id,
+      mappingRevision: revision, sourceRef: structuredClone(source), targetRef: structuredClone(target) } };
+  };
   return { mappings, runs,
+    ...(options.cores && registry.entries.length > 0 && { bindMappingIn }),
     catalog: () => run(async (transaction, user) => {
       const definitions: CollaborationDefinition[] = [];
       for (const definition of registry.entries) {

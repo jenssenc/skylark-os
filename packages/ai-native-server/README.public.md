@@ -107,6 +107,8 @@ const taskOutcome = createPublicAiTaskRunnerOutcomePort(transitions, tasks);
 
 `task-persistence` 与 `verification.resultSources` 共用 `AiTaskResultSourceAuthority`。装配后按当前场景逐份核原始依赖，批量返回前再核整批。续租协作和冻结输入带 `sourceManifest` 的文本模型结果缺参加者时不可交付正文，模型登记及外发另需 `sourceAuthority`。依赖由原步骤、父成果、Core 事实版本和文件 ACL 确定，不能从回答里的引用反推。
 
+选用平台 Core 宿主时，`createPublicAiTaskMeasuredRunnerPorts` 的 `capabilities` 可直接传 `TaskCoreCapabilities`：`configuration` 取自同一应用的 `aiConfiguration`，`binding`、`source` 取自原任务，另传就绪读口、适用的草稿与动作参加者。工厂调用 `bindTaskRuntime`，不经 HTTP 配置投影。跨 Core 时，`actions.assertActionEvidence` 返回原 `{ evidenceRef, mapping }`，`actions.collaboration` 传同版协作服务，宿主将二者绑定成通道所需的原证据。缺必要接点时仅停相关新写，独立原读权保留。也可沿用已绑定的 `capabilities`；不选 Core 时省略。
+
 跨 Core 草稿和正式提交须为能力版本登记 `collaboration.mapping` 检查点。`assertActionEvidence(context, tx)` 在原事务核原批准、载荷与检查点后，持原租户锁返回 `runtime/cross-core-candidate-link` 的 `CrossCoreActionEvidence<Tx>`。公共通道按 `evidenceRef` 和已选 `mapping` 锁定唯一生效版本，业务回调必须在原双方 `objects.withPair` 授权内完成。只有候选、缺任一端或关系变化均拒绝新写；失联只核原键。
 
 `task-observation` 的 `TaskGoalVerificationReader` 将目标条件、原计划、Step／Artifact 绑定和交付前复权统一在公共层。Core 通过 `TaskGoalEvidenceSource` 登记准确的 Core／能力版本／条件／证据规则／来源及工具版本，提供原业务读取和当前源 ACL。重复、缺件或未登记的来源不能核实，升级须保留历史版本读取规则，不从模型文字或页面状态推断成功。
