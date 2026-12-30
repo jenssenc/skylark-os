@@ -4,16 +4,20 @@
 import type { Prisma, PrismaClient } from '@prisma/client';
 import type { AiTaskRunnerLease } from '@rental-os/platform-server/ai-runtime';
 import { aiTaskAccessFromContext } from './runtime/task-owner-access';
+import { holdStoppedSuccessorOn } from './runtime/task-persistence.repository';
 import { holdIdleTaskRun, releaseIdleTaskRun, retireExpiredLease, lockTaskTransition, recordTaskTransition,
   taskTransitionSelect, type TaskTransitionCommand } from './runtime/task-transition-commit';
 import type { AiCollaborationNodeId, AiCollaborationPlan, AiCollaborationPlanNode } from '@rental-os/platform-contracts/ai-collaboration';
-import { AI_TEXT_MODEL_STEP_CODE, AI_TOOL_DRAFT_VERSION } from '@rental-os/platform-contracts/ai-task';
+import { AI_TEXT_MODEL_STEP_CODE, AI_TOOL_DRAFT_VERSION, type AiStepStatusDraft } from '@rental-os/platform-contracts/ai-task';
 import { requestFingerprint } from '@rental-os/platform-contracts/request-fingerprint';
 import { z } from 'zod';
 import type { createPublicTenantTaskAuthority } from './public-tenant-task-authority';
 import { AI_CRM_RENEWAL_TEMPLATE_V1, identifyAiCollaborationCreation, prepareAiCollaborationPlan,
   verifyAiCollaborationRootTask } from './collaboration-plan';
-import type { AiGoalAssignmentDraft } from '@rental-os/platform-contracts/ai-goal-plan';
+import { isAiPlanGraphSuccessor, type AiGoalAssignmentDraft, type AiGoalPlanDraft } from '@rental-os/platform-contracts/ai-goal-plan';
+import { AI_TASK_PLAN_OBSERVATION_LIMITS } from '@rental-os/platform-contracts/ai-task-plan';
+import { aiTaskRunPlanSchema } from './runtime/runner/task-run-plan.repository';
+import { aiStepActionId } from './runtime/task-step-registration.repository';
 import { aiTaskAssignmentCreationKey } from './runtime/task-creation-persistence.repository';
 import { aiPersistenceScopeColumns } from './runtime/persistence-scope';
 import { AiTaskRepositoryError } from './task-errors';
@@ -314,6 +318,62 @@ export function createPublicAiCollaborationPersistence(input: {
     assertTaskInput(row, node, source, child.task);
   }
 
+  // 岗位修订只定位派发输入。执行修订从调用方指明的原 Run 逐版核回，
+  // 不按最大序号替换失联步骤；本检查只允许核对，不能获取新执行或批准资格。
+  async function verifySuccessorOn(tx: Tx, row: LockedRoot, dispatch: Prisma.AiCollaborationDispatchGetPayload<{}>,
+    ref: Omit<z.infer<typeof originalRun>, 'stepId'> & { stepId: string | null }, sequence: number, tenantId: string) {
+    const { scopeId, rootTaskId: taskId, originalTask: task } = row;
+    if (ref.participantTaskId !== taskId || dispatch.nodeId !== 'coordinator:1' || dispatch.collaborationId !== row.id
+      || dispatch.scopeId !== scopeId || dispatch.planRevision > row.planRevision || dispatch.planRevision < 1
+      || !Number.isSafeInteger(sequence) || sequence < 2 || sequence > AI_TASK_PLAN_OBSERVATION_LIMITS.runs) throw conflict();
+    const source = await tx.aiCollaborationPlanNode.findUnique({ where: { scopeId_collaborationId_planRevision_nodeId: {
+      scopeId, collaborationId: row.id, planRevision: dispatch.planRevision, nodeId: dispatch.nodeId } } });
+    if (!source || source.taskKey !== task.creationKey || source.dispatchKey !== dispatch.dispatchKey
+      || source.inputHash !== dispatch.inputHash || source.inputRevision !== dispatch.inputRevision) throw conflict();
+    const scope = aiPersistenceScopeColumns({ kind: 'tenant', tenantId });
+    const runs = await tx.aiRun.findMany({ where: { scopeId, taskId, sequence: { lte: sequence } },
+      orderBy: { sequence: 'asc' }, take: sequence + 1, select: { id: true, sequence: true, actorKind: true, actorId: true,
+        resourceOriginRunId: true, executionPlan: true } });
+    if (runs.length !== sequence || runs[sequence - 1].id !== ref.runId) throw conflict();
+    const steps = await tx.aiStep.findMany({ where: { scopeId, taskId, runId: { in: runs.map(run => run.id) } },
+      take: AI_TASK_PLAN_OBSERVATION_LIMITS.steps + 1, select: { runId: true, id: true, sequence: true, status: true,
+        actionId: true, toolCode: true, toolVersion: true } });
+    if (steps.length > AI_TASK_PLAN_OBSERVATION_LIMITS.steps) throw unavailable();
+    const byAction = new Map(steps.map(step => [step.actionId, step]));
+    if (byAction.size !== steps.length || (ref.stepId === null ? steps.some(step => step.runId === ref.runId)
+      : !steps.some(step => step.runId === ref.runId && step.id === ref.stepId))) throw conflict();
+    let total = 0;
+    let parent: AiGoalPlanDraft | undefined;
+    let statuses: Parameters<typeof isAiPlanGraphSuccessor>[2] = [];
+    for (const [index, run] of runs.entries()) {
+      const saved = run.executionPlan, plan = aiTaskRunPlanSchema.safeParse(saved?.payload).data;
+      if (!saved || !plan?.goalPlan || saved.scopeId !== scopeId || saved.taskId !== taskId || saved.runId !== run.id
+        || plan.runId !== run.id || plan.taskId !== taskId || plan.taskRevision > ref.participantRevision
+        || saved.planHash !== requestFingerprint(plan) || !/^[a-f0-9]{64}$/u.test(saved.authorityHash)
+        || run.actorKind !== 'USER' || run.actorId !== row.ownerId || run.sequence !== index + 1
+        || run.resourceOriginRunId !== (index === 0 ? null : runs[0].id)) throw conflict();
+      const { goal, graph } = plan.goalPlan;
+      if (graph.planRevision !== run.sequence || !goal.assignment || goal.assignment.originalKey !== row.creationKey
+        || task.creationKey !== aiTaskAssignmentCreationKey(goal.assignment, { scope, actorId: row.ownerId, actorKind: 'USER', audience: 'OPERATOR' })
+        || goal.source.inputRef !== task.inputRef || goal.source.inputHash !== task.inputHash || goal.source.inputRevision !== task.inputRevision
+        || goal.frozenScope.tenantId !== tenantId || goal.frozenScope.workspaceId !== null
+        || parent && !isAiPlanGraphSuccessor(parent, plan.goalPlan, statuses)) throw conflict();
+      total += plan.steps.length;
+      if (total > AI_TASK_PLAN_OBSERVATION_LIMITS.steps) throw unavailable();
+      parent = plan.goalPlan;
+      statuses = plan.steps.map((definition, position) => {
+        const action = aiStepActionId(scope, taskId, definition.registrationRef), step = byAction.get(action);
+        // An unregistered action can first appear on a replacement Run.
+        if (!step || step.runId !== run.id) return { nodeId: graph.executionNodeIds[position], status: 'pending' };
+        if (step.sequence !== position + 1 || step.toolCode !== definition.toolCode
+          || step.toolVersion !== definition.toolVersion) throw conflict();
+        byAction.delete(action);
+        return { nodeId: graph.executionNodeIds[position], status: step.status.toLowerCase() as AiStepStatusDraft };
+      });
+    }
+    if (byAction.size) throw conflict();
+  }
+
   async function holdIdleRun(tx: Tx, root: Collaboration, deadline: Date, status: 'QUEUED' | 'RUNNING', taskId = root.rootTaskId) {
     const until = new Date(Math.min(deadline.getTime(), clock().getTime() + readAiCollaborationOriginalPolicy(root).maxLeaseMs));
     return holdIdleTaskRun(tx, root.scopeId, taskId, root.ownerId, status, until);
@@ -324,24 +384,28 @@ export function createPublicAiCollaborationPersistence(input: {
   }
 
   async function settleStoppedOn(tx: Tx, row: Collaboration, taskId: string, expectedRevision: number,
-    status: 'QUEUED' | 'RUNNING', deadline: Date, operation: StopOperation) {
+    status: 'QUEUED' | 'RUNNING', deadline: Date, operation: StopOperation, successorRunId?: string) {
     const access = async () => aiTaskAccessFromContext(await authority.actionOn(tx, taskId, operation), taskId, clock());
     const caller = await access();
     const requested = await tx.aiTask.findFirst({ where: { ...caller.where, scopeId: row.scopeId,
       status: 'CANCEL_REQUESTED', revision: expectedRevision }, select: taskTransitionSelect });
     if (!requested?.cancelRequestedAt || !caller.scope.tenantId) throw conflict();
-    const lease = await holdIdleRun(tx, row, deadline, status, taskId);
+    const lease = successorRunId
+      ? await holdStoppedSuccessorOn(tx, caller, requested, successorRunId, status, deadline)
+      : await holdIdleRun(tx, row, deadline, status, taskId);
     const { runId, holderId, revision, fencingToken } = lease;
     const settle: TaskTransitionCommand = { taskId, expectedRevision, to: 'cancelled',
       reason: 'cancel_settled', lease: { runId, holderId, revision, fencingToken } };
     const steps = await lockTaskTransition(tx, caller, requested, settle, () => {});
-    if (steps.some(step => step.runId !== runId)) throw conflict();
+    if (steps.some(step => step.runId !== runId && (!successorRunId || step.effect !== 'NONE'
+      || !['SUCCEEDED', 'FAILED', 'CANCELLED'].includes(step.status)))) throw conflict();
     // The original transition derives success or partial success from any committed effect.
     const result = await recordTaskTransition(tx, caller, requested, steps, settle, true, access);
     if (!result.runRevision) throw conflict();
     await releaseIdleRun(tx, row.scopeId, lease, result.runRevision);
     if (await aiTaskHasUnresolvedEffects(tx, row.scopeId, taskId,
       { kind: 'TENANT', tenantId: caller.scope.tenantId, workspaceId: null })) throw conflict();
+    if (successorRunId && !await isStoppedRunAccountedOn(tx, row, taskId, readAiCollaborationOriginalPolicy(row).resources.total)) throw conflict();
   }
 
   async function stopTaskOn(tx: Tx, row: Collaboration, taskId: string, operation: StopOperation) {
@@ -362,6 +426,9 @@ export function createPublicAiCollaborationPersistence(input: {
         && steps.slice(0, -1).every(step => step.status === 'SUCCEEDED' && step.runId === last.runId)
         && await canSettlePendingCancellation(tx, row.scopeId, taskId, last.id, caller.scope.tenantId) : idle;
       if (canSettle && steps.every(step => step.effect === 'NONE')) {
+        // 首期空闲结算只认唯一首 Run。后继存在时仍要提交停止请求并撤下委托，
+        // 不在此猜测要关闭的 Run，也不能让单 Run 结算冲突回滚停止请求。
+        if (await tx.aiRun.findFirst({ where: { scopeId: row.scopeId, taskId, sequence: { gt: 1 } }, select: { id: true } })) return;
         // 到期后的短租约只在当前事务内结算原任务。禁止续期授权、派发或重置额度。
         const recovery = operation === 'claim_recovery_run';
         const policy = readAiCollaborationOriginalPolicy(row);
@@ -486,8 +553,8 @@ export function createPublicAiCollaborationPersistence(input: {
     return 'new_work' as const;
   }
 
-  /** A human decision can release only a still untouched successor. Never
-   * promote a running, charged or ambiguous business operation into new work. */
+  /** The first template's approval covers a second Step on its sole Run,
+   * never a successor Run. A role-plan revision alone does not change this. */
   async function assertPendingApproval(tx: Tx, row: Collaboration, expected: z.infer<typeof approvedVersion>,
     status: 'RUNNING' | 'WAITING_CONFIRMATION' = 'RUNNING', taskRevision?: number) {
     const { proposalId, proposalRevision, reviewedPayloadHash } = expected;
@@ -504,7 +571,8 @@ export function createPublicAiCollaborationPersistence(input: {
       || !await tx.aiProposal.findFirst({ where: { ...key, id: proposalId, status: 'CONFIRMED', currentRevision: proposalRevision,
         currentVersion: { payloadHash: reviewedPayloadHash, expiresAt: approval.expiresAt, actions: { some: {
           sequence: 1, actionId: pending.actionId, requestFingerprint: pending.requestFingerprint } } } }, select: { id: true } })
-      || !await tx.aiTask.findFirst({ where: { id: row.id, scopeId: row.scopeId, status, revision: taskRevision, cancelRequestedAt: null } })
+      || !await tx.aiTask.findFirst({ where: { id: row.id, scopeId: row.scopeId, status, revision: taskRevision,
+        cancelRequestedAt: null, runs: { none: { sequence: { not: 1 } } } } })
       || !await tx.aiRun.findFirst({ where: { ...key, id: pending.runId, status: 'RUNNING', sequence: 1,
         actorKind: 'USER', actorId: row.ownerId, leaseOwnerId: null, leaseExpiresAt: null, endedAt: null,
         preparations: { none: { completedAt: null } }, overheads: { none: { completedAt: null } },
@@ -549,6 +617,12 @@ export function createPublicAiCollaborationPersistence(input: {
     } } });
     if (!original || original.taskId !== lease.taskId || original.dispatchKey !== lease.dispatchKey
       || original.holderId !== lease.holderId) throw conflict();
+    if (reference.kind === 'task_control' && reference.operation) {
+      if (!('holderId' in reference) || reference.holderId !== lease.holderId
+        || lease.reconcile && (!('runId' in reference) || reference.runId !== lease.reconcile.runId)) throw denied();
+      if (reference.operation === 'claim_recovery_run' && (!lease.reconcile || !('expectedTaskRevision' in reference)
+        || reference.expectedTaskRevision !== lease.reconcile.participantRevision)) throw denied();
+    }
     // Pause and cancellation retire work custody immediately. Let only the
     // original holder surrender its Run under the independent release policy.
     // The Run repository still compares holder, revisions, fence and deadline.
@@ -629,12 +703,24 @@ export function createPublicAiCollaborationPersistence(input: {
       if (!lease?.reconcile || lease.purpose !== 'original_only') throw denied();
       const { taskId, collaborationId, reconcile: original } = lease;
       return transact(collaborationId, async tx => {
-        const reference = { kind: 'task_control', taskId, operation: 'claim_recovery_run' } as const;
+        const reference = { kind: 'task_control', taskId, operation: 'claim_recovery_run',
+          runId: original.runId, holderId: lease.holderId, expectedTaskRevision: original.participantRevision } as const;
         await assertDispatchOn(tx, claim, reference);
         const root = await locked(tx, collaborationId, 'read_metadata');
         if (!root.cancelRequestedAt) throw conflict();
         const key = { taskId, scopeId: root.scopeId };
-        const steps = await tx.aiStep.findMany({ where: key, orderBy: { sequence: 'desc' }, take: 3 });
+        const run = await tx.aiRun.findFirst({ where: { ...key, id: original.runId, actorKind: 'USER', actorId: root.ownerId,
+          status: 'RUNNING', endedAt: null, leaseOwnerId: null, leaseExpiresAt: null }, select: { sequence: true } });
+        if (!run) throw conflict();
+        if (run.sequence !== 1) {
+          const dispatch = await tx.aiCollaborationDispatch.findUnique({ where: { scopeId_taskId: key } });
+          const node = (await planOn(tx, root))?.nodes.find(item => item.nodeId === lease.nodeId);
+          const actor = await authority.actionOn(tx, taskId, 'claim_recovery_run');
+          if (!dispatch || !node || actor.scope.kind !== 'tenant') throw denied();
+          await verifyDispatchInput(tx, root, node, dispatch, 'reconcile');
+          await verifySuccessorOn(tx, root, dispatch, original, run.sequence, actor.scope.tenantId);
+        }
+        const steps = await tx.aiStep.findMany({ where: { ...key, runId: original.runId }, orderBy: { sequence: 'desc' }, take: 3 });
         const last = steps[0];
         if (!last || last.id !== original.stepId || steps.length > (taskId === collaborationId ? 2 : 1)
           || steps.some((step, index) => step.runId !== original.runId || step.sequence !== steps.length - index
@@ -654,7 +740,8 @@ export function createPublicAiCollaborationPersistence(input: {
           // 核对仅可补记最后一步的一次结果。任何其他修订都需重新打开原任务。
           revision: { in: [original.participantRevision, original.participantRevision + 1] } }, select: { revision: true } });
         if (!task) throw conflict();
-        await settleStoppedOn(tx, root, taskId, task.revision, 'RUNNING', lease.leaseExpiresAt, 'claim_recovery_run');
+        await settleStoppedOn(tx, root, taskId, task.revision, 'RUNNING', lease.leaseExpiresAt, 'claim_recovery_run',
+          run.sequence === 1 ? undefined : original.runId);
         await assertDispatchOn(tx, claim, reference);
         await change(tx, root, {});
       });
@@ -872,16 +959,17 @@ export function createPublicAiCollaborationPersistence(input: {
           const context = await authority.actionOn(tx, participantTaskId, 'claim_recovery_run');
           await verifyDispatchInput(tx, row, node, original, 'reconcile');
           const run = await tx.aiRun.findFirst({ where: { id: runId, scopeId: row.scopeId, taskId: participantTaskId,
-            sequence: 1, actorKind: 'USER', actorId: row.ownerId, status: 'RUNNING', endedAt: null,
+            actorKind: 'USER', actorId: row.ownerId, status: 'RUNNING', endedAt: null,
             task: { revision: participantRevision, ...(row.cancelRequestedAt
               ? { status: 'CANCEL_REQUESTED', cancelRequestedAt: { not: null } }
               : { status: { in: ['RUNNING', 'WAITING_EXTERNAL'] }, cancelRequestedAt: null }) },
             OR: [{ leaseOwnerId: null, leaseExpiresAt: null }, { leaseOwnerId: { not: null }, leaseExpiresAt: { lte: clock() } }] },
-            select: { steps: { orderBy: { sequence: 'desc' }, take: 1, select: { id: true, status: true } } } });
+            select: { sequence: true, steps: { orderBy: { sequence: 'desc' }, take: 1, select: { id: true, status: true } } } });
           const step = run?.steps[0];
-          if (!step || step.id !== stepId) throw conflict();
+          if (!run || !step || step.id !== stepId || context.scope.kind !== 'tenant') throw conflict();
+          if (run.sequence !== 1) await verifySuccessorOn(tx, row, original, command.reconcile, run.sequence, context.scope.tenantId);
           if (step.status === 'PENDING') {
-            if (!row.cancelRequestedAt || context.scope.kind !== 'tenant'
+            if (!row.cancelRequestedAt
               || !await canSettlePendingCancellation(tx, row.scopeId, participantTaskId, stepId, context.scope.tenantId)) throw conflict();
             pendingCancellation = true;
           } else if (!['RUNNING', 'UNKNOWN', 'SUCCEEDED', 'FAILED'].includes(step.status)) throw conflict();
@@ -1111,7 +1199,7 @@ export function createPublicAiCollaborationPersistence(input: {
         assertTaskInput(root, node, dispatch, original.task);
         const caller = await authority.actionOn(tx, taskId, 'claim_recovery_run');
         if (caller.scope.kind !== 'tenant' || caller.scope.tenantId !== original.tenantId) throw denied();
-        const run = await tx.aiRun.findFirst({ where: { ...key, id: runId, revision: runRevision, sequence: 1,
+        const run = await tx.aiRun.findFirst({ where: { ...key, id: runId, revision: runRevision,
           actorKind: 'USER', actorId: root.ownerId, endedAt: null,
           task: { revision: participantRevision, status: 'CANCEL_REQUESTED', cancelRequestedAt: { not: null } },
           OR: [{ leaseOwnerId: null, leaseExpiresAt: null }, { leaseOwnerId: { not: null }, leaseExpiresAt: { lte: now } }],
@@ -1123,6 +1211,10 @@ export function createPublicAiCollaborationPersistence(input: {
           || run.steps.length > (taskId === collaborationId ? 2 : 1)
           || run.steps.some((step, index) => step.sequence !== run.steps.length - index || step.effect !== 'NONE'
             || (index === 0 ? step.status !== 'PENDING' : step.status !== 'SUCCEEDED' || !step.resultRef))) throw conflict();
+        if (run.sequence !== 1) {
+          await verifyDispatchInput(tx, root, node, dispatch, 'reconcile');
+          await verifySuccessorOn(tx, root, dispatch, settle, run.sequence, original.tenantId);
+        }
         if (run.leaseOwnerId) await retireExpiredLease(tx, run, clock());
         if (stepId) {
           if (!await canSettlePendingCancellation(tx, scopeId, taskId, stepId, original.tenantId)) throw conflict();
@@ -1131,8 +1223,8 @@ export function createPublicAiCollaborationPersistence(input: {
           || await tx.aiProposal.findFirst({ where: key, select: { id: true } })) throw conflict();
         const policy = readAiCollaborationOriginalPolicy(root);
         await settleStoppedOn(tx, root, taskId, participantRevision, run.status,
-          new Date(now.getTime() + policy.maxLeaseMs), 'claim_recovery_run');
-        if (!await isStoppedRunAccountedOn(tx, root, taskId, policy.resources.total)) throw conflict();
+          new Date(now.getTime() + policy.maxLeaseMs), 'claim_recovery_run', run.sequence === 1 ? undefined : runId);
+        if (run.sequence === 1 && !await isStoppedRunAccountedOn(tx, root, taskId, policy.resources.total)) throw conflict();
         await change(tx, root, {});
         return { collaborationId, revision: root.revision + 1 };
       });

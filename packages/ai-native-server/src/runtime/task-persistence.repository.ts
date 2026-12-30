@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { isStrictAiTaskTransactionBoundary, type AiTaskTransactionBoundary } from '../task-transactions';
 import { prismaRuntime } from '@rental-os/platform-server/prisma-runtime';
 import { AiTaskRunnerError } from '@rental-os/platform-server/ai-runtime';
@@ -45,6 +46,43 @@ const nativeMetadataReaders = new WeakMap<object, { boundary: object; read: Nati
 export function originalTaskMetadataObservation(repository: Pick<TaskPersistenceRepository, 'readMetadata'>, boundary: object) {
   const registered = nativeMetadataReaders.get(repository);
   return registered?.boundary === boundary ? registered.read : undefined;
+}
+
+/** Same fenced update for a runner claim and the owner's in-transaction stop.
+ * Scope, task policy, and whether an expired lease is eligible belong to the caller. */
+function takeRun(db: Pick<Prisma.TransactionClient, 'aiRun'>, where: Prisma.AiRunWhereInput,
+  holderId: string, expiresAt: Date, access?: ReturnType<typeof aiTaskAccessFromContext>) {
+  return db.aiRun.updateMany({ where, data: {
+    revision: { increment: 1 }, fencingToken: { increment: new prismaRuntime.Decimal(1) },
+    leaseOwnerId: holderId, leaseExpiresAt: expiresAt,
+    ...(access && { actorKind: access.actorKind, actorId: access.actorId, authorizedAt: access.authorizedAt })
+  } });
+}
+
+/** Only after the original collaboration and published lineage were verified.
+ * Close this specific, released successor inside the stop transaction. An open
+ * ancestor or another successor must be reconciled separately, never retired here. */
+export async function holdStoppedSuccessorOn(tx: Prisma.TransactionClient, access: ReturnType<typeof aiTaskAccessFromContext>,
+  task: { scopeId: string; id: string; revision: number }, runId: string, status: 'QUEUED' | 'RUNNING', until: Date) {
+  const { scopeId, id: taskId } = task;
+  const original = await tx.aiRun.findFirst({ where: { scopeId, taskId, id: runId, sequence: { gt: 1 },
+    actorKind: 'USER', actorId: access.actorId, status, leaseOwnerId: null, leaseExpiresAt: null, endedAt: null,
+    startedAt: status === 'RUNNING' ? { not: null } : null, executionPlan: { isNot: null } },
+    select: { revision: true, sequence: true, fencingToken: true } });
+  if (!original || access.where.id !== taskId || access.actorKind !== 'USER' || until <= access.now
+    || !revision.safeParse(original.revision).success || original.fencingToken.isZero()
+    || BigInt(original.fencingToken.toFixed(0)) >= maxFence) throw new AiTaskRepositoryError('AI_REVISION_CONFLICT');
+  const holderId = randomUUID();
+  const claimed = await takeRun(tx, { scopeId, taskId, id: runId, status, revision: original.revision,
+    fencingToken: original.fencingToken, leaseOwnerId: null, leaseExpiresAt: null, endedAt: null,
+    task: { is: { ...access.where, revision: task.revision, status: 'CANCEL_REQUESTED', cancelRequestedAt: { not: null },
+      runs: { none: { id: { not: runId }, OR: [{ sequence: { gte: original.sequence } }, { endedAt: null },
+        { leaseOwnerId: { not: null } }, { leaseExpiresAt: { not: null } },
+        { status: { notIn: ['SUCCEEDED', 'PARTIALLY_SUCCEEDED', 'FAILED', 'CANCELLED'] } }] } } } }
+  }, holderId, until);
+  if (claimed.count !== 1) throw new AiTaskRepositoryError('AI_REVISION_CONFLICT');
+  return { taskId, runId, holderId, revision: original.revision + 1, expiresAt: until.toISOString(),
+    fencingToken: original.fencingToken.plus(1).toFixed(0) };
 }
 
 function recoveryTrace(taskId: string, runId: string): Prisma.AiRunWhereInput {
@@ -197,8 +235,7 @@ export class TaskPersistenceRepository {
         { status: { in: ["WAITING_INPUT", "WAITING_CONFIRMATION", "WAITING_EXTERNAL"] }, cancelRequestedAt: null },
         { status: "CANCEL_REQUESTED", cancelRequestedAt: { not: null } }
       ] };
-    const claim = (db: Pick<Prisma.TransactionClient, "aiRun">) => db.aiRun.updateMany({
-      where: {
+    const claim = (db: Pick<Prisma.TransactionClient, "aiRun">) => takeRun(db, {
         id: input.runId, taskId: input.taskId, revision: input.expectedRunRevision,
         fencingToken: new prismaRuntime.Decimal(input.expectedFencingToken), status: { in: [...runnable] },
         task: { is: { ...access.where, revision: input.expectedTaskRevision, contractVersion: AI_TASK_DRAFT_VERSION, ...taskState } },
@@ -206,13 +243,7 @@ export class TaskPersistenceRepository {
           { leaseOwnerId: null, leaseExpiresAt: null },
           { leaseOwnerId: { not: null }, leaseExpiresAt: { lte: access.now } }
         ]
-      },
-      data: {
-        revision: { increment: 1 }, fencingToken: { increment: new prismaRuntime.Decimal(1) },
-        leaseOwnerId: input.holderId, leaseExpiresAt: expiresAt,
-        actorKind: access.actorKind, actorId: access.actorId, authorizedAt: access.authorizedAt
-      }
-    });
+    }, input.holderId, expiresAt, access);
     const control = operation === 'claim_recovery_run';
     const strict = isStrictAiTaskTransactionBoundary(this.transactions);
     if (native && (!strict || control || '$transaction' in native)) throw new AiTaskRepositoryError('AI_ACCESS_DENIED');
@@ -220,7 +251,10 @@ export class TaskPersistenceRepository {
       if (native) return this.transactions.withAiTaskTransaction(native, { kind: 'task', taskId: input.taskId }, () => claim(native));
       if (control ? !strict : !this.transactions.hasAiTaskTransactionAuthority()) return claim(this.db);
       if (!this.db.$transaction) throw new AiTaskRepositoryError("AI_STORAGE_UNAVAILABLE");
-      const reference = control ? { kind: 'task_control', taskId: input.taskId, operation: 'claim_recovery_run' } as const
+      // The dispatch authority must be able to match this exact CAS to its
+      // observed Run. A taskId alone is ambiguous after a replan.
+      const reference = control ? { kind: 'task_control', taskId: input.taskId, operation: 'claim_recovery_run',
+        runId: input.runId, holderId: input.holderId, expectedTaskRevision: input.expectedTaskRevision } as const
         : { kind: 'task', taskId: input.taskId } as const;
       const write = async (tx: Prisma.TransactionClient) => {
         const result = await claim(tx);
@@ -258,15 +292,16 @@ export class TaskPersistenceRepository {
       },
       data: { revision: { increment: 1 }, leaseOwnerId: null, leaseExpiresAt: null }
     });
+    const reference = { kind: 'task_control', taskId: input.taskId, operation: 'release_run',
+      runId: input.runId, holderId: input.holderId } as const;
     const result = await this.stored(() => {
       if (native) {
         if (!strict || '$transaction' in native) throw new AiTaskRepositoryError('AI_ACCESS_DENIED');
-        return this.transactions.withAiTaskTransaction(native, { kind: 'task_control', taskId: input.taskId,
-          operation: 'release_run' }, () => release(native));
+        return this.transactions.withAiTaskTransaction(native, reference, () => release(native));
       }
       if (!strict) return release(this.db);
       if (!this.db.$transaction) throw new AiTaskRepositoryError('AI_STORAGE_UNAVAILABLE');
-      return this.strictRunWrite({ kind: 'task_control', taskId: input.taskId, operation: 'release_run' }, release);
+      return this.strictRunWrite(reference, release);
     }, strict);
     if (result.count !== 1) throw new AiTaskRepositoryError("AI_REVISION_CONFLICT");
     if (strict) await this.verifyControlDelivery(input.taskId, 'release_run', access.bindingKey);
