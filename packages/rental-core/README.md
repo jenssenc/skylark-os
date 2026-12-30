@@ -50,6 +50,27 @@ Rental Core 按租户与经营空间（`rental-workspace`）双层边界隔离�
 | **经营工作台与多端 SDK** | 经营概览、报表分析与 CSV 导出；随包提供租户官网、企业客户门户、客户与员工微信小程序四端消费 SDK | [经营工作台](admin/operations/README.md) · [客户端目录](#阅读路线) |
 | **可选 AI Native 与 MCP** | 不装 AI 即可完整运行全部业务；选装后复用 Zelo 统一 Model Gateway、审批链、原收据核对与受控 MCP | [AI 业务源](src/application-ai-sources.ts) · [AI 工作台前端](admin/assistant/README.md) |
 
+### 行业扩展的事实来源与办理权限
+
+宿主在[应用装配](src/application.ts)中注入[行业权益检查](src/industry-entitlements.ts)。每个方向单独开通。普通查询、命令、导出和后台任务分别核对当前租户、有效经营空间、品类、对应权益，再按岗位与原对象缩小范围。不限品类的权益也受经营空间限制。下表说明各方向对原件的依赖。仅有合同或订阅代码的方向仍需挂载受控入口才可办理。
+
+| 方向 | 业务依据与变更入口 | 办理范围与可见字段 |
+| --- | --- | --- |
+| 资产经营 | [取得与接收](src/postgres-asset-acquisitions.ts)定位实物或经营批次，[月账](src/postgres-asset-accounting.ts)按原成本、费用行、核销和交接分列 | [档案](src/asset-operating-profile.ts)、[收益、折旧、关期和导出](src/asset-accounting-period.ts)、[退出与处置款](src/asset-exit.ts)分别核权。门店看到实物不自动取得成本或跨店账务 |
+| 预防养护 | [计划](src/preventive-maintenance-application.ts)引用原模板版本、验收及计量读数。[安排和复检](src/preventive-execution-application.ts)回到原工单 | [编辑、发布、排程与验收](src/http-preventive-policy.ts)按动作核权。读取检查须有原订单范围，批次还须有批次权限。到期提醒不能解除管控 |
+| 合作供给 | [协议](src/partner-application.ts)绑定合作主体、授权区间、接收和退回。按[原件结算](src/postgres-partner-settlement.ts)并独立核付款 | [协议、接收、结算、付款和账户](src/partner-assets.ts)分权。合作方仅能由明确授权的专用入口取得自身字段。合作应付与客户实付各自追溯 |
+| 周期租赁 | [协议与出账](src/recurring-rental-application.ts)沿原报价、订单、计费区间和实收核销。按协议、期次和原费用辨识重复 | [办理人与客户](src/recurring-rental-access.ts)按原客户及全部关联地点核权。草稿、出账和核销各有[动作限制](src/http-recurring-rental-policy.ts)。个人入口仅限本人 |
+| 缺货候补 | [原意向及委托](src/waitlist-authority.ts)、[通知机会](src/waitlist-notifications.ts)、[重报价和转单](src/waitlist-trade.ts)分别记录。修订和重复通知不增加登记数 | [后台与员工](src/http-waitlist-policy.ts)按客户、取还地点和委托办理。员工不能代替本人同意短信。通知还核联系依据和渠道，联合经营取各来源权限交集 |
+| 配送回收 | [原订单和交接](src/postgres-dispatch-source.ts)提供任务、分配和数量。[排程](src/postgres-dispatch-calendar.ts)只负责资源占用 | [资源、调度与执行](src/transport-dispatch-access.ts)分开，获派人员只取任务必要信息。跨店任务逐处核权。排程不代表签收或回库 |
+| 损坏争议 | [检查异常](src/inspection-claims.ts)以检查号和异常序号关联原基线、[客户回应](src/inspection-customer-response.ts)和原费用裁定 | 案件登记、责任复核、材料披露、赔款和原退款分权。客户只读本人允许披露部分。发现时间不补事故时间，商户免赔和历史模拟记录不能证明承保 |
+| 经营建议 | [联合经营](src/postgres-rental-insight.ts)与[历史在册](src/postgres-asset-time-report.ts)提供已知期间、型号、地点和历史覆盖。冻结观察截止，缺口单列 | 读取受候补、原单、资产和资金各自范围限制。分析读取不能授权采购、调拨、调价或退出。建议采用须回原动作及收据 |
+
+跨模块引用包含租户、空间、对象、修订和原发生项。按营业时区用左闭右开区间，区分发生、登记和计划时间。单件、批次、套装按实际单位和数量计量，拆并沿交接边界接续。按原币种和税口径分组，分摊沿原行与冲回来源。历史缺少绑定、金额或覆盖时保留缺口，不能用现值补齐。个人、员工和企业渠道不互授角色，企业账务沿[原企业入口](src/http-enterprise-read.controller.ts)的专门授权读取。
+
+变更沿各业务的原操作号、主体、目标和修订提交。同号核对请求内容。断线后只读原收据，状态未知时保留原号。关闭单项权益后，原收据仍按原人、原操作、当前对象权限核对。Core 停用则另按[已登记的善后范围](src/application-recovery-policy.ts)认定。文件沿原对象绑定与下载权限读取。候补后台作业只消费已确认任务，受理、送达与本人打开分别取证。
+
+新增 HTTP 能力从[合同出口](src/index.ts)、[路由许可](src/http-auth.ts)、[处理器登记](src/http-access-policy.ts)和[OpenAPI](src/http-openapi.ts)逐项核对。各端只用[正式包出口](package.json)。升级前核对[数据计划](src/data.ts)、旧迁移账、备份及原数量金额，按序追加。旧版本缺字段按原含义展示，不自动开账或通知。先用同版宿主核对授权读取、原命令和收据，再开放对应端入口。
+
 ### 资产经营和缺货候补
 
 资产经营与候补按租户订阅、经营空间和岗位分别开通。启用前由宿主按[数据计划](src/data.ts)顺序应用 PostgreSQL 17 的追加迁移，保留原有入库、订单和资金记录。可先核对以下入口。
@@ -217,7 +238,7 @@ Rental Core 的源码开发与编译依托包含所选 Zelo 底座支持提交�
 
 [资产事实](src/postgres-core-facts.ts)可按本次涉及的资产编号进一步缩小可见范围。资产履历与在途调拨在同一快照读取，部分归还只为缺少商品编号的旧分配补读资产。提货和交付能力复核各自重读当前资产。[改配](src/postgres-allocation.ts)按原事务分批核对其他订单占用，遇到历史编号无法精确对应时逐件确认。
 
-[库存核算](src/inventory-availability.ts)只在同一份事实、同一地点和租期内复用型号容量。每次报价组合单独归集合并需求，落单按原锁重新读事实。[排班](src/postgres-asset-schedule.ts)按当前页组织单件明细，全部可见的库存和预占参与容量统计，同车管控和在途区间先合并再与预占一起计算峰值。
+[库存核算](src/postgres-core-runtime.ts)只在同一份事实、同一地点和租期内复用型号容量。每次报价组合单独归集合并需求，落单按原锁重新读事实。[排班](src/postgres-asset-schedule.ts)按当前页组织单件明细，全部可见的库存和预占参与容量统计，同车管控和在途区间先合并再与预占一起计算峰值。
 
 [商品依赖读取](src/quote-inventory-basis.ts)按请求的型号和逐层发现的套装组成合读，单型号和旧仓储仍可逐项查询。报价冻结全部组成，可用量只取必选组成。每次核对至多 100 个型号，每个型号至多 256 个组成，缺项、重复、超限或归属变化时停止。保存报价和落单复核沿用原事务和工作空间锁。
 
