@@ -24,19 +24,23 @@ export function matterPromiseAt(qualified = false) {
 export function matterNextAt(qualified = false) {
   return sql`LEAST(${qualified ? sql`m."next_at"` : sql`"next_at"`}, ${matterPromiseAt(qualified)})`;
 }
+// 旧数据仍在原可读范围内。普通进展或交接不改旧履行登记的物理投影，待核提醒由读取派生。
+export function storedMatterDeadlines(value: CrmMatter) {
+  const legacy = value.state === "open" && value.commitment && !value.commitment.kind
+    && value.commitment.settlement?.outcome === "fulfilled" && !value.commitment.settlement.fulfillment;
+  return crmMatterDeadlines(legacy ? { ...value, commitment: undefined } : value);
+}
 export function decode(row: Row, scope: CrmMatterScope) {
   const value = CrmMatterSchema.parse(json(row.value));
   const { nextAt, promiseAt } = crmMatterDeadlines(value);
-  const legacy = value.state === "open" && value.commitment && !value.commitment.kind
-    && value.commitment.settlement?.outcome === "fulfilled" && !value.commitment.settlement.fulfillment
-    ? crmMatterDeadlines({ ...value, commitment: undefined }) : undefined;
+  const stored = storedMatterDeadlines(value);
   const matches = (deadline: { nextAt: string | null; promiseAt: string | null }) =>
     deadline.nextAt === (row.nextAt?.toISOString() ?? null) && deadline.promiseAt === (row.promiseAt?.toISOString() ?? null);
   if (value.scope.objectId !== scope.objectId || value.scope.objectType !== scope.objectType || value.id !== row.id
     || row.customerId !== (scope.objectType === "customer" ? scope.objectId : null) || row.leadId !== (scope.objectType === "lead" ? scope.objectId : null)
     || value.ownerId !== row.ownerId || value.revision !== Number(row.revision) || value.state !== row.state
     || (value.state === "resolved") !== Boolean(value.resolution) || value.state === "resolved" && promiseAt
-    || !(matches({ nextAt, promiseAt }) || legacy && matches(legacy)))
+    || !(matches({ nextAt, promiseAt }) || matches(stored)))
     throw new CrmError("state_conflict", "事项主关联、修订或期限与原记录不一致");
   return value;
 }
@@ -44,7 +48,7 @@ export function decode(row: Row, scope: CrmMatterScope) {
 /** 交接、合并和转化在原事务调用，原收据与修订不随当前主关联改写。 */
 export async function writeCrmMatterVersion(tx: CoreHostSqlTransaction, tenantId: string, input: CrmMatterVersion, previous?: CrmMatter) {
   const version = CrmMatterVersionSchema.parse(input), value = version.matter;
-  const { id, scope, ownerId, state, revision } = value, { nextAt, promiseAt } = crmMatterDeadlines(value);
+  const { id, scope, ownerId, state, revision } = value, { nextAt, promiseAt } = storedMatterDeadlines(value);
   const customer = scope.objectType === "customer" ? scope.objectId : null, lead = scope.objectType === "lead" ? scope.objectId : null;
   const prior = previous?.scope ?? scope;
   if (previous && (previous.id !== id || previous.revision + 1 !== revision) || (version.action === "created") !== (revision === 1))

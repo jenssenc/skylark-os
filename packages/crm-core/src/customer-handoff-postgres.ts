@@ -8,7 +8,7 @@ import { hasEffectivePermission } from "@rental-os/platform-server/permission-ma
 import { requestFingerprint } from "@rental-os/platform-contracts/request-fingerprint";
 import { CRM_CORE_ID, CrmError, CrmRevisionSchema } from "./contracts";
 import type { CrmMatter } from "./customer-matter-contracts";
-import { crmMatterResponsibility, lockCrmMatterResponsibilities, moveCrmMatters, writeCrmMatterVersion } from "./customer-matter-records";
+import { crmMatterResponsibility, lockCrmMatterResponsibilities, matterNextAt, matterPromiseAt, moveCrmMatters, writeCrmMatterVersion } from "./customer-matter-records";
 import { CrmCustomerSchema } from "./customer-contracts";
 import { CrmOpportunityRecordSchema, CrmOpportunityStakeholderSchema } from "./opportunity-contracts";
 import { CrmContactSchema } from "./contact-contracts";
@@ -55,7 +55,7 @@ export function createPostgresCrmCustomerHandoffExecution<Tx extends PlatformCor
       CROSS JOIN LATERAL (SELECT (COUNT(*) FILTER (WHERE state='open'))::int AS "openCount",
         (COUNT(*) FILTER (WHERE value#>>'{handoff,state}'='awaiting'))::int AS "awaitingCount",
         (COUNT(*) FILTER (WHERE value#>>'{handoff,state}'='needs_attention'))::int AS "attentionCount",
-        MIN("next_at") AS "nextAt", MIN("promise_at") AS "promiseAt"
+        MIN(${matterNextAt()}) AS "nextAt", MIN(${matterPromiseAt()}) AS "promiseAt"
         FROM "crm_customer_matters" WHERE "tenant_id"=c."tenant_id" AND "customer_id"=c.id AND "owner_id"=c."owner_id"
           AND (state='open' OR "promise_at" IS NOT NULL OR value#>'{marketingPause,released}' IS NULL AND value->'marketingPause' IS NOT NULL)) m
       WHERE c."tenant_id"=${lease.tenantId} AND c.archived=FALSE
