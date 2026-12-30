@@ -1,6 +1,8 @@
 /** Core AI 运行时贡献和企业配置上限。只校验可信装配的声明，不授予身份、工具或执行权。
  * 原输入/输出 schema、Core 业务检查、Task/Gateway 资源账和审批仍由各自权威执行。 */
 import { z } from "zod";
+import { createCoreAiCollaborationSchema } from "./ai-collaboration";
+export * from "./ai-collaboration";
 export * from "./ai-read-mandate";
 import { CorePageTextSchema } from "./admin";
 import { CoreIdSchema, corePermissionCode, type CoreManifest } from "./manifest";
@@ -226,6 +228,13 @@ export const CoreAiConversationPresetSchema = CoreAiConversationBindingSchema.pi
   coreId: true, presetId: true, templateVersion: true, templateDigest: true,
 }).strict();
 export type CoreAiConversationPreset = Readonly<z.infer<typeof CoreAiConversationPresetSchema>>;
+
+/** 协作沿用原能力、工具、技能摘要和成果 schema；提供方与依赖由宿主按实际装配解析。 */
+export const CoreAiCollaborationSchema = createCoreAiCollaborationSchema(
+  CoreAiCapabilityReferenceSchema, CoreAiToolReferenceSchema, CoreAiConversationPresetSchema, originalSchema,
+);
+export type CoreAiCollaboration = z.infer<typeof CoreAiCollaborationSchema>;
+
 /** Metadata-only Task -> original conversation navigation. A host reauthorizes
  * the original task before returning this; no route or execution grant exists. */
 export const CORE_AI_TASK_WORKSPACE_REFERENCE_VERSION = 'task-workspace-reference-1' as const;
@@ -262,6 +271,7 @@ export const CoreAiContributionSchema = z.object({
   implementationVersion: CoreReleaseVersionSchema,
   /** 可同时声明尚未发布的技能。旧版贡献继续按原模板装配。 */
   agentDirectory: CoreAgentDirectorySchema.optional(),
+  collaboration: CoreAiCollaborationSchema.optional(),
   capabilities: z.array(CoreAiCapabilitySchema).max(500),
   checkpoints: z.array(z.object({ id: localId, capabilities: unique(CoreAiCapabilityReferenceSchema, 128) }).strict()).max(128),
   presets: z.array(CoreAiPresetSchema).max(64),
