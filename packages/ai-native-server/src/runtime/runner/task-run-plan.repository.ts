@@ -206,14 +206,11 @@ export class TaskRunPlanRepository<Database extends Db = Db> {
     return this.planAuthority.authorize(structuredClone(plan), structuredClone(lease), native);
   }
 
-  /** Publication can preserve pending work. Only new execution needs a live
-   * goal, even if its host proof and Run lease outlast the frozen deadline.
-   * Recheck on delivery after any remaining lease or transaction awaits. */
-  private assertGoalOpen(plan: AiTaskRunnerPlan | undefined) {
-    const deadline = plan?.goalPlan?.goal.deadline;
-    if (deadline == null) return;
-    const now = this.wall().getTime();
-    if (!Number.isFinite(now) || !(Date.parse(deadline) > now)) throw denied();
+  /** New work needs both the frozen goal and this read's host proof. Their
+   * earlier cutoff can pass during final checks or transaction completion.
+   * Original receipt reads never acquire a new-work proof. */
+  private assertOpenUntil(until: number | undefined) {
+    if (until !== undefined && !(until > this.wall().getTime())) throw denied();
   }
 
   protected async access(lease: AiTaskRunnerLease, mode: RunAccess = 'work', transaction?: Tx) {
@@ -288,7 +285,7 @@ export class TaskRunPlanRepository<Database extends Db = Db> {
       || task && (task.revision !== current.revision || task.status !== current.status.toLowerCase()
         || task.cancelRequestedAt !== null)) throw denied();
     // Keep the original current plan authority, including its Native host checks.
-    const saved = await this.currentPlan(native, lease, before.scopeId, false, native);
+    const { plan: saved, workUntil } = await this.planEvidence(native, lease, before.scopeId, false, native);
     await this.heldRows(native, lease, before);
     const plan = { ...saved, taskRevision: current.revision };
     const origin = await this.originRows(plan, lease, before, native,
@@ -299,7 +296,7 @@ export class TaskRunPlanRepository<Database extends Db = Db> {
     if (!final || final.id !== current.id || final.scopeId !== current.scopeId || final.revision !== current.revision
       || final.status !== current.status || final.cancelRequestedAt !== null) throw denied();
     await this.heldRows(native, lease, after);
-    this.assertGoalOpen(plan);
+    this.assertOpenUntil(workUntil);
     return { scopeId: before.scopeId, plan, origin };
   }
 
@@ -363,10 +360,12 @@ export class TaskRunPlanRepository<Database extends Db = Db> {
     if (task.status !== 'RUNNING' || task.cancelRequestedAt !== null) throw denied();
     await this.heldRows(native, lease, before);
     let definition = provided && structuredClone(provided);
+    let workUntil: number | undefined;
     if (!definition) {
-      const saved = await this.currentPlan(native, lease, before.scopeId, false, native);
+      const saved = await this.planEvidence(native, lease, before.scopeId, false, native);
+      workUntil = saved.workUntil;
       await this.heldRows(native, lease, before);
-      const plan = { ...saved, taskRevision: task.revision };
+      const plan = { ...saved.plan, taskRevision: task.revision };
       const origin = await this.originRows(plan, lease, before, native, () => this.heldRows(native, lease, before), native);
       definition = { taskId: origin.taskId, runId: origin.runId, steps: structuredClone(origin.steps), limits: structuredClone(origin.limits),
         bindingHash: requestFingerprint({ version: 'existing-plan-preparation-1', plan: requestFingerprint(origin) }) };
@@ -375,6 +374,7 @@ export class TaskRunPlanRepository<Database extends Db = Db> {
     const origin = await readOriginalPreparationOrigin(this.db, this.planAuthority, undefined, true,
       definition, lease, before.scopeId, native);
     await this.finishPreparationRead(native, lease, 'work', before, task);
+    this.assertOpenUntil(workUntil);
     return { scopeId: before.scopeId, definition, origin };
   }
 
@@ -441,14 +441,18 @@ export class TaskRunPlanRepository<Database extends Db = Db> {
    * An existing Native is reused; legacy suppliers retain their root reads. */
   async withRunObservation<T>(lease: AiTaskRunnerLease, observe: (tx?: Tx) => Promise<T>, transaction?: Tx): Promise<T> {
     if (!this.nativeScope) return observe();
-    if (transaction) return observe(transaction);
     const fixed = structuredClone(lease);
-    return this.db.$transaction(tx => this.transactions.withAiTaskTransaction(tx,
+    const result = transaction ? await observe(transaction) : await this.db.$transaction(tx => this.transactions.withAiTaskTransaction(tx,
       { kind: 'task_control', taskId: fixed.taskId }, () => observe(tx)),
     { isolationLevel: prismaRuntime.TransactionIsolationLevel.Serializable, maxWait: 2500, timeout: 5000 });
+    // A fresh holder is required through delivery, even after the last Native
+    // read. An empty deadline is an internal ledger projection, not a lease.
+    if (fixed.expiresAt !== '') this.assertOpenUntil(Date.parse(fixed.expiresAt));
+    return result;
   }
 
   async assertHeldRun(lease: AiTaskRunnerLease, transaction?: Tx): Promise<string> {
+    lease = structuredClone(lease);
     if (this.nativeScope && !transaction) return this.withRunObservation(lease, tx => this.assertHeldRun(lease, tx));
     const native = this.nativeScope ? transaction : undefined;
     const access = await this.access(lease, 'work', native);
@@ -460,6 +464,7 @@ export class TaskRunPlanRepository<Database extends Db = Db> {
    * live holder; empty released/terminal observation can read saved measurements
    * after release/expiry, never capture, prepare, dispatch or write a new marker. */
   async assertAccountingRun(lease: AiTaskRunnerLease, transaction?: Tx, mode: 'accounting' | 'recovery_time' = 'accounting'): Promise<string> {
+    lease = structuredClone(lease);
     if (this.nativeScope && !transaction) return this.withRunObservation(lease, tx => this.assertAccountingRun(lease, tx, mode));
     const native = this.nativeScope ? transaction : undefined;
     const access = await this.access(lease, mode, native);
@@ -511,8 +516,8 @@ export class TaskRunPlanRepository<Database extends Db = Db> {
 
   async assertExecutable(lease: AiTaskRunnerLease, transaction?: Tx): Promise<void> {
     lease = structuredClone(lease);
-    const plan = await this.withRunObservation(lease, native => this.executablePlan(lease, native), transaction);
-    this.assertGoalOpen(plan);
+    const workUntil = await this.withRunObservation(lease, native => this.executablePlan(lease, native), transaction);
+    this.assertOpenUntil(workUntil);
   }
 
   private async executablePlan(lease: AiTaskRunnerLease, native?: Tx) {
@@ -522,9 +527,9 @@ export class TaskRunPlanRepository<Database extends Db = Db> {
     if (!task || task.id !== lease.taskId || task.scopeId !== access.scopeId || task.status !== 'RUNNING' || task.cancelRequestedAt !== null) throw denied();
     const saved = await (native ?? this.db).aiTaskRunPlan.findUnique({ where: { scopeId_taskId_runId: {
       scopeId: access.scopeId, taskId: lease.taskId, runId: lease.runId } } });
-    const plan = saved ? await this.currentPlan(native ?? this.db, lease, access.scopeId, false, native) : undefined;
+    const evidence = saved ? await this.planEvidence(native ?? this.db, lease, access.scopeId, false, native) : undefined;
     await this.held(native ?? this.db, lease, access, false, 'work', native);
-    return plan;
+    return evidence?.workUntil;
   }
 
   private async publishedHead(db: Pick<PrismaClient, 'aiRun'>, scopeId: string, taskId: string) {
@@ -733,15 +738,15 @@ export class TaskRunPlanRepository<Database extends Db = Db> {
     task = structuredClone(task); lease = structuredClone(lease);
     if (accountingOnly && !recovery) throw denied();
     const mode = accountingOnly ? 'accounting' : recovery ? 'settle' : 'work';
-    const plan = await this.withRunObservation(lease, async native => {
+    const { plan, workUntil } = await this.withRunObservation(lease, async native => {
       const db = native ?? this.db, access = await this.access(lease, mode, native);
       await this.held(db, lease, access, false, mode, native);
-      const saved = await this.currentPlan(db, lease, access.scopeId, recovery, native);
-      if (saved.taskId !== task.taskId) throw denied();
+      const saved = await this.planEvidence(db, lease, access.scopeId, recovery, native);
+      if (saved.plan.taskId !== task.taskId) throw denied();
       await this.held(db, lease, access, false, mode, native);
       return saved;
     }, transaction);
-    if (!recovery) this.assertGoalOpen(plan);
+    this.assertOpenUntil(workUntil);
     return { ...plan, taskRevision: task.revision };
   }
 
@@ -752,17 +757,22 @@ export class TaskRunPlanRepository<Database extends Db = Db> {
     expected?: AiTaskPlanVersionDraft, transaction?: Tx): Promise<{ plan: AiTaskRunnerPlan; version: AiTaskPlanVersionDraft }> {
     task = structuredClone(task); lease = structuredClone(lease); expected = expected && structuredClone(expected);
     if (!this.nativeScope || expected && !isAiTaskPlanVersion(expected)) throw denied();
-    if (!transaction) {
-      const result = await this.withRunObservation(lease, tx => this.resolveVersion(task, lease, expected, tx));
-      this.assertGoalOpen(result.plan);
-      return result;
-    }
+    const { plan, version, workUntil } = await this.withRunObservation(lease, native => {
+      if (!native) throw denied();
+      return this.versionOn(task, lease, expected, native);
+    }, transaction);
+    this.assertOpenUntil(workUntil);
+    return { plan, version };
+  }
+
+  private async versionOn(task: AiTaskRunnerTaskMetadata, lease: AiTaskRunnerLease,
+    expected: AiTaskPlanVersionDraft | undefined, transaction: Tx) {
     const access = await this.access(lease, 'work', transaction);
     await this.held(transaction, lease, access, false, 'work', transaction);
     const current = await this.preparationTask(transaction, lease, access);
     if (current.id !== task.taskId || current.revision !== task.revision || current.status.toLowerCase() !== task.status
       || current.cancelRequestedAt !== null || task.cancelRequestedAt !== null || !['QUEUED', 'RUNNING'].includes(current.status)) throw conflict();
-    const plan = await this.currentPlan(transaction, lease, access.scopeId, false, transaction);
+    const { plan, workUntil } = await this.planEvidence(transaction, lease, access.scopeId, false, transaction);
     if (!plan.goalPlan) throw unavailable();
     const graph = plan.goalPlan.graph;
     const version: AiTaskPlanVersionDraft = { taskId: plan.taskId, runId: plan.runId, taskRevision: current.revision,
@@ -770,8 +780,7 @@ export class TaskRunPlanRepository<Database extends Db = Db> {
       parentRunId: graph.parentRunId, planHash: requestFingerprint(plan), goalPlanHash: requestFingerprint(plan.goalPlan) };
     if (!isAiTaskPlanVersion(version) || expected && requestFingerprint(expected) !== requestFingerprint(version)) throw conflict();
     await this.finishPreparationRead(transaction, lease, 'work', access, current);
-    this.assertGoalOpen(plan);
-    return { plan: { ...plan, taskRevision: current.revision }, version };
+    return { plan: { ...plan, taskRevision: current.revision }, version, workUntil };
   }
 
   async resourceOrigin(plan: AiTaskRunnerPlan, lease: AiTaskRunnerLease, accountingOnly = false, transaction?: Tx): Promise<AiTaskRunnerPlan> {
@@ -840,6 +849,10 @@ export class TaskRunPlanRepository<Database extends Db = Db> {
   }
 
   protected async currentPlan(db: Pick<PrismaClient, 'aiTaskRunPlan' | 'aiRun'>, lease: AiTaskRunnerLease, scopeId: string, originalOnly = false, transaction?: Tx) {
+    return (await this.planEvidence(db, lease, scopeId, originalOnly, transaction)).plan;
+  }
+
+  private async planEvidence(db: Pick<PrismaClient, 'aiTaskRunPlan' | 'aiRun'>, lease: AiTaskRunnerLease, scopeId: string, originalOnly: boolean, transaction?: Tx) {
     const row = await db.aiTaskRunPlan.findUnique({ where: { scopeId_taskId_runId: { scopeId, taskId: lease.taskId, runId: lease.runId } } });
     if (!row) throw unavailable();
     if (row.scopeId !== scopeId || row.taskId !== lease.taskId || row.runId !== lease.runId
@@ -856,9 +869,12 @@ export class TaskRunPlanRepository<Database extends Db = Db> {
         if (!head || head.id !== lease.runId || head.sequence !== plan.goalPlan.graph.planRevision) throw conflict();
       }
       const proof = planProofSchema.parse(await this.authorize(plan, lease, transaction));
-      if (proof.authorityHash !== row.authorityHash || proof.policyVersion !== row.policyVersion || Date.parse(proof.expiresAt) <= this.wall().getTime()) throw denied();
-      this.assertGoalOpen(plan);
+      if (proof.authorityHash !== row.authorityHash || proof.policyVersion !== row.policyVersion) throw denied();
+      const deadline = plan.goalPlan?.goal.deadline;
+      const workUntil = Math.min(Date.parse(proof.expiresAt), deadline == null ? Infinity : Date.parse(deadline));
+      this.assertOpenUntil(workUntil);
+      return { plan, workUntil };
     }
-    return plan;
+    return { plan, workUntil: undefined };
   }
 }
