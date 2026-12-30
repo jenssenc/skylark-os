@@ -2,7 +2,7 @@
  * 所有SQL均为固定参数化语句；不得把此事务端口暴露给HTTP或用内存台账回退。 */
 import { randomUUID } from "node:crypto";
 import type { AutomationEventEnvelope } from "@rental-os/core-contracts/platform-events";
-import type { AutomationRuleDefinition } from "@rental-os/core-contracts/automation";
+import type { AutomationOriginalReference, AutomationRuleDefinition } from "@rental-os/core-contracts/automation";
 import type { AutomationExecutionReason, AutomationExecutionState } from "@rental-os/platform-contracts/automation";
 import type { PlatformEventState } from "@rental-os/platform-contracts/events";
 
@@ -53,6 +53,21 @@ export function assertAutomationTransaction(transaction: AutomationTransaction):
 }
 export function parseAutomationJson<T>(value: unknown): T {
   return (typeof value === "string" ? JSON.parse(value) : structuredClone(value)) as T;
+}
+export function automationResultReference(value: unknown): AutomationOriginalReference | null {
+  if (!value || typeof value !== "object" || !("type" in value) || !("id" in value)) return null;
+  const { type, id } = value;
+  return typeof type === "string" && /^[a-z][a-z0-9_.:-]{0,79}$/u.test(type)
+    && typeof id === "string" && id.length <= 191 && id.trim() ? { type, id } : null;
+}
+
+/** 成功必须能定位本次派发的原结果。旧格式只读 reference，不从历史尝试或当前规则补证。 */
+export function observeAutomationResult(row: Pick<StoredAutomationExecution, "status" | "reason" | "dispatchedAt" | "result">) {
+  const result = parseAutomationJson<{ originalResult?: unknown; reference?: unknown } | null>(row.result);
+  const originalResult = result ? automationResultReference(Object.hasOwn(result, "originalResult") ? result.originalResult : result.reference) : null;
+  if (row.status === "success" && (!row.dispatchedAt || !originalResult))
+    return { state: "unknown" as const, reason: "original_result_required" as const, originalResult: null };
+  return { state: row.status, reason: row.reason, originalResult };
 }
 /** 锁内确认的租户不可用与数据库/结构读取失败分别处理；不按任意错误文本判断可跳过。 */
 export class AutomationTenantUnavailableError extends Error {

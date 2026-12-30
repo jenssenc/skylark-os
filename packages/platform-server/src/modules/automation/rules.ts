@@ -11,7 +11,7 @@ import type { AutomationManagementAuthority } from "./authority";
 import { automationDefinitionHash, validateAutomationDefinition } from "./definition";
 import { previewAutomationSchedule } from "./schedule";
 import { AUTOMATION_POLICY, AUTOMATION_TRANSACTION_OPTIONS, lockAutomationTenant, parseAutomationJson, readAutomationExecution,
-  readAutomationVersion, writeAutomationAudit, type AutomationDatabase, type AutomationTransaction, type StoredAutomationRule } from "./store";
+  observeAutomationResult, readAutomationVersion, writeAutomationAudit, type AutomationDatabase, type AutomationTransaction, type StoredAutomationRule } from "./store";
 
 export interface AutomationRuleAccess<Tx extends AutomationTransaction> {
   /** 发布/展示时复核所选Core当前状态/成员使用权和所声明字段权限；不从注册目录默认允许。 */
@@ -161,17 +161,17 @@ export class AutomationRulesApplication<Tx extends AutomationTransaction = Autom
       if (!row) throw new NotFoundException("自动化执行不存在");
       await this.access.assertExecution(transaction, user, id);
       const version = await readAutomationVersion(transaction, user.tenantId, row.ruleId, row.ruleVersion);
-      const result = parseAutomationJson<{ originalResult?: { type: string; id: string } | null } | null>(row.result);
+      const { state, reason, originalResult } = observeAutomationResult(row);
       const publication = await this.publication(transaction, user, version.definition, version.definitionHash);
       return { id: row.id, ruleId: row.ruleId, ruleVersion: row.ruleVersion, ruleHash: version.definitionHash, actionKey: row.actionKey,
         ...(publication && { publication }),
         delegateUserId: version.delegateUserId,
-        eventId: row.eventId, scheduledFor: row.scheduledFor?.toISOString() ?? null, state: row.status, reason: row.reason,
+        eventId: row.eventId, scheduledFor: row.scheduledFor?.toISOString() ?? null, state, reason,
         attempt: row.attempt, maxAttempts: row.maxAttempts, nextAttemptAt: row.scheduledAt?.toISOString() ?? null,
         startedAt: row.startedAt?.toISOString() ?? null, finishedAt: row.finishedAt?.toISOString() ?? null, createdAt: row.createdAt.toISOString(),
-        originalResult: result?.originalResult ?? null, approvalReference: row.approvalReference,
-        recovery: ["unknown", "running", "cancel_requested"].includes(row.status) || row.status === "manual" && row.dispatchedAt !== null ? "read_original_result"
-          : row.status === "manual" ? "manual_review" : "none" };
+        originalResult, approvalReference: row.approvalReference,
+        recovery: row.dispatchedAt && ["unknown", "running", "cancel_requested", "manual"].includes(state) ? "read_original_result"
+          : state === "manual" ? "manual_review" : "none" };
     });
   }
   cancel(id: string) {
@@ -180,7 +180,7 @@ export class AutomationRulesApplication<Tx extends AutomationTransaction = Autom
       const row = await readAutomationExecution(transaction, user.tenantId, id, true);
       if (!row) throw new NotFoundException("自动化执行不存在");
       await this.access.assertExecution(transaction, user, id);
-      if (["success", "failed", "denied", "cancelled", "skipped"].includes(row.status)) return { id, state: row.status };
+      if (["success", "failed", "denied", "cancelled", "skipped"].includes(row.status)) return { id, state: observeAutomationResult(row).state };
       const state = row.dispatchedAt ? "cancel_requested" : "cancelled";
       await transaction.$executeRaw`UPDATE "AsyncJob" SET "status" = ${state}, "updatedAt" = (CURRENT_TIMESTAMP(3) AT TIME ZONE 'UTC'),
         "finishedAt" = CASE WHEN ${state === "cancelled"} THEN (CURRENT_TIMESTAMP(3) AT TIME ZONE 'UTC') ELSE NULL END WHERE "tenantId" = ${user.tenantId} AND "id" = ${id}`;
@@ -197,9 +197,12 @@ export class AutomationRulesApplication<Tx extends AutomationTransaction = Autom
       const row = await readAutomationExecution(transaction, user.tenantId, id, true);
       if (!row) throw new NotFoundException("自动化执行不存在");
       await this.access.assertExecution(transaction, user, id);
-      if (!row.dispatchedAt || !["unknown", "manual", "cancel_requested"].includes(row.status))
+      if (!row.dispatchedAt || !["unknown", "manual", "cancel_requested"].includes(observeAutomationResult(row).state))
         throw new ForbiddenException("只有已派发的原结果允许核对，不允许从此入口重发");
-      await transaction.$executeRaw`UPDATE "AsyncJob" SET "status" = 'unknown', "scheduledAt" = (CURRENT_TIMESTAMP(3) AT TIME ZONE 'UTC'), "updatedAt" = (CURRENT_TIMESTAMP(3) AT TIME ZONE 'UTC')
+      await transaction.$executeRaw`UPDATE "AsyncJob" SET "status" = 'unknown', "finishedAt" = NULL, "scheduledAt" = (CURRENT_TIMESTAMP(3) AT TIME ZONE 'UTC'), "updatedAt" = (CURRENT_TIMESTAMP(3) AT TIME ZONE 'UTC')
+        WHERE "tenantId" = ${user.tenantId} AND "id" = ${id}`;
+      // 存量成功标记缺原结果时，显式安排同键只读核对，保留派发时间、次数和原批准。
+      if (row.status === "success") await transaction.$executeRaw`UPDATE automation_executions SET "reason" = 'original_result_required'
         WHERE "tenantId" = ${user.tenantId} AND "id" = ${id}`;
       await writeAutomationAudit(transaction, user.tenantId, user.id, "automation.execution.reconcile", id, { actionKey: row.actionKey });
       return { id, state: "unknown" as const, recovery: "read_original_result" as const };

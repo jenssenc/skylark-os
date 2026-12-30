@@ -8,7 +8,7 @@ import { CollaborationRunSchema, CollaborationReferenceSchema, type Collaboratio
   type CollaborationRegistry } from "@rental-os/core-contracts/collaboration";
 import type { AutomationActionInvocation, AutomationObservationPurpose } from "@rental-os/core-contracts/automation";
 import { CoreEventEnvelopeSchema } from "@rental-os/core-contracts/events";
-import { parseAutomationJson, readAutomationExecution, readAutomationVersion, type AutomationTransaction } from "../automation/store";
+import { observeAutomationResult, parseAutomationJson, readAutomationExecution, readAutomationVersion, type AutomationTransaction } from "../automation/store";
 import { AutomationRuleDefinitionSchema } from "@rental-os/core-contracts/automation";
 import { CollaborationObjects } from "./objects";
 import { PostgresCollaborationStore } from "./store";
@@ -87,7 +87,6 @@ export class CollaborationRuns<Tx extends AutomationTransaction> {
     if (rows.length) {
       if (rows[0].automationExecutionId !== invocation.executionId || rows[0].eventId !== invocation.event.id)
         throw new ConflictException("本协作步骤已有原执行，禁止换规则或操作键重建");
-      return;
     }
     const index = definition.steps.findIndex(step => step.id === stepId);
     if (index === 0 && invocation.event.id !== run.sourceEventId) throw new ForbiddenException("首步事件与协作来源不同");
@@ -95,10 +94,13 @@ export class CollaborationRuns<Tx extends AutomationTransaction> {
       const predecessor = await this.step(transaction, run, definition.steps[index - 1].id);
       const execution = predecessor && await readAutomationExecution(transaction, run.tenantId, predecessor.automationExecutionId);
       // 后继事件须携带原协作ID及前步原事件因果，不能从任意相同客户事件接入。
-      if (!execution || execution.status !== "success" || invocation.event.payload.collaborationId !== run.id
-        || invocation.event.causeEventId !== predecessor!.eventId)
+      if (!predecessor || !execution || observeAutomationResult(execution).state !== "success" || execution.eventId !== predecessor.eventId
+        || invocation.event.payload.collaborationId !== run.id
+        || invocation.event.causeEventId !== predecessor.eventId)
         throw new ConflictException("前步原结果尚未成功核定或后继事件因果不一致");
     }
+    // 已关联的步骤在准备和执行时也要核前步收据；关联本身不证明前步成功。
+    if (rows.length) return;
     await transaction.$executeRaw`INSERT INTO collaboration_steps ("tenantId", "runId", "stepId", "eventId", "automationExecutionId")
       VALUES (${run.tenantId}, ${run.id}, ${stepId}, ${invocation.event.id}, ${invocation.executionId})`;
   }

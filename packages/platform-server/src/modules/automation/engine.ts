@@ -10,7 +10,7 @@ import type { PlatformDiagnosticRecorder } from "../../diagnostics/recorder";
 import { deliverAutomationNotification, readAutomationNotificationResult } from "../notifications/automation-notification";
 import { automationActionInput, automationConditionsMatch } from "./definition";
 import { AutomationQueue } from "./queue";
-import { AUTOMATION_POLICY, AUTOMATION_TRANSACTION_OPTIONS, type AutomationClaim, type AutomationTransaction, type LoadedAutomationExecution } from "./store";
+import { AUTOMATION_POLICY, AUTOMATION_TRANSACTION_OPTIONS, automationResultReference, type AutomationClaim, type AutomationTransaction, type LoadedAutomationExecution } from "./store";
 import type { CoreAutomationDelegateRequest } from "./authority";
 
 export const AUTOMATION_DIAGNOSTIC_OPERATIONS = ["automation.event.handoff", "automation.job.advance", "automation.job.reconcile"] as const;
@@ -178,10 +178,8 @@ export class AutomationEngine<Tx extends AutomationTransaction = AutomationTrans
   }
 
   private async recordOutcome(claim: AutomationClaim, loaded: LoadedAutomationExecution, outcome: AutomationActionOutcome): Promise<boolean> {
-    const reference = outcome?.reference;
+    const reference = automationResultReference(outcome?.reference);
     if (!outcome || !["succeeded", "failed", "not_submitted", "unknown"].includes(outcome.state)
-      || reference !== null && (!reference || !/^[a-z][a-z0-9_.:-]{0,79}$/u.test(reference.type)
-        || typeof reference.id !== "string" || !reference.id || reference.id.length > 191)
       || outcome.state !== "unknown" && reference === null) {
       await this.queue.finish(claim, { state: "unknown", reason: "original_result_required" }); return false;
     }

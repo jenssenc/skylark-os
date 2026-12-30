@@ -84,6 +84,8 @@ Webhook、协作等下游应在未完成、unknown或仍需原键核对时保留
 
 状态/attempt/result只在AsyncJob；关联表存规则版/触发键/动作键及claim/fence/lease。动作前独立持久化派发标记，原动作事务再核领取/启停。过期或失应答只读原结果，不换键、不以空结果推断未执行。只有原动作明确not_submitted、声明允许且未耗尽时才有限退避重试；核对路径不自动重发。
 
+列表与详情只把有派发记录及有效原结果引用的成功项显示为成功。存量成功项缺证时显示待核，不允许按新版本重办。已有派发记录时，可经原 `reconcile` 安排同一动作键的结果读取，核不到时仍为待核；没有派发记录时，不自动入队，也不从接续或核对入口派发。
+
 cancel在未派发时终结，已派发只记取消请求；reconcile安排查原结果；resume仅继续未派发且依赖/准备/批准待核的同实例。派发标记事务COMMIT失应答时，错误收尾在原锁内读取持久dispatchedAt：存在则unknown并只核原结果；无可靠读取时保留原领取供恢复，不清标记或重派。迟到、断档、不兼容、重试耗尽要处理原来源/结果，不能靠继续越过。reprocess要求原实例已终结、事件在7天窗口、显式新UUID、当前更高发布版和摘要；生成独立执行保留旧账，unknown/在途不能绕过。新版本请求失应答沿`POST executions/:id/reprocess-result`传原requestId/version/definitionHash只读原定位，不另起UUID或重派。
 
 通用JobLedger不创建/执行automation.execute、comment.mention或正式business-components.mention-reference，也不释放其payload/result；旧80条列表与10条手动运行不承担此调度。
@@ -92,7 +94,7 @@ cancel在未派发时终结，已派发只记取消请求；reconcile安排查�
 
 当前 PostgreSQL 17 [公共初始迁移](../../../../../apps/platform-api/prisma/migrations/20261219000000_pg_public_foundation/migration.sql)包含历史公共数据0.1.11新增的AutomationEvent/ObjectPosition/ReceiptCursor/Rule/RuleVersion/Execution/Tenant七模型，复用原AsyncJob/NotificationSendLog/OperationLog，历史SQL不改。旧AI/MCP候选声明`<0.1.11`时仍拒绝新版，须另核新兼容组合。
 
-retention/prune每轮检查最多50个90天前已终结实例、50个无执行/因果引用旧事件，覆盖7天重放期。有静态保留参加者时逐项通过上述检查，响应额外给出相应的`retainedExecutions`/`retainedEvents`；`executions`/`events`仅计实际删除数。扫描位置与本轮删除保存在同一原OperationLog清理审计，按结束/登记时间及ID继续；永久保留的最老50条不会挡住后续候选。扫描到底后下一轮从头复核已释放引用。同毫秒审计用内部序号区分，createdAt保持真实采样时间；时钟回退或游标损坏拒绝本轮。位置不是授权，每次仍核原终态、引用和当前参加者，失败整轮回滚。无保留参加者不启用游标、不增加原响应字段。
+retention/prune每轮检查最多50个90天前已终结实例、50个无执行/因果引用旧事件，覆盖7天重放期。有静态保留参加者时逐项通过上述检查，响应额外给出相应的`retainedExecutions`/`retainedEvents`；`executions`/`events`仅计实际删除数。扫描位置与本轮删除保存在同一原OperationLog清理审计，按结束/登记时间及ID继续；永久保留的最老50条不会挡住后续候选。扫描到底后下一轮从头复核已释放引用。同毫秒审计用内部序号区分，createdAt保持真实采样时间；时钟回退或游标损坏拒绝本轮。位置不是授权，每次仍核原终态、引用和当前参加者，失败整轮回滚。即使没有保留参加者，执行清理也沿原审计游标跳过缺证的成功记录，保留执行、作业和原通知；响应字段不变。
 
 重叠策略直接skipped的实例在原入队事务记finishedAt；unknown/manual/在途、收据游标和连续序号不按TTL删。规则历史在明确上限内保留；租户永久删除须独立处理原引用，不级联抹结果。
 

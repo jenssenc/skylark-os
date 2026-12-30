@@ -5,7 +5,7 @@ import type { SystemUserRow } from "@rental-os/platform-contracts";
 import type { PlatformEventSummary } from "@rental-os/platform-contracts/events";
 import type { AutomationManagementAuthority } from "./authority";
 import type { AutomationRuleAccess } from "./rules";
-import { AUTOMATION_TRANSACTION_OPTIONS, parseAutomationJson, type AutomationDatabase, type AutomationTransaction,
+import { AUTOMATION_TRANSACTION_OPTIONS, observeAutomationResult, parseAutomationJson, type AutomationDatabase, type AutomationTransaction,
   type StoredAutomationEvent, type StoredAutomationExecution } from "./store";
 
 export interface AutomationObservationAccess<Tx extends AutomationTransaction> {
@@ -39,7 +39,7 @@ export class AutomationObservations<Tx extends AutomationTransaction = Automatio
   executions(cursor = "", ruleId: string | null = null) {
     return this.run(async (transaction, user) => {
       const scanned = await transaction.$queryRaw<StoredAutomationExecution[]>`
-        SELECT e.*, j."status", j."attempt", j."maxAttempts", j."createdAt" FROM automation_executions e
+        SELECT e.*, j."status", j."attempt", j."maxAttempts", j."createdAt", j."result" FROM automation_executions e
         JOIN "AsyncJob" j ON j."tenantId" = e."tenantId" AND j."id" = e."id"
         WHERE e."tenantId" = ${user.tenantId} AND e."id" > ${cursor} AND (CAST(${ruleId} AS TEXT) IS NULL OR e."ruleId" = ${ruleId})
         ORDER BY e."id" LIMIT 51`;
@@ -47,7 +47,8 @@ export class AutomationObservations<Tx extends AutomationTransaction = Automatio
       for (const row of scanned.slice(0, 50)) {
         try { await this.rules.assertExecution(transaction, user, row.id); }
         catch (error) { if (error instanceof ForbiddenException || error instanceof NotFoundException) continue; throw error; }
-        rows.push({ id: row.id, ruleId: row.ruleId, ruleVersion: row.ruleVersion, state: row.status, reason: row.reason,
+        const { state, reason } = observeAutomationResult(row);
+        rows.push({ id: row.id, ruleId: row.ruleId, ruleVersion: row.ruleVersion, state, reason,
           attempt: row.attempt, maxAttempts: row.maxAttempts, createdAt: row.createdAt.toISOString() });
       }
       return { rows, nextCursor: scanned.length > 50 ? scanned[49].id : null };

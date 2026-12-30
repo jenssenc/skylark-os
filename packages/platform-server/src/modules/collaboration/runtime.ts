@@ -7,7 +7,7 @@ import { registerCoreAutomationActions, type AutomationActionInvocation, type Au
 import type { PlatformPrincipal, SystemUserRow } from "@rental-os/platform-contracts";
 import { requestFingerprint } from "@rental-os/platform-contracts/request-fingerprint";
 import { PlatformAutomationManagementAuthority, type AutomationIdentityTransaction } from "../automation/authority";
-import { AUTOMATION_TRANSACTION_OPTIONS, assertAutomationTransaction, parseAutomationJson, readAutomationVersion,
+import { AUTOMATION_TRANSACTION_OPTIONS, assertAutomationTransaction, observeAutomationResult, parseAutomationJson, readAutomationVersion,
   type AutomationDatabase, type StoredAutomationExecution } from "../automation/store";
 import type { PlatformPrincipalAuthority } from "../platform/platform-principal.authority";
 import type { PlatformAutomationRuntime } from "../automation/runtime";
@@ -59,12 +59,9 @@ export function createPlatformCollaboration<Tx extends AutomationIdentityTransac
       definition => work(definition, new Map(rows.map(row => [row.stepId, row]))));
   };
   const stepSummary = (stepId: string, execution: StepExecution | undefined) => {
-    const result = execution ? parseAutomationJson<{ originalResult?: unknown; reference?: unknown }>(execution.result ?? {}) : null;
-    const candidate = result?.reference ?? result?.originalResult;
-    const reference = candidate && typeof candidate === "object" && "type" in candidate && "id" in candidate
-      && typeof candidate.type === "string" && typeof candidate.id === "string" ? { type: candidate.type, id: candidate.id } : null;
+    const result = execution ? observeAutomationResult(execution) : null;
     return { stepId, executionId: execution?.id ?? null, actionKey: execution?.actionKey ?? null,
-      state: execution?.status ?? "not_started", reason: execution?.reason ?? null, originalResult: reference,
+      state: result?.state ?? "not_started", reason: result?.reason ?? null, originalResult: result?.originalResult ?? null,
       recovery: execution?.dispatchedAt ? "read_original_result" as const : "not_dispatched" as const };
   };
   const detail = (id: string) => run(async (transaction, user) => {
