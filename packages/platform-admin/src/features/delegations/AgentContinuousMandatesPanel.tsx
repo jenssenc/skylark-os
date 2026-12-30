@@ -36,7 +36,8 @@ import type {
   MandateLocator
 } from './mandate-types';
 import { validateAiDelegationMandateDraft } from '@rental-os/platform-contracts';
-import { canResumeMandate, mandateCalls, mandateNextTime, mandateNotice, mandateRoundMatches, mandateStatusBucket, validMandateWakeups } from './mandate-types';
+import { canResumeMandate, handoffNoticeKey, mandateCalls, mandateContinuity, mandateHandoffLabel, mandateNextTime, mandateNotice,
+  mandateRoundMatches, mandateStatusBucket, validMandateWakeups } from './mandate-types';
 import { AgentMandateDetailDrawer } from './AgentMandateDetailDrawer';
 import styles from './AgentContinuousMandates.module.css';
 
@@ -268,11 +269,15 @@ function MandateList({ role, identityKey, source, sessionSignal, tenantId, subje
             throw new Error('Invalid mandate scope');
           }
           seen.add(mandate.mandateId);
+          if (item.continuity !== undefined) item = { ...item, continuity: mandateContinuity(item, checked) };
           // 用服务端观察时刻计算本地剩余时间，避免跨期仍展示上期额度或已到期的操作。
           if (checked !== undefined) {
             const period = item.budgetUsage.period;
             const deadline = item.coverage?.firstDeadline;
             const next = mandateNextTime(item);
+            const handoff = item.continuity?.handoff;
+            if (handoff?.nextDeadline && (handoff.status === 'waiting' || handoff.status === 'offered'))
+              until = Math.min(until, started + (Date.parse(handoff.nextDeadline) - checked));
             if (next) until = Math.min(until, started + (Date.parse(next) - checked));
             if (mandate.status === 'active' && Date.parse(mandate.validFrom) > checked)
               until = Math.min(until, started + (Date.parse(mandate.validFrom) - checked));
@@ -325,7 +330,7 @@ function MandateList({ role, identityKey, source, sessionSignal, tenantId, subje
             setNotice(label('上轮运行已变化或暂时无法核实，请在唤醒记录中按原事件核对。',
               'The previous run changed or could not be verified. Check the original event in wakeup history.'));
           } else if (expected && (performance.now() >= expected.until || expected.status !== rows[0].mandate.status
-            || expected.reason !== mandateNotice(rows[0]))) {
+            || expected.reason !== mandateNotice(rows[0]) || expected.handoff !== handoffNoticeKey(rows[0]))) {
             setNotice(label('原提醒已过期或状态已变化，请查看当前委托。', 'The alert expired or changed. Review the current mandate.'));
           } else setSelectedId(originalId);
         }
@@ -478,7 +483,8 @@ function MandateList({ role, identityKey, source, sessionSignal, tenantId, subje
       if (!item) return onOpenUpdates ? onOpenUpdates() : onViewAll?.();
       const reason = mandateNotice(item);
       if (!source.readMandate || !reason || !live.current.includes(item) || performance.now() >= visibleUntil) return;
-      const target: MandateLocator = { ...locateMandate(item), notice: { reason, status: item.mandate.status, until: visibleUntil } };
+      const target: MandateLocator = { ...locateMandate(item), notice: { reason, status: item.mandate.status,
+        until: visibleUntil, handoff: handoffNoticeKey(item) } };
       if (onOpenUpdates) return onOpenUpdates(target);
       setNotice(null);
       showOriginal(target);
@@ -495,6 +501,8 @@ function MandateList({ role, identityKey, source, sessionSignal, tenantId, subje
     const needsAttention = notices.length > 0 || !!creation.pending || creation.blocked;
     if (!needsAttention && !pager) return null;
     const reasons = {
+      handoff: label('已通知接手，等待确认', 'Handoff sent, awaiting acceptance'),
+      restricted: label('无人接手，自动办理已暂停', 'No one accepted. Automatic work paused.'),
       storage: label('请检查浏览器存储后核对原操作', 'Check browser storage for the original operation'),
       reconcile: label('原操作或结果待核对', 'Check original operations or results'),
       approval: label('等待审批', 'Approval needed'),
@@ -624,6 +632,7 @@ function MandateList({ role, identityKey, source, sessionSignal, tenantId, subje
                 const { coverage } = item;
                 const calls = mandateCalls(item);
                 const nextAt = mandateNextTime(item);
+                const handoff = mandateHandoffLabel(item, label);
                 const controlLocked = Boolean(item.pendingUnknownOperation) || busy || item.controlBlocked;
                 return (
                   <article key={JSON.stringify([item.mandate.mandateId, item.mandate.revision])} className={styles.mandateCard}>
@@ -670,6 +679,7 @@ function MandateList({ role, identityKey, source, sessionSignal, tenantId, subje
                         <div>
                           <dt>{label('等待处理', 'Waiting')}</dt>
                           <dd>{`${item.waitingCount} ${label('项', 'items')}`}</dd>
+                          {handoff && <dd>{handoff}</dd>}
                           {!!coverage?.awaiting && <dd>{label('待派发触发记录', 'Triggers awaiting dispatch')} · {coverage.awaiting}</dd>}
                           {!!coverage?.interrupted && <dd>{label('派发前已暂停或撤销', 'Paused or revoked before dispatch')} · {coverage.interrupted}</dd>}
                           {coverage?.firstDeadline && <dd>{label('最早派发截止', 'Earliest dispatch deadline')} · {new Date(coverage.firstDeadline).toLocaleString(locale)}</dd>}
@@ -1066,7 +1076,7 @@ function CreateMandateDrawer({
             getValueFromEvent={numEvent} rules={[{ required: true, type: 'integer', min: 1, max: maxCalls }]}>
             <Input type="number" min={1} max={maxCalls} step={1} disabled={busy} />
           </Form.Item>
-          <p className={styles.meta}>{label('按北京时间统计次数。同一批次最多合并 10 条业务事件。', 'Limits use China time. Up to 10 events per batch.')}</p>
+          <p className={styles.meta}>{label('次数按企业设定的时区统计。同一批次最多合并 10 条业务事件。', 'Usage follows the organization’s time zone. Up to 10 events per batch.')}</p>
           <div className={styles.actions}>
             <Button disabled={busy} onClick={onClose}>{label('取消', 'Cancel')}</Button>
             <ConfirmAction

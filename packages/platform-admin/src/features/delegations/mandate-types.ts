@@ -6,6 +6,7 @@ import type {
   AiDelegationMandateStatus,
   AiWakeupDispatchOutcomeDraft
 } from '@rental-os/platform-contracts/ai-delegation-mandate';
+import { CoreReadMandateItemSchema } from '@rental-os/core-contracts/ai';
 
 export type AgentMandateWaitState =
   | 'waiting_event'
@@ -54,7 +55,8 @@ export type MandateLocator = {
   revision: number;
   round?: Pick<AgentMandateRoundOutcomeView, 'taskId' | 'runId'>;
   /** 仅在本次访问中使用。轮次和等待原因可以在控制修订不变时更新。 */
-  notice?: { reason: NonNullable<ReturnType<typeof mandateNotice>>; status: AiDelegationMandateStatus; until: number };
+  notice?: { reason: NonNullable<ReturnType<typeof mandateNotice>>; status: AiDelegationMandateStatus; until: number;
+    handoff?: string };
 };
 
 const validId = (id: string) => typeof id === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,190}$/u.test(id);
@@ -85,6 +87,7 @@ export function validMandateWakeups(items: readonly AgentMandateWakeupLogItem[],
 }
 
 export interface AgentContinuousMandateItem {
+  continuity?: ReturnType<typeof CoreReadMandateItemSchema.shape.continuity.parse>;
   /** Current authorized name, independent of the stored title and target revision. */
   targetLabel?: string;
   canResume?: boolean;
@@ -240,11 +243,49 @@ export function mandateNextTime({ mandate, coverage, budgetUsage, waitState }: A
   if (at && Date.parse(at) < Date.parse(mandate.expiresAt)) return at;
 }
 
+/** Only a server observation can bound a live offer. A bad projection must
+ * not mask other original receipts or fall back to the browser clock. */
+export function mandateContinuity(item: AgentContinuousMandateItem, checkedAt?: number) {
+  const parsed = CoreReadMandateItemSchema.shape.continuity.safeParse(item.continuity);
+  if (!parsed.success) return null;
+  if (!parsed.data?.handoff) return parsed.data;
+  const { handoff } = parsed.data;
+  const { firstDueAt, nextDeadline, status, acceptedAt, level, notification } = handoff;
+  const first = Date.parse(firstDueAt), live = status === 'waiting' || status === 'offered';
+  if (checkedAt === undefined || !(first <= checkedAt) || first < Date.parse(item.mandate.validFrom)
+    || first >= Date.parse(item.mandate.expiresAt) || nextDeadline && Date.parse(nextDeadline) <= first
+    || live && (item.mandate.status !== 'active' || !nextDeadline || Date.parse(nextDeadline) <= checkedAt)
+    || status === 'waiting' && (level !== 0 || notification !== 'none')
+    || status === 'offered' && (!level || notification !== 'delivered' && notification !== 'read')
+    || status === 'accepted' && (!level || nextDeadline || !acceptedAt || Date.parse(acceptedAt) < first || Date.parse(acceptedAt) > checkedAt)
+    || status !== 'accepted' && acceptedAt || status === 'restricted' && nextDeadline) return { ...parsed.data, handoff: null };
+  return parsed.data;
+}
+
+export function handoffNoticeKey(item: AgentContinuousMandateItem) {
+  const work = item.continuity?.handoff;
+  if (work) return JSON.stringify([work.firstDueAt, work.level, work.status, work.notification, work.nextDeadline, work.acceptedAt]);
+}
+
+export function mandateHandoffLabel(item: AgentContinuousMandateItem, label: (zh: string, en: string) => string) {
+  const handoff = item.continuity?.handoff;
+  if (handoff === undefined) return;
+  switch (handoff?.status) {
+    case 'waiting': return label('等待原负责人处理', 'Waiting for the owner');
+    case 'offered': return label('已通知接手，等待确认', 'Handoff sent, awaiting acceptance');
+    case 'restricted': return label('无人接手，任务已暂停，待管理者处理', 'No one accepted. Task paused for manager review.');
+    case 'accepted': return label('已确认接手', 'Handoff accepted');
+    default: return label('接手情况待核对', 'Handoff unverified');
+  }
+}
+
 /** 消息页和工作台每份委托只提示一个原因。停用后仍核对未决原键，
  * 已中断的触发不算漏检，单轮有结果也不代表业务交付或持续目标结束。 */
 export function mandateNotice(item: AgentContinuousMandateItem & { controlBlocked?: boolean }) {
   const { coverage, waitState, lastRound, budgetUsage } = item;
   if (item.controlBlocked) return 'storage';
+  if (item.continuity?.handoff?.status === 'restricted') return 'restricted';
+  if (item.continuity?.handoff?.status === 'offered') return 'handoff';
   if (item.pendingUnknownOperation || waitState === 'unknown_reconcile_required' || lastRound?.roundStatus === 'unknown'
     || item.recentWakeups.some(entry => entry.disposition === 'reconcile_required')) return 'reconcile';
   if (item.mandate.status !== 'active') return;

@@ -40,7 +40,7 @@ export interface ReadMandateOptions<Request, Fact extends ReadWatchFact> {
 }
 interface MandatesService<Request> {
   watch?: ReadWatchLifecycle;
-  handoff?: Omit<ReturnType<typeof createMandateHandoffs>, 'projectIn'>;
+  handoff?: ReturnType<typeof createMandateHandoffs<Request>>['service'];
   listMandates(request: Request, principal: Principal, query: z.infer<typeof CoreReadMandateQuerySchema>):
     Promise<z.infer<typeof CoreReadMandatePageSchema> & { watchPolicy?: Pick<ReadMandatePolicy, 'revision' | 'limits'> }>;
   createMandate(request: Request, principal: Principal, command: z.infer<typeof CoreCreateReadMandateSchema>):
@@ -103,7 +103,9 @@ export function createReadMandates<Request, Fact extends ReadWatchFact>(input: R
   const { readWatchUsage, readRecoveredWakeups, readWatchCoverage, watchReceipt, watchable, roleDigest } = ledger;
   const reader = watch?.mapping(principals);
   const enabled = watch?.enabled === true;
-  const handoff = input.handoff && createMandateHandoffs(input.handoff, { coreId, transactions: input.transactions, clock, principals,
+  const handoff = input.handoff && createMandateHandoffs<Request>(input.handoff, { coreId, transactions: input.transactions, clock, principals,
+    withMember: (request, actor, work) => input.withMember(request, actor, work),
+    transaction: work => db.$transaction(work, transactionOptions),
     async mandateIn(tx, tenantId, id) {
       await input.assertDataAvailable(tx);
       const original = await storeFor(tenantId, tx).lockMandateIn(tx, tenantId, id);
@@ -410,8 +412,7 @@ export function createReadMandates<Request, Fact extends ReadWatchFact>(input: R
   }
 
   return {
-    ...(handoff && { handoff: { advanceIn: handoff.advanceIn, offerIn: handoff.offerIn,
-      acceptIn: handoff.acceptIn, receiptIn: handoff.receiptIn } }),
+    ...(handoff && { handoff: handoff.service }),
     watch: watch && startReadWatch({ db, clock, host: watch, transactions: input.transactions, definition, ledger,
       async authorize(tx, held, actor) {
         const lease = await input.authorize(tx, held, actor, 'run');

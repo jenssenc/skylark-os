@@ -6,7 +6,7 @@ import { ActionButton, Alert, Button, ConfirmAction, DataTableStatus, Drawer, Re
 import { useLocale } from '../../app/locale';
 import { isTransientRefreshError } from '../../runtime';
 import { ORIGINAL_TASK_DETAIL_READ_WINDOW_MS, useAgentTaskReadExpiry } from '../workbench/useAgentTaskReadExpiry';
-import { canResumeMandate, mandateCalls, mandateNextTime, mandateRoundMatches, validMandateWakeups,
+import { canResumeMandate, mandateCalls, mandateHandoffLabel, mandateNextTime, mandateRoundMatches, validMandateWakeups,
   type AgentContinuousMandateItem, type AgentContinuousMandatesSource,
   type AgentMandateRoundOutcomeView, type AgentMandateWakeupLogItem, type MandateLocator } from './mandate-types';
 import styles from './AgentContinuousMandates.module.css';
@@ -156,6 +156,11 @@ export function AgentMandateDetailDrawer({
     weekly: label('每周', 'Weekly'), monthly: label('每月', 'Monthly') };
   const calls = item && mandateCalls(item);
   const nextAt = item && mandateNextTime(item);
+  const timing = item?.continuity, handoff = timing?.handoff;
+  const handoffLabel = item && mandateHandoffLabel(item, label);
+  const notification = { none: label('未发出', 'Not sent'), delivered: label('已送达', 'Delivered'),
+    read: label('已读', 'Read'), failed: label('投递失败', 'Delivery failed'), unknown: label('待核对', 'Unverified') };
+  const local = (time: string) => new Date(time).toLocaleString(locale, { timeZoneName: 'short' });
   const status = { active: label('生效中', 'Active'), paused: label('已暂停', 'Paused'),
     expired: label('已到期', 'Expired'), revoked: label('已撤销', 'Revoked') };
   const limits = (limit: AgentContinuousMandateItem['mandate']['budget']['perWakeup']) => [
@@ -208,6 +213,20 @@ export function AgentMandateDetailDrawer({
             { key: 'state', label: label('委托状态', 'Mandate status'), value: status[mandate.status] },
             { key: 'purpose', label: label('委托目标', 'Goal'), value: mandate.purpose, wide: true },
             { key: 'next', label: label('下一步', 'Next step'), value: item.nextWakeupSummary, wide: true },
+            ...(timing !== undefined ? [{ key: 'calendar', label: label('委托时区与计划', 'Mandate time zone and schedule'),
+              value: timing ? [timing.timeZone, timing.localTime].filter(Boolean).join(' · ') : label('待核对', 'Unverified') }] : []),
+            ...(timing?.catchUpHours ? [{ key: 'catchUp', label: label('补查时限', 'Catch-up window'),
+              value: timing.catchUpHours + label(' 小时', ' hours') }] : []),
+            ...(handoffLabel ? [{ key: 'handoff', label: label('人工接手', 'Handoff'), value: handoffLabel, wide: true }] : []),
+            ...(handoff ? [
+              { key: 'owner', label: label('当前负责人', 'Current owner'), value: handoff.ownerLabel ?? label('待核对', 'Unverified') },
+              { key: 'due', label: label('首次应办', 'First due'), value: local(handoff.firstDueAt) },
+              ...(handoff.level ? [{ key: 'level', label: label('升级级别', 'Escalation level'), value: handoff.level },
+                { key: 'notice', label: label('本级通知', 'Notification'), value: notification[handoff.notification] }] : []),
+              ...(handoff.nextDeadline ? [{ key: 'response', label: handoff.level ? label('本级响应截止', 'Response deadline')
+                : label('首次升级时间', 'First escalation'), value: local(handoff.nextDeadline) }] : []),
+              ...(handoff.acceptedAt ? [{ key: 'accepted', label: label('接手时间', 'Accepted at'), value: local(handoff.acceptedAt) }] : []),
+            ] : []),
             ...(nextAt ? [{ key: 'nextAt', label: item.waitState === 'waiting_budget'
               ? label('下期开始', 'Next period') : label('下次计划', 'Next schedule'),
               value: new Date(nextAt).toLocaleString(locale, { timeZoneName: 'short' }) }] : []),

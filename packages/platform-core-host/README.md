@@ -58,6 +58,10 @@
 
 候选成员在本人持有的原事务用 `offerIn` 核接手资格，`acceptIn` 重核当前岗位、原通知接收人、对象与期限，同一次提交写原接手记录和 GUI 围栏。失应答只用 `receiptIn` 按原命令和当前读权查原操作，原来源须按接受前的定位提供该次接手凭据。接手不继承委托人的批准或执行权限。未装接手来源的宿主仍可按权查看原委托。
 
+尚未开启事务时，[原委托工厂](../ai-native-server/src/delegation/read-mandates.ts)的 `handoff.advance(locator)` 供获权的原待办作业调用。成员接口使用 `handoff.offer(request, actor, locator)`、`accept(request, actor, command)` 和 `receipt(request, actor, command)`。`actor` 来自服务端当前会话，沿 `withMember` 和原主体锁核权。每次只授权本笔原事项的 `task_control`，不把调度口开放给成员。已持有授权事务时仍用上述 `In` 方法。
+
+在[工作台](../platform-admin/src/features/workbench/README.md)本人待办来源同时登记 `attentionKinds` 中的 `handoff`、`readAttention` 和 `mandateHandoff` 的三个成员方法。传输层禁止自动重试接手，包括续登后重发。本机按成员、来源、业务范围、任务与事项隔离原操作引用和锁；修订、级别与操作号保留在原命令中。落选、未决或明细已消失只查原号，不影响另一项。旧来源只保留原来的查看动作。
+
 本人核对已过期或已撤销委托的原业务结果时，另按当前本人和业务范围装配 `commits.delegatedReceipts`。在已获权的原任务事务调用 `effects.readDelegatedReceiptIn`，由 `readReferenceIn` 和 `resolveOriginalIn` 从原操作只读取键和事件，再核本人、原收据权及 Core 投影。仅核回业务结果，不会恢复委托或结清计量。见[原收据接入](../ai-native-server/README.md#长期委托与事件唤醒)。
 
 正式提交及原收据通道的 `readCurrentPrincipal` 须从当前原服务端主体权威提供 `executionIdentity`，原操作权威逐次核其 audience、actor 和业务范围与原 Task 当前授权一致。成员代表另一主体时，宿主经 `commits.assertPrincipalRelationship(context, principal, operation, native, signal)` 接入原关系／政策权威。工厂把同一个核验来源分别交给新提交和原收据权威，并保留原方法绑定与同一 Native；核验实际收到 `transition_task` 或 `read_step_terminal`，不把读权升级成写权，不因停新撤下仍合法的原读权。缺关系证据、撤权、主体或用途错配时拒绝执行和正文返回；Task 字段、客户端输入和旧委托记录不能补出当前身份或关系。本人对应同一用户时不额外要求代表关系回调，普通 read／simulate 预览也不因此增加提交依赖。

@@ -3,7 +3,8 @@
 import type { AgentContinuousMandateItem, AgentContinuousMandatesSource } from '../delegations/mandate-types';
 import { CorePageDescriptorSchema, CorePageTextSchema, CoreScopeReferenceSchema, canReadCoreOriginal, coreOriginalReadPage, corePageKey, matchesCoreScope, resolveCorePageLocation,
   type CoreManifest, type CorePageText, type CoreRegisteredPage, type CoreScopeReference } from '@rental-os/core-contracts';
-import { CoreAiTaskWorkspaceReferenceSchema, type CoreAiTaskWorkspaceReference } from '@rental-os/core-contracts/ai';
+import { CoreAiTaskWorkspaceReferenceSchema, type CoreAiTaskWorkspaceReference, type CoreMandateHandoffLocator,
+  type CoreMandateHandoffCommand, type CoreMandateHandoffOffer, type CoreMandateHandoffReceipt } from '@rental-os/core-contracts/ai';
 import { AI_TASK_SEARCH_SCENE_LIMIT, bindAiTaskMetadataWindow, isAiTaskMetadataPage, type AiTaskAttentionOriginal, type AiTaskAttentionPage,
   type AiTaskDeliveryItem, type AiTaskDeliveryKind, type AiTaskDeliveryPage, type AiTaskMetadataPageDraft,
   type AiTaskMetadataQueryDraft } from '@rental-os/platform-contracts';
@@ -41,6 +42,13 @@ export interface PlatformAgentTaskSource {
   /** 由原办理页与原记录页共用外壳成果区。该登记只选择呈现位置。 */
   resultWorkspace?: true;
   mandates?: AgentContinuousMandatesSource;
+  /** Candidate's own original work item. No mandate owner or execution grant.
+   * A transport must never retry acceptance, including after auth refresh. */
+  mandateHandoff?: {
+    offer(point: CoreMandateHandoffLocator, signal: AbortSignal): Promise<CoreMandateHandoffOffer>;
+    accept(command: CoreMandateHandoffCommand, signal: AbortSignal): Promise<CoreMandateHandoffReceipt>;
+    receipt(command: CoreMandateHandoffCommand, signal: AbortSignal): Promise<CoreMandateHandoffReceipt>;
+  };
   sceneLabels?: Readonly<Record<string, CorePageText>>;
   /** 查询技能可以定位原任务；此绑定只用于岗位筛选，不启用会话或执行。 */
   taskBinding?: Readonly<{ presetId: string; templateVersion: string; scene: { code: string; version: string } }>;
@@ -154,6 +162,11 @@ export function validateAgentTaskSources(sources: readonly PlatformAgentTaskSour
   for (const source of sources) {
     const key = corePageKey(source.coreId, source.id), page = pages.get(corePageKey(source.coreId, source.pageId));
     const target = source.mandates?.readWatch?.targetPage;
+    if (source.mandateHandoff !== undefined && (!agentTaskSourceIsMine(source) || !source.mandateHandoff
+      || !('attentionKinds' in source) || !Array.isArray(source.attentionKinds) || !source.attentionKinds.includes('handoff')
+      || !('readAttention' in source) || typeof source.readAttention !== 'function'
+      || typeof source.mandateHandoff.offer !== 'function' || typeof source.mandateHandoff.accept !== 'function'
+      || typeof source.mandateHandoff.receipt !== 'function')) throw new Error('接手须登记本人待办、资格核对、确认和原收据');
     if (target && (!source.mandates?.readMandate || !CorePageDescriptorSchema.shape.id.safeParse(target.pageId).success
       || !target.objectType || ('parameter' in target ? !/^[a-z][a-zA-Z0-9]*$/u.test(target.parameter)
         : typeof target.parameters !== 'function'))) throw new Error('委托对象须登记原读取接口、对象类型和页面参数');

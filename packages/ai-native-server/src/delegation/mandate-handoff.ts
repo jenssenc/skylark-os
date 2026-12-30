@@ -10,7 +10,8 @@ import { AI_TASK_DRAFT_VERSION } from '@rental-os/platform-contracts/ai-task';
 import { isDelegatedOperatorRead, type PlatformPrincipalLease, type PlatformPrincipalAuthority } from '@rental-os/platform-server/principal';
 import { aiTaskCreationEvidenceSelect, aiTaskOriginalCreationFingerprint } from '../runtime/task-creation-persistence.repository';
 import { createGuiTakeoverFenceCoordinator, createPrismaGuiFenceStore, type GuiFenceAuthorityPort } from '../runtime/gui-takeover-fence';
-import { withRequiredHeldAiTaskTransaction, type AiTaskTransactionBoundary } from '../task-transactions';
+import { isStrictAiTaskTransactionBoundary, withRequiredHeldAiTaskTransaction, type AiTaskTransactionBoundary,
+  type AiTaskTransactionReference } from '../task-transactions';
 import { AiTaskRepositoryError } from '../task-errors';
 import { delegationEscalationDeadlines } from './mandate-policy';
 import { readDelegationWakeupOn } from './prisma-delegation-mandate.store';
@@ -73,9 +74,11 @@ const operation = (member: PlatformPrincipalLease, command: Command) => hash(['m
 const restrictionKey = ({ tenantId, mandateId, taskId, itemId }: Work) =>
   hash(['mandate.restricted', tenantId, mandateId, taskId, itemId]);
 
-export function createMandateHandoffs(source: MandateHandoffSource, options: {
+export function createMandateHandoffs<Request>(source: MandateHandoffSource, options: {
   coreId: string; clock(): Date; transactions: AiTaskTransactionBoundary<Tx>;
   principals: Pick<PlatformPrincipalAuthority<Tx>, 'lock'>;
+  withMember<T>(request: Request, actor: Actor, work: () => Promise<T>): Promise<T>;
+  transaction<T>(work: (tx: Tx) => Promise<T>): Promise<T>;
   mandateIn(tx: Tx, tenantId: string, mandateId: string): Promise<Mandate | null>;
 }) {
   const { coreId, transactions, clock } = options;
@@ -90,6 +93,7 @@ export function createMandateHandoffs(source: MandateHandoffSource, options: {
     const lease = await source.lockIn(tx, structuredClone(locator), purpose, member);
     const work = structuredClone(lease.work);
     if (!same(locate(work), locator)) throw conflict();
+    if (member && work.tenantId !== member.principal.tenantId) throw denied();
     const { taskId, itemId, tenantId, mandateId, firstDueAt } = work;
     const mandate = await options.mandateIn(tx, tenantId, mandateId);
     if (!mandate || !mandate.policy || mandate.tenantId !== tenantId || mandate.mandateId !== mandateId
@@ -147,8 +151,36 @@ export function createMandateHandoffs(source: MandateHandoffSource, options: {
       && CoreMandateHandoffViewSchema.shape.firstDueAt.safeParse(final.deadline).success
       && Date.parse(final.deadline) > Date.parse(levels[levels.length - 1].deadline) ? final.deadline : null;
     const responseDeadline = (level: number) => levels[level]?.deadline ?? finalDeadline;
-    return { work, levels, responseDeadline, waiting, revalidate, notice, control, store, workspaceId: task.scope.workspaceId,
+    return { work, member, levels, responseDeadline, waiting, revalidate, notice, control, store, workspaceId: task.scope.workspaceId,
       ownerId: task.ownerId, expiresAt: mandate.expiresAt };
+  }
+
+  // An original-item job and a member request use the same held participants.
+  // Only the locked item authorizes this one Task control reference. A receipt
+  // does not require an active mandate, a valid offer or new execution rights.
+  type Locked = Awaited<ReturnType<typeof open>>;
+  async function control<T>(locator: Locator, purpose: 'advance' | 'accept' | 'receipt', actor: Actor | undefined,
+    consume: (native: Tx, locked: Locked) => Promise<T>) {
+    if (!isStrictAiTaskTransactionBoundary(transactions) || (purpose === 'advance') !== !actor) throw denied();
+    const reference = { kind: 'task_control' as const, taskId: locator.taskId };
+    const verifyReference = async (next: AiTaskTransactionReference) => {
+      if (next.kind !== 'task_control' || next.operation !== undefined || next.taskId !== locator.taskId) throw denied();
+    };
+    return options.transaction(async tx => {
+      let locked: Locked | undefined;
+      return transactions.withAiTaskTransactionAuthority({
+        binding: hash(['mandate.handoff', coreId, actor ?? null, purpose, locator]),
+        async begin(native, ref) {
+          if (tx !== native || locked) throw denied();
+          await verifyReference(ref);
+          locked = await open(tx, locator, purpose, actor && await memberIn(tx, actor));
+          return { verifyReference, revalidate: locked.revalidate };
+        },
+      }, () => transactions.withAiTaskTransaction(tx, reference, async () => {
+        if (!locked) throw denied();
+        return consume(tx, locked);
+      }));
+    });
   }
 
   async function projectIn(tx: Tx, owner: Mandate, member: PlatformPrincipalLease): Promise<CoreMandateHandoffView | undefined> {
@@ -174,10 +206,10 @@ export function createMandateHandoffs(source: MandateHandoffSource, options: {
   }
   /** The scheduler calls this on the original Task transaction. If an earlier
    * send remains unresolved, only its original receipt can move that level. */
-  function advanceIn(tx: Tx, point: Locator) {
+  function advanceIn(tx: Tx, point: Locator, locked?: Locked) {
     const locator = CoreMandateHandoffLocatorSchema.parse(point);
     return withRequiredHeldAiTaskTransaction(transactions, tx, { kind: 'task_control', taskId: locator.taskId }, async () => {
-      const { work, levels, responseDeadline, revalidate, notice, control, store, ownerId, workspaceId } = await open(tx, locator, 'advance');
+      const { work, levels, responseDeadline, revalidate, notice, control, store, ownerId, workspaceId } = locked ?? await open(tx, locator, 'advance');
       if (work.restricted || work.accepted || control && control.controlState !== 'active') return 'stopped' as const;
       let current = work;
       const final = responseDeadline(levels.length);
@@ -219,12 +251,12 @@ export function createMandateHandoffs(source: MandateHandoffSource, options: {
     });
   }
 
-  function receiptIn(tx: Tx, actor: Actor, value: Command): Promise<CoreMandateHandoffReceipt> {
+  function receiptIn(tx: Tx, actor: Actor, value: Command, locked?: Locked): Promise<CoreMandateHandoffReceipt> {
     const command = CoreMandateHandoffCommandSchema.parse(value);
     const { taskId, operationId } = command;
     return withRequiredHeldAiTaskTransaction(transactions, tx, { kind: 'task_control', taskId }, async () => {
-      const member = await memberIn(tx, actor);
-      const { work, revalidate, store } = await open(tx, locate(command), 'receipt', member);
+      const member = locked?.member ?? await memberIn(tx, actor);
+      const { work, revalidate, store } = locked ?? await open(tx, locate(command), 'receipt', member);
       const key = operation(member, command);
       const result = await store.findOperationReceipt(work.tenantId, taskId, key);
       await revalidate();
@@ -234,10 +266,10 @@ export function createMandateHandoffs(source: MandateHandoffSource, options: {
       return { status: 'accepted', operationId, acceptedAt: result.record.lastControlAt };
     });
   }
-  async function candidateIn(tx: Tx, actor: Actor, locator: Locator) {
-    const member = await memberIn(tx, actor);
+  async function candidateIn(tx: Tx, actor: Actor, locator: Locator, locked?: Locked) {
+    const member = locked?.member ?? await memberIn(tx, actor);
     const { work, levels, responseDeadline, revalidate, notice, control, store, workspaceId, expiresAt } =
-      await open(tx, locator, 'accept', member);
+      locked ?? await open(tx, locator, 'accept', member);
     const { tenantId } = work, { subjectId } = member.principal;
     const level = levels[work.level - 1];
     if (!level || work.restricted || control && control.controlState !== 'active') throw conflict();
@@ -260,10 +292,10 @@ export function createMandateHandoffs(source: MandateHandoffSource, options: {
     return { work, level, member, subjectId, tenantId, validUntil, authorize, revalidate, store, control, workspaceId };
   }
 
-  function offerIn(tx: Tx, actor: Actor, point: Locator): Promise<CoreMandateHandoffOffer> {
+  function offerIn(tx: Tx, actor: Actor, point: Locator, locked?: Locked): Promise<CoreMandateHandoffOffer> {
     const locator = CoreMandateHandoffLocatorSchema.parse(point);
     return withRequiredHeldAiTaskTransaction(transactions, tx, { kind: 'task_control', taskId: locator.taskId }, async () => {
-      const { level, authorize, validUntil } = await candidateIn(tx, actor, locator);
+      const { level, authorize, validUntil } = await candidateIn(tx, actor, locator, locked);
       if (!await authorize()) throw denied();
       const checkedAt = clock().toISOString();
       if (checkedAt >= validUntil) throw conflict();
@@ -271,12 +303,12 @@ export function createMandateHandoffs(source: MandateHandoffSource, options: {
     });
   }
 
-  function acceptIn(tx: Tx, actor: Actor, value: Command): Promise<CoreMandateHandoffReceipt> {
+  function acceptIn(tx: Tx, actor: Actor, value: Command, locked?: Locked): Promise<CoreMandateHandoffReceipt> {
     const command = CoreMandateHandoffCommandSchema.parse(value);
     const { taskId, operationId } = command;
     return withRequiredHeldAiTaskTransaction(transactions, tx, { kind: 'task_control', taskId }, async () => {
       const { work, level, member, subjectId, tenantId, validUntil, authorize, revalidate, store, control, workspaceId } =
-        await candidateIn(tx, actor, locate(command));
+        await candidateIn(tx, actor, locate(command), locked);
       if (level.level !== command.level) throw conflict();
       const key = operation(member, command);
       const fence = createGuiTakeoverFenceCoordinator({ store, clock, authority: { authorizeTaskControl: authorize },
@@ -293,5 +325,33 @@ export function createMandateHandoffs(source: MandateHandoffSource, options: {
       return { status: 'accepted', operationId, acceptedAt: result.record.lastControlAt };
     });
   }
-  return { projectIn, advanceIn, offerIn, acceptIn, receiptIn };
+  function memberRequest<T>(request: Request, actor: Actor, point: Locator, purpose: 'accept' | 'receipt',
+    consume: (tx: Tx, member: Actor, locked: Locked) => Promise<T>) {
+    const member = structuredClone(actor);
+    return options.withMember(request, member, () => control(locate(point), purpose, member,
+      (tx, locked) => consume(tx, member, locked)));
+  }
+  return { projectIn, service: {
+    // Keep the in-transaction API closed: callers cannot supply a prechecked lease.
+    advanceIn: (tx: Tx, point: Locator) => advanceIn(tx, point),
+    offerIn: (tx: Tx, actor: Actor, point: Locator) => offerIn(tx, actor, point),
+    acceptIn: (tx: Tx, actor: Actor, value: Command) => acceptIn(tx, actor, value),
+    receiptIn: (tx: Tx, actor: Actor, value: Command) => receiptIn(tx, actor, value),
+    advance(point: Locator) {
+      const locator = CoreMandateHandoffLocatorSchema.parse(point);
+      return control(locator, 'advance', undefined, (tx, locked) => advanceIn(tx, locator, locked));
+    },
+    offer(request: Request, actor: Actor, point: Locator) {
+      const locator = CoreMandateHandoffLocatorSchema.parse(point);
+      return memberRequest(request, actor, locator, 'accept', (tx, member, locked) => offerIn(tx, member, locator, locked));
+    },
+    accept(request: Request, actor: Actor, value: Command) {
+      const command = CoreMandateHandoffCommandSchema.parse(value);
+      return memberRequest(request, actor, command, 'accept', (tx, member, locked) => acceptIn(tx, member, command, locked));
+    },
+    receipt(request: Request, actor: Actor, value: Command) {
+      const command = CoreMandateHandoffCommandSchema.parse(value);
+      return memberRequest(request, actor, command, 'receipt', (tx, member, locked) => receiptIn(tx, member, command, locked));
+    },
+  } };
 }

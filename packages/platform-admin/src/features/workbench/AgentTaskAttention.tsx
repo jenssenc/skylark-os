@@ -24,6 +24,7 @@ import { agentTaskAttentionLabels, agentTaskAttentionPage, agentTaskAttentionPat
   readAgentTaskAttention, subscribeAgentTaskAttentionChanges, supportsAgentTaskAttention, type AgentAttentionSource,
   type AgentTaskAttentionRecordWindow } from './agent-task-attention-source';
 import { useAgentTaskReadExpiry } from './useAgentTaskReadExpiry';
+import { useMandateHandoff } from './AgentMandateHandoff';
 
 type AttentionPageRead = Awaited<ReturnType<typeof readAgentTaskAttention>>;
 const statusNames: Record<AiTaskStatusDraft, [string, string]> = {
@@ -274,7 +275,12 @@ function AttentionResults({ source, bindingGeneration, scopeKey, preview, contai
     const flight = opening.current;
     if (flight && !flight.current()) abortOpening();
   }, [read, rows]);
-  const open = async (item: AiTaskAttentionItem, original?: AiTaskAttentionOriginal) => {
+  const handoffPort = !preview && tenantId && subjectId && source.attentionKinds.includes('handoff')
+    ? source.mandateHandoff : undefined;
+  const handoff = useMandateHandoff(handoffPort, 'agent-handoff:' + JSON.stringify([
+    tenantId, subjectId, source.coreId, source.id, source.pageId, container?.type, container?.id,
+  ]), runtime.currentSessionSignal(), current, () => rereadSource.current());
+  const open = async (item: AiTaskAttentionItem, original?: AiTaskAttentionOriginal, reviewHandoff = false) => {
     const controller = new AbortController(), signal = AbortSignal.any([controller.signal, runtime.currentSessionSignal()]);
     let renewed: AttentionPageRead | undefined;
     // An exact open stays on the selected original. An unavailable sibling
@@ -285,6 +291,13 @@ function AttentionResults({ source, bindingGeneration, scopeKey, preview, contai
     opening.current = { controller, current: live };
     setOpeningId(item.task.taskId);
     try {
+      if (reviewHandoff) {
+        if (!handoffPort || original?.kind !== 'handoff') throw Error('AI_ACCESS_DENIED');
+        renewed = await readAgentTaskAttention(source, { taskId: item.task.taskId }, signal, live);
+        if (!live()) throw Error('AI_REVISION_CONFLICT');
+        return await handoff.review({ taskId: item.task.taskId, taskRevision: item.task.revision,
+          itemId: original.id, itemRevision: original.revision }, signal, live);
+      }
       if (originalPage && tenantId) {
         renewed = await readAgentTaskAttention(source, { taskId: item.task.taskId }, signal, live);
         if (!live()) throw Error('AI_REVISION_CONFLICT');
@@ -315,6 +328,12 @@ function AttentionResults({ source, bindingGeneration, scopeKey, preview, contai
     }
   };
   const busy = query.isFetching || openingId !== null;
+  const review = (item: AiTaskAttentionItem, original: AiTaskAttentionOriginal) =>
+    handoffPort && original.kind === 'handoff' && !item.task.cancelRequestedAt
+      && ['waiting_confirmation', 'waiting_input', 'waiting_external'].includes(item.task.status)
+      ? <ActionButton variant="secondary" disabled={busy || handoff.blocked({ taskId: item.task.taskId, itemId: original.id })}
+          label={text('核对接手资格', 'Check handoff')}
+          onAction={() => open(item, original, true)} /> : null;
   const retry = () => {
     if (!current()) return;
     // Original task policy/version changes can reject a still-unexpired
@@ -327,6 +346,7 @@ function AttentionResults({ source, bindingGeneration, scopeKey, preview, contai
       : showId ? original.id : undefined} />;
   return <ListSection title={sourceTitle} extra={preview ? <Button type="text" size="small" disabled={busy}
     aria-label={text('刷新', 'Refresh') + ' ' + sourceTitle} icon={<RefreshCw size={14}/>} onClick={retry}/> : undefined}>
+    {handoff.banner}
     {(restarted || cursorExpired) && <Alert type="warning"
       title={text('原事项分页已到期或变化，已从第一页重新读取', 'The work item page link expired or changed. Reading again from the first page.')} />}
     {(query.error || previousExpired || cursorExpired) && cursors.length > 1 && <Button onClick={() => movePage([firstAgentTaskPage])}>
@@ -363,9 +383,9 @@ function AttentionResults({ source, bindingGeneration, scopeKey, preview, contai
             expandedRowRender: item => <Table<AiTaskAttentionOriginal> rowKey={original => JSON.stringify([original.kind, original.id])}
               dataSource={aiTaskAttentionOriginals(item)} sorting={false} pagination={{ pageSize: 10, showSizeChanger: false }}
               columns={[{ key: 'original', title: text('原事项', 'Original item'), render: (_, original) => originalLabel(original, true) },
-                ...(originalPage ? [{ key: 'open', title: text('操作', 'Action'), render: (_: unknown, original: AiTaskAttentionOriginal) =>
-                  <ActionButton variant="secondary" disabled={busy} label={text('查看原事项', 'View original item')}
-                    onAction={() => open(item, original)} /> }] : [])]} />,
+                ...(originalPage || handoffPort ? [{ key: 'open', title: text('操作', 'Action'), render: (_: unknown, original: AiTaskAttentionOriginal) => <>
+                  {originalPage && <ActionButton variant="secondary" disabled={busy} label={text('查看原事项', 'View original item')}
+                    onAction={() => open(item, original)} />}{review(item, original)}</> }] : [])]} />,
           } : undefined}
           onRefresh={retry} columns={[
             { key: 'task', title: text('原任务', 'Original task'), render: (_, item) => <DataTableText
@@ -380,8 +400,9 @@ function AttentionResults({ source, bindingGeneration, scopeKey, preview, contai
             } },
             { key: 'open', title: text('操作', 'Action'), render: (_, item) => {
               const original = originalPage && !item.additionalOriginals?.length ? item.original : undefined;
-              return <ActionButton variant="secondary" disabled={busy} label={original ? text('查看原事项', 'View original item')
-                : text('打开原任务', 'Open original task')} onAction={() => open(item, original)} />;
+              return <><ActionButton variant="secondary" disabled={busy} label={original ? text('查看原事项', 'View original item')
+                : text('打开原任务', 'Open original task')} onAction={() => open(item, original)} />
+                {!item.additionalOriginals?.length && review(item, item.original)}</>;
             } },
           ]} locale={{ emptyText: page.incomplete || needsRecheck ? text('本页暂无已核对的事项', 'No verified items on this page')
           : text('本页没有当前有效的原事项', 'No active original items on this page') }} />}
