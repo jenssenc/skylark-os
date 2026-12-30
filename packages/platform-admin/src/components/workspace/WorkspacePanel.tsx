@@ -111,14 +111,21 @@ export function WorkspacePanel({ open, onClose, label, id, panel, children, head
     const movesFocus = narrow || !sharedFrame;
     if (movesFocus && pane.current) (panelTabStops(pane.current)[0] ?? pane.current).focus({ preventScroll: true });
     const keys = (event: KeyboardEvent) => {
-      if ([...document.querySelectorAll('[role="menu"], dialog[open], [role="dialog"]')]
-        .some(node => node !== pane.current && isVisibleFocusRegion(node))) return;
+      const loopTab = narrow && event.key === "Tab";
+      if (event.defaultPrevented || event.isComposing || (!loopTab && event.key !== "Escape")) return;
+      // 内嵌菜单先处理 Esc，但其可见项仍在本浮层的 Tab 顺序内。独立弹窗自行管理焦点。
+      for (const node of document.querySelectorAll('[role="menu"], dialog[open], [role="dialog"], [role="alertdialog"]')) {
+        if (node === pane.current || !isVisibleFocusRegion(node)) continue;
+        if (loopTab && node.getAttribute("role") === "menu" && pane.current?.contains(node)) continue;
+        return;
+      }
       if (event.key === "Escape") {
         event.preventDefault();
         if (sharedFrame && !narrow && pane.current?.contains(document.activeElement)) trigger?.focus({ preventScroll: true });
         onClose();
+        return;
       }
-      if (event.key !== "Tab" || !narrow || !pane.current) return;
+      if (!pane.current) return;
       const targets = panelTabStops(pane.current);
       const first = targets[0], last = targets.at(-1);
       const active = document.activeElement;

@@ -129,7 +129,9 @@ export function createAgentChat(presentation: AgentChatPresentation = {}) {
     return <article className={`chat-turn is-${message.role}`} aria-label={message.role === 'user' ? text('我的消息', 'Your message')
       : english ? `${message.model?.name ?? 'Assistant'} reply` : `${message.model?.name ?? '助手'} 回复`} aria-busy={streaming}>
       {editing ? <div className="chat-edit"><textarea aria-label="编辑消息" autoFocus value={edit} onChange={event => setEdit(event.target.value)} onKeyDown={event => {
-        if (event.key === 'Escape') { event.stopPropagation(); cancelEdit(); }
+        if (event.key === 'Escape' && !event.defaultPrevented && !event.nativeEvent.isComposing) {
+          event.stopPropagation(); cancelEdit();
+        }
         if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); saveEdit(); }
       }} /><div><button onClick={cancelEdit}>{text('取消', 'Cancel')}</button><button onClick={saveEdit} disabled={busy || !edit.trim()}>{text('放入输入框', 'Use as draft')}</button></div></div> : <>
         {message.role === 'user' ? <div className="chat-user-body"><div className="chat-bubble"><ChatMarkdown content={message.content} onCopy={onCopy} links={hosted ? 'none' : 'web'} />
@@ -563,7 +565,10 @@ export function createAgentChat(presentation: AgentChatPresentation = {}) {
         changeDraft(value); composer.current?.focus();
       }, send: value => { if (!disabled && !busy && !liveComposer.current.draft && !attachments.length) send(value); } });
     return <section ref={root} className={`ai-chat ${className}`} aria-label="AI chat" style={style} onKeyDown={event => {
-      if (event.key === 'Escape') { event.stopPropagation(); if (menu) closeMenu(); else if (busy) stopFromControl(); }
+      // 菜单和正在接收的回复优先。空闲时交回外层，侧栏内的聊天也能用 Esc 收起。
+      if (event.key !== 'Escape' || event.defaultPrevented || event.nativeEvent.isComposing || (!menu && !busy)) return;
+      event.stopPropagation();
+      if (menu) closeMenu(); else stopFromControl();
     }}>
       {host?.header !== false && <header className="chat-header">
         <div className="chat-menu-anchor" data-chat-menu="chats"><button ref={chatsButton} className="chat-title-button" aria-label={`最近对话，当前：${chat?.title ?? '新对话'}`} aria-expanded={menu === 'chats'} aria-haspopup="menu" aria-controls={menu === 'chats' ? menuId : undefined} onClick={() => { if (menu !== 'chats') host?.onHistory?.(); setMenu(menu === 'chats' ? null : 'chats'); }}><span>{chat?.title ?? '新对话'}</span><ChevronDown size={13} /></button>
