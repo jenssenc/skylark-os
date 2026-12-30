@@ -1,7 +1,7 @@
 /** Read-only verification of declared criteria against original observations.
  * This neither changes Task state nor grants a new action, approval or budget.
  * Model availability, Core receipts and financial accounting remain distinct. */
-import { AI_GOAL_PLAN_LIMITS, type AiGoalPlanDraft, type AiPlanNodeDraft } from './ai-goal-plan';
+import { AI_GOAL_PLAN_LIMITS, type AiGoalPlanDraft, type AiGoalSpecDraft, type AiPlanNodeDraft } from './ai-goal-plan';
 import { AI_TASK_PLAN_OBSERVATION_SCHEMAS, aiTaskOriginalGoalPlan, aiTaskOriginalGoalSpec,
   isAiTaskPlanObservation, type AiTaskPlanObservationDraft } from './ai-task-plan-observation';
 import { leafClosed, leafEnum, leafId, leafInt, leafList, leafRef, leafText, leafTime, type AiLeafSchemaDraft } from './ai-leaf-schema';
@@ -96,6 +96,15 @@ export function aiGoalCriterionNodeIndex(plans: AiTaskPlanObservationDraft, grap
   return (capability: AiPlanNodeDraft['capability']) => latest.get(key(capability));
 }
 
+/** Only classify a node in an already validated original graph. A mixed plan
+ * can retain C05 nodes. Neither route proves that a receipt exists. */
+export function isAiOriginalCommitNode(goal: AiGoalSpecDraft, node: AiPlanNodeDraft): boolean {
+  return node.kind === 'core_commit' && node.effectLevel === 'commit' && node.operation === 'idempotent'
+    && (node.approval === 'original_proposal_required' || node.approval === 'delegated_low_risk'
+      && goal.autonomyBoundary.commitApproval === 'delegated_low_risk'
+      && goal.autonomyBoundary.automaticEffectCeiling === 'commit' && !!goal.delegation);
+}
+
 /** Bind once to a validated plan; each criterion uses the same immutable goal,
  * latest published graph and original registration index. */
 function criterionVerifier(plans: AiTaskPlanObservationDraft) {
@@ -127,8 +136,8 @@ function criterionVerifier(plans: AiTaskPlanObservationDraft) {
     if (registered?.state !== 'observed' || registered.stepId !== evidence.stepId) return false;
     if (evidence.kind === 'source_revalidated_result') return expected.kind === 'scheme_output' && registered.status === 'succeeded'
       && registered.effect === 'none' && registered.resultId === evidence.resultId;
-    return expected.kind === 'business_commit' && node.kind === 'core_commit' && node.effectLevel === 'commit'
-      && node.approval === 'original_proposal_required' && evidence.resource.coreId === expected.capability.coreId;
+    return expected.kind === 'business_commit' && isAiOriginalCommitNode(goal, node)
+      && evidence.resource.coreId === expected.capability.coreId;
   };
 }
 

@@ -29,6 +29,51 @@ export class AiApprovalConsumptionRepositoryError extends Error {
   constructor(readonly code: 'INVALID_BINDING' | 'CONFLICT' | 'UNKNOWN' | 'STORAGE_UNAVAILABLE') { super(code); this.name = 'AiApprovalConsumptionRepositoryError'; }
 }
 
+type Access = ReturnType<typeof aiTaskAccessFromContext>;
+interface DelegatedApproval {
+  binding: Omit<HeldApprovalConsumptionInput, 'context'>;
+  toolCode: string;
+  proposalHash: string;
+  executor(): Promise<Access>;
+  assertCurrent(): void;
+  member?: Pick<Access, 'actorKind' | 'actorId' | 'audience' | 'bindingKey'>;
+  phase: 'authorize' | 'ready' | 'execute';
+  committed: boolean;
+}
+// Only the original commit authority can join the two participants. Use the
+// real Native (before the privacy view), not a serializable worker grant or a
+// second approval store. Neither a saved lease nor an actor ID enables this.
+const delegatedApprovals = new WeakMap<Tx, DelegatedApproval>();
+
+/** Internal to the locked channel. Not exported by the public C05 entry. */
+export function bindDelegatedApproval(tx: Tx, input: Omit<DelegatedApproval, 'phase' | 'member' | 'committed'>) {
+  const held: DelegatedApproval = { ...input, phase: 'authorize', committed: false };
+  const invalid = () => new AiApprovalConsumptionRepositoryError('INVALID_BINDING');
+  const enter = async <T>(work: () => Promise<T>) => {
+    if (delegatedApprovals.has(tx) || held.committed) throw invalid();
+    delegatedApprovals.set(tx, held);
+    try { return await work(); }
+    finally { delegatedApprovals.delete(tx); }
+  };
+  return {
+    async authorize(work: () => Promise<void>) {
+      if (held.phase !== 'authorize') throw invalid();
+      await enter(work);
+      const { member } = held;
+      if (!member) throw invalid();
+      held.phase = 'ready';
+      return { actorKind: member.actorKind, actorId: member.actorId, audience: member.audience };
+    },
+    async execute<T>(work: () => Promise<T>) {
+      if (held.phase !== 'ready') throw invalid();
+      held.phase = 'execute';
+      const result = await enter(work);
+      if (!held.committed) throw invalid();
+      return result;
+    },
+  };
+}
+
 const select = {
   scopeId: true, taskId: true, actionId: true, approvalId: true, proposalId: true,
   proposalRevision: true, actionFingerprint: true, businessIdempotencyKey: true,
@@ -96,8 +141,26 @@ export class ApprovalConsumptionPersistenceRepository implements AiApprovalConsu
     // Keep both current-binding checks, but avoid shared SELECT locks behind a
     // caller's business writes and allow their bounded original-input readers.
       { isolationLevel: prismaRuntime.TransactionIsolationLevel.RepeatableRead, maxWait: 2500, timeout: 15000 });
-    const verify = async (tx: Tx, binding: Readonly<Binding>) => {
-      const access = await current(binding, 'execute', tx);
+    const { context: _context, ...operation } = input;
+    const verify = async (tx: Tx, binding: Readonly<Binding>, native: Tx, phase: DelegatedApproval['phase']) => {
+      const delegated = delegatedApprovals.get(native);
+      const member = await current(binding, 'execute', tx);
+      const executor = async (confirmed: Access) => {
+        if (!delegated) return confirmed;
+        if (delegatedApprovals.get(native) !== delegated || delegated.phase !== phase || !transactions
+          || delegated.toolCode !== toolCode || requestFingerprint(delegated.binding) !== requestFingerprint(operation)
+          || confirmed.actorKind !== 'USER' || !['OPERATOR', 'STAFF'].includes(confirmed.audience)
+          || delegated.member && confirmed.bindingKey !== delegated.member.bindingKey)
+          throw new AiApprovalConsumptionRepositoryError('INVALID_BINDING');
+        const worker = await delegated.executor();
+        if (worker.actorKind !== 'AUTOMATION' || worker.audience !== 'AUTOMATION'
+          || requestFingerprint(worker.scope) !== requestFingerprint(confirmed.scope))
+          throw new AiApprovalConsumptionRepositoryError('INVALID_BINDING');
+        return worker;
+      };
+      // The member still owns the actual C05 decision and its live authority.
+      // Only Task and Run predicates use the worker in the original callback.
+      const access = await executor(member);
       const taskWhere = { ...access.where, scopeId: input.scopeId, status: 'RUNNING' as const, cancelRequestedAt: null };
       const task = await tx.aiTask.findFirst({ where: taskWhere, select: { revision: true } });
       if (!task) throw new AiApprovalConsumptionRepositoryError('INVALID_BINDING');
@@ -113,20 +176,28 @@ export class ApprovalConsumptionPersistenceRepository implements AiApprovalConsu
         stateRevision: proposal.stateRevision, status: 'CONFIRMED', currentRevision: input.proposalRevision }, data: { stateRevision: proposal.stateRevision } });
       if (locked.count !== 1) throw new AiApprovalConsumptionRepositoryError('CONFLICT');
       const approval = await tx.aiApproval.findFirst({ where: { scopeId: input.scopeId, taskId: input.taskId, id: input.approvalId,
-        proposalId: input.proposalId, proposalRevision: input.proposalRevision, actorKind: access.actorKind, actorId: access.actorId, audience: access.audience },
+        proposalId: input.proposalId, proposalRevision: input.proposalRevision, actorKind: member.actorKind, actorId: member.actorId, audience: member.audience },
         select: { payloadHash: true, expiresAt: true, decision: true } });
       const version = await tx.aiProposalVersion.findFirst({ where: { scopeId: input.scopeId, taskId: input.taskId, proposalId: input.proposalId,
         revision: input.proposalRevision }, select: { payloadHash: true, expiresAt: true } });
       const action = await tx.aiProposalAction.findFirst({ where: { ...where, proposalId: input.proposalId, proposalRevision: input.proposalRevision,
         requestFingerprint: input.actionFingerprint, step: { is: { scopeId: input.scopeId, taskId: input.taskId, runId: input.lease.runId,
           actionId: input.actionId, toolCode, requestFingerprint: input.actionFingerprint, status: 'RUNNING' } } }, select: { actionId: true } });
-      const latest = await current(binding, 'execute', tx);
+      const latest = await executor(await current(binding, 'execute', tx));
       if (!approval || approval.decision !== 'APPROVED' || approval.expiresAt <= latest.now || !version
+        || delegated && (approval.payloadHash !== delegated.proposalHash
+          || !(approval.expiresAt?.getTime() > latest.now.getTime() && version.expiresAt?.getTime() > latest.now.getTime()))
         || version.payloadHash !== approval.payloadHash || version.expiresAt <= latest.now || !action) throw new AiApprovalConsumptionRepositoryError('INVALID_BINDING');
       const live = await tx.aiRun.updateMany({ where: { id: input.lease.runId, scopeId: input.scopeId, taskId: input.taskId,
         revision: input.lease.revision, fencingToken: new prismaRuntime.Decimal(input.lease.fencingToken), leaseOwnerId: input.lease.holderId,
         leaseExpiresAt: { gt: latest.now }, actorKind: latest.actorKind, actorId: latest.actorId }, data: { authorizedAt: latest.authorizedAt } });
       if (live.count !== 1) throw new AiApprovalConsumptionRepositoryError('CONFLICT');
+      if (delegated) {
+        if (delegatedApprovals.get(native) !== delegated) throw new AiApprovalConsumptionRepositoryError('INVALID_BINDING');
+        delegated.assertCurrent();
+        delegated.member ??= { actorKind: member.actorKind, actorId: member.actorId, audience: member.audience, bindingKey: member.bindingKey };
+      }
+      return delegated;
     };
     const underBusinessLock = <T>(native: Tx, work: (tx: Tx) => Promise<T>, observation = false) => {
       // The held lease belongs to Native. Use the protected view only inside it.
@@ -138,7 +209,7 @@ export class ApprovalConsumptionPersistenceRepository implements AiApprovalConsu
       authorize: async (binding: Readonly<Binding>) => { await current(binding, 'execute'); },
       /** Verify and hold the original Task/Run/approval before the Core takes business locks. */
       authorizeOn: (native: Tx, binding: Readonly<Binding>) => underBusinessLock(native,
-        tx => verify(tx, structuredClone(binding))),
+        async tx => { await verify(tx, structuredClone(binding), native, 'authorize'); }),
       recover: (binding: Readonly<Binding>) => read(structuredClone(binding)),
       replay: async (binding: Readonly<Binding>, resultRef: string) => {
         if (await read(structuredClone(binding)) !== resultRef) throw new AiApprovalConsumptionRepositoryError('INVALID_BINDING');
@@ -155,20 +226,25 @@ export class ApprovalConsumptionPersistenceRepository implements AiApprovalConsu
         await current(binding, 'replay', tx);
       }, true),
       prepare: (native: Tx, binding: Readonly<Binding>) => underBusinessLock(native, async tx => {
-        await verify(tx, binding);
+        const delegated = await verify(tx, binding, native, 'execute');
         const existing = await tx.aiApprovalConsumption.findFirst({ where, select });
         if (existing) throw new AiApprovalConsumptionRepositoryError(same(project(existing)) ? 'UNKNOWN' : 'CONFLICT');
         const { context: _, lease: __, ...record } = input;
+        // The original policy window may be shorter than the C05 decision.
+        delegated?.assertCurrent();
         await tx.aiApprovalConsumption.create({ data: { ...record, status: 'RESERVED', resultRef: null }, select });
+        delegated?.assertCurrent();
       }),
       commit: (native: Tx, binding: Readonly<Binding>, resultRef: string) => underBusinessLock(native, async tx => {
         if (!identifier.safeParse(resultRef).success) throw new AiApprovalConsumptionRepositoryError('INVALID_BINDING');
-        await verify(tx, binding);
+        const before = await verify(tx, binding, native, 'execute');
         await assertCommitted(tx, structuredClone(binding), resultRef);
         const { context: _, lease: __, ...bound } = input;
+        before?.assertCurrent();
         const changed = await tx.aiApprovalConsumption.updateMany({ where: { ...bound, status: 'RESERVED', resultRef: null }, data: { status: 'COMMITTED', resultRef } });
         if (changed.count !== 1) throw new AiApprovalConsumptionRepositoryError('CONFLICT');
-        await verify(tx, binding);
+        const delegated = await verify(tx, binding, native, 'execute');
+        if (delegated) delegated.committed = true;
       })
     };
   }

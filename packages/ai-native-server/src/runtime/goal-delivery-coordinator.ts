@@ -10,6 +10,8 @@ import {
   type CapabilityCheckpointEvidence,
   type CommitPathExecutionRequest,
   type CommitPathExecutionResult,
+  type CommitDelegation,
+  type CurrentCommitDelegation,
   type ReconcileReadRequest,
   type ReconcileReadResult,
   type RuntimeCapabilityRef,
@@ -207,6 +209,7 @@ export interface CommitChannelAdapter {
   executeCommitIn?<Input, Output>(tx: object, request: CommitPathExecutionRequest<Input>,
     executor: (tx: object, args: Readonly<{ input: Input; idempotencyKey: string; expectedRevision: string;
       assertMappingCurrent?: () => Promise<void>;
+      currentDelegation?: CurrentCommitDelegation;
       projectionPolicy: string; principal: RuntimePrincipalSnapshot; signal?: AbortSignal }>) => Promise<Output>): Promise<CommitPathExecutionResult<Output>>;
   executeCommitPath<Input, Output>(
     request: CommitPathExecutionRequest<Input>,
@@ -246,7 +249,7 @@ export type OriginalCommitOperationObservation<Output> = Readonly<{
    * Prisma sources include the persisted registration and approval consumption. */
   originalBindingHash?: string;
 }> & (
-  | Readonly<{ status: 'dispatchable' }>
+  | Readonly<{ status: 'dispatchable'; delegation?: CommitDelegation }>
   | Readonly<{ status: 'committed'; reconcileRead: RuntimeCapabilityRef; output: Output }>
   | Readonly<{ status: 'AI_RESULT_UNKNOWN'; reconcileRead: RuntimeCapabilityRef; reason: string }>
 );
@@ -269,8 +272,12 @@ export interface OriginalCommitOperationSource<Output> {
    * deadlines with the original clock after all waits. Grants no authority. */
   assertDispatchableIn(tx: object, reference: OriginalCommitOperationReference,
     observation: OriginalCommitOperationObservation<Output>, signal?: AbortSignal,
-    checkpoints?: readonly CapabilityCheckpointEvidence[], approvalProof?: CapabilityApprovalProof, principal?: RuntimePrincipalSnapshot):
-    Promise<(transaction: object, reference: OriginalCommitOperationReference) => void>;
+    checkpoints?: readonly CapabilityCheckpointEvidence[], approvalProof?: CapabilityApprovalProof, principal?: RuntimePrincipalSnapshot,
+    currentDelegation?: CurrentCommitDelegation):
+    Promise<((transaction: object, reference: OriginalCommitOperationReference) => void) & {
+      /** Only for the original automation Run continuing a human C05 decision. */
+      withMemberApproval?<T>(work: () => Promise<T>): Promise<T>;
+    }>;
 }
 
 /** 创建受围栏与幂等收据保护的 Core 动作派发器（AGW-05.4）：
@@ -505,7 +512,12 @@ export function createApprovedCommitDispatcher<Output = unknown>(ports: {
             || !isAiTaskPlanVersion(planVersion) || planVersion.taskId !== params.taskId
             || planVersion.runId !== params.runId || planVersion.planRevision !== planRevision)
             throw new CapabilityChannelError('AI_REVISION_CONFLICT', '缺少原计划、步骤或审批目标版本');
-          requireOriginalCommitApprovalBinding(step.approvalProof, { actionId, targetVersion: expectedRevision, payloadHash: reference.payloadHash });
+          // Route only from the saved registration, never from an absent proof.
+          const delegation = existing.delegation;
+          if (delegation?.approval !== 'delegated_low_risk')
+            requireOriginalCommitApprovalBinding(step.approvalProof, { actionId, targetVersion: expectedRevision, payloadHash: reference.payloadHash });
+          else if (step.approvalProof !== undefined)
+            throw new CapabilityChannelError('AI_APPROVAL_MISMATCH', '低风险受托节点不能夹带批准消费');
           if (!params.transaction || !params.lease || params.lease.taskId !== params.taskId || params.lease.runId !== params.runId
             || typeof ports.channel.executeCommitIn !== 'function')
             throw new CapabilityChannelError('AI_ACCESS_DENIED', '正式提交须在原计量首次回调的 Native 内执行');
@@ -518,7 +530,8 @@ export function createApprovedCommitDispatcher<Output = unknown>(ports: {
               idempotencyKey: step.idempotencyKey,
               expectedRevision,
               commitStep: { tenantId: params.tenantId, taskId: params.taskId, runId: params.runId,
-                stepId: step.stepId, actionId, stepRevision, planRevision, planVersion, lease: params.lease },
+                stepId: step.stepId, actionId, stepRevision, planRevision, planVersion, lease: params.lease,
+                ...(delegation && { delegation: structuredClone(delegation) }) },
               satisfiedCheckpoints: step.satisfiedCheckpoints,
               approvalProof: step.approvalProof,
               signal: params.signal,
@@ -531,7 +544,8 @@ export function createApprovedCommitDispatcher<Output = unknown>(ports: {
               // The original operation authority locks and rechecks its own
               // Step/lease/key here; a prior read is never an execution grant.
               const assertCommitTime = await ports.originalOperations.assertDispatchableIn(tx, structuredClone(reference), structuredClone(existing),
-                params.signal, structuredClone(step.satisfiedCheckpoints), structuredClone(step.approvalProof), structuredClone(args.principal));
+                params.signal, structuredClone(step.satisfiedCheckpoints), structuredClone(step.approvalProof), structuredClone(args.principal),
+                structuredClone(args.currentDelegation));
               if (typeof assertCommitTime !== 'function')
                 throw new CapabilityChannelError('AI_ACCESS_DENIED', '缺少原提交时限的末次核验');
               const transactionFence = ports.fenceInTransaction!(tx);
@@ -559,13 +573,20 @@ export function createApprovedCommitDispatcher<Output = unknown>(ports: {
               if (executionEntered || params.signal?.aborted)
                 throw new CapabilityChannelError('AI_ACCESS_DENIED', '操作已派发或调用已中止，请核对原收据');
               ports.originalOperations.assertReconcileRead(reference.capability, existing.reconcileRead);
-              const { principal: _principal, assertMappingCurrent: _mapping, ...businessArgs } = args;
+              const { principal: _principal, assertMappingCurrent: _mapping, currentDelegation: _delegation, ...businessArgs } = args;
               const businessStep = structuredClone(step);
               // Nothing asynchronous may separate this original-clock check
               // from executor entry. It neither reauthorizes nor consumes C05.
-              assertCommitTime(tx, reference);
-              executionEntered = true;
-              return params.executor(tx, businessStep, businessArgs);
+              const execute = () => {
+                assertCommitTime(tx, reference);
+                if (executionEntered) throw new CapabilityChannelError('AI_ACCESS_DENIED', '原操作已派发');
+                executionEntered = true;
+                return params.executor(tx, businessStep, businessArgs);
+              };
+              if (delegation?.approval !== 'original_proposal_required') return execute();
+              if (!assertCommitTime.withMemberApproval)
+                throw new CapabilityChannelError('AI_APPROVAL_REQUIRED', '受托办理缺少原成员批准参加者');
+              return assertCommitTime.withMemberApproval(execute);
             },
           );
 

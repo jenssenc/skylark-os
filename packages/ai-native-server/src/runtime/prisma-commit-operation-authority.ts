@@ -18,10 +18,14 @@ import type { Prisma, PrismaClient } from '@prisma/client';
 import type { AiTaskRunnerLease } from '@rental-os/platform-server/ai-runtime';
 import type { AiExecutionContext } from '@rental-os/platform-contracts/ai-gateway';
 import { requestFingerprint } from '@rental-os/platform-contracts/request-fingerprint';
-import { isAiTaskPlanVersion } from '@rental-os/platform-contracts/ai-goal-plan';
+import { isAiTaskPlanVersion, type AiGoalSpecDraft } from '@rental-os/platform-contracts/ai-goal-plan';
+import { isAiOriginalCommitNode } from '@rental-os/platform-contracts/ai-goal-verification';
+import type { DelegationMandateService } from '../delegation/delegation-mandate.service';
+import { readDelegationWakeupOn } from '../delegation/prisma-delegation-mandate.store';
 import { prismaRuntime } from '@rental-os/platform-server/prisma-runtime';
 import { isStrictAiTaskTransactionBoundary, withRequiredHeldAiTaskTransaction, type AiTaskTransactionBoundary } from '../task-transactions';
 import { CapabilityChannelError, requireOriginalCommitApprovalBinding, isOriginalCommitCallbackConsumed, type OriginalCommitApprovalBinding,
+  type CommitDelegation, type CurrentCommitDelegation,
   type OriginalReceiptObservation, type RuntimeCapabilityRef, type RuntimePrincipalSnapshot } from './capability-execution-channel';
 import type {
   OriginalCommitOperationObservation,
@@ -29,6 +33,8 @@ import type {
   OriginalCommitOperationSource,
 } from './goal-delivery-coordinator';
 import { aiTaskAccessFromContext } from './task-owner-access';
+import { aiTaskCreationEvidenceSelect, aiTaskOriginalCreationFingerprint } from './task-creation-persistence.repository';
+import { bindDelegatedApproval } from './approval-consumption-persistence.repository';
 import { aiStepActionId } from './task-step-registration.repository';
 import { AiTaskExecutionBudgetError } from './task-execution-budget.ports';
 import { aiTaskRunPlanSchema, type TaskRunPlanRepository } from './runner/task-run-plan.repository';
@@ -64,6 +70,7 @@ export interface CoreOriginalCommitReceiptPort<Output> {
     reference: OriginalCommitOperationReference,
     signal?: AbortSignal,
     approval?: OriginalCommitApprovalBinding,
+    delegated?: CurrentCommitDelegation,
   ): Promise<void>;
 }
 
@@ -81,6 +88,14 @@ export interface PrismaOriginalCommitOperationPorts<Output> {
   readonly assertPrincipalRelationship?: (context: AiExecutionContext, principal: RuntimePrincipalSnapshot,
     operation: 'read_step_terminal' | 'transition_task', tx?: Prisma.TransactionClient, signal?: AbortSignal) => Promise<void>;
   readonly coreReceipts: CoreOriginalCommitReceiptPort<Output>;
+  /** Optional original member-only receipt path, even after the worker expires.
+   * The host must first enforce current task/body access and recover the exact
+   * event from the original operation. Metadata access alone is insufficient. */
+  readonly delegatedReceipts?: {
+    mandates: Pick<DelegationMandateService<Prisma.TransactionClient>, 'authorizeMandateReceiptReadIn'>;
+    resolveOriginalIn(tx: Prisma.TransactionClient, reference: OriginalCommitOperationReference,
+      context: AiExecutionContext): Promise<Readonly<{ mandateId: string; eventKey: string }>>;
+  };
   /** Optional held read participant. Receipt reads need no currentRun lease. */
   readonly readTransactions?: AiTaskTransactionBoundary<Prisma.TransactionClient>;
   /** Supplied by the original Runner for new work only. Existing receipts
@@ -109,6 +124,11 @@ function isTransactionClient(candidate: object): candidate is Prisma.Transaction
 
 function contextIdentity({ requestId: _req, authorizedAt: _at, ...rest }: AiExecutionContext): string {
   return requestFingerprint(rest);
+}
+
+function includesTarget(goal: AiGoalSpecDraft, coreId: string, target: { resourceType: string; resourceId: string }) {
+  return goal.frozenScope.objects.some(object => object.coreId === coreId && object.resourceType === target.resourceType
+    && object.resourceId === target.resourceId);
 }
 
 export function createPrismaOriginalCommitOperationSource<Output>(
@@ -200,13 +220,52 @@ export function createPrismaOriginalCommitOperationSource<Output>(
       where: access.where,
       select: {
         id: true,
-        scopeId: true,
+        ...aiTaskCreationEvidenceSelect,
         status: true,
         revision: true,
         cancelRequestedAt: true,
       },
     } as const;
     let task = await reader.aiTask.findFirst(taskQuery);
+    // Do not refresh or impersonate an expired automation identity. The
+    // original owner can use a separate receipt-only authority on this Native.
+    const receipts = ports.delegatedReceipts;
+    const member = context.actor;
+    let recovered: { mandateId: string; wakeupId: string; dispatchKey: string; scopeHash: string;
+      policyRevision: number; policyHash: string; mandateRevision: number; expiresAt: number;
+      target: { coreId: string; resourceType: string; resourceId: string } } | undefined;
+    if (!task && mode === 'read_step_terminal' && tx && reader === tx && receipts && principal
+      && member.kind === 'user' && member.userId === principal.userId
+      && (context.audience === 'operator' || context.audience === 'staff')) {
+      const denied = () => new CapabilityChannelError('AI_ACCESS_DENIED', '当前本人没有该原委托业务收据的独立读取权');
+      const locator = await receipts.resolveOriginalIn(tx, structuredClone(reference), structuredClone(context));
+      if (!locator?.mandateId || !locator.eventKey) throw denied();
+      const gate = await receipts.mandates.authorizeMandateReceiptReadIn(tx, { mandateId: locator.mandateId,
+        actor: { audience: context.audience, subjectId: member.userId, tenantId: reference.tenantId } });
+      if (gate?.allowed !== true || gate.dispatchPermitted !== false) throw denied();
+      const m = gate.mandate, scope = principal.businessScope, target = m.target;
+      if (m.tenantId !== reference.tenantId || m.mandateId !== locator.mandateId || !m.policy
+        || target?.tenantId !== reference.tenantId || m.scope.tenantId !== reference.tenantId
+        || m.principal.userId !== member.userId || m.principal.audience !== context.audience
+        || m.autonomyBoundary !== 'commit' || !target?.revision || target.revision !== reference.expectedRevision
+        || target.coreId !== m.presetRef.coreId || !scope || m.scope.kind !== scope.kind
+        || !m.allowedCapabilities.some(c => c.id === reference.capability.id && c.version === reference.capability.version)
+        || (scope.kind === 'tenant' ? !!target.container : m.scope.kind !== 'container' || m.scope.coreId !== target.coreId
+          || scope.type !== m.scope.containerType || scope.id !== m.scope.containerId
+          || target.container?.type !== scope.type || target.container.id !== scope.id)) throw denied();
+      const event = await readDelegationWakeupOn(tx, m, locator.eventKey);
+      if (!event || event.status !== 'dispatched' || event.batchId !== undefined || !event.occurredAt
+        || !(Date.parse(event.occurredAt) >= Date.parse(m.validFrom) && Date.parse(event.occurredAt) < Date.parse(m.expiresAt))) throw denied();
+      const { wakeupId, dispatchKey } = event;
+      task = await reader.aiTask.findFirst({ select: taskQuery.select, where: { id: reference.taskId, archivedAt: null,
+        scopeKind: access.scope.kind, scope: { is: access.scope }, audience: 'AUTOMATION', ownerKind: 'AUTOMATION',
+        ownerId: member.userId, policyId: m.mandateId, policyExpiresAt: new Date(m.expiresAt),
+        creationKey: dispatchKey, inputRef: wakeupId } });
+      if (!task || !task.policyRevision || task.policyRevision > m.revision) throw denied();
+      recovered = { mandateId: m.mandateId, wakeupId, dispatchKey, scopeHash: requestFingerprint(m.scope),
+        policyRevision: m.policy.revision, policyHash: m.policy.sourceHash, mandateRevision: task.policyRevision,
+        expiresAt: Date.parse(m.expiresAt), target: { coreId: target.coreId, resourceType: target.objectType, resourceId: target.objectId } };
+    }
     if (!task || task.id !== reference.taskId) {
       throw new CapabilityChannelError('AI_ACCESS_DENIED', '未找到当前主体有权访问的原任务');
     }
@@ -271,7 +330,7 @@ export function createPrismaOriginalCommitOperationSource<Output>(
     // Read the immutable original Run plan, never today's active plan or policy.
     // The stored registration owns tool/capability versions even after replanning.
     const saved = run.executionPlan;
-    let registration: Readonly<{ planHash: string; capabilityBound: boolean }> | null = null;
+    let registration: Readonly<{ planHash: string; capabilityBound: boolean; delegation?: CommitDelegation }> | null = null;
     if (saved) {
       const parsed = aiTaskRunPlanSchema.safeParse(saved.payload);
       if (!parsed.success || saved.scopeId !== task.scopeId || saved.taskId !== task.id || saved.runId !== run.id
@@ -298,12 +357,33 @@ export function createPrismaOriginalCommitOperationSource<Output>(
         const node = goal.graph.nodes.find(item => item.id === goal.graph.executionNodeIds[step.sequence - 1]);
         if (goal.goal.frozenScope.tenantId !== access.scope.tenantId || goal.goal.frozenScope.workspaceId !== access.scope.workspaceId
           || !node || node.binding.runId !== run.id || node.binding.registrationRef !== definition.registrationRef
-          || node.tool.code !== step.toolCode || node.tool.version !== step.toolVersion || node.effectLevel !== 'commit'
+          || node.tool.code !== step.toolCode || node.tool.version !== step.toolVersion || !isAiOriginalCommitNode(goal.goal, node)
           || node.capability.id !== reference.capability.id || node.capability.version !== reference.capability.version)
           throw new CapabilityChannelError('AI_REVISION_CONFLICT', '原计划的能力版本与原提交步骤不一致');
+        if (goal.goal.delegation) {
+          const original = goal.goal.delegation;
+          if (node.approval === 'none' || !reference.actionId || typeof reference.expectedRevision !== 'string'
+            || task.ownerKind !== 'AUTOMATION' || task.audience !== 'AUTOMATION' || task.ownerId !== access.actorId
+            || task.scope?.tenantId !== access.scope.tenantId || task.scope.workspaceId !== access.scope.workspaceId
+            || !task.creationFingerprint || aiTaskOriginalCreationFingerprint(task) !== task.creationFingerprint
+            || run.actorKind !== 'AUTOMATION' || run.actorId !== task.ownerId || task.policyId !== original.mandateId
+            || task.policyRevision !== original.mandateRevision || task.creationKey !== original.dispatchKey
+            || !task.policyExpiresAt || !goal.goal.deadline || Date.parse(goal.goal.deadline) > task.policyExpiresAt.getTime()
+            || task.inputRef !== original.wakeupId || task.inputRevision !== original.mandateRevision || task.inputHash !== goal.goal.source.inputHash
+            || (recovered ? recovered.mandateId !== original.mandateId || recovered.wakeupId !== original.wakeupId
+              || recovered.dispatchKey !== original.dispatchKey || recovered.policyRevision !== original.policyRevision
+              || recovered.policyHash !== original.policyHash || recovered.expiresAt !== task.policyExpiresAt.getTime()
+              || recovered.target.coreId !== node.capability.coreId || !includesTarget(goal.goal, node.capability.coreId, recovered.target)
+              : context.actor.kind !== 'automation' || Date.parse(context.actor.expiresAt) !== task.policyExpiresAt.getTime()))
+            throw new CapabilityChannelError('AI_REVISION_CONFLICT', '原委托步骤缺少动作或目标版本');
+          registration = { planHash: saved.planHash, capabilityBound: true,
+            delegation: { ...goal.goal.delegation, approval: node.approval } };
+        }
       }
-      registration = { planHash: saved.planHash, capabilityBound: goal !== undefined };
+      registration ??= { planHash: saved.planHash, capabilityBound: goal !== undefined };
     }
+    if (recovered && !registration?.delegation)
+      throw new CapabilityChannelError('AI_ACCESS_DENIED', '原任务未登记受托办理，不能借委托核对');
     const consumption = await reader.aiApprovalConsumption.findFirst({
       where: {
         scopeId: task.scopeId,
@@ -333,7 +413,7 @@ export function createPrismaOriginalCommitOperationSource<Output>(
     // Mutable Task/Run/Step progress and leases do not invalidate an original
     // receipt. Identity, registration and the original approval tuple must stay
     // fixed; consumption transitions during a read require a fresh original read.
-    const originalBindingHash = requestFingerprint({ context: contextIdentity(context),
+    const originalBindingHash = requestFingerprint({ context: contextIdentity(context), ...(recovered && { recovered }),
       task: { id: task.id, scopeId: task.scopeId }, run: { id: run.id, scopeId: run.scopeId, taskId: run.taskId },
       step: { id: step.id, scopeId: step.scopeId, taskId: step.taskId, runId: step.runId, sequence: step.sequence,
         actionId: step.actionId, fingerprint: step.requestFingerprint, inputRef: step.inputRef,
@@ -343,7 +423,7 @@ export function createPrismaOriginalCommitOperationSource<Output>(
       if (contextIdentity(latest.context) !== contextIdentity(context) || latest.access.bindingKey !== access.bindingKey)
         throw new CapabilityChannelError('AI_ACCESS_DENIED', '读取原登记期间当前读权已变化');
     }
-    return { context, access, wall, task, run, step, consumption, registration, originalBindingHash };
+    return { context, access, wall, task, run, step, consumption, registration, originalBindingHash, recovered };
   };
 
   async function readSnapshot(reference: OriginalCommitOperationReference, signal?: AbortSignal,
@@ -368,8 +448,9 @@ export function createPrismaOriginalCommitOperationSource<Output>(
     if (coreObservation.state === 'committed') {
       if (after.consumption?.status === 'FAILED_NO_EFFECT')
         throw new CapabilityChannelError('AI_REVISION_CONFLICT', '原批准消费的无副作用结论与 Core 已提交收据冲突');
-      if (!after.registration?.capabilityBound || !after.consumption
-        || after.consumption.status === 'COMMITTED' && !after.consumption.resultRef)
+      const automatic = after.registration?.delegation?.approval === 'delegated_low_risk';
+      if (!after.registration?.capabilityBound || (automatic ? after.consumption !== null : !after.consumption
+        || after.consumption.status === 'COMMITTED' && !after.consumption.resultRef))
         return Object.freeze({ ...basis, status: 'AI_RESULT_UNKNOWN' as const,
           reason: '已发现 Core 原结果，但原能力版本或批准消费绑定尚不可核实，只能继续核原键' });
       return Object.freeze({
@@ -378,7 +459,7 @@ export function createPrismaOriginalCommitOperationSource<Output>(
         output: coreObservation.output,
       });
     }
-    if (coreObservation.state !== 'not_found') {
+    if (coreObservation.state !== 'not_found' || after.recovered) {
       return Object.freeze({
         ...basis,
         status: 'AI_RESULT_UNKNOWN' as const,
@@ -438,6 +519,7 @@ export function createPrismaOriginalCommitOperationSource<Output>(
     return Object.freeze({
       ...basis,
       status: 'dispatchable' as const,
+      ...(after.registration?.delegation && { delegation: after.registration.delegation }),
     });
   }
 
@@ -480,7 +562,7 @@ export function createPrismaOriginalCommitOperationSource<Output>(
         throw new CapabilityChannelError('AI_REVISION_CONFLICT', '原操作或当前原收据已变化');
     },
 
-    async assertDispatchableIn(tx, reference, observation, signal, checkpoints = [], approvalProof, principal) {
+    async assertDispatchableIn(tx, reference, observation, signal, checkpoints = [], approvalProof, principal, currentDelegation) {
       reference = structuredClone(reference); observation = structuredClone(observation);
       checkpoints = structuredClone(checkpoints);
       approvalProof = structuredClone(approvalProof);
@@ -494,11 +576,15 @@ export function createPrismaOriginalCommitOperationSource<Output>(
         || !isAiTaskPlanVersion(reference.planVersion) || reference.planVersion.planRevision !== reference.planRevision) {
         throw new CapabilityChannelError('AI_ACCESS_DENIED', '提交必须在真实数据库事务内针对可派发原步骤执行');
       }
-      const originalApproval = requireOriginalCommitApprovalBinding(approvalProof, { actionId: reference.actionId,
+      currentDelegation = structuredClone(currentDelegation);
+      const automatic = observation.delegation?.approval === 'delegated_low_risk';
+      if (automatic && approvalProof !== undefined)
+        throw new CapabilityChannelError('AI_APPROVAL_MISMATCH', '原低风险办理不消费逐笔批准');
+      const originalApproval = automatic ? undefined : requireOriginalCommitApprovalBinding(approvalProof, { actionId: reference.actionId,
         payloadHash: reference.payloadHash, targetVersion: reference.expectedRevision });
       assertReconcileRead(reference.capability, observation.reconcileRead);
       return withRequiredHeldAiTaskTransaction(currentRun.transactions, tx, { kind: 'task', taskId: reference.taskId }, async () => {
-        const { task, run, step, consumption, wall, access, context } = await inspectSnapshot(
+        const { task, run, step, consumption, wall, access, context, registration, originalBindingHash } = await inspectSnapshot(
           tx,
           reference,
           'transition_task',
@@ -529,7 +615,11 @@ export function createPrismaOriginalCommitOperationSource<Output>(
         ) {
           throw new CapabilityChannelError('AI_REVISION_CONFLICT', '事务内复核发现步骤状态或批准消费已变化');
         }
-        if (consumption && (consumption.approvalId !== originalApproval.approvalId
+        if (observation.originalBindingHash !== originalBindingHash
+          || requestFingerprint(registration?.delegation ?? null) !== requestFingerprint(observation.delegation ?? null)
+          || requestFingerprint(registration?.delegation ?? null) !== requestFingerprint(currentDelegation?.delegation ?? null))
+          throw new CapabilityChannelError('AI_REVISION_CONFLICT', '原动作、批准消费或受托办理依据已变化');
+        if (consumption && (!originalApproval || consumption.approvalId !== originalApproval.approvalId
           || consumption.proposalId !== originalApproval.proposalId
           || consumption.proposalRevision !== originalApproval.proposalRevision))
           throw new CapabilityChannelError('AI_APPROVAL_MISMATCH', '原动作的批准消费定位不一致');
@@ -553,10 +643,12 @@ export function createPrismaOriginalCommitOperationSource<Output>(
         if (!goal || !node || goal.goal.frozenScope.tenantId !== reference.tenantId
           || goal.goal.frozenScope.workspaceId !== access.scope.workspaceId || goal.graph.planRevision !== reference.planRevision
           || goal.graph.runId !== run.id || goal.graph.rootTaskId !== task.id || goal.goal.rootTaskId !== task.id
-          || goal.goal.autonomyBoundary.commitApproval !== 'original_proposal_required'
+          || !isAiOriginalCommitNode(goal.goal, node) || requestFingerprint(goal) !== reference.planVersion!.goalPlanHash
           || goal.goal.deadline !== null && Date.parse(goal.goal.deadline) <= now().getTime()
           || node.disposition !== 'planned' || node.effectLevel !== 'commit' || node.binding.runId !== run.id
-          || node.kind !== 'core_commit' || node.operation !== 'idempotent' || node.approval !== 'original_proposal_required'
+          || currentDelegation && (currentDelegation.target.version !== reference.expectedRevision
+            || !includesTarget(goal.goal, node.capability.coreId, currentDelegation.target)
+            || originalApproval && requestFingerprint(originalApproval.target) !== requestFingerprint(currentDelegation.target))
           || node.capability.id !== reference.capability.id || node.capability.version !== reference.capability.version
           || node.tool.code !== step.toolCode || node.tool.version !== step.toolVersion
           || first.registrationRef !== node.binding.registrationRef || first.inputRef !== step.inputRef
@@ -583,39 +675,70 @@ export function createPrismaOriginalCommitOperationSource<Output>(
           if (!predecessor || predecessor.status !== 'SUCCEEDED' || !predecessor.resultRef)
             throw new CapabilityChannelError('AI_CHECKPOINT_UNSATISFIED', '原计划的前置步骤尚未取得原结果');
         }
-        await ports.coreReceipts.assertNotCommittedInTransaction(tx, structuredClone(reference), signal, originalApproval);
-        // C05 authorizeOn holds the original proposal but returns no deadline.
-        // Read only its two time bounds on that Native. The version relation
-        // includes the approved payload hash; neither time comes from the proof.
-        const decision = await tx.aiApproval.findFirst({
-          where: { scopeId: task.scopeId, taskId: task.id, id: originalApproval.approvalId,
-            proposalId: originalApproval.proposalId, proposalRevision: originalApproval.proposalRevision,
-            payloadHash: originalApproval.proposalPayloadHash, decision: 'APPROVED',
-            actorKind: access.actorKind, actorId: access.actorId, audience: access.audience,
-            proposalVersion: { actions: { some: { actionId: step.actionId, requestFingerprint: step.requestFingerprint } } },
-          },
-          select: { expiresAt: true, proposalVersion: { select: { expiresAt: true } } },
-        });
-        if (!(decision?.expiresAt instanceof Date) || !(decision.proposalVersion?.expiresAt instanceof Date))
-          throw new CapabilityChannelError('AI_APPROVAL_MISMATCH', '原批准或提案版本时限无法核实');
-        const approvalDeadline = Math.min(decision.expiresAt.getTime(), decision.proposalVersion.expiresAt.getTime());
-        const originalReference = requestFingerprint(reference);
-        const assertCommitTime = (transaction: object, currentReference: OriginalCommitOperationReference) => {
-          if (transaction !== tx || requestFingerprint(currentReference) !== originalReference)
-            throw new CapabilityChannelError('AI_ACCESS_DENIED', '末次时限核验须复用原提交事务与定位');
+        // Keep the locked worker's shortest deadline through C05 prepare and
+        // consumption. The approval can outlive both a lease and its policy.
+        let approvalDeadline: number | null = null;
+        const assertCurrent = () => {
           const wall = now().getTime();
           if (signal?.aborted || !Number.isFinite(wall) || !Number.isFinite(leaseExpiresAt)
             || leaseExpiresAt <= wall || deadline !== null && (!Number.isFinite(deadline) || deadline <= wall))
             throw new CapabilityChannelError('AI_ACCESS_DENIED', '原提交核验已中止、租约或目标时限已到期');
-          if (!Number.isFinite(approvalDeadline) || approvalDeadline <= wall)
+          if (currentDelegation && !(Number.isFinite(currentDelegation.until) && Number.isFinite(currentDelegation.validFrom)
+            && currentDelegation.validFrom <= wall && wall < currentDelegation.until))
+            throw new CapabilityChannelError('AI_ACCESS_DENIED', '原委托、政策或原账周期时限已失效');
+          if (approvalDeadline !== null && (!Number.isFinite(approvalDeadline) || approvalDeadline <= wall))
             throw new CapabilityChannelError('AI_APPROVAL_MISMATCH', '原批准或提案版本已失效');
         };
-        const current = await resolvePrincipal(reference, 'transition_task', tx, signal, principal);
+        const checkWorker = async () => {
+          const current = await resolvePrincipal(reference, 'transition_task', tx, signal, principal);
+          if (contextIdentity(current.context) !== contextIdentity(context) || current.access.bindingKey !== access.bindingKey)
+            throw new CapabilityChannelError('AI_ACCESS_DENIED', '原提交主体在核验期间已变化');
+          return current.access;
+        };
+        const memberApproval = currentDelegation && originalApproval && bindDelegatedApproval(tx, {
+          toolCode: step.toolCode, proposalHash: originalApproval.proposalPayloadHash, executor: checkWorker, assertCurrent,
+          binding: { scopeId: task.scopeId, taskId: task.id, actionId: step.actionId,
+            actionFingerprint: step.requestFingerprint, businessIdempotencyKey: reference.idempotencyKey,
+            approvalId: originalApproval.approvalId, proposalId: originalApproval.proposalId,
+            proposalRevision: originalApproval.proposalRevision,
+            lease: { runId: run.id, holderId: lease.holderId, revision: lease.revision, fencingToken: lease.fencingToken } },
+        });
+        const checkOriginal = () => ports.coreReceipts.assertNotCommittedInTransaction(tx, structuredClone(reference), signal, originalApproval,
+          structuredClone(currentDelegation));
+        // For a delegated Run only C05 can attest the member who actually
+        // approved the action. Never query approvals as the worker or rely on
+        // the submitted decidedBy field to identify a member.
+        const approver = memberApproval ? await memberApproval.authorize(checkOriginal) : access;
+        if (!memberApproval) await checkOriginal();
+        if (memberApproval && approver.actorId !== approvalProof?.decidedBy)
+          throw new CapabilityChannelError('AI_APPROVAL_MISMATCH', '原成员批准与该动作不一致');
+        // C05 holds the original proposal. The real decision and proposal
+        // deadlines come from storage, not the projection carried by a worker.
+        const decision = originalApproval && await tx.aiApproval.findFirst({
+          where: { scopeId: task.scopeId, taskId: task.id, id: originalApproval.approvalId,
+            proposalId: originalApproval.proposalId, proposalRevision: originalApproval.proposalRevision,
+            payloadHash: originalApproval.proposalPayloadHash, decision: 'APPROVED',
+            actorKind: approver.actorKind, actorId: approver.actorId, audience: approver.audience,
+            proposalVersion: { actions: { some: { actionId: step.actionId, requestFingerprint: step.requestFingerprint } } },
+          },
+          select: { issuedAt: true, expiresAt: true, proposalVersion: { select: { expiresAt: true } } },
+        });
+        if (memberApproval && (!(decision?.issuedAt instanceof Date) || !approvalProof
+          || decision.issuedAt.getTime() !== Date.parse(approvalProof.decidedAt) || decision.issuedAt > now()))
+          throw new CapabilityChannelError('AI_APPROVAL_MISMATCH', '原成员批准时刻无法核实');
+        if (originalApproval && (!(decision?.expiresAt instanceof Date) || !(decision.proposalVersion?.expiresAt instanceof Date)))
+          throw new CapabilityChannelError('AI_APPROVAL_MISMATCH', '原批准或提案版本时限无法核实');
+        if (decision) approvalDeadline = Math.min(decision.expiresAt.getTime(), decision.proposalVersion.expiresAt.getTime());
+        const originalReference = requestFingerprint(reference);
+        const assertCommitTime = (transaction: object, currentReference: OriginalCommitOperationReference) => {
+          if (transaction !== tx || requestFingerprint(currentReference) !== originalReference)
+            throw new CapabilityChannelError('AI_ACCESS_DENIED', '末次时限核验须复用原提交事务与定位');
+          assertCurrent();
+        };
+        await checkWorker();
         assertCommitTime(tx, reference);
-        if (contextIdentity(current.context) !== contextIdentity(context) || current.access.bindingKey !== access.bindingKey)
-          throw new CapabilityChannelError('AI_ACCESS_DENIED', '原提交主体在核验期间已变化');
         assertReconcileRead(reference.capability, observation.reconcileRead);
-        return assertCommitTime;
+        return memberApproval ? Object.assign(assertCommitTime, { withMemberApproval: memberApproval.execute }) : assertCommitTime;
       });
     },
   };

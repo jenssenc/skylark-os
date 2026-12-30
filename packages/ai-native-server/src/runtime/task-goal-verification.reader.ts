@@ -8,7 +8,7 @@ import { callAiTaskRunnerDependency } from '@rental-os/platform-server/ai-runtim
 import type { AiCollaborationNodeId, AiCollaborationPlan } from '@rental-os/platform-contracts/ai-collaboration';
 import type { AiGoalSpecDraft, AiPlanNodeDraft } from '@rental-os/platform-contracts/ai-goal-plan';
 import { AI_GOAL_VERIFICATION_VERSION, aiGoalCriterionNodeIndex, aiTaskGoalVerificationState, createAiGoalCriterionVerificationValidator,
-  isAiTaskGoalVerification, isAiTaskGoalVerificationRead, type AiGoalCriterionEvidenceDraft,
+  isAiOriginalCommitNode, isAiTaskGoalVerification, isAiTaskGoalVerificationRead, type AiGoalCriterionEvidenceDraft,
   type AiGoalCriterionVerificationDraft, type AiTaskGoalVerificationDraft, type AiTaskGoalVerificationReadDraft }
   from '@rental-os/platform-contracts/ai-goal-verification';
 import { aiTaskOriginalGoalPlan, aiTaskOriginalGoalSpec, isAiTaskPlanObservation,
@@ -419,8 +419,7 @@ export class TaskGoalVerificationReader {
           if (last?.state !== 'observed' || !last.goalPlan || !node) { criteria.push(item(criterion.id, 'pending')); continue; }
           if (!step || node.tool.code !== source.tool?.code || node.tool.version !== source.tool?.version
             || step.toolCode !== node.tool.code || step.toolVersion !== node.tool.version
-            || (source.evidenceKind === 'original_core_receipt' && (node.kind !== 'core_commit'
-              || node.effectLevel !== 'commit' || node.approval !== 'original_proposal_required'))) {
+            || source.evidenceKind === 'original_core_receipt' && !isAiOriginalCommitNode(goal, node)) {
             criteria.push(item(criterion.id, 'unavailable')); continue;
           }
           const registration = step.registration;

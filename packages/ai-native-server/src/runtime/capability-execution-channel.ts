@@ -5,7 +5,10 @@
 import { createHash } from 'node:crypto';
 import { hasEffectivePermission } from '@rental-os/platform-server/permission-match';
 import { isAiExtensibleProposalTarget } from '@rental-os/platform-contracts';
-import { isAiTaskPlanVersion, type AiTaskPlanVersionDraft } from '@rental-os/platform-contracts/ai-goal-plan';
+import { isAiTaskPlanVersion, type AiGoalDelegationDraft, type AiTaskPlanVersionDraft } from '@rental-os/platform-contracts/ai-goal-plan';
+import { validateAiDelegationMandateDraft, type AiDelegationMandateDraft } from '@rental-os/platform-contracts/ai-delegation-mandate';
+import type { DelegationMandateService } from '../delegation/delegation-mandate.service';
+import { readDelegationWakeupOn } from '../delegation/prisma-delegation-mandate.store';
 import type { AiTaskRunnerLease } from '@rental-os/platform-server/ai-runtime';
 import type { AiExecutionContext } from '@rental-os/platform-contracts/ai-gateway';
 import { readCurrentAiTaskFirstEffectIn } from '../task-measured-effects';
@@ -34,6 +37,8 @@ export type RuntimeCapabilityDescriptor = Readonly<{
   projectionPolicy: string;
   preconditions: readonly string[];
   approvalPolicy: RuntimeCapabilityApprovalPolicy;
+  /** Exact Core version opt-in. Never inferred from the approval policy. */
+  delegatedLowRisk?: true;
   idempotencyPolicy?: string;
   reconcileRead?: RuntimeCapabilityRef;
   proposalTarget?: string;
@@ -337,8 +342,7 @@ export function projectRuntimeCapabilityReadiness(input: {
   const assembledFor = (ref: RuntimeCapabilityRef) => includesOnce(preset.capabilities, ref)
     && includesOnce(hostReadiness.assembledCapabilities, ref);
   const assembled = assembledFor(target);
-  // The current GoalSpec only admits original_proposal_required for commit.
-  // A missing per-tool approval policy is not evidence of a delegated grant.
+  // Catalogue readiness is not a live decision for an individual delegation.
   const approvalRequired = descriptor.effectLevel === 'commit'
     || descriptor.approvalPolicy === 'mandatory_proposal'
     || preset.requireApprovalFor.some(r => refKey(r) === targetKey)
@@ -559,6 +563,16 @@ export type FastPathExecutionResult<Output> = Readonly<{
   output: Output;
 }>;
 
+/** Original plan coordinates, not a grant. A delegated run may still require C05. */
+export type CommitDelegation = Readonly<AiGoalDelegationDraft & {
+  approval: 'delegated_low_risk' | 'original_proposal_required';
+}>;
+
+/** Only carried between the two server gates in the original callback. */
+export type CurrentCommitDelegation = Readonly<{
+  delegation: CommitDelegation; target: OriginalCommitApprovalBinding['target']; validFrom: number; until: number;
+}>;
+
 export type CommitStepBinding = Readonly<{
   tenantId: string;
   taskId: string;
@@ -570,6 +584,7 @@ export type CommitStepBinding = Readonly<{
   planRevision: number;
   planVersion: AiTaskPlanVersionDraft;
   lease: AiTaskRunnerLease;
+  delegation?: CommitDelegation;
 }>;
 
 export type CommitPathExecutionRequest<Input> = Readonly<{
@@ -624,7 +639,7 @@ export type OriginalReceiptObservation<Output> =
 
 /** The measured Runner supplies this from its held Task, original Step and
  * current PlanGraph. The caller cannot substitute another tool or revision. */
-export type DraftStepBinding = Omit<CommitStepBinding, 'planVersion' | 'lease'> & Readonly<{
+export type DraftStepBinding = Omit<CommitStepBinding, 'planVersion' | 'lease' | 'delegation'> & Readonly<{
   userId: string;
   workspaceId: string | null;
   inputRef: string;
@@ -666,7 +681,29 @@ export interface DraftExecutionPort<Tx extends object> {
     principal: RuntimePrincipalSnapshot): Promise<OriginalReceiptObservation<DraftReceipt>>;
 }
 
+/** Same-Native participants. decideIn reopens the original operation, checks
+ * the current subject, object/field permissions, trigger and per-wakeup holds,
+ * then returns the effective policy's decision for that exact action. Both
+ * reads must hold their protections through the write and never reserve again. */
+export interface CommitDelegationAuthority<Tx> {
+  mandates: Pick<DelegationMandateService<Tx>, 'authorizeMandateDispatchIn'>;
+  decideIn(tx: Tx, request: Readonly<{
+    mandate: AiDelegationMandateDraft; step: CommitStepBinding; firstEffect: OriginalFirstEffect;
+    descriptor: RuntimeCapabilityDescriptor; principal: RuntimePrincipalSnapshot;
+    configurationRevision: number; idempotencyKey: string; payloadHash: string; expectedRevision: string;
+  }>): Promise<Readonly<{
+    decision: CommitDelegation['approval']; eventKey: string; expiresAt: string;
+    policyRevision: number; policyHash: string; configurationRevision: number;
+    actionId: string; idempotencyKey: string; payloadHash: string; capability: RuntimeCapabilityRef;
+    target: OriginalCommitApprovalBinding['target'];
+  }>>;
+}
+
 export interface CapabilityExecutionPorts<CommitTx extends object = object> {
+  /** Required only for new work in an automation plan, including approved nodes. */
+  readonly delegation?: CommitDelegationAuthority<CommitTx>;
+  /** The same wall clock as the operation authority. */
+  readonly clock?: () => Date;
   readonly registeredCapabilities: readonly RuntimeCapabilityDescriptor[];
   readonly drafts?: readonly DraftExecutionPort<CommitTx>[];
   readonly preset: RuntimePresetDescriptor;
@@ -777,7 +814,11 @@ export function createCapabilityExecutionCoordinator<CommitTx extends object = o
         flags: { ...projection.flags, executable: false, previewOnly: true }
       } };
     }
-    return { descriptor, projection, principal, revision: tenantConfig?.revision };
+    const delegationEligible = descriptor.effectLevel === 'commit' && descriptor.delegatedLowRisk === true
+      && (descriptor.approvalPolicy === 'none' || descriptor.approvalPolicy === 'policy_conditional')
+      && !preset.requireApprovalFor.some(r => refKey(r) === refKey(ref))
+      && !tenantConfig?.requireApprovalFor?.some(r => refKey(r) === refKey(ref));
+    return { descriptor, projection, principal, revision: tenantConfig?.revision, delegationEligible };
   }
 
   type Selection = Awaited<ReturnType<typeof resolveCurrentProjection>>;
@@ -790,7 +831,8 @@ export function createCapabilityExecutionCoordinator<CommitTx extends object = o
   async function revalidate(selection: Selection, ref: RuntimeCapabilityRef, tx?: CommitTx) {
     const current = await resolveCurrentProjection(ref, tx);
     if (current.projection.state !== 'executable' || !samePrincipal(selection.principal, current.principal)
-      || current.revision !== selection.revision || current.projection.approvalRequired !== selection.projection.approvalRequired)
+      || current.revision !== selection.revision || current.delegationEligible !== selection.delegationEligible
+      || current.projection.approvalRequired !== selection.projection.approvalRequired)
       throw new CapabilityChannelError('AI_ACCESS_DENIED', '当前主体、业务范围或能力配置已变化');
     return current;
   }
@@ -807,9 +849,12 @@ export function createCapabilityExecutionCoordinator<CommitTx extends object = o
     const checkpoints = request.satisfiedCheckpoints ?? [];
     const proof = request.approvalProof;
     const step = draftStep ?? fastStep;
-    const approvalRequired = projection.approvalRequired || step?.approvalRequired === true;
+    const automatic = commitStep?.delegation?.approval === 'delegated_low_risk';
+    if (automatic && (!selection.delegationEligible || proof !== undefined))
+      throw new CapabilityChannelError('AI_APPROVAL_REQUIRED', '当前能力或企业政策未明确允许低风险受托执行');
+    const approvalRequired = !automatic && (projection.approvalRequired || step?.approvalRequired === true);
     const required = step ? [...descriptor.preconditions, ...step.checkpoints] : descriptor.preconditions;
-    if (!required.length && !approvalRequired
+    if (!commitStep && !required.length && !approvalRequired
       && descriptor.approvalPolicy === 'none' && !proof && !checkpoints.length) return;
     const ids = new Set(checkpoints.map(item => item.checkpointId));
     if (ids.size !== checkpoints.length || checkpoints.some(item => !item.evidenceRef.trim() || !item.checkpointId.trim())
@@ -818,10 +863,10 @@ export function createCapabilityExecutionCoordinator<CommitTx extends object = o
     if (approvalRequired && !proof)
       throw new CapabilityChannelError('AI_APPROVAL_REQUIRED', '本次操作需要原审批决定');
     const payloadHash = computeCanonicalPayloadHash(request.input);
-    const originalApproval = commitStep && typeof request.expectedRevision === 'string'
+    const originalApproval = commitStep && !automatic && typeof request.expectedRevision === 'string'
       ? requireOriginalCommitApprovalBinding(proof, { actionId: commitStep.actionId,
         payloadHash, targetVersion: request.expectedRevision }) : undefined;
-    if (commitStep && !originalApproval)
+    if (commitStep && !automatic && !originalApproval)
       throw new CapabilityChannelError('AI_APPROVAL_MISMATCH', '正式提交缺少原目标字符串版本');
     if (proof) {
       if (proof.status !== 'approved' || !proof.approvalId.trim() || !isAiExtensibleProposalTarget(proof.target)
@@ -852,6 +897,65 @@ export function createCapabilityExecutionCoordinator<CommitTx extends object = o
     const bindingPair = selectCrossCoreMapping(evidence, checkpoint.evidenceRef, principal.tenantId, descriptor.coreId);
     if (!bindingPair) throw new CapabilityChannelError('AI_CHECKPOINT_UNSATISFIED', '所选关联与原检查点不符');
     return bindingPair;
+  }
+
+  // A wakeup ID is a locator, not permission. Reuse the locked mandate head
+  // and the original event marker; never manufacture a C05 consumption.
+  async function authorizeDelegation(tx: CommitTx, selection: Selection, request: CommitPathExecutionRequest<unknown>,
+    firstEffect: OriginalFirstEffect) {
+    const { commitStep: step, idempotencyKey, expectedRevision } = request;
+    const locator = step.delegation, authority = ports.delegation;
+    const { descriptor, principal, revision } = selection;
+    const identity = principal.executionIdentity, actor = identity?.actor;
+    const denied = () => new CapabilityChannelError('AI_ACCESS_DENIED', '缺少原委托、有效政策或本次获权办理依据');
+    if (!locator || !authority || !revision || !('$queryRaw' in tx) || '$transaction' in tx
+      || actor?.kind !== 'automation' || identity?.audience !== 'automation' || actor.subjectId !== principal.userId
+      || actor.policyId !== locator.mandateId || actor.policyRevision !== locator.mandateRevision) throw denied();
+    const gate = await authority.mandates.authorizeMandateDispatchIn(tx, {
+      tenantId: principal.tenantId, mandateId: locator.mandateId,
+      requiredCapabilities: [{ id: descriptor.id, version: descriptor.version }],
+    });
+    if (gate?.allowed !== true || !gate.budgetPeriod || !(gate.remainingPeriodCalls > 0) || !(gate.wakeupLimit?.maxCalls > 0)) throw denied();
+    const m = structuredClone(gate.mandate), scope = principal.businessScope;
+    if (!validateAiDelegationMandateDraft(m) || m.status !== 'active' || m.revokedAt !== null || m.autonomyBoundary !== 'commit'
+      || m.tenantId !== principal.tenantId || m.mandateId !== locator.mandateId || m.revision !== locator.mandateRevision
+      || m.policy?.revision !== locator.policyRevision || m.policy.sourceHash !== locator.policyHash
+      || Date.parse(actor.expiresAt) !== Date.parse(m.expiresAt) || m.principal.userId !== principal.userId
+      || m.presetRef.coreId !== descriptor.coreId || m.presetRef.presetId !== preset.presetId
+      || m.presetRef.templateVersion !== preset.templateVersion || m.presetRef.templateDigest !== preset.templateDigest
+      || !includesOnce(m.allowedCapabilities, descriptor) || !scope || scope.kind !== m.scope.kind
+      || !m.target || m.target.coreId !== descriptor.coreId || m.target.revision !== expectedRevision
+      || (scope.kind === 'tenant' ? !!m.target.container : m.scope.kind !== 'container' || m.scope.coreId !== descriptor.coreId
+        || m.scope.containerType !== scope.type || m.scope.containerId !== scope.id
+        || m.target.container?.type !== scope.type || m.target.container.id !== scope.id)) throw denied();
+    const payloadHash = computeCanonicalPayloadHash(request.input);
+    const result = structuredClone(await authority.decideIn(tx, structuredClone({ mandate: m, step, firstEffect,
+      descriptor, principal, configurationRevision: revision, idempotencyKey, payloadHash, expectedRevision })));
+    const target = result?.target;
+    if (!result || result.configurationRevision !== revision || result.policyRevision !== locator.policyRevision
+      || result.policyHash !== locator.policyHash || result.capability?.id !== descriptor.id
+      || result.capability.version !== descriptor.version || result.actionId !== step.actionId
+      || result.idempotencyKey !== idempotencyKey || result.payloadHash !== payloadHash
+      || !target || target.version !== expectedRevision || target.resourceId !== m.target.objectId
+      || target.resourceType !== m.target.objectType || !result.eventKey
+      || descriptor.proposalTarget !== undefined && target.resourceType !== descriptor.proposalTarget) throw denied();
+    if (locator.approval === 'delegated_low_risk') {
+      if (result.decision !== 'delegated_low_risk')
+        throw new CapabilityChannelError('AI_APPROVAL_REQUIRED', '当前政策需要原逐笔审批');
+    } else if (locator.approval !== 'original_proposal_required' || result.decision !== 'original_proposal_required'
+      || request.approvalProof?.targetResourceId !== target.resourceId || request.approvalProof.target !== target.resourceType) throw denied();
+    const record = await readDelegationWakeupOn(tx as CommitTx & Parameters<typeof readDelegationWakeupOn>[0], m, result.eventKey);
+    if (record?.status !== 'dispatched' || record.batchId !== undefined
+      || record.wakeupId !== locator.wakeupId || record.dispatchKey !== locator.dispatchKey
+      || !record.occurredAt || !(Date.parse(record.occurredAt) >= Math.max(Date.parse(m.validFrom), Date.parse(m.updatedAt)))) throw denied();
+    const validFrom = Math.max(Date.parse(record.occurredAt), Date.parse(gate.budgetPeriod.start));
+    const until = Math.min(Date.parse(m.expiresAt), Date.parse(gate.budgetPeriod.end), Date.parse(result.expiresAt));
+    const check = () => {
+      const time = (ports.clock?.() ?? new Date()).getTime();
+      if (!(time >= validFrom && time < until)) throw denied();
+    };
+    check();
+    return { binding: { delegation: locator, target, validFrom, until }, check };
   }
 
   // 双方参加者只在 withPair 回调内保证对象及字段权。映射行沿同一
@@ -901,6 +1005,7 @@ export function createCapabilityExecutionCoordinator<CommitTx extends object = o
 
   type CommitExecutor<Input, Output> = (tx: CommitTx, args: Readonly<{ input: Input; idempotencyKey: string;
     assertMappingCurrent?: () => Promise<void>;
+    currentDelegation?: CurrentCommitDelegation;
     principal: RuntimePrincipalSnapshot;
     expectedRevision: string; projectionPolicy: string; signal?: AbortSignal }>) => Promise<Output>;
   async function executeCommit<Input, Output>(request: CommitPathExecutionRequest<Input>,
@@ -914,6 +1019,8 @@ export function createCapabilityExecutionCoordinator<CommitTx extends object = o
       throw new CapabilityChannelError('AI_CHANNEL_MISMATCH', `非 commit 能力无需走重型提交通道: ${refKey(request.capability)}`);
     }
     const binding = request.commitStep;
+    if (binding?.delegation && !currentTransaction)
+      throw new CapabilityChannelError('AI_ACCESS_DENIED', '后台办理只能加入原计量事务');
     if (!binding || binding.tenantId !== selection.principal.tenantId
       || [binding.taskId, binding.runId, binding.stepId, binding.actionId]
         .some(value => typeof value !== 'string' || !value.trim() || value.length > 191)
@@ -961,11 +1068,17 @@ export function createCapabilityExecutionCoordinator<CommitTx extends object = o
           assertLive(signal);
           if (started) throw new CapabilityChannelError('AI_REVISION_CONFLICT', '原操作已派发，请先核对原收据');
           const first = await requireCommitFirstEffectIn(tx, binding, descriptor);
+          const delegated = binding.delegation ? await authorizeDelegation(tx, executing, request, first) : undefined;
           const consumed = consumedCommitCallbacks.get(tx) ?? new Set<string>();
           if (consumed.has(first.markerId))
             throw new CapabilityChannelError('AI_REVISION_CONFLICT', '本次原回调已派发，只能核对原收据');
           return withMapping(tx, executing.principal, pair, async assertMappingCurrent => {
             assertLive(signal);
+            if (delegated) {
+              await revalidate(executing, request.capability, tx);
+              assertLive(signal);
+              delegated.check();
+            }
             if (isOriginalCommitCallbackConsumed(tx, first.markerId))
               throw new CapabilityChannelError('AI_REVISION_CONFLICT', '本次原回调已派发，只能核对原收据');
             consumed.add(first.markerId); consumedCommitCallbacks.set(tx, consumed);
@@ -977,8 +1090,12 @@ export function createCapabilityExecutionCoordinator<CommitTx extends object = o
               expectedRevision: request.expectedRevision,
               projectionPolicy: descriptor.projectionPolicy,
               ...(assertMappingCurrent && { assertMappingCurrent }),
+              ...(delegated && { currentDelegation: structuredClone(delegated.binding) }),
               signal: request.signal,
             });
+            // An expired policy cannot release a result as a fresh commit.
+            // Throw inside the original capture so its owner rolls back.
+            delegated?.check();
             returned = true;
             return result;
           });
