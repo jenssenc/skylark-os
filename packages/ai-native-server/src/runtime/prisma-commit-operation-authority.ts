@@ -1,9 +1,8 @@
 /** Prisma-backed original commit operation authority (AGW-04.2 / AGW-05.4).
  *
  * Responsibilities:
- * - Implements `OriginalCommitOperationSource` strictly over existing durable
- *   tables (`AiTask`, `AiRun`, `AiStep`, `AiApprovalConsumption`) and the
- *   business Core's own original receipt reader — ZERO second execution ledger.
+ * - Uses the existing Task/Run/Step, C05 decision, version and consumption
+ *   rows alongside the business Core's original receipt. Keeps no second ledger.
  * - Reconciles committed receipts from the business Core authority before any
  *   new dispatch so duplicate writes/charges cannot re-run.
  * - Latches `AI_RESULT_UNKNOWN` whenever a Step or approval consumption has
@@ -571,15 +570,6 @@ export function createPrismaOriginalCommitOperationSource<Output>(
         // plan. Later callbacks cannot replace them with a renewed lease/goal.
         const leaseExpiresAt = run.leaseExpiresAt.getTime();
         const deadline = goal.goal.deadline === null ? null : Date.parse(goal.goal.deadline);
-        const originalReference = requestFingerprint(reference);
-        const assertCommitTime = (transaction: object, currentReference: OriginalCommitOperationReference) => {
-          if (transaction !== tx || requestFingerprint(currentReference) !== originalReference)
-            throw new CapabilityChannelError('AI_ACCESS_DENIED', '末次时限核验须复用原提交事务与定位');
-          const wall = now().getTime();
-          if (signal?.aborted || !Number.isFinite(wall) || !Number.isFinite(leaseExpiresAt)
-            || leaseExpiresAt <= wall || deadline !== null && (!Number.isFinite(deadline) || deadline <= wall))
-            throw new CapabilityChannelError('AI_ACCESS_DENIED', '原提交核验已中止、租约或目标时限已到期');
-        };
         // A caller cannot jump straight to a later commit in the saved DAG.
         // Read only original Step metadata, including retained predecessor Runs.
         for (const dependencyId of node.dependsOn) {
@@ -594,6 +584,32 @@ export function createPrismaOriginalCommitOperationSource<Output>(
             throw new CapabilityChannelError('AI_CHECKPOINT_UNSATISFIED', '原计划的前置步骤尚未取得原结果');
         }
         await ports.coreReceipts.assertNotCommittedInTransaction(tx, structuredClone(reference), signal, originalApproval);
+        // C05 authorizeOn holds the original proposal but returns no deadline.
+        // Read only its two time bounds on that Native. The version relation
+        // includes the approved payload hash; neither time comes from the proof.
+        const decision = await tx.aiApproval.findFirst({
+          where: { scopeId: task.scopeId, taskId: task.id, id: originalApproval.approvalId,
+            proposalId: originalApproval.proposalId, proposalRevision: originalApproval.proposalRevision,
+            payloadHash: originalApproval.proposalPayloadHash, decision: 'APPROVED',
+            actorKind: access.actorKind, actorId: access.actorId, audience: access.audience,
+            proposalVersion: { actions: { some: { actionId: step.actionId, requestFingerprint: step.requestFingerprint } } },
+          },
+          select: { expiresAt: true, proposalVersion: { select: { expiresAt: true } } },
+        });
+        if (!(decision?.expiresAt instanceof Date) || !(decision.proposalVersion?.expiresAt instanceof Date))
+          throw new CapabilityChannelError('AI_APPROVAL_MISMATCH', '原批准或提案版本时限无法核实');
+        const approvalDeadline = Math.min(decision.expiresAt.getTime(), decision.proposalVersion.expiresAt.getTime());
+        const originalReference = requestFingerprint(reference);
+        const assertCommitTime = (transaction: object, currentReference: OriginalCommitOperationReference) => {
+          if (transaction !== tx || requestFingerprint(currentReference) !== originalReference)
+            throw new CapabilityChannelError('AI_ACCESS_DENIED', '末次时限核验须复用原提交事务与定位');
+          const wall = now().getTime();
+          if (signal?.aborted || !Number.isFinite(wall) || !Number.isFinite(leaseExpiresAt)
+            || leaseExpiresAt <= wall || deadline !== null && (!Number.isFinite(deadline) || deadline <= wall))
+            throw new CapabilityChannelError('AI_ACCESS_DENIED', '原提交核验已中止、租约或目标时限已到期');
+          if (!Number.isFinite(approvalDeadline) || approvalDeadline <= wall)
+            throw new CapabilityChannelError('AI_APPROVAL_MISMATCH', '原批准或提案版本已失效');
+        };
         const current = await resolvePrincipal(reference, 'transition_task', tx, signal, principal);
         assertCommitTime(tx, reference);
         if (contextIdentity(current.context) !== contextIdentity(context) || current.access.bindingKey !== access.bindingKey)

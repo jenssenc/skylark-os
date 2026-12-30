@@ -251,6 +251,8 @@ Prisma 原来源的新写装配须提供 `currentRun`：原 Runner 持有的准�
 
 `assertDispatchableIn` 只接受已经持有的原 Native，按 Task → Run → Step 锁序重读状态，再以该事务将完整 `planVersion` 交回原仓储的 `resolveVersion` 核同；原 `resolve` 回填的当前 Task 修订不能冒充发布版本。随后核节点、工具、登记动作、原计量依据的输入与指纹、前置步骤原结果、必经检查点和租约，不另造版本读取或另开事务，也不接纳库里他人的有效租约。Core 的 `assertNotCommittedInTransaction` 接收第四参数的原批准定位，在同一事务复用 `createPublicAiApprovalPersistence().attachEffect()` 的 `authorizeOn` 参加者，并锁定核对原业务操作、登记动作、原输入摘要、目标修订与业务键，不能只查询收据是否为空。
 
+`authorizeOn` 通过后，原提交权威在同一事务读取该笔 C05 批准和关联提案版本各自的 `expiresAt`，取较早时限。派发器等接管围栏、业务依据和代表关系核验结束，再用原时钟同步检查。任一时限缺失、无效或已到点时，不进入业务执行器，也不预占或消费批准。执行器内仍由原 C05 的 `prepare` 和 `commit` 复核并消费。
+
 派发器的 `fenceInTransaction(tx)` 必须把原 GUI 接管围栏和业务依据读口绑定到同一原事务。缺这个接点时保留获权的原结果核对，拒绝新写。执行前还会重新检查围栏与业务修订；Core 原业务写入、原批准唯一消费、收据及原任务计量由实际宿主沿原边界装配。Native 内取得的报告须等原 `capture` 提交并核回后才可对外称完成；拒绝或 unknown 不得转换成成功计量或继续后续业务，异常须传出并整体回滚。公共协调器不替代这些参加者。
 
 原来源的 `read`／`assertCurrent` 先按当前独立读权核回准确 Core 收据，因此批准过期、计划换版、暂停或接管后，仍可核对原操作。旧定位缺少新派发字段时只可读取已有结果，不能据此新写。原批准消费把 `actionId`、原动作指纹与业务键分别核同；`RESERVED`、`UNKNOWN`、`COMMITTED` 或原 Step 已有可能副作用而 Core 未能给出准确收据时保持 unknown。空查询、TTL 和租约过期均不证明可再执行。提交返回值须再次与当前原收据核同；进入执行器后的异常、收据失配或复读失败保留原键并停止后续步骤。

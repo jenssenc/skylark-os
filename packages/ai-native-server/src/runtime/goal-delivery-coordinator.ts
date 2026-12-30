@@ -263,8 +263,8 @@ export interface OriginalCommitOperationSource<Output> {
     expectedReconcileRead?: RuntimeCapabilityRef, principal?: RuntimePrincipalSnapshot): Promise<OriginalCommitOperationObservation<Output>>;
   assertCurrent(reference: OriginalCommitOperationReference, observation: OriginalCommitOperationObservation<Output>, signal?: AbortSignal,
     transaction?: object, principal?: RuntimePrincipalSnapshot): Promise<void>;
-  /** Returns a synchronous last check from the original locked lease/goal and
-   * clock. It grants no authority; call after all final asynchronous reads. */
+  /** Synchronously recheck the locked Run, goal, C05 decision and proposal
+   * deadlines with the original clock after all waits. Grants no authority. */
   assertDispatchableIn(tx: object, reference: OriginalCommitOperationReference,
     observation: OriginalCommitOperationObservation<Output>, signal?: AbortSignal,
     checkpoints?: readonly CapabilityCheckpointEvidence[], approvalProof?: CapabilityApprovalProof, principal?: RuntimePrincipalSnapshot):
