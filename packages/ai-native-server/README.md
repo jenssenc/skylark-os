@@ -297,6 +297,10 @@ Prisma 原来源的新写装配须提供 `currentRun`：原 Runner 持有的准�
 
 带原交办 `assignment` 的首版在发布和新工作时，宿主的 `authorizeGoalPlan` 须在同一事务返回当前 Core 的 `catalogue` 和可选 `attestedCheckpoints`。公共层复核必经检查、审批依赖、工具、顺序与计划限额。仅凭目标摘要不能派发。旧版无交办绑定的宿主仍沿原合同核准，原收据与结清不要求新工作授权。
 
+普通改稿由宿主在原任务事务权威下调用 `plans.publishSuccessor(expected, proposal, parent, publishInputs?)`。`createPublicAiTaskMeasuredRunnerPorts` 或 `createPublicAiTaskRunnerResources` 须传入同一主体的 `actionOn`，并由 `planAuthority.authorizeReplan` 在传入事务核实当前能力目录、检查点、适用的批准与原收据。`expected` 使用 `resolveVersion` 返回的完整父版本，`parent` 使用尚有效的父运行工作租约。宿主选定后继 Run ID，任务修订与计划修订各从对应父值加一，业务修订单独核对。
+
+后继领取、计划和动作输入登记、释放共用同一事务，`publishInputs` 只能在其中登记本版输入。返回的 `version` 和 `replayed` 不授予执行权；启动前须另行领取并核权。提交失联只沿原交办 `readCreation`、`plans({ taskId, versionProof: AI_TASK_PLAN_VERSION_PROOF })` 和 `aiTaskOriginalPlanVersion` 核对原后继与摘要，不换键重发。准备与执行沿首轮原账，旧版只核原结果。人工回答与模型切换继续使用各自的原凭据。
+
 计划观察可呈现保存的目标定位、版本图及预期完成条件。目标正文不复制到计划，原输入被清理后也不能从计划还原；图上的保留标记和 Step 状态不构成目标核验收据。实际完成条件验证及局部重规划的发布仍须所属宿主的原证据与当前权限。
 
 `createPublicTaskObservation` 可显式传入同一个所选数据库的 `planDb` 后使用 `plans({ taskId })`；省略时该读口明确不可用。只读计划不是新执行、通用规划器、目标完成条件或 Gateway 财务额度。公共工厂不默认登记 HTTP；业务宿主仍需配对当前 Guard／DTO／OpenAPI、当前对象授权和敏感正文读取审计。
