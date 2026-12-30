@@ -10,6 +10,7 @@ import { PlatformApplicationContext } from '../application-context';
 import { useAgentCapabilityDirectory } from '../features/workbench/agent-capability-context';
 import {
   agentTaskContainerKeyForCore,
+  agentTaskSourceContainer,
   canReadAgentTaskSource,
   isAgentTaskAccessDenied,
   resolveAgentTaskGuiReturn,
@@ -25,11 +26,13 @@ type Origin = AgentTaskLocator & { version: 'agent-task-origin-2'; tenantId: str
 export type AgentTaskNavigationState = { zeloAgentTask: Origin };
 type TaskAvailability = 'ready' | 'retry' | 'unavailable';
 type Navigation = { sources: readonly PlatformAgentTaskSource[]; pages: ReadonlyMap<string, CoreRegisteredPage<unknown>>;
-  createState(locator: AgentTaskLocator): AgentTaskNavigationState | null;
+  createState(locator: AgentTaskLocator, target?: CoreRegisteredPage<unknown>): AgentTaskNavigationState | null;
+  hasSourceScope(source: PlatformAgentTaskSource): boolean;
   preserveState(state: unknown): Record<string, unknown> | undefined;
   sameMember(origin: Origin): boolean;
   canReadPage(page: CoreRegisteredPage<unknown>): boolean;
-  availability(origin: Origin, source?: PlatformAgentTaskSource, page?: CoreRegisteredPage<unknown>): TaskAvailability };
+  availability(origin: Origin, source?: PlatformAgentTaskSource, page?: CoreRegisteredPage<unknown>,
+    target?: CoreRegisteredPage<unknown>): TaskAvailability };
 const Context = createContext<Navigation | null>(null);
 const noOrigin = () => null;
 // The router retains a local marker, never session credentials. A new runtime
@@ -82,7 +85,7 @@ export function useOriginalTaskRoute(sourceId: string) {
   const original = registered && coreOriginalReadPage(host.pages, registered);
   const search = new URLSearchParams(location.search), ids = search.getAll('taskId');
   const taskId = (registered === host.page || original === host.page) && ids.length === 1 && identifier(ids[0]) ? ids[0] : undefined;
-  const mayManage = () => registered && original === host.page && registered !== original && taskId
+  const mayManage = () => source && registered && original === host.page && registered !== original && taskId && context?.hasSourceScope(source)
     && !registered.path.includes(':') && cores.canAccess(coreId, registered.definition.permissions);
   const openManagement = mayManage() ? (presentation?: object) => {
     if (!mayManage() || !registered || !taskId || document.hidden) throw Error('AI_SCOPE_CHANGED');
@@ -97,17 +100,21 @@ export function useOriginalTaskRoute(sourceId: string) {
     host.navigate(registered.path + (retained ? location.search : '?' + new URLSearchParams({ taskId })));
   } : undefined;
   const origin = readOrigin(location.state);
-  const fromTask = source && origin?.coreId === coreId && origin.sourceId === sourceId && context?.preserveState(location.state);
+  // A return locator may survive a transient scope failure for retry. Only
+  // hand it to the business form once both ends can prove the same scope.
+  const fromTask = source && origin && !document.hidden
+    && context?.availability(origin, source, registered, host.page) === 'ready';
   const operationId = fromTask && location.state?.receiptPage === host.page.definition.id
     && identifier(location.state?.operationId) ? String(location.state.operationId) : undefined;
   const takeoverTaskId = fromTask && location.state?.takeoverPage === host.page.definition.id ? origin?.taskId : undefined;
   const open = (pageId: string, params: Record<string, string>, fields: Record<string, string>, presentation?: object) => {
     const page = host.pages.get(corePageKey(coreId, pageId));
-    const state = taskId && context?.createState({ coreId, sourceId, taskId });
-    if (!state || !source || !taskId || !page || !host.canAccess(coreId, page.definition.permissions)) return false;
+    if (!context || !source || !taskId || !page || !host.canAccess(coreId, page.definition.permissions)) return false;
     // 只允许原来源校验后的定位随业务跳转。会话身份和目标页由平台写入。
     const retained = presentation && source.taskListReturnState?.(presentation, taskId);
     if (presentation && !retained) return false;
+    const state = context.createState({ coreId, sourceId, taskId }, page);
+    if (!state) return false;
     navigate(resolveCorePageLocation(host.pages, { coreId, pageId, params }), { state: { ...retained, ...state, ...fields } });
     return true;
   };
@@ -133,7 +140,7 @@ export function AgentTaskNavigationProvider({ children, sources, pages, getConta
   const runtime = useAdminRuntime(), session = useAdminSession(), cores = useCoreSession(), epoch = runtime.currentSessionEpoch();
   const sessionSignal = runtime.currentSessionSignal();
   const resolveSourceContainer = (
-    source: PlatformAgentTaskSource,
+    source: PlatformAgentTaskSource, target?: CoreRegisteredPage<unknown>,
   ): { state: 'ready'; key: string; container: Origin['container']; scope: NonNullable<typeof cores.data>['cores'][number]['core']['scope'] }
     | { state: 'retry' }
     | { state: 'unavailable' } => {
@@ -141,15 +148,8 @@ export function AgentTaskNavigationProvider({ children, sources, pages, getConta
     const coreEntry = cores.data.cores.find(entry => entry.core.id === source.coreId);
     if (!coreEntry) return { state: 'unavailable' };
     try {
-      const raw = getContainer?.(source.coreId, source.pageId);
-      const key = agentTaskContainerKeyForCore(coreEntry.core.scope, raw);
-      if (key === null) return { state: 'retry' };
-      return {
-        state: 'ready',
-        key,
-        container: raw ? { type: raw.type, id: raw.id } : null,
-        scope: coreEntry.core.scope,
-      };
+      const resolved = agentTaskSourceContainer(source, coreEntry.core.scope, { pages, getCoreContainer: getContainer }, target);
+      return resolved ? { state: 'ready', ...resolved, scope: coreEntry.core.scope } : { state: 'retry' };
     } catch {
       return { state: 'retry' };
     }
@@ -161,19 +161,20 @@ export function AgentTaskNavigationProvider({ children, sources, pages, getConta
       && now.tenant?.tenantId === origin.tenantId && now.user?.id === origin.subjectId
       && session.tenant?.tenantId === origin.tenantId && session.user?.id === origin.subjectId;
   };
-  const availability: Navigation['availability'] = (origin, source, page) => {
+  const hasSourceScope = (source: PlatformAgentTaskSource) => resolveSourceContainer(source).state === 'ready';
+  const availability: Navigation['availability'] = (origin, source, page, target) => {
     if (!sameMember(origin) || !source || !page || page.path.includes(':') || !sources.includes(source)
       || source.coreId !== origin.coreId || source.id !== origin.sourceId
       || pages.get(corePageKey(source.coreId, source.pageId)) !== page) return 'unavailable';
     if (cores.error) return isLocationUnavailable(cores.error) ? 'unavailable' : 'retry';
     if (!cores.isCurrent(source.coreId)) return 'retry';
     if (!canReadAgentTaskSource(source, pages, cores.canAccess, cores.canReadPage)) return 'unavailable';
-    const resolved = resolveSourceContainer(source);
+    const resolved = resolveSourceContainer(source, target);
     if (resolved.state !== 'ready') return resolved.state;
     if (agentTaskContainerKeyForCore(resolved.scope, origin.container ?? undefined) === null) return 'unavailable';
     return sameContainer(origin.container, resolved.container) && sameMember(origin) ? 'ready' : 'unavailable';
   };
-  const createState: Navigation['createState'] = locator => {
+  const createState: Navigation['createState'] = (locator, target) => {
     const now = runtime.getSession(), source = sources.find(item => item.coreId === locator.coreId && item.id === locator.sourceId);
     const page = source && pages.get(corePageKey(source.coreId, source.pageId));
     if (document.hidden || !session.sessionVerified || !now.sessionVerified || now.user?.isSaasAdmin
@@ -184,7 +185,7 @@ export function AgentTaskNavigationProvider({ children, sources, pages, getConta
     if (resolved.state !== 'ready') return null;
     const origin: Origin = { ...locator, version: 'agent-task-origin-2', tenantId: now.tenant.tenantId,
       subjectId: now.user.id, container: resolved.container, sessionStamp };
-    return readOrigin({ zeloAgentTask: origin }) && availability(origin, source, page) === 'ready'
+    return readOrigin({ zeloAgentTask: origin }) && availability(origin, source, page, target) === 'ready'
       ? { zeloAgentTask: origin } : null;
   };
   const preserveState: Navigation['preserveState'] = state => {
@@ -199,7 +200,7 @@ export function AgentTaskNavigationProvider({ children, sources, pages, getConta
     if (!sameMember(origin)) return undefined;
     return listPresentation ? { ...listPresentation, zeloAgentTask: origin } : { zeloAgentTask: origin };
   };
-  return <Context.Provider value={{ sources, pages, createState, preserveState, sameMember, canReadPage: cores.canReadPage, availability }}>{children}</Context.Provider>;
+  return <Context.Provider value={{ sources, pages, createState, hasSourceScope, preserveState, sameMember, canReadPage: cores.canReadPage, availability }}>{children}</Context.Provider>;
 }
 
 export function AgentTaskReturn({ workbenchPath = '/work' }: { workbenchPath?: '/agent' | '/work' }) {

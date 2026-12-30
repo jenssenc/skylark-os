@@ -122,15 +122,30 @@ export function agentTaskContainerKeyForCore(scope: CoreManifest['scope'] | unde
     ? agentTaskContainerKey(container) : null;
 }
 
-/** Default landing and task lists must verify the same pair of registered
- * pages. A separate original reader cannot switch the business container. */
-export function agentTaskSourceContainerKey(source: PlatformAgentTaskSource, scope: CoreManifest['scope'] | undefined,
-  { pages, getCoreContainer }: Pick<PlatformAdminApplicationOptions, 'pages' | 'getCoreContainer'>): string | null {
+type TaskScopeHost = { pages?: ReadonlyMap<string, CoreRegisteredPage<unknown>>;
+  getCoreContainer?: PlatformAdminApplicationOptions['getCoreContainer'] };
+
+/** Read one scope for the task page, its original reader and any direct GUI
+ * handoff. Keep the actual container with its key so navigation need not guess it. */
+export function agentTaskSourceContainer(source: PlatformAgentTaskSource, scope: CoreManifest['scope'] | undefined,
+  { pages, getCoreContainer }: TaskScopeHost, target?: CoreRegisteredPage<unknown>) {
   const page = pages?.get(corePageKey(source.coreId, source.pageId));
   if (!page || !pages || !scope) return null;
-  const keyFor = (id: string) => agentTaskContainerKeyForCore(scope, getCoreContainer?.(source.coreId, id));
-  const key = keyFor(source.pageId), original = coreOriginalReadPage(pages, page);
-  return original && original !== page && keyFor(original.definition.id) !== key ? null : key;
+  const raw = getCoreContainer?.(source.coreId, source.pageId);
+  const key = agentTaskContainerKeyForCore(scope, raw);
+  if (key === null) return null;
+  const container = raw ? { type: raw.type, id: raw.id } : null;
+  const original = coreOriginalReadPage(pages, page);
+  const matches = (other: CoreRegisteredPage<unknown>) => other.coreId === source.coreId && pages.get(other.key) === other
+    && agentTaskContainerKeyForCore(scope, getCoreContainer?.(source.coreId, other.definition.id)) === key;
+  if (original && original !== page && !matches(original)) return null;
+  if (target && target !== page && target !== original && !matches(target)) return null;
+  return { key, container };
+}
+
+export function agentTaskSourceContainerKey(source: PlatformAgentTaskSource, scope: CoreManifest['scope'] | undefined,
+  host: TaskScopeHost): string | null {
+  return agentTaskSourceContainer(source, scope, host)?.key ?? null;
 }
 
 export function validateAgentTaskSources(sources: readonly PlatformAgentTaskSource[], pages: ReadonlyMap<string, CoreRegisteredPage<unknown>>) {
