@@ -5,7 +5,7 @@ import { createHash } from "node:crypto";
 import { join, sqltag as sql } from "@prisma/client/runtime/library";
 import type { CorePhysicalDataObservation } from "@rental-os/core-contracts";
 import type { CoreHostSqlTransaction } from "@rental-os/core-host/postgres";
-import { postgresCheckShape, postgresColumnDefault, postgresColumnType, type PostgresTableShape } from "./postgres-structure";
+import { isPostgresScopeCompanion, postgresCheckShape, postgresColumnDefault, postgresColumnType, type PostgresTableShape } from "./postgres-structure";
 
 function groupBy<Row>(rows: readonly Row[], key: (row: Row) => string): Map<string, Row[]> {
   const result = new Map<string, Row[]>();
@@ -27,7 +27,7 @@ type IndexRow = { tableName: string; name: string; position: number | bigint; co
 type CheckRow = { tableName: string; name: string; clause: string; validated: boolean };
 type ForeignKeyRow = {
   tableName: string; name: string; position: number | bigint; columnName: string; targetTable: string;
-  targetColumn: string; sameSchema: boolean; deleteRule: string; updateRule: string;
+  targetColumn: string; sameSchema: boolean; deleteRule: string; updateRule: string; deferredScope?: true;
 };
 type CatalogSnapshot = {
   tables: TableRow[];
@@ -38,20 +38,21 @@ type CatalogSnapshot = {
   enumValues: Record<string, string[]>;
   checks: CheckRow[];
   foreignKeys: ForeignKeyRow[];
+  scopeGuards?: Array<{ tableName: string; name: string; onInsert: boolean; valid: boolean; body: string }>;
   extraConstraints: number | bigint;
 };
 
 // 每个声明最多保留一对已匹配的 CHECK 原文。每次先读当前目录，再核原文和验证状态。
 type ExpectedCheck = PostgresTableShape["checks"][number];
-const matchedChecks = new WeakMap<ExpectedCheck, { expected: string; observed: string }>();
-function matchesCheck(check: ExpectedCheck, row: CheckRow): boolean {
-  if (row.validated !== true) return false;
+const matchedChecks = new WeakMap<ExpectedCheck, { expected: string; observed: string; shape: string }>();
+function matchedCheckShape(check: ExpectedCheck, row: CheckRow): string | undefined {
+  if (row.validated !== true) return;
   const cached = matchedChecks.get(check);
-  if (cached && cached.expected === check.clause && cached.observed === row.clause) return true;
+  if (cached && cached.expected === check.clause && cached.observed === row.clause) return cached.shape;
   const expected = postgresCheckShape(check.clause);
-  if (!expected || postgresCheckShape(row.clause) !== expected) return false;
-  matchedChecks.set(check, { expected: check.clause, observed: row.clause });
-  return true;
+  if (!expected || postgresCheckShape(row.clause) !== expected) return;
+  matchedChecks.set(check, { expected: check.clause, observed: row.clause, shape: expected });
+  return expected;
 }
 
 function matchesType(field: PostgresTableShape["columns"][number], type: string, enums: CatalogSnapshot["enumValues"]) {
@@ -85,6 +86,15 @@ export async function readPostgresPhysicalData(database: Pick<CoreHostSqlTransac
         i.indclass, i.indcollation, i.indoption
       FROM target_tables t
       JOIN pg_catalog.pg_index i ON i.indrelid = t.oid
+    ), scope_triggers AS (
+      -- 同一个约束触发器同时占两份目录。只按原 OID 配对，名称、时机、数量和函数再逐项核对。
+      SELECT con.oid AS constraint_id, t.relname, g.tgname, g.tgtype, g.tgfoid
+      FROM target_tables t JOIN pg_catalog.pg_constraint con ON con.conrelid = t.oid
+      JOIN pg_catalog.pg_trigger g ON g.tgconstraint = con.oid AND g.tgrelid = t.oid AND g.tgname = con.conname
+      WHERE con.contype = 't' AND con.convalidated AND con.condeferrable AND con.condeferred
+        AND NOT g.tgisinternal AND g.tgenabled = 'O' AND g.tgdeferrable AND g.tginitdeferred
+        AND g.tgqual IS NULL AND g.tgnargs = 0 AND g.tgattr = ''::int2vector
+        AND starts_with(g.tgname::text, 'scope_guard_')
     )
     SELECT json_build_object(
       'tables', COALESCE((
@@ -162,13 +172,15 @@ export async function readPostgresPhysicalData(database: Pick<CoreHostSqlTransac
         ) q
       ), '[]'::json),
       'foreignKeys', COALESCE((
-        SELECT json_agg(q) FROM (
+        -- 旧即时外键不加字段，保持原观察摘要。延迟时机必须由预期逐条确认。
+        SELECT json_agg(json_strip_nulls(row_to_json(q))) FROM (
           SELECT t.relname AS "tableName", con.conname AS "name", ord.pos::int AS "position",
             (SELECT attname FROM pg_catalog.pg_attribute WHERE attrelid = con.conrelid AND attnum = ord.attnum) AS "columnName",
             ft.relname AS "targetTable",
             (SELECT attname FROM pg_catalog.pg_attribute WHERE attrelid = con.confrelid AND attnum = ord.fattnum) AS "targetColumn",
             (fn.nspname = current_schema()) AS "sameSchema",
-            con.confdeltype::text AS "deleteRule", con.confupdtype::text AS "updateRule"
+            con.confdeltype::text AS "deleteRule", con.confupdtype::text AS "updateRule",
+            NULLIF(con.condeferrable, false) AS "deferredScope"
           FROM pg_catalog.pg_constraint con
           JOIN target_tables t ON t.oid = con.conrelid
           JOIN pg_catalog.pg_class ft ON ft.oid = con.confrelid
@@ -178,6 +190,18 @@ export async function readPostgresPhysicalData(database: Pick<CoreHostSqlTransac
           ORDER BY t.relname, con.conname, ord.pos
         ) q
       ), '[]'::json),
+      'scopeGuards', COALESCE((
+        SELECT json_agg(q) FROM (
+          SELECT g.relname AS "tableName", g.tgname AS name, g.tgtype = 21 AS "onInsert", p.prosrc AS body,
+            (g.tgtype IN (17, 21)
+              AND p.proname = g.tgname AND ns.nspname = current_schema() AND p.provolatile = 'v'
+              AND lang.lanname = 'plpgsql' AND NOT p.prosecdef AND p.proconfig = ARRAY['search_path=pg_catalog']) AS valid
+          FROM scope_triggers g
+          JOIN pg_catalog.pg_proc p ON p.oid = g.tgfoid JOIN pg_catalog.pg_namespace ns ON ns.oid = p.pronamespace
+          JOIN pg_catalog.pg_language lang ON lang.oid = p.prolang
+          ORDER BY g.relname, g.tgname
+        ) q
+      ), '[]'::json),
       'extraConstraints', (
         -- 当前迁移合同只声明普通列。标识列和生成列会改变可写性，即使 pg_attrdef 表达式相同。
         (SELECT count(*)::int FROM pg_catalog.pg_attribute a JOIN target_tables t ON t.oid = a.attrelid
@@ -185,7 +209,9 @@ export async function readPostgresPhysicalData(database: Pick<CoreHostSqlTransac
             OR a.attcollation NOT IN (0::oid, 'pg_catalog."default"'::regcollation::oid)))
         +
         (SELECT count(*)::int FROM pg_catalog.pg_constraint con JOIN target_tables t ON t.oid = con.conrelid
-          WHERE con.contype = 'x' OR con.condeferrable
+          WHERE con.contype = 'x' OR con.condeferrable <> con.condeferred
+            OR (con.condeferrable AND con.contype NOT IN ('f', 't'))
+            OR (con.contype = 't' AND NOT EXISTS (SELECT 1 FROM scope_triggers g WHERE g.constraint_id = con.oid))
             OR (con.contype = 'f' AND (NOT con.convalidated OR con.confmatchtype <> 's' OR con.confdelsetcols IS NOT NULL)))
         +
         (SELECT count(*)::int FROM target_indexes i
@@ -204,8 +230,19 @@ export async function readPostgresPhysicalData(database: Pick<CoreHostSqlTransac
   const indexesByTable = groupBy(indexes, row => row.tableName);
   const checksByTable = groupBy(checks, row => row.tableName);
   const foreignKeysByTable = groupBy(foreignKeys, row => row.tableName);
+  const guards = parsed.scopeGuards ?? [];
+  if (guards.length !== expected.reduce((n, t) => n + (t.scopeGuards?.length ?? 0), 0)) return;
+  for (const pair of groupBy(guards, g => g.name).values()) {
+    if (pair.length !== 2 || pair[0].tableName === pair[1].tableName || pair[0].onInsert === pair[1].onInsert
+      || pair[0].body !== pair[1].body) return;
+  }
+  const shapes = guards.length ? new Map<CheckRow, string>() : undefined;
   for (const table of expected) {
     if (!actualTables.has(table.name)) return;
+    for (const guard of table.scopeGuards ?? []) {
+      if (!guards.some(row => row.valid && row.tableName === table.name && row.name === guard.name
+        && row.body === guard.body && row.onInsert === guard.onInsert)) return;
+    }
     const fields = columnsByTable.get(table.name) ?? [];
     if (fields.length !== table.columns.length || fields.some((row, index) => {
       const field = table.columns[index];
@@ -232,22 +269,29 @@ export async function readPostgresPhysicalData(database: Pick<CoreHostSqlTransac
     const checksByName = groupBy(tableChecks, row => row.name);
     for (const check of table.checks) {
       const rows = checksByName.get(check.name);
-      if (rows?.length !== 1 || !matchesCheck(check, rows[0])) return;
+      if (rows?.length !== 1) return;
+      const shape = matchedCheckShape(check, rows[0]);
+      if (!shape) return;
+      shapes?.set(rows[0], shape);
       checksByName.delete(check.name);
     }
     const keys = foreignKeysByTable.get(table.name) ?? [];
     const fksByName = groupBy(keys, row => row.name);
     if (fksByName.size !== table.foreignKeys.length) return;
     for (const key of table.foreignKeys) {
+      if (key.deferredScope && !isPostgresScopeCompanion(table, expected.find(t => t.name === key.targetTable), key)) return;
       const rows = fksByName.get(key.name);
       if (!rows || rows.length !== key.columns.length || rows.some((row, at) => Number(row.position) !== at + 1
+        || row.deferredScope !== key.deferredScope
         || row.columnName !== key.columns[at] || row.targetTable !== key.targetTable || row.targetColumn !== key.targetColumns[at]
         || !row.sameSchema || fkAction(row.deleteRule) !== key.deleteRule || fkAction(row.updateRule) !== key.updateRule)) return;
       fksByName.delete(key.name);
     }
   }
-  // 原摘要只覆盖五组目录行。文本快照经 JSON.parse 后没有 bigint，避免逐字段调用转换器。
-  const material = { tables, columns, indexes, checks, foreignKeys };
+  // 原五组目录行保留原始字节。带来源约束的新合同纳入两侧函数及已核 CHECK 结构；
+  // pg_restore 会在整组数组转换与逐项转换之间改写等价的 CHECK 原文。
+  const material = shapes ? { tables, columns, indexes, checks: checks.map(row => ({ ...row, clause: shapes.get(row) })), foreignKeys, guards }
+    : { tables, columns, indexes, checks, foreignKeys };
   const bytes = typeof snapshot === "string" ? JSON.stringify(material)
     : JSON.stringify(material, (_key, value) => typeof value === "bigint" ? value.toString() : value);
   return { version, observedAt: new Date().toISOString(), sha256: createHash("sha256").update(bytes).digest("hex") };

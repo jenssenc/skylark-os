@@ -11,7 +11,9 @@ export interface PostgresTableShape {
   indexes: Array<{ name: string; columns: string[]; unique: boolean; primary?: boolean;
     method?: string; sortOptions?: readonly number[] }>;
   checks: Array<{ name: string; clause: string }>;
-  foreignKeys: Array<{ name: string; columns: string[]; targetTable: string; targetColumns: string[]; deleteRule: string; updateRule: string }>;
+  scopeGuards?: Array<{ name: string; body: string; onInsert: boolean }>;
+  foreignKeys: Array<{ name: string; columns: string[]; targetTable: string; targetColumns: string[];
+    deleteRule: string; updateRule: string; deferredScope?: true }>;
 }
 export interface PostgresForeignKeyExtension {
   readonly table: string;
@@ -120,8 +122,10 @@ function column(line: string, table: PostgresTableShape): PostgresColumnShape {
     defaultValue: postgresColumnDefault(type, match[4] ?? null) };
 }
 
-function foreignKey(line: string) {
-  const match = /^CONSTRAINT\s+"((?:""|[^"])+)"\s+FOREIGN\s+KEY\s*\(([^)]+)\)\s+REFERENCES\s+"((?:""|[^"])+)"\s*\(([^)]+)\)(?:\s+ON\s+DELETE\s+(RESTRICT|CASCADE|SET NULL|SET DEFAULT|NO ACTION))?(?:\s+ON\s+UPDATE\s+(RESTRICT|CASCADE|SET NULL|SET DEFAULT|NO ACTION))?$/i.exec(line.trim());
+function foreignKey(line: string, allowScope = false): PostgresTableShape["foreignKeys"][number] {
+  const suffix = /\s+DEFERRABLE\s+INITIALLY\s+DEFERRED$/i;
+  const deferred = allowScope && suffix.test(line.trim());
+  const match = /^CONSTRAINT\s+"((?:""|[^"])+)"\s+FOREIGN\s+KEY\s*\(([^)]+)\)\s+REFERENCES\s+"((?:""|[^"])+)"\s*\(([^)]+)\)(?:\s+ON\s+DELETE\s+(RESTRICT|CASCADE|SET NULL|SET DEFAULT|NO ACTION))?(?:\s+ON\s+UPDATE\s+(RESTRICT|CASCADE|SET NULL|SET DEFAULT|NO ACTION))?$/i.exec(deferred ? line.trim().replace(suffix, "") : line.trim());
   if (!match) throw new Error(`未支持的公共外键定义：${line}`);
   return {
     name: match[1].replace(/""/g, '"'),
@@ -129,11 +133,62 @@ function foreignKey(line: string) {
     targetTable: match[3].replace(/""/g, '"'),
     targetColumns: keyColumns(match[4]).columns,
     deleteRule: (match[5] ?? "NO ACTION").toUpperCase(),
-    updateRule: (match[6] ?? "NO ACTION").toUpperCase()
+    updateRule: (match[6] ?? "NO ACTION").toUpperCase(),
+    ...(deferred ? { deferredScope: true } : {})
   };
 }
 
-/** 所选 Core 迁移对公共表的显式外键，采用与建表相同的严格语法。 */
+/** 原单键仍即时处理改号、删除和置空；只有同一材料中追加的无动作复合检查可延迟。
+ * 补入的归属列两端均须非空，避免 MATCH SIMPLE 在关联仍存在时跳过核对。 */
+export function isPostgresScopeCompanion(table: PostgresTableShape, parent: PostgresTableShape | undefined,
+  key: PostgresTableShape["foreignKeys"][number]): boolean {
+  const at = key.columns.length - 1;
+  return !!parent && parent.name === key.targetTable && at >= 1 && key.targetColumns.length === at + 1
+    && key.deleteRule === "NO ACTION" && key.updateRule === "NO ACTION"
+    && key.columns.slice(0, at).every((name, i) => name === key.targetColumns[i]
+      && [table, parent].every(t => t.columns.some(c => c.name === name && !c.nullable)))
+    && parent.indexes.some(ix => ix.unique && ix.columns.length === at + 1 && ix.columns.every((c, i) => c === key.targetColumns[i]))
+    && table.foreignKeys.some(fk => !fk.deferredScope && fk.targetTable === key.targetTable
+      && fk.columns.length === 1 && fk.columns[0] === key.columns[at]
+      && fk.targetColumns.length === 1 && fk.targetColumns[0] === key.targetColumns[at]
+      && (fk.updateRule === "CASCADE" || fk.deleteRule === "CASCADE" || fk.deleteRule === "SET NULL"));
+}
+
+/** 可空来源补充原即时单键与延迟复合键。只支持同 schema、唯一的 text 引用，
+ * 由受控迁移显式给出两侧列；不接收自定义函数体或表达式。 */
+export function postgresOptionalScopeGuard(child: string, reference: string, local: string, parent: string, source: string) {
+  const names = [child, reference, local, parent, source];
+  if (names.some(n => !/^[a-zA-Z_][a-zA-Z_0-9]{0,62}$/.test(n)) || child === parent
+    || new Set([reference, local, "id"]).size !== 3 || source === "id") throw new Error("可空来源关系声明无效");
+  const name = "scope_guard_" + createHash("sha256").update(JSON.stringify(names)).digest("hex").slice(0, 16);
+  // 延迟到原级联/置空完成，按最终行核对。并发插入或改挂时，即使父事务持有旧快照也要互斥：
+  // 仅给已有父行生成相同主键的新元组版本；FOR SHARE 不能使旧快照发现刚提交的子行。
+  const body = `-- scope: ${names.join(" ")}
+DECLARE
+  mismatch boolean;
+BEGIN
+  IF TG_TABLE_NAME = '${child}' THEN
+    IF NEW."${reference}" IS NULL OR (TG_OP = 'UPDATE' AND OLD.id = NEW.id AND OLD."${reference}" IS NOT DISTINCT FROM NEW."${reference}"
+      AND OLD."${local}" IS NOT DISTINCT FROM NEW."${local}") THEN RETURN NULL; END IF;
+    EXECUTE format('UPDATE %1$I."${parent}" p SET id = p.id FROM %1$I."${child}" c
+      WHERE c.id = $1 AND c."${reference}" = p.id AND p.xmin <> pg_current_xact_id()::xid', TG_TABLE_SCHEMA) USING NEW.id;
+  ELSIF NEW."${source}" IS NULL OR (OLD.id = NEW.id AND NEW."${source}" IS NOT DISTINCT FROM OLD."${source}") THEN
+    RETURN NULL;
+  END IF;
+  EXECUTE format('SELECT EXISTS (SELECT 1 FROM %1$I."${child}" c JOIN %1$I."${parent}" p ON c."${reference}" = p.id
+    WHERE %s.id = $1 AND p."${source}" IS NOT NULL AND p."${source}" IS DISTINCT FROM c."${local}")',
+    TG_TABLE_SCHEMA, CASE WHEN TG_TABLE_NAME = '${child}' THEN 'c' ELSE 'p' END) INTO mismatch USING NEW.id;
+  IF mismatch THEN RAISE foreign_key_violation USING CONSTRAINT = TG_NAME, MESSAGE = 'referenced scope mismatch'; END IF;
+  RETURN NULL;
+END`;
+  const statements = [
+    `CREATE FUNCTION "${name}"() RETURNS trigger LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog AS '${body.replaceAll("'", "''")}'`,
+    ...[child, parent].map(table => `CREATE CONSTRAINT TRIGGER "${name}" AFTER ${table === child ? "INSERT OR " : ""}UPDATE ON "${table}" DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION "${name}"()`)
+  ];
+  return { name, body, child, reference, local, parent, source, statements };
+}
+
+/** 公共表扩展只接收即时外键。 */
 export function postgresForeignKeyExtension(statement: string): PostgresForeignKeyExtension {
   const match = /^ALTER\s+TABLE\s+"((?:""|[^"])+)"\s+ADD\s+(CONSTRAINT\s+[\s\S]+)$/i.exec(statement.trim().replace(/;$/, ""));
   if (!match) throw new Error("公共表扩展只接受明确的追加外键");
@@ -150,6 +205,7 @@ function cloneTableShapes(tables: readonly PostgresTableShape[]): PostgresTableS
     columns: table.columns.map(col => ({ ...col })),
     indexes: table.indexes.map(idx => ({ ...idx, columns: [...idx.columns] })),
     checks: table.checks.map(chk => ({ ...chk })),
+    ...(table.scopeGuards ? { scopeGuards: table.scopeGuards.map(guard => ({ ...guard })) } : {}),
     foreignKeys: table.foreignKeys.map(fk => ({
       name: fk.name,
       columns: [...fk.columns],
@@ -157,6 +213,7 @@ function cloneTableShapes(tables: readonly PostgresTableShape[]): PostgresTableS
       targetColumns: [...fk.targetColumns],
       deleteRule: fk.deleteRule,
       updateRule: fk.updateRule,
+      ...(fk.deferredScope ? { deferredScope: true as const } : {}),
     })),
   }));
 }
@@ -168,7 +225,7 @@ export function extendPostgresPublicForeignKeys(tables: readonly PostgresTableSh
   for (const extension of extensions) {
     const table = result.find(candidate => candidate.name === extension.table);
     const key = extension.foreignKey;
-    if (!table || table.foreignKeys.some(current => current.name === key.name)
+    if (!table || key.deferredScope || table.foreignKeys.some(current => current.name === key.name)
       || key.columns.some(col => !table.columns.some(current => current.name === col))
       || !key.columns.length || key.columns.length !== key.targetColumns.length)
       throw new Error(`公共外键扩展冲突或无效：${extension.table}.${key.name}`);
@@ -239,7 +296,7 @@ function addDefinition(table: PostgresTableShape, definition: string): void {
     if (primary) append(table.indexes, { name: primary[1] ? primary[1].replace(/""/g, '"') : `${table.name}_pkey`, ...keyColumns(primary[2]), unique: true, primary: true }, table.name);
     else if (unique) append(table.indexes, { name: unique[1].replace(/""/g, '"'), ...keyColumns(unique[2]), unique: true, primary: false }, table.name);
     else if (check) append(table.checks, { name: check[1].replace(/""/g, '"'), clause: check[2] }, table.name);
-    else if (/^CONSTRAINT\s+"(?:""|[^"])+"\s+FOREIGN\s+KEY\b/i.test(trimmed)) append(table.foreignKeys, foreignKey(trimmed), table.name);
+    else if (/^CONSTRAINT\s+"(?:""|[^"])+"\s+FOREIGN\s+KEY\b/i.test(trimmed)) append(table.foreignKeys, foreignKey(trimmed, true), table.name);
     else throw new Error(`未支持的表约束：${table.name} ${trimmed}`);
   }
 }
@@ -256,7 +313,24 @@ export function postgresStructureFromMigrations(migrations: readonly string[]): 
   if (cached) return cloneTableShapes(cached);
   const tables = new Map<string, PostgresTableShape>();
   const enums = new Map<string, readonly string[]>();
-  for (const text of migrations) for (const statement of postgresMigrationStatements(text)) {
+  const guards: ReturnType<typeof postgresOptionalScopeGuard>[] = [];
+  function* structures(text: string) {
+    const parts = postgresMigrationStatements(text);
+    for (let n = 0; n < parts.length; n++) {
+      const statement = parts[n];
+      if (statement.startsWith('CREATE FUNCTION "scope_guard_')) {
+        const names = /AS '-- scope: (\w+) (\w+) (\w+) (\w+) (\w+)\n/.exec(statement);
+        if (!names) throw new Error("缺少可空来源声明");
+        const guard = postgresOptionalScopeGuard(names[1], names[2], names[3], names[4], names[5]);
+        if (!guard.statements.every((s, i) => s === parts[n + i])) throw new Error("可空来源函数或双向约束不符");
+        guards.push(guard);
+        n += guard.statements.length - 1;
+        continue;
+      }
+      yield statement;
+    }
+  }
+  for (const text of migrations) for (const statement of structures(text)) {
     const enumType = /^CREATE\s+TYPE\s+"((?:""|[^"])+)"\s+AS\s+ENUM\s*\(([\s\S]+)\)$/i.exec(statement);
     if (enumType) {
       const enumName = `"${enumType[1]}"`;
@@ -329,6 +403,22 @@ export function postgresStructureFromMigrations(migrations: readonly string[]): 
     }
   }
   const built = [...tables.values()];
+  for (const { name, body, child, reference, local, parent, source } of guards) {
+    const c = tables.get(child), p = tables.get(parent);
+    const textField = (t: PostgresTableShape, field: string, nullable: boolean) =>
+      t.columns.some(col => col.name === field && col.type === "text" && col.nullable === nullable);
+    if (!c || !p || !textField(c, local, false) || !textField(p, source, true) || !textField(c, reference, true)
+      || ![c, p].every(t => textField(t, "id", false) && t.indexes.some(ix => ix.primary && ix.columns.length === 1 && ix.columns[0] === "id"))
+      || !c.indexes.some(ix => ix.unique && ix.columns.length === 1 && ix.columns[0] === reference)
+      || !c.foreignKeys.some(k => k.deferredScope && k.targetTable === parent && k.columns.at(-1) === reference && k.targetColumns.at(-1) === "id"))
+      throw new Error("原关系不能核对可空来源：" + name);
+    append(c.scopeGuards ??= [], { name, body, onInsert: true }, child);
+    append(p.scopeGuards ??= [], { name, body, onInsert: false }, parent);
+  }
+  for (const table of built) for (const key of table.foreignKeys) {
+    if (key.deferredScope && !isPostgresScopeCompanion(table, tables.get(key.targetTable), key))
+      throw new Error(`延迟外键不是原关系的范围补键：${table.name}.${key.name}`);
+  }
   for (const table of built) for (const field of table.columns) {
     const values = enums.get(field.type);
     if (values) field.enumValues = values;

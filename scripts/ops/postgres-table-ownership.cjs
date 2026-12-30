@@ -1,6 +1,7 @@
 /** 已核 SQL 的逐表归属。以来源与迁移 ID 定位，不能按表名前缀、现有列或其他组合自动补登记。
  * 这里只说明权威和责任，不授予搬迁、销毁或业务访问权。未决、留存及删除限制仍查原账。
  * 迁移字节、顺序与实际表结构由 PG17 架构检查和分库安装入口提供，本模块不读取或执行 SQL。 */
+const { rentalRelations } = require("./postgres-rental-relations.cjs");
 const platform = { authority: "platform", relocation: "platform", destruction: "platform" };
 const ai = { authority: "ai-native", relocation: "platform", destruction: "ai-native" };
 const mcp = { authority: "mcp", relocation: "platform", destruction: "mcp" };
@@ -445,6 +446,10 @@ function reconcileTables(source, migration, tables) {
       if (refs.length !== 1 || refs[0].targetTable !== parent.table || !sameKeys(refs[0].targetColumns, parent.keys))
         throw new Error("归属外键缺失、冲突或换父：" + label + "." + table.name + " → " + parent.table);
     }
+  }
+  // 内部引用只核本次建表来源；后置约束已在传入的最终结构内。跨来源引用沿原组合核验。
+  if (source === "rental-core" && migration === "rental.20261219000000-pg-initial") {
+    rentalRelations(new Map(tables.map(table => [table.name, table])), registered);
   }
   return registered;
 }
