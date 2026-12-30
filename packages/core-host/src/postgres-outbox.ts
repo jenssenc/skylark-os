@@ -379,21 +379,37 @@ export function createPostgresCoreOutboxDispatcher<Tx extends CoreHostSqlTransac
   };
   return Object.freeze({
     async deliverOnce(key: PostgresCoreOutboxKey, owner: string, signal: AbortSignal): Promise<PostgresCoreOutboxEvent | null> {
-      if (signal.aborted) throw new PostgresCoreOutboxError("unavailable"); let event = await outbox.claim(key, owner);
-      if (!event) return outbox.read(key); // Original terminal/unknown receipt, no new send.
+      if (signal.aborted) throw new PostgresCoreOutboxError("unavailable");
+      // Only the unsent queue can yield a delivery lease. An expired dispatch
+      // belongs to reconcile, even when an earlier worker never acknowledged it.
+      const claimed = await outbox.claim(key, owner);
+      if (!claimed) return outbox.read(key);
+      if (claimed.state !== "leased" || claimed.leaseOwner !== owner) return fail("unknown");
+      let lease: Lease;
       try {
-        const prepared = await bridge.prepare(structuredClone(event), signal);
-        if (prepared.state !== "ready") return recordPreflight(event, prepared);
-        const refusal = await bridge.revalidate(structuredClone(event), prepared.lease, signal);
-        if (refusal) return recordPreflight(event, refusal);
-        if (signal.aborted) return outbox.defer(event, "cancelled_before_dispatch");
-        event = await outbox.startDispatch(event); // Commit acknowledged before any send.
-        const result = await bridge.send(structuredClone(event), prepared.lease, signal);
+        const prepared = await bridge.prepare(structuredClone(claimed), signal);
+        if (prepared.state !== "ready") return recordPreflight(claimed, prepared);
+        lease = prepared.lease;
+        const refusal = await bridge.revalidate(structuredClone(claimed), lease, signal);
+        if (refusal) return recordPreflight(claimed, refusal);
+      } catch { return uncertain(claimed, "preflight_unknown"); }
+      if (signal.aborted) return outbox.defer(claimed, "cancelled_before_dispatch");
+      // No bridge exception is proof of non-delivery beyond this boundary.
+      // A lost COMMIT reply leaves the original row to resolve the outcome.
+      let event: PostgresCoreOutboxEvent;
+      try { event = await outbox.startDispatch(claimed); }
+      catch { return uncertain(claimed, "dispatch_commit_unknown"); }
+      if (event?.state !== "dispatching" || event.leaseOwner !== owner || event.fencingToken !== claimed.fencingToken
+        || event.eventId !== claimed.eventId || event.tenantId !== claimed.tenantId || event.coreId !== claimed.coreId
+        || event.operationId !== claimed.operationId || event.kind !== claimed.kind || event.itemKey !== claimed.itemKey
+        || event.payloadHash !== claimed.payloadHash) return fail("unknown");
+      try {
+        const result = await bridge.send(structuredClone(event), lease, signal);
         if (result.state === "delivered") return await outbox.delivered(event, result.receipt);
         if (result.state === "not_dispatched") return await outbox.defer(event, result.code);
         if (result.state === "rejected") return await outbox.reject(event, result.code);
         return await uncertain(event, result.code);
-      } catch { return uncertain(event, "delivery_unknown"); } // Lost local COMMIT also never sends again.
+      } catch { return uncertain(event, "delivery_unknown"); }
     },
     async reconcile(key: PostgresCoreOutboxKey, owner: string, signal: AbortSignal): Promise<PostgresCoreOutboxEvent | null> {
       if (signal.aborted) throw new PostgresCoreOutboxError("unavailable"); const event = await outbox.claim(key, owner, true);

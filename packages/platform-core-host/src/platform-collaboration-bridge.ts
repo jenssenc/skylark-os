@@ -54,7 +54,8 @@ export function createPlatformCollaborationFact<Tx extends PlatformCoreTransacti
       const current = contextSchema.parse(nativeValue), { mapping, definition } = current;
       if (!mapping?.active || !definition) return current;
       const source = input.sources.get(mapping.source.coreId);
-      if (!source || source.coreId !== mapping.source.coreId) throw new PlatformBridgeError('unavailable', '当前来源Core读口不可用');
+      // 缺少原来源不能当成平台短时失联。经 RPC 也须保留待核语义。
+      if (!source || source.coreId !== mapping.source.coreId) throw new PlatformBridgeError('unknown', '当前来源Core读口未核定');
       const observed = await source.read({ actor: { tenantId: user.tenantId, userId: user.id, audience: 'operator' },
         reference: mapping.source, fields: definition.source.fields, purpose: 'business', intent: 'read' });
       if (coreObjectKey(observed.reference) !== coreObjectKey(mapping.source) || observed.reference.revision !== mapping.source.revision
@@ -86,7 +87,9 @@ export interface PlatformCollaborationTarget {
 function knownRefusalBeforeSend(error: unknown) {
   if (error instanceof PlatformBridgeError) {
     if (error.code === 'denied') return { state: 'rejected' as const, code: error.code };
-    if (error.code === 'version_conflict' || error.code === 'lease_expired') return { state: 'pending' as const, code: error.code };
+    // 仅包围事实读取、签发和发送前复核。调用目标后即使同为 unavailable 也只能核原收据。
+    if (error.code === 'unavailable' || error.code === 'version_conflict' || error.code === 'lease_expired')
+      return { state: 'pending' as const, code: error.code };
   }
   throw error;
 }
