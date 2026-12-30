@@ -1,6 +1,6 @@
 /** 只登记已发生的客户沟通和本人答复责任。到期、转交或待办完成都不能替代实际答复与客户问题的解决。 */
 import { randomUUID } from "node:crypto";
-import type { CorePrincipal } from "@rental-os/core-contracts";
+import { coreObjectKey, type CorePrincipal } from "@rental-os/core-contracts";
 import { requestFingerprint } from "@rental-os/platform-contracts/request-fingerprint";
 import { CrmError, CrmIdSchema } from "./contracts";
 import { ChangeCrmMatterSchema, CreateCrmMattersSchema, CrmMatterHistoryQuerySchema, CrmMatterPageSchema,
@@ -8,9 +8,15 @@ import { ChangeCrmMatterSchema, CreateCrmMattersSchema, CrmMatterHistoryQuerySch
   CrmMatterQuerySchema, CrmMatterReceiptSchema, CrmMatterSchema, CrmMatterScopeSchema, type ChangeCrmMatter,
   type CrmMatter, type CrmMatterDestination, type CrmMatterQuery, type CrmMatterReceipt, type CrmMatterScope, type CrmMatterSummary, type CrmMatterTask,
   crmMatterReferences, CrmMatterReplyEvidenceQuerySchema, CrmMatterReplyEvidenceSchema,
+  CrmMatterRequestObservationSchema, CrmMatterRequestEvidenceQuerySchema, CrmMatterRequestEvidenceSchema,
+  type CrmMatterRequestFollowup, type CrmMatterRequestObservation,
   type CrmMatterReply, type CrmMatterReplyEvidence, type CrmMatterVersion, type CrmMatterActivity } from "./customer-matter-contracts";
 
 export type CrmMatterRequest = { principal: CorePrincipal; scope: CrmMatterScope; action: "read" | "update"; purpose: "original_receipt" | "business" };
+/** 宿主按当前主体与双方对象权读取原岗位请求，同一原事务保留来源版本与授权复验。不得派发、受理或代办。 */
+export type CrmMatterRequestReader<Tx> = (tx: Tx, request: Pick<CrmMatterRequest, "principal" | "scope"> & {
+  source: CrmMatterRequestFollowup["source"]
+}) => Promise<CrmMatterRequestObservation>;
 export interface CrmMatterUnit {
   parentRevision: number; archived: boolean;
   read(id: string): Promise<CrmMatter | undefined>;
@@ -19,6 +25,7 @@ export interface CrmMatterUnit {
   history(id: string, before: number | undefined, limit: number): Promise<CrmMatterVersion[]>;
   checkTasks(references: readonly CrmMatterTask[]): Promise<void>;
   checkActivity(reference: CrmMatterActivity, occurredAt: string, channel?: CrmMatter["source"]["channel"]): Promise<void>;
+  observeRequest?(reference: CrmMatterRequestFollowup): Promise<CrmMatterRequestObservation>;
   write(version: CrmMatterVersion): Promise<void>;
   locate(receipt: CrmMatterReceipt): Promise<{ destination?: CrmMatterDestination } | undefined>;
   original(operationId: string): Promise<{ receipt: CrmMatterReceipt; fingerprint: string } | undefined>;
@@ -32,7 +39,9 @@ export interface CrmMatterExecution {
 export function crmMatterDeadlines(value: CrmMatter) {
   const promiseAt = value.commitment && !value.commitment.settlement ? value.commitment.dueAt : null;
   if (value.state === "resolved") return { nextAt: null, promiseAt };
-  return { nextAt: promiseAt && promiseAt < value.checkAt ? promiseAt : value.checkAt, promiseAt };
+  const nextAt = [value.checkAt, ...(promiseAt ? [promiseAt] : []),
+    ...(value.requests ?? []).filter(item => !item.disposition).map(item => item.dueAt)].sort()[0];
+  return { nextAt, promiseAt };
 }
 function requireRevision(current: number, expected: number) {
   if (current !== expected) throw new CrmError("revision_conflict", "事项或主关联已变化，请重新读取后核对");
@@ -61,6 +70,34 @@ function advance(current: CrmMatter, change: ChangeCrmMatter, by: string, now: s
       recorded(change.at, now, current.lastReply.at);
       next.lastReply = { ...current.lastReply, confirmation: { by, at: change.at, recordedAt: now, evidence: change.evidence, activity: change.activity } };
       break;
+    case "request_link": {
+      if (current.requests?.some(item => coreObjectKey(item.source) === coreObjectKey(change.request.source)))
+        throw new CrmError("state_conflict", "本事项已关联该原请求，请继续核对原记录");
+      next.requests = [...(current.requests ?? []), { ...change.request, id: change.operationId, recordedBy: by, recordedAt: now }];
+      break;
+    }
+    case "request_release":
+    case "request_result": {
+      const item = current.requests?.find(item => item.id === change.requestId);
+      if (!item || item.disposition) throw new CrmError("revision_conflict", "原请求跟进已变化，请核对当前记录");
+      if (change.action === "request_release") {
+        if (item.requiredResult && change.disposition === "independent") throw new CrmError("state_conflict", "本项要求原结果，须核原结果或客户撤回依据");
+        recorded(change.at, now, current.source.occurredAt);
+        next.requests = current.requests!.map(row => row.id !== item.id ? row : { ...row,
+          disposition: { kind: change.disposition, by, at: change.at, reason: change.reason, activity: change.activity } });
+      }
+      break;
+    }
+    case "request_resume": {
+      const item = current.requests?.find(item => item.id === change.requestId);
+      if (!item?.disposition) throw new CrmError("revision_conflict", "本项仍在追办，请核对当前记录");
+      next.requests = current.requests!.map(row => {
+        if (row.id !== item.id) return row;
+        const { disposition, ...rest } = row;
+        return rest;
+      });
+      break;
+    }
     case "promise":
       if (active) throw new CrmError("state_conflict", "尚有未处置的答复承诺，请先履行或核对改约依据");
       next.commitment = promised(change.commitment, by, now);
@@ -122,6 +159,7 @@ function advance(current: CrmMatter, change: ChangeCrmMatter, by: string, now: s
       break;
     case "resolve": {
       if (active) throw new CrmError("state_conflict", "对客承诺尚未处置，不能结案");
+      if (current.requests?.some(item => !item.disposition)) throw new CrmError("state_conflict", "仍有岗位请求需要追办或核原结果，不能结案");
       if (current.blocker || current.waitingFor?.length) throw new CrmError("state_conflict", "请先核对未结阻碍和后续去向");
       const refs = crmMatterReferences(current), reviews = change.references ?? [];
       const byReference = new Map(reviews.map(item => [item.kind + ":" + item.reference, item.revision]));
@@ -199,6 +237,24 @@ export class CrmCustomerMatterService {
       employeeRecord: { by: reply.recordedBy, at: reply.recordedAt }, ...stages,
       customerConfirmation: latest.confirmation ? "employee_recorded" : "unavailable" });
   }
+  requestEvidence(principal: CorePrincipal, scope: CrmMatterScope, id: string, input: unknown) {
+    const query = CrmMatterRequestEvidenceQuerySchema.parse(input);
+    return this.run(principal, scope, "read", async unit => {
+      const current = await this.current(unit, id);
+      const row = current.revision === query.revision ? current : query.revision < Number.MAX_SAFE_INTEGER
+        ? (await unit.history(id, query.revision + 1, 1))[0]?.matter : undefined;
+      const item = row?.revision === query.revision ? row.requests?.find(item => item.id === query.requestId) : undefined;
+      if (!item) throw new CrmError("not_found", "未核到原请求及对应事项修订");
+      return CrmMatterRequestEvidenceSchema.parse({ ...query, observation: await this.observeRequest(unit, item, principal.tenantId) });
+    });
+  }
+  private async observeRequest(unit: CrmMatterUnit, item: CrmMatterRequestFollowup, tenantId: string) {
+    if (item.source.tenantId !== tenantId) throw new CrmError("denied", "原请求不在当前租户范围");
+    const observed = CrmMatterRequestObservationSchema.parse(await unit.observeRequest?.(item) ?? { status: "unavailable" });
+    if (observed.status === "observed" && (observed.observedAt > this.now().toISOString() || coreObjectKey(observed.source) !== coreObjectKey(item.source)
+      || observed.evidence && observed.evidence.tenantId !== tenantId)) throw new CrmError("denied", "原请求观察与本次引用不符");
+    return observed;
+  }
   list(principal: CorePrincipal, scope: CrmMatterScope, input: unknown) {
     const query = CrmMatterQuerySchema.parse(input);
     if (query.after && (query.state === "open") !== (query.after.nextAt !== null)) throw new CrmError("state_conflict", "翻页条件已失效");
@@ -259,6 +315,10 @@ export class CrmCustomerMatterService {
         await unit.checkActivity(command.reply.activity, command.reply.at, command.reply.channel);
       if ("action" in command && command.action === "reply_confirmation")
         await unit.checkActivity(command.activity, command.at);
+      if ("action" in command && command.action === "request_link" && command.request.source.tenantId !== principal.tenantId)
+        throw new CrmError("denied", "不能关联其他租户的岗位请求");
+      if ("action" in command && command.action === "request_release")
+        await unit.checkActivity(command.activity, command.at);
       const references = "items" in command ? command.items.flatMap(item => item.crmTask ? [item.crmTask] : [])
         : command.action === "progress" && command.crmTask ? [command.crmTask] : [];
       if (references.length) await unit.checkTasks(references);
@@ -274,7 +334,30 @@ export class CrmCustomerMatterService {
           commitment: commitment && promised(commitment, actorId, at) }));
       } else if (target) {
         const current = await this.current(unit, target);
-        matters = [advance(current, command, actorId, at)];
+        const next = advance(current, command, actorId, at);
+        if (command.action === "request_result") {
+          const item = current.requests!.find(item => item.id === command.requestId)!;
+          const observed = await this.observeRequest(unit, item, principal.tenantId);
+          if (observed.status !== "observed" || observed.state !== "answered" || !observed.evidence)
+            throw new CrmError("state_conflict", "尚无获权的原岗位答复及结果依据，请保留追办");
+          if (observed.source.revision !== command.expectedSourceRevision)
+            throw new CrmError("revision_conflict", "原请求已变化，请重新核对原结果及修订");
+          next.requests = current.requests!.map(row => row.id !== item.id ? row : { ...row, disposition: { kind: "result_verified", by: actorId,
+            at, reason: command.reason, result: observed.evidence, resultSource: observed.source, observedAt: observed.observedAt } });
+        }
+        if (command.action === "resolve") {
+          for (const item of current.requests ?? []) {
+            const disposition = item.disposition;
+            if (disposition?.kind === "result_verified") {
+              const observed = await this.observeRequest(unit, item, principal.tenantId);
+              if (observed.status !== "observed" || observed.state !== "answered" || !observed.evidence || !disposition.result
+                || observed.source.revision !== disposition.resultSource?.revision
+                || coreObjectKey(observed.evidence) !== coreObjectKey(disposition.result) || observed.evidence.revision !== disposition.result.revision)
+                throw new CrmError("revision_conflict", "原岗位结果已变化或不可核，须恢复本项追办后重新核实");
+            } else if (disposition?.activity) await unit.checkActivity(disposition.activity, disposition.at);
+          }
+        }
+        matters = [CrmMatterSchema.parse(next)];
         // 连续改约时，记录这一次替代的有效期限。最初期限不能代表上次双方改定的时间。
         if (command.action === "reschedule" && current.commitment) {
           const { dueAt, timeZone } = current.commitment;

@@ -1601,6 +1601,20 @@ export class CrmController {
     if (!this.customerMatters) throw new ServiceUnavailableException("当前宿主未装配客户事项");
     return this.customerMatters;
   }
+  @Post(CRM_HTTP.customerMatterRequestEvidence.path) @HttpCode(200)
+  customerMatterRequestEvidence(@Param() params: unknown, @Body() body: unknown) {
+    return this.invoke(who => {
+      const { objectId, matterId } = CRM_HTTP.customerMatterRequestEvidence.params.parse(params);
+      return this.matterRuntime().requestEvidence(who, { objectType: "customer", objectId }, matterId, body);
+    });
+  }
+  @Post(CRM_HTTP.leadMatterRequestEvidence.path) @HttpCode(200)
+  leadMatterRequestEvidence(@Param() params: unknown, @Body() body: unknown) {
+    return this.invoke(who => {
+      const { objectId, matterId } = CRM_HTTP.leadMatterRequestEvidence.params.parse(params);
+      return this.matterRuntime().requestEvidence(who, { objectType: "lead", objectId }, matterId, body);
+    });
+  }
   @Post(CRM_HTTP.customerMatterReplyEvidence.path) @HttpCode(200)
   customerMatterReplyEvidence(@Param() params: unknown, @Body() body: unknown) {
     return this.invoke(who => {

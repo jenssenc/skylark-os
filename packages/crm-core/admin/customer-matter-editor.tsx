@@ -1,5 +1,6 @@
 /** 仅登记发生过的事实。草稿只在本次页面保留，原话复用一次，分项选择是否有明确承诺。 */
 import { useState } from "react";
+import { useAdminSession } from "@rental-os/platform-admin/runtime";
 import { ActionButton, Alert, Button, Checkbox, Input, Modal, Select } from "@rental-os/platform-admin/ui";
 import { UnsavedChangesGuard, useLocale } from "@rental-os/platform-admin/core";
 import { CreateCrmMattersSchema, ChangeCrmMatterSchema, CrmTimeZoneSchema, type CrmMatter, type ChangeCrmMatter,
@@ -13,6 +14,8 @@ export type MatterCommand = ReturnType<typeof CreateCrmMattersSchema.parse> | Ch
 export const actions = {
   create: ["登记客户事项", "Record requests"], promise: ["登记我方承诺", "Record our commitment"], reschedule: ["双方改约", "Change by agreement"],
   reply: ["登记实际答复", "Record an actual reply"], reply_confirmation: ["登记客户确认", "Record customer confirmation"],
+  request_link: ["关联岗位原请求", "Link an original request"], request_release: ["独立解除一项等待", "Release one wait"],
+  request_result: ["核原结果并结束本项追办", "Verify original result"], request_resume: ["恢复一项追办", "Resume one follow-up"],
   settle: ["登记承诺结果", "Record outcome"], progress: ["更新进度", "Update progress"], correct: ["更正事项", "Correct request"],
   pause_marketing: ["暂停相关营销", "Pause marketing"], release_marketing: ["解除本项营销暂停", "Release this hold"],
   resolve: ["登记解决依据", "Record resolution"], reopen: ["重新处理", "Reopen"]
@@ -31,6 +34,7 @@ export function MatterEditor({ edit, scope, busy, issue, disabled, onClose, onSu
 }) {
   const { locale } = useLocale(), t = (cn: string, en: string) => locale === "en-US" ? en : cn;
   const row = edit.action === "create" ? undefined : edit.row, action = edit.action;
+  const { tenant } = useAdminSession();
   const [zone, setZone] = useState(() => (action === "reschedule" || action === "settle" ? row?.commitment?.timeZone : undefined) ?? row?.timeZone ?? Intl.DateTimeFormat().resolvedOptions().timeZone);
   const [activity, setActivity] = useState<ActivityChoice>();
   const [items, setItems] = useState<Item[]>(() => [{ ...blank(), request: row?.request ?? "", expected: row?.expected ?? "",
@@ -43,6 +47,11 @@ export function MatterEditor({ edit, scope, busy, issue, disabled, onClose, onSu
   const [taskFollowup, setTaskFollowup] = useState("");
   const [recipient, setRecipient] = useState(""), [replySummary, setReplySummary] = useState("");
   const [intentId, setIntentId] = useState(""), [contactId, setContactId] = useState("");
+  const [requestId, setRequestId] = useState(""), [coreId, setCoreId] = useState(""), [objectType, setObjectType] = useState("");
+  const [sourceId, setSourceId] = useState(""), [sourceRevision, setSourceRevision] = useState("");
+  const [containerType, setContainerType] = useState(""), [containerId, setContainerId] = useState("");
+  const [question, setQuestion] = useState(""), [recipientRole, setRecipientRole] = useState(""), [waitKind, setWaitKind] = useState("");
+  const [requestDisposition, setRequestDisposition] = useState(""), [requiredResult, setRequiredResult] = useState(false);
   const [reviews, setReviews] = useState(() => (action === "resolve" && row ? crmMatterReferences(row) : [])
     .map(item => ({ ...item, disposition: "", reason: "" })));
   const changeReview = (index: number, input: { disposition?: string; reason?: string }) =>
@@ -65,7 +74,15 @@ export function MatterEditor({ edit, scope, busy, issue, disabled, onClose, onSu
         commitment: item.promised ? commitment(item) : undefined })) });
     const item = items[0];
     if (action === "reply_confirmation" && (!activity || !row?.lastReply)) throw Error("Original confirmation activity required");
+    if (action === "request_release" && !activity) throw Error("Original activity required");
     const fields = action === "promise" ? { commitment: commitment(item) }
+      : action === "request_link" ? { request: { source: { coreId: coreId.trim(), tenantId: tenant?.tenantId,
+        objectType: objectType.trim(), objectId: sourceId.trim(), revision: sourceRevision.trim(),
+        container: containerType.trim() || containerId.trim() ? { type: containerType.trim(), id: containerId.trim() } : undefined },
+        question, recipient: recipientRole, waitingFor: waitKind, dueAt: time(item.dueAt), timeZone, basis, requiredResult } }
+      : action === "request_release" ? { requestId, disposition: requestDisposition, at: activity!.occurredAt, reason, activity: link }
+      : action === "request_result" ? { requestId, expectedSourceRevision: sourceRevision.trim(), reason }
+      : action === "request_resume" ? { requestId, reason }
       : action === "reply" ? { reply: { recipient, summary: replySummary, channel: activity?.kind ?? channel,
         at: activity?.occurredAt ?? time(at), evidence: basis, activity: link,
         outreach: !activity && channel === "message" && intentId.trim()
@@ -106,7 +123,38 @@ export function MatterEditor({ edit, scope, busy, issue, disabled, onClose, onSu
       {row?.commitment && !row.commitment.settlement && <p>{row.commitment.reply} · {matterTime(row.commitment.dueAt, row.commitment.timeZone)}</p>}
       {!["correct", "pause_marketing", "release_marketing"].includes(action) && (row && action !== "reschedule" ? <p>{t("办理时区", "Time zone")} · {zone}</p>
         : field(t("当地时区（IANA）", "Local time zone (IANA)"), zone, setZone, "text", 80))}
-      {["create", "settle", "reply", "reply_confirmation"].includes(action) && <MatterActivityChoice scope={scope} value={activity} disabled={locked} onChange={setActivity} />}
+      {["create", "settle", "reply", "reply_confirmation", "request_release"].includes(action) && <MatterActivityChoice scope={scope} value={activity} disabled={locked} onChange={setActivity} />}
+      {action === "request_link" && <>
+        <p>{t("仅关联已经存在的原请求，不向岗位派单、不共享客户资料。接收状态以获权原读口为准。", "Link an existing request only. This sends no work or customer data. Reception is read from its authorized source.")}</p>
+        {field(t("问题及需要核实的内容", "Question"), question, setQuestion)}
+        {field(t("拟接收岗位或队列（待原记录核实）", "Intended team or queue, subject to source verification"), recipientRole, setRecipientRole)}
+        {choose(t("等待类型", "Waiting for"), waitKind, setWaitKind, Object.entries(waitingNames).map(([key, [cn, en]]) => [key, t(cn, en)]))}
+        {field(t("原 Core", "Original Core"), coreId, setCoreId, "text", 100)}
+        {field(t("原请求类型", "Original object type"), objectType, setObjectType, "text", 200)}
+        {field(t("原请求号", "Original request ID"), sourceId, setSourceId, "text", 200)}
+        {field(t("引用时修订", "Referenced revision"), sourceRevision, setSourceRevision, "text", 200)}
+        {field(t("原容器类型（如有）", "Original container type, if any"), containerType, setContainerType, "text", 200)}
+        {field(t("原容器号（如有）", "Original container ID, if any"), containerId, setContainerId, "text", 200)}
+        {field(t("本项跟进期限", "Follow-up deadline"), items[0].dueAt, dueAt => update(0, { dueAt }), "time")}
+        {field(t("关联依据", "Link evidence"), basis, setBasis)}
+        <Checkbox disabled={locked} checked={requiredResult} onChange={event => setRequiredResult(event.target.checked)}>
+          {t("必须核到原业务结果才能解决本项", "This requires the original business result")}</Checkbox>
+      </>}
+      {["request_release", "request_result", "request_resume"].includes(action) && <>
+        {choose(t("原请求跟进", "Original request follow-up"), requestId, setRequestId,
+          (row?.requests ?? []).filter(item => action === "request_resume" ? Boolean(item.disposition) : !item.disposition)
+            .map(item => [item.id, item.question + " · " + item.source.objectId]))}
+        {action === "request_release" && <>
+          {choose(t("仅解除本项的依据", "Reason to release this wait"), requestDisposition, setRequestDisposition,
+            [["withdrawn", t("客户撤回本项要求", "Customer withdrew this request")], ["independent", t("本项可独立解决", "Independent resolution")]])}
+          <p>{t("请选择支持本次处置的原活动。必需原结果不能以独立解决跳过，其他等待和对客期限继续。", "Select the supporting original activity. Required results cannot be bypassed. Other waits and commitments remain.")}</p>
+        </>}
+        {action === "request_result" && <>
+          {field(t("刚核到的原请求修订", "Reviewed source revision"), sourceRevision, setSourceRevision, "text", 200)}
+          <p>{t("提交时重新核原岗位结果。缺正式读口、尚未受理、无结果或旧版本会拒绝本次处置。", "The original result is verified again on submit. Missing access, unaccepted work or changed versions prevent completion.")}</p>
+        </>}
+        {field(t("本项处置或恢复的依据", "Evidence for this decision"), reason, setReason)}
+      </>}
       {action === "reply" && <>
         {field(t("答复对象", "Reply recipient"), recipient, setRecipient)}
         {!activity && choose(t("实际答复方式", "Reply channel"), channel, setChannel,

@@ -4,7 +4,7 @@ import type { CoreHostSqlClient } from "@rental-os/core-host/postgres";
 import type { PlatformCoreBusinessAudit, PlatformCoreTransaction } from "@rental-os/platform-core-host";
 import { CRM_CORE_ID, CrmError } from "./contracts";
 import { CrmMatterReceiptSchema, CrmMatterSummarySchema, CrmMatterVersionSchema } from "./customer-matter-contracts";
-import { type CrmMatterExecution, type CrmMatterRequest, type CrmMatterUnit } from "./customer-matter-service";
+import { type CrmMatterExecution, type CrmMatterRequest, type CrmMatterUnit, type CrmMatterRequestReader } from "./customer-matter-service";
 import { PostgresCrmCustomerRepository } from "./customer-postgres";
 import { resolveCrmCustomerId } from "./customer-merge-location";
 import { readCrmCustomerTaskContext } from "./customer-task-postgres";
@@ -18,6 +18,7 @@ const json = (input: unknown) => typeof input === "string" ? JSON.parse(input) :
 
 export function createPostgresCrmMatterExecution<Tx extends PlatformCoreTransaction>(input: {
   database: CoreHostSqlClient<Tx>; audit: PlatformCoreBusinessAudit<Tx>;
+  observeRequest?: CrmMatterRequestReader<Tx>;
   authorizeTasks(tx: Tx, request: CrmMatterRequest): Promise<{ tenantId: string; userId: string; mattersAvailable?: boolean; revalidate(): Promise<void> }>;
   authorizeActivity?(tx: Tx, request: CrmMatterRequest): Promise<{ tenantId: string; userId: string; mattersAvailable?: boolean; revalidate(): Promise<void> }>;
   authorize(tx: Tx, request: CrmMatterRequest | { principal: CrmMatterRequest["principal"]; action: "read"; purpose: "business";
@@ -58,7 +59,7 @@ export function createPostgresCrmMatterExecution<Tx extends PlatformCoreTransact
         return rows.map(checked);
       },
       async summary(asOf) {
-        // next_at 取检查与承诺的较早者。单计到期检查时只比较合同内固定毫秒精度的 UTC 时间。
+        // next_at 取检查、有效承诺及各项未结追办的最近时点。内部到期检查仍只比较 checkAt。
         const [stats] = await tx.$queryRaw<Array<{ openCount: number; checksDue: number; promiseCount: number;
           overduePromises: number; marketingPauseCount: number; nextAt: Date | null; other: number }>>(sql`SELECT
           (COUNT(*) FILTER (WHERE state='open'))::int AS "openCount",
@@ -122,6 +123,8 @@ export function createPostgresCrmMatterExecution<Tx extends PlatformCoreTransact
           if (observed.get(reference.id) !== reference.revision) throw new CrmError("revision_conflict", "待办已变化，请重新核对");
         }
       },
+      observeRequest: item => input.observeRequest?.(tx, { principal: request.principal, scope, source: item.source })
+        ?? Promise.resolve({ status: "unavailable" as const }),
       async write(version) { await writeCrmMatterVersion(tx, tenantId, version); },
       async locate(receipt) {
         if (request.purpose !== "original_receipt" || receipt.scope.objectType !== objectType) return;

@@ -77,7 +77,8 @@ import { createCrmOutreachAutomation } from "./outreach-automation";
 export { createCrmAutomation } from "./automation";
 import { CrmManualActivityService } from "./manual-activity-service";
 import { createPostgresCrmManualActivityExecution, lockCrmManualActivityAttachment } from "./manual-activity-postgres";
-import { CrmCustomerMatterService } from "./customer-matter-service";
+import { CrmCustomerMatterService, type CrmMatterRequestReader } from "./customer-matter-service";
+export type { CrmMatterRequestReader } from "./customer-matter-service";
 import { createPostgresCrmMatterExecution } from "./customer-matter-postgres";
 import { CrmCustomerTaskService } from "./customer-task-service";
 import { CrmCustomerHistoryService } from "./customer-history-service";
@@ -189,6 +190,8 @@ export function composeCrmPlatformHost<Tx extends PlatformCoreTransaction>(input
   pendingCustomerUploads?: (transaction: Tx, tenantId: string, customerIds: string[]) => Promise<boolean>;
   /** 公共文件模型提供最多501条原在途主关联；归档沿CRM真实关系检查，不读签名或提供者。 */
   pendingRecordUploads?: CrmPendingRecordUploads<Tx>;
+  /** 原工作/行业参加者仅回读当前获权请求，缺装配时事项保留待核，不代受理。 */
+  matterRequestObservation?: CrmMatterRequestReader<Tx>;
   timelineParticipants?: Parameters<typeof createCrmTimelineAuthority<Tx>>[0]["participants"];
   verifyRenewalOn?(tx: Tx, principal: CorePrincipal, customerId: string, check: CrmRenewalCheck): Promise<void>;
   reminderWorkerConfigured?: boolean;
@@ -378,6 +381,7 @@ export function composeCrmPlatformHost<Tx extends PlatformCoreTransaction>(input
     audit: customerAuthority.audit
   }));
   const customerMatters = new CrmCustomerMatterService(createPostgresCrmMatterExecution({ database: input.database, audit: input.audit,
+    observeRequest: input.matterRequestObservation,
     authorizeActivity: (tx, { principal, scope }) => scope.objectType === "lead"
       ? leadAuthority.authorize(tx, { principal, action: "read", purpose: "business", activity: { action: "read" } })
       : customerAuthority.authorize(tx, { principal, action: "read", purpose: "business", mutation: false }, "activity"),

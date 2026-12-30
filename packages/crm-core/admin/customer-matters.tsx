@@ -12,6 +12,7 @@ import { useRecordOperation } from "./record-operation";
 import { MatterTaskLink } from "./customer-matter-tasks";
 import { MatterActivityEvidence } from "./customer-matter-activity";
 import { MatterReplyEvidence } from "./customer-matter-replies";
+import { MatterRequests } from "./customer-matter-requests";
 import { actions, dispositionNames, MatterEditor, matterTime, outcomeNames, waitingNames, type MatterCommand, type MatterEdit } from "./customer-matter-editor";
 
 type Labels = (...pair: readonly [string, string]) => string;
@@ -57,6 +58,7 @@ function Facts({ row, asOf, t, current }: { row: CrmMatter; asOf: string; t: Lab
     </>}
     {row.blocker && <p>{t("当前阻碍", "Blocker")} · {row.blocker}</p>}
     {row.waitingFor?.length && <p>{row.waitingFor.map(item => label(t, waitingNames[item])).join(" · ")}</p>}
+    <MatterRequests row={row} current={current} asOf={asOf} />
     {crmMatterReferences(row).map(item => <p key={item.kind + item.reference}>{item.kind === "task" ? t("原任务", "Task") : t("原单据", "Document")}
       {" · "}{item.reference} v{item.revision} · {row.state === "open"
         ? t("未核到受理或交付结果，仍由本事项负责人跟进", "No verified acceptance or delivery. The request owner remains responsible.")
@@ -356,8 +358,10 @@ function MatterPanel({ scope, userId, journalKey, writable, focus, redirect }: {
             {canEdit && (row.marketingPause && !row.marketingPause.released ? start("release_marketing") : row.state === "open" && start("pause_marketing"))}
             {canEdit && (row.state === "resolved" ? start("reopen") : <>{start("progress")}{start("correct")}
               {start("reply")}{row.lastReply && !row.lastReply.confirmation && start("reply_confirmation")}
+              {start("request_link")}{row.requests?.some(item => !item.disposition) && <>{start("request_release")}{start("request_result")}</>}
+              {row.requests?.some(item => item.disposition) && start("request_resume")}
               {pending ? <>{start("reschedule")}{start("settle")}</> : <>{start("promise")}
-                {row.blocker ? <span>{t("请先在更新进度中核对阻碍，再登记解决依据。", "Review outstanding blockers before resolving.")}</span> : start("resolve")}</>}</>)}
+                {row.blocker || row.requests?.some(item => !item.disposition) ? <span>{t("请先核对各项等待与阻碍，再登记解决依据。", "Review each outstanding request and blocker before resolving.")}</span> : start("resolve")}</>}</>)}
           </div>
         </article>;
       })}
