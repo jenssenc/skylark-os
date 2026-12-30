@@ -3,6 +3,7 @@ import { BadRequestException, ConflictException, ForbiddenException, HttpExcepti
 import { requestFingerprint } from "@rental-os/platform-contracts/request-fingerprint";
 import { getRequestLocationIds } from "@rental-os/platform-server/request-identity";
 import { getRentalHumanRequestIdentity } from "./server-fact-context";
+import { CapabilityBlockedException } from "./capability-runtime";
 import type { ClientCreateQuoteRequest } from "./client-contracts";
 import type { RentalHttpApplications } from "./http-applications";
 import { RentalCategoryCode, type RentalAvailabilityRequest, type RentalAvailabilityResult, type RentalItemGroup,
@@ -10,7 +11,7 @@ import { RentalCategoryCode, type RentalAvailabilityRequest, type RentalAvailabi
 import type { RentalAvailabilitySnapshot } from "./postgres-core-facts";
 import { WaitlistCleaningUnverified, waitlistMatchingCatalog, type WaitlistHold } from "./postgres-waitlist-matching";
 import { demandSchema, parseWait, waitLocations } from "./waitlist-validation";
-import { compatibleWaitlistPlan, fitsWaitlistLine, waitlistPricing } from "./waitlist-matching-compatibility";
+import { compatibleWaitlistPlan, fitsWaitlistLine, rejectWaitlistCapability, waitlistPricing } from "./waitlist-matching-compatibility";
 import { waitlistTimes as times } from "./waitlist-matching-time";
 import { waitlistQuoteServicePreview } from "./waitlist-matching-services";
 import { waitlistQualificationDifferences, waitlistQuoteQualificationRule } from "./waitlist-matching-qualification";
@@ -1133,7 +1134,9 @@ export function createWaitlistMatcher(core: MatchCore, business: MatchBusiness) 
       enumerationComplete: !incomplete, componentQuantities: new Map<string, ReadonlyMap<string, number>>() };
     let failed = false, restricted = false, shortage = false;
     const handleFailure = (error: unknown, plan?: WaitlistPlan): void => {
-      if (error instanceof BadRequestException || error instanceof NotFoundException) {
+      if (error instanceof CapabilityBlockedException && error.outcome.point === "quote_validation") {
+        rejectWaitlistCapability(error.outcome.blockReasons, reportCompatibility);
+      } else if (error instanceof BadRequestException || error instanceof NotFoundException) {
         reasons.add("部分型号、地点、服务或租期不满足原报价条件");
       } else if (error instanceof ConflictException) {
         restricted = true;

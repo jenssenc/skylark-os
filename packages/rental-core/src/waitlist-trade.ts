@@ -11,7 +11,8 @@ import type { RentalBusinessContext } from "./configuration-basis";
 import { requestFingerprint as hash } from "./postgres-idempotency";
 import type { WaitActor, WaitTx, WaitScope } from "./waitlist-authority";
 import { assertWaitServiceLines, demandSchema, waitDemandKey, waitItems, waitLocations, waitServiceIdsUnique } from "./waitlist-validation";
-import { WaitStore, waitRow, requireActive, saveRevision, type WaitRow } from "./postgres-waitlist";
+import { WaitStore, waitRow, requireActive, type WaitRow } from "./postgres-waitlist";
+import { completeWaitOrderLinks } from "./postgres-waitlist-scan";
 import { bindWaitConsumption, waitKey, waitOrderProof, waitQuoteComparison, waitSelectionBound, waitSelectionSource } from "./postgres-waitlist-order";
 import { assertWaitlistCandidateSpecifications, waitlistCandidateMatchesQuote, type WaitlistMatchInput } from "./waitlist-matching";
 import { waitOriginalStockEvidence } from "./postgres-waitlist-observations";
@@ -369,24 +370,9 @@ export class WaitTrade {
             || proof.revision !== selection.revision || selection.orderRequest?.fingerprint !== binding.requestFingerprint) throw conflict();
           const { orderId } = proof;
           await this.store.command(tx, actor, operationId, request, async () => {
-            // 原订单准备时刻早于库存锁等待。以原事务中的同一库时记录选择、意向及其转单修订；
-            // 若时间早于原单或已过任一截止，整笔回滚，不让成功订单留下不可核对的时间线。
-            const [linked] = await tx.$queryRaw<{ convertedAt: Date }[]>(sql`WITH conversion AS MATERIALIZED (
-                SELECT date_trunc('milliseconds',clock_timestamp() AT TIME ZONE 'UTC') AS moment
-              ) UPDATE rental_waitlist_selections SET "orderId"=${orderId},"convertedAt"=conversion.moment,"convertedIntent"="intentId",
-                "orderRequest"="orderRequest"||jsonb_build_object('poolLimits',${lockedPoolLimits(actor, orderId)})
-              FROM conversion
-              WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND "quoteId"=${quoteId} AND "orderKey"=${key} AND "orderId" IS NULL
-                AND conversion.moment>=${postgresUtc(proof.createdAt)} AND conversion.moment<${postgresUtc(deadline)} RETURNING "convertedAt"`);
-            if (!linked) throw conflict();
-            if (row) {
-              const now = linked.convertedAt;
-              const [after] = await tx.$queryRaw<WaitRow[]>(sql`UPDATE rental_waitlist_intents SET status='converted',"activeKey"=NULL,
-                "updatedAt"=${postgresUtc(now)},"orderId"=${orderId},revision=revision+1 WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId}
-                AND id=${row.id} AND revision=${row.revision} AND status='active' AND "expiresAt">${postgresUtc(now)} RETURNING *`);
-              if (!after) throw conflict();
-              await saveRevision(tx, after, { actorId: customerId, source: "personal", operationId, action: "order" });
-            }
+            // 原报价消费、订单和建单收据此时已写入，选择尚未关联；与存量断点走同一补齐路径。
+            await completeWaitOrderLinks(tx, actor, [{ ...proof, customerId, orderOperationId: operationId }], row ? [row] : [],
+              { deadline, poolLimits: lockedPoolLimits(actor, orderId) });
             return { customerId, locations: row ? waitLocations(row.fields.demand) : [binding.request.fulfillmentLocationId],
               receipt: proof.receipt };
           });

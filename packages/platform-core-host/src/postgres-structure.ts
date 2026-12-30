@@ -9,7 +9,7 @@ export interface PostgresColumnShape {
 export interface PostgresTableShape {
   name: string; collation: string; columns: PostgresColumnShape[];
   indexes: Array<{ name: string; columns: string[]; unique: boolean; primary?: boolean;
-    method?: string; sortOptions?: readonly number[] }>;
+    method?: string; sortOptions?: readonly number[]; predicateColumn?: string }>;
   checks: Array<{ name: string; clause: string }>;
   foreignKeys: Array<{ name: string; columns: string[]; targetTable: string; targetColumns: string[]; deleteRule: string; updateRule: string }>;
 }
@@ -109,6 +109,9 @@ export function postgresColumnDefault(type: string, value: string | null): strin
   const result = decimal ? `${integer}.${decimal}` : integer;
   return result === "-0" ? "0" : result;
 }
+
+// 仅在 DDL 的标识符位置处理未引用的 ASCII 名称。保留引用的大小写，不替换 CHECK、默认值或字符串内的词。
+const ddlName = (value: string) => value.startsWith('"') ? value.slice(1, -1).replace(/""/g, '"') : value.toLowerCase();
 
 function column(line: string, table: PostgresTableShape): PostgresColumnShape {
   const match = /^"((?:""|[^"])+)"\s+("(?:""|[^"])+"|(?:character\s+varying|character|timestamp(?:\(\d+\))?\s+(?:with|without)\s+time\s+zone|double\s+precision|[a-z]+)(?:\([^)]*\))?)(?:\s+(NOT NULL|NULL))?(?:\s+DEFAULT\s+(.+?))?(?:\s+(NOT NULL|NULL))?$/i.exec(line.trim());
@@ -230,7 +233,14 @@ function append<T extends { name: string }>(values: T[], value: T, table: string
 }
 
 function addDefinition(table: PostgresTableShape, definition: string): void {
-  const trimmed = definition.trim();
+  let trimmed = definition.trim();
+  if (/^CONSTRAINT\s/i.test(trimmed)) {
+    trimmed = trimmed.replace(/^CONSTRAINT\s+([a-z_][a-z0-9_]*)\s+/i, (_, name) => 'CONSTRAINT "' + ddlName(name) + '" ')
+      .replace(/^(CONSTRAINT\s+"(?:""|[^"])+"\s+FOREIGN\s+KEY\s*\([^)]+\)\s+REFERENCES\s+)([a-z_][a-z0-9_]*)(?=\s*\()/i,
+        (_, prefix, name) => prefix + '"' + ddlName(name) + '"');
+  } else if (!/^PRIMARY\s+KEY\b/i.test(trimmed)) {
+    trimmed = trimmed.replace(/^([a-z_][a-z0-9_]*)\s+/i, (_, name) => '"' + ddlName(name) + '" ');
+  }
   if (trimmed.startsWith('"')) append(table.columns, column(trimmed, table), table.name);
   else {
     const primary = /^(?:CONSTRAINT\s+"((?:""|[^"])+)"\s+)?PRIMARY\s+KEY\s*\(([^)]+)\)$/i.exec(trimmed);
@@ -269,19 +279,23 @@ export function postgresStructureFromMigrations(migrations: readonly string[]): 
       enums.set(enumName, Object.freeze(values));
       continue;
     }
-    const create = /^CREATE\s+TABLE\s+"((?:""|[^"])+)"\s*\(([\s\S]+)\)$/i.exec(statement);
+    const create = /^CREATE\s+TABLE\s+("(?:""|[^"])+"|[a-z_][a-z0-9_]*)\s*\(([\s\S]+)\)$/i.exec(statement);
     if (create) {
-      const tableName = create[1].replace(/""/g, '"');
+      const tableName = ddlName(create[1]);
       if (tables.has(tableName)) throw new Error(`公共表重复定义：${tableName}`);
       const table: PostgresTableShape = { name: tableName, collation: "postgresql", columns: [], indexes: [], checks: [], foreignKeys: [] };
       for (const definition of splitSql(create[2], ",")) addDefinition(table, definition);
       tables.set(table.name, table);
       continue;
     }
-    const index = /^CREATE\s+(UNIQUE\s+)?INDEX\s+"((?:""|[^"])+)"\s+ON\s+"((?:""|[^"])+)"(?:\s+USING\s+(\w+))?\s*\(([^)]+)\)$/i.exec(statement);
-    if (index && tables.has(index[3].replace(/""/g, '"'))) {
-      const table = tables.get(index[3].replace(/""/g, '"'))!;
-      append(table.indexes, { name: index[2].replace(/""/g, '"'), ...keyColumns(index[5]),
+    const index = /^CREATE\s+(UNIQUE\s+)?INDEX\s+("(?:""|[^"])+"|[a-z_][a-z0-9_]*)\s+ON\s+("(?:""|[^"])+"|[a-z_][a-z0-9_]*)(?:\s+USING\s+(\w+))?\s*\(([^)]+)\)(?:\s+WHERE\s+("(?:""|[^"])+"|[a-z_][a-z0-9_]*))?$/i.exec(statement);
+    if (index && tables.has(ddlName(index[3]))) {
+      const table = tables.get(ddlName(index[3]))!;
+      // 仅支持 WHERE 后一个已声明的布尔列。复杂条件不能当成普通索引。
+      const predicateColumn = index[6] && ddlName(index[6]);
+      if (predicateColumn && !table.columns.some(col => col.name === predicateColumn && col.type === "boolean"))
+        throw new Error("索引条件必须引用当前表的布尔列：" + index[6]);
+      append(table.indexes, { name: ddlName(index[2]), ...keyColumns(index[5]), ...(predicateColumn && { predicateColumn }),
         method: index[4]?.toLowerCase() ?? "btree", unique: Boolean(index[1]), primary: false }, table.name);
       continue;
     }

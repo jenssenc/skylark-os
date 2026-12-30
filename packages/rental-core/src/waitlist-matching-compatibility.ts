@@ -4,6 +4,7 @@ import { cameraAccessoryFits, cameraAccessoryNeedsUnit, cameraCompanionFits, cam
   CAMERA_COMPATIBILITY_RULESET_VERSION, evaluateCameraCompatibility } from "./capabilities/camera-compatibility";
 import { buildCapabilityEquipment } from "./equipment";
 import { RentalCategoryCode, RentalInventoryMode, type RentalBundleComponent, type RentalCapabilityConfig, type RentalCapabilityEquipmentLine,
+  type RentalCapabilityHookOutcome,
   type RentalItemGroup, type RentalQuoteSnapshotV1 } from "./contracts";
 import type { RentalBusinessContext } from "./configuration-basis";
 import type { WaitlistPlan } from "./waitlist-matching";
@@ -73,6 +74,24 @@ function rejectCameraCompatibility(codes: readonly string[], report?: Compatibil
     : "部分摄影组合缺少必要规格、目标或正向适配关系，尚不能确认兼容");
   return null;
 }
+
+// 原试算的阻断在生成报价前抛出，警告随报价返回。两条路径只消费原判定代码，不透传原件详情。
+const missingCapabilityCodes = new Set(["required_capability_unavailable", "capability_implementation_version_missing",
+  "capability_not_applicable_to_category", "capability_hook_failed"]);
+export function rejectWaitlistCapability(reasons: readonly Pick<RentalCapabilityHookOutcome["blockReasons"][number], "capability" | "code">[],
+  report?: CompatibilityReporter) {
+  const decisions = reasons.filter(reason => !missingCapabilityCodes.has(reason.code));
+  if (!decisions.length) {
+    report?.("unverified", "部分方案的原品类能力或执行依据暂不可核实");
+    return null;
+  }
+  if (decisions.some(row => row.capability !== "camera_compatibility")) {
+    report?.("incompatible", "部分方案已被原品类能力规则拒绝");
+    return null;
+  }
+  return rejectCameraCompatibility(decisions.map(row => row.code), report);
+}
+
 interface LineCompatibilityOptions {
   report?: CompatibilityReporter;
   specifications?: Set<string>;
@@ -408,15 +427,12 @@ export function compatibleWaitlistPlan(context: RentalBusinessContext, groups: M
   const fields = context.category.businessModel.assetFields;
   const camera = quote.capabilitySnapshot?.find(row => row.code === "camera_compatibility");
   const rejected = quote.capabilityDecisions?.filter(row => row.decision !== "allow") ?? [];
-  if (rejected.some(row => row.capability !== "camera_compatibility")) {
-    report?.("incompatible", "部分方案已被原品类能力规则拒绝");
-    return null;
-  }
   if (camera && camera.implementationVersion !== CAMERA_COMPATIBILITY_RULESET_VERSION) {
     report?.("unverified", "本次摄影兼容规则版本暂不可核实");
     return null;
   }
-  if (rejected.length) return rejectCameraCompatibility(rejected.flatMap(row => row.riskCodes), report);
+  if (rejected.length) return rejectWaitlistCapability(rejected.flatMap(row =>
+    row.riskCodes.map(code => ({ capability: row.capability, code }))), report);
   const equipment = buildCapabilityEquipment(groups, plan.selections, fields);
   const evidence = new Set<string>();
   const specifications = new Set<string>();

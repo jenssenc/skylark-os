@@ -147,7 +147,8 @@ import {
   type RentalBusinessConfigStore
 } from "./postgres-business-configuration";
 import {
-  type RentalBusinessFactStore
+  type RentalBusinessFactStore,
+  type RentalNotificationDeliveryRecord
 } from "./postgres-business-facts";
 import { type RentalConfigStore } from "./postgres-core-configuration";
 
@@ -5338,6 +5339,35 @@ export class RentalBusinessService<TTransaction extends RentalBusinessRuntimeTra
     }
   }
 
+  /** 人工核对和到期轮询可能读到同一版，较早落库的 pending/unknown 不能丢掉已返回的终态。
+   * 只在同一候补机会、同一次运输的原件仍一致时，沿新读到的版本再做一次本地 CAS。
+   * 不重查服务商、不重新认领，也不覆盖相反终态或用于普通交易短信的其他派发批次。 */
+  private async recordDeliveryReceipt(tenantId: string, original: RentalNotificationDeliveryRecord,
+    queried: Awaited<ReturnType<RentalBusinessNotifications["queryNotificationDelivery"]>>) {
+    const { log, observation } = original;
+    const status = queried.status === "delivered" ? "delivered" : queried.status === "failed" ? "delivery_failed" : "delivery_pending";
+    const save = (version: RentalNotificationDeliveryRecord["observation"]) => this.factStore.updateNotificationDelivery(tenantId, log.id, {
+      observation: version, status,
+      errorMessage: queried.status === "failed" ? (queried.detail ?? queried.providerStatus).slice(0, 191) : null,
+      nextAttemptAt: null, releaseLease: true
+    });
+    const saved = await save(observation);
+    if (saved || status === "delivery_pending" || log.businessObjectType !== "waitlist" || log.eventCode !== "waitlist.available"
+      || observation?.tenantId !== tenantId || observation.id !== log.id || !log.providerMessageId || !log.sentAt
+      || !original.recipientEncrypted || !["sent", "delivery_pending", "delivery_uncertain"].includes(log.status)) return saved;
+    const latest = await this.factStore.findNotificationDelivery(tenantId,log.id);
+    if (!latest || latest.observation?.tenantId !== tenantId || latest.observation.workspaceId !== observation.workspaceId
+      || latest.observation.id !== log.id || latest.observation.revision <= observation.revision
+      || latest.recipientEncrypted !== original.recipientEncrypted) return;
+    const current = latest.log;
+    if (current.id !== log.id || current.tenantId !== tenantId || current.channel !== "sms" || current.businessObjectType !== "waitlist"
+      || current.businessObjectId !== log.businessObjectId || current.eventCode !== log.eventCode || current.idempotencyKey !== log.idempotencyKey
+      || current.provider !== log.provider || current.providerMessageId !== log.providerMessageId || current.sentAt !== log.sentAt
+      || current.templateId !== log.templateId || current.templateVersion !== log.templateVersion || current.attempts !== log.attempts) return;
+    if (current.status === status) return current;
+    if (current.status === "delivery_pending" || current.status === "delivery_uncertain") return save(latest.observation);
+  }
+
   /** 查询真实短信的服务商回执；查询未知时保留不确定态，绝不自动补发。 */
   async queryNotificationDelivery(tenantId: string, context: BusinessContext, id: string): Promise<RentalNotificationSendLogV1> {
     const current = await this.factStore.findNotificationDelivery(tenantId, id);
@@ -5373,18 +5403,7 @@ export class RentalBusinessService<TTransaction extends RentalBusinessRuntimeTra
       this.applyNotificationLogToCache(tenantId, context, result);
       return result;
     }
-    const status = queried.status === "delivered"
-      ? "delivered"
-      : queried.status === "failed"
-        ? "delivery_failed"
-        : "delivery_pending";
-    const updated = await this.factStore.updateNotificationDelivery(tenantId, id, {
-      observation: current.observation,
-      status,
-      errorMessage: queried.status === "failed" ? (queried.detail ?? queried.providerStatus).slice(0, 191) : null,
-      nextAttemptAt: null,
-      releaseLease: true
-    });
+    const updated = await this.recordDeliveryReceipt(tenantId,current,queried);
     if (!updated) throw new ConflictException("短信投递记录已被其他操作更新，请刷新后重试");
     this.applyNotificationLogToCache(tenantId, context, updated);
     return updated;
@@ -5459,14 +5478,7 @@ export class RentalBusinessService<TTransaction extends RentalBusinessRuntimeTra
         }
         continue;
       }
-      const status = queried.status === "delivered" ? "delivered" : queried.status === "failed" ? "delivery_failed" : "delivery_pending";
-      const updated = await this.factStore.updateNotificationDelivery(tenantId, row.log.id, {
-        observation: row.observation,
-        status,
-        errorMessage: queried.status === "failed" ? (queried.detail ?? queried.providerStatus).slice(0, 191) : null,
-        nextAttemptAt: null,
-        releaseLease: true
-      });
+      const updated = await this.recordDeliveryReceipt(tenantId,row,queried);
       if (updated) remember(updated);
     }
     return {

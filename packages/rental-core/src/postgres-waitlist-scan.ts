@@ -60,10 +60,20 @@ async function reconcileWaitOrders(tx: WaitTx, scope: WaitScope, scan: { previou
     WHERE i."tenantId"=${tenantId} AND i."workspaceId"=${workspaceId} AND i.id IN (
       SELECT s."intentId" FROM rental_waitlist_selections s WHERE s."tenantId"=${tenantId} AND s."workspaceId"=${workspaceId}
         AND s."quoteId" IN (${join(pending.map(row => row.quoteId))})) ORDER BY i.id FOR UPDATE OF i SKIP LOCKED`);
-  const byIntent = new Map(states.map(row => [row.id, row]));
   const proofs = (await waitOrderProofs(tx, scope, pending)).filter(row => !row.linked
     && pending.some(p => p.quoteId === row.quoteId && p.customerId === row.customerId && p.operationId === row.orderOperationId));
   if (!proofs.length) return;
+  await completeWaitOrderLinks(tx, scope, proofs, states);
+}
+
+type OrderLink = Pick<Awaited<ReturnType<typeof waitOrderProofs>>[number],
+  "customerId" | "orderOperationId" | "quoteId" | "intentId" | "revision" | "key" | "orderId" | "createdAt" | "convertedAt">;
+/** 原建单收据已成立、选择和意向已锁定后才可调用。首次关联与补扫共用一个投影写口，
+ * 不消费报价、不写订单。只有原建单持有当时的库存锁，补扫不能用今天的库存补造上限。 */
+export async function completeWaitOrderLinks(tx: WaitTx, scope: WaitScope, proofs: readonly OrderLink[], states: readonly WaitRow[],
+  submission?: { deadline: Date; poolLimits: ReturnType<typeof sql> }) {
+  const { tenantId, workspaceId } = scope;
+  const byIntent = new Map(states.map(row => [row.id, row]));
   const revisions = await tx.$queryRaw<Array<{ quoteId: string; revision: number; occurredAt: Date; original: boolean; snapshot: unknown }>>(sql`
     SELECT s."quoteId",h.revision,h."occurredAt",h.snapshot,h.action='order' AND h.source IN ('personal','system') AND h."delegationId" IS NULL
       AND h."operationId"=s."orderOperationId" AND h."actorId"=s."customerId" AS original FROM rental_waitlist_selections s
@@ -71,7 +81,7 @@ async function reconcileWaitOrders(tx: WaitTx, scope: WaitScope, scan: { previou
       AND "intentId"=s."intentId" AND revision>s.revision ORDER BY revision DESC LIMIT 1 FOR SHARE) h
     WHERE s."tenantId"=${tenantId} AND s."workspaceId"=${workspaceId} AND s."quoteId" IN (${join(proofs.map(row => row.quoteId))})`);
   const byQuote = new Map(revisions.map(row => [row.quoteId, row]));
-  // 扫描发生在原交易之后。原单成立时刻不能代替候补关联完成时刻，否则恢复后会把历史待核区间抹掉。
+  // 原单成立时刻不能代替候补关联完成时刻，否则恢复后会把历史待核区间抹掉。
   // 已有选择、转单修订或已转意向记载了原关联时间的，只补缺失一侧，绝不重写原时间。
   const [{ repairedAt }] = await tx.$queryRaw<{ repairedAt: Date }[]>(sql`SELECT
     date_trunc('milliseconds',clock_timestamp() AT TIME ZONE 'UTC') AS "repairedAt"`);
@@ -94,11 +104,17 @@ async function reconcileWaitOrders(tx: WaitTx, scope: WaitScope, scan: { previou
     if (row && revision) {
       if (!row.orderId) intents.push(sql`(${row.id}::text,${revision}::integer,${orderId}::text,${postgresUtc(at)})`);
       if (!history) missing.push({ row: { ...row, status: "converted" as const, revision: revision+1, updatedAt: at, orderId },
-        event: { source: "system" as const, actorId: customerId, operationId, action: "order" } });
+        event: { source: submission ? "personal" as const : "system" as const, actorId: customerId, operationId, action: "order" } });
     }
   }
+  // 首次办理必须完整推进原选择及其可选意向；已过期、缺行或历史冲突都回滚原交易。
+  if (submission && (proofs.length !== 1 || selections.length !== 1 || repairedAt >= submission.deadline
+    || intents.length !== Number(proofs[0].intentId !== null) || missing.length !== intents.length
+    || states.length !== intents.length || states.some(row => row.expiresAt <= repairedAt)))
+    throw new ConflictException("原候补选择已失效或关联不完整，请核对原单");
   if (selections.length && await tx.$executeRaw(sql`UPDATE rental_waitlist_selections s SET
       "orderId"=v.placed,"convertedAt"=v.moment,"convertedIntent"=s."intentId"
+      ${submission ? sql`,"orderRequest"=s."orderRequest"||jsonb_build_object('poolLimits',${submission.poolLimits})` : sql``}
     FROM (VALUES ${join(selections)}) v(quote,original,placed,moment)
     WHERE s."tenantId"=${tenantId} AND s."workspaceId"=${workspaceId} AND s."quoteId"=v.quote
       AND s."orderKey"=v.original AND s."orderId" IS NULL`) !== selections.length)
