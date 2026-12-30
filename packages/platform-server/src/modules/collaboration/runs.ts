@@ -77,6 +77,7 @@ export class CollaborationRuns<Tx extends AutomationTransaction> {
       return run;
     });
   }
+  /** 仅登记同源执行定位。后继事件可能比前一步的成功应答更早到达，业务准入由 withReady 核定。 */
   async bind(transaction: Tx, run: CollaborationRun, invocation: AutomationActionInvocation, stepId: string): Promise<void> {
     const definition = this.definition(run.definitionId, run.definitionVersion);
     await this.assertInvocation(transaction, invocation, definition, stepId);
@@ -94,12 +95,12 @@ export class CollaborationRuns<Tx extends AutomationTransaction> {
       const predecessor = await this.step(transaction, run, definition.steps[index - 1].id);
       const execution = predecessor && await readAutomationExecution(transaction, run.tenantId, predecessor.automationExecutionId);
       // 后继事件须携带原协作ID及前步原事件因果，不能从任意相同客户事件接入。
-      if (!predecessor || !execution || observeAutomationResult(execution).state !== "success" || execution.eventId !== predecessor.eventId
+      if (!predecessor || !execution?.dispatchedAt || execution.eventId !== predecessor.eventId
+        || !["running", "unknown", "cancel_requested", "manual", "success"].includes(execution.status)
         || invocation.event.payload.collaborationId !== run.id
         || invocation.event.causeEventId !== predecessor.eventId)
-        throw new ConflictException("前步原结果尚未成功核定或后继事件因果不一致");
+        throw new ConflictException("缺少前步原派发或后继事件因果不一致");
     }
-    // 已关联的步骤在准备和执行时也要核前步收据；关联本身不证明前步成功。
     if (rows.length) return;
     await transaction.$executeRaw`INSERT INTO collaboration_steps ("tenantId", "runId", "stepId", "eventId", "automationExecutionId")
       VALUES (${run.tenantId}, ${run.id}, ${stepId}, ${invocation.event.id}, ${invocation.executionId})`;
@@ -116,6 +117,19 @@ export class CollaborationRuns<Tx extends AutomationTransaction> {
       throw new ForbiddenException("协作尚未显式关联或原委托已变化");
     const definition = this.definition(run.definitionId, run.definitionVersion);
     if (purpose === "business") {
+      // 按执行唯一键定位步骤，不能由调用方选择前置。只读核回已有派发不依赖前步当前的结果投影。
+      const links = await transaction.$queryRaw<Array<{ stepId: string; eventId: string }>>`
+        SELECT "stepId", "eventId" FROM collaboration_steps WHERE "tenantId" = ${run.tenantId}
+          AND "runId" = ${run.id} AND "automationExecutionId" = ${invocation.executionId}`;
+      const index = definition.steps.findIndex(step => step.id === links[0]?.stepId);
+      if (links.length !== 1 || index < 0 || links[0].eventId !== invocation.event?.id)
+        throw new ConflictException("协作步骤未绑定本次原执行和事件");
+      if (index > 0) {
+        const previous = await this.step(transaction, run, definition.steps[index - 1].id);
+        const execution = previous && await readAutomationExecution(transaction, run.tenantId, previous.automationExecutionId);
+        if (!previous || !execution || execution.eventId !== previous.eventId || observeAutomationResult(execution).state !== "success")
+          throw new ConflictException("前步原结果尚未成功核定");
+      }
       const mapping = await new PostgresCollaborationStore(transaction, run.tenantId).mapping(run.mapping.id);
       const peers = await new PostgresCollaborationStore(transaction, run.tenantId).bySource({ definitionId: run.definitionId,
         definitionVersion: run.definitionVersion, source: run.source, activeOnly: true });
