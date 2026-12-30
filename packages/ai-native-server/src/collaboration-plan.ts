@@ -87,6 +87,14 @@ export function aiCollaborationOriginalReference(root: StoredTemplate): Referenc
   return originalTemplate(root)?.reference;
 }
 
+/** 授权列只有 64 位。完整用途留在原政策中，按原提供方、版本和完整用途核对，
+ * 不截断、不从活动模板反推，也不改变首期已签发的用途。 */
+export function aiCollaborationGrantPurpose(root: StoredTemplate): string {
+  const saved = originalTemplate(root);
+  return saved ? requestFingerprint(['ai-collaboration-grant-purpose-v2', saved.reference, saved.definition.purpose])
+    : 'crm_customer_renewal';
+}
+
 function originalTemplate(root: StoredTemplate) {
   if (root.templateId === template.id && root.templateVersion === template.version) return;
   const policy = root.policySnapshot as { reference?: unknown; providerVersion?: unknown; template?: unknown } | null;

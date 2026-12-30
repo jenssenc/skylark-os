@@ -12,10 +12,11 @@ import type { SystemUserRow } from '@rental-os/platform-contracts';
 import { requestFingerprint } from '@rental-os/platform-contracts/request-fingerprint';
 import type { AiCollaborationMode, AiCollaborationNodeId } from '@rental-os/platform-contracts/ai-collaboration';
 import type { AiGoalAssignmentDraft } from '@rental-os/platform-contracts/ai-goal-plan';
-import { AI_CRM_RENEWAL_TEMPLATE_V1, identifyAiCollaborationCreation, prepareAiCollaborationPlan,
-  aiCollaborationCreationFingerprint, verifyAiCollaborationRootTask } from './collaboration-plan';
+import { identifyAiCollaborationCreation, prepareAiCollaborationPlan,
+  aiCollaborationCreationFingerprint, verifyAiCollaborationRootTask, aiCollaborationTemplateIdentity,
+  assertAiCollaborationTemplate, type AiCollaborationBinding } from './collaboration-plan';
 import { aiCollaborationWorkerWakeup, bindPublicAiCollaborationDispatchAuthority, matchesAiCollaborationGrant,
-  createPublicAiCollaborationPersistence } from './collaboration-persistence';
+  createInstalledAiCollaborationPersistence, createPublicAiCollaborationPersistence } from './collaboration-persistence';
 import { aiTaskAssignmentCreationKey, aiTaskCreationEvidenceSelect, aiTaskOriginalCreationFingerprint } from './runtime/task-creation-persistence.repository';
 import { captureAiRequestBinding } from './request-binding';
 import { isAiStepExecutionContext } from './execution-context-validation';
@@ -274,8 +275,9 @@ async function bindAccount<Audience extends 'operator' | 'client'>(
       };
       type CollaborationRoot = { rootTaskId: string; mode: AiCollaborationMode; operationKey: string };
       const observeCollaborationRoot = async (tx: Tx, { rootTaskId, mode, operationKey }: CollaborationRoot,
-        assignment?: AiGoalAssignmentDraft) => {
+        assignment?: AiGoalAssignmentDraft, binding?: AiCollaborationBinding) => {
         active();
+        const template = aiCollaborationTemplateIdentity(binding);
         const held = grants.get(tx);
         if (!held) throw denied();
         const root = await readPublicTenantNativeResourceScope(held, tx, rootTaskId, 'transition_task', 'write');
@@ -283,14 +285,14 @@ async function bindAccount<Audience extends 'operator' | 'client'>(
           if (observed.scopeId !== root.scopeId) throw denied();
           const access = aiTaskAccessFromContext(observed.context, taskId, clock());
           return tx.aiTask.findFirst({ where: { ...access.where, scopeId: root.scopeId,
-            sceneCode: AI_CRM_RENEWAL_TEMPLATE_V1.id, sceneVersion: String(AI_CRM_RENEWAL_TEMPLATE_V1.version)
+            sceneCode: template.id, sceneVersion: String(template.version)
           }, select: { id: true, ...aiTaskCreationEvidenceSelect } });
         };
         const task = await readTask(rootTaskId, root);
         if (!task?.inputHash || task.id !== rootTaskId || task.scopeId !== root.scopeId || task.ownerId !== userId
           || task.ownerKind !== 'USER' || task.audience !== 'OPERATOR' || task.scope.tenantId !== tenantId) throw denied();
         const locator = identifyAiCollaborationCreation({ tenantId: tenantId!, ownerId: userId!, scopeId: root.scopeId,
-          mode, inputHash: task.inputHash, operationKey });
+          mode, inputHash: task.inputHash, operationKey }, binding);
         // Only first registration receives the original source assignment. A
         // later session must prove the already committed association instead.
         let rootBinding: Parameters<typeof prepareAiCollaborationPlan>[0]['rootBinding'];
@@ -301,11 +303,12 @@ async function bindAccount<Audience extends 'operator' | 'client'>(
         } else if (task.creationKey !== locator.creationKey) {
           const saved = await tx.aiCollaboration.findUnique({ where: { scopeId_rootTaskId: { scopeId: root.scopeId, rootTaskId } } });
           if (!saved || saved.creationKey !== locator.creationKey || saved.mode !== mode) throw denied();
+          assertAiCollaborationTemplate(saved, binding);
           verifyAiCollaborationRootTask(saved, task);
           rootBinding = { root: saved, task };
         } else if (aiTaskOriginalCreationFingerprint(task) !== task.creationFingerprint) throw denied();
         const creation = Object.freeze({ creationKey: locator.creationKey,
-          creationFingerprint: aiCollaborationCreationFingerprint(locator.creationKey, mode, task) });
+          creationFingerprint: aiCollaborationCreationFingerprint(locator.creationKey, mode, task, binding) });
         const assertHeld = () => {
           active();
           if (grants.get(tx) !== held) throw denied();
@@ -346,9 +349,9 @@ async function bindAccount<Audience extends 'operator' | 'client'>(
       /** Source facts for the host to persist with the single-task grant.
        * The output is server-only and does not authenticate a worker. */
       const observeCollaborationGrantSourceOn = async (tx: Tx, input: CollaborationRoot & { policyDeadline: Date },
-        assignment?: AiGoalAssignmentDraft) => {
+        assignment?: AiGoalAssignmentDraft, binding?: AiCollaborationBinding) => {
         const policyDeadline = input.policyDeadline.getTime();
-        const root = await observeCollaborationRoot(tx, input, structuredClone(assignment));
+        const root = await observeCollaborationRoot(tx, input, structuredClone(assignment), binding);
         const now = clock(), session = accessSession!;
         const sessionWorkspaceId = session.workspaceId ?? null;
         // The original tenant principal lock already holds this session
@@ -405,13 +408,32 @@ async function bindAccount<Audience extends 'operator' | 'client'>(
 
 type WorkerWakeup = z.infer<typeof aiCollaborationWorkerWakeup>;
 type WorkerInput = Pick<AccountAuthorityInput<'operator'>, 'entryPermission' | 'assertDataAvailable' | 'assertReference' | 'assertTaskAction'>
-  & Pick<Parameters<typeof createPublicAiCollaborationPersistence>[0], 'db' | 'transactions' | 'assertNodeInput'>
+  & Pick<Parameters<typeof createPublicAiCollaborationPersistence>[0], 'db' | 'transactions'>
   & { identity: PlatformIdentityRepository };
 type WorkerClaim = Awaited<ReturnType<ReturnType<typeof createPublicAiCollaborationPersistence>['claimDispatch']>>;
 
+export function createPublicAiCollaborationWorker(input: WorkerInput & Pick<
+  Parameters<typeof createPublicAiCollaborationPersistence>[0], 'assertNodeInput'>) {
+  const { db, transactions, assertDataAvailable, assertNodeInput } = input;
+  return collaborationWorker(input, undefined, authority =>
+    createPublicAiCollaborationPersistence({ db, transactions, authority, assertDataAvailable, assertNodeInput }));
+}
+
+/** 唤醒参数只有原派发定位。模板和岗位读取口由受信宿主预先绑定。 */
+export function createInstalledAiCollaborationWorker(input: WorkerInput & Pick<
+  Parameters<typeof createInstalledAiCollaborationPersistence>[0], 'binding' | 'assertNodeInput'>) {
+  const { db, transactions, assertDataAvailable, assertNodeInput, binding } = input;
+  if (!binding) throw unavailable();
+  return collaborationWorker(input, binding, authority =>
+    createInstalledAiCollaborationPersistence({ db, transactions, authority, assertDataAvailable, assertNodeInput, binding }));
+}
+
 /** 只让已登记的岗位在原派发内继续。每次唤醒重建当前主体，领取与每个 Native
  * 均复查原会话和同一次委托。原成员续接、改稿、审批决定与原账恢复仍走各自入口。 */
-export function createPublicAiCollaborationWorker(input: WorkerInput) {
+function collaborationWorker(input: WorkerInput & { assertNodeInput: unknown }, binding: AiCollaborationBinding | undefined,
+  persistence: (authority: Parameters<typeof createPublicAiCollaborationPersistence>[0]['authority']) =>
+    Pick<ReturnType<typeof createPublicAiCollaborationPersistence>, 'claimDispatch' | 'assertDispatchOn'>) {
+  const template = aiCollaborationTemplateIdentity(binding);
   const { db, transactions, assertDataAvailable, assertNodeInput, assertReference, assertTaskAction, entryPermission } = input;
   if (!isStrictAiTaskTransactionBoundary(transactions) || typeof db?.$transaction !== 'function'
     || [assertDataAvailable, assertNodeInput, assertReference, assertTaskAction, entryPermission].some(port => typeof port !== 'function'))
@@ -424,8 +446,9 @@ export function createPublicAiCollaborationWorker(input: WorkerInput) {
     const root = await tx.aiCollaboration.findUnique({ where: { scopeId_id: { scopeId, id: collaborationId } } });
     if (!root || root.scopeId !== scopeId || root.scopeKind !== 'TENANT' || root.id !== collaborationId
       || root.rootTaskId !== collaborationId || root.cancelRequestedAt || !root.activeGrantId || root.planRevision !== planRevision
-      || root.templateId !== AI_CRM_RENEWAL_TEMPLATE_V1.id || root.templateVersion !== AI_CRM_RENEWAL_TEMPLATE_V1.version
+      || root.templateId !== template.id || root.templateVersion !== template.version
       || !(root.expiresAt.getTime() > Date.now())) throw denied();
+    assertAiCollaborationTemplate(root, binding);
     const scope = await tx.aiScope.findFirst({ where: { id: scopeId, kind: 'TENANT', tenantId, workspaceId: null }, select: { id: true } });
     const dispatch = await tx.aiCollaborationDispatch.findUnique({ where: {
       scopeId_collaborationId_nodeId: { scopeId, collaborationId, nodeId }
@@ -483,7 +506,7 @@ export function createPublicAiCollaborationWorker(input: WorkerInput) {
       observe: read => db.$transaction(read, options)
     });
     try {
-      const collaboration = createPublicAiCollaborationPersistence({ db, transactions, authority, assertDataAvailable, assertNodeInput });
+      const collaboration = persistence(authority);
       const claim = await collaboration.claimDispatch({ collaborationId, nodeId, planRevision,
         expectedRevision, expectedFence, holderId, leaseExpiresAt, newWorkOnly: true });
       if (claim.purpose !== 'new_work' || claim.taskId !== taskId || claim.dispatchKey !== dispatchKey) throw denied();
