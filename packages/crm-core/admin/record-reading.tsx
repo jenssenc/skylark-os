@@ -1,5 +1,5 @@
 /** 本人工作与客户详情共用的短期观察。各来源独立核对，不保留过期或失败前的数据。 */
-import type { ReactNode } from "react";
+import { useLayoutEffect, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import type { z } from "zod";
 import { ORIGINAL_TASK_DETAIL_READ_WINDOW_MS, useCorePageHost, useCoreRequest, useLocale, useOriginalTaskReadExpiry } from "@rental-os/platform-admin/core";
@@ -23,8 +23,8 @@ export function useLabels() {
       timeStyle: timeZone ? "long" : "short", ...(timeZone ? { timeZone } : {}) }) };
 }
 
-export function Reading<T>({ title, path, body, method = "post", schema, children, filters, scope, matches, unavailable }: {
-  scope?: string; matches?(data: T): boolean; unavailable?: ReactNode;
+export function Reading<T>({ title, path, body, method = "post", schema, children, filters, scope, matches, unavailable, onUnavailable }: {
+  scope?: string; matches?(data: T): boolean; unavailable?: ReactNode; onUnavailable?(): void;
   title: string; path: string; body?: object; method?: "post" | "get";
   schema: z.ZodType<T>; children(data: T): ReactNode; filters?: ReactNode;
 }) {
@@ -39,6 +39,8 @@ export function Reading<T>({ title, path, body, method = "post", schema, childre
   const deadline = query.data?.deadline ?? Infinity;
   const reload = () => query.refetch();
   useOriginalTaskReadExpiry(deadline, () => { if (visible() && query.isSuccess && !query.isFetching) void reload(); });
+  // 依赖本次选择的页面可先撤下旧观察，再由独立来源重读。失败仍沿原错误分支展示。
+  useLayoutEffect(() => { if (query.error) onUnavailable?.(); }, [query.error, onUnavailable]);
   return <section className="crm-uxd-card" aria-label={title}>
     <div className="crm-followup-head"><h2 className="crm-uxd-card-title">{title}</h2>
       <Button onClick={reload} disabled={query.isFetching}>{text("重新核对", "Recheck")}</Button></div>

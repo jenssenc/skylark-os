@@ -1,6 +1,6 @@
 /** 从当前客户或原事项分别核对业务与时间。每条来源独立刷新和撤下，
  * 同一项目、批次或区段及设备的正式关系未核明前，不拼单、不计算跨来源时间差。 */
-import { useState, useSyncExternalStore } from "react";
+import { useCallback, useLayoutEffect, useState, useSyncExternalStore } from "react";
 import { corePageKey, resolveCorePageLocation } from "@rental-os/core-contracts";
 import { Alert, Button, CorePage, useCorePageHost, useCoreSession } from "@rental-os/platform-admin/core";
 import { useAdminSession } from "@rental-os/platform-admin/runtime";
@@ -29,17 +29,21 @@ function ContractTiming({ row }: { row: Pick<Summary, "orderRevision" | "contrac
       "These are source requirements and contract commitments. A current arrival estimate is not connected to CRM. Review it in the source business. A signature covers its batch. The business time zone is not provided, so source times are shown in UTC.")}</p>
   </>;
 }
-function TransportLinks({ source, details = false }: { source: Pick<Contract, "enterpriseId" | "orderId">; details?: boolean }) {
+function TransportLinks({ source, details = false }: { source?: Pick<Contract, "enterpriseId" | "orderId">; details?: boolean }) {
   const { text } = useLabels(), host = useCorePageHost(), cores = useCoreSession();
-  const { enterpriseId, orderId } = source;
   const link = (pageId: string, params: Record<string, string>, title: string) => {
-    const target = host.pages.get(corePageKey("multimodal", pageId));
-    const canRead = () => target && cores.canAccess("multimodal", target.definition.permissions);
+    const key = corePageKey("multimodal", pageId), target = host.pages.get(key);
+    const canRead = () => target && host.pages.get(key) === target && host.canAccess("multimodal", target.definition.permissions)
+      && cores.canAccess("multimodal", target.definition.permissions);
     if (!canRead()) return null;
     return <Button type="link" onClick={() => {
       if (visible() && canRead()) host.navigate(resolveCorePageLocation(host.pages, { coreId: "multimodal", pageId, params }));
     }}>{title}</Button>;
   };
+  if (!source) return <div className="crm-uxd-row-actions">
+    {link("orders", {}, text("打开 MM 原合同入口", "Open original MM contracts"))}
+  </div>;
+  const { enterpriseId, orderId } = source;
   return <div className="crm-uxd-row-actions">
     {details ? link("exceptions-order", { enterpriseId, orderId, side: "owner" }, text("核对签收与异常", "Review deliveries and incidents"))
       : link("orders-detail", { enterpriseId, kind: "order", recordId: orderId }, text("查看运输合同", "View contract"))}
@@ -78,46 +82,66 @@ function TransportStatus({ summary: row }: { summary: Summary }) {
     <TransportLinks source={row} details />
   </div>;
 }
+function ContractSelection({ contracts, selection, onLost }: { contracts: readonly Contract[]; selection?: string; onLost(): void }) {
+  // 原行退出获权窗口后清除选择，之后名单恢复时仍须本人重新选入。
+  const missing = selection !== undefined && !contracts.some(row => row.selection === selection);
+  useLayoutEffect(() => { if (missing) onLost(); }, [missing, onLost]);
+  return null;
+}
 function Transport({ customer, scope }: Source) {
   const { text, time } = useLabels(), [selection, setSelection] = useState<string>();
-  return <Reading title={text("运输合同", "Transport contracts")} scope={scope} path={"/customers/" + customer.id + "/transport-review"}
-    body={{ expectedRevision: customer.revision }} schema={CrmTransportReviewSchema}
-    matches={data => data.customerId === customer.id && data.revision === customer.revision && data.selected === null}
-    unavailable={<p role="status">{text("无法核实当前合同。请检查客户关联、合同版本和运输读权。", "Check the customer link, contract revision and transport access.")}</p>}>
-    {data => <>
-      <p className="crm-uxd-note">{text("观察时间", "Observed")} · {time(data.observedAt, "UTC")} · UTC · {data.coverage === "partial" ? text("仅部分可核实合同", "Partial contract coverage")
-        : text("已关联且有权查看的确认合同", "Linked and accessible confirmed contracts")}</p>
-      {!data.contracts.length && <p>{text("本次未读到可核对的合同，不能据此判断客户已停止发运。", "No contract was available. Shipping activity remains unknown.")}</p>}
-      <p className="crm-uxd-note">{text("当前名单没有可比期间和全部发运覆盖，销售沉默不能证明客户停运或成交恢复。",
-        "This list does not cover comparable periods or all shipments. Sales silence does not establish a shipping halt or resumed trade.")}</p>
-      {selection && !data.contracts.some(row => row.selection === selection) && <p role="status">
-        {text("原合同选择已失效，请按当前名单重新选择。", "The previous selection is no longer valid. Choose from the current list.")}</p>}
-      {data.contracts.map(row => <article className="crm-followup-item" key={row.selection}>
-        <div className="crm-followup-head"><strong>{row.internalNumber} · v{row.orderRevision}</strong>
-          <Button onClick={() => setSelection(value => value === row.selection ? undefined : row.selection)}>
-            {selection === row.selection ? text("收起履约", "Hide fulfilment") : text("核对履约", "Review fulfilment")}</Button></div>
-        <span>{text("客户确认合同", "Contract accepted")} · {time(row.acceptedAt, "UTC")} · UTC</span>
-        <ContractTiming row={row} />
-        <TransportLinks source={row} />
-        {selection === row.selection && <Reading key={row.selection} title={text("所选合同履约", "Selected contract fulfilment")}
-          scope={scope} path={"/customers/" + customer.id + "/transport-review"}
-          body={{ expectedRevision: customer.revision, selection }} schema={CrmTransportReviewSchema}
-          matches={detail => detail.customerId === customer.id && detail.revision === customer.revision
-            && detail.selected?.selection === row.selection && detail.selected.enterpriseId === row.enterpriseId
-            && detail.selected.orderId === row.orderId && detail.selected.orderRevision === row.orderRevision
-            && detail.selected.acceptedAt === row.acceptedAt && detail.contracts.filter(item => item.selection === row.selection
-              && item.enterpriseId === row.enterpriseId && item.orderId === row.orderId && item.orderRevision === row.orderRevision
-              && item.acceptedAt === row.acceptedAt).length === 1}
-          unavailable={<p role="status">{text("履约依据暂不可核实或读权已变化。合同名单仍单独核权，请返回原单或重新选择。",
-            "Fulfilment is unavailable or access has changed. The contract list is checked separately. Open the original order or choose again.")}</p>}>
-          {detail => detail.selected && <>
-            <p>{text("履约观察时间", "Fulfilment observed")} · {time(detail.observedAt, "UTC")} · UTC</p>
-            <TransportStatus summary={detail.selected} />
-          </>}
-        </Reading>}
-      </article>)}
-    </>}
-  </Reading>;
+  const [listVersion, setListVersion] = useState(0), [failed, setFailed] = useState(false);
+  const reset = useCallback(() => { setSelection(undefined); setListVersion(value => value + 1); }, []);
+  const forget = useCallback(() => { setSelection(undefined); setFailed(true); }, []);
+  const invalidate = useCallback(() => { forget(); setListVersion(value => value + 1); }, [forget]);
+  return <div className="crm-uxd-stack">
+    <div className="crm-uxd-row-actions">
+      <TransportLinks />
+      <Button onClick={() => { if (visible()) { setFailed(false); reset(); } }}>{text("重新选择合同", "Choose a contract again")}</Button>
+    </div>
+    {failed && <p role="status">{text("当前无法沿用原合同选择。请按当前名单重新选择，或在已获权的原合同入口核实。其他来源与答复期限分别保留。",
+      "The previous contract selection cannot be reused. Choose from the current list or review authorized original contracts. Other sources and reply commitments remain independent.")}</p>}
+    <Reading key={listVersion} title={text("运输合同", "Transport contracts")} scope={JSON.stringify([scope, listVersion])} path={"/customers/" + customer.id + "/transport-review"}
+      body={{ expectedRevision: customer.revision }} schema={CrmTransportReviewSchema}
+      onUnavailable={forget}
+      matches={data => data.customerId === customer.id && data.revision === customer.revision && data.selected === null}
+      unavailable={<p role="status">{text("无法核实名单，依赖名单的选择已关闭。请重新核对客户关联、合同版本和运输读权。已获权的原合同入口独立保留，不输入或猜测单号。",
+        "The contract list is unavailable and list-based selection is closed. Recheck the customer link, contract revision and access. Authorized original-contract entries remain independent. Do not enter or guess contract numbers.")}</p>}>
+      {data => <>
+        <ContractSelection contracts={data.contracts} selection={selection} onLost={forget} />
+        <p className="crm-uxd-note">{text("观察时间", "Observed")} · {time(data.observedAt, "UTC")} · UTC · {data.coverage === "partial" ? text("仅部分可核实合同", "Partial contract coverage")
+          : text("已关联且有权查看的确认合同", "Linked and accessible confirmed contracts")}</p>
+        {!data.contracts.length && <p>{text("本次未读到可核对的合同，不能据此判断客户已停止发运。", "No contract was available. Shipping activity remains unknown.")}</p>}
+        <p className="crm-uxd-note">{text("当前名单没有可比期间和全部发运覆盖，销售沉默不能证明客户停运或成交恢复。",
+          "This list does not cover comparable periods or all shipments. Sales silence does not establish a shipping halt or resumed trade.")}</p>
+        {data.contracts.map(row => <article className="crm-followup-item" key={row.selection}>
+          <div className="crm-followup-head"><strong>{row.internalNumber} · v{row.orderRevision}</strong>
+            <Button onClick={() => { if (visible()) { setFailed(false); setSelection(value => value === row.selection ? undefined : row.selection); } }}>
+              {selection === row.selection ? text("收起履约", "Hide fulfilment") : text("核对履约", "Review fulfilment")}</Button></div>
+          <span>{text("客户确认合同", "Contract accepted")} · {time(row.acceptedAt, "UTC")} · UTC</span>
+          <ContractTiming row={row} />
+          <TransportLinks source={row} />
+          {selection === row.selection && <Reading key={row.selection} title={text("所选合同履约", "Selected contract fulfilment")}
+            scope={JSON.stringify([scope, listVersion])} path={"/customers/" + customer.id + "/transport-review"}
+            body={{ expectedRevision: customer.revision, selection }} schema={CrmTransportReviewSchema}
+            onUnavailable={invalidate}
+            matches={detail => detail.customerId === customer.id && detail.revision === customer.revision
+              && detail.selected?.selection === row.selection && detail.selected.enterpriseId === row.enterpriseId
+              && detail.selected.orderId === row.orderId && detail.selected.orderRevision === row.orderRevision
+              && detail.selected.acceptedAt === row.acceptedAt && detail.contracts.filter(item => item.selection === row.selection
+                && item.enterpriseId === row.enterpriseId && item.orderId === row.orderId && item.orderRevision === row.orderRevision
+                && item.acceptedAt === row.acceptedAt).length === 1}
+            unavailable={<p role="status">{text("履约依据暂不可核实或读权已变化。合同名单仍单独核权，请返回原单或重新选择。",
+              "Fulfilment is unavailable or access has changed. The contract list is checked separately. Open the original order or choose again.")}</p>}>
+            {detail => detail.selected && <>
+              <p>{text("履约观察时间", "Fulfilment observed")} · {time(detail.observedAt, "UTC")} · UTC</p>
+              <TransportStatus summary={detail.selected} />
+            </>}
+          </Reading>}
+        </article>)}
+      </>}
+    </Reading>
+  </div>;
 }
 function Rental({ customer, scope }: Source) {
   const { text, time } = useLabels();
