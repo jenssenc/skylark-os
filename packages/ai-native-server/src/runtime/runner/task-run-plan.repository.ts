@@ -184,9 +184,17 @@ type PreparationReads = {
   plan(task: AiTaskRunnerTaskMetadata, lease: AiTaskRunnerLease, native: Tx): Promise<AiTaskRunnerPlan>;
   origin(plan: AiTaskRunnerPlan, lease: AiTaskRunnerLease, native: Tx): Promise<AiTaskRunnerPlan>;
 };
-const planReaders = new WeakMap<object, { database: object; boundary: object; read: PlanRead; accounting: PlanRead; preparation: PreparationReads }>();
+const planReaders = new WeakMap<object, { database: object; boundary: object; read: PlanRead; accounting: PlanRead;
+  preparation: PreparationReads; version: TaskRunPlanRepository['resolveVersion'] }>();
 const planReadTokens = new WeakMap<object, { repository: object; read: PlanRead; accounting: PlanRead }>();
 const preparationTokens = new WeakMap<object, { repository: object; participant: object; reads: PreparationReads }>();
+
+/** 岗位派发只关联同一数据库和原事务边界上的执行版本。保留 resolveVersion 的完整复权和当前 Run 检查。 */
+export function originalTaskRunVersionReader(repository: object, database: object, boundary: object) {
+  const registered = planReaders.get(repository);
+  if (!registered || registered.database !== database || registered.boundary !== boundary) throw unavailable();
+  return registered.version;
+}
 
 /** Only the strict factory issues an opaque participant for this exact original
  * repository. No method name, subclass, request flag or arbitrary callback opts in. */
@@ -240,7 +248,7 @@ export class TaskRunPlanRepository<Database extends Db = Db> {
     // An external control-origin callback retains the complete legacy route.
     if (new.target === TaskRunPlanRepository && nativeScope && !controlResourceOrigin
       && isStrictAiTaskTransactionBoundary(transactions))
-      planReaders.set(this, { database: db, boundary: transactions, read: this.readWorkPlan.bind(this),
+      planReaders.set(this, { database: db, boundary: transactions, version: this.resolveVersion.bind(this), read: this.readWorkPlan.bind(this),
         accounting: this.readAccountingPlan.bind(this), preparation: Object.freeze({
         start: this.readPreparationStart.bind(this), plan: this.readPreparationPlan.bind(this),
         origin: this.readPreparationWorkOrigin.bind(this)

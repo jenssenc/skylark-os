@@ -2,7 +2,7 @@
  * plans, session-bound grants and dispatch identity, while Task/Run/Step retain
  * execution facts. A dispatch row never proves a model or business result. */
 import type { Prisma, PrismaClient } from '@prisma/client';
-import type { AiTaskRunnerLease } from '@rental-os/platform-server/ai-runtime';
+import type { AiTaskRunnerLease, AiTaskRunnerTaskMetadata } from '@rental-os/platform-server/ai-runtime';
 import { aiTaskAccessFromContext } from './runtime/task-owner-access';
 import { holdStoppedSuccessorOn } from './runtime/task-persistence.repository';
 import { holdIdleTaskRun, releaseIdleTaskRun, retireExpiredLease, lockTaskTransition, recordTaskTransition,
@@ -17,9 +17,10 @@ import { AI_CRM_RENEWAL_TEMPLATE_V1, identifyAiCollaborationCreation, prepareAiC
   aiCollaborationGrantPurpose, aiCollaborationTemplateIdentity, assertAiCollaborationTemplate,
   prepareInstalledAiCollaborationPlan, verifyAiCollaborationRootTask, type AiCollaborationBinding,
   type AiCollaborationStoredPlan, type AiInstalledCollaborationPlan } from './collaboration-plan';
-import { isAiPlanGraphSuccessor, type AiGoalAssignmentDraft, type AiGoalPlanDraft } from '@rental-os/platform-contracts/ai-goal-plan';
+import { isAiPlanGraphSuccessor, type AiGoalAssignmentDraft, type AiGoalPlanDraft,
+  type AiTaskPlanVersionDraft } from '@rental-os/platform-contracts/ai-goal-plan';
 import { AI_TASK_PLAN_OBSERVATION_LIMITS } from '@rental-os/platform-contracts/ai-task-plan';
-import { aiTaskRunPlanSchema } from './runtime/runner/task-run-plan.repository';
+import { aiTaskRunPlanSchema, originalTaskRunVersionReader, type TaskRunPlanRepository } from './runtime/runner/task-run-plan.repository';
 import { aiStepActionId } from './runtime/task-step-registration.repository';
 import { aiTaskAssignmentCreationKey } from './runtime/task-creation-persistence.repository';
 import { aiPersistenceScopeColumns } from './runtime/persistence-scope';
@@ -31,7 +32,8 @@ import { createGuiTakeoverFenceCoordinator, createPrismaGuiFenceStore, type GuiB
 import { parseAiCollaborationPolicy, parseInstalledAiCollaborationPolicy, readAiCollaborationPolicySnapshot,
   assertAiCollaborationPolicyPlan, collaborationQueueDeadline } from './collaboration-policy';
 import { isStoppedRunAccountedOn } from './collaboration-resource-budget';
-import { isStrictAiTaskTransactionBoundary, type AiTaskTransactionBoundary, type AiTaskTransactionReference } from './task-transactions';
+import { isStrictAiTaskTransactionBoundary, withRequiredHeldAiTaskTransaction,
+  type AiTaskTransactionBoundary, type AiTaskTransactionReference } from './task-transactions';
 
 type Tx = Prisma.TransactionClient;
 type Bound = Awaited<ReturnType<ReturnType<typeof createPublicTenantTaskAuthority>['bind']>>;
@@ -72,7 +74,7 @@ export const aiCollaborationWorkerWakeup = dispatchClaim.omit({ reconcile: true,
 }).strict();
 const approvedVersion = z.object({ proposalId: id, proposalRevision: uint, reviewedPayloadHash: nodeInput.shape.inputHash }).strict();
 const interruptedApproval = mutation.extend({ taskRevision: uint, runId: id, runRevision: uint, approval: approvedVersion });
-const dispatchLease = z.object({ collaborationId: id, nodeId: z.string().min(1).max(64), taskId: id, reconcile: originalRun.optional(),
+const dispatchLease = z.object({ collaborationId: id, nodeId: z.string().min(1).max(64), taskId: id, planRevision: uint, reconcile: originalRun.optional(),
   dispatchKey: key, fence, holderId: key, leaseExpiresAt: z.date(), purpose: z.enum(['new_work', 'original_only']) }).strict();
 const renewCommand = mutation.extend({ operationKey: key, creationOperationKey: key }).strict();
 const denied = () => new AiTaskRepositoryError('AI_ACCESS_DENIED');
@@ -369,6 +371,7 @@ function persistence<Plan extends AiCollaborationStoredPlan>(input: PersistenceI
       || dispatch.dispatchKey !== node.dispatchKey) throw conflict();
     const child = await locate(tx, dispatch.taskId, purpose === 'work' ? 'transition_task' : 'read_metadata');
     assertTaskInput(row, node, source, child.task);
+    return child;
   }
 
   // 岗位修订只定位派发输入。执行修订从调用方指明的原 Run 逐版核回，
@@ -730,13 +733,16 @@ function persistence<Plan extends AiCollaborationStoredPlan>(input: PersistenceI
           scopeId_callId: { scopeId: row.scopeId, callId: reference.callId } }, select: { taskId: true } }))?.taskId : undefined;
     if (taskId !== original.taskId) throw denied();
     if (lease.purpose === 'new_work') {
+      if (binding && lease.planRevision !== row.planRevision) throw conflict();
       const grant = await currentGrant(tx, row);
       if (original.grantId !== grant.id) throw denied();
       const plan = await planOn(tx, row), node = plan?.nodes.find(node => node.nodeId === original.nodeId);
-      if (!node || node.dispatchKey !== original.dispatchKey) throw conflict();
-      await verifyDispatchInput(tx, row, node, original);
+      if (!node || node.dispatchKey !== original.dispatchKey || original.planRevision < 1 || original.planRevision > row.planRevision) throw conflict();
+      const participant = await verifyDispatchInput(tx, row, node, original);
       if (await tx.aiRun.findFirst({ where: { scopeId: row.scopeId, taskId: original.taskId,
         AND: [{ leaseOwnerId: { not: null } }, { leaseOwnerId: { not: lease.holderId } }] }, select: { id: true } })) throw conflict();
+      return { participant, collaborationId: row.id, nodeId: node.nodeId, dispatchKey: node.dispatchKey,
+        dispatchPlanRevision: original.planRevision, collaborationPlanRevision: row.planRevision };
     } else {
       // Recovery custody does not permit ordinary model/business invocation.
       // The original Task policy must independently admit this read/release.
@@ -909,7 +915,30 @@ function persistence<Plan extends AiCollaborationStoredPlan>(input: PersistenceI
     },
     /** Used by the original Native participant before/after every child write;
      * the returned lease alone is neither business permission nor a Run lease. */
-    assertDispatchOn,
+    async assertDispatchOn(tx: Tx, value: unknown, reference: AiTaskTransactionReference) {
+      await assertDispatchOn(tx, value, reference);
+    },
+
+    /** 协作与执行独立修订。仅在原派发和 Run 同时有效时返回当前关联，不从岗位版本推断执行版本。 */
+    async resolveExecutionPlanOn(tx: Tx, claim: object, plans: Pick<TaskRunPlanRepository, 'resolveVersion'>,
+      metadata: AiTaskRunnerTaskMetadata, run: AiTaskRunnerLease, expected?: AiTaskPlanVersionDraft) {
+      const held = claims.get(claim), args = structuredClone({ metadata, run, expected });
+      if (!held || held.purpose !== 'new_work' || held.taskId !== args.metadata.taskId || args.run.taskId !== held.taskId
+        || args.run.holderId !== held.holderId || !(Date.parse(args.run.expiresAt) > clock().getTime())) throw denied();
+      const readVersion = originalTaskRunVersionReader(plans, db, transactions);
+      const ref = { kind: 'task' as const, taskId: held.taskId };
+      return withRequiredHeldAiTaskTransaction(transactions, tx, ref, async () => {
+        const current = await assertDispatchOn(tx, claim, ref);
+        if (!current || current.collaborationPlanRevision !== held.planRevision) throw conflict();
+        const { participant: { task, tenantId }, ...role } = current;
+        const { plan, version } = await readVersion(args.metadata, args.run, args.expected, tx);
+        const goal = plan.goalPlan?.goal;
+        if (!goal || goal.source.inputRef !== task.inputRef || goal.source.inputHash !== task.inputHash
+          || goal.source.inputRevision !== task.inputRevision || goal.frozenScope.tenantId !== tenantId
+          || goal.frozenScope.workspaceId !== null || held.leaseExpiresAt <= clock()) throw denied();
+        return { ...role, version };
+      });
+    },
     async control(value: unknown, verifyBasis: (tx: Tx, root: Readonly<Collaboration>) => Promise<void>) {
       const command = parse(control, value);
       return transact(command.collaborationId, async tx => {
@@ -1086,7 +1115,7 @@ function persistence<Plan extends AiCollaborationStoredPlan>(input: PersistenceI
             taskId: original.taskId, dispatchKey: original.dispatchKey, fence: String(nextFence), holderId: command.holderId,
             leaseExpiresAt: new Date(until), purpose, revision: replayed ? row.revision : row.revision + 1, replayed,
             ...(pendingCancellation && { pendingCancellation: true as const }) });
-          claims.set(value, parse(dispatchLease, { collaborationId: value.collaborationId, nodeId: value.nodeId,
+          claims.set(value, parse(dispatchLease, { collaborationId: value.collaborationId, nodeId: value.nodeId, planRevision: command.planRevision,
             taskId: value.taskId, dispatchKey: value.dispatchKey, fence: value.fence, holderId: value.holderId,
             leaseExpiresAt: new Date(until), purpose, reconcile: command.reconcile }));
           return value;

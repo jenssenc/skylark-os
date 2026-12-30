@@ -411,6 +411,9 @@ type WorkerInput = Pick<AccountAuthorityInput<'operator'>, 'entryPermission' | '
   & Pick<Parameters<typeof createPublicAiCollaborationPersistence>[0], 'db' | 'transactions'>
   & { identity: PlatformIdentityRepository };
 type WorkerClaim = Awaited<ReturnType<ReturnType<typeof createPublicAiCollaborationPersistence>['claimDispatch']>>;
+type ExecutionPlanReader = ReturnType<typeof createPublicAiCollaborationPersistence>['resolveExecutionPlanOn'];
+type WorkerPlanReader = ExecutionPlanReader extends (tx: Tx, claim: object, ...args: infer Args) => infer Result
+  ? (tx: Tx, ...args: Args) => Result : never;
 
 export function createPublicAiCollaborationWorker(input: WorkerInput & Pick<
   Parameters<typeof createPublicAiCollaborationPersistence>[0], 'assertNodeInput'>) {
@@ -432,7 +435,7 @@ export function createInstalledAiCollaborationWorker(input: WorkerInput & Pick<
  * 均复查原会话和同一次委托。原成员续接、改稿、审批决定与原账恢复仍走各自入口。 */
 function collaborationWorker(input: WorkerInput & { assertNodeInput: unknown }, binding: AiCollaborationBinding | undefined,
   persistence: (authority: Parameters<typeof createPublicAiCollaborationPersistence>[0]['authority']) =>
-    Pick<ReturnType<typeof createPublicAiCollaborationPersistence>, 'claimDispatch' | 'assertDispatchOn'>) {
+    Pick<ReturnType<typeof createPublicAiCollaborationPersistence>, 'claimDispatch' | 'assertDispatchOn' | 'resolveExecutionPlanOn'>) {
   const template = aiCollaborationTemplateIdentity(binding);
   const { db, transactions, assertDataAvailable, assertNodeInput, assertReference, assertTaskAction, entryPermission } = input;
   if (!isStrictAiTaskTransactionBoundary(transactions) || typeof db?.$transaction !== 'function'
@@ -464,6 +467,7 @@ function collaborationWorker(input: WorkerInput & { assertNodeInput: unknown }, 
 
   return Object.freeze({ async run<T>(value: WorkerWakeup, consume: (work: Readonly<{
     claim: WorkerClaim; transaction: AiTaskTransactionAuthority<Tx>;
+    resolveExecutionPlanOn: WorkerPlanReader;
     actions: { resolve(taskId: string, operation: Action): Promise<AiExecutionContext> };
     actionOn(tx: Tx, operation: Action): Promise<AiExecutionContext>;
   }>) => Promise<T>, signal?: AbortSignal) {
@@ -522,7 +526,11 @@ function collaborationWorker(input: WorkerInput & { assertNodeInput: unknown }, 
           transactions.withAiTaskTransaction(tx, { kind: 'task_control', taskId }, () => actionOn(tx, operation)), options));
       } });
       active();
-      return await consume(Object.freeze({ claim, transaction, actions, actionOn }));
+      const resolveExecutionPlanOn: WorkerPlanReader = (tx, ...args) => {
+        active();
+        return collaboration.resolveExecutionPlanOn(tx, claim, ...args);
+      };
+      return await consume(Object.freeze({ claim, transaction, actions, actionOn, resolveExecutionPlanOn }));
     } finally { authority.close(); }
   } });
 }

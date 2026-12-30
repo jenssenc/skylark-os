@@ -1,6 +1,6 @@
 # Zelo 公共 AI 服务端
 
-`@rental-os/ai-native-server/collaboration-plan` 按固定续租模板核对提案、依赖和原派发记录，生成受限的计划修订及原客户待办意图标识。默认单人协调，多角色模式只支持客户、租赁、政策知识三项分析。已派发或结果未明的节点保留原绑定。宿主必须核验当前权限、计划修订、原批准与业务收据，本模块不启动任务或创建待办。
+`@rental-os/ai-native-server/collaboration-plan` 按服务端选定的模板核对提案、依赖和原派发记录。首期续租模板保留客户、租赁、政策知识三项分析和原待办意图标识。已派发或结果未明的节点保留原绑定。宿主必须核验当前权限、计划修订、原批准与业务收据。
 
 <a id="agent-service-boundaries"></a>
 
@@ -165,7 +165,11 @@
 
 ### 协作计划与原 Task 核验
 
-`collaboration-plan` 发布固定续租模板、计划提议校验以及协作创建、节点派发和原待办意图的稳定键。服务端先选模板和单／多模式，再校验闭合的模型提议；同一计划内只有一个汇总负责人，专业节点最多三个角色，每角色最多一个补充节点。已知派发和结果待核的节点在修订时都保留原节点及依赖。
+首期续租模板仍用 `createPublicAiCollaborationPersistence` 和 `createPublicAiCollaborationWorker`。通用模板先由宿主从当前 Core 登记目录调用 `bindAiCollaborationTemplate(registrations, reference)`，将同一 `binding` 传入 `createInstalledAiCollaborationSettings`、`createInstalledAiCollaborationPersistence` 和 `createInstalledAiCollaborationWorker`。角色、依赖和补充次数来自固定版本，命令只提交所选岗位和代次。原政策快照保留完整用途，委托按模板引用和用途核对。
+
+在领取回调的原 Task 事务中用 `work.resolveExecutionPlanOn(tx, plans, metadata, run, expected?)` 读取岗位的执行版本。前台使用 `collaboration.resolveExecutionPlanOn(tx, claim, plans, metadata, run, expected?)`。`plans` 取同库、同一严格事务边界的 `createPublicAiTaskRunnerResources` 原仓储。持有者须同时持有本次领取和原执行租约；`expected` 是上次读到的 `version`。返回的 `dispatchPlanRevision` 是首次派发的协作修订，`collaborationPlanRevision` 是本次领取的协作修订，`version` 来自该 Task 当前生效的 Run。改稿后旧版本不能授权新工作，原账恢复仍按原键。
+
+两种模板都沿原 Task 资源和 Gateway 计量。`createPublicAiCollaborationBudgets` 按原政策绑定两类参加者；缺少模板依据、派发关联或计量接点时拒绝新占用。
 
 原租户 Task 权威提供两个服务端同事务参加者。`prepareCollaborationPlanOn` 要求拥有该 Native 的原主体授权，核对负责人 Task 及已关联的专业 Task 是否属于同一真实 tenant AI scope、同一原发起成员、固定场景及预期创建键。持久化消费者须在同一事务以当前修订与领取竞争，并从原存储读取既有计划与所有可能派发记录。`observeCollaborationGrantSourceOn` 提供原会话引用和受限期限候选，供后续单次委托存储使用。候选期限取已确认任务期限、访问授权、数据库会话和原动作政策中最早的一项。
 
