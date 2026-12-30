@@ -15,6 +15,37 @@ const notificationId = z.string().regex(/^automation_[a-f0-9]{64}$(?![\s\S])/);
 export const PersonalInboxPageSchema = z.object({ rows: z.array(z.object({ id: notificationId,
   title: z.string().min(1).max(100), text: z.string().min(1).max(1000), sentAt: z.string().datetime({ precision: 3 }) }).strict()).max(50),
   nextCursor: notificationId.nullable() }).strict();
+
+export const PersonalInboxOperationIdSchema = z.string().uuid().regex(/^[a-f0-9-]+$(?![\s\S])/);
+export const PersonalInboxCursorSchema = z.object({ sentAt: z.string().datetime({ precision: 3 }), id: notificationId }).strict();
+export const PersonalInboxStateSchema = z.object({ id: notificationId, read: z.boolean(), archived: z.boolean(),
+  revision: z.number().int().min(0).max(2_000_000_000) }).strict();
+export const PersonalInboxQuerySchema = z.object({ view: z.enum(["inbox", "unread", "archived"]),
+  cursor: PersonalInboxCursorSchema.optional() }).strict();
+export const PersonalInboxStatePageSchema = z.object({ rows: z.array(PersonalInboxPageSchema.shape.rows.element.extend(PersonalInboxStateSchema.shape)).max(50),
+  nextCursor: PersonalInboxCursorSchema.nullable() }).strict();
+export const PersonalInboxCommandSchema = z.object({ operationId: PersonalInboxOperationIdSchema, notificationId,
+  expectedRevision: z.number().int().min(0).max(1_999_999_999), action: z.enum(["read", "unread", "archive", "restore"]) }).strict();
+export const PersonalInboxReceiptSchema = PersonalInboxCommandSchema.extend({ outcome: z.enum(["applied", "conflict", "stopped"]),
+  state: PersonalInboxStateSchema.nullable(), recordedAt: z.string().datetime({ precision: 3 }) }).strict();
+export const PersonalInboxResultSchema = z.union([
+  z.object({ status: z.literal("observed"), receipt: PersonalInboxReceiptSchema }).strict(),
+  z.object({ status: z.literal("not_observed"), operationId: PersonalInboxOperationIdSchema }).strict()
+]);
+export type PersonalInboxQuery = z.infer<typeof PersonalInboxQuerySchema>;
+export type PersonalInboxCommand = z.infer<typeof PersonalInboxCommandSchema>;
+export type PersonalInboxReceipt = z.infer<typeof PersonalInboxReceiptSchema>;
+
+/** 只认原命令的结果；冲突和停止不承载当前状态。服务端核原账与客户端释放原引用共用。 */
+export function matchesPersonalInboxReceipt(receipt: PersonalInboxReceipt, original: PersonalInboxCommand | string): boolean {
+  const { state, action, expectedRevision, operationId, notificationId } = receipt;
+  if (typeof original === "string" ? operationId !== original : operationId !== original.operationId || notificationId !== original.notificationId
+    || action !== original.action || expectedRevision !== original.expectedRevision) return false;
+  if (receipt.outcome !== "applied") return state === null;
+  return !!state && state.id === notificationId && state.revision === expectedRevision + 1
+    && (action === "read" || action === "unread" ? state.read === (action === "read") : state.archived === (action === "archive"));
+}
+
 export const AUTOMATION_REQUEST_SCHEMAS = {
   Definition: AutomationRuleDefinitionSchema,
   Create: z.object({ definition: AutomationRuleDefinitionSchema }).strict(),

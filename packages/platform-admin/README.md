@@ -34,6 +34,8 @@
 
 在同源 API 已装配[本人通知](../platform-server/src/modules/automation/README.md)时，从 `@rental-os/platform-admin/notifications` 选装 [PersonalInboxPage](src/features/notifications/PersonalInboxPage.tsx) 到 `personalInboxPage`。共享导航和“通知与审批”向已验证租户成员提供入口，无需自动化管理权。零 Core 时铃铛直达，已有业务消息时保留弹层、原计数与动作，另提供本人页入口。读取失败、换身份或复权期间撤下旧正文。
 
+该页需同版[处理接口](../platform-server/src/modules/automation/README.md#本人通知处理)和平台数据 `0.2.1`。页面用服务端修订处理已读、未读、归档和移回；[待核操作](src/features/notifications/usePersonalInboxActions.ts)按租户、成员复用浏览器原引用锁，只保留不含正文的命令。浏览器无法安全保存引用时仍可读，不能发起新处理。写入不自动重试；失应答后核对或停止原操作，确认收据后重读列表。
+
 仅登记 `automationPage` 的宿主仍由有管理权限的成员从工作台访问原自动化收件箱。两处均未登记时不提供平台通知入口。
 
 开发宿主更换公共应用实例时先调用旧应用的 `dispose()` 释放 Router 监听，再用同一 React root 渲染；会话由宿主单独持有。上下文读取或刷新遇到网络/5xx 时进入未验证重试态，不把暂时不可用当作撤销；只有原身份运输明确拒绝刷新或用户退出才清理凭据。

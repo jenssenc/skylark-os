@@ -17,7 +17,11 @@
 
 ## 工作台与平台通知
 
-默认公共 App 选装[我的通知](../../packages/platform-admin/src/features/notifications/PersonalInboxPage.tsx)。已验证的租户成员从“我的工作”、工作台的“通知与审批”或顶栏铃铛进入 `/work/notifications`。页面只读自己已送达、目前仍有权查看的站内通知。没有可见项的页也可能有下一页。读取失败请重试，失权后旧正文不再显示。
+默认公共 App 选装[我的通知](../../packages/platform-admin/src/features/notifications/PersonalInboxPage.tsx)。已验证的租户成员从“我的工作”、工作台的“通知与审批”或顶栏铃铛进入 `/work/notifications`。页面只展示已送达本人、目前仍有权查看的站内通知。没有可见项的页也可能有下一页。读取失败请重试，失权后旧正文不再显示。
+
+可以筛选收件箱、未读和已归档。标为已读或未读不会改变归档状态，移回收件箱也不会重置已读。另一台设备已修改时，请按最新状态重新处理。
+
+提交后没有收到结果，请用同一账号在原浏览器重新打开“我的通知”，选择“核对原结果”。尚未确认时可继续核对，或选“停止待核操作”阻止晚到的请求。停止不会撤销已经保存的更改。请保留浏览器中的原操作引用，避免重复办理。
 
 未开通 Core 的成员仍可访问本人资料、外观和安全设置。已选装业务消息时，铃铛保留原消息和计数，弹层底部另有“我的通知”。管理人员仍可凭 `system:integration:manage` 在[自动化页面](../../packages/platform-admin/src/features/automation/README.md)核对执行详情。查看通知不会启动派发。
 
