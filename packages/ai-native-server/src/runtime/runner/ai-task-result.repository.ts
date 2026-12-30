@@ -4,6 +4,7 @@ import { z } from 'zod';
 import { AI_TASK_DRAFT_VERSION, AI_TEXT_MODEL_STEP_CODE, AI_TOOL_DRAFT_VERSION } from '@rental-os/platform-contracts/ai-task';
 import { requestFingerprint } from '@rental-os/platform-contracts/request-fingerprint';
 import { AiTaskRepositoryError, type TaskPersistenceRepository } from '../task-persistence.repository';
+import { isAiCollaborationScene } from '../../collaboration-plan';
 import { taskModelInputBindingSchema } from '../model-input/task-model-input-binding';
 
 const id = z.string().min(1).max(191).regex(/^[A-Za-z0-9][A-Za-z0-9._:-]*$/u);
@@ -151,7 +152,7 @@ export class AiTaskResultRepository {
       projection = await this.db.$transaction(async tx => {
         const task = await tx.aiTask.findFirst({ where: initial.where, select: taskSelect });
         if (!task || task.id !== input.taskId || task.contractVersion !== AI_TASK_DRAFT_VERSION) throw new AiTaskRepositoryError('AI_RESOURCE_UNAVAILABLE');
-        if (task.sceneCode === 'crm-customer-renewal' || this.sources !== undefined) sourceTask = task;
+        if (isAiCollaborationScene(task.sceneCode) || this.sources !== undefined) sourceTask = task;
         const artifact = await tx.aiTaskResultArtifact.findFirst({ where: { scopeId: task.scopeId, taskId: task.id, id: input.resultId }, select: artifactSelect });
         if (!artifact || artifact.scopeId !== task.scopeId || artifact.taskId !== task.id) throw new AiTaskRepositoryError('AI_RESOURCE_UNAVAILABLE');
         const step = await tx.aiStep.findFirst({ where: { scopeId: task.scopeId, taskId: task.id, id: artifact.stepId }, select: stepSelect });
@@ -211,10 +212,11 @@ export class AiTaskResultRepository {
 
   private async revalidateSources(source: SourceTask, access: ResultAccess, results: readonly AiTaskResultProjection[]) {
     const bodies = results.filter(result => result.payload !== null);
-    const renewal = source.sceneCode === 'crm-customer-renewal';
-    if (!bodies.length || !renewal && this.sources === undefined) return;
+    const collaboration = isAiCollaborationScene(source.sceneCode);
+    if (!bodies.length || !collaboration && this.sources === undefined) return;
     const revalidate = this.sources?.revalidateOn?.bind(this.sources);
-    if (renewal && source.sceneVersion !== '1' || !revalidate) throw new AiTaskRepositoryError('AI_RESOURCE_UNAVAILABLE');
+    if (!revalidate || collaboration && source.sceneVersion !== (source.sceneCode === 'crm-customer-renewal' ? '1' : '2'))
+      throw new AiTaskRepositoryError('AI_RESOURCE_UNAVAILABLE');
     try {
       // A batch must revalidate all dependencies after its last result read.
       // No payload is delivered until this bounded current-source pass finishes.

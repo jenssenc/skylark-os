@@ -11,6 +11,7 @@
     "src/approval-persistence.ts",
     "src/collaboration-plan.ts",
     "src/collaboration-persistence.ts",
+    "src/collaboration-sources.ts",
     "src/collaboration-resource-budget.ts",
     "src/collaboration-model-budget.ts",
     "src/collaboration-policy.ts",

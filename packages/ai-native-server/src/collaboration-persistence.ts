@@ -12,6 +12,9 @@ import { AI_COLLABORATION_PLAN_VERSION, AI_COLLABORATION_PLAN_V2,
 import { AI_TEXT_MODEL_STEP_CODE, AI_TOOL_DRAFT_VERSION, type AiStepStatusDraft } from '@rental-os/platform-contracts/ai-task';
 import { requestFingerprint } from '@rental-os/platform-contracts/request-fingerprint';
 import { z } from 'zod';
+import { createInstalledAiCollaborationSources, type AiCollaborationSourcePorts } from './collaboration-sources';
+export { createInstalledAiCollaborationSources, pendingAiCollaborationInput, aiCollaborationSourceManifest,
+  type AiCollaborationSourcePorts, type AiCollaborationSourceParticipant, type AiCollaborationSourceManifest } from './collaboration-sources';
 import type { createPublicTenantTaskAuthority } from './public-tenant-task-authority';
 import { AI_CRM_RENEWAL_TEMPLATE_V1, identifyAiCollaborationCreation, prepareAiCollaborationPlan,
   aiCollaborationGrantPurpose, aiCollaborationTemplateIdentity, assertAiCollaborationTemplate,
@@ -146,16 +149,19 @@ export function createPublicAiCollaborationPersistence(input: PersistenceInput<A
 /** 对已装模板使用同一原任务事务、授权、计划修订与派发围栏。装配由宿主传入，不能由命令选择。 */
 export function createInstalledAiCollaborationPersistence(input: PersistenceInput<AiInstalledCollaborationPlan> & {
   binding: AiCollaborationBinding;
+  sources: AiCollaborationSourcePorts;
 }) {
   const { binding } = input;
-  if (!binding) throw unavailable();
-  return persistence<AiInstalledCollaborationPlan>(input, binding, args => prepareInstalledAiCollaborationPlan({ ...args, binding }));
+  if (!binding || !input.sources) throw unavailable();
+  const sources = createInstalledAiCollaborationSources({ ...input.sources, binding, authority: input.authority });
+  return Object.freeze({ ...persistence<AiInstalledCollaborationPlan>(input, binding,
+    args => prepareInstalledAiCollaborationPlan({ ...args, binding }), sources), sources });
 }
 
 function persistence<Plan extends AiCollaborationStoredPlan>(input: PersistenceInput<Plan>, binding: AiCollaborationBinding | undefined,
   prepare: (args: Omit<Parameters<typeof prepareInstalledAiCollaborationPlan>[0], 'binding' | 'currentPlan'> & {
     currentPlan: Plan | null;
-  }) => Plan) {
+  }) => Plan, sources?: ReturnType<typeof createInstalledAiCollaborationSources>) {
   const template = aiCollaborationTemplateIdentity(binding);
   const parsePolicy = (value: unknown) => binding ? parseInstalledAiCollaborationPolicy(value, binding) : parseAiCollaborationPolicy(value);
   const { db, authority, transactions } = input, clock = input.clock ?? (() => new Date());
@@ -254,6 +260,14 @@ function persistence<Plan extends AiCollaborationStoredPlan>(input: PersistenceI
     return content;
   }
 
+  async function checkInput(tx: Tx, row: Collaboration, plan: Plan, node: Plan['nodes'][number], source: NodeInput,
+    phase: 'plan' | 'handoff' | 'claim' | 'read' | 'recover') {
+    await input.assertNodeInput(tx, row, node, source);
+    if (!sources) return;
+    if (!('template' in plan) || !('reference' in node)) throw denied();
+    await sources.assertNodeOn(tx, { root: row, plan, node, input: source, phase });
+  }
+
   async function savePlanOn(tx: Tx, row: Collaboration, plan: Plan, requestHash: string,
     inputs: ReadonlyMap<string, NodeInput>) {
     assertAiCollaborationPolicyPlan(readAiCollaborationPolicySnapshot(row), plan);
@@ -261,7 +275,7 @@ function persistence<Plan extends AiCollaborationStoredPlan>(input: PersistenceI
     for (const node of plan.nodes) {
       const source = inputs.get(node.nodeId);
       if (!source) throw new AiTaskRepositoryError('AI_INVALID_INPUT');
-      await input.assertNodeInput(tx, row, node, source);
+      await checkInput(tx, row, plan, node, source, 'plan');
     }
     await tx.aiCollaborationPlan.create({ data: { scopeId: row.scopeId, collaborationId: row.id,
       revision: plan.revision, mutationRevision: row.revision, requestHash,
@@ -345,12 +359,17 @@ function persistence<Plan extends AiCollaborationStoredPlan>(input: PersistenceI
     return { current, coordinator, identity, unsettled };
   }
 
-  async function nodeInputOn(tx: Tx, row: Collaboration, node: Plan['nodes'][number]) {
+  async function nodeInputOn(tx: Tx, row: LockedRoot, node: Plan['nodes'][number],
+    phase: 'handoff' | 'claim' | 'recover', plan?: Plan) {
     const source = await tx.aiCollaborationPlanNode.findUnique({ where: { scopeId_collaborationId_planRevision_nodeId: {
       scopeId: row.scopeId, collaborationId: row.id, planRevision: row.planRevision, nodeId: node.nodeId
     } } });
     if (!source || source.taskKey !== node.taskKey || source.dispatchKey !== node.dispatchKey) throw unavailable();
-    await input.assertNodeInput(tx, row, node, source);
+    if (sources) {
+      const current = plan ?? await planOn(tx, row);
+      if (!current) throw denied();
+      await checkInput(tx, row, current, node, source, phase);
+    } else await input.assertNodeInput(tx, row, node, source);
     return source;
   }
 
@@ -364,9 +383,9 @@ function persistence<Plan extends AiCollaborationStoredPlan>(input: PersistenceI
       || !coordinator && task.inputRevision !== source.inputRevision) throw denied();
   }
 
-  async function verifyDispatchInput(tx: Tx, row: Collaboration, node: Plan['nodes'][number],
+  async function verifyDispatchInput(tx: Tx, row: LockedRoot, node: Plan['nodes'][number],
     dispatch: NodeInput & { taskId: string; dispatchKey: string }, purpose: 'work' | 'reconcile' = 'work') {
-    const source = await nodeInputOn(tx, row, node);
+    const source = await nodeInputOn(tx, row, node, purpose === 'work' ? 'claim' : 'recover');
     if (dispatch.inputHash !== source.inputHash || dispatch.inputRevision !== source.inputRevision
       || dispatch.dispatchKey !== node.dispatchKey) throw conflict();
     const child = await locate(tx, dispatch.taskId, purpose === 'work' ? 'transition_task' : 'read_metadata');
@@ -532,7 +551,7 @@ function persistence<Plan extends AiCollaborationStoredPlan>(input: PersistenceI
     const plan = await planOn(tx, row), grant = await currentGrant(tx, row);
     const node = plan?.nodes.find(item => item.nodeId === command.nodeId);
     if (!plan || !node) throw conflict();
-    return { row, grant, plan, node, source: await nodeInputOn(tx, row, node) };
+    return { row, grant, plan, node, source: await nodeInputOn(tx, row, node, 'handoff', plan) };
   }
 
   // 登记后可能跨进程等待。只在新派发前核原依赖，不用 Task 成功代替原 Run
@@ -748,6 +767,11 @@ function persistence<Plan extends AiCollaborationStoredPlan>(input: PersistenceI
       // The original Task policy must independently admit this read/release.
       if (reference.kind !== 'task_control' || reference.operation && !['claim_recovery_run', 'release_run'].includes(reference.operation)) throw denied();
       await authority.actionOn(tx, original.taskId, reference.operation ?? 'read_step_terminal');
+      if (sources) {
+        const plan = await planOn(tx, row), node = plan?.nodes.find(item => item.nodeId === original.nodeId);
+        if (!node) throw denied();
+        await verifyDispatchInput(tx, row, node, original, 'reconcile');
+      }
     }
   }
 
@@ -1108,7 +1132,10 @@ function persistence<Plan extends AiCollaborationStoredPlan>(input: PersistenceI
           grantId = grant.id;
           if (until > grant.expiresAt || until > row.expiresAt) throw denied();
           await verifyDispatchInput(tx, row, node, original);
-        } else await authority.actionOn(tx, original.taskId, 'read_step_terminal');
+        } else {
+          await authority.actionOn(tx, original.taskId, 'read_step_terminal');
+          if (sources && !command.reconcile) await verifyDispatchInput(tx, row, node, original, 'reconcile');
+        }
         const nextFence = BigInt(command.expectedFence) + 1n;
         const receipt = (replayed: boolean) => {
           const value = Object.freeze({ collaborationId: row.id, nodeId: node.nodeId,
@@ -1249,7 +1276,7 @@ function persistence<Plan extends AiCollaborationStoredPlan>(input: PersistenceI
           for (const node of plan.nodes) {
             const source = inputs.get(node.nodeId);
             if (!source) throw unavailable();
-            await input.assertNodeInput(tx, row, node, source);
+            await checkInput(tx, row, plan, node, source, 'read');
           }
           // Return the original accepted revision even if a subsequent edit
           // exists. A lost response never creates a second plan mutation.
@@ -1451,7 +1478,7 @@ function persistence<Plan extends AiCollaborationStoredPlan>(input: PersistenceI
           for (const node of plan.nodes) {
             const source = nodes.find(item => item.nodeId === node.nodeId);
             if (!source || source.taskKey !== node.taskKey || source.dispatchKey !== node.dispatchKey) throw unavailable();
-            await input.assertNodeInput(tx, row, node, source);
+            await checkInput(tx, row, plan, node, source, 'read');
           }
         }
         // The current Task read authority determines visibility. Session and

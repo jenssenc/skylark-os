@@ -87,9 +87,9 @@ export function parseInstalledAiCollaborationPolicy(value: unknown, binding: AiC
   return validateInstalledPolicy(parsed.data);
 }
 
-function validateInstalledPolicy(policy: AiInstalledCollaborationPolicy) {
+function validateInstalledPolicy(policy: AiInstalledCollaborationPolicy, audience: 'operator' | 'client' = 'operator') {
   const { template: definition, reference, roles } = policy;
-  if (definition.id !== reference.id || definition.version !== reference.version || definition.audience !== 'operator'
+  if (definition.id !== reference.id || definition.version !== reference.version || definition.audience !== audience
     || policy.maxConcurrent > definition.maxConcurrent || policy.supplementsPerRole > definition.supplementsPerRole
     || Object.keys(roles).length !== definition.nodes.length) throw invalid();
   for (const node of definition.nodes) {
@@ -122,6 +122,20 @@ export function readAiCollaborationPolicySnapshot(root: AiCollaborationPolicySou
   try {
     if (!aiCollaborationOriginalReference(root)) return readAiCollaborationOriginalPolicy(root);
     return validateInstalledPolicy(installedPolicy.parse(root.policySnapshot));
+  } catch { throw unavailable(); }
+}
+
+/** 客户仅复核已存在的成果。取原模板和计划的岗位上限，不返回可装入设置或预算的政策。
+ * 调度、新配置和原账仍只认各自的运营入口。此处不授予客户本人或代表关系。 */
+export function readClientCollaborationSourceLimits(root: AiCollaborationPolicySource, binding: AiCollaborationBinding,
+  plan: AiInstalledCollaborationPlan) {
+  try {
+    const selected = installedAiCollaboration(binding), original = aiCollaborationOriginalReference(root);
+    if (!original || selected.template.audience !== 'client'
+      || requestFingerprint(original) !== requestFingerprint(selected.reference)) throw unavailable();
+    const policy = validateInstalledPolicy(installedPolicy.parse(root.policySnapshot), 'client');
+    assertAiCollaborationPolicyPlan(policy, plan);
+    return policy.roles;
   } catch { throw unavailable(); }
 }
 

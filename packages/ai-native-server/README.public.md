@@ -54,6 +54,12 @@
 - `model-adapters` 注册原 Chat Completions、Responses 和 Messages 编解码器及受控 HTTPS，从服务端挂到同一 Gateway。普通文本和流式沿原错误、取消、用量和终态合同。媒体、结构化结果及 Embedding 探测按显式协议选项启用，仍须当前能力证据。业务工具由其 Core 贡献，不从模型文本注册。
 - `public-tenant-task-authority` 用原签名请求、原主体锁和已保存的 Task action policy 提供当前动作与同事务复核。宿主必须固定实际权限、已发布场景和对象来源，注入真实 `assertTaskAction`、`assertReference` 和数据观察，并在请求结束关闭请求绑定。此入口不登记 HTTP 或任何默认场景。
 - `collaboration-plan` 提供续租模板版本、有限计划校验和稳定键。原租户 Task 权威在同一 Native 核 Task 关系并观察会话授权来源。`collaboration-persistence` 在原 Task 创建事务登记协作与单次委托，计划修改与派发登记共用修订锁；失应答按原修订/摘要读取，取消保留原 Task/账，重新认证续接先核原效果及 Gateway 结清。请求 bound 对象不可交给 worker。使用前须装配数据 `0.3.1`／SDK `0.3.2`、后台原会话复权、原 Core 来源、模板政策和根子预算；迁移与类型通过不表示运行链已接通。
+
+`collaboration-persistence` 的 `createInstalledAiCollaborationPersistence` 和 `public-tenant-task-authority` 的 `createInstalledAiCollaborationWorker` 绑定同一 `bindAiCollaborationTemplate` 结果，使用同一套 `sources`。每个岗位按 Core、角色、版本与摘要登记 `participants`，在当前事务读回服务端冻结的 `aiCollaborationSourceManifest`，逐项复核原对象、字段、用途及依赖成果。计划节点只存清单的 `inputRevision` 和摘要 `inputHash`。等上游时用 `pendingAiCollaborationInput(plan, node)`，待成果就绪后按新计划修订冻结接收输入；等待标记不能领取。已派发节点保留原输入和计划版本。未选择的可选依赖列入 `missing`，必要依赖缺失则停止。
+
+跨 Core 用 `memberReads` 逐笔核原显式映射，两端分别执行 `assertTransferOn`。宿主的 `assertNodeInput` 仍须校验领域输入。前台用 `collaboration.sources.readHandoffOn(tx, scopeId, taskId)`，后台在本次领取事务用 `work.sources.readHandoffOn(tx)`；只取得直接依赖的获权输出。用同一绑定的 `modelSources` 接网关 `sourceAuthority`，`resultSources` 接任务与交付读取。原步骤输入保存同一 `sourceManifest`。交付时沿来源链复核原输入、成果、计量和模型调用；缺少复验口不能交付正文。
+
+客户历史读取单独用 `createInstalledAiCollaborationSources`，绑定 `createPublicClientTaskAuthority` 的本人任务及同一客户模板。由原 Core 的 `client.representationOn` 逐项核本人或获权代表、企业和关系版本，跨 Core 还须 `client.mappedPairOn`。缺关系、切换企业或撤销即停止交付。客户原快照只供来源复验，不授予成员配置、后台派发、计量或新调用资格。
 - `collaboration-resource-budget`／`collaboration-model-budget` 在原资源／Gateway账事务内核根总限额和专业合计限额，后者小于总额以保留负责人份额。工厂绑定同一数据库与严格事务，从原不可变输入读有限政策；凭证分别传 Runner 资源工厂与 tenant Gateway 的 `collaborationBudget`。未装配的续租场景拒绝准入；unknown保原占用，原结清不因耗尽停止。不新增模型费用流水，真实并发与调度接线另行验证。
 - `public-ai-work-center` 将 `PublicAiWorkCenterModule.register` 接到选装宿主原 `PlatformServerModule` 和 Client。用 `withPublicAiWorkCenterHttpAccess` 和 `createPublicAiWorkCenterOpenApi` 登记同源权限与接口。公共租户须有完整数据范围、`system:params:manage`、在期 `ai.native.use` 订阅权益和已保存的 BYOK 配置。租户显式允许文本检测并发布有期限的计划政策，再通过会话创建、受理、Task 创建和显式启动执行原文本挑战。公共结果只返回原诊断结论。保存、启动或派发失应答时按原定位读取，`reconcile` 只采用原 Run 和效果证据。
 - `runtime/budget/public-budget-ledger` 供正式 Gateway 接入原预算账本。新预占和派发需要同一个 Task 事务边界；平台预算、费率和额度 HTTP 本身只管理原政策及人工操作收据。

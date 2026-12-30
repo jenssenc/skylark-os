@@ -11,6 +11,7 @@ import { AiGatewayRoutingService, ModelGatewayError, ProviderCapabilityReader, P
   type GatewayConnectionResolver, type GatewayTextIntentBinding, type ModelAdapter, type TenantGatewayContext,
   type UnifiedGatewayAudit, type UnifiedGatewayPorts } from '@rental-os/platform-server/ai-gateway';
 import { requestFingerprint } from '@rental-os/platform-contracts/request-fingerprint';
+import { isAiCollaborationScene } from './collaboration-plan';
 import { AiTaskRepositoryError } from './task-errors';
 import { AiTaskExecutionBudgetError } from './task-resource-ledger';
 import { isStrictAiTaskTransactionBoundary, type AiTaskTransactionBoundary } from './task-transactions';
@@ -117,9 +118,10 @@ export function createPublicTenantTaskGateway(input: {
     const task = await tx.aiTask.findFirst({ where: { scopeId: step.scopeId, id: step.taskId },
       select: { id: true, scopeId: true, sceneCode: true, sceneVersion: true } });
     if (!task || task.id !== step.taskId || task.scopeId !== step.scopeId) throw denied();
-    const renewal = task.sceneCode === 'crm-customer-renewal';
-    if (!renewal && frozen.sourceManifest === undefined && !sources) return;
-    if (renewal && task.sceneVersion !== '1' || scene.sceneCode !== task.sceneCode || !sources) throw denied();
+    const collaboration = isAiCollaborationScene(task.sceneCode);
+    if (!collaboration && frozen.sourceManifest === undefined && !sources) return;
+    if (!sources || scene.sceneCode !== task.sceneCode || collaboration && (frozen.sourceManifest === undefined
+      || task.sceneVersion !== (task.sceneCode === 'crm-customer-renewal' ? '1' : '2'))) throw denied();
     await sources(tx, { step: structuredClone(step), context: structuredClone(context) });
   };
   const bindings = new GatewayInvocationStore(db, scopes, clock, transactions, {

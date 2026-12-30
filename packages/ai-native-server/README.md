@@ -169,6 +169,12 @@
 
 在领取回调的原 Task 事务中用 `work.resolveExecutionPlanOn(tx, plans, metadata, run, expected?)` 读取岗位的执行版本。前台使用 `collaboration.resolveExecutionPlanOn(tx, claim, plans, metadata, run, expected?)`。`plans` 取同库、同一严格事务边界的 `createPublicAiTaskRunnerResources` 原仓储。持有者须同时持有本次领取和原执行租约；`expected` 是上次读到的 `version`。返回的 `dispatchPlanRevision` 是首次派发的协作修订，`collaborationPlanRevision` 是本次领取的协作修订，`version` 来自该 Task 当前生效的 Run。改稿后旧版本不能授权新工作，原账恢复仍按原键。
 
+通用模板的持久层和后台领取器使用同一套 `sources`。每个岗位按 Core、角色、版本与摘要登记 `participants`，在当前事务读回服务端冻结的 `aiCollaborationSourceManifest`，逐项复核原对象、字段、用途及依赖成果。计划节点只存清单的 `inputRevision` 和摘要 `inputHash`。等上游时用 `pendingAiCollaborationInput(plan, node)`，待成果就绪后按新计划修订冻结接收输入；等待标记不能领取。已派发节点保留原输入和计划版本。未选择的可选依赖列入 `missing`，必要依赖缺失则停止。
+
+跨 Core 用 `memberReads` 逐笔核原显式映射，两端分别执行 `assertTransferOn`。宿主的 `assertNodeInput` 仍须校验领域输入。前台用 `collaboration.sources.readHandoffOn(tx, scopeId, taskId)`，后台在本次领取事务用 `work.sources.readHandoffOn(tx)`；只取得直接依赖的获权输出。用同一绑定的 `modelSources` 接网关 `sourceAuthority`，`resultSources` 接任务与交付读取。原步骤输入保存同一 `sourceManifest`。交付时沿来源链复核原输入、成果、计量和模型调用；缺少复验口不能交付正文。
+
+客户历史读取单独用 `createInstalledAiCollaborationSources`，绑定 `createPublicClientTaskAuthority` 的本人任务及同一客户模板。由原 Core 的 `client.representationOn` 逐项核本人或获权代表、企业和关系版本，跨 Core 还须 `client.mappedPairOn`。缺关系、切换企业或撤销即停止交付。客户原快照只供来源复验，不授予成员配置、后台派发、计量或新调用资格。
+
 两种模板都沿原 Task 资源和 Gateway 计量。`createPublicAiCollaborationBudgets` 按原政策绑定两类参加者；缺少模板依据、派发关联或计量接点时拒绝新占用。
 
 原租户 Task 权威提供两个服务端同事务参加者。`prepareCollaborationPlanOn` 要求拥有该 Native 的原主体授权，核对负责人 Task 及已关联的专业 Task 是否属于同一真实 tenant AI scope、同一原发起成员、固定场景及预期创建键。持久化消费者须在同一事务以当前修订与领取竞争，并从原存储读取既有计划与所有可能派发记录。`observeCollaborationGrantSourceOn` 提供原会话引用和受限期限候选，供后续单次委托存储使用。候选期限取已确认任务期限、访问授权、数据库会话和原动作政策中最早的一项。

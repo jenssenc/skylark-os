@@ -14,7 +14,8 @@ import type { AiCollaborationMode, AiCollaborationNodeId } from '@rental-os/plat
 import type { AiGoalAssignmentDraft } from '@rental-os/platform-contracts/ai-goal-plan';
 import { identifyAiCollaborationCreation, prepareAiCollaborationPlan,
   aiCollaborationCreationFingerprint, verifyAiCollaborationRootTask, aiCollaborationTemplateIdentity,
-  assertAiCollaborationTemplate, type AiCollaborationBinding } from './collaboration-plan';
+  assertAiCollaborationTemplate, type AiCollaborationBinding, type AiInstalledCollaborationPlan } from './collaboration-plan';
+import { registerCollaborationAccount } from './collaboration-sources';
 import { aiCollaborationWorkerWakeup, bindPublicAiCollaborationDispatchAuthority, matchesAiCollaborationGrant,
   createInstalledAiCollaborationPersistence, createPublicAiCollaborationPersistence } from './collaboration-persistence';
 import { aiTaskAssignmentCreationKey, aiTaskCreationEvidenceSelect, aiTaskOriginalCreationFingerprint } from './runtime/task-creation-persistence.repository';
@@ -400,9 +401,11 @@ async function bindAccount<Audience extends 'operator' | 'client'>(
         return grant.sourceSessionId === accessSession!.sessionId
           && grant.sourceSessionWorkspaceId === (accessSession!.workspaceId ?? null);
       };
-      return Object.freeze({ audience, identities, actions, transaction, principalOn, actionOn, readActionOn, matchesCollaborationSession,
+      const account = Object.freeze({ audience, identities, actions, transaction, principalOn, actionOn, readActionOn, matchesCollaborationSession,
         prepareCollaborationPlanOn, observeCollaborationGrantSourceOn, assertCurrent: active,
         measuredEffects, resourceScopes: Object.freeze(resourceScopes), close: binding.close });
+      registerCollaborationAccount(account);
+      return account;
     } catch (error) { binding.close(); throw error; }
 }
 
@@ -424,18 +427,24 @@ export function createPublicAiCollaborationWorker(input: WorkerInput & Pick<
 
 /** 唤醒参数只有原派发定位。模板和岗位读取口由受信宿主预先绑定。 */
 export function createInstalledAiCollaborationWorker(input: WorkerInput & Pick<
-  Parameters<typeof createInstalledAiCollaborationPersistence>[0], 'binding' | 'assertNodeInput'>) {
-  const { db, transactions, assertDataAvailable, assertNodeInput, binding } = input;
+  Parameters<typeof createInstalledAiCollaborationPersistence>[0], 'binding' | 'assertNodeInput' | 'sources'>) {
+  const { db, transactions, assertDataAvailable, assertNodeInput, binding, sources } = input;
   if (!binding) throw unavailable();
   return collaborationWorker(input, binding, authority =>
-    createInstalledAiCollaborationPersistence({ db, transactions, authority, assertDataAvailable, assertNodeInput, binding }));
+    createInstalledAiCollaborationPersistence({ db, transactions, authority, assertDataAvailable, assertNodeInput, binding, sources }));
 }
 
 /** 只让已登记的岗位在原派发内继续。每次唤醒重建当前主体，领取与每个 Native
  * 均复查原会话和同一次委托。原成员续接、改稿、审批决定与原账恢复仍走各自入口。 */
+type SourceChecks = ReturnType<typeof createInstalledAiCollaborationPersistence>['sources'];
+type WorkerSources = Readonly<{
+  modelSources: SourceChecks['modelSources'];
+  resultSources: SourceChecks['resultSources'];
+  readHandoffOn(tx: Tx): ReturnType<SourceChecks['readHandoffOn']>;
+}>;
 function collaborationWorker(input: WorkerInput & { assertNodeInput: unknown }, binding: AiCollaborationBinding | undefined,
   persistence: (authority: Parameters<typeof createPublicAiCollaborationPersistence>[0]['authority']) =>
-    Pick<ReturnType<typeof createPublicAiCollaborationPersistence>, 'claimDispatch' | 'assertDispatchOn' | 'resolveExecutionPlanOn'>) {
+    Pick<ReturnType<typeof createPublicAiCollaborationPersistence>, 'claimDispatch' | 'assertDispatchOn' | 'resolveExecutionPlanOn'> & { sources?: SourceChecks }) {
   const template = aiCollaborationTemplateIdentity(binding);
   const { db, transactions, assertDataAvailable, assertNodeInput, assertReference, assertTaskAction, entryPermission } = input;
   if (!isStrictAiTaskTransactionBoundary(transactions) || typeof db?.$transaction !== 'function'
@@ -468,12 +477,13 @@ function collaborationWorker(input: WorkerInput & { assertNodeInput: unknown }, 
   return Object.freeze({ async run<T>(value: WorkerWakeup, consume: (work: Readonly<{
     claim: WorkerClaim; transaction: AiTaskTransactionAuthority<Tx>;
     resolveExecutionPlanOn: WorkerPlanReader;
+    sources?: WorkerSources;
     actions: { resolve(taskId: string, operation: Action): Promise<AiExecutionContext> };
     actionOn(tx: Tx, operation: Action): Promise<AiExecutionContext>;
   }>) => Promise<T>, signal?: AbortSignal) {
     const parsed = aiCollaborationWorkerWakeup.safeParse(value);
     if (!parsed.success || typeof consume !== 'function' || signal?.aborted) throw denied();
-    const job = parsed.data, { tenantId, taskId, dispatchKey, collaborationId, nodeId, planRevision,
+    const job = parsed.data, { scopeId, tenantId, taskId, dispatchKey, collaborationId, nodeId, planRevision,
       expectedRevision, expectedFence, holderId, leaseExpiresAt } = job;
     const source = await db.$transaction(async tx => {
       await assertDataAvailable(tx);
@@ -498,7 +508,24 @@ function collaborationWorker(input: WorkerInput & { assertNodeInput: unknown }, 
     };
     const authority = await bindAccount({ db, entryPermission, assertDataAvailable,
       async assertTaskAction(reader, context, id, operation, tx) {
-        if (id !== job.collaborationId && id !== taskId) throw denied();
+        if (id !== job.collaborationId && id !== taskId) {
+          // 只在服务端核上游成果时允许访问原依赖；作业本身仍只能办理自己的 Task。
+          if (!binding || !tx || operation !== 'read_metadata' && operation !== 'read_step_terminal') throw denied();
+          const plan = await tx.aiCollaborationPlan.findUnique({ where: { scopeId_collaborationId_revision: {
+            scopeId, collaborationId, revision: planRevision } } });
+          const sent = await tx.aiCollaborationDispatch.findUnique({ where: { scopeId_taskId: { scopeId, taskId: id } } });
+          if (!plan || plan.contentHash !== requestFingerprint(plan.content) || !sent || sent.collaborationId !== collaborationId
+            || sent.taskId !== id || sent.scopeId !== scopeId || sent.planRevision > planRevision) throw denied();
+          const graph = plan.content as unknown as AiInstalledCollaborationPlan;
+          if (!Array.isArray(graph.nodes) || requestFingerprint(graph.template) !== requestFingerprint(binding.reference)) throw denied();
+          const dependencies = new Set(graph.nodes.find(item => item.nodeId === nodeId)?.dependsOn);
+          for (const dependency of dependencies) {
+            const parent = graph.nodes.find(item => item.nodeId === dependency);
+            if (!parent) throw denied();
+            for (const ancestor of parent.dependsOn) dependencies.add(ancestor);
+          }
+          if (!dependencies.has(sent.nodeId)) throw denied();
+        }
         await assertTaskAction(reader, context, id, operation, tx);
       }, async assertReference(tx, context, reference) {
         await assertReference(tx, context, reference);
@@ -530,7 +557,28 @@ function collaborationWorker(input: WorkerInput & { assertNodeInput: unknown }, 
         active();
         return collaboration.resolveExecutionPlanOn(tx, claim, ...args);
       };
-      return await consume(Object.freeze({ claim, transaction, actions, actionOn, resolveExecutionPlanOn }));
+      const checks = collaboration.sources;
+      if (binding && !checks) throw unavailable();
+      // 不导出账户或整棵协作读权。后台只在本节点领取有效期间消费来源。
+      const sources: WorkerSources | undefined = checks && {
+        async readHandoffOn(tx) {
+          active();
+          await collaboration.assertDispatchOn(tx, claim, { kind: 'task_control', taskId });
+          return checks.readHandoffOn(tx, scopeId, taskId);
+        },
+        modelSources: { async revalidateOn(tx, request) {
+          active();
+          if (request.step.taskId !== taskId || request.step.scopeId !== scopeId) throw denied();
+          await checks.modelSources.revalidateOn(tx, request);
+        } },
+        resultSources: { async revalidateOn(tx, request) {
+          active();
+          if (request.taskId !== taskId || request.scopeId !== scopeId) throw denied();
+          await checks.resultSources.revalidateOn(tx, request);
+        } },
+      };
+      return await consume(Object.freeze({ claim, transaction, actions, actionOn, resolveExecutionPlanOn,
+        ...(sources && { sources: Object.freeze(sources) }) }));
     } finally { authority.close(); }
   } });
 }
