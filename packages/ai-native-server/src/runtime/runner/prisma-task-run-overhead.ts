@@ -320,7 +320,12 @@ export class PrismaTaskRunOverhead {
     // persist the original pending successor before stopping: an absent step is
     // not proof that the completed prefix satisfied the whole immutable plan.
     // This interval never grants a step reservation/start or borrows old debt.
-    const available = snapshot.policy.limits.active_ms - snapshot.consumed.active_ms - snapshot.reserved.active_ms;
+    // New orchestration shares this saved version's tightened time with its
+    // steps. Size the first request here; the original ledger rechecks current
+    // occupancy under lock. Recovery keeps its independent root-time window.
+    const ceiling = recovery ? snapshot.policy.limits.active_ms
+      : BigInt(plan.limits.maxTotalMs) < snapshot.policy.limits.active_ms ? BigInt(plan.limits.maxTotalMs) : snapshot.policy.limits.active_ms;
+    const available = ceiling - snapshot.consumed.active_ms - snapshot.reserved.active_ms;
     const stepAllowanceUnavailable = retainStepAllowance && available <= BigInt(plan.limits.maxStepMs);
     const free = available - (retainStepAllowance && !stepAllowanceUnavailable ? BigInt(plan.limits.maxStepMs) : 0n);
     // Startup has no caller-side plan yet. Resolve its window from the original

@@ -212,18 +212,27 @@ export class TaskExecutionBudgetRepository implements AiTaskExecutionBudgetPort 
       reserved: copyCounters(row, 'reserved'), consumed: copyCounters(row, 'consumed') };
   }
 
+  /** Called only for new work under the original locks. Working ceilings
+   * never replace the root identity used for old charges and settlement. */
+  private async reservationCeilings(tx: Tx, scopeId: string, taskId: string, lease: AiTaskExecutionLease,
+    budget: Record<string, unknown>, policy: AiTaskExecutionPolicy, step: boolean) {
+    const current = await this.reservationPolicy?.(taskId, structuredClone(lease), scopeId, tx, step);
+    if (!current) return undefined;
+    validatePolicy(current.policy);
+    this.snapshot(budget, current.policy);
+    for (const name of Object.keys(resources) as AiTaskExecutionResource[])
+      if (!positive(current.limits[name]) || current.limits[name] > policy.limits[name])
+        throw new AiTaskExecutionBudgetError('AI_REVISION_CONFLICT');
+    return current.limits;
+  }
+
   /** Admission only, after the original locks and original-key lookup. Keep
    * root fingerprints/replays intact, but a new charge must fit today's saved
    * working version and all cumulative occupancy, including UNKNOWN holds. */
   private async reservationLimited(tx: Tx, scopeId: string, taskId: string, lease: AiTaskExecutionLease,
     budget: Record<string, unknown>, policy: AiTaskExecutionPolicy, amounts: Partial<AiTaskExecutionCounters>, step: boolean) {
-    const current = await this.reservationPolicy?.(taskId, structuredClone(lease), scopeId, tx, step);
-    let limits = policy.limits;
-    if (current) {
-      validatePolicy(current.policy);
-      this.snapshot(budget, current.policy);
-      limits = current.limits;
-    }
+    const current = await this.reservationCeilings(tx, scopeId, taskId, lease, budget, policy, step);
+    const limits = current ?? policy.limits;
     const names = Object.keys(current ? resources : amounts) as AiTaskExecutionResource[];
     for (const name of names) {
       const spec = resources[name], reserved = budget[spec.reserved], consumed = budget[spec.consumed], ceiling = limits[name];
@@ -538,6 +547,20 @@ return this.transactions.withAiTaskTransaction(tx, { kind: recoveryTime ? 'task_
       }
       if (await tx.aiTaskExecutionCharge.findUnique({ where: { scopeId_taskId_chargeId: { ...key, chargeId: input.nextChargeId } } }))
         throw new AiTaskExecutionBudgetError('AI_RESULT_UNKNOWN');
+      // Only a normal successor admits new work. Resolve its saved ceiling in
+      // this lock domain before sampling the old clock; a recovery observation
+      // retains the original root-time policy and cannot grant execution. Both
+      // ordinary Run and preparation handoffs already observed a saved plan;
+      // its disappearance cannot reclassify this as unpublished preparation.
+      const ceilings = recoveryTime ? undefined : await this.reservationCeilings(tx, access.scopeId, input.taskId, input.lease,
+        budget as unknown as Record<string, unknown>, policy, true);
+      if (ceilings) for (const name of Object.keys(resources) as AiTaskExecutionResource[]) {
+        const spec = resources[name], row = budget as unknown as Record<string, unknown>;
+        if (!counter(row[spec.reserved]) || !counter(row[spec.consumed])) throw new AiTaskExecutionBudgetError('AI_STORAGE_UNAVAILABLE');
+        if (name === 'active_ms') continue;
+        if (BigInt(row[spec.reserved] as bigint) + BigInt(row[spec.consumed] as bigint) > ceilings[name])
+          throw new AiTaskExecutionBudgetError('AI_RUN_LIMIT');
+      }
       checkpoint('rotation_before_measure');
       const evidence = await participant.close(tx, access.scopeId, original, policy.fingerprint);
       if (evidence.scopeId !== key.scopeId || evidence.taskId !== key.taskId || evidence.runId !== original.runId
@@ -546,7 +569,8 @@ return this.transactions.withAiTaskTransaction(tx, { kind: recoveryTime ? 'task_
         || !/^[a-f0-9]{64}$/u.test(evidence.evidenceHash) || !id(evidence.evidenceRef)
         || evidence.dispatchToken !== null || evidence.gatewayInvocationId !== null) throw new AiTaskExecutionBudgetError('AI_ACCESS_DENIED');
       if (budget.reservedActiveMs < original.amount) throw new AiTaskExecutionBudgetError('AI_STORAGE_UNAVAILABLE');
-      const available = policy.limits.active_ms - budget.consumedActiveMs - budget.reservedActiveMs + original.amount - evidence.actualAmount;
+      const available = (ceilings?.active_ms ?? policy.limits.active_ms) - budget.consumedActiveMs - budget.reservedActiveMs
+        + original.amount - evidence.actualAmount;
       const stepAllowanceUnavailable = input.retainMs > 0n && available <= input.retainMs;
       const free = available - (stepAllowanceUnavailable ? 0n : input.retainMs);
       const maximum = Math.min(input.maximumMs, Date.parse(input.expiresAt) - this.clock().getTime());
