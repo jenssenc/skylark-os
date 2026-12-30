@@ -192,8 +192,6 @@ export function composeCrmPlatformHost<Tx extends PlatformCoreTransaction>(input
   pendingRecordUploads?: CrmPendingRecordUploads<Tx>;
   /** 原工作/行业参加者仅回读当前获权请求，缺装配时事项保留待核，不代受理。 */
   matterRequestObservation?: CrmMatterRequestReader<Tx>;
-  /** 仅本事项获权候选与来源复核。行业适配器由对应 Core／宿主提供，缺失时保持待核。 */
-  matterBusiness?: import("./customer-matter-business").CrmMatterBusinessReader<Tx>;
   timelineParticipants?: Parameters<typeof createCrmTimelineAuthority<Tx>>[0]["participants"];
   verifyRenewalOn?(tx: Tx, principal: CorePrincipal, customerId: string, check: CrmRenewalCheck): Promise<void>;
   reminderWorkerConfigured?: boolean;
@@ -385,7 +383,6 @@ export function composeCrmPlatformHost<Tx extends PlatformCoreTransaction>(input
   }));
   const customerMatters = new CrmCustomerMatterService(createPostgresCrmMatterExecution({ database: input.database, audit: input.audit,
     observeRequest: input.matterRequestObservation,
-    business: input.matterBusiness,
     authorizeActivity: (tx, { principal, scope }) => scope.objectType === "lead"
       ? leadAuthority.authorize(tx, { principal, action: "read", purpose: "business", activity: { action: "read" } })
       : customerAuthority.authorize(tx, { principal, action: "read", purpose: "business", mutation: false }, "activity"),

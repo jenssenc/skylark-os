@@ -1,7 +1,6 @@
 /** 事项和原收据复用主关联的客户或线索权限，不开放共享资料或商机旁路。 */
 import { z } from "zod";
 import { CrmIdSchema } from "./contract-values";
-import { CrmMatterBusinessQuerySchema, CrmMatterBusinessOptionsSchema, CrmMatterBusinessEvidenceSchema } from "./customer-matter-business-contracts";
 import { CrmPromiseInboxQuerySchema, CrmPromiseInboxPageSchema, CreateCrmMattersSchema, ChangeCrmMatterSchema, CrmMatterQuerySchema, CrmMatterPageSchema, CrmMatterSummarySchema,
   CrmMatterHistoryQuerySchema, CrmMatterHistorySchema, CrmMatterReceiptSchema, CrmMatterLookupSchema, CrmLeadPromiseInboxPageSchema,
   CrmMatterReplyEvidenceQuerySchema, CrmMatterReplyEvidenceSchema, CrmMatterRequestEvidenceQuerySchema, CrmMatterRequestEvidenceSchema } from "./customer-matter-contracts";
@@ -13,8 +12,6 @@ function routes(resource: "customer" | "lead") {
   return {
     summary: { ...read, method: "GET", path: `${root}/summary`, summary: "查看本人当前待答复承诺和超期概况", response: CrmMatterSummarySchema },
     record: { ...read, method: "GET", params: record, path: `${root}/records/:matterId`, summary: "核对原事项当前修订", response: CrmMatterPageSchema },
-    businessOptions: { ...read, params: record, path: `${root}/records/:matterId/business-options`, summary: "按当前本人事项核对原项目及单据关联候选", body: CrmMatterBusinessQuerySchema, response: CrmMatterBusinessOptionsSchema },
-    businessEvidence: { ...read, params: record, path: `${root}/records/:matterId/business-evidence`, summary: "逐项复核项目关联及来源修订，仅返回现权可用依据", body: CrmMatterBusinessQuerySchema, response: CrmMatterBusinessEvidenceSchema },
     list: { ...read, path: `${root}/query`, summary: "按主关联查询事项与期限", body: CrmMatterQuerySchema, response: CrmMatterPageSchema },
     create: { ...read, permission: "update", path: root, summary: "按原沟通登记所选事项与明确的答复承诺", body: CreateCrmMattersSchema, response: CrmMatterReceiptSchema },
     change: { ...read, permission: "update", params: record, path: `${root}/records/:matterId/change`, summary: "按原修订登记改约、答复或问题处理进度", body: ChangeCrmMatterSchema, response: CrmMatterReceiptSchema },
@@ -31,8 +28,6 @@ export const CRM_MATTER_HTTP = {
   leadPromiseInbox: { method: "POST", purpose: "business", resource: "lead", permission: "read", startsNewBusiness: false,
     path: "lead-promises/query", summary: "按答复期限查询本人线索的待答复或超期承诺", body: CrmPromiseInboxQuerySchema, response: CrmLeadPromiseInboxPageSchema },
   customerMatterRecord: customer.record, leadMatterRecord: lead.record,
-  customerMatterBusinessOptions: customer.businessOptions, leadMatterBusinessOptions: lead.businessOptions,
-  customerMatterBusinessEvidence: customer.businessEvidence, leadMatterBusinessEvidence: lead.businessEvidence,
   customerMatterReplyEvidence: customer.replyEvidence, leadMatterReplyEvidence: lead.replyEvidence,
   customerMatterRequestEvidence: customer.requestEvidence, leadMatterRequestEvidence: lead.requestEvidence,
   customerMatterSummary: customer.summary, customerMatterList: customer.list, customerMatterCreate: customer.create, customerMatterChange: customer.change,

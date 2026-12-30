@@ -2,10 +2,6 @@
 import { randomUUID } from "node:crypto";
 import { coreObjectKey, type CorePrincipal } from "@rental-os/core-contracts";
 import { requestFingerprint } from "@rental-os/platform-contracts/request-fingerprint";
-import { CrmMatterBusinessCandidatesSchema, CrmMatterBusinessOptionsSchema, CrmMatterBusinessQuerySchema,
-  CrmMatterBusinessEvidenceSchema, type CrmMatterBusinessCandidates, type CrmMatterBusinessObservation,
-  type CrmMatterBusinessRecord, type CrmMatterBusinessSource } from "./customer-matter-business-contracts";
-import { crmMatterBusinessContext, crmMatterBusinessFingerprint, observeCrmMatterBusiness, validateCrmMatterBusinessProof } from "./customer-matter-business";
 import { CrmError, CrmIdSchema } from "./contracts";
 import { ChangeCrmMatterSchema, CreateCrmMattersSchema, CrmMatterHistoryQuerySchema, CrmMatterPageSchema,
   CrmPromiseInboxQuerySchema, CrmPromiseInboxPageSchema, CrmLeadPromiseInboxPageSchema, type CrmLeadPromiseInboxRow, type CrmPromiseInboxQuery, type CrmPromiseInboxRow,
@@ -23,11 +19,6 @@ export type CrmMatterRequestReader<Tx> = (tx: Tx, request: Pick<CrmMatterRequest
 }) => Promise<CrmMatterRequestObservation>;
 export interface CrmMatterUnit {
   parentRevision: number; archived: boolean;
-  businessLinksAvailable?: boolean;
-  businessOptions?(row: CrmMatter): Promise<CrmMatterBusinessCandidates>;
-  observeBusiness?(row: CrmMatter, source: CrmMatterBusinessSource): Promise<CrmMatterBusinessObservation>;
-  businessLink?(matterId: string, linkId: string): Promise<CrmMatterBusinessRecord | undefined>;
-  saveBusinessLink?(record: CrmMatterBusinessRecord): Promise<void>;
   read(id: string): Promise<CrmMatter | undefined>;
   list(query: CrmMatterQuery): Promise<CrmMatter[]>;
   summary(asOf: string): Promise<CrmMatterSummary>;
@@ -63,26 +54,11 @@ function promised(input: Extract<ChangeCrmMatter, { action: "promise" }>["commit
 }
 function advance(current: CrmMatter, change: ChangeCrmMatter, by: string, now: string): CrmMatter {
   requireRevision(current.revision, change.expectedRevision);
-  if (current.revision >= Number.MAX_SAFE_INTEGER || !["release_marketing", "business_unlink"].includes(change.action) && (current.state === "resolved") !== (change.action === "reopen"))
+  if (current.revision >= Number.MAX_SAFE_INTEGER || change.action !== "release_marketing" && (current.state === "resolved") !== (change.action === "reopen"))
     throw new CrmError("state_conflict", "当前事项不接受这项更改");
   const next: CrmMatter = { ...current, revision: current.revision + 1, updatedAt: now };
   const active = !current.commitment?.settlement ? current.commitment : undefined;
   switch (change.action) {
-    case "business_link": {
-      const previous = change.replaces && current.businessLinks?.find(link => link.id === change.replaces && !link.released);
-      if (change.replaces && !previous || (current.businessLinks?.length ?? 0) >= 100)
-        throw new CrmError("state_conflict", "请核对待更正的原关联或缩小本事项关联范围");
-      next.businessLinks = [...(current.businessLinks ?? []).map(link => link.id !== change.replaces ? link : { ...link,
-        released: { by, at: now, reason: change.reason, replacementId: change.operationId } }),
-        { id: change.operationId, recordedBy: by, recordedAt: now, reason: change.reason }];
-      break;
-    }
-    case "business_unlink":
-      if (!current.businessLinks?.some(link => link.id === change.linkId && !link.released))
-        throw new CrmError("revision_conflict", "原项目关联已变化，请重新核对");
-      next.businessLinks = current.businessLinks.map(link => link.id !== change.linkId ? link : { ...link,
-        released: { by, at: now, reason: change.reason } });
-      break;
     case "reply":
       recorded(change.reply.at, now, current.source.occurredAt);
       if (change.reply.outreach && change.reply.channel !== "message") throw new CrmError("state_conflict", "原邮件只能用于消息答复核对");
@@ -279,49 +255,6 @@ export class CrmCustomerMatterService {
       || observed.evidence && observed.evidence.tenantId !== tenantId)) throw new CrmError("denied", "原请求观察与本次引用不符");
     return observed;
   }
-  businessOptions(principal: CorePrincipal, scope: CrmMatterScope, id: string, input: unknown) {
-    const query = CrmMatterBusinessQuerySchema.parse(input);
-    return this.run(principal, scope, "read", async unit => {
-      const current = await this.current(unit, id);
-      requireRevision(current.revision, query.revision);
-      const context = crmMatterBusinessContext(principal, current, unit.parentRevision);
-      const candidates = CrmMatterBusinessCandidatesSchema.parse(unit.businessLinksAvailable
-        ? await unit.businessOptions?.(current) ?? { status: "unavailable" } : { status: "unavailable" });
-      if (candidates.status === "observed") {
-        if (candidates.observedAt > this.now().toISOString() || new Set(candidates.options.map(row => coreObjectKey(row.proof.source))).size !== candidates.options.length)
-          throw new CrmError("state_conflict", "项目关联候选的来源或观察时间无法核对");
-        for (const row of candidates.options) validateCrmMatterBusinessProof(row.proof, context);
-      }
-      return CrmMatterBusinessOptionsSchema.parse({ matterId: id, revision: current.revision, parentRevision: unit.parentRevision,
-        candidates: candidates.status === "unavailable" ? candidates : { ...candidates, options: candidates.options.map(row => ({ ...row,
-          fingerprint: requestFingerprint([context, row.proof]) })) } });
-    });
-  }
-  /** CRM-14 也沿当前事项本人权调用此口。仅 verified 分支释放项目及原单引用，不包含客户原话、答复或行业金额。 */
-  businessEvidence(principal: CorePrincipal, scope: CrmMatterScope, id: string, input: unknown) {
-    const query = CrmMatterBusinessQuerySchema.parse(input);
-    return this.run(principal, scope, "read", async unit => {
-      const current = await this.current(unit, id);
-      requireRevision(current.revision, query.revision);
-      const context = crmMatterBusinessContext(principal, current, unit.parentRevision), links = [];
-      for (const link of current.businessLinks ?? []) {
-        if (link.released) { links.push({ id: link.id, status: "released" as const }); continue; }
-        try {
-          if (!unit.businessLinksAvailable) throw new CrmError("state_conflict", "关联数据版本尚未准备");
-          const record = await unit.businessLink?.(id, link.id);
-          if (!record || record.matterId !== id || record.linkId !== link.id || record.matterRevision > current.revision)
-            throw new CrmError("state_conflict", "未核到本事项原关联");
-          const observed = await observeCrmMatterBusiness(unit.observeBusiness && (() => unit.observeBusiness!(current, record.proof.source)), context,
-            record.proof.source, this.now().toISOString());
-          if (observed.status === "unavailable") links.push({ id: link.id, status: "unavailable" as const });
-          else if (crmMatterBusinessFingerprint(observed.proof) !== crmMatterBusinessFingerprint(record.proof)) links.push({ id: link.id, status: "changed" as const });
-          else links.push({ id: link.id, status: "verified" as const, observedAt: observed.observedAt, proof: observed.proof,
-            fingerprint: requestFingerprint([context, link.id, observed.proof]) });
-        } catch { links.push({ id: link.id, status: "unavailable" as const }); }
-      }
-      return CrmMatterBusinessEvidenceSchema.parse({ matterId: id, revision: current.revision, parentRevision: unit.parentRevision, links });
-    });
-  }
   list(principal: CorePrincipal, scope: CrmMatterScope, input: unknown) {
     const query = CrmMatterQuerySchema.parse(input);
     if (query.after && (query.state === "open") !== (query.after.nextAt !== null)) throw new CrmError("state_conflict", "翻页条件已失效");
@@ -402,24 +335,6 @@ export class CrmCustomerMatterService {
       } else if (target) {
         const current = await this.current(unit, target);
         const next = advance(current, command, actorId, at);
-        if (command.action === "business_link" || command.action === "business_unlink") {
-          if (!unit.businessLinksAvailable) throw new CrmError("state_conflict", "当前数据版本尚未准备项目关联，请保留原事项跟进");
-          if (command.action === "business_link") {
-            const context = crmMatterBusinessContext(principal, current, unit.parentRevision);
-            const observed = await observeCrmMatterBusiness(unit.observeBusiness && (() => unit.observeBusiness!(current, command.source)), context, command.source, at);
-            if (observed.status !== "observed" || !unit.saveBusinessLink)
-              throw new CrmError("state_conflict", "缺少正式获权来源，项目关联仍待核实");
-            if (observed.proof.source.revision !== command.source.revision || requestFingerprint([context, observed.proof]) !== command.expectedFingerprint)
-              throw new CrmError("revision_conflict", "来源已换版，请重新选择当前项目与原单");
-            for (const link of current.businessLinks ?? []) if (!link.released && link.id !== command.replaces) {
-              const record = await unit.businessLink?.(current.id, link.id);
-              if (!record) throw new CrmError("state_conflict", "本事项原关联尚未核齐");
-              if (coreObjectKey(record.proof.source) === coreObjectKey(observed.proof.source))
-                throw new CrmError("state_conflict", "本事项已有关联，请明确选择更正原项");
-            }
-            await unit.saveBusinessLink({ matterId: current.id, linkId: operationId, matterRevision: next.revision, proof: observed.proof });
-          }
-        }
         if (command.action === "request_result") {
           const item = current.requests!.find(item => item.id === command.requestId)!;
           const observed = await this.observeRequest(unit, item, principal.tenantId);

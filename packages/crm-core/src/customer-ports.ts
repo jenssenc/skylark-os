@@ -9,7 +9,6 @@ export type CrmCustomerProfileRead = "shared" | "tenant";
 export interface CrmCustomerAccess extends CrmAccess {
   readonly scope: "own";
   readonly mattersAvailable?: boolean;
-  readonly businessLinksAvailable?: boolean;
   readonly handoffRequestsAvailable?: boolean;
   readonly profileRead?: CrmCustomerProfileRead;
   readonly opportunityFields?: CrmOpportunityFieldAccess;

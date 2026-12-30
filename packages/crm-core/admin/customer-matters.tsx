@@ -13,7 +13,6 @@ import { MatterTaskLink } from "./customer-matter-tasks";
 import { MatterActivityEvidence } from "./customer-matter-activity";
 import { MatterReplyEvidence } from "./customer-matter-replies";
 import { MatterRequests } from "./customer-matter-requests";
-import { MatterBusinessLinks } from "./customer-matter-business";
 import { actions, dispositionNames, MatterEditor, matterTime, outcomeNames, waitingNames, type MatterCommand, type MatterEdit } from "./customer-matter-editor";
 
 type Labels = (...pair: readonly [string, string]) => string;
@@ -66,7 +65,6 @@ function Facts({ row, asOf, t, current }: { row: CrmMatter; asOf: string; t: Lab
     {row.blocker && <p>{t("当前阻碍", "Blocker")} · {row.blocker}</p>}
     {row.waitingFor?.length && <p>{row.waitingFor.map(item => label(t, waitingNames[item])).join(" · ")}</p>}
     <MatterRequests row={row} current={current} asOf={asOf} />
-    <MatterBusinessLinks row={row} scope={current} />
     {crmMatterReferences(row).map(item => <p key={item.kind + item.reference}>{item.kind === "task" ? t("原任务", "Task") : t("原单据", "Document")}
       {" · "}{item.reference} v{item.revision} · {row.state === "open"
         ? t("未核到受理或交付结果，仍由本事项负责人跟进", "No verified acceptance or delivery. The request owner remains responsible.")
@@ -363,10 +361,8 @@ function MatterPanel({ scope, userId, journalKey, writable, focus, redirect }: {
           <Facts row={row} asOf={summary.asOf} t={t} current={scope} />
           {row.crmTasks?.map(task => <MatterTaskLink key={task.scope.objectType + task.id} task={task} current={scope} />)}
           <div className="crm-uxd-row-actions"><Button onClick={() => select(selected === row.id ? undefined : row.id)}>{t("来源与历史", "Source and history")}</Button>
-            {canEdit && row.businessLinks?.some(link => !link.released) && start("business_unlink")}
             {canEdit && (row.marketingPause && !row.marketingPause.released ? start("release_marketing") : row.state === "open" && start("pause_marketing"))}
             {canEdit && (row.state === "resolved" ? start("reopen") : <>{start("progress")}{start("correct")}
-              {start("business_link")}
               {start("reply")}{row.lastReply && !row.lastReply.confirmation && start("reply_confirmation")}
               {start("request_link")}{row.requests?.some(item => !item.disposition) && <>{start("request_release")}{start("request_result")}</>}
               {row.requests?.some(item => item.disposition) && start("request_resume")}
