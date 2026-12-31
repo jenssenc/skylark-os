@@ -44,7 +44,7 @@ jobs:
           --health-cmd="pg_isready -h 127.0.0.1 -U zelo_ci -d zelo_rental_workspace_ci"
           --health-interval=5s --health-timeout=3s --health-retries=30
     env:
-      DATABASE_URL: postgresql://zelo_ci:zelo_workspace_ci_database_only@127.0.0.1:5432/zelo_rental_workspace_ci?schema=public&connection_limit=4
+      DATABASE_URL: postgresql://offline:offline@127.0.0.1:1/zelo_rental_workspace_ci?schema=public&connection_limit=4
       WORKSPACE_CI_DIR: output/.tmp/rental-workspace-ci
     steps:
       - name: 检出本次固定同仓源码
@@ -101,7 +101,29 @@ jobs:
           trap cleanup_workspace EXIT
           export AUTH_TOKEN_SECRET="$(openssl rand -hex 32)" INTEGRATION_ENCRYPTION_KEY="$(openssl rand -hex 32)"
           export SEED_PLATFORM_PASSWORD="WorkspaceCi9-$(openssl rand -hex 12)" API_PORT=3092 DATABASE_CONNECT_ON_START=true
+          ddl_key=$(openssl rand -hex 24)
+          app_key=$(openssl rand -hex 24)
+          printf '::add-mask::%s\n' "$ddl_key" "$app_key"
+          PGPASSWORD=zelo_workspace_ci_database_only psql -X -q -h 127.0.0.1 -U zelo_ci -d zelo_rental_workspace_ci -v ON_ERROR_STOP=1 <<DB_ROLES
+          BEGIN;
+          REVOKE TEMPORARY ON DATABASE zelo_rental_workspace_ci FROM PUBLIC;
+          CREATE ROLE zelo_rental_workspace_ci_ddl LOGIN PASSWORD '$ddl_key';
+          CREATE ROLE zelo_rental_workspace_ci_app LOGIN PASSWORD '$app_key';
+          GRANT USAGE, CREATE ON SCHEMA public TO zelo_rental_workspace_ci_ddl;
+          COMMIT;
+          DB_ROLES
+          export DATABASE_URL="postgresql://zelo_rental_workspace_ci_ddl:$ddl_key@127.0.0.1:5432/zelo_rental_workspace_ci?schema=public&connection_limit=4"
+          unset ddl_key
           node node_modules/prisma/build/index.js migrate deploy --schema apps/rental-api/prisma-development/schema.prisma
+          PGPASSWORD=zelo_workspace_ci_database_only psql -X -q -h 127.0.0.1 -U zelo_ci -d zelo_rental_workspace_ci -v ON_ERROR_STOP=1 <<'DB_PRIVILEGES'
+          BEGIN;
+          GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO zelo_rental_workspace_ci_app;
+          REVOKE INSERT, UPDATE, DELETE ON TABLE public._prisma_migrations FROM zelo_rental_workspace_ci_app;
+          GRANT SELECT, USAGE ON ALL SEQUENCES IN SCHEMA public TO zelo_rental_workspace_ci_app;
+          COMMIT;
+          DB_PRIVILEGES
+          export DATABASE_URL="postgresql://zelo_rental_workspace_ci_app:$app_key@127.0.0.1:5432/zelo_rental_workspace_ci?schema=public&connection_limit=4"
+          unset app_key
           node apps/platform-api/dist/initialize.js
           node scripts/dev-workspace.cjs api --startup-timeout-ms 180000 > "$task/api.log" 2>&1 &
           api_pid=$!

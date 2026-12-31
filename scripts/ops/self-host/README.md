@@ -24,6 +24,7 @@ node scripts/ops/platform-doctor-install.cjs status --profile platform
 
 ```sh
 node scripts/ops/platform-doctor-install.cjs migrate --profile platform --approve <本次migrationApproval>
+# 将 DATABASE_URL 从迁移角色切换为同库运行角色
 node scripts/ops/platform-doctor-install.cjs initialize --profile platform
 node scripts/ops/platform-doctor.cjs --profile platform --database --steps
 npm run dev
@@ -70,6 +71,10 @@ npm run dev
 | 备份摘要、解密或来源失败 | 停在写入前，核原包、独立密钥与完全同版材料；不改摘要绕过 |
 | 恢复中断或目标非空 | 保留该目标核对部分结果，另准备明确独占空目标；不覆盖重跑、不回写迁移账 |
 | 邮件/存储/选装Core不可用 | 回到所属提供者/宿主的实际配置、凭据批准及完整观察；无可靠证据保持unknown/unavailable |
+
+## 数据库连接分工
+
+按[宿主角色要求](../../../packages/core-host/README.md#postgresql-17-角色)准备不同进程的连接。备份源使用只读维护角色，隔离恢复使用目标迁移角色。恢复会在同一事务重建已核空的 Schema，目标角色须拥有该 Schema 和目标库的 CREATE 权限。恢复后重新核对业务表、序列和原账只读授权，再用运行角色启动应用。
 
 ## 脱敏诊断包
 

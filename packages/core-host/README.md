@@ -24,6 +24,18 @@ Core有HTTP入口时，组合向 `createCoreDeployedCatalogue`额外传 `http: [
 
 同一业务事务需要多次核验时，可用 `createCoreTransactionCatalogues(transaction => bind({ observations: observe(transaction) }))` 复用该事务的目录。`observe`由宿主提供，必须绑定传入的同一SQL事务；新事务取得独立读取器。两个工厂只复用固定定义与组合对象，不保存任何准入结果、迁移账、物理状态或当前权限。每次可用性核验仍实际读取，原身份、锁序和提交复验保持；不能把根数据库读取器交给事务目录。[Rental实际组合](../../apps/rental-api/src/assembly.ts) · [工单实际组合](../../apps/example-tickets-api/src/assembly.ts)
 
+## PostgreSQL 17 角色
+
+宿主从 `@rental-os/core-host/postgres-deployment` 使用[角色核验](src/postgres-role.ts)。用原连接调用 `observePostgresRole` 只返回用途或固定原因；显式写入前调用 `requirePostgresRole`，未核定即停止。API 在原生命周期里等待 `verifyPostgresRuntime`，随后才登记权限和启动作业。不要为预检另建池，也不要把检查结果跨连接缓存。
+
+| 用途 | 目标库要求 |
+| --- | --- |
+| 迁移 | 目标 Schema 的 USAGE、CREATE，并持有其中已有表、视图、序列等目标对象。新表上线后重新核定所需授权。 |
+| 运行 | 对业务表和序列按宿主需要授权；对 `_prisma_migrations` 只读。不能拥有目标对象、在任意 Schema 建表、建临时表、截表、建触发器或维护表。独立库也要核对 PUBLIC 默认的 TEMP 权限。 |
+| 备份维护 | 目标表 SELECT、MAINTAIN（原一致性锁）和序列 SELECT，无业务写权限、建表权和目标对象所有权。 |
+
+三者均使用独立登录身份，禁止切换身份、库主、超级用户、创建角色或数据库、绕过行策略、复制及可取得这些权限的成员关系。部署方负责准备这些角色；原授权、逐表范围、行策略和业务结果仍分别核定。
+
 ## 读取原迁移账与实际结构
 
 已有标准安装追加能力时，从 `@rental-os/core-host/postgres-capability-activation` 使用[原账和物理基线读取器](src/postgres-capability-activation.ts)。平台、每个所选 Core 及其后置扩展各提供自己的真实数据计划和物理检查，在调用者的同一事务核完整原账、顺序和结构；返回准备／观察证据，不连接数据库、不执行 SQL、不改变原授权。结果与[公共存量准备合同](../core-contracts/src/capability-activation.ts)配对，未核定的历史或结构保持不可用。

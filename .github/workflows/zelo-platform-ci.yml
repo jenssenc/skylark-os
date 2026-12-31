@@ -87,7 +87,7 @@ jobs:
           --health-cmd="pg_isready -h 127.0.0.1 -U zelo_ci -d zelo_platform_ci"
           --health-interval=5s --health-timeout=3s --health-retries=30
     env:
-      DATABASE_URL: postgresql://zelo_ci:zelo_ci_database_only@127.0.0.1:5432/zelo_platform_ci?schema=public&connection_limit=1
+      DATABASE_URL: postgresql://offline:offline@127.0.0.1:1/zelo_platform_ci?schema=public&connection_limit=1
       CI_DIR: output/.tmp/zelo-platform-ci
       CI_PROFILE: ${{ matrix.profile }}
       CI_RELEASE_UPGRADE: ${{ github.event_name == 'workflow_dispatch' && inputs.pg17_release_upgrade && 'true' || 'false' }}
@@ -278,6 +278,21 @@ jobs:
             export CORE_DEPLOYMENT_LOCK_FILE="$PWD/apps/platform-api/prisma-deployment/core.deployment.lock.json"
             export PLATFORM_AI_DATA_PACKAGE_DIR="$PWD/public-ai-data" PLATFORM_AI_PROFILE_ID=ci-public-profile
           fi
+          ddl_key=$(openssl rand -hex 24)
+          app_key=$(openssl rand -hex 24)
+          ops_key=$(openssl rand -hex 24)
+          printf '::add-mask::%s\n' "$ddl_key" "$app_key" "$ops_key"
+          PGPASSWORD=zelo_ci_database_only psql -X -q -h 127.0.0.1 -U zelo_ci -d zelo_platform_ci -v ON_ERROR_STOP=1 <<DB_ROLES
+          BEGIN;
+          REVOKE TEMPORARY ON DATABASE zelo_platform_ci FROM PUBLIC;
+          CREATE ROLE zelo_platform_ci_ddl LOGIN PASSWORD '$ddl_key';
+          CREATE ROLE zelo_platform_ci_app LOGIN PASSWORD '$app_key';
+          CREATE ROLE zelo_platform_ci_ops LOGIN PASSWORD '$ops_key';
+          GRANT USAGE, CREATE ON SCHEMA public TO zelo_platform_ci_ddl;
+          COMMIT;
+          DB_ROLES
+          export DATABASE_URL="postgresql://zelo_platform_ci_ddl:$ddl_key@127.0.0.1:5432/zelo_platform_ci?schema=public&connection_limit=1"
+          unset ddl_key
           approval=$(node scripts/ops/platform-doctor-install.cjs status --profile "$CI_PROFILE" |
             node -e 'let s="";process.stdin.on("data",c=>s+=c).on("end",()=>{const r=JSON.parse(s);if(r.state!=="empty"){console.error(r);process.exit(1)}process.stdout.write(r.migrationApproval)})')
           node --input-type=module <<'INSTALL_GATES'
@@ -311,10 +326,22 @@ jobs:
           INSTALL_GATES
           node scripts/ops/platform-doctor-install.cjs migrate --profile "$CI_PROFILE" --approve "$approval"
           npm run db:migrate:deploy
+          PGPASSWORD=zelo_ci_database_only psql -X -q -h 127.0.0.1 -U zelo_ci -d zelo_platform_ci -v ON_ERROR_STOP=1 <<'DB_PRIVILEGES'
+          BEGIN;
+          GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO zelo_platform_ci_app;
+          REVOKE INSERT, UPDATE, DELETE ON TABLE public._prisma_migrations FROM zelo_platform_ci_app;
+          GRANT SELECT, USAGE ON ALL SEQUENCES IN SCHEMA public TO zelo_platform_ci_app;
+          GRANT SELECT, MAINTAIN ON ALL TABLES IN SCHEMA public TO zelo_platform_ci_ops;
+          GRANT SELECT ON ALL SEQUENCES IN SCHEMA public TO zelo_platform_ci_ops;
+          COMMIT;
+          DB_PRIVILEGES
+          export DATABASE_URL="postgresql://zelo_platform_ci_app:$app_key@127.0.0.1:5432/zelo_platform_ci?schema=public&connection_limit=1"
+          unset app_key
           node scripts/ops/platform-doctor-install.cjs initialize --profile "$CI_PROFILE"
           npm run db:initialize
-          node scripts/ops/platform-doctor-install.cjs status --profile "$CI_PROFILE" |
+          DATABASE_URL="postgresql://zelo_platform_ci_ops:$ops_key@127.0.0.1:5432/zelo_platform_ci?schema=public&connection_limit=1" node scripts/ops/platform-doctor-install.cjs status --profile "$CI_PROFILE" |
             node -e 'let s="";process.stdin.on("data",c=>s+=c).on("end",()=>{const r=JSON.parse(s);if(r.state!=="ready"||r.initialization.state!=="initialized"||r.initialization.receipt!=="recorded"){console.error(r);process.exit(1)}})'
+          unset ops_key
           SEED_PLATFORM_PASSWORD=RepeatCheck9 node scripts/ops/platform-doctor-install.cjs initialize --profile "$CI_PROFILE"
           # The selected AI host may use its local database. The smoke has no provider or supplier credentials.
           if [[ "$CI_PROFILE" == public-ai ]]; then
@@ -769,12 +796,30 @@ jobs:
           } finally { await db.$disconnect(); }
           CREATE_HISTORY
             export CI_CURRENT_DATABASE_URL="$DATABASE_URL"
-            export DATABASE_URL='postgresql://zelo_ci:zelo_ci_database_only@127.0.0.1:5432/zelo_platform_upgrade_ci?schema=public&connection_limit=1'
-            (
-              cd "$CI_UPGRADE_ROOT/previous"
-              npm run db:migrate:deploy
-              npm run db:initialize
-            )
+            ddl_key=$(openssl rand -hex 24)
+            app_key=$(openssl rand -hex 24)
+            printf '::add-mask::%s\n' "$ddl_key" "$app_key"
+          PGPASSWORD=zelo_ci_database_only psql -X -q -h 127.0.0.1 -U zelo_ci -d zelo_platform_upgrade_ci -v ON_ERROR_STOP=1 <<DB_ROLES
+          BEGIN;
+          REVOKE TEMPORARY ON DATABASE zelo_platform_upgrade_ci FROM PUBLIC;
+          CREATE ROLE zelo_platform_upgrade_ci_ddl LOGIN PASSWORD '$ddl_key';
+          CREATE ROLE zelo_platform_upgrade_ci_app LOGIN PASSWORD '$app_key';
+          GRANT USAGE, CREATE ON SCHEMA public TO zelo_platform_upgrade_ci_ddl;
+          COMMIT;
+          DB_ROLES
+            export DATABASE_URL="postgresql://zelo_platform_upgrade_ci_ddl:$ddl_key@127.0.0.1:5432/zelo_platform_upgrade_ci?schema=public&connection_limit=1"
+            unset ddl_key
+            npm --prefix "$CI_UPGRADE_ROOT/previous" run db:migrate:deploy
+          PGPASSWORD=zelo_ci_database_only psql -X -q -h 127.0.0.1 -U zelo_ci -d zelo_platform_upgrade_ci -v ON_ERROR_STOP=1 <<'DB_PRIVILEGES'
+          BEGIN;
+          GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO zelo_platform_upgrade_ci_app;
+          REVOKE INSERT, UPDATE, DELETE ON TABLE public._prisma_migrations FROM zelo_platform_upgrade_ci_app;
+          GRANT SELECT, USAGE ON ALL SEQUENCES IN SCHEMA public TO zelo_platform_upgrade_ci_app;
+          COMMIT;
+          DB_PRIVILEGES
+            export DATABASE_URL="postgresql://zelo_platform_upgrade_ci_app:$app_key@127.0.0.1:5432/zelo_platform_upgrade_ci?schema=public&connection_limit=1"
+            unset app_key
+            npm --prefix "$CI_UPGRADE_ROOT/previous" run db:initialize
             node --input-type=module <<'UPGRADE'
           import { strict as assert } from 'node:assert';
           import { createRequire } from 'node:module';
@@ -1059,7 +1104,7 @@ jobs:
           node node_modules/prisma/build/index.js generate --schema apps/platform-api/prisma/schema.prisma
           node node_modules/prisma/build/index.js generate --schema apps/rental-api/prisma-deployment/schema.prisma
           node verify-runtime.cjs
-          export DATABASE_URL='postgresql://zelo_ci:zelo_ci_database_only@127.0.0.1:5432/zelo_platform_core_ai_ci?schema=public&connection_limit=2'
+          export DATABASE_URL='postgresql://offline:offline@127.0.0.1:1/zelo_platform_core_ai_ci?schema=public&connection_limit=2'
           export AUTH_TOKEN_SECRET="$(openssl rand -hex 32)" SEED_PLATFORM_PASSWORD="ZeloCoreCi9-$(openssl rand -hex 12)"
           export API_PORT=3093 RENTAL_AI_MODE=enabled DATABASE_CONNECT_ON_START=true
           export RENTAL_DEPLOYMENT_LOCK="$PWD/apps/rental-api/prisma-deployment/core.deployment.lock.json"
@@ -1119,7 +1164,29 @@ jobs:
             await db.$executeRawUnsafe("GRANT ALL PRIVILEGES ON DATABASE zelo_platform_core_ai_ci TO zelo_ci"); }
             finally { await db.$disconnect(); } })().catch(() => { console.error('独占组合库准备失败'); process.exitCode = 1; });
           CREATE
+          ddl_key=$(openssl rand -hex 24)
+          app_key=$(openssl rand -hex 24)
+          printf '::add-mask::%s\n' "$ddl_key" "$app_key"
+          PGPASSWORD=zelo_ci_database_only psql -X -q -h 127.0.0.1 -U zelo_ci -d zelo_platform_core_ai_ci -v ON_ERROR_STOP=1 <<DB_ROLES
+          BEGIN;
+          REVOKE TEMPORARY ON DATABASE zelo_platform_core_ai_ci FROM PUBLIC;
+          CREATE ROLE zelo_platform_core_ai_ci_ddl LOGIN PASSWORD '$ddl_key';
+          CREATE ROLE zelo_platform_core_ai_ci_app LOGIN PASSWORD '$app_key';
+          GRANT USAGE, CREATE ON SCHEMA public TO zelo_platform_core_ai_ci_ddl;
+          COMMIT;
+          DB_ROLES
+          export DATABASE_URL="postgresql://zelo_platform_core_ai_ci_ddl:$ddl_key@127.0.0.1:5432/zelo_platform_core_ai_ci?schema=public&connection_limit=2"
+          unset ddl_key
           node node_modules/prisma/build/index.js migrate deploy --schema apps/rental-api/prisma-deployment/schema.prisma
+          PGPASSWORD=zelo_ci_database_only psql -X -q -h 127.0.0.1 -U zelo_ci -d zelo_platform_core_ai_ci -v ON_ERROR_STOP=1 <<'DB_PRIVILEGES'
+          BEGIN;
+          GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO zelo_platform_core_ai_ci_app;
+          REVOKE INSERT, UPDATE, DELETE ON TABLE public._prisma_migrations FROM zelo_platform_core_ai_ci_app;
+          GRANT SELECT, USAGE ON ALL SEQUENCES IN SCHEMA public TO zelo_platform_core_ai_ci_app;
+          COMMIT;
+          DB_PRIVILEGES
+          export DATABASE_URL="postgresql://zelo_platform_core_ai_ci_app:$app_key@127.0.0.1:5432/zelo_platform_core_ai_ci?schema=public&connection_limit=2"
+          unset app_key
           node apps/platform-api/dist/initialize.js
           # 原启动强制要求完整数据；保留未初始化品类，以同一 SaaS 身份观察缺项后显式办理。
           node apps/rental-api/dist-ai/ai-fresh-main.js > "$CORE_AI_ROOT/api.log" 2>&1 &

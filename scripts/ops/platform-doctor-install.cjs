@@ -13,6 +13,7 @@ node scripts/ops/platform-doctor-install.cjs initialize --profile platform|publi
 node scripts/ops/platform-doctor-install.cjs bridge --profile platform --lock <候选锁绝对JSON> --platform-package <候选绝对tgz> --previous-lock <旧锁绝对JSON> --previous-package <旧绝对tgz>
 其他材料参数与 platform-doctor 相同。profile 必须显式选择。仅在本工具源码根办理。
 status 明确连接进程指定的 PostgreSQL 17 数据库，只读原账/结构/账号；不读取 .env。
+申请迁移确认和执行迁移使用独立迁移角色；initialize、授权和启动切换到同库运行角色。
 migrate 只接受已核空库或公共迁移前缀，使用原 Prisma migrate deploy；未知/未结束迁移停止。
 initialize 在真实数据就绪后调用原平台初始化，首次口令来自 SEED_PLATFORM_PASSWORD，重复不重置账号。
 bridge 只读核定旧 0.2.1/0.2.2 零 Core 同数据链向新版本前进，须在候选独立目录运行并提供原宿主 API/SaaS 会话；不办理切换。
@@ -52,7 +53,7 @@ async function main(args = process.argv.slice(2), environment = process.env) {
   let context, dispatched = false;
   try {
     context = await openInstallation(options, environment);
-    const before = await context.read();
+    const before = await context.read(command === 'migrate' ? 'migration' : 'runtime');
     if (command === 'migrate') {
       if (approval !== context.approval || !['empty', 'migration_pending', 'ready'].includes(before.state)) {
         console.log(JSON.stringify({ status: 'refused', reason: 'migration_approval_or_baseline', observation: before })); return 1;
@@ -62,7 +63,7 @@ async function main(args = process.argv.slice(2), environment = process.env) {
       await context.close();
       dispatched = true;
       const code = await migrate(context, environment);
-      const after = await context.read();
+      const after = await context.read('migration');
       const complete = code === 0 && after.state === 'ready';
       console.log(JSON.stringify({ status: complete ? 'applied' : 'unknown', commandExitCode: code, observation: after,
         recovery: '先重读 status 的原迁移账和物理状态；未结束收据须按原迁移恢复，不能自动重放。' }, null, 2));

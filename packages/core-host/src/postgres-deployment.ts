@@ -11,6 +11,9 @@ import { CoreAccessError } from "./access";
 import type { CoreHostSqlTransaction } from "./postgres";
 import type { CoreDeploymentObservationSource } from "./deployment";
 
+export { observePostgresRole, requirePostgresRole, verifyPostgresRuntime,
+  type PostgresRoleObservation, type PostgresRolePurpose } from "./postgres-role";
+
 type Reader = Pick<CoreHostSqlTransaction, "$queryRaw">;
 export interface CorePostgresDataPlan {
   data: CoreDataContract;

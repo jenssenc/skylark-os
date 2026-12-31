@@ -37,17 +37,17 @@ function fixedSource(root) {
   return { version: receipt.version, commit: receipt.source.commit, schemaSha256: hash(schema),
     receiptSha256: hash(files.read(path.join(root, 'platform.source.json'))), profile: receipt.profile };
 }
-async function installation(root, databaseUrl, environment) {
+async function installation(root, databaseUrl, environment, purpose) {
   const observed = await readInstallation({ root, profile: 'platform', cores: new Map(), capabilities: new Map() },
     { ...environment, DATABASE_URL: databaseUrl, ZELO_PLATFORM_DATABASE_URL: databaseUrl });
-  if (!observed.checked || observed.state !== 'ready' || observed.initialization.state !== 'initialized')
+  if (!observed.checked || observed.databaseRole !== purpose || observed.state !== 'ready' || observed.initialization.state !== 'initialized')
     throw Error('original_installation_not_verified');
   return observed;
 }
 async function emptyInstallation(root, databaseUrl, environment) {
   const observed = await readInstallation({ root, profile: 'platform', cores: new Map(), capabilities: new Map() },
     { ...environment, DATABASE_URL: databaseUrl, ZELO_PLATFORM_DATABASE_URL: databaseUrl });
-  if (!observed.checked || observed.state !== 'empty') throw Error('restore_target_empty_not_verified');
+  if (!observed.checked || observed.databaseRole !== 'migration' || observed.state !== 'empty') throw Error('restore_target_empty_not_verified');
 }
 function fileInventory(root) {
   files.ordinary(root, true);
@@ -132,7 +132,7 @@ async function backup(options, environment = process.env) {
   if (options.quiesced !== true) throw Error('maintenance_stop_required');
   if (files.inside(options.files, options.output) || files.inside(options.files, options.root)
     || files.inside(options.root, options.files)) throw Error('backup_paths_overlap');
-  await installation(options.root, environment.PLATFORM_BACKUP_DATABASE_URL, environment);
+  await installation(options.root, environment.PLATFORM_BACKUP_DATABASE_URL, environment, 'maintenance');
   const tables = await postgres.inventory(config);
   if (!tables.includes('_prisma_migrations')) throw Error('original_ledger_required');
   const payload = await postgres.withReadLock(config, tables, async locked => {
@@ -183,7 +183,7 @@ async function restore(options, environment = process.env) {
     writeNew(destination, Buffer.from(entry.data, 'base64'));
   }
   if (!isDeepStrictEqual(fileInventory(options.files), payload.files)) throw Error('restore_files_mismatch');
-  await installation(options.root, raw, environment);
+  await installation(options.root, raw, environment, 'migration');
   // 原账/文件核同后才停用恢复入口；操作/unknown/动作键与SecretBox材料不改，目标网络仍由维护者隔离。
   const accessIsolation = await postgres.isolateRestoredAccess(config, payload.tables);
   return { format: 'zelo-isolated-restore-1', state: 'restored_pending_application_verification', source,

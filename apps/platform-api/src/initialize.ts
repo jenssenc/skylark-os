@@ -1,6 +1,7 @@
 /** 独立公共库初始化命令。显式执行才连接，口令只从进程读取且不输出，退出总是关闭本Client。 */
 import "reflect-metadata";
 import { HttpException } from "@nestjs/common";
+import { requirePostgresRole } from "@rental-os/core-host/postgres-deployment";
 import { initializePublicPlatform } from "@rental-os/platform-server";
 import { PrismaClient } from "../generated/client";
 
@@ -9,6 +10,7 @@ async function initialize() {
   if (!process.env.DATABASE_URL?.trim() || !password) throw new Error("须配置独立DATABASE_URL及SEED_PLATFORM_PASSWORD");
   const database = new PrismaClient();
   try {
+    await requirePostgresRole(database, "runtime");
     const result = await initializePublicPlatform(database, password);
     process.stdout.write(JSON.stringify(result) + "\n");
   } finally { await database.$disconnect(); }

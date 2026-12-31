@@ -212,7 +212,7 @@ async function generatePublicClient(env) {
   }
 }
 
-async function publicDatabaseState(url) {
+async function publicDatabaseState(url, purpose) {
   assertExplicitPublicEnvironment();
   if (!clientStatus().ready) throw Error('请先执行 npm run db:generate 准备公共 Client。');
   const dataPlan = path.join(publicApi, 'dist/platform-data.js');
@@ -232,6 +232,7 @@ async function publicDatabaseState(url) {
   const mismatch = Error('目标库不是空库或账与结构一致的公共开发库，请核对专用数据库。');
   try {
     await readPostgresDatabaseContext(client, url);
+    if (purpose) await requirePublic('@rental-os/core-host/postgres-deployment').requirePostgresRole(client, purpose);
     const objects = await readPostgresSchemaObjects(client);
     if (!objects.length) return { applied: 0, pending: plan.migrationNames.length };
     if (!objects.some(row => row.name === '_prisma_migrations' && row.kind === 'BASE TABLE')) throw mismatch;
@@ -251,6 +252,8 @@ async function publicDatabaseState(url) {
     return { applied: receipts.length, pending: plan.migrationNames.length - receipts.length };
   } catch (error) {
     if (error === mismatch) throw error;
+    if (error.message?.startsWith('role_')) throw Error(purpose === 'migration'
+      ? '公共库迁移须使用独立迁移角色。' : '公共库初始化及运行须使用独立运行角色。');
     if (error.message === 'postgres_version') throw Error('本地预检仅支持 PostgreSQL 17。');
     if (['postgres_context', 'postgres_schema_permission'].includes(error.message))
       throw Error('无法核同公共开发库、当前 public schema 或 schema 使用权限。');
@@ -267,7 +270,7 @@ async function runProfile(profile, script) {
   if (!env.AUTH_TOKEN_SECRET?.trim()) throw Error('启动公共 API 前须显式设置 AUTH_TOKEN_SECRET。');
   if (!clientStatus().ready) throw Error('请先执行 npm run db:generate 准备公共 Client。');
   await npmRun(['build:platform-api'], env);
-  if ((await publicDatabaseState(database)).pending) throw Error('公共开发库迁移尚未完成，请显式执行 npm run db:migrate:deploy。');
+  if ((await publicDatabaseState(database, 'runtime')).pending) throw Error('公共开发库迁移尚未完成，请显式执行 npm run db:migrate:deploy。');
   if (script === 'dev:api') return npmRun(['start', '-w', '@rental-os/platform-api'], env);
   const manifest = localPath(require.resolve('concurrently/package.json'));
   return runNode([path.resolve(path.dirname(manifest), json(manifest).bin.concurrently), '-k', '-n', 'api,admin',
@@ -280,7 +283,7 @@ async function platformCommand(command) {
   if (command === 'validate') return publicPrisma(['validate'], publicEnvironment());
   if (!['migration-status', 'migrate', 'initialize'].includes(command)) throw Error('未知公共启动检查指令');
   const database = publicDatabaseUrl();
-  const state = await publicDatabaseState(database);
+  const state = await publicDatabaseState(database, command === 'migrate' ? 'migration' : command === 'initialize' ? 'runtime' : undefined);
   if (command === 'migration-status') { console.log(JSON.stringify(state)); return; }
   const env = publicEnvironment(database);
   if (command === 'migrate') return publicPrisma(['migrate', 'deploy'], env);

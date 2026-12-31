@@ -1,6 +1,7 @@
 /** 公共宿主唯一Prisma实例，只由公共schema生成。导入不读环境文件或连接数据库。
  * 所选宿主可在初始化前显式接管生命周期；默认零Core也由唯一宿主接管，独立初始化命令沿本模块原连接/断开钩子。 */
 import { Global, Injectable, Module, type OnModuleDestroy, type OnModuleInit } from "@nestjs/common";
+import { verifyPostgresRuntime } from "@rental-os/core-host/postgres-deployment";
 import { integrationTestWhere, type IntegrationTestUpdate } from "@rental-os/platform-server/integration-store";
 import { mapPrismaNullInputs } from "@rental-os/platform-server/prisma-runtime";
 import { PrismaClient, Prisma } from "../generated/client";
@@ -45,10 +46,15 @@ export class PlatformDatabaseClient extends PrismaClient implements OnModuleInit
     this.hostLifecycle = lifecycle;
   }
 
+  /** 原宿主接管启动时也必须先在同一池核权，不能用延迟连接跳过检查。 */
+  verifyRuntimeRole(): Promise<void> {
+    return verifyPostgresRuntime(this, process.env.DATABASE_CONNECT_ON_START === "true");
+  }
+
   async onModuleInit() {
     this.lifecycleHooksStarted = true;
     if (this.hostLifecycle) return this.hostLifecycle.onModuleInit();
-    if (process.env.DATABASE_CONNECT_ON_START === "true") await this.$connect();
+    await this.verifyRuntimeRole();
   }
   async onModuleDestroy() {
     this.lifecycleHooksStarted = true;

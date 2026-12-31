@@ -15,6 +15,7 @@ async function register() {
   const { manifest } = requireCrmDeploymentPackage(selectCrmDeployment(lock), lock.platform.versions);
   const database = new PlatformDatabaseClient();
   try {
+    await database.verifyRuntimeRole();
     const result = await database.$transaction(tx => registerPlatformCorePermissions(tx, [manifest]), { isolationLevel: "Serializable" });
     process.stdout.write(JSON.stringify({ status: "registered", ...result }) + "\n");
   } finally { await database.$disconnect(); }

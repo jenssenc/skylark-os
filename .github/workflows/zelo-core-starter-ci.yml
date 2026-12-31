@@ -32,7 +32,7 @@ jobs:
           --health-cmd="pg_isready -h 127.0.0.1 -U zelo_ci -d zelo_core_starter_ci"
           --health-interval=5s --health-timeout=3s --health-retries=30
     env:
-      DATABASE_URL: postgresql://zelo_ci:zelo_ci_database_only@127.0.0.1:5432/zelo_core_starter_ci?schema=public&connection_limit=1
+      DATABASE_URL: postgresql://offline:offline@127.0.0.1:1/zelo_core_starter_ci?schema=public&connection_limit=1
       CI_DIR: output/.tmp/zelo-core-starter-ci
     steps:
       - name: 检出固定源码
@@ -152,7 +152,29 @@ jobs:
           export AUTH_TOKEN_SECRET="$(openssl rand -hex 32)" SEED_PLATFORM_PASSWORD="CoreCi9-$(openssl rand -hex 12)"
           export API_PORT=3092 API_PROXY_TARGET=http://127.0.0.1:3092 ADMIN_PORT=5192 DATABASE_CONNECT_ON_START=true
           node node_modules/@prisma/engines/scripts/postinstall.js
+          ddl_key=$(openssl rand -hex 24)
+          app_key=$(openssl rand -hex 24)
+          printf '::add-mask::%s\n' "$ddl_key" "$app_key"
+          PGPASSWORD=zelo_ci_database_only psql -X -q -h 127.0.0.1 -U zelo_ci -d zelo_core_starter_ci -v ON_ERROR_STOP=1 <<DB_ROLES
+          BEGIN;
+          REVOKE TEMPORARY ON DATABASE zelo_core_starter_ci FROM PUBLIC;
+          CREATE ROLE zelo_core_starter_ci_ddl LOGIN PASSWORD '$ddl_key';
+          CREATE ROLE zelo_core_starter_ci_app LOGIN PASSWORD '$app_key';
+          GRANT USAGE, CREATE ON SCHEMA public TO zelo_core_starter_ci_ddl;
+          COMMIT;
+          DB_ROLES
+          export DATABASE_URL="postgresql://zelo_core_starter_ci_ddl:$ddl_key@127.0.0.1:5432/zelo_core_starter_ci?schema=public&connection_limit=1"
+          unset ddl_key
           node node_modules/prisma/build/index.js migrate deploy --schema "$task/deployment/schema.prisma"
+          PGPASSWORD=zelo_ci_database_only psql -X -q -h 127.0.0.1 -U zelo_ci -d zelo_core_starter_ci -v ON_ERROR_STOP=1 <<'DB_PRIVILEGES'
+          BEGIN;
+          GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO zelo_core_starter_ci_app;
+          REVOKE INSERT, UPDATE, DELETE ON TABLE public._prisma_migrations FROM zelo_core_starter_ci_app;
+          GRANT SELECT, USAGE ON ALL SEQUENCES IN SCHEMA public TO zelo_core_starter_ci_app;
+          COMMIT;
+          DB_PRIVILEGES
+          export DATABASE_URL="postgresql://zelo_core_starter_ci_app:$app_key@127.0.0.1:5432/zelo_core_starter_ci?schema=public&connection_limit=1"
+          unset app_key
           npm run initialize -w @rental-os/platform-api
           npm run build:admin -w @starter/ci-notes
           selected=$(node -p "require(process.argv[1]).directory" "$task/prepared.json")
@@ -406,7 +428,7 @@ jobs:
           set -euo pipefail
           task="$GITHUB_WORKSPACE/$CI_DIR"
           PGPASSWORD=zelo_ci_database_only psql -X -h 127.0.0.1 -p 5432 -U zelo_ci -d postgres --set=ON_ERROR_STOP=1 -c "CREATE DATABASE zelo_tickets_ai_ci OWNER zelo_ci"
-          export DATABASE_URL='postgresql://zelo_ci:zelo_ci_database_only@127.0.0.1:5432/zelo_tickets_ai_ci?schema=public&connection_limit=1'
+          export DATABASE_URL='postgresql://offline:offline@127.0.0.1:1/zelo_tickets_ai_ci?schema=public&connection_limit=1'
           runtime="$task/tickets-ai-runtime"
           export CORE_DEPLOYMENT_LOCK="$runtime/apps/platform-api/prisma-deployment/core.deployment.lock.json"
           export PLATFORM_AI_DATA_PACKAGE_DIR="$runtime/data-capabilities/ai-native"
@@ -415,7 +437,29 @@ jobs:
           export AUTH_TOKEN_SECRET="$(openssl rand -hex 32)" INTEGRATION_ENCRYPTION_KEY="$(openssl rand -hex 32)"
           export SEED_PLATFORM_PASSWORD="TicketsAi9-$(openssl rand -hex 12)" API_PORT=3093 API_PROXY_TARGET=http://127.0.0.1:3093 DATABASE_CONNECT_ON_START=true
           export TICKETS_AI_COST_DIAGNOSTICS=1
+          ddl_key=$(openssl rand -hex 24)
+          app_key=$(openssl rand -hex 24)
+          printf '::add-mask::%s\n' "$ddl_key" "$app_key"
+          PGPASSWORD=zelo_ci_database_only psql -X -q -h 127.0.0.1 -U zelo_ci -d zelo_tickets_ai_ci -v ON_ERROR_STOP=1 <<DB_ROLES
+          BEGIN;
+          REVOKE TEMPORARY ON DATABASE zelo_tickets_ai_ci FROM PUBLIC;
+          CREATE ROLE zelo_tickets_ai_ci_ddl LOGIN PASSWORD '$ddl_key';
+          CREATE ROLE zelo_tickets_ai_ci_app LOGIN PASSWORD '$app_key';
+          GRANT USAGE, CREATE ON SCHEMA public TO zelo_tickets_ai_ci_ddl;
+          COMMIT;
+          DB_ROLES
+          export DATABASE_URL="postgresql://zelo_tickets_ai_ci_ddl:$ddl_key@127.0.0.1:5432/zelo_tickets_ai_ci?schema=public&connection_limit=1"
+          unset ddl_key
           node "$runtime/node_modules/prisma/build/index.js" migrate deploy --schema "$runtime/apps/platform-api/prisma-deployment/schema.prisma"
+          PGPASSWORD=zelo_ci_database_only psql -X -q -h 127.0.0.1 -U zelo_ci -d zelo_tickets_ai_ci -v ON_ERROR_STOP=1 <<'DB_PRIVILEGES'
+          BEGIN;
+          GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO zelo_tickets_ai_ci_app;
+          REVOKE INSERT, UPDATE, DELETE ON TABLE public._prisma_migrations FROM zelo_tickets_ai_ci_app;
+          GRANT SELECT, USAGE ON ALL SEQUENCES IN SCHEMA public TO zelo_tickets_ai_ci_app;
+          COMMIT;
+          DB_PRIVILEGES
+          export DATABASE_URL="postgresql://zelo_tickets_ai_ci_app:$app_key@127.0.0.1:5432/zelo_tickets_ai_ci?schema=public&connection_limit=1"
+          unset app_key
           node "$runtime/apps/platform-api/dist/initialize.js"
           node "$runtime/apps/example-tickets-api/dist-ai/ai-main.mjs" > "$task/tickets-ai-api.log" 2>&1 &
           api_pid=$!
@@ -763,7 +807,7 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends fonts-noto-cjk
           PGPASSWORD=zelo_ci_database_only psql -X -h 127.0.0.1 -p 5432 -U zelo_ci -d postgres --set=ON_ERROR_STOP=1 -c "CREATE DATABASE zelo_public_agent_ci OWNER zelo_ci"
-          export DATABASE_URL='postgresql://zelo_ci:zelo_ci_database_only@127.0.0.1:5432/zelo_public_agent_ci?schema=public&connection_limit=1'
+          export DATABASE_URL='postgresql://offline:offline@127.0.0.1:1/zelo_public_agent_ci?schema=public&connection_limit=1'
           export AUTH_TOKEN_SECRET="$(openssl rand -hex 32)" INTEGRATION_ENCRYPTION_KEY="$(openssl rand -hex 32)"
           export SEED_PLATFORM_PASSWORD="PublicAgent9-$(openssl rand -hex 12)" DATABASE_CONNECT_ON_START=true
           export API_PORT=3096 API_PROXY_TARGET=http://127.0.0.1:3095 VITE_API_BASE_URL=/api
@@ -773,7 +817,29 @@ jobs:
           node node_modules/@prisma/engines/scripts/postinstall.js
           npm run db:generate
           npm run build
+          ddl_key=$(openssl rand -hex 24)
+          app_key=$(openssl rand -hex 24)
+          printf '::add-mask::%s\n' "$ddl_key" "$app_key"
+          PGPASSWORD=zelo_ci_database_only psql -X -q -h 127.0.0.1 -U zelo_ci -d zelo_public_agent_ci -v ON_ERROR_STOP=1 <<DB_ROLES
+          BEGIN;
+          REVOKE TEMPORARY ON DATABASE zelo_public_agent_ci FROM PUBLIC;
+          CREATE ROLE zelo_public_agent_ci_ddl LOGIN PASSWORD '$ddl_key';
+          CREATE ROLE zelo_public_agent_ci_app LOGIN PASSWORD '$app_key';
+          GRANT USAGE, CREATE ON SCHEMA public TO zelo_public_agent_ci_ddl;
+          COMMIT;
+          DB_ROLES
+          export DATABASE_URL="postgresql://zelo_public_agent_ci_ddl:$ddl_key@127.0.0.1:5432/zelo_public_agent_ci?schema=public&connection_limit=1"
+          unset ddl_key
           npm run db:migrate:deploy
+          PGPASSWORD=zelo_ci_database_only psql -X -q -h 127.0.0.1 -U zelo_ci -d zelo_public_agent_ci -v ON_ERROR_STOP=1 <<'DB_PRIVILEGES'
+          BEGIN;
+          GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO zelo_public_agent_ci_app;
+          REVOKE INSERT, UPDATE, DELETE ON TABLE public._prisma_migrations FROM zelo_public_agent_ci_app;
+          GRANT SELECT, USAGE ON ALL SEQUENCES IN SCHEMA public TO zelo_public_agent_ci_app;
+          COMMIT;
+          DB_PRIVILEGES
+          export DATABASE_URL="postgresql://zelo_public_agent_ci_app:$app_key@127.0.0.1:5432/zelo_public_agent_ci?schema=public&connection_limit=1"
+          unset app_key
           npm run db:initialize
           node apps/platform-api/dist-ai/ai-main.js > "$task/public-agent-api.log" 2>&1 &
           api_pid=$!
@@ -1127,12 +1193,34 @@ jobs:
           set -euo pipefail
           task="$GITHUB_WORKSPACE/$CI_DIR"
           PGPASSWORD=zelo_ci_database_only psql -X -h 127.0.0.1 -p 5432 -U zelo_ci -d postgres --set=ON_ERROR_STOP=1 -c "CREATE DATABASE zelo_tickets_mcp_ci OWNER zelo_ci"
-          export DATABASE_URL='postgresql://zelo_ci:zelo_ci_database_only@127.0.0.1:5432/zelo_tickets_mcp_ci?schema=public&connection_limit=4'
+          export DATABASE_URL='postgresql://offline:offline@127.0.0.1:1/zelo_tickets_mcp_ci?schema=public&connection_limit=4'
           export CORE_DEPLOYMENT_LOCK="$PWD/apps/platform-api/prisma-deployment-tickets-mcp/core.deployment.lock.json"
           export PLATFORM_MCP_DATA_PACKAGE_DIR="$task/mcp-data" TICKETS_MCP_CONFIGURATION="$task/tickets-mcp-config.json"
           export AUTH_TOKEN_SECRET="$(openssl rand -hex 32)" SEED_PLATFORM_PASSWORD="TicketsMcp9-$(openssl rand -hex 12)"
           export API_PORT=3094 API_PROXY_TARGET=http://127.0.0.1:3094 DATABASE_CONNECT_ON_START=true
+          ddl_key=$(openssl rand -hex 24)
+          app_key=$(openssl rand -hex 24)
+          printf '::add-mask::%s\n' "$ddl_key" "$app_key"
+          PGPASSWORD=zelo_ci_database_only psql -X -q -h 127.0.0.1 -U zelo_ci -d zelo_tickets_mcp_ci -v ON_ERROR_STOP=1 <<DB_ROLES
+          BEGIN;
+          REVOKE TEMPORARY ON DATABASE zelo_tickets_mcp_ci FROM PUBLIC;
+          CREATE ROLE zelo_tickets_mcp_ci_ddl LOGIN PASSWORD '$ddl_key';
+          CREATE ROLE zelo_tickets_mcp_ci_app LOGIN PASSWORD '$app_key';
+          GRANT USAGE, CREATE ON SCHEMA public TO zelo_tickets_mcp_ci_ddl;
+          COMMIT;
+          DB_ROLES
+          export DATABASE_URL="postgresql://zelo_tickets_mcp_ci_ddl:$ddl_key@127.0.0.1:5432/zelo_tickets_mcp_ci?schema=public&connection_limit=4"
+          unset ddl_key
           node node_modules/prisma/build/index.js migrate deploy --schema apps/platform-api/prisma-deployment-tickets-mcp/schema.prisma
+          PGPASSWORD=zelo_ci_database_only psql -X -q -h 127.0.0.1 -U zelo_ci -d zelo_tickets_mcp_ci -v ON_ERROR_STOP=1 <<'DB_PRIVILEGES'
+          BEGIN;
+          GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO zelo_tickets_mcp_ci_app;
+          REVOKE INSERT, UPDATE, DELETE ON TABLE public._prisma_migrations FROM zelo_tickets_mcp_ci_app;
+          GRANT SELECT, USAGE ON ALL SEQUENCES IN SCHEMA public TO zelo_tickets_mcp_ci_app;
+          COMMIT;
+          DB_PRIVILEGES
+          export DATABASE_URL="postgresql://zelo_tickets_mcp_ci_app:$app_key@127.0.0.1:5432/zelo_tickets_mcp_ci?schema=public&connection_limit=4"
+          unset app_key
           npm run initialize -w @rental-os/platform-api
           node apps/example-tickets-api/dist-mcp/mcp-main.mjs > "$task/tickets-mcp-api.log" 2>&1 &
           api_pid=$!

@@ -28,7 +28,7 @@ export class PlatformApplicationLifecycle implements OnModuleInit, OnModuleDestr
   private async initialize(): Promise<void> {
     try {
       if (this.stopping) return;
-      if (process.env.DATABASE_CONNECT_ON_START === "true") await this.database.$connect();
+      await this.database.verifyRuntimeRole();
     } catch (error) {
       this.stop();
       // 启动入口在init/listen失败后关闭同一个Nest应用，保持HTTP dispose先于断库。

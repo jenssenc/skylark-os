@@ -134,7 +134,7 @@ function platformReadme(source: PlatformSourceIdentity, installation = false): s
     `这是不包含业务 Core 的底座源码，来源固定于 [${source.commit}](${source.repository}/tree/${source.commit})。\n\n` +
     `公共 API 和后台提供登录、租户/人员/角色、基础设置及 Core 授权入口。侧栏、面包屑、通知、休息和面板属于公共后台。\n\n` +
     `## 本地运行\n\n使用 Node 22.12 或更新的 LTS 补丁与 npm，准备自己的独立 PostgreSQL 17。初始化和API启动直接读取当前进程的 DATABASE_URL、AUTH_TOKEN_SECRET 和 SEED_PLATFORM_PASSWORD，配置模板见 .env.example。PowerShell使用 $env:变量名 = '自己的值'，Bash使用 export 变量名='自己的值'；配置、Client与迁移顺序见[公共API五步](apps/platform-api/README.md#默认零-core-的五步)。\n\n` +
-    "```sh\nnpm ci\nnpm run db:generate\nnpm run build\nnpm run db:migrate:deploy\nnpm run db:initialize\nnpm run dev\n```\n\n" +
+    "```sh\nnpm ci\nnpm run db:generate\nnpm run build\n# 用独立迁移角色执行获准的迁移\nnpm run db:migrate:deploy\n# 将 DATABASE_URL 换为同库运行角色\nnpm run db:initialize\nnpm run dev\n```\n\n" +
     `命令会使用公共 Prisma schema 和迁移；首次初始化建立平台管理账号，重复执行不重置已有账号。后台默认 5176，API 默认 3000；自己的环境、迁移与服务启动由使用者办理。\n\n` +
     (installation ? `安装前可运行 npm run doctor -- --steps；显式选择组合、数据库就绪读取、迁移确认及升级原收据见[安装入口](apps/platform-api/README.md#显式安装与真实就绪)。默认诊断不连接数据库，安装与升级命令分别执行。\n\n` : "") +
     `只读类型检查可在准备依赖后运行 npm run check:types，在内存生成所选公共声明并读取完整配置，不要求先生成磁盘Client或启动数据库。\n\n` +

@@ -35,7 +35,7 @@ export class CrmApplicationLifecycle implements OnModuleInit, OnModuleDestroy, O
   private async initialize(): Promise<void> {
     try {
       if (this.stopping) return;
-      if (process.env.DATABASE_CONNECT_ON_START === "true") await this.database.$connect();
+      await this.database.verifyRuntimeRole();
       if (this.stopping) return;
       await this.permissions.initialize();
       if (!this.stopping) { this.reminders?.start(); this.imports?.start(); this.automation?.onModuleInit(); this.outreach?.start(); this.discovery?.start(); }

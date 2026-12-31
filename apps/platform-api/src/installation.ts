@@ -7,7 +7,8 @@ import { dirname, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { CORE_CONTRACT_VERSION, CoreDeploymentLockSchema, checkPlatformDataCapabilities,
   type CoreDeploymentLock, type CoreDataObservation } from "@rental-os/core-contracts";
-import { createPostgresCoreDeploymentObservation, type CorePostgresDataPlan } from "@rental-os/core-host/postgres-deployment";
+import { createPostgresCoreDeploymentObservation, observePostgresRole,
+  type CorePostgresDataPlan, type PostgresRolePurpose } from "@rental-os/core-host/postgres-deployment";
 import { postgresStructureFromMigrations, readPostgresPhysicalData } from "@rental-os/platform-core-host";
 import { initializePublicPlatform, PlatformManagementRepository } from "@rental-os/platform-server";
 import { Prisma, PrismaClient } from "../generated/client";
@@ -27,6 +28,7 @@ export interface InstallationSelection {
 type Receipt = { name: string; checksum: string; finished: Date | null; rolledBack: Date | null; failed: boolean | number | bigint };
 export interface InstallationObservation {
   checked: boolean;
+  databaseRole?: PostgresRolePurpose;
   state: "unknown" | "incompatible" | "migration_incomplete" | "empty" | "migration_pending" | "ready";
   reason: string;
   selectionSha256: string;
@@ -91,8 +93,9 @@ async function initialization(database: PrismaClient, transaction: Prisma.Transa
 }
 
 /** 必须由显式命令传入 Client。无法读取不是空库；未结束原收据不自动重放。 */
-export function observeInstallation(database: PrismaClient, selected: InstallationSelection): Promise<InstallationObservation> {
-  return observeOriginalInstallation(database, selected);
+export function observeInstallation(database: PrismaClient, selected: InstallationSelection,
+  purpose?: PostgresRolePurpose): Promise<InstallationObservation> {
+  return observeOriginalInstallation(database, selected, purpose);
 }
 
 /** 原维护读取已持有主体事务时复用同一Tx，避免单连接池中嵌套申请连接。
@@ -100,11 +103,11 @@ export function observeInstallation(database: PrismaClient, selected: Installati
 export function observeInstallationInTransaction(database: PrismaClient, selected: InstallationSelection,
   transaction: Prisma.TransactionClient): Promise<InstallationObservation> {
   if (!transaction || transaction === database || "$transaction" in transaction) throw new Error("installation_transaction_required");
-  return observeOriginalInstallation(database, selected, transaction);
+  return observeOriginalInstallation(database, selected, "runtime", transaction);
 }
 
 async function observeOriginalInstallation(database: PrismaClient, selected: InstallationSelection,
-  transaction?: Prisma.TransactionClient): Promise<InstallationObservation> {
+  purpose?: PostgresRolePurpose, transaction?: Prisma.TransactionClient): Promise<InstallationObservation> {
   const result: InstallationObservation = { checked: false, state: "unknown", reason: "database_unavailable",
     selectionSha256: selected.sha256, applied: null, pending: null, initialization: { state: "not_checked" } };
   let stage = "metadata_visibility";
@@ -118,6 +121,9 @@ async function observeOriginalInstallation(database: PrismaClient, selected: Ins
       const meta = visibility[0];
       if (!meta?.databaseName || !meta.schemaName || !meta.canUseSchema)
         return { ...result, reason: "metadata_visibility_unverified" };
+      const role = await observePostgresRole(tx, purpose);
+      if (role.state !== "verified") return { ...result, reason: role.reason };
+      result.databaseRole = role.purpose;
       stage = "database_inventory";
       const objects = await tx.$queryRaw<Array<{ name: string; kind: string }>>`
         SELECT c.relname AS "name",
@@ -188,11 +194,11 @@ async function observeOriginalInstallation(database: PrismaClient, selected: Ins
 }
 
 export async function initializeInstallation(database: PrismaClient, selected: InstallationSelection, password: string) {
-  const before = await observeInstallation(database, selected);
+  const before = await observeInstallation(database, selected, "runtime");
   if (before.state !== "ready" || !["uninitialized", "initialized"].includes(before.initialization.state))
     throw new Error("installation_not_ready");
   // 原服务在写入事务重新核账号；不复制账号、权限目录或授予逻辑。
   const result = await initializePublicPlatform(database, password);
-  const after = await observeInstallation(database, selected);
+  const after = await observeInstallation(database, selected, "runtime");
   return { result, observation: after };
 }

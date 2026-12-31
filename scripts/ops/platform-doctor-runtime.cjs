@@ -171,9 +171,13 @@ async function openInstallation(options, environment = process.env) {
   const database = new PrismaClient({ datasourceUrl: target.value });
   const approval = files.hash(JSON.stringify({ selection: selection.sha256, target: target.identity }));
   return { api, database, selection, approval, target,
-    read: async () => {
+    read: async purpose => {
       await readPostgresDatabaseContext(database, new URL(target.value));
-      return api.observeInstallation(database, selection);
+      const observation = await api.observeInstallation(database, selection, purpose);
+      // 同树旧构建可能忽略新增的用途参数；未取得实际角色判定时不能继续写入。
+      if (observation.checked && (!['runtime', 'migration', 'maintenance'].includes(observation.databaseRole)
+        || purpose && observation.databaseRole !== purpose)) throw Error('role_unverified');
+      return observation;
     }, close: () => database.$disconnect() };
 }
 
@@ -181,7 +185,9 @@ async function readInstallation(options, environment = process.env) {
   let context;
   try {
     context = await openInstallation(options, environment);
-    return { ...await context.read(), migrationApproval: context.approval, authorization: 'database-account-only',
+    const observation = await context.read();
+    return { ...observation, authorization: 'database-account-only',
+      ...(observation.checked && observation.databaseRole === 'migration' ? { migrationApproval: context.approval } : {}),
       login: 'not_checked', service: 'not_checked', business: 'not_checked' };
   } catch (error) {
     const reasons = {
@@ -192,6 +198,7 @@ async function readInstallation(options, environment = process.env) {
       postgres_version: '仅支持 PostgreSQL 17；已停止原账观察和后续办理。',
       postgres_context: '当前数据库/schema 与显式 URL 不一致；停止观察，不改连接或搜索路径。',
       postgres_schema_permission: '缺少当前 schema 的 USAGE 权限；不授予权限或推断为空库。',
+      role_unverified: '未核定实际数据库角色；核对同树构建、登录身份和目标授权。',
       migration_inventory: '重新核同版本 schema、原迁移目录和文件类型；不覆盖历史 SQL。',
       ai_selection: '提供零 Core 公共 AI 的固定锁与数据包，使用对应组合生成的 Client。',
       installation_selection: '固定锁须与本树 Node、正式合同和公共数据计划一致。',
@@ -254,6 +261,32 @@ async function inspectBridge(options, previous, environment = process.env) {
     return { exitCode: 1, status: 'refused', reason: known.includes(error.message) ? error.message : 'bridge_evidence_unavailable',
       deployment: 'not_checked', repair: '只支持旧 0.2.1/0.2.2 零 Core 同数据链的严格前进版本。核正式归档、两锁、新目录原字节、旧宿主 SaaS 会话和同一原库；其他组合交所属维护者处理。' };
   } finally { if (context) await context.close().catch(() => {}); }
+}
+
+// 原 workspace / 发行命令接收 DATABASE_URL。固定本树的 Client 和 schema，禁止把额外参数透传给 Prisma 改写目标。
+async function deploySelected(profile, environment) {
+  if (!['platform', 'public-ai'].includes(profile)) throw Error('installation_profile');
+  const schema = path.join(host, profile === 'platform' ? 'prisma/schema.prisma' : 'prisma-deployment/schema.prisma');
+  files.ordinary(schema);
+  assertNoEnvironmentFiles(schema);
+  const url = postgresDatabaseUrl(environment.DATABASE_URL);
+  const { PrismaClient } = require(files.localDependency(root, path.join(host, 'generated/client/index.js')));
+  const database = new PrismaClient({ datasourceUrl: url.href });
+  try {
+    await readPostgresDatabaseContext(database, url);
+    await load('@rental-os/core-host/postgres-deployment').requirePostgresRole(database, 'migration');
+  } finally { await database.$disconnect(); }
+  const code = await migrate({ selection: { schema }, target: { value: url.href } }, environment);
+  if (code !== 0) throw Error('migration_unconfirmed');
+}
+
+if (require.main === module) {
+  const args = process.argv.slice(2);
+  if (args.length !== 2 || args[0] !== 'deploy') process.exitCode = 2;
+  else deploySelected(args[1], process.env).catch(() => {
+    console.error('迁移未确认；核对同树构建、原库和迁移角色，先用 status 核原账，不自动重发。');
+    process.exitCode = 1;
+  });
 }
 
 /** Prisma 原 migrate deploy 负责原账及排他锁。捕获但不转印含目标信息的子进程输出。 */

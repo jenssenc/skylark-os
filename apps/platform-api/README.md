@@ -82,11 +82,14 @@ Core 步骤复用[唯一管理合同](../../packages/core-contracts/README.md#co
 
 ## 显式安装与真实就绪
 
+同一目标库按[数据库角色](../../packages/core-host/README.md#postgresql-17-角色)分开连接。先用迁移角色执行 `status` 和获准的迁移，迁移后切换到运行角色做初始化、授权和 API 启动。只读观察的 `databaseRole` 仅表示已核实的用途；只有迁移角色能取得迁移确认值。缺权或无法核实先核对角色与同树构建，不使用库主代办。
+
 [安装命令](../../scripts/ops/platform-doctor-install.cjs)要求显式选择 `platform` 或 `public-ai`，只使用工具同树的宿主、依赖、生成 Client 和原迁移。先按下方五步完成依赖、Client 和构建；公共 AI 先取得正式选装源码，并配置下文的锁和数据包。完整仓库的零 Core 使用 `ZELO_PLATFORM_DATABASE_URL`，继续限制为回环独立 `zelo_platform_*` 库；解包发行使用进程 `DATABASE_URL`。存在会被 Prisma 发现的 `.env` 时拒绝办理，不读取内容。
 
 ```sh
 node scripts/ops/platform-doctor-install.cjs status --profile platform
 node scripts/ops/platform-doctor-install.cjs migrate --profile platform --approve <本次status的migrationApproval>
+# 将当前进程的数据库配置换为同库运行角色
 node scripts/ops/platform-doctor-install.cjs initialize --profile platform
 node scripts/ops/platform-doctor.cjs --profile platform --database --steps
 ```
@@ -237,7 +240,7 @@ node scripts/ops/platform-doctor-upgrade.cjs receipt --sha256 <同一摘要>
 | `AUTH_TOKEN_SECRET` | API 启动及公共认证，使用部署方自己的随机密钥 |
 | `SEED_PLATFORM_PASSWORD` | 初始化口令至少 8 位且包含字母和数字，已有账号保留原口令 |
 | `API_PORT` | API 默认 3000，允许 1～65535 的整数 |
-| `DATABASE_CONNECT_ON_START` | 显式设为 `true` 时在数据库模块初始化阶段连接，其他情况下实际请求建立连接 |
+| `DATABASE_CONNECT_ON_START` | 设为 `true` 时先显式连接；其他情况由启动核权建立连接。两者均在初始化和作业之前检查运行角色 |
 
 `PLATFORM_DATA_SOURCE` 在启动时固定为 `postgresql`。邮件、集成及包管理使用各自下文配置。以下命令由使用者在自己的独立环境办理。
 
@@ -246,6 +249,7 @@ npm ci
 npm run prisma:generate -w @rental-os/platform-api
 npm run build -w @rental-os/platform-api
 npm run prisma:migrate:deploy -w @rental-os/platform-api
+# 将 DATABASE_URL 换为同库运行角色
 npm run initialize -w @rental-os/platform-api
 npm run start -w @rental-os/platform-api
 ```

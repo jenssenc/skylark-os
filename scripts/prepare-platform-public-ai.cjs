@@ -87,7 +87,7 @@ async function preparePlatformPublicAi({ repo, repository, commit, deps }) {
       'check:types': 'npm run lint',
       'start': 'npm run start:ai -w @rental-os/platform-api',
       'dev': 'vite apps/platform-admin --config apps/platform-admin/vite.config.ts --mode public-ai --host 127.0.0.1 --strictPort',
-      'db:migrate:deploy': 'prisma migrate deploy --schema apps/platform-api/prisma-deployment/schema.prisma',
+      'db:migrate:deploy': 'node scripts/ops/platform-doctor-runtime.cjs deploy public-ai',
       'db:initialize': 'npm run initialize -w @rental-os/platform-api',
       'grant:ai': 'npm run grant:ai -w @rental-os/platform-api --' } }, { verifySpecifications: true });
   files.set('package.json', json(projected.root));

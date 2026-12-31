@@ -8,7 +8,7 @@ import * as shared from "@rental-os/shared";
 import { CoreDeploymentLockSchema, compareCoreReleaseVersions, type CoreDataObservation, type CoreDeploymentLock, type CorePlatformDataCapabilityRelease, type CoreRemovalAssessment } from "@rental-os/core-contracts";
 import { CoreAccessError, createCoreDeployedCatalogueFactory, createCoreTransactionCatalogues, type CoreDeployedCatalogue } from "@rental-os/core-host";
 import type { CoreHostSqlTransaction } from "@rental-os/core-host/postgres";
-import { createPostgresCoreDeploymentObservation, type CorePostgresDataPlan } from "@rental-os/core-host/postgres-deployment";
+import { createPostgresCoreDeploymentObservation, verifyPostgresRuntime, type CorePostgresDataPlan } from "@rental-os/core-host/postgres-deployment";
 import { createPostgresCoreDeploymentAdmission } from "@rental-os/core-host/postgres-deployment-admission";
 import { createPublicCoreDependencies } from "@rental-os/platform-api/core-dependencies";
 import { createPublicPlatformDataPlan } from "@rental-os/platform-api/data-plan";
@@ -412,7 +412,7 @@ export function composeRentalApplication<Binding = never, Additional = unknown>(
     jobs: rental.integrations.ledger, notifications: rental.integrations.ledger,
     permissionStartup, legacyAccess, installation,
     lifecycle: new RentalApplicationLifecycle(rental, () => database.$disconnect(),
-      configuration.get<string>("DATABASE_CONNECT_ON_START") === "true" ? () => database.$connect() : undefined,
+      () => verifyPostgresRuntime(database, configuration.get<string>("DATABASE_CONNECT_ON_START") === "true"),
       permissionStartup, legacy ? async () => { verifyDataPackage?.();
         await database.$transaction(async transaction => { await source(transaction).historical!.read(); }, { isolationLevel: "RepeatableRead" });
       } : readPhasedData ? async () => {

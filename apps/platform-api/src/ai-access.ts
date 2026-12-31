@@ -54,7 +54,10 @@ async function main(args: string[]) {
   if (!process.env.DATABASE_URL?.trim()) throw new PublicAiGrantError("须配置独立 DATABASE_URL");
   const observeData = await selectPublicAiData(process.env.CORE_DEPLOYMENT_LOCK_FILE ?? "", process.env.PLATFORM_AI_DATA_PACKAGE_DIR ?? "");
   const database = new PlatformDatabaseClient();
-  try { console.log(JSON.stringify(await grantPublicAiRole(database, { roleId, access }, observeData))); }
+  try {
+    await database.verifyRuntimeRole();
+    console.log(JSON.stringify(await grantPublicAiRole(database, { roleId, access }, observeData)));
+  }
   finally { await database.$disconnect(); }
 }
 

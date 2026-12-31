@@ -31,7 +31,7 @@ export class MultimodalApplicationLifecycle implements OnModuleInit, OnModuleDes
   private async initialize(): Promise<void> {
     try {
       if (this.stopping) return;
-      if (process.env.DATABASE_CONNECT_ON_START === "true") await this.database.$connect();
+      await this.database.verifyRuntimeRole();
       if (this.stopping) return;
       await this.permissions.initialize();
       // 只启动本宿主显式启用的原作业。权限登记期间收到停机请求时不能再次开始领取。

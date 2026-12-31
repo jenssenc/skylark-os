@@ -14,6 +14,7 @@ async function register() {
   const { manifest } = requireTicketsDeploymentPackage(lock.cores[0], coreDeploymentHostVersions(lock));
   const database = new PlatformDatabaseClient();
   try {
+    await database.verifyRuntimeRole();
     const result = await database.$transaction(tx => registerPlatformCorePermissions(tx, [manifest]), { isolationLevel: "Serializable" });
     process.stdout.write(JSON.stringify({ status: "registered", ...result }) + "\n");
   } finally { await database.$disconnect(); }

@@ -26,7 +26,7 @@ export class CoreApplicationLifecycle implements OnModuleInit, OnModuleDestroy, 
   private async initialize(): Promise<void> {
     try {
       if (this.stopping) return;
-      if (process.env.DATABASE_CONNECT_ON_START === "true") await this.database.$connect();
+      await this.database.verifyRuntimeRole();
       if (this.stopping) return;
       await this.permissions.initialize();
     } catch (error) {

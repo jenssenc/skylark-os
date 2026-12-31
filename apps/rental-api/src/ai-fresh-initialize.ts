@@ -1,5 +1,6 @@
 /** Explicit first-install Rental setup, after the complete v2 data gate. */
 import { isAbsolute } from "node:path";
+import { requirePostgresRole } from "@rental-os/core-host/postgres-deployment";
 import { readCorePackageOrdinaryFile } from "@rental-os/platform-core-host/core-package-preflight";
 import { initializeRentalCategories } from "@rental-os/rental-core/initialize-categories";
 import { readFreshRentalAiSelection } from "./ai-fresh-main";
@@ -15,6 +16,7 @@ export async function initializeFreshRental(select = readFreshRentalAiSelection)
   const database = new RentalDatabaseClient();
   try {
     const result = await database.$transaction(async transaction => {
+      await requirePostgresRole(transaction, "runtime");
       await selected.data().phasedData(transaction);
       const admin = await transaction.user.findUnique({ where: { id: "user_saas_admin" },
         select: { id: true, tenantId: true, isSaasAdmin: true, isActive: true, tenant: { select: { code: true, status: true } } } });

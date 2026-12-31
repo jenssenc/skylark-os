@@ -200,10 +200,16 @@ function isolateClone(admin, database) {
 }
 function grantCloneAccess(admin, database, user) {
   const name = ownedClone(database), role = quoteSqlIdentifier(user), schema = selectedSchema(admin, database);
-  sql(admin, 'GRANT CONNECT ON DATABASE ' + name + ' TO ' + role, { database: 'postgres' });
-  sql(admin, 'GRANT USAGE ON SCHEMA ' + schema + ' TO ' + role, { database });
-  sql(admin, 'GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA ' + schema + ' TO ' + role, { database });
-  sql(admin, 'GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA ' + schema + ' TO ' + role, { database });
+  // 不给应用留下可写原账的窗口。缺原账或中途失败时，同一事务内的连接授权也一起撤销。
+  sql(admin, [
+    'BEGIN',
+    'GRANT USAGE ON SCHEMA ' + schema + ' TO ' + role,
+    'GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA ' + schema + ' TO ' + role,
+    'REVOKE INSERT, UPDATE, DELETE ON TABLE ' + schema + '."_prisma_migrations" FROM ' + role,
+    'GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA ' + schema + ' TO ' + role,
+    'GRANT CONNECT ON DATABASE ' + name + ' TO ' + role,
+    'COMMIT;'
+  ].join(';\n'), { database });
 }
 function revokeCloneAccess(admin, database, user) {
   const name = ownedClone(database), role = quoteSqlIdentifier(user), schema = selectedSchema(admin, database);
