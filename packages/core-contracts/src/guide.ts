@@ -1,5 +1,6 @@
 /** 从公开接入手册的快速入口和Agent模板生成随包指南，字段仍以正式合同为唯一来源。 */
 import type { z } from "zod";
+import { examplePath } from "./development-examples";
 import { CORE_CONTRACT_VERSION, CorePackagePathSchema, type CoreManifest, type CoreSourceSchema } from "./manifest";
 
 export const CORE_GUIDE_SOURCE_FILE = "packages/core-contracts/README.md";
@@ -28,6 +29,9 @@ export function pinCoreDocumentationLinks(text: string, sourceFile: string, sour
       if (/^[a-z][a-z0-9+.-]*:/i.test(target) || retainLocalFragments && target.startsWith("#")) return link;
       const resolved = new URL(target, original);
       if (!resolved.href.startsWith(base.href)) throw new Error("文档链接越出固定源码仓库");
+      // 公开包的离线样板位于 examples；Git 中同一份实现仍在原包或宿主。
+      if (sourceFile === CORE_GUIDE_SOURCE_FILE)
+        resolved.pathname = base.pathname + examplePath(resolved.pathname.slice(base.pathname.length), "source");
       // 包内实现和资料随 Core 单独更新；越出包的公共资料仍属于所选底座提交。
       const pinned = packageBase && packageDestination && resolved.href.startsWith(packageBase.href)
         ? new URL(resolved.href.slice(packageBase.href.length), packageDestination).href : resolved.href;

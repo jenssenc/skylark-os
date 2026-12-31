@@ -1,5 +1,7 @@
 # Core 接入契约
 
+**开发业务 Core**　[五关与三级样板](#core-builder) · [公共能力清单](#platform-capabilities) · [给编码 AI 的同版指引](../../.agents/skills/zelo-core-builder/SKILL.md)。没有技能或私有资料也能从这里开始。
+
 **首次接入或升级** 先查[公共能力接入与升级规范](#platform-capabilities)，再按[岗位助手登记](../platform-admin/README.md#agent-contributions-v1)选择只读、目标准备或正式会话。
 
 **业务页接入 Agent** 请先阅读[公共后台接入规范 v1](../platform-admin/README.md#business-agent-v1)。标准租户工作台由底座默认提供。Core 在原获权业务组件中通过 `@rental-os/platform-admin/core` 的 `CoreAgentReference` 声明可选的订单、运单或设置项引用。正式对话、工具、审批与结果另按当前业务合同登记。不得复制一套侧栏、模型连接、权限或执行账。
@@ -170,9 +172,61 @@ Rental 与 CRM 的日常开发已迁入同一个 Zelo workspace，分别位于 `
 
 安装和更新不得覆盖已有源码 workspace、已发布包或其他摘要目录；也不自动把第三方 Git 仓库并入本仓。需要自行开发第三方 Core 时，明确迁入固定源码并保留许可、历史来源及独立版本，再按本仓开发/发布流程处理。Core 无论来自哪里，都只贡献业务正文与获权入口，服从下文的底座 UI/token 和 Core/空间导航契约。
 
+<a id="core-builder"></a>
+
+## 从需求到交包的五关
+
+先找事实和写入的责任方。核实际受众、租户、成员、容器及原对象的读写范围，再查这次宿主装了什么、Core 已经怎样封装。公开解包时从根目录的 `platform.source.json` 看固定提交和文件摘要，生成包再对照 `core.scaffold.json`。准备好同版锁定依赖后，在底座根运行：
+
+```sh
+npm run build -w @rental-os/core-contracts
+node packages/core-contracts/dist/capabilities.js --repo . --query CorePage --json
+```
+
+查看命中项的 `entry`、消费者、来源和未覆盖范围。索引缺席时按[公共能力清单](#platform-capabilities)、[正式包出口](package.json)和[后台插槽](../platform-admin/src/core/README.md#页面只声明当前操作)定位。导出不等于装配，装配也不等于成员已获权。
+
+例如“在排程上给记录附凭证”：已有[记录构件](../example-records-core/src/business-definition.ts)和获权文件端口就直接用附件；要同时显示排程则由 Core 在正文中组合专业时间轴和附件区。已声明附件却没有[文件适配](../example-records-core/host/api/src/files.ts)，由宿主补装配，暂不提供上传。若所选公共接口不能表达所需的跨域引用，交底座补合同，不自行读别的 Core 的表。凭证归属、何时允许附加仍由原 Core 判定。
+
+1. **确认蓝图。** 按[业务摘要](#先审阅领域蓝图)核状态、金额和数量精度、权限、审批目标、原键和收据，列出复用点与缺口。业务负责人确认后，[预览计划](#按蓝图预览或新增)，核对指纹再创建。普通[本人条目模板](#安全生成最小-core)与蓝图骨架二选一。存量项目先对照影响，`--add-blueprint` 只补缺失声明。
+2. **数据和服务。** 按核定的前缀检查每个 SQL 名称，原迁移只追加。用[原 DTO 和动作](#从蓝图绑定原服务和请求)派生路由、OpenAPI 和请求，原事务核身份、修订、批准和同键冲突。对形成清单与实际入口的候选运行 `node packages/core-contracts/dist/doctor.js <交付目录> --scope=server`。
+3. **GUI。** 先选宿主及[登记页母版](../platform-admin/src/core/README.md#登记页的可选组合)，再组合行业内容。错误：`<div style={{paddingTop: 16}}><CorePage>…</CorePage></div>` 给整页补白。修正：删除外层，从 `<CorePage actions={actions}>…</CorePage>` 开始。顶部操作进公共槽位，时间轴可保留自己的泳道和刻度。不要改外壳、主题、会话或公共组件内部，也不要用负边距抵消。执行 `doctor.js <交付目录> --scope=ui`，另在实页核顶栏至正文间距、明暗、宽窄、键盘、切换和返回。
+4. **Agent 和协同。** 只选[明确开放的动作](#从原业务动作选择-agent-能力)和同版恢复口。核检查点、原提案、[事件与受权摘要](#原事务中的事件自动化与摘要)，执行 `doctor.js <交付目录> --scope=ai`。停用 AI 后再走一次 GUI；停新后用独立读权核原结果。
+5. **验收与交包。** 按所选宿主跑[完整 doctor](#用-doctor-核对交付候选)，区分必改、未核和复用建议。用[隔离库六组](#隔离库合规核验)记录业务、事件、批准消费和收据，未启用 AI 不能报六组通过。先 [check.js](#先检查一个-core-包)，再用 [pack.js 和 prepare-install.js](#打包与本地安装准备)按摘要核对新归档和独占待部署目录。交付固定版本、`core.manifest.json`、`openapi.json`、`CORE_GUIDE.md`、迁移、摘要与实测和缺项。打包仍执行强制诊断，准备完成不授予迁移、启用或发布权。
+
+<a id="core-samples"></a>
+
+### 同版三级样板
+
+下面链接在完整仓库指向原包及宿主，在[公开源码归档](#单独取出底座源码)指向 `examples/` 下的同名目录。它们是开发资料，不加入默认 workspace、依赖锁或部署锁。阅读和类型核对不需要运行服务。启动选装组合需另行准备对应模块、同版依赖、独立数据库、授权及部署锁，不能把示例目录当作已安装的标准包。
+
+- **L1 工单 0.3.0**：[基础迁移](../example-tickets-core/migrations/001-tickets.sql)只有租户锁、工单和操作三表。[设置、列表、新建、详情](../example-tickets-core/admin/index.tsx)沿[原服务](../example-tickets-core/src/service.ts)核租户开通、成员分配和动作权限。当前分类扩展另有 [003](../example-tickets-core/migrations/003-ticket-category.sql)；[002 的五张 MCP 表](../example-tickets-core/migrations/002-tenant-mcp.sql)只属选装。停新、重开和原键恢复见[宿主说明](../../apps/example-tickets-api/README.md)。
+- **L2 记录 0.1.0**：[字段和扩展权限](../example-records-core/src/business-definition.ts)接[构件及事务](../example-records-core/src/business-components.ts)。沿[导入导出、评论与附件](../example-records-core/README.md#批量与文件传输)检查逐项授权，再看[确定性自动化](../example-records-core/src/automation.ts)怎样从原收据确认 `record.changed`、用同一动作键准备归档和核回结果。须有[宿主参加者](../example-records-core/host/api/src/assembly.ts)和所选文件端口；声明不证明已投递。
+- **L3 开始处理工单**：[动作与恢复](../example-tickets-core/examples/start-review/flow.ts)和[成果页](../example-tickets-core/examples/start-review/Review.tsx)组合原[任务请求](../example-tickets-core/src/ai-http.ts)，不另建工具、审批或操作账。比选只读，采用方案后保存原输入。准备原提案后核目标修订及载荷摘要，本人批准再单独确认执行；断线只读原键。见下方接法。
+
+### L3 的最短接法
+
+从解包根目录检查样板（完整仓库将 `examples/example-tickets-core` 换成 `packages/example-tickets-core`）：
+
+```sh
+npm run build -w @rental-os/platform-contracts
+npm run build -w @rental-os/core-contracts
+node node_modules/typescript/bin/tsc -p examples/example-tickets-core/examples/start-review/tsconfig.json
+```
+
+领域代码共 **225 行**，按物理行计，含空行与注释：`flow.ts` 196 行、`Review.tsx` 29 行。没有生成的领域代码。[类型配置](../example-tickets-core/examples/start-review/tsconfig.json)沿公共后台。直接依赖原工单 `contracts`、`ai-http`，`@rental-os/core-contracts/blueprint`、`/resource`、`@rental-os/platform-admin/core`、React 和 Zod 3。编译生成的公共 JS 和声明、原 DTO、平台组件和下列既有服务单列，均不计作新样板行数。不要把开发样板导入公共运行包。
+
+1. 在获权的工单工作区，从 `useCoreRequest()` 取 `request`。把本次会话的 `tenantId`、`subjectId`、`signal`、`current()` 和按成员、租户、工单隔离的 `remember(locator)` 交给 `openTicketStart(host, { ticketId, expectedRevision, operationId })`。仅新意图用新键；保留定位失败就不发送。`readFacts` 调[原服务](../example-tickets-core/src/service.ts)只读检查受派人及修订，`simulate` 比较维持原状和开始处理。蓝图的 `in-progress` 对应原工单 `in_progress`，只表示这次开始动作的终点。
+2. 在登记的成果页渲染 `<ReviewPage binding={binding} stage={start} />`。`binding` 取自当前[获权工作区](../platform-admin/src/core/README.md#原任务的结构化成果)，无凭据不显示。比选只调用 `start.draft("start")` 保存原输入。用户要求送审后才调 `const review = await start.propose()`。建单返回原任务的读回结果，首次也可能标记 `replayed`；再核原任务与运行均排队、未登记步骤且没有已办或待核证据，才能准备提案。按任务、运行、提案及修订取得当次读取绑定，用 `stage={review}` 切换至差异审阅。
+3. `CoreArtifactArchetype` 把本人确认的决定、原提案号、版本和摘要交回[原批准](../example-tickets-core/examples/ai-integration/tickets-approval.mts)。显示用 `core:example-tickets:example-ticket`，不替换[原工具与批准目标](../example-tickets-core/examples/ai-integration/tickets-start.mts)。批准不派发。本人另行确认后才调用 `await start.commit()`，由[原运行器](../example-tickets-core/examples/ai-integration/tickets-runner.mts)再次核权，批准消费与业务写入同一事务。
+4. 失应答、切回或重开用 `await recoverTicketStart(host, saved)`。未知先按原键读输入和任务，已有任务直接读[原结果](../example-tickets-core/examples/ai-integration/tickets-results.mts)。仅批准消费及原业务收据一致才报已办理，任务待核仍单列。无权撤下正文，缺证不重发。原页完整交互见[工单工作区](../../apps/example-tickets-admin/src/tickets-ai-task.tsx)。
+
+实办需[选装工单宿主](../../apps/example-tickets-api/README.md#可选工单ai宿主)、AI Native 服务与数据、当前权益、工具发布和原授权。零 Core 解包只提供开发材料。隔离工单样本中，未批、改稿、接管或失权均无新写；批准后开始处理，修订 2 → 3，原收据及批准消费各一。该结果只覆盖此工单链，不证明任意宿主、浏览器或其他行业组合已经通过。
+
 <a id="core-quick-start"></a>
 
 ## 五步快速接入
+
+先按[五关与三级样板](#core-builder)选择原入口。离线打开本版底座的 `packages/core-contracts/README.md`，从“同版三级样板”进入；未加载技能时检查与授权要求相同。
 
 准备所选宿主支持的 Node、npm 锁定依赖和独立 PostgreSQL 17 开发库，环境配置见[公共 API 五步](../../apps/platform-api/README.md#默认零-core-的五步)。默认无Core的[API宿主](../../apps/platform-api/README.md)和[后台宿主](../../apps/platform-admin/README.md)提供公共框架。[安全生成命令](#安全生成最小-core)会创建含持久化 API、页面和宿主材料的本人条目 Core；也可[取得固定工单示例](#取得固定工单示例)参考其他业务。运行前置沿各宿主说明准备。
 
@@ -200,9 +254,8 @@ node packages/core-contracts/dist/capabilities.js --query CorePage --json
 
 ```text
 请在这个仓库开发一个业务Core。
-先读 packages/core-contracts/README.md 的五步快速接入，
-若工单目录尚未取得，先按同手册“取得固定工单示例”准备。
-再按需要查看 packages/example-tickets-core 和两个工单宿主的真实入口。
+先读 packages/core-contracts/README.md 的五关与三级样板，
+沿其中的本地链接查看工单、记录和实际宿主，核当前版本与已有能力。
 Core ID、业务范围、字段、动作与角色按我提供的业务要求定义。
 复用正式平台合同、身份、存储协调、后台外壳、表单、列表和请求工具。
 页面路由与主按钮用正式贡献声明，只修改Core及明确的宿主装配配置。
@@ -360,6 +413,8 @@ for (const { group, status, checks } of result.groups) {
 - [报告](src/testing-observation.ts)只保留检查路径、状态、HTTP 码和计数差异。无 AI 时可单独核前五组；只有装配 AI、原结果已核且六组实测均通过、隔离生命周期正常结束，`passed` 才为真。
 
 ## 取得固定工单示例
+
+本版优先使用[同版三级样板](#core-samples)。下列命令仅适用于不含开发样例的旧归档，不能用旧包替换当前选装任务合同。
 
 零 Core 底座归档中的公共手册引用完整源码的工单示例。在底座根目录执行下面的 Git 命令，取得固定公开版本到相邻目录，原路径及许可证随示例保留。该提交的工单版本为 `0.1.2`。[固定工单原稿](https://github.com/JinPen-G/Zelo/tree/2e6e1714eae13e556a75b63d71070a147e8b1932/packages/example-tickets-core)
 

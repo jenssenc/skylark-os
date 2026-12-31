@@ -196,6 +196,13 @@ function templateFiles(values: Readonly<Record<string, string>>): Map<string, Bu
   return files;
 }
 
+// 两条新建路径都落在 packages/<目录>。随包 CORE_GUIDE 的链接指向固定提交，不能代替离线入口。
+const builderIntro = [
+  "在当前底座打开[五关与三级样板](../core-contracts/README.md#core-builder)和[公共能力清单](../core-contracts/README.md#platform-capabilities)。",
+  "从工作区根运行 `node packages/core-contracts/dist/capabilities.js --repo . --query CorePage --json`。",
+  "只在登记的页面和插槽放业务内容；不要改外壳、顶栏到正文的间距、全局主题、会话或公共组件内部。"
+].join("");
+
 /** 领域骨架只接声明合同。不能为一个未实现的领域套用条目样板的租户范围、权限或迁移。 */
 function prepareBlueprint(input: CoreScaffoldOptions, workspace: string, parent: string) {
   const { coreId, packageName, platformSource, target, fromBlueprint, addBlueprint } = input;
@@ -241,7 +248,7 @@ function prepareBlueprint(input: CoreScaffoldOptions, workspace: string, parent:
       ].join("\n")));
       files.set("core.scaffold.json", Buffer.from(json({ format: "zelo-core-scaffold-1", id: coreId, packageName,
         platform: { source: platformSource, ...materials }, namespaces, blueprint })));
-      files.set("README.md", Buffer.from(["# " + coreId, "", "在底座工作区根目录复核[领域蓝图](core.blueprint.json)：", "",
+      files.set("README.md", Buffer.from(["# " + coreId, "", builderIntro, "", "在底座工作区根目录复核[领域蓝图](core.blueprint.json)：", "",
         "    node packages/core-contracts/dist/blueprint-check.js " + target + "/" + CORE_BLUEPRINT_FILE + " --project " + target,
         "", "原始版本与摘要见 [生成来源](core.scaffold.json)。此骨架仅包含声明。核清待确认项后，按[固定版接入手册]("
         + platformSource.repository.replace(/\.git$/, "") + "/blob/" + platformSource.commit + "/" + CORE_GUIDE_SOURCE_FILE
@@ -269,7 +276,7 @@ function prepareCoreProject(input: CoreScaffoldOptions) {
   const materials = platformMaterials(workspace, platformSource);
   const files = templateFiles({ CORE_ID: coreId, PACKAGE_NAME: packageName, TABLE: namespaces.table, TABLE_PREFIX: tablePrefix,
     PLATFORM_URL: `${platformSource.repository.replace(/\.git$/, "")}/blob/${platformSource.commit}`,
-    PLATFORM_SHA: platformSource.commit, TARGET: target,
+    PLATFORM_SHA: platformSource.commit, TARGET: target, BUILDER_INTRO: builderIntro,
     DEPENDENCIES: json(materials.dependencies).trim(), DEV_DEPENDENCIES: json(materials.devDependencies).trim() });
   const migration = files.get("migrations/001-items.sql");
   if (!migration) throw new Error("Core 模板缺少原迁移");

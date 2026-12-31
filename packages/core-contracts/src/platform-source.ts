@@ -6,6 +6,7 @@ import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { posix } from "node:path";
 import { createCoreArchive, CORE_ARCHIVE_LIMITS } from "./archive";
+import { builderSkill, examplePath, exampleRoots } from "./development-examples";
 
 export const PLATFORM_SOURCE_WORKSPACES = [
   "packages/platform-contracts", "packages/core-contracts", "packages/core-host",
@@ -37,6 +38,7 @@ const installationScripts = [
   "scripts/ops/platform-doctor-runtime.cjs", "scripts/ops/platform-doctor-install.cjs", "scripts/ops/platform-doctor-upgrade.cjs"
 ] as const;
 const sourcePaths = [
+  builderSkill,
   "scripts/ops/self-host/README.md",
   "scripts/ops/deployment/README.md",
   ...PLATFORM_SOURCE_WORKSPACES, "packages/ui-arc", "packages/ui-tablecn/LICENSE.md", "packages/ui-tablecn/README.md",
@@ -73,8 +75,9 @@ function sourceIdentity(source: PlatformSourceIdentity): PlatformSourceIdentity 
     || !/^[0-9a-f]{40}$/.test(source.commit)) throw new Error("底座源码须固定 GitHub 仓库与完整提交");
   return { repository: source.repository.replace(/\.git$/, ""), commit: source.commit };
 }
-function included(path: string): boolean {
-  return sourcePaths.some(root => path === root || path.startsWith(root + "/"))
+function included(path: string, builder: boolean): boolean {
+  return (sourcePaths.some(root => path === root || path.startsWith(root + "/"))
+    || builder && (examplePath(path, "example") !== path || examplePath(path, "source") !== path))
     && !path.split("/").some(part => ["node_modules", "dist", "generated", ".git", "test", "tests"].includes(part));
 }
 
@@ -129,16 +132,17 @@ function projectLock(lock: Lock, root: Package, packages: ReadonlyMap<string, Pa
   return { ...lock, name: root.name, version: root.version, packages: entries };
 }
 
-function platformReadme(source: PlatformSourceIdentity, installation = false): string {
+function platformReadme(source: PlatformSourceIdentity, installation: boolean, builder: boolean): string {
   return `# 云雀SaaS 公共底座\n\n` +
-    `这是不包含业务 Core 的底座源码，来源固定于 [${source.commit}](${source.repository}/tree/${source.commit})。\n\n` +
+    `这是${builder ? "未装配业务 Core" : "不包含业务 Core"}的底座源码，来源固定于 [${source.commit}](${source.repository}/tree/${source.commit})。\n\n` +
     `公共 API 和后台提供登录、租户/人员/角色、基础设置及 Core 授权入口。侧栏、面包屑、通知、休息和面板属于公共后台。\n\n` +
     `## 本地运行\n\n使用 Node 22.12 或更新的 LTS 补丁与 npm，准备自己的独立 PostgreSQL 17。初始化和API启动直接读取当前进程的 DATABASE_URL、AUTH_TOKEN_SECRET 和 SEED_PLATFORM_PASSWORD，配置模板见 .env.example。PowerShell使用 $env:变量名 = '自己的值'，Bash使用 export 变量名='自己的值'；配置、Client与迁移顺序见[公共API五步](apps/platform-api/README.md#默认零-core-的五步)。\n\n` +
     "```sh\nnpm ci\nnpm run db:generate\nnpm run build\n# 用独立迁移角色执行获准的迁移\nnpm run db:migrate:deploy\n# 将 DATABASE_URL 换为同库运行角色\nnpm run db:initialize\nnpm run dev\n```\n\n" +
     `命令会使用公共 Prisma schema 和迁移；首次初始化建立平台管理账号，重复执行不重置已有账号。后台默认 5176，API 默认 3000；自己的环境、迁移与服务启动由使用者办理。\n\n` +
     (installation ? `安装前可运行 npm run doctor -- --steps；显式选择组合、数据库就绪读取、迁移确认及升级原收据见[安装入口](apps/platform-api/README.md#显式安装与真实就绪)。默认诊断不连接数据库，安装与升级命令分别执行。\n\n` : "") +
     `只读类型检查可在准备依赖后运行 npm run check:types，在内存生成所选公共声明并读取完整配置，不要求先生成磁盘Client或启动数据库。\n\n` +
-    `## 开发 Core\n\n从 [五步接入与 Agent 模板](packages/core-contracts/README.md#五步快速接入)开始。` +
+    (builder ? `## 开发 Core\n\n从[五关与三级样板](packages/core-contracts/README.md#core-builder)或 [zelo-core-builder](${builderSkill}) 开始。examples 只供开发，不加入默认工作区。`
+      : `## 开发 Core\n\n从 [五步接入与 Agent 模板](packages/core-contracts/README.md#五步快速接入)开始。`) +
     `Core 自己提供业务、存储和页面，通过正式贡献注册，复用 [公共后台](packages/platform-admin/README.md)；` +
     `注册后由 SaaS 管理员授权租户，再分配成员。无 Core 时公共后台可用，业务与通用 Agent 任务未开放。\n\n` +
     `## 维护\n\n底座来源和文件摘要见 platform.source.json。下游保留自己的 Core 与部署配置，选择兼容上游版本，` +
@@ -151,7 +155,19 @@ export function createPlatformSource(
   input: ReadonlyMap<string, Uint8Array>, identity: PlatformSourceIdentity
 ): PlatformSource {
   const source = sourceIdentity(identity), files = new Map<string, Uint8Array>();
-  for (const [path, bytes] of input) if (included(path)) files.set(path, bytes);
+  // 旧提交没有技能，不改变其发行字节。宿主预检会再次传入已经投影的文件集。
+  const builder = input.has(builderSkill);
+  for (const [path, bytes] of input) if (included(path, builder)) {
+    const target = examplePath(path, "example");
+    if (files.has(target)) throw new Error(`样板来源重复：${target}`);
+    files.set(target, bytes);
+  }
+  if (builder) for (const path of [...exampleRoots.map(root => root + "/package.json"),
+    "packages/example-tickets-core/migrations/001-tickets.sql", "packages/example-tickets-core/admin/index.tsx",
+    "packages/example-records-core/src/automation.ts", "packages/example-records-core/src/business-definition.ts",
+    "packages/example-tickets-core/examples/start-review/flow.ts", "packages/example-tickets-core/examples/start-review/Review.tsx"]) {
+    if (!files.has(examplePath(path, "example"))) throw new Error(`缺少同版开发样板：${path}`);
+  }
   // 只随新的公共发行接手入口携带此说明，历史固定源码导出的文件集和链接投影保持原字节。
   const deliveryGuide = "scripts/ops/deployment/README.md";
   if (!Buffer.from(files.get(deliveryGuide) ?? []).toString("utf8").includes('<a id="self-host-release-handoff"></a>'))
@@ -204,15 +220,22 @@ export function createPlatformSource(
   });
   files.set("package.json", jsonBytes(root));
   files.set("package-lock.json", jsonBytes(projectLock(json<Lock>(files, "package-lock.json"), root, packages)));
-  files.set("README.md", Buffer.from(platformReadme(source, installation)));
+  files.set("README.md", Buffer.from(platformReadme(source, installation, builder)));
   // 组合工程的兼容链接仍可追溯到原提交；私有资料不生成不可访问的公开链接。
   for (const [path, bytes] of files) if (path.endsWith(".md")) {
+    // 样板跨包引用要从原 README 所在目录解析。预检输入已是投影路径，不再次移动。
+    const originalPath = input.has(path) ? path : examplePath(path, "source");
     // Markdown 的尖括号目的地允许空格，私有资料链接也必须在这种写法下移除。
     const text = Buffer.from(bytes).toString("utf8").replace(/\[([^\]\r\n]+)\]\((<[^<>\r\n]+>|[^\s)]+)([ \t]+(?:"[^"\r\n]*"|'[^'\r\n]*'))?\)/g, (original, label: string, destination: string, title: string | undefined) => {
       const angle = destination.startsWith("<"), target = angle ? destination.slice(1, -1) : destination;
       if (/^(?:[a-z]+:|#)/i.test(target)) return original;
-      const [file, anchor] = target.split("#"), resolved = posix.normalize(posix.join(posix.dirname(path), file));
-      if (files.has(resolved) || [...files.keys()].some(path => path.startsWith(resolved + "/"))) return original;
+      const [file, anchor] = target.split("#"), resolved = posix.join(posix.dirname(originalPath), file);
+      const local = builder ? examplePath(resolved, "example") : resolved;
+      if (files.has(local) || [...files.keys()].some(file => file.startsWith(local + "/"))) {
+        if (originalPath === path && local === resolved) return original;
+        const relative = posix.relative(posix.dirname(path), local) + (anchor ? "#" + anchor : "");
+        return `[${label}](${angle ? "<" + relative + ">" : relative}${title ?? ""})`;
+      }
       if (resolved === "docs" || resolved.startsWith("docs/")) return label;
       const kind = posix.extname(resolved) ? "blob" : "tree";
       const url = `${source.repository}/${kind}/${source.commit}/${resolved}${anchor ? "#" + anchor : ""}`;
@@ -240,12 +263,14 @@ export async function readPlatformSourceFromGit(directory: string, identity: Pla
   const source = sourceIdentity(identity);
   const commit = (await git(directory, ["rev-parse", "--verify", source.commit + "^{commit}"])).toString().trim();
   if (commit !== source.commit) throw new Error("底座源码提交身份不一致");
-  const tree = (await git(directory, ["ls-tree", "-r", "-z", commit, "--", ...sourcePaths])).toString("utf8");
+  const builder = (await git(directory, ["ls-tree", "-z", commit, "--", builderSkill])).length > 0;
+  const paths = builder ? [...sourcePaths, ...exampleRoots] : sourcePaths;
+  const tree = (await git(directory, ["ls-tree", "-r", "-z", commit, "--", ...paths])).toString("utf8");
   const entries = tree.split("\0").filter(Boolean).map(line => {
     const match = /^(100644|100755) blob ([0-9a-f]{40})\t(.+)$/.exec(line);
     if (!match) throw new Error("底座源码只接受提交中的普通文件");
     return { object: match[2], path: match[3] };
-  }).filter(entry => included(entry.path));
+  }).filter(entry => included(entry.path, builder));
   if (!entries.length || entries.length > CORE_ARCHIVE_LIMITS.files) throw new Error("底座源码文件数不在支持范围");
   const objects = await git(directory, ["cat-file", "--batch"], entries.map(entry => entry.object).join("\n") + "\n");
   const files = new Map<string, Uint8Array>();

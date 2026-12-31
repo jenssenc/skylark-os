@@ -1,0 +1,5 @@
+{
+  "extends": "../../../../packages/platform-admin/tsconfig.json",
+  "compilerOptions": { "types": ["node", "vite/client"] },
+  "include": ["flow.ts", "Review.tsx", "../../../../packages/platform-admin/src/**/*.d.ts"]
+}
