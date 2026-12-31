@@ -4,7 +4,14 @@ import { join, sqltag as sql } from "@prisma/client/runtime/library";
 import { BadRequestException, ForbiddenException } from "@nestjs/common";
 import { CoreAccessError, type CoreDeployedCatalogue, type CoreDeploymentAvailability } from "@rental-os/core-host";
 import type { CoreHostSqlClient } from "@rental-os/core-host/postgres";
-import { CoreIdSchema, CoreScopeReferenceSchema, TenantCoreGrantSchema, type CorePrincipal, type CoreScopeReference } from "@rental-os/core-contracts";
+import { CoreIdSchema, CoreScopeReferenceSchema, TenantCoreGrantSchema, listCoreAiCollaborationTemplates,
+  resolveCoreAiCollaborationTemplate, type CorePrincipal, type CoreScopeReference } from "@rental-os/core-contracts";
+import { CoreAiCollaborationReferenceSchema } from "@rental-os/core-contracts/ai";
+import { CoreAiCollaborationDirectoryQuerySchema, CoreAiCollaborationDirectorySchema,
+  CoreAiCollaborationConfigurationQuerySchema, CoreAiCollaborationConfigurationOperationQuerySchema,
+  ChangeCoreAiCollaborationConfigurationSchema, CoreAiCollaborationConfigurationSchema,
+  CoreAiCollaborationConfigurationObservationSchema, CoreAiMemberCollaborationsSchema, coreAiCollaborationConfigurationKey,
+  type CoreAiCollaborationConfigurationAuthority } from "@rental-os/core-contracts/ai/collaboration-configuration";
 import { ChangeCoreAiTenantConfigurationSchema, CoreAiPresetReferenceSchema, CoreAiConfigurationOperationQuerySchema,
   CoreAiConversationBindingSchema, CoreAiToolReferenceSchema, type CoreAiConversationBinding,
   recoverableCoreAiCapabilities, resolveCoreAiPreset, type CoreAiPresetReference, type CoreAiContribution, type CoreAiConfigurationObservation,
@@ -37,6 +44,12 @@ const templateKey = (ref: CoreAiPresetReference) => `${ref.presetId}@${ref.templ
 export interface CoreAiTaskRuntimeSource<Tx> {
   readBindingIn(transaction: Tx): Promise<unknown>;
   readScopeIn(transaction: Tx, binding: CoreAiConversationBinding): Promise<{ scope: CoreScopeReference; workspaceId?: string }>;
+}
+/** 仅原Native内供settings/创建/领取核人员分配，不属于成员HTTP投影。 */
+export interface CoreAiCollaborationMemberSubject {
+  readonly tenantId: string;
+  readonly subjectId: string;
+  readonly activeRoleIds: readonly string[];
 }
 
 /** The owner reopens the approved payload and checkpoints. Keep its full action
@@ -90,8 +103,13 @@ export function composePlatformCoreAiConfiguration<Tx extends PlatformCoreTransa
   catalogue: CoreDeployedCatalogue;
   deploymentForTransaction?: (transaction: Tx) => CoreDeploymentAvailability;
   permissionProjection?: PlatformCoreSessionPermissionProjection<Tx>;
+  /** 可选原协作 settings 应用；自己持有同一主体/配置事务，宿主不另存政策或操作账。 */
+  collaborationConfiguration?: CoreAiCollaborationConfigurationAuthority;
 }) {
   const principals = new PlatformPrincipalAuthority<Tx>(input.users, Date.now, input.users.currentIdentity);
+  const configuredCollaboration = input.collaborationConfiguration;
+  const collaboration = configuredCollaboration && (["read", "change", "readOperation", "members"] as const)
+    .every(key => typeof configuredCollaboration[key] === "function") ? configuredCollaboration : undefined;
   const access = new PlatformCoreAccess<Tx>(input.term, input.catalogue.availability, input.deploymentForTransaction);
   // 部署目录已校验并冻结AI声明；这里只固定元数据，不缓存任何企业配置或成员权利。
   const contributions = new Map([...input.catalogue.registrations].flatMap(([id, registration]) =>
@@ -215,6 +233,53 @@ export function composePlatformCoreAiConfiguration<Tx extends PlatformCoreTransa
     await revalidateSelections(context, [selection]);
     return { actor: context.actor, selection, escalation: configuration?.delegationEscalation };
   };
+  const collaborationContext = async (transaction: Tx, value: unknown) => {
+    requireNative(transaction);
+    const reference = CoreAiCollaborationReferenceSchema.parse(value);
+    const selected = resolveCoreAiCollaborationTemplate(input.catalogue.registrations, reference);
+    if (selected?.status !== "available") throw unavailable();
+    if (selected.template.audience !== "operator") throw denied();
+    return { reference, selected, owner: await memberContext(transaction, reference.coreId) };
+  };
+  const collaborationSubject = async (transaction: Tx,
+    { reference, selected, owner }: Awaited<ReturnType<typeof collaborationContext>>): Promise<CoreAiCollaborationMemberSubject> => {
+    const current = await owner.lease.revalidate(), member = await owner.readMember(current);
+    if (member.id !== owner.actor.subjectId || member.roleIds.size !== owner.initial.roleIds.size
+      || [...member.roleIds].some(id => !owner.initial.roleIds.has(id))) throw denied();
+    // roleIds保留停用岗位供历史展示。只信同一Native的有效岗位行，并保持原共享锁至事务结束。
+    const rows = member.roleIds.size ? await transaction.$queryRaw<Array<{ id: string }>>(sql`
+      SELECT "id" FROM "Role" WHERE "tenantId"=${owner.actor.tenantId} AND "id" IN (${join([...member.roleIds])})
+        AND "isActive"=TRUE ORDER BY "id" FOR SHARE`) : [];
+    if (!Array.isArray(rows) || rows.some(row => !row || typeof row.id !== "string")) throw denied();
+    const active = new Set(rows.map(row => row.id));
+    if (active.size !== rows.length || active.size !== owner.activeRoles.size
+      || [...active].some(id => !member.roleIds.has(id) || !owner.activeRoles.has(id))) throw denied();
+    await access.requireMemberRead(transaction, current, reference.coreId);
+    await access.requireBusinessAdmission(transaction, reference.coreId);
+    await owner.lease.revalidate();
+    if (resolveCoreAiCollaborationTemplate(input.catalogue.registrations, reference) !== selected) throw unavailable();
+    return Object.freeze({ tenantId: owner.actor.tenantId, subjectId: owner.actor.subjectId,
+      activeRoleIds: Object.freeze([...owner.activeRoles].sort()) });
+  };
+  const collaborationMemberOn = async (transaction: Tx, reference: unknown) =>
+    collaborationSubject(transaction, await collaborationContext(transaction, reference));
+  /** 原 settings/创建权威在自己的 Native 调用，模板分配仍由该权威独立裁定。
+   * 本接点只核准确角色与它的原技能配置交集，不把单技能分配提升为协作许可。 */
+  const collaborationRoleRestrictions = async (transaction: Tx, value: unknown, nodeId: string) => {
+    const context = await collaborationContext(transaction, value), { selected } = context;
+    const node = selected.nodes.find(node => node.id === nodeId);
+    if (!node) throw unavailable();
+    const { coreId, presetId, templateVersion } = node.role.preset;
+    const { selection } = await memberRestrictions(transaction, { coreId, presetId, templateVersion });
+    if (selection.configuration.templateDigest !== node.role.preset.templateDigest) throw unavailable();
+    const allowed = new Map(selection.capabilities.map(item => [capabilityKey(item), item]));
+    if (node.capabilities.some(capability => !allowed.has(capabilityKey(capability))
+      || !capability.scopeKinds.includes(node.role.scopeKind))) throw denied();
+    const subject = await collaborationSubject(transaction, context);
+    return { reference: selected.reference, nodeId: node.id, role: node.reference, subject, ...selection,
+      capabilities: node.capabilities.map(item => allowed.get(capabilityKey(item))!),
+      limits: { ...selection.limits, capabilities: node.capabilities.map(({ id, version }) => ({ id, version })) } };
+  };
   const conversationRestrictions = async (transaction: Tx, value: unknown) => {
     // 绑定只来自原会话持久记录。NULL/缺失不能重新捕获当前模板冒充旧会话的绑定。
     const binding = CoreAiConversationBindingSchema.parse(value), actor = principals.current();
@@ -318,6 +383,71 @@ export function composePlatformCoreAiConfiguration<Tx extends PlatformCoreTransa
 
   return {
     bindTaskRuntime,
+    readCollaborationRoleRestrictions: collaborationRoleRestrictions,
+    readCollaborationMemberOn: collaborationMemberOn,
+    /** 精确原登记目录；不序列化能力schema，不查询业务对象，不表示已配置或可执行。 */
+    collaborationTemplates(value: unknown) {
+      const { coreId } = CoreAiCollaborationDirectoryQuerySchema.parse(value);
+      return manage(false, async (transaction, actor) => {
+        await requireGrant(transaction, actor.tenantId, coreId, false);
+        const configurationSupported = Boolean(collaboration);
+        const entries = listCoreAiCollaborationTemplates(input.catalogue.registrations)
+          .filter(entry => entry.reference.coreId === coreId).map(entry => {
+            const selected = resolveCoreAiCollaborationTemplate(input.catalogue.registrations, entry.reference);
+            if (!selected) throw unavailable();
+            if (selected.status === "missing_provider") return { reference: selected.reference, template: selected.template,
+              status: selected.status, missingCoreIds: [...selected.missingCoreIds], configurationSupported: false, executionGranted: false };
+            return { reference: selected.reference, template: selected.template, status: selected.status,
+              nodes: selected.nodes.map(node => ({ id: node.id, role: node.reference, preset: node.role.preset,
+                title: node.preset.title, required: selected.template.nodes.find(item => item.id === node.id)!.required })),
+              configurationSupported, executionGranted: false };
+          });
+        return CoreAiCollaborationDirectorySchema.parse(entries);
+      });
+    },
+    readCollaboration(value: unknown) {
+      const query = CoreAiCollaborationConfigurationQuerySchema.parse(value);
+      if (!collaboration) throw unavailable();
+      return collaboration.read(query).then(result => {
+        const observed = CoreAiCollaborationConfigurationObservationSchema.parse(result);
+        if (observed.status === "recorded" && coreAiCollaborationConfigurationKey(observed.configuration.reference)
+          !== coreAiCollaborationConfigurationKey(query.reference)) throw unavailable();
+        return observed;
+      });
+    },
+    changeCollaboration(value: unknown) {
+      const command = ChangeCoreAiCollaborationConfigurationSchema.parse(value);
+      if (!collaboration) throw unavailable();
+      return collaboration.change(command).then(result => {
+        const recorded = CoreAiCollaborationConfigurationSchema.parse(result);
+        if (coreAiCollaborationConfigurationKey(recorded.reference) !== coreAiCollaborationConfigurationKey(command.reference)
+          || recorded.operationId !== command.operationId || recorded.revision !== command.expectedRevision + 1) throw unavailable();
+        return recorded;
+      });
+    },
+    readCollaborationOperation(value: unknown) {
+      const query = CoreAiCollaborationConfigurationOperationQuerySchema.parse(value);
+      if (!collaboration) throw unavailable();
+      return collaboration.readOperation(query).then(result => {
+        const observed = CoreAiCollaborationConfigurationObservationSchema.parse(result);
+        if (observed.status === "recorded" && (coreAiCollaborationConfigurationKey(observed.configuration.reference)
+          !== coreAiCollaborationConfigurationKey(query.reference) || observed.configuration.operationId !== query.operationId)) throw unavailable();
+        return observed;
+      });
+    },
+    async memberCollaborations(value: unknown) {
+      const query = CoreAiCollaborationDirectoryQuerySchema.parse(value);
+      if (!collaboration) return input.database.$transaction(async transaction => {
+        const context = await memberContext(transaction, query.coreId);
+        await context.lease.revalidate();
+        return CoreAiMemberCollaborationsSchema.parse({ tenantId: context.actor.tenantId, subjectId: context.actor.subjectId,
+          coreId: query.coreId, supported: false, collaborations: [] });
+      }, { isolationLevel: "ReadCommitted" });
+      const actor = principals.current(), result = CoreAiMemberCollaborationsSchema.parse(await collaboration.members(query));
+      if (actor.audience !== "operator" || actor.tenantId !== result.tenantId || actor.subjectId !== result.subjectId
+        || query.coreId !== result.coreId || !result.supported && result.collaborations.length) throw denied();
+      return result;
+    },
     /** 不要求企业管理权；只投影本人的配置摘要，整个读取不调用模型或业务执行器。 */
     members(value: unknown) {
       const { coreId } = CORE_AI_MEMBER_CAPABILITIES_HTTP.request.parse(value);

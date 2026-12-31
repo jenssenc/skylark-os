@@ -1,13 +1,14 @@
 /** 企业能力配置HTTP沿原operator Guard/ALS；服务再次核验当前主体，所有路径/DTO/资料同源。 */
-import { Body, Controller, Header, HttpCode, HttpException, Inject, Post } from "@nestjs/common";
+import { Body, Controller, Header, HttpCode, HttpException, Inject, Optional, Post } from "@nestjs/common";
 import { CoreAccessError } from "@rental-os/core-host";
-import { CORE_AI_CONFIGURATION_HTTP, CORE_AI_CONFIGURATION_HTTP_BASE, CORE_AI_MEMBER_CAPABILITIES_HTTP,
+import { CORE_AI_CONFIGURATION_HTTP, CORE_AI_CONFIGURATION_HTTP_BASE, CORE_AI_MEMBER_CAPABILITIES_HTTP, CORE_AI_MEMBER_COLLABORATIONS_HTTP,
   type CoreAiMemberCapabilities } from "@rental-os/core-contracts/ai/http";
 import { z } from "zod";
 import type { composePlatformCoreAiConfiguration } from "./platform-core-ai-configuration";
 
 export type CoreAiConfigurationApplication = Pick<ReturnType<typeof composePlatformCoreAiConfiguration>,
-  "list" | "templates" | "read" | "change" | "readOperation">;
+  "list" | "templates" | "read" | "change" | "readOperation"> & Partial<Pick<ReturnType<typeof composePlatformCoreAiConfiguration>,
+  "collaborationTemplates" | "readCollaboration" | "changeCollaboration" | "readCollaborationOperation" | "memberCollaborations">>;
 export const CORE_AI_CONFIGURATION_APPLICATION = Symbol("platform.core-ai-configuration");
 export const CORE_AI_MEMBER_CAPABILITIES_READER = Symbol("platform.core-ai-member-capabilities");
 export type CoreAiMemberCapabilitiesReader = (value: unknown) => Promise<CoreAiMemberCapabilities>;
@@ -15,7 +16,22 @@ export type CoreAiMemberCapabilitiesReader = (value: unknown) => Promise<CoreAiM
 /** 员工发现沿原operator会话，不复用企业管理员入口或向客户端返回完整分配配置。 */
 @Controller()
 export class CoreAiMemberCapabilitiesController {
-  constructor(@Inject(CORE_AI_MEMBER_CAPABILITIES_READER) private readonly readCapabilities?: CoreAiMemberCapabilitiesReader) {}
+  constructor(@Inject(CORE_AI_MEMBER_CAPABILITIES_READER) private readonly readCapabilities?: CoreAiMemberCapabilitiesReader,
+    @Optional() @Inject(CORE_AI_CONFIGURATION_APPLICATION) private readonly application?: CoreAiConfigurationApplication) {}
+
+  @Post(CORE_AI_MEMBER_COLLABORATIONS_HTTP.path) @HttpCode(200) @Header("Cache-Control", "no-store")
+  async collaborations(@Body() body: unknown) {
+    const route = CORE_AI_MEMBER_COLLABORATIONS_HTTP, parsed = route.request.safeParse(body);
+    if (!parsed.success) throw new HttpException({ code: "input_invalid", message: "输入不符合本人协作目录合同" }, 400);
+    try {
+      if (!this.application?.memberCollaborations) throw new CoreAccessError("core_unavailable", "本人协作目录尚未装配");
+      return route.response.parse(await this.application.memberCollaborations(parsed.data));
+    } catch (error) {
+      if (error instanceof CoreAccessError) throw new HttpException({ code: error.code, message: error.message },
+        error.code === "denied" ? 403 : error.code === "core_unavailable" ? 503 : 409);
+      throw error;
+    }
+  }
 
   @Post(CORE_AI_MEMBER_CAPABILITIES_HTTP.path) @HttpCode(200) @Header("Cache-Control", "no-store")
   async read(@Body() body: unknown) {
@@ -56,6 +72,38 @@ export class CoreAiConfigurationController {
   @Post(CORE_AI_CONFIGURATION_HTTP.readOperation.path) @HttpCode(200)
   readOperation(@Body() body: unknown) {
     return this.respond(CORE_AI_CONFIGURATION_HTTP.readOperation, body, (application, request) => application.readOperation(request));
+  }
+
+  @Post(CORE_AI_CONFIGURATION_HTTP.collaborationTemplates.path) @HttpCode(200)
+  collaborationTemplates(@Body() body: unknown) {
+    return this.respond(CORE_AI_CONFIGURATION_HTTP.collaborationTemplates, body, (application, request) => {
+      if (!application.collaborationTemplates) throw new CoreAccessError("core_unavailable", "协作配置接点尚未装配");
+      return application.collaborationTemplates(request);
+    });
+  }
+
+  @Post(CORE_AI_CONFIGURATION_HTTP.readCollaboration.path) @HttpCode(200)
+  readCollaboration(@Body() body: unknown) {
+    return this.respond(CORE_AI_CONFIGURATION_HTTP.readCollaboration, body, (application, request) => {
+      if (!application.readCollaboration) throw new CoreAccessError("core_unavailable", "协作配置接点尚未装配");
+      return application.readCollaboration(request);
+    });
+  }
+
+  @Post(CORE_AI_CONFIGURATION_HTTP.changeCollaboration.path) @HttpCode(200)
+  changeCollaboration(@Body() body: unknown) {
+    return this.respond(CORE_AI_CONFIGURATION_HTTP.changeCollaboration, body, (application, request) => {
+      if (!application.changeCollaboration) throw new CoreAccessError("core_unavailable", "协作配置接点尚未装配");
+      return application.changeCollaboration(request);
+    });
+  }
+
+  @Post(CORE_AI_CONFIGURATION_HTTP.readCollaborationOperation.path) @HttpCode(200)
+  readCollaborationOperation(@Body() body: unknown) {
+    return this.respond(CORE_AI_CONFIGURATION_HTTP.readCollaborationOperation, body, (application, request) => {
+      if (!application.readCollaborationOperation) throw new CoreAccessError("core_unavailable", "协作配置接点尚未装配");
+      return application.readCollaborationOperation(request);
+    });
   }
 
   private async respond<Request, Response>(contract: { request: z.ZodType<Request>; response: z.ZodType<Response> }, value: unknown,

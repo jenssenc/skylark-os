@@ -8,6 +8,11 @@ import { CoreAiPresetSchema, CoreAiCapabilityReferenceSchema, CoreAiPresetRefere
   CoreAiConfigurationListQuerySchema, CoreAiConfigurationListSchema } from "./ai";
 import { coreOpenApiSchema } from "./schema";
 import type { CoreOpenApiContribution } from "./openapi";
+import { CoreAiCollaborationTemplateSchema } from "./ai-collaboration";
+import { ChangeCoreAiCollaborationConfigurationSchema, CoreAiCollaborationConfigurationSchema,
+  CoreAiCollaborationConfigurationQuerySchema, CoreAiCollaborationConfigurationOperationQuerySchema,
+  CoreAiCollaborationConfigurationObservationSchema, CoreAiCollaborationDirectoryQuerySchema,
+  CoreAiCollaborationDirectorySchema, CoreAiCollaborationLimitsSchema, CoreAiMemberCollaborationsSchema } from "./ai-collaboration-configuration";
 
 export const CORE_AI_CONFIGURATION_HTTP_BASE = "platform/core-host/ai-configuration";
 /** 管理页需要知道工具影响和原结果依赖，不接收schema、执行器或任意URL。 */
@@ -35,6 +40,11 @@ export const CORE_AI_MEMBER_CAPABILITIES_HTTP = {
   }).strict(),
 } as const;
 export type CoreAiMemberCapabilities = z.infer<typeof CORE_AI_MEMBER_CAPABILITIES_HTTP.response>;
+/** 独立可选读取，旧技能目录与旧客户端不增加协作字段或依赖。 */
+export const CORE_AI_MEMBER_COLLABORATIONS_HTTP = {
+  method: "POST", path: "platform/core-host/ai-collaborations/read", summary: "读取本人明确获分配且当前可用的协作模板",
+  request: CoreAiCollaborationDirectoryQuerySchema, response: CoreAiMemberCollaborationsSchema,
+} as const;
 export const CORE_AI_CONFIGURATION_HTTP = {
   list: { method: "POST", path: "configurations/read", summary: "分页读取本租户已有工作能力配置，保留撤下的模板版本",
     request: CoreAiConfigurationListQuerySchema, response: CoreAiConfigurationListSchema },
@@ -48,6 +58,14 @@ export const CORE_AI_CONFIGURATION_HTTP = {
     request: ChangeCoreAiTenantConfigurationSchema, response: CoreAiTenantConfigurationSchema },
   readOperation: { method: "POST", path: "operations/read", summary: "按原键核对本人的工作能力配置操作",
     request: CoreAiConfigurationOperationQuerySchema, response: CoreAiConfigurationObservationSchema },
+  collaborationTemplates: { method: "POST", path: "collaborations/templates/read", summary: "读取本租户Core准确装配的协作模板与缺项",
+    request: CoreAiCollaborationDirectoryQuerySchema, response: CoreAiCollaborationDirectorySchema },
+  readCollaboration: { method: "POST", path: "collaborations/read", summary: "读取当前租户的原协作模板配置及修订",
+    request: CoreAiCollaborationConfigurationQuerySchema, response: CoreAiCollaborationConfigurationObservationSchema },
+  changeCollaboration: { method: "POST", path: "collaborations/change", summary: "按完整模板引用启停、分配和收紧本租户协作",
+    request: ChangeCoreAiCollaborationConfigurationSchema, response: CoreAiCollaborationConfigurationSchema },
+  readCollaborationOperation: { method: "POST", path: "collaborations/operations/read", summary: "按原号核对本人的协作配置操作",
+    request: CoreAiCollaborationConfigurationOperationQuerySchema, response: CoreAiCollaborationConfigurationObservationSchema },
 } as const;
 
 const configurationRoutes = new Set(Object.values(CORE_AI_CONFIGURATION_HTTP).map(item =>
@@ -61,6 +79,9 @@ export function coreAiConfigurationHttpPolicy(method: string, path: string) {
 function schema(value: z.ZodTypeAny): Record<string, unknown> {
   if (value instanceof z.ZodEffects) {
     const original = value.innerType();
+    if (value === CoreAiCollaborationTemplateSchema) return { ...schema(original),
+      description: "原模板的必需负责人、节点唯一性、依赖和并发上限由同一模板合同核验。" };
+    if (value === CoreAiCollaborationLimitsSchema.shape.roles) return { ...schema(original), minProperties: 1, maxProperties: 64 };
     if (value === CoreAiDelegationEscalationSchema) return { ...schema(original), uniqueItems: true,
       description: "同租户启用岗位不重复，分钟数从首次应处理时刻起严格递增。传 null 清除，不授予执行权。" };
     if (original instanceof z.ZodArray) return { ...schema(original), uniqueItems: true,
@@ -108,12 +129,14 @@ export function createCoreAiConfigurationOpenApi(): CoreOpenApiContribution {
       },
     } };
   }
-  const member = CORE_AI_MEMBER_CAPABILITIES_HTTP, prefix = "PlatformCoreAi.memberCapabilities";
+  for (const [name, member] of [["memberCapabilities", CORE_AI_MEMBER_CAPABILITIES_HTTP],
+    ["memberCollaborations", CORE_AI_MEMBER_COLLABORATIONS_HTTP]] as const) {
+  const prefix = "PlatformCoreAi." + name;
   schemas[`${prefix}.Request`] = schema(member.request);
   schemas[`${prefix}.Response`] = { type: "object", required: ["data", "requestId"], properties: {
     data: schema(member.response), requestId: { type: "string" } } };
   paths[`/api/${member.path}`] = { post: {
-    operationId: "platformCoreAi_memberCapabilities", summary: member.summary, tags: ["Platform Core AI"], security: [{ bearerAuth: [] }],
+    operationId: "platformCoreAi_" + name, summary: member.summary, tags: ["Platform Core AI"], security: [{ bearerAuth: [] }],
     "x-core-member-audience": "operator", "x-requiredPermissions": [],
     description: "身份沿原会话。只返回本人当前启用、明确分配、业务权限与Core准入共同允许的模板；配置不代表工具、模型或执行已就绪。",
     requestBody: { required: true, content: json(`${prefix}.Request`) }, responses: {
@@ -122,5 +145,6 @@ export function createCoreAiConfigurationOpenApi(): CoreOpenApiContribution {
       403: { description: "当前成员或Core准入无效" }, 503: { description: "原配置或部署不可核定" },
     },
   } };
+  }
   return { paths, schemas };
 }

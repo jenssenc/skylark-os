@@ -6,6 +6,7 @@ export * from "./reference";
 export * from "./openapi";
 export * from "./lifecycle";
 export * from "./member-handoff";
+export * from "./ai-collaboration-configuration";
 export * from "./server";
 export * from "./update";
 export * from "./data-capability";

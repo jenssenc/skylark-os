@@ -2,6 +2,7 @@
 import type { CoreDeployedCatalogue, CoreDeploymentAvailability, CorePlatformRemovalSource } from "@rental-os/core-host";
 import type { CoreScopeReference } from "@rental-os/core-contracts";
 import type { SystemUserRow } from "@rental-os/platform-contracts";
+import type { CoreAiCollaborationConfigurationAuthority } from "@rental-os/core-contracts/ai/collaboration-configuration";
 import type { PlatformCoreHostDependencies, PlatformCoreTransaction } from "./ports";
 import type { CoreHostHttpApplication } from "./core-host.module";
 import { composePlatformCoreManagement } from "./platform-core-management";
@@ -22,6 +23,7 @@ export type PlatformCoreApplicationInput<Tx extends PlatformCoreTransaction> = P
   platformRemoval?: CorePlatformRemovalSource;
   /** 本人与能力目录共用同一Core精确权限投影，不能用原管理权限替代业务空间权限。 */
   permissionProjection?: PlatformCoreSessionPermissionProjection<Tx>;
+  collaborationConfiguration?: CoreAiCollaborationConfigurationAuthority;
   authorizeContainer?(transaction: Tx, user: SystemUserRow, scope: CoreScopeReference): Promise<void>;
 };
 

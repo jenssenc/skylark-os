@@ -24,6 +24,14 @@ Core 在 `CoreServerContribution` 选装 `readMemberHandoff`，从本包原 `pla
 
 ## 企业工作能力配置
 
+协作模板另选装[公共配置应用合同](../core-contracts/src/ai-collaboration-configuration.ts)。`composePlatformCoreApplication({ ...ports, collaborationConfiguration })` 接收原 settings 的 `CoreAiCollaborationConfigurationAuthority`，不反向引入可选 AI 包，也不新建设置或执行账。该应用的四个方法自行在原身份与配置事务中核当前管理/成员权限、精确模板分配、原修订和原操作；不能接恒真权限或只按当前行拼历史收据的适配器。
+
+同一管理前缀下新增 `collaborations/templates/read`、`collaborations/read`、`collaborations/change` 和 `collaborations/operations/read`。前者只投影本次正式装配的精确目录、缺少的提供方及配置接点可用性；后三者只交原应用。按原号读取不要求恢复当前模板准入，响应必须匹配原引用和操作。成员使用独立的 `/api/platform/core-host/ai-collaborations/read`，只读本人当次投影，不能用管理身份替成员办理。
+
+原 settings、创建和领取权威可在同一 Native、沿原锁序调用 `aiConfiguration.readCollaborationRoleRestrictions(tx, reference, nodeId)`，核对准确角色、原技能版本与摘要、当前技能分配和业务权限交集。返回的 `subject:{tenantId,subjectId,activeRoleIds}` 仅供服务端使用，不属于 HTTP 投影。`aiConfiguration.readCollaborationMemberOn(tx, reference)` 为原创建/领取提供同一主体和有效岗位；两口均重核准确模板、原会话、Core 范围和返回前关系，拒绝根 Client，不另开事务。`SystemUserRow.roleIds` 含停用岗位，不能代替这里同事务读取的有效岗位。模板显式分配及后续复权仍由原协作权威负责；这些读取不签发 Task、模型或工具执行权。
+
+未选装、缺方法或旧宿主不能新配置/启用协作；目录可继续说明缺项，原技能配置与 GUI 不增加协作依赖。本人合法读取在未选装时得到 `supported:false` 和空协作集合。提供方缺失不隐藏已获权的独立历史读口，目录和成员投影均不表示业务已执行或账务已结清。
+
 [公共应用工厂](src/platform-core-application.ts) 装配 [企业配置服务](src/platform-core-ai-configuration.ts)，由 [Controller](src/core-ai-configuration.controller.ts)、原 Guard 和 [正式合同/OpenAPI](../core-contracts/src/ai-http.ts) 接入五个 POST 入口，前缀为 `/api/platform/core-host/ai-configuration/`：`configurations/read`、`templates/read`、`read`、`change`、`operations/read`。需要当前租户管理员，或全数据范围及原 `system:user:manage` 权限；管理能力不授予任何业务工具权限。旧应用不提供此服务时明确返回不可用。零Core或未贡献AI的Core没有可执行模板。
 
 已有配置目录按原租户、配置命名空间和当前版本行，以稳定 ID 游标每页最多100条投影 Core／模板版本、开关及修订；不返回人员、限制正文或操作历史。模板撤下、Core 停用或当前目录读取失败不隐藏原配置。每页重核原管理身份，校验记录归属和完整性；游标不授予权限，也不提供跨页快照保证。

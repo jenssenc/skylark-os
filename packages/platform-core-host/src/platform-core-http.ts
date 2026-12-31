@@ -1,7 +1,8 @@
 /** 公共Guard只准入受控模块的标准管理/范围/业务HTTP。最终对象及提交点仍由所属服务核验。 */
 import { ForbiddenException, HttpException } from "@nestjs/common";
 import { CoreAccessError } from "@rental-os/core-host";
-import { coreAiConfigurationHttpPolicy, createCoreAiConfigurationOpenApi, CORE_AI_MEMBER_CAPABILITIES_HTTP } from "@rental-os/core-contracts/ai/http";
+import { coreAiConfigurationHttpPolicy, createCoreAiConfigurationOpenApi, CORE_AI_MEMBER_CAPABILITIES_HTTP,
+  CORE_AI_MEMBER_COLLABORATIONS_HTTP } from "@rental-os/core-contracts/ai/http";
 import { CORE_SCOPE_HTTP, CORE_SESSION_HTTP, coreManagementHttpPolicy,
   createCoreManagementOpenApi, createCoreScopeOpenApi, createCoreSessionOpenApi, composeCoreOpenApi,
   type CoreOpenApiSource, type PlatformOpenApiDocument } from "@rental-os/core-contracts";
@@ -17,8 +18,8 @@ export function createPlatformCoreHttpAccess(application: CoreHostHttpApplicatio
   };
   const selfRoute = (verb: string, path: string) => verb === CORE_SESSION_HTTP.method && path === `/${CORE_SESSION_HTTP.path}`
     || verb === CORE_SCOPE_HTTP.method && path === `/${CORE_SCOPE_HTTP.path}`;
-  const memberCapabilities = (verb: string, path: string) => verb === CORE_AI_MEMBER_CAPABILITIES_HTTP.method
-    && path === `/${CORE_AI_MEMBER_CAPABILITIES_HTTP.path}`;
+  const memberCapabilities = (verb: string, path: string) => [CORE_AI_MEMBER_CAPABILITIES_HTTP, CORE_AI_MEMBER_COLLABORATIONS_HTTP]
+    .some(route => verb === route.method && path === "/" + route.path);
   return {
     registered(verb, path, audience) {
       const readMethod = method(verb);

@@ -98,6 +98,12 @@ export const agentDirectory = defineCoreAgentDirectory({
 
 ### 按提供方装配协作角色和模板
 
+企业配置与本人发现使用独立的[公共协作配置合同](src/ai-collaboration-configuration.ts)，正式出口为 `@rental-os/core-contracts/ai/collaboration-configuration`。模板始终以完整引用显式分配，沿原 `assignees.users/roles` 语义；成员还须满足所需原技能配置和当前业务读权。仅有一个技能不取得协作授权。此可选合同不改变旧技能目录。
+
+`CoreAiCollaborationConfigurationAuthority` 由原协作设置服务提供 `read/change/readOperation/members`；原服务负责同一事务的当前身份、原政策、分配、资源收紧和不可变操作收据。公共请求只传精确引用、原操作号、预期修订、启停、人员与角色、期限及可配置限额，不接收模型路由、提供方版本或完整内部政策。Task 资源与 Gateway 数量保留各自原单位。配置读取与按原号读取分开，不能用当前行代替历史收据。
+
+管理员目录来自正式 `listCoreAiCollaborationTemplates/resolveCoreAiCollaborationTemplate`，标明提供方缺失及是否装配原配置应用；声明和目录读取均不启动任务。本人目录不返回其他成员名单、路由或业务正文，始终 `executionGranted:false`。真实交办仍需原任务绑定、逐步复权和原批准；未知结果只能按原操作查回。无原配置来源或旧版证据不足时只关闭相关协作新办，单助手、GUI 与独立获权原读保留。
+
 单助手和无 AI 包可省略 [collaboration](src/ai-collaboration.ts)。原后台岗位 ID 仍全局唯一。协作角色和模板各自按 `coreId + id + version + digest` 查询，不同 Core 可以都有名为 `review` 的角色。同一 Core 的同一标识和版本只能声明一次。每个提供方最多 64 个角色和 64 套模板，每套最多 64 个节点。模板只有一个必需的负责人，专业节点沿无环依赖向其直接或间接交付。
 
 下面的服务端示例在已登记 `evaluate` 技能的 Core 增加两套模板。`source` 是外部提供方发布的固定角色引用和输出引用，即使暂未安装也保留在声明中。提供方须在角色的 `consumers` 中明确列出模板所属 Core 和接收方；接收方的 `accepts` 声明允许的成果引用。输出按提供方、标识、版本和结构摘要匹配；原 schema 随包固定，注册不会调用它。
