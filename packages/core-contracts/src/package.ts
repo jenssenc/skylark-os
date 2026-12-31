@@ -1,5 +1,5 @@
 /**
- * Node 专用的解包目录检查：只读取清单、文件元信息及迁移摘要，不 import/require Core。
+ * Node 专用的解包目录检查：按归档上限核对声明文件、连接材料和迁移摘要，不 import/require Core。
  * 解压、下载、装配、迁移和租户授权是后续动作；通过检查不表示包内代码可信。
  */
 import { lstatSync, readFileSync } from "node:fs";
@@ -8,7 +8,8 @@ import { createHash } from "node:crypto";
 import { CORE_MANIFEST_FILE, CORE_PACKAGE_FILE_LIMIT, CorePackagePathSchema, CoreManifestSchema, type CoreManifest } from "./manifest";
 import { checkCoreCombination, CoreHostVersionsSchema, type CoreHostVersions } from "./compatibility";
 import { CoreOpenApiContributionSchema, checkCoreOpenApi } from "./openapi";
-import { ordinaryPackageDirectory } from "./package-directory";
+import { CORE_ARCHIVE_LIMITS } from "./archive";
+import { isPrivatePackagePath, ordinaryPackageDirectory } from "./package-directory";
 
 export interface CorePackageIssue {
   code: string;
@@ -27,6 +28,16 @@ export interface CorePackageInspection {
 interface PackageReader {
   check(file: string, maxBytes?: number): boolean;
   read(file: string): Uint8Array;
+}
+
+// 只检查静态可见的材料。文档可说明宿主变量名，但不能给出值；诊断不回显命中片段。
+const connectionMessage = "数据库连接由宿主提供，Core 包不得携带连接配置或读取数据库环境变量";
+const databaseSetting = /\b(?:[a-z0-9_]+_)?(?:DATABASE_URL|DATABASE_PASSWORD|DB_PASSWORD|PGPASSWORD|PGPASSFILE|PGSERVICEFILE|PGSERVICE|PGDATABASE|PGUSER|PGHOST|PGPORT)\b/iu;
+const assignedSetting = new RegExp(databaseSetting.source + "[\\x22']?[ \\t]*[=:][ \\t]*\\S", "iu");
+function containsConnection(file: string, text: string): boolean {
+  return /\b(?:postgres(?:ql)?|mysql|mariadb|sqlserver):\/\/\S/iu.test(text)
+    || /\b(?:host|dbname)\s*=[^\r\n]{1,512}\bpassword\s*=/iu.test(text)
+    || (/\.(?:md|mdx|txt|rst)$/iu.test(file) ? assignedSetting : databaseSetting).test(text);
 }
 
 /** 只打包清单明确声明的文件；不扫描整个目录、依赖或私有环境。 */
@@ -76,7 +87,7 @@ export function readPackageArtifacts(directory: string, artifacts: readonly { fi
   for (const artifact of artifacts) {
     CorePackagePathSchema.parse(artifact.file);
     if (files.has(artifact.file)) throw new Error("固定包文件重复");
-    if (artifact.file.split("/").some(part => /^(?:\.git|node_modules)$/i.test(part) || /^\.env(?:\.|$)/i.test(part) && part !== ".env.example"))
+    if (isPrivatePackagePath(artifact.file))
       throw new Error("固定包不能读取仓库元数据、依赖或实际环境配置");
     const limit = Math.min(maxFileBytes, maxTotalBytes - total);
     if (!reader.check(artifact.file, limit)) throw new Error(`${artifact.file}: ${issues.at(-1)!.message}`);
@@ -121,14 +132,18 @@ export function readCorePackageFiles(directory: string, maxFileBytes: number, ma
     return bytes;
   };
   const bytes = read(CORE_MANIFEST_FILE, 256 * 1024);
-  const manifest = CoreManifestSchema.parse(JSON.parse(Buffer.from(bytes).toString("utf8")));
+  let input: unknown;
+  try { input = JSON.parse(Buffer.from(bytes).toString("utf8")); }
+  catch { throw new Error("Core 清单不是合法 JSON"); }
+  if (containsConnection(CORE_MANIFEST_FILE, JSON.stringify(input))) throw new Error(connectionMessage);
+  const manifest = CoreManifestSchema.parse(input);
   const declaredFiles = corePackageFiles(manifest);
   if (declaredFiles.length > CORE_PACKAGE_FILE_LIMIT) throw new Error("Core包文件数量超过支持上限");
   const files = new Map<string, Uint8Array>([[CORE_MANIFEST_FILE, bytes]]);
   let total = bytes.length;
   for (const file of declaredFiles) {
     if (file === CORE_MANIFEST_FILE) continue;
-    if (file.split("/").some(part => /^(?:\.git|node_modules)$/i.test(part) || /^\.env(?:\.|$)/i.test(part) && part !== ".env.example"))
+    if (isPrivatePackagePath(file))
       throw new Error("Core包不能读取仓库元数据、依赖目录或实际环境配置");
     const content = read(file, Math.min(maxFileBytes, maxTotalBytes - total));
     total += content.length; files.set(file, content);
@@ -141,11 +156,16 @@ function inspectPackage(reader: PackageReader, issues: CorePackageIssue[], hostI
   const result: CorePackageInspection = { ok: false, scope: "package-static", compatibilityChecked: false, issues };
   const add = (code: string, file: string, message: string, field?: string) => issues.push({ code, file, field, message });
   if (!reader.check(CORE_MANIFEST_FILE, 256 * 1024)) return result;
+  const manifestBytes = reader.read(CORE_MANIFEST_FILE);
   let input: unknown;
-  try { input = JSON.parse(Buffer.from(reader.read(CORE_MANIFEST_FILE)).toString("utf8")); }
+  try { input = JSON.parse(Buffer.from(manifestBytes).toString("utf8")); }
   catch (error) {
     if (!(error instanceof SyntaxError)) throw error;
     add("invalid_json", CORE_MANIFEST_FILE, "清单不是合法 JSON"); return result;
+  }
+  // 先检查解码后的值，再交给 schema 或返回清单，避免原配置出现在 JSON 报告与字段错误中。
+  if (containsConnection(CORE_MANIFEST_FILE, JSON.stringify(input))) {
+    add("database_connection", CORE_MANIFEST_FILE, connectionMessage); return result;
   }
   const parsed = CoreManifestSchema.safeParse(input);
   if (!parsed.success) {
@@ -160,19 +180,29 @@ function inspectPackage(reader: PackageReader, issues: CorePackageIssue[], hostI
     return result;
   }
   const names = new Map<string, string>();
+  let remaining = CORE_ARCHIVE_LIMITS.totalBytes;
   const migrations = new Map(manifest.data.migrations.map(migration => [migration.file, migration]));
   for (const file of declaredFiles) {
     const normalized = file.toLowerCase();
     const previous = names.get(normalized);
     if (previous && previous !== file) { add("path_collision", file, `路径与 ${previous} 仅大小写不同，不能跨平台安装`); continue; }
     names.set(normalized, file);
+    if (isPrivatePackagePath(file)) { add("private_path", file, "禁止声明私有环境、数据库配置或依赖目录"); continue; }
+    const limit = Math.min(remaining, CORE_ARCHIVE_LIMITS.fileBytes);
+    if (!reader.check(file, limit)) continue;
+    const bytes = file === CORE_MANIFEST_FILE ? manifestBytes : reader.read(file);
+    if (bytes.byteLength > limit) { add("file_too_large", file, "声明文件超过归档上限"); return result; }
+    remaining -= bytes.byteLength;
+    const text = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("utf8");
+    if (file !== CORE_MANIFEST_FILE && containsConnection(file, text)) {
+      add("database_connection", file, connectionMessage); continue;
+    }
     const migration = migrations.get(file);
-    const available = reader.check(file, migration || file === manifest.entries.openapi ? 32 * 1024 * 1024 : undefined);
-    if (available && migration && createHash("sha256").update(reader.read(file)).digest("hex") !== migration.sha256)
+    if (migration && createHash("sha256").update(bytes).digest("hex") !== migration.sha256)
       add("checksum_mismatch", file, "迁移文件 SHA-256 与清单不同，请重新核对不可变迁移及发布包");
-    if (available && file === manifest.entries.openapi) {
+    if (file === manifest.entries.openapi) {
       try {
-        const parsedApi = CoreOpenApiContributionSchema.safeParse(JSON.parse(Buffer.from(reader.read(file)).toString("utf8")));
+        const parsedApi = CoreOpenApiContributionSchema.safeParse(JSON.parse(text));
         if (!parsedApi.success) for (const issue of parsedApi.error.issues) add("openapi_invalid", file, issue.message, issue.path.join("."));
         else for (const issue of checkCoreOpenApi(manifest, parsedApi.data, legacyApiRoutes)) add(issue.code, file, issue.message, issue.field);
       } catch (error) {

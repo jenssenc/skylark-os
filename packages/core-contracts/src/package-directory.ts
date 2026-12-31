@@ -2,6 +2,12 @@
 import { lstatSync, realpathSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 
+/** 先按路径拒绝，不能为判断是否含有连接信息而打开实际配置。 */
+export function isPrivatePackagePath(file: string): boolean {
+  return file.split("/").some(part => /^(?:\.git|node_modules|\.pgpass|pgpass\.conf|\.?pg_service\.conf)$/iu.test(part)
+    || /^\.env(?:\.|$)/iu.test(part) && part !== ".env.example");
+}
+
 export function ordinaryPackageDirectory(directory: string): string {
   const absolute = resolve(directory);
   let current = absolute;

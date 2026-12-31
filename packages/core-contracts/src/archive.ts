@@ -5,6 +5,7 @@
 import { createHash } from "node:crypto";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { CORE_PACKAGE_FILE_LIMIT, CoreArtifactHashSchema, CorePackagePathSchema } from "./manifest";
+import { isPrivatePackagePath } from "./package-directory";
 
 export const CORE_ARCHIVE_LIMITS = Object.freeze({ files: CORE_PACKAGE_FILE_LIMIT, fileBytes: 32 * 1024 * 1024, totalBytes: 256 * 1024 * 1024 });
 export interface CoreArchive { files: ReadonlyMap<string, Uint8Array>; sha256: string }
@@ -18,7 +19,7 @@ function names(names: readonly string[]): void {
   const seen = new Set<string>();
   for (const name of names) {
     CorePackagePathSchema.parse(name);
-    if (name.split("/").some(part => /^(?:\.git|node_modules)$/i.test(part) || /^\.env(?:\.|$)/i.test(part) && part !== ".env.example"))
+    if (isPrivatePackagePath(name))
       throw new Error("Core包不能包含仓库元数据、依赖目录或实际环境配置");
     const key = name.toLowerCase();
     if (seen.has(key)) throw new Error("Core包存在重复或仅大小写不同的路径");

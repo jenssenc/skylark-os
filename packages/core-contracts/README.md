@@ -444,10 +444,11 @@ node packages/core-contracts/dist/check.js <解包后的Core目录> --host <宿�
 | `file_unavailable` | 将声明的入口和交付文档放入包内；不要用本机绝对路径引用 |
 | `path_outside` / `linked_path` / `path_collision` | 使用普通包内文件，清除上级路径、符号链接和大小写冲突 |
 | `checksum_mismatch` | 核对迁移原文和发布清单，不能改已应用迁移来适配旧包 |
+| `database_connection` / `private_path` | 移除连接串、数据库环境变量读取和私有配置文件。宿主保管配置，Core 使用宿主按范围注入的端口 |
 | `platform_version` / `contract_version` / `node_version` | 选择在所声明兼容区间内的底座、合同与 Node.js 版本 |
 | `missing_capability` / `capability_version` | 准备实际需要的公共能力，或选择兼容 Core；不填假能力让检查变绿 |
 
-检查读取不含凭据的来源元数据。清单解析前限制为 256 KiB，迁移和 OpenAPI JSON 单文件上限 32 MiB；其余入口和资源只查文件元信息。检查对象应是本次独占、内容不再变化的解包目录，部署前仍须核对整个发布包摘要。该工具不审核业务代码，也不把清单来源视为代码可信证明。
+检查只读取清单声明的交付文件。清单上限 256 KiB，其他单文件上限 32 MiB，总量受归档限制。打包、安装预检和部署准备共用[静态检查](src/package.ts)，拒绝可直接识别的数据库连接串、连接变量和口令文件。文档可说明宿主所需的变量名，不写实际值。检查不加载代码，不能证明动态行为或第三方代码可信；检查对象应是本次独占、内容不再变化的解包目录，部署前仍须核对整个发布包摘要。
 
 宿主构建或启动前，可从 `/install` 调用 `requireCorePackagePin(directory, pin, hostVersions)`，核实际标准包的ID、版本、固定来源和全部声明文件摘要。前后端使用同一个部署锁；函数只读核验，不执行包代码、安装或迁移。[工单Web配置](../../apps/example-tickets-admin/vite.config.ts)与[API适配](../../apps/example-tickets-api/src/deployment-package.ts)共同消费这一实现。
 
