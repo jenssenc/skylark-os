@@ -4,6 +4,7 @@
  */
 import { z } from "zod";
 import { CoreArtifactHashSchema, CoreManifestSchema } from "./manifest";
+import { CoreMemberHandoffObservationSchema } from "./member-handoff";
 import {
   BindCoreScopeSchema, ChangeMemberCoreAssignmentSchema, ChangeTenantCoreGrantSchema,
   CoreBindingOperationQuerySchema, CoreBindingSchema, CoreOperationReferenceSchema,
@@ -31,7 +32,9 @@ export const CoreTenantAccessQuerySchema = ChangeTenantCoreGrantSchema.pick({ te
 export const CoreMemberAccessQuerySchema = ChangeMemberCoreAssignmentSchema.pick({ coreId: true, userId: true }).extend({
   preview: MemberCoreAssignmentSchema.shape.state.optional(),
   /** 只核对页面已经选中的版本和分配，不接受操作号、对象号或代办身份。 */
-  firstResult: z.object({ version: CoreRegisteredSummarySchema.shape.version, revision: MemberCoreAssignmentSchema.shape.revision }).strict().optional()
+  firstResult: z.object({ version: CoreRegisteredSummarySchema.shape.version, revision: MemberCoreAssignmentSchema.shape.revision }).strict().optional(),
+  handoff: z.object({ version: CoreRegisteredSummarySchema.shape.version,
+    container: BindCoreScopeSchema.shape.container }).strict().optional()
 });
 /** 预览仅描述当前单人、单业务分配差异。角色权限是匹配条件，不授予业务对象或批准。 */
 export const CoreMemberAssignmentPreviewSchema = MemberCoreAssignmentSchema.omit({ revision: true, operationId: true }).extend({
@@ -57,8 +60,8 @@ export const CoreMemberAssignmentObservationSchema = z.discriminatedUnion("statu
 ]);
 const preview = CoreMemberAssignmentPreviewSchema.optional();
 const memberRead = z.discriminatedUnion("status", [
-  CoreMemberAssignmentObservationSchema.options[0].extend({ preview, firstResult: CoreMemberFirstResultSchema.optional() }),
-  CoreMemberAssignmentObservationSchema.options[1].extend({ preview })
+  CoreMemberAssignmentObservationSchema.options[0].extend({ preview, firstResult: CoreMemberFirstResultSchema.optional(), handoff: CoreMemberHandoffObservationSchema.optional() }),
+  CoreMemberAssignmentObservationSchema.options[1].extend({ preview, handoff: CoreMemberHandoffObservationSchema.optional() })
 ]);
 export const CoreScopeBindingObservationSchema = z.discriminatedUnion("status", [
   z.object({ status: z.literal("recorded"), binding: CoreBindingSchema }).strict(),

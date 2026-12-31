@@ -8,6 +8,7 @@ import type { CoreHostVersions, CoreCompatibilityIssue } from "./compatibility";
 import { checkCoreCombination } from "./compatibility";
 import { parseCoreAiContribution, type CoreAiContribution } from "./ai";
 import { bindCoreAiCollaborations } from "./ai-collaboration-resolution";
+import type { CoreMemberHandoffResult } from "./member-handoff";
 import {
   CoreBindingSchema, type CoreBinding, type CoreMemberFirstResult, type CoreOperationReference, type CoreReadiness, type CoreRemovalAssessment, type CoreScopeReference
 } from "./lifecycle";
@@ -72,6 +73,13 @@ export interface CoreMemberFirstResultRequest {
   readonly memberPermissions: readonly string[];
 }
 
+/** 原管理员核对目标成员的遗留责任，不借目标成员身份；停用成员仍可有未结事项。 */
+export interface CoreMemberHandoffRequest {
+  readonly principal: CorePrincipal;
+  readonly binding: CoreBinding;
+  readonly memberId: string;
+}
+
 export interface CoreServerContribution {
   readonly coreId: string;
   readonly implementationVersion: string;
@@ -79,6 +87,8 @@ export interface CoreServerContribution {
   readReadiness(binding: CoreBinding): Promise<CoreReadiness>;
   /** 由本 Core 核对当前对象与本人原收据。不得以登录、草稿、授权或操作日志替代。 */
   readMemberFirstResult?(request: CoreMemberFirstResultRequest): Promise<CoreMemberFirstResult>;
+  /** 只返回当前管理员获权范围内的原事项；完整性和分类由原 Core 服务核定。 */
+  readMemberHandoff?(request: CoreMemberHandoffRequest): Promise<CoreMemberHandoffResult>;
   /** 不需业务初始事实的 Core 可以省略；授权和绑定仍由宿主真实持久化。 */
   readonly initialization?: CoreInitializer;
   /** 缺少检查器时，宿主不能据此批准移除代码或丢弃历史执行依赖。 */
@@ -134,6 +144,8 @@ export function registerCoreServers(
       add("server_contract", "server.assessRemoval", "已声明移除检查但未提供实现");
     if (server.readMemberFirstResult !== undefined && typeof server.readMemberFirstResult !== "function")
       add("server_contract", "server.readMemberFirstResult", "成员首次成果核对缺少读取实现");
+    if (server.readMemberHandoff !== undefined && typeof server.readMemberHandoff !== "function")
+      add("server_contract", "server.readMemberHandoff", "成员交接清单缺少读取实现");
     let parsedAi: CoreAiContribution | undefined;
     if (ai !== undefined) {
       try { parsedAi = parseCoreAiContribution(manifest, ai); }

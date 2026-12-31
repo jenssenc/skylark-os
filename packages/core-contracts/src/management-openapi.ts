@@ -5,6 +5,35 @@ import { CoreSourceSchema } from "./manifest";
 import { CoreVersionRangeSchema } from "./version";
 import { coreOpenApiSchema } from "./schema";
 import type { CoreOpenApiContribution } from "./openapi";
+import { CORE_MEMBER_HANDOFF_MAX_ITEMS, CoreMemberHandoffItemSchema, CoreMemberHandoffObservationSchema, CoreMemberHandoffResultSchema } from "./member-handoff";
+
+/** 原登记页面参数用字典定位；显式投影其 additionalProperties，不放宽通用转换器。 */
+function memberHandoffSchema(): Record<string, unknown> {
+  const target = CoreMemberHandoffItemSchema.options[0].shape.target.unwrap();
+  const targetSchema = coreOpenApiSchema(target.omit({ params: true }));
+  (targetSchema.properties as Record<string, unknown>).params = { type: "object",
+    additionalProperties: coreOpenApiSchema(target.shape.params.unwrap().valueSchema) };
+  const items = CoreMemberHandoffItemSchema.options.map(option => {
+    const schema = coreOpenApiSchema(option.omit({ target: true }));
+    (schema.properties as Record<string, unknown>).target = targetSchema;
+    return schema;
+  });
+  const result = coreOpenApiSchema(CoreMemberHandoffResultSchema.options[0].omit({ items: true }));
+  (result.properties as Record<string, unknown>).items = { type: "array", maxItems: CORE_MEMBER_HANDOFF_MAX_ITEMS,
+    items: { oneOf: items, discriminator: { propertyName: "handling" } } };
+  (result.required as string[]).push("items");
+  const observation = coreOpenApiSchema(CoreMemberHandoffObservationSchema.omit({ result: true }));
+  (observation.properties as Record<string, unknown>).result = { oneOf: [result,
+    ...CoreMemberHandoffResultSchema.options.slice(1).map(option => coreOpenApiSchema(option))], discriminator: { propertyName: "status" } };
+  (observation.required as string[]).push("result");
+  const [recorded, unavailable] = CORE_MANAGEMENT_HTTP.readMemberAssignment.response.options;
+  const choices = [recorded.omit({ handoff: true }), unavailable.omit({ handoff: true })];
+  return { oneOf: choices.map(option => {
+    const schema = coreOpenApiSchema(option);
+    (schema.properties as Record<string, unknown>).handoff = observation;
+    return schema;
+  }), discriminator: { propertyName: "status" } };
+}
 
 export function createCoreManagementOpenApi(): CoreOpenApiContribution {
   const paths: CoreOpenApiContribution["paths"] = {}, schemas: CoreOpenApiContribution["schemas"] = {};
@@ -23,6 +52,7 @@ export function createCoreManagementOpenApi(): CoreOpenApiContribution {
     const name = `PlatformCore.${key}`;
     schemas[`${name}.Response`] = { type: "object", required: ["data", "requestId"], properties: {
       data: key === "registered" ? { type: "array", items: registered }
+        : key === "readMemberAssignment" ? memberHandoffSchema()
         : declaration.response === CoreRemovalObservationSchema ? coreOpenApiSchema(CoreRemovalObservationSchema.innerType())
           : coreOpenApiSchema(declaration.response), requestId: { type: "string" }
     } };
@@ -42,7 +72,7 @@ export function createCoreManagementOpenApi(): CoreOpenApiContribution {
         500: { description: "存储或提交失败，结果未知时按原操作查询" }
       }
     };
-    if (key === "readMemberAssignment") operation.description += " preview 与 firstResult 分开读取。首次成果另需本租户管理权，仅返回同版已分配成员的核对状态，不返回业务正文或业务操作号。";
+    if (key === "readMemberAssignment") operation.description += " preview、firstResult 与 handoff 分开读取。首次成果另需本租户管理权，仅返回同版已分配成员的核对状态。handoff 由当前管理员按本人 Core 和对象读权核原责任清单，可查看停用或已撤回分配成员的遗留事项；缺参加者或范围保持不可核实，不代办、不转移批准或令牌。";
     if (key === "assessRemoval") operation.description += " 返回的clear仅是当前只读预检，实际停止准入、排空和移除需部署流程复核；不执行删除或迁移。";
     if ("request" in declaration) {
       const schema = declaration.request === BindCoreScopeSchema

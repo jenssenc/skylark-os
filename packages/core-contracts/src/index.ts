@@ -5,6 +5,7 @@ export * from "./compatibility";
 export * from "./reference";
 export * from "./openapi";
 export * from "./lifecycle";
+export * from "./member-handoff";
 export * from "./server";
 export * from "./update";
 export * from "./data-capability";

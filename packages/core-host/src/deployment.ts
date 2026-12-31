@@ -51,6 +51,7 @@ function fixedRegistration(registration: CoreServerRegistration): CoreServerRegi
     resolveScope: server.resolveScope.bind(server),
     readReadiness: server.readReadiness.bind(server),
     ...(server.readMemberFirstResult ? { readMemberFirstResult: server.readMemberFirstResult.bind(server) } : {}),
+    ...(server.readMemberHandoff ? { readMemberHandoff: server.readMemberHandoff.bind(server) } : {}),
     ...(server.initialization ? { initialization: Object.freeze({ initialize: server.initialization.initialize.bind(server.initialization) }) } : {}),
     ...(server.assessRemoval ? { assessRemoval: server.assessRemoval.bind(server) } : {})
   });

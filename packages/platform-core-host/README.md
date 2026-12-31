@@ -12,6 +12,16 @@ Core 在原 `CoreServerContribution` 选装 `readMemberFirstResult`，使用本�
 
 `verified` 只能由原业务所有者核对正式对象和同笔原收据后返回。`pending` 表示尚未核到正式结果，不能证明可以重发；`not_ready`、`restricted`、`unavailable` 分别保留配置、当前权限和证据缺口。登录、草稿、授权记录及单独审计均不能替代原结果。没有模型依赖，也不会自动创建业务、调用模型或发送通知。[工单宿主](../example-tickets-core/src/platform-host.ts) 复用原创建指纹、本人第一笔工单与初版收据，只返回状态；成员本人仍在原业务页按原操作号查回正文。
 
+## 核对成员遗留责任
+
+原 `readMemberAssignment` 读取可携带 `handoff: { version, container? }`，与 `preview`、`firstResult` 分开调用。[公共合同](../core-contracts/src/member-handoff.ts)只接受原事项、修订、责任人、处理类别及本 Core 登记页面定位；不提供通用改派命令。旧宿主或没有参加者的 Core 不会被推定为空清单，原分配、授予收据和紧急停用入口仍可独立使用。
+
+Core 在 `CoreServerContribution` 选装 `readMemberHandoff`，从本包原 `platform-core-management-reads` 出口使用 [defineMemberHandoffReader](src/member-handoff.ts) 接同一次管理事务的有限读取口。请求中的主体始终是当前管理员。宿主核原管理员会话、完整成员管理及企业设置权限、管理员自己的 Core 使用权、准确实现版本、原绑定和可读数据版本；停用或已撤回分配的目标成员仍可有遗留责任。容器范围必须符合清单，并由原 `authorizeContainer` 在同一事务核权；缺容器依据不借管理员当前空间补齐。返回前再核管理员权限、目标成员、Core 授权及绑定。复制请求、结束回调后重放不能取得原事务。
+
+参加者继续沿本 Core 原服务逐项核当前管理员的对象／字段读权、原责任与业务修订，并明确本次范围是完整还是部分覆盖。平台不按表名、状态或模板推断类别，不由名单重建批准或操作键。超过本次 200 条投影上限时应保留部分覆盖并由原业务入口继续核实；缺来源、读取受限与合法空集合分别返回。结果未明项只能提供原操作核对或人工核实，不能以新成员身份重做。个人草稿、私聊、签名、令牌、个人记忆不进入该清单。
+
+原成员页仅展示获权摘要、原责任人、原修订和处理依据。点击已登记的原页面后，实际改派、重审、核原号或未接项追办仍由原业务服务核当前接收资格并留下原收据；查看不执行这些动作，也不代表交接完成。没有接手人的追办责任必须由原权威提供，平台不自动改写对象权或复制原批准。紧急账号撤权不等待清单读取或交接成功。真实 Core 尚未选装时，本公共接点仅可交付为不可核实，不能据此宣称业务交接完成。
+
 ## 企业工作能力配置
 
 [公共应用工厂](src/platform-core-application.ts) 装配 [企业配置服务](src/platform-core-ai-configuration.ts)，由 [Controller](src/core-ai-configuration.controller.ts)、原 Guard 和 [正式合同/OpenAPI](../core-contracts/src/ai-http.ts) 接入五个 POST 入口，前缀为 `/api/platform/core-host/ai-configuration/`：`configurations/read`、`templates/read`、`read`、`change`、`operations/read`。需要当前租户管理员，或全数据范围及原 `system:user:manage` 权限；管理能力不授予任何业务工具权限。旧应用不提供此服务时明确返回不可用。零Core或未贡献AI的Core没有可执行模板。

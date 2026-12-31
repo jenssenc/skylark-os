@@ -40,7 +40,7 @@ export function composePlatformCoreApplication<Tx extends PlatformCoreTransactio
       registered: createPlatformCoreCatalogueReader(input),
       ...(input.platformRemoval ? { removal: composePlatformCoreRemovalReader({ ...input, platform: input.platformRemoval }) } : {}),
       reads: composePlatformCoreManagementReads({ ...shared, registrations: input.catalogue.registrations,
-        permissionProjection: input.permissionProjection })
+        permissionProjection: input.permissionProjection, authorizeContainer: input.authorizeContainer })
     },
     session: composePlatformCoreSessionReader(input),
     scope: composePlatformCoreScopeReader({ ...shared, catalogue: input.catalogue }),

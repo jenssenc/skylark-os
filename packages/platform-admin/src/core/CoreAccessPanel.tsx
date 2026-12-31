@@ -14,6 +14,7 @@ import { useCoreManagementApi, coreManagementRejectedBeforeCommit } from "./mana
 import { UnsavedChangesGuard } from "../components/UnsavedChangesGuard";
 import { canManagePublicResource, canReadTenantSetup } from "../application-access";
 import { CoreMemberFirstResultPanel } from "./CoreMemberFirstResult";
+import { CoreMemberHandoffPanel } from "./CoreMemberHandoff";
 import { canReadOrganizations, PLATFORM_SETTINGS_ROUTES } from "../features/platform-settings/platformSettingsAccess";
 import ui from "../components/platform/PlatformConsole.module.css";
 import grantStyles from "../components/settings/MemberCoreGrants.module.css";
@@ -266,6 +267,8 @@ function CoreAccessEditor(props: Panel) {
   const firstResult = props.kind === "member" && fact?.state === "assigned" && !disabled && targetActive.current && canReadTenantSetup(user)
     ? <CoreMemberFirstResultPanel key={JSON.stringify([props.core.version, fact.revision])}
       memberId={target.id} core={props.core} revision={fact.revision} /> : null;
+  const handoff = props.kind === "member" && !disabled
+    ? <CoreMemberHandoffPanel memberId={target.id} memberState={target.status} core={props.core} revision={fact?.revision ?? 0} /> : null;
   const reviewExpired = Boolean(memberReview && (memberReview.expectedRevision !== (fact?.revision ?? 0)
     || props.core.version && memberReview.version !== props.core.version || memberReview.displayName !== target.name
     || target.account && memberReview.account !== target.account || memberReview.change === "add" && !targetActive.current));
@@ -431,6 +434,7 @@ function CoreAccessEditor(props: Panel) {
         </div>
 
         {firstResult}
+        {handoff}
         {!targetActive.current && <Alert type="warning" title={text("成员账号已停用", "The member account is disabled")}
           description={text("原 Core 分配记录保留，恢复账号后按当前分配与权限使用。", "Core assignment records are retained. Restore the account to use its current assignments and permissions.")} />}
         {refreshFailure && <Alert type="warning" title={receipt
@@ -517,6 +521,7 @@ function CoreAccessEditor(props: Panel) {
 
       <div className={ui.panelBody}>
         {firstResult}
+        {handoff}
         {!targetActive.current && <Alert type="warning" title={props.kind === "tenant"
           ? text(target.status === "frozen" ? "租户已冻结" : "租户已停用", target.status === "frozen" ? "The tenant is frozen" : "The tenant is disabled")
           : text("成员账号已停用", "The member account is disabled")}
