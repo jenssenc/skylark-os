@@ -10,6 +10,7 @@ import { useOrderEditor } from "../orders/useOrderEditor";
 import { PartnerAmount, PartnerDraft, PartnerInstant, PartnerTermsFacts, type PartnerDirectory } from "./PartnerTerms";
 import { partnerActions } from "./partner-messages";
 import { PartnerReplacement } from "./PartnerReplacement";
+import { PartnerOwnership, ownershipPayload, type OwnershipFields } from "./PartnerOwnership";
 import type { PartnerReceiptResult, PartnerWork } from "./usePartnerOperation";
 
 type Payment = PartnerSettlement["payments"][number];
@@ -17,6 +18,7 @@ type Line = PartnerSettlement["lines"][number];
 export type PartnerEdit = { action: "draft" | "activate" | "extend" | "receive" | "terminate" | "account" }
   | { action: "inspect"; receipt: PartnerReceipt }
   | { action: "return"; handover: PartnerHandover }
+  | { action: "reenter"; handover: PartnerHandover; receipt: PartnerReceipt }
   | { action: "recall"; receipt?: PartnerReceipt }
   | { action: "reconcile"; preview: PartnerPreview }
   | { action: "submit" | "confirm"; bill: PartnerSettlement }
@@ -25,13 +27,14 @@ export type PartnerEdit = { action: "draft" | "activate" | "extend" | "receive" 
   | { action: "reverse_payment"; bill: PartnerSettlement; account: PartnerAccount; payment: Payment };
 export type BeginPartnerEdit = (edit: PartnerEdit) => void;
 type Flag = "yes" | "no";
-type Fields = Partial<Omit<PartnerTerms, "rentalAuthorized" | "fee" | "splitDisputed">> & {
+type Fields = Partial<Omit<PartnerTerms, "rentalAuthorized" | "fee" | "splitDisputed">> & OwnershipFields & {
   confirmed: boolean; reason: string; evidenceReference: string; rateConfirmed?: boolean;
   rentalAuthorized?: Flag; earlyReturnRelief?: Flag; splitDisputed?: Flag; dailyUnitFee?: number; rateBps?: number;
   deduction?: PartnerTerms["fee"]["deduction"]; counterpartyConfirmation?: string; targetKind?: string; targetId?: string;
   revision?: number; receivedAt?: string; inspectedAt?: string; quantity?: number; claimIds?: string[]; condition?: string;
   replacementMode?: "new" | "same" | "other"; priorAgreementId?: string; replacement?: string;
   effectiveAt?: string; notifiedAt?: string; attachmentReferences?: string[];
+  assetNo?: string; serialNo?: string;
   beneficiary?: string; accountReference?: string; accountLastFour?: string; verifiedAt?: string; reference?: string; channel?: string;
   occurredAt?: string; amount?: number; portions?: Record<string, number | null>;
 };
@@ -69,6 +72,8 @@ function payload(edit: PartnerEdit, fields: Fields) {
         ...(fields.replacementMode === "other" && { replacesAgreement: { id: fields.priorAgreementId, revision: Number(version) } }) };
     }
     case "inspect": return { receiptId: edit.receipt.id, inspectedAt: fields.inspectedAt };
+    case "reenter": return { receiptId: edit.receipt.id, returnExitId: edit.handover.exitId, exitRevision: edit.handover.exitRevision,
+      assetNo: fields.assetNo?.trim(), serialNo: fields.serialNo?.trim() };
     case "recall": return { receiptId: edit.receipt?.id ?? null, effectiveAt: fields.effectiveAt, notifiedAt: fields.notifiedAt };
     case "return": return { receiptId: edit.handover.receiptId, exitId: edit.handover.exitId, exitRevision: edit.handover.exitRevision,
       quantity: edit.handover.quantity, condition: fields.condition, attachmentReferences: fields.attachmentReferences ?? [] };
@@ -136,6 +141,12 @@ function ActionFields({ edit, view, zone, work }: { edit: PartnerEdit; view: Par
       <PartnerReplacement view={view} work={work} />
     </>}
     {action === "inspect" && <PartnerInstant name="inspectedAt" label="验收发生时点" zone={site} />}
+    {action === "reenter" && <>
+      <Alert type="info" title={t("仅限合作方已签收后重新到店的同一件设备。新档案先停用，核定新取得凭证和权属后再启用。")}
+        description={[edit.handover.handedOverAt, edit.handover.exitId].join(" · ")} />
+      <Form.Item name="serialNo" label={t("核对原件序列号")} rules={text}><Input maxLength={191} /></Form.Item>
+      <Form.Item name="assetNo" label={t("新资产编号")} rules={text}><Input maxLength={191} /></Form.Item>
+    </>}
     {action === "recall" && <><p>{edit.receipt?.id ?? t("整份协议")}</p>
       <PartnerInstant name="notifiedAt" label="召回通知时点" zone={site} /><PartnerInstant name="effectiveAt" label="召回生效时点" zone={site} /></>}
     {action === "return" && <>
@@ -146,6 +157,8 @@ function ActionFields({ edit, view, zone, work }: { edit: PartnerEdit; view: Par
       <Form.Item name="attachmentReferences" label={t("签收附件引用")}><Select mode="tags" maxCount={30} placeholder={t("逐项输入后按回车确认")} /></Form.Item>
     </>}
     {action === "terminate" && <PartnerInstant name="effectiveAt" label="终止生效时间" zone={site} />}
+    {(action === "return" || action === "terminate") && <PartnerOwnership view={view} work={work} zone={site}
+      signing={action === "return" ? edit.handover : undefined} />}
     {action === "account" && <>
       <Form.Item name="beneficiary" label={t("收款主体")} rules={text}><Input maxLength={200} /></Form.Item>
       <Form.Item name="accountReference" label={t("账户引用")} rules={text}><Input maxLength={191} /></Form.Item>
@@ -176,7 +189,8 @@ export function PartnerEditor({ work, directory, edit, view, onClose, complete }
     onSave: async values => {
       if (locked || !editor.isCurrent() || !values.confirmed) throw new Error(t("请确认本次办理"));
       const result = partnerCommand.safeParse({ action, operationId: crypto.randomUUID(), expectedRevision: view?.revision ?? 0,
-        reason: values.reason, confirmed: values.confirmed, evidenceReference: values.evidenceReference, ...payload(edit, values) });
+        reason: values.reason, confirmed: values.confirmed, evidenceReference: values.evidenceReference, ...payload(edit, values),
+        ...(view && (action === "return" || action === "terminate") && ownershipPayload(view, values)) });
       if (!result.success) throw new Error(t(action === "draft" && result.error.issues.some(item => item.path.length === 1)
         ? "请核对资质、授权期限和预计到货时间" : "请核对合作协议、原件修订和本次办理内容"));
       const receipt = await work.run({ id: view?.id ?? crypto.randomUUID(), input: result.data });

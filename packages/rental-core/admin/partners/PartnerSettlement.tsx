@@ -3,7 +3,7 @@ import dayjs from "dayjs";
 import { useQuery } from "@tanstack/react-query";
 import { useLocale } from "@rental-os/platform-admin/locale";
 import { ActionButton, Alert, DatePicker, ListFilterBar, ListFilterItem, ListSection, RecordDetailStack, RecordDisclosure, RecordFacts } from "@rental-os/platform-admin/ui";
-import { partnerMonth, type PartnerSettlement, type PartnerSettlementLine } from "@rental-os/rental-core";
+import { partnerMonth, type PartnerAgreement, type PartnerPreview, type PartnerSettlement, type PartnerSettlementLine } from "@rental-os/rental-core";
 import { gapLabels } from "../catalog/asset-accounting-messages";
 import { rentalRecordRead } from "../orders/page-context";
 import { rentalOrderLocation } from "../orders/pages";
@@ -11,6 +11,7 @@ import { rentalWorkOrderLocation } from "../work-orders/pages";
 import { billStates, partnerActions, partnerGaps, paymentStates } from "./partner-messages";
 import { PartnerButton, PartnerTarget, SourceLink, type RecordProps } from "./PartnerRecords";
 import { PartnerAmount, partnerTime } from "./PartnerTerms";
+import { PartnerStatementExport } from "./PartnerStatementExport";
 
 const sources = { fixed: "固定租入费", received: "原净租金实收", refunded: "原租金退款", voided: "原租金冲销", work_order: "养护成本" };
 function StatementLine({ line, month, zone, currency, work, agreement }: Pick<RecordProps, "work" | "agreement"> & {
@@ -62,6 +63,33 @@ function StatementLine({ line, month, zone, currency, work, agreement }: Pick<Re
   </RecordDetailStack>;
 }
 
+/** 同月原单上已冻结的接收必须逐行对应本次试算。历史单保留当时暂缓的行，不能借当前状态重写。 */
+function matchesDeferred(agreement: PartnerAgreement, preview: PartnerPreview) {
+  const expected = new Map<string, string>();
+  if (agreement.terms.splitDisputed) for (const bill of agreement.settlements ?? []) {
+    if (bill.month !== preview.month || bill.status !== "confirmed") continue;
+    for (const line of bill.lines) if (line.disputed) expected.set(bill.id + "/" + line.id, line.receiptId);
+  }
+  const included = new Set(preview.lines.map(row => row.receiptId));
+  for (const row of preview.deferredLines ?? []) {
+    const key = row.settlementId + "/" + row.lineId;
+    if (included.has(row.receiptId) || expected.get(key) !== row.receiptId || !expected.delete(key)) return false;
+  }
+  return expected.size === 0;
+}
+
+function DeferredLines({ lines }: { lines: PartnerPreview["deferredLines"] }) {
+  const { t } = useLocale();
+  if (!lines?.length) return null;
+  return <RecordDisclosure title={t("因原单争议暂缓结算的行") + " · " + lines.length}>
+    {lines.map(row => <RecordFacts key={row.settlementId + "/" + row.lineId} items={[
+      { key: "bill", label: t("原对账单"), value: row.settlementId, wide: true },
+      { key: "line", label: t("原争议行"), value: row.lineId, wide: true },
+      { key: "receipt", label: t("原接收编号"), value: row.receiptId, wide: true }
+    ]} />)}
+  </RecordDisclosure>;
+}
+
 function SettlementPreview({ agreement, work, edit, month, onMonth }: RecordProps & { month: string; onMonth(month: string): void }) {
   const { t } = useLocale();
   const valid = partnerMonth.safeParse(month).success;
@@ -70,7 +98,7 @@ function SettlementPreview({ agreement, work, edit, month, onMonth }: RecordProp
     enabled: valid && work.seeSettlement(), queryFn: () => work.protect(async () => {
       const preview = await work.api.preview(agreement.id, month);
       if (!work.seeSettlement() || preview.month !== month || typeof preview.hasChanges !== "boolean"
-        || preview.termsRevision !== agreement.termsRevision || preview.currency !== agreement.terms.currency
+        || preview.termsRevision !== agreement.termsRevision || preview.currency !== agreement.terms.currency || !matchesDeferred(agreement, preview)
         || new Set(preview.lines.map(line => line.receiptId)).size !== preview.lines.length || preview.lines.some(line => !agreement.receipts.some(row =>
           row.id === line.receiptId && row.target.id === line.target.id && row.target.kind === line.target.kind && row.quantity === line.quantity)))
         throw new Error(t("合作协议或原件已变化，请重新核对"));
@@ -78,7 +106,7 @@ function SettlementPreview({ agreement, work, edit, month, onMonth }: RecordProp
     }) });
   const preview = valid && query.isSuccess && !query.isPlaceholderData && query.fetchStatus === "idle" ? query.data : undefined;
   const prior = agreement.settlements?.filter(row => row.month === month && row.status !== "superseded") ?? [];
-  const disputed = prior.some(row => row.lines.some(line => line.disputed));
+  const disputed = prior.some(row => (row.status !== "confirmed" || !agreement.terms.splitDisputed) && row.lines.some(line => line.disputed));
   // 收退相抵或分成尾差都可能令差额为零。新依据由服务端逐接收与上次确认的原件比对。
   const unchanged = preview?.hasChanges === false;
   return <ListSection title={t("本次结算试算")}>
@@ -95,6 +123,7 @@ function SettlementPreview({ agreement, work, edit, month, onMonth }: RecordProp
         { key: "terms", label: t("结算条款修订"), value: preview.termsRevision },
         { key: "difference", label: t("本次应付差额"), value: <PartnerAmount value={preview.difference} currency={preview.currency} /> }
       ]} />
+      <DeferredLines lines={preview.deferredLines} />
       {!preview.lines.length && <p>{t("本期没有可对账行")}</p>}
       {preview.lines.map(line => <RecordDisclosure key={line.receiptId} title={line.target.id + " · " + line.receiptId}>
         <StatementLine line={line} month={month} zone={preview.zone} currency={preview.currency} work={work} agreement={agreement} />
@@ -111,8 +140,9 @@ function SettlementPreview({ agreement, work, edit, month, onMonth }: RecordProp
 function Statement({ agreement, work, edit, bill, disputes }: RecordProps & { bill: PartnerSettlement; disputes: boolean }) {
   const { t } = useLocale();
   const active = bill.status !== "superseded";
-  const eligible = bill.lines.filter(row => !row.disputed && row.difference !== null && !row.gaps.length);
-  const mayConfirm = eligible.length > 0 && (eligible.length === bill.lines.length || agreement.terms.splitDisputed && !bill.lines.some(row => row.gaps.length));
+  const eligible = bill.lines.filter(row => !row.disputed);
+  const mayConfirm = eligible.length > 0 && (eligible.length === bill.lines.length || agreement.terms.splitDisputed)
+    && eligible.every(row => row.difference !== null && row.payable !== null && !row.gaps.length);
   const actions = { work, edit };
   return <ListSection title={[t(billStates[bill.status]), bill.month, bill.id].join(" · ")}>
     <RecordFacts items={[
@@ -120,6 +150,7 @@ function Statement({ agreement, work, edit, bill, disputes }: RecordProps & { bi
       { key: "difference", label: t("本次应付差额"), value: <PartnerAmount value={bill.difference} currency={bill.currency} /> },
       ...(bill.confirmedAt ? [{ key: "at", label: t("确认时间"), value: bill.confirmedAt }] : [])
     ]} />
+    {!disputes && <DeferredLines lines={bill.deferredLines} />}
     {bill.lines.filter(row => !disputes || row.disputed).map(line => <RecordDisclosure key={line.id}
       title={[t(line.disputed ? "本行争议中" : line.confirmed ? "本行已确认" : "本行待确认"), line.target.id, line.id].join(" · ")}>
       <StatementLine line={line} work={work} month={bill.month} zone={bill.zone} currency={bill.currency} agreement={agreement} />
@@ -137,6 +168,8 @@ export function PartnerStatements(props: RecordProps & { disputes: boolean; mont
   const bills = agreement.settlements.filter(row => !disputes || row.lines.some(line => line.disputed));
   return <RecordDetailStack>
     {!disputes && agreement.activatedAt && !!agreement.receipts.length && <SettlementPreview {...props} />}
+    {!disputes && bills.some(row => row.month === props.month && row.status === "confirmed") &&
+      <PartnerStatementExport key={[agreement.id, agreement.revision, props.month].join(":")} {...props} />}
     {!bills.length && <p>{t(disputes ? "本次未返回争议行" : "暂无结算单")}</p>}
     {bills.map(bill => <Statement key={bill.id} bill={bill} {...props} />)}
   </RecordDetailStack>;

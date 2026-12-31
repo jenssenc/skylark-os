@@ -2,6 +2,7 @@ import type { AdminMessages } from "@rental-os/platform-admin/locale";
 import type { PartnerAction, PartnerAgreement, PartnerSettlement } from "@rental-os/rental-core";
 
 export const partnerActions: Record<PartnerAction, string> = {
+  reenter: "原件再次入库",
   draft: "保存合作草稿", activate: "启用合作协议", extend: "延长合作期限", receive: "关联实际接收", inspect: "核定到货验收",
   recall: "登记上游召回", return: "登记合作方签收", terminate: "终止合作协议", account: "核验收款账户",
   reconcile: "按本次试算对账", submit: "提交对账单", dispute: "登记本行争议", resolve: "登记争议解决", confirm: "确认合作应付",
@@ -21,6 +22,22 @@ export const partnerGaps: Record<string, string> = {
   cash_unverified: "原净租金实收待核", basis_missing: "缺少本期费用基数"
 };
 export const partnerMessages: AdminMessages = {
+  "合作方对账资料": "Statement for the partner", "预览已确认行": "Preview confirmed lines", "导出本次对账资料": "Export this statement",
+  "结算行号": "Statement line ID", "仅含本月已确认行。每次追加按差额核对，实付按单列示。": "Confirmed lines for this month only. Adjustments show the difference. Payments are listed per statement.",
+  "原件再次入库": "Register returned equipment again", "新资产编号": "New asset number",
+  "核对原件序列号": "Verify original serial number",
+  "权属变更方式": "Ownership change", "转为自购": "Purchase from partner", "转入另一份合作协议": "Transfer to a new agreement",
+  "后继实物": "Successor asset or lot", "新取得的实物": "Acquired asset or lot", "后继协议的已验收实物": "Accepted under the new agreement",
+  "权属生效时间": "Ownership effective at", "权属变更凭证": "Ownership evidence", "后继依据与修订": "Source and revision",
+  "请核对后继原件及修订": "Verify the new source and revision.", "核对后选择本次依据": "Check and select this source",
+  "再次入库的实物须逐件接续权属": "Verify ownership of each item registered again.", "需接续权属的交接": "Handovers with an ownership change",
+  "请先核定新档案的经营资料和取得凭证": "Check the new operating record and acquisition first.", "仅退回时留空": "Leave empty for returns without a change of ownership",
+  "请同时核定已再次入库实物的权属接续": "Verify ownership of the items registered again before terminating the agreement.",
+  "请先按原协议核定再次入库实物的取得和权属": "Verify the acquisition and ownership against the original agreement before activation.",
+  "原签退设备或序列号不符": "The original equipment or serial number does not match.",
+  "请核对同一实物的原序列号、签收记录和再次入库依据": "Check the original serial number, signed return and new registration evidence.",
+  "仅限合作方已签收后重新到店的同一件设备。新档案先停用，核定新取得凭证和权属后再启用。": "Only for the same equipment received back after signed return. Verify its new acquisition and ownership before enabling the new asset.",
+  "因原单争议暂缓结算的行": "Lines deferred due to disputes on earlier statements", "原争议行": "Original disputed line",
   "上次累计分成基数": "Previous cumulative share basis", "本次累计分成基数": "New cumulative share basis",
   "应付扣项变动": "Change in payable deductions", "原报价行号": "Original quote line", "原行净租金": "Net rent on line",
   "本件归属租金": "Attributed rent", "原资金事件": "Original payment event", "租金归属确认时间": "Rent attribution confirmed at",

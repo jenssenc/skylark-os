@@ -250,6 +250,10 @@ function verifiedHistory({ tenantId, workspaceId }: PartnerScope, record: Partne
         || Date.parse(input.notifiedAt) > row.recordedAt.getTime() || Date.parse(input.effectiveAt) < Date.parse(input.notifiedAt)
         || Date.parse(input.effectiveAt) >= Date.parse(prior ?? terms.endAt)) throw invalidPartner();
       recalls.set(input.receiptId, new Date(input.effectiveAt).toISOString());
+    } else if (input.action === "reenter") {
+      const receipt = receipts.get(input.receiptId);
+      if (!activatedAt || terminatedAt || !receipt || receipt.target.kind !== "asset" || returns.has(input.returnExitId)
+        || !receipt.returns.some(item => item.exitId === input.returnExitId && item.exitRevision === input.exitRevision)) throw invalidPartner();
     } else if (input.action === "return") {
       const original = returns.get(input.exitId);
       if (!original || original.receipt.id !== input.receiptId || !received.has(input.receiptId) || terminatedAt) throw invalidPartner();
@@ -315,13 +319,13 @@ function settlementEvidence(record: PartnerRecord, events: StoredEvent[]) {
   const receipts = new Map(record.receipts.map(receipt => [receipt.id, receipt]));
   const received = new Set<string>();
   const bills = new Map<string, PartnerSettlement>();
-  const lines = new Map<string, string>();
+  const lines = new Map<string, { settlementId: string; receiptId: string }>();
   const payments = new Map<string, PartnerSettlement["payments"][number]>();
   for (const bill of record.settlements) {
     if (new Set(bill.lines.map(line => line.receiptId)).size !== bill.lines.length) throw invalidPartner();
     for (const line of bill.lines) {
       if (lines.has(line.id)) throw invalidPartner();
-      lines.set(line.id, bill.id);
+      lines.set(line.id, { settlementId: bill.id, receiptId: line.receiptId });
     }
     for (const payment of bill.payments) payments.set(payment.id, payment);
   }
@@ -340,15 +344,25 @@ function settlementEvidence(record: PartnerRecord, events: StoredEvent[]) {
     if (input.action === "reconcile") {
       const bill = record.settlements[billCount++];
       if (bill?.id !== event.id || bills.has(event.id)) throw invalidPartner();
+      // 还原开单当时的冻结范围，后续解除争议不能改写本次拆分凭据。
+      const held = new Set([...disputed].filter(id => bills.get(lines.get(id)!.settlementId)?.month === bill.month));
+      const deferred = new Set<string>();
+      for (const ref of bill.deferredLines ?? []) {
+        const original = lines.get(ref.lineId);
+        if (!record.terms.splitDisputed || !held.delete(ref.lineId) || !confirmations.has(ref.settlementId)
+          || original?.settlementId !== ref.settlementId || original.receiptId !== ref.receiptId) throw invalidPartner();
+        deferred.add(ref.receiptId);
+      }
+      if (held.size) throw invalidPartner();
       // 逐接收复核原对账范围。后到的新接收不参与旧单，分行争议不能换成同型号的另一件。
       for (const line of bill.lines) {
         const receipt = receipts.get(line.receiptId);
-        if (!receipt || !received.has(receipt.id) || line.quantity !== receipt.quantity
+        if (!receipt || !received.has(receipt.id) || deferred.has(receipt.id) || line.quantity !== receipt.quantity
           || !isDeepStrictEqual(line.target, receipt.target)) throw invalidPartner();
       }
       const versions = bill.receiptVersions;
-      if (versions !== undefined && (!record.terms.splitDisputed || !versions || Object.keys(versions).length !== received.size
-        || Object.entries(versions).some(([id, version]) => !received.has(id) || !/^[a-f0-9]{64}$/u.test(version))))
+      if (versions !== undefined && (!record.terms.splitDisputed || !versions || Object.keys(versions).length !== received.size - deferred.size
+        || Object.entries(versions).some(([id, version]) => !received.has(id) || deferred.has(id) || !/^[a-f0-9]{64}$/u.test(version))))
         throw invalidPartner();
       bills.set(event.id, bill);
     }
@@ -360,7 +374,7 @@ function settlementEvidence(record: PartnerRecord, events: StoredEvent[]) {
       submitted.add(bill.id);
     }
     if (input.action === "dispute" || input.action === "resolve") {
-      if (lines.get(input.lineId) !== bill.id || disputed.has(input.lineId) === (input.action === "dispute")) throw invalidPartner();
+      if (lines.get(input.lineId)?.settlementId !== bill.id || disputed.has(input.lineId) === (input.action === "dispute")) throw invalidPartner();
       if (input.action === "dispute") disputed.add(input.lineId);
       else disputed.delete(input.lineId);
     }

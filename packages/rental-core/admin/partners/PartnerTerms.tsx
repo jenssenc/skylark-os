@@ -49,7 +49,7 @@ export function PartnerTermsFacts({ terms }: { terms: PartnerAgreement["terms"] 
       { key: "split", label: t("允许先确认无争议行"), value: t(terms.splitDisputed ? "是" : "否") }] : [])
   ]} />;
 }
-export function PartnerInstant({ name, label, zone, original }: { name: string; label: string; zone?: string; original?: string }) {
+export function PartnerInstant({ name, label, zone, original }: { name: string | string[]; label: string; zone?: string; original?: string }) {
   const { t } = useLocale();
   const validZone = zone && isValidTimeZone(zone) ? zone : undefined;
   return <Form.Item name={name} label={t(label) + (validZone ? " · " + validZone : "")}

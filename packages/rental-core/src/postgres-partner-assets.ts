@@ -18,14 +18,16 @@ import { partnerBases, partnerPreview, partnerSettle } from "./postgres-partner-
 import { partnerPaymentPosition } from "./partner-payments";
 import { partnerStatement, statementQuery } from "./postgres-partner-statement";
 import { partnerDirectoryScope, partnerPositions } from "./postgres-partner-positions";
-import { ownershipChanges, verifyNewPartnerOwnership, visiblePartnerOwnership } from "./postgres-partner-ownership";
+import { ownershipChanges, verifyNewPartnerOwnership, visiblePartnerOwnership, visiblePartnerReentries } from "./postgres-partner-ownership";
+import { canReenter, prepareAssetReentry, type AssetReentry } from "./postgres-asset-reentry";
 
 const uuid = z.string().uuid();
 const unavailable = () => new NotFoundException("合作协议不在当前范围");
 
 export class RentalPartnerRepository<Tx extends RentalCoreFactTransaction> {
   constructor(private readonly store: RentalCoreFactStorage<Tx>, private readonly contacts: RentalCoreFactContacts<Tx>,
-    private readonly reads: PartnerSources<Tx>, private readonly accounting: () => RentalAssetAccountingRepository<Tx>) {}
+    private readonly reads: PartnerSources<Tx>, private readonly accounting: () => RentalAssetAccountingRepository<Tx>,
+    private readonly reenter: (tx: Tx, ref: AssetReentry) => Promise<void>) {}
 
   private async check(tx: Tx, actor: PartnerActor, receiptOnly = false) {
     actor.current();
@@ -74,6 +76,7 @@ export class RentalPartnerRepository<Tx extends RentalCoreFactTransaction> {
       const { timeline, versions, terminatedAt } = await partnerHistory(tx, actor, record);
       const { conflicts, handovers } = await partnerEvidence(tx, this.reads, actor, record);
       const successors = await visiblePartnerOwnership(tx, this.reads, actor, record, timeline);
+      const reentries = await visiblePartnerReentries(tx, actor, record, timeline);
       let receipts = record.receipts;
       try {
         await verifyPartnerReplacements(tx, this.reads, actor, record, receipts);
@@ -83,6 +86,7 @@ export class RentalPartnerRepository<Tx extends RentalCoreFactTransaction> {
       }
       if (actor.seeSettlement && record.settlements.length) await partnerBases(tx, this.accounting(), actor, record, new Date());
       const history = timeline.flatMap(event => {
+        if (event.input.action === "reenter" && !reentries.has(event.input.returnExitId)) return [];
         if (successors === null && ownershipChanges(event.input).length) return [];
         if (receipts !== record.receipts && event.input.action === "receive" && event.input.replacesAgreement) return [];
         if (event.input.action === "draft" && !actor.covers([event.input.terms.locationId, ...event.input.terms.returnLocationIds])) return [];
@@ -92,6 +96,13 @@ export class RentalPartnerRepository<Tx extends RentalCoreFactTransaction> {
         const { input } = event;
         return [{ revision: event.revision, recordedAt: event.recordedAt, recordedBy: event.recordedBy, action: event.action,
           reason: event.reason, evidenceReference: event.evidenceReference,
+          ...(input.action === "receive" && { receiptId: event.eventId }),
+          ...(input.action === "reenter" && { exitId: input.returnExitId, exitRevision: input.exitRevision,
+            reenteredAssetId: reentries.get(input.returnExitId), reenteredAssetNo: input.assetNo }),
+          ...("receiptId" in input && { receiptId: input.receiptId }),
+          ...(input.action === "recall" && { notifiedAt: input.notifiedAt }),
+          ...("effectiveAt" in input && { effectiveAt: input.effectiveAt }),
+          ...(input.action === "return" && { exitId: input.exitId, exitRevision: input.exitRevision }),
           ...(input.action === "reconcile" && { settlementId: event.eventId }),
           ...("settlementId" in input && { settlementId: input.settlementId }),
           ...("lineId" in input && { lineId: input.lineId }),
@@ -141,6 +152,7 @@ export class RentalPartnerRepository<Tx extends RentalCoreFactTransaction> {
     rejectionFingerprint?: string; draftLocationIds?: string[]; ownershipReview?: true;
   }) {
     const actor = partnerActor(tenantId, receipt.action);
+    if (receipt.action === "reenter" && !canReenter(actor)) throw unavailable();
     // 原号核对只返回原动作结果。权益关闭后仍须核当前动作权限、本人、原件及原地点。
     return this.store.$transaction(async tx => {
       await this.check(tx, actor, true);
@@ -164,6 +176,8 @@ export class RentalPartnerRepository<Tx extends RentalCoreFactTransaction> {
           : undefined;
         const receipts = original ? record.receipts.filter(row => original.has(row.id)) : record.receipts;
         await partnerEvidence(tx, this.reads, actor, record, receipts);
+        if (receipt.status === "committed" && event?.input.action === "reenter"
+          && !(await visiblePartnerReentries(tx, actor, record, [event])).has(event.input.returnExitId)) throw unavailable();
         if (receipt.status === "committed" && event?.input.action === "receive" && event.input.replacesAgreement)
           await verifyPartnerReplacements(tx, this.reads, actor, record, [event.input]);
         if ([PARTNER_PAY, PARTNER_SETTLE].includes(PARTNER_WRITE_CODES[receipt.action])) {
@@ -200,7 +214,9 @@ export class RentalPartnerRepository<Tx extends RentalCoreFactTransaction> {
     const prior = await readPartner(tx, actor, id, true);
     if (!prior && (input.action !== "draft" || input.expectedRevision !== 0)) throw unavailable();
     if ((prior?.revision ?? 0) !== input.expectedRevision) throw partnerConflict();
-    const { conflicts, handovers } = prior ? await partnerEvidence(tx, this.reads, actor, prior) : { conflicts: [], handovers: [] };
+    const evidence = prior ? await partnerEvidence(tx, this.reads, actor, prior)
+      : { conflicts: [], handovers: [], units: new Map<string, string>() };
+    const { conflicts, handovers } = evidence;
     const history = prior && await partnerHistory(tx, actor, prior);
     const now = new Date(), eventId = randomUUID();
     let record: PartnerRecord;
@@ -232,9 +248,12 @@ export class RentalPartnerRepository<Tx extends RentalCoreFactTransaction> {
         record.terms = { ...record.terms, endAt: input.endAt, qualification: input.qualification, qualifiedUntil: input.qualifiedUntil };
         record.termsRevision = record.revision;
       } else if (input.action === "receive" || input.action === "inspect") {
-        await partnerReceive(tx, this.reads, actor, record, input, eventId, now, handovers);
+        await partnerReceive(tx, this.reads, actor, record, input, eventId, now, evidence);
       } else if (input.action === "return") {
         partnerReturn(record, input, handovers);
+      } else if (input.action === "reenter") {
+        if (conflicts.some(row => row.receiptId === input.receiptId && row.code === "source_changed")) throw partnerConflict();
+        await this.reenter(tx, await prepareAssetReentry(tx, actor, record, input, handovers));
       } else if (input.action === "recall") {
         const subject = input.receiptId ? partnerReceipt(record, input.receiptId) : record;
         if (record.status !== "active" || Date.parse(input.notifiedAt) > now.getTime()
@@ -242,6 +261,13 @@ export class RentalPartnerRepository<Tx extends RentalCoreFactTransaction> {
           || subject.recalledAt && Date.parse(input.effectiveAt) >= Date.parse(subject.recalledAt)) throw partnerConflict();
         subject.recalledAt = new Date(input.effectiveAt).toISOString();
       } else if (input.action === "terminate") {
+        const moved = new Set(input.ownershipChanges?.map(change => change.exitId));
+        // 多件协议允许在另一件签退时核定先前的接续，终止时只需补齐尚未核定的交接。
+        for (const event of history.timeline) {
+          for (const change of ownershipChanges(event.input)) moved.add(change.exitId);
+        }
+        if (history.timeline.some(event => event.input.action === "reenter" && !moved.has(event.input.returnExitId)))
+          throw new ConflictException("请同时核定已再次入库实物的权属接续");
         if (record.status === "terminated" || Date.parse(input.effectiveAt) > now.getTime()
           || record.activatedAt && Date.parse(input.effectiveAt) < Date.parse(record.activatedAt)
           || releasedQuantity(handovers) !== record.receivedQuantity
@@ -259,7 +285,7 @@ export class RentalPartnerRepository<Tx extends RentalCoreFactTransaction> {
         await partnerSettle(tx, this.accounting(), actor, record, input, eventId, now, handovers, history);
       }
     }
-    await verifyNewPartnerOwnership(tx, this.reads, actor, record, input, handovers, now);
+    await verifyNewPartnerOwnership(tx, this.reads, actor, record, input, evidence, now);
     actor.current();
     return persistPartner(tx, actor, record, input, eventId, now);
   }

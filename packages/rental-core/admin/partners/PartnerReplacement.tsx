@@ -40,6 +40,8 @@ export function PartnerReplacement({ work, view }: { work: PartnerWork; view: Pa
     const exits = source.handovers.filter(item => item.receiptId === row.id);
     if (row.target.kind !== kind || row.quantity !== quantity || !exits.length || !Number.isFinite(Date.parse(at))
       || source.receipts.some(other => other.replacesReceiptId === row.id)
+      || source.history.some(event => event.action === "reenter" && event.receiptId === row.id)
+      || source.ownershipChanges?.some(change => exits.some(exit => change.exitId === exit.exitId))
       || exits.some(exit => exit.type !== "return_to_owner" || exit.awaitingAcknowledgement || !(Date.parse(exit.handedOverAt) <= Date.parse(at)))
       || exits.reduce((n, exit) => n + exit.quantity, 0) !== quantity) return [];
     return [{ value: source.revision + ":" + row.id, label: [row.target.id + " × " + row.quantity, row.id,

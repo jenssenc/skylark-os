@@ -56,6 +56,7 @@ const variants = {
   receive: { ...receive, replacesAgreement, claimIds: { ...arrayOf(uuid), minItems: 1, maxItems: 30, uniqueItems: true }, condition: values("accepted", "damaged") },
   inspect: { receiptId: uuid, inspectedAt: at }, recall: { receiptId: nullable(uuid), effectiveAt: at, notifiedAt: at },
   return: { receiptId: uuid, ...handover, ownershipChanges }, terminate: { effectiveAt: at, ownershipChanges },
+  reenter: { receiptId: uuid, returnExitId: uuid, exitRevision: revision, assetNo: text(191), serialNo: text(191) },
   account, reconcile: { month, previewToken },
   submit: bill, dispute, resolve: dispute, confirm: bill, pay: { ...bill, ...payment, ...payee },
   reverse_payment: { ...bill, ...payment, paymentId: uuid }
@@ -84,14 +85,16 @@ const line = { receiptId: uuid, target, quantity, base: nullable(amount), deduct
 } satisfies Record<keyof PartnerSettlementLine, SchemaObject>;
 const settlementLine = (extra: Record<string, SchemaObject>) => objectOf({ ...line, ...extra },
   [...Object.keys(line).filter(key => key !== "share"), ...Object.keys(extra)], false);
-const preview = { month, currency, zone: text(100), termsRevision: revision, lines: arrayOf(settlementLine({})), difference: nullable(amount), previewToken
+const preview = { month, currency, zone: text(100), termsRevision: revision, lines: arrayOf(settlementLine({})),
+  difference: nullable(amount), previewToken, deferredLines: arrayOf(obj({ ...dispute, receiptId: uuid }))
 } satisfies Record<Exclude<keyof PartnerPreview, "hasChanges">, SchemaObject>;
-const settlement = obj({ ...preview, id: uuid, status: values("reconciling", "submitted", "confirmed", "superseded"),
+const settlementFields = { ...preview, id: uuid, status: values("reconciling", "submitted", "confirmed", "superseded"),
   confirmedAt: nullable(at), accountRevision: nullable(revision), paid: nullable(amount), outstanding: nullable(amount),
   paymentStatus: nullable(values(...PARTNER_PAYMENT_STATES)),
   lines: arrayOf(settlementLine({ id: uuid, confirmed: bool, disputed: bool })), payments: arrayOf(obj({ ...payment, ...payee, id: uuid,
     action: values("pay", "reverse_payment"), paymentId: nullable(uuid), recordedAt: at, evidenceReference }))
-} satisfies Record<keyof PartnerSettlement, SchemaObject>);
+} satisfies Record<keyof PartnerSettlement, SchemaObject>;
+const settlement = objectOf(settlementFields, Object.keys(settlementFields).filter(key => key !== "deferredLines"), false);
 const key = { id: uuid, operationId, action };
 const conflicts = arrayOf(objectOf({ receiptId: uuid, poolOnly: yes,
   code: values("reservation", "work_order", "control", "in_transit", "in_use", "disposition", "source_changed") }, ["receiptId", "code"], false));
@@ -111,7 +114,8 @@ export const PARTNER_SCHEMAS: Record<string, SchemaObject> = {
     receivedAt: at, quantity, remainingQuantity: count, pendingReturnQuantity: count, recalledAt: nullable(at),
     expiresAt: at, rentalAuthorized: bool, authorizedFrom: nullable(at), conflicts
   } satisfies Record<keyof PartnerAssetPosition, SchemaObject>)) }),
-  PartnerPreview: obj({ ...preview, hasChanges: bool }),
+  PartnerPreview: objectOf({ ...preview, hasChanges: bool },
+    [...Object.keys(preview).filter(key => key !== "deferredLines"), "hasChanges"], false),
   PartnerStatement: obj({ agreementId: uuid, agreementNo: common.agreementNo, operatorId: id, partnerName: summary.partnerName,
     revision, month, currency, zone: preview.zone, mode: values("share", "fixed"), previewToken, canExport: bool,
     settlements: arrayOf(obj({ id: uuid, termsRevision: revision, confirmedAt: at, difference: amount, paid: nullable(amount),
@@ -127,6 +131,8 @@ export const PARTNER_SCHEMAS: Record<string, SchemaObject> = {
     ownershipChanges: nullable(arrayOf(obj({ ...ownershipChange, revision, recordedAt: at }))),
     settlements: nullable(arrayOf(settlement)), accounts: nullable(arrayOf(obj({ ...account, revision, evidenceReference }))),
     history: arrayOf(objectOf({ revision, action, recordedAt: at, recordedBy: id, reason, evidenceReference,
+      receiptId: nullable(uuid), notifiedAt: at, effectiveAt: at, exitId: uuid, exitRevision: revision,
+      reenteredAssetId: id, reenteredAssetNo: text(191),
       ...dispute, paymentId: uuid } satisfies Record<keyof PartnerAgreement["history"][number], SchemaObject>,
       ["revision", "action", "recordedAt", "recordedBy", "reason", "evidenceReference"], false)),
     conflicts

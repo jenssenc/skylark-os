@@ -14,12 +14,12 @@ export const PARTNER_SETTLE = "rental-core:partner:settle";
 export const PARTNER_PAY = "rental-core:partner:pay";
 export const PARTNER_EXPORT = "rental-core:partner:export";
 export const PARTNER_ACCOUNT = "rental-core:partner:account";
-export const PARTNER_ACTIONS = ["draft", "activate", "extend", "receive", "inspect", "recall", "return", "terminate",
+export const PARTNER_ACTIONS = ["draft", "activate", "extend", "receive", "inspect", "recall", "return", "reenter", "terminate",
   "account", "reconcile", "submit", "dispute", "resolve", "confirm", "pay", "reverse_payment"] as const;
 export type PartnerAction = typeof PARTNER_ACTIONS[number];
 export const PARTNER_WRITE_CODES = {
   draft: PARTNER_MANAGE, activate: PARTNER_MANAGE, extend: PARTNER_MANAGE, recall: PARTNER_MANAGE, terminate: PARTNER_MANAGE,
-  receive: PARTNER_RECEIVE, inspect: PARTNER_RECEIVE, return: PARTNER_RECEIVE, account: PARTNER_ACCOUNT,
+  receive: PARTNER_RECEIVE, inspect: PARTNER_RECEIVE, return: PARTNER_RECEIVE, reenter: PARTNER_MANAGE, account: PARTNER_ACCOUNT,
   reconcile: PARTNER_SETTLE, submit: PARTNER_SETTLE, dispute: PARTNER_SETTLE, resolve: PARTNER_SETTLE, confirm: PARTNER_SETTLE,
   pay: PARTNER_PAY, reverse_payment: PARTNER_PAY
 } as const satisfies Record<PartnerAction, string>;
@@ -56,7 +56,8 @@ export type PartnerTerms = z.infer<typeof partnerTermsSchema>;
 const command = z.object({ operationId: partnerOperation, expectedRevision: revision, confirmed: z.literal(true),
   reason: text(500), evidenceReference: evidence }).strict();
 const original = z.object({ kind: z.enum(["asset", "lot"]), id: assetProfileId, revision }).strict();
-/** 原签收或终止可同时核对已实际发生的后继来源。引用新取得或新协议，不办理入库、付款或变更原所有权。 */
+/** 原签收或终止可同时核对已实际发生的后继来源。单件沿原序列号交接核对，批次沿同单位的本次签退量。
+ * 替换占用整份原接收，不能再将其退回份额用于权属接续。这里只引用新取得或新协议。 */
 const ownershipChange = z.object({
   exitId: uuid, exitRevision: revision, quantity: positive, target: original, effectiveAt: at,
   counterpartyConfirmation: evidence, evidenceReference: evidence,
@@ -83,6 +84,8 @@ export const partnerCommand = z.discriminatedUnion("action", [
     claimIds: z.array(uuid).min(1).max(30).refine(distinct), condition: z.enum(["accepted", "damaged"]),
     replacesReceiptId: uuid.nullable(), replacesAgreement: z.object({ id: uuid, revision }).strict().optional() }),
   receipt.extend({ action: z.literal("inspect"), inspectedAt: at }),
+  // 签退仍独占原交接，实物再登记不代办取得或权属确认。
+  receipt.extend({ action: z.literal("reenter"), returnExitId: uuid, exitRevision: revision, assetNo: text(191), serialNo: text(191) }),
   command.extend({ action: z.literal("recall"), receiptId: uuid.nullable(), effectiveAt: at, notifiedAt: at }),
   receipt.extend({ action: z.literal("return"), exitId: uuid, exitRevision: revision, quantity: positive, condition: text(500),
     attachmentReferences: z.array(text(200)).max(30).refine(distinct), ownershipChanges: ownershipChanges.optional() }),
@@ -168,6 +171,8 @@ export interface PartnerSettlementLine {
 export interface PartnerPreview {
   month: string; currency: RentalCurrency; zone: string; termsRevision: number;
   lines: PartnerSettlementLine[]; difference: number | null; previewToken: string;
+  /** 同月已确认单中仍在争议的原行。协议允许分拆时，这些接收不参与本次追加。 */
+  deferredLines?: Array<{ settlementId: string; lineId: string; receiptId: string }>;
   /** 相对各接收当月最后确认的原件和金额。零差额也可有新增退款或更正依据。 */
   hasChanges: boolean;
 }
@@ -204,6 +209,10 @@ export interface PartnerAgreement extends PartnerAgreementSummary {
   ownershipChanges: Array<PartnerOwnershipChange & { revision: number; recordedAt: string }> | null;
   receipts: PartnerReceipt[]; settlements: PartnerSettlement[] | null; accounts: PartnerAccount[] | null;
   history: Array<{ revision: number; action: PartnerAction; recordedAt: string; recordedBy: string; reason: string; evidenceReference: string;
+    /** 召回的 receiptId 为 null 表示整份协议。通知、生效和登记分别沿原件读取，签退引用实际交接修订。 */
+    receiptId?: string | null; notifiedAt?: string; effectiveAt?: string; exitId?: string; exitRevision?: number;
+    /** 再登记只向有权读取后继实物的操作者提供原编号和稳定资产引用。 */
+    reenteredAssetId?: string; reenteredAssetNo?: string;
     /** 按原事件关联受权结算单、争议行及本次核款记录。冲回的原付款见对应 payments 行。 */
     settlementId?: string; lineId?: string; paymentId?: string }>;
   /** poolOnly 表示原单只能定位到地点和型号，不能认定占用的就是该件或该批。 */

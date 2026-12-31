@@ -70,6 +70,7 @@ import { assertAssetsNotExited, exitHandoverTotals } from "./postgres-asset-exit
 import { ASSET_CONTROL_UNRELEASED_END } from "./asset-control-policy";
 import { RentalAssetExitRepository } from "./postgres-asset-exit";
 import { RentalPartnerRepository } from "./postgres-partner-assets";
+import { assertReentryReady, assetReentryFacts, recordAssetReentry, transferSerialClaim, type AssetReentry } from "./postgres-asset-reentry";
 import { readPartnerSupply, type PartnerPool } from "./postgres-partner-supply";
 import { RentalPurchaseReturnRepository } from "./postgres-purchase-returns";
 import type { AssetExitRecord } from "./asset-exit";
@@ -460,7 +461,8 @@ export interface RentalCoreFactStore<TTransaction extends RentalCoreFactTransact
   allocatedAssetIds(tenantId: string, tx?: TTransaction, excludeOrderId?: string): Promise<Set<string>>;
   listAssets(tenantId: string, tx?: TTransaction): Promise<RentalAsset[]>;
   listAssetStatusHistory(tenantId: string, assetId: string, tx?: TTransaction): Promise<RentalAssetStatusHistory[]>;
-  upsertAsset(asset: RentalAsset, uniqueAttributes?: RentalUniqueAttributeClaim[], statusChange?: AssetStatusHistoryMetadata, expectedBinding?: CategoryWriteBinding): Promise<void>;
+  upsertAsset(asset: RentalAsset, uniqueAttributes?: RentalUniqueAttributeClaim[], statusChange?: AssetStatusHistoryMetadata, expectedBinding?: CategoryWriteBinding,
+    reentry?: { tx: TTransaction; ref: AssetReentry }): Promise<void>;
   listStockBalances(tenantId: string, tx?: TTransaction): Promise<RentalStockBalance[]>;
   upsertStockBalance(balance: RentalStockBalance): Promise<void>;
   /**
@@ -691,9 +693,9 @@ export class RentalCoreFactRepository<TTransaction extends RentalCoreFactTransac
       lot: (id: string) => this.lotRepository().rentSource(tx, tenantId, id, false, false)
     };
   }
-  partnerRepository(accounting: () => RentalAssetAccountingRepository<TTransaction>) {
+  partnerRepository(accounting: () => RentalAssetAccountingRepository<TTransaction>, reenter: (tx: TTransaction, ref: AssetReentry) => Promise<void>) {
     return new RentalPartnerRepository(this.store, this.contacts, { acquisitions: this.acquisitionRepository(),
-      profiles: this.operatingProfileRepository(), lots: this.lotRepository() }, accounting);
+      profiles: this.operatingProfileRepository(), lots: this.lotRepository() }, accounting, reenter);
   }
   partnerSupply(tenantId: string, workspaceId: string, pools: readonly PartnerPool[], tx?: TTransaction) {
     const read = async (client: TTransaction) => {
@@ -2408,11 +2410,14 @@ export class RentalCoreFactRepository<TTransaction extends RentalCoreFactTransac
     const transfers = await readAssetTransfers(client, tenantId, workspaceId, ids, true);
     const inTransit = new Map(transfers.map(row => [row.assetId, row]));
     const exits = await exitHandoverTotals(client, tenantId, workspaceId, "asset", ids);
+    const archived = await assetReentryFacts(client, tenantId, workspaceId, [...exits.keys()]);
     return rows.map((row): RentalAsset => {
       const exit = exits.get(row.id), transfer = inTransit.get(row.id);
+      const archivedSerialNo = archived.get(row.id)?.archivedSerialNo;
+      if (archivedSerialNo && (!exit || row.serialNo)) throw new ConflictException("原资产序列号与交接不一致");
       if (exit && (transfer || row.status !== "DISABLED")) throw new ConflictException("已交接资产与当前状态或在途调拨不符");
       return {
-        ...(exit && { exit: { handedOverAt: iso(exit.lastHandoverAt) } }),
+        ...(exit && { exit: { handedOverAt: iso(exit.lastHandoverAt), ...(archivedSerialNo && { serialArchived: true as const }) } }),
         ...(transfer && { transfer: { status: "in_transit", dispatchedAt: transfer.dispatchedAt, plannedArrivalAt: transfer.plannedArrivalAt } }),
         id: row.id,
         tenantId: row.tenantId,
@@ -2420,7 +2425,7 @@ export class RentalCoreFactRepository<TTransaction extends RentalCoreFactTransac
         itemGroupCode: row.itemGroup.code,
         itemGroupName: row.itemGroup.name,
         assetNo: row.assetNo,
-        serialNo: row.serialNo ?? undefined,
+        serialNo: row.serialNo ?? archivedSerialNo,
         locationId: row.locationId,
         locationName: row.location.name,
         status: lower<RentalAssetStatus>(row.status),
@@ -2453,7 +2458,8 @@ export class RentalCoreFactRepository<TTransaction extends RentalCoreFactTransac
     asset: RentalAsset,
     uniqueAttributes: RentalUniqueAttributeClaim[] = [],
     statusChange?: AssetStatusHistoryMetadata,
-    expectedBinding?: CategoryWriteBinding
+    expectedBinding?: CategoryWriteBinding,
+    reentry?: { tx: TTransaction; ref: AssetReentry }
   ): Promise<void> {
     asset = structuredClone(asset);
     uniqueAttributes = structuredClone(uniqueAttributes);
@@ -2469,7 +2475,7 @@ export class RentalCoreFactRepository<TTransaction extends RentalCoreFactTransac
       attributes: asset.attributes as Prisma.InputJsonValue
     };
     try {
-      await this.store.$transaction(async (tx) => {
+      const write = async (tx: TTransaction) => {
         const workspaceId = await this.contacts.resolveWorkspaceId(tx, asset.tenantId);
         const { definition } = await lockActiveCategoryBinding(tx, asset.tenantId, workspaceId, expectedBinding);
         // The editor may have waited for a hook or this lock after checking its
@@ -2487,17 +2493,29 @@ export class RentalCoreFactRepository<TTransaction extends RentalCoreFactTransac
           id: asset.id, scope: "asset", attributes: asset.attributes, serialNo: asset.serialNo,
           inventoryMode: RentalInventoryMode.Serialized, categoryCode: definition.code
         }, expectedBinding);
-        await replaceCategoryUniqueClaims(tx, asset.tenantId, workspaceId, "asset", asset.id, activeWrite.claims);
         const existing = await tx.rentalAsset.findUnique({
           where: { id: asset.id },
-          select: { tenantId: true, workspaceId: true, status: true, assetNo: true }
+          select: { tenantId: true, workspaceId: true, status: true, assetNo: true, serialNo: true, itemGroupId: true }
         });
         if (existing && (existing.tenantId !== asset.tenantId || existing.workspaceId !== workspaceId)) {
           throw new ConflictException("资产事实已属于其他租户或经营空间，拒绝覆盖");
         }
+        if (reentry) {
+          const { ref } = reentry;
+          if (existing || data.status !== "DISABLED" || activeWrite.serialNo !== ref.serialNo || asset.assetNo !== ref.assetNo
+            || asset.itemGroupId !== ref.groupId || asset.locationId !== ref.locationId) throw new ConflictException("原件再登记资料已变化");
+          await transferSerialClaim(tx, asset.tenantId, workspaceId, ref);
+        }
+        await replaceCategoryUniqueClaims(tx, asset.tenantId, workspaceId, "asset", asset.id, activeWrite.claims);
         if (existing) {
           const current = (await this.lockAssetRows(tx, asset.tenantId, workspaceId, [asset.id])).get(asset.id)!;
           await assertAssetsNotExited(tx, asset.tenantId, workspaceId, [asset.id]);
+          const reentryExitId = (await assetReentryFacts(tx, asset.tenantId, workspaceId, [asset.id])).get(asset.id)?.reentryExitId;
+          if (reentryExitId) {
+            if (existing.serialNo !== activeWrite.serialNo || existing.itemGroupId !== data.itemGroupId)
+              throw new ConflictException("再次入库的原序列号和型号不能改写");
+            if (data.status !== "DISABLED") await assertReentryReady(tx, asset.tenantId, workspaceId, asset.id, reentryExitId);
+          }
           existing.status = current.status;
           if ((await readAssetTransfers(tx, asset.tenantId, workspaceId, [asset.id], true)).length)
             throw new ConflictException("车辆正在调拨，请先沿原调拨签收或确认返源，不能以资料维护改写在途事实");
@@ -2515,8 +2533,10 @@ export class RentalCoreFactRepository<TTransaction extends RentalCoreFactTransac
           await tx.rentalAsset.update({ where: { id: asset.id }, data: { ...data, attributes: activeWrite.attributes as Prisma.InputJsonValue, serialNo: activeWrite.serialNo ?? null } });
         } else {
           await tx.rentalAsset.create({
-            data: { workspaceId, id: asset.id, ...data, attributes: activeWrite.attributes as Prisma.InputJsonValue, serialNo: activeWrite.serialNo ?? null, createdAt: new Date(asset.createdAt) }
+            data: { workspaceId, id: asset.id, ...data, attributes: activeWrite.attributes as Prisma.InputJsonValue, serialNo: activeWrite.serialNo ?? null,
+              createdAt: new Date(asset.createdAt) }
           });
+          if (reentry) await recordAssetReentry(tx, asset.tenantId, workspaceId, reentry.ref, asset.id);
         }
         await appendAssetStatusHistory(tx, {
           tenantId: asset.tenantId,
@@ -2526,12 +2546,17 @@ export class RentalCoreFactRepository<TTransaction extends RentalCoreFactTransac
           fromStatus: existing?.status,
           toStatus: asset.status,
           source: existing ? "manual" : "onboarding",
+          sourceId: reentry?.ref.exitId,
           reason: statusChange?.reason ?? (existing ? "资产资料维护" : "资产登记"),
           operator: statusChange?.operator,
           recordUnchanged: Boolean(existing && ["MAINTENANCE", "DISABLED", "INSPECTION"].includes(data.status))
         });
-      }, { isolationLevel: "ReadCommitted" });
+      };
+      if (reentry) await write(reentry.tx);
+      else await this.store.$transaction(write, { isolationLevel: "ReadCommitted" });
     } catch (error) {
+      if (reentry && error instanceof PrismaClientKnownRequestError && error.code === "P2002")
+        throw new ConflictException("原件已登记或新资产编号已占用");
       // PostgreSQL 在多个请求同时争抢同一唯一键时可能以死锁/写冲突结束事务，
       // Prisma 映射为 P2034。唯一约束已经保证不会双写，这里只把技术性 500
       // 转成稳定的业务冲突；不自动重试写请求，避免调用方误判副作用次数。

@@ -69,7 +69,9 @@ export function partnerPaymentAllocations(bill: PartnerSettlement, input: Input)
   // 多行全额结清才可沿各行未付原数自动归属，部分结清不能自创分配比例。
   let allocations = input.allocations;
   if (!allocations) {
-    if (remaining.size === 1) allocations = [{ lineId: remaining.keys().next().value!, amount: input.amount }];
+    // 确认后才冻结其中一行时，整单付款不能自动变成另一行的超付。确有超付仍可按凭证明确分行。
+    const withheld = input.action === "pay" && bill.lines.some(line => line.confirmed && line.disputed && (line.difference ?? 0) > 0);
+    if (remaining.size === 1 && !withheld) allocations = [{ lineId: remaining.keys().next().value!, amount: input.amount }];
     else if (positive.length && positive.length <= 1000 && sumMoney(positive.map(([, amount]) => amount)) === input.amount)
       allocations = positive.map(([lineId, amount]) => ({ lineId, amount }));
     else throw new ConflictException("本次凭证涉及多行，请提供原付款或冲回的分行金额");

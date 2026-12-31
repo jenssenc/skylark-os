@@ -10,6 +10,7 @@ import { AssetOperatingProfileEventSchema } from "./asset-operating-profile";
 import { ASSET_EXIT_READ_CODES } from "./asset-exit";
 import { readPhysicalExitHandovers } from "./postgres-asset-exit-storage";
 import { exitHandoverTotals, type AssetExitSubject } from "./postgres-asset-exit-facts";
+import { assetReentryFacts } from "./postgres-asset-reentry";
 import { readAssetTransfers } from "./postgres-asset-transfer-read";
 import { readAssetControls } from "./postgres-asset-control-read";
 import { peakReservedQuantity } from "./occupancy";
@@ -111,11 +112,12 @@ async function partnerHandovers(tx: RentalCoreFactTransaction, actor: PartnerAct
   return handovers;
 }
 
-/** 待验收期间允许补录档案备注等无关信息。回查接收时的档案原版，不能把新权属套到原接收上。 */
-async function verifyInspectionProfile(tx: RentalCoreFactTransaction, actor: PartnerActor, receipt: PartnerReceipt,
+/** 复检和权属接续允许补录档案备注。回查接收时的档案原版，不能把新权属套到原接收上。 */
+export async function verifyReceiptProfile(tx: RentalCoreFactTransaction, actor: PartnerActor, receipt: PartnerReceipt,
   source: AssetExitSubject["source"]) {
   const { target } = receipt;
-  if (target.kind !== "asset" || source.target.revision <= target.revision) throw partnerConflict();
+  if (target.kind !== "asset" || source.target.kind !== target.kind || source.target.id !== target.id
+    || source.target.revision <= target.revision) throw partnerConflict();
   const [row] = await tx.$queryRaw<{ body: unknown }[]>(sql`SELECT body FROM rental_asset_operating_profile_events
     WHERE "tenantId"=${actor.tenantId} AND "workspaceId"=${actor.workspaceId} AND "assetId"=${target.id} AND revision=${target.revision}`);
   const parsed = AssetOperatingProfileEventSchema.safeParse(row?.body);
@@ -144,7 +146,7 @@ async function receiveSource<Tx extends RentalCoreFactTransaction>(tx: Tx, reads
     || Date.parse(receivedAt) >= Date.parse(record.endAt) || Date.parse(source.effectiveFrom) > now.getTime()) throw partnerConflict();
   if (source.target.revision !== target.revision) {
     if (!("receiptReferences" in item)) throw partnerConflict();
-    await verifyInspectionProfile(tx, actor, item, source);
+    await verifyReceiptProfile(tx, actor, item, source);
   }
   const claimIds = "claimIds" in item ? item.claimIds : item.receiptReferences.map(row => row.claimId);
   const references = await partnerReceiptReferences(tx, reads, actor, subject, record.terms.source, [record.partnerName], claimIds, receivedAt, now);
@@ -184,7 +186,7 @@ export async function partnerReceiptReferences<Tx extends RentalCoreFactTransact
       || claim.source.locationId !== target.locationId || claim.source.itemGroupId !== source.itemGroupId
       || Date.parse(claim.source.recordedAt) < Date.parse(receivedAt) || units <= 0 || units > claim.quantity
       || (target.kind === "asset" ? claim.source.assetId !== target.id || claim.source.id !== subject.registrationId
-        : portions.some(row => row.source.receiptId !== claim.source.id || row.source.acquisitionId !== basis.id
+        : line.unit !== source.unit || portions.some(row => row.source.receiptId !== claim.source.id || row.source.acquisitionId !== basis.id
           || row.source.lineId !== line.id || row.source.receiptOperationId !== claim.source.operationId)))
       throw new ConflictException("接收的合作方、地点、品项、数量或原来源不相符");
     references.push({ acquisitionId: basis.id, revision: basis.revision, lineId: line.id, claimId, receiptId: claim.source.id, quantity: units });
@@ -206,7 +208,7 @@ function verifyReplacement(prior: PartnerReceipt, replacement: Replacement, hand
 export async function verifyPartnerReplacements<Tx extends RentalCoreFactTransaction>(tx: Tx, reads: PartnerSources<Tx>,
   actor: PartnerActor, record: PartnerRecord, items: readonly Replacement[], receivingUnit?: string) {
   const replacements = items.filter(item => item.replacesAgreement);
-  if (!replacements.length) return;
+  if (!replacements.length) return [];
   const ids = [...new Set(replacements.map(item => item.replacesAgreement!.id))];
   const rows = await tx.$queryRaw<AgreementRow[]>(sql`SELECT * FROM rental_partner_agreements
     WHERE "tenantId"=${actor.tenantId} AND "workspaceId"=${actor.workspaceId}
@@ -249,10 +251,11 @@ export async function verifyPartnerReplacements<Tx extends RentalCoreFactTransac
     verifyReplacement(receipt, replacements[index], byReceipt.get(receipt.id) ?? []);
   }
   actor.current();
+  return evidence.handovers;
 }
 
 export async function partnerReceive<Tx extends RentalCoreFactTransaction>(tx: Tx, reads: PartnerSources<Tx>, actor: PartnerActor,
-  record: PartnerRecord, input: PartnerInput<"receive" | "inspect">, eventId: string, now: Date, handovers: PartnerHandover[]) {
+  record: PartnerRecord, input: PartnerInput<"receive" | "inspect">, eventId: string, now: Date, evidence: PartnerEvidence) {
   if (record.status !== "active" || now.getTime() >= partnerGrantEnd(record.endAt, record.recalledAt)
     || await partnerIdentity(tx, actor, record.terms) !== record.partnerName) throw partnerConflict();
   if (input.action === "inspect") {
@@ -264,20 +267,37 @@ export async function partnerReceive<Tx extends RentalCoreFactTransaction>(tx: T
     receipt.acceptedAt = new Date(input.inspectedAt).toISOString();
     return;
   }
+  const { handovers, units } = evidence;
   const { target, quantity, receivedAt, replacesReceiptId, replacesAgreement } = input;
   if (replacesAgreement && (!replacesReceiptId || replacesAgreement.id === record.id)) throw partnerConflict();
   if (receiptPeak(record, handovers, receivedAt, now) + quantity > record.plannedQuantity)
     throw new ConflictException("本次到货与原接收重叠，超过协议确认数量");
   const { receiptReferences, unit } = await receiveSource(tx, reads, actor, record, input, now);
-  if (replacesAgreement) await verifyPartnerReplacements(tx, reads, actor, record, [input], unit);
-  else if (replacesReceiptId) verifyReplacement(partnerReceipt(record, replacesReceiptId), input,
-    handovers.filter(row => row.receiptId === replacesReceiptId));
   if (replacesReceiptId) {
-    // 已持空间写锁。同协议、跨型号两种接收共同占用原接收号，不能从另一份协议再次替换。
+    if (target.kind === "asset") {
+      const facts = await assetReentryFacts(tx, actor.tenantId, actor.workspaceId, [target.id]);
+      if (facts.get(target.id)?.reentryExitId) throw new ConflictException("原件再次入库须沿原签退接续权属，不能作为替换件");
+    }
+    const exits = replacesAgreement ? await verifyPartnerReplacements(tx, reads, actor, record, [input], unit)
+      : handovers.filter(row => row.receiptId === replacesReceiptId);
+    if (!replacesAgreement) {
+      const original = partnerReceipt(record, replacesReceiptId);
+      if (evidence.conflicts.some(row => row.receiptId === original.id && row.code === "source_changed")) throw partnerConflict();
+      if (target.kind === "lot" && units.get(original.id) !== unit)
+        throw new ConflictException("替换批次与原签收批次的计量单位不同");
+      verifyReplacement(original, input, exits);
+    }
+    // 替换须占用全部原签退。原机再登记到权属核定之间也要保护其交接，避免被另一份协议抢占。
     const used = await tx.$queryRaw<{ id: string }[]>(sql`SELECT id FROM rental_partner_events
-      WHERE "tenantId"=${actor.tenantId} AND "workspaceId"=${actor.workspaceId} AND action='receive'
-        AND body#>>'{input,replacesReceiptId}'=${replacesReceiptId} LIMIT 1`);
-    if (used.length) throw new ConflictException("原接收已办理替换，请核对原件");
+      WHERE "tenantId"=${actor.tenantId} AND "workspaceId"=${actor.workspaceId}
+        AND (action='receive' AND body#>>'{input,replacesReceiptId}'=${replacesReceiptId}
+          OR action='reenter' AND body#>>'{input,receiptId}'=${replacesReceiptId})
+      UNION ALL SELECT e.id FROM rental_partner_events e
+        CROSS JOIN LATERAL jsonb_array_elements(e.body#>'{input,ownershipChanges}') item
+      WHERE e."tenantId"=${actor.tenantId} AND e."workspaceId"=${actor.workspaceId}
+        AND e."agreementId"=${replacesAgreement?.id ?? record.id} AND e.action IN ('return','terminate')
+        AND item->>'exitId' IN (SELECT jsonb_array_elements_text(CAST(${JSON.stringify(exits.map(row => row.exitId))} AS jsonb))) LIMIT 1`);
+    if (used.length) throw new ConflictException("原接收已办理替换或权属接续，请核对原件");
   }
   record.receivedQuantity += quantity;
   record.receipts.push({ id: eventId, target, quantity, receivedAt: new Date(receivedAt).toISOString(), recordedAt: now.toISOString(), receiptReferences,
@@ -352,8 +372,10 @@ export async function partnerEvidence<Tx extends RentalCoreFactTransaction>(tx: 
   const evidence = await partnerReceiptEvidence(tx, reads, actor, receipts.map(receipt => ({ record, receipt })), new Date());
   const received = receipts.reduce((total, row) => total + row.quantity, 0);
   if (received - releasedQuantity(evidence.handovers) > record.plannedQuantity) throw invalidPartner();
-  return { conflicts: evidence.conflicts, handovers: evidence.handovers };
+  return { conflicts: evidence.conflicts, handovers: evidence.handovers, units: evidence.units };
 }
+
+export type PartnerEvidence = Awaited<ReturnType<typeof partnerEvidence>>;
 
 /** 原协议详情与跨协议实物清单共用批读。数量型占用以地点和型号分池，逐笔接收只核自身原件。 */
 export async function partnerReceiptEvidence<Tx extends RentalCoreFactTransaction>(tx: Tx, reads: PartnerSources<Tx>,

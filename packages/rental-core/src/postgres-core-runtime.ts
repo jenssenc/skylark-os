@@ -23,6 +23,7 @@ import { readFrozenInspectionTemplates, snapshotInspectionTemplate } from "./ins
 import { hasRentalBusinessTenantFence } from "./postgres-business-fence";
 import type { SaveRentalAssetOperatingProfile } from "./asset-operating-profile";
 import type { AssetPeriodCommand, AssetPeriodReceipt, AssetPeriodTarget } from "./asset-accounting-period";
+import type { AssetReentry } from "./postgres-asset-reentry";
 import type { RentalStockReceivingSourcesQuery } from "./asset-receiving-sources";
 import type { AcquisitionAction } from "./asset-acquisitions";
 import type { DispatchRentalAssetTransferRequest, RentalAssetTransferCommand } from "./asset-transfers";
@@ -444,7 +445,9 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
         definition = await this.categoryResolver.forVersion(categoryCode, historical.categoryVersionId, tx);
       }
     } else {
-      definition = await this.getWorkspaceCategory(tenantId);
+      // 原事务已锁定经营空间时，另开页面读取会等待自己的锁。
+      definition = tx ? (await lockActiveCategoryBinding(tx, tenantId, this.workspaceOf(tenantId))).definition
+        : await this.getWorkspaceCategory(tenantId);
       categoryCode = definition.code;
     }
     if (!this.hooks) {
@@ -1851,16 +1854,34 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
 
   async saveAsset(tenantId: string, input: SaveRentalAssetRequest) {
     // Keep the checked request fixed across configuration, inventory and hook waits.
-    input = structuredClone(input);
+    return this.writeAsset(tenantId, structuredClone(input));
+  }
+
+  private async assetWriteContext(tenantId: string, tx?: TTransaction) {
+    if (tx) {
+      // 再登记沿签退事务的原配置校验型号、仓储地点及品类。禁止另连读取或发布未提交的配置。
+      const { snapshot, binding, definition } = await this.categoryWriteContext(tenantId, undefined, false, tx);
+      if (!snapshot?.effectiveProfile || !snapshot.businessSettings) throw new ConflictException("再次入库需要完整的经营空间档案和经营设置");
+      return { state: snapshot, binding, definition };
+    }
     const state = await this.factContext(tenantId);
+    return { state, ...await this.categoryWriteContext(tenantId, state.profile.categoryCode) };
+  }
+
+  private async writeAsset(tenantId: string, input: SaveRentalAssetRequest, reentry?: { tx: TTransaction; ref: AssetReentry }) {
+    const { state, definition, binding } = await this.assetWriteContext(tenantId, reentry?.tx);
     const group = this.group(state, input.itemGroupId);
     if (group.inventoryMode !== RentalInventoryMode.Serialized) throw new BadRequestException("只有序列化库存可以登记独立资产");
     const location = this.activeLocation(state, input.locationId, "storage");
     if (!input.assetNo?.trim()) throw new BadRequestException("资产编号不能为空");
-    const writeContext = await this.categoryWriteContext(tenantId, state.profile.categoryCode);
-    const definition = writeContext.definition;
     const assetNo = input.assetNo.trim();
-    const assets = await this.factStore.listAssets(tenantId);
+    const assets = await this.factStore.listAssets(tenantId, reentry?.tx);
+    if (reentry) {
+      const prior = assets.find(row => row.id === reentry.ref.originalId);
+      if (!prior?.exit || prior.exit.serialArchived || prior.status !== RentalAssetStatus.Disabled
+        || prior.serialNo !== input.serialNo || prior.itemGroupId !== group.id) throw new ConflictException("原签退设备或序列号不符");
+      input.attributes = structuredClone(prior.attributes);
+    }
     const existing = input.id ? assets.find((row) => row.id === input.id) : undefined;
     if (input.id && !existing) throw new NotFoundException("资产不存在");
     const assetAttributes = { ...(input.attributes ?? {}) };
@@ -1878,7 +1899,7 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
       assets,
       input.id,
       attributeAliases,
-      (asset) => ({ serialNo: asset.serialNo })
+      (asset) => ({ serialNo: asset.exit?.serialArchived || asset.id === reentry?.ref.originalId ? "" : asset.serialNo })
     );
     if (assets.some((row) => row.assetNo === assetNo && row.id !== input.id)) throw new ConflictException("资产编号已存在");
     const timestamp = now();
@@ -1888,11 +1909,12 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
       locationId: location.id, locationName: location.name, status: input.status ?? existing?.status ?? RentalAssetStatus.Available,
       attributes: reconciledAttributes.stored, createdAt: existing?.createdAt ?? timestamp, updatedAt: timestamp
     };
-    await this.runHook(tenantId, "item_onboarding", { type: "asset", id: result.id }, { ...result, attributes: reconciledAttributes.active, serialNo: supportsSerialNo ? result.serialNo : undefined });
+    await this.runHook(tenantId, "item_onboarding", { type: "asset", id: result.id },
+      { ...result, attributes: reconciledAttributes.active, serialNo: supportsSerialNo ? result.serialNo : undefined }, reentry?.tx);
     await this.factStore.upsertAsset(
       result,
       this.uniqueAttributeClaims(definition.businessModel.assetFields, "asset", assetAttributes, attributeAliases),
-      { reason: input.id ? "资产资料维护" : "资产登记", operator: input.operator }, writeContext.binding
+      { reason: reentry?.ref.reason ?? (input.id ? "资产资料维护" : "资产登记"), operator: input.operator }, binding, reentry
     );
     return result;
   }
@@ -2041,7 +2063,10 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
   partnerAgreements(tenantId: string) {
     this.workspaceOf(tenantId);
     if (!this.factStore.partnerRepository) throw new ServiceUnavailableException("合作供给原件未装配");
-    return this.factStore.partnerRepository(() => this.assetAccounting(tenantId));
+    return this.factStore.partnerRepository(() => this.assetAccounting(tenantId), async (tx, ref) => {
+      await this.writeAsset(tenantId, { assetNo: ref.assetNo, serialNo: ref.serialNo, itemGroupId: ref.groupId,
+        locationId: ref.locationId, operator: ref.actorId, status: RentalAssetStatus.Disabled }, { tx, ref });
+    });
   }
   private purchaseReturns(tenantId: string) {
     this.workspaceOf(tenantId);
@@ -7017,9 +7042,9 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
     return { definition: resolved.definition, binding: { categoryVersionId: resolved.categoryVersionId, adoptionRevision: resolved.adoptionRevision }, snapshot: undefined };
   }
   private group<T extends Pick<RentalItemGroup, 'id'>>(state: { itemGroups: T[] }, groupId: string) { const found = state.itemGroups.find((row) => row.id === groupId); if (!found) throw new NotFoundException("标的分组不存在"); return found; }
-  private location(state: TenantRentalState, locationId: string) { const found = state.locations.find((row) => row.id === locationId); if (!found) throw new NotFoundException("履约网点不存在"); return found; }
+  private location(state: Pick<TenantRentalState, "locations">, locationId: string) { const found = state.locations.find((row) => row.id === locationId); if (!found) throw new NotFoundException("履约网点不存在"); return found; }
 
-  private activeLocation(state: TenantRentalState, locationId: string, capability?: RentalFulfillmentLocation["capabilities"][number]) {
+  private activeLocation(state: Pick<TenantRentalState, "locations" | "operators">, locationId: string, capability?: RentalFulfillmentLocation["capabilities"][number]) {
     const location = this.location(state, locationId);
     const operator = location.operatorId ? state.operators.find((row) => row.id === location.operatorId) : undefined;
     if (location.status !== "enabled") throw new ConflictException(`${location.name}已停用`);

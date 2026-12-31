@@ -131,6 +131,8 @@ export function PartnerAssets({ agreement, work, edit, receiving, receiptId, sho
         </RecordDisclosure>)}
         {handovers.map(row => {
           const original = receipt.returns.find(item => item.exitId === row.exitId && item.exitRevision === row.exitRevision);
+          const reentry = agreement.history.find(event => event.action === "reenter" && event.exitId === row.exitId);
+          const ownership = agreement.ownershipChanges?.find(change => change.exitId === row.exitId);
           return <RecordDisclosure key={row.exitId} title={[t(exitTypes[row.type]), row.quantity, t(row.awaitingAcknowledgement ? "待合作方签收"
             : original ? "已退回签收" : row.type === "return_to_owner" ? "待核实" : "其他授权处置")].join(" · ")}>
             <RecordFacts items={[
@@ -143,6 +145,24 @@ export function PartnerAssets({ agreement, work, edit, receiving, receiptId, sho
                 { key: "files", label: t("签收附件引用"), value: original.attachmentReferences.join(" · ") || "—", wide: true }] : [])
             ]} />
             {receiving && row.type === "return_to_owner" && row.awaitingAcknowledgement && !original && <PartnerButton {...actions} target={{ action: "return", handover: row }} />}
+            {reentry && <RecordFacts items={[{ key: "number", label: t("新资产编号"), value: <>{reentry.reenteredAssetNo}
+              {reentry.reenteredAssetId && <SourceLink work={work} to={rentalAssetLocation(reentry.reenteredAssetId)} label={t("查看原件")} />}</> },
+              { key: "registered", label: t("登记时间"), value: reentry.recordedAt }]} />}
+            {ownership && <RecordFacts items={[
+              { key: "method", label: t("权属变更方式"), value: t(ownership.basis.type === "purchase" ? "转为自购" : "转入另一份合作协议") },
+              { key: "effective", label: t("权属生效时间"), value: ownership.effectiveAt },
+              { key: "target", label: t("后继实物"), value: <PartnerTarget work={work} target={ownership.target} />, wide: true },
+              { key: "basis", label: t("后继依据与修订"), wide: true, value: ownership.basis.type === "purchase"
+                ? ownership.basis.claims.map(item => <div key={item.claimId}>{item.claimId} · {t("修订")} {item.revision}</div>)
+                : <>{ownership.basis.agreementId} · {t("修订")} {ownership.basis.agreementRevision}
+                  <SourceLink work={work} to={{ coreId: "rental", pageId: "partner-agreement", params: { agreementId: ownership.basis.agreementId } }}
+                    query={{ tab: "receipts", receiptId: ownership.basis.receiptId }} label={t("查看原件")} /></> },
+              { key: "confirmation", label: t("双方确认依据"), value: ownership.counterpartyConfirmation },
+              { key: "proof", label: t("权属变更凭证"), value: ownership.evidenceReference }
+            ]} />}
+            {receiving && active && original && !reentry && receipt.target.kind === "asset" && !row.awaitingAcknowledgement
+              && !ownership && !agreement.receipts.some(other => other.replacesReceiptId === receipt.id)
+              && <PartnerButton {...actions} target={{ action: "reenter", receipt, handover: row }} />}
           </RecordDisclosure>;
         })}
       </ListSection>;

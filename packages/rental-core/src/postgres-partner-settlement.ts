@@ -542,6 +542,15 @@ async function settlementBasis<Tx extends RentalCoreFactTransaction>(tx: Tx, acc
   actor: PartnerActor, record: PartnerRecord, month: string, now: Date, handovers: readonly PartnerHandover[], history: History) {
   if (!record.activatedAt || !record.receipts.length) throw new ConflictException("合作协议尚无实际接收依据");
   const { all, zone } = await partnerBases(tx, accounting, actor, record, now);
+  // 全部原件仍须核权。已确认单上的冻结行保留原争议号，只让同月其他接收继续追加。
+  const deferredLines = record.terms.splitDisputed ? record.settlements
+    .filter(bill => bill.month === month && bill.status === "confirmed")
+    .flatMap(bill => bill.lines.filter(line => line.disputed).map(line => ({
+      settlementId: bill.id, lineId: line.id, receiptId: line.receiptId
+    }))) : [];
+  const deferred = new Set(deferredLines.map(line => line.receiptId));
+  const participating = record.receipts.filter(receipt => !deferred.has(receipt.id));
+  for (const receipt of record.receipts) if (deferred.has(receipt.id)) all.delete(targetKey(receipt));
   const period = settlementPeriods(history, zone, now)(month);
   const ids = new Set<string>();
   if (record.terms.fee.mode === "share") for (const facts of all.values()) for (const row of facts.entries)
@@ -554,11 +563,12 @@ async function settlementBasis<Tx extends RentalCoreFactTransaction>(tx: Tx, acc
     rows.push(exit);
     exits.set(exit.receiptId, rows);
   }
-  const rows = record.receipts.map(receipt => settlementLine(record, receipt, all.get(targetKey(receipt)), period, taxes,
+  const rows = participating.map(receipt => settlementLine(record, receipt, all.get(targetKey(receipt)), period, taxes,
     exits.get(receipt.id) ?? []));
   const lines = rows.filter(line => line.sources.length || line.gaps.length || line.previouslyConfirmed);
   const difference = !lines.length || lines.some(line => line.difference === null) ? null : sumMoney(lines.map(row => row.difference!));
-  const result = { month, currency, zone, termsRevision: record.termsRevision, lines, difference };
+  const result = { month, currency, zone, termsRevision: record.termsRevision, lines, difference,
+    ...(deferredLines.length && { deferredLines }) };
   const revisions = new Map([...all].map(([id, facts]) => [id, "rentPeriods" in facts
     ? [id, facts.revisions.filter(version => version !== facts.partnerCosts?.version), facts.rentPeriods]
     : [id, facts.revisions]] as const));
@@ -576,7 +586,8 @@ async function settlementBasis<Tx extends RentalCoreFactTransaction>(tx: Tx, acc
 function unchangedOutsideDispute(bill: PartnerRecord["settlements"][number], preview: PartnerPreview,
   current: Record<string, string> | undefined) {
   const before = bill.receiptVersions;
-  if (!before || !current || bill.termsRevision !== preview.termsRevision || bill.zone !== preview.zone
+  if (!before || !current || !isDeepStrictEqual(bill.deferredLines, preview.deferredLines)
+    || bill.termsRevision !== preview.termsRevision || bill.zone !== preview.zone
     || bill.currency !== preview.currency || Object.keys(before).length !== Object.keys(current).length) return false;
   const frozen = new Set(bill.lines.filter(line => line.disputed).map(line => line.receiptId));
   if (!frozen.size || frozen.size === bill.lines.length) return false;
@@ -616,7 +627,8 @@ export async function partnerSettle<Tx extends RentalCoreFactTransaction>(tx: Tx
     const { preview: { hasChanges, ...preview }, receiptVersions } = await settlementBasis(tx, accounting, actor, record, input.month, now, handovers, history);
     if (preview.previewToken !== input.previewToken || !preview.lines.length) throw partnerConflict();
     const old = record.settlements.filter(row => row.month === input.month && row.status !== "superseded");
-    if (old.some(row => row.lines.some(line => line.disputed))) throw new ConflictException("请先沿原结算行解决争议");
+    if (old.some(row => (row.status !== "confirmed" || !record.terms.splitDisputed) && row.lines.some(line => line.disputed)))
+      throw new ConflictException("请先沿原结算行解决争议");
     if (!hasChanges) throw new ConflictException("该月已确认，当前没有新的合作款来源或差额");
     for (const row of old) if (row.status !== "confirmed") row.status = "superseded";
     record.settlements.push({ ...preview, id: eventId, status: "reconciling", confirmedAt: null, accountRevision: null,
