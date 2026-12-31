@@ -27,6 +27,7 @@
     "src/crm-collaboration-ai.ts",
     "src/crm-host-selection.ts",
     "src/rental-automation.ts",
+    "src/multimodal-collaboration-ai.ts",
     "src/multimodal-core.ts",
     "src/multimodal-host-selection.ts",
     "src/rental-collaboration-host.ts",
