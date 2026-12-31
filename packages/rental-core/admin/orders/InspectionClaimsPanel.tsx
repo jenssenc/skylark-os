@@ -1,0 +1,115 @@
+/** 原单检查旁按事件核对多项损失。只按用户操作读取，未开通试点时仍可独立办原检查。 */
+import { useEffect, useRef, useState } from "react";
+import { Space } from "antd";
+import dayjs from "dayjs";
+import { useLocale } from "@rental-os/platform-admin/locale";
+import { ActionButton, Alert, Button, ListSection, RecordDisclosure, RecordFacts } from "@rental-os/platform-admin/ui";
+import type { InspectionClaimItem, InspectionClaimsView } from "@rental-os/rental-core/clients/staff";
+import { useInspectionClaims } from "./useInspectionClaims";
+import { InspectionClaimEditor, type ClaimEdit } from "./InspectionClaimEditor";
+import { claimActions, gapNames, incidents } from "./claim-messages";
+import { OrderMoney } from "./OrderDetailSummary";
+
+function at(value: string) { return dayjs(value).format("YYYY-MM-DD HH:mm:ss Z"); }
+function Loss({ item, view }: { item: InspectionClaimItem; view: InspectionClaimsView }) {
+  const { t } = useLocale();
+  const missing = t("待核实");
+  const money = (value: number | null) => value == null ? missing : <OrderMoney value={value} currency={view.currency} />;
+  const liability = { customer: "客户承担赔偿责任", normal_wear: "正常使用损耗", lessor: "出租方责任",
+    third_party: "第三方责任，非客户承担", undetermined: "责任未明，暂不收费" };
+  const responses = { confirmed: "已确认", disputed: "已申诉", pending: "待确认/申诉", not_required: "无需确认" };
+  return <RecordDisclosure title={item.code + " · " + item.description}>
+    <RecordFacts items={[
+      { key: "ref", label: t("检查与原异常序号"), value: item.inspectionId + " / " + item.exceptionIndex },
+      { key: "revision", label: t("原检查修订"), value: item.revision },
+      { key: "location", label: t("地点"), value: item.locationId },
+      { key: "stage", label: t("阶段"), value: t(item.stage === "pickup" ? "领取" : "归还") },
+      { key: "time", label: t("首次发现"), value: at(item.discoveredAt) },
+      { key: "baseline", label: t("交付检查基线"), value: item.baselineInspectionId ?? missing },
+      { key: "from", label: t("实际交付时间下限"), value: item.incidentNotBefore ? at(item.incidentNotBefore) : missing },
+      { key: "allocation", label: t("关联分配"), value: item.allocationId ?? missing },
+      { key: "group", label: t("型号"), value: item.itemGroupId ?? missing },
+      { key: "asset", label: t("实物"), value: item.assetId ?? missing },
+      { key: "quantity", label: t("数量"), value: item.quantity ?? missing },
+      { key: "incident", label: t("发生时间与依据"), value: [item.incidentAt && at(item.incidentAt), item.incidentBasis].filter(Boolean).join(" · ") || missing },
+      { key: "assessment", label: t("审核"), value: t(({ pending: "待审核", approved: "已通过", rejected: "已驳回" })[item.review]) },
+      { key: "decision", label: t("赔偿责任认定"), value: item.liability ? t(liability[item.liability]) : missing },
+      { key: "review", label: t("原裁定依据"), value: [item.reviewedAt && at(item.reviewedAt), item.reviewReason].filter(Boolean).join(" · ") || missing },
+      { key: "suggested", label: t("建议费用"), value: money(item.proposed) },
+      { key: "assessed", label: t("原始核损"), value: money(item.assessed) },
+      { key: "approved", label: t("最终费用"), value: money(item.approved) },
+      { key: "net", label: t("应收净额"), value: money(item.chargeNet) },
+      { key: "response", label: t("客户响应"), value: item.response ? t(responses[item.response]) : missing },
+      ...(item.waiver ? [{ key: "waiver", label: t("原免赔依据"), value: [t(item.waiver.decision === "covered" ? "适用免赔" : "不适用免赔"),
+        item.waiver.occurrenceId ?? missing, item.waiver.termsVersion ?? missing].join(" · ") },
+        { key: "ceiling", label: t("客户承担上限"), value: money(item.waiver.customerCeiling) }] : []),
+      ...item.charges.map(row => ({ key: row.code, label: t("原费用行"), value: <>{row.code} · {money(row.amount)}</>, wide: true })),
+      ...item.responses.map((row, i) => ({ key: "response" + i, label: t(responses[row.decision]), value: at(row.respondedAt) + " · " + row.reason, wide: true })),
+      ...item.adjustments.map((row, i) => ({ key: "change" + i, label: t("复核金额"), wide: true,
+        value: <>{at(row.adjustedAt)} · {money(row.fromAmount)} → {money(row.toAmount)} · {row.reason}</> }))
+    ]} />
+    {!!item.gaps.length && <Alert type="warning" title={item.gaps.map(gap => t(gapNames[gap])).join(" · ")} />}
+  </RecordDisclosure>;
+}
+
+export function InspectionClaimsPanel({ orderId, scope, inspectionsUpdatedAt }: {
+  orderId: string; scope: string; inspectionsUpdatedAt: number;
+}) {
+  const { t } = useLocale();
+  const operation = useInspectionClaims(orderId, scope);
+  const { view, pending, busy, problem, receipt } = operation;
+  const [edit, setEdit] = useState<ClaimEdit>();
+  // 原检查刷新或其他标签处理同一案件后，旧草稿不能占用新版本的办理入口。
+  useEffect(() => { if (edit && view !== edit.view) setEdit(undefined); }, [edit, view]);
+  const previous = useRef(inspectionsUpdatedAt);
+  useEffect(() => {
+    if (previous.current === inspectionsUpdatedAt) return;
+    previous.current = inspectionsUpdatedAt;
+    operation.invalidate();
+  }, [inspectionsUpdatedAt]);
+  if (!operation.visible) return null;
+  const loss = (item: InspectionClaimItem) => <Loss key={item.inspectionId + "/" + item.exceptionIndex} item={item} view={view!} />;
+  const unbound = view?.items.filter(row => !row.caseId) ?? [];
+  return <ListSection title={t("本单争议")} extra={<ActionButton variant="secondary" disabled={busy || !!edit}
+    label={t(view ? "刷新记录" : "读取本单争议")} onAction={operation.refresh} />}>
+    <Space orientation="vertical" style={{ width: "100%" }}>
+      {problem && <Alert type="warning" title={problem} />}
+      {operation.blocked && <Alert type="warning" title={t("无法可靠保存原操作")} />}
+      {pending && <><Alert type="warning" title={t("尚未核清的案件操作") + " · " + t(claimActions[pending.action]) + " · " + pending.operationId} />
+        <ActionButton intent="review" label={t("核对原归案操作")} disabled={busy || operation.blocked} onAction={() => operation.run()} /></>}
+      {receipt && <Alert type={receipt.status === "committed" ? "success" : "warning"} title={receipt.status === "committed"
+        ? [t("已按原操作核实登记"), t(claimActions[receipt.action]), receipt.caseId, t("案件修订") + " " + receipt.revision, at(receipt.recordedAt)].join(" · ")
+        : t("原操作已拒绝") + " · " + t(receipt.message)} />}
+      {view && !view.items.length && t("未发现可归案的检查异常")}
+      {view && !!unbound.length && <>
+        <Space><strong>{t("未归案异常")} · {unbound.length}</strong>
+          {view.canRegister && <Button disabled={!operation.canWrite} onClick={() => setEdit({ action: "register", view })}>{t(claimActions.register)}</Button>}
+        </Space>{unbound.map(loss)}
+      </>}
+      {view?.cases.map(target => <RecordDisclosure key={target.id} title={[t(incidents[target.incident]),
+        t(target.state === "closed" ? "已结案" : "处理中"), target.id].join(" · ")}>
+        <RecordFacts items={[
+          { key: "revision", label: t("案件修订"), value: target.revision },
+          { key: "found", label: t("首次发现"), value: at(target.discoveredAt) },
+          { key: "when", label: t("发生时间与依据"), value: target.timing ? at(target.timing.occurredAt) + " · " + target.timing.basis : t("发生时间待核"), wide: true }
+        ]} />
+        {!!target.gaps.length && <Alert type="warning" title={target.gaps.map(gap => t(gapNames[gap])).join(" · ")} />}
+        {target.state === "open" && !target.actions.includes("close") && <Alert type="info" title={t("处理中的申诉和未核清项目仍须回原检查复核。")} />}
+        <Space wrap>{target.actions.map(action => <Button key={action} disabled={!operation.canWrite}
+          onClick={() => setEdit({ view, target, action })}>{t(claimActions[action])}</Button>)}</Space>
+        {view.items.filter(item => item.caseId === target.id).map(loss)}
+        <RecordDisclosure title={t("登记历史")}>
+          {target.history.map(step => <RecordFacts key={step.revision} items={[
+            { key: "action", label: t(claimActions[step.action]) + " · " + step.revision, value: step.reason, wide: true },
+            { key: "by", label: t("登记时间与经办人"), value: at(step.recordedAt) + " · " + step.recordedBy, wide: true },
+            ...(step.source ? [{ key: "source", label: t("检查与原异常序号"), value: step.source.inspectionId + " / " + step.source.exceptionIndex }] : []),
+            ...(step.timing ? [{ key: "timing", label: t("发生时间与依据"), value: at(step.timing.occurredAt) + " · " + step.timing.basis }] : []),
+            ...(step.resolution ? [{ key: "resolution", label: t("处理结论"), value: step.resolution },
+              { key: "outstanding", label: t("未清事项与后续责任"), value: step.outstanding }] : [])
+          ]} />)}
+        </RecordDisclosure>
+      </RecordDisclosure>)}
+    </Space>
+    {edit && view === edit.view && <InspectionClaimEditor operation={operation} edit={edit} onClose={() => setEdit(undefined)} />}
+  </ListSection>;
+}

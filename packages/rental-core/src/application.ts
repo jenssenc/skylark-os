@@ -33,6 +33,7 @@ import { createWaitlistApplication, type WaitlistApplication } from "./waitlist-
 import { RecurringRentalApplication } from "./recurring-rental-application";
 import { PreventiveMaintenanceApplication } from "./preventive-maintenance-application";
 import { TransportDispatchApplication } from "./transport-dispatch-application";
+import { InspectionClaimsApplication } from "./inspection-claims-application";
 
 type Transaction = Prisma.TransactionClient;
 type IntegrationInput = RentalIntegrationFoundationDependencies;
@@ -87,6 +88,7 @@ export interface RentalApplication {
   readonly cycles: RecurringRentalApplication;
   readonly preventive: PreventiveMaintenanceApplication;
   readonly dispatch: TransportDispatchApplication;
+  readonly claims: InspectionClaimsApplication;
   readonly exchangePreview: RentalExchangePreviewService<Transaction>;
   readonly enterprise: ReturnType<typeof createRentalEnterpriseApplications>;
   readonly exchangeInspectionMedia: ReturnType<typeof createRentalExchangeInspectionMedia>;
@@ -177,6 +179,7 @@ export function createRentalApplication(input: {
   const waitlist: WaitlistApplication = createWaitlistApplication({ database, primary, client, customers, integrations, foundation, authSource, secrets },
     industryEntitlement, workerAuthority);
   const cycles = new RecurringRentalApplication({ database, foundation, client, customers, primary },industryEntitlement);
+  const claims = new InspectionClaimsApplication({ database, foundation, entitlement: industryEntitlement });
   const preventiveServices = { database, foundation, primary, fileAccess: integrations.fileAccess, entitlement: industryEntitlement };
   const preventive = new PreventiveMaintenanceApplication(preventiveServices);
   const dispatch = new TransportDispatchApplication({ database, authSource, foundation, fileAccess: integrations.fileAccess,
@@ -203,6 +206,7 @@ export function createRentalApplication(input: {
     cycles,
     preventive,
     dispatch,
+    claims,
     exchangePreview, enterprise, exchangeInspectionMedia, aiSources, subscriptions, officialCalendarSources, category,
     aiMode: input.aiMode, failureEvents: participants.failures });
 }

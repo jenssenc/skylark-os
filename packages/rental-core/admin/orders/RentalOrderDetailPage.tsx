@@ -22,6 +22,7 @@ import { useParams, useSearchParams } from "react-router-dom";
 import { useLocale } from "@rental-os/platform-admin/locale";
 import { CorePage, CorePageActions, type CoreAdminPageAction } from "@rental-os/platform-admin/core";
 import { useOrderEditor } from "./useOrderEditor";
+import { InspectionClaimsPanel } from "./InspectionClaimsPanel";
 import { QueryState } from "@rental-os/platform-admin/ui";
 import { ExchangeInspectionPreparationPanel } from "./ExchangeInspectionPreparationPanel";
 import { ApprovedEnterpriseExchangePanel } from "./ApprovedEnterpriseExchangePanel";
@@ -1574,7 +1575,9 @@ function RentalOrderDetailContent() {
             {!(canReview || canRecordResponse || canAdjust) && "-"}
           </Space>; } }
         ]} />}
-      </Space></ListSection> : <ListSection title={t("检查记录")} extra={<Button onClick={() => void inspections.refetch()}>{t("刷新记录")}</Button>}><p className={detailStyles.note}>{t("尚未登记检查记录")}</p></ListSection>}</QueryState>{relatedWorkOrders.data?.length || relatedDispositions.data?.length ? (
+      </Space></ListSection> : <ListSection title={t("检查记录")} extra={<Button onClick={() => void inspections.refetch()}>{t("刷新记录")}</Button>}><p className={detailStyles.note}>{t("尚未登记检查记录")}</p></ListSection>}</QueryState>
+      <InspectionClaimsPanel key={JSON.stringify([queryScope, id])} orderId={id} scope={queryScope} inspectionsUpdatedAt={inspections.dataUpdatedAt} />
+      {relatedWorkOrders.data?.length || relatedDispositions.data?.length ? (
         <ListSection title={t("归还处置与养护工单")}>
           {relatedWorkOrders.data?.length ? (
             <Table<RentalWorkOrder> rowKey="id" size="small" pagination={false} scroll={{ x: "max-content" }} onRefresh={() => relatedWorkOrders.refetch()} loading={relatedWorkOrders.isLoading} refreshing={relatedWorkOrders.isFetching} dataSource={relatedWorkOrders.data} columns={[

@@ -19,6 +19,7 @@ import { ClientWaitlistController, RentalWaitlistController } from "./http-waitl
 import { ClientCyclesController, RentalCyclesController } from "./http-recurring-rental.controller";
 import { RentalPreventiveController } from "./http-preventive.controller";
 import { RentalDispatchController } from "./http-dispatch.controller";
+import { RentalInspectionClaimsController } from "./http-inspection-claims.controller";
 import { ClientChannelProfileController, MiniProgramChannelController, WebsiteChannelProfileController } from "./http-channels.controller";
 import { MembershipController } from "./http-membership.controller";
 import { CustomerAvatarController } from "./http-customer-avatar.controller";
@@ -79,6 +80,7 @@ export const RENTAL_HTTP_CONTROLLERS = [
   ClientCyclesController, RentalCyclesController,
   RentalPreventiveController,
   RentalDispatchController,
+  RentalInspectionClaimsController,
   StaffAuthController, CategoryGovernanceController, CategoryAdoptionPreparationController,
   MembershipController, EnterpriseWorkflowsController, EnterpriseReadController, EnterpriseMerchantController,
   EnterpriseRentalHandoffMerchantController, CustomerAvatarController, RentalCoreController, RentalBusinessController,
@@ -145,6 +147,7 @@ export {
   ClientCyclesController, RentalCyclesController,
   RentalPreventiveController,
   RentalDispatchController,
+  RentalInspectionClaimsController,
 };
 
 export { composeRentalHttpServiceGroups, RENTAL_HTTP_DEPENDENCY_TOKENS } from "./http-assembly";

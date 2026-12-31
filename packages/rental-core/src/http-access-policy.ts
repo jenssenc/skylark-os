@@ -34,6 +34,7 @@ import { ClientWaitlistController, RentalWaitlistController } from "./http-waitl
 import { ClientCyclesController, RentalCyclesController } from "./http-recurring-rental.controller";
 import { RentalPreventiveController } from "./http-preventive.controller";
 import { RentalDispatchController } from "./http-dispatch.controller";
+import { RentalInspectionClaimsController } from "./http-inspection-claims.controller";
 import { AssetControlEvidenceController } from "./http-asset-control-evidence.controller";
 import { StaffUploadsController } from "./http-staff-uploads.controller";
 import { PaymentWebhookController } from "./http-payment-webhook.controller";
@@ -91,6 +92,7 @@ const personalWait = ClientWaitlistController.prototype, employeeWait = RentalWa
 const personalCycle = ClientCyclesController.prototype, employeeCycle = RentalCyclesController.prototype;
 const preventive = RentalPreventiveController.prototype;
 const dispatch = RentalDispatchController.prototype;
+const claims = RentalInspectionClaimsController.prototype;
 const controlFiles = AssetControlEvidenceController.prototype;
 const staffAuth = StaffAuthController.prototype, authExtensions = RentalAuthExtensionsController.prototype;
 const webhook = PaymentWebhookController.prototype;
@@ -164,6 +166,10 @@ function unresolved(controller: Type<unknown>, handlers: readonly Function[], re
 /** Only this bounded set has been traced through its current services. Additional
  * declarations must name actual controller functions and their reviewed boundary. */
 export const RENTAL_HTTP_REVIEWED_ACCESS: readonly RentalHttpAccessDeclaration[] = Object.freeze([
+  ...reviewed(RentalInspectionClaimsController, [claims.detail, claims.original], "buffered-read",
+    "按原订单与检查地点、当前案件权限读同版原件。原号仅查本人收据，返回前核当前身份"),
+  ...reviewed(RentalInspectionClaimsController, [claims.record], "transactional-write",
+    "原经营事务锁定原单后核检查、费用版本和案件修订，仅追加跟进与本人收据"),
   ...reviewed(RentalDispatchController, [dispatch.origin, dispatch.resources, dispatch.resource, dispatch.routes, dispatch.route], "buffered-read",
     "原单、承运、调拨和排班按当前经营范围核地点、权益和原件权限，返回前复核身份"),
   ...reviewed(RentalDispatchController, [dispatch.original], "buffered-read",

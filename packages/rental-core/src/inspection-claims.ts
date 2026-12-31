@@ -12,7 +12,7 @@ export const CLAIM_GAPS = ["incident_unverified", "incident_conflict", "baseline
 export const claimOperationId = z.string().regex(new RegExp(ASSET_PROFILE_OPERATION_PATTERN));
 export const claimOrigin = z.object({ inspectionId: assetProfileId, exceptionIndex: z.number().int().min(0).max(2147483647) }).strict();
 const reason = z.string().trim().min(1).max(1000);
-const verifiedTime = z.object({ occurredAt: z.string().datetime({ offset: true }), basis: reason }).strict();
+const verifiedTime = z.object({ occurredAt: z.string().datetime({ offset: true }).refine(value => Number.isFinite(Date.parse(value))), basis: reason }).strict();
 const common = z.object({ operationId: claimOperationId, expectedRevision: z.number().int().min(1).max(2147483646),
   sourceVersion: z.string().regex(/^[a-f0-9]{64}$/u), reason, confirmed: z.literal(true) });
 export const inspectionClaimCommand = z.discriminatedUnion("action", [
@@ -25,12 +25,18 @@ export const inspectionClaimCommand = z.discriminatedUnion("action", [
   common.extend({ action: z.literal("reopen") }).strict()
 ]);
 export type InspectionClaimCommand = z.infer<typeof inspectionClaimCommand>;
+/** 首次登记由服务端根据当前经办人与原操作确定案件身份。后续只接受已有案件。 */
+export const inspectionClaimInput = z.object({ caseId: assetProfileId.nullable(), command: inspectionClaimCommand })
+  .strict().refine(value => (value.caseId === null) === (value.command.action === "register"));
+export type InspectionClaimInput = z.infer<typeof inspectionClaimInput>;
 export type ClaimOrigin = z.infer<typeof claimOrigin>;
 export type InspectionClaimAction = InspectionClaimCommand["action"];
 export type ClaimGap = typeof CLAIM_GAPS[number];
 type Exception = RentalInspectionRecord["exceptions"][number];
 export interface InspectionClaimItem extends ClaimOrigin {
   revision: number; code: string; description: string; discoveredAt: string; stage: "pickup" | "return";
+  /** 归还异常可核的交付时间下限。缺证或领取检查时为空。 */
+  incidentNotBefore: string | null;
   baselineInspectionId: string | null; locationId: string; allocationId: string | null; quantity: number | null;
   itemGroupId: string | null; assetId: string | null; caseId: string | null; gaps: ClaimGap[];
   review: Exception["reviewStatus"]; liability: NonNullable<Exception["liability"]> | null;

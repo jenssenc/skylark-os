@@ -12,6 +12,7 @@ import { WAITLIST_ANALYZE, WAITLIST_MANAGE, WAITLIST_NOTIFY, WAITLIST_VIEW } fro
 import { CYCLE_BILL, CYCLE_CONTACT, CYCLE_MANAGE, CYCLE_RECONCILE, CYCLE_VIEW } from "./recurring-rental";
 import { PREVENTIVE_ARRANGE, PREVENTIVE_EDIT, PREVENTIVE_PUBLISH, PREVENTIVE_VIEW } from "./preventive-maintenance";
 import { DISPATCH_EXECUTE, DISPATCH_MANAGE, DISPATCH_RESOURCE, DISPATCH_VIEW } from "./transport-dispatch";
+import { CLAIM_MANAGE, CLAIM_VIEW } from "./inspection-claims";
 import { COMPOSITION_READ_CODES } from "./fixed-compositions";
 import { ASSET_TRANSFER_READ_CODES } from "./asset-transfers";
 import { ASSET_CONTROL_READ_CODES } from "./asset-controls";
@@ -117,6 +118,8 @@ const legacyModules: PermissionModule[] = [
         { code: DISPATCH_VIEW, name: "配送与回收调度查看", description: "核对当前地点内已获权订单、承运与调拨原件" },
         { code: DISPATCH_RESOURCE, name: "人员与运力核定", description: "按获权地点核定人员资质、班次和运输能力" },
         { code: DISPATCH_MANAGE, name: "调度管理" },
+        { code: CLAIM_VIEW, name: "争议查看", description: "在原订单查看范围内核对案件、原责任与回应" },
+        { code: CLAIM_MANAGE, name: "争议办理", description: "登记和关联检查异常、补录依据、结案和重开，责任与收费独立审核" },
         { code: DISPATCH_EXECUTE, name: "配送与回收执行", description: "按本人获配任务核对原交接，订单交付与验收另行核权" },
         { code: "rental-os:price:manage", name: "价格规则" },
         { code: "rental-os:calendar:edit", name: "营业日历编辑（草稿）", description: "新建和修改营业日历草稿，不含发布" },

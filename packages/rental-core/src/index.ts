@@ -14,6 +14,7 @@ export * from "./preventive-maintenance";
 export * from "./preventive-execution";
 export * from "./preventive-materials";
 export * from "./transport-dispatch";
+export * from "./inspection-claims";
 export * from "./asset-rental-lineage";
 export * from "./asset-utilization";
 export * from "./asset-time-report";

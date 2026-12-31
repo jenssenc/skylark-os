@@ -13,6 +13,7 @@ import { cyclePermission } from "./http-recurring-rental-policy";
 import { PARTNER_VIEW, PARTNER_SETTLE, PARTNER_PAY, PARTNER_EXPORT, PARTNER_WRITE_CODES } from "./partner-assets";
 import { preventivePermission } from "./http-preventive-policy";
 import { dispatchPermission } from "./http-dispatch-policy";
+import { inspectionClaimsPermission } from "./http-inspection-claims-policy";
 import { ACQUISITION_ACTIONS, ACQUISITION_READ_CODES, acquisitionWritePermission, type AcquisitionAction } from "./asset-acquisitions";
 import type { Prisma, PrismaClient } from "@prisma/client";
 import {
@@ -375,6 +376,7 @@ function requiredPermissions(method: string, path: string) {
   if (path.startsWith("/rental/v1/cycles/")) return [cyclePermission(method,path) ?? UNMATCHED_ROUTE_PERMISSION];
   if (path.startsWith("/rental/v1/preventive/")) return [preventivePermission(method, path) ?? UNMATCHED_ROUTE_PERMISSION];
   if (path.startsWith("/rental/v1/dispatch/")) return [dispatchPermission(method, path) ?? UNMATCHED_ROUTE_PERMISSION];
+  if (path.startsWith("/rental/v1/inspection-claims/")) return [inspectionClaimsPermission(method, path) ?? UNMATCHED_ROUTE_PERMISSION];
   if (path.startsWith("/rental/v1/waitlist/")) return [waitlistPermission(method, path) ?? UNMATCHED_ROUTE_PERMISSION];
   if (taskCenterHistoryReadPaths.has(path))
     return method.toUpperCase() === AI_TASK_CENTER_HTTP_DRAFT.method ? [] : [UNMATCHED_ROUTE_PERMISSION];

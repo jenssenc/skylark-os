@@ -7,7 +7,7 @@ import { BadRequestException, ConflictException, ForbiddenException, Logger, Not
 import { createHash, randomUUID } from "node:crypto";
 import { confirmedCorporateSettlement } from "./corporate-settlement-basis";
 import { RENTAL_EXCHANGE_INSPECTION_MEDIA_SCENE } from "./exchange-inspection-preparation";
-import { allocationPickupReceiptSchema, stampAllocationPickup } from "./allocation-pickup-evidence";
+import { allocationPickupReceiptSchema, inspectionPossessionStart, stampAllocationPickup } from "./allocation-pickup-evidence";
 import { sqltag as sql, join } from "@prisma/client/runtime/library";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { dirname, resolve, sep } from "node:path";
@@ -6776,9 +6776,9 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
     const checkedAtMs = Date.parse(inspectionAt);
     if (!Number.isFinite(checkedAtMs)) throw new BadRequestException("检查时间无效，不能判定免赔保障");
     const damagedAtMs = waiverReview?.incidentAt ? Date.parse(waiverReview.incidentAt) : checkedAtMs;
-    const rentalStartMs = Date.parse(order.actualRentalStartAt ?? order.startAt);
+    const rentalStartMs = amount > 0 ? inspectionPossessionStart(order, waiverReview?.allocationId) : undefined;
     if (!Number.isFinite(damagedAtMs) || damagedAtMs > checkedAtMs
-      || (amount > 0 && Number.isFinite(rentalStartMs) && damagedAtMs < rentalStartMs)) {
+      || (rentalStartMs !== undefined && (!Number.isFinite(rentalStartMs) || damagedAtMs < rentalStartMs))) {
       throw new BadRequestException("事故时间必须在实际起租至检查之间；既有损伤或归还后损伤须另行核实责任");
     }
     if (waiverReview?.waiverOccurrenceId && !waivers.some((service) => service.occurrenceId === waiverReview.waiverOccurrenceId)) {
