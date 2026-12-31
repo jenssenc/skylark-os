@@ -5,7 +5,9 @@ import { coreAiCollaborationSkill, coreAiCollaborationRoleReference, coreOpenApi
 import { CORE_AI_CONTRIBUTION_VERSION, parseCoreAiContribution, type CoreAiContribution } from '@rental-os/core-contracts/ai';
 import type { CorePrincipal } from '@rental-os/core-contracts';
 import { TICKETS_CORE_ID, TICKETS_CORE_VERSION, type TicketsService } from '@rental-os/example-tickets-core';
-import { TICKETS_AI_READ_INPUTS as TICKETS_READ_INPUTS, TICKETS_AI_READ_RESPONSES as TICKETS_READ_RESPONSES,
+import { aiCollaborationTemplateIdentity, installedAiCollaboration, type AiCollaborationBinding } from '@rental-os/ai-native-server/collaboration-plan';
+import { TICKETS_READ_COLLABORATION, createTicketsReadCollaborationContract,
+  TICKETS_AI_READ_INPUTS as TICKETS_READ_INPUTS, TICKETS_AI_READ_RESPONSES as TICKETS_READ_RESPONSES,
   type TicketsAiReadAction as TicketsReadAction } from '@rental-os/example-tickets-core/ai-http';
 export { TICKETS_AI_READ_INPUTS as TICKETS_READ_INPUTS, TICKETS_AI_READ_RESPONSES as TICKETS_READ_RESPONSES,
   type TicketsAiReadAction as TicketsReadAction } from '@rental-os/example-tickets-core/ai-http';
@@ -46,7 +48,27 @@ export function createTicketsAiContribution(manifest: CoreManifest): CoreAiContr
   const templates = roles.map(role => ({ id: role.id, version: '1.0.0', title: role.id === 'ticket-check' ? '当前工单核对' : '本人原操作核对',
     audience: 'operator' as const, purpose: 'ticket-verification', coordinator: 'check', nodes: [{ id: 'check',
       role: coreAiCollaborationRoleReference(base, role), required: true, dependsOn: [] }], maxConcurrent: 1, supplementsPerRole: 0 }));
-  return parseCoreAiContribution(manifest, { ...base, collaboration: { version: 1, roles, templates } });
+  const ticketRole = roles.find(role => role.id === TICKETS_READ_TOOLS.readTicket.presetId)!;
+  const receiptRole = roles.find(role => role.id === TICKETS_READ_TOOLS.readReceipt.presetId)!;
+  // 接收成果改变岗位身份，因此追加兼容版本，不能改写两个单节点模板已固定的岗位摘要。
+  const coordinator = { ...ticketRole, version: '1.1.0', accepts: [{ coreId: manifest.id,
+    id: receiptRole.output.id, version: receiptRole.output.version, digest: receiptRole.output.digest }] };
+  const paired = { id: TICKETS_READ_COLLABORATION.id, version: TICKETS_READ_COLLABORATION.version, title: '工单与本人原操作双角色核对',
+    audience: 'operator' as const, purpose: 'ticket-verification', coordinator: TICKETS_READ_COLLABORATION.coordinator,
+    nodes: [{ id: TICKETS_READ_COLLABORATION.ticketNode, role: coreAiCollaborationRoleReference(base, coordinator),
+      required: true, dependsOn: [TICKETS_READ_COLLABORATION.receiptNode] },
+    { id: TICKETS_READ_COLLABORATION.receiptNode, role: coreAiCollaborationRoleReference(base, receiptRole), required: true, dependsOn: [] }],
+    maxConcurrent: 1, supplementsPerRole: 0 };
+  return parseCoreAiContribution(manifest, { ...base, collaboration: { version: 1, roles: [...roles, coordinator], templates: [...templates, paired] } });
+}
+
+/** 只有原目录已绑定的准确双角色模板可生成浏览器合同。场景沿公共 Runtime 的
+ * 原算法，不在 Core 或客户端另算摘要。此描述不代替当前分配、同单或创建核验。 */
+export function ticketsReadCollaborationContract(binding: AiCollaborationBinding) {
+  const selected = installedAiCollaboration(binding), identity = aiCollaborationTemplateIdentity(binding);
+  return createTicketsReadCollaborationContract({ reference: selected.reference, sceneCode: identity.id, sceneVersion: String(identity.version),
+    roles: { ticket: selected.nodes.find(node => node.id === TICKETS_READ_COLLABORATION.ticketNode)?.reference,
+      receipt: selected.nodes.find(node => node.id === TICKETS_READ_COLLABORATION.receiptNode)?.reference } });
 }
 
 /** 真实只读执行器供宿主原快通道消费。tenant、主体与服务只来自原 Native，输入不能授予它们。 */

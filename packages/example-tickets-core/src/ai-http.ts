@@ -2,11 +2,12 @@
  * schema只校验传输形状，原输入摘要、当前身份、批准与执行权继续由服务端核定。
  */
 import { z } from "zod";
+import { CoreAiCollaborationReferenceSchema } from "@rental-os/core-contracts/ai";
 import { validateAiDevelopmentInput } from "@rental-os/core-contracts/development-ai";
 import { AI_TASK_STATUSES_DRAFT, AI_STEP_STATUSES_DRAFT, AI_TASK_DRAFT_VERSION, AI_TASK_TRANSITION_REASONS_DRAFT,
   AI_STEP_TRANSITION_REASONS_DRAFT } from "@rental-os/platform-contracts/ai-task";
 import { AI_TASK_ATTENTION_PAGE_SIZE, AI_TASK_DELIVERY_WINDOW } from "@rental-os/platform-contracts";
-import { ChangeTicketStateSchema, TicketIdSchema, TicketSchema } from "./contracts";
+import { ChangeTicketStateSchema, TicketIdSchema, TicketSchema, TICKETS_CORE_ID } from "./contracts";
 import { TicketReceiptSchema } from "./http";
 import { TicketAiRouteStateSchema } from "./ai-status";
 import { PLATFORM_DIAGNOSTIC_SCHEMAS, assertDiagnosticObservation, type DiagnosticObjectSnapshot } from '@rental-os/platform-contracts/diagnostics';
@@ -168,6 +169,105 @@ export const TICKETS_AI_TASK_HTTP = Object.fromEntries(Object.entries(TICKETS_AI
     [Action in TicketsAiTaskAction]: { path: string; body: typeof TICKETS_AI_TASK_INPUTS[Action]; response: typeof TICKETS_AI_TASK_RESPONSES[Action] }
   };
 export type TicketsAiTaskResponses = { [Action in TicketsAiTaskAction]: z.infer<typeof TICKETS_AI_TASK_RESPONSES[Action]> };
+
+/** 双角色只读任务是独立选装场景，不改变原 start/C05。完整引用和场景须从
+ * 同一已装配模板取得；浏览器描述不证明安装、当前分配或对象读取权限。 */
+export const TICKETS_READ_COLLABORATION = Object.freeze({ id: "ticket-receipt-check", version: "1.0.0",
+  ticketNode: "ticket", receiptNode: "receipt", coordinator: "ticket" });
+const readCollaborationReference = CoreAiCollaborationReferenceSchema.extend({ coreId: z.literal(TICKETS_CORE_ID),
+  id: z.literal(TICKETS_READ_COLLABORATION.id), version: z.literal(TICKETS_READ_COLLABORATION.version) });
+export const TicketsReadCollaborationDescriptorSchema = z.object({
+  reference: readCollaborationReference,
+  // 这里只核正式编码形状。/ai 装配器从原 binding 取准确值，下面的合同逐值闭合。
+  sceneCode: z.string().regex(/^ma\.v2\.[0-9a-z]{50}$(?![\s\S])/), sceneVersion: z.literal("2"),
+  roles: z.object({
+    ticket: CoreAiCollaborationReferenceSchema.extend({ coreId: z.literal(TICKETS_CORE_ID), id: z.literal("ticket-check"), version: z.literal("1.1.0") }),
+    receipt: CoreAiCollaborationReferenceSchema.extend({ coreId: z.literal(TICKETS_CORE_ID), id: z.literal("receipt-check"), version: z.literal("1.0.0") }),
+  }).strict(),
+}).strict();
+export type TicketsReadCollaborationDescriptor = z.infer<typeof TicketsReadCollaborationDescriptorSchema>;
+export const TicketsReadCollaborationSourceSchema = z.object({ ticketId: TicketIdSchema,
+  expectedRevision: ChangeTicketStateSchema.shape.expectedRevision, originalOperationId: TicketIdSchema }).strict();
+
+/** 只生成传输合同，不注册 HTTP 处理器。宿主须先接同单核验及原协作创建，
+ * 再显式选用此合同；没有原服务时保持旧入口，不能以快查代替协作 Task。 */
+export function createTicketsReadCollaborationContract(value: unknown) {
+  const descriptor = TicketsReadCollaborationDescriptorSchema.parse(value), reference = descriptor.reference;
+  const template = readCollaborationReference.extend({ digest: z.literal(reference.digest) });
+  const collaborationMetadata = taskMetadata.extend({ sceneCode: z.literal(descriptor.sceneCode), sceneVersion: z.literal(descriptor.sceneVersion) });
+  const metadata = z.union([taskMetadata, collaborationMetadata]);
+  const scene = z.union([z.literal(TICKETS_START_TOOL.scene), z.literal(descriptor.sceneCode)]);
+  const searchSceneCodes = z.array(scene).min(1).max(2).refine(values => new Set(values).size === values.length, "场景不能重复");
+  const list = taskList.extend({ sceneCode: scene.optional() });
+  const attentionList = taskAttentionList.extend({ sceneCode: scene.optional() });
+  const inputs = { ...TICKETS_AI_TASK_INPUTS,
+    taskList: z.union([list, list.extend({ query: taskList.shape.query.unwrap(), searchSceneCodes })]),
+    taskAttention: z.union([taskRef, attentionList, attentionList.extend({ query: taskList.shape.query.unwrap(), searchSceneCodes })]),
+  } as const;
+  const deliveryItem = taskDeliveryPage.shape.items.element.extend({ task: metadata });
+  const deliveries = taskDeliveryPage.extend({ items: z.array(deliveryItem).max(AI_TASK_DELIVERY_WINDOW) });
+  const role = (value: z.infer<typeof CoreAiCollaborationReferenceSchema>) => CoreAiCollaborationReferenceSchema.extend({
+    coreId: z.literal(value.coreId), id: z.literal(value.id), version: z.literal(value.version), digest: z.literal(value.digest) });
+  const node = <Output extends z.ZodTypeAny>(id: "ticket" | "receipt", output: Output) => z.object({
+    id: z.literal(id), role: role(descriptor.roles[id]), task: collaborationMetadata.nullable(), runId: ref.nullable(),
+    result: result.shape.result.unwrap().extend({ output: output.nullable() }).strict().nullable(),
+  }).strict().superRefine((item, context) => {
+    if ((!item.task && (item.runId || item.result)) || item.result && (!item.runId
+      || item.result.output !== null && (item.result.status !== "succeeded" || !item.result.completeMeasurement)))
+      context.addIssue({ code: "custom", message: "岗位正文须有原任务、运行和完整成功计量结果" });
+  });
+  // 同一原 result 读口按准确场景投影。节点尚未派发、结果未知或计量不全时只保留
+  // 原定位及空正文；两次快查、创建响应和当前工单状态都不能补造岗位成果。
+  const collaborationResult = z.object({ kind: z.literal("read_collaboration"), task: collaborationMetadata,
+    collaborationId: ref, collaborationRevision: revision, planRevision: revision, template, source: TicketsReadCollaborationSourceSchema,
+    nodes: z.tuple([node("ticket", TICKETS_AI_READ_RESPONSES.readTicket), node("receipt", TICKETS_AI_READ_RESPONSES.readReceipt)]),
+    retryable: z.literal(false), executionGranted: z.literal(false),
+  }).strict().superRefine((observed, context) => {
+    const [ticket, receipt] = observed.nodes, current = ticket.result?.output, original = receipt.result?.output;
+    if (observed.collaborationId !== observed.task.taskId || ticket.task && JSON.stringify(ticket.task) !== JSON.stringify(observed.task)
+      || receipt.task && receipt.task.taskId === observed.task.taskId
+      || ticket.runId && ticket.runId === receipt.runId || ticket.result && ticket.result.resultId === receipt.result?.resultId
+      || current && (current.id !== observed.source.ticketId || current.revision !== observed.source.expectedRevision)
+      || original?.status === "recorded" && (original.operationId !== observed.source.originalOperationId || original.ticket.id !== observed.source.ticketId))
+      context.addIssue({ code: "custom", message: "岗位结果、同一根任务与原工单依据不一致" });
+  });
+  const responses = { ...TICKETS_AI_TASK_RESPONSES,
+    taskList: TICKETS_AI_TASK_RESPONSES.taskList.extend({ items: z.array(metadata).max(50) }),
+    taskAttention: TICKETS_AI_TASK_RESPONSES.taskAttention.extend({
+      items: z.array(z.object({ task: metadata, original: taskAttentionOriginal }).strict()).max(AI_TASK_ATTENTION_PAGE_SIZE) }),
+    taskDeliveries: deliveries,
+    taskDeliveryPreview: TICKETS_AI_TASK_RESPONSES.taskDeliveryPreview.extend({ page: deliveries }),
+    result: z.union([result, collaborationResult]),
+  } as const;
+  const http = Object.fromEntries(Object.entries(inputs).map(([action, body]) =>
+    [action, { path: TICKETS_AI_TASK_HTTP[action as TicketsAiTaskAction].path, body, response: responses[action as TicketsAiTaskAction] }])) as {
+      [Action in TicketsAiTaskAction]: { path: string; body: typeof inputs[Action]; response: typeof responses[Action] }
+    };
+  // 创建操作号与本人业务原操作号各有职责。同号查询只定位原创建，不携带当前配置或新输入。
+  const original = z.object({ operationId: TicketIdSchema }).strict();
+  const create = original.extend({ template, configurationRevision: revision, source: TicketsReadCollaborationSourceSchema }).strict();
+  const observedTask = originalTask.options[0].shape.task.extend({ sceneCode: z.literal(descriptor.sceneCode),
+    sceneVersion: z.literal(descriptor.sceneVersion) });
+  const observation = z.discriminatedUnion("state", [
+    originalTask.options[0].omit({ creationKey: true }).extend({ operationId: TicketIdSchema, task: observedTask, template, source: TicketsReadCollaborationSourceSchema,
+      configurationRevision: revision, collaborationId: ref, collaborationRevision: revision, planRevision: revision }).strict(),
+    originalTask.options[1].omit({ creationKey: true }).extend({ operationId: TicketIdSchema }).strict(),
+    originalTask.options[2].omit({ creationKey: true }).extend({ operationId: TicketIdSchema }).strict(),
+  ]).superRefine((result, context) => {
+    if (result.state === "observed" && result.collaborationId !== result.task.taskId)
+      context.addIssue({ code: "custom", message: "协作必须属于同一原根任务" });
+  });
+  return { descriptor, task: { inputs, responses, http }, inputs: { create, original }, responses: { create: observation, original: observation },
+    http: { create: { path: "/ai/read-collaboration/create", body: create, response: observation },
+      original: { path: "/ai/read-collaboration/original", body: original, response: observation } } } as const;
+}
+export type TicketsReadCollaborationContract = ReturnType<typeof createTicketsReadCollaborationContract>;
+export type TicketsReadCollaborationCreation = z.infer<TicketsReadCollaborationContract["inputs"]["create"]>;
+export type TicketsReadCollaborationObservation = z.infer<TicketsReadCollaborationContract["responses"]["original"]>;
+export type TicketsReadCollaborationTaskResponses = {
+  [Action in TicketsAiTaskAction]: z.infer<TicketsReadCollaborationContract["task"]["responses"][Action]>
+};
+export type TicketsReadCollaborationResult = Extract<TicketsReadCollaborationTaskResponses["result"], { kind: "read_collaboration" }>;
 
 export function ticketsOriginalReceiptReference(value: TicketsAiTaskResponses["result"]): TicketsTaskReceiptReference | undefined {
   const receipt = value.originalReceipt;

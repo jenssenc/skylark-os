@@ -2,7 +2,7 @@
 
 ## 公共只读技能与协作配置
 
-`/ai` 正式出口的 `createTicketsAiContribution(manifest)` 仅接受同版完整工单 AI 清单，声明当前工单核对与本人原操作核对两个只读技能、角色及模板。声明沿[原实现](tickets-collaboration.mts)与原 `TicketsService.get`／`receipt`，输入只接明确工单号或原操作号，输出只有对象 ID、状态、修订；原收据另保留操作号与 `historicalSnapshot`。不输出标题、说明、租户、成员或受派者。缺收据返回 `unavailable`，不能据此重发原动作。
+`/ai` 正式出口的 `createTicketsAiContribution(manifest)` 仅接受同版完整工单 AI 清单，声明当前工单核对与本人原操作核对两个只读技能，并提供各自的单节点模板及下述双角色模板。声明沿[原实现](tickets-collaboration.mts)与原 `TicketsService.get`／`receipt`，输入只接明确工单号或原操作号，输出只有对象 ID、状态、修订；原收据另保留操作号与 `historicalSnapshot`。不输出标题、说明、租户、成员或受派者。缺收据返回 `unavailable`，不能据此重发原动作。
 
 两项技能均不声明模型策略，不调用模型或外部服务。普通查看、MCP/OAuth 同意、工单开始处理的 C05 批准都不构成模型外发许可。角色和模板来自本 Core，宿主从原注册目录绑定准确版本和摘要，企业还须分别分配原技能与协作模板；成员目录不授予执行权。现有协作政策合同仍要求已核文本路线依据，缺该来源时配置新协作明确不可用，不创建默认路线。确定性技能读取不需要模型调用。
 
@@ -11,6 +11,23 @@
 浏览器只从 `@rental-os/example-tickets-core/ai-http` 导入 `TICKETS_AI_READ_HTTP`、`TICKETS_AI_READ_INPUTS`、`TICKETS_AI_READ_RESPONSES` 及 `TicketsAiReadResponses`。路径相对原 Core 前缀，分别为 `/ai/read-ticket` 与 `/ai/read-receipt`；请求不接主体或租户，响应不带业务正文，原收据明确 `historicalSnapshot: true`。服务端 HTTP、OpenAPI 与技能使用相同 schema，`/ai` 的 `TICKETS_READ_INPUTS`／`TICKETS_READ_RESPONSES` 只是同一对象的再导出。`executeFastPath` 是按原技能授权的确定性只读入口，读一次不代表已按模板创建、领取或执行协作任务。
 
 旧固定包及原宿主继续沿原单工具和 GUI，新装配只接同版贡献，不能补造角色或把新声明套到旧任务。此公共样例只证明已支持宿主的选装接点，不代替独立作者、跨 Core 协作或真实模型及业务验收。
+
+### 同一原任务的双角色只读合同
+
+`ticket-receipt-check@1.0.0` 复用上述两个技能。必需节点 `receipt` 使用原 `receipt-check@1.0.0` 核本人历史操作，负责人节点 `ticket` 使用 `ticket-check@1.1.0` 接收其成果，再核当前工单；并发上限 1，不允许补充节点。新版岗位只增加明确的成果接收版本，原两个 `@1.0.0` 岗位及 `ticket-check`／`receipt-check` 单节点模板均保留原引用。读取顺序和依赖由原协作计划办理，不在页面串联快查来冒充协作。
+
+宿主从同版部署目录取得完整引用，通过公共 `bindAiCollaborationTemplate` 绑定，再调用 `/ai` 的 `ticketsReadCollaborationContract(binding)`。它核真实装配，并从同一原 binding 取得场景和两个岗位引用，不在 Core 或客户端重算场景、猜摘要。浏览器使用 `/ai-http` 的 `createTicketsReadCollaborationContract(descriptor)` 消费这份有限描述，后者只生成闭合传输合同，不证明当前安装或授权。
+
+| 正式合同 | 用途及限制 |
+| --- | --- |
+| `contract.inputs.create`、`contract.http.create` | 相对 Core 的 `/ai/read-collaboration/create`。显式提交 `operationId`、完整 `template`、`configurationRevision` 和 `source: { ticketId, expectedRevision, originalOperationId }`。服务端须在原授权事务核当前模板分配、两项技能与对象读权、当前工单修订及本人原收据确属同一工单；缺任一依据不得创建 |
+| `contract.inputs.original`、`contract.http.original` | 相对 Core 的 `/ai/read-collaboration/original`。只接原创建 `operationId`，不接新模板、配置或业务输入。沿原创建权威和当前独立读权核回，不能拿当前配置行替代历史。`unknown`／`not_observed` 均保持 `retryable:false` 与 `reconcile`，不能证明可重新创建 |
+| `contract.task.http` | 沿原任务的 HTTP 路径，未新增另一套任务列表或观察路由。列表、待办与成果元数据只接原 start 场景或本 binding 的准确场景及版本；搜索同样闭合到这两个场景，不能传任意场景 |
+| `contract.task.http.result` | 仍为原 `/ai/result`，按原 `taskId` 获权读取。保留旧 start/C05 结果，双角色使用 `kind:read_collaboration`，投影原根任务、模板、协作／计划修订、原输入及两岗原任务／运行／结果。创建响应不属于该结果合同 |
+
+`operationId` 定位协作交办，`source.originalOperationId` 定位本人工单操作，两者不能互代。`source.expectedRevision` 是创建时明确核对的当前工单修订，历史收据保留自己的修订。观察输出中的岗位正文须来自该岗原运行的成功、完整计量结果，工单号、本人操作号、岗位版本及根任务要逐项对应；未派发、未知或计量不全保留空正文，`unavailable` 收据仍表示待核。任务状态与原业务结果分别表达，不输出整项业务已提交的推断，也不返回内部派发键、授权或成员名单。
+
+上述新路径和扩展观察合同需由选装宿主在真实处理器齐备后显式登记。原 `TICKETS_AI_TASK_HTTP`、start/C05 以及两个快查路径均未因此扩大；当前单节点工作台忽略双节点模板，后端未接通时不开放新办理。服务端应把同一合同交 HTTP/OpenAPI 与浏览器构建，保留原号读取的独立权限，不要求历史读取重新满足新建政策。
 
 本目录提供两个 **MCP 只读适配**（当前可见工单、本人原收据），以及供原计量Runner登记的 **开始处理工单** 批准执行参加者。它们调用普通Core的同一`TicketsService`，复用[HTTP / Zod合同](../../src/http.ts)，不重写工单权限、状态转换或存储。普通Core无需导入本目录，也不需要模型或MCP。[普通业务与安装](../../README.md)
 
