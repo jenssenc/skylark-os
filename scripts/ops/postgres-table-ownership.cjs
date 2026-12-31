@@ -1,8 +1,10 @@
 /** 已核 SQL 的逐表归属。以来源与迁移 ID 定位，不能按表名前缀、现有列或其他组合自动补登记。
  * 这里只说明权威和责任，不授予搬迁、销毁或业务访问权。未决、留存及删除限制仍查原账。
- * 迁移字节、顺序与实际表结构由 PG17 架构检查和分库安装入口提供，本模块不读取或执行 SQL。 */
+ * 迁移字节和顺序由 PG17 架构检查和分库安装入口提供，只解析结构，不读取文件或执行 SQL。 */
+const { createHash } = require("node:crypto");
+const { isDeepStrictEqual } = require("node:util");
 const { rentalRelations } = require("./postgres-rental-relations.cjs");
-const { postgresBtreePrefix } = require("../../packages/platform-core-host/src/postgres-structure.ts");
+const { postgresBtreePrefix, postgresMigrationStatements, postgresStructureFromMigrations } = require("../../packages/platform-core-host/src/postgres-structure.ts");
 const platform = { authority: "platform", relocation: "platform", destruction: "platform" };
 const ai = { authority: "ai-native", relocation: "platform", destruction: "ai-native" };
 const mcp = { authority: "mcp", relocation: "platform", destruction: "mcp" };
@@ -568,4 +570,84 @@ function inheritedRowCheck(tables, registered, routes) {
   };
 }
 
-module.exports = { sources, generated, reconcileTables, checkInheritance };
+// 只有这些原件在同库组合中声明过跨模块关系。摘要独立于待验的发行清单；
+// 同号的公共 AI、旧公共 AI 和混装迁移不能互借。域内增量不继承这些例外。
+const initialAi = "ai-native.20261219000000-pg-initial";
+const sharedRelations = new Map([
+  ["platform", ["platform.foundation", "9fb8987c2ffaae6898b09ea70a3cb2a54b8413cfecfd781683327601e61c5c93"]],
+  ["rental-core", ["rental.20261219000000-pg-initial", "ba367a7a49c15b151b0a771a06f51b88f7be0b61b6776370a207b84dee79283d"]],
+  ["ai-native-public", [initialAi, "163ec517537ec038858f1d44f260380010728e097644f14fc9e0cf341572d29c"]],
+  ["legacy-public", [initialAi, "8df8476420392a40743f679b1e48e6c092e8a62c2b96ab0999653d3658326322"]],
+  ["rental-legacy-ai", [initialAi, "e68cd78bf7cc3e4fc7640dec1d9d0aa7f4d0ef352591ebff7bad9767eafc903f"]],
+  ["rental-ai-ext", ["rental.20261219000000-pg-ai-extension", "866bf52381f386556a0c78cf097edd579b0d5212ca00721bca49b6957bb9e6ed"]]
+]);
+
+/** 对一个物理目标按原顺序盘点。新增外键的声明方不一定是子表的建表方；
+ * 同名 AI 表只在各自组合中核对。返回原动作与两端责任，不执行 SQL。 */
+function inventoryPostgresTarget(target, materials) {
+  if (!materials.length) throw new Error("缺少目标迁移");
+  const scripts = [], statements = [], migrations = new Map(), creators = new Map();
+  let tables, relations = new Map();
+  for (const { source, id, script } of materials) {
+    const owner = responsibilities[source];
+    const label = source + "/" + id;
+    if (!owner?.authority || !Array.isArray(tableRules(source, id)) || !script?.trim() || migrations.has(label))
+      throw new Error("目标迁移缺失、重复或未登记：" + label);
+    if (target !== "platform" && (owner.relocation === "platform" || owner.relocation !== owner.authority || target !== "core:" + owner.authority))
+      throw new Error("材料不属于该物理目标：" + target + "/" + label);
+    const sha256 = createHash("sha256").update(script).digest("hex");
+    const pin = sharedRelations.get(source);
+    if (pin?.[0] === id && pin[1] !== sha256) throw new Error("同库关系原迁移摘要变化：" + label);
+    const material = { source, id, sha256 };
+    migrations.set(label, material);
+    const parts = postgresMigrationStatements(script);
+    statements.push(...parts);
+    scripts.push(parts.filter(sql => !/^COMMENT ON COLUMN "[^"]+"\."[^"]+" IS '(?:''|[^'])*'$/u.test(sql))
+      // 示例工单 003 使用 PG 小写裸标识符；仅在结构解释时补引号。
+      .map(sql => sql.replace(/^ALTER TABLE (example_tickets) ADD COLUMN (category) /, 'ALTER TABLE "$1" ADD COLUMN "$2" '))
+      .join(";\n") + ";");
+    tables = postgresStructureFromMigrations(scripts);
+    for (const table of tables) if (!creators.has(table.name)) creators.set(table.name, material);
+    // 同一增量内先加后删的引用不会出现在最终结构里。保留原文逐条核对；
+    // 宿主解释器只接受带引号的外键目标，注释已经剥离，字符串不是关系名。
+    if (pin?.[0] !== id) for (const sql of parts) {
+      const ddl = sql.replace(/'(?:''|[^'])*'/g, "''");
+      for (const [, name] of ddl.matchAll(/(?:^ALTER\s+TABLE|\bREFERENCES)\s+"((?:""|[^"])+)"/gi)) {
+        if (creators.get(name.replaceAll('""', '"'))?.source !== source)
+          throw new Error("未登记的跨模块改表或引用：" + label + "/" + name);
+      }
+    }
+    const current = new Map();
+    for (const table of tables) for (const key of table.foreignKeys) {
+      const identity = JSON.stringify([table.name, key.name]);
+      const old = relations.get(identity);
+      if (old && isDeepStrictEqual(old.key, key)) {
+        current.set(identity, old);
+        continue;
+      }
+      const child = creators.get(table.name), parent = creators.get(key.targetTable);
+      if (!parent) throw new Error("缺少同目标父表：" + label + "/" + key.targetTable);
+      const shared = child.source !== source || parent.source !== source;
+      if (shared && (target !== "platform" || [material, child, parent].some(m => sharedRelations.get(m.source)?.[0] !== m.id)
+        || (source === "rental-ai-ext" && !migrations.has("ai-native-public/" + initialAi))))
+        throw new Error("未经登记的跨模块外键：" + label + "/" + table.name + "." + key.name);
+      current.set(identity, { table: table.name, key, declaredBy: material, shared });
+    }
+    for (const [identity, old] of relations) {
+      if (old.shared && current.get(identity) !== old) throw new Error("原同库外键被移除或替换：" + label + "/" + identity);
+    }
+    relations = current;
+  }
+  // 建表材料决定主责，归属键和前导索引按后置迁移完成后的结构复验。
+  const registered = new Map();
+  for (const migration of migrations.values()) {
+    const created = tables.filter(table => creators.get(table.name) === migration);
+    for (const [name, rule] of reconcileTables(migration.source, migration.id, created)) registered.set(name, rule);
+  }
+  const foreignKeys = Array.from(relations.values(), ({ table, key, declaredBy, shared }) => ({
+    target, declaredBy, shared, table, ...key, child: registered.get(table), parent: registered.get(key.targetTable)
+  }));
+  return { tables, registered, statements, foreignKeys };
+}
+
+module.exports = { sources, generated, reconcileTables, checkInheritance, inventoryPostgresTarget };

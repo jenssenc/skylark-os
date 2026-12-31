@@ -3,7 +3,7 @@
  * 覆盖：
  * 1. 保留 PG 17 原 732 表 / 1,180 外键基线，核逐表归属、继承原行、前导索引、标识符和 public.；
  * 2. 四大独立 Core（CRM/MM/Tickets/Records）零跨平台物理外键；
- * 3. v1.4 §7.2.1 L1 专属双边桥接精确外键台账（rental-core 107、ai-extension 1+9+16、rental-legacy-ai 5+16、平台 0 反向外键）；
+ * 3. v1.4 §7.2.1 L1 双向及后置外键台账（Rental 正向 107、反向 3、AI 后置 27、历史混装 21）；
  * 4. PgBouncer 事务池友好与反 2PC 门禁（零会话级建议锁、零 PREPARE TRANSACTION、零 TEMP TABLE、零运行期 SET search_path）；
  * 5. PG 17 SQL 陷阱反回归（零 CAST(... AS CHAR)、零 LOCK IN SHARE MODE、零大写 jsonb_typeof）；
  * 6. 全仓非豁免零 MySQL（.env.example / docker-compose / config / *.prisma / apps+packages 源码）与配置脚本语法门禁。
@@ -30,8 +30,8 @@ function walk(dir, filter, out = []) {
 // 源码导出作业在 npm ci 之前运行。纯数据直接取原出口；带宿主依赖的声明只读
 // 固定字面量，未知形状、缺件或目录多出 SQL 都失败，不回退到同目录文件。
 const { createHash } = require("node:crypto");
-const { postgresMigrationStatements, postgresStructureFromMigrations } = require("../packages/platform-core-host/src/postgres-structure.ts");
-const { sources, reconcileTables, checkInheritance } = require("../scripts/ops/postgres-table-ownership.cjs");
+const { postgresMigrationStatements } = require("../packages/platform-core-host/src/postgres-structure.ts");
+const { sources, inventoryPostgresTarget, checkInheritance } = require("../scripts/ops/postgres-table-ownership.cjs");
 const { MULTIMODAL_MIGRATIONS } = require("../packages/multimodal-core/src/migrations.ts");
 const read = file => fs.readFileSync(path.join(ROOT, file), "utf8");
 const digest = bytes => createHash("sha256").update(bytes).digest("hex");
@@ -128,30 +128,25 @@ const requiredChecks = new Set(["迁移清单", "跨库外键", "生成 SQL"]);
 if (process.env.CI === "true") test.after(() => assert.deepEqual([...requiredChecks], [], "存在未完成的迁移检查"));
 
 // 沿宿主解释器核完整组合。历史混装、历史公共包和当前公共包有同名对象，不能合成一张全局表。
-function auditStructure(modules, baseline) {
-  const materials = modules.flatMap(mod => (baseline ? mod.scripts.slice(0, mod.baseline) : mod.scripts)
-    .map((script, i) => ({ source: mod.name, id: mod.ids[i], statements: postgresMigrationStatements(script) })));
-  const statements = materials.flatMap(m => m.statements);
-  const structural = statements.filter(sql => !/^COMMENT ON COLUMN "[^"]+"\."[^"]+" IS '(?:''|[^'])*'$/u.test(sql))
-    // 示例工单 003 使用 PG 小写裸标识符；仅在结构解释时补引号。
-    .map(sql => sql.replace(/^ALTER TABLE (example_tickets) ADD COLUMN (category) /, 'ALTER TABLE "$1" ADD COLUMN "$2" '));
-  const tables = postgresStructureFromMigrations([structural.join(";\n") + ";"]);
+const independent = new Map([["crm-core", "core:crm"], ["multimodal-core", "core:multimodal"],
+  ["example-tickets", "core:example-tickets"], ["example-records", "core:example-records"]]);
+const fresh = ["platform", "rental-core", "ai-native-public", "rental-ai-ext"];
+const mixed = ["platform", "rental-core", "rental-legacy-ai"];
+const byName = new Map(MODULES.map(mod => [mod.name, mod]));
+function inventory(target, names, baseline = false) {
+  return inventoryPostgresTarget(target, names.flatMap(name => {
+    const mod = byName.get(name);
+    return (baseline ? mod.scripts.slice(0, mod.baseline) : mod.scripts)
+      .map((script, i) => ({ source: name, id: mod.ids[i], script }));
+  }));
+}
+function auditStructure(target, names, baseline) {
+  const { tables, registered: checked, statements } = inventory(target, names, baseline);
   const own = new Map(tables.map(table => [table.name, table]));
-  // 建表材料决定主责，归属键和外键查安装完后置约束的最终结构。
-  const checked = new Map();
-  for (const { source, id, statements } of materials) {
-    const created = statements.flatMap(sql => {
-      const name = /^CREATE\s+TABLE\s+"((?:""|[^"])+)"/i.exec(sql)?.[1].replaceAll('""', '"');
-      if (!name) return [];
-      assert.ok(own.has(name) && !checked.has(name), source + " 建表来源不唯一：" + name);
-      return [own.get(name)];
-    });
-    for (const [name, rule] of reconcileTables(source, id, created)) checked.set(name, rule);
-  }
   assert.deepEqual(new Set(checked.keys()), new Set(own.keys()), "有表未核归属");
   const verify = checkInheritance(own, checked);
-  if (!baseline && modules.some(mod => mod.name === "platform")) {
-    auditInheritedRows(own, checked, verify, modules.some(mod => mod.name === "rental-core"));
+  if (!baseline && names.includes("platform")) {
+    auditInheritedRows(own, checked, verify, names.includes("rental-core"));
   }
   for (const sql of statements) {
     assert.doesNotMatch(sql, /\bpublic\s*\./i);
@@ -238,57 +233,42 @@ test("§7.2 原 732 表、1,180 外键及全量增量、选装、后置迁移的
   }
   assert.equal(totalTables, 732);
   assert.equal(totalFks, 1180);
-  const byName = new Map(MODULES.map(mod => [mod.name, mod]));
   assert.deepEqual([...byName.keys()].sort(), Object.keys(sources).sort(), "模块与表归属来源不符");
-  for (const names of [
-    ["platform", "rental-core", "ai-native-public", "rental-ai-ext"],
-    ["platform", "rental-core", "rental-legacy-ai"], ["platform", "legacy-public"],
-    ["crm-core"], ["multimodal-core"], ["example-tickets"], ["example-records"], ["mcp-server"], ["platform-bridge"]
+  for (const [target, names] of [
+    ["platform", fresh], ["platform", mixed], ["platform", ["platform", "legacy-public"]],
+    ["platform", ["mcp-server"]], ["platform", ["platform-bridge"]],
+    ...Array.from(independent, ([name, core]) => [core, [name]])
   ]) {
-    const group = names.map(name => byName.get(name));
-    if (group.every(mod => mod.baseline)) auditStructure(group, true);
-    auditStructure(group, false);
+    if (names.every(name => byName.get(name).baseline)) auditStructure(target, names, true);
+    auditStructure(target, names, false);
   }
   requiredChecks.delete("迁移清单");
 });
 
-test("§7.2.1 精确跨库物理外键台账：四大独立 Core 为 0，L1 双边桥接与平台零反向外键严丝合缝", () => {
-  const byName = Object.fromEntries(MODULES.map(m => [m.name, readModuleSql(m)]));
-  const tableSet = sql => new Set([...sql.matchAll(/CREATE TABLE\s+"([^"]+)"/g)].map(m => m[1]));
-  const refList = sql => [...sql.matchAll(/REFERENCES\s+"([^"]+)"/g)].map(m => m[1]);
-
-  const platTables = tableSet(byName["platform"]);
-  const aiPubTables = tableSet(byName["ai-native-public"]);
-  const rentalTables = tableSet(byName["rental-core"]);
-
-  // 1. 平台零反向外键
-  for (const ref of refList(byName["platform"])) {
-    assert.ok(platTables.has(ref), `平台迁移不得建立反向外键指向非平台表: ${ref}`);
+test("§7.2.1 精确跨库物理外键台账：独立 Core 零跨界，L1 核双向与后置声明", () => {
+  for (const [name, target] of independent) {
+    const { foreignKeys } = inventory(target, [name]);
+    assert.deepEqual(foreignKeys.filter(fk => fk.shared), [], name + " 存在跨界物理外键");
   }
-
-  // 2. 四大独立 Core：0 跨平台/跨 Core 物理外键
-  for (const coreName of ["crm-core", "multimodal-core", "example-tickets", "example-records"]) {
-    const own = tableSet(byName[coreName]);
-    const cross = refList(byName[coreName]).filter(ref => !own.has(ref));
-    assert.deepEqual(cross, [], `${coreName} 存在跨界物理外键: ${cross.join(", ")}`);
+  // 平台自身不反向引用；Rental 及后置扩展另在已建表上追加约束，不能只按迁移文件名判方向。
+  for (const names of [fresh, mixed]) {
+    const { foreignKeys } = inventory("platform", names);
+    const declared = source => foreignKeys.filter(fk => fk.declaredBy.source === source);
+    const counts = source => {
+      const targets = {};
+      for (const { parent } of declared(source)) targets[parent.source] = (targets[parent.source] ?? 0) + 1;
+      return targets;
+    };
+    assert.deepEqual(declared("platform").filter(fk => fk.shared), []);
+    assert.equal(counts("rental-core").platform, 107);
+    assert.equal(declared("rental-core").filter(fk => fk.child.source === "platform").length, 3);
+    if (names === fresh) {
+      assert.deepEqual(counts("rental-ai-ext"), { "rental-ai-ext": 4, platform: 1, "ai-native-public": 9, "rental-core": 16 });
+      assert.equal(declared("rental-ai-ext").filter(fk => fk.child.source === "ai-native-public").length, 6);
+    } else {
+      assert.deepEqual(counts("rental-legacy-ai"), { "rental-legacy-ai": 107, platform: 5, "rental-core": 16 });
+    }
   }
-
-  // 3. v1.4 L1 专属双边桥接精确计数（防止未经评审新增任何跨库外键）
-  const rentalPlatFks = refList(byName["rental-core"]).filter(ref => platTables.has(ref));
-  assert.equal(rentalPlatFks.length, 107, `rental-core 平台外键应严格保持 107 条，实际 ${rentalPlatFks.length}`);
-
-  const extOwn = tableSet(byName["rental-ai-ext"]);
-  const extRefs = refList(byName["rental-ai-ext"]);
-  assert.equal(extRefs.filter(r => extOwn.has(r)).length, 4);
-  assert.equal(extRefs.filter(r => platTables.has(r)).length, 1);
-  assert.equal(extRefs.filter(r => aiPubTables.has(r)).length, 9);
-  assert.equal(extRefs.filter(r => rentalTables.has(r)).length, 16);
-
-  const legOwn = tableSet(byName["rental-legacy-ai"]);
-  const legRefs = refList(byName["rental-legacy-ai"]);
-  assert.equal(legRefs.filter(r => legOwn.has(r)).length, 107);
-  assert.equal(legRefs.filter(r => platTables.has(r)).length, 5);
-  assert.equal(legRefs.filter(r => rentalTables.has(r)).length, 16);
   requiredChecks.delete("跨库外键");
 });
 
