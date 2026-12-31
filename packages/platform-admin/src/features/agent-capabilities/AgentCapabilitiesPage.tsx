@@ -3,7 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { Sparkles } from "lucide-react";
 import { corePageText } from "@rental-os/core-contracts";
-import { CoreAiPresetReferenceSchema, type CoreAiPresetReference, type CoreAiTenantConfiguration } from "@rental-os/core-contracts/ai";
+import { CoreAiCollaborationReferenceSchema, CoreAiPresetReferenceSchema, type CoreAiPresetReference, type CoreAiTenantConfiguration } from "@rental-os/core-contracts/ai";
 import { useAdminRuntime, useAdminSession } from "../../runtime";
 import { useCoreSession } from "../../core";
 import { useLocale } from "../../app/locale";
@@ -19,6 +19,8 @@ import { AgentCapabilityScope } from "../workbench/AgentCapabilityScope";
 import { useAgentCapabilityDirectory } from "../workbench/agent-capability-context";
 import { agentCapabilityKey, type AgentCapabilityPreset } from "../workbench/agent-capabilities";
 import { useCapabilityEditor } from "./useCapabilityEditor";
+import { CollaborationDirectory, CollaborationEditor, CollaborationRecoveryNotice } from "./CollaborationConfiguration";
+import { collaborationRecoveryKey } from "./collaboration-recovery";
 import styles from "./AgentCapabilities.module.css";
 
 function useText() { const { locale } = useLocale(); return (zh: string, en: string) => locale === "en-US" ? en : zh; }
@@ -148,7 +150,7 @@ function RoleDirectory({ manageable, open }: { manageable(coreId: string): boole
     </ListSection>)}
   </div>;
 }
-function CapabilityManagement({ journalKey }: { journalKey: string }) {
+function CapabilityManagement({ journalKey, collaborationJournalKey }: { journalKey: string; collaborationJournalKey: string }) {
   const context = useCoreSession(), [params, setParams] = useSearchParams(), text = useText();
   const coreId = params.get("core") ?? "";
   const reference = CoreAiPresetReferenceSchema.safeParse({ coreId, presetId: params.get("preset"), templateVersion: params.get("version") });
@@ -159,6 +161,16 @@ function CapabilityManagement({ journalKey }: { journalKey: string }) {
     && cores.some(core => core.id === id);
   const templates = params.get("view") === "templates";
   const roles = params.get("view") === "roles";
+  const collaborations = params.get("view") === "collaborations";
+  if (params.has("collaboration")) {
+    const selected = CoreAiCollaborationReferenceSchema.safeParse({ coreId, id: params.get("collaboration"),
+      version: params.get("version"), digest: params.get("digest") });
+    return <div className={styles.stack}>
+      <div className={styles.actions}><Button onClick={() => setParams({ view: "collaborations", core: coreId })}>{text("返回协作模板", "Back to collaboration templates")}</Button></div>
+      {selected.success ? <CollaborationEditor key={JSON.stringify(selected.data)} reference={selected.data} journalKey={collaborationJournalKey} />
+        : <Result status="error" title={text("协作模板链接无效", "Invalid collaboration template link")} />}
+    </div>;
+  }
   if (detailed) return <div className={styles.stack}>
     <div className={styles.actions}><Button onClick={() => setParams({})}>{text("返回能力列表", "Back to capabilities")}</Button></div>
     {reference.success ? <CapabilityEditor key={JSON.stringify(reference.data)} reference={reference.data} journalKey={journalKey} />
@@ -166,13 +178,26 @@ function CapabilityManagement({ journalKey }: { journalKey: string }) {
   </div>;
   return <div className={styles.stack}>
     <RecoveryNotice journalKey={journalKey} />
-    <Tabs className="uxd-section-tabs" activeKey={roles ? "roles" : templates ? "templates" : "configurations"} destroyOnHidden
-      onChange={view => setParams(view === "templates" ? { view, ...(coreId ? { core: coreId } : {}) } : view === "roles" ? { view } : {})}
+    <CollaborationRecoveryNotice journalKey={collaborationJournalKey} />
+    <Tabs className="uxd-section-tabs" activeKey={collaborations ? "collaborations" : roles ? "roles" : templates ? "templates" : "configurations"} destroyOnHidden
+      onChange={view => setParams(view === "templates" || view === "collaborations" ? { view, ...(coreId ? { core: coreId } : {}) } : view === "roles" ? { view } : {})}
       items={[
         { key: "roles", label: text("岗位助手", "Assistants"), children: <RoleDirectory manageable={manageable}
           open={({ coreId, presetId, templateVersion }) => setParams({ core: coreId, preset: presetId, version: templateVersion })} /> },
         { key: "configurations", label: text("已有配置", "Existing configurations"),
           children: <ConfigurationDirectory names={new Map(cores.map(core => [core.id, core.name]))} onOpenTemplates={() => setParams({ view: "templates", ...(cores[0]?.id ? { core: cores[0].id } : {}) })} /> },
+        { key: "collaborations", label: text("协作模板", "Collaboration templates"), children: <div className={styles.stack}>
+          <div className={styles.selector}>
+            <label htmlFor="agent-collaboration-core">{text("业务应用", "Business application")}</label>
+            <Select id="agent-collaboration-core" value={coreId || undefined} placeholder={text("选择业务应用", "Choose an application")}
+              loading={context.isPending} options={cores.map(core => ({ value: core.id, label: core.name }))}
+              onChange={value => setParams({ view: "collaborations", core: value })} />
+          </div>
+          <QueryState loading={context.isPending} error={context.error} onRetry={() => context.refetch()}>
+            {coreId && manageable(coreId) ? <CollaborationDirectory key={coreId} coreId={coreId} />
+              : <EmptyScene compact scene="empty" title={text("选择当前可管理的业务应用。", "Choose an application you can currently manage.")} />}
+          </QueryState>
+        </div> },
         { key: "templates", label: text("标准模板", "Standard templates"), children: <div className={styles.stack}>
           <div className={styles.selector}>
             <label htmlFor="agent-capability-core">{text("业务应用", "Business application")}</label>
@@ -195,6 +220,7 @@ export function AgentCapabilitiesPage() {
   if (!sessionVerified || !canManageAgentCapabilities(user) || !tenant?.tenantId || !user)
     return <Result status="403" title="403" />;
   return <><PageHeading title={text("工作能力管理", "Work capability management")} brandName={resolveAdminBrandName(tenant, user)} />
-    <CapabilityManagement key={JSON.stringify([runtime.currentSessionEpoch(), tenant.tenantId, user.id])} journalKey={recoveryKey(tenant.tenantId, user.id)} />
+    <CapabilityManagement key={JSON.stringify([runtime.currentSessionEpoch(), tenant.tenantId, user.id])} journalKey={recoveryKey(tenant.tenantId, user.id)}
+      collaborationJournalKey={collaborationRecoveryKey(tenant.tenantId, user.id)} />
   </>;
 }

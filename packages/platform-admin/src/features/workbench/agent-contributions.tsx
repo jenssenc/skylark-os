@@ -1,7 +1,7 @@
 /** One browser registry per selected application. An adapter can present an
  * authorized template, never publish it, grant a tool or start a second Task. */
 import { corePageKey, corePageText, type CoreAdminContribution, type CoreRegisteredPage } from "@rental-os/core-contracts";
-import { CoreAiCapabilityReferenceSchema, CoreAiConversationSceneSchema, CoreAiPresetSchema, defineCoreAgentDirectory,
+import { CoreAiCollaborationReferenceSchema, CoreAiCapabilityReferenceSchema, CoreAiConversationSceneSchema, CoreAiPresetSchema, defineCoreAgentDirectory,
   type CoreAgentDirectory, type CoreAiConversationScene } from "@rental-os/core-contracts/ai";
 import type { PlatformAdminApplicationOptions, PlatformAgentChatProps, PlatformAgentDraftContext } from "../../application-context";
 import { validateAssistantDefinitions, type AgentCapabilityPreset, type AssistantDefinition } from "./agent-capabilities";
@@ -10,6 +10,8 @@ import type { AdminRuntime } from "../../runtime";
 import { Fragment, type ComponentType, type ReactNode } from "react";
 import { AgentConversationHistory, type AgentHistoryProps, type AgentHistorySource } from "./AgentConversationHistory";
 import { referenceRegistry, type AgentReferenceBinding } from "./agent-reference-registry";
+import { coreAiCollaborationConfigurationKey } from "@rental-os/core-contracts/ai/collaboration-configuration";
+import type { AgentCollaborationContribution } from "./agent-collaboration-types";
 
 type AssistantPresentation = Pick<AssistantDefinition, "icon" | "manualPages" | "delegationExample">;
 type PreviewGoal = Pick<AgentCapabilityPreset, "id" | "title" | "description" | "prompt" | "icon"> & { pageId: string };
@@ -50,6 +52,8 @@ export interface PlatformAgentContribution {
   taskSources?: readonly PlatformAgentTaskSource[];
   /** Only declared sources may contribute a reference. Missing means none. */
   references?: readonly AgentReferenceBinding[];
+  /** 可选的准确模板消费；旧包不声明时不增加目录请求或改变原单助手。 */
+  collaborations?: readonly AgentCollaborationContribution[];
   /** 普通核对仅登记一项只读能力。显式交办另需原任务来源与完整强制审批链。 */
   preparations?: readonly { presetId: string; templateVersion: string; capability: Capability;
     assignment?: { action: Capability; receipt: Capability };
@@ -91,6 +95,7 @@ export function assembleAgentContributions(input: PlatformAdminApplicationOption
   const history: Record<string, NonNullable<PlatformAdminApplicationOptions["assistantHistory"]>[string]> = Object.create(null);
   const sources: PlatformAgentTaskSource[] = [];
   const goals = [...(input.agentCapabilities ?? [])];
+  const collaborations = new Map<string, Readonly<AgentCollaborationContribution>>();
   const roles: [AssistantDefinition[], AssistantDefinition[]] = [[], []];
   if (input.agentWorkspaceChat || input.assistantHistory || input.agentTaskSources || input.agentPage)
     throw new Error("按 Core 登记 Agent 后不能混用全局对话、历史、任务来源或独立工作中心");
@@ -103,6 +108,13 @@ export function assembleAgentContributions(input: PlatformAdminApplicationOption
       throw new Error("Agent 贡献必须来自唯一已登记的 Core，原任务来源须与其一致");
     owners.add(coreId);
     sources.push(...taskSources);
+    for (const item of entry.collaborations ?? []) {
+      const reference = CoreAiCollaborationReferenceSchema.parse(item.reference), key = coreAiCollaborationConfigurationKey(reference);
+      const page = pages.get(corePageKey(coreId, item.pageId));
+      if (reference.coreId !== coreId || collaborations.has(key) || !page || page.path.includes(":")
+        || page.definition.purpose === "original_read" || !item.Panel) throw Error("协作消费须绑定本Core准确模板与原办理页面");
+      collaborations.set(key, Object.freeze({ ...item, reference: Object.freeze(reference) }));
+    }
     const directory = entry.agentDirectory && defineCoreAgentDirectory(entry.agentDirectory);
     if (directory && (directory.coreId !== coreId || entry.assistants) || !directory && (entry.presentation || entry.previewGoals))
       throw new Error("岗位、展示与技能必须沿同一 Core 目录登记");
@@ -237,6 +249,7 @@ export function assembleAgentContributions(input: PlatformAdminApplicationOption
     agentWorkspaceChat: adapters.size ? RegisteredChat : undefined, assistantHistory: history, agentTaskSources: sources,
     registeredAssistants: (english: boolean) => roles[english ? 1 : 0],
     referenceDirectory: references.directory,
+    collaborationEntries: Object.freeze([...collaborations.values()]),
     preparationFor: preparations.size ? preparationFor : undefined,
     hasCapabilitySource: (coreId: string) => capabilityOwners.has(coreId),
     acceptsCapability: (preset: AgentCapabilityPreset) => Boolean(resolve(preset) || preparationFor(preset)),

@@ -721,6 +721,7 @@ export { AgentConversationHistory, type AgentHistorySource, type AgentHistoryPro
 export { useAgentModels, agentModelMenu, type AgentModelSource } from "./features/workbench/agent-models";
 export { coreAssistantDefinitions, type AgentPreparationProps, type PlatformAgentContribution, type PlatformCoreAdminContribution } from "./features/workbench/agent-contributions";
 export type { PlatformAgentTaskSource } from './features/workbench/agent-task-sources';
+export type { AgentCollaborationContribution, AgentCollaborationProps } from './features/workbench/agent-collaboration-types';
 export { agentCapabilityKey, agentCapabilityPath } from './features/workbench/agent-capabilities';
 export { AgentWorkspaceContentPortal, AgentWorkspaceNavigationPortal, useAgentWorkspaceControls } from './features/workbench/AgentResultWorkspace';
 export { AgentConversationIntro, AgentConversationSearch } from './features/workbench/AgentConversationIntro';

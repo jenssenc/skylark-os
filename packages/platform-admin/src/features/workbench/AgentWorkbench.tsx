@@ -1,6 +1,7 @@
 /** 共享 Agent 入口连接原任务、业务读取及受控对话插槽。实际执行沿原
  * Runtime/Core；没有原来源时明确不可用，不创建第二份任务或结果账。 */
 import { AssistantMark, assistantMarkTone } from "../../components/AssistantMark";
+import { AgentCollaborationChoices } from "./AgentCollaborationChoices";
 import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import { coreNavigationEntries, corePageKey, corePageText } from "@rental-os/core-contracts";
 import { usePlatformApplication, type PlatformAgentPageProps } from "../../application-context";
@@ -1126,6 +1127,7 @@ export function AgentWorkbench({ view = "home", conversationId, admissionKey, ta
     {view !== "new" && !compose && !home && (cores.error || coreReadPaused) && <OpenBusinessWorkbench />}
     {view !== "new" && !compose && <QueryState loading={cores.isPending && !coreReadPaused} error={cores.error ?? coreReadPaused} onRetry={cores.refetch}>
       {view === "home" ? <>
+        <AgentCollaborationChoices />
         {connected && <section className="agent-results" aria-label={text("任务进展", "Task progress")}>
           <AgentTaskCollection view="home" summary chosen={chosen} />
         </section>}

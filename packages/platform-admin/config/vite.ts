@@ -39,7 +39,7 @@ export function platformAdminVite() {
     extensions: [".mjs", ".ts", ".tsx", ".js", ".jsx", ".json"],
     plugins: [{ name: "zelo-platform-version", config: () => ({ define: { __ZELO_PLATFORM_VERSION__: JSON.stringify(platformVersion) },
       // 公共管理页面新增的正式CJS出口沿同一预构建，不以TS别名复制另一份运行时合同。
-      optimizeDeps: { include: ["@rental-os/core-contracts/ai", "@rental-os/core-contracts/ai/http",
+      optimizeDeps: { include: ["@rental-os/core-contracts/ai", "@rental-os/core-contracts/ai/http", "@rental-os/core-contracts/ai/collaboration-configuration",
         "@rental-os/core-contracts/external-webhooks", "@rental-os/core-contracts/federation", "@rental-os/core-contracts/service-identities",
         "@rental-os/platform-contracts/client-session", "@rental-os/platform-contracts/ai-task-plan",
         "@rental-os/platform-contracts/ai-gateway", "@rental-os/platform-contracts/ai-provider-discovery", "@rental-os/platform-contracts/ai-delegation-mandate",

@@ -3,6 +3,9 @@ import { useMemo } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { CORE_AI_CONFIGURATION_HTTP as routes, CORE_AI_CONFIGURATION_HTTP_BASE } from "@rental-os/core-contracts/ai/http";
 import type { ChangeCoreAiTenantConfiguration, CoreAiPresetReference } from "@rental-os/core-contracts/ai";
+import { coreAiCollaborationConfigurationKey, type ChangeCoreAiCollaborationConfiguration,
+  type CoreAiCollaborationConfigurationObservation } from "@rental-os/core-contracts/ai/collaboration-configuration";
+import type { CoreAiCollaborationReference } from "@rental-os/core-contracts/ai";
 import { useAdminRuntime, type AdminRuntime } from "../../runtime";
 import { AGENT_CAPABILITIES_PATH, canManageAgentCapabilities } from "./access";
 
@@ -10,6 +13,9 @@ export { AGENT_CAPABILITIES_PATH, canManageAgentCapabilities };
 export type TemplateEntry = ReturnType<typeof routes.templates.response.parse>[number];
 export function capabilityLocation(ref: CoreAiPresetReference) {
   return `${AGENT_CAPABILITIES_PATH}?${new URLSearchParams({ core: ref.coreId, preset: ref.presetId, version: ref.templateVersion })}`;
+}
+export function collaborationLocation(ref: CoreAiCollaborationReference) {
+  return AGENT_CAPABILITIES_PATH + "?" + new URLSearchParams({ core: ref.coreId, collaboration: ref.id, version: ref.version, digest: ref.digest });
 }
 export function createAgentCapabilitiesApi(runtime: AdminRuntime, onConfigurationChanged?: (epoch: number) => void) {
   async function send<T>(route: { path: string; request: { parse(input: unknown): unknown }; response: { parse(input: unknown): T } },
@@ -37,11 +43,29 @@ export function createAgentCapabilitiesApi(runtime: AdminRuntime, onConfiguratio
     read: (ref: CoreAiPresetReference, signal: AbortSignal) => send(routes.read, ref, signal),
     change: (input: ChangeCoreAiTenantConfiguration, signal: AbortSignal) => send(routes.change, input, signal, true),
     operation: (ref: CoreAiPresetReference & { operationId: string }, signal: AbortSignal) => send(routes.readOperation, ref, signal),
+    collaborationTemplates: (coreId: string, signal: AbortSignal) => send(routes.collaborationTemplates, { coreId }, signal),
+    readCollaboration: (reference: CoreAiCollaborationReference, signal: AbortSignal) =>
+      send(routes.readCollaboration, { reference }, signal).then(result => matchingCollaboration(result, reference)),
+    changeCollaboration: (command: ChangeCoreAiCollaborationConfiguration, signal: AbortSignal) =>
+      send(routes.changeCollaboration, command, signal, true).then(result => {
+        matchingCollaboration({ status: "recorded", configuration: result }, command.reference, command.operationId);
+        if (result.revision !== command.expectedRevision + 1) throw Error("协作配置修订与原操作不符");
+        return result;
+      }),
+    collaborationOperation: (reference: CoreAiCollaborationReference, operationId: string, signal: AbortSignal) =>
+      send(routes.readCollaborationOperation, { reference, operationId }, signal).then(result => matchingCollaboration(result, reference, operationId)),
   };
 }
 export function useAgentCapabilitiesApi() {
   const runtime = useAdminRuntime(), client = useQueryClient();
   return useMemo(() => createAgentCapabilitiesApi(runtime, epoch => {
     void client.resetQueries({ queryKey: ["agent-member-capabilities", epoch] }).catch(() => undefined);
+    void client.resetQueries({ queryKey: ["agent-member-collaborations", epoch] }).catch(() => undefined);
   }), [runtime, client]);
+}
+
+function matchingCollaboration(result: CoreAiCollaborationConfigurationObservation, reference: CoreAiCollaborationReference, operationId?: string) {
+  if (result.status === "recorded" && (coreAiCollaborationConfigurationKey(result.configuration.reference) !== coreAiCollaborationConfigurationKey(reference)
+    || operationId !== undefined && result.configuration.operationId !== operationId)) throw Error("协作配置与原模板或原操作不符");
+  return result;
 }
