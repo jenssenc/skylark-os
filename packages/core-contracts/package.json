@@ -6,6 +6,7 @@
   "description": "平台与业务 Core 共用的清单、版本和对象引用契约",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
+  "bin": { "zelo-core": "bin/zelo-core.cjs" },
   "typesVersions": {
     "*": {
       "platform-bridge": ["dist/platform-bridge.d.ts"],
@@ -57,6 +58,7 @@
       "blueprint": ["dist/blueprint.d.ts"],
       "resource": ["dist/resource.d.ts"],
       "server-sdk": ["dist/server-sdk.d.ts"],
+      "doctor": ["dist/doctor.d.ts"],
       "scaffold": [
         "dist/scaffold.d.ts"
       ],
@@ -151,6 +153,7 @@
     },
     "./resource": { "types": "./dist/resource.d.ts", "default": "./dist/resource.js" },
     "./server-sdk": { "types": "./dist/server-sdk.d.ts", "default": "./dist/server-sdk.js" },
+    "./doctor": { "types": "./dist/doctor.d.ts", "default": "./dist/doctor.js" },
     "./scaffold": {
       "types": "./dist/scaffold.d.ts",
       "default": "./dist/scaffold.js"
@@ -189,6 +192,7 @@
     "lint": "tsc -p tsconfig.json --noEmit",
     "test": "node --test test/core-contracts.test.cjs",
     "check": "node dist/check.js",
+    "doctor": "node dist/doctor.js",
     "blueprint:check": "node dist/blueprint-check.js",
     "create": "node dist/create.js",
     "capabilities": "node dist/capabilities.js",

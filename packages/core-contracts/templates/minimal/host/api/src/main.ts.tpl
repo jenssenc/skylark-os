@@ -8,8 +8,9 @@ import { requestIdentityMiddleware } from "@rental-os/platform-server";
 import { coreApplicationModule } from "./app.module";
 
 async function bootstrap() {
-  if (!process.env.DATABASE_URL || !process.env.AUTH_TOKEN_SECRET || !process.env.CORE_DEPLOYMENT_LOCK)
-    throw new Error("示范宿主须配置DATABASE_URL、AUTH_TOKEN_SECRET与固定CORE_DEPLOYMENT_LOCK路径");
+  // 连接配置只由 PlatformDatabaseModule 读取，原启动生命周期在监听前核对数据库。
+  if (!process.env.AUTH_TOKEN_SECRET || !process.env.CORE_DEPLOYMENT_LOCK)
+    throw new Error("示范宿主须配置 AUTH_TOKEN_SECRET 与固定 CORE_DEPLOYMENT_LOCK 路径");
   const lock = CoreDeploymentLockSchema.parse(JSON.parse(readFileSync(process.env.CORE_DEPLOYMENT_LOCK, "utf8")));
   if (lock.platform.versions.node !== process.versions.node || lock.platform.versions.contract !== CORE_CONTRACT_VERSION)
     throw new Error(`条目部署锁须与当前 Node ${process.versions.node} 和 Core 合同 ${CORE_CONTRACT_VERSION} 一致`);

@@ -440,6 +440,27 @@ node packages/core-contracts/dist/capabilities.js --id "api:POST:/api/cores/exam
 
 扫描只解析仓库内的声明资料，动态函数和自定义表达式保持待核对。已使用的 `Object.freeze` 通过语法读取参数，扫描过程调用原注册函数的次数为零。普通查询退出0，`--check` 遇到 `issues`、`partial` 或 `notPresent` 退出1，用法/读取失败退出2。`--json` 的标准输出为一份 JSON。源码索引的TypeScript工具是开发依赖，使用包含开发依赖的源码环境运行。
 
+## 用 doctor 核对交付候选
+
+在按锁文件准备了开发依赖（含 TypeScript）的底座工作区，先构建 `@rental-os/core-contracts`。对已生成清单和接口片段的交付目录运行以下命令。使用 workspace 的 `zelo-core doctor` 和直接运行 `node packages/core-contracts/dist/doctor.js` 等价。
+
+```sh
+zelo-core doctor <Core交付目录> --json
+zelo-core doctor <Core交付目录> --scope ai --host <宿主版本.json> --provider <提供方目录>
+zelo-core doctor <Core交付目录> --baseline <原发行清单.json>
+```
+
+默认 `all` 从清单入口检查导出、迁移、动作权限与原键、OpenAPI、管理端和 AI。`--scope server`、`--scope gui`（也接受 `--scope=ui`）和 `--scope ai` 只查对应范围，局部通过不能作交付凭据。迁移基线须为同一 Core 已发布的原清单；历史按原顺序和摘要核对。每次重读输入，不执行包内业务模块。静态声明无法证明当前用户的对象读权、原事务并发结果、实际页面表现或工具可执行。
+
+| 组合选择 | 缺少外部提供方时的判断 |
+| --- | --- |
+| 省略宿主和提供方 | 单包检查。保留外部引用并报告未核范围。 |
+| 指定宿主，或显式给出提供方目录（包括 API 传入空数组） | 逐项核对模板。缺必需角色阻止该组合交付；只缺可选角色会标明依赖它的模板不可用，独立业务仍可交付。 |
+
+宿主版本 JSON 只声明版本和能力，不自动发现其他包。每个提供方单独传一次 `--provider`。有宿主时也核其兼容范围。提供方已登记而角色版本、摘要、受众或成果交接不符时，即使引用可选也报错。旧包未声明协作时不要求补角色，不从单助手声明推定委托权。
+
+从 [Node 开发工具出口](src/doctor.ts) `@rental-os/core-contracts/doctor` 调用 `diagnoseCore(directory, { host, providers })`，或直接对待交付的文件集合调用 `verifyCoreDelivery(directory, files, host, providers)`。后者重新检查本次归档材料，缺源码时不会用目录中的其他文件补齐。终端、`renderDoctorReport(report)` 和 JSON 共用 [诊断结果](src/doctor-report.ts)，记录规则和合同版本、所读文件摘要、定位、修复建议与未核项。诊断命令退出码：0 通过（可含建议）；1 强制错误或缺必需证据；2 参数、输入或检查器失败。
+
 ## 先检查一个 Core 包
 
 在已按仓库锁文件准备依赖的工程根目录运行，PowerShell 与 Bash 用法相同。
@@ -809,11 +830,13 @@ Node专用出口 `@rental-os/core-contracts/archive` 提供 `createCoreArchive(f
 将清单中的入口、迁移和资源，以及README/LICENSE/CORE_GUIDE.md放在一个固定的Core交付目录。源文件、依赖声明及其他构建材料需要随包交付时，在清单`assets`显式列出；打包只读取声明集合，不扫描整个工作区。
 
 ```sh
-node packages/core-contracts/dist/pack.js <Core交付目录> <新包路径.tgz> [宿主版本JSON]
+node packages/core-contracts/dist/pack.js <Core交付目录> <新包路径.tgz> [宿主版本JSON] [--provider 提供方目录]
 node packages/core-contracts/dist/prepare-install.js <Core包.tgz> <SHA256> <既有独占待部署根目录> <宿主版本JSON>
 ```
 
 输出包的父目录和待部署根目录须由部署者预先选定并存在，均使用不经过链接的普通目录。第一条命令拒绝覆盖已有包，输出JSON中的`sha256`用于第二条命令；第二条先检查整个压缩包、同一清单/文件/API规范及宿主兼容，全部通过后才写待部署目录。包不允许夹带未声明文件，不执行包内源码或安装脚本。
+
+通用打包命令和新模板的 `pack:core` 在写入前执行完整诊断，结果随包摘要的 `doctor` 字段返回。通用命令可按上述组合选择传入宿主与多个提供方，模板默认单包检查。原目录检查与已发布归档的安装核对继续使用原入口。
 
 正式包的子路径类型同时通过exports/typesVersions提供，当前Node/CommonJS构建和NodeNext消费都从发布元数据定位，不使用深层源码别名。Node文件系统/归档接点仅从对应子路径导入，公共运行入口仍不加载这些开发工具。
 

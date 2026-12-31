@@ -96,7 +96,7 @@ function platformMaterials(workspace: string, source: CoreScaffoldOptions["platf
     .passthrough().parse(JSON.parse(readPinned("package-lock.json").toString("utf8")));
   const dependencies: Record<string, string> = {}, devDependencies: Record<string, string> = {};
   const manifest = JSON.parse(readPinned("packages/core-contracts/package.json").toString("utf8"));
-  for (const name of blueprint ? ["blueprint"] : ["blueprint", "resource", "server-sdk"]) {
+  for (const name of blueprint ? ["blueprint"] : ["blueprint", "resource", "server-sdk", "doctor"]) {
     const entry = manifest.exports?.["./" + name];
     if (entry?.default !== "./dist/" + name + ".js" || entry.types !== "./dist/" + name + ".d.ts"
         || !manifest.typesVersions?.["*"]?.[name]?.includes("dist/" + name + ".d.ts"))

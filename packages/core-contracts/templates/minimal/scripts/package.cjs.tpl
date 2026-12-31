@@ -4,7 +4,8 @@ const path = require('node:path');
 const { createHash } = require('node:crypto');
 const { execFileSync } = require('node:child_process');
 const { CoreSourceSchema, renderCoreGuide } = require('@rental-os/core-contracts');
-const { corePackageFiles, inspectCorePackageFiles } = require('@rental-os/core-contracts/package');
+const { corePackageFiles } = require('@rental-os/core-contracts/package');
+const { verifyCoreDelivery, CoreDeliveryError } = require('@rental-os/core-contracts/doctor');
 const { createCoreArchive, CORE_ARCHIVE_LIMITS } = require('@rental-os/core-contracts/archive');
 const root = path.resolve(__dirname, '..');
 function ordinaryDirectory(directory) {
@@ -47,8 +48,7 @@ try {
     ['CORE_GUIDE.md', Buffer.from(renderCoreGuide(manifest, guide.toString('utf8'), platformSource))]
   ]);
   for (const file of corePackageFiles(manifest)) if (!files.has(file)) files.set(file, read(path.join(root, file)));
-  const checked = inspectCorePackageFiles(files);
-  if (!checked.ok) throw new Error(checked.issues.map(issue => `${issue.file}:${issue.field || ''} ${issue.message}`).join('\n'));
+  const doctor = verifyCoreDelivery(root, files);
   const pack = createCoreArchive(files), output = path.resolve(args[3]);
   if (!output.endsWith('.tgz')) throw new Error('输出使用新的 .tgz 文件');
   ordinaryDirectory(path.dirname(output));
@@ -58,5 +58,8 @@ try {
     try { fs.writeFileSync(fd, pack.bytes); } finally { fs.closeSync(fd); }
   } catch (error) { if (created) fs.unlinkSync(output); throw error; }
   process.stdout.write(JSON.stringify({ status: 'packed', coreId: manifest.id, version: manifest.version, file: output,
-    sha256: pack.sha256, files: files.size, scope: 'package-static' }) + '\n');
-} catch (error) { console.error(error instanceof Error ? error.message : 'Core 打包失败'); process.exitCode = 1; }
+    sha256: pack.sha256, files: files.size, scope: 'package-static', doctor }) + '\n');
+} catch (error) {
+  console.error(error instanceof CoreDeliveryError ? error.message : 'Core 打包失败，请核对固定源码、同版手册、构建产物与新包路径');
+  process.exitCode = 1;
+}
