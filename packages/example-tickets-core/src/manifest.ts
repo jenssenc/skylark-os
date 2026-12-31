@@ -52,7 +52,7 @@ export function createTicketsManifest(source: CoreManifest["source"], options: {
       ...["index", "contracts", "service", "server", "manifest", "postgres", "http", "nest", "openapi", "metadata", "package", "platform-host", "ai-status", "ai-http"].map(name => `dist/${name}.d.ts`),
       ...(options.ai ? ["index", "tickets-application", "tickets-authority", "tickets-approval", "tickets-publication", "tickets-plan",
         "tickets-runner", "tickets-results", "tickets-evidence", "tickets-start", "tickets-http", "tickets-diagnostics", "tickets-collaboration",
-        "tickets-collaboration-sources", "tickets-collaboration-task"].flatMap(name =>
+        "tickets-collaboration-sources", "tickets-collaboration-task", "tickets-collaboration-scope"].flatMap(name =>
         [...(name === "index" ? [] : [`dist-ai/${name}.mjs`]), `dist-ai/${name}.d.mts`]) : []),
       ...(options.mcp ? ["index-mcp", "tickets-reads", "tickets-mcp-tenant", "tickets-mcp-read-host", "tickets-mcp-data", "tickets-mcp-application", "tickets-mcp-http", "tickets-mcp-clients", "tickets-mcp-sql"].flatMap(name =>
         [...(name === "index-mcp" ? [] : [`dist-mcp/${name}.mjs`]), `dist-mcp/${name}.d.mts`]) : [])]

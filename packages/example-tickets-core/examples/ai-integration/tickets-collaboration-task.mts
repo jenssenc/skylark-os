@@ -1,38 +1,28 @@
 /** 工单双角色原交办参加者。业务依据沿 Core，Task/Run、计划和原号沿公共服务；
  * 不建立执行账、不发模型请求，不将创建或两次快查当作岗位成果。 */
 import { randomUUID } from 'node:crypto';
-import { z } from 'zod';
 import type { Prisma, PrismaClient } from '@prisma/client';
-import type { AiExecutionContext } from '@rental-os/platform-contracts/ai-gateway';
 import { AI_COLLABORATION_PLAN_V2 } from '@rental-os/platform-contracts/ai-collaboration';
 import { requestFingerprint as hash } from '@rental-os/platform-contracts/request-fingerprint';
 import { createPublicTenantTaskAuthority } from '@rental-os/ai-native-server/public-tenant-task-authority';
-import { createPublicAiTaskPersistence, type AiTaskCreationAuthority, type AiTaskRepositoryOperation } from '@rental-os/ai-native-server/task-persistence';
-import { createAiTaskTransactionBoundary, type AiTaskTransactionReference } from '@rental-os/ai-native-server/task-transactions';
-import { createInstalledAiCollaborationPersistence, bindPublicAiCollaborationTaskCreation,
-  type AiCollaborationSourceManifest } from '@rental-os/ai-native-server/collaboration-persistence';
-import { installedAiCollaboration, identifyAiCollaborationCreation, aiCollaborationTemplateIdentity, verifyAiCollaborationPlanHistory,
-  type AiCollaborationBinding, type AiInstalledCollaborationPlan } from '@rental-os/ai-native-server/collaboration-plan';
-import { readInstalledAiCollaborationForMemberOn } from '@rental-os/ai-native-server/collaboration-settings';
+import { createPublicAiTaskPersistence, type AiTaskCreationAuthority } from '@rental-os/ai-native-server/task-persistence';
+import { createAiTaskTransactionBoundary } from '@rental-os/ai-native-server/task-transactions';
+import { createInstalledAiCollaborationPersistence, bindPublicAiCollaborationTaskCreation, aiCollaborationWorkerWakeup } from '@rental-os/ai-native-server/collaboration-persistence';
+import { identifyAiCollaborationCreation, type AiInstalledCollaborationPlan } from '@rental-os/ai-native-server/collaboration-plan';
 import { aiTaskAccessFromContext } from '@rental-os/ai-native-server/task-observation';
 import { TicketsAiAuthority, TicketsAiSceneError, TicketsAiUnknownError, TICKETS_AI_TRANSACTION,
   TICKETS_AI_RETENTION_MS, ticketsAiPrincipal, type TicketsBoundAuthority } from './tickets-authority.mjs';
-import { ticketsReadCollaborationContract } from './tickets-collaboration.mjs';
-import { TicketsCollaborationBasisSchema, createTicketsCollaborationBasisReader, createTicketsReadCollaborationSources } from './tickets-collaboration-sources.mjs';
+import { createTicketsReadCollaborationScope, TICKETS_COLLABORATION_PERMISSION as permission, TICKETS_COLLABORATION_OPERATIONS as operations,
+  isTicketsCollaborationWork, ticketsCollaborationNodeInputRef, type TicketsReadCollaborationInstallation } from './tickets-collaboration-scope.mjs';
+export type { TicketsReadCollaborationInstallation } from './tickets-collaboration-scope.mjs';
 
 type Tx = Prisma.TransactionClient;
 type SceneInput = Parameters<typeof createPublicTenantTaskAuthority>[0];
-type MemberRead = Parameters<typeof readInstalledAiCollaborationForMemberOn>[1]['readCollaborationRoleRestrictions'];
-const permission = 'example-tickets:ticket:read';
-const operations: readonly AiTaskRepositoryOperation[] = ['read_metadata', 'read_step_terminal', 'read_events',
-  'claim_run', 'claim_recovery_run', 'release_run', 'transition_task'];
-const work = new Set<AiTaskRepositoryOperation>(['claim_run', 'transition_task']);
 const denied = () => new TicketsAiSceneError('permission_denied', 'AI_ACCESS_DENIED');
 const changed = () => new TicketsAiSceneError('basis_changed', 'AI_REVISION_CONFLICT');
 const unavailable = () => new TicketsAiSceneError('original_evidence_unavailable');
-
-export type TicketsReadCollaborationInstallation = Readonly<{ binding: AiCollaborationBinding;
-  readCollaborationRoleRestrictions: MemberRead }>;
+const nodeDispatch = aiCollaborationWorkerWakeup.omit({ scopeId: true, tenantId: true, taskId: true, dispatchKey: true, expectedFence: true });
+type NodeDispatch = ReturnType<typeof nodeDispatch.parse>;
 
 /** 安装引用只由宿主原 catalogue 提供。每个请求另绑定签名身份和当前成员；
  * 停新后的 original 不读取新配置，不重新准备输入或创建 Task。 */
@@ -40,172 +30,55 @@ export async function bindTicketsReadCollaborationTask(input: { database: Prisma
   installation: TicketsReadCollaborationInstallation; auth: SceneInput['auth']; principals: SceneInput['principals'];
   readCollaborationMemberOn: SceneInput['readCollaborationMemberOn']; assertDataAvailable: SceneInput['assertDataAvailable'];
   request: Parameters<ReturnType<typeof createPublicTenantTaskAuthority>['bind']>[0]; signal: AbortSignal }) {
-  const { database: db, scene, installation: { binding, readCollaborationRoleRestrictions } } = input;
-  const contract = ticketsReadCollaborationContract(binding), identity = aiCollaborationTemplateIdentity(binding);
-  const selected = installedAiCollaboration(binding), transactions = createAiTaskTransactionBoundary<Tx>();
-  const payloadSchema = z.object({ version: z.literal('example-tickets-collaboration-1'),
-    command: contract.inputs.create, basis: TicketsCollaborationBasisSchema }).strict();
-  type Payload = z.infer<typeof payloadSchema>;
+  const { database: db, scene, installation: { binding } } = input;
+  const transactions = createAiTaskTransactionBoundary<Tx>();
   const transaction = <T,>(consume: (tx: Tx) => Promise<T>) => db.$transaction(consume, TICKETS_AI_TRANSACTION);
-  const ownerFields = (who: Awaited<ReturnType<TicketsAiAuthority['owner']>>) => ({ scopeId: who.scopeId,
-    ownerKind: 'USER' as const, audience: 'OPERATOR' as const, ownerId: who.actorId });
-
-  async function sourceOn(tx: Tx, context: AiExecutionContext, inputRef: string) {
-    const who = await scene.owner(tx, context);
-    const row = await tx.aiTaskOriginalRequest.findFirst({ where: { ...ownerFields(who), id: inputRef,
-      sceneCode: identity.id, sceneVersion: String(identity.version) } });
-    if (!row || row.id !== inputRef || row.scopeId !== who.scopeId || row.ownerId !== who.actorId || row.ownerKind !== 'USER'
-      || row.audience !== 'OPERATOR' || row.sceneCode !== identity.id || row.sceneVersion !== String(identity.version)
-      || row.contractVersion !== 'example-tickets-collaboration-1' || row.status !== 'STORED' || row.erasedAt !== null
-      || row.revision !== 1 || row.previousRequestId !== null) throw unavailable();
-    const payload = payloadSchema.parse(row.payload);
-    if (hash(payload) !== row.contentHash || hash(payload.basis.principal) !== hash(who.principal)
-      || payload.command.operationId !== row.requestKey || payload.command.configurationRevision !== row.policyRevision
-      || payload.command.source.ticketId !== payload.basis.command.ticketId
-      || payload.command.source.originalOperationId !== payload.basis.command.operationId
-      || payload.command.source.expectedRevision !== payload.basis.current.revision) throw unavailable();
-    return { who, row, payload };
-  }
-  async function taskOn(tx: Tx, context: AiExecutionContext, taskId: string) {
-    const access = aiTaskAccessFromContext(context, taskId, scene.clock());
-    const row = await tx.aiTask.findFirst({ where: { ...access.where, id: taskId, archivedAt: null,
-      sceneCode: identity.id, sceneVersion: String(identity.version) } });
-    if (!row?.inputRef || row.sceneCode !== identity.id || row.sceneVersion !== String(identity.version)
-      || row.id !== taskId || row.ownerKind !== 'USER' || row.audience !== 'OPERATOR' || row.inputRevision !== 1) throw denied();
-    const original = await sourceOn(tx, context, row.inputRef);
-    if (row.scopeId !== original.who.scopeId || row.ownerId !== original.who.actorId || row.inputHash !== original.row.contentHash
-      || row.creationKey !== identifyAiCollaborationCreation({ tenantId: original.who.principal.tenantId,
-        ownerId: row.ownerId, scopeId: row.scopeId, inputHash: row.inputHash, mode: 'multi',
-        operationKey: original.payload.command.operationId }, binding).creationKey) throw unavailable();
-    return { ...original, task: row };
-  }
   let bound: TicketsBoundAuthority;
-  const basis = createTicketsCollaborationBasisReader({ tickets: scene.tickets,
-    authority: { principalOn: tx => bound.principalOn(tx) }, signal: input.signal, clock: scene.clock });
-  const originalReadOn = async (tx: Tx, context: AiExecutionContext, original: Awaited<ReturnType<typeof sourceOn>>) => {
-    if (original.row.createdAt.getTime() + TICKETS_AI_RETENTION_MS <= scene.clock().getTime()) throw unavailable();
-    await basis.verifyOriginalOn(tx, context, original.payload.basis, 'readReceipt');
-  };
-  async function currentOn(tx: Tx, context: AiExecutionContext, original?: Awaited<ReturnType<typeof sourceOn>>) {
-    if (typeof input.readCollaborationMemberOn !== 'function') throw new TicketsAiSceneError('authority_unavailable');
-    const member = await readInstalledAiCollaborationForMemberOn(tx, { binding, authority: bound, readCollaborationRoleRestrictions, clock: scene.clock });
-    if (!member || member.nodes.length !== selected.nodes.length || hash(member.reference) !== hash(binding.reference)) throw denied();
-    await scene.entitlement(tx, ticketsAiPrincipal(context).tenantId);
-    if (original) {
-      if (original.row.creationClosedAt || original.row.expiresAt <= scene.clock()
-        || member.configurationRevision !== original.row.policyRevision
-        || member.configurationRevision !== original.payload.command.configurationRevision) throw changed();
-      await basis.assertOn(tx, context, original.payload.basis);
-    }
-    return member;
-  }
+  const scope = createTicketsReadCollaborationScope({ scene, installation: input.installation, signal: input.signal,
+    authority: { principalOn: tx => bound.principalOn(tx) }, readCollaborationMemberOn: input.readCollaborationMemberOn });
+  const { contract, identity, selected, payloadSchema, ownerFields, basis, sourceOn, inputOn, taskOn, originalReadOn,
+    currentOn, historyOn, prepared, sources } = scope;
   bound = await createPublicTenantTaskAuthority({ db, auth: input.auth, principals: input.principals, clock: scene.clock,
     readCollaborationMemberOn: input.readCollaborationMemberOn, creationPermission: permission,
     entryPermission: operation => operations.includes(operation) ? permission : undefined, assertDataAvailable: input.assertDataAvailable,
-    async assertTaskAction(_reader, context, taskId, operation, native) {
-      const check = async (tx: Tx) => {
-        const original = await taskOn(tx, context, taskId);
-        if (work.has(operation)) await currentOn(tx, context, original);
-        else await originalReadOn(tx, context, original);
-      };
-      return native ? check(native) : transaction(check);
-    },
-    async assertReference(tx, context, reference: AiTaskTransactionReference) {
-      if (reference.kind === 'creation') {
-        if (reference.sceneCode !== identity.id) throw denied();
-        await currentOn(tx, context, await sourceOn(tx, context, reference.inputRef));
-      } else if (reference.kind === 'task' || reference.kind === 'task_control') {
-        await originalReadOn(tx, context, await taskOn(tx, context, reference.taskId));
-      } else throw denied();
-    } }).bind(input.request, input.signal);
-  const prepared = new Map<string, { basis: Payload['basis']; manifest: AiCollaborationSourceManifest }>();
-  async function historyOn(tx: Tx, context: AiExecutionContext, taskId: string) {
-    const original = await taskOn(tx, context, taskId);
-    const root = await tx.aiCollaboration.findUnique({ where: { scopeId_rootTaskId: { scopeId: original.who.scopeId, rootTaskId: taskId } } });
-    if (!root || root.templateId !== identity.id || root.templateVersion !== identity.version) throw unavailable();
-    const plans = await tx.aiCollaborationPlan.findMany({ where: { scopeId: root.scopeId, collaborationId: root.id },
-      orderBy: { revision: 'asc' }, take: identity.limits.revisions + 1, include: { nodes: true } });
-    const dispatches = await tx.aiCollaborationDispatch.findMany({ where: { scopeId: root.scopeId, collaborationId: root.id }, take: identity.limits.nodes + 1 });
-    const history = verifyAiCollaborationPlanHistory({ root, task: original.task, saved: { plans, dispatches } });
-    if (history.plan.contractVersion !== AI_COLLABORATION_PLAN_V2) throw unavailable();
-    return { ...original, root, plans, dispatches, plan: history.plan };
-  }
-  async function parentsOn(tx: Tx, history: Awaited<ReturnType<typeof historyOn>>, plan: AiInstalledCollaborationPlan, nodeId: string) {
-    const node = plan.nodes.find(node => node.nodeId === nodeId);
-    if (!node) throw unavailable();
-    const parents: AiCollaborationSourceManifest['parents'] = [];
-    for (const dependency of node.dependsOn) {
-      const dispatch = history.dispatches.find(dispatch => dispatch.nodeId === dependency);
-      const parent = plan.nodes.find(node => node.nodeId === dependency), role = selected.nodes.find(slot => slot.id === parent?.role);
-      if (!dispatch || !parent || !role) throw unavailable();
-      const artifacts = await tx.aiTaskResultArtifact.findMany({ where: { scopeId: history.who.scopeId, taskId: dispatch.taskId,
-        outcome: 'SUCCEEDED', completeMeasurement: true, step: { status: 'SUCCEEDED' } }, take: 2 });
-      const artifact = artifacts[0];
-      if (!artifact || artifacts.length !== 1 || hash(artifact.payload) !== artifact.contentHash) throw unavailable();
-      parents.push({ nodeId: parent.nodeId, taskId: dispatch.taskId, resultId: artifact.id, inputHash: dispatch.inputHash,
-        contentHash: artifact.contentHash, output: { coreId: role.reference.coreId, id: role.role.output.id,
-          version: role.role.output.version, digest: role.role.output.digest } });
-    }
-    return parents;
-  }
-  const sources = createTicketsReadCollaborationSources({ binding, basis, authority: bound, originals: { async readOn(tx, subject, expected) {
-    const context = await bound.principalOn(tx), original = await taskOn(tx, context, subject.collaborationId);
-    if (subject.scopeId !== original.who.scopeId || subject.ownerId !== original.who.actorId) throw denied();
-    const cached = expected ? prepared.get(expected.inputHash) : [...prepared.values()].find(item => item.manifest.collaborationId === subject.collaborationId
-      && item.manifest.nodeId === subject.nodeId && item.manifest.scopeId === subject.scopeId);
-    if (cached) {
-      if (hash(cached.basis) !== hash(original.payload.basis)) throw changed();
-      return structuredClone(cached);
-    }
-    const history = await historyOn(tx, context, subject.collaborationId);
-    for (const saved of history.plans) {
-      const node = saved.nodes.find(node => node.nodeId === subject.nodeId && (!expected
-        || node.inputRevision === expected.inputRevision && node.inputHash === expected.inputHash));
-      if (!node) continue;
-      const rebuilt = verifyAiCollaborationPlanHistory({ root: { ...history.root, planRevision: saved.revision }, task: history.task,
-        saved: { plans: history.plans.filter(item => item.revision <= saved.revision),
-          dispatches: history.dispatches.filter(item => item.planRevision <= saved.revision) } }).plan;
-      if (rebuilt.contractVersion !== AI_COLLABORATION_PLAN_V2) throw unavailable();
-      const plan = rebuilt;
-      const material = sources.prepareInput({ scopeId: subject.scopeId, goalHash: original.row.contentHash,
-        basis: original.payload.basis, plan, nodeId: subject.nodeId, parents: await parentsOn(tx, history, plan, subject.nodeId) });
-      if (material.manifest && material.input.inputHash === node.inputHash) return { basis: original.payload.basis, manifest: material.manifest };
-    }
-    throw unavailable();
-  } } });
+    assertTaskAction: scope.assertTaskAction, assertReference: scope.assertReference }).bind(input.request, input.signal);
   const collaboration = createInstalledAiCollaborationPersistence({ db, binding, authority: bound, transactions,
-    sources: sources.ports, clock: scene.clock, assertDataAvailable: input.assertDataAvailable, async assertNodeInput(tx, row) {
-      const context = await bound.principalOn(tx);
-      await originalReadOn(tx, context, await taskOn(tx, context, row.rootTaskId));
-    } });
+    sources: sources.ports, clock: scene.clock, assertDataAvailable: input.assertDataAvailable, assertNodeInput: scope.assertNodeInput });
   const resolve = (live: boolean) => async (sceneCode: string, inputRef: string, native?: Tx) => {
     if (sceneCode !== identity.id) throw denied();
     const read = async (tx: Tx) => {
-      const context = await bound.principalOn(tx), original = await sourceOn(tx, context, inputRef);
+      const context = await bound.principalOn(tx), original = await inputOn(tx, context, inputRef);
       if (live) await currentOn(tx, context, original); else await originalReadOn(tx, context, original);
       return { context, sceneCode: identity.id, sceneVersion: String(identity.version),
-        inputRef: original.row.id, inputRevision: original.row.revision, inputHash: original.row.contentHash };
+        ...original.input };
     };
     return native ? read(native) : transaction(read);
   };
   const originalCreation: AiTaskCreationAuthority = { async resolve(...args) {
     return { ...await resolve(true)(...args), creationAllowed: true };
   }, async assertCreationOpen(tx, command, grant) {
-    const original = await sourceOn(tx, grant.context, command.inputRef);
+    const original = await inputOn(tx, grant.context, command.inputRef);
     await tx.$queryRaw`SELECT "id" FROM "ai_task_original_requests" WHERE "scopeId" = ${original.who.scopeId} AND "id" = ${original.row.id} FOR UPDATE`;
-    const current = await sourceOn(tx, grant.context, command.inputRef);
-    if (current.row.contentHash !== grant.inputHash || current.row.contentHash !== original.row.contentHash) throw changed();
+    const current = await inputOn(tx, grant.context, command.inputRef);
+    if (current.input.inputHash !== grant.inputHash || current.input.inputRevision !== grant.inputRevision
+      || current.row.contentHash !== original.row.contentHash) throw changed();
     await currentOn(tx, grant.context, current);
   }, async registerActions(tx, created) {
-    const context = await bound.principalOn(tx), original = await sourceOn(tx, context, created.inputRef);
+    const context = await bound.principalOn(tx), original = await inputOn(tx, context, created.inputRef);
     if (created.scopeId !== original.who.scopeId) throw denied();
     const inserted = await tx.aiTaskActionPolicy.createMany({ data: operations.map(operation => ({ scopeId: created.scopeId, taskId: created.taskId,
-      operation, revision: 1, requiredPermissions: [permission], expiresAt: work.has(operation) ? original.row.expiresAt
+      operation, revision: 1, requiredPermissions: [permission], expiresAt: isTicketsCollaborationWork(operation) ? original.row.expiresAt
         : new Date(original.row.createdAt.getTime() + TICKETS_AI_RETENTION_MS) })) });
     if (inserted.count !== operations.length) throw unavailable();
   } };
-  const creation = bindPublicAiCollaborationTaskCreation({ original: originalCreation, collaboration, async select(tx, inputRef) {
-    const context = await bound.principalOn(tx), original = await sourceOn(tx, context, inputRef);
+  const creationFor = (dispatch?: NodeDispatch) => bindPublicAiCollaborationTaskCreation({ original: originalCreation, collaboration, async select(tx, inputRef) {
+    const context = await bound.principalOn(tx), original = await inputOn(tx, context, inputRef);
+    if (original.node) {
+      if (!dispatch || dispatch.collaborationId !== original.history.root.id || dispatch.nodeId !== original.node.nodeId
+        || dispatch.expectedRevision !== original.history.root.revision || dispatch.planRevision !== original.history.root.planRevision) throw changed();
+      return { kind: 'node' as const, command: structuredClone(dispatch) };
+    }
+    if (dispatch) throw denied();
     return { kind: 'root' as const, command: { operationKey: original.payload.command.operationId, mode: 'multi' as const,
       policyRevision: original.row.policyRevision, policyDeadline: original.row.expiresAt }, initialPlan: {
       proposal: { contractVersion: AI_COLLABORATION_PLAN_V2, expectedRevision: 0, nodes: selected.nodes.map(node => ({ role: node.id, generation: 1 })) },
@@ -218,8 +91,9 @@ export async function bindTicketsReadCollaborationTask(input: { database: Prisma
         }));
       } } };
   } });
-  const tasks = createPublicAiTaskPersistence({ db, actions: bound.actions, transactions, creation,
+  const tasksFor = (dispatch?: NodeDispatch) => createPublicAiTaskPersistence({ db, actions: bound.actions, transactions, creation: creationFor(dispatch),
     creationReceipt: { resolve: resolve(false) }, resultSources: collaboration.sources.resultSources, clock: scene.clock });
+  const tasks = tasksFor();
   const locator = (original: Awaited<ReturnType<typeof sourceOn>>) => ({ inputRef: original.row.id, sceneCode: identity.id,
     creationKey: identifyAiCollaborationCreation({ tenantId: original.who.principal.tenantId, ownerId: original.who.actorId,
       scopeId: original.who.scopeId, mode: 'multi', inputHash: original.row.contentHash, operationKey: original.payload.command.operationId }, binding).creationKey });
@@ -245,6 +119,75 @@ export async function bindTicketsReadCollaborationTask(input: { database: Prisma
     bound.assertCurrent(); scene.active(); return result;
   }
   return Object.freeze({ contract, bound, tasks, collaboration,
+    /** 仅供宿主原调度参加者。没有 HTTP 创建子任务入口，没有第二份原请求或执行账。
+     * 创建、动作政策、Run 和原派发由公共 Task 的同一个 Native 提交。重放只观察原号。 */
+    async registerNode(value: unknown) {
+      const command = nodeDispatch.parse(value);
+      const before = await transaction(async tx => {
+        const context = await bound.principalOn(tx), history = await historyOn(tx, context, command.collaborationId);
+        await originalReadOn(tx, context, history); return history;
+      });
+      const node = before.plan.nodes.find(item => item.nodeId === command.nodeId);
+      if (!node) throw denied();
+      const observeDispatch = async () => transaction(async tx => {
+        const context = await bound.principalOn(tx), history = await historyOn(tx, context, command.collaborationId);
+        await originalReadOn(tx, context, history);
+        const dispatch = history.dispatches.find(item => item.nodeId === node.nodeId);
+        if (!dispatch || dispatch.dispatchKey !== node.dispatchKey) throw unavailable();
+        const participant = await taskOn(tx, context, dispatch.taskId);
+        await originalReadOn(tx, context, participant);
+        return { history, dispatch };
+      });
+      const previous = before.dispatches.find(item => item.nodeId === node.nodeId);
+      if (previous) {
+        const original = await observeDispatch();
+        return { state: 'observed' as const, taskId: original.dispatch.taskId, wakeup: null, retryable: false as const };
+      }
+      if (before.root.revision !== command.expectedRevision || before.root.planRevision !== command.planRevision) throw changed();
+      try {
+        let replayed: boolean;
+        if (node.nodeId === 'coordinator:1') {
+          const registered = await transactions.withAiTaskTransactionAuthority(bound.transaction, () => transaction(tx =>
+            transactions.withAiTaskTransaction(tx, { kind: 'task_control', taskId: before.root.rootTaskId }, () =>
+              collaboration.registerDispatchOn(tx, { ...command, taskId: before.root.rootTaskId }))));
+          replayed = registered.replayed;
+        } else {
+          const inputRef = ticketsCollaborationNodeInputRef(before.root.rootTaskId, node.nodeId);
+          const registered = await tasksFor(command).create(bound.transaction, { inputRef, sceneCode: identity.id, creationKey: node.taskKey });
+          replayed = registered.replayed;
+        }
+        const { history, dispatch } = await observeDispatch();
+        // 原应答重放、竞争后的旧号或已经换过租约都不能产生第二次自动执行。
+        if (replayed || dispatch.fence !== 1n || dispatch.holderId !== command.holderId
+          || history.root.revision !== command.expectedRevision + 1 || history.root.planRevision !== command.planRevision
+          || dispatch.planRevision !== command.planRevision || dispatch.leaseExpiresAt <= scene.clock()
+          || dispatch.leaseExpiresAt.getTime() > command.leaseExpiresAt.getTime())
+          return { state: 'observed' as const, taskId: dispatch.taskId, wakeup: null, retryable: false as const };
+        return { state: 'registered' as const, taskId: dispatch.taskId, retryable: false as const,
+          wakeup: aiCollaborationWorkerWakeup.parse({ ...command, scopeId: history.who.scopeId, tenantId: history.who.principal.tenantId,
+            taskId: dispatch.taskId, dispatchKey: dispatch.dispatchKey, expectedRevision: history.root.revision,
+            planRevision: history.root.planRevision, expectedFence: String(dispatch.fence), leaseExpiresAt: dispatch.leaseExpiresAt }) };
+      } catch (error) { throw new TicketsAiUnknownError('registration', error); }
+    },
+    /** 公共原列表、事件投递的动作参加者；不复用 start/C05 的输入断言。 */
+    async readAction(taskId: string, operation: typeof operations[number], expected?: { taskId: string; revision: number; status: string }) {
+      if (operation !== 'read_metadata' && operation !== 'read_step_terminal' && operation !== 'read_events') throw denied();
+      return transactions.withAiTaskTransactionAuthority(bound.transaction, () => transaction(tx =>
+        transactions.withAiTaskTransaction(tx, { kind: 'task_control', taskId }, async () => {
+          const verify = async () => {
+            const context = await bound.actionOn(tx, taskId, operation), original = await taskOn(tx, context, taskId);
+            if (expected && (expected.taskId !== original.task.id || expected.revision !== original.task.revision
+              || expected.status !== original.task.status.toLowerCase())) throw changed();
+            await originalReadOn(tx, context, original);
+            return { context, original };
+          };
+          const before = await verify(), after = await verify();
+          const evidence = ({ task }: typeof before.original) => [task.id, task.revision, task.status, task.inputRef, task.inputRevision, task.inputHash, task.creationKey];
+          if (before.original.who.binding !== after.original.who.binding || hash(evidence(before.original)) !== hash(evidence(after.original))
+            || before.original.row.contentHash !== after.original.row.contentHash) throw changed();
+          return after.context;
+        })));
+    },
     async ownsTask(taskId: string) { return transaction(async tx => {
       const context = await bound.principalOn(tx), access = aiTaskAccessFromContext(context, taskId, scene.clock());
       const row = await tx.aiTask.findFirst({ where: { ...access.where, id: taskId }, select: { sceneCode: true, sceneVersion: true } });
@@ -285,8 +228,9 @@ export async function bindTicketsReadCollaborationTask(input: { database: Prisma
         nodes.push({ id, role, task: metadata, runId: runs[0].id, result });
       }
       const after = await snapshot();
-      if (hash([before.root, before.plan, before.dispatches, before.row.contentHash])
-        !== hash([after.root, after.plan, after.dispatches, after.row.contentHash]) || after.task.revision !== rootMetadata.revision) throw changed();
+      const evidence = (history: typeof before) => [history.root, history.plan,
+        history.dispatches.map(dispatch => ({ ...dispatch, fence: String(dispatch.fence) })), history.row.contentHash];
+      if (hash(evidence(before)) !== hash(evidence(after)) || after.task.revision !== rootMetadata.revision) throw changed();
       for (const node of nodes) if (node.task && hash(await tasks.readMetadata(node.task.taskId)) !== hash(node.task)) throw changed();
       for (const node of nodes) if (node.result?.output !== null && node.result) {
         const manifest = after.plan.nodes.find(item => item.role === node.id);
@@ -348,6 +292,6 @@ export async function bindTicketsReadCollaborationTask(input: { database: Prisma
       await scene.tickets.withTransaction(tx, service => service.assertOriginalTaskRead(ticketsAiPrincipal(context)));
       await bound.principalOn(tx);
     }); },
-    close() { prepared.clear(); bound.close(); },
+    close() { scope.clear(); bound.close(); },
   });
 }

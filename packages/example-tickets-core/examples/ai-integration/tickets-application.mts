@@ -115,6 +115,7 @@ export function createTicketsAiRequests(input: {
         transactions.withAiTaskTransaction(tx, { kind: "task_control", taskId },
           () => originalAuthority.actionOn(tx, taskId, operation)), TICKETS_AI_TRANSACTION)),
       readMetadataInTransaction: (taskId: string, tx: Tx) => originalAuthority.actionOn(tx, taskId, "read_metadata") } });
+    let collaborationObservation: Awaited<ReturnType<typeof collaboration>> | undefined;
     try {
       const tasks = createPublicAiTaskPersistence({ db, actions: bound.actions, transactions, clock, creation: scene.creation(bound),
         creationReceipt: { async resolve(sceneCode, inputRef) {
@@ -144,8 +145,12 @@ export function createTicketsAiRequests(input: {
       }, TICKETS_AI_TRANSACTION);
       // Task 所有权不等于业务对象可见权。观察入口在每次原 action 前后都核当前
       // 工单 ACL；不改变 Runner 的读口，也不把历史已持有的权限作为当前授权。
-      const observeTaskAction = (taskId: string, operation: AiTaskRepositoryOperation, expected?: AiTaskAttentionItem['task']) =>
-        transactions.withAiTaskTransactionAuthority(bound.transaction, () => db.$transaction(tx =>
+      const observeTaskAction = async (taskId: string, operation: AiTaskRepositoryOperation, expected?: AiTaskAttentionItem['task']) => {
+        if (collaborationContract) {
+          const current = collaborationObservation ??= await collaboration(request, signal);
+          if (await current.ownsTask(taskId)) return current.readAction(taskId, operation, expected);
+        }
+        return transactions.withAiTaskTransactionAuthority(bound.transaction, () => db.$transaction(tx =>
           transactions.withAiTaskTransaction(tx, { kind: "task_control", taskId }, async () => {
             const before = await bound.actionOn(tx, taskId, operation), task = await scene.task(tx, before, taskId);
             const checkRevision = (row: typeof task.row) => {
@@ -162,6 +167,7 @@ export function createTicketsAiRequests(input: {
             if (expected) checkRevision((await scene.task(tx, after, taskId)).row);
             return after;
           }), TICKETS_AI_TRANSACTION));
+      };
       const observation = createPublicTaskObservation({ db, clock, actions: { resolve: observeTaskAction }, list: originalListPrincipal,
         resultKind: code => code === TICKETS_START_TOOL.code ? "confirmation" : undefined });
       const listOriginalTasks = (query: AiTaskMetadataQueryDraft) => observation.list(query, { observePersistedMetadataPolicy: true });
@@ -424,7 +430,7 @@ export function createTicketsAiRequests(input: {
         throw error;
       }
       return result;
-    } finally { bound.close(); }
+    } finally { collaborationObservation?.close(); bound.close(); }
   } });
 }
 export type TicketsAiRequests = ReturnType<typeof createTicketsAiRequests>;
