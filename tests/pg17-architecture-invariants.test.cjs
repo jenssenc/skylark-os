@@ -298,9 +298,10 @@ test("§7.2.6 PgBouncer 事务池友好与反 2PC 门禁 + PG 17 SQL 缺陷反�
     ...walk(path.join(ROOT, "packages"), f => /\.(?:ts|mts)$/.test(f))
   ];
   const violations = [];
-  // 与分库演练中调用的原生成器配对；新增 DDL 来源必须显式进入核验。
+  // 登记分库演练的原生成器及同库试点的策略候选；新增 DDL 来源必须显式进入核验。
   const generated = new Map([
     ["packages/core-host/src/postgres-outbox.ts", "postgresCoreOutboxMigration"],
+    ["packages/core-host/src/postgres-tenant-policy.ts", "postgresTenantPolicyStatements"],
     ["packages/platform-core-host/src/platform-local-leases.ts", "postgresCoreLeaseWatermarkMigration"],
     ["packages/platform-server/src/modules/business-components/postgres.ts", "businessComponentsMigration"],
     ["packages/platform-core-host/src/platform-bridge-data.ts", "readPlatformBridgeMigration"]
