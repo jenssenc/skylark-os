@@ -10,6 +10,7 @@ import { createPostgresCoreManagement } from "@rental-os/core-host/postgres";
 import type { SystemUserRow } from "@rental-os/platform-contracts";
 import { PlatformPrincipalAuthority } from "@rental-os/platform-server/principal";
 import { hasEffectivePermission } from "@rental-os/platform-server/permission-match";
+import { previewMemberAssignment } from "./member-assignment-preview";
 
 function managementAllowed(user: SystemUserRow, receiptKind: CoreAccessReceipt["kind"]): boolean {
   if (receiptKind === "tenant_grant") return user.isSaasAdmin === true
@@ -32,14 +33,24 @@ export function composePlatformCoreManagement<Tx extends PlatformCoreTransaction
   const principals = new PlatformPrincipalAuthority<Tx>(input.users, Date.now, input.users.currentIdentity);
   const execution = createPostgresCoreManagement<Tx>(input.database, {
     async authorize(transaction, request) {
-      const lease = await principals.lock(transaction, request.actor, request.tenantId, request.targetMemberId, request.enabling);
+      const lease = await principals.lock(transaction, request.actor, request.tenantId, request.targetMemberId, request.enabling,
+        request.expectedPreview !== undefined);
       if (!managementAllowed(lease.user, request.kind)
         || request.kind === "member_assignment" && request.tenantId !== lease.principal.tenantId)
         throw new CoreAccessError("denied", "当前原平台账号缺少该Core管理权限");
       let mutation: { revalidate(): Promise<void> } | undefined;
+      const deployment = input.deploymentForTransaction?.(transaction);
       return { actor: lease.principal, tenantId: request.tenantId, canGrant: request.kind === "tenant_grant",
         canAssign: request.kind === "member_assignment", targetMemberId: request.targetMemberId,
-        deployment: input.deploymentForTransaction?.(transaction),
+        deployment,
+        async verifyMemberPreview(current, grant) {
+          if (!request.targetMemberId || !request.expectedPreview) throw new CoreAccessError("denied", "缺少成员分配预览");
+          const review = await previewMemberAssignment(transaction, input.users, deployment ?? input.deployment, lease.user, request.targetMemberId,
+            request.coreId, request.enabling ? "assigned" : "revoked", current, grant);
+          if (review.change === "ungrantable") throw new CoreAccessError("denied", "当前成员或业务范围不可授予");
+          if (review.change === "unchanged" || request.expectedPreview !== review.fingerprint)
+            throw new CoreAccessError("revision_conflict", "岗位或授权范围已变化，请重新预览");
+        },
         beforeMutation: precondition ? async () => {
           const current = await precondition(transaction, request);
           if (!current || typeof current.revalidate !== "function")

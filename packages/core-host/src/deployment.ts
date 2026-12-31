@@ -156,6 +156,7 @@ export function createCoreDeployedCatalogueFactory(input: CoreDeployedCatalogueD
       },
       availability: {
         requireRegistered,
+        memberManifest: coreId => structuredClone(registrations.get(coreId)?.manifest),
         ...(requireDataTarget ? { requireDataTarget } : {}),
         async requireAvailable(coreId, tenantId) {
           await requireRegistered(coreId);

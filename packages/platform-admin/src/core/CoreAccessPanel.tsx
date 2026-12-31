@@ -5,7 +5,7 @@ import { useQuery, useQueryClient, type QueryFilters } from "@tanstack/react-que
 import { Blocks, Box, Building2, ChevronDown, ChevronRight, ChevronUp, RefreshCw, Server, ShieldAlert, ShieldCheck, Truck, Users } from "lucide-react";
 import { ChangeCoreDeploymentAdmissionSchema, ChangeMemberCoreAssignmentSchema, ChangeTenantCoreGrantSchema,
   type ChangeMemberCoreAssignment, type ChangeTenantCoreGrant, type CoreDeploymentAdmissionState,
-  type CoreSessionContext, type MemberCoreAssignment, type TenantCoreGrant } from "@rental-os/core-contracts";
+  type CoreMemberAssignmentPreview, type CoreSessionContext, type MemberCoreAssignment, type TenantCoreGrant } from "@rental-os/core-contracts";
 import { useAdminSession, useAdminRuntime } from "../runtime";
 import { useLocale } from "../app/locale";
 import { QueryState } from "../components/QueryState";
@@ -119,11 +119,12 @@ function CoreAccessEditor(props: Panel) {
   const [original, setOriginalState] = useState(() => storedOperation(journalKey, props));
   const originalRef = useRef(original);
   const setOriginal = (value: Original | undefined) => { originalRef.current = value; setOriginalState(value); };
-  const [busy, setBusy] = useState(false), [failure, setFailure] = useState<"rejected" | "unknown" | "unavailable">();
+  const [busy, setBusy] = useState(false), [failure, setFailure] = useState<"rejected" | "unknown" | "unavailable" | "preview">();
   const [receipt, setReceipt] = useState<string>();
   const [refreshFailure, setRefreshFailure] = useState(false);
   const [blockersExpanded, setBlockersExpanded] = useState(false);
   const [grantReview, setGrantReview] = useState<{ revision: number; version?: string }>();
+  const [memberReview, setMemberReview] = useState<CoreMemberAssignmentPreview>();
   const removal = useQuery({
     queryKey: ["platform-core-removal", epoch, tenant?.tenantId, user?.id, props.core.id, JSON.stringify(query.data)],
     queryFn: async ({ signal }) => {
@@ -202,8 +203,13 @@ function CoreAccessEditor(props: Panel) {
     let command: Original;
     if (props.kind === "tenant") command = { kind: "tenant", input: { tenantId: props.tenant.id, coreId: props.core.id,
       state: enabling ? "enabled" : "disabled", expectedRevision: fact?.revision ?? 0, operationId: crypto.randomUUID() } };
-    else if (props.kind === "member") command = { kind: "member", input: { userId: props.member.id, coreId: props.core.id,
-      state: enabling ? "assigned" : "revoked", expectedRevision: fact?.revision ?? 0, operationId: crypto.randomUUID() } };
+    else if (props.kind === "member") {
+      if (!memberReview || reviewExpired || memberReview.change !== (enabling ? "add" : "remove"))
+        throw new Error(text("请重新预览本次分配", "Review this assignment again"));
+      command = { kind: "member", input: { userId: props.member.id, coreId: props.core.id,
+        state: memberReview.state, expectedRevision: memberReview.expectedRevision, operationId: crypto.randomUUID(),
+        expectedPreview: memberReview.fingerprint } };
+    }
     else command = { kind: "deployment", input: ChangeCoreDeploymentAdmissionSchema.parse({ coreId: props.core.id,
       state: enabling ? "accepting" : "stopped", expectedRevision: fact?.revision ?? 0, operationId: crypto.randomUUID() }) };
     // 发送前保存唯一原键；本机无法保存核对引用时不发送变更。
@@ -256,10 +262,32 @@ function CoreAccessEditor(props: Panel) {
     ? text(enabled ? "已开通" : fact ? "已停用" : "尚未开通", enabled ? "Enabled" : fact ? "Disabled" : "Not enabled")
     : text(enabled ? "已分配" : fact ? "已撤回" : "尚未分配", enabled ? "Assigned" : fact ? "Revoked" : "Not assigned");
   const disabled = busy || Boolean(original) || refreshFailure || query.isFetching || Boolean(query.error);
+  const reviewExpired = Boolean(memberReview && (memberReview.expectedRevision !== (fact?.revision ?? 0)
+    || props.core.version && memberReview.version !== props.core.version || memberReview.displayName !== target.name
+    || target.account && memberReview.account !== target.account || memberReview.change === "add" && !targetActive.current));
+  const preview = () => run("preview", async signal => {
+    if (disabled || props.kind !== "member" || originalRef.current) throw new Error("member_review_unavailable");
+    const state = enabled ? "revoked" : "assigned";
+    setFailure(undefined);
+    try {
+      const { preview: review } = await coreManagementApi.memberAssignment({ userId: target.id, coreId: props.core.id, preview: state }, signal);
+      controller();
+      if (!review || review.tenantId !== tenant?.tenantId || review.actorId !== user?.id || review.userId !== target.id
+        || review.coreId !== props.core.id || review.state !== state)
+        throw new Error("member_review_mismatch");
+      setMemberReview(review);
+    } catch (error) {
+      if (!signal.aborted && live.current) setFailure("preview");
+      throw error;
+    }
+  });
   const reviewChanged = Boolean(grantReview && (grantReview.revision !== (fact?.revision ?? 0)
     || grantReview.version !== props.core.version || enabled || !targetActive.current));
-  const failureMessage = failure === "rejected"
-    ? text("本次操作被拒绝，请核对当前状态和管理权限。", "The change was rejected. Check the current state and your management access.")
+  const failureMessage = failure === "preview"
+    ? text("未能读取分配预览，请检查当前权限后重试。", "Could not load the preview. Check your access and try again.")
+    : failure === "rejected" && props.kind === "member"
+    ? text("本次操作被拒绝，请核对岗位和管理权限后重新预览。", "The change was rejected. Check roles and permissions, then review again.")
+    : failure === "rejected" ? text("本次操作被拒绝，请核对当前状态和管理权限。", "The change was rejected. Check the current state and your management access.")
     : failure === "unavailable"
       ? text("尚未读到原操作收据，请保留核对编号并稍后再次核对。", "The original receipt is unavailable. Keep the reference and read it again later.")
       : failure === "unknown" ? text("未能确认本次操作结果，请核对原操作。", "The result is unconfirmed. Read the original operation.") : undefined;
@@ -283,19 +311,60 @@ function CoreAccessEditor(props: Panel) {
         tone="danger" disabled={disabled} onConfirm={() => change(false)} /> : null}
       {!enabled && <ActionButton label={text(fact ? "恢复新业务" : "登记开放准入", fact ? "Resume new business" : "Register open admission")}
         intent="confirm" disabled={disabled} onAction={() => change(true)} />}
-    </> : enabled
-      ? <ConfirmAction label={text(props.kind === "tenant" ? "停用 Core" : "撤回分配", props.kind === "tenant" ? "Disable Core" : "Revoke assignment")}
-        prompt={text(props.kind === "tenant" ? "停用后保留数据和配置，关闭该租户的普通业务使用。" : "撤回后该成员不能继续使用此 Core，原数据保留。",
-          props.kind === "tenant" ? "Data and configuration are retained. Ordinary use by this tenant will close." : "This member will lose Core access. Existing data is retained.")}
+    </> : props.kind === "member"
+      ? <ActionButton label={enabled ? text("预览撤回", "Review revocation") : text("预览分配", "Review assignment")}
+        intent="review" successLabel={text("已预览", "Preview loaded")} disabled={disabled} onAction={preview} />
+      : enabled
+      ? <ConfirmAction label={text("停用 Core", "Disable Core")}
+        prompt={text("停用后保留数据和配置，关闭该租户的普通业务使用。", "Data and configuration are retained. Ordinary use by this tenant will close.")}
         tone="danger" disabled={disabled} onConfirm={() => change(false)} />
-      : props.kind === "tenant"
-      ? <Button type="primary" disabled={disabled || !targetActive.current}
+      : <Button type="primary" disabled={disabled || !targetActive.current}
           onClick={() => setGrantReview({ revision: fact?.revision ?? 0, version: props.core.version })}>
           {text("开通 Core", "Enable Core")}
         </Button>
-      : <ActionButton label={text("分配 Core", "Assign Core")}
-        intent="confirm" disabled={disabled || !targetActive.current} onAction={() => change(true)} />
   ) : null;
+  const review = memberReview;
+  const close = () => { if (!busy) setMemberReview(undefined); };
+  const confirm = async (assign: boolean) => {
+    try { await change(assign); } finally { setMemberReview(undefined); }
+  };
+  const reason = review?.reason && {
+    self: text("不能为自己新增业务入口，请由其他有权管理员办理。", "Ask another authorized administrator to assign your own access."),
+    inactive: text("请先恢复成员账号。", "Restore this account first."),
+    restricted: text("请由企业管理员核对该成员的权限。", "Ask a tenant administrator to review this member."),
+    tenant_disabled: text("企业尚未开通这项业务。", "This business is not enabled for the tenant."),
+    not_ready: text("业务已停新或尚未就绪。", "New business is paused or not ready.")
+  }[review.reason];
+  const memberModal = review && <Modal open width={536} destroyOnHidden
+    title={text("核对成员分配", "Review member access")} onCancel={close} closable={!busy} keyboard={!busy} maskClosable={!busy}
+    footer={<>
+      <Button disabled={busy} onClick={close}>{text("关闭", "Close")}</Button>
+      {reviewExpired || review.change === "unchanged" ? <ActionButton label={text("重新读取", "Read again")}
+        intent="refresh" disabled={busy} onAction={async () => { close(); await retryRead(); }} />
+        : review.change === "remove" ? <ConfirmAction label={text("确认撤回", "Revoke access")} tone="danger" disabled={disabled}
+          prompt={text("该成员将失去业务入口，原业务记录保留。", "This member will lose access. Business records are retained.")}
+          onConfirm={() => confirm(false)} />
+        : review.change === "add" && <ActionButton intent="confirm" label={text("确认分配", "Confirm assignment")}
+          disabled={disabled} onAction={() => confirm(true)} />}
+    </>}>
+    {reviewExpired || query.error ? <Alert type="warning" title={text("成员或业务已变化，请重新核对。", "The member or business has changed. Review it again.")} />
+      : <>
+        <RecordFacts items={[
+          { key: "member", label: text("影响成员（1 人）", "Affected member (1)"), value: review.displayName + " · " + review.account },
+          { key: "business", label: text("业务", "Business"), value: props.core.name + " · " + review.version },
+          { key: "change", label: text("变更", "Change"), value: { add: text("增加入口", "Add access"), remove: text("撤销入口", "Remove access"),
+            unchanged: text("无变化", "No change"), ungrantable: text("不可授予", "Cannot assign") }[review.change] },
+          { key: "roles", label: text("当前角色", "Current roles"), value: review.roleNames.join("、") || "—" },
+          { key: "scope", label: text("角色数据范围", "Role data scope"), value: { all: text("全部", "All"), organization: text("所属组织", "Organization"),
+            store: text("所属门店", "Store"), own: text("本人", "Own records") }[review.dataScope] },
+          { key: "match", label: text("角色已匹配", "Role matches"), value: review.matchingPermissions.join("、") || "—" },
+          { key: "missing", label: text("角色未匹配", "Not matched"), value: review.missingPermissions.join("、") || "—" }
+        ]} />
+        {reason && <Alert type="warning" title={reason} />}
+        <p className={ui.panelSubtitle}>{text("只调整业务入口。角色、空间与助手权限不变，敏感操作仍须按原业务规则审批。",
+          "Only the business entry changes. Roles, workspaces and assistant access stay the same. Sensitive actions still follow their original approval process.")}</p>
+      </>}
+  </Modal>;
   const visibleBlockers = removal.data
     ? (blockersExpanded ? removal.data.blockers : removal.data.blockers.slice(0, 5)) : [];
   const hiddenBlockerCount = removal.data ? Math.max(0, removal.data.blockers.length - visibleBlockers.length) : 0;
@@ -303,6 +372,7 @@ function CoreAccessEditor(props: Panel) {
   if (props.kind === "member" && props.presentation === "member-workbench") {
     const canViewOrg = canReadOrganizations(user);
     return <section className={grantStyles.grantPanel} aria-label={text("分配详情", "Assignment details")}>
+      {memberModal}
       <UnsavedChangesGuard busy={busy} dirty={Boolean(original)} />
       <div className={grantStyles.grantHead}>
         <h3>{text("分配详情", "Assignment details")}</h3>
@@ -386,6 +456,7 @@ function CoreAccessEditor(props: Panel) {
   }
 
   return <section className={ui.panelCard} aria-label={titleText}>
+    {memberModal}
     <UnsavedChangesGuard busy={busy} dirty={Boolean(original)} />
     {props.kind === "tenant" && <Modal open={Boolean(grantReview)} width={536} destroyOnHidden
       title={text(`为${target.name}开通 ${props.core.name}？`, `Enable ${props.core.name} for ${target.name}?`)}

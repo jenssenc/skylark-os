@@ -82,8 +82,8 @@ class TenantSessionPrincipalAuthority<Tx extends PlatformAuthTransaction, Audien
   }
 
   async lock(transaction: Tx, actor: Omit<PlatformPrincipal, "audience"> & { audience: "operator" | "staff" | "client" }, tenantId: string, memberId?: string,
-    enabling = true): Promise<PlatformPrincipalLease<Audience>> {
-    return this.lockFacts(transaction, actor, tenantId, memberId, enabling, false);
+    enabling = true, memberRoles = false): Promise<PlatformPrincipalLease<Audience>> {
+    return this.lockFacts(transaction, actor, tenantId, memberId, enabling, false, memberRoles);
   }
 
   /** 同租户的纯读取共持主体事实；撤权、刷新及管理写入仍须等待这些行的排他锁。
@@ -93,7 +93,7 @@ class TenantSessionPrincipalAuthority<Tx extends PlatformAuthTransaction, Audien
   }
 
   private async lockFacts(transaction: Tx, actor: Omit<PlatformPrincipal, "audience"> & { audience: "operator" | "staff" | "client" },
-    tenantId: string, memberId: string | undefined, enabling: boolean, shared: boolean): Promise<PlatformPrincipalLease<Audience>> {
+    tenantId: string, memberId: string | undefined, enabling: boolean, shared: boolean, memberRoles = false): Promise<PlatformPrincipalLease<Audience>> {
     const locked = <T = unknown>(query: TemplateStringsArray, ...values: unknown[]) =>
       transaction.$queryRaw<T>(principalLockQuery(query, shared), ...values);
     const hasBatchSql = typeof (transaction as { $queryRawUnsafe?: unknown }).$queryRawUnsafe === "function";
@@ -144,16 +144,19 @@ class TenantSessionPrincipalAuthority<Tx extends PlatformAuthTransaction, Audien
       const rows = await locked<Array<{ roleId: string | null; isActive: number | boolean; isSaasAdmin: number | boolean }>>`
         SELECT "roleId", "isActive", "isSaasAdmin" FROM "User" WHERE "id" = ${target.userId} AND "tenantId" = ${target.tenantId} FOR UPDATE`;
       if (rows.length !== 1) throw new ForbiddenException("管理账号或目标成员不存在");
-      if (target.userId === principal.subjectId) {
-        if (rows[0].roleId) roleIds.add(rows[0].roleId);
-      } else if (rows[0].isSaasAdmin === 1 || rows[0].isSaasAdmin === true
-        || enabling && rows[0].isActive !== 1 && rows[0].isActive !== true)
+      if (target.userId !== principal.subjectId && (rows[0].isSaasAdmin === 1 || rows[0].isSaasAdmin === true
+        || enabling && rows[0].isActive !== 1 && rows[0].isActive !== true))
         throw new ForbiddenException("目标成员不符合当前管理条件");
+      if ((target.userId === principal.subjectId || memberRoles) && rows[0].roleId) roleIds.add(rows[0].roleId);
     }
     await locked`SELECT "id" FROM auth_sessions WHERE "id" = ${sessionId} AND "userId" = ${principal.subjectId} FOR UPDATE`;
-    const assignments = await locked<Array<{ roleId: string }>>`
-      SELECT "roleId" FROM "UserRole" WHERE "userId" = ${principal.subjectId} ORDER BY "roleId" FOR UPDATE`;
-    assignments.forEach(row => roleIds.add(row.roleId));
+    // 岗位差异按双方的同一组角色、权限顺序加锁，避免拿到 Core 锁后再回头锁成员角色。
+    if (memberRoles && tenantId !== principal.tenantId) throw new ForbiddenException("只能核对本租户成员岗位");
+    for (const userId of memberRoles ? lockedUsers : [principal.subjectId]) {
+      const assignments = await locked<Array<{ roleId: string }>>`
+        SELECT "roleId" FROM "UserRole" WHERE "userId" = ${userId} ORDER BY "roleId" FOR UPDATE`;
+      assignments.forEach(row => roleIds.add(row.roleId));
+    }
     const permissionIds = new Set<string>();
     const sortedRoleIds = [...roleIds].sort();
     if (hasBatchSql && sortedRoleIds.length > 0) {

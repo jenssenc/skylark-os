@@ -3,7 +3,7 @@
  * 本合同描述平台/租户管理权限，业务范围与当前授权仍由原服务端核验。
  */
 import { z } from "zod";
-import { CoreManifestSchema } from "./manifest";
+import { CoreArtifactHashSchema, CoreManifestSchema } from "./manifest";
 import {
   BindCoreScopeSchema, ChangeMemberCoreAssignmentSchema, ChangeTenantCoreGrantSchema,
   CoreBindingOperationQuerySchema, CoreBindingSchema, CoreOperationReferenceSchema,
@@ -28,7 +28,20 @@ export const CoreBindingObservationSchema = z.discriminatedUnion("status", [
   z.object({ status: z.literal("unavailable") }).strict()
 ]);
 export const CoreTenantAccessQuerySchema = ChangeTenantCoreGrantSchema.pick({ tenantId: true, coreId: true });
-export const CoreMemberAccessQuerySchema = ChangeMemberCoreAssignmentSchema.pick({ coreId: true, userId: true });
+export const CoreMemberAccessQuerySchema = ChangeMemberCoreAssignmentSchema.pick({ coreId: true, userId: true }).extend({
+  preview: MemberCoreAssignmentSchema.shape.state.optional()
+});
+/** 预览仅描述当前单人、单业务分配差异。角色权限是匹配条件，不授予业务对象或批准。 */
+export const CoreMemberAssignmentPreviewSchema = MemberCoreAssignmentSchema.omit({ revision: true, operationId: true }).extend({
+  actorId: MemberCoreAssignmentSchema.shape.userId, expectedRevision: ChangeMemberCoreAssignmentSchema.shape.expectedRevision,
+  version: CoreRegisteredSummarySchema.shape.version, fingerprint: CoreArtifactHashSchema,
+  change: z.enum(["add", "remove", "unchanged", "ungrantable"]),
+  reason: z.enum(["self", "inactive", "tenant_disabled", "not_ready", "restricted"]).optional(),
+  displayName: z.string().min(1), account: z.string().min(1), roleNames: z.array(z.string()),
+  dataScope: z.enum(["all", "organization", "store", "own"]), scope: CoreRegisteredSummarySchema.shape.scope,
+  matchingPermissions: z.array(z.string()), missingPermissions: z.array(z.string())
+});
+export type CoreMemberAssignmentPreview = z.infer<typeof CoreMemberAssignmentPreviewSchema>;
 export const CoreTenantGrantOperationQuerySchema = ChangeTenantCoreGrantSchema.pick({ tenantId: true, coreId: true, operationId: true });
 export const CoreMemberAssignmentOperationQuerySchema = ChangeMemberCoreAssignmentSchema.pick({ coreId: true, userId: true, operationId: true });
 export const CoreScopeBindingQuerySchema = BindCoreScopeSchema.pick({ coreId: true, container: true });
@@ -39,6 +52,11 @@ export const CoreTenantGrantObservationSchema = z.discriminatedUnion("status", [
 export const CoreMemberAssignmentObservationSchema = z.discriminatedUnion("status", [
   z.object({ status: z.literal("recorded"), assignment: MemberCoreAssignmentSchema }).strict(),
   z.object({ status: z.literal("unavailable") }).strict()
+]);
+const preview = CoreMemberAssignmentPreviewSchema.optional();
+const memberRead = z.discriminatedUnion("status", [
+  CoreMemberAssignmentObservationSchema.options[0].extend({ preview }),
+  CoreMemberAssignmentObservationSchema.options[1].extend({ preview })
 ]);
 export const CoreScopeBindingObservationSchema = z.discriminatedUnion("status", [
   z.object({ status: z.literal("recorded"), binding: CoreBindingSchema }).strict(),
@@ -51,7 +69,7 @@ export const CORE_MANAGEMENT_HTTP = {
   tenantGrant: { method: "POST", path: "tenant-grants", summary: "开通或停用指定租户的Core", permission: "system:tenant:manage",
     audience: "saas", request: ChangeTenantCoreGrantSchema, response: TenantCoreGrantSchema },
   memberAssignment: { method: "POST", path: "member-assignments", summary: "分配或撤回本租户成员的Core", permission: "system:user:manage",
-    audience: "tenant", request: ChangeMemberCoreAssignmentSchema, response: MemberCoreAssignmentSchema },
+    audience: "tenant", request: ChangeMemberCoreAssignmentSchema.required({ expectedPreview: true }), response: MemberCoreAssignmentSchema },
   bind: { method: "POST", path: "bindings", summary: "首次绑定Core或复用已有绑定", permission: "system:user:manage",
     audience: "tenant", request: BindCoreScopeSchema, response: CoreBindingSchema },
   bindingOperation: { method: "POST", path: "binding-operations/read", summary: "只读核对本人的原Core初始化操作", permission: "system:user:manage",
@@ -59,7 +77,7 @@ export const CORE_MANAGEMENT_HTTP = {
   readTenantGrant: { method: "POST", path: "tenant-grants/read", summary: "读取指定租户的当前Core授权及修订", permission: "system:tenant:manage",
     audience: "saas", request: CoreTenantAccessQuerySchema, response: CoreTenantGrantObservationSchema },
   readMemberAssignment: { method: "POST", path: "member-assignments/read", summary: "读取本租户成员的当前Core分配及修订", permission: "system:user:manage",
-    audience: "tenant", request: CoreMemberAccessQuerySchema, response: CoreMemberAssignmentObservationSchema },
+    audience: "tenant", request: CoreMemberAccessQuerySchema, response: memberRead },
   readBinding: { method: "POST", path: "bindings/read", summary: "读取本租户Core范围的当前绑定及修订", permission: "system:user:manage",
     audience: "tenant", request: CoreScopeBindingQuerySchema, response: CoreScopeBindingObservationSchema },
   readTenantGrantOperation: { method: "POST", path: "tenant-grant-operations/read", summary: "只读核对本人的原租户Core授权操作", permission: "system:tenant:manage",

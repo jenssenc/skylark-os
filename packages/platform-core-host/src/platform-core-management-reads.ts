@@ -13,6 +13,7 @@ import type { SystemUserRow } from "@rental-os/platform-contracts";
 import { PlatformCoreAccess } from "./platform-core-access";
 import { PlatformPrincipalAuthority } from "@rental-os/platform-server/principal";
 import { hasEffectivePermission } from "@rental-os/platform-server/permission-match";
+import { previewMemberAssignment } from "./member-assignment-preview";
 
 function canManage(user: SystemUserRow, platform: boolean): boolean {
   if (platform) return user.isSaasAdmin === true && (user.permissions.includes("*") || user.permissions.includes("system:tenant:manage"));
@@ -30,12 +31,12 @@ export function composePlatformCoreManagementReads<Tx extends PlatformCoreTransa
   const principals = new PlatformPrincipalAuthority<Tx>(input.users, Date.now, input.users.currentIdentity);
   const access = new PlatformCoreAccess<Tx>(input.term, input.deployment, input.deploymentForTransaction);
   const read = <T>(platform: boolean, tenantId: string, memberId: string | undefined,
-    work: (transaction: Tx) => Promise<T>) => input.database.$transaction(async transaction => {
+    work: (transaction: Tx, user: SystemUserRow) => Promise<T>, memberRoles = false) => input.database.$transaction(async transaction => {
       const actor = principals.current();
       if (!platform && tenantId !== actor.tenantId) throw new CoreAccessError("denied", "读取Core管理事实须在当前租户内");
-      const lease = await principals.lock(transaction, actor, tenantId, memberId, false);
+      const lease = await principals.lock(transaction, actor, tenantId, memberId, false, memberRoles);
       if (!canManage(lease.user, platform)) throw new CoreAccessError("denied", "当前主体缺少Core管理读取权限");
-      const result = await work(transaction);
+      const result = await work(transaction, lease.user);
       if (!canManage(await lease.revalidate(), platform)) throw new CoreAccessError("denied", "Core管理读取时权限已变化");
       return result;
     }, { isolationLevel: "ReadCommitted" });
@@ -55,14 +56,23 @@ export function composePlatformCoreManagementReads<Tx extends PlatformCoreTransa
     memberAssignment(value: unknown) {
       const query = CoreMemberAccessQuerySchema.parse(value);
       const actor = principals.current();
-      return read(false, actor.tenantId, query.userId, async transaction => {
+      return read(false, actor.tenantId, query.userId, async (transaction, operator) => {
         const rows = await transaction.$queryRaw<Array<{ state: string; revision: bigint | number; operationId: string }>>`
           SELECT state, revision, operation_id AS "operationId" FROM platform_member_core_assignments
           WHERE tenant_id = ${actor.tenantId} AND core_id = ${query.coreId} AND user_id = ${query.userId}`;
-        if (!rows[0]) return { status: "unavailable" as const };
-        return { status: "recorded" as const, assignment: MemberCoreAssignmentSchema.parse({ ...rows[0], revision: Number(rows[0].revision),
-          tenantId: actor.tenantId, coreId: query.coreId, userId: query.userId }) };
-      });
+        const assignment = rows[0] && MemberCoreAssignmentSchema.parse({ ...rows[0], revision: Number(rows[0].revision),
+          tenantId: actor.tenantId, coreId: query.coreId, userId: query.userId });
+        const result = assignment ? { status: "recorded" as const, assignment } : { status: "unavailable" as const };
+        if (!query.preview) return result;
+        const grants = query.preview === "assigned" ? await transaction.$queryRaw<Array<{ state: string; revision: bigint | number; operationId: string }>>`
+          SELECT state, revision, operation_id AS "operationId" FROM platform_tenant_core_grants
+          WHERE tenant_id = ${actor.tenantId} AND core_id = ${query.coreId} FOR SHARE` : [];
+        const grant = grants[0] && TenantCoreGrantSchema.parse({ ...grants[0], revision: Number(grants[0].revision),
+          tenantId: actor.tenantId, coreId: query.coreId });
+        const deployment = input.deploymentForTransaction?.(transaction) ?? input.deployment;
+        return { ...result, preview: await previewMemberAssignment(transaction, input.users, deployment, operator,
+          query.userId, query.coreId, query.preview, assignment, grant) };
+      }, Boolean(query.preview));
     },
     binding(value: unknown) {
       const query = CoreScopeBindingQuerySchema.parse(value);

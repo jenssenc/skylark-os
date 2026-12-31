@@ -45,7 +45,8 @@ export class CoreManagementController {
 
   @Post(CORE_MANAGEMENT_HTTP.memberAssignment.path) @HttpCode(200)
   memberAssignment(@Body() body: unknown) {
-    return this.respond(() => this.application.management.service.changeMemberAssignment(this.application.management.principals.current(), body));
+    return this.respond(() => this.application.management.service.changeMemberAssignment(this.application.management.principals.current(),
+      CORE_MANAGEMENT_HTTP.memberAssignment.request.parse(body)));
   }
 
   @Post(CORE_MANAGEMENT_HTTP.bind.path) @HttpCode(200)

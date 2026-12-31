@@ -7,7 +7,7 @@ import {
   ChangeMemberCoreAssignmentSchema, ChangeTenantCoreGrantSchema,
   CoreMemberAssignmentOperationQuerySchema, CoreTenantGrantOperationQuerySchema,
   MemberCoreAssignmentSchema, TenantCoreGrantSchema,
-  type CorePrincipal, type MemberCoreAssignment, type TenantCoreGrant
+  type CorePrincipal, type CoreManifest, type MemberCoreAssignment, type TenantCoreGrant
 } from "@rental-os/core-contracts";
 
 export class CoreAccessError extends Error {
@@ -32,6 +32,7 @@ export interface CoreManagementRequest {
   coreId: string;
   kind: "tenant_grant" | "member_assignment";
   targetMemberId?: string;
+  expectedPreview?: string;
   /** 关闭/撤回允许在部署停用或租户到期时办理，不要求先恢复业务。 */
   enabling: boolean;
   /** 原收据读取不创建锁行、不写事实或审计；缺收据不能证明旧操作未提交。 */
@@ -47,6 +48,8 @@ export interface CoreManagementLease {
   deployment?: CoreDeploymentAvailability;
   /** 服务端来源参加者只在原收据不存在时进入；不能阻止已记录操作的原结果重读。 */
   beforeMutation?(): Promise<void>;
+  /** 只在原收据不存在时比较同一成员和岗位；不从摘要恢复写权。 */
+  verifyMemberPreview?(current: MemberCoreAssignment | undefined, grant: TenantCoreGrant | undefined): Promise<void>;
   /** 对同一原主体/租约复核自然流逝的期限，不能临时换身份继续提交。 */
   revalidate(): Promise<void>;
 }
@@ -56,6 +59,7 @@ export interface CoreManagementExecution {
     work: (repository: CoreAccessRepository, lease: CoreManagementLease) => Promise<T>): Promise<T>;
 }
 export interface CoreDeploymentAvailability {
+  memberManifest?(coreId: string): CoreManifest | undefined;
   /** 注册事实存在即可；已停用的实现仍可办理撤回，不要求重新开放业务。 */
   requireRegistered(coreId: string): Promise<void>;
   /** 选用放置登记的宿主在原事务核目标；不等于重新开放普通业务或授予对象权限。 */
@@ -96,7 +100,7 @@ export class CoreAccessService {
     this.operator(actor);
     const parsed = ChangeMemberCoreAssignmentSchema.parse(input), kind = "member_assignment" as const;
     return this.execution.run({ actor, tenantId: actor.tenantId, coreId: parsed.coreId, kind,
-      targetMemberId: parsed.userId, enabling: parsed.state === "assigned" }, async (store, lease) => {
+      targetMemberId: parsed.userId, enabling: parsed.state === "assigned", expectedPreview: parsed.expectedPreview }, async (store, lease) => {
       this.authorized(lease, actor, actor.tenantId);
       if (!lease.canAssign || lease.targetMemberId !== parsed.userId)
         throw new CoreAccessError("denied", "当前租户管理员不能为该成员分配Core");
@@ -108,13 +112,18 @@ export class CoreAccessService {
         return previous.result;
       }
       await lease.beforeMutation?.();
-      if (parsed.state === "assigned") {
-        const grant = await store.grant();
+      const assigning = parsed.state === "assigned";
+      const grant = assigning ? await store.grant() : undefined;
+      if (assigning) {
         if (grant?.state !== "enabled") throw new CoreAccessError("denied", "租户尚未获授权使用该Core");
         await (lease.deployment ?? this.deployment).requireAvailable(parsed.coreId, actor.tenantId);
       }
       const current = await store.assignment(parsed.userId);
       this.expected(current?.revision, parsed.expectedRevision);
+      if (parsed.expectedPreview !== undefined) {
+        if (!lease.verifyMemberPreview) throw new CoreAccessError("core_unavailable", "成员分配预览尚未装配");
+        await lease.verifyMemberPreview(current, grant);
+      }
       const result = MemberCoreAssignmentSchema.parse({ tenantId: actor.tenantId, coreId: parsed.coreId, userId: parsed.userId,
         state: parsed.state, revision: parsed.expectedRevision + 1, operationId: parsed.operationId });
       await store.saveAssignment(result);

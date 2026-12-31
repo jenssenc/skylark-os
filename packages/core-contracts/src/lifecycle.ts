@@ -3,7 +3,7 @@
  * 解析这些对象不授予权限；写入者须复用原身份、当前授权与同事务审计。
  */
 import { z } from "zod";
-import { CoreIdSchema } from "./manifest";
+import { CoreArtifactHashSchema, CoreIdSchema } from "./manifest";
 import { CoreObjectReferenceSchema } from "./reference";
 import { CoreReleaseVersionSchema } from "./version";
 
@@ -146,7 +146,9 @@ export const ChangeMemberCoreAssignmentSchema = z.object({
   userId: id,
   state: MemberCoreAssignmentSchema.shape.state,
   expectedRevision,
-  operationId: id
+  operationId: id,
+  /** 只作并发比对。管理页使用原预览；历史操作与显式服务端参加者保留原输入。 */
+  expectedPreview: CoreArtifactHashSchema.optional()
 }).strict();
 export type ChangeMemberCoreAssignment = z.infer<typeof ChangeMemberCoreAssignmentSchema>;
 

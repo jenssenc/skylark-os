@@ -159,9 +159,9 @@ export class PlatformManagementRepository extends PlatformIdentityRepository {
   }
 
   async user(tx: PlatformManagementTransaction, id: string, tenantId: string) {
-    const row = await tx.user.findFirst({ where: { id, tenantId }, include: this.userInclude() });
-    if (!row || row.isSaasAdmin) throw new NotFoundException("租户账号不存在");
-    return this.toUserRow(row);
+    const member = await this.findManagedMember(tx, id, tenantId);
+    if (!member) throw new NotFoundException("租户账号不存在");
+    return member;
   }
 
   async tenantAdmin(tx: PlatformManagementTransaction, tenantId: string) {

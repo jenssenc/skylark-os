@@ -209,6 +209,12 @@ export class PlatformIdentityRepository {
     };
   }
 
+  /** 仅供已获权的租户管理事务核对目标，包括需要撤回分配的停用成员。不能用来认证当前主体。 */
+  async findManagedMember(tx: PlatformAuthTransaction, id: string, tenantId: string): Promise<SystemUserRow | undefined> {
+    const row = await tx.user.findFirst({ where: { id, tenantId }, include: this.userInclude() });
+    return row && !row.isSaasAdmin ? this.toUserRow(row) : undefined;
+  }
+
   async findUserById(id: string, transaction?: PlatformAuthTransaction): Promise<SystemUserRow | undefined> {
     const user = await (transaction ?? this.prisma).user.findFirst({
       where: { id, isActive: true, tenant: { status: "ACTIVE" } },

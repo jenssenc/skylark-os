@@ -8,6 +8,8 @@ import type { CoreAccessReceipt, CoreBindingReceipt } from "@rental-os/core-host
 export type PlatformCoreTransaction = PlatformAuthTransaction & CoreHostSqlTransaction;
 export interface PlatformCoreUsers<Tx extends PlatformCoreTransaction> {
   findUserById(id: string, transaction?: Tx): Promise<SystemUserRow | undefined>;
+  /** 只核对管理目标，允许撤回已停用账号的分配，不作为当前主体。 */
+  findManagedMember?(transaction: Tx, id: string, tenantId: string): Promise<SystemUserRow | undefined>;
   readonly currentIdentity?: ConstructorParameters<typeof PlatformPrincipalAuthority<Tx>>[2];
   readonly currentClientIdentity?: ConstructorParameters<typeof PlatformClientPrincipalAuthority<Tx>>[2];
 }

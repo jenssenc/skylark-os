@@ -149,6 +149,12 @@ SQL宿主通过 `deploymentForTransaction(tx)` 将同一固定目录的部署观
 
 标准管理流为注册 → SaaS授权租户 → 租户管理员分配成员 → 绑定 / 配置 → 普通业务。新Core不自动分配给所有成员，Core开通与业务角色分别核验。单Core停用保留成员记录、绑定、配置及原收据；重新开通按当前条件恢复，不重放初始化或业务。已撤回的成员分配不会随重开自动恢复。
 
+在[成员 Core 分配](../platform-admin/src/core/CoreAccessPanel.tsx)选择一个成员和一项业务，先核对账号、业务版本、角色、数据范围及匹配和未匹配的权限。增加或撤回只改变该成员的业务入口。角色匹配不代表已取得空间、对象、助手或敏感操作的批准。无变化或不可授予时不能确认；停用账号仍可撤回已有分配。
+
+管理端和宿主须按同版[管理合同](../core-contracts/src/management-http.ts)升级。向 `member-assignments/read` 传 `preview: "assigned" | "revoked"` 获取差异；不传仍只读当前分配。确认时 `member-assignments` 必须带本次的 `expectedRevision`、新操作号和 `expectedPreview`（预览的 `fingerprint`）。[宿主复核](src/member-assignment-preview.ts)从原事务的 `memberManifest`、双方账号与岗位、分配及新增所需的开通和准入修订重新计算差异。岗位或授权已变须重新预览，摘要不替代管理权限。独立的服务端参加者继续按原来源复验。
+
+失应答只用原成员、业务和操作号请求 `member-assignment-operations/read`，由原经办人凭当前管理权核回。旧操作无需补交预览；未读到收据也不自动重发。
+
 物理读取的外键关联同时限定库、所属表和约束名，避免在持有业务锁时反复扫描整个库的约束。每次仍读取当前结构并核对完整外键规则；不以缓存结果或延长事务超时替代当前数据就绪检查。
 
 CHECK 元数据从 `pg_catalog.pg_constraint` 按当前 schema 与所选表限定读取，避免全库扫描；原关联谓词、参数、排序、执行状态及表达式核验保持，返回行和结构摘要含义不变；读取异常仍拒绝就绪，不缓存授权或改变事务、计量期限。
