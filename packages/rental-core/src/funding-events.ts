@@ -75,6 +75,13 @@ export interface PendingExtensionFunding {
   preauthorizationAmount: number;
 }
 
+/** 续租尚未生效时，已收到的申请款仍对应这笔待生效费用。原账余额保留，
+ * 只把覆盖申请后剩余的部分列为多收。尚未生效的减免不能扩大可退款项。 */
+export function rentalFundingPosition(balance: number, pendingExtensionAmount: number) {
+  const outstanding = sumMoney([balance, Math.max(0, pendingExtensionAmount)]);
+  return { due: Math.max(0, outstanding), excess: Math.max(0, -outstanding) };
+}
+
 /**
  * 汇总尚未生效的续租资金要求。
  *

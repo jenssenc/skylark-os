@@ -12,7 +12,7 @@ import { assetPageScopeKey } from "../asset-ledger/exit-operation";
 import { accountingMoney, accountingTime } from "../asset-ledger/accounting-record";
 
 const statuses = { draft: "协议草稿", active: "协议已生效", withdrawn: "协议已撤回" };
-const renewalStates = { pending_payment: "待补款，尚未生效", effective: "续约已生效", cancelled: "续约已取消", expired: "续约已过期" };
+const renewalStates = { pending_payment: "资金待核，尚未生效", effective: "续约已生效", cancelled: "续约已取消", expired: "续约已过期" };
 const collections = { unknown: "收款待核", unpaid: "本期未收款", partial: "本期部分收款", settled: "本期已结清", excess: "本期超收待处理" };
 const reviews = { original_changed: "原订单已变化，请核对原单", original_cancelled: "原单已撤，账期及收退记录继续保留",
   funding_pending: "原资金尚待核对", allocation_pending: "原款存在待分配份额" };
@@ -111,7 +111,7 @@ Page({
         facts: ["原申请 " + row.extensionId, "申请确认时间 " + at(row.confirmedAt),
           row.status === "effective" && "续约生效时间 " + (row.effectiveAt ? at(row.effectiveAt) : "待核实"),
           "原到期 " + at(row.originalEndAt), "申请续至 " + at(row.newEndAt), "续约租金 " + accountingMoney(row.rentalAmount, row.currency),
-          "续约应付 " + accountingMoney(row.payableAmount, row.currency), "增加押金 " + accountingMoney(row.depositDelta, row.currency),
+          "续约申请金额 " + accountingMoney(row.payableAmount, row.currency), "增加押金 " + accountingMoney(row.depositDelta, row.currency),
           "增加预授权 " + accountingMoney(row.preAuthDelta, row.currency), row.status === "effective" ? "已接续账期" : "原申请试算账期"].filter(Boolean).join("\n"),
         periods: periods(row.periods, row.currency) })),
       bills: view.bills.map(row => ({ id: row.billId, title: "期次 " + row.sequence + " · " + collections[row.collection],

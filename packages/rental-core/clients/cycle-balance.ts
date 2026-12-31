@@ -13,7 +13,7 @@ const notices = {
   funding_review: ["请核对原单收退与分配", "Review order payments, refunds and allocations"],
   security_review: ["请核对押金及预授权", "Review the deposit and preauthorization"],
   renewal_review: ["租期将结束，请核对续约", "Review renewal before the rental ends"],
-  renewal_pending: ["续约待补款，尚未生效", "Renewal awaiting payment, not yet active"]
+  renewal_pending: ["续约尚未生效，请核对原单收款和保障记录", "Renewal not yet active. Check payments and security on the original order"]
 };
 const basis = {
   different_balance: ["原订单按整单余额收款，付款前请核对整单金额与到期租金。", "Payment applies to the full order. Compare its balance with rent due before paying."],
@@ -52,7 +52,9 @@ export function cycleBalance(view: RentalCycleAgreement, money: (amount: number 
     facts.push({ label: en ? "Fees pending review" : "待复核费用", value: final.feeReviewPending == null ? missing
       : final.feeReviewPending ? (en ? "Yes" : "有") : (en ? "None" : "无") });
   }
-  if (!ended && !settling && settlement?.pendingRenewal) add("尚未生效的续约待收", "Pending renewal balance", settlement.pendingRenewal);
+  // 续约增量是申请金额。原资金已到账但尚未核准生效时，整单可收余额可能已为零。
+  const awaiting = !ended && !settling && (settlement?.pendingRenewal || view.renewals?.some(row => row.status === "pending_payment"));
+  if (awaiting) add("未生效续约的租金及费用增量", "Additional charges for pending renewal", settlement?.pendingRenewal);
   if (funding.corporatePaid != null) add("原单企业净核销", "Net corporate credit applied", funding.corporatePaid);
   if (view.sources && funding.unallocatedCorporate != null) add("待分配企业核销", "Unallocated corporate credit", funding.unallocatedCorporate);
   const security = funding.security;
@@ -90,7 +92,12 @@ export function cycleBalance(view: RentalCycleAgreement, money: (amount: number 
   const caution = settlement?.billedExcess || view.bills.some(row => row.collection === "excess")
     ? (en ? " A period overpayment does not settle another period. Check the order balance separately."
       : " 各期超收不能自动抵扣其他账期，也不能与整单超收相加。") : "";
-  return { facts, note: note + caution, transactions, reminders };
+  const renewal = !awaiting ? "" : !funding.pending && funding.due === 0
+    ? (en ? " The order has no unpaid rental charges. Do not pay again. Check the deposit, preauthorization and renewal status separately."
+      : " 整单租金及费用已无待收，请勿重复付款。押金、预授权和续约生效结果请分别核对。")
+    : (en ? " The order balance already accounts for the renewal request. Check it before making a payment."
+      : " 续约增量已计入整单余额，付款前请核对原单未付金额，勿重复相加。");
+  return { facts, note: note + caution + renewal, transactions, reminders };
 }
 
 export function cycleBalanceText(view: RentalCycleAgreement, money: (amount: number | null) => string, at: (time: string) => string) {

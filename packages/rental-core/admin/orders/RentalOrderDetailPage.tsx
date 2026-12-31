@@ -35,7 +35,7 @@ import { FEE_REVIEW_STATUS_COLORS, FEE_REVIEW_TYPE_LABELS, feeReviewStatusText, 
 import { OrderDetailSummary, OrderMoney } from "./OrderDetailSummary";
 import { WaitlistOrderSource } from "./WaitlistOrderSource";
 import { OrderRentBasisPanel } from "./OrderRentBasisPanel";
-import { detailResourceLabels, detailChargeLabels, knownMoney, SERVICE_EXECUTION_STATUS_LABELS } from "./orderDetailPresentation";
+import { detailResourceLabels, detailChargeLabels, knownMoney, rentalExcess, SERVICE_EXECUTION_STATUS_LABELS } from "./orderDetailPresentation";
 import { OrderFundingPanel } from "./OrderFundingPanel";
 import { OfflineFundingActions } from "./OfflineFundingActions";
 import detailStyles from "./OrderDetail.module.css";
@@ -708,7 +708,7 @@ function RentalOrderDetailContent() {
       setExtensionCheckOpen(false);
       setDetailView({ id, tab: "records" });
       extensionForm.resetFields();
-      message.info(t("原续租状态为{status}", { status: t({ effective: "已生效", pending_payment: "待补款", cancelled: "已取消", expired: "已过期" }[row.status]) }));
+      message.info(t("原续租状态为{status}", { status: t({ effective: "已生效", pending_payment: "续租待生效", cancelled: "已取消", expired: "已过期" }[row.status]) }));
       await refreshExtensions();
     }
   });
@@ -1129,6 +1129,7 @@ function RentalOrderDetailContent() {
   // 页面必须展示同一组阻断原因，否则按钮可点却必然 409，运营只能靠猜。
   // 只采用原资金摘要明确核定的账期，未结租金转入应收，退款和保证金继续按原门槛核验。
   const creditSettlement = fundingBalance?.rental.creditSettlement === true;
+  const excess = rentalExcess(fundingBalance);
   const settleBlockers = [
     !fundingBalance ? (funding.isLoading ? "正在读取资金余额" : "资金余额读取失败") : undefined,
     extensions.isLoading || inspections.isLoading ? "正在读取结算审核状态" : undefined,
@@ -1145,8 +1146,9 @@ function RentalOrderDetailContent() {
     // 没有实际履约字段，不能因缺省值而永久阻断历史订单结算。
     (detail?.serviceSnapshots ?? []).some((row) => Boolean(row.occurrenceId) && ["not_started", "in_progress"].includes(row.executionStatus ?? "not_started"))
       ? "有未收口的增值服务（需先完成、取消或记录失败）" : undefined,
-    fundingBalance && !creditSettlement && fundingBalance.rental.balance > 0.005 ? "租金及费用尚未收齐" : undefined,
-    fundingBalance && fundingBalance.rental.balance < -0.005 ? "仍有租金退款待办理" : undefined,
+    fundingBalance && (!knownMoney(fundingBalance.rental.due) || excess === undefined) ? "请核对原单资金与续租申请" : undefined,
+    fundingBalance && !creditSettlement && fundingBalance.rental.due > 0.005 ? "租金及费用尚未收齐" : undefined,
+    excess !== undefined && excess > 0.005 ? "仍有租金退款待办理" : undefined,
     fundingBalance && depositRequirement > 0 && fundingBalance.deposit.collected + 0.005 < depositRequirement
       ? "押金尚未足额收取" : undefined,
     fundingBalance && preauthorizationRequirement > 0 && fundingBalance.preauthorization.frozen + 0.005 < preauthorizationRequirement
@@ -1308,7 +1310,7 @@ function RentalOrderDetailContent() {
     {pendingExtensionRefundCount > 0 && <Button type="text" onClick={() => setDetailView({ id, tab: "records" })}>{t("续租退款待审核")} · {pendingExtensionRefundCount}</Button>}
   </div>
   {detail.assignment?.issue && <Alert type="error" showIcon title={detail.assignment.issue} />}
-  {detail.status === RentalCoreOrderStatus.Settling && creditSettlement && fundingBalance.rental.balance > 0.005 &&
+  {detail.status === RentalCoreOrderStatus.Settling && creditSettlement && fundingBalance.rental.due > 0.005 &&
     <Alert type="info" showIcon title={t("企业账期结算")} description={t("结算后，未收租金及费用将计入企业应收。回款后按原账核销。")}/>}
   {detail.status === RentalCoreOrderStatus.Settling && settleBlockers.length > 0 && <Alert type="warning" showIcon title={t("结算前还需处理")} description={<ul>{settleBlockers.map(reason => <li key={reason}>{t(reason)}</li>)}</ul>} />}
   <Tabs className="uxd-section-tabs" aria-label={t("订单详情分区")} activeKey={detailView.id === id ? detailView.tab : "fulfillment"} onChange={tab => setDetailView({ id, tab })} items={[
@@ -1459,8 +1461,8 @@ function RentalOrderDetailContent() {
             {canSettleFunding && fundingBalance?.balanceBasis === "real" && <OfflineFundingActions order={detail} account="rental"
               funding={fundingBalance} loading={funding.isFetching || order.isFetching} refresh={refresh} />}
             {canSettleFunding && fundingBalance?.simulationAllowed === true && <Space wrap>
-            {fundingBalance.rental.balance + fundingBalance.rental.pendingExtensionAmount > 0 && <Button onClick={() => setFundingOperation({ instrument: "rental", action: "append" })}>{t("登记模拟收款／补款")}</Button>}
-            {fundingBalance.rental.balance < 0 && <Button onClick={() => setFundingOperation({ instrument: "rental", action: "refund" })}>{t("办理模拟退款")}</Button>}
+            {fundingBalance.rental.due > 0 && <Button onClick={() => setFundingOperation({ instrument: "rental", action: "append" })}>{t("登记模拟收款／补款")}</Button>}
+            {excess !== undefined && excess > 0 && fundingBalance.rental.collected > fundingBalance.rental.refunded && <Button onClick={() => setFundingOperation({ instrument: "rental", action: "refund" })}>{t("办理模拟退款")}</Button>}
           </Space>}</>,
           deposit: <>
             {canSettleFunding && fundingBalance?.balanceBasis === "real" && <OfflineFundingActions order={detail} account="deposit"
@@ -1562,11 +1564,11 @@ function RentalOrderDetailContent() {
           { title: t("需补差价"), align: "right", render: (_, row) => <b>{money(row.payableAmount)}</b> },
           { title: t("退款审核"), render: (_, row) => row.pricingSnapshot?.refundReview ? <>{money(row.pricingSnapshot.refundReview.amount)} · {t({ pending: "待审核", approved: "已核减（实际退款另办）", rejected: "已拒绝", superseded: "已由后续重算替代" }[row.pricingSnapshot.refundReview.status])}</> : "—" },
           { title: t("结算方式"), render: (_, row) => <DataTableStatus variant="soft" tone={row.settlementMode === "monthly" ? "info" : "warning"}>{t(row.settlementMode === "monthly" ? "企业月结" : "客户补款")}</DataTableStatus> },
-          { title: t("状态"), render: (_, row) => <DataTableStatus variant="soft" tone={row.status === "effective" ? "success" : row.status === "pending_payment" ? "warning" : "neutral"}>{t({ pending_payment: "待补款", effective: "已生效", cancelled: "已取消", expired: "已过期" }[row.status])}</DataTableStatus> },
+          { title: t("状态"), render: (_, row) => <DataTableStatus variant="soft" tone={row.status === "effective" ? "success" : row.status === "pending_payment" ? "warning" : "neutral"}>{t({ pending_payment: "续租待生效", effective: "已生效", cancelled: "已取消", expired: "已过期" }[row.status])}</DataTableStatus> },
           { title: t("价格版本"), render: (_, row) => row.priceVersion ?? "—" },
           { title: t("操作"), align: "right", render: (_, row) => extensionPending && row.idempotencyKey === extensionPending.key
             ? <Button type="link" onClick={() => setExtensionCheckOpen(true)}>{t("核对原结果")}</Button>
-            : row.status === "pending_payment" ? <Button type="link" loading={payExtension.isPending} onClick={() => payExtension.mutate(row.id)}>{t("确认补款")}</Button> : row.pricingSnapshot?.refundReview?.status === "pending" && canReviewFees ? <Button type="link" onClick={() => { setExtensionRefundReview(row); extensionRefundForm.setFieldsValue({ decision: "approved", reason: "" }); }}>{t("审核退款差额")}</Button> : "—" }
+            : row.status === "pending_payment" ? <Button type="link" loading={payExtension.isPending} onClick={() => payExtension.mutate(row.id)}>{t("核款并生效")}</Button> : row.pricingSnapshot?.refundReview?.status === "pending" && canReviewFees ? <Button type="link" onClick={() => { setExtensionRefundReview(row); extensionRefundForm.setFieldsValue({ decision: "approved", reason: "" }); }}>{t("审核退款差额")}</Button> : "—" }
         ]} />
       </ListSection>}{Boolean(changes.data?.length) && <ListSection title={t("订单变更记录")} extra={<DataTableStatus variant="soft" tone="info">{t("原订单与原报价快照保留")}</DataTableStatus>}>
         <Table rowKey="id" size="small" pagination={false} scroll={{ x: "max-content" }} onRefresh={() => changes.refetch()} loading={changes.isLoading} refreshing={changes.isFetching} dataSource={changes.data ?? []} columns={[
@@ -1634,7 +1636,7 @@ function RentalOrderDetailContent() {
         <Button key="submit" type="primary" disabled={!extensionPreview || !canStartExtension || extensionEditor.busy || previewExtension.isPending || order.isFetching || order.isError}
           loading={extensionEditor.busy || applyExtension.isPending}
           onClick={() => void extensionEditor.confirm().catch(() => undefined)}>
-          {extensionPreview?.paymentRequired ? t("提交申请（待补款）") : t("提交并生效")}
+          {extensionPreview?.paymentRequired ? t("提交并核对资金") : t("提交并生效")}
         </Button>
       ]} cancelButtonProps={{ disabled: extensionEditor.busy }} closable={!extensionEditor.busy}>
       <Form form={extensionForm} disabled={extensionEditor.busy} {...extensionEditor.formProps} layout="vertical">

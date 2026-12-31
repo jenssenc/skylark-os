@@ -10,7 +10,7 @@ export const cycleOutcomes = { reached: "已联系", unanswered: "未接听", di
 export const cycleCollections = { unknown: "收款待核", unpaid: "本期未收款", partial: "本期部分收款", settled: "本期已结清", excess: "本期超收待处理" };
 export const cycleReviews = { original_changed: "原订单已变化，请先核对原单", original_cancelled: "原订单已撤单，保留原账期与收退记录",
   funding_pending: "原资金尚待核对", allocation_pending: "原款存在待分配份额" };
-export const cycleRenewalStates = { pending_payment: "待补款，尚未生效", effective: "续约已生效", cancelled: "续约已取消", expired: "续约已过期" };
+export const cycleRenewalStates = { pending_payment: "资金待核，尚未生效", effective: "续约已生效", cancelled: "续约已取消", expired: "续约已过期" };
 export const rentalCycleMessages: AdminMessages = {
   "履约与交回核对": "Fulfillment and return review",
   "当前约定结束时间": "Current agreed end time", "原单完成时间": "Order completed at", "原单取消时间": "Order cancelled at",
@@ -93,7 +93,7 @@ export const rentalCycleMessages: AdminMessages = {
   "周期续约申请": "Recurring rental renewal requests",
   "续约记录待核，请核对原订单。": "Renewal history is unverified. Review the original order.",
   "截至核对时点暂无续约申请。": "No renewal requests as of this reading.",
-  "待补款，尚未生效": "Awaiting payment, not yet effective",
+  "资金待核，尚未生效": "Awaiting funds verification, not yet effective",
   "续约已生效": "Renewal effective",
   "续约已取消": "Renewal cancelled",
   "续约已过期": "Renewal expired",
@@ -102,7 +102,7 @@ export const rentalCycleMessages: AdminMessages = {
   "申请确认时间": "Request confirmed at",
   "续约生效时间": "Renewal effective from",
   "续约租金": "Additional rent",
-  "续约应付": "Amount due for renewal",
+  "续约申请金额": "Renewal request amount",
   "增加押金": "Additional deposit",
   "增加预授权": "Additional preauthorization",
   "已接续账期": "Effective renewal periods",

@@ -66,7 +66,7 @@ interface OrderData {
   deliveryAddressText: string;
   lines: Array<{ key: string; name: string; option: string; quantity: number; amount: number; allocation: string }>;
   charges: Array<{ key: string; label: string; amount: number }>;
-  balance: number;
+  balance: number | null;
   balanceText: string;
   refundText: string;
   depositText: string;
@@ -155,7 +155,7 @@ function initialOrderData(view: ViewState): OrderData {
     deliveryAddressText: "",
     lines: [],
     charges: [],
-    balance: 0,
+    balance: null,
     balanceText: "",
     refundText: "",
     depositText: "",
@@ -670,7 +670,7 @@ Page({
     const charges = order.chargeLines
       .filter((row) => row.type !== "rental" && row.type !== "deposit" && row.type !== "preauthorization")
       .map((row, index) => ({ key: `${row.type}-${index}`, label: row.name || chargeLabel(row.type), amount: row.amount }));
-    const balance = funding?.rental.balance ?? 0;
+    const balance = presentation.balance ?? null;
     const effectiveEnd = order.effectiveEndAt ?? order.endAt;
     // 收货地址一律来自订单快照 ClientOrderView.deliveryAddress（不依赖已弃用的旁表）；仅配送订单有值。
     const address = order.deliveryAddress;
@@ -726,7 +726,9 @@ Page({
       lines,
       charges,
       balance,
-      balanceText: funding ? (balance > 0 ? `待补款 ${formatMoney(balance, currency || undefined)}` : balance < 0 ? `待退款 ${formatMoney(-balance, currency || undefined)}` : "已结清") : "资金状态暂不可读",
+      balanceText: balance === null ? "资金状态待核" : balance > 0 ? "待补款 " + formatMoney(balance, currency || undefined)
+        : balance < 0 ? "多收待核 " + formatMoney(-balance, currency || undefined)
+          : pendingExtension ? "租金无待付，续租尚未生效，请勿重复付款" : "租金无待付",
       refundText: funding && funding.rental.refunded > 0 ? `已退款 ${formatMoney(funding.rental.refunded, currency || undefined)}` : "",
       depositText: funding ? `应收 ${formatMoney(funding.deposit.requiredAmount, currency || undefined)} · 已收 ${formatMoney(funding.deposit.collected, currency || undefined)} · 已退 ${formatMoney(funding.deposit.refunded, currency || undefined)} · 已抵扣 ${formatMoney(funding.deposit.captured, currency || undefined)}` : "",
       preAuthText: funding ? `应冻 ${formatMoney(funding.preauthorization.requiredAmount, currency || undefined)} · 已冻 ${formatMoney(funding.preauthorization.frozen, currency || undefined)} · 已扣 ${formatMoney(funding.preauthorization.captured, currency || undefined)} · 已释放 ${formatMoney(funding.preauthorization.released, currency || undefined)}` : "",

@@ -6,7 +6,7 @@ import { useLocale } from "@rental-os/platform-admin/locale";
 import { FileText } from "lucide-react";
 import { DataTableStatus } from "@rental-os/platform-admin/ui";
 import { plannedReturnAt } from "./orderListPresentation";
-import { detailFulfillmentLabels, detailStatusLabels, knownMoney } from "./orderDetailPresentation";
+import { detailFulfillmentLabels, detailStatusLabels, knownMoney, rentalExcess } from "./orderDetailPresentation";
 import styles from "./OrderDetail.module.css";
 import type { RentalOrderCustomerPreviewProps } from "./page-context";
 
@@ -26,6 +26,7 @@ export function OrderDetailSummary({ order, funding, fundingState, deliveryAddre
     : ["renting", "ready_for_pickup"].includes(order.status) ? "info" : "neutral";
   const date = (at?: string) => at && dayjs(at).isValid() ? dayjs(at).format("YYYY-MM-DD HH:mm") : "—";
   const end = plannedReturnAt(order);
+  const excess = rentalExcess(funding);
   const dueLabel = t(fundingState === "ready" && funding?.rental.creditSettlement === true ? "企业账期待收" : "当前待收");
   const pickup = order.fulfillmentLocationSnapshot, returned = order.returnLocationSnapshot;
   const sameLocation = Boolean(pickup.id && pickup.id === returned.id && pickup.name === returned.name
@@ -64,12 +65,12 @@ export function OrderDetailSummary({ order, funding, fundingState, deliveryAddre
     <aside className={styles.balance} aria-label={t("租金与费用摘要")}>
       <div className={styles.balanceTop}><span className={styles.label}>{dueLabel}</span>{fundingState === "ready" && funding?.balanceBasis === "simulated" && <span className={styles.secondary}>{t("模拟资金")}</span>}</div>
       <span data-copilot-field="due" data-copilot-label={dueLabel}><OrderMoney value={fundingState === "ready" ? funding?.rental.due : undefined} currency={order.currency} prominent /></span>
-      {fundingState === "ready" && knownMoney(funding?.rental.pendingExtensionAmount) && funding!.rental.pendingExtensionAmount > 0 && <span className={styles.secondary}>{t("含续租待补")} · <OrderMoney value={funding!.rental.pendingExtensionAmount} currency={order.currency} /></span>}
+      {fundingState === "ready" && knownMoney(funding?.rental.pendingExtensionAmount) && funding!.rental.pendingExtensionAmount > 0 && <span className={styles.secondary}>{t("续租申请增量")} · <OrderMoney value={funding!.rental.pendingExtensionAmount} currency={order.currency} /> · {t(funding!.rental.due === 0 ? "租金无待收，请勿重复收款" : "已计入当前待收核算")}</span>}
       {fundingState === "ready" ? <dl className={styles.balanceFacts}>
         <div><dt>{t("当前应收")}</dt><dd><OrderMoney value={funding?.rental.payable} currency={order.currency} /></dd></div>
         <div><dt>{t("现金实收")}</dt><dd><OrderMoney value={funding?.rental.collected} currency={order.currency} /></dd></div>
         <div><dt>{t("企业回款已核销")}</dt><dd><OrderMoney value={funding?.rental.corporatePaid} currency={order.currency} /></dd></div>
-        {knownMoney(funding?.rental.balance) && funding!.rental.balance < 0 && <div><dt>{t("待退款")}</dt><dd><OrderMoney value={Math.abs(funding!.rental.balance)} currency={order.currency} /></dd></div>}
+        {excess !== undefined && excess > 0 && <div><dt>{t("多收待核")}</dt><dd><OrderMoney value={excess} currency={order.currency} /></dd></div>}
       </dl> : <p className={styles.note}>{t(fundingState === "restricted" ? "当前账号无资金查看权限" : fundingState === "error" ? "资金读取失败，请在费用与资金中重试" : "正在读取资金摘要")}</p>}
       {fundingState !== "ready" && <span className={styles.secondary}>{t("订单应付")} · <OrderMoney value={order.finalPayableAmount ?? order.payableAmount} currency={order.currency} /></span>}
     </aside>

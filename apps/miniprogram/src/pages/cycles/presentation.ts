@@ -11,7 +11,7 @@ const reviews = { original_changed: "原订单已变化，请核对原单", orig
 export function cycleMoney(value: unknown, currency: string) {
   return typeof value === "number" && Number.isFinite(value) && currency ? formatMoney(value, currency) + " " + currency : "待核实";
 }
-const renewalStates = { pending_payment: "待补款，尚未生效", effective: "续约已生效", cancelled: "续约已取消", expired: "续约已过期" };
+const renewalStates = { pending_payment: "资金待核，尚未生效", effective: "续约已生效", cancelled: "续约已取消", expired: "续约已过期" };
 export function cycleAt(value: string, zone: string) {
   if (!Number.isFinite(Date.parse(value))) return "待核实";
   return zoneSupported(zone) ? formatBusinessDateTime(value, zone) : value;
@@ -25,7 +25,7 @@ function periods(rows: RentalCyclePeriod[], currency: string, zone: string) {
 export function presentRenewal(row: RentalCycleRenewalPreview, zone: string) {
   const money = (value: unknown) => cycleMoney(value, row.currency);
   return { facts: ["原到期 " + cycleAt(row.originalEndAt, zone), "申请续至 " + cycleAt(row.newEndAt, zone),
-    "续约租金 " + money(row.rentalAmount), "续约应付 " + money(row.payableAmount), "增加押金 " + money(row.depositDelta),
+    "续约租金 " + money(row.rentalAmount), "续约申请金额 " + money(row.payableAmount), "增加押金 " + money(row.depositDelta),
     "增加预授权 " + money(row.preAuthDelta)].join("\n"), periods: periods(row.periods, row.currency, zone) };
 }
 export function presentCycle(view: RentalCycleAgreement) {

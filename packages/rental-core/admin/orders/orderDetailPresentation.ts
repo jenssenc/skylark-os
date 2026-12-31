@@ -1,4 +1,4 @@
-import type { RentalFundingEvent, RentalOrder, RentalOrderServiceOccurrence } from "@rental-os/rental-core";
+import type { RentalFundingBalance, RentalFundingEvent, RentalOrder, RentalOrderServiceOccurrence } from "@rental-os/rental-core";
 
 export const SERVICE_EXECUTION_STATUS_LABELS: Record<NonNullable<RentalOrderServiceOccurrence["executionStatus"]>, string> = {
   not_started: "未开始",
@@ -38,4 +38,12 @@ export function newestFundingEvents(events: readonly RentalFundingEvent[]) {
 /** Missing ledger data is not a zero balance. Formatting only; no client totals. */
 export function knownMoney(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value);
+}
+
+/** 旧版仅在明确没有待生效增量时才可以解释原账负数。 */
+export function rentalExcess(funding?: RentalFundingBalance): number | undefined {
+  const rental = funding?.rental;
+  if (!rental) return;
+  if (knownMoney(rental.excess) && rental.excess >= 0) return rental.excess;
+  if (rental.excess === undefined && rental.pendingExtensionAmount === 0 && knownMoney(rental.balance)) return Math.max(0, -rental.balance);
 }

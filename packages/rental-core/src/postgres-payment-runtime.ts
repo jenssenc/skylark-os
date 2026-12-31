@@ -234,8 +234,8 @@ export class PaymentRuntimeService extends PaymentProviderTransport {
         }
 
         const funding = await this.funding.listEvents(tenantId, workspaceId, orderId, tx, { realOnly: true });
-        const amount = money(funding.rental.balance + funding.rental.pendingExtensionAmount);
-        if (amount <= 0.005) throw new ConflictException("当前订单没有待支付的租金或费用");
+        const amount = money(funding.rental.due);
+        if (!Number.isFinite(amount) || amount <= 0.005) throw new ConflictException("当前订单没有待支付的租金或费用");
         // 币种门禁改为"按该收单平台声明的结算币种"判定,取代原先的全局 CNY 硬阻断:
         // 境内支付宝/微信只认 CNY,Stripe 只认其非 CNY 子集,彼此不越界。
         const orderCurrency = String(order.currency).toUpperCase() as RentalCurrency;
@@ -607,7 +607,9 @@ export class PaymentRuntimeService extends PaymentProviderTransport {
       // Corporate allocations settle debt but are not cash on this payment
       // rail; an order-level overpayment cannot authorize refunding that money.
       const cashRefundable = Math.max(0, funding.rental.collected - funding.rental.refunded);
-      const remainingApproved = money(Math.min(Math.max(0, -funding.rental.balance), cashRefundable) - alreadyRequested);
+      const excess = funding.rental.excess;
+      if (excess === undefined || !Number.isFinite(excess) || excess < 0) throw new ConflictException("请先核对原订单和待生效续租的多收金额");
+      const remainingApproved = money(Math.min(excess, cashRefundable) - alreadyRequested);
       const intentAlreadyRequested = money(refundReservations
         .filter((row) => row.paymentIntentId === intentId)
         .reduce((sum, row) => sum + Number(row.amount), 0));

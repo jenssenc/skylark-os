@@ -19,7 +19,7 @@ const pendingLabels = {
   allocation_unverified: "实际资产区间尚未核实", asset_scope_unavailable: "当前不能读取完整资产范围"
 };
 const statusLabels = { inactive: "原续租尚未生效", awaiting_review: "原核减仍待审核", not_posted: "原续租费用未入账", not_required: "原续租没有租金差额" };
-const inactiveLabels = { pending_payment: "原续租待补款", cancelled: "原续租已取消", expired: "原续租已过期" };
+const inactiveLabels = { pending_payment: "原续租尚未生效", cancelled: "原续租已取消", expired: "原续租已过期" };
 
 export function OrderExtensionRentAttributionPanel({ order, scopeKey, refreshOrder }: {
   order: RentalOrder; scopeKey: string; refreshOrder(): Promise<RentalOrder | undefined>;

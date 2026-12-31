@@ -17,7 +17,7 @@ const cadences = { fixed_days: ["固定日数", "Fixed days"], calendar_month: [
   monthly_anniversary: ["起租日按月周年", "Monthly rental anniversary"], yearly_anniversary: ["起租日按年周年", "Yearly rental anniversary"] };
 
 const renewalStates = {
-  pending_payment: ["待补款，尚未生效", "Awaiting payment, not yet effective"], effective: ["续约已生效", "Renewal effective"],
+  pending_payment: ["资金待核，尚未生效", "Awaiting funds verification, not yet effective"], effective: ["续约已生效", "Renewal effective"],
   cancelled: ["续约已取消", "Renewal cancelled"], expired: ["续约已过期", "Renewal expired"]
 };
 export function cycleDate(value: string, zone: string, en: boolean) {
@@ -45,7 +45,7 @@ export function RenewalTerms({ offer, zone }: { offer: RentalCycleRenewalPreview
     <p>{en ? "Requested end" : "申请续至"} · {cycleDate(offer.newEndAt, zone, en)} · {zone}</p>
     <div className="wait-grid">
       <p>{en ? "Additional rent" : "续约租金"} · {money(offer.rentalAmount)}</p>
-      <p>{en ? "Additional amount due" : "续约应付"} · {money(offer.payableAmount)}</p>
+      <p>{en ? "Renewal request amount" : "续约申请金额"} · {money(offer.payableAmount)}</p>
       <p>{en ? "Additional deposit" : "增加押金"} · {money(offer.depositDelta)}</p>
       <p>{en ? "Additional preauthorization" : "增加预授权"} · {money(offer.preAuthDelta)}</p>
     </div>

@@ -160,7 +160,7 @@ export function CycleRenewals({ view }: { view: RentalCycleAgreement }) {
           { key: "confirmed", label: t("申请确认时间"), value: at(item.confirmedAt) },
           ...(item.status === "effective" ? [{ key: "effective", label: t("续约生效时间"), value: item.effectiveAt ? at(item.effectiveAt) : t("待核实") }] : []),
           { key: "rent", label: t("续约租金"), value: money(item.rentalAmount) },
-          { key: "amount", label: t("续约应付"), value: money(item.payableAmount) },
+          { key: "amount", label: t("续约申请金额"), value: money(item.payableAmount) },
           { key: "deposit", label: t("增加押金"), value: money(item.depositDelta) },
           { key: "preauth", label: t("增加预授权"), value: money(item.preAuthDelta) }
         ]} />

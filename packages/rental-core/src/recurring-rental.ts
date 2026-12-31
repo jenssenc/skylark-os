@@ -217,7 +217,7 @@ export interface RentalCycleSettlement {
   billedExcess?: number | null;
   dueNow: number | null;
   overdue: number | null;
-  /** 原单总待收已包含待补续租款。该增量在续租实际生效前不归入已出账期。 */
+  /** 尚未生效的续租费用增量，已参与原单余额计算。已收未生效时仍可为正，实际待收看 funding.due。 */
   pendingRenewal: number;
   /** 原订单收款口径与本次到期租金的关系，不表示渠道可用或可自动扣款。 */
   basis: "order_balance" | "different_balance" | "none_due" | "review";

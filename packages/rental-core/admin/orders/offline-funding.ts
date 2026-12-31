@@ -3,6 +3,7 @@ import { isAxiosError } from "axios";
 import { RENT_CASH_FINANCE_READ, type RentalFundingAmountRequest, type RentalFundingBalance, type RentalFundingEvent, type RentalOrder } from "@rental-os/rental-core";
 import { hasOriginalRentalCurrency, roundMoney } from "@rental-os/rental-core/money";
 import type { RentalOrderSession } from "./page-context";
+import { rentalExcess } from "./orderDetailPresentation";
 import { returnOperationHash, type ReturnOperationReference } from "./return-operation-reference";
 
 export type OfflineAccount = "rental" | "deposit";
@@ -26,7 +27,7 @@ export function offlineSources(order: RentalOrder, session: RentalOrderSession, 
 
 export function dispositionLimit(balance: RentalFundingBalance, account: OfflineAccount, action: Disposition["action"]) {
   if (balance.balanceBasis !== "real") return 0;
-  const limit = account === "rental" ? -balance.rental.balance : action === "capture"
+  const limit = account === "rental" ? Math.min(rentalExcess(balance) ?? 0, roundMoney(balance.rental.collected - balance.rental.refunded)) : action === "capture"
     ? Math.min(balance.deposit.balance, balance.rental.balance) : balance.deposit.balance;
   return Number.isFinite(limit) && limit > 0 ? limit : 0;
 }

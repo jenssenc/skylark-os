@@ -12,7 +12,7 @@ import type {
 } from "./contracts";
 import type { RentalFundingStorage, RentalFundingTransaction, RentalFundingRequestContext, RentalFundingReceivables } from "./funding-storage";
 export type { RentalFundingStorage, RentalFundingTransaction, RentalFundingRequestContext, RentalFundingReceivables } from "./funding-storage";
-import { aggregatePendingExtensionFunding, assertActionApplies, deriveFundingLedgers, isRealFundingEvent, nextBalanceAfter, rentalPaymentBalance, resolveOfflineFundingEvents } from "./funding-events";
+import { aggregatePendingExtensionFunding, assertActionApplies, deriveFundingLedgers, isRealFundingEvent, nextBalanceAfter, rentalFundingPosition, rentalPaymentBalance, resolveOfflineFundingEvents } from "./funding-events";
 import { hasOriginalRentalCurrency, roundMoney, sumMoney } from "./money";
 import { checkOfflineSource } from "./postgres-offline-disposition";
 import { requestFingerprint } from "@rental-os/platform-contracts/request-fingerprint";
@@ -166,16 +166,16 @@ export class RentalFundingService<TTransaction extends RentalFundingTransaction 
 
   async listEvents(tenantId: string, workspaceId: string, orderId: string, tx?: TTransaction, options: { realOnly?: boolean } = {}): Promise<RentalFundingBalance> {
     const db = tx ?? this.prisma;
-    await this.loadOrderScope(db, tenantId, workspaceId, orderId);
-    const order = await db.rentalOrder.findFirstOrThrow({ where: { id: orderId, tenantId, workspaceId } });
+    const order = await db.rentalOrder.findFirst({ where: { id: orderId, tenantId, workspaceId } });
+    if (!order) throw new NotFoundException("订单不存在或不属于当前经营空间");
     const corporate = (order.membershipSnapshot as { enterpriseContractAndPayer?: boolean } | null)?.enterpriseContractAndPayer === true;
-    if (!tx && corporate) {
-      // One order lock stabilizes cash and allocations even for a summary read;
-      // separate reads can otherwise combine opposite sides of a new repayment.
+    if (!tx) {
+      // 续租生效同时推进原应收并移除待生效金额。分开读取可能漏算或重复收取。
+      // 个人单用同一快照，企业单沿原订单锁核对回款及核销。
       return this.prisma.$transaction(current => this.listEvents(tenantId, workspaceId, orderId, current, options),
-        { isolationLevel: "ReadCommitted" });
+        { isolationLevel: corporate ? "ReadCommitted" : "RepeatableRead" });
     }
-    if (tx && corporate) {
+    if (corporate) {
       const current = await this.lockedOrderScope(tx, tenantId, workspaceId, orderId);
       order.finalPayableAmount = new Decimal(current.payable);
       order.membershipSnapshot = current.membershipSnapshot as typeof order.membershipSnapshot;
@@ -206,7 +206,7 @@ export class RentalFundingService<TTransaction extends RentalFundingTransaction 
     const depositRequired = Number(order.depositAmount) + effective.depositAmount + pending.depositAmount;
     return {
       orderId, balanceBasis, simulationAllowed,
-      rental: { ...rentalBase, pendingExtensionAmount: pending.payableAmount, due: roundMoney(Math.max(0, rentalBase.balance + pending.payableAmount)) },
+      rental: { ...rentalBase, pendingExtensionAmount: pending.payableAmount, ...rentalFundingPosition(rentalBase.balance, pending.payableAmount) },
       deposit: {
         collected: ledgers.deposit.collected,
         captured: ledgers.deposit.captured,
@@ -649,7 +649,7 @@ export class RentalFundingService<TTransaction extends RentalFundingTransaction 
         depositDelta: Number(row.depositDelta),
         preAuthDelta: Number(row.preAuthDelta)
       })));
-      const due = payment.balance + pendingFunding.payableAmount;
+      const { due, excess } = rentalFundingPosition(payment.balance, pendingFunding.payableAmount);
       let effectiveAmount: number;
       if (input.action === "initiate") {
         // 首次应收/应冻结额是订单快照事实，客户端不得自行填写金额。
@@ -691,7 +691,7 @@ export class RentalFundingService<TTransaction extends RentalFundingTransaction 
             SELECT amount FROM rental_payment_refunds WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId}
               AND "orderId"=${orderId} AND status IN ('pending','accepted','funding_pending')
           `) : [];
-          const limit = Math.min(Math.max(0, -payment.balance), Math.max(0, roundMoney(payment.collected - payment.refunded)));
+          const limit = Math.min(excess, Math.max(0, roundMoney(payment.collected - payment.refunded)));
           if (sumMoney([effectiveAmount, ...reserved.map(row => Number(row.amount))]) > limit)
             throw new ConflictException("退款不能超过扣除在途退款后的核准应退额及原租金实收，企业回款须沿原账务处理");
         }

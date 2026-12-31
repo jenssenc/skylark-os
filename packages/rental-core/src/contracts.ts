@@ -4318,13 +4318,14 @@ export interface RentalFundingBalance {
   balanceBasis: "real" | "simulated";
   /** 仅服务端确认的纯演练订单可用；不是客户端写入授权。 */
   simulationAllowed: boolean;
-  /** 保证金只有实际抵扣后才计入已付；企业原核销独立抵应收、不并入现金collected。balance扣原净实收/抵扣/核销，负值为未处理多收；due为当前待收（含待补款续租，下限0），消费者不自行推导。 */
+  /** 保证金只计实际抵扣，企业核销不并入现金。balance 为已生效费用扣净实收、抵扣、核销后的余额。
+   * pendingExtensionAmount 为待生效申请增量，已计入 due。excess 为覆盖增量后的多收，不能直接作为可退现金。旧响应可能缺此字段。 */
   rental: { payable: number; collected: number; refunded: number; securityCaptured: number;
     /** Original corporate payment allocations, not extra cash events. Old responses may omit it. */
     corporatePaid?: number;
     /** 本单原确认或原账证明的企业账期。仅区分应收与当场收取，不能当作已付或免除保证金。 */
     creditSettlement?: boolean;
-    balance: number; pendingExtensionAmount: number; due: number };
+    balance: number; pendingExtensionAmount: number; due: number; excess?: number };
   /** pendingExtensionAmount 是尚未生效续租申请带来的新增资金要求；due 为当前待收押金（requiredAmount - collected，已下限 0），服务端计算。 */
   deposit: { collected: number; captured: number; refunded: number; balance: number; requiredAmount: number; pendingExtensionAmount: number; due: number };
   preauthorization: { frozen: number; captured: number; released: number; balance: number; requiredAmount: number; pendingExtensionAmount: number };
