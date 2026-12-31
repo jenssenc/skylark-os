@@ -89,6 +89,14 @@ const current = await observations.read();
 
 原单读取器 `createPostgresCoreDeploymentObservation` 的 L1 行为保持。后置及存量安装锁仍由宿主原专用入口核定，不能扁平化传给这个 v1 入口。分目标观察不授予业务权，不建立跨库事务，也不表示 Rental 或任何 Core 已完成 L2/L3 的平台事实桥接、Outbox、移除和恢复核验。[分目标准备](../core-contracts/README.md#显式按数据目标准备迁移)
 
+## 同库数据目标
+
+使用 `@rental-os/core-host/postgres-deployment` 的 [createSharedPostgresDeploymentFactory](src/postgres-deployment.ts)，把受控部署锁、实际原池配置、平台与所有 Core 的原观察计划和 [CoreSharedDataTargetSchema](../core-contracts/src/deployment.ts) 配置一起交给宿主。仅支持 v1 同库目标 `platform`。每个 Core 必须有登记范围，每个租户与 Core 的组合必须唯一。禁止从请求选库，禁止缺配时改用其他连接。
+
+部署方按[单 CRM 示例](../../apps/crm-api/README.md#启动与开通)在原事务中调用 `registerSharedPostgresPlacement`。`initialize` 仅允许从路由修订和写入代次均为 1 的未登记状态开始，锁定租户后同事务写入平台配置与审计。`verify` 只核对原结果。该操作不授予租户或成员权限，不办理切换或迁移。
+
+将工厂产生的观察器分别接入根目录和当前事务目录。`requireAvailable(coreId, tenantId)` 核定[当前放置](src/postgres-target.ts)及原迁移账和物理状态；只需核放置的绑定读取可用同一事务的 `requireDataTarget`。原池预算、数据库、Schema、部署、租户、Core、版本、路由修订、写入代次和可用状态必须一致，并持有配置共享锁至事务结束。停用授权仍沿原服务办理。独立库、跨租户作业和旧安装锁需要各自的受控入口。
+
 ## 接原身份与事务
 
 [管理服务](src/access.ts)依赖`CoreManagementExecution`和`CoreDeploymentAvailability`。前者由当前宿主提供原管理权限、目标租户/成员核验和事务；后者读取真实部署/注册，不从本地源码目录推断已经安装。没有实现这两个适配不能将页面开放为可办理状态。

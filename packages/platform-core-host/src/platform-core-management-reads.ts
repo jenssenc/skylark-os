@@ -25,9 +25,10 @@ export function composePlatformCoreManagementReads<Tx extends PlatformCoreTransa
   users: PlatformCoreUsers<Tx>;
   term: PlatformCoreTermPolicy<Tx>;
   deployment: CoreDeploymentAvailability;
+  deploymentForTransaction?: (transaction: Tx) => CoreDeploymentAvailability;
 }) {
   const principals = new PlatformPrincipalAuthority<Tx>(input.users, Date.now, input.users.currentIdentity);
-  const access = new PlatformCoreAccess<Tx>(input.term, input.deployment);
+  const access = new PlatformCoreAccess<Tx>(input.term, input.deployment, input.deploymentForTransaction);
   const read = <T>(platform: boolean, tenantId: string, memberId: string | undefined,
     work: (transaction: Tx) => Promise<T>) => input.database.$transaction(async transaction => {
       const actor = principals.current();

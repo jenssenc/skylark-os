@@ -12,6 +12,8 @@ import { CoreAccessError, type CoreDeploymentAvailability } from "./access";
 import { requireHistoricalDataContract, type CoreHistoricalDataSource } from "./historical-deployment";
 
 export interface CoreDeploymentObservationSource {
+  /** 仅由宿主绑定到与原账观察相同的连接或事务。 */
+  requireDataTarget?: CoreDeploymentAvailability["requireDataTarget"];
   /** 准入读取平台与目标Core，省略目标时供升级预检读取全组合；不从包清单推导应用状态。 */
   read(coreId?: string): Promise<CoreDataObservation>;
 }
@@ -129,6 +131,7 @@ export function createCoreDeployedCatalogueFactory(input: CoreDeployedCatalogueD
   return (sources: CoreDeploymentSources): CoreDeployedCatalogue => {
     requireDeploymentSource(sources);
     const { observations, historical } = sources;
+    const requireDataTarget = observations?.requireDataTarget?.bind(observations);
     const catalogue: CoreDeployedCatalogue = {
       http: policies.registry,
       async requireDataCapabilityAvailable(capabilityId) {
@@ -153,8 +156,10 @@ export function createCoreDeployedCatalogueFactory(input: CoreDeployedCatalogueD
       },
       availability: {
         requireRegistered,
-        async requireAvailable(coreId) {
+        ...(requireDataTarget ? { requireDataTarget } : {}),
+        async requireAvailable(coreId, tenantId) {
           await requireRegistered(coreId);
+          await requireDataTarget?.(coreId, tenantId);
           const pin = pins.get(coreId)!;
           const required = pin.manifest.requires.flatMap(requirement => {
             const release = capabilities.get(requirement.capability);

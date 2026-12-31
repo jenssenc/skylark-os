@@ -10,6 +10,8 @@ import { corePrismaMigrationName, platformCapabilityPrismaMigrationName, resolve
 import { CoreAccessError } from "./access";
 import type { CoreHostSqlTransaction } from "./postgres";
 import type { CoreDeploymentObservationSource } from "./deployment";
+import { prepareSharedPostgresTarget, registerInitialPlacement, type SharedPostgresPool } from "./postgres-target";
+import { requirePostgresRole } from "./postgres-role";
 
 export { observePostgresRole, requirePostgresRole, verifyPostgresRuntime,
   type PostgresRoleObservation, type PostgresRolePurpose } from "./postgres-role";
@@ -39,6 +41,37 @@ export function createPostgresCoreDeploymentObservation(input: {
 }): CoreDeploymentObservationSource {
   return createObservationBySources({ ...input, databases: new Map([["platform", input.database]]),
     coreTargets: new Map(input.cores.map(core => [core.coreId, "platform" as const])), strictTargets: false });
+}
+
+type SharedPostgresDeployment = ObservationPlans & {
+  lock: CoreDeploymentLock; target: unknown; pool: SharedPostgresPool | undefined;
+};
+
+/** 独立部署命令在原事务中复核实际数据，不由启动或业务入口调用。 */
+export async function registerSharedPostgresPlacement(tx: CoreHostSqlTransaction, input: SharedPostgresDeployment,
+  scope: { tenantId: string; coreId: string; mode: "initialize" | "verify" }) {
+  if ("$transaction" in tx) throw new CoreAccessError("core_unavailable", "放置登记须在部署事务内办理");
+  const target = prepareSharedPostgresTarget(input.lock, input.target, input.pool);
+  const { tenantId, coreId, mode } = scope;
+  const pin = target.expected(coreId, tenantId);
+  const source = createPostgresCoreDeploymentObservationByTarget({ ...input, coreTargets: target.coreTargets,
+    databases: new Map([["platform", tx]]) });
+  await requirePostgresRole(tx, "runtime");
+  const data = await source.read(coreId);
+  if (data.platform.execution?.state !== "ready" || data.cores.length !== 1 || data.cores[0].coreId !== coreId
+    || data.cores[0].version !== pin.dataVersion || data.cores[0].execution?.state !== "ready")
+    throw new CoreAccessError("core_unavailable", "放置登记缺少原迁移账或物理观察");
+  return registerInitialPlacement(tx, pin, mode);
+}
+
+/** L1 共享原池和唯一目标。根目录和各事务分别绑定当前读取器，不缓存跨事务的核验结果。 */
+export function createSharedPostgresDeploymentFactory(input: SharedPostgresDeployment): (database: Reader) => CoreDeploymentObservationSource {
+  const target = prepareSharedPostgresTarget(input.lock, input.target, input.pool);
+  return database => {
+    const source = createPostgresCoreDeploymentObservationByTarget({ ...input, coreTargets: target.coreTargets,
+      databases: new Map([["platform", database]]) });
+    return { read: source.read, requireDataTarget: (coreId, tenantId) => target.requireDataTarget(database, coreId, tenantId) };
+  };
 }
 
 /** 显式目标的原账观察。只接受原 v1 锁；目标来自宿主配置，不从 URL 或查询结果推断。

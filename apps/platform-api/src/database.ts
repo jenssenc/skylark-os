@@ -5,8 +5,30 @@ import { verifyPostgresRuntime } from "@rental-os/core-host/postgres-deployment"
 import { integrationTestWhere, type IntegrationTestUpdate } from "@rental-os/platform-server/integration-store";
 import { mapPrismaNullInputs } from "@rental-os/platform-server/prisma-runtime";
 import { PrismaClient, Prisma } from "../generated/client";
+import { readDiagnosticRuntimeSettings } from "./diagnostic-settings";
 
 export type PublicDatabaseTransaction = Prisma.TransactionClient;
+
+/** 只取原 Client 启动时的目标及预算；不保留连接串，也不把驱动默认值视为已核定。 */
+function configuredPool(options: Prisma.PrismaClientOptions | undefined) {
+  let raw = options?.datasourceUrl ?? process.env.DATABASE_URL;
+  if (options?.datasources !== undefined) {
+    const overrides = Object.entries<unknown>(options.datasources);
+    if (options.datasourceUrl !== undefined || overrides.length !== 1 || overrides[0][0] !== "db") return;
+    const source = overrides[0][1];
+    if (!source || typeof source !== "object" || !("url" in source) || typeof source.url !== "string") return;
+    raw = source.url;
+  }
+  const pool = readDiagnosticRuntimeSettings(raw, true).database;
+  if (!raw || pool.source !== "startup_configuration" || !pool.connectionLimit
+    || !pool.poolTimeoutSeconds || !pool.connectTimeoutSeconds) return;
+  try {
+    const url = new URL(raw), schemas = url.searchParams.getAll("schema");
+    if (!url.hostname || !url.pathname.slice(1) || schemas.length > 1) return;
+    return Object.freeze({ databaseName: decodeURIComponent(url.pathname.slice(1)), schemaName: schemas[0] ?? "public",
+      connectionLimit: pool.connectionLimit, poolTimeoutSeconds: pool.poolTimeoutSeconds, connectTimeoutSeconds: pool.connectTimeoutSeconds });
+  } catch { return; }
+}
 
 /** 接管者负责等待原初始化/请求，HTTP关闭后再断开同一连接池。 */
 export interface PlatformDatabaseHostLifecycle {
@@ -16,12 +38,14 @@ export interface PlatformDatabaseHostLifecycle {
 
 @Injectable()
 export class PlatformDatabaseClient extends PrismaClient implements OnModuleInit, OnModuleDestroy {
+  readonly configuredPool: ReturnType<typeof configuredPool>;
   private hostLifecycle?: PlatformDatabaseHostLifecycle;
   private lifecycleHooksStarted = false;
   private queryObservation?: <T>(model: string | undefined, action: string, execute: () => Promise<T>) => Promise<T>;
 
   constructor(options?: Prisma.PrismaClientOptions) {
     super(options);
+    this.configuredPool = configuredPool(options);
     this.$use((parameters, next) => {
       parameters.args = mapPrismaNullInputs(parameters.args, Prisma);
       const execute = () => next(parameters);

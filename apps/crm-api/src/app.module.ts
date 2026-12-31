@@ -29,6 +29,9 @@ import type { CrmAcquisitionDiscoverySource } from "@rental-os/crm-core/platform
 export function crmApplicationModule(input: CoreDeploymentLock,
   discoverySourceFactory?: (identities: () => ServiceIdentityHttpApplication<PublicDatabaseTransaction>["management"]) => readonly CrmAcquisitionDiscoverySource<PublicDatabaseTransaction>[]) {
   const lock = CoreDeploymentLockSchema.parse(input), pin = selectCrmDeployment(lock);
+  let dataTarget: unknown;
+  try { dataTarget = JSON.parse(process.env.CORE_DATA_TARGET ?? ""); }
+  catch { throw new Error("CRM 宿主缺少有效的 CORE_DATA_TARGET 放置配置"); }
   const reminderWorkerConfigured = process.env.CRM_TASK_REMINDERS_ENABLED === "true";
   const importWorkerConfigured = process.env.CRM_IMPORT_WORKER_ENABLED === "true";
   const automationWorkerConfigured = process.env.CRM_AUTOMATION_WORKER_ENABLED === "true";
@@ -47,7 +50,7 @@ export function crmApplicationModule(input: CoreDeploymentLock,
   type Assembly = ReturnType<typeof composeCrmApplication>;
   @Module({ imports: [PlatformDatabaseModule, ConfigModule], providers: [{
     provide: assembledToken, inject: [PlatformDatabaseClient, ConfigService, ModuleRef],
-    useFactory: (database: PlatformDatabaseClient, config: ConfigService, modules: ModuleRef) => composeCrmApplication(database, lock, {
+    useFactory: (database: PlatformDatabaseClient, config: ConfigService, modules: ModuleRef) => composeCrmApplication(database, lock, dataTarget, {
       storageDirectory: config.get<string>("CORE_PACKAGE_STORAGE_ROOT")
     }, () => modules.get(TenantIntegrationService, { strict: false }), reminderWorkerConfigured, importWorkerConfigured, automationWorkerConfigured, outreachSmtpConfigured, outreachWorkerConfigured, outreachFeedbackConfigured, acquisitionIngressConfigured,
       { sources: discoverySources, workerEnabled: discoveryWorkerConfigured })

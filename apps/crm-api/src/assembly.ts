@@ -3,10 +3,8 @@ import { bindCrmPlatformDataClient } from "@rental-os/crm-core/platform-host";
 /** 只在组合层选择 CRM；公共平台保持零行业依赖。
  * 绑定 HTTP 与初始化解析器使用同一运行时，构造完成前不处理请求或查询数据库。 */
 import { CoreDeploymentLockSchema, type CoreDeploymentLock } from "@rental-os/core-contracts";
-import { corePrismaMigrationName } from "@rental-os/core-contracts/deployment";
 import { createCoreDeployedCatalogueFactory, createCoreTransactionCatalogues, type CoreDeploymentAvailability } from "@rental-os/core-host";
-import { createPostgresCoreDeploymentObservation } from "@rental-os/core-host/postgres-deployment";
-import type { CoreHostSqlTransaction } from "@rental-os/core-host/postgres";
+import { createSharedPostgresDeploymentFactory } from "@rental-os/core-host/postgres-deployment";
 import {
   composePlatformCoreAdmission, composePlatformCoreBindings, composePlatformCoreManagement,
   composePlatformCoreManagementReads, createPlatformCoreCatalogueReader, composePlatformCoreSessionReader,
@@ -15,20 +13,16 @@ import {
 } from "@rental-os/platform-core-host";
 import type { PlatformDatabaseClient, PublicDatabaseTransaction } from "@rental-os/platform-api/database";
 import { createPublicCoreDependencies } from "@rental-os/platform-api/core-dependencies";
-import { createPublicPlatformDataPlan } from "@rental-os/platform-api/data-plan";
 import { createCrmHttpContribution } from "@rental-os/crm-core";
 import { composeCrmPlatformHost, createCrmAttachmentRuntime, createCrmImportRuntime, createCrmExportRuntime, createCrmSmtpOutreachChannel, type CrmFileAssetVerificationPort, type CrmImportFiles } from "@rental-os/crm-core/platform-host";
 import { hasPendingFileUploads, listPendingFileUploadTargets, readStoredFileAsset, type PendingFileUploadReadPort } from "@rental-os/platform-server/files";
 import type { TenantIntegrationService } from "@rental-os/platform-server/tenant-integration";
 import { createPlatformAutomation } from "@rental-os/platform-server/automation";
-import { readCrmPhysicalData } from "@rental-os/crm-core/postgres";
-import { isDeepStrictEqual } from "node:util";
 import { Logger } from "@nestjs/common";
 import { CrmOutreachWorker } from "./outreach-worker";
 import { CrmAcquisitionDiscoveryWorker } from "./acquisition-discovery-worker";
 import type { CrmAcquisitionDiscoverySource } from "@rental-os/crm-core/platform-host";
-import { requireCrmDeploymentPackage } from "./deployment-package";
-import { selectCrmDeployment } from "./configuration";
+import { crmDeploymentPlans } from "./deployment-package";
 import { composeSelectedAutomationParticipants } from "./automation-participants";
 
 export type CrmCorePackageOptions = Pick<
@@ -38,29 +32,22 @@ export type CrmCorePackageOptions = Pick<
 
 export type CrmHostFileAssetPort = CrmFileAssetVerificationPort<PublicDatabaseTransaction> & PendingFileUploadReadPort<PublicDatabaseTransaction>;
 
-export function composeCrmApplication(database: PlatformDatabaseClient, input: CoreDeploymentLock,
+export function composeCrmApplication(database: PlatformDatabaseClient, input: CoreDeploymentLock, dataTarget: unknown,
   packageOptions: CrmCorePackageOptions = {}, integrations?: () => TenantIntegrationService, reminderWorkerConfigured = false,
   importWorkerConfigured = false, automationWorkerConfigured = false, outreachSmtpConfigured = false, outreachWorkerConfigured = false, outreachFeedbackConfigured = false, acquisitionIngressConfigured = false,
   discovery: { sources?: readonly CrmAcquisitionDiscoverySource<PublicDatabaseTransaction>[]; workerEnabled?: boolean } = {},
   fileAssets?: CrmHostFileAssetPort) {
   const platformData = createCrmPlatformData<PublicDatabaseTransaction>();
   database = bindCrmPlatformDataClient(database, platformData);
-  const lock = CoreDeploymentLockSchema.parse(input), pin = selectCrmDeployment(lock);
+  const lock = CoreDeploymentLockSchema.parse(input);
   const dependencies = createPublicCoreDependencies<PublicDatabaseTransaction>(database);
-  const platformPlan = createPublicPlatformDataPlan();
-  if (!isDeepStrictEqual(lock.platform.data, platformPlan.data))
-    throw new Error("CRM 部署锁的公共数据基线与当前宿主不一致");
-  const { manifest } = requireCrmDeploymentPackage(pin, lock.platform.versions);
+  const { manifest, platform, cores } = crmDeploymentPlans(lock);
   const http = createCrmHttpContribution();
   let bindings: ReturnType<typeof composePlatformCoreBindings<PublicDatabaseTransaction>>;
   let automation: ReturnType<typeof createPlatformAutomation<PublicDatabaseTransaction>>;
   let outreachWorker: CrmOutreachWorker | undefined;
   let acquisitionDiscoveryWorker: CrmAcquisitionDiscoveryWorker | undefined;
-  const corePlan = { coreId: manifest.id, data: manifest.data,
-    migrationNames: manifest.data.migrations.map(migration => corePrismaMigrationName(manifest.id, migration.id)),
-    readPhysical: readCrmPhysicalData };
-  const observation = (source: Pick<CoreHostSqlTransaction, "$queryRaw">) =>
-    createPostgresCoreDeploymentObservation({ database: source, platform: platformPlan, cores: [corePlan] });
+  const observation = createSharedPostgresDeploymentFactory({ lock, target: dataTarget, pool: database.configuredPool, platform, cores });
   const transactionCatalogues = createCoreTransactionCatalogues((transaction: PublicDatabaseTransaction) =>
     bindCatalogue({ observations: observation(transaction) }));
   const deploymentForTransaction = (transaction: PublicDatabaseTransaction): CoreDeploymentAvailability =>
@@ -92,6 +79,7 @@ export function composeCrmApplication(database: PlatformDatabaseClient, input: C
       : listPendingFileUploadTargets(tx, { tenantId, businessModule: "crm", take: 501 }),
     deployment: {
       requireRegistered: coreId => catalogue.availability.requireRegistered(coreId),
+      requireDataTarget: (coreId, tenantId) => catalogue.availability.requireDataTarget!(coreId, tenantId),
       requireAvailable: (coreId, tenantId) => catalogue.availability.requireAvailable(coreId, tenantId)
     },
     resolveTransaction: (handle, scope) => {

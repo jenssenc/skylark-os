@@ -58,6 +58,8 @@ export interface CoreManagementExecution {
 export interface CoreDeploymentAvailability {
   /** 注册事实存在即可；已停用的实现仍可办理撤回，不要求重新开放业务。 */
   requireRegistered(coreId: string): Promise<void>;
+  /** 选用放置登记的宿主在原事务核目标；不等于重新开放普通业务或授予对象权限。 */
+  requireDataTarget?(coreId: string, tenantId: string): Promise<void>;
   /** 核当前受控部署/实际数据版本/所需能力，不从源码清单假定已部署。 */
   requireAvailable(coreId: string, tenantId: string): Promise<void>;
 }

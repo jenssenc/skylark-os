@@ -6,7 +6,7 @@ import { createHash } from "node:crypto";
 import { ForbiddenException } from "@nestjs/common";
 import { CoreBindingSchema, MemberCoreAssignmentSchema, TenantCoreGrantSchema,
   type CoreBinding, type CoreScopeReference } from "@rental-os/core-contracts";
-import { coreBindingScopeKey, type CoreDeploymentAvailability } from "@rental-os/core-host";
+import { CoreAccessError, coreBindingScopeKey, type CoreDeploymentAvailability } from "@rental-os/core-host";
 import { createPostgresCoreDeploymentAdmission } from "@rental-os/core-host/postgres-deployment-admission";
 import type { SystemUserRow } from "@rental-os/platform-contracts";
 import type { PlatformCoreTermPolicy, PlatformCoreTransaction } from "./ports";
@@ -88,6 +88,12 @@ export class PlatformCoreAccess<Tx extends PlatformCoreTransaction> {
   }
 
   async binding(transaction: Tx, scope: CoreScopeReference): Promise<CoreBinding | undefined> {
+    // 原收据、后台办理也可能直接读绑定。仅核数据放置，不把停新规则倒用于原结果读取。
+    if (this.deployment.requireDataTarget) {
+      const current = this.deploymentForTransaction?.(transaction);
+      if (!current?.requireDataTarget) throw new CoreAccessError("core_unavailable", "当前事务缺少数据目标核验");
+      await current.requireDataTarget(scope.coreId, scope.tenantId);
+    }
     const hash = createHash("sha256").update(coreBindingScopeKey(scope)).digest("hex");
     const rows = await transaction.$queryRaw<Array<{ bindingId: string; revision: bigint | number; dataVersion: string;
       containerType: string | null; containerId: string | null }>>`

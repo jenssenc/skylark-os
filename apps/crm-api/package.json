@@ -11,6 +11,7 @@
     "build:collaboration": "node ../../scripts/build-selected-prisma.cjs --project tsconfig.rental-collaboration.json --mode rental",
     "start:collaboration": "node dist-collaboration/rental-collaboration-main.js",
     "prepare:deployment": "node dist/prepare-deployment.js",
+    "register:data-target": "node dist/register-data-target.js",
     "register:permissions": "node dist/register-permissions.js"
   },
   "dependencies": {

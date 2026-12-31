@@ -7,7 +7,8 @@ import { closeSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, rmd
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { CoreDeploymentLockSchema, type CoreDeploymentLock } from "./update";
 import { CoreIdSchema, CoreMigrationSchema, CorePackagePathSchema, CoreSourceSchema } from "./manifest";
-import { CoreVersionRangeSchema, isCoreVersionSupported } from "./version";
+import { CoreReleaseVersionSchema, CoreVersionRangeSchema, isCoreVersionSupported } from "./version";
+import { CoreExecutionIdentifierSchema } from "./reference";
 import { inspectCorePackageFiles } from "./package";
 import { checkCoreCombination } from "./compatibility";
 import { isDeepStrictEqual } from "node:util";
@@ -43,6 +44,26 @@ export function resolveCoreDataTargets(lock: CoreDeploymentLock,
   }
   return result;
 }
+
+/** 放置登记属于部署方，不进入发行锁、Core 包或请求。切换中的行不是可用目标。 */
+const placement = z.object({
+  tenantId: CoreExecutionIdentifierSchema, coreId: CoreIdSchema,
+  routingRevision: z.number().int().safe().positive(), dataVersion: CoreReleaseVersionSchema,
+  writeEpoch: z.number().int().safe().positive()
+}).strict();
+
+/** L1 只绑定原平台池。目标与预算由宿主独立固定，不能从首个请求或当前库反推预期。 */
+const poolLimit = z.number().int().positive().max(2147483647);
+const postgresName = CoreExecutionIdentifierSchema.refine(value => Buffer.byteLength(value) <= 63);
+const sharedTarget = z.object({
+  deploymentId: CoreExecutionIdentifierSchema, dataTargetId: z.literal("platform"),
+  databaseName: postgresName, schemaName: postgresName,
+  pool: z.object({ connectionLimit: poolLimit, poolTimeoutSeconds: poolLimit, connectTimeoutSeconds: poolLimit }).strict()
+}).strict();
+export const CoreSharedDataTargetSchema = sharedTarget.extend({ placements: z.array(placement).min(1) });
+export const CoreDataPlacementSchema = sharedTarget.merge(placement).extend({
+  migrationState: z.enum(["ready", "migrating"]), status: z.enum(["active", "stopped"])
+}).strict();
 
 export function corePrismaMigrationName(coreId: string, migrationId: string): string {
   CoreIdSchema.parse(coreId);

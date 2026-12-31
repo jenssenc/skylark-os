@@ -158,6 +158,27 @@ node apps/crm-api/dist/prepare-deployment.js '<固定底座发行JSON>' '<完整
 
 ## 启动与开通
 
+单 CRM 的同库部署先在原平台完成[初始化和业务租户开通](../platform-api/README.md)，再由部署者逐个登记数据目标。首次安装和已有租户都要登记。准备一份受控 JSON 文件，按实际环境替换示例中的值。`dataVersion` 取固定 CRM 清单的 `data.version`，数据库、Schema 及三个正整数依次对应原连接的库名、`schema`（缺省为 `public`）、`connection_limit`、`pool_timeout` 和 `connect_timeout`。文件不含连接串、账号或口令。
+
+```json
+{
+  "deploymentId": "east", "dataTargetId": "platform", "databaseName": "crm_east", "schemaName": "public",
+  "pool": { "connectionLimit": 8, "poolTimeoutSeconds": 10, "connectTimeoutSeconds": 5 },
+  "placements": [
+    { "tenantId": "tenant_a", "coreId": "crm", "dataVersion": "0.15.0", "routingRevision": 1, "writeEpoch": 1 }
+  ]
+}
+```
+
+以运行角色提供 `DATABASE_URL` 和 `CORE_DEPLOYMENT_LOCK`，使用核定的锁文件原始字节 SHA-256（小写）。[登记命令](src/register-data-target.ts)一次只办理指定租户。首次成功返回 `initialized`；已登记且原审计一致时返回 `verified`。响应不明时只用 `verify` 核原结果；冲突、停写或缺件先核原记录，不删除重建，不用初始化命令改路由、版本或预算。
+
+```powershell
+npm run register:data-target -w @rental-os/crm-api -- initialize '<放置文件绝对路径>' tenant_a '<固定锁摘要>'
+npm run register:data-target -w @rental-os/crm-api -- verify '<放置文件绝对路径>' tenant_a '<固定锁摘要>'
+```
+
+启动时由部署方把同一份 JSON **正文**传给 `CORE_DATA_TARGET`；新增租户后同步更新并重启。缺配置或连接预算不符拒绝装配，未登记的租户不能通过 [Core 准入与绑定核验](../../packages/core-host/README.md#同库数据目标)。此流程只适用于单 CRM 原池，未覆盖 Rental 组合宿主、跨租户后台扫描或独立分池。
+
 环境值由部署方通过进程提供。`DATABASE_URL`、`AUTH_TOKEN_SECRET`、`CORE_DEPLOYMENT_LOCK` 必填；`API_PORT` 默认 `3000`，`TRUST_PROXY_HOPS` 默认 `0`，只接受范围内的十进制整数。`DATABASE_CONNECT_ON_START=true` 可显式提前连接；无论是否提前连接，宿主都会在登记权限和启动作业前核实[运行角色](../../packages/core-host/README.md#postgresql-17-角色)。`CORE_PACKAGE_STORAGE_ROOT` 指定公共包管理材料目录。
 
 完成 CRM 数据版本 `0.1.18` 的部署和绑定核定后，可为单 CRM 宿主设置 `CRM_TASK_REMINDERS_ENABLED=true`。执行器默认关闭，只生成持久站内提醒。宿主关停会等待已派发的生成事务结束，再释放数据库连接。多进程使用同一业务排期键去重。
@@ -170,6 +191,7 @@ CSV逐行执行要求CRM数据至少 `0.1.29` 与实际文件配置，由部署�
 
 ```powershell
 $env:CORE_DEPLOYMENT_LOCK = 'C:\crm-host\prepared\core.deployment.lock.json'
+$env:CORE_DATA_TARGET = Get-Content -Raw -Encoding UTF8 '<放置文件绝对路径>'
 npm run start -w @rental-os/crm-api
 ```
 
