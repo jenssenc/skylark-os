@@ -1,15 +1,22 @@
-/** SaaS 运维页组合公共页头和安全概览，沿当前参数管理权限读取。 */
+/** 运维页保留原安全概览。仅在配套宿主中按当前维护权限读取诊断。 */
+import { PLATFORM_DIAGNOSTICS_PERMISSION } from "@rental-os/platform-contracts/diagnostics";
 import { useLocale } from "../../app/locale";
 import { canManagePublicResource } from "../../application-access";
-import { Result } from "../../components/ui";
+import { Result, Tabs } from "../../components/ui";
 import { useAdminSession } from "../../runtime";
 import { PageHeader } from "./PlatformPageHeader";
 import { PlatformSecurityOverview } from "./PlatformSecuritySettings";
+import { PlatformDiagnosticsPanel } from "./PlatformDiagnosticsPanel";
 
-export function PlatformOperationsPage() {
-  const { t } = useLocale();
+export function PlatformOperationsPage({ diagnosticsEnabled = false }: { diagnosticsEnabled?: boolean }) {
+  const { t, locale } = useLocale();
   const { user, sessionVerified } = useAdminSession();
-  if (!sessionVerified || !canManagePublicResource(user, "saas", "system:params:manage"))
+  if (!sessionVerified || !canManagePublicResource(user, "saas", PLATFORM_DIAGNOSTICS_PERMISSION))
     return <Result status="403" title="403" />;
-  return <><PageHeader title={t("平台运维中心")} summary={t("安全基线")} /><PlatformSecurityOverview /></>;
+  const title = locale === "en-US" ? "Platform operations" : t("平台运维中心");
+  return <><PageHeader title={title} summary={!diagnosticsEnabled && t("安全基线")} />{diagnosticsEnabled
+    ? <Tabs aria-label={title} items={[
+      { key: "security", label: t("安全基线"), children: <PlatformSecurityOverview /> },
+      { key: "diagnostics", label: locale === "en-US" ? "Runtime diagnostics" : "运行诊断", children: <PlatformDiagnosticsPanel /> }
+    ]} /> : <PlatformSecurityOverview />}</>;
 }

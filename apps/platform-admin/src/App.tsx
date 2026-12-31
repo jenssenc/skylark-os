@@ -13,5 +13,6 @@ const PersonalInboxPage = lazyAdminPage(() => import("@rental-os/platform-admin/
 export function createPublicAdminApp(platformAiPage?: ComponentType, tenantAiPage?: ComponentType,
   agentPage?: ComponentType<PlatformAgentPageProps>, agentLanding?: PlatformAgentLandingReaders) {
   return createPlatformAdminApplication({ brandName: ADMIN_BRAND_NAME, brand: <AdminBrandMark />, session, platformAiPage, tenantAiPage, agentPage, agentLanding, automationPage: AutomationPage,
-    personalInboxPage: PersonalInboxPage, commerce: { tenantPage: CommerceTenantPage, operatorPage: CommerceOperatorPage, onboardingPage: CommerceOnboardingPage } });
+    platformDiagnostics: true, personalInboxPage: PersonalInboxPage,
+    commerce: { tenantPage: CommerceTenantPage, operatorPage: CommerceOperatorPage, onboardingPage: CommerceOnboardingPage } });
 }
