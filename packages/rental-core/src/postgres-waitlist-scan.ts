@@ -1,6 +1,7 @@
 /** 登记作业只定位需复核的行、兑现已到期的状态；库存变化不是可售证明，更不是发信许可。 */
 import { ConflictException, ForbiddenException, ServiceUnavailableException } from "@nestjs/common";
 import { join, sqltag as sql } from "@prisma/client/runtime/library";
+import { orderChangeReceipt } from "./postgres-order-change-receipt";
 import { ACTIVE_ASSIGNMENTS } from "./allocation-policy";
 import { businessDateKey, businessInstantAt, isValidTimeZone } from "./business-day";
 import { postgresUtc } from "./postgres-utc";
@@ -508,19 +509,10 @@ function partialRelease(before: Date) {
   return sql`SELECT c."appliedAt" AS at FROM rental_order_changes c
     JOIN rental_order_idempotency_records ack ON ack."tenantId"=c."tenantId" AND ack."workspaceId"=c."workspaceId"
       AND ack."orderId"=c."orderId" AND ack.action='order.change.partial-cancel' AND ack.status='succeeded'
-      AND ack."idempotencyKey"=c."idempotencyKey" AND ack.response#>>'{order,id}'=ord.id
-      AND ack.response#>>'{order,tenantId}'=ord."tenantId" AND ack.response#>>'{change,tenantId}'=c."tenantId"
-      AND ack.response#>>'{change,workspaceId}'=c."workspaceId" AND ack.response#>'{change,sequence}'=to_jsonb(c.sequence)
-      AND ack.response#>>'{order,customerId}'=ord."customerId" AND ack.response#>>'{order,quoteId}'=ord."quoteId"
-      AND ack.response#>>'{change,id}'=c.id AND ack.response#>>'{change,orderId}'=c."orderId"
-      AND ack.response#>>'{change,type}'=c.type AND ack.response#>>'{change,status}'=c.status
-      AND ack.response#>>'{change,idempotencyKey}'=c."idempotencyKey"
-      AND ack.response#>>'{change,appliedAt}'=to_char(c."appliedAt",'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
-      AND ack.response#>'{change,request,items}'=c.request->'items' AND ack.response#>'{change,diff,items}'=c.diff->'items'
-      AND ack.response#>'{change,beforeSnapshot,reservations}'=c."beforeSnapshot"->'reservations'
-      AND ack.response#>'{change,afterSnapshot,reservations}'=c."afterSnapshot"->'reservations'
+      AND ack."idempotencyKey"=c."idempotencyKey"
+      AND ${orderChangeReceipt(sql`ack.response`,sql`ord."customerId"`,sql`ord."quoteId"`)}
     WHERE c."tenantId"=ord."tenantId" AND c."workspaceId"=ord."workspaceId" AND c."orderId"=ord.id
-      AND c.type='partial_line_cancel' AND c.status='applied' AND c."appliedAt">COALESCE(s."convertedAt",ord."createdAt")
+      AND c.type='partial_line_cancel' AND c.status='applied' AND c."appliedAt">evidence.occupied
       AND c."appliedAt"<${postgresUtc(before)} AND (ord."cancelledAt" IS NULL OR c."appliedAt"<=ord."cancelledAt")
       AND c.request->'customerConfirmed'='true'::jsonb AND c.request->'items'=c.diff->'items'
       AND c.diff->'items' @> jsonb_build_array(jsonb_build_object('lineId',line.id,'quantity',line."cancelledQuantity"))
@@ -540,13 +532,13 @@ function returnedReservation(before: Date) {
   const pickup = originalAssetTime(sql`a.metadata#>>'{pickupReceipt,pickedUpAt}'`);
   const recorded = originalAssetTime(sql`a.metadata#>>'{pickupReceipt,recordedAt}'`);
   const returned = originalAssetTime(sql`a.metadata#>>'{returnReceipt,returnedAt}'`);
-  const opened = sql`COALESCE(s."convertedAt",ord."createdAt")`;
+  const opened = sql`evidence.occupied`;
   // 旧整单分配不一定有 reservationId。沿履约详情的唯一原预占规则，不能用同型号的另一份补证。
   const allocation = (meta: ReturnType<typeof sql>) => sql`(NOT (${meta} ? 'locationId') OR ${meta}->>'locationId'=r."locationId")
     AND (CASE WHEN ${meta} ? 'reservationId' THEN ${meta}->>'reservationId'=r.id ELSE NOT EXISTS (
       SELECT 1 FROM rental_reservations other WHERE other."tenantId"=r."tenantId" AND other."workspaceId"=r."workspaceId"
         AND other."orderId"=r."orderId" AND other."orderLineId"=r."orderLineId" AND other."itemGroupId"=r."itemGroupId" AND other.id<>r.id) END)`;
-  return sql`SELECT min(d."receivedAt") AS at FROM rental_stock_dispositions d
+  return sql`SELECT min(d."receivedAt") AS at,min(${pickup}) AS picked FROM rental_stock_dispositions d
     JOIN rental_allocations a ON a."orderId"=d."orderId" AND a."orderLineId"=r."orderLineId" AND a.status='returned'
       AND a."itemGroupId"=d."itemGroupId" AND a."assetId" IS NOT DISTINCT FROM d."assetId" AND a.quantity=d.quantity
       AND d."dedupeKey"=d."returnBatchKey"||':'||r.id||':'||a.id
@@ -582,7 +574,8 @@ function returnedReservation(before: Date) {
 // 两次查货间跌破需求又恢复，须能定位到本轮机会落账后的原件。
 // 缺少落账时钟的旧观察只接受实际查货结果，不从刷新时间推断中断。
 export async function waitRecordedLoss(tx: WaitTx, row: WaitRow, before: Date) {
-  const [loss] = await tx.$queryRaw<{ id: string; reservations: string[] | null; cycle: string | null }[]>(sql`WITH due AS (
+  const [loss] = await tx.$queryRaw<{ id: string; reservations: string[] | null; cycle: string | null;
+    original: { customerId: string; operationId: string; quoteId: string; orderId: string } | null }[]>(sql`WITH due AS (
     SELECT id,"locationId",fields,available,supply,"startAt","endAt" FROM rental_waitlist_intents WHERE "tenantId"=${row.tenantId}
       AND "workspaceId"=${row.workspaceId} AND id=${row.id} AND revision=${row.revision} AND supply=${row.supply}
   ), ${requiredPools(row)}, watched AS (
@@ -601,7 +594,7 @@ export async function waitRecordedLoss(tx: WaitTx, row: WaitRow, before: Date) {
       AND (q."bundleUpdatedAt" IS NULL OR q."bundleUpdatedAt"<p."observedAt")
   ), losses AS (
     SELECT l.id,l."createdAt",NULL::text[] AS reservations,
-      CASE WHEN l."operationType"='maintenance_quarantine' THEN l."sourceDocumentNo" END AS cycle FROM watched q
+      CASE WHEN l."operationType"='maintenance_quarantine' THEN l."sourceDocumentNo" END AS cycle,NULL::jsonb AS original FROM watched q
     JOIN rental_item_groups m ON m."tenantId"=${row.tenantId} AND m."workspaceId"=${row.workspaceId} AND m.id=q.item
       AND m."inventoryMode" IN ('quantity','consumable') AND m.status='enabled'
     JOIN rental_stock_ledger_entries l ON l."tenantId"=m."tenantId" AND l."workspaceId"=m."workspaceId"
@@ -626,7 +619,12 @@ export async function waitRecordedLoss(tx: WaitTx, row: WaitRow, before: Date) {
     UNION ALL
     -- 另一单在两次巡检之间占走末件又撤单，余额本身不会变。核原报价消费、原预占和释放。
     -- 优先使用原建单锁内证据。没有快照时仅允许使用从建单起未变的数量余额，不能倒推单件所在店。
-    SELECT min(r.id) AS id,r."createdAt",array_agg(r.id ORDER BY r.id) AS reservations,NULL::text AS cycle FROM watched q
+    SELECT min(r.id) AS id,r."createdAt",array_agg(r.id ORDER BY r.id) AS reservations,NULL::text AS cycle,
+      CASE WHEN s."quoteId" IS NOT NULL AND NOT (s."orderRequest" ? 'poolLimits')
+        AND bool_or(s."convertedAt">=LEAST(price."expiresAt",ord."cancelledAt",r."expiresAt",reduction.at,handback.at)
+          OR handback.picked<s."convertedAt") THEN
+        jsonb_build_object('customerId',s."customerId",'operationId',s."orderOperationId",'quoteId',s."quoteId",'orderId',r."orderId")
+      END AS original FROM watched q
     JOIN rental_item_groups m ON m."tenantId"=${row.tenantId} AND m."workspaceId"=${row.workspaceId} AND m.id=q.item
       AND m."inventoryMode" IN ('serialized','quantity','consumable') AND m.status='enabled'
     JOIN rental_reservations r ON r."tenantId"=m."tenantId" AND r."workspaceId"=m."workspaceId"
@@ -649,7 +647,10 @@ export async function waitRecordedLoss(tx: WaitTx, row: WaitRow, before: Date) {
     LEFT JOIN rental_order_idempotency_records receipt ON receipt."tenantId"=s."tenantId" AND receipt."workspaceId"=s."workspaceId"
       AND receipt.action='rental.order.create' AND receipt."idempotencyKey"=s."orderKey" AND receipt.status='succeeded'
       AND receipt."orderId"=ord.id AND receipt.response->>'orderId'=ord.id AND receipt."requestHash"=s."orderRequest"->>'fingerprint'
-    CROSS JOIN LATERAL (SELECT s."orderRequest"->'poolLimits'->r.id AS pool) evidence
+    -- 有库存快照时用锁内时点。补关联不会补写快照；撤行、交回或整单撤销可以早于补关联，
+    -- 此时只沿原订单和预占共同的建立时点核未变的数量余额，返回前再按原操作核完整来源。
+    CROSS JOIN LATERAL (SELECT s."orderRequest"->'poolLimits'->r.id AS pool,
+      CASE WHEN s."orderRequest" ? 'poolLimits' THEN s."convertedAt" ELSE ord."createdAt" END AS occupied) evidence
     LEFT JOIN LATERAL (SELECT max(ch.at) AS at FROM (${partialRelease(before)}) ch HAVING count(*)=1) reduction
       ON line."cancelledQuantity">0 AND r."releasedQuantity">0
     LEFT JOIN LATERAL (${returnedReservation(before)}) handback ON TRUE
@@ -668,9 +669,9 @@ export async function waitRecordedLoss(tx: WaitTx, row: WaitRow, before: Date) {
             AND NOT starts_with(original."idempotencyKey",'waitlist:')) IS TRUE)
           FROM rental_order_idempotency_records original WHERE original."tenantId"=ord."tenantId"
             AND original."workspaceId"=ord."workspaceId" AND original."orderId"=ord.id AND original.action='rental.order.create')
-          ELSE receipt.id IS NOT NULL AND s."orderId"=ord.id AND s."customerId"=ord."customerId"
+          ELSE receipt.id IS NOT NULL AND s."orderId"=ord.id AND s."customerId"=ord."customerId" AND s."orderOperationId" IS NOT NULL
             AND s."convertedAt" BETWEEN ord."createdAt" AND ${postgresUtc(before)}
-            AND s."convertedAt"<LEAST(price."expiresAt",ord."cancelledAt",r."expiresAt",reduction.at,handback.at) END
+            AND evidence.occupied<LEAST(price."expiresAt",ord."cancelledAt",r."expiresAt",reduction.at,handback.at) END
         THEN b."onHandQuantity"-b."maintenanceQuantity" END AS capacity,
       -- 仅重叠准备/周转时段时，不能借用覆盖原租期的第三方占用。旧快照仍只核原实物上限。
       CASE WHEN (m."inventoryMode"='consumable' OR r."startAt"<q."firstEnd" AND r."endAt">q."lastStart")
@@ -691,13 +692,19 @@ export async function waitRecordedLoss(tx: WaitTx, row: WaitRow, before: Date) {
         r.status='cancelled' AND ord.status IN ('cancelled','no_show') AND ord."cancelledAt">r."createdAt" AND ord."cancelledAt"<${postgresUtc(before)}
         OR r.status='soft' AND r."expiresAt"<${postgresUtc(before)}))
     -- 只加同一建单锁内同时成立、此后各自有释放凭据的原预占。无快照旧件仍按单条窄证据判定。
-    GROUP BY r."orderId",r."createdAt",q.item,q.quantity,CASE WHEN s."orderRequest" ? 'poolLimits' THEN NULL ELSE r.id END
+    GROUP BY r."orderId",r."createdAt",q.item,q.quantity,s."tenantId",s."workspaceId",s."quoteId",
+      CASE WHEN s."orderRequest" ? 'poolLimits' THEN NULL ELSE r.id END
     HAVING count(*)=count(DISTINCT r."orderLineId") AND count(*)=count(bound.capacity)
       AND min(bound.capacity)=max(bound.capacity) AND min(bound.capacity)>=GREATEST(q.quantity,sum(r.quantity))
       -- 同一池的外部占用是一次快照，多条套装成员和散租预占不能各扣一次。
       AND (min(bound.capacity)-sum(r.quantity)<q.quantity OR count(*)=count(bound.held)
         AND min(bound.held)=max(bound.held) AND min(bound.capacity)-sum(r.quantity)-min(bound.held) BETWEEN 0 AND q.quantity-1)
-  ) SELECT id,reservations,cycle FROM losses ORDER BY (cycle IS NULL) DESC,"createdAt" DESC,id LIMIT 1`);
+  ) SELECT id,reservations,cycle,original FROM losses
+    ORDER BY (cycle IS NULL) DESC,(original IS NULL) DESC,"createdAt" DESC,id LIMIT 1`);
+  if (loss?.original) {
+    const [proof] = await waitOrderProofs(tx, row, [loss.original]);
+    if (!proof?.linked || proof.orderId !== loss.original.orderId || proof.quoteId !== loss.original.quoteId) return;
+  }
   if (loss?.cycle != null) {
     // 已有其他强依据时不另读养护历史。原账按毫秒保存，排除本次查货同刻及稍后通过的份额。
     // 验收本身不证明可租；是否满足整单仍取本次查货。只留原隔离/释放引用，不公开工单内容。

@@ -17,9 +17,13 @@ import { EnterpriseRentalHandoffMerchantController } from "./http-enterprise-han
 import { ClientApiController } from "./http-client.controller";
 import { ClientWaitlistController, RentalWaitlistController } from "./http-waitlist.controller";
 import { ClientCyclesController, RentalCyclesController } from "./http-recurring-rental.controller";
+import { RentalForecastController } from "./http-forecast.controller";
+import { RentalForecastAdviceController } from "./http-forecast-advice.controller";
 import { RentalPreventiveController } from "./http-preventive.controller";
-import { RentalDispatchController } from "./http-dispatch.controller";
+import { ClientDispatchController, RentalDispatchController } from "./http-dispatch.controller";
 import { RentalInspectionClaimsController } from "./http-inspection-claims.controller";
+import { ClientClaimMaterialsController, RentalClaimMaterialsController } from "./http-inspection-claim-materials.controller";
+import { RentalInsuranceController } from "./http-rental-insurance.controller";
 import { ClientChannelProfileController, MiniProgramChannelController, WebsiteChannelProfileController } from "./http-channels.controller";
 import { MembershipController } from "./http-membership.controller";
 import { CustomerAvatarController } from "./http-customer-avatar.controller";
@@ -76,11 +80,14 @@ export interface RentalHttpRegistration
 
 // 同一原类供旧宿主、完整模块及接口资料消费；应用服务只有宿主供给的一份实例。
 export const RENTAL_HTTP_CONTROLLERS = [
+  RentalForecastController,
+  RentalForecastAdviceController,
   ClientWaitlistController, RentalWaitlistController,
   ClientCyclesController, RentalCyclesController,
   RentalPreventiveController,
-  RentalDispatchController,
+  ClientDispatchController, RentalDispatchController,
   RentalInspectionClaimsController,
+  RentalClaimMaterialsController, ClientClaimMaterialsController, RentalInsuranceController,
   StaffAuthController, CategoryGovernanceController, CategoryAdoptionPreparationController,
   MembershipController, EnterpriseWorkflowsController, EnterpriseReadController, EnterpriseMerchantController,
   EnterpriseRentalHandoffMerchantController, CustomerAvatarController, RentalCoreController, RentalBusinessController,
@@ -139,6 +146,8 @@ export class RentalHttpModule {
 }
 
 export {
+  RentalForecastController,
+  RentalForecastAdviceController,
   StaffAuthController, CategoryGovernanceController, CategoryAdoptionPreparationController,
   MembershipController, EnterpriseWorkflowsController, EnterpriseReadController, EnterpriseMerchantController,
   EnterpriseRentalHandoffMerchantController, CustomerAvatarController, RentalCoreController, RentalBusinessController,
@@ -146,8 +155,9 @@ export {
   ClientApiController, ClientWaitlistController, RentalWaitlistController, MiniProgramChannelController, ClientChannelProfileController, WebsiteChannelProfileController,
   ClientCyclesController, RentalCyclesController,
   RentalPreventiveController,
-  RentalDispatchController,
+  ClientDispatchController, RentalDispatchController,
   RentalInspectionClaimsController,
+  RentalClaimMaterialsController, ClientClaimMaterialsController, RentalInsuranceController,
 };
 
 export { composeRentalHttpServiceGroups, RENTAL_HTTP_DEPENDENCY_TOKENS } from "./http-assembly";

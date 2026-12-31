@@ -14,6 +14,7 @@ import { PARTNER_VIEW, PARTNER_SETTLE, PARTNER_PAY, PARTNER_EXPORT, PARTNER_WRIT
 import { preventivePermission } from "./http-preventive-policy";
 import { dispatchPermission } from "./http-dispatch-policy";
 import { inspectionClaimsPermission } from "./http-inspection-claims-policy";
+import { rentalInsurancePermission } from "./http-rental-insurance-policy";
 import { ACQUISITION_ACTIONS, ACQUISITION_READ_CODES, acquisitionWritePermission, type AcquisitionAction } from "./asset-acquisitions";
 import type { Prisma, PrismaClient } from "@prisma/client";
 import {
@@ -24,6 +25,7 @@ import {
   type SystemUserRow
 } from "@rental-os/platform-contracts";
 import { RentalCategoryCode, type RentalCapability } from "./contracts";
+import { forecastPermission } from "./http-forecast-policy";
 import { ASSET_PROFILE_READ_CODES } from "./asset-operating-profile";
 import { LOT_READ_CODES } from "./operating-lots";
 import { ASSET_EXIT_ACTIONS, ASSET_EXIT_READ_CODES, ASSET_EXIT_WRITE_CODES } from "./asset-exit";
@@ -128,6 +130,8 @@ function requiredCapability(path: string): RentalCapability | undefined {
 function isNewBusinessRoute(method: string, path: string): boolean {
   if (method.toUpperCase() !== "POST") return false;
   if (path === "/rental/v1/orders" || path === "/rental/v1/quotes") return true;
+  if (path === "/rental/v1/forecast/runs" || path === "/rental/v1/forecast/evaluate") return true;
+  if (path === "/rental/v1/forecast/advice/generate" || path === "/rental/v1/forecast/advice/prepare") return true;
   if (path === "/client/v1/orders" || path === "/client/v1/quotes") return true;
   if (/^\/client\/v1\/cycles\/(confirm|renewal|renew)$/u.test(path) || path === "/rental/v1/cycles/draft" || path === "/rental/v1/cycles/preview") return true;
   if (/^\/(client|rental)\/v1\/waitlist\/(register|revise|search|delegate|quote|order|preview|notify)$/u.test(path)) return true;
@@ -374,9 +378,11 @@ function requiredPermissions(method: string, path: string) {
   if (/^\/rental\/v1\/partner-agreements\/[^/]+\/commands$/u.test(path))
     return method === "POST" ? [...new Set(Object.values(PARTNER_WRITE_CODES))] : [UNMATCHED_ROUTE_PERMISSION];
   if (path.startsWith("/rental/v1/cycles/")) return [cyclePermission(method,path) ?? UNMATCHED_ROUTE_PERMISSION];
+  if (path.startsWith("/rental/v1/forecast/")) return [forecastPermission(method,path) ?? UNMATCHED_ROUTE_PERMISSION];
   if (path.startsWith("/rental/v1/preventive/")) return [preventivePermission(method, path) ?? UNMATCHED_ROUTE_PERMISSION];
   if (path.startsWith("/rental/v1/dispatch/")) return [dispatchPermission(method, path) ?? UNMATCHED_ROUTE_PERMISSION];
   if (path.startsWith("/rental/v1/inspection-claims/")) return [inspectionClaimsPermission(method, path) ?? UNMATCHED_ROUTE_PERMISSION];
+  if (/^\/rental\/v1\/orders\/[^/]+\/insurance(?:\/|$)/u.test(path)) return [rentalInsurancePermission(method, path) ?? UNMATCHED_ROUTE_PERMISSION];
   if (path.startsWith("/rental/v1/waitlist/")) return [waitlistPermission(method, path) ?? UNMATCHED_ROUTE_PERMISSION];
   if (taskCenterHistoryReadPaths.has(path))
     return method.toUpperCase() === AI_TASK_CENTER_HTTP_DRAFT.method ? [] : [UNMATCHED_ROUTE_PERMISSION];

@@ -2,6 +2,8 @@
 import { z } from "zod";
 import { assetProfileId as id, ASSET_PROFILE_OPERATION_PATTERN } from "./asset-operating-profile";
 import type { RentalOrderServiceOccurrence } from "./contracts";
+import type { DispatchExternalAvailability } from "./transport-dispatch-external";
+export * from "./transport-dispatch-external";
 
 export const DISPATCH_VIEW = "rental-core:dispatch:view";
 export const DISPATCH_RESOURCE = "rental-core:dispatch:resource";
@@ -22,6 +24,12 @@ export const dispatchSource = z.discriminatedUnion("kind", [
 ]);
 export type DispatchSource = z.infer<typeof dispatchSource>;
 export type DispatchLocal = Extract<DispatchSource, { kind: "local" }>;
+/** 承运与地图分别按当前宿主参加者和租户政策观察，原人工办理入口随能力保留。 */
+export interface DispatchCapabilities {
+  locationId: string; observedAt: string;
+  carrier: DispatchExternalAvailability & { fallback: "original_shipments" };
+  routing: DispatchExternalAvailability & { fallback: "manual_schedule" };
+}
 const pendingCursor = z.object({ appointmentAt: time, orderId: id }).strict();
 export const DISPATCH_PENDING_PAGE = { default: 20, maximum: 100 } as const;
 export const dispatchPendingList = z.object({ locationId: id, direction, after: pendingCursor.optional(),
@@ -89,6 +97,8 @@ export const dispatchPlan = z.object({ routeId: z.string().uuid(), locationId: i
 export type DispatchPlan = z.infer<typeof dispatchPlan>;
 export interface DispatchPreview {
   planHash: string; timeZone: string; startsAt: string; endsAt: string; peak: TransportLoad;
+  /** 新试排明确采用已确认的人工行驶缓冲；旧修订缺项沿原保存内容回读。 */
+  travelSource?: "manual";
   legs: { fromStop: number; departAt: string; earliestArrivalAt: string; load: TransportLoad }[];
   /** 与站序一一对应，按本次实际安排的份额冻结原行和实物。旧修订没有清单时不能用今天的分配补写。 */
   manifest?: { orderId: string; orderStatus: string; appointmentHash: string; collectionHash?: string; windowStart: string; windowEnd: string;
@@ -149,6 +159,7 @@ export interface DispatchResourcePage {
   rows: { id: string; name: string; enabled: boolean; revision: number; recordedAt: string }[];
   nextAfter: string | null;
 }
+/** 每个方向投影当前执行中的安排，或最近一份已办结果。空列表表示尚无调度安排，正式交付与实收仍读原订单。 */
 export interface DispatchPersonalProgress {
   orderId: string; stops: { direction: DispatchLocal["direction"]; plannedAt: string; status: "scheduled" | "travelling" | "arrived" | "in_transit" | "completed" | "follow_up" }[];
 }

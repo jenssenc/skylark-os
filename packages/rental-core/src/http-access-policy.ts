@@ -32,9 +32,13 @@ import { FilesController } from "./http-files.controller";
 import { AcquisitionEvidenceController } from "./http-acquisition-evidence.controller";
 import { ClientWaitlistController, RentalWaitlistController } from "./http-waitlist.controller";
 import { ClientCyclesController, RentalCyclesController } from "./http-recurring-rental.controller";
+import { RentalForecastController } from "./http-forecast.controller";
+import { RentalForecastAdviceController } from "./http-forecast-advice.controller";
 import { RentalPreventiveController } from "./http-preventive.controller";
-import { RentalDispatchController } from "./http-dispatch.controller";
+import { ClientDispatchController, RentalDispatchController } from "./http-dispatch.controller";
 import { RentalInspectionClaimsController } from "./http-inspection-claims.controller";
+import { ClientClaimMaterialsController, RentalClaimMaterialsController } from "./http-inspection-claim-materials.controller";
+import { RentalInsuranceController } from "./http-rental-insurance.controller";
 import { AssetControlEvidenceController } from "./http-asset-control-evidence.controller";
 import { StaffUploadsController } from "./http-staff-uploads.controller";
 import { PaymentWebhookController } from "./http-payment-webhook.controller";
@@ -91,8 +95,11 @@ const acquisitionFiles = AcquisitionEvidenceController.prototype;
 const personalWait = ClientWaitlistController.prototype, employeeWait = RentalWaitlistController.prototype;
 const personalCycle = ClientCyclesController.prototype, employeeCycle = RentalCyclesController.prototype;
 const preventive = RentalPreventiveController.prototype;
-const dispatch = RentalDispatchController.prototype;
+const dispatch = RentalDispatchController.prototype, clientDispatch = ClientDispatchController.prototype;
 const claims = RentalInspectionClaimsController.prototype;
+const claimFiles = RentalClaimMaterialsController.prototype;
+const insurance = RentalInsuranceController.prototype;
+const clientClaimFiles = ClientClaimMaterialsController.prototype;
 const controlFiles = AssetControlEvidenceController.prototype;
 const staffAuth = StaffAuthController.prototype, authExtensions = RentalAuthExtensionsController.prototype;
 const webhook = PaymentWebhookController.prototype;
@@ -166,14 +173,34 @@ function unresolved(controller: Type<unknown>, handlers: readonly Function[], re
 /** Only this bounded set has been traced through its current services. Additional
  * declarations must name actual controller functions and their reviewed boundary. */
 export const RENTAL_HTTP_REVIEWED_ACCESS: readonly RentalHttpAccessDeclaration[] = Object.freeze([
+  ...reviewed(RentalInsuranceController, [insurance.catalog, insurance.list, insurance.detail, insurance.original], "buffered-read",
+    "原主体、订单地点及保险查看权内核对真实产品、保单与本人收据"),
+  ...reviewed(RentalInsuranceController, [insurance.prepare, insurance.submit, insurance.reconcile], "transactional-write",
+    "原订单锁内冻结保险人报价、登记唯一派发意图，只沿原申请查询并追加受信回应"),
+  ...reviewed(RentalClaimMaterialsController, [claimFiles.detail, claimFiles.original], "buffered-read",
+    "按订单、案件、地点和原阶段文件权限读取，只按本人原操作号恢复"),
+  ...reviewed(RentalClaimMaterialsController, [claimFiles.record], "transactional-write",
+    "锁原订单核当前材料版本及案件修订，补件、披露决定和原号收据同一事务写入"),
+  ...reviewed(ClientClaimMaterialsController, [clientClaimFiles.detail], "buffered-read",
+    "只按原客户会话、本人订单、原案件和明确逐件披露读取"),
+  ...[...reviewed(RentalClaimMaterialsController, [claimFiles.content], "buffered-read", "原订单及案件文件 ACL 在冻结字节读取前后复验"),
+    ...reviewed(ClientClaimMaterialsController, [clientClaimFiles.content], "buffered-read", "原客户、案件与披露在原件读取前后复验")]
+    .map(item => ({ ...item, review: { ...item.review, response: "buffered-native" as const } })),
   ...reviewed(RentalInspectionClaimsController, [claims.detail, claims.original], "buffered-read",
     "按原订单与检查地点、当前案件权限读同版原件。原号仅查本人收据，返回前核当前身份"),
   ...reviewed(RentalInspectionClaimsController, [claims.record], "transactional-write",
     "原经营事务锁定原单后核检查、费用版本和案件修订，仅追加跟进与本人收据"),
-  ...reviewed(RentalDispatchController, [dispatch.origin, dispatch.resources, dispatch.resource, dispatch.routes, dispatch.route], "buffered-read",
+  ...reviewed(ClientDispatchController, [clientDispatch.personal], "buffered-read",
+    "原客户签名会话租约与本人订单在同一事务核验，只返回本单各方向预约和运输进度，返回前重新核验原会话"),
+  ...reviewed(RentalDispatchController, [dispatch.origin, dispatch.resources, dispatch.resource, dispatch.routes, dispatch.route,
+    dispatch.carrierQuery, dispatch.routingQuery], "buffered-read",
     "原单、承运、调拨和排班按当前经营范围核地点、权益和原件权限，返回前复核身份"),
+  ...reviewed(RentalDispatchController, [dispatch.capabilities], "buffered-read",
+    "按当前调度权益、空间和地点读取实际宿主参加者、政策及原人工办理方式，返回前复核身份"),
   ...reviewed(RentalDispatchController, [dispatch.original], "buffered-read",
     "依本人原键核收据与当时修订，沿当前权限和地点回读"),
+  ...reviewed(RentalDispatchController, [dispatch.carrierCallbackOriginal], "buffered-read",
+    "在当前原订单与两端地点读权内核承运原收据、供应方事件和来源，返回前复核身份"),
   ...reviewed(RentalDispatchController, [dispatch.pending], "buffered-read",
     "只读本经营空间、本人及两端地点已获权的待派订单，逐方向排除当前占用，返回前复核身份"),
   ...reviewed(RentalDispatchController, [dispatch.preview], "buffered-read",
@@ -209,6 +236,17 @@ export const RENTAL_HTTP_REVIEWED_ACCESS: readonly RentalHttpAccessDeclaration[]
     "本人会话及周期权益参加原建单或续租事务，原修订和回执同进退；申请待补款不延长占用"),
   ...reviewed(RentalCyclesController, [employeeCycle.list, employeeCycle.detail, employeeCycle.bills, employeeCycle.original, employeeCycle.preview], "buffered-read",
     "当前客户、地点、报价和原订单可见交集，资金另核财务权限，原号不重做"),
+  ...reviewed(RentalForecastController, [RentalForecastController.prototype.sources, RentalForecastController.prototype.list,
+    RentalForecastController.prototype.detail, RentalForecastController.prototype.original], "buffered-read",
+    "当前经营空间与地点，原订单和报价各自核权，可重复读固定截止；成本、候补和库存分别核权，只读有界来源"),
+  ...reviewed(RentalForecastController, [RentalForecastController.prototype.capture, RentalForecastController.prototype.evaluate], "transactional-write",
+    "原幂等动作与固定输入同一事务保存；同号不重采，回读重核当前原对象范围，不执行经营动作"),
+  ...reviewed(RentalForecastAdviceController, [RentalForecastAdviceController.prototype.list, RentalForecastAdviceController.prototype.detail,
+    RentalForecastAdviceController.prototype.original], "buffered-read",
+    "固定来源与当前地点和对象交集，成本和原动作分别核权；未知只核本人原建议号"),
+  ...reviewed(RentalForecastAdviceController, [RentalForecastAdviceController.prototype.generate, RentalForecastAdviceController.prototype.view,
+    RentalForecastAdviceController.prototype.ignore, RentalForecastAdviceController.prototype.prepare, RentalForecastAdviceController.prototype.observe], "transactional-write",
+    "仅追加建议、本人准备和原结果观察；采用核原版本和期限，原退出申请、审批、实物及资金均不由建议执行"),
   ...reviewed(RentalCyclesController, [employeeCycle.draft, employeeCycle.withdraw, employeeCycle.issue, employeeCycle.allocate, employeeCycle.correct], "transactional-write",
     "原岗位与协议修订在同一事务复验；出账和归集另锁原订单、核资金来源，不扣款"),
   ...reviewed(RentalCyclesController, [employeeCycle.contact], "transactional-write",

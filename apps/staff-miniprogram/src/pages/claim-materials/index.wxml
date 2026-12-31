@@ -1,0 +1,63 @@
+<page-meta page-style="{{themeStyle}}" root-class="{{themeClass}}"></page-meta>
+<view class="screen claim-materials {{themeClass}}">
+  <nav-bar title="案件材料"></nav-bar>
+  <view class="section">
+    <view class="title">{{orderNo || '原订单案件材料'}}</view>
+    <button class="btn btn--outline btn--block mt-16" bindtap="refresh" disabled="{{busy}}" loading="{{loading}}">重新读取</button>
+    <view wx:if="{{error}}" class="notice notice--warning mt-12" role="alert">{{error}}</view>
+    <view wx:if="{{result}}" class="notice mt-12" role="status">{{result}}</view>
+    <view wx:if="{{!loading && !cases.length && !error}}" class="card">尚无可读取的已登记案件，请从原检查异常办理。</view>
+    <picker wx:if="{{cases.length}}" range="{{cases}}" value="{{caseIndex}}" bindchange="selectCase" disabled="{{busy}}">
+      <view class="choice">{{caseIndex >= 0 ? cases[caseIndex] : '选择原案件'}}</view>
+    </picker>
+    <view wx:if="{{revision}}" class="muted small mt-12">案件修订 {{revision}} · 照片按原检查及异常序号核对</view>
+    <view wx:for="{{materials}}" wx:key="id" class="card">
+      <view class="subtitle">{{item.title}}</view>
+      <text class="small mt-8">{{item.detail}}</text>
+      <text wx:if="{{item.hash}}" class="muted small mt-8" selectable="true">内容摘要 {{item.hash}}</text>
+      <button wx:if="{{item.available}}" class="btn btn--outline btn--block mt-12" data-id="{{item.id}}" bindtap="preview" disabled="{{busy}}">{{preview === item.id ? '收起原图' : '查看这一件原图'}}</button>
+      <image wx:if="{{preview === item.id && image}}" class="material-image" src="{{image}}" mode="widthFix" show-menu-by-longpress="{{false}}" binderror="imageError"></image>
+      <button wx:if="{{canDisclose && item.available && !item.visible}}" class="btn btn--secondary btn--block mt-12" data-id="{{item.id}}" data-action="disclose" bindtap="submit" disabled="{{busy || pending || preview !== item.id}}">向原订单本人披露这一件</button>
+      <button wx:if="{{canDisclose && item.visible}}" class="btn btn--outline btn--block mt-12" data-id="{{item.id}}" data-action="withdraw" bindtap="submit" disabled="{{busy || pending}}">停止订单本人查看这一件</button>
+      <text wx:for="{{item.history}}" wx:for-item="event" wx:key="*this" class="muted small mt-12">{{event}}</text>
+    </view>
+    <view wx:if="{{canAttach || uploadKey}}" class="card">
+      <view class="subtitle">{{canAttach ? '补充原检查材料' : '核对原上传'}}</view>
+      <block wx:if="{{canAttach}}">
+        <picker range="{{sources}}" value="{{sourceIndex}}" data-name="sourceIndex" bindchange="field" disabled="{{busy || pending || uploadKey}}">
+          <view class="choice">{{sourceIndex >= 0 ? sources[sourceIndex] : '选择本案原检查异常'}}</view>
+        </picker>
+        <button class="btn btn--outline btn--block mt-12" bindtap="choosePhoto" disabled="{{busy || pending || uploadKey || sourceIndex < 0}}">拍照或选择一张材料</button>
+      </block>
+      <view wx:if="{{uploadKey}}" class="notice mt-12">
+        <text class="small" selectable="true">原上传号 {{uploadKey}}</text>
+        <text wx:if="{{uploaded}}" class="small mt-8" selectable="true">原文件号 {{uploaded}}</text>
+        <view class="small mt-8">{{uploadReady ? '原上传已核验' : '原上传结果待核，仅核对原号'}}</view>
+        <button class="btn btn--outline btn--block mt-12" bindtap="recoverUpload" disabled="{{busy}}">核验原上传</button>
+        <button class="btn btn--ghost btn--block mt-12" bindtap="endUpload" disabled="{{busy || pending}}">核对终态并结束本次选择</button>
+      </view>
+      <block wx:if="{{canAttach}}">
+        <picker range="{{providerLabels}}" value="{{providerIndex}}" data-name="providerIndex" bindchange="field" disabled="{{busy || pending}}"><view class="choice">材料提供方 · {{providerLabels[providerIndex]}}</view></picker>
+        <label for="claim-retention">保留依据</label>
+        <textarea id="claim-retention" class="choice" value="{{retention}}" maxlength="1000" placeholder="填写收集与保留这份材料的依据" data-name="retention" bindinput="field" disabled="{{busy || pending}}"></textarea>
+        <view class="small mt-12">材料发生时间 {{zone ? '· ' + zone : '· 缺证时留空'}}</view>
+        <view class="time-fields">
+          <picker mode="date" value="{{date}}" data-name="date" bindchange="field" disabled="{{busy || pending || !zone}}"><view class="choice">{{date || '发生日期（可选）'}}</view></picker>
+          <picker mode="time" value="{{time}}" data-name="time" bindchange="field" disabled="{{busy || pending || !zone}}"><view class="choice">{{time || '发生时间（可选）'}}</view></picker>
+        </view>
+        <button wx:if="{{date || time}}" class="btn btn--ghost mt-8" bindtap="clearTime" disabled="{{busy || pending}}">清空未核实时间</button>
+        <button class="btn btn--primary btn--block mt-16" data-action="attach" bindtap="submit" disabled="{{busy || pending || !uploadReady}}">确认关联为内部材料</button>
+      </block>
+    </view>
+    <view wx:if="{{canAttach || canDisclose}}" class="card">
+      <label for="claim-reason">本次办理原因</label>
+      <textarea id="claim-reason" class="choice" value="{{reason}}" maxlength="1000" data-name="reason" bindinput="field" disabled="{{busy || pending}}" placeholder="补件、逐件披露或停止查看的原因"></textarea>
+    </view>
+    <view class="card">
+      <view class="subtitle">核对本人原材料操作</view>
+      <text wx:if="{{pending}}" class="small mt-8" selectable="true">待核原号 {{pending}}</text>
+      <input class="choice" value="{{operation}}" maxlength="128" placeholder="原操作号" data-name="operation" bindinput="field" disabled="{{busy || pending}}" />
+      <button class="btn btn--outline btn--block mt-12" bindtap="original" disabled="{{busy || !operation}}">读取原结果</button>
+    </view>
+  </view>
+</view>

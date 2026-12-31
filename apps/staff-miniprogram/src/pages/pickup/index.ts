@@ -13,6 +13,7 @@ import { themeBehavior } from "../../core/theme-behavior";
 import { formatBusinessRange } from "../../core/time";
 import { ROUTES, buildUrl, confirmDialog, relaunch, toast } from "../../core/ui";
 import { uploadStaffImage } from "../../api/uploads";
+import { checkDispatchStop, dispatchTarget, recheckDispatchStop, returnToTask } from "../dispatch/handover";
 import { emptyInspectionHandover, handoverPageSession, showInspectionHandover, clearInspectionHandoverPage,
   hideInspectionHumanForm, recoverInspectionSignature, readInspectionHandoverReceipt, previewInspectionHumanValues,
   adoptInspectionHumanValues, cancelInspectionHumanValues, openInspectionHumanReview, beginInspectionFormEdit,
@@ -53,6 +54,7 @@ Page({
   behaviors: [themeBehavior],
   data: { ...emptyInspectionHandover(), aiInspectionRecording: false, aiInspectionMediaBusy: false, aiInspectionMediaReady: false, aiInspectionCanUpload: false, aiInspectionCanSaveDraft: false, aiInspectionCanRecoverMedia: false, aiInspectionCanVerifyUpload: false, aiInspectionMediaMessage: '', aiInspectionTaskVisible: false, aiInspectionTaskLoading: false, aiInspectionTaskMessage: "", aiInspectionVisible: false, aiInspectionHistoryLoading: false, aiInspectionHistoryMessage: "", view: loadingState() as ViewState, id: "", orderNo: "", customer: "", phone: "", period: "", location: "", itemLabel: "物品", pickupLabel: "领取", groups: [] as DeviceGroup[], sharedFields: [] as InspectionFieldRow[], hasBulk: false, gates: [] as GateItem[], templateName: "", noTemplate: false, hasDeliveryAddress: false, deliveryLabel: "配送", deliveryRecipient: "", deliveryPhone: "", deliveryAddressText: "", busy: false, uploading: false, signatureWidth: 320, signatureHeight: 150, signatureDrawn: false, signatureFileAssetId: "", error: "" },
   order: undefined as RentalOrder | undefined,
+  task: undefined as ReturnType<typeof dispatchTarget>,
   template: undefined as RentalInspectionTemplate | undefined,
   boolCodes: [] as string[],
   signatureContext: undefined as WechatMiniprogram.CanvasContext | undefined,
@@ -110,7 +112,9 @@ Page({
     restoreInspectionHandover(this, 'pickup', () => createOriginalHandoverKey(action, this.data.id), action);
   },
   async onReadHandoverReceipt() {
-    if (await readInspectionHandoverReceipt(this, this.handoverSession())) {
+    const session = this.handoverSession();
+    if (await readInspectionHandoverReceipt(this, session) && session.current()) {
+      if (this.task && returnToTask(this.getOpenerEventChannel(), this.data.id, session.receiptQuery())) return;
       toast('已核对原领取提交', { icon: 'success' }); relaunch(buildUrl(ROUTES.order, { id: this.data.id }));
     }
   },
@@ -131,7 +135,12 @@ Page({
     hideInspectionHumanForm(this);
     stopInspectionPageRecording(this, true); cancelInspectionPageUpload(this); hideInspectionPage(this); hideInspectionTaskPage(this); this.setData({ uploading: false, busy: false, aiInspectionRecording: false, aiInspectionMediaBusy: false }); },
   onUnload() { this.inspectionPageShown = false; this.clearInspectionContext(); this.inspectionContextUnsubscribe?.(); this.inspectionContextUnsubscribe = undefined; },
-  onLoad(query: Record<string, string>) { this.inspectionPageShown = false; this.inspectionAccessKey = null; this.inspectionReadRequired = false; this.clearInspectionContext(); const width = Math.max(240, wx.getSystemInfoSync().windowWidth - 48); this.setData({ id: query.id ?? "", signatureWidth: width }); },
+  onLoad(query: Record<string, string>) {
+    this.task = dispatchTarget(query);
+    this.inspectionPageShown = false; this.inspectionAccessKey = null; this.inspectionReadRequired = false; this.clearInspectionContext();
+    const width = Math.max(240, wx.getSystemInfoSync().windowWidth - 48);
+    this.setData({ id: query.id ?? "", signatureWidth: width });
+  },
   onShow() {
     this.inspectionPageShown = true;
     if (!isSignedIn()) { this.clearInspectionContext(); this.inspectionPageShown = false; relaunch(ROUTES.login); return; }
@@ -172,6 +181,8 @@ Page({
       this.template = templates.find((row) => row.enabled && row.categoryCode === order.categoryCode);
       this.restoreHandover();
       if (order.status !== 'ready_for_pickup') { this.setData({ view: blockedState('当前不能办理领取', `订单当前状态：${order.status}`) }); return; }
+      const dispatched = this.task ? await checkDispatchStop(this.task, order, "pickup") : undefined;
+      if (!work.current()) return;
       invalidateInspectionHandoverForm(this);
       this.signatureDrawing = false;
       this.signatureContext?.clearRect(0, 0, this.data.signatureWidth, this.data.signatureHeight); this.signatureContext?.draw();
@@ -181,7 +192,7 @@ Page({
       const sharedFields = allRows.filter((row) => row.type !== "boolean");
       this.boolCodes = boolRows.map((row) => row.code);
       const idLabel = terms().identifierLabel;
-      const deviceAllocs = order.allocations.filter((row) => PICKUP_ALLOCATION_STATUSES.includes(row.status));
+      const deviceAllocs = order.allocations.filter((row) => dispatched ? dispatched.has(row.id) : PICKUP_ALLOCATION_STATUSES.includes(row.status));
       const rawDevices = deviceAllocs.length
         ? deviceAllocs.map((row) => { const line = order.lines.find((entry) => entry.id === row.orderLineId); return { allocationId: row.id, itemGroupId: row.itemGroupId ?? line?.itemGroupId ?? "", title: row.metadata?.itemGroupName ?? line?.itemGroupName ?? terms().itemGroupLabel, identifier: row.assetNo ? `${idLabel} ${row.assetNo}` : `×${row.quantity}` }; })
         : order.lines.map((line) => ({ allocationId: line.id, itemGroupId: line.itemGroupId, title: line.itemGroupName, identifier: `×${line.quantity - (line.cancelledQuantity ?? 0)}` }));
@@ -195,7 +206,9 @@ Page({
   /** 门禁核对：资源锁定与资金能从 order/funding 判断；资质与营业时段前端无法确定，标注由服务端提交时校验。 */
   buildGates(order: RentalOrder, funding: Awaited<ReturnType<typeof getOrderFunding>> | undefined): GateItem[] {
     const gates: GateItem[] = [];
-    if (funding) {
+    if (funding?.orderId === order.id && funding.balanceBasis === "real"
+      && [funding.rental?.due, funding.rental?.pendingExtensionAmount, funding.deposit?.balance, funding.deposit?.requiredAmount,
+        funding.preauthorization?.balance, funding.preauthorization?.requiredAmount].every(Number.isFinite)) {
       // 读服务端权威待收（含线上支付已入账、退款回冲、待补款续租），与提交时的 assertReadyForPickup 同源。
       const rentalOutstanding = funding.rental.due;
       const depositReady = funding.deposit.balance >= funding.deposit.requiredAmount;
@@ -203,10 +216,12 @@ Page({
       const credit = funding.rental.creditSettlement === true;
       const ready = (credit ? funding.rental.pendingExtensionAmount <= 0 : rentalOutstanding <= 0.009) && depositReady && preauthReady;
       gates.push({ key: "funding", label: "资金到位", tone: ready ? (credit ? "neutral" : "success") : "warning",
-        status: ready ? (credit ? "企业账期" : "已收妥") : "待满足",
-        hint: !ready ? "请核对保证金、预授权和待收款项" : credit ? "租金按企业账期办理，提交时复核原授信" : "租金与押金已按快照收妥" });
+        status: ready ? (credit ? "企业账期" : "已满足") : "待满足",
+        hint: !ready ? "请核对保证金、预授权和待收款项" : credit ? "租金按企业账期办理，提交时复核原授信" : "当前待收款与担保满足交接条件，实收请核对原资金记录" });
     } else {
-      gates.push({ key: "funding", label: "资金到位", tone: "neutral", status: "提交时校验", hint: "资金状态由服务端在提交时复核" });
+      const simulated = funding?.orderId === order.id && funding.balanceBasis === "simulated";
+      gates.push({ key: "funding", label: "资金到位", tone: "neutral", status: simulated ? "演练余额" : "提交时校验",
+        hint: simulated ? "当前仅有演练余额，实际资金待核实" : "资金状态由服务端在提交时复核" });
     }
     const active = order.allocations.filter((row) => ["pre_assigned", "locked", "allocated", "picked_up"].includes(row.status));
     const required = order.reservations.filter((row) => !RESERVATION_DEAD.includes(row.status)).reduce((sum, row) => sum + Math.max(0, row.quantity - row.releasedQuantity), 0);
@@ -351,6 +366,10 @@ Page({
     let lockToken: string | undefined;
     try {
       if (!work.current()) return;
+      if (this.task) {
+        await recheckDispatchStop(this.task, this.order, "pickup", work.current);
+        if (!work.current()) return;
+      }
       const key = session.key();
       const lock = await operationLock(work.orderId, { action: "acquire" });
       lockToken = lock.token;

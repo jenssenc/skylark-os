@@ -11,6 +11,7 @@ import { themeBehavior } from "../../core/theme-behavior";
 import { formatBusinessRange } from "../../core/time";
 import { ROUTES, buildUrl, confirmDialog, relaunch, toast } from "../../core/ui";
 import { uploadStaffImage } from "../../api/uploads";
+import { checkDispatchStop, dispatchTarget, recheckDispatchStop, returnableItem, returnToTask } from "../dispatch/handover";
 import { emptyInspectionHandover, handoverPageSession, showInspectionHandover, clearInspectionHandoverPage,
   hideInspectionHumanForm, recoverInspectionSignature, readInspectionHandoverReceipt, previewInspectionHumanValues,
   adoptInspectionHumanValues, cancelInspectionHumanValues, openInspectionHumanReview, beginInspectionFormEdit,
@@ -27,8 +28,19 @@ import { openInspectionTaskPage, clearInspectionTaskPage, hideInspectionTaskPage
 /** 逐设备卡：一台可归还资源一张卡，卡内是本次归还的选择/数量与**逐台**勾选的 boolean 验收项。 */
 interface ReturnAllocation { id: string; title: string; identifier: string; max: number; quantity: string; selected: boolean; fields: InspectionFieldRow[]; }
 
-/** 归还时以订单费用行区分的异常费用（损坏/逾期/取消）。 */
-const EXCEPTION_CHARGE_TYPES = ["damage", "overdue", "cancellation"];
+// 原订单费用行和应付各自列示。验收不会按本趟回收数量拆款或确认实收。
+function orderFees(order?: RentalOrder) {
+  const lines = order?.chargeLines;
+  return {
+    currency: order?.currency ?? "",
+    feeRent: order?.rentalAmount ?? null,
+    feeFinal: order?.finalPayableAmount ?? null,
+    chargeLinesKnown: Array.isArray(lines),
+    charges: (lines ?? []).map((line, index) => ({
+      key: index + ":" + line.code, label: line.name || line.code || "费用项待核实", amount: line.amount ?? null
+    }))
+  };
+}
 
 /** Local display witness from the original session. Token rotation and code
  * ordering are not permission changes; the server still authorizes every read. */
@@ -47,8 +59,10 @@ function inspectionReadBlock(): ViewState | null {
 
 Page({
   behaviors: [themeBehavior],
-  data: { ...emptyInspectionHandover(), aiInspectionRecording: false, aiInspectionMediaBusy: false, aiInspectionMediaReady: false, aiInspectionCanUpload: false, aiInspectionCanSaveDraft: false, aiInspectionCanRecoverMedia: false, aiInspectionCanVerifyUpload: false, aiInspectionMediaMessage: '', aiInspectionTaskVisible: false, aiInspectionTaskLoading: false, aiInspectionTaskMessage: "", aiInspectionVisible: false, aiInspectionHistoryLoading: false, aiInspectionHistoryMessage: "", view: loadingState() as ViewState, id: "", orderNo: "", customer: "", phone: "", period: "", itemLabel: "物品", pickupLabel: "领取", returnLabel: "归还", returnLocation: "", allocations: [] as ReturnAllocation[], sharedFields: [] as InspectionFieldRow[], hasBulk: false, templateName: "", noTemplate: false, currency: "", feeRent: 0, feeException: 0, feeOther: 0, feeFinal: 0, busy: false, uploading: false, signatureWidth: 320, signatureHeight: 150, signatureDrawn: false, signatureFileAssetId: "", error: "" },
+  data: { ...emptyInspectionHandover(), ...orderFees(), aiInspectionRecording: false, aiInspectionMediaBusy: false, aiInspectionMediaReady: false, aiInspectionCanUpload: false, aiInspectionCanSaveDraft: false, aiInspectionCanRecoverMedia: false, aiInspectionCanVerifyUpload: false, aiInspectionMediaMessage: '', aiInspectionTaskVisible: false, aiInspectionTaskLoading: false, aiInspectionTaskMessage: "", aiInspectionVisible: false, aiInspectionHistoryLoading: false, aiInspectionHistoryMessage: "", view: loadingState() as ViewState, id: "", orderNo: "", customer: "", phone: "", period: "", itemLabel: "物品", pickupLabel: "领取", returnLabel: "归还", returnLocation: "", allocations: [] as ReturnAllocation[], sharedFields: [] as InspectionFieldRow[], hasBulk: false, templateName: "", noTemplate: false, dispatchBatch: false, busy: false, uploading: false, signatureWidth: 320, signatureHeight: 150, signatureDrawn: false, signatureFileAssetId: "", error: "" },
   order: undefined as RentalOrder | undefined,
+  task: undefined as ReturnType<typeof dispatchTarget>,
+  collected: undefined as Map<string, number> | undefined,
   template: undefined as RentalInspectionTemplate | undefined,
   boolCodes: [] as string[],
   signatureContext: undefined as WechatMiniprogram.CanvasContext | undefined,
@@ -61,13 +75,14 @@ Page({
   inspectionContextUnsubscribe: undefined as (() => void) | undefined,
   inspectionUploadAbort: undefined as (() => void) | undefined,
   clearInspectionContext() {
+    this.collected = undefined;
     this.inspectionPageEpoch++; clearInspectionPageMedia(this); this.inspectionUploadAbort?.(); this.inspectionUploadAbort = undefined;
     clearInspectionHandoverPage(this);
     this.order = undefined; this.template = undefined; this.boolCodes = []; this.inspectionLoadedScope = '';
     this.signatureDrawing = false; this.signatureContext = undefined;
     clearInspectionPage(this); clearInspectionTaskPage(this);
     this.setData({ orderNo: '', customer: '', phone: '', period: '', returnLocation: '', sharedFields: [], busy: false, uploading: false,
-      signatureDrawn: false, signatureFileAssetId: '', templateName: '', noTemplate: true, error: '', aiInspectionRecording: false, aiInspectionMediaBusy: false, aiInspectionMediaReady: false, aiInspectionCanUpload: false, aiInspectionCanSaveDraft: false, aiInspectionCanRecoverMedia: false, aiInspectionCanVerifyUpload: false, aiInspectionMediaMessage: '', allocations: [], currency: '', feeRent: 0, feeException: 0, feeOther: 0, feeFinal: 0 });
+      signatureDrawn: false, signatureFileAssetId: '', templateName: '', noTemplate: true, error: '', aiInspectionRecording: false, aiInspectionMediaBusy: false, aiInspectionMediaReady: false, aiInspectionCanUpload: false, aiInspectionCanSaveDraft: false, aiInspectionCanRecoverMedia: false, aiInspectionCanVerifyUpload: false, aiInspectionMediaMessage: '', allocations: [], dispatchBatch: false, ...orderFees() });
   },
   observeInspectionAccess() {
     const key = inspectionReadAccessKey();
@@ -104,7 +119,9 @@ Page({
     restoreInspectionHandover(this, 'return', () => createOriginalHandoverKey('return.handover', this.data.id), 'return.handover');
   },
   async onReadHandoverReceipt() {
-    if (await readInspectionHandoverReceipt(this, this.handoverSession())) {
+    const session = this.handoverSession();
+    if (await readInspectionHandoverReceipt(this, session) && session.current()) {
+      if (this.task && returnToTask(this.getOpenerEventChannel(), this.data.id, session.receiptQuery())) return;
       toast('已核对原归还提交', { icon: 'success' }); relaunch(buildUrl(ROUTES.order, { id: this.data.id }));
     }
   },
@@ -125,7 +142,12 @@ Page({
     hideInspectionHumanForm(this);
     stopInspectionPageRecording(this, true); cancelInspectionPageUpload(this); hideInspectionPage(this); hideInspectionTaskPage(this); this.setData({ uploading: false, busy: false, aiInspectionRecording: false, aiInspectionMediaBusy: false }); },
   onUnload() { this.inspectionPageShown = false; this.clearInspectionContext(); this.inspectionContextUnsubscribe?.(); this.inspectionContextUnsubscribe = undefined; },
-  onLoad(query: Record<string, string>) { this.inspectionPageShown = false; this.inspectionAccessKey = null; this.inspectionReadRequired = false; this.clearInspectionContext(); const width = Math.max(240, wx.getSystemInfoSync().windowWidth - 48); this.setData({ id: query.id ?? "", signatureWidth: width }); },
+  onLoad(query: Record<string, string>) {
+    this.task = dispatchTarget(query);
+    this.inspectionPageShown = false; this.inspectionAccessKey = null; this.inspectionReadRequired = false; this.clearInspectionContext();
+    const width = Math.max(240, wx.getSystemInfoSync().windowWidth - 48);
+    this.setData({ id: query.id ?? "", signatureWidth: width });
+  },
   onShow() {
     this.inspectionPageShown = true;
     if (!isSignedIn()) { this.clearInspectionContext(); this.inspectionPageShown = false; relaunch(ROUTES.login); return; }
@@ -174,20 +196,52 @@ Page({
       const sharedFields = allRows.filter((row) => row.type !== "boolean");
       this.boolCodes = boolRows.map((row) => row.code);
       const idLabel = terms().identifierLabel;
-      const allocations: ReturnAllocation[] = order.allocations.filter((row) => row.status === "picked_up").map((row) => { const line = order.lines.find((entry) => entry.id === row.orderLineId); return { id: row.id, title: row.metadata?.itemGroupName ?? line?.itemGroupName ?? row.itemGroupId ?? terms().itemGroupLabel, identifier: row.assetNo ? `${idLabel} ${row.assetNo}` : `×${row.quantity}`, max: row.quantity, quantity: String(row.quantity), selected: true, fields: boolRows.map((field) => ({ ...field })) }; });
-      const timeZone = context.locations.find((row) => row.id === order.returnLocationId)?.timezone ?? "Asia/Shanghai";
-      const feeException = (order.chargeLines ?? []).filter((row) => EXCEPTION_CHARGE_TYPES.includes(row.type)).reduce((sum, row) => sum + row.amount, 0);
-      const feeRent = order.rentalAmount ?? 0;
-      const feeFinal = order.finalPayableAmount ?? 0;
-      this.setData({ view: readyState(), orderNo: order.orderNo, customer: order.customerName, phone: maskPhone(order.contactPhone), period: formatBusinessRange(order.startAt, order.effectiveEndAt ?? order.endAt, timeZone), itemLabel: terms().itemLabel, pickupLabel: terms().pickupLabel, returnLabel: terms().returnLabel, returnLocation: order.returnLocationName ?? order.fulfillmentLocationName, allocations, sharedFields, hasBulk: boolRows.length > 0, templateName: this.template?.name ?? "无需检查模板", noTemplate: !this.template, currency: order.currency ?? "", feeRent, feeException, feeOther: feeFinal - feeRent - feeException, feeFinal, error: "" }, () => { if (work.current()) this.initSignatureCanvas(); });
+      const allocations: ReturnAllocation[] = order.allocations.filter(returnableItem).map(row => {
+        const line = order.lines.find(entry => entry.id === row.orderLineId);
+        const identifier = row.assetNo ? idLabel + " " + row.assetNo : "×" + row.quantity;
+        return { id: row.id, title: row.metadata?.itemGroupName ?? line?.itemGroupName ?? row.itemGroupId ?? terms().itemGroupLabel,
+          identifier: row.metadata?.exchangeId ? identifier + " · 换入件" : identifier, max: row.quantity, quantity: String(row.quantity),
+          selected: true, fields: boolRows.map(field => ({ ...field })) };
+      });
+      if (this.task) {
+        const listed = await checkDispatchStop(this.task, order, "return");
+        if (!work.current()) return;
+        this.collected = listed;
+        for (const row of allocations) {
+          const count = listed.get(row.id);
+          row.selected = count !== undefined;
+          row.quantity = count === undefined ? "" : String(count);
+          row.identifier += count === undefined ? " · 非本趟回收" : " · 本趟回收 " + count + " · " + row.id;
+        }
+      }
+      const timeZone = context.locations.find((row) => row.id === (order.returnLocationId ?? order.fulfillmentLocationId))?.timezone ?? "Asia/Shanghai";
+      this.setData({ view: readyState(), orderNo: order.orderNo, customer: order.customerName, phone: maskPhone(order.contactPhone),
+        period: formatBusinessRange(order.startAt, order.effectiveEndAt ?? order.endAt, timeZone), itemLabel: terms().itemLabel,
+        pickupLabel: terms().pickupLabel, returnLabel: terms().returnLabel, returnLocation: order.returnLocationName ?? order.fulfillmentLocationName,
+        allocations, sharedFields, dispatchBatch: !!this.task, hasBulk: boolRows.length > 0,
+        templateName: this.template?.name ?? "无需检查模板", noTemplate: !this.template, ...orderFees(order), error: ""
+      }, () => { if (work.current()) this.initSignatureCanvas(); });
     } catch (error) { if (work.current()) this.setData({ view: errorState(error) }); }
   },
-  onToggleAllocation(event: WechatMiniprogram.SwitchChange) { if (!beginInspectionFormEdit(this)) return; const index = Number(event.currentTarget.dataset.index); this.setData({ [`allocations[${index}].selected`]: Boolean(event.detail.value), error: "" }); },
-  onQuantity(event: WechatMiniprogram.Input) { if (!beginInspectionFormEdit(this)) return; const index = Number(event.currentTarget.dataset.index); this.setData({ [`allocations[${index}].quantity`]: String(event.detail.value ?? ""), error: "" }); },
+  onToggleAllocation(event: WechatMiniprogram.SwitchChange) {
+    const index = Number(event.currentTarget.dataset.index);
+    if (this.task || !this.data.allocations[index] || !beginInspectionFormEdit(this)) return;
+    this.setData({ [`allocations[${index}].selected`]: Boolean(event.detail.value), error: "" });
+  },
+  onQuantity(event: WechatMiniprogram.Input) {
+    const index = Number(event.currentTarget.dataset.index);
+    if (this.task || !this.data.allocations[index] || !beginInspectionFormEdit(this)) return;
+    this.setData({ [`allocations[${index}].quantity`]: String(event.detail.value ?? ""), error: "" });
+  },
   onFieldInput(event: WechatMiniprogram.Input) { if (!beginInspectionFormEdit(this)) return; const index = Number(event.currentTarget.dataset.index); this.setData({ [`sharedFields[${index}].value`]: String(event.detail.value ?? ""), error: "" }); },
   onFieldBool(event: WechatMiniprogram.SwitchChange) { if (!beginInspectionFormEdit(this)) return; const ai = Number(event.currentTarget.dataset.ai); const fi = Number(event.currentTarget.dataset.fi); this.setData({ [`allocations[${ai}].fields[${fi}].checked`]: Boolean(event.detail.value), error: "" }); },
   onFieldSelect(event: WechatMiniprogram.PickerChange) { if (!beginInspectionFormEdit(this)) return; const index = Number(event.currentTarget.dataset.index); this.setData({ [`sharedFields[${index}].value`]: this.data.sharedFields[index]?.options[Number(event.detail.value)] ?? "", error: "" }); },
-  onBulkPass() { if (!beginInspectionFormEdit(this)) return; const allocations = this.data.allocations.map((row) => ({ ...row, fields: row.fields.map((field) => ({ ...field, checked: true })) })); this.setData({ allocations, error: "" }); },
+  onBulkPass() {
+    if (!beginInspectionFormEdit(this)) return;
+    const allocations = this.data.allocations.map(row => row.selected
+      ? { ...row, fields: row.fields.map(field => ({ ...field, checked: true })) } : row);
+    this.setData({ allocations, error: "" });
+  },
   initSignatureCanvas() { this.signatureContext = wx.createCanvasContext("returnSignature", this); },
   currentHandoverKey() { return this.handoverSession().key(); },
   onChooseEvidencePhoto(event: WechatMiniprogram.TouchEvent) {
@@ -316,6 +370,11 @@ Page({
       items.push({ allocationId: row.id, quantity });
     }
     if (!items.length) { this.setData({ error: "请至少选择一项归还资源" }); return; }
+    const collected = this.collected;
+    if (this.task && (!collected || items.length !== collected.size || items.some(item => collected.get(item.allocationId) !== item.quantity))) {
+      this.setData({ error: "验收项与本站实物清单不一致，请核对本次回收份额或先登记异常。" });
+      return;
+    }
     const partial = items.length !== this.data.allocations.length || items.some((item) => item.quantity !== this.data.allocations.find((row) => row.id === item.allocationId)?.max);
     const { results, error } = this.collectResults(items.map((item) => item.allocationId));
     if (error) { this.setData({ error }); return; }
@@ -327,6 +386,10 @@ Page({
     let lockToken: string | undefined;
     try {
       if (!work.current()) return;
+      if (this.task) {
+        await recheckDispatchStop(this.task, this.order, "return", work.current);
+        if (!work.current()) return;
+      }
       const key = session.key();
       const lock = await operationLock(work.orderId, { action: "acquire" });
       lockToken = lock.token;

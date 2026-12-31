@@ -19,6 +19,12 @@
       <view class="row row--between"><view class="title">#{{orderNo}}</view><status-tag label="{{status}}" tone="{{tone}}" small="{{true}}"></status-tag></view>
       <view class="order-heading__meta">下单时间：{{createdAt}}<text class="link small" bindtap="onCopy">复制订单号</text></view>
       <view wx:if="{{cancellation}}" class="small mt-8">{{cancellation}}</view>
+      <button wx:for="{{dispatchLinks}}" wx:key="site" class="btn btn--secondary mt-12" data-site="{{item.site}}" bindtap="onDispatch">{{item.name}}</button>
+      <view wx:if="{{dispatchLabel}}" class="mt-12">
+        <view class="small">本页列出整单物品，请回到任务按本站分配办理交接。</view>
+        <button wx:if="{{!canPickup && !canReturn}}" class="btn btn--secondary mt-8" bindtap="onReturnToTask">{{dispatchLabel}}</button>
+      </view>
+      <button wx:if="{{canReadClaimMaterials}}" class="btn btn--secondary mt-12" bindtap="onClaimMaterials">案件材料与补件</button>
       <view wx:if="{{sourceAvailable}}" class="mt-16">
         <button class="btn btn--secondary" bindtap="onBookingSource" loading="{{sourceBusy}}" disabled="{{sourceBusy}}">核对找货来源</button>
         <view wx:if="{{sourceText}}" class="small mt-8">{{sourceText}}</view>
@@ -183,8 +189,8 @@
     <view wx:if="{{hasActions}}" class="section section--tight order-actions">
       <button wx:if="{{canConfirm}}" class="btn btn--primary btn--block" loading="{{busy}}" disabled="{{busy}}" bindtap="onConfirm">确认订单</button>
       <button wx:if="{{canAllocate}}" class="btn btn--primary btn--block" bindtap="onAllocate">配货与锁定</button>
-      <button wx:if="{{canPickup}}" class="btn btn--primary btn--block" bindtap="onPickup">办理{{pickupLabel}}</button>
-      <button wx:if="{{canReturn}}" class="btn btn--primary btn--block" bindtap="onReturn">办理{{returnLabel}}</button>
+      <button wx:if="{{canPickup}}" class="btn btn--primary btn--block" bindtap="onPickup">{{dispatchLabel || '办理' + pickupLabel}}</button>
+      <button wx:if="{{canReturn}}" class="btn btn--primary btn--block" bindtap="onReturn">{{dispatchLabel || '办理' + returnLabel}}</button>
       <button wx:if="{{canCancel}}" class="btn btn--ghost btn--block mt-12" disabled="{{busy}}" bindtap="onCancel">取消订单</button>
     </view>
   </block>

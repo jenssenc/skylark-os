@@ -4,11 +4,11 @@ import { sqltag as sql, join, empty } from "@prisma/client/runtime/library";
 import { requestFingerprint } from "./postgres-idempotency";
 import type { RentalOrder } from "./contracts";
 import { activeDispatchStates, collectionDispatchForOrder, isLocalDelivery, outgoingDispatchForOrder } from "./postgres-dispatch-occupancy";
-import { requireDispatchGoods } from "./transport-dispatch-load";
+import { dispatchReservationLookup, requireDispatchGoods } from "./transport-dispatch-load";
 import { checkDriver, resourceAuthority, type DispatchActor, type DispatchServices, type DispatchTx } from "./transport-dispatch-access";
 import { DISPATCH_EXECUTE, DISPATCH_MANAGE, DISPATCH_PENDING_PAGE, dispatchCommand, dispatchResourceRecord, type DispatchCommand, type DispatchList, type DispatchPage,
   type DispatchResourceList, type DispatchResourcePage, type DispatchPendingList, type DispatchPendingPage, type DispatchLocal,
-  type DispatchPlan, type DispatchPreview, type DispatchResourceKey, type DispatchResourceVersion, type DispatchRoute } from "./transport-dispatch";
+  type DispatchPlan, type DispatchPreview, type DispatchResourceKey, type DispatchResourceVersion, type DispatchRoute, type DispatchPersonalProgress } from "./transport-dispatch";
 
 export const routeConflict = () => new ConflictException("路线或运力修订已变化，请核对原排程");
 const broken = () => new ServiceUnavailableException("运输原件及修订依据不完整，请核对原操作");
@@ -112,6 +112,7 @@ function decodeRoute(row: Row, actor: RouteScope): StoredRoute {
 }
 
 type CollectedBatch = {
+  source: DispatchLocal;
   entry: NonNullable<DispatchPreview["manifest"]>[number];
   receivedAt: number;
   receipts: ReadonlySet<string>;
@@ -121,7 +122,7 @@ type CollectedBatch = {
  * 同车命中多单也只验一次路线原件，其他站的资料不随来源返回。 */
 export async function previousCollections(tx: RouteReader, scope: RouteScope, sources: readonly DispatchLocal[]) {
   const batches = new Map<string, CollectedBatch[]>();
-  const requests = sources.filter(source => source.direction === "collection" && source.occurrenceId !== null);
+  const requests = sources.filter(source => source.direction === "collection");
   if (!requests.length) return batches;
   const selected = new Map(requests.map(source => [source.orderId, source.occurrenceId]));
   const rows = await tx.$queryRaw<Row[]>(sql`${routeRows}
@@ -131,7 +132,7 @@ export async function previousCollections(tx: RouteReader, scope: RouteScope, so
           w("orderId" text,"occurrenceId" text) ON s."orderId"=w."orderId"
         WHERE s."tenantId"=r."tenantId" AND s."workspaceId"=r."workspaceId" AND s."routeId"=r."routeId"
           AND s."planRevision"=r."planRevision" AND s.direction='collection' AND s.stop<(r.body->>'stop')::integer
-          AND (p.body#>'{command,plan,stops}')->(s.stop-1)#>>'{source,occurrenceId}'=w."occurrenceId")`);
+          AND ((p.body#>'{command,plan,stops}')->(s.stop-1)#>>'{source,occurrenceId}') IS NOT DISTINCT FROM w."occurrenceId")`);
   for (const row of rows) {
     const route = decodeRoute(row, scope);
     if (route.command.action !== "warehouse" && route.command.action !== "receive_return"
@@ -144,7 +145,7 @@ export async function previousCollections(tx: RouteReader, scope: RouteScope, so
       if (!entry || entry.orderId !== orderId || !entry.items.length) throw broken();
       requireDispatchGoods(stop.goods, entry.items, true);
       const prior = batches.get(orderId) ?? [];
-      prior.push({ entry, receivedAt: Date.parse(route.occurredAt), receipts });
+      prior.push({ source: stop.source, entry, receivedAt: Date.parse(route.occurredAt), receipts });
       batches.set(orderId, prior);
     }
   }
@@ -227,6 +228,61 @@ export async function backhaulIncident(tx: RouteReader, scope: RouteScope, route
   return prior.command;
 }
 
+/** 调用方先在同一事务核本人原单。每个方向只取执行中的安排或最近结果，其他站点和人员始终留在本域。 */
+export async function personalDispatchProgress(tx: RouteReader, scope: RouteScope, orderId: string,
+  fulfillmentPending: Record<DispatchLocal["direction"], boolean>): Promise<DispatchPersonalProgress> {
+  const { tenantId, workspaceId } = scope;
+  const rows = await tx.$queryRaw<Array<Row & { sourceStop: number; sourceDirection: DispatchLocal["direction"]; activeCount: number }>>(sql`
+    WITH selected AS (
+      SELECT DISTINCT ON (s.direction) s."routeId",s."planRevision",s.stop,s.direction,
+        (count(*) FILTER (WHERE latest.state IN ${activeDispatchStates}) OVER (PARTITION BY s.direction))::int AS "activeCount"
+      FROM rental_dispatch_stops s JOIN rental_dispatch_routes latest
+        ON latest."tenantId"=s."tenantId" AND latest."workspaceId"=s."workspaceId" AND latest."routeId"=s."routeId"
+          AND latest."planRevision"=s."planRevision" AND latest."isCurrent"
+      LEFT JOIN rental_dispatch_routes assigned ON assigned."tenantId"=latest."tenantId" AND assigned."workspaceId"=latest."workspaceId"
+        AND assigned."routeId"=latest."routeId" AND assigned.revision=latest."planRevision"
+      WHERE s."tenantId"=${tenantId} AND s."workspaceId"=${workspaceId} AND s."orderId"=${orderId}
+      ORDER BY s.direction,CASE WHEN latest.state IN ${activeDispatchStates} THEN 0 ELSE 1 END,
+        assigned.body->>'recordedAt' DESC,latest."routeId"
+    )
+    SELECT r.*,p.body AS original,p.digest AS "originalHash",selected.stop AS "sourceStop",selected.direction AS "sourceDirection",selected."activeCount"
+    FROM selected JOIN rental_dispatch_routes r ON r."tenantId"=${tenantId} AND r."workspaceId"=${workspaceId}
+      AND r."routeId"=selected."routeId" AND r."planRevision"=selected."planRevision" AND r."isCurrent"
+    LEFT JOIN rental_dispatch_routes p ON p."tenantId"=r."tenantId" AND p."workspaceId"=r."workspaceId"
+      AND p."routeId"=r."routeId" AND p.revision=r."planRevision"
+    ORDER BY selected.direction`);
+  const stops: DispatchPersonalProgress["stops"] = [];
+  const directions = new Set<DispatchLocal["direction"]>();
+  for (const row of rows) {
+    const route = decodeRoute(row, scope), index = row.sourceStop - 1;
+    const stop = route.plan.stops[index], entry = route.preview.manifest?.[index];
+    if (!stop || row.activeCount > 1 || stop.source.orderId !== orderId || stop.source.direction !== row.sourceDirection
+      || directions.has(row.sourceDirection) || entry && (entry.orderId !== orderId || !entry.items.length)) throw broken();
+    directions.add(row.sourceDirection);
+    let status: DispatchPersonalProgress["stops"][number]["status"] = "follow_up";
+    if (entry) {
+      requireDispatchGoods(stop.goods, entry.items, true);
+      const visited = row.sourceStop < route.stop;
+      if (visited) {
+        const handovers = await dispatchHandovers(tx, scope, route);
+        if (handovers.length !== route.stop - 1 || !handovers[index]) throw broken();
+        requireDispatchGoods(handovers[index].goods, entry.items, true);
+        const received = route.state === "completed" || route.state === "cancelled" && route.command.action === "receive_return";
+        if (row.sourceDirection === "outbound" || received && !fulfillmentPending.collection) status = "completed";
+        else if (received) status = "follow_up";
+        else if (route.state !== "incident") status = "in_transit";
+      } else if (fulfillmentPending[row.sourceDirection]) {
+        // 原单可在出发前另行交接或取消。旧派单仍须核对，不能继续向本人显示待履约。
+        if (route.state === "assigned" || route.state === "accepted") status = "scheduled";
+        else if (route.state === "in_review" && row.sourceStop === route.stop) status = "arrived";
+        else if (route.state === "en_route" || route.state === "in_review") status = "travelling";
+      }
+    }
+    stops.push({ direction: row.sourceDirection, plannedAt: stop.arrivalAt, status });
+  }
+  return { orderId, stops };
+}
+
 /** 订单事务持有原单行锁。只判断本单的在途交接条件，不把路线或其他站的资料交给订单办理人。 */
 async function activeHandover(tx: RouteReader, workspaceId: string, order: RentalOrder, direction: "outbound" | "collection") {
   const { tenantId } = order;
@@ -297,11 +353,18 @@ export async function assertDispatchHandover(tx: RouteReader | undefined, worksp
   }
   requireDispatchGoods(requested, entry.items, true);
   const byId = new Map(active.map(row => [row.id, row]));
+  const reservationFor = dispatchReservationLookup(order);
+  const remaining = new Map<string, number>();
   for (const item of entry.items) {
     const row = byId.get(item.allocationId);
+    const held = row && reservationFor(row, row.metadata);
     if (!row || row.quantity !== item.sourceQuantity || row.orderLineId !== item.orderLineId
-      || (row.assetId ?? null) !== item.assetId || row.itemGroupId && row.itemGroupId !== item.itemGroupId)
+      || (row.assetId ?? null) !== item.assetId || !held || held.itemGroupId !== item.itemGroupId
+      || held.status !== (stage === "pickup" ? "confirmed" : "fulfilled"))
       throw new ConflictException("本批实物或余量与运输交接不符，请先核对原分配");
+    const left = (remaining.get(held.id) ?? held.quantity - held.releasedQuantity) - row.quantity;
+    if (left < 0 || held.releasedQuantity < 0) throw new ConflictException("本批分配超过原预占余量，请核对已归还份额");
+    remaining.set(held.id, left);
   }
 }
 

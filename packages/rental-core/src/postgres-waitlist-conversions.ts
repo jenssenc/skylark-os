@@ -1,6 +1,7 @@
 /** 在统计同一快照内只展开当前页的原交易。原报价一行，部分取消和整单撤销不是另一笔转化。 */
 import { ConflictException } from "@nestjs/common";
 import { join, sqltag as sql } from "@prisma/client/runtime/library";
+import { orderChangeReceipt } from "./postgres-order-change-receipt";
 import { z } from "zod";
 import { RENTAL_PENDING_PAYMENT_TIMEOUT_REASON } from "./postgres-core-runtime";
 import { requestFingerprint } from "./postgres-idempotency";
@@ -42,17 +43,8 @@ export async function readWaitReductions(tx: WaitTx, actor: WaitActor, ids: stri
     SELECT o.id AS "orderId",c.sequence,c."appliedAt",r.response#>>'{change,appliedAt}' AS "originalAt",c.diff->'items' AS items,
       c."beforeSnapshot"->'lines' AS "before",c."afterSnapshot"->'lines' AS "after",r.response#>'{order,lines}' AS lines,
       q.request->'lines' AS quoted,jsonb_path_query_array(r.response#>'{order,chargeLines}', '$[*] ? (@.type == "rental").originalOrderLineId') AS links,
-      r.response#>>'{change,id}'=c.id AND r.response#>>'{order,id}'=c."orderId"
-        AND r.response#>>'{order,tenantId}'=o."tenantId" AND r.response#>>'{order,customerId}'=o."customerId"
-        AND r.response#>>'{order,quoteId}'=o."quoteId" AND c.request->'customerConfirmed'='true'::jsonb
-        AND c.request->'items'=c.diff->'items' AND r.response#>'{change,request,items}'=c.request->'items'
-        AND r.response#>'{change,beforeSnapshot,lines}'=c."beforeSnapshot"->'lines'
-        AND r.response#>'{change,afterSnapshot,lines}'=c."afterSnapshot"->'lines'
-        AND r.response#>>'{change,tenantId}'=c."tenantId" AND r.response#>>'{change,workspaceId}'=c."workspaceId"
-        AND r.response#>>'{change,orderId}'=c."orderId" AND r.response#>>'{change,idempotencyKey}'=c."idempotencyKey"
-        AND r.response#>'{change,sequence}'=to_jsonb(c.sequence)
-        AND r.response#>>'{change,type}'=c.type AND r.response#>>'{change,status}'=c.status
-        AND r.response#>'{change,diff,items}'=c.diff->'items' AS verified
+      ${orderChangeReceipt(sql`r.response`,sql`o."customerId"`,sql`o."quoteId"`)}
+        AND c.request->'items'=c.diff->'items' AS verified
     FROM applied c FULL JOIN receipts r ON r."orderId"=c."orderId" AND r."idempotencyKey"=c."idempotencyKey"
     JOIN rental_orders o ON o.id=COALESCE(c."orderId",r."orderId") AND o."tenantId"=${tenantId} AND o."workspaceId"=${workspaceId}
     LEFT JOIN rental_quotes q ON q."tenantId"=o."tenantId" AND q."workspaceId"=o."workspaceId" AND q.id=o."quoteId" AND q."consumedOrderId"=o.id

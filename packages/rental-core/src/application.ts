@@ -31,9 +31,16 @@ import { assertPublishedRentalCategoryIdentities, rentalCategoryIdentityOptions,
 import { createRentalIndustryEntitlement } from "./industry-entitlements";
 import { createWaitlistApplication, type WaitlistApplication } from "./waitlist-application";
 import { RecurringRentalApplication } from "./recurring-rental-application";
+import { RentalForecastApplication } from "./forecast-application";
 import { PreventiveMaintenanceApplication } from "./preventive-maintenance-application";
 import { TransportDispatchApplication } from "./transport-dispatch-application";
+import type { DispatchExternalAdapters } from "./transport-dispatch-adapters";
 import { InspectionClaimsApplication } from "./inspection-claims-application";
+import { InspectionClaimMaterialsApplication } from "./inspection-claim-materials-application";
+import { RentalInsuranceApplication } from "./rental-insurance-application";
+import type { RentalInsuranceProvider } from "./rental-insurance-ports";
+
+export type * from "./transport-dispatch-adapters";
 
 type Transaction = Prisma.TransactionClient;
 type IntegrationInput = RentalIntegrationFoundationDependencies;
@@ -64,6 +71,8 @@ export interface RentalApplicationParticipants {
   allocationFailures?: ParticipantInput["failureEvents"];
   knowledge?: IntegrationInput["knowledge"];
   notificationDraftRetention?: RentalNotificationDraftRetention;
+  dispatch?: DispatchExternalAdapters;
+  insurance?: RentalInsuranceProvider;
 }
 
 /** 固定各工厂的具名实例类型，避免声明生成跨模块展开私有作业及文件清理状态。
@@ -86,9 +95,12 @@ export interface RentalApplication {
   readonly client: ReturnType<typeof createRentalClientApplications>;
   readonly waitlist: WaitlistApplication;
   readonly cycles: RecurringRentalApplication;
+  readonly forecast: RentalForecastApplication;
   readonly preventive: PreventiveMaintenanceApplication;
   readonly dispatch: TransportDispatchApplication;
   readonly claims: InspectionClaimsApplication;
+  readonly claimMaterials: InspectionClaimMaterialsApplication;
+  readonly insurance: RentalInsuranceApplication;
   readonly exchangePreview: RentalExchangePreviewService<Transaction>;
   readonly enterprise: ReturnType<typeof createRentalEnterpriseApplications>;
   readonly exchangeInspectionMedia: ReturnType<typeof createRentalExchangeInspectionMedia>;
@@ -156,7 +168,7 @@ export function createRentalApplication(input: {
   const integrationFoundation = createRentalIntegrationFoundation({ database, configuration, secrets, operationLog,
     coreFacts: foundation.coreFacts, businessFacts: foundation.businessFacts,
     customerOperations: customers.customerOperations, funding: foundation.funding, fileAuthority: auth,
-    fileCleanupAuthority: input.fileCleanupAuthority,
+    fileCleanupAuthority: input.fileCleanupAuthority, claimMaterialEntitlement: industryEntitlement,
     readInspectionMedia: participants.readInspectionMedia, failureEvents: participants.failures,
     knowledge: participants.knowledge });
   const primary = createRentalPrimaryApplications<Transaction>({ ...foundation, database,
@@ -180,10 +192,13 @@ export function createRentalApplication(input: {
     industryEntitlement, workerAuthority);
   const cycles = new RecurringRentalApplication({ database, foundation, client, customers, primary },industryEntitlement);
   const claims = new InspectionClaimsApplication({ database, foundation, entitlement: industryEntitlement });
+  const claimMaterials = new InspectionClaimMaterialsApplication({ database, foundation, integrations, client, entitlement: industryEntitlement });
+  const insurance = new RentalInsuranceApplication({ database, foundation, entitlement: industryEntitlement }, participants.insurance);
   const preventiveServices = { database, foundation, primary, fileAccess: integrations.fileAccess, entitlement: industryEntitlement };
   const preventive = new PreventiveMaintenanceApplication(preventiveServices);
-  const dispatch = new TransportDispatchApplication({ database, authSource, foundation, fileAccess: integrations.fileAccess,
-    entitlement: industryEntitlement });
+  const forecast = new RentalForecastApplication({ database, primary, customers, foundation, preventive }, industryEntitlement);
+  const dispatch = new TransportDispatchApplication({ database, authSource, foundation, clientAuth: client.auth, fileAccess: integrations.fileAccess,
+    entitlement: industryEntitlement, external: participants.dispatch });
   const workers = createRentalApplicationParticipants<Transaction>({ database, facts: foundation.coreFacts, ...primary,
     idempotent: foundation.idempotent, serviceCapacities: foundation.serviceCapacities,
     corporateSettlement: customers.corporateSettlement, payments: integrations.payments, scanWaitlist: waitlist.scan,
@@ -203,10 +218,10 @@ export function createRentalApplication(input: {
     confirmation: orderConfirmation, quoteFacts: foundation.businessFacts, originalResults: foundation.idempotent });
   return Object.freeze({ database, configuration, foundation, authSource, auth, tenantAppearance, accountAppearance,
     secrets, operationLog, customers, primary, integrations, workers, orderConfirmation, client, waitlist,
-    cycles,
+    cycles, forecast,
     preventive,
     dispatch,
-    claims,
+    claims, claimMaterials, insurance,
     exchangePreview, enterprise, exchangeInspectionMedia, aiSources, subscriptions, officialCalendarSources, category,
     aiMode: input.aiMode, failureEvents: participants.failures });
 }

@@ -13,6 +13,7 @@ import { ROUTES, buildUrl, navigate, relaunch, toast } from "../../core/ui";
 import { describeError } from "../../core/errors";
 import { canViewExits } from "../asset-ledger/exit-operation";
 import { canReadCycles } from "../../api/cycles";
+import { canExecuteDispatch } from "../../api/dispatch";
 import { canReadMaintenance } from "../../api/preventive";
 
 /**
@@ -130,6 +131,7 @@ Page({
     if (can("rental-core:asset:view", "rental-core:asset:manage")) quick.push({ key: "assets", label: `${t.collectionLabel}查询`, icon: "layers", color: "orange" });
     if (can("rental-core:maintenance:view")) quick.push({ key: "workOrders", label: "工单处理", icon: "tool", color: "purple" });
     const common: QuickAction[] = [];
+    if (canExecuteDispatch()) common.push({ key: "dispatch", label: "配送与回收", icon: "truck", color: "" });
     if (canReadCycles()) common.push({ key: "cycles", label: "周期协议", icon: "orders", color: "" });
     if (canReadMaintenance()) common.push({ key: "preventive", label: "预防养护", icon: "tool", color: "" });
     if (canTenant("rental-os:member:view")) common.push({ key: "customers", label: "客户查询", icon: "user-search", color: "" });
@@ -274,6 +276,9 @@ Page({
         break;
       case "cycles":
         if (canReadCycles()) navigate(ROUTES.cycles);
+        return;
+      case "dispatch":
+        if (canExecuteDispatch()) navigate(ROUTES.dispatch);
         return;
       case "more":
         wx.switchTab({ url: ROUTES.me });

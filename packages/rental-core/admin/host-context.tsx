@@ -102,6 +102,7 @@ export interface RentalAdminHostOptions {
   /** 同一已验证宿主的当前投影。变化时通知 runtime.subscribe，可每次返回新对象。 */
   getState: () => RentalAdminHostState;
   requestImage: RentalCatalogImageRequest;
+  readClaimMaterial?: RentalOrderPageContext["readClaimMaterial"];
   requestText: RentalOperationsTextRequest;
   refreshSession: RentalCapabilityPageContext["refreshSession"];
   CustomerPreview: RentalOrderPageContext["components"]["CustomerPreview"];
@@ -270,6 +271,7 @@ export function createRentalAdminHost(options: RentalAdminHostOptions): RentalAd
           session: workspaceSession,
           getSession: getWorkspaceSession,
           requestOriginal,
+          readClaimMaterial: options.readClaimMaterial,
           references,
           components,
         },

@@ -175,7 +175,7 @@ export async function assessDispatch(tx: DispatchTx, actor: DispatchActor, servi
   // 对比装车前的实际版本。接单、出发本身不改变原派单时的来源或原计划修订。
   const planHash = requestFingerprint({ tenantId, workspaceId, plan, version: executing?.planRevision ?? expectedRevision + 1,
     categoryVersionId, adoptionRevision, calendar, journey, driver, capacity, manifest });
-  return { current, preview: { planHash, timeZone: calendar.timeZone, manifest, ...journey } };
+  return { current, preview: { planHash, timeZone: calendar.timeZone, manifest, ...journey, travelSource: "manual" as const } };
 }
 
 export async function prepareAssignment(tx: DispatchTx, actor: DispatchActor, services: DispatchServices,

@@ -16,6 +16,7 @@ import { rentalLotMessages } from './catalog/lot-messages';
 import { rentalCompositionMessages } from './catalog/composition-messages';
 import { rentalWorkCostMessages } from "./work-orders/cost-messages";
 import { rentalPreventiveMessages } from "./work-orders/preventive-messages";
+import { dispatchMessages } from "./dispatch/messages";
 import { partnerMessages } from "./partners/partner-messages";
 import { rentalExchangeRentMessages } from "./orders/exchange-rent-messages";
 import { rentalExtensionRentMessages } from "./orders/extension-rent-messages";
@@ -4285,6 +4286,7 @@ export const rentalAdminMessages: AdminMessages = {
   ...rentalAcquisitionMessages,
   ...rentalWorkCostMessages,
   ...rentalPreventiveMessages,
+  ...dispatchMessages,
   ...partnerMessages,
   ...rentalExchangeRentMessages,
   ...rentalExtensionRentMessages,

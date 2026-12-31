@@ -16,6 +16,10 @@ export { createRentalStaffDispatchApi } from "./dispatch";
 export type * from "../../src/transport-dispatch";
 export { createRentalStaffClaimsApi } from "./inspection-claims";
 export type * from "../../src/inspection-claims";
+export { createRentalStaffClaimMaterialsApi, type ClaimMaterialReader } from "../inspection-claim-materials";
+export type * from "../../src/inspection-claim-materials";
+export { createRentalStaffInsuranceApi } from "../rental-insurance";
+export type * from "../../src/rental-insurance";
 export { materialOptions, type PartChoice } from "./preventive-material-options";
 export {
   createRentalStaffOrdersApi,

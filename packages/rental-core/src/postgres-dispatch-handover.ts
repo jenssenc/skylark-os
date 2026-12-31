@@ -6,7 +6,8 @@ import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { assetProfileId as id } from "./asset-operating-profile";
 import { dispatchAppointment, dispatchDestination, dispatchMetadata, dispatchOrders, matchedDeliverySource,
-  matchesDispatchIntake, type DispatchOrder } from "./postgres-dispatch-source";
+  matchesDispatchIntake, splitReceipts, type DispatchOrder } from "./postgres-dispatch-source";
+import { dispatchReservationLookup } from "./transport-dispatch-load";
 import { holdDispatchSources } from "./postgres-dispatch-admission";
 import type { DispatchActor, DispatchServices, DispatchTx } from "./transport-dispatch-access";
 import type { DispatchLocal, DispatchManifestItem } from "./transport-dispatch";
@@ -98,19 +99,28 @@ function verifyPickup(check: HandoverCheck, receipt: Receipt, rows: ReceiptAlloc
   const issued = new Map(rows.filter(row => row.status === "picked_up" || row.status === "consumed").map(row => [row.id, row]));
   if (issued.size !== check.items.length) throw mismatch();
   const actual = new Map(order.allocations.map(row => [row.id, row]));
+  const reservationFor = dispatchReservationLookup(order);
+  const splits = order.stockDispositions.length ? splitReceipts(order, Date.now(), reservationFor) : undefined;
   for (const item of check.items) {
     const row = issued.get(item.allocationId), live = actual.get(item.allocationId);
-    if (!row || !live || row.orderLineId !== item.orderLineId || (row.itemGroupId ?? live.asset?.itemGroupId) !== item.itemGroupId
+    if (!row || !live || row.orderLineId !== item.orderLineId || live.orderLineId !== item.orderLineId
       || (row.assetId ?? null) !== item.assetId || row.quantity !== item.quantity || live.assetId !== item.assetId
-      || live.orderLineId !== item.orderLineId || (live.itemGroupId ?? live.asset?.itemGroupId) !== item.itemGroupId) throw mismatch();
+      || item.sourceQuantity !== item.quantity) throw mismatch();
+    const metadata = dispatchMetadata.safeParse(live.metadata ?? {}).data;
+    const reservation = reservationFor(row, row.metadata);
+    if (!metadata || !reservation || reservationFor(live, metadata)?.id !== reservation.id) throw pending();
+    if (reservation.itemGroupId !== item.itemGroupId) throw mismatch();
     // 原耗材在领取动作内直接核销，不能为它补造出租或回收凭据。
     if (row.status === "consumed" && live.status === "consumed" && !item.assetId && live.quantity === item.quantity) continue;
     const pickup = row.metadata?.pickupReceipt;
-    if (!pickup || row.status !== "picked_up" || pickup.sourceAllocationId !== row.id || pickup.orderLineId !== row.orderLineId
+    if (!pickup || !metadata.pickupReceipt) throw pending();
+    if (row.status !== "picked_up" || live.status !== "picked_up" && live.status !== "returned"
+      || pickup.sourceAllocationId !== row.id || pickup.orderLineId !== row.orderLineId
       || pickup.quantity !== row.quantity || !within(pickup.pickedUpAt, check)
-      || !isDeepStrictEqual(dispatchMetadata.safeParse(live.metadata).data?.pickupReceipt, pickup)
+      || Date.parse(pickup.recordedAt) !== Date.parse(pickup.pickedUpAt) || !isDeepStrictEqual(metadata.pickupReceipt, pickup)
       || (receipt.inspectionId ? pickup.basis !== "inspection" || pickup.batchId !== receipt.inspectionId
         : pickup.basis !== "direct_handover")) throw mismatch();
+    if (splits ? !splits.receiptsFor(live, reservation.id, pickup) : live.quantity !== pickup.quantity) throw pending();
   }
 }
 
@@ -168,11 +178,7 @@ function verifyReturn(check: HandoverCheck, receipt: Receipt, rows: ReceiptAlloc
   const expected = new Map(check.items.map(item => [item.allocationId, item]));
   const actual = new Map(order.allocations.map(row => [row.id, row]));
   const issued = new Map(rows.map(row => [row.id, row]));
-  const byLine = new Map<string, string | null>();
-  for (const reservation of order.reservations) {
-    const key = JSON.stringify([reservation.orderLineId, reservation.itemGroupId]);
-    byLine.set(key, byLine.has(key) ? null : reservation.id);
-  }
+  const reservationFor = dispatchReservationLookup(order);
   const received: string[] = [];
   const exceptions = new Set(z.array(id.nullable()).safeParse(receipt.exceptionItems).data);
   // 整单原动作的批号由仓库生成；部分归还的剩余行保留原分配号，实收行才有本批原件。
@@ -187,8 +193,8 @@ function verifyReturn(check: HandoverCheck, receipt: Receipt, rows: ReceiptAlloc
     parts = eligible.filter(row => row.returnBatchKey === directBatch);
   } else if (!receipt.inspectionId) {
     const first = check.items[0];
-    const reservationId = issued.get(first.allocationId)?.metadata?.reservationId
-      ?? byLine.get(JSON.stringify([first.orderLineId, first.itemGroupId]));
+    const original = issued.get(first.allocationId);
+    const reservationId = original && reservationFor(original, original.metadata)?.id;
     if (!reservationId) throw pending();
     const anchors = eligible.filter(row => row.dedupeKey === `${row.returnBatchKey}:${reservationId}:${first.allocationId}`);
     if (anchors.length !== 1) throw pending();
@@ -206,24 +212,31 @@ function verifyReturn(check: HandoverCheck, receipt: Receipt, rows: ReceiptAlloc
     const sourceId = returned?.sourceAllocationId ?? row.id;
     const item = expected.get(sourceId);
     const live = actual.get(row.id);
+    const metadata = dispatchMetadata.safeParse(live?.metadata ?? {}).data;
+    const pickup = row.metadata?.pickupReceipt;
     // 原归还检查把异常转到实收的拆行，不能拿余量、另一行或另一批的检查代替。
     if (check.affected?.has(sourceId) && (!receipt.inspectionId || !exceptions.has(null) && !exceptions.has(row.id)))
       throw new ConflictException("运输异常与本批归还检查未能逐项对应，请核对原检查和实收分配");
+    if (!pickup || !metadata?.pickupReceipt) throw pending();
     if (!item || !live || live.status !== "returned" || row.orderLineId !== item.orderLineId
-      || (row.itemGroupId ?? live.asset?.itemGroupId) !== item.itemGroupId || (row.assetId ?? null) !== item.assetId
+      || pickup.sourceAllocationId !== sourceId || pickup.orderLineId !== item.orderLineId || pickup.quantity < item.sourceQuantity
+      || Date.parse(pickup.recordedAt) > check.from || !isDeepStrictEqual(metadata.pickupReceipt, pickup)
+      || (row.assetId ?? null) !== item.assetId
       || row.quantity !== item.quantity || live.quantity !== item.quantity || live.assetId !== item.assetId
-      || live.orderLineId !== item.orderLineId || (live.itemGroupId ?? live.asset?.itemGroupId) !== item.itemGroupId
-      || returned && (returned.quantity !== row.quantity || returned.orderLineId !== row.orderLineId
-        || !isDeepStrictEqual(dispatchMetadata.safeParse(live.metadata).data?.returnReceipt, returned))) throw mismatch();
+      || live.orderLineId !== item.orderLineId
+      || !isDeepStrictEqual(metadata.returnReceipt, returned)
+      || returned && (returned.quantity !== row.quantity || returned.orderLineId !== row.orderLineId)) throw mismatch();
     // 同一分配可分批交回相同数量。必须核本次拆行后原行的真实余量，不能复用前一批收据。
     const remainder = item.sourceQuantity - item.quantity, original = issued.get(sourceId);
     if (returned && !within(returned.returnedAt, check) || remainder < 0 || (remainder === 0 ? row.id !== sourceId
       : !returned || row.id === sourceId || !original || original.quantity !== remainder || original.orderLineId !== item.orderLineId
         || original.itemGroupId !== item.itemGroupId || original.status !== "picked_up" && !(original.status === "locked" && original.metadata?.exchangeId)
-        || !row.metadata?.pickupReceipt || !isDeepStrictEqual(original.metadata?.pickupReceipt, row.metadata.pickupReceipt))) throw mismatch();
-    const reservationId = row.metadata?.reservationId ?? byLine.get(JSON.stringify([row.orderLineId, item.itemGroupId]));
-    if (!reservationId) throw pending();
-    const part = dispositions.get(`${batch}:${reservationId}:${row.id}`);
+        || !isDeepStrictEqual(original.metadata?.pickupReceipt, pickup))) throw mismatch();
+    const reservation = reservationFor(row, row.metadata);
+    if (!reservation || reservation.itemGroupId !== item.itemGroupId || reservationFor(live, metadata)?.id !== reservation.id
+      || remainder > 0 && (!original || reservationFor(original, original.metadata)?.id !== reservation.id))
+      throw pending();
+    const part = dispositions.get(`${batch}:${reservation.id}:${row.id}`);
     if (!part || !matchesDispatchIntake(order, part, row.id, partial, check.to)) throw pending();
     if (part.inspectionId !== receipt.inspectionId || part.itemGroupId !== item.itemGroupId || part.assetId !== item.assetId
       || part.locationId !== (order.returnLocationId ?? order.fulfillmentLocationId) || part.quantity !== item.quantity

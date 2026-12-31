@@ -20,6 +20,7 @@
   <state-view wx:if="{{view.status !== 'ready'}}" state="{{view.status}}" title="{{view.title}}" message="{{view.message}}" actionText="{{view.actionText}}" bind:action="onViewAction"></state-view>
 
   <block wx:elif="{{order}}">
+    <claim-materials order-id="{{order.id}}"></claim-materials>
     <view wx:if="{{aiEntryActionsAvailable}}" class="section"><ai-entry-actions id="ai-entry-actions" order-id="{{order.id}}" context-key="{{aiEntryActionsContext}}" available="{{aiEntryActionsAvailable}}"></ai-entry-actions></view>
     <view wx:if="{{aiEntryActionsAvailable && aiOriginalPaymentTarget}}" class="section"><view class="card">
       <view class="subtitle">原支付记录</view>
@@ -80,8 +81,8 @@
       <view class="card">
         <view class="subtitle">{{pickupActionLabel}}与{{returnActionLabel}}</view>
         <view class="kv mt-8"><view class="kv__label">方式</view><view class="kv__value">{{fulfillmentMode}}</view></view>
-        <view class="kv"><view class="kv__label">{{pickupActionLabel}}地点</view><view class="kv__value">{{order.fulfillmentLocationName}}</view></view>
-        <view wx:if="{{order.returnLocationName}}" class="kv"><view class="kv__label">{{returnActionLabel}}地点</view><view class="kv__value">{{order.returnLocationName}}</view></view>
+        <view class="kv"><view class="kv__label">{{localDelivery || shipped ? '履约' : pickupActionLabel}}地点</view><view class="kv__value">{{order.fulfillmentLocationName || '待核实'}}</view></view>
+        <view wx:if="{{order.returnLocationName}}" class="kv"><view class="kv__label">{{shipped ? '接收' : returnActionLabel}}地点</view><view class="kv__value">{{order.returnLocationName}}</view></view>
         <view wx:if="{{hasDeliveryAddress}}" class="kv"><view class="kv__label">收货人</view><view class="kv__value">{{deliveryRecipientLine}}</view></view>
         <view wx:if="{{hasDeliveryAddress}}" class="kv"><view class="kv__label">收货地址</view><view class="kv__value">{{deliveryAddressText}}</view></view>
         <button class="btn btn--secondary btn--block mt-16" hover-class="btn-hover" data-code="guide" bindtap="onAction">{{pickupActionLabel}} / {{returnActionLabel}}指引</button>
@@ -98,9 +99,11 @@
           </view>
           <money-text amount="{{item.amount}}" currency="{{currency}}" size="small"></money-text>
         </view>
-        <view wx:if="{{fulfillment && fulfillment.allocations.length}}" class="muted small mt-8">实物交接由商户在现场登记；已还/未还数量以商户登记为准。</view>
+        <view wx:if="{{fulfillment && fulfillment.allocations.length}}" class="muted small mt-8">已还数量以商户逐批验收记录为准。</view>
       </view>
     </view>
+
+    <order-dispatch order-id="{{order.id}}"></order-dispatch>
 
     <view class="section section--tight">
       <view class="card">
@@ -238,10 +241,17 @@
     </sheet>
 
     <sheet visible="{{showGuide}}" title="{{pickupActionLabel}} / {{returnActionLabel}}指引" footer="{{true}}" bind:close="onCloseGuide">
-      <view class="kv"><view class="kv__label">去哪</view><view class="kv__value">{{order.fulfillmentLocationName}}{{order.returnLocationName && order.returnLocationName !== order.fulfillmentLocationName ? '（' + returnActionLabel + '至 ' + order.returnLocationName + '）' : ''}}</view></view>
-      <view class="kv"><view class="kv__label">何时</view><view class="kv__value">{{startText}} {{pickupActionLabel}}，{{effectiveEndText}} 前{{returnActionLabel}}</view></view>
-      <view class="kv"><view class="kv__label">携带</view><view class="kv__value">本人身份证件；押金按商户要求办理</view></view>
-      <view class="notice notice--neutral mt-16">实物领取与归还由商户在现场登记，小程序不提供自助确认；部分归还会显示已还/未还数量。</view>
+      <view class="kv"><view class="kv__label">方式</view><view class="kv__value">{{fulfillmentMode}}</view></view>
+      <view wx:if="{{localDelivery || shipped}}" class="kv"><view class="kv__label">收货地点</view><view class="kv__value">{{deliveryAddressText || '请与商户核对原约定地点'}}</view></view>
+      <view wx:else class="kv"><view class="kv__label">去哪</view><view class="kv__value">{{order.fulfillmentLocationName}}{{order.returnLocationName && order.returnLocationName !== order.fulfillmentLocationName ? '（' + returnActionLabel + '至 ' + order.returnLocationName + '）' : ''}}</view></view>
+      <view class="kv"><view class="kv__label">约定租期</view><view class="kv__value">{{startText}} 至 {{effectiveEndText}}</view></view>
+      <view class="muted small mt-8">{{zoneNote}}</view>
+      <view wx:if="{{shipped}}" class="notice notice--neutral mt-16">租期按核实的签收时间起算，按退回时承运商的揽收凭证止租。请保留凭证，寄回物品仍须仓库验收。</view>
+      <view wx:elif="{{localDelivery}}" class="notice notice--neutral mt-16">请与商户核对上门时段。交回时逐批核对物品和数量，回仓后由商户验收。</view>
+      <block wx:else>
+        <view class="kv"><view class="kv__label">携带</view><view class="kv__value">本人身份证件，押金按商户要求办理</view></view>
+        <view class="notice notice--neutral mt-16">领取与归还由商户现场登记。分批归还时，请核对每批物品和数量。</view>
+      </block>
       <view slot="footer">
         <button class="btn btn--primary btn--block" hover-class="btn-hover" bindtap="onCall">拨打商户电话</button>
       </view>

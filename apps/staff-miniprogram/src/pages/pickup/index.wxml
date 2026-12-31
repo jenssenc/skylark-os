@@ -20,7 +20,7 @@
       <view class="section-title">交接门禁</view>
       <view class="muted small mt-4">以下为提交前的门禁核对，最终由服务端在提交时校验。</view>
       <view class="gate" wx:for="{{gates}}" wx:for-item="gate" wx:key="key"><view class="grow"><view class="body">{{gate.label}}</view><view wx:if="{{gate.hint}}" class="muted small">{{gate.hint}}</view></view><status-tag label="{{gate.status}}" tone="{{gate.tone}}" small="{{true}}"></status-tag></view>
-      <view class="gate"><view class="grow"><view class="body">交接确认</view><view class="muted small">客户现场签字完成即视为交接确认。</view></view><status-tag label="{{signatureFileAssetId ? '已确认' : signatureDrawn ? '已签字' : '待签字'}}" tone="{{signatureFileAssetId ? 'success' : signatureDrawn ? 'info' : 'warning'}}" small="{{true}}"></status-tag></view>
+      <view class="gate"><view class="grow"><view class="body">现场签字</view><view class="muted small">签字后仍须确认提交，交接结果以原收据为准。</view></view><status-tag label="{{signatureFileAssetId ? '已上传' : signatureDrawn ? '已签字' : '待签字'}}" tone="{{signatureFileAssetId || signatureDrawn ? 'info' : 'warning'}}" small="{{true}}"></status-tag></view>
     </view></view>
     <view wx:if="{{error}}" class="section small" style="color:var(--danger)">{{error}}</view>
     <view class="bottom-bar"><button class="btn btn--primary btn--block" loading="{{busy}}" disabled="{{busy || uploading || fulfillmentPending || fulfillmentUnavailable}}" bindtap="onSubmit">确认{{pickupLabel}}并交付</button></view>

@@ -2,6 +2,7 @@
 export * from "./core-identity";
 export * from "./waitlist";
 export * from "./recurring-rental";
+export * from "./forecast";
 export * from "./contracts";
 export * from "./asset-schedule";
 export * from "./asset-controls";
@@ -15,6 +16,8 @@ export * from "./preventive-execution";
 export * from "./preventive-materials";
 export * from "./transport-dispatch";
 export * from "./inspection-claims";
+export * from "./inspection-claim-materials";
+export * from "./rental-insurance";
 export * from "./asset-rental-lineage";
 export * from "./asset-utilization";
 export * from "./asset-time-report";

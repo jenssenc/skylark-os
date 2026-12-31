@@ -2,7 +2,8 @@
 import type { DispatchAssessment, DispatchAssignment, DispatchCancellation, DispatchDecision, DispatchExecution, DispatchPreview,
   DispatchIntake, DispatchOrigin, DispatchReceipt, DispatchResourceCommand, DispatchResourceKey, DispatchResourceList,
   DispatchList, DispatchPage, DispatchPendingList, DispatchPendingPage, DispatchResourcePage, DispatchResourceVersion, DispatchRouteKey, DispatchRouteDetail,
-  DispatchSource } from "../../src/transport-dispatch";
+  DispatchSource, DispatchCapabilities, DispatchCarrierQuery, DispatchCarrierQueryResult,
+  DispatchRoutingQuery, DispatchRoutingQueryResult, DispatchCarrierCallbackLookup, DispatchCarrierCallbackResult } from "../../src/transport-dispatch";
 import type { RentalStaffClientPorts } from "./ports";
 
 const base = "/rental/v1/dispatch";
@@ -11,6 +12,13 @@ export function createRentalStaffDispatchApi({ request }: RentalStaffClientPorts
   const write = (suffix: string, data: DispatchResourceCommand | DispatchAssignment | DispatchDecision | DispatchCancellation | DispatchExecution | DispatchIntake) =>
     request<DispatchReceipt>(base + suffix, { method: "POST", data, idempotencyKey: data.operationId, replayAfterRefresh: false });
   return {
+    capabilities: (id: string) => request<DispatchCapabilities>(base + "/capabilities/" + encodeURIComponent(id)),
+    carrierQuery: (data: DispatchCarrierQuery) => request<DispatchCarrierQueryResult>(base + "/carrier/query",
+      { method: "POST", data, replayAfterRefresh: false }),
+    carrierCallbackOriginal: (data: DispatchCarrierCallbackLookup) => request<DispatchCarrierCallbackResult>(base + "/carrier/callbacks/original",
+      { method: "POST", data, replayAfterRefresh: false }),
+    routingQuery: (data: DispatchRoutingQuery) => request<DispatchRoutingQueryResult>(base + "/routing/query",
+      { method: "POST", data, replayAfterRefresh: false }),
     pending: (data: DispatchPendingList) => request<DispatchPendingPage>(base + "/pending", { method: "POST", data }),
     origin: (data: DispatchSource) => request<DispatchOrigin>(base + "/origin", { method: "POST", data }),
     routes: (data: DispatchList) => request<DispatchPage>(base + "/routes", { method: "POST", data }),

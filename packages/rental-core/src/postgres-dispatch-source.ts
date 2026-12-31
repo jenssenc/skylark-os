@@ -17,6 +17,7 @@ import { shipmentBillingStage } from "./carrier-shipment";
 import { RENTAL_CARRIER_SHIPMENT_EVENT_TYPES, RENTAL_SERVICE_EXECUTION_STATUSES, type RentalRuleConfig } from "./contracts";
 import { extensionRequestKey, occurrenceIdOf, serviceReservationKey } from "./service-occurrence";
 import { previousCollections } from "./postgres-dispatch-storage";
+import { dispatchReservationLookup } from "./transport-dispatch-load";
 import type { DispatchActor, DispatchServices, DispatchTx } from "./transport-dispatch-access";
 import type { DispatchItem, DispatchLocal, DispatchOrigin, DispatchSource } from "./transport-dispatch";
 
@@ -509,15 +510,10 @@ export function matchesDispatchIntake(order: DispatchOrder, part: DispatchOrder[
 }
 
 /** 分次归还把已收份额拆成新分配，原行保留剩余量。只累计同一领取原件且有独立实收的拆行。 */
-function splitReceipts(order: DispatchOrder, through: number) {
+export function splitReceipts(order: DispatchOrder, through: number, reservationFor: ReturnType<typeof dispatchReservationLookup>) {
   const stock = new Map(order.stockDispositions.map(row => [row.dedupeKey, row]));
   const receivedById = new Map<string, { sourceId: string; row: DispatchOrder["allocations"][number];
     received: DispatchOrder["stockDispositions"][number]; issued: number }>();
-  const reservationIds = new Map<string, string | null>();
-  if (order.collections) for (const row of order.reservations) {
-    const key = JSON.stringify([row.orderLineId, row.itemGroupId]);
-    reservationIds.set(key, reservationIds.has(key) ? null : row.id);
-  }
   const portions = new Map<string, { pickup: z.infer<typeof allocationPickupReceiptSchema>; reservationId: string;
     itemGroupId: string; quantity: number; receipts: string[] }>();
   const invalid = new Set<string>();
@@ -527,9 +523,9 @@ function splitReceipts(order: DispatchOrder, through: number) {
     const pickup = meta?.pickupReceipt, returned = meta?.returnReceipt;
     if (!pickup || !order.collections && pickup.sourceAllocationId === row.id) continue;
     const sourceId = pickup.sourceAllocationId;
-    const reservationId = meta.reservationId ?? reservationIds.get(JSON.stringify([row.orderLineId, row.itemGroupId]));
+    const reservationId = reservationFor(row, meta)?.id;
     const received = returned && reservationId && stock.get(`${returned.batchId}:${reservationId}:${row.id}`);
-    if (!returned || !received || !row.itemGroupId || !Number.isSafeInteger(row.quantity) || row.quantity < 1
+    if (!returned || !reservationId || !received || !row.itemGroupId || !Number.isSafeInteger(row.quantity) || row.quantity < 1
       || pickup.orderLineId !== row.orderLineId || row.assetId && (sourceId !== row.id || row.quantity !== 1)
       || returned.sourceAllocationId !== sourceId || returned.orderLineId !== row.orderLineId || returned.quantity !== row.quantity
       || returned.batchId !== received.returnBatchKey || received.quantity !== row.quantity || received.assetId !== row.assetId
@@ -549,16 +545,31 @@ function splitReceipts(order: DispatchOrder, through: number) {
     previous.receipts.push(received.id);
     portions.set(sourceId, previous);
   }
-  return { portions, invalid, receivedById };
+  // 送出操作回读时可能已有后续归还。原行加所有实收拆行须恰好还原该次领取。
+  function receiptsFor(row: DispatchOrder["allocations"][number], reservationId: string, pickup: z.infer<typeof allocationPickupReceiptSchema>) {
+    const portion = portions.get(row.id);
+    if (invalid.has(row.id) || row.quantity < 1 || pickup.quantity !== row.quantity + (portion?.quantity ?? 0)
+      || portion && (row.assetId || portion.reservationId !== reservationId || portion.itemGroupId !== row.itemGroupId
+        || !isDeepStrictEqual(portion.pickup, pickup))) return;
+    return portion?.receipts ?? [];
+  }
+  return { receiptsFor, receivedById };
 }
 
-/** 只在同一回收约定下续派。前趟每个原分配必须命中该趟仓库实收，不能借别趟同量收据，
- * 也不能把服务执行份数当作交回件数。剩余件仍由原预占和领取原件独立裁定。 */
+/** 前趟每个原分配必须命中该趟仓库实收。基础配送沿原单分批，续租只会改变余件的预约，
+ * 不能拿新的到期时刻改写前批。另选配送服务时仍须逐次核对同一发生项。 */
 function priorCollectionsMatch(order: DispatchOrder, appointmentHash: string | undefined,
   receivedById: ReturnType<typeof splitReceipts>["receivedById"], through: number) {
   const seen = new Set<string>();
-  for (const { entry, receivedAt, receipts } of order.collections ?? []) {
-    if (!appointmentHash || entry.appointmentHash !== appointmentHash || receivedAt > through) return false;
+  for (const { source, entry, receivedAt, receipts } of order.collections ?? []) {
+    if (!appointmentHash || receivedAt > through) return false;
+    if (entry.appointmentHash !== appointmentHash) {
+      if (source.occurrenceId !== null || entry.windowStart !== entry.windowEnd) return false;
+      const destination = dispatchDestination(order, source, order.deliveryAddressSnapshot, order.returnLocationSnapshot, order.categoryVersionId);
+      const original = dispatchAppointment(source, order.fulfillmentMode, order.fulfillmentLocationId, order.returnLocationId,
+        entry.windowStart, destination, undefined);
+      if (!original || entry.appointmentHash !== original) return false;
+    }
     const expected = new Map(entry.items.map(item => [item.allocationId, item]));
     for (const id of receipts) {
       const proof = receivedById.get(id);
@@ -576,11 +587,11 @@ function priorCollectionsMatch(order: DispatchOrder, appointmentHash: string | u
   return true;
 }
 
-function matchesPickup(order: DispatchOrder, allocationId: string, meta: z.infer<typeof dispatchMetadata>) {
+function matchesPickup(order: DispatchOrder, allocationId: string, meta: z.infer<typeof dispatchMetadata>, through: number) {
   const receipt = meta.pickupReceipt;
   if (!receipt || receipt.sourceAllocationId !== allocationId) return false;
   const pickup = Date.parse(receipt.pickedUpAt), recorded = Date.parse(receipt.recordedAt);
-  if (pickup < order.createdAt.getTime() || recorded > Date.now()) return false;
+  if (pickup < order.createdAt.getTime() || recorded > through) return false;
   if (meta.exchangeId) return receipt.basis === "exchange" && receipt.batchId === meta.exchangeId
     && order.pickups.get(allocationId) === pickup;
   if (pickup !== recorded) return false;
@@ -590,52 +601,50 @@ function matchesPickup(order: DispatchOrder, allocationId: string, meta: z.infer
 
 function allocatedGoods(order: DispatchOrder, outbound: boolean, gaps: string[], appointmentHash: string | undefined, through: number) {
   const items: DispatchItem[] = [], assets = new Set<string>(), lines = new Set(order.lines.map(line => line.id));
-  const split = outbound ? undefined : splitReceipts(order, through);
+  const reservationFor = dispatchReservationLookup(order);
+  const split = outbound ? undefined : splitReceipts(order, through, reservationFor);
   if (split && !priorCollectionsMatch(order, appointmentHash, split.receivedById, through))
-    gaps.push("同一服务前批的回收约定、分配或仓库实收待核");
+    gaps.push("前批的回收约定、分配或仓库实收待核");
   const receivedIds: string[] = [];
-  const reservations = new Map(order.reservations.filter(r => r.status === (outbound ? "CONFIRMED" : "FULFILLED"))
-    .map(r => [r.id, { ...r, left: r.quantity - r.releasedQuantity }]));
-  // 原整单配货有些行没有 metadata，仅在同一原行与型号精确命中一份预占时按旧口径回读。
-  const unique = new Map<string, string | null>();
-  for (const row of reservations.values()) {
-    if (row.quantity < 1 || row.releasedQuantity < 0 || row.left < 0 || !lines.has(row.orderLineId)) gaps.push("原预占数量或订单行待核");
-    const key = JSON.stringify([row.orderLineId, row.itemGroupId]);
-    unique.set(key, unique.has(key) ? null : row.id);
+  const remaining = new Map<string, number>();
+  for (const row of order.reservations) {
+    if (row.status !== (outbound ? "CONFIRMED" : "FULFILLED")) continue;
+    const left = row.quantity - row.releasedQuantity;
+    if (row.quantity < 1 || row.releasedQuantity < 0 || left < 0 || !lines.has(row.orderLineId)) gaps.push("原预占数量或订单行待核");
+    remaining.set(row.id, left);
   }
   for (const row of order.allocations) {
     if (row.status === "returned" || row.status === "released" || !outbound && row.status === "consumed") continue;
     const meta = dispatchMetadata.safeParse(row.metadata ?? {}).data;
-    const groupId = row.itemGroupId ?? row.asset?.itemGroupId;
-    const key = meta?.reservationId ?? unique.get(JSON.stringify([row.orderLineId, groupId]));
-    const held = key && reservations.get(key);
-    if (!meta || !held || !lines.has(row.orderLineId) || held.orderLineId !== row.orderLineId || held.itemGroupId !== groupId
+    const held = meta && reservationFor(row, meta);
+    if (!held) {
+      gaps.push("分配与原预占未能唯一对应，请核对原订单行、型号和地点");
+      continue;
+    }
+    const left = remaining.get(held.id);
+    if (left === undefined || !lines.has(row.orderLineId)
       || (held.itemGroup.inventoryMode === "SERIALIZED") !== !!row.assetId
-      || row.assetId && (row.asset?.itemGroupId !== groupId || row.asset?.locationId !== held.locationId)
-      || held.locationId !== order.fulfillmentLocationId || meta.locationId && meta.locationId !== held.locationId
-      || meta.returnReceipt || row.quantity < 1 || row.quantity > held.left || row.assetId && (row.quantity !== 1 || assets.has(row.assetId))) {
+      || row.assetId && (row.asset?.itemGroupId !== held.itemGroupId || row.asset?.locationId !== held.locationId)
+      || meta.returnReceipt || row.quantity < 1 || row.quantity > left || row.assetId && (row.quantity !== 1 || assets.has(row.assetId))) {
       gaps.push("已配实物与原预占的数量、型号或地点不符"); continue;
     }
     const receipt = meta.pickupReceipt;
     if (outbound) {
       if (!["locked", "allocated"].includes(row.status) || receipt) gaps.push("原配货尚未锁定");
       if (row.asset && !["RESERVED", "AVAILABLE"].includes(row.asset.status)) gaps.push("已配单件当前不可装载，请核对原实物状态");
+    } else if (!(row.status === "picked_up" || row.status === "locked" && meta.exchangeId) || !receipt
+      || receipt.orderLineId !== row.orderLineId || !matchesPickup(order, row.id, meta, through)) {
+      gaps.push("回收缺少原领取或换入凭据");
     } else {
-      const portion = split?.portions.get(row.id);
-      if (!(row.status === "picked_up" || row.status === "locked" && meta.exchangeId) || !receipt
-        || receipt.orderLineId !== row.orderLineId || !matchesPickup(order, row.id, meta)) {
-        gaps.push("回收缺少原领取或换入凭据");
-      } else if (split?.invalid.has(row.id) || receipt.quantity !== row.quantity + (portion?.quantity ?? 0)
-        || portion && (row.assetId || portion.reservationId !== held.id || portion.itemGroupId !== held.itemGroupId
-          || !isDeepStrictEqual(portion.pickup, receipt))) {
-        gaps.push("分批实收与原领取、尚待回收的数量或来源不符");
-      } else if (portion) receivedIds.push(...portion.receipts);
+      const receipts = split?.receiptsFor(row, held.id, receipt);
+      if (!receipts) gaps.push("分批实收与原领取、尚待回收的数量或来源不符");
+      else for (const id of receipts) receivedIds.push(id);
     }
-    held.left -= row.quantity;
+    remaining.set(held.id, left - row.quantity);
     if (row.assetId) assets.add(row.assetId);
     items.push({ allocationId: row.id, orderLineId: row.orderLineId, itemGroupId: held.itemGroupId, assetId: row.assetId, quantity: row.quantity });
   }
-  if (!items.length || [...reservations.values()].some(row => row.left !== 0)) gaps.push("原配货或仍在客户处的数量待核");
+  if (!items.length || [...remaining.values()].some(left => left !== 0)) gaps.push("原配货或仍在客户处的数量待核");
   return { items, receivedIds };
 }
 
@@ -684,7 +693,7 @@ export function collectionBasis(order: DispatchOrder, goods: { allocationId: str
 }
 
 /** 沿承运登记、客户签收和仓库验收的原上传场景核对。只观察已获权原单的绑定，文件及下载权限留在原入口。 */
-async function carrierProofs(tx: DispatchTx, actor: DispatchActor, orderId: string,
+async function carrierProofs(tx: DispatchTx, actor: Pick<DispatchActor, "tenantId" | "workspaceId">, orderId: string,
   events: { id: string; type: string; evidenceFileAssetIds: unknown }[]) {
   const verified = new Set<string>();
   const proof = z.array(id).min(1);
@@ -722,6 +731,32 @@ async function carrierProofs(tx: DispatchTx, actor: DispatchActor, orderId: stri
     verified.add(event.id);
   }
   return verified;
+}
+
+type CarrierEvidenceEvent = { id: string; orderId: string; type: string; occurredAt: Date; evidenceFileAssetIds: unknown;
+  trackingNumber: string; carrierName: string };
+
+/** 当前获权读口和已验签原对象回调共用同一凭证、顺序及实际起租核验；调用方先取得原对象范围。 */
+export async function readDispatchCarrierEvidence(tx: DispatchTx, scope: Pick<DispatchActor, "tenantId" | "workspaceId">,
+  orderId: string, events: CarrierEvidenceEvent[], actualRentalStartAt: Date | null, observedAt: number) {
+  const proofs = await carrierProofs(tx, scope, orderId, events);
+  const rows = events.map(row => ({ ...row, hasEvidence: !!row.trackingNumber.trim() && !!row.carrierName.trim()
+    && proofs.has(row.id) }));
+  const actualStart = actualRentalStartAt?.toISOString();
+  const confirmed: typeof rows = [];
+  // 同毫秒交接按原业务顺序核准，后续缺证保留此前可核的原件。
+  for (const type of RENTAL_CARRIER_SHIPMENT_EVENT_TYPES) {
+    const row = rows.find(item => item.type === type && item.hasEvidence);
+    if (!row || row.occurredAt.getTime() > observedAt) break;
+    const previous = confirmed.at(-1);
+    if ((type === "customer_signed" || type === "warehouse_received")
+      && (row.trackingNumber !== previous?.trackingNumber || row.carrierName !== previous.carrierName)) break;
+    if (type === "outbound_dispatched") {
+      if (actualRentalStartAt && row.occurredAt > actualRentalStartAt) break;
+    } else if (!shipmentBillingStage([...confirmed, row], actualStart)) break;
+    confirmed.push(row);
+  }
+  return { rows, confirmed, actualStart };
 }
 
 export async function readDispatchOrigin(tx: DispatchTx, actor: DispatchActor, services: DispatchServices, source: DispatchSource): Promise<DispatchOrigin> {
@@ -762,23 +797,8 @@ export async function readDispatchOrigin(tx: DispatchTx, actor: DispatchActor, s
   if (!order) throw notVisible();
   const locationIds = [...new Set([order.fulfillmentLocationId, order.returnLocationId ?? order.fulfillmentLocationId])];
   locationIds.forEach(actor.site);
-  const proofs = await carrierProofs(tx, actor, source.orderId, order.carrierShipmentEvents);
-  const rows = order.carrierShipmentEvents.map(row => ({ ...row, hasEvidence: !!row.trackingNumber.trim() && !!row.carrierName.trim()
-    && proofs.has(row.id) }));
-  // 同毫秒交接按原业务顺序核准。后续交寄或回仓缺证时，前序已核的签收仍可回查，整单状态留待核。
-  const actualStart = order.actualRentalStartAt?.toISOString(), observedAt = Date.now();
-  const confirmed: typeof rows = [];
-  for (const type of RENTAL_CARRIER_SHIPMENT_EVENT_TYPES) {
-    const row = rows.find(item => item.type === type && item.hasEvidence);
-    if (!row || row.occurredAt.getTime() > observedAt) break;
-    const previous = confirmed.at(-1);
-    if ((type === "customer_signed" || type === "warehouse_received")
-      && (row.trackingNumber !== previous?.trackingNumber || row.carrierName !== previous.carrierName)) break;
-    if (type === "outbound_dispatched") {
-      if (order.actualRentalStartAt && row.occurredAt > order.actualRentalStartAt) break;
-    } else if (!shipmentBillingStage([...confirmed, row], actualStart)) break;
-    confirmed.push(row);
-  }
+  const { rows, confirmed, actualStart } = await readDispatchCarrierEvidence(tx, actor, source.orderId,
+    order.carrierShipmentEvents, order.actualRentalStartAt, Date.now());
   const stage = confirmed.length === rows.length ? shipmentBillingStage(rows, actualStart) : undefined;
   const parcels: NonNullable<DispatchOrigin["carrier"]>["parcels"] = [];
   for (const row of rows) {

@@ -1,7 +1,12 @@
 /** 调度沿当前人员和经营地点读原单。修订和本人操作收据在同一事务提交，未知只核原键。 */
-import { BadRequestException, ConflictException, NotFoundException } from "@nestjs/common";
+import { BadRequestException, ConflictException, ForbiddenException, NotFoundException, ServiceUnavailableException } from "@nestjs/common";
 import { isPrismaKnownRequestError } from "@rental-os/platform-server/prisma-runtime";
+import { getRequestIdentity } from "@rental-os/platform-server/request-identity";
 import { z } from "zod";
+import type { ClientRequestContext } from "./client-context";
+import { clientOwnsRentalOrder } from "./client-order-ownership";
+import { hasRentalBusinessTenantFence, lockRentalBusinessTenant } from "./postgres-business-fence";
+import { RENTAL_INDUSTRY_FEATURES } from "./industry-entitlements";
 import { requestFingerprint } from "./postgres-idempotency";
 import { assetProfileId } from "./asset-operating-profile";
 import { dispatchActor, enterDispatch, resourceAuthority, type DispatchActor, type DispatchServices, type DispatchTx } from "./transport-dispatch-access";
@@ -10,13 +15,18 @@ import { DISPATCH_VIEW, DISPATCH_EXECUTE, DISPATCH_MANAGE, DISPATCH_RESOURCE, di
   type DispatchAssessment, type DispatchAssignment, type DispatchCancellation, type DispatchDecision, type DispatchExecution,
   dispatchList, dispatchPendingList, dispatchRouteKey, type DispatchList, type DispatchPendingList, type DispatchRouteDetail, type DispatchRouteKey,
   dispatchSource, type DispatchReceipt, type DispatchResourceCommand, type DispatchResourceKey, type DispatchResourceList,
-  type DispatchSource } from "./transport-dispatch";
+  type DispatchSource, type DispatchCapabilities, type DispatchPersonalProgress } from "./transport-dispatch";
 import { readDispatchOrigin } from "./postgres-dispatch-source";
 import { assessDispatch, prepareAssignment, prepareDecision } from "./postgres-dispatch-admission";
 import { prepareDispatchExecution } from "./postgres-dispatch-execution";
 import { dispatchStockSource } from "./postgres-dispatch-inventory";
+import { dispatchExternalAvailability, dispatchExternalUnavailable, queryDispatchCarrier, queryDispatchRouting } from "./postgres-dispatch-external";
+import { readDispatchCarrierCallback, receiveDispatchCarrierCallback } from "./dispatch-carrier-callback";
+import { dispatchCarrierCallbackLookup, dispatchCarrierQuery, dispatchRoutingQuery,
+  type DispatchCarrierCallbackLookup, type DispatchCarrierQuery, type DispatchRoutingQuery } from "./transport-dispatch-external";
+import type { DispatchCarrierCallbackRequest } from "./transport-dispatch-adapters";
 import { appendDispatchRoute, dispatchClock, dispatchResourceVersion, listDispatchResources, listDispatchRoutes, readDispatchRoute,
-  listPendingDispatch, routeConflict, saveDispatchResource, visibleDispatchOrderIds, type StoredRoute } from "./postgres-dispatch-storage";
+  listPendingDispatch, personalDispatchProgress, routeConflict, saveDispatchResource, visibleDispatchOrderIds, type StoredRoute } from "./postgres-dispatch-storage";
 
 const action = "rental.transport.dispatch";
 const operationKey = (actor: DispatchActor, operationId: string) => requestFingerprint([actor.audience, actor.userId, operationId]);
@@ -95,6 +105,71 @@ export class TransportDispatchApplication {
         }
       }
     }
+  }
+
+  async personal(context: ClientRequestContext, input: string): Promise<DispatchPersonalProgress> {
+    const orderId = read(assetProfileId, input), identity = getRequestIdentity();
+    if (!hasRentalBusinessTenantFence() || identity?.audience !== "client" || identity.isSaasAdmin
+      || context.customerType !== "personal" || context.customerId !== identity.userId
+      || context.tenantId !== identity.tenantId || context.workspaceId !== identity.workspaceId)
+      throw new ForbiddenException("只能读取当前经营空间内本人的运输进度");
+    const auth = this.services.clientAuth;
+    if (!auth) throw new ServiceUnavailableException("客户原会话核验尚未装配");
+    const { tenantId, workspaceId } = context;
+    return this.services.database.$transaction(async (tx: DispatchTx) => {
+      const lease = await auth.lockCurrentSession(tx, context);
+      await lockRentalBusinessTenant(tx, tenantId);
+      await this.services.entitlement(tx, context, RENTAL_INDUSTRY_FEATURES.dispatch);
+      const order = await tx.rentalOrder.findFirst({ where: { tenantId, workspaceId, id: orderId },
+        select: { tenantId: true, customerId: true, membershipSnapshot: true, status: true } });
+      if (!order || !clientOwnsRentalOrder(context, order)) throw new NotFoundException("当前范围未找到该订单");
+      const result = await personalDispatchProgress(tx, { tenantId, workspaceId }, orderId, {
+        outbound: order.status === "READY_FOR_PICKUP", collection: order.status === "RENTING"
+      });
+      await lockRentalBusinessTenant(tx, tenantId);
+      await this.services.entitlement(tx, context, RENTAL_INDUSTRY_FEATURES.dispatch);
+      await lease.revalidate();
+      return result;
+    }, { isolationLevel: "ReadCommitted", timeout: 15000 });
+  }
+
+  capabilities(locationId: string): Promise<DispatchCapabilities> {
+    const id = read(assetProfileId, locationId);
+    return this.run(DISPATCH_VIEW, async (tx, actor) => {
+      actor.site(id);
+      const location = await tx.rentalFulfillmentLocation.findFirst({
+        where: { id, tenantId: actor.tenantId, workspaceId: actor.workspaceId }, select: { id: true }
+      });
+      if (!location) throw new NotFoundException("当前范围未找到调度地点");
+      const scope = { tenantId: actor.tenantId, workspaceId: actor.workspaceId, locationId: id };
+      const carrier = this.services.external?.carrier;
+      const routing = this.services.external?.routing;
+      return { locationId: id, observedAt: await dispatchClock(tx),
+        carrier: { ...(carrier ? dispatchExternalAvailability(await carrier.availability(tx, scope))
+          : dispatchExternalUnavailable("adapter_not_registered")), fallback: "original_shipments" },
+        routing: { ...(routing ? dispatchExternalAvailability(await routing.availability(tx, scope))
+          : dispatchExternalUnavailable("adapter_not_registered")), fallback: "manual_schedule" } };
+    });
+  }
+
+  carrierQuery(input: DispatchCarrierQuery) {
+    const query = read(dispatchCarrierQuery, input);
+    return queryDispatchCarrier(this.services, work => this.run(DISPATCH_VIEW, work), query);
+  }
+
+  routingQuery(input: DispatchRoutingQuery) {
+    const query = read(dispatchRoutingQuery, input);
+    return queryDispatchRouting(this.services, work => this.run(DISPATCH_VIEW, work), query);
+  }
+
+  /** 受信宿主在真实 Provider ingress 传入原字节。原对象事务参加者须显式装配。 */
+  carrierCallback(input: DispatchCarrierCallbackRequest) {
+    return receiveDispatchCarrierCallback(this.services, input);
+  }
+
+  carrierCallbackOriginal(input: DispatchCarrierCallbackLookup) {
+    const query = read(dispatchCarrierCallbackLookup, input);
+    return this.run(DISPATCH_VIEW, (tx, actor) => readDispatchCarrierCallback(tx, actor, this.services, query), "original");
   }
 
   pending(input: DispatchPendingList) {

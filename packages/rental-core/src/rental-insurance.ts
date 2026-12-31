@@ -1,0 +1,103 @@
+/** 真实保险的产品、冻结报价及原申请合同。保费和退费是保险人报价，实收与赔款沿各自原资金凭据。 */
+import { z } from "zod";
+import { assetProfileId as id, ASSET_PROFILE_OPERATION_PATTERN } from "./asset-operating-profile";
+import { RENTAL_CURRENCY_CODES, type RentalCurrency } from "./contracts";
+import { roundMoney } from "./money";
+
+export const INSURANCE_VIEW = "rental-core:insurance:view";
+export const INSURANCE_APPLY = "rental-core:insurance:apply";
+export const INSURANCE_CHANGE = "rental-core:insurance:change";
+export const INSURANCE_ACTIONS = ["apply", "amend", "cancel"] as const;
+export const INSURANCE_STATES = ["not_applied", "submitted", "insured", "rejected", "cancelling", "cancelled", "expired"] as const;
+export const INSURANCE_REQUEST_STATES = ["prepared", "dispatching", "unknown", "observed"] as const;
+export const insuranceHash = z.string().regex(/^[a-f0-9]{64}$/u);
+export const insuranceOperationId = z.string().regex(new RegExp(ASSET_PROFILE_OPERATION_PATTERN));
+export const insuranceTime = z.string().datetime({ offset: true }).refine(value => Number.isFinite(Date.parse(value)));
+const text = (max: number) => z.string().trim().min(1).max(max);
+const money = z.number().finite().nonnegative().max(9999999999.99).refine(value => roundMoney(value) === value);
+const currency = z.string().refine((value): value is RentalCurrency => RENTAL_CURRENCY_CODES.includes(value as RentalCurrency));
+const revision = z.number().int().nonnegative().max(2147483646);
+export const insuranceSubject = z.object({ kind: z.enum(["allocation", "order_line"]), allocationId: id.nullable(), orderLineId: id, itemGroupId: id,
+  assetId: id.nullable(), quantity: z.number().int().positive().max(2147483647) }).strict();
+export type InsuranceSubject = z.infer<typeof insuranceSubject>;
+export const insuranceCoveredSubject = insuranceSubject.extend({ coverageFrom: insuranceTime, coverageTo: insuranceTime });
+export const insuranceParty = z.object({ kind: z.enum(["tenant", "order_customer"]), id,
+  version: insuranceHash, label: text(200) }).strict();
+export const insuranceProduct = z.object({ productId: text(191), productVersion: text(191), name: text(200),
+  insurer: z.object({ id: text(191), name: text(200) }).strict(), termsVersion: text(191), terms: text(50000),
+  termsHash: insuranceHash, regions: z.array(text(80)).min(1).max(200),
+  categoryCodes: z.array(text(80)).min(1).max(100), itemGroupIds: z.array(id).max(1000),
+  subjectKinds: z.array(z.enum(["serialized", "quantity", "order_line"])).min(1).max(3),
+  validFrom: insuranceTime, validTo: insuranceTime,
+  changeSupported: z.boolean(), cancellationSupported: z.boolean() }).strict();
+export type InsuranceProduct = z.infer<typeof insuranceProduct>;
+export const insurancePlan = z.object({ action: z.enum(INSURANCE_ACTIONS), productId: text(191), productVersion: text(191),
+  subjects: z.array(z.object({ kind: z.enum(["allocation", "order_line"]), id,
+    quantity: z.number().int().positive().max(2147483647) }).strict()).min(1).max(100),
+  effectiveAt: insuranceTime, coverageFrom: insuranceTime, coverageTo: insuranceTime,
+  policyholder: z.enum(["tenant", "order_customer"]), insured: z.enum(["tenant", "order_customer"]),
+  beneficiary: z.enum(["tenant", "order_customer"]), consentReference: text(1000),
+  coordination: z.object({ priority: z.number().int().min(1).max(100), basis: text(1000),
+    precedingInsuranceIds: z.array(z.string().uuid()).max(100) }).strict() }).strict();
+export type InsurancePlan = z.infer<typeof insurancePlan>;
+const criterion = z.object({ rule: z.enum(["region", "subject", "parties", "period", "pre_existing_risk"]),
+  passed: z.boolean(), evidenceReference: text(1000), reason: text(1000) }).strict();
+export const insuranceOffer = z.object({ offerId: text(191), product: insuranceProduct,
+  quoteReference: text(191), expiresAt: insuranceTime, sourceVersion: insuranceHash,
+  subjects: z.array(insuranceCoveredSubject).min(1).max(100), policyholder: insuranceParty, insured: insuranceParty, beneficiary: insuranceParty,
+  region: text(80), currency, premium: money, premiumDelta: z.number().finite().refine(value => roundMoney(value) === value),
+  expectedRefund: money, sumInsured: money.refine(value => value > 0), deductible: money,
+  coverageFrom: insuranceTime, coverageTo: insuranceTime, eligibility: z.array(criterion).min(5).max(20),
+  evidenceReference: text(1000) }).strict();
+export type InsuranceOffer = z.infer<typeof insuranceOffer>;
+export const insuranceBinding = z.object({ provider: z.string().regex(/^[a-z][a-z0-9_-]{0,79}$/u),
+  integrationId: id, configurationVersion: text(191), merchantReference: text(191) }).strict();
+export type InsuranceBinding = z.infer<typeof insuranceBinding>;
+export const insurancePolicy = z.object({ externalApplicationId: text(191), policyNo: text(191), policyVersion: text(191),
+  sequence: z.number().int().positive().max(2147483647), limitId: text(191), product: insuranceProduct,
+  subjects: z.array(insuranceCoveredSubject).min(1).max(100), policyholder: insuranceParty, insured: insuranceParty, beneficiary: insuranceParty,
+  region: text(80), currency, premium: money, sumInsured: money.refine(value => value > 0), deductible: money,
+  coverageFrom: insuranceTime, coverageTo: insuranceTime, effectiveAt: insuranceTime, issuedAt: insuranceTime,
+  cancelledAt: insuranceTime.nullable(), evidenceReference: text(1000) }).strict();
+export type InsurancePolicy = z.infer<typeof insurancePolicy>;
+export const insuranceRelated = z.object({ insuranceId: z.string().uuid(), revision: z.number().int().positive(),
+  state: z.enum(INSURANCE_STATES), policy: insurancePolicy.nullable(), pendingOffer: insuranceOffer.nullable(),
+  coordination: insurancePlan.shape.coordination }).strict();
+export type InsuranceRelated = z.infer<typeof insuranceRelated>;
+/** sequence 是保险人同一申请的有序原版本。缺版本、未验签或未知回应须由适配返回 unknown。 */
+export const insuranceObservation = z.object({ requestId: z.string().uuid(), requestHash: insuranceHash,
+  binding: insuranceBinding, observedAt: insuranceTime, occurredAt: insuranceTime,
+  eventId: text(191), sequence: z.number().int().positive().max(2147483647),
+  externalApplicationId: text(191), outcome: z.enum(["pending", "accepted", "rejected"]),
+  reason: text(2000), policy: insurancePolicy.nullable(), evidenceReference: text(1000) }).strict();
+export type InsuranceObservation = z.infer<typeof insuranceObservation>;
+const common = { operationId: insuranceOperationId, expectedRevision: revision, sourceVersion: insuranceHash,
+  confirmed: z.literal(true), reason: text(1000) };
+export const insurancePrepare = z.object({ ...common, plan: insurancePlan }).strict();
+export const insuranceSubmit = z.object({ ...common, offerVersion: insuranceHash }).strict();
+export type InsurancePrepare = z.infer<typeof insurancePrepare>;
+export type InsuranceSubmit = z.infer<typeof insuranceSubmit>;
+
+export interface InsuranceRequest {
+  id: string; action: typeof INSURANCE_ACTIONS[number]; operationId: string;
+  status: typeof INSURANCE_REQUEST_STATES[number]; createdAt: string;
+  binding: InsuranceBinding; requestHash: string; offer: InsuranceOffer; offerVersion: string;
+  observation: InsuranceObservation | null;
+}
+export interface RentalInsuranceView {
+  orderId: string; insuranceId: string; revision: number; sourceVersion: string | null;
+  state: typeof INSURANCE_STATES[number]; policy: InsurancePolicy | null;
+  draft: { plan: InsurancePlan; offer: InsuranceOffer; version: string } | null;
+  requests: InsuranceRequest[];
+  /** 原单改期或换货只提示待核批改，已承保范围取 policy 原版本。 */
+  sourceChanged: boolean;
+}
+export type InsuranceOperationReceipt = { status: "unknown" } | {
+  orderId: string; insuranceId: string; operationId: string; action: "prepare" | "submit";
+} & ({ status: "committed"; revision: number; recordedAt: string; requestId: string | null }
+  | { status: "rejected"; expectedRevision: number; message: string });
+export type InsuranceAvailability = { status: "available"; binding: InsuranceBinding }
+  | { status: "unavailable"; code: "adapter_missing" | "configuration_missing" | "not_authorized" | "provider_unavailable";
+    reason: string };
+export type InsuranceCatalog = { availability: InsuranceAvailability; sourceVersion: string; products: InsuranceProduct[] };
+export type RentalInsuranceList = { orderId: string; records: RentalInsuranceView[]; nextAfter: string | null };

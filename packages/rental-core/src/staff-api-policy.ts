@@ -6,6 +6,7 @@ import { cyclePermission } from "./http-recurring-rental-policy";
 import { preventivePermission } from "./http-preventive-policy";
 import { dispatchPermission } from "./http-dispatch-policy";
 import { inspectionClaimsPermission } from "./http-inspection-claims-policy";
+import { rentalInsurancePermission } from "./http-rental-insurance-policy";
 import { RENTAL_REVENUE_CONFIRM } from "./order-rent-confirmation";
 import { RENT_CASH_FINANCE_READ } from "./confirmed-rent-cash";
 import { ASSET_ACCOUNTING_VIEW, ASSET_ACCOUNTING_EXPORT } from "./asset-accounting-period";
@@ -63,6 +64,7 @@ function isStaffBusinessRouteAllowed(method: string, path: string) {
   if (path.startsWith("/rental/v1/preventive/")) return !!preventivePermission(verb, path);
   if (path.startsWith("/rental/v1/dispatch/")) return !!dispatchPermission(verb, path);
   if (path.startsWith("/rental/v1/inspection-claims/")) return !!inspectionClaimsPermission(verb, path);
+  if (/^\/rental\/v1\/orders\/[^/]+\/insurance(?:\/|$)/u.test(path)) return !!rentalInsurancePermission(verb, path);
   if (path.startsWith("/staff/v1/auth/")) return isStaffAuthPath(path);
   if (isHumanAutomationRoute(verb, path, 'staff')) return true;
   if (path === staffSceneCatalogPath) return verb === 'POST';
@@ -177,6 +179,8 @@ function staffRoutePermissions(method: string, path: string, body?: unknown) {
   if (preventive) return [preventive];
   const dispatch = dispatchPermission(method, path);
   const claims = inspectionClaimsPermission(method, path);
+  const insurance = rentalInsurancePermission(method, path);
+  if (insurance) return [insurance];
   if (claims) return [claims];
   if (dispatch) return [dispatch];
   if (method.toUpperCase() === 'POST' && path === staffSceneCatalogPath) return ['rental-os:order:view'];

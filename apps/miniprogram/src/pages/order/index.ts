@@ -58,6 +58,8 @@ interface OrderData {
   effectiveEndText: string;
   extended: boolean;
   fulfillmentMode: string;
+  localDelivery: boolean;
+  shipped: boolean;
   pickupActionLabel: string;
   returnActionLabel: string;
   /** 配送订单收货地址快照（脱敏，取自 ClientOrderView.deliveryAddress，非旁表）；自取订单为空。 */
@@ -148,6 +150,8 @@ function initialOrderData(view: ViewState): OrderData {
     effectiveEndText: "",
     extended: false,
     fulfillmentMode: "",
+    localDelivery: false,
+    shipped: false,
     pickupActionLabel: "领取",
     returnActionLabel: "归还",
     hasDeliveryAddress: false,
@@ -674,7 +678,10 @@ Page({
     const effectiveEnd = order.effectiveEndAt ?? order.endAt;
     // 收货地址一律来自订单快照 ClientOrderView.deliveryAddress（不依赖已弃用的旁表）；仅配送订单有值。
     const address = order.deliveryAddress;
-    const deliveryAddressText = address ? `${address.province}${address.city}${address.district ?? ""}${address.detail}` : "";
+    const deliveryAddressText = address ? [address.province, address.city, address.district, address.detail].filter(Boolean).join(" ") : "";
+    const localDelivery = isDeliveryMode(order.fulfillmentMode);
+    const shipped = order.fulfillmentMode === "carrier_shipping";
+    const modeLabel = fulfillmentLabel(order.fulfillmentMode);
     const feeItems = (fees.items ?? []).map((item) => {
       const noteParts: string[] = [];
       if (item.adjustments.length) {
@@ -715,11 +722,10 @@ Page({
       endText: formatBusinessDateTime(order.endAt, timeZone),
       effectiveEndText: formatBusinessDateTime(effectiveEnd, timeZone),
       extended: Boolean(order.effectiveEndAt && order.effectiveEndAt !== order.endAt),
-      fulfillmentMode: isDeliveryMode(order.fulfillmentMode)
-        ? catalog?.fulfillment?.deliveryLabel ?? catalog?.terminology?.deliveryLabel ?? fulfillmentLabel(order.fulfillmentMode)
-        : catalog?.terminology?.pickupLabel ?? fulfillmentLabel(order.fulfillmentMode),
-      pickupActionLabel: catalog?.terminology?.pickupLabel ?? "领取",
-      returnActionLabel: catalog?.terminology?.returnLabel ?? "归还",
+      fulfillmentMode: modeLabel && modeLabel !== order.fulfillmentMode ? modeLabel : "待核实",
+      localDelivery, shipped,
+      pickupActionLabel: shipped ? "签收" : localDelivery ? "交付" : catalog?.terminology?.pickupLabel ?? "领取",
+      returnActionLabel: shipped ? "交寄" : catalog?.terminology?.returnLabel ?? "归还",
       hasDeliveryAddress: Boolean(address),
       deliveryRecipientLine: address ? `${address.recipient} · ${address.phoneMasked}` : "",
       deliveryAddressText,

@@ -1,7 +1,8 @@
 /** 运输来源、核定人员与运力沿原 Guard 路径生成接口。原服务发生项和原运单各自保留身份。 */
-import { arrayOf, objectOf, ref, type ContractOperation, type SchemaObject } from "./http-openapi-contract";
+import { arrayOf, clientOperation, objectOf, ref, type ContractOperation, type SchemaObject } from "./http-openapi-contract";
 import { ASSET_PROFILE_ID_PATTERN, ASSET_PROFILE_OPERATION_PATTERN } from "./asset-operating-profile";
 import { dispatchPermission } from "./http-dispatch-policy";
+import { DISPATCH_EXTERNAL_SCHEMAS, dispatchExternalCapability } from "./http-openapi-dispatch-external";
 import { DISPATCH_EXCEPTIONS, DISPATCH_PENDING_PAGE, DISPATCH_STATES, dispatchCommand } from "./transport-dispatch";
 
 const obj = (fields: Record<string, SchemaObject>, required = Object.keys(fields)) => objectOf(fields, required, false);
@@ -60,6 +61,11 @@ const returnLoad = { reference: bounded(191), goods: { ...list(check, 1000),
 const routeDetail = { ...routeFields, planRevision: positive, occurredAt: time, plan: ref("DispatchPlan"),
   preview: ref("DispatchPreview"), originReceipts: arrayOf(text), action: values(...routeActions) };
 export const DISPATCH_SCHEMAS: Record<string, SchemaObject> = {
+  ...DISPATCH_EXTERNAL_SCHEMAS,
+  DispatchPersonalProgress: obj({ orderId: id, stops: list(obj({ direction, plannedAt: time,
+    status: values("scheduled", "travelling", "arrived", "in_transit", "completed", "follow_up") }), 2) }),
+  DispatchCapabilities: obj({ locationId: id, observedAt: time,
+    carrier: dispatchExternalCapability("original_shipments"), routing: dispatchExternalCapability("manual_schedule") }),
   DispatchSource: source,
   DispatchPendingList: obj({ locationId: id, direction, after: pendingCursor, pageSize: { ...positive, ...DISPATCH_PENDING_PAGE } },
     ["locationId", "direction"]),
@@ -91,6 +97,7 @@ export const DISPATCH_SCHEMAS: Record<string, SchemaObject> = {
     startsAt: time, loadingMinutes: positive, stops: list(stop, 100, 1), returnMinutes: positive, unloadingMinutes: positive,
     manualTravelBasis: bounded(500), manualTravelConfirmed: { ...bool, enum: [true] } }),
   DispatchPreview: obj({ planHash: hash, timeZone: text, startsAt: time, endsAt: time, peak: legLoad,
+    travelSource: { ...values("manual"), description: "本次试排的行驶缓冲沿明确的人工核定，历史缺项按原修订回读" },
     legs: list(obj({ fromStop: number, departAt: time, earliestArrivalAt: time, load: legLoad }), 101, 2),
     manifest: list(obj({ orderId: id, orderStatus: text, appointmentHash: hash, collectionHash: hash, windowStart: time, windowEnd: time,
       items: list(obj({ ...item, sourceQuantity: positive }), 1000, 1) },
@@ -126,6 +133,12 @@ function endpoint(suffix: string, name: string, summary: string, response: strin
       schema: operationId, description: "须与原操作号一致" }] : [] };
 }
 export const DISPATCH_OPERATIONS: ContractOperation[] = [
+  clientOperation("get", "/api/client/v1/orders/{orderId}/dispatch", "getClientDispatchProgress",
+    "读取本人订单各方向当前安排或最近结果。空列表表示尚无安排，正式交付、计租和库存沿原订单核对", { responseSchema: "DispatchPersonalProgress" }),
+  endpoint("capabilities/{locationId}", "Capabilities", "读取获权地点实际承运、地图参加者状态及原人工办理方式", "Capabilities"),
+  endpoint("carrier/query", "CarrierQuery", "查询获权原单已登记的唯一外部运输单，未知沿原号核对", "CarrierQueryResult", "CarrierQuery"),
+  endpoint("carrier/callbacks/original", "CarrierCallbackOriginal", "按获权原订单及原回执号或供应方事件号核承运观察原件，未见记录保持未知", "CarrierCallbackResult", "CarrierCallbackLookup"),
+  endpoint("routing/query", "RoutingQuery", "核对原路线当版坐标来源、地图估计及采样质量，人工排程沿原核定", "RoutingQueryResult", "RoutingQuery"),
   endpoint("pending", "Pending", "按地点和方向翻阅待派原单，时点沿原约定，具体发生项与可派条件另核", "PendingPage", "PendingList"),
   endpoint("origin", "Origin", "按原订单、服务发生项、承运里程碑或调拨单核对交接依据", "Origin", "Source"),
   endpoint("preview", "Preview", "按原单、已核人车与人工缓冲试排逐段载荷及时间", "Preview", "Assessment"),

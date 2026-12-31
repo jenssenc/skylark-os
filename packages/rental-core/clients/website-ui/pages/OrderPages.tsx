@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import {
+  RENTAL_FULFILLMENT_MODES,
   type ClientOrderView,
   type MyOrderIndex,
 } from "@rental-os/shared";
@@ -14,6 +15,7 @@ import { LoadingState, PageState } from "../components/PageState";
 import { useSite } from "../SiteContext";
 import { OrderPayment } from "./OrderPayment";
 import { allocationStatusLabel, orderStatusLabel } from "../i18n";
+import { originalBookingModeLabel } from "../features/ai-native/booking-handoff";
 import { useAuth } from "../AuthContext";
 import { AuthError, captureCustomerHostSession, sessionApi, waitlistApi } from "../data/authClient";
 import { siteRepository } from "../data/siteRepository";
@@ -23,6 +25,8 @@ import { customerOrderFacts } from "../features/ai-native/customer-order-facts";
 import { ClientTaskWorkbench } from "../features/ai-native/ClientTaskWorkbench";
 import { EnterpriseExtensionApproval } from "../components/EnterpriseExtensionApproval";
 import { EnterpriseExchangeProgress } from "../components/EnterpriseExchangeProgress";
+import { ClaimMaterials } from "../components/ClaimMaterials";
+import { OrderDispatchProgress } from "../components/OrderDispatchProgress";
 import { EnterpriseExchangeRequest } from "../components/EnterpriseExchangeRequest";
 import { ClientRegisteredEntryActions } from "../features/ai-native/ClientRegisteredEntryActions";
 
@@ -506,6 +510,9 @@ function OrderDetail() {
     snapshot?.cover || currentProduct?.cover || "/media/image-unavailable.svg";
   const currency = remote ? order?.currency : (demo?.currency ?? "CNY");
   const facts = order ? customerOrderFacts(order, orderId ?? "") : null;
+  const mode = RENTAL_FULFILLMENT_MODES.find(value => value === order?.fulfillmentMode);
+  const localDelivery = mode === "delivery" || mode === "onsite_delivery";
+  const shipped = mode === "carrier_shipping";
   const orderLines = new Map(order?.lines.map(line => [line.id, line]) ?? []);
   const allocations = order?.allocations;
   const verifiedAllocations = Array.isArray(allocations)
@@ -658,15 +665,15 @@ function OrderDetail() {
                   <dl className="spec-list">
                     <div>
                       <dt>{en ? "Fulfillment" : "履约方式"}</dt>
-                      <dd>{order.fulfillmentMode || "—"}</dd>
+                      <dd>{mode ? originalBookingModeLabel(mode, en) : en ? "Pending verification" : "待核实"}</dd>
                     </div>
                     <div>
-                      <dt>{en ? "Pickup store" : "取货门店"}</dt>
+                      <dt>{localDelivery || shipped ? (en ? "Fulfillment location" : "履约地点") : (en ? "Pickup location" : "领取地点")}</dt>
                       <dd>{order.fulfillmentLocationName || "—"}</dd>
                     </div>
                     {order.returnLocationName && (
                       <div>
-                        <dt>{en ? "Return store" : "归还门店"}</dt>
+                        <dt>{en ? "Return location" : "归还地点"}</dt>
                         <dd>{order.returnLocationName}</dd>
                       </div>
                     )}
@@ -689,6 +696,12 @@ function OrderDetail() {
                       </div>
                     )}
                   </dl>
+                  {localDelivery && <p>{en
+                    ? "Check handover times with the merchant. Each collection is recorded by quantity and checked again at the warehouse."
+                    : "请与商户核对上门时段。交回时逐批核对物品和数量，回仓后由商户验收。"}</p>}
+                  {shipped && <p>{en
+                    ? "Rental starts at verified delivery and ends at the carrier’s confirmed return pickup. Keep the pickup receipt for the warehouse check."
+                    : "租期按核实的签收时间起算，按退回时承运商的揽收凭证止租。请保留凭证，寄回物品仍须仓库验收。"}</p>}
                 </section>
                 <section className="order-section">
                   <h2><Receipt aria-hidden="true" />{en ? "Fulfillment records" : "原单履约记录"}</h2>
@@ -702,6 +715,9 @@ function OrderDetail() {
                     : (en ? "Fulfillment records are pending verification." : "履约明细待核实。")}</p>}
                   <p>{en ? "Actual collection and return times are pending verification." : "实际领取与归还时刻待核实。"}</p>
                 </section>
+                {record && session?.customer.customerType === "personal" && <ClaimMaterials key={businessIdentity} orderId={order.id} current={record.current} en={en} />}
+                {record && session?.customer.customerType === "personal" && <OrderDispatchProgress key={"dispatch" + businessIdentity}
+                  orderId={order.id} current={record.current} en={en} />}
                 {facts && (
                   <details className="original-order-facts">
                     <summary>

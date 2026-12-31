@@ -13,12 +13,15 @@ import { requestRentalOrderVisibilityWhere } from "./postgres-core-facts";
 import { hasRentalBusinessTenantFence, lockRentalBusinessTenant } from "./postgres-business-fence";
 import { RENTAL_INDUSTRY_FEATURES, type RentalIndustryEntitlement } from "./industry-entitlements";
 import type { RentalApplication } from "./application";
+import type { DispatchExternalAdapters } from "./transport-dispatch-adapters";
 import { DISPATCH_EXECUTE, DISPATCH_MANAGE, DISPATCH_RESOURCE, DISPATCH_VIEW, type DispatchPlan } from "./transport-dispatch";
 
 export type DispatchTx = Prisma.TransactionClient;
 export type DispatchServices = Pick<RentalApplication, "database" | "authSource" | "foundation"> & {
   entitlement: RentalIndustryEntitlement<DispatchTx>;
   fileAccess: Pick<RentalApplication["integrations"]["fileAccess"], "assertRead">;
+  clientAuth?: Pick<RentalApplication["client"]["auth"], "lockCurrentSession">;
+  external?: DispatchExternalAdapters;
 };
 const inactive = () => new ForbiddenException("当前身份、经营空间或调度权限不可用");
 

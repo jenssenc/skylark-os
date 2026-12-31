@@ -1,0 +1,12 @@
+<view wx:if="{{available}}" class="section"><view class="card">
+  <view class="subtitle">配送与回收进度</view>
+  <view class="muted small mt-8">运输进度请结合原订单的实际交付、交回与仓库验收记录核对。</view>
+  <button class="btn btn--secondary btn--block mt-16" loading="{{busy}}" disabled="{{busy}}" bindtap="refresh">{{loaded ? '刷新运输进度' : '查看配送与回收进度'}}</button>
+  <view wx:if="{{error}}" class="notice notice--warning mt-16" role="alert">{{error}}</view>
+  <view wx:if="{{returned}}" class="muted small mt-8">返回页面后请重新读取运输进度。</view>
+  <view wx:if="{{loaded && rows.length === 0}}" class="muted mt-16">当前原单尚无自营运输安排。</view>
+  <view wx:for="{{rows}}" wx:key="direction" class="mt-16">
+    <view class="kv"><text class="kv__label">{{item.label}}</text><text class="kv__value">{{item.status}}</text></view>
+    <view class="kv"><text class="kv__label">计划到场</text><text class="kv__value">{{item.plannedAt}}</text></view>
+  </view>
+</view></view>

@@ -1,7 +1,7 @@
 /** 人工确认的有限批次。预览只记录真实观察，原通知队列是唯一派发者；终态只查该次原任务。 */
 import { ConflictException, ForbiddenException, NotFoundException, ServiceUnavailableException } from "@nestjs/common";
 import { randomUUID } from "node:crypto";
-import { sqltag as sql } from "@prisma/client/runtime/library";
+import { join, sqltag as sql } from "@prisma/client/runtime/library";
 import { postgresUtc } from "./postgres-utc";
 import type { RentalHttpApplications } from "./http-applications";
 import type { TenantIntegrationService } from "@rental-os/platform-server/tenant-integration";
@@ -92,6 +92,20 @@ async function lockBatchLocation(tx: WaitTx, { tenantId, workspaceId }: WaitScop
   const [place] = await tx.$queryRaw<{ id: string }[]>(sql`SELECT id FROM rental_fulfillment_locations WHERE "tenantId"=${tenantId}
     AND "workspaceId"=${workspaceId} AND id=${locationId} AND status='enabled' FOR NO KEY UPDATE`);
   if (!place) throw changed();
+}
+/** 在已锁意向后另取当前快照。checkedAt 可能被巡检清空，原样缺件摘要也不包含定向或未查全的观察。
+ * 与 recordObservation 的写入条件一致：遇到同毫秒或较新原件，只退出本项，不覆盖观察或清空前序资格。 */
+async function supersededObservations(tx: WaitTx, { tenantId, workspaceId }: WaitScope,
+  checks: readonly { row: WaitRow; result: Pick<WaitlistMatch, "observedAt"> }[]) {
+  if (!checks.length) return new Set<string>();
+  const targets = checks.map(({ row, result }) =>
+    sql`(${row.id}::text, ${row.revision}::integer, ${postgresUtc(new Date(result.observedAt))})`);
+  const rows = await tx.$queryRaw<{ id: string }[]>(sql`SELECT t.id
+    FROM (VALUES ${join(targets)}) t(id,revision,observed)
+    WHERE EXISTS (SELECT 1 FROM rental_waitlist_observations o
+      WHERE o."tenantId"=${tenantId} AND o."workspaceId"=${workspaceId} AND o."intentId"=t.id
+        AND o.revision=t.revision AND o."observedAt">=t.observed)`);
+  return new Set(rows.map(row => row.id));
 }
 /** 调用者已锁地点和意向。仅撤下原批准范围中的一项；下一次必须复查整单，
  * 不把定向失败记为整单缺货，也不改原队列、轮次、机会起点或截止。 */
@@ -313,7 +327,8 @@ export class WaitNotifications {
       const observed = new Date(result.observedAt), choice = waitNoticeCandidate(result,at);
       // 巡检可在整单查货期间关闭旧轮次；旧结果不能用来开启新轮次。
       if (current.supply !== row.supply || current.available !== row.available
-        || current.checkedAt && current.checkedAt >= observed || current.observation && current.observation.observedAt >= result.observedAt)
+        || current.checkedAt && current.checkedAt >= observed || current.observation && current.observation.observedAt >= result.observedAt
+        || (await supersededObservations(tx,actor,[{row:current,result}])).has(current.id))
         return { reason: "unavailable" };
       const withdrawal = current.available && choice ? await waitRecordedLoss(tx, current, observed) : undefined;
       // 连续供给只会因明确整单缺货或不可替代的原池确实跌破需求而中断。
@@ -679,6 +694,7 @@ export class WaitNotifications {
             || effectiveStatus(current,at) !== "active" || !current.fields.consent?.sms || !current.available || current.supply!==row.supply
             || row.opportunityExpiresAt<=at;
           if (ended || !withdrawn) return { ended };
+          if ((await supersededObservations(tx,actor,[{row:current,result}])).has(current.id)) return { ended:false };
           // 即使本批无人入队，下次预览也不能反复交回已经明确失效的名单。
           await withdrawPreview(tx,actor,current,batchKey,row.opportunityId,row.previewSource,new Date(result.observedAt));
           return { ended: true };
@@ -729,6 +745,7 @@ export class WaitNotifications {
       })) throw changed();
       const specifications = await lockWaitSpecifications(tx,this.core,actor);
       const currents = new Map(readable.map(row => [row.id,row]));
+      const superseded = await supersededObservations(tx,actor,verified);
       const lockedAt = await waitClock(tx);
       const remaining: Array<typeof verified[number] & { current: WaitRow; op: Opportunity;
         candidate: WaitlistCandidate; observed: Date; expiresAt: Date }> = [];
@@ -742,6 +759,7 @@ export class WaitNotifications {
         if (current.orderBound || current.orderId !== null || current.revision !== row.revision || !current.available || current.supply !== row.supply
           || effectiveStatus(current,lockedAt) !== "active" || !current.fields.consent?.sms) continue;
         if (op.reason !== null || op.expiresAt<=lockedAt) continue;
+        if (superseded.has(row.id)) { skipped.set(row.id,"notice_unavailable"); continue; }
         // 确认期间换号、停用或同需求刚被另一轮限频，只撤下原名单中的这一项。
         // 锁内不改收件人、不递补；先记原因再核前序，避免无资格的机会挡住同条件后续客户。
         const reason = !contact?.phone ? "contact_unavailable"
@@ -921,10 +939,8 @@ export class WaitNotifications {
         if (observation && (!row.observation || row.observation.observedAt < observation.observedAt)) {
           // 摘要只保留原样库存；查货期间的更新也可能是定向确认或不可核实的观察。
           // 持意向锁时若有更新，保留其原件和本次打开，不让旧查货覆盖它或回滚打开收据。
-          const [newer] = await tx.$queryRaw<{ id: string }[]>(sql`SELECT id FROM rental_waitlist_observations
-            WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND "intentId"=${row.id} AND revision=${row.revision}
-              AND "observedAt">=${postgresUtc(new Date(observation.observedAt))} LIMIT 1`);
-          if (!newer) await recordObservation(tx, demand, observation, actorId, "personal");
+          if (!(await supersededObservations(tx,actor,[{row,result:observation}])).has(row.id))
+            await recordObservation(tx, demand, observation, actorId, "personal");
         }
       }
       // 旧消息仍可定位最新状态，但不能办理旧修订或恢复过期机会。只记本人实际打开，不推断送达。

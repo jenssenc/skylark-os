@@ -13,6 +13,9 @@ import { CYCLE_BILL, CYCLE_CONTACT, CYCLE_MANAGE, CYCLE_RECONCILE, CYCLE_VIEW } 
 import { PREVENTIVE_ARRANGE, PREVENTIVE_EDIT, PREVENTIVE_PUBLISH, PREVENTIVE_VIEW } from "./preventive-maintenance";
 import { DISPATCH_EXECUTE, DISPATCH_MANAGE, DISPATCH_RESOURCE, DISPATCH_VIEW } from "./transport-dispatch";
 import { CLAIM_MANAGE, CLAIM_VIEW } from "./inspection-claims";
+import { CLAIM_DISCLOSE } from "./inspection-claim-materials";
+import { INSURANCE_APPLY, INSURANCE_CHANGE, INSURANCE_VIEW } from "./rental-insurance";
+import { FORECAST_RUN, FORECAST_VIEW, FORECAST_ADVISE, FORECAST_ADOPT } from "./forecast";
 import { COMPOSITION_READ_CODES } from "./fixed-compositions";
 import { ASSET_TRANSFER_READ_CODES } from "./asset-transfers";
 import { ASSET_CONTROL_READ_CODES } from "./asset-controls";
@@ -119,7 +122,11 @@ const legacyModules: PermissionModule[] = [
         { code: DISPATCH_RESOURCE, name: "人员与运力核定", description: "按获权地点核定人员资质、班次和运输能力" },
         { code: DISPATCH_MANAGE, name: "调度管理" },
         { code: CLAIM_VIEW, name: "争议查看", description: "在原订单查看范围内核对案件、原责任与回应" },
+        { code: INSURANCE_VIEW, name: "真实保险查看", description: "在原单范围内读取产品、冻结条款、原保单和本人操作收据" },
+        { code: INSURANCE_APPLY, name: "真实保险投保", description: "确认原产品资格、标的和报价后提交一次真实投保申请" },
+        { code: INSURANCE_CHANGE, name: "保险批改与退保", description: "按原保单、真实报价和当前授权发起批改或退保，未知只查原号" },
         { code: CLAIM_MANAGE, name: "争议办理", description: "登记和关联检查异常、补录依据、结案和重开，责任与收费独立审核" },
+        { code: CLAIM_DISCLOSE, name: "争议材料本人披露", description: "在原案件、订单和检查凭证权限内逐件允许或停止本人查看" },
         { code: DISPATCH_EXECUTE, name: "配送与回收执行", description: "按本人获配任务核对原交接，订单交付与验收另行核权" },
         { code: "rental-os:price:manage", name: "价格规则" },
         { code: "rental-os:calendar:edit", name: "营业日历编辑（草稿）", description: "新建和修改营业日历草稿，不含发布" },
@@ -157,7 +164,11 @@ const legacyModules: PermissionModule[] = [
         { code: "rental-os:finance:invoice", name: "按钮-发票/收据", description: "开具、发送和作废发票收据" },
         { code: "rental-os:finance:reconcile", name: "财务对账", description: "查看和处理资金、月结、调账异常" },
         { code: "rental-os:service:manage", name: "增值服务管理" },
-        { code: "rental-os:report:view", name: "报表查看" }
+        { code: "rental-os:report:view", name: "报表查看" },
+        { code: FORECAST_VIEW, name: "预测来源查看", description: "按原订单、报价、库存和成本各自权限核对固定来源，不执行业务动作" },
+        { code: FORECAST_RUN, name: "固定预测输入", description: "保存获权固定输入和原号，不执行价格、库存或资金动作" },
+        { code: FORECAST_ADVISE, name: "经营建议生成", description: "沿固定输入生成和忽略有据建议，不授予目标执行权" },
+        { code: FORECAST_ADOPT, name: "经营建议采用准备", description: "另核目标动作权限、版本和期限，仅准备及核对原结果" }
       ]
     },
 ];

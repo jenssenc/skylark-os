@@ -1,14 +1,45 @@
 import type { ReactNode, ComponentType } from "react";
-import { CoreAgentReference } from "@rental-os/platform-admin/core";
+import { corePageKey, resolveCorePageLocation } from "@rental-os/core-contracts";
+import { CoreAgentReference, useCorePageHost } from "@rental-os/platform-admin/core";
 import dayjs from "dayjs";
-import { formatRentalMoney, type RentalFundingBalance, type RentalOrder } from "@rental-os/rental-core";
+import { DISPATCH_VIEW, formatRentalMoney, type RentalFundingBalance, type RentalOrder } from "@rental-os/rental-core";
 import { useLocale } from "@rental-os/platform-admin/locale";
 import { FileText } from "lucide-react";
-import { DataTableStatus } from "@rental-os/platform-admin/ui";
+import { Space } from "antd";
+import { Button, DataTableStatus } from "@rental-os/platform-admin/ui";
 import { plannedReturnAt } from "./orderListPresentation";
 import { detailFulfillmentLabels, detailStatusLabels, knownMoney, rentalExcess } from "./orderDetailPresentation";
 import styles from "./OrderDetail.module.css";
-import type { RentalOrderCustomerPreviewProps } from "./page-context";
+import { rentalOrderSessionIdentity, useRentalOrderContext, type RentalOrderCustomerPreviewProps } from "./page-context";
+import { RENTAL_ORDER_CORE_ID, RENTAL_ORDER_PAGES } from "./pages";
+
+function TransportLinks({ order }: { order: RentalOrder }) {
+  const { t } = useLocale(), host = useCorePageHost();
+  const { session, getSession, runtime } = useRentalOrderContext();
+  const scope = rentalOrderSessionIdentity(session, runtime.currentSessionEpoch());
+  const page = { coreId: RENTAL_ORDER_CORE_ID, pageId: RENTAL_ORDER_PAGES.dispatch.id };
+  const allowed = () => {
+    const current = getSession();
+    const locations = current.user?.locationScope;
+    return current.sessionVerified && current.authenticated && !current.user?.isSaasAdmin
+      && scope === rentalOrderSessionIdentity(current, runtime.currentSessionEpoch())
+      && current.hasPermission(DISPATCH_VIEW) && current.hasPermission("rental-os:order:view")
+      && (locations?.mode !== "selected" || [order.fulfillmentLocationId, order.returnLocationId ?? order.fulfillmentLocationId]
+        .every(id => locations.locationIds.includes(id)))
+      && host.pages.has(corePageKey(page.coreId, page.pageId)) && host.canAccess(page.coreId, RENTAL_ORDER_PAGES.dispatch.permissions);
+  };
+  if (!allowed()) return null;
+  const open = (source: "outbound" | "collection" | "carrier") => {
+    if (!allowed()) return;
+    const locationId = source === "collection" ? order.returnLocationId ?? order.fulfillmentLocationId : order.fulfillmentLocationId;
+    host.navigate(resolveCorePageLocation(host.pages, page) + "?" + new URLSearchParams({ tab: "sources", locationId, source, sourceOrderId: order.id }));
+  };
+  return <Space wrap>{order.fulfillmentMode === "carrier_shipping"
+    ? <Button size="small" onClick={() => open("carrier")}>{t("核对承运原件")}</Button>
+    : <><Button size="small" onClick={() => open("outbound")}>{t("核对送出任务")}</Button>
+      <Button size="small" onClick={() => open("collection")}>{t("核对回收任务")}</Button></>}
+  </Space>;
+}
 
 export function OrderMoney({ value, currency, prominent = false }: { value?: number; currency?: string; prominent?: boolean }) {
   return <span className={[styles.money, prominent && styles.heroMoney].filter(Boolean).join(" ")}>
@@ -61,6 +92,7 @@ export function OrderDetailSummary({ order, funding, fundingState, deliveryAddre
       </div>
       {sameLocation && <div className={styles.address}><span className={styles.label}>{t("取还地点")} · </span><span>{pickup.name}</span><span className={styles.secondary}> · {pickup.operator.name}</span></div>}
       {deliveryAddress && <div className={styles.address}><span className={styles.label}>{t("收货地址")}</span><div>{deliveryAddress}</div></div>}
+      {["delivery", "onsite_delivery", "carrier_shipping"].includes(order.fulfillmentMode) && <TransportLinks order={order} />}
     </div>
     <aside className={styles.balance} aria-label={t("租金与费用摘要")}>
       <div className={styles.balanceTop}><span className={styles.label}>{dueLabel}</span>{fundingState === "ready" && funding?.balanceBasis === "simulated" && <span className={styles.secondary}>{t("模拟资金")}</span>}</div>

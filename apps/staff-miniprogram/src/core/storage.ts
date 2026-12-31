@@ -17,6 +17,9 @@ export const STORAGE_KEYS = {
   drafts: `${PREFIX}drafts`,
   /** 关键动作（取消/交接/收款）的幂等键：结果未知时同键重放，绝不新键重试。 */
   actionKeys: `${PREFIX}action-keys`,
+  /** 材料只保存本人、空间和原号定位，退出时随私有数据清理。 */
+  claimMaterials: PREFIX + "claim-material-operations",
+  claimMaterialUploads: PREFIX + "claim-material-uploads",
   /** Subscription reminder dismissals; keys inside the map include account and tenant. */
   subscriptionDismissals: `${PREFIX}subscription-dismissals`,
   themeMode: `${PREFIX}theme-mode`

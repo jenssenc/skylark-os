@@ -7,6 +7,18 @@ const waitlistRead = [{ resource: "waitlist", action: "view" }, { resource: "mem
 const cycleRead = [{ resource: "cycle", action: "view" }, { resource: "order", action: "view" }, { resource: "member", action: "view" }];
 
 export const RENTAL_ORDER_PAGES = {
+  forecast: {
+    id: "forecast-sources", path: "/forecast",
+    title: { default: "经营分析来源", translations: { "en-US": "Operating analysis sources" } },
+    permissions: [{ resource: "forecast", action: "view" }, { resource: "report", action: "view" }, { resource: "order", action: "view" }],
+    menu: { group: { default: "概览", translations: { "en-US": "Overview" } }, order: 30 }
+  },
+  dispatch: {
+    id: "transport-dispatch", path: "/transport-dispatch",
+    title: { default: "配送与回收调度", translations: { "en-US": "Delivery and collection" } },
+    permissions: [{ resource: "dispatch", action: "view" }],
+    menu: { group: { default: "租赁交易", translations: { "en-US": "Rentals" } }, order: 40 }
+  },
   cycles: {
     id: "cycles", path: "/cycles",
     title: { default: "周期协议", translations: { "en-US": "Recurring agreements" } },

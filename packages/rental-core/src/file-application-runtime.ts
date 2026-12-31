@@ -2,7 +2,7 @@
  * 普通PUT回执在原权限、配置与文件锁内复验。创建、完成/失败、删除及清理委托公共流程。
  * 原宿主供给同一业务事务、审计及专用参加者。 */
 import { prismaRuntime } from "@rental-os/platform-server/prisma-runtime";
-import { BadRequestException, ConflictException, NotFoundException, ServiceUnavailableException } from "@nestjs/common";
+import { BadRequestException, ConflictException, ForbiddenException, NotFoundException, ServiceUnavailableException } from "@nestjs/common";
 import type { Prisma, PrismaClient } from "@prisma/client";
 import { FileStoragePrimitives, FileStorageRepository, freezeFileUploadContent, createOriginalFileUploadFacts,
   readOriginalFileUploadReceipt, FileStorageCleanup, issueFileDownloadReference,
@@ -28,6 +28,8 @@ import { RentalFileApplicationParticipant, RentalStaffFileStorageApplication, is
 import { assertRentalBusinessTenantAccessAfterLock, lockRentalBusinessTenant } from "./postgres-business-fence";
 import { ENTERPRISE_PAYMENT_PROOF_SCENE } from "./enterprise-workflows";
 import { assertOfflineProofRemovable } from "./postgres-offline-disposition";
+import { isInspectionClaimUpload } from "./inspection-claim-materials-binding";
+import type { ClaimUploadBinding, ClaimUploadMode } from "./inspection-claim-materials-upload";
 import { RENTAL_EXCHANGE_INSPECTION_MEDIA_SCENE } from "./exchange-inspection-preparation";
 import type { StaffUploadObservationRequest, StaffUploadObservationResponse } from "./staff-upload-observation";
 import type { RentalFileCleanupAuthority } from "./application-file-cleanup-authority";
@@ -72,7 +74,8 @@ export interface RentalFileStorageParticipants<Revision extends FileKnowledgeRev
    * Selected hosts require it at composition; the old host retains its own mode. */
   cleanupAuthority?: RentalFileCleanupAuthority;
   operationLog?: Pick<PlatformOperationLogService, "record">;
-  fileAccess?: Pick<RentalFileBusinessAccessService, "authorityKey" | "assertRead">;
+  fileAccess?: Pick<RentalFileBusinessAccessService, "authorityKey" | "assertRead">
+    & Partial<Pick<RentalFileBusinessAccessService, "claimUploadSource">>;
   auth?: RentalFileWorkspaceAuthority;
   assetControls?: AssetControlFileFacts;
   acquisitions?: AcquisitionFileFacts;
@@ -99,7 +102,7 @@ export class RentalFileStorageApplication<Revision extends FileKnowledgeRevision
 
   private readonly operationLog?: Pick<PlatformOperationLogService, "record">;
   private readonly knowledgeFiles?: RentalKnowledgeFileParticipant<Revision>;
-  private readonly fileAccess?: Pick<RentalFileBusinessAccessService, "authorityKey" | "assertRead">;
+  private readonly fileAccess?: RentalFileStorageParticipants<Revision>["fileAccess"];
 
   /** 在资金事务的订单锁内检查凭证。原文件权限、上传完成状态与订单范围缺一不可。 */
   async assertOfflinePaymentProof(tx: Prisma.TransactionClient, tenantId: string, workspaceId: string, orderId: string, fileId: string) {
@@ -144,6 +147,14 @@ export class RentalFileStorageApplication<Revision extends FileKnowledgeRevision
   private requireStaffFiles() {
     if (!this.staffFiles) throw new ServiceUnavailableException("员工文件原认证或文件ACL参加者未配置");
     return this.staffFiles;
+  }
+
+  private async assertClaimUpload(tx: Prisma.TransactionClient, tenantId: string, binding: ClaimUploadBinding, mode: ClaimUploadMode) {
+    if (!isInspectionClaimUpload(binding)) return;
+    if (!this.fileAccess?.claimUploadSource) throw new ServiceUnavailableException("案件补件上传授权未配置");
+    const source = await this.fileAccess.claimUploadSource(tenantId, binding, mode, tx);
+    const metadata = binding.metadata as Record<string, unknown>;
+    if (!source || metadata.handoverLocationId !== source.handoverLocationId) throw new ForbiddenException("补件上传与原案件实际地点不一致");
   }
 
   /** 只返回是否存在已启用的文件平台，不返回配置内容或凭据。 */
@@ -235,6 +246,10 @@ export class RentalFileStorageApplication<Revision extends FileKnowledgeRevision
       throw new ConflictException("幂等键已用于不同文件上传请求，请更换幂等键");
     if (input.businessType === "ai_knowledge_document") return this.knowledgeUploadSummary(tenantId, input, session, asset, owner);
     await this.assertBusinessReference(tenantId, asset.businessType, asset.businessId ?? "", owner?.workspaceId);
+    if (isInspectionClaimUpload(asset)) {
+      if (!this.fileAccess) throw new ServiceUnavailableException("案件补件读取授权未配置");
+      await this.fileAccess.assertRead(tenantId, asset);
+    }
     // 原首次命中与唯一键竞争沿各自的兼容重放分支。
     if (source === "existing" && session.provider === "local_mock" && process.env.NODE_ENV === "production")
       throw new ServiceUnavailableException("生产环境禁止重放模拟文件上传，请先配置并验证文件存储平台");
@@ -243,6 +258,7 @@ export class RentalFileStorageApplication<Revision extends FileKnowledgeRevision
 
   private async persistUploadFacts(tx: Prisma.TransactionClient, tenantId: string, facts: UploadFacts<Revision>, configured?: TenantIntegrationRuntimeConfig) {
     const { input, owner, mode } = facts;
+    await this.assertClaimUpload(tx, tenantId, input, "write");
     return this.files.persistUploadFacts(tx, tenantId, facts, {
               ...Object.fromEntries(Object.entries(input.metadata ?? {}).filter(([key]) => ![
                 "fileUploadVersion", "fileContentVersion", "contentHash", "stagingStorageKey", "storageLocationHash", "uploadConfigHash",
@@ -314,6 +330,7 @@ export class RentalFileStorageApplication<Revision extends FileKnowledgeRevision
     owner = structuredClone(owner);
     const asset = await this.prisma.fileAsset.findFirst({ where: { id: fileAssetId, tenantId } });
     if (isConversationDraftFile(asset)) throw new NotFoundException("文件不存在或不属于当前业务对象");
+    if (isInspectionClaimUpload(asset)) throw new ConflictException("案件补件保留原引用，不能通过通用文件入口删除");
     if (asset?.businessType === ACQUISITION_EVIDENCE_BINDING.businessType || asset?.uploadScene === ACQUISITION_EVIDENCE_BINDING.uploadScene)
       throw new BadRequestException("取得凭证附件保留原证据，只能通过专用入口读取或完成");
     if (asset?.businessType === ASSET_CONTROL_EVIDENCE_BINDING.businessType) throw new ServiceUnavailableException("管控附件保留原证据，不使用通用删除");
@@ -555,6 +572,7 @@ export class RentalFileStorageApplication<Revision extends FileKnowledgeRevision
       >({ tenantId, asset: snapshot.asset, session: snapshot.session, config, checksum: input.checksum }, {
         transaction: work => this.businessTransaction(tenantId, work),
         beforeClaim: async tx => {
+          await this.assertClaimUpload(tx, tenantId, snapshot.asset, "write");
           if (knowledgeInput) await this.authorizeKnowledgeUpload(tenantId, knowledgeInput, owner);
           else await this.assertBusinessReference(tenantId, snapshot.asset.businessType, snapshot.asset.businessId ?? "", owner?.workspaceId, tx);
         },
@@ -595,6 +613,7 @@ export class RentalFileStorageApplication<Revision extends FileKnowledgeRevision
             return work(tx);
           }),
           beforeActivate: async tx => {
+            await this.assertClaimUpload(tx, tenantId, currentAsset, frozen ? "read" : "write");
             if (frozen) {
               await assertOriginalFileUploadSnapshot({ asset: currentAsset, session: currentSession }, async () => {
                 const [latestAsset, latestSession] = await Promise.all([
@@ -620,6 +639,10 @@ export class RentalFileStorageApplication<Revision extends FileKnowledgeRevision
         });
       },
       afterComplete: async (snapshot, originallyCompleted) => {
+        if (isInspectionClaimUpload(snapshot.asset)) {
+          if (!this.fileAccess) throw new ServiceUnavailableException("案件补件读取授权未配置");
+          await this.fileAccess.assertRead(tenantId, snapshot.asset);
+        }
         if (!knowledgeInput) return;
         if (!originallyCompleted) await this.authorizeKnowledgeUpload(tenantId, knowledgeInput, owner);
         await this.assertKnowledgeBinding(tenantId, snapshot.asset.id, owner!, owner?.knowledgeRevision ? {
@@ -642,6 +665,7 @@ export class RentalFileStorageApplication<Revision extends FileKnowledgeRevision
   async downloadUrl(tenantId: string, fileAssetId: string, owner?: FileBusinessOwner<Revision>): Promise<FileDownloadUrlSummary> {
     const asset = await this.prisma.fileAsset.findFirst({ where: { id: fileAssetId, tenantId, status: "active" } });
     if (isConversationDraftFile(asset)) throw new NotFoundException("文件不存在或尚未完成上传");
+    if (isInspectionClaimUpload(asset)) throw new NotFoundException("案件补件须经原案件授权读取");
     if (asset?.businessType === ACQUISITION_EVIDENCE_BINDING.businessType || asset?.uploadScene === ACQUISITION_EVIDENCE_BINDING.uploadScene)
       throw new BadRequestException("取得凭证附件保留原证据，只能通过专用入口读取或完成");
     if (asset?.businessType === ASSET_CONTROL_EVIDENCE_BINDING.businessType) throw new BadRequestException("管控附件须经本条管控读取入口");
@@ -785,6 +809,12 @@ export class RentalFileStorageApplication<Revision extends FileKnowledgeRevision
     input: CreateFileUploadSessionRequest,
     mimeType: string
   ) {
+    if (isInspectionClaimUpload(asset) || isInspectionClaimUpload(input)) {
+      const original = asset.metadata as JsonRecord | null, expected = input.metadata;
+      if (!isInspectionClaimUpload(asset) || !isInspectionClaimUpload(input) || !expected || !original
+        || original.handoverStage !== expected.handoverStage || original.handoverBatchId !== expected.handoverBatchId
+        || expected.handoverLocationId !== undefined && original.handoverLocationId !== expected.handoverLocationId) return false;
+    }
     return asset.businessModule === input.businessModule.trim()
       && asset.businessType === input.businessType.trim()
       && asset.businessId === input.businessId.trim()
@@ -904,6 +934,7 @@ export class RentalFileStorageApplication<Revision extends FileKnowledgeRevision
           throw new ConflictException("原上传派发定位已变化，不能发送到旧对象");
       }
       await this.integrations.assertEnabledInTransaction(tx, tenantId, "file", config.provider, { configRevision: config.revision });
+      await this.assertClaimUpload(tx, tenantId, asset, "write");
       if (asset.businessType !== "ai_knowledge_document")
         await this.assertBusinessReference(tenantId, asset.businessType, asset.businessId ?? "", owner?.workspaceId, tx);
     }, { isolationLevel: prismaRuntime.TransactionIsolationLevel.ReadCommitted });

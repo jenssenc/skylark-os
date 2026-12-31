@@ -3,10 +3,13 @@ import { DISPATCH_EXECUTE, DISPATCH_MANAGE, DISPATCH_RESOURCE, DISPATCH_VIEW } f
 
 export function dispatchPermission(method: string, path: string) {
   const verb = method.toUpperCase();
-  if (verb === "GET" && /^\/rental\/v1\/dispatch\/operations\/[^/]+$/u.test(path)) return DISPATCH_VIEW;
+  if (verb === "GET" && /^\/rental\/v1\/dispatch\/(?:operations|capabilities)\/[^/]+$/u.test(path)) return DISPATCH_VIEW;
   if (verb !== "POST") return;
   switch (path) {
     case "/rental/v1/dispatch/origin":
+    case "/rental/v1/dispatch/carrier/query":
+    case "/rental/v1/dispatch/carrier/callbacks/original":
+    case "/rental/v1/dispatch/routing/query":
     case "/rental/v1/dispatch/routes":
     case "/rental/v1/dispatch/route":
     case "/rental/v1/dispatch/resources":

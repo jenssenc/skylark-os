@@ -19,9 +19,12 @@ import { RENTAL_ASSET_SCHEDULE_SCHEMAS } from "./http-openapi-asset-schedule";
 import { RENTAL_ACQUISITION_SCHEMAS } from "./http-openapi-asset-acquisitions";
 import { WAITLIST_SCHEMAS } from "./http-openapi-waitlist";
 import { CYCLE_SCHEMAS } from "./http-openapi-recurring-rental";
+import { FORECAST_SCHEMAS } from "./http-openapi-forecast";
 import { PREVENTIVE_SCHEMAS } from "./http-openapi-preventive";
 import { DISPATCH_SCHEMAS } from "./http-openapi-dispatch";
 import { INSPECTION_CLAIM_SCHEMAS } from "./http-openapi-inspection-claims";
+import { CLAIM_MATERIAL_SCHEMAS } from "./http-openapi-inspection-claim-materials";
+import { RENTAL_INSURANCE_SCHEMAS } from "./http-openapi-rental-insurance";
 import { RENTAL_LOT_SCHEMAS } from "./http-openapi-operating-lots";
 import { RENTAL_EXIT_SCHEMAS } from "./http-openapi-asset-exit";
 import { PURCHASE_RETURN_SCHEMAS } from "./http-openapi-purchase-returns";
@@ -54,9 +57,12 @@ export const RENTAL_HTTP_COMPONENT_SCHEMAS: Record<string, SchemaObject> = {
   ...RENTAL_ACQUISITION_SCHEMAS,
   ...WAITLIST_SCHEMAS,
   ...CYCLE_SCHEMAS,
+  ...FORECAST_SCHEMAS,
   ...PREVENTIVE_SCHEMAS,
   ...DISPATCH_SCHEMAS,
   ...INSPECTION_CLAIM_SCHEMAS,
+  ...CLAIM_MATERIAL_SCHEMAS,
+  ...RENTAL_INSURANCE_SCHEMAS,
   ...RENTAL_LOT_SCHEMAS,
   ...RENTAL_EXIT_SCHEMAS,
   ...PURCHASE_RETURN_SCHEMAS,

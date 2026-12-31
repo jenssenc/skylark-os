@@ -1,11 +1,36 @@
 /** 按实际站序校验逐段在车载荷。空驶、等待、装卸仍占用人员和车辆，所有时长按原瞬间连续计算。 */
 import { ConflictException } from "@nestjs/common";
+import type { RentalReservation } from "./contracts";
 import type { DispatchItem, DispatchPlan, DispatchPreview, DispatchResource, TransportLoad } from "./transport-dispatch";
 
 export type DispatchStop = DispatchPlan["stops"][number];
 const dimensions = ["pieces", "grams", "cubicCentimeters"] as const;
 const zero = (): TransportLoad => ({ pieces: 0, grams: 0, cubicCentimeters: 0 });
 const minute = 60000;
+
+type OriginalHold = Pick<RentalReservation, "id" | "orderLineId" | "itemGroupId" | "locationId">;
+
+/** 原实收按预占号或原行、型号生成处置键。换回原型号后要在全部预占中判重，
+ * 不能用当前机号的型号补一条既无型号又无预占号的旧分配。 */
+export function dispatchReservationLookup<T extends OriginalHold>(order: { fulfillmentLocationId: string; reservations: readonly T[] }) {
+  const byId = new Map<string, T>();
+  const byLine = new Map<string, T | null>();
+  for (const row of order.reservations) {
+    byId.set(row.id, row);
+    const key = JSON.stringify([row.orderLineId, row.itemGroupId]);
+    byLine.set(key, byLine.has(key) ? null : row);
+  }
+  return (part: { orderLineId: string; itemGroupId?: string | null; assetId?: string | null },
+    metadata?: { reservationId?: string; locationId?: string } | null) => {
+    const row = metadata?.reservationId === undefined
+      ? byLine.get(JSON.stringify([part.orderLineId, part.itemGroupId]))
+      : byId.get(metadata.reservationId);
+    if (!row || row.orderLineId !== part.orderLineId || row.locationId !== order.fulfillmentLocationId
+      || metadata?.locationId !== undefined && metadata.locationId !== row.locationId
+      || (part.itemGroupId == null ? !part.assetId : row.itemGroupId !== part.itemGroupId)) return;
+    return row;
+  };
+}
 
 /** 同一份核定可按日拆成多个连续时段。覆盖范围按半开区间推进，不能跨过中间的空档。 */
 export function coversDispatchInterval(from: number, to: number, intervals: { from: number; to: number }[]) {

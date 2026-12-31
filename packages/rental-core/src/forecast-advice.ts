@@ -1,0 +1,72 @@
+/** 经营建议及原动作准备。建议不授予执行权，不占库存、不改价格、不处置资产或收付款。 */
+import type { AssetPeriodTarget } from "./asset-accounting-period";
+import type { AssetExitSource } from "./asset-exit";
+import type { PreventiveExecution } from "./preventive-execution";
+
+export const FORECAST_ADVISE = "rental-core:forecast:advise";
+export const FORECAST_ADOPT = "rental-core:forecast:adopt";
+export const FORECAST_ADVICE_KINDS = ["replenish", "transfer", "maintenance", "asset_exit", "pricing"] as const;
+export type ForecastAdviceKind = typeof FORECAST_ADVICE_KINDS[number];
+export interface ForecastAdviceGenerateInput {
+  operationId: string; sourceRunId: string; evaluationRunId?: string; kind: ForecastAdviceKind; itemGroupId: string;
+  /** 只指定要核的原对象，不能提交金额、供给、残值或建议结论。 */
+  target?: AssetPeriodTarget; comparisonRunId?: string; preventivePlanId?: string; preventiveProjectId?: string; pricingPlanId?: string;
+}
+export interface ForecastAdviceVersion { adviceId: string; revision: number; adviceHash: string }
+export interface ForecastAdviceCommand extends ForecastAdviceVersion { operationId: string }
+export interface ForecastAdvicePrepareInput extends ForecastAdviceCommand { confirmed: true }
+export interface ForecastAdviceObserveInput extends ForecastAdviceCommand { preparationId: string }
+export interface ForecastAdviceListQuery { locationId: string; kind?: ForecastAdviceKind;
+  before?: { createdAt: string; adviceId: string } }
+export interface ForecastAdviceEvidence {
+  sourceRunId: string; inputSha256: string; evaluationRunId: string | null; sourceAsOf: string; observedAt: string;
+  /** 单位、币种及税口径不可混算。原金额只是原事实，不是建议售价或收益承诺。 */
+  observedBookings: number | null; unfulfilledIntents: number | null; missingQuantity: number | null;
+  availableQuantity: number | null; currency: string | null; contribution: number | null;
+  residual: number | null; residualBasis: "original_depreciation_policy" | "unavailable";
+  idleQuantityMillis: string | null; gaps: string[];
+  maintenance?: { planId: string; planRevision: number; projectId: string; cycleId: string;
+    latestStartAt: string; startAt: string; plannedEndAt: string; capacityObservedAt: string };
+}
+export interface ForecastAssetExitPreparation {
+  kind: "asset_exit.propose"; objectId: string; operationId: string; expectedRevision: 0;
+  prefill: { target: AssetExitSource["target"]; quantity: number };
+  /** 原表单仍须用户明确填写处置方式、接收方及真实依据；出售价格不能由预测补造。 */
+  requiresOriginalConfirmation: true;
+}
+export interface ForecastAdvicePreparation {
+  preparationId: string; preparedAt: string; expiresAt: string; sourceHash: string;
+  target: ForecastAssetExitPreparation | ForecastMaintenancePreparation;
+}
+export interface ForecastMaintenancePreparation {
+  kind: "preventive.arrange"; operationId: string;
+  /** 原安排表单须再次确认。不能跨项目改变管控、延期上限或原待办修订。 */
+  prefill: Omit<Extract<PreventiveExecution, { action: "arrange"; assetId: string }>, "operationId" | "confirmed" | "reason">;
+  requiresOriginalConfirmation: true;
+}
+export interface ForecastAdviceEffect {
+  state: "unknown" | "original_saved" | "effective" | "rejected" | "cancelled"; observedAt: string;
+  /** 只取准备中分配的原对象/原号。unknown 不表示原业务失败或可重做。 */
+  objectId: string | null; operationId: string; originalRevision: number | null; originalStatus: string | null;
+  disposedQuantity: number | null; received: number | null; refunded: number | null; currency: string | null;
+  causalAttribution: false; gaps: string[];
+  /** 仅为养护原工单/管控的状态，预计结束不代表实际解除或重新可租。 */
+  workOrderId?: string; controlId?: string | null;
+}
+export interface ForecastAdvice extends ForecastAdviceVersion {
+  version: "rental-forecast-advice-1"; kind: ForecastAdviceKind; itemGroupId: string; locationId: string;
+  createdAt: string; updatedAt: string; expiresAt: string;
+  state: "generated" | "viewed" | "prepared" | "effective" | "ignored" | "expired";
+  readiness: "ready" | "needs_evidence" | "no_action";
+  reason: string; assumptions: string[]; expectedImpact: string; invalidation: string[];
+  parameters: Omit<ForecastAdviceGenerateInput, "operationId" | "sourceRunId" | "evaluationRunId">;
+  evidence: ForecastAdviceEvidence; preparation: ForecastAdvicePreparation | null; effect: ForecastAdviceEffect | null;
+  /** 准备成功与原业务生效分别记载。统计不能把 prepared 当成成交、入库或处置。 */
+  actions: Array<"view" | "ignore" | "prepare" | "observe">;
+}
+export interface ForecastAdviceReceipt extends ForecastAdviceVersion {
+  state: "committed"; action: "generate" | "view" | "ignore" | "prepare" | "observe"; operationId: string; occurredAt: string;
+  preparationId?: string;
+}
+export type ForecastAdviceOriginal = ForecastAdviceReceipt | { state: "unknown"; operationId: string; retryable: false };
+export interface ForecastAdvicePage { rows: ForecastAdvice[]; next: ForecastAdviceListQuery["before"] | null }

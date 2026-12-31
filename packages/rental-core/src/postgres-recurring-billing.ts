@@ -7,6 +7,7 @@ import { RENTAL_CURRENCY_CODES, type RentalQuoteChargeLine } from "./contracts";
 import { z } from "zod";
 import { isRealFundingEvent } from "./funding-events";
 import { inspectionClosureError } from "./inspection-customer-response";
+import { onlyConfirmedInspectionFees } from "./postgres-recurring-inspections";
 import { confirmedCorporateSettlement } from "./corporate-settlement-basis";
 import { corporateRentCash } from "./corporate-rent-cash";
 import { readCorporateCreditLedger } from "./postgres-corporate-ledger";
@@ -206,8 +207,15 @@ async function orderBilling(tx:CycleTx,store:CycleStore,actor:CycleActor,row:Agr
     || !changeFacts?.changesComplete || !changeFacts.facts.evidenceComplete
     || changeFacts.facts.pickups.some(item=>item.pendingReturnQuantity!==0)
     || !changeFacts.facts.pickups.length && !changeFacts.facts.consumptions?.length);
-  const changed=periodChanged || Number(order.finalPayableAmount)!==sumMoney([payable,-(changeFacts?.serviceCredit ?? 0)])
-    || returnUnverified || earlyReturn===null || changes.applied && changeFacts && !keepsCycleRent(changeFacts,ledger.corrections.map(c=>c.changeId));
+  const scheduled=sumMoney([payable,-(changeFacts?.serviceCredit ?? 0)]);
+  const termsChanged=periodChanged || returnUnverified || earlyReturn===null
+    || changes.applied && (!changeFacts || !keepsCycleRent(changeFacts,ledger.corrections.map(c=>c.changeId)));
+  const changed=termsChanged || Number(order.finalPayableAmount)!==scheduled;
+  // 已确认的损坏费可以解释整单差额，但不能因此允许认领款项、改账或催缴。
+  const separateFees=!!closing?.returnRecordedAt && !termsChanged && !cancelled && feeReviewPending===false
+    && !uncertain && !ledger.pendingCorrection && !funding.unallocatedRefund && !balance.rental.securityCaptured
+    && Number(order.finalPayableAmount)>scheduled && await onlyConfirmedInspectionFees(tx,actor,orderId,
+      closing.returnRecordedAt,scheduled,Number(order.finalPayableAmount));
   const pendingCorrection=!cancelled && !periodChanged && (!ending || !returnUnverified && feeReviewPending===false)
     // 分批交回按各批实际归还时点计算。已核的换出交接不算部分退租，其他分批记录不能由整单核减认领。
     && (!returned?.credit || changeFacts && !changeFacts.facts.consumptions?.length && changeFacts.facts.returns.every(part=>
@@ -228,7 +236,7 @@ async function orderBilling(tx:CycleTx,store:CycleStore,actor:CycleActor,row:Agr
   return {orderStatus,review,funding,ending,terminal,sources,issued,allocations,appliedPayments,orderId,renewals,periods,endAt,contacts,
     awaitingRenewal,pendingApplication,carrier:changes.carrier,feeReviewPending,
     billedExcess:ledger.billedExcess,
-    closing,changeFacts,earlyReturn,
+    closing,changeFacts,earlyReturn,separateFees,
     unverifiedSecurity:ledger.unverifiedSecurity,
     orderPayable:balance.rental.payable,orderBalance:balance.rental.balance,preauthorizationFrozen:balance.preauthorization.frozen,
     pendingCorrection,correction:ledger.correction,corrections:ledger.corrections,
@@ -919,7 +927,7 @@ export function cycleBillView(state: CycleBilling, bill: Issued, at:Date, mayCon
   if (refunded>collected) throw cycleConflict();
   const corporateApplied=sumMoney(allocations.filter(a=>a.kind==="corporate_allocation" && !a.reversedAt).map(a=>a.amount));
   const amount=state.periods[bill.sequence-1].amount, delta=sumMoney([amount,-collected,-corporateApplied,refunded]);
-  const settled=delta===0 && !state.funding.unallocatedRefund && state.review==="allocation_pending";
+  const settled=delta===0 && !state.funding.unallocatedRefund && (state.review==="allocation_pending" || state.separateFees);
   // 可以提前开单。整单已经交回而该期还没开始时，保留账单与分配原件，
   // 不按日历把这笔待核余额推成逾期，也不把它并入可催收的整单到期额。
   const cutoff=state.closing && state.closing.cutoff<=at ? state.closing.cutoff : undefined;

@@ -29,7 +29,7 @@ const empty = () => ({ kind: "" as Kind | "", source: -1, quantity: "", project:
   providerName: "", task: "", purpose: "", document: "", authorizationReference: "", choices: [] as string[], offset: 0, next: 0 });
 const initial = () => ({ ...empty(), workNo: "", cost: "", zone: "", revision: 0, error: "", result: "", busy: false, pending: "", other: "",
   blocked: "", mode: "loading", kinds: [] as { kind: Kind; name: string }[], projects: [] as string[], attachments: [] as string[],
-  history: [] as { revision: number; title: string; lines: string[]; preview: boolean }[], before: 0, older: 0, preview: "" });
+  history: [] as { revision: number; title: string; detail: string; preview: boolean }[], before: 0, older: 0, preview: "" });
 
 Page({
   behaviors: [themeBehavior], data: initial(), visible: false, generation: 0, scope: "", id: "", location: "",
@@ -109,12 +109,12 @@ Page({
       this.setData({ mode: "ready", result, zone, workNo: work.workNo, revision: view.revision, attachments: work.attachments,
         cost: view.cost.status === "confirmed" ? "已确认修订 " + view.cost.revision : view.cost.status === "restricted" ? "读取受限" : "未确认",
         kinds: actions.map(kind => ({ kind, name: names[kind] })), before, older: view.nextBeforeRevision ?? 0,
-        projects: projects.map(p => p.project.name + " · " + p.project.id + " · " + p.planId),
+        projects: ["选择养护项目", ...projects.map(p => p.project.name + " · " + p.project.id + " · " + p.planId)],
         history: view.rows.map(({ entry, revision, state, recordedAt, reason, voidedByRevision }) => ({ revision,
           title: [revision, entry ? names[entry.kind] : states[state], voidedByRevision && "已由修订 " + voidedByRevision + " 撤销"].filter(Boolean).join(" · "),
           preview: entry?.kind === "outsource" && !voidedByRevision && mayArrange && !closed,
-          lines: [momentText(recordedAt, zone), entry && "cycleId" in entry && projects.find(p => p.cycleId === entry.cycleId)?.project.name,
-            entry && details(entry), entry && "fileIds" in entry && entry.fileIds.join(" · "), reason].filter(Boolean) as string[] })) });
+          detail: [momentText(recordedAt, zone), entry && "cycleId" in entry && projects.find(p => p.cycleId === entry.cycleId)?.project.name,
+            entry && details(entry), entry && "fileIds" in entry && entry.fileIds.join(" · "), reason].filter(Boolean).join("\n") })) });
       this.recovery();
     } catch (error) { this.fail(error, generation); }
   },
@@ -126,7 +126,7 @@ Page({
     if (!this.current() || this.data.busy || this.data.pending || this.data.blocked || this.data.kind === kind || !this.data.kinds.some(k => k.kind === kind)) return;
     this.choices = [];
     this.setData({ ...empty(), kind, files: kind === "void" ? [] : this.data.files, error: "", project: this.cycles.length === 1 ? 0 : -1,
-      choices: kind === "void" ? this.targets.map(id => this.data.history.find(row => row.revision === id)!.title) : [] });
+      choices: kind === "void" ? ["选择撤销记录", ...this.targets.map(id => this.data.history.find(row => row.revision === id)!.title)] : [] });
     if (kind === "consume" || kind === "purchase") void this.options(0);
   },
   async options(offset: number) {
@@ -138,7 +138,7 @@ Page({
         this.location, kind, offset, document.trim(), value => momentText(value, zone));
       if (!this.current(generation)) return;
       this.choices = page.rows;
-      this.setData({ choices: page.rows.map(row => row.label), offset, next: page.nextOffset ?? 0, busy: false });
+      this.setData({ choices: ["选择原始凭证", ...page.rows.map(row => row.label)], offset, next: page.nextOffset ?? 0, busy: false });
     } catch (error) { this.fail(error, generation); }
   },
   onSearch() { void this.options(0); },
@@ -146,8 +146,9 @@ Page({
   onField(event: WechatMiniprogram.Input | WechatMiniprogram.PickerChange) {
     if (!this.current() || this.data.busy || this.data.pending) return;
     const name = event.currentTarget.dataset.name as string, value = String(event.detail.value ?? "");
-    if (name === "project") this.setData({ project: Number(value) });
-    else if (name === "source") this.setData({ source: Number(value), quantity: "" });
+    // 选择器首项用于提示，业务引用仍按原始目录下标取值。
+    if (name === "project") this.setData({ project: Number(value) - 1 });
+    else if (name === "source") this.setData({ source: Number(value) - 1, quantity: "" });
     else if (name === "document") { this.choices = []; this.setData({ document: value, choices: [], source: -1, quantity: "" }); }
     else if (["quantity", "providerId", "providerName", "authorizationReference", "task", "reason", "purpose"].includes(name)) this.setData({ [name]: value });
   },
@@ -206,7 +207,7 @@ Page({
       if (entry) {
         if (!reason) throw new Error("请填写办理原因");
         if (!await confirmDialog({ title: names[entry.kind], danger: entry.kind === "void",
-          content: [this.data.workNo, entry.kind !== "void" && this.data.projects[this.data.project], details(entry),
+          content: [this.data.workNo, entry.kind !== "void" && this.data.project >= 0 && this.data.projects[this.data.project + 1], details(entry),
             entry.kind !== "void" && entry.fileIds.length > 0 && entry.fileIds.length + " 份工单附件", reason,
             "本次只更改工单关联，库存和成本以原凭证为准。"].filter(Boolean).join("\n") })) {
           if (this.current(generation)) this.setData({ busy: false });

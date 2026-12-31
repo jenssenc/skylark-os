@@ -5,6 +5,8 @@ import { RentalOrderCreatePage } from "./RentalOrderCreatePage";
 import { RentalOrderDetailPage } from "./RentalOrderDetailPage";
 import { RentalOrdersPage } from "./RentalOrdersPage";
 import { RentalWaitlistPage } from "./WaitlistPage";
+import { DispatchPage } from "../dispatch/DispatchPage";
+import { ForecastPage } from "../forecast/ForecastPage";
 import { RecurringRentalPage } from "./RecurringRentalPage";
 import { RentalOrderPageContextProvider, type RentalOrderPageContext } from "./page-context";
 import { RENTAL_ORDER_CORE_ID, RENTAL_ORDER_PAGES } from "./pages";
@@ -56,7 +58,15 @@ export function createRentalOrdersAdminContribution(implementationVersion: strin
   const Cycles: CoreRouteComponent = () => <RentalOrderPageContextProvider context={usePageContext()}>
     <RecurringRentalPage />
   </RentalOrderPageContextProvider>;
+  const Dispatch: CoreRouteComponent = () => <RentalOrderPageContextProvider context={usePageContext()}>
+    <DispatchPage />
+  </RentalOrderPageContextProvider>;
+  const Forecast: CoreRouteComponent = () => <RentalOrderPageContextProvider context={usePageContext()}>
+    <ForecastPage />
+  </RentalOrderPageContextProvider>;
   return { coreId: RENTAL_ORDER_CORE_ID, implementationVersion, pages: [
+    { ...RENTAL_ORDER_PAGES.forecast, component: Forecast },
+    { ...RENTAL_ORDER_PAGES.dispatch, component: Dispatch },
     { ...RENTAL_ORDER_PAGES.cycles, component: Cycles },
     { ...RENTAL_ORDER_PAGES.cycleDetail, component: Cycles },
     { ...RENTAL_ORDER_PAGES.waitlist, component: Waitlist },

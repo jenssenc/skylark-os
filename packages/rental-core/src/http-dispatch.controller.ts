@@ -1,9 +1,11 @@
 /** 调度入口只认当前宿主应用。按原号读取不触发重试，业务字段由服务端逐项复核。 */
-import { BadRequestException, Body, Controller, Get, HttpCode, Inject, Param, Post, Req } from "@nestjs/common";
+import { BadRequestException, Body, Controller, Get, Header, HttpCode, Inject, Param, Post, Req, UnauthorizedException } from "@nestjs/common";
+import type { ClientRequestContext } from "./client-context";
 import { RENTAL_HTTP_DISPATCH, type RentalHttpApplications } from "./http-applications";
 import { rentalHttpIdempotencyKey } from "./http-context";
 import type { DispatchAssessment, DispatchAssignment, DispatchCancellation, DispatchDecision, DispatchExecution, DispatchList,
-  DispatchIntake, DispatchPendingList, DispatchResourceCommand, DispatchResourceKey, DispatchResourceList, DispatchRouteKey, DispatchSource } from "./transport-dispatch";
+  DispatchIntake, DispatchPendingList, DispatchResourceCommand, DispatchResourceKey, DispatchResourceList, DispatchRouteKey, DispatchSource,
+  DispatchCarrierQuery, DispatchRoutingQuery, DispatchCarrierCallbackLookup } from "./transport-dispatch";
 
 type Request = { headers?: Record<string, unknown> };
 function checked<T extends { operationId: string }>(req: Request, input: T): T {
@@ -12,10 +14,28 @@ function checked<T extends { operationId: string }>(req: Request, input: T): T {
   return input;
 }
 
+@Controller("client/v1/orders/:orderId/dispatch")
+export class ClientDispatchController {
+  constructor(@Inject(RENTAL_HTTP_DISPATCH) private readonly app: RentalHttpApplications["dispatch"]) {}
+
+  @Get() @Header("Cache-Control", "private, no-store") @Header("Vary", "Authorization")
+  personal(@Req() req: { client?: ClientRequestContext }, @Param("orderId") orderId: string) {
+    if (!req.client) throw new UnauthorizedException("请登录本人账号");
+    return this.app.personal(req.client, orderId);
+  }
+}
+
 @Controller("rental/v1/dispatch")
 export class RentalDispatchController {
   constructor(@Inject(RENTAL_HTTP_DISPATCH) private readonly app: RentalHttpApplications["dispatch"]) {}
 
+  @Get("capabilities/:locationId") capabilities(@Param("locationId") id: string) { return this.app.capabilities(id); }
+  @Post("carrier/query") @HttpCode(200) @Header("Cache-Control", "private, no-store") @Header("Vary", "Authorization")
+  carrierQuery(@Body() input: DispatchCarrierQuery) { return this.app.carrierQuery(input); }
+  @Post("carrier/callbacks/original") @HttpCode(200) @Header("Cache-Control", "private, no-store") @Header("Vary", "Authorization")
+  carrierCallbackOriginal(@Body() input: DispatchCarrierCallbackLookup) { return this.app.carrierCallbackOriginal(input); }
+  @Post("routing/query") @HttpCode(200) @Header("Cache-Control", "private, no-store") @Header("Vary", "Authorization")
+  routingQuery(@Body() input: DispatchRoutingQuery) { return this.app.routingQuery(input); }
   @Post("pending") @HttpCode(200) pending(@Body() input: DispatchPendingList) { return this.app.pending(input); }
   @Post("origin") @HttpCode(200) origin(@Body() input: DispatchSource) { return this.app.origin(input); }
   @Post("preview") @HttpCode(200) preview(@Body() input: DispatchAssessment) { return this.app.preview(input); }

@@ -3,6 +3,7 @@
 import { ForbiddenException, NotFoundException } from "@nestjs/common";
 import { createHash } from "node:crypto";
 import { sqltag as sql } from "@prisma/client/runtime/library";
+import { orderChangeReceipt } from "./postgres-order-change-receipt";
 import { z } from "zod";
 import { allocationPickupReceiptSchema } from "./allocation-pickup-evidence";
 import { returnBatchKey } from "./postgres-asset-possession";
@@ -87,16 +88,7 @@ async function serviceReductions(tx: WaitTx, { tenantId, workspaceId }: WaitScop
     items: unknown; before: unknown; after: unknown}>>(sql`
     SELECT c.sequence,c."appliedAt",c.request->'serviceItems' AS items,
       c."beforeSnapshot"->'serviceSnapshots' AS before,c."afterSnapshot"->'serviceSnapshots' AS after,
-      c.request->'customerConfirmed'='true'::jsonb AND c.request->>'type'=c.type AND c."requestedAt"<=c."appliedAt"
-      AND r.response#>>'{order,id}'=c."orderId" AND r.response#>>'{order,tenantId}'=c."tenantId"
-      AND r.response#>>'{order,customerId}'=${customerId} AND r.response#>'{change,diff}'=c.diff
-      AND r.response#>>'{order,quoteId}'=${quoteId} AND r.response#>>'{change,id}'=c.id
-      AND r.response#>>'{change,tenantId}'=c."tenantId" AND r.response#>>'{change,workspaceId}'=c."workspaceId"
-      AND r.response#>>'{change,orderId}'=c."orderId" AND r.response#>>'{change,idempotencyKey}'=c."idempotencyKey"
-      AND r.response#>>'{change,type}'=c.type AND r.response#>>'{change,status}'=c.status
-      AND r.response#>'{change,sequence}'=to_jsonb(c.sequence) AND r.response#>'{change,request}'=c.request
-      AND r.response#>'{change,beforeSnapshot}'=c."beforeSnapshot" AND r.response#>'{change,afterSnapshot}'=c."afterSnapshot"
-      AND r.response#>>'{change,appliedAt}'=to_char(c."appliedAt",'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS valid
+      ${orderChangeReceipt(sql`r.response`,customerId,quoteId)} AS valid
     FROM rental_order_changes c LEFT JOIN rental_order_idempotency_records r ON r."tenantId"=c."tenantId" AND r."workspaceId"=c."workspaceId"
       AND r."orderId"=c."orderId" AND r."idempotencyKey"=c."idempotencyKey" AND r.action='order.change.partial-cancel' AND r.status='succeeded'
     WHERE c."tenantId"=${tenantId} AND c."workspaceId"=${workspaceId} AND c."orderId"=${orderId}

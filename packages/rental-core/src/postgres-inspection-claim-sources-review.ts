@@ -38,9 +38,14 @@ type Exception = z.infer<typeof claimException>;
 type Charge = z.infer<typeof chargeFields>;
 export type FrozenProtection = z.infer<typeof protectionFields>;
 
-function originalCharge(entry: Exception, code: string, lines: Charge[], rule: string) {
+/** 仅核金额凭据。调用方先核检查、裁定依据和当前读权，账期读取不需要案件材料或复核说明。 */
+export const inspectionChargeBasis = exceptionFields.pick({ reviewStatus: true, liability: true, waiverDecision: true,
+  approvedChargeAmount: true, assessedDamageAmount: true }).extend({
+  adjustmentHistory: z.array(adjustmentFields.pick({ fromAmount: true, toAmount: true }))
+});
+export function inspectionChargeNet(entry: z.infer<typeof inspectionChargeBasis>, code: string, lines: Charge[], rule: string) {
   const { approvedChargeAmount: approved, adjustmentHistory: adjustments } = entry;
-  if (entry.reviewStatus === "pending" || approved == null || !entry.reviewReason?.trim() || !entry.reviewedAt) return null;
+  if (entry.reviewStatus === "pending" || approved == null) return null;
   const original = adjustments[0]?.fromAmount ?? approved;
   if (entry.reviewStatus === "rejected" && (original !== 0 || adjustments.length)
     || original > 0 && entry.liability !== "customer" || !exactMoney(original)) return null;
@@ -131,7 +136,7 @@ export function claimReviews(order: { id: string; workspaceId: string; ruleVersi
     itemGroupId: string | null, gaps: Set<ClaimGap>) => {
     const code = `damage:${order.id}:${inspectionId}:${index}`;
     const lines = byCode.get(code) ?? [];
-    const chargeNet = originalCharge(entry, code, lines, order.ruleVersion);
+    const chargeNet = entry.reviewReason?.trim() && entry.reviewedAt ? inspectionChargeNet(entry, code, lines, order.ruleVersion) : null;
     if (chargeNet === null) gaps.add("charge_unverified");
     const incidentAt = instant.safeParse(entry.incidentAt).data ?? null;
     if (!incidentAt || !entry.incidentBasis?.trim()) gaps.add("incident_unverified");

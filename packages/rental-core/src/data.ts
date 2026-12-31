@@ -79,6 +79,21 @@ export const RENTAL_DATA_MIGRATIONS = [{
   file: "prisma/migrations/20261231030000_rental_inspection_claims/migration.sql",
   name: "20261231030000_rental_inspection_claims",
   sha256: "a02e8df5880af56f8a038df401a9cfaceb320746c4a48c89d18682b616b3321c"
+}, {
+  id: "rental.20261231050000-forecast",
+  file: "prisma/migrations/20261231050000_rental_forecast/migration.sql",
+  name: "20261231050000_rental_forecast",
+  sha256: "623b4c4c3a27b03d92cd52d2de461b2cafdeef96e1469a64988b3704f475e76e"
+}, {
+  id: "rental.20261231060000-forecast-advice",
+  file: "prisma/migrations/20261231060000_rental_forecast_advice/migration.sql",
+  name: "20261231060000_rental_forecast_advice",
+  sha256: "384eeda3e2f96485e79eb16aaed93f476f27460ebd1f3412b48dae7d8f7d568f"
+}, {
+  id: "rental.20261231070000-insurance",
+  file: "prisma/migrations/20261231070000_rental_insurance/migration.sql",
+  name: "20261231070000_rental_insurance",
+  sha256: "497c03580f7710fd5bb274118d9b8b4bf6384b0609aae437a34596198d00164c"
 }] as const;
 
 export interface RentalMigrationArtifact {
