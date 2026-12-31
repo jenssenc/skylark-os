@@ -4,6 +4,7 @@ export type * from "../../src/waitlist";
 export { createRentalStaffCycleApi, matchesCycleRefusal } from "../recurring-rental";
 export { cycleQuoteBreakdown, cycleQuoteText } from "../cycle-pricing";
 export { cycleBalance, cycleBalanceText, cycleCashLabel } from "../cycle-balance";
+export { cycleFulfillment } from "../cycle-fulfillment";
 export type * from "../../src/recurring-rental";
 export { canArrangePreventive, createRentalStaffPreventiveApi, matchesPreventiveWork, preventiveArrangementTarget,
   preventiveProjectComplete } from "../preventive-maintenance";

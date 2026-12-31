@@ -14,6 +14,9 @@
           <view wx:for="{{item.periods}}" wx:for-item="period" wx:key="key" class="entry"><view>{{period.title}}</view><text selectable="true">{{period.text}}</text></view>
         </view>
       </view>
+      <view wx:for="{{fulfillment}}" wx:key="title" class="card"><view class="subtitle">{{item.title}}</view>
+        <view wx:for="{{item.lines}}" wx:for-item="line" class="entry"><text selectable="true">{{line}}</text></view>
+      </view>
       <view wx:if="{{funding}}" class="card"><view class="subtitle">原单资金</view><text selectable="true">{{funding}}</text></view>
       <view wx:if="{{balance}}" class="card"><view class="subtitle">到期租金与收退明细</view><text selectable="true">{{balance}}</text></view>
       <view class="card"><view class="subtitle">原周期账单</view><view wx:if="{{!bills.length}}" class="note">本次未返回已出账记录。</view>

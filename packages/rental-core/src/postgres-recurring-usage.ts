@@ -16,7 +16,8 @@ type Replacement<T>={allocationId:string;templates:T};
 const value=z.number().finite().nonnegative();
 const fieldCode=z.string().min(1).max(191);
 const reading=z.object({fieldCode,current:value,baseline:value.optional(),delta:value.optional()});
-const correction=z.object({id:z.string().min(1),fieldCode,from:value,to:value,correctedAt:z.string().datetime({offset:true})});
+const correction=z.object({id:z.string().min(1),fieldCode,from:value,to:value,reason:z.string().trim().min(1),
+  correctedAt:z.string().datetime({offset:true})});
 const observation=z.object({readings:z.array(reading).max(100),corrections:z.array(correction).max(100),originals:z.record(z.unknown())});
 interface Inspection {
   id:string;revision:number;at:Date;stage:string;templateId:string;code:string;version:string;
@@ -35,7 +36,7 @@ function validReading(row:Inspection,code:string,cutoff:number) {
   let previous=row.at.getTime(),current:number|undefined;
   try { current=optionalUsageReading(parsed.originals[code],"原检查读数"); }
   catch (error) { if (error instanceof BadRequestException) return; throw error; }
-  if (current===undefined || new Set(changes.map(c=>c.id)).size!==changes.length) return;
+  if (current===undefined || new Set(parsed.corrections.map(c=>c.id)).size!==parsed.corrections.length) return;
   for (const change of changes) {
     const at=Date.parse(change.correctedAt);
     if (!Number.isFinite(at) || at<previous || at>cutoff || change.from!==current || change.to===current) return;
@@ -80,6 +81,9 @@ export async function cycleUsage(tx:CycleTx,{tenantId,workspaceId}:CycleScope,ro
     return result;
   }
   if (!facts.pickups.length || !facts.warehouseReceipts.length || metrics.length>100) return result;
+  // 沿同一快照中 orderHandovers 已按原预占、实收去重键和分配核过的唯一关联。
+  // 旧分配可缺 reservationId；不能另按型号猜，也不能在此要求旧件补写今天的元数据。
+  const received=Object.fromEntries(facts.warehouseReceipts.flatMap(r=>r.allocation ? [[r.receiptId,r.allocation.allocationId]] : []));
   const records=await tx.$queryRaw<Inspection[]>(sql`
     SELECT i.id,i.revision,i.stage,i."createdAt" AS at,i."templateId",i."templateCode" AS code,i."templateVersion" AS version,
       i.results#>>'{__r1InspectionMeta,baselineInspectionId}' AS "baselineId",i.results#>>'{__r1InspectionMeta,exchangeId}' AS "exchangeId",
@@ -103,7 +107,7 @@ export async function cycleUsage(tx:CycleTx,{tenantId,workspaceId}:CycleScope,ro
       AND (i.stage='pickup' AND (i.id=a.metadata#>>'{pickupReceipt,batchId}' AND a.metadata#>>'{pickupReceipt,basis}' IN ('inspection','carrier_signature')
           OR a.metadata#>>'{pickupReceipt,basis}'='exchange' AND i.results#>>'{__r1InspectionMeta,exchangeId}'=a.metadata#>>'{pickupReceipt,batchId}')
         OR i.stage='return' AND a."assetId"=d."assetId" AND a."itemGroupId"=d."itemGroupId" AND d.quantity=1
-          AND d."dedupeKey"=d."returnBatchKey"||':'||(a.metadata->>'reservationId')||':'||a.id)
+          AND d."receivedAt">=i."createdAt" AND ${JSON.stringify(received)}::jsonb->>d.id=a.id)
     WHERE i."tenantId"=${tenantId} AND i."workspaceId"=${workspaceId} AND i."orderId"=${orderId}
       AND i.stage IN ('pickup','return') ORDER BY i."createdAt",i.id LIMIT 801`);
   if (records.length>800) return result;
@@ -142,7 +146,8 @@ function measuredIntervals(records:Inspection[],templates:Templates,exchanged:Re
     const period=periods.find(p=>p.startAt<=startAt && p.endAt>=endAt);
     if (!period) complete=false;
     for (const {code,unit} of startFields) {
-      const before=validReading(first,code,cutoff),after=validReading(end,code,cutoff);
+      // 归还已引用的领取读数不允许事后单改；不能接受归还后才形成的基线更正。
+      const before=validReading(first,code,end.at.getTime()),after=validReading(end,code,cutoff);
       if (!unit?.trim() || !endFields.some(f=>f.code===code && f.unit===unit) || !before || !after
         || before.baseline!==undefined || before.delta!==undefined || after.baseline!==before.current || after.current<before.current
         || after.delta===undefined || after.delta!==usageDelta(after.current,before.current)) {complete=false;continue;}

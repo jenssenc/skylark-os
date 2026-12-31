@@ -5,6 +5,7 @@ export type * from "../../src/waitlist";
 export { createRentalMiniProgramCycleApi, matchesCycleRefusal } from "../recurring-rental";
 export { cycleQuoteText } from "../cycle-pricing";
 export { cycleBalanceText, cycleCashLabel } from "../cycle-balance";
+export { cycleFulfillment, cycleRenewalEnd } from "../cycle-fulfillment";
 export type * from "../../src/recurring-rental";
 export { createRentalMiniProgramCatalogApi } from "./catalog";
 export { createRentalMiniProgramEnterpriseApi } from "./enterprise";

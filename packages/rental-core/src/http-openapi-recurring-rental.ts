@@ -46,7 +46,11 @@ const contact=obj({...contactFields,revision:positive,sequence,recordedAt:at,unp
 const reminder=obj({reminderId:planHash,kind:values("issue","bill_issued","payment_due","overdue","funding_review",
   "security_review","renewal_review","renewal_pending"),sequence,billId:id,eventAt:at},["reminderId","kind"]);
 const closeout=obj({payable:amount,outstanding:optionalAmount,excess:optionalAmount,feeReviewPending:{...bool,nullable:true},
-  cancelledAt:at,completedAt:at,cancellation:obj({fee:amount,unperformedReduction:amount})},
+  cancelledAt:at,completedAt:at,cancellation:obj({fee:amount,unperformedReduction:amount}),
+  checks:obj({unbilledPeriods:{...arrayOf(sequence),nullable:true},returnsPending:{...bool,nullable:true},
+    originalServicesPending:{...bool,nullable:true},usage:values("recorded","incomplete","not_applicable"),securityPending:{...bool,nullable:true}}),
+  serviceReviews:{...arrayOf(obj({occurrenceId:text,status:values("pending","approved","rejected"),reduction:amount,reviewedAt:at},
+    ["occurrenceId","status"])),nullable:true,description:"原报价服务的费用裁定。核减不表示资金已退，缺原件时待核。"}},
   ["payable","outstanding","excess","feeReviewPending"]);
 const settlement=obj({closeout,billedUnpaid:optionalAmount,billedExcess:optionalAmount,dueNow:optionalAmount,overdue:optionalAmount,pendingRenewal:amount,
   basis:values("order_balance","different_balance","none_due","review"),
@@ -69,7 +73,8 @@ const progress=obj({effectiveEndAt:at,changesComplete:bool,originalServices:ref(
   handovers:obj({evidenceComplete:bool,pickups:arrayOf(obj({orderLineId:id,itemGroupId:id,quantity:positive,pickedUpAt:at,
     pendingReturnQuantity:{...count,description:"按本次领取及其实际分批实收核定，缺省时待核。"}},["orderLineId","quantity","pickedUpAt"])),
     returns:arrayOf(obj({orderLineId:id,itemGroupId:id,quantity:positive,returnedAt:at},["orderLineId","quantity","returnedAt"])),
-    warehouseReceipts:arrayOf(obj({itemGroupId:id,quantity:positive,receivedAt:at}))})},
+    consumptions:arrayOf(obj({orderLineId:id,itemGroupId:id,quantity:positive})),
+    warehouseReceipts:arrayOf(obj({itemGroupId:id,quantity:positive,receivedAt:at}))},["evidenceComplete","pickups","returns","warehouseReceipts"])},
     ["effectiveEndAt","changesComplete","changes","periods","handovers"]);
 const renewalQuery={...version,newEndAt:at};
 const renewalPreview={...renewalQuery,orderId:id,originalEndAt:at,currency:text,previewHash:planHash,rentalAmount:amount,

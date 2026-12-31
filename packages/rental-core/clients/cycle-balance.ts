@@ -72,7 +72,8 @@ export function cycleBalance(view: RentalCycleAgreement, money: (amount: number 
   const period = (n: number) => en ? "Period " + n : "第 " + n + " 期";
   const reminders = (view.reminders ?? []).filter(({ kind }) => {
     if (!ended && !settling) return true;
-    if (kind === "security_review") return settling || funding.depositHeld !== 0 || funding.preauthorizationHeld !== 0;
+    if (kind === "security_review") return settling || final?.checks?.securityPending === null
+      || funding.depositHeld !== 0 || funding.preauthorizationHeld !== 0;
     if (kind === "renewal_review" || kind === "renewal_pending") return false;
     return !cancelled || kind === "bill_issued" || kind === "funding_review";
   }).map(row => [row.sequence && period(row.sequence), notices[row.kind]?.[i] ?? missing,

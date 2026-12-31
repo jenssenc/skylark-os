@@ -45,6 +45,15 @@ function exchangeHandover(row:ExchangeSource & Pick<Change,"changeId"|"appliedAt
     || received[0].itemGroupId!==returnedItem || received[0].quantity!==quantity) return;
   return {orderLineId:lineId,returnedItemGroupId:returnedItem,replacementItemGroupId:replacementItem,quantity,receivedAt:received[0].receivedAt};
 }
+/** 原履约已关闭时，只能补开已经进入的期次。其余保留原计划交由核对，不冲销原债权或已出账单。 */
+export function cycleIssueState(state:CycleBilling,period:CycleBilling["periods"][number],at:Date) {
+  if (state.issued[period.sequence-1]) return "issued";
+  if (state.review==="original_changed" || state.review==="original_cancelled"
+    || state.terminal && (!state.completedAt || state.completedAt>at || Date.parse(period.startAt)>=state.completedAt.getTime()))
+    return "review";
+  return Date.parse(period.issueAt)<=at.getTime() ? "due" : "scheduled";
+}
+
 /** 调用方已在同一快照核原协议、报价、订单和本人/岗位范围。只读变更类型与差额，绝不外传请求与检查原文。 */
 export async function cycleProgress(tx:CycleTx,scope:CycleScope,agreement:AgreementRow,state:CycleBilling,
   at:Date,financial:boolean):Promise<RentalCycleProgress> {
@@ -97,15 +106,16 @@ export async function cycleProgress(tx:CycleTx,scope:CycleScope,agreement:Agreem
     if (exchange && row.replacement) replacements.set(changeId,{allocationId:row.replacement,category:row.category,templates:row.templates});
     changes.push({changeId,sequence,type,appliedAt,...(financial?{amounts}:{}),...(exchange?{exchange}:{})});
   }
-  const review=state.review==="original_changed" || state.review==="original_cancelled";
   const now=at.toISOString();
   return {effectiveEndAt:state.endAt,changes,changesComplete,originalServices:facts.originalServices,
     usage:await cycleUsage(tx,scope,agreement,facts,state.periods,replacements,changesComplete),
-    periods:state.periods.map(({sequence,startAt,endAt,issueAt})=>{
+    periods:state.periods.map(period=>{
+    const {sequence,startAt,endAt}=period;
     const bill=state.issued[sequence-1];
     return {sequence,startAt,endAt,phase:now<startAt?"future":now<endAt?"current":"elapsed",
-      issue:bill?"issued":review?"review":now<issueAt?"scheduled":"due",...(bill?{billId:bill.id}:{})};
+      issue:cycleIssueState(state,period,at),...(bill?{billId:bill.id}:{})};
   }),handovers:{evidenceComplete:facts.evidenceComplete,
+    consumptions:facts.consumptions?.map(({orderLineId,itemGroupId,quantity})=>({orderLineId,itemGroupId,quantity})),
     pickups:facts.pickups.map(({orderLineId,itemGroupId,quantity,pendingReturnQuantity,pickedUpAt})=>
       ({orderLineId,itemGroupId,quantity,pickedUpAt,...(changesComplete && pendingReturnQuantity!==undefined?{pendingReturnQuantity}:{})})),
     returns:facts.returns.map(({orderLineId,itemGroupId,quantity,returnedAt})=>({orderLineId,itemGroupId,quantity,returnedAt})),

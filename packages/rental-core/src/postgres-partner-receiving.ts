@@ -1,6 +1,6 @@
 /** PART 只确认协议与已核接收/退出原件的关系。部分到货按实际登记件或经营批次逐笔挂接。 */
 import { ConflictException, ForbiddenException, NotFoundException } from "@nestjs/common";
-import { sqltag as sql } from "@prisma/client/runtime/library";
+import { join, sqltag as sql } from "@prisma/client/runtime/library";
 import type { RentalCoreFactTransaction } from "./core-fact-storage";
 import type { RentalAssetAcquisitionRepository } from "./postgres-asset-acquisitions";
 import type { RentalOperatingLotRepository } from "./postgres-operating-lots";
@@ -16,7 +16,7 @@ import { readAssetControls } from "./postgres-asset-control-read";
 import { peakReservedQuantity } from "./occupancy";
 import { ACTIVE_ASSIGNMENTS } from "./allocation-policy";
 import { readOrderReservations } from "./postgres-inventory-reservations";
-import { partnerPoolKey } from "./postgres-partner-supply";
+import { partnerPoolKey, type PartnerPool } from "./postgres-partner-supply";
 import type { PartnerAgreement, PartnerHandover, PartnerInput, PartnerReceipt, PartnerTerms } from "./partner-assets";
 import { decodePartner, invalidPartner, partnerConflict, partnerGrantEnd, partnerHistories, partnerReturnLocation,
   type AgreementRow, type PartnerActor, type PartnerRecord } from "./postgres-partner-storage";
@@ -316,6 +316,22 @@ export function partnerReturn(record: PartnerRecord, input: PartnerInput<"return
     locationId: exit.locationId, condition: input.condition, evidenceReference: input.evidenceReference, attachmentReferences: input.attachmentReferences });
 }
 
+/** 分批归还会拆出已还行。仅查仍在分配或实领的余行，预订到期不等于实物已交回。
+ * 与实际退出复核一样沿原预订、分配地点和履约地点定位，只返回受权池的冲突类别。 */
+async function lotAssignments(tx: RentalCoreFactTransaction, { tenantId, workspaceId }: PartnerActor, pools: PartnerPool[]) {
+  if (!pools.length) return [];
+  return tx.$queryRaw<Array<PartnerPool & { picked: boolean }>>(sql`
+    SELECT DISTINCT p."itemGroupId",p."locationId",a.status='picked_up' AS picked
+    FROM jsonb_to_recordset(CAST(${JSON.stringify(pools)} AS jsonb)) AS p("itemGroupId" text,"locationId" text)
+    JOIN rental_allocations a ON a."itemGroupId"=p."itemGroupId" AND a."assetId" IS NULL
+      AND a.quantity>0 AND a.status IN (${join(ACTIVE_ASSIGNMENTS)})
+    JOIN rental_orders o ON o.id=a."orderId" AND o."tenantId"=${tenantId} AND o."workspaceId"=${workspaceId}
+    LEFT JOIN rental_reservations r ON r."tenantId"=o."tenantId" AND r."workspaceId"=o."workspaceId"
+      AND r."orderId"=o.id AND r."orderLineId"=a."orderLineId" AND r."itemGroupId"=a."itemGroupId"
+      AND (a.metadata->>'reservationId' IS NULL OR r.id=a.metadata->>'reservationId')
+    WHERE COALESCE(r."locationId",a.metadata->>'locationId',o."fulfillmentLocationId")=p."locationId"`);
+}
+
 /** 归还缓冲、在途和原单已分配但未领取的实物都要保留。数量订单没有逐批证据时只提示同池占用。 */
 async function custodyConflicts(tx: RentalCoreFactTransaction, actor: PartnerActor, pending: ReceiptSource[],
   locations: Map<string, string>, now: Date) {
@@ -323,8 +339,14 @@ async function custodyConflicts(tx: RentalCoreFactTransaction, actor: PartnerAct
   if (!pending.length) return conflicts;
   const { tenantId, workspaceId } = actor;
   const single = pending.flatMap(({ receipt: { target } }) => target.kind === "asset" ? [target.id] : []);
-  const lotPools = new Map(pending.filter(row => row.receipt.target.kind === "lot").map(({ record }) =>
-    [partnerPoolKey(record), { assetId: null, locationId: record.locationId, itemGroupId: record.itemGroupId }]));
+  const lotPools = new Map<string, PartnerPool>();
+  for (const { record, receipt } of pending) {
+    if (receipt.target.kind !== "lot") continue;
+    const locationId = locations.get(receipt.id);
+    if (!locationId) throw invalidPartner();
+    const pool = { locationId, itemGroupId: record.itemGroupId };
+    lotPools.set(partnerPoolKey(pool), pool);
+  }
   const controls = new Set((await readAssetControls(tx, tenantId, workspaceId, single, true)).map(row => row.assetId));
   const transfers = new Set((await readAssetTransfers(tx, tenantId, workspaceId, single, true)).map(row => row.assetId));
   const pools = new Set<string>(), reserved = new Set<string>(), picked = new Set<string>();
@@ -337,10 +359,12 @@ async function custodyConflicts(tx: RentalCoreFactTransaction, actor: PartnerAct
     for (const id of assigned) reserved.add(id);
     if (assigned.size < row.quantity) pools.add(partnerPoolKey(row));
   }
-  const assignments = await tx.rentalAllocation.findMany({ where: { order: { tenantId, workspaceId }, assetId: { in: single },
-    status: { in: ACTIVE_ASSIGNMENTS } }, select: { assetId: true, status: true } });
+  const assignments = single.length ? await tx.rentalAllocation.findMany({ where: { order: { tenantId, workspaceId }, assetId: { in: single },
+    status: { in: ACTIVE_ASSIGNMENTS } }, select: { assetId: true, status: true } }) : [];
   for (const row of assignments) if (row.assetId) (row.status === "picked_up" ? picked : reserved).add(row.assetId);
-  const resources = [{ assetId: { in: single } }, ...lotPools.values()];
+  const pickedPools = new Set<string>(), quantities = [...lotPools.values()];
+  for (const row of await lotAssignments(tx, actor, quantities)) (row.picked ? pickedPools : pools).add(partnerPoolKey(row));
+  const resources = [{ assetId: { in: single } }, ...quantities.map(pool => ({ ...pool, assetId: null }))];
   const select = { assetId: true, locationId: true, itemGroupId: true } as const;
   const works = await tx.rentalWorkOrder.findMany({ where: { tenantId, workspaceId, OR: resources,
     status: { notIn: ["completed", "cancelled", "rejected"] } }, select });
@@ -358,6 +382,7 @@ async function custodyConflicts(tx: RentalCoreFactTransaction, actor: PartnerAct
     if (id && transfers.has(id)) add("in_transit");
     if (id && controls.has(id)) add("control");
     if (id && picked.has(id)) add("in_use");
+    if (!id && pickedPools.has(pool)) add("in_use", true);
     if (open.has(id ?? pool)) add("work_order", !id);
     if (blocked.has(id ?? pool)) add("disposition", !id);
     if (id && reserved.has(id)) add("reservation");

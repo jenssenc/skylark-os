@@ -1,5 +1,6 @@
 /** 本人周期协议只在当前服务读取。确认前重读原版本，切店与旧回包立即失效。 */
 import type { RentalCycleAgreement, RentalCycleReceipt, RentalCycleRenewalPreview } from "@rental-os/rental-core/clients/miniprogram";
+import { cycleRenewalEnd as renewalEnd } from "@rental-os/rental-core/clients/miniprogram";
 import { captureCycle, cycleId, cycles } from "../../api/cycles";
 import { serverNow } from "../../core/clock";
 import { ensureServiceForOrder, resolveOrderService, verifyOrderService } from "../../core/flow";
@@ -9,18 +10,6 @@ import { themeBehavior } from "../../core/theme-behavior";
 import { buildUrl, confirmDialog, navigate, requireSignIn, ROUTES } from "../../core/ui";
 import { splitInstant, zonedToInstant, zoneSupported } from "../../core/time";
 import { cycleAt, cycleMoney, cycleStatuses, presentCycle, presentRenewal } from "./presentation";
-
-function renewalEnd(view: RentalCycleAgreement) {
-  if (view.status !== "active" || view.plan.enterprisePayer || !cycleId(view.orderId) || !Array.isArray(view.renewals)
-    || view.review && view.review !== "allocation_pending" || view.funding?.pending !== false) return;
-  let end = view.plan.endAt;
-  for (const row of view.renewals) {
-    if (row.agreementId !== view.agreementId || row.orderId !== view.orderId || row.originalEndAt !== end) return;
-    if (row.status === "effective" && row.effectiveAt) end = row.newEndAt;
-    else if (row.status !== "cancelled" && row.status !== "expired") return;
-  }
-  return end;
-}
 
 async function readPreview(view: RentalCycleAgreement, newEndAt: string) {
   const { agreementId, revision, planHash } = view;

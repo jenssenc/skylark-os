@@ -1,0 +1,110 @@
+/** 官网与小程序只使用当前可见的周期原件。交回与入库分别展示，不用履约状态推算收款或释放占用。 */
+import type { RentalCycleAgreement } from "../src/recurring-rental";
+
+/** 这里只决定是否显示试算入口。正式报价、资格、授权窗与库存仍由原交易复核。 */
+export function cycleRenewalEnd(view?: RentalCycleAgreement) {
+  if (view?.status !== "active" || view.plan.enterprisePayer || !view.orderId || !/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,190}$/.test(view.orderId)
+    || (view.orderStatus !== "ready_for_pickup" && view.orderStatus !== "renting")
+    || !Array.isArray(view.renewals) || view.review && view.review !== "allocation_pending" || view.funding?.pending !== false) return;
+  const progress = view.progress;
+  if (!progress?.changesComplete || !progress.handovers.evidenceComplete
+    || progress.changes.some(change => change.type === "partial_line_cancel")) return;
+  // 每次已核换货也有一笔换出交回。不能把换出件当成部分退租，或把不完整的换货当成已替换。
+  const exchanges = progress.changes.filter(change => change.type === "post_pickup_exchange");
+  if (exchanges.some(change => !change.exchange) || progress.handovers.returns.length !== exchanges.length) return;
+  let end = view.plan.endAt;
+  for (const row of view.renewals) {
+    if (row.agreementId !== view.agreementId || row.orderId !== view.orderId || row.originalEndAt !== end) return;
+    if (row.status === "effective" && Date.parse(row.effectiveAt ?? "") <= Date.parse(view.observedAt)
+      && Date.parse(row.newEndAt) > Date.parse(end)) end = row.newEndAt;
+    else if (row.status !== "cancelled" && row.status !== "expired") return;
+  }
+  return progress.effectiveEndAt === end ? end : undefined;
+}
+
+type Section = { title: string; lines: string[] };
+export function cycleFulfillment(view: RentalCycleAgreement, at: (time: string) => string, en = false,
+  money?: (amount: number) => string): Section[] {
+  if (view.status !== "active") return [];
+  const label = (zh: string, english: string) => en ? english : zh;
+  const missing = label("待核实", "Unverified");
+  const parts: Section[] = [];
+  const section = (title: string, lines: string[]) => { if (lines.length) parts.push({ title, lines }); };
+  const progress = view.progress;
+  if (!progress) {
+    // 企业用单人仅获得原协议和本人期次，不把受限投影说成无交接。
+    if (view.orderStatus) section(label("履约与交回", "Fulfillment and returns"), [missing]);
+    return parts;
+  }
+  const { handovers, changes, changesComplete, originalServices, usage } = progress;
+  const line = (...fields: Array<string | number | undefined>) => fields.filter(value => value != null).join(" · ");
+  const qty = (id: string | undefined, count: number) => (id || missing) + " × " + count;
+  const period = (n: number) => label("第 " + n + " 期", "Period " + n);
+  const closeout = money && view.funding ? view.settlement?.closeout : undefined;
+  if (closeout) {
+    const checks = closeout.checks;
+    const pending = (value?: boolean | null) => value == null ? missing : value ? label("有", "Yes") : label("无", "None");
+    const unbilled = checks?.unbilledPeriods;
+    section(label("结束时待办", "Closing checklist"), [
+      ...(closeout.cancelledAt ? [line(label("订单取消", "Cancelled"), at(closeout.cancelledAt))] : []),
+      ...(closeout.completedAt ? [line(label("履约结束", "Fulfillment ended"), at(closeout.completedAt))] : []),
+      line(label("待归还实物", "Items to return"), pending(checks?.returnsPending)),
+      line(label("原服务待执行", "Outstanding services"), pending(checks?.originalServicesPending)),
+      line(label("已进入但未出账", "Started periods without bills"), unbilled == null ? missing
+        : unbilled.length ? unbilled.map(period).join(en ? ", " : "、") : label("无", "None")),
+      line(label("押金或预授权待处理", "Deposit or preauthorization pending"), pending(checks?.securityPending))
+    ]);
+  }
+  const phase = { future: label("尚未进入", "Upcoming"), current: label("当前区间", "Current"), elapsed: label("区间已过", "Elapsed") };
+  const issue = { issued: label("已出账", "Billed"), scheduled: label("未到出账时间", "Scheduled"),
+    due: label("待出账", "Ready to bill"), review: label("出账待核", "Billing under review") };
+  section(label("当前租期与出账", "Current term and billing"), [
+    line(label("约定结束", "Agreed end"), at(progress.effectiveEndAt)),
+    ...progress.periods.map(row => line(period(row.sequence), at(row.startAt) + " – " + at(row.endAt), phase[row.phase] ?? missing,
+      issue[row.issue] ?? missing))
+  ]);
+  const complete = handovers.evidenceComplete && changesComplete;
+  section(label("实物交接", "Item handovers"), [
+    ...(!complete ? [label("交接依据不完整，待还数量待核实", "Incomplete handover records. Outstanding quantities need verification.")] : []),
+    ...handovers.pickups.map(row => line(label("领取", "Collected"), at(row.pickedUpAt), row.orderLineId, qty(row.itemGroupId, row.quantity),
+      label("待还 ", "To return ") + (complete ? row.pendingReturnQuantity ?? missing : missing))),
+    ...(handovers.consumptions ?? []).map(row => line(label("耗材出库", "Consumables issued"), row.orderLineId, qty(row.itemGroupId, row.quantity))),
+    ...handovers.returns.map(row => line(label("交回", "Returned"), at(row.returnedAt), row.orderLineId, qty(row.itemGroupId, row.quantity))),
+    ...handovers.warehouseReceipts.map(row => line(label("仓库实收", "Warehouse receipt"), at(row.receivedAt), qty(row.itemGroupId, row.quantity)))
+  ]);
+  const change = { partial_line_cancel: label("部分取消", "Partial cancellation"), service_cancel: label("服务核减", "Service reduction"),
+    post_pickup_exchange: label("领取后换货", "Exchange after pickup") };
+  section(label("原订单变更", "Order changes"), [
+    ...(!changesComplete ? [label("原变更依据待核实", "Order change records need verification")] : []),
+    ...((view.orderStatus === "ready_for_pickup" || view.orderStatus === "renting") && changes.some(row => row.type === "partial_line_cancel")
+      ? [label("取货前已取消部分商品，续约前请与门店核对剩余商品和租金。",
+        "Some items were cancelled before pickup. Check the remaining items and rent with the store before renewing.")] : []),
+    ...changes.map(row => line(change[row.type] ?? missing, at(row.appliedAt), row.exchange && line(row.exchange.orderLineId,
+      row.exchange.returnedItemGroupId + " → " + qty(row.exchange.replacementItemGroupId, row.exchange.quantity),
+      label("换出件入库 ", "Returned item received ") + at(row.exchange.receivedAt))))
+  ]);
+  const execution = { not_started: label("未开始", "Not started"), in_progress: label("执行中", "In progress"),
+    completed: label("已完成", "Completed"), cancelled: label("已取消", "Cancelled"), failed: label("执行失败", "Failed"), no_show: label("未到场", "No show") };
+  section(label("原报价服务", "Services on the quote"), [
+    ...(!originalServices?.evidenceComplete ? [missing] : []),
+    ...(originalServices?.items ?? []).flatMap(row => [line(row.serviceId, row.occurrenceId, execution[row.executionStatus] ?? missing,
+      at(row.scheduledStartAt) + " – " + at(row.scheduledEndAt), label("报价量／现约定量／执行量 ", "Quoted / agreed / delivered ")
+        + [row.quotedQuantity, row.quantity, row.executedQuantity].join(" / ")),
+      ...row.reductions.map(r => line(label("核减", "Reduced"), at(r.appliedAt), r.quantity)),
+      ...row.segments.map(r => line(label("已执行", "Delivered"), at(r.actualEndAt), r.quantity))])
+  ]);
+  if (closeout && money) {
+    const statuses = { pending: label("待复核", "Under review"), approved: label("已通过", "Approved"), rejected: label("已拒绝", "Rejected") };
+    section(label("服务费用复核", "Service fee review"), closeout.serviceReviews?.map(review => line(review.occurrenceId,
+      statuses[review.status] ?? missing, review.reviewedAt && at(review.reviewedAt), review.status === "approved"
+        ? label("核准减免（退款另核） ", "Approved reduction (verify refunds separately) ")
+          + (review.reduction == null ? missing : money(review.reduction)) : undefined)) ?? [missing]);
+  }
+  if (usage?.state !== "not_applicable") section(label("用量记录", "Usage readings"), [
+    ...(usage?.state === "recorded" ? [] : [label("读数或账期归属待核实", "Readings or period assignment need verification")]),
+    ...(usage?.intervals ?? []).map(r => line(r.sequence == null ? label("账期待核", "Period unverified") : period(r.sequence),
+      r.orderLineId, r.itemGroupId, r.fieldCode, at(r.startAt) + " – " + at(r.endAt), r.baseline + " → " + r.current,
+      r.delta + " " + r.unit, r.corrected ? label("已更正", "Corrected") : undefined))
+  ]);
+  return parts;
+}

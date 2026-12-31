@@ -10,7 +10,7 @@ import { CYCLE_BILL, CYCLE_CONTACT, CYCLE_MANAGE, CYCLE_RECONCILE, type RentalCy
   type RentalCyclePlan, type RentalCycleReceipt, type RentalCycleOriginal, type RentalCycleRejection, type RentalCycleStatus } from "./recurring-rental";
 import { cycleClock, cycleConflict, type CycleTx } from "./postgres-recurring-source";
 import { contactKey, cycleLedger } from "./postgres-recurring-billing";
-import { cycleRenewals } from "./postgres-recurring-renewal";
+import { originalCycleRenewal } from "./postgres-recurring-renewal";
 import { EnterpriseOrderReaderService } from "./postgres-enterprise-orders";
 
 export interface AgreementRow {
@@ -225,10 +225,8 @@ export class CycleStore {
       if (verified.action === "renew") {
         // 原申请的受理状态不可由当前补款状态替换。缺任一侧原件时不许可重发。
         try {
-          const { renewals }=await cycleRenewals(tx,actor,row,verified.revision);
-          const original=renewals.at(-1);
-          if (!original || original.revision+1!==verified.revision || original.extensionId!==verified.extensionId
-            || original.paymentRequired!==(verified.extensionState==="pending_payment")) return unknown();
+          const original=await originalCycleRenewal(tx,actor,row,verified.revision);
+          if (!original || original.extensionId!==verified.extensionId || original.extensionState!==verified.extensionState) return unknown();
         } catch (error) {
           if (error instanceof ConflictException) return unknown();
           throw error;

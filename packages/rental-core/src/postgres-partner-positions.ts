@@ -104,7 +104,7 @@ function positions(items: Receipt[], evidence: Awaited<ReturnType<typeof partner
     const row = result.get(conflict.receiptId)!;
     row.conflicts.push(conflict);
     if (conflict.code === "in_transit") { row.locationId = null; row.status = "in_transit"; }
-    if (conflict.code === "in_use" && row.status !== "in_transit") row.status = "in_use";
+    if (conflict.code === "in_use" && !conflict.poolOnly && row.status !== "in_transit") row.status = "in_use";
   }
   return result.values();
 }

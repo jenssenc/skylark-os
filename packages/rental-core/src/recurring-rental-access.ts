@@ -99,7 +99,7 @@ export class CycleAccess {
       ...(actor.client ? {} : requestRentalOrderVisibilityWhere({ getRequestDataScope,getRequestLocationIds,getRequestUserId })) },
       select: { id: true, quoteId: true, currency: true, createdAt: true, status: true, finalPayableAmount: true, updatedAt: true,
         fulfillmentLocationId: true, startAt: true, endAt: true, membershipSnapshot: true, payerSubjectCustomerId:true,
-        contractSubjectCustomerId:true, effectiveEndAt: true, cancelledAt: true } });
+        contractSubjectCustomerId:true, effectiveEndAt: true, cancelledAt: true, completedAt: true } });
     if (!order) throw new NotFoundException("协议原单不可见");
     return order;
   }

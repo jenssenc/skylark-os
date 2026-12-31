@@ -51,9 +51,44 @@ export async function prepareCycleRenewal(tx:CycleTx, sources:CycleSources, acto
   return {preview,priced,supply,basisHash};
 }
 
+/** 待补款申请只能经原交易的补款动作生效。按原单批量核回执，不能用账面已付或当前状态补出一次生效。
+ * 同一已生效申请可被原入口只读回放，不按回执数量重复续期。 */
+async function verifyPaidRenewals(tx:CycleTx,{tenantId,workspaceId}:CycleActor,orderId:string,customerId:string,
+  renewals:readonly RentalCycleRenewal[]) {
+  const expected=renewals.filter(r=>r.paymentRequired && r.status==="effective")
+    .map(({extensionId})=>({extensionId,requestHash:hash({orderId,extensionId})}));
+  if (!expected.length) return;
+  const [payment]=await tx.$queryRaw<{missing:boolean}[]>(sql`SELECT EXISTS (
+    SELECT 1 FROM jsonb_to_recordset(CAST(${JSON.stringify(expected)} AS JSONB)) AS x("extensionId" text,"requestHash" text)
+    WHERE NOT EXISTS (SELECT 1 FROM rental_order_idempotency_records p
+      JOIN rental_order_extensions e ON e."tenantId"=p."tenantId" AND e."workspaceId"=p."workspaceId"
+        AND e."orderId"=p."orderId" AND e.id=x."extensionId"
+      WHERE p."tenantId"=${tenantId} AND p."workspaceId"=${workspaceId} AND p."orderId"=${orderId}
+        AND p.action='order.extend.pay' AND p.status='succeeded' AND p."requestHash"=x."requestHash"
+        AND p.response#>>'{order,id}'=e."orderId" AND p.response#>>'{order,customerId}'=${customerId}
+        AND p.response#>>'{extension,id}'=e.id AND p.response#>>'{extension,orderId}'=e."orderId"
+        AND p.response#>>'{extension,idempotencyKey}'=e."idempotencyKey" AND p.response#>>'{extension,status}'='effective'
+        AND p.response#>>'{extension,currency}'=e.currency AND p.response#>'{extension,payableAmount}'=to_jsonb(e."payableAmount")
+        AND p.response#>>'{extension,newEndAt}'=to_char(e."newEndAt",'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
+        AND p.response#>>'{extension,paidAt}'=to_char(e."paidAt",'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
+        AND p.response#>>'{extension,effectiveAt}'=to_char(e."effectiveAt",'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
+        AND e."paidAt"=e."effectiveAt" AND e."paidAt">=e."createdAt")) AS missing`);
+  if (payment?.missing!==false) throw changed();
+}
+
 /** 周期修订、原申请幂等记录和当前续租行三方一致，才可以将新增期间接在原计划后面。
  * 已确认的申请可被随后补款/取消，但不能改写原申请当时的状态。 */
-export async function cycleRenewals(tx: CycleTx,actor: CycleActor,row: AgreementRow,through = row.revision) {
+export function cycleRenewals(tx: CycleTx,actor: CycleActor,row: AgreementRow,through = row.revision) {
+  return readRenewals(tx,actor,row,through,"ledger");
+}
+
+/** 原申请收据不授予延期或收款权。只按本次受理时的状态回读，不能用后到的补款结果改写它。 */
+export async function originalCycleRenewal(tx:CycleTx,actor:CycleActor,row:AgreementRow,revision:number) {
+  const original=(await readRenewals(tx,actor,row,revision,"submission")).renewals.at(-1);
+  if (original && original.revision+1===revision) return {extensionId:original.extensionId,extensionState:original.status};
+}
+
+async function readRenewals(tx:CycleTx,actor:CycleActor,row:AgreementRow,through:number,purpose:"ledger"|"submission") {
   const {tenantId,workspaceId}=actor,{orderId,plan}=row;
   if (!orderId) throw changed();
   const records=await tx.$queryRaw<Array<{revision:number;occurredAt:Date;operationKey:string;requestHash:string;originalHash:string;
@@ -64,10 +99,26 @@ export async function cycleRenewals(tx: CycleTx,actor: CycleActor,row: Agreement
       (v.audience='client' AND v."actorId"=${row.customerId} AND v."requestHash"=r."requestHash"
         AND r.response=v.evidence->'receipt' AND r.response->>'action'='renew' AND r.response->>'state'='committed'
         AND r.response->>'revision'=v.revision::text AND r.response->>'agreementId'=v."agreementId"
+        AND r.response->>'occurredAt'=to_char(v."occurredAt",'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
         AND r.response->>'operationId'=v.evidence#>>'{input,operationId}' AND r.response->>'planHash'=${row.planHash}
         AND r.response->>'orderId'=e."orderId" AND r.response->>'extensionId'=e.id
         AND r.response->>'extensionState'=a.response#>>'{extension,status}' AND a.response#>>'{extension,id}'=e.id
         AND a.response#>>'{extension,orderId}'=e."orderId" AND e."createdBy"=${"client:"+row.customerId}
+        AND a.response#>>'{extension,idempotencyKey}'=e."idempotencyKey" AND a.response#>>'{order,customerId}'=${row.customerId}
+        AND a.response#>>'{extension,tenantId}'=e."tenantId" AND a.response#>>'{extension,workspaceId}'=e."workspaceId"
+        AND a.response#>>'{extension,createdAt}'=to_char(e."createdAt",'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
+        AND a.response#>>'{extension,originalEndAt}'=v.evidence#>>'{preview,originalEndAt}'
+        AND a.response#>'{extension,rentalAmount}'=to_jsonb(e."rentalAmount")
+        AND a.response#>'{extension,depositDelta}'=to_jsonb(e."depositDelta")
+        AND a.response#>'{extension,preAuthDelta}'=to_jsonb(e."preAuthDelta")
+        AND a.response#>>'{order,id}'=e."orderId" AND a.response#>>'{extension,currency}'=e.currency
+        AND a.response#>>'{extension,newEndAt}'=v.evidence#>>'{preview,newEndAt}'
+        AND a.response#>'{extension,payableAmount}'=v.evidence#>'{preview,payableAmount}'
+        AND CASE WHEN v.evidence#>'{preview,paymentRequired}'='true'::jsonb THEN
+          r.response->>'extensionState'='pending_payment' AND a.response#>>'{extension,effectiveAt}' IS NULL
+          AND a.response#>>'{extension,paidAt}' IS NULL AND (e.status='effective' OR e."paidAt" IS NULL)
+        ELSE v.evidence#>'{preview,paymentRequired}'='false'::jsonb AND r.response->>'extensionState'='effective'
+          AND e."paidAt" IS NULL AND e."effectiveAt"=e."createdAt" END
         AND e."settlementMode"='immediate' AND e.currency=${plan.currency} AND e."serviceAmount"=0
         AND v.evidence#>>'{preview,originalEndAt}'=to_char(e."originalEndAt",'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
         AND v.evidence#>>'{preview,newEndAt}'=to_char(e."newEndAt",'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
@@ -85,7 +136,10 @@ export async function cycleRenewals(tx: CycleTx,actor: CycleActor,row: Agreement
   const renewals:RentalCycleRenewal[]=[], periods=[...plan.periods];
   let payable=plan.payable, endAt=plan.endAt;
   for (const record of records) {
-    const {preview,extensionId,status,effectiveAt,basisHash,revision}=record;
+    const {preview,extensionId,basisHash,revision}=record;
+    // 只隔离正在回读的末次待补款申请。之前已生效的续期决定本段起点，必须逐段保留补款证据。
+    const initialPending=purpose==="submission" && revision===through && preview?.paymentRequired===true;
+    const status=initialPending ? "pending_payment" : record.status, effectiveAt=initialPending ? null : record.effectiveAt;
     const input=cycleInputs.renew.safeParse(record.input).data;
     if (!record.valid || !input || !preview || !basisHash || !extensionId || revision>row.revision
       || input.agreementId!==row.id || input.planHash!==row.planHash || input.revision+1!==revision
@@ -109,5 +163,6 @@ export async function cycleRenewals(tx: CycleTx,actor: CycleActor,row: Agreement
       payable=sumMoney([payable,preview.payableAmount]);
     }
   }
+  await verifyPaidRenewals(tx,actor,orderId,row.customerId,renewals);
   return {renewals,periods,payable,endAt};
 }

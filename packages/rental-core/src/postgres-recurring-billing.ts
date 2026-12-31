@@ -88,7 +88,7 @@ export async function enterpriseCycleBilling(tx:CycleTx,store:CycleStore,actor:C
     payerSubjectCustomerId:corporateId,contractSubjectCustomerId:corporateId,customerId:row.customerId,quoteId:row.quoteId},
     select:{id:true,quoteId:true,currency:true,createdAt:true,status:true,finalPayableAmount:true,updatedAt:true,
       fulfillmentLocationId:true,startAt:true,endAt:true,membershipSnapshot:true,payerSubjectCustomerId:true,
-      contractSubjectCustomerId:true,effectiveEndAt:true,cancelledAt:true}});
+      contractSubjectCustomerId:true,effectiveEndAt:true,cancelledAt:true,completedAt:true}});
   if (!order || order.currency!==row.plan.currency) throw cycleConflict();
   return {row,grant,state:await orderBilling(tx,store,actor,row,orderId,order,corporateId)};
 }
@@ -130,6 +130,8 @@ async function orderBilling(tx:CycleTx,store:CycleStore,actor:CycleActor,row:Agr
   const {sources,issued,allocations,appliedPayments,renewals,periods,contacts}=ledger;
   return {orderStatus,review,funding,ending,terminal,sources,issued,allocations,appliedPayments,orderId,renewals,periods,endAt,contacts,
     billedExcess:ledger.billedExcess,
+    completedAt:order.completedAt && row.confirmedAt && order.completedAt>=row.confirmedAt ? order.completedAt : undefined,
+    unverifiedSecurity:ledger.unverifiedSecurity,
     orderPayable:balance.rental.payable,orderBalance:balance.rental.balance,preauthorizationFrozen:balance.preauthorization.frozen,
     pendingCorrection,correction:ledger.correction,
     unlinkedChange:changes.unlinked, pendingRenewal:balance.rental.pendingExtensionAmount, creditSettlement:balance.rental.creditSettlement};
@@ -210,20 +212,23 @@ async function readLedger(tx:CycleTx,store:CycleStore,actor:CycleActor,row:Agree
     =await cycleSchedule(tx,actor,row,through);
   const balance=await store.access.sources.foundation.funding.listEvents(tenantId,workspaceId,orderId,tx,{realOnly:true});
   if (balance.orderId!==orderId || balance.balanceBasis!=="real") throw cycleConflict();
-  const [pending] = await tx.$queryRaw<{pending:boolean}[]>(sql`SELECT EXISTS (
+  // 线下押金登记不能作为实收，也不能因为原单已关就当作已退清。和租金共用原确认凭据，但不混合余额。
+  const [pending] = await tx.$queryRaw<{pending:boolean;depositPending:boolean}[]>(sql`WITH unresolved AS (
+      SELECT d.instrument FROM rental_offline_payment_registrations d WHERE d."tenantId"=${tenantId} AND d."workspaceId"=${workspaceId}
+        AND d."orderId"=${orderId} AND d.instrument IN ('rental','deposit') AND (d.status<>'confirmed' OR d."confirmedAt" IS NULL
+          OR NULLIF(d."confirmedBy",'') IS NULL OR NOT EXISTS (
+          SELECT 1 FROM rental_funding_events e WHERE e."tenantId"=d."tenantId" AND e."workspaceId"=d."workspaceId"
+            AND e."orderId"=d."orderId" AND e.id=d."fundingEventId" AND e.instrument=d.instrument AND e.amount=d.amount
+            AND e.provider IN ('offline','mock') AND e.action IN ('initiate','append') AND e."paymentMethod"=d."paymentMethod"
+            AND e."idempotencyKey"='staff-offline:'||d.id))
+    ) SELECT EXISTS (SELECT 1 FROM unresolved WHERE instrument='deposit') AS "depositPending", EXISTS (
       SELECT 1 FROM rental_payment_intents i WHERE i."tenantId"=${tenantId} AND i."workspaceId"=${workspaceId}
         AND i."orderId"=${orderId} AND i.instrument='rental' AND i.status<>'closed'
         AND (i.status<>'paid' OR i."paidAt" IS NULL OR i.currency<>${plan.currency}
           OR 1<>(SELECT count(*) FROM rental_funding_events e WHERE e."tenantId"=i."tenantId"
           AND e."workspaceId"=i."workspaceId" AND e."orderId"=i."orderId" AND e.instrument=i.instrument AND e.provider=i.provider
           AND e.amount=i.amount AND e.action IN ('initiate','append') AND e."idempotencyKey"='payment:'||i.id))
-      UNION ALL SELECT 1 FROM rental_offline_payment_registrations d WHERE d."tenantId"=${tenantId} AND d."workspaceId"=${workspaceId}
-        AND d."orderId"=${orderId} AND d.instrument='rental' AND (d.status<>'confirmed' OR d."confirmedAt" IS NULL
-          OR NULLIF(d."confirmedBy",'') IS NULL OR NOT EXISTS (
-          SELECT 1 FROM rental_funding_events e WHERE e."tenantId"=d."tenantId" AND e."workspaceId"=d."workspaceId"
-            AND e."orderId"=d."orderId" AND e.id=d."fundingEventId" AND e.instrument=d.instrument AND e.amount=d.amount
-            AND e.provider IN ('offline','mock') AND e.action IN ('initiate','append') AND e."paymentMethod"=d."paymentMethod"
-            AND e."idempotencyKey"='staff-offline:'||d.id))
+      UNION ALL SELECT 1 FROM unresolved WHERE instrument='rental'
       UNION ALL SELECT 1 FROM rental_payment_refunds f WHERE f."tenantId"=${tenantId} AND f."workspaceId"=${workspaceId}
         AND f."orderId"=${orderId} AND f.status NOT IN ('closed','failed') AND (f.status<>'succeeded' OR f."fundedAt" IS NULL
           OR f."succeededAt" IS NULL OR f.currency<>${plan.currency} OR NOT EXISTS (
@@ -235,6 +240,8 @@ async function readLedger(tx:CycleTx,store:CycleStore,actor:CycleActor,row:Agree
             AND e."idempotencyKey"='payment-refund:'||f.id))) AS pending`);
   const sources=new Map<string,Source>();
   let uncertain=pending?.pending!==false;
+  const unverifiedSecurity=pending?.depositPending!==false || balance.events.some(event=>
+    event.instrument!=="rental" && event.action!=="fail" && !isRealFundingEvent(event));
   // 原订单确认事务才会冻结结算方式和授信。本人确认协议、草稿、企业总回款都不是本单已核销。
   if (plan.enterprisePayer) {
     const order=await tx.rentalOrder.findFirst({where:{tenantId,workspaceId,id:orderId,customerId:row.customerId},
@@ -377,7 +384,7 @@ async function readLedger(tx:CycleTx,store:CycleStore,actor:CycleActor,row:Agree
     unallocated:total("payment","remaining"),unallocatedRefund:total("refund","remaining")};
   // 更正可能使一期超收而另一期仍欠款。只计本期已入账的净分配，绝不将它转作另一期实收。
   const billedExcess=sumMoney(issued.map(b=>Math.max(0,sumMoney([appliedByBill.get(b.id) ?? 0,-periods[b.sequence-1].amount]))));
-  return {balance,uncertain,funding,sources,issued,allocations,appliedPayments,renewals,periods,payable,endAt,contacts,billedExcess,
+  return {balance,uncertain,unverifiedSecurity,funding,sources,issued,allocations,appliedPayments,renewals,periods,payable,endAt,contacts,billedExcess,
     correction,accountedChange,pendingCorrection};
 }
 
@@ -410,9 +417,94 @@ function cancellationCharges(orderId:string,original:unknown,current:unknown,adj
   return {fee,unperformedReduction};
 }
 
+type Closeout=NonNullable<RentalCycleSettlement["closeout"]>;
+type Progress=NonNullable<RentalCycleAgreement["progress"]>;
+/** 只按本次已核的原交接和服务判断。关单时点不能用查询时点替代；已归还不代表已解除保障。 */
+function closeoutChecks(state:CycleBilling,progress:Progress,cutoff:string|undefined):Closeout["checks"] {
+  const {handovers,originalServices}=progress;
+  const returned=handovers.evidenceComplete && progress.changesComplete
+    && handovers.pickups.every(item=>item.pendingReturnQuantity!==undefined)
+    && (handovers.pickups.length>0 || !!handovers.consumptions?.length || state.review==="original_cancelled");
+  const {depositHeld,preauthorizationHeld,security}=state.funding;
+  return {
+    unbilledPeriods:cutoff ? progress.periods.filter(p=>p.startAt<cutoff && !p.billId).map(p=>p.sequence) : null,
+    returnsPending:returned ? handovers.pickups.some(item=>item.pendingReturnQuantity!==0) : null,
+    originalServicesPending:originalServices?.evidenceComplete ? originalServices.items.some(item=>
+      item.executionStatus==="not_started" || item.executionStatus==="in_progress") : null,
+    usage:progress.usage?.state ?? (returned && !handovers.pickups.length ? "not_applicable" : "incomplete"),
+    securityPending:depositHeld>0 || preauthorizationHeld>0 ? true : state.unverifiedSecurity ? null :
+      !state.terminal && (security.depositDue>0 || security.preauthorizationRequired>state.preauthorizationFrozen)
+  };
+}
+
+// 仅核原报价发生项。发生项上的 refunded 也可能来自演练，不能据此把审核核减记成实际退款。
+async function serviceReviews(tx:CycleTx,{tenantId,workspaceId}:Pick<CycleActor,"tenantId"|"workspaceId">,row:AgreementRow,
+  services:Progress["originalServices"],at:Date):Promise<Closeout["serviceReviews"]> {
+  if (!services?.evidenceComplete || !row.orderId || !row.confirmedAt) return null;
+  const ids=services.items.map(s=>s.occurrenceId);
+  if (!ids.length) return [];
+  const reviews=await tx.$queryRaw<Array<{occurrenceId:string;status:string;raisedAt:string;reviewedAt:string|null;amount:unknown;
+    valid:boolean|null}>>(sql`
+    WITH original AS MATERIALIZED (
+      SELECT o.id,o."customerId",o."quoteId",s,review AS f,s->>'occurrenceId' AS ref,
+        jsonb_path_query_array(o."chargeLines",'$[*] ? (@.code == $code)',
+          jsonb_build_object('code','service_refund:'||o.id||':'||(s->>'occurrenceId'))) AS lines
+      FROM rental_orders o CROSS JOIN LATERAL jsonb_array_elements(o."serviceSnapshots") s
+      LEFT JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(o."feeReviews")='array' THEN o."feeReviews" ELSE '[]'::jsonb END) review
+        ON review->>'type'='service_refund' AND review->>'sourceId'=s->>'occurrenceId'
+      WHERE o."tenantId"=${tenantId} AND o."workspaceId"=${workspaceId} AND o.id=${row.orderId}
+        AND o."quoteId"=${row.quoteId} AND o."customerId"=${row.customerId} AND s->>'origin'='order'
+        AND s->>'occurrenceId' IN (SELECT jsonb_array_elements_text(${JSON.stringify(ids)}::jsonb))
+    ), receipts AS MATERIALIZED (
+      SELECT r.action,r.response AS body FROM rental_order_idempotency_records r
+      WHERE r."tenantId"=${tenantId} AND r."workspaceId"=${workspaceId} AND r."orderId"=${row.orderId}
+        AND r.status='succeeded' AND r.action IN ('order.service-execution','order.fee-review')
+    )
+    SELECT ref AS "occurrenceId",f->>'status' AS status,f->>'createdAt' AS "raisedAt",f->>'reviewedAt' AS "reviewedAt",f->'decidedAmount' AS amount,
+      NULLIF(f->>'id','')=s->>'refundReviewId' AND s->>'executionStatus' IN ('failed','cancelled','no_show')
+      AND EXISTS (SELECT 1 FROM receipts WHERE action='order.service-execution'
+        AND body#>>'{order,id}'=id AND body#>>'{order,tenantId}'=${tenantId}
+        AND body#>>'{order,customerId}'="customerId" AND body#>>'{order,quoteId}'="quoteId"
+        AND body#>>'{occurrence,occurrenceId}'=ref AND body#>>'{occurrence,refundReviewId}'=f->>'id'
+        AND body#>>'{occurrence,refundStatus}'='pending_review' AND body#>'{occurrence,refundAmount}'=f->'suggestedAmount'
+        AND (body->'occurrence')-ARRAY['refundStatus','refundAmount']=s-ARRAY['refundStatus','refundAmount','refundedAt','refundedBy']
+        AND EXISTS (SELECT 1 FROM jsonb_array_elements(CASE WHEN jsonb_typeof(body#>'{order,feeReviews}')='array'
+          THEN body#>'{order,feeReviews}' ELSE '[]'::jsonb END) pending
+          WHERE pending->>'status'='pending' AND pending-'status'=f-ARRAY['status','reviewedBy','reviewedAt','reason','decidedAmount']))
+      AND CASE WHEN f->>'status'='pending' THEN s->>'refundStatus'='pending_review' AND s->'refundAmount'=f->'suggestedAmount'
+        AND lines='[]'::jsonb AND NOT (f ? 'reviewedAt' OR f ? 'decidedAmount')
+      ELSE s->'refundAmount'=f->'decidedAmount' AND EXISTS (SELECT 1 FROM receipts WHERE action='order.fee-review'
+        AND body->>'id'=id AND body->>'tenantId'=${tenantId} AND body->>'customerId'="customerId" AND body->>'quoteId'="quoteId"
+        AND body->>'updatedAt'=f->>'reviewedAt' AND EXISTS (SELECT 1 FROM jsonb_array_elements(
+          CASE WHEN jsonb_typeof(body->'feeReviews')='array' THEN body->'feeReviews' ELSE '[]'::jsonb END) saved WHERE saved=f)
+        AND lines=jsonb_path_query_array(body->'chargeLines','$[*] ? (@.code == $code)',
+          jsonb_build_object('code','service_refund:'||id||':'||ref)))
+        AND CASE WHEN f->>'status'='rejected' THEN s->>'refundStatus'='rejected' AND f->'decidedAmount'='0'::jsonb AND lines='[]'::jsonb
+          ELSE f->>'status'='approved' AND s->>'refundStatus' IN ('approved_pending_refund','refunded')
+            AND CASE WHEN f->'decidedAmount'='0'::jsonb THEN lines='[]'::jsonb
+              ELSE jsonb_array_length(lines)=1 AND lines#>>'{0,type}'='early_return_refund'
+                AND CASE WHEN jsonb_typeof(f->'decidedAmount')='number'
+                  THEN lines#>'{0,amount}'=to_jsonb(-(f->>'decidedAmount')::numeric) ELSE false END END END END AS valid
+    FROM original WHERE f IS NOT NULL OR s->>'refundReviewId' IS NOT NULL OR lines<>'[]'::jsonb
+      OR s->>'refundStatus' IN ('pending_review','approved_pending_refund','rejected','refunded')
+    ORDER BY ref LIMIT 51`);
+  const result:NonNullable<Closeout["serviceReviews"]>=[];
+  if (reviews.length>ids.length || new Set(reviews.map(r=>r.occurrenceId)).size!==reviews.length) return null;
+  for (const {occurrenceId,status,valid,amount,raisedAt,reviewedAt} of reviews) {
+    const start=Date.parse(raisedAt);
+    if (!valid || !(start>=row.confirmedAt.getTime() && start<=at.getTime())) return null;
+    if (status==="pending") { result.push({occurrenceId,status});continue; }
+    if ((status!=="approved" && status!=="rejected") || !reviewedAt || !(Date.parse(reviewedAt)>=start
+      && Date.parse(reviewedAt)<=at.getTime()) || typeof amount!=="number" || !Number.isFinite(amount)
+      || amount<0 || roundMoney(amount)!==amount) return null;
+    result.push({occurrenceId,status,reviewedAt,...(status==="approved"?{reduction:amount}:{})});
+  }
+  return result;
+}
+
 /** 只供已通过原订单权限的协议财务详情。同一快照内区分账面差额、费用审核和已入账退款。 */
 export async function cycleCloseout(tx:CycleTx,{tenantId,workspaceId}:CycleActor,row:AgreementRow,state:CycleBilling,
-  at:Date):Promise<RentalCycleSettlement["closeout"]> {
+  at:Date,progress:Progress):Promise<RentalCycleSettlement["closeout"]> {
   if (!state.ending) return;
   const {orderId,orderPayable:payable,orderBalance}=state;
   const [source]=await tx.$queryRaw<Array<{adjustment:string;cancelledAt:Date|null;completedAt:Date|null;
@@ -436,7 +528,9 @@ export async function cycleCloseout(tx:CycleTx,{tenantId,workspaceId}:CycleActor
   const cancellation=recorded(cancelledAt) && state.review==="original_cancelled"
     ? cancellationCharges(orderId,source.original,source.currentLines,Number(source.adjustment)) : undefined;
   const known=!state.funding.pending && !state.pendingRenewal && !state.renewals.some(r=>r.status==="pending_payment");
+  const cutoff=state.review==="original_cancelled" ? recorded(cancelledAt) : state.terminal ? recorded(completedAt) : at.toISOString();
   return {payable,feeReviewPending,cancelledAt:recorded(cancelledAt),completedAt:recorded(completedAt),cancellation,
+    checks:closeoutChecks(state,progress,cutoff),serviceReviews:await serviceReviews(tx,{tenantId,workspaceId},row,progress.originalServices,at),
     outstanding:known?Math.max(0,orderBalance):null,excess:known?Math.max(0,-orderBalance):null};
 }
 
@@ -453,7 +547,8 @@ export function cycleReminders(state:CycleBilling, view:RentalCycleAgreement) {
   const last=view.bills.at(-1);
   if (last) add("bill_issued",last.billId,last.issuedAt,last.sequence,last.billId);
   if (view.settlement?.basis==="review" || view.settlement?.closeout && (view.settlement.closeout.feeReviewPending!==false
-    || view.settlement.closeout.excess!==0 || view.settlement.closeout.outstanding===null)) add("funding_review",state.orderId);
+    || view.settlement.closeout.serviceReviews===null || view.settlement.closeout.excess!==0
+    || view.settlement.closeout.outstanding===null)) add("funding_review",state.orderId);
   else {
     let upcoming=false;
     for (const bill of view.bills) {
@@ -469,7 +564,7 @@ export function cycleReminders(state:CycleBilling, view:RentalCycleAgreement) {
   }
   const security=view.funding.security;
   const missing=security && (security.depositDue>0 || security.preauthorizationRequired>(state.ending?state.preauthorizationFrozen:0));
-  if (view.funding.preauthorizationHeld>0 || state.ending && view.funding.depositHeld>0 || !state.terminal && missing)
+  if (state.unverifiedSecurity || view.funding.preauthorizationHeld>0 || state.ending && view.funding.depositHeld>0 || !state.terminal && missing)
     add("security_review",state.orderId);
   if (state.ending) return result;
   const pending=state.renewals.find(r=>r.status==="pending_payment");
@@ -477,7 +572,9 @@ export function cycleReminders(state:CycleBilling, view:RentalCycleAgreement) {
   if (pending) add("renewal_pending",pending.extensionId,pending.confirmedAt);
   else if (finalPeriod && finalPeriod.startAt<=view.observedAt && view.observedAt<state.endAt
     && (state.orderStatus==="ready_for_pickup" || state.orderStatus==="renting")
-    && (!state.review || state.review==="allocation_pending") && view.progress?.handovers.returns.length===0)
+    && (!state.review || state.review==="allocation_pending") && view.progress?.changesComplete
+    && !view.progress.changes.some(c=>c.type==="partial_line_cancel") && view.progress.handovers.evidenceComplete
+    && view.progress.handovers.returns.length===view.progress.changes.filter(c=>c.type==="post_pickup_exchange" && c.exchange).length)
     add("renewal_review",state.orderId,state.endAt,finalPeriod.sequence);
   return result;
 }

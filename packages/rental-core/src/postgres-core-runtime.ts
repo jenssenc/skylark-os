@@ -155,13 +155,13 @@ import { ACTIVE_ASSIGNMENTS, allocationComplete } from "./allocation-policy";
 import { RentalStateRepository } from "./postgres-state";
 import { DEFAULT_BUSINESS_TIME_ZONE, isValidTimeZone, businessHoursError } from "./business-day";
 import { hasOriginalRentalCurrency, roundMoney } from "./money";
-import { assertExchangePricingSegments, assertIncrementalPricingSnapshot, currentExchangePricingIds } from "./exchange-pricing-source";
+import { assertExchangePricingSegments, assertExtensionReleases, assertIncrementalPricingSnapshot, currentExchangePricingIds } from "./exchange-pricing-source";
 import { assertExchangeMembershipPricing } from "./exchange-membership";
 import { assertExchangeCouponPricing } from "./exchange-coupon";
 import { assertExchangeDiscountPricing } from "./exchange-discount";
 import { bufferedRentalPeriod, peakReservedQuantity } from "./occupancy";
 import { inventoryPoolDemand, poolAvailableQuantity, poolReservedQuantity } from "./inventory-capacity";
-import { partnerInventory, partnerPoolKey, type PartnerPool, type PartnerWindow } from "./postgres-partner-supply";
+import { partnerInventory, partnerPoolKey, partnerReservationDemand, type PartnerPool, type PartnerWindow } from "./postgres-partner-supply";
 import { extensionPaymentRequired } from "./extension-lifecycle";
 import { assertCurrentExtensionReductionBasis, assertOriginalTotalExtensionLedger } from "./repricing-context";
 import { effectiveExtensionRule, effectiveNoShowRule, effectiveUnpaidHoldRule, inclusiveTaxAmount } from "./rule-defaults";
@@ -2984,12 +2984,15 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
       await this.assertOrderQualification(tenantId, order, "extension", newEndAt, tx);
       await this.assertExtensionMembershipSecurity(tenantId, order, undefined, tx);
     }
-    if (order.reservations.some(row => {
-      const group = this.group(state, row.itemGroupId);
-      // 一次性耗材在领取时就已完成消费并释放预占，不存在“部分归还后继续占用”
-      // 的事实；混合订单仍要对其它可归还商品执行原有边界。
-      return group.inventoryMode !== RentalInventoryMode.Consumable && row.releasedQuantity > 0;
-    })) throw new ConflictException("已有部分归还，不能按整单自动续租，请人工处理剩余商品");
+    // 撤行已经改过原价，不能再按最初的整行数量计租。耗材消耗和换出件的释放也不是部分退租。
+    if (order.lines.some(line => (line.cancelledQuantity ?? 0) > 0))
+      throw new ConflictException("取货前已取消部分商品，续租前请核对剩余商品和租金");
+    const released = order.reservations.filter(row => row.releasedQuantity > 0
+      && this.group(state, row.itemGroupId).inventoryMode !== RentalInventoryMode.Consumable);
+    if (released.length) {
+      const changes = currentExchangePricingIds(order).size ? await this.factStore.listOrderChanges(tenantId, order.id, tx) : [];
+      assertExtensionReleases(order, this.resolveWorkspaceId(tenantId), released, changes);
+    }
     const period = bufferedRentalPeriod(order.actualRentalStartAt ?? order.startAt, newEndAt, order.ruleSnapshot);
     const demands = new Map<string, { itemGroupId: string; locationId: string; quantity: number }>();
     for (const reservation of order.reservations) {
@@ -3014,13 +3017,15 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
     const supply = await this.partnerWindow(tenantId, ordered, { ...period, returnLocationId: order.returnLocationId,
       fulfillmentMode: order.fulfillmentMode }, tx);
     const snapshot = supply ? partnerInventory(original, supply) : original;
-    for (const allocation of order.allocations.filter((row) => ACTIVE_ASSIGNMENTS.includes(row.status) && row.assetId)) {
-      if (supply?.blockedAssets.has(allocation.assetId!)) throw new ConflictException("上游合作期限未覆盖续租和回收期间");
-      const asset = snapshot.assets.find((row) => row.id === allocation.assetId);
-      if (asset) this.assertAssetDocumentsCoverPeriod(state, asset, newEndAt);
-    }
+    const assignments = order.allocations.flatMap(row => ACTIVE_ASSIGNMENTS.includes(row.status) && row.assetId ? [row.assetId] : []);
+    const assigned = new Set(assignments);
+    if (assignments.some(id => supply?.blockedAssets.has(id))) throw new ConflictException("上游合作期限未覆盖续租和回收期间");
+    // 补款可能晚于申请。先核当前原单分配及地点，再扣除自己的预占计算余量。
+    const reserved = partnerReservationDemand(snapshot, order.id, assignments.length, assigned);
+    if (ordered.some(row => reserved.get(partnerPoolKey(row)) !== row.quantity))
+      throw new ConflictException("续租原预占与实际分配已变化，请复核原交接");
+    for (const asset of snapshot.assets) if (assigned.has(asset.id)) this.assertAssetDocumentsCoverPeriod(state, asset, newEndAt);
     snapshot.reservations = snapshot.reservations.filter((row) => row.orderId !== order.id);
-    const assigned = new Set(order.allocations.filter((row) => ACTIVE_ASSIGNMENTS.includes(row.status)).map((row) => row.assetId).filter(Boolean));
     if (snapshot.reservations.some((row) => row.quantity > 0 && overlaps(row.startAt, row.endAt, period.startAt, period.endAt) && row.assetIds?.some((assetId) => assigned.has(assetId)))) {
       throw new ConflictException("本单已分配的资产与后续订单（含准备/周转缓冲）时间冲突，不能续租");
     }

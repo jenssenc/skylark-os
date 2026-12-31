@@ -13,6 +13,7 @@ import { availableCycleSources, canLogContact, CycleActionEditor, type CycleEdit
 import { CycleDraftForm } from "./CycleDraftForm";
 import { CycleBillDirectory } from "./CycleBillDirectory";
 import { CyclePlan, CycleRenewals, cycleTime, useCycleExpired } from "./CyclePlan";
+import { CycleFulfillment } from "./CycleFulfillment";
 import { detailStatusLabels } from "./orderDetailPresentation";
 import { cycleChannels, cycleCollections, cycleOutcomes, cycleReviews, cycleStatuses } from "./cycle-messages";
 import { OrderMoney } from "./OrderDetailSummary";
@@ -215,6 +216,8 @@ function AgreementDetails({ view, operation, current, disabled, open, reload }: 
       {operation.allowed("contact") && view.bills.some(canLogContact) && <Button disabled={disabled}
         onClick={() => open("contact")}>{t("登记逾期沟通")}</Button>}
     </ListSection>
+    {view.status === "active" && view.progress && <CycleFulfillment view={view} progress={view.progress}
+      financial={operation.canViewFinance()} />}
     {view.correction && <ListSection title={t("账期更正记录")}><RecordFacts items={[
       { key: "change", label: t("原变更编号"), value: view.correction.changeId, wide: true },
       { key: "time", label: t("更正登记时间"), value: at(view.correction.recordedAt) },

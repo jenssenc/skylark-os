@@ -35,7 +35,7 @@ import { FEE_REVIEW_STATUS_COLORS, FEE_REVIEW_TYPE_LABELS, feeReviewStatusText, 
 import { OrderDetailSummary, OrderMoney } from "./OrderDetailSummary";
 import { WaitlistOrderSource } from "./WaitlistOrderSource";
 import { OrderRentBasisPanel } from "./OrderRentBasisPanel";
-import { detailResourceLabels, detailChargeLabels, knownMoney } from "./orderDetailPresentation";
+import { detailResourceLabels, detailChargeLabels, knownMoney, SERVICE_EXECUTION_STATUS_LABELS } from "./orderDetailPresentation";
 import { OrderFundingPanel } from "./OrderFundingPanel";
 import { OfflineFundingActions } from "./OfflineFundingActions";
 import detailStyles from "./OrderDetail.module.css";
@@ -142,15 +142,6 @@ const MEMBERSHIP_BENEFIT_LABELS: Record<string, string> = {
   preauth_reduction: "预授权减免",
   priority_reservation: "配货优先",
   quote_validity_extension: "报价有效期"
-};
-
-const SERVICE_EXECUTION_STATUS_LABELS: Record<NonNullable<RentalOrderServiceOccurrence["executionStatus"]>, string> = {
-  not_started: "未开始",
-  in_progress: "执行中",
-  completed: "已完成",
-  cancelled: "已取消",
-  failed: "执行失败",
-  no_show: "未到场"
 };
 
 const SERVICE_EXECUTION_STATUS_TONES: Record<NonNullable<RentalOrderServiceOccurrence["executionStatus"]>, "neutral" | "info" | "success" | "error" | "warning"> = {

@@ -1,6 +1,6 @@
 /** 本人周期方案与账单只展示服务端原值，押金、租金及实收各自列示。 */
 import type { RentalCycleAgreement, RentalCyclePeriod, RentalCycleRenewalPreview } from "@rental-os/rental-core/clients/website";
-import { cycleBalance, cycleCashLabel, cycleQuoteBreakdown } from "@rental-os/rental-core/clients/website";
+import { cycleBalance, cycleCashLabel, cycleFulfillment, cycleQuoteBreakdown } from "@rental-os/rental-core/clients/website";
 import { originalBookingUnitLabel } from "../features/ai-native/booking-handoff";
 import { useSite } from "../SiteContext";
 import { knownMoney } from "../data/money";
@@ -141,6 +141,10 @@ export function CycleDetails({ view }: { view: RentalCycleAgreement }) {
         <RenewalTerms offer={row} zone={plan.timeZone} />
       </details>)}
     </section>}
+    {cycleFulfillment(view, at, en, money).map(group => <details key={group.title} className="wait-item">
+      <summary>{group.title}</summary>
+      {group.lines.map((text, i) => <p key={i}>{text}</p>)}
+    </details>)}
     {view.funding && <section className="wait-item"><h3>{en ? "Original order funds" : "原单资金"}</h3>
       {pair(en ? "Total collected" : "原单累计实收", money(view.funding.collected))}
       {pair(en ? "Total refunded" : "原单累计实退", money(view.funding.refunded))}

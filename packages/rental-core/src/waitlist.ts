@@ -103,6 +103,8 @@ export interface WaitlistOrderProgress {
   pickups: Array<{ batchId: string; sourceAllocationId: string; orderLineId: string; itemGroupId?: string; quantity: number;
     pendingReturnQuantity?: number; pickedUpAt: string; recordedAt: string }>;
   returns: Array<{ allocationId: string; batchId: string; sourceAllocationId: string; orderLineId: string; itemGroupId?: string; quantity: number; returnedAt: string }>;
+  /** 只列原分配、预占与出库流水相符的耗材。不属于待还件，也不以出库流水的登记时间代替客户领取。 */
+  consumptions?: Array<{allocationId:string;orderLineId:string;itemGroupId:string;quantity:number}>;
   /** 实收商品为本批实际组成件或换出件，未必等于订单行现有商品。只有原预占和分配唯一一致才附关联。 */
   warehouseReceipts: Array<{ receiptId: string; itemGroupId: string; quantity: number; receivedAt: string;
     allocation?: { orderLineId: string; allocationId: string } }>;

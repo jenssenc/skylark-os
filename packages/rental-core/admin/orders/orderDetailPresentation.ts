@@ -1,4 +1,13 @@
-import type { RentalFundingEvent, RentalOrder } from "@rental-os/rental-core";
+import type { RentalFundingEvent, RentalOrder, RentalOrderServiceOccurrence } from "@rental-os/rental-core";
+
+export const SERVICE_EXECUTION_STATUS_LABELS: Record<NonNullable<RentalOrderServiceOccurrence["executionStatus"]>, string> = {
+  not_started: "未开始",
+  in_progress: "执行中",
+  completed: "已完成",
+  cancelled: "已取消",
+  failed: "执行失败",
+  no_show: "未到场"
+};
 
 export const detailStatusLabels: Record<RentalOrder["status"], string> = {
   draft: "待确认", reserved: "已确认", pickup_overdue: "待确认爽约", ready_for_pickup: "待领取",

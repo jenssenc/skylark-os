@@ -1,11 +1,12 @@
 /** 新业务在原库存快照中只扣除未获准的合作供给，不创建占用。已在租、原退回和实际出库沿原事务办理。 */
 import { ConflictException, ForbiddenException, ServiceUnavailableException } from "@nestjs/common";
-import { sqltag as sql } from "@prisma/client/runtime/library";
+import { join, sqltag as sql } from "@prisma/client/runtime/library";
 import type { RentalCoreFactTransaction } from "./core-fact-storage";
 import type { ActiveReservationRow, RentalAvailabilitySnapshot, RentalCoreFactRepository } from "./postgres-core-facts";
 import { RentalInventoryMode, type RentalAssetStatus, type RentalFulfillmentMode, type RentalQuoteInventoryBasis,
   type RentalQuoteSnapshotV1, type RentalRuleConfig } from "./contracts";
 import { bufferedRentalPeriod } from "./occupancy";
+import { ACTIVE_ASSIGNMENTS } from "./allocation-policy";
 import { inventoryPoolDemand, poolAvailableQuantity } from "./inventory-capacity";
 import { readInventoryReservations } from "./postgres-inventory-reservations";
 import { exitHandoverTotals } from "./postgres-asset-exit-facts";
@@ -223,9 +224,44 @@ interface CyclePool extends PartnerPool {
   quantity: number;
 }
 
+/** 在剔除本单预占之前复核原件。调离、停用和授权失效都可能使已配件从可用池消失，
+ * 即使同型号仍有余量，也必须先沿原单改配。套内件与散租按同池的全部有效预占核量。 */
+export function partnerReservationDemand(snapshot: RentalAvailabilitySnapshot, orderId: string, assignedCount: number,
+  assignedIds?: ReadonlySet<string>) {
+  const required = new Map<string, number>();
+  const inconsistent = () => new ConflictException("原单实物分配与有效预占不一致，请复核原交接");
+  const candidates = new Map<string, Set<string>>();
+  for (const row of snapshot.reservations) {
+    if (row.orderId !== orderId || row.quantity <= 0) continue;
+    const key = partnerPoolKey(row);
+    required.set(key, (required.get(key) ?? 0) + row.quantity);
+    for (const id of row.assetIds ?? []) {
+      // 旧套装分配缺型号时，同一父行的多个组件都可能带上这个 ID。只取实物所在的型号和地点。
+      const keys = candidates.get(id) ?? new Set<string>();
+      keys.add(key);
+      candidates.set(id, keys);
+    }
+  }
+  if (candidates.size !== assignedCount || assignedIds && (assignedIds.size !== assignedCount
+    || [...assignedIds].some(id => !candidates.has(id)))) throw inconsistent();
+  if (!candidates.size) return required;
+  const remaining = new Map(required);
+  for (const asset of snapshot.assets) {
+    if (!asset.id || !candidates.has(asset.id) || asset.status === "maintenance" || asset.status === "disabled") continue;
+    const key = partnerPoolKey(asset);
+    if (!candidates.get(asset.id)!.has(key)) continue;
+    const quantity = remaining.get(key) ?? 0;
+    if (quantity <= 0) throw inconsistent();
+    remaining.set(key, quantity - 1);
+    candidates.delete(asset.id);
+  }
+  if (candidates.size) throw new ConflictException("原单已分配的实物不能覆盖本次周期，请核对上游授权及当前保管地");
+  return required;
+}
+
 /** 原单已经锁定库存。混合池只剔除不能覆盖全期的份额，已分配实物则逐件复核，不能靠同型号余量掩盖。 */
 async function checkCycleCapacity(tx: RentalCoreFactTransaction, scope: PartnerScope, orderId: string,
-  pools: CyclePool[], period: PartnerWindow, admission: PartnerAvailability) {
+  pools: CyclePool[], period: PartnerWindow, admission: PartnerAvailability, assignedCount: number) {
   const selected = { itemGroupId: { in: [...new Set(pools.map(row => row.itemGroupId))] },
     locationId: { in: [...new Set(pools.map(row => row.locationId))] } };
   const where = { tenantId: scope.tenantId, workspaceId: scope.workspaceId, ...selected };
@@ -237,21 +273,10 @@ async function checkCycleCapacity(tx: RentalCoreFactTransaction, scope: PartnerS
     itemGroupIds: selected.itemGroupId.in, locationIds: selected.locationId.in, assetIds: assets.map(row => row.id)
   });
   const snapshot = partnerInventory({
-    assets: assets.map(row => ({ ...row, status: row.status.toLowerCase() as RentalAssetStatus })), stocks,
-    reservations: reservations.filter(row => row.orderId !== orderId)
+    assets: assets.map(row => ({ ...row, status: row.status.toLowerCase() as RentalAssetStatus })), stocks, reservations
   }, admission);
-  const assetsById = new Map(snapshot.assets.map(row => [row.id, row]));
-  const required = new Map<string, number>();
-  for (const row of reservations) {
-    if (row.orderId !== orderId || !row.quantity) continue;
-    const key = partnerPoolKey(row);
-    required.set(key, (required.get(key) ?? 0) + row.quantity);
-    for (const id of row.assetIds ?? []) {
-      const asset = assetsById.get(id);
-      if (!asset || partnerPoolKey(asset) !== key || asset.status === "maintenance")
-        throw new ConflictException("原单已分配的实物不能覆盖本次周期，请核对上游授权及当前保管地");
-    }
-  }
+  const required = partnerReservationDemand(snapshot, orderId, assignedCount);
+  snapshot.reservations = snapshot.reservations.filter(row => row.orderId !== orderId);
   for (const row of pools) {
     const group = { id: row.itemGroupId, inventoryMode: row.mode, status: row.status };
     if (required.get(partnerPoolKey(row)) !== row.quantity
@@ -265,8 +290,10 @@ export async function partnerCycleSupply<Tx extends RentalCoreFactTransaction>(t
   orderId: string, start: Date, end: Date, entitlement: RentalIndustryEntitlement<Tx>) {
   const { tenantId, workspaceId } = scope;
   const rows = await tx.$queryRaw<Array<CyclePool & { rule: RentalRuleConfig; fulfillmentMode: RentalFulfillmentMode;
-    returnLocationId: string | null }>>(sql`SELECT DISTINCT r."itemGroupId",r."locationId",g.status,g."inventoryMode"::text AS mode,
+    returnLocationId: string | null; assignedCount: number }>>(sql`SELECT DISTINCT r."itemGroupId",r."locationId",g.status,g."inventoryMode"::text AS mode,
       (sum(r.quantity-r."releasedQuantity") OVER (PARTITION BY r."itemGroupId",r."locationId"))::integer AS quantity,
+      (SELECT count(*)::integer FROM rental_allocations a WHERE a."orderId"=o.id AND a."assetId" IS NOT NULL
+        AND a.status IN (${join(ACTIVE_ASSIGNMENTS)})) AS "assignedCount",
       o."ruleSnapshot" AS rule,o."fulfillmentMode",o."returnLocationId" FROM rental_reservations r
     JOIN rental_orders o ON o."tenantId"=r."tenantId" AND o."workspaceId"=r."workspaceId" AND o.id=r."orderId"
     JOIN rental_item_groups g ON g."tenantId"=r."tenantId" AND g."workspaceId"=r."workspaceId" AND g.id=r."itemGroupId"
@@ -279,8 +306,9 @@ export async function partnerCycleSupply<Tx extends RentalCoreFactTransaction>(t
   const period = { ...bufferedRentalPeriod(start.toISOString(), end.toISOString(), rows[0].rule),
     returnLocationId: rows[0].returnLocationId ?? undefined, fulfillmentMode: rows[0].fulfillmentMode };
   const admission = eligible(period);
-  if (admission.blockedAssets.size || admission.withheld.size)
-    await checkCycleCapacity(tx, scope, orderId, rows, period, admission);
+  // 调离或停用的已配件可能根本不在当前池内，不能只检查池内被扣留的对象。
+  if (rows[0].assignedCount || admission.blockedAssets.size || admission.withheld.size)
+    await checkCycleCapacity(tx, scope, orderId, rows, period, admission, rows[0].assignedCount);
   const { evidence } = admission;
   return { startAt: start.toISOString(), endAt: end.toISOString(), pools: rows.map(row => ({ item: row.itemGroupId,
     location: row.locationId, mode: row.mode, sourceHash: evidence.get(partnerPoolKey(row))! })) };

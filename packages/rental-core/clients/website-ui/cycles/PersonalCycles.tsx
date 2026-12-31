@@ -2,6 +2,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Link, useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import type { RentalCycleAgreement, RentalCyclePage, RentalCycleReceipt, RentalCycleRenewalPreview } from "@rental-os/rental-core/clients/website";
+import { cycleRenewalEnd as renewableThrough } from "@rental-os/rental-core/clients/website";
 import { useAuth } from "../AuthContext";
 import { useSite } from "../SiteContext";
 import { orderPath, PersonalWorkspace } from "../components/PersonalWorkspace";
@@ -14,19 +15,6 @@ import { cycleLoginPath } from "./entry";
 import { useCycleConfirmation } from "./useCycleConfirmation";
 import "../waitlist/waitlist.css";
 type Owner = NonNullable<ReturnType<typeof captureCustomerHostSession>>;
-
-// 只按原申请已经生效的期限续办。缺历史、待补款或原账待核时，先回原单。
-function renewableThrough(view?: RentalCycleAgreement) {
-  if (view?.status !== "active" || view.plan.enterprisePayer || !validId(view.orderId) || !Array.isArray(view.renewals)
-    || view.review && view.review !== "allocation_pending" || view.funding?.pending !== false) return;
-  let end = view.plan.endAt;
-  for (const item of view.renewals) {
-    if (item.agreementId !== view.agreementId || item.orderId !== view.orderId || item.originalEndAt !== end) return;
-    if (item.status === "effective" && item.effectiveAt) end = item.newEndAt;
-    else if (item.status !== "cancelled" && item.status !== "expired") return;
-  }
-  return end;
-}
 
 async function previewRenewal(view: RentalCycleAgreement, newEndAt: string) {
   const query = { agreementId: view.agreementId, revision: view.revision, planHash: view.planHash, newEndAt };

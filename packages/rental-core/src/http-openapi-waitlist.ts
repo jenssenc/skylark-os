@@ -94,6 +94,7 @@ const progress = obj({ observedAt: at, orderNo: text, status: text, startAt: at,
   warehouseReceipts: arrayOf(obj({ receiptId: id, itemGroupId: id, quantity: positive, receivedAt: at,
     allocation: { ...obj({ orderLineId: id, allocationId: id }), description: "仅同一原预占和分配可核时返回。组成件或换出件按实收商品号，不套用现订单行的型号。" }
   }, ["receiptId", "itemGroupId", "quantity", "receivedAt"])),
+  consumptions: arrayOf(obj({allocationId:id,orderLineId:id,itemGroupId:id,quantity:positive})),
   originalServices: ref("RentalOriginalServiceProgress"),
   reductions: { ...reductions, description: "本人原单部分取消。仅按已生效变更和收据列明，缺省时不可推断为未撤行。" },
   evidenceComplete: { ...bool, description: "只表示履约原件完整性，不表示订单已履约。旧原件缺失或超出有界读取时为 false；空数组不证明尚未取还。" } },

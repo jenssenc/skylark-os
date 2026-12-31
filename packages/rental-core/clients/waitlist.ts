@@ -13,11 +13,10 @@
 import type { WaitlistBatch, WaitlistCommand, WaitlistControl, WaitlistConversionPage, WaitlistConversionQuery, WaitlistDelegate, WaitlistDelegated, WaitlistDelegation,
   WaitlistDetail, WaitlistListQuery, WaitlistMatch, WaitlistOrderInput, WaitlistOrderSource, WaitlistOriginal, WaitlistPage, WaitlistPeriod,
   WaitlistPaging, WaitlistQuoteInput, WaitlistQuoteSelection, WaitlistReceipt, WaitlistRegister, WaitlistRevise, WaitlistSearch, WaitlistStaffListQuery,
-  WaitlistStatistics, WaitlistInsightQuery, WaitlistInsight } from "@rental-os/rental-core";
+  WaitlistStatistics, WaitlistInsightQuery, WaitlistInsight, WaitlistOrderProgress } from "../src/waitlist";
 import type { RentalMiniProgramClientPorts } from "./miniprogram/ports";
 import type { RentalStaffClientPorts } from "./staff/ports";
 import type { ClientOrderView } from "../src/client-contracts";
-import type { WaitlistOrderProgress } from "../src/waitlist";
 
 /** 本人两端按原行和分配核对取还。交接缺证不影响原单定位；没有当时的名称时只给实际型号 ID，
  * 不用现在的套装名或换入件名称解释旧物。拆分归还后原分配余量不能代替领取数量。 */
@@ -48,6 +47,14 @@ export function waitlistOrderHandovers(source: WaitlistOrderSource | undefined,
     return line && line.itemGroupId === item && line.itemGroupName || item;
   };
   const returned = new Map(progress.returns.map(row => [row.allocationId, row]));
+  const picked = new Map(progress.pickups.map(row => [row.sourceAllocationId, row]));
+  const consumptions = progress.consumptions;
+  if (consumptions !== undefined && (!Array.isArray(consumptions) || consumptions.some(row => !row
+    || !known(row.itemGroupId) || !Number.isSafeInteger(row.quantity) || row.quantity <= 0
+    || !linked(row.orderLineId,row.allocationId,row.quantity) || returned.has(row.allocationId)
+    || picked.has(row.allocationId)
+    || order.allocations !== undefined && allocations.get(row.allocationId)?.status !== "consumed")
+    || new Set(consumptions.map(row => row.allocationId)).size !== consumptions.length)) return;
   const currentQuantity = ({ sourceAllocationId, quantity, pendingReturnQuantity: pending }: WaitlistOrderProgress["pickups"][number]) => {
     if (pending === undefined) return true;
     if (!Number.isSafeInteger(pending) || pending < 0 || pending > quantity) return false;
@@ -56,22 +63,50 @@ export function waitlistOrderHandovers(source: WaitlistOrderSource | undefined,
     return order.allocations === undefined || (pending === 0 ? source?.status === "returned"
       : source?.status === "picked_up" && source.quantity === pending);
   };
-  if (returned.size !== progress.returns.length || new Set(progress.pickups.map(row => row.sourceAllocationId)).size !== progress.pickups.length
+  if (returned.size !== progress.returns.length || picked.size !== progress.pickups.length
     || new Set(progress.warehouseReceipts.map(row => row.receiptId)).size !== progress.warehouseReceipts.length
     || progress.pickups.some(row => !linked(row.orderLineId,row.sourceAllocationId) || !currentQuantity(row)
     || !valid(row.quantity,row.pickedUpAt) || !(Date.parse(row.pickedUpAt) <= Date.parse(row.recordedAt) && Date.parse(row.recordedAt) <= at))
     || progress.returns.some(row => !linked(row.orderLineId,row.allocationId,row.quantity) || !linked(row.orderLineId,row.sourceAllocationId)
+      || order.allocations !== undefined && allocations.get(row.allocationId)?.status !== "returned"
       || !valid(row.quantity,row.returnedAt))) return;
+  const received = new Set<string>();
+  const receivedByPickup = new Map<string, number>();
+  let complete = progress.evidenceComplete && (!order.allocations
+    || order.allocations.filter(row => row.status === "consumed").length === (consumptions?.length ?? 0));
   for (const row of progress.warehouseReceipts) {
     if (!valid(row.quantity,row.receivedAt) || !known(row.itemGroupId)) return;
-    if (!row.allocation) continue; // 旧原件可独立证明仓库实收，不能据此认领某一订单行。
+    if (!row.allocation) { complete = false; continue; } // 旧件只证明实收，不能认领某一订单行。
     const { orderLineId, allocationId } = row.allocation, part = returned.get(allocationId);
-    if (!linked(orderLineId,allocationId,row.quantity) || part && (part.orderLineId !== orderLineId || part.quantity !== row.quantity
+    if (!linked(orderLineId,allocationId,row.quantity) || received.has(allocationId)
+      || order.allocations !== undefined && allocations.get(allocationId)?.status !== "returned"
+      || part && (part.orderLineId !== orderLineId || part.quantity !== row.quantity
       || part.itemGroupId !== undefined && part.itemGroupId !== row.itemGroupId || Date.parse(part.returnedAt) > Date.parse(row.receivedAt))) return;
+    received.add(allocationId);
+    // 拆分交回沿原领取号；整单交回可以只有原分配实收。两种情形均只计实收一次。
+    const sourceId = part?.sourceAllocationId ?? allocationId;
+    const pickup = picked.get(sourceId);
+    if (!pickup || pickup.orderLineId !== orderLineId || pickup.itemGroupId !== row.itemGroupId
+      || (part ? part.itemGroupId !== row.itemGroupId || Date.parse(part.returnedAt) < Date.parse(pickup.pickedUpAt)
+        || allocationId !== sourceId && picked.has(allocationId) : Date.parse(row.receivedAt) < Date.parse(pickup.recordedAt))) {
+      complete = false;
+      continue;
+    }
+    const total = (receivedByPickup.get(sourceId) ?? 0) + row.quantity;
+    if (!Number.isSafeInteger(total) || total > pickup.quantity) complete = false;
+    receivedByPickup.set(sourceId, total);
   }
-  return { ...progress, evidenceComplete: progress.evidenceComplete && progress.pickups.every(row => known(row.itemGroupId))
-      && progress.returns.every(row => known(row.itemGroupId)) && progress.warehouseReceipts.every(row => !!row.allocation),
-    pickups: progress.pickups.map(row => ({ ...row, itemLabel: label(row.orderLineId,row.itemGroupId) })),
+  // 换机或分批交回后订单号和业务状态可能完全不变。反向核每份已交接分配，不能只验证旧快照里已有的行。
+  if (progress.evidenceComplete && order.allocations?.some(row =>
+    row.status === "picked_up" && !picked.has(row.id) || row.status === "returned" && !received.has(row.id))) return;
+  // 只验证原服务端余量，绝不从不完整的旧快照补算“已还清”。换入和换出即使同一行也分开核。
+  complete = complete && progress.returns.every(row => received.has(row.allocationId))
+    && progress.pickups.every(row => known(row.itemGroupId) && row.pendingReturnQuantity !== undefined
+      && (receivedByPickup.get(row.sourceAllocationId) ?? 0) + row.pendingReturnQuantity === row.quantity);
+  return { ...progress, evidenceComplete: complete,
+    consumptions: consumptions?.map(row => ({ ...row, itemLabel: label(row.orderLineId,row.itemGroupId) })),
+    pickups: progress.pickups.map(({pendingReturnQuantity,...row}) => ({ ...row, ...(complete ? {pendingReturnQuantity} : {}),
+      itemLabel: label(row.orderLineId,row.itemGroupId) })),
     returns: progress.returns.map(row => ({ ...row, itemLabel: label(row.orderLineId,row.itemGroupId) })),
     warehouseReceipts: progress.warehouseReceipts.map(row => ({ ...row, itemLabel: label(row.allocation?.orderLineId,row.itemGroupId) })) };
 }

@@ -1,6 +1,7 @@
 /** 本人候补原单的当前履约投影。只读原交付、分批归还和仓库实收，不从计划时刻、配货或结算推定取还。
  * 调用方先核完整候补成交来源；此处仍按原客户、租户和空间读取，不提供写入或恢复许可。 */
 import { ForbiddenException, NotFoundException } from "@nestjs/common";
+import { createHash } from "node:crypto";
 import { sqltag as sql } from "@prisma/client/runtime/library";
 import { z } from "zod";
 import { allocationPickupReceiptSchema } from "./allocation-pickup-evidence";
@@ -247,12 +248,36 @@ export async function waitOrderProgress(tx: WaitTx, actor: WaitActor, orderId: s
   // 成交数量和已生效的撤行分别核对，后续归还不能代替原撤行记录。
   const changes = await readWaitReductions(tx, actor, [orderId], new Date(result.observedAt));
   if (changes) result.reductions = changes.get(orderId) ?? [];
-  else result.evidenceComplete = false;
+  else {
+    result.evidenceComplete = false;
+    for (const part of result.pickups) delete part.pendingReturnQuantity;
+  }
   if (result.cancelledAt) {
     const cancellations = await readWaitCancellations(tx, actor, [{ orderId, customerId: actor.actorId, cancelledAt: new Date(result.cancelledAt) }]);
     result.cancellation = cancellations.get(orderId) ?? "unknown";
   }
   return result;
+}
+
+type Consumption=NonNullable<WaitlistOrderProgress["consumptions"]>[number];
+// consumeStockForOrder 按同单型号和地点合并扣减，旧出库不写 sourceOrderId。
+// 反核原幂等键、完整请求与数量守恒，不能把同型号另一行、养护领用或今天的库存模式作为历史凭据。
+async function consumedStock(tx:WaitTx,{tenantId,workspaceId}:WaitScope,orderId:string,
+  pools:ReadonlyMap<string,{itemGroupId:string;locationId:string;quantity:number}>) {
+  const operationId="consume:"+orderId;
+  // 按原操作读取整笔出库。若只按现存分配的键过滤，丢掉一个型号的全部分配后仍会误报齐全。
+  const rows=await tx.rentalStockLedgerEntry.findMany({where:{tenantId,workspaceId,operationId,entryKind:"out"},take:pools.size+1,
+    select:{idempotencyKey:true,requestFingerprint:true,operationType:true,sourceOrderId:true,itemGroupId:true,locationId:true,
+      quantityDelta:true,onHandBefore:true,onHandAfter:true,maintenanceDelta:true}});
+  return rows.length===pools.size && rows.every(row=>{
+    const pool=pools.get(row.idempotencyKey);
+    if (!pool || row.operationType!=="consume" || row.sourceOrderId!==null && row.sourceOrderId!==orderId
+      || pool.itemGroupId!==row.itemGroupId || pool.locationId!==row.locationId || pool.quantity!==-row.quantityDelta
+      || row.maintenanceDelta!==0 || row.onHandAfter<0 || row.onHandBefore-row.onHandAfter!==pool.quantity) return false;
+    // 保留原仓储的字段顺序，这不是按字段名排序的业务操作摘要。
+    const {itemGroupId,locationId,quantity}=pool;
+    return row.requestFingerprint===createHash("sha256").update(JSON.stringify({operationId,itemGroupId,locationId,quantity})).digest("hex");
+  });
 }
 
 /** 只在候补本人或周期协议已核客户、订单和范围后，在同一读快照内调用。没有任何写入或跨域授权。 */
@@ -265,8 +290,8 @@ export async function orderHandovers(tx:WaitTx,{ tenantId, workspaceId }:WaitSco
     allocations: { take: limit + 1, orderBy: { id: "asc" }, select: {
       id: true, orderLineId: true, itemGroupId: true, assetId: true, quantity: true, status: true, metadata: true,
       orderLine: { select: { orderId: true } }, itemGroup: { select: { tenantId: true, workspaceId: true } } } },
-    reservations: { where: { tenantId, workspaceId, releasedQuantity: { gt: 0 } }, take: limit + 1, orderBy: { id: "asc" },
-      select: { id: true, orderLineId: true, itemGroupId: true, quantity: true, releasedQuantity: true } },
+    reservations: { where: { tenantId, workspaceId }, take: limit + 1, orderBy: { id: "asc" },
+      select: { id: true, orderLineId: true, itemGroupId: true, locationId:true, status:true, quantity: true, releasedQuantity: true } },
     stockDispositions: { where: { tenantId, workspaceId }, take: limit + 1, orderBy: [{ receivedAt: "asc" }, { id: "asc" }],
       select: { id: true, itemGroupId: true, assetId: true, quantity: true, receivedAt: true, createdAt: true, returnBatchKey: true, dedupeKey: true } }
   } });
@@ -287,14 +312,47 @@ export async function orderHandovers(tx:WaitTx,{ tenantId, workspaceId }:WaitSco
   // 分批拆分继承同一领取凭据，只列一次原领取。归还凭据则精确绑定本批拆出的数量。
   const pickups = new Map<string, { hash: string; allocated: number; value: WaitlistOrderProgress["pickups"][number] }>();
   const conflicted = new Set<string>();
-  const whole = new Map<string, number>();
+  const whole = new Map<string, { recordedAt: number; exchangeId: string | null }>();
   const sources = new Map(order.allocations.slice(0, limit).map(allocation => [allocation.id, allocation]));
   const warehouse = new Map(order.stockDispositions.slice(0, limit).map(row => [row.dedupeKey, row]));
+  const reservations = new Map(order.reservations.map(r => [r.id, r]));
+  // 旧整单分配可能没有预占号，部分归还只给新拆出的行补号。沿原行和实际型号核唯一预占，
+  // 未释放行也参与判重，不能先滤掉它们再把另一份预占认成唯一。显式错号不允许回退。
+  type Reservation = typeof order.reservations[number];
+  const lineKey = (line:string,item:string) => JSON.stringify([line,item]);
+  const unique = new Map<string,Reservation | null>();
+  if (bounded) for (const r of order.reservations) {
+    const key = lineKey(r.orderLineId,r.itemGroupId);
+    unique.set(key,unique.has(key) ? null : r);
+  }
+  const allocationReservations = new Map<string,Reservation>();
+  const inUse = new Map<string,number>();
+  for (const part of sources.values()) {
+    if (!part.itemGroupId || part.orderLine.orderId !== orderId) continue;
+    const metadata = isObject(part.metadata) ? part.metadata : undefined;
+    if (part.metadata !== null && !metadata) continue;
+    const key = metadata?.reservationId;
+    const r = key === undefined ? unique.get(lineKey(part.orderLineId,part.itemGroupId))
+      : typeof key === "string" && reservations.get(key);
+    if (!r || r.orderLineId !== part.orderLineId || r.itemGroupId !== part.itemGroupId
+      || r.quantity <= 0 || r.releasedQuantity < 0 || r.releasedQuantity > r.quantity
+      || metadata?.locationId !== undefined && metadata.locationId !== r.locationId) continue;
+    allocationReservations.set(part.id,r);
+    if (part.status === "picked_up") inUse.set(r.id,(inUse.get(r.id) ?? 0) + part.quantity);
+  }
+  // 预占可能在取货前因撤行部分释放。只核尚未释放的实物，不把已释放量一概当作已归还。
+  if (order.reservations.some(r => r.status === "FULFILLED"
+    ? r.quantity - r.releasedQuantity !== (inUse.get(r.id) ?? 0) : inUse.has(r.id))) result.evidenceComplete = false;
+  const consumed:Consumption[]=[], used=new Map<string,number>();
+  const pools=new Map<string,{itemGroupId:string;locationId:string;quantity:number}>();
+  const consumptionCount=order.allocations.filter(a=>a.status==="consumed").length;
   for (const allocation of order.allocations.slice(0, limit)) {
     const metadata = isObject(allocation.metadata) ? allocation.metadata : undefined;
     const pickup = allocationPickupReceiptSchema.safeParse(metadata?.pickupReceipt);
     const source = pickup.success ? sources.get(pickup.data.sourceAllocationId) : undefined;
     const sourceMetadata = source && isObject(source.metadata) ? source.metadata : undefined;
+    const reservation = allocationReservations.get(allocation.id);
+    if (!reservation && (allocation.status === "picked_up" || allocation.status === "returned")) result.evidenceComplete = false;
     const originalPickup = allocationPickupReceiptSchema.safeParse(sourceMetadata?.pickupReceipt);
     const coherentPickup = pickup.success && !!source && source.orderLine.orderId === orderId
       && (source.status === "picked_up" || source.status === "returned")
@@ -302,7 +360,7 @@ export async function orderHandovers(tx:WaitTx,{ tenantId, workspaceId }:WaitSco
       && source.orderLineId === allocation.orderLineId && originalPickup.success && originalPickup.data.sourceAllocationId === source.id
       && source.itemGroupId === allocation.itemGroupId && source.assetId === allocation.assetId
       && (source.id === allocation.id || (!source.assetId && !!source.itemGroupId
-        && typeof sourceMetadata?.reservationId === "string" && sourceMetadata.reservationId === metadata?.reservationId))
+        && !!reservation && allocationReservations.get(source.id)?.id === reservation.id))
       && requestFingerprint(pickup.data) === requestFingerprint(originalPickup.data);
     if (allocation.orderLine.orderId !== orderId || !Number.isSafeInteger(allocation.quantity) || allocation.quantity <= 0) {
       result.evidenceComplete = false;
@@ -312,6 +370,20 @@ export async function orderHandovers(tx:WaitTx,{ tenantId, workspaceId }:WaitSco
     const item = allocation.itemGroup?.tenantId === tenantId && allocation.itemGroup.workspaceId === workspaceId
       && allocation.itemGroupId && waitId.safeParse(allocation.itemGroupId).data === allocation.itemGroupId
       ? { itemGroupId: allocation.itemGroupId } : {};
+    if (allocation.status==="consumed") {
+      const r=reservation;
+      if (!r || !item.itemGroupId || allocation.assetId!==null || r.itemGroupId!==item.itemGroupId
+        || r.orderLineId!==allocation.orderLineId || r.status!=="RELEASED" || r.quantity!==r.releasedQuantity
+        || metadata?.pickupReceipt!==undefined || metadata?.returnReceipt!==undefined
+        || metadata?.locationId!==undefined && metadata.locationId!==r.locationId) continue;
+      const {itemGroupId,locationId}=r, key=`consume:${orderId}:${itemGroupId}:${locationId}`;
+      const pool=pools.get(key), quantity=(used.get(r.id) ?? 0)+allocation.quantity;
+      if (quantity>r.quantity || pool && (pool.itemGroupId!==itemGroupId || pool.locationId!==locationId)) continue;
+      used.set(r.id,quantity);
+      pools.set(key,{itemGroupId,locationId,quantity:(pool?.quantity ?? 0)+allocation.quantity});
+      consumed.push({allocationId:allocation.id,orderLineId:r.orderLineId,itemGroupId,quantity:allocation.quantity});
+      continue;
+    }
     if (pickup.success && coherentPickup && pickup.data.orderLineId === allocation.orderLineId && pickup.data.quantity >= allocation.quantity
       && Date.parse(pickup.data.pickedUpAt) >= order.createdAt.getTime() && Date.parse(pickup.data.recordedAt) <= cutoff) {
       const { batchId, sourceAllocationId, orderLineId, quantity, pickedUpAt, recordedAt } = pickup.data;
@@ -319,7 +391,7 @@ export async function orderHandovers(tx:WaitTx,{ tenantId, workspaceId }:WaitSco
       const previous = pickups.get(key), allocated = (previous?.allocated ?? 0) + allocation.quantity;
       if (previous && previous.hash !== digest || allocated > quantity) { conflicted.add(key); result.evidenceComplete = false; }
       else pickups.set(key, { hash: digest, allocated, value: { batchId, sourceAllocationId, orderLineId, ...item, quantity, pickedUpAt, recordedAt } });
-    } else if (metadata?.pickupReceipt !== undefined || ["picked_up", "returned", "consumed"].includes(allocation.status)) {
+    } else if (metadata?.pickupReceipt !== undefined || ["picked_up", "returned"].includes(allocation.status)) {
       result.evidenceComplete = false;
     }
     const receipt = returned.safeParse(metadata?.returnReceipt);
@@ -334,8 +406,7 @@ export async function orderHandovers(tx:WaitTx,{ tenantId, workspaceId }:WaitSco
       && Date.parse(receipt.data.returnedAt) <= cutoff) {
       // 只把同批、同预占和同一拆分对应的仓库原件算入完整性。缺仓库原件仍可单列已核归还，
       // 不从实收时间反推客户交接，也不能拿另一行相同数量的实收补齐。
-      const stock = typeof metadata?.reservationId === "string"
-        ? warehouse.get(`${receipt.data.batchId}:${metadata.reservationId}:${allocation.id}`) : undefined;
+      const stock = reservation && warehouse.get(`${receipt.data.batchId}:${reservation.id}:${allocation.id}`);
       if (!stock || stock.returnBatchKey !== receipt.data.batchId || stock.itemGroupId !== allocation.itemGroupId
         || stock.assetId !== allocation.assetId || stock.quantity !== allocation.quantity
         || stock.receivedAt.getTime() < Date.parse(receipt.data.returnedAt)) result.evidenceComplete = false;
@@ -344,9 +415,18 @@ export async function orderHandovers(tx:WaitTx,{ tenantId, workspaceId }:WaitSco
     } else if (allocation.status === "returned" && metadata?.returnReceipt === undefined && coherentPickup && pickup.success
       && pickup.data.sourceAllocationId === allocation.id && (order.status === "SETTLING" || order.status === "COMPLETED")) {
       // finishReturn 不写分批交回时刻。这里只标出必须由整单实收原件证明的余量，不生成客户交回记录。
-      whole.set(allocation.id, Date.parse(pickup.data.recordedAt));
+      whole.set(allocation.id, { recordedAt: Date.parse(pickup.data.recordedAt),
+        exchangeId: pickup.data.basis === "exchange" ? pickup.data.batchId : null });
     } else if (metadata?.returnReceipt !== undefined || allocation.status === "returned"
       || pickup.success && pickup.data.sourceAllocationId !== allocation.id) result.evidenceComplete = false;
+  }
+  if (consumptionCount || result.evidenceComplete) {
+    if (!bounded || consumptionCount!==consumed.length || order.allocations.some(a=> {
+      const held=allocationReservations.get(a.id);
+      return held && used.has(held.id) && (a.status==="returned" || a.status==="picked_up");
+    })
+      || !await consumedStock(tx,{tenantId,workspaceId},orderId,pools)) result.evidenceComplete=false;
+    else if (consumptionCount) result.consumptions=consumed;
   }
   // 原领取数量 = 当前原分配余量 + 该分配拆出的全部归还量。少行或有界读取截断不能标为完整。
   for (const { allocated, value } of pickups.values()) if (allocated !== value.quantity) result.evidenceComplete = false;
@@ -355,15 +435,13 @@ export async function orderHandovers(tx:WaitTx,{ tenantId, workspaceId }:WaitSco
   result.returns = result.returns.filter(receipt => !conflicted.has(JSON.stringify([receipt.sourceAllocationId, receipt.orderLineId])))
     .sort((a, b) => Date.parse(a.returnedAt) - Date.parse(b.returnedAt) || a.allocationId.localeCompare(b.allocationId));
   // 按 recordReturnDispositions 的原键反查，批号可带冒号。不同拆分或两次换机即使同型号、同数量也不能互认。
-  const reservations = new Map(order.reservations.map(r => [r.id, r]));
   const byPart = new Map<string, typeof order.allocations[number] | null>();
   const quantityByReservation = new Map<string, number>();
   if (bounded) {
     for (const part of order.allocations) {
-      if (part.status !== "returned" || part.orderLine.orderId !== orderId || !isObject(part.metadata)
-        || typeof part.metadata.reservationId !== "string") continue;
-      const r = reservations.get(part.metadata.reservationId);
-      if (!r || r.orderLineId !== part.orderLineId || r.itemGroupId !== part.itemGroupId || r.releasedQuantity > r.quantity
+      if (part.status !== "returned") continue;
+      const r = allocationReservations.get(part.id);
+      if (!r || r.releasedQuantity > r.quantity
         || !Number.isSafeInteger(part.quantity) || part.quantity <= 0) continue;
       const suffix = r.id + ":" + part.id;
       byPart.set(suffix, byPart.has(suffix) ? null : part);
@@ -384,17 +462,18 @@ export async function orderHandovers(tx:WaitTx,{ tenantId, workspaceId }:WaitSco
   const receivedBySource = new Map<string, number>();
   // 免检走原订单规则和交接批号；有检查时只认同单、无拆分明细的归还检查。
   // 分批缺收据不能仅凭后来关单补成整单，换出也不能借另一件的检查。
-  const fullReceipts = new Set(bounded && whole.size ? (await tx.$queryRaw<{id:string}[]>(sql`
-    SELECT d.id FROM rental_stock_dispositions d
+  const fullReceipts = new Map(bounded && whole.size ? (await tx.$queryRaw<{id:string; inspected:boolean; exchangeId:string|null}[]>(sql`
+    SELECT d.id,d."inspectionId" IS NOT NULL AS inspected,i.results#>>'{__r1InspectionMeta,exchangeId}' AS "exchangeId"
+    FROM rental_stock_dispositions d
     JOIN rental_orders o ON o."tenantId"=d."tenantId" AND o."workspaceId"=d."workspaceId" AND o.id=d."orderId"
     LEFT JOIN rental_inspection_records i ON i."tenantId"=d."tenantId" AND i."workspaceId"=d."workspaceId"
       AND i."orderId"=d."orderId" AND i.id=d."inspectionId" AND i.stage='return'
     WHERE d."tenantId"=${tenantId} AND d."workspaceId"=${workspaceId} AND d."orderId"=${orderId} AND o."customerId"=${customerId}
-      AND d."returnBatchKey" NOT LIKE 'exchange:%' AND (
+      AND (
         (d."inspectionId" IS NULL AND d."returnBatchKey" ~ '^handover-return_[0-9a-f]{8}$'
           AND o."ruleSnapshot"#>'{fulfillment,returnInspectionRequired}'='false'::jsonb)
-        OR (i."createdAt" BETWEEN o."createdAt" AND d."receivedAt" AND i.results#>'{__r1InspectionMeta,returnedItems}'='[]'::jsonb
-          AND i.results#>>'{__r1InspectionMeta,exchangeId}' IS NULL))`)).map(row=>row.id) : []);
+        OR (i."createdAt" BETWEEN o."createdAt" AND d."receivedAt" AND i.results#>'{__r1InspectionMeta,returnedItems}'='[]'::jsonb))`))
+    .map(row=>[row.id,row] as const) : []);
   // 仓库实收不是客户归还或结算完成；整单/分批实收均保留自己的原数量和时点。
   for (const receipt of order.stockDispositions.slice(0, limit)) {
     const receivedAt = instant(receipt.receivedAt);
@@ -404,14 +483,15 @@ export async function orderHandovers(tx:WaitTx,{ tenantId, workspaceId }:WaitSco
       continue;
     }
     const part = byPart.get(suffixOf(receipt));
-    const metadata = part && isObject(part.metadata) ? part.metadata : undefined;
-    const r = typeof metadata?.reservationId === "string" && reservations.get(metadata.reservationId);
+    const r = part && allocationReservations.get(part.id);
     const handover = part && byReturn.get(part.id);
+    // 换入件整单归还仍使用该次换货的检查模板。换出件的检查有 returnedItems，不能替代这里的整单实收。
+    const pickup = part && whole.get(part.id), full = fullReceipts.get(receipt.id);
     // 取货前撤行也会释放预占，不能据此虚增实收量。逐份原处置才是数量凭据，累计不得超过已释放量。
     const linked = part && r && (quantityByReservation.get(r.id) ?? Infinity) <= r.releasedQuantity
       && part.itemGroupId === receipt.itemGroupId && part.assetId === receipt.assetId && part.quantity === receipt.quantity
       && (handover ? handover.batchId === receipt.returnBatchKey && Date.parse(handover.returnedAt) <= receipt.receivedAt.getTime()
-        : fullReceipts.has(receipt.id) && (whole.get(part.id) ?? Infinity) <= receipt.receivedAt.getTime());
+        : full && pickup && (!full.inspected || full.exchangeId === pickup.exchangeId) && pickup.recordedAt <= receipt.receivedAt.getTime());
     if (linked) {
       const sourceId = handover?.sourceAllocationId ?? part.id;
       receivedBySource.set(sourceId, (receivedBySource.get(sourceId) ?? 0) + receipt.quantity);

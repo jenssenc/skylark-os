@@ -199,6 +199,17 @@ export interface RentalCycleSettlement {
     payable:number; outstanding:number|null; excess:number|null; feeReviewPending:boolean|null;
     cancelledAt?:string; completedAt?:string;
     cancellation?:{fee:number; unperformedReduction:number};
+    /** 逐项核对原单。null 表示缺原件；已进入而未出账的期次只是核对入口，不授予新出账权。 */
+    checks?: {
+      unbilledPeriods:number[]|null;
+      returnsPending:boolean|null;
+      originalServicesPending:boolean|null;
+      usage:"recorded"|"incomplete"|"not_applicable";
+      securityPending:boolean|null;
+    };
+    /** 原报价服务的审核和费用核减，不是退款流水。缺少原执行或裁定依据时为 null，实际收退仍查 transactions。 */
+    serviceReviews?:Array<{occurrenceId:string;status:"pending"|"approved"|"rejected";
+      reduction?:number;reviewedAt?:string}>|null;
   };
   /** 已出账期的剩余租金、其中已到期、其中已逾期。待核不表示没有欠款。 */
   billedUnpaid: number | null;
@@ -233,6 +244,7 @@ export interface RentalCycleProgress {
   changesComplete:boolean;
   /** 分次归还不重复领取，同日换出、换入也分列。无原件时不能从空列表推断已经交清。 */
   handovers:{pickups:Array<{orderLineId:string;itemGroupId?:string;quantity:number;pendingReturnQuantity?:number;pickedUpAt:string}>;
+    consumptions?:Array<{orderLineId:string;itemGroupId:string;quantity:number}>;
     returns:Array<{orderLineId:string;itemGroupId?:string;quantity:number;returnedAt:string}>;
     warehouseReceipts:Array<{itemGroupId:string;quantity:number;receivedAt:string}>;evidenceComplete:boolean};
 }

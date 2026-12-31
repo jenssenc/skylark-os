@@ -13,7 +13,7 @@ import { EnterpriseOrderReaderService } from "./postgres-enterprise-orders";
 import type { RentalEnterpriseCycleBillPage, RentalEnterpriseCycleBillQuery } from "./recurring-rental";
 import type { RentalCycleBillPage, RentalStaffCycleBillQuery, RentalCycleCorrectInput } from "./recurring-rental";
 import { prepareCycleRenewal } from "./postgres-recurring-renewal";
-import { cycleProgress } from "./postgres-recurring-progress";
+import { cycleIssueState, cycleProgress } from "./postgres-recurring-progress";
 import type { RentalCycleRenewalInput, RentalCycleRenewalQuery } from "./recurring-rental";
 import { sumMoney } from "./money";
 import { CycleStore, cycleKey, cycleConflict, cycleRejected, checkCyclePlan, cycleSummary, type AgreementRow } from "./postgres-recurring-rental";
@@ -434,11 +434,11 @@ export class RecurringRentalApplication {
       });
       if (financial) {
         view.settlement=cycleSettlement(state,view.bills,at);
-        if (state.ending) view.settlement.closeout=await cycleCloseout(tx,actor,row,state,at);
+        if (state.ending) view.settlement.closeout=await cycleCloseout(tx,actor,row,state,at,view.progress);
       }
       const next=state.periods[state.issued.length];
-      if (next && (!row.plan.enterprisePayer || state.creditSettlement!==undefined) && Date.parse(next.issueAt)<=at.getTime() && cycleAllowed(actor,CYCLE_BILL)
-        && state.review!=="original_changed" && state.review!=="original_cancelled") view.nextIssue=next.sequence;
+      if (next && (!row.plan.enterprisePayer || state.creditSettlement!==undefined) && cycleAllowed(actor,CYCLE_BILL)
+        && cycleIssueState(state,next,at)==="due") view.nextIssue=next.sequence;
       view.reminders=cycleReminders(state,view);
       return view;
     });
@@ -451,10 +451,10 @@ export class RecurringRentalApplication {
       if (prior) return prior;
       const row=await this.store.get(tx,actor,input.agreementId,input);
       const state=await cycleBilling(tx,this.store,actor,row,true);
-      if (state.review==="original_changed" || state.review==="original_cancelled"
-        || row.plan.enterprisePayer && state.creditSettlement===undefined) throw cycleConflict();
+      if (row.plan.enterprisePayer && state.creditSettlement===undefined) throw cycleConflict();
       const at=await cycleClock(tx), p=state.periods[state.issued.length];
-      if (!p || p.sequence!==input.sequence || Date.parse(p.issueAt)>at.getTime()) throw new ConflictException("未到出账时点或期次已变化");
+      if (!p || p.sequence!==input.sequence || cycleIssueState(state,p,at)!=="due")
+        throw new ConflictException("未到出账时点或原单与期次需重新核对");
       const id=randomUUID(), revision=row.revision+1;
       return this.store.record(tx,actor,request,{state:"committed",action:"issue",operationId:input.operationId,
         agreementId:row.id,revision,planHash:row.planHash,orderId:state.orderId,sequence:p.sequence,billId:id,occurredAt:at.toISOString()},
