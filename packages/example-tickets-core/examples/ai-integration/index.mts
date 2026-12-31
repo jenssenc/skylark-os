@@ -6,4 +6,6 @@ export { TicketsAiHttpModule, TICKETS_AI_HTTP, createTicketsAiHttpContribution, 
 export { TICKETS_AI_DIAGNOSTIC_OPERATIONS } from './tickets-diagnostics.mjs';
 export { createTicketsAiContribution, TICKETS_READ_INPUTS, TICKETS_READ_RESPONSES, TICKETS_READ_TOOLS, readTicketsCapability,
   ticketsReadCollaborationContract, type TicketsReadAction, type TicketsAiReadRequests } from './tickets-collaboration.mjs';
+export { createTicketsCollaborationBasisReader, createTicketsReadCollaborationSources, TicketsCollaborationBasisSchema,
+  type TicketsCollaborationBasis, type TicketsCollaborationOriginalSources } from './tickets-collaboration-sources.mjs';
 export type { TicketsTransactionHost } from './tickets-start.mjs';
