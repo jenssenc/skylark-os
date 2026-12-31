@@ -17,6 +17,7 @@ import { composePlatformCorePackagePreflight } from "../core-package-preflight/a
 import type { PlatformCoreTransaction, PlatformCoreUsers } from "../ports";
 import type { CorePackagePublicationAudit } from "../core-package-audit";
 import { createCorePackagePreparationBundle } from "./bundle";
+import type { CorePackageDeploymentMaterialsSource, CorePackageDeploymentReview } from "./deployment-ports";
 import {
   CorePackagePreparationRequestSchema, CorePackagePrepareRequestSchema, CorePackagePreparationQuerySchema,
   CorePackagePreparationRecordSchema,
@@ -54,12 +55,14 @@ export function composePlatformCorePackagePreparation<Tx extends PlatformCoreTra
   deployment?: CorePackageDeploymentSource;
   artifacts?: CorePackageArtifactSource;
   materials?: CorePackagePreparationMaterialsSource;
+  deploymentMaterials?: CorePackageDeploymentMaterialsSource;
   store?: CorePackagePreparationStore;
   legacyApiRoutes?: CorePackageLegacyApiRoutes;
   now?: () => number;
 }): CorePackagePreparationApplication & { deploymentSourceGuard: CorePackageDeploymentSourceGuard } {
   const principals = new PlatformPrincipalAuthority<Tx>(input.users, input.now ?? Date.now, input.users.currentIdentity);
   const legacyApiRoutes = structuredClone(input.legacyApiRoutes ?? {});
+  const readMaterials = input.deploymentMaterials?.read.bind(input.deploymentMaterials);
 
   async function build(request: CorePackagePreparationRequest): Promise<CorePackagePreparationUnavailable
     | { status: "ready"; bundle: CorePackagePreparationBundle; snapshot: NonNullable<Snapshot>;
@@ -131,8 +134,9 @@ export function composePlatformCorePackagePreparation<Tx extends PlatformCoreTra
 
   return {
     deploymentSourceGuard: {
-      async withAccess(sha256, dispatch) {
+      async withAccess(sha256, dispatch, selection) {
         const query = CorePackagePreparationQuerySchema.parse({ sha256 });
+        const principal = identityReference();
         const original = await locked(async () => {
           if (!input.store) throw new CoreAccessError("core_unavailable", "缺少原候选存储，不能派发部署");
           const result = input.store.read(query.sha256);
@@ -145,7 +149,12 @@ export function composePlatformCorePackagePreparation<Tx extends PlatformCoreTra
         if (built.status !== "ready") throw new CoreAccessError("core_unavailable", "当前候选或来源不满足部署前置，请保留原运行组合");
         if (built.bundle.sha256 !== query.sha256 || !isDeepStrictEqual(built.bundle.plan, original.plan))
           throw new CoreAccessError("revision_conflict", "原候选或私有来源已变化，不能使用旧准备结果部署");
+        if (!isDeepStrictEqual(principal, built.principal)) throw new CoreAccessError("denied", "部署原主体或会话已变化");
+        if (readMaterials && !selection) throw new CoreAccessError("denied", "核对目标材料须提供原批准引用");
+        const evidence = await readMaterials?.(structuredClone(original), built.bundle.artifact);
+        if (readMaterials && !evidence) throw new CoreAccessError("core_unavailable", "未取得原候选部署材料");
         return locked(async (transaction, revalidate) => {
+          let review: CorePackageDeploymentReview | undefined;
           const check = async () => {
             if (!isDeepStrictEqual(built.principal, identityReference())) throw new CoreAccessError("denied", "部署原主体或会话已变化");
             await revalidate();
@@ -154,11 +163,21 @@ export function composePlatformCorePackagePreparation<Tx extends PlatformCoreTra
             if (current.status !== "recorded" || !isDeepStrictEqual(current.record, original))
               throw new CoreAccessError("operation_conflict", "派发前原候选记录或文件已变化");
             await built.sourceLease?.revalidate(transaction);
+            if (evidence && selection) {
+              if (principal.tenantId !== "tenant_platform" || principal.audience !== "operator" || !principal.userId)
+                throw new CoreAccessError("denied", "部署材料核对缺少当前平台管理主体");
+              const next = await evidence.revalidate({ tenantId: principal.tenantId, userId: principal.userId }, selection.approvalReference);
+              if (next?.status !== "checked" || next.sha256 !== query.sha256
+                || selection.executorId !== undefined && next.targetId !== selection.executorId
+                || review && !isDeepStrictEqual(next, review))
+                throw new CoreAccessError("revision_conflict", "原部署目标、批准或材料已变化");
+              review = structuredClone(next);
+            }
           };
           await check();
           // 回调由原受权执行器供给，须自行核部署/许可、记录原派发并处理 unknown/恢复。
           // 此处不运行包代码、不切换实例、不自动重试；保持本地权限锁直到原派发返回。
-          return dispatch(structuredClone(original), transaction, check);
+          return dispatch(structuredClone(original), transaction, check, review && structuredClone(review));
         });
       }
     },

@@ -15,7 +15,8 @@ import { PLATFORM_SOURCE_WORKSPACES } from "@rental-os/core-contracts/platform-s
 import { createPostgresCoreDeploymentObservation, type CorePostgresDataPlan } from "@rental-os/core-host/postgres-deployment";
 import type { CoreHostSqlTransaction } from "@rental-os/core-host/postgres";
 import type { CorePackageDeploymentSource } from "./core-package-ports";
-import type { CorePackagePreparationMaterialsSource } from "./core-package-preparation";
+import type { CorePackageDeploymentMaterialsSource, CorePackagePreparationMaterialsSource } from "./core-package-preparation";
+import { createPublicDeploymentMaterials } from "./core-package-preparation/deployment-materials";
 import { inspectCorePackageArtifact } from "./core-package-preflight/application";
 import { readCorePackageOrdinaryFile } from "./core-package-preflight/archive-source";
 import { CorePackageArtifactSchema, type CorePackageArtifactSource } from "./core-package-preflight/ports";
@@ -61,7 +62,7 @@ export interface PlatformRuntimeEvidenceInput {
 }
 
 export function readPlatformRuntimeEvidence(input: PlatformRuntimeEvidenceInput): boolean {
-  return readRuntimeEvidence({ ...input, lock: CoreDeploymentLockSchema.parse(input.lock) }, false);
+  return readRuntimeEvidence({ ...input, lock: CoreDeploymentLockSchema.parse(input.lock) }, false) !== undefined;
 }
 
 export type PhasedPlatformRuntimeEvidenceInput = Omit<PlatformRuntimeEvidenceInput, "lock"> & {
@@ -75,7 +76,7 @@ export function readPhasedPlatformRuntimeEvidence(input: PhasedPlatformRuntimeEv
   const lock = CorePhasedMigrationLockSchema.parse(input.lock);
   if (lock.base.platform.versions.contract !== CORE_CONTRACT_VERSION || lock.base.platform.versions.node !== process.versions.node)
     throw new Error("分阶段锁的合同或 Node 与当前实际运行版本不一致");
-  return readRuntimeEvidence({ ...input, lock }, true);
+  return readRuntimeEvidence({ ...input, lock }, true) !== undefined;
 }
 
 export type ActivatedPlatformRuntimeEvidenceInput = Omit<PlatformRuntimeEvidenceInput, "lock"> & {
@@ -87,13 +88,14 @@ export function readActivatedPlatformRuntimeEvidence(input: ActivatedPlatformRun
   const lock = CoreCapabilityActivationLockSchema.parse(input.lock);
   if (lock.base.platform.versions.contract !== CORE_CONTRACT_VERSION || lock.base.platform.versions.node !== process.versions.node)
     throw new Error("存量启用锁的合同或 Node 与当前实际运行版本不一致");
-  return readRuntimeEvidence({ ...input, lock }, true);
+  return readRuntimeEvidence({ ...input, lock }, true) !== undefined;
 }
 
-function readRuntimeEvidence(input: PlatformRuntimeEvidenceInput | PhasedPlatformRuntimeEvidenceInput | ActivatedPlatformRuntimeEvidenceInput,
-  phased: boolean): boolean {
-  const { platformFiles: files, lock, runtimeDirectories, runtimeEntries, receiptFile, deploymentLockFile } = input;
-  const platform = lock.lockVersion === 1 ? lock.platform : lock.base.platform;
+type RuntimeInput = PlatformRuntimeEvidenceInput | PhasedPlatformRuntimeEvidenceInput | ActivatedPlatformRuntimeEvidenceInput;
+
+// 保留与实际入口一起核过的那份收据摘要，不能用稍后出现的文件证明源码目录已安装。
+function readRuntimeEvidence(input: RuntimeInput, phased: boolean): string | undefined {
+  const { platformFiles: files, lock, receiptFile, deploymentLockFile } = input;
   if (!isAbsolute(input.directory)) throw new Error("宿主运行证据须使用实际绝对部署目录");
   CorePackagePathSchema.parse(receiptFile); CorePackagePathSchema.parse(deploymentLockFile);
   const format = receiptFile === "platform-host.context.json" ? "platform-host-context-1"
@@ -112,7 +114,7 @@ function readRuntimeEvidence(input: PlatformRuntimeEvidenceInput | PhasedPlatfor
       throw new Error("宿主上下文须为有界普通文件");
     contextBytes = readFileSync(contextPath);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
     throw error;
   }
   if (contextBytes.length > 8 * 1024 * 1024) throw new Error("宿主上下文读取越限");
@@ -121,11 +123,7 @@ function readRuntimeEvidence(input: PlatformRuntimeEvidenceInput | PhasedPlatfor
     || lock.lockVersion === 2 && receiptFile !== "rental-host.context.json"
     || context.installation !== (lock.lockVersion === 3 ? "activate-capability" : "fresh-ai")))
     throw new Error("完整安装证据须来自对应版本的原宿主上下文");
-  const build = record(context.platformBuild), compiler = record(build.compiler), client = record(build.client);
-  const sourceLockBytes = files.get("package-lock.json"), schema = files.get("apps/platform-api/prisma/schema.prisma");
-  if (!sourceLockBytes || !schema) throw new Error("固定底座缺少原锁或公共 schema");
-  const sourceLock = record(JSON.parse(Buffer.from(sourceLockBytes).toString("utf8")));
-  const compilerLock = record(record(sourceLock.packages)["node_modules/typescript"]);
+  const platform = lock.lockVersion === 1 ? lock.platform : lock.base.platform;
   const capabilities = input.capabilities;
   if (capabilities) {
     if (phased || lock.lockVersion !== 1 || receiptFile !== "platform-host.context.json" || !lock.dataCapabilities?.length
@@ -139,6 +137,18 @@ function readRuntimeEvidence(input: PlatformRuntimeEvidenceInput | PhasedPlatfor
     if (!isDeepStrictEqual(context.dataCapabilities, lock.dataCapabilities.map(({ id, sha256 }) => ({ id, sha256 }))))
       throw new Error("运行上下文的选装能力与当前锁不一致");
   }
+  const { inventory, contextFiles } = checkRuntimeBuild(context, format, files, platform, capabilities);
+  return checkInstalledRuntime(input, root, context, contextBytes, inventory, contextFiles, phased);
+}
+
+/** 在用目录与尚未启动的交付归档共用原打包器的同源编译证据，实际字节各沿其原载体读取。 */
+function checkRuntimeBuild(context: Record<string, unknown>, format: string, files: PlatformRuntimeEvidenceInput["platformFiles"],
+  platform: CoreDeploymentLock["platform"], capabilities?: PlatformRuntimeEvidenceInput["capabilities"]) {
+  const build = record(context.platformBuild), compiler = record(build.compiler), client = record(build.client);
+  const sourceLockBytes = files.get("package-lock.json"), schema = files.get("apps/platform-api/prisma/schema.prisma");
+  if (!sourceLockBytes || !schema) throw new Error("固定底座缺少原锁或公共 schema");
+  const sourceLock = record(JSON.parse(Buffer.from(sourceLockBytes).toString("utf8")));
+  const compilerLock = record(record(sourceLock.packages)["node_modules/typescript"]);
   if (context.format !== format || !isDeepStrictEqual(build.release, platform)
     || build.sourceArchiveSha256 !== platform.sha256 || build.sourceLockSha256 !== digest(sourceLockBytes)
     || compiler.name !== "typescript" || compiler.version !== compilerLock.version
@@ -155,7 +165,7 @@ function readRuntimeEvidence(input: PlatformRuntimeEvidenceInput | PhasedPlatfor
         || !project.options || typeof project.options !== "object" || Array.isArray(project.options)
         || typeof project.inputsSha256 !== "string" || !/^[a-f0-9]{64}$/.test(project.inputsSha256);
     })) throw new Error("宿主编译项目不完整或顺序改变");
-  artifactsList(build.dependencies);
+  const dependencies = artifactsList(build.dependencies);
   const generated = artifactsList(build.generated), contextFiles = new Map(artifactsList(context.files)
     .map(item => [item.file, item.sha256]));
   if (generated.some(item => !serverWorkspaces.some(directory => item.file.startsWith(directory + "/"))
@@ -168,6 +178,12 @@ function readRuntimeEvidence(input: PlatformRuntimeEvidenceInput | PhasedPlatfor
     || !item.artifacts.some(file => file.file === "package.json")
     || item.artifacts.some(file => file.file !== "package.json" && !runtimeFile(file.file))))
     throw new Error("宿主编译产物缺失或含非运行材料");
+  return { inventory, contextFiles, dependencies, compiler, client, generated };
+}
+
+function checkInstalledRuntime(input: RuntimeInput, root: string, context: Record<string, unknown>, contextBytes: Buffer,
+  inventory: ReturnType<typeof checkRuntimeBuild>["inventory"], contextFiles: Map<string, string>, phased: boolean): string {
+  const { platformFiles: files, lock, runtimeDirectories, runtimeEntries, receiptFile, deploymentLockFile, capabilities } = input;
   if (runtimeDirectories.size !== serverWorkspaces.length || runtimeEntries.size !== serverWorkspaces.length)
     throw new Error("实际公共运行模块及入口集合与标准底座包不一致");
   for (const item of inventory) {
@@ -210,9 +226,10 @@ function readRuntimeEvidence(input: PlatformRuntimeEvidenceInput | PhasedPlatfor
       || /^\.env(?:\.|$)/i.test(part) && part !== ".env.example"))
       throw new Error("分阶段运行证据含非发行文件");
   }
+  const receiptSha256 = digest(contextBytes);
   const verified = readPackageArtifacts(root, [
     ...(phased || capabilities ? [...contextFiles].map(([file, sha256]) => ({ file, sha256 })) : [{ file: deploymentLockFile, sha256: deploymentSha }]),
-    { file: receiptFile, sha256: digest(contextBytes) }
+    { file: receiptFile, sha256: receiptSha256 }
   ], CORE_ARCHIVE_LIMITS.fileBytes, CORE_ARCHIVE_LIMITS.totalBytes);
   const actualLock = JSON.parse(Buffer.from(verified.files.get(deploymentLockFile)!).toString("utf8"));
   const lockSchema = lock.lockVersion === 3 ? CoreCapabilityActivationLockSchema
@@ -228,7 +245,46 @@ function readRuntimeEvidence(input: PlatformRuntimeEvidenceInput | PhasedPlatfor
       if (!actual || digest(actual) !== digest(bytes)) throw new Error("实际选装数据材料与固定包不一致");
     }
   }
-  return true;
+  return receiptSha256;
+}
+
+const publicReceipt = "platform-host.context.json";
+const publicLock = "apps/platform-api/prisma/core.deployment.lock.json";
+
+/** 交付包只读归档本身，不加载待部署的代码。恢复包与候选使用同一校验。 */
+function checkPublicHostArchive(archive: ReadonlyMap<string, Uint8Array>, platformFiles: PlatformRuntimeEvidenceInput["platformFiles"],
+  lock: CoreDeploymentLock, lockSha256: string) {
+  const receipt = archive.get(publicReceipt);
+  if (!receipt || receipt.length > 8 * 1024 * 1024) throw new Error("缺少有界的宿主编译收据");
+  const context = record(JSON.parse(Buffer.from(receipt).toString("utf8")));
+  const { generated, contextFiles, dependencies, compiler, client } = checkRuntimeBuild(context, "platform-host-context-1", platformFiles, lock.platform);
+  const clientDirectory = "apps/platform-api/generated/client", entry = "apps/platform-api/dist/main.js";
+  const schema = "apps/platform-api/prisma/schema.prisma";
+  const models = Buffer.from(platformFiles.get(schema)!).toString("utf8").match(/^\s*model\s+\w+\s*\{/gm)?.length;
+  if (context.host !== "platform" || context.entry !== entry || !models || context.corePackages || context.dataCapabilities
+    || !isDeepStrictEqual(record(context.runtime).clients, [clientDirectory])
+    || !isDeepStrictEqual(context.clients, [{ directory: clientDirectory, mode: "platform", models, schemaSha256: client.schemaSha256 }])
+    || !dependencies.some(item => item.file === "node_modules/typescript/lib/typescript.js" && item.sha256 === compiler.sha256)
+    || contextFiles.get(publicLock) !== lockSha256 || context.deploymentLockSha256 !== lockSha256
+    || !isDeepStrictEqual(CoreDeploymentLockSchema.parse(JSON.parse(Buffer.from(archive.get(publicLock)!).toString("utf8"))), lock))
+    throw new Error("宿主入口、编译器、Client 或部署锁不匹配");
+  if (archive.size !== contextFiles.size + 1 || contextFiles.has(publicReceipt)) throw new Error("运行归档文件集合不匹配");
+  const emitted = new Set(generated.map(item => item.file));
+  for (const [file, hash] of contextFiles) {
+    const bytes = archive.get(file);
+    if (!bytes || digest(bytes) !== hash || file.includes("/dist/") && !emitted.has(file))
+      throw new Error("运行包文件与编译收据不匹配");
+  }
+  for (const directory of serverWorkspaces) {
+    const main = directory === "apps/platform-api" ? entry : directory + "/dist/index.js";
+    if (!emitted.has(main) || !emitted.has(main.replace(/\.js$/, ".d.ts"))) throw new Error("缺少公共运行入口或声明");
+  }
+  for (const file of [...serverWorkspaces.map(directory => directory + "/package.json"), schema,
+    ...lock.platform.data.migrations.map(migration => "apps/platform-api/" + migration.file)]) {
+    const source = platformFiles.get(file);
+    if (!source || contextFiles.get(file) !== digest(source)) throw new Error("运行包与固定源码或迁移不匹配");
+  }
+  return digest(receipt);
 }
 
 export function createPublicCorePackageDeploymentSources(input: {
@@ -236,12 +292,15 @@ export function createPublicCorePackageDeploymentSources(input: {
   artifacts?: CorePackageArtifactSource;
   lockFile?: string;
   platformReference?: string;
+  /** 只接受服务端固定的目标与验签公钥，不从候选目录或 HTTP 取得。 */
+  deploymentTarget?: string;
   platformDirectory: string;
   runtimeDirectories: ReadonlyMap<string, string>;
   /** 静态 require.resolve 的实际入口；旧完整源码目录可省略，运行收据模式必须完整提供。 */
   runtimeEntries?: ReadonlyMap<string, string>;
   platformData: () => CorePostgresDataPlan;
-}): { deployment: CorePackageDeploymentSource; materials: CorePackagePreparationMaterialsSource } {
+}): { deployment: CorePackageDeploymentSource; materials: CorePackagePreparationMaterialsSource;
+  deploymentMaterials?: CorePackageDeploymentMaterialsSource } {
   const lockFile = input.lockFile, reference = input.platformReference;
   const readArtifact = input.artifacts?.read.bind(input.artifacts);
   const runtimeDirectories = new Map(input.runtimeDirectories);
@@ -279,11 +338,10 @@ export function createPublicCorePackageDeploymentSources(input: {
     const files = [...archive.files].map(([file, bytes]) => ({
       file, sha256: createHash("sha256").update(bytes).digest("hex")
     }));
-    const runtimeEvidence = readPlatformRuntimeEvidence({ directory: platformDirectory, runtimeDirectories, runtimeEntries,
-      platformFiles: archive.files, lock, receiptFile: "platform-host.context.json",
-      deploymentLockFile: "apps/platform-api/prisma/core.deployment.lock.json" });
+    const receiptSha256 = readRuntimeEvidence({ directory: platformDirectory, runtimeDirectories, runtimeEntries,
+      platformFiles: archive.files, lock, receiptFile: publicReceipt, deploymentLockFile: publicLock }, false);
     let installedFiles = archive.files;
-    if (runtimeEvidence) {
+    if (receiptSha256) {
       // 原数据计划还会核 SQL；此处先把运行目录的 schema/原迁移字节绑定到同一标准源码归档。
       const dataFiles = new Set(["apps/platform-api/prisma/schema.prisma",
         ...lock.platform.data.migrations.map(migration => `apps/platform-api/${migration.file}`)]);
@@ -308,7 +366,7 @@ export function createPublicCorePackageDeploymentSources(input: {
     const plan = platformData();
     if (!isDeepStrictEqual(plan.data, lock.platform.data))
       throw new Error("当前底座数据计划与启动锁的完整迁移合同不一致");
-    return { lock, files: installedFiles, plan };
+    return { lock, files: installedFiles, plan, receiptSha256 };
   }
 
   async function readDeployment(reader: Pick<CoreHostSqlTransaction, "$queryRaw">) {
@@ -329,6 +387,10 @@ export function createPublicCorePackageDeploymentSources(input: {
   }
 
   return {
+    ...(input.deploymentTarget === undefined ? {} : { deploymentMaterials: createPublicDeploymentMaterials({
+      configuration: input.deploymentTarget, currentReceiptFile: join(platformDirectory, publicReceipt),
+      readBase, checkArchive: checkPublicHostArchive
+    }) }),
     deployment: {
       read: () => readDeployment(database),
       readInTransaction: readDeployment

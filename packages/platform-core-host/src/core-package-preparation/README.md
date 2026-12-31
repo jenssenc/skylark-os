@@ -71,6 +71,22 @@ Rental 与工单的普通双 Core 开发使用[独立 `multi-core` 工作区](ht
 
 GitHub 传输复用正式 `@rental-os/core-contracts/github-http`。本模块通过 `@rental-os/platform-core-host/core-package-preparation` 导出，公共 API 使用统一装配供给 Guard、OpenAPI 和宿主文件配置。新候选的存储派发前缺少来源、材料或存储适配时返回 unavailable。源码类型、受控运输/文件 fixture 与真实 GitHub、文件系统、HTTP 和部署验证分别记录。[公共宿主](../../../../apps/platform-api/README.md)
 
+## 零 Core 的受管目标与交付材料
+
+[默认宿主](../../../../apps/platform-api/src/core-assembly.ts)从服务端配置读取可选的 `CORE_DEPLOYMENT_TARGET`，经[原装配](../core-package-assembly.ts)提供 `deployment.review({ sha256, approvalReference })`。这一步在服务端核一份**已准备**的候选；不能从请求指定目录、机器或验签来源。仅支持平台版本前进、数据合同及迁移不变、未选 Core 或数据能力的组合。原部署锁、源码归档、实际运行包及数据观察仍须齐全。无目标的旧宿主可继续预检、准备和核原回执。
+
+运维提供单个 JSON 对象，按[目标和材料格式](deployment-materials.ts)固定目标标识、只读绝对目录、受信仓库地址与 ID、工作流路径与 ID、平台版本区间、观察最长时效以及三个独立的 Ed25519 公钥（SPKI DER 的标准 Base64）。私钥留在对应签发方。每个候选占用目录下一个以原准备 SHA 命名的只读子目录，材料由受信发行方和运维提供：
+
+| 文件 | 来源与核对条件 |
+| --- | --- |
+| `base/platform-host.tgz`、`candidate/platform-host.tgz` | 两版[原打包器](../../../../scripts/package-platform-host.cjs)产物，按固定源码核六包、入口、公共 Client、部署锁、SQL 和文件清单；原包收据还须与在用编译收据逐字节核同 |
+| `base/web.tgz`、`candidate/web.tgz` | 分别将同次构建的 Web dist 按[标准归档](../../../core-contracts/src/archive.ts)封装，根目录有 `index.html`。由发行签名绑定每一对 API / Web 和对应的 CI 运行及尝试次数 |
+| `review.json` | 发行方签 `base`、`candidate`，维护批准方签 `approval`，目标观察方签 `observation`。批准绑定原候选、经办主体、引用和窗口；观察绑定当前健康、候选核验、兼容恢复的原收据及无未决变更。两者均核同一目标和两版构建指纹 |
+
+四项分别为 `{ payload, signature }`。按[原指纹](../../../platform-contracts/src/request-fingerprint.ts)计算 payload 的小写 SHA-256 十六进制字符串，签其 ASCII 字节，签名用小写十六进制；构建指纹同取各自 payload。大包在事务外核对，主体和来源在原事务复权，并复读原批准、观察和在用收据。批准撤回、失效或换版后停止新派发。
+
+`checked` 仅表示本次材料核对相符，部署仍为 `pending`。不占用派发 ID，不替代软件许可、目标部署权、独立执行进程、实际运行或恢复核验。原派发沿当前读权查原 ID，不重新读取新办材料。
+
 ## 私有候选与实际部署接点
 
 私有发行沿[平台来源配置](../../README.md#githubcom-私有固定发行)取得服务端瞬时凭据。新下载与缓存命中分别复核远端固定 pin 和当前配置；缓存仅按当前主体、会话及配置修订共用。预检继续调用来源 `authorize(reference)`，候选发布前在原主体事务内锁原配置并复验。私有候选的 `plan.privateRelease` 绑定同一包身份、原仓库 ID、Tag、提交、资产与摘要，并参与原候选指纹。公开候选省略该字段，原格式与摘要不变。凭据、密文、配置修订和签名下载地址不进入这些记录。

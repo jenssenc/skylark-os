@@ -9,7 +9,7 @@ import {
 } from "../core-package-preflight/ports";
 import type { CorePackageReadFailure } from "../core-package-ports";
 import type { PlatformCoreTransaction } from "../ports";
-import type { CorePackageDeploymentOperationStore } from "./deployment-ports";
+import type { CorePackageDeploymentOperationStore, CorePackageDeploymentReview } from "./deployment-ports";
 
 export const CorePackagePreparationRequestSchema = z.discriminatedUnion("operation", [
   z.object({ operation: z.literal("install"), package: CorePackageInspectRequestSchema }).strict(),
@@ -84,6 +84,7 @@ export interface CorePackagePreparationApplication {
 /** 仅供服务端原部署器在真正派发前调用；不是浏览器命令、持久授权或新的部署执行器。 */
 export interface CorePackageDeploymentSourceGuard {
   withAccess<T>(sha256: string, dispatch: (record: CorePackagePreparationRecord, transaction: PlatformCoreTransaction,
-    revalidate: () => Promise<void>) => Promise<T>): Promise<T>;
+    revalidate: () => Promise<void>, review?: CorePackageDeploymentReview) => Promise<T>,
+    selection?: { approvalReference: string; executorId?: string }): Promise<T>;
 }
 export { CORE_PACKAGE_PREPARATION_HTTP } from "./protocol";

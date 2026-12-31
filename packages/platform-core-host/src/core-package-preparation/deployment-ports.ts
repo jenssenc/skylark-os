@@ -3,6 +3,7 @@
 import { z } from "zod";
 import { CoreArtifactHashSchema, CoreDeploymentLockSchema } from "@rental-os/core-contracts";
 import type { PlatformCoreTransaction } from "../ports";
+import type { CorePackageArtifact } from "../core-package-preflight/ports";
 import type { CorePackagePreparationRecord, CorePackagePreparationUnavailable } from "./ports";
 
 const reference = z.string().min(1).max(128).regex(/^[a-zA-Z0-9][a-zA-Z0-9._:-]*$(?![\s\S])/);
@@ -29,6 +30,20 @@ export const CorePackageDeploymentObservationSchema = z.discriminatedUnion("stat
 export type CorePackageDeploymentObservation = z.infer<typeof CorePackageDeploymentObservationSchema>;
 export type CorePackageDeploymentResult = CorePackagePreparationUnavailable | CorePackageDeploymentObservation;
 
+/** 仅在服务端查询已准备的候选。可恢复指保有同版原构建，不表示获准切换或回退。 */
+export const CorePackageDeploymentReviewSchema = CorePackageDeploymentRequestSchema.pick({ sha256: true, approvalReference: true });
+export type CorePackageDeploymentReview = {
+  status: "checked"; deployment: "pending"; sha256: string; targetId: string;
+  baseLockSha256: string; candidateLockSha256: string;
+  currentReceipt: string; recoveryReceipt: string; validUntil: string;
+};
+export interface CorePackageDeploymentMaterialsSource {
+  /** 大文件在锁外核对。只将本次复核方法带入主体事务，不传凭据、主机路径或执行票据。 */
+  read(record: CorePackagePreparationRecord, artifact: CorePackageArtifact): Promise<{
+    revalidate(actor: CorePackageDeploymentOperation["actor"], approvalReference: string): Promise<CorePackageDeploymentReview>;
+  }>;
+}
+
 export interface CorePackageDeploymentExecutor {
   /** 稳定目标标识，变更执行器后不能将旧意图转给新目标。 */
   readonly id: string;
@@ -46,6 +61,8 @@ export interface CorePackageDeploymentOperationStore {
   readDeployment(sha256: string): CorePackageDeploymentOperation | undefined;
 }
 export interface CorePackageDeploymentApplication {
+  /** 宿主内部只读检查；不占用派发 ID，也不授予部署权。 */
+  review(value: unknown): Promise<CorePackageDeploymentReview | CorePackagePreparationUnavailable>;
   dispatch(value: unknown): Promise<CorePackageDeploymentResult>;
   receipt(value: unknown): Promise<CorePackageDeploymentResult>;
 }

@@ -30,7 +30,8 @@ import {
 import {
   CORE_PACKAGE_PREPARATION_APPLICATION, CorePackagePreparationController, composePlatformCorePackagePreparation,
   createCorePackagePreparationFileStore, createPlatformCorePackagePreparationHttpAccess,
-  type CorePackagePreparationApplication, type CorePackagePreparationMaterialsSource, type CorePackageDeploymentSourceGuard
+  type CorePackagePreparationApplication, type CorePackagePreparationMaterialsSource, type CorePackageDeploymentSourceGuard,
+  type CorePackageDeploymentMaterialsSource
 } from "./core-package-preparation";
 import { composeCorePackageDeployment, CorePackageDeploymentController, createCorePackageDeploymentHttpAccess,
   CORE_PACKAGE_DEPLOYMENT_APPLICATION, type CorePackageDeploymentApplication, type CorePackageDeploymentExecutor
@@ -69,6 +70,7 @@ export function composePlatformCorePackageAssembly<Tx extends PlatformCoreTransa
   localArtifacts?: CorePackageArtifactSource;
   deployment?: CorePackageDeploymentSource;
   materials?: CorePackagePreparationMaterialsSource;
+  deploymentMaterials?: CorePackageDeploymentMaterialsSource;
   legacyApiRoutes?: CorePackageLegacyApiRoutes;
   fetcher?: typeof fetch;
   sourceVault?: Pick<SecretBox, "encrypt" | "decrypt">;
@@ -101,7 +103,7 @@ export function composePlatformCorePackageAssembly<Tx extends PlatformCoreTransa
       fetcher: input.fetcher, privateAccess: source?.access })
     : localArtifacts;
   const preparation = composePlatformCorePackagePreparation({ ...shared, audit: input.audit,
-    artifacts, materials: input.materials, store: candidates });
+    artifacts, materials: input.materials, deploymentMaterials: input.deploymentMaterials, store: candidates });
   return {
     packages: composePlatformCorePackageManagement({ ...shared,
       discovery: createPlatformCorePackageDiscovery(input.fetcher, input.now) }),

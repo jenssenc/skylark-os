@@ -73,6 +73,7 @@ export const publicCorePackagesModule = CorePackageAssemblyModule.register({
       database: dependencies.database, artifacts: localArtifacts,
       lockFile: config.get<string>("CORE_DEPLOYMENT_LOCK_FILE"),
       platformReference: config.get<string>("CORE_PLATFORM_PACKAGE_REFERENCE"),
+      deploymentTarget: config.get<string>("CORE_DEPLOYMENT_TARGET"),
       platformDirectory: resolve(__dirname, "../../.."),
       runtimeDirectories: new Map([...runtimeEntries].map(([directory, entry]) => [directory, dirname(dirname(entry))])),
       runtimeEntries,

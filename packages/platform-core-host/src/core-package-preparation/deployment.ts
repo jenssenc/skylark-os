@@ -8,7 +8,7 @@ import { getRequestIdentity } from "@rental-os/platform-server/request-identity"
 import { requestFingerprint } from "@rental-os/platform-contracts/request-fingerprint";
 import type { PlatformCoreTransaction, PlatformCoreUsers } from "../ports";
 import { CorePackagePreparationRecordSchema, type CorePackagePreparationStore, type CorePackageDeploymentSourceGuard } from "./ports";
-import { CorePackageDeploymentOperationSchema, CorePackageDeploymentRequestSchema, CorePackageDeploymentQuerySchema,
+import { CorePackageDeploymentOperationSchema, CorePackageDeploymentRequestSchema, CorePackageDeploymentQuerySchema, CorePackageDeploymentReviewSchema,
   CorePackageDeploymentObservationSchema, type CorePackageDeploymentApplication, type CorePackageDeploymentExecutor,
   type CorePackageDeploymentOperation, type CorePackageDeploymentResult } from "./deployment-ports";
 
@@ -64,6 +64,12 @@ export function composeCorePackageDeployment<Tx extends PlatformCoreTransaction>
     } catch { return unknown(query); }
   }
   return {
+    async review(value) {
+      const { sha256, approvalReference } = CorePackageDeploymentReviewSchema.parse(value);
+      return input.guard.withAccess(sha256, async (_record, _transaction, _revalidate, review) => review ?? {
+        status: "unavailable" as const, error: { code: "deployment_materials_unavailable", message: "宿主未提供可信目标及交付材料" }
+      }, { approvalReference });
+    },
     async dispatch(value) {
       const request = CorePackageDeploymentRequestSchema.parse(value);
       const query = { sha256: request.sha256, dispatchId: request.dispatchId };
@@ -91,7 +97,7 @@ export function composeCorePackageDeployment<Tx extends PlatformCoreTransaction>
           if (!checked || !isDeepStrictEqual(claim.operation, checked) || checked.executorId !== executor.id)
             throw new CoreAccessError("operation_conflict", "部署派发意图与原候选不一致");
           if (claim.claimed) await executor.submit(structuredClone(checked), structuredClone(record));
-        });
+        }, { approvalReference: request.approvalReference, executorId: executor.id });
       } catch (error) {
         if (claimedOrUncertain) return unknown(query);
         throw error;

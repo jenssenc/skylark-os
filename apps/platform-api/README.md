@@ -326,6 +326,8 @@ Client 输出在本宿主 `generated/client`，运行产物从同一宿主目录
 
 ## 固定发行与部署锁
 
+零 Core 更新可由运维在服务端配置 `CORE_DEPLOYMENT_TARGET`，按[受管目标与交付材料](../../packages/platform-core-host/src/core-package-preparation/README.md#零-core-的受管目标与交付材料)核原候选、批准、当前运行和恢复材料。仅供服务端只读核对；缺配置不影响原预检、准备和回执查询。核对相符仍为待部署，默认宿主没有切换程序的权限。
+
 开发或部署人员从同一次底座源码发行取得归档及其 JSON 回执。公开[导出命令](../../packages/core-contracts/README.md#单独取出底座源码)给出实际 `version`、`source` 与归档 `sha256`，`platform.source.json` 保存固定文件集。组合所需资料按下面的唯一合同核定。
 
 | 材料 | 实际来源与用法 |

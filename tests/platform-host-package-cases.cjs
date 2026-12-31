@@ -18,12 +18,12 @@ module.exports = async function verifyPlatformHostPackage({ t, build, memory, so
   const lock = contracts.CoreDeploymentLockSchema.parse({ lockVersion: 1, platform: platformRelease, cores: [] });
   const base = { lock, sourceFiles, platformFiles, selection: platformClient, ts: build.ts, dependencyDirectory: build.deps };
   let result;
-  await t.test('零Core运行包只含六公共后端、唯一40模型Client和原13迁移', () => {
+  await t.test('零Core运行包只含六公共后端、唯一77模型Client和原2份公共迁移', () => {
     result = packager.createPlatformHostContext(base);
     const decoded = archive.readCoreArchive(result.bytes, result.sha256);
     assert.equal(decoded.files.size, result.files.size);
     assert.deepEqual(result.receipt.clients.map(item => [item.directory, item.mode, item.models]),
-      [['apps/platform-api/generated/client', 'platform', 40]]);
+      [['apps/platform-api/generated/client', 'platform', 77]]);
     assert.deepEqual(result.receipt.runtime.clients, ['apps/platform-api/generated/client']);
     assert.equal(result.receipt.entry, 'apps/platform-api/dist/main.js');
     assert.equal(result.receipt.format, 'platform-host-context-1');
@@ -42,7 +42,7 @@ module.exports = async function verifyPlatformHostPackage({ t, build, memory, so
       assert.equal(hash(result.files.get(item.file)), item.sha256);
       assert(result.receipt.files.some(file => file.file === item.file && file.sha256 === item.sha256));
     }
-    assert.equal([...result.files.keys()].filter(file => file.endsWith('/migration.sql')).length, 13);
+    assert.equal([...result.files.keys()].filter(file => file.endsWith('/migration.sql')).length, 2);
     for (const migration of lock.platform.data.migrations) {
       const file = 'apps/platform-api/' + migration.file;
       assert.deepEqual(result.files.get(file), platformFiles.get(file));
@@ -179,13 +179,13 @@ module.exports.verifyTicketsHostPackage = async function verifyTicketsHostPackag
     selection: platformClient, ts: build.ts, dependencyDirectory: build.deps };
   let result;
 
-  await t.test('工单运行包保留完整固定包、八工作区、公共40Client及原13加1迁移', () => {
+  await t.test('工单运行包保留完整固定包、八工作区、公共77模型Client及2份公共原件，组合含2份公共和2份工单迁移', () => {
     result = packager.createPlatformHostContext(base);
     const decoded = archive.readCoreArchive(result.bytes, result.sha256);
     assert.equal(decoded.files.size, result.files.size);
     for (const [file, bytes] of result.files) assert.deepEqual(Buffer.from(decoded.files.get(file)), Buffer.from(bytes), file);
     assert.deepEqual(result.receipt.clients.map(item => [item.directory, item.mode, item.models]),
-      [['apps/platform-api/generated/client', 'platform', 40]]);
+      [['apps/platform-api/generated/client', 'platform', 77]]);
     assert.deepEqual(result.receipt.runtime.clients, ['apps/platform-api/generated/client']);
     assert.equal(result.receipt.entry, host + '/dist/main.js');
     assert.equal(result.receipt.host, 'example-tickets');
@@ -208,8 +208,8 @@ module.exports.verifyTicketsHostPackage = async function verifyTicketsHostPackag
       ticketsPackage.files.get(ticketsPackage.pin.manifest.entries.admin));
     assert.deepEqual(JSON.parse(result.files.get(deployment + 'core.deployment.lock.json')), lock);
     assert.equal(result.receipt.deploymentLockSha256, hash(result.files.get(deployment + 'core.deployment.lock.json')));
-    assert.equal(lock.platform.data.migrations.length, 13);
-    assert.equal(ticketsPackage.pin.manifest.data.migrations.length, 1);
+    assert.equal(lock.platform.data.migrations.length, 2);
+    assert.equal(ticketsPackage.pin.manifest.data.migrations.length, 2);
     assert.deepEqual(platformPlan.data, lock.platform.data);
     const expectedMigrations = platformPlan.migrationNames.map(name => deployment + 'migrations/' + name + '/migration.sql');
     for (const [index, migration] of lock.platform.data.migrations.entries()) {
@@ -226,7 +226,7 @@ module.exports.verifyTicketsHostPackage = async function verifyTicketsHostPackag
     }
     assert.deepEqual([...result.files.keys()].filter(file => file.startsWith(deployment) && file.endsWith('/migration.sql')).sort(),
       expectedMigrations.sort());
-    assert.equal([...result.files.keys()].filter(file => file.startsWith('apps/platform-api/prisma/') && file.endsWith('/migration.sql')).length, 1);
+    assert.equal([...result.files.keys()].filter(file => file.startsWith('apps/platform-api/prisma/') && file.endsWith('/migration.sql')).length, 2);
     for (const file of ['apps/platform-api/prisma/schema.prisma', deployment + 'schema.prisma'])
       assert.deepEqual(result.files.get(file), platformFiles.get('apps/platform-api/prisma/schema.prisma'));
     assert.equal(result.receipt.clients[0].schemaSha256, hash(result.files.get(deployment + 'schema.prisma')));
@@ -405,9 +405,9 @@ async function verifyRuntimeEvidence({ t, build, memory, platformFiles, result, 
       platformDirectory: installedDirectory, runtimeDirectories: dirs, ...(entries ? { runtimeEntries: entries } : {}),
       platformData: memory.load(path.join(directory, 'apps/platform-api/dist/platform-data.js')).createPublicPlatformDataPlan
     });
-    await t.test('纯运行包从原固定归档读取13迁移材料，缺或坏证据不回退', async () => {
+    await t.test('纯运行包从原固定归档读取2份公共迁移材料，缺或坏证据不回退', async () => {
       const source = createSources(directory, runtimeDirectories, runtimeEntries), materials = await source.materials.read();
-      assert.deepEqual(materials.base, lock); assert.equal(materials.platform.length, 13); assert.equal(materials.cores.size, 0);
+      assert.deepEqual(materials.base, lock); assert.equal(materials.platform.length, 2); assert.equal(materials.cores.size, 0);
       for (const [index, migration] of materials.platform.entries())
         assert.deepEqual(migration.sql, platformFiles.get('apps/platform-api/' + lock.platform.data.migrations[index].file));
       const receipt = JSON.parse(result.files.get(receiptFile)); delete receipt.platformBuild;
@@ -426,7 +426,7 @@ async function verifyRuntimeEvidence({ t, build, memory, platformFiles, result, 
       for (const [file, bytes] of platformFiles) memory.put(path.join(legacy, file), bytes);
       const dirs = new Map(publicDirectories.map(item => [item, path.join(legacy, item)]));
       const source = createSources(legacy, dirs), materials = await source.materials.read();
-      assert.deepEqual(materials.base, lock); assert.equal(materials.platform.length, 13);
+      assert.deepEqual(materials.base, lock); assert.equal(materials.platform.length, 2);
       memory.put(path.join(legacy, receiptFile), json({ format: 'platform-host-context-1' }));
       await assert.rejects(source.materials.read(), /编译证据|运行模块|实际加载入口/);
       assert.equal(databaseCalls, 1, '旧源码兼容读取材料仍不访问数据库');
