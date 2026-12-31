@@ -9,7 +9,8 @@ import { rentalCyclePeriods } from "./recurring-rental-periods";
 import { cycleInputs } from "./recurring-rental-validation";
 import { cycleClock, type CycleSources, type CycleTx } from "./postgres-recurring-source";
 import type { CycleActor } from "./recurring-rental-access";
-import type { AgreementRow } from "./postgres-recurring-rental";
+import type { AgreementRow, CycleStore } from "./postgres-recurring-rental";
+import { cycleReschedules } from "./postgres-recurring-reschedule";
 import type { RentalIndustryEntitlement } from "./industry-entitlements";
 import type { RentalCycleRenewal, RentalCycleRenewalInput, RentalCycleRenewalPreview, RentalCycleRenewalQuery } from "./recurring-rental";
 
@@ -90,18 +91,19 @@ async function verifyPaidRenewals(tx:CycleTx,{tenantId,workspaceId}:CycleActor,o
 
 /** 周期修订、原申请幂等记录和当前续租行三方一致，才可以将新增期间接在原计划后面。
  * 已确认的申请可被随后补款/取消，但不能改写原申请当时的状态。 */
-export function cycleRenewals(tx: CycleTx,actor: CycleActor,row: AgreementRow,through = row.revision) {
-  return readRenewals(tx,actor,row,through,"ledger");
+export function cycleRenewals(tx: CycleTx,store:CycleStore,actor: CycleActor,row: AgreementRow,through = row.revision) {
+  return readRenewals(tx,store,actor,row,through,"ledger");
 }
 
 /** 原申请收据不授予延期或收款权。只按本次受理时的状态回读，不能用后到的补款结果改写它。 */
-export async function originalCycleRenewal(tx:CycleTx,actor:CycleActor,row:AgreementRow,revision:number) {
-  const original=(await readRenewals(tx,actor,row,revision,"submission")).renewals.at(-1);
+export async function originalCycleRenewal(tx:CycleTx,store:CycleStore,actor:CycleActor,row:AgreementRow,revision:number) {
+  const original=(await readRenewals(tx,store,actor,row,revision,"submission")).renewals.at(-1);
   if (original && original.revision+1===revision) return {extensionId:original.extensionId,extensionState:original.status};
 }
 
-async function readRenewals(tx:CycleTx,actor:CycleActor,row:AgreementRow,through:number,purpose:"ledger"|"submission") {
-  const {tenantId,workspaceId}=actor,{orderId,plan}=row;
+async function readRenewals(tx:CycleTx,store:CycleStore,actor:CycleActor,row:AgreementRow,through:number,purpose:"ledger"|"submission") {
+  const rescheduled=await cycleReschedules(tx,store,actor,row,through);
+  const {tenantId,workspaceId}=actor,{orderId}=row,plan=rescheduled.plan;
   if (!orderId) throw changed();
   const records=await tx.$queryRaw<Array<{revision:number;occurredAt:Date;operationKey:string;requestHash:string;originalHash:string;
     preview:RentalCycleRenewalPreview;input:RentalCycleRenewalInput;basisHash:string;extensionId:string;effectiveAt:Date|null;
@@ -200,5 +202,6 @@ async function readRenewals(tx:CycleTx,actor:CycleActor,row:AgreementRow,through
     }
   }
   await verifyPaidRenewals(tx,actor,orderId,row.customerId,renewals);
-  return {renewals,periods,payable,endAt,periodRates};
+  return {renewals,periods,payable,endAt,periodRates,effectivePlan:plan,reschedules:rescheduled.reschedules,
+    rescheduleProposal:rescheduled.proposal,rescheduleTimeline:rescheduled.timeline};
 }

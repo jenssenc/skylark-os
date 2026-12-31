@@ -13,6 +13,8 @@ import { EnterpriseOrderReaderService } from "./postgres-enterprise-orders";
 import type { RentalEnterpriseCycleBillPage, RentalEnterpriseCycleBillQuery } from "./recurring-rental";
 import type { RentalCycleBillPage, RentalStaffCycleBillQuery, RentalCycleCorrectInput } from "./recurring-rental";
 import { prepareCycleRenewal } from "./postgres-recurring-renewal";
+import { prepareCycleReschedule, applyCycleReschedule, cycleRescheduleProposalId } from "./postgres-recurring-reschedule";
+import type { RentalCycleRescheduleQuery, RentalCycleReschedulePrepareInput, RentalCycleRescheduleInput } from "./recurring-rental";
 import { cycleIssueState, cycleProgress } from "./postgres-recurring-progress";
 import type { RentalCycleRenewalInput, RentalCycleRenewalQuery } from "./recurring-rental";
 import { sumMoney } from "./money";
@@ -62,7 +64,7 @@ export class RecurringRentalApplication {
   /** 同号并发可能在等协议锁时已经提交。写事务取锁后用新语句核原收据，再对首次办理核修订。
    * 沟通有独立的旧修订拒绝收据，仍走 contact 的判定。 */
   private async lockedAction(tx:CycleTx, actor:CycleActor, request:{action:string;
-    input:RentalCycleRenewalInput|RentalCycleIssueInput|RentalCycleAllocateInput|RentalCycleCorrectInput}) {
+    input:RentalCycleRenewalInput|RentalCycleIssueInput|RentalCycleAllocateInput|RentalCycleCorrectInput|RentalCycleReschedulePrepareInput|RentalCycleRescheduleInput}) {
     const {agreementId,operationId,revision,planHash}=request.input;
     const row=await this.store.get(tx,actor,agreementId,"lock");
     const prior=await this.previous(tx,actor,operationId,request);
@@ -413,6 +415,41 @@ export class RecurringRentalApplication {
         occurredAt:at.toISOString()},{input,preview,basisHash,supply},async()=>{});
     },false,true);
   }
+  reschedulePreview(actor:CycleActor,input:RentalCycleRescheduleQuery) {
+    cyclePermit(actor,CYCLE_MANAGE);
+    return this.access.run(actor,async tx=>{
+      const row=await this.store.get(tx,actor,input.agreementId,input);
+      return (await prepareCycleReschedule(tx,this.store,actor,row,input)).preview;
+    },false,true);
+  }
+  reschedulePrepare(actor:CycleActor,input:RentalCycleReschedulePrepareInput):Promise<RentalCycleReceipt> {
+    cyclePermit(actor,CYCLE_MANAGE);
+    const request={action:"reschedule_prepare",input};
+    return this.access.run(actor,async tx=>{
+      const {row,prior}=await this.lockedAction(tx,actor,request);
+      if (prior) return prior;
+      const {preview,plan,quoteHash}=await prepareCycleReschedule(tx,this.store,actor,row,
+        {agreementId:input.agreementId,revision:input.revision,planHash:input.planHash,quoteId:input.quoteId});
+      if (!input.operatorConfirmed || preview.sourceHash!==input.sourceHash) throw cycleConflict();
+      const at=await cycleClock(tx);
+      return this.store.record(tx,actor,request,{state:"committed",action:"reschedule_prepare",operationId:input.operationId,
+        agreementId:row.id,revision:row.revision+1,planHash:row.planHash,orderId:row.orderId!,
+        proposalId:cycleRescheduleProposalId(row,actor,input.operationId,row.revision+1),
+        occurredAt:at.toISOString()},{input,preview,plan,quoteHash},async()=>{});
+    },false,true);
+  }
+  reschedule(actor:CycleActor,input:RentalCycleRescheduleInput):Promise<RentalCycleReceipt> {
+    if (!actor.client || !input.acceptTerms) throw new ForbiddenException("请由原客户本人明确确认改期");
+    const request={action:"reschedule",input};
+    return this.access.run(actor,async tx=>{
+      const {row,prior}=await this.lockedAction(tx,actor,request);
+      if (prior) return prior;
+      const {result,at}=await applyCycleReschedule(tx,this.store,actor,row,input);
+      return this.store.record(tx,actor,request,{state:"committed",action:"reschedule",operationId:input.operationId,
+        agreementId:row.id,revision:row.revision+1,planHash:row.planHash,orderId:row.orderId!,proposalId:input.proposalId,
+        changeId:result.change.id,occurredAt:at.toISOString()},{input},async()=>{});
+    },false,true);
+  }
   detail(actor: CycleActor, id: string): Promise<RentalCycleAgreement> {
     return this.access.run(actor,async tx => {
       const row = await this.store.get(tx,actor,id);
@@ -431,6 +468,7 @@ export class RecurringRentalApplication {
       if (financial) view.funding=state.funding;
       view.confirmedAt=row.confirmedAt?.toISOString(); view.orderStatus=state.orderStatus;
       view.renewals=state.renewals;
+      view.reschedules=state.reschedules; view.rescheduleProposal=state.rescheduleProposal;
       view.progress=await cycleProgress(tx,actor,row,state,at,financial);
       if (financial || state.review==="original_changed" || state.review==="original_cancelled") view.review=state.review;
       if (cycleAllowed(actor,CYCLE_RECONCILE)) view.sources=[...state.sources.values()];

@@ -6,6 +6,9 @@ import { accountingMetrics as metrics, lotHandoverGaps } from "./asset-accountin
 type Metric = keyof AssetPeriodAmounts;
 type CostIdentity = Pick<AssetCostReference, "kind" | "id" | "classification">;
 export type CostFilter = { kind?: string; classification?: string; period?: string; status?: string; keyword?: string };
+export const periodCostOrigins: Record<AssetCostReference["kind"], string> = {
+  receipt: "取得凭证", work_order: "养护工单", transport: "运输成本"
+};
 export const PERIOD_LEDGER_FILTER_KEYS = ["ledgerGap", "costKind", "costClass", "costPeriod", "costStatus", "costKeyword"] as const;
 export const itemKey = (entry: AssetPeriodEntry) => JSON.stringify([entry.sourceId, entry.key, entry.source, entry.revision, entry.metric, entry.month, entry.recordedAt]);
 
@@ -37,7 +40,7 @@ export function periodLedgerSelection(view: AssetPeriodView, params: URLSearchPa
   const metric = metricKey && Object.hasOwn(metrics, metricKey) ? metricKey as Metric : undefined;
   // URL 只保留筛选。返回时重新读取当前获权的期间及金额。
   const costFilter: CostFilter = {
-    kind: readFilter("costKind", ["receipt", "work_order"]), classification: readFilter("costClass", ["capital", "expense"]),
+    kind: readFilter("costKind", Object.keys(periodCostOrigins)), classification: readFilter("costClass", ["capital", "expense"]),
     period: readFilter("costPeriod", ["service", "recorded"]), status: unassigned ? undefined : readFilter("costStatus", ["outstanding", "settled", "unknown"]),
     keyword: readFilter("costKeyword")
   };

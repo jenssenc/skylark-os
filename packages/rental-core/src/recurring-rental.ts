@@ -88,6 +88,26 @@ export interface RentalCycleIssueInput extends RentalCycleVersion {
   operationId: string; sequence: number;
 }
 /** 只承接原订单已经生效、租金差额可单独核实的变更。客户不提交金额，不产生第二笔应收或退款。 */
+export interface RentalCycleRescheduleQuery extends RentalCycleVersion { quoteId:string; }
+export interface RentalCycleReschedulePreview extends RentalCycleRescheduleQuery {
+  orderId:string; sourceHash:string; expectedUpdatedAt:string;
+  originalStartAt:string; originalEndAt:string; startAt:string; endAt:string; currency:string;
+  payableAmount:number; differenceAmount:number; additionalAmount:number; refundReviewAmount:number;
+  periods:RentalCyclePeriod[];
+  /** 预览不是库存承诺，本人确认时必须在原事务重核。 */
+  inventory:"recheck_on_confirm";
+}
+export interface RentalCycleReschedulePrepareInput extends RentalCycleRescheduleQuery {
+  operationId:string; sourceHash:string; reason:string; operatorConfirmed:true;
+}
+export interface RentalCycleRescheduleInput extends RentalCycleVersion {
+  operationId:string; proposalId:string; sourceHash:string; acceptTerms:true;
+  acceptWholePeriod?:true; acceptEnterprisePayer?:true;
+}
+export interface RentalCycleReschedule extends RentalCycleReschedulePreview {
+  changeId:string; proposalId:string; appliedAt:string; appliedRevision:number;
+}
+
 export interface RentalCycleCorrectInput extends RentalCycleVersion {
   operationId:string; changeId:string; sourceHash:string; confirmed:true;
 }
@@ -132,8 +152,9 @@ export interface RentalCycleWithdrawInput extends RentalCycleVersion {
 }
 export type RentalCycleStatus = "draft" | "withdrawn" | "active";
 export interface RentalCycleReceipt extends RentalCycleVersion {
-  operationId: string; action: "draft" | "withdraw" | "confirm" | "issue" | "allocate" | "renew" | "contact" | "correct";
+  operationId: string; action: "draft" | "withdraw" | "confirm" | "issue" | "allocate" | "renew" | "contact" | "correct" | "reschedule_prepare" | "reschedule";
   changeId?:string;
+  proposalId?:string;
   state: "committed"; occurredAt: string;
   orderId?: string; sequence?: number; billId?: string; allocationId?: string;
   /** 申请原收据不因后来补款而变化，当前生效状态读协议明细。 */
@@ -241,6 +262,7 @@ export interface RentalCycleSettlement {
 }
 /** 时段经过不代表已经交付。变更的原费用差额和资金实退分开列示。 */
 export interface RentalCycleProgress {
+  effectiveStartAt?:string;
   effectiveEndAt:string;
   /** 另有原单续租待生效，或待补款与协议申请未能一一对应。不得以此延长账期。 */
   orderRenewalPending?:boolean;
@@ -278,6 +300,9 @@ export interface RentalCycleProgress {
     warehouseReceipts:Array<{itemGroupId:string;quantity:number;receivedAt:string}>;evidenceComplete:boolean};
 }
 export interface RentalCycleAgreement extends RentalCycleSummary {
+  /** 只有已核原变更才进入有效排期；原 plan 保留初始签约快照。 */
+  reschedules?:RentalCycleReschedule[];
+  rescheduleProposal?:{proposalId:string;preparedRevision:number;preparedAt:string;reason:string;preview:RentalCycleReschedulePreview};
   correction?:RentalCycleAppliedCorrection;
   /** 按修订保留各次更正。correction 继续投影最近一笔，兼容既有客户端。 */
   corrections?:RentalCycleAppliedCorrection[];

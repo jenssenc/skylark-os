@@ -11,6 +11,7 @@ import { sumMoney } from "@rental-os/rental-core/money";
 import { rentalOrderLocation } from "../orders/pages";
 import { rentalWorkOrderLocation } from "../work-orders/pages";
 import { OrderMoney } from "../orders/OrderDetailSummary";
+import { DispatchCostLink } from "../dispatch/DispatchCostLink";
 import { exitTypes, taxes } from "./AssetExitEditor";
 import { canReversePayment, periodActions, type PeriodEdit } from "./AssetPeriodEditor";
 import { AssetPeriodGapChanges } from "./AssetPeriodGapChanges";
@@ -19,23 +20,26 @@ import { assetExitLocation, rentalAssetLocation, RENTAL_CATALOG_PAGES } from "./
 import { UtilizationPanel } from "./UtilizationPanel";
 import { PurchaseReturnLookup } from "./PurchaseReturnLookup";
 import { accountingGap, accountingMetrics as metrics, lotHandoverGaps } from "./asset-accounting-messages";
-import { itemKey, type periodLedgerSelection, type CostFilter } from "./asset-period-selection";
+import { itemKey, periodCostOrigins, type periodLedgerSelection, type CostFilter } from "./asset-period-selection";
 const coverage = { incomplete: "回本依据不足", not_applicable: "不适用", uncovered: "尚未回本", covered: "已回本", uncovered_again: "回本后再次出现缺口" };
 export const periodOrigins: Record<AssetPeriodEntry["source"], string> = {
-  order: "订单", work_order: "养护工单", receipt: "取得凭证", transport: "运输成本",
+  ...periodCostOrigins, order: "订单",
   disposal: "实物处置", depreciation: "管理折旧", partner: "合作结算"
 };
 const costKey = (row: AssetCostReference) => [row.kind, row.id, row.revision, row.classification].join(":");
 type Metric = keyof AssetPeriodAmounts;
 
-/** 组合和成员沿原件定位。先查受权的接收成本，取得凭证号和采购号分别使用。 */
+/** 组合和成员沿原件定位。接收成本区分凭证号和采购号，运输成本保留原引用修订。 */
 export function usePeriodSource(context: RentalCatalogPageContext, check: () => void, target?: AssetPeriodView["target"], observedAt?: string) {
   const host = useCorePageHost(), { t } = useLocale();
   const access = (to: CorePageLocation) => {
     const page = host.pages.get(corePageKey(to.coreId, to.pageId));
     return !!page && host.canAccess(to.coreId, page.definition.permissions);
   };
-  return (source: AssetPeriodEntry["source"], id: string, entry?: AssetPeriodEntry) => {
+  return (source: AssetPeriodEntry["source"], id: string, entry?: AssetPeriodEntry, cost?: AssetCostReference) => {
+    if (source === "transport") return <DispatchCostLink id={id} read={context.api.dispatchCost} check={check}
+      revision={entry?.source === source && entry.sourceId === id ? entry.revision
+        : cost?.kind === source && cost.id === id ? cost.revision : undefined} />;
     let to: CorePageLocation | undefined;
     if (source === "order") to = rentalOrderLocation(id);
     if (source === "work_order") to = rentalWorkOrderLocation(id);
@@ -169,7 +173,7 @@ export function AssetPeriodLedger({ context, view, can, check, open, disabled, s
   const entryOriginal = (row: AssetPeriodEntry) => {
     if (row.source === "depreciation") return openMonth(row.month, "investment", t("管理折旧") + " · " + row.revision);
     if (carried.has(itemKey(row))) return <>{row.key} {lineage(row.month)}</>;
-    if ((row.source === "receipt" || row.source === "work_order") && (row.metric === "capitalPaid" || row.metric === "expensePaid")) {
+    if (Object.hasOwn(periodCostOrigins, row.source) && (row.metric === "capitalPaid" || row.metric === "expensePaid")) {
       const payment = byId.get(row.key);
       if (!payment || payment.source.kind !== row.source || payment.source.id !== row.sourceId
         || String(payment.source.revision) !== row.revision || (payment.source.classification === "capital") !== (row.metric === "capitalPaid"))
@@ -275,7 +279,7 @@ export function AssetPeriodLedger({ context, view, can, check, open, disabled, s
       description={entryKey} action={<Button onClick={() => setCostFilter(costFilter, { metric: undefined })}>{t("清除支出定位")}</Button>} /> : <ListFilterBar>
       <ListFilterItem width="search"><Input allowClear aria-label={t("查找来源或资金凭证")} placeholder={t("查找来源或资金凭证")}
         value={costFilter.keyword ?? ""} onChange={event => setCostFilter({ ...costFilter, keyword: event.target.value })} /></ListFilterItem>
-      {choice("kind", "成本来源", { receipt: "取得凭证", work_order: "养护工单" })}
+      {choice("kind", "成本来源", periodCostOrigins)}
       {choice("classification", "分类", { capital: "资本化成本", expense: "日常费用" })}
       {!unassigned && choice("status", "实付核验状态", { outstanding: "尚待核验", settled: "已核清", unknown: "缺实付记录" })}
       {choice("period", "期间筛选", { service: "本月服务及资金发生", recorded: "本月登记" })}
@@ -287,7 +291,7 @@ export function AssetPeriodLedger({ context, view, can, check, open, disabled, s
     {!focusPayment && <ListSection title={t("已确认成本")} extra={toggle}>
       <Table rowKey={costKey} dataSource={costRows} scroll={{ x: "max-content" }} pagination={{ pageSize: 10 }}
         compactRow={compact ? row => <RecordFacts items={[
-          { key: "source", label: t("成本来源"), value: <>{t(periodOrigins[row.kind])} · {link(row.kind, row.id)}</>, wide: true },
+          { key: "source", label: t("成本来源"), value: <>{t(periodOrigins[row.kind])} · {link(row.kind, row.id, undefined, row)}</>, wide: true },
           { key: "revision", label: t("修订"), value: row.revision },
           { key: "classification", label: t("分类"), value: t(row.classification === "capital" ? "资本化成本" : "日常费用") },
           { key: "from", label: t("成本服务期间"), value: <>{at(row.serviceFrom)}<br />{at(row.serviceTo)}</>, wide: true },
@@ -298,7 +302,7 @@ export function AssetPeriodLedger({ context, view, can, check, open, disabled, s
           { key: "balance", label: t("当前待核验余额"), value: unassigned ? t("待核实") : money(row.outstanding) },
           { key: "actions", label: t("操作"), value: row.outstanding > 0 && act({ action: "spend", view, cost: row }), wide: true }
         ]} /> : undefined} columns={[
-        { title: t("成本来源"), render: (_, row) => <>{t(periodOrigins[row.kind])} · {link(row.kind, row.id)}</> },
+        { title: t("成本来源"), render: (_, row) => <>{t(periodOrigins[row.kind])} · {link(row.kind, row.id, undefined, row)}</> },
         { title: t("修订"), dataIndex: "revision" }, { title: t("分类"), render: (_, row) => t(row.classification === "capital" ? "资本化成本" : "日常费用") },
         { title: t("成本服务期间"), render: (_, row) => <>{at(row.serviceFrom)}<br />{at(row.serviceTo)}</> },
         { title: t("登记时间"), render: (_, row) => at(row.recordedAt) },
@@ -326,7 +330,7 @@ export function AssetPeriodLedger({ context, view, can, check, open, disabled, s
             { key: "available", label: t("可退余额"), value: row.action === "spend" && !restructured ? money(row.available) : "—" },
             { key: "actions", label: t("操作"), value: paymentActions(row), wide: true },
             { key: "original", label: t("原付款"), value: originalPayment(row), wide: true },
-            { key: "source", label: t("成本来源"), value: <>{link(row.source.kind, row.source.id)} · {row.source.revision} · {t(row.source.classification === "capital" ? "资本化成本" : "日常费用")}</>, wide: true },
+            { key: "source", label: t("成本来源"), value: <>{link(row.source.kind, row.source.id, undefined, row.source)} · {row.source.revision} · {t(row.source.classification === "capital" ? "资本化成本" : "日常费用")}</>, wide: true },
             { key: "occurred", label: t("资金发生月"), value: <>{openMonth(businessDateKey(row.occurredAt, view.timeZone).slice(0, 7), "investment")}<br />{at(row.occurredAt)}</> },
             { key: "recorded", label: t("登记月份"), value: <>{openMonth(businessDateKey(row.recordedAt, view.timeZone).slice(0, 7), "recorded")}<br />{at(row.recordedAt)}</> }
           ]} />
@@ -341,7 +345,7 @@ export function AssetPeriodLedger({ context, view, can, check, open, disabled, s
         { title: t("可退余额"), render: (_, row) => row.action === "spend" && !restructured ? money(row.available) : "—" },
         { title: t("操作"), render: (_, row) => paymentActions(row) },
         { title: t("原付款"), render: (_, row) => originalPayment(row) },
-        { title: t("成本来源"), render: (_, row) => <>{link(row.source.kind, row.source.id)} · {row.source.revision} · {t(row.source.classification === "capital" ? "资本化成本" : "日常费用")}</> },
+        { title: t("成本来源"), render: (_, row) => <>{link(row.source.kind, row.source.id, undefined, row.source)} · {row.source.revision} · {t(row.source.classification === "capital" ? "资本化成本" : "日常费用")}</> },
         { title: t("资金发生月"), render: (_, row) => <>{openMonth(businessDateKey(row.occurredAt, view.timeZone).slice(0, 7), "investment")}<br />{at(row.occurredAt)}</> },
         { title: t("登记月份"), render: (_, row) => <>{openMonth(businessDateKey(row.recordedAt, view.timeZone).slice(0, 7), "recorded")}<br />{at(row.recordedAt)}</> }
       ]} expandable={compact ? undefined : { expandedRowRender: row => <p>{t("核对依据")} · {row.evidence}</p> }} />

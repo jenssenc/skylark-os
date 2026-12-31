@@ -7744,6 +7744,14 @@ export class RentalBusinessService<TTransaction extends RentalBusinessRuntimeTra
   ): EarlyReturnRefund {
     quote = this.withOrderChargeSnapshot(quote, orderSnapshot);
     const rule = effectiveEarlyReturnRule(quote.ruleSnapshot);
+    // 改期保留最初 quoteId 供审计；尚未采用改期计价原件时，只产生人工审核，不阻止真实交回。
+    if (rule.mode!=="none" && Date.parse(returnedAt)<Date.parse(scheduledEndAt)
+      && orderSnapshot?.changes?.some(change=>change.type==="reschedule" && change.status==="applied")) {
+      const maximum=orderSnapshot.finalPayableAmount;
+      if (maximum===undefined || !Number.isFinite(maximum) || maximum<0) throw new ConflictException("改期后提前归还缺少原应收核减上限");
+      return {amount:null,rentalRefund:null,serviceRefund:null,maximumAmount:roundMoney(Math.min(maximum,rule.maxRefundAmount??maximum)),
+        requiresReview:true,basis:["须按已确认改期原报价及实际交回时点核定，不按最初排期自动核减或退款"]};
+    }
     // Whole-return reductions and exchange differences share a fee type, but
     // have distinct original sources. Check this source before manual fallbacks.
     if (hasWholeEarlyReturnReduction(orderSnapshot)) {

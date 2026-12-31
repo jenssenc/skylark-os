@@ -261,7 +261,7 @@ export async function cycleChangeFacts(tx:CycleTx,scope:CycleScope,agreement:Agr
       HAVING count(*)=1
     ) incoming ON true
     WHERE c."tenantId"=${tenantId} AND c."workspaceId"=${workspaceId} AND c."orderId"=${orderId}
-      AND c.status='applied' ORDER BY c.sequence LIMIT 51`);
+      AND c.status='applied' AND c.type<>'reschedule' ORDER BY c.sequence LIMIT 51`);
   let changesComplete=!unlinked && rows.length<=50;
   const resumedAt:string[]=[], neutral=new Set<string>();
   let serviceCredit=0;
@@ -358,6 +358,7 @@ function possession(source:Awaited<ReturnType<typeof cycleChangeFacts>>,state:Cy
 /** 只投影获权范围，不外传请求、内部操作键和检查原文。 */
 export async function cycleProgress(tx:CycleTx,scope:CycleScope,agreement:AgreementRow,state:CycleBilling,
   at:Date,financial:boolean):Promise<RentalCycleProgress> {
+  agreement={...agreement,plan:state.effectivePlan};
   const source=state.changeFacts ?? await cycleChangeFacts(tx,scope,agreement,state.unlinkedChange,at);
   const {facts,changesComplete,replacements,resumedAt}=source;
   const changes=financial?source.changes:source.changes.map(({amounts,exchangeAdjustment,...change})=>change);
@@ -369,7 +370,7 @@ export async function cycleProgress(tx:CycleTx,scope:CycleScope,agreement:Agreem
   for (const r of state.renewals) if (r.status==="effective") {
     for (const p of r.periods) planned.set(p.sequence,{amount:p.amount,extensionId:r.extensionId});
   }
-  return {effectiveEndAt:state.endAt,changes,changesComplete,originalServices:facts.originalServices,
+  return {effectiveStartAt:state.effectivePlan.startAt,effectiveEndAt:state.endAt,changes,changesComplete,originalServices:facts.originalServices,
     possession:possession(source,state,now),
     ...(resumedAt.length ? {pickupResumedAt:resumedAt} : {}),
     orderRenewalPending:state.awaitingRenewal && !state.pendingApplication,

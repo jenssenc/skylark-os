@@ -6,6 +6,7 @@ import type { RentalCycleAgreement, RentalCycleAllocateInput, RentalCycleConfirm
 import type { RentalMiniProgramClientPorts } from "./miniprogram/ports";
 import type { RentalStaffClientPorts } from "./staff/ports";
 import type { RentalEnterpriseCycleBillPage, RentalEnterpriseCycleBillQuery } from "../src/recurring-rental";
+import type { RentalCycleRescheduleQuery, RentalCycleReschedulePreview, RentalCycleReschedulePrepareInput, RentalCycleRescheduleInput } from "../src/recurring-rental";
 import type { RentalCycleBillPage, RentalCycleBillQuery, RentalStaffCycleBillQuery, RentalCycleContactInput, RentalCycleCorrectInput } from "../src/recurring-rental";
 
 type Call = <T>(path: string, body?: object, operationId?: string) => Promise<T>;
@@ -42,6 +43,7 @@ function personal(call: Call) {
     enterpriseBills: (input:RentalEnterpriseCycleBillQuery)=>enterpriseBills(call,input),
     confirm: (input: RentalCycleConfirmInput) => call<RentalCycleReceipt>("/confirm", input, input.operationId),
     renewal: (query: RentalCycleRenewalQuery) => call<RentalCycleRenewalPreview>("/renewal", query),
+    reschedule:(input:RentalCycleRescheduleInput)=>call<RentalCycleReceipt>("/reschedule",input,input.operationId),
     renew: (input: RentalCycleRenewalInput) => call<RentalCycleReceipt>("/renew", input, input.operationId) };
 }
 export function createRentalMiniProgramCycleApi({ request }: RentalMiniProgramClientPorts) {
@@ -59,6 +61,8 @@ export function createRentalStaffCycleApi({ request }: RentalStaffClientPorts) {
     ...common(call),
     bills: (input: RentalStaffCycleBillQuery={})=>call<RentalCycleBillPage>("/bills",input),
     preview: (terms: RentalCycleTerms) => call<RentalCyclePlan>("/preview", terms),
+    reschedulePreview:(input:RentalCycleRescheduleQuery)=>call<RentalCycleReschedulePreview>("/reschedule-preview",input),
+    reschedulePrepare:(input:RentalCycleReschedulePrepareInput)=>call<RentalCycleReceipt>("/reschedule-prepare",input,input.operationId),
     draft: (input: RentalCycleDraftInput) => call<RentalCycleReceipt>("/draft", input, input.operationId),
     withdraw: (input: RentalCycleWithdrawInput) => call<RentalCycleReceipt>("/withdraw", input, input.operationId),
     issue: (input: RentalCycleIssueInput) => call<RentalCycleReceipt>("/issue", input, input.operationId),

@@ -39,6 +39,7 @@ import type {
   CreateAcquisitionEvidenceRequest, AcquisitionEvidenceFile, AcquisitionEvidenceObservation,
   CreateAssetControlEvidenceRequest, AssetControlEvidenceFile, AssetControlEvidenceObservation,
 } from "@rental-os/rental-core";
+import { createRentalStaffDispatchApi } from "@rental-os/rental-core/clients/staff";
 import { createRentalOrderApi } from "../orders/client";
 import { createRentalLocationApi } from "../locations/client";
 import { createRentalWorkOrderApi } from "../work-orders/client";
@@ -53,10 +54,15 @@ export function createRentalCatalogApi(
   const orders = createRentalOrderApi(request);
   const locations = createRentalLocationApi(request);
   const workOrders = createRentalWorkOrderApi(request);
+  // 商品资产端只接 SDK 的原件 GET，沿本页会话守卫读取，不开放调度写入口。
+  const { cost: dispatchCost } = createRentalStaffDispatchApi({
+    request: path => request(path, { retryAuthentication: false }),
+  });
   const periodPath = (target: AssetPeriodTarget) => "/rental/v1/asset-accounting/" + target.kind + "/" + encodeURIComponent(target.id);
   const exitPath = (id: string) => "/rental/v1/asset-exits/" + encodeURIComponent(id);
   const purchaseReturns = "/rental/v1/asset-purchase-returns";
   return {
+    dispatchCost,
     preventiveSchedule: (data: PreventiveAssetQuery, options?: ReadOptions) =>
       request<PreventiveAssetSchedule>("/rental/v1/preventive/asset-schedule", { ...options, method: "post", data, retryAuthentication: false }),
     purchaseReturns: (params: PurchaseReturnQuery, options?: ReadOptions) =>

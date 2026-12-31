@@ -44,6 +44,9 @@ export class ClientCyclesController {
   @Post("renew") @HttpCode(200) renew(@Req() req:Request,@Body() input:unknown) {
     return this.cycles.renew(personal(req),command(req,readCycleInput(cycleInputs.renew,input)));
   }
+  @Post("reschedule") @HttpCode(200) reschedule(@Req() req:Request,@Body() input:unknown) {
+    return this.cycles.reschedule(personal(req),command(req,readCycleInput(cycleInputs.reschedule,input)));
+  }
 }
 @Controller("rental/v1/cycles")
 export class RentalCyclesController {
@@ -62,6 +65,12 @@ export class RentalCyclesController {
   }
   @Post("preview") @HttpCode(200) preview(@Body() input:unknown) {
     return this.cycles.preview(cycleActor(),readCycleInput(cycleInputs.terms,input));
+  }
+  @Post("reschedule-preview") @HttpCode(200) reschedulePreview(@Body() input:unknown) {
+    return this.cycles.reschedulePreview(cycleActor(),readCycleInput(cycleInputs.rescheduleQuery,input));
+  }
+  @Post("reschedule-prepare") @HttpCode(200) reschedulePrepare(@Req() req:Request,@Body() input:unknown) {
+    return this.cycles.reschedulePrepare(cycleActor(),command(req,readCycleInput(cycleInputs.reschedulePrepare,input)));
   }
   @Post("draft") @HttpCode(200) draft(@Req() req:Request,@Body() input:unknown) {
     return this.cycles.draft(cycleActor(),command(req,readCycleInput(cycleInputs.draft,input)));

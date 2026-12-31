@@ -6329,6 +6329,7 @@ export interface RentalOrder {
   returnLocationSnapshot: RentalFulfillmentLocationSnapshot;
   /** 配送/上门类（customer_address 品类）订单的收货地址快照（含明文电话，运营视图）；自取、车辆据点类订单无此字段。 */
   deliveryAddressSnapshot?: RentalDeliveryAddressSnapshot;
+  /** 当前预约起点；只有正式原单改期可以变更，初始约定保留在原报价及变更前像。 */
   startAt: string;
   /** 承运寄送：经凭证核验的客户实际签收时点；其他履约方式为空。 */
   actualRentalStartAt?: string;
@@ -7099,15 +7100,24 @@ export interface ResumePickupRentalOrderChangeRequest {
   expectedUpdatedAt: string;
 }
 
+/** 改期只能引用已确认的原报价及来源修订，不接受客户端金额或支付状态。 */
+export interface RescheduleRentalOrderChangeRequest extends Omit<ApplyRentalOrderChangeRequest, "type"> {
+  type: "reschedule";
+  quoteId: string;
+  agreementId: string;
+  proposalId: string;
+  sourceHash: string;
+}
+
 export interface RentalOrderChange {
   id: string;
   tenantId: string;
   workspaceId: string;
   orderId: string;
   sequence: number;
-  type: "partial_line_cancel" | "service_cancel" | "post_pickup_exchange" | "resume_pickup";
+  type: "partial_line_cancel" | "service_cancel" | "post_pickup_exchange" | "resume_pickup" | "reschedule";
   status: "applied" | "rejected";
-  request: ApplyRentalOrderChangeRequest | ResumePickupRentalOrderChangeRequest;
+  request: ApplyRentalOrderChangeRequest | ResumePickupRentalOrderChangeRequest | RescheduleRentalOrderChangeRequest;
   beforeSnapshot: Record<string, unknown>;
   afterSnapshot: Record<string, unknown>;
   diff: Record<string, unknown>;

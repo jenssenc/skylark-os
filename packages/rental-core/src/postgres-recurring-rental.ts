@@ -5,12 +5,13 @@ import { z } from "zod";
 import { postgresUtc } from "./postgres-utc";
 import { requestFingerprint as hash } from "./postgres-idempotency";
 import { type CycleActor, CycleAccess, cyclePermit } from "./recurring-rental-access";
-import { cycleId, cycleHash, cycleOperation, cycleInputs } from "./recurring-rental-validation";
+import { cycleId, cycleHash, cycleOperation, cycleRescheduleProposal, cycleInputs } from "./recurring-rental-validation";
 import { CYCLE_BILL, CYCLE_CONTACT, CYCLE_MANAGE, CYCLE_RECONCILE, type RentalCycleSummary, type RentalCycleVersion,
   type RentalCyclePlan, type RentalCycleReceipt, type RentalCycleOriginal, type RentalCycleRejection, type RentalCycleStatus } from "./recurring-rental";
 import { cycleClock, cycleConflict, type CycleTx } from "./postgres-recurring-source";
 import { contactKey, cycleLedger } from "./postgres-recurring-billing";
 import { originalCycleRenewal } from "./postgres-recurring-renewal";
+import { cycleReschedules } from "./postgres-recurring-reschedule";
 import { EnterpriseOrderReaderService } from "./postgres-enterprise-orders";
 
 export interface AgreementRow {
@@ -37,14 +38,15 @@ export function checkCyclePlan(actor: CycleActor, row: AgreementRow) {
     || row.planHash !== planHash || planHash !== hash({ tenantId: actor.tenantId, workspaceId: actor.workspaceId, customerId,places,quoteHash,snapshot }))
     throw cycleConflict();
 }
-const receiptSchema = z.object({ action: z.enum(["draft","withdraw","confirm","issue","allocate","renew","contact","correct"]), operationId: cycleOperation,
-  changeId:cycleId.optional(),
+const receiptSchema = z.object({ action: z.enum(["draft","withdraw","confirm","issue","allocate","renew","contact","correct","reschedule_prepare","reschedule"]), operationId: cycleOperation,
+  changeId:cycleId.optional(),proposalId:cycleRescheduleProposal.optional(),
   state: z.literal("committed"), agreementId: cycleId, revision: z.number().int().positive(), planHash: cycleHash,
   occurredAt: z.string().datetime(), orderId: cycleId.optional(), sequence: z.number().int().positive().optional(),
   billId: cycleId.optional(), allocationId: cycleId.optional(), extensionId:cycleId.optional(),
   extensionState:z.enum(["pending_payment","effective"]).optional() }).strict().refine(r=>r.action==="renew"
     ? !!r.extensionId && !!r.extensionState && !!r.orderId && !r.billId && !r.allocationId && !r.sequence
-    : !r.extensionId && !r.extensionState).refine(r=>r.action==="correct" ? !!r.changeId && !!r.orderId && !r.billId && !r.allocationId && !r.sequence : !r.changeId);
+    : !r.extensionId && !r.extensionState).refine(r=>r.action==="correct" || r.action==="reschedule" ? !!r.changeId && !!r.orderId && !r.billId && !r.allocationId && !r.sequence : !r.changeId)
+    .refine(r=>r.action==="reschedule" || r.action==="reschedule_prepare" ? !!r.proposalId && !!r.orderId && !r.billId && !r.allocationId && !r.sequence : !r.proposalId);
 const command = "recurring.agreement";
 const refusal = z.object({state:z.literal("rejected"),occurredAt:z.string().datetime(),observedRevision:z.number().int().positive(),
   basis:cycleHash,decisionHash:cycleHash}).strict();
@@ -203,7 +205,7 @@ export class CycleStore {
     if (!verified || verified.operationId !== operationId || verified.agreementId !== record.agreementId || verified.action !== record.action
       || verified.revision !== record.revision || verified.occurredAt !== record.occurredAt.toISOString()
       || (verified.orderId ?? null) !== record.orderId) return unknown();
-    if (verified.action === "confirm" || verified.action === "renew") {
+    if (verified.action === "confirm" || verified.action === "renew" || verified.action === "reschedule") {
       if (!actor.client) throw new ForbiddenException("客户确认结果仅供本人核对");
     } else cyclePermit(actor, verified.action === "issue" ? CYCLE_BILL : verified.action === "allocate" || verified.action==="correct" ? CYCLE_RECONCILE
       : verified.action === "contact" ? CYCLE_CONTACT : CYCLE_MANAGE);
@@ -225,12 +227,19 @@ export class CycleStore {
       if (verified.action === "renew") {
         // 原申请的受理状态不可由当前补款状态替换。缺任一侧原件时不许可重发。
         try {
-          const original=await originalCycleRenewal(tx,actor,row,verified.revision);
+          const original=await originalCycleRenewal(tx,this,actor,row,verified.revision);
           if (!original || original.extensionId!==verified.extensionId || original.extensionState!==verified.extensionState) return unknown();
         } catch (error) {
           if (error instanceof ConflictException) return unknown();
           throw error;
         }
+      } else if (verified.action==="reschedule_prepare" || verified.action==="reschedule") {
+        try {
+          const history=await cycleReschedules(tx,this,actor,row,verified.revision);
+          if (verified.action==="reschedule_prepare" ? history.proposals.get(verified.proposalId!)?.revision!==verified.revision
+            : !history.reschedules.some(change=>change.appliedRevision===verified.revision && change.changeId===verified.changeId
+              && change.proposalId===verified.proposalId)) return unknown();
+        } catch (error) { if (error instanceof ConflictException) return unknown(); throw error; }
       } else if (verified.action !== "confirm") {
         // 只核到本次修订。之后的退款、冲正或下一期出账不改写这次办理的原结果。
         try {

@@ -169,7 +169,7 @@ async function orderBilling(tx:CycleTx,store:CycleStore,actor:CycleActor,row:Agr
     ARRAY(SELECT e.id FROM rental_order_extensions e WHERE e."tenantId"=o."tenantId" AND e."workspaceId"=o."workspaceId"
       AND e."orderId"=o.id AND e.status='pending_payment' ORDER BY e.sequence LIMIT 2) AS "extensionIds",
     EXISTS (SELECT 1 FROM rental_order_changes c WHERE c."tenantId"=${tenantId} AND c."workspaceId"=${workspaceId}
-      AND c."orderId"=${orderId} AND c.status='applied') AS applied,
+      AND c."orderId"=${orderId} AND c.status='applied' AND c.type<>'reschedule') AS applied,
     EXISTS (SELECT 1 FROM rental_order_idempotency_records r WHERE r."tenantId"=${tenantId} AND r."workspaceId"=${workspaceId}
       AND r."orderId"=${orderId} AND r.status='succeeded' AND r.action IN ('order.change.post-pickup-exchange','order.change.partial-cancel','order.resume_pickup')
       AND NOT EXISTS (SELECT 1 FROM rental_order_changes c WHERE c."tenantId"=r."tenantId" AND c."workspaceId"=r."workspaceId"
@@ -200,7 +200,7 @@ async function orderBilling(tx:CycleTx,store:CycleStore,actor:CycleActor,row:Agr
     :ledger.funding;
   const feeReviewPending=inspectionClosureError(changes.inspectionReviews) || changes.feeReviewPending || earlyReturn?.status==="pending"
     ? true : earlyReturn===null ? null : changes.feeReviewPending;
-  const periodChanged = order.startAt.toISOString()!==plan.startAt || order.endAt.toISOString()!==plan.endAt
+  const periodChanged = order.startAt.toISOString()!==ledger.effectivePlan.startAt || order.endAt.toISOString()!==plan.endAt
     || (order.effectiveEndAt ?? order.endAt).toISOString()!==endAt || order.fulfillmentLocationId!==plan.locationId
     || order.finalPayableAmount == null || changes.unlinked;
   const returnUnverified=ending && !cancelled && (!closing?.returnRecordedAt || closing.returnRecordedAt>observed
@@ -234,6 +234,7 @@ async function orderBilling(tx:CycleTx,store:CycleStore,actor:CycleActor,row:Agr
   const pendingApplication=awaitingRenewal && changes.extensionIds.length===1 && pending.length===1
     && pending[0].extensionId===changes.extensionIds[0] ? pending[0] : undefined;
   return {orderStatus,review,funding,ending,terminal,sources,issued,allocations,appliedPayments,orderId,renewals,periods,endAt,contacts,
+    effectivePlan:ledger.effectivePlan,reschedules:ledger.reschedules,rescheduleProposal:ledger.rescheduleProposal,
     awaitingRenewal,pendingApplication,carrier:changes.carrier,feeReviewPending,
     billedExcess:ledger.billedExcess,
     closing,changeFacts,earlyReturn,separateFees,
@@ -248,9 +249,9 @@ type ChangeFacts=Awaited<ReturnType<typeof cycleChangeFacts>>;
 async function cycleSchedule(tx:CycleTx,store:CycleStore,actor:CycleActor,row:AgreementRow,through:number,credit?:CycleReturnCredit,changes?:ChangeFacts) {
   const {tenantId,workspaceId}=actor,{orderId,plan}=row;
   if (!orderId || !row.confirmedAt || through<2 || through>row.revision) throw cycleConflict();
-  const schedule=await cycleRenewals(tx,actor,row,through);
+  const schedule=await cycleRenewals(tx,store,actor,row,through);
   const {renewals,periods:original,payable:originalPayable,endAt}=schedule;
-  const amendment=await cycleCorrection(tx,actor,row,through,schedule,credit,async()=>{
+  const amendment=await cycleCorrection(tx,actor,{...row,plan:schedule.effectivePlan},through,schedule,credit,async()=>{
     // 原操作回读和企业用单人的账期摘要不取整份资金。仅已决定的提前归还更正才反查原件。
     const order=await tx.rentalOrder.findFirst({where:{tenantId,workspaceId,id:orderId,customerId:row.customerId,quoteId:row.quoteId},
       select:{status:true}});
@@ -265,7 +266,7 @@ async function cycleSchedule(tx:CycleTx,store:CycleStore,actor:CycleActor,row:Ag
   const versions=amendment?.versions ?? [];
   const periods=amendment?.revised ? [...amendment.revised,...original.slice(amendment.revised.length)] : original;
   const payable=versions.reduce((total,{correction:c})=>sumMoney([total,c.revisedRent,-c.originalRent]),originalPayable);
-  const timeline=new Map<number,number>();
+  const timeline=new Map<number,number>(schedule.rescheduleTimeline);
   for (const renewal of renewals) timeline.set(renewal.revision+1,Date.parse(renewal.confirmedAt));
   for (const {correction:c} of versions) {
     if (timeline.has(c.revision)) throw cycleConflict();
@@ -311,6 +312,7 @@ async function cycleSchedule(tx:CycleTx,store:CycleStore,actor:CycleActor,row:Ag
     checkEntry(b,b,b.issuedAt);
   }
   return {renewals,periods,payable,endAt,timeline,issued,checkEntry,proof,fields,atRevision,correction,corrections:versions.map(v=>v.correction),
+    effectivePlan:schedule.effectivePlan,reschedules:schedule.reschedules,rescheduleProposal:schedule.rescheduleProposal,
     pendingCorrection:amendment?.pendingTarget!==undefined ? amendment.pending : undefined,correctionTarget:amendment?.pendingTarget};
 }
 
@@ -319,12 +321,12 @@ export async function cycleStatementHeaders(tx:CycleTx,store:CycleStore,actor:Cy
   if (!row.plan.enterprisePayer || !row.orderId || !await store.orderBound(tx,actor,row)) throw cycleConflict();
   const order=await store.access.order(tx,actor,row.orderId,row.customerId);
   if (order.quoteId!==row.quoteId || order.currency!==row.plan.currency) throw cycleConflict();
-  const {issued,periods,correction,corrections}=await cycleSchedule(tx,store,actor,row,row.revision);
+  const {issued,periods,correction,corrections,reschedules,rescheduleProposal}=await cycleSchedule(tx,store,actor,row,row.revision);
   const bills=issued.map((bill):RentalCycleBill=>({billId:bill.id,sequence:bill.sequence,amount:periods[bill.sequence-1].amount,
     ...(correction && bill.revision<correction.revision?{issuedAmount:money(bill.amount)}:{}),
     issuedAt:bill.issuedAt.toISOString(),dueAt:bill.dueAt.toISOString(),allocations:[],collected:null,refunded:null,
     unpaid:null,overdue:null,collection:"unknown"}));
-  return {bills,orderStatus:order.status.toLowerCase(),correction,...(corrections.length?{corrections}:{})};
+  return {bills,orderStatus:order.status.toLowerCase(),correction,reschedules,rescheduleProposal,...(corrections.length?{corrections}:{})};
 }
 
 export async function cycleLedger(tx:CycleTx,store:CycleStore,actor:CycleActor,row:AgreementRow,through:number) {
@@ -333,7 +335,8 @@ export async function cycleLedger(tx:CycleTx,store:CycleStore,actor:CycleActor,r
 async function readLedger(tx:CycleTx,store:CycleStore,actor:CycleActor,row:AgreementRow,through:number,corporateId?:string,credit?:CycleReturnCredit,changes?:ChangeFacts) {
   const {tenantId,workspaceId}=actor,{orderId,plan}=row;
   if (!orderId || !row.confirmedAt) throw cycleConflict();
-  const {renewals,periods,payable,endAt,timeline,issued,checkEntry,proof,fields,atRevision,correction,corrections,pendingCorrection,correctionTarget}
+  const {renewals,periods,payable,endAt,timeline,issued,checkEntry,proof,fields,atRevision,correction,corrections,pendingCorrection,correctionTarget,
+    effectivePlan,reschedules,rescheduleProposal}
     =await cycleSchedule(tx,store,actor,row,through,credit,changes);
   const balance=await store.access.sources.foundation.funding.listEvents(tenantId,workspaceId,orderId,tx,{realOnly:true});
   if (balance.orderId!==orderId || balance.balanceBasis!=="real") throw cycleConflict();
@@ -510,7 +513,7 @@ async function readLedger(tx:CycleTx,store:CycleStore,actor:CycleActor,row:Agree
   // 更正可能使一期超收而另一期仍欠款。只计本期已入账的净分配，绝不将它转作另一期实收。
   const billedExcess=sumMoney(issued.map(b=>Math.max(0,sumMoney([appliedByBill.get(b.id) ?? 0,-periods[b.sequence-1].amount]))));
   return {balance,uncertain,unverifiedSecurity,funding,sources,issued,allocations,appliedPayments,renewals,periods,payable,endAt,contacts,billedExcess,
-    correction,corrections,pendingCorrection,correctionTarget};
+    correction,corrections,pendingCorrection,correctionTarget,effectivePlan,reschedules,rescheduleProposal};
 }
 
 export function contactKey(orderId:string,bill:Pick<Issued,"id"|"sequence"|"dueAt">) {
@@ -878,7 +881,7 @@ export function cycleReminders(state:CycleBilling, view:RentalCycleAgreement) {
   const pending=state.pendingApplication;
   const finalPeriod=state.periods.at(-1);
   if (pending) add("renewal_pending",pending.extensionId,pending.confirmedAt);
-  else if (!state.awaitingRenewal && !state.carrier && !view.plan.enterprisePayer && state.feeReviewPending===false
+  else if (!state.awaitingRenewal && !state.reschedules.length && !state.carrier && !view.plan.enterprisePayer && state.feeReviewPending===false
     && state.renewals.length<366 && state.periods.length<366 && finalPeriod && finalPeriod.startAt<=view.observedAt && view.observedAt<state.endAt
     && (state.orderStatus==="ready_for_pickup" || state.orderStatus==="renting")
     && (!state.review || state.review==="allocation_pending") && view.progress?.changesComplete

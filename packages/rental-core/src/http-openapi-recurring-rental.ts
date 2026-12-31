@@ -4,6 +4,7 @@ import { ASSET_PROFILE_ID_PATTERN,ASSET_PROFILE_OPERATION_PATTERN } from "./asse
 import { cyclePermission } from "./http-recurring-rental-policy";
 import { RENTAL_PRICING_UNIT_CODES } from "./contracts";
 const text={type:"string"}, id={...text,pattern:ASSET_PROFILE_ID_PATTERN}, operationId={...text,pattern:ASSET_PROFILE_OPERATION_PATTERN};
+const proposalId={...text,pattern:"^cycle-reschedule:[a-f0-9]{64}$"};
 const at={...text,format:"date-time"}, planHash={...text,pattern:"^[a-f0-9]{64}$"}, bool={type:"boolean"};
 const positive={type:"integer",minimum:1}, count={type:"integer",minimum:0}, amount={type:"number",minimum:0,multipleOf:0.01};
 const lead={...count,maximum:366}, sequence={...positive,maximum:366}, kind=values("payment","refund","corporate_allocation");
@@ -70,7 +71,7 @@ const delta={type:"number",multipleOf:0.01};
 const change={changeId:id,sequence:positive,appliedAt:at,type:values("partial_line_cancel","service_cancel","post_pickup_exchange")};
 const reading={orderLineId:id,itemGroupId:id,fieldCode:text,unit:text,startAt:at,endAt:at,
   baseline:unitValue,current:unitValue,delta:unitValue,corrected:bool};
-const progress=obj({effectiveEndAt:at,orderRenewalPending:bool,pickupResumedAt:arrayOf(at),changesComplete:bool,originalServices:ref("RentalOriginalServiceProgress"),
+const progress=obj({effectiveStartAt:at,effectiveEndAt:at,orderRenewalPending:bool,pickupResumedAt:arrayOf(at),changesComplete:bool,originalServices:ref("RentalOriginalServiceProgress"),
   usage:obj({state:values("recorded","incomplete","not_applicable"),intervals:arrayOf(obj({...reading,sequence},Object.keys(reading)))}),
   changes:arrayOf(obj({...change,amounts:obj({additional:amount,refund:amount,depositDelta:delta,preauthorizationDelta:delta}),
     exchangeAdjustment:{oneOf:[obj({status:values("awaiting_review","not_posted","unresolved")}),
@@ -93,7 +94,12 @@ const renewalPreview={...renewalQuery,orderId:id,originalEndAt:at,currency:text,
   payableAmount:amount,depositDelta:amount,preAuthDelta:amount,paymentRequired:bool,periods:arrayOf(period)};
 const renewal=obj({...renewalPreview,extensionId:id,confirmedAt:at,effectiveAt:at,supersededAt:at,status:values("pending_payment","effective","cancelled","expired")},
   [...Object.keys(renewalPreview),"extensionId","confirmedAt","status"]);
-const receipt=obj({...version,operationId,state:values("committed"),action:values("draft","withdraw","confirm","issue","allocate","renew","contact","correct"),changeId:id,
+const rescheduleQuery={...version,quoteId:id};
+const reschedulePreview={...rescheduleQuery,orderId:id,sourceHash:planHash,expectedUpdatedAt:at,originalStartAt:at,originalEndAt:at,
+  startAt:at,endAt:at,currency:text,payableAmount:amount,differenceAmount:delta,additionalAmount:amount,refundReviewAmount:amount,
+  periods:arrayOf(period),inventory:values("recheck_on_confirm")};
+const reschedule=obj({...reschedulePreview,changeId:id,proposalId,appliedAt:at,appliedRevision:version.revision});
+const receipt=obj({...version,operationId,state:values("committed"),action:values("draft","withdraw","confirm","issue","allocate","renew","contact","correct","reschedule_prepare","reschedule"),changeId:id,proposalId,
   extensionId:id,extensionState:values("pending_payment","effective"),
   occurredAt:at,orderId:id,sequence,billId:id,allocationId:id},[...Object.keys(version),"operationId","state","action","occurredAt"]);
 const command={...version,operationId}, yes={...bool,enum:[true]};
@@ -112,6 +118,7 @@ export const CYCLE_SCHEMAS: Record<string,SchemaObject> = {
   CycleBillPage:obj({observedAt:at,items:arrayOf(obj({...billItem,termination,issuedAmount:amount,corporateApplied:amount,excess:amount,review,contactReminderId:planHash},Object.keys(billItem))),next:cursor},["observedAt","items"]),
   CyclePage:obj({items:arrayOf(obj({...head,orderId:id},Object.keys(head))),total:count,page:positive,pageSize:positive}),
   CycleDetail:obj({...head,orderId:id,confirmedAt:at,plan,observedAt:at,orderStatus:text,bills:arrayOf(bill),nextIssue:sequence,renewals:arrayOf(renewal),
+    reschedules:arrayOf(reschedule),rescheduleProposal:obj({proposalId,preparedRevision:version.revision,preparedAt:at,reason:text,preview:obj(reschedulePreview)}),
     review,progress,settlement,contacts:arrayOf(contact),reminders:arrayOf(reminder),
     correction:obj({...correction,revision:version.revision,recordedAt:at}),
     corrections:{...arrayOf(obj({...correction,revision:version.revision,recordedAt:at})),maxItems:51},
@@ -123,6 +130,10 @@ export const CYCLE_SCHEMAS: Record<string,SchemaObject> = {
   CycleDraft:obj({operationId,terms,planHash}),CycleWithdraw:obj({...command,reason:{...text,minLength:1,maxLength:500}}),
   CycleConfirm:obj({...command,acceptTerms:yes,acceptWholePeriod:yes,acceptEnterprisePayer:yes},[...Object.keys(command),"acceptTerms"]),
   CycleRenewalQuery:obj(renewalQuery),CycleRenewalPreview:obj(renewalPreview),
+  CycleRescheduleQuery:obj(rescheduleQuery),CycleReschedulePreview:obj(reschedulePreview),
+  CycleReschedulePrepare:obj({...rescheduleQuery,operationId,sourceHash:planHash,reason:{...text,minLength:1,maxLength:500},operatorConfirmed:yes}),
+  CycleReschedule:obj({...command,proposalId,sourceHash:planHash,acceptTerms:yes,acceptWholePeriod:yes,acceptEnterprisePayer:yes},
+    [...Object.keys(command),"proposalId","sourceHash","acceptTerms"]),
   CycleRenew:obj({...renewalQuery,operationId,previewHash:planHash,acceptTerms:yes,acceptWholePeriod:yes},
     [...Object.keys(renewalQuery),"operationId","previewHash","acceptTerms"]),
   CycleContact:obj({...command,...contactFields}),
@@ -151,6 +162,9 @@ export const CYCLE_OPERATIONS: ContractOperation[] = [
   endpoint(true,"enterprise/bills","EnterpriseBills","按当前企业订单及财务读权核对本空间企业付款账期，逐单审计","EnterpriseBills","EnterpriseBillPage"),
   endpoint(true,"renewal","Renewal","本人复核原单下一段有限租期及应补金额，不占货","RenewalQuery","RenewalPreview"),
   endpoint(true,"renew","Renew","按已确认试算提交原续租申请，待补款不延长租期","Renew"),
+  endpoint(true,"reschedule","Reschedule","本人确认经办原报价方案，同事务核库存并改期，不派发补退款","Reschedule"),
+  endpoint(false,"reschedule-preview","ReschedulePreview","按未使用原报价核原单可改排期，确认时重新核库存","RescheduleQuery","ReschedulePreview"),
+  endpoint(false,"reschedule-prepare","ReschedulePrepare","经办确认改期方案，保留原号并等待原客户本人确认","ReschedulePrepare"),
   endpoint(false,"preview","Preview","按原报价试算，不占货或产生应收","Terms","Plan"),
   endpoint(false,"draft","Draft","按试算版本拟定协议","Draft"),endpoint(false,"withdraw","Withdraw","撤回未确认协议","Withdraw"),
   endpoint(false,"issue","Issue","按原单租金确认到期账单，不另记应收","Issue"),
