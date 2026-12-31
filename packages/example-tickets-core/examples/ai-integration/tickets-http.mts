@@ -7,7 +7,8 @@ import { createRequire } from "node:module";
 import type { ZodTypeAny, infer as ZodInfer } from "zod";
 import { CoreHttpContributionSchema, CoreOpenApiContributionSchema, coreOpenApiSchema } from "@rental-os/core-contracts";
 import { createTicketsHttpContribution, createTicketsOpenApi, TicketError } from "@rental-os/example-tickets-core";
-import { TicketsStartOriginalSchema, TicketsTaskDiagnosticsSchema, TICKETS_TASK_DIAGNOSTICS_DOCUMENT, TICKETS_AI_TASK_RESPONSES } from "@rental-os/example-tickets-core/ai-http";
+import { TicketsStartOriginalSchema, TicketsTaskDiagnosticsSchema, TICKETS_TASK_DIAGNOSTICS_DOCUMENT, TICKETS_AI_TASK_RESPONSES,
+  TICKETS_AI_READ_HTTP, TICKETS_AI_READ_RESPONSES as TICKETS_READ_RESPONSES } from "@rental-os/example-tickets-core/ai-http";
 import { aiLeafToOpenApi30 } from '@rental-os/platform-contracts/ai-gateway';
 import { TICKETS_AI_INPUTS, type TicketsAiAction, type TicketsAiRequests, type TicketsAiRequest } from "./tickets-application.mjs";
 import { TicketsAiPolicySchema, TicketsAiPublicationReceiptSchema } from "./tickets-publication.mjs";
@@ -23,13 +24,16 @@ const publicationResponses = {
   publish: TicketsAiPublicationReceiptSchema,
   publicationOperation: z.object({ receipt: TicketsAiPublicationReceiptSchema.nullable(), retryable: z.literal(false), absence: z.literal("not_proof_of_no_commit") }).strict()
 };
-const responses: typeof TICKETS_AI_TASK_RESPONSES & typeof publicationResponses = {
-  ...TICKETS_AI_TASK_RESPONSES, ...publicationResponses
+const responses: typeof TICKETS_AI_TASK_RESPONSES & typeof publicationResponses & typeof TICKETS_READ_RESPONSES = {
+  ...TICKETS_AI_TASK_RESPONSES, ...publicationResponses, ...TICKETS_READ_RESPONSES
 } satisfies Record<TicketsAiAction, ZodTypeAny>;
 const writes = new Set<TicketsAiAction>(["publish", "prepareInput", "createTask", "prepareApproval", "decide", "execute", "observeInterrupted"]);
-const historical = new Set<TicketsAiAction>(["originalInput", "originalTask", "result", "observeInterrupted", "taskList", "taskAttention",
+const historical = new Set<TicketsAiAction>(["readReceipt", "originalInput", "originalTask", "result", "observeInterrupted", "taskList", "taskAttention",
   "taskDeliveries", "taskDeliveryPreview", "taskEvents", "taskDiagnostics"]);
-const descriptions: Record<TicketsAiAction, string> = { status: "读取工单内置任务当前可用性", publication: "读取精确工具发布及累计限额",
+const descriptions: Record<TicketsAiAction, string> = {
+  readTicket: '经当前技能配置和原工单权限只读状态，不调用模型',
+  readReceipt: '经当前技能配置只读本人原操作状态，缺原收据不推断未执行',
+  status: "读取工单内置任务当前可用性", publication: "读取精确工具发布及累计限额",
   readFacts: "只读当前受权工单依据，不保存输入、不准备批准或执行",
   taskList: "在当前本人范围按原任务编号、状态和创建时间筛选，复用同一原游标和工单对象读权", taskEvents: "受权读取同一原Task事件，不暴露正文或自动恢复执行",
   taskAttention: "按原任务筛选和游标或准确编号，只读复核本人待确认的原提案或结果待核的原步骤，不返回正文或操作权",
@@ -42,7 +46,9 @@ const descriptions: Record<TicketsAiAction, string> = { status: "读取工单内
   execute: "经原Runner执行已批准的同一工单动作", observeInterrupted: "计量观察原中断任务，不重放工具", result: "核对原任务、批准消费和工单收据" };
 export const TICKETS_AI_HTTP = Object.fromEntries(Object.entries(TICKETS_AI_INPUTS).map(([name, body]) => {
   const action = name as TicketsAiAction;
-  return [action, { path: `ai/${action.replace(/[A-Z]/gu, letter => `-${letter.toLowerCase()}`)}`, method: "POST" as const, body, response: responses[action], write: writes.has(action),
+  const path = action === 'readTicket' || action === 'readReceipt' ? TICKETS_AI_READ_HTTP[action].path.slice(1)
+    : `ai/${action.replace(/[A-Z]/gu, letter => `-${letter.toLowerCase()}`)}`;
+  return [action, { path, method: "POST" as const, body, response: responses[action], write: writes.has(action),
     permission: ["readFacts", "prepareInput", "createTask", "prepareApproval", "execute"].includes(action) ? "start" as const : "read" as const,
     purpose: historical.has(action) ? "original_receipt" as const : "business" as const, summary: descriptions[action] }];
 })) as { [Action in TicketsAiAction]: { path: string; method: "POST"; body: typeof TICKETS_AI_INPUTS[Action]; response: typeof responses[Action];

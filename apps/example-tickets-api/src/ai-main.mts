@@ -17,7 +17,8 @@ import type { PlatformDiagnosticRecorder } from "@rental-os/platform-server/diag
 import { TicketsHttpModule } from "@rental-os/example-tickets-core/nest";
 import { createTicketsAiStatus, TicketAiRouteStateSchema } from "@rental-os/example-tickets-core";
 import { createTicketsAiRequests, TICKETS_AI_DIAGNOSTIC_OPERATIONS, TicketsAiHttpModule, createTicketsAiHttpContribution, createTicketsAiOpenApi,
-  withTicketsAiRequest, type TicketsAiHttpRequest, type TicketsAiRequests } from "@rental-os/example-tickets-core/ai";
+  withTicketsAiRequest, createTicketsAiContribution, type TicketsAiHttpRequest, type TicketsAiRequests } from "@rental-os/example-tickets-core/ai";
+import { createTicketsAiCollaborationHost } from './ai-collaboration.mjs';
 import { bootstrapTickets } from "./main.js";
 import { ticketsApplicationModule, type TicketsAssembly } from "./app.module.js";
 import { createTicketsAiCostObserver, observeTicketsAiQuery, ticketsAiCostCheckpoint, withTicketsAiTransactionCosts } from "./physical-observation.js";
@@ -38,6 +39,8 @@ export function selectTicketsAiApplication(value: CoreDeploymentLock, directory:
   return ticketsApplicationModule(lock, {
     diagnosticOperations: TICKETS_AI_DIAGNOSTIC_OPERATIONS,
     capabilities: { http: createTicketsAiHttpContribution(), data: [plan], files: new Map([[selected.id, files]]),
+      ai: { contribution: createTicketsAiContribution(lock.cores[0].manifest), configure: source =>
+        createTicketsAiCollaborationHost({ ...source, principals: source.tickets.principals }) },
       composeRuntimeSchema: platformSchema => composePublicAiPrismaSchema(platformSchema, contribution) },
     openapi: createTicketsAiOpenApi(),
     business({ platformServer, dependencies, assembledToken, diagnostics }) {
@@ -73,6 +76,8 @@ export function selectTicketsAiApplication(value: CoreDeploymentLock, directory:
             }
           });
           const requests = createTicketsAiRequests({ database: costEnabled ? withTicketsAiTransactionCosts(database) : database,
+            readCapabilities: assembly.aiReads, readCollaborationMemberOn: (tx, reference) =>
+              assembly.application.aiConfiguration.readCollaborationMemberOn(tx, reference),
             auth, secrets, subscriptions, recorder, tickets: assembly.tickets,
             ...(costEnabled ? { runnerDiagnostic: (value: unknown) => logger.log(JSON.stringify({
               ...(value && typeof value === "object" ? value : {}), diagnosticAtMs: performance.now(), costs: ticketsAiCostCheckpoint()

@@ -22,6 +22,27 @@ export const TicketsTaskDiagnosticsSchema = z.custom<DiagnosticObjectSnapshot>(v
 });
 
 const ref = z.string().uuid(), revision = z.number().int().min(1).max(4294967295), textHash = z.string().regex(/^[a-f0-9]{64}$/);
+/** 仅按当前技能与原对象读权核对有限状态；读取一次不代表已按协作模板执行。 */
+export const TICKETS_AI_READ_INPUTS = {
+  readTicket: z.object({ ticketId: TicketIdSchema }).strict(),
+  readReceipt: z.object({ operationId: TicketIdSchema }).strict(),
+} as const;
+const ticketReadState = TicketSchema.pick({ id: true, state: true, revision: true });
+export const TICKETS_AI_READ_RESPONSES = {
+  readTicket: ticketReadState,
+  readReceipt: z.discriminatedUnion("status", [
+    z.object({ status: z.literal("recorded"), operationId: TicketIdSchema, historicalSnapshot: z.literal(true), ticket: ticketReadState }).strict(),
+    // 缺原收据不能证明未执行，也不能据此重发。
+    z.object({ status: z.literal("unavailable") }).strict(),
+  ]),
+} as const;
+/** 相对原 Core HTTP 前缀，与现有 TASK_HTTP 相同；不含调用方可替换的租户或服务地址。 */
+export const TICKETS_AI_READ_HTTP = {
+  readTicket: { path: "/ai/read-ticket", body: TICKETS_AI_READ_INPUTS.readTicket, response: TICKETS_AI_READ_RESPONSES.readTicket },
+  readReceipt: { path: "/ai/read-receipt", body: TICKETS_AI_READ_INPUTS.readReceipt, response: TICKETS_AI_READ_RESPONSES.readReceipt },
+} as const;
+export type TicketsAiReadAction = keyof typeof TICKETS_AI_READ_INPUTS;
+export type TicketsAiReadResponses = { [Action in TicketsAiReadAction]: z.infer<typeof TICKETS_AI_READ_RESPONSES[Action]> };
 /** 此元数据与原计划/执行登记共用；发现入口不发布工具或授予权限。 */
 export const TICKETS_START_TOOL = Object.freeze({ code: "example-tickets.ticket.start", version: "1", scene: "example-tickets.start" });
 export const TicketsStartOutputSchema = z.object({ operationId: TicketIdSchema, ticketId: TicketIdSchema, replayed: z.boolean() }).strict();

@@ -20,6 +20,7 @@ import { createAiTaskTransactionBoundary } from "@rental-os/ai-native-server/tas
 import { createTenantConfigurationTransactions } from "@rental-os/ai-native-server/tenant-configuration-transactions";
 import { aiTaskAccessFromContext, createPublicTaskObservation } from "@rental-os/ai-native-server/task-observation";
 import { TICKETS_START_TOOL, prepareTicketsStart, type TicketsTransactionHost } from "./tickets-start.mjs";
+import { TICKETS_READ_INPUTS, type TicketsAiReadRequests } from './tickets-collaboration.mjs';
 import { TicketsAiAuthority, TicketsAiSceneError, TicketsAiUnknownError, TICKETS_AI_TRANSACTION,
   ticketsAiCreationKey, ticketsAiEntryPermission, ticketsAiPrincipal, type TicketsBoundAuthority } from "./tickets-authority.mjs";
 import { createTicketsAiPublication, TicketsAiPublicationCommandSchema } from "./tickets-publication.mjs";
@@ -34,7 +35,7 @@ const { z } = createRequire(import.meta.url)("zod") as typeof import("zod");
 const taskRef = z.object({ taskId: z.string().uuid() }).strict(), sourceRef = z.object({ inputRef: z.string().uuid() }).strict();
 const operationRef = TICKETS_AI_TASK_INPUTS.originalInput;
 export const TICKETS_AI_INPUTS = {
-  ...TICKETS_AI_TASK_INPUTS,
+  ...TICKETS_AI_TASK_INPUTS, ...TICKETS_READ_INPUTS,
   publication: z.object({}).strict(), publish: TicketsAiPublicationCommandSchema,
   publicationOperation: z.object({ operationId: z.string().uuid() }).strict()
 } as const;
@@ -47,6 +48,9 @@ export function createTicketsAiRequests(input: {
   subscriptions: Pick<SubscriptionService, "lockCategoryCommercialContextInPostgresTransaction">;
   assertDataAvailable(database: Pick<Tx, "$queryRaw">): Promise<void>;
   clock?: () => Date;
+  /** 宿主原成员及有效岗位，在协作创建和领取的同一 Native 复验。 */
+  readCollaborationMemberOn?: Parameters<typeof createPublicTenantTaskAuthority>[0]['readCollaborationMemberOn'];
+  readCapabilities?: TicketsAiReadRequests;
   runnerDiagnostic?: Parameters<typeof createTicketsAiRunner>[0]["diagnostic"];
   recorder?: PlatformDiagnosticRecorder;
 }) {
@@ -57,8 +61,13 @@ export function createTicketsAiRequests(input: {
     value: unknown, signal: AbortSignal): Promise<unknown> {
     if (!Object.hasOwn(TICKETS_AI_INPUTS, action)) throw new TicketsAiSceneError("authority_unavailable");
     const command = TICKETS_AI_INPUTS[action].parse(value);
+    if (action === 'readTicket' || action === 'readReceipt') {
+      if (!input.readCapabilities) throw new TicketsAiSceneError('authority_unavailable');
+      return input.readCapabilities.consume(action, command, signal);
+    }
     const scene = new TicketsAiAuthority(db, input.tickets, input.subscriptions, signal, clock);
     const originalAuthority = await createPublicTenantTaskAuthority({ db, auth: input.auth, principals: input.principals,
+      readCollaborationMemberOn: input.readCollaborationMemberOn,
       creationPermission: "example-tickets:ticket:start", entryPermission: ticketsAiEntryPermission, clock,
       assertDataAvailable: input.assertDataAvailable, assertTaskAction: scene.assertTaskAction.bind(scene), assertReference: scene.assertReference.bind(scene) }).bind(request, signal);
     // Root action observations also use one original Native: the public action

@@ -1,5 +1,17 @@
 # 工单 Core 的可选 AI / MCP 接入
 
+## 公共只读技能与协作配置
+
+`/ai` 正式出口的 `createTicketsAiContribution(manifest)` 仅接受同版完整工单 AI 清单，声明当前工单核对与本人原操作核对两个只读技能、角色及模板。声明沿[原实现](tickets-collaboration.mts)与原 `TicketsService.get`／`receipt`，输入只接明确工单号或原操作号，输出只有对象 ID、状态、修订；原收据另保留操作号与 `historicalSnapshot`。不输出标题、说明、租户、成员或受派者。缺收据返回 `unavailable`，不能据此重发原动作。
+
+两项技能均不声明模型策略，不调用模型或外部服务。普通查看、MCP/OAuth 同意、工单开始处理的 C05 批准都不构成模型外发许可。角色和模板来自本 Core，宿主从原注册目录绑定准确版本和摘要，企业还须分别分配原技能与协作模板；成员目录不授予执行权。现有协作政策合同仍要求已核文本路线依据，缺该来源时配置新协作明确不可用，不创建默认路线。确定性技能读取不需要模型调用。
+
+显式宿主将 `createInstalledAiCollaborationConfigurationAuthority` 装入原公共 Core 应用，管理端沿原协作配置与原号接口，技能读取沿同一 `TicketsAiHttpModule` 的 `read-ticket`／`read-receipt`。新技能逐次交原公共快通道，交付前再核原对象和当前配置；失权、错版或缺配置不返回正文。停用技能不改变普通工单的原收据入口。运行请求向原 `createPublicTenantTaskAuthority` 转交同一 `readCollaborationMemberOn`，不凭目录给不支持的场景签发 Task，也不修改原开始处理的 C05、工具或收据。
+
+浏览器只从 `@rental-os/example-tickets-core/ai-http` 导入 `TICKETS_AI_READ_HTTP`、`TICKETS_AI_READ_INPUTS`、`TICKETS_AI_READ_RESPONSES` 及 `TicketsAiReadResponses`。路径相对原 Core 前缀，分别为 `/ai/read-ticket` 与 `/ai/read-receipt`；请求不接主体或租户，响应不带业务正文，原收据明确 `historicalSnapshot: true`。服务端 HTTP、OpenAPI 与技能使用相同 schema，`/ai` 的 `TICKETS_READ_INPUTS`／`TICKETS_READ_RESPONSES` 只是同一对象的再导出。`executeFastPath` 是按原技能授权的确定性只读入口，读一次不代表已按模板创建、领取或执行协作任务。
+
+旧固定包及原宿主继续沿原单工具和 GUI，新装配只接同版贡献，不能补造角色或把新声明套到旧任务。此公共样例只证明已支持宿主的选装接点，不代替独立作者、跨 Core 协作或真实模型及业务验收。
+
 本目录提供两个 **MCP 只读适配**（当前可见工单、本人原收据），以及供原计量Runner登记的 **开始处理工单** 批准执行参加者。它们调用普通Core的同一`TicketsService`，复用[HTTP / Zod合同](../../src/http.ts)，不重写工单权限、状态转换或存储。普通Core无需导入本目录，也不需要模型或MCP。[普通业务与安装](../../README.md)
 
 内置任务使用显式`@rental-os/example-tickets-core/ai`请求端口、独立编译/标准包命令和[可选HTTP宿主](../../../../apps/example-tickets-api/README.md#可选工单ai宿主)。内置AI与MCP分别接入、分别验收；参加者编译通过不代表所选部署的数据库、OAuth或完整业务闭环已可用。

@@ -1,5 +1,9 @@
 # 公共底座与工单 Core 示范宿主
 
+显式 AI 组合还将工单 Core 的[只读技能与协作声明](../../packages/example-tickets-core/examples/ai-integration/README.md#公共只读技能与协作配置)登记到同一原 catalogue；[选装接线](src/ai-collaboration.mts)实例化公共协作配置适配，复用原 settings、当前租户管理员配置事务和成员 Native。原技能配置、协作配置及原号均沿公共 Core 管理接口，不另建配置账。运行任务的 `readCollaborationMemberOn` 与成员目录、逐岗限制来自同一个 `application.aiConfiguration`。
+
+配置新协作须具有原合同要求的已核文本路线及明确分配；缺来源保持不可用。读取技能本身没有模型策略或调用器，只返回有限结构化状态。普通包／无 AI 不导入该接线；旧包缺少新正式贡献时保留其原 GUI 和单工具路径，不能伪造新版模板。此接入不增工单写权，也不替代独立作者或跨 Core 实办。
+
 这个组合只选择 `example-tickets`，不构建或导入Rental。公共登录、租户 / 人员角色、外观、身份与数据库从独立公共包复用，工单领域 / 迁移 / HTTP属于工单Core。默认无Core仍用 [公共宿主](../platform-api/README.md) 的独立命令。
 
 ## 单工单的五步

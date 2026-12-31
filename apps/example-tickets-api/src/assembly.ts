@@ -1,5 +1,7 @@
 /** 示例宿主只选择工单Core，公共实现通过正式出口复用；实际版本/来源由显式部署锁提供。 */
 import { CoreDeploymentLockSchema, coreDeploymentHostVersions, type CoreDeploymentLock, type CoreHttpContribution } from "@rental-os/core-contracts";
+import type { CoreAiContribution } from '@rental-os/core-contracts/ai';
+import type { CoreAiCollaborationConfigurationAuthority } from '@rental-os/core-contracts/ai/collaboration-configuration';
 import { createCoreDeployedCatalogueFactory, createCoreTransactionCatalogues, type CoreDeploymentAvailability } from "@rental-os/core-host";
 import { createPostgresCoreDeploymentObservation, type CorePostgresDataPlan } from "@rental-os/core-host/postgres-deployment";
 import type { CoreHostSqlTransaction } from "@rental-os/core-host/postgres";
@@ -26,6 +28,14 @@ export type TicketsCorePackageOptions = Pick<
 
 /** 仅受控启动源码提供可选贡献；包或请求字段不能指定实现。 */
 export interface TicketsOptionalCapabilities {
+  /** 选装入口提供原 Core 的同版声明与静态装配；普通构建不加载可选 SDK。 */
+  ai?: { contribution: CoreAiContribution; configure(source: {
+    database: PlatformDatabaseClient; catalogue: ReturnType<ReturnType<typeof createCoreDeployedCatalogueFactory>>;
+    contribution: CoreAiContribution; tickets: ReturnType<typeof composeTicketsPlatformHost<PublicDatabaseTransaction>>;
+    configuration(): ReturnType<typeof composePlatformCoreApplication<PublicDatabaseTransaction>>['aiConfiguration'];
+    assertDataAvailable(tx: Pick<PublicDatabaseTransaction, '$queryRaw'>): Promise<void>;
+  }): { configuration: CoreAiCollaborationConfigurationAuthority;
+    reads: { consume(action: 'readTicket' | 'readReceipt', value: unknown, signal?: AbortSignal): Promise<unknown> } }; };
   http: CoreHttpContribution;
   data: readonly (CorePostgresDataPlan & { capabilityId: string })[];
   files: ReadonlyMap<string, ReadonlyMap<string, Uint8Array>>;
@@ -89,20 +99,28 @@ export function composeTicketsApplication(database: PlatformDatabaseClient, inpu
     requireAvailable: (coreId, tenantId) => catalogue.availability.requireAvailable(coreId, tenantId)
   } });
   const observations = observation(database);
-  const bindCatalogue = createCoreDeployedCatalogueFactory({ lock, registrations: [{ manifest, server: tickets.server }], http: [http] });
+  const bindCatalogue = createCoreDeployedCatalogueFactory({ lock, registrations: [{ manifest, server: tickets.server,
+    ...(selected?.ai ? { ai: selected.ai.contribution } : {}) }], http: [http] });
   const catalogue = bindCatalogue({ observations });
+  let application: ReturnType<typeof composePlatformCoreApplication<PublicDatabaseTransaction>>;
+  const ai = selected?.ai?.configure({ database, catalogue, contribution: catalogue.registrations.get(manifest.id)!.ai!, tickets,
+    configuration: () => application.aiConfiguration, assertDataAvailable: tx =>
+      capabilityCatalogueForTransaction(tx).requireDataCapabilityAvailable('ai-native') });
+  application = composePlatformCoreApplication<PublicDatabaseTransaction>({ ...dependencies, catalogue, deploymentForTransaction,
+    ...(ai ? { collaborationConfiguration: ai.configuration } : {}) });
   const { platformReference, ...options } = packageOptions;
   const sources = createTicketsCorePackageSources({ lock, storageDirectory: options.storageDirectory,
     platformReference, dataCapabilities: selected?.files, composeRuntimeSchema: selected?.composeRuntimeSchema, observe: () => observations.read(),
     observeInTransaction: transaction => observation(transaction).read() });
   return {
     tickets,
+    aiReads: ai?.reads,
     // 此处仅作数据库级观察，第二参数不参与数据检查；不构造业务主体。
     requireCoreDataAvailable: (transaction: Pick<CoreHostSqlTransaction, "$queryRaw">) =>
       catalogueForTransaction(transaction).availability.requireAvailable(manifest.id, ""),
     requireDataCapabilityAvailable: (capabilityId: string, transaction: Pick<CoreHostSqlTransaction, "$queryRaw">) =>
       capabilityCatalogueForTransaction(transaction).requireDataCapabilityAvailable(capabilityId),
-    application: composePlatformCoreApplication<PublicDatabaseTransaction>({ ...dependencies, catalogue, deploymentForTransaction }),
+    application,
     packages: composePlatformCorePackageAssembly<PublicDatabaseTransaction>({
       ...options, deployment: options.deployment ?? sources.deployment, materials: options.materials ?? sources.materials,
       database: dependencies.database, users: dependencies.users, catalogue,
