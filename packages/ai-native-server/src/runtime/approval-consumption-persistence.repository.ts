@@ -5,6 +5,7 @@ import type { AiApprovalConsumptionInput, AiApprovalConsumptionRecord, AiApprova
   AiApprovalConsumptionTransition } from './approval-consumption.ports';
 import { z } from 'zod';
 import { aiTaskAccessFromContext } from './task-owner-access';
+import { createPrismaGuiFenceStore } from './prisma-gui-takeover-fence.store';
 import { isAiStepExecutionContext } from '../execution-context-validation';
 import { requestFingerprint } from '@rental-os/platform-contracts/request-fingerprint';
 import type { AiExecutionContext } from '@rental-os/platform-contracts/ai-gateway';
@@ -183,6 +184,13 @@ export class ApprovalConsumptionPersistenceRepository implements AiApprovalConsu
       const action = await tx.aiProposalAction.findFirst({ where: { ...where, proposalId: input.proposalId, proposalRevision: input.proposalRevision,
         requestFingerprint: input.actionFingerprint, step: { is: { scopeId: input.scopeId, taskId: input.taskId, runId: input.lease.runId,
           actionId: input.actionId, toolCode, requestFingerprint: input.actionFingerprint, status: 'RUNNING' } } }, select: { actionId: true } });
+      // A Core may own the original business transaction outside the measured
+      // commit channel. Its Run lease cannot override a GUI stop. Recheck on
+      // the same Native at prepare and commit, never during receipt recovery.
+      if (access.scope.tenantId) {
+        const fence = await createPrismaGuiFenceStore({ db: native, clock: this.clock }).get(access.scope.tenantId, input.taskId);
+        if (fence && fence.controlState !== 'active') throw new AiApprovalConsumptionRepositoryError('INVALID_BINDING');
+      }
       const latest = await executor(await current(binding, 'execute', tx));
       if (!approval || approval.decision !== 'APPROVED' || approval.expiresAt <= latest.now || !version
         || delegated && (approval.payloadHash !== delegated.proposalHash

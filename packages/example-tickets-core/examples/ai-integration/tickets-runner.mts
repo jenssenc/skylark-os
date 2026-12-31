@@ -7,6 +7,7 @@ import { TicketsAiRunCommandSchema } from "@rental-os/example-tickets-core/ai-ht
 import { createPersistentAiTaskRunner, snapshotAiTaskRunnerClaimLease,
   type AiTaskRunnerLease, type AiTaskPreparationTicket, type AiTaskRunnerOverheadTicket } from "@rental-os/platform-server/ai-runtime";
 import { createPublicAiTaskMeasuredRunnerPorts } from "@rental-os/ai-native-server/task-measured-effects";
+import { createPrismaGuiFenceStore } from "@rental-os/ai-native-server/runtime/gui-takeover-fence";
 import type { AiTaskExecutionScopeSource } from "@rental-os/ai-native-server/task-resource-ledger";
 import { createPublicAiTaskTransitions, createPublicAiTaskRunnerOutcomePort } from "@rental-os/ai-native-server/task-transitions";
 import { createPublicAiTaskSteps, createPublicAiTaskRunnerStepPorts, type AiStepTransitionAuthority,
@@ -227,6 +228,9 @@ export function createTicketsAiRunner(input: { database: PrismaClient; scene: Ti
       const before = await original(value), decision = await approvals.read(before.task.id);
       if (before.task.status !== "RUNNING" || before.run.status !== "RUNNING" || decision.status !== "CONFIRMED"
         || decision.decision?.decision !== "approved") throw conflict();
+      // 已接管时不领取 Run 或将待办标为可能已派发。后续接管仍由原业务事务的 C05 复核。
+      const fence = await createPrismaGuiFenceStore({ db }).get(before.source.binding.original.principal.tenantId, before.task.id);
+      if (fence && fence.controlState !== "active") throw new TicketsAiSceneError("permission_denied", "AI_ACCESS_DENIED");
       // 正式continuePending核原PENDING/NONE及原计量。已RUNNING/UNKNOWN步骤不会再次执行。
       try { return await once(() => runner.continuePending(claim(before), scene.signal)); }
       catch (error) {
