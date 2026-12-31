@@ -186,6 +186,14 @@ export const TicketsReadCollaborationDescriptorSchema = z.object({
   }).strict(),
 }).strict();
 export type TicketsReadCollaborationDescriptor = z.infer<typeof TicketsReadCollaborationDescriptorSchema>;
+/** 原选装宿主在当前获权读取内提供真实 binding 的有限描述。各段状态独立，
+ * 停止新建不撤掉独立原读；就绪展示本身不签发创建、领取或执行权限。 */
+export const TicketsReadCollaborationStatusInputSchema = z.object({}).strict();
+export const TicketsReadCollaborationStatusSchema = z.object({ descriptor: TicketsReadCollaborationDescriptorSchema,
+  create: TicketAiRouteStateSchema, original: TicketAiRouteStateSchema, result: TicketAiRouteStateSchema, executionGranted: z.literal(false) }).strict();
+export const TICKETS_READ_COLLABORATION_STATUS_HTTP = { path: "/ai/read-collaboration-status",
+  body: TicketsReadCollaborationStatusInputSchema, response: TicketsReadCollaborationStatusSchema } as const;
+export type TicketsReadCollaborationStatus = z.infer<typeof TicketsReadCollaborationStatusSchema>;
 export const TicketsReadCollaborationSourceSchema = z.object({ ticketId: TicketIdSchema,
   expectedRevision: ChangeTicketStateSchema.shape.expectedRevision, originalOperationId: TicketIdSchema }).strict();
 
