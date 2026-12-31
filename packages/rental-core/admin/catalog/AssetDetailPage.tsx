@@ -172,16 +172,17 @@ function AssetDetailBody({ api, scopeKey, currentScopeKey, operationScopeKey, as
   return <RecordDetailLayout title={title} onBack={() => navigate(rentalAssetLocation())}
     header={<CorePage title={title} actions={actions}>{null}</CorePage>}
     status={current && <DataTableStatus tone={current.status === "maintenance" || current.status === "inspection" ? "warning" : "neutral"}>
-      {t(statusLabels[current.status] ?? current.status)}</DataTableStatus>}
+      {t(current.exit ? "已退出" : statusLabels[current.status] ?? current.status)}</DataTableStatus>}
     facts={current ? [{ key: "model", label: t("型号"), value: current.itemGroupName }, { key: "location", label: t("地点"), value: current.locationName },
-      { key: "serial", label: t("序列号"), value: current.serialNo || t("未登记序列号") },
+      { key: "serial", label: t(current.exit?.serialArchived ? "签退时序列号" : "序列号"), value: current.serialNo || t("未登记序列号") },
+      ...(current.exit ? [{ key: "exited", label: t("实物交接时间"), value: recordedTime(current.exit.handedOverAt) }] : []),
       { key: "updated", label: t("更新时间"), value: recordedTime(current.updatedAt) }] : undefined}>
     {!canRead() ? <Alert type="warning" showIcon title={t("资产读取受限")} /> : <QueryState loading={asset.isLoading} error={asset.error}
       onRetry={() => { assertRead(); return asset.refetch({ throwOnError: true }); }} transitionKey={`${scopeKey}:${assetId}`}>
       {!current ? <Alert type="warning" showIcon title={t("未找到当前范围内的资产")} /> : <RecordDetailStack>
         {current.transfer && <Alert type="warning" showIcon title={t("车辆正在调拨，当前不可出租")}
           description={<>{t("实际调出")}：{recordedTime(current.transfer.dispatchedAt)} · {t("预计到达")}：{current.transfer.plannedArrivalAt ? recordedTime(current.transfer.plannedArrivalAt) : "—"}</>} />}
-        {(current.status === "maintenance" || current.status === "inspection" || current.status === "disabled") && <Alert type="warning" showIcon
+        {!current.exit && (current.status === "maintenance" || current.status === "inspection" || current.status === "disabled") && <Alert type="warning" showIcon
           title={t("该资产当前存在库存限制")} description={t("工单完成或计划时间到达不等于恢复可租，请以原验收和库存结果为准。")} />}
         {controlQuery.isError ? tab !== "controls" && <Alert type="warning" showIcon title={t("人工管控读取失败，当前限制尚未核明")}
           action={<ActionButton label={t("重新读取管控")} pending={controlQuery.isFetching} onAction={refreshControls} />} />

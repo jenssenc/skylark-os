@@ -126,7 +126,7 @@ Page({
       const modelFields = context.assetFields.filter((f) => f.scope === "item_group").map((f) => ({ label: f.label, value: attrText(f, group?.attributes[f.code]) })).filter((row) => row.value);
       const matched = orders.filter((order) => order.allocations.some((a) => a.assetId === asset.id));
       const statusValue: string = asset.status;
-      const canManage = can("rental-core:asset:manage");
+      const canManage = !asset.exit && can("rental-core:asset:manage");
       // 状态切换只开放非租用中的安全流转（占用中的资产必须走订单取还，不在此手工翻转）。
       let statusTarget = "";
       let statusActionLabel = "";
@@ -140,10 +140,11 @@ Page({
         screenPad: statusTarget || canScan ? "" : "screen--flat",
         title: asset.itemGroupName,
         categoryName: context.categoryName,
-        status: assetStatusLabel(asset.status),
+        status: asset.exit ? "已退出" : assetStatusLabel(asset.status),
         tone: assetStatusTone(asset.status),
         images: [], imageCount: 0, imageLabel: "", albumLoop: false, placeholderIcon: categoryIcon(context.categoryCode),
-        assetLabel: t.assetLabel, identifierLabel: t.identifierLabel, serialLabel: t.serialLabel, fulfillmentLabel: t.fulfillmentLabel, itemGroupLabel: t.itemGroupLabel,
+        assetLabel: t.assetLabel, identifierLabel: t.identifierLabel, serialLabel: asset.exit?.serialArchived ? "签退时序列号" : t.serialLabel,
+        fulfillmentLabel: t.fulfillmentLabel, itemGroupLabel: t.itemGroupLabel,
         assetNo: asset.assetNo, serialNo: asset.serialNo ?? "", locationName: asset.locationName, entryTime: formatBusinessDateTime(asset.createdAt, timeZone),
         fields, modelFields, modelOpen: false, modelIcon: "chevron-right",
         orders: matched.slice(0, 5).map((order) => ({ id: order.id, no: order.orderNo, status: orderStatusLabel(order.status), tone: orderStatusTone(order.status), customer: order.customerName, period: `${formatBusinessDate(order.startAt, timeZone)} ~ ${formatBusinessDate(order.effectiveEndAt ?? order.endAt, timeZone)}` })),
@@ -170,7 +171,7 @@ Page({
   },
   onToggleModel() { const open = !this.data.modelOpen; this.setData({ modelOpen: open, modelIcon: open ? "chevron-down" : "chevron-right" }); },
   onCopy() { if (this.currentAsset() && this.data.assetNo) copyText(this.data.assetNo); },
-  onEdit() { if (this.currentAsset() && can("rental-core:asset:manage")) navigate(buildUrl(ROUTES.assetNew, { id: this.data.id })); },
+  onEdit() { if (this.currentAsset() && this.asset && !this.asset.exit && can("rental-core:asset:manage")) navigate(buildUrl(ROUTES.assetNew, { id: this.data.id })); },
   onLedger() { if (this.currentAsset() && this.asset) navigate(buildUrl(ROUTES.assetLedger, { itemGroupId: this.asset.itemGroupId, assetId: this.asset.id })); },
   onExit() {
     if (this.currentAsset() && this.asset && canViewExits("asset"))

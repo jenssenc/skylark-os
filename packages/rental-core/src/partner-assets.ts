@@ -190,15 +190,18 @@ export interface PartnerTermsVersion {
   counterpartyConfirmation: string; evidenceReference: string;
   terms: Omit<PartnerTerms,"fee"> & { fee: PartnerTerms["fee"] | null };
 }
-/** 后台代办仅出具指定合作方、协议和月份的已确认行。每次调整只计 difference，实付缺凭据时为 null。 */
+/** 后台代办仅出具指定合作方、协议和月份的已确认行。target 取当时接收的实物及修订。
+ * 每次调整只计 difference。实付沿该行原凭证分摊，缺凭据为 null，全额冲回为 0。 */
 export interface PartnerStatement {
   agreementId: string; agreementNo: string; operatorId: string; partnerName: string; revision: number;
   month: string; currency: RentalCurrency; zone: string; mode: PartnerTerms["fee"]["mode"];
   settlements: Array<{
     id: string; termsRevision: number; confirmedAt: string; difference: number; paid: number | null;
     outstanding: number; paymentStatus: NonNullable<PartnerSettlement["paymentStatus"]>;
-    lines: Array<{ id: string; receiptId: string; kind: PartnerReceipt["target"]["kind"]; quantity: number; receivedAt: string;
-      base: number; deductions: number | null; payable: number; previouslyConfirmed: number; difference: number; disputed: boolean }>;
+    lines: Array<{ id: string; receiptId: string; kind: PartnerReceipt["target"]["kind"]; target: PartnerReceipt["target"];
+      quantity: number; receivedAt: string; base: number; deductions: number | null; payable: number; previouslyConfirmed: number;
+      difference: number; disputed: boolean; paid: number | null; outstanding: number;
+      paymentStatus: NonNullable<PartnerSettlement["paymentStatus"]> }>;
   }>;
   previewToken: string; canExport: boolean;
 }

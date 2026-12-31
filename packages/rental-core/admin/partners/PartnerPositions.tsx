@@ -17,6 +17,12 @@ const labels: Record<PartnerAssetPosition["status"], string> = {
   inspection_pending: "到货待验收", held: "店内保管", in_use: "出租中", in_transit: "调拨在途", return_pending: "待合作方签收", exited: "已退出"
 };
 const keys = ["operatorId", "ownerName", "locationId", "itemGroupId", "status", "expiresBy", "after"] as const;
+function timeLeft(ms: number, locale: string) {
+  const minutes = Math.floor(ms / 60_000);
+  const unit = minutes >= 1440 ? "day" : minutes >= 60 ? "hour" : "minute";
+  const size = unit === "day" ? 1440 : unit === "hour" ? 60 : 1;
+  return new Intl.NumberFormat(locale, { style: "unit", unit, unitDisplay: "short" }).format(Math.floor(minutes * 10 / size) / 10);
+}
 export function canReadPositions({ has }: PartnerWork) {
   return ACQUISITION_READ_CODES.some(has) && (LOT_READ_CODES.some(has) || ASSET_PROFILE_READ_CODES.some(has)
     && (has("rental-core:asset:view") || has("rental-core:asset:manage")));
@@ -56,7 +62,10 @@ export function PartnerPositions({ work, directory, open }: { work: PartnerWork;
     const risks = [...new Set(row.conflicts.map(item => t(partnerConflictLabel(item))))];
     const window = !row.rentalAuthorized ? t("未授权出租") : remaining <= 0 ? t("授权已截止")
       : !row.authorizedFrom ? t("尚未核定出租起点") : t("授权起点") + " · " + at(row.authorizedFrom);
-    const grant = row.recalledAt ? [window, t("召回生效时点") + " · " + at(row.recalledAt)].join(" · ") : window;
+    // 截止已含召回和终止，倒计时只说明本次查询时的上游窗口，不据此判断可租数量。
+    const countdown = row.rentalAuthorized && row.remainingQuantity > 0 && remaining > 0
+      ? remaining < 60_000 ? t("授权不足一分钟") : t("距授权截止") + " " + timeLeft(remaining, locale) : null;
+    const grant = [countdown, window, row.recalledAt && t("召回生效时点") + " · " + at(row.recalledAt)].filter(Boolean).join(" · ");
     return { title: <Button type="link" onClick={() => open(row.agreementId, row.receiptId)}>{row.agreementNo}</Button>,
       model: model ? model.name + " · " + model.code : row.itemGroupId,
       target: t(row.target.kind === "asset" ? "单件" : "经营批次") + " · " + row.target.id,
@@ -84,6 +93,7 @@ export function PartnerPositions({ work, directory, open }: { work: PartnerWork;
       {filter && <ActionButton variant="secondary" label={t("刷新")} pending={query.isFetching} onAction={() => query.refetch({ throwOnError: true })} />}
     </ListFilterBar>
     {!filter ? <Alert type="warning" title={t("请核对筛选条件")} /> : <ListSection title={t("合作实物")} extra={toggle}>
+      {page && <p>{t("核对时点")} · {page.observedAt}</p>}
       {query.isError && <Alert type="error" title={t("合作原件读取失败")} />}
       <Table rowKey="receiptId" dataSource={rows} pagination={false} scroll={{ x: "max-content" }} loading={query.isFetching}
         compactRow={compact ? ({ view, partnerName, ownerName }) => <RecordFacts items={[

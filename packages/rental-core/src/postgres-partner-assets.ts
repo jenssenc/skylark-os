@@ -110,6 +110,7 @@ export class RentalPartnerRepository<Tx extends RentalCoreFactTransaction> {
       });
       const settlements = actor.seeSettlement ? record.settlements.map(({ receiptVersions: _internal, ...row }) => ({ ...row,
         paymentStatus: partnerPaymentPosition(row).paymentStatus,
+        accountRevision: actor.seeAccount ? row.accountRevision : null,
         payments: actor.seeAccount ? row.payments : [] })) : null;
       return { ...partnerSummary(record), terms: { ...record.terms, fee: actor.seeTerms ? record.terms.fee : null },
         activatedAt: record.activatedAt, terminatedAt, versions, handovers, ownershipChanges: successors,
@@ -143,9 +144,9 @@ export class RentalPartnerRepository<Tx extends RentalCoreFactTransaction> {
           AND type='partner' AND status='enabled'`);
       if (operator?.name !== record.partnerName) throw unavailable();
       await partnerHistory(tx, actor, record);
-      await partnerEvidence(tx, this.reads, actor, record);
+      const { conflicts } = await partnerEvidence(tx, this.reads, actor, record);
       await partnerBases(tx, this.accounting(), actor, record, new Date());
-      return partnerStatement(actor, record, month, previewToken);
+      return partnerStatement(actor, record, month, conflicts, previewToken);
     });
   }
   async verify(tenantId: string, receipt: Exclude<PartnerOperation, { status: "unknown" }> & {

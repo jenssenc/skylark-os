@@ -120,8 +120,10 @@ export const PARTNER_SCHEMAS: Record<string, SchemaObject> = {
     revision, month, currency, zone: preview.zone, mode: values("share", "fixed"), previewToken, canExport: bool,
     settlements: arrayOf(obj({ id: uuid, termsRevision: revision, confirmedAt: at, difference: amount, paid: nullable(amount),
       outstanding: amount, paymentStatus: values(...PARTNER_PAYMENT_STATES),
-      lines: arrayOf(obj({ id: uuid, receiptId: uuid, kind: values("asset", "lot"), quantity, receivedAt: at,
-        base: amount, deductions: nullable(amount), payable: amount, previouslyConfirmed: amount, difference: amount, disputed: bool })) }))
+      lines: arrayOf(obj({ id: uuid, receiptId: uuid, kind: values("asset", "lot"), target, quantity, receivedAt: at,
+        base: amount, deductions: nullable(amount), payable: amount, previouslyConfirmed: amount, difference: amount, disputed: bool,
+        paid: nullable(amount), outstanding: amount, paymentStatus: values(...PARTNER_PAYMENT_STATES)
+      } satisfies Record<keyof PartnerStatement["settlements"][number]["lines"][number], SchemaObject>)) }))
   } satisfies Record<keyof PartnerStatement, SchemaObject>),
   PartnerAgreement: obj({ ...summary, terms: visibleTerms, termsRevision: revision, receipts: arrayOf(receipt),
     activatedAt: nullable(at), terminatedAt: nullable(at), versions: arrayOf(obj({ revision, recordedAt: at,

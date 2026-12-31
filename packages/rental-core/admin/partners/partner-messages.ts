@@ -23,7 +23,9 @@ export const partnerGaps: Record<string, string> = {
 };
 export const partnerMessages: AdminMessages = {
   "合作方对账资料": "Statement for the partner", "预览已确认行": "Preview confirmed lines", "导出本次对账资料": "Export this statement",
-  "结算行号": "Statement line ID", "仅含本月已确认行。每次追加按差额核对，实付按单列示。": "Confirmed lines for this month only. Adjustments show the difference. Payments are listed per statement.",
+  "结算行号": "Statement line ID", "原接收实物": "Asset or lot at receipt", "本行实付": "Paid on this line",
+  "本行待支付或追回": "Line balance due or recoverable", "无实付凭证": "No payment record", "付款状态": "Payment status",
+  "仅含本月已确认行。每次追加按差额核对，单据合计与分行实付请勿重复相加。": "Confirmed lines for this month only. Adjustments show the difference. Statement totals already include line payments.",
   "原件再次入库": "Register returned equipment again", "新资产编号": "New asset number",
   "核对原件序列号": "Verify original serial number",
   "权属变更方式": "Ownership change", "转为自购": "Purchase from partner", "转入另一份合作协议": "Transfer to a new agreement",
@@ -68,6 +70,8 @@ export const partnerMessages: AdminMessages = {
   "同池有养护工单，未指定本批": "Maintenance in this stock pool, lot not assigned",
   "同池有归还处置，未指定本批": "Return processing in this stock pool, lot not assigned",
   "同池有未完业务，归属待核": "Open activity in this stock pool, assignment unverified",
+  "同池有实物在租，所属批次待核": "Items on rent in this pool, lot unverified",
+  "授权不足一分钟": "Authorization ends in less than a minute", "距授权截止": "Authorization ends in", "核对时点": "As of",
   "授权截止不晚于": "Authorization ends by", "授权已截止": "Authorization ended", "授权起点": "Authorized from",
   "尚未核定出租起点": "Rental start not verified",
   "接收数": "Received", "在册余量": "Remaining", "待签退": "Awaiting acknowledgement",

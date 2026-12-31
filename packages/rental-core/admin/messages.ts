@@ -353,6 +353,8 @@ const ENGLISH = {
   "营业时间未配置": "Business hours not set",
   "未填写规格": "Specifications not set",
   "未登记序列号": "Serial number not recorded",
+  "签退时序列号": "Serial number at handover",
+  "实物交接时间": "Handed over at",
   "实时更新": "Live updates",
   "更新中": "Updating",
   "正在操作，实时更新暂时暂停": "Live updates are paused while you are working",

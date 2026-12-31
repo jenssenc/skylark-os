@@ -15,6 +15,7 @@ import type { PartnerWork } from "./usePartnerOperation";
 export type RecordProps = { agreement: PartnerAgreement; work: PartnerWork; edit: BeginPartnerEdit };
 export function partnerConflictLabel(item: PartnerAgreement["conflicts"][number]) {
   if (!item.poolOnly) return exitConflictLabels[item.code] ?? "待核实";
+  if (item.code === "in_use") return "同池有实物在租，所属批次待核";
   if (item.code === "reservation") return "同池有预订，未指定本件";
   if (item.code === "work_order") return "同池有养护工单，未指定本批";
   if (item.code === "disposition") return "同池有归还处置，未指定本批";

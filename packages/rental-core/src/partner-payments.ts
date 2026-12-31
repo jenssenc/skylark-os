@@ -7,7 +7,7 @@ type Paid = PartnerSettlement["payments"][number];
 type Allocations = Paid["allocations"];
 type Input = PartnerInput<"pay" | "reverse_payment">;
 
-export function paymentState(due: number, paid: number | null): PartnerSettlement["paymentStatus"] {
+export function paymentState(due: number, paid: number | null): NonNullable<PartnerSettlement["paymentStatus"]> {
   if (due < 0) return "recoverable";
   if (!due) return "not_due";
   if (!paid) return "unpaid";
@@ -21,6 +21,8 @@ export function partnerPaymentPosition(bill: PartnerSettlement, cutoff = Infinit
   let overpaidAt: string | null = null;
   let paid: number | null = null;
   const remaining = new Map<string, number>();
+  // 未分到任何凭证的行保持未知。原款全部冲回后仍须保留该行有凭证的零余额。
+  const paidByLine = new Map<string, number>();
   for (const line of bill.lines) if (line.confirmed && line.difference !== null && line.difference > 0)
     remaining.set(line.id, line.difference);
   for (const payment of bill.payments) {
@@ -34,12 +36,13 @@ export function partnerPaymentPosition(bill: PartnerSettlement, cutoff = Infinit
       if (balance === undefined) throw new ConflictException("付款分行缺少原确认依据");
       const next = sumMoney([balance, -sign * amount]);
       remaining.set(lineId, next);
+      paidByLine.set(lineId, sumMoney([paidByLine.get(lineId) ?? 0, sign * amount]));
       if (next >= 0) overpaid.delete(lineId);
       else if (!overpaid.has(lineId)) overpaid.set(lineId, payment.recordedAt);
     }
   }
   const state = bill.difference === null || !bill.confirmedAt ? null : paymentState(bill.difference, paid);
-  return { paid, remaining, overpaid, overpaidAt, paymentStatus: overpaid.size ? "overpaid" as const : state };
+  return { paid, paidByLine, remaining, overpaid, overpaidAt, paymentStatus: overpaid.size ? "overpaid" as const : state };
 }
 
 function balances(bill: PartnerSettlement, input: Input) {
