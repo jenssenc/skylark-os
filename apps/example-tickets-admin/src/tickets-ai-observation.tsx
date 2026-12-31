@@ -1,11 +1,12 @@
 /** 当前本人原Task的只读检索和事件/收据投影。时间只筛选原创建时间，分页不假称全量。
  * 切换身份清空结果；从此页不能创建、批准、执行或重新发送 unknown。
  */
-import { useEffect, useLayoutEffect, useRef, useState, type ComponentProps } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentProps } from "react";
 import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import { corePageKey, resolveCorePageLocation } from "@rental-os/core-contracts";
 import { TICKETS_AI_TASK_ATTENTION, TICKETS_AI_TASK_HTTP as contract, TICKETS_START_TOOL, matchesTicketsOriginalReceipt,
-  type TicketsAiTaskAction, type TicketsAiTaskResponses } from "@rental-os/example-tickets-core/ai-http";
+  createTicketsReadCollaborationContract, type TicketsAiTaskAction, type TicketsAiTaskResponses,
+  type TicketsReadCollaborationDescriptor, type TicketsReadCollaborationResult, type TicketsReadCollaborationTaskResponses } from "@rental-os/example-tickets-core/ai-http";
 import { TICKETS_HTTP } from "@rental-os/example-tickets-core/http";
 import { AI_TASK_STATUSES_DRAFT } from "@rental-os/platform-contracts/ai-task";
 import { bindAiTaskMetadataWindow, bindAiTaskPreviewWindow, isAiTaskAttentionPage, isAiTaskMetadataPage, isAiTaskMetadataQuery, projectAiTaskMetadataWindow,
@@ -18,11 +19,13 @@ import { ticketsAgentTaskSource, ticketsTaskSearchScenes } from "./tickets-agent
 import { readTicketsAttentionQuery, readTicketsHistoryState, readTicketsReceiptQuery, ticketsHistoryScope, ticketsHistoryState,
   type TicketsHistoryView, type TicketsOriginalAttentionFocus, type TicketsOriginalReceiptFocus } from "./tickets-task-history-location";
 import { watchTicketsTaskChanges } from "./tickets-task-changes";
+import { readTicketsReadCollaborationResult, TicketsReadCollaborationResultView, TicketsReadCollaborationRecovery, TicketsReadCollaborationHost } from "./tickets-read-collaboration";
+import type { TicketsReadCollaborationSelection } from "./tickets-collaboration-metadata";
 import styles from "./tickets-ai-debug.module.css";
 
 type Result = TicketsAiTaskResponses["result"];
 type Approval = TicketsAiTaskResponses["approval"];
-type TaskMetadata = TicketsAiTaskResponses["taskList"]["items"][number];
+type TaskMetadata = TicketsReadCollaborationTaskResponses["taskList"]["items"][number];
 type AttentionRecord = { original: TicketsAiTaskResponses["taskAttention"]["items"][number]["original"]; until: number };
 type TicketDetailRead = { taskId: string; abort: AbortController };
 type TicketListRead = { generation: number; until: number; view: TicketsHistoryView; window: AiTaskMetadataWindow };
@@ -71,7 +74,14 @@ function TicketDecisionRecord({ approval, locale }: { approval: Approval; locale
     <p>{english ? "The decision does not establish ticket execution or rollback." : "该决定不证明工单操作已执行或已回滚。"}</p>
   </section>;
 }
-export function TicketsAiObservationPage() {
+export function TicketsAiObservationPage({ collaboration }: { collaboration?: TicketsReadCollaborationSelection } = {}) {
+  return collaboration ? <TicketsReadCollaborationHost selection={collaboration} legacy={<TicketsAiObservationContent />}>{status =>
+    <TicketsAiObservationContent collaboration={status.descriptor} originalReadable={status.original.state === "available"}
+      resultReadable={status.result.state === "available"} />}</TicketsReadCollaborationHost> : <TicketsAiObservationContent />;
+}
+
+function TicketsAiObservationContent({ collaboration, originalReadable = true, resultReadable = true }: { collaboration?: TicketsReadCollaborationDescriptor;
+  originalReadable?: boolean; resultReadable?: boolean } = {}) {
   const [search] = useSearchParams(), host = useCorePageHost(), { locale } = useLocale(), runtime = useAdminRuntime();
   const visibility = useRef(0), [visibilityRevision, setVisibilityRevision] = useState(0);
   useLayoutEffect(() => {
@@ -98,12 +108,14 @@ export function TicketsAiObservationPage() {
   </CorePage>;
   const visibilityCurrent = () => !document.hidden && visibility.current === visibilityRevision;
   return <CorePage>{!document.hidden && <TicketsTaskObservations key={JSON.stringify([host.lifetimeKey, runtime.currentSessionEpoch(),
-    taskId, focus, receipt, visibilityRevision])} taskId={taskId} focusFromUrl={focus} receiptFromUrl={receipt}
+    taskId, focus, receipt, collaboration, originalReadable, resultReadable, visibilityRevision])} taskId={taskId} focusFromUrl={focus} receiptFromUrl={receipt}
+    collaboration={collaboration} originalReadable={originalReadable} resultReadable={resultReadable}
     visibilityCurrent={visibilityCurrent} />}</CorePage>;
 }
 
-function TicketsTaskObservations({ taskId, focusFromUrl, receiptFromUrl, visibilityCurrent }: { taskId?: string;
-  focusFromUrl?: TicketsOriginalAttentionFocus; receiptFromUrl?: TicketsOriginalReceiptFocus; visibilityCurrent(): boolean }) {
+function TicketsTaskObservations({ taskId, focusFromUrl, receiptFromUrl, visibilityCurrent, collaboration, originalReadable, resultReadable }: { taskId?: string;
+  focusFromUrl?: TicketsOriginalAttentionFocus; receiptFromUrl?: TicketsOriginalReceiptFocus; visibilityCurrent(): boolean;
+  collaboration?: TicketsReadCollaborationDescriptor; originalReadable: boolean; resultReadable: boolean }) {
   const { request } = useCoreRequest(), host = useCorePageHost(), cores = useCoreSession(), { locale } = useLocale();
   const runtime = useAdminRuntime(), epoch = runtime.currentSessionEpoch(), navigate = useNavigate(), taskOrigin = useAgentTaskNavigation();
   const location = useLocation(), scope = ticketsHistoryScope(runtime);
@@ -118,6 +130,8 @@ function TicketsTaskObservations({ taskId, focusFromUrl, receiptFromUrl, visibil
   const [status, setStatus] = useState(retained?.filters.status);
   const [searchDraft, setSearchDraft] = useState(retained?.filters.query ?? "");
   const [listRead, setListRead] = useState<TicketListRead>(), [result, setResult] = useState<Result>();
+  const [readCollaboration, setReadCollaboration] = useState<TicketsReadCollaborationResult>();
+  const selected = useMemo(() => collaboration ? createTicketsReadCollaborationContract(collaboration) : undefined, [collaboration]);
   const latestList = useRef<TicketListRead | undefined>(undefined), listGeneration = useRef(0);
   const [metadata, setMetadata] = useState<TaskMetadata>();
   const [focused, setFocused] = useState<AttentionRecord>(), [focusIssue, setFocusIssue] = useState<"changed" | "unavailable" | "scope">();
@@ -144,9 +158,14 @@ function TicketsTaskObservations({ taskId, focusFromUrl, receiptFromUrl, visibil
     read.check();
     return route.response.parse(output) as TicketsAiTaskResponses[Action];
   };
+  const taskPage = async (query: unknown, read: ReadLifetime) => {
+    read.check(); const route = selected?.task.http.taskList ?? contract.taskList;
+    const output = await request(route.path, { method: "post", data: route.body.parse(query), signal: read.signal, retryAuthentication: false });
+    read.check(); return route.response.parse(output);
+  };
   const publishDetailDeadline = (deadline: number) => { currentDeadline.current = deadline; setDetailDeadline(deadline); };
   const clearResult = () => {
-    setResult(undefined); setSource(undefined); setApproval(undefined);
+    setResult(undefined); setReadCollaboration(undefined); setSource(undefined); setApproval(undefined);
     setDiagnostics(undefined); setDiagnosticsFailed(false); setTicketOpenFailed(false);
   };
   const clearDetail = () => {
@@ -225,15 +244,15 @@ function TicketsTaskObservations({ taskId, focusFromUrl, receiptFromUrl, visibil
     if (listGeneration.current !== listFilterGeneration || flight.current) return;
     const restart = () => goToHistory({ filters: view.filters, anchors: [], restarted: true });
     if (!anchorCurrent()) { restart(); return; }
-    const searchSceneCodes = ticketsTaskSearchScenes(view.filters.query ?? "");
+    const searchSceneCodes = ticketsTaskSearchScenes(view.filters.query ?? "", collaboration);
     const query: AiTaskMetadataQueryDraft = { ...view.filters, ...(searchSceneCodes.length ? { searchSceneCodes } : {}),
       ...(anchor ? { cursor: anchor.cursor } : {}), limit: 20 };
     try {
       await perform(async read => {
         setInvalid(false); setFiltersChanged(false); publishList();
-        const start = performance.now(), observed = await consume("taskList", query, read);
+        const start = performance.now(), observed = await taskPage(query, read);
         if (!anchorCurrent()) throw Error('AI_REVISION_CONFLICT');
-        if (!isAiTaskMetadataPage(observed, { ...query, sceneCode: TICKETS_START_TOOL.scene })
+        if (!isAiTaskMetadataPage(observed, { ...query, ...(!selected ? { sceneCode: TICKETS_START_TOOL.scene } : {}) })
           || observed.nextCursor && view.anchors.some(item => item.cursor === observed.nextCursor)) throw Error("AI_RESOURCE_UNAVAILABLE");
         read.check();
         publishList({ generation: listFilterGeneration, view,
@@ -253,9 +272,9 @@ function TicketsTaskObservations({ taskId, focusFromUrl, receiptFromUrl, visibil
     goToHistory({ filters, anchors: [], restarted: false });
   };
   const exactMetadata = async (taskId: string, read: ReadLifetime) => {
-    const query = { taskIds: [taskId], limit: 1, sceneCode: TICKETS_START_TOOL.scene };
+    const query = { taskIds: [taskId], limit: 1, ...(!selected ? { sceneCode: TICKETS_START_TOOL.scene } : {}) };
     const started = performance.now();
-    const value = await consume("taskList", { taskIds: query.taskIds, limit: 1 }, read);
+    const value = await taskPage({ taskIds: query.taskIds, limit: 1 }, read);
     if (!isAiTaskMetadataPage(value, query) || value.nextCursor !== null) throw Error("AI_RESOURCE_UNAVAILABLE");
     const row = bindAiTaskMetadataWindow(value, started, ORIGINAL_TASK_DETAIL_READ_WINDOW_MS).records[0];
     if (!row) throw Error("AI_ACCESS_DENIED");
@@ -337,6 +356,21 @@ function TicketsTaskObservations({ taskId, focusFromUrl, receiptFromUrl, visibil
   const readTask = (id: string) => perform(async read => {
     if (focus && !focusScope() || receiptFocus && !currentFocusScope(receiptFocus)) { setFocusIssue("scope"); return; }
     const initial = await exactMetadata(id, read);
+    if (collaboration && initial.sceneCode === collaboration.sceneCode) {
+      if (focus || receiptFocus) { setFocusIssue("changed"); finishDetail(initial, read); return; }
+      if (!resultReadable) { finishDetail(initial, read); return; }
+      const observed = await optionalOriginalRead(read, () => readTicketsReadCollaborationResult(runtime, collaboration, id, read.signal,
+        () => { read.check(); return true; }, { task: initial, until: currentDeadline.current }));
+      read.check();
+      if (observed) {
+        publishDetailDeadline(Math.min(currentDeadline.current, observed.until));
+        setReadCollaboration(observed.value); finishDetail(observed.value.task, read);
+      } else {
+        const final = await exactMetadata(id, read);
+        finishDetail(final, read);
+      }
+      return;
+    }
     if (receiptFocus) {
       // The exact receipt does not depend on proposal, original input or
       // event visibility. The original result reader rechecks the operation.
@@ -538,6 +572,8 @@ function TicketsTaskObservations({ taskId, focusFromUrl, receiptFromUrl, visibil
   }
   return <div className={styles.stack} aria-busy={busy} data-tickets-ai-observation="tasks">
     <p>{text("仅查看当前成员受权的工单任务。读取轨迹不会执行动作；未取得原记录时不能推断未消耗。", "View ticket tasks authorized for the current member. Reading history does not execute actions. Missing records do not prove no consumption.")}</p>
+    {!taskId && collaboration && originalReadable && <TicketsReadCollaborationRecovery descriptor={collaboration}
+      isCurrent={() => !!boundary.current && pageCurrent(boundary.current)} onTask={id => goToHistory(retained, id)} />}
     {taskId ? <div className={styles.actions}>
       <Button onClick={() => goToHistory(retained)}>{text("返回本人任务", "Back to my tasks")}</Button>
       <ActionButton intent="review" label={text("重新读取原任务", "Read original task again")} disabled={busy} onAction={() => readTask(taskId)} />
@@ -601,7 +637,8 @@ function TicketsTaskObservations({ taskId, focusFromUrl, receiptFromUrl, visibil
     {expiredTaskId && <Alert type="warning" title={text("原详情已到期，请重新读取此任务。", "Read this original task again to see its current details.")}
       action={!taskId && <ActionButton intent="review" label={text("重新读取原任务", "Read original task again")} disabled={busy}
         onAction={() => readTask(expiredTaskId)} />} />}
-    {detailVisible && metadata && !result && <Alert type="warning" title={text("已核对原任务摘要；原结果当前不可读", "Original task summary verified; result unavailable")}
+    {detailVisible && readCollaboration && <TicketsReadCollaborationResultView value={readCollaboration} />}
+    {detailVisible && metadata && !result && !readCollaboration && <Alert type="warning" title={text("已核对原任务摘要；原结果当前不可读", "Original task summary verified; result unavailable")}
       description={<><code>{metadata.taskId}</code> · {statusNames[metadata.status][en ? 1 : 0]} · <time dateTime={metadata.updatedAt}>
         {new Date(metadata.updatedAt).toLocaleString(locale)}</time></>} />}
     {detailVisible && metadata && !result && approval?.decision && <TicketDecisionRecord approval={approval} locale={locale} />}

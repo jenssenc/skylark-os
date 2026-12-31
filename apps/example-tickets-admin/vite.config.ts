@@ -10,7 +10,7 @@ import { CoreDeploymentLockSchema, coreDeploymentHostVersions } from "@rental-os
 import { requireCorePackagePin } from "@rental-os/core-contracts/install";
 import { platformAdminVite } from "../../packages/platform-admin/config/vite";
 import { apiProxyTarget, loadViteEnvironment, publicEnvironmentDefinitions } from "../../config/environment.cjs";
-import { ticketsCollaborationEntries } from "./tickets-collaboration.build";
+import { ticketsCollaborationEntries, ticketsReadCollaborationSelection } from "./tickets-collaboration.build";
 
 export default defineConfig(async ({ mode }): Promise<UserConfig> => {
   const env = loadViteEnvironment(mode, fileURLToPath(new URL(".", import.meta.url)), loadEnv, { offline: mode === "ai-offline" });
@@ -20,17 +20,20 @@ export default defineConfig(async ({ mode }): Promise<UserConfig> => {
   const require = createRequire(import.meta.url);
   const root = resolve(dirname(require.resolve("@rental-os/example-tickets-core")), "..");
   const { manifest } = requireCorePackagePin(root, lock.cores[0], coreDeploymentHostVersions(lock));
-  const collaborations = ticketsCollaborationEntries(manifest, manifest.entries.ai === "dist-ai/index.mjs"
-    ? await import(pathToFileURL(resolve(root, manifest.entries.ai)).href) : undefined);
-  const platform = platformAdminVite(), virtual = "\0selected-core-manifest", selectedCollaborations = "\0selected-tickets-collaborations";
+  const ai = manifest.entries.ai === "dist-ai/index.mjs" ? await import(pathToFileURL(resolve(root, manifest.entries.ai)).href) : undefined;
+  const collaborations = ticketsCollaborationEntries(manifest, ai), readCollaboration = ticketsReadCollaborationSelection(manifest, ai);
+  const platform = platformAdminVite(), virtual = "\0selected-core-manifest", selectedCollaborations = "\0selected-tickets-collaborations",
+    selectedReadCollaboration = "\0selected-tickets-read-collaboration";
   return {
     envDir: false,
     publicDir: platform.publicDir, envPrefix: [], define: publicEnvironmentDefinitions("admin", env),
     plugins: [...platform.plugins, { name: "selected-core-manifest",
       resolveId: (source: string) => source === "virtual:core-manifest" ? virtual
-        : source === "virtual:tickets-collaborations" ? selectedCollaborations : undefined,
+        : source === "virtual:tickets-collaborations" ? selectedCollaborations
+          : source === "virtual:tickets-read-collaboration" ? selectedReadCollaboration : undefined,
       load: (id: string) => id === virtual ? `export default ${JSON.stringify(manifest)};`
-        : id === selectedCollaborations ? `export default ${JSON.stringify(collaborations)};` : undefined }, tailwindcss(), react()],
+        : id === selectedCollaborations ? `export default ${JSON.stringify(collaborations)};`
+          : id === selectedReadCollaboration ? `export default ${JSON.stringify(readCollaboration)};` : undefined }, tailwindcss(), react()],
     css: { postcss: { plugins: platform.postcss } }, resolve: { alias: platform.alias, extensions: platform.extensions },
     server: { port: Number(process.env.PORT ?? 5177), proxy: { "/api": { target: apiProxyTarget(env), changeOrigin: true } } }
   };

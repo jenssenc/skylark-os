@@ -11,6 +11,7 @@ import { createBrowserAdminSession } from "@rental-os/platform-admin/runtime";
 import { applyMotionPreference, isMotionReduced } from "@rental-os/platform-admin/motion";
 import manifest from "virtual:core-manifest";
 import collaborations from "virtual:tickets-collaborations";
+import readCollaboration from "virtual:tickets-read-collaboration";
 import { TicketsAiDetailPage } from "./tickets-ai";
 import { createTicketsMcpLoginBridge, TicketsMcpPage } from "./tickets-mcp";
 import { TicketsAiObservationPage } from "./tickets-ai-observation";
@@ -21,7 +22,7 @@ const contribution = createTicketsAdmin(TicketsAiDetailPage);
 const nativeAiSelected = manifest.entries.ai === "dist-ai/index.mjs";
 if (nativeAiSelected) contribution.pages = [...contribution.pages, { id: ticketsAgentTaskSource.pageId, path: "/ai-tasks", purpose: "original_read",
   title: { default: "AI 任务观察", translations: { "en-US": "AI task observation" } }, menu: { order: 21 },
-  permissions: [{ resource: "ticket", action: "read" }], component: TicketsAiObservationPage }];
+  permissions: [{ resource: "ticket", action: "read" }], component: () => <TicketsAiObservationPage collaboration={readCollaboration} /> }];
 if (manifest.entries.ai === "dist-mcp/index-mcp.mjs") contribution.pages = [...contribution.pages, { id: "mcp-authorization", path: "/mcp-authorization",
   title: { default: "MCP 读取授权", translations: { "en-US": "MCP read access" } }, menu: { order: 20 },
   permissions: [{ resource: "ticket", action: "read" }], component: TicketsMcpPage }];
@@ -30,8 +31,8 @@ if (!registered.ok) throw new Error(registered.issues.map(issue => `${issue.fiel
 const session = createBrowserAdminSession({ baseURL: import.meta.env.VITE_API_BASE_URL ?? "/api", storageKey: "nativark:tickets-admin" });
 const App = createPlatformAdminApplication({ brandName: ADMIN_BRAND_NAME, brand: <AdminBrandMark />, session, pages: registered.pages,
   agentContributions: nativeAiSelected ? [{ version: 1, coreId: manifest.id,
-    taskSources: [createTicketsAgentTaskSource(session.runtime)],
-    collaborations: createTicketsCollaborationContributions(collaborations) }] : [],
+    taskSources: [createTicketsAgentTaskSource(session.runtime, readCollaboration)],
+    collaborations: createTicketsCollaborationContributions(collaborations, readCollaboration) }] : [],
   ...(manifest.entries.ai === "dist-mcp/index-mcp.mjs" ? { RouterBridge: createTicketsMcpLoginBridge(session) } : {}) });
 applyMotionPreference(); MotionGlobalConfig.skipAnimations = isMotionReduced();
 createRoot(document.getElementById("root")!).render(<StrictMode><App /></StrictMode>);

@@ -8,7 +8,8 @@ import type { AgentCollaborationContribution, AgentCollaborationProps } from "@r
 import { ORIGINAL_TASK_DETAIL_READ_WINDOW_MS, useOriginalTaskReadExpiry, useLocale } from "@rental-os/platform-admin/core";
 import { useAdminRuntime, useAdminSession, type AdminRuntime } from "@rental-os/platform-admin/runtime";
 import { ActionButton, Alert, Button, Input } from "@rental-os/platform-admin/ui";
-import { TicketsCollaborationEntriesSchema, type TicketsCollaborationEntry } from "./tickets-collaboration-metadata";
+import { TicketsCollaborationEntriesSchema, type TicketsCollaborationEntry, type TicketsReadCollaborationSelection } from "./tickets-collaboration-metadata";
+import { createTicketsReadCollaborationContribution } from "./tickets-read-collaboration";
 import styles from "./tickets-ai-debug.module.css";
 
 const same = (left: unknown, right: unknown) => JSON.stringify(left) === JSON.stringify(right);
@@ -141,7 +142,8 @@ export function TicketsCollaborationPanel({ entry, collaboration, isCurrent }: A
   </section>;
 }
 
-export function createTicketsCollaborationContributions(value: unknown): AgentCollaborationContribution[] {
-  return TicketsCollaborationEntriesSchema.parse(value).map(entry => ({ reference: entry.reference, pageId: "tickets",
-    Panel: props => <TicketsCollaborationPanel {...props} entry={entry} /> }));
+export function createTicketsCollaborationContributions(value: unknown, selection?: TicketsReadCollaborationSelection): AgentCollaborationContribution[] {
+  const original = TicketsCollaborationEntriesSchema.parse(value).map(entry => ({ reference: entry.reference, pageId: "tickets",
+    Panel: (props: AgentCollaborationProps) => <TicketsCollaborationPanel {...props} entry={entry} /> }));
+  return selection ? [...original, createTicketsReadCollaborationContribution(selection)] : original;
 }

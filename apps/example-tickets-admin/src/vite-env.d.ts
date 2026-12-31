@@ -8,3 +8,7 @@ declare module "virtual:tickets-collaborations" {
   const entries: import("./tickets-collaboration-metadata").TicketsCollaborationEntry[];
   export default entries;
 }
+declare module "virtual:tickets-read-collaboration" {
+  const selection: import("./tickets-collaboration-metadata").TicketsReadCollaborationSelection | undefined;
+  export default selection;
+}
