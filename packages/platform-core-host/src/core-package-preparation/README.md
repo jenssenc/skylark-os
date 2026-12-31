@@ -99,6 +99,8 @@ GitHub 传输复用正式 `@rental-os/core-contracts/github-http`。本模块通
 
 受信宿主也可在同一装配中选 `trustedDeployment`，沿[签名适配](trusted-deployment.ts)提供当前部署权威、独立签发方和目标原通道；与 `deploymentExecutor` 互斥，不能给同一操作装两个执行者。该选项不从请求、包路径或环境字符串加载代码，不提供默认批准或目标实现。默认公共 API 尚未供给这些权威和目标通道时，仍保留原不可用结果，不能据此宣称已能部署。
 
+公共 API 的受信静态变体经 `PlatformHostContribution.deployment`、`createPublicCorePackagesModule` 和 `composePublicCorePackages` 消费同一适配，参加者在原包管理模块内解析依赖，只保留一份 `CORE_PACKAGE_ASSEMBLY`。默认未声明时继续不选执行器。[宿主接法](../../../../apps/platform-api/README.md#固定发行与部署锁)
+
 签名适配的 `authority.authorizeIn` 在原事务内核实际部署权、软件许可及原维护批准，返回绑定目标、原操作、两版完整锁、原文件摘要、权威引用及有效期的决定。原 `deploymentSourceGuard` 的同版材料核对结果交给它继续核验；材料检查不是部署许可。`revalidateIn` 在请求签发前和接受签发后仍核同一决定和当前权利。`signer.issue` 只调用独立的签发来源，须自行核原批准、目标和权利，不是任意摘要签名服务。Web 只持运维固定的 Ed25519 公钥，不存签名私钥。签名按原 `requestFingerprint(payload)` 的 ASCII 摘要核验；返回内容、目标、批准或窗口改变即拒绝。原文件摘要与解析后的锁分别绑定，不把重新排版的 JSON 摘要当成原文件摘要。
 
 本次 `authorize` 可返回不可序列化的短时依据，原派发只把它交给同一候选首次回调的 `submit`，结束、拒绝或竞争未取得首次派发时释放。依据只用一次，不落新执行账；原双向派发绑定仍是唯一持久权威。签发失应答、复权失败或目标受理后丢应答保留该绑定，只查原号，不再次签发或受理。旧执行器仍可返回 `void` 并使用原三参数授权/二参数提交合同。

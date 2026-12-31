@@ -370,6 +370,10 @@ Core 包管理位于 `/api/platform/core-packages`，包含目录、发现、仓
 
 默认公共 API 不注入部署执行器，`dispatch-deployment` 返回 `deployment_executor_unavailable`。目标宿主在受控装配显式提供 `deploymentExecutor` 后，才能沿当前 SaaS 身份、原批准引用、候选摘要及唯一派发 ID 进行有界提交；`deployment-receipt` 读取同 ID 的真实目标结果，提交失应答不能自动重发。此适配不扩展官方 Rental 自动更新器的来源或权限。[正式执行端口和恢复边界](../../packages/platform-core-host/src/core-package-preparation/README.md#私有候选与实际部署接点)
 
+默认宿主的受信变体可在原 [`createSelectedPlatformAppModule`](src/app.module.ts) 的 `PlatformHostContribution.deployment` 静态登记真实服务。该贡献复用原 `imports`、`inject` 和 `useFactory` 形式，工厂可异步返回正式 `CorePackageTrustedDeploymentPorts`；参加者模块须导出实际注入的服务。原 [`createPublicCorePackagesModule`](src/core-assembly.ts) 在同一包管理模块导入这些依赖，经 `composePublicCorePackages` 交给唯一的 `composePlatformCorePackageAssembly.trustedDeployment`，不再另装一份默认包管理模块或第二个执行器。父模块本地 provider、URL 或环境中的模块路径不能代替这份静态装配。
+
+省略该贡献的 `PlatformAppModule`、零 Core 及无 AI 组合保持原行为。登记仅接通依赖；当前部署权、软件许可与维护批准、独立签发和目标的持久受理／切换／核验仍须由真实来源供给，不能用平台管理身份或材料核对代替。停新后已有操作继续走当前管理读权和原目标 `readOriginal`；新办服务缺配不得借历史查询重发。此接点和离线容器验证不证明主机身份、数据库角色、真实版本切换或生产许可已核收。
+
 私有 GitHub 真实传输可通过[原平台 CI](../../.github/workflows/zelo-platform-ci.yml)的手动输入 `zp05_private_source=true` 验收，默认关闭。维护者先审定本仓的 `main` 或 `codex/productization-distribution` 固定提交，将完整 `refs/heads/...` 和 40 位提交分别写入仓库变量 `ZP05_APPROVED_REF`、`ZP05_APPROVED_SHA`。只有本仓非 fork、手动选择、ref/SHA 全部相符时，`public-ai` job 的原安装步骤才取得下列专用 Secret；普通 push、PR、默认手动运行及 `platform` job 均不注入。
 
 - `ZP05_PRIVATE_SOURCE_TOKEN`：仅限已批准私有仓库的短期只读 GitHub 凭据。不得复用机器 Git 凭据或 Actions 自动 token。

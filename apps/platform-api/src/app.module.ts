@@ -8,7 +8,8 @@ import { PlatformAuthGuard, PlatformAuthService, PlatformAuthenticationRepositor
 import { createPlatformCoreHttpAccess, createPlatformCoreOpenApi, createPlatformCorePackageAssemblyHttpAccess,
   createPlatformCorePackageOpenApi, type CoreHostHttpApplication, type CorePackageAssembly } from "@rental-os/platform-core-host";
 import { PlatformDatabaseClient, PlatformDatabaseModule } from "./database";
-import { CORE_HOST_APPLICATION, CORE_PACKAGE_ASSEMBLY, publicCoreModule, publicCorePackagesModule, publicIntegrationBusiness } from "./core-assembly";
+import { CORE_HOST_APPLICATION, CORE_PACKAGE_ASSEMBLY, publicCoreModule, publicCorePackagesModule, publicIntegrationBusiness,
+  createPublicCorePackagesModule, type PublicCorePackageDeploymentContribution } from "./core-assembly";
 import { PlatformApplicationLifecycle } from "./lifecycle";
 import { createPlatformDiagnosticsOpenApi, withPlatformDiagnosticsHttpAccess,
   type PlatformHostDiagnostics } from "@rental-os/platform-server/diagnostics";
@@ -67,6 +68,8 @@ export interface PlatformHostContribution {
   federation?: { publicOrigin: string; network?: StaticIntegrationNetworkPolicy };
   serviceIdentities?: { imports?: DynamicModule["imports"]; inject?: import("@nestjs/common").FactoryProvider["inject"];
     useFactory: (...dependencies: any[]) => ServiceIdentityParticipants<PublicDatabaseTransaction> };
+  /** 静态选装原部署权威、独立签发与目标通道；同一包管理图只装一个执行器。 */
+  deployment?: PublicCorePackageDeploymentContribution;
   /** 依赖同一个服务身份实例；仅登记固定连接器和网络政策，不默认启外发worker。 */
   webhooks?: { imports?: DynamicModule["imports"]; inject?: import("@nestjs/common").FactoryProvider["inject"];
     useFactory: (...dependencies: any[]) => readonly WebhookConnector<PublicDatabaseTransaction>[]; network?: StaticIntegrationNetworkPolicy };
@@ -95,7 +98,8 @@ function platformServer(contribution?: PlatformHostContribution, federationSessi
   const webhookDocument = contribution?.webhooks ? createWebhooksOpenApi(serviceDocument) : serviceDocument;
   const connectorDocument = contribution?.connectors ? createConnectorsOpenApi(webhookDocument) : webhookDocument;
   const document = contribution?.clientIdentity ? createPlatformClientAuthOpenApi(connectorDocument) : connectorDocument;
-  return PlatformServerModule.register({ imports: [PlatformDatabaseModule, publicCoreModule, publicCorePackagesModule, PlatformLifecycleModule,
+  const packages = contribution?.deployment ? createPublicCorePackagesModule(contribution.deployment) : publicCorePackagesModule;
+  return PlatformServerModule.register({ imports: [PlatformDatabaseModule, publicCoreModule, packages, PlatformLifecycleModule,
     ...(federationSessions ? [federationSessions.runtime] : []),
     ...(contribution?.connectors ? [createSmtpNetworkPolicyModule(contribution.connectors.smtpNetwork)] : [])],
     inject: [PlatformDatabaseClient], useFactory: (database: PlatformDatabaseClient) => database,
