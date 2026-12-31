@@ -251,8 +251,9 @@ test("§7.2.1 精确跨库物理外键台账：独立 Core 零跨界，L1 核双
     assert.deepEqual(foreignKeys.filter(fk => fk.shared), [], name + " 存在跨界物理外键");
   }
   // 平台自身不反向引用；Rental 及后置扩展另在已建表上追加约束，不能只按迁移文件名判方向。
+  let separateReferences;
   for (const names of [fresh, mixed]) {
-    const { foreignKeys } = inventory("platform", names);
+    const { foreignKeys, references } = inventory("platform", names);
     const declared = source => foreignKeys.filter(fk => fk.declaredBy.source === source);
     const counts = source => {
       const targets = {};
@@ -263,9 +264,12 @@ test("§7.2.1 精确跨库物理外键台账：独立 Core 零跨界，L1 核双
     assert.equal(counts("rental-core").platform, 107);
     assert.equal(declared("rental-core").filter(fk => fk.child.source === "platform").length, 3);
     if (names === fresh) {
+      separateReferences = references;
       assert.deepEqual(counts("rental-ai-ext"), { "rental-ai-ext": 4, platform: 1, "ai-native-public": 9, "rental-core": 16 });
       assert.equal(declared("rental-ai-ext").filter(fk => fk.child.source === "ai-native-public").length, 6);
     } else {
+      // 混装的 107 条包内关系含 10 条两侧责任，不能只取指向其他包的 21 条。
+      assert.deepEqual(references, separateReferences, "混装与后置组合的引用、原动作或查回条件不符");
       assert.deepEqual(counts("rental-legacy-ai"), { "rental-legacy-ai": 107, platform: 5, "rental-core": 16 });
     }
   }

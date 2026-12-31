@@ -582,6 +582,73 @@ const sharedRelations = new Map([
   ["rental-ai-ext", ["rental.20261219000000-pg-ai-extension", "866bf52381f386556a0c78cf097edd579b0d5212ca00721bca49b6957bb9e6ed"]]
 ]);
 
+// 混装包里的公共 AI 表和 Rental 扩展共用迁移，物理归属仍是 L1 双边保留。
+// 按原声明区分查回哪一侧的事实，不能按包名把原任务和行业草稿合并。
+const extensionTables = new Set(rentalAi.flatMap(group => group.tables));
+function referenceSide(rule, table) {
+  if (rule.source === "rental-legacy-ai") {
+    return extensionTables.has(table) ? "rental-ai-ext" : "ai-native";
+  }
+  return rule.source === "rental-ai-ext" ? rule.source : rule.authority;
+}
+
+// 外键列只能定位原对象。两侧核对还要保留原作用域、输入修订及已冻结的凭据，
+// 不按列名猜新关系，也不把可空的历史摘要补成今天的值。
+const referenceEvidence = new Map([
+  ["platform.auth_sessions", ["audience", "revokedAt", "expiresAt"]],
+  ["platform.OperationLog", ["workspaceId", "rentalOrderId"]],
+  ["rental.workspace_members", ["roleId", "isActive", "updatedAt"]],
+  ["ai-native.ai_automation_inputs", ["inputRevision", "resourceRevision", "inputHash", "authorityHash"]],
+  ["rental-ai-ext.ai_business_failure_outbox", ["eventType", "resourceRevision", "sourceHash"]],
+  ["rental-ai-ext.ai_inspection_evidence_bindings", ["ownerId", "orderId", "attachmentRevision", "bindingFingerprint",
+    "uploadSessionId", "storageFingerprint", "contentHash"]],
+  ["rental-ai-ext.ai_client_booking_drafts", ["revision", "inputHash", "bindingHash", "policyHash"]],
+  ["rental-ai-ext.ai_task_quote_selections", ["revision", "originalInputHash", "selectionFingerprint", "inputHash"]],
+  ["rental-ai-ext.ai_approved_order_snapshots", ["contentHash"]],
+  ["rental-ai-ext.ai_approval_reprepares", ["commandHash", "originalPayloadHash", "replacementPayloadHash", "planHash", "proofHash"]]
+]);
+
+/** 盘点原关系的替代责任，不能凭此解除约束。保存原行与引用的完整条件，
+ * 包括可空列；只按主键操作会覆盖已切换空间的会话或已换绑的记录。 */
+function referenceObligations(tables, foreignKeys) {
+  const shapes = new Map(tables.map(t => [t.name, t]));
+  const result = new Map();
+  const fields = (shape, keys) => keys.map(name => {
+    const column = shape.columns.find(c => c.name === name);
+    if (!column) throw new Error("双边引用缺少原核对字段：" + shape.name + "." + name);
+    return { name, type: column.type, nullable: column.nullable };
+  });
+  for (const fk of foreignKeys) {
+    const { table, name, columns, targetTable, targetColumns, deleteRule, updateRule } = fk;
+    const from = referenceSide(fk.child, table), to = referenceSide(fk.parent, targetTable);
+    if (from === to) continue;
+    const child = shapes.get(table), parent = shapes.get(targetTable);
+    const primary = child.indexes.find(i => i.primary)?.columns;
+    const label = table + "." + name;
+    const evidence = referenceEvidence.get(from + "." + table) ?? [];
+    const lookup = fields(parent, targetColumns);
+    if (!primary?.length || fields(child, primary).some(c => c.nullable) || lookup.some(c => c.nullable)
+      || columns.length !== targetColumns.length
+      || !parent.indexes.some(i => i.unique && sameKeys(i.columns, targetColumns)))
+      throw new Error("无法按原键核对双边引用：" + label);
+    const compare = [...new Set([...primary, ...fk.child.keys.map(k => k.replace(/\?$/, "")), ...columns, ...evidence])];
+    const nullable = fields(child, columns).filter(c => c.nullable).map(c => c.name);
+    // 限制操作须阻止新的并发引用直至核清。旧级联由两侧各守原账，禁止推导为跨库删除许可。
+    if (!["RESTRICT", "CASCADE"].includes(updateRule)
+      || !["RESTRICT", "CASCADE"].includes(deleteRule) && !(deleteRule === "SET NULL" && nullable.length === columns.length))
+      throw new Error("缺少双边引用的原动作责任：" + label);
+    result.set(label, {
+      from, table, primary, columns, nullable, to, targetTable, targetColumns,
+      deleteRule, updateRule,
+      // 只列需复核的依据。具体核权、版本及保留期限仍由原事实端口裁定。
+      read: to === "platform" ? (targetTable === "FileAsset" ? "file-version" : "platform-fact")
+        : to === "ai-native" ? "ai-original" : to === "rental-ai-ext" ? "business-event" : "core-object",
+      compare: fields(child, compare), lookup
+    });
+  }
+  return result;
+}
+
 /** 对一个物理目标按原顺序盘点。新增外键的声明方不一定是子表的建表方；
  * 同名 AI 表只在各自组合中核对。返回原动作与两端责任，不执行 SQL。 */
 function inventoryPostgresTarget(target, materials) {
@@ -647,7 +714,7 @@ function inventoryPostgresTarget(target, materials) {
   const foreignKeys = Array.from(relations.values(), ({ table, key, declaredBy, shared }) => ({
     target, declaredBy, shared, table, ...key, child: registered.get(table), parent: registered.get(key.targetTable)
   }));
-  return { tables, registered, statements, foreignKeys };
+  return { tables, registered, statements, foreignKeys, references: referenceObligations(tables, foreignKeys) };
 }
 
 module.exports = { sources, generated, reconcileTables, checkInheritance, inventoryPostgresTarget };
