@@ -3,6 +3,8 @@ import { translateAdminText, useLocale, type AdminMessages } from "@rental-os/pl
 export const claimMaterialActions = { attach: "关联补充材料", disclose: "向订单本人披露", withdraw: "停止本人披露" };
 export const claimMaterialProviders = { customer: "客户提供", employee: "员工提供", third_party: "第三方提供" };
 const messages: AdminMessages = {
+  "当前存储无法核验补件原图，请先核对默认文件存储。已披露的材料仍可按权限撤回。": "Check the default file storage before adding evidence. Authorized users can still withdraw an existing disclosure.",
+  "当前默认存储不支持受控读取检查原图，暂不能上传补件": "The default storage cannot serve verified inspection images. Evidence uploads are unavailable.",
   "案件材料": "Case materials", "读取案件材料": "Read case materials", "刷新案件材料": "Refresh case materials",
   "原检查材料": "Original inspection material", "补充材料": "Supplementary material", "仅内部可见": "Internal only",
   "已向订单本人披露": "Disclosed to the order customer", "关联补充材料": "Attach supplementary material",

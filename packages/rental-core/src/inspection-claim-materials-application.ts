@@ -14,6 +14,7 @@ import { assertRentalBusinessOrderAccessAfterLock, hasRentalBusinessTenantFence,
 import { requestFingerprint as hash } from "./postgres-idempotency";
 import { CLAIM_MANAGE, CLAIM_VIEW, claimOperationId } from "./inspection-claims";
 import { inspectionClaimBook, type ClaimScope } from "./postgres-inspection-claims";
+import { inspectionStorage } from "./inspection-claim-materials-upload";
 import { CLAIM_DISCLOSE, claimMaterialHash, inspectionClaimMaterialCommand, type ClientInspectionClaimMaterials,
   type InspectionClaimMaterialReceipt, type InspectionClaimMaterialsView } from "./inspection-claim-materials";
 import { loadMaterialFiles, materialSource, readMaterialBytes, unavailable, uploadedMaterial,
@@ -27,7 +28,7 @@ type Services = Pick<RentalApplication, "database" | "foundation" | "integration
   entitlement: RentalIndustryEntitlement<Tx>;
 };
 type Context = { tx: Tx; actor: ClaimScope; view: InspectionClaimMaterialsView; recipient: string | null;
-  scope: ClaimMaterialScope; files: Map<string, MaterialEntry>; sourceVersion: string; canShare: boolean };
+  scope: ClaimMaterialScope; files: Map<string, MaterialEntry>; sourceVersion: string; editable: boolean; canShare: boolean };
 const forbidden = () => new ForbiddenException("缺少当前案件、原订单或材料权限");
 
 function identify(orderId: string): ClaimMaterialScope {
@@ -71,14 +72,14 @@ export class InspectionClaimMaterialsApplication {
   constructor(private readonly services: Services) {}
 
   private async internal<T>(orderId: string, caseId: string, mode: "view" | "write" | "original",
-    work: (context: Context) => Promise<T>) {
+    work: (context: Context) => Promise<T>, existing?: Tx) {
     const scope = identify(orderId), { tenantId, workspaceId } = scope;
     const identity = structuredClone(getRequestIdentity());
     const has = (code: string) => !!identity?.permissions?.some(item => item === "*" || item === code);
     if (!assetProfileId.safeParse(caseId).success || !identity?.userId || !["operator", "staff"].includes(identity.audience ?? "")
       || !has(CLAIM_VIEW) || !has("rental-os:order:view") || mode === "write" && !has(CLAIM_MANAGE)) throw forbidden();
     const actor = { tenantId, workspaceId, userId: identity.userId, manage: has(CLAIM_MANAGE) };
-    const run = () => this.services.database.$transaction(async (tx: Tx) => {
+    const within = async (tx: Tx) => {
       await lockRentalBusinessTenant(tx, tenantId);
       if (mode !== "original") await this.services.entitlement(tx, scope, RENTAL_INDUSTRY_FEATURES.claims);
       const workspace = await tx.businessWorkspace.findFirst({ where: { id: workspaceId, tenantId, status: "ACTIVE" }, select: { id: true } });
@@ -101,20 +102,28 @@ export class InspectionClaimMaterialsApplication {
       // 案件原件已核实际发生地点和当前地点权限，跨店换货继续沿原检查的地点绑定。
       const { recipient } = await orderOwner(tx, scope);
       const updates = await materialHistory(tx, scope, book.rows);
-      const files = await loadMaterialFiles(tx, scope, caseId, sources, updates, recipient, this.services.integrations.fileAccess);
+      const editable = actor.manage && group.target.actions.includes("supplement");
+      const storage = editable && mode !== "original"
+        ? await inspectionStorage(this.services.integrations.integrations, tenantId, true) : undefined;
+      const files = await loadMaterialFiles(tx, this.services.integrations.integrations, scope, caseId, sources, updates, recipient,
+        this.services.integrations.fileAccess, storage);
       const canShare = has(CLAIM_DISCLOSE);
       const materials = [...files.values()].map(entry => entry.item);
       const view: InspectionClaimMaterialsView = { orderId, caseId, revision: group.target.revision,
         sourceVersion: hash([book.view.sourceVersion, caseId, group.target.revision, recipient, sources,
           [...files].map(([id, entry]) => [id, entry.file?.proof.fileVersion, entry.latest?.revision])]),
-        canAttach: group.target.actions.includes("supplement"), canDisclose: actor.manage && canShare && group.target.state === "open"
-          && (!!recipient || materials.some(item => item.visibility === "order_customer")),
+        canAttach: editable && !!storage, attachmentStorageUnavailable: editable && !storage,
+        canDisclose: editable && canShare && group.target.state === "open"
+          && materials.some(item => item.visibility === "order_customer" || !!recipient && item.available),
         sources, materials };
-      const result = await work({ tx, scope, actor, view, recipient, files, canShare, sourceVersion: book.view.sourceVersion });
+      const result = await work({ tx, scope, actor, view, recipient, files, editable, canShare, sourceVersion: book.view.sourceVersion });
       await lockRentalBusinessTenant(tx, tenantId);
       if (!isDeepStrictEqual(identity, getRequestIdentity())) throw forbidden();
       return result;
-    }, { isolationLevel: mode === "write" ? "Serializable" : "RepeatableRead", timeout: 15000 });
+    };
+    if (existing) return within(existing);
+    const run = () => this.services.database.$transaction(within, {
+      isolationLevel: mode === "write" ? "Serializable" : "RepeatableRead", timeout: 15000 });
     for (let attempt = 0; ; attempt++) {
       try { return await run(); }
       catch (error) {
@@ -127,6 +136,11 @@ export class InspectionClaimMaterialsApplication {
 
   detail(orderId: string, caseId: string) {
     return this.internal(orderId, caseId, "view", async ({ view }) => view);
+  }
+
+  /** 报案提交前在同一原订单事务重核材料版本和当前读权。此检查不授予对保险人的披露许可。 */
+  forInsurance(tx: Tx, orderId: string, caseId: string) {
+    return this.internal(orderId, caseId, "view", async ({ view }) => view, tx);
   }
 
   read(orderId: string, caseId: string, id: string) {
@@ -160,11 +174,13 @@ export class InspectionClaimMaterialsApplication {
           const reject = (message: string) => materialRejection(request, message);
           if (command.expectedRevision !== view.revision || command.sourceVersion !== view.sourceVersion)
             return reject("案件、原件或本人归属已变化，请重新核对");
-          if (!view.canAttach) return reject("案件已结，请先重开再补件或变更披露");
+          // 失去存储后仍能撤回原决定，补件与新披露分别核上传条件和该件原图。
+          if (!context.editable) return reject("案件已结，请先重开再补件或变更披露");
           if (command.action === "attach") {
+            if (!view.canAttach) return reject("当前默认存储不支持受控读取检查原图，暂不能上传补件");
             const source = view.sources.find(entry => originKey(entry.source) === originKey(command.source));
             if (!source) return reject("未找到本案原检查异常");
-            const file = await uploadedMaterial(tx, this.services.integrations.fileAccess, scope, caseId, source,
+            const file = await uploadedMaterial(tx, this.services.integrations.integrations, this.services.integrations.fileAccess, scope, caseId, source,
               command.fileAssetId, actor.userId);
             if (files.has(materialId(caseId, command.source, command.fileAssetId))) return reject("本案已关联该份材料");
             if (command.occurredAt && !(Date.parse(command.occurredAt) <= Date.parse(file.uploadedAt)))
@@ -213,7 +229,7 @@ export class InspectionClaimMaterialsApplication {
       for (const [caseId, origins] of visible) {
         const sources = [...origins.values()].map(entry => materialSource(scope, caseId, { ...entry.source, stage: entry.stage,
           locationId: entry.locationId }));
-        const files = await loadMaterialFiles(tx, scope, caseId, sources, updates, owner.recipient);
+        const files = await loadMaterialFiles(tx, this.services.integrations.integrations, scope, caseId, sources, updates, owner.recipient);
         for (const [id, entry] of files) if (entry.file && entry.latest?.recipient === owner.recipient) found.set(id, entry);
       }
       await lockRentalBusinessTenant(tx, tenantId);

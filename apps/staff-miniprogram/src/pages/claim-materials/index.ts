@@ -16,6 +16,7 @@ import { canReadClaimMaterials, endMaterialUpload, finishMaterialUpload, handleM
 const labels = { attach: "补件", disclose: "向订单本人披露", withdraw: "停止本人查看" };
 const providers = ["employee", "customer", "third_party"] as const;
 const initial = () => ({ loading: true, busy: false, error: "", result: "", orderNo: "", revision: 0, canAttach: false, canDisclose: false,
+  attachmentStorageUnavailable: false,
   cases: [] as string[], caseIndex: -1, sources: [] as string[], sourceIndex: -1,
   materials: [] as { id: string; title: string; available: boolean; visible: boolean; hash: string; detail: string; history: string[] }[],
   providerLabels: ["员工", "客户提供", "第三方提供"], providerIndex: 0, reason: "", retention: "", date: "", time: "", zone: "",
@@ -91,7 +92,8 @@ Page({
         throw new Error("原上传对应的检查或地点已变化，请保留原上传号并核对案件");
       this.view = view;
       this.setData({ revision: view.revision, canAttach: view.canAttach && can("rental-core:claim:manage"),
-        canDisclose: view.canDisclose && can("rental-core:claim:disclose"), result,
+        canDisclose: view.canDisclose && can("rental-core:claim:manage") && can("rental-core:claim:disclose"), result,
+        attachmentStorageUnavailable: view.attachmentStorageUnavailable === true,
         sources: view.sources.map(item => (item.stage === "pickup" ? "领取" : "归还") + "检查 " + item.source.inspectionId
           + " · 异常 " + (item.source.exceptionIndex + 1)), sourceIndex,
         materials: view.materials.map((item, i) => ({ id: item.materialId, title: "材料 " + (i + 1) + " · " + (item.kind === "original" ? "原检查" : "补件"),
@@ -202,7 +204,8 @@ Page({
   },
   async submit(event: WechatMiniprogram.TouchEvent) {
     const view = this.view, action = event.currentTarget.dataset.action as InspectionClaimMaterialCommand["action"];
-    if (!view || !this.current() || this.data.busy || this.data.pending || !this.data.canAttach) return;
+    if (!view || !this.current() || this.data.busy || this.data.pending
+      || !(action === "attach" ? this.data.canAttach : this.data.canDisclose)) return;
     const reason = this.data.reason.trim();
     if (!reason) { this.setData({ error: "请填写本次办理原因" }); return; }
     const epoch = this.epoch;

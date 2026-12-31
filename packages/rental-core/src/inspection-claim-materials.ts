@@ -37,6 +37,8 @@ export interface InspectionClaimMaterial {
 export interface InspectionClaimMaterialsView {
   orderId: string; caseId: string; revision: number; sourceVersion: string;
   canAttach: boolean; canDisclose: boolean;
+  /** 仅表示当前可办理的案件缺少可读的默认补件存储。旧件的披露和撤回独立核验。 */
+  attachmentStorageUnavailable?: boolean;
   /** 补件沿员工原阶段上传和原号观察，批次只用于绑定本案原异常。 */
   sources: { source: ClaimOrigin; stage: "pickup" | "return"; locationId: string; uploadBatchId: string }[];
   materials: InspectionClaimMaterial[];

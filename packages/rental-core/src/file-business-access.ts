@@ -10,7 +10,7 @@ import { assertQuoteReadAccess } from './server-quote-access';
 import { isInspectionClaimUpload } from "./inspection-claim-materials-binding";
 import { CLAIM_VIEW } from "./inspection-claims";
 import { RENTAL_EXCHANGE_INSPECTION_MEDIA_SCENE } from "./exchange-inspection-preparation";
-import { resolveClaimMaterialUpload, type ClaimUploadBinding, type ClaimUploadMode } from "./inspection-claim-materials-upload";
+import { resolveClaimMaterialUpload, type ClaimStorageReader, type ClaimUploadBinding, type ClaimUploadMode } from "./inspection-claim-materials-upload";
 import type { RentalIndustryEntitlement } from "./industry-entitlements";
 
 type FileBinding = Pick<FileAssetSummary, 'id' | 'businessType' | 'uploadScene'> & { businessId?: string | null; metadata?: unknown };
@@ -24,10 +24,11 @@ export class RentalFileBusinessAccessService {
     private readonly facts: RentalFileFacts,
     private readonly businessFacts: RentalFileQuoteFacts,
     private readonly customers: RentalCustomerFileAccess,
-    private readonly claimMaterialEntitlement?: RentalIndustryEntitlement<Prisma.TransactionClient>) {}
+    private readonly claimMaterialEntitlement?: RentalIndustryEntitlement<Prisma.TransactionClient>,
+    private readonly claimStorage?: ClaimStorageReader) {}
 
   claimUploadSource(tenantId: string, binding: ClaimUploadBinding, mode: ClaimUploadMode, tx: Prisma.TransactionClient) {
-    return resolveClaimMaterialUpload(tx, tenantId, binding, mode, this.claimMaterialEntitlement);
+    return resolveClaimMaterialUpload(tx, tenantId, binding, mode, this.claimMaterialEntitlement, this.claimStorage);
   }
 
   private actor(tenantId: string): FileActor {

@@ -11,6 +11,7 @@
       <view class="choice">{{caseIndex >= 0 ? cases[caseIndex] : '选择原案件'}}</view>
     </picker>
     <view wx:if="{{revision}}" class="muted small mt-12">案件修订 {{revision}} · 照片按原检查及异常序号核对</view>
+    <view wx:if="{{revision && attachmentStorageUnavailable}}" class="notice notice--warning mt-12" role="alert">当前存储无法核验补件原图，请先核对默认文件存储。已披露的材料仍可按权限撤回。</view>
     <view wx:for="{{materials}}" wx:key="id" class="card">
       <view class="subtitle">{{item.title}}</view>
       <text class="small mt-8">{{item.detail}}</text>

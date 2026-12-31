@@ -9,6 +9,7 @@ import { assetProfileId } from "./asset-operating-profile";
 import type { ClaimOrigin, InspectionClaimItem } from "./inspection-claims";
 import { CLAIM_MATERIAL_MEDIA, type InspectionClaimMaterial, type InspectionClaimMaterialsView } from "./inspection-claim-materials";
 import { inspectionClaimUploadBatchId, isInspectionClaimUpload } from "./inspection-claim-materials-binding";
+import { inspectionStorage } from "./inspection-claim-materials-upload";
 import { claimExchangeEvidence, type ClaimExchangeEvidence } from "./inspection-claim-materials-exchange";
 import { RENTAL_EXCHANGE_INSPECTION_MEDIA_SCENE } from "./exchange-inspection-preparation";
 import { requestFingerprint as hash } from "./postgres-idempotency";
@@ -16,6 +17,7 @@ import { inconsistent, materialId, originKey, type ClaimMaterialScope, type Mate
 
 type Tx = Prisma.TransactionClient;
 type FileAccess = RentalApplication["integrations"]["fileAccess"];
+type Integrations = RentalApplication["integrations"]["integrations"];
 type Source = InspectionClaimMaterialsView["sources"][number];
 type Reference = { source: Source; fileAssetId: string; supplement: boolean; batchIds: string[]; historicalOnly?: boolean };
 type File = Prisma.FileAssetGetPayload<{ select: typeof selection }>;
@@ -110,12 +112,15 @@ function frozen(file: File | undefined, ref: Reference, scope: ClaimMaterialScop
 }
 export type ClaimFile = NonNullable<ReturnType<typeof frozen>>;
 
-export async function uploadedMaterial(tx: Tx, access: FileAccess, scope: ClaimMaterialScope, caseId: string,
+export async function uploadedMaterial(tx: Tx, integrations: Integrations, access: FileAccess, scope: ClaimMaterialScope, caseId: string,
   source: Source, fileAssetId: string, actor: string) {
   const file = await tx.fileAsset.findFirst({ where: { tenantId: scope.tenantId, id: fileAssetId, uploadedBy: actor }, select: selection });
   const current = frozen(file ?? undefined, { source, fileAssetId, supplement: true, batchIds: [] }, scope, caseId);
   if (!file || !current) throw unavailable();
   await access.assertClaimInspectionRead(scope.tenantId, file, source, tx);
+  const storage = await inspectionStorage(integrations, scope.tenantId);
+  if (!storage || !frozenFileContentHash(file, storage))
+    throw new ServiceUnavailableException("原件读取要求已核验的 HTTPS 存储与同一冻结位置，当前不能追加材料");
   return current;
 }
 
@@ -124,8 +129,9 @@ export interface MaterialEntry {
 }
 
 /** 客户只传入已向其披露的来源。运营读取每个阶段再经原文件 ACL 复验。 */
-export async function loadMaterialFiles(tx: Tx, scope: ClaimMaterialScope, caseId: string, sources: Source[],
-  updates: Map<string, MaterialUpdate[]>, recipient: string | null, access?: FileAccess) {
+export async function loadMaterialFiles(tx: Tx, integrations: Integrations, scope: ClaimMaterialScope, caseId: string, sources: Source[],
+  updates: Map<string, MaterialUpdate[]>, recipient: string | null, access?: FileAccess,
+  defaultStorage?: Awaited<ReturnType<typeof inspectionStorage>>) {
   const refs = await inspectionReferences(tx, scope, caseId, sources);
   const byOrigin = new Map(sources.map(source => [originKey(source.source), source]));
   for (const [id, history] of updates) {
@@ -149,6 +155,8 @@ export async function loadMaterialFiles(tx: Tx, scope: ClaimMaterialScope, caseI
   const files = ids.size ? await tx.fileAsset.findMany({ where: { tenantId: scope.tenantId, businessId: scope.orderId,
     businessType: "rental_order", id: { in: [...ids] } }, select: selection }) : [];
   const actual = new Map(files.map(file => [file.id, file]));
+  const storage = defaultStorage ?? (files.some(file => file.storageProvider === "s3_compatible" && file.uploadScene !== "handover-signature")
+    ? await inspectionStorage(integrations, scope.tenantId) : undefined);
   const exchanges = await claimExchangeEvidence(tx, scope, [...refs].filter(([, ref]) => !ref.supplement && !ref.historicalOnly
     && actual.get(ref.fileAssetId)?.uploadScene === RENTAL_EXCHANGE_INSPECTION_MEDIA_SCENE)
     .map(([materialId, ref]) => ({ materialId, fileAssetId: ref.fileAssetId, source: ref.source })));
@@ -159,7 +167,9 @@ export async function loadMaterialFiles(tx: Tx, scope: ClaimMaterialScope, caseI
     // 原员工检查会把现场签字一同放进 attachments。签字不能随异常照片披露。
     if (original?.uploadScene === "handover-signature" && !latest) continue;
     const candidate = ref.historicalOnly ? undefined : frozen(original, ref, scope, caseId, exchanges.get(materialId));
-    const file = candidate && (!latest || hash(latest.binding) === hash(candidate.proof)) ? candidate : undefined;
+    const file = candidate && (!latest || hash(latest.binding) === hash(candidate.proof))
+      && (candidate.exchangeSourceId || storage && original && frozenFileContentHash(original, storage) === candidate.proof.contentHash)
+      ? candidate : undefined;
     if (file && access && original) await access.assertClaimInspectionRead(scope.tenantId, original, ref.source, tx);
     const initial = history[0]?.command;
     const attachment = initial?.action === "attach" ? initial : null;

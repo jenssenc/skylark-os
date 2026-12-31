@@ -28,6 +28,7 @@ export const CLAIM_MATERIAL_SCHEMAS: Record<string, SchemaObject> = {
     object({ ...reference, status: values("committed"), revision, recordedAt: time, materialId: digest }),
     object({ ...reference, status: values("rejected"), expectedRevision: revision, message: text })] },
   InspectionClaimMaterialsView: object({ orderId: id, caseId: id, revision, sourceVersion: digest, canAttach: flag, canDisclose: flag,
+    attachmentStorageUnavailable: flag,
     sources: arrayOf(object({ source, stage: values("pickup", "return"), locationId: id, uploadBatchId: id })),
     materials: arrayOf(object({ materialId: digest, source, kind: values("original", "supplement"), providedBy: nullable(providedBy),
       occurredAt: nullable(time), uploadedAt: nullable(time), retentionBasis: nullable(text), available: flag,

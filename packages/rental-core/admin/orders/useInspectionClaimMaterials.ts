@@ -147,8 +147,8 @@ export function useInspectionClaimMaterials(props: ClaimMaterialsProps) {
     }
   };
   const canWrite = (action: InspectionClaimMaterialCommand["action"], original = view) => visible()
-    && !!original && original === snapshot.current && original.canAttach && getSession().hasPermission(CLAIM_MANAGE)
-    && (action === "attach" || original.canDisclose && getSession().hasPermission(CLAIM_DISCLOSE));
+    && !!original && original === snapshot.current && getSession().hasPermission(CLAIM_MANAGE)
+    && (action === "attach" ? original.canAttach : original.canDisclose && getSession().hasPermission(CLAIM_DISCLOSE));
   const verifyCommand = (command: InspectionClaimMaterialCommand, original: InspectionClaimMaterialsView) => {
     if (!canWrite(command.action, original) || command.expectedRevision !== original.revision || command.sourceVersion !== original.sourceVersion)
       throw new Error(t("材料或案件修订已变化，请重新读取后办理。"));

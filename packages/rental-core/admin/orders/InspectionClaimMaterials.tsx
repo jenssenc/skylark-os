@@ -106,6 +106,7 @@ function Materials(props: ClaimMaterialsProps) {
   </Space>}>
     <RecordDetailStack>
       {work.problem && <Alert type="warning" title={work.problem} />}
+      {view?.attachmentStorageUnavailable && <Alert type="warning" title={t("当前存储无法核验补件原图，请先核对默认文件存储。已披露的材料仍可按权限撤回。")} />}
       {work.blocked && <Alert type="warning" title={t("材料原操作保存不可用，当前仅可查阅。")} />}
       {work.pending && <Alert type="warning" title={t(work.receipt?.operationId === work.pending.operationId
         ? "材料原结果已核实，请继续核对本机提交定位" : "尚未核清的材料操作")}
