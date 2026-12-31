@@ -161,6 +161,19 @@ function platformReadmeBody(installation: boolean, builder: boolean): string {
     `自有源码采用 [MIT](LICENSE)，UIArc 和保留的第三方源码沿各自许可。维护者内部开发资料不包含在此源码包。\n`;
 }
 
+function originalPlatformReadme(input: ReadonlyMap<string, Uint8Array>, generated: string): Uint8Array {
+  const original = input.has("platform.source.json") ? input.get("README.md") : undefined;
+  if (original) {
+    // 已投影的原归档只保留同一正文的旧名称和排版；内容、来源或执行说明变化仍由原归档核对拒绝。
+    // 这里只比较文本，不执行归档中的生成器，也不把文档摘要当作来源授权。
+    const normalized = Buffer.from(original).toString("utf8")
+      .replace("# 云雀SaaS 公共底座\n", "# 云雀 OS 公共底座\n")
+      .replace("这是未装配业务 Core的底座源码", "这是未装配业务 Core 的底座源码");
+    if (normalized === generated) return original;
+  }
+  return Buffer.from(generated);
+}
+
 export function createPlatformSource(
   input: ReadonlyMap<string, Uint8Array>, identity: PlatformSourceIdentity
 ): PlatformSource {
@@ -230,7 +243,7 @@ export function createPlatformSource(
   });
   files.set("package.json", jsonBytes(root));
   files.set("package-lock.json", jsonBytes(projectLock(json<Lock>(files, "package-lock.json"), root, packages)));
-  files.set("README.md", Buffer.from(builder ? builderPlatformReadme(source, installation) : platformReadme(source, installation)));
+  files.set("README.md", originalPlatformReadme(input, builder ? builderPlatformReadme(source, installation) : platformReadme(source, installation)));
   // 组合工程的兼容链接仍可追溯到原提交；私有资料不生成不可访问的公开链接。
   for (const [path, bytes] of files) if (path.endsWith(".md")) {
     // 样板跨包引用要从原 README 所在目录解析。预检输入已是投影路径，不再次移动。
