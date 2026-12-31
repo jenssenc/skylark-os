@@ -9,11 +9,12 @@ import * as Menu from "@radix-ui/react-dropdown-menu";
 import * as Popover from "@radix-ui/react-popover";
 import { Command } from "cmdk";
 import { Check, ChevronDown, ChevronsUpDown, ChevronUp, EyeOff, Search, Settings2, X } from "lucide-react";
-import { useLayoutEffect, useRef, useState, type CSSProperties, type HTMLAttributes, type TdHTMLAttributes, type ReactNode } from "react";
+import { useContext, useLayoutEffect, useRef, useState, type CSSProperties, type HTMLAttributes, type TdHTMLAttributes, type ReactNode } from "react";
+import { WorkspaceHeaderActiveContext } from "../../workspace/WorkspaceHeaderContext";
 import { useLocale } from "../../../app/locale";
 import { Button } from "../Button";
 import { EmptyScene, type EmptySceneKind } from '../EmptyScene';
-import { ADMIN_LOADING_METRICS } from "../../../app/designTokens";
+import { ADMIN_LOADING_METRICS, ADMIN_TABLE_METRICS, ADMIN_TABLE_COLUMN_WIDTH } from "../../../app/designTokens";
 import { TableSkeletonCell } from "../../loading/LoadingSkeleton";
 import { AnimatePresence, LayoutGroup, motion, useReducedMotion, type HTMLMotionProps } from "motion/react";
 import { motionTokens as animateMotion, useTempoTransition } from "@animate-ui/react/utils/motion";
@@ -26,13 +27,17 @@ declare module "@tanstack/react-table" {
     cellAlign?: "top" | "middle" | ((row: TData) => "top" | "middle");
     /** Short scalar/action columns shrink; narrative columns share spare space. */
     contentSizing?: { compact?: boolean; minWidth?: number };
+    widthPreference?: { value?: number; change(width?: number): void };
   }
 }
 
+export const tableWidthChoices = [ADMIN_TABLE_METRICS.contentMinWidth, ADMIN_TABLE_METRICS.columnWidth, ADMIN_TABLE_COLUMN_WIDTH.resources] as const;
+
 export function DataTableColumnHeader<T>({ column, label, disabled }: { column: Column<T, unknown>; label: string; disabled?: boolean }) {
-  const { t } = useLocale();
+  const { t, locale } = useLocale();
+  const width = column.columnDef.meta?.widthPreference;
   const sorted = column.getIsSorted();
-  if (!column.getCanSort() && !column.getCanHide()) return <span className={styles.headerLabel} title={label}>{label}</span>;
+  if (!column.getCanSort() && !column.getCanHide() && !width) return <span className={styles.headerLabel} title={label}>{label}</span>;
   const indicator = <Menu.ItemIndicator className={styles.indicator}><Check size={14} /></Menu.ItemIndicator>;
   return <Menu.Root>
     <Menu.Trigger type="button" className={styles.headerTrigger} disabled={disabled} aria-label={`${label} · ${t("列选项")}`}>
@@ -45,6 +50,12 @@ export function DataTableColumnHeader<T>({ column, label, disabled }: { column: 
         {sorted && <Menu.Item className={styles.menuItem} onSelect={() => column.clearSorting()}><X />{t("取消排序")}</Menu.Item>}
       </>}
       {column.getCanHide() && <Menu.CheckboxItem className={styles.menuItem} checked={!column.getIsVisible()} onSelect={() => column.toggleVisibility(false)}><EyeOff />{t("隐藏此列")}{indicator}</Menu.CheckboxItem>}
+      {width && <Menu.RadioGroup value={String(width.value ?? "auto")} onValueChange={value => width.change(value === "auto" ? undefined : Number(value))}>
+        {[undefined, ...tableWidthChoices].map((size, index) => <Menu.RadioItem className={styles.menuItem} key={index} value={String(size ?? "auto")}
+          disabled={size !== undefined && size < (column.columnDef.meta?.contentSizing?.minWidth ?? 0)}>
+          {locale === "en-US" ? ["Auto width", "Narrow", "Standard", "Wide"][index] : ["自适应列宽", "窄列", "标准列宽", "宽列"][index]}{indicator}
+        </Menu.RadioItem>)}
+      </Menu.RadioGroup>}
     </Menu.Content></Menu.Portal>
   </Menu.Root>;
 }
@@ -88,9 +99,11 @@ const layoutWidth = (element: HTMLElement) => Number.parseFloat(getComputedStyle
 function pinningStyle<T>(column: Column<T>, contentLayout: ContentLayout | false, index: number): CSSProperties {
   const pinned = column.getIsPinned();
   const sizing = column.columnDef.meta?.contentSizing;
+  const width = column.columnDef.meta?.widthPreference?.value;
+  const minimum = contentLayout ? contentLayout.minimumWidths?.[column.id] ?? sizing?.minWidth : undefined;
   return {
-    width: contentLayout ? (contentLayout.compactColumns.includes(column.id) || sizing?.compact ? "1%" : undefined) : column.getSize(),
-    minWidth: contentLayout ? contentLayout.minimumWidths?.[column.id] ?? sizing?.minWidth : undefined,
+    width: contentLayout ? width ?? (contentLayout.compactColumns.includes(column.id) || sizing?.compact ? "1%" : undefined) : column.getSize(),
+    minWidth: contentLayout && width ? Math.max(width, minimum ?? 0) : minimum,
     ...(pinned ? { position: "sticky", left: pinned === "left" ? (contentLayout ? `var(--table-pin-${index}, 0px)` : column.getStart("left")) : undefined, right: pinned === "right" ? (contentLayout ? `var(--table-pin-${index}, 0px)` : column.getAfter("right")) : undefined, zIndex: 1 } : {})
   };
 }
@@ -115,7 +128,42 @@ function CellContent<T>({ cell, animated, paused }: { cell: Cell<T, unknown>; an
     renderNumber={config.renderNumber ? formatted => config.renderNumber!(formatted, row) : undefined} paused={paused}>{content}</DataTableCellMotion>;
 }
 
-export function DataTable<T>({ table, caption, busy, loading, refreshing, empty, emptyScene = 'empty', footer, animated = false, motionScope = "", compactHeader = false, contentLayout = DEFAULT_CONTENT_LAYOUT, rowProps, cellProps, renderExpanded, maxHeight, minWidth, showHeader = true }: {
+export interface TableScrollObserver {
+  scope: string;
+  onSettled(position: { left: number; top: number }): void;
+}
+
+/** Only the table owns its scroll region. Cancel pending reads even for retained, inactive tabs. */
+function useSettledScroll(observer?: TableScrollObserver) {
+  const active = useContext(WorkspaceHeaderActiveContext);
+  const region = useRef<HTMLDivElement>(null), latest = useRef(observer);
+  useLayoutEffect(() => { latest.current = observer; });
+  const scope = observer?.scope;
+  useLayoutEffect(() => {
+    const node = region.current;
+    if (scope === undefined || !active || !node) return;
+    let timer: number | undefined;
+    const cancel = () => window.clearTimeout(timer);
+    const scroll = () => {
+      cancel();
+      if (!document.hidden) timer = window.setTimeout(() => {
+        if (!document.hidden && latest.current?.scope === scope)
+          latest.current.onSettled({ left: node.scrollLeft, top: node.scrollTop });
+      }, 150);
+    };
+    node.addEventListener("scroll", scroll, { passive: true });
+    document.addEventListener("visibilitychange", cancel);
+    return () => {
+      cancel();
+      node.removeEventListener("scroll", scroll);
+      document.removeEventListener("visibilitychange", cancel);
+    };
+  }, [active, scope]);
+  return region;
+}
+
+export function DataTable<T>({ table, caption, busy, loading, refreshing, empty, emptyScene = 'empty', footer, animated = false, motionScope = "", compactHeader = false, contentLayout = DEFAULT_CONTENT_LAYOUT, rowProps, cellProps, renderExpanded, maxHeight, minWidth, showHeader = true, scrollObserver }: {
+  scrollObserver?: TableScrollObserver;
   table: TanstackTable<T>; caption: string; busy?: boolean; loading?: boolean;
   /** Background revalidation is not placeholder data or a blocking load. */
   refreshing?: boolean;
@@ -133,6 +181,7 @@ export function DataTable<T>({ table, caption, busy, loading, refreshing, empty,
   const reduced = useReducedMotion();
   const expandedTransition = useTempoTransition(animateMotion.transition.fade);
   const suppress = !animated || Boolean(reduced);
+  const scrollRegion = useSettledScroll(busy || loading || refreshing ? undefined : scrollObserver);
   const rows = table.getRowModel().rows;
   const columns = table.getVisibleLeafColumns();
   const allColumns = table.getAllLeafColumns();
@@ -224,7 +273,7 @@ export function DataTable<T>({ table, caption, busy, loading, refreshing, empty,
     data-copilot-disabled={busy || loading ? "true" : undefined} data-compact-header={compactHeader || undefined} data-column-layout={contentLayout ? "content" : undefined} aria-busy={busy || loading || refreshing || undefined}>
     {animated && <DataTableAnnouncements table={table} scope={JSON.stringify([motionScope, table.getState().sorting])} paused={Boolean(busy)} />}
     <div className={styles.viewport}>
-    <div className={styles.scroll} style={{ maxHeight }} data-scroll-y={maxHeight != null || undefined} tabIndex={0} role="region" aria-label={caption}>
+    <div ref={scrollRegion} className={styles.scroll} style={{ maxHeight }} data-scroll-y={maxHeight != null || undefined} tabIndex={0} role="region" aria-label={caption}>
       <table ref={tableRef} className={styles.table} style={{ minWidth: tableMinWidth }}>
         <caption className={styles.srOnly}>{caption}</caption>
         {showHeader && <thead ref={headerRef}>{table.getHeaderGroups().map(group => <tr key={group.id}>{group.headers.map(header => <th key={header.id} scope="col" colSpan={header.colSpan} style={columnStyle(header.column)} data-column-id={header.column.id} data-pinned={header.column.getIsPinned() || undefined} aria-sort={header.column.getCanSort() ? (header.column.getIsSorted() === "asc" ? "ascending" : header.column.getIsSorted() === "desc" ? "descending" : "none") : undefined}>

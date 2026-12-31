@@ -208,7 +208,7 @@ function ScopedCoreRoute({ page, pages, options, container, session, pageCurrent
   let content: ReactNode;
   if (scope.isPending || scope.error) content = null;
   else if (pageCurrent() && scope.isCurrent() && scope.data && (scope.ready || configuration)) content = <CorePageHostProvider host={{ page, pages, brandName: options.brandName,
-    lifetimeKey, isActive: isCurrent, params, binding, icon: options.getPageIcon?.(page.coreId, page.definition.id), canAccess: permitted,
+    lifetimeKey, isActive: isCurrent, params, binding, container, icon: options.getPageIcon?.(page.coreId, page.definition.id), canAccess: permitted,
     navigate: target => {
       if (isCurrent() && !document.hidden && permitted(page.coreId, page.definition.permissions) && isRegisteredCoreDestination(pages, target)) {
         const preserved = preserveTaskState(location.state);

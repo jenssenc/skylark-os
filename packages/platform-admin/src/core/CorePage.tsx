@@ -25,6 +25,8 @@ export interface CorePageHost {
   isActive?: () => boolean;
   /** 仅由已匹配的登记路由和真实范围读取提供，定位信息不是业务授权。 */
   params?: Readonly<Record<string, string>>;
+  /** 配置页未绑定时也仅使用原路由核定的容器。 */
+  container?: CoreBinding["container"];
   binding?: CoreBinding;
   /** 原宿主依据当前Core授权/成员分配及业务权限计算；不能使用清单直接作准入。 */
   canAccess: (coreId: string, permissions: CorePageDescriptor["permissions"]) => boolean;
@@ -59,6 +61,8 @@ export type CoreAdminPageAction<Values> = CorePageAction<FormInstance<Values>, V
   intent?: ActionButtonIntent;
   /** 仅供原页面尚未报告的业务失败；已有 mutation 提示时不重复播报。 */
   onActionError?: (error: unknown) => void;
+  /** 按钮直接校验不会触发 Form.onFinishFailed；原表单可在这里展开错误字段所在分区。 */
+  onValidationFailed?: (error: unknown) => void;
   /** 缺省进入主操作栏；返回与辅助动作仍经过同一权限和生命周期驱动。 */
   slot?: CoreAdminActionSlot;
   /** 特殊正文仍使用原按钮变体、尺寸和形状，执行由公共动作驱动。 */
@@ -106,8 +110,18 @@ function PageAction<Values>({ host, action, visible = true }: { host: CorePageHo
   const disabled = !visible || action.disabled;
   const reason = action.disabledReason ? corePageText(action.disabledReason, locale) : undefined;
   const reportFailure = (error: unknown) => {
-    if (!live.current.active || !live.current.visible || visibility.current !== opening || error && typeof error === "object" && ("errorFields" in error || "name" in error && error.name === "AbortError")) return;
-    live.current.action.onActionError?.(error);
+    const latest = live.current;
+    if (!latest.active || !latest.visible || visibility.current !== opening) return;
+    if (error && typeof error === "object") {
+      if ("name" in error && error.name === "AbortError") return;
+      if ("errorFields" in error) {
+        if (action.kind === "save" && latest.action.kind === "save" && latest.action.form === action.form
+          && host.isActive?.() !== false && latest.host.isActive?.() !== false)
+          latest.action.onValidationFailed?.(error);
+        return;
+      }
+    }
+    latest.action.onActionError?.(error);
   };
   const confirming = useRef<Promise<unknown> | null>(null);
   const executing = useRef<Promise<unknown> | null>(null);

@@ -11,6 +11,7 @@ export {
   type AgentRegisteredRouteLocator,
   type AgentSchemeComparisonArtifact,
   type AgentSchemeComparisonOption,
+  type AgentSegmentScheduleArtifact,
   type AgentStructuredArtifactViewRole,
   type AgentStructuredDraftArtifact,
   type AgentStructuredDraftField,

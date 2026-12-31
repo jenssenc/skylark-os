@@ -1,4 +1,4 @@
-/** Five standard registered UIArc structured artifact views (AGW-06.5 / §12.4).
+/** Registered UIArc structured artifact views.
  * Strictly uses shared platform UI adapters and semantic CSS tokens; never
  * injects raw HTML, never navigates to model-provided URLs, and never renders
  * missing amounts as zero or unknown states as success. */
@@ -23,6 +23,7 @@ import {
   type AgentMoneyDisplay,
   type AgentRegisteredRouteLocator,
   type AgentSchemeComparisonArtifact,
+  type AgentSegmentScheduleArtifact,
   type AgentStructuredDraftArtifact,
   type AgentVerificationSummaryArtifact
 } from './artifact-view-schemas';
@@ -453,9 +454,26 @@ function Unavailable({ reason }: { reason: 'unsupported' | 'invalid' | 'withdraw
   return <div className={styles.notice}><Alert type="warning" title={title} /></div>;
 }
 
+function SegmentSchedule({ data }: { data: AgentSegmentScheduleArtifact }) {
+  const { locale } = useLocale(), en = locale === 'en-US';
+  const missing = en ? 'Unavailable' : '未提供';
+  return <section className={styles.card} aria-label={data.title}>
+    <strong className={styles.itemTitle}>{data.title}</strong>
+    {data.segments.map(segment => {
+      const source = sourceBadge(segment.source, (zh, english) => en ? english : zh);
+      return <div className={styles.lineRow} key={segment.segmentId}>
+        <div className={styles.rowBetween}><strong>{segment.title}</strong>
+          <DataTableStatus tone={source.tone}>{source.text}</DataTableStatus></div>
+        <p className={styles.meta}>{segment.startText ?? missing} – {segment.endText ?? missing} · {segment.timeZone}</p>
+      </div>;
+    })}
+  </section>;
+}
+
 function content(parsed: ParsedStructuredArtifact | null, callbacks?: ViewActions) {
   if (!parsed) return <Unavailable reason="invalid" />;
   switch (parsed.view) {
+    case 'segment_schedule': return <SegmentSchedule data={parsed.data} />;
     case 'scheme_comparison': return <SchemeComparison data={parsed.data} callbacks={callbacks} />;
     case 'structured_draft': return <StructuredDraft data={parsed.data} callbacks={callbacks} />;
     case 'approval_diff': return <ApprovalDiff data={parsed.data} callbacks={callbacks} />;
@@ -564,6 +582,8 @@ function CurrentArtifact({ artifact, registration, binding, callbacks, current, 
     try {
       const parsed = parseRegisteredStructuredArtifact(role, registration.schema.parse(artifact.payload));
       if (parsed?.view === 'execution_receipt' && parsed.data.taskId !== binding.taskId) return null;
+      if (parsed?.view === 'segment_schedule'
+        && (parsed.data.scheduleId !== binding.artifactId || parsed.data.revision !== binding.revision)) return null;
       if (parsed?.view === 'structured_draft'
         && (parsed.data.draftId !== binding.artifactId || parsed.data.revision !== binding.revision)) return null;
       if (parsed?.view === 'approval_diff') {

@@ -131,13 +131,26 @@ import { CoreList } from "@rental-os/platform-admin/core";
 
 ## 登记页的可选组合
 
-列表和详情母版已包含 `CorePage`，用于已核身份和业务范围的登记路由。可只选用局部组件，保留行业自己的视图。请按安装包 [公开出口](index.ts) 核对版本，旧版没有相应母版时仍可组合原组件。
+五套母版用于已核身份和业务范围的登记路由，整页组合已包含 `CorePage`。抽屉或弹窗作为原页内的编辑器使用。外壳、页头、滚动区和正文留白由宿主提供，业务区不补整页间距。
+
+**先核版本，再选组合。** 本源码的 [包清单](../../package.json) 为 `@rental-os/platform-admin` 0.1.0。按实际安装锁、同版 [公开出口](index.ts) 和项目类型检查核实可导入项；版本号相同也要核对构建来源。只有源码、没有导出、未安装、版本不符或无法解析时，分别标明缺件，保留原有合规路径。以下建议可按需采纳，不改变蓝图授权，也不要求为手写内容申请豁免。
+
+| 需求 | 可选组合 | 必须由原入口保留的能力 |
+| --- | --- | --- |
+| 常规分页、行操作、卡片切换 | 列表母版；已有列表也可只用 `CoreList` | 按当前查询和权限取数，保留游标、全量导出与逐行资格 |
+| 单据和相关事件 | 详情母版或局部 `RecordDetailLayout` | 历史金额、事件顺序依据、原任务返回和行业轨迹 |
+| 分步编辑或短表单 | 表单母版；已有编辑器可沿 `useCoreForm` | 对象版本、字段校验、服务端幂等和原收据读取 |
+| 成果或审批 | 成果母版或登记的单独视图 | 原字段读权、审批资格与真实效果；专用排程计算仍归 Core |
+| 初次设置或分组参数 | 设置母版，分别选择初始化和编辑 | 绑定管理与业务修改分别授权，原配置修订和比对由业务提供 |
+
+若公共接口缺参数，向底座指出缺少的行为；已导出但未注入时由宿主补齐。行业语义不同就保留原实现。可在[蓝图审阅](../../../core-contracts/README.md)的 `suggestions` 中记录一次适用条件及须保留的行为，不把建议当作强制检查。
 
 ```tsx
 import { CoreListArchetype, CoreDetailArchetype } from "@rental-os/platform-admin/core";
 
 <CoreListArchetype query={query} queryKey={queryKey} rowKey="id" columns={columns}
   controls={filters} summary={summary} pagination={pagination} cardView={cardView}
+  columnWidthKey="records" onScrollSettled={rememberPosition}
   rowActions={row => ({ revision: row.revision, actions: [
     { id: "detail", kind: "navigate", label: "查看详情", to: detailLocation(row.id) }
   ] })} />;
@@ -149,8 +162,31 @@ import { CoreListArchetype, CoreDetailArchetype } from "@rental-os/platform-admi
 ```
 
 - [列表与看板](CoreListArchetype.tsx)：`preset` 放入原筛选工具栏。`summary` 只用当前已获权统计；当前页数量不等于全部匹配。`rowActions` 使用稳定行键、修订及动作 ID，沿公共动作槽复权与确认。已有操作列、紧凑行或卡片操作可保留原组合，不必再声明同一操作。卡片预览通过 `afterClose` 打开原业务入口。选装看板时沿原 Vite 适配提供标题、状态列、人员、当前用户、行投影和 `bridge`；只展示本页。移动意图交 Core 按原修订和权限处理，提供等价的非拖动操作。切换不代表业务状态已改变。
+- `columnWidthKey` 在同页不同表格间保持唯一。平铺自适应表格中，有稳定 `key` 的数据列可从表头选择列宽或恢复自适应；按会话身份、路径、登记页、绑定和表格区分偏好。固定版式及兼容回退不承诺该能力。`onScrollSettled` 在表格停滚 150 毫秒后接收 `{ left, top }`。查询变更、翻页、刷新和离页取消待发回调。
 - `batchActions` 沿原多选浮栏，提供附加 `permissions`、实时 `allowed`、逐行 `eligible` 及原办理与刷新函数。只处理当前页已选行；要跨页保留选择，由 Core 在同一筛选和授权范围内控制 `rowSelection.selectedRowKeys`，改范围清除，不把未载入的 ID 当作本批对象。明确失败或结果未知后停止后续项，按原业务收据核对。全量导出、原生游标和特殊批次继续走各自已获权的入口。
 - [详情](CoreDetailArchetype.tsx)：`present` 只接当前确认的记录，不挂载占位、失权或失败正文。事件按 `occurredAt` 升序，`label` 提供原时区文案，`value` 保留原业务值；不从空记录推导时间、金额或状态。保留 `back` 给登记列表，返回原任务使用[宿主原入口](#从业务页面返回原任务)。独立原记录页只传只读内容与导航，业务回调仍须由原服务端逐次核权。
+
+### 编辑、设置与成果
+
+```tsx
+import { CoreFormArchetype, CoreSettingsArchetype, CoreArtifactArchetype } from "@rental-os/platform-admin/core";
+
+<CoreFormArchetype title="编辑资料" actionId="edit" target={record.id}
+  source={{ revision: record.revision, values: editableFields(record) }} permissions={editRights}
+  readPermissions={receiptRights} save={saveOnce} readReceipt={readOriginal} steps={steps} />;
+
+<CoreSettingsArchetype mode="initialize" title="首次设置" description={instructions} />;
+<CoreSettingsArchetype mode="edit" title="参数设置" actionId="configure" target={settings.id}
+  source={settings} permissions={manageRights} readPermissions={receiptRights} groups={groups}
+  save={updateOnce} readReceipt={readOriginal} reload={refetchSettings} compare={compareSettings} />;
+
+<CoreArtifactArchetype registration={registration} artifact={artifact} binding={binding} original={readLocation} />;
+```
+
+- [表单](CoreFormArchetype.tsx)按租户、成员、Core、绑定、动作和对象共用[原引用锁](../business-components/operation-reference.ts)。`target` 是稳定的非敏感标识，新建时也要能找回原意图。`steps` 按步骤声明 `title`、字段路径数组 `fields` 和 `content`；也可直接传表单字段。短编辑用 `overlay={{ presentation: "side", afterClose }}` 或 `"dialog"`，关闭后卸载。表单自带离开保护，同一路由只挂一个编辑器和拦截器。
+- `save({ operationId, expectedRevision, values }, signal)` 仅派发一次，新建用 `null` 基版。`readReceipt(operationId, signal)` 只查原操作。两者返回 `{ operationId, status }` 前，由原服务核对主体、动作、对象、修订和收据。已证实生效才用 `confirmed`；明确未生效可用 `rejected` 或 `conflict`。无应答、错键和 `unknown` 保留原键。缺读口或浏览器不能安全保管原键时不提交。保存与随后刷新分别反馈。
+- [设置](CoreSettingsArchetype.tsx)的 `initialize` 仅在登记的配置页沿[首次设置](#core首次设置)办理。`edit` 需已有绑定与原修订。分组提供 `key`、`title`、`fields`；冲突时 `reload` 更新原查询，`compare` 对照本页草稿与新版本，用户确认后才替换旧稿。
+- [成果](CoreArtifactArchetype.tsx)沿[登记渲染](#原任务的结构化成果)。可选 `original` 由宿主提供同 Core 的 `original_read` 页面定位，成果不可显示时仍独立核对原页读权。
 
 ## 保存保留原 Form
 
@@ -336,7 +372,9 @@ import { Button } from "@rental-os/platform-admin/ui";
 
 ## 原任务的结构化成果
 
-服务端在 `@rental-os/core-contracts/ai` 的 `parseCoreAiContribution` 中沿用 `artifactRenderers`。每项声明 `{ kind, view, schema, pageId? }`，`kind` 在本 Core 唯一，`schema.parse` 从本 Core 原读口校验并投影出[显示字段](artifacts/artifact-view-schemas.ts)。`view` 使用合同允许的 `scheme-comparison`、`structured-draft`、`approval-diff`、`execution-receipt` 或 `verification-summary`。服务端无需导入后台代码。
+服务端在 `@rental-os/core-contracts/ai` 的 `parseCoreAiContribution` 中沿用 `artifactRenderers`。每项声明 `{ kind, view, schema, pageId? }`，`kind` 在本 Core 唯一，`schema.parse` 从本 Core 原读口校验并投影出[显示字段](artifacts/artifact-view-schemas.ts)。本版后台识别 `scheme-comparison`、`structured-draft`、`approval-diff`、`segment-schedule`、`execution-receipt` 和 `verification-summary`。服务端无需导入后台代码。
+
+`segment-schedule` 的 `scheduleId` 和 `revision` 必须与当前成果编号、修订相符。按原顺序提供 1～50 段，段标识唯一，逐段提供来源、时区和起止文案。缺失时间传 `null`，视图显示“未提供”，不换算时间或推断排程结果。
 
 后台从 `@rental-os/platform-admin/core` 使用 [AgentRegisteredStructuredArtifactView](artifacts/AgentStructuredArtifactViews.tsx)，传入原声明 `registration`、`artifact={{ kind, payload }}` 和 `binding={{ coreId, taskId, artifactId, revision, current }}`。有原运行时传 `runId`。由原读口的 `current()` 复核对象、字段、任务和版本，可用 `signal` 立即撤下，`deadline` 采用 `performance.now()` 的本地到期时刻。隐藏、失权、过期或操作失败后，宿主须重新读取并用新的读取代次挂载，不能复用旧投影。
 

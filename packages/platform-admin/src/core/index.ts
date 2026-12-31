@@ -9,6 +9,9 @@ export { CoreList } from "./CoreList";
 export type { CoreListQuery, CoreListProps } from "./CoreList";
 export { CoreListArchetype, type CoreListArchetypeProps } from "./CoreListArchetype";
 export { CoreDetailArchetype, type CoreDetailArchetypeProps } from "./CoreDetailArchetype";
+export { CoreFormArchetype, type CoreFormArchetypeProps, type CoreFormSource, type CoreFormOutcome } from "./CoreFormArchetype";
+export { CoreSettingsArchetype, type CoreSettingsArchetypeProps } from "./CoreSettingsArchetype";
+export { CoreArtifactArchetype, type CoreArtifactArchetypeProps } from "./CoreArtifactArchetype";
 export { CoreTenantGrantPanel, CoreMemberAssignmentPanel, CoreDeploymentAdmissionPanel } from "./CoreAccessPanel";
 export { createCoreManagementApi, useCoreManagementApi } from "./management-client";
 export { useCoreSession } from "./useCoreSession";
@@ -58,6 +61,7 @@ export type {
   AgentRegisteredRouteLocator,
   AgentSchemeComparisonArtifact,
   AgentSchemeComparisonOption,
+  AgentSegmentScheduleArtifact,
   AgentStructuredArtifactBinding,
   AgentStructuredArtifactCallbacks,
   AgentStructuredArtifactViewRole,

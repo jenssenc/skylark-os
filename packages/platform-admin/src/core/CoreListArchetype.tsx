@@ -11,6 +11,9 @@ import { CoreListBody, useCoreListPage, type CoreListProps } from "./CoreList";
 type ListAction = Exclude<CoreAdminPageAction<never>, { kind: "save" }>;
 export interface CoreListArchetypeProps<Row extends object> extends CoreListProps<Row> {
   summary?: ReactNode;
+  /** 同页多个列表使用不同的稳定标识。只保存有明确 key 的业务列。 */
+  columnWidthKey?: string;
+  onScrollSettled?(position: { left: number; top: number }): void;
   actions?: readonly ListAction[];
   preset?: { label: string; value: string; options: { value: string; label: string }[]; onChange(value: string): void };
   /** 仅在已知版本的当前行挂载；行键和版本共同确定原操作对象。 */
@@ -91,7 +94,9 @@ export function CoreListArchetype<Row extends object>(props: CoreListArchetypePr
           }} /> : <EmptyScene scene={props.emptyScene} title={props.emptyText ?? t("暂无数据")} />)}
         {!!rows?.length && <Pagination {...state.pager} />}
       </QueryState>
-    </ListSection> : <CoreListBody {...props} state={state} columns={columns} controls={controls} batchActions={batch} />}
+    </ListSection> : <CoreListBody {...props} state={state} columns={columns} controls={controls} batchActions={batch}
+      columnWidthKey={props.columnWidthKey && host.binding ? JSON.stringify([host.page.key, host.binding.bindingId, props.columnWidthKey]) : undefined}
+      scrollObserver={props.onScrollSettled && { scope, onSettled: position => { if (current()) props.onScrollSettled?.(position); } }} />}
     </ContentTransition>
   </CorePage>;
 }

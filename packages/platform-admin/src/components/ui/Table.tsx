@@ -3,7 +3,7 @@
  * Only complete datasets sort/page locally. Readers remain owned by each page.
  * Unsupported Ant contracts retain an explicit fallback, never silently drop data.
  */
-import { isValidElement, useEffect, useMemo, useState, type Key, type ReactNode } from "react";
+import { isValidElement, useEffect, useLayoutEffect, useMemo, useRef, useState, type Key, type ReactNode } from "react";
 import { Table as AntTable, type TableProps, type TablePaginationConfig } from "antd";
 import type { ColumnType, SorterResult } from "antd/es/table/interface";
 import { getCoreRowModel, getExpandedRowModel, getPaginationRowModel, getSortedRowModel, useReactTable,
@@ -14,7 +14,7 @@ import { ADMIN_TABLE_METRICS } from "../../app/designTokens";
 import { useTableRefresh } from "./data-table/TableRefreshContext";
 import { useNarrowListScreen } from "./data-table/useCompactList";
 import { ListControlsContext, ListHeadingContext, ListSectionTitle, useListControls, useListHeading, type ListToolbarHeading } from "./ListSection";
-import { DataTable, DataTableColumnHeader } from "./data-table/DataTable";
+import { DataTable, DataTableColumnHeader, tableWidthChoices, type TableScrollObserver } from "./data-table/DataTable";
 import { DataTableToolbar } from "./data-table/DataTableToolbar";
 import { Pagination } from "./Pagination";
 import styles from "./data-table/DataTable.module.css";
@@ -47,6 +47,9 @@ export type BusinessTableProps<T extends object> = TableProps<T> & {
   fixedColumns?: boolean;
   /** Optional first view. Hidden fields stay available from column settings. */
   initiallyHidden?: readonly string[];
+  /** Stable list identifier, scoped by the host identity and route. Only for flat, responsive tables. */
+  columnWidthKey?: string;
+  scrollObserver?: TableScrollObserver;
   /** Search/filters share one responsive row with the standard table tools. */
   toolbar?: ReactNode;
   toolbarAction?: ReactNode;
@@ -130,7 +133,8 @@ export function Table<T extends object>(props: BusinessTableProps<T>) {
   const incompatible = incompatibleSelection || props.components || props.summary || props.children ||
     props.columns?.some(column => "children" in column || column.filters || column.filterDropdown) ||
     treeData;
-  const { refreshing: _refreshing, initiallyHidden: _initial, compactRow: _compactRow, suggestedSort: _suggestedSort, remoteSort: _remoteSort, toolbarAction, selectionEnabled, ...fallbackProps } = props;
+  const { refreshing: _refreshing, initiallyHidden: _initial, compactRow: _compactRow, suggestedSort: _suggestedSort, remoteSort: _remoteSort,
+    columnWidthKey: _widthKey, scrollObserver: _observer, toolbarAction, selectionEnabled, ...fallbackProps } = props;
   if (selectionEnabled === false) fallbackProps.rowSelection = undefined;
   return incompatible ? <>{toolbarHeading && <div className={styles.sectionHeader}><ListSectionTitle {...toolbarHeading} />{toolbarHeading.extra && <div className={styles.sectionActions}>{toolbarHeading.extra}</div>}</div>}<ListHeadingContext.Provider value={null}>
     {(resolved.toolbar || props.toolbarNote || toolbarAction) && <div className={styles.toolbar}>{resolved.toolbar && <div className={styles.toolbarFilters}><ListFilterBar>{resolved.toolbar}</ListFilterBar></div>}{props.toolbarNote && <span className={styles.toolbarNote}>{props.toolbarNote}</span>}{toolbarAction}</div>}
@@ -138,9 +142,39 @@ export function Table<T extends object>(props: BusinessTableProps<T>) {
 }
 Table.listToolbarHost = true;
 
+/** 存用户明确选择的宽度角色，不记录业务行、查询或内容测量值。存储不可用仍可操作本页。 */
+function useColumnWidths(list: string | undefined) {
+  const { identity, currentIdentity } = useBusinessUiScope();
+  const key = list && identity !== "unavailable" ? "zelo:column-width:" + JSON.stringify([identity, window.location.pathname, list]) : undefined;
+  const [saved, setSaved] = useState<{ key: string; widths: Map<string, number> }>();
+  const widths = useMemo(() => {
+    if (key && saved?.key === key) return saved.widths;
+    const result = new Map<string, number>();
+    if (key) try {
+      const data: unknown = JSON.parse(sessionStorage.getItem(key) ?? "null");
+      if (Array.isArray(data)) for (const pair of data) {
+        if (Array.isArray(pair) && typeof pair[0] === "string" && tableWidthChoices.includes(pair[1])) result.set(pair[0], pair[1]);
+      }
+    } catch { /* Invalid or restricted storage leaves natural widths. */ }
+    return result;
+  }, [key, saved]);
+  const live = useRef<string | undefined>(undefined);
+  useLayoutEffect(() => { live.current = key; return () => { live.current = undefined; }; }, [key]);
+  return key ? (id: string) => ({ value: widths.get(id), change(value?: number) {
+    if (live.current !== key || currentIdentity() !== identity || value !== undefined && !tableWidthChoices.some(size => size === value)) return;
+    const next = new Map(widths);
+    if (value === undefined) next.delete(id); else next.set(id, value);
+    setSaved({ key, widths: next });
+    try {
+      if (next.size) sessionStorage.setItem(key, JSON.stringify([...next])); else sessionStorage.removeItem(key);
+    } catch { /* Optional preference. */ }
+  } }) : undefined;
+}
+
 function BusinessTable<T extends object>(props: BusinessTableProps<T> & { toolbarHeading?: ListToolbarHeading | null }) {
   const { t } = useLocale();
-  const { identity } = useBusinessUiScope();
+  const { identity, currentIdentity } = useBusinessUiScope();
+  const preferenceFor = useColumnWidths(props.tableLayout === "fixed" ? undefined : props.columnWidthKey);
   const [selection, setSelection] = useDataTableSelection(`${identity}:${window.location.pathname}`);
   const viewKey = `rental-list-view:${identity}:${window.location.pathname}:${props.cardView?.kind ?? props.caption ?? "table"}`;
   const phoneCards = useNarrowListScreen(Boolean(props.cardView?.preferCardsOnPhone));
@@ -250,7 +284,8 @@ function BusinessTable<T extends object>(props: BusinessTableProps<T> & { toolba
       minSize: column.minWidth ?? ADMIN_TABLE_METRICS.columnMinWidth, enableSorting: canSort, enableHiding: !props.fixedColumns && index !== 0 && !action,
       sortUndefined: "last", sortingFn: compare ? (a, b) => compare(a.original, b.original, "ascend") : "auto",
       header: BusinessHeader, cell: BusinessCell,
-      meta: { cellAlign: "middle", contentSizing: { compact, minWidth: column.minWidth ?? (compact ? ADMIN_TABLE_METRICS.columnMinWidth : ADMIN_TABLE_METRICS.contentMinWidth) }, motion: !action && column.dataIndex != null ? { value: row => {
+      meta: { cellAlign: "middle", widthPreference: !action && column.key != null ? preferenceFor?.(id) : undefined,
+        contentSizing: { compact, minWidth: column.minWidth ?? (compact ? ADMIN_TABLE_METRICS.columnMinWidth : ADMIN_TABLE_METRICS.contentMinWidth) }, motion: !action && column.dataIndex != null ? { value: row => {
         // Track explicit scalar facts, never rendered nodes, clocks or whole row objects.
         const value = readTableValue(row, column.dataIndex);
         return value == null || typeof value === "string" || typeof value === "number" ? value : undefined;
@@ -348,6 +383,8 @@ function BusinessTable<T extends object>(props: BusinessTableProps<T> & { toolba
     <ListHeadingContext.Provider value={null}><ListControlsContext.Provider value={null}><DataTable table={table} compactHeader contentLayout={props.tableLayout === "fixed" ? false : undefined} caption={props.caption ?? t("数据表格")} busy={loading && source.length > 0} loading={loading && source.length === 0} refreshing={props.refreshing}
       emptyScene={props.emptyScene} empty={empty} maxHeight={props.scroll?.y} minWidth={props.tableLayout === "fixed" && props.scroll?.x !== true ? props.scroll?.x : undefined}
       showHeader={props.showHeader} animated motionScope=""
+      scrollObserver={props.scrollObserver && { scope: JSON.stringify([identity, window.location.pathname, current, pageSize, props.scrollObserver.scope]),
+        onSettled: position => { if (currentIdentity() === identity) props.scrollObserver?.onSettled(position); } }}
       rowProps={row => {
         const index = offset + row.index;
         const attributes = props.onRow?.(row.original, index) ?? {};

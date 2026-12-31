@@ -50,10 +50,12 @@ export function CoreList<Row extends object>(props: CoreListProps<Row>) {
 }
 
 /** 占位页和越界页不暴露之前的行。刷新时保留表格的原占位和工具栏，卡片、紧凑行不挂旧操作。 */
-export function CoreListBody<Row extends object>({ query, queryKey, columns, rowKey, controls, rowSelection, compactRow, sort,
+export function CoreListBody<Row extends object>({ query, queryKey, columns, rowKey, controls, rowSelection, compactRow, sort, columnWidthKey, scrollObserver,
   toolbarAction, title, extra, caption, cardView, emptyScene, emptyText, initiallyHidden, batchActions, state }: CoreListProps<Row> & {
   state: ReturnType<typeof useCoreListPage<Row>>;
   batchActions?: BusinessTableProps<Row>["batchActions"];
+  columnWidthKey?: string;
+  scrollObserver?: BusinessTableProps<Row>["scrollObserver"];
 }) {
   const { page, busy, pager } = state;
   const rows = busy && (compactRow || cardView) ? undefined : page?.rows;
@@ -63,6 +65,7 @@ export function CoreListBody<Row extends object>({ query, queryKey, columns, row
     <QueryState loading={false} error={query.error} onRetry={() => query.refetch()}
       hasData={Boolean(page)} transitionKey={JSON.stringify(queryKey)}>
       <Table<Row> columns={columns} rowKey={rowKey} dataSource={rows} sorting={!!sort} remoteSort={sort?.value}
+        columnWidthKey={columnWidthKey} scrollObserver={busy ? undefined : scrollObserver}
         onChange={sort && !busy ? (...args) => { if (args[3].action === "sort") sort.onChange(...args); } : undefined}
         caption={caption} cardView={cardView} emptyScene={emptyScene} initiallyHidden={initiallyHidden} batchActions={batchActions}
         locale={emptyText ? { emptyText } : undefined}

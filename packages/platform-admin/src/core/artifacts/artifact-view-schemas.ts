@@ -1,4 +1,4 @@
-/** Closed client-side schemas for the five registered UIArc structured artifact
+/** Closed client-side schemas for registered UIArc structured artifact
  * views (AGW-06.5 / §12.4). Validation here only protects rendering; server-side
  * Core authority still owns permissions, pricing precision, approvals and receipts. */
 import { AI_TASK_STATUSES_DRAFT } from '@rental-os/platform-contracts/ai-task';
@@ -8,12 +8,13 @@ export const AGENT_STRUCTURED_ARTIFACT_VIEW_ROLES = Object.freeze([
   'structured_draft',
   'approval_diff',
   'execution_receipt',
-  'verification_summary'
+  'verification_summary',
+  'segment_schedule'
 ] as const);
 
 export type AgentStructuredArtifactViewRole = typeof AGENT_STRUCTURED_ARTIFACT_VIEW_ROLES[number];
 
-/** CoreAiContribution uses local IDs (hyphens). Keep the five UI roles closed. */
+/** CoreAiContribution uses local IDs (hyphens). Keep the UI roles closed. */
 export function registeredViewRole(view: string): AgentStructuredArtifactViewRole | undefined {
   return AGENT_STRUCTURED_ARTIFACT_VIEW_ROLES.find(role => role.replaceAll('_', '-') === view);
 }
@@ -136,7 +137,19 @@ export interface AgentVerificationSummaryArtifact {
   nextStepAdvice?: string;
 }
 
+/** Origin owns the order, time zone, and business meaning of each interval. */
+export interface AgentSegmentScheduleArtifact {
+  scheduleId: string;
+  revision: number;
+  title: string;
+  segments: readonly {
+    segmentId: string; title: string; startText: string | null; endText: string | null;
+    timeZone: string; source: AgentDraftFieldSource;
+  }[];
+}
+
 export type ParsedStructuredArtifact =
+  | { view: 'segment_schedule'; data: AgentSegmentScheduleArtifact }
   | { view: 'scheme_comparison'; data: AgentSchemeComparisonArtifact }
   | { view: 'structured_draft'; data: AgentStructuredDraftArtifact }
   | { view: 'approval_diff'; data: AgentApprovalDiffArtifact }
@@ -213,6 +226,22 @@ export function parseRegisteredStructuredArtifact(
   payload: unknown
 ): ParsedStructuredArtifact | null {
   if (!isRegisteredStructuredArtifactView(view) || !isRecord(payload)) return null;
+
+  if (view === 'segment_schedule') {
+    const scheduleId = safeId(payload.scheduleId), title = safeText(payload.title, 160), revision = payload.revision;
+    if (!scheduleId || !title || typeof revision !== 'number' || !Number.isSafeInteger(revision) || revision < 1
+      || !Array.isArray(payload.segments) || !payload.segments.length || payload.segments.length > 50) return null;
+    const segments: AgentSegmentScheduleArtifact['segments'][number][] = [];
+    for (const raw of payload.segments) {
+      if (!isRecord(raw)) return null;
+      const segmentId = safeId(raw.segmentId), name = safeText(raw.title, 160), source = parseSource(raw.source);
+      const startText = safeText(raw.startText, 80), endText = safeText(raw.endText, 80), timeZone = safeText(raw.timeZone, 80);
+      if (!segmentId || segments.some(segment => segment.segmentId === segmentId) || !name || !source || !timeZone
+        || (raw.startText !== null && !startText) || (raw.endText !== null && !endText)) return null;
+      segments.push({ segmentId, title: name, startText, endText, timeZone, source });
+    }
+    return { view, data: { scheduleId, revision, title, segments } };
+  }
 
   if (view === 'scheme_comparison') {
     const title = safeText(payload.title, 160);
