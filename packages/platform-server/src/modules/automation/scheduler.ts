@@ -1,11 +1,32 @@
 /** 定时计划与事件共用原AsyncJob执行链。计划游标、稳定触发键和实例在同一事务提交；停用不回滚旧事实。 */
-import { AutomationRuleDefinitionSchema, type AutomationRuleDefinition } from "@rental-os/core-contracts/automation";
+import { AutomationRuleDefinitionSchema, type AutomationRuleDefinition, type AutomationSchedule } from "@rental-os/core-contracts/automation";
 import { requestFingerprint } from "@rental-os/platform-contracts/request-fingerprint";
 import { ForbiddenException, UnauthorizedException } from "@nestjs/common";
-import { AutomationQueue } from "./queue";
+import type { AutomationQueue } from "./queue";
+import { insertJobs } from "./pending-jobs";
 import { dueAutomationSchedule } from "./schedule";
-import { AUTOMATION_TRANSACTION_OPTIONS, AutomationTenantUnavailableError, lockAutomationTenant, parseAutomationJson, readAutomationVersion,
-  type AutomationTransaction, type StoredAutomationRule } from "./store";
+import { AUTOMATION_TRANSACTION_OPTIONS, AutomationTenantUnavailableError, lockAutomationTenant, parseAutomationJson,
+  type AutomationTransaction, type StoredAutomationRuleVersion } from "./store";
+
+type ScheduledVersion = StoredAutomationRuleVersion & { scheduleCursor: Date | null; now: Date };
+
+async function enqueueDue(transaction: AutomationTransaction, version: ScheduledVersion, schedule: AutomationSchedule,
+  limits: AutomationRuleDefinition["limits"]) {
+  const cursor = version.scheduleCursor ?? version.publishedAt;
+  const { occurrences } = dueAutomationSchedule(schedule, cursor.toISOString(), version.now.toISOString());
+  if (!occurrences.length) return 0;
+  const jobs = occurrences.map(({ at }) => ({
+    version, limits, overlap: schedule.overlap, scheduledFor: new Date(at), eventId: null,
+    triggerKey: requestFingerprint({ schedule: at, request: "original" })
+  }));
+  const existing = await transaction.$queryRaw<Array<{ triggerKey: string }>>`
+    SELECT "triggerKey" FROM automation_executions
+    WHERE "tenantId" = ${version.tenantId} AND "ruleId" = ${version.ruleId} AND "ruleVersion" = ${version.version}
+      AND "triggerKey" = ANY(${jobs.map(job => job.triggerKey)}::char(64)[])`;
+  const registered = new Set(existing.map(row => row.triggerKey));
+  const inserted = await insertJobs(transaction, version.tenantId, jobs.filter(job => !registered.has(job.triggerKey)));
+  return inserted.length;
+}
 
 export class AutomationScheduler<Tx extends AutomationTransaction = AutomationTransaction> {
   constructor(private readonly queue: AutomationQueue<Tx>, private readonly collectPlatform?:
@@ -29,39 +50,28 @@ export class AutomationScheduler<Tx extends AutomationTransaction = AutomationTr
             SELECT "paused" FROM automation_tenants WHERE "tenantId" = ${candidate.tenantId} FOR UPDATE`;
           if (controls.length !== 1) throw new Error("automation_tenant_controls_missing");
           if (controls[0].paused) return { created: 0, collected: 0 };
-          const rows = await transaction.$queryRaw<StoredAutomationRule[]>`
-            SELECT * FROM automation_rules WHERE "tenantId" = ${candidate.tenantId} AND "id" = ${candidate.id} FOR UPDATE`;
-          const rule = rows[0];
-          if (!rule?.enabled || rule.publishedVersion === null) return { created: 0, collected: 0 };
-          const version = await readAutomationVersion(transaction, rule.tenantId, rule.id, rule.publishedVersion);
+          // 候选选出后可能已被另一轮推进。锁内再核原间隔，早开始、晚得锁的事务不能回拨游标。
+          const [version] = await transaction.$queryRaw<ScheduledVersion[]>`
+            SELECT v.*, r."scheduleCursor", (CURRENT_TIMESTAMP(3) AT TIME ZONE 'UTC') AS "now"
+            FROM automation_rules r LEFT JOIN automation_rule_versions v
+              ON v."tenantId" = r."tenantId" AND v."ruleId" = r."id" AND v."version" = r."publishedVersion"
+            WHERE r."tenantId" = ${candidate.tenantId} AND r."id" = ${candidate.id} AND r."enabled" AND r."publishedVersion" IS NOT NULL
+              AND (r."scheduleCursor" IS NULL OR r."scheduleCursor" < ((CURRENT_TIMESTAMP(3) AT TIME ZONE 'UTC') - INTERVAL '5 seconds'))
+            FOR UPDATE OF r`;
+          if (!version) return { created: 0, collected: 0 };
+          if (version.version == null) throw new Error("automation_rule_version_missing");
           const definition = AutomationRuleDefinitionSchema.parse(parseAutomationJson(version.definition));
+          if (requestFingerprint(definition) !== version.definitionHash) throw new Error("automation_rule_integrity_invalid");
+          const result = { created: 0, collected: 0 };
           if (definition.trigger.kind === "platform_event" && this.collectPlatform) {
-            const count = await this.collectPlatform(transaction, rule.tenantId, definition);
-            await transaction.$executeRaw`UPDATE automation_rules SET "scheduleCursor" = (CURRENT_TIMESTAMP(3) AT TIME ZONE 'UTC') WHERE "tenantId" = ${rule.tenantId} AND "id" = ${rule.id}`;
-            return { created: 0, collected: count };
-          }
-          if (definition.trigger.kind !== "schedule") return { created: 0, collected: 0 };
-          const clocks = await transaction.$queryRaw<Array<{ now: Date }>>`SELECT (CURRENT_TIMESTAMP(3) AT TIME ZONE 'UTC') AS "now"`;
-          const now = clocks[0].now;
-          const due = dueAutomationSchedule(definition.trigger.schedule, (rule.scheduleCursor ?? version.publishedAt).toISOString(), now.toISOString());
-          let count = 0;
-          for (const occurrence of due.occurrences) {
-            const busy = await transaction.$queryRaw<Array<{ active: bigint | number; waiting: bigint | number }>>`
-              SELECT COUNT(*) FILTER (WHERE j."status" IN ('running', 'unknown', 'cancel_requested')) AS "active",
-                COUNT(*) FILTER (WHERE j."status" IN ('queued', 'retry_wait', 'waiting_approval', 'manual')) AS "waiting"
-              FROM automation_executions e JOIN "AsyncJob" j ON j."id" = e."id" AND j."tenantId" = e."tenantId"
-              WHERE e."tenantId" = ${rule.tenantId} AND e."ruleId" = ${rule.id}`;
-            const overlaps = Number(busy[0].active) + Number(busy[0].waiting) > 0;
-            const skip = overlaps && (definition.trigger.schedule.overlap === "skip" || Number(busy[0].waiting) > 0);
-            await this.queue.enqueue(transaction, version, { eventId: null, scheduledFor: new Date(occurrence.at),
-              triggerKey: requestFingerprint({ schedule: occurrence.at, request: "original" }),
-              state: skip ? "skipped" : "queued", reason: skip ? "overlap_skipped" : "scheduled" });
-            count++;
-          }
-          // CURRENT_TIMESTAMP 是同一事务的取样。避免 Date 回绑后按连接时区转换成无时区的游标。
+            result.collected = await this.collectPlatform(transaction, version.tenantId, definition);
+          } else if (definition.trigger.kind === "schedule") {
+            result.created = await enqueueDue(transaction, version, definition.trigger.schedule, definition.limits);
+          } else return result;
+          // 游标与计划查询使用同一事务时间，始终以 UTC 写入无时区列。
           await transaction.$executeRaw`UPDATE automation_rules SET "scheduleCursor" = (CURRENT_TIMESTAMP(3) AT TIME ZONE 'UTC')
-            WHERE "tenantId" = ${rule.tenantId} AND "id" = ${rule.id}`;
-          return { created: count, collected: 0 };
+            WHERE "tenantId" = ${version.tenantId} AND "id" = ${version.ruleId}`;
+          return result;
         }, AUTOMATION_TRANSACTION_OPTIONS);
         created += result.created; collected += result.collected;
       } catch (error) {

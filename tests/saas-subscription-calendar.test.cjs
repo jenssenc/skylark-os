@@ -3,10 +3,8 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 
-require("ts-node").register({
-  transpileOnly: true,
-  compilerOptions: { module: "commonjs", moduleResolution: "node" }
-});
+const { createControllerSourceLoader } = require("../scripts/controller-sources.cjs");
+const loader = createControllerSourceLoader(require("node:path").resolve(__dirname, ".."));
 
 const {
   addCalendarYears,
@@ -16,7 +14,7 @@ const {
   calendarYear,
   timeZoneOffsetMinutes,
   isValidTimeZone
-} = require("@rental-os/platform-server/subscription-term");
+} = loader.load(loader.resolveSource(__filename, "@rental-os/platform-server/subscription-term", true));
 
 test("UTC remains the default; calendar arithmetic preserves milliseconds without mutating the anchor", () => {
   const anchor = new Date("2024-02-29T08:30:45.678Z");
