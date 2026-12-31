@@ -30,6 +30,8 @@ const sessionApi = createRentalWebsiteSessionClient(authedJson);
 
 路径、URL 编码、分页默认值、缺值过滤、空查询尾部和原返回类型保持原语义。`enterpriseCommand` 继续消费原协调器提供的企业路径。`enterpriseOrderDelegation` 保留 `cache: "no-store"`。`createOrder` 保留原幂等请求头，`createPaymentIntent` 将同一个原键写入原 body 和兼容请求头。
 
+官网按 `orderFunding` 的整单待收决定是否显示付款。支付创建结果失联时，`paymentIntentReceipt` 使用原创建键只读本人原单。未查到或资金尚未入账时保留原键。续租核款生效沿 `orderExtensions` 与 `activateExtension` 核原申请，押金和预授权独立展示。
+
 企业写入、明确结束及未知结果沿原操作协调器保存和核对原引用。换货请求与结束收据见 [原换货协调器](<https://github.com/JinPen-G/Nativark/blob/1999dd8bb0cb84f07a6ef16935853aa895835ba0/apps/tenant-website/src/components/enterprise-exchange-request.ts>)，续租及建单由上述消费者维护当前寿命、Web Lock 和原操作。取消、隐藏、卸载、切换本人或空间后的返回仍按原消费者复验，未知写入结果继续读取原收据。
 
 宿主保留客户认证、空间切换、本人资料的最小字段投影及其读取寿命，以及现有 AI/Booking 宿主调用。公开网站工厂与原 `/public/availability` 待核定范围见 [公开客户端](<../README.md>)。

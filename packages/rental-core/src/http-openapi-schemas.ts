@@ -2000,7 +2000,9 @@ export const RENTAL_HTTP_COMPONENT_SCHEMAS: Record<string, SchemaObject> = {
     {
       instrument: { type: "string", enum: ["rental", "deposit", "preauthorization"] },
       method: { type: "string", enum: ["alipay", "wechat_pay"] },
-      idempotencyKey: stringSchema
+      idempotencyKey: stringSchema,
+      expectedAmount: { type: "number", minimum: 0.01, multipleOf: 0.01, description: "与 expectedCurrency 同传，仅核对锁单待收" },
+      expectedCurrency: { type: "string", pattern: "^[A-Z]{3}$", description: "与 expectedAmount 同传，沿用原单币种" }
     },
     ["instrument", "method", "idempotencyKey"]
   ),

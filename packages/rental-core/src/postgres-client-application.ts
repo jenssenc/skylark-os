@@ -2044,6 +2044,11 @@ export class ClientApiService {
     return this.payments.createMiniProgramPaymentIntent(context.tenantId, context.workspaceId, orderId, input, identity);
   }
 
+  async readRentalPaymentIntent(context: ClientRequestContext, orderId: string, originalKey: string) {
+    await this.assertClientOrder(context, orderId);
+    return this.payments.readRentalPaymentIntent(context.tenantId, context.workspaceId, orderId, originalKey);
+  }
+
   async getPaymentIntent(context: ClientRequestContext, orderId: string, intentId: string): Promise<ClientPaymentIntentResponse> {
     await this.assertClientOrder(context, orderId);
     return this.payments.getPaymentIntent(context.tenantId, context.workspaceId, orderId, intentId);

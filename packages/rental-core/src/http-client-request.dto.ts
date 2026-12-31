@@ -589,4 +589,12 @@ export class ClientPaymentIntentRequestDto implements ClientPaymentIntentRequest
 
   @IsString() @IsNotEmpty() @MaxLength(191)
   idempotencyKey!: string;
+
+  @ValidateIf((value: ClientPaymentIntentRequest) => value.expectedAmount !== undefined || value.expectedCurrency !== undefined)
+  @IsNumber({ maxDecimalPlaces: 2 }) @Min(0.01)
+  expectedAmount?: number;
+
+  @ValidateIf((value: ClientPaymentIntentRequest) => value.expectedAmount !== undefined || value.expectedCurrency !== undefined)
+  @IsString() @MinLength(3) @MaxLength(3)
+  expectedCurrency?: string;
 }

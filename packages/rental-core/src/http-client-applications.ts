@@ -29,7 +29,7 @@ export interface RentalClientHttpApplications {
     "completeQualificationUpload" | "config" | "contacts" | "corporateIdentities" |
     "coupons" | "createMiniProgramPaymentIntent" | "createOrder" | "createPaymentIntent" |
     "createQualificationUploadSession" | "createQuote" | "deleteContact" | "feeItems" |
-    "fulfillment" | "funding" | "getOrder" | "getPaymentIntent" |
+    "fulfillment" | "funding" | "getOrder" | "getPaymentIntent" | "readRentalPaymentIntent" |
     "getQuote" | "listExtensions" | "listOrders" | "membershipAssignments" |
     "membershipBenefits" | "membershipPlans" | "membershipStatus" | "myOrders" |
     "notifications" | "orderDocument" | "orderDocumentVersions" | "payExtension" |

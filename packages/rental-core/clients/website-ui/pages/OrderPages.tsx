@@ -1,9 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import {
-  safeDocumentHref,
   type ClientOrderView,
-  type ClientPaymentIntentResponse,
   type MyOrderIndex,
 } from "@rental-os/shared";
 import { Calendar, Receipt, Store, Payment } from "../components/SiteIcon";
@@ -14,6 +12,7 @@ import { OrderProgress } from "../waitlist/OrderProgress";
 import { Breadcrumbs, PageHeading } from "../components/PageHeader";
 import { LoadingState, PageState } from "../components/PageState";
 import { useSite } from "../SiteContext";
+import { OrderPayment } from "./OrderPayment";
 import { allocationStatusLabel, orderStatusLabel } from "../i18n";
 import { useAuth } from "../AuthContext";
 import { AuthError, captureCustomerHostSession, sessionApi, waitlistApi } from "../data/authClient";
@@ -438,24 +437,13 @@ function OrderDetail() {
   const order = record?.owner === owner && record.current() ? record.order : null;
   const [loading, setLoading] = useState(remote);
   const [error, setError] = useState("");
-  const [methods, setMethods] = useState<string[]>([]);
   const [renew, setRenew] = useState(false);
-  const [payNote, setPayNote] = useState("");
-  const [payError, setPayError] = useState(false);
-  const [payUrl, setPayUrl] = useState("");
-  const [paying, setPaying] = useState(false);
-  const paymentBusy = useRef(false);
 
   useEffect(() => {
     let cancelled = false;
     setRecord(null);
-    setMethods([]);
     setRenew(false);
-    setPayNote("");
-    setPayUrl("");
-    setPayError(false);
     setError("");
-    setPaying(false);
     if (!remote || !orderId) {
       setLoading(false);
       return;
@@ -472,11 +460,8 @@ function OrderDetail() {
       setLoading(false);
       return;
     }
-    Promise.all([
-      sessionApi.order(orderId),
-      sessionApi.paymentCapabilities().catch(() => null),
-    ])
-      .then(([value, caps]) => {
+    sessionApi.order(orderId)
+      .then(value => {
         if (cancelled) return;
         if (
           !current() || value.id !== orderId ||
@@ -485,13 +470,6 @@ function OrderDetail() {
         )
           throw new Error(t("loadFailed"));
         setRecord({ owner, order: value as unknown as ClientOrderView, current });
-        if (caps?.realPaymentEnabled === true && Array.isArray(caps.methods)) {
-          setMethods(
-            caps.methods.filter(
-              (method) => method === "alipay" || method === "wechat_pay",
-            ),
-          );
-        }
       })
       .catch((e) => {
         if (!cancelled && currentOwner.current === owner) {
@@ -507,43 +485,6 @@ function OrderDetail() {
     };
   }, [owner, t]);
 
-  async function pay(method: string) {
-    if (!orderId || !order || !record?.current() || paymentBusy.current || !methods.includes(method))
-      return;
-    const operationOwner = owner;
-    paymentBusy.current = true;
-    setPaying(true);
-    setPayNote("");
-    setPayUrl("");
-    setPayError(false);
-    try {
-      const result = await sessionApi.createPaymentIntent(
-        orderId,
-        { instrument: "rental", method },
-        `pay-${orderId}-${method}`,
-      );
-      if (currentOwner.current !== operationOwner || !record.current()) return;
-      const intent = result as ClientPaymentIntentResponse;
-      if (!intent.intentId || intent.instrument !== "rental")
-        throw new Error(t("paymentFailed"));
-      const url = intent.checkoutUrl;
-      if (
-        typeof url === "string" &&
-        safeDocumentHref(url) &&
-        (/^https?:\/\//i.test(url) || /^\/(?!\/)/.test(url))
-      )
-        setPayUrl(url);
-      setPayNote(intent.message || t("paymentCreated"));
-    } catch (e) {
-      if (currentOwner.current === operationOwner && record.current()) {
-        setPayError(true);
-        setPayNote(e instanceof Error ? e.message : t("paymentFailed"));
-      }
-    } finally {
-      paymentBusy.current = false;
-      if (currentOwner.current === operationOwner) setPaying(false);
-    }
-  }
 
   const demo = !isRemote
     ? siteRepository.getOrders(tenant).find((item) => item.id === orderId)
@@ -834,53 +775,9 @@ function OrderDetail() {
                     </dd>
                   </div>
                 </dl>
-                <h3>{t("payTitle")}</h3>
-                {methods.length ? (
-                  <div className="payment-actions">
-                    {methods.map((method) => (
-                      <button
-                        key={method}
-                        type="button"
-                        className="button button-dark"
-                        disabled={paying}
-                        onClick={() => {
-                          void pay(method);
-                        }}
-                      >
-                        {method === "alipay" ? t("payAlipay") : t("payWechat")}
-                      </button>
-                    ))}
-                  </div>
-                ) : (
-                  <p>{t("payUnavailable")}</p>
-                )}
-                {payNote && (
-                  <p
-                    className={payError ? "form-error" : "field-note"}
-                    role={payError ? "alert" : "status"}
-                  >
-                    {payNote}
-                  </p>
-                )}
-                {payUrl && (
-                  <a
-                    className="button button-dark button-block"
-                    href={payUrl}
-                    target="_blank"
-                    rel="noreferrer"
-                  >
-                    {t("payGo")}
-                  </a>
-                )}
-                <button
-                  type="button"
-                  className="text-button"
-                  disabled={paying}
-                  onClick={() => setRevision(revision + 1)}
-                >
-                  {en ? "Refresh original order" : "刷新原订单状态"}
-                </button>
-                <p>{t("paySettleNote")}</p>
+                {record && <OrderPayment key={businessIdentity + ":" + revision} scope={businessIdentity}
+                  order={order} current={record.current} personal={session?.customer.customerType === "personal"}
+                  reload={() => setRevision(n => n + 1)} />}
               </aside>
             </div>
             {orderId && session?.customer.customerType === "personal" && (

@@ -355,6 +355,9 @@ export interface ClientPaymentIntentRequest {
   instrument: "rental" | "deposit" | "preauthorization";
   method: "alipay" | "wechat_pay" | "stripe";
   idempotencyKey: string;
+  /** 仅用于核对本人刚确认的原单余额。实际支付金额及币种仍由服务端锁单后裁定。 */
+  expectedAmount?: number;
+  expectedCurrency?: string;
 }
 
 /** 小程序不接受客户端提交 openid；微信身份必须由服务端可信绑定取得。 */

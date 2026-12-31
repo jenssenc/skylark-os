@@ -15,6 +15,7 @@ import {
   Controller,
   Delete,
   Get,
+  Header,
   HttpCode,
   Inject,
   Optional,
@@ -608,6 +609,17 @@ export class ClientApiController {
   @HttpCode(201)
   createMiniProgramPaymentIntent(@Req() req: ClientRequest, @Param("id") id: string, @Body() body: ClientMiniProgramPaymentIntentRequestDto) {
     return this.api.createMiniProgramPaymentIntent(currentClient(req), id, body);
+  }
+
+  @Get("orders/:id/payment-intent-receipt")
+  @Header("Cache-Control", "private, no-store")
+  async paymentIntentReceipt(@Req() req: ClientRequest, @Param("id") id: string) {
+    const key = rentalHttpIdempotencyKey(req);
+    if (!key) throw new BadRequestException("读取原支付单必须携带 Idempotency-Key");
+    const original = structuredClone(currentClient(req));
+    const result = await this.api.readRentalPaymentIntent(original, id, key);
+    await this.revalidateContributionRead(req, original, `/api/client/v1/orders/${encodeURIComponent(id)}/payment-intent-receipt`);
+    return result;
   }
 
   @Get("orders/:id/payment-intents/:intentId")
