@@ -4,3 +4,7 @@ declare module "virtual:core-manifest" {
   const manifest: CoreManifest;
   export default manifest;
 }
+declare module "virtual:tickets-collaborations" {
+  const entries: import("./tickets-collaboration-metadata").TicketsCollaborationEntry[];
+  export default entries;
+}

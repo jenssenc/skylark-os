@@ -2,16 +2,17 @@
 import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { createRequire } from "node:module";
-import { fileURLToPath } from "node:url";
-import { defineConfig, loadEnv } from "vite";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { defineConfig, loadEnv, type UserConfig } from "vite";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 import { CoreDeploymentLockSchema, coreDeploymentHostVersions } from "@rental-os/core-contracts";
 import { requireCorePackagePin } from "@rental-os/core-contracts/install";
 import { platformAdminVite } from "../../packages/platform-admin/config/vite";
 import { apiProxyTarget, loadViteEnvironment, publicEnvironmentDefinitions } from "../../config/environment.cjs";
+import { ticketsCollaborationEntries } from "./tickets-collaboration.build";
 
-export default defineConfig(({ mode }) => {
+export default defineConfig(async ({ mode }): Promise<UserConfig> => {
   const env = loadViteEnvironment(mode, fileURLToPath(new URL(".", import.meta.url)), loadEnv, { offline: mode === "ai-offline" });
   if (!process.env.CORE_DEPLOYMENT_LOCK) throw new Error("工单后台构建须提供固定CORE_DEPLOYMENT_LOCK，与API使用同一标准包");
   const lock = CoreDeploymentLockSchema.parse(JSON.parse(readFileSync(process.env.CORE_DEPLOYMENT_LOCK, "utf8")));
@@ -19,13 +20,17 @@ export default defineConfig(({ mode }) => {
   const require = createRequire(import.meta.url);
   const root = resolve(dirname(require.resolve("@rental-os/example-tickets-core")), "..");
   const { manifest } = requireCorePackagePin(root, lock.cores[0], coreDeploymentHostVersions(lock));
-  const platform = platformAdminVite(), virtual = "\0selected-core-manifest";
+  const collaborations = ticketsCollaborationEntries(manifest, manifest.entries.ai === "dist-ai/index.mjs"
+    ? await import(pathToFileURL(resolve(root, manifest.entries.ai)).href) : undefined);
+  const platform = platformAdminVite(), virtual = "\0selected-core-manifest", selectedCollaborations = "\0selected-tickets-collaborations";
   return {
     envDir: false,
     publicDir: platform.publicDir, envPrefix: [], define: publicEnvironmentDefinitions("admin", env),
     plugins: [...platform.plugins, { name: "selected-core-manifest",
-      resolveId: (source: string) => source === "virtual:core-manifest" ? virtual : undefined,
-      load: (id: string) => id === virtual ? `export default ${JSON.stringify(manifest)};` : undefined }, tailwindcss(), react()],
+      resolveId: (source: string) => source === "virtual:core-manifest" ? virtual
+        : source === "virtual:tickets-collaborations" ? selectedCollaborations : undefined,
+      load: (id: string) => id === virtual ? `export default ${JSON.stringify(manifest)};`
+        : id === selectedCollaborations ? `export default ${JSON.stringify(collaborations)};` : undefined }, tailwindcss(), react()],
     css: { postcss: { plugins: platform.postcss } }, resolve: { alias: platform.alias, extensions: platform.extensions },
     server: { port: Number(process.env.PORT ?? 5177), proxy: { "/api": { target: apiProxyTarget(env), changeOrigin: true } } }
   };

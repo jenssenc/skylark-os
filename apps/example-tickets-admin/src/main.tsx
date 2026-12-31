@@ -10,10 +10,12 @@ import { createPlatformAdminApplication } from "@rental-os/platform-admin/applic
 import { createBrowserAdminSession } from "@rental-os/platform-admin/runtime";
 import { applyMotionPreference, isMotionReduced } from "@rental-os/platform-admin/motion";
 import manifest from "virtual:core-manifest";
+import collaborations from "virtual:tickets-collaborations";
 import { TicketsAiDetailPage } from "./tickets-ai";
 import { createTicketsMcpLoginBridge, TicketsMcpPage } from "./tickets-mcp";
 import { TicketsAiObservationPage } from "./tickets-ai-observation";
 import { createTicketsAgentTaskSource, ticketsAgentTaskSource } from "./tickets-agent-task-source";
+import { createTicketsCollaborationContributions } from "./tickets-collaboration";
 
 const contribution = createTicketsAdmin(TicketsAiDetailPage);
 const nativeAiSelected = manifest.entries.ai === "dist-ai/index.mjs";
@@ -28,7 +30,8 @@ if (!registered.ok) throw new Error(registered.issues.map(issue => `${issue.fiel
 const session = createBrowserAdminSession({ baseURL: import.meta.env.VITE_API_BASE_URL ?? "/api", storageKey: "nativark:tickets-admin" });
 const App = createPlatformAdminApplication({ brandName: ADMIN_BRAND_NAME, brand: <AdminBrandMark />, session, pages: registered.pages,
   agentContributions: nativeAiSelected ? [{ version: 1, coreId: manifest.id,
-    taskSources: [createTicketsAgentTaskSource(session.runtime)] }] : [],
+    taskSources: [createTicketsAgentTaskSource(session.runtime)],
+    collaborations: createTicketsCollaborationContributions(collaborations) }] : [],
   ...(manifest.entries.ai === "dist-mcp/index-mcp.mjs" ? { RouterBridge: createTicketsMcpLoginBridge(session) } : {}) });
 applyMotionPreference(); MotionGlobalConfig.skipAnimations = isMotionReduced();
 createRoot(document.getElementById("root")!).render(<StrictMode><App /></StrictMode>);
