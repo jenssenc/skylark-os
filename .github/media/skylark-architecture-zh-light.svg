@@ -1,0 +1,151 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="724" viewBox="0 0 1200 724" fill="none" role="img" aria-label="云雀 OS（Skylark OS）分层架构">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#A3A3A3"/>
+    </marker>
+    <marker id="arrow-accent" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#2563EB"/>
+    </marker>
+  </defs>
+
+  <!-- Canvas -->
+  <rect x="0.5" y="0.5" width="1199" height="723" rx="16" fill="#FFFFFF" stroke="#E5E5E5" stroke-width="1"/>
+
+  <!-- Header -->
+  <rect x="44" y="28" width="4" height="36" rx="2" fill="#2563EB"/>
+  <text x="60" y="44" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="18" font-weight="700" fill="#171717">云雀 OS（Skylark OS）分层架构</text>
+  <text x="60" y="63" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="12.5" fill="#737373">Agent 主入口 · 受控能力治理 · 自主业务 Core 插装 · 零行业多租户内核</text>
+
+  <!-- Layer 1: Dual Entry -->
+  <text x="44" y="95" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="11" font-weight="650" letter-spacing="0.05em" fill="#737373">双模人机入口</text>
+
+  <!-- Entry 1: Agent Workbench -->
+  <rect x="44" y="104" width="546" height="72" rx="11" fill="#FFFFFF" stroke="#2563EB" stroke-width="1.5"/>
+  <rect x="60" y="119" width="98" height="20" rx="5" fill="#EFF6FF" stroke="#BFDBFE" stroke-width="1"/>
+  <text x="109" y="132.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" font-weight="700" fill="#1D4ED8">PRIMARY ENTRY</text>
+  <text x="170" y="134.5" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="15.5" font-weight="700" fill="#171717">Agent 主工作台</text>
+  <text x="60" y="160" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="12.5" fill="#525252">自然语言目标对话 · 独立成果侧窗 · 刚性审批门禁与局部重规划</text>
+
+  <!-- Entry 2: Operational GUI -->
+  <rect x="610" y="104" width="546" height="72" rx="11" fill="#FFFFFF" stroke="#E5E5E5" stroke-width="1.2"/>
+  <rect x="626" y="119" width="112" height="20" rx="5" fill="#F2F2F2"/>
+  <text x="682" y="132.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" font-weight="650" fill="#404040">HUMAN TAKEOVER</text>
+  <text x="750" y="134.5" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="15.5" font-weight="700" fill="#171717">业务管理 GUI</text>
+  <text x="626" y="160" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="12.5" fill="#525252">同壳同权限完整管理界面 · 随时人工接管 · 不接 AI 亦可独立运行</text>
+
+  <!-- Connectors L1 -> L2 -->
+  <line x1="317" y1="176" x2="317" y2="202" stroke="#2563EB" stroke-width="1.5" marker-end="url(#arrow-accent)"/>
+  <line x1="883" y1="176" x2="883" y2="202" stroke="#A3A3A3" stroke-width="1.5" marker-end="url(#arrow)"/>
+
+  <!-- Layer 2: Governed Execution Plane -->
+  <rect x="44" y="206" width="1112" height="144" rx="12" fill="#F7F7F7" stroke="#E5E5E5" stroke-width="1"/>
+  <text x="60" y="229" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="11.5" font-weight="700" letter-spacing="0.04em" fill="#2563EB">受控智能编排与能力治理层</text>
+  <text x="1140" y="229" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="11.5" fill="#737373">热路径只读投影 (read / simulate / draft) · 冷路径租约审批写入 (Proposal / commit / 原收据对账)</text>
+  
+    <g>
+      <rect x="60" y="250" width="349" height="84" rx="9" fill="#FFFFFF" stroke="#E5E5E5" stroke-width="1"/>
+      <text x="76" y="276" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="14" font-weight="650" fill="#171717">AI Native Runtime</text>
+      <text x="76" y="299" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="12.5" fill="#525252">GoalSpec → 有界 PlanGraph 编排</text>
+      <text x="76" y="319" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="12.5" fill="#737373">领域刚性检查点 · 异常局部重规划</text>
+    </g>
+    <g>
+      <rect x="425" y="250" width="350" height="84" rx="9" fill="#FFFFFF" stroke="#E5E5E5" stroke-width="1"/>
+      <text x="441" y="276" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="14" font-weight="650" fill="#171717">受控能力与 OAuth MCP</text>
+      <text x="441" y="299" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="12.5" fill="#525252">强类型 Core 能力目录与发现</text>
+      <text x="441" y="319" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="12.5" fill="#737373">实时双侧 ACL · 载荷哈希审批绑定</text>
+    </g>
+    <g>
+      <rect x="791" y="250" width="349" height="84" rx="9" fill="#FFFFFF" stroke="#E5E5E5" stroke-width="1"/>
+      <text x="807" y="276" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="14" font-weight="650" fill="#171717">Model Gateway &amp; 审计</text>
+      <text x="807" y="299" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="12.5" fill="#525252">唯一模型网关与财务预算单账</text>
+      <text x="807" y="319" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="12.5" fill="#737373">Fencing 租约 · CAS · 原收据对账</text>
+    </g>
+
+  <!-- Connectors L2 -> L3 -->
+  <line x1="234" y1="350" x2="234" y2="378" stroke="#A3A3A3" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <line x1="600" y1="350" x2="600" y2="378" stroke="#2563EB" stroke-width="1.5" marker-end="url(#arrow-accent)"/>
+  <line x1="966" y1="350" x2="966" y2="378" stroke="#A3A3A3" stroke-width="1.5" marker-end="url(#arrow)"/>
+
+  <!-- Layer 3: Business Cores Band -->
+  <rect x="44" y="382" width="1112" height="154" rx="12" fill="#F7F7F7" stroke="#E5E5E5" stroke-width="1"/>
+  <text x="60" y="405" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="11.5" font-weight="700" letter-spacing="0.04em" fill="#171717">自主业务 Core 插装层</text>
+  <text x="1140" y="405" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="11.5" fill="#737373">各自独占 PostgreSQL 数据表、领域规则与版本锁 · 既供 Agent 调用，也向人提供完整界面</text>
+  
+    <g>
+      <rect x="60" y="424" width="260" height="96" rx="9" fill="#FFFFFF" stroke="#E5E5E5" stroke-width="1" />
+      <rect x="74" y="439" width="6" height="6" rx="3" fill="#2563EB"/>
+      <text x="86" y="447" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="13.5" font-weight="650" fill="#171717">Rental Core</text>
+      <rect x="260" y="433" width="48" height="19" rx="5" fill="#F2F2F2"/>
+      <text x="284" y="446" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="10" font-weight="600" fill="#404040">租赁</text>
+      <line x1="74" y1="461" x2="306" y2="461" stroke="#E5E5E5" stroke-width="1"/>
+      <text x="74" y="482" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="12" fill="#525252">订单 · 资产库存 · 计价规则</text>
+      <text x="74" y="503" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="12" fill="#737373">押金履约 · 多端客户端</text>
+    </g>
+    <g>
+      <rect x="334" y="424" width="259" height="96" rx="9" fill="#FFFFFF" stroke="#E5E5E5" stroke-width="1" />
+      <rect x="348" y="439" width="6" height="6" rx="3" fill="#2563EB"/>
+      <text x="360" y="447" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="13.5" font-weight="650" fill="#171717">CRM Core</text>
+      <rect x="533" y="433" width="48" height="19" rx="5" fill="#F2F2F2"/>
+      <text x="557" y="446" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="10" font-weight="600" fill="#404040">客户</text>
+      <line x1="348" y1="461" x2="579" y2="461" stroke="#E5E5E5" stroke-width="1"/>
+      <text x="348" y="482" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="12" fill="#525252">客户线索 · 商机与回访</text>
+      <text x="348" y="503" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="12" fill="#737373">跨核续租跟进 · 授权任务</text>
+    </g>
+    <g>
+      <rect x="607" y="424" width="260" height="96" rx="9" fill="#FFFFFF" stroke="#E5E5E5" stroke-width="1" />
+      <rect x="621" y="439" width="6" height="6" rx="3" fill="#2563EB"/>
+      <text x="633" y="447" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="13.5" font-weight="650" fill="#171717">Multimodal Core</text>
+      <rect x="807" y="433" width="48" height="19" rx="5" fill="#F2F2F2"/>
+      <text x="831" y="446" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="10" font-weight="600" fill="#404040">联运</text>
+      <line x1="621" y1="461" x2="853" y2="461" stroke="#E5E5E5" stroke-width="1"/>
+      <text x="621" y="482" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="12" fill="#525252">一单多段拆单 · 运力比选</text>
+      <text x="621" y="503" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="12" fill="#737373">承运委托 · 运单与回单核验</text>
+    </g>
+    <g>
+      <rect x="881" y="424" width="259" height="96" rx="9" fill="#FFFFFF" stroke="#2563EB" stroke-width="1.25" stroke-dasharray="5 4"/>
+      <rect x="895" y="439" width="6" height="6" rx="3" fill="#2563EB"/>
+      <text x="907" y="447" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="13.5" font-weight="650" fill="#171717">Custom Cores</text>
+      <rect x="1080" y="433" width="48" height="19" rx="5" fill="#EFF6FF"/>
+      <text x="1104" y="446" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="10" font-weight="600" fill="#1D4ED8">自定义</text>
+      <line x1="895" y1="461" x2="1126" y2="461" stroke="#E5E5E5" stroke-width="1"/>
+      <text x="895" y="482" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="12" fill="#525252">工单 / 垂直行业业务包</text>
+      <text x="895" y="503" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="12" fill="#737373">独立 SQL 迁移 · 零侵入底座</text>
+    </g>
+
+  <!-- Connectors L3 <-> L4 (Shared Kernel Authority) -->
+  <line x1="234" y1="538" x2="234" y2="570" stroke="#A3A3A3" stroke-width="1.4" marker-end="url(#arrow)" marker-start="url(#arrow)"/>
+  <line x1="600" y1="538" x2="600" y2="570" stroke="#2563EB" stroke-width="1.4" marker-end="url(#arrow-accent)" marker-start="url(#arrow-accent)"/>
+  <line x1="966" y1="538" x2="966" y2="570" stroke="#A3A3A3" stroke-width="1.4" marker-end="url(#arrow)" marker-start="url(#arrow)"/>
+
+  <!-- Layer 4: Zero-Core Kernel -->
+  <rect x="44" y="574" width="1112" height="118" rx="12" fill="#171717" stroke="#171717" stroke-width="1.5"/>
+  <rect x="44" y="574" width="6" height="118" rx="3" fill="#2563EB"/>
+  <text x="64" y="604" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="15.5" font-weight="700" fill="#FFFFFF">Skylark OS Kernel · 零行业多租户底座内核</text>
+  <text x="64" y="625" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="12.5" fill="#D4D4D4">零行业表侵入：不安装任何业务 Core 即可独立构建、运行与源码导出</text>
+  
+    <g>
+      <rect x="60" y="642" width="152" height="32" rx="7" fill="#262626" stroke="#3A3A3A" stroke-width="1"/>
+      <text x="136" y="662.5" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="11.5" font-weight="550" fill="#F5F5F5">多租户身份 &amp; RBAC</text>
+    </g>
+    <g>
+      <rect x="222" y="642" width="224" height="32" rx="7" fill="#262626" stroke="#3A3A3A" stroke-width="1"/>
+      <text x="334" y="662.5" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="11.5" font-weight="550" fill="#F5F5F5">CoreObjectReference (引用≠权限)</text>
+    </g>
+    <g>
+      <rect x="456" y="642" width="140" height="32" rx="7" fill="#262626" stroke="#3A3A3A" stroke-width="1"/>
+      <text x="526" y="662.5" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="11.5" font-weight="550" fill="#F5F5F5">同事务可靠事件</text>
+    </g>
+    <g>
+      <rect x="606" y="642" width="140" height="32" rx="7" fill="#262626" stroke="#3A3A3A" stroke-width="1"/>
+      <text x="676" y="662.5" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="11.5" font-weight="550" fill="#F5F5F5">加密凭据 &amp; 审计</text>
+    </g>
+    <g>
+      <rect x="756" y="642" width="148" height="32" rx="7" fill="#262626" stroke="#3A3A3A" stroke-width="1"/>
+      <text x="830" y="662.5" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="11.5" font-weight="550" fill="#F5F5F5">统一 React 外壳</text>
+    </g>
+    <g>
+      <rect x="914" y="642" width="226" height="32" rx="7" fill="#262626" stroke="#3A3A3A" stroke-width="1"/>
+      <text x="1027" y="662.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="550" fill="#F5F5F5">CORE_DEPLOYMENT_LOCK</text>
+    </g>
+</svg>
