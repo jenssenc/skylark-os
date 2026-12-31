@@ -4,6 +4,9 @@ import { InternalServerErrorException } from "@nestjs/common";
 import type { SystemUserRow } from "@rental-os/platform-contracts";
 import { getRequestWorkspaceId } from "./request-identity";
 
+// 原异常或驱动诊断可能把连接串放进普通文本，不能仅按 metadata 的字段名判断。
+const connectionText = /\b(?:postgres(?:ql)?|mysql|mariadb|sqlserver):\/\/|\b(?:[a-z0-9_]+_)?(?:DATABASE_URL|PGHOST|PGUSER|PGDATABASE|PGPORT|PGPASSWORD|PGPASSFILE|PGSERVICEFILE|PGSERVICE|password)\s*=/iu;
+
 export type PlatformAuditJson = string | number | boolean | null | PlatformAuditJson[] | { [key: string]: PlatformAuditJson };
 export type PlatformAuditJsonObject = { [key: string]: PlatformAuditJson };
 
@@ -35,7 +38,11 @@ export class PlatformOperationLogService {
   async record(input: OperationLogInput) {
     const tenantId = input.tenantId ?? input.user?.tenantId;
 
-    if (!tenantId) {
+    const workspaceId = getRequestWorkspaceId() ?? null;
+    const userId = input.userId ?? input.user?.id;
+    // 关联键不能脱敏后冒充原操作。来源含连接材料时按原审计失败语义处理。
+    if (!tenantId || [tenantId, workspaceId, userId, input.rentalOrderId, input.action, input.targetType, input.targetId]
+      .some(value => typeof value === "string" && connectionText.test(value))) {
       if (input.requireSuccess) throw new InternalServerErrorException("敏感资料审计失败，未返回完整信息");
       return;
     }
@@ -47,8 +54,8 @@ export class PlatformOperationLogService {
           // SPACE-03：经营空间归属取自**会话**，不接受调用方传入，也不回退默认空间。
           // 平台域动作（租户创建/冻结、平台配置）本就没有空间，留 NULL 表示"不属于
           // 任何经营空间"——比塞一个看似精确的假归属诚实。
-          workspaceId: getRequestWorkspaceId() ?? null,
-          userId: input.userId ?? input.user?.id,
+          workspaceId,
+          userId,
           rentalOrderId: input.rentalOrderId,
           action: input.action,
           detail: this.toJsonValue({
@@ -71,10 +78,12 @@ export class PlatformOperationLogService {
   }
 
   protected toJsonValue(value: Record<string, unknown>): PlatformAuditJsonObject {
-    return JSON.parse(JSON.stringify(value)) as PlatformAuditJsonObject;
+    // 原始敏感字段在序列化前已屏蔽；还须核对 toJSON 投影后的实际文本。
+    return this.maskSensitive(JSON.parse(JSON.stringify(value))) as PlatformAuditJsonObject;
   }
 
   protected maskSensitive(value: unknown): unknown {
+    if (typeof value === "string" && connectionText.test(value)) return "[masked]";
     if (Array.isArray(value)) {
       return value.map((item) => this.maskSensitive(item));
     }
@@ -84,8 +93,10 @@ export class PlatformOperationLogService {
 
     return Object.fromEntries(
       Object.entries(value as Record<string, unknown>).map(([key, item]) => {
+        if (connectionText.test(key)) return ["[masked]", "[masked]"];
         const normalizedKey = key.toLowerCase().replace(/[^a-z0-9]/gu, '');
         const shouldMask =
+          /(?:databaseurl|databaseuri|connectionstring|pgpassfile|pgservicefile|pgservice|pgdatabase|pguser|pghost|pgport|dburl|dburi|dsn)$/u.test(normalizedKey) ||
           normalizedKey.includes("password") ||
           normalizedKey.includes("token") ||
           normalizedKey.includes("apikey") ||
