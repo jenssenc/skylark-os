@@ -704,7 +704,7 @@ export class TaskRunPlanRepository<Database extends Db = Db> {
     const observations = await this.originalNodeStatuses(tx, scopeId, previous.goalPlan, facts.verifiedReceipts, scope);
     // The original ledger reader validates plans with this module's schema.
     // Load it after schema initialization rather than creating an import cycle.
-    const { readOriginalTaskResourceUsageOn } = await import('../../collaboration-resource-budget');
+    const { readOriginalTaskResourceUsageOn } = await import('../../collaboration-resource-budget.js');
     const originKey = { scopeId, taskId: lease.taskId, runId: plan.goalPlan.goal.budgetCeiling.resourceOriginRunId };
     const storedOrigin = await tx.aiTaskRunPlan.findUnique({ where: { scopeId_taskId_runId: originKey } });
     const origin = aiTaskRunPlanSchema.safeParse(storedOrigin?.payload);
