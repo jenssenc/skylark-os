@@ -33,6 +33,19 @@ export type ClaimOrigin = z.infer<typeof claimOrigin>;
 export type InspectionClaimAction = InspectionClaimCommand["action"];
 export type ClaimGap = typeof CLAIM_GAPS[number];
 type Exception = RentalInspectionRecord["exceptions"][number];
+/** 只表达原裁定带来的应收或合同减免，不表示资金、押金抵扣或保险赔付。 */
+export type ClaimInterest =
+  | { kind: "order_receivable"; beneficiary: "lessor"; amount: number; chargeCode: string }
+  | { kind: "liability_reduction"; beneficiary: "customer"; amount: number; occurrenceId: string };
+
+/** 一项原服务发生项只展示一次。模拟和预留没有承保回执，不能产生受益方或赔款。 */
+export interface ClaimProtection {
+  kind: "damage_waiver" | "simulated" | "reserved" | "unverified";
+  occurrenceId: string | null; serviceId: string | null; serviceVersion: string | null; termsVersion: string | null;
+  startAt: string | null; endAt: string | null;
+  limit: number | null; deductible: number | null; used: number | null; remaining: number | null;
+  sources: ClaimOrigin[];
+}
 export interface InspectionClaimItem extends ClaimOrigin {
   revision: number; code: string; description: string; discoveredAt: string; stage: "pickup" | "return";
   /** 归还异常可核的交付时间下限。缺证或领取检查时为空。 */
@@ -42,6 +55,7 @@ export interface InspectionClaimItem extends ClaimOrigin {
   review: Exception["reviewStatus"]; liability: NonNullable<Exception["liability"]> | null;
   reviewedAt: string | null; reviewReason: string | null; incidentAt: string | null; incidentBasis: string | null;
   proposed: number | null; assessed: number | null; approved: number | null; chargeNet: number | null;
+  interests: ClaimInterest[];
   charges: { code: string; amount: number }[];
   waiver: { decision: "covered" | "excluded"; occurrenceId: string | null; termsVersion: string | null;
     customerCeiling: number | null } | null;
@@ -60,6 +74,7 @@ export interface InspectionClaimCase {
 }
 export interface InspectionClaimsView {
   orderId: string; orderNo: string; currency: RentalCurrency; sourceVersion: string; canRegister: boolean;
+  protections: ClaimProtection[] | null;
   items: InspectionClaimItem[]; cases: InspectionClaimCase[];
 }
 export type InspectionClaimReceipt = { status: "unknown" } | {

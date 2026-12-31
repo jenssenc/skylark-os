@@ -1,5 +1,9 @@
 /** 本单资金只作原账归集。认领本期前在原订单锁内核来源、先前分配及退款，不派发支付。 */
 import { sqltag as sql } from "@prisma/client/runtime/library";
+import { ConflictException } from "@nestjs/common";
+import { assertOriginalTotalExtensionLedger } from "./repricing-context";
+import { postgresUtc } from "./postgres-utc";
+import { RENTAL_CURRENCY_CODES, type RentalQuoteChargeLine } from "./contracts";
 import { z } from "zod";
 import { isRealFundingEvent } from "./funding-events";
 import { inspectionClosureError } from "./inspection-customer-response";
@@ -9,12 +13,12 @@ import { readCorporateCreditLedger } from "./postgres-corporate-ledger";
 import { roundMoney, sumMoney } from "./money";
 import { requestFingerprint as hash } from "./postgres-idempotency";
 import type { AgreementRow, CycleStore } from "./postgres-recurring-rental";
-import { cycleInputs, cycleOperation } from "./recurring-rental-validation";
+import { cycleHash, cycleInputs, cycleOperation } from "./recurring-rental-validation";
 import { type CycleActor } from "./recurring-rental-access";
 import { cycleClock, cycleConflict, cycleQuote, type CycleTx } from "./postgres-recurring-source";
 import { cycleChangeFacts, keepsCycleRent } from "./postgres-recurring-progress";
 import { cycleRenewals } from "./postgres-recurring-renewal";
-import { cycleCorrection } from "./postgres-recurring-correction";
+import { cycleCorrection, type CycleReturnCredit } from "./postgres-recurring-correction";
 import type { RentalCycleAgreement, RentalCycleAllocation, RentalCycleBill, RentalCycleCashSource, RentalCycleContact, RentalCycleReminder, RentalCycleSettlement } from "./recurring-rental";
 
 type Source = RentalCycleCashSource;
@@ -137,19 +141,13 @@ async function closingEvidence(tx:CycleTx,{tenantId,workspaceId}:CycleActor,row:
 async function orderBilling(tx:CycleTx,store:CycleStore,actor:CycleActor,row:AgreementRow,orderId:string,
   order:Awaited<ReturnType<CycleStore["access"]["order"]>>,corporateId?:string) {
   const {tenantId,workspaceId}=actor,{plan}=row;
-  const ledger=await readLedger(tx,store,actor,row,row.revision,corporateId);
-  const { payable,endAt,balance,uncertain }=ledger;
-  if (balance.rental.payable!==Number(order.finalPayableAmount)) throw cycleConflict();
   const orderStatus=order.status.toLowerCase();
   const cancelled=!!order.cancelledAt || orderStatus==="cancelled" || orderStatus==="no_show";
   // 取消和关单不再补收。归还待结仍须沿 assertReadyToClose 核曾经足额实收和冻结，不能以归还代替释放。
   const terminal=cancelled || orderStatus==="completed";
   const ending=terminal || orderStatus==="settling";
   const closing=ending ? await closingEvidence(tx,actor,row,orderId,orderStatus) : undefined;
-  const funding=ending ? {...ledger.funding,security:{...ledger.funding.security,
-    ...(terminal?{depositRequired:0,depositDue:0,preauthorizationRequired:0,pendingExtensionDeposit:0,pendingExtensionPreauthorization:0}:{}),
-    depositRefunded:balance.deposit.refunded,preauthorizationReleased:balance.preauthorization.released}}
-    :ledger.funding;
+  const observed=await cycleClock(tx);
   // 变更有原成功收据但缺变更行时，金额不变也可能已换货。不能继续以旧承诺出账、催收或续约。
   const [changes]=await tx.$queryRaw<Array<{applied:boolean;unlinked:boolean;extensionIds:string[];
     carrier:boolean;feeReviewPending:boolean|null;inspectionReviews:{exceptions:unknown}[]}>>(sql`
@@ -176,31 +174,47 @@ async function orderBilling(tx:CycleTx,store:CycleStore,actor:CycleActor,row:Agr
       AND NOT EXISTS (SELECT 1 FROM rental_order_changes c WHERE c."tenantId"=r."tenantId" AND c."workspaceId"=r."workspaceId"
         AND c."orderId"=r."orderId" AND c.status='applied' AND CASE WHEN r.action='order.resume_pickup' THEN
           c.type='resume_pickup' AND c."afterSnapshot"->>'updatedAt'=r.response->>'updatedAt'
+        WHEN r.action='order.change.post-pickup-exchange' AND r.response->>'state'='applied' THEN
+          c.type='post_pickup_exchange' AND c.id=r.response->>'changeId' AND c."idempotencyKey"=r."idempotencyKey"
+          AND EXISTS (SELECT 1 FROM rental_approved_exchange_executions e WHERE e."tenantId"=c."tenantId"
+            AND e."workspaceId"=c."workspaceId" AND e."orderId"=c."orderId" AND e."changeId"=c.id AND e.payload=r.response)
         ELSE c.id=r.response#>>'{change,id}'
         AND c."idempotencyKey"=r."idempotencyKey" AND c.type=r.response#>>'{change,type}'
         AND r.action=CASE WHEN c.type='post_pickup_exchange' THEN 'order.change.post-pickup-exchange' ELSE 'order.change.partial-cancel' END END)) AS unlinked
     FROM rental_orders o WHERE o."tenantId"=${tenantId} AND o."workspaceId"=${workspaceId} AND o.id=${orderId}
       AND o."customerId"=${row.customerId} AND o."quoteId"=${row.quoteId}`);
   if (!changes) throw cycleConflict();
-  const observed=await cycleClock(tx);
-  const earlyReturn=closing?.returnRecordedAt && closing.returnRecordedAt<=observed
-    ? await earlyReturnEvidence(tx,actor,row,closing.returnRecordedAt.toISOString(),endAt,observed)
-    : ending && !cancelled ? null : undefined;
+  const changeFacts=changes.applied || ending && !cancelled
+    ? await cycleChangeFacts(tx,actor,row,changes.unlinked,observed) : undefined;
+  const returned=closing?.returnRecordedAt && closing.returnRecordedAt<=observed
+    ? await earlyReturnEvidence(tx,store,actor,row,closing.returnRecordedAt.toISOString(),(order.effectiveEndAt ?? order.endAt).toISOString(),observed,changeFacts)
+    : undefined;
+  const earlyReturn=returned ? returned.view : ending && !cancelled ? null : undefined;
+  const ledger=await readLedger(tx,store,actor,row,row.revision,corporateId,returned?.credit,changeFacts);
+  const { payable,endAt,balance,uncertain }=ledger;
+  if (balance.rental.payable!==Number(order.finalPayableAmount)) throw cycleConflict();
+  const funding=ending ? {...ledger.funding,security:{...ledger.funding.security,
+    ...(terminal?{depositRequired:0,depositDue:0,preauthorizationRequired:0,pendingExtensionDeposit:0,pendingExtensionPreauthorization:0}:{}),
+    depositRefunded:balance.deposit.refunded,preauthorizationReleased:balance.preauthorization.released}}
+    :ledger.funding;
   const feeReviewPending=inspectionClosureError(changes.inspectionReviews) || changes.feeReviewPending || earlyReturn?.status==="pending"
     ? true : earlyReturn===null ? null : changes.feeReviewPending;
   const periodChanged = order.startAt.toISOString()!==plan.startAt || order.endAt.toISOString()!==plan.endAt
     || (order.effectiveEndAt ?? order.endAt).toISOString()!==endAt || order.fulfillmentLocationId!==plan.locationId
     || order.finalPayableAmount == null || changes.unlinked;
-  const changeFacts=changes.applied && !ledger.accountedChange || ending && !cancelled
-    ? await cycleChangeFacts(tx,actor,row,changes.unlinked,observed) : undefined;
   const returnUnverified=ending && !cancelled && (!closing?.returnRecordedAt || closing.returnRecordedAt>observed
     || !changeFacts?.changesComplete || !changeFacts.facts.evidenceComplete
     || changeFacts.facts.pickups.some(item=>item.pendingReturnQuantity!==0)
     || !changeFacts.facts.pickups.length && !changeFacts.facts.consumptions?.length);
   const changed=periodChanged || Number(order.finalPayableAmount)!==sumMoney([payable,-(changeFacts?.serviceCredit ?? 0)])
-    || returnUnverified || earlyReturn===null || changes.applied && changeFacts && !keepsCycleRent(changeFacts,ledger.correction?.changeId);
-  const pendingCorrection=!cancelled && !periodChanged && ledger.pendingCorrection?.revisedRent===Number(order.finalPayableAmount)
-    && !ledger.renewals.length ? ledger.pendingCorrection : undefined;
+    || returnUnverified || earlyReturn===null || changes.applied && changeFacts && !keepsCycleRent(changeFacts,ledger.corrections.map(c=>c.changeId));
+  const pendingCorrection=!cancelled && !periodChanged && (!ending || !returnUnverified && feeReviewPending===false)
+    // 分批交回按各批实际归还时点计算。已核的换出交接不算部分退租，其他分批记录不能由整单核减认领。
+    && (!returned?.credit || changeFacts && !changeFacts.facts.consumptions?.length && changeFacts.facts.returns.every(part=>
+      changeFacts.changes.some(change=>change.exchange && part.batchId==="exchange:"+change.changeId)))
+    && ledger.pendingCorrection && ledger.correctionTarget===Number(order.finalPayableAmount)
+    && (!ledger.renewals.length || !!returned?.credit || changeFacts?.exchangePrices.has(ledger.pendingCorrection.changeId))
+    && !changes.extensionIds.length && feeReviewPending===false ? ledger.pendingCorrection : undefined;
   const review:RentalCycleAgreement["review"]=cancelled?"original_cancelled":changed?"original_changed":uncertain?"funding_pending":
     funding.unallocated>0 || funding.unallocatedRefund>0 || balance.rental.securityCaptured>0 || funding.unallocatedCorporate ? "allocation_pending" : undefined;
   const {sources,issued,allocations,appliedPayments,renewals,periods,contacts}=ledger;
@@ -217,25 +231,42 @@ async function orderBilling(tx:CycleTx,store:CycleStore,actor:CycleActor,row:Agr
     closing,changeFacts,earlyReturn,
     unverifiedSecurity:ledger.unverifiedSecurity,
     orderPayable:balance.rental.payable,orderBalance:balance.rental.balance,preauthorizationFrozen:balance.preauthorization.frozen,
-    pendingCorrection,correction:ledger.correction,
+    pendingCorrection,correction:ledger.correction,corrections:ledger.corrections,
     unlinkedChange:changes.unlinked, pendingRenewal:balance.rental.pendingExtensionAmount, creditSettlement:balance.rental.creditSettlement};
 }
 
 /** 按协议修订核对原出账和分配，不用当前余额解释既有收据。所有时期共用一次账单、一次分配读取。 */
-async function cycleSchedule(tx:CycleTx,actor:CycleActor,row:AgreementRow,through:number) {
+type ChangeFacts=Awaited<ReturnType<typeof cycleChangeFacts>>;
+async function cycleSchedule(tx:CycleTx,store:CycleStore,actor:CycleActor,row:AgreementRow,through:number,credit?:CycleReturnCredit,changes?:ChangeFacts) {
   const {tenantId,workspaceId}=actor,{orderId,plan}=row;
   if (!orderId || !row.confirmedAt || through<2 || through>row.revision) throw cycleConflict();
-  const {renewals,periods:original,payable:originalPayable,endAt}=await cycleRenewals(tx,actor,row,through);
-  const amendment=await cycleCorrection(tx,actor,row,through), correction=amendment?.correction;
-  const periods=amendment?.revised ? [...amendment.revised,...original.slice(plan.periods.length)] : original;
-  const payable=correction ? sumMoney([originalPayable,correction.revisedRent,-correction.originalRent]) : originalPayable;
+  const schedule=await cycleRenewals(tx,actor,row,through);
+  const {renewals,periods:original,payable:originalPayable,endAt}=schedule;
+  const amendment=await cycleCorrection(tx,actor,row,through,schedule,credit,async()=>{
+    // 原操作回读和企业用单人的账期摘要不取整份资金。仅已决定的提前归还更正才反查原件。
+    const order=await tx.rentalOrder.findFirst({where:{tenantId,workspaceId,id:orderId,customerId:row.customerId,quoteId:row.quoteId},
+      select:{status:true}});
+    const status=order?.status.toLowerCase();
+    if (status!=="completed" && status!=="settling") return;
+    const closing=await closingEvidence(tx,actor,row,orderId,status), observed=await cycleClock(tx);
+    if (!closing?.returnRecordedAt || closing.returnRecordedAt>observed) return;
+    const facts=changes ?? await cycleChangeFacts(tx,actor,row,false,observed);
+    return (await earlyReturnEvidence(tx,store,actor,row,closing.returnRecordedAt.toISOString(),endAt,observed,facts))?.credit;
+  },changes);
+  const correction=amendment?.correction;
+  const versions=amendment?.versions ?? [];
+  const periods=amendment?.revised ? [...amendment.revised,...original.slice(amendment.revised.length)] : original;
+  const payable=versions.reduce((total,{correction:c})=>sumMoney([total,c.revisedRent,-c.originalRent]),originalPayable);
   const timeline=new Map<number,number>();
   for (const renewal of renewals) timeline.set(renewal.revision+1,Date.parse(renewal.confirmedAt));
-  if (correction) {
-    if (timeline.has(correction.revision)) throw cycleConflict();
-    timeline.set(correction.revision,Date.parse(correction.recordedAt));
+  for (const {correction:c} of versions) {
+    if (timeline.has(c.revision)) throw cycleConflict();
+    timeline.set(c.revision,Date.parse(c.recordedAt));
   }
-  const atRevision=(revision:number)=>correction && revision<correction.revision?original:periods;
+  const atRevision=(revision:number)=>{
+    for (let i=versions.length-1;i>=0;i--) if (versions[i].correction.revision<=revision) return versions[i].periods;
+    return original;
+  };
   const checkEntry=(entry:EntryProof, bill:Issued, at:Date, allocation?:Applied)=>{
     const {audience,actorId,operationKey,operationId,revision,evidence}=entry;
     if (!entry.valid || !actorId || (audience!=="operator" && audience!=="staff") || !cycleOperation.safeParse(operationId).success
@@ -271,29 +302,31 @@ async function cycleSchedule(tx:CycleTx,actor:CycleActor,row:AgreementRow,throug
       || b.currency!==plan.currency) throw cycleConflict();
     checkEntry(b,b,b.issuedAt);
   }
-  return {renewals,periods,payable,endAt,timeline,issued,checkEntry,proof,fields,atRevision,correction,
-    accountedChange:!!correction && amendment?.single,pendingCorrection:amendment?.single ? amendment.pending : undefined};
+  return {renewals,periods,payable,endAt,timeline,issued,checkEntry,proof,fields,atRevision,correction,corrections:versions.map(v=>v.correction),
+    pendingCorrection:amendment?.pendingTarget!==undefined ? amendment.pending : undefined,correctionTarget:amendment?.pendingTarget};
 }
 
 /** 本人是企业用单人，不因此取得企业财务权。只读原计划与已出账期，不读、推断或投影企业现金。 */
 export async function cycleStatementHeaders(tx:CycleTx,store:CycleStore,actor:CycleActor,row:AgreementRow) {
   if (!row.plan.enterprisePayer || !row.orderId || !await store.orderBound(tx,actor,row)) throw cycleConflict();
-  const {issued,periods,correction}=await cycleSchedule(tx,actor,row,row.revision);
+  const order=await store.access.order(tx,actor,row.orderId,row.customerId);
+  if (order.quoteId!==row.quoteId || order.currency!==row.plan.currency) throw cycleConflict();
+  const {issued,periods,correction,corrections}=await cycleSchedule(tx,store,actor,row,row.revision);
   const bills=issued.map((bill):RentalCycleBill=>({billId:bill.id,sequence:bill.sequence,amount:periods[bill.sequence-1].amount,
     ...(correction && bill.revision<correction.revision?{issuedAmount:money(bill.amount)}:{}),
     issuedAt:bill.issuedAt.toISOString(),dueAt:bill.dueAt.toISOString(),allocations:[],collected:null,refunded:null,
     unpaid:null,overdue:null,collection:"unknown"}));
-  return {bills,correction};
+  return {bills,orderStatus:order.status.toLowerCase(),correction,...(corrections.length?{corrections}:{})};
 }
 
 export async function cycleLedger(tx:CycleTx,store:CycleStore,actor:CycleActor,row:AgreementRow,through:number) {
   return readLedger(tx,store,actor,row,through);
 }
-async function readLedger(tx:CycleTx,store:CycleStore,actor:CycleActor,row:AgreementRow,through:number,corporateId?:string) {
+async function readLedger(tx:CycleTx,store:CycleStore,actor:CycleActor,row:AgreementRow,through:number,corporateId?:string,credit?:CycleReturnCredit,changes?:ChangeFacts) {
   const {tenantId,workspaceId}=actor,{orderId,plan}=row;
   if (!orderId || !row.confirmedAt) throw cycleConflict();
-  const {renewals,periods,payable,endAt,timeline,issued,checkEntry,proof,fields,atRevision,correction,accountedChange,pendingCorrection}
-    =await cycleSchedule(tx,actor,row,through);
+  const {renewals,periods,payable,endAt,timeline,issued,checkEntry,proof,fields,atRevision,correction,corrections,pendingCorrection,correctionTarget}
+    =await cycleSchedule(tx,store,actor,row,through,credit,changes);
   const balance=await store.access.sources.foundation.funding.listEvents(tenantId,workspaceId,orderId,tx,{realOnly:true});
   if (balance.orderId!==orderId || balance.balanceBasis!=="real") throw cycleConflict();
   // 线下押金登记不能作为实收，也不能因为原单已关就当作已退清。和租金共用原确认凭据，但不混合余额。
@@ -469,7 +502,7 @@ async function readLedger(tx:CycleTx,store:CycleStore,actor:CycleActor,row:Agree
   // 更正可能使一期超收而另一期仍欠款。只计本期已入账的净分配，绝不将它转作另一期实收。
   const billedExcess=sumMoney(issued.map(b=>Math.max(0,sumMoney([appliedByBill.get(b.id) ?? 0,-periods[b.sequence-1].amount]))));
   return {balance,uncertain,unverifiedSecurity,funding,sources,issued,allocations,appliedPayments,renewals,periods,payable,endAt,contacts,billedExcess,
-    correction,accountedChange,pendingCorrection};
+    correction,corrections,pendingCorrection,correctionTarget};
 }
 
 export function contactKey(orderId:string,bill:Pick<Issued,"id"|"sequence"|"dueAt">) {
@@ -512,13 +545,31 @@ const returnLines=z.array(z.object({code:z.string(),type:z.literal("early_return
   amount:z.number().finite().negative().refine(n=>roundMoney(n)===n),recordedAt:adjustmentTime.optional()})).max(1);
 
 /** 原整单交接有且只有一个来源。只核该次直接核减或无 sourceId 的整单审核，不能按同行金额认领换货或服务退款。 */
-async function earlyReturnEvidence(tx:CycleTx,{tenantId,workspaceId}:Pick<CycleActor,"tenantId"|"workspaceId">,
-  row:AgreementRow,returnedAt:string,endAt:string,at:Date):Promise<Closeout["earlyReturn"]> {
+async function earlyReturnEvidence(tx:CycleTx,store:CycleStore,{tenantId,workspaceId}:Pick<CycleActor,"tenantId"|"workspaceId">,
+  row:AgreementRow,returnedAt:string,endAt:string,at:Date,changes?:ChangeFacts):Promise<{view:Closeout["earlyReturn"];credit?:CycleReturnCredit}|null> {
   if (!row.orderId || !row.confirmedAt) return null;
+  // 原换货逐笔更正，原整单核减独立归期。只承接交接、费用和时间链均完整的纯租金差额，
+  // 不把服务、保障变化或未核准差额混入整单早退，也不拿当前余额推算原核减。
+  const unchanged=!!changes?.changesComplete && changes.facts.evidenceComplete && changes.serviceCredit===0
+    && changes.changes.every(change=>changes.neutral.has(change.changeId) && !!change.amounts
+      && Object.values(change.amounts).every(amount=>amount===0));
+  const priced=changes?.changes.flatMap(change=>{
+    const price=changes.exchangePrices.get(change.changeId);
+    return price && !changes.neutral.has(change.changeId) ? [price] : [];
+  }) ?? [];
+  const traceable=!!priced.length && !!changes?.changesComplete && changes.facts.evidenceComplete && changes.serviceCredit===0
+    && changes.changes.every(change=>{
+      if (!change.amounts || change.amounts.depositDelta!==0 || change.amounts.preauthorizationDelta!==0) return false;
+      if (changes.neutral.has(change.changeId)) return Object.values(change.amounts).every(amount=>amount===0);
+      const price=changes.exchangePrices.get(change.changeId);
+      return change.type==="post_pickup_exchange" && !!price && Date.parse(price.appliedAt)<=Date.parse(price.recordedAt)
+        && Date.parse(price.recordedAt)<=Date.parse(returnedAt);
+    });
   const direct="early_return_refund:"+row.orderId, reviewed=direct+":order";
-  const rows=await tx.$queryRaw<Array<{lines:unknown;review:unknown;valid:boolean|null}>>(sql`
+  const rows=await tx.$queryRaw<Array<{lines:unknown;review:unknown;valid:boolean|null;requestHash:string;reviewHash:string|null;
+    original:unknown;currentLines:unknown;posted:RentalQuoteChargeLine[]|null;adjustment:string;isolated:boolean|null}>>(sql`
     WITH original AS (
-      SELECT o.id,o."chargeLines",o."feeReviews",r.action,
+      SELECT o.id,o."chargeLines",o."feeReviews",r.action,r."requestHash",
         CASE WHEN r.action='order.inspection' THEN r.response->'order' ELSE r.response END AS body
       FROM rental_orders o JOIN rental_order_idempotency_records r ON r."tenantId"=o."tenantId"
         AND r."workspaceId"=o."workspaceId" AND r."orderId"=o.id AND r.status='succeeded'
@@ -526,7 +577,7 @@ async function earlyReturnEvidence(tx:CycleTx,{tenantId,workspaceId}:Pick<CycleA
       WHERE o."tenantId"=${tenantId} AND o."workspaceId"=${workspaceId} AND o.id=${row.orderId}
         AND o."customerId"=${row.customerId} AND o."quoteId"=${row.quoteId}
     ), evidence AS (
-      SELECT action,body->>'updatedAt' AS moment,body->>'status' AS status,
+      SELECT action,"requestHash",body->>'updatedAt' AS moment,body->>'status' AS status,body->'chargeLines' AS posted,
         jsonb_path_query_array("chargeLines",'$[*] ? (@.code == $direct || @.code == $reviewed)',
           jsonb_build_object('direct',${direct}::text,'reviewed',${reviewed}::text)) AS lines,
         jsonb_path_query_array(body->'chargeLines','$[*] ? (@.code == $direct || @.code == $reviewed)',
@@ -541,33 +592,120 @@ async function earlyReturnEvidence(tx:CycleTx,{tenantId,workspaceId}:Pick<CycleA
         AND ("feeReviews" IS NULL OR jsonb_typeof("feeReviews") IN ('array','null'))
         AND coalesce(jsonb_typeof(body->'feeReviews'),'null') IN ('array','null')
     )
-    SELECT h.lines,h.reviews->0 AS review,CASE WHEN h.reviews='[]'::jsonb THEN h.prior=h.reviews AND h.saved=h.lines
+    SELECT h.lines,h.reviews->0 AS review,h."requestHash",decision."reviewHash",q."chargeLines" AS original,
+      CASE WHEN h.reviews='[]'::jsonb THEN h.posted ELSE decision.posted END AS posted,
+      o."chargeLines" AS "currentLines",o."adjustmentAmount"::text AS adjustment,
+      (q."consumedOrderId"=o.id AND q."payableAmount"=o."payableAmount" AND o."payableAmount"=${row.plan.rent}::numeric
+        AND o."payableAmount"+o."adjustmentAmount"=o."finalPayableAmount" AND o.currency=${row.plan.currency}
+        AND o."fulfillmentMode"<>'carrier_shipping' AND coalesce(o."effectiveEndAt",o."endAt")=${postgresUtc(new Date(endAt))}
+        AND o."endAt"=${postgresUtc(new Date(row.plan.endAt))}
+        AND (${unchanged || traceable} OR NOT EXISTS (SELECT 1 FROM rental_order_changes c WHERE c."tenantId"=o."tenantId" AND c."workspaceId"=o."workspaceId"
+          AND c."orderId"=o.id AND c.status='applied'))) AS isolated,
+      CASE WHEN h.reviews='[]'::jsonb THEN h.prior=h.reviews AND h.saved=h.lines
       ELSE jsonb_array_length(h.reviews)=1 AND jsonb_array_length(h.prior)=1 AND h.saved='[]'::jsonb
         AND h.prior#>>'{0,status}'='pending' AND (h.prior->0)-'status'=(h.reviews->0)-ARRAY['status','reviewedAt','reviewedBy','decidedAmount','reason']
         AND CASE WHEN h.reviews#>>'{0,status}'='pending' THEN h.reviews=h.prior AND h.lines='[]'::jsonb
-          ELSE (SELECT count(*)=1 FROM evidence p WHERE p.action='order.fee-review' AND p.prior=h.reviews
-            AND p.moment=h.reviews#>>'{0,reviewedAt}' AND p.saved=h.lines) END END AS valid
-    FROM evidence h WHERE h.action IN ('order.handover','order.inspection') AND h.status='settling' AND h.moment=${returnedAt} LIMIT 2`);
+          ELSE decision.total=1 END END AS valid
+    FROM evidence h JOIN rental_orders o ON o."tenantId"=${tenantId} AND o."workspaceId"=${workspaceId} AND o.id=${row.orderId}
+    JOIN rental_quotes q ON q."tenantId"=o."tenantId" AND q."workspaceId"=o."workspaceId" AND q.id=o."quoteId"
+    CROSS JOIN LATERAL (SELECT count(*) AS total,min(p."requestHash") AS "reviewHash",jsonb_agg(p.posted)->0 AS posted FROM evidence p
+      WHERE p.action='order.fee-review' AND p.prior=h.reviews AND p.moment=h.reviews#>>'{0,reviewedAt}' AND p.saved=h.lines) decision
+    WHERE h.action IN ('order.handover','order.inspection') AND h.status='settling' AND h.moment=${returnedAt} LIMIT 2`);
   if (rows.length!==1 || !rows[0].valid) return null;
   const lines=returnLines.safeParse(rows[0].lines).data;
   if (!lines) return null;
   const [entry]=lines;
+  // 提前结束只承接唯一的纯租金行。交接、审核指纹仅参与原号核对，不进入合同或公开结果。
+  const result=async (view:Closeout["earlyReturn"])=>{
+    const source=rows[0];
+    if (!row.orderId || !source.isolated || !entry || !view?.recordedAt || !view.reduction || !cycleHash.safeParse(source.requestHash).success
+      || view.status==="approved" && !cycleHash.safeParse(source.reviewHash).success) return {view};
+    const original=chargeRows.safeParse(source.original).data,current=chargeRows.safeParse(source.currentLines).data;
+    const posted=chargeRows.safeParse(source.posted).data;
+    if (!original || !current || !posted || !source.posted || posted.length<original.length+1 || hash(posted.slice(0,original.length))!==hash(original)
+      || posted.at(-1)?.code!==entry.code || original.some(line=>line.code===entry.code)
+      || new Set(original.map(line=>line.code)).size!==original.length
+      || original.some(line=>!["deposit","preauthorization","rental","coupon","discount"].includes(line.type) && line.amount!==0)
+      || sumMoney(original.filter(line=>["rental","coupon","discount"].includes(line.type)).map(line=>line.amount))!==row.plan.rent
+      || !Array.isArray(source.currentLines) || hash(source.currentLines.slice(0,posted.length))!==hash(source.posted)) return {view};
+    // 续租可按增量或原价重算。只认原订单的生效行和对应的费用来源，不能按已付金额认领某一期。
+    const renewals=(await store.access.sources.primary.core.listOrderExtensions(tenantId,row.orderId,tx)).filter(e=>e.status==="effective");
+    const extensions:CycleReturnCredit["extensions"]=[];
+    let cursor=row.plan.endAt,total=row.plan.rent;
+    const prices=traceable ? [...priced].sort((a,b)=>Date.parse(a.recordedAt)-Date.parse(b.recordedAt)) : [];
+    const priceCodes=new Map(prices.map(price=>[price.delta>0 ? "exchange:"+price.changeId
+      : "early_return_refund:"+row.orderId+":"+price.changeId,price]));
+    const added=posted.slice(original.length,-1);
+    if (priceCodes.size!==prices.length || [...priceCodes].some(([code,price])=>{
+      const lines=added.filter(line=>line.code===code);
+      return lines.length!==1 || lines[0].amount!==price.delta
+        || lines[0].type!==(price.delta>0 ? "order_change" : "early_return_refund");
+    })) return {view};
+    let pricedThrough=0;
+    const applyPrices=(before:string,extension=false)=>{
+      const boundary=Date.parse(before);
+      while (pricedThrough<prices.length && Date.parse(prices[pricedThrough].recordedAt)<=boundary) {
+        const price=prices[pricedThrough];
+        // 同毫秒沿原租期和金额前像定先后，不用编号排序。新租期的换货要等续租先闭合。
+        if (extension && Date.parse(price.recordedAt)===boundary && (price.endAt!==cursor || price.before!==total)) break;
+        if (price.endAt!==cursor || price.before!==total) return false;
+        total=sumMoney([total,price.delta]);
+        if (total<0) return false;
+        pricedThrough++;
+      }
+      return true;
+    };
+    for (const e of renewals) {
+      if (e.workspaceId!==workspaceId || !e.effectiveAt || e.effectiveAt>returnedAt || e.originalEndAt!==cursor || e.newEndAt<=cursor
+        || e.serviceAmount!==0 || e.serviceSnapshots?.length || !adjustmentAmount.safeParse(e.payableAmount).success
+        || !applyPrices(e.effectiveAt,true)
+        || e.pricingSnapshot && (e.pricingSnapshot.scope==="exchange_line" || e.pricingSnapshot.refundReview
+          || e.pricingSnapshot.previousPayableAmount!==total || e.pricingSnapshot.differenceAmount!==e.payableAmount
+          || !Array.isArray(e.pricingSnapshot.chargeLines) || e.pricingSnapshot.chargeLines.some(line=>!line || line.code==="prior-balance"
+            || line.amount!==0 && !["extension","coupon","discount"].includes(line.type)))) return {view};
+      extensions.push({id:e.id,startAt:e.originalEndAt,endAt:e.newEndAt,effectiveAt:e.effectiveAt,amount:e.payableAmount});
+      cursor=e.newEndAt;
+      total=sumMoney([total,e.payableAmount]);
+    }
+    if (!applyPrices(returnedAt) || pricedThrough!==prices.length || cursor!==endAt
+      || added.some(line=>!line.code.startsWith("extension:") && !priceCodes.has(line.code)) || total<view.reduction) return {view};
+    const adjustment=sumMoney([total,-row.plan.rent,-view.reduction]);
+    if (renewals.length) {
+      const currency=RENTAL_CURRENCY_CODES.find(code=>code===row.plan.currency);
+      if (!currency) return {view};
+      try {
+        const exchangeAmount=sumMoney(prices.map(price=>price.delta));
+        assertOriginalTotalExtensionLedger({tenantId,id:row.orderId,currency,
+          chargeLines:source.posted,payableAmount:row.plan.rent,adjustmentAmount:adjustment,
+          finalPayableAmount:sumMoney([total,-view.reduction])},renewals,sumMoney([total,-exchangeAmount]));
+      } catch (error) {
+        if (error instanceof ConflictException) return {view};
+        throw error;
+      }
+    } else if (added.some(line=>!priceCodes.has(line.code))) return {view};
+    // 后续追加费用只阻断新的更正；已确认的更正仍按核减当时的唯一费用快照回读。
+    const single=current.length===posted.length && Number(source.adjustment)===adjustment;
+    const proofHash=hash([source.requestHash,source.reviewHash,source.lines,source.review,...(renewals.length?[source.posted]:[]),
+      ...(unchanged && changes && (changes.changes.length || changes.resumedAt.length) ? [changes.changes,changes.resumedAt] : []),
+      ...(prices.length ? [prices] : [])]);
+    return {view,credit:{changeId:entry.code,appliedAt:new Date(view.recordedAt),returnedAt,reduction:view.reduction,proofHash,single,extensions,
+      ...(prices.length ? {priorChanges:prices.map(price=>price.changeId),payableBeforeReturn:total} : {})}};
+  };
   if (rows[0].review===null) {
-    if (!entry) return returnedAt<endAt ? {status:"no_adjustment"} : undefined;
+    if (!entry) return {view:returnedAt<endAt ? {status:"no_adjustment"} : undefined};
     const stamp=entry.recordedAt && Date.parse(entry.recordedAt);
     return entry.code===direct && stamp && stamp>=row.confirmedAt.getTime() && stamp<=Date.parse(returnedAt)
-      ? {status:"direct",recordedAt:entry.recordedAt,reduction:-entry.amount} : null;
+      ? result({status:"direct",recordedAt:entry.recordedAt,reduction:-entry.amount}) : null;
   }
   const review=returnReview.safeParse(rows[0].review).data;
   if (!review || !(Date.parse(review.createdAt)>=row.confirmedAt.getTime() && Date.parse(review.createdAt)<=Date.parse(returnedAt))) return null;
   const {status,suggestedAmount,maximumAmount,decidedAmount,reviewedAt}=review;
   const limit=suggestedAmount ?? maximumAmount;
-  if (limit===undefined) return null;
-  if (status==="pending") return !entry && !reviewedAt && decidedAmount===undefined ? {status,suggestedAmount,maximumAmount} : null;
+  if (status==="pending") return !entry && !reviewedAt && decidedAmount===undefined ? {view:{status,suggestedAmount,maximumAmount}} : null;
   if (!reviewedAt || !(Date.parse(reviewedAt)>=Date.parse(returnedAt) && Date.parse(reviewedAt)<=at.getTime())
-    || decidedAmount===undefined || decidedAmount>limit || status==="rejected" && decidedAmount!==0
+    || decidedAmount===undefined || status==="approved" && (limit===undefined || decidedAmount>limit) || status==="rejected" && decidedAmount!==0
     || (decidedAmount===0 ? !!entry : !entry || entry.code!==reviewed || entry.amount!==-decidedAmount)) return null;
-  return {status,suggestedAmount,maximumAmount,recordedAt:reviewedAt,...(status==="approved"?{reduction:decidedAmount}:{})};
+  return result({status,suggestedAmount,maximumAmount,recordedAt:reviewedAt,...(status==="approved"?{reduction:decidedAmount}:{})});
 }
 /** 只按本次已核的原交接和服务判断。关单时点不能用查询时点替代；已归还不代表已解除保障。 */
 function closeoutChecks(state:CycleBilling,progress:Progress,cutoff:string|undefined):Closeout["checks"] {
@@ -652,6 +790,21 @@ async function serviceReviews(tx:CycleTx,{tenantId,workspaceId}:Pick<CycleActor,
   return result;
 }
 
+/** 提前交回后，时间上停止的期次与费用上是否已经核减是两件事。只沿整单的原费用来源核对。 */
+function returnRent(state:CycleBilling,progress:Progress,cutoff:string|undefined):Closeout["returnRent"] {
+  if (!cutoff || cutoff>=state.endAt) return;
+  const closed=progress.periods.filter(p=>p.termination==="stopped").map(p=>p.sequence);
+  const cutShortPeriod=progress.periods.find(p=>p.termination==="cut_short")?.sequence;
+  const scope={stoppedPeriods:closed,...(cutShortPeriod?{cutShortPeriod}:{})};
+  const fee=state.earlyReturn;
+  if (!fee) return {...scope,status:"unverified"};
+  if (fee.status==="pending") return {...scope,status:"awaiting_review"};
+  if (fee.status==="no_adjustment" || fee.status==="rejected" || fee.reduction===0) return {...scope,status:"no_reduction"};
+  const source="early_return_refund:"+state.orderId+(fee.status==="approved"?":order":"");
+  if (state.correction?.changeId===source) return {...scope,status:"corrected",correctionRevision:state.correction.revision};
+  return {...scope,status:state.pendingCorrection?.changeId===source?"correction_pending":"unverified"};
+}
+
 /** 只供已通过原订单权限的协议财务详情。同一快照内区分账面差额、费用审核和已入账退款。 */
 export async function cycleCloseout(tx:CycleTx,{tenantId,workspaceId}:CycleActor,row:AgreementRow,state:CycleBilling,
   at:Date,progress:Progress):Promise<RentalCycleSettlement["closeout"]> {
@@ -676,7 +829,7 @@ export async function cycleCloseout(tx:CycleTx,{tenantId,workspaceId}:CycleActor
     ? cancellationCharges(orderId,source.original,source.currentLines,Number(source.adjustment)) : undefined;
   const known=!state.funding.pending && !state.pendingRenewal;
   return {payable,feeReviewPending,cancelledAt,completedAt,returnRecordedAt:recorded(closing?.returnRecordedAt),cancellation,
-    earlyReturn:state.earlyReturn,
+    earlyReturn:state.earlyReturn,returnRent:returnRent(state,progress,recorded(closing?.returnRecordedAt)),
     checks:closeoutChecks(state,progress,cutoff),serviceReviews:await serviceReviews(tx,{tenantId,workspaceId},row,progress.originalServices,at),
     outstanding:known?Math.max(0,orderBalance):null,excess:known?Math.max(0,-orderBalance):null};
 }
@@ -767,14 +920,17 @@ export function cycleBillView(state: CycleBilling, bill: Issued, at:Date, mayCon
   const corporateApplied=sumMoney(allocations.filter(a=>a.kind==="corporate_allocation" && !a.reversedAt).map(a=>a.amount));
   const amount=state.periods[bill.sequence-1].amount, delta=sumMoney([amount,-collected,-corporateApplied,refunded]);
   const settled=delta===0 && !state.funding.unallocatedRefund && state.review==="allocation_pending";
-  const known=state.review===undefined || settled;
   // 可以提前开单。整单已经交回而该期还没开始时，保留账单与分配原件，
   // 不按日历把这笔待核余额推成逾期，也不把它并入可催收的整单到期额。
-  const entered=!state.ending || !!state.closing && state.closing.cutoff<=at && bill.startAt<state.closing.cutoff;
-  const overdue=known && (entered || delta<=0) ? delta>0 && at>bill.dueAt : null;
+  const cutoff=state.closing && state.closing.cutoff<=at ? state.closing.cutoff : undefined;
+  const termination=cutoff && cutoff<bill.endAt ? cutoff<=bill.startAt?"stopped":"cut_short" : undefined;
+  const entered=!state.ending || !!cutoff && termination!=="stopped" && state.feeReviewPending===false;
+  const known=(state.review===undefined || settled) && (entered || delta<=0);
+  const overdue=known ? delta>0 && at>bill.dueAt : null;
   const contact=mayContact && overdue===true && state.billedExcess===0 && state.funding.due>=delta && !state.creditSettlement
     && !state.contacts.has(bill.id) && state.feeReviewPending===false && !state.awaitingRenewal;
   return {billId:bill.id,sequence:bill.sequence,issuedAt:bill.issuedAt.toISOString(),dueAt:bill.dueAt.toISOString(),amount,
+    ...(termination?{termination}:{}),
     ...(state.creditSettlement?{corporateApplied}:{}),
     ...(known && delta<0?{excess:-delta}:{}),
     ...(state.correction && bill.revision<state.correction.revision?{issuedAmount:money(bill.amount)}:{}),

@@ -3315,7 +3315,7 @@ export class RentalCoreController {
           customerResponseHistory: [],
           reviewReason: body.reason,
           liability: body.liability ?? "undetermined",
-          waiverDecision: body.decision === "approved" ? body.waiverDecision : undefined,
+          waiverDecision: body.decision === "approved" && approvedAmount > 0 ? body.waiverDecision : undefined,
           assessedDamageAmount: approved.assessedDamageAmount,
           waiverCustomerChargeCeiling: approved.waiverCustomerChargeCeiling,
           waiverOccurrenceId: approved.waiverOccurrenceId,

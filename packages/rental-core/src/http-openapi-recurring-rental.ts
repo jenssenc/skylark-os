@@ -38,7 +38,8 @@ const collection=values("unknown","unpaid","partial","settled","excess");
 const review=values("original_changed","original_cancelled","funding_pending","allocation_pending");
 const billFields={billId:id,sequence,issuedAt:at,dueAt:at,amount,collected:optionalAmount,
   refunded:optionalAmount,unpaid:optionalAmount,overdue:{...bool,nullable:true},collection};
-const bill=obj({...billFields,allocations:arrayOf(allocation),issuedAmount:amount,corporateApplied:amount,excess:amount,contactReminderId:planHash},[...Object.keys(billFields),"allocations"]);
+const termination=values("cut_short","stopped");
+const bill=obj({...billFields,termination,allocations:arrayOf(allocation),issuedAmount:amount,corporateApplied:amount,excess:amount,contactReminderId:planHash},[...Object.keys(billFields),"allocations"]);
 const correction={changeId:id,appliedAt:at,originalRent:amount,revisedRent:amount,
   periods:arrayOf(obj({sequence,originalAmount:amount,amount,delta:{type:"number",multipleOf:0.01}}))};
 const contactFields={billId:id,reminderId:planHash,channel:values("phone","in_person"),outcome:values("reached","unanswered","disputed")};
@@ -50,6 +51,8 @@ const closeout=obj({payable:amount,outstanding:optionalAmount,excess:optionalAmo
   earlyReturn:{...obj({status:values("no_adjustment","pending","approved","rejected","direct"),
     suggestedAmount:optionalAmount,maximumAmount:amount,reduction:amount,recordedAt:at},["status"]),nullable:true,
     description:"整单提前归还的原费用核减；不是退款凭证。缺依据时待核。"},
+  returnRent:obj({status:values("no_reduction","awaiting_review","correction_pending","corrected","unverified"),
+    stoppedPeriods:arrayOf(sequence),cutShortPeriod:sequence,correctionRevision:positive},["status","stoppedPeriods"]),
   checks:obj({unbilledPeriods:{...arrayOf(sequence),nullable:true},returnsPending:{...bool,nullable:true},
     originalServicesPending:{...bool,nullable:true},usage:values("recorded","incomplete","not_applicable"),securityPending:{...bool,nullable:true}}),
   serviceReviews:{...arrayOf(obj({occurrenceId:text,status:values("pending","approved","rejected"),reduction:amount,reviewedAt:at},
@@ -74,7 +77,8 @@ const progress=obj({effectiveEndAt:at,orderRenewalPending:bool,pickupResumedAt:a
       obj({status:values("posted"),rentalDelta:delta,serviceDelta:delta,totalDelta:delta,recordedAt:at})]},
     exchange:obj({orderLineId:id,returnedItemGroupId:id,replacementItemGroupId:id,quantity:positive,receivedAt:at})},Object.keys(change))),
   periods:arrayOf(obj({sequence,startAt:at,endAt:at,phase:values("future","current","elapsed"),
-    issue:values("issued","scheduled","due","review"),termination:values("cut_short","stopped"),billId:id},["sequence","startAt","endAt","phase","issue"])),
+    extensionId:id,plannedAmount:amount,scheduledAmount:amount,
+    issue:values("issued","scheduled","due","review"),termination,billId:id},["sequence","startAt","endAt","phase","issue"])),
   possession:arrayOf(obj({orderLineId:id,itemGroupId:id,quantity:positive,from:at,until:at,receivedAt:at,
     outcome:values("in_use","exchanged","partial_return","return_recorded"),firstPeriod:sequence,lastPeriod:sequence},
     ["orderLineId","itemGroupId","quantity","from","outcome"])),
@@ -103,13 +107,15 @@ export const CYCLE_SCHEMAS: Record<string,SchemaObject> = {
   CycleBills:obj(billQuery,[]),CycleStaffBills:obj({...billQuery,customerId:id},[]),
   CycleEnterpriseBills:obj({corporateCustomerId:id,orderId:id,dueFrom:at,dueBefore:at,collection,overdue:bool,after:cursor},["corporateCustomerId"]),
   CycleEnterpriseBillPage:obj({corporateCustomerId:id,workspaceId:id,permissionRevision:text,observedAt:at,
-    items:arrayOf(obj({...enterpriseBill,corporateApplied:amount,issuedAmount:amount,excess:amount,review},Object.keys(enterpriseBill))),next:cursor},
+    items:arrayOf(obj({...enterpriseBill,termination,corporateApplied:amount,issuedAmount:amount,excess:amount,review},Object.keys(enterpriseBill))),next:cursor},
     ["corporateCustomerId","workspaceId","permissionRevision","observedAt","items"]),
-  CycleBillPage:obj({observedAt:at,items:arrayOf(obj({...billItem,issuedAmount:amount,corporateApplied:amount,excess:amount,review,contactReminderId:planHash},Object.keys(billItem))),next:cursor},["observedAt","items"]),
+  CycleBillPage:obj({observedAt:at,items:arrayOf(obj({...billItem,termination,issuedAmount:amount,corporateApplied:amount,excess:amount,review,contactReminderId:planHash},Object.keys(billItem))),next:cursor},["observedAt","items"]),
   CyclePage:obj({items:arrayOf(obj({...head,orderId:id},Object.keys(head))),total:count,page:positive,pageSize:positive}),
   CycleDetail:obj({...head,orderId:id,confirmedAt:at,plan,observedAt:at,orderStatus:text,bills:arrayOf(bill),nextIssue:sequence,renewals:arrayOf(renewal),
     review,progress,settlement,contacts:arrayOf(contact),reminders:arrayOf(reminder),
-    correction:obj({...correction,revision:version.revision,recordedAt:at}),pendingCorrection:obj({...correction,sourceHash:planHash}),
+    correction:obj({...correction,revision:version.revision,recordedAt:at}),
+    corrections:{...arrayOf(obj({...correction,revision:version.revision,recordedAt:at})),maxItems:51},
+    pendingCorrection:obj({...correction,sourceHash:planHash}),
     funding:obj({...funds,security,corporatePaid:amount,unallocatedCorporate:amount},Object.keys(funds)),
     sources:arrayOf(obj({sourceId:id,sourceHash:planHash,kind,occurredAt:at,amount,remaining:amount,
       reversedAt:at,paymentSourceId:id},["sourceId","sourceHash","kind","occurredAt","amount","remaining"]))},

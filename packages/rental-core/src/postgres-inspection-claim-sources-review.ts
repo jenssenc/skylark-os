@@ -26,7 +26,9 @@ export const claimException = exceptionFields.extend({
   customerResponseHistory: z.array(responseFields), adjustmentHistory: z.array(adjustmentFields)
 });
 export const chargeFields = z.object({ code: text, type: text, amount: z.number().finite(), sourceVersion: text.nullish() });
-export const waiverFields = z.object({
+export const protectionFields = z.object({
+  serviceType: z.enum(["damage_waiver", "insurance"]), serviceLocationId: text.nullish(),
+  insuranceProviderStatus: z.string().nullish(), insuredDisplayable: z.boolean().nullish(),
   occurrenceId: text.nullish(), serviceId: text.nullish(), termsVersion: text.nullish(), workspaceId: text.nullish(),
   serviceVersion: text.nullish(), quantity: z.number().int().nullish(), applicableItemGroupIds: z.array(text).nullish(),
   scheduledStartAt: z.string().nullish(), scheduledEndAt: z.string().nullish(),
@@ -34,7 +36,7 @@ export const waiverFields = z.object({
 });
 type Exception = z.infer<typeof claimException>;
 type Charge = z.infer<typeof chargeFields>;
-type Waiver = z.infer<typeof waiverFields>;
+export type FrozenProtection = z.infer<typeof protectionFields>;
 
 function originalCharge(entry: Exception, code: string, lines: Charge[], rule: string) {
   const { approvedChargeAmount: approved, adjustmentHistory: adjustments } = entry;
@@ -94,7 +96,7 @@ function consistentResponses(entry: Exception, discoveredAt: string) {
   return current > 0 ? status === "pending" : status === "not_required";
 }
 
-function matchesWaiver(entry: Exception, services: Waiver[], workspaceId: string, at: string | null, groupId: string | null) {
+function matchesWaiver(entry: Exception, services: FrozenProtection[], workspaceId: string, at: string | null, groupId: string | null) {
   const { waiverDecision: decision, waiverCustomerChargeCeiling: ceiling, assessedDamageAmount: assessed } = entry;
   const original = entry.adjustmentHistory[0]?.fromAmount ?? entry.approvedChargeAmount;
   if (decision !== "covered") {
@@ -117,7 +119,7 @@ function matchesWaiver(entry: Exception, services: Waiver[], workspaceId: string
     && (!service.applicableItemGroupIds.length || !!groupId && service.applicableItemGroupIds.includes(groupId));
 }
 
-export function claimReviews(order: { id: string; workspaceId: string; ruleVersion: string; charges: Charge[]; waivers: Waiver[] }) {
+export function claimReviews(order: { id: string; workspaceId: string; ruleVersion: string; charges: Charge[]; waivers: FrozenProtection[] }) {
   const byCode = new Map<string, Charge[]>();
   for (const line of order.charges) {
     const code = line.code.split(":adjustment:")[0];

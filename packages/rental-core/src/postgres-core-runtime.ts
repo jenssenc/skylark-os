@@ -6787,8 +6787,12 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
     // 使用已核实的事故时间，选择结果不得由延迟归还/延迟审核的时间改变。
     const eligibleWaivers = waiverReview?.waiverOccurrenceId
       ? waivers.filter((service) => service.occurrenceId === waiverReview.waiverOccurrenceId) : waivers;
-    const selected = amount > 0 && waiverReview?.waiverDecision === "covered"
-      ? selectDamageWaiver(eligibleWaivers, amount, damagedAtMs, affectedGroupId) : undefined;
+    // 在原订单行锁内读全部检查，既包括同批其他异常也包括分批归还。不能按案件各给一份额度。
+    const covered = amount > 0 && waiverReview?.waiverDecision === "covered";
+    if (covered && eligibleWaivers.some(row => row.workspaceId !== this.workspaceOf(tenantId)))
+      throw new ConflictException("原免赔服务不在当前经营空间，请核对原条款");
+    const selected = covered ? selectDamageWaiver(eligibleWaivers, amount, damagedAtMs, affectedGroupId,
+      await this.factStore.listInspections(tenantId, orderId, tx)) : undefined;
     const waiver = selected?.service;
     if (amount > 0 && waiverReview?.waiverDecision === "covered" && !waiver) {
       throw new ConflictException("没有覆盖该事故时点及异常商品的免赔快照，请核对异常关联资源和条款");
@@ -7219,7 +7223,13 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
 
   async validateAllocationEquipment(tenantId: string, order: RentalOrder, allocations: RentalAllocation[], tx: TTransaction, operator?: string) {
     await this.assertOrderFulfillmentAdmission(tenantId, order, tx);
-    const assets = await this.factStore.listAssets(tenantId, tx);
+    const assets = await this.factStore.listAssets(tenantId, tx, allocations.flatMap(row => row.assetId ? [row.assetId] : []));
+    await this.checkAllocationEquipment(tenantId, order, allocations, tx, assets, operator);
+  }
+
+  // 仅供已经核过履约准入的同一事务复用本次分配原件，避免领取时二次读取全空间调拨和退出历史。
+  private async checkAllocationEquipment(tenantId: string, order: RentalOrder, allocations: RentalAllocation[],
+    tx: TTransaction, assets: RentalAsset[], operator?: string) {
     const groups = this.capabilityEquipmentGroups(tenantId);
     const picked = allocations.filter((a) => a.assetId).map((a) => {
       const asset = assets.find((s) => s.id === a.assetId);
@@ -7317,8 +7327,8 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
     const state = this.state(tenantId);
     const active = order.allocations.filter((a) => ["locked", "allocated"].includes(a.status));
     if (tx) for (const r of [...order.reservations].sort((a, b) => `${a.itemGroupId}:${a.locationId}`.localeCompare(`${b.itemGroupId}:${b.locationId}`))) await this.factStore.lockAssetsForAllocation(tenantId, r.itemGroupId, r.locationId, tx);
-    const assets = await this.factStore.listAssets(tenantId, tx);
-    const stock = await this.factStore.listStockBalances(tenantId, tx);
+    const assets = await this.factStore.listAssets(tenantId, tx, active.flatMap(row => row.assetId ? [row.assetId] : []));
+    const stock = active.some(row => !row.assetId) ? await this.factStore.listStockBalances(tenantId, tx) : [];
     const reservations = await this.factStore.activeReservations(tenantId, tx);
     const rentalStartAt = order.actualRentalStartAt ?? order.startAt;
     const rentalDueAt = rentalOrderDueAt(order);
@@ -7361,7 +7371,7 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
         throw new ConflictException("锁定车辆存在未解除的人工管控，请先处理管控或经原订单流程改配");
       this.assertAssetDocumentsCoverPeriod(state, asset, rentalDueAt);
     }
-    if (tx) await this.validateAllocationEquipment(tenantId, order, active, tx);
+    if (tx) await this.checkAllocationEquipment(tenantId, order, active, tx, assets);
   }
   private validatePeriod(startAt: string, endAt: string) { const start = new Date(startAt).getTime(); const end = new Date(endAt).getTime(); if (!Number.isFinite(start) || !Number.isFinite(end) || start >= end) throw new BadRequestException("租赁起止时间无效"); }
   private assertAssetDocumentsCoverPeriod(state: TenantRentalState, asset: RentalAsset, rentalEndAt: string) {

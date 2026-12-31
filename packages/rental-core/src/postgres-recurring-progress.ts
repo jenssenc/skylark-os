@@ -1,5 +1,10 @@
 /** 原单变更和交接只作协议履约依据。原核减不代替实际退款，账期走完也不是实物交回。 */
 import { sqltag as sql } from "@prisma/client/runtime/library";
+import { ConflictException } from "@nestjs/common";
+import { verifyConsumedExchangeApproval } from "./postgres-approved-exchange";
+import { readExchangeInspectionConsent, type ExchangeInspectionConsentRow } from "./exchange-inspection-consent-basis";
+import type { ExecuteApprovedRentalExchangeRequest, RentalApprovedExchangeReceipt } from "./exchange-inspection-preparation";
+import { orderChangeReceipt } from "./postgres-order-change-receipt";
 import { orderHandovers } from "./postgres-waitlist-progress";
 import { cycleUsage } from "./postgres-recurring-usage";
 import { cycleConflict } from "./postgres-recurring-source";
@@ -8,6 +13,8 @@ import { z } from "zod";
 import { sumMoney } from "./money";
 import { serviceCancellationAmounts } from "./service-cancellation";
 import { exchangeRentAdjustment } from "./exchange-rent-adjustment";
+import { assertExchangePricingSegments } from "./exchange-pricing-source";
+import type { RentalOrderExchangeExecutionBasis } from "./contracts";
 import type { RentalCycleProgress } from "./recurring-rental";
 import type { WaitlistOrderProgress } from "./waitlist";
 import type { CycleScope, CycleTx } from "./postgres-recurring-source";
@@ -47,25 +54,44 @@ function serviceReduction(input:unknown,facts:WaitlistOrderProgress,sequence:num
 }
 /** 交接和周期更正必须共同追溯同一份已确认的原变更及收据。调用查询负责限定 c/r 的原租户、空间和订单。 */
 export function cycleChangeReceipt(agreement:AgreementRow) {
-  return sql`c.request->'customerConfirmed'='true'::jsonb AND c.request->>'type'=c.type AND c."appliedAt">=c."requestedAt"
-      AND r.status='succeeded' AND r.response#>>'{order,id}'=c."orderId" AND r.response#>>'{order,tenantId}'=c."tenantId"
-      AND r.response#>>'{order,quoteId}'=${agreement.quoteId} AND r.response#>>'{order,customerId}'=${agreement.customerId}
-      AND r.response#>>'{change,id}'=c.id AND r.response#>>'{change,type}'=c.type AND r.response#>>'{change,status}'='applied'
-      AND r.response#>>'{change,orderId}'=c."orderId" AND r.response#>>'{change,tenantId}'=c."tenantId"
-      AND r.response#>>'{change,workspaceId}'=c."workspaceId" AND r.response#>>'{change,idempotencyKey}'=c."idempotencyKey"
-      AND r.response#>'{change,sequence}'=to_jsonb(c.sequence) AND r.response#>'{change,request}'=c.request
-      AND r.response#>'{change,beforeSnapshot}'=c."beforeSnapshot" AND r.response#>'{change,afterSnapshot}'=c."afterSnapshot"
-      AND r.response#>'{change,diff}'=c.diff AND r.response#>>'{change,appliedAt}'=to_char(c."appliedAt",'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
-      AND r.response#>'{change,additionalAmount}'=to_jsonb(c."additionalAmount") AND r.response#>'{change,refundAmount}'=to_jsonb(c."refundAmount")
-      AND r.response#>'{change,depositDelta}'=to_jsonb(c."depositDelta") AND r.response#>'{change,preAuthDelta}'=to_jsonb(c."preAuthDelta")`;
+  return sql`r.status='succeeded' AND ${orderChangeReceipt(sql`r.response`,agreement.customerId,agreement.quoteId)}`;
 }
 interface ExchangeSource {
   lineId:string|null; removed:string|null; replacement:string|null; returnedItem:string|null; replacementItem:string|null;
   quantity:string|null;
 }
+type ApprovedHistory={receipt:RentalApprovedExchangeReceipt;payloadHash:string;approvalHash:string;
+  request:ExecuteApprovedRentalExchangeRequest;change:object;consent:ExchangeInspectionConsentRow};
+
+// 企业原动作只保存执行收据，不能按普通换货的 order/change 响应读取，也不能以费用批准代替交接同意。
+async function approvedHistory(tx:CycleTx,scope:CycleScope,customerId:string,orderId:string,requestHash:string,
+  {request,receipt,payloadHash,approvalHash,change,consent}:ApprovedHistory) {
+  if (!request || !receipt || !consent || request.confirm!==true || hash(receipt)!==payloadHash || hash(change)!==receipt.changeHash
+    || receipt.state!=="applied" || receipt.retryable!==false || receipt.orderId!==orderId || receipt.workspaceId!==scope.workspaceId
+    || request.approvalId!==receipt.approvalId || request.operationKey!==receipt.operationKey
+    || request.preparationId!==receipt.preparationId || request.preparationHash!==receipt.preparationHash
+    || request.consentId!==receipt.consentId || request.consentOperationKey!==receipt.consentOperationKey) return false;
+  const {actorUserId,operationKey,coreIdempotencyKey}=receipt;
+  if (requestHash!==hash({orderId,actorUserId,input:request}) || coreIdempotencyKey!=="approved-exchange:"+hash({actorUserId,operationKey})) return false;
+  try {
+    const acknowledged=readExchangeInspectionConsent(consent,{...scope,orderId,customerId});
+    if (acknowledged.preparationHash!==receipt.preparationHash || acknowledged.expectedOrderUpdatedAt!==request.expectedOrderUpdatedAt
+      || hash(acknowledged)!==receipt.consentHash) return false;
+    const approval=await verifyConsumedExchangeApproval(tx,{tenantId:scope.tenantId,workspaceId:scope.workspaceId,orderId,
+      actorUserId,coreIdempotencyKey,requestHash,request},approvalHash);
+    return approval.applicantCustomerId===customerId;
+  } catch (error) {
+    if (error instanceof ConflictException) return false;
+    throw error;
+  }
+}
 type ExchangeLedger=Pick<Parameters<typeof exchangeRentAdjustment>[0],"chargeLines"|"feeReviews"> & {
-  exchangeDiff:unknown;originalFees:boolean|null;
+  exchangeDiff:{exchange?:{executionBasis?:RentalOrderExchangeExecutionBasis}}|null;originalFees:boolean|null;
 };
+export interface CycleExchangePrice {
+  changeId:string;appliedAt:string;recordedAt:string;requestHash:string;proofHash:string;
+  endAt:string;before:number;delta:number;
+}
 function exchangePosting(orderId:string,row:ExchangeLedger & Pick<Change,"changeId"|"appliedAt">,
   orderLineId:string,at:Date):NonNullable<Change["exchangeAdjustment"]> {
   if (!row.originalFees || !Array.isArray(row.chargeLines) || !Array.isArray(row.feeReviews)) return {status:"unresolved"};
@@ -109,17 +135,35 @@ export async function cycleChangeFacts(tx:CycleTx,scope:CycleScope,agreement:Agr
   if (!agreement.orderKey || !orderId) throw cycleConflict();
   const facts=await orderHandovers(tx,scope,agreement.customerId,orderId,agreement.orderKey,at);
   const changes:Change[]=[];
+  const exchangePrices=new Map<string,CycleExchangePrice>();
   const replacements=new Map<string,{allocationId:string;category:string|null;templates:unknown}>();
   const rows=await tx.$queryRaw<Array<Omit<Change,"type"> & ExchangeSource & ExchangeLedger & {type:Change["type"]|"resume_pickup";
     valid:boolean;additional:string;refund:string;deposit:string;preauth:string;requestHash:string;request:object;
-    service:unknown;unaffected:boolean|null;category:string|null;templates:unknown}>>(sql`
+    service:unknown;unaffected:boolean|null;category:string|null;templates:unknown;approved:ApprovedHistory|null;
+    exchangeEnd:string|null;beforeRent:number|null}>>(sql`
     SELECT c.id AS "changeId",c.sequence,c.type,to_char(c."appliedAt",'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "appliedAt",
       c."additionalAmount"::text AS additional,c."refundAmount"::text AS refund,
       c."depositDelta"::text AS deposit,c."preAuthDelta"::text AS preauth,
       c.request->>'orderLineId' AS "lineId",c.request->>'allocationId' AS removed,
       c."beforeSnapshot"#>>'{allocation,itemGroupId}' AS "returnedItem",c.request->>'replacementItemGroupId' AS "replacementItem",
       incoming.replacement,incoming.quantity,
+      CASE WHEN e."changeId" IS NOT NULL THEN jsonb_build_object('receipt',e.payload,'payloadHash',e."payloadHash",
+        'approvalHash',e."approvalHash",'request',e.request,'consent',to_jsonb(consent),'change',to_jsonb(c)||jsonb_build_object(
+          'requestedAt',to_char(c."requestedAt",'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+          'appliedAt',to_char(c."appliedAt",'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+          'createdAt',to_char(c."createdAt",'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'))) END AS approved,
       CASE WHEN c.type='post_pickup_exchange' AND octet_length(c.diff::text)<=262144 THEN c.diff END AS "exchangeDiff",
+      coalesce(r.response#>>'{order,effectiveEndAt}',r.response#>>'{order,endAt}') AS "exchangeEnd",
+      CASE WHEN c.type='post_pickup_exchange' AND c.diff->'addedServices'='[]'::jsonb AND c.diff->'cancelledServices'='[]'::jsonb
+        AND c."afterSnapshot"->'finalPayableAmount'=r.response#>'{order,finalPayableAmount}'
+        AND c."afterSnapshot"->'adjustmentAmount'=r.response#>'{order,adjustmentAmount}'
+        AND c."beforeSnapshot"->'updatedAt'=c.request->'expectedUpdatedAt'
+        AND c."afterSnapshot"->>'updatedAt'=to_char(c."appliedAt",'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
+        AND jsonb_typeof(c."beforeSnapshot"->'finalPayableAmount')='number'
+        AND jsonb_typeof(c."beforeSnapshot"->'adjustmentAmount')='number'
+        THEN CASE WHEN c."afterSnapshot"->'finalPayableAmount'=to_jsonb((c."beforeSnapshot"->>'finalPayableAmount')::numeric+c."additionalAmount")
+          AND c."afterSnapshot"->'adjustmentAmount'=to_jsonb((c."beforeSnapshot"->>'adjustmentAmount')::numeric+c."additionalAmount")
+          THEN c."beforeSnapshot"->'finalPayableAmount' END END AS "beforeRent",
       price.lines AS "chargeLines",price.reviews AS "feeReviews",
       CASE WHEN c.type='post_pickup_exchange' THEN
         c.diff->'additionalAmount'=to_jsonb(c."additionalAmount") AND c.diff->'refundAmount'=to_jsonb(c."refundAmount")
@@ -159,6 +203,13 @@ export async function cycleChangeFacts(tx:CycleTx,scope:CycleScope,agreement:Agr
         AND r.status='succeeded' AND r.response->>'id'=c."orderId" AND r.response->>'tenantId'=c."tenantId"
         AND r.response->>'customerId'=${agreement.customerId} AND r.response->>'quoteId'=${agreement.quoteId}
         AND r.response->>'status'='ready_for_pickup' AND c."additionalAmount"=0 AND c."refundAmount"=0 AND c."depositDelta"=0 AND c."preAuthDelta"=0
+      WHEN e."changeId" IS NOT NULL THEN ${!!agreement.plan.enterprisePayer} AND c.request->'customerConfirmed'='true'::jsonb
+        AND c.request->>'type'=c.type AND c."appliedAt">=c."requestedAt" AND r.status='succeeded' AND r.response=e.payload
+        AND r."requestHash"=e."requestHash" AND e.payload->>'requestHash'=e."requestHash" AND e.payload->>'changeId'=c.id
+        AND e.payload->>'coreIdempotencyKey'=c."idempotencyKey" AND e.payload->>'operationKey'=e."operationKey"
+        AND e.payload->>'actorUserId'=e."actorUserId" AND e.payload->>'approvalId'=e."approvalId"
+        AND e.payload->>'consentId'=e."consentId" AND e.payload->>'preparationId'=e."preparationId"
+        AND e.payload->>'appliedAt'=to_char(c."appliedAt",'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
       ELSE ${cycleChangeReceipt(agreement)} END AS valid,
       c.type='post_pickup_exchange' AND c.diff->'differenceAmount'='0'::jsonb
         AND c.diff->'addedServices'='[]'::jsonb AND c.diff->'cancelledServices'='[]'::jsonb
@@ -171,6 +222,11 @@ export async function cycleChangeFacts(tx:CycleTx,scope:CycleScope,agreement:Agr
         AND r.response->>'updatedAt'=c."afterSnapshot"->>'updatedAt'
         ELSE r."idempotencyKey"=c."idempotencyKey" AND r.action=CASE WHEN c.type='post_pickup_exchange'
           THEN 'order.change.post-pickup-exchange' ELSE 'order.change.partial-cancel' END END
+    LEFT JOIN rental_approved_exchange_executions e ON c.type='post_pickup_exchange' AND e."tenantId"=c."tenantId"
+      AND e."workspaceId"=c."workspaceId" AND e."orderId"=c."orderId" AND e."changeId"=c.id
+    LEFT JOIN rental_exchange_inspection_consents consent ON consent."tenantId"=e."tenantId" AND consent."workspaceId"=e."workspaceId"
+      AND consent."orderId"=e."orderId" AND consent.id=e."consentId" AND consent."customerId"=${agreement.customerId}
+      AND consent."preparationId"=e."preparationId" AND consent."operationKey"=e.payload->>'consentOperationKey'
     LEFT JOIN LATERAL (SELECT '$[*] ? (@.type == "early_return_refund" && @.sourceId == $change)'::jsonpath AS review,
         '$[*] ? (@.code == $increase || @.code == $decrease)'::jsonpath AS charge,
         jsonb_build_object('change',c.id,'increase','exchange:'||c.id,'decrease','early_return_refund:'||c."orderId"||':'||c.id) AS vars
@@ -217,11 +273,29 @@ export async function cycleChangeFacts(tx:CycleTx,scope:CycleScope,agreement:Agr
       changesComplete=false; continue;
     }
     if (type==="resume_pickup") { resumedAt.push(appliedAt); continue; }
+    if (row.approved && !await approvedHistory(tx,scope,agreement.customerId,orderId,row.requestHash,row.approved)) {
+      changesComplete=false; continue;
+    }
     const amounts={additional:Number(row.additional),refund:Number(row.refund),depositDelta:Number(row.deposit),preauthorizationDelta:Number(row.preauth)};
     if (!Object.values(amounts).every(Number.isFinite) || amounts.additional<0 || amounts.refund<0) { changesComplete=false;continue; }
     const exchange=type==="post_pickup_exchange" ? exchangeHandover(row,facts) : undefined;
-    if (type==="post_pickup_exchange" && (!exchange || row.requestHash!==hash({orderId,...row.request}))) changesComplete=false;
+    if (type==="post_pickup_exchange" && (!exchange || !row.approved && row.requestHash!==hash({orderId,...row.request}))) changesComplete=false;
     const exchangeAdjustment=exchange ? exchangePosting(orderId,row,exchange.orderLineId,at) : undefined;
+    const price=row.exchangeDiff?.exchange?.executionBasis?.linePricing;
+    if (exchange && !row.approved && price && row.exchangeEnd && row.beforeRent!==null && money.safeParse(row.beforeRent).success
+      && exchangeAdjustment?.status==="posted" && exchangeAdjustment.serviceDelta===0 && exchangeAdjustment.rentalDelta!==0
+      && row.requestHash===hash({orderId,...row.request})) {
+      // 只承接原价段已经证实的差额。变更办理、费用核准和归入账期分别保留时点，不重新选择价格版本。
+      try {
+        assertExchangePricingSegments(price.previousSegments,exchange.orderLineId,exchange.quantity,agreement.plan.startAt,row.exchangeEnd,price.originalAmount);
+        assertExchangePricingSegments(price.segments,exchange.orderLineId,exchange.quantity,agreement.plan.startAt,row.exchangeEnd,price.replacementAmount);
+        exchangePrices.set(changeId,{changeId,appliedAt,recordedAt:exchangeAdjustment.recordedAt,requestHash:row.requestHash,
+          proofHash:hash([row.exchangeDiff,row.chargeLines,row.feeReviews,exchange]),endAt:row.exchangeEnd,
+          before:row.beforeRent,delta:exchangeAdjustment.rentalDelta});
+      } catch (error) {
+        if (!(error instanceof ConflictException)) throw error;
+      }
+    }
     if (exchange && row.unaffected && amounts.additional===0 && amounts.refund===0 && exchangeAdjustment?.status==="posted"
       && exchangeAdjustment.rentalDelta===0 && exchangeAdjustment.serviceDelta===0) neutral.add(changeId);
     if (type==="service_cancel" && serviceReduction(row.service,facts,sequence,appliedAt,amounts.refund)) {
@@ -231,14 +305,15 @@ export async function cycleChangeFacts(tx:CycleTx,scope:CycleScope,agreement:Agr
     if (exchange && row.replacement) replacements.set(changeId,{allocationId:row.replacement,category:row.category,templates:row.templates});
     changes.push({changeId,sequence,type,appliedAt,amounts,...(exchange?{exchange,exchangeAdjustment}:{})});
   }
-  return {facts,changes,changesComplete,replacements,resumedAt,neutral,serviceCredit};
+  return {facts,changes,changesComplete,replacements,resumedAt,neutral,serviceCredit,exchangePrices};
 }
 
 /** 只有可核的状态恢复、已登记更正、服务核减或不改变租金的换货才沿用原分期。 */
-export function keepsCycleRent(source:Awaited<ReturnType<typeof cycleChangeFacts>>,correctedId?:string) {
+export function keepsCycleRent(source:Awaited<ReturnType<typeof cycleChangeFacts>>,correctedIds:readonly string[]=[]) {
   return source.changesComplete && (source.resumedAt.length>0 || source.changes.length>0)
-    && source.changes.every(c=>c.type==="partial_line_cancel" ? c.changeId===correctedId
-      : (c.type==="service_cancel" || source.facts.evidenceComplete) && source.neutral.has(c.changeId));
+    && source.changes.every(c=>c.type==="partial_line_cancel" ? correctedIds.includes(c.changeId)
+      : (c.type==="service_cancel" || source.facts.evidenceComplete) && (source.neutral.has(c.changeId)
+        || correctedIds.includes(c.changeId) && source.exchangePrices.has(c.changeId)));
 }
 
 /** 按原领取拆出每份实物的一段。换货两侧沿各自领取和换出回执，数量拆分沿原分配找回；
@@ -288,6 +363,12 @@ export async function cycleProgress(tx:CycleTx,scope:CycleScope,agreement:Agreem
   const changes=financial?source.changes:source.changes.map(({amounts,exchangeAdjustment,...change})=>change);
   const now=at.toISOString();
   const cutoff=state.closing && state.closing.cutoff<=at ? state.closing.cutoff.toISOString() : undefined;
+  // 只用本次已核实的生效续约映射。失效申请可能与后来生效的申请有相同的期号和区间。
+  const planned=new Map<number,{amount:number;extensionId?:string}>();
+  for (const p of agreement.plan.periods) planned.set(p.sequence,{amount:p.amount});
+  for (const r of state.renewals) if (r.status==="effective") {
+    for (const p of r.periods) planned.set(p.sequence,{amount:p.amount,extensionId:r.extensionId});
+  }
   return {effectiveEndAt:state.endAt,changes,changesComplete,originalServices:facts.originalServices,
     possession:possession(source,state,now),
     ...(resumedAt.length ? {pickupResumedAt:resumedAt} : {}),
@@ -295,8 +376,11 @@ export async function cycleProgress(tx:CycleTx,scope:CycleScope,agreement:Agreem
     usage:await cycleUsage(tx,scope,agreement,facts,state.periods,replacements,changesComplete),
     periods:state.periods.map(period=>{
     const {sequence,startAt,endAt}=period;
-    const bill=state.issued[sequence-1];
+    const bill=state.issued[sequence-1], original=planned.get(sequence);
+    if (!original) throw cycleConflict();
     return {sequence,startAt,endAt,phase:now<startAt?"future":now<endAt?"current":"elapsed",
+      ...(original.extensionId?{extensionId:original.extensionId}:{}),
+      ...(financial?{plannedAmount:original.amount,scheduledAmount:period.amount}:{}),
       termination:cutoff && cutoff<endAt ? cutoff<=startAt?"stopped":"cut_short" : undefined,
       issue:cycleIssueState(state,period,at),...(bill?{billId:bill.id}:{})};
   }),handovers:{evidenceComplete:facts.evidenceComplete,

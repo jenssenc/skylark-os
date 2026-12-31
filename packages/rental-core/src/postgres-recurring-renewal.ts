@@ -3,6 +3,7 @@ import { ConflictException, ForbiddenException } from "@nestjs/common";
 import { sqltag as sql } from "@prisma/client/runtime/library";
 import { requestFingerprint as hash } from "./postgres-idempotency";
 import { sumMoney } from "./money";
+import { RENTAL_PRICING_UNIT_CODES, type RentalPricingRate } from "./contracts";
 import { partnerCycleSupply } from "./postgres-partner-supply";
 import { rentalCyclePeriods } from "./recurring-rental-periods";
 import { cycleInputs } from "./recurring-rental-validation";
@@ -13,6 +14,17 @@ import type { RentalIndustryEntitlement } from "./industry-entitlements";
 import type { RentalCycleRenewal, RentalCycleRenewalInput, RentalCycleRenewalPreview, RentalCycleRenewalQuery } from "./recurring-rental";
 
 const changed = () => new ConflictException("原协议、续租试算或供给已变化，请核对原订单和本次申请");
+function recordedRateUnits(value:unknown):Pick<RentalPricingRate,"unit">[]|undefined {
+  if (!Array.isArray(value) || !value.length || value.length>200) return;
+  const result:Pick<RentalPricingRate,"unit">[]=[];
+  for (const rate of value) {
+    if (!rate || typeof rate!=="object") return;
+    const unit=RENTAL_PRICING_UNIT_CODES.find(unit=>unit===rate.unit);
+    if (!unit) return;
+    result.push({unit});
+  }
+  return result;
+}
 export async function prepareCycleRenewal(tx:CycleTx, sources:CycleSources, actor:CycleActor, row:AgreementRow,
   request:RentalCycleRenewalQuery, count:number, entitlement:RentalIndustryEntitlement<CycleTx>) {
   const {tenantId,workspaceId}=actor, {orderId,plan}=row;
@@ -93,9 +105,10 @@ async function readRenewals(tx:CycleTx,actor:CycleActor,row:AgreementRow,through
   if (!orderId) throw changed();
   const records=await tx.$queryRaw<Array<{revision:number;occurredAt:Date;operationKey:string;requestHash:string;originalHash:string;
     preview:RentalCycleRenewalPreview;input:RentalCycleRenewalInput;basisHash:string;extensionId:string;effectiveAt:Date|null;
-    status:RentalCycleRenewal["status"];valid:boolean;incremental:boolean|null;supersededAt:Date|null}>>(sql`SELECT v.revision,v."occurredAt",v."operationKey",v."requestHash",
+    status:RentalCycleRenewal["status"];valid:boolean;incremental:boolean|null;supersededAt:Date|null;periodRates:unknown}>>(sql`SELECT v.revision,v."occurredAt",v."operationKey",v."requestHash",
       v.evidence->'input' AS input,v.evidence->'preview' AS preview,v.evidence->>'basisHash' AS "basisHash",
       e.id AS "extensionId",e.status,e."effectiveAt",a."requestHash" AS "originalHash",
+      CASE WHEN a.response#>'{extension,rateSnapshot}'=e."rateSnapshot" THEN e."rateSnapshot" END AS "periodRates",
       e."executionBasis"->>'pricingMode'='incremental' AND e."pricingSnapshot" IS NULL
         AND a.response#>'{extension,executionBasis}'=e."executionBasis" AS incremental,
       -- 原单只在同一订单锁内受理下一申请时替换尚未生效的前一申请。终止时也会取消，不能仅凭 cancelled 推断换约。
@@ -151,6 +164,7 @@ async function readRenewals(tx:CycleTx,actor:CycleActor,row:AgreementRow,through
     ORDER BY v.revision LIMIT 367`);
   if (records.length>366) throw changed();
   const renewals:RentalCycleRenewal[]=[], periods=[...plan.periods];
+  const periodRates=new Map<number,readonly Pick<RentalPricingRate,"unit">[]>();
   let payable=plan.payable, endAt=plan.endAt;
   for (const record of records) {
     const {preview,extensionId,basisHash,revision}=record;
@@ -178,11 +192,13 @@ async function readRenewals(tx:CycleTx,actor:CycleActor,row:AgreementRow,through
     renewals.push({...preview,extensionId,status,confirmedAt:record.occurredAt.toISOString(),effectiveAt:effectiveAt?.toISOString(),
       ...(status==="cancelled" && record.supersededAt ? {supersededAt:record.supersededAt.toISOString()} : {})});
     if (status==="effective") {
+      const rates=recordedRateUnits(record.periodRates);
+      if (rates) for (const period of preview.periods) periodRates.set(period.sequence,rates);
       periods.push(...preview.periods);
       endAt=preview.newEndAt;
       payable=sumMoney([payable,preview.payableAmount]);
     }
   }
   await verifyPaidRenewals(tx,actor,orderId,row.customerId,renewals);
-  return {renewals,periods,payable,endAt};
+  return {renewals,periods,payable,endAt,periodRates};
 }

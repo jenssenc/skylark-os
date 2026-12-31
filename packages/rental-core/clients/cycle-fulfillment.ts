@@ -40,6 +40,14 @@ export function cycleFulfillment(view: RentalCycleAgreement, at: (time: string) 
   const line = (...fields: Array<string | number | undefined>) => fields.filter(value => value != null).join(" · ");
   const qty = (id: string | undefined, count: number) => (id || missing) + " × " + count;
   const period = (n: number) => label("第 " + n + " 期", "Period " + n);
+  if (money && view.funding) section(label("此前周期分配更正", "Earlier period allocation corrections"),
+    (view.corrections ?? []).filter(correction => correction.revision !== view.correction?.revision).flatMap(correction => [
+      line(label("修订", "Revision"), correction.revision, label("原变更", "Order change"), at(correction.appliedAt),
+        label("更正登记", "Correction recorded"), at(correction.recordedAt)),
+      line(label("涉及期次合计", "Affected period total"), money(correction.originalRent), "→", money(correction.revisedRent)),
+      ...correction.periods.filter(row => row.delta !== 0).map(row =>
+        line(period(row.sequence), money(row.originalAmount), "→", money(row.amount)))
+    ]));
   const closeout = money && view.funding ? view.settlement?.closeout : undefined;
   if (closeout) {
     const checks = closeout.checks;
@@ -53,6 +61,24 @@ export function cycleFulfillment(view: RentalCycleAgreement, at: (time: string) 
       ...(early.maximumAmount !== undefined ? [line(label("核减上限", "Reduction limit"), money(early.maximumAmount))] : []),
       ...(early.reduction !== undefined ? [line(label("原费用核减（实退另核）", "Reduction (verify refunds separately)"), money(early.reduction))] : [])
     ] : [missing]);
+    const returnRent = closeout.returnRent;
+    if (returnRent) {
+      const status = {
+        no_reduction: label("原费用未核减", "No charge reduction recorded"),
+        awaiting_review: label("原费用待审核", "Charge review pending"),
+        correction_pending: label("原费用已核减，周期分配待更正", "Charges reduced, with period correction pending"),
+        corrected: label("周期分配已更正", "Period allocation corrected"),
+        unverified: label("原费用或周期归属待核", "Charges or period assignment unverified")
+      };
+      section(label("提前归还的周期费用", "Period charges after early return"), [
+        status[returnRent.status] ?? missing,
+        line(label("整期停止新出账", "Periods with no further billing"), returnRent.stoppedPeriods.length
+          ? returnRent.stoppedPeriods.map(period).join(en ? ", " : "、") : label("无", "None")),
+        ...(returnRent.cutShortPeriod === undefined ? [] : [line(label("期内结束", "Ended during period"), period(returnRent.cutShortPeriod))]),
+        ...(returnRent.correctionRevision === undefined ? [] : [line(label("更正修订", "Correction revision"), returnRent.correctionRevision)]),
+        label("费用核减与退款分别核对原费用和原资金。", "Verify charge reductions and refunds against their respective original records.")
+      ]);
+    }
     const pending = (value?: boolean | null) => value == null ? missing : value ? label("有", "Yes") : label("无", "None");
     const unbilled = checks?.unbilledPeriods;
     section(label("结束时待办", "Closing checklist"), [

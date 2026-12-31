@@ -460,7 +460,7 @@ export interface RentalCoreFactStore<TTransaction extends RentalCoreFactTransact
    * 就看不到并发事务已提交但本连接快照之外的分配。
    */
   allocatedAssetIds(tenantId: string, tx?: TTransaction, excludeOrderId?: string): Promise<Set<string>>;
-  listAssets(tenantId: string, tx?: TTransaction): Promise<RentalAsset[]>;
+  listAssets(tenantId: string, tx?: TTransaction, assetIds?: readonly string[]): Promise<RentalAsset[]>;
   listAssetStatusHistory(tenantId: string, assetId: string, tx?: TTransaction): Promise<RentalAssetStatusHistory[]>;
   upsertAsset(asset: RentalAsset, uniqueAttributes?: RentalUniqueAttributeClaim[], statusChange?: AssetStatusHistoryMetadata, expectedBinding?: CategoryWriteBinding,
     reentry?: { tx: TTransaction; ref: AssetReentry }): Promise<void>;
@@ -2397,13 +2397,16 @@ export class RentalCoreFactRepository<TTransaction extends RentalCoreFactTransac
       ...(ownScope ? { id: { in: ownAssetIds ?? [] } } : {}) };
   }
 
-  async listAssets(tenantId: string, tx?: TTransaction): Promise<RentalAsset[]> {
+  async listAssets(tenantId: string, tx?: TTransaction, assetIds?: readonly string[]): Promise<RentalAsset[]> {
     // 签收会同时迁移地点并结束在途；资产与限制须来自同一快照，避免拼出旧地点的空闲车辆。
-    if (!tx) return this.store.$transaction(client => this.listAssets(tenantId, client), { isolationLevel: "RepeatableRead" });
+    if (assetIds?.length === 0) return [];
+    if (!tx) return this.store.$transaction(client => this.listAssets(tenantId, client, assetIds), { isolationLevel: "RepeatableRead" });
     const client = tx ?? this.store;
     const workspaceId = await this.contacts.resolveWorkspaceId(client, tenantId);
+    const selected = assetIds && [...new Set(assetIds)];
+    const visible = await this.assetVisibilityWhere(client, tenantId, workspaceId, selected);
     const rows = await client.rentalAsset.findMany({
-      where: { tenantId, workspaceId, ...await this.assetVisibilityWhere(client, tenantId, workspaceId) },
+      where: { tenantId, workspaceId, ...visible, ...(selected && { AND: { id: { in: selected } } }) },
       include: { itemGroup: { select: { code: true, name: true } }, location: { select: { name: true } } },
       orderBy: { createdAt: "desc" }
     });

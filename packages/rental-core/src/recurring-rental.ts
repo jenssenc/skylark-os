@@ -95,6 +95,8 @@ export interface RentalCycleCorrection {
   changeId:string; appliedAt:string; originalRent:number; revisedRent:number;
   periods:{sequence:number;originalAmount:number;amount:number;delta:number}[];
 }
+/** 已核原变更的追加更正，金额只作用于所列期次，收退仍沿原资金。 */
+export interface RentalCycleAppliedCorrection extends RentalCycleCorrection {revision:number;recordedAt:string}
 /** 已发生的人工沟通。不接收联系方式、自由文本、应收金额或发送指令。 */
 export interface RentalCycleContactInput extends RentalCycleVersion {
   operationId:string; billId:string; reminderId:string;
@@ -180,6 +182,8 @@ export interface RentalCycleBillPage {
 }
 export interface RentalCycleBill {
   billId: string; sequence: number; issuedAt: string; amount: number;
+  /** 提前开单后实际履约截短或整期停开。不能用原账单金额继续催收停止期。 */
+  termination?:"cut_short"|"stopped";
   /** 更正前开出的原账单保留开单金额；amount 为已追加有效差额后的当期金额。 */
   issuedAmount?:number;
   dueAt: string; allocations: RentalCycleAllocation[];
@@ -206,6 +210,9 @@ export interface RentalCycleSettlement {
     /** 原整单提前归还的费用依据，不含换货、服务或承运重算。没有核减行不等于费用结清。 */
     earlyReturn?:{status:"no_adjustment"|"pending"|"approved"|"rejected"|"direct";
       suggestedAmount?:number|null;maximumAmount?:number;reduction?:number;recordedAt?:string}|null;
+    /** 仅说明整单早退与协议租金的对账进度。未分配款、原费用核减和已退资金分别读取，不能相互抵销。 */
+    returnRent?:{status:"no_reduction"|"awaiting_review"|"correction_pending"|"corrected"|"unverified";
+      stoppedPeriods:number[];cutShortPeriod?:number;correctionRevision?:number};
     /** 逐项核对原单。null 表示缺原件；已进入而未出账的期次只是核对入口，不授予新出账权。 */
     checks?: {
       unbilledPeriods:number[]|null;
@@ -247,6 +254,8 @@ export interface RentalCycleProgress {
     intervals:Array<{orderLineId:string;itemGroupId:string;fieldCode:string;unit:string;
       startAt:string;endAt:string;baseline:number;current:number;delta:number;corrected:boolean;sequence?:number}>};
   periods:Array<{sequence:number; startAt:string; endAt:string; phase:"future"|"current"|"elapsed";
+    /** 仅已生效的续约期关联原申请。金额只在原财务范围显示，指分期计划，不是应付或可退金额。 */
+    extensionId?:string;plannedAmount?:number;scheduledAmount?:number;
     /** 相对原整单结束登记。保留提前出账的原件，截短和停止均不自动冲账。 */
     termination?:"cut_short"|"stopped";
     issue:"issued"|"scheduled"|"due"|"review";billId?:string}>;
@@ -269,7 +278,9 @@ export interface RentalCycleProgress {
     warehouseReceipts:Array<{itemGroupId:string;quantity:number;receivedAt:string}>;evidenceComplete:boolean};
 }
 export interface RentalCycleAgreement extends RentalCycleSummary {
-  correction?:RentalCycleCorrection & {revision:number;recordedAt:string};
+  correction?:RentalCycleAppliedCorrection;
+  /** 按修订保留各次更正。correction 继续投影最近一笔，兼容既有客户端。 */
+  corrections?:RentalCycleAppliedCorrection[];
   pendingCorrection?:RentalCycleCorrection & {sourceHash:string};
   plan: RentalCyclePlan; observedAt: string;
   confirmedAt?: string; orderStatus?: string;

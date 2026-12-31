@@ -11,6 +11,32 @@ import { claimActions, gapNames, incidents } from "./claim-messages";
 import { OrderMoney } from "./OrderDetailSummary";
 
 function at(value: string) { return dayjs(value).format("YYYY-MM-DD HH:mm:ss Z"); }
+function Protections({ view }: { view: InspectionClaimsView }) {
+  const { t } = useLocale();
+  if (view.protections == null) return <Alert type="warning" title={t("原订单保障快照待核")} />;
+  if (!view.protections.length) return <span>{t("原订单未记录免赔或保险服务")}</span>;
+  const missing = t("待核实");
+  const money = (value: number | null) => value == null ? missing : <OrderMoney value={value} currency={view.currency} />;
+  const kinds = { damage_waiver: "商户损坏免赔", reserved: "保险预留，未承保", simulated: "保险模拟，未承保", unverified: "保险依据待核" };
+  return <RecordDisclosure title={t("原单保障与累计减免")}>
+    {view.protections.map((row, index) => <RecordFacts key={index} items={[
+      { key: "kind", label: t("保障类别"), value: t(kinds[row.kind]) },
+      { key: "occurrence", label: t("原服务发生项"), value: row.occurrenceId ?? missing, wide: true },
+      { key: "version", label: t("服务与版本"), value: [row.serviceId ?? missing, row.serviceVersion ?? missing].join(" · ") },
+      { key: "terms", label: t("条款版本"), value: row.termsVersion ?? missing },
+      { key: "period", label: t("原服务时段"), value: [row.startAt, row.endAt].map(value => value ? at(value) : missing).join(" — "), wide: true },
+      ...(row.kind === "damage_waiver" ? [
+        { key: "limit", label: t("原保障上限"), value: money(row.limit) },
+        { key: "deductible", label: t("免赔额"), value: money(row.deductible) },
+        { key: "used", label: t("整单累计减免"), value: money(row.used) },
+        { key: "remaining", label: t("按原上限剩余"), value: money(row.remaining) },
+        ...row.sources.map(source => ({ key: source.inspectionId + "/" + source.exceptionIndex,
+          label: t("检查与原异常序号"), value: source.inspectionId + " / " + source.exceptionIndex }))
+      ] : [])
+    ]} />)}
+  </RecordDisclosure>;
+}
+
 function Loss({ item, view }: { item: InspectionClaimItem; view: InspectionClaimsView }) {
   const { t } = useLocale();
   const missing = t("待核实");
@@ -38,7 +64,9 @@ function Loss({ item, view }: { item: InspectionClaimItem; view: InspectionClaim
       { key: "suggested", label: t("建议费用"), value: money(item.proposed) },
       { key: "assessed", label: t("原始核损"), value: money(item.assessed) },
       { key: "approved", label: t("最终费用"), value: money(item.approved) },
-      { key: "net", label: t("应收净额"), value: money(item.chargeNet) },
+      { key: "net", label: t(item.interests?.some(row => row.kind === "order_receivable") ? "出租方应收净额" : "应收净额"), value: money(item.chargeNet) },
+      ...(item.interests ?? []).flatMap(row => row.kind === "liability_reduction" ? [
+        { key: "benefit", label: t("客户合同减免"), value: money(row.amount) }] : []),
       { key: "response", label: t("客户响应"), value: item.response ? t(responses[item.response]) : missing },
       ...(item.waiver ? [{ key: "waiver", label: t("原免赔依据"), value: [t(item.waiver.decision === "covered" ? "适用免赔" : "不适用免赔"),
         item.waiver.occurrenceId ?? missing, item.waiver.termsVersion ?? missing].join(" · ") },
@@ -81,6 +109,10 @@ export function InspectionClaimsPanel({ orderId, scope, inspectionsUpdatedAt }: 
         ? [t("已按原操作核实登记"), t(claimActions[receipt.action]), receipt.caseId, t("案件修订") + " " + receipt.revision, at(receipt.recordedAt)].join(" · ")
         : t("原操作已拒绝") + " · " + t(receipt.message)} />}
       {view && !view.items.length && t("未发现可归案的检查异常")}
+      {view && !!view.items.length && <>
+        <Protections view={view} />
+        <span>{t("应收和减免按原裁定列示。实际付款、押金抵扣和赔款须另核资金凭据。")}</span>
+      </>}
       {view && !!unbound.length && <>
         <Space><strong>{t("未归案异常")} · {unbound.length}</strong>
           {view.canRegister && <Button disabled={!operation.canWrite} onClick={() => setEdit({ action: "register", view })}>{t(claimActions.register)}</Button>}

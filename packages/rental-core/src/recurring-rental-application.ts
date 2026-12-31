@@ -185,7 +185,7 @@ export class RecurringRentalApplication {
         const item={orderId:key.orderId,billId:bill.id,sequence:bill.sequence,currency:bill.currency,
           startAt:bill.startAt.toISOString(),endAt:bill.endAt.toISOString(),issuedAt:view.issuedAt,dueAt:view.dueAt,
           amount:view.amount,issuedAmount:view.issuedAmount,collected:view.collected,refunded:view.refunded,corporateApplied:view.corporateApplied,excess:view.excess,
-          unpaid:view.unpaid,collection:view.collection,overdue:view.overdue,review:state.review};
+          unpaid:view.unpaid,collection:view.collection,overdue:view.overdue,review:state.review,termination:view.termination};
         page.items.push(item);
         orders.get(key.orderId)!.push(item);
       }
@@ -425,7 +425,7 @@ export class RecurringRentalApplication {
       const view: RentalCycleAgreement = { ...cycleSummary(row),plan:row.plan,observedAt:at.toISOString(),bills:[] };
       if (!state) return view;
       const financial = !!actor.client || actor.permissions.some(p=>["*","rental-os:finance:view"].includes(p));
-      if (state.correction) view.correction=state.correction;
+      if (state.correction) { view.correction=state.correction; view.corrections=state.corrections; }
       if (state.pendingCorrection && cycleAllowed(actor,CYCLE_RECONCILE) && cycleAllowed(actor,CYCLE_BILL))
         view.pendingCorrection=state.pendingCorrection;
       if (financial) view.funding=state.funding;
@@ -439,8 +439,8 @@ export class RecurringRentalApplication {
       view.bills=state.issued.map(b=>{
         const bill=cycleBillView(state,b,at,mayContact);
         if (financial) return bill;
-        const {billId,sequence,issuedAt,dueAt,amount,issuedAmount}=bill;
-        return {billId,sequence,issuedAt,dueAt,amount,issuedAmount,allocations:[],collected:null,refunded:null,unpaid:null,overdue:null,collection:"unknown" as const};
+        const {billId,sequence,issuedAt,dueAt,amount,issuedAmount,termination}=bill;
+        return {billId,sequence,issuedAt,dueAt,amount,issuedAmount,termination,allocations:[],collected:null,refunded:null,unpaid:null,overdue:null,collection:"unknown" as const};
       });
       if (financial) {
         view.settlement=cycleSettlement(state,view.bills,at);
@@ -484,7 +484,7 @@ export class RecurringRentalApplication {
       if (prior) return prior;
       const state=await cycleBilling(tx,this.store,actor,row,true);
       const pending=state.pendingCorrection,at=await cycleClock(tx);
-      if (!pending || state.correction || input.confirmed!==true || pending.changeId!==input.changeId
+      if (!pending || input.confirmed!==true || pending.changeId!==input.changeId
         || pending.sourceHash!==input.sourceHash || at.getTime()<Date.parse(pending.appliedAt)
         || state.funding.pending || state.pendingRenewal) throw cycleConflict();
       const {sourceHash, ...change}=pending;
@@ -533,6 +533,9 @@ export class RecurringRentalApplication {
         || source.reversedAt || (source.kind!=="refund" && (state.review==="original_cancelled" || state.review==="original_changed"))
         || Date.parse(source.occurredAt)>at.getTime()) throw cycleConflict();
       const current=cycleBillView(state,bill,at);
+      // 新核销不能将已停止的未来期变成已履行。原来已分配的款项仍允许沿同一原款核实实退。
+      if (source.kind!=="refund" && state.ending && (!state.closing || state.closing.cutoff>at
+        || state.feeReviewPending!==false || current.termination==="stopped")) throw cycleConflict();
       if (current.allocations.some(a=>a.sourceId===source.sourceId) || current.collected===null || current.refunded===null)
         throw cycleConflict();
       const net=sumMoney([current.collected,current.corporateApplied ?? 0,-current.refunded]);

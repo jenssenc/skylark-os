@@ -68,11 +68,26 @@ export function rentalCyclePeriods(terms: RentalCycleTerms, startAt: string, end
     throw new ConflictException("分期天数与原报价占用日期不一致");
   if (terms.pricing === "per_cycle" && periods.length !== 1)
     throw new BadRequestException("逐期租金须按本期取得独立报价，不能以首期报价承诺后续供给");
+  const amounts=apportionRentalCycleAmount(terms.proration,rent,periods);
+  return periods.map((p,index)=>({...p,...amounts[index]}));
+}
+
+/** 将一笔已核金额按冻结账期折算分配。它不查询价格、不核销资金，也不生成新费用。 */
+export function apportionRentalCycleAmount(proration:RentalCycleTerms["proration"],rent:number,
+  periods:readonly Pick<RentalCyclePeriod,"sequence"|"days"|"periodDays">[]) {
+  if (!["actual_days","whole_period"].includes(proration) || !periods.length || periods.length>366 || new Set(periods.map(p=>p.sequence)).size!==periods.length
+    || periods.some(p=>!Number.isSafeInteger(p.sequence) || p.sequence<1 || !Number.isSafeInteger(p.days)
+      || !Number.isSafeInteger(p.periodDays) || p.days<=0 || p.days>p.periodDays))
+    throw new ConflictException("原租金分期依据不可核");
   // 同一类周期的分母只有对应的自然天数。通分后应用原租金分摊的最大余数法，等余数按期号稳定分配。
   const common = periods.reduce((n,p) => n / gcd(n,p.periodDays) * p.periodDays,1);
   const weights = periods.map(p => ({ assetId: String(p.sequence).padStart(3,"0"),
-    weightMillis: terms.proration === "whole_period" ? 1 : (common / p.periodDays) * p.days }));
+    weightMillis: proration === "whole_period" ? 1 : (common / p.periodDays) * p.days }));
   const allocation = apportionAssetRent(rent, weights);
   if (!allocation || sumMoney([...allocation.values()].map(x => x.amount)) !== rent) throw new ConflictException("原租金分期依据不可核");
-  return periods.map((p,index) => ({ ...p, ...allocation.get(weights[index].assetId)! }));
+  return weights.map(weight=>{
+    const amount=allocation.get(weight.assetId);
+    if (!amount) throw new ConflictException("原租金分期依据不可核");
+    return amount;
+  });
 }

@@ -12,10 +12,18 @@ const count = { type: "integer", minimum: 0, maximum: 2147483647 }, revision = {
 const money = { type: "number" }, incident = values(...CLAIM_INCIDENTS), gaps = arrayOf(values(...CLAIM_GAPS));
 const sourceVersion = { ...text, pattern: "^[a-f0-9]{64}$" }, source = obj({ inspectionId: id, exceptionIndex: count });
 const timing = obj({ occurredAt: time, basis: reason }), decision = values("confirmed", "disputed");
+const interest = { oneOf: [
+  obj({ kind: values("order_receivable"), beneficiary: values("lessor"), amount: money, chargeCode: text }),
+  obj({ kind: values("liability_reduction"), beneficiary: values("customer"), amount: money, occurrenceId: text })
+] };
+const protection = obj({ kind: values("damage_waiver", "reserved", "simulated", "unverified"),
+  occurrenceId: optional(text), serviceId: optional(text), serviceVersion: optional(text), termsVersion: optional(text),
+  startAt: optional(time), endAt: optional(time), limit: optional(money), deductible: optional(money),
+  used: optional(money), remaining: optional(money), sources: arrayOf(source) });
 const common = { operationId, reason, sourceVersion, confirmed: { type: "boolean", enum: [true] } };
 const follow = { ...common, expectedRevision: { ...revision, maximum: 2147483646 } };
 const item = obj({ ...source.properties, revision, code: text, description: text, discoveredAt: time, stage: values("pickup", "return"),
-  incidentNotBefore: optional(time),
+  incidentNotBefore: optional(time), interests: arrayOf(interest),
   baselineInspectionId: optional(id), locationId: id, allocationId: optional(id), quantity: optional(revision), itemGroupId: optional(id),
   assetId: optional(id), caseId: optional(id), gaps, review: values("pending", "approved", "rejected"),
   liability: optional(values("customer", "normal_wear", "lessor", "third_party", "undetermined")),
@@ -33,7 +41,7 @@ const caseRecord = obj({ id, revision, incident, state: values("open", "closed")
 const reference = { orderId: id, caseId: id, operationId, action: values(...CLAIM_ACTIONS) };
 export const INSPECTION_CLAIM_SCHEMAS: Record<string, SchemaObject> = {
   InspectionClaimsView: obj({ orderId: id, orderNo: text, currency: text, sourceVersion, canRegister: { type: "boolean" },
-    items: arrayOf(item), cases: arrayOf(caseRecord) }),
+    items: arrayOf(item), cases: arrayOf(caseRecord), protections: optional(arrayOf(protection)) }),
   InspectionClaimInput: { oneOf: [
     obj({ caseId: { type: "string", nullable: true, enum: [null] }, command: obj({ ...common, action: values("register"),
       expectedRevision: { ...count, maximum: 0 }, source, incident, timing: optional(timing) }) }),

@@ -13,11 +13,12 @@ import { requestFingerprint } from "./postgres-idempotency";
 import { getRentalHumanRequestIdentity } from "./server-fact-context";
 import { claimAllocationRows, inspectedAllocations, inspectedBatch, inspectionSubjects } from "./postgres-inspection-claim-sources-allocations";
 import { adjustmentFields, chargeFields, claimException, claimReviews, exceptionFields, responseFields,
-  waiverFields } from "./postgres-inspection-claim-sources-review";
+  protectionFields } from "./postgres-inspection-claim-sources-review";
+import { connectClaimProtections } from "./inspection-claim-protection";
 
 type Tx = Pick<RentalCoreFactTransaction, "$queryRaw">;
 type Scope = { tenantId: string; workspaceId: string; userId?: string };
-type Sources = Pick<InspectionClaimsView, "orderNo" | "currency" | "sourceVersion" | "items">;
+type Sources = Pick<InspectionClaimsView, "orderNo" | "currency" | "sourceVersion" | "items" | "protections">;
 const unavailable = () => new NotFoundException("原检查订单或交接地点不在当前范围");
 const millis = z.number().int().safe();
 const original = z.object({
@@ -28,7 +29,7 @@ const original = z.object({
     revision: z.number().int().positive(), templateId: id, templateCode: z.string(), templateVersion: z.string(),
     exceptions: z.array(claimException).max(50)
   })).max(200),
-  allocations: inspectedAllocations, charges: z.array(chargeFields), waivers: z.array(waiverFields)
+  allocations: inspectedAllocations, charges: z.array(chargeFields), protections: z.array(protectionFields).nullable()
 });
 
 function authority(scope: Scope) {
@@ -139,11 +140,10 @@ export async function readInspectionClaimSources(tx: Tx, scope: Scope, orderId: 
         SELECT coalesce(jsonb_agg(${fields(sql`line.value`, chargeFields.shape)} ORDER BY line.ordinality),'[]'::jsonb)
         FROM jsonb_array_elements(o."chargeLines") WITH ORDINALITY AS line
         WHERE line.value->>'code' LIKE 'damage:%') END AS charges,
-      CASE WHEN o."serviceSnapshots" IS NULL OR o."serviceSnapshots"='null'::jsonb THEN '[]'::jsonb
-        WHEN jsonb_typeof(o."serviceSnapshots")='array' THEN (
-          SELECT coalesce(jsonb_agg(${fields(sql`s.value`, waiverFields.shape)} ORDER BY s.ordinality),'[]'::jsonb)
+      CASE WHEN jsonb_typeof(o."serviceSnapshots")='array' THEN (
+          SELECT coalesce(jsonb_agg(${fields(sql`s.value`, protectionFields.shape)} ORDER BY s.ordinality),'[]'::jsonb)
           FROM jsonb_array_elements(o."serviceSnapshots") WITH ORDINALITY AS s
-          WHERE s.value->>'serviceType'='damage_waiver') END AS waivers
+          WHERE s.value->>'serviceType' IN ('damage_waiver','insurance')) END AS protections
     FROM rental_orders o WHERE o.id=${orderId} AND o."tenantId"=${tenantId} AND o."workspaceId"=${workspaceId} ${access.where}`);
   access.current();
   if (!rows.length) throw unavailable();
@@ -152,7 +152,11 @@ export async function readInspectionClaimSources(tx: Tx, scope: Scope, orderId: 
     throw new ConflictException("原订单检查、实物或费用依据不完整或超过读取上限");
   const order = parsed.data;
   const resolve = inspectionSubjects(order);
-  const review = claimReviews(order);
+  for (const service of order.protections ?? []) {
+    if (service.workspaceId && service.workspaceId !== workspaceId) throw unavailable();
+    if (service.serviceLocationId) access.site(service.serviceLocationId);
+  }
+  const review = claimReviews({ ...order, waivers: (order.protections ?? []).filter(row => row.serviceType === "damage_waiver") });
   const items: InspectionClaimItem[] = [];
   for (const batch of order.inspections) {
     const discoveredAt = new Date(batch.createdAt).toISOString();
@@ -165,8 +169,9 @@ export async function readInspectionClaimSources(tx: Tx, scope: Scope, orderId: 
       const assessment = review(entry, batch.id, exceptionIndex, discoveredAt, earliest, subject.itemGroupId, gaps);
       items.push({ inspectionId: batch.id, exceptionIndex, revision: batch.revision, stage: batch.stage, discoveredAt,
         incidentNotBefore: earliest, code: entry.code, description: entry.description,
-        ...subject, ...assessment, gaps: [...gaps], caseId: null });
+        ...subject, ...assessment, interests: [], gaps: [...gaps], caseId: null });
     }
   }
-  return { orderNo: order.orderNo, currency: order.currency, sourceVersion: requestFingerprint({ tenantId, order }), items };
+  const protections = connectClaimProtections(order.protections, items);
+  return { orderNo: order.orderNo, currency: order.currency, sourceVersion: requestFingerprint({ tenantId, order }), items, protections };
 }

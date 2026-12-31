@@ -10,6 +10,13 @@ export const gapNames: Record<ClaimGap, string> = { incident_unverified: "发生
   baseline_missing: "交付基线待核", allocation_unknown: "实物分配待核", charge_unverified: "原费用行待核",
   waiver_unverified: "原免赔条款待核", response_unverified: "客户回应记录待核" };
 export const claimMessages: AdminMessages = {
+  "原订单保障快照待核": "Original protection terms unverified", "原订单未记录免赔或保险服务": "No waiver or insurance service on the original order",
+  "商户损坏免赔": "Merchant damage waiver", "保险预留，未承保": "Insurance placeholder, no coverage", "保险模拟，未承保": "Simulated insurance, no coverage",
+  "保险依据待核": "Insurance evidence unverified", "原单保障与累计减免": "Original protection and cumulative waivers",
+  "保障类别": "Protection type", "服务与版本": "Service and version", "原服务时段": "Original service period",
+  "原保障上限": "Original limit", "整单累计减免": "Waived across this order", "按原上限剩余": "Remaining under original limit",
+  "出租方应收净额": "Net receivable for the lessor", "客户合同减免": "Contractual reduction for the customer",
+  "应收和减免按原裁定列示。实际付款、押金抵扣和赔款须另核资金凭据。": "Receivables and reductions reflect the original decisions. Verify payments, deposit offsets and payouts separately.",
   "登记争议": "Open case", "关联同一事件": "Link another loss", "核实发生时间": "Verify incident time",
   "补充说明": "Add note", "登记结案": "Close case", "重开案件": "Reopen case", "承运损失": "Carrier loss",
   "损坏": "Damage", "事故": "Accident", "遗失": "Loss", "发生时间待核": "Incident time unverified",
