@@ -127,7 +127,30 @@ import { CoreList } from "@rental-os/platform-admin/core";
   controls={filters} />;
 ```
 
-`query`来自本Core原useQuery，包含data/isPending/isFetching/error/refetch；分页默认条数由本Core明确选择，条数变化沿原分页回首页，筛选变化也应重置offset。服务端的一页不再本地截取/排序，未提供服务端排序合同默认关闭；导出/批量按自己的正式接口另接。首次加载只显示Table数据区骨架，首次读取失败显式提示；刷新失败或读取中暂停旧行操作。总数缩小后只读回有效页，不重发业务动作。宿主仍负责当前身份与Core页面权限。[实际工单分页](../../../example-tickets-core/admin/index.tsx)
+直接传本 Core 的 `useQuery` 结果，使用上一页占位时务必保留 `isPlaceholderData`。占位不能给出本页记录和总数，也不能触发分页纠偏。只有本次读取完成后才按真实总数纠偏。刷新期间禁选，暂停原行操作；卡片和紧凑行撤下旧内容。可选 `caption`、`title`、`extra`、`initiallyHidden`、`emptyScene`、`emptyText`、`cardView` 复用原列表适配。没有服务端排序合同时默认关闭排序。提供 `sort` 时在对应列声明 `sorter`，沿原查询键更新服务端排序，不在本页二次排序。条数变化或改序回首页，筛选变化也应重置 offset。[实际工单分页](../../../example-tickets-core/admin/index.tsx)
+
+## 登记页的可选组合
+
+列表和详情母版已包含 `CorePage`，用于已核身份和业务范围的登记路由。可只选用局部组件，保留行业自己的视图。请按安装包 [公开出口](index.ts) 核对版本，旧版没有相应母版时仍可组合原组件。
+
+```tsx
+import { CoreListArchetype, CoreDetailArchetype } from "@rental-os/platform-admin/core";
+
+<CoreListArchetype query={query} queryKey={queryKey} rowKey="id" columns={columns}
+  controls={filters} summary={summary} pagination={pagination} cardView={cardView}
+  rowActions={row => ({ revision: row.revision, actions: [
+    { id: "detail", kind: "navigate", label: "查看详情", to: detailLocation(row.id) }
+  ] })} />;
+
+<CoreDetailArchetype list={listLocation} query={detailQuery} present={record => ({
+  title: record.name, facts: factsFor(record), groups: groupsFor(record),
+  timeline: { title: "处理记录", events: eventsFor(record) }, actions: actionsFor(record)
+})} />;
+```
+
+- [列表与看板](CoreListArchetype.tsx)：`preset` 放入原筛选工具栏。`summary` 只用当前已获权统计；当前页数量不等于全部匹配。`rowActions` 使用稳定行键、修订及动作 ID，沿公共动作槽复权与确认。已有操作列、紧凑行或卡片操作可保留原组合，不必再声明同一操作。卡片预览通过 `afterClose` 打开原业务入口。选装看板时沿原 Vite 适配提供标题、状态列、人员、当前用户、行投影和 `bridge`；只展示本页。移动意图交 Core 按原修订和权限处理，提供等价的非拖动操作。切换不代表业务状态已改变。
+- `batchActions` 沿原多选浮栏，提供附加 `permissions`、实时 `allowed`、逐行 `eligible` 及原办理与刷新函数。只处理当前页已选行；要跨页保留选择，由 Core 在同一筛选和授权范围内控制 `rowSelection.selectedRowKeys`，改范围清除，不把未载入的 ID 当作本批对象。明确失败或结果未知后停止后续项，按原业务收据核对。全量导出、原生游标和特殊批次继续走各自已获权的入口。
+- [详情](CoreDetailArchetype.tsx)：`present` 只接当前确认的记录，不挂载占位、失权或失败正文。事件按 `occurredAt` 升序，`label` 提供原时区文案，`value` 保留原业务值；不从空记录推导时间、金额或状态。保留 `back` 给登记列表，返回原任务使用[宿主原入口](#从业务页面返回原任务)。独立原记录页只传只读内容与导航，业务回调仍须由原服务端逐次核权。
 
 ## 保存保留原 Form
 
