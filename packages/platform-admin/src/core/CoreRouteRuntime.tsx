@@ -164,7 +164,7 @@ function OriginalReadCoreRoute({ page, pages, options, session, containerSnapsho
   const Page = page.definition.component;
   if (!active) return null;
   return <CorePageHostProvider host={{ page, pages, brandName: options.brandName,
-    lifetimeKey: JSON.stringify([lifetimeKey, visibilityEpoch]), params,
+    lifetimeKey: JSON.stringify([lifetimeKey, visibilityEpoch]), isActive: isCurrent, params,
     icon: options.getPageIcon?.(page.coreId, page.definition.id), navigate: target => {
       if (mayRead() && !document.hidden && isRegisteredCoreDestination(pages, target)) {
         const preserved = preserveTaskState(location.state);
@@ -208,7 +208,7 @@ function ScopedCoreRoute({ page, pages, options, container, session, pageCurrent
   let content: ReactNode;
   if (scope.isPending || scope.error) content = null;
   else if (pageCurrent() && scope.isCurrent() && scope.data && (scope.ready || configuration)) content = <CorePageHostProvider host={{ page, pages, brandName: options.brandName,
-    lifetimeKey, params, binding, icon: options.getPageIcon?.(page.coreId, page.definition.id), canAccess: permitted,
+    lifetimeKey, isActive: isCurrent, params, binding, icon: options.getPageIcon?.(page.coreId, page.definition.id), canAccess: permitted,
     navigate: target => {
       if (isCurrent() && !document.hidden && permitted(page.coreId, page.definition.permissions) && isRegisteredCoreDestination(pages, target)) {
         const preserved = preserveTaskState(location.state);

@@ -21,6 +21,8 @@ export interface CorePageHost {
   icon?: ReactNode;
   /** 原会话/租户/Core范围或路由对象变化时更换，释放旧页动作和表单。不是授权凭据。 */
   lifetimeKey: string;
+  /** 由页面边界绑定显示期。保留页签可以保留草稿，不能沿用离开前的提交回调。 */
+  isActive?: () => boolean;
   /** 仅由已匹配的登记路由和真实范围读取提供，定位信息不是业务授权。 */
   params?: Readonly<Record<string, string>>;
   binding?: CoreBinding;
@@ -95,7 +97,8 @@ function PageAction<Values>({ host, action, visible = true }: { host: CorePageHo
   // 确认面板也可能在原点击后等待；执行前取当前声明/权限，不保留旧回调绕过撤权。
   const current = () => {
     const value = live.current;
-    if (!value.active || !value.visible || visibility.current !== opening || value.action.disabled || value.action.pending || !access(value.host, value.action.permissions))
+    if (!value.active || !value.visible || visibility.current !== opening || host.isActive?.() === false
+      || value.action.disabled || value.action.pending || !access(value.host, value.action.permissions))
       throw new Error(t("当前操作不可用"));
     return value;
   };
@@ -204,6 +207,7 @@ export function CorePage<Values = Record<string, unknown>>({ actions = [], title
   }
   const buttons = new Map<CoreAdminActionSlot, ReactNode[]>();
   for (const action of actions) if (access(host, action.permissions)) {
+    if (host.page.definition.purpose === "original_read" && action.kind === "save") continue;
     const slot = action.slot ?? "actions";
     const group = buttons.get(slot) ?? [];
     group.push(<PageAction key={JSON.stringify([action.id, action.kind, action.kind === "command" ? action.confirmation : undefined])} host={host} action={action} visible={active} />);

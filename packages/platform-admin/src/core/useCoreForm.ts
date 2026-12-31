@@ -40,9 +40,10 @@ export function useCoreForm<Values>({ form, onSave, permissions = [], disabled =
   const submit = useCallback((values: Values): Promise<unknown> => {
     const current = () => {
       const value = live.current;
-      if (!isCurrent())
+      if (!isCurrent() || host.isActive?.() === false)
         throw new DOMException("当前Core表单已失效", "AbortError");
-      if (!value.host.canAccess(value.host.page.coreId, [...value.host.page.definition.permissions, ...value.permissions]))
+      if (value.host.page.definition.purpose === "original_read"
+        || !value.host.canAccess(value.host.page.coreId, [...value.host.page.definition.permissions, ...value.permissions]))
         throw new Error(t("当前操作不可用"));
       return value;
     };
@@ -78,7 +79,7 @@ export function useCoreForm<Values>({ form, onSave, permissions = [], disabled =
     });
     inFlight.current = { request, values: fingerprint };
     return request;
-  }, [form, generation, opening, t]);
+  }, [form, generation, opening, host.isActive, t]);
 
   const formProps: Pick<FormProps<Values>, "onValuesChange" | "onFinish"> = {
     onValuesChange: () => { if (isCurrent()) setDirty(formSnapshotFingerprint(form.getFieldsValue(true)) !== baseline.current); },
