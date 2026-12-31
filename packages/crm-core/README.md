@@ -16,7 +16,7 @@
 
 同仓迁入基线为原 `Zelo-crm-core` 固定提交 `ede37ac62c42777b385ed56d94e01d2c47eb8829`；双 Core 宿主同时保留固定 `f6196e6cba2309e285ca7c631385634c3ba84e80` 的装配。其后 `58b540bb26bad4c40415526935b259ebd038ce19` 的线索活动与待办成果、`a0b34e2055b86e724c35c9fe56b47ef73595e9bc` 的未完归属处置检查点，按增量接回本仓，保留宿主改动、原许可和所有既有 SQL 字节。原仓保留历史，后续开发以本仓为入口；检查点中的未完功能须另完成验证，不能作为验收或发行。
 
-本包源码已迁入 Zelo 同仓 `packages/crm-core`，同仓宿主在 `apps/crm-api` / `apps/crm-admin`。日常使用[根开发入口](../../README.zh-CN.md#同仓开发-rental-与-crm)，不复制底座到 Core 仓；以下已部署版本说明保留其历史验收边界。
+本包源码已迁入 Zelo 同仓 `packages/crm-core`，同仓宿主在 `apps/crm-api` / `apps/crm-admin`。日常使用[根开发入口](../../README.md#同仓开发-rental-与-crm)，不复制底座到 Core 仓；以下已部署版本说明保留其历史验收边界。
 
 `@rental-os/crm-core` 是独立、租户范围的销售 CRM。公共平台提供身份、成员授权、绑定事务、后台外壳及审计；CRM 拥有业务合同、配置、数据迁移和页面。公共平台不导入本包，宿主按所选组合显式装配。
 

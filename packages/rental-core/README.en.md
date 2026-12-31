@@ -130,7 +130,7 @@ npm run lint -w @rental-os/rental-core
 
 ### Preparing a Standalone Dev Workspace
 
-This section preserves the independent source workflow pinned to `0dc7ec61e7f3bd758f873c6eb75ad14a89f25853`. Current development uses `packages/rental-core` and the [root monorepo commands](../../README.zh-CN.md#同仓开发-rental-与-crm). Historical workspace paths and source snapshots do not describe the current package directory.
+This section preserves the independent source workflow pinned to `0dc7ec61e7f3bd758f873c6eb75ad14a89f25853`. Current development uses `packages/rental-core` and the [root monorepo commands](../../README.md#同仓开发-rental-与-crm). Historical workspace paths and source snapshots do not describe the current package directory.
 
 Use two fixed Git commits and the framework checkout's pinned Node dependencies. Choose a framework commit that contains the dual-repository tool. Run [the workspace entry point](https://github.com/JinPen-G/Zelo-rental-core/blob/0dc7ec61e7f3bd758f873c6eb75ad14a89f25853/tools/prepare-workspace.cjs) from this repository:
 

@@ -4,7 +4,7 @@
 
 同仓初始来源为原 `Zelo-rental-core` 已合提交 `0dc7ec61e7f3bd758f873c6eb75ad14a89f25853`。本包继续纳入原行业扩展固定 `f732e8d301bdc718b423d1c4c4fa4a2d13d294c9` 的资产来源、成本及原租金/现金归属成果，保留当前跨 Core 收据交接、会话装配和三行业模板。当前 PostgreSQL 17 数据为 `0.2.0` 的独立空 schema 初始基线；原 `0.1.16` 的十六份迁移属于历史分期，旧发行、七份既有 SQL 与新增九份 SQL 的原字节和身份保留。新开发在本仓 `packages/rental-core` 提交。
 
-本包源码已迁入 Zelo 同仓 `packages/rental-core`，宿主与客户端在根 `apps/`；日常从[根开发入口](../../README.zh-CN.md#同仓开发-rental-与-crm)启动并提交。下文独立仓链接用于历史发行与旧固定组合，不是新的开发目录。原 SQL、发行包和未合分支保持。
+本包源码已迁入 Zelo 同仓 `packages/rental-core`，宿主与客户端在根 `apps/`；日常从[根开发入口](../../README.md#同仓开发-rental-与-crm)启动并提交。下文独立仓链接用于历史发行与旧固定组合，不是新的开发目录。原 SQL、发行包和未合分支保持。
 
 **开源多租户 SaaS 底座 [Zelo](https://github.com/JinPen-G/Zelo) 的首个官方生产级业务 Core —— 覆盖多品类租赁全链路的独立业务包与架构参考实现。**
 
@@ -207,7 +207,7 @@ npm run lint -w @rental-os/rental-core
 
 ### 源码开发工作区
 
-以下保留迁入前独立仓的固定来源流程，原清单、构建锁和工作流指向同仓迁入来源 `0dc7ec61e7f3bd758f873c6eb75ad14a89f25853`。当前同仓日常开发使用[根开发入口](../../README.zh-CN.md#同仓开发-rental-与-crm)；历史资料中的 `workspace/` 和双仓工具不是本包当前目录。
+以下保留迁入前独立仓的固定来源流程，原清单、构建锁和工作流指向同仓迁入来源 `0dc7ec61e7f3bd758f873c6eb75ad14a89f25853`。当前同仓日常开发使用[根开发入口](../../README.md#同仓开发-rental-与-crm)；历史资料中的 `workspace/` 和双仓工具不是本包当前目录。
 
 准备两份 Git 检出和底座已有的锁定 Node 依赖，选择包含双仓工具的底座提交与独立 Rental 提交。下面两个 SHA 都填写完整的 40 位提交值，输出使用尚不存在的 `.tgz` 路径。
 
