@@ -584,8 +584,15 @@ function collaborationWorker(input: WorkerInput & { assertNodeInput: unknown }, 
       if (claim.replayed) return { status: 'already_claimed' as const, taskId, fence: claim.fence };
       const transaction = bindPublicAiCollaborationDispatchAuthority({ original: authority, collaboration, claim });
       const actionOn = (tx: Tx, operation: Action) => {
+        active();
         if (!['claim_run', 'release_run', 'read_metadata', 'read_step_terminal', 'transition_task'].includes(operation)) throw denied();
-        return authority.actionOn(tx, taskId, operation);
+        return transactions.withAiTaskTransactionAuthority(transaction, () => withRequiredHeldAiTaskTransaction(
+          transactions, tx, { kind: 'task_control', taskId }, async () => {
+            active();
+            const context = await authority.actionOn(tx, taskId, operation);
+            active();
+            return context;
+          }));
       };
       const actions = Object.freeze({ async resolve(id: string, operation: Action) {
         if (id !== taskId) throw denied();
@@ -612,8 +619,7 @@ function collaborationWorker(input: WorkerInput & { assertNodeInput: unknown }, 
         actionOn(tx, id, operation) {
           active();
           if (id !== taskId) throw denied();
-          return transactions.withAiTaskTransactionAuthority(transaction, () => withRequiredHeldAiTaskTransaction(
-            transactions, tx, { kind: 'task_control', taskId }, () => actionOn(tx, operation)));
+          return actionOn(tx, operation);
         } }, db, transactions, options);
       active();
       const resolveExecutionPlanOn: WorkerPlanReader = (tx, ...args) => {

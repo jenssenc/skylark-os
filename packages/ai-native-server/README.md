@@ -188,6 +188,8 @@ const collaborationConfiguration = createInstalledAiCollaborationConfigurationAu
 
 公开 `read` 仅在原配置行与原修订收据一致、存在可信原操作号时返回 `recorded`；旧配置无原号返回 `unavailable`。`change` 首先核同号原结果，异载拒绝，失应答后调用 `readOperation({reference, operationId})`，不能换号补存。后者独立于当前安装与模型路由，仅凭原主体的当前读权核回，停用或升级不重建原政策。普通包与未选装宿主无需依赖本适配。
 
+后台直接 `work.actionOn(tx, operation)` 只接受已由 `work.transaction` 和同一严格事务边界持有的 Native，已有原授权 grant 不能替代该持有关系。每次读取前复验本次派发围栏，回调结束后拒绝；仍仅允许本 Task 的领取、释放、元数据／终结读取与状态转换，不授予恢复、接管或输入决定。
+
 后台领取回调提供 `work.resourceScopes`，可作为 `createPublicAiTaskRunnerResources` 的 `scopes`。它只复用本次原授权读取当前子 Task 的计量范围，不重建身份或额度。传入 `tx` 时必须已由 `work.transaction` 和同一严格事务边界持有；省略时仍在原派发围栏内开启 Native 观察。其他 Task、过期围栏、已关闭事务或回调结束后的调用均拒绝。该端口不替代原 Run 租约、两类计量参加者或实际结果复验。
 
 后台工具通过 `work.measuredEffects()` 按本次领取重绑原计量生产者，不复制前台的 `bound.measuredEffects` 闭包。返回的 `actions`、`execution` 与 `authority` 必须成组接入 `createPublicAiTaskMeasuredRunnerPorts`；仅显式登记的非模型、非确认工具才把该 `authority` 交给 `nativeEffectReads`。工厂固定使用后台原数据库、严格事务边界及 Serializable／maxWait 2500／timeout 5000 的观察选项，不改变前台宿主的原选项。Native 读取须已在 `work.transaction` 下由同一边界持有，每次复验本子 Task、原操作白名单和本次派发围栏；回调结束后工厂和所产端口均失效。它不启动工具或模型，也不授予恢复、批准或新计量权限。
