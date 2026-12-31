@@ -24,7 +24,7 @@ import { aiTaskAssignmentCreationKey, aiTaskCreationEvidenceSelect, aiTaskOrigin
 import { captureAiRequestBinding } from './request-binding';
 import { isAiStepExecutionContext } from './execution-context-validation';
 import { AiTaskRepositoryError } from './task-errors';
-import { isStrictAiTaskTransactionBoundary, type AiTaskTransactionBoundary,
+import { isStrictAiTaskTransactionBoundary, withRequiredHeldAiTaskTransaction, type AiTaskTransactionBoundary,
   type AiTaskTransactionAuthority, type AiTaskTransactionReference } from './task-transactions';
 import { aiTaskAccessFromContext, assertOriginalTaskRecoveryLease, type AiTaskRepositoryOperation } from './runtime/task-persistence.repository';
 import type { AiTaskExecutionScopeSource } from './task-resource-ledger';
@@ -508,6 +508,8 @@ function collaborationWorker(input: WorkerInput & { assertNodeInput: unknown }, 
     claim: WorkerClaim; transaction: AiTaskTransactionAuthority<Tx>;
     resolveExecutionPlanOn: WorkerPlanReader;
     sources?: WorkerSources;
+    /** Original resource accounting, fenced to this dispatch and Task only. */
+    resourceScopes: AiTaskExecutionScopeSource;
     actions: { resolve(taskId: string, operation: Action): Promise<AiExecutionContext> };
     actionOn(tx: Tx, operation: Action): Promise<AiExecutionContext>;
   }>) => Promise<T>, signal?: AbortSignal) {
@@ -582,6 +584,22 @@ function collaborationWorker(input: WorkerInput & { assertNodeInput: unknown }, 
         return transactions.withAiTaskTransactionAuthority(transaction, () => db.$transaction(tx =>
           transactions.withAiTaskTransaction(tx, { kind: 'task_control', taskId }, () => actionOn(tx, operation)), options));
       } });
+      // Reuse the original scope reader instead of asking a host to synthesize
+      // a second accounting identity. Both root observations and held Native
+      // reads retain this claim's fence; the port cannot outlive the callback.
+      const resourceScopes = Object.freeze<AiTaskExecutionScopeSource>({ async resolve(id, lease, purpose, tx) {
+        active();
+        if (id !== taskId || !lease || lease.taskId !== taskId) throw denied();
+        const reference = { kind: 'task_control' as const, taskId };
+        const read = (native: Tx) => withRequiredHeldAiTaskTransaction(transactions, native, reference, async () => {
+          active();
+          const scope = await authority.resourceScopes.resolve(id, lease, purpose, native);
+          active();
+          return scope;
+        });
+        return tx ? read(tx) : transactions.withAiTaskTransactionAuthority(transaction, () => db.$transaction(native =>
+          transactions.withAiTaskTransaction(native, reference, () => read(native)), options));
+      } });
       active();
       const resolveExecutionPlanOn: WorkerPlanReader = (tx, ...args) => {
         active();
@@ -607,7 +625,7 @@ function collaborationWorker(input: WorkerInput & { assertNodeInput: unknown }, 
           await checks.resultSources.revalidateOn(tx, request);
         } },
       };
-      return await consume(Object.freeze({ claim, transaction, actions, actionOn, resolveExecutionPlanOn,
+      return await consume(Object.freeze({ claim, transaction, actions, actionOn, resourceScopes, resolveExecutionPlanOn,
         ...(sources && { sources: Object.freeze(sources) }) }));
     } finally { authority.close(); }
   } });
