@@ -6,7 +6,7 @@ import { z } from 'zod';
 import { AI_COLLABORATION_ROLES, type AiCollaborationPlan } from '@rental-os/platform-contracts/ai-collaboration';
 import { requestFingerprint } from '@rental-os/platform-contracts/request-fingerprint';
 import { CoreReleaseVersionSchema } from '@rental-os/core-contracts';
-import { CoreAiCollaborationReferenceSchema, CoreAiCollaborationTemplateSchema } from '@rental-os/core-contracts/ai';
+import { ChangeCoreAiTenantConfigurationSchema, CoreAiCollaborationReferenceSchema, CoreAiCollaborationTemplateSchema } from '@rental-os/core-contracts/ai';
 import { AI_CRM_RENEWAL_TEMPLATE_V1 as template, aiCollaborationOriginalReference, installedAiCollaboration,
   type AiCollaborationBinding, type AiInstalledCollaborationPlan } from './collaboration-plan';
 import { AiTaskRepositoryError } from './task-errors';
@@ -51,12 +51,16 @@ const policySchema = z.object({
 export type AiCollaborationPolicyConfiguration = z.infer<typeof policySchema>;
 const installedPolicy = policySchema.omit({ businessAction: true }).extend({
   contractVersion: z.literal('ai-collaboration-policy-v2'),
+  // Absence is retained only for reading an original snapshot. It never means
+  // everyone, or assignment inherited from a role's conversation preset.
+  assignees: ChangeCoreAiTenantConfigurationSchema.shape.assignees.optional(),
   providerVersion: CoreReleaseVersionSchema,
   reference: CoreAiCollaborationReferenceSchema,
   template: CoreAiCollaborationTemplateSchema,
   roles: z.record(role), maxConcurrent: integer(64), supplementsPerRole: z.number().int().min(0).max(63),
 });
 export type AiInstalledCollaborationPolicy = z.infer<typeof installedPolicy>;
+export type AiCollaborationAssignees = NonNullable<AiInstalledCollaborationPolicy['assignees']>;
 export type AiCollaborationPolicySnapshot = AiCollaborationPolicyConfiguration | AiInstalledCollaborationPolicy;
 const invalid = () => new AiTaskRepositoryError('AI_INVALID_INPUT');
 const unavailable = () => new AiTaskRepositoryError('AI_RESOURCE_UNAVAILABLE');
@@ -78,13 +82,23 @@ export function parseAiCollaborationPolicy(value: unknown): AiCollaborationPolic
 
 /** 服务端装配决定模板。提交配置只能收紧上限，快照保存完整版本和原依赖，
  * 不能从浏览器或模型带入另一个模板。审批和业务动作始终由原能力决定。 */
-export function parseInstalledAiCollaborationPolicy(value: unknown, binding: AiCollaborationBinding) {
+export function parseInstalledAiCollaborationPolicy(value: unknown, binding: AiCollaborationBinding,
+  options?: { requireAssignees: true }) {
   const selected = installedAiCollaboration(binding);
   const parsed = installedPolicy.safeParse(value);
   if (!parsed.success || parsed.data.providerVersion !== binding.providerVersion
     || requestFingerprint(parsed.data.reference) !== requestFingerprint(selected.reference)
-    || requestFingerprint(parsed.data.template) !== requestFingerprint(selected.template)) throw invalid();
+    || requestFingerprint(parsed.data.template) !== requestFingerprint(selected.template)
+    || options?.requireAssignees && !parsed.data.assignees) throw invalid();
   return validateInstalledPolicy(parsed.data);
+}
+
+/** Only current identities from the original principal lease may supply roleIds.
+ * A template assignment narrows existing preset and business access. */
+export function isAiCollaborationAssignee(assignees: AiCollaborationAssignees | undefined,
+  subject: { id: string; roleIds: readonly string[] }) {
+  return !!assignees && (assignees.users.includes(subject.id)
+    || Array.isArray(subject.roleIds) && subject.roleIds.some(roleId => assignees.roles.includes(roleId)));
 }
 
 function validateInstalledPolicy(policy: AiInstalledCollaborationPolicy, audience: 'operator' | 'client' = 'operator') {

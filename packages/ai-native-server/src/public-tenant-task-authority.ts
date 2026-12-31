@@ -9,6 +9,7 @@ import type { PlatformClientAuthService, PlatformClientPrincipalAuthority } from
 import { hasEffectivePermission } from '@rental-os/platform-server/permission-match';
 import { AI_CONTRACT_DRAFT_VERSION, type AiExecutionContext } from '@rental-os/platform-contracts/ai-gateway';
 import type { SystemUserRow } from '@rental-os/platform-contracts';
+import type { CoreAiCollaborationReference } from '@rental-os/core-contracts/ai';
 import { requestFingerprint } from '@rental-os/platform-contracts/request-fingerprint';
 import type { AiCollaborationMode, AiCollaborationNodeId } from '@rental-os/platform-contracts/ai-collaboration';
 import type { AiGoalAssignmentDraft } from '@rental-os/platform-contracts/ai-goal-plan';
@@ -16,6 +17,7 @@ import { identifyAiCollaborationCreation, prepareAiCollaborationPlan,
   aiCollaborationCreationFingerprint, verifyAiCollaborationRootTask, aiCollaborationTemplateIdentity,
   assertAiCollaborationTemplate, type AiCollaborationBinding, type AiInstalledCollaborationPlan } from './collaboration-plan';
 import { registerCollaborationAccount } from './collaboration-sources';
+import { isAiCollaborationAssignee, type AiCollaborationAssignees } from './collaboration-policy';
 import { aiCollaborationWorkerWakeup, bindPublicAiCollaborationDispatchAuthority, matchesAiCollaborationGrant,
   createInstalledAiCollaborationPersistence, createPublicAiCollaborationPersistence } from './collaboration-persistence';
 import { aiTaskAssignmentCreationKey, aiTaskCreationEvidenceSelect, aiTaskOriginalCreationFingerprint } from './runtime/task-creation-persistence.repository';
@@ -61,6 +63,11 @@ type AccountAuthorityInput<Audience extends 'operator' | 'client'> = {
   assertTaskAction(database: TenantIdentity, identity: TenantContext<Audience>, taskId: string, operation: Action, transaction?: Tx): Promise<void>;
   /** Check the exact source, entitlement and current policy in the owning Native. */
   assertReference(transaction: Tx, identity: TenantContext<Audience>, reference: AiTaskTransactionReference): Promise<void>;
+  /** Original configuration owner, on this same Native. SystemUserRow.roleIds
+   * also contains disabled roles and cannot establish a template assignment. */
+  readCollaborationMemberOn?(transaction: Tx, reference: CoreAiCollaborationReference): Promise<{
+    tenantId: string; subjectId: string; activeRoleIds: readonly string[];
+  }>;
   clock?: () => Date;
 };
 type ClientPermissions = (database: TenantIdentity, subject: { tenantId: string; userId: string }, transaction?: Tx) => Promise<readonly string[]>;
@@ -401,7 +408,30 @@ async function bindAccount<Audience extends 'operator' | 'client'>(
         return grant.sourceSessionId === accessSession!.sessionId
           && grant.sourceSessionWorkspaceId === (accessSession!.workspaceId ?? null);
       };
+      const assertCollaborationAssigneesOn = async (tx: Tx, assignees: AiCollaborationAssignees | undefined,
+        reference?: CoreAiCollaborationReference) => {
+        active();
+        // Assignment observation is also used before a Task exists. It grants
+        // no action; creation and dispatch still require their original Native.
+        if (audience !== 'operator' || !tx || '$transaction' in tx) throw denied();
+        const selected = structuredClone(assignees), lease = await binding.lock(tx);
+        const check = async (user: SystemUserRow) => {
+          validUser(user);
+          if (!selected) throw denied();
+          if (!reference || typeof input.readCollaborationMemberOn !== 'function') throw unavailable();
+          const member = structuredClone(await input.readCollaborationMemberOn(tx, reference));
+          if (member.tenantId !== tenantId || member.subjectId !== user.id || !Array.isArray(member.activeRoleIds) || !Array.isArray(user.roleIds)
+            || member.activeRoleIds.some(roleId => typeof roleId !== 'string' || !user.roleIds.includes(roleId))) throw denied();
+          if (!isAiCollaborationAssignee(selected, { id: user.id, roleIds: member.activeRoleIds })) throw denied();
+        };
+        const initial = await lease.revalidate();
+        await check(initial);
+        current(await project(initial, tx, tx));
+        const verified = await lease.revalidate();
+        await check(verified);
+      };
       const account = Object.freeze({ audience, identities, actions, transaction, principalOn, actionOn, readActionOn, matchesCollaborationSession,
+        assertCollaborationAssigneesOn,
         prepareCollaborationPlanOn, observeCollaborationGrantSourceOn, assertCurrent: active,
         measuredEffects, resourceScopes: Object.freeze(resourceScopes), close: binding.close });
       registerCollaborationAccount(account);
@@ -410,7 +440,7 @@ async function bindAccount<Audience extends 'operator' | 'client'>(
 }
 
 type WorkerWakeup = z.infer<typeof aiCollaborationWorkerWakeup>;
-type WorkerInput = Pick<AccountAuthorityInput<'operator'>, 'entryPermission' | 'assertDataAvailable' | 'assertReference' | 'assertTaskAction'>
+type WorkerInput = Pick<AccountAuthorityInput<'operator'>, 'entryPermission' | 'assertDataAvailable' | 'assertReference' | 'assertTaskAction' | 'readCollaborationMemberOn'>
   & Pick<Parameters<typeof createPublicAiCollaborationPersistence>[0], 'db' | 'transactions'>
   & { identity: PlatformIdentityRepository };
 type WorkerClaim = Awaited<ReturnType<ReturnType<typeof createPublicAiCollaborationPersistence>['claimDispatch']>>;
@@ -506,7 +536,7 @@ function collaborationWorker(input: WorkerInput & { assertNodeInput: unknown }, 
       await verifySource(tx);
       return lease;
     };
-    const authority = await bindAccount({ db, entryPermission, assertDataAvailable,
+    const authority = await bindAccount({ db, entryPermission, assertDataAvailable, readCollaborationMemberOn: input.readCollaborationMemberOn,
       async assertTaskAction(reader, context, id, operation, tx) {
         if (id !== job.collaborationId && id !== taskId) {
           // 只在服务端核上游成果时允许访问原依赖；作业本身仍只能办理自己的 Task。

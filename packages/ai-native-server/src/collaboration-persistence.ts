@@ -186,7 +186,13 @@ function persistence<Plan extends AiCollaborationStoredPlan>(input: PersistenceI
     if (!row || row.scopeId !== scopeId || row.templateId !== template.id || row.templateVersion !== template.version
       || row.scopeKind !== 'TENANT' || !row.enabled || row.revision !== revision
       || row.configurationHash !== requestFingerprint(row.configuration) || row.expiresAt <= clock()) throw denied();
-    return { ...row, configuration: parsePolicy(row.configuration) };
+    const configuration = parsePolicy(row.configuration);
+    if (binding) {
+      if (typeof authority.assertCollaborationAssigneesOn !== 'function'
+        || !('assignees' in configuration) || !configuration.assignees) throw denied();
+      await authority.assertCollaborationAssigneesOn(tx, configuration.assignees, binding.reference);
+    }
+    return { ...row, configuration };
   }
 
   async function locate(tx: Tx, taskId: string, operation: 'read_metadata' | 'transition_task') {
