@@ -83,6 +83,8 @@ npm run start:collaboration -w @rental-os/crm-api
 
 [存量 AI 入口](src/rental-collaboration-ai-main.ts)与普通入口复用同一个服务图，只替换已核的 AI 数据、安装观察和 Runtime 参加者。它要求完整 v3 锁、同源公共数据包、两个所选 Client、全部原 Core 包及实际原账／物理结构。候选核对与直接启动都必须使用准备读取器实际核过的同一份运行上下文；相同部署锁不能代替上下文核对。标准能力由原发布配置显式选择，启动不迁移、不初始化、不授予成员，也不调用模型。单 Rental 沿自己的[激活入口](../rental-api/src/ai-activation-main.ts)，本宿主不把其他行业塞入公共平台。
 
+受信宿主可在 `bootstrapRentalCrmActivatedAi` 的 `delegatedJobs` 显式选择[后台受托作业](src/delegated-jobs.ts)。默认未选。每项绑定已安装的 Core、模板版本、场景和该业务的事务端口。先查同一委托修订下的原任务，再按原日历或业务事件受理。缺少独立授权、原收据读取能力或强制审批接点时不新办。CRM 跟进仍须逐笔批准；只读巡检不提供办理权。作业只复用[原 Worker](../../packages/platform-server/src/modules/automation/worker.ts)的计时和停机排空，规则开关和管理端推进均不能触发受托作业。原事件、任务、审批及业务收据仍由原服务保存。
+
 普通前进、标准 Rental 前进和 v3 准备均经[原准备器](../../scripts/rental-host-activation.cjs)核固定正式出口、外部依赖锁、前任上下文及原 Core TGZ。标准 Rental 候选保存原打包器的 TGZ 和索引；后继只读取已登记且与 pin、完整展开包一致的归档，不修补旧候选或重新计算同版本摘要。[隔离 schema 入口](../../scripts/prepare-selected-prisma-schema.cjs)将原锁、前任上下文、固定源码、npm 锁和完整 schema 一起绑定到隔离 Client 来源。
 
 [普通前进与恢复](../../scripts/rental-platform-baseline.cjs)支持从已核普通候选继续前进底座，以及独立检查普通或 v3 候选的直接前任。所有输出仍是准备或只读证据，数据库兼容、备份和实际切换另行核定。运行中候选保持不可变；源码准备的锁／收据通过[同一发布入口](../../scripts/development-workspace-publication.cjs)成对写入，未完成发布必须沿原检查／回退入口处理。启动监督器核同锁、上下文和端口回执；已协商的关闭通道等待原应用排空，进程退出本身不证明业务回滚或可以重发。

@@ -25,6 +25,7 @@
     "dist-collaboration-ai",
     "src/crm-collaboration-core.ts",
     "src/crm-collaboration-ai.ts",
+    "src/delegated-jobs.ts",
     "src/crm-host-selection.ts",
     "src/rental-automation.ts",
     "src/multimodal-collaboration-ai.ts",

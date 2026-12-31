@@ -34,6 +34,7 @@
     "@types/node": "^22.9.0"
   },
   "peerDependencies": {
+    "@rental-os/ai-native-server": "0.2.1",
     "@rental-os/crm-ai-adapters": "0.1.0",
     "@rental-os/rental-api": "0.1.0",
     "@rental-os/rental-core": "0.2.3",
@@ -41,6 +42,9 @@
     "@rental-os/crm-core": "0.17.0"
   },
   "peerDependenciesMeta": {
+    "@rental-os/ai-native-server": {
+      "optional": true
+    },
     "@rental-os/crm-ai-adapters": {
       "optional": true
     },

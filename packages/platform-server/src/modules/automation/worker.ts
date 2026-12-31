@@ -4,17 +4,33 @@ import type { AutomationEngine } from "./engine";
 import type { AutomationScheduler } from "./scheduler";
 import type { AutomationTransaction } from "./store";
 
+export interface AutomationWorkerOptions {
+  enabled: boolean;
+  intervalMs: number;
+  onError(code: "automation_worker_unavailable"): void;
+  /** 仅共享宿主的时钟与停机排空。独立作业沿自身的持久领取、授权及收据，不能由规则或管理 HTTP 触发。 */
+  independentJob?: (signal: AbortSignal) => Promise<void>;
+}
+
 export class AutomationWorker<Tx extends AutomationTransaction = AutomationTransaction> {
   private timer: ReturnType<typeof setTimeout> | undefined;
   private inFlight: Promise<void> | undefined;
   private stopped = true;
+  private lifetime?: AbortController;
   constructor(private readonly engine: AutomationEngine<Tx>, private readonly scheduler: AutomationScheduler<Tx>,
-    private readonly options: { enabled: boolean; intervalMs: number; onError(code: "automation_worker_unavailable"): void }) {
+    private readonly options: AutomationWorkerOptions) {
     if (!Number.isInteger(options.intervalMs) || options.intervalMs < 1000 || options.intervalMs > 60_000)
       throw new Error("automation_worker_interval_invalid");
   }
   onModuleInit(): void {
     if (!this.options.enabled || !this.stopped) return;
+    this.stopped = false;
+    this.schedule();
+  }
+  onApplicationBootstrap(): void {
+    if (!this.options.independentJob || this.lifetime) return;
+    this.lifetime = new AbortController();
+    if (!this.stopped) return;
     this.stopped = false;
     this.schedule();
   }
@@ -27,15 +43,21 @@ export class AutomationWorker<Tx extends AutomationTransaction = AutomationTrans
   }
   private async tick(): Promise<void> {
     let unavailable = false;
-    try { await this.scheduler.runOnce(); } catch { unavailable = true; }
-    // 调度和已持久队列各自复权；前者失败不能跳过本轮原队列领取/原结果核对。
-    try { await this.engine.runOnce(); } catch { unavailable = true; }
+    if (this.options.enabled) {
+      try { await this.scheduler.runOnce(); } catch { unavailable = true; }
+      // 调度和已持久队列各自复权；前者失败不能跳过本轮原队列领取/原结果核对。
+      try { await this.engine.runOnce(); } catch { unavailable = true; }
+    }
+    if (!this.stopped && this.lifetime && this.options.independentJob) {
+      try { await this.options.independentJob(this.lifetime.signal); } catch { unavailable = true; }
+    }
     if (unavailable) {
       try { this.options.onError("automation_worker_unavailable"); } catch { /* 日志失败不重新运行本轮。 */ }
     }
   }
   async onModuleDestroy(): Promise<void> {
     this.stopped = true;
+    this.lifetime?.abort();
     if (this.timer) clearTimeout(this.timer);
     this.timer = undefined;
     await this.inFlight;

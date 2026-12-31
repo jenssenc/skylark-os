@@ -68,6 +68,9 @@ export interface RentalCrmHostDriver<Binding> {
   readonly createPolicy: typeof createRentalHostHttpPolicy;
   readonly openApi: typeof createRentalHostOpenApi;
   readonly ai?: RentalAiHostModule<RentalHostAssembly<Binding, RentalCrmAdditionalBinding>>;
+  /** 仅显式 AI 入口可装配。这里不加载可选 SDK，不开放注册或手动运行路由。 */
+  readonly delegatedJobs?: (database: RentalHostCoreContext["database"],
+    host: RentalHostAssembly<Binding, RentalCrmAdditionalBinding>) => (signal: AbortSignal) => Promise<void>;
   readonly installationStatus?: boolean;
 }
 
@@ -161,7 +164,10 @@ export function createRentalCrmCollaborationHost<Binding>(driver: RentalCrmHostD
     }, driver.prepareCrm ? host.rental.secrets : undefined) : undefined;
     const rentalAutomation = connection?.cores ?? createRentalAutomationParticipants(source);
     const retention = createCollaborationRetention<Tx>();
+    const independentJob = driver.ai && driver.delegatedJobs?.(input.database, host);
     automation = createPlatformAutomation<Tx>({ database: input.database, identities: host.rental.authSource,
+      worker: independentJob ? { enabled: false, intervalMs: 5000, independentJob,
+        onError: () => console.warn("delegated_job_unavailable") } : undefined,
       principals: source.principals, cores: connection?.automation ? composeSelectedAutomationParticipants(
         lock.cores.map(pin => pin.manifest), [multimodal?.communications && multimodalSetup
           ? multimodalSetup.combineAutomation(rentalAutomation, multimodal.communications.cores) : rentalAutomation,
@@ -177,7 +183,7 @@ export function createRentalCrmCollaborationHost<Binding>(driver: RentalCrmHostD
       executionRetention: [retention.execution, ...connection?.automation?.executions ?? []], eventRetention: [retention.event, ...connection?.automation?.events ?? [], ...input.eventRetention ?? [], ...multimodal?.communications ? [multimodal.communications.retention] : []] });
     collaboration = createPlatformCollaboration<Tx>({ database: input.database, principals: source.principals,
       automation, cores: connection?.collaboration });
-    // 默认worker关闭，用户沿原受权advance推进；不建立第二计时器或后台管理员。
+    // 原确定性规则仍仅由受权 advance 推进。后台独立作业不使用规则委托或管理身份。
     const federation = input.federation ? createPlatformFederation({ database: input.database, authentication: host.rental.authSource,
       auth: host.rental.auth, secrets: host.rental.secrets, ...input.federation }) : undefined;
     const clientIdentity = multimodal ? { auth: new PlatformClientAuthService(host.rental.authSource, input.configuration, undefined, undefined, input.database),

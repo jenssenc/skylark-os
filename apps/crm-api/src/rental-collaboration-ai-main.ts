@@ -3,6 +3,7 @@
 import { isAbsolute } from "node:path";
 import type { PrepareCrmHost } from "./crm-host-selection";
 import type { PrepareMultimodalHost } from "./multimodal-host-selection";
+import { bindDelegatedJobs, type DelegatedJobSelection } from "./delegated-jobs";
 import { readActivatedRentalAiSelection, readActivatedRentalStandardConversations,
   requireActivatedRentalStartupEvidence } from "@rental-os/rental-api/ai-activation-bootstrap";
 import { bootstrapActivatedRentalComposition, composeRentalAiApplication, createRentalHostModule,
@@ -14,6 +15,8 @@ import { createRentalCrmCollaborationHost, prepareRentalCrmCollaborationCores,
 export async function bootstrapRentalCrmActivatedAi(options: RentalCrmModuleOptions & {
   /** 只选已发布的正式模板及原限额；此选项不自动给租户启用或给员工分配能力。 */
   standardConversations?: RentalStandardConversations;
+  /** 受信宿主静态选择，既有巡检、环境开关和浏览器请求均不提供办理权。 */
+  delegatedJobs?: readonly DelegatedJobSelection[];
   activationInitialization?: readonly RentalActivationInitialization[];
 } = {}, selectStandardConversations?: typeof readActivatedRentalStandardConversations) {
   if (selectStandardConversations && options.standardConversations) throw new Error("标准模板选择只能来自一个宿主配置入口");
@@ -31,8 +34,10 @@ export async function bootstrapRentalCrmActivatedAi(options: RentalCrmModuleOpti
       .map(coreId => ({ coreId, scope: "binding" }));
     const supplied = options.activationInitialization ?? [];
     const activationInitialization = [...bindingScopes.filter(source => !supplied.some(item => item.coreId === source.coreId)), ...supplied];
+    const jobs = options.delegatedJobs;
     const host = createRentalCrmCollaborationHost({
       assemblyToken: RENTAL_HOST_ASSEMBLY,
+      delegatedJobs: jobs?.length ? (database, assembly) => bindDelegatedJobs(database, assembly, jobs) : undefined,
       prepareMultimodal: setups.some(item => item.coreId === "multimodal")
         ? (require("./multimodal-collaboration-ai") as { prepareMultimodalAiHost: PrepareMultimodalHost }).prepareMultimodalAiHost : undefined,
       prepareCrm: setups.some(item => item.coreId === "crm")

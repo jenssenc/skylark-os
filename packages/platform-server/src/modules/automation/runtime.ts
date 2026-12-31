@@ -20,7 +20,7 @@ import { AutomationRulesApplication, type AutomationRuleAccess } from "./rules";
 import { AutomationObservations } from "./observations";
 import { PlatformPersonalInbox } from "./inbox";
 import { AutomationScheduler } from "./scheduler";
-import { AutomationWorker } from "./worker";
+import { AutomationWorker, type AutomationWorkerOptions } from "./worker";
 import { AutomationControls } from "./controls";
 import { validateAutomationDefinition } from "./definition";
 import { parseAutomationJson, readAutomationExecution, readAutomationVersion, type AutomationDatabase, type StoredAutomationEvent } from "./store";
@@ -58,7 +58,7 @@ export function createPlatformAutomation<Tx extends AutomationIdentityTransactio
   outbound?: readonly AutomationOutboundHandoff<Tx>[];
   eventRetention?: readonly AutomationEventRetention<Tx>[];
   executionRetention?: readonly AutomationExecutionRetention<Tx>[];
-  worker?: { enabled: boolean; intervalMs: number; onError(code: "automation_worker_unavailable"): void };
+  worker?: AutomationWorkerOptions;
 }) {
   const cores = options.cores, coreEvents = cores?.events ?? registerCoreEvents([]), actions = cores?.actions ?? registerCoreAutomationActions([]);
   const events = combineAutomationEvents(coreEvents, options.platform?.events ?? registerPlatformEvents([]));
