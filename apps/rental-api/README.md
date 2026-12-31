@@ -102,6 +102,8 @@ AI 后置扩展按锁内 Rental 数据版本选择前置：旧 `0.1.0/0.1.1` 保
 
 普通、fresh 和 activated 入口各用对应数据与启动路径，不将 v3 投影成 v1／v2。额外 Core 沿原 `additional-cores` 接口与锁中顺序参加，原 Auth、Guard、任务历史读门禁、文件下载和业务收据保持。准备结果不授予实际迁移或部署许可；缺正式出口、同源归档、所选 Client 或当前授权时拒绝启动。
 
+activated 的普通请求把原 `coreId` 及当前业务事务交给 v3 观察器。无能力前置时只核平台与该 Core，选装 AI 的升级失败不关闭其普通业务；AI 与显式依赖能力的 Core 仍核全链。启动及安装诊断始终核完整安装，原账缺失或冲突不会自动补齐。根读取另开一次只读快照，已有事务复用原句柄，不嵌套事务或换连接。
+
 ## 显式选装 MCP（仅新装开发）
 
 在同一打包命令上使用 `--development --fresh-ai --mcp`。配套源码也要使用同一组 SHA 和 `--fresh-ai --mcp --profile host`。只对 `utf8mb4_unicode_ci` 的专用空库应用 **14 公共 → 8 Rental → 1 公共 AI → 5 MCP → 1 Rental 扩展**，以本次完整锁为准。沿包内步骤设置 `RENTAL_MCP_DATA_PACKAGE_DIR`，指向实际随包的 `packages/mcp-server` 绝对目录；再用 `dist-mcp/mcp-fresh-initialize.js` 初始化，启动 `dist-mcp/mcp-fresh-main.js`。AI-only、普通库、旧混合库及旧发行的 23 条 MCP 链不能换锁直接采用这条新链。

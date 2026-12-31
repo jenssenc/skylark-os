@@ -40,6 +40,8 @@ Core有HTTP入口时，组合向 `createCoreDeployedCatalogue`额外传 `http: [
 
 已有标准安装追加能力时，从 `@rental-os/core-host/postgres-capability-activation` 使用[原账和物理基线读取器](src/postgres-capability-activation.ts)。平台、每个所选 Core 及其后置扩展各提供自己的真实数据计划和物理检查，在调用者的同一事务核完整原账、顺序和结构；返回准备／观察证据，不连接数据库、不执行 SQL、不改变原授权。结果与[公共存量准备合同](../core-contracts/src/capability-activation.ts)配对，未核定的历史或结构保持不可用。
 
+v3 观察函数接受原事务读取器及可选 `coreId`。省略目标的启动核验、`inspect` 和能力准入继续核全部增量及物理结构。无能力前置的普通 Core 请求保留冻结的完整原账前缀，并只核平台及目标 Core 的物理状态；已登记但失败或未完成的选装增量不牵连该请求。未知、重复、改写原历史的账仍拒绝；声明能力前置的 Core 继续核完整链。宿主须原样传递目标准入参数，不能另开事务或把 v3 换成 v1 观察。
+
 从 `@rental-os/core-host/postgres-deployment`导入 `createPostgresCoreDeploymentObservation({ database, platform, cores, dataCapabilities })`，将返回值直接作为部署目录的 `observations`。每个模块提供自己的正式 `data`合同、与迁移ID逐项对应的原Prisma `migrationNames`，以及读取实际表/列/约束的 `readPhysical`。平台与Core均由原数据所有者提供真实检查；不能用清单版本、文件存在或刚执行过迁移代替检查结果。没有选装平台数据能力时省略 `dataCapabilities`，保持原组合。[只读适配](src/postgres-deployment.ts)
 
 部署准入调用 `observations.read(coreId)`，物理检查限于平台、目标Core及显式登记能力；升级预检调用 `read()`检查全组合。读取器每次读取完整 `_prisma_migrations`，保留原完成收据的checksum和执行顺序，不加载logs正文。旧迁移名称按宿主的显式映射归属，正式名称按 `core.<coreId>.` 或 `platform-capability.<capabilityId>.` 精确区分。跨模块重名或冒用别的模块命名空间时拒绝登记。

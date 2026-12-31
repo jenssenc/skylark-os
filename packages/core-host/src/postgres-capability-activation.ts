@@ -85,7 +85,7 @@ export type CoreCapabilityActivationInspection = {
   physical: Array<{ owner: string; observation: CorePhysicalDataObservation | null }>;
 };
 
-/** v3 的原迁移前缀必须逐行相同；新增链按真实先后核验，完整结构通过后才供原目录准入。 */
+/** v3 保留原迁移前缀；安装/能力准入核全链，无能力前置的普通请求只核平台与目标 Core。 */
 export function createPostgresCoreCapabilityActivationObservation(input: Plans & { lock: unknown;
   postCapability: readonly { coreId: string; migration: { id: string; sha256: string };
     version: string; readPhysical: CorePostgresDataPlan["readPhysical"] }[];
@@ -103,10 +103,15 @@ export function createPostgresCoreCapabilityActivationObservation(input: Plans &
       readPhysical: plan.readPhysical.bind(plan) };
   });
   const physicalPlans = [...plans.map(plan => ({ owner: plan.owner, version: plan.data.version, readPhysical: plan.readPhysical })), ...postPlans];
-  const inspect = async (database: Reader): Promise<CoreCapabilityActivationInspection> => {
+  const inspect = async (database: Reader, coreId?: string): Promise<CoreCapabilityActivationInspection> => {
     const result: CoreCapabilityActivationInspection = { data: null, originalMigrations: null, reason: "ledger_unavailable",
       physical: physicalPlans.map(plan => ({ owner: plan.owner, observation: null })) };
     try {
+      const core = coreId === undefined ? undefined : lock.base.cores.find(pin => pin.manifest.id === coreId);
+      if (coreId !== undefined && !core) return result;
+      // 目录对有能力前置的 Core 本已请求全组合；直接调用同样不能省略其依赖。
+      const scoped = core && !core.manifest.requires.some(requirement =>
+        lock.base.dataCapabilities?.some(release => release.id === requirement.capability));
       const receipts = await readReceipts(database), count = lock.originalMigrations.length;
       result.reason = "ledger_conflict";
       if (receipts.length < count || receipts.length > count + pending.length
@@ -118,16 +123,21 @@ export function createPostgresCoreCapabilityActivationObservation(input: Plans &
       const appended = receipts.slice(count);
       let completedThrough = Math.max(...lock.originalMigrations.map(item => Date.parse(item.finishedAt)));
       for (const [index, receipt] of appended.entries()) {
-        if (receipt.migrationName !== pending[index].migrationName || receipt.checksum !== pending[index].checksum
+        if (receipt.migrationName !== pending[index].migrationName
           || receipt.startedAt.getTime() < completedThrough) return result;
+        // v3 只能追加新能力及其后置扩展，原平台/Core 在锁内保持不变。
+        // 已归属的选装增量未完成或坏摘要不证明无依赖的原业务不可用；未知账仍拒绝。
+        if (scoped) continue;
+        if (receipt.checksum !== pending[index].checksum) return result;
         result.reason = "migration_incomplete";
         completed(receipt);
         completedThrough = receipt.finishedAt!.getTime();
         result.reason = "ledger_conflict";
       }
       result.reason = "migration_incomplete";
-      if (appended.length !== pending.length) return result;
+      if (!scoped && appended.length !== pending.length) return result;
       for (const [index, plan] of physicalPlans.entries()) {
+        if (scoped && plan.owner !== "platform" && plan.owner !== `core:${coreId}`) continue;
         result.reason = "physical_unavailable";
         const observed = CorePhysicalDataObservationSchema.safeParse(await plan.readPhysical(database));
         result.reason = "physical_mismatch";
@@ -143,15 +153,17 @@ export function createPostgresCoreCapabilityActivationObservation(input: Plans &
             id: plan.data.migrations[index].id, sha256: item.checksum })) };
       };
       result.data = CoreDataObservationSchema.parse({ platform: state("platform"),
-        cores: lock.base.cores.map(({ manifest }) => ({ coreId: manifest.id, ...state(`core:${manifest.id}`) })),
-        dataCapabilities: (lock.base.dataCapabilities ?? []).map(release => ({ capabilityId: release.id, ...state(`capability:${release.id}`) })) });
+        cores: lock.base.cores.filter(pin => !scoped || pin.manifest.id === coreId)
+          .map(({ manifest }) => ({ coreId: manifest.id, ...state(`core:${manifest.id}`) })),
+        dataCapabilities: (scoped ? [] : lock.base.dataCapabilities ?? [])
+          .map(release => ({ capabilityId: release.id, ...state(`capability:${release.id}`) })) });
       result.reason = "verified";
       return result;
     } catch { return result; /* 不向诊断输出连接信息、SQL 或迁移日志正文。 */ }
   };
-  return Object.assign(async (database: Reader) => {
-    const result = await inspect(database);
+  return Object.assign(async (database: Reader, coreId?: string) => {
+    const result = await inspect(database, coreId);
     if (!result.data) throw unavailable();
     return result.data;
-  }, { inspect });
+  }, { inspect: (database: Reader) => inspect(database) });
 }

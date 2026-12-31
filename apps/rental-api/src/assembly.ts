@@ -58,8 +58,8 @@ export interface RentalHostAiSetup<Binding> {
   dataPlan: CorePostgresDataPlan;
   /** 已选能力的原完整安装包读取器；无 AI 宿主不导入能力实现。 */
   readDataPackages(): readonly { root: string; release: CorePlatformDataCapabilityRelease }[];
-  /** 完整 v2 新装/v3 存量启用核原账与后置扩展，不回退普通观察。 */
-  phasedData?: (database: Pick<CoreHostSqlTransaction, "$queryRaw">) => Promise<CoreDataObservation>;
+  /** 省略目标核完整安装；普通准入传原 Core，有能力前置仍核完整链，不回退 v1 观察。 */
+  phasedData?: (database: Pick<CoreHostSqlTransaction, "$queryRaw">, coreId?: string) => Promise<CoreDataObservation>;
   verifyDataPackage?(): void;
   installation?(input: { database: RentalDatabaseClient; authentication: RentalApplication["authSource"];
     catalogue: CoreDeployedCatalogue }): RentalInstallationStatus;
@@ -164,11 +164,11 @@ export function composeRentalApplication<Binding = never, Additional = unknown>(
   const phasedData = !legacy && input.aiMode === "enabled" ? input.ai.phasedData : undefined;
   const verifyDataPackage = input.aiMode === "enabled" ? input.ai.verifyDataPackage : undefined;
   // 根启动观察使用同一快照；已有业务事务不能换连接或再开嵌套事务。
-  const readPhasedData = phasedData && ((reader: Pick<CoreHostSqlTransaction, "$queryRaw">) => reader === database
-    ? database.$transaction(transaction => phasedData(transaction), { isolationLevel: "RepeatableRead", timeout: 30_000 })
-    : phasedData(reader));
+  const readPhasedData = phasedData && ((reader: Pick<CoreHostSqlTransaction, "$queryRaw">, coreId?: string) => reader === database
+    ? database.$transaction(transaction => phasedData(transaction, coreId), { isolationLevel: "RepeatableRead", timeout: 30_000 })
+    : phasedData(reader, coreId));
   const observation = (reader: Pick<CoreHostSqlTransaction, "$queryRaw">) => readPhasedData
-    ? { read: () => readPhasedData(reader) }
+    ? { read: (coreId?: string) => readPhasedData(reader, coreId) }
     : createPostgresCoreDeploymentObservation({
       database: reader, platform: platformPlan,
       cores: coreDataPlans,
