@@ -4,6 +4,14 @@
 
 `@rental-os/platform-core-host` 把标准 Core 授权、绑定和 HTTP 接到真实公共身份、当前角色、有限数据库事务、订阅与审计。它不依赖 `apps/api`、Rental、shared 行业合同或生成的 Prisma 模型。具体 Core 和所需数据观察由宿主显式选择。[正式出口](package.json) · [公共身份服务](../platform-server/README.md) · [Core 合同](../core-contracts/README.md)
 
+## 核对成员首次办理
+
+[成员分配读取](src/platform-core-management-reads.ts) 可携带 `firstResult: { version, revision }`，分别绑定页面已选业务版本和当前分配修订，与分配预览分开调用。只供当前租户的完整成员管理及企业设置权限读取；管理员不切换成员身份、不取得业务正文或业务操作号。旧宿主和未提供核对器的 Core 继续使用原分配入口，核对结果保持不可用。
+
+Core 在原 `CoreServerContribution` 选装 `readMemberFirstResult`，使用本包正式出口的 [defineMemberFirstResultReader](src/member-first-result.ts) 把自己的只读参加者接到原管理事务。回调只取得本次有效的有限读取口、管理员主体、原绑定、目标成员及该 Core 的精确成员权限。宿主在原身份与双方角色锁内核成员当前分配、租户使用权、部署和可读数据版本，返回前再核成员与绑定；请求复制、回调结束后的重放不能取得事务。当前通用参加者仅支持租户范围；需要成员本人会话投影或业务容器的 Core 缺少相应权威时返回不可用，不借管理员空间替代。
+
+`verified` 只能由原业务所有者核对正式对象和同笔原收据后返回。`pending` 表示尚未核到正式结果，不能证明可以重发；`not_ready`、`restricted`、`unavailable` 分别保留配置、当前权限和证据缺口。登录、草稿、授权记录及单独审计均不能替代原结果。没有模型依赖，也不会自动创建业务、调用模型或发送通知。[工单宿主](../example-tickets-core/src/platform-host.ts) 复用原创建指纹、本人第一笔工单与初版收据，只返回状态；成员本人仍在原业务页按原操作号查回正文。
+
 ## 企业工作能力配置
 
 [公共应用工厂](src/platform-core-application.ts) 装配 [企业配置服务](src/platform-core-ai-configuration.ts)，由 [Controller](src/core-ai-configuration.controller.ts)、原 Guard 和 [正式合同/OpenAPI](../core-contracts/src/ai-http.ts) 接入五个 POST 入口，前缀为 `/api/platform/core-host/ai-configuration/`：`configurations/read`、`templates/read`、`read`、`change`、`operations/read`。需要当前租户管理员，或全数据范围及原 `system:user:manage` 权限；管理能力不授予任何业务工具权限。旧应用不提供此服务时明确返回不可用。零Core或未贡献AI的Core没有可执行模板。

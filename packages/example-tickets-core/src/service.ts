@@ -10,8 +10,19 @@ import { AssignTicketSchema, CategorizeTicketSchema, ChangeTicketStateSchema, Cr
 export interface TicketStoredReceipt extends TicketReceipt { actorId: string; fingerprint: string }
 export type TicketChangeAction = Exclude<TicketPermission, "read" | "read.all">;
 const changeSchemas = { create: CreateTicketSchema, assign: AssignTicketSchema, categorize: CategorizeTicketSchema, start: ChangeTicketStateSchema, close: ChangeTicketStateSchema };
-const changeFingerprint = (principal: CorePrincipal, action: TicketChangeAction, input: unknown) =>
+const changeFingerprint = (principal: Pick<CorePrincipal, "subjectId">, action: TicketChangeAction, input: unknown) =>
   createHash("sha256").update(JSON.stringify([principal.subjectId, action, input])).digest("hex");
+
+/** 分类、分派和状态可前进；只有本人创建时的原输入、初版对象和操作同时吻合才确认首笔。 */
+export function matchesTicketCreation(current: Ticket, receipt: TicketStoredReceipt): boolean {
+  const original = receipt.ticket;
+  const input = CreateTicketSchema.safeParse({ operationId: receipt.operationId, subject: current.subject, description: current.description });
+  return input.success && current.createdBy === receipt.actorId && original.createdBy === current.createdBy
+    && original.id === current.id && original.tenantId === current.tenantId && original.createdAt === current.createdAt
+    && original.subject === current.subject && original.description === current.description
+    && original.revision === 1 && original.state === "open" && original.assigneeId === null && original.category == null
+    && original.updatedAt === original.createdAt && receipt.fingerprint === changeFingerprint({ subjectId: receipt.actorId }, "create", input.data);
+}
 export interface TicketRepository {
   list(query: ListTickets, viewerId?: string): Promise<Ticket[]>;
   /** 正文与总数来自同一次数据库观察，不能统计当前成员无权读取的工单。 */

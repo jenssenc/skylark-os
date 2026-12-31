@@ -3,7 +3,7 @@ import { useState, useSyncExternalStore } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { Boxes, Building2, ClipboardCheck, ListChecks, RefreshCw, UserRoundCheck } from "lucide-react";
-import { coreNavigationEntries, type CoreScopeReference } from "@rental-os/core-contracts";
+import { coreNavigationEntries, type CoreMemberFirstResult, type CoreScopeReference } from "@rental-os/core-contracts";
 import type { PlatformTenantSummary, SystemUserRow } from "@rental-os/platform-contracts";
 import { useLocale } from "../../app/locale";
 import { canReadTenantSetup } from "../../application-access";
@@ -12,6 +12,7 @@ import { ActionButton, Alert, Button, DataTableStatus, Drawer, Progress, RecordF
 import { useCoreManagementApi, useCoreSession } from "../../core";
 import { readCoreNavigationPreference } from "../../core/shell-navigation";
 import { useMemberCoreScope } from "../../core/useCoreScope";
+import { CoreMemberFirstResultPanel } from "../../core/CoreMemberFirstResult";
 import { useAdminSession } from "../../runtime";
 import { PageHeading, QueryState } from "../../shell";
 import { useAgentWorkspaceControls } from "../workbench/AgentResultWorkspace";
@@ -37,6 +38,7 @@ function Checklist({ tenantId, userId, showOrganizations }: { tenantId: string; 
   const [params, setParams] = useSearchParams();
   const { businessNames } = useAgentWorkspaceControls();
   const [requirementsOpen, setRequirementsOpen] = useState(false);
+  const [firstResult, setFirstResult] = useState<{ owner: string; status?: CoreMemberFirstResult }>();
   const [preferred] = useState(() => {
     try {
       return readCoreNavigationPreference(window.sessionStorage, JSON.stringify(["platform-core-navigation", tenantId, userId])).coreId;
@@ -100,6 +102,9 @@ function Checklist({ tenantId, userId, showOrganizations }: { tenantId: string; 
   const setup = useSyncExternalStore(session.runtime.subscribe, readSetup, readSetup);
   const assigned = Boolean(person?.isActive && person.roleIds.length && matched && assignment?.state === "assigned");
   const refreshing = directory.isFetching || profile.isFetching || members.isFetching || scope.isFetching || access.isFetching;
+  const firstResultOwner = JSON.stringify([epoch, tenantId, userId, core?.id, core?.version, person?.id, assignment?.revision,
+    directory.dataUpdatedAt, members.dataUpdatedAt, access.dataUpdatedAt]);
+  const firstVerified = assigned && !refreshing && !access.error && firstResult?.owner === firstResultOwner && firstResult.status === "verified";
   const reload = async () => {
     const latest = await directory.refetch({ throwOnError: true });
     await Promise.all([profile.refetch({ throwOnError: true }),
@@ -112,7 +117,7 @@ function Checklist({ tenantId, userId, showOrganizations }: { tenantId: string; 
     { title: en ? "Enterprise profile" : "企业资料", done: profileReady },
     { title: en ? "Business readiness" : "业务准备", done: ready },
     { title: en ? "Role assignment" : "分配岗位", done: assigned },
-    { title: en ? "First transaction" : "首次办理", done: false }
+    { title: en ? "First transaction" : "首次办理", done: firstVerified }
   ];
   const completed = steps.filter(item => item.done).length;
   const waiting = en ? "Needs review" : "待核对";
@@ -209,10 +214,13 @@ function Checklist({ tenantId, userId, showOrganizations }: { tenantId: string; 
         <div className={styles.row}>
           <span className="uxd-symbol" data-tone="jade" aria-hidden="true"><ClipboardCheck size={18} /></span>
           <div><strong>{steps[3].title}</strong><p>{en ? "Check the member’s first receipt in the original business." : "请在原业务核对成员本人首次办理的回执。"}</p></div>
-          <DataTableStatus variant="soft" tone="neutral">{waiting}</DataTableStatus>
+          <DataTableStatus variant="soft" tone={firstVerified ? "success" : "neutral"}>{firstVerified ? confirmed : waiting}</DataTableStatus>
           {person?.id === userId && ready && assigned && entry ? <Link to={entry.path}>{entry.label}</Link>
             : person && <Link to={memberPath}>{en ? "View member" : "查看成员"}</Link>}
         </div>
+        {person && core && assigned && !refreshing && !access.error && assignment && <CoreMemberFirstResultPanel
+          key={firstResultOwner} memberId={person.id} core={core} revision={assignment.revision}
+          onObserved={status => setFirstResult({ owner: firstResultOwner, status })} />}
         </>}
         <Drawer open={requirementsOpen} title={en ? "Business requirements" : "业务准备条件"} destroyOnHidden size={560}
           headerIcon={<ListChecks size={18} />} headerDescription={profileName} onClose={() => setRequirementsOpen(false)}

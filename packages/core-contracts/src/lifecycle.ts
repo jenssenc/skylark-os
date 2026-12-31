@@ -64,6 +64,10 @@ export const MemberCoreAssignmentSchema = z.object({
 }).strict();
 export type MemberCoreAssignment = z.infer<typeof MemberCoreAssignmentSchema>;
 
+/** 启用清单只接收核对结论；未读到原结果不证明可以再次办理。 */
+export const CoreMemberFirstResultSchema = z.enum(["verified", "pending", "not_ready", "restricted", "unavailable"]);
+export type CoreMemberFirstResult = z.infer<typeof CoreMemberFirstResultSchema>;
+
 /** 首次初始化提交后才存在绑定；业务就绪另由 Core 读取当前事实判断。 */
 export const CoreBindingSchema = CoreScopeReferenceSchema.extend({
   bindingId: id,

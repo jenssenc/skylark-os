@@ -50,6 +50,7 @@ function fixedRegistration(registration: CoreServerRegistration): CoreServerRegi
     implementationVersion: server.implementationVersion,
     resolveScope: server.resolveScope.bind(server),
     readReadiness: server.readReadiness.bind(server),
+    ...(server.readMemberFirstResult ? { readMemberFirstResult: server.readMemberFirstResult.bind(server) } : {}),
     ...(server.initialization ? { initialization: Object.freeze({ initialize: server.initialization.initialize.bind(server.initialization) }) } : {}),
     ...(server.assessRemoval ? { assessRemoval: server.assessRemoval.bind(server) } : {})
   });

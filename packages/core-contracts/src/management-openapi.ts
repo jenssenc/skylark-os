@@ -42,6 +42,7 @@ export function createCoreManagementOpenApi(): CoreOpenApiContribution {
         500: { description: "存储或提交失败，结果未知时按原操作查询" }
       }
     };
+    if (key === "readMemberAssignment") operation.description += " preview 与 firstResult 分开读取。首次成果另需本租户管理权，仅返回同版已分配成员的核对状态，不返回业务正文或业务操作号。";
     if (key === "assessRemoval") operation.description += " 返回的clear仅是当前只读预检，实际停止准入、排空和移除需部署流程复核；不执行删除或迁移。";
     if ("request" in declaration) {
       const schema = declaration.request === BindCoreScopeSchema

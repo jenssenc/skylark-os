@@ -4,10 +4,11 @@
  */
 import { createHash } from "node:crypto";
 import { empty, join, sqltag as sql, type Sql } from "@prisma/client/runtime/library";
-import type { CorePhysicalDataObservation, CoreRemovalAssessment } from "@rental-os/core-contracts";
+import type { CoreMemberFirstResult, CorePhysicalDataObservation, CoreRemovalAssessment } from "@rental-os/core-contracts";
 import { TicketError, TicketIdSchema, TicketSchema, TicketPageSchema, TicketStatusCountsSchema, TICKETS_DATA_VERSION,
   type ListTickets, type Ticket, type TicketPage, type TicketPageQuery, type TicketStatusCounts } from "./contracts";
 import type { TicketAccess, TicketExecution, TicketExecutionRequest, TicketRepository, TicketStoredReceipt } from "./service";
+import { matchesTicketCreation } from "./service";
 
 interface TicketRow {
   id: string; tenantId: string; subject: string; description: string; createdBy: string;
@@ -26,6 +27,22 @@ const columns = sql`id, tenant_id AS "tenantId", subject, description, created_b
   assignee_id AS "assigneeId", state, revision, category, created_at AS "createdAt", updated_at AS "updatedAt"`;
 const ticket = (row: TicketRow): Ticket => TicketSchema.parse({ ...row, revision: Number(row.revision),
   createdAt: row.createdAt.toISOString(), updatedAt: row.updatedAt.toISOString() });
+
+/** 先定位本人创建的第一笔，再核原初版。缺失、重复均不能改查后面的工单来补证。 */
+export async function readFirstTicketResult(tx: Pick<TicketsSqlTransaction, "$queryRaw">, tenantId: string, userId: string): Promise<CoreMemberFirstResult> {
+  const rows = await tx.$queryRaw<Array<TicketRow & { operationId: string | null; actorId: string | null; fingerprint: string | null; result: unknown }>>(sql
+    `SELECT t.*, o.operation_id AS "operationId", o.actor_id AS "actorId", o.fingerprint, o.result
+     FROM (SELECT ${columns} FROM example_tickets WHERE tenant_id = ${tenantId} AND created_by = ${userId}
+           ORDER BY created_at, id LIMIT 1) t
+     LEFT JOIN example_ticket_operations o ON o.tenant_id = t."tenantId" AND o.ticket_id = t.id AND o.result->>'revision' = '1'
+     LIMIT 2`);
+  if (!rows.length) return "pending";
+  const { operationId, actorId, fingerprint, result, ...row } = rows[0];
+  const original = TicketSchema.safeParse(result);
+  if (rows.length !== 1 || !original.success || !operationId || !fingerprint || actorId !== userId
+    || row.tenantId !== tenantId || row.createdBy !== userId) return "unavailable";
+  return matchesTicketCreation(ticket(row), { operationId, actorId, fingerprint, ticket: original.data }) ? "verified" : "unavailable";
+}
 
 class PostgresTicketRepository implements TicketRepository {
   constructor(private readonly tx: TicketsSqlTransaction, private readonly tenantId: string,

@@ -6,14 +6,18 @@ import type { CoreHostSqlClient } from "@rental-os/core-host/postgres";
 import type { PlatformCoreTransaction, PlatformCoreUsers, PlatformCoreTermPolicy } from "./ports";
 import {
   CoreMemberAccessQuerySchema, CoreScopeBindingQuerySchema, CoreTenantAccessQuerySchema,
-  MemberCoreAssignmentSchema, TenantCoreGrantSchema
+  MemberCoreAssignmentSchema, TenantCoreGrantSchema, type CoreServerRegistration
 } from "@rental-os/core-contracts";
 import { CoreAccessError, type CoreDeploymentAvailability } from "@rental-os/core-host";
 import type { SystemUserRow } from "@rental-os/platform-contracts";
 import { PlatformCoreAccess } from "./platform-core-access";
 import { PlatformPrincipalAuthority } from "@rental-os/platform-server/principal";
 import { hasEffectivePermission } from "@rental-os/platform-server/permission-match";
+import { getRequestIdentity } from "@rental-os/platform-server/request-identity";
 import { previewMemberAssignment } from "./member-assignment-preview";
+import { readMemberFirstResult } from "./member-first-result";
+import type { PlatformCoreSessionPermissionProjection } from "./platform-core-session";
+export { defineMemberFirstResultReader } from "./member-first-result";
 
 function canManage(user: SystemUserRow, platform: boolean): boolean {
   if (platform) return user.isSaasAdmin === true && (user.permissions.includes("*") || user.permissions.includes("system:tenant:manage"));
@@ -27,17 +31,22 @@ export function composePlatformCoreManagementReads<Tx extends PlatformCoreTransa
   term: PlatformCoreTermPolicy<Tx>;
   deployment: CoreDeploymentAvailability;
   deploymentForTransaction?: (transaction: Tx) => CoreDeploymentAvailability;
+  registrations?: ReadonlyMap<string, CoreServerRegistration>;
+  permissionProjection?: PlatformCoreSessionPermissionProjection<Tx>;
 }) {
   const principals = new PlatformPrincipalAuthority<Tx>(input.users, Date.now, input.users.currentIdentity);
   const access = new PlatformCoreAccess<Tx>(input.term, input.deployment, input.deploymentForTransaction);
   const read = <T>(platform: boolean, tenantId: string, memberId: string | undefined,
-    work: (transaction: Tx, user: SystemUserRow) => Promise<T>, memberRoles = false) => input.database.$transaction(async transaction => {
+    work: (transaction: Tx, user: SystemUserRow) => Promise<T>, check?: "preview" | "firstResult") => input.database.$transaction(async transaction => {
       const actor = principals.current();
       if (!platform && tenantId !== actor.tenantId) throw new CoreAccessError("denied", "读取Core管理事实须在当前租户内");
-      const lease = await principals.lock(transaction, actor, tenantId, memberId, false, memberRoles);
-      if (!canManage(lease.user, platform)) throw new CoreAccessError("denied", "当前主体缺少Core管理读取权限");
+      const allowed = (user: SystemUserRow) => canManage(user, platform) && (check !== "firstResult"
+        || getRequestIdentity()?.locationScope?.mode !== "selected"
+          && (user.isPlatformAdmin || hasEffectivePermission(user.permissions, "system:tenant:manage")));
+      const lease = await principals.lock(transaction, actor, tenantId, memberId, false, Boolean(check));
+      if (!allowed(lease.user)) throw new CoreAccessError("denied", "当前主体缺少Core管理读取权限");
       const result = await work(transaction, lease.user);
-      if (!canManage(await lease.revalidate(), platform)) throw new CoreAccessError("denied", "Core管理读取时权限已变化");
+      if (!allowed(await lease.revalidate())) throw new CoreAccessError("denied", "Core管理读取时权限已变化");
       return result;
     }, { isolationLevel: "ReadCommitted" });
 
@@ -55,6 +64,7 @@ export function composePlatformCoreManagementReads<Tx extends PlatformCoreTransa
     },
     memberAssignment(value: unknown) {
       const query = CoreMemberAccessQuerySchema.parse(value);
+      if (query.firstResult && query.preview) throw new CoreAccessError("denied", "请分别核对分配差异与首次办理");
       const actor = principals.current();
       return read(false, actor.tenantId, query.userId, async (transaction, operator) => {
         const rows = await transaction.$queryRaw<Array<{ state: string; revision: bigint | number; operationId: string }>>`
@@ -63,6 +73,13 @@ export function composePlatformCoreManagementReads<Tx extends PlatformCoreTransa
         const assignment = rows[0] && MemberCoreAssignmentSchema.parse({ ...rows[0], revision: Number(rows[0].revision),
           tenantId: actor.tenantId, coreId: query.coreId, userId: query.userId });
         const result = assignment ? { status: "recorded" as const, assignment } : { status: "unavailable" as const };
+        if (query.firstResult && assignment?.state === "assigned") {
+          if (assignment.revision !== query.firstResult.revision)
+            throw new CoreAccessError("revision_conflict", "成员分配已变化，请刷新核对");
+          const firstResult = await readMemberFirstResult(transaction, access, input.users, actor, assignment,
+            query.firstResult.version, input.registrations?.get(query.coreId), input.permissionProjection);
+          return { status: "recorded" as const, assignment, firstResult };
+        }
         if (!query.preview) return result;
         const grants = query.preview === "assigned" ? await transaction.$queryRaw<Array<{ state: string; revision: bigint | number; operationId: string }>>`
           SELECT state, revision, operation_id AS "operationId" FROM platform_tenant_core_grants
@@ -72,7 +89,7 @@ export function composePlatformCoreManagementReads<Tx extends PlatformCoreTransa
         const deployment = input.deploymentForTransaction?.(transaction) ?? input.deployment;
         return { ...result, preview: await previewMemberAssignment(transaction, input.users, deployment, operator,
           query.userId, query.coreId, query.preview, assignment, grant) };
-      }, Boolean(query.preview));
+      }, query.firstResult ? "firstResult" : query.preview ? "preview" : undefined);
     },
     binding(value: unknown) {
       const query = CoreScopeBindingQuerySchema.parse(value);

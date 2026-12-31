@@ -9,10 +9,10 @@ import { createPostgresCoreDeploymentAdmission } from "@rental-os/core-host/post
 import { TicketsService, type TicketExecutionRequest } from "./service";
 import { TicketError, TICKETS_CORE_ID, TICKETS_DATA_READABLE } from "./contracts";
 import { createTicketsServer } from "./server";
-import { createPostgresTicketsExecution, readTicketsRemoval } from "./postgres";
+import { createPostgresTicketsExecution, readFirstTicketResult, readTicketsRemoval } from "./postgres";
 import { PlatformPrincipalAuthority } from "@rental-os/platform-server/principal";
 import { getRequestIdentity } from "@rental-os/platform-server/request-identity";
-import { PlatformCoreAccess, type PlatformCoreBusinessAudit, type PlatformCoreTransaction, type PlatformCoreUsers, type PlatformCoreTermPolicy } from "@rental-os/platform-core-host";
+import { defineMemberFirstResultReader, PlatformCoreAccess, type PlatformCoreBusinessAudit, type PlatformCoreTransaction, type PlatformCoreUsers, type PlatformCoreTermPolicy } from "@rental-os/platform-core-host";
 import type { CoreHostSqlClient } from "@rental-os/core-host/postgres";
 import type { SystemUserRow } from "@rental-os/platform-contracts";
 
@@ -137,5 +137,9 @@ export function composeTicketsPlatformHost<Tx extends PlatformCoreTransaction>(i
     withTransaction: <T>(transaction: Tx, consume: (service: TicketsService) => Promise<T>, before?: Omit<TicketExecutionRequest, "purpose">) =>
       execution.withTransaction(transaction, scoped => consume(new TicketsService(scoped)), before && { ...before, purpose: "business" }),
     server: createTicketsServer({ resolveAuthorizedBinding,
+    readMemberFirstResult: defineMemberFirstResultReader(TICKETS_CORE_ID, (transaction, request) => {
+      if (!request.memberPermissions.includes(`${TICKETS_CORE_ID}:ticket:read`)) return Promise.resolve("restricted");
+      return readFirstTicketResult(transaction, request.binding.tenantId, request.memberId);
+    }),
     assessRemoval: tenantId => readTicketsRemoval(input.database, tenantId) }) };
 }
