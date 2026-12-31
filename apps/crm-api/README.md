@@ -85,6 +85,10 @@ npm run start:collaboration -w @rental-os/crm-api
 
 受信宿主可在 `bootstrapRentalCrmActivatedAi` 的 `delegatedJobs` 显式选择[后台受托作业](src/delegated-jobs.ts)。默认未选。每项绑定已安装的 Core、模板版本、场景和该业务的事务端口。先查同一委托修订下的原任务，再按原日历或业务事件受理。缺少独立授权、原收据读取能力或强制审批接点时不新办。CRM 跟进仍须逐笔批准；只读巡检不提供办理权。作业只复用[原 Worker](../../packages/platform-server/src/modules/automation/worker.ts)的计时和停机排空，规则开关和管理端推进均不能触发受托作业。原事件、任务、审批及业务收据仍由原服务保存。
 
+只核对历史时，给该项提供 [`history`](src/delegated-job-history.ts)，默认 `mode: "history"`，不会加入后台轮询。需要同时办理时显式设 `mode: "run"`；未配置 `history` 的原作业仍按原方式运行。宿主通过 `history.attach` 取得读取函数，以 `{ mandateId, firstPeriodStart, after? }` 和取消信号查询。`firstPeriodStart` 填原政策下首期起点的 UTC ISO 时间（含毫秒），两期均须已结束，翻页时将 `next` 原样传给 `after`。
+
+每页用 `memberIn` 核本人当前读权。按日历或 Core 的 `eventsIn` 对照应检项，来源不全时两期总数留空。应检时间、受理预算周期、任务起止与未结操作分别显示；定位到任务不代表业务已完成。`receiptsIn` 只按原步骤和原操作键核收据状态，缺少读口或结果时不重发。
+
 普通前进、标准 Rental 前进和 v3 准备均经[原准备器](../../scripts/rental-host-activation.cjs)核固定正式出口、外部依赖锁、前任上下文及原 Core TGZ。标准 Rental 候选保存原打包器的 TGZ 和索引；后继只读取已登记且与 pin、完整展开包一致的归档，不修补旧候选或重新计算同版本摘要。[隔离 schema 入口](../../scripts/prepare-selected-prisma-schema.cjs)将原锁、前任上下文、固定源码、npm 锁和完整 schema 一起绑定到隔离 Client 来源。
 
 [普通前进与恢复](../../scripts/rental-platform-baseline.cjs)支持从已核普通候选继续前进底座，以及独立检查普通或 v3 候选的直接前任。所有输出仍是准备或只读证据，数据库兼容、备份和实际切换另行核定。运行中候选保持不可变；源码准备的锁／收据通过[同一发布入口](../../scripts/development-workspace-publication.cjs)成对写入，未完成发布必须沿原检查／回退入口处理。启动监督器核同锁、上下文和端口回执；已协商的关闭通道等待原应用排空，进程退出本身不证明业务回滚或可以重发。
