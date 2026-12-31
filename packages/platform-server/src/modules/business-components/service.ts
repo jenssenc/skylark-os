@@ -32,7 +32,10 @@ export class BusinessComponentsService<Tx> {
   }
   async definition(context: BusinessTransaction<Tx>): Promise<EffectiveDefinition> {
     const stored = await context.store.get<z.infer<typeof ExtensionDefinitionSchema>>("definition", "current");
-    const fields = [...this.object.fields, ...(stored?.value.fields ?? [])];
+    // 关闭选装只影响当前投影，保留旧定义及其字段权限供历史核回。
+    const extensions = stored?.value.fields ?? [];
+    const fields = [...this.object.fields, ...(this.object.extensions ? extensions
+      : extensions.map(field => ({ ...field, active: false })))];
     const allowed = (usage: "read" | "write" | "query" | "export") => new Set(fields.filter(field => field.active && (usage !== "write" || field.editable)
       && context.access.allows(field.permissions[usage])
       && (!field.id.startsWith("x_") || context.access.allows(usage === "write" ? this.object.permissions.extendWrite : this.object.permissions.extendRead)))
@@ -49,11 +52,14 @@ export class BusinessComponentsService<Tx> {
     return this.run(principal, async context => {
       const definition = await this.definition(context);
       return { ...this.object, fields: definition.fields.filter(field => definition.read.has(field.id)),
-        ...(context.access.allows(this.object.permissions.configure) ? { configuredFields: definition.fields.filter(field => field.id.startsWith("x_")) } : {}),
+        ...(this.object.extensions && context.access.allows(this.object.permissions.configure)
+          ? { configuredFields: definition.fields.filter(field => field.id.startsWith("x_")) } : {}),
         defaultColumns: this.object.defaultColumns.filter(id => definition.read.has(id)),
         actions: this.object.actions.filter(action => context.access.allows(action.permission)),
         definitionRevision: definition.revision, writableFields: [...definition.write],
-        permissions: Object.fromEntries(Object.entries(this.object.permissions).map(([id, permission]) => [id, context.access.allows(permission)])) };
+        permissions: Object.fromEntries(Object.entries(this.object.permissions).map(([id, permission]) => [id,
+          (id !== "configure" || this.object.extensions) && (id !== "transfer" || this.object.transfers !== false)
+            && context.access.allows(permission)])) };
     });
   }
   async record(context: BusinessTransaction<Tx>, record: BusinessRecord, definition: EffectiveDefinition): Promise<BusinessRecord> {

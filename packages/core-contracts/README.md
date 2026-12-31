@@ -257,6 +257,33 @@ node packages/core-contracts/dist/create.js --plan --workspace . --target packag
 4. 仅服务端使用 [原业务事务适配](src/server-sdk.ts)（`@rental-os/core-contracts/server-sdk`）。`coreResourceServer` 接原生命周期；`bindCoreResource` 将动作绑定到宿主 `run` 和 Core 原实现。宿主须从原 ALS 取当前主体、锁定会话并逐次核权限与范围，传入本次受限仓储，返回前再核。会话代次只作比对，不能代替当前准入。只读入口用 `handler(ctx, input)`，写入用 `operation` 返回原事务内的读、投影、复权、记录及必要的事件交接接点。
 5. `withCoreOperationReceipt` 要求宿主已按原键串行化。`encodeIntent` 按原合同编码主体、动作、目标、修订和已规范化的业务内容，不能重新计价或遗漏精度。已有记录先检查当前读权和字段投影，再比较指纹。新写在原事务内核状态、修订、适用的批准及授权、记录原结果；声明事件时必须提供同事务交接。历史核回仅用 `readCoreOperationReceipt`，查无结果不构成可重发依据。原 Core 有权威实现时适配原账，不更改原键或追加第二套收据。
 
+### 从原业务动作选择 Agent 能力
+
+在[审阅卡](examples/review-card.blueprint.json)中，`entries` 含 `agent` 只表明允许选择。要实际选用，分别给 `card.close` 与 `card.receipt` 增加下列 `agent` 值，保留原动作权限、检查点、版本、审批依据与原收据。GUI、自动化、客户和 MCP 入口各按自己的声明装配。
+
+```ts
+const readAgent = { enabled: true, purposes: ["review"], saves: false, allocatesNumber: false,
+  reserves: false, sends: false, risk: "ordinary", delegatedLowRisk: false } as const;
+// card.close:   agent: { ...readAgent, saves: true, risk: "high" }
+// card.receipt: agent: readAgent
+```
+
+用上述蓝图绑定原资源后，从 `@rental-os/core-contracts/server-sdk` 调 [buildCoreAiContribution(manifest, resource, { presets })](src/resource-ai.ts)。本入口消费已绑定原 DTO 的资源，缺少原绑定就拒绝构建。工具与能力使用 `<coreId>.<actionId>`；单段动作补实体段，版本取动作版本。审阅卡模板显式选择 `review-card.card.close` 和 `review-card.card.receipt`（均为 `1.0.0`），在 `requireApprovalFor` 保留关闭动作。提案目标为 `core:review-card:card`。草稿和提交各有原操作、检查点、只读恢复口；分配业务号、占额或外发均不能当成预览。`delegatedLowRisk` 只声明上限，`none` 不能授权。
+
+已有发布版本时传入 `published` 原资源，用 `reviewCoreAiActions(published, candidate)` 按原能力逐项审阅。`version_conflict` 表示同版合同冲突；`review_required` 必须另审新版；`original_only` 的旧步骤只能按原绑定核对。比如卡片关闭仍待批时更改修订字段，须保留原版本、提案载荷、原目标修订和只读收据；原版本不可用就停在该步骤，不能把旧批准交给新版。`unchanged` 也不能证明实现等价。执行时由原批准服务核对逐步检查依据、当前权限和额度。
+
+需要协作时同时传 `agentDirectory` 和 `collaboration: { roles, templates }`。角色按原岗位技能选择能力及收据，模板的本地角色引用由构建器计算摘要。外部角色用提供方、标识、版本及摘要定位。省略 `providers` 只查本包；传入固定目录中其他包的 `{ manifest, ai }` 列表（可为空）时核对所需提供方、受众和成果交接。预检不安装能力，宿主仍需用 `registerCoreServers` 核定实际组合。
+
+### 原事务中的事件、自动化与摘要
+
+以下入口也在 `/server-sdk`，均可不装 AI。用同一发行的合同和宿主，按需登记[事件与摘要](src/resource-collaboration.ts)和[自动化](src/server-sdk.ts)。
+
+- `defineCoreEvent(manifest, blueprint, { actionId, type, version })` 返回事件定义与 `append`。在原动作 `handoff` 内传当前上下文、原宿主交接服务、最少事实及收据引用。同事务确认原事实和去重，缺依赖或交接失败不得提交。
+- `defineCoreAutomationAction(manifest, resource, selection, binding)` 返回原引擎的 `definition`、`participant`。写入和读口同时选用 `automation`。引擎复核来源；目标用 `withCurrentAuthority` 锁定当前主体和原账，`prepare` 在办理事务内重核。`operation` 只组装原意图和回调，`authorizeNew` 复核批准、状态及修订，`record` 使用原 `actionKey`，不接收规则参数指定的操作号。失应答只按 `original` 的 `read/project` 核对，结果未知不能重派。
+- `defineCoreObjectSummaryReader(source, participant)` 只读请求的明确字段。来源在 `withObject` 内按当前主体、对象、容器、版本和用途核权。标题和状态也须获权；摘要不可用或撤权时清除旧显示，详情另行核权。
+
+列表和详情从 `/business-components-http` 调 `defineCoreBusinessComponents(manifest, definition)`，将返回的 `object` 交给原对象服务，并登记同版 `http` 和 `openapi`。详见[选装条件、原权限与历史核对](../platform-server/src/modules/business-components/README.md)。
+
 ## 安全生成最小 Core
 
 在固定公开底座工作区准备同版开发依赖并构建本包后，可直接使用包内命令。`platform-source.json` 是显式提供的来源 JSON，包含 `repository` 和 40 位小写 `commit`；官方底座的稳定来源使用 `https://github.com/JinPen-G/Nativark`。Git 工作区须位于该提交，接入合同、根锁与共用 TS 配置没有未提交差异；公开底座归档则按原 `platform.source.json` 回执核来源和合同文件摘要。命令不访问网络。

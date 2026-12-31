@@ -152,13 +152,20 @@ const installed = new WeakMap<CoreAiContribution, Installed>();
 
 /** 仅由 registerCoreServers 在所有原贡献校验成功后调用；失败时不发布部分索引。 */
 export function bindCoreAiCollaborations(registrations: Registrations, issues: CoreRegistrationIssue[]): void {
+  const checked = inspectCoreAiCollaborations(registrations.values(), issues);
+  if (!issues.length) checked.forEach((value, ai) => installed.set(ai, value));
+}
+
+/** 作者预检与宿主注册共用一套解析。预检不改变已装配目录，不给候选发布运行时索引。 */
+export function inspectCoreAiCollaborations(registrations: Iterable<Pick<CoreServerRegistration, "ai">>,
+  issues: CoreRegistrationIssue[]) {
   const sources = new Map<CoreAiContribution, CoreAiCollaboration>();
   const roles: RoleIndex = new Map();
   const report = (coreId: string, prefix: string): Issue => (field, message) => {
     issues.push({ code: "ai_contract", coreId, field: "ai.collaboration." + prefix + "." + field, message });
     return undefined;
   };
-  for (const { ai } of registrations.values()) {
+  for (const { ai } of registrations) {
     if (!ai?.collaboration) continue;
     sources.set(ai, ai.collaboration);
     const provided = new Map<string, FixedRole>();
@@ -171,9 +178,9 @@ export function bindCoreAiCollaborations(registrations: Registrations, issues: C
       } catch { issue("preset", "无法核定本 Core 的原技能与能力版本"); }
     });
   }
-  if (issues.length) return;
-  const combination = {};
   const checked = new Map<CoreAiContribution, Installed>();
+  if (issues.length) return checked;
+  const combination = {};
   for (const [ai, declaration] of sources) {
     const templates = new Map<string, CoreAiCollaborationSelection>();
     declaration.templates.forEach((template, index) => {
@@ -185,7 +192,7 @@ export function bindCoreAiCollaborations(registrations: Registrations, issues: C
     });
     checked.set(ai, { combination, templates });
   }
-  if (!issues.length) checked.forEach((value, ai) => installed.set(ai, value));
+  return checked;
 }
 
 function installedFor(registrations: Registrations, coreId: string) {

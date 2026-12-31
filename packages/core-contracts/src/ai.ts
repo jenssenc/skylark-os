@@ -103,6 +103,16 @@ export const CoreAiCapabilitySchema = z.object({
 });
 export type CoreAiCapability = z.infer<typeof CoreAiCapabilitySchema>;
 
+/** 仅供作者选择原业务动作。实际效果必须逐项说明；旧能力与未选择的动作无需补声明。 */
+export const CoreActionAgentSchema = z.discriminatedUnion("enabled", [
+  z.object({ enabled: z.literal(false) }).strict(),
+  z.object({
+    enabled: z.literal(true), purposes: CoreAiCapabilitySchema.innerType().shape.purposes,
+    saves: z.boolean(), allocatesNumber: z.boolean(), reserves: z.boolean(), sends: z.boolean(),
+    risk: z.enum(["low", "ordinary", "high", "funds", "split"]), delegatedLowRisk: z.boolean(),
+  }).strict(),
+]);
+
 /** Apply after member and template restrictions. A write needs an unambiguous
  * chain to a terminal read in the same projection. This does not grant access. */
 export function recoverableCoreAiCapabilities<T extends Pick<CoreAiCapability, "id" | "version" | "effectLevel" | "reconcileRead">>(

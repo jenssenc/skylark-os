@@ -1,7 +1,7 @@
 /** 只描述 Core 业务边界，复用清单、页面、事件与 AI 的正式声明。没有运行时执行器、宿主依赖或授权。 */
 import { z } from "zod";
 import { CoreManifestSchema, corePermissionCode } from "./manifest";
-import { CoreAiCapabilitySchema, type CoreAiCapabilityReference } from "./ai";
+import { CoreActionAgentSchema, CoreAiCapabilitySchema, type CoreAiCapabilityReference } from "./ai";
 import { CorePageDescriptorSchema } from "./admin";
 import { assertCoreEventFields, CoreEventDefinitionSchema, CoreEventFieldNameSchema, CORE_EVENT_DEFINITION_LIMIT } from "./events";
 import { CoreHttpRouteSchema } from "./http";
@@ -33,6 +33,7 @@ const action = z.object({
   projectionPolicy: capability.projectionPolicy, preconditions: capability.preconditions,
   audiences: CoreHttpRouteSchema.innerType().shape.audiences,
   entries: distinct(z.enum(["gui", "http", "automation", "agent"]), 4),
+  agent: CoreActionAgentSchema.optional(),
   from: distinct(id, 128), to: id.optional(), events: z.array(eventRef).max(64),
   purpose: CoreHttpRouteSchema.innerType().shape.purpose, idempotencyPolicy: capability.idempotencyPolicy,
   receiptReaderActionId: id.optional()
@@ -101,6 +102,19 @@ function checkAction(a: Action, i: number, actions: Map<string, Action>, bluepri
   if (a.approvalPolicy !== "none" && !a.approvalBasis) issue("approvalBasis", "须明确本动作的审批依据");
   if (a.purpose === "original_receipt" && (a.sideEffect !== "read" || a.approvalPolicy !== "none" || a.from.length))
     issue("purpose", "原结果只能按当前读权核对，不能要求重新批准或重过当前业务状态");
+  const agent = a.agent;
+  if (agent?.enabled) {
+    if (!a.entries.includes("agent")) issue("entries", "须由原动作显式开放 Agent 入口");
+    const persistent = agent.saves || agent.allocatesNumber || agent.reserves || agent.sends;
+    if (writes(a) !== persistent) issue("sideEffect", "保存、分配业务号、占额与外发必须按真实效果声明");
+    if (a.sideEffect === "draft" && (!agent.saves || agent.reserves || agent.sends))
+      issue("agent", "草稿只可保存可审阅的版本，不能占额或外发");
+    if (agent.delegatedLowRisk && (a.sideEffect !== "commit" || agent.risk !== "low" || a.approvalPolicy === "mandatory_proposal"))
+      issue("agent", "只有非强制审批的低风险正式动作可声明委托上限");
+    if (a.sideEffect === "commit" && ["high", "funds", "split"].includes(agent.risk) && a.approvalPolicy !== "mandatory_proposal")
+      issue("approvalPolicy", "高风险、资金及拆单须逐笔批准");
+    if (writes(a) && !a.preconditions.length) issue("preconditions", "须保留原写入的有序检查点");
+  }
   if (!writes(a)) {
     if (a.to) issue("to", "读取或试算不能改变状态");
     if (a.events.length) issue("events", "读取或试算不能产生业务事件");
@@ -109,6 +123,8 @@ function checkAction(a: Action, i: number, actions: Map<string, Action>, bluepri
   }
   if (!a.idempotencyPolicy) issue("idempotencyPolicy", "保存和提交均须绑定原操作键策略");
   const reader = a.receiptReaderActionId && actions.get(a.receiptReaderActionId);
+  if (agent?.enabled && (!reader || !reader.agent?.enabled))
+    issue("receiptReaderActionId", "Agent 写入须显式开放对应的原结果读口");
   if (!reader || reader.sideEffect !== "read" || reader.purpose !== "original_receipt" || reader.entity !== a.entity
       || reader.version !== a.version || a.scopeKinds.some(k => !reader.scopeKinds.includes(k))
       || a.entries.some(k => !reader.entries.includes(k)) || a.audiences.some(k => !reader.audiences.includes(k)))

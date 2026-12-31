@@ -118,10 +118,16 @@ export function renderBlueprintReview(b: Blueprint, review: ReturnType<typeof re
     "", "只核对声明。业务确认、生成计划和运行时批准分别办理。", "", "## 业务动作、审批与范围", "",
     "范围：" + (b.scope.kind === "tenant" ? "租户" : "容器 " + b.scope.containerType + (b.scope.tenantScope ? "，另含租户范围" : "，必须提供容器")), ""];
   for (const a of b.actions) {
+    const agent = a.agent;
+    const effects = agent?.enabled ? [agent.saves && "保存", agent.allocatesNumber && "分配业务号",
+      agent.reserves && "占额", agent.sends && "外发"].filter(Boolean).join("、") : "";
     lines.push("- " + a.entity + " / " + a.actionId + "@" + a.version + "（" + a.sideEffect + "）：" + a.approvalPolicy
       + (a.approvalBasis ? "，依据 " + a.approvalBasis : "") + "；" + a.permissions.join("、")
       + "；" + a.audiences.join("、") + " / " + a.scopeKinds.join("、") + " / " + a.projectionPolicy
       + "；入口：" + (a.entries.join("、") || "未开放") + "；" + a.inputSchema + " → " + a.outputSchema
+      + (agent?.enabled ? "；Agent 选用：" + agent.purposes.join("、") + "，" + (effects || "无持久效果")
+        + "，风险 " + agent.risk + (agent.delegatedLowRisk ? "，可按低风险政策另核委托" : "，不可自动受托")
+        : a.entries.includes("agent") ? "；未选入 Agent 构建" : "")
       + (a.preconditions.length ? "；检查：" + a.preconditions.join(" → ") : "")
       + (a.from.length || a.to ? "；状态：" + (a.from.join("、") || "新建") + " → " + (a.to ?? "保持") : "")
       + (a.receiptReaderActionId ? "；按 " + a.idempotencyPolicy + " 核对 " + a.receiptReaderActionId : "")

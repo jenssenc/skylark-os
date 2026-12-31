@@ -49,7 +49,9 @@ export const BusinessObjectSchema = z.object({ coreId: CoreIdSchema, id: FieldId
   permissions: z.object({ read: permission, configure: permission, extendRead: permission, extendWrite: permission,
     share: permission, transfer: permission, comment: permission, moderate: permission, attach: permission }).strict(),
   extensionProfiles: z.array(z.object({ id: FieldIdSchema, label: z.string().min(1).max(80), permissions: BusinessFieldPermissionsSchema }).strict()).max(8).default([]),
-  extensions: z.boolean().default(false), comments: z.boolean().default(false), attachments: z.boolean().default(false)
+  extensions: z.boolean().default(false), comments: z.boolean().default(false), attachments: z.boolean().default(false),
+  /** 旧对象未声明时沿原 transfer 权限；新装配显式关闭后只留历史交付，不干预独立批量动作。 */
+  transfers: z.boolean().optional()
 }).strict().superRefine((object, ctx) => {
   const ids = new Set(object.fields.map(field => field.id)), groups = new Set(object.groups.map(group => group.id));
   if (ids.size !== object.fields.length || groups.size !== object.groups.length || new Set(object.actions.map(action => action.id)).size !== object.actions.length)

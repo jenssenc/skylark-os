@@ -2,10 +2,16 @@
 import { createHash } from "node:crypto";
 import type { z } from "zod";
 import { CoreScopeReferenceSchema, type CoreScopeReference } from "./lifecycle";
-import { matchesCoreScope } from "./manifest";
+import { CoreManifestSchema, matchesCoreScope, type CoreManifest } from "./manifest";
 import type { CorePrincipal, CoreServerContribution, CoreTransaction } from "./server";
 import type { CoreActionDefinitions, CoreActionDefinition, TypedCoreClientDescriptor, CoreResource } from "./resource";
 import { composeCoreResources } from "./resource";
+import { registerCoreAutomationActions, type AutomationActionInvocation, type AutomationActionOutcome,
+  type CoreAutomationAction, type CoreAutomationActionParticipant } from "./automation";
+import { parseCoreEventValues } from "./events";
+import { canonical } from "./blueprint-business";
+export * from "./resource-ai";
+export * from "./resource-collaboration";
 
 export type { CoreActionContext, CoreActionHost, CoreOperationStore };
 type Descriptor = TypedCoreClientDescriptor<CoreActionDefinition>;
@@ -124,4 +130,96 @@ export function bindCoreResource<Tx, Fact, A extends CoreActionDefinitions>(reso
       return output.success ? output.data : unavailable();
     });
   };
+}
+
+type Ready = Parameters<CoreAutomationActionParticipant["execute"]>[2];
+type OutcomeStore<Fact> = CoreOperationStore<Fact, AutomationActionOutcome>;
+export interface CoreAutomationBinding<Tx, Fact> extends Pick<CoreAutomationActionParticipant<Tx>, "withCurrentAuthority" | "prepare"> {
+  /** 在原 actionKey 下锁定的同一业务账；读取结果按本次主体和原对象复权。 */
+  original(tx: Tx, request: AutomationActionInvocation): Pick<OutcomeStore<Fact>, "read" | "project">;
+  /** 不在组装时写入。只有首次办理才在原事务核准、记录并交接。 */
+  operation(tx: Tx, request: AutomationActionInvocation, ready: Ready): {
+    intent: string;
+    store: Required<Pick<OutcomeStore<Fact>, "authorizeNew" | "record">> & Pick<OutcomeStore<Fact>, "handoff">;
+  };
+}
+
+/** 供原自动化引擎静态登记。来源复权与领取仍由引擎负责，目标 Core 提供同事务权威与原账。 */
+export function defineCoreAutomationAction<Tx extends object, Fact>(manifest: CoreManifest,
+  resource: CoreResource<CoreActionDefinitions>, selection: Pick<CoreAutomationAction, "id" | "version" | "input" | "retry">,
+  binding: CoreAutomationBinding<Tx, Fact>) {
+  const core = CoreManifestSchema.parse(manifest), { blueprint, actions } = composeCoreResources(resource);
+  const { id, version, input, retry } = selection;
+  const action = Object.hasOwn(actions, id) && actions[id];
+  if (!action || blueprint.coreId !== core.id || blueprint.version !== core.version || canonical(blueprint.scope) !== canonical(core.scope)
+    || !action.policy.entries.includes("automation") || !action.route.audiences.includes("operator")
+    || !action.policy.receiptReaderActionId || !Object.hasOwn(actions, action.policy.receiptReaderActionId)
+    || input.some(field => field.id === "operationId" || field.id === "actionKey")
+    || ![binding.withCurrentAuthority, binding.original, binding.prepare, binding.operation].every(fn => typeof fn === "function"))
+    return unavailable();
+  const coreId = core.id;
+  const definition: CoreAutomationAction = { id, version, title: action.definition.summary,
+    input: structuredClone(input), permissions: action.route.permissions, retry,
+    approval: action.policy.approvalPolicy === "none" ? "not_required" : "original_authority" };
+  const registry = registerCoreAutomationActions([{ manifest: core, contribution: {
+    coreId, implementationVersion: core.version, actions: [definition] } }]);
+  const policy = registry.resolve(coreId, id, version)!;
+  // 只在原授权回调内接受该次定位。第二次 prepare 来自引擎在执行事务内的复验。
+  type Authority = Parameters<typeof binding.withCurrentAuthority>;
+  const active = new WeakMap<Tx, { key: string; purpose: Authority[1]; ready?: string }>();
+  function identity({ actor, actionKey, executionId, ruleId, ruleVersion, ruleHash, actionVersion, attempt }: Authority[0]) {
+    if (actor.audience !== "operator" || !actor.tenantId || !actor.userId || !actionKey || !executionId || !ruleId
+      || !ruleHash || actionVersion !== version) return denied();
+    return canonical({ actor, actionKey, executionId, ruleId, ruleVersion, ruleHash, actionVersion, attempt });
+  }
+  function current(tx: Tx, request: AutomationActionInvocation) {
+    const scope = active.get(tx);
+    if (!scope || scope.key !== identity(request)) return denied();
+    return scope;
+  }
+  const preparedKey = (request: AutomationActionInvocation, { preparationHash, approvalReference }: Ready) =>
+    canonical({ request, preparationHash, approvalReference });
+  const participant: CoreAutomationActionParticipant<Tx> = {
+    coreId, actionId: id, version,
+    withCurrentAuthority(request, purpose, work) {
+      const key = identity(request);
+      return binding.withCurrentAuthority(request, purpose, async tx => {
+        if (!tx || active.has(tx)) return denied();
+        active.set(tx, { key, purpose });
+        try { return await work(tx); } finally { active.delete(tx); }
+      });
+    },
+    async prepare(tx, request) {
+      const scope = current(tx, request);
+      if (scope.purpose !== "prepare" && scope.purpose !== "execute") return denied();
+      scope.ready = undefined;
+      parseCoreEventValues(policy.input, request.input);
+      const result = await binding.prepare(tx, request);
+      if (result.state === "ready") {
+        if (policy.approval === "original_authority" && !result.approvalReference?.trim()) return denied();
+        if (scope.purpose === "execute") scope.ready = preparedKey(request, result);
+      }
+      return result;
+    },
+    async execute(tx, request, ready) {
+      const scope = current(tx, request);
+      if (scope.purpose !== "execute" || scope.ready !== preparedKey(request, ready)) return denied();
+      scope.ready = undefined;
+      const operationId = request.actionKey;
+      const original = binding.original(tx, request);
+      const { intent, store } = binding.operation(tx, request, ready);
+      return withCoreOperationReceipt<Fact, AutomationActionOutcome>(action, { operationId }, intent, {
+        read: original.read.bind(original), project: original.project.bind(original),
+        // 即使原声明无需逐笔批准，也必须复核目标业务范围和修订。
+        authorizeNew: () => store.authorizeNew(),
+        record: store.record.bind(store), handoff: store.handoff?.bind(store),
+      });
+    },
+    async readOriginalResult(tx, request) {
+      if (current(tx, request).purpose !== "read_original_result") return denied();
+      const original = await readCoreOperationReceipt(request.actionKey, binding.original(tx, request));
+      return original?.result ?? { state: "unknown", reference: null };
+    },
+  };
+  return { definition, participant: Object.freeze(participant) };
 }

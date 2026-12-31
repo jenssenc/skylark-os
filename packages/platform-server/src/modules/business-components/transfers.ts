@@ -22,6 +22,10 @@ const definitive = (error: unknown) => error instanceof BusinessComponentsError 
 
 export class BusinessTransferService<Tx> {
   constructor(private readonly business: BusinessComponentsService<Tx>, private readonly clock = () => new Date()) {}
+  private requireTransfer(context: BusinessTransaction<Tx>) {
+    if (this.business.object.transfers === false) throw new BusinessComponentsError("unavailable", "Core 未开放新导入导出");
+    context.access.require(this.business.object.permissions.transfer);
+  }
   private async summary(context: BusinessTransaction<Tx>, batch: BusinessState<Batch>) {
     const definition = await this.business.definition(context), rows = [];
     for (const { input, facts: _facts, ...row } of batch.value.rows) {
@@ -69,7 +73,7 @@ export class BusinessTransferService<Tx> {
     const parsed = ImportPreviewSchema.parse(input), file = parseTransfer(parsed.format, parsed.content);
     const fileDigest = createHash("sha256").update(file.bytes).digest("hex");
     return this.business.run(principal, async context => {
-      context.access.require(this.business.object.permissions.transfer);
+      this.requireTransfer(context);
       const definition = await this.business.definition(context), action = this.business.object.actions.find(action => action.id === parsed.actionId);
       if (definition.revision !== parsed.definitionRevision) throw new BusinessComponentsError("conflict", "字段版本已变化，请重读模板");
       if (!action || action.kind !== "create") throw new BusinessComponentsError("invalid", "导入只能使用Core声明的新增动作");
@@ -130,7 +134,7 @@ export class BusinessTransferService<Tx> {
       const batch = await this.batch(context, parsed.operationId); this.live(batch.value);
       if (batch.revision !== parsed.revision || batch.value.digest !== parsed.digest || batch.value.state !== "preview")
         throw new BusinessComponentsError("conflict", "批次或预览依据已变化，请读取原批次");
-      if (batch.value.kind === "import") context.access.require(this.business.object.permissions.transfer);
+      if (batch.value.kind === "import") this.requireTransfer(context);
       // 整批预检只读，任何依据变化均在第一次派发前拒绝；派发时还会逐行复核。
       for (const row of batch.value.rows.filter(row => row.status === "pending")) {
         await this.business.validateAction(context, row.input!);
@@ -148,7 +152,7 @@ export class BusinessTransferService<Tx> {
       const claim = await this.business.run(principal, async context => {
         const batch = await this.batch(context, id); this.live(batch.value);
         if (batch.value.state !== "running" || batch.value.rows.some(row => row.status === "submitting" || row.status === "unknown")) return undefined;
-        if (batch.value.kind === "import") context.access.require(this.business.object.permissions.transfer);
+        if (batch.value.kind === "import") this.requireTransfer(context);
         const row = batch.value.rows.find(row => row.status === "pending");
         if (!row) { await context.store.put("batch", { id, ownerId: batch.ownerId, expectedRevision: batch.revision, value: { ...batch.value, state: "complete" } }); return undefined; }
         const rows = batch.value.rows.map(value => value.row === row.row ? { ...value, status: "submitting" as const } : value);
@@ -162,7 +166,7 @@ export class BusinessTransferService<Tx> {
           const batch = await this.batch(context, id), row = batch.value.rows.find(row => row.operationId === claim.operationId);
           if (!row || row.status !== "submitting" || !row.input) throw new BusinessComponentsError("conflict", "原行占用已变化");
           // 占用与业务写入是两次事务；领取期间撤回导入权限后，当前Native不能继承旧准入。
-          if (batch.value.kind === "import") context.access.require(this.business.object.permissions.transfer);
+          if (batch.value.kind === "import") this.requireTransfer(context);
           const receipt = await this.business.apply(context, row.input);
           const rows = batch.value.rows.map(value => value.row === row.row ? { ...value, objectId: receipt.record?.id ?? value.objectId, status: "succeeded" as const } : value);
           await context.store.put("batch", { id, ownerId: batch.ownerId, expectedRevision: batch.revision, value: { ...batch.value, rows } });
@@ -206,7 +210,7 @@ export class BusinessTransferService<Tx> {
   }
   template(principal: CorePrincipal, format: "csv" | "xlsx") {
     return this.business.run(principal, async context => {
-      context.access.require(this.business.object.permissions.transfer);
+      this.requireTransfer(context);
       const definition = await this.business.definition(context), fields = definition.fields.filter(field => definition.write.has(field.id));
       const rows = [fields.map(field => field.id)];
       return { filename: `template.${format}`, definitionRevision: definition.revision, fields,
@@ -217,7 +221,7 @@ export class BusinessTransferService<Tx> {
     const parsed = z.object({ operationId: BusinessIdSchema, query: BusinessQuerySchema,
       selected: z.array(BusinessIdSchema).min(1).max(BUSINESS_LIMITS.exportRows).optional() }).strict().parse(input);
     return this.business.run(principal, async context => {
-      context.access.require(this.business.object.permissions.transfer);
+      this.requireTransfer(context);
       const definition = await this.business.definition(context), columns = parsed.query.columns ?? this.business.object.defaultColumns;
       this.business.validateQuery({ ...parsed.query, columns }, definition, definition.export);
       const previous = await context.store.get<ExportState>("export", parsed.operationId);

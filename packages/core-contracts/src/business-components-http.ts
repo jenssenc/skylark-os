@@ -1,6 +1,7 @@
 /** 构件HTTP的同源schema/政策/OpenAPI声明，不加载服务器或执行动作。 */
 import { z } from "zod";
 import { CoreHttpContributionSchema } from "./http";
+import { CoreManifestSchema, corePermissionCode, type CoreManifest } from "./manifest";
 import { coreOpenApiSchema } from "./schema";
 import type { CoreOpenApiContribution } from "./openapi";
 import { ActionInputSchema, BatchConfirmationSchema, BulkPreviewSchema, BusinessCommentSchema, BusinessIdSchema, BusinessQuerySchema, BusinessRevisionSchema, BusinessViewSchema, ExtensionDefinitionSchema, ImportPreviewSchema, BusinessValuesSchema, BusinessFieldSchema, BusinessObjectSchema, BusinessRecordSchema, RowOutcomeSchema, type BusinessObject } from "./business-components";
@@ -106,13 +107,27 @@ export function businessCommentInput(object: Pick<BusinessObject, "comments">) {
   return object.comments ? declarations["save-comment"].input : declarations["save-comment"].input.extend({ deleted: z.literal(true) });
 }
 /** 能力关闭阻止新写入，保留原结果、历史和文件善后入口；不授予绕过当前ACL的恢复权。 */
-export function businessHttpOperations(object: Pick<BusinessObject, "comments" | "attachments">): Partial<Record<keyof typeof BUSINESS_HTTP,
+export function businessHttpOperations(object: Pick<BusinessObject, "comments" | "attachments" | "transfers"> & { extensions?: boolean }): Partial<Record<keyof typeof BUSINESS_HTTP,
   { summary: string; input: z.ZodTypeAny; output: z.ZodTypeAny; receipt?: true }>> {
   return Object.fromEntries(Object.entries(BUSINESS_HTTP)
     .filter(([id]) => id !== "create-upload" || object.attachments)
+    .filter(([id]) => object.extensions !== false || !["preview-definition", "save-definition"].includes(id))
+    .filter(([id]) => object.transfers !== false || !["import-template", "preview-import", "create-export"].includes(id))
     .map(([id, route]) => [id, id === "save-comment" ? { ...route, input: businessCommentInput(object),
       summary: object.comments ? route.summary : "仅删除已有评论并保留审计历史" } : route]));
 }
+/** 新对象显式选装；HTTP、OpenAPI 和业务服务使用同一个定义，不从页面或权限名猜测开关。 */
+export function defineCoreBusinessComponents(manifest: CoreManifest, value: z.input<typeof BusinessObjectSchema> & { transfers: boolean }) {
+  const core = CoreManifestSchema.parse(manifest), object = BusinessObjectSchema.parse(value);
+  if (core.id !== object.coreId || core.version !== object.version || object.transfers === undefined)
+    throw new Error("请明确同版业务对象的导入导出选项");
+  const allowed = new Set(core.permissions.map(permission => corePermissionCode(core.id, permission)));
+  const required = [...Object.values(object.permissions), ...object.actions.map(a => a.permission),
+    ...[...object.fields, ...object.extensionProfiles].flatMap(field => Object.values(field.permissions))];
+  if (required.some(permission => !allowed.has(permission))) throw new Error("业务对象必须使用原清单登记的权限");
+  return { object, http: createBusinessHttpContribution(object), openapi: createBusinessOpenApi(object) };
+}
+
 export function createBusinessHttpContribution(object: BusinessObject) {
   const [, resource, action] = object.permissions.read.split(":");
   return CoreHttpContributionSchema.parse({ coreId: object.coreId, implementationVersion: object.version,
