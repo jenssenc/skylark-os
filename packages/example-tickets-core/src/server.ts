@@ -12,6 +12,7 @@ export interface TicketsScopeAuthority {
   /** 原业务数据所有者读取移除依赖；未提供时保持宿主的缺检查器拒绝。 */
   assessRemoval?: CoreServerContribution["assessRemoval"];
   readMemberFirstResult?: CoreServerContribution["readMemberFirstResult"];
+  readMemberHandoff?: CoreServerContribution["readMemberHandoff"];
 }
 
 export function createTicketsServer(authority: TicketsScopeAuthority): CoreServerContribution {
@@ -34,6 +35,7 @@ export function createTicketsServer(authority: TicketsScopeAuthority): CoreServe
         : { status: "unavailable", code: "tickets_data_version", message: "工单绑定或数据版本不符合当前实现" };
     },
     ...(authority.assessRemoval ? { assessRemoval: authority.assessRemoval.bind(authority) } : {}),
-    ...(authority.readMemberFirstResult ? { readMemberFirstResult: authority.readMemberFirstResult.bind(authority) } : {})
+    ...(authority.readMemberFirstResult ? { readMemberFirstResult: authority.readMemberFirstResult.bind(authority) } : {}),
+    ...(authority.readMemberHandoff ? { readMemberHandoff: authority.readMemberHandoff.bind(authority) } : {})
   };
 }

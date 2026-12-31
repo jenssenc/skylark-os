@@ -8,14 +8,14 @@ import type { PlatformCoreTransaction, PlatformCoreUsers } from "./ports";
 import type { PlatformCoreAccess } from "./platform-core-access";
 
 type Reader = Pick<CoreHostSqlTransaction, "$queryRaw">;
-const active = new WeakMap<CoreMemberHandoffRequest, Reader>();
+const active = new WeakMap<CoreMemberHandoffRequest, { transaction: Reader; permissions: readonly string[] }>();
 
 /** 只向当前原回调开放有限读口；请求复制、回调结束或换事务均不能重用句柄。 */
 export function defineMemberHandoffReader(coreId: string,
-  read: (transaction: Reader, request: CoreMemberHandoffRequest) => Promise<CoreMemberHandoffResult>) {
+  read: (transaction: Reader, request: CoreMemberHandoffRequest, permissions: readonly string[]) => Promise<CoreMemberHandoffResult>) {
   return async (request: CoreMemberHandoffRequest): Promise<CoreMemberHandoffResult> => {
-    const transaction = active.get(request);
-    return transaction && request.binding.coreId === coreId ? read(transaction, request)
+    const current = active.get(request);
+    return current && request.binding.coreId === coreId ? read(current.transaction, request, current.permissions)
       : { status: "unavailable", reason: "source_unavailable" };
   };
 }
@@ -44,7 +44,9 @@ export async function readMemberHandoff<Tx extends PlatformCoreTransaction>(inpu
   // 目标已经停用或撤回分配也可能留下责任，不能以其旧授权代替当前经办人的读取资格。
   const validMember = (member?: SystemUserRow): member is SystemUserRow => Boolean(member && member.id === memberId
     && member.tenantId === operator.tenantId && !member.isSaasAdmin);
-  const member = await users.findUserById(memberId, transaction);
+  const currentMember = () => users.findManagedMember
+    ? users.findManagedMember(transaction, memberId, operator.tenantId) : users.findUserById(memberId, transaction);
+  const member = await currentMember();
   if (!validMember(member)) return observed({ status: "restricted" });
   const memberState = (value: SystemUserRow) => JSON.stringify([value.id, value.tenantId, value.isActive,
     value.isSaasAdmin, value.dataScope, value.organizationId, [...value.permissions].sort()]);
@@ -61,10 +63,12 @@ export async function readMemberHandoff<Tx extends PlatformCoreTransaction>(inpu
     if (!active.has(request)) throw new Error("原成员交接读取已结束");
     return transaction.$queryRaw(query, ...values);
   } };
-  active.set(request, Object.freeze(reader));
+  // 权限取原管理事务已锁定的当前操作者，不借请求起始快照或目标成员权限。
+  // 外层在交付前复核同一主体和权限修订；第三个参数不改变旧二参数回调的用法。
+  active.set(request, { transaction: Object.freeze(reader), permissions: Object.freeze([...operator.permissions]) });
   try {
     const parsed = CoreMemberHandoffResultSchema.safeParse(await registration.server.readMemberHandoff(request));
-    const current = await users.findUserById(memberId, transaction);
+    const current = await currentMember();
     if (!validMember(current) || memberState(current) !== originalMember) return unavailable("revision_changed");
     await access.requireMemberRead(transaction, operator, coreId);
     if (container) await input.authorizeContainer!(transaction, operator, scope);

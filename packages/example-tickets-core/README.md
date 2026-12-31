@@ -56,6 +56,14 @@
 
 使用平台公共身份的宿主可从 `@rental-os/example-tickets-core/platform-host` 导入 `composeTicketsPlatformHost`，传真实数据库、当前公共账号、Core部署可用性、统一订阅和同事务审计。SQL宿主同时供给 `deploymentForTransaction(tx)`，使范围、业务与受派成员校验复用当前授权事务；单工单和Rental组合共用这个适配。它保留当前角色 / Core / 成员 / 对象 / 原收据核验，Core作者不复制原API源码。[实际标准适配](src/platform-host.ts)
 
+### 成员遗留工单与原改派
+
+同一平台适配已登记 `readMemberHandoff`。原成员管理页通过 `readMemberAssignment` 的 `handoff` 读取目标成员仍受派的待处理、处理中工单；管理事务以 `defineMemberHandoffReader` 交付有限只读连接和已锁定的当前管理员权限。管理员仍须工单 `read` 权，`read.all` 只扩大到本租户；否则继续按本人创建或受派的原可见范围筛选。目标成员停用或分配撤回不会清除责任，`createdBy` 不作为责任归属。读取只投影原对象号、修订、责任人和获权标题，不返回描述、个人材料或操作凭据，不写工单、收据或审计。[原事务读口](../platform-core-host/src/member-handoff.ts) · [工单读取](src/postgres.ts)
+
+待处理且当前管理员有 `assign` 权时标为可经原流程改派；缺改派权保留人工核实，处理中工单沿原规则不可改派。每项只定位已登记的 `detail` 页，接收资格、原修订和当前权限在原 `assign` 办理事务重新核定。接收人须为本租户当前获分配且可使用该 Core 的成员，查看或点击不授予对象权，也不继承旧批准。已关闭工单和仅由目标成员创建、实际受派他人的工单不计其未结责任。此参加者最多投影公共上限内的普通工单受派责任，始终标部分覆盖：它不代替选装 AI 的批准、委托和原未决操作来源，不能据空页、管理员 `read.all` 或关闭全部工单断言整个 Core 的人员责任已经核清。
+
+办理仍使用原页、`TICKETS_HTTP.assign` 和原同事务收据；失应答只以原 `operationId` 调用 `TICKETS_HTTP.receipt` 核回，不能换人或换号重发。原发起者在当前读权下核本人收据，接收人另以自己的读权读当前工单；停用账号不能借原收据恢复访问。没有接收人或业务不支持改派时保留原归属，由获权管理者沿原详情追办，账号紧急停用不必等待交接。
+
 本Core的业务权限由同一清单生成，包含分类动作的精确 `categorize` 权限。部署者通过[显式权限登记命令](../../apps/example-tickets-api/README.md)写入公共权限目录，原角色接口即可选择这些精确权限；登记不分配角色或Core。Core作者只维护清单，不另外手写Permission Seed或让页面自行注册权限。
 
 PostgreSQL入口单独从 `@rental-os/example-tickets-core/postgres` 导入 `createPostgresTicketsExecution(client, authority)`，接受实际Prisma交互事务的窄接口。适配只依赖Prisma5的SQL模板/Runtime，不要求生成Rental模型；SQL值全部参数化，查询和写入都含租户条件。`authority.authorize`和`authority.audit`是必须由宿主提供的真实适配，前者取得人员/授权锁并返回受权范围，后者沿原平台审计写同一事务。

@@ -16,7 +16,7 @@ Core 在原 `CoreServerContribution` 选装 `readMemberFirstResult`，使用本�
 
 原 `readMemberAssignment` 读取可携带 `handoff: { version, container? }`，与 `preview`、`firstResult` 分开调用。[公共合同](../core-contracts/src/member-handoff.ts)只接受原事项、修订、责任人、处理类别及本 Core 登记页面定位；不提供通用改派命令。旧宿主或没有参加者的 Core 不会被推定为空清单，原分配、授予收据和紧急停用入口仍可独立使用。
 
-Core 在 `CoreServerContribution` 选装 `readMemberHandoff`，从本包原 `platform-core-management-reads` 出口使用 [defineMemberHandoffReader](src/member-handoff.ts) 接同一次管理事务的有限读取口。请求中的主体始终是当前管理员。宿主核原管理员会话、完整成员管理及企业设置权限、管理员自己的 Core 使用权、准确实现版本、原绑定和可读数据版本；停用或已撤回分配的目标成员仍可有遗留责任。容器范围必须符合清单，并由原 `authorizeContainer` 在同一事务核权；缺容器依据不借管理员当前空间补齐。返回前再核管理员权限、目标成员、Core 授权及绑定。复制请求、结束回调后重放不能取得原事务。
+Core 在 `CoreServerContribution` 选装 `readMemberHandoff`，从本包原 `platform-core-management-reads` 出口使用 [defineMemberHandoffReader](src/member-handoff.ts) 接同一次管理事务的有限读取口。回调第三个参数为该事务已锁定的当前管理员权限，只供 Core 继续按原业务规则收紧读取，不从客户端、请求起始权限或目标成员补权；原二参数回调继续兼容。请求中的主体始终是当前管理员。宿主核原管理员会话、完整成员管理及企业设置权限、管理员自己的 Core 使用权、准确实现版本、原绑定和可读数据版本；停用或已撤回分配的目标成员仍可有遗留责任。容器范围必须符合清单，并由原 `authorizeContainer` 在同一事务核权；缺容器依据不借管理员当前空间补齐。返回前再核管理员权限、目标成员、Core 授权及绑定。复制请求、结束回调后重放不能取得原事务。
 
 参加者继续沿本 Core 原服务逐项核当前管理员的对象／字段读权、原责任与业务修订，并明确本次范围是完整还是部分覆盖。平台不按表名、状态或模板推断类别，不由名单重建批准或操作键。超过本次 200 条投影上限时应保留部分覆盖并由原业务入口继续核实；缺来源、读取受限与合法空集合分别返回。结果未明项只能提供原操作核对或人工核实，不能以新成员身份重做。个人草稿、私聊、签名、令牌、个人记忆不进入该清单。
 

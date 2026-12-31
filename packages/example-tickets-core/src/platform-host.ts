@@ -9,14 +9,13 @@ import { createPostgresCoreDeploymentAdmission } from "@rental-os/core-host/post
 import { TicketsService, type TicketExecutionRequest } from "./service";
 import { TicketError, TICKETS_CORE_ID, TICKETS_DATA_READABLE } from "./contracts";
 import { createTicketsServer } from "./server";
-import { createPostgresTicketsExecution, readFirstTicketResult, readTicketsRemoval } from "./postgres";
+import { createPostgresTicketsExecution, readFirstTicketResult, readTicketsMemberHandoff, readTicketsRemoval } from "./postgres";
 import { PlatformPrincipalAuthority } from "@rental-os/platform-server/principal";
 import { getRequestIdentity } from "@rental-os/platform-server/request-identity";
-import { defineMemberFirstResultReader, PlatformCoreAccess, type PlatformCoreBusinessAudit, type PlatformCoreTransaction, type PlatformCoreUsers, type PlatformCoreTermPolicy } from "@rental-os/platform-core-host";
+import { defineMemberFirstResultReader, defineMemberHandoffReader, PlatformCoreAccess, type PlatformCoreBusinessAudit, type PlatformCoreTransaction, type PlatformCoreUsers, type PlatformCoreTermPolicy } from "@rental-os/platform-core-host";
 import type { CoreHostSqlClient } from "@rental-os/core-host/postgres";
-import type { SystemUserRow } from "@rental-os/platform-contracts";
 
-const hasPermission = (user: SystemUserRow, action: string) => user.permissions.includes("*")
+const hasPermission = (user: { readonly permissions: readonly string[] }, action: string) => user.permissions.includes("*")
   || user.permissions.includes(`${TICKETS_CORE_ID}:ticket:${action}`);
 
 /** 只复用本Native已持有的原主体锁句柄。每次获取和交付仍由原租约重新读会话与权限；
@@ -140,6 +139,14 @@ export function composeTicketsPlatformHost<Tx extends PlatformCoreTransaction>(i
     readMemberFirstResult: defineMemberFirstResultReader(TICKETS_CORE_ID, (transaction, request) => {
       if (!request.memberPermissions.includes(`${TICKETS_CORE_ID}:ticket:read`)) return Promise.resolve("restricted");
       return readFirstTicketResult(transaction, request.binding.tenantId, request.memberId);
+    }),
+    readMemberHandoff: defineMemberHandoffReader(TICKETS_CORE_ID, (transaction, request, permissions) => {
+      const operator = { permissions };
+      if (request.principal.audience !== "operator" || request.principal.tenantId !== request.binding.tenantId
+        || request.binding.container || !hasPermission(operator, "read")) return Promise.resolve({ status: "restricted" });
+      return readTicketsMemberHandoff(transaction, request.binding.tenantId, request.memberId, {
+        userId: request.principal.subjectId, readAll: hasPermission(operator, "read.all"), canAssign: hasPermission(operator, "assign")
+      });
     }),
     assessRemoval: tenantId => readTicketsRemoval(input.database, tenantId) }) };
 }

@@ -4,8 +4,9 @@
  */
 import { createHash } from "node:crypto";
 import { empty, join, sqltag as sql, type Sql } from "@prisma/client/runtime/library";
-import type { CoreMemberFirstResult, CorePhysicalDataObservation, CoreRemovalAssessment } from "@rental-os/core-contracts";
-import { TicketError, TicketIdSchema, TicketSchema, TicketPageSchema, TicketStatusCountsSchema, TICKETS_DATA_VERSION,
+import { CORE_MEMBER_HANDOFF_MAX_ITEMS, type CoreMemberFirstResult, type CoreMemberHandoffResult,
+  type CorePhysicalDataObservation, type CoreRemovalAssessment } from "@rental-os/core-contracts";
+import { TicketError, TicketIdSchema, TicketSchema, TicketPageSchema, TicketStatusCountsSchema, TICKETS_CORE_ID, TICKETS_DATA_VERSION,
   type ListTickets, type Ticket, type TicketPage, type TicketPageQuery, type TicketStatusCounts } from "./contracts";
 import type { TicketAccess, TicketExecution, TicketExecutionRequest, TicketRepository, TicketStoredReceipt } from "./service";
 import { matchesTicketCreation } from "./service";
@@ -42,6 +43,29 @@ export async function readFirstTicketResult(tx: Pick<TicketsSqlTransaction, "$qu
   if (rows.length !== 1 || !original.success || !operationId || !fingerprint || actorId !== userId
     || row.tenantId !== tenantId || row.createdBy !== userId) return "unavailable";
   return matchesTicketCreation(ticket(row), { operationId, actorId, fingerprint, ticket: original.data }) ? "verified" : "unavailable";
+}
+
+/** 原管理员只读目标成员仍受派的未结工单。创建者不是责任人，停用不改变归属。
+ * 范围沿普通工单读取，改派适用性沿原 assign；清单不取得写权或推定业务已交接。 */
+export async function readTicketsMemberHandoff(tx: Pick<TicketsSqlTransaction, "$queryRaw">,
+  tenantId: string, memberId: string, viewer: Pick<TicketAccess, "userId" | "readAll" | "canAssign">): Promise<CoreMemberHandoffResult> {
+  type Row = Pick<TicketRow, "id" | "tenantId" | "assigneeId" | "state" | "revision" | "subject">;
+  const rows = await tx.$queryRaw<Row[]>(sql`SELECT id, tenant_id AS "tenantId", assignee_id AS "assigneeId", state, revision, subject
+    FROM example_tickets WHERE tenant_id = ${tenantId} AND assignee_id = ${memberId} AND state IN ('open', 'in_progress')
+      ${viewer.readAll ? empty : sql`AND (created_by = ${viewer.userId} OR assignee_id = ${viewer.userId})`}
+    ORDER BY created_at, id LIMIT ${CORE_MEMBER_HANDOFF_MAX_ITEMS}`);
+  const items = rows.map(row => {
+    const id = TicketIdSchema.parse(row.id), revision = TicketSchema.shape.revision.parse(Number(row.revision));
+    if (row.tenantId !== tenantId || row.assigneeId !== memberId || !["open", "in_progress"].includes(row.state))
+      throw new TicketError("denied", "原工单交接事项不属于当前租户、成员或未结范围");
+    return { reference: { tenantId, coreId: TICKETS_CORE_ID, objectType: "ticket", objectId: id, revision: String(revision) },
+      ownerId: memberId, summary: TicketSchema.shape.subject.parse(row.subject), kind: "pending_work" as const,
+      handling: row.state === "in_progress" ? "nontransferable" as const : viewer.canAssign ? "reassignable" as const : "manual_review" as const,
+      target: { pageId: "detail", params: { ticketId: id } } };
+  });
+  // 本参加者只核工单受派责任，未覆盖选装AI的批准、委托及未决操作。
+  // 即使当前可见工单为空，也不能由此断言整个Core的人员责任已经核清。
+  return { status: "available", coverage: "partial", items };
 }
 
 class PostgresTicketRepository implements TicketRepository {
