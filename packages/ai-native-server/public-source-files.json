@@ -9,6 +9,7 @@
     "public-source-entries.json",
     "public-source-files.json",
     "src/approval-persistence.ts",
+    "src/collaboration-configuration.ts",
     "src/collaboration-plan.ts",
     "src/collaboration-persistence.ts",
     "src/collaboration-sources.ts",

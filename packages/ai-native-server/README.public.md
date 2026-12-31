@@ -161,6 +161,27 @@ const taskOutcome = createPublicAiTaskRunnerOutcomePort(transitions, tasks);
 
 `collaboration-policy` 校验有限并发、期限、纯读重试、角色配额、上下文/输出、模型总额与专业份额，并把创建时政策保存在协作根。`createPublicAiCollaborationBudgets` 从该原快照绑定两类原账参加者；补充分析与同角色首节点共用角色额度。`collaboration-settings` 的读/保存/停用沿原租户配置主体参加者办理，宿主须检查真实路由和工具登记；未提供这些检查不可启用。默认单 Agent，显式多 Agent仍须当前原权限。管理页面和 HTTP 按宿主选装。
 
+公开协作配置从 `@rental-os/ai-native-server/collaboration-configuration` 导入 `createInstalledAiCollaborationConfigurationAuthority`，将结果静态传给原宿主的 `collaborationConfiguration` 选项，管理和成员 HTTP／OpenAPI 复用 `@rental-os/core-contracts/ai/collaboration-configuration` 的同版合同。
+
+```ts
+const collaborationConfiguration = createInstalledAiCollaborationConfigurationAuthority({
+  bindings: installedBindings,
+  settings: originalSettingsDependencies,
+  context: currentTenantConfigurationContext,
+  members: {
+    withRead: withOriginalMemberRead,
+    readCollaborationRoleRestrictions: (tx, reference, nodeId) =>
+      hostAiConfiguration.readCollaborationRoleRestrictions(tx, reference, nodeId),
+  },
+});
+```
+
+`installedBindings` 来自服务端 `bindAiCollaborationTemplate` 的完整引用（含摘要）；`originalSettingsDependencies` 沿 `createInstalledAiCollaborationSettings` 原参数，不含 `binding`，复用原身份参加者、配置授权、登记检查和时钟。`context()` 只取当前服务端租户/经办人。公开限制不含路由；保存所需路线来自原 settings 的当前已核文本路线，不生成默认政策。
+
+`withOriginalMemberRead(coreId, work)` 必须沿宿主已有只读 Native 核该 Core 的当前成员与范围，并将同一 `tx` 和原 `principalOn` 权威传给 `work`，返回前复权。原 `readInstalledAiCollaborationForMemberOn` 在该 Native 核本人分配与节点原技能配置修订，适配不重复查询角色或另开事务。成员只看获权模板和节点的白名单，名单、路线和内部政策不外传；`executionGranted: false` 不授执行权，原 Task 和业务权限保持独立。
+
+管理 `read` 缺原操作号或原凭据时返回 `unavailable`；`change` 核同号原结果与可编辑字段，异载拒绝。失应答只用 `readOperation({reference, operationId})` 核原号，不能换号补存。停用、升级或路线撤下不妨碍原主体按当前读权核原收据，不以当前版本重建旧政策。未选装 AI 的宿主不必引用此包，旧首期配置入口保持原语义。
+
 协作派发登记、获批待办从等待恢复和 `collaboration-persistence.claimDispatch` 都在原 scope 和协作根锁下核对并发。等待人工时释放空闲槽，未决步骤、可能生效的动作和外部待核占用沿原证据处理。新分析只接受未开始的原首轮。执行获批待办时还须核对当前审批版本、原动作指纹及未执行的待办步骤。续签和恢复都沿用原任务、操作键和余额。启动证据、资源占用或结果待核时，先核原账。`bindPublicAiCollaborationDispatchAuthority` 返回的领取权威只在原绑定内有效。
 
 `reconcileApprovedWait` 仅供原负责人核对进程中断的待办。以原任务、运行、审批修订和摘要定位，核对原分析、未启动的步骤及原账。恢复等待、回收过期租约和推进围栏在同一事务内完成，恢复后仍须单独确认执行。

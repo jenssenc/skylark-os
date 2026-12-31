@@ -167,6 +167,27 @@
 
 首期续租模板仍用 `createPublicAiCollaborationPersistence` 和 `createPublicAiCollaborationWorker`。通用模板先由宿主从当前 Core 登记目录调用 `bindAiCollaborationTemplate(registrations, reference)`，将同一 `binding` 传入 `createInstalledAiCollaborationSettings`、`createInstalledAiCollaborationPersistence` 和 `createInstalledAiCollaborationWorker`。角色、依赖和补充次数来自固定版本，命令只提交所选岗位和代次。原政策快照保留完整用途，委托按模板引用和用途核对。
 
+选装宿主用 [collaboration-configuration](src/collaboration-configuration.ts) 的 `createInstalledAiCollaborationConfigurationAuthority` 连接公开 `CoreAiCollaborationConfigurationAuthority`，再静态传给原宿主的 `collaborationConfiguration` 选项。`bindings` 是上述服务端原绑定；`settings` 复用原配置权威除 `binding` 外的参数，`context()` 只取服务端当前租户与经办人。不接浏览器自报模板、身份、用途或模型路由。
+
+```ts
+import { createInstalledAiCollaborationConfigurationAuthority } from '@rental-os/ai-native-server/collaboration-configuration';
+
+const collaborationConfiguration = createInstalledAiCollaborationConfigurationAuthority({
+  bindings: installedBindings,
+  settings: originalSettingsDependencies,
+  context: currentTenantConfigurationContext,
+  members: {
+    withRead: withOriginalMemberRead,
+    readCollaborationRoleRestrictions: (tx, reference, nodeId) =>
+      hostAiConfiguration.readCollaborationRoleRestrictions(tx, reference, nodeId),
+  },
+});
+```
+
+这些参数均须由宿主原装配提供。`withOriginalMemberRead(coreId, work)` 沿既有成员只读 Native 核该 Core 的当前主体和范围，把同一 `tx` 与原 `principalOn` 权威交给 `work`，返回前复权，不领取 Task 或执行租约。`readInstalledAiCollaborationForMemberOn` 在该 Native 内核本人分配与节点原技能限制，适配不重复查询角色。配置管理权和成员读权分开：成员结果没有分配名单或模型路由，`executionGranted` 恒为 `false`，当前办理仍须原 Task、批准与业务复权。
+
+公开 `read` 仅在原配置行与原修订收据一致、存在可信原操作号时返回 `recorded`；旧配置无原号返回 `unavailable`。`change` 首先核同号原结果，异载拒绝，失应答后调用 `readOperation({reference, operationId})`，不能换号补存。后者独立于当前安装与模型路由，仅凭原主体的当前读权核回，停用或升级不重建原政策。普通包与未选装宿主无需依赖本适配。
+
 在领取回调的原 Task 事务中用 `work.resolveExecutionPlanOn(tx, plans, metadata, run, expected?)` 读取岗位的执行版本。前台使用 `collaboration.resolveExecutionPlanOn(tx, claim, plans, metadata, run, expected?)`。`plans` 取同库、同一严格事务边界的 `createPublicAiTaskRunnerResources` 原仓储。持有者须同时持有本次领取和原执行租约；`expected` 是上次读到的 `version`。返回的 `dispatchPlanRevision` 是首次派发的协作修订，`collaborationPlanRevision` 是本次领取的协作修订，`version` 来自该 Task 当前生效的 Run。改稿后旧版本不能授权新工作，原账恢复仍按原键。
 
 通用模板的持久层和后台领取器使用同一套 `sources`。每个岗位按 Core、角色、版本与摘要登记 `participants`，在当前事务读回服务端冻结的 `aiCollaborationSourceManifest`，逐项复核原对象、字段、用途及依赖成果。计划节点只存清单的 `inputRevision` 和摘要 `inputHash`。等上游时用 `pendingAiCollaborationInput(plan, node)`，待成果就绪后按新计划修订冻结接收输入；等待标记不能领取。已派发节点保留原输入和计划版本。未选择的可选依赖列入 `missing`，必要依赖缺失则停止。

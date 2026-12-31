@@ -7,6 +7,7 @@
   "description": "Zelo 公共 AI 配置、Task、Gateway 单账、审批、知识、正文保留与原结果观察",
   "files": ["dist", "README.md", "LICENSE"],
   "exports": {
+    "./collaboration-configuration": { "types": "./dist/collaboration-configuration.d.ts", "default": "./dist/collaboration-configuration.js" },
     "./collaboration-settings": { "types": "./dist/collaboration-settings.d.ts", "default": "./dist/collaboration-settings.js" },
     "./collaboration-policy": { "types": "./dist/collaboration-policy.d.ts", "default": "./dist/collaboration-policy.js" },
     "./collaboration-model-budget": { "types": "./dist/collaboration-model-budget.d.ts", "default": "./dist/collaboration-model-budget.js" },
@@ -53,6 +54,7 @@
     "./delegation": { "types": "./dist/delegation.d.ts", "default": "./dist/delegation.js" }
   },
   "typesVersions": { "*": {
+    "collaboration-configuration": ["dist/collaboration-configuration.d.ts"],
     "collaboration-settings": ["dist/collaboration-settings.d.ts"],
     "collaboration-policy": ["dist/collaboration-policy.d.ts"],
     "collaboration-model-budget": ["dist/collaboration-model-budget.d.ts"],
