@@ -14,22 +14,27 @@ import { createDelegatedRunHost, createDelegatedRunWorker, createDelegationManda
   type DelegationMandateServicePorts } from "@rental-os/ai-native-server/delegation";
 import type { RentalHostAssembly } from "@rental-os/rental-api/assembly";
 import type { RentalHostCoreContext } from "@rental-os/rental-api/additional-cores";
+import { bindJobHistory, type DelegatedJobHistory } from "./delegated-job-history";
 
 type Tx = Parameters<DelegatedRunPorts["authorizeIn"]>[0];
 type Host = Pick<RentalHostAssembly, "catalogue" | "coreReadSources" | "rental" | "additionalCores">;
 type Native = Pick<DelegatedRunPorts, "db" | "transactions">;
-type Source = Pick<DelegatedRunPorts, "authorizeIn" | "canReadRunIn">
+type Source = Pick<DelegatedRunPorts, "canReadRunIn"> & Partial<Pick<DelegatedRunPorts, "authorizeIn">>
   & Pick<DelegationMandateServicePorts<Tx>, "authority" | "budgetUsage"> & {
     /** 业务端按原事件时间及原键定位尚未登记的首项，复核因果链、来源和重放截止。 */
     events?: {
       nextIn(tx: Tx, mandate: Readonly<Mandate>): Promise<Trigger | null>;
       verifyIn(tx: Tx, mandate: Readonly<Mandate>, trigger: Readonly<Trigger>): Promise<Date | null>;
     };
-    worker(mandates: DelegatedRunPorts["mandates"]): DelegatedWorkerPorts;
+    worker?(mandates: DelegatedRunPorts["mandates"]): DelegatedWorkerPorts;
   };
 export interface DelegatedJobSelection {
   readonly preset: CoreAiPresetReference;
   readonly scene: DelegatedRunPorts["scene"];
+  /** 既有作业沿用原选择；新增核对入口默认只读，兼办时必须显式选 run。 */
+  readonly mode?: "history" | "run";
+  /** 原成员读取与 Worker 分开装配。不得从浏览器参数拼装主体。 */
+  readonly history?: DelegatedJobHistory;
   /** 静态参加者。不得缓存成员、对象授权或引用 HTTP 会话。 */
   connect(context: Native & { tenantId: string; host: Host }): Source;
 }
@@ -71,8 +76,7 @@ function scheduled(m: Mandate, now: Date): Trigger[] {
   });
 }
 
-async function consume(native: Native, host: Host, route: DelegatedJobSelection, seen: Mandate, needsApproval: boolean,
-  signal: AbortSignal, after: string, remember: (taskId: string) => void) {
+function openJob(native: Native, host: Host, route: DelegatedJobSelection, seen: Mandate, signal: AbortSignal) {
   const { tenantId, mandateId } = seen, { db } = native, { scene } = route;
   const clock = () => new Date();
   const current = async (tx: Tx) => {
@@ -85,10 +89,8 @@ async function consume(native: Native, host: Host, route: DelegatedJobSelection,
   const unit = { tenantId, withTransaction: <T>(work: (tx: Tx) => Promise<T>) => db.$transaction(work, serial) };
   const store = createPrismaDelegationMandateStore<Tx>(unit);
   const source = route.connect({ ...native, host, tenantId });
-  if (!source || typeof source.authorizeIn !== "function" || typeof source.canReadRunIn !== "function"
-    || typeof source.authority?.verifyLivePrincipalIn !== "function" || typeof source.authority.verifyOriginalReceiptReadIn !== "function"
-    || typeof source.budgetUsage?.readPeriodUsageIn !== "function" || typeof source.worker !== "function"
-    || seen.triggerAllowlist[0].kind === "domain_event" && (!source.events?.nextIn || !source.events.verifyIn)) throw unavailable();
+  if (typeof source?.canReadRunIn !== "function" || typeof source.authority?.verifyOriginalReceiptReadIn !== "function")
+    throw unavailable();
   const mandates = createDelegationMandateService({ store, authority: source.authority, budgetUsage: source.budgetUsage,
     clock: () => clock().toISOString() });
   const same = (m: Mandate) => hash(m) === hash(seen);
@@ -143,11 +145,22 @@ async function consume(native: Native, host: Host, route: DelegatedJobSelection,
   } });
   const ports: DelegatedRunPorts = { ...native, mandates, store: wakeups, clock, scene,
     async authorizeIn(tx, request) {
-      if (!same(request.mandate)) return null;
+      if (!source.authorizeIn || !same(request.mandate)) return null;
       await current(tx);
       return source.authorizeIn(tx, request);
     },
     canReadRunIn: source.canReadRunIn.bind(source) };
+  return { unit, source, ports, reopen, wakeups, mandates };
+}
+
+async function consume(native: Native, host: Host, route: DelegatedJobSelection, seen: Mandate, needsApproval: boolean,
+  signal: AbortSignal, after: string, remember: (taskId: string) => void) {
+  const { tenantId, mandateId } = seen, { scene } = route;
+  const { unit, source, ports, reopen, wakeups, mandates } = openJob(native, host, route, seen, signal);
+  const { clock } = ports;
+  if (typeof source.authorizeIn !== "function" || typeof source.authority.verifyLivePrincipalIn !== "function"
+    || typeof source.budgetUsage?.readPeriodUsageIn !== "function" || typeof source.worker !== "function"
+    || seen.triggerAllowlist[0].kind === "domain_event" && (!source.events?.nextIn || !source.events.verifyIn)) throw unavailable();
   const bridge = createDelegatedRunHost(ports);
   const worker = source.worker(mandates);
   const run = createDelegatedRunWorker(ports, worker);
@@ -163,7 +176,7 @@ async function consume(native: Native, host: Host, route: DelegatedJobSelection,
   const event = await unit.withTransaction(async tx => {
     const m = await reopen(tx);
     const gate = await mandates.authorizeMandateDispatchIn(tx, { tenantId, mandateId });
-    if (!gate.allowed || !same(gate.mandate)) return;
+    if (!gate.allowed || hash(gate.mandate) !== hash(m)) return;
     if (m.triggerAllowlist[0].kind === "domain_event") return source.events!.nextIn(tx, m);
     for (const slot of scheduled(m, clock())) {
       const original = await wakeups.findWakeupByEventKeyIn(tx, tenantId, mandateId, slot.eventKey);
@@ -183,8 +196,11 @@ async function consume(native: Native, host: Host, route: DelegatedJobSelection,
 export function bindDelegatedJobs(database: RentalHostCoreContext["database"], host: Host, routes: readonly DelegatedJobSelection[]) {
   const registered = host.catalogue.registrations;
   const ids = new Set<string>();
-  const jobs = routes.map(route => {
+  const selected = routes.map(route => {
     const { coreId, presetId, templateVersion } = route.preset;
+    const history = route.history, mode = route.mode === undefined ? (history === undefined ? "run" : "history") : route.mode;
+    if (mode !== "run" && mode !== "history" || mode === "history" && !history
+      || history && (typeof history.attach !== "function" || typeof history.memberIn !== "function")) throw unavailable();
     const ai = registered.get(coreId)?.ai, id = hash(route.preset);
     if (!ai || ids.has(id) || typeof route.connect !== "function" || !route.scene.code || !route.scene.version) throw unavailable();
     ids.add(id);
@@ -192,11 +208,18 @@ export function bindDelegatedJobs(database: RentalHostCoreContext["database"], h
     if (!capabilities.some(item => item.effectLevel !== "read")) throw unavailable();
     const digest = coreAiTemplateDigest(ai, route.preset);
     const fixed = { preset: structuredClone(route.preset), scene: structuredClone(route.scene), connect: route.connect.bind(route) };
-    return { fixed, coreId, presetId, templateVersion, digest, capabilities, approvals: limits.requireApprovalFor,
+    return { fixed, history, mode, coreId, presetId, templateVersion, digest, capabilities, approvals: limits.requireApprovalFor,
       after: "", runs: new Map<string, string>() };
   });
-  if (!jobs.length) throw unavailable();
+  if (!selected.length) throw unavailable();
   const native = { db: createAiBodyStorageDatabase(database, host.rental.secrets), transactions: createAiTaskTransactionBoundary<Tx>() };
+  for (const { fixed, history, digest } of selected) {
+    if (history) bindJobHistory(history, { db: native.db, serial, preset: { ...fixed.preset, templateDigest: digest },
+      open: (mandate, signal) => openJob(native, host, fixed, mandate, signal).ports,
+      requireData: tx => host.coreReadSources.catalogueForTransaction(tx).requireDataCapabilityAvailable("ai-native") });
+  }
+  const jobs = selected.filter(item => item.mode === "run");
+  if (!jobs.length) return undefined;
   let next = 0;
   return async (signal: AbortSignal) => {
     if (signal.aborted) return;

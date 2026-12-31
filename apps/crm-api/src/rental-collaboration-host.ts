@@ -70,7 +70,7 @@ export interface RentalCrmHostDriver<Binding> {
   readonly ai?: RentalAiHostModule<RentalHostAssembly<Binding, RentalCrmAdditionalBinding>>;
   /** 仅显式 AI 入口可装配。这里不加载可选 SDK，不开放注册或手动运行路由。 */
   readonly delegatedJobs?: (database: RentalHostCoreContext["database"],
-    host: RentalHostAssembly<Binding, RentalCrmAdditionalBinding>) => (signal: AbortSignal) => Promise<void>;
+    host: RentalHostAssembly<Binding, RentalCrmAdditionalBinding>) => ((signal: AbortSignal) => Promise<void>) | undefined;
   readonly installationStatus?: boolean;
 }
 
