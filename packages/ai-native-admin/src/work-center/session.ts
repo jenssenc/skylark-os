@@ -12,6 +12,7 @@ type Write = "create" | "archive" | "release" | "admit" | "createTask" | "start"
 type Pending = { write: Write; read: Operation | "configurationOperation"; input: Row };
 export type WorkCenterFeedback = "idle" | "unknown" | "unavailable" | "denied" | "conflict" | "invalid" | "reference_unavailable";
 export type WorkCenterState = Readonly<{ busy: boolean; pending: Pending | null; feedback: WorkCenterFeedback;
+  history: "loading" | "ready" | "unavailable";
   conversations: Row[]; next: string | null; conversation: Row | null; turns: Row[]; task: Row | null; result: Row | null; diagnostics: Row | null;
   policy: Row | null; policyRead: boolean; model: AiTenantModelSettingsSummaryDraft | null; modelRead: boolean }>;
 const readers: Record<Write, Pending["read"]> = { create: "operation", archive: "operation", release: "operation", admit: "admission",
@@ -50,7 +51,7 @@ export class PublicWorkCenterSession {
     const saved = readSettingsReference(storage, storageKey, parsePending);
     this.blocked = saved.blocked;
     this.state = { busy: false, pending: saved.pending, feedback: saved.blocked ? "reference_unavailable" : saved.pending ? "unknown" : "idle",
-      conversations: [], next: null, conversation: null, turns: [], task: null, result: null, diagnostics: null,
+      history: "loading", conversations: [], next: null, conversation: null, turns: [], task: null, result: null, diagnostics: null,
       policy: null, policyRead: false, model: null, modelRead: false };
   }
   snapshot = () => this.state;
@@ -73,17 +74,24 @@ export class PublicWorkCenterSession {
   }
   async load(conversationId?: string, beforeId?: string) {
     return this.exclusive(async generation => {
-      this.update({ feedback: this.state.pending ? "unknown" : "idle", conversation: null, turns: [], task: null, result: null, diagnostics: null });
-      let historyError: unknown;
+      // 首次挂载和读取失败都没有空列表证据。其他操作的反馈不能改变本页读取结论。
+      this.update({ history: "loading", feedback: this.state.pending ? "unknown" : "idle", conversation: null, turns: [], task: null, result: null, diagnostics: null });
+      let historyFailed = false;
       try {
         const page = await this.read("list", { draftVersion: version, status: "active", limit: 20,
           capabilityCode: AI_PUBLIC_TEXT_SCENE, ...(beforeId ? { beforeId } : {}) });
         if (!this.valid(generation)) return;
-        this.update({ conversations: records(page.items), next: typeof page.nextBeforeId === "string" ? page.nextBeforeId : null });
+        this.update({ history: "ready", conversations: records(page.items), next: typeof page.nextBeforeId === "string" ? page.nextBeforeId : null });
         if (conversationId) await this.selected(conversationId, generation);
       } catch (error) {
-        historyError = error;
-        if (this.valid(generation)) this.update({ feedback: feedback(error), conversations: [], next: null });
+        historyFailed = true;
+        if (!this.valid(generation)) return;
+        const reason = feedback(error);
+        // 原任务暂时读不到不代表列表也未取得；拒绝读取时撤下旧投影。
+        if (this.state.history !== "ready" || reason === "denied") {
+          this.update({ history: "unavailable", feedback: reason, conversations: [], next: null,
+            conversation: null, turns: [], task: null, result: null, diagnostics: null });
+        } else this.update({ feedback: reason, task: null, result: null, diagnostics: null });
       }
       if (!this.valid(generation)) return;
       // Configuration reads are independent of conversation history. Missing configuration must not fabricate an empty history.
@@ -96,7 +104,7 @@ export class PublicWorkCenterSession {
         const model = settingsSummary(await createAiModelSettingsApi(this.host, "tenant").read(), this.host.getSession().tenant!.tenantId);
         if (this.valid(generation)) this.update({ model, modelRead: true });
       } catch { if (this.valid(generation)) this.update({ model: null, modelRead: false }); }
-      if (historyError && this.valid(generation)) throw Error("AI_WORK_CENTER_READ_UNAVAILABLE");
+      if (historyFailed && this.valid(generation)) throw Error("AI_WORK_CENTER_READ_UNAVAILABLE");
     });
   }
   private async selected(conversationId: string, generation: number) {
@@ -124,8 +132,14 @@ export class PublicWorkCenterSession {
   async observeTask(locator: Row) {
     return this.exclusive(async generation => {
       this.update({ task: null, result: null, diagnostics: null });
-      try { await this.task(locator, generation); }
-      catch (error) { if (this.valid(generation)) this.update({ feedback: feedback(error) }); throw Error("AI_ORIGINAL_RESULT_UNAVAILABLE"); }
+      try {
+        await this.task(locator, generation);
+        // 只读成功不结清未决写入；仍需按原操作核对。
+        if (this.valid(generation)) this.update({ feedback: this.state.pending ? "unknown" : "idle" });
+      } catch (error) {
+        if (this.valid(generation)) this.update({ feedback: feedback(error), task: null, result: null });
+        throw Error("AI_ORIGINAL_RESULT_UNAVAILABLE");
+      }
     });
   }
   async observeDiagnostics(locator: Row) {

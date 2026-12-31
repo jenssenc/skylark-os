@@ -94,8 +94,8 @@ function WorkCenter({ host, ...navigation }: PlatformAgentPageProps & { host: Ai
           {state.conversations.length ? state.conversations.map(row => <Button key={text(row.conversationId)} type="text" block
             aria-current={row.conversationId === selected ? "page" : undefined} disabled={state.busy}
             onClick={() => navigation.onConversationChange(text(row.conversationId))}>
-            {say("文本校验", "Text check")} · {time(row.createdAt)}</Button>) : <p className={styles.help}>{state.busy
-              ? say("正在读取…", "Reading…") : state.feedback === "idle" ? say("还没有对话", "No conversations yet") : say("对话列表尚未取得", "Conversation list is unavailable")}</p>}
+            {say("文本校验", "Text check")} · {time(row.createdAt)}</Button>) : <p className={styles.help}>{state.history === "loading"
+              ? say("正在读取…", "Reading…") : state.history === "ready" ? say("还没有对话", "No conversations yet") : say("对话列表尚未取得", "Conversation list is unavailable")}</p>}
           {state.next && <ActionButton label={say("更早的对话", "Earlier conversations")} variant="secondary" disabled={state.busy}
             onAction={() => session.load(selected, state.next!)} />}
           <p className={styles.help}>{say("每页最多 20 条，不代表历史总量。", "Up to 20 per page; this is not the total history.")}</p>
@@ -115,9 +115,11 @@ function WorkCenter({ host, ...navigation }: PlatformAgentPageProps & { host: Ai
                 ? "当前公共校验只支持租户自带模型，请在 AI 服务设置中配置。" : "请在 AI 服务设置中启用租户自带模型，并配置有效凭据。",
                 !state.modelRead ? "Model configuration could not be read. Open AI service settings." : state.model?.mode === "platform_managed"
                   ? "This public check currently supports a tenant-managed model. Configure it in AI service settings." : "Enable a tenant-managed model and configure its credential in AI service settings.")} />}
-            {turn ? <div className={styles.turn}>
-              <strong>{say("已准备：文本能力校验", "Prepared: text verification")}</strong>
-              <p className={styles.help}>{say("输入由服务端登记能力固定；请求准备不表示模型已调用。", "The registered server capability fixes the input. Preparation does not mean a model was called.")}</p>
+            {turn || task ? <div className={styles.turn}>
+              {task && !currentTask ? <strong>{say("历史任务：文本能力校验", "Previous task: text verification")}</strong> : <>
+                <strong>{say("已准备：文本能力校验", "Prepared: text verification")}</strong>
+                <p className={styles.help}>{say("输入由服务端登记能力固定；请求准备不表示模型已调用。", "The registered server capability fixes the input. Preparation does not mean a model was called.")}</p>
+              </>}
               {task ? <><p role="status">{status(task.status)}</p>
                 <ActionButton label={say("读取本任务脱敏诊断", "Read redacted task diagnostics")} intent="review" variant="secondary" disabled={state.busy}
                   onAction={() => session.observeDiagnostics(task)} />
@@ -134,8 +136,8 @@ function WorkCenter({ host, ...navigation }: PlatformAgentPageProps & { host: Ai
                       : record(state.result.diagnostic)?.check === "mismatch" ? "Model response did not match" : "No live model verification is attested")}</p>
                   <OriginalUsage result={state.result} />
                 </div> : <p className={styles.help}>{say("尚未观察到原结果；不会自动重发。", "No original result has been observed; no automatic retry.")}</p>}
-              </> : <p>{say("尚未创建任务", "No task created yet")}</p>}
-            </div> : <p>{say("本对话尚未准备请求。", "This conversation has no prepared request.")}</p>}
+              </> : <p role="status">{taskRef ? say("任务状态待核对", "Task status unavailable") : say("尚未关联任务", "No associated task yet")}</p>}
+            </div> : <p>{say("当前没有待办理的请求。", "No current request.")}</p>}
             <div className={styles.toolbar}>
               {!turn && <ActionButton label={say("准备校验", "Prepare verification")} intent="create" disabled={blocked || !versionCurrent || !published || !modelReady || conversation.status !== "active"}
                 successLabel={say("已准备，尚未调用模型", "Prepared; no model call")} onAction={() => write("admit", { ...reference,
