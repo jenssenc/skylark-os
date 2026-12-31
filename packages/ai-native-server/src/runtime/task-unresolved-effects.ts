@@ -2,6 +2,7 @@
  * A terminal task alone cannot prove its steps, approvals or model accounting
  * settled. Missing/oversized evidence keeps the hold; no records are changed. */
 import type { Prisma } from '@prisma/client';
+import type { AiGatewayConfigReferenceDraft } from '@rental-os/platform-contracts/ai-gateway';
 import { isGatewayConfig, modelUsageSchema } from '@rental-os/platform-server/ai-gateway';
 import { requestFingerprint } from '@rental-os/platform-contracts/request-fingerprint';
 import type { AiPersistenceScopeColumns } from './persistence-scope';
@@ -93,7 +94,8 @@ async function hasUnresolvedEffects(tx: Prisma.TransactionClient, scopeId: strin
 /** Pending and final reads must agree on the original call and its payer.
  * This is a binding check only: no price calculation or new admission. */
 export function originalGatewayReservationConfig(source: Prisma.AiGatewayInvocationGetPayload<{}>,
-  row: Prisma.AiBudgetReservationGetPayload<{}>, scope: Pick<AiPersistenceScopeColumns, 'kind' | 'tenantId' | 'workspaceId'>) {
+  row: Prisma.AiBudgetReservationGetPayload<{}>,
+  scope: Pick<AiPersistenceScopeColumns, 'kind' | 'tenantId' | 'workspaceId'>): AiGatewayConfigReferenceDraft | null {
   const { kind, tenantId, workspaceId } = scope, config = source.configuration;
   if ((kind === 'PLATFORM' ? tenantId !== null : !tenantId) || (kind === 'WORKSPACE' ? !workspaceId : workspaceId !== null)
     || row.scopeKind !== kind || row.scopeId !== source.scopeId || row.tenantId !== tenantId || row.workspaceId !== workspaceId
