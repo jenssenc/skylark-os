@@ -67,14 +67,14 @@ export async function readRentalRemoval(reader: Pick<CoreHostSqlTransaction, "$q
       message: "存在原业务操作键和响应收据，须保留原请求摘要及原结果核对实现" });
   } catch { blockers.push(...unavailable.blockers); }
     // 原资料的独立根记录不能由“没有订单”替代；终态/取消/撤销仍是历史。
-    // 表名来自固定源码清单，租户仍参数绑定。子表沿原必需外键追溯这些根。
+    // 原迁移含大小写混合的表名，按固定清单加引号；租户仍参数绑定。子表沿原必需外键追溯这些根。
     const roots = ["business_workspaces", "customer_profiles", "client_channel_profiles", "website_channel_profiles",
       "website_assets", "mini_program_channels", "client_registration_challenges", "customer_membership_registration_settings",
       "enterprise_portal_tenant_settings", "enterprise_invite_policies", "enterprise_portal_operations", "customer_membership_plans",
       "DocumentPrintJob", "TBoxDevice"];
     for (const table of roots) {
       try {
-        const found = await reader.$queryRaw<Array<{ retained: Existence }>>(sql`SELECT EXISTS(SELECT 1 FROM ${raw(table)} WHERE 1 = 1 ${scope}) AS retained`);
+        const found = await reader.$queryRaw<Array<{ retained: Existence }>>(sql`SELECT EXISTS(SELECT 1 FROM ${raw('"' + table + '"')} WHERE 1 = 1 ${scope}) AS retained`);
         if (found.length !== 1 || !knownValues.includes(found[0]?.retained)) throw Error("invalid existence");
         if (present(found[0].retained)) blockers.push({ kind: "history", code: table.toLowerCase() + "_removal_history",
           message: table + " 存在原资料、配置或操作收据，须保留其当前受权读取和历史解释" });
