@@ -2,10 +2,8 @@
 import type { AiExecutionContext } from "@rental-os/platform-contracts/ai-gateway";
 import { requestFingerprint } from "@rental-os/platform-contracts/request-fingerprint";
 import type { CorePrincipal } from "@rental-os/core-contracts";
-import type { PublicAccountTaskAuthority } from "@rental-os/ai-native-server/public-tenant-task-authority";
 import type { PlatformCoreTransaction } from "@rental-os/platform-core-host";
-import type { OperatorTransportTaskLocation } from "./ai/transport/task-tools";
-import type { TransportCoreScope, TransportToolServices } from "./ai/transport/ports";
+import type { OperatorTransportAuthority, OperatorTransportTaskLocation, TransportCoreScope, TransportToolServices } from "./ai/transport/native-ports";
 import { TRANSPORT_TOOL_DEFINITIONS, type TransportToolCode } from "./ai/transport/contracts";
 import { MultimodalError, type Permission } from "./contracts";
 import { createPostgresMultimodalExecution, createPostgresMultimodalRepository, lockMultimodalTenant } from "./postgres";
@@ -25,6 +23,12 @@ const subjectKey = ({ requestId: _id, authorizedAt: _at, ...context }: AiExecuti
 const coreScope = (access: MultimodalAccess): TransportCoreScope => ({ tenantId: access.tenantId, userId: access.userId,
   dataScope: access.dataScope, organizationId: access.organizationId });
 
+/** 具名接口保留原工具合同路径，避免普通宿主声明经选装工具总入口加载审批与执行器。 */
+export interface OperatorTransportNative<Native> {
+  withCoreIn<Result>(transaction: Native, taskContext: AiExecutionContext,
+    request: { tool: TransportToolCode; version: "1"; location: OperatorTransportTaskLocation; permission: Permission },
+    work: (context: OperatorTransportCoreContext) => Promise<Result>): Promise<Result>;
+}
 export function createOperatorTransportNativeSource<Native extends PlatformCoreTransaction>(input: {
   principals: { current(): CorePrincipal };
   authorize: Parameters<typeof createPostgresMultimodalExecution<Native>>[1]["authorize"];
@@ -36,15 +40,15 @@ export function createOperatorTransportNativeSource<Native extends PlatformCoreT
     waybills: service.waybills, containers: service.containers, exceptions: service.exceptions, safety: service.resourceSafety,
     billing: service.billing, benefits: service.benefits, eventDrafts: service.transportEventDrafts, etas: service.planEtas,
     routes: service.routeSearches });
-  return (authority: PublicAccountTaskAuthority) => {
+  return (authority: OperatorTransportAuthority<Native>): Readonly<OperatorTransportNative<Native>> => {
     if (authority?.audience !== "operator" || typeof authority.actionOn !== "function" || typeof authority.assertCurrent !== "function") return denied();
-    return Object.freeze({ async withCoreIn<Result>(transaction: Parameters<PublicAccountTaskAuthority["actionOn"]>[0],
+    return Object.freeze({ async withCoreIn<Result>(transaction: Native,
       taskContext: AiExecutionContext, request: { tool: TransportToolCode; version: "1"; location: OperatorTransportTaskLocation; permission: Permission },
       work: (context: OperatorTransportCoreContext) => Promise<Result>): Promise<Result> {
       const fixed = structuredClone(request), context = structuredClone(taskContext);
       const definition = TRANSPORT_TOOL_DEFINITIONS.find(tool => tool.code === fixed.tool && tool.version === fixed.version);
       if (!definition || definition.risk === "R2" || definition.code === "multimodal.demand.draft.save") return denied();
-      const identity = subjectKey(context), native = transaction as unknown as Native;
+      const identity = subjectKey(context), native = transaction;
       let active = true;
       const current = async () => {
         if (!active || subjectKey(context) !== identity) return denied();

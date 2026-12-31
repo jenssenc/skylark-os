@@ -14,7 +14,7 @@ import { isPlanEtaOperationReceipt, isOptimizationOperationReceipt, isPolicyOper
 /** 原Auth/ALS、主体锁、Core授权/绑定的正式消费。政府开通只写本Core关系，不创建公共账号或授予平台角色。 */
 import { serviceAudit, type ServiceIdentityHttpApplication } from "@rental-os/platform-server/service-identities";
 import { requestFingerprint } from "@rental-os/platform-contracts/request-fingerprint";
-import type { PublicAccountTaskAuthority } from "@rental-os/ai-native-server/public-tenant-task-authority";
+import type { OperatorTransportAuthority, TransportDraftReader } from "./ai/transport/native-ports";
 import type { FreightRequest } from "./ai/transport/workbench-contracts";
 import type { OptimizationReference } from "./optimization/contracts";
 import { createTransportDraftReceiptSource, type TransportDraftReceiptReadScope } from "./ai/transport/draft-receipts";
@@ -724,10 +724,10 @@ export function composeMultimodalPlatformHost<Tx extends PlatformCoreTransaction
     inCustomerTransport(tx, subject, purpose, context => projectExplanation.authorizeIn(context, shareId, artifact));
 
   /** 原R1成果核对工厂；须传入同一签名请求的原operator Task权威，只读传入Native，不领取新Run或执行草稿。 */
-  const operatorTransportDraftReceipts = (authority: PublicAccountTaskAuthority) => {
+  const operatorTransportDraftReceipts = (authority: OperatorTransportAuthority<Tx>): TransportDraftReader<Tx> => {
     if (!authority || authority.audience !== "operator" || typeof authority.actionOn !== "function" || typeof authority.assertCurrent !== "function")
       throw new MultimodalError("denied", "原承运商任务读取权威尚未绑定当前营运账号");
-    const scope: TransportDraftReceiptReadScope = { async withCoreReadIn(tx, taskContext, request, work) {
+    const scope: TransportDraftReceiptReadScope<Tx> = { async withCoreReadIn(tx, taskContext, request, work) {
       const { requestId: _request, authorizedAt: _at, ...identity } = taskContext;
       const binding = requestFingerprint(identity);
       const current = async () => {
@@ -749,7 +749,7 @@ export function composeMultimodalPlatformHost<Tx extends PlatformCoreTransaction
         : request.toolCode === "multimodal.automation.policy.draft.save" ? "optimization:read" : null;
       if (!permission) throw new MultimodalError("denied", "该原草稿类型尚未登记运输成果读取");
       // 选装AI与Core使用宿主同一SQL连接；原Task actionOn已校验持有该Native的权威。
-      const native = tx as unknown as Tx;
+      const native = tx;
       const context = await executionAuthority.authorize(native, { principal, permission, purpose: "original_receipt", write: false });
       await lockMultimodalTenant(native, principal.tenantId, false);
       const store = createPostgresMultimodalRepository(native, principal.tenantId, false);
@@ -761,7 +761,7 @@ export function composeMultimodalPlatformHost<Tx extends PlatformCoreTransaction
     } };
     return createTransportDraftReceiptSource(scope);
   };
-  const operatorTransportNative = createOperatorTransportNativeSource({ principals, services: service,
+  const operatorTransportNative = createOperatorTransportNativeSource<Tx>({ principals, services: service,
     authorize: executionAuthority.authorize, withNativeIn: reportNativeSource.withNativeIn });
   /** 委托只允许原责任企业成员核对自己的合同。后台没有请求会话，须核对本事务的正式委托租约。 */
   async function freightWatchIn(tx: Tx, signed: PlatformPrincipalLease, purpose: "read" | "run" | "observe") {

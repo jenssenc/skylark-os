@@ -5,15 +5,20 @@ import { ProjectLookup } from "../../orders/project-contracts";
 import { CustomerOrderDocument } from "../../orders/projections";
 import { CustomerTransportProgress } from "../../orders/customer-transport/contracts";
 import type { CustomerProjectExplainInput } from "./contracts";
-import type { TransportToolCall } from "./ports";
+import type { CorePrincipal } from "@rental-os/core-contracts";
+import type { TransportToolServices } from "./native-ports";
 
 const denied = (message: string): never => { throw new MultimodalError("denied", message); };
 const unavailable = (message: string): never => { throw new MultimodalError("state_conflict", message); };
 
-type CustomerProjectReadCall = Pick<TransportToolCall, "principal" | "signal" | "revalidate"> & { services: {
-  orders: { projects: Pick<TransportToolCall["services"]["orders"]["projects"], "lookup">; get: TransportToolCall["services"]["orders"]["get"] };
-  customerTransport?: TransportToolCall["services"]["customerTransport"];
-} };
+// 普通客户页和选装工具共用同一读取，不经确认执行器的类型入口。
+type CustomerProjectReadCall = {
+  principal: CorePrincipal; signal: AbortSignal; revalidate(): Promise<void>;
+  services: {
+    orders: { projects: Pick<TransportToolServices["orders"]["projects"], "lookup">; get: TransportToolServices["orders"]["get"] };
+    customerTransport?: TransportToolServices["customerTransport"];
+  };
+};
 export async function explainCustomerProject(input: z.infer<typeof CustomerProjectExplainInput>, call: CustomerProjectReadCall,
   maxSourceRows: number, physicalCargo = false) {
   if (call.principal.audience !== "client") return denied("本人项目说明须由原客户Task读取");

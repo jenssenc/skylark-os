@@ -10,7 +10,7 @@ import { denied, same } from "../../src/knowledge-bindings/source";
 export function knowledgeReadGuard(context: BindingContext, native: MultimodalSqlTransaction,
   active: () => boolean, projection?: KnowledgeBinding["projection"]) {
   const store = context.store, knowledge = context.knowledge, access = context.access, bindings = context.bindings, portal = context.portal;
-  const ports = knowledge?.ports, provenance = knowledge?.provenance;
+  const ports = knowledge?.ports, provenance = knowledge?.provenance, persistence = knowledge?.persistence;
   const principalHash = requestFingerprint(context.principal), contextHash = requestFingerprint(knowledge?.context);
   const accessHash = requestFingerprint(access);
   const current = (call: CommonReadContext) => {
@@ -18,6 +18,7 @@ export function knowledgeReadGuard(context: BindingContext, native: MultimodalSq
     call.signal.throwIfAborted();
     if (!knowledge || context.knowledge !== knowledge || context.store !== store || context.access !== access
       || context.bindings !== bindings || context.portal !== portal || knowledge.ports !== ports || knowledge.provenance !== provenance
+      || !ports || knowledge.persistence !== persistence || persistence?.ports !== ports
       || multimodalNative(store) !== native || context.native !== native || call.native !== native
       || principalHash !== requestFingerprint(context.principal) || accessHash !== requestFingerprint(context.access)
       || contextHash !== requestFingerprint(knowledge.context) || !same(call.principal, context.principal)

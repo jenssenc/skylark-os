@@ -35,7 +35,9 @@ export interface KnowledgeReferenceOptions {
 export async function withKnowledgeReferenceSourcesIn<T>(options: KnowledgeReferenceOptions,
   work: (references: KnowledgeReferenceSources | undefined) => Promise<T>): Promise<T> {
   const { context, services } = options, clock = options.clock ?? (() => new Date());
-  if (!context.knowledge || context.knowledge.context.scope.kind !== "tenant" || !context.knowledge.provenance) return work(undefined);
+  const knowledge = context.knowledge;
+  if (!knowledge || knowledge.context.scope.kind !== "tenant" || !knowledge.provenance
+    || !knowledge.ports || knowledge.persistence?.ports !== knowledge.ports) return work(undefined);
   // 结构相似或恒真的函数不能代替根的这两个原领域消费者。
   if (!(services.orders instanceof MultimodalOrdersService) || !(services.directory instanceof MultimodalDirectoryService)
     || services.orders.assertReadIn !== MultimodalOrdersService.prototype.assertReadIn

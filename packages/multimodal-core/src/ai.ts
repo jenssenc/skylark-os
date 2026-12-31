@@ -1,6 +1,8 @@
 /** 只由选装公共 AI 的宿主加载。原任务执行、工具发布与成员工作台共用同一组参加者。 */
 import type { CoreManifest } from "@rental-os/core-contracts";
 import { CORE_AI_CONTRIBUTION_VERSION, parseCoreAiContribution } from "@rental-os/core-contracts/ai";
+import { composeKnowledgeServices, KnowledgeError, type KnowledgeModulePorts } from "@rental-os/ai-native-server/knowledge-persistence";
+import type { BindingKnowledgePersistence } from "./knowledge-bindings/ports";
 import { MULTIMODAL_CORE_ID, MULTIMODAL_CORE_VERSION } from "./contracts";
 import { freightDirectory, freightCapability, freightPreset, freightTool, FreightComparison, FreightRequest } from "./ai/transport/workbench-contracts";
 import { watchPreset, watchCapability, watchPermissions, watchCeiling, freightTarget, freightCheck } from "./ai/transport/watch-contracts";
@@ -11,6 +13,13 @@ export { watchPreset, watchCapability } from "./ai/transport/watch-contracts";
 export { createFreightWatch } from "./ai/transport/watch";
 export * from "./ai/transport/carrier-publication";
 export * from "./ai/transport/carrier-requests";
+
+/** 只有接入原 C06 的宿主才调用。读文档与复核 ACL 必须使用同一组服务端口。 */
+export function bindKnowledgePersistence(ports: KnowledgeModulePorts): BindingKnowledgePersistence {
+  const { documents } = composeKnowledgeServices(ports);
+  return Object.freeze({ ports, documents, authorization: ports.documents.authorization,
+    isKnowledgeError: (error: unknown) => error instanceof KnowledgeError });
+}
 
 export function createFreightContribution(manifest: CoreManifest) {
   const permissions = ["multimodal:enterprise:read", "multimodal:orders:read", "multimodal:optimization:read", "multimodal:waybills:read"];

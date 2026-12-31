@@ -13,7 +13,7 @@ export { withKnowledgeReferenceSourcesIn, type KnowledgeReferenceOptions, type K
 export { readKnowledgeSourceIn, type KnowledgeSourceReadOptions } from "./source-read";
 
 export interface KnowledgeSourceOptions {
-  context: BindingContext;
+  context: BindingContext & { knowledge?: { ports: CommonKnowledgeSources["ports"] } };
   /** 由原场景/Task权威选定，模型和HTTP不得提供或改成另一类角色。 */
   projection: KnowledgeBinding["projection"];
   /** 非内容/所属企业引用须消费原订单/关系读权，缺失时拒绝，不能按ID猜测关联。 */
@@ -25,7 +25,7 @@ export async function withKnowledgeSourcesIn<T>(options: KnowledgeSourceOptions,
   const { context } = options, k = context.knowledge, clock = options.clock ?? (() => new Date());
   const projection = BindingProjection.parse(options.projection);
   // 此处不把workspace知识适配到tenant；未接正式范围不提供假空知识源。
-  if (!k || k.context.scope.kind !== "tenant" || !k.provenance) return work(undefined);
+  if (!k || k.context.scope.kind !== "tenant" || !k.provenance || !k.ports || k.persistence?.ports !== k.ports) return work(undefined);
   return withMultimodalNative(context.store, async native => {
     if (context.native !== native) denied("知识选择须参加原Core事务");
     let active = true, accepting = true;
