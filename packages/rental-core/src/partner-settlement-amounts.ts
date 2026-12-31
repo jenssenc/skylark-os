@@ -15,12 +15,38 @@ function shareAt(basis: number, rateBps: number) {
   return Math.sign(basis) * cumulativeCents(cents, rateBps, 10_000) / 100;
 }
 
+/** orderEntries 原键依次为费用行、原资金、分配、冲销。冲销只回到同一笔分配。 */
+export function partnerCashReference({ sourceId, key }: { sourceId: string; key: string }) {
+  let parts: unknown;
+  try {
+    parts = JSON.parse(key);
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(parts) || parts.length !== 4) return null;
+  const [target, cashEventId, allocationId, reversalId]: unknown[] = parts;
+  if (typeof target !== "string" || !target || typeof cashEventId !== "string" || !cashEventId
+    || typeof allocationId !== "string" || !allocationId
+    || reversalId !== null && (typeof reversalId !== "string" || !reversalId || reversalId === cashEventId)) return null;
+  return { line: JSON.stringify([sourceId, target]), cashEventId, allocationId, reversalId,
+    originalKey: JSON.stringify([target, cashEventId, allocationId, null]) };
+}
+
 /** 存量确认只放行了零税原件。新确认以冻结的原税额为准，历史回读不套现行税率。 */
 function netRent(row: PartnerSettlementLine["sources"][number]) {
   const { rent, amount, kind } = row;
+  if (rent?.reversal) {
+    const ref = partnerCashReference(row);
+    const { id, originalKey, originalOccurredAt, originalRecordedAt } = rent.reversal;
+    const registered = Date.parse(rent.withdrawal?.originalRecordedAt ?? row.recordedAt);
+    if (kind !== "voided" || !ref?.reversalId || ref.reversalId !== id || ref.originalKey !== originalKey
+      || ref.cashEventId !== rent.cashEventId || originalRecordedAt !== row.revision
+      || !(Date.parse(originalOccurredAt) <= Date.parse(originalRecordedAt) && Date.parse(originalRecordedAt) <= registered
+        && Date.parse(originalOccurredAt) <= Date.parse(row.occurredAt) && Date.parse(row.occurredAt) <= registered)) return null;
+  }
   if (rent?.withdrawal) {
     const { id, allocationId, originalAmount, originalRecordedAt } = rent.withdrawal;
-    if (!id || !allocationId || amount !== 0 || !(originalAmount > 0) || rent.tax
+    if (!id || !allocationId || partnerCashReference(row)?.allocationId !== allocationId || amount !== 0 || !(originalAmount > 0) || rent.tax
       || !(Date.parse(originalRecordedAt) <= Date.parse(row.recordedAt))) return null;
     return 0;
   }
@@ -28,13 +54,14 @@ function netRent(row: PartnerSettlementLine["sources"][number]) {
   const { basis, rate, includedTax, quoteId } = rent.tax;
   if (!quoteId || !(rate > 0 && rate <= 1) || !(includedTax >= 0 && includedTax <= amount)
     || sumMoney([includedTax]) !== includedTax || rent.attributedAmount !== rent.feeAmount) return null;
+  const receipt = kind === "received" || kind === "voided";
   if (basis === "quote") {
-    if (kind !== "received" || amount !== rent.feeAmount) return null;
+    if (!receipt || amount !== rent.feeAmount) return null;
   } else {
     const change = rent.reduction?.amount;
     if (change === undefined || !(change < 0 && -change <= rent.feeAmount)) return null;
     if (basis === "adjusted") {
-      if (kind !== "received" || amount !== sumMoney([rent.feeAmount, change])) return null;
+      if (!receipt || amount !== sumMoney([rent.feeAmount, change])) return null;
     } else if (basis !== "reduction" || kind !== "refunded" || amount !== -change) return null;
   }
   // 全额退回核减的税额是调账前后的差。单独拿退款金额拆税可能产生一分尾差。

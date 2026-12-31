@@ -1,6 +1,7 @@
 /** 配送、承运、调拨分别引用原发生项。人工路线只组织自营任务，不能据此签收、计费或释放实物。 */
 import { z } from "zod";
 import { assetProfileId as id, ASSET_PROFILE_OPERATION_PATTERN } from "./asset-operating-profile";
+import type { RentalOrderServiceOccurrence } from "./contracts";
 
 export const DISPATCH_VIEW = "rental-core:dispatch:view";
 export const DISPATCH_RESOURCE = "rental-core:dispatch:resource";
@@ -21,17 +22,35 @@ export const dispatchSource = z.discriminatedUnion("kind", [
 ]);
 export type DispatchSource = z.infer<typeof dispatchSource>;
 export type DispatchLocal = Extract<DispatchSource, { kind: "local" }>;
+const pendingCursor = z.object({ appointmentAt: time, orderId: id }).strict();
+export const DISPATCH_PENDING_PAGE = { default: 20, maximum: 100 } as const;
+export const dispatchPendingList = z.object({ locationId: id, direction, after: pendingCursor.optional(),
+  pageSize: positive.max(DISPATCH_PENDING_PAGE.maximum).optional() }).strict();
+export type DispatchPendingList = z.infer<typeof dispatchPendingList>;
+/** 原单预约时点用于排序。命中待派目录后仍须核对原服务发生项、实物及试排结果。 */
+export interface DispatchPendingPage {
+  rows: { source: DispatchLocal; orderNo: string; appointmentAt: string; mode: string }[];
+  nextAfter: z.infer<typeof pendingCursor> | null;
+}
 export interface DispatchItem {
   allocationId: string; orderLineId: string; itemGroupId: string; assetId: string | null; quantity: number;
 }
 export type DispatchManifestItem = DispatchItem & { sourceQuantity: number };
+/** 同一服务可随续租或换货再次约定。来源沿原发生项，旧响应缺项时不能拆解编号推算。 */
+export type DispatchOccurrence = Pick<RentalOrderServiceOccurrence, "origin" | "extensionId" | "extensionSequence" | "exchangeId"> & {
+  occurrenceId: string; serviceId: string; name: string; quantity: number; executionStatus: string;
+  /** 原服务已核执行份数。缺证时省略，与装载和回收的实物数量分开。 */
+  executedQuantity?: number;
+  startAt: string; endAt: string; locationId: string;
+};
 export interface DispatchOrigin {
   source: DispatchSource; sourceHash: string; locationIds: string[]; status: string;
   windowStart: string | null; windowEnd: string | null; items: DispatchItem[];
+  /** 本事件及其前序原件均可核实。后续缺证时整单仍可为 unknown，库存恢复须另核原验收。 */
   events: { id: string; type: string; occurredAt: string; verified: boolean }[];
-  occurrences: { occurrenceId: string; serviceId: string; name: string; quantity: number; executionStatus: string;
-    startAt: string; endAt: string; locationId: string }[];
-  local?: { locationId: string; mode: string; categoryCode: string; appointmentAt: string; hasDestination: boolean };
+  occurrences: DispatchOccurrence[];
+  local?: { locationId: string; mode: string; categoryCode: string; appointmentAt: string; hasDestination: boolean;
+    destinationKind?: "customer_address" | "tenant_location" };
   transfer?: { assetId: string; itemGroupId: string; fromLocationId: string; toLocationId: string; revision: number };
   // 只列原运单确有的方向与凭证关联，去程和回程同号仍分开。包裹内的数量不能从订单总量推算。
   carrier?: { orderStatus: string; parcels: { direction: DispatchLocal["direction"]; carrierName: string;
@@ -43,7 +62,8 @@ const window = z.object({ startAt: time, endAt: time }).strict();
 const tags = z.array(text(120)).max(32);
 const common = { id, name: text(120), locationId: id, enabled: z.boolean(), authorityRef: text(191),
   shifts: z.array(window).min(1).max(366), categories: z.array(id).min(1).max(64),
-  areas: z.array(z.object({ province: text(80), city: text(80), district: text(80).optional() }).strict()).min(1).max(100) };
+  // 据点承接范围按已核定地点明确登记，不从地点名称、展示行政区或客户地址倒推。
+  areas: z.array(z.object({ province: text(80), city: text(80), district: text(80).optional(), locationId: id.optional() }).strict()).min(1).max(100) };
 // 运力用核定资源编号，不能把一辆在租商品直接登记为可派车辆。重量、容积和件数均独立核定。
 export const transportLimits = z.object({ pieces: positive, grams: positive, cubicCentimeters: positive }).strict();
 export type TransportLoad = z.infer<typeof transportLimits>;
@@ -71,7 +91,7 @@ export interface DispatchPreview {
   planHash: string; timeZone: string; startsAt: string; endsAt: string; peak: TransportLoad;
   legs: { fromStop: number; departAt: string; earliestArrivalAt: string; load: TransportLoad }[];
   /** 与站序一一对应，按本次实际安排的份额冻结原行和实物。旧修订没有清单时不能用今天的分配补写。 */
-  manifest?: { orderId: string; orderStatus: string; appointmentHash: string; windowStart: string; windowEnd: string;
+  manifest?: { orderId: string; orderStatus: string; appointmentHash: string; collectionHash?: string; windowStart: string; windowEnd: string;
     items: DispatchManifestItem[] }[];
 }
 
@@ -91,18 +111,25 @@ export const dispatchDecision = z.discriminatedUnion("action", [
 export type DispatchDecision = z.infer<typeof dispatchDecision>;
 export const dispatchCancellation = event.extend({ action: z.literal("cancel") });
 export type DispatchCancellation = z.infer<typeof dispatchCancellation>;
+const warehouseReceipts = z.array(z.object({ stop: positive, reference: text(191) }).strict()).max(100);
+const incident = event.extend({ action: z.literal("incident"), kind: z.enum(DISPATCH_EXCEPTIONS), reference: text(191),
+  custody: text(500), contactAttempt: text(500).nullable(), positionReference: text(191).optional(),
+  affected: z.array(check).min(1).max(1000).optional() });
+export type DispatchIncident = z.infer<typeof incident>;
+// 司机提回与仓库接收是两个不同的事实。未交付货物没有客户领取，不能借用租赁归还释放预占。
+const backhaul = event.extend({ action: z.literal("backhaul"), reference: text(191), goods: z.array(check).max(1000) });
+export const dispatchIntake = backhaul.extend({ action: z.literal("receive_return"), returns: warehouseReceipts });
+export type DispatchIntake = z.infer<typeof dispatchIntake>;
 export const dispatchExecution = z.discriminatedUnion("action", [
   event.extend({ action: z.literal("depart"), loaded: z.array(check).max(1000) }),
   event.extend({ action: z.literal("arrive"), stop: positive }),
   event.extend({ action: z.literal("handover"), stop: positive, goods: z.array(check).min(1).max(1000), reference: text(191) }),
-  event.extend({ action: z.literal("warehouse"), reference: text(191),
-    returns: z.array(z.object({ stop: positive, reference: text(191) }).strict()).max(100).optional() })
+  event.extend({ action: z.literal("warehouse"), reference: text(191), returns: warehouseReceipts.optional() }),
+  incident, backhaul
 ]);
 export type DispatchExecution = z.infer<typeof dispatchExecution>;
 export const dispatchCommand = z.discriminatedUnion("action", [
-  dispatchResourceCommand, dispatchAssignment, ...dispatchDecision.options, dispatchCancellation, ...dispatchExecution.options,
-  event.extend({ action: z.literal("incident"), kind: z.enum(DISPATCH_EXCEPTIONS), reference: text(191),
-    custody: text(500), contactAttempt: text(500).nullable() })
+  dispatchResourceCommand, dispatchAssignment, ...dispatchDecision.options, dispatchCancellation, ...dispatchExecution.options, dispatchIntake
 ]);
 export type DispatchCommand = z.infer<typeof dispatchCommand>;
 export type DispatchProgress = Exclude<DispatchCommand, { action: "resource" | "assign" }>;
@@ -129,9 +156,18 @@ export const dispatchRouteKey = z.object({ routeId: z.string().uuid(), revision:
 export type DispatchRouteKey = z.infer<typeof dispatchRouteKey>;
 export type DispatchRouteDetail = Pick<DispatchRoute, "routeId" | "revision" | "state" | "stop" | "recordedAt" | "occurredAt" | "plan" | "preview"> & {
   planRevision: number; action: Exclude<DispatchCommand["action"], "resource">; reason?: string; originReceipts: string[];
+  incident?: Pick<DispatchIncident, "kind" | "reference" | "custody" | "contactAttempt" | "positionReference" | "affected">
+    & { stockSourceDocumentNo?: string };
+  returnLoad?: Pick<DispatchIntake, "reference" | "goods">;
 };
-export const dispatchList = z.object({ locationId: id, orderId: id.optional(), after: z.string().uuid().optional(), state: z.enum(DISPATCH_STATES).optional() }).strict();
+export const dispatchList = z.object({ locationId: id, orderId: id.optional(), driverId: id.optional(), capacityId: id.optional(),
+  activeOnly: z.boolean().optional(), after: z.string().uuid().optional(), state: z.enum(DISPATCH_STATES).optional() }).strict();
 export type DispatchList = z.infer<typeof dispatchList>;
 export interface DispatchPage {
-  rows: Pick<DispatchRoute, "routeId" | "revision" | "state" | "stop" | "recordedAt">[]; nextAfter: string | null;
+  /** 取本路线当前计划核定的人车修订。预计卸货结束不能证明已经回仓。 */
+  rows: Array<Pick<DispatchRoute, "routeId" | "revision" | "state" | "stop" | "recordedAt"> & {
+    planRevision: number; driverId: string; driverRevision: number; capacityId: string; capacityRevision: number;
+    plannedStartAt: string; plannedEndAt: string;
+  }>;
+  nextAfter: string | null;
 }

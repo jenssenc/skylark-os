@@ -84,6 +84,7 @@ const reductions = arrayOf(obj({ sequence: positive, appliedAt: at, items: array
   lineId: { ...id, description: "原订单行号，不能当作原需求行号。" }, quantity: positive,
   itemGroupId: id, originalQuantity: positive }, ["lineId","quantity"])) }));
 const progress = obj({ observedAt: at, orderNo: text, status: text, startAt: at, endAt: at, effectiveEndAt: at,
+  orderUpdatedAt: { ...at, description: "本次履约快照对应的原订单更新时间。与本人订单版本不同时请重新读取。" },
   carrierRentalStartAt: at, carrierRentalDueAt: at, cancelledAt: at, completedAt: at, cancellation: values("payment_timeout","cancelled","unknown"),
   pickups: arrayOf(obj({ batchId: id, sourceAllocationId: id, orderLineId: id, itemGroupId: id, quantity: positive, pickedUpAt: at, recordedAt: at,
     pendingReturnQuantity: { ...count, description: "原分配尚待归还的数量。缺省时待核；实收不代表恢复可租。" } },

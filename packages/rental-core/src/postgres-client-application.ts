@@ -67,6 +67,7 @@ import {
   type RentalOrder,
   type RentalPaymentMethod,
   type RentalQuoteRequest,
+  type RentalOrderExtension,
   type RentalOrderExtensionPreview,
   type RentalPricingRate,
   type RentalRuleConfig,
@@ -105,6 +106,7 @@ import { getRequestIdentity, runWithRequestIdentity } from "@rental-os/platform-
 import { clientCategoryMetadata, clientItemAttributes, hasLegacyClientCategoryProjection } from "./category-client-projection";
 import { requestFingerprint } from "@rental-os/platform-contracts/request-fingerprint";
 import { evaluateDeliveryServiceArea } from "./client-delivery-service-area";
+import { extensionRequestKey } from "./service-occurrence";
 import { lockRentalBusinessTenant } from "./postgres-business-fence";
 import { acknowledgeRentalPublicEmptyResult, enterRentalPublicTarget } from "./application-public-access";
 
@@ -1933,9 +1935,11 @@ export class ClientApiService {
     return (await this.priceExtension(context, orderId, input)).preview;
   }
 
-  private async occupyExtensionServices(context: ClientRequestContext, orderId: string, extension: { id: string; serviceSnapshots?: unknown[] }, tx: Prisma.TransactionClient) {
+  private async occupyExtensionServices(context: ClientRequestContext, orderId: string, extension: RentalOrderExtension, tx: Prisma.TransactionClient) {
     if (!extension.serviceSnapshots?.length) return;
-    await this.serviceCapacities.reserveForOrder(context.tenantId, { id: orderId, serviceSnapshots: extension.serviceSnapshots, reservations: [] } as never, `client-extension:${extension.id}`, tx);
+    // 容量预留与原续租发生项共用同一把键，配送核对和服务履约都按这份原件读取。
+    await this.serviceCapacities.reserveForOrder(context.tenantId,
+      { id: orderId, serviceSnapshots: extension.serviceSnapshots, reservations: [] }, extensionRequestKey(extension.id), tx);
     await this.serviceCapacities.confirmForOrder(context.tenantId, orderId, new Date().toISOString(), tx);
   }
 

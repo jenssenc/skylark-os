@@ -10,13 +10,14 @@ export function bufferedRentalPeriod(startAt: string, endAt: string, rule?: Rent
   };
 }
 
-export type DispatchLoading = { startAt: string; departed: boolean };
+export type DispatchLoading = { startAt: string; departed: boolean; awaitingIntake: boolean };
 
 /** 装车与取货准备取较早时点，不叠加缓冲。实际发出或已履约的逾期实物不能按计划结束释放。 */
 export function reservedRentalPeriod(startAt: string, endAt: string, status: string, rule: RentalRuleConfig | undefined,
   now: Date, loading?: DispatchLoading) {
   const overdue = (status === "FULFILLED" || loading?.departed) && new Date(endAt) <= now;
-  const period = bufferedRentalPeriod(startAt, overdue ? "9999-12-30T00:00:00.000Z" : endAt, rule);
+  const period = bufferedRentalPeriod(startAt, endAt, rule);
+  if (overdue || loading?.awaitingIntake) period.endAt = "9999-12-31T00:00:00.000Z";
   if (loading && loading.startAt < period.startAt) period.startAt = loading.startAt;
   return period;
 }

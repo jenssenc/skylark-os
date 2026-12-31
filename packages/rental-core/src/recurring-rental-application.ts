@@ -59,6 +59,16 @@ export class RecurringRentalApplication {
     if (prior?.state === "rejected") throw cycleRejected(prior);
     return prior;
   }
+  /** 同号并发可能在等协议锁时已经提交。写事务取锁后用新语句核原收据，再对首次办理核修订。
+   * 沟通有独立的旧修订拒绝收据，仍走 contact 的判定。 */
+  private async lockedAction(tx:CycleTx, actor:CycleActor, request:{action:string;
+    input:RentalCycleRenewalInput|RentalCycleIssueInput|RentalCycleAllocateInput|RentalCycleCorrectInput}) {
+    const {agreementId,operationId,revision,planHash}=request.input;
+    const row=await this.store.get(tx,actor,agreementId,"lock");
+    const prior=await this.previous(tx,actor,operationId,request);
+    if (!prior && (row.revision!==revision || row.planHash!==planHash)) throw cycleConflict();
+    return {row,prior};
+  }
   list(actor: CycleActor, input: RentalCycleListQuery): Promise<RentalCyclePage> {
     const { page=1,pageSize=20,locationId,status } = input;
     return this.access.run(actor,async tx => {
@@ -361,9 +371,9 @@ export class RecurringRentalApplication {
     }
     throw unknown();
   }
-  private async prepareRenewal(tx:CycleTx,actor:CycleActor,input:RentalCycleRenewalQuery) {
+  private async prepareRenewal(tx:CycleTx,actor:CycleActor,input:RentalCycleRenewalQuery,locked?:AgreementRow) {
     if (!actor.client) throw new ForbiddenException("请由本人办理续约");
-    const row=await this.store.get(tx,actor,input.agreementId,input);
+    const row=locked ?? await this.store.get(tx,actor,input.agreementId,input);
     if (row.plan.enterprisePayer) throw new ForbiddenException("企业续租须沿原企业支出与授权办理");
     if ("acceptTerms" in input && (row.plan.terms.proration==="whole_period")!==("acceptWholePeriod" in input && input.acceptWholePeriod===true))
       throw new ConflictException("续约整期收费必须单独确认，折算方式不得变更");
@@ -379,9 +389,9 @@ export class RecurringRentalApplication {
     const {tenantId,workspaceId,userId}=actor, {operationId,agreementId,newEndAt}=input;
     const key=cycleKey(actor,operationId), request={action:"renew",input};
     return this.access.run(actor,async tx=>{
-      const prior=await this.previous(tx,actor,operationId,request);
+      const {row,prior}=await this.lockedAction(tx,actor,request);
       if (prior) return prior;
-      const {preview,priced,basisHash,supply}=await this.prepareRenewal(tx,actor,input);
+      const {preview,priced,basisHash,supply}=await this.prepareRenewal(tx,actor,input,row);
       const {orderId}=preview;
       if (preview.previewHash!==input.previewHash) throw cycleConflict();
       const result=await this.sources.foundation.idempotent.executeInTransaction({tenantId,orderId,action:"order.extend",key,
@@ -447,9 +457,8 @@ export class RecurringRentalApplication {
     cyclePermit(actor,CYCLE_BILL);
     const request={ action:"issue",input }, {tenantId,workspaceId}=actor;
     return this.access.run(actor,async tx=>{
-      const prior=await this.previous(tx,actor,input.operationId,request);
+      const {row,prior}=await this.lockedAction(tx,actor,request);
       if (prior) return prior;
-      const row=await this.store.get(tx,actor,input.agreementId,input);
       const state=await cycleBilling(tx,this.store,actor,row,true);
       if (row.plan.enterprisePayer && state.creditSettlement===undefined) throw cycleConflict();
       const at=await cycleClock(tx), p=state.periods[state.issued.length];
@@ -471,9 +480,8 @@ export class RecurringRentalApplication {
     cyclePermit(actor,CYCLE_RECONCILE);
     const request={action:"correct",input};
     return this.access.run(actor,async tx=>{
-      const prior=await this.previous(tx,actor,input.operationId,request);
+      const {row,prior}=await this.lockedAction(tx,actor,request);
       if (prior) return prior;
-      const row=await this.store.get(tx,actor,input.agreementId,input);
       const state=await cycleBilling(tx,this.store,actor,row,true);
       const pending=state.pendingCorrection,at=await cycleClock(tx);
       if (!pending || state.correction || input.confirmed!==true || pending.changeId!==input.changeId
@@ -517,9 +525,8 @@ export class RecurringRentalApplication {
     cyclePermit(actor,CYCLE_RECONCILE);
     const request={action:"allocate",input}, {tenantId,workspaceId}=actor;
     return this.access.run(actor,async tx=>{
-      const prior=await this.previous(tx,actor,input.operationId,request);
+      const {row,prior}=await this.lockedAction(tx,actor,request);
       if (prior) return prior;
-      const row=await this.store.get(tx,actor,input.agreementId,input);
       const state=await cycleBilling(tx,this.store,actor,row,true);
       const source=state.sources.get(input.sourceId), bill=state.issued.find(b=>b.id===input.billId), at=await cycleClock(tx);
       if (!source || !bill || source.sourceHash!==input.sourceHash || source.remaining<input.amount || state.funding.pending

@@ -2,6 +2,7 @@
 import { sqltag as sql } from "@prisma/client/runtime/library";
 import { z } from "zod";
 import { isRealFundingEvent } from "./funding-events";
+import { inspectionClosureError } from "./inspection-customer-response";
 import { confirmedCorporateSettlement } from "./corporate-settlement-basis";
 import { corporateRentCash } from "./corporate-rent-cash";
 import { readCorporateCreditLedger } from "./postgres-corporate-ledger";
@@ -10,7 +11,8 @@ import { requestFingerprint as hash } from "./postgres-idempotency";
 import type { AgreementRow, CycleStore } from "./postgres-recurring-rental";
 import { cycleInputs, cycleOperation } from "./recurring-rental-validation";
 import { type CycleActor } from "./recurring-rental-access";
-import { cycleConflict, cycleQuote, type CycleTx } from "./postgres-recurring-source";
+import { cycleClock, cycleConflict, cycleQuote, type CycleTx } from "./postgres-recurring-source";
+import { cycleChangeFacts, keepsCycleRent } from "./postgres-recurring-progress";
 import { cycleRenewals } from "./postgres-recurring-renewal";
 import { cycleCorrection } from "./postgres-recurring-correction";
 import type { RentalCycleAgreement, RentalCycleAllocation, RentalCycleBill, RentalCycleCashSource, RentalCycleContact, RentalCycleReminder, RentalCycleSettlement } from "./recurring-rental";
@@ -93,6 +95,45 @@ export async function enterpriseCycleBilling(tx:CycleTx,store:CycleStore,actor:C
   return {row,grant,state:await orderBilling(tx,store,actor,row,orderId,order,corporateId)};
 }
 
+/** 原单转入待结的唯一动作决定已进入哪些期次。部分交回、换出件的实收、后续结算和查询时间
+ * 都不是整单交回。原单履约结束后仍可核对收退，不凭计划日期补造终止时点。 */
+async function closingEvidence(tx:CycleTx,{tenantId,workspaceId}:CycleActor,row:AgreementRow,orderId:string,status:string) {
+  const records=await tx.$queryRaw<Array<{action:string;moment:string|null;valid:boolean|null}>>(sql`
+    SELECT r.action,CASE WHEN r.action='order.settle' THEN s.body->>'completedAt'
+        WHEN r.action IN ('order.inspection','order.handover') THEN s.body->>'updatedAt'
+        ELSE s.body->>'cancelledAt' END AS moment,
+      r.status='succeeded' AND s.body->>'id'=o.id AND s.body->>'tenantId'=o."tenantId"
+      AND s.body->>'customerId'=o."customerId" AND s.body->>'quoteId'=o."quoteId"
+      AND CASE WHEN r.action='order.settle' THEN s.body->>'status'='completed' AND o.status='completed'
+          AND r."requestHash"=${hash({orderId})} AND s.body->>'completedAt'=to_char(o."completedAt",'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
+        WHEN r.action='order.inspection' THEN i.id IS NOT NULL AND r.response#>>'{inspection,stage}'='return'
+        WHEN r.action='order.handover' THEN o."ruleSnapshot"#>'{fulfillment,returnInspectionRequired}'='false'::jsonb
+        ELSE s.body->>'status'=o.status::text AND o.status IN ('cancelled','no_show')
+          AND (r.action='order.confirm_no_show')=(o.status='no_show')
+          AND s.body->>'cancelledAt'=to_char(o."cancelledAt",'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
+          AND s.body->>'cancellationReason'=o."cancellationReason" END AS valid
+    FROM rental_orders o JOIN rental_order_idempotency_records r ON r."tenantId"=o."tenantId" AND r."workspaceId"=o."workspaceId"
+      AND r."orderId"=o.id AND r.action IN ('order.handover','order.inspection','order.settle','order.cancel','order.expire_pending','order.confirm_no_show')
+    CROSS JOIN LATERAL (SELECT CASE WHEN r.action='order.inspection' THEN r.response->'order' ELSE r.response END AS body) s
+    LEFT JOIN rental_inspection_records i ON r.action='order.inspection' AND i."tenantId"=o."tenantId" AND i."workspaceId"=o."workspaceId"
+      AND i."orderId"=o.id AND i.id=r.response#>>'{inspection,id}' AND i.stage='return'
+    WHERE o."tenantId"=${tenantId} AND o."workspaceId"=${workspaceId} AND o.id=${orderId}
+      AND o."customerId"=${row.customerId} AND o."quoteId"=${row.quoteId}
+      AND (r.action NOT IN ('order.handover','order.inspection') OR s.body->>'status'='settling') LIMIT 3`);
+  if (!row.confirmedAt || records.length!==(status==="completed"?2:1)) return;
+  let returnedAt:Date|undefined,completedAt:Date|undefined,cancelledAt:Date|undefined;
+  for (const {action,moment,valid} of records) {
+    const at=moment && new Date(moment);
+    if (!valid || !at || !(at>=row.confirmedAt) || at.toISOString()!==moment) return;
+    if (action==="order.settle") completedAt=at;
+    else if (action==="order.inspection" || action==="order.handover") returnedAt=at;
+    else cancelledAt=at;
+  }
+  if (status==="cancelled" || status==="no_show") return cancelledAt && {cutoff:cancelledAt,cancelledAt};
+  if (!returnedAt || status==="completed" && (!completedAt || completedAt<returnedAt)) return;
+  return {cutoff:returnedAt,returnRecordedAt:returnedAt,completedAt};
+}
+
 async function orderBilling(tx:CycleTx,store:CycleStore,actor:CycleActor,row:AgreementRow,orderId:string,
   order:Awaited<ReturnType<CycleStore["access"]["order"]>>,corporateId?:string) {
   const {tenantId,workspaceId}=actor,{plan}=row;
@@ -104,33 +145,76 @@ async function orderBilling(tx:CycleTx,store:CycleStore,actor:CycleActor,row:Agr
   // 取消和关单不再补收。归还待结仍须沿 assertReadyToClose 核曾经足额实收和冻结，不能以归还代替释放。
   const terminal=cancelled || orderStatus==="completed";
   const ending=terminal || orderStatus==="settling";
+  const closing=ending ? await closingEvidence(tx,actor,row,orderId,orderStatus) : undefined;
   const funding=ending ? {...ledger.funding,security:{...ledger.funding.security,
     ...(terminal?{depositRequired:0,depositDue:0,preauthorizationRequired:0,pendingExtensionDeposit:0,pendingExtensionPreauthorization:0}:{}),
     depositRefunded:balance.deposit.refunded,preauthorizationReleased:balance.preauthorization.released}}
     :ledger.funding;
   // 变更有原成功收据但缺变更行时，金额不变也可能已换货。不能继续以旧承诺出账、催收或续约。
-  const [changes]=await tx.$queryRaw<Array<{applied:boolean;unlinked:boolean}>>(sql`
-    SELECT EXISTS (SELECT 1 FROM rental_order_changes c WHERE c."tenantId"=${tenantId} AND c."workspaceId"=${workspaceId}
+  const [changes]=await tx.$queryRaw<Array<{applied:boolean;unlinked:boolean;extensionIds:string[];
+    carrier:boolean;feeReviewPending:boolean|null;inspectionReviews:{exceptions:unknown}[]}>>(sql`
+    SELECT o."fulfillmentMode"='carrier_shipping' AS carrier,
+    -- 原结算还会核续租差额与检查异常。只取原闭单判定所用字段，说明、经办人和图片不进入周期投影。
+    COALESCE((SELECT jsonb_agg(jsonb_build_object('exceptions',CASE WHEN jsonb_typeof(i.exceptions)='array' THEN
+        (SELECT jsonb_agg(jsonb_build_object('reviewStatus',x->'reviewStatus','approvedChargeAmount',x->'approvedChargeAmount',
+          'customerResponseStatus',x->'customerResponseStatus')) FROM jsonb_array_elements(i.exceptions) x) END))
+      FROM rental_inspection_records i WHERE i."tenantId"=o."tenantId" AND i."workspaceId"=o."workspaceId"
+        AND i."orderId"=o.id AND i.exceptions IS DISTINCT FROM '[]'::jsonb),'[]'::jsonb) AS "inspectionReviews",
+    CASE WHEN EXISTS (SELECT 1 FROM rental_order_extensions e WHERE e."tenantId"=o."tenantId" AND e."workspaceId"=o."workspaceId"
+      AND e."orderId"=o.id AND e.status='effective' AND e."pricingSnapshot"#>>'{refundReview,status}'='pending') THEN true
+      WHEN o."feeReviews" IS NULL OR o."feeReviews"='null'::jsonb THEN false
+      WHEN jsonb_typeof(o."feeReviews")='array' THEN (SELECT CASE
+        WHEN bool_or(f->>'status'='pending') THEN true
+        WHEN bool_or(coalesce(f->>'status','') NOT IN ('approved','rejected')) THEN NULL ELSE false END
+        FROM jsonb_array_elements(o."feeReviews") f) END AS "feeReviewPending",
+    ARRAY(SELECT e.id FROM rental_order_extensions e WHERE e."tenantId"=o."tenantId" AND e."workspaceId"=o."workspaceId"
+      AND e."orderId"=o.id AND e.status='pending_payment' ORDER BY e.sequence LIMIT 2) AS "extensionIds",
+    EXISTS (SELECT 1 FROM rental_order_changes c WHERE c."tenantId"=${tenantId} AND c."workspaceId"=${workspaceId}
       AND c."orderId"=${orderId} AND c.status='applied') AS applied,
     EXISTS (SELECT 1 FROM rental_order_idempotency_records r WHERE r."tenantId"=${tenantId} AND r."workspaceId"=${workspaceId}
-      AND r."orderId"=${orderId} AND r.status='succeeded' AND r.action IN ('order.change.post-pickup-exchange','order.change.partial-cancel')
+      AND r."orderId"=${orderId} AND r.status='succeeded' AND r.action IN ('order.change.post-pickup-exchange','order.change.partial-cancel','order.resume_pickup')
       AND NOT EXISTS (SELECT 1 FROM rental_order_changes c WHERE c."tenantId"=r."tenantId" AND c."workspaceId"=r."workspaceId"
-        AND c."orderId"=r."orderId" AND c.status='applied' AND c.id=r.response#>>'{change,id}'
+        AND c."orderId"=r."orderId" AND c.status='applied' AND CASE WHEN r.action='order.resume_pickup' THEN
+          c.type='resume_pickup' AND c."afterSnapshot"->>'updatedAt'=r.response->>'updatedAt'
+        ELSE c.id=r.response#>>'{change,id}'
         AND c."idempotencyKey"=r."idempotencyKey" AND c.type=r.response#>>'{change,type}'
-        AND r.action=CASE WHEN c.type='post_pickup_exchange' THEN 'order.change.post-pickup-exchange' ELSE 'order.change.partial-cancel' END)) AS unlinked`);
+        AND r.action=CASE WHEN c.type='post_pickup_exchange' THEN 'order.change.post-pickup-exchange' ELSE 'order.change.partial-cancel' END END)) AS unlinked
+    FROM rental_orders o WHERE o."tenantId"=${tenantId} AND o."workspaceId"=${workspaceId} AND o.id=${orderId}
+      AND o."customerId"=${row.customerId} AND o."quoteId"=${row.quoteId}`);
   if (!changes) throw cycleConflict();
+  const observed=await cycleClock(tx);
+  const earlyReturn=closing?.returnRecordedAt && closing.returnRecordedAt<=observed
+    ? await earlyReturnEvidence(tx,actor,row,closing.returnRecordedAt.toISOString(),endAt,observed)
+    : ending && !cancelled ? null : undefined;
+  const feeReviewPending=inspectionClosureError(changes.inspectionReviews) || changes.feeReviewPending || earlyReturn?.status==="pending"
+    ? true : earlyReturn===null ? null : changes.feeReviewPending;
   const periodChanged = order.startAt.toISOString()!==plan.startAt || order.endAt.toISOString()!==plan.endAt
     || (order.effectiveEndAt ?? order.endAt).toISOString()!==endAt || order.fulfillmentLocationId!==plan.locationId
     || order.finalPayableAmount == null || changes.unlinked;
-  const changed=periodChanged || Number(order.finalPayableAmount)!==payable || changes.applied && !ledger.accountedChange;
+  const changeFacts=changes.applied && !ledger.accountedChange || ending && !cancelled
+    ? await cycleChangeFacts(tx,actor,row,changes.unlinked,observed) : undefined;
+  const returnUnverified=ending && !cancelled && (!closing?.returnRecordedAt || closing.returnRecordedAt>observed
+    || !changeFacts?.changesComplete || !changeFacts.facts.evidenceComplete
+    || changeFacts.facts.pickups.some(item=>item.pendingReturnQuantity!==0)
+    || !changeFacts.facts.pickups.length && !changeFacts.facts.consumptions?.length);
+  const changed=periodChanged || Number(order.finalPayableAmount)!==sumMoney([payable,-(changeFacts?.serviceCredit ?? 0)])
+    || returnUnverified || earlyReturn===null || changes.applied && changeFacts && !keepsCycleRent(changeFacts,ledger.correction?.changeId);
   const pendingCorrection=!cancelled && !periodChanged && ledger.pendingCorrection?.revisedRent===Number(order.finalPayableAmount)
     && !ledger.renewals.length ? ledger.pendingCorrection : undefined;
   const review:RentalCycleAgreement["review"]=cancelled?"original_cancelled":changed?"original_changed":uncertain?"funding_pending":
     funding.unallocated>0 || funding.unallocatedRefund>0 || balance.rental.securityCaptured>0 || funding.unallocatedCorporate ? "allocation_pending" : undefined;
   const {sources,issued,allocations,appliedPayments,renewals,periods,contacts}=ledger;
+  // 原订单也允许独立申请续租。只补押金或保障时租金增量可为零，不能按金额推断没有申请。
+  // 归还待结以后原交易已不允许生效，遗留申请不再计入待收，也不能遮蔽原单超收。
+  const pending=renewals.filter(r=>r.status==="pending_payment");
+  const awaitingRenewal=!ending && (changes.extensionIds.length>0 || pending.length>0 || balance.rental.pendingExtensionAmount>0
+    || balance.deposit.pendingExtensionAmount>0 || balance.preauthorization.pendingExtensionAmount>0);
+  const pendingApplication=awaitingRenewal && changes.extensionIds.length===1 && pending.length===1
+    && pending[0].extensionId===changes.extensionIds[0] ? pending[0] : undefined;
   return {orderStatus,review,funding,ending,terminal,sources,issued,allocations,appliedPayments,orderId,renewals,periods,endAt,contacts,
+    awaitingRenewal,pendingApplication,carrier:changes.carrier,feeReviewPending,
     billedExcess:ledger.billedExcess,
-    completedAt:order.completedAt && row.confirmedAt && order.completedAt>=row.confirmedAt ? order.completedAt : undefined,
+    closing,changeFacts,earlyReturn,
     unverifiedSecurity:ledger.unverifiedSecurity,
     orderPayable:balance.rental.payable,orderBalance:balance.rental.balance,preauthorizationFrozen:balance.preauthorization.frozen,
     pendingCorrection,correction:ledger.correction,
@@ -419,6 +503,72 @@ function cancellationCharges(orderId:string,original:unknown,current:unknown,adj
 
 type Closeout=NonNullable<RentalCycleSettlement["closeout"]>;
 type Progress=NonNullable<RentalCycleAgreement["progress"]>;
+const adjustmentAmount=z.number().finite().min(0).max(9999999999.99).refine(n=>roundMoney(n)===n);
+const adjustmentTime=z.string().datetime({offset:true});
+const returnReview=z.object({id:z.string().min(1),createdAt:adjustmentTime,status:z.enum(["pending","approved","rejected"]),
+  suggestedAmount:adjustmentAmount.nullable(),maximumAmount:adjustmentAmount.optional(),
+  decidedAmount:adjustmentAmount.optional(),reviewedAt:adjustmentTime.optional()});
+const returnLines=z.array(z.object({code:z.string(),type:z.literal("early_return_refund"),
+  amount:z.number().finite().negative().refine(n=>roundMoney(n)===n),recordedAt:adjustmentTime.optional()})).max(1);
+
+/** 原整单交接有且只有一个来源。只核该次直接核减或无 sourceId 的整单审核，不能按同行金额认领换货或服务退款。 */
+async function earlyReturnEvidence(tx:CycleTx,{tenantId,workspaceId}:Pick<CycleActor,"tenantId"|"workspaceId">,
+  row:AgreementRow,returnedAt:string,endAt:string,at:Date):Promise<Closeout["earlyReturn"]> {
+  if (!row.orderId || !row.confirmedAt) return null;
+  const direct="early_return_refund:"+row.orderId, reviewed=direct+":order";
+  const rows=await tx.$queryRaw<Array<{lines:unknown;review:unknown;valid:boolean|null}>>(sql`
+    WITH original AS (
+      SELECT o.id,o."chargeLines",o."feeReviews",r.action,
+        CASE WHEN r.action='order.inspection' THEN r.response->'order' ELSE r.response END AS body
+      FROM rental_orders o JOIN rental_order_idempotency_records r ON r."tenantId"=o."tenantId"
+        AND r."workspaceId"=o."workspaceId" AND r."orderId"=o.id AND r.status='succeeded'
+        AND r.action IN ('order.handover','order.inspection','order.fee-review')
+      WHERE o."tenantId"=${tenantId} AND o."workspaceId"=${workspaceId} AND o.id=${row.orderId}
+        AND o."customerId"=${row.customerId} AND o."quoteId"=${row.quoteId}
+    ), evidence AS (
+      SELECT action,body->>'updatedAt' AS moment,body->>'status' AS status,
+        jsonb_path_query_array("chargeLines",'$[*] ? (@.code == $direct || @.code == $reviewed)',
+          jsonb_build_object('direct',${direct}::text,'reviewed',${reviewed}::text)) AS lines,
+        jsonb_path_query_array(body->'chargeLines','$[*] ? (@.code == $direct || @.code == $reviewed)',
+          jsonb_build_object('direct',${direct}::text,'reviewed',${reviewed}::text)) AS saved,
+        jsonb_path_query_array(coalesce("feeReviews",'[]'::jsonb),
+          '$[*] ? (@.type == "early_return_refund" && (!exists(@.sourceId) || @.sourceId == null))') AS reviews,
+        jsonb_path_query_array(coalesce(body->'feeReviews','[]'::jsonb),
+          '$[*] ? (@.type == "early_return_refund" && (!exists(@.sourceId) || @.sourceId == null))') AS prior
+      FROM original WHERE body->>'id'=id AND body->>'tenantId'=${tenantId} AND body->>'customerId'=${row.customerId}
+        AND body->>'quoteId'=${row.quoteId} AND body->>'currency'=${row.plan.currency}
+        AND jsonb_typeof("chargeLines")='array' AND jsonb_typeof(body->'chargeLines')='array'
+        AND ("feeReviews" IS NULL OR jsonb_typeof("feeReviews") IN ('array','null'))
+        AND coalesce(jsonb_typeof(body->'feeReviews'),'null') IN ('array','null')
+    )
+    SELECT h.lines,h.reviews->0 AS review,CASE WHEN h.reviews='[]'::jsonb THEN h.prior=h.reviews AND h.saved=h.lines
+      ELSE jsonb_array_length(h.reviews)=1 AND jsonb_array_length(h.prior)=1 AND h.saved='[]'::jsonb
+        AND h.prior#>>'{0,status}'='pending' AND (h.prior->0)-'status'=(h.reviews->0)-ARRAY['status','reviewedAt','reviewedBy','decidedAmount','reason']
+        AND CASE WHEN h.reviews#>>'{0,status}'='pending' THEN h.reviews=h.prior AND h.lines='[]'::jsonb
+          ELSE (SELECT count(*)=1 FROM evidence p WHERE p.action='order.fee-review' AND p.prior=h.reviews
+            AND p.moment=h.reviews#>>'{0,reviewedAt}' AND p.saved=h.lines) END END AS valid
+    FROM evidence h WHERE h.action IN ('order.handover','order.inspection') AND h.status='settling' AND h.moment=${returnedAt} LIMIT 2`);
+  if (rows.length!==1 || !rows[0].valid) return null;
+  const lines=returnLines.safeParse(rows[0].lines).data;
+  if (!lines) return null;
+  const [entry]=lines;
+  if (rows[0].review===null) {
+    if (!entry) return returnedAt<endAt ? {status:"no_adjustment"} : undefined;
+    const stamp=entry.recordedAt && Date.parse(entry.recordedAt);
+    return entry.code===direct && stamp && stamp>=row.confirmedAt.getTime() && stamp<=Date.parse(returnedAt)
+      ? {status:"direct",recordedAt:entry.recordedAt,reduction:-entry.amount} : null;
+  }
+  const review=returnReview.safeParse(rows[0].review).data;
+  if (!review || !(Date.parse(review.createdAt)>=row.confirmedAt.getTime() && Date.parse(review.createdAt)<=Date.parse(returnedAt))) return null;
+  const {status,suggestedAmount,maximumAmount,decidedAmount,reviewedAt}=review;
+  const limit=suggestedAmount ?? maximumAmount;
+  if (limit===undefined) return null;
+  if (status==="pending") return !entry && !reviewedAt && decidedAmount===undefined ? {status,suggestedAmount,maximumAmount} : null;
+  if (!reviewedAt || !(Date.parse(reviewedAt)>=Date.parse(returnedAt) && Date.parse(reviewedAt)<=at.getTime())
+    || decidedAmount===undefined || decidedAmount>limit || status==="rejected" && decidedAmount!==0
+    || (decidedAmount===0 ? !!entry : !entry || entry.code!==reviewed || entry.amount!==-decidedAmount)) return null;
+  return {status,suggestedAmount,maximumAmount,recordedAt:reviewedAt,...(status==="approved"?{reduction:decidedAmount}:{})};
+}
 /** 只按本次已核的原交接和服务判断。关单时点不能用查询时点替代；已归还不代表已解除保障。 */
 function closeoutChecks(state:CycleBilling,progress:Progress,cutoff:string|undefined):Closeout["checks"] {
   const {handovers,originalServices}=progress;
@@ -507,29 +657,26 @@ export async function cycleCloseout(tx:CycleTx,{tenantId,workspaceId}:CycleActor
   at:Date,progress:Progress):Promise<RentalCycleSettlement["closeout"]> {
   if (!state.ending) return;
   const {orderId,orderPayable:payable,orderBalance}=state;
-  const [source]=await tx.$queryRaw<Array<{adjustment:string;cancelledAt:Date|null;completedAt:Date|null;
-    original:unknown;currentLines:unknown;feeReviewPending:boolean|null}>>(sql`
-    SELECT o."adjustmentAmount"::text AS adjustment,o."cancelledAt",o."completedAt",
+  const [source]=await tx.$queryRaw<Array<{adjustment:string;
+    original:unknown;currentLines:unknown}>>(sql`
+    SELECT o."adjustmentAmount"::text AS adjustment,
       CASE WHEN o."cancelledAt" IS NOT NULL THEN q."chargeLines" END AS original,
-      CASE WHEN o."cancelledAt" IS NOT NULL THEN o."chargeLines" END AS "currentLines",
-      CASE WHEN o."feeReviews" IS NULL OR o."feeReviews"='null'::jsonb THEN false
-        WHEN jsonb_typeof(o."feeReviews")='array' THEN (SELECT CASE
-          WHEN bool_or(f->>'status'='pending') THEN true
-          WHEN bool_or(coalesce(f->>'status','') NOT IN ('approved','rejected')) THEN NULL ELSE false END
-          FROM jsonb_array_elements(o."feeReviews") f) END AS "feeReviewPending"
+      CASE WHEN o."cancelledAt" IS NOT NULL THEN o."chargeLines" END AS "currentLines"
     FROM rental_orders o JOIN rental_quotes q ON q."tenantId"=o."tenantId" AND q."workspaceId"=o."workspaceId"
       AND q.id=o."quoteId" AND q."consumedOrderId"=o.id AND q."payableAmount"=o."payableAmount"
     WHERE o."tenantId"=${tenantId} AND o."workspaceId"=${workspaceId} AND o.id=${orderId}
       AND o."customerId"=${row.customerId} AND q.id=${row.quoteId} AND o."finalPayableAmount"=${payable}
       AND o."payableAmount"+o."adjustmentAmount"=o."finalPayableAmount"`);
   if (!source) throw cycleConflict();
-  const {cancelledAt,completedAt,feeReviewPending}=source;
-  const recorded=(date:Date|null)=>date && row.confirmedAt && date>=row.confirmedAt && date<=at ? date.toISOString() : undefined;
-  const cancellation=recorded(cancelledAt) && state.review==="original_cancelled"
+  const {feeReviewPending,closing}=state;
+  const recorded=(date?:Date)=>date && date<=at ? date.toISOString() : undefined;
+  const cancelledAt=recorded(closing?.cancelledAt),completedAt=recorded(closing?.completedAt);
+  const cutoff=recorded(closing?.cutoff);
+  const cancellation=cancelledAt && state.review==="original_cancelled"
     ? cancellationCharges(orderId,source.original,source.currentLines,Number(source.adjustment)) : undefined;
-  const known=!state.funding.pending && !state.pendingRenewal && !state.renewals.some(r=>r.status==="pending_payment");
-  const cutoff=state.review==="original_cancelled" ? recorded(cancelledAt) : state.terminal ? recorded(completedAt) : at.toISOString();
-  return {payable,feeReviewPending,cancelledAt:recorded(cancelledAt),completedAt:recorded(completedAt),cancellation,
+  const known=!state.funding.pending && !state.pendingRenewal;
+  return {payable,feeReviewPending,cancelledAt,completedAt,returnRecordedAt:recorded(closing?.returnRecordedAt),cancellation,
+    earlyReturn:state.earlyReturn,
     checks:closeoutChecks(state,progress,cutoff),serviceReviews:await serviceReviews(tx,{tenantId,workspaceId},row,progress.originalServices,at),
     outstanding:known?Math.max(0,orderBalance):null,excess:known?Math.max(0,-orderBalance):null};
 }
@@ -567,12 +714,14 @@ export function cycleReminders(state:CycleBilling, view:RentalCycleAgreement) {
   if (state.unverifiedSecurity || view.funding.preauthorizationHeld>0 || state.ending && view.funding.depositHeld>0 || !state.terminal && missing)
     add("security_review",state.orderId);
   if (state.ending) return result;
-  const pending=state.renewals.find(r=>r.status==="pending_payment");
+  const pending=state.pendingApplication;
   const finalPeriod=state.periods.at(-1);
   if (pending) add("renewal_pending",pending.extensionId,pending.confirmedAt);
-  else if (finalPeriod && finalPeriod.startAt<=view.observedAt && view.observedAt<state.endAt
+  else if (!state.awaitingRenewal && !state.carrier && !view.plan.enterprisePayer && state.feeReviewPending===false
+    && state.renewals.length<366 && state.periods.length<366 && finalPeriod && finalPeriod.startAt<=view.observedAt && view.observedAt<state.endAt
     && (state.orderStatus==="ready_for_pickup" || state.orderStatus==="renting")
     && (!state.review || state.review==="allocation_pending") && view.progress?.changesComplete
+    && view.progress.effectiveEndAt===state.endAt && !state.unverifiedSecurity
     && !view.progress.changes.some(c=>c.type==="partial_line_cancel") && view.progress.handovers.evidenceComplete
     && view.progress.handovers.returns.length===view.progress.changes.filter(c=>c.type==="post_pickup_exchange" && c.exchange).length)
     add("renewal_review",state.orderId,state.endAt,finalPeriod.sequence);
@@ -583,9 +732,10 @@ export function cycleReminders(state:CycleBilling, view:RentalCycleAgreement) {
 export function cycleSettlement(state:CycleBilling, bills:readonly RentalCycleBill[], at:Date):RentalCycleSettlement {
   const applied=new Map<string,RentalCycleSettlement["transactions"][number]["applied"]>();
   const unpaid:number[]=[], due:number[]=[], overdue:number[]=[];
-  let known=!state.review;
+  let known=!state.review, deadlinesKnown=true;
   for (const bill of bills) {
-    if (bill.unpaid===null || bill.overdue===null) known=false;
+    if (bill.overdue===null) deadlinesKnown=false;
+    if (bill.unpaid===null) known=false;
     else {
       unpaid.push(bill.unpaid);
       if (Date.parse(bill.dueAt)<=at.getTime()) due.push(bill.unpaid);
@@ -599,12 +749,15 @@ export function cycleSettlement(state:CycleBilling, bills:readonly RentalCycleBi
   }
   const transactions=[...state.sources.values()].sort((a,b)=>Date.parse(a.occurredAt)-Date.parse(b.occurredAt) || a.sourceId.localeCompare(b.sourceId))
     .map(({kind,occurredAt,amount,sourceId,reversedAt})=>({kind,occurredAt,amount,...(reversedAt?{reversedAt}:{}),applied:applied.get(sourceId) ?? []}));
-  const dueNow=known && state.billedExcess===0 && state.orderBalance>=0 ? sumMoney(due) : null;
+  // 仍待裁定的原费用、非本协议的待补款不能产生收款指引。原账单和已收、已分配明细保持可核。
+  const dueNow=known && deadlinesKnown && state.billedExcess===0 && state.orderBalance>=0 && state.feeReviewPending===false
+    && (!state.ending || !!state.closing && state.closing.cutoff<=at)
+    && (!state.awaitingRenewal || state.pendingApplication) ? sumMoney(due) : null;
   const pendingRenewal=state.pendingRenewal;
   return {transactions,pendingRenewal,billedUnpaid:known?sumMoney(unpaid):null,billedExcess:known?state.billedExcess:null,
-    dueNow,overdue:known?sumMoney(overdue):null,
-    basis:dueNow===null?"review":dueNow===0?"none_due":!state.creditSettlement && pendingRenewal===0 && state.funding.due===dueNow
-      && !state.renewals.some(renewal=>renewal.status==="pending_payment") ? "order_balance" : "different_balance"};
+    dueNow,overdue:known && deadlinesKnown?sumMoney(overdue):null,
+    basis:dueNow===null?"review":dueNow===0?"none_due":!state.creditSettlement && !state.awaitingRenewal && state.funding.due===dueNow
+      ? "order_balance" : "different_balance"};
 }
 export function cycleBillView(state: CycleBilling, bill: Issued, at:Date, mayContact=false): RentalCycleBill {
   const allocations=state.allocations.get(bill.id) ?? [];
@@ -615,13 +768,17 @@ export function cycleBillView(state: CycleBilling, bill: Issued, at:Date, mayCon
   const amount=state.periods[bill.sequence-1].amount, delta=sumMoney([amount,-collected,-corporateApplied,refunded]);
   const settled=delta===0 && !state.funding.unallocatedRefund && state.review==="allocation_pending";
   const known=state.review===undefined || settled;
-  const contact=mayContact && known && state.billedExcess===0 && delta>0 && at>bill.dueAt && state.funding.due>=delta && !state.creditSettlement
-    && !state.contacts.has(bill.id) && !state.pendingRenewal && !state.renewals.some(r=>r.status==="pending_payment");
+  // 可以提前开单。整单已经交回而该期还没开始时，保留账单与分配原件，
+  // 不按日历把这笔待核余额推成逾期，也不把它并入可催收的整单到期额。
+  const entered=!state.ending || !!state.closing && state.closing.cutoff<=at && bill.startAt<state.closing.cutoff;
+  const overdue=known && (entered || delta<=0) ? delta>0 && at>bill.dueAt : null;
+  const contact=mayContact && overdue===true && state.billedExcess===0 && state.funding.due>=delta && !state.creditSettlement
+    && !state.contacts.has(bill.id) && state.feeReviewPending===false && !state.awaitingRenewal;
   return {billId:bill.id,sequence:bill.sequence,issuedAt:bill.issuedAt.toISOString(),dueAt:bill.dueAt.toISOString(),amount,
     ...(state.creditSettlement?{corporateApplied}:{}),
     ...(known && delta<0?{excess:-delta}:{}),
     ...(state.correction && bill.revision<state.correction.revision?{issuedAmount:money(bill.amount)}:{}),
     ...(contact?{contactReminderId:contactKey(state.orderId,bill)}:{}),
-    allocations,collected,refunded,unpaid:known?Math.max(0,delta):null,overdue:known?delta>0 && at>bill.dueAt:null,
+    allocations,collected,refunded,unpaid:known?Math.max(0,delta):null,overdue,
     collection:!known?"unknown":delta<0?"excess":delta===0?"settled":delta<amount?"partial":"unpaid"};
 }

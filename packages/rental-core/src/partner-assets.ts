@@ -151,6 +151,8 @@ export interface PartnerSettlementSource {
   /** 可归属到本次扣项的原工单价内税。扣分成基数时沿用未税口径，直接扣应付沿实际确认费用。 */
   workIncludedTax?: number;
   rent?: { orderLineId: string; quoteLine: number; feeAmount: number; attributedAmount: number; confirmedAt: string; cashEventId: string;
+    /** 企业核销冲销仍引用原核销事件。冲销号及原登记分开保留，跨月时可按原分录键核回同一份额。 */
+    reversal?: { id: string; originalKey: string; originalOccurredAt: string; originalRecordedAt: string };
     /** amount 保留原实收或实退。整笔可核的价内税仅在分成基数中扣一次，退款沿同一报价的税额变化。 */
     tax?: { basis: "quote" | "adjusted" | "reduction"; quoteId: string; rate: number; includedTax: number };
     /** 原人工归属正式撤销后，本期该份额为零。原发生日和分录键不变，登记日取撤销日，原款不发生收退。 */

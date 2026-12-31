@@ -7,6 +7,17 @@ const dimensions = ["pieces", "grams", "cubicCentimeters"] as const;
 const zero = (): TransportLoad => ({ pieces: 0, grams: 0, cubicCentimeters: 0 });
 const minute = 60000;
 
+/** 同一份核定可按日拆成多个连续时段。覆盖范围按半开区间推进，不能跨过中间的空档。 */
+export function coversDispatchInterval(from: number, to: number, intervals: { from: number; to: number }[]) {
+  let covered = from;
+  for (const interval of intervals.sort((a, b) => a.from - b.from)) {
+    if (interval.from > covered) return false;
+    covered = Math.max(covered, interval.to);
+    if (covered >= to) return true;
+  }
+  return false;
+}
+
 export function requireDispatchGoods(goods: DispatchStop["goods"], items: Pick<DispatchItem, "allocationId" | "quantity">[], complete: boolean) {
   const remaining = new Map(items.map(row => [row.allocationId, row.quantity]));
   if (remaining.size !== items.length) throw new ConflictException("同一原分配不得重复装载或回收");
@@ -55,8 +66,8 @@ export function dispatchLoad(plan: DispatchPlan, driver: Extract<DispatchResourc
     depart = next;
   }
   for (const resource of [driver, capacity]) {
-    if (!resource.enabled || resource.locationId !== plan.locationId
-      || !resource.shifts.some(shift => Date.parse(shift.startAt) <= start && Date.parse(shift.endAt) >= depart))
+    const shifts = resource.shifts.map(shift => ({ from: Date.parse(shift.startAt), to: Date.parse(shift.endAt) }));
+    if (!resource.enabled || resource.locationId !== plan.locationId || !coversDispatchInterval(start, depart, shifts))
       throw new ConflictException("人员或运力当前未启用、地点不符或班次未覆盖装车至回仓卸货");
   }
   for (const code of requirements) if (!driver.qualifications.some(row => row.code === code

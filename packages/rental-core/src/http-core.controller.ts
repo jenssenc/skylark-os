@@ -2887,9 +2887,13 @@ export class RentalCoreController {
         throw new BadRequestException("员工端只能提交当前员工上传的检查影像");
       }
     }
+    let warehouseProof: string[] | undefined;
     if (current.fulfillmentMode === "carrier_shipping" && stage === "return") {
-      await this.assertCarrierProofFiles(req, id, evidenceIds, ["return-evidence", "carrier-shipment-evidence"]);
       if (partialReturn) throw new ConflictException("承运寄送须仓库整单验收后统一结算，不能部分归还");
+      // 员工签字已按原批次核过，随检查留存。仓库里程碑必须另有实收凭证，不能以签字代替。
+      const proofIds = getRequestIdentity()?.staffApi
+        ? evidenceIds.filter(fileId => fileId !== body.handoverSignatureFileAssetId) : evidenceIds;
+      warehouseProof = await this.assertCarrierProofFiles(req, id, proofIds, ["return-evidence", "carrier-shipment-evidence"]);
     }
     const submissionBody = { ...body, attachments, ...(getRequestIdentity()?.staffApi ? { operator: req.user.displayName } : {}) };
     // 逾期费与提前归还退款都在事务内锁单之后重算（见 returnCharges）。这里只留下
@@ -2952,23 +2956,24 @@ export class RentalCoreController {
             )
           : undefined;
         overdueAmount = charges?.overdue.amount ?? 0;
-        if (stage === "return" && current.fulfillmentMode === "carrier_shipping") {
+        let handoff: { carrierName: string; trackingNumber: string } | undefined;
+        if (warehouseProof) {
           const events = await this.carrierShipmentEvents(tenantId, id, tx);
           const error = carrierShipmentEventError({
             mode: current.fulfillmentMode, orderStatus: current.status, eventType: "warehouse_received", occurredAt: returnedAt,
             events: events.map((row) => ({ type: row.type as RentalCarrierShipmentEventType, occurredAt: row.occurredAt }))
           });
           if (error) throw new ConflictException(`${error}；保持库存占用并转人工核实`);
+          handoff = events.find(row => row.type === "customer_handoff");
+          if (!handoff) throw new ConflictException("缺少客户交寄运单，不能登记仓库验收");
         }
         const created = await this.service.createInspection(tenantId, id, submissionBody, req.user.displayName, charges ?? {}, tx);
-        if (stage === "return" && current.fulfillmentMode === "carrier_shipping") {
-          const handoff = (await this.carrierShipmentEvents(tenantId, id, tx)).find((row) => row.type === "customer_handoff");
-          if (!handoff) throw new ConflictException("缺少客户交寄运单，不能登记仓库验收");
+        if (handoff && warehouseProof) {
           await tx.rentalCarrierShipmentEvent.create({
             data: {
               tenantId, workspaceId: this.service.resolveWorkspaceId(tenantId), orderId: id,
               type: "warehouse_received", occurredAt: new Date(returnedAt), carrierName: handoff.carrierName,
-              trackingNumber: handoff.trackingNumber, evidenceFileAssetIds: evidenceIds,
+              trackingNumber: handoff.trackingNumber, evidenceFileAssetIds: warehouseProof,
               recordedBy: req.user.displayName,
               idempotencyKey: createHash("sha256").update(`${id}:warehouse-received:${inspectionKey ?? evidenceBatchId}`).digest("hex")
             }

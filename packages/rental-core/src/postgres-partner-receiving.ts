@@ -316,12 +316,20 @@ export function partnerReturn(record: PartnerRecord, input: PartnerInput<"return
     locationId: exit.locationId, condition: input.condition, evidenceReference: input.evidenceReference, attachmentReferences: input.attachmentReferences });
 }
 
-/** 分批归还会拆出已还行。仅查仍在分配或实领的余行，预订到期不等于实物已交回。
- * 与实际退出复核一样沿原预订、分配地点和履约地点定位，只返回受权池的冲突类别。 */
-async function lotAssignments(tx: RentalCoreFactTransaction, { tenantId, workspaceId }: PartnerActor, pools: PartnerPool[]) {
-  if (!pools.length) return [];
-  return tx.$queryRaw<Array<PartnerPool & { picked: boolean }>>(sql`
-    SELECT DISTINCT p."itemGroupId",p."locationId",a.status='picked_up' AS picked
+/** 分批归还拆出已还行，预订到期不能代替实物交回。旧版锁定的换入件沿原归还口径视为实领。
+ * 单件按原 ID，数量沿原预订、分配地点和履约地点定位，只返回受权对象和池的冲突类别。 */
+async function assignedResources(tx: RentalCoreFactTransaction, { tenantId, workspaceId }: PartnerActor,
+  single: string[], pools: PartnerPool[]) {
+  type Resource = { picked: boolean } & ({ assetId: string } | { assetId: null } & PartnerPool);
+  const picked = sql`(a.status='picked_up' OR a.status='locked' AND NULLIF(a.metadata->>'exchangeId','') IS NOT NULL)`;
+  const queries = [];
+  if (single.length) queries.push(sql`
+    SELECT DISTINCT a."assetId",NULL::text AS "itemGroupId",NULL::text AS "locationId",${picked} AS picked
+    FROM rental_allocations a JOIN rental_orders o ON o.id=a."orderId"
+    WHERE o."tenantId"=${tenantId} AND o."workspaceId"=${workspaceId}
+      AND a."assetId" IN (${join(single)}) AND a.status IN (${join(ACTIVE_ASSIGNMENTS)})`);
+  if (pools.length) queries.push(sql`
+    SELECT DISTINCT NULL::text AS "assetId",p."itemGroupId",p."locationId",${picked} AS picked
     FROM jsonb_to_recordset(CAST(${JSON.stringify(pools)} AS jsonb)) AS p("itemGroupId" text,"locationId" text)
     JOIN rental_allocations a ON a."itemGroupId"=p."itemGroupId" AND a."assetId" IS NULL
       AND a.quantity>0 AND a.status IN (${join(ACTIVE_ASSIGNMENTS)})
@@ -330,6 +338,7 @@ async function lotAssignments(tx: RentalCoreFactTransaction, { tenantId, workspa
       AND r."orderId"=o.id AND r."orderLineId"=a."orderLineId" AND r."itemGroupId"=a."itemGroupId"
       AND (a.metadata->>'reservationId' IS NULL OR r.id=a.metadata->>'reservationId')
     WHERE COALESCE(r."locationId",a.metadata->>'locationId',o."fulfillmentLocationId")=p."locationId"`);
+  return queries.length ? tx.$queryRaw<Resource[]>(join(queries, " UNION ALL ")) : [];
 }
 
 /** 归还缓冲、在途和原单已分配但未领取的实物都要保留。数量订单没有逐批证据时只提示同池占用。 */
@@ -359,11 +368,11 @@ async function custodyConflicts(tx: RentalCoreFactTransaction, actor: PartnerAct
     for (const id of assigned) reserved.add(id);
     if (assigned.size < row.quantity) pools.add(partnerPoolKey(row));
   }
-  const assignments = single.length ? await tx.rentalAllocation.findMany({ where: { order: { tenantId, workspaceId }, assetId: { in: single },
-    status: { in: ACTIVE_ASSIGNMENTS } }, select: { assetId: true, status: true } }) : [];
-  for (const row of assignments) if (row.assetId) (row.status === "picked_up" ? picked : reserved).add(row.assetId);
   const pickedPools = new Set<string>(), quantities = [...lotPools.values()];
-  for (const row of await lotAssignments(tx, actor, quantities)) (row.picked ? pickedPools : pools).add(partnerPoolKey(row));
+  for (const row of await assignedResources(tx, actor, single, quantities)) {
+    if (row.assetId === null) (row.picked ? pickedPools : pools).add(partnerPoolKey(row));
+    else (row.picked ? picked : reserved).add(row.assetId);
+  }
   const resources = [{ assetId: { in: single } }, ...quantities.map(pool => ({ ...pool, assetId: null }))];
   const select = { assetId: true, locationId: true, itemGroupId: true } as const;
   const works = await tx.rentalWorkOrder.findMany({ where: { tenantId, workspaceId, OR: resources,

@@ -12,7 +12,7 @@ import { requestFingerprint as hash } from "./postgres-idempotency";
 import type { WaitActor, WaitTx, WaitScope } from "./waitlist-authority";
 import { assertWaitServiceLines, demandSchema, waitDemandKey, waitItems, waitLocations, waitServiceIdsUnique } from "./waitlist-validation";
 import { WaitStore, waitClock, waitRow, requireActive, type WaitRow } from "./postgres-waitlist";
-import { completeWaitOrderLinks } from "./postgres-waitlist-scan";
+import { completeWaitOrderLinks, waitUnitInPool } from "./postgres-waitlist-scan";
 import { bindWaitConsumption, waitActiveObservationRevision, waitKey, waitOrderProof, waitQuoteComparison, waitSelectionBound,
   waitSelectionHash, waitSelectionSource } from "./postgres-waitlist-order";
 import { assertWaitlistCandidateSpecifications, waitlistCandidateMatchesQuote, type WaitlistMatchInput } from "./waitlist-matching";
@@ -112,14 +112,24 @@ interface Selection extends WaitScope {
   intentId: string | null; revision: number | null; orderId: string | null; quoteId: string; customerId: string;
   orderOperationId: string | null; orderKey: string | null; orderRequest: { fingerprint: string } | null;
 }
-// 原建单已经锁住本次实际使用的库存池。仅在本单内部留存每笔预占当时的实物上限，
-// 供两次巡检之间占走末件又释放时核实中断。上限不扣其他人的预占，不作任何可售判定。
+// 原建单已锁住库存池，v.moment 是本次关联时刻。实物上限与覆盖本单全期的其他占用分开留数，
+// 不记录其他客户或订单，也不把前后两笔部分重叠的预占相加。仅供核实两次巡检之间的中断。
 function lockedPoolLimits({ tenantId, workspaceId }: WaitScope, orderId: string) {
   return sql`(SELECT COALESCE(jsonb_object_agg(r.id,jsonb_build_object(
     'item',r."itemGroupId",'place',r."locationId",'quantity',r.quantity,'mode',m."inventoryMode",
+    'covered',jsonb_build_object('at',v.moment,'from',r."startAt",'until',r."endAt",'held',(
+      SELECT COALESCE(sum(other.quantity-other."releasedQuantity"),0) FROM rental_reservations other
+      JOIN rental_orders owner ON owner."tenantId"=other."tenantId" AND owner."workspaceId"=other."workspaceId" AND owner.id=other."orderId"
+      WHERE other."tenantId"=r."tenantId" AND other."workspaceId"=r."workspaceId" AND other."orderId"<>r."orderId"
+        AND other."itemGroupId"=r."itemGroupId" AND other."locationId"=r."locationId"
+        AND other."releasedQuantity">=0 AND other.quantity>other."releasedQuantity" AND other."startAt"<other."endAt"
+        AND other."createdAt"<=v.moment AND other."updatedAt"<=v.moment AND owner."createdAt"<=v.moment AND owner."cancelledAt" IS NULL
+        AND (other.status='soft' AND other."expiresAt">GREATEST(v.moment,statement_timestamp() AT TIME ZONE 'UTC')
+          OR other.status IN ('confirmed','fulfilled') AND other."expiresAt" IS NULL)
+        AND (m."inventoryMode"='consumable' OR other."startAt"<=r."startAt" AND other."endAt">=r."endAt"))),
     'ceiling',CASE WHEN m."inventoryMode"='serialized' THEN (SELECT count(*) FROM rental_assets a
       WHERE a."tenantId"=r."tenantId" AND a."workspaceId"=r."workspaceId" AND a."locationId"=r."locationId"
-        AND a."itemGroupId"=r."itemGroupId")
+        AND a."itemGroupId"=r."itemGroupId" AND ${waitUnitInPool(sql`r."endAt"`,sql`r."startAt"`)})
       WHEN b."maintenanceQuantity" BETWEEN 0 AND b."onHandQuantity" THEN b."onHandQuantity"-b."maintenanceQuantity" END)), '{}'::jsonb)
     FROM rental_reservations r JOIN rental_item_groups m ON m."tenantId"=r."tenantId" AND m."workspaceId"=r."workspaceId"
       AND m.id=r."itemGroupId" AND m."inventoryMode" IN ('serialized','quantity','consumable')

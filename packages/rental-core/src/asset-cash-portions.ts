@@ -8,14 +8,15 @@ type Part = { event: RentCashEvent; allocationId: string | null; amount: number;
 const cents = (amount: number) => Math.round(amount * 100);
 const compare = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0;
 
+function automaticParts(sources: readonly RentCashEvent[]): Part[] {
+  return sources.map(event => ({ event, amount: event.amount, allocationId: null, recordedAt: event.at }));
+}
+
 /** 已撤回的人工分配不再有效。企业原核销冲销则保留原笔和冲销两笔。 */
 export function cashPartsByLine(cash: ConfirmedRentCash) {
   if (cash.status === "pending" && cash.reconciliation) return reconciledCashPartsByLine(cash.reconciliation);
   const lines = new Map<string, Part[]>();
-  if (cash.status === "attributed") {
-    lines.set(rentCashTargetKey(cash), cash.sources.map(event => ({ event, amount: event.amount,
-      allocationId: null, recordedAt: event.at })));
-  }
+  if (cash.status === "attributed") lines.set(rentCashTargetKey(cash), automaticParts(cash.sources));
   return lines;
 }
 
@@ -34,15 +35,38 @@ export function reconciledCashPartsByLine(sheet: Pick<RentCashReconciliation, "e
   return lines;
 }
 
-/** 冲销和期间必须复用同一笔核销的逐件余分，不能将冲销金额作为新的一笔重新分摊。 */
-export function splitAssetCash(basis: RentCashBasis, assigned: ReadonlyMap<string, RentCashAsset>, parts: Part[]) {
-  if (!assigned.size || assigned.size !== basis.assets.length || basis.assets.some(asset => !assigned.has(asset.assetId))) return null;
+/** 自动归属以仍有效的核销累计分摊。原笔冲销后，补款从剩余逐件份额继续，已释放的余分不能再占一遍。 */
+function receiptReleases(rows: Part[]) {
+  const queue = rows.flatMap((row, index) => row.event.reversal
+    ? [{ index, at: Date.parse(row.event.reversal.at), amounts: new Map<string, number>() }] : []);
+  const byIndex = new Map(queue.map(row => [row.index, row.amounts]));
+  queue.sort((a, b) => a.at - b.at || a.index - b.index);
+  const released = new Map<string, number>();
+  let cursor = 0, total = 0;
+  function before(index: number, at: number) {
+    while (cursor < queue.length && queue[cursor].at <= at && queue[cursor].index < index) {
+      for (const [id, amount] of queue[cursor++].amounts) {
+        released.set(id, (released.get(id) ?? 0) + amount);
+        total += amount;
+      }
+    }
+    return total;
+  }
+  return { before, released, byIndex };
+}
+
+/** 冲销和期间必须复用同一笔核销的逐件余分。仅原自动归属初算时尚无已核逐件总额。 */
+export function splitAssetCash(basis: RentCashBasis, assigned: ReadonlyMap<string, RentCashAsset> | null, parts: Part[]) {
+  if (!basis.assets.length || assigned && (assigned.size !== basis.assets.length || basis.assets.some(asset => !assigned.has(asset.assetId)))) return null;
   const totals = new Map<string, { received: number; refunded: number; voided: number; rows: AssetCashPortion[] }>();
-  for (const id of assigned.keys()) totals.set(id, { received: 0, refunded: 0, voided: 0, rows: [] });
+  for (const { assetId } of basis.assets) totals.set(assetId, { received: 0, refunded: 0, voided: 0, rows: [] });
+  if (totals.size !== basis.assets.length) return null;
   const ordered = [...parts].sort((a, b) => Date.parse(a.event.at) - Date.parse(b.event.at)
     || compare(a.event.id, b.event.id) || compare(a.allocationId ?? "", b.allocationId ?? ""));
   for (const metric of ["received", "refunded"] as const) {
     const rows = ordered.filter(row => (row.event.action === "refund") === (metric === "refunded"));
+    const releases = metric === "received" && rows.some(row => row.event.reversal && row.allocationId === null)
+      ? receiptReleases(rows) : undefined;
     let cumulative = 0;
     for (const [index, row] of rows.entries()) {
       const { event, allocationId, recordedAt } = row;
@@ -51,14 +75,15 @@ export function splitAssetCash(basis: RentCashBasis, assigned: ReadonlyMap<strin
         || !Number.isFinite(Date.parse(event.at)) || !Number.isFinite(Date.parse(recordedAt))
         || Date.parse(recordedAt) < Date.parse(event.at)) return null;
       // 逐笔单独取整会把多笔的余分反复给同一件。按累计值之差拆分，末笔沿用已核总额。
-      const last = index === rows.length - 1;
-      const shares = last ? null : apportionAssetRent(cumulative / 100, basis.assets);
-      if (!last && !shares) return null;
+      const active = cumulative - (releases?.before(index, Date.parse(event.at)) ?? 0);
+      const useAssigned = assigned && index === rows.length - 1;
+      const shares = useAssigned ? null : apportionAssetRent(active / 100, basis.assets);
+      if (!useAssigned && !shares) return null;
       let allocated = 0;
-      for (const [id, target] of assigned) {
-        const total = totals.get(id)!;
-        const final = cents(metric === "received" ? target.collected : target.refunded);
-        const value = shares ? cents(shares.get(id)!.amount) : final;
+      for (const [id, total] of totals) {
+        const target = assigned?.get(id);
+        const final = target ? cents(metric === "received" ? target.collected : target.refunded) : Infinity;
+        const value = shares ? cents(shares.get(id)!.amount) + (releases?.released.get(id) ?? 0) : final;
         const delta = value - total[metric];
         // 最大余数法可能在累计金额增加时减少单件一分。不能造出负收款或强移原核销尾差。
         if (!Number.isSafeInteger(delta) || delta < 0 || value > final) return null;
@@ -69,6 +94,7 @@ export function splitAssetCash(basis: RentCashBasis, assigned: ReadonlyMap<strin
           amount: delta / 100, occurredAt: event.at, recordedAt });
         if (event.reversal) {
           if (metric !== "received" || !event.origin || !(Date.parse(event.reversal.at) >= Date.parse(event.at))) return null;
+          releases?.byIndex.get(index)!.set(id, delta);
           total.voided += delta;
           total.rows.push({ eventId: event.id, allocationId, reversalId: event.reversal.id, metric: "voided",
             amount: delta / 100, occurredAt: event.reversal.at, recordedAt: event.reversal.at });
@@ -77,12 +103,43 @@ export function splitAssetCash(basis: RentCashBasis, assigned: ReadonlyMap<strin
       if (allocated !== cents(row.amount)) return null;
     }
   }
-  for (const [id, target] of assigned) {
-    const total = totals.get(id)!;
-    if (total.received !== cents(target.collected) || total.refunded !== cents(target.refunded)) return null;
+  for (const [id, total] of totals) {
+    const target = assigned?.get(id);
+    if (target && (total.received !== cents(target.collected) || total.refunded !== cents(target.refunded))) return null;
     total.rows.sort((a, b) => Date.parse(a.occurredAt) - Date.parse(b.occurredAt) || compare(a.eventId, b.eventId));
   }
   return totals;
+}
+
+/** 唯一租金行的自动归属没有人工分配单。按原入账顺序找回每笔核销的逐件份额，
+ * 冲销后补收可再次使用已释放的额度，后来的冲销不能替早先超额的收款腾出额度。 */
+export function automaticReversalShares(basis: RentCashBasis, sources: readonly RentCashEvent[],
+  observedAt: string): RentCashAsset[] | null {
+  const cutoff = Date.parse(observedAt), ids = new Set<string>();
+  for (const event of sources) {
+    if (ids.has(event.id) || !(Date.parse(event.at) <= cutoff)) return null;
+    ids.add(event.id);
+    if (!event.reversal) continue;
+    if (!event.origin || ids.has(event.reversal.id) || !(Date.parse(event.reversal.at) <= cutoff)) return null;
+    ids.add(event.reversal.id);
+  }
+  const portions = splitAssetCash(basis, null, automaticParts(sources));
+  if (!portions) return null;
+  const result: RentCashAsset[] = [];
+  for (const { assetId, assetNo, amount: limit } of basis.assets) {
+    const { rows, received, voided } = portions.get(assetId)!;
+    let collected = 0, refunded = 0;
+    for (const [index, row] of rows.entries()) {
+      const amount = cents(row.amount);
+      if (row.metric === "refunded") refunded += amount;
+      else collected += row.metric === "received" ? amount : -amount;
+      if (rows[index + 1] && Date.parse(rows[index + 1].occurredAt) === Date.parse(row.occurredAt)) continue;
+      if (collected < refunded || collected > cents(limit)) return null;
+    }
+    result.push({ assetId, assetNo, collected: received / 100, refunded: refunded / 100,
+      voided: voided / 100, net: (collected - refunded) / 100 });
+  }
+  return result;
 }
 
 /** 原正向费用的退款须由当时已归属的实收覆盖。同一时刻合并，核销冲销另沿原笔保留。 */

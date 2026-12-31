@@ -12,8 +12,10 @@ export function dispatchPermission(method: string, path: string) {
     case "/rental/v1/dispatch/resources":
     case "/rental/v1/dispatch/resource": return DISPATCH_VIEW;
     case "/rental/v1/dispatch/resources/record": return DISPATCH_RESOURCE;
+    case "/rental/v1/dispatch/pending":
     case "/rental/v1/dispatch/preview":
     case "/rental/v1/dispatch/assign":
+    case "/rental/v1/dispatch/receive-return":
     case "/rental/v1/dispatch/cancel": return DISPATCH_MANAGE;
     case "/rental/v1/dispatch/decide":
     case "/rental/v1/dispatch/execute": return DISPATCH_EXECUTE;

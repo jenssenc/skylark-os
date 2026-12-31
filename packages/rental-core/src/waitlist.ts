@@ -96,6 +96,8 @@ export interface RentalOriginalServiceProgress {
 /** 只取原履约凭据。计划归还、检查登记、实物到店和原归还时间各守原含义，缺原件不互相代填。 */
 export interface WaitlistOrderProgress {
   observedAt: string; orderNo: string; status: string; startAt: string; endAt: string;
+  /** 同一读快照内原订单的更新时间，用于核对另读的本人订单。旧版缺省，不能用 observedAt 代替。 */
+  orderUpdatedAt?: string;
   effectiveEndAt?: string; carrierRentalStartAt?: string; carrierRentalDueAt?: string;
   cancelledAt?: string; completedAt?: string; cancellation?: "payment_timeout" | "cancelled" | "unknown";
   /** itemGroupId 是领取或归还时的实际分配型号。旧件缺省，不以当前订单行的套装或替代型号补填。

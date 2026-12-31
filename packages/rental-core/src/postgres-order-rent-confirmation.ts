@@ -261,8 +261,9 @@ export class RentalOrderRentConfirmationRepository<Tx extends RentalCoreFactTran
       || funding.tenantId !== tenantId || funding.workspaceId !== workspaceId || funding.orderId !== orderId
       || funding.currency !== order.currency || funding.sourceOrderUpdatedAt !== order.updatedAt)
       throw new ConflictException("原资金和归集的订单修订无法核对");
-    const cash = confirmedRentCash(order, frozen, funding);
     const entries = await this.cashEntries(tx, tenantId, workspaceId, orderId);
+    const automatic = complete && !entries.length && bases.length === 1 && !bases[0].target;
+    const cash = confirmedRentCash(order, frozen, funding, automatic);
     const direct = cash.totals && sumMoney(cash.sources.filter(row => row.action !== "refund").map(row => row.amount)) === cash.totals.collected
       && sumMoney(cash.sources.filter(row => row.action === "refund").map(row => row.amount)) === cash.totals.refunded
       && cash.totals.refunded <= cash.totals.collected && sumMoney([cash.totals.collected, -cash.totals.refunded, -(cash.totals.voided ?? 0)]) === cash.totals.net;

@@ -25,7 +25,7 @@ import {
 import type { RentalCoreFactStore } from "./postgres-core-facts";
 import type { RentalCoreService } from "./postgres-core-runtime";
 import { resolveScopeWorkspaceId } from "./postgres-workspace-scope";
-import { bufferedRentalPeriod, peakReservedQuantity } from "./occupancy";
+import { bufferedRentalPeriod, peakReservedQuantity, reservedRentalPeriod } from "./occupancy";
 import { isLocalDelivery, readDispatchLoads } from "./postgres-dispatch-occupancy";
 import { excludedPartnerControl, partnerPoolKey, type PartnerPool } from "./postgres-partner-supply";
 import { readAssetControlReservations } from "./postgres-asset-control-read";
@@ -134,21 +134,15 @@ export class RentalAllocationService<TTransaction extends RentalAllocationTransa
     });
     const loads = await readDispatchLoads(tx, tenantId, workspaceId, rows.flatMap(row =>
       row.status !== "picked_up" && isLocalDelivery(row.order.fulfillmentMode) ? [row.orderId] : []));
-    const clock = Date.now();
+    const clock = new Date();
     const assignments = rows.map((r) => {
-      const loading = loads.get(r.orderId);
-      const p = bufferedRentalPeriod(
+      const p = reservedRentalPeriod(
         r.order.startAt.toISOString(),
         (r.order.effectiveEndAt ?? r.order.endAt).toISOString(),
+        r.status === "picked_up" ? "FULFILLED" : "CONFIRMED",
         r.order.ruleSnapshot as unknown as RentalRuleConfig,
+        clock, loads.get(r.orderId),
       );
-      if (loading && loading.startAt < p.startAt) p.startAt = loading.startAt;
-      // 原交付实际发出后与已领取的逾期单件共用同一释放门槛。
-      if (
-        (r.status === "picked_up" || loading?.departed) &&
-        (r.order.effectiveEndAt ?? r.order.endAt).getTime() <= clock
-      )
-        p.endAt = "9999-12-31T00:00:00.000Z";
       return {
         orderId: r.orderId,
         assetId: r.assetId!,

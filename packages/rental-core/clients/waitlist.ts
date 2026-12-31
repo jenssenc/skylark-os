@@ -21,7 +21,8 @@ import type { ClientOrderView } from "../src/client-contracts";
 /** 本人两端按原行和分配核对取还。交接缺证不影响原单定位；没有当时的名称时只给实际型号 ID，
  * 不用现在的套装名或换入件名称解释旧物。拆分归还后原分配余量不能代替领取数量。 */
 export function waitlistOrderHandovers(source: WaitlistOrderSource | undefined,
-  order: Pick<ClientOrderView, "id" | "orderNo" | "status" | "lines" | "allocations">) {
+  order: Pick<ClientOrderView, "id" | "orderNo" | "status" | "lines" | "allocations">
+    & Partial<Pick<ClientOrderView, "startAt" | "endAt" | "effectiveEndAt" | "updatedAt">>) {
   if (!source || !order.id || source.orderId !== order.id) return;
   const progress: WaitlistOrderProgress | undefined = source.progress;
   if (!progress || progress.orderNo !== order.orderNo || progress.status !== order.status
@@ -29,6 +30,14 @@ export function waitlistOrderHandovers(source: WaitlistOrderSource | undefined,
     || !Array.isArray(progress.warehouseReceipts) || !Array.isArray(order.lines)
     || order.allocations !== undefined && !Array.isArray(order.allocations)) return;
   const at = Date.parse(progress.observedAt);
+  // 原订单与候补来源由两次请求取得。时间不一致时只保留原单入口，不把两版取还拼在一起。
+  if (progress.orderUpdatedAt !== undefined && (!Number.isFinite(Date.parse(progress.orderUpdatedAt))
+    || order.updatedAt !== undefined && Date.parse(progress.orderUpdatedAt) !== Date.parse(order.updatedAt))) return;
+  // 续租生效时单号、状态、分配都可能不变。完整订单还须核实际租期，旧摘要缺字段不代填。
+  const due = order.effectiveEndAt ?? order.endAt;
+  if (order.startAt !== undefined && Date.parse(order.startAt) !== Date.parse(progress.startAt)
+    || order.endAt !== undefined && Date.parse(order.endAt) !== Date.parse(progress.endAt)
+    || due !== undefined && Date.parse(due) !== Date.parse(progress.effectiveEndAt ?? progress.endAt)) return;
   if (order.lines.some(line => !line?.id) || order.allocations?.some(row => !row?.id)
     || progress.pickups.some(row => !row?.sourceAllocationId) || progress.returns.some(row => !row?.allocationId)
     || progress.warehouseReceipts.some(row => !row?.receiptId)) return;
@@ -49,12 +58,15 @@ export function waitlistOrderHandovers(source: WaitlistOrderSource | undefined,
   const returned = new Map(progress.returns.map(row => [row.allocationId, row]));
   const picked = new Map(progress.pickups.map(row => [row.sourceAllocationId, row]));
   const consumptions = progress.consumptions;
-  if (consumptions !== undefined && (!Array.isArray(consumptions) || consumptions.some(row => !row
-    || !known(row.itemGroupId) || !Number.isSafeInteger(row.quantity) || row.quantity <= 0
-    || !linked(row.orderLineId,row.allocationId,row.quantity) || returned.has(row.allocationId)
-    || picked.has(row.allocationId)
-    || order.allocations !== undefined && allocations.get(row.allocationId)?.status !== "consumed")
-    || new Set(consumptions.map(row => row.allocationId)).size !== consumptions.length)) return;
+  const consumed = new Set<string>();
+  if (consumptions !== undefined && !Array.isArray(consumptions)) return;
+  for (const row of consumptions ?? []) {
+    if (!row || !known(row.itemGroupId) || !Number.isSafeInteger(row.quantity) || row.quantity <= 0
+      || !linked(row.orderLineId,row.allocationId,row.quantity) || returned.has(row.allocationId)
+      || picked.has(row.allocationId) || consumed.has(row.allocationId)
+      || order.allocations !== undefined && allocations.get(row.allocationId)?.status !== "consumed") return;
+    consumed.add(row.allocationId);
+  }
   const currentQuantity = ({ sourceAllocationId, quantity, pendingReturnQuantity: pending }: WaitlistOrderProgress["pickups"][number]) => {
     if (pending === undefined) return true;
     if (!Number.isSafeInteger(pending) || pending < 0 || pending > quantity) return false;
@@ -68,6 +80,7 @@ export function waitlistOrderHandovers(source: WaitlistOrderSource | undefined,
     || progress.pickups.some(row => !linked(row.orderLineId,row.sourceAllocationId) || !currentQuantity(row)
     || !valid(row.quantity,row.pickedUpAt) || !(Date.parse(row.pickedUpAt) <= Date.parse(row.recordedAt) && Date.parse(row.recordedAt) <= at))
     || progress.returns.some(row => !linked(row.orderLineId,row.allocationId,row.quantity) || !linked(row.orderLineId,row.sourceAllocationId)
+      || consumed.has(row.sourceAllocationId)
       || order.allocations !== undefined && allocations.get(row.allocationId)?.status !== "returned"
       || !valid(row.quantity,row.returnedAt))) return;
   const received = new Set<string>();
@@ -78,7 +91,7 @@ export function waitlistOrderHandovers(source: WaitlistOrderSource | undefined,
     if (!valid(row.quantity,row.receivedAt) || !known(row.itemGroupId)) return;
     if (!row.allocation) { complete = false; continue; } // 旧件只证明实收，不能认领某一订单行。
     const { orderLineId, allocationId } = row.allocation, part = returned.get(allocationId);
-    if (!linked(orderLineId,allocationId,row.quantity) || received.has(allocationId)
+    if (!linked(orderLineId,allocationId,row.quantity) || received.has(allocationId) || consumed.has(allocationId)
       || order.allocations !== undefined && allocations.get(allocationId)?.status !== "returned"
       || part && (part.orderLineId !== orderLineId || part.quantity !== row.quantity
       || part.itemGroupId !== undefined && part.itemGroupId !== row.itemGroupId || Date.parse(part.returnedAt) > Date.parse(row.receivedAt))) return;

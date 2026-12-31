@@ -522,7 +522,10 @@ export class WaitNotifications {
       if (effectiveStatus(row,at) !== "active") continue;
       // 客户资格已失效时不进入原报价。只记本次资格受限，不据此判断缺货，员工失权仍终止整批。
       const attemptedAt = at.toISOString();
-      const result: WaitlistMatch = row.activeCustomer ? await this.match(matchInput(row)).catch(error => {
+      const result: WaitlistMatch = row.basis.loadingDigest === null
+        ? { observedAt: attemptedAt, status: "unavailable", complete: false, candidates: [], shortages: [],
+          reasons: ["原装车占用暂未核实，请保留需求稍后复查"] }
+        : row.activeCustomer ? await this.match(matchInput(row)).catch(error => {
         if (!(error instanceof ServiceUnavailableException)) throw error;
         // 原读口明确不可用仍留一次失败观察，下一轮才能续到后面的人；不推断缺货，不取消原机会或自动发信。
         return { observedAt: attemptedAt, status: "unavailable" as const, complete: false, candidates: [], shortages: [],
@@ -640,6 +643,7 @@ export class WaitNotifications {
       // 前一项查货可能已跨过本项的原截止；明确到期只撤去这一项，不把整批显示成来源冲突。
       const before = now();
       if (row.opportunityExpiresAt<=before) { skipped.set(row.id,"opportunity_expired"); continue; }
+      if (supply.get(row.id)?.loadingDigest === null) { skipped.set(row.id,"notice_unavailable"); continue; }
       // 批次只确认其原观察中已展示的方案。原方案即使不再位于有限搜索的前列，也不能改选或误报缺货。
       const originalMatch = row.previewMatch, selected = originalMatch && waitNoticeCandidate(originalMatch,before);
       if (!originalMatch || !selected || previewSource(selected, template, policy) !== row.previewSource) throw changed();
@@ -924,11 +928,11 @@ export class WaitNotifications {
         }
       }
       // 旧消息仍可定位最新状态，但不能办理旧修订或恢复过期机会。只记本人实际打开，不推断送达。
-      if (await tx.$executeRaw(sql`UPDATE rental_waitlist_opportunities p SET "openedAt"=COALESCE(p."openedAt",(clock_timestamp() AT TIME ZONE 'UTC'))
+      if (await tx.$executeRaw(sql`UPDATE rental_waitlist_opportunities p SET "openedAt"=COALESCE(p."openedAt",${postgresUtc(at)})
         FROM rental_notification_logs l,rental_waitlist_observations o WHERE ${waitNoticeSource} AND ${waitNoticeObservation}
           AND p."tenantId"=${tenantId} AND p."workspaceId"=${workspaceId} AND p."customerId"=${actorId} AND p.id=${opportunityId}
           AND p."intentId"=${row.id} AND p."logId"=${op.logId} AND ${waitDispatchEvidence}`) !== 1) throw new NotFoundException("提醒来源不可用");
-      return { customerId: actorId, locations: waitLocations(row.fields.demand), opened: { opportunityId, logId: op.logId },
+      return { customerId: actorId, locations: waitLocations(row.fields.demand), opened: { opportunityId, logId: op.logId, checkedAt: at.toISOString() },
         receipt: { state: "committed", action: "open",
         operationId, intentId: row.id, revision: row.revision, status } };
     }));

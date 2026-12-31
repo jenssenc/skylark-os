@@ -2,9 +2,12 @@
 import { ConflictException, ForbiddenException, NotFoundException, ServiceUnavailableException } from "@nestjs/common";
 import { sqltag as sql, join, empty } from "@prisma/client/runtime/library";
 import { requestFingerprint } from "./postgres-idempotency";
+import type { RentalOrder } from "./contracts";
+import { activeDispatchStates, collectionDispatchForOrder, isLocalDelivery, outgoingDispatchForOrder } from "./postgres-dispatch-occupancy";
+import { requireDispatchGoods } from "./transport-dispatch-load";
 import { checkDriver, resourceAuthority, type DispatchActor, type DispatchServices, type DispatchTx } from "./transport-dispatch-access";
-import { DISPATCH_EXECUTE, DISPATCH_MANAGE, dispatchCommand, dispatchResourceRecord, type DispatchCommand, type DispatchList, type DispatchPage,
-  type DispatchResourceList, type DispatchResourcePage,
+import { DISPATCH_EXECUTE, DISPATCH_MANAGE, DISPATCH_PENDING_PAGE, dispatchCommand, dispatchResourceRecord, type DispatchCommand, type DispatchList, type DispatchPage,
+  type DispatchResourceList, type DispatchResourcePage, type DispatchPendingList, type DispatchPendingPage, type DispatchLocal,
   type DispatchPlan, type DispatchPreview, type DispatchResourceKey, type DispatchResourceVersion, type DispatchRoute } from "./transport-dispatch";
 
 export const routeConflict = () => new ConflictException("路线或运力修订已变化，请核对原排程");
@@ -59,13 +62,16 @@ export async function saveDispatchResource(tx: DispatchTx, actor: DispatchActor,
     || before && before.resource.locationId !== locationId) throw routeConflict();
   const site = await tx.rentalFulfillmentLocation.findFirst({ where: { tenantId, workspaceId, id: locationId }, select: { status: true } });
   if (!site || resource.enabled && site.status !== "enabled") throw new ConflictException("排班地点尚未启用");
+  const points = resource.areas.filter(area => area.locationId !== undefined);
+  if (points.length > 1 || points.some(area => area.locationId !== locationId))
+    throw new ConflictException("据点配送须按本资源核定的履约地点登记唯一服务区域");
   const shifts = [...resource.shifts].sort((a, b) => Date.parse(a.startAt) - Date.parse(b.startAt));
   if (shifts.some((row, i) => Date.parse(row.startAt) >= Date.parse(row.endAt) || i > 0 && Date.parse(row.startAt) < Date.parse(shifts[i-1].endAt)))
     throw new ConflictException("班次结束须晚于开始，各时段不能重叠");
   if (resource.kind === "driver") {
     if (resource.qualifications.some(row => Date.parse(row.validFrom) >= Date.parse(row.validUntil)))
       throw new ConflictException("人员资质有效期无效");
-    if (!before || resource.enabled) await checkDriver(tx, actor, services, id, [locationId], []);
+    if (!before || resource.enabled) await checkDriver(tx, actor, services, id, [locationId], [], true);
   } else if (resource.position.locationId !== locationId || Date.parse(resource.position.observedAt) > Date.parse(recordedAt)) {
     throw new ConflictException("核定运力须有当前出发地点的实际位置依据");
   }
@@ -85,7 +91,9 @@ export type StoredRoute = DispatchRoute & { planRevision: number };
 const routeRows = sql`SELECT r.*,p.body AS original,p.digest AS "originalHash" FROM rental_dispatch_routes r
   JOIN rental_dispatch_routes p ON p."tenantId"=r."tenantId" AND p."workspaceId"=r."workspaceId"
     AND p."routeId"=r."routeId" AND p.revision=r."planRevision"`;
-function decodeRoute(row: Row, actor: DispatchActor): StoredRoute {
+type RouteScope = Pick<DispatchActor, "tenantId" | "workspaceId">;
+type RouteReader = Pick<DispatchTx, "$queryRaw">;
+function decodeRoute(row: Row, actor: RouteScope): StoredRoute {
   const { body, original } = row, { tenantId, workspaceId } = actor;
   if (!body || !original || requestFingerprint([tenantId, workspaceId, body]) !== row.digest
     || requestFingerprint([tenantId, workspaceId, original]) !== row.originalHash || body.routeId !== row.routeId
@@ -101,6 +109,46 @@ function decodeRoute(row: Row, actor: DispatchActor): StoredRoute {
     || Date.parse(preview.endsAt) !== row.endsAt.getTime() || original.command.planHash !== preview.planHash
     || body.stop < 1 || body.stop > plan.stops.length + 1) throw broken();
   return { ...body, plan, preview };
+}
+
+type CollectedBatch = {
+  entry: NonNullable<DispatchPreview["manifest"]>[number];
+  receivedAt: number;
+  receipts: ReadonlySet<string>;
+};
+
+/** 一个发生项可以分趟回收。只核本次原单已交回的站，拒单、改派前的旧计划和未办理站不构成前批。
+ * 同车命中多单也只验一次路线原件，其他站的资料不随来源返回。 */
+export async function previousCollections(tx: RouteReader, scope: RouteScope, sources: readonly DispatchLocal[]) {
+  const batches = new Map<string, CollectedBatch[]>();
+  const requests = sources.filter(source => source.direction === "collection" && source.occurrenceId !== null);
+  if (!requests.length) return batches;
+  const selected = new Map(requests.map(source => [source.orderId, source.occurrenceId]));
+  const rows = await tx.$queryRaw<Row[]>(sql`${routeRows}
+    WHERE r."tenantId"=${scope.tenantId} AND r."workspaceId"=${scope.workspaceId} AND r."isCurrent"
+      AND r.state IN ('completed','cancelled') AND EXISTS (
+        SELECT 1 FROM rental_dispatch_stops s JOIN jsonb_to_recordset(${JSON.stringify(requests)}::jsonb)
+          w("orderId" text,"occurrenceId" text) ON s."orderId"=w."orderId"
+        WHERE s."tenantId"=r."tenantId" AND s."workspaceId"=r."workspaceId" AND s."routeId"=r."routeId"
+          AND s."planRevision"=r."planRevision" AND s.direction='collection' AND s.stop<(r.body->>'stop')::integer
+          AND (p.body#>'{command,plan,stops}')->(s.stop-1)#>>'{source,occurrenceId}'=w."occurrenceId")`);
+  for (const row of rows) {
+    const route = decodeRoute(row, scope);
+    if (route.command.action !== "warehouse" && route.command.action !== "receive_return"
+      || !Array.isArray(route.originReceipts) || route.occurredAt !== route.command.occurredAt) throw broken();
+    const receipts = new Set(route.originReceipts);
+    for (const [index, stop] of route.plan.stops.entries()) {
+      const { orderId, occurrenceId, direction } = stop.source;
+      if (index + 1 >= route.stop || direction !== "collection" || selected.get(orderId) !== occurrenceId) continue;
+      const entry = route.preview.manifest?.[index];
+      if (!entry || entry.orderId !== orderId || !entry.items.length) throw broken();
+      requireDispatchGoods(stop.goods, entry.items, true);
+      const prior = batches.get(orderId) ?? [];
+      prior.push({ entry, receivedAt: Date.parse(route.occurredAt), receipts });
+      batches.set(orderId, prior);
+    }
+  }
+  return batches;
 }
 
 export async function visibleDispatchOrderIds(tx: DispatchTx, actor: DispatchActor, ids: string[]) {
@@ -122,9 +170,25 @@ async function routeOrdersVisible(tx: DispatchTx, actor: DispatchActor, plans: D
   return (plan: DispatchPlan) => plan.stops.every(stop => visible.has(stop.source.orderId));
 }
 
-export async function readDispatchRoute(tx: DispatchTx, actor: DispatchActor, routeId: string, revision?: number) {
+/** 调度员可按原管理范围回查历版。司机按修订取详情时仍须是同一计划的获派人，改派后不再开放旧清单。 */
+function routeViewer(actor: DispatchActor, historical: boolean) {
+  const canManage = actor.allowed(DISPATCH_MANAGE);
+  if (canManage && !actor.own) return empty;
+  const assignment = historical ? sql`AND EXISTS (
+    SELECT 1 FROM rental_dispatch_routes latest WHERE latest."tenantId"=r."tenantId" AND latest."workspaceId"=r."workspaceId"
+      AND latest."routeId"=r."routeId" AND latest."isCurrent" AND latest."planRevision"=r."planRevision"
+      AND latest."driverId"=r."driverId")` : empty;
+  return sql`AND ((${actor.allowed(DISPATCH_EXECUTE)} AND r."driverId"=${actor.userId} ${assignment})
+    OR (${canManage} AND r."createdBy"=${actor.userId}))`;
+}
+
+export async function readDispatchRoute(tx: DispatchTx, actor: DispatchActor, routeId: string, revision?: number,
+  receiptOperationId?: string) {
+  // 本人只按原操作核对提交结果时仍须命中原经办人、原修订和原请求。调用方只返回收据。
+  const scope = receiptOperationId ? sql`AND r.body->>'recordedBy'=${actor.userId} AND r.body->>'operationId'=${receiptOperationId}`
+    : routeViewer(actor, true);
   const [row] = await tx.$queryRaw<Row[]>(sql`${routeRows} WHERE r."tenantId"=${actor.tenantId} AND r."workspaceId"=${actor.workspaceId}
-    AND r."routeId"=${routeId} AND ${revision ? sql`r.revision=${revision}` : sql`r."isCurrent"`}`);
+    AND r."routeId"=${routeId} AND ${revision ? sql`r.revision=${revision} ${scope}` : sql`r."isCurrent"`}`);
   if (!row) return;
   const route = decodeRoute(row, actor);
   actor.route(route.plan, route.createdBy);
@@ -133,7 +197,7 @@ export async function readDispatchRoute(tx: DispatchTx, actor: DispatchActor, ro
 }
 
 /** 已核整条路线权限后，只取本次派单下的交接修订。计划原件已在当前路线核过，避免逐站重复读取。 */
-export async function dispatchHandovers(tx: DispatchTx, actor: DispatchActor, route: StoredRoute) {
+export async function dispatchHandovers(tx: RouteReader, actor: RouteScope, route: StoredRoute) {
   const { tenantId, workspaceId } = actor;
   const rows = await tx.$queryRaw<Pick<Row, "revision" | "body" | "digest">[]>(sql`
     SELECT revision,body,digest FROM rental_dispatch_routes
@@ -151,35 +215,170 @@ export async function dispatchHandovers(tx: DispatchTx, actor: DispatchActor, ro
   });
 }
 
+/** 退回必须紧接同一排程的异常修订，司机提交清点清单不能抹掉上一步的受影响分配。 */
+export async function backhaulIncident(tx: RouteReader, scope: RouteScope, route: StoredRoute) {
+  if (route.command.action !== "backhaul") throw broken();
+  const [row] = await tx.$queryRaw<Row[]>(sql`${routeRows} WHERE r."tenantId"=${scope.tenantId} AND r."workspaceId"=${scope.workspaceId}
+    AND r."routeId"=${route.routeId} AND r.revision=${route.revision - 1} AND r."planRevision"=${route.planRevision}`);
+  if (!row) throw broken();
+  const prior = decodeRoute(row, scope);
+  if (prior.state !== "incident" || prior.command.action !== "incident" || prior.stop !== route.stop
+    || prior.recordedBy !== route.plan.driverId || Date.parse(prior.occurredAt) > Date.parse(route.occurredAt)) throw broken();
+  return prior.command;
+}
+
+/** 订单事务持有原单行锁。只判断本单的在途交接条件，不把路线或其他站的资料交给订单办理人。 */
+async function activeHandover(tx: RouteReader, workspaceId: string, order: RentalOrder, direction: "outbound" | "collection") {
+  const { tenantId } = order;
+  const rows = await tx.$queryRaw<Row[]>(sql`${routeRows}
+    JOIN rental_dispatch_stops s ON s."tenantId"=r."tenantId" AND s."workspaceId"=r."workspaceId"
+      AND s."routeId"=r."routeId" AND s."planRevision"=r."planRevision"
+    WHERE s."tenantId"=${tenantId} AND s."workspaceId"=${workspaceId} AND s."orderId"=${order.id}
+      AND s.direction=${direction} AND r."isCurrent" AND r.state IN ('en_route','in_review','returning','incident') LIMIT 2`);
+  if (!rows.length) return;
+  if (rows.length > 1) throw broken();
+  const scope = { tenantId, workspaceId };
+  const route = decodeRoute(rows[0], scope);
+  const index = route.plan.stops.findIndex(stop => stop.source.orderId === order.id && stop.source.direction === direction);
+  const entry = route.preview.manifest?.[index];
+  if (!entry || entry.orderId !== order.id || !entry.items.length) throw broken();
+  return { scope, route, index, entry };
+}
+
+/** 续租改变回收约定，换货既可能释放已交回的实物，也可能取消该站已承诺的服务容量。
+ * 同单独立的其他分配和服务仍可沿原流程办理。 */
+export async function assertCollectionMutable(tx: RouteReader, workspaceId: string, order: RentalOrder,
+  exchange?: { allocationId: string; cancelServiceOccurrenceIds?: readonly string[] }) {
+  if (!isLocalDelivery(order.fulfillmentMode)) return;
+  const active = await activeHandover(tx, workspaceId, order, "collection");
+  if (!active) return;
+  const { route, index, entry } = active;
+  const occurrence = route.plan.stops[index].source.occurrenceId;
+  if (!exchange || entry.items.some(row => row.allocationId === exchange.allocationId)
+    || occurrence && exchange.cancelServiceOccurrenceIds?.includes(occurrence))
+    throw new ConflictException("本次回收已出发，请先核对原交接或退回，再变更回收时段、实物或配送服务");
+}
+
+/** 仓库先按原动作实收，司机随后凭该收据办结运输。不能等写完库存再发现站次或分批份额不符。 */
+export async function assertDispatchHandover(tx: RouteReader | undefined, workspaceId: string, order: RentalOrder,
+  stage: "pickup" | "return", partial?: { allocationId: string; quantity: number }[], inspection?: { allocationId?: string }[]) {
+  if (!isLocalDelivery(order.fulfillmentMode)) return;
+  if (!tx) throw new ConflictException("自营取还须在原订单事务内核对运输交接");
+  const handover = await activeHandover(tx, workspaceId, order, stage === "pickup" ? "outbound" : "collection");
+  if (!handover) return;
+  const { scope, route, index, entry } = handover;
+  const active = order.allocations.filter(item => stage === "pickup" ? item.status === "locked" || item.status === "allocated"
+    : item.status === "picked_up" || item.status === "locked" && item.metadata?.exchangeId);
+  const requested = partial ?? active.map(item => ({ allocationId: item.id, quantity: item.quantity }));
+  // 同单其他分配仍可独立交回。同一原分配拆行时须先办完本批，杜绝同量重复实收。
+  const tracked = new Map(entry.items.map(item => [item.allocationId, item]));
+  if (partial && !requested.some(item => tracked.has(item.allocationId))) return;
+  if (stage === "pickup") {
+    if (route.state !== "in_review" || route.stop !== index + 1 || route.command.action !== "arrive")
+      throw new ConflictException("送出物品尚未到达本次交接站，不能提前办理领取");
+  } else {
+    if (route.state !== "returning" || index + 1 >= route.stop
+      || route.command.action !== "backhaul" && route.stop !== route.plan.stops.length + 1)
+      throw new ConflictException("请先核对本批现场交回，待实际回仓后办理原单验收");
+    const receipt = (await dispatchHandovers(tx, scope, route))[index];
+    if (!receipt) throw broken();
+    requireDispatchGoods(receipt.goods, entry.items, true);
+    if (route.command.action === "backhaul") {
+      const incident = await backhaulIncident(tx, scope, route);
+      const affected = incident.affected?.filter(item => tracked.has(item.allocationId)) ?? [];
+      if (affected.length && ["damage", "lost", "missing"].includes(incident.kind)) {
+        if (!inspection) throw new ConflictException("本批运输曾报实物异常，请走原归还检查核对本次实收");
+        // 原归还检查无分配号的异常覆盖整批。拆行前只认本批原分配，拆行及隔离由原检查处理。
+        const marked = new Set(inspection.map(row => row.allocationId));
+        if (!marked.has(undefined) && affected.some(row => !marked.has(row.allocationId)))
+          throw new ConflictException("请在本次归还检查中核对报损、丢失或缺件的原分配，不能以其他物品的异常解除占用");
+      }
+    }
+  }
+  requireDispatchGoods(requested, entry.items, true);
+  const byId = new Map(active.map(row => [row.id, row]));
+  for (const item of entry.items) {
+    const row = byId.get(item.allocationId);
+    if (!row || row.quantity !== item.sourceQuantity || row.orderLineId !== item.orderLineId
+      || (row.assetId ?? null) !== item.assetId || row.itemGroupId && row.itemGroupId !== item.itemGroupId)
+      throw new ConflictException("本批实物或余量与运输交接不符，请先核对原分配");
+  }
+}
+
+/** 分页先按原单 o 的两端及本人关系收窄，出参和游标仍需通过原订单域的可见范围。 */
+function dispatchOrderFilter(actor: DispatchActor) {
+  const locations = actor.locations && sql`SELECT jsonb_array_elements_text(${JSON.stringify(actor.locations)}::jsonb)`;
+  const sites = locations ? sql`AND o."fulfillmentLocationId" IN (${locations})
+    AND (o."returnLocationId" IS NULL OR o."returnLocationId" IN (${locations}))` : empty;
+  const own = actor.own ? sql`AND (o."createdBy"=${actor.userId} OR EXISTS (
+    SELECT 1 FROM rental_work_orders w WHERE w."tenantId"=o."tenantId" AND w."workspaceId"=o."workspaceId"
+      AND w."orderId"=o.id AND (w."createdBy"=${actor.userId} OR w."assigneeId"=${actor.userId})))` : empty;
+  return sql`${sites} ${own}`;
+}
+
+/** 待派来自原单，未派过的订单没有路线。拒单和改派只按当前修订判断，同单送出与分批回收各自核对。 */
+export async function listPendingDispatch(tx: DispatchTx, actor: DispatchActor, query: DispatchPendingList): Promise<DispatchPendingPage> {
+  const { tenantId, workspaceId } = actor;
+  const { locationId, direction, after, pageSize = DISPATCH_PENDING_PAGE.default } = query;
+  actor.site(locationId);
+  if (!actor.allowed(DISPATCH_MANAGE) || !actor.allowed("rental-os:order:view")) throw new ForbiddenException("待派查询须具备调度和原订单权限");
+  const outbound = direction === "outbound";
+  const appointment = outbound ? sql`o."startAt"` : sql`coalesce(o."effectiveEndAt",o."endAt")`;
+  const site = outbound ? sql`o."fulfillmentLocationId"` : sql`coalesce(o."returnLocationId",o."fulfillmentLocationId")`;
+  const source = outbound ? sql`o.status='ready_for_pickup' AND NOT ${outgoingDispatchForOrder}`
+    : sql`o.status='renting' AND NOT ${collectionDispatchForOrder} AND EXISTS (
+        SELECT 1 FROM rental_allocations a WHERE a."orderId"=o.id AND a.quantity>0
+          AND (a.status='picked_up' OR a.status='locked' AND nullif(a.metadata->>'exchangeId','') IS NOT NULL))`;
+  const cursor = after ? sql`AND (${appointment},o.id) > (${after.appointmentAt}::timestamptz AT TIME ZONE 'UTC',${after.orderId})` : empty;
+  const orders = await tx.$queryRaw<{ id: string; orderNo: string; appointmentAt: Date; mode: string }[]>(sql`
+    SELECT o.id,o."orderNo",${appointment} AS "appointmentAt",o."fulfillmentMode" AS mode FROM rental_orders o
+    WHERE o."tenantId"=${tenantId} AND o."workspaceId"=${workspaceId} AND ${site}=${locationId}
+      AND o."fulfillmentMode" IN ('delivery','onsite_delivery') AND ${source}
+      ${dispatchOrderFilter(actor)} ${cursor}
+    ORDER BY ${appointment},o.id LIMIT ${pageSize + 1}`);
+  if (!orders.length) return { rows: [], nextAfter: null };
+  const visible = await visibleDispatchOrderIds(tx, actor, orders.map(row => row.id));
+  if (visible.size !== orders.length) throw new ForbiddenException("待派原单的可见范围已变化，请重新核对");
+  const rows = orders.slice(0, pageSize).map(({ id, orderNo, appointmentAt, mode }) => ({
+    source: { kind: "local" as const, orderId: id, direction, occurrenceId: null }, orderNo, appointmentAt: appointmentAt.toISOString(), mode
+  }));
+  const last = rows[rows.length - 1];
+  return { rows, nextAfter: orders.length > rows.length ? { appointmentAt: last.appointmentAt, orderId: last.source.orderId } : null };
+}
+
 export async function listDispatchRoutes(tx: DispatchTx, actor: DispatchActor, query: DispatchList): Promise<DispatchPage> {
   actor.site(query.locationId);
   const canManage = actor.allowed(DISPATCH_MANAGE), canExecute = actor.allowed(DISPATCH_EXECUTE);
   if (!actor.allowed("rental-os:order:view") || !canManage && !canExecute) throw new ForbiddenException("缺少当前调度或原订单权限");
-  const owner = canManage && !actor.own ? empty : sql`AND (
-    ${canExecute} AND r."driverId"=${actor.userId} OR ${canManage} AND r."createdBy"=${actor.userId})`;
   const source = query.orderId ? sql`AND EXISTS (SELECT 1 FROM rental_dispatch_stops s
     WHERE s."tenantId"=r."tenantId" AND s."workspaceId"=r."workspaceId" AND s."routeId"=r."routeId"
       AND s."planRevision"=r."planRevision" AND s."orderId"=${query.orderId})` : empty;
-  // 原订单权限按整条路线复核。续页只返回已获权的末行，不能把无权查看的路线号用作游标。
-  const rows: DispatchPage["rows"] = [];
-  let after = query.after;
-  for (;;) {
-    const batch: Row[] = await tx.$queryRaw<Row[]>(sql`${routeRows} WHERE r."tenantId"=${actor.tenantId} AND r."workspaceId"=${actor.workspaceId}
-      AND r."isCurrent" AND r."locationId"=${query.locationId} ${owner} ${source}
-      ${query.state ? sql`AND r.state=${query.state}` : empty} ${after ? sql`AND r."routeId">${after}` : empty}
-      ORDER BY r."routeId" LIMIT 51`);
-    const page = batch.map(row => decodeRoute(row, actor));
-    const visible = await routeOrdersVisible(tx, actor, page.map(row => row.plan));
-    for (const { plan, createdBy, routeId, revision, state, stop, recordedAt } of page) {
-      actor.route(plan, createdBy);
-      if (!visible(plan)) continue;
-      if (query.orderId && !plan.stops.some(item => item.source.orderId === query.orderId)) throw broken();
-      if (rows.length === 50) return { rows, nextAfter: rows[49].routeId };
-      rows.push({ routeId, revision, state, stop, recordedAt });
-    }
-    if (batch.length < 51) return { rows, nextAfter: null };
-    after = batch[50].routeId;
+  // 过滤某一订单也必须覆盖同一计划的其他站。先排除整车不可见的路线，再读取本页原件。
+  const scope = actor.own || actor.locations ? sql`AND NOT EXISTS (
+    SELECT 1 FROM rental_dispatch_stops s LEFT JOIN rental_orders o
+      ON o."tenantId"=s."tenantId" AND o."workspaceId"=s."workspaceId" AND o.id=s."orderId" ${dispatchOrderFilter(actor)}
+    WHERE s."tenantId"=r."tenantId" AND s."workspaceId"=r."workspaceId" AND s."routeId"=r."routeId"
+      AND s."planRevision"=r."planRevision" AND o.id IS NULL)` : empty;
+  const batch = await tx.$queryRaw<Row[]>(sql`${routeRows} WHERE r."tenantId"=${actor.tenantId} AND r."workspaceId"=${actor.workspaceId}
+    AND r."isCurrent" AND r."locationId"=${query.locationId} ${routeViewer(actor, false)} ${source} ${scope}
+    ${query.driverId ? sql`AND r."driverId"=${query.driverId}` : empty}
+    ${query.capacityId ? sql`AND r."capacityId"=${query.capacityId}` : empty}
+    ${query.activeOnly ? sql`AND r.state IN ${activeDispatchStates}` : empty}
+    ${query.state ? sql`AND r.state=${query.state}` : empty} ${query.after ? sql`AND r."routeId">${query.after}` : empty}
+    ORDER BY r."routeId" LIMIT 51`);
+  const page = batch.map(row => decodeRoute(row, actor));
+  const visible = await routeOrdersVisible(tx, actor, page.map(row => row.plan));
+  for (const { plan, createdBy } of page) {
+    actor.route(plan, createdBy);
+    if (!visible(plan)) throw new ForbiddenException("路线原单的可见范围已变化，请重新核对");
+    if (query.orderId && !plan.stops.some(item => item.source.orderId === query.orderId)) throw broken();
   }
+  const rows = page.slice(0, 50).map(({ plan, planRevision, preview, routeId, revision, state, stop, recordedAt }) => {
+    const { driverId, driverRevision, capacityId, capacityRevision } = plan;
+    return { routeId, revision, state, stop, recordedAt, planRevision, driverId, driverRevision, capacityId, capacityRevision,
+      plannedStartAt: plan.startsAt, plannedEndAt: preview.endsAt };
+  });
+  return { rows, nextAfter: page.length > rows.length ? rows[49].routeId : null };
 }
 
 export async function appendDispatchRoute(tx: DispatchTx, actor: DispatchActor, route: StoredRoute) {

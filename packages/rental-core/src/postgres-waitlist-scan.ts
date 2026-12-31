@@ -1,5 +1,5 @@
 /** 登记作业只定位需复核的行、兑现已到期的状态；库存变化不是可售证明，更不是发信许可。 */
-import { ConflictException, ForbiddenException } from "@nestjs/common";
+import { ConflictException, ForbiddenException, ServiceUnavailableException } from "@nestjs/common";
 import { join, sqltag as sql } from "@prisma/client/runtime/library";
 import { ACTIVE_ASSIGNMENTS } from "./allocation-policy";
 import { businessDateKey, businessInstantAt, isValidTimeZone } from "./business-day";
@@ -9,6 +9,11 @@ import { hasRentalBusinessTenantFence, lockRentalBusinessTenant } from "./postgr
 import { saveWaitRevisions, waitNoticeObservation, waitOrderBound, waitRevisionSnapshot, type WaitRow } from "./postgres-waitlist";
 import { requestFingerprint } from "./postgres-idempotency";
 import { readPartnerSupply } from "./postgres-partner-supply";
+import { controlFields } from "./postgres-asset-control-read";
+import { originalAssetTime } from "./postgres-asset-control-time";
+import { transferEvidence } from "./postgres-asset-transfer-read";
+import { lotTrails } from "./postgres-preventive-lot";
+import { activeDispatchStates, outgoingDispatchForOrder, readDispatchLoads } from "./postgres-dispatch-occupancy";
 import { bufferedRentalPeriod } from "./occupancy";
 import { matchRuleVersionAt, RULE_VERSION_ISSUED_STATUSES } from "./rule-version-chain";
 import type { RentalRuleConfig, RentalRuleVersionStatus } from "./contracts";
@@ -131,15 +136,15 @@ export async function completeWaitOrderLinks(tx: WaitTx, scope: WaitScope, proof
   await saveWaitRevisions(tx, missing);
 }
 
-/** 按原库存读口定位同池承运单。数量库存看本店预占，单件还要看本店实物在其他店发出的前单。
- * 发货、交寄可以只追加里程碑，不改预占和配货。这里只取交接引用，不读取运单和凭证正文。 */
+/** 按原库存读口定位同池承运和自营送货单。数量库存看本店预占，单件还要看本店实物在其他店发出的前单。
+ * 装车、交寄可以只追加路线或里程碑，不改预占和配货。这里只取交接引用，不读取运单和凭证正文。 */
 function relatedSupply({ tenantId, workspaceId }: WaitScope) {
   return sql`related(id,item) AS (
     SELECT id,jsonb_array_elements_text(items) FROM due
     UNION SELECT p.id,b."componentItemGroupId" FROM related p JOIN rental_bundle_components b ON b."bundleItemGroupId"=p.item
       JOIN rental_item_groups child ON child.id=b."componentItemGroupId" AND child."tenantId"=${tenantId} AND child."workspaceId"=${workspaceId}
       WHERE NOT b.optional),
-    carrier_refs(id,"orderId") AS (
+    transport_refs(id,"orderId") AS (
       SELECT d.id,r."orderId" FROM due d JOIN related g ON g.id=d.id
       JOIN rental_reservations r ON r."tenantId"=${tenantId} AND r."workspaceId"=${workspaceId}
         AND r."itemGroupId"=g.item AND d.places ? r."locationId" AND r.status IN ('soft','confirmed','fulfilled')
@@ -147,7 +152,15 @@ function relatedSupply({ tenantId, workspaceId }: WaitScope) {
       UNION SELECT d.id,a."orderId" FROM due d JOIN related g ON g.id=d.id
       JOIN rental_assets x ON x."tenantId"=${tenantId} AND x."workspaceId"=${workspaceId} AND x."itemGroupId"=g.item AND d.places ? x."locationId"
       JOIN rental_allocations a ON a."assetId"=x.id AND a.status IN (${join(ACTIVE_ASSIGNMENTS)})),
-    crossings AS (SELECT c.id,c."orderId",o."actualRentalStartAt",e.id AS event,e.type,e."occurredAt" FROM carrier_refs c
+    -- 已完成交接的前站沿 fulfilled 原占用。不能把同一路线上其余站的在途/异常加到这批货上。
+    local_orders AS (SELECT c.id,c."orderId",held."endAt",${outgoingDispatchForOrder} AS loading FROM transport_refs c
+      JOIN rental_orders o ON o."tenantId"=${tenantId} AND o."workspaceId"=${workspaceId} AND o.id=c."orderId"
+        AND o."fulfillmentMode" IN ('delivery','onsite_delivery')
+      CROSS JOIN LATERAL (SELECT min(r."endAt") AS "endAt" FROM rental_reservations r
+        JOIN related g ON g.id=c.id AND g.item=r."itemGroupId"
+        WHERE r."tenantId"=o."tenantId" AND r."workspaceId"=o."workspaceId" AND r."orderId"=o.id
+          AND r.status='confirmed' AND r.quantity>r."releasedQuantity" HAVING count(*)>0) held),
+    crossings AS (SELECT c.id,c."orderId",o."actualRentalStartAt",e.id AS event,e.type,e."occurredAt" FROM transport_refs c
       JOIN rental_orders o ON o."tenantId"=${tenantId} AND o."workspaceId"=${workspaceId} AND o.id=c."orderId" AND o."fulfillmentMode"='carrier_shipping'
       LEFT JOIN rental_carrier_shipment_events e ON e."tenantId"=o."tenantId" AND e."workspaceId"=o."workspaceId" AND e."orderId"=o.id)`;
 }
@@ -184,14 +197,50 @@ export async function waitPartnerDigest(tx: WaitTx, scope: WaitScope, candidate:
   const { evidence } = supply({ ...period, returnLocationId, fulfillmentMode });
   return evidence.size ? requestFingerprint([rule.id,period,[...evidence]]) : undefined;
 }
-export type WaitNoticeBasis = { carrierDigest?: string | null; partnerDigest?: string };
+// 只核原送货占用，不比较经办人、备注或路线修订号。到期但未交接的在途订单仍会延长占用；
+// 不得只看计划到达时刻。旧预览无自营依据时仅在当前确实没有装车占用的情况下兼容。
+const loadingRefs = sql`(SELECT COALESCE(jsonb_agg(jsonb_build_object('id',l."orderId",'ended',
+    l."endAt"<=(statement_timestamp() AT TIME ZONE 'UTC')) ORDER BY l."orderId"),'[]'::jsonb)
+  FROM local_orders l WHERE l.id=d.id AND l.loading)`;
+type LoadingRefs = { id: string; loads: { id: string; ended: boolean }[] };
+async function loadingEvidence(tx: WaitTx, {tenantId,workspaceId}: WaitScope, rows: LoadingRefs[]) {
+  const evidence = new Map<string,string | null>();
+  const affected = rows.filter(row => row.loads.length);
+  if (!affected.length) return evidence;
+  const ids = [...new Set(affected.flatMap(row => row.loads.map(ref => ref.id)))];
+  const read = (orders: string[]) => readDispatchLoads(tx,tenantId,workspaceId,orders).catch(error => {
+    // 原装车读口完成查询后明确报告重复派单或时间缺证。SQL 异常一律退出原事务。
+    if (!(error instanceof ServiceUnavailableException)) throw error;
+  });
+  const batch = await read(ids);
+  const groups = new Map<string, Awaited<ReturnType<typeof read>>>();
+  for (const row of affected) {
+    // 正常只批读一次。整批来源冲突时再按已选意向的不同订单组隔离，至多本次有限预览的行数。
+    let loads = batch;
+    if (!loads && row.loads.length < ids.length) {
+      const orders = row.loads.map(ref => ref.id), key = JSON.stringify(orders);
+      if (!groups.has(key)) groups.set(key,await read(orders));
+      loads = groups.get(key);
+    }
+    // 两次批读之间撤单、改派不能当作从未派车。只有已出发才按原口径在逾期后延长占用。
+    const current = loads;
+    if (!current || row.loads.some(ref => !current.has(ref.id))) { evidence.set(row.id,null); continue; }
+    evidence.set(row.id,requestFingerprint(row.loads.map(({id,ended}) => {
+      const load = current.get(id)!;
+      return [id,load,load.departed && ended];
+    })));
+  }
+  return evidence;
+}
+export type WaitNoticeBasis = { carrierDigest?: string | null; partnerDigest?: string; loadingDigest?: string | null };
 export async function waitNoticeBasis(tx: WaitTx, scope: WaitScope, rows: readonly WaitRow[]) {
   if (!rows.length) return new Map<string,WaitNoticeBasis>();
-  const basis = await tx.$queryRaw<{ id: string; digest: string | null }[]>(sql`WITH RECURSIVE due AS (
+  const basis = await tx.$queryRaw<Array<LoadingRefs & { digest: string | null }>>(sql`WITH RECURSIVE due AS (
     SELECT id,items,places FROM rental_waitlist_intents WHERE "tenantId"=${scope.tenantId} AND "workspaceId"=${scope.workspaceId}
       AND id IN (${join(rows.map(row => row.id))})), ${relatedSupply(scope)}
-    SELECT d.id,${carrierBasis} AS digest FROM due d`);
-  return new Map<string,WaitNoticeBasis>(basis.map(entry => [entry.id,{ carrierDigest: entry.digest }]));
+    SELECT d.id,${carrierBasis} AS digest,${loadingRefs} AS loads FROM due d`);
+  const loading = await loadingEvidence(tx,scope,basis);
+  return new Map<string,WaitNoticeBasis>(basis.map(entry => [entry.id,{ carrierDigest: entry.digest, loadingDigest: loading.get(entry.id) }]));
 }
 
 // 原任务已有定向查货凭据。定时补查或原接收凭证的普通修订不应清除它；真正的占用变化、
@@ -203,6 +252,32 @@ export const waitAwaitingDispatch = sql`(i.available AND i."checkedAt" IS NOT NU
     AND p."logId" IS NOT NULL AND p."queuedAt" IS NOT NULL AND p."dispatchedAt" IS NULL AND p.reason IS NULL
     AND o."observedAt"=i."checkedAt" AND p."expiresAt">(statement_timestamp() AT TIME ZONE 'UTC')))`;
 
+// 只消费原订单在查货时也会读取的两项分钟数。缺省为零；异常值只唤醒复核，不能证明断供。
+function frozenMinutes(value: ReturnType<typeof sql>) {
+  return sql`CASE WHEN ${value} IS NULL OR ${value}='null'::jsonb THEN 0
+    WHEN jsonb_typeof(${value})='number' THEN CASE WHEN (${value})::numeric BETWEEN 0 AND 43200
+      AND trunc((${value})::numeric)=(${value})::numeric THEN (${value})::integer END END`;
+}
+// 历史撤行只看建单时已冻结的区间。不能用剩余件今天的逾期或派车状态延长当时已释放的部分。
+function reservationWindow(current: boolean) {
+  const start = sql`r."startAt"-make_interval(mins=>minutes.prep)`;
+  const end = sql`r."endAt"+make_interval(mins=>minutes.turnaround)`;
+  return sql`CROSS JOIN LATERAL (SELECT
+    ${frozenMinutes(sql`ord."ruleSnapshot"#>'{fulfillment,pickupBufferMinutes}'`)} AS prep,
+    ${frozenMinutes(sql`ord."ruleSnapshot"#>'{fulfillment,returnBufferMinutes}'`)} AS turnaround) minutes
+  CROSS JOIN LATERAL (SELECT ${current ? sql`LEAST(${start},loading.departure)` : start} AS from_at,
+    ${current ? sql`CASE WHEN loading.awaiting OR (r.status='fulfilled' OR loading.departed)
+      AND r."endAt"<=(statement_timestamp() AT TIME ZONE 'UTC') THEN TIMESTAMP '9999-12-31 00:00:00'
+      ELSE ${end} END` : end} AS until_at) occupied_window`;
+}
+
+// 调拨旧列可能记录会话墙钟。原件和事件链可互证时按原 UTC 唤醒，核不齐时不忽略任一较晚的变化。
+function transferChanged(column: ReturnType<typeof sql>, value: ReturnType<typeof sql>) {
+  const original = originalAssetTime(value);
+  return sql`(${original}>d."checkedAt" OR (${column}>d."checkedAt" AND
+    (${original} IS NULL OR ${transferEvidence} IS NOT TRUE)))`;
+}
+
 /** 仅用变动使旧观察失效，不用变动推断恢复。递归 UNION 消除同池和循环，地点/组件始终在原空间。 */
 function supplyChanges({ tenantId, workspaceId }: WaitScope, beforeSend = false) {
   // 补扫按意向租期定位；发送前不能把两笔订单之间的准备/周转空档当作安全间隔。
@@ -210,6 +285,10 @@ function supplyChanges({ tenantId, workspaceId }: WaitScope, beforeSend = false)
   // 计划归还时刻排除刚刚解除的逾期占用；是否可租仍由原库存口径（含周转和隔离）判定。
   const window = beforeSend ? sql`` : sql`AND (r."releasedQuantity">0 OR r.status IN ('fulfilled','released','cancelled','expired')
     OR r."startAt"<d."endAt" AND r."endAt">d."startAt"
+    OR EXISTS (SELECT 1 FROM rental_orders ord ${reservationWindow(false)}
+      WHERE ord."tenantId"=r."tenantId" AND ord."workspaceId"=r."workspaceId" AND ord.id=r."orderId"
+        AND (occupied_window.from_at IS NULL OR occupied_window.until_at IS NULL
+          OR occupied_window.from_at<d."endAt" AND occupied_window.until_at>d."startAt"))
     OR EXISTS (SELECT 1 FROM rental_item_groups m WHERE m.id=g.item AND m."tenantId"=${tenantId}
       AND m."workspaceId"=${workspaceId} AND m."inventoryMode"='consumable'))`;
   return sql`${relatedSupply({ tenantId, workspaceId })},
@@ -231,6 +310,20 @@ function supplyChanges({ tenantId, workspaceId }: WaitScope, beforeSend = false)
       WHERE r."itemGroupId"=g.item AND a."itemGroupId" IS NULL AND a."updatedAt">d."checkedAt"
         AND (d.places ? o."fulfillmentLocationId" OR d.places ? o."returnLocationId"))
     OR EXISTS (SELECT 1 FROM crossings c WHERE c.id=d.id AND c."occurredAt">d."checkedAt")
+    -- 原排程的站点保留不删。检查排程本身与下一次换计划，才能同时唤醒改派移出和移入的订单。
+    -- 已入队时只比对实际装车依据，避免无关的签到或备注使同一机会失效。
+    ${beforeSend ? sql`` : sql`OR (NOT d."awaitingDispatch" AND EXISTS (
+      SELECT 1 FROM local_orders l JOIN rental_dispatch_stops stop ON stop."tenantId"=${tenantId} AND stop."workspaceId"=${workspaceId}
+        AND stop."orderId"=l."orderId" AND stop.direction='outbound'
+      JOIN rental_dispatch_routes route ON route."tenantId"=stop."tenantId" AND route."workspaceId"=stop."workspaceId"
+        AND route."routeId"=stop."routeId" AND route."isCurrent"
+      WHERE l.id=d.id AND ((l.loading AND l."endAt">d."checkedAt" AND l."endAt"<=(statement_timestamp() AT TIME ZONE 'UTC'))
+        OR route.body->>'recordedAt'>to_char(d."checkedAt",'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
+        AND (route."planRevision"=stop."planRevision" OR EXISTS (
+          SELECT 1 FROM rental_dispatch_routes replacement WHERE replacement."tenantId"=route."tenantId"
+            AND replacement."workspaceId"=route."workspaceId" AND replacement."routeId"=route."routeId"
+            AND replacement.revision=route."planRevision" AND replacement.revision>stop."planRevision"
+            AND replacement.body->>'recordedAt'>to_char(d."checkedAt",'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'))))))`}
     -- 合作验收、延约或召回可能只修改经营权，原件既不移库也不改余额。按同池唤醒，
     -- 在核对前不宣布已恢复。合作事件存有时区瞬间，候补观察则为 UTC 墙钟。
     OR EXISTS (SELECT 1 FROM rental_partner_agreements a
@@ -270,7 +363,8 @@ function supplyChanges({ tenantId, workspaceId }: WaitScope, beforeSend = false)
       AND w."itemGroupId"=g.item AND d.places ? w."locationId" AND w."updatedAt">d."checkedAt")
     OR EXISTS (SELECT 1 FROM rental_asset_transfers t JOIN rental_asset_transfer_events e
       ON e."tenantId"=t."tenantId" AND e."workspaceId"=t."workspaceId" AND e."transferId"=t.id
-      WHERE t."tenantId"=${tenantId} AND t."workspaceId"=${workspaceId} AND e."createdAt">d."checkedAt"
+      WHERE t."tenantId"=${tenantId} AND t."workspaceId"=${workspaceId}
+        AND ${transferChanged(sql`e."createdAt"`,sql`e.body->>'createdAt'`)}
         AND e.body#>>'{after,itemGroupId}'=g.item
         AND (d.places ? (e.body#>>'{after,fromLocationId}') OR d.places ? (e.body#>>'{after,toLocationId}')))
     OR EXISTS (SELECT 1 FROM rental_assets a WHERE a."tenantId"=${tenantId} AND a."workspaceId"=${workspaceId}
@@ -291,7 +385,7 @@ function supplyChanges({ tenantId, workspaceId }: WaitScope, beforeSend = false)
           AND ord."tenantId"=a."tenantId" AND ord."workspaceId"=a."workspaceId"
           WHERE alloc."assetId"=a.id AND alloc."updatedAt">d."checkedAt")
         OR EXISTS (SELECT 1 FROM rental_asset_transfers t WHERE t."tenantId"=a."tenantId" AND t."workspaceId"=a."workspaceId"
-          AND t."assetId"=a.id AND t."updatedAt">d."checkedAt")))
+          AND t."assetId"=a.id AND ${transferChanged(sql`t."updatedAt"`,sql`t.body->>'updatedAt'`)})))
     OR EXISTS (SELECT 1 FROM rental_fulfillment_locations l WHERE l."tenantId"=${tenantId} AND l."workspaceId"=${workspaceId}
       AND d.places ? l.id AND (l."updatedAt">d."checkedAt" OR EXISTS (SELECT 1 FROM rental_fulfillment_operators op
         WHERE op."tenantId"=l."tenantId" AND op."workspaceId"=l."workspaceId" AND op.id=l."operatorId" AND op."updatedAt">d."checkedAt")))
@@ -355,13 +449,17 @@ export async function waitSupplyUnchanged(tx: WaitTx, row: WaitRow, candidate: W
         AND status='active' AND "updatedAt"<=${since} FOR SHARE NOWAIT`);
     if (!address) return false;
   }
-  const [result] = await tx.$queryRaw<{ safe: boolean }[]>(sql`WITH RECURSIVE due AS (
+  const [result] = await tx.$queryRaw<Array<LoadingRefs & { safe: boolean }>>(sql`WITH RECURSIVE due AS (
     SELECT id,items,places,fields,"startAt","endAt",${since} AS "checkedAt" FROM rental_waitlist_intents
       WHERE "tenantId"=${row.tenantId} AND "workspaceId"=${row.workspaceId} AND id=${row.id} AND revision=${row.revision}),
-    ${supplyChanges(row, true)} SELECT NOT EXISTS (SELECT 1 FROM changed) AND
+    ${supplyChanges(row, true)} SELECT d.id,${loadingRefs} AS loads,NOT EXISTS (SELECT 1 FROM changed) AND
       ${carrierBasis} IS NOT DISTINCT FROM ${basis.carrierDigest ?? null}::text AS safe FROM due d`);
   if (result?.safe !== true) return false;
-  try { return await waitPartnerDigest(tx,row,candidate,access) === basis.partnerDigest; }
+  try {
+    const loading = await loadingEvidence(tx,row,[result]);
+    return basis.loadingDigest !== null && loading.get(row.id) === basis.loadingDigest
+      && await waitPartnerDigest(tx,row,candidate,access) === basis.partnerDigest;
+  }
   catch (error) {
     if (error instanceof ConflictException) return false;
     throw error;
@@ -398,10 +496,10 @@ function requiredPools(scope: WaitScope) {
   )`;
 }
 
-// 耗材预留跨档期。其余只认同一时段的原预占已与每种可选租期相交的硬缺口，邻接不算。
+// 耗材预留跨档期。其余只认含原取还缓冲的占用与每种可选租期相交的硬缺口，邻接不算。
 // 不将不同时段的记录、已释放的数量或同一件的预占和配货分别相加。
-const blocksAllWindows = sql`(m."inventoryMode"='consumable'
-  OR (r."startAt"<q."firstEnd" AND r."endAt">q."lastStart"))`;
+const blocksAllWindows = sql`minutes.prep IS NOT NULL AND minutes.turnaround IS NOT NULL
+  AND (m."inventoryMode"='consumable' OR occupied_window.from_at<q."firstEnd" AND occupied_window.until_at>q."lastStart")`;
 
 // 原建单后、下一次查货前可以只撤掉一行。订单仍然有效，不能靠 cancelledAt 判定这一段占用。
 // 只认同一预占从零释放到本次数量的前后像和原成功收据。套装撤的是整行，释放的是各自成员数。
@@ -411,6 +509,8 @@ function partialRelease(before: Date) {
     JOIN rental_order_idempotency_records ack ON ack."tenantId"=c."tenantId" AND ack."workspaceId"=c."workspaceId"
       AND ack."orderId"=c."orderId" AND ack.action='order.change.partial-cancel' AND ack.status='succeeded'
       AND ack."idempotencyKey"=c."idempotencyKey" AND ack.response#>>'{order,id}'=ord.id
+      AND ack.response#>>'{order,tenantId}'=ord."tenantId" AND ack.response#>>'{change,tenantId}'=c."tenantId"
+      AND ack.response#>>'{change,workspaceId}'=c."workspaceId" AND ack.response#>'{change,sequence}'=to_jsonb(c.sequence)
       AND ack.response#>>'{order,customerId}'=ord."customerId" AND ack.response#>>'{order,quoteId}'=ord."quoteId"
       AND ack.response#>>'{change,id}'=c.id AND ack.response#>>'{change,orderId}'=c."orderId"
       AND ack.response#>>'{change,type}'=c.type AND ack.response#>>'{change,status}'=c.status
@@ -420,7 +520,7 @@ function partialRelease(before: Date) {
       AND ack.response#>'{change,beforeSnapshot,reservations}'=c."beforeSnapshot"->'reservations'
       AND ack.response#>'{change,afterSnapshot,reservations}'=c."afterSnapshot"->'reservations'
     WHERE c."tenantId"=ord."tenantId" AND c."workspaceId"=ord."workspaceId" AND c."orderId"=ord.id
-      AND c.type='partial_line_cancel' AND c.status='applied' AND c."appliedAt">s."convertedAt"
+      AND c.type='partial_line_cancel' AND c.status='applied' AND c."appliedAt">COALESCE(s."convertedAt",ord."createdAt")
       AND c."appliedAt"<${postgresUtc(before)} AND (ord."cancelledAt" IS NULL OR c."appliedAt"<=ord."cancelledAt")
       AND c.request->'customerConfirmed'='true'::jsonb AND c.request->'items'=c.diff->'items'
       AND c.diff->'items' @> jsonb_build_array(jsonb_build_object('lineId',line.id,'quantity',line."cancelledQuantity"))
@@ -434,10 +534,55 @@ function partialRelease(before: Date) {
         'status',CASE WHEN r."releasedQuantity"=r.quantity THEN 'released' ELSE 'confirmed' END))`;
 }
 
+// 竞争订单可能在两次观察间已领取并交回部分或全部实物。只证明这次预占确实发生过且有原件交回；
+// 仓库实收不等于通过清洁、调拨签收或可租。新机会仍须由当前整单查货裁定。
+function returnedReservation(before: Date) {
+  const pickup = originalAssetTime(sql`a.metadata#>>'{pickupReceipt,pickedUpAt}'`);
+  const recorded = originalAssetTime(sql`a.metadata#>>'{pickupReceipt,recordedAt}'`);
+  const returned = originalAssetTime(sql`a.metadata#>>'{returnReceipt,returnedAt}'`);
+  const opened = sql`COALESCE(s."convertedAt",ord."createdAt")`;
+  // 旧整单分配不一定有 reservationId。沿履约详情的唯一原预占规则，不能用同型号的另一份补证。
+  const allocation = (meta: ReturnType<typeof sql>) => sql`(NOT (${meta} ? 'locationId') OR ${meta}->>'locationId'=r."locationId")
+    AND (CASE WHEN ${meta} ? 'reservationId' THEN ${meta}->>'reservationId'=r.id ELSE NOT EXISTS (
+      SELECT 1 FROM rental_reservations other WHERE other."tenantId"=r."tenantId" AND other."workspaceId"=r."workspaceId"
+        AND other."orderId"=r."orderId" AND other."orderLineId"=r."orderLineId" AND other."itemGroupId"=r."itemGroupId" AND other.id<>r.id) END)`;
+  return sql`SELECT min(d."receivedAt") AS at FROM rental_stock_dispositions d
+    JOIN rental_allocations a ON a."orderId"=d."orderId" AND a."orderLineId"=r."orderLineId" AND a.status='returned'
+      AND a."itemGroupId"=d."itemGroupId" AND a."assetId" IS NOT DISTINCT FROM d."assetId" AND a.quantity=d.quantity
+      AND d."dedupeKey"=d."returnBatchKey"||':'||r.id||':'||a.id
+    JOIN rental_allocations origin ON origin.id=a.metadata#>>'{pickupReceipt,sourceAllocationId}' AND origin."orderId"=a."orderId"
+      AND origin."orderLineId"=a."orderLineId" AND origin."itemGroupId"=a."itemGroupId" AND origin.status IN ('picked_up','returned')
+      AND origin.metadata->'pickupReceipt'=a.metadata->'pickupReceipt' AND origin."assetId" IS NOT DISTINCT FROM a."assetId"
+    LEFT JOIN rental_inspection_records checkin ON checkin.id=d."inspectionId" AND checkin."orderId"=ord.id
+      AND checkin."tenantId"=d."tenantId" AND checkin."workspaceId"=d."workspaceId" AND checkin.stage='return'
+      AND checkin."createdAt" BETWEEN ord."createdAt" AND d."receivedAt"
+    WHERE line."cancelledQuantity"=0 AND r."releasedQuantity" BETWEEN 1 AND r.quantity AND ord."cancelledAt" IS NULL
+      AND (r.status='fulfilled' AND r."releasedQuantity"<r.quantity OR r.status='released' AND r."releasedQuantity"=r.quantity)
+      AND d."tenantId"=r."tenantId" AND d."workspaceId"=r."workspaceId" AND d."orderId"=r."orderId"
+      AND d."itemGroupId"=r."itemGroupId" AND d."locationId"=COALESCE(ord."returnLocationId",r."locationId")
+      AND d.quantity>0 AND d."receivedAt">${opened} AND d."createdAt">=d."receivedAt" AND d."createdAt"<${postgresUtc(before)}
+      AND d."returnBatchKey" NOT LIKE 'exchange:%' AND ${allocation(sql`a.metadata`)} AND ${allocation(sql`origin.metadata`)}
+      AND ((m."inventoryMode"='quantity' AND a."assetId" IS NULL)
+        OR (m."inventoryMode"='serialized' AND a."assetId" IS NOT NULL AND a.id=origin.id AND a.quantity=1))
+      AND a.metadata#>>'{pickupReceipt,orderLineId}'=r."orderLineId" AND ${pickup} BETWEEN ${opened} AND ${recorded}
+      AND a.metadata#>'{pickupReceipt,quantity}' BETWEEN to_jsonb(a.quantity) AND to_jsonb(r.quantity)
+      AND a.metadata#>>'{pickupReceipt,basis}' IN ('direct_handover','inspection','carrier_signature')
+      AND ${recorded}<=d."receivedAt" AND (d."inspectionId" IS NULL AND ord."ruleSnapshot"#>'{fulfillment,returnInspectionRequired}'='false'::jsonb
+        OR checkin.id IS NOT NULL)
+      AND (a.metadata->'returnReceipt' @> jsonb_build_object('batchId',d."returnBatchKey",'sourceAllocationId',origin.id,
+            'orderLineId',r."orderLineId",'quantity',d.quantity) AND ${returned} BETWEEN ${pickup} AND d."receivedAt"
+          AND (d."inspectionId" IS NULL OR checkin.results#>'{__r1InspectionMeta,returnedItems}' @>
+            jsonb_build_array(jsonb_build_object('allocationId',a.id,'quantity',a.quantity)))
+        OR NOT (a.metadata ? 'returnReceipt') AND origin.id=a.id AND ord.status IN ('settling','completed')
+          AND (checkin.results#>'{__r1InspectionMeta,returnedItems}'='[]'::jsonb
+            OR d."inspectionId" IS NULL AND d."returnBatchKey" ~ '^handover-return_[0-9a-f]{8}$'))
+    HAVING count(*)=count(DISTINCT a.id) AND sum(d.quantity)=r."releasedQuantity"`;
+}
+
 // 两次查货间跌破需求又恢复，须能定位到本轮机会落账后的原件。
 // 缺少落账时钟的旧观察只接受实际查货结果，不从刷新时间推断中断。
 export async function waitRecordedLoss(tx: WaitTx, row: WaitRow, before: Date) {
-  const [loss] = await tx.$queryRaw<{ id: string; reservations: string[] | null }[]>(sql`WITH due AS (
+  const [loss] = await tx.$queryRaw<{ id: string; reservations: string[] | null; cycle: string | null }[]>(sql`WITH due AS (
     SELECT id,"locationId",fields,available,supply,"startAt","endAt" FROM rental_waitlist_intents WHERE "tenantId"=${row.tenantId}
       AND "workspaceId"=${row.workspaceId} AND id=${row.id} AND revision=${row.revision} AND supply=${row.supply}
   ), ${requiredPools(row)}, watched AS (
@@ -455,7 +600,8 @@ export async function waitRecordedLoss(tx: WaitTx, row: WaitRow, before: Date) {
     WHERE recorded.since>=o."observedAt" AND recorded.since<${postgresUtc(before)}
       AND (q."bundleUpdatedAt" IS NULL OR q."bundleUpdatedAt"<p."observedAt")
   ), losses AS (
-    SELECT l.id,l."createdAt",NULL::text[] AS reservations FROM watched q
+    SELECT l.id,l."createdAt",NULL::text[] AS reservations,
+      CASE WHEN l."operationType"='maintenance_quarantine' THEN l."sourceDocumentNo" END AS cycle FROM watched q
     JOIN rental_item_groups m ON m."tenantId"=${row.tenantId} AND m."workspaceId"=${row.workspaceId} AND m.id=q.item
       AND m."inventoryMode" IN ('quantity','consumable') AND m.status='enabled'
     JOIN rental_stock_ledger_entries l ON l."tenantId"=m."tenantId" AND l."workspaceId"=m."workspaceId"
@@ -464,6 +610,10 @@ export async function waitRecordedLoss(tx: WaitTx, row: WaitRow, before: Date) {
       -- 旧普通库存作业省略 createdAt，数据库会话默认时区不能证明真实先后。
       -- 只认有明确 UTC 写入点的原损耗流水或能与交接事件互证的原件；其余仍靠实际缺货观察中断轮次。
       AND ((l."operationType"='maintenance_write_off' AND l."sourceDispositionId" IS NOT NULL)
+        -- 批次养护从安排到分次通过可能都发生在两次巡检之间。这里只定位令原池跌破需求的隔离，
+        -- 另沿该周期的原工单和验收流水核证；普通维修或旧会话时钟不能借用这一分支。
+        OR (m."inventoryMode"='quantity' AND l."operationType"='maintenance_quarantine'
+          AND l."maintenanceDelta">0 AND l."sourceDocumentNo"<>'' AND starts_with(l."idempotencyKey",'preventive:'))
         OR EXISTS (SELECT 1 FROM rental_asset_exit_events e WHERE e."tenantId"=l."tenantId" AND e."workspaceId"=l."workspaceId"
           AND e."exitId"=l."sourceDocumentNo" AND e.action='dispose' AND e."recordedAt"=l."createdAt"
           AND e.body#>>'{after,disposition,sourceType}'='stock_ledger' AND e.body#>>'{after,disposition,sourceId}'=l.id
@@ -476,7 +626,7 @@ export async function waitRecordedLoss(tx: WaitTx, row: WaitRow, before: Date) {
     UNION ALL
     -- 另一单在两次巡检之间占走末件又撤单，余额本身不会变。核原报价消费、原预占和释放。
     -- 优先使用原建单锁内证据。没有快照时仅允许使用从建单起未变的数量余额，不能倒推单件所在店。
-    SELECT min(r.id) AS id,r."createdAt",array_agg(r.id ORDER BY r.id) AS reservations FROM watched q
+    SELECT min(r.id) AS id,r."createdAt",array_agg(r.id ORDER BY r.id) AS reservations,NULL::text AS cycle FROM watched q
     JOIN rental_item_groups m ON m."tenantId"=${row.tenantId} AND m."workspaceId"=${row.workspaceId} AND m.id=q.item
       AND m."inventoryMode" IN ('serialized','quantity','consumable') AND m.status='enabled'
     JOIN rental_reservations r ON r."tenantId"=m."tenantId" AND r."workspaceId"=m."workspaceId"
@@ -490,6 +640,10 @@ export async function waitRecordedLoss(tx: WaitTx, row: WaitRow, before: Date) {
     JOIN rental_quotes price ON price."tenantId"=ord."tenantId" AND price."workspaceId"=ord."workspaceId" AND price.id=ord."quoteId"
       AND price."consumedOrderId"=ord.id AND price."consumedAt">q.since AND price."consumedAt"<=ord."createdAt"
       AND price."consumedAt">=price."createdAt" AND price."consumedAt"<price."expiresAt"
+      -- 不能用后来变更的准备或周转时长解释过去的争抢。两端必须来自同一份原报价。
+      AND (price."ruleSnapshot"#>'{fulfillment,pickupBufferMinutes}') IS NOT DISTINCT FROM (ord."ruleSnapshot"#>'{fulfillment,pickupBufferMinutes}')
+      AND (price."ruleSnapshot"#>'{fulfillment,returnBufferMinutes}') IS NOT DISTINCT FROM (ord."ruleSnapshot"#>'{fulfillment,returnBufferMinutes}')
+    ${reservationWindow(false)}
     LEFT JOIN rental_waitlist_selections s ON s."tenantId"=ord."tenantId" AND s."workspaceId"=ord."workspaceId"
       AND s."quoteId"=price.id
     LEFT JOIN rental_order_idempotency_records receipt ON receipt."tenantId"=s."tenantId" AND receipt."workspaceId"=s."workspaceId"
@@ -497,16 +651,32 @@ export async function waitRecordedLoss(tx: WaitTx, row: WaitRow, before: Date) {
       AND receipt."orderId"=ord.id AND receipt.response->>'orderId'=ord.id AND receipt."requestHash"=s."orderRequest"->>'fingerprint'
     CROSS JOIN LATERAL (SELECT s."orderRequest"->'poolLimits'->r.id AS pool) evidence
     LEFT JOIN LATERAL (SELECT max(ch.at) AS at FROM (${partialRelease(before)}) ch HAVING count(*)=1) reduction
-      ON line."cancelledQuantity">0 AND r."releasedQuantity">0 AND s."orderRequest" ? 'poolLimits'
+      ON line."cancelledQuantity">0 AND r."releasedQuantity">0
+    LEFT JOIN LATERAL (${returnedReservation(before)}) handback ON TRUE
     CROSS JOIN LATERAL (SELECT CASE
       WHEN s."orderRequest" ? 'poolLimits' THEN CASE WHEN receipt.id IS NOT NULL AND s."orderId"=ord.id AND s."customerId"=ord."customerId"
         AND s."convertedAt" BETWEEN ord."createdAt" AND ${postgresUtc(before)}
-        AND s."convertedAt"<price."expiresAt" AND s."convertedAt"<LEAST(ord."cancelledAt",r."expiresAt",reduction.at)
+        AND s."convertedAt"<price."expiresAt" AND s."convertedAt"<LEAST(ord."cancelledAt",r."expiresAt",reduction.at,handback.at)
         AND pool->>'item'=q.item AND pool->>'place'=q."locationId" AND pool->>'mode'=m."inventoryMode"::text
         AND pool->'quantity'=to_jsonb(r.quantity) AND jsonb_typeof(pool->'ceiling')='number'
         AND (pool->>'ceiling') ~ '^[0-9]{1,19}$' THEN (pool->>'ceiling')::numeric END
+      -- 普通原单也可能在两次巡检间撤行、交回或取消。只有从建单起未变的数量余额和唯一原建单收据
+      -- 才能共同证明当时的上限。缺关联的候补单不得回退成普通单，单件资产也不能沿用今天的地点。
       WHEN m."inventoryMode" IN ('quantity','consumable') AND b."maintenanceQuantity" BETWEEN 0 AND b."onHandQuantity"
-        THEN b."onHandQuantity"-b."maintenanceQuantity" END AS capacity) bound
+        AND CASE WHEN s."quoteId" IS NULL THEN (
+          SELECT count(*)=1 AND bool_and((original.status='succeeded' AND original.response->>'orderId'=ord.id
+            AND NOT starts_with(original."idempotencyKey",'waitlist:')) IS TRUE)
+          FROM rental_order_idempotency_records original WHERE original."tenantId"=ord."tenantId"
+            AND original."workspaceId"=ord."workspaceId" AND original."orderId"=ord.id AND original.action='rental.order.create')
+          ELSE receipt.id IS NOT NULL AND s."orderId"=ord.id AND s."customerId"=ord."customerId"
+            AND s."convertedAt" BETWEEN ord."createdAt" AND ${postgresUtc(before)}
+            AND s."convertedAt"<LEAST(price."expiresAt",ord."cancelledAt",r."expiresAt",reduction.at,handback.at) END
+        THEN b."onHandQuantity"-b."maintenanceQuantity" END AS capacity,
+      -- 仅重叠准备/周转时段时，不能借用覆盖原租期的第三方占用。旧快照仍只核原实物上限。
+      CASE WHEN (m."inventoryMode"='consumable' OR r."startAt"<q."firstEnd" AND r."endAt">q."lastStart")
+        AND pool#>'{covered,at}'=to_jsonb(s."convertedAt") AND pool#>'{covered,from}'=to_jsonb(r."startAt")
+        AND pool#>'{covered,until}'=to_jsonb(r."endAt") AND jsonb_typeof(pool#>'{covered,held}')='number'
+        AND (pool#>>'{covered,held}') ~ '^[0-9]{1,19}$' THEN (pool#>>'{covered,held}')::numeric END AS held) bound
     WHERE r.quantity>0 AND r."startAt"<r."endAt" AND ${blocksAllWindows}
       AND ((line."itemGroupId"=q.item AND line."inventoryMode"=m."inventoryMode" AND line.quantity=r.quantity)
         -- 套装预占指向成员而订单行指向父型号。只认当时原报价固定的必需成员与对应实物数量。
@@ -517,21 +687,77 @@ export async function waitRecordedLoss(tx: WaitTx, row: WaitRow, before: Date) {
               'bundleComponents',jsonb_build_array(jsonb_build_object('itemGroupId',q.item,'optional',false,
                 'quantity',r.quantity/NULLIF(line.quantity,0))))))))
       AND (r."expiresAt" IS NULL OR r."expiresAt">r."createdAt")
-      AND (reduction.at IS NOT NULL OR line."cancelledQuantity"=0 AND r."releasedQuantity"=0 AND (
+      AND (reduction.at IS NOT NULL OR handback.at IS NOT NULL OR line."cancelledQuantity"=0 AND r."releasedQuantity"=0 AND (
         r.status='cancelled' AND ord.status IN ('cancelled','no_show') AND ord."cancelledAt">r."createdAt" AND ord."cancelledAt"<${postgresUtc(before)}
         OR r.status='soft' AND r."expiresAt"<${postgresUtc(before)}))
     -- 只加同一建单锁内同时成立、此后各自有释放凭据的原预占。无快照旧件仍按单条窄证据判定。
     GROUP BY r."orderId",r."createdAt",q.item,q.quantity,CASE WHEN s."orderRequest" ? 'poolLimits' THEN NULL ELSE r.id END
     HAVING count(*)=count(DISTINCT r."orderLineId") AND count(*)=count(bound.capacity)
       AND min(bound.capacity)=max(bound.capacity) AND min(bound.capacity)>=GREATEST(q.quantity,sum(r.quantity))
-      AND min(bound.capacity)-sum(r.quantity)<q.quantity
-  ) SELECT id,reservations FROM losses ORDER BY "createdAt" DESC,id LIMIT 1`);
+      -- 同一池的外部占用是一次快照，多条套装成员和散租预占不能各扣一次。
+      AND (min(bound.capacity)-sum(r.quantity)<q.quantity OR count(*)=count(bound.held)
+        AND min(bound.held)=max(bound.held) AND min(bound.capacity)-sum(r.quantity)-min(bound.held) BETWEEN 0 AND q.quantity-1)
+  ) SELECT id,reservations,cycle FROM losses ORDER BY (cycle IS NULL) DESC,"createdAt" DESC,id LIMIT 1`);
+  if (loss?.cycle != null) {
+    // 已有其他强依据时不另读养护历史。原账按毫秒保存，排除本次查货同刻及稍后通过的份额。
+    // 验收本身不证明可租；是否满足整单仍取本次查货。只留原隔离/释放引用，不公开工单内容。
+    const trails = await lotTrails(tx,row,[loss.cycle],new Date(before.getTime()-1)).catch(error => {
+      if (!(error instanceof ServiceUnavailableException)) throw error;
+    });
+    const trail = trails?.get(loss.cycle), held = trail?.moves.get(1);
+    if (!trail || !held || held.ledgerId !== loss.id || !trail.progress.acceptedQuantity) return;
+    const restored = [...trail.moves.values()].filter(move => move.event.recordedAt > held.event.recordedAt
+      && move.event.result?.decision === "passed").map(move => move.ledgerId);
+    return restored.length ? { quarantine: held.ledgerId, restored } : undefined;
+  }
   // 多笔共同形成的中断保留全部原预占引用，不能只把首件当作缺口依据。
   return loss?.reservations && loss.reservations.length>1 ? { reservations: loss.reservations } : loss?.id;
 }
 
+/** 库存锁内快照和巡检共用的实物上限。a 是原地点资产。已分配、租出按原预占扣除，
+ * 不能再按状态扣一次；待检、隔离、周转和在途随实物，计划结束不能代替实际放行。 */
+export function waitUnitInPool(firstEnd: ReturnType<typeof sql>, lastStart: ReturnType<typeof sql>) {
+  const sent = originalAssetTime(sql`t.body->>'dispatchedAt'`);
+  const started = originalAssetTime(sql`restriction.body->>'startAt'`);
+  const through = sql`LEAST(${lastStart},statement_timestamp() AT TIME ZONE 'UTC')`;
+  return sql`a.status NOT IN ('maintenance','disabled','inspection')
+    AND NOT EXISTS (SELECT 1 FROM rental_stock_dispositions hold WHERE hold."tenantId"=a."tenantId"
+      AND hold."workspaceId"=a."workspaceId" AND hold."assetId"=a.id AND hold.status IN ('blocked','buffered'))
+    -- 对齐 readWaitlistAssetHolds：无活动管控承接的未完工单直接挡住实物。
+    -- 有管控时只按已生效的原阻租区间核对，不因工单仍在审核或仅有计划而额外扣减。
+    AND NOT EXISTS (SELECT 1 FROM rental_work_orders w WHERE w."tenantId"=a."tenantId"
+      AND w."workspaceId"=a."workspaceId" AND w."assetId"=a.id AND w.status IN ('pending','in_progress','pending_review')
+      AND NOT EXISTS (SELECT 1 FROM rental_asset_controls c WHERE c."tenantId"=w."tenantId" AND c."workspaceId"=w."workspaceId"
+        AND c."assetId"=a.id AND c."workOrderId"=w.id AND c.status='active'))
+    AND NOT EXISTS (SELECT 1 FROM (SELECT ${controlFields} FROM rental_asset_controls c
+      WHERE c."tenantId"=a."tenantId" AND c."workspaceId"=a."workspaceId" AND c."assetId"=a.id
+        AND c.status='active' AND c."blocksRental" AND c."endedAt" IS NULL) restriction
+      WHERE restriction.linked AND restriction.body @> jsonb_build_object('id',restriction.id,'tenantId',a."tenantId",
+        'workspaceId',a."workspaceId",'assetId',a.id,'status','active','policy',jsonb_build_object('blocksRental',true))
+        AND NOT (restriction.body ? 'endedAt') AND ${started}<${firstEnd} AND ${started}<=${through})
+    AND NOT EXISTS (SELECT 1 FROM rental_asset_transfers t WHERE t."tenantId"=a."tenantId" AND t."workspaceId"=a."workspaceId"
+      AND t."activeAssetId"=a.id AND t."assetId"=a.id AND t.body->>'assetId'=a.id AND t.status='in_transit' AND t."endedAt" IS NULL
+      AND ${sent}<${firstEnd} AND ${sent}<=${through}
+      AND t.body->>'fromLocationId'=a."locationId" AND t.body->>'itemGroupId'=a."itemGroupId" AND ${transferEvidence})`;
+}
+
 function interruptedSupply({ tenantId, workspaceId }: WaitScope) {
-  return sql`${requiredPools({tenantId,workspaceId})}, interrupted AS (
+  return sql`${requiredPools({tenantId,workspaceId})},
+  -- 与 readDispatchLoads 共用现行派单范围。按订单只延长原预占，不能按站点再扣数量。
+  -- 同一语句快照内核出发、异常返仓及已交接站点，重叠路线只唤醒重查，不用来证明中断。
+  loading_windows AS (
+    SELECT l.id,l."orderId",min(d."startsAt" AT TIME ZONE 'UTC') AS departure,
+      bool_and(d.state NOT IN ('assigned','accepted')) AS departed,
+      bool_and(d.state IN ('incident','returning') AND to_jsonb(s.stop)>=d.body->'stop') AS awaiting
+    FROM local_orders l JOIN rental_dispatch_stops s ON s."tenantId"=${tenantId} AND s."workspaceId"=${workspaceId}
+      AND s."orderId"=l."orderId" AND s.direction='outbound'
+    JOIN rental_dispatch_routes d ON d."tenantId"=s."tenantId" AND d."workspaceId"=s."workspaceId"
+      AND d."routeId"=s."routeId" AND d."planRevision"=s."planRevision" AND d."isCurrent" AND d.state IN ${activeDispatchStates}
+    WHERE l.loading GROUP BY l.id,l."orderId" HAVING count(*)=1
+      AND bool_and(d.body->>'state'=d.state AND d.body->>'routeId'=d."routeId"
+        AND d.body->'revision'=to_jsonb(d.revision) AND d.body->'planRevision'=to_jsonb(s."planRevision")
+        AND jsonb_typeof(d.body->'stop')='number' AND d.body->>'stop' ~ '^[1-9][0-9]{0,2}$')
+  ), interrupted AS (
     SELECT DISTINCT q.id FROM required q JOIN rental_item_groups m
       ON m."tenantId"=${tenantId} AND m."workspaceId"=${workspaceId} AND m.id=q.item AND m.status='enabled'
     LEFT JOIN rental_stock_balances b ON b."tenantId"=m."tenantId" AND b."workspaceId"=m."workspaceId"
@@ -544,10 +770,16 @@ function interruptedSupply({ tenantId, workspaceId }: WaitScope) {
         SELECT sum(event.delta) OVER (ORDER BY event.moment RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS held
         FROM rental_reservations r
         JOIN rental_orders ord ON ord."tenantId"=r."tenantId" AND ord."workspaceId"=r."workspaceId" AND ord.id=r."orderId"
-        CROSS JOIN LATERAL (VALUES (r."startAt",r.quantity-r."releasedQuantity"),
-          (r."endAt",r."releasedQuantity"-r.quantity)) event(moment,delta)
+        LEFT JOIN loading_windows loading ON loading.id=q.id AND loading."orderId"=r."orderId" AND r.status='confirmed'
+        -- 与 reservedRentalPeriod 一致：已交付而逾期的余量不能按计划归还释放。
+        -- 同一结束时刻既用于筛选又用于峰值；否则会漏掉与下一单共同形成的缺口。
+        -- 这里只核仍有效的原预占，不能把当前逾期状态倒推给历史已撤销的订单。
+        ${reservationWindow(true)}
+        CROSS JOIN LATERAL (VALUES (occupied_window.from_at,r.quantity-r."releasedQuantity"),
+          (occupied_window.until_at,r."releasedQuantity"-r.quantity)) event(moment,delta)
         WHERE r."tenantId"=m."tenantId" AND r."workspaceId"=m."workspaceId" AND r."itemGroupId"=q.item AND r."locationId"=q."locationId"
-          AND r."releasedQuantity">=0 AND r.quantity>r."releasedQuantity" AND r."startAt"<r."endAt" AND ${blocksAllWindows}
+          AND r."releasedQuantity">=0 AND r.quantity>r."releasedQuantity" AND r."startAt"<r."endAt"
+          AND ${blocksAllWindows}
           AND (m."inventoryMode"<>'consumable' OR event.delta>0)
           AND (r.status='soft' AND r."expiresAt">(statement_timestamp() AT TIME ZONE 'UTC')
             OR r.status IN ('confirmed','fulfilled') AND r."expiresAt" IS NULL)
@@ -556,17 +788,17 @@ function interruptedSupply({ tenantId, workspaceId }: WaitScope) {
     WHERE CASE
       WHEN m."inventoryMode" IN ('quantity','consumable') AND b."maintenanceQuantity" BETWEEN 0 AND b."onHandQuantity"
         THEN b."onHandQuantity"-b."maintenanceQuantity"-COALESCE(occupied.held,0)
-      WHEN m."inventoryMode"='serialized' AND occupied.held IS NOT NULL AND (
-        SELECT count(*) FROM rental_assets a WHERE a."tenantId"=m."tenantId" AND a."workspaceId"=m."workspaceId"
+      -- 所有计入峰值的预占都结束于 lastStart 之后。在途从实际发运持续到签收，不用预计到达。
+      WHEN m."inventoryMode"='serialized' THEN (
+        SELECT count(*) FILTER (WHERE ${waitUnitInPool(sql`q."firstEnd"`,sql`q."lastStart"`)})
+        FROM rental_assets a WHERE a."tenantId"=m."tenantId" AND a."workspaceId"=m."workspaceId"
           AND a."locationId"=q."locationId" AND a."itemGroupId"=q.item
-        HAVING count(*)>0) - occupied.held < q.quantity THEN 0
-      WHEN m."inventoryMode"='serialized' AND EXISTS (SELECT 1 FROM rental_asset_transfers t
-        WHERE t."tenantId"=m."tenantId" AND t."workspaceId"=m."workspaceId" AND t.body->>'itemGroupId'=q.item
-          AND t.body->>'fromLocationId'=q."locationId" AND t.status IN ('in_transit','received'))
-        THEN (SELECT count(*) FROM rental_assets a WHERE a."tenantId"=m."tenantId" AND a."workspaceId"=m."workspaceId"
-          AND a."locationId"=q."locationId" AND a."itemGroupId"=q.item
-          AND NOT EXISTS (SELECT 1 FROM rental_asset_transfers t WHERE t."tenantId"=a."tenantId" AND t."workspaceId"=a."workspaceId"
-            AND t."activeAssetId"=a.id AND t."assetId"=a.id AND t.status='in_transit' AND t.body->>'fromLocationId'=a."locationId"))
+        -- 本店原件已全部移出时要能核到原调出和异店签收，不能把空查询直接解释为断供。
+        HAVING count(*)>0 OR EXISTS (SELECT 1 FROM rental_asset_transfers t
+          WHERE t."tenantId"=m."tenantId" AND t."workspaceId"=m."workspaceId" AND t.body->>'itemGroupId'=q.item
+            AND t.body->>'fromLocationId'=q."locationId" AND t.status='received' AND t."activeAssetId" IS NULL
+            AND ${originalAssetTime(sql`t.body->>'endedAt'`)}<=(statement_timestamp() AT TIME ZONE 'UTC') AND ${transferEvidence})
+        ) - COALESCE(occupied.held,0)
       END < q.quantity
   )`;
 }

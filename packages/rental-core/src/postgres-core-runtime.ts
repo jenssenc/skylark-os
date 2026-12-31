@@ -161,13 +161,15 @@ import { assertExchangeCouponPricing } from "./exchange-coupon";
 import { assertExchangeDiscountPricing } from "./exchange-discount";
 import { bufferedRentalPeriod, peakReservedQuantity } from "./occupancy";
 import { inventoryPoolDemand, poolAvailableQuantity, poolReservedQuantity } from "./inventory-capacity";
-import { partnerInventory, partnerPoolKey, partnerReservationDemand, type PartnerPool, type PartnerWindow } from "./postgres-partner-supply";
+import { partnerDemandSegments, partnerInventory, partnerPoolKey, partnerReservationDemand,
+  type PartnerPool, type PartnerWindow } from "./postgres-partner-supply";
 import { extensionPaymentRequired } from "./extension-lifecycle";
 import { assertCurrentExtensionReductionBasis, assertOriginalTotalExtensionLedger } from "./repricing-context";
 import { effectiveExtensionRule, effectiveNoShowRule, effectiveUnpaidHoldRule, inclusiveTaxAmount } from "./rule-defaults";
 import { redactDeliveryAddressPhone } from "./delivery-address-privacy";
 import { carrierSerializedCapacityConflict, carrierShipmentInventoryMutationBlocked, rentalOrderDueAt, shiftedCarrierDueAt } from "./carrier-shipment";
 import { assertDispatchResourcesMutable, isLocalDelivery } from "./postgres-dispatch-occupancy";
+import { assertCollectionMutable, assertDispatchHandover } from "./postgres-dispatch-storage";
 import { RentalFundingService } from "./postgres-funding";
 
 import { parseRentalItemGroupPageQuery, type RentalConfigStore, type RentalDefaultWorkspaceInitialization,
@@ -2981,6 +2983,7 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
     // Controller pricing can already own this transaction. Acquire the same
     // customer gates before workspace/inventory as the later Core commit does.
     if (tx) {
+      if (order.status === RentalCoreOrderStatus.Renting) await assertCollectionMutable(tx, this.workspaceOf(tenantId), order);
       await this.assertOrderQualification(tenantId, order, "extension", newEndAt, tx);
       await this.assertExtensionMembershipSecurity(tenantId, order, undefined, tx);
     }
@@ -3015,7 +3018,7 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
     }
     const original = await this.loadInventorySnapshot(tenantId, tx);
     const supply = await this.partnerWindow(tenantId, ordered, { ...period, returnLocationId: order.returnLocationId,
-      fulfillmentMode: order.fulfillmentMode }, tx);
+      fulfillmentMode: order.fulfillmentMode }, tx, order.id);
     const snapshot = supply ? partnerInventory(original, supply) : original;
     const assignments = order.allocations.flatMap(row => ACTIVE_ASSIGNMENTS.includes(row.status) && row.assetId ? [row.assetId] : []);
     const assigned = new Set(assignments);
@@ -3026,12 +3029,17 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
       throw new ConflictException("续租原预占与实际分配已变化，请复核原交接");
     for (const asset of snapshot.assets) if (assigned.has(asset.id)) this.assertAssetDocumentsCoverPeriod(state, asset, newEndAt);
     snapshot.reservations = snapshot.reservations.filter((row) => row.orderId !== order.id);
-    if (snapshot.reservations.some((row) => row.quantity > 0 && overlaps(row.startAt, row.endAt, period.startAt, period.endAt) && row.assetIds?.some((assetId) => assigned.has(assetId)))) {
+    if (snapshot.reservations.some(row => row.quantity > 0 && row.assetIds?.some(id => assigned.has(id)
+      && overlaps(row.startAt, row.endAt, supply?.assetStarts?.get(id) ?? period.startAt, period.endAt)))) {
       throw new ConflictException("本单已分配的资产与后续订单（含准备/周转缓冲）时间冲突，不能续租");
     }
     for (const demand of ordered) {
-      const available = this.availableQuantity(state, snapshot, this.group(state, demand.itemGroupId), demand.locationId, period.startAt, period.endAt, new Set());
-      if (available < demand.quantity) throw new ConflictException("续租与后续租赁（含准备/周转缓冲）库存冲突，请调整归还时间");
+      const group = this.group(state, demand.itemGroupId);
+      for (const step of partnerDemandSegments(supply, demand, period)) {
+        const available = this.availableQuantity(state, snapshot, group, demand.locationId, step.startAt, step.endAt, new Set());
+        if (available < step.quantity + step.unavailable)
+          throw new ConflictException("续租与后续租赁（含准备/周转缓冲）库存冲突，请调整归还时间");
+      }
     }
   }
 
@@ -4069,6 +4077,7 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
     if (order.ruleSnapshot.fulfillment.returnInspectionRequired) throw new ConflictException("当前规则要求归还检查；部分归还须走逐批检查流程，不能直接释放资产");
     if (!input.items?.length) throw new BadRequestException("至少选择一个归还分配项");
     if (new Set(input.items.map((item) => item.allocationId)).size !== input.items.length) throw new BadRequestException("归还分配项不能重复");
+    await assertDispatchHandover(tx, this.workspaceOf(tenantId), order, "return", input.items);
     const returnedAllocationIdsBefore = new Set(
       (order.allocations ?? []).filter((allocation) => allocation.status === "returned" || allocation.status === "released").map((allocation) => allocation.id)
     );
@@ -4383,6 +4392,7 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
         ? "承运寄送必须凭客户实际签收时间和签收证据办理领取检查，不能直接起租"
         : "承运寄送必须先登记客户交寄凭证，再由仓库完成实物归还检查；不能直接完成归还或提前释放库存");
     }
+    await assertDispatchHandover(tx, this.workspaceOf(tenantId), order, stage);
     const assetChanges: AssetStatusChange[] = [];
     let returnStockQuarantines: StockQuarantineChange[] = [];
     let returnStockTransfers: StockReturnTransfer[] = [];
@@ -4643,6 +4653,7 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
       throw new ConflictException("承运寄送订单必须在仓库实物验收时整单结算，不能通过部分归还提前释放在途库存");
     }
     const partialReturnItems = template.stage === "return" && input.returnItems?.length ? input.returnItems : undefined;
+    await assertDispatchHandover(tx, this.workspaceOf(tenantId), order, template.stage, partialReturnItems, input.exceptions ?? []);
     const returnableAllocationIds = new Set(
       partialReturnItems?.map((item) => item.allocationId)
         ?? order.allocations.filter((allocation) => template.stage === "pickup"
@@ -5221,6 +5232,9 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
     if (!line || !allocation || allocation.orderLineId !== line.id || allocation.status !== "picked_up") {
       throw new ConflictException("所选商品已归还、已换过或不属于当前订单");
     }
+    await assertCollectionMutable(tx, this.workspaceOf(tenantId), order, {
+      allocationId: allocation.id, cancelServiceOccurrenceIds: input.cancelServiceOccurrenceIds
+    });
     const activeQuantity = line.quantity - (line.cancelledQuantity ?? 0);
     if (allocation.quantity !== activeQuantity) throw new ConflictException("本轮只能整行换货，不能拆换部分数量");
     if (exchange.replacementItemGroupId !== input.replacementItemGroupId || exchange.replacementPricingGroupId !== (input.replacementPricingGroupId ?? exchange.replacementPricingGroupId)) throw new ConflictException("换货目标已变化，请重新试算");
@@ -5825,6 +5839,23 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
     await this.assertOrderQualification(tenantId, order, "extension", priced.newEndAt, tx);
     await this.assertExtensionMembershipSecurity(tenantId, order, priced.pricingSnapshot, tx);
     const existing = await this.factStore.listExtensions(tenantId, orderId, tx);
+    // 原单重提会作废旧待付款申请。周期申请已由本人确认，可能已有款项在途，不能由另一入口替换。
+    // 同一订单锁已串行受理和生效；这里只读协议与原操作，不能反向追加协议锁或改写旧收据。
+    const pending = existing.filter(row => row.status === "pending_payment");
+    if (pending.length) {
+      const workspaceId = this.resolveWorkspaceId(tenantId);
+      const [origin] = await tx.$queryRaw<Array<{ protected: boolean }>>(sql`SELECT EXISTS (
+        SELECT 1 FROM rental_order_extensions e WHERE e."tenantId"=${tenantId} AND e."workspaceId"=${workspaceId}
+          AND e."orderId"=${orderId} AND e.status='pending_payment' AND (
+            EXISTS (SELECT 1 FROM rental_cycle_agreements a JOIN rental_cycle_revisions v ON v."tenantId"=a."tenantId"
+              AND v."workspaceId"=a."workspaceId" AND v."agreementId"=a.id AND v.action='renew'
+              WHERE a."tenantId"=e."tenantId" AND a."workspaceId"=e."workspaceId" AND a."orderId"=e."orderId"
+                AND (v."operationKey"=e."idempotencyKey" OR v.evidence#>>'{receipt,extensionId}'=e.id))
+            OR EXISTS (SELECT 1 FROM rental_order_idempotency_records r WHERE r."tenantId"=e."tenantId" AND r."workspaceId"=e."workspaceId"
+              AND r."orderId"=e."orderId" AND r.action='recurring.agreement' AND r."idempotencyKey"=e."idempotencyKey")
+          )) AS protected`);
+      if (origin?.protected !== false) throw new ConflictException("周期续约仍待生效，请先按原申请核对收款与保障，不能改期重提");
+    }
     this.assertExtensionPriceBase(order, existing, priced.pricingSnapshot);
     const effectiveCount = existing.filter((row) => row.status === "effective").length;
     if (rule.maxTimes !== undefined && effectiveCount >= rule.maxTimes) {
@@ -5843,7 +5874,7 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
     const sequence = existing.length + 1;
     // 同一订单上更早的待补款申请就此作废：客户改主意重新申请后，旧那条不该继续可补款。
     // 不作废它们，`pending_payment` 就没有任何自然终态，界面会一直给出补款按钮。
-    const superseded = existing.filter((row) => row.status === "pending_payment").map((row) => row.id);
+    const superseded = pending.map((row) => row.id);
     if (superseded.length) await this.factStore.cancelExtensions(tenantId, superseded, tx);
     // 与试算侧同一判据：押金/预授权差额同样要求先补款，否则押金会随续租直接生效而漏收。
     const creditAllowed = await this.extensionCreditAllowed(tenantId, order, priced.settlementMode, tx);
@@ -7405,10 +7436,10 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
     return { reservations, assets, stocks };
   }
 
-  async partnerWindow(tenantId: string, pools: readonly PartnerPool[], window: PartnerWindow, tx?: TTransaction) {
+  async partnerWindow(tenantId: string, pools: readonly PartnerPool[], window: PartnerWindow, tx?: TTransaction, extensionOrderId?: string) {
     if (!pools.length) return undefined;
     if (!this.factStore.partnerSupply) throw new ServiceUnavailableException("合作供给复核未装配");
-    const project = await this.factStore.partnerSupply(tenantId, this.resolveWorkspaceId(tenantId), pools, tx);
+    const project = await this.factStore.partnerSupply(tenantId, this.resolveWorkspaceId(tenantId), pools, tx, extensionOrderId);
     return project(window);
   }
 

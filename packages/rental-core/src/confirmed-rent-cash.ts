@@ -1,6 +1,7 @@
 import type { RentalOrder } from "./contracts";
 import type { ConfirmedRent } from "./order-rent-confirmation";
 import { apportionAssetRent } from "./order-asset-rent";
+import { automaticReversalShares } from "./asset-cash-portions";
 import { hasOriginalRentalCurrency, sumMoney } from "./money";
 import type { RentCashReconciliation } from "./rent-cash-reconciliation";
 
@@ -67,7 +68,8 @@ export function singleRentReduction(order: CashOrder, frozen: ConfirmedRent): nu
     && order.finalPayableAmount === sumMoney([frozen.amount, -reduction]) ? reduction : null;
 }
 
-export function confirmedRentCash(order: CashOrder, frozen: readonly ConfirmedRent[], source: OrderFundingCashSource): ConfirmedRentCash {
+export function confirmedRentCash(order: CashOrder, frozen: readonly ConfirmedRent[], source: OrderFundingCashSource,
+  allowAutomaticReversal = false): ConfirmedRentCash {
   const header: Header = { orderId: order.id, orderUpdatedAt: order.updatedAt, currency: source.currency, observedAt: source.observedAt, sources: [] };
   const pending = (reason: typeof RENT_CASH_PENDING[number], totals: CashTotals | null = null): ConfirmedRentCash =>
     ({ ...header, status: "pending", reason, totals });
@@ -84,17 +86,23 @@ export function confirmedRentCash(order: CashOrder, frozen: readonly ConfirmedRe
     ? [{ id: event.id, action: event.action, amount: event.amount, at: event.at }] : []);
   header.sources.push(...corporate);
   if (!frozen.length) return pending("original_line_unconfirmed", totals);
-  // Revoked corporate allocation is not a customer refund. Preserve its source
-  // and use the original reconciliation path for any recorded attribution.
-  if (voided > 0) return pending("mixed_or_unlinked", totals);
-  if (frozen.length !== 1) return pending("mixed_or_unlinked", totals);
+  // 人工分配、换续费与范围不完整的原件继续沿调节记录逐笔核销。
+  if (frozen.length !== 1 || voided > 0 && !allowAutomaticReversal) return pending("mixed_or_unlinked", totals);
   const record = frozen[0];
   const reduction = singleRentReduction(order, record);
   const directCollected = sumMoney(header.sources.filter(event => event.action !== "refund").map(event => event.amount));
   const directRefunded = sumMoney(header.sources.filter(event => event.action === "refund").map(event => event.amount));
   if (reduction === null || directCollected !== collected || directRefunded !== refunded) return pending("mixed_or_unlinked", totals);
-  if (collected > record.amount || refunded > reduction || refunded > collected || sumMoney([collected, -refunded]) !== net)
+  const effective = sumMoney([collected, -voided]);
+  if (effective > record.amount || refunded > reduction || refunded > effective || sumMoney([effective, -refunded]) !== net)
     return pending("cash_exceeds_original", totals);
+  const attributed = { ...header, status: "attributed" as const, quoteId: record.quoteId, quoteLine: record.quoteLine, totals };
+  if (voided) {
+    const assets = automaticReversalShares(record, header.sources, source.observedAt);
+    if (!assets || sumMoney(assets.map(row => row.net)) !== net || sumMoney(assets.map(row => row.voided!)) !== voided)
+      return pending("cash_allocation_conflict", totals);
+    return { ...attributed, assets };
+  }
   const receipts = apportionAssetRent(collected, record.assets), refunds = apportionAssetRent(refunded, record.assets);
   if (!receipts || !refunds) return pending("cash_allocation_conflict", totals);
   const assets = record.assets.map(asset => {
@@ -102,5 +110,5 @@ export function confirmedRentCash(order: CashOrder, frozen: readonly ConfirmedRe
     return { assetId: asset.assetId, assetNo: asset.assetNo, collected: received, refunded: returned, net: sumMoney([received, -returned]) };
   });
   if (assets.some(asset => asset.net < 0)) return pending("cash_allocation_conflict", totals);
-  return { ...header, status: "attributed", quoteId: record.quoteId, quoteLine: record.quoteLine, totals, assets };
+  return { ...attributed, assets };
 }

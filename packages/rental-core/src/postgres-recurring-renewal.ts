@@ -93,9 +93,19 @@ async function readRenewals(tx:CycleTx,actor:CycleActor,row:AgreementRow,through
   if (!orderId) throw changed();
   const records=await tx.$queryRaw<Array<{revision:number;occurredAt:Date;operationKey:string;requestHash:string;originalHash:string;
     preview:RentalCycleRenewalPreview;input:RentalCycleRenewalInput;basisHash:string;extensionId:string;effectiveAt:Date|null;
-    status:RentalCycleRenewal["status"];valid:boolean}>>(sql`SELECT v.revision,v."occurredAt",v."operationKey",v."requestHash",
+    status:RentalCycleRenewal["status"];valid:boolean;incremental:boolean|null;supersededAt:Date|null}>>(sql`SELECT v.revision,v."occurredAt",v."operationKey",v."requestHash",
       v.evidence->'input' AS input,v.evidence->'preview' AS preview,v.evidence->>'basisHash' AS "basisHash",
       e.id AS "extensionId",e.status,e."effectiveAt",a."requestHash" AS "originalHash",
+      e."executionBasis"->>'pricingMode'='incremental' AND e."pricingSnapshot" IS NULL
+        AND a.response#>'{extension,executionBasis}'=e."executionBasis" AS incremental,
+      -- 原单只在同一订单锁内受理下一申请时替换尚未生效的前一申请。终止时也会取消，不能仅凭 cancelled 推断换约。
+      CASE WHEN e.status='cancelled' AND n."createdAt">=v."occurredAt" AND n."originalEndAt"=e."originalEndAt"
+        AND replacement.response#>>'{order,id}'=e."orderId" AND replacement.response#>>'{order,customerId}'=${row.customerId}
+        AND replacement.response#>>'{extension,id}'=n.id AND replacement.response#>>'{extension,orderId}'=n."orderId"
+        AND replacement.response#>>'{extension,idempotencyKey}'=n."idempotencyKey"
+        AND replacement.response#>'{extension,sequence}'=to_jsonb(n.sequence)
+        AND replacement.response#>>'{extension,createdAt}'=to_char(n."createdAt",'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
+        THEN n."createdAt" END AS "supersededAt",
       (v.audience='client' AND v."actorId"=${row.customerId} AND v."requestHash"=r."requestHash"
         AND r.response=v.evidence->'receipt' AND r.response->>'action'='renew' AND r.response->>'state'='committed'
         AND r.response->>'revision'=v.revision::text AND r.response->>'agreementId'=v."agreementId"
@@ -104,6 +114,8 @@ async function readRenewals(tx:CycleTx,actor:CycleActor,row:AgreementRow,through
         AND r.response->>'orderId'=e."orderId" AND r.response->>'extensionId'=e.id
         AND r.response->>'extensionState'=a.response#>>'{extension,status}' AND a.response#>>'{extension,id}'=e.id
         AND a.response#>>'{extension,orderId}'=e."orderId" AND e."createdBy"=${"client:"+row.customerId}
+        AND a.response#>'{extension,sequence}'=to_jsonb(e.sequence) AND a.response#>>'{extension,createdBy}'=e."createdBy"
+        AND a.response#>>'{order,quoteId}'=${row.quoteId} AND a.response#>>'{order,tenantId}'=e."tenantId"
         AND a.response#>>'{extension,idempotencyKey}'=e."idempotencyKey" AND a.response#>>'{order,customerId}'=${row.customerId}
         AND a.response#>>'{extension,tenantId}'=e."tenantId" AND a.response#>>'{extension,workspaceId}'=e."workspaceId"
         AND a.response#>>'{extension,createdAt}'=to_char(e."createdAt",'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
@@ -130,6 +142,11 @@ async function readRenewals(tx:CycleTx,actor:CycleActor,row:AgreementRow,through
       AND e."idempotencyKey"=v."operationKey"
     LEFT JOIN rental_order_idempotency_records a ON a."tenantId"=e."tenantId" AND a."workspaceId"=e."workspaceId"
       AND a.action='order.extend' AND a."orderId"=e."orderId" AND a."idempotencyKey"=e."idempotencyKey" AND a.status='succeeded'
+    LEFT JOIN rental_order_extensions n ON e.status='cancelled' AND n."tenantId"=e."tenantId" AND n."workspaceId"=e."workspaceId"
+      AND n."orderId"=e."orderId" AND n.sequence=e.sequence+1
+    LEFT JOIN rental_order_idempotency_records replacement ON replacement."tenantId"=n."tenantId" AND replacement."workspaceId"=n."workspaceId"
+      AND replacement.action='order.extend' AND replacement."orderId"=n."orderId" AND replacement."idempotencyKey"=n."idempotencyKey"
+      AND replacement.status='succeeded'
     WHERE v."tenantId"=${tenantId} AND v."workspaceId"=${workspaceId} AND v."agreementId"=${row.id} AND v.action='renew' AND v.revision<=${through}
     ORDER BY v.revision LIMIT 367`);
   if (records.length>366) throw changed();
@@ -150,13 +167,16 @@ async function readRenewals(tx:CycleTx,actor:CycleActor,row:AgreementRow,through
       || record.operationKey!=="cycle:"+hash([tenantId,workspaceId,"client",row.customerId,input.operationId])
       || record.requestHash!==hash({action:"renew",input}) || record.originalHash!==hash({orderId,newEndAt:input.newEndAt,services:[]})
       || !["pending_payment","effective","cancelled","expired"].includes(status) || (status==="effective")!==!!effectiveAt
-      || !preview.paymentRequired && status!=="effective" || effectiveAt && effectiveAt.getTime()>Date.parse(endAt)) throw changed();
+      // 原订单只禁止超期后按全租期重算。增量计价晚生效仍须核原支付，不能因此丢掉整份协议。
+      || !preview.paymentRequired && status!=="effective" || effectiveAt && effectiveAt.getTime()>Date.parse(endAt)
+        && !(record.incremental && preview.paymentRequired)) throw changed();
     const {previewHash,...view}=preview;
     if (previewHash!==hash({basisHash,view}) || !Array.isArray(preview.periods) || !preview.periods.length
       || preview.periods[0].startAt!==endAt || preview.periods.at(-1)?.endAt!==preview.newEndAt
       || preview.periods.some((p,i)=>p.sequence!==periods.length+i+1 || (i>0 && p.startAt!==preview.periods[i-1].endAt))
       || sumMoney(preview.periods.map(p=>p.amount))!==preview.payableAmount) throw changed();
-    renewals.push({...preview,extensionId,status,confirmedAt:record.occurredAt.toISOString(),effectiveAt:effectiveAt?.toISOString()});
+    renewals.push({...preview,extensionId,status,confirmedAt:record.occurredAt.toISOString(),effectiveAt:effectiveAt?.toISOString(),
+      ...(status==="cancelled" && record.supersededAt ? {supersededAt:record.supersededAt.toISOString()} : {})});
     if (status==="effective") {
       periods.push(...preview.periods);
       endAt=preview.newEndAt;

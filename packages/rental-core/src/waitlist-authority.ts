@@ -7,6 +7,7 @@ import type { ClientRequestContext } from "./client-context";
 import type { CustomerOperationsService } from "./postgres-customer-governance";
 import type { ClientAuthService } from "./postgres-client-auth";
 import { hasRentalBusinessTenantFence, lockRentalBusinessTenant } from "./postgres-business-fence";
+import { requestFingerprint } from "./postgres-idempotency";
 import { postgresUtc } from "./postgres-utc";
 import { RENTAL_INDUSTRY_FEATURES, type RentalIndustryEntitlement } from "./industry-entitlements";
 import { WAITLIST_MANAGE, WAITLIST_NOTIFY, WAITLIST_VIEW, type WaitlistDelegated, type WaitlistDemand } from "./waitlist";
@@ -16,13 +17,15 @@ import { canManageWorkspaceWideNotifications } from "./workbench";
 export type WaitTx = Prisma.TransactionClient;
 export interface WaitScope { tenantId: string; workspaceId: string }
 export interface WaitActor extends WaitScope {
-  actorId: string; client?: ClientRequestContext; locations?: readonly string[]; permission: string;
+  actorId: string; client?: ClientRequestContext; locations?: readonly string[]; permission: string; identityHash: string;
 }
 export function waitActor(client?: ClientRequestContext, permission = WAITLIST_VIEW): WaitActor {
   const current = getRequestIdentity();
   if (!hasRentalBusinessTenantFence() || !current?.tenantId || !current.workspaceId || !current.userId || current.isSaasAdmin)
     throw new ForbiddenException("候补需要当前受权的经营空间");
-  const scope = { tenantId: current.tenantId, workspaceId: current.workspaceId, actorId: current.userId, permission };
+  // 同一用户和地点可能改为本人数据范围，或从后台切到员工端。只在本次办理中比较，不能把会话写入原操作键。
+  const scope = { tenantId: current.tenantId, workspaceId: current.workspaceId, actorId: current.userId, permission,
+    identityHash: requestFingerprint(current) };
   if (client) {
     if (current.audience !== "client" || client.customerType !== "personal" || client.tenantId !== scope.tenantId
       || client.workspaceId !== scope.workspaceId || client.customerId !== scope.actorId) throw new ForbiddenException("仅本人可办理个人候补");
@@ -104,6 +107,7 @@ export class WaitAuthority {
       if (!originalReceipt) await this.entitlement(tx, actor, RENTAL_INDUSTRY_FEATURES.waitlist);
       const current = waitActor(actor.client, actor.permission);
       if (current.actorId !== actor.actorId || current.workspaceId !== actor.workspaceId || current.tenantId !== tenantId
+        || current.identityHash !== actor.identityHash
         || JSON.stringify(current.locations) !== JSON.stringify(actor.locations)) throw new ForbiddenException("候补权限已变化");
       if (lease && (await lease.revalidate()).membershipStatus !== "active" && !originalReceipt) throw new ForbiddenException("当前会员不可办理候补");
       const deadline = this.delegatedUntil.get(tx);

@@ -78,7 +78,7 @@ function summarizeCash(cash: ConfirmedRentCash, zone: string, issues: Set<AssetA
   }
   if (unassigned.collected || unassigned.refunded || unassigned.voided) issues.add("cash_unassigned");
   if (cash.status === "pending" && (cash.reason === "cash_allocation_conflict" || cash.reason === "cash_exceeds_original")) issues.add("cash_conflict");
-  if (cash.reconciliation?.sourceReversed) issues.add("allocation_reversed");
+  if (cash.reconciliation?.sourceReversed || cash.status === "attributed" && source.voided > 0) issues.add("allocation_reversed");
   movements.sort((a, b) => Date.parse(a.at) - Date.parse(b.at) || a.eventId.localeCompare(b.eventId));
   return { source, attributed, unassigned, movements };
 }

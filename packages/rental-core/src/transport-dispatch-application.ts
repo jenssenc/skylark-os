@@ -6,20 +6,22 @@ import { requestFingerprint } from "./postgres-idempotency";
 import { assetProfileId } from "./asset-operating-profile";
 import { dispatchActor, enterDispatch, resourceAuthority, type DispatchActor, type DispatchServices, type DispatchTx } from "./transport-dispatch-access";
 import { DISPATCH_VIEW, DISPATCH_EXECUTE, DISPATCH_MANAGE, DISPATCH_RESOURCE, dispatchOperation, dispatchResourceCommand, dispatchResourceKey, dispatchResourceList,
-  dispatchAssessment, dispatchAssignment, dispatchCancellation, dispatchDecision, dispatchExecution,
+  dispatchAssessment, dispatchAssignment, dispatchCancellation, dispatchDecision, dispatchExecution, dispatchIntake, type DispatchIntake,
   type DispatchAssessment, type DispatchAssignment, type DispatchCancellation, type DispatchDecision, type DispatchExecution,
-  dispatchList, dispatchRouteKey, type DispatchList, type DispatchRouteDetail, type DispatchRouteKey,
+  dispatchList, dispatchPendingList, dispatchRouteKey, type DispatchList, type DispatchPendingList, type DispatchRouteDetail, type DispatchRouteKey,
   dispatchSource, type DispatchReceipt, type DispatchResourceCommand, type DispatchResourceKey, type DispatchResourceList,
   type DispatchSource } from "./transport-dispatch";
 import { readDispatchOrigin } from "./postgres-dispatch-source";
 import { assessDispatch, prepareAssignment, prepareDecision } from "./postgres-dispatch-admission";
 import { prepareDispatchExecution } from "./postgres-dispatch-execution";
+import { dispatchStockSource } from "./postgres-dispatch-inventory";
 import { appendDispatchRoute, dispatchClock, dispatchResourceVersion, listDispatchResources, listDispatchRoutes, readDispatchRoute,
-  routeConflict, saveDispatchResource, visibleDispatchOrderIds, type StoredRoute } from "./postgres-dispatch-storage";
+  listPendingDispatch, routeConflict, saveDispatchResource, visibleDispatchOrderIds, type StoredRoute } from "./postgres-dispatch-storage";
 
 const action = "rental.transport.dispatch";
 const operationKey = (actor: DispatchActor, operationId: string) => requestFingerprint([actor.audience, actor.userId, operationId]);
-const reference = { action: z.enum(["resource", "assign", "accept", "decline", "cancel", "depart", "arrive", "handover", "warehouse"]),
+const reference = { action: z.enum(["resource", "assign", "accept", "decline", "cancel", "depart", "arrive", "handover", "warehouse",
+    "incident", "backhaul", "receive_return"]),
   operationId: dispatchOperation };
 const record = z.object({ locationId: assetProfileId, kind: z.enum(["driver", "capacity", "route"]),
   orderIds: z.array(assetProfileId).min(1).max(100).optional(),
@@ -28,8 +30,8 @@ const record = z.object({ locationId: assetProfileId, kind: z.enum(["driver", "c
     z.object({ ...reference, status: z.literal("rejected"), message: z.string().min(1) }).strict()
   ]) }).strict();
 type Stored = z.infer<typeof record>;
-type RouteWrite = DispatchAssignment | DispatchDecision | DispatchCancellation | DispatchExecution;
-const routePermission = (name: RouteWrite["action"]) => name === "assign" || name === "cancel" ? DISPATCH_MANAGE : DISPATCH_EXECUTE;
+type RouteWrite = DispatchAssignment | DispatchDecision | DispatchCancellation | DispatchExecution | DispatchIntake;
+const routePermission = (name: RouteWrite["action"]) => ["assign", "cancel", "receive_return"].includes(name) ? DISPATCH_MANAGE : DISPATCH_EXECUTE;
 
 function read<T extends z.ZodTypeAny>(schema: T, input: unknown): z.output<T> {
   const result = schema.safeParse(input);
@@ -44,14 +46,16 @@ async function recover(tx: DispatchTx, actor: DispatchActor, operationId: string
   actor.site(locationId);
   if (kind === "route") {
     if (receipt.action === "resource" || !actor.allowed(routePermission(receipt.action))) return;
+    if (receipt.action === "receive_return" && !actor.allowed("rental-os:order:return") && !actor.allowed("rental-os:order:operate")) return;
     if (receipt.status === "rejected") {
       if (!saved.orderIds?.length) return;
       const visible = await visibleDispatchOrderIds(tx, actor, saved.orderIds);
       return saved.orderIds.every(id => visible.has(id)) ? saved : undefined;
     }
-    const original = await readDispatchRoute(tx, actor, receipt.id, receipt.revision);
+    const original = await readDispatchRoute(tx, actor, receipt.id, receipt.revision, operationId);
     if (!original || original.operationId !== operationId || original.recordedBy !== actor.userId
       || original.plan.locationId !== locationId || original.command.action !== receipt.action
+      || routePermission(receipt.action) === DISPATCH_MANAGE && !actor.managesRoute(original.createdBy)
       || requestFingerprint(original.command) !== requestHash) return;
     return saved;
   }
@@ -84,10 +88,18 @@ export class TransportDispatchApplication {
       try { return await transaction(); }
       catch (error) {
         if (!isPrismaKnownRequestError(error) || !(error.code === "P2034" || error.code === "P2002"
-          || error.code === "P2010" && ["40001", "40P01", "23505"].includes(String(error.meta?.code)))) throw error;
-        if (attempt >= 2) throw routeConflict();
+          || error.code === "P2010" && ["40001", "40P01", "23505", "55P03"].includes(String(error.meta?.code)))) throw error;
+        if (attempt >= 2) {
+          if (error.meta?.code === "55P03") throw new ConflictException("接单人权限正在变更，请核对原操作后重试");
+          throw routeConflict();
+        }
       }
     }
+  }
+
+  pending(input: DispatchPendingList) {
+    const query = read(dispatchPendingList, input);
+    return this.run(DISPATCH_MANAGE, (tx, actor) => listPendingDispatch(tx, actor, query));
   }
 
   origin(input: DispatchSource) {
@@ -103,6 +115,7 @@ export class TransportDispatchApplication {
   assign(input: DispatchAssignment) { return this.writeRoute(read(dispatchAssignment, input)); }
   decide(input: DispatchDecision) { return this.writeRoute(read(dispatchDecision, input)); }
   execute(input: DispatchExecution) { return this.writeRoute(read(dispatchExecution, input)); }
+  receiveReturn(input: DispatchIntake) { return this.writeRoute(read(dispatchIntake, input)); }
   cancel(input: DispatchCancellation) { return this.writeRoute(read(dispatchCancellation, input)); }
 
   private writeRoute(request: RouteWrite): Promise<DispatchReceipt> {
@@ -153,8 +166,15 @@ export class TransportDispatchApplication {
       const route = await readDispatchRoute(tx, actor, key.routeId, key.revision);
       if (!route || route.command.action === "resource") throw new NotFoundException("当前范围未找到该路线修订");
       const { routeId, revision, planRevision, state, stop, recordedAt, occurredAt, plan, preview, command, originReceipts } = route;
+      const manage = actor.managesRoute(route.createdBy);
       return { routeId, revision, planRevision, state, stop, recordedAt, occurredAt, plan, preview, originReceipts,
-        action: command.action, ...(actor.allowed(DISPATCH_MANAGE) && { reason: command.reason }) };
+        action: command.action, ...(manage && { reason: command.reason }),
+        ...(manage && command.action === "incident" && { incident: { kind: command.kind, reference: command.reference,
+          custody: command.custody, contactAttempt: command.contactAttempt, positionReference: command.positionReference,
+          affected: command.affected, ...(["missing", "damage", "lost"].includes(command.kind)
+            && { stockSourceDocumentNo: dispatchStockSource(command) }) } }),
+        ...(manage && (command.action === "backhaul" || command.action === "receive_return")
+          && { returnLoad: { reference: command.reference, goods: command.goods } }) };
     });
   }
 

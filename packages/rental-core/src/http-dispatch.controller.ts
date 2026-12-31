@@ -3,7 +3,7 @@ import { BadRequestException, Body, Controller, Get, HttpCode, Inject, Param, Po
 import { RENTAL_HTTP_DISPATCH, type RentalHttpApplications } from "./http-applications";
 import { rentalHttpIdempotencyKey } from "./http-context";
 import type { DispatchAssessment, DispatchAssignment, DispatchCancellation, DispatchDecision, DispatchExecution, DispatchList,
-  DispatchResourceCommand, DispatchResourceKey, DispatchResourceList, DispatchRouteKey, DispatchSource } from "./transport-dispatch";
+  DispatchIntake, DispatchPendingList, DispatchResourceCommand, DispatchResourceKey, DispatchResourceList, DispatchRouteKey, DispatchSource } from "./transport-dispatch";
 
 type Request = { headers?: Record<string, unknown> };
 function checked<T extends { operationId: string }>(req: Request, input: T): T {
@@ -16,6 +16,7 @@ function checked<T extends { operationId: string }>(req: Request, input: T): T {
 export class RentalDispatchController {
   constructor(@Inject(RENTAL_HTTP_DISPATCH) private readonly app: RentalHttpApplications["dispatch"]) {}
 
+  @Post("pending") @HttpCode(200) pending(@Body() input: DispatchPendingList) { return this.app.pending(input); }
   @Post("origin") @HttpCode(200) origin(@Body() input: DispatchSource) { return this.app.origin(input); }
   @Post("preview") @HttpCode(200) preview(@Body() input: DispatchAssessment) { return this.app.preview(input); }
   @Post("routes") @HttpCode(200) routes(@Body() input: DispatchList) { return this.app.routes(input); }
@@ -42,6 +43,11 @@ export class RentalDispatchController {
   @Post("execute") @HttpCode(200)
   execute(@Req() req: Request, @Body() input: DispatchExecution) {
     return this.app.execute(checked(req, input));
+  }
+
+  @Post("receive-return") @HttpCode(200)
+  receiveReturn(@Req() req: Request, @Body() input: DispatchIntake) {
+    return this.app.receiveReturn(checked(req, input));
   }
 
   @Post("cancel") @HttpCode(200)

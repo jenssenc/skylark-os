@@ -9,8 +9,8 @@ import { RENTAL_CARRIER_SHIPMENT_EVENT_TYPES, RentalAssetStatus, type RentalAsse
 import { readRentalCategoryCode } from "./category-identity";
 import { requestFingerprint } from "@rental-os/platform-contracts/request-fingerprint";
 import type { RentalCoreFactTransaction } from "./core-fact-storage";
-import { bufferedRentalPeriod, reservedRentalPeriod, type DispatchLoading } from "./occupancy";
-import { outgoingDispatchForOrder } from "./postgres-dispatch-occupancy";
+import { bufferedRentalPeriod, reservedRentalPeriod } from "./occupancy";
+import { isLocalDelivery, outgoingDispatchForOrder, readDispatchLoads } from "./postgres-dispatch-occupancy";
 import { postgresUtc } from "./postgres-utc";
 import { cleaningNamespace } from "./work-order-cleaning";
 import { listCleaningProgress } from "./postgres-work-order-cleaning";
@@ -26,7 +26,7 @@ export type WaitlistHold = { locationId: string; turnaround: boolean; partialCle
 type Asset = Pick<RentalAsset, "id" | "itemGroupId" | "locationId" | "status">;
 type Assignment = {
   id: string; assetId: string; orderId: string; status: string; locationId: string | null; returnLocationId: string;
-  startAt: Date | null; endAt: Date | null; fulfilled: boolean; carrier: boolean; rule: RentalRuleConfig;
+  startAt: Date | null; endAt: Date | null; fulfilled: boolean; fulfillmentMode: string; rule: RentalRuleConfig;
 };
 
 /** 复核硬条件实际消费的目录版本。仅在本次原库存事务内复用已读行，原报价和当前权限仍逐份核。 */
@@ -254,9 +254,13 @@ export async function readWaitlistAssetHolds(tx: Pick<RentalCoreFactTransaction,
     GROUP BY a.id`);
 }
 
+// 调度传入已含装车和周转的区间，候补传入原租期和冻结缓冲，均只扩展一次。
+type ReservationWindow = Pick<WaitlistWindow, "startAt" | "endAt"> & { ruleSnapshot?: RentalRuleConfig };
+type ReservationBatch = ReservationWindow & { additional?: ReservationWindow[]; consumableIds?: string[] };
+
 /** 同一取货店的一批方案共用原预占。按双方冻结缓冲筛半开区间，耗材、在租、承运和异常行留给原规则核对。 */
 export async function readWaitlistReservations(tx: Pick<RentalCoreFactTransaction, "$queryRaw">,
-  tenantId: string, workspaceId: string, locationId: string, groups: string[], batch: WaitlistStockRead, at: Date, limit: number) {
+  tenantId: string, workspaceId: string, locationId: string, groups: string[], batch: ReservationBatch, at: Date, limit: number) {
   // 同一时段换型、相邻改期只筛一次原预占。保留不连续窗口间的空档，单份报价仍用自己的冻结缓冲。
   const periods = [batch, ...batch.additional ?? []].map(row => bufferedRentalPeriod(row.startAt, row.endAt, row.ruleSnapshot))
     .sort((a, b) => Date.parse(a.startAt) - Date.parse(b.startAt));
@@ -310,7 +314,7 @@ export async function readWaitlistReservations(tx: Pick<RentalCoreFactTransactio
 }
 
 /** 发出后至仓库实收前，客户尚未签收或已交寄也不能依靠计划结束时刻承诺这批实物。 */
-async function waitlistInTransit(tx: Pick<RentalCoreFactTransaction, "$queryRaw">,
+export async function readCarrierInTransit(tx: Pick<RentalCoreFactTransaction, "$queryRaw">,
   tenantId: string, workspaceId: string, orderIds: string[], now: Date) {
   const pending = new Set<string>();
   if (!orderIds.length) return pending;
@@ -359,18 +363,19 @@ async function waitlistInTransit(tx: Pick<RentalCoreFactTransaction, "$queryRaw"
   return pending;
 }
 
-export async function readWaitlistCapacity(tx: Pick<RentalCoreFactTransaction, "$queryRaw">,
-  tenantId: string, workspaceId: string,
-  batch: WaitlistStockRead, assets: Asset[], controls: Awaited<ReturnType<typeof readAssetControlReservations>>,
-  carrierOrders: string[], now: Date, limit: number, loads: ReadonlyMap<string, DispatchLoading>) {
-  const windows = [batch, ...batch.additional ?? []];
+type SupplyReservation = { order: { id: string; fulfillmentMode: string }; status: string; quantity: number; releasedQuantity: number };
+
+/** 候补和装车都按分配对应的原预占取时段。按订单合并本店数量池和单件跨店履历，分别批读装车和承运。 */
+export async function readSupplyAssignments(tx: Pick<RentalCoreFactTransaction, "$queryRaw">,
+  tenantId: string, workspaceId: string, assetIds: string[], reservations: readonly SupplyReservation[], now: Date, limit: number,
+  replanned?: ReadonlySet<string>) {
   // 同一件可能跨店归还后再借，须看这件的前后单，不能只读本店的订单。只取分配及原预占时窗，不投影客户资料。
-  const assignments = assets.length ? await tx.$queryRaw<Assignment[]>(sql`
+  const assignments = assetIds.length ? await tx.$queryRaw<Assignment[]>(sql`
     SELECT a.id,a."assetId",a."orderId",
       -- 原归还入口将旧版锁定的换入件视为已交接，同样必须核到已履约的原预占。
       CASE WHEN a.status='locked' AND nullif(a.metadata->>'exchangeId','') IS NOT NULL THEN 'picked_up' ELSE a.status END AS status,
       r."locationId",coalesce(o."returnLocationId",o."fulfillmentLocationId") AS "returnLocationId",
-      r."startAt",r."endAt",r.status='fulfilled' AS fulfilled,o."fulfillmentMode"='carrier_shipping' AS carrier,
+      r."startAt",r."endAt",r.status='fulfilled' AS fulfilled,o."fulfillmentMode",
       ${occupancyRule} AS rule
     FROM rental_allocations a JOIN rental_orders o ON o.id=a."orderId"
     -- 旧单件分配可缺型号。沿原归还口径用该实物核对同单同行的唯一预占，套装父行不能代替实际组件。
@@ -382,32 +387,52 @@ export async function readWaitlistCapacity(tx: Pick<RentalCoreFactTransaction, "
       AND r.status IN ('soft','confirmed','fulfilled') AND r.quantity>r."releasedQuantity" AND r."releasedQuantity">=0 AND a.quantity=1
       AND (r.status='soft')=(r."expiresAt" IS NOT NULL)
     WHERE o."tenantId"=${tenantId} AND o."workspaceId"=${workspaceId}
-      AND a."assetId" IN (${join(assets.map(asset => asset.id))}) AND a.status IN (${join(ACTIVE_ASSIGNMENTS)})
+      AND a."assetId" IN (${join(assetIds)}) AND a.status IN (${join(ACTIVE_ASSIGNMENTS)})
     ORDER BY a.id LIMIT ${limit + 1}`) : [];
-  if (assignments.length > limit) throw new ServiceUnavailableException("候补单件配货超过读取上限");
-  // 数量库存沿本店预占取承运单，单件还要包括从别店发出、约定在本店归还的在途前单。
-  const inTransit = await waitlistInTransit(tx, tenantId, workspaceId,
-    [...carrierOrders, ...assignments.filter(row => row.carrier).map(row => row.orderId)], now);
-  for (const [id, load] of loads) if (load.departed) inTransit.add(id);
-  const occupancy = new Map<string, AssignmentOccupancy[]>();
-  function add(row: AssignmentOccupancy) {
-    const rows = occupancy.get(row.assetId);
-    if (rows) rows.push(row);
-    else occupancy.set(row.assetId, [row]);
+  if (assignments.length > limit) throw new ServiceUnavailableException("单件配货超过读取上限");
+  const local = new Set<string>(), shipping = new Set<string>();
+  for (const { order, quantity, releasedQuantity, status } of reservations) {
+    if (quantity === releasedQuantity) continue;
+    if (order.fulfillmentMode === "carrier_shipping") shipping.add(order.id);
+    else if (status === "CONFIRMED" && isLocalDelivery(order.fulfillmentMode)) local.add(order.id);
   }
+  for (const row of assignments) {
+    if (row.fulfillmentMode === "carrier_shipping") shipping.add(row.orderId);
+    else if (!row.fulfilled && isLocalDelivery(row.fulfillmentMode)) local.add(row.orderId);
+  }
+  // 本次重新核定的送出订单使用新排程，旧版装车起点不得再次扩展本次原预占。
+  if (replanned) for (const id of replanned) local.delete(id);
+  const loads = await readDispatchLoads(tx, tenantId, workspaceId, [...local]);
+  const inTransit = await readCarrierInTransit(tx, tenantId, workspaceId, [...shipping], now);
+  const occupancy = new Map<string, AssignmentOccupancy[]>();
   for (const [index, row] of assignments.entries()) {
     if (!row.locationId || !row.returnLocationId || !row.startAt || !row.endAt || !(row.startAt < row.endAt)
       || row.status === "picked_up" && !row.fulfilled || assignments[index - 1]?.id === row.id)
-      throw new ServiceUnavailableException("候补单件分配缺少唯一有效的原预占");
+      throw new ServiceUnavailableException("单件分配缺少唯一有效的原预占");
     checkBuffers(row.rule);
     const period = reservedRentalPeriod(row.startAt.toISOString(), row.endAt.toISOString(),
       row.fulfilled ? "FULFILLED" : "CONFIRMED", row.rule, now, loads.get(row.orderId));
-    add({ ...period, assetId: row.assetId, orderId: row.orderId, status: row.fulfilled ? "picked_up" : row.status,
+    const rows = occupancy.get(row.assetId) ?? [];
+    rows.push({ ...period, assetId: row.assetId, orderId: row.orderId, status: row.fulfilled ? "picked_up" : row.status,
       locationId: row.locationId, returnLocationId: row.returnLocationId });
+    occupancy.set(row.assetId, rows);
   }
+  return { occupancy, loads, inTransit };
+}
+
+export async function readWaitlistCapacity(tx: Pick<RentalCoreFactTransaction, "$queryRaw">,
+  tenantId: string, workspaceId: string,
+  batch: WaitlistStockRead, assets: Asset[], controls: Awaited<ReturnType<typeof readAssetControlReservations>>,
+  reservations: readonly SupplyReservation[], now: Date, limit: number) {
+  const windows = [batch, ...batch.additional ?? []];
+  const { occupancy, loads, inTransit } = await readSupplyAssignments(tx, tenantId, workspaceId,
+    assets.map(asset => asset.id), reservations, now, limit);
+  for (const [id, load] of loads) if (load.departed) inTransit.add(id);
   for (const control of controls) {
     const assetId = control.assetIds[0];
-    add({ assetId, orderId: "control:" + assetId, status: "asset_control", startAt: control.startAt, endAt: control.endAt });
+    const rows = occupancy.get(assetId) ?? [];
+    rows.push({ assetId, orderId: "control:" + assetId, status: "asset_control", startAt: control.startAt, endAt: control.endAt });
+    occupancy.set(assetId, rows);
   }
   // 同一批只读一次连续可排实物的必要属性。按各方案的归还地点、时区、实际租期复核证照和附件。
   const continuous = new Map<string, Asset[]>();
@@ -473,7 +498,7 @@ export async function readWaitlistCapacity(tx: Pick<RentalCoreFactTransaction, "
     }
     return { confirmed, planned, qualified, equipment, documentRejectedGroups };
   });
-  return { capacity, additional, inTransit };
+  return { capacity, additional, inTransit, loads };
 }
 
 function windowCapacity(window: WaitlistWindow, continuous: Asset[], attributes: Map<string, Record<string, unknown>>,

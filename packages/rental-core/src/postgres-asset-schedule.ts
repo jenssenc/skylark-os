@@ -121,7 +121,8 @@ export async function readRentalAssetSchedule<Tx extends RentalCoreFactTransacti
     const order = readableOrders.get(row.orderId);
     const overdue = (row.status === "FULFILLED" || !!loading?.departed) && row.endAt <= now;
     const entry: RentalAssetScheduleEntry = { id: `reservation-${index}`, kind: row.status === "FULFILLED" ? "rental" : "reservation",
-      startAt: row.startAt.toISOString(), endAt: overdue ? null : row.endAt.toISOString(), plannedEndAt: row.endAt.toISOString(), overdue,
+      startAt: row.startAt.toISOString(), endAt: overdue || loading?.awaitingIntake ? null : row.endAt.toISOString(),
+      plannedEndAt: row.endAt.toISOString(), overdue,
       source: order ? "order" : "restricted", ...(order ? { sourceId: row.orderId, sourceNo: row.order.orderNo, order } : {}),
       bufferBasis: rule ? "historical_rule" : "legacy_missing" };
     return { row, quantity, assetIds, period, entry, unassigned: Math.max(0, quantity - assetIds.length) };

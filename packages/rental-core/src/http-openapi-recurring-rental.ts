@@ -46,7 +46,10 @@ const contact=obj({...contactFields,revision:positive,sequence,recordedAt:at,unp
 const reminder=obj({reminderId:planHash,kind:values("issue","bill_issued","payment_due","overdue","funding_review",
   "security_review","renewal_review","renewal_pending"),sequence,billId:id,eventAt:at},["reminderId","kind"]);
 const closeout=obj({payable:amount,outstanding:optionalAmount,excess:optionalAmount,feeReviewPending:{...bool,nullable:true},
-  cancelledAt:at,completedAt:at,cancellation:obj({fee:amount,unperformedReduction:amount}),
+  cancelledAt:at,completedAt:at,returnRecordedAt:at,cancellation:obj({fee:amount,unperformedReduction:amount}),
+  earlyReturn:{...obj({status:values("no_adjustment","pending","approved","rejected","direct"),
+    suggestedAmount:optionalAmount,maximumAmount:amount,reduction:amount,recordedAt:at},["status"]),nullable:true,
+    description:"整单提前归还的原费用核减；不是退款凭证。缺依据时待核。"},
   checks:obj({unbilledPeriods:{...arrayOf(sequence),nullable:true},returnsPending:{...bool,nullable:true},
     originalServicesPending:{...bool,nullable:true},usage:values("recorded","incomplete","not_applicable"),securityPending:{...bool,nullable:true}}),
   serviceReviews:{...arrayOf(obj({occurrenceId:text,status:values("pending","approved","rejected"),reduction:amount,reviewedAt:at},
@@ -64,12 +67,17 @@ const delta={type:"number",multipleOf:0.01};
 const change={changeId:id,sequence:positive,appliedAt:at,type:values("partial_line_cancel","service_cancel","post_pickup_exchange")};
 const reading={orderLineId:id,itemGroupId:id,fieldCode:text,unit:text,startAt:at,endAt:at,
   baseline:unitValue,current:unitValue,delta:unitValue,corrected:bool};
-const progress=obj({effectiveEndAt:at,changesComplete:bool,originalServices:ref("RentalOriginalServiceProgress"),
+const progress=obj({effectiveEndAt:at,orderRenewalPending:bool,pickupResumedAt:arrayOf(at),changesComplete:bool,originalServices:ref("RentalOriginalServiceProgress"),
   usage:obj({state:values("recorded","incomplete","not_applicable"),intervals:arrayOf(obj({...reading,sequence},Object.keys(reading)))}),
   changes:arrayOf(obj({...change,amounts:obj({additional:amount,refund:amount,depositDelta:delta,preauthorizationDelta:delta}),
+    exchangeAdjustment:{oneOf:[obj({status:values("awaiting_review","not_posted","unresolved")}),
+      obj({status:values("posted"),rentalDelta:delta,serviceDelta:delta,totalDelta:delta,recordedAt:at})]},
     exchange:obj({orderLineId:id,returnedItemGroupId:id,replacementItemGroupId:id,quantity:positive,receivedAt:at})},Object.keys(change))),
   periods:arrayOf(obj({sequence,startAt:at,endAt:at,phase:values("future","current","elapsed"),
-    issue:values("issued","scheduled","due","review"),billId:id},["sequence","startAt","endAt","phase","issue"])),
+    issue:values("issued","scheduled","due","review"),termination:values("cut_short","stopped"),billId:id},["sequence","startAt","endAt","phase","issue"])),
+  possession:arrayOf(obj({orderLineId:id,itemGroupId:id,quantity:positive,from:at,until:at,receivedAt:at,
+    outcome:values("in_use","exchanged","partial_return","return_recorded"),firstPeriod:sequence,lastPeriod:sequence},
+    ["orderLineId","itemGroupId","quantity","from","outcome"])),
   handovers:obj({evidenceComplete:bool,pickups:arrayOf(obj({orderLineId:id,itemGroupId:id,quantity:positive,pickedUpAt:at,
     pendingReturnQuantity:{...count,description:"按本次领取及其实际分批实收核定，缺省时待核。"}},["orderLineId","quantity","pickedUpAt"])),
     returns:arrayOf(obj({orderLineId:id,itemGroupId:id,quantity:positive,returnedAt:at},["orderLineId","quantity","returnedAt"])),
@@ -79,7 +87,7 @@ const progress=obj({effectiveEndAt:at,changesComplete:bool,originalServices:ref(
 const renewalQuery={...version,newEndAt:at};
 const renewalPreview={...renewalQuery,orderId:id,originalEndAt:at,currency:text,previewHash:planHash,rentalAmount:amount,
   payableAmount:amount,depositDelta:amount,preAuthDelta:amount,paymentRequired:bool,periods:arrayOf(period)};
-const renewal=obj({...renewalPreview,extensionId:id,confirmedAt:at,effectiveAt:at,status:values("pending_payment","effective","cancelled","expired")},
+const renewal=obj({...renewalPreview,extensionId:id,confirmedAt:at,effectiveAt:at,supersededAt:at,status:values("pending_payment","effective","cancelled","expired")},
   [...Object.keys(renewalPreview),"extensionId","confirmedAt","status"]);
 const receipt=obj({...version,operationId,state:values("committed"),action:values("draft","withdraw","confirm","issue","allocate","renew","contact","correct"),changeId:id,
   extensionId:id,extensionState:values("pending_payment","effective"),

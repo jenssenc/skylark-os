@@ -1,10 +1,12 @@
 /** 三种运输原件的当前授权读取。只将必要的分配项与原时窗提交排程，联系方式和原文件保留在原单。 */
 import { ConflictException, ForbiddenException, NotFoundException } from "@nestjs/common";
 import { isDeepStrictEqual } from "node:util";
-import { sqltag as sql } from "@prisma/client/runtime/library";
+import { empty, sqltag as sql } from "@prisma/client/runtime/library";
 import { z } from "zod";
 import { assetProfileId as id } from "./asset-operating-profile";
 import { allocationPickupReceiptSchema } from "./allocation-pickup-evidence";
+import { readRentalCategoryCode } from "./category-identity";
+import { resolveRentalCategoryVersionBody } from "./category-runtime";
 import { returnBatchKey } from "./postgres-asset-possession";
 import { bufferedRentalPeriod } from "./occupancy";
 import { requestFingerprint } from "./postgres-idempotency";
@@ -14,17 +16,15 @@ import { decodeAssetTransfer, transferEvidence, verifyTransferReceipts, type Ass
 import { shipmentBillingStage } from "./carrier-shipment";
 import { RENTAL_CARRIER_SHIPMENT_EVENT_TYPES, RENTAL_SERVICE_EXECUTION_STATUSES, type RentalRuleConfig } from "./contracts";
 import { extensionRequestKey, occurrenceIdOf, serviceReservationKey } from "./service-occurrence";
+import { previousCollections } from "./postgres-dispatch-storage";
 import type { DispatchActor, DispatchServices, DispatchTx } from "./transport-dispatch-access";
 import type { DispatchItem, DispatchLocal, DispatchOrigin, DispatchSource } from "./transport-dispatch";
 
 const instant = z.string().datetime({ offset: true }).refine(value => Number.isFinite(Date.parse(value)));
 const buffers = z.object({ fulfillment: z.object({ pickupBufferMinutes: z.number().int().nonnegative().optional(),
   returnBufferMinutes: z.number().int().nonnegative().optional() }).optional() });
-const occurrenceSource = z.discriminatedUnion("origin", [
-  z.object({ origin: z.literal("order") }),
-  z.object({ origin: z.literal("extension"), extensionId: id }),
-  z.object({ origin: z.literal("exchange"), exchangeId: id })
-]);
+const occurrenceSource = z.object({ origin: z.enum(["order", "extension", "exchange"]),
+  extensionId: id.optional(), extensionSequence: z.number().int().positive().optional(), exchangeId: id.optional() });
 const service = z.object({ occurrenceId: z.string().min(1), serviceId: id, workspaceId: id, serviceName: z.string().min(1),
   serviceType: z.literal("delivery"), serviceVersion: z.string().min(1), scheduledStartAt: instant, scheduledEndAt: instant,
   serviceLocationId: id, quantity: z.number().int().positive(), capacityQuantity: z.number().int().nonnegative(),
@@ -32,15 +32,37 @@ const service = z.object({ occurrenceId: z.string().min(1), serviceId: id, works
   actualStartAt: instant.optional(), actualEndAt: instant.optional(), executedQuantity: z.number().int().nonnegative().default(0) });
 const address = z.object({ province: z.string().trim().min(1), city: z.string().trim().min(1), district: z.string().optional(),
   detail: z.string().trim().min(1), recipient: z.string().trim().min(1), phone: z.string().trim().min(1) });
+const site = z.object({ id, name: z.string().trim().min(1), address: z.string().trim().min(1),
+  contactName: z.string().trim().min(1), contactPhone: z.string().trim().min(1) });
 const serviceTerms = service.omit({ executionStatus: true, executedQuantity: true, actualStartAt: true, actualEndAt: true });
+const promisedService = serviceTerms.omit({ occurrenceId: true, reservationKey: true }).extend({ termsVersion: z.string().min(1) });
+const promisedOccurrence = promisedService.extend({ ...occurrenceSource.shape, occurrenceId: service.shape.occurrenceId,
+  cancelledQuantity: z.number().int().nonnegative().safe().default(0) });
+type DeliverySources = Map<string, { item: z.infer<typeof promisedService>; source: z.infer<typeof occurrenceSource>; effectiveAt: number }>;
+const deliverySegments = z.array(z.object({ quantity: z.number().int().positive().safe(),
+  actualStartAt: instant.optional(), actualEndAt: instant }));
+const deliveryExecution = service.pick({ quantity: true, executionStatus: true, executedQuantity: true,
+  actualStartAt: true, actualEndAt: true }).extend({ executionSegments: deliverySegments.default([]) });
+
+/** 据点原单不收客户地址。实际取还分开核对原地点，交接回读也只用本次收据的快照。 */
+export function dispatchDestination(order: DispatchOrder, source: DispatchLocal, customer: unknown, point: unknown,
+  versionId: string | null) {
+  if (order.destinationKind === "tenant_location") {
+    const expected = source.direction === "outbound" ? order.fulfillmentLocationId : order.returnLocationId ?? order.fulfillmentLocationId;
+    if (customer != null || !versionId || versionId !== order.categoryVersionId || site.safeParse(point).data?.id !== expected) return;
+    return { kind: "tenant_location" as const, locationId: expected, basis: { versionId, point } };
+  }
+  const region = address.safeParse(customer).data;
+  if (region) return { kind: "customer_address" as const, region, basis: customer };
+}
 
 /** 交付本身会改变原单状态、预占和服务进度。单独核对交接时的原约定，避免拿改变后的状态反推派单。 */
 export function dispatchAppointment(source: DispatchLocal, mode: string, pickup: string, returned: string | null | undefined,
-  endpoint: string, destination: unknown, occurrence: unknown) {
+  endpoint: string, destination: ReturnType<typeof dispatchDestination>, occurrence: unknown) {
   const item = source.occurrenceId === null ? undefined : serviceTerms.safeParse(occurrence).data;
-  if (!Number.isFinite(Date.parse(endpoint)) || !address.safeParse(destination).success
+  if (!Number.isFinite(Date.parse(endpoint)) || !destination
     || source.occurrenceId !== null && item?.occurrenceId !== source.occurrenceId) return;
-  return requestFingerprint({ source, mode, pickup, returned: returned ?? pickup, endpoint: Date.parse(endpoint), destination, item });
+  return requestFingerprint({ source, mode, pickup, returned: returned ?? pickup, endpoint: Date.parse(endpoint), destination: destination.basis, item });
 }
 export const dispatchMetadata = z.object({ reservationId: id.optional(), locationId: id.optional(),
   pickupReceipt: allocationPickupReceiptSchema.optional(), exchangeId: id.optional(),
@@ -48,13 +70,218 @@ export const dispatchMetadata = z.object({ reservationId: id.optional(), locatio
     returnedAt: instant, quantity: z.number().int().positive() }).optional() });
 const notVisible = () => new NotFoundException("当前范围未找到运输原件");
 
-export async function dispatchOrders(tx: DispatchTx, actor: DispatchActor, orderIds: readonly string[]) {
+const inspectedGoods = z.array(z.object({ allocationId: id, quantity: z.number().int().positive().safe() }));
+const directReturn = z.object({ fulfillment: z.object({ returnInspectionRequired: z.literal(false) }) });
+const directPickup = z.object({ fulfillment: z.object({ pickupInspectionRequired: z.literal(false) }) });
+
+/** 分批检查保存的是实收拆行。按本车已获权原单批读，每张检查只投影一次数量，不加载检查内容或附件。 */
+async function returnInspections(tx: DispatchTx, actor: DispatchActor, orders: {
+  id: string; stockDispositions: { inspectionId: string | null }[];
+}[]) {
+  const wanted = orders.flatMap(order => {
+    const counts = new Map<string, number>();
+    for (const { inspectionId } of order.stockDispositions) {
+      if (inspectionId) counts.set(inspectionId, (counts.get(inspectionId) ?? 0) + 1);
+    }
+    return [...counts].map(([inspectionId, count]) => ({ orderId: order.id, inspectionId, count }));
+  });
+  const verified = new Map<string, { orderId: string; createdAt: Date; quantities: Map<string, number> }>();
+  if (!wanted.length) return verified;
+  const inspections = await tx.$queryRaw<{ id: string; orderId: string; createdAt: Date; count: number; items: unknown }[]>(sql`
+    SELECT i.id,i."orderId",i."createdAt",w.count,i.results#>'{__r1InspectionMeta,returnedItems}' AS items
+    FROM jsonb_to_recordset(${JSON.stringify(wanted)}::jsonb) w("orderId" text,"inspectionId" text,count integer)
+    JOIN rental_inspection_records i ON i.id=w."inspectionId" AND i."orderId"=w."orderId"
+      AND i."tenantId"=${actor.tenantId} AND i."workspaceId"=${actor.workspaceId} AND i.stage='return'`);
+  for (const row of inspections) {
+    const parts = inspectedGoods.safeParse(row.items).data;
+    if (!parts || parts.length > 0 && parts.length !== row.count) continue;
+    const quantities = new Map(parts.map(part => [part.allocationId, part.quantity]));
+    if (quantities.size === parts.length) verified.set(row.id, { orderId: row.orderId, createdAt: row.createdAt, quantities });
+  }
+  return verified;
+}
+
+/** 仅核仍待回收的分配。换货批号指向生效变更，按交付时的原份数对照，不能拿部分归还后的余量核换入。 */
+async function pickupSources(tx: DispatchTx, actor: DispatchActor, orders: { id: string; status: string }[]) {
+  const ids = orders.filter(order => order.status === "RENTING").map(order => order.id);
+  if (!ids.length) return new Map<string, number>();
+  const rows = await tx.$queryRaw<{ id: string; at: Date }[]>(sql`
+    SELECT a.id,coalesce(i."createdAt",c."appliedAt") AS at
+    FROM rental_orders o JOIN rental_allocations a ON a."orderId"=o.id
+    LEFT JOIN rental_inspection_records i ON a.metadata#>>'{pickupReceipt,basis}'='inspection'
+      AND i.id=a.metadata#>>'{pickupReceipt,batchId}' AND i.stage='pickup'
+      AND i."tenantId"=o."tenantId" AND i."workspaceId"=o."workspaceId" AND i."orderId"=o.id
+      AND i.results#>>'{__r1InspectionMeta,exchangeId}' IS NULL
+    LEFT JOIN rental_order_changes c ON a.metadata#>>'{pickupReceipt,basis}'='exchange'
+      AND c.id=a.metadata#>>'{pickupReceipt,batchId}' AND c.type='post_pickup_exchange' AND c.status='applied'
+      AND c."tenantId"=o."tenantId" AND c."workspaceId"=o."workspaceId" AND c."orderId"=o.id
+      AND c.request->>'orderLineId'=a."orderLineId" AND c.request->>'replacementAssetId' IS NOT DISTINCT FROM a."assetId"
+      AND c."afterSnapshot"->'allocations' @> jsonb_build_array(jsonb_build_object(
+        'id',a.id,'orderLineId',a."orderLineId",'itemGroupId',a."itemGroupId",'quantity',a.metadata#>'{pickupReceipt,quantity}',
+        'metadata',jsonb_build_object('reservationId',a.metadata->>'reservationId','pickupReceipt',a.metadata->'pickupReceipt')))
+    WHERE o."tenantId"=${actor.tenantId} AND o."workspaceId"=${actor.workspaceId}
+      AND o.id IN (SELECT jsonb_array_elements_text(${JSON.stringify(ids)}::jsonb))
+      AND a.status IN ('picked_up','locked') AND (i.id IS NOT NULL OR c."appliedAt" IS NOT NULL)`);
+  return new Map(rows.map(row => [row.id, row.at.getTime()]));
+}
+
+/** 原报价、续租和换货各自从零编号。先取原序号再筛配送，防止同名服务或缺失的发生项改用订单默认时点。
+ * 本车已获权原单一次读取，只带核对所需的约定，不带费用、条款正文或客户资料。 */
+async function deliverySources(tx: DispatchTx, actor: DispatchActor, ids: string[]) {
+  const sources = new Map<string, DeliverySources | null>();
+  if (!ids.length) return sources;
+  const rows = await tx.$queryRaw<Array<{ orderId: string; origin: "order" | "extension" | "exchange";
+    owner: string; idx: number | null; effectiveAt: Date | null; extensionSequence: number | null; item: unknown }>>(sql`
+    WITH wanted AS (
+      SELECT id,"tenantId","workspaceId","quoteId" FROM rental_orders
+      WHERE "tenantId"=${actor.tenantId} AND "workspaceId"=${actor.workspaceId}
+        AND id IN (SELECT jsonb_array_elements_text(${JSON.stringify(ids)}::jsonb))
+    ), originals AS (
+      SELECT o.id AS "orderId",'order' AS origin,o.id AS owner,q."serviceSnapshots" AS items,
+        CASE WHEN q."consumedOrderId"=o.id THEN q."consumedAt" END AS "effectiveAt",NULL::int AS "extensionSequence"
+      FROM wanted o LEFT JOIN rental_quotes q ON q.id=o."quoteId" AND q."tenantId"=o."tenantId" AND q."workspaceId"=o."workspaceId"
+      UNION ALL
+      SELECT o.id,'extension',e.id,e."serviceSnapshots",e."effectiveAt",e.sequence FROM wanted o JOIN rental_order_extensions e
+        ON e."tenantId"=o."tenantId" AND e."workspaceId"=o."workspaceId" AND e."orderId"=o.id
+        AND e.status='effective'
+      UNION ALL
+      SELECT o.id,'exchange',c.id,c.diff#>'{exchange,serviceSnapshots}',c."appliedAt",NULL FROM wanted o JOIN rental_order_changes c
+        ON c."tenantId"=o."tenantId" AND c."workspaceId"=o."workspaceId" AND c."orderId"=o.id
+        AND c.type='post_pickup_exchange' AND c.status='applied'
+    )
+    SELECT "orderId",origin,owner,(s.pos-1)::int AS idx,"effectiveAt","extensionSequence",
+      jsonb_build_object('serviceId',v->'serviceId','serviceName',v->'serviceName','serviceType',v->'serviceType',
+        'workspaceId',v->'workspaceId','serviceVersion',v->'serviceVersion','termsVersion',v->'termsVersion',
+        'scheduledStartAt',v->'scheduledStartAt','scheduledEndAt',v->'scheduledEndAt','serviceLocationId',v->'serviceLocationId',
+        'quantity',v->'quantity','capacityQuantity',v->'capacityQuantity','requiresCapacity',v->'requiresCapacity') AS item
+    -- 空数组是已核无新增服务。缺原报价、旧快照为空值或未证实生效时保留一行待核。
+    FROM originals LEFT JOIN LATERAL jsonb_array_elements(CASE WHEN "effectiveAt" IS NOT NULL AND jsonb_typeof(items)='array' THEN items END)
+      WITH ORDINALITY s(v,pos) ON TRUE
+    WHERE "effectiveAt" IS NULL OR jsonb_typeof(items) IS DISTINCT FROM 'array'
+      OR s.pos IS NOT NULL AND (v->>'serviceType'='delivery' OR jsonb_typeof(v->'serviceType') IS DISTINCT FROM 'string'
+        OR btrim(v->>'serviceType')='')`);
+  for (const row of rows) {
+    const lines = sources.get(row.orderId);
+    if (lines === null) continue;
+    const item = promisedService.safeParse(row.item).data;
+    const source = occurrenceSource.safeParse({ origin: row.origin,
+      ...(row.origin === "extension" && { extensionId: row.owner, extensionSequence: row.extensionSequence }),
+      ...(row.origin === "exchange" && { exchangeId: row.owner }) }).data;
+    if (!source || !row.effectiveAt || !Number.isFinite(row.effectiveAt.getTime()) || row.idx === null || !item || item.workspaceId !== actor.workspaceId) {
+      sources.set(row.orderId, null);
+      continue;
+    }
+    const key = occurrenceIdOf(row.origin, row.owner, item.serviceId, row.idx);
+    const original = { item, source, effectiveAt: row.effectiveAt.getTime() };
+    if (!lines) sources.set(row.orderId, new Map([[key, original]]));
+    else if (lines.has(key)) sources.set(row.orderId, null);
+    else lines.set(key, original);
+  }
+  return sources;
+}
+
+type DeliveryReduction = { quantity: number; appliedAt: Date; total: number };
+const reducedService = service.pick({ occurrenceId: true, serviceId: true, serviceType: true, reservationKey: true, quantity: true })
+  .extend({ cancelledQuantity: z.number().int().positive().safe() });
+
+/** 只有减量的配送发生项需要追加核对。变更前后两份数组的次序可以不同，按发生项和原操作号配对。
+ * 整项取消保留原份数，不计入取货前的逐次减量。 */
+async function deliveryReductions(tx: DispatchTx, actor: DispatchActor, orders: { id: string; serviceSnapshots: unknown }[]) {
+  const result = new Map<string, Map<string, DeliveryReduction[]>>();
+  const wanted = [];
+  for (const order of orders) {
+    if (!Array.isArray(order.serviceSnapshots)) continue;
+    const lines = new Map<string, DeliveryReduction[]>();
+    for (const value of order.serviceSnapshots) {
+      if (!value?.cancelledQuantity) continue;
+      const item = reducedService.safeParse(value).data;
+      if (!item) continue;
+      const { occurrenceId, serviceId, reservationKey } = item;
+      wanted.push({ orderId: order.id, occurrenceId, serviceId, reservationKey, original: item.quantity + item.cancelledQuantity });
+      lines.set(occurrenceId, []);
+    }
+    if (lines.size) result.set(order.id, lines);
+  }
+  if (!wanted.length) return result;
+  const rows = await tx.$queryRaw<Array<DeliveryReduction & { orderId: string; occurrenceId: string; original: number;
+    before: number; after: number; prior: number; valid: boolean }>>(sql`
+    SELECT w."orderId",w."occurrenceId",w.original,c."appliedAt",
+      s->'quantity' AS quantity,b->'quantity' AS before,a->'quantity' AS after,
+      coalesce(b->'cancelledQuantity','0'::jsonb) AS prior,a->'cancelledQuantity' AS total,
+      (c.request->'customerConfirmed'='true'::jsonb AND c.request->>'type'=c.type AND c."requestedAt"<=c."appliedAt"
+        AND r.response#>>'{order,id}'=o.id AND r.response#>>'{order,tenantId}'=o."tenantId"
+        AND r.response#>>'{order,quoteId}'=o."quoteId" AND r.response#>>'{order,customerId}' IS NOT DISTINCT FROM o."customerId"
+        AND r.response#>>'{change,id}'=c.id AND r.response#>>'{change,idempotencyKey}'=c."idempotencyKey"
+        AND r.response#>>'{change,orderId}'=o.id AND r.response#>>'{change,tenantId}'=c."tenantId"
+        AND r.response#>>'{change,workspaceId}'=c."workspaceId" AND r.response#>>'{change,status}'=c.status
+        AND r.response#>>'{change,type}'=c.type AND r.response#>'{change,diff}'=c.diff
+        AND r.response#>'{change,request}'=c.request AND r.response#>'{change,beforeSnapshot}'=c."beforeSnapshot"
+        AND r.response#>'{change,afterSnapshot}'=c."afterSnapshot" AND r.response#>'{change,sequence}'=to_jsonb(c.sequence)
+        AND r.response#>>'{change,appliedAt}'=to_char(c."appliedAt",'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
+        AND coalesce(b->'executionStatus','"not_started"'::jsonb)='"not_started"'::jsonb
+        AND coalesce(a->'executionStatus','"not_started"'::jsonb)='"not_started"'::jsonb
+        AND b->>'serviceId'=w."serviceId" AND a->>'serviceId'=w."serviceId"
+        AND b->>'reservationKey' IS NOT DISTINCT FROM w."reservationKey"
+        AND a->>'reservationKey' IS NOT DISTINCT FROM w."reservationKey") IS TRUE AS valid
+    FROM jsonb_to_recordset(${JSON.stringify(wanted)}::jsonb) w("orderId" text,"occurrenceId" text,"serviceId" text,"reservationKey" text,original jsonb)
+    JOIN rental_orders o ON o.id=w."orderId" AND o."tenantId"=${actor.tenantId} AND o."workspaceId"=${actor.workspaceId}
+    JOIN rental_order_changes c ON c."tenantId"=o."tenantId" AND c."workspaceId"=o."workspaceId" AND c."orderId"=o.id
+      AND c.status='applied' AND c.type='service_cancel'
+    LEFT JOIN rental_order_idempotency_records r ON r."tenantId"=c."tenantId" AND r."workspaceId"=c."workspaceId"
+      AND r."orderId"=o.id AND r."idempotencyKey"=c."idempotencyKey" AND r.action='order.change.partial-cancel' AND r.status='succeeded'
+    JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(c.request->'serviceItems')='array' THEN c.request->'serviceItems' END) s
+      ON s->>'occurrenceId'=w."occurrenceId"
+    LEFT JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(c."beforeSnapshot"->'serviceSnapshots')='array'
+      THEN c."beforeSnapshot"->'serviceSnapshots' END) b ON b->>'occurrenceId'=w."occurrenceId"
+    LEFT JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(c."afterSnapshot"->'serviceSnapshots')='array'
+      THEN c."afterSnapshot"->'serviceSnapshots' END) a ON a->>'occurrenceId'=w."occurrenceId"
+    WHERE a->>'executionStatus' IS DISTINCT FROM 'cancelled' ORDER BY c.sequence`);
+  for (const row of rows) {
+    const changes = result.get(row.orderId)!;
+    const history = changes.get(row.occurrenceId);
+    if (!history) continue;
+    const last = history.at(-1);
+    if (!row.valid || !row.appliedAt || last && row.appliedAt < last.appliedAt
+      || ![row.quantity, row.before, row.after, row.prior, row.total, row.original].every(Number.isSafeInteger)
+      || row.quantity < 1 || row.after < 1 || row.before !== row.after + row.quantity || row.total !== row.prior + row.quantity
+      || row.before + row.prior !== row.original || row.prior !== (last?.total ?? 0)) {
+      changes.delete(row.occurrenceId);
+      continue;
+    }
+    history.push({ quantity: row.quantity, appliedAt: row.appliedAt, total: row.total });
+  }
+  return result;
+}
+
+/** 派单和交接共用原件。旧发生项可缺续租序号，但须有同一续租号，已保存的序号必须与原件一致。 */
+export function matchedDeliverySource(order: DispatchOrder, occurrenceId: string, value: unknown, through: number) {
+  const original = order.deliveries?.get(occurrenceId);
+  const occurrence = promisedOccurrence.safeParse(value).data;
+  if (!original || !occurrence || !Number.isFinite(through) || original.effectiveAt > through) return;
+  const { origin, extensionId, extensionSequence, exchangeId, occurrenceId: key, cancelledQuantity: removed, ...current } = occurrence;
+  const { source } = original;
+  if (key !== occurrenceId || origin !== source.origin || extensionId !== source.extensionId || exchangeId !== source.exchangeId
+    || extensionSequence !== undefined && extensionSequence !== source.extensionSequence) return;
+  // 减量不改无容量服务的 capacityQuantity，整项取消也保留原约定。
+  const history = order.reductions?.get(occurrenceId) ?? [];
+  if ((history.at(-1)?.total ?? 0) !== removed || history.some(part => part.appliedAt < order.createdAt
+    || part.appliedAt.getTime() < original.effectiveAt || part.appliedAt.getTime() > through)) return;
+  if (!isDeepStrictEqual(original.item, { ...current, quantity: current.quantity + removed,
+    capacityQuantity: current.capacityQuantity + (current.requiresCapacity ? removed : 0) })) return;
+  // 续租、换货自该次生效才有约定。取货前最后一次减量也须先于剩余份额的履约。
+  const effectiveAt = Math.max(order.createdAt.getTime(), original.effectiveAt, history.at(-1)?.appliedAt.getTime() ?? original.effectiveAt);
+  return { source, verified: deliveryProgress(value, effectiveAt, through) };
+}
+
+export async function dispatchOrders(tx: DispatchTx, actor: DispatchActor, sources: readonly DispatchLocal[]) {
   if (!actor.allowed("rental-os:order:view")) throw new ForbiddenException("调度须具备原订单查看权限");
   const { tenantId, workspaceId } = actor;
-  const ids = [...new Set(orderIds)];
-  const rows = await tx.rentalOrder.findMany({ where: { tenantId, workspaceId, id: { in: ids }, AND: [actor.orderWhere] },
+  const ids = [...new Set(sources.map(source => source.orderId))];
+  const rows = await tx.rentalOrder.findMany({ where: { tenantId, workspaceId, id: { in: ids },
+      fulfillmentMode: { in: ["delivery", "onsite_delivery"] }, AND: [actor.orderWhere] },
     select: { id: true, createdAt: true, status: true, categoryCode: true, fulfillmentMode: true, fulfillmentLocationId: true, returnLocationId: true,
       fulfillmentLocationName: true, returnLocationName: true,
+      categoryVersionId: true, fulfillmentLocationSnapshot: true, returnLocationSnapshot: true,
       startAt: true, effectiveEndAt: true, endAt: true, ruleSnapshot: true, serviceSnapshots: true, deliveryAddressSnapshot: true,
       allocations: { orderBy: { id: "asc" }, select: { id: true, status: true, orderLineId: true, itemGroupId: true,
         quantity: true, assetId: true, metadata: true,
@@ -66,9 +293,9 @@ export async function dispatchOrders(tx: DispatchTx, actor: DispatchActor, order
       idempotencyRecords: { where: { tenantId, workspaceId, action: "rental.order.create", status: "succeeded" },
         select: { idempotencyKey: true, response: true } },
       stockDispositions: { where: { tenantId, workspaceId }, select: { id: true, dedupeKey: true, returnBatchKey: true,
-        itemGroupId: true, assetId: true, quantity: true, locationId: true, receivedAt: true, inspectionId: true } },
+        itemGroupId: true, assetId: true, quantity: true, locationId: true, receivedAt: true, createdAt: true, inspectionId: true } },
       serviceReservations: { where: { tenantId, workspaceId }, select: { id: true, idempotencyKey: true, status: true, quantity: true,
-        confirmedAt: true, expiresAt: true, usedAt: true, releasedAt: true,
+        reservedAt: true, confirmedAt: true, expiresAt: true, usedAt: true, releasedAt: true, releaseReason: true,
         serviceId: true, capacity: { select: { id: true, tenantId: true, workspaceId: true, serviceId: true, status: true,
           locationId: true, windowStart: true, windowEnd: true, usedQuantity: true, reservedQuantity: true, totalCapacity: true } } } }
     } });
@@ -79,7 +306,26 @@ export async function dispatchOrders(tx: DispatchTx, actor: DispatchActor, order
     if (row.reservations.some(({ itemGroup }) => itemGroup.tenantId !== tenantId || itemGroup.workspaceId !== workspaceId)
       || row.allocations.some(({ asset }) => asset && (asset.tenantId !== tenantId || asset.workspaceId !== workspaceId))) throw notVisible();
   }
-  return new Map(rows.map(row => [row.id, row]));
+  const inspections = await returnInspections(tx, actor, rows);
+  const pickups = await pickupSources(tx, actor, rows);
+  const deliveries = await deliverySources(tx, actor, ids);
+  const reductions = await deliveryReductions(tx, actor, rows);
+  const collections = await previousCollections(tx, actor, sources);
+  // 同一车次的原订单可来自多个已采用版本。每一版只读一次，旧单缺版本时只接受明确的原收货地址。
+  const versions = [...new Set(rows.flatMap(row => row.categoryVersionId ? [row.categoryVersionId] : []))];
+  const definitions = versions.length ? await tx.rentalCategoryVersion.findMany({ where: { id: { in: versions } },
+    select: { id: true, categoryCode: true, structureVersion: true, status: true, definition: true } }) : [];
+  const byId = new Map(definitions.map(row => [row.id, resolveRentalCategoryVersionBody(row, readRentalCategoryCode(row.categoryCode))]));
+  return new Map(rows.map(row => {
+    const definition = row.categoryVersionId ? byId.get(row.categoryVersionId) : undefined;
+    if (row.categoryVersionId && definition?.code !== readRentalCategoryCode(row.categoryCode))
+      throw new ConflictException("原订单品类及配送目的地版本待核");
+    return [row.id, { ...row, inspections, pickups, deliveries: deliveries.get(row.id), reductions: reductions.get(row.id),
+      collections: collections.get(row.id),
+      permitsDirectPickup: directPickup.safeParse(row.ruleSnapshot).success,
+      permitsDirectReturn: directReturn.safeParse(row.ruleSnapshot).success,
+      destinationKind: definition?.businessModel.deliveryDestination }] as const;
+  }));
 }
 export type DispatchOrder = Awaited<ReturnType<typeof dispatchOrders>> extends Map<string, infer T> ? T : never;
 
@@ -94,11 +340,96 @@ export function dispatchPeriod(order: Pick<DispatchOrder, "startAt" | "endAt" | 
   }
 }
 
-function serviceBasis(actor: DispatchActor, order: DispatchOrder, source: DispatchLocal, gaps: string[]) {
+/** 分次服务只核同一发生项的实际履约段。服务份数不代表已送件数，办结也不能替代租赁交接。 */
+function deliveryProgress(value: unknown, effectiveAt: number, asOf: number) {
+  const item = deliveryExecution.safeParse(value).data;
+  if (!item || !Number.isFinite(effectiveAt) || effectiveAt > asOf || item.executedQuantity > item.quantity) return false;
+  const { executionStatus, executedQuantity, actualStartAt, actualEndAt, executionSegments: segments } = item;
+  if (executionStatus === "not_started") return !actualStartAt && !actualEndAt && !executedQuantity && !segments.length;
+  if ((executionStatus === "completed") !== (executedQuantity === item.quantity)
+    || !actualStartAt && (executionStatus === "in_progress" || executedQuantity > 0)
+    || executionStatus === "no_show" && actualStartAt
+    || executionStatus === "cancelled" && actualStartAt && !executedQuantity) return false;
+  const start = actualStartAt ? Date.parse(actualStartAt) : effectiveAt;
+  const end = actualEndAt ? Date.parse(actualEndAt) : asOf;
+  if (start < effectiveAt || start > end || end > asOf || (executionStatus === "in_progress") !== !actualEndAt) return false;
+  let total = 0;
+  for (const segment of segments) {
+    const from = segment.actualStartAt ? Date.parse(segment.actualStartAt) : start;
+    const to = Date.parse(segment.actualEndAt);
+    if (from < start || to < from || to > end) return false;
+    total += segment.quantity;
+  }
+  return total === executedQuantity && (executionStatus !== "completed" || segments.at(-1)?.actualEndAt === actualEndAt);
+}
+
+type ServiceReceipt = DispatchOrder["serviceReservations"][number];
+
+/** 取货前多次减量的键带独立流水号，履约后终止则只产生一条不带后缀的余量释放。 */
+function serviceReceipts(rows: ServiceReceipt[]) {
+  const receipts = new Map<string, ServiceReceipt | null>();
+  const reductions = new Map<string, ServiceReceipt[]>();
+  for (const row of rows) {
+    const key = row.idempotencyKey;
+    receipts.set(key, receipts.has(key) ? null : row);
+    if (row.releaseReason !== "order_change_service_partial_cancel" || !key.startsWith("partial-release:")) continue;
+    const suffix = key.lastIndexOf(":");
+    if (suffix <= "partial-release:".length || suffix === key.length - 1) continue;
+    const id = key.slice("partial-release:".length, suffix);
+    const list = reductions.get(id) ?? [];
+    list.push(row);
+    reductions.set(id, list);
+  }
+  return { receipts, reductions };
+}
+
+function matchesServiceCapacity(actor: DispatchActor, item: z.infer<typeof service>,
+  ledger: ReturnType<typeof serviceReceipts>, changes: DeliveryReduction[], historical: boolean, through: number) {
+  const reservation = item.reservationKey && ledger.receipts.get(item.reservationKey);
+  if (!reservation || reservation.serviceId !== item.serviceId || reservation.expiresAt
+    || item.quantity !== item.capacityQuantity || reservation.reservedAt.getTime() > through
+    || reservation.confirmedAt && reservation.confirmedAt.getTime() > through) return false;
+  const { capacity } = reservation;
+  if (!capacity || capacity.tenantId !== actor.tenantId || capacity.workspaceId !== actor.workspaceId
+    || capacity.serviceId !== item.serviceId || capacity.locationId !== item.serviceLocationId
+    || capacity.windowStart.getTime() > Date.parse(item.scheduledStartAt) || capacity.windowEnd.getTime() < Date.parse(item.scheduledEndAt)) return false;
+  const released = (row: ServiceReceipt) => row.serviceId === item.serviceId && row.capacity.id === capacity.id
+    && row.reservedAt.getTime() === reservation.reservedAt.getTime() && row.status === "released" && !row.usedAt && !row.expiresAt
+    && row.quantity > 0 && !!row.releasedAt && row.releasedAt >= row.reservedAt && row.releasedAt.getTime() <= through;
+  const reductions = ledger.reductions.get(reservation.id) ?? [];
+  if (reductions.length !== changes.length || reductions.some(row => !released(row) || ledger.receipts.get(row.idempotencyKey) !== row)) return false;
+  // 同刻、同量也要一一对应，不能凭累计释放量抵销其他发生项的缺口。
+  if (changes.length && !isDeepStrictEqual(reductions.map(row => [row.releasedAt!.getTime(), row.quantity]).sort(),
+    changes.map(row => [row.appliedAt.getTime(), row.quantity]).sort())) return false;
+  const splitKey = "partial-release:" + reservation.id;
+  if (item.executionStatus === "cancelled") {
+    if (!item.actualEndAt) return false;
+    const at = Date.parse(item.actualEndAt);
+    if (!item.executedQuantity) return !ledger.receipts.has(splitKey) && released(reservation)
+      && reservation.releasedAt?.getTime() === at && reservation.quantity === item.quantity;
+    const rest = ledger.receipts.get(splitKey);
+    return !!rest && released(rest) && rest.releasedAt?.getTime() === at && !!reservation.confirmedAt
+      && rest.confirmedAt?.getTime() === reservation.confirmedAt.getTime() && reservation.status === "used"
+      && !reservation.releasedAt && reservation.usedAt?.getTime() === at && reservation.quantity === item.executedQuantity
+      && reservation.quantity + rest.quantity === item.quantity;
+  }
+  if (!reservation.confirmedAt || reservation.releasedAt || reservation.quantity !== item.quantity || ledger.receipts.has(splitKey)) return false;
+  if (item.executionStatus === "completed") {
+    if (!item.actualEndAt || reservation.status !== "used" || reservation.usedAt?.getTime() !== Date.parse(item.actualEndAt)) return false;
+  } else if (reservation.status !== "confirmed" || reservation.usedAt) return false;
+  // 回收沿原订单时点时只核此前办结的送货收据，今天停用或调整容量不能改写该段历史。
+  return historical || capacity.status === "enabled" && capacity.reservedQuantity >= 0 && capacity.usedQuantity >= reservation.quantity
+    && capacity.reservedQuantity + capacity.usedQuantity <= capacity.totalCapacity;
+}
+
+function serviceBasis(actor: DispatchActor, order: DispatchOrder, source: DispatchLocal, gaps: string[], collectingAt?: number) {
   const rows = order.serviceSnapshots ?? [];
   if (!Array.isArray(rows)) throw new ConflictException("原服务发生项缺少可核清单");
   const options = new Map<string, z.infer<typeof service>>();
   const keys = new Set<string>();
+  const occurrences: DispatchOrigin["occurrences"] = [];
+  const ledger = serviceReceipts(order.serviceReservations);
+  const observedAt = Date.now();
   const issued = order.idempotencyRecords.length === 1 ? order.idempotencyRecords[0] : undefined;
   const orderKey = issued && z.object({ orderId: z.literal(order.id) }).safeParse(issued.response).success
     ? issued.idempotencyKey : undefined;
@@ -113,83 +444,155 @@ function serviceBasis(actor: DispatchActor, order: DispatchOrder, source: Dispat
     const batch = JSON.stringify([basis?.origin, owner]);
     const index = counters.get(batch) ?? 0;
     counters.set(batch, index + 1);
-    if (value.serviceType !== "delivery" || value.executionStatus === "cancelled") continue;
+    if (value.serviceType !== "delivery") continue;
     const item = service.safeParse(value).data;
-    if (!item || !basis || item.workspaceId !== actor.workspaceId || options.has(item.occurrenceId)
+    if (!item || !basis || !owner || item.workspaceId !== actor.workspaceId || options.has(item.occurrenceId)
       || item.occurrenceId !== occurrenceIdOf(basis.origin, owner, item.serviceId, index)
       || Date.parse(item.scheduledStartAt) >= Date.parse(item.scheduledEndAt)) {
       gaps.push("原配送服务编号、时间窗或经营空间待核"); continue;
     }
     actor.site(item.serviceLocationId);
+    const selected = item.occurrenceId === source.occurrenceId;
+    const historical = source.occurrenceId === null && (item.executionStatus === "cancelled"
+      || source.direction === "collection" && item.executionStatus === "completed");
+    const through = selected || historical ? collectingAt ?? observedAt : observedAt;
+    if (value.cancelledQuantity && !order.reductions?.get(item.occurrenceId)?.length) {
+      gaps.push("配送服务减量与原变更或确认收据未能对应"); continue;
+    }
+    const original = matchedDeliverySource(order, item.occurrenceId, value, through);
+    if (!original) {
+      gaps.push("配送发生项与原报价、续租或换货约定不符，请核对原服务"); continue;
+    }
     const requestKey = basis.origin === "extension" ? extensionRequestKey(owner) : basis.origin === "exchange" ? `exchange:${owner}` : orderKey;
     if (item.requiresCapacity ? !requestKey || item.reservationKey !== serviceReservationKey(requestKey, item) || keys.has(item.reservationKey)
       : item.reservationKey !== undefined) gaps.push("原配送服务与容量收据未能逐项对应");
     if (item.reservationKey) keys.add(item.reservationKey);
+    if (!original.verified && (selected || historical)) gaps.push("原配送服务的生效时点、执行份数或分次履约时点待核");
+    if (item.requiresCapacity && (selected || historical)
+      && !matchesServiceCapacity(actor, item, ledger, order.reductions?.get(item.occurrenceId) ?? [], historical, through))
+      gaps.push(historical ? "原配送服务的已用或释放容量与发生项不符" : "原配送服务容量未确认、已变更或不覆盖本次时段");
     options.set(item.occurrenceId, item);
+    occurrences.push({ ...original.source, occurrenceId: item.occurrenceId, serviceId: item.serviceId,
+      name: item.serviceName, quantity: item.quantity, executionStatus: item.executionStatus,
+      ...(original.verified && value.executedQuantity !== undefined && { executedQuantity: item.executedQuantity }),
+      startAt: item.scheduledStartAt, endAt: item.scheduledEndAt, locationId: item.serviceLocationId });
   }
+  if (order.deliveries === null)
+    gaps.push("原报价、已生效续租或换货的服务快照待核");
+  else if ((order.deliveries?.size ?? 0) !== options.size)
+    gaps.push("原配送约定与当前发生项未能逐项对应，请核对原单");
   const chosen = source.occurrenceId === null ? undefined : options.get(source.occurrenceId);
   // 已经办结的送货服务只留作原件。回收若没有独立的待履约服务，仍以原订单的归还约定为准。
-  const requiresSelection = [...options.values()].some(item => item.executionStatus !== "completed" || source.direction === "outbound"
-    || item.executedQuantity !== item.quantity || !item.actualEndAt);
+  const requiresSelection = [...options.values()].some(item => item.executionStatus !== "cancelled"
+    && (item.executionStatus !== "completed" || source.direction === "outbound" || item.executedQuantity !== item.quantity || !item.actualEndAt));
   if (!chosen && (requiresSelection || source.occurrenceId !== null)) gaps.push("须指定原单当前有效的配送发生项");
-  if (chosen && (!["not_started", "in_progress"].includes(chosen.executionStatus) || chosen.executedQuantity >= chosen.quantity
+  // 仅已出发的本次回收可以核对途中办结的原发生项。办结不能使它再次进入可派清单。
+  const completed = collectingAt !== undefined && source.direction === "collection" && chosen?.executionStatus === "completed"
+    && chosen.executedQuantity === chosen.quantity && !!chosen.actualStartAt && !!chosen.actualEndAt
+    && Date.parse(chosen.actualStartAt) <= Date.parse(chosen.actualEndAt) && Date.parse(chosen.actualEndAt) <= collectingAt;
+  if (chosen && !completed && (!["not_started", "in_progress"].includes(chosen.executionStatus) || chosen.executedQuantity >= chosen.quantity
     || chosen.actualEndAt || (chosen.executionStatus === "in_progress") !== !!chosen.actualStartAt
     || chosen.executionStatus === "not_started" && chosen.executedQuantity > 0))
     gaps.push("配送发生项已结束或状态待核");
-  const receipts = chosen?.requiresCapacity ? order.serviceReservations.filter(row => row.idempotencyKey === chosen.reservationKey) : [];
-  const reservation = receipts.length === 1 ? receipts[0] : undefined;
-  if (chosen?.requiresCapacity) {
-    const capacity = reservation && reservation.capacity;
-    if (!reservation || !capacity || reservation.status !== "confirmed" || reservation.serviceId !== chosen.serviceId
-      || !reservation.confirmedAt || reservation.expiresAt || reservation.releasedAt || reservation.usedAt
-      || reservation.quantity !== chosen.quantity || reservation.quantity !== chosen.capacityQuantity
-      || capacity.tenantId !== actor.tenantId || capacity.workspaceId !== actor.workspaceId || capacity.serviceId !== chosen.serviceId
-      || capacity.status !== "enabled" || capacity.locationId !== chosen.serviceLocationId
-      || capacity.windowStart.getTime() > Date.parse(chosen.scheduledStartAt) || capacity.windowEnd.getTime() < Date.parse(chosen.scheduledEndAt)
-      || capacity.reservedQuantity < 0 || capacity.usedQuantity < reservation.quantity
-      || capacity.reservedQuantity + capacity.usedQuantity > capacity.totalCapacity) gaps.push("原配送服务容量未确认、已变更或不覆盖本次时段");
-  }
-  const occurrences = [...options.values()].map(item => ({ occurrenceId: item.occurrenceId, serviceId: item.serviceId,
-    name: item.serviceName, quantity: item.quantity, executionStatus: item.executionStatus,
-    startAt: item.scheduledStartAt, endAt: item.scheduledEndAt, locationId: item.serviceLocationId }));
+  const reservation = chosen?.requiresCapacity && chosen.reservationKey ? ledger.receipts.get(chosen.reservationKey) ?? undefined : undefined;
   return { occurrences, chosen, reservation };
 }
 
+/** 直接归还没有检查号。整单检查清单为空，分批检查必须逐项落到实收分配，不能用同量的原行代替。 */
+export function matchesDispatchIntake(order: DispatchOrder, part: DispatchOrder["stockDispositions"][number],
+  allocationId: string, partial: boolean, through: number) {
+  if (part.receivedAt < order.createdAt || part.receivedAt > part.createdAt || part.createdAt.getTime() > through) return false;
+  if (part.inspectionId === null) return order.permitsDirectReturn;
+  const inspection = order.inspections.get(part.inspectionId);
+  if (!inspection || inspection.orderId !== order.id || inspection.createdAt < order.createdAt || inspection.createdAt > part.receivedAt) return false;
+  return partial ? inspection.quantities.get(allocationId) === part.quantity : inspection.quantities.size === 0;
+}
+
 /** 分次归还把已收份额拆成新分配，原行保留剩余量。只累计同一领取原件且有独立实收的拆行。 */
-function splitReceipts(order: DispatchOrder) {
+function splitReceipts(order: DispatchOrder, through: number) {
   const stock = new Map(order.stockDispositions.map(row => [row.dedupeKey, row]));
+  const receivedById = new Map<string, { sourceId: string; row: DispatchOrder["allocations"][number];
+    received: DispatchOrder["stockDispositions"][number]; issued: number }>();
+  const reservationIds = new Map<string, string | null>();
+  if (order.collections) for (const row of order.reservations) {
+    const key = JSON.stringify([row.orderLineId, row.itemGroupId]);
+    reservationIds.set(key, reservationIds.has(key) ? null : row.id);
+  }
   const portions = new Map<string, { pickup: z.infer<typeof allocationPickupReceiptSchema>; reservationId: string;
     itemGroupId: string; quantity: number; receipts: string[] }>();
   const invalid = new Set<string>();
   for (const row of order.allocations) {
-    if (row.status !== "returned" || row.assetId) continue;
+    if (row.status !== "returned") continue;
     const meta = dispatchMetadata.safeParse(row.metadata).data;
     const pickup = meta?.pickupReceipt, returned = meta?.returnReceipt;
-    if (!pickup || pickup.sourceAllocationId === row.id) continue;
+    if (!pickup || !order.collections && pickup.sourceAllocationId === row.id) continue;
     const sourceId = pickup.sourceAllocationId;
-    const received = returned && meta.reservationId && stock.get(`${returned.batchId}:${meta.reservationId}:${row.id}`);
-    if (!returned || !received || !row.itemGroupId || !meta.reservationId || !Number.isSafeInteger(row.quantity) || row.quantity < 1
+    const reservationId = meta.reservationId ?? reservationIds.get(JSON.stringify([row.orderLineId, row.itemGroupId]));
+    const received = returned && reservationId && stock.get(`${returned.batchId}:${reservationId}:${row.id}`);
+    if (!returned || !received || !row.itemGroupId || !Number.isSafeInteger(row.quantity) || row.quantity < 1
+      || pickup.orderLineId !== row.orderLineId || row.assetId && (sourceId !== row.id || row.quantity !== 1)
       || returned.sourceAllocationId !== sourceId || returned.orderLineId !== row.orderLineId || returned.quantity !== row.quantity
-      || returned.batchId !== received.returnBatchKey || received.quantity !== row.quantity || received.assetId
+      || returned.batchId !== received.returnBatchKey || received.quantity !== row.quantity || received.assetId !== row.assetId
       || received.locationId !== (order.returnLocationId ?? order.fulfillmentLocationId) || received.itemGroupId !== row.itemGroupId
+      || !matchesDispatchIntake(order, received, row.id, true, through)
       || Date.parse(returned.returnedAt) < Date.parse(pickup.pickedUpAt) || received.receivedAt.getTime() < Date.parse(returned.returnedAt)) {
       invalid.add(sourceId);
       continue;
     }
-    const previous = portions.get(sourceId) ?? { pickup, reservationId: meta.reservationId,
+    if (order.collections) receivedById.set(received.id, { sourceId, row, received, issued: pickup.quantity });
+    if (sourceId === row.id) continue;
+    const previous = portions.get(sourceId) ?? { pickup, reservationId,
       itemGroupId: row.itemGroupId, quantity: 0, receipts: [] };
-    if (!isDeepStrictEqual(previous.pickup, pickup) || previous.reservationId !== meta.reservationId
-      || previous.itemGroupId !== row.itemGroupId || pickup.orderLineId !== row.orderLineId) invalid.add(sourceId);
+    if (!isDeepStrictEqual(previous.pickup, pickup) || previous.reservationId !== reservationId
+      || previous.itemGroupId !== row.itemGroupId) invalid.add(sourceId);
     previous.quantity += row.quantity;
     previous.receipts.push(received.id);
     portions.set(sourceId, previous);
   }
-  return { portions, invalid };
+  return { portions, invalid, receivedById };
 }
 
-function allocatedGoods(order: DispatchOrder, outbound: boolean, gaps: string[]) {
+/** 只在同一回收约定下续派。前趟每个原分配必须命中该趟仓库实收，不能借别趟同量收据，
+ * 也不能把服务执行份数当作交回件数。剩余件仍由原预占和领取原件独立裁定。 */
+function priorCollectionsMatch(order: DispatchOrder, appointmentHash: string | undefined,
+  receivedById: ReturnType<typeof splitReceipts>["receivedById"], through: number) {
+  const seen = new Set<string>();
+  for (const { entry, receivedAt, receipts } of order.collections ?? []) {
+    if (!appointmentHash || entry.appointmentHash !== appointmentHash || receivedAt > through) return false;
+    const expected = new Map(entry.items.map(item => [item.allocationId, item]));
+    for (const id of receipts) {
+      const proof = receivedById.get(id);
+      if (!proof) continue;
+      const { row, sourceId, received, issued } = proof;
+      const item = expected.get(sourceId);
+      if (!item || seen.has(id) || received.receivedAt.getTime() > receivedAt || row.quantity !== item.quantity
+        || item.sourceQuantity < item.quantity || item.sourceQuantity > issued || row.orderLineId !== item.orderLineId
+        || row.itemGroupId !== item.itemGroupId || row.assetId !== item.assetId) return false;
+      seen.add(id);
+      expected.delete(sourceId);
+    }
+    if (expected.size) return false;
+  }
+  return true;
+}
+
+function matchesPickup(order: DispatchOrder, allocationId: string, meta: z.infer<typeof dispatchMetadata>) {
+  const receipt = meta.pickupReceipt;
+  if (!receipt || receipt.sourceAllocationId !== allocationId) return false;
+  const pickup = Date.parse(receipt.pickedUpAt), recorded = Date.parse(receipt.recordedAt);
+  if (pickup < order.createdAt.getTime() || recorded > Date.now()) return false;
+  if (meta.exchangeId) return receipt.basis === "exchange" && receipt.batchId === meta.exchangeId
+    && order.pickups.get(allocationId) === pickup;
+  if (pickup !== recorded) return false;
+  return receipt.basis === "direct_handover" ? order.permitsDirectPickup
+    : receipt.basis === "inspection" && order.pickups.get(allocationId) === recorded;
+}
+
+function allocatedGoods(order: DispatchOrder, outbound: boolean, gaps: string[], appointmentHash: string | undefined, through: number) {
   const items: DispatchItem[] = [], assets = new Set<string>(), lines = new Set(order.lines.map(line => line.id));
-  const split = outbound ? undefined : splitReceipts(order);
+  const split = outbound ? undefined : splitReceipts(order, through);
+  if (split && !priorCollectionsMatch(order, appointmentHash, split.receivedById, through))
+    gaps.push("同一服务前批的回收约定、分配或仓库实收待核");
   const receivedIds: string[] = [];
   const reservations = new Map(order.reservations.filter(r => r.status === (outbound ? "CONFIRMED" : "FULFILLED"))
     .map(r => [r.id, { ...r, left: r.quantity - r.releasedQuantity }]));
@@ -220,10 +623,7 @@ function allocatedGoods(order: DispatchOrder, outbound: boolean, gaps: string[])
     } else {
       const portion = split?.portions.get(row.id);
       if (!(row.status === "picked_up" || row.status === "locked" && meta.exchangeId) || !receipt
-        || receipt.sourceAllocationId !== row.id || receipt.orderLineId !== row.orderLineId
-        || Date.parse(receipt.pickedUpAt) < order.createdAt.getTime() || Date.parse(receipt.recordedAt) > Date.now()
-        || (meta.exchangeId ? receipt.basis !== "exchange" || receipt.batchId !== meta.exchangeId
-          : receipt.basis !== "direct_handover" && receipt.basis !== "inspection")) {
+        || receipt.orderLineId !== row.orderLineId || !matchesPickup(order, row.id, meta)) {
         gaps.push("回收缺少原领取或换入凭据");
       } else if (split?.invalid.has(row.id) || receipt.quantity !== row.quantity + (portion?.quantity ?? 0)
         || portion && (row.assetId || portion.reservationId !== held.id || portion.itemGroupId !== held.itemGroupId
@@ -239,34 +639,89 @@ function allocatedGoods(order: DispatchOrder, outbound: boolean, gaps: string[])
   return { items, receivedIds };
 }
 
-export function localDispatchOrigin(actor: DispatchActor, order: DispatchOrder, source: DispatchLocal) {
+export function localDispatchOrigin(actor: DispatchActor, order: DispatchOrder, source: DispatchLocal, collectingAt?: number) {
   if (source.orderId !== order.id || !["delivery", "onsite_delivery"].includes(order.fulfillmentMode)) throw notVisible();
   const gaps: string[] = [], outbound = source.direction === "outbound";
   const place = outbound ? order.fulfillmentLocationId : order.returnLocationId ?? order.fulfillmentLocationId;
   const endpoint = (outbound ? order.startAt : order.effectiveEndAt ?? order.endAt).toISOString();
   if (order.status !== (outbound ? "READY_FOR_PICKUP" : "RENTING")) gaps.push(outbound ? "原订单尚不可装载" : "原订单当前不可上门回收");
-  const { occurrences, chosen, reservation } = serviceBasis(actor, order, source, gaps);
+  const serviceGaps: string[] = [];
+  const { occurrences, chosen, reservation } = serviceBasis(actor, order, source, serviceGaps, collectingAt);
+  gaps.push(...serviceGaps);
   if (chosen && chosen.serviceLocationId !== place) gaps.push("服务发生项地点与原交接地点不符");
-  const destination = address.safeParse(order.deliveryAddressSnapshot).data;
-  if (!destination) gaps.push("原配送目的地及联系人待核");
-  const { items, receivedIds } = allocatedGoods(order, outbound, gaps);
+  const destination = dispatchDestination(order, source, order.deliveryAddressSnapshot,
+    outbound ? order.fulfillmentLocationSnapshot : order.returnLocationSnapshot, order.categoryVersionId);
+  if (!destination) gaps.push(order.destinationKind === "tenant_location" ? "原据点、地址或联系人快照待核" : "原配送目的地及联系人待核");
+  const appointmentHash = dispatchAppointment(source, order.fulfillmentMode, order.fulfillmentLocationId, order.returnLocationId,
+    endpoint, destination, chosen);
+  const { items, receivedIds } = allocatedGoods(order, outbound, gaps, appointmentHash, collectingAt ?? Date.now());
   const period = dispatchPeriod(order);
   if (outbound && !period) gaps.push("原订单占用时段或周转缓冲待核");
-  // 原履约方式只有约定时点时保留单点。不得把整段租期当成任意可送达时段。
-  const windowStart = chosen?.scheduledStartAt ?? endpoint, windowEnd = chosen?.scheduledEndAt ?? endpoint;
+  // 只有原方式独立履约时才用订单约定单点。未选定或缺证的配送服务不能借用它作为服务窗。
+  const appointment = serviceGaps.length ? null : endpoint;
+  const windowStart = chosen?.scheduledStartAt ?? appointment, windowEnd = chosen?.scheduledEndAt ?? appointment;
   const sourceHash = requestFingerprint({ tenantId: actor.tenantId, workspaceId: actor.workspaceId, source, place, endpoint,
-    mode: order.fulfillmentMode, category: order.categoryCode, address: order.deliveryAddressSnapshot, service: chosen ?? null,
+    mode: order.fulfillmentMode, category: order.categoryCode, address: destination?.basis ?? order.deliveryAddressSnapshot, service: chosen ?? null,
     reservationId: reservation?.id, capacityId: reservation?.capacity.id, period, items, receivedIds, reservations: order.reservations,
     fulfillmentLocationId: order.fulfillmentLocationId, returnLocationId: order.returnLocationId ?? order.fulfillmentLocationId,
     allocations: order.allocations.map(({ asset: _currentAsset, ...allocation }) => allocation), status: order.status });
   const origin: DispatchOrigin = { source, sourceHash, status: order.status.toLowerCase(), windowStart, windowEnd,
     local: { locationId: place, mode: order.fulfillmentMode, categoryCode: order.categoryCode, appointmentAt: endpoint,
-      hasDestination: !!destination },
+      hasDestination: !!destination, destinationKind: order.destinationKind ?? destination?.kind },
     locationIds: [...new Set([order.fulfillmentLocationId, order.returnLocationId ?? order.fulfillmentLocationId])],
     items, occurrences, events: [], gaps: [...new Set(gaps)] };
-  const appointmentHash = dispatchAppointment(source, order.fulfillmentMode, order.fulfillmentLocationId, order.returnLocationId,
-    endpoint, order.deliveryAddressSnapshot, chosen);
   return { origin, destination, place, reservation, period, appointmentHash };
+}
+
+/** 出发前仍比较整单。现场交回时，服务开始、同单其他分配独立归还都可能改变整单摘要。
+ * 按本站当时选定的分配、领取原件、余量和容量行复核，不得换用同型号的另一笔领取。 */
+export function collectionBasis(order: DispatchOrder, goods: { allocationId: string; quantity: number }[],
+  appointmentHash: string, reservation: DispatchOrder["serviceReservations"][number] | undefined) {
+  const ids = new Set(goods.map(row => row.allocationId));
+  const allocations = order.allocations.filter(row => ids.has(row.id)).map(({ asset: _live, ...row }) => row);
+  return requestFingerprint({ appointmentHash, orderId: order.id, categoryVersionId: order.categoryVersionId,
+    goods, allocations, reservationId: reservation?.id, capacityId: reservation?.capacity.id });
+}
+
+/** 沿承运登记、客户签收和仓库验收的原上传场景核对。只观察已获权原单的绑定，文件及下载权限留在原入口。 */
+async function carrierProofs(tx: DispatchTx, actor: DispatchActor, orderId: string,
+  events: { id: string; type: string; evidenceFileAssetIds: unknown }[]) {
+  const verified = new Set<string>();
+  const proof = z.array(id).min(1);
+  // 原单每类里程碑至多一次。重复或缺失时保留此前可核的原件，不从冲突记录中选一条。
+  const entries: { event: typeof events[number]; ids: string[] }[] = [];
+  for (const type of RENTAL_CARRIER_SHIPMENT_EVENT_TYPES) {
+    const matches = events.filter(event => event.type === type);
+    if (matches.length !== 1) break;
+    const ids = proof.safeParse(matches[0].evidenceFileAssetIds).data;
+    if (!ids || new Set(ids).size !== ids.length) break;
+    entries.push({ event: matches[0], ids });
+  }
+  const ids = [...new Set(entries.flatMap(entry => entry.ids))];
+  // 原承运登记允许同一里程碑关联多份凭证。分批限制查询参数，逐份核完整集合。
+  const scenes = new Map<string, string>();
+  for (let start = 0; start < ids.length; start += 500) {
+    const files = await tx.fileAsset.findMany({ where: { tenantId: actor.tenantId, businessModule: "rental-core",
+      businessType: "rental_order", businessId: orderId, id: { in: ids.slice(start, start + 500) }, status: "active",
+      metadata: { path: ["workspaceId"], equals: actor.workspaceId },
+      AND: [
+        { OR: [{ mimeType: { startsWith: "image/" } }, { mimeType: "application/pdf" }] },
+        { OR: [{ uploadScene: { in: ["carrier-shipment-evidence", "pickup-evidence", "return-evidence"] } },
+          { uploadScene: "handover-signature", metadata: { path: ["handoverStage"], equals: "pickup" } }] }
+      ] }, select: { id: true, uploadScene: true } });
+    for (const file of files) scenes.set(file.id, file.uploadScene);
+  }
+  for (const { event, ids } of entries) {
+    const valid = ids.every(fileId => {
+      const scene = scenes.get(fileId);
+      return scene === "carrier-shipment-evidence"
+        || event.type === "customer_signed" && (scene === "pickup-evidence" || scene === "handover-signature")
+        || event.type === "warehouse_received" && scene === "return-evidence";
+    });
+    if (!valid) break;
+    verified.add(event.id);
+  }
+  return verified;
 }
 
 export async function readDispatchOrigin(tx: DispatchTx, actor: DispatchActor, services: DispatchServices, source: DispatchSource): Promise<DispatchOrigin> {
@@ -277,8 +732,10 @@ export async function readDispatchOrigin(tx: DispatchTx, actor: DispatchActor, s
     const asset = await tx.rentalAsset.findFirst({ where: { tenantId, workspaceId, id: source.assetId,
       AND: [await visibility.assetWhere(source.assetId)] }, select: { id: true } });
     if (!asset) throw notVisible();
+    const sites = actor.locations ? sql`AND ${JSON.stringify(actor.locations)}::jsonb ? (t.body->>'fromLocationId')
+      AND ${JSON.stringify(actor.locations)}::jsonb ? (t.body->>'toLocationId')` : empty;
     const [row] = await tx.$queryRaw<AssetTransferRow[]>(sql`SELECT t.*, ${transferEvidence} AS linked FROM rental_asset_transfers t
-      WHERE t."tenantId"=${tenantId} AND t."workspaceId"=${workspaceId} AND t."assetId"=${asset.id} AND t.id=${source.transferId}`);
+      WHERE t."tenantId"=${tenantId} AND t."workspaceId"=${workspaceId} AND t."assetId"=${asset.id} AND t.id=${source.transferId} ${sites}`);
     if (!row) throw notVisible();
     const transfer = decodeAssetTransfer(row);
     actor.site(transfer.fromLocationId); actor.site(transfer.toLocationId);
@@ -294,36 +751,49 @@ export async function readDispatchOrigin(tx: DispatchTx, actor: DispatchActor, s
       items: [], occurrences: [], events, gaps: [] };
   }
   if (source.kind === "local") {
-    const orders = await dispatchOrders(tx, actor, [source.orderId]);
+    const orders = await dispatchOrders(tx, actor, [source]);
     return localDispatchOrigin(actor, orders.get(source.orderId)!, source).origin;
   }
   if (!actor.allowed("rental-os:order:view")) throw notVisible();
   const order = await tx.rentalOrder.findFirst({ where: { id: source.orderId, tenantId, workspaceId, fulfillmentMode: "carrier_shipping",
     AND: [actor.orderWhere] }, select: { status: true, fulfillmentLocationId: true, returnLocationId: true, actualRentalStartAt: true,
-      carrierShipmentEvents: { where: { tenantId, workspaceId }, orderBy: [{ occurredAt: "asc" }, { id: "asc" }],
+      carrierShipmentEvents: { where: { tenantId, workspaceId }, orderBy: [{ occurredAt: "asc" }, { createdAt: "asc" }, { id: "asc" }],
         select: { id: true, orderId: true, type: true, occurredAt: true, evidenceFileAssetIds: true, trackingNumber: true, carrierName: true } } } });
   if (!order) throw notVisible();
   const locationIds = [...new Set([order.fulfillmentLocationId, order.returnLocationId ?? order.fulfillmentLocationId])];
   locationIds.forEach(actor.site);
+  const proofs = await carrierProofs(tx, actor, source.orderId, order.carrierShipmentEvents);
   const rows = order.carrierShipmentEvents.map(row => ({ ...row, hasEvidence: !!row.trackingNumber.trim() && !!row.carrierName.trim()
-    && z.array(id).min(1).max(50).safeParse(row.evidenceFileAssetIds).success }));
-  const stage = shipmentBillingStage(rows, order.actualRentalStartAt?.toISOString());
+    && proofs.has(row.id) }));
+  // 同毫秒交接按原业务顺序核准。后续交寄或回仓缺证时，前序已核的签收仍可回查，整单状态留待核。
+  const actualStart = order.actualRentalStartAt?.toISOString(), observedAt = Date.now();
+  const confirmed: typeof rows = [];
+  for (const type of RENTAL_CARRIER_SHIPMENT_EVENT_TYPES) {
+    const row = rows.find(item => item.type === type && item.hasEvidence);
+    if (!row || row.occurredAt.getTime() > observedAt) break;
+    const previous = confirmed.at(-1);
+    if ((type === "customer_signed" || type === "warehouse_received")
+      && (row.trackingNumber !== previous?.trackingNumber || row.carrierName !== previous.carrierName)) break;
+    if (type === "outbound_dispatched") {
+      if (order.actualRentalStartAt && row.occurredAt > order.actualRentalStartAt) break;
+    } else if (!shipmentBillingStage([...confirmed, row], actualStart)) break;
+    confirmed.push(row);
+  }
+  const stage = confirmed.length === rows.length ? shipmentBillingStage(rows, actualStart) : undefined;
   const parcels: NonNullable<DispatchOrigin["carrier"]>["parcels"] = [];
   for (const row of rows) {
+    if (!RENTAL_CARRIER_SHIPMENT_EVENT_TYPES.some(type => type === row.type)) continue;
     const direction = row.type === "customer_handoff" || row.type === "warehouse_received" ? "collection" : "outbound";
     const parcel = parcels.find(item => item.direction === direction && item.trackingNumber === row.trackingNumber
       && item.carrierName === row.carrierName);
     if (parcel) parcel.eventIds.push(row.id);
     else parcels.push({ direction, trackingNumber: row.trackingNumber, carrierName: row.carrierName, eventIds: [row.id] });
   }
-  const verified = !!stage && new Set(parcels.map(item => item.direction)).size === parcels.length
-    && rows.length <= RENTAL_CARRIER_SHIPMENT_EVENT_TYPES.length && rows.every(row => row.hasEvidence
-    && RENTAL_CARRIER_SHIPMENT_EVENT_TYPES.some(type => type === row.type) && row.occurredAt.getTime() <= Date.now());
   return { source, sourceHash: requestFingerprint({ tenantId, workspaceId, source, locationIds, orderStatus: order.status,
-    actualStart: order.actualRentalStartAt?.toISOString(),
+    actualStart,
     rows: rows.map(row => ({ ...row, occurredAt: row.occurredAt.toISOString() })) }), locationIds,
     carrier: { orderStatus: order.status.toLowerCase(), parcels },
-    status: verified ? stage! : "unknown", windowStart: null, windowEnd: null, occurrences: [], items: [],
-    events: rows.map(row => ({ id: row.id, type: row.type, occurredAt: row.occurredAt.toISOString(), verified })),
-    gaps: verified ? [] : ["原承运单、里程碑或凭证不完整，请核对原单"] };
+    status: stage ?? "unknown", windowStart: null, windowEnd: null, occurrences: [], items: [],
+    events: rows.map(row => ({ id: row.id, type: row.type, occurredAt: row.occurredAt.toISOString(), verified: confirmed.includes(row) })),
+    gaps: stage ? [] : ["原承运单、里程碑或凭证不完整，请核对原单"] };
 }

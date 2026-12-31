@@ -153,6 +153,11 @@ export function waitSelectionHash(input: WaitlistMatchInput, observationId: stri
   return hash(["waitlist-selection-1", input, observationId, candidate, quoteId, originalInputHash]);
 }
 type TradeReference = Pick<WaitConversionSelection, "customerId" | "intentId" | "quoteId" | "quoteOperationId" | "orderId" | "orderOperationId">;
+// 首次提交和已落账的转单收据使用同一形状。关联待补只影响读回投影，不是另一种落账结果。
+function committedOrder(operationId: string, orderId: string, intentId: string | null, revision: number | null): WaitlistReceipt {
+  return { state: "committed", action: "order", operationId, orderId,
+    ...(intentId && revision ? { intentId, revision: revision + 1, status: "converted" as const } : {}) };
+}
 /** 原号、补关联与统计按同一条件验本人收据。仅核来源，读取报价仍须调用者另验当前读权。
  * 转单收据可在原事务中尚未写入，也可在断线时缺失。若存在，必须指向原消费号，不能以待修复的选择投影作证。 */
 async function tradeEvidence(tx: WaitTx, scope: WaitScope, batch: readonly TradeReference[]) {
@@ -160,7 +165,7 @@ async function tradeEvidence(tx: WaitTx, scope: WaitScope, batch: readonly Trade
     quoteId: string; candidateId: string; revision: number | null; observedAt: Date; demand: unknown;
     demandKey: string; locationId: string; places: unknown; items: unknown;
     candidate: WaitlistCandidate; observationId: string; intentExpiresAt: string | null; selectionHash: string | null;
-    orderKey: string | null; quoteHash: string; orderHash: string | null; valid: boolean | null };
+    orderKey: string | null; quoteHash: string; orderHash: string | null; orderReceipt: unknown; valid: boolean | null };
   const proofs = new Map<string, Proof>();
   if (!batch.length) return proofs;
   const keys = batch.map(source => ({ quoteId: source.quoteId, orderId: source.orderId,
@@ -173,10 +178,10 @@ async function tradeEvidence(tx: WaitTx, scope: WaitScope, batch: readonly Trade
       CASE WHEN a.response ? 'selectionHash' THEN COALESCE(a.response->>'selectionHash','') END AS "selectionHash",
       CASE WHEN s."intentId" IS NULL THEN v.result->'demand' ELSE h.snapshot#>'{fields,demand}' END AS demand,
       q.request,q."originalOperationKey",q."originalInputHash",q."tenantId",
-      q."sourceSnapshot",q."serviceSnapshots",a."requestHash" AS "quoteHash",b."requestHash" AS "orderHash",
+      q."sourceSnapshot",q."serviceSnapshots",a."requestHash" AS "quoteHash",b."requestHash" AS "orderHash",b.response->'receipt' AS "orderReceipt",
       ${personalQuote} AND ${pricePreviewEvidence} AND a.status='succeeded' AND a."orderId" IS NULL AND a.response->>'tenantId'=s."tenantId" AND a.response->>'workspaceId'=s."workspaceId"
         AND a.response->>'actorId'=s."customerId" AND a.response->>'customerId'=s."customerId" AND a.response->>'requestHash'=a."requestHash"
-        AND a.response#>>'{receipt,state}'='committed' AND a.response#>>'{receipt,action}'='quote'
+        AND a.response->'locations'=v.places AND a.response#>>'{receipt,state}'='committed' AND a.response#>>'{receipt,action}'='quote'
         AND a.response#>>'{receipt,operationId}'=s."quoteOperationId" AND a.response#>>'{receipt,quote,quoteId}'=q.id
         AND a.response#>>'{receipt,intentId}' IS NOT DISTINCT FROM s."intentId"
         AND a.response#>>'{receipt,revision}' IS NOT DISTINCT FROM s.revision::text
@@ -189,10 +194,8 @@ async function tradeEvidence(tx: WaitTx, scope: WaitScope, batch: readonly Trade
         AND (b.id IS NULL OR (b.status='succeeded' AND b."orderId" IS NULL AND b.response->>'tenantId'=s."tenantId"
           AND b.response->>'workspaceId'=s."workspaceId" AND b.response->>'actorId'=s."customerId"
           AND b.response->>'customerId'=s."customerId" AND b.response->>'requestHash'=b."requestHash"
-          AND b.response#>>'{receipt,operationId}'=s."orderOperationId" AND b.response#>>'{receipt,action}'='order'
-          AND b.response#>>'{receipt,state}'='committed' AND b.response#>>'{receipt,orderId}'=k."orderId"
-          AND b.response#>>'{receipt,intentId}' IS NOT DISTINCT FROM s."intentId"
-          AND b.response#>>'{receipt,revision}' IS NOT DISTINCT FROM (s.revision+1)::text)) AS valid
+          AND b.response->'locations'=CASE WHEN s."intentId" IS NULL THEN jsonb_build_array(q.request->>'fulfillmentLocationId')
+            ELSE v.places END)) AS valid
       FROM jsonb_to_recordset(CAST(${JSON.stringify(keys)} AS JSONB))
         k("quoteId" text,"quoteKey" text,"orderKey" text,"orderId" text,"customerId" text,"intentId" text)
       JOIN rental_waitlist_selections s ON s."quoteId"=k."quoteId" AND s."tenantId"=${scope.tenantId} AND s."workspaceId"=${scope.workspaceId}
@@ -242,8 +245,9 @@ async function tradeEvidence(tx: WaitTx, scope: WaitScope, batch: readonly Trade
     if (row.quoteHash !== hash({ action: "quote", input: { operationId: quoteOperationId, source,
       candidateId: row.candidateId, observedAt: row.observedAt.toISOString(), confirmed: true } })) continue;
     if (orderId && (!orderOperationId || row.orderKey !== tradeKey(scope, customerId, orderOperationId)
-      || row.orderHash !== null && row.orderHash !== hash({ action: "order", input: {
-        operationId: orderOperationId, quoteId, quoteOperationId, confirmed: true } }))) continue;
+      || row.orderHash !== null && (row.orderHash !== hash({ action: "order", input: {
+        operationId: orderOperationId, quoteId, quoteOperationId, confirmed: true } })
+        || hash(row.orderReceipt) !== hash(committedOrder(orderOperationId, orderId, intentId, row.revision))))) continue;
     proofs.set(quoteId, row);
   }
   return proofs;
@@ -370,6 +374,10 @@ export const waitIntentSource = sql`LEFT JOIN rental_waitlist_intents i ON i."te
 const originalQueue = sql`i."demandKey"=v."demandKey" AND i.fields=source_revision.snapshot->'fields'
   AND i.places=v.places AND i.items=v.items AND i."locationId"=v."locationId"
   AND source_revision.snapshot->>'intentId'=i.id AND source_revision.snapshot->'revision'=to_jsonb(s.revision)
+  AND source_revision.snapshot->>'source'=i.source AND source_revision.snapshot->'reserved'='false'::jsonb
+  AND source_revision.snapshot->>'createdAt'=to_char(i."createdAt",'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
+  AND source_revision.snapshot->>'updatedAt'=to_char(source_revision."occurredAt",'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
+  AND i."createdAt"<=i."queuedAt" AND i."queuedAt"<=source_revision."occurredAt"
   AND source_revision.snapshot->>'queuedAt'=to_char(i."queuedAt",'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
   AND source_revision.snapshot->>'expiresAt'=to_char(i."expiresAt",'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')`;
 const currentOrderIntent = sql`${originalQueue} AND (
@@ -381,9 +389,14 @@ export const waitIntentConverted = sql`${originalQueue} AND i."orderId"=s."order
   WHERE h."tenantId"=s."tenantId" AND h."workspaceId"=s."workspaceId" AND h."intentId"=s."intentId"
     AND h.revision=s.revision+1 AND h.action='order' AND h."operationId"=s."orderOperationId" AND h."actorId"=s."customerId"
     AND h.source IN ('personal','system') AND h."delegationId" IS NULL
-    AND h."occurredAt"=s."convertedAt" AND h.snapshot->>'status'='converted' AND h.snapshot->>'orderId'=s."orderId"
-    AND h.snapshot->>'intentId'=i.id AND h.snapshot->'revision'=to_jsonb(i.revision) AND h.snapshot->'fields'=i.fields
-    AND h.snapshot->'queuedAt'=source_revision.snapshot->'queuedAt' AND h.snapshot->'expiresAt'=source_revision.snapshot->'expiresAt')`;
+    AND h."occurredAt"=s."convertedAt"
+    -- 与补关联的 waitRevisionSnapshot 对齐。修订后的查货摘要可以更新，不能用登记时的摘要替代转单时的末次观察。
+    AND h.snapshot=(jsonb_build_object('intentId',i.id,'revision',i.revision,'status','converted','orderId',s."orderId",
+      'source',i.source,'reserved',false,'fields',i.fields,'items',i.items,'places',i.places,
+      'createdAt',source_revision.snapshot->'createdAt','queuedAt',source_revision.snapshot->'queuedAt',
+      'expiresAt',source_revision.snapshot->'expiresAt','updatedAt',to_char(h."occurredAt",'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'))
+      || CASE WHEN i.observation IS NULL OR i.observation='null'::jsonb THEN '{}'::jsonb
+        ELSE jsonb_build_object('lastObservation',i.observation) END))`;
 // 订单、选择和意向的唯一约束不能覆盖尚未写完的投影。当次选择没有意向，按原观察排除同源竞争。
 const unambiguousOrder = sql`NOT EXISTS (SELECT 1 FROM rental_waitlist_selections linked
     WHERE linked."tenantId"=s."tenantId" AND linked."workspaceId"=s."workspaceId" AND linked."quoteId"<>s."quoteId"
@@ -472,8 +485,7 @@ export async function waitOrderProof(tx: WaitTx, scope: WaitScope, customerId: s
   const { quoteId, quoteOperationId, intentId, revision, orderId, createdAt, key } = proof;
   const expected = { action: "order", input: { operationId, quoteId, quoteOperationId, confirmed: true } };
   if (request !== undefined && hash(request) !== hash(expected)) throw new ConflictException("原建单或原报价依据不符");
-  const receipt: WaitlistReceipt = { state: "committed", action: "order", operationId, orderId,
-    ...(intentId && revision ? { intentId, revision: revision + 1, status: "converted" } : {}) };
+  const receipt = committedOrder(operationId, orderId, intentId, revision);
   // 参加者在同一事务内先核原单、后写关联与收据。独立回读只报告已提交事实，不能预报下一修订。
   const observedReceipt: WaitlistReceipt = proof.linked ? receipt : { state: "committed", action: "order", operationId, orderId,
     ...(intentId ? { intentId } : {}), associationPending: true };

@@ -5384,9 +5384,8 @@ export class RentalBusinessService<TTransaction extends RentalBusinessRuntimeTra
     }
   }
 
-  /** 人工核对和到期轮询可能读到同一版，较早落库的 pending/unknown 不能丢掉已返回的终态。
-   * 只在同一候补机会、同一次运输的原件仍一致时，沿新读到的版本再做一次本地 CAS。
-   * 不重查服务商、不重新认领，也不覆盖相反终态或用于普通交易短信的其他派发批次。 */
+  /** 人工核对和轮询可并发。原仓储在同一个事务核候补运输原件并收敛终态；
+   * 只有未提供原件摘要的旧适配器才沿原版本回读一次。不重查服务商或重新认领。 */
   private async recordDeliveryReceipt(tenantId: string, original: RentalNotificationDeliveryRecord,
     queried: Awaited<ReturnType<RentalBusinessNotifications["queryNotificationDelivery"]>>) {
     const { log, observation } = original;
@@ -5397,7 +5396,7 @@ export class RentalBusinessService<TTransaction extends RentalBusinessRuntimeTra
       nextAttemptAt: null, releaseLease: true
     });
     const saved = await save(observation);
-    if (saved || status === "delivery_pending" || log.businessObjectType !== "waitlist" || log.eventCode !== "waitlist.available"
+    if (saved || observation?.waitlistReceiptHash || status === "delivery_pending" || log.businessObjectType !== "waitlist" || log.eventCode !== "waitlist.available"
       || observation?.tenantId !== tenantId || observation.id !== log.id || !log.providerMessageId || !log.sentAt
       || !original.recipientEncrypted || !["sent", "delivery_pending", "delivery_uncertain"].includes(log.status)) return saved;
     const latest = await this.factStore.findNotificationDelivery(tenantId,log.id);

@@ -252,10 +252,6 @@ export async function waitOrderProgress(tx: WaitTx, actor: WaitActor, orderId: s
     result.evidenceComplete = false;
     for (const part of result.pickups) delete part.pendingReturnQuantity;
   }
-  if (result.cancelledAt) {
-    const cancellations = await readWaitCancellations(tx, actor, [{ orderId, customerId: actor.actorId, cancelledAt: new Date(result.cancelledAt) }]);
-    result.cancellation = cancellations.get(orderId) ?? "unknown";
-  }
   return result;
 }
 
@@ -284,7 +280,7 @@ async function consumedStock(tx:WaitTx,{tenantId,workspaceId}:WaitScope,orderId:
 export async function orderHandovers(tx:WaitTx,{ tenantId, workspaceId }:WaitScope,customerId:string,orderId:string,
   orderKey:string, observedAt?:Date):Promise<WaitlistOrderProgress> {
   const order = await tx.rentalOrder.findFirst({ where: { id: orderId, tenantId, workspaceId, customerId }, select: {
-    orderNo: true, status: true, startAt: true, endAt: true, effectiveEndAt: true, fulfillmentMode: true, createdAt: true,
+    orderNo: true, status: true, startAt: true, endAt: true, effectiveEndAt: true, fulfillmentMode: true, createdAt: true, updatedAt: true,
     quoteId: true, serviceSnapshots: true,
     actualRentalStartAt: true, carrierRentalDueAt: true, cancelledAt: true, completedAt: true,
     allocations: { take: limit + 1, orderBy: { id: "asc" }, select: {
@@ -301,7 +297,8 @@ export async function orderHandovers(tx:WaitTx,{ tenantId, workspaceId }:WaitSco
   const cutoff = clock.at.getTime();
   const bounded = order.allocations.length <= limit && order.stockDispositions.length <= limit && order.reservations.length <= limit;
   // 与原订单详情使用同一业务状态；Prisma 枚举名不是客户端用来核对快照的状态值。
-  const result: WaitlistOrderProgress = { observedAt: clock.at.toISOString(), orderNo: order.orderNo, status: order.status.toLowerCase(),
+  const result: WaitlistOrderProgress = { observedAt: clock.at.toISOString(), orderUpdatedAt: order.updatedAt.toISOString(),
+    orderNo: order.orderNo, status: order.status.toLowerCase(),
     originalServices: await originalServices(tx, { tenantId, workspaceId }, customerId, orderId, orderKey, order, cutoff),
     startAt: order.startAt.toISOString(), endAt: order.endAt.toISOString(), effectiveEndAt: instant(order.effectiveEndAt),
     ...(order.fulfillmentMode === "carrier_shipping" ? { carrierRentalStartAt: instant(order.actualRentalStartAt),
@@ -309,6 +306,18 @@ export async function orderHandovers(tx:WaitTx,{ tenantId, workspaceId }:WaitSco
     cancelledAt: instant(order.cancelledAt), completedAt: instant(order.completedAt),
     pickups: [], returns: [], warehouseReceipts: [],
     evidenceComplete: bounded && order.allocations.length > 0 };
+  if (order.cancelledAt) {
+    // 未配货的超时撤单没有分配行。仅在原撤单也明确未分配、每一份预占均原样取消，
+    // 且没有实际收发记录时确认无交接；空数组或一个终态本身不能证明没领货。
+    const unassigned = bounded && !order.allocations.length && !order.stockDispositions.length && !order.completedAt
+      && order.reservations.length > 0 && order.reservations.every(r => r.status === "CANCELLED" && r.quantity > 0 && !r.releasedQuantity);
+    const evidence = order.cancelledAt <= clock.at && (await readWaitCancellations(tx, {tenantId,workspaceId}, [{
+      orderId,customerId,cancelledAt:order.cancelledAt,
+      reservations:unassigned ? order.reservations.map(r=>({...r,orderId,status:"cancelled" as const})) : undefined
+    }])).get(orderId);
+    result.cancellation = evidence ? evidence.reason : "unknown";
+    result.evidenceComplete = !!evidence && evidence.reason!=="unknown" && (result.evidenceComplete || evidence.beforeAllocation);
+  }
   // 分批拆分继承同一领取凭据，只列一次原领取。归还凭据则精确绑定本批拆出的数量。
   const pickups = new Map<string, { hash: string; allocated: number; value: WaitlistOrderProgress["pickups"][number] }>();
   const conflicted = new Set<string>();

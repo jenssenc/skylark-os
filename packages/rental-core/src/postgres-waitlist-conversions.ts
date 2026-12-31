@@ -101,29 +101,47 @@ function stage(link: Link) {
 }
 /** 只读调用方已核原单及截止内的撤单。单笔可自带操作键，不能猜键，也不能用取消文案代替原收据。
  * 先按单取至多两份原记录，再核内容。不先过滤坏收据，也不让重复收据放大整页成交行。 */
+type CancellationSource = { orderId: string; customerId: string; cancelledAt: Date;
+  // 只在原单详情核取货前撤单。明细分页不读取或返回分配及预占快照。
+  reservations?: Array<{id:string;orderId:string;orderLineId:string;itemGroupId:string;locationId:string;
+    quantity:number;releasedQuantity:number;status:"cancelled"}> };
 export async function readWaitCancellations(tx: WaitTx, { tenantId, workspaceId }: WaitScope,
-  orders: readonly { orderId: string; customerId: string; cancelledAt: Date }[]) {
-  const result = new Map<string, NonNullable<WaitlistConversion["cancellation"]>>();
+  orders: readonly CancellationSource[]) {
+  const result = new Map<string, {reason:NonNullable<WaitlistConversion["cancellation"]>;beforeAllocation:boolean}>();
   if (!orders.length) return result;
-  const originals = orders.map(({ orderId, customerId, cancelledAt }) => ({ orderId, customerId,
+  const originals = orders.map(({ orderId, customerId, cancelledAt, reservations }) => ({ orderId, customerId, reservations,
     cancelledAt: cancelledAt.toISOString(), expected: requestFingerprint({ orderId, reason: RENTAL_PENDING_PAYMENT_TIMEOUT_REASON }) }));
-  const rows = await tx.$queryRaw<Array<{ id: string; timeout: boolean; receipts: number; valid: boolean | null }>>(sql`
-    SELECT o.id,o."cancellationReason"=${RENTAL_PENDING_PAYMENT_TIMEOUT_REASON} AS timeout,
-      count(r.present)::integer AS receipts,bool_and(r.valid) AS valid
-    FROM jsonb_to_recordset(CAST(${JSON.stringify(originals)} AS JSONB)) AS k("orderId" text,"customerId" text,"cancelledAt" text,expected text)
+  const rows = await tx.$queryRaw<Array<{ id: string; timeout: boolean | null; receipts: number; valid: boolean | null;beforeAllocation:boolean|null }>>(sql`
+    SELECT o.id,bool_or(r.timeout) AS timeout,
+      count(r.present)::integer AS receipts,bool_and(r.valid) AS valid,bool_and(r.unassigned) AS "beforeAllocation"
+    FROM jsonb_to_recordset(CAST(${JSON.stringify(originals)} AS JSONB)) AS k("orderId" text,"customerId" text,"cancelledAt" text,expected text,reservations jsonb)
     JOIN rental_orders o ON o."tenantId"=${tenantId} AND o."workspaceId"=${workspaceId} AND o.id=k."orderId"
       AND o."customerId"=k."customerId" AND o.status IN ('cancelled','no_show') AND o."cancelledAt">=o."createdAt"
       AND to_char(o."cancelledAt",'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')=k."cancelledAt"
     LEFT JOIN LATERAL (
-      SELECT TRUE AS present,r.status='succeeded' AND r."requestHash"=k.expected AND r.response->>'id'=o.id
+      -- 客户和员工也能填写相同文案。只有原超时动作同时命中请求摘要和原单原因才归为超时。
+      SELECT TRUE AS present,r.action='order.expire_pending' AS timeout,r.status='succeeded' AND r.response->>'id'=o.id
         AND r.response->>'tenantId'=o."tenantId" AND r.response->>'customerId'=k."customerId" AND r.response->>'quoteId'=o."quoteId"
-        AND r.response->>'status'='cancelled' AND o.status='cancelled' AND r.response->>'cancelledAt'=k."cancelledAt"
-        AND r.response->>'cancellationReason'=o."cancellationReason" AS valid
+        AND r.response->>'status'=o.status::text AND r.response->>'cancelledAt'=k."cancelledAt"
+        AND r.response->>'cancellationReason'=o."cancellationReason" AND NULLIF(trim(o."cancellationReason"),'') IS NOT NULL
+        AND (r.action='order.confirm_no_show')=(o.status='no_show')
+        AND (r.action<>'order.expire_pending' OR r."requestHash"=k.expected AND o."cancellationReason"=${RENTAL_PENDING_PAYMENT_TIMEOUT_REASON}) AS valid,
+        CASE WHEN k.reservations IS NOT NULL AND jsonb_typeof(r.response->'reservations')='array' THEN
+          r.response->'allocations'='[]'::jsonb AND jsonb_array_length(r.response->'reservations')=jsonb_array_length(k.reservations)
+          AND r.response->'reservations' @> k.reservations AND o."actualRentalStartAt" IS NULL
+          AND NOT EXISTS (SELECT 1 FROM rental_inspection_records i WHERE i."tenantId"=o."tenantId" AND i."workspaceId"=o."workspaceId" AND i."orderId"=o.id)
+          AND NOT EXISTS (SELECT 1 FROM rental_carrier_shipment_events e WHERE e."tenantId"=o."tenantId" AND e."workspaceId"=o."workspaceId" AND e."orderId"=o.id)
+          AND NOT EXISTS (SELECT 1 FROM rental_order_idempotency_records h WHERE h."tenantId"=o."tenantId" AND h."workspaceId"=o."workspaceId"
+            AND h."orderId"=o.id AND h.action IN ('order.handover','order.inspection','order.partial-return','order.change.post-pickup-exchange'))
+        END AS unassigned
       FROM rental_order_idempotency_records r WHERE r."tenantId"=o."tenantId" AND r."workspaceId"=o."workspaceId"
-        AND r."orderId"=o.id AND r.action='order.expire_pending' LIMIT 2
-    ) r ON TRUE GROUP BY o.id,o."cancellationReason"`);
-  for (const row of rows) result.set(row.id, row.timeout && row.receipts === 1 && row.valid ? "payment_timeout"
-    : row.timeout || row.receipts ? "unknown" : "cancelled");
+        AND r."orderId"=o.id AND r.action IN ('order.expire_pending','order.cancel','order.confirm_no_show') LIMIT 2
+    ) r ON TRUE GROUP BY o.id`);
+  for (const row of rows) {
+    const valid=row.receipts===1 && row.valid===true;
+    result.set(row.id,{reason:!valid ? "unknown" : row.timeout ? "payment_timeout" : "cancelled",
+      beforeAllocation:valid && row.beforeAllocation===true});
+  }
   return result;
 }
 type Entry = Parameters<typeof assertQuoteReadAccess>[0] & {
@@ -183,7 +201,7 @@ export async function readWaitConversions(tx: WaitTx, actor: WaitActor, query: W
       if (link.cancelled) {
         if (!row.cancelledAt || row.cancelledAt < row.orderCreatedAt || row.cancelledAt > cutoff) throw changed();
         item.cancelledAt = row.cancelledAt.toISOString();
-        item.cancellation = cancellations.get(row.orderId) ?? "unknown";
+        item.cancellation = cancellations.get(row.orderId)?.reason ?? "unknown";
       }
     }
     data.items.push(item);

@@ -80,6 +80,8 @@ export interface RentalCycleRenewalPreview extends RentalCycleRenewalQuery {
 }
 export interface RentalCycleRenewal extends RentalCycleRenewalPreview {
   extensionId: string; confirmedAt: string; effectiveAt?: string;
+  /** 仅同一原单下一申请的原收据可证时提供。旧申请的受理结果和计价区间不变。 */
+  supersededAt?:string;
   status: "pending_payment" | "effective" | "cancelled" | "expired";
 }
 export interface RentalCycleIssueInput extends RentalCycleVersion {
@@ -198,7 +200,12 @@ export interface RentalCycleSettlement {
   closeout?: {
     payable:number; outstanding:number|null; excess:number|null; feeReviewPending:boolean|null;
     cancelledAt?:string; completedAt?:string;
+    /** 原整单归还进入待结的登记时刻。与分批实收、后续财务结算分别核对。 */
+    returnRecordedAt?:string;
     cancellation?:{fee:number; unperformedReduction:number};
+    /** 原整单提前归还的费用依据，不含换货、服务或承运重算。没有核减行不等于费用结清。 */
+    earlyReturn?:{status:"no_adjustment"|"pending"|"approved"|"rejected"|"direct";
+      suggestedAmount?:number|null;maximumAmount?:number;reduction?:number;recordedAt?:string}|null;
     /** 逐项核对原单。null 表示缺原件；已进入而未出账的期次只是核对入口，不授予新出账权。 */
     checks?: {
       unbilledPeriods:number[]|null;
@@ -228,6 +235,10 @@ export interface RentalCycleSettlement {
 /** 时段经过不代表已经交付。变更的原费用差额和资金实退分开列示。 */
 export interface RentalCycleProgress {
   effectiveEndAt:string;
+  /** 另有原单续租待生效，或待补款与协议申请未能一一对应。不得以此延长账期。 */
+  orderRenewalPending?:boolean;
+  /** 爽约核对后沿原订单恢复领取的时刻，不是领取或新租期。 */
+  pickupResumedAt?:string[];
   /** 原服务逐次列出，不按账期复制，不从预定时段推断已完成。 */
   originalServices?: RentalOriginalServiceProgress;
   /** 已核的原检查读数。仅在两个读数落在同一账期时标注该期；跨期绝不平均分摊。
@@ -236,8 +247,17 @@ export interface RentalCycleProgress {
     intervals:Array<{orderLineId:string;itemGroupId:string;fieldCode:string;unit:string;
       startAt:string;endAt:string;baseline:number;current:number;delta:number;corrected:boolean;sequence?:number}>};
   periods:Array<{sequence:number; startAt:string; endAt:string; phase:"future"|"current"|"elapsed";
+    /** 相对原整单结束登记。保留提前出账的原件，截短和停止均不自动冲账。 */
+    termination?:"cut_short"|"stopped";
     issue:"issued"|"scheduled"|"due"|"review";billId?:string}>;
+  /** 按原领取拆分的实物持有段，不是应收或库存释放依据。整单只记归还登记时刻，不能反推客户交回时刻。 */
+  possession?:Array<{orderLineId:string;itemGroupId:string;quantity:number;from:string;
+    outcome:"in_use"|"exchanged"|"partial_return"|"return_recorded";until?:string;receivedAt?:string;
+    firstPeriod?:number;lastPeriod?:number}>;
   changes:Array<{changeId:string;sequence:number;type:"partial_line_cancel"|"service_cancel"|"post_pickup_exchange";
+    /** 仅原单财务可见。原换货申请负差不代表已退，实际核准的差额还须核对原费用行。 */
+    exchangeAdjustment?:{status:"awaiting_review"|"not_posted"|"unresolved"}
+      | {status:"posted";rentalDelta:number;serviceDelta:number;totalDelta:number;recordedAt:string};
     /** 仅原变更与两侧交接、实物入库一致时附带。旧件缺证时不从当前订单行反推。 */
     exchange?:{orderLineId:string;returnedItemGroupId:string;replacementItemGroupId:string;quantity:number;receivedAt:string};
     appliedAt:string;amounts?:{additional:number;refund:number;depositDelta:number;preauthorizationDelta:number}}>;

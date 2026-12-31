@@ -7,7 +7,7 @@ export function cycleRenewalEnd(view?: RentalCycleAgreement) {
     || (view.orderStatus !== "ready_for_pickup" && view.orderStatus !== "renting")
     || !Array.isArray(view.renewals) || view.review && view.review !== "allocation_pending" || view.funding?.pending !== false) return;
   const progress = view.progress;
-  if (!progress?.changesComplete || !progress.handovers.evidenceComplete
+  if (!progress?.changesComplete || !progress.handovers.evidenceComplete || progress.orderRenewalPending
     || progress.changes.some(change => change.type === "partial_line_cancel")) return;
   // 每次已核换货也有一笔换出交回。不能把换出件当成部分退租，或把不完整的换货当成已替换。
   const exchanges = progress.changes.filter(change => change.type === "post_pickup_exchange");
@@ -19,7 +19,7 @@ export function cycleRenewalEnd(view?: RentalCycleAgreement) {
       && Date.parse(row.newEndAt) > Date.parse(end)) end = row.newEndAt;
     else if (row.status !== "cancelled" && row.status !== "expired") return;
   }
-  return progress.effectiveEndAt === end ? end : undefined;
+  return progress.effectiveEndAt === end && Date.parse(end) > Date.parse(view.observedAt) ? end : undefined;
 }
 
 type Section = { title: string; lines: string[] };
@@ -43,11 +43,22 @@ export function cycleFulfillment(view: RentalCycleAgreement, at: (time: string) 
   const closeout = money && view.funding ? view.settlement?.closeout : undefined;
   if (closeout) {
     const checks = closeout.checks;
+    const early = closeout.earlyReturn;
+    const decision = { no_adjustment: label("原单未记核减", "No reduction recorded"), pending: label("待审核", "Pending review"),
+      approved: label("已核准", "Approved"), rejected:label("未核准", "Rejected"), direct:label("直接核减", "Direct reduction") };
+    if (early !== undefined && money) section(label("整单提前归还费用", "Early return charges"), early ? [
+      line(decision[early.status] ?? missing, early.recordedAt && at(early.recordedAt)),
+      ...(early.suggestedAmount !== undefined ? [line(label("建议核减", "Proposed reduction"),
+        early.suggestedAmount === null ? missing : money(early.suggestedAmount))] : []),
+      ...(early.maximumAmount !== undefined ? [line(label("核减上限", "Reduction limit"), money(early.maximumAmount))] : []),
+      ...(early.reduction !== undefined ? [line(label("原费用核减（实退另核）", "Reduction (verify refunds separately)"), money(early.reduction))] : [])
+    ] : [missing]);
     const pending = (value?: boolean | null) => value == null ? missing : value ? label("有", "Yes") : label("无", "None");
     const unbilled = checks?.unbilledPeriods;
     section(label("结束时待办", "Closing checklist"), [
       ...(closeout.cancelledAt ? [line(label("订单取消", "Cancelled"), at(closeout.cancelledAt))] : []),
-      ...(closeout.completedAt ? [line(label("履约结束", "Fulfillment ended"), at(closeout.completedAt))] : []),
+      ...(closeout.returnRecordedAt ? [line(label("整单归还登记", "Full return recorded"), at(closeout.returnRecordedAt))] : []),
+      ...(closeout.completedAt ? [line(label("订单结算", "Order settled"), at(closeout.completedAt))] : []),
       line(label("待归还实物", "Items to return"), pending(checks?.returnsPending)),
       line(label("原服务待执行", "Outstanding services"), pending(checks?.originalServicesPending)),
       line(label("已进入但未出账", "Started periods without bills"), unbilled == null ? missing
@@ -60,10 +71,20 @@ export function cycleFulfillment(view: RentalCycleAgreement, at: (time: string) 
     due: label("待出账", "Ready to bill"), review: label("出账待核", "Billing under review") };
   section(label("当前租期与出账", "Current term and billing"), [
     line(label("约定结束", "Agreed end"), at(progress.effectiveEndAt)),
-    ...progress.periods.map(row => line(period(row.sequence), at(row.startAt) + " – " + at(row.endAt), phase[row.phase] ?? missing,
-      issue[row.issue] ?? missing))
+    ...(view.renewals ?? []).flatMap(r => r.status === "cancelled" && r.supersededAt
+      ? [line(label("原续约申请已被替换", "Renewal request replaced"), at(r.confirmedAt), "→", at(r.supersededAt))] : []),
+    ...(progress.orderRenewalPending ? [label("原订单有待核续租，请先查原申请。", "Check the pending renewal on the original order first.")] : []),
+    ...progress.periods.map(row => line(period(row.sequence), at(row.startAt) + " – " + at(row.endAt),
+      row.termination === "stopped" ? label("履约结束，停止新出账", "Rental ended; no new billing") : row.termination === "cut_short"
+        ? label("期内结束，费用按原单核对", "Ended during this period; check the order charges") : phase[row.phase] ?? missing,
+      row.termination === "stopped" && row.issue !== "issued" ? undefined : issue[row.issue] ?? missing))
   ]);
   const complete = handovers.evidenceComplete && changesComplete;
+  const outcome = { in_use: label("仍在租", "In use"), exchanged: label("换出", "Exchanged"),
+    partial_return: label("分批交回", "Returned in part"), return_recorded: label("整单归还登记", "Full return recorded") };
+  section(label("实物使用区间", "Item possession"), (progress.possession ?? []).map(row =>
+    line(row.orderLineId, qty(row.itemGroupId,row.quantity), at(row.from) + (row.until ? " – " + at(row.until) : ""), outcome[row.outcome],
+      row.firstPeriod && (row.firstPeriod === row.lastPeriod ? period(row.firstPeriod) : line(period(row.firstPeriod),row.lastPeriod && period(row.lastPeriod))))));
   section(label("实物交接", "Item handovers"), [
     ...(!complete ? [label("交接依据不完整，待还数量待核实", "Incomplete handover records. Outstanding quantities need verification.")] : []),
     ...handovers.pickups.map(row => line(label("领取", "Collected"), at(row.pickedUpAt), row.orderLineId, qty(row.itemGroupId, row.quantity),
@@ -75,6 +96,7 @@ export function cycleFulfillment(view: RentalCycleAgreement, at: (time: string) 
   const change = { partial_line_cancel: label("部分取消", "Partial cancellation"), service_cancel: label("服务核减", "Service reduction"),
     post_pickup_exchange: label("领取后换货", "Exchange after pickup") };
   section(label("原订单变更", "Order changes"), [
+    ...(progress.pickupResumedAt ?? []).map(time=>line(label("恢复领取资格", "Pickup reinstated"),at(time))),
     ...(!changesComplete ? [label("原变更依据待核实", "Order change records need verification")] : []),
     ...((view.orderStatus === "ready_for_pickup" || view.orderStatus === "renting") && changes.some(row => row.type === "partial_line_cancel")
       ? [label("取货前已取消部分商品，续约前请与门店核对剩余商品和租金。",
@@ -83,6 +105,16 @@ export function cycleFulfillment(view: RentalCycleAgreement, at: (time: string) 
       row.exchange.returnedItemGroupId + " → " + qty(row.exchange.replacementItemGroupId, row.exchange.quantity),
       label("换出件入库 ", "Returned item received ") + at(row.exchange.receivedAt))))
   ]);
+  if (money && view.funding) section(label("换货原费用", "Exchange charges"), changes.flatMap(row=>{
+    if (row.type!=="post_pickup_exchange") return [];
+    const fee=row.exchangeAdjustment;
+    return [line(at(row.appliedAt),row.exchange?.orderLineId,
+      fee?.status==="posted" ? line(label("入账", "Posted"),at(fee.recordedAt),
+        label("租金差额", "Rent change"),money(fee.rentalDelta),label("服务差额", "Service change"),money(fee.serviceDelta),
+        label("费用净变化（收退另核）", "Net change (verify payments separately)"),money(fee.totalDelta))
+        : fee?.status==="awaiting_review" ? label("换货差额待审核", "Exchange difference under review")
+        : fee?.status==="not_posted" ? label("未核减费用", "No reduction posted") : missing)];
+  }));
   const execution = { not_started: label("未开始", "Not started"), in_progress: label("执行中", "In progress"),
     completed: label("已完成", "Completed"), cancelled: label("已取消", "Cancelled"), failed: label("执行失败", "Failed"), no_show: label("未到场", "No show") };
   section(label("原报价服务", "Services on the quote"), [

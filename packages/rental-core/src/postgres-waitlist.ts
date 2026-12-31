@@ -158,7 +158,7 @@ function grantHash(row: GrantEvidence, action: "delegate" | "revoke") {
 interface Recorded extends WaitScope {
   actorId: string; customerId?: string; locations: string[]; delegationId?: string; requestHash: string; receipt: WaitlistReceipt | WaitlistRejection;
   grantHash?: string; selectionHash?: string;
-  opened?: { opportunityId: string; logId: string };
+  opened?: { opportunityId: string; logId: string; checkedAt?: string };
   notification?: WaitNotifyBinding;
 }
 /** 作业只核这条任务是否属于已确认的原名单。原收据不替代当前批准人、客户、同意与渠道复核，
@@ -369,11 +369,17 @@ export class WaitStore {
     if (!["register", "revise", "pause", "resume", "cancel", "delegate", "revoke", "notify", "open", "quote", "order"].includes(action)) return undefined;
     if (["register", "revise", "pause", "resume", "cancel"].includes(action)) {
       const { intentId, revision, status, expiresAt, reserved, duplicate } = record.receipt;
-      if (!intentId || !revision || !status || !record.customerId || (duplicate && action !== "register")) return undefined;
+      const expected = action === "cancel" ? "cancelled" : action === "pause" ? "paused" : "active";
+      const keepsPause = (action === "revise" || duplicate === true) && status === "paused";
+      if (!intentId || !revision || !Number.isSafeInteger(revision) || revision < 1 || !record.customerId
+        || duplicate !== undefined && (duplicate !== true || action !== "register")
+        || status !== expected && !keepsPause || action === "register" && !duplicate && revision !== 1) return undefined;
       // 等价登记仅复用已有修订，不会为第二个操作号另写修订。旧格式收据没有截止字段，仍按原字节回放。
       const [history] = await tx.$queryRaw<{ expiresAt: string }[]>(sql`SELECT snapshot->>'expiresAt' AS "expiresAt"
         FROM rental_waitlist_revisions WHERE "tenantId"=${actor.tenantId} AND "workspaceId"=${actor.workspaceId}
           AND "intentId"=${intentId} AND revision=${revision} AND snapshot->>'status'=${status}
+          AND snapshot->>'intentId'="intentId" AND snapshot->'revision'=to_jsonb(revision)
+          AND snapshot->'reserved'='false'::jsonb AND snapshot->>'updatedAt'=to_char("occurredAt",'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
           AND snapshot->'places'=CAST(${JSON.stringify(record.locations)} AS JSONB)
           ${duplicate ? sql`` : sql`AND "operationId"=${operationId} AND "actorId"=${actor.actorId} AND action=${action}
             AND source=${actor.client ? "personal" : "delegated"} AND "delegationId" IS NOT DISTINCT FROM ${record.delegationId ?? null}::text`}`);
@@ -403,14 +409,31 @@ export class WaitStore {
     // 新收据在内部保留原消息引用，不向客户透出通知任务号。旧收据仍只回放原有意向定位。
     if (action === "open" && !record.receipt.intentId) return undefined;
     if (action === "open" && record.opened !== undefined) {
-      if (!record.receipt.intentId || !record.opened?.opportunityId || !record.opened.logId) return undefined;
-      const [opened] = await tx.$queryRaw<{ id: string }[]>(sql`SELECT p.id FROM rental_waitlist_opportunities p
+      const { intentId, revision, status } = record.receipt;
+      if (!intentId || !revision || !Number.isSafeInteger(revision) || revision<1 || !status
+        || !record.opened?.opportunityId || !record.opened.logId) return undefined;
+      // 消息保留发信修订，打开动作则回放本人当时实际看到的修订。首次打开时间不代表之后每次查看的时点。
+      const { checkedAt } = record.opened;
+      const at = checkedAt === undefined ? undefined : new Date(checkedAt);
+      if (at && (!Number.isFinite(at.getTime()) || at.toISOString() !== checkedAt)) return undefined;
+      const [opened] = await tx.$queryRaw<{ status: string; expiresAt: string; first: Date; at: Date }[]>(sql`
+        SELECT r.snapshot->>'status' AS status,r.snapshot->>'expiresAt' AS "expiresAt",p."openedAt" AS first,r."occurredAt" AS at
+        FROM rental_waitlist_opportunities p
         JOIN rental_notification_logs l ON ${waitNoticeSource}
         JOIN rental_waitlist_observations o ON ${waitNoticeObservation}
+        JOIN rental_waitlist_revisions r ON r."tenantId"=p."tenantId" AND r."workspaceId"=p."workspaceId"
+          AND r."intentId"=p."intentId" AND r.revision=${revision} AND r.revision>=p.revision
+          AND r.snapshot->>'intentId'=r."intentId" AND r.snapshot->'revision'=to_jsonb(r.revision)
+          AND r.snapshot->'places'=CAST(${JSON.stringify(record.locations)} AS JSONB)
         WHERE p."tenantId"=${actor.tenantId} AND p."workspaceId"=${actor.workspaceId} AND p."customerId"=${actor.actorId}
-          AND p."intentId"=${record.receipt.intentId} AND p.id=${record.opened.opportunityId} AND l.id=${record.opened.logId}
+          AND p."intentId"=${intentId} AND p.id=${record.opened.opportunityId} AND l.id=${record.opened.logId}
           AND ${waitDispatchEvidence} AND p."openedAt">=p."dispatchedAt"`);
-      if (!opened) return undefined;
+      if (!opened || !Number.isFinite(Date.parse(opened.expiresAt))) return undefined;
+      const expirable = opened.status === "active" || opened.status === "paused";
+      if (at) {
+        if (opened.at > at || opened.first > at || status !== (expirable && Date.parse(opened.expiresAt)<=at.getTime()
+          ? "expired" : opened.status)) return undefined;
+      } else if (status !== opened.status && !(expirable && status === "expired")) return undefined;
     }
     let orderReceipt: WaitlistReceipt | undefined;
     if (record.receipt.action === "order" || record.receipt.action === "quote") {

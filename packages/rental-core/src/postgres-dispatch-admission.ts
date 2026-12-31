@@ -2,20 +2,14 @@
  * 已出发路线不能靠预计回仓释放，运输排班也不代替订单库存、服务容量或实收。 */
 import { ConflictException, ForbiddenException } from "@nestjs/common";
 import { join, sqltag as sql } from "@prisma/client/runtime/library";
-import { ACTIVE_ASSIGNMENTS } from "./allocation-policy";
-import { assetControlPeriod } from "./asset-control-policy";
 import { matchesRentalCategoryCode } from "./category-identity";
 import { evaluateDeliveryServiceArea } from "./client-delivery-service-area";
-import { readAssetControls } from "./postgres-asset-control-read";
-import { readAssetTransfers } from "./postgres-asset-transfer-read";
 import { dispatchCalendar } from "./postgres-dispatch-calendar";
 import { checkDispatchInventory, type DispatchCargo } from "./postgres-dispatch-inventory";
-import { isLocalDelivery, readDispatchLoads } from "./postgres-dispatch-occupancy";
-import { dispatchOrders, dispatchPeriod, localDispatchOrigin } from "./postgres-dispatch-source";
+import { collectionBasis, dispatchOrders, localDispatchOrigin } from "./postgres-dispatch-source";
 import { dispatchClock, dispatchResourceVersion, readDispatchRoute, routeConflict, type StoredRoute } from "./postgres-dispatch-storage";
 import { readRentalFulfillmentAdmission } from "./postgres-fulfillment-admission";
 import { requestFingerprint } from "./postgres-idempotency";
-import { readWaitlistAssetHolds } from "./postgres-waitlist-matching";
 import { checkDriver, type DispatchActor, type DispatchServices, type DispatchTx } from "./transport-dispatch-access";
 import { dispatchLoad, requireDispatchGoods } from "./transport-dispatch-load";
 import type { DispatchAssessment, DispatchAssignment, DispatchCancellation, DispatchDecision, DispatchPlan, DispatchPreview } from "./transport-dispatch";
@@ -33,8 +27,7 @@ async function checkOccupancy(tx: DispatchTx, actor: DispatchActor, plan: Dispat
         OR state IN ('en_route','in_review','returning') AND (${departing} OR "endsAt"<=clock_timestamp())) LIMIT 1`);
   if (conflict) throw new ConflictException(conflict.driver ? "人员在该时段已有任务或尚未回仓" : "运力在该时段已占用或尚未回仓");
 
-  // 同一交接只准有一份有效排程。分批收回后才按原单剩余实物继续安排；
-  // 指定的服务发生项也不能再被相反方向复用。
+  // 同一方向不能同时派两趟。已结回收站在原来源里逐批核过实收，只可续排同向余量，不能跨方向复用服务。
   const sources = plan.stops.map(({ source }) => sql`(${source.orderId}::text,${source.direction}::text,${source.occurrenceId}::text)`);
   const busy = await tx.$queryRaw<{ stop: number }[]>(sql`
     SELECT s.stop FROM (VALUES ${join(sources)}) AS wanted(id,direction,occurrence)
@@ -43,45 +36,13 @@ async function checkOccupancy(tx: DispatchTx, actor: DispatchActor, plan: Dispat
       AND r."planRevision"=s."planRevision" AND r."isCurrent"
     JOIN rental_dispatch_routes p ON p."tenantId"=s."tenantId" AND p."workspaceId"=s."workspaceId" AND p."routeId"=s."routeId"
       AND p.revision=s."planRevision"
-    WHERE r."routeId"<>${plan.routeId} AND r.state NOT IN ('cancelled','declined')
-      AND (s.direction=wanted.direction AND r.state<>'completed'
-        OR wanted.occurrence IS NOT NULL AND (p.body#>'{command,plan,stops}')->(s.stop-1)#>>'{source,occurrenceId}'=wanted.occurrence)
+    WHERE r."routeId"<>${plan.routeId} AND r.state<>'declined'
+      AND (s.direction=wanted.direction AND r.state NOT IN ('completed','cancelled')
+        OR wanted.occurrence IS NOT NULL AND (p.body#>'{command,plan,stops}')->(s.stop-1)#>>'{source,occurrenceId}'=wanted.occurrence
+          AND (s.direction<>'collection' OR wanted.direction<>'collection')
+          AND (r.state<>'cancelled' OR s.stop < (r.body->>'stop')::integer))
     LIMIT 1`);
   if (busy.length) throw new ConflictException("本次原交接或服务发生项已有调度任务，请沿原任务核对");
-}
-
-type LoadingPeriod = { orderId: string; start: number; end: number };
-
-async function checkAssets(tx: DispatchTx, actor: DispatchActor, loading: Map<string, LoadingPeriod>) {
-  if (!loading.size) return;
-  const { tenantId, workspaceId } = actor, ids = [...loading.keys()];
-  const now = new Date(await dispatchClock(tx));
-  if ((await readWaitlistAssetHolds(tx, tenantId, workspaceId, ids, now)).length)
-    throw new ConflictException("送出实物仍有未解除的原工单或归还处置");
-  const controls = await readAssetControls(tx, tenantId, workspaceId, ids, true);
-  if (controls.some(row => {
-    const period = assetControlPeriod(row);
-    return period && Date.parse(period.startAt) < loading.get(row.assetId)!.end;
-  })) throw new ConflictException("送出实物存在管控，请回原订单核对");
-  if ((await readAssetTransfers(tx, tenantId, workspaceId, ids, true)).length)
-    throw new ConflictException("送出实物仍在调拨途中，请回原订单核对");
-  // 配货时核的是原租期。实际装车可能更早，同一单件的前单周转也须覆盖。
-  const assigned = await tx.rentalAllocation.findMany({
-    where: { assetId: { in: ids }, status: { in: ACTIVE_ASSIGNMENTS }, order: { tenantId, workspaceId } },
-    select: { assetId: true, orderId: true, status: true,
-      order: { select: { startAt: true, effectiveEndAt: true, endAt: true, ruleSnapshot: true, fulfillmentMode: true } } }
-  });
-  const otherLoads = await readDispatchLoads(tx, tenantId, workspaceId, assigned.flatMap(row =>
-    row.assetId && loading.get(row.assetId)?.orderId !== row.orderId && isLocalDelivery(row.order.fulfillmentMode) ? [row.orderId] : []));
-  for (const row of assigned) {
-    const own = row.assetId && loading.get(row.assetId);
-    if (!own || row.orderId === own.orderId) continue;
-    const other = dispatchPeriod(row.order);
-    const load = otherLoads.get(row.orderId);
-    if (other && load && load.startAt < other.startAt) other.startAt = load.startAt;
-    if (!other || row.status === "picked_up" || load?.departed || Date.parse(other.startAt) < own.end && Date.parse(other.endAt) > own.start)
-      throw new ConflictException("实际装车至归还周转期间与其他单件分配冲突或缺少已归还依据");
-  }
 }
 
 /** 原配货与容量仍由订单域写入。确认时以固定顺序锁住所选原单和服务依据，避免到提交前被撤回。 */
@@ -98,10 +59,40 @@ export async function holdDispatchSources(tx: DispatchTx, actor: DispatchActor, 
   if (receipts.length !== receiptIds.length) throw routeConflict();
 }
 
+type DispatchConfirmation = { route: StoredRoute } & ({ acceptedAt: string } | { departureAt: string });
+
+/** 接单登记前不能算装车。出发时还须扣掉前趟实际占用，已回仓的路线此时已不在排程冲突集合内。 */
+async function loadingWindow(tx: DispatchTx, actor: DispatchActor, confirmation: DispatchConfirmation) {
+  const { plan, recordedAt } = confirmation.route;
+  const first = plan.stops[0];
+  const latest = Date.parse(first.arrivalAt) - first.travelMinutes * 60000;
+  const accepted = Date.parse("acceptedAt" in confirmation ? confirmation.acceptedAt : recordedAt);
+  let from = Math.max(Date.parse(plan.startsAt), accepted);
+  let departure = latest;
+  if ("departureAt" in confirmation) {
+    departure = Date.parse(confirmation.departureAt);
+    // 正常回仓和中止后实物退回都会释放人车。只看最后的实际时点，不向当前办理人投影其他路线。
+    const [last] = await tx.$queryRaw<{ returnedAt: Date | null }[]>(sql`
+      SELECT (body->>'occurredAt')::timestamptz AS "returnedAt" FROM rental_dispatch_routes
+      WHERE "tenantId"=${actor.tenantId} AND "isCurrent" AND ("driverId"=${plan.driverId} OR "capacityId"=${plan.capacityId})
+        AND (state='completed' OR state='cancelled' AND body#>>'{command,action}'='receive_return')
+      ORDER BY "returnedAt" DESC NULLS FIRST LIMIT 1`);
+    if (last) {
+      if (!last.returnedAt) throw new ConflictException("前趟回仓时点待核，暂不能确认装车");
+      from = Math.max(from, last.returnedAt.getTime());
+    }
+  }
+  const to = from + plan.loadingMinutes * 60000;
+  if (!Number.isFinite(to) || to > departure || departure > latest)
+    throw new ConflictException("接单及前趟回仓后未留足装车或首站行驶缓冲，请重新核对排程");
+  return { from, to };
+}
+
 export async function assessDispatch(tx: DispatchTx, actor: DispatchActor, services: DispatchServices,
-  input: DispatchAssessment | DispatchAssignment, executing?: StoredRoute) {
+  input: DispatchAssessment | DispatchAssignment, confirmation?: DispatchConfirmation) {
   const { plan, expectedRevision } = input;
   const { tenantId, workspaceId } = actor;
+  const executing = confirmation?.route;
   actor.site(plan.locationId);
   const current = executing ?? await readDispatchRoute(tx, actor, plan.routeId);
   if ((current?.revision ?? 0) !== expectedRevision || expectedRevision >= 2147483647
@@ -112,8 +103,13 @@ export async function assessDispatch(tx: DispatchTx, actor: DispatchActor, servi
   if (driver?.resource.kind !== "driver" || driver.revision !== plan.driverRevision
     || capacity?.resource.kind !== "capacity" || capacity.revision !== plan.capacityRevision) throw routeConflict();
   const { visits, ...journey } = dispatchLoad(plan, driver.resource, capacity.resource);
+  if (confirmation) {
+    const loading = await loadingWindow(tx, actor, confirmation);
+    // 余量允许晚装车时，原时段和推迟后所需的完整时段都须可办。保留原站序和人工核定的行驶时间。
+    if (loading.from > visits[0].from) visits.push(loading);
+  }
   const orderIds = plan.stops.map(item => item.source.orderId);
-  const orders = await dispatchOrders(tx, actor, orderIds);
+  const orders = await dispatchOrders(tx, actor, plan.stops.map(stop => stop.source));
   const { definition, categoryVersionId, adoptionRevision } = await services.foundation.categories.forWorkspace(tenantId, workspaceId, tx);
   const category = definition.code;
   if (![driver.resource, capacity.resource].every(resource => resource.categories.some(code => matchesRentalCategoryCode(code, category))))
@@ -121,7 +117,6 @@ export async function assessDispatch(tx: DispatchTx, actor: DispatchActor, servi
   const calendar = await dispatchCalendar(tx, actor, category, visits);
   const sites = new Set([plan.locationId]);
   const capabilities = new Set<"return" | "delivery">();
-  const outbound = new Map<string, LoadingPeriod>();
   const cargo = new Map<string, DispatchCargo>();
   const manifest: NonNullable<DispatchPreview["manifest"]> = [];
   const receipts: string[] = [];
@@ -149,31 +144,32 @@ export async function assessDispatch(tx: DispatchTx, actor: DispatchActor, servi
       || (stop.source.occurrenceId ? visit.to > Date.parse(origin.windowEnd) : visit.from !== Date.parse(origin.windowEnd)))
       throw new ConflictException(`第${index + 1}站与原预约时点或配送服务时段不符`);
     const items = new Map(origin.items.map(item => [item.allocationId, item]));
+    const freezeCollection = !send && (!executing || executing.preview.manifest?.[index]?.collectionHash);
     manifest.push({ orderId: order.id, orderStatus: origin.status, appointmentHash, windowStart: origin.windowStart, windowEnd: origin.windowEnd,
+      ...(freezeCollection && { collectionHash: collectionBasis(order, stop.goods, appointmentHash, reservation) }),
       items: stop.goods.map(({ allocationId, quantity }) => {
         const original = items.get(allocationId)!;
         return { ...original, quantity, sourceQuantity: original.quantity };
       }) });
-    if (!evaluateDeliveryServiceArea(calendar.fulfillment.deliveryServiceArea, destination).allowed
-      || ![driver.resource, capacity.resource].every(resource => evaluateDeliveryServiceArea({ mode: "allowlist", areas: resource.areas }, destination).allowed))
+    const point = destination.kind === "tenant_location" ? destination.locationId : undefined;
+    const driverAreas = driver.resource.areas.filter(area => area.locationId === point);
+    const capacityAreas = capacity.resource.areas.filter(area => area.locationId === point);
+    const region = destination.kind === "customer_address" ? destination.region : driverAreas[0];
+    if (!region || !evaluateDeliveryServiceArea(calendar.fulfillment.deliveryServiceArea, region).allowed
+      || !evaluateDeliveryServiceArea({ mode: "allowlist", areas: driverAreas }, region).allowed
+      || !evaluateDeliveryServiceArea({ mode: "allowlist", areas: capacityAreas }, region).allowed)
       throw new ConflictException(`第${index + 1}站超出门店、人员或运力服务区域`);
     if (!send) continue;
     if (!period) throw new ConflictException("缺少本次送出实物的原占用时段");
     const start = Math.min(Date.parse(plan.startsAt), Date.parse(period.startAt));
     const end = Math.max(visit.to, Date.parse(period.endAt));
     cargo.set(order.id, { order, items: origin.items, period: { startAt: new Date(start).toISOString(), endAt: new Date(end).toISOString() } });
-    for (const item of origin.items) {
-      if (!item.assetId) continue;
-      if (outbound.has(item.assetId)) throw new ConflictException("同一实物在多个订单重复装载");
-      outbound.set(item.assetId, { orderId: order.id, start, end });
-    }
   }
-  await checkDriver(tx, actor, services, plan.driverId, sites, orderIds);
-  await readRentalFulfillmentAdmission(tx, tenantId, workspaceId, [...capabilities].map(capability => ({ locationId: plan.locationId, capability })));
   const writing = !!executing || "action" in input;
+  await checkDriver(tx, actor, services, plan.driverId, sites, orderIds, writing);
+  await readRentalFulfillmentAdmission(tx, tenantId, workspaceId, [...capabilities].map(capability => ({ locationId: plan.locationId, capability })));
   if (writing) await holdDispatchSources(tx, actor, orderIds, receipts);
   await checkDispatchInventory(tx, actor, services, plan.locationId, cargo, writing);
-  await checkAssets(tx, actor, outbound);
   await checkOccupancy(tx, actor, plan, journey.endsAt, executing?.state === "accepted");
   if (!executing && Date.parse(plan.startsAt) < Date.parse(await dispatchClock(tx))) throw new ConflictException("计划装车时点已过，请重新排程");
   // 对比装车前的实际版本。接单、出发本身不改变原派单时的来源或原计划修订。
@@ -203,11 +199,9 @@ export async function prepareDecision(tx: DispatchTx, actor: DispatchActor, serv
   if (Date.parse(occurredAt) < Date.parse(current.occurredAt) || Date.parse(occurredAt) > Date.parse(recordedAt))
     throw new ConflictException("办理时点须在原派单事件与本次实际登记之间");
   if (action === "accept") {
-    const { preview } = await assessDispatch(tx, actor, services, { plan: current.plan, expectedRevision }, current);
+    const { preview } = await assessDispatch(tx, actor, services, { plan: current.plan, expectedRevision },
+      { route: current, acceptedAt: recordedAt });
     if (preview.planHash !== current.preview.planHash) throw new ConflictException("原排程依据已变更，请重新派单");
-    const first = current.plan.stops[0];
-    if (Date.parse(recordedAt) + (current.plan.loadingMinutes + first.travelMinutes) * 60000 > Date.parse(first.arrivalAt))
-      throw new ConflictException("已无法留足首站装车和行驶时间，请重新派单");
   }
   return { ...current, revision: expectedRevision + 1, recordedBy: actor.userId, command, operationId, recordedAt, occurredAt,
     state: action === "cancel" ? "cancelled" : action === "accept" ? "accepted" : "declined" };

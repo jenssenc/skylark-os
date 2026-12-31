@@ -109,7 +109,7 @@ export async function accountingSources<Tx extends RentalCoreFactTransaction>(tx
   const inheritedPayments: Payment[] = [];
   const rentPeriods: Array<{ orderId: string; key: string; orderLineId: string; quoteLine: number; feeAmount: number;
     attributedAmount: number; confirmedAt: string; from: string; until: string; slices: AccountingServiceSlice[] }> = [];
-  const soleRentQuotes = new Map<string, { quoteId: string; collected: number; refunded: number }>();
+  const soleRentQuotes = new Map<string, { quoteId: string; receiptAmount: number; refunded: number }>();
   const rentWithdrawals = new Map<string, AccountingOrder["withdrawals"]>();
   // 原根份额用于辨认父子批次的承接余额，实际退出量另沿交接原件核对。
   let lotCostBasis: OperatingLotCosts | null = null;
@@ -196,9 +196,13 @@ export async function accountingSources<Tx extends RentalCoreFactTransaction>(tx
     // 只有原收款域已核整单唯一租金行、且原行仅归一个目标时，整单税额才可能归到这份接收。
     const { funds } = order;
     if (order.withdrawals.size) rentWithdrawals.set(funds.orderId, order.withdrawals);
-    if (funds.status === "attributed" && funds.assets.length === 1 && funds.assets[0].assetId === targetKey
-      && funds.sources.filter(row => row.action !== "refund").length === 1) {
-      soleRentQuotes.set(funds.orderId, { quoteId: funds.quoteId, collected: funds.totals.collected, refunded: funds.totals.refunded });
+    if (funds.status === "attributed" && funds.assets.length === 1 && funds.assets[0].assetId === targetKey) {
+      // 原核销整笔冲回再整笔补收时，分别沿原笔的税额。多笔有效收款仍须独立拆税依据。
+      const receipts = funds.sources.filter(row => row.action !== "refund");
+      if (receipts.length && receipts.filter(row => !row.reversal).length <= 1
+        && receipts.every(row => row.amount === receipts[0].amount)) {
+        soleRentQuotes.set(funds.orderId, { quoteId: funds.quoteId, receiptAmount: receipts[0].amount, refunded: funds.totals.refunded });
+      }
     }
     // 到账可在领取之前或交回之后。出租归属仍须引用本目标在原单的冻结服务段。
     for (const line of order.lines.get(targetKey) ?? []) {

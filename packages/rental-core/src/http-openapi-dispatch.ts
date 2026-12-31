@@ -2,7 +2,7 @@
 import { arrayOf, objectOf, ref, type ContractOperation, type SchemaObject } from "./http-openapi-contract";
 import { ASSET_PROFILE_ID_PATTERN, ASSET_PROFILE_OPERATION_PATTERN } from "./asset-operating-profile";
 import { dispatchPermission } from "./http-dispatch-policy";
-import { DISPATCH_STATES, dispatchCommand } from "./transport-dispatch";
+import { DISPATCH_EXCEPTIONS, DISPATCH_PENDING_PAGE, DISPATCH_STATES, dispatchCommand } from "./transport-dispatch";
 
 const obj = (fields: Record<string, SchemaObject>, required = Object.keys(fields)) => objectOf(fields, required, false);
 const text = { type: "string" }, bool = { type: "boolean" }, id = { ...text, pattern: ASSET_PROFILE_ID_PATTERN };
@@ -15,17 +15,23 @@ const nullable = (schema: SchemaObject) => ({ ...schema, nullable: true });
 const list = (item: SchemaObject, maxItems: number, minItems = 0) => ({ ...arrayOf(item), minItems, maxItems });
 const direction = values("outbound", "collection"), kind = values("driver", "capacity");
 const local = obj({ kind: values("local"), orderId: id, direction, occurrenceId: nullable(bounded(640)) });
+const pendingCursor = obj({ appointmentAt: time, orderId: id });
 const source = { oneOf: [local, obj({ kind: values("carrier"), orderId: id }), obj({ kind: values("transfer"), assetId: id, transferId: id })] };
 const item = { allocationId: id, orderLineId: id, itemGroupId: id, assetId: nullable(id), quantity: positive };
 const check = obj({ allocationId: id, quantity: positive });
 const origin = { source: ref("DispatchSource"), sourceHash: hash, locationIds: arrayOf(id), status: text,
   windowStart: nullable(time), windowEnd: nullable(time), gaps: arrayOf(text),
   items: arrayOf(obj(item)),
-  events: arrayOf(obj({ id, type: text, occurredAt: time, verified: bool })),
+  events: arrayOf(obj({ id, type: text, occurredAt: time,
+    verified: { ...bool, description: "本事件及其前序原件已核实。后续缺证时整单仍为待核，库存恢复沿原验收。" } })),
   occurrences: arrayOf(obj({ occurrenceId: text, serviceId: id, name: text, quantity: positive, executionStatus: text,
-    startAt: time, endAt: time, locationId: id })) };
+    origin: values("order", "extension", "exchange"), extensionId: id, extensionSequence: positive, exchangeId: id,
+    executedQuantity: { ...number, description: "按原履约段核实的服务份数，实物数量另见原分配。缺证省略。" },
+    startAt: time, endAt: time, locationId: id },
+    ["occurrenceId", "serviceId", "name", "quantity", "executionStatus", "startAt", "endAt", "locationId"])) };
 const limits = obj({ pieces: positive, grams: positive, cubicCentimeters: positive });
-const area = obj({ province: bounded(80), city: bounded(80), district: bounded(80) }, ["province", "city"]);
+const area = obj({ province: bounded(80), city: bounded(80), district: bounded(80),
+  locationId: { ...id, description: "指定时仅核定该履约据点，省市区沿本次核定依据。省略时适用于客户地址。" } }, ["province", "city"]);
 const common = { id, name: bounded(120), locationId: id, enabled: bool, authorityRef: bounded(191),
   shifts: list(obj({ startAt: time, endAt: time }), 366, 1), categories: list(id, 64, 1), areas: list(area, 100, 1) };
 const resource = { oneOf: [
@@ -34,24 +40,39 @@ const resource = { oneOf: [
   obj({ ...common, kind: values("capacity"), limits, handling: list(bounded(120), 32),
     position: obj({ locationId: id, observedAt: time, evidenceRef: bounded(191) }) })
 ] };
-const receipt = { operationId, action: values("resource", "assign", "accept", "decline", "cancel", "depart", "arrive", "handover", "warehouse") };
+const actions = dispatchCommand.options.map(option => option.shape.action.value);
+const receipt = { operationId, action: values(...actions) };
 const routeId = { ...text, format: "uuid" }, state = values(...DISPATCH_STATES);
 const command = { operationId, expectedRevision: number, confirmed: { ...bool, enum: [true] }, reason: bounded(500) };
 const event = { ...command, expectedRevision: positive, routeId, occurredAt: time };
 const routeFields = { routeId, revision: positive, state, stop: positive, recordedAt: time };
-const routeActions = dispatchCommand.options.map(option => option.shape.action.value).filter(action => action !== "resource");
+const routeActions = actions.filter(action => action !== "resource");
 const stop = obj({ source: local, sourceHash: hash, arrivalAt: time, travelMinutes: positive, handlingMinutes: positive,
   goods: list(check, 1000, 1), load: limits, loadReference: bounded(191),
   siteConditions: bounded(500), requiredQualifications: list(bounded(120), 32, 1), requiredHandling: list(bounded(120), 32) });
 const legLoad = obj({ pieces: number, grams: number, cubicCentimeters: number });
 const warehouse = { ...event, action: values("warehouse"), reference: { ...bounded(191), description: "回仓依据，单笔回收可直接填原归还操作号" } };
+const returns = list(obj({ stop: positive, reference: bounded(191) }), 100);
+const incident = { kind: values(...DISPATCH_EXCEPTIONS), reference: bounded(191), custody: bounded(500), contactAttempt: nullable(bounded(500)) };
+const extraEvidence = { positionReference: bounded(191), affected: list(check, 1000, 1) };
+const returnLoad = { reference: bounded(191), goods: { ...list(check, 1000),
+  description: "逐项填写实际退回数量。已报缺件或丢失的数量单独沿原异常核对，受损实物计入清单。" } };
 const routeDetail = { ...routeFields, planRevision: positive, occurredAt: time, plan: ref("DispatchPlan"),
   preview: ref("DispatchPreview"), originReceipts: arrayOf(text), action: values(...routeActions) };
 export const DISPATCH_SCHEMAS: Record<string, SchemaObject> = {
   DispatchSource: source,
-  DispatchList: obj({ locationId: id, orderId: id, after: routeId, state }, ["locationId"]),
-  DispatchPage: obj({ rows: list(obj(routeFields), 50), nextAfter: nullable(routeId) }),
-  DispatchRouteKey: obj({ routeId, revision: positive }, ["routeId"]),
+  DispatchPendingList: obj({ locationId: id, direction, after: pendingCursor, pageSize: { ...positive, ...DISPATCH_PENDING_PAGE } },
+    ["locationId", "direction"]),
+  DispatchPendingPage: obj({ rows: list(obj({ source: local, orderNo: text, appointmentAt: time, mode: values("delivery", "onsite_delivery") }),
+    DISPATCH_PENDING_PAGE.maximum),
+    nextAfter: nullable(pendingCursor) }),
+  DispatchList: obj({ locationId: id, orderId: id, driverId: id, capacityId: id, after: routeId, state,
+    activeOnly: { ...bool, description: "只查当前已派和执行中的路线，含未交回的异常及退回任务。" } }, ["locationId"]),
+  DispatchPage: obj({ rows: list(obj({ ...routeFields, planRevision: positive, driverId: id, driverRevision: positive,
+    capacityId: id, capacityRevision: positive, plannedStartAt: time,
+    plannedEndAt: { ...time, description: "计划卸货结束时间，实际占用沿原交接及回仓核对。" } }), 50), nextAfter: nullable(routeId) }),
+  DispatchRouteKey: obj({ routeId, revision: { ...positive,
+    description: "调度员按管理范围核对历史修订，司机仅可查看当前获派计划内的修订。" } }, ["routeId"]),
   DispatchAssessment: obj({ expectedRevision: number, plan: ref("DispatchPlan") }),
   DispatchAssignment: obj({ ...command, action: values("assign"), plan: ref("DispatchPlan"), planHash: hash }),
   DispatchDecision: obj({ ...event, action: values("accept", "decline") }),
@@ -60,20 +81,28 @@ export const DISPATCH_SCHEMAS: Record<string, SchemaObject> = {
     obj({ ...event, action: values("arrive"), stop: positive }),
     obj({ ...event, action: values("handover"), stop: positive, goods: list(check, 1000, 1), reference: { ...bounded(191),
       description: "送出填原领取或检查操作号，回收填本人按本次 operationId 上传的原订单归还签字文件编号" } }),
-    obj({ ...warehouse, returns: list(obj({ stop: positive, reference: bounded(191) }), 100) }, Object.keys(warehouse))
+    obj({ ...warehouse, returns }, Object.keys(warehouse)),
+    obj({ ...event, action: values("incident"), ...incident, ...extraEvidence }, [...Object.keys(event), "action", ...Object.keys(incident)]),
+    obj({ ...event, action: values("backhaul"), ...returnLoad })
   ] },
+  DispatchIntake: obj({ ...event, action: values("receive_return"), ...returnLoad, returns }),
   DispatchCancellation: obj({ ...event, action: values("cancel") }),
   DispatchPlan: obj({ routeId, locationId: id, driverId: id, driverRevision: positive, capacityId: id, capacityRevision: positive,
     startsAt: time, loadingMinutes: positive, stops: list(stop, 100, 1), returnMinutes: positive, unloadingMinutes: positive,
     manualTravelBasis: bounded(500), manualTravelConfirmed: { ...bool, enum: [true] } }),
   DispatchPreview: obj({ planHash: hash, timeZone: text, startsAt: time, endsAt: time, peak: legLoad,
     legs: list(obj({ fromStop: number, departAt: time, earliestArrivalAt: time, load: legLoad }), 101, 2),
-    manifest: list(obj({ orderId: id, orderStatus: text, appointmentHash: hash, windowStart: time, windowEnd: time,
-      items: list(obj({ ...item, sourceQuantity: positive }), 1000, 1) }), 100, 1)
+    manifest: list(obj({ orderId: id, orderStatus: text, appointmentHash: hash, collectionHash: hash, windowStart: time, windowEnd: time,
+      items: list(obj({ ...item, sourceQuantity: positive }), 1000, 1) },
+      ["orderId", "orderStatus", "appointmentHash", "windowStart", "windowEnd", "items"]), 100, 1)
   }, ["planHash", "timeZone", "startsAt", "endsAt", "peak", "legs"]),
-  DispatchRouteDetail: obj({ ...routeDetail, reason: bounded(500) }, Object.keys(routeDetail)),
+  DispatchRouteDetail: obj({ ...routeDetail, reason: bounded(500), incident: obj({ ...incident, ...extraEvidence,
+    stockSourceDocumentNo: { ...bounded(100), description: "未交付数量件原库存作业的来源单据号，仅关联本次异常修订" }
+  }, Object.keys(incident)),
+    returnLoad: obj(returnLoad) }, Object.keys(routeDetail)),
   DispatchOrigin: obj({ ...origin,
-    local: obj({ locationId: id, mode: text, categoryCode: id, appointmentAt: time, hasDestination: bool }),
+    local: obj({ locationId: id, mode: text, categoryCode: id, appointmentAt: time, hasDestination: bool,
+      destinationKind: values("customer_address", "tenant_location") }, ["locationId", "mode", "categoryCode", "appointmentAt", "hasDestination"]),
     transfer: obj({ assetId: id, itemGroupId: id, fromLocationId: id, toLocationId: id, revision: positive }),
     carrier: obj({ orderStatus: text, parcels: arrayOf(obj({ direction, carrierName: text, trackingNumber: text, eventIds: arrayOf(id) })) })
   }, Object.keys(origin)),
@@ -97,13 +126,15 @@ function endpoint(suffix: string, name: string, summary: string, response: strin
       schema: operationId, description: "须与原操作号一致" }] : [] };
 }
 export const DISPATCH_OPERATIONS: ContractOperation[] = [
+  endpoint("pending", "Pending", "按地点和方向翻阅待派原单，时点沿原约定，具体发生项与可派条件另核", "PendingPage", "PendingList"),
   endpoint("origin", "Origin", "按原订单、服务发生项、承运里程碑或调拨单核对交接依据", "Origin", "Source"),
   endpoint("preview", "Preview", "按原单、已核人车与人工缓冲试排逐段载荷及时间", "Preview", "Assessment"),
   endpoint("assign", "Assign", "按本次试排与当版原单派单或改派", "Receipt", "Assignment"),
   endpoint("decide", "Decide", "本人接单或说明拒单原因", "Receipt", "Decision"),
-  endpoint("execute", "Execute", "按站核对装载、到场、原交付、实际回收及仓库接收", "Receipt", "Execution"),
+  endpoint("execute", "Execute", "按站核对装载、到场、原交付、实际回收、异常及退回", "Receipt", "Execution"),
+  endpoint("receive-return", "ReceiveReturn", "有调度及原归还权限的收货人核清中止运输退回的实物与回收收据", "Receipt", "Intake"),
   endpoint("cancel", "Cancel", "取消尚未出发的原排程", "Receipt", "Cancellation"),
-  endpoint("routes", "Routes", "按地点、原单和当前身份查询获权路线", "Page", "List"),
+  endpoint("routes", "Routes", "按地点、原单、人员或运力查询获权路线与当前分配", "Page", "List"),
   endpoint("route", "Route", "核对当前或指定修订的站序、原交接及载荷", "RouteDetail", "RouteKey"),
   endpoint("resources", "Resources", "按授权地点翻阅核定人员或运力的当前修订", "ResourcePage", "ResourceList"),
   endpoint("resource", "Resource", "核对人员资质、班次或运力原修订", "ResourceVersion", "ResourceKey"),

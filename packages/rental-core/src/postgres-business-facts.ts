@@ -2,7 +2,7 @@
  * 保存历史快照及原操作依据，复用调用方事务和金额精度；外部短信执行与批准由原服务负责。 */
 import { matchesRentalCategoryCode, rentalCategoryStorageCode } from "./category-identity";
 import { verifyWaitConsumption } from "./postgres-waitlist-order";
-import { waitClock, waitNoticeSource, waitReceiptQueryable } from "./postgres-waitlist";
+import { waitClock, waitDispatchEvidence, waitNoticeSource, waitReceiptQueryable } from "./postgres-waitlist";
 import { postgresUtc } from "./postgres-utc";
 import { validateNewQuoteCapabilitySnapshot, validateQuotedCapabilityRequirements } from "./postgres-quote-capabilities";
 import { ConflictException, ForbiddenException, NotFoundException, ServiceUnavailableException } from "@nestjs/common";
@@ -58,6 +58,25 @@ export interface RentalNotificationDeliveryObservation {
   readonly revision: number;
   /** 仅在本次候补派发准备提交后携带，受理写回同时核原机会、任务与认领版本。 */
   readonly waitlistOpportunityId?: string;
+  readonly waitlistDispatchHash?: string;
+  /** 仅同一次已受理的短信回执核对使用。不随查询状态、错误信息或版本号变化，不能用于认领。 */
+  readonly waitlistReceiptHash?: string;
+}
+
+type NotificationRow = Prisma.RentalNotificationLogGetPayload<object>;
+// 渠道受理前后不变的原发送依据。提交应答丢失后，不能只凭任务号和回执号认领另一份内容。
+function waitlistDispatchHash(row: NotificationRow) {
+  if (row.businessObjectType !== "waitlist" || row.eventCode !== "waitlist.available" || !row.businessObjectId
+    || row.idempotencyKey !== row.eventCode + ":" + row.businessObjectId || row.channel !== "sms"
+    || !row.recipientEncrypted) return;
+  return requestFingerprint([row.tenantId,row.workspaceId,row.id,row.businessObjectId,row.idempotencyKey,
+    row.templateId,row.templateVersion,row.variables,row.recipientEncrypted,row.recipientFingerprint,row.maxAttempts]);
+}
+function waitlistReceiptHash(row: NotificationRow) {
+  if (row.attempts !== 1 || !row.sentAt || !row.providerMessageId?.trim()
+    || (row.provider !== "aliyun_sms" && row.provider !== "tencent_sms")) return;
+  const dispatch = waitlistDispatchHash(row);
+  if (dispatch) return requestFingerprint([dispatch,row.provider,row.providerMessageId,row.sentAt.toISOString(),row.attempts]);
 }
 
 export interface RentalNotificationDeliveryRecord {
@@ -1253,12 +1272,14 @@ export class RentalBusinessFactRepository<TTransaction extends RentalBusinessFac
     else await this.store.$transaction((client) => run(client));
   }
 
-  private notificationDelivery(row: Prisma.RentalNotificationLogGetPayload<object>): RentalNotificationDeliveryRecord {
+  private notificationDelivery(row: NotificationRow): RentalNotificationDeliveryRecord {
+    const receipt = waitlistReceiptHash(row);
     return {
       log: this.toNotificationLog(row),
       recipientEncrypted: row.recipientEncrypted ?? undefined,
       maxAttempts: row.maxAttempts,
-      observation: Object.freeze({ tenantId: row.tenantId, workspaceId: row.workspaceId, id: row.id, revision: row.revision })
+      observation: Object.freeze({ tenantId: row.tenantId, workspaceId: row.workspaceId, id: row.id, revision: row.revision,
+        ...(receipt && { waitlistReceiptHash: receipt }) })
     };
   }
 
@@ -1339,7 +1360,9 @@ export class RentalBusinessFactRepository<TTransaction extends RentalBusinessFac
       throw new ConflictException("通知结果缺少原记录范围或版本依据");
     }
     return Object.freeze({ tenantId, id, workspaceId: observation.workspaceId, revision: observation.revision,
-      ...(observation.waitlistOpportunityId ? { waitlistOpportunityId: observation.waitlistOpportunityId } : {}) });
+      ...(observation.waitlistOpportunityId ? { waitlistOpportunityId: observation.waitlistOpportunityId } : {}),
+      ...(observation.waitlistDispatchHash ? { waitlistDispatchHash: observation.waitlistDispatchHash } : {}),
+      ...(observation.waitlistReceiptHash ? { waitlistReceiptHash: observation.waitlistReceiptHash } : {}) });
   }
 
   private async readNotificationClaim(tx: TTransaction, observed: RentalNotificationDeliveryObservation) {
@@ -1419,9 +1442,12 @@ export class RentalBusinessFactRepository<TTransaction extends RentalBusinessFac
       if (!prepared) throw new ConflictException("通知投递准备结果不可用，禁止重新发送");
       const delivery = this.notificationDelivery(prepared);
       if (waitlistTemplate) {
-        if (!prepared.businessObjectId || prepared.businessObjectId !== current.businessObjectId) throw new ConflictException("候补通知的原机会已变化");
+        const dispatch = waitlistDispatchHash(prepared);
+        if (!dispatch || dispatch !== waitlistDispatchHash(current) || !prepared.businessObjectId)
+          throw new ConflictException("候补通知的原机会或派发依据已变化");
         delivery.waitlistTemplate = waitlistTemplate;
-        delivery.observation = Object.freeze({ ...delivery.observation, waitlistOpportunityId: prepared.businessObjectId });
+        delivery.observation = Object.freeze({ ...delivery.observation, waitlistOpportunityId: prepared.businessObjectId,
+          waitlistDispatchHash: dispatch });
       }
       return delivery;
     }, { isolationLevel: "ReadCommitted" });
@@ -1462,9 +1488,29 @@ export class RentalBusinessFactRepository<TTransaction extends RentalBusinessFac
       // 平台只返回受理结果和回执号，未返回供应商时钟。候补的派发、首次受理落账和送达观察
       // 同取数据库 UTC，避免跨节点时钟偏差导致受理早于派发。未知且未受理的请求仍无 sentAt。
       const opportunity = observation?.waitlistOpportunityId;
+      let revision = observation?.revision;
+      const terminal = patch.status === "delivered" || patch.status === "delivery_failed";
+      if (terminal && observation?.waitlistReceiptHash) {
+        // 已在锁外取得渠道终态。先锁原日志，再用新语句快照核机会；等锁期间别的查询可能已同时改过两行。
+        // 中间的 pending/unknown 不得消耗终态，同一终态只读返回，相反终态不能覆盖。
+        if (opportunity || patch.countAttempt || patch.provider !== undefined || patch.providerMessageId !== undefined
+          || patch.sentAt !== undefined || patch.nextAttemptAt != null || patch.lastAttemptAt !== undefined) return undefined;
+        const [locked] = await tx.$queryRaw<{ id: string }[]>(sql`SELECT id FROM rental_notification_logs
+          WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND id=${id}
+            AND revision>=${observation.revision} FOR UPDATE`);
+        if (!locked) return undefined;
+        const [current] = await tx.$queryRaw<NotificationRow[]>(sql`SELECT l.* FROM rental_notification_logs l
+          JOIN rental_waitlist_opportunities p ON ${waitNoticeSource}
+          WHERE l."tenantId"=${tenantId} AND l."workspaceId"=${workspaceId} AND l.id=${id} AND ${waitDispatchEvidence}`);
+        if (!current || waitlistReceiptHash(current) !== observation.waitlistReceiptHash) return undefined;
+        if (current.status === patch.status) return this.toNotificationLog(current);
+        if (current.status !== "delivery_pending" && current.status !== "delivery_uncertain"
+          && !(current.status === "sent" && current.revision === observation.revision)) return undefined;
+        revision = current.revision;
+      }
       const sentAt = opportunity && patch.sentAt && patch.countAttempt ? await waitClock(tx) : optionalDate(patch.sentAt);
       const result = await tx.rentalNotificationLog.updateMany({
-        where: { id, tenantId, workspaceId, ...(observation ? { revision: observation.revision } : {}),
+        where: { id, tenantId, workspaceId, ...(revision !== undefined ? { revision } : {}),
           ...(opportunity ? { businessObjectType: "waitlist", businessObjectId: opportunity, eventCode: "waitlist.available",
             channel: "sms", idempotencyKey: "waitlist.available:" + opportunity, status: "delivery_uncertain", attempts: 0, sentAt: null } : {}) },
         data: {
@@ -1482,25 +1528,24 @@ export class RentalBusinessFactRepository<TTransaction extends RentalBusinessFac
       });
       // 受理已提交而数据库应答丢失时，原准备版本的备用写回必然输掉 CAS。
       // 只认同一机会、同一次实际运输及其原回执号；后续查询已取得终态时直接读回，不再改账。
-      if (!result.count && opportunity && observation && patch.countAttempt && patch.status === "delivery_uncertain"
+      if (!result.count && opportunity && observation?.waitlistDispatchHash && patch.countAttempt && patch.status === "delivery_uncertain"
         && patch.sentAt && patch.providerMessageId?.trim() && (patch.provider === "aliyun_sms" || patch.provider === "tencent_sms")) {
-        const [saved] = await tx.$queryRaw<Prisma.RentalNotificationLogGetPayload<object>[]>(sql`
+        const [saved] = await tx.$queryRaw<NotificationRow[]>(sql`
           SELECT l.* FROM rental_notification_logs l JOIN rental_waitlist_opportunities p ON ${waitNoticeSource}
           WHERE l."tenantId"=${tenantId} AND l."workspaceId"=${workspaceId} AND l.id=${id} AND p.id=${opportunity}
             AND l.revision>${observation.revision} AND l.attempts=1 AND l.provider=${patch.provider}
-            AND l."providerMessageId"=${patch.providerMessageId} AND l."nextAttemptAt" IS NULL
-            AND p."queuedAt"<=p."dispatchedAt" AND p."dispatchedAt"<p."expiresAt"
-            AND p."dispatchedAt"<=p."acceptedAt" AND p."acceptedAt"=l."sentAt"
-            AND ((l.status='delivered' AND p."deliveredAt">=p."acceptedAt") OR (p."deliveredAt" IS NULL
-              AND l.status IN ('sent','delivery_pending','delivery_uncertain','delivery_failed')))`);
-        return saved ? this.toNotificationLog(saved) : undefined;
+            AND l."providerMessageId"=${patch.providerMessageId} AND l."sentAt" IS NOT NULL AND ${waitDispatchEvidence}`);
+        return saved && waitlistDispatchHash(saved) === observation.waitlistDispatchHash ? this.toNotificationLog(saved) : undefined;
       }
       if (result.count !== 1) return undefined;
       const row = await tx.rentalNotificationLog.findFirst({ where: { id, tenantId, workspaceId } });
+      if (opportunity && (!row || !observation?.waitlistDispatchHash || waitlistDispatchHash(row) !== observation.waitlistDispatchHash))
+        throw new ConflictException("候补派发依据已变化，请核对原通知");
       if (row?.businessObjectType === "waitlist" && (row.sentAt || row.status === "delivered")) {
-        await tx.$executeRaw(sql`UPDATE rental_waitlist_opportunities SET "acceptedAt"=COALESCE("acceptedAt",${postgresUtc(row.sentAt)}),
+        const associated = await tx.$executeRaw(sql`UPDATE rental_waitlist_opportunities SET "acceptedAt"=COALESCE("acceptedAt",${postgresUtc(row.sentAt)}),
           "deliveredAt"=CASE WHEN ${row.status}='delivered' THEN COALESCE("deliveredAt",(clock_timestamp() AT TIME ZONE 'UTC')) ELSE "deliveredAt" END
           WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND "logId"=${id} AND id=${row.businessObjectId}`);
+        if (terminal && associated !== 1) throw new ConflictException("候补终态未核到同一原机会，请核对原通知");
       }
       if (row) await this.contacts.events?.notification(tx, { tenantId, workspaceId }, id);
       return row ? this.toNotificationLog(row) : undefined;

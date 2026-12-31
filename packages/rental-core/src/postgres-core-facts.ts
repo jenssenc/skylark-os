@@ -72,6 +72,7 @@ import { RentalAssetExitRepository } from "./postgres-asset-exit";
 import { RentalPartnerRepository } from "./postgres-partner-assets";
 import { assertReentryReady, assetReentryFacts, recordAssetReentry, transferSerialClaim, type AssetReentry } from "./postgres-asset-reentry";
 import { readPartnerSupply, type PartnerPool } from "./postgres-partner-supply";
+import { partnerOrderSupply } from "./postgres-partner-order";
 import { RentalPurchaseReturnRepository } from "./postgres-purchase-returns";
 import type { AssetExitRecord } from "./asset-exit";
 import { RentalWorkOrderCostRepository } from "./postgres-work-order-costs";
@@ -697,10 +698,12 @@ export class RentalCoreFactRepository<TTransaction extends RentalCoreFactTransac
     return new RentalPartnerRepository(this.store, this.contacts, { acquisitions: this.acquisitionRepository(),
       profiles: this.operatingProfileRepository(), lots: this.lotRepository() }, accounting, reenter);
   }
-  partnerSupply(tenantId: string, workspaceId: string, pools: readonly PartnerPool[], tx?: TTransaction) {
+  partnerSupply(tenantId: string, workspaceId: string, pools: readonly PartnerPool[], tx?: TTransaction, extensionOrderId?: string) {
     const read = async (client: TTransaction) => {
       if (await this.contacts.resolveWorkspaceId(client, tenantId) !== workspaceId) throw new ForbiddenException("合作供给空间不一致");
-      return readPartnerSupply(client, { tenantId, workspaceId }, pools, this.contacts.industryEntitlement);
+      const scope = { tenantId, workspaceId };
+      const order = extensionOrderId === undefined ? undefined : await partnerOrderSupply(client, scope, extensionOrderId);
+      return readPartnerSupply(client, scope, pools, this.contacts.industryEntitlement, order?.cycle, order?.pools);
     };
     return tx ? read(tx) : this.store.$transaction(read, { isolationLevel: "RepeatableRead" });
   }
@@ -2287,13 +2290,11 @@ export class RentalCoreFactRepository<TTransaction extends RentalCoreFactTransac
       });
     }
     const controls = await readAssetControlReservations(client, tenantId, workspaceId, assets.map(row => row.id));
-    const loads = await readDispatchLoads(client, tenantId, workspaceId, reservations.flatMap(row =>
-      row.status === "CONFIRMED" && isLocalDelivery(row.order.fulfillmentMode) ? [row.order.id] : []));
     const supply = waitlist && await readWaitlistCapacity(client, tenantId, workspaceId, waitlist,
       assets.map(row => ({ id: row.id, itemGroupId: row.itemGroupId, locationId: row.locationId,
-        status: lower<RentalAssetStatus>(row.status) })), controls,
-      reservations.flatMap(row => row.order.fulfillmentMode === "carrier_shipping"
-        && row.quantity > row.releasedQuantity ? [row.order.id] : []), at, AVAILABILITY_FACT_LIMIT, loads);
+        status: lower<RentalAssetStatus>(row.status) })), controls, reservations, at, AVAILABILITY_FACT_LIMIT);
+    const loads = supply?.loads ?? await readDispatchLoads(client, tenantId, workspaceId, reservations.flatMap(row =>
+      row.status === "CONFIRMED" && isLocalDelivery(row.order.fulfillmentMode) ? [row.order.id] : []));
     if (!isDeepStrictEqual(identity, this.contacts.getRequestIdentity()) || await this.contacts.resolveWorkspaceId(client, tenantId) !== workspaceId)
       throw new ForbiddenException('库存读取身份或范围变化');
     return { ...(supply && { waitlistCapacity: supply.capacity, waitlistAlternatives: supply.additional, waitlistHolds }),

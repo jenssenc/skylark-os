@@ -69,6 +69,7 @@ const sourceFields = { kind: values("received", "refunded", "voided", "fixed", "
   revision: { type: "string" }, amount, occurredAt: at, recordedAt: at, workIncludedTax: { ...amount, minimum: 0 },
   rent: objectOf({ orderLineId: id, quoteLine: { ...count, minimum: 1 }, feeAmount: amount, attributedAmount: amount,
     confirmedAt: at, cashEventId: id,
+    reversal: obj({ id, originalKey: { type: "string" }, originalOccurredAt: at, originalRecordedAt: at }),
     tax: obj({ basis: values("quote", "adjusted", "reduction"), quoteId: id, rate: { type: "number", minimum: 0, maximum: 1 },
       includedTax: { ...amount, minimum: 0 } }),
     withdrawal: obj({ id, allocationId: id, originalAmount: { ...amount, minimum: 0.01 }, originalRecordedAt: at }),
