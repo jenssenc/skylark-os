@@ -636,16 +636,19 @@ const referenceReads = new Map([
   ["ai-native.ai_proposal_versions", ["ai-original", "revision", "payloadHash"]]
 ]);
 
-/** 盘点原关系的替代责任，不能凭此解除约束。保存原行与引用的完整条件，
- * 包括可空列；只按主键操作会覆盖已切换空间的会话或已换绑的记录。 */
-function referenceObligations(tables, foreignKeys) {
-  const shapes = new Map(tables.map(t => [t.name, t]));
-  const result = new Map();
-  const fields = (shape, keys) => keys.map(name => {
+function fields(shape, keys) {
+  return keys.map(name => {
     const column = shape.columns.find(c => c.name === name);
     if (!column) throw new Error("双边引用缺少原核对字段：" + shape.name + "." + name);
     return { name, type: column.type, nullable: column.nullable };
   });
+}
+
+/** 盘点原关系的替代责任，不能凭此解除约束。保存原行与引用的完整条件，
+ * 包括可空列；只按主键操作会覆盖已切换空间的会话或已换绑的记录。 */
+function referenceObligations(tables, foreignKeys, originals) {
+  const shapes = new Map(tables.map(t => [t.name, t]));
+  const result = new Map();
   const projection = (shape, owner, columns, evidence, label) => {
     const primary = shape.indexes.find(i => i.primary)?.columns;
     if (!primary?.length || fields(shape, primary).some(c => c.nullable)) throw new Error("双边引用缺少原主键：" + label);
@@ -677,14 +680,42 @@ function referenceObligations(tables, foreignKeys) {
       deleteRule, updateRule, read, compare, lookup, targetPrimary: target.primary, targetCompare: target.compare
     });
   }
+  checkReferenceHistory(shapes, originals, result);
   return result;
+}
+
+// 移除预检沿必填关系从历史行追到原根。双边外键仍在，不代表 Run 仍归原 Task，
+// 也不能以另一条可达路径代替原关系。只追已核基线的必填边，允许后续补键。
+function checkReferenceHistory(shapes, originals, references) {
+  const pending = new Set();
+  for (const { table, targetTable } of references.values()) {
+    pending.add(table);
+    pending.add(targetTable);
+  }
+  for (const name of pending) {
+    const original = originals.get(name), current = shapes.get(name);
+    if (!original) throw new Error("双边引用缺少原历史表：" + name);
+    for (const key of original.foreignKeys) {
+      const { columns, targetTable, targetColumns, deleteRule, updateRule } = key;
+      const required = fields(original, columns);
+      if (references.has(name + "." + key.name) || required.some(c => c.nullable)) continue;
+      const parent = shapes.get(targetTable), before = originals.get(targetTable);
+      if (!before || !parent || !current.foreignKeys.some(fk => fk.targetTable === targetTable && sameKeys(fk.columns, columns)
+          && sameKeys(fk.targetColumns, targetColumns) && fk.deleteRule === deleteRule && fk.updateRule === updateRule)
+        || !isDeepStrictEqual(fields(current, columns), required)
+        || !isDeepStrictEqual(fields(parent, targetColumns), fields(before, targetColumns))
+        || !parent.indexes.some(ix => ix.unique && sameKeys(ix.columns, targetColumns)))
+        throw new Error("双边引用的原历史链缺失或变化：" + name + "." + key.name);
+      pending.add(targetTable);
+    }
+  }
 }
 
 /** 对一个物理目标按原顺序盘点。新增外键的声明方不一定是子表的建表方；
  * 同名 AI 表只在各自组合中核对。返回原动作与两端责任，不执行 SQL。 */
 function inventoryPostgresTarget(target, materials) {
   if (!materials.length) throw new Error("缺少目标迁移");
-  const scripts = [], statements = [], migrations = new Map(), creators = new Map();
+  const scripts = [], statements = [], migrations = new Map(), creators = new Map(), originals = new Map();
   let tables, relations = new Map();
   for (const { source, id, script } of materials) {
     const owner = responsibilities[source];
@@ -705,7 +736,10 @@ function inventoryPostgresTarget(target, materials) {
       .map(sql => sql.replace(/^ALTER TABLE (example_tickets) ADD COLUMN (category) /, 'ALTER TABLE "$1" ADD COLUMN "$2" '))
       .join(";\n") + ";");
     tables = postgresStructureFromMigrations(scripts);
-    for (const table of tables) if (!creators.has(table.name)) creators.set(table.name, material);
+    for (const table of tables) if (!creators.has(table.name)) {
+      creators.set(table.name, material);
+      if (pin?.[0] === id) originals.set(table.name, table);
+    }
     // 同一增量内先加后删的引用不会出现在最终结构里。保留原文逐条核对；
     // 宿主解释器只接受带引号的外键目标，注释已经剥离，字符串不是关系名。
     if (pin?.[0] !== id) for (const sql of parts) {
@@ -745,7 +779,7 @@ function inventoryPostgresTarget(target, materials) {
   const foreignKeys = Array.from(relations.values(), ({ table, key, declaredBy, shared }) => ({
     target, declaredBy, shared, table, ...key, child: registered.get(table), parent: registered.get(key.targetTable)
   }));
-  return { tables, registered, statements, foreignKeys, references: referenceObligations(tables, foreignKeys) };
+  return { tables, registered, statements, foreignKeys, references: referenceObligations(tables, foreignKeys, originals) };
 }
 
 module.exports = { sources, generated, reconcileTables, checkInheritance, inventoryPostgresTarget };
