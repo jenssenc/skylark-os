@@ -23,6 +23,15 @@ export function readCrmCurrentPhysicalData(reader: Pick<CoreHostSqlTransaction, 
   return readPostgresPhysicalData(reader, crmStructure(), CRM_DATA_VERSION);
 }
 
+/** 仅供选装同库试点。全局移除和未登记宿主仍走普通结构检查，不能把不可见的行算成零。 */
+export const CRM_TASK_TENANT_POLICY = Object.freeze({ id: "crm_tasks_v1", tables: Object.freeze([
+  "crm_customer_tasks", "crm_opportunity_tasks", "crm_lead_tasks", "crm_task_reminders"
+]) });
+
+export function readCrmTaskPolicyPhysicalData(reader: Pick<CoreHostSqlTransaction, "$queryRaw">) {
+  return readPostgresPhysicalData(reader, crmStructure(), CRM_DATA_VERSION, CRM_TASK_TENANT_POLICY);
+}
+
 /** 保留原设置专属观察的三表范围与版本；结构仍由固定 PG 基线和当前 Schema 的实际元数据核定。 */
 export async function readCrmSettingsPhysicalData(reader: Pick<CoreHostSqlTransaction, "$queryRaw">,
   clock: () => Date = () => new Date()): Promise<CorePhysicalDataObservation | undefined> {

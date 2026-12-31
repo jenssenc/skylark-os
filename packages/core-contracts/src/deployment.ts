@@ -49,7 +49,9 @@ export function resolveCoreDataTargets(lock: CoreDeploymentLock,
 const placement = z.object({
   tenantId: CoreExecutionIdentifierSchema, coreId: CoreIdSchema,
   routingRevision: z.number().int().safe().positive(), dataVersion: CoreReleaseVersionSchema,
-  writeEpoch: z.number().int().safe().positive()
+  writeEpoch: z.number().int().safe().positive(),
+  /** 仅登记宿主固定策略版本；表名、表达式和租户上下文不由配置传入。 */
+  tenantPolicyId: CoreExecutionIdentifierSchema.optional()
 }).strict();
 
 /** L1 只绑定原平台池。目标与预算由宿主独立固定，不能从首个请求或当前库反推预期。 */

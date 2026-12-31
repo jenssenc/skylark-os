@@ -188,7 +188,7 @@ export function composeCrmPlatformHost<Tx extends PlatformCoreTransaction>(input
   pendingRecordUploads?: CrmPendingRecordUploads<Tx>;
   timelineParticipants?: Parameters<typeof createCrmTimelineAuthority<Tx>>[0]["participants"];
   verifyRenewalOn?(tx: Tx, principal: CorePrincipal, customerId: string, check: CrmRenewalCheck): Promise<void>;
-  reminderWorkerConfigured?: boolean;
+  reminderScopes?: readonly { tenantId: string; operationId: string }[];
   outreachChannel?: CrmOutreachChannel<Tx>;
   outreachWorkerState?: () => "disabled" | "stopped" | "running";
   outreachFeedbackConfigured?: boolean;
@@ -206,7 +206,25 @@ export function composeCrmPlatformHost<Tx extends PlatformCoreTransaction>(input
   const access = new PlatformCoreAccess<Tx>(input.term, input.deployment, input.deploymentForTransaction);
   const automation = input.automationManifest ? createCrmAutomation({ ...input, principals, access,
     manifest: input.automationManifest, handoff: input.automationHandoff, workerState: input.automationWorkerState, channel: input.outreachChannel }) : undefined;
+  const reminderGrants = new Map(input.reminderScopes?.map(scope => [scope.tenantId, scope.operationId]));
+  if (reminderGrants.size !== (input.reminderScopes?.length ?? 0)) throw new Error("CRM 提醒租户登记重复");
+  const reminderGrant = (tenantId: string) => {
+    const original = reminderGrants.get(tenantId);
+    if (!original || !input.deploymentForTransaction) throw new ForbiddenException("提醒作业缺少原租户授权");
+    return original;
+  };
+  const reminderBinding = async (tx: Tx, tenantId: string, kind: string) => {
+    const binding = await access.binding(tx, { tenantId, coreId: CRM_CORE_ID });
+    if (!binding || binding.container || !isCoreVersionSupported(binding.dataVersion,
+      { ...CRM_DATA_READABLE, minInclusive: kind === "lead" ? "0.1.23" : "0.1.18" }))
+      throw new ForbiddenException("当前 CRM 绑定尚未提供提醒数据");
+    return binding;
+  };
   const reminderGeneration = createPostgresCrmTaskReminderGeneration({ database: input.database,
+    authorizeScan: async (tx, tenantId, kind) => {
+      await access.requireWorkerScope(tx, CRM_CORE_ID, tenantId, reminderGrant(tenantId));
+      await reminderBinding(tx, tenantId, kind);
+    },
     authorize: async (tx, member, kind) => {
       const validate = async () => {
         const user = await lockCrmServiceMember(tx, input.users, member);
@@ -214,12 +232,9 @@ export function composeCrmPlatformHost<Tx extends PlatformCoreTransaction>(input
           ...(kind === "opportunity" ? ["crm:opportunity:read"] : [])];
         if (!["own", "all"].includes(user.dataScope) || permissions.some(permission => !hasEffectivePermission(user.permissions, permission)))
           throw new ForbiddenException("当前待办接收人已失去处理权限");
-        await access.requireMember(tx, user, CRM_CORE_ID);
+        await access.requireMember(tx, user, CRM_CORE_ID, reminderGrant(user.tenantId));
         await access.requireBusinessAdmission(tx, CRM_CORE_ID);
-        const binding = await access.binding(tx, { tenantId: user.tenantId, coreId: CRM_CORE_ID });
-        if (!binding || binding.container || !isCoreVersionSupported(binding.dataVersion, { ...CRM_DATA_READABLE, minInclusive: kind === "lead" ? "0.1.23" : "0.1.18" }))
-          throw new ForbiddenException("当前 CRM 绑定尚未提供提醒数据");
-        return binding;
+        return reminderBinding(tx, user.tenantId, kind);
       };
       try {
         const original = await validate();
@@ -418,7 +433,7 @@ export function composeCrmPlatformHost<Tx extends PlatformCoreTransaction>(input
     }
   }));
   const reminderInbox = createPostgresCrmTaskReminderInbox({ database: input.database,
-    workerConfigured: input.reminderWorkerConfigured === true,
+    workerConfigured: (tx, tenantId) => access.hasWorkerGrant(tx, CRM_CORE_ID, tenantId, reminderGrants.get(tenantId)),
     authorize: async (tx, principal, kind) => {
       const identity = await principals.lock(tx, principal, principal.tenantId), user = await identity.revalidate();
       const binding = await access.binding(tx, { tenantId: user.tenantId, coreId: CRM_CORE_ID });

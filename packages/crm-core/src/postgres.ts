@@ -10,7 +10,8 @@ import { CRM_DATA_VERSION, CrmError, CrmIdSchema, CrmMemberIdSchema, CrmPipeline
   type CrmPipeline, type CrmPipelinePublication, type CrmSettings } from "./contracts";
 import type { CrmAccess, CrmExecution, CrmExecutionRequest, CrmRepository, CrmStoredReceipt } from "./ports";
 import { readCrmCurrentPhysicalData } from "./data-plan";
-export { readCrmCurrentPhysicalData as readCrmPhysicalData, readCrmSettingsPhysicalData } from "./data-plan";
+export { readCrmCurrentPhysicalData as readCrmPhysicalData, readCrmSettingsPhysicalData,
+  CRM_TASK_TENANT_POLICY, readCrmTaskPolicyPhysicalData } from "./data-plan";
 
 export type CrmSqlTransaction = CoreHostSqlTransaction;
 interface SettingsRow {

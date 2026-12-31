@@ -19,8 +19,8 @@ export class PlatformCoreAccess<Tx extends PlatformCoreTransaction> {
     /** 仅受信PostgreSQL宿主在原Tenant父锁内显式选择；不接受请求或数据库字段启用。 */
     private readonly memberRead?: "postgres_with_tenant_lock") {}
 
-  async requireMember(transaction: Tx, user: SystemUserRow, coreId: string): Promise<void> {
-    return this.requireCurrentMember(transaction, user, coreId, false);
+  async requireMember(transaction: Tx, user: SystemUserRow, coreId: string, grantOperationId?: string): Promise<void> {
+    return this.requireCurrentMember(transaction, user, coreId, false, grantOperationId);
   }
 
   /** 只供原主体共享锁内的纯读取；同样阻止授权/分配被改写，不参与后续业务写事务。 */
@@ -28,7 +28,31 @@ export class PlatformCoreAccess<Tx extends PlatformCoreTransaction> {
     return this.requireCurrentMember(transaction, user, coreId, true);
   }
 
-  private async requireCurrentMember(transaction: Tx, user: SystemUserRow, coreId: string, shared: boolean): Promise<void> {
+  /** 只认可宿主预先登记的原开通操作。领取候选不授予成员或对象权限。 */
+  async requireWorkerScope(transaction: Tx, coreId: string, tenantId: string, operationId: string): Promise<void> {
+    const current = this.deploymentForTransaction?.(transaction);
+    if (!current?.requireDataTarget || "$transaction" in transaction || !operationId)
+      throw new CoreAccessError("core_unavailable", "后台作业缺少当前事务或数据目标");
+    const tenant = await transaction.$queryRaw<{ id: string }[]>`
+      SELECT id FROM "Tenant" WHERE id = ${tenantId} AND status = 'active' FOR SHARE`;
+    if (tenant.length !== 1 || tenant[0].id !== tenantId) throw new ForbiddenException("后台作业租户已不可用");
+    if (!await this.hasWorkerGrant(transaction, coreId, tenantId, operationId)) throw new ForbiddenException("后台作业原授权已失效");
+    await current.requireAvailable(coreId, tenantId);
+    await this.requireBusinessAdmission(transaction, coreId);
+  }
+
+  async hasWorkerGrant(transaction: Tx, coreId: string, tenantId: string, operationId?: string): Promise<boolean> {
+    if (!operationId) return false;
+    const rows = await transaction.$queryRaw<{ state: string; revision: number | bigint; operationId: string }[]>`
+      SELECT state, revision, operation_id AS "operationId" FROM platform_tenant_core_grants
+      WHERE tenant_id = ${tenantId} AND core_id = ${coreId} FOR SHARE`;
+    return rows.length === 1 && rows[0].operationId === operationId && TenantCoreGrantSchema.parse({
+      ...rows[0], tenantId, coreId, revision: Number(rows[0].revision)
+    }).state === "enabled";
+  }
+
+  private async requireCurrentMember(transaction: Tx, user: SystemUserRow, coreId: string, shared: boolean,
+    grantOperationId?: string): Promise<void> {
     type Row = { state: string; revision: bigint | number; operationId: string };
     type MemberRow = { memberId: string | null; memberState: string | null;
       memberRevision: bigint | number | null; memberOperationId: string | null };
@@ -57,6 +81,8 @@ export class PlatformCoreAccess<Tx extends PlatformCoreTransaction> {
       WHERE tenant_id = ${user.tenantId} AND core_id = ${coreId} FOR UPDATE`;
     if (!grants[0]) throw new ForbiddenException("租户尚未获得该Core使用权");
     const grant = TenantCoreGrantSchema.parse({ ...grants[0], revision: Number(grants[0].revision), tenantId: user.tenantId, coreId });
+    if (grantOperationId !== undefined && grant.operationId !== grantOperationId)
+      throw new ForbiddenException("后台作业原授权已变化");
     if (grant.state !== "enabled") throw new ForbiddenException("该Core的租户授权已停用");
     const assignments = shared ? await transaction.$queryRaw<Row[]>`
       SELECT state, revision, operation_id AS "operationId" FROM platform_member_core_assignments

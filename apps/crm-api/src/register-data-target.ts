@@ -16,8 +16,8 @@ async function register() {
   if (createHash("sha256").update(bytes).digest("hex") !== expectedLock) throw new Error("deployment_lock_changed");
   const lock = CoreDeploymentLockSchema.parse(JSON.parse(bytes.toString("utf8")));
   requireCrmRuntime(lock);
-  const { manifest, platform, cores } = crmDeploymentPlans(lock);
   const target: unknown = JSON.parse(readFileSync(file, "utf8"));
+  const { manifest, platform, cores } = crmDeploymentPlans(lock, target);
   const database = new PlatformDatabaseClient();
   try {
     const status = await database.$transaction(tx => registerSharedPostgresPlacement(tx,

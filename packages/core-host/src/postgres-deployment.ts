@@ -12,6 +12,9 @@ import type { CoreHostSqlTransaction } from "./postgres";
 import type { CoreDeploymentObservationSource } from "./deployment";
 import { prepareSharedPostgresTarget, registerInitialPlacement, type SharedPostgresPool } from "./postgres-target";
 import { requirePostgresRole } from "./postgres-role";
+import type { PostgresTenantPolicy } from "./postgres-tenant-policy";
+
+export { postgresTenantPolicyMatches, postgresTenantPolicyStatements, type PostgresTenantPolicy } from "./postgres-tenant-policy";
 
 export { observePostgresRole, requirePostgresRole, verifyPostgresRuntime,
   type PostgresRoleObservation, type PostgresRolePurpose } from "./postgres-role";
@@ -28,7 +31,7 @@ type Receipt = { migrationName: string; checksum: string; finishedAt: Date | nul
   hasFailure: number | bigint | boolean; invalidReceipt: boolean };
 type ObservationPlans = {
   platform: CorePostgresDataPlan;
-  cores: readonly (CorePostgresDataPlan & { coreId: string })[];
+  cores: readonly (CorePostgresDataPlan & { coreId: string; tenantPolicy?: PostgresTenantPolicy })[];
   dataCapabilities?: readonly (CorePostgresDataPlan & { capabilityId: string })[];
 };
 
@@ -51,12 +54,13 @@ type SharedPostgresDeployment = ObservationPlans & {
 export async function registerSharedPostgresPlacement(tx: CoreHostSqlTransaction, input: SharedPostgresDeployment,
   scope: { tenantId: string; coreId: string; mode: "initialize" | "verify" }) {
   if ("$transaction" in tx) throw new CoreAccessError("core_unavailable", "放置登记须在部署事务内办理");
-  const target = prepareSharedPostgresTarget(input.lock, input.target, input.pool);
+  const target = prepareSharedPostgresTarget(input.lock, input.target, input.pool, input.cores);
   const { tenantId, coreId, mode } = scope;
   const pin = target.expected(coreId, tenantId);
   const source = createPostgresCoreDeploymentObservationByTarget({ ...input, coreTargets: target.coreTargets,
     databases: new Map([["platform", tx]]) });
   await requirePostgresRole(tx, "runtime");
+  await target.bindScope(tx, pin);
   const data = await source.read(coreId);
   if (data.platform.execution?.state !== "ready" || data.cores.length !== 1 || data.cores[0].coreId !== coreId
     || data.cores[0].version !== pin.dataVersion || data.cores[0].execution?.state !== "ready")
@@ -66,7 +70,7 @@ export async function registerSharedPostgresPlacement(tx: CoreHostSqlTransaction
 
 /** L1 共享原池和唯一目标。根目录和各事务分别绑定当前读取器，不缓存跨事务的核验结果。 */
 export function createSharedPostgresDeploymentFactory(input: SharedPostgresDeployment): (database: Reader) => CoreDeploymentObservationSource {
-  const target = prepareSharedPostgresTarget(input.lock, input.target, input.pool);
+  const target = prepareSharedPostgresTarget(input.lock, input.target, input.pool, input.cores);
   return database => {
     const source = createPostgresCoreDeploymentObservationByTarget({ ...input, coreTargets: target.coreTargets,
       databases: new Map([["platform", database]]) });

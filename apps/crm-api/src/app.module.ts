@@ -19,7 +19,7 @@ import { PlatformDatabaseClient, PlatformDatabaseModule, type PublicDatabaseTran
 import { CrmHttpModule } from "@rental-os/crm-core/nest";
 import { createCrmOpenApi } from "@rental-os/crm-core";
 import { composeCrmApplication } from "./assembly";
-import { selectCrmDeployment } from "./configuration";
+import { crmReminderScopes, selectCrmDeployment } from "./configuration";
 import { CrmApplicationLifecycle } from "./lifecycle";
 import { CrmTaskReminderWorker } from "./task-reminder-worker";
 import { CrmImportWorker } from "./import-worker";
@@ -32,7 +32,8 @@ export function crmApplicationModule(input: CoreDeploymentLock,
   let dataTarget: unknown;
   try { dataTarget = JSON.parse(process.env.CORE_DATA_TARGET ?? ""); }
   catch { throw new Error("CRM 宿主缺少有效的 CORE_DATA_TARGET 放置配置"); }
-  const reminderWorkerConfigured = process.env.CRM_TASK_REMINDERS_ENABLED === "true";
+  const reminderScopes = process.env.CRM_TASK_REMINDERS_ENABLED === "true"
+    ? crmReminderScopes(dataTarget, process.env.CRM_TASK_REMINDER_SCOPES) : [];
   const importWorkerConfigured = process.env.CRM_IMPORT_WORKER_ENABLED === "true";
   const automationWorkerConfigured = process.env.CRM_AUTOMATION_WORKER_ENABLED === "true";
   const outreachSmtpConfigured = process.env.CRM_OUTREACH_SMTP_ENABLED === "true";
@@ -52,7 +53,7 @@ export function crmApplicationModule(input: CoreDeploymentLock,
     provide: assembledToken, inject: [PlatformDatabaseClient, ConfigService, ModuleRef],
     useFactory: (database: PlatformDatabaseClient, config: ConfigService, modules: ModuleRef) => composeCrmApplication(database, lock, dataTarget, {
       storageDirectory: config.get<string>("CORE_PACKAGE_STORAGE_ROOT")
-    }, () => modules.get(TenantIntegrationService, { strict: false }), reminderWorkerConfigured, importWorkerConfigured, automationWorkerConfigured, outreachSmtpConfigured, outreachWorkerConfigured, outreachFeedbackConfigured, acquisitionIngressConfigured,
+    }, () => modules.get(TenantIntegrationService, { strict: false }), reminderScopes, importWorkerConfigured, automationWorkerConfigured, outreachSmtpConfigured, outreachWorkerConfigured, outreachFeedbackConfigured, acquisitionIngressConfigured,
       { sources: discoverySources, workerEnabled: discoveryWorkerConfigured })
   }], exports: [assembledToken] })
   class CrmDependenciesModule {}
@@ -64,8 +65,8 @@ export function crmApplicationModule(input: CoreDeploymentLock,
   @Module({ imports: [PlatformDatabaseModule, coreModule, CrmDependenciesModule], providers: [{
     provide: CrmApplicationLifecycle, inject: [PlatformDatabaseClient, CoreHostPermissionStartup, assembledToken],
     useFactory: (database: PlatformDatabaseClient, permissions: CoreHostPermissionStartup, assembly: Assembly) =>
-      new CrmApplicationLifecycle(database, permissions, reminderWorkerConfigured
-        ? new CrmTaskReminderWorker(assembly.crm.reminderGeneration) : undefined,
+      new CrmApplicationLifecycle(database, permissions, reminderScopes.length
+        ? new CrmTaskReminderWorker(assembly.crm.reminderGeneration, reminderScopes.map(scope => scope.tenantId)) : undefined,
         importWorkerConfigured ? new CrmImportWorker(assembly.crm.imports) : undefined, assembly.automation.worker, assembly.outreachWorker, assembly.acquisitionDiscoveryWorker)
   }], exports: [CrmApplicationLifecycle] })
   class CrmLifecycleModule {}

@@ -5,6 +5,7 @@ import { createHash } from "node:crypto";
 import { join, sqltag as sql } from "@prisma/client/runtime/library";
 import type { CorePhysicalDataObservation } from "@rental-os/core-contracts";
 import type { CoreHostSqlTransaction } from "@rental-os/core-host/postgres";
+import { postgresTenantPolicyMatches, type PostgresTenantPolicy } from "@rental-os/core-host/postgres-deployment";
 import { isPostgresScopeCompanion, postgresBtreePrefix, postgresCheckShape, postgresColumnDefault, postgresColumnType,
   type PostgresTableShape } from "./postgres-structure";
 
@@ -66,9 +67,15 @@ function matchesType(field: PostgresTableShape["columns"][number], type: string,
 }
 
 export async function readPostgresPhysicalData(database: Pick<CoreHostSqlTransaction, "$queryRaw">,
-  expected: readonly PostgresTableShape[], version: string): Promise<CorePhysicalDataObservation | undefined> {
+  expected: readonly PostgresTableShape[], version: string,
+  tenantPolicy?: PostgresTenantPolicy): Promise<CorePhysicalDataObservation | undefined> {
   const tableNames = expected.map(table => table.name);
   if (!tableNames.length || new Set(tableNames).size !== tableNames.length) throw new Error("物理平台检查须有唯一的实际表名");
+  if (tenantPolicy && (tenantPolicy.tables.some(name => !expected.find(t => t.name === name)?.columns
+    .some(field => field.name === "tenant_id" && !field.nullable)) || !await postgresTenantPolicyMatches(database, tenantPolicy))) return;
+  const rowSecurity = tenantPolicy ? sql`CASE WHEN c.relname IN (${join([...tenantPolicy.tables])})
+    THEN c.relrowsecurity AND c.relforcerowsecurity ELSE NOT c.relrowsecurity AND NOT c.relforcerowsecurity END`
+    : sql`NOT c.relrowsecurity AND NOT c.relforcerowsecurity`;
   // 以文本传输整份快照，避免 Prisma 在跨引擎传递时逐字段反序列化、再编码同一份 JSON。
   const snapshotRows = await database.$queryRaw<Array<{ snapshot: CatalogSnapshot | string }>>(sql`
     WITH target_tables AS (
@@ -78,7 +85,7 @@ export async function readPostgresPhysicalData(database: Pick<CoreHostSqlTransac
       WHERE n.nspname = current_schema() AND c.relkind = 'r' AND c.relpersistence = 'p'
         AND c.relname IN (${join(tableNames)})
         -- Fixed migrations declare ordinary tables. RLS and inheritance can change which rows readers see.
-        AND NOT c.relrowsecurity AND NOT c.relforcerowsecurity
+        AND ${rowSecurity}
         AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_inherits h WHERE h.inhparent = c.oid)
         AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_inherits h WHERE h.inhrelid = c.oid)
     ), target_indexes AS (
@@ -296,7 +303,8 @@ export async function readPostgresPhysicalData(database: Pick<CoreHostSqlTransac
   // pg_restore 会在整组数组转换与逐项转换之间改写等价的 CHECK 原文。
   const material = shapes ? { tables, columns, indexes, checks: checks.map(row => ({ ...row, clause: shapes.get(row) })), foreignKeys, guards }
     : { tables, columns, indexes, checks, foreignKeys };
-  const bytes = typeof snapshot === "string" ? JSON.stringify(material)
-    : JSON.stringify(material, (_key, value) => typeof value === "bigint" ? value.toString() : value);
+  const checked = tenantPolicy ? { ...material, tenantPolicy: { id: tenantPolicy.id, tables: [...tenantPolicy.tables].sort() } } : material;
+  const bytes = typeof snapshot === "string" ? JSON.stringify(checked)
+    : JSON.stringify(checked, (_key, value) => typeof value === "bigint" ? value.toString() : value);
   return { version, observedAt: new Date().toISOString(), sha256: createHash("sha256").update(bytes).digest("hex") };
 }

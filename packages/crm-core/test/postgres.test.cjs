@@ -84,7 +84,8 @@ function generateClient() {
         await publicDb.rolePermission.create({ data: { roleId, permissionId } }); }
       for (const id of [aliceId,bobId]) await publicDb.user.create({ data: { id, tenantId, roleId, account: id,
         displayName: id === aliceId ? 'Alice' : 'Bob', passwordHash: 'test-not-for-login', mustChangePassword: false } });
-      await publicDb.$executeRaw`INSERT INTO "platform_tenant_core_grants" ("tenant_id","core_id",state,revision,"operation_id") VALUES (${tenantId},'crm','enabled',1,${randomUUID()})`;
+      const grantOperationId = randomUUID();
+      await publicDb.$executeRaw`INSERT INTO "platform_tenant_core_grants" ("tenant_id","core_id",state,revision,"operation_id") VALUES (${tenantId},'crm','enabled',1,${grantOperationId})`;
       for (const id of [aliceId,bobId]) await publicDb.$executeRaw`INSERT INTO "platform_member_core_assignments" ("tenant_id","core_id","user_id",state,revision,"operation_id") VALUES (${tenantId},'crm',${id},'assigned',1,${randomUUID()})`;
       // 仅准备本地身份及底座事实夹具；CRM 业务对象全部由正式服务创建。
       await publicDb.tenant.create({ data: { id: 'tenant_platform', code: 'crm-platform-' + schema, name: '本地底座夹具' } });
@@ -168,16 +169,23 @@ function generateClient() {
       const leadTaskReceipt = await leadTasks.create(alice, leadReceipt.leadId, leadTaskInput);
       assert.deepEqual(await leadTasks.create(alice, leadReceipt.leadId, leadTaskInput), leadTaskReceipt);
       const generation = createPostgresCrmTaskReminderGeneration({ database,
+        authorizeScan: async (tx, scope) => {
+          if (scope !== tenantId || !await access.hasWorkerGrant(publicTransaction(tx), 'crm', scope, grantOperationId))
+            throw new CrmError('denied', '当前提醒范围不可用');
+          await leadAccess.requireBusinessAdmission(tx, 'crm');
+          const binding = await leadAccess.binding(tx, { tenantId: scope, coreId: 'crm' });
+          if (binding?.dataVersion !== CRM_DATA_VERSION) throw new CrmError('denied', '当前提醒绑定不可用');
+        },
         authorize: async (tx, member, kind) => { const principal = { tenantId: member.tenantId, subjectId: member.userId, audience: 'operator' };
           await authorize(tx, principal, kind === 'lead' ? 'crm:lead:read' : 'crm:customer:read');
           return taskAccess(tx, principal, 'process'); } });
       for (const kind of ['customer', 'lead']) {
-        const at = new Date(), candidates = await generation.candidates(kind, at);
+        const at = new Date(), candidates = await generation.candidates(kind, at, tenantId);
         assert.equal(candidates.length, 1); assert.equal(candidates[0].recipientId, aliceId);
         assert.equal(await generation.generate(kind, { ...candidates[0], recipientId: bobId }, at), false);
         assert.equal(await generation.generate(kind, candidates[0], at), true);
         assert.equal(await generation.generate(kind, candidates[0], at), false);
-        assert.deepEqual(await generation.candidates(kind, at), []);
+        assert.deepEqual(await generation.candidates(kind, at, tenantId), []);
       }
       const inbox = createPostgresCrmTaskReminderInbox({ database, workerConfigured: true, authorize: async (tx, principal) => ({
         ...await taskAccess(tx, principal, 'read'), customer: true, lead: true, opportunity: false }) });
@@ -193,7 +201,7 @@ function generateClient() {
       const reschedule = { operationId: randomUUID(), expectedRevision: 1, action: 'reschedule', reason: '核定新排期',
         title: leadTaskInput.title, dueAt: new Date(Date.now() - 15_000).toISOString() };
       await leadTasks.change(alice, leadReceipt.leadId, leadTaskReceipt.taskId, reschedule);
-      const [rescheduled] = await generation.candidates('lead', new Date());
+      const [rescheduled] = await generation.candidates('lead', new Date(), tenantId);
       assert.equal(rescheduled.revision, 2); assert.equal(await generation.generate('lead', rescheduled, new Date()), true);
       assert.equal((await inbox.list(alice, {})).rows.filter(row => row.kind === 'lead').length, 1);
       assert.deepEqual(await leadTasks.receipt(alice, leadReceipt.leadId, leadTaskReceipt.operationId), { status: 'recorded', receipt: leadTaskReceipt });
@@ -201,9 +209,9 @@ function generateClient() {
       const [originalTask] = await db.$queryRaw`SELECT value FROM "crm_lead_tasks" WHERE "tenant_id"=${tenantId} AND id=${leadTaskReceipt.taskId}`;
       try {
         await db.$executeRaw`UPDATE "crm_lead_tasks" SET value=jsonb_set(value,'{scheduleRevision}','"invalid"'::jsonb) WHERE "tenant_id"=${tenantId} AND id=${leadTaskReceipt.taskId}`;
-        await assert.rejects(generation.candidates('lead', new Date()), e => e.code === 'P2010' && e.meta?.code === '22P02');
+        await assert.rejects(generation.candidates('lead', new Date(), tenantId), e => e.code === 'P2010' && e.meta?.code === '22P02');
         await db.$executeRaw`UPDATE "crm_lead_tasks" SET value=value-'scheduleRevision' WHERE "tenant_id"=${tenantId} AND id=${leadTaskReceipt.taskId}`;
-        const [missing] = await generation.candidates('lead', new Date());
+        const [missing] = await generation.candidates('lead', new Date(), tenantId);
         await assert.rejects(generation.generate('lead', missing, new Date()), e => e.name === 'ZodError');
       } finally {
         await db.$executeRaw`UPDATE "crm_lead_tasks" SET value=CAST(${JSON.stringify(originalTask.value)} AS JSONB) WHERE "tenant_id"=${tenantId} AND id=${leadTaskReceipt.taskId}`;

@@ -29,11 +29,14 @@ type ScanRow = Omit<Candidate, "revision"> & { revision: bigint | number };
 type WriteLease = { opportunityProjections?: boolean; revalidate(): Promise<void> };
 
 export function createPostgresCrmTaskReminderGeneration<Tx extends PlatformCoreTransaction>(input: {
-  database: Pick<CoreHostSqlTransaction, "$queryRaw"> & CoreHostSqlClient<Tx>;
+  database: CoreHostSqlClient<Tx>;
+  authorizeScan(tx: Tx, tenantId: string, kind: Kind): Promise<void>;
   authorize(tx: Tx, actor: { tenantId: string; userId: string }, kind: Kind): Promise<WriteLease | undefined>;
 }) {
   return {
-    async candidates(kind: Kind, asOf: Date, after?: Key): Promise<Candidate[]> {
+    async candidates(kind: Kind, asOf: Date, scope: string, after?: Key): Promise<Candidate[]> {
+      const tenantId = CrmIdSchema.parse(scope);
+      if (after && after.tenantId !== tenantId) throw new CrmError("denied", "提醒翻页范围不一致");
       // 只搬运候选编号。所有待办均由原修订判定排期失效，正文在事务内按当前接收人读取。
       const shape = kind === "customer"
         ? { table: sql`"crm_customer_tasks"`, parent: sql`t."customer_id"`, recipient: sql`t."assignee_id"` }
@@ -44,19 +47,23 @@ export function createPostgresCrmTaskReminderGeneration<Tx extends PlatformCoreT
         : sql`COALESCE(CAST((t.value #>> '{scheduleRevision}') AS BIGINT),t.revision)`;
       const reminderParent = kind === "customer" ? sql`COALESCE((t.value #>> '{reminderParentId}'),t."customer_id")` : shape.parent;
       // 先按秒筛入候选，生成事务再以 UTC 毫秒检查，兼容旧商机的整秒截止时间。
-      const rows = await input.database.$queryRaw<ScanRow[]>(sql`
+      const query = sql`
         SELECT t."tenant_id" AS "tenantId",${shape.parent} AS "parentId",t.id AS "taskId",
           ${shape.recipient} AS "recipientId",t.revision FROM ${shape.table} t
-        WHERE t.state='pending' AND LEFT(COALESCE((t.value #>> '{remindAt}'),
+        WHERE t."tenant_id"=${tenantId} AND t.state='pending' AND LEFT(COALESCE((t.value #>> '{remindAt}'),
           (t.value #>> '{dueAt}')),19)<=${asOf.toISOString().slice(0, 19)}
         AND NOT EXISTS (SELECT 1 FROM "crm_task_reminders" r WHERE r."tenant_id"=t."tenant_id" AND r."task_kind"=${kind}
           AND r."parent_id"=${reminderParent} AND r."task_id"=t.id AND r."schedule_revision"=${scheduleRevision} AND r."recipient_id"=${shape.recipient})
-        ${after ? sql`AND (t."tenant_id">${after.tenantId} OR (t."tenant_id"=${after.tenantId} AND
-          (${shape.parent}>${after.parentId} OR (${shape.parent}=${after.parentId} AND t.id>${after.taskId}))))` : empty}
-        ORDER BY t."tenant_id",${shape.parent},t.id LIMIT 25`);
-      return rows.map(row => ({ tenantId: CrmIdSchema.parse(row.tenantId), parentId: CrmIdSchema.parse(row.parentId),
-        taskId: CrmIdSchema.parse(row.taskId), recipientId: CrmMemberIdSchema.parse(row.recipientId),
-        revision: CrmRevisionSchema.parse(Number(row.revision)) }));
+        ${after ? sql`AND (${shape.parent}, t.id) > (${after.parentId}, ${after.taskId})` : empty}
+        ORDER BY ${shape.parent},t.id LIMIT 25`;
+      return input.database.$transaction(async tx => {
+        await input.authorizeScan(tx, tenantId, kind);
+        const rows = await tx.$queryRaw<ScanRow[]>(query);
+        if (rows.some(row => row.tenantId !== tenantId)) throw new CrmError("denied", "提醒候选超出作业范围");
+        return rows.map(row => ({ tenantId, parentId: CrmIdSchema.parse(row.parentId),
+          taskId: CrmIdSchema.parse(row.taskId), recipientId: CrmMemberIdSchema.parse(row.recipientId),
+          revision: CrmRevisionSchema.parse(Number(row.revision)) }));
+      }, { isolationLevel: "ReadCommitted" });
     },
     generate(kind: Kind, candidate: Candidate, asOf: Date): Promise<boolean> {
       return input.database.$transaction(async tx => {
@@ -130,9 +137,11 @@ type InboxRow = { id: string; kind: Kind; customerId: string | null; parentId: s
 type InboxLease = WriteLease & { tenantId: string; userId: string; customer?: boolean; lead?: boolean; opportunity: boolean; opportunityProjections?: boolean };
 
 export function createPostgresCrmTaskReminderInbox<Tx extends CoreHostSqlTransaction>(input: {
-  database: CoreHostSqlClient<Tx>; workerConfigured: boolean;
+  database: CoreHostSqlClient<Tx>; workerConfigured: boolean | ((tx: Tx, tenantId: string) => Promise<boolean>);
   authorize(tx: Tx, principal: CorePrincipal, kind: "pending" | "reminders"): Promise<InboxLease>;
 }) {
+  const workerConfigured = (tx: Tx, tenantId: string) => typeof input.workerConfigured === "boolean"
+    ? input.workerConfigured : input.workerConfigured(tx, tenantId);
   const run = <T>(principal: CorePrincipal, work: (tx: Tx, lease: InboxLease) => Promise<T>, kind: "pending" | "reminders" = "reminders") => {
     if (principal.audience !== "operator") throw new CrmError("denied", "提醒只接受租户后台身份");
     return input.database.$transaction(async tx => {
@@ -242,7 +251,7 @@ export function createPostgresCrmTaskReminderInbox<Tx extends CoreHostSqlTransac
         const [row] = await tx.$queryRaw<Array<{ timeZone: string }>>`
           SELECT "time_zone" AS "timeZone" FROM "crm_settings" WHERE "tenant_id"=${lease.tenantId}`;
         return CrmTaskScheduleContextSchema.parse({
-          timeZone: CrmTimeZoneSchema.parse(row?.timeZone), workerConfigured: input.workerConfigured
+          timeZone: CrmTimeZoneSchema.parse(row?.timeZone), workerConfigured: await workerConfigured(tx, lease.tenantId)
         });
       });
     },
@@ -250,7 +259,7 @@ export function createPostgresCrmTaskReminderInbox<Tx extends CoreHostSqlTransac
       const { limit, before } = CrmTaskReminderQuerySchema.parse(body);
       return run(principal, async (tx, lease) => {
         const found = await query(tx, lease, { limit: limit + 1, before }), rows = found.slice(0, limit), last = rows.at(-1);
-        return CrmTaskReminderPageSchema.parse({ rows, workerConfigured: input.workerConfigured,
+        return CrmTaskReminderPageSchema.parse({ rows, workerConfigured: await workerConfigured(tx, lease.tenantId),
           next: found.length > limit && last ? { generatedAt: last.generatedAt, id: last.id } : undefined });
       });
     },

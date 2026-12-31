@@ -97,6 +97,10 @@ const current = await observations.read();
 
 将工厂产生的观察器分别接入根目录和当前事务目录。`requireAvailable(coreId, tenantId)` 核定[当前放置](src/postgres-target.ts)及原迁移账和物理状态；只需核放置的绑定读取可用同一事务的 `requireDataTarget`。原池预算、数据库、Schema、部署、租户、Core、版本、路由修订、写入代次和可用状态必须一致，并持有配置共享锁至事务结束。停用授权仍沿原服务办理。独立库、跨租户作业和旧安装锁需要各自的受控入口。
 
+[PG17 租户行策略](src/postgres-tenant-policy.ts)由宿主按 Core 固定策略编号与表清单，放置只记录 `tenantPolicyId`。部署方可用 `postgresTenantPolicyStatements` 生成待核 DDL；登记和业务入口只核原结构、策略与当前运行角色的实际生效状态。试点同一 Core 的所有放置须一致。普通组合仍拒绝未声明的行策略。
+
+试点在原业务事务调用 `requireDataTarget`，锁定原放置和表，核验策略后将事务号与租户写入事务局部范围。同一事务不得换租户，提交、回滚或取消后重新核定。行策略只约束固定表的租户行，主体、委托、操作与对象权限仍由原服务逐次核定。不得向不受信调用方提供原连接或任意 SQL 执行权。
+
 ## 接原身份与事务
 
 [管理服务](src/access.ts)依赖`CoreManagementExecution`和`CoreDeploymentAvailability`。前者由当前宿主提供原管理权限、目标租户/成员核验和事务；后者读取真实部署/注册，不从本地源码目录推断已经安装。没有实现这两个适配不能将页面开放为可办理状态。

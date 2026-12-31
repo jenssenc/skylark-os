@@ -5,17 +5,19 @@ import type { PublicDatabaseTransaction } from "@rental-os/platform-api/database
 
 type Generation = CrmPlatformHost<PublicDatabaseTransaction>["reminderGeneration"];
 type Kind = Parameters<Generation["candidates"]>[0];
-type Cursor = Parameters<Generation["candidates"]>[2];
+type Cursor = Parameters<Generation["candidates"]>[3];
 
 export class CrmTaskReminderWorker {
   private readonly logger = new Logger(CrmTaskReminderWorker.name);
-  private readonly cursors: Partial<Record<Kind, Cursor>> = {};
+  private readonly cursors = new Map<string, Partial<Record<Kind, Cursor>>>();
   private timer?: ReturnType<typeof setTimeout>;
   private running?: Promise<void>;
   private started = false;
   private stopped = false;
 
-  constructor(private readonly generation: Generation) {}
+  constructor(private readonly generation: Generation, tenants: readonly string[]) {
+    for (const id of tenants) this.cursors.set(id, {});
+  }
 
   start(): void {
     if (this.started || this.stopped) return;
@@ -43,10 +45,16 @@ export class CrmTaskReminderWorker {
   }
 
   private async run(): Promise<void> {
-    for (const kind of ["customer", "opportunity", "lead"] as const) {
+    for (const [tenantId, cursor] of this.cursors) for (const kind of ["customer", "opportunity", "lead"] as const) {
       if (this.stopped) return;
       const asOf = new Date();
-      const candidates = await this.generation.candidates(kind, asOf, this.cursors[kind]);
+      let candidates;
+      try {
+        candidates = await this.generation.candidates(kind, asOf, tenantId, cursor[kind]);
+      } catch {
+        this.logger.warn("CRM_REMINDER_SCOPE_SCAN_FAILED");
+        continue;
+      }
       for (const candidate of candidates) {
         if (this.stopped) return;
         try {
@@ -55,9 +63,9 @@ export class CrmTaskReminderWorker {
           // 下一次完整扫描复用原排期键。单项失败不能阻塞后续候选。
           this.logger.warn("CRM_REMINDER_GENERATION_FAILED");
         }
-        this.cursors[kind] = candidate;
+        cursor[kind] = candidate;
       }
-      if (candidates.length < 25) this.cursors[kind] = undefined;
+      if (candidates.length < 25) cursor[kind] = undefined;
     }
   }
 }

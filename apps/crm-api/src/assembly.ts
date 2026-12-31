@@ -33,7 +33,8 @@ export type CrmCorePackageOptions = Pick<
 export type CrmHostFileAssetPort = CrmFileAssetVerificationPort<PublicDatabaseTransaction> & PendingFileUploadReadPort<PublicDatabaseTransaction>;
 
 export function composeCrmApplication(database: PlatformDatabaseClient, input: CoreDeploymentLock, dataTarget: unknown,
-  packageOptions: CrmCorePackageOptions = {}, integrations?: () => TenantIntegrationService, reminderWorkerConfigured = false,
+  packageOptions: CrmCorePackageOptions = {}, integrations?: () => TenantIntegrationService,
+  reminderScopes: readonly { tenantId: string; operationId: string }[] = [],
   importWorkerConfigured = false, automationWorkerConfigured = false, outreachSmtpConfigured = false, outreachWorkerConfigured = false, outreachFeedbackConfigured = false, acquisitionIngressConfigured = false,
   discovery: { sources?: readonly CrmAcquisitionDiscoverySource<PublicDatabaseTransaction>[]; workerEnabled?: boolean } = {},
   fileAssets?: CrmHostFileAssetPort) {
@@ -41,7 +42,7 @@ export function composeCrmApplication(database: PlatformDatabaseClient, input: C
   database = bindCrmPlatformDataClient(database, platformData);
   const lock = CoreDeploymentLockSchema.parse(input);
   const dependencies = createPublicCoreDependencies<PublicDatabaseTransaction>(database);
-  const { manifest, platform, cores } = crmDeploymentPlans(lock);
+  const { manifest, platform, cores } = crmDeploymentPlans(lock, dataTarget);
   const http = createCrmHttpContribution();
   let bindings: ReturnType<typeof composePlatformCoreBindings<PublicDatabaseTransaction>>;
   let automation: ReturnType<typeof createPlatformAutomation<PublicDatabaseTransaction>>;
@@ -63,7 +64,7 @@ export function composeCrmApplication(database: PlatformDatabaseClient, input: C
     },
     automationWorkerState: () => automation?.worker.state ?? "disabled",
     outreachWorkerState: () => outreachWorker?.state ?? "disabled",
-    reminderWorkerConfigured,
+    reminderScopes,
     attachmentAssets: tx => ({
       findFirst: query => {
         const parsed = { tenantId: query.where.tenantId, id: query.where.id,

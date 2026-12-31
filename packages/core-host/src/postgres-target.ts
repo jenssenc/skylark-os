@@ -7,6 +7,7 @@ import { CoreDataPlacementSchema, CoreSharedDataTargetSchema, resolveCoreDataTar
 import { CoreAccessError } from "./access";
 import type { CoreHostSqlTransaction } from "./postgres";
 import { requirePostgresRole } from "./postgres-role";
+import { bindPostgresTenantPolicy, type PostgresTenantPolicy } from "./postgres-tenant-policy";
 
 type Reader = Pick<CoreHostSqlTransaction, "$queryRaw">;
 type Placement = ReturnType<typeof CoreDataPlacementSchema.parse>;
@@ -18,7 +19,8 @@ const action = "core.data-placement.initialized";
 const key = (coreId: string, tenantId: string) => JSON.stringify([coreId, tenantId]);
 const moduleFor = (row: Placement) => "core-data-placement:" + row.coreId + ":" + createHash("sha256").update(row.tenantId).digest("hex");
 
-export function prepareSharedPostgresTarget(lock: CoreDeploymentLock, selection: unknown, pool: SharedPostgresPool | undefined) {
+export function prepareSharedPostgresTarget(lock: CoreDeploymentLock, selection: unknown, pool: SharedPostgresPool | undefined,
+  plans: readonly { coreId: string; tenantPolicy?: PostgresTenantPolicy }[]) {
   const parsed = CoreSharedDataTargetSchema.safeParse(selection);
   if (!parsed.success || !pool) throw unavailable();
   const { placements, ...target } = parsed.data;
@@ -26,8 +28,11 @@ export function prepareSharedPostgresTarget(lock: CoreDeploymentLock, selection:
   const coreTargets = resolveCoreDataTargets(lock, new Map(placements.map(row => [row.coreId, target.dataTargetId])));
   const versions = new Map(lock.cores.map(({ manifest }) => [manifest.id, manifest.data.version]));
   const pins = new Map<string, Placement>();
+  const policies = new Map(plans.map(plan => [plan.coreId, plan.tenantPolicy && structuredClone(plan.tenantPolicy)]));
+  if (policies.size !== plans.length) throw unavailable();
   for (const pin of placements) {
     const scope = key(pin.coreId, pin.tenantId);
+    if (!policies.has(pin.coreId) || policies.get(pin.coreId)?.id !== pin.tenantPolicyId) throw unavailable();
     if (pin.tenantId === platform || pins.has(scope) || pin.dataVersion !== versions.get(pin.coreId)) throw unavailable();
     pins.set(scope, { ...target, ...pin, migrationState: "ready", status: "active" });
   }
@@ -36,11 +41,16 @@ export function prepareSharedPostgresTarget(lock: CoreDeploymentLock, selection:
     if (!pin || pin.tenantId !== tenantId || pin.coreId !== coreId) throw unavailable();
     return pin;
   }
-  return { coreTargets, expected, async requireDataTarget(tx: Reader, coreId: string, tenantId: string): Promise<void> {
+  async function bindScope(tx: Reader, pin: Placement) {
+    const policy = policies.get(pin.coreId);
+    if (policy) await bindPostgresTenantPolicy(tx, policy, pin.tenantId);
+  }
+  return { coreTargets, expected, bindScope, async requireDataTarget(tx: Reader, coreId: string, tenantId: string): Promise<void> {
     try {
       const pin = expected(coreId, tenantId);
       await requirePostgresRole(tx, "runtime");
       if (!await recorded(tx, pin)) throw unavailable();
+      await bindScope(tx, pin);
     } catch { throw unavailable(); }
   } };
 }
@@ -78,7 +88,8 @@ export async function registerInitialPlacement(tx: CoreHostSqlTransaction, pin: 
   const module = moduleFor(pin);
   const current = await recorded(tx, pin);
   const receipt = (placementId: string) => ({ targetType: "core-data-placement", targetId: module, placementId,
-    coreId: pin.coreId, dataVersion: pin.dataVersion, routingRevision: pin.routingRevision, writeEpoch: pin.writeEpoch });
+    coreId: pin.coreId, dataVersion: pin.dataVersion, routingRevision: pin.routingRevision, writeEpoch: pin.writeEpoch,
+    ...(pin.tenantPolicyId ? { tenantPolicyId: pin.tenantPolicyId } : {}) });
   const audit = await tx.$queryRaw<{ detail: unknown }[]>
     `SELECT "detail" FROM "OperationLog"
       WHERE "tenantId" = ${platform} AND "action" = ${action} AND "detail"->>'targetId' = ${module} LIMIT 2 FOR SHARE`;

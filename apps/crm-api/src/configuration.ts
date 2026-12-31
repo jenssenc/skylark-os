@@ -1,5 +1,18 @@
 /** 纯配置校验：不读环境文件、连接数据库、登记准入或执行迁移。 */
-import { CORE_CONTRACT_VERSION, CoreDeploymentLockSchema, type CoreDeploymentLock } from "@rental-os/core-contracts";
+import { CORE_CONTRACT_VERSION, CoreDeploymentLockSchema, TenantCoreGrantSchema, type CoreDeploymentLock } from "@rental-os/core-contracts";
+import { CoreSharedDataTargetSchema } from "@rental-os/core-contracts/deployment";
+
+/** 作业范围单独显式登记；只有放置记录或开启总开关都不授权后台扫描。 */
+export function crmReminderScopes(target: unknown, value: string | undefined) {
+  const placed = new Set(CoreSharedDataTargetSchema.parse(target).placements
+    .filter(row => row.coreId === "crm").map(row => row.tenantId));
+  const scopes = TenantCoreGrantSchema.pick({ tenantId: true, operationId: true }).strict().array().min(1)
+    .parse(JSON.parse(value ?? "null"));
+  for (const scope of scopes) {
+    if (!placed.delete(scope.tenantId)) throw new Error("CRM 提醒范围重复或不在当前数据目标内");
+  }
+  return scopes;
+}
 
 export function selectCrmDeployment(input: CoreDeploymentLock) {
   const lock = CoreDeploymentLockSchema.parse(input);

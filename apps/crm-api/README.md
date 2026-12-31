@@ -181,7 +181,9 @@ npm run register:data-target -w @rental-os/crm-api -- verify '<放置文件绝�
 
 环境值由部署方通过进程提供。`DATABASE_URL`、`AUTH_TOKEN_SECRET`、`CORE_DEPLOYMENT_LOCK` 必填；`API_PORT` 默认 `3000`，`TRUST_PROXY_HOPS` 默认 `0`，只接受范围内的十进制整数。`DATABASE_CONNECT_ON_START=true` 可显式提前连接；无论是否提前连接，宿主都会在登记权限和启动作业前核实[运行角色](../../packages/core-host/README.md#postgresql-17-角色)。`CORE_PACKAGE_STORAGE_ROOT` 指定公共包管理材料目录。
 
-完成 CRM 数据版本 `0.1.18` 的部署和绑定核定后，可为单 CRM 宿主设置 `CRM_TASK_REMINDERS_ENABLED=true`。执行器默认关闭，只生成持久站内提醒。宿主关停会等待已派发的生成事务结束，再释放数据库连接。多进程使用同一业务排期键去重。
+单 CRM 的[待办行策略试点](../../packages/core-host/README.md#同库数据目标)按整个 Schema 选择。普通部署省略策略字段；试点要求所有 CRM 放置都指定 `"tenantPolicyId": "crm_tasks_v1"`，且[四张原表](../../packages/crm-core/src/data-plan.ts)已由部署方按固定版本准备。登记和启动不会执行策略 DDL。混用配置、表结构或角色不符会拒绝准入，已有登记不能用初始化命令切换策略。
+
+持久站内提醒默认关闭。完成部署和绑定核定（客户、商机至少 `0.1.18`，线索至少 `0.1.23`）后，同时提供 `CRM_TASK_REMINDERS_ENABLED=true` 和 `CRM_TASK_REMINDER_SCOPES`。后者为 JSON 正文，例如 `[{"tenantId":"tenant_a","operationId":"grant_a"}]`。每项取已放置租户和该租户当前 CRM **开通操作号**。只开总开关、重复租户或越出放置范围均拒绝启动。撤回后原作业失效，重新开通须更新操作号并重启。宿主关停会等待已派发的生成事务结束，再释放数据库连接。多进程使用同一业务排期键去重。
 
 CSV逐行执行要求CRM数据至少 `0.1.29` 与实际文件配置，由部署方显式设置 `CRM_IMPORT_WORKER_ENABLED=true`；默认关闭，不自动迁移或提交预览。原输入及行操作固定，用户取消、失权或源故障后保持停止，恢复条件仍须明确继续；已提交和unknown行不能换键重做。新候选尚未取得安装/重启及真实提供者验收。
 
