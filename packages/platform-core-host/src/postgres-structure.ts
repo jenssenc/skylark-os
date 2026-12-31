@@ -20,6 +20,12 @@ export interface PostgresForeignKeyExtension {
   readonly foreignKey: PostgresTableShape["foreignKeys"][number];
 }
 
+/** 固定结构的 columns 只含键列。主键和内联唯一键未写方法时使用 PG 默认的 B-tree。 */
+export function postgresBtreePrefix(index: PostgresTableShape["indexes"][number], columns: readonly string[]): boolean {
+  return columns.length > 0 && (index.method ?? "btree") === "btree"
+    && columns.every((column, i) => index.columns[i] === column);
+}
+
 function keyColumns(list: string) {
   const options: number[] = [];
   const columns = list.split(",").map(part => {

@@ -236,6 +236,8 @@ SaaS 管理员沿原 operator 会话及 `system:tenant:manage` 权限，在“Co
 
 纯 PostgreSQL 数据计划从 `@rental-os/platform-core-host/postgres-structure` 与 `@rental-os/platform-core-host/postgres-physical` 消费结构解析和物理读取，两个窄出口直接对应原实现，类型与运行时出口保持同版本。[结构解析](src/postgres-structure.ts) · [物理读取](src/postgres-physical.ts)
 
+外键按最终结构逐条核对，含后置约束。每个子表必须有已声明的全表 B-tree 索引，以同序的完整外键列开头。迁移归属核对、同库补键和宿主共用 `postgresBtreePrefix`。宿主在同一目录快照核实索引有效、可写且未删除；部分索引、同列哈希索引及仅在 `INCLUDE` 中出现的列不能补足前导键。
+
 同库归属补键保留原即时外键的级联与置空动作。只有保留原单键、前置归属列均非空且目标复合键唯一时，才接受延迟到事务结束的无动作补键。可空来源还须声明同一函数和两侧约束触发器，按最终关联核对；关联既有父行会以调用者权限更新同值主键，令旧快照下的并发换归属与该写入冲突。宿主按约束 ID 配对目录，核对两表、事件、时机、启用状态与函数原文。含该声明的摘要采用已核对的 CHECK 结构，兼容恢复时的等价类型转换；原组合沿用原摘要。
 
 [逐表归属清单](../../scripts/ops/postgres-table-ownership.cjs)核对 [Rental 同库候选](../../scripts/ops/postgres-rental-relations.cjs)的原关系。隔离验证使用原结构和 `postgresOptionalScopeGuard` 生成计划，在同一事务调用 `prepareIn` 先锁表再查存量，返回异常摘要时保留原行并停止，只有核对通过后才可在该事务验证候选。结构预览不授权安装，正式启用仍走固定数据版本、备份、迁移原账与物理观察。

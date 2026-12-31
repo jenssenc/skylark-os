@@ -5,7 +5,8 @@ import { createHash } from "node:crypto";
 import { join, sqltag as sql } from "@prisma/client/runtime/library";
 import type { CorePhysicalDataObservation } from "@rental-os/core-contracts";
 import type { CoreHostSqlTransaction } from "@rental-os/core-host/postgres";
-import { isPostgresScopeCompanion, postgresCheckShape, postgresColumnDefault, postgresColumnType, type PostgresTableShape } from "./postgres-structure";
+import { isPostgresScopeCompanion, postgresBtreePrefix, postgresCheckShape, postgresColumnDefault, postgresColumnType,
+  type PostgresTableShape } from "./postgres-structure";
 
 function groupBy<Row>(rows: readonly Row[], key: (row: Row) => string): Map<string, Row[]> {
   const result = new Map<string, Row[]>();
@@ -82,7 +83,8 @@ export async function readPostgresPhysicalData(database: Pick<CoreHostSqlTransac
         AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_inherits h WHERE h.inhrelid = c.oid)
     ), target_indexes AS (
       SELECT t.relname, i.indrelid, i.indexrelid, i.indkey, i.indnkeyatts, i.indisunique, i.indisprimary,
-        i.indisvalid, i.indnullsnotdistinct, i.indpred IS NOT NULL AS partial, i.indexprs IS NOT NULL AS expression,
+        (i.indisvalid AND i.indisready AND i.indislive) AS usable,
+        i.indnullsnotdistinct, i.indpred IS NOT NULL AS partial, i.indexprs IS NOT NULL AS expression,
         i.indclass, i.indcollation, i.indoption
       FROM target_tables t
       JOIN pg_catalog.pg_index i ON i.indrelid = t.oid
@@ -126,7 +128,7 @@ export async function readPostgresPhysicalData(database: Pick<CoreHostSqlTransac
           JOIN pg_catalog.pg_class ic ON ic.oid = i.indexrelid
           CROSS JOIN LATERAL unnest(i.indkey::int2[]) WITH ORDINALITY AS ord(attnum, pos)
           LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ord.attnum
-          WHERE i.indisvalid AND NOT i.partial AND ord.pos <= i.indnkeyatts AND ord.attnum > 0
+          WHERE i.usable AND NOT i.partial AND ord.pos <= i.indnkeyatts AND ord.attnum > 0
           ORDER BY i.relname, ic.relname, ord.pos
         ) q
       ), '[]'::json),
@@ -141,14 +143,14 @@ export async function readPostgresPhysicalData(database: Pick<CoreHostSqlTransac
           FROM target_indexes i
           JOIN pg_catalog.pg_class ic ON ic.oid = i.indexrelid
           JOIN pg_catalog.pg_am am ON am.oid = ic.relam
-          WHERE i.indisvalid AND NOT i.partial
+          WHERE i.usable AND NOT i.partial
         ) q WHERE q.method <> 'btree' OR q."customKeys" OR 0 <> ANY(q.options)
       ), '{}'::json),
       'primaryKeys', COALESCE((
         SELECT json_object_agg(i.relname, ic.relname)
         FROM target_indexes i
         JOIN pg_catalog.pg_class ic ON ic.oid = i.indexrelid
-        WHERE i.indisprimary AND i.indisvalid
+        WHERE i.indisprimary AND i.usable
       ), '{}'::json),
       'enumValues', COALESCE((
         SELECT json_object_agg(q.type_name, q.labels) FROM (
@@ -215,7 +217,7 @@ export async function readPostgresPhysicalData(database: Pick<CoreHostSqlTransac
             OR (con.contype = 'f' AND (NOT con.convalidated OR con.confmatchtype <> 's' OR con.confdelsetcols IS NOT NULL)))
         +
         (SELECT count(*)::int FROM target_indexes i
-          WHERE i.indisunique AND (NOT i.indisvalid OR i.indnullsnotdistinct OR i.partial
+          WHERE i.indisunique AND (NOT i.usable OR i.indnullsnotdistinct OR i.partial
             OR 0 = ANY(i.indkey::int2[])))
       )
     )::text AS "snapshot"`);
@@ -279,6 +281,8 @@ export async function readPostgresPhysicalData(database: Pick<CoreHostSqlTransac
     const fksByName = groupBy(keys, row => row.name);
     if (fksByName.size !== table.foreignKeys.length) return;
     for (const key of table.foreignKeys) {
+      // 上面已逐个匹配同一快照的有效全表索引、实际方法和键列；INCLUDE 不在键列内。
+      if (!table.indexes.some(index => postgresBtreePrefix(index, key.columns))) return;
       if (key.deferredScope && !isPostgresScopeCompanion(table, expected.find(t => t.name === key.targetTable), key)) return;
       const rows = fksByName.get(key.name);
       if (!rows || rows.length !== key.columns.length || rows.some((row, at) => Number(row.position) !== at + 1

@@ -1,6 +1,7 @@
 /** Rental 同库既有关系的增量核对。只从已核组合生成候选和诊断，不连库、不改原迁移或原删除动作。
  * 业务库的启用仍由数据发行、宿主观察和迁移原账决定。 */
 const { createHash } = require("node:crypto");
+const { postgresBtreePrefix } = require("../../packages/platform-core-host/src/postgres-structure.ts");
 const source = "rental-core", migration = "rental.20261219000000-pg-initial";
 const q = name => '"' + name.replaceAll('"', '""') + '"';
 const list = names => names.map(q).join(", ");
@@ -162,8 +163,7 @@ function audit(edge) {
 function candidate(tables, relations, optionalScopeGuard) {
   const additions = new Map(), constraints = [];
   function index(table, keys, unique) {
-    const covers = ix => (ix.method ?? "btree") === "btree" && (!unique || ix.unique && ix.columns.length === keys.length)
-      && keys.every((k, i) => ix.columns[i] === k);
+    const covers = ix => postgresBtreePrefix(ix, keys) && (!unique || ix.unique && ix.columns.length === keys.length);
     if (tables.get(table).indexes.some(covers)) return;
     const name = nameFor(unique ? "parent" : "child", table, keys);
     additions.set(name, `CREATE ${unique ? "UNIQUE " : ""}INDEX ${q(name)} ON ${q(table)} (${list(keys)})`);

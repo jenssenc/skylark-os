@@ -2,6 +2,7 @@
  * 这里只说明权威和责任，不授予搬迁、销毁或业务访问权。未决、留存及删除限制仍查原账。
  * 迁移字节、顺序与实际表结构由 PG17 架构检查和分库安装入口提供，本模块不读取或执行 SQL。 */
 const { rentalRelations } = require("./postgres-rental-relations.cjs");
+const { postgresBtreePrefix } = require("../../packages/platform-core-host/src/postgres-structure.ts");
 const platform = { authority: "platform", relocation: "platform", destruction: "platform" };
 const ai = { authority: "ai-native", relocation: "platform", destruction: "ai-native" };
 const mcp = { authority: "mcp", relocation: "platform", destruction: "mcp" };
@@ -432,6 +433,10 @@ function reconcileTables(source, migration, tables) {
     throw new Error(label + " 表归属不符：未分类 [" + missing + "]，已移除 [" + stale + "]，重名 " + (tables.length - actual.size));
   for (const table of tables) {
     const { scope, keys, parent } = registered.get(table.name);
+    for (const fk of table.foreignKeys) {
+      if (!table.indexes.some(index => postgresBtreePrefix(index, fk.columns)))
+        throw new Error("外键缺少同序 B-tree 前导键：" + label + "." + table.name + "." + fk.name);
+    }
     const tenants = table.columns.filter(col => tenantKey(col.name));
     if (tenants.length > 1 || tenants.some(col => !keys.includes(col.name + (col.nullable ? "?" : "")))
       || (tenantScopes.has(scope) && (tenants.length !== 1 || tenants[0].nullable))
