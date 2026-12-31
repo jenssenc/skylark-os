@@ -38,6 +38,31 @@ type TenantIdentity = Pick<Tx, 'aiScope' | 'aiTask' | 'aiRun' | 'aiTaskActionPol
 type Permission = (operation: Action) => string | undefined;
 const effectAuthorities = new WeakMap<object, { db: object; actions: object; execution: object; transactions: object;
   actionOn(tx: Tx, taskId: string): Promise<AiExecutionContext> }>();
+type EffectRootObservation = { isolationLevel: Prisma.TransactionIsolationLevel; maxWait: number; timeout: number };
+
+/** Bind exact producers, not a cached identity. Workers supply the freshly
+ * fenced transaction and same-Native action instead of a request closure. */
+function bindMeasuredEffectPorts(input: { db: object; transaction: AiTaskTransactionAuthority<Tx>;
+  active(): void; actionOn(tx: Tx, taskId: string, operation: Action): Promise<AiExecutionContext> },
+  database: Pick<PrismaClient, '$transaction'>, boundary: AiTaskTransactionBoundary<Tx>, rootObservation: EffectRootObservation) {
+  input.active();
+  if (database !== input.db || !isStrictAiTaskTransactionBoundary(boundary) || !rootObservation
+    || !['ReadUncommitted', 'ReadCommitted', 'RepeatableRead', 'Serializable'].includes(rootObservation.isolationLevel)
+    || !Number.isSafeInteger(rootObservation.maxWait) || rootObservation.maxWait < 1
+    || !Number.isSafeInteger(rootObservation.timeout) || rootObservation.timeout < 1) throw denied();
+  const rootOptions = Object.freeze({ isolationLevel: rootObservation.isolationLevel,
+    maxWait: rootObservation.maxWait, timeout: rootObservation.timeout });
+  const effectActions = Object.freeze({ resolve: (taskId: string, operation: Action) =>
+    boundary.withAiTaskTransactionAuthority(input.transaction, () => database.$transaction(tx =>
+      boundary.withAiTaskTransaction(tx, { kind: 'task_control', taskId }, () => input.actionOn(tx, taskId, operation)),
+    rootOptions)),
+    readMetadataInTransaction: (taskId: string, tx: Tx) => input.actionOn(tx, taskId, 'read_metadata') });
+  const execution = Object.freeze({ authorize: (taskId: string) => effectActions.resolve(taskId, 'transition_task') });
+  const authority = Object.freeze({});
+  effectAuthorities.set(authority, { db: input.db, actions: effectActions, execution, transactions: boundary,
+    actionOn: (tx, taskId) => { input.active(); return input.actionOn(tx, taskId, 'transition_task'); } });
+  return Object.freeze({ actions: effectActions, execution, authority });
+}
 
 /** Internal factory handshake for two bounded effect reads. The token grants no
  * cached identity; every use enters the original bound transition_task action. */
@@ -380,27 +405,8 @@ async function bindAccount<Audience extends 'operator' | 'client'>(
           actionPolicyRevision: action.revision, expiresAt: new Date(expiresAt).toISOString() });
       };
       const measuredEffects = (database: Pick<PrismaClient, '$transaction'>, boundary: AiTaskTransactionBoundary<Tx>,
-        rootObservation: { isolationLevel: Prisma.TransactionIsolationLevel; maxWait: number; timeout: number }) => {
-        active();
-        if (database !== (db as object) || !isStrictAiTaskTransactionBoundary(boundary) || !rootObservation
-          || !['ReadUncommitted', 'ReadCommitted', 'RepeatableRead', 'Serializable'].includes(rootObservation.isolationLevel)
-          || !Number.isSafeInteger(rootObservation.maxWait) || rootObservation.maxWait < 1
-          || !Number.isSafeInteger(rootObservation.timeout) || rootObservation.timeout < 1) throw denied();
-        const rootOptions = Object.freeze({ isolationLevel: rootObservation.isolationLevel,
-          maxWait: rootObservation.maxWait, timeout: rootObservation.timeout });
-        // These exact producers are branded together. A host's extra checks or
-        // another bound authority can never be replaced by this Native port.
-        const effectActions = Object.freeze({ resolve: (taskId: string, operation: Action) =>
-          boundary.withAiTaskTransactionAuthority(transaction, () => database.$transaction(tx =>
-            boundary.withAiTaskTransaction(tx, { kind: 'task_control', taskId }, () => actionOn(tx, taskId, operation)),
-          rootOptions)),
-          readMetadataInTransaction: (taskId: string, tx: Tx) => actionOn(tx, taskId, 'read_metadata') });
-        const execution = Object.freeze({ authorize: (taskId: string) => effectActions.resolve(taskId, 'transition_task') });
-        const authority = Object.freeze({});
-        effectAuthorities.set(authority, { db, actions: effectActions, execution, transactions: boundary,
-          actionOn: (tx, taskId) => { active(); return actionOn(tx, taskId, 'transition_task'); } });
-        return Object.freeze({ actions: effectActions, execution, authority });
-      };
+        rootObservation: EffectRootObservation) =>
+        bindMeasuredEffectPorts({ db, transaction, actionOn, active }, database, boundary, rootObservation);
       // Only a hint for the existing member's resume screen. Writers still
       // lock and revalidate the original Auth session and the Task grant.
       const matchesCollaborationSession = (grant: { sourceSessionId: string; sourceSessionWorkspaceId: string | null }) => {
@@ -510,6 +516,8 @@ function collaborationWorker(input: WorkerInput & { assertNodeInput: unknown }, 
     sources?: WorkerSources;
     /** Original resource accounting, fenced to this dispatch and Task only. */
     resourceScopes: AiTaskExecutionScopeSource;
+    /** Fresh original effect producers; never reuse a request-bound closure. */
+    measuredEffects(): ReturnType<PublicAccountTaskAuthority['measuredEffects']>;
     actions: { resolve(taskId: string, operation: Action): Promise<AiExecutionContext> };
     actionOn(tx: Tx, operation: Action): Promise<AiExecutionContext>;
   }>) => Promise<T>, signal?: AbortSignal) {
@@ -600,6 +608,13 @@ function collaborationWorker(input: WorkerInput & { assertNodeInput: unknown }, 
         return tx ? read(tx) : transactions.withAiTaskTransactionAuthority(transaction, () => db.$transaction(native =>
           transactions.withAiTaskTransaction(native, reference, () => read(native)), options));
       } });
+      const measuredEffects = () => bindMeasuredEffectPorts({ db, transaction, active,
+        actionOn(tx, id, operation) {
+          active();
+          if (id !== taskId) throw denied();
+          return transactions.withAiTaskTransactionAuthority(transaction, () => withRequiredHeldAiTaskTransaction(
+            transactions, tx, { kind: 'task_control', taskId }, () => actionOn(tx, operation)));
+        } }, db, transactions, options);
       active();
       const resolveExecutionPlanOn: WorkerPlanReader = (tx, ...args) => {
         active();
@@ -625,7 +640,7 @@ function collaborationWorker(input: WorkerInput & { assertNodeInput: unknown }, 
           await checks.resultSources.revalidateOn(tx, request);
         } },
       };
-      return await consume(Object.freeze({ claim, transaction, actions, actionOn, resourceScopes, resolveExecutionPlanOn,
+      return await consume(Object.freeze({ claim, transaction, actions, actionOn, resourceScopes, measuredEffects, resolveExecutionPlanOn,
         ...(sources && { sources: Object.freeze(sources) }) }));
     } finally { authority.close(); }
   } });

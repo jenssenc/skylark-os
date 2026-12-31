@@ -190,6 +190,8 @@ const collaborationConfiguration = createInstalledAiCollaborationConfigurationAu
 
 后台领取回调提供 `work.resourceScopes`，可作为 `createPublicAiTaskRunnerResources` 的 `scopes`。它只复用本次原授权读取当前子 Task 的计量范围，不重建身份或额度。传入 `tx` 时必须已由 `work.transaction` 和同一严格事务边界持有；省略时仍在原派发围栏内开启 Native 观察。其他 Task、过期围栏、已关闭事务或回调结束后的调用均拒绝。该端口不替代原 Run 租约、两类计量参加者或实际结果复验。
 
+后台工具通过 `work.measuredEffects()` 按本次领取重绑原计量生产者，不复制前台的 `bound.measuredEffects` 闭包。返回的 `actions`、`execution` 与 `authority` 必须成组接入 `createPublicAiTaskMeasuredRunnerPorts`；仅显式登记的非模型、非确认工具才把该 `authority` 交给 `nativeEffectReads`。工厂固定使用后台原数据库、严格事务边界及 Serializable／maxWait 2500／timeout 5000 的观察选项，不改变前台宿主的原选项。Native 读取须已在 `work.transaction` 下由同一边界持有，每次复验本子 Task、原操作白名单和本次派发围栏；回调结束后工厂和所产端口均失效。它不启动工具或模型，也不授予恢复、批准或新计量权限。
+
 在领取回调的原 Task 事务中用 `work.resolveExecutionPlanOn(tx, plans, metadata, run, expected?)` 读取岗位的执行版本。前台使用 `collaboration.resolveExecutionPlanOn(tx, claim, plans, metadata, run, expected?)`。`plans` 取同库、同一严格事务边界的 `createPublicAiTaskRunnerResources` 原仓储。持有者须同时持有本次领取和原执行租约；`expected` 是上次读到的 `version`。返回的 `dispatchPlanRevision` 是首次派发的协作修订，`collaborationPlanRevision` 是本次领取的协作修订，`version` 来自该 Task 当前生效的 Run。改稿后旧版本不能授权新工作，原账恢复仍按原键。
 
 通用模板的持久层和后台领取器使用同一套 `sources`。每个岗位按 Core、角色、版本与摘要登记 `participants`，在当前事务读回服务端冻结的 `aiCollaborationSourceManifest`，逐项复核原对象、字段、用途及依赖成果。计划节点只存清单的 `inputRevision` 和摘要 `inputHash`。等上游时用 `pendingAiCollaborationInput(plan, node)`，待成果就绪后按新计划修订冻结接收输入；等待标记不能领取。已派发节点保留原输入和计划版本。未选择的可选依赖列入 `missing`，必要依赖缺失则停止。
