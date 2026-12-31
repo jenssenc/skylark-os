@@ -17,7 +17,7 @@ import type { PlatformDiagnosticRecorder } from "@rental-os/platform-server/diag
 import { TicketsHttpModule } from "@rental-os/example-tickets-core/nest";
 import { createTicketsAiStatus, TicketAiRouteStateSchema } from "@rental-os/example-tickets-core";
 import { createTicketsAiRequests, TICKETS_AI_DIAGNOSTIC_OPERATIONS, TicketsAiHttpModule, createTicketsAiHttpContribution, createTicketsAiOpenApi,
-  withTicketsAiRequest, createTicketsAiContribution, type TicketsAiHttpRequest, type TicketsAiRequests } from "@rental-os/example-tickets-core/ai";
+  withTicketsAiRequest, createTicketsAiContribution, ticketsReadCollaborationContract, type TicketsAiHttpRequest, type TicketsAiRequests } from "@rental-os/example-tickets-core/ai";
 import { createTicketsAiCollaborationHost } from './ai-collaboration.mjs';
 import { bootstrapTickets } from "./main.js";
 import { ticketsApplicationModule, type TicketsAssembly } from "./app.module.js";
@@ -36,13 +36,21 @@ export function selectTicketsAiApplication(value: CoreDeploymentLock, directory:
   const delegates = [...contribution.schema.matchAll(/^model\s+([A-Za-z][A-Za-z0-9_]*)\s*\{/gmu)]
     .map(match => match[1][0].toLowerCase() + match[1].slice(1));
   if (!delegates.length) throw new Error("公共AI固定schema缺少模型声明");
+  // 只保留本次静态组合真实 configure 的端口，不能用清单或浏览器验包代替装配。
+  let collaborationHost: ReturnType<typeof createTicketsAiCollaborationHost> | undefined;
   return ticketsApplicationModule(lock, {
     diagnosticOperations: TICKETS_AI_DIAGNOSTIC_OPERATIONS,
     capabilities: { http: createTicketsAiHttpContribution(), data: [plan], files: new Map([[selected.id, files]]),
-      ai: { contribution: createTicketsAiContribution(lock.cores[0].manifest), configure: source =>
-        createTicketsAiCollaborationHost({ ...source, principals: source.tickets.principals }) },
+      ai: { contribution: createTicketsAiContribution(lock.cores[0].manifest), configure: source => {
+        const host = createTicketsAiCollaborationHost({ ...source, principals: source.tickets.principals });
+        collaborationHost = host; return host;
+      } },
       composeRuntimeSchema: platformSchema => composePublicAiPrismaSchema(platformSchema, contribution) },
     openapi: createTicketsAiOpenApi(),
+    openapiFromAssembly() {
+      if (!collaborationHost) throw new Error('工单协作处理器须经实际目录装配');
+      return createTicketsAiOpenApi(ticketsReadCollaborationContract(collaborationHost.readCollaboration.binding));
+    },
     business({ platformServer, dependencies, assembledToken, diagnostics }) {
       if (!diagnostics) throw new Error("工单AI诊断须显式共用原宿主runtime");
       const requestsToken = Symbol("tickets.ai.selected-requests");
@@ -76,6 +84,7 @@ export function selectTicketsAiApplication(value: CoreDeploymentLock, directory:
             }
           });
           const requests = createTicketsAiRequests({ database: costEnabled ? withTicketsAiTransactionCosts(database) : database,
+            readCollaboration: collaborationHost?.readCollaboration,
             readCapabilities: assembly.aiReads, readCollaborationMemberOn: (tx, reference) =>
               assembly.application.aiConfiguration.readCollaborationMemberOn(tx, reference),
             auth, secrets, subscriptions, recorder, tickets: assembly.tickets,
@@ -84,7 +93,7 @@ export function selectTicketsAiApplication(value: CoreDeploymentLock, directory:
             })) } : {}),
             principals: assembly.tickets.principals, assertDataAvailable: (tx: Pick<Prisma.TransactionClient, "$queryRaw">) =>
               assembly.requireDataCapabilityAvailable("ai-native", tx) });
-          return Object.freeze({ consume: (action, request, value, signal) =>
+          return Object.freeze({ ...requests, consume: (action, request, value, signal) =>
             observe(action, () => requests.consume(action, request, value, signal)) } satisfies TicketsAiRequests);
         } }], exports: [requestsToken] })
       class TicketsAiRequestsModule {}

@@ -16,6 +16,7 @@ import { createCapabilityExecutionCoordinator } from '@rental-os/ai-native-serve
 import { AiTaskRepositoryError } from '@rental-os/ai-native-server/task-errors';
 import { TICKETS_READ_INPUTS, TICKETS_READ_TOOLS, readTicketsCapability, type TicketsReadAction,
   type TicketsAiReadRequests, type TicketsTransactionHost } from '@rental-os/example-tickets-core/ai';
+import { TICKETS_READ_COLLABORATION } from '@rental-os/example-tickets-core/ai-http';
 
 type Tx = Prisma.TransactionClient;
 type MemberContext = Extract<AiExecutionContext, { actor: { kind: 'user' } }> & {
@@ -127,5 +128,14 @@ export function createTicketsAiCollaborationHost(input: { database: PrismaClient
       return observed.output;
     });
   } };
-  return { configuration, reads };
+  const binding = bindings.find(binding => binding.reference.coreId === contribution.coreId
+    && binding.reference.id === TICKETS_READ_COLLABORATION.id && binding.reference.version === TICKETS_READ_COLLABORATION.version);
+  if (!binding) throw unavailable();
+  return { configuration, reads, readCollaboration: { binding,
+    async readCollaborationRoleRestrictions(tx: Tx, reference: typeof binding.reference, nodeId: string) {
+      const selected = await input.configuration().readCollaborationRoleRestrictions(tx, reference, nodeId);
+      const { executionGranted, ...limits } = selected.limits;
+      if (executionGranted !== false) throw unavailable();
+      return { ...selected, limits };
+    } } };
 }

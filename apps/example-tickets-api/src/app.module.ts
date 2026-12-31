@@ -24,6 +24,8 @@ export type TicketsAssembly = ReturnType<typeof composeTicketsApplication>;
 export function ticketsApplicationModule(lock: CoreDeploymentLock, optional: {
   capabilities?: TicketsOptionalCapabilities;
   openapi?: CoreOpenApiContribution;
+  /** 选装合同的完整引用来自真实装配目录；只在原依赖工厂完成后生成。 */
+  openapiFromAssembly?(assembly: TicketsAssembly): CoreOpenApiContribution;
   /** 原AI等静态贡献；普通工单省略，不创建额外诊断根或开放全局维护HTTP。 */
   diagnosticOperations?: readonly string[];
   /** 只供受控宿主登记自身SaaS管理；原Guard建身份后仍由参加者同事务核当前权限。 */
@@ -46,13 +48,22 @@ export function ticketsApplicationModule(lock: CoreDeploymentLock, optional: {
       } } });
   })();
   const assembledToken = Symbol("example-tickets.host-assembly");
+  const document = (contribution: CoreOpenApiContribution) => createPlatformCorePackageOpenApi(createPlatformCoreOpenApi(createPlatformOpenApi({
+    filterPresetContributions: [TICKETS_FILTER_PRESET_CONTRIBUTION] }), [{ manifest: selectedLock.cores[0].manifest, contribution }]));
+  const openApiDocument = document(optional.openapi ?? createTicketsOpenApi());
   type Assembly = ReturnType<typeof composeTicketsApplication>;
   @Module({ imports: [PlatformDatabaseModule, ConfigModule], providers: [{
     provide: assembledToken, inject: [PlatformDatabaseClient, ConfigService],
-    useFactory: (database: PlatformDatabaseClient, config: ConfigService) => composeTicketsApplication(database, selectedLock, {
-      storageDirectory: config.get<string>("CORE_PACKAGE_STORAGE_ROOT"),
-      platformReference: config.get<string>("CORE_PLATFORM_PACKAGE_REFERENCE")
-    }, optional.capabilities)
+    useFactory: (database: PlatformDatabaseClient, config: ConfigService) => {
+      const assembly = composeTicketsApplication(database, selectedLock, {
+        storageDirectory: config.get<string>("CORE_PACKAGE_STORAGE_ROOT"),
+        platformReference: config.get<string>("CORE_PLATFORM_PACKAGE_REFERENCE")
+      }, optional.capabilities);
+      // 此对象是本宿主给原 OpenAPI provider 的同一值，原依赖就绪前不接请求。
+      // 不从清单猜处理器，也不改变普通无 AI 的装配顺序。
+      if (optional.openapiFromAssembly) Object.assign(openApiDocument, document(optional.openapiFromAssembly(assembly)));
+      return assembly;
+    }
   }], exports: [assembledToken] })
   class TicketsDependenciesModule {}
   const coreModule = CoreHostModule.register({ imports: [TicketsDependenciesModule], inject: [assembledToken],
@@ -84,10 +95,7 @@ export function ticketsApplicationModule(lock: CoreDeploymentLock, optional: {
           selected.registered(method, path, audience) || ordinary.registered(method, path, audience),
           authorize: (method: string, path: string) => selected.registered(method, path, "operator") ? selected.authorize(method, path) : ordinary.authorize(method, path) } : ordinary;
       } },
-    openApiDocument: createPlatformCorePackageOpenApi(createPlatformCoreOpenApi(createPlatformOpenApi({
-      filterPresetContributions: [TICKETS_FILTER_PRESET_CONTRIBUTION] }), [
-      { manifest: selectedLock.cores[0].manifest, contribution: optional.openapi ?? createTicketsOpenApi() }
-    ])) });
+    openApiDocument });
   const business = optional.business?.({ platformServer, dependencies: TicketsDependenciesModule, lifecycle: TicketsLifecycleModule, assembledToken, diagnostics }) ?? {
     business: TicketsHttpModule.registerFactory({ imports: [TicketsDependenciesModule], inject: [assembledToken],
       useFactory: (assembly: Assembly) => assembly.tickets }), additional: [] };

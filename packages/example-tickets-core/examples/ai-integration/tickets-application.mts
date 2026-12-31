@@ -8,7 +8,7 @@ import type { PlatformAuthService, PlatformPrincipalAuthority, SecretBox, Subscr
 import type { PlatformDiagnosticRecorder } from '@rental-os/platform-server/diagnostics';
 import { TicketError, type TicketAiRouteState } from "@rental-os/example-tickets-core";
 import { TICKETS_AI_TASK_ATTENTION, TICKETS_AI_TASK_INPUTS, TICKETS_AI_TASK_RESPONSES,
-  ticketsOriginalReceiptReference } from "@rental-os/example-tickets-core/ai-http";
+  ticketsOriginalReceiptReference, TICKETS_READ_COLLABORATION_STATUS_HTTP } from "@rental-os/example-tickets-core/ai-http";
 import { AI_TASK_ATTENTION_PAGE_SIZE, AI_TASK_DELIVERY_WINDOW, isAiTaskAttentionPage, isAiTaskDeliveryPage, projectAiTaskPreviewMetadata,
   type AiTaskAttentionItem, type AiTaskDeliveryItem, type AiTaskDeliveryKind,
   type AiTaskMetadataPageDraft, type AiTaskMetadataQueryDraft } from "@rental-os/platform-contracts";
@@ -29,6 +29,8 @@ import { createTicketsAiResultReaders } from "./tickets-results.mjs";
 import { createTicketsAiRunner } from "./tickets-runner.mjs";
 import { createTicketsAiStepEvidence } from "./tickets-evidence.mjs";
 import { readTicketsAiDiagnostics } from './tickets-diagnostics.mjs';
+import { bindTicketsReadCollaborationTask, type TicketsReadCollaborationInstallation } from './tickets-collaboration-task.mjs';
+import { ticketsReadCollaborationContract } from './tickets-collaboration.mjs';
 
 type Tx = Prisma.TransactionClient;
 const { z } = createRequire(import.meta.url)("zod") as typeof import("zod");
@@ -51,19 +53,52 @@ export function createTicketsAiRequests(input: {
   /** 宿主原成员及有效岗位，在协作创建和领取的同一 Native 复验。 */
   readCollaborationMemberOn?: Parameters<typeof createPublicTenantTaskAuthority>[0]['readCollaborationMemberOn'];
   readCapabilities?: TicketsAiReadRequests;
+  readCollaboration?: TicketsReadCollaborationInstallation;
   runnerDiagnostic?: Parameters<typeof createTicketsAiRunner>[0]["diagnostic"];
   recorder?: PlatformDiagnosticRecorder;
 }) {
   const db = createAiBodyStorageDatabase(input.database, input.secrets), transactions = createAiTaskTransactionBoundary<Tx>();
   const clock = input.clock ?? (() => new Date());
   const recorder = input.recorder;
-  return Object.freeze({ async consume<Action extends TicketsAiAction>(action: Action, request: TicketsAiRequest,
+  const collaborationContract = input.readCollaboration && ticketsReadCollaborationContract(input.readCollaboration.binding);
+  const collaboration = async (request: TicketsAiRequest, signal: AbortSignal) => {
+    if (!input.readCollaboration) throw new TicketsAiSceneError('authority_unavailable');
+    return bindTicketsReadCollaborationTask({ database: db, scene: new TicketsAiAuthority(db, input.tickets, input.subscriptions, signal, clock),
+      installation: input.readCollaboration, auth: input.auth, principals: input.principals, assertDataAvailable: input.assertDataAvailable,
+      readCollaborationMemberOn: input.readCollaborationMemberOn, request, signal });
+  };
+  return Object.freeze({ collaborationContract,
+    async consumeReadCollaboration(action: 'status' | 'create' | 'original', request: TicketsAiRequest, value: unknown, signal: AbortSignal) {
+      const current = await collaboration(request, signal);
+      try {
+        if (action === 'create') return await current.create(value);
+        if (action === 'original') return await current.original(value);
+        TICKETS_READ_COLLABORATION_STATUS_HTTP.body.parse(value);
+        const ready = { state: 'available' as const, reason: 'current_authorities_verified' as const };
+        let create: TicketAiRouteState = ready;
+        await current.assertOriginalReader();
+        try { await current.current(); } catch (error) {
+          const code = error && typeof error === 'object' && 'code' in error ? error.code : undefined;
+          create = code === 'AI_ACCESS_DENIED' ? { state: 'denied', reason: 'policy_denied' }
+            : { state: 'unavailable', reason: 'authority_unavailable' };
+        }
+        await current.assertOriginalReader();
+        return TICKETS_READ_COLLABORATION_STATUS_HTTP.response.parse({ descriptor: current.contract.descriptor,
+          create, original: ready, result: ready, executionGranted: false });
+      } finally { current.close(); }
+    },
+    async consume<Action extends TicketsAiAction>(action: Action, request: TicketsAiRequest,
     value: unknown, signal: AbortSignal): Promise<unknown> {
     if (!Object.hasOwn(TICKETS_AI_INPUTS, action)) throw new TicketsAiSceneError("authority_unavailable");
     const command = TICKETS_AI_INPUTS[action].parse(value);
     if (action === 'readTicket' || action === 'readReceipt') {
       if (!input.readCapabilities) throw new TicketsAiSceneError('authority_unavailable');
       return input.readCapabilities.consume(action, command, signal);
+    }
+    if (action === 'result' && collaborationContract) {
+      const current = await collaboration(request, signal);
+      try { if (await current.ownsTask(taskRef.parse(command).taskId)) return await current.result(command); }
+      finally { current.close(); }
     }
     const scene = new TicketsAiAuthority(db, input.tickets, input.subscriptions, signal, clock);
     const originalAuthority = await createPublicTenantTaskAuthority({ db, auth: input.auth, principals: input.principals,

@@ -9,6 +9,7 @@ import { CoreHttpContributionSchema, CoreOpenApiContributionSchema, coreOpenApiS
 import { createTicketsHttpContribution, createTicketsOpenApi, TicketError } from "@rental-os/example-tickets-core";
 import { TicketsStartOriginalSchema, TicketsTaskDiagnosticsSchema, TICKETS_TASK_DIAGNOSTICS_DOCUMENT, TICKETS_AI_TASK_RESPONSES,
   TICKETS_AI_READ_HTTP, TICKETS_AI_READ_RESPONSES as TICKETS_READ_RESPONSES } from "@rental-os/example-tickets-core/ai-http";
+import { TICKETS_READ_COLLABORATION_STATUS_HTTP, type TicketsReadCollaborationContract } from '@rental-os/example-tickets-core/ai-http';
 import { aiLeafToOpenApi30 } from '@rental-os/platform-contracts/ai-gateway';
 import { TICKETS_AI_INPUTS, type TicketsAiAction, type TicketsAiRequests, type TicketsAiRequest } from "./tickets-application.mjs";
 import { TicketsAiPolicySchema, TicketsAiPublicationReceiptSchema } from "./tickets-publication.mjs";
@@ -62,6 +63,13 @@ function describeAiSchema(schema: ZodTypeAny): Record<string, unknown> {
   if (schema === TicketsTaskDiagnosticsSchema) return { ...aiLeafToOpenApi30(TICKETS_TASK_DIAGNOSTICS_DOCUMENT, 'TicketsTaskDiagnostics') };
   if (schema === TicketsStartOriginalSchema) return { ...describeAiSchema(TicketsStartOriginalSchema.innerType()),
     "x-field-equalities": ["fact.tenantId=principal.tenantId", "fact.id=command.ticketId", "fact.revision=command.expectedRevision"] };
+  if (schema instanceof z.ZodEffects) return { ...describeAiSchema(schema.innerType()), 'x-runtime-refinement': true };
+  if (schema instanceof z.ZodTuple) {
+    if (schema._def.rest) throw new Error('工单AI只接受固定长度元组');
+    const items = schema.items.map(describeAiSchema);
+    return { type: 'array', minItems: items.length, maxItems: items.length, items: { oneOf: items },
+      'x-tuple-items': items };
+  }
   if (schema instanceof z.ZodOptional) return describeAiSchema(schema.unwrap());
   if (schema instanceof z.ZodNullable) {
     const result: Record<string, unknown> = { ...describeAiSchema(schema.unwrap()), nullable: true };
@@ -86,19 +94,23 @@ function describeAiSchema(schema: ZodTypeAny): Record<string, unknown> {
   return coreOpenApiSchema(schema);
 }
 
+const collaborationPaths = ['/ai/read-collaboration-status', '/ai/read-collaboration/create', '/ai/read-collaboration/original'] as const;
 export function createTicketsAiHttpContribution() {
   const regular = createTicketsHttpContribution();
   return CoreHttpContributionSchema.parse({ ...regular, routes: [...regular.routes, ...Object.entries(TICKETS_AI_HTTP).map(([action, route]) => ({
     id: `ai.${route.path.slice(3)}`, path: `/${route.path}`, method: route.method, audiences: ["operator"],
-    permissions: [{ resource: "ticket", action: route.permission }], purpose: route.purpose, startsNewBusiness: false }))] });
+    permissions: [{ resource: "ticket", action: route.permission }], purpose: route.purpose, startsNewBusiness: false })),
+    ...collaborationPaths.map((path, index) => ({ id: ['ai.read-collaboration-status', 'ai.read-collaboration.create', 'ai.read-collaboration.original'][index],
+      path, method: 'POST', audiences: ['operator'], permissions: [{ resource: 'ticket', action: 'read' }],
+      purpose: index === 1 ? 'business' : 'original_receipt', startsNewBusiness: false }))] });
 }
-export function createTicketsAiOpenApi() {
+export function createTicketsAiOpenApi(collaboration?: TicketsReadCollaborationContract) {
   const document = createTicketsOpenApi(), json = (name: string) => ({ "application/json": { schema: { $ref: `#/components/schemas/${name}` } } });
   for (const [action, route] of Object.entries(TICKETS_AI_HTTP)) {
     const name = `example-tickets.ai.${action}`;
-    document.schemas[`${name}.Request`] = describeAiSchema(route.body);
+    document.schemas[`${name}.Request`] = describeAiSchema(collaboration?.task.http[action as keyof TicketsReadCollaborationContract['task']['http']]?.body ?? route.body);
     document.schemas[`${name}.Response`] = { type: "object", required: ["data", "requestId"], properties: {
-      data: describeAiSchema(route.response), requestId: { type: "string" } } };
+      data: describeAiSchema(collaboration?.task.http[action as keyof TicketsReadCollaborationContract['task']['http']]?.response ?? route.response), requestId: { type: "string" } } };
     document.paths[`/api/cores/example-tickets/${route.path}`] = { post: { operationId: name, summary: route.summary,
       security: [{ bearerAuth: [] }], requestBody: { required: true, content: json(`${name}.Request`) },
       "x-core-permissions": [`example-tickets:ticket:${route.permission}`], "x-core-audiences": ["operator"],
@@ -107,6 +119,21 @@ export function createTicketsAiOpenApi() {
       responses: { 200: { description: "当前观察或原操作结果", content: json(`${name}.Response`) }, 400: { description: "闭合输入不符" },
         401: { description: "原会话无效" }, 403: { description: "当前权限、权益或发布不足" },
         409: { description: "依据/额度冲突或原写结果待核对，不自动重发" }, 503: { description: "原权威或原证据不可用" } } } };
+  }
+  if (collaboration) {
+    const routes = { status: TICKETS_READ_COLLABORATION_STATUS_HTTP, ...collaboration.http };
+    for (const [action, route] of Object.entries(routes)) {
+      const name = `example-tickets.ai.read-collaboration.${action}`;
+      document.schemas[`${name}.Request`] = describeAiSchema(route.body);
+      document.schemas[`${name}.Response`] = { type: 'object', required: ['data', 'requestId'], additionalProperties: false,
+        properties: { data: describeAiSchema(route.response), requestId: { type: 'string' } } };
+      document.paths[`/api/cores/example-tickets${route.path}`] = { post: { operationId: name, summary: action === 'create'
+        ? '明确选择同单双角色只读协作，沿原Task登记' : '按当前读权只读原协作定位与就绪，禁止重发', security: [{ bearerAuth: [] }],
+        requestBody: { required: true, content: json(`${name}.Request`) }, 'x-core-permissions': ['example-tickets:ticket:read'],
+        'x-core-audiences': ['operator'], 'x-core-purpose': action === 'create' ? 'business' : 'original_receipt', 'x-core-starts-new-business': false,
+        responses: { 200: { description: '原协作观察，不授执行权', content: json(`${name}.Response`) }, 400: { description: '闭合输入不符' },
+          403: { description: '当前读权不足' }, 409: { description: '原号冲突或结果待核，不重发' }, 503: { description: '原权威不可用' } } } };
+    }
   }
   return CoreOpenApiContributionSchema.parse(document);
 }
@@ -126,6 +153,32 @@ const token = Symbol("example-tickets.ai-requests");
 class TicketsAiController {
   private readonly logger = new Logger("TicketsAi");
   constructor(@Inject(token) private readonly requests: TicketsAiRequests) {}
+  @Post('read-collaboration-status') @HttpCode(200) @Header('Cache-Control', 'no-store')
+  collaborationStatus(@Req() request: TicketsAiHttpRequest, @Body() body: unknown) { return this.readCollaboration('status', request, body); }
+  @Post('read-collaboration/:action') @HttpCode(200) @Header('Cache-Control', 'no-store')
+  collaboration(@Param('action') action: string, @Req() request: TicketsAiHttpRequest, @Body() body: unknown) {
+    if (action !== 'create' && action !== 'original') throw new HttpException({ code: 'AI_INVALID_INPUT', retryable: false }, 400);
+    return this.readCollaboration(action, request, body);
+  }
+  private async readCollaboration(action: 'status' | 'create' | 'original', request: TicketsAiHttpRequest, body: unknown) {
+    const contract = this.requests.collaborationContract;
+    if (!contract) throw new HttpException({ code: 'AI_RESOURCE_UNAVAILABLE', retryable: false }, 503);
+    const route = action === 'status' ? TICKETS_READ_COLLABORATION_STATUS_HTTP : contract.http[action];
+    let valid = false;
+    try {
+      const command = route.body.parse(body); valid = true;
+      return await withTicketsAiRequest(request, async signal => route.response.parse(
+        await this.requests.consumeReadCollaboration(action, request, command, signal)));
+    } catch (error) {
+      const code = error && typeof error === 'object' && 'code' in error ? error.code : undefined;
+      const safe = !valid && error instanceof z.ZodError ? 'AI_INVALID_INPUT'
+        : error instanceof TicketError && ['denied', 'not_found'].includes(error.code) || code === 'AI_ACCESS_DENIED' ? 'AI_ACCESS_DENIED'
+        : code === 'AI_REVISION_CONFLICT' || code === 'TICKETS_AI_BASIS_CHANGED' ? 'AI_REVISION_CONFLICT'
+        : action === 'create' && valid ? 'AI_RESULT_UNKNOWN' : 'AI_RESOURCE_UNAVAILABLE';
+      throw new HttpException({ code: safe, retryable: false, ...(safe === 'AI_RESULT_UNKNOWN' ? { nextAction: 'read_original_result' } : {}) },
+        safe === 'AI_INVALID_INPUT' ? 400 : safe === 'AI_ACCESS_DENIED' ? 403 : safe === 'AI_RESOURCE_UNAVAILABLE' ? 503 : 409);
+    }
+  }
   @Post(":action") @HttpCode(200) @Header("Cache-Control", "no-store")
   async consume(@Param("action") name: string, @Req() request: TicketsAiHttpRequest, @Body() body: unknown) {
     const selected = Object.entries(TICKETS_AI_HTTP).find(([, route]) => route.path === `ai/${name}`);
@@ -138,7 +191,9 @@ class TicketsAiController {
         && "cursor" in command && typeof command.cursor === "string" && command.cursor.length > 0;
       return await withTicketsAiRequest(request, async signal => {
         const result = await this.requests.consume(action, request, command, signal);
-        phase = "response"; return route.response.parse(result);
+        phase = "response";
+        const response = action === 'result' && this.requests.collaborationContract ? this.requests.collaborationContract.task.responses.result : route.response;
+        return response.parse(result);
       });
     } catch (error) {
       if (!called && error instanceof z.ZodError) throw new HttpException({ code: "AI_INVALID_INPUT", retryable: false,
