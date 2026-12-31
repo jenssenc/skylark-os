@@ -34,7 +34,8 @@ import {
   type CorePackageDeploymentMaterialsSource
 } from "./core-package-preparation";
 import { composeCorePackageDeployment, CorePackageDeploymentController, createCorePackageDeploymentHttpAccess,
-  CORE_PACKAGE_DEPLOYMENT_APPLICATION, type CorePackageDeploymentApplication, type CorePackageDeploymentExecutor
+  CORE_PACKAGE_DEPLOYMENT_APPLICATION, createTrustedCorePackageDeploymentExecutor, type CorePackageTrustedDeploymentPorts,
+  type CorePackageDeploymentApplication, type CorePackageDeploymentExecutor
 } from "./core-package-preparation";
 
 export interface CorePackageAssembly {
@@ -76,12 +77,18 @@ export function composePlatformCorePackageAssembly<Tx extends PlatformCoreTransa
   sourceVault?: Pick<SecretBox, "encrypt" | "decrypt">;
   /** 目标由可信宿主静态选择；默认未装配，不从请求、环境字符串或包代码创建执行器。 */
   deploymentExecutor?: CorePackageDeploymentExecutor;
+  /** 原通道的签名适配仍需显式原权威、独立签发与目标，不与另一执行器同时装配。 */
+  trustedDeployment?: CorePackageTrustedDeploymentPorts;
   now?: () => number;
 }): CorePackageAssembly {
   if (typeof input.audit?.recordPublicationAttempt !== "function")
     throw new CoreAccessError("core_unavailable", "宿主须提供真实 Core 包提交意图审计");
   if (input.storageDirectory && !isAbsolute(input.storageDirectory))
     throw new CoreAccessError("core_unavailable", "Core 包存储根须使用宿主配置的绝对目录");
+  if (input.deploymentExecutor && input.trustedDeployment)
+    throw new CoreAccessError("core_unavailable", "同一宿主只可选一个原部署执行器");
+  const deploymentExecutor = input.deploymentExecutor ?? (input.trustedDeployment
+    ? createTrustedCorePackageDeploymentExecutor(input.trustedDeployment, input.now) : undefined);
   const legacyApiRoutes = structuredClone(input.legacyApiRoutes ?? {});
   const source = input.sourceVault ? composeCorePackageSourceSettings({
     database: input.database, users: input.users, vault: input.sourceVault, now: input.now
@@ -113,7 +120,7 @@ export function composePlatformCorePackageAssembly<Tx extends PlatformCoreTransa
     preparation,
     deploymentSourceGuard: preparation.deploymentSourceGuard,
     deployment: composeCorePackageDeployment({ ...shared, store: candidates, guard: preparation.deploymentSourceGuard,
-      executor: input.deploymentExecutor }),
+      executor: deploymentExecutor }),
     sources: source?.settings ?? {
       async read() { throw new CoreAccessError("core_unavailable", "宿主尚未装配原服务端凭据保管"); },
       async save() { throw new CoreAccessError("core_unavailable", "宿主尚未装配原服务端凭据保管"); }

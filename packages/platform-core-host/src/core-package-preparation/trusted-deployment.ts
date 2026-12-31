@@ -1,0 +1,161 @@
+/** 原包派发的签名适配。Web 只核权、请求签发、提交意图和读原结果；不持私钥、主机权限或运行目录。
+ * 当前部署权与许可、独立签发服务和目标持久受理均由受信宿主注入，缺件停新，原读不借执行权。 */
+import { createPublicKey, verify } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
+import { z } from "zod";
+import { CoreArtifactHashSchema, CoreDeploymentLockSchema } from "@rental-os/core-contracts";
+import { CoreAccessError } from "@rental-os/core-host";
+import { requestFingerprint } from "@rental-os/platform-contracts/request-fingerprint";
+import type { PlatformCoreTransaction } from "../ports";
+import { CorePackagePreparationRecordSchema, type CorePackagePreparationRecord } from "./ports";
+import { CorePackageDeploymentOperationSchema, CorePackageDeploymentObservationSchema,
+  type CorePackageDeploymentAuthorization, type CorePackageDeploymentExecutor, type CorePackageDeploymentOperation,
+  type CorePackageDeploymentReview } from "./deployment-ports";
+
+const reference = CorePackageDeploymentOperationSchema.shape.executorId;
+const instant = z.string().datetime();
+const binding = { targetId: reference, operation: CorePackageDeploymentOperationSchema,
+  /** 原文件摘要与解析后的组合分别绑定，不从 JSON 重排后的字节冒充原文件摘要。 */
+  baseLockSha256: CoreArtifactHashSchema, candidateLockSha256: CoreArtifactHashSchema,
+  baseLock: CoreDeploymentLockSchema, candidateLock: CoreDeploymentLockSchema };
+
+/** 该决定须由原当前部署权、许可和维护批准权威在传入事务内取得；它不是浏览器输入。 */
+export const CorePackageDeploymentDecisionSchema = z.object({ ...binding,
+  format: z.literal("core-deployment-decision-1"), authorityReference: reference,
+  checkedAt: instant, validUntil: instant
+}).strict();
+export type CorePackageDeploymentDecision = z.infer<typeof CorePackageDeploymentDecisionSchema>;
+export const CorePackageDeploymentIntentPayloadSchema = CorePackageDeploymentDecisionSchema.extend({
+  format: z.literal("core-deployment-intent-1"), issuedAt: instant
+}).strict();
+const signed = <T extends z.ZodTypeAny>(payload: T) => z.object({ payload,
+  signature: z.string().length(128).regex(/^[a-f0-9]+$/) }).strict();
+export const CorePackageSignedDeploymentIntentSchema = signed(CorePackageDeploymentIntentPayloadSchema);
+export type CorePackageSignedDeploymentIntent = z.infer<typeof CorePackageSignedDeploymentIntentSchema>;
+export const CorePackageSignedDeploymentObservationSchema = signed(z.object({ ...binding,
+  format: z.literal("core-deployment-receipt-1"), observedAt: instant, validUntil: instant,
+  observation: CorePackageDeploymentObservationSchema,
+  /** 成功仍须目标核真实运行、健康和约定冒烟；失败须核原锁与无未决切换。 */
+  verification: z.discriminatedUnion("status", [
+    z.object({ status: z.literal("succeeded"), healthReceipt: reference, smokeReceipt: reference }).strict(),
+    z.object({ status: z.literal("failed"), unchangedReceipt: reference, unsettledChange: z.literal(false) }).strict(),
+    z.object({ status: z.literal("pending") }).strict(), z.object({ status: z.literal("unknown") }).strict()
+  ])
+}).strict());
+export type CorePackageSignedDeploymentObservation = z.infer<typeof CorePackageSignedDeploymentObservationSchema>;
+
+export interface CorePackageTrustedDeploymentPorts {
+  readonly targetId: string;
+  /** 运维固定的 Ed25519 SPKI DER 公钥，签发与目标观察使用不同信任根。 */
+  readonly intentPublicKey: string;
+  readonly observationPublicKey: string;
+  readonly authority: {
+    authorizeIn(transaction: PlatformCoreTransaction, operation: CorePackageDeploymentOperation,
+      record: CorePackagePreparationRecord, review: CorePackageDeploymentReview): Promise<CorePackageDeploymentDecision>;
+    /** 同一事务、同一决定，签发前后仍核当前权利；不得以旧决定代替。 */
+    revalidateIn(transaction: PlatformCoreTransaction, decision: CorePackageDeploymentDecision): Promise<void>;
+  };
+  readonly signer: {
+    /** 独立签发方先核原批准、权限与目标，不接受任意摘要签名；私钥不得进入 Web。 */
+    issue(payload: z.infer<typeof CorePackageDeploymentIntentPayloadSchema>): Promise<CorePackageSignedDeploymentIntent>;
+  };
+  readonly target: {
+    /** 只受理配置内目标的原号。持久受理、互斥、切换前复权与唯一执行归目标原通道。 */
+    accept(intent: CorePackageSignedDeploymentIntent): Promise<void>;
+    /** 当前获权管理人只查该原操作；不得借查询重发或续签意图。 */
+    readOriginal(operation: CorePackageDeploymentOperation): Promise<CorePackageSignedDeploymentObservation>;
+  };
+}
+
+function trustedKey(value: string) {
+  const key = createPublicKey({ key: Buffer.from(value, "base64"), type: "spki", format: "der" });
+  if (key.asymmetricKeyType !== "ed25519" || key.export({ type: "spki", format: "der" }).toString("base64") !== value)
+    throw new CoreAccessError("core_unavailable", "部署信任根须为固定的 Ed25519 公钥");
+  return key;
+}
+
+/** 可选参加者沿原装配接入；不含配置时由原派发服务保留 unavailable，不猜目标或授权。 */
+export function createTrustedCorePackageDeploymentExecutor(ports: CorePackageTrustedDeploymentPorts,
+  now: () => number = Date.now): CorePackageDeploymentExecutor {
+  const targetId = reference.parse(ports.targetId), intentPublicKey = ports.intentPublicKey, observationPublicKey = ports.observationPublicKey;
+  // 新办缺件不能在组装时破坏独立原读。类型合同仍要求完整端口，运行时逐用途拒绝不完整装配。
+  const authorize = typeof ports.authority?.authorizeIn === "function" ? ports.authority.authorizeIn.bind(ports.authority) : undefined,
+    revalidate = typeof ports.authority?.revalidateIn === "function" ? ports.authority.revalidateIn.bind(ports.authority) : undefined,
+    issue = typeof ports.signer?.issue === "function" ? ports.signer.issue.bind(ports.signer) : undefined,
+    accept = typeof ports.target?.accept === "function" ? ports.target.accept.bind(ports.target) : undefined,
+    read = typeof ports.target?.readOriginal === "function" ? ports.target.readOriginal.bind(ports.target) : undefined;
+  const requireKeys = () => {
+    try {
+      if (intentPublicKey === observationPublicKey) throw new Error("信任根须分离");
+      return { intent: trustedKey(intentPublicKey), receipt: trustedKey(observationPublicKey) };
+    } catch { throw new CoreAccessError("core_unavailable", "可信部署缺少分离的签发和目标观察信任根"); }
+  };
+  const grants = new WeakMap<CorePackageDeploymentAuthorization, { transaction: PlatformCoreTransaction;
+    decision: CorePackageDeploymentDecision; recordSha256: string }>();
+  const time = (from: string, until: string) => {
+    const at = now(), start = Date.parse(from), end = Date.parse(until);
+    if (!Number.isSafeInteger(at) || !Number.isFinite(start) || !Number.isFinite(end) || at < start || at >= end || start >= end)
+      throw new CoreAccessError("denied", "原部署依据不在有效时间内");
+  };
+  const signature = (key: ReturnType<typeof trustedKey>, value: { payload: unknown; signature: string }) => {
+    if (!verify(null, Buffer.from(requestFingerprint(value.payload), "ascii"), key, Buffer.from(value.signature, "hex")))
+      throw new CoreAccessError("denied", "原部署签名无法核实");
+  };
+  return {
+    id: targetId,
+    async authorize(transaction, operation, record, review) {
+      if (!authorize || !revalidate || !issue || !accept || !read)
+        throw new CoreAccessError("core_unavailable", "新部署缺少原权威、签发或独立结果读取");
+      requireKeys();
+      const op = CorePackageDeploymentOperationSchema.parse(operation), candidate = CorePackagePreparationRecordSchema.parse(record);
+      if (!transaction || "$transaction" in transaction || op.executorId !== targetId || candidate.sha256 !== op.sha256
+        || candidate.sha256 !== requestFingerprint(candidate.plan) || !review || review.status !== "checked"
+        || review.sha256 !== op.sha256 || review.targetId !== targetId
+        || !Number.isFinite(Date.parse(review.validUntil))
+        || review.candidateLockSha256 !== candidate.plan.files.find(file => file.file === "deployment/core.deployment.lock.json")?.sha256)
+        throw new CoreAccessError("revision_conflict", "派发须绑定原事务、目标和同一份已核交付材料");
+      const decision = CorePackageDeploymentDecisionSchema.parse(await authorize(transaction, structuredClone(op), structuredClone(candidate), structuredClone(review)));
+      if (decision.targetId !== targetId || !isDeepStrictEqual(decision.operation, op)
+        || decision.baseLockSha256 !== review.baseLockSha256 || decision.candidateLockSha256 !== review.candidateLockSha256
+        || !isDeepStrictEqual(decision.baseLock, candidate.plan.base) || !isDeepStrictEqual(decision.candidateLock, candidate.plan.candidate)
+        || Date.parse(decision.validUntil) > Date.parse(review.validUntil))
+        throw new CoreAccessError("revision_conflict", "部署决定与原主体、批准、候选或维护窗口不一致");
+      time(decision.checkedAt, decision.validUntil);
+      const authorization = Object.freeze({}) as CorePackageDeploymentAuthorization;
+      grants.set(authorization, { transaction, decision: structuredClone(decision), recordSha256: requestFingerprint(candidate) });
+      return authorization;
+    },
+    async submit(operation, record, authorization) {
+      const grant = authorization && grants.get(authorization);
+      if (authorization) grants.delete(authorization);
+      if (!grant || !isDeepStrictEqual(grant.decision.operation, operation) || grant.recordSha256 !== requestFingerprint(record))
+        throw new CoreAccessError("denied", "新部署缺少当前首次回调的原授权依据");
+      time(grant.decision.checkedAt, grant.decision.validUntil);
+      if (!revalidate || !issue || !accept) throw new CoreAccessError("core_unavailable", "原部署提交端口不可用");
+      await revalidate(grant.transaction, structuredClone(grant.decision));
+      const payload = CorePackageDeploymentIntentPayloadSchema.parse({ ...grant.decision, format: "core-deployment-intent-1", issuedAt: new Date(now()).toISOString() });
+      const intent = CorePackageSignedDeploymentIntentSchema.parse(await issue(structuredClone(payload)));
+      if (!isDeepStrictEqual(intent.payload, payload)) throw new CoreAccessError("revision_conflict", "签发方返回了另一份部署意图");
+      signature(requireKeys().intent, intent);
+      await revalidate(grant.transaction, structuredClone(grant.decision));
+      time(intent.payload.issuedAt, intent.payload.validUntil);
+      await accept(structuredClone(intent));
+    },
+    releaseAuthorization(authorization) { grants.delete(authorization); },
+    async observe(operation) {
+      const op = CorePackageDeploymentOperationSchema.parse(operation);
+      if (op.executorId !== targetId) throw new CoreAccessError("revision_conflict", "原派发属于另一受管目标");
+      if (!read) throw new CoreAccessError("core_unavailable", "目标原结果读取尚未装配");
+      const receipt = CorePackageSignedDeploymentObservationSchema.parse(await read(structuredClone(op)));
+      signature(trustedKey(observationPublicKey), receipt);
+      const { payload } = receipt, result = payload.observation;
+      if (payload.targetId !== targetId || !isDeepStrictEqual(payload.operation, op) || result.sha256 !== op.sha256
+        || result.dispatchId !== op.dispatchId || payload.verification.status !== result.status
+        || result.status === "succeeded" && !isDeepStrictEqual(result.current, payload.candidateLock)
+        || result.status === "failed" && !isDeepStrictEqual(result.current, payload.baseLock))
+        throw new CoreAccessError("revision_conflict", "目标原收据、实际锁或核验依据不一致");
+      time(payload.observedAt, payload.validUntil);
+      return result;
+    }
+  };
+}

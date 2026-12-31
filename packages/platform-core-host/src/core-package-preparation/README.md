@@ -97,6 +97,14 @@ GitHub 传输复用正式 `@rental-os/core-contracts/github-http`。本模块通
 
 可信宿主在 `composePlatformCorePackageAssembly` 显式注入 `deploymentExecutor`，其正式类型为 `CorePackageDeploymentExecutor`，由 `@rental-os/platform-core-host/core-package-preparation` 导出。`id` 固定目标身份；`authorize(transaction, operation, record)` 必须沿同一身份事务核当前部署权、软件许可及原维护批准；`submit(operation, record)` 办理真正的有界提交；`observe(operation)` 按原 ID 读取该目标的实际结果。缺执行器或持久意图存储时返回 `deployment_executor_unavailable`，平台没有默认部署许可。目标不能来自请求路径、任意命令、包内代码或凭据字段。
 
+受信宿主也可在同一装配中选 `trustedDeployment`，沿[签名适配](trusted-deployment.ts)提供当前部署权威、独立签发方和目标原通道；与 `deploymentExecutor` 互斥，不能给同一操作装两个执行者。该选项不从请求、包路径或环境字符串加载代码，不提供默认批准或目标实现。默认公共 API 尚未供给这些权威和目标通道时，仍保留原不可用结果，不能据此宣称已能部署。
+
+签名适配的 `authority.authorizeIn` 在原事务内核实际部署权、软件许可及原维护批准，返回绑定目标、原操作、两版完整锁、原文件摘要、权威引用及有效期的决定。原 `deploymentSourceGuard` 的同版材料核对结果交给它继续核验；材料检查不是部署许可。`revalidateIn` 在请求签发前和接受签发后仍核同一决定和当前权利。`signer.issue` 只调用独立的签发来源，须自行核原批准、目标和权利，不是任意摘要签名服务。Web 只持运维固定的 Ed25519 公钥，不存签名私钥。签名按原 `requestFingerprint(payload)` 的 ASCII 摘要核验；返回内容、目标、批准或窗口改变即拒绝。原文件摘要与解析后的锁分别绑定，不把重新排版的 JSON 摘要当成原文件摘要。
+
+本次 `authorize` 可返回不可序列化的短时依据，原派发只把它交给同一候选首次回调的 `submit`，结束、拒绝或竞争未取得首次派发时释放。依据只用一次，不落新执行账；原双向派发绑定仍是唯一持久权威。签发失应答、复权失败或目标受理后丢应答保留该绑定，只查原号，不再次签发或受理。旧执行器仍可返回 `void` 并使用原三参数授权/二参数提交合同。
+
+`target.accept` 必须由独立受管进程持久受理原号、独立验签、在切换前复权，并沿同一目标互斥及原发布流程处理实际切换；本适配不执行构建、迁移、命令或重启。`target.readOriginal` 只核原派发，返回独立观察信任根签名的原操作、实际锁及核验收据。成功须有健康和约定冒烟依据，确认失败须有原锁未变及无未决切换依据；其余保持 pending/unknown。原应用还将实际锁与原候选或原基线逐项核同。签发配置、部署权或维护批准失效不关闭仍有权的原读取；缺目标独立读口时拒绝相关新部署。目标读取须重新提供有效观察，不以旧观察到期推断失败或可重做。该适配的离线通过不证明独立部署进程、实际主机身份、数据库权利或版本切换已核收。
+
 正式入口为 `POST /api/platform/core-packages/dispatch-deployment`，请求只有 `sha256`、UUID `dispatchId` 和原 `approvalReference`。UUID 在正式合同中统一为小写，大小写写法不能形成另一派发身份。宿主 API 使用原 SaaS 身份及 `system:tenant:manage`，目标许可仍由执行器再核。准备相同候选不会产生新的部署许可。`POST /api/platform/core-packages/deployment-receipt` 只接收同一 `sha256`、`dispatchId`；两条路径及类型由 `.../core-package-preparation/deployment-protocol` 同源导出。
 
 应用把真实 `submit` 放进上述围栏，在原候选目录旁以独占文件 `.deployment-<sha256>.json` 及 `.deployment-id-<dispatchId>.json` 持久绑定候选、派发 ID、原主体、执行器及批准引用，两份绑定写完并同步后才提交。文件不包含凭据。候选与派发 ID 双向唯一；并发或重启后的同 ID 请求只核原结果，换候选、ID、主体、批准或执行器不能重派。原文件缺损、单边绑定、部分写入或提交失应答保留 `unknown`／冲突，不能删除意图再试。真正重新执行须交目标执行器的原恢复流程，不由此入口自动重做。

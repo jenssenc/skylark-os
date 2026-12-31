@@ -49,12 +49,18 @@ export interface CorePackageDeploymentExecutor {
   readonly id: string;
   /** 必须核实际目标的当前部署权和许可/维护批准；持有原身份/来源事务时调用。 */
   authorize(transaction: PlatformCoreTransaction, operation: CorePackageDeploymentOperation,
-    record: CorePackagePreparationRecord): Promise<void>;
+    record: CorePackagePreparationRecord, review?: CorePackageDeploymentReview): Promise<void | CorePackageDeploymentAuthorization>;
   /** 仅提交真实有界动作。此方法不会自动重试；长任务及失败恢复沿宿主原执行生命周期。 */
-  submit(operation: CorePackageDeploymentOperation, record: CorePackagePreparationRecord): Promise<void>;
+  submit(operation: CorePackageDeploymentOperation, record: CorePackagePreparationRecord,
+    authorization?: CorePackageDeploymentAuthorization): Promise<void>;
+  /** 原管理事务退出、拒绝或未取得首次派发时销毁短时依据；不是持久执行权。 */
+  releaseAuthorization?(authorization: CorePackageDeploymentAuthorization): void;
   /** 沿同一派发 ID 只读原执行结果及真实锁。来源失权不阻止恢复原结果。 */
   observe(operation: CorePackageDeploymentOperation): Promise<CorePackageDeploymentObservation>;
 }
+declare const deploymentAuthorizationBrand: unique symbol;
+/** 只在原派发回调内使用的不可序列化依据，签名和目标端仍须独立核权。 */
+export interface CorePackageDeploymentAuthorization { readonly [deploymentAuthorizationBrand]: true }
 export interface CorePackageDeploymentOperationStore {
   /** 原候选摘要与派发 ID 双向唯一绑定；崩溃后不能换 ID 或候选再次执行。 */
   claimDeployment(operation: CorePackageDeploymentOperation): { claimed: boolean; operation: CorePackageDeploymentOperation };

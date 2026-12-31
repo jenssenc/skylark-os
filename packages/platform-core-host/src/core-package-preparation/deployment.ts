@@ -18,7 +18,8 @@ export function composeCorePackageDeployment<Tx extends PlatformCoreTransaction>
 }): CorePackageDeploymentApplication {
   const now = input.now ?? Date.now, principals = new PlatformPrincipalAuthority(input.users, now, input.users.currentIdentity);
   const executor = input.executor && { id: input.executor.id, authorize: input.executor.authorize.bind(input.executor),
-    submit: input.executor.submit.bind(input.executor), observe: input.executor.observe.bind(input.executor) };
+    submit: input.executor.submit.bind(input.executor), observe: input.executor.observe.bind(input.executor),
+    releaseAuthorization: input.executor.releaseAuthorization?.bind(input.executor) };
   const unavailable = (): CorePackageDeploymentResult => ({ status: "unavailable", error: {
     code: "deployment_executor_unavailable", message: "宿主未接入可信部署执行器及持久派发存储，候选仍为待部署"
   } });
@@ -81,22 +82,24 @@ export function composeCorePackageDeployment<Tx extends PlatformCoreTransaction>
       if (!executor || !input.store?.claimDeployment || !input.store.readDeployment) return unavailable();
       let claimedOrUncertain = false;
       try {
-        await input.guard.withAccess(request.sha256, async (record, transaction, revalidate) => {
+        await input.guard.withAccess(request.sha256, async (record, transaction, revalidate, review) => {
           const identity = getRequestIdentity();
           if (identity?.tenantId !== "tenant_platform" || !identity.userId || identity.audience !== "operator")
             throw new CoreAccessError("denied", "部署提交缺少原平台管理主体");
           const operation = CorePackageDeploymentOperationSchema.parse({ ...request, format: "core-deployment-dispatch-1",
             executorId: executor.id, actor: { tenantId: identity.tenantId, userId: identity.userId }, requestedAt: new Date(now()).toISOString() });
-          await executor.authorize(transaction, structuredClone(operation), structuredClone(record));
-          await revalidate();
-          // 文件意图不随外部提交或数据库事务失败撤回；崩溃窗口只能沿同 ID 观察/人工恢复。
-          claimedOrUncertain = true;
-          const claim = input.store!.claimDeployment!(operation);
-          claimedOrUncertain = claim.claimed;
-          const checked = original(query, operation.actor, operation.approvalReference);
-          if (!checked || !isDeepStrictEqual(claim.operation, checked) || checked.executorId !== executor.id)
-            throw new CoreAccessError("operation_conflict", "部署派发意图与原候选不一致");
-          if (claim.claimed) await executor.submit(structuredClone(checked), structuredClone(record));
+          const authorization = await executor.authorize(transaction, structuredClone(operation), structuredClone(record), review);
+          try {
+            await revalidate();
+            // 文件意图不随外部提交或数据库事务失败撤回；崩溃窗口只能沿同 ID 观察/人工恢复。
+            claimedOrUncertain = true;
+            const claim = input.store!.claimDeployment!(operation);
+            claimedOrUncertain = claim.claimed;
+            const checked = original(query, operation.actor, operation.approvalReference);
+            if (!checked || !isDeepStrictEqual(claim.operation, checked) || checked.executorId !== executor.id)
+              throw new CoreAccessError("operation_conflict", "部署派发意图与原候选不一致");
+            if (claim.claimed) await executor.submit(structuredClone(checked), structuredClone(record), authorization || undefined);
+          } finally { if (authorization) executor.releaseAuthorization?.(authorization); }
         }, { approvalReference: request.approvalReference, executorId: executor.id });
       } catch (error) {
         if (claimedOrUncertain) return unknown(query);
