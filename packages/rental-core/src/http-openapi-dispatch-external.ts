@@ -9,7 +9,7 @@ const time: SchemaObject = { ...text, format: "date-time" };
 const provider: SchemaObject = { ...text, pattern: "^[a-z][a-z0-9_-]{0,79}$" };
 const bounded = (maxLength: number): SchemaObject => ({ ...text, minLength: 1, maxLength });
 const values = (...items: string[]): SchemaObject => ({ ...text, enum: items });
-const obj = (properties: Record<string, SchemaObject>) => objectOf(properties, Object.keys(properties), false);
+const obj = (properties: Record<string, SchemaObject>, required = Object.keys(properties)) => objectOf(properties, required, false);
 const list = (items: SchemaObject, maxItems: number, minItems = 0): SchemaObject => ({ ...arrayOf(items), maxItems, minItems });
 const number: SchemaObject = { type: "number", minimum: 0 };
 const stop: SchemaObject = { type: "integer", minimum: 0, maximum: 101 };
@@ -51,10 +51,13 @@ export const DISPATCH_EXTERNAL_SCHEMAS: Record<string, SchemaObject> = {
     obj({ ...route, observedAt: time, fallback: values("manual_schedule"), ...unavailable }),
     obj({ ...route, observedAt: time, fallback: values("manual_schedule"), ...unknown }),
     obj({ ...route, observedAt: time, fallback: values("manual_schedule"), status: values("observed"), provider, departureAt: time,
-      points: list(obj({ stop, coordinate, handlingSeconds: { type: "integer", minimum: 0 } }), 102, 3),
+      sourceRevision: { type: "integer", minimum: 1, maximum: 2147483647, description: "采用的原派单或实际救援接管修订" },
+      sourceStops: { ...list(stop, 102, 2), description: "按 points 顺序对应，0 为本次安排起点，其余为原路线站号，末点为原站数加一的原仓归返点" },
+      points: list(obj({ stop, coordinate, handlingSeconds: { type: "integer", minimum: 0 } }), 102, 2),
       observation: obj({ observedAt: time, expiresAt: time, quality: values("live_traffic", "historical", "static"),
         legs: list(obj({ fromStop: { ...stop, maximum: 100 }, toStop: { ...stop, minimum: 1 }, distanceMeters: number,
-          durationSeconds: number, estimatedArrivalAt: time }), 101, 1) }) })
+          durationSeconds: number, estimatedArrivalAt: time }), 101, 1) }) },
+      [...Object.keys(route), "observedAt", "fallback", "status", "provider", "departureAt", "points", "observation"])
   ] },
   DispatchCarrierCallbackReceipt: callbackReceipt
 };

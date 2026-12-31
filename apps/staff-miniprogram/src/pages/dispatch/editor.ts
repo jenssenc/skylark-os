@@ -4,7 +4,7 @@ import { serverNow } from "../../core/clock";
 import { newKey } from "../../core/keys";
 import { zoneSupported, zonedToInstant } from "../../core/time";
 import { actionNames, type TaskAction, type TaskEvent } from "../../api/dispatch";
-import { incidents, itemTitle, taskActions } from "./presentation";
+import { incidents, itemTitle, reliefItems, taskActions } from "./presentation";
 
 export type HandoverProof = { orderId: string; stop: number; stage: "pickup" | "return"; operationKey: string };
 export const emptyEditor = () => ({ action: "" as TaskAction | "", title: "", reason: "", reference: "", custody: "", contactAttempt: "", positionReference: "",
@@ -15,6 +15,7 @@ export const emptyEditor = () => ({ action: "" as TaskAction | "", title: "", re
 export type Editor = ReturnType<typeof emptyEditor>;
 
 function itemsFor(route: DispatchRouteDetail, action: TaskAction) {
+  if (action === "relief_accept") return reliefItems(route) ?? [];
   return (route.preview.manifest ?? []).flatMap((row, index) => {
     const visited = index + 1 < route.stop, outbound = route.plan.stops[index].source.direction === "outbound";
     if (action === "depart") return outbound ? row.items : [];
@@ -31,6 +32,7 @@ export function editTask(route: DispatchRouteDetail, action: TaskAction, proofs:
   editor.title = actionNames[action];
   editor.editableTime = zoneSupported(route.preview.timeZone);
   editor.checks = itemsFor(route, action).map(row => ({ id: row.allocationId, quantity: row.quantity, checked: false, actual: "", title: itemTitle(row) }));
+  if (action === "relief_accept") editor.positionReference = route.relief!.plan.positionReference;
   if (action === "handover") {
     const { source } = route.plan.stops[route.stop - 1];
     editor.orderId = source.orderId;
@@ -46,6 +48,7 @@ export function editTask(route: DispatchRouteDetail, action: TaskAction, proofs:
   if (action === "incident") {
     editor.incidentChoices.push({ value: "", name: "请选择异常类型" });
     for (const kind of Object.keys(incidents) as Array<DispatchIncident["kind"]>) {
+      if ((route.returnLoad || route.execution?.plan.mode === "return") && kind !== "vehicle" && kind !== "driver") continue;
       if ((kind === "refused" || kind === "absent") && route.state !== "in_review") continue;
       if (["missing", "damage", "lost"].includes(kind) && !editor.checks.length) continue;
       editor.incidentChoices.push({ value: kind, name: incidents[kind] });
@@ -90,8 +93,17 @@ export function buildTask(route: DispatchRouteDetail, editor: Editor, signature?
     return { ...base, action, stop: route.stop, goods, reference };
   }
   if (action === "accept" || action === "decline") return { ...base, action };
+  if (action === "relief_decline") return { ...base, action, offerOperationId: route.relief!.operationId };
   if (action === "arrive") return { ...base, action, stop: route.stop };
   if (!reference) throw new Error("请填写本次凭证编号");
+  if (action === "relief_accept") {
+    const relief = route.relief!, goods = reliefItems(route);
+    if (!goods || editor.checks.length !== goods.length || editor.checks.some((row, index) => !row.checked
+      || row.id !== goods[index].allocationId || row.quantity !== goods[index].quantity)) throw new Error("请逐项清点本次接管物品与原安排数量");
+    if (Date.parse(base.occurredAt) < Date.parse(relief.plan.startsAt)) throw new Error("尚未到原安排的接管时点，请核对原安排");
+    return { ...base, action, reference, offerOperationId: relief.operationId, positionReference: relief.plan.positionReference,
+      goods: goods.map(({ allocationId, quantity }) => ({ allocationId, quantity })) };
+  }
   if (action === "warehouse") {
     if (editor.returns.some(row => !row.reference.trim())) throw new Error("请逐站核对原归还操作号");
     return { ...base, action, reference, returns: editor.returns.map(row => ({ stop: row.stop, reference: row.reference.trim() })) };

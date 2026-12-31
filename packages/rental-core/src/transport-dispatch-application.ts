@@ -19,6 +19,10 @@ import { DISPATCH_VIEW, DISPATCH_EXECUTE, DISPATCH_MANAGE, DISPATCH_RESOURCE, di
 import { readDispatchOrigin } from "./postgres-dispatch-source";
 import { assessDispatch, prepareAssignment, prepareDecision } from "./postgres-dispatch-admission";
 import { prepareDispatchExecution } from "./postgres-dispatch-execution";
+import { assessDispatchRelief, prepareDispatchRelief } from "./postgres-dispatch-relief";
+import { dispatchReliefAssessment, dispatchReliefAssignment, dispatchReliefAcceptance, dispatchReliefCancellation, dispatchReliefDecline,
+  type DispatchReliefAssessment, type DispatchReliefAssignment, type DispatchReliefAcceptance,
+  type DispatchReliefCancellation, type DispatchReliefDecline, type DispatchReliefCommand } from "./transport-dispatch-relief";
 import { dispatchStockSource } from "./postgres-dispatch-inventory";
 import { dispatchExternalAvailability, dispatchExternalUnavailable, queryDispatchCarrier, queryDispatchRouting } from "./postgres-dispatch-external";
 import { readDispatchCarrierCallback, receiveDispatchCarrierCallback } from "./dispatch-carrier-callback";
@@ -31,7 +35,7 @@ import { appendDispatchRoute, dispatchClock, dispatchResourceVersion, listDispat
 const action = "rental.transport.dispatch";
 const operationKey = (actor: DispatchActor, operationId: string) => requestFingerprint([actor.audience, actor.userId, operationId]);
 const reference = { action: z.enum(["resource", "assign", "accept", "decline", "cancel", "depart", "arrive", "handover", "warehouse",
-    "incident", "backhaul", "receive_return"]),
+    "incident", "backhaul", "receive_return", "relief_assign", "relief_accept", "relief_cancel", "relief_decline"]),
   operationId: dispatchOperation };
 const record = z.object({ locationId: assetProfileId, kind: z.enum(["driver", "capacity", "route"]),
   orderIds: z.array(assetProfileId).min(1).max(100).optional(),
@@ -40,8 +44,9 @@ const record = z.object({ locationId: assetProfileId, kind: z.enum(["driver", "c
     z.object({ ...reference, status: z.literal("rejected"), message: z.string().min(1) }).strict()
   ]) }).strict();
 type Stored = z.infer<typeof record>;
-type RouteWrite = DispatchAssignment | DispatchDecision | DispatchCancellation | DispatchExecution | DispatchIntake;
-const routePermission = (name: RouteWrite["action"]) => ["assign", "cancel", "receive_return"].includes(name) ? DISPATCH_MANAGE : DISPATCH_EXECUTE;
+type RouteWrite = DispatchAssignment | DispatchDecision | DispatchCancellation | DispatchExecution | DispatchIntake | DispatchReliefCommand;
+const routePermission = (name: RouteWrite["action"]) => ["assign", "cancel", "receive_return", "relief_assign", "relief_cancel"].includes(name)
+  ? DISPATCH_MANAGE : DISPATCH_EXECUTE;
 
 function read<T extends z.ZodTypeAny>(schema: T, input: unknown): z.output<T> {
   const result = schema.safeParse(input);
@@ -193,6 +198,20 @@ export class TransportDispatchApplication {
   receiveReturn(input: DispatchIntake) { return this.writeRoute(read(dispatchIntake, input)); }
   cancel(input: DispatchCancellation) { return this.writeRoute(read(dispatchCancellation, input)); }
 
+  reliefPreview(input: DispatchReliefAssessment) {
+    const query = read(dispatchReliefAssessment, input);
+    return this.run(DISPATCH_MANAGE, async (tx, actor) => {
+      const current = await readDispatchRoute(tx, actor, query.routeId);
+      if (!current) throw new NotFoundException("当前范围未找到原故障路线");
+      return assessDispatchRelief(tx, actor, this.services, current, query);
+    });
+  }
+
+  assignRelief(input: DispatchReliefAssignment) { return this.writeRoute(read(dispatchReliefAssignment, input)); }
+  acceptRelief(input: DispatchReliefAcceptance) { return this.writeRoute(read(dispatchReliefAcceptance, input)); }
+  cancelRelief(input: DispatchReliefCancellation) { return this.writeRoute(read(dispatchReliefCancellation, input)); }
+  declineRelief(input: DispatchReliefDecline) { return this.writeRoute(read(dispatchReliefDecline, input)); }
+
   private writeRoute(request: RouteWrite): Promise<DispatchReceipt> {
     const { operationId } = request;
     return this.run(routePermission(request.action), async (tx, actor) => {
@@ -211,6 +230,9 @@ export class TransportDispatchApplication {
             if (request.action === "assign") next = await prepareAssignment(tx, actor, this.services, request);
             else if (request.action === "accept" || request.action === "decline" || request.action === "cancel")
               next = await prepareDecision(tx, actor, this.services, current!, request);
+            else if (request.action === "relief_assign" || request.action === "relief_accept"
+              || request.action === "relief_cancel" || request.action === "relief_decline")
+              next = await prepareDispatchRelief(tx, actor, this.services, current!, request);
             else next = await prepareDispatchExecution(tx, actor, this.services, current!, request);
           } catch (error) {
             if (!(error instanceof ConflictException || error instanceof BadRequestException)) throw error;
@@ -243,6 +265,9 @@ export class TransportDispatchApplication {
       const { routeId, revision, planRevision, state, stop, recordedAt, occurredAt, plan, preview, command, originReceipts } = route;
       const manage = actor.managesRoute(route.createdBy);
       return { routeId, revision, planRevision, state, stop, recordedAt, occurredAt, plan, preview, originReceipts,
+        ...(route.execution && { execution: route.execution }),
+        ...(command.action === "relief_assign" && route.reliefPreview
+          && { relief: { revision, operationId: route.operationId, plan: command.plan, preview: route.reliefPreview } }),
         action: command.action, ...(manage && { reason: command.reason }),
         ...(manage && command.action === "incident" && { incident: { kind: command.kind, reference: command.reference,
           custody: command.custody, contactAttempt: command.contactAttempt, positionReference: command.positionReference,

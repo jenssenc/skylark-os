@@ -3,6 +3,7 @@ import { arrayOf, clientOperation, objectOf, ref, type ContractOperation, type S
 import { ASSET_PROFILE_ID_PATTERN, ASSET_PROFILE_OPERATION_PATTERN } from "./asset-operating-profile";
 import { dispatchPermission } from "./http-dispatch-policy";
 import { DISPATCH_EXTERNAL_SCHEMAS, dispatchExternalCapability } from "./http-openapi-dispatch-external";
+import { DISPATCH_RELIEF_SCHEMAS } from "./http-openapi-dispatch-relief";
 import { DISPATCH_EXCEPTIONS, DISPATCH_PENDING_PAGE, DISPATCH_STATES, dispatchCommand } from "./transport-dispatch";
 
 const obj = (fields: Record<string, SchemaObject>, required = Object.keys(fields)) => objectOf(fields, required, false);
@@ -62,6 +63,7 @@ const routeDetail = { ...routeFields, planRevision: positive, occurredAt: time, 
   preview: ref("DispatchPreview"), originReceipts: arrayOf(text), action: values(...routeActions) };
 export const DISPATCH_SCHEMAS: Record<string, SchemaObject> = {
   ...DISPATCH_EXTERNAL_SCHEMAS,
+  ...DISPATCH_RELIEF_SCHEMAS,
   DispatchPersonalProgress: obj({ orderId: id, stops: list(obj({ direction, plannedAt: time,
     status: values("scheduled", "travelling", "arrived", "in_transit", "completed", "follow_up") }), 2) }),
   DispatchCapabilities: obj({ locationId: id, observedAt: time,
@@ -76,7 +78,9 @@ export const DISPATCH_SCHEMAS: Record<string, SchemaObject> = {
     activeOnly: { ...bool, description: "只查当前已派和执行中的路线，含未交回的异常及退回任务。" } }, ["locationId"]),
   DispatchPage: obj({ rows: list(obj({ ...routeFields, planRevision: positive, driverId: id, driverRevision: positive,
     capacityId: id, capacityRevision: positive, plannedStartAt: time,
-    plannedEndAt: { ...time, description: "计划卸货结束时间，实际占用沿原交接及回仓核对。" } }), 50), nextAfter: nullable(routeId) }),
+    plannedEndAt: { ...time, description: "计划卸货结束时间，实际占用沿原交接及回仓核对。" },
+    responsibilityStartAt: time, offeredDriverId: id }, [...Object.keys(routeFields), "planRevision", "driverId", "driverRevision",
+      "capacityId", "capacityRevision", "plannedStartAt", "plannedEndAt"]), 50), nextAfter: nullable(routeId) }),
   DispatchRouteKey: obj({ routeId, revision: { ...positive,
     description: "调度员按管理范围核对历史修订，司机仅可查看当前获派计划内的修订。" } }, ["routeId"]),
   DispatchAssessment: obj({ expectedRevision: number, plan: ref("DispatchPlan") }),
@@ -106,7 +110,7 @@ export const DISPATCH_SCHEMAS: Record<string, SchemaObject> = {
   DispatchRouteDetail: obj({ ...routeDetail, reason: bounded(500), incident: obj({ ...incident, ...extraEvidence,
     stockSourceDocumentNo: { ...bounded(100), description: "未交付数量件原库存作业的来源单据号，仅关联本次异常修订" }
   }, Object.keys(incident)),
-    returnLoad: obj(returnLoad) }, Object.keys(routeDetail)),
+    returnLoad: obj(returnLoad), execution: ref("DispatchReliefExecution"), relief: ref("DispatchReliefOffer") }, Object.keys(routeDetail)),
   DispatchOrigin: obj({ ...origin,
     local: obj({ locationId: id, mode: text, categoryCode: id, appointmentAt: time, hasDestination: bool,
       destinationKind: values("customer_address", "tenant_location") }, ["locationId", "mode", "categoryCode", "appointmentAt", "hasDestination"]),
@@ -133,6 +137,11 @@ function endpoint(suffix: string, name: string, summary: string, response: strin
       schema: operationId, description: "须与原操作号一致" }] : [] };
 }
 export const DISPATCH_OPERATIONS: ContractOperation[] = [
+  endpoint("relief/preview", "ReliefPreview", "沿原故障和在途清单核定救援人车、原剩余站序或退回安排", "ReliefPreview", "ReliefAssessment"),
+  endpoint("relief/assign", "AssignRelief", "按试排原依据安排救援，实物接管另由接收人确认", "Receipt", "ReliefAssignment"),
+  endpoint("relief/accept", "AcceptRelief", "接收人核对原位置、在途物品和原安排后确认实际责任交接", "Receipt", "ReliefAcceptance"),
+  endpoint("relief/cancel", "CancelRelief", "撤回尚未实物接管的原救援安排，原路线和在途责任继续核对", "Receipt", "ReliefCancellation"),
+  endpoint("relief/decline", "DeclineRelief", "本次接收人拒绝原救援安排，保留原责任和待办", "Receipt", "ReliefDecline"),
   clientOperation("get", "/api/client/v1/orders/{orderId}/dispatch", "getClientDispatchProgress",
     "读取本人订单各方向当前安排或最近结果。空列表表示尚无安排，正式交付、计租和库存沿原订单核对", { responseSchema: "DispatchPersonalProgress" }),
   endpoint("capabilities/{locationId}", "Capabilities", "读取获权地点实际承运、地图参加者状态及原人工办理方式", "Capabilities"),

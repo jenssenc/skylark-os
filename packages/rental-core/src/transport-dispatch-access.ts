@@ -49,10 +49,10 @@ export function dispatchActor(permission: string) {
     if (!id || locations && !locations.includes(id)) throw new ForbiddenException("路线涉及未获权地点");
   };
   const managesRoute = (createdBy: string) => allowed(DISPATCH_MANAGE) && (!own || createdBy === userId);
-  const route = (plan: DispatchPlan, createdBy: string) => {
+  const route = (plan: DispatchPlan, createdBy: string, driverId = plan.driverId, offeredDriverId?: string) => {
     site(plan.locationId);
     // 兼任司机的本人范围调度员可以执行他人派来的任务，改派和取消仍须有该路线的管理范围。
-    const assigned = permission !== DISPATCH_MANAGE && allowed(DISPATCH_EXECUTE) && plan.driverId === userId;
+    const assigned = permission !== DISPATCH_MANAGE && allowed(DISPATCH_EXECUTE) && (driverId === userId || offeredDriverId === userId);
     if (!allowed("rental-os:order:view") || !(managesRoute(createdBy) || assigned))
       throw new NotFoundException("当前范围未找到路线");
   };

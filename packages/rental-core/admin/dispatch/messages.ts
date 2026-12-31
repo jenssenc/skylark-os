@@ -9,7 +9,8 @@ export const stateLabels: Record<DispatchRouteDetail["state"], string> = {
 };
 export const actionLabels: Record<DispatchCommand["action"], string> = {
   resource: "核定人员与运力", assign: "派单", accept: "接单", decline: "拒单", cancel: "取消派单", depart: "装载出发",
-  arrive: "登记到场", handover: "核对交接", warehouse: "核对回仓", incident: "报告运输异常", backhaul: "中止返仓", receive_return: "独立清点接收"
+  arrive: "登记到场", handover: "核对交接", warehouse: "核对回仓", incident: "报告运输异常", backhaul: "中止返仓", receive_return: "独立清点接收",
+  relief_assign: "安排故障接力", relief_accept: "确认接力接管", relief_cancel: "取消接力安排", relief_decline: "拒绝接力安排"
 };
 export const incidentLabels: Record<DispatchIncident["kind"], string> = {
   refused: "客户拒收", absent: "客户不在", address: "地址有误", window: "时段有误", vehicle: "车辆故障", driver: "人员异常",
@@ -32,6 +33,27 @@ export const originLabels: Record<string, string> = {
 };
 
 export const dispatchMessages: AdminMessages = {
+  "安排故障接力": "Arrange incident relief", "确认接力接管": "Confirm relief handover", "取消接力安排": "Cancel relief arrangement",
+  "拒绝接力安排": "Decline relief arrangement",
+  "接管前人员": "Driver before handover", "接管前运力": "Capacity before handover",
+  "接管人员": "Relief driver", "接管运力": "Relief capacity", "接管后安排": "Plan after handover",
+  "回原仓核验": "Return to the original depot for verification", "沿原剩余站点继续": "Continue through the original remaining stops",
+  "原故障位置依据": "Original incident position evidence", "计划接管": "Planned custody handover",
+  "接管后预计卸货结束": "Expected unloading completion after handover", "原故障修订": "Original incident revision",
+  "原路线修订": "Original route revision", "接管装卸 / 返程 / 卸货（分钟）": "Handover handling / return travel / unloading (min)",
+  "接管物品与数量": "Goods and quantities for handover", "原救援安排清单无随车物品": "The original relief manifest contains no goods on board",
+  "接管后站序": "Stop sequence after handover", "站序": "Stop number", "救援分段占用": "Relief load by route segment",
+  "请核对救援人员、运力、位置与剩余站点": "Check relief personnel, capacity, position and remaining stops.",
+  "救援依据已变化，请重新试排": "Relief evidence changed. Preview the arrangement again.",
+  "救援安排须由接收人核对实物后确认接管，当前保管责任继续沿原件。": "The receiving driver verifies the goods and confirms custody. Current custody continues under the original record until acceptance.",
+  "接管装卸（分钟）": "Custody handover handling (min)", "已人工核对救援行驶缓冲与原预约窗": "I checked the relief travel buffers against the original appointment windows",
+  "试排救援安排": "Preview relief arrangement", "取消本次待接管安排后，实物与保管责任继续沿原路线核对。": "After cancelling this pending arrangement, verify goods and custody on the original route.",
+  "原救援安排号": "Original relief arrangement operation ID", "待接管人员": "Driver awaiting custody handover",
+  "当前责任开始": "Current responsibility started at", "当前保管人": "Current custodian", "当前运力": "Current capacity",
+  "原救援安排与待接管清单": "Original relief arrangement and handover manifest", "原安排修订": "Original arrangement revision",
+  "已核实的接管记录": "Verified custody handover", "实际接管": "Actual custody handover", "接管凭证": "Custody handover evidence",
+  "原派单计划": "Original route assignment",
+  "本修订未带原故障位置，请查阅原安排或故障修订并填写原依据。": "This revision omits the original incident position. Consult the original arrangement or incident revision and enter its original evidence.",
   "核对送出任务": "Review outbound delivery", "核对回收任务": "Review collection", "核对承运原件": "Review carrier records",
   "本单路线与修订": "Routes and revisions for this order", "承运去程": "Outbound carrier", "承运返程": "Return carrier",
   "核对调拨运输记录": "Review transfer transport records",

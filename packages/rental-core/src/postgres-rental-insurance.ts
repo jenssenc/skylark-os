@@ -6,7 +6,7 @@ import { z } from "zod";
 import { insuranceBinding, insuranceHash, insuranceObservation, insuranceOffer, insurancePlan, insurancePrepare, insuranceSubmit, insuranceRelated,
   type InsuranceOperationReceipt, type InsurancePolicy, type InsuranceRequest } from "./rental-insurance";
 import type { InsuranceDispatch, InsuranceScope } from "./rental-insurance-ports";
-import { insuranceOrderSource } from "./postgres-rental-insurance-source";
+import { insuranceOrderSource, insuranceScope } from "./postgres-rental-insurance-source";
 import { requestFingerprint as hash } from "./postgres-idempotency";
 
 export const insuranceAction = "rental.insurance.command";
@@ -31,10 +31,11 @@ export type InsuranceRecord = InsuranceScope & { id: string; revision: number; f
 export const insuranceInconsistent = () => new ConflictException("原保险申请、修订或保险人收据不可核对，请保留原号");
 
 function eventFingerprint(scope: InsuranceScope, id: string, row: Omit<EventRow, "fingerprint">) {
-  return hash([scope, id, { ...row, recordedAt: row.recordedAt.toISOString() }]);
+  return hash([insuranceScope(scope), id, { ...row, recordedAt: row.recordedAt.toISOString() }]);
 }
 
-export async function readRentalInsurance(tx: Prisma.TransactionClient, scope: InsuranceScope, id: string) {
+export async function readRentalInsurance(tx: Prisma.TransactionClient, actor: InsuranceScope, id: string) {
+  const scope = insuranceScope(actor);
   const headers = await tx.$queryRaw<Array<{ revision: number }>>(sql`SELECT revision FROM rental_insurance_records
     WHERE "tenantId"=${scope.tenantId} AND "workspaceId"=${scope.workspaceId} AND "orderId"=${scope.orderId} AND id=${id}::uuid`);
   if (!headers.length) return null;

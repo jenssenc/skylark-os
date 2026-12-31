@@ -2,6 +2,7 @@
 import { ConflictException, ForbiddenException } from "@nestjs/common";
 import { getRequestIdentity } from "@rental-os/platform-server/request-identity";
 import { requestFingerprint as hash } from "./postgres-idempotency";
+import { randomUUID } from "node:crypto";
 import { exitAuthority } from "./asset-exit-policy";
 import { RentalAssetExitApplication } from "./asset-exit-application";
 import { assertForecastCurrent, type ForecastActor } from "./forecast-access";
@@ -9,35 +10,65 @@ import type { ForecastServices } from "./forecast-application";
 import type { ForecastSourceRun, ForecastEvaluationRun } from "./forecast";
 import type { ForecastAdvice, ForecastAdviceGenerateInput, ForecastAdviceEvidence, ForecastAdvicePreparation, ForecastAdviceEffect } from "./forecast-advice";
 import type { AssetExitSource } from "./asset-exit";
-import { assessMaintenanceAdvice, assertMaintenanceAdviceRead, observeMaintenanceAdvice, type MaintenanceAdviceTarget } from "./forecast-advice-maintenance";
+import { assessMaintenanceAdvice, assertMaintenanceAdviceRead, assertMaintenanceTargetVisible, observeMaintenanceAdvice, type MaintenanceAdviceTarget } from "./forecast-advice-maintenance";
+import type { Prisma } from "@prisma/client";
+import { assessSupplyAdvice, readAdviceSupply, supplyTarget, supplyPreparation, observeSupplyAdvice, type SupplyAdviceTarget } from "./forecast-advice-supply";
+import { maintenancePreparation } from "./forecast-advice-maintenance";
+import { assessPricingAdvice, readAdvicePricing, assertAdvicePricingAuthority, pricingPreparation, observePricingAdvice,
+  type PricingAdviceTarget } from "./forecast-advice-pricing";
 
-export type AdviceTarget = AssetExitSource | MaintenanceAdviceTarget;
+export type AdviceTarget = AssetExitSource | MaintenanceAdviceTarget | SupplyAdviceTarget | PricingAdviceTarget;
 export const isMaintenanceTarget=(target:AdviceTarget):target is MaintenanceAdviceTarget=>"type" in target && target.type==="maintenance";
+export const isSupplyTarget=(target:AdviceTarget):target is SupplyAdviceTarget=>"type" in target && target.type==="supply";
+export const isPricingTarget=(target:AdviceTarget):target is PricingAdviceTarget=>"type" in target && target.type==="pricing";
+export function adviceTargetDeadline(target:AdviceTarget|null) {
+  if (!target) return null;
+  return isMaintenanceTarget(target) ? target.control.startAt
+    : isSupplyTarget(target) ? target.terms.expectedAt : isPricingTarget(target) ? target.plan.draft?.effectiveTo ?? null : null;
+}
+export function advicePreparationTarget(target:AdviceTarget,operationId:string):ForecastAdvicePreparation["target"] {
+  if (isMaintenanceTarget(target)) return maintenancePreparation(target,operationId);
+  if (isSupplyTarget(target)) return supplyPreparation(target,operationId);
+  if (isPricingTarget(target)) return pricingPreparation(target,operationId);
+  return {kind:"asset_exit.propose",objectId:randomUUID(),operationId,expectedRevision:0,
+    prefill:{target:target.target,quantity:target.remainingQuantity},requiresOriginalConfirmation:true};
+}
 
 export interface AdviceAssessment {
   readiness:ForecastAdvice["readiness"];reason:string;assumptions:string[];expectedImpact:string;invalidation:string[];
   evidence:ForecastAdviceEvidence;target:AdviceTarget|null;targetHash:string|null;
 }
-export function assertAdviceTargetRead(actor:ForecastActor,target:AdviceTarget) {
-  if (isMaintenanceTarget(target)) assertMaintenanceAdviceRead(actor);
+export async function assertAdviceTargetRead(tx:Prisma.TransactionClient,services:ForecastServices,actor:ForecastActor,target:AdviceTarget) {
+  if (isMaintenanceTarget(target)) await assertMaintenanceTargetVisible(tx,services,actor,target);
+  else if (isSupplyTarget(target)) await readAdviceSupply(tx,actor,target.id);
+  else if (isPricingTarget(target)) assertAdvicePricingAuthority(actor);
   else exitAuthority(getRequestIdentity(),actor.tenantId,actor.workspaceId);
 }
 export async function assessAdvice(services:ForecastServices,actor:ForecastActor,input:ForecastAdviceGenerateInput,
-  source:ForecastSourceRun,evaluation:ForecastEvaluationRun|undefined,observedAt:string):Promise<AdviceAssessment> {
+  source:ForecastSourceRun,evaluation:ForecastEvaluationRun|undefined,observedAt:string,comparison?:ForecastSourceRun):Promise<AdviceAssessment> {
   const original=source.input,{kind,itemGroupId}=input;
   if (!original.itemGroupIds.includes(itemGroupId)) throw new ForbiddenException("建议型号不在固定输入范围");
   assertForecastCurrent(actor,original.locationId);
   if (evaluation && (evaluation.evaluation.sourceRunId!==source.runId || evaluation.inputSha256!==source.inputSha256))
     throw new ConflictException("预测评估与固定输入不是同一原件");
   const demands=original.waitlist.filter(row=>row.locationId===original.locationId && row.status==="active"
-    && row.conversion?.state!=="observed" && row.startAt>observedAt && row.originalMissing.some(line=>line.itemGroupId===itemGroupId));
-  const unique=new Map(demands.map(row=>[row.demandIdentity,row]));
+    && row.conversion?.state!=="observed" && Date.parse(row.startAt)>Date.parse(observedAt) && row.originalMissing.some(line=>line.itemGroupId===itemGroupId));
+  const unique=new Map<string,typeof demands[number]>();
+  let ambiguousDemand=false;
+  for (const row of demands) {
+    const old=unique.get(row.demandIdentity);
+    if (old && hash([old.locationId,old.startAt,old.endAt,old.originalMissing])!==hash([row.locationId,row.startAt,row.endAt,row.originalMissing])) ambiguousDemand=true;
+    else unique.set(row.demandIdentity,row);
+  }
   const quantities=[...unique.values()].flatMap(row=>row.originalMissing.filter(line=>line.itemGroupId===itemGroupId).map(line=>line.missingQuantity));
   const capacity=original.capacity?.lines.find(line=>line.itemGroupId===itemGroupId);
+  const orders=original.orders.filter(row=>row.lines.some(line=>line.itemGroupId===itemGroupId));
+  const unidentifiedOrder=original.orders.some(row=>!row.lines.length || row.lines.some(line=>line.itemGroupId===null));
   const evidence:ForecastAdviceEvidence={sourceRunId:source.runId,inputSha256:source.inputSha256,evaluationRunId:evaluation?.runId ?? null,
-    sourceAsOf:original.asOf,observedAt,observedBookings:original.orders.some(row=>row.knownAt===null || row.gaps.length) ? null : original.orders.length,
-    unfulfilledIntents:original.coverage.some(row=>row.source==="waitlist" && row.state==="observed") ? unique.size : null,
-    missingQuantity:quantities.length && quantities.every((n):n is number=>n!==null) ? quantities.reduce((a,b)=>a+b,0) : null,
+    sourceAsOf:original.asOf,observedAt,observedBookings:unidentifiedOrder || orders.some(row=>row.knownAt===null || row.gaps.length || !row.lifecycle)
+      ? null : orders.filter(row=>row.lifecycle!.cancelledAt===null).length,
+    unfulfilledIntents:!ambiguousDemand && original.coverage.some(row=>row.source==="waitlist" && row.state==="observed") ? unique.size : null,
+    missingQuantity:!ambiguousDemand && quantities.length && quantities.every((n):n is number=>n!==null) ? quantities.reduce((a,b)=>a+b,0) : null,
     availableQuantity:capacity?.availableQuantity ?? null,currency:null,contribution:null,residual:null,residualBasis:"unavailable",
     idleQuantityMillis:null,gaps:[]};
   const result:AdviceAssessment={readiness:"needs_evidence",reason:"原依据尚不足以准备业务动作",
@@ -45,18 +76,30 @@ export async function assessAdvice(services:ForecastServices,actor:ForecastActor
     expectedImpact:"仅供获权人员核对；实际结果分别读取原业务与原资金",
     invalidation:["原范围或对象修订变化","建议或准备期限已过","原依据不可核"],evidence,target:null,targetHash:null};
   if (kind==="replenish") {
-    evidence.gaps.push(...(evidence.unfulfilledIntents===null?["waitlist_coverage_incomplete"]:[]),
-      "acquisition_cost_and_arrival_not_confirmed","procurement_preparation_not_selected");
-    result.reason=unique.size ? "有独立缺货意向，补货仍须核原取得成本、实际到达和上游授权" : "未观察到可核的未成交缺货意向";
-    if (!unique.size && evidence.unfulfilledIntents===0) result.readiness="no_action";
+    if (ambiguousDemand) evidence.gaps.push("normalized_demand_evidence_ambiguous");
+    await assessSupplyAdvice(services,actor,input,source,result);
   } else if (kind==="transfer") {
-    evidence.gaps.push("both_locations_and_original_occupancy_required","transport_time_and_cost_unverified");
+    if (!comparison || comparison.runId!==input.comparisonRunId) evidence.gaps.push("other_location_original_input_required");
+    else {
+      const other=comparison.input;
+      assertForecastCurrent(actor,other.locationId);
+      if (other.locationId===original.locationId || !other.itemGroupIds.includes(itemGroupId))
+        throw new ConflictException("调拨对照须为同一型号的另一获权地点");
+      const donor=other.capacity?.lines.find(line=>line.itemGroupId===itemGroupId);
+      evidence.transfer={comparisonRunId:comparison.runId,locationId:other.locationId,sourceAsOf:other.asOf,
+        availableQuantity:donor?.availableQuantity ?? null,transportCost:null,transportCurrency:null,travelMinutes:null};
+      if (!original.capacity || !other.capacity || original.capacity.startAt!==other.capacity.startAt
+        || original.capacity.endAt!==other.capacity.endAt) evidence.gaps.push("both_locations_same_original_window_required");
+      if (!donor || donor.availableQuantity<=0) evidence.gaps.push("donor_original_spare_capacity_not_observed");
+      if (evidence.unfulfilledIntents===null || evidence.missingQuantity===null) evidence.gaps.push("original_shortage_coverage_incomplete");
+      result.assumptions.push("两地容量各有原观察时点，不能合称同时锁定的可发数量");
+    }
+    evidence.gaps.push("transport_time_and_cost_unverified");
     result.reason="调拨须核两地同时段原容量、实物及运输条件，不能按一地历史空闲直接发运";
   } else if (kind==="maintenance") {
     await assessMaintenanceAdvice(services,actor,input,source,result);
   } else if (kind==="pricing") {
-    evidence.gaps.push("price_policy_revision_and_original_draft_required","price_elasticity_not_estimated");
-    result.reason="原报价可解释历史成交，不能据其推算涨降价收益或覆盖旧单";
+    await assessPricingAdvice(services,actor,input,source,result);
   } else if (input.target) {
     const target=await services.primary.core.assetExitSource(actor.tenantId,input.target.kind,input.target.id);
     assertForecastCurrent(actor,original.locationId);
@@ -97,6 +140,19 @@ export async function assessAdvice(services:ForecastServices,actor:ForecastActor
 
 /** 准备只预分配原表单对象和原号。它不调用 propose/approve/dispose。 */
 export async function currentAdviceTarget(services:ForecastServices,actor:ForecastActor,advice:ForecastAdvice,expected:AdviceTarget) {
+  if (isPricingTarget(expected)) {
+    assertAdvicePricingAuthority(actor,true);
+    const {plan}=await readAdvicePricing(services,actor,expected.plan.id);
+    if (hash({type:"pricing",plan})!==hash(expected)) throw new ConflictException("原营销草稿、适用范围或修订已变化");
+    return;
+  }
+  if (isSupplyTarget(expected)) {
+    await services.database.$transaction(async tx=>{
+      const {record}=await readAdviceSupply(tx,actor,expected.id,true);
+      if (hash(supplyTarget(record))!==hash(expected)) throw new ConflictException("原合作草稿或费用、到达条款已变化");
+    },{isolationLevel:"RepeatableRead",timeout:15000});
+    return;
+  }
   if (isMaintenanceTarget(expected)) {
     const authority=assertMaintenanceAdviceRead(actor,true);
     if (!["rental-core:maintenance:manage","rental-core:asset:control:manage"].every(authority.allowed))
@@ -113,6 +169,8 @@ export async function currentAdviceTarget(services:ForecastServices,actor:Foreca
 export async function observeAdviceTarget(services:ForecastServices,actor:ForecastActor,preparation:ForecastAdvicePreparation):Promise<ForecastAdviceEffect> {
   const ref=preparation.target;
   if (ref.kind==="preventive.arrange") return observeMaintenanceAdvice(services,actor,preparation,ref);
+  if (ref.kind==="partner.draft") return observeSupplyAdvice(services,actor,preparation,ref);
+  if (ref.kind==="marketing.save_draft") return observePricingAdvice(services,actor,preparation,ref);
   const receipt=await new RentalAssetExitApplication(services.primary.core,services.foundation.idempotent)
     .read(actor.tenantId,actor.userId,ref.objectId,"propose",ref.operationId);
   const effect:ForecastAdviceEffect={state:"unknown",observedAt:new Date().toISOString(),objectId:ref.objectId,operationId:ref.operationId,

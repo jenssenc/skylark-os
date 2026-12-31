@@ -3,7 +3,10 @@ import { z } from "zod";
 import { assetProfileId as id, ASSET_PROFILE_OPERATION_PATTERN } from "./asset-operating-profile";
 import type { RentalOrderServiceOccurrence } from "./contracts";
 import type { DispatchExternalAvailability } from "./transport-dispatch-external";
+import { dispatchReliefAssignment, dispatchReliefAcceptance, dispatchReliefCancellation, dispatchReliefDecline,
+  type DispatchReliefExecution, type DispatchReliefPreview } from "./transport-dispatch-relief";
 export * from "./transport-dispatch-external";
+export * from "./transport-dispatch-relief";
 
 export const DISPATCH_VIEW = "rental-core:dispatch:view";
 export const DISPATCH_RESOURCE = "rental-core:dispatch:resource";
@@ -139,7 +142,8 @@ export const dispatchExecution = z.discriminatedUnion("action", [
 ]);
 export type DispatchExecution = z.infer<typeof dispatchExecution>;
 export const dispatchCommand = z.discriminatedUnion("action", [
-  dispatchResourceCommand, dispatchAssignment, ...dispatchDecision.options, dispatchCancellation, ...dispatchExecution.options, dispatchIntake
+  dispatchResourceCommand, dispatchAssignment, ...dispatchDecision.options, dispatchCancellation, ...dispatchExecution.options, dispatchIntake,
+  dispatchReliefAssignment, dispatchReliefAcceptance, dispatchReliefCancellation, dispatchReliefDecline
 ]);
 export type DispatchCommand = z.infer<typeof dispatchCommand>;
 export type DispatchProgress = Exclude<DispatchCommand, { action: "resource" | "assign" }>;
@@ -147,6 +151,10 @@ export interface DispatchRoute {
   routeId: string; revision: number; plan: DispatchPlan; preview: DispatchPreview; state: typeof DISPATCH_STATES[number];
   stop: number; createdBy: string; recordedBy: string; recordedAt: string; operationId: string;
   command: DispatchCommand; occurredAt: string; originReceipts: string[];
+  incidentRevision?: number;
+  returnIncidentRevision?: number;
+  reliefPreview?: DispatchReliefPreview;
+  execution?: DispatchReliefExecution;
 }
 export type DispatchReceipt = { status: "unknown" } | {
   status: "committed"; operationId: string; action: DispatchCommand["action"]; id: string; revision: number;
@@ -167,6 +175,8 @@ export const dispatchRouteKey = z.object({ routeId: z.string().uuid(), revision:
 export type DispatchRouteKey = z.infer<typeof dispatchRouteKey>;
 export type DispatchRouteDetail = Pick<DispatchRoute, "routeId" | "revision" | "state" | "stop" | "recordedAt" | "occurredAt" | "plan" | "preview"> & {
   planRevision: number; action: Exclude<DispatchCommand["action"], "resource">; reason?: string; originReceipts: string[];
+  execution?: DispatchReliefExecution;
+  relief?: { revision: number; operationId: string; plan: DispatchReliefExecution["plan"]; preview: DispatchReliefPreview };
   incident?: Pick<DispatchIncident, "kind" | "reference" | "custody" | "contactAttempt" | "positionReference" | "affected">
     & { stockSourceDocumentNo?: string };
   returnLoad?: Pick<DispatchIntake, "reference" | "goods">;
@@ -179,6 +189,7 @@ export interface DispatchPage {
   rows: Array<Pick<DispatchRoute, "routeId" | "revision" | "state" | "stop" | "recordedAt"> & {
     planRevision: number; driverId: string; driverRevision: number; capacityId: string; capacityRevision: number;
     plannedStartAt: string; plannedEndAt: string;
+    responsibilityStartAt?: string; offeredDriverId?: string;
   }>;
   nextAfter: string | null;
 }

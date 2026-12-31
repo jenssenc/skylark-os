@@ -5,7 +5,7 @@ import { UnsavedChangesGuard } from "@rental-os/platform-admin/core";
 import { useLocale } from "@rental-os/platform-admin/locale";
 import { ActionButton, Alert, App, Checkbox, DatePicker, Drawer, Form, Input, RecordFacts, SaveButton, Select } from "@rental-os/platform-admin/ui";
 import { ASSET_EXIT_COMMAND_SCHEMAS, ASSET_EXIT_TYPES, type AssetExitAction, type AssetExitCommand,
-  type AssetExitFields, type AssetExitSource, type AssetExitType, type AssetExitView } from "@rental-os/rental-core";
+  type AssetExitFields, type AssetExitSource, type AssetExitType, type AssetExitView, type ForecastAssetExitPreparation } from "@rental-os/rental-core";
 import { businessDateBinding, businessInstantValid } from "../business-date";
 import { OrderMoney } from "../orders/OrderDetailSummary";
 import { useOrderEditor } from "../orders/useOrderEditor";
@@ -27,7 +27,7 @@ export function receiptLimit(view: AssetExitView, receipt: CashRow) {
   const limit = receipt.adjustableAmount;
   return typeof limit === "number" && Number.isFinite(limit) && limit >= 0 && limit <= receipt.amount ? limit : undefined;
 }
-export type ExitEdit = { action: "propose"; source: AssetExitSource } |
+export type ExitEdit = { action: "propose"; source: AssetExitSource; preparation?: ForecastAssetExitPreparation } |
   { action: "refund" | "reverse"; view: AssetExitView; original: CashRow } |
   { action: "receive"; view: AssetExitView; reversal?: CashRow } |
   { action: Exclude<AssetExitAction, "propose" | "receive" | "refund" | "reverse">; view: AssetExitView };
@@ -44,7 +44,8 @@ type Fields = {
 
 function commandFor(edit: ExitEdit, values: Fields) {
   const { reason, confirmed, evidenceReference, amount, reference, quantity, instant } = values;
-  const base = { reason, confirmed, operationId: crypto.randomUUID(), expectedRevision: edit.action === "propose" ? 0 : edit.view.record.revision };
+  const base = { reason, confirmed, operationId: edit.action === "propose" && edit.preparation ? edit.preparation.operationId : crypto.randomUUID(),
+    expectedRevision: edit.action === "propose" ? 0 : edit.view.record.revision };
   switch (edit.action) {
     case "propose": {
       const { type, taxBasis, targetLocationId } = values, { target, ownerName, currency } = edit.source;
@@ -132,7 +133,8 @@ export function AssetExitEditor({ edit, places, disabled, submit, onClose, recov
         editor.formProps.onValuesChange?.(changed, values);
         if (!("confirmed" in changed)) form.setFieldValue("confirmed", false);
       }}
-      initialValues={action === "propose" && source.target.kind === "asset" ? { quantity: 1 } : {}}>
+      initialValues={edit.action === "propose" && edit.preparation ? { quantity: edit.preparation.prefill.quantity }
+        : action === "propose" && source.target.kind === "asset" ? { quantity: 1 } : {}}>
       {action === "propose" && <>
         <Form.Item name="type" label={t("退出方式")} rules={required}>
           <Select options={ASSET_EXIT_TYPES.map(value => ({ value, label: t(exitTypes[value]),
@@ -143,7 +145,8 @@ export function AssetExitEditor({ edit, places, disabled, submit, onClose, recov
             if (value != null && (!Number.isSafeInteger(value) || value <= 0 || value > source.remainingQuantity))
               throw new Error(t("请核对可退出数量"));
           } }]}>
-          <InputNumber disabled={source.target.kind === "asset" || disabled || editor.busy} min={1} max={source.remainingQuantity} precision={0} changeOnBlur={false} />
+          <InputNumber disabled={source.target.kind === "asset" || edit.action === "propose" && !!edit.preparation || disabled || editor.busy}
+            min={1} max={source.remainingQuantity} precision={0} changeOnBlur={false} />
         </Form.Item>
         {type !== "return_to_owner" && <Form.Item name="recipient" label={t("接收方")} rules={type === "sell" || !places.length ? text : []}>
           <Input maxLength={200} /></Form.Item>}

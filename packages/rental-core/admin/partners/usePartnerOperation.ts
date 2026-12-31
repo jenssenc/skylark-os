@@ -78,3 +78,5 @@ export function usePartnerOperation(context: PartnerContext) {
     disabled: operation.busy || operation.blocked || !!operation.pending || !catalog.operationScopeKey };
 }
 export type PartnerWork = ReturnType<typeof usePartnerOperation>;
+export { reference as parsePartnerReference };
+export type { Reference as PartnerReference };

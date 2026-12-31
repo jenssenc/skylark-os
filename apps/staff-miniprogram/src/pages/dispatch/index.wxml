@@ -57,6 +57,11 @@
         <text selectable="true">{{returnLoadFacts}}</text>
         <view class="note">返仓登记后仍须独立接收和原订单验收，库存恢复沿原验收结果核对。</view>
       </view>
+      <view class="card" wx:if="{{reliefFacts}}">
+        <view class="subtitle">原救援安排与待接管清单</view>
+        <text selectable="true">{{reliefFacts}}</text>
+        <view class="note">安排保留原路线和订单。实际接收人按原安排核对实物后确认接管。</view>
+      </view>
       <view class="card" wx:for="{{stops}}" wx:key="number" wx:for-item="stop">
         <view class="subtitle">{{stop.title}}<text wx:if="{{stop.current}}" class="tag"> · 当前站</text></view>
         <text selectable="true">{{stop.facts}}</text>
@@ -89,10 +94,12 @@
         <input class="entry" placeholder="人员或车辆故障时必填" maxlength="191" value="{{editor.positionReference}}" disabled="{{busy}}" data-field="positionReference" bindinput="onValue"/>
       </block>
       <view class="note" wx:if="{{editor.action === 'depart' && !editor.checks.length}}">本趟只有上门回收，出发时无送出物品。</view>
+      <view class="note" wx:if="{{editor.action === 'relief_accept'}}">原故障位置依据 {{editor.positionReference}}。逐项核实实际接管物品和数量，异常请先联系调度人员。</view>
+      <view class="note" wx:if="{{editor.action === 'relief_accept' && !editor.checks.length}}">原救援安排清单无随车物品，请核对原位置和本次接管凭证。</view>
       <view class="note" wx:if="{{editor.action === 'backhaul'}}">逐项填写实际返仓数量。缺失的份额请填 0，已损坏且仍在车上的物品须计入清点。</view>
       <view class="note" wx:for="{{editor.checks}}" wx:key="id">
         <text selectable="true">{{item.title}}</text>
-        <view class="actions" wx:if="{{editor.action === 'depart' || editor.action === 'handover'}}">
+        <view class="actions" wx:if="{{editor.action === 'depart' || editor.action === 'handover' || editor.action === 'relief_accept'}}">
           <text>已核对物品与本次数量</text>
           <switch disabled="{{busy}}" data-index="{{index}}" checked="{{item.checked}}" bindchange="onCheck" />
         </view>
@@ -117,7 +124,7 @@
             <button class="btn btn--secondary" disabled="{{busy || !signatureDrawn}}" bindtap="onUpload">上传签字</button></view>
         </block>
       </block>
-      <block wx:elif="{{editor.action === 'handover' || editor.action === 'warehouse' || editor.action === 'backhaul' || editor.action === 'incident'}}">
+      <block wx:elif="{{editor.action === 'handover' || editor.action === 'warehouse' || editor.action === 'backhaul' || editor.action === 'incident' || editor.action === 'relief_accept'}}">
         <view class="field">{{editor.action === 'handover' ? '原领取或检查操作号' : '本次凭证编号'}}</view>
         <input class="entry" data-field="reference" maxlength="191" disabled="{{busy}}" value="{{editor.reference}}" bindinput="onValue"/>
       </block>

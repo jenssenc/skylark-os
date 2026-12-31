@@ -23,6 +23,7 @@ import { useLocale } from "@rental-os/platform-admin/locale";
 import { CorePage, CorePageActions, type CoreAdminPageAction } from "@rental-os/platform-admin/core";
 import { useOrderEditor } from "./useOrderEditor";
 import { InspectionClaimsPanel } from "./InspectionClaimsPanel";
+import { InspectionClaimInsurance } from "./InspectionClaimInsurance";
 import { QueryState } from "@rental-os/platform-admin/ui";
 import { ExchangeInspectionPreparationPanel } from "./ExchangeInspectionPreparationPanel";
 import { ApprovedEnterpriseExchangePanel } from "./ApprovedEnterpriseExchangePanel";
@@ -1577,6 +1578,8 @@ function RentalOrderDetailContent() {
         ]} />}
       </Space></ListSection> : <ListSection title={t("检查记录")} extra={<Button onClick={() => void inspections.refetch()}>{t("刷新记录")}</Button>}><p className={detailStyles.note}>{t("尚未登记检查记录")}</p></ListSection>}</QueryState>
       <InspectionClaimsPanel key={JSON.stringify([queryScope, id])} orderId={id} scope={queryScope} inspectionsUpdatedAt={inspections.dataUpdatedAt} />
+      {hasPermission("rental-core:insurance:view") && hasPermission("rental-os:order:view") &&
+        <InspectionClaimInsurance orderId={id} scope={queryScope} />}
       {relatedWorkOrders.data?.length || relatedDispositions.data?.length ? (
         <ListSection title={t("归还处置与养护工单")}>
           {relatedWorkOrders.data?.length ? (

@@ -19,8 +19,10 @@ import { WAITLIST_ANALYZE, WAITLIST_VIEW } from "./waitlist";
 import { RENTAL_INDUSTRY_FEATURES, type RentalIndustryEntitlement } from "./industry-entitlements";
 import type { RentalApplication } from "./application";
 import type { Prisma } from "@prisma/client";
+import type { PreventiveServices } from "./preventive-maintenance-access";
 
-export type ForecastServices = Pick<RentalApplication, "database" | "primary" | "customers" | "foundation" | "preventive">;
+export type ForecastServices = Pick<RentalApplication, "database" | "primary" | "customers" | "foundation" | "preventive">
+  & { preventiveServices: PreventiveServices };
 export class RentalForecastApplication {
   private readonly runs: ForecastRuns;
   readonly advice: ForecastAdviceApplication;

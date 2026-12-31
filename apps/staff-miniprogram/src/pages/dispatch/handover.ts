@@ -1,7 +1,7 @@
 /** 原订单页面只接任务定位。重新读取获派路线后再选本批分配，交接成功只回传已核的原操作号。 */
 import type { RentalOrder, StaffFulfillmentReceiptQuery } from "@rental-os/shared";
 import type { DispatchRouteDetail } from "@rental-os/rental-core/clients/staff";
-import { canExecuteDispatch, canVisitSite, dispatch, ownsTask, routeIdPattern, taskStorage } from "../../api/dispatch";
+import { canExecuteDispatch, canReadTask, canVisitSite, dispatch, ownsTask, routeIdPattern, taskStorage } from "../../api/dispatch";
 import { getOrder, readFulfillmentReceipt } from "../../api/orders";
 import { can } from "../../core/session";
 import { readRequiredStorage, removeStorage, writeRequiredStorage } from "../../core/storage";
@@ -30,7 +30,7 @@ export async function readDispatchStop(target: StopTarget, order: RentalOrder) {
   const route = await dispatch.route({ routeId: target.routeId });
   const source = route.plan.stops[target.stop - 1]?.source;
   const site = source?.direction === "outbound" ? order.fulfillmentLocationId : order.returnLocationId ?? order.fulfillmentLocationId;
-  if (!current() || !site || !ownsTask(route, site, target.routeId) || route.revision !== target.revision
+  if (!current() || !site || !canReadTask(route, site, target.routeId) || route.revision !== target.revision
     || source?.orderId !== order.id || !dispatchOrderSites(order).some(row => row.site === site))
     throw new Error("订单与当前获派站点不符，请返回任务清单重新核对");
   return route;
@@ -53,7 +53,7 @@ export async function checkDispatchStop(target: StopTarget, order: RentalOrder, 
   const route = await readDispatchStop(target, order);
   const position = target.stop - 1;
   const source = route.plan.stops[position]?.source;
-  if (!can("rental-os:order:" + stage) || !manifestMatches(route) || (stage === "pickup"
+  if (!can("rental-os:order:" + stage) || !ownsTask(route, route.plan.locationId, route.routeId) || !manifestMatches(route) || (stage === "pickup"
       ? source.direction !== "outbound" || route.state !== "in_review" || route.action !== "arrive" || route.stop !== target.stop
       : source.direction !== "collection" || route.state !== "returning" || route.stop <= target.stop))
     throw new Error("本站任务已变化，请返回原配送任务重新核对");

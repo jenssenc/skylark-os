@@ -196,7 +196,7 @@ export function createRentalApplication(input: {
   const insurance = new RentalInsuranceApplication({ database, foundation, entitlement: industryEntitlement }, participants.insurance);
   const preventiveServices = { database, foundation, primary, fileAccess: integrations.fileAccess, entitlement: industryEntitlement };
   const preventive = new PreventiveMaintenanceApplication(preventiveServices);
-  const forecast = new RentalForecastApplication({ database, primary, customers, foundation, preventive }, industryEntitlement);
+  const forecast = new RentalForecastApplication({ database, primary, customers, foundation, preventive, preventiveServices }, industryEntitlement);
   const dispatch = new TransportDispatchApplication({ database, authSource, foundation, clientAuth: client.auth, fileAccess: integrations.fileAccess,
     entitlement: industryEntitlement, external: participants.dispatch });
   const workers = createRentalApplicationParticipants<Transaction>({ database, facts: foundation.coreFacts, ...primary,

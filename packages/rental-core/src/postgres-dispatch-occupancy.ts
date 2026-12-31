@@ -27,7 +27,9 @@ export async function readDispatchLoads(tx: Reader, tenantId: string, workspaceI
   const ids = [...new Set(orderIds)];
   // 异常中止时，未交付的货仍在车上。前站已交接的货继续沿原订单，不随其余站延长占用。
   const rows = await tx.$queryRaw<Array<{ orderId: string; startsAt: Date; departed: boolean; awaitingIntake: boolean }>>(sql`
-    SELECT s."orderId",d."startsAt",d.state NOT IN ('assigned','accepted') AS departed,
+    SELECT s."orderId",(SELECT p."startsAt" FROM rental_dispatch_routes p
+      WHERE p."tenantId"=d."tenantId" AND p."workspaceId"=d."workspaceId" AND p."routeId"=d."routeId"
+        AND p.revision=d."planRevision") AS "startsAt",d.state NOT IN ('assigned','accepted') AS departed,
       d.state IN ('incident','returning') AND s.stop >= (d.body->>'stop')::integer AS "awaitingIntake" ${loads}
       AND s."tenantId"=${tenantId} AND s."workspaceId"=${workspaceId}
       AND s."orderId" IN (SELECT jsonb_array_elements_text(${JSON.stringify(ids)}::jsonb)) LIMIT ${ids.length + 1}`);

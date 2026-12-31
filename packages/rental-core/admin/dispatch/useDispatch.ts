@@ -7,7 +7,7 @@ import { ASSET_TRANSFER_READ_CODES, DISPATCH_EXECUTE, DISPATCH_MANAGE, DISPATCH_
 import { createRentalStaffDispatchApi } from "@rental-os/rental-core/clients/staff";
 import { rentalOrderSessionIdentity, rentalOrderSessionScope, rentalRecordRead, useRentalOrderContext } from "../orders/page-context";
 
-export type DispatchWrite = Extract<DispatchCommand, { action: "assign" | "cancel" | "receive_return" | "resource" }>;
+export type DispatchWrite = Extract<DispatchCommand, { action: "assign" | "cancel" | "receive_return" | "resource" | "relief_assign" | "relief_cancel" }>;
 type Reference = { operationId: string; action: DispatchWrite["action"]; id: string; locationId: string; revision: number };
 export type VerifiedDispatch = Exclude<DispatchReceipt, { status: "unknown" }> & { referenceCleanupPending?: true };
 
@@ -15,7 +15,7 @@ function parseReference(value: unknown): Reference | null {
   const ref = value as Reference | null;
   if (!ref || Object.keys(ref).length !== 5 || !dispatchOperation.safeParse(ref.operationId).success
     || !assetProfileId.safeParse(ref.id).success || !assetProfileId.safeParse(ref.locationId).success
-    || !["resource", "assign", "cancel", "receive_return"].includes(ref.action)
+    || !["resource", "assign", "cancel", "receive_return", "relief_assign", "relief_cancel"].includes(ref.action)
     || !Number.isSafeInteger(ref.revision) || ref.revision < 0) return null;
   return ref;
 }
@@ -98,6 +98,8 @@ export function useDispatch(scope: string, onWithdraw: (reason: "permission" | "
       case "resource": return api.recordResource(command);
       case "cancel": return api.cancel(command);
       case "receive_return": return api.receiveReturn(command);
+      case "relief_assign": return api.assignRelief(command);
+      case "relief_cancel": return api.cancelRelief(command);
     }
   }
   const run = async (input?: { command: DispatchWrite; locationId: string; assertCurrent(): void }) => {

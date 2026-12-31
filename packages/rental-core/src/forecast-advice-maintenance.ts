@@ -8,11 +8,13 @@ import { PREVENTIVE_ARRANGE, type PreventiveDue, type PreventiveProject, type Pr
 import { commercialDeferralLimit } from "./preventive-deferral";
 import { preventiveExecutionAction } from "./postgres-preventive-lot";
 import { lockRentalBusinessTenant } from "./postgres-business-fence";
+import { authorizedPlan } from "./postgres-preventive-plans";
 import { adviceClock } from "./postgres-forecast-advice";
 import type { ForecastServices } from "./forecast-application";
 import type { ForecastSourceRun } from "./forecast";
 import type { AdviceAssessment } from "./forecast-advice-targets";
 import type { ForecastAdviceGenerateInput, ForecastAdviceEffect, ForecastAdvicePreparation, ForecastMaintenancePreparation } from "./forecast-advice";
+import type { Prisma } from "@prisma/client";
 
 export interface MaintenanceAdviceTarget {
   type:"maintenance"; plan:PreventiveVersion; project:PreventiveProject; due:PreventiveDue;
@@ -23,6 +25,12 @@ export function assertMaintenanceAdviceRead(actor:ForecastActor,write=false) {
   if (current.tenantId!==actor.tenantId || current.workspaceId!==actor.workspaceId || current.actorId!==actor.userId)
     throw new ForbiddenException("养护建议的原身份或空间不符");
   return current;
+}
+export async function assertMaintenanceTargetVisible(tx:Prisma.TransactionClient,services:ForecastServices,
+  actor:ForecastActor,target:MaintenanceAdviceTarget) {
+  const authority=assertMaintenanceAdviceRead(actor);
+  await authorizedPlan(tx,services.preventiveServices,authority,target.plan.plan);
+  assertForecastCurrent(actor,target.due.target.locationId);
 }
 export async function assessMaintenanceAdvice(services:ForecastServices,actor:ForecastActor,input:ForecastAdviceGenerateInput,
   source:ForecastSourceRun,result:AdviceAssessment) {
@@ -56,7 +64,14 @@ export async function assessMaintenanceAdvice(services:ForecastServices,actor:Fo
   const end=capacity && new Date(Date.parse(capacity.startAt)+project.estimatedMinutes*60000).toISOString();
   if (capacity && end && (Date.parse(end)>Date.parse(capacity.endAt) || latest && Date.parse(capacity.startAt)>Date.parse(latest)))
     evidence.gaps.push("original_window_cannot_cover_project");
-  const controls=(await services.primary.core.assetControlTypes(actor.tenantId)).filter(row=>row.enabled && row.blocksRental
+  if (capacity && !evidence.gaps.length) {
+    const current=await services.primary.core.readAvailability(actor.tenantId,{locationId:original.locationId,
+      startAt:capacity.startAt,endAt:capacity.endAt,lines:[{itemGroupId:input.itemGroupId,quantity:2}]});
+    if (!current.available || current.lines.length!==1 || current.lines[0].itemGroupId!==input.itemGroupId
+      || current.lines[0].availableQuantity<2) evidence.gaps.push("current_spare_capacity_no_longer_available");
+  }
+  const controls=(await services.primary.core.assetControlTypes(actor.tenantId)).filter(row=>(!input.preventiveControlTypeCode || row.code===input.preventiveControlTypeCode)
+    && row.enabled && row.blocksRental
     && row.requiresWorkOrder && row.releaseRequiresAcceptance && row.workOrderType===project.workType);
   if (controls.length!==1) evidence.gaps.push("unique_original_control_policy_required");
   if (evidence.gaps.length || !capacity || !latest || !end || controls.length!==1) return;
@@ -65,7 +80,7 @@ export async function assessMaintenanceAdvice(services:ForecastServices,actor:Fo
     control:{typeCode:control.code,revision:control.revision,startAt:capacity.startAt,plannedEndAt:end,emergency:false}};
   result.targetHash=hash(result.target);result.readiness="ready";
   result.reason="原非强制待办允许商业延期，所选未来时段的原可承诺量可支持错峰安排复核";
-  result.assumptions.push("同型号容量是原库存的时点观察，不是为指定实物锁货或保证未来空闲",
+  result.assumptions.push("固定输入与本次原库存均可核同型号替代余量，仍不是为指定实物锁货或保证未来空闲",
     "安排仍须原服务核实该件预约、证照、管控及项目修订","预计完成不代表实际验收或重新可租");
   result.expectedImpact="准备该原周期在已有商业期限内的养护安排；不会自动延期强制项目、派单或释放供给";
   evidence.maintenance={planId:active.planId,planRevision:active.revision,projectId:project.id,cycleId:due.cycleId,
@@ -98,7 +113,7 @@ export async function observeMaintenanceAdvice(services:ForecastServices,actor:F
     const origin=await services.foundation.receipts.find(actor.tenantId,preventiveExecutionAction,
       hash([authority.audience,actor.userId,ref.operationId]),tx);
     const rows=await tx.$queryRaw<Array<{body:{reason:string;recordedAt:string};recordedAt:Date;assetId:string|null;
-      locationId:string;assigneeId:string|null}>>(sql`SELECT a.body,a."recordedAt",w."assetId",w."locationId",w."assigneeId"
+      locationId:string}>>(sql`SELECT a.body,a."recordedAt",w."assetId",w."locationId"
       FROM rental_preventive_actions a JOIN rental_work_orders w ON w."tenantId"=a."tenantId" AND w."workspaceId"=a."workspaceId"
         AND w.id=a."workOrderId" WHERE a."tenantId"=${actor.tenantId} AND a."workspaceId"=${actor.workspaceId}
         AND a."workOrderId"=${receipt.workOrderId} AND a."operationId"=${ref.operationId} AND a."recordedBy"=${actor.userId}

@@ -11,7 +11,10 @@ export function insuranceSubjects(source: InsuranceOrderSource, plan: InsuranceP
   const used = new Set<string>(), lines = new Map<string, Set<string>>();
   return plan.subjects.map(reference => {
     const key = reference.kind + ":" + reference.id, subject = all.get(key);
-    if (!subject || used.has(key) || reference.quantity > subject.quantity || subject.assetId && reference.quantity !== 1)
+    const active = source.subjectStates.find(entry => entry.kind === reference.kind && entry.id === reference.id);
+    if (!subject || used.has(key) || reference.quantity > subject.quantity || subject.assetId && reference.quantity !== 1
+      || plan.action !== "cancel" && reference.kind === "order_line"
+        && (active?.activeQuantity === undefined || reference.quantity > active.activeQuantity))
       throw new ConflictException("投保标的重复、份额或原件已变化");
     used.add(key);
     const kinds = lines.get(subject.orderLineId) ?? new Set<string>();

@@ -24,6 +24,7 @@ const gaps: Record<string, string> = { later_order_state: "原单后续状态晚
   later_conversion_state: "原转单后续状态晚于本次截止",
   some_historical_lifecycle_unavailable: "部分原订单在截止时点的状态待核" };
 const messages: AdminMessages = {
+  "经营预测与建议": "Operating forecasts and advice",
   "经营分析来源": "Operating analysis sources", "读取固定截止来源": "Read sources at a fixed cutoff",
   "来源登记开始": "Created from", "来源登记结束（不含）": "Created before (exclusive)", "明确历史截止": "Use a historical cutoff",
   "观察截止": "Knowledge cutoff", "包含原候补": "Include original waitlist", "包含原成本收益": "Include original costs and returns",

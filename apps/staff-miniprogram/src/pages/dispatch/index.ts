@@ -1,6 +1,6 @@
 /** 我的配送与回收。隐藏即撤下任务内容，返回后用当前获派人、地点及路线修订重读。 */
 import type { DispatchPage, DispatchRouteDetail } from "@rental-os/rental-core/clients/staff";
-import { actionNames, canExecuteDispatch, canVisitSite, dispatch, handleDispatch, ownsTask, pendingDispatch,
+import { actionNames, canExecuteDispatch, canReadTask, canVisitSite, dispatch, handleDispatch, isTaskDriver, ownsTask, pendingDispatch,
   routeIdPattern, type TaskReceipt } from "../../api/dispatch";
 import { getOrder } from "../../api/orders";
 import { contextEvents, currentLocation, inCurrentLocation, loadContext } from "../../core/context";
@@ -18,7 +18,7 @@ import { canSignCollection, collectionSignature, finishCollection } from "./sign
 const initial = () => ({ loading: false, busy: false, error: "", blocked: "", pending: "", pendingAction: "", receipt: "",
   places: [] as string[], siteIndex: 0, site: "", rows: [] as { id: string; title: string; facts: string }[],
   activeOnly: true, more: false, page: 1, loaded: false, viewing: false, orderNo: "",
-  title: "", purpose: "", facts: "", incidentFacts: "", returnLoadFacts: "",
+  title: "", purpose: "", facts: "", incidentFacts: "", returnLoadFacts: "", reliefFacts: "",
   missingManifest: false, stops: [] as ReturnType<typeof presentRoute>["stops"],
   proofWarning: "",
   actions: [] as { value: string; name: string }[], canPickup: false, canReturn: false, editor: emptyEditor(),
@@ -35,8 +35,9 @@ function receiptText(result: TaskReceipt) {
     + (result.referenceCleanupPending ? "\n原结果已核实，本机提交定位尚未清理。请保留原操作号并继续核对原结果。" : "");
 }
 function sameRevision(before: DispatchRouteDetail, after: DispatchRouteDetail, site: string) {
-  return ownsTask(after, site, before.routeId) && before.revision === after.revision && before.planRevision === after.planRevision
-    && before.stop === after.stop && before.state === after.state && before.action === after.action && before.preview.planHash === after.preview.planHash;
+  return canReadTask(after, site, before.routeId) && before.revision === after.revision && before.planRevision === after.planRevision
+    && before.stop === after.stop && before.state === after.state && before.action === after.action && before.preview.planHash === after.preview.planHash
+    && JSON.stringify(before.execution) === JSON.stringify(after.execution) && JSON.stringify(before.relief) === JSON.stringify(after.relief);
 }
 Page({
   behaviors: [themeBehavior], data: initial(),
@@ -146,7 +147,7 @@ Page({
         this.setData({ viewing: true });
         const route = await dispatch.route({ routeId: target.id });
         if (!this.current(generation)) return;
-        if (!ownsTask(route, site, target.id) || filter && !route.plan.stops.some(stop => stop.source.orderId === filter.id))
+        if (!canReadTask(route, site, target.id) || filter && !route.plan.stops.some(stop => stop.source.orderId === filter.id))
           throw new Error("当前任务已改派或来源、地点已变化，请回到任务清单");
         if (target.revision !== route.revision) { target.proofs = []; delete target.received; }
         target.revision = route.revision;
@@ -161,15 +162,16 @@ Page({
       const page = await dispatch.routes({ locationId: site, driverId: user.id, activeOnly: this.activeOnly,
         ...(filter && { orderId: filter.id }), ...(after && { after }) });
       if (!this.current(generation)) return;
-      if (!Array.isArray(page.rows) || page.rows.some(item => !routeIdPattern.test(item.routeId) || item.driverId !== user.id
+      if (!Array.isArray(page.rows) || page.rows.some(item => !routeIdPattern.test(item.routeId) || item.driverId !== user.id && item.offeredDriverId !== user.id
         || !Object.prototype.hasOwnProperty.call(states, item.state)) || page.nextAfter && !routeIdPattern.test(page.nextAfter))
         throw new Error("路线与当前获派人不一致，请重新读取");
       this.directory = page;
       const zone = locations[siteIndex - 1].timezone ?? "";
       this.setData({ loaded: true, more: !!page.nextAfter, rows: page.rows.map(item => ({ id: item.routeId,
-        title: states[item.state] + " · 修订 " + item.revision,
+        title: states[item.state] + " · 修订 " + item.revision + (item.offeredDriverId === user.id ? " · 待本人接管" : ""),
         facts: ["路线 " + item.routeId, "运力 " + item.capacityId, "计划 " + time(item.plannedStartAt, zone)
-          + " 至 " + time(item.plannedEndAt, zone) + (zone ? " · " + zone : "")].join("\n") })) });
+          + " 至 " + time(item.plannedEndAt, zone) + (zone ? " · " + zone : ""),
+          ...(item.responsibilityStartAt ? ["当前责任开始 " + time(item.responsibilityStartAt, zone)] : [])].join("\n") })) });
     } catch (error) { this.fail(error, generation); }
     finally { if (this.visible && generation === this.generation) this.setData({ loading: false }); }
   },
@@ -177,6 +179,7 @@ Page({
     const view = presentRoute(route);
     let saved: HandoverReference[] = [], proofWarning = "";
     try {
+      if (!isTaskDriver(route)) { this.setData({ ...view, proofWarning }); return; }
       if (target.received) {
         rememberHandover(route, target.received);
         delete target.received;
@@ -245,7 +248,7 @@ Page({
   onOrder(event: WechatMiniprogram.TouchEvent) {
     const route = this.task, stop = Number(event.currentTarget.dataset.stop);
     const source = route?.plan.stops[stop - 1]?.source;
-    if (this.ready() && !this.data.editor.action && route && source && this.selection && ownsTask(route, this.selectedSite, this.selection.id))
+    if (this.ready() && !this.data.editor.action && route && source && this.selection && canReadTask(route, this.selectedSite, this.selection.id))
       navigate(buildUrl(ROUTES.order, { id: source.orderId, dispatchRoute: route.routeId, dispatchRevision: route.revision, dispatchStop: stop }));
   },
   onOriginal(event: WechatMiniprogram.TouchEvent) {
@@ -366,8 +369,11 @@ Page({
       const editor = this.data.editor;
       const signature = editor.collection ? collectionSignature(route, current).read() : undefined;
       const original = buildTask(route, editor, signature);
-      const confirmed = await confirmDialog({ title: editor.title, confirmText: "确认登记", danger: original.action === "incident" || original.action === "decline",
+      const confirmed = await confirmDialog({ title: editor.title, confirmText: "确认登记", danger: original.action === "incident" || original.action === "decline" || original.action === "relief_decline",
         content: ["路线 " + route.routeId + " · 修订 " + route.revision, time(original.occurredAt, route.preview.timeZone),
+          ...(original.action === "relief_accept" ? ["原救援安排号 " + original.offerOperationId,
+            "原故障位置依据 " + original.positionReference, "接管凭证 " + original.reference,
+            ...editor.checks.map(row => row.title)] : []),
           ...(editor.orderId ? ["原订单 " + editor.orderId] : []), original.reason].join("\n") });
       if (!current() || !confirmed) return;
       const updated = await dispatch.route({ routeId: route.routeId });
@@ -401,7 +407,8 @@ Page({
       // 原收据已明确，定位清理失败仍须显示原结果，不能让用户误以为本次未办理。
       cleanupWarning = "本机交接定位尚未清理，原结果已核实。请保留原操作号，后续办理以最新任务修订为准。";
     }
-    if (result.status === "committed") {
+    if (result.status === "committed" && result.action === "relief_decline") this.selection = undefined;
+    else if (result.status === "committed") {
       if (this.orderFilter && this.selection?.id !== id) { this.orderFilter = undefined; this.cursors = []; }
       this.selection = { scope: this.scope, site: this.selectedSite, id, revision: result.revision, proofs: [] };
     }

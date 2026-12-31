@@ -56,11 +56,14 @@ export function requireDispatchGoods(goods: DispatchStop["goods"], items: Pick<D
 }
 
 export function dispatchLoad(plan: DispatchPlan, driver: Extract<DispatchResource, { kind: "driver" }>,
-  capacity: Extract<DispatchResource, { kind: "capacity" }>) {
+  capacity: Extract<DispatchResource, { kind: "capacity" }>, carried?: {
+    load: TransportLoad; qualifications: readonly string[]; handling: readonly string[];
+  }) {
   const start = Date.parse(plan.startsAt);
-  const legs: DispatchPreview["legs"] = [], peak = zero(), current = zero();
+  const legs: DispatchPreview["legs"] = [], peak = zero(), current = carried ? { ...carried.load } : zero();
   const visits: { from: number; to: number }[] = [];
-  const requirements = new Set<string>();
+  const requirements = new Set(carried?.qualifications);
+  if (carried?.handling.some(code => !capacity.handling.includes(code))) throw new ConflictException("救援运力不满足已接收货物的装卸要求");
   const orderIds = new Set<string>();
   let count = 0;
   for (const stop of plan.stops) {

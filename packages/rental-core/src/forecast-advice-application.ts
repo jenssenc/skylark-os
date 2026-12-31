@@ -6,13 +6,17 @@ import { lockRentalBusinessTenant } from "./postgres-business-fence";
 import { FORECAST_ADOPT, FORECAST_ADVISE, type ForecastAdvice, type ForecastAdviceCommand, type ForecastAdviceGenerateInput,
   type ForecastAdviceListQuery, type ForecastAdviceOriginal, type ForecastAdvicePage, type ForecastAdvicePrepareInput,
   type ForecastAdviceObserveInput, type ForecastAdviceReceipt } from "./forecast-advice";
+import type { ForecastAdviceHistoryQuery, ForecastAdviceHistoryPage } from "./forecast-advice";
 import { forecastActor, forecastAllows, assertForecastCurrent, enterForecast, type ForecastActor } from "./forecast-access";
 import { forecastId, forecastOperation, readForecastInput } from "./forecast-validation";
-import { adviceCommand, adviceGenerate, adviceList, adviceObserve, advicePrepare } from "./forecast-advice-validation";
+import { adviceCommand, adviceGenerate, adviceList, adviceHistory, adviceObserve, advicePrepare } from "./forecast-advice-validation";
 import { ForecastAdviceStore, adviceClock, adviceConflict, type AdviceDocument } from "./postgres-forecast-advice";
 import { ForecastRuns } from "./postgres-forecast-runs";
-import { assessAdvice, assertAdviceTargetRead, currentAdviceTarget, observeAdviceTarget, isMaintenanceTarget } from "./forecast-advice-targets";
-import { maintenancePreparation } from "./forecast-advice-maintenance";
+import { assessAdvice, assertAdviceTargetRead, currentAdviceTarget, observeAdviceTarget, isMaintenanceTarget, isSupplyTarget, isPricingTarget,
+  advicePreparationTarget, adviceTargetDeadline } from "./forecast-advice-targets";
+import { RENTAL_MARKETING_EDIT_PERMISSIONS } from "./marketing-plan";
+import { exitAuthority } from "./asset-exit-policy";
+import { getRequestIdentity } from "@rental-os/platform-server/request-identity";
 import type { ForecastServices } from "./forecast-application";
 import type { ForecastSourceRun, ForecastEvaluationRun } from "./forecast";
 import type { RentalIndustryEntitlement } from "./industry-entitlements";
@@ -46,7 +50,7 @@ export class ForecastAdviceApplication {
   private async visible(tx:Prisma.TransactionClient,actor:ForecastActor,doc:AdviceDocument,cache=new Set<string>()) {
     if (actor.own && doc.ownerId!==actor.userId) throw new ForbiddenException("建议不在本人范围");
     assertForecastCurrent(actor,doc.view.locationId);
-    if (doc.target) assertAdviceTargetRead(actor,doc.target);
+    if (doc.target) await assertAdviceTargetRead(tx,this.services,actor,doc.target);
     for (const id of [doc.view.evidence.sourceRunId,doc.view.evidence.evaluationRunId,doc.view.parameters.comparisonRunId]) if (id && !cache.has(id)) {
       await this.runs.read(tx,actor,id);cache.add(id);
     }
@@ -60,12 +64,17 @@ export class ForecastAdviceApplication {
       if (!v.preparation && state!=="ignored" && forecastAllows(actor,FORECAST_ADVISE)) actions.push("ignore");
       const targetCodes=doc.target && isMaintenanceTarget(doc.target)
         ? ["rental-core:preventive:arrange","rental-core:maintenance:manage","rental-core:asset:control:manage"]
-        : ["rental-core:asset:exit:manage"];
+        : doc.target && isSupplyTarget(doc.target) ? ["rental-core:partner:manage"] : doc.target && isPricingTarget(doc.target)
+          ? [] : ["rental-core:asset:exit:manage"];
       if (!expired && !v.preparation && state!=="ignored" && v.readiness==="ready"
-        && forecastAllows(actor,FORECAST_ADOPT,...targetCodes)) actions.push("prepare");
+        && forecastAllows(actor,FORECAST_ADOPT,...targetCodes) && (!doc.target || !isPricingTarget(doc.target)
+          || RENTAL_MARKETING_EDIT_PERMISSIONS.some(code=>forecastAllows(actor,code)))) actions.push("prepare");
       if (v.preparation && forecastAllows(actor,FORECAST_ADOPT)) actions.push("observe");
     }
-    return {...v,state,adviceHash:hash(doc),actions};
+    let effect=v.effect;
+    if (effect && v.kind==="asset_exit" && !exitAuthority(getRequestIdentity(),actor.tenantId,actor.workspaceId).seeCash)
+      effect={...effect,received:null,refunded:null,currency:null,gaps:[...new Set([...effect.gaps,"original_funds_scope_limited"])]};
+    return {...v,state,effect,adviceHash:hash(doc),actions};
   }
   async detail(input:string):Promise<ForecastAdvice> {
     const id=readForecastInput(forecastId,input),actor=forecastActor();
@@ -86,41 +95,57 @@ export class ForecastAdviceApplication {
   async original(input:string):Promise<ForecastAdviceOriginal> {
     const operationId=readForecastInput(forecastOperation,input),actor=forecastActor();
     try {return await this.transaction(actor,async tx=>{
-      const receipt=await this.store.original(tx,actor,operationId);
-      if (receipt.state==="committed") await this.visible(tx,actor,await this.store.read(tx,actor,receipt.adviceId));
-      return receipt;
+      return this.originalIn(tx,actor,operationId);
     });} catch (error) {
       if (!(error instanceof ConflictException)) throw error;
       return {state:"unknown",operationId,retryable:false};
     }
   }
+  async history(input:ForecastAdviceHistoryQuery):Promise<ForecastAdviceHistoryPage> {
+    const value=readForecastInput(adviceHistory,input),actor=forecastActor();
+    return this.transaction(actor,async tx=>{
+      const head=await this.store.read(tx,actor,value.adviceId),cache=new Set<string>();
+      await this.visible(tx,actor,head,cache);
+      const page=await this.store.history(tx,actor,value);
+      for (const row of page.rows) await this.visible(tx,actor,row.document,cache);
+      return {rows:page.rows.map(row=>({receipt:row.receipt,
+        // 历史条目展示原状态/时点；不显示可用于新动作的按钮，也不随今天时钟改成过期。
+        advice:{...this.project(actor,row.document,row.receipt.occurredAt),actions:[]}})),nextBeforeRevision:page.nextBeforeRevision};
+    });
+  }
+  private async originalIn(tx:Prisma.TransactionClient,actor:ForecastActor,operationId:string,request?:object) {
+    const original=await this.store.originalDocument(tx,actor,operationId,request);
+    if (original.receipt.state==="committed") {
+      if (!original.document) throw adviceConflict();
+      await this.visible(tx,actor,original.document);
+    }
+    return original.receipt;
+  }
   async generate(input:ForecastAdviceGenerateInput):Promise<ForecastAdviceReceipt> {
     const actor=forecastActor(),value=readForecastInput(adviceGenerate,input),request={action:"generate" as const,input:value};
     this.permit(actor,FORECAST_ADVISE);
     const before=await this.transaction(actor,async tx=>{
-      const previous=await this.store.original(tx,actor,value.operationId,request);
-      if (previous.state==="committed") {
-        await this.visible(tx,actor,await this.store.read(tx,actor,previous.adviceId));
-        return {previous};
-      }
+      const previous=await this.originalIn(tx,actor,value.operationId,request);
+      if (previous.state==="committed") return {previous};
       const source=await this.source(tx,actor,value.sourceRunId);
       await enterForecast(tx,actor,source.input.locationId,this.entitlement);
       const run=value.evaluationRunId ? await this.runs.read(tx,actor,value.evaluationRunId):undefined;
       if (run && run.algorithm!=="rental-forecast-baseline-1") throw new ConflictException("请引用原预测评估");
-      if (value.comparisonRunId) await this.source(tx,actor,value.comparisonRunId);
-      return {source,evaluation:run,at:await adviceClock(tx)};
+      const comparison=value.comparisonRunId ? await this.source(tx,actor,value.comparisonRunId):undefined;
+      return {source,evaluation:run,comparison,at:await adviceClock(tx)};
     });
     if (before.previous) return before.previous;
-    const {source,evaluation,at}=before;
+    const {source,evaluation,at,comparison}=before;
     if (!source || !at) throw adviceConflict();
-    const assessment=await assessAdvice(this.services,actor,value,source,evaluation,at);
+    const assessment=await assessAdvice(this.services,actor,value,source,evaluation,at,comparison);
     return this.transaction(actor,async tx=>this.store.record(tx,actor,request,async()=>{
       await enterForecast(tx,actor,source.input.locationId,this.entitlement);
       await this.source(tx,actor,source.runId);
       const now=await adviceClock(tx),{operationId,sourceRunId,evaluationRunId,...parameters}=value;
+      const boundary=adviceTargetDeadline(assessment.target);
       const view:AdviceDocument["view"]={version:"rental-forecast-advice-1",adviceId:randomUUID(),revision:1,kind:value.kind,
         itemGroupId:value.itemGroupId,locationId:source.input.locationId,createdAt:now,updatedAt:now,
-        expiresAt:new Date(Date.parse(now)+86400000).toISOString(),state:"generated",readiness:assessment.readiness,
+        expiresAt:new Date(Math.min(Date.parse(now)+86400000,boundary ? Date.parse(boundary):Infinity)).toISOString(),state:"generated",readiness:assessment.readiness,
         reason:assessment.reason,assumptions:assessment.assumptions,expectedImpact:assessment.expectedImpact,invalidation:assessment.invalidation,
         parameters,evidence:assessment.evidence,preparation:null,effect:null};
       return {view,ownerId:actor.userId,target:assessment.target,targetHash:assessment.targetHash,preparationIdentity:null};
@@ -130,12 +155,14 @@ export class ForecastAdviceApplication {
     const value=readForecastInput(adviceCommand,input),actor=forecastActor();
     if (action==="ignore") this.permit(actor,FORECAST_ADVISE);
     return this.transaction(actor,async tx=>{
+      const previous=await this.originalIn(tx,actor,value.operationId,{action,input:value});
+      if (previous.state==="committed") return previous;
       await this.visible(tx,actor,await this.store.read(tx,actor,value.adviceId));
       return this.store.record(tx,actor,{action,input:value},async()=>{
-      const doc=await this.editable(tx,actor,value),now=await adviceClock(tx);
-      if (action==="ignore" && doc.view.preparation) throw new ConflictException("已准备的原动作只能按原号核对，不能以忽略清除");
-      return {...doc,view:{...doc.view,revision:doc.view.revision+1,updatedAt:now,
-        state:action==="ignore" ? "ignored":doc.view.state==="generated" ? "viewed":doc.view.state}};
+        const doc=await this.editable(tx,actor,value),now=await adviceClock(tx);
+        if (action==="ignore" && doc.view.preparation) throw new ConflictException("已准备的原动作只能按原号核对，不能以忽略清除");
+        return {...doc,view:{...doc.view,revision:doc.view.revision+1,updatedAt:now,
+          state:action==="ignore" ? "ignored":doc.view.state==="generated" ? "viewed":doc.view.state}};
       });
     });
   }
@@ -150,12 +177,12 @@ export class ForecastAdviceApplication {
     const value=readForecastInput(advicePrepare,input),actor=forecastActor(),request={action:"prepare" as const,input:value};
     this.permit(actor,FORECAST_ADOPT);
     const before=await this.transaction(actor,async tx=>{
-      const previous=await this.store.original(tx,actor,value.operationId,request);
-      if (previous.state==="committed") {await this.visible(tx,actor,await this.store.read(tx,actor,previous.adviceId));return {previous};}
+      const previous=await this.originalIn(tx,actor,value.operationId,request);
+      if (previous.state==="committed") return {previous};
       const doc=await this.editable(tx,actor,value),at=await adviceClock(tx);
       await enterForecast(tx,actor,doc.view.locationId,this.entitlement);
       if (doc.view.readiness!=="ready" || doc.view.state==="ignored" || Date.parse(at)>=Date.parse(doc.view.expiresAt)
-        || !doc.target || !["asset_exit","maintenance"].includes(doc.view.kind) || doc.view.preparation)
+        || !doc.target || doc.view.preparation)
         throw new ConflictException("建议不可采用，请查原准备或核对缺失依据");
       const source=await this.source(tx,actor,doc.view.evidence.sourceRunId);
       const evaluationId=doc.view.evidence.evaluationRunId;
@@ -173,17 +200,18 @@ export class ForecastAdviceApplication {
     if (reassessed.readiness!=="ready" || reassessed.targetHash!==doc.targetHash
       || original.currency!==currentEvidence.currency || original.contribution!==currentEvidence.contribution
       || original.residual!==currentEvidence.residual || original.idleQuantityMillis!==currentEvidence.idleQuantityMillis)
-      throw new ConflictException("原闲置、成本或残值依据已变化，请重新生成建议");
+      throw new ConflictException("建议依赖的原需求、对象或业务依据已变化，请重新生成建议");
     return this.transaction(actor,tx=>this.store.record(tx,actor,request,async()=>{
       const current=await this.editable(tx,actor,value),now=await adviceClock(tx);
       await enterForecast(tx,actor,current.view.locationId,this.entitlement);
       if (current.view.preparation || Date.parse(now)>=Date.parse(current.view.expiresAt) || current.targetHash!==doc.targetHash) throw adviceConflict();
       const target=doc.target!;
+      const boundary=adviceTargetDeadline(target),expires=Math.min(Date.parse(current.view.expiresAt),Date.parse(now)+15*60000,
+        boundary ? Date.parse(boundary):Infinity);
+      if (!Number.isFinite(expires) || expires<=Date.parse(now)) throw new ConflictException("原准备的办理窗口已过，请重新核对原依据");
       const preparation={preparationId:randomUUID(),preparedAt:now,
-        expiresAt:new Date(Math.min(Date.parse(current.view.expiresAt),Date.parse(now)+15*60000)).toISOString(),sourceHash:current.targetHash!,
-        target:isMaintenanceTarget(target) ? maintenancePreparation(target,"fore_"+randomUUID())
-          : {kind:"asset_exit.propose" as const,objectId:randomUUID(),operationId:"fore_"+randomUUID(),expectedRevision:0 as const,
-            prefill:{target:target.target,quantity:target.remainingQuantity},requiresOriginalConfirmation:true as const}};
+        expiresAt:new Date(expires).toISOString(),sourceHash:current.targetHash!,
+        target:advicePreparationTarget(target,"fore_"+randomUUID())};
       return {...current,preparationIdentity:scopeHash(actor),
         view:{...current.view,revision:current.view.revision+1,updatedAt:now,state:"prepared",preparation}};
     }));
@@ -192,8 +220,8 @@ export class ForecastAdviceApplication {
     const value=readForecastInput(adviceObserve,input),actor=forecastActor(),request={action:"observe" as const,input:value};
     this.permit(actor,FORECAST_ADOPT);
     const before=await this.transaction(actor,async tx=>{
-      const previous=await this.store.original(tx,actor,value.operationId,request);
-      if (previous.state==="committed") {await this.visible(tx,actor,await this.store.read(tx,actor,previous.adviceId));return {previous};}
+      const previous=await this.originalIn(tx,actor,value.operationId,request);
+      if (previous.state==="committed") return {previous};
       const doc=await this.editable(tx,actor,value);
       if (!doc.view.preparation || doc.view.preparation.preparationId!==value.preparationId || doc.preparationIdentity!==scopeHash(actor)) throw adviceConflict();
       return {doc};

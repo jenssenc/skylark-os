@@ -1,6 +1,8 @@
 /** 调度入口只认当前宿主应用。按原号读取不触发重试，业务字段由服务端逐项复核。 */
 import { BadRequestException, Body, Controller, Get, Header, HttpCode, Inject, Param, Post, Req, UnauthorizedException } from "@nestjs/common";
 import type { ClientRequestContext } from "./client-context";
+import type { DispatchReliefAssessment, DispatchReliefAssignment, DispatchReliefAcceptance, DispatchReliefCancellation,
+  DispatchReliefDecline } from "./transport-dispatch-relief";
 import { RENTAL_HTTP_DISPATCH, type RentalHttpApplications } from "./http-applications";
 import { rentalHttpIdempotencyKey } from "./http-context";
 import type { DispatchAssessment, DispatchAssignment, DispatchCancellation, DispatchDecision, DispatchExecution, DispatchList,
@@ -74,4 +76,19 @@ export class RentalDispatchController {
   cancel(@Req() req: Request, @Body() input: DispatchCancellation) {
     return this.app.cancel(checked(req, input));
   }
+
+  @Post("relief/preview") @HttpCode(200)
+  reliefPreview(@Body() input: DispatchReliefAssessment) { return this.app.reliefPreview(input); }
+
+  @Post("relief/assign") @HttpCode(200)
+  assignRelief(@Req() req: Request, @Body() input: DispatchReliefAssignment) { return this.app.assignRelief(checked(req, input)); }
+
+  @Post("relief/accept") @HttpCode(200)
+  acceptRelief(@Req() req: Request, @Body() input: DispatchReliefAcceptance) { return this.app.acceptRelief(checked(req, input)); }
+
+  @Post("relief/cancel") @HttpCode(200)
+  cancelRelief(@Req() req: Request, @Body() input: DispatchReliefCancellation) { return this.app.cancelRelief(checked(req, input)); }
+
+  @Post("relief/decline") @HttpCode(200)
+  declineRelief(@Req() req: Request, @Body() input: DispatchReliefDecline) { return this.app.declineRelief(checked(req, input)); }
 }

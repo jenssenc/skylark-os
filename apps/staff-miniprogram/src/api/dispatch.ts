@@ -1,6 +1,6 @@
 /** 员工只执行当前获派的路线。提交前保留原操作定位，未知结果仅回读原收据。 */
 import { createRentalStaffDispatchApi, type DispatchDecision, type DispatchExecution, type DispatchReceipt,
-  type DispatchRouteDetail } from "@rental-os/rental-core/clients/staff";
+  type DispatchReliefAcceptance, type DispatchReliefDecline, type DispatchRouteDetail } from "@rental-os/rental-core/clients/staff";
 import { cachedContext, inCurrentLocation } from "../core/context";
 import { request } from "../core/http";
 import { can, currentSession } from "../core/session";
@@ -8,11 +8,11 @@ import { readRequiredStorage, removeStorage, STORAGE_KEYS, writeRequiredStorage 
 
 export const dispatch = createRentalStaffDispatchApi({ request });
 export const routeIdPattern = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i;
-export type TaskEvent = DispatchDecision | DispatchExecution;
+export type TaskEvent = DispatchDecision | DispatchExecution | DispatchReliefAcceptance | DispatchReliefDecline;
 export type TaskAction = TaskEvent["action"];
 export const actionNames: Record<TaskAction, string> = {
   accept: "接单", decline: "拒单", depart: "确认装载出发", arrive: "登记到场", handover: "核对本站交接",
-  incident: "登记异常", backhaul: "中止并返仓", warehouse: "核对回仓"
+  incident: "登记异常", backhaul: "中止并返仓", warehouse: "核对回仓", relief_accept: "核对实物并接管", relief_decline: "拒绝本次接管安排"
 };
 type Pending = Pick<TaskEvent, "routeId" | "expectedRevision" | "action" | "operationId">;
 export type TaskReceipt = Exclude<DispatchReceipt, { status: "unknown" }> & { referenceCleanupPending?: true };
@@ -38,12 +38,23 @@ export function pendingDispatch(site: string) {
     throw new Error("本地点的原调度操作号无法核实，请保留本机记录");
   return ref;
 }
-export function ownsTask(route: DispatchRouteDetail, site: string, routeId: string) {
+export function isTaskDriver(route: DispatchRouteDetail) {
+  return (route.execution?.plan ?? route.plan).driverId === currentSession()?.user.id;
+}
+export function isReliefReceiver(route: DispatchRouteDetail) {
+  return route.state === "incident" && route.action === "relief_assign" && route.relief?.plan.driverId === currentSession()?.user.id;
+}
+export function canReadTask(route: DispatchRouteDetail, site: string, routeId: string) {
   return canVisitSite(site) && route.routeId === routeId && route.plan?.routeId === routeId && route.plan.locationId === site
-    && route.plan.driverId === currentSession()?.user.id && route.revision >= route.planRevision && route.planRevision > 0
+    && (isTaskDriver(route) || isReliefReceiver(route)) && route.revision >= route.planRevision && route.planRevision > 0
     && Number.isSafeInteger(route.stop) && route.stop >= 1 && route.stop <= route.plan.stops.length + 1;
 }
+export function ownsTask(route: DispatchRouteDetail, site: string, routeId: string) {
+  return canReadTask(route, site, routeId) && isTaskDriver(route);
+}
 function send(command: TaskEvent) {
+  if (command.action === "relief_accept") return dispatch.acceptRelief(command);
+  if (command.action === "relief_decline") return dispatch.declineRelief(command);
   if (command.action === "accept" || command.action === "decline") return dispatch.decide(command);
   return dispatch.execute(command);
 }

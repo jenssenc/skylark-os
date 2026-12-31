@@ -5,6 +5,7 @@ import { requestFingerprint } from "./postgres-idempotency";
 import type { RentalOrder } from "./contracts";
 import { activeDispatchStates, collectionDispatchForOrder, isLocalDelivery, outgoingDispatchForOrder } from "./postgres-dispatch-occupancy";
 import { dispatchReservationLookup, requireDispatchGoods } from "./transport-dispatch-load";
+import { dispatchBackhaul, dispatchReliefExecution, dispatchReliefPreview, dispatchRouteResources } from "./transport-dispatch-relief";
 import { checkDriver, resourceAuthority, type DispatchActor, type DispatchServices, type DispatchTx } from "./transport-dispatch-access";
 import { DISPATCH_EXECUTE, DISPATCH_MANAGE, DISPATCH_PENDING_PAGE, dispatchCommand, dispatchResourceRecord, type DispatchCommand, type DispatchList, type DispatchPage,
   type DispatchResourceList, type DispatchResourcePage, type DispatchPendingList, type DispatchPendingPage, type DispatchLocal,
@@ -83,14 +84,19 @@ export async function saveDispatchResource(tx: DispatchTx, actor: DispatchActor,
   return { id, revision };
 }
 
-type Entry = Omit<DispatchRoute, "plan" | "preview"> & { preview?: DispatchPreview; planRevision: number };
+type Entry = Omit<DispatchRoute, "plan" | "preview"> & { preview?: DispatchPreview; planRevision: number; executionRevision?: number };
 type Row = { routeId: string; revision: number; planRevision: number; state: DispatchRoute["state"]; createdBy: string;
   locationId: string; driverId: string; capacityId: string; startsAt: Date; endsAt: Date; body: Entry; digest: string;
-  original: Entry; originalHash: string };
-export type StoredRoute = DispatchRoute & { planRevision: number };
-const routeRows = sql`SELECT r.*,p.body AS original,p.digest AS "originalHash" FROM rental_dispatch_routes r
+  original: Entry; originalHash: string; executionSource: Entry | null; executionHash: string | null };
+export type StoredRoute = DispatchRoute & { planRevision: number; executionRevision?: number };
+const routeSourceColumns = sql`p.body AS original,p.digest AS "originalHash",e.body AS "executionSource",e.digest AS "executionHash"`;
+const executionJoin = sql`LEFT JOIN rental_dispatch_routes e ON e."tenantId"=r."tenantId" AND e."workspaceId"=r."workspaceId"
+  AND e."routeId"=r."routeId" AND e."planRevision"=r."planRevision"
+  AND e.revision=coalesce((r.body->>'executionRevision')::integer,(r.body#>>'{execution,offerRevision}')::integer+1)
+  AND e.revision<r.revision`;
+const routeRows = sql`SELECT r.*,${routeSourceColumns} FROM rental_dispatch_routes r
   JOIN rental_dispatch_routes p ON p."tenantId"=r."tenantId" AND p."workspaceId"=r."workspaceId"
-    AND p."routeId"=r."routeId" AND p.revision=r."planRevision"`;
+    AND p."routeId"=r."routeId" AND p.revision=r."planRevision" ${executionJoin}`;
 type RouteScope = Pick<DispatchActor, "tenantId" | "workspaceId">;
 type RouteReader = Pick<DispatchTx, "$queryRaw">;
 function decodeRoute(row: Row, actor: RouteScope): StoredRoute {
@@ -104,11 +110,43 @@ function decodeRoute(row: Row, actor: RouteScope): StoredRoute {
     || body.command.action !== "assign" && body.command.routeId !== row.routeId
     || !dispatchCommand.safeParse(original.command).success || original.command.action !== "assign" || !original.preview) throw broken();
   const { plan } = original.command, preview = original.preview;
-  if (plan.routeId !== row.routeId || plan.locationId !== row.locationId || plan.driverId !== row.driverId
-    || plan.capacityId !== row.capacityId || Date.parse(plan.startsAt) !== row.startsAt.getTime()
-    || Date.parse(preview.endsAt) !== row.endsAt.getTime() || original.command.planHash !== preview.planHash
+  if (body.execution && !dispatchReliefExecution.safeParse(body.execution).success
+    || body.reliefPreview && (!dispatchReliefPreview.safeParse(body.reliefPreview).success || body.command.action !== "relief_assign")
+    || body.command.action === "relief_assign" && !body.reliefPreview
+    || body.incidentRevision !== undefined && (!Number.isSafeInteger(body.incidentRevision)
+      || body.incidentRevision < 1 || body.incidentRevision > body.revision)
+    || body.returnIncidentRevision !== undefined && (!Number.isSafeInteger(body.returnIncidentRevision)
+      || body.returnIncidentRevision < 1 || body.returnIncidentRevision >= body.revision)
+    || body.execution && body.execution.offerRevision >= body.revision) throw broken();
+  const executionRevision = body.executionRevision ?? (body.execution ? body.execution.offerRevision + 1 : undefined);
+  let execution = body.execution;
+  if (executionRevision !== undefined) {
+    if (!Number.isSafeInteger(executionRevision) || executionRevision <= body.planRevision || executionRevision > body.revision) throw broken();
+    // 原接管修订只存一份完整安排。旧事件内嵌的快照也须与该原件一致，历史缺口不从当前资源补齐。
+    const accepted = executionRevision === body.revision ? body : row.executionSource;
+    const acceptedCommand = dispatchCommand.safeParse(accepted?.command).data;
+    const acceptedExecution = dispatchReliefExecution.safeParse(accepted?.execution).data;
+    if (!accepted || !acceptedExecution || acceptedCommand?.action !== "relief_accept"
+      || accepted !== body && requestFingerprint([tenantId, workspaceId, accepted]) !== row.executionHash
+      || accepted.routeId !== body.routeId || accepted.planRevision !== body.planRevision || accepted.revision !== executionRevision
+      || accepted.createdBy !== body.createdBy || accepted.recordedBy !== acceptedExecution.plan.driverId
+      || acceptedCommand.routeId !== body.routeId || acceptedCommand.expectedRevision !== executionRevision - 1
+      || accepted.operationId !== acceptedCommand.operationId || acceptedExecution.offerRevision !== executionRevision - 1
+      || acceptedExecution.offerOperationId !== acceptedCommand.offerOperationId || acceptedExecution.reference !== acceptedCommand.reference
+      || acceptedCommand.positionReference !== acceptedExecution.plan.positionReference
+      || Date.parse(acceptedExecution.acceptedAt) !== Date.parse(acceptedCommand.occurredAt)
+      || Date.parse(accepted.occurredAt) !== Date.parse(acceptedCommand.occurredAt)
+      || Date.parse(accepted.occurredAt) > Date.parse(body.occurredAt) || !Number.isSafeInteger(accepted.stop)
+      || accepted.stop < 1 || accepted.stop > body.stop
+      || body.execution && requestFingerprint(body.execution) !== requestFingerprint(acceptedExecution)) throw broken();
+    execution = acceptedExecution;
+  }
+  const resources = dispatchRouteResources({ ...body, execution, plan });
+  if (plan.routeId !== row.routeId || plan.locationId !== row.locationId || resources.driverId !== row.driverId
+    || resources.capacityId !== row.capacityId || Date.parse(execution?.acceptedAt ?? plan.startsAt) !== row.startsAt.getTime()
+    || Date.parse(execution?.preview.endsAt ?? preview.endsAt) !== row.endsAt.getTime() || original.command.planHash !== preview.planHash
     || body.stop < 1 || body.stop > plan.stops.length + 1) throw broken();
-  return { ...body, plan, preview };
+  return { ...body, ...(execution && { execution, executionRevision }), plan, preview };
 }
 
 type CollectedBatch = {
@@ -179,7 +217,8 @@ function routeViewer(actor: DispatchActor, historical: boolean) {
     SELECT 1 FROM rental_dispatch_routes latest WHERE latest."tenantId"=r."tenantId" AND latest."workspaceId"=r."workspaceId"
       AND latest."routeId"=r."routeId" AND latest."isCurrent" AND latest."planRevision"=r."planRevision"
       AND latest."driverId"=r."driverId")` : empty;
-  return sql`AND ((${actor.allowed(DISPATCH_EXECUTE)} AND r."driverId"=${actor.userId} ${assignment})
+  return sql`AND ((${actor.allowed(DISPATCH_EXECUTE)} AND (r."driverId"=${actor.userId}
+    OR r.body#>>'{command,action}'='relief_assign' AND r.body#>>'{command,plan,driverId}'=${actor.userId}) ${assignment})
     OR (${canManage} AND r."createdBy"=${actor.userId}))`;
 }
 
@@ -192,7 +231,9 @@ export async function readDispatchRoute(tx: DispatchTx, actor: DispatchActor, ro
     AND r."routeId"=${routeId} AND ${revision ? sql`r.revision=${revision} ${scope}` : sql`r."isCurrent"`}`);
   if (!row) return;
   const route = decodeRoute(row, actor);
-  actor.route(route.plan, route.createdBy);
+  actor.route(route.plan, route.createdBy, dispatchRouteResources(route).driverId,
+    route.command.action === "relief_assign" ? route.command.plan.driverId
+      : receiptOperationId && route.command.action === "relief_decline" ? route.recordedBy : undefined);
   if (!(await routeOrdersVisible(tx, actor, [route.plan]))(route.plan)) throw new NotFoundException("路线包含当前范围以外的原件");
   return route;
 }
@@ -216,16 +257,24 @@ export async function dispatchHandovers(tx: RouteReader, actor: RouteScope, rout
   });
 }
 
-/** 退回必须紧接同一排程的异常修订，司机提交清点清单不能抹掉上一步的受影响分配。 */
-export async function backhaulIncident(tx: RouteReader, scope: RouteScope, route: StoredRoute) {
-  if (route.command.action !== "backhaul") throw broken();
+/** 故障交接及退回都绑定同一原异常修订，后续救援安排不能替换原受影响物品。 */
+export async function dispatchIncident(tx: RouteReader, scope: RouteScope, route: StoredRoute, pinnedRevision = route.incidentRevision) {
+  if (route.command.action === "incident" && (pinnedRevision === undefined || pinnedRevision === route.revision))
+    return { command: route.command, revision: route.revision };
+  const revision = pinnedRevision ?? route.revision - 1;
+  if (!(revision >= 1 && revision < route.revision)) throw broken();
   const [row] = await tx.$queryRaw<Row[]>(sql`${routeRows} WHERE r."tenantId"=${scope.tenantId} AND r."workspaceId"=${scope.workspaceId}
-    AND r."routeId"=${route.routeId} AND r.revision=${route.revision - 1} AND r."planRevision"=${route.planRevision}`);
+    AND r."routeId"=${route.routeId} AND r.revision=${revision} AND r."planRevision"=${route.planRevision}`);
   if (!row) throw broken();
   const prior = decodeRoute(row, scope);
   if (prior.state !== "incident" || prior.command.action !== "incident" || prior.stop !== route.stop
-    || prior.recordedBy !== route.plan.driverId || Date.parse(prior.occurredAt) > Date.parse(route.occurredAt)) throw broken();
-  return prior.command;
+    || prior.recordedBy !== dispatchRouteResources(prior).driverId || Date.parse(prior.occurredAt) > Date.parse(route.occurredAt)) throw broken();
+  return { command: prior.command, revision };
+}
+
+export async function backhaulIncident(tx: RouteReader, scope: RouteScope, route: StoredRoute) {
+  if (!dispatchBackhaul(route)) throw broken();
+  return (await dispatchIncident(tx, scope, route, route.returnIncidentRevision ?? route.incidentRevision)).command;
 }
 
 /** 调用方先在同一事务核本人原单。每个方向只取执行中的安排或最近结果，其他站点和人员始终留在本域。 */
@@ -245,11 +294,12 @@ export async function personalDispatchProgress(tx: RouteReader, scope: RouteScop
       ORDER BY s.direction,CASE WHEN latest.state IN ${activeDispatchStates} THEN 0 ELSE 1 END,
         assigned.body->>'recordedAt' DESC,latest."routeId"
     )
-    SELECT r.*,p.body AS original,p.digest AS "originalHash",selected.stop AS "sourceStop",selected.direction AS "sourceDirection",selected."activeCount"
+    SELECT r.*,${routeSourceColumns},selected.stop AS "sourceStop",selected.direction AS "sourceDirection",selected."activeCount"
     FROM selected JOIN rental_dispatch_routes r ON r."tenantId"=${tenantId} AND r."workspaceId"=${workspaceId}
       AND r."routeId"=selected."routeId" AND r."planRevision"=selected."planRevision" AND r."isCurrent"
     LEFT JOIN rental_dispatch_routes p ON p."tenantId"=r."tenantId" AND p."workspaceId"=r."workspaceId"
       AND p."routeId"=r."routeId" AND p.revision=r."planRevision"
+    ${executionJoin}
     ORDER BY selected.direction`);
   const stops: DispatchPersonalProgress["stops"] = [];
   const directions = new Set<DispatchLocal["direction"]>();
@@ -334,12 +384,12 @@ export async function assertDispatchHandover(tx: RouteReader | undefined, worksp
       throw new ConflictException("送出物品尚未到达本次交接站，不能提前办理领取");
   } else {
     if (route.state !== "returning" || index + 1 >= route.stop
-      || route.command.action !== "backhaul" && route.stop !== route.plan.stops.length + 1)
+      || !dispatchBackhaul(route) && route.stop !== route.plan.stops.length + 1)
       throw new ConflictException("请先核对本批现场交回，待实际回仓后办理原单验收");
     const receipt = (await dispatchHandovers(tx, scope, route))[index];
     if (!receipt) throw broken();
     requireDispatchGoods(receipt.goods, entry.items, true);
-    if (route.command.action === "backhaul") {
+    if (dispatchBackhaul(route)) {
       const incident = await backhaulIncident(tx, scope, route);
       const affected = incident.affected?.filter(item => tracked.has(item.allocationId)) ?? [];
       if (affected.length && ["damage", "lost", "missing"].includes(incident.kind)) {
@@ -424,32 +474,44 @@ export async function listDispatchRoutes(tx: DispatchTx, actor: DispatchActor, q
       AND s."planRevision"=r."planRevision" AND o.id IS NULL)` : empty;
   const batch = await tx.$queryRaw<Row[]>(sql`${routeRows} WHERE r."tenantId"=${actor.tenantId} AND r."workspaceId"=${actor.workspaceId}
     AND r."isCurrent" AND r."locationId"=${query.locationId} ${routeViewer(actor, false)} ${source} ${scope}
-    ${query.driverId ? sql`AND r."driverId"=${query.driverId}` : empty}
-    ${query.capacityId ? sql`AND r."capacityId"=${query.capacityId}` : empty}
+    ${query.driverId ? sql`AND (r."driverId"=${query.driverId} OR r.body#>>'{command,action}'='relief_assign'
+      AND r.body#>>'{command,plan,driverId}'=${query.driverId})` : empty}
+    ${query.capacityId ? sql`AND (r."capacityId"=${query.capacityId} OR r.body#>>'{command,action}'='relief_assign'
+      AND r.body#>>'{command,plan,capacityId}'=${query.capacityId})` : empty}
     ${query.activeOnly ? sql`AND r.state IN ${activeDispatchStates}` : empty}
     ${query.state ? sql`AND r.state=${query.state}` : empty} ${query.after ? sql`AND r."routeId">${query.after}` : empty}
     ORDER BY r."routeId" LIMIT 51`);
   const page = batch.map(row => decodeRoute(row, actor));
   const visible = await routeOrdersVisible(tx, actor, page.map(row => row.plan));
-  for (const { plan, createdBy } of page) {
-    actor.route(plan, createdBy);
+  for (const route of page) {
+    const { plan, createdBy } = route;
+    actor.route(plan, createdBy, dispatchRouteResources(route).driverId,
+      route.command.action === "relief_assign" ? route.command.plan.driverId : undefined);
     if (!visible(plan)) throw new ForbiddenException("路线原单的可见范围已变化，请重新核对");
     if (query.orderId && !plan.stops.some(item => item.source.orderId === query.orderId)) throw broken();
   }
-  const rows = page.slice(0, 50).map(({ plan, planRevision, preview, routeId, revision, state, stop, recordedAt }) => {
-    const { driverId, driverRevision, capacityId, capacityRevision } = plan;
+  const rows = page.slice(0, 50).map(route => {
+    const { plan, planRevision, preview, routeId, revision, state, stop, recordedAt, execution } = route;
+    const { driverId, driverRevision, capacityId, capacityRevision } = dispatchRouteResources(route);
     return { routeId, revision, state, stop, recordedAt, planRevision, driverId, driverRevision, capacityId, capacityRevision,
-      plannedStartAt: plan.startsAt, plannedEndAt: preview.endsAt };
+      plannedStartAt: plan.startsAt, plannedEndAt: execution?.preview.endsAt ?? preview.endsAt,
+      ...(execution && { responsibilityStartAt: execution.acceptedAt }),
+      ...(route.command.action === "relief_assign" && { offeredDriverId: route.command.plan.driverId }) };
   });
   return { rows, nextAfter: page.length > rows.length ? rows[49].routeId : null };
 }
 
 export async function appendDispatchRoute(tx: DispatchTx, actor: DispatchActor, route: StoredRoute) {
   const { tenantId, workspaceId } = actor;
-  const { plan, preview, ...event } = route;
+  const { plan, preview, execution, executionRevision, ...event } = route;
   const { routeId, revision, state, createdBy, planRevision } = event;
+  const resources = dispatchRouteResources(route);
   const assignment = event.command.action === "assign";
-  const body: Entry = assignment ? { ...event, preview } : event;
+  if (executionRevision !== undefined && !execution || event.command.action === "relief_accept"
+    && (!execution || execution.offerRevision !== revision - 1)) throw broken();
+  const body: Entry = { ...event, ...(assignment && { preview }),
+    ...(execution && { executionRevision: execution.offerRevision + 1,
+      ...(event.command.action === "relief_accept" && { execution }) }) };
   if (revision > 1) {
     const closed = await tx.$executeRaw(sql`UPDATE rental_dispatch_routes SET "isCurrent"=false
       WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND "routeId"=${routeId}
@@ -458,8 +520,8 @@ export async function appendDispatchRoute(tx: DispatchTx, actor: DispatchActor, 
   }
   await tx.$executeRaw(sql`INSERT INTO rental_dispatch_routes ("tenantId","workspaceId","routeId",revision,"planRevision",
       "locationId","driverId","capacityId","createdBy","startsAt","endsAt",state,body,digest)
-    VALUES (${tenantId},${workspaceId},${routeId},${revision},${planRevision},${plan.locationId},${plan.driverId},${plan.capacityId},
-      ${createdBy},${new Date(plan.startsAt)},${new Date(preview.endsAt)},${state},${JSON.stringify(body)}::jsonb,
+    VALUES (${tenantId},${workspaceId},${routeId},${revision},${planRevision},${plan.locationId},${resources.driverId},${resources.capacityId},
+      ${createdBy},${new Date(execution?.acceptedAt ?? plan.startsAt)},${new Date(execution?.preview.endsAt ?? preview.endsAt)},${state},${JSON.stringify(body)}::jsonb,
       ${requestFingerprint([tenantId, workspaceId, body])})`);
   if (assignment) {
     const values = plan.stops.map(({ source }, index) => sql`(${tenantId},${workspaceId},${routeId},${planRevision},

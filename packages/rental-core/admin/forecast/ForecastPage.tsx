@@ -171,7 +171,7 @@ function SourcesPage({ context, scope }: { context: RentalOrderPageContext; scop
     .filter(row => !allowedLocations || allowedLocations.includes(row.id)).map(row => ({ value: row.id, label: row.name + " · " + row.id })) : [];
   const modelOptions = models.isSuccess && !models.isPlaceholderData && !models.isFetching ? models.data
     .map(row => ({ value: row.id, label: row.name + " · " + row.code + " · " + row.id })) : [];
-  return <CorePage title={t("经营分析来源")}><RecordDetailStack>
+  return <CorePage title={t("经营预测与建议")}><RecordDetailStack>
     {!authorized ? <Alert type="warning" title={t("分析来源权限或范围已变化，请重新进入。")} /> : <>
       <Alert type="info" title={t("以下为原来源与质量核对；预测运行、对照和建议沿正式运行结果提供。")} />
       <p>{t("输入时间按设备时区 {timeZone}；读取结果按经营时区展示。", { timeZone: new Intl.DateTimeFormat().resolvedOptions().timeZone })}</p>
@@ -215,6 +215,11 @@ function SourcesPage({ context, scope }: { context: RentalOrderPageContext; scop
       }} />}
       <ForecastRuns key={JSON.stringify([scope, selectedLocation, readVersion])} context={context} scope={scope}
         locationId={selectedLocation.trim()} query={applied} initialRunId={params.get("runId") ?? undefined}
+        initialAdviceId={params.get("adviceId") ?? undefined} onShowAdvice={adviceId => {
+          if (params.get("adviceId") === adviceId) return;
+          const next = new URLSearchParams(params); next.set("adviceId", adviceId);
+          ownParams.current = next.toString(); setParams(next, { replace: true });
+        }}
         onShowRun={runId => {
           currentInput.current = undefined; setInput(undefined); setApplied(undefined);
           const next = new URLSearchParams(params); next.set("runId", runId);

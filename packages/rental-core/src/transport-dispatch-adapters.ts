@@ -33,14 +33,22 @@ export interface DispatchCarrierAdapter {
   /** 校验原字节签名、时间窗、供应方及原商户账户后返回映射。签名失败须拒绝。 */
   verifyCallback(request: DispatchCarrierCallbackRequest, signal: AbortSignal): Promise<DispatchVerifiedCarrierCallback>;
 }
+/** 地图点按本次已确认的执行安排编号，sourceStops 中 0 为本安排起点，其余为原路线站号及原仓归返点。
+ * 救援起点须由 positionReference 指向真实位置原件，退回原仓时可仅有起终两点。 */
+export interface DispatchRoutingSelection {
+  sourceRevision: number; sourceStops: number[]; positionReference?: string;
+}
 export interface DispatchRoutingBasis extends DispatchExternalScope {
   provider: string; revision: string; routeId: string; planRevision: number;
   departureAt: string; points: DispatchRoutingPoint[];
+  sourceRevision?: number; sourceStops?: number[]; positionReference?: string;
 }
 export interface DispatchRoutingAdapter {
   availability(tx: DispatchTx, scope: DispatchExternalScope): Promise<DispatchAdapterAvailability>;
-  /** 按当前获权原路线取得两端和各站的真实坐标来源；每个 stop 对应原站序。 */
-  original(tx: DispatchTx, scope: DispatchExternalScope, plan: Readonly<DispatchPlan>, planRevision: number): Promise<DispatchRoutingBasis | null>;
+  /** 取得已确认安排的真实坐标。plan 为初始安排或实际接管后的剩余安排，救援退回时 stops 为空。
+   * 救援须回显 selection 并按真实位置原件提供起点，缺证返回 null；普通旧适配可沿原四参实现。 */
+  original(tx: DispatchTx, scope: DispatchExternalScope, plan: Readonly<DispatchPlan>, planRevision: number,
+    selection?: Readonly<DispatchRoutingSelection>): Promise<DispatchRoutingBasis | null>;
   query(basis: Readonly<DispatchRoutingBasis>, signal: AbortSignal): Promise<DispatchProviderResult<DispatchRoutingObservation>>;
 }
 export interface DispatchCarrierCallbackAuthority {

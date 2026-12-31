@@ -12,6 +12,7 @@ import { DispatchResources, ResourceEditor } from "./DispatchResources";
 import { DispatchRouteDetails, DispatchRoutes, RouteClosure, type RouteEdit } from "./DispatchRoutes";
 import { DispatchSources, type LocalSource } from "./DispatchSources";
 import { DispatchPlanner } from "./DispatchPlanner";
+import { DispatchReliefCancellation, DispatchReliefPlanner } from "./DispatchRelief";
 import { DispatchConnections } from "./DispatchConnections";
 import { actionLabels, resourceLabels } from "./messages";
 import { type DispatchWork, type VerifiedDispatch, useDispatch } from "./useDispatch";
@@ -149,6 +150,8 @@ function DispatchContent({ work, locationId, zone, params, change, open, complet
     {editing?.action === "resource" && <ResourceEditor {...props} kind={editing.kind} version={editing.version} />}
     {editing?.action === "new" && <DispatchPlanner {...props} initial={editing.initial} />}
     {editing?.action === "assign" && <DispatchPlanner {...props} route={editing.route} />}
+    {editing?.action === "relief_assign" && <DispatchReliefPlanner {...props} route={editing.route} />}
+    {editing?.action === "relief_cancel" && <DispatchReliefCancellation {...props} route={editing.route} />}
     {editing && (editing.action === "cancel" || editing.action === "receive_return") && <RouteClosure {...props} action={editing.action} route={editing.route} />}
   </RecordDetailStack>;
 }

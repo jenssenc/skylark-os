@@ -95,3 +95,5 @@ export function usePreventiveOperation(context: PreventiveContext) {
     disabled: !catalog.operationScopeKey || operation.blocked || operation.busy || !!operation.pending };
 }
 export type PreventiveOperation = ReturnType<typeof usePreventiveOperation>;
+export { parseReference as parsePreventiveReference, matches as matchesPreventiveReceipt };
+export type { Reference as PreventiveReference, Receipt as PreventiveOperationReceipt };

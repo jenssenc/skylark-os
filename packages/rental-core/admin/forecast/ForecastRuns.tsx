@@ -11,6 +11,7 @@ import { businessDateKey, businessInstantAt, isValidTimeZone } from "@rental-os/
 import { rentalOrderSessionIdentity, rentalOrderSessionScope, type RentalOrderPageContext } from "../orders/page-context";
 import { ForecastSources } from "./ForecastSources";
 import { ForecastSeriesChart } from "./ForecastSeriesChart";
+import { ForecastAdvicePanel } from "./ForecastAdvicePanel";
 import { useForecastText } from "./messages";
 
 type Reference = { operationId: string; locationId: string; action?: "capture" }
@@ -51,9 +52,9 @@ function validRun(run: ForecastRun, id: string, context: RentalOrderPageContext)
     && run.evaluation.target === "observed_visible_booking_creation" && Array.isArray(run.evaluation.series) && Array.isArray(run.evaluation.gaps);
 }
 
-export function ForecastRuns({ context, scope, locationId, query, openOrder, onShowRun, initialRunId }: {
-  context: RentalOrderPageContext; scope: string; locationId: string; query?: ForecastSourceQuery; initialRunId?: string;
-  openOrder(id: string): void; onShowRun(runId: string): void;
+export function ForecastRuns({ context, scope, locationId, query, openOrder, onShowRun, initialRunId, initialAdviceId, onShowAdvice }: {
+  context: RentalOrderPageContext; scope: string; locationId: string; query?: ForecastSourceQuery; initialRunId?: string; initialAdviceId?: string;
+  openOrder(id: string): void; onShowRun(runId: string): void; onShowAdvice(adviceId: string): void;
 }) {
   const { t, gap } = useForecastText(), { references, getSession, runtime } = context;
   const { compact, toggle } = useCompactList();
@@ -274,6 +275,13 @@ export function ForecastRuns({ context, scope, locationId, query, openOrder, onS
         ]} /><EvaluationParameters value={run.evaluation.parameters} />
         {run.evaluation.series.map(series => <Series key={series.metric.key} value={series} compact={compact} />)}</>}
       </>}
+      <ForecastAdvicePanel context={context} scope={scope} locationId={locationId} run={run} initialAdviceId={initialAdviceId}
+        onShowAdvice={onShowAdvice} openRun={id => perform(check => readRun(id, check))}
+        assertRun={value => {
+          const check = ticket(); check();
+          if (snapshot.current !== value || value.algorithm === "source-snapshot-1" && value.input.locationId !== locationId)
+            throw new DOMException("Aborted", "AbortError");
+        }} />
     </RecordDetailStack>
   </ListSection>;
 }

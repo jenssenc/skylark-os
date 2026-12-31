@@ -4,15 +4,16 @@ import { isDeepStrictEqual } from "node:util";
 import { assessDispatch, holdDispatchSources } from "./postgres-dispatch-admission";
 import { collectionSignature, verifyDispatchHandover, type HandoverCheck } from "./postgres-dispatch-handover";
 import { checkUndeliveredStock } from "./postgres-dispatch-inventory";
-import { collectionBasis, dispatchMetadata, dispatchOrders, localDispatchOrigin } from "./postgres-dispatch-source";
-import { backhaulIncident, dispatchClock, dispatchHandovers, routeConflict, type StoredRoute } from "./postgres-dispatch-storage";
+import { collectionBasis, dispatchMetadata, dispatchOrders, localDispatchOrigin, type DispatchOrder } from "./postgres-dispatch-source";
+import { backhaulIncident, dispatchClock, dispatchHandovers, dispatchIncident, routeConflict, type StoredRoute } from "./postgres-dispatch-storage";
 import type { DispatchActor, DispatchServices, DispatchTx } from "./transport-dispatch-access";
 import { requireDispatchGoods } from "./transport-dispatch-load";
+import { dispatchBackhaul, dispatchRouteResources } from "./transport-dispatch-relief";
 import type { DispatchExecution, DispatchIncident, DispatchIntake, DispatchItem, DispatchPreview } from "./transport-dispatch";
 
 type Manifest = NonNullable<DispatchPreview["manifest"]>;
 
-function loadManifest(route: StoredRoute) {
+export function loadDispatchManifest(route: StoredRoute) {
   const manifest = route.preview.manifest;
   if (!manifest || manifest.length !== route.plan.stops.length) throw new ConflictException("须按原单重新核定装载及回收清单");
   for (const [index, entry] of manifest.entries()) {
@@ -50,7 +51,7 @@ async function receiveCollection(tx: DispatchTx, actor: DispatchActor, services:
 }
 
 /** 已交付的送出件与尚未接收的客户物品都不在车上。中止后仍沿下一未办站点切分原清单。 */
-function returnCargo(route: StoredRoute, manifest: Manifest, incident: DispatchIncident) {
+export function dispatchReturnCargo(route: StoredRoute, manifest: Manifest, incident: DispatchIncident) {
   const loaded: DispatchItem[] = [], collected: DispatchItem[] = [];
   for (const [index, entry] of manifest.entries()) {
     const visited = index + 1 < route.stop;
@@ -83,15 +84,14 @@ function returnCargo(route: StoredRoute, manifest: Manifest, incident: DispatchI
   return { affected, goods, undelivered };
 }
 
-async function verifyCustody(tx: DispatchTx, actor: DispatchActor, route: StoredRoute, manifest: Manifest,
-  incident?: DispatchIncident) {
-  const affected = new Set(incident?.affected?.map(row => row.allocationId));
+export async function verifyDispatchCustody(tx: DispatchTx, actor: DispatchActor, route: StoredRoute, manifest: Manifest,
+  affected: ReadonlySet<string> = new Set(), observedOrders?: ReadonlyMap<string, DispatchOrder>) {
   const stops = route.plan.stops.map((stop, index) => ({ ...stop, index }))
     .filter(stop => stop.source.direction === "outbound" ? stop.index + 1 >= route.stop
       : manifest[stop.index].items.some(row => affected.has(row.allocationId)));
   if (!stops.length) return;
   const ids = stops.map(stop => stop.source.orderId);
-  const orders = await dispatchOrders(tx, actor, stops.map(stop => stop.source));
+  const orders = observedOrders ?? await dispatchOrders(tx, actor, stops.map(stop => stop.source));
   await holdDispatchSources(tx, actor, ids, []);
   for (const { source, index } of stops) {
     const order = orders.get(source.orderId)!;
@@ -123,14 +123,18 @@ async function verifyCustody(tx: DispatchTx, actor: DispatchActor, route: Stored
 }
 
 async function reportIncident(tx: DispatchTx, actor: DispatchActor, route: StoredRoute, manifest: Manifest, command: DispatchIncident) {
-  if (!["en_route", "in_review", "returning"].includes(route.state) || route.command.action === "backhaul") throw routeConflict();
+  if (!["en_route", "in_review", "returning"].includes(route.state)) throw routeConflict();
+  if (dispatchBackhaul(route) && !["driver", "vehicle"].includes(command.kind))
+    throw new ConflictException("原退回途中新增实物异常须沿原异常和原处置核对");
   if (["refused", "absent"].includes(command.kind) && (route.state !== "in_review" || route.command.action !== "arrive"
     || !command.contactAttempt)) throw new ConflictException("拒收或客户不在须有本站到场记录和联系尝试");
   if (["vehicle", "driver"].includes(command.kind) && !command.positionReference)
     throw new ConflictException("人员或车辆故障须登记实际位置来源");
-  returnCargo(route, manifest, command);
+  const cargo = dispatchReturnCargo(route, manifest, dispatchBackhaul(route) ? await backhaulIncident(tx, actor, route) : command);
+  if (dispatchBackhaul(route) && command.affected) requireDispatchGoods(command.affected, cargo.goods, false);
   // 原订单交付成功而运输端未收到响应时，不能把这批货再认作拒收退回。
-  await verifyCustody(tx, actor, route, manifest, command);
+  const affected = new Set([...cargo.goods, ...(command.affected ?? [])].map(row => row.allocationId));
+  await verifyDispatchCustody(tx, actor, route, manifest, affected);
 }
 
 async function warehouse(tx: DispatchTx, actor: DispatchActor, route: StoredRoute, manifest: Manifest,
@@ -138,15 +142,17 @@ async function warehouse(tx: DispatchTx, actor: DispatchActor, route: StoredRout
   if (route.state !== "returning") throw routeConflict();
   let affected: ReadonlyMap<string, number> | undefined;
   if (command.action === "receive_return") {
-    if (route.command.action !== "backhaul") throw routeConflict();
+    if (!dispatchBackhaul(route)) throw routeConflict();
     const incident = await backhaulIncident(tx, actor, route);
-    const cargo = returnCargo(route, manifest, incident);
+    const cargo = dispatchReturnCargo(route, manifest, incident);
     affected = cargo.affected;
-    requireDispatchGoods(route.command.goods, cargo.goods, true);
+    const returningGoods = route.command.action === "backhaul" ? route.command.goods : route.execution?.preview.goods;
+    if (!returningGoods) throw routeConflict();
+    requireDispatchGoods(returningGoods, cargo.goods, true);
     requireDispatchGoods(command.goods, cargo.goods, true);
-    await verifyCustody(tx, actor, route, manifest);
+    await verifyDispatchCustody(tx, actor, route, manifest);
     await checkUndeliveredStock(tx, actor, route.plan.locationId, incident, cargo.undelivered, command.occurredAt);
-  } else if (route.command.action === "backhaul" || route.stop !== manifest.length + 1) throw routeConflict();
+  } else if (dispatchBackhaul(route) || route.stop !== manifest.length + 1) throw routeConflict();
   const handovers = await dispatchHandovers(tx, actor, route);
   if (handovers.length !== route.stop - 1) throw new ConflictException("原站点交接不完整");
   const collections = handovers.filter(row => route.plan.stops[row.stop - 1].source.direction === "collection");
@@ -168,15 +174,15 @@ async function warehouse(tx: DispatchTx, actor: DispatchActor, route: StoredRout
 export async function prepareDispatchExecution(tx: DispatchTx, actor: DispatchActor, services: DispatchServices,
   current: StoredRoute, command: DispatchExecution | DispatchIntake): Promise<StoredRoute> {
   if (command.action === "receive_return") {
-    if (current.plan.driverId === actor.userId || !actor.allowed("rental-os:order:return") && !actor.allowed("rental-os:order:operate"))
+    if (dispatchRouteResources(current).driverId === actor.userId || !actor.allowed("rental-os:order:return") && !actor.allowed("rental-os:order:operate"))
       throw new ForbiddenException("中止运输须由有原归还权限的其他收货人独立清点接收");
-  } else if (current.plan.driverId !== actor.userId) throw new ForbiddenException("仅当前获派人员可以登记运输交接");
+  } else if (dispatchRouteResources(current).driverId !== actor.userId) throw new ForbiddenException("仅当前获派人员可以登记运输交接");
   const { expectedRevision, occurredAt, operationId } = command;
   if (current.revision !== expectedRevision || expectedRevision >= 2147483647) throw routeConflict();
   const recordedAt = await dispatchClock(tx);
   if (Date.parse(occurredAt) < Date.parse(current.occurredAt) || Date.parse(occurredAt) > Date.parse(recordedAt))
     throw new ConflictException("实际发生时点须在上次事件与当前登记时点之间");
-  const manifest = loadManifest(current);
+  const manifest = loadDispatchManifest(current);
   const next: StoredRoute = { ...current, revision: expectedRevision + 1, recordedBy: actor.userId,
     command, operationId, recordedAt, occurredAt, originReceipts: [] };
   switch (command.action) {
@@ -209,11 +215,16 @@ export async function prepareDispatchExecution(tx: DispatchTx, actor: DispatchAc
       break;
     case "incident":
       await reportIncident(tx, actor, current, manifest, command);
+      if (dispatchBackhaul(current)) next.returnIncidentRevision = current.returnIncidentRevision
+        ?? (await dispatchIncident(tx, actor, current)).revision;
+      next.incidentRevision = next.revision;
       next.state = "incident";
       break;
     case "backhaul":
-      if (current.state !== "incident" || current.command.action !== "incident") throw routeConflict();
-      requireDispatchGoods(command.goods, returnCargo(current, manifest, current.command).goods, true);
+      if (current.state !== "incident" || current.command.action === "relief_assign") throw routeConflict();
+      next.returnIncidentRevision = current.returnIncidentRevision ?? (await dispatchIncident(tx, actor, current)).revision;
+      requireDispatchGoods(command.goods, dispatchReturnCargo(current, manifest,
+        (await dispatchIncident(tx, actor, current, next.returnIncidentRevision)).command).goods, true);
       next.state = "returning";
       break;
     case "receive_return":

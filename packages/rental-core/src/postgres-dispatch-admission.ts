@@ -16,16 +16,44 @@ import type { DispatchAssessment, DispatchAssignment, DispatchCancellation, Disp
 
 /** 同一租户下同一人员或同一运力即使跨空间也不能重叠，只给出冲突类型。
  * 排程按半开区间；已经出发且超时、或中途异常的在途任务，必须等到真实交接。 */
-async function checkOccupancy(tx: DispatchTx, actor: DispatchActor, plan: DispatchPlan, end: string, departing: boolean) {
+export async function checkDispatchOccupancy(tx: DispatchTx, actor: DispatchActor, plan: DispatchPlan, end: string, departing: boolean) {
   const { tenantId, workspaceId } = actor;
   const [conflict] = await tx.$queryRaw<{ driver: boolean; capacity: boolean }[]>(sql`
-    SELECT "driverId"=${plan.driverId} AS driver,"capacityId"=${plan.capacityId} AS capacity
+    SELECT ("driverId"=${plan.driverId} OR body#>>'{command,action}'='relief_assign'
+        AND body#>>'{command,plan,driverId}'=${plan.driverId}) AS driver,
+      ("capacityId"=${plan.capacityId} OR body#>>'{command,action}'='relief_assign'
+        AND body#>>'{command,plan,capacityId}'=${plan.capacityId}) AS capacity
     FROM rental_dispatch_routes
     WHERE "tenantId"=${tenantId} AND "isCurrent" AND ("workspaceId"<>${workspaceId} OR "routeId"<>${plan.routeId})
-      AND state NOT IN ('cancelled','completed','declined') AND ("driverId"=${plan.driverId} OR "capacityId"=${plan.capacityId})
-      AND ("startsAt"<${new Date(end)} AND "endsAt">${new Date(plan.startsAt)} OR state='incident'
-        OR state IN ('en_route','in_review','returning') AND (${departing} OR "endsAt"<=clock_timestamp())) LIMIT 1`);
+      AND state NOT IN ('cancelled','completed','declined') AND (
+        ("driverId"=${plan.driverId} OR "capacityId"=${plan.capacityId})
+          AND ("startsAt"<${new Date(end)} AND "endsAt">${new Date(plan.startsAt)} OR state='incident'
+            OR state IN ('en_route','in_review','returning') AND (${departing} OR "endsAt"<=clock_timestamp()))
+        OR body#>>'{command,action}'='relief_assign'
+          AND (body#>>'{command,plan,driverId}'=${plan.driverId} OR body#>>'{command,plan,capacityId}'=${plan.capacityId})
+          AND (body#>>'{command,plan,startsAt}')::timestamptz<${new Date(end)}
+          AND ((body#>>'{reliefPreview,endsAt}')::timestamptz>${new Date(plan.startsAt)}
+            OR (body#>>'{reliefPreview,endsAt}')::timestamptz<=clock_timestamp())) LIMIT 1`);
   if (conflict) throw new ConflictException(conflict.driver ? "人员在该时段已有任务或尚未回仓" : "运力在该时段已占用或尚未回仓");
+  if (departing) {
+    // 实际交接允许补登，已办完的其他路线也须核原执行区间。接管分段按原修订衔接，不把预计结束作为释放。
+    const [executed] = await tx.$queryRaw<{ driver: boolean }[]>(sql`
+      SELECT (e."driverId"=${plan.driverId}) AS driver FROM rental_dispatch_routes e
+      JOIN LATERAL (
+        SELECT (r.body->>'occurredAt')::timestamptz AS released FROM rental_dispatch_routes r
+        WHERE r."tenantId"=e."tenantId" AND r."workspaceId"=e."workspaceId" AND r."routeId"=e."routeId"
+          AND r."planRevision"=e."planRevision" AND r.revision>e.revision
+          AND r.body#>>'{command,action}' IN ('relief_accept','warehouse','receive_return')
+        ORDER BY r.revision LIMIT 1
+      ) ended ON TRUE
+      WHERE e."tenantId"=${tenantId} AND (e."workspaceId"<>${workspaceId} OR e."routeId"<>${plan.routeId})
+        AND (e."driverId"=${plan.driverId} OR e."capacityId"=${plan.capacityId})
+        AND e.body#>>'{command,action}' IN ('depart','relief_accept')
+        AND (e.body->>'occurredAt')::timestamptz<${new Date(end)} AND ended.released>${new Date(plan.startsAt)}
+      LIMIT 1`);
+    if (executed) throw new ConflictException(executed.driver ? "人员实际交接时段与原已执行任务重叠" : "运力实际交接时段与原已执行任务重叠");
+  }
+  if (!plan.stops.length) return;
 
   // 同一方向不能同时派两趟。已结回收站在原来源里逐批核过实收，只可续排同向余量，不能跨方向复用服务。
   const sources = plan.stops.map(({ source }) => sql`(${source.orderId}::text,${source.direction}::text,${source.occurrenceId}::text)`);
@@ -73,9 +101,14 @@ async function loadingWindow(tx: DispatchTx, actor: DispatchActor, confirmation:
     departure = Date.parse(confirmation.departureAt);
     // 正常回仓和中止后实物退回都会释放人车。只看最后的实际时点，不向当前办理人投影其他路线。
     const [last] = await tx.$queryRaw<{ returnedAt: Date | null }[]>(sql`
+      SELECT "returnedAt" FROM (
       SELECT (body->>'occurredAt')::timestamptz AS "returnedAt" FROM rental_dispatch_routes
       WHERE "tenantId"=${actor.tenantId} AND "isCurrent" AND ("driverId"=${plan.driverId} OR "capacityId"=${plan.capacityId})
         AND (state='completed' OR state='cancelled' AND body#>>'{command,action}'='receive_return')
+      UNION ALL SELECT (body#>>'{execution,acceptedAt}')::timestamptz AS "returnedAt" FROM rental_dispatch_routes
+      WHERE "tenantId"=${actor.tenantId} AND body#>>'{command,action}'='relief_accept'
+        AND (body#>>'{execution,fromDriverId}'=${plan.driverId} AND "driverId"<>${plan.driverId}
+          OR body#>>'{execution,fromCapacityId}'=${plan.capacityId} AND "capacityId"<>${plan.capacityId})) released
       ORDER BY "returnedAt" DESC NULLS FIRST LIMIT 1`);
     if (last) {
       if (!last.returnedAt) throw new ConflictException("前趟回仓时点待核，暂不能确认装车");
@@ -170,7 +203,7 @@ export async function assessDispatch(tx: DispatchTx, actor: DispatchActor, servi
   await readRentalFulfillmentAdmission(tx, tenantId, workspaceId, [...capabilities].map(capability => ({ locationId: plan.locationId, capability })));
   if (writing) await holdDispatchSources(tx, actor, orderIds, receipts);
   await checkDispatchInventory(tx, actor, services, plan.locationId, cargo, writing);
-  await checkOccupancy(tx, actor, plan, journey.endsAt, executing?.state === "accepted");
+  await checkDispatchOccupancy(tx, actor, plan, journey.endsAt, executing?.state === "accepted");
   if (!executing && Date.parse(plan.startsAt) < Date.parse(await dispatchClock(tx))) throw new ConflictException("计划装车时点已过，请重新排程");
   // 对比装车前的实际版本。接单、出发本身不改变原派单时的来源或原计划修订。
   const planHash = requestFingerprint({ tenantId, workspaceId, plan, version: executing?.planRevision ?? expectedRevision + 1,

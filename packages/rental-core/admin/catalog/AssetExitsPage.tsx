@@ -7,7 +7,7 @@ import { CorePage, QueryState, useCorePageHost } from "@rental-os/platform-admin
 import { useLocale } from "@rental-os/platform-admin/locale";
 import { ActionButton, Alert, App, Button, DataTableText, DatePicker, Input, ListFilterBar, ListFilterItem, ListSection,
   RecordDetailStack, RecordFacts, Select, Table, useCompactList } from "@rental-os/platform-admin/ui";
-import { ASSET_EXIT_ACTIONS, ASSET_EXIT_CONFLICTS, ASSET_EXIT_FUND_STATUSES, ASSET_EXIT_STATUSES, ASSET_EXIT_TYPES, AssetExitListQuerySchema, type AssetExitAction,
+import { ASSET_EXIT_CONFLICTS, ASSET_EXIT_FUND_STATUSES, ASSET_EXIT_STATUSES, ASSET_EXIT_TYPES, AssetExitListQuerySchema, type AssetExitAction,
   type AssetExitCommand, type AssetExitKind, type AssetExitListQuery, type AssetExitReceipt, type AssetExitRecord } from "@rental-os/rental-core";
 import { businessDateBinding, businessInstantValid } from "../business-date";
 import { OrderMoney } from "../orders/OrderDetailSummary";
@@ -16,15 +16,9 @@ import { AssetExitEditor, exitActions, exitEditLabel, exitTypes, receiptLimit, t
 import type { RentalCatalogPageContext } from "./page-context";
 import { assetExitLocation, RENTAL_CATALOG_PAGES } from "./pages";
 import { useAssetOperation } from "./useAssetOperation";
+import { parseExitReference, type ExitRef } from "./asset-exit-reference";
 
-type ExitRef = { id: string; operationId: string; action: AssetExitAction; expectedRevision: number };
 const uuid = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i;
-function parseExit(value: unknown) {
-  const ref = value as ExitRef | undefined;
-  return ref && Object.keys(ref).length === 4 && typeof ref.id === "string" && uuid.test(ref.id) && ASSET_EXIT_ACTIONS.includes(ref.action)
-    && typeof ref.operationId === "string" && uuid.test(ref.operationId) && Number.isSafeInteger(ref.expectedRevision)
-    && (ref.action === "propose" ? ref.expectedRevision === 0 : ref.expectedRevision > 0) ? ref : null;
-}
 
 export function AssetExitsPage(context: RentalCatalogPageContext) {
   const { exitId } = useParams(), [params, setParams] = useSearchParams(), { t } = useLocale();
@@ -89,7 +83,7 @@ function Exits({ context, exitId, filters }: { context: RentalCatalogPageContext
     }
   };
   const original = useAssetOperation<ExitRef, AssetExitReceipt>(context, {
-    name: "asset-exit", parse: parseExit, current: mayRead,
+    name: "asset-exit", parse: parseExitReference, current: mayRead,
     onDenied: () => { setDenied(true); setReceipt(undefined); setEditing(undefined); },
     original: ref => api.exitReceipt(ref.id, ref.action, ref.operationId),
     matches: (ref, value) => ref.id === value.id && ref.action === value.action && (value.status === "committed"

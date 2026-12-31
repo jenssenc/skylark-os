@@ -1,0 +1,76 @@
+import { translateAdminText, useLocale, type AdminMessages } from "@rental-os/platform-admin/locale";
+import type { InsurancePlan, RentalInsuranceView, InsuranceRequest } from "@rental-os/rental-core/clients/staff";
+
+export const insuranceStates: Record<RentalInsuranceView["state"], string> = { not_applied: "尚未提交保险申请", submitted: "保险申请已提交",
+  insured: "原保单已承保", rejected: "保险人已拒绝", cancelling: "退保处理中", cancelled: "原保单已退保", expired: "原保单已到期" };
+export const insuranceActions: Record<InsurancePlan["action"], string> = { apply: "申请投保", amend: "申请批改", cancel: "申请退保" };
+export const insuranceRequests: Record<InsuranceRequest["status"], string> = { prepared: "原申请已准备", dispatching: "原申请已提交待回执",
+  unknown: "原申请结果未知", observed: "已核到保险人原回执" };
+const messages: AdminMessages = {
+  "保险原件与办理": "Insurance records and actions", "读取本单保险": "Read insurance for this order", "查看保险原件": "View original insurance",
+  "准备本单投保": "Prepare insurance for this order", "重新准备原申请": "Prepare the original application again",
+  "本单当前没有保险记录。": "This order has no insurance records in the current scope.",
+  "尚未提交保险申请": "Insurance application not yet submitted", "保险申请已提交": "Insurance application submitted",
+  "原保单已承保": "Original policy issued", "保险人已拒绝": "Insurer rejected", "退保处理中": "Cancellation processing",
+  "原保单已退保": "Original policy cancelled", "原保单已到期": "Original policy expired", "申请投保": "Apply for insurance",
+  "申请批改": "Request amendment", "申请退保": "Request cancellation", "原申请已准备": "Original request prepared",
+  "原申请已提交待回执": "Original request submitted, response pending", "原申请结果未知": "Original request outcome unknown",
+  "已核到保险人原回执": "Original insurer response observed", "原保险记录编号": "Original insurance record ID",
+  "原保险修订": "Original insurance revision", "原保单号": "Original policy number", "原保单版本": "Original policy version",
+  "保险人": "Insurer", "原产品与版本": "Original product and version", "原条款与版本": "Original terms and version",
+  "条款摘要": "Terms digest", "原保障范围": "Original coverage", "投保人": "Policyholder", "被保险人": "Insured party", "受益人": "Beneficiary",
+  "本租户": "This tenant", "原订单客户": "Original order customer", "保险区域": "Insurance region", "承保开始（UTC）": "Coverage starts (UTC)",
+  "承保结束（UTC）": "Coverage ends (UTC)", "原生效时间（UTC）": "Original effective time (UTC)", "原出单时间（UTC）": "Original issuance time (UTC)",
+  "原保费报价": "Original premium quote", "本次保费变化": "Premium change for this request", "预计退费报价": "Quoted expected refund",
+  "原保险金额": "Original sum insured", "原免赔额": "Original deductible", "保险人原报价号": "Original insurer quote reference",
+  "冻结报价有效至（UTC）": "Frozen offer expires (UTC)", "原资格与事故依据": "Original eligibility and incident evidence",
+  "保险原标的": "Original insured subjects", "原订单行": "Original order line", "原分配": "Original allocation", "原资产": "Original asset",
+  "原保障期间（UTC）": "Original coverage interval (UTC)", "原保险申请号": "Original insurance request ID",
+  "保险人原申请号": "Original insurer application ID", "原请求摘要": "Original request digest", "原回执编号": "Original response ID",
+  "保险人原序号": "Original insurer sequence", "原回执发生时间（UTC）": "Original response occurred (UTC)",
+  "原回执观察时间（UTC）": "Original response observed (UTC)", "保险人原结果": "Original insurer result",
+  "保险人仍在处理": "Insurer still processing", "保险人已接受原申请": "Insurer accepted the original request", "查询保险人原申请": "Query original insurer request",
+  "仅核对原申请，结果未知期间不得另建重复申请。": "Verify the original request. An unknown outcome requires original-result recovery.",
+  "原单标的或事故依据已变化，原保单继续按原版本查阅；新办理须重新准备。": "Order subjects or incident evidence changed. Review the original policy version and prepare new actions again.",
+  "保险报价与保单金额分别列示，实收、退费与赔款须核对各自原资金凭据。": "Insurance offers and policy amounts are shown separately. Verify collections, refunds and claims against their original cash evidence.",
+  "正在核对保险原件，请稍候。": "Insurance records are being checked. Please wait.",
+  "保险读取或办理待核，请核对当前权限、原订单和原操作号。": "Insurance reading or processing requires verification. Check current permissions, the original order and operation ID.",
+  "保险原件或修订不一致，请重新读取。": "Insurance records or revisions differ. Reload them.",
+  "保险办理权限或原修订已变化。": "Insurance permissions or the original revision changed.",
+  "请核对原保险操作号。": "Check the original insurance operation ID.", "原保险结果未知，仅读取原操作号。": "The original insurance outcome is unknown. Read its original operation ID only.",
+  "原保险办理已记录，详情读取待核，请按原编号重读。": "The original insurance operation is recorded. Reload its details using the original ID.",
+  "原保险办理已明确拒绝，请核对原依据。": "The original insurance operation was rejected. Check the original evidence.",
+  "核对原保险操作": "Check original insurance operation", "原保险办理已记录": "Original insurance operation recorded",
+  "原保险办理已拒绝": "Original insurance operation rejected", "本机保险原号清理待核": "Local insurance operation-reference cleanup pending",
+  "保险办理不可用，请核对当前保险及原单权限。": "Insurance processing is unavailable. Check current insurance and order permissions.",
+  "保险服务尚未装配": "Insurance adapter unavailable", "保险服务尚未配置": "Insurance configuration unavailable",
+  "当前范围未获保险服务授权": "Insurance service is not authorized in this scope", "保险服务当前不可用": "Insurance service unavailable",
+  "准备保险人原报价": "Prepare original insurer offer", "确认提交保险人原申请": "Confirm original insurer submission",
+  "本次动作": "Action for this request", "保险产品": "Insurance product", "原标的与数量": "Original subjects and quantities",
+  "选择原订单行或分配": "Choose an original order line or allocation", "添加投保标的": "Add insured subject", "移除此标的": "Remove this subject",
+  "本次生效时间": "Effective time for this request", "本次保障开始": "Coverage starts", "本次保障结束": "Coverage ends",
+  "本人同意及保险告知依据": "Consent and insurance disclosure evidence", "多保障适用次序": "Coordination priority",
+  "多保障协调依据": "Coordination evidence", "在先保障原记录": "Preceding insurance records",
+  "选择或输入本单在先保障编号": "Choose or enter preceding insurance IDs from this order",
+  "已核对保险产品、原标的、主体、时段和告知依据": "I verified the insurance product, original subjects, parties, period and disclosure evidence",
+  "已核对原冻结报价、保费、保障范围及本次申请": "I verified the frozen offer, premium, coverage and this request",
+  "原报价已过期，请重新准备；原申请未知时继续查原号。": "The offer expired. Prepare a fresh offer after resolving any unknown original request.",
+  "请核对原标的、数量及保障期间。": "Check original subjects, quantities and the coverage period.",
+  "同一订单行及其分配不能重复选择，原数量不能猜填。": "Choose each original subject once, with original quantities and explicit allocation or order-line identity.",
+  "本次未核到可用产品，保留原保单及原申请查阅。": "No usable product was verified. Original policies and requests remain available for review.",
+  "准备只冻结保险人报价，确认提交后按原申请回查承保结果。": "Preparation freezes the insurer offer. After explicit submission, verify issuance through the original request.",
+  "输入时刻使用设备时区，原报价与保单保留 UTC 时标。": "Enter times in the device time zone. Original offers and policies retain UTC timestamps.",
+  "本次仅准备原报价，尚未确认向保险人提交。": "The original offer is prepared and awaits explicit submission to the insurer.",
+  "原订单读取不完整，当前仅可查阅保险原件。": "The original order projection is incomplete. Original insurance records remain available for review.",
+  "条款原文": "Original terms", "区域资格": "Regional eligibility", "标的资格": "Subject eligibility", "主体资格": "Party eligibility",
+  "期间资格": "Period eligibility", "既有风险与事故": "Pre-existing risk and incidents", "原依据已通过": "Original evidence passed",
+  "原依据未通过": "Original evidence did not pass", "原协调次序与依据": "Original coordination priority and evidence",
+  "原冻结报价": "Original frozen offer", "原签发保单": "Original issued policy", "保险人原拒绝依据": "Original insurer rejection evidence",
+  "原申请冻结报价": "Original offer for this request", "原回执保单版本": "Policy version in the original response",
+  "原退保时点（UTC）": "Original cancellation time (UTC)"
+};
+export function useInsuranceText() {
+  const { locale, t } = useLocale();
+  return { t: (value: string) => Object.prototype.hasOwnProperty.call(messages, value)
+    ? translateAdminText(value, locale, undefined, messages) : t(value) };
+}

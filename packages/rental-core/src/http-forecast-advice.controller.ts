@@ -2,7 +2,7 @@
 import { BadRequestException,Body,Controller,Get,Header,HttpCode,Inject,Param,Post,Req } from "@nestjs/common";
 import { RENTAL_HTTP_FORECAST,type RentalHttpApplications } from "./http-applications";
 import { rentalHttpIdempotencyKey } from "./http-context";
-import { adviceCommand,adviceGenerate,adviceList,adviceObserve,advicePrepare } from "./forecast-advice-validation";
+import { adviceCommand,adviceGenerate,adviceList,adviceHistory,adviceObserve,advicePrepare } from "./forecast-advice-validation";
 import { forecastId,forecastOperation,readForecastInput } from "./forecast-validation";
 type Request={headers?:Record<string,unknown>};
 function key(req:Request,operationId:string) {
@@ -17,6 +17,8 @@ export class RentalForecastAdviceController {
   }
   @Post("list") @HttpCode(200) @Header("Cache-Control","no-store")
   list(@Body() value:unknown) {return this.forecast.advice.list(readForecastInput(adviceList,value));}
+  @Post("history") @HttpCode(200) @Header("Cache-Control","no-store")
+  history(@Body() value:unknown) {return this.forecast.advice.history(readForecastInput(adviceHistory,value));}
   @Get("operations/:operationId") @Header("Cache-Control","no-store")
   original(@Param("operationId") id:string) {return this.forecast.advice.original(readForecastInput(forecastOperation,id));}
   @Get(":adviceId") @Header("Cache-Control","no-store")

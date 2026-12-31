@@ -49,6 +49,8 @@ export type DispatchRoutingQueryResult = DispatchRoutingQuery & { observedAt: st
   | { status: "unavailable"; code: DispatchExternalFailure; provider: string | null; reason: string }
   | { status: "unknown"; code: "provider_result_unknown"; provider: string }
   | { status: "observed"; provider: string; departureAt: string; points: DispatchRoutingPoint[];
+      /** 已确认安排的修订及点序映射。sourceStops 中 0 为本安排起点，其余对应原路线，旧观察缺项沿原点序。 */
+      sourceRevision?: number; sourceStops?: number[];
       observation: DispatchRoutingObservation }
 );
 

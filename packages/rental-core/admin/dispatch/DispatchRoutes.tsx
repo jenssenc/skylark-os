@@ -4,17 +4,18 @@ import { QueryState } from "@rental-os/platform-admin/core";
 import { useLocale } from "@rental-os/platform-admin/locale";
 import { Alert, Button, Checkbox, DataTableText, Drawer, Form, Input, ListFilterBar, ListFilterItem, ListSection,
   RecordDetailStack, RecordFacts, Select, Table, useCompactList } from "@rental-os/platform-admin/ui";
-import { DISPATCH_STATES, dispatchList, type DispatchRouteDetail } from "@rental-os/rental-core";
+import { DISPATCH_STATES, dispatchList, dispatchRouteResources, type DispatchRouteDetail } from "@rental-os/rental-core";
 import { useRentalOrderContext } from "../orders/page-context";
 import { DispatchEditor, type DispatchEditorProps, type DispatchFields } from "./DispatchEditor";
 import { DispatchJourney, DispatchOrder, DispatchTimeField, dispatchTime, matchesManifest } from "./DispatchFacts";
 import { DispatchResources } from "./DispatchResources";
 import { DispatchRoutingRecord } from "./DispatchExternalRecords";
+import { DispatchReliefDetails } from "./DispatchRelief";
 import { actionLabels, incidentLabels, resourceLabels, stateLabels } from "./messages";
 import { type DispatchWork, useDispatchRead } from "./useDispatch";
 
 type RouteProps = { work: DispatchWork; locationId: string; zone: string; open(id: string, revision?: number): void };
-export type RouteEdit = { action: "assign" | "cancel" | "receive_return"; route: DispatchRouteDetail };
+export type RouteEdit = { action: "assign" | "cancel" | "receive_return" | "relief_assign" | "relief_cancel"; route: DispatchRouteDetail };
 export function DispatchRoutes({ work, locationId, zone, open, params, change }: RouteProps & {
   params: URLSearchParams; change(values: Record<string, string | undefined>): void;
 }) {
@@ -52,12 +53,15 @@ export function DispatchRoutes({ work, locationId, zone, open, params, change }:
             { key: "version", label: t("修订"), value: row.revision },
             { key: "window", label: t("预计装车至卸货结束"), value: at(row.plannedStartAt) + " — " + at(row.plannedEndAt), wide: true },
             { key: "driver", label: t("配送人员"), value: row.driverId }, { key: "capacity", label: t("核定运力"), value: row.capacityId },
+            ...(row.offeredDriverId ? [{ key: "offer", label: t("待接管人员"), value: row.offeredDriverId }] : []),
+            ...(row.responsibilityStartAt ? [{ key: "start", label: t("当前责任开始"), value: at(row.responsibilityStartAt) }] : []),
             { key: "detail", label: t("操作"), value: <Button onClick={() => open(row.routeId)}>{t("查看详情")}</Button> }
           ]} /> : undefined} columns={[
             { title: t("路线编号"), render: (_, row) => <DataTableText primary={row.routeId} secondary={t("修订") + " " + row.revision} /> },
             { title: t("路线状态"), render: (_, row) => t(stateLabels[row.state]) },
             { title: t("预计装车至卸货结束"), render: (_, row) => <DataTableText primary={at(row.plannedStartAt)} secondary={at(row.plannedEndAt)} /> },
-            { title: t("配送人员"), render: (_, row) => row.driverId + " · " + t("修订") + " " + row.driverRevision },
+            { title: t("配送人员"), render: (_, row) => <DataTableText primary={row.driverId + " · " + t("修订") + " " + row.driverRevision}
+              secondary={row.offeredDriverId ? t("待接管人员") + " " + row.offeredDriverId : row.responsibilityStartAt ? t("当前责任开始") + " " + at(row.responsibilityStartAt) : undefined} /> },
             { title: t("核定运力"), render: (_, row) => row.capacityId + " · " + t("修订") + " " + row.capacityRevision },
             { title: t("操作"), render: (_, row) => <Button onClick={() => open(row.routeId)}>{t("查看详情")}</Button> }
           ]} />
@@ -83,12 +87,17 @@ export function DispatchRouteDetails({ work, locationId, id, revision, open, edi
   const route = query.value;
   if (!route) return <QueryState {...query}>{null}</QueryState>;
   const { plan, preview, incident, returnLoad } = route;
+  const resources = dispatchRouteResources(route);
+  const returningGoods = returnLoad?.goods ?? (route.execution?.plan.mode === "return" ? route.execution.preview.goods : undefined);
   const manifest = matchesManifest(plan, preview) ? preview.manifest : undefined;
   const at = (date: string) => dispatchTime(date, preview.timeZone, locale);
   const mutable = !revision && edit && work.manage && !!route.reason;
   const assignable = mutable && ["assigned", "accepted", "declined"].includes(route.state);
-  const receive = mutable && route.state === "returning" && route.action === "backhaul" && returnLoad
-    && session.user?.id !== plan.driverId && work.allowed("receive_return") && !!manifest;
+  const receive = mutable && route.state === "returning" && returningGoods
+    && session.user?.id !== resources.driverId && work.allowed("receive_return") && !!manifest;
+  const rescue = mutable && route.state === "incident" && !route.relief && work.allowed("relief_assign")
+    && (incident && ["driver", "vehicle"].includes(incident.kind) && !!incident.positionReference
+      || route.action === "relief_cancel" || route.action === "relief_decline");
   return <RecordDetailStack>
     <ListSection title={t("路线详情")} extra={<Space wrap>
       {work.resources && <><Button onClick={() => selectResource("driver")}>{t("人员核定原件")}</Button>
@@ -98,6 +107,8 @@ export function DispatchRouteDetails({ work, locationId, id, revision, open, edi
       {assignable && <><Button onClick={() => edit({ action: "assign", route })}>{t("重新排程")}</Button>
         <Button onClick={() => edit({ action: "cancel", route })}>{t("取消派单")}</Button></>}
       {receive && <Button type="primary" onClick={() => edit({ action: "receive_return", route })}>{t("独立清点接收")}</Button>}
+      {rescue && <Button type="primary" onClick={() => edit({ action: "relief_assign", route })}>{t("安排故障接力")}</Button>}
+      {mutable && route.relief && work.allowed("relief_cancel") && <Button onClick={() => edit({ action: "relief_cancel", route })}>{t("取消接力安排")}</Button>}
     </Space>}>
       {revision && <Alert type="info" title={t("历史修订仅供核对")} />}
       <RecordFacts items={[
@@ -105,6 +116,8 @@ export function DispatchRouteDetails({ work, locationId, id, revision, open, edi
         { key: "revision", label: t("修订 / 排程修订"), value: route.revision + " / " + route.planRevision },
         { key: "state", label: t("路线状态"), value: t(stateLabels[route.state]) },
         { key: "action", label: t("动作"), value: t(actionLabels[route.action]) },
+        { key: "driver", label: t("当前保管人"), value: resources.driverId + " · " + t("修订") + " " + resources.driverRevision },
+        { key: "capacity", label: t("当前运力"), value: resources.capacityId + " · " + t("修订") + " " + resources.capacityRevision },
         { key: "stop", label: t("当前站序"), value: route.stop <= plan.stops.length ? route.stop + " / " + plan.stops.length : t("已走完站点") },
         { key: "occurred", label: t("发生时间"), value: at(route.occurredAt) },
         { key: "recorded", label: t("登记时间"), value: at(route.recordedAt) },
@@ -112,6 +125,23 @@ export function DispatchRouteDetails({ work, locationId, id, revision, open, edi
         ...route.originReceipts.map((receipt, index) => ({ key: "receipt" + index, label: t("关联原收据"), value: receipt, wide: true }))
       ]} />
     </ListSection>
+    {route.relief && <ListSection title={t("原救援安排与待接管清单")}>
+      <Alert type="info" title={t("救援安排须由接收人核对实物后确认接管，当前保管责任继续沿原件。")}/>
+      <RecordFacts items={[
+        { key: "operation", label: t("原救援安排号"), value: route.relief.operationId, wide: true },
+        { key: "revision", label: t("原安排修订"), value: route.relief.revision }
+      ]}/>
+      <DispatchReliefDetails route={route} plan={route.relief.plan} preview={route.relief.preview} />
+    </ListSection>}
+    {route.execution && <ListSection title={t("已核实的接管记录")}>
+      <RecordFacts items={[
+        { key: "operation", label: t("原救援安排号"), value: route.execution.offerOperationId, wide: true },
+        { key: "revision", label: t("原安排修订"), value: route.execution.offerRevision },
+        { key: "accepted", label: t("实际接管"), value: at(route.execution.acceptedAt) },
+        { key: "reference", label: t("接管凭证"), value: route.execution.reference, wide: true }
+      ]}/>
+      <DispatchReliefDetails route={route} plan={route.execution.plan} preview={route.execution.preview} />
+    </ListSection>}
     {incident && <ListSection title={t(incidentLabels[incident.kind])}><RecordFacts items={[
       { key: "reference", label: t("异常凭证"), value: incident.reference }, { key: "custody", label: t("实物保管情况"), value: incident.custody },
       { key: "attempt", label: t("联系尝试"), value: incident.contactAttempt ?? "—" },
@@ -135,10 +165,10 @@ export function DispatchRouteDetails({ work, locationId, id, revision, open, edi
     ]} /></ListSection>}
     {resource && work.resources && <Drawer open title={t(resourceLabels[resource])} size={580} onClose={() => selectResource(undefined)}>
       <DispatchResources work={work} kind={resource} locationId={locationId} zone={preview.timeZone}
-        reference={resource === "driver" ? { id: plan.driverId, revision: plan.driverRevision }
-          : { id: plan.capacityId, revision: plan.capacityRevision }} />
+        reference={resource === "driver" ? { id: resources.driverId, revision: resources.driverRevision }
+          : { id: resources.capacityId, revision: resources.capacityRevision }} />
     </Drawer>}
-    <DispatchJourney plan={plan} preview={preview} />
+    <ListSection title={t("原派单计划")}><DispatchJourney plan={plan} preview={preview} /></ListSection>
     <DispatchRoutingRecord key={JSON.stringify([id, route.revision])} work={work} route={route} />
   </RecordDetailStack>;
 }
@@ -152,7 +182,7 @@ export function RouteClosure({ action, route, ...props }: DispatchEditorProps & 
     const values = form.getFieldsValue(true);
     const event = { routeId: route.routeId, occurredAt: values.occurredAt };
     if (action === "cancel") return event;
-    const goods = route.returnLoad?.goods;
+    const goods = route.returnLoad?.goods ?? (route.execution?.plan.mode === "return" ? route.execution.preview.goods : undefined);
     const checked = values.checked as boolean[] | undefined;
     if (!goods || goods.some((_, index) => !checked?.[index])) throw new Error(t("请逐项核对返仓物品"));
     return { ...event, goods, reference: values.reference, returns: returns.map(row => ({ stop: row.stop, reference: values["receipt" + row.stop] })) };
@@ -163,7 +193,7 @@ export function RouteClosure({ action, route, ...props }: DispatchEditorProps & 
     <DispatchTimeField name="occurredAt" label="发生时间" zone={route.preview.timeZone} />
     {action === "receive_return" && <>
       <Alert type="warning" title={t("按原清单独立清点。已收回物品仍须原订单验收。")}/>
-      {route.returnLoad?.goods.map((item, index) => <Form.Item key={item.allocationId} name={["checked", index]} valuePropName="checked">
+      {(route.returnLoad?.goods ?? (route.execution?.plan.mode === "return" ? route.execution.preview.goods : undefined))?.map((item, index) => <Form.Item key={item.allocationId} name={["checked", index]} valuePropName="checked">
         <Checkbox>{item.allocationId} × {item.quantity}</Checkbox>
       </Form.Item>)}
       {returns.map(row => <Form.Item key={row.stop} label={<>{t("原归还操作号")} · <DispatchOrder id={row.id} /></>}

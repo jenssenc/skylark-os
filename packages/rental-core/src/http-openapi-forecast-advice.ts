@@ -2,6 +2,8 @@
 import { arrayOf,objectOf,ref,type SchemaObject,type ContractOperation } from "./http-openapi-contract";
 import { FORECAST_ADVICE_KINDS,FORECAST_ADOPT,FORECAST_ADVISE } from "./forecast-advice";
 import { FORECAST_VIEW } from "./forecast";
+import { PARTNER_SCHEMAS } from "./http-openapi-partner";
+import { RENTAL_MARKETING_SCHEMAS } from "./http-openapi-marketing-schemas";
 const text:SchemaObject={type:"string"},at:SchemaObject={...text,format:"date-time"},uuid:SchemaObject={...text,format:"uuid"};
 const id:SchemaObject={...text,pattern:"^[A-Za-z0-9][A-Za-z0-9._:-]{0,190}$"},digest:SchemaObject={...text,pattern:"^[a-f0-9]{64}$"};
 const operationId:SchemaObject={...text,pattern:"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"};
@@ -10,7 +12,14 @@ const values=(...enumValues:string[]):SchemaObject=>({...text,enum:enumValues});
 const obj=(properties:Record<string,SchemaObject>,required=Object.keys(properties))=>objectOf(properties,required,false);
 const nullable=(schema:SchemaObject):SchemaObject=>({...schema,nullable:true});
 const target=obj({kind:values("asset","lot"),id}),kind=values(...FORECAST_ADVICE_KINDS);
-const parameters={kind,itemGroupId:id,target,comparisonRunId:uuid,preventivePlanId:uuid,pricingPlanId:id};
+const parameters={kind,itemGroupId:id,target,comparisonRunId:uuid,preventivePlanId:uuid,preventiveProjectId:id,preventiveControlTypeCode:id,
+  pricingPlanId:id,partnerAgreementId:uuid,marketingPlanId:id};
+const supplyTerms=PARTNER_SCHEMAS.PartnerCommand.oneOf?.find(row=>row.properties?.action?.enum?.includes("draft"))?.properties?.terms;
+if (!supplyTerms?.properties?.fee) throw new Error("原合作草稿合同未装配");
+const originalMarketing=RENTAL_MARKETING_SCHEMAS.SaveRentalMarketingPlanDraftRequest;
+if (!originalMarketing?.properties || !originalMarketing.required) throw new Error("原营销草稿合同未装配");
+const {operationId:_marketingOperation,changeReason:_marketingReason,...marketingFields}=originalMarketing.properties;
+const marketingPrefill=obj(marketingFields,originalMarketing.required.filter(key=>!["operationId","changeReason"].includes(key)));
 const version={adviceId:uuid,revision:{type:"integer",minimum:1},adviceHash:digest};
 const command={...version,operationId};
 const cursor=obj({createdAt:at,adviceId:uuid});
@@ -19,14 +28,24 @@ export const FORECAST_ADVICE_SCHEMAS:Record<string,SchemaObject>={
   ForecastAdviceCommand:obj(command),ForecastAdvicePrepareInput:obj({...command,confirmed:yes}),
   ForecastAdviceObserveInput:obj({...command,preparationId:uuid}),
   ForecastAdviceListQuery:obj({locationId:id,kind,before:cursor},["locationId"]),
+  ForecastAdviceHistoryQuery:obj({adviceId:uuid,beforeRevision:{type:"integer",minimum:1}},["adviceId"]),
+  ForecastAdviceHistoryPage:obj({rows:{...arrayOf(obj({receipt:ref("ForecastAdviceReceipt"),advice:ref("ForecastAdvice")})),maxItems:20},
+    nextBeforeRevision:nullable({type:"integer",minimum:1})}),
   ForecastAdvicePreparation:obj({preparationId:uuid,preparedAt:at,expiresAt:at,sourceHash:digest,
-    target:obj({kind:values("asset_exit.propose"),objectId:uuid,operationId,expectedRevision:{type:"integer",enum:[0]},
+    target:{oneOf:[obj({kind:values("asset_exit.propose"),objectId:uuid,operationId,expectedRevision:{type:"integer",enum:[0]},
       prefill:obj({target:obj({kind:values("asset","lot"),id,revision:{type:"integer",minimum:1},locationId:id}),quantity:{type:"integer",minimum:1}}),
-      requiresOriginalConfirmation:yes})}),
+      requiresOriginalConfirmation:yes}),obj({kind:values("preventive.arrange"),operationId,requiresOriginalConfirmation:yes,
+        prefill:obj({action:values("arrange"),assetId:id,assigneeId:nullable(id),
+          cycles:{...arrayOf(obj({planId:uuid,planRevision:{type:"integer",minimum:1},cycleId:digest,expectedRevision:count})),minItems:1,maxItems:1},
+          control:nullable(obj({typeCode:id,revision:count,startAt:nullable(at),plannedEndAt:nullable(at),emergency:{type:"boolean"}}))})}),
+      obj({kind:values("partner.draft"),objectId:uuid,operationId,requiresOriginalConfirmation:yes,
+        prefill:obj({action:values("draft"),expectedRevision:{type:"integer",minimum:1},terms:supplyTerms})}),
+      obj({kind:values("marketing.save_draft"),objectId:id,operationId,requiresOriginalConfirmation:yes,prefill:marketingPrefill})]}}),
   ForecastAdviceEffect:obj({state:values("unknown","original_saved","effective","rejected","cancelled"),observedAt:at,
-    objectId:uuid,operationId,originalRevision:nullable({type:"integer",minimum:1}),originalStatus:nullable(text),
+    objectId:nullable(id),operationId,originalRevision:nullable({type:"integer",minimum:1}),originalStatus:nullable(text),
     disposedQuantity:nullable(count),received:nullable(amount),refunded:nullable(amount),currency:nullable(text),
-    causalAttribution:{type:"boolean",enum:[false]},gaps:arrayOf(text)}),
+    causalAttribution:{type:"boolean",enum:[false]},gaps:arrayOf(text),workOrderId:id,controlId:nullable(id),acceptedSupplyQuantity:nullable(count),publishedVersion:text},
+    ["state","observedAt","objectId","operationId","originalRevision","originalStatus","disposedQuantity","received","refunded","currency","causalAttribution","gaps"]),
   ForecastAdviceReceipt:obj({...version,state:values("committed"),action:values("generate","view","ignore","prepare","observe"),operationId,occurredAt:at,
     preparationId:uuid},[...Object.keys(version),"state","action","operationId","occurredAt"]),
   ForecastAdviceOriginal:{oneOf:[ref("ForecastAdviceReceipt"),obj({state:values("unknown"),operationId,retryable:{type:"boolean",enum:[false]}})]},
@@ -36,7 +55,14 @@ export const FORECAST_ADVICE_SCHEMAS:Record<string,SchemaObject>={
     evidence:obj({sourceRunId:uuid,inputSha256:digest,evaluationRunId:nullable(uuid),sourceAsOf:at,observedAt:at,
       observedBookings:nullable(count),unfulfilledIntents:nullable(count),missingQuantity:nullable(count),availableQuantity:nullable(count),
       currency:nullable(text),contribution:nullable({type:"number"}),residual:nullable(amount),
-      residualBasis:values("original_depreciation_policy","unavailable"),idleQuantityMillis:nullable({...text,pattern:"^[0-9]+$"}),gaps:arrayOf(text)}),
+      residualBasis:values("original_depreciation_policy","unavailable"),idleQuantityMillis:nullable({...text,pattern:"^[0-9]+$"}),gaps:arrayOf(text),
+      maintenance:obj({planId:uuid,planRevision:{type:"integer",minimum:1},projectId:id,cycleId:digest,latestStartAt:at,startAt:at,plannedEndAt:at,capacityObservedAt:at}),
+      supply:obj({agreementId:uuid,revision:{type:"integer",minimum:1},expectedAt:at,startAt:at,endAt:at,plannedQuantity:count,
+        currency:text,fee:supplyTerms.properties.fee}),
+      pricing:obj({planId:id,revision:{type:"integer",minimum:1},ruleCount:count,publishedVersion:nullable(text),historicalQuotes:count,historyObservedAt:at}),
+      transfer:obj({comparisonRunId:uuid,locationId:id,sourceAsOf:at,availableQuantity:nullable(count),transportCost:nullable(amount),
+        transportCurrency:nullable(text),travelMinutes:nullable({type:"number",minimum:0})})},
+      ["sourceRunId","inputSha256","evaluationRunId","sourceAsOf","observedAt","observedBookings","unfulfilledIntents","missingQuantity","availableQuantity","currency","contribution","residual","residualBasis","idleQuantityMillis","gaps"]),
     preparation:nullable(ref("ForecastAdvicePreparation")),effect:nullable(ref("ForecastAdviceEffect")),
     actions:arrayOf(values("view","ignore","prepare","observe"))}),
   ForecastAdvicePage:obj({rows:{...arrayOf(ref("ForecastAdvice")),maxItems:20},next:nullable(cursor)})
@@ -49,7 +75,8 @@ function post(action:string,input:string,output:string,permission:string,summary
 }
 export const FORECAST_ADVICE_OPERATIONS:ContractOperation[]=[
   post("generate","ForecastAdviceGenerateInput","ForecastAdviceReceipt",FORECAST_ADVISE,"沿固定原输入生成有据建议，不执行业务"),
-  post("list","ForecastAdviceListQuery","ForecastAdvicePage",FORECAST_VIEW,"有界读取本人经营建议并重核当前来源范围",false),
+  post("list","ForecastAdviceListQuery","ForecastAdvicePage",FORECAST_VIEW,"有界读取当前合法范围的经营建议并重核原件",false),
+  post("history","ForecastAdviceHistoryQuery","ForecastAdviceHistoryPage",FORECAST_VIEW,"按原修订读取建议、采用准备与效果观察历史",false),
   post("view","ForecastAdviceCommand","ForecastAdviceReceipt",FORECAST_VIEW,"记录本人查看建议，不认领采用或生效"),
   post("ignore","ForecastAdviceCommand","ForecastAdviceReceipt",FORECAST_ADVISE,"记录忽略尚未采用的建议，保留原历史"),
   post("prepare","ForecastAdvicePrepareInput","ForecastAdviceReceipt",FORECAST_ADOPT,"核当前原对象、权限和期限，仅准备原业务表单"),

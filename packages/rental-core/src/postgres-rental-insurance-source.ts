@@ -12,28 +12,39 @@ export const insuranceOrderSource = z.object({ tenantId: id, workspaceId: id, or
   orderVersion: insuranceTime, sourceVersion: insuranceHash, currency: z.string().min(1), categoryCode: z.string().min(1),
   customerId: id, customerType: z.string().min(1), locationIds: z.array(id).min(1), startAt: insuranceTime, endAt: insuranceTime,
   status: z.string().min(1), subjects: z.array(insuranceSubject).max(2000),
-  subjectStates: z.array(z.object({ kind: z.enum(["allocation", "order_line"]), id, status: z.string() }).strict()).max(2000),
+  subjectStates: z.array(z.object({ kind: z.enum(["allocation", "order_line"]), id, status: z.string(),
+    activeQuantity: z.number().int().nonnegative().optional() }).strict()).max(2000),
   incidents: z.array(z.object({ inspectionId: id, exceptionIndex: z.number().int().nonnegative(),
     allocationId: id.nullable(), incidentAt: insuranceTime.nullable(), discoveredAt: insuranceTime }).strict()).max(2000) }).strict();
 
-export async function readInsuranceOrderSource(tx: Prisma.TransactionClient, scope: InsuranceScope): Promise<InsuranceOrderSource> {
+/** 调用身份只用于授权和操作收据。不能使同一份订单或保单随当前读取人改变，也不能外发经办人的内部标识。 */
+export function insuranceScope({ tenantId, workspaceId, orderId }: InsuranceScope): InsuranceScope {
+  return { tenantId, workspaceId, orderId };
+}
+
+export async function readInsuranceOrderSource(tx: Prisma.TransactionClient, actor: InsuranceScope): Promise<InsuranceOrderSource> {
+  const scope = insuranceScope(actor);
   const { tenantId, workspaceId, orderId } = scope;
   const order = await tx.rentalOrder.findFirst({ where: { tenantId, workspaceId, id: orderId },
     select: { orderNo: true, currency: true, categoryCode: true, customerId: true, customerType: true, startAt: true, endAt: true,
       effectiveEndAt: true, carrierRentalDueAt: true, fulfillmentLocationId: true, returnLocationId: true, status: true,
       updatedAt: true, serviceSnapshots: true, membershipSnapshot: true } });
   if (!order) throw new NotFoundException("原保险订单不在当前范围");
-  const lines = await tx.rentalOrderLine.findMany({ where: { orderId }, orderBy: { id: "asc" }, take: 2001,
-    select: { id: true, itemGroupId: true, quantity: true } });
-  const allocations = await tx.rentalAllocation.findMany({ where: { orderId }, orderBy: { id: "asc" }, take: 2001,
-    select: { id: true, orderLineId: true, itemGroupId: true, assetId: true, quantity: true, status: true, metadata: true } });
+  const owner = { tenantId: true, workspaceId: true } as const;
+  const local = (row: Pick<InsuranceScope, "tenantId" | "workspaceId">) => row.tenantId === tenantId && row.workspaceId === workspaceId;
+  const lines = await tx.rentalOrderLine.findMany({ where: { orderId, order: { tenantId, workspaceId } }, orderBy: { id: "asc" }, take: 2001,
+    select: { id: true, itemGroupId: true, quantity: true, cancelledQuantity: true, itemGroup: { select: owner } } });
+  const allocations = await tx.rentalAllocation.findMany({ where: { orderId, order: { tenantId, workspaceId } }, orderBy: { id: "asc" }, take: 2001,
+    select: { id: true, orderLineId: true, itemGroupId: true, assetId: true, quantity: true, status: true, metadata: true,
+      itemGroup: { select: owner }, asset: { select: { ...owner, itemGroupId: true } } } });
   const inspections = await tx.$queryRaw<Array<{ id: string; revision: number; createdAt: Date; exceptions: unknown }>>(sql`
     SELECT id,revision,"createdAt",CASE WHEN jsonb_typeof(exceptions)='array' THEN CASE WHEN jsonb_array_length(exceptions)<=50
       THEN COALESCE((SELECT jsonb_agg(jsonb_build_object('allocationId',e.value->'allocationId','incidentAt',e.value->'incidentAt') ORDER BY e.ordinality)
         FROM jsonb_array_elements(exceptions) WITH ORDINALITY e(value,ordinality)), '[]'::jsonb) END END AS exceptions
     FROM rental_inspection_records WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND "orderId"=${orderId}
     ORDER BY "createdAt",id LIMIT 501`);
-  if (lines.length + allocations.length > 2000 || inspections.length > 500 || !order.customerId)
+  if (lines.length + allocations.length > 2000 || inspections.length > 500 || !order.customerId
+    || lines.some(line => !local(line.itemGroup) || line.cancelledQuantity < 0 || line.cancelledQuantity > line.quantity))
     throw new ConflictException("原保险标的或主体依据缺失、超过核验范围");
   const byLine = new Map(lines.map(line => [line.id, line]));
   const subjects = lines.map(line => ({ kind: "order_line" as const, allocationId: null, orderLineId: line.id,
@@ -41,10 +52,13 @@ export async function readInsuranceOrderSource(tx: Prisma.TransactionClient, sco
   const assigned = allocations.map(allocation => {
     const line = byLine.get(allocation.orderLineId);
     // 换货可沿同一订单行产生不同型号的真实分配，冻结实际标的而非套回当前行型号。
-    if (!line || allocation.assetId && allocation.quantity !== 1)
+    const itemGroupId = allocation.itemGroupId ?? allocation.asset?.itemGroupId;
+    if (!line || !itemGroupId || allocation.itemGroup && !local(allocation.itemGroup)
+      || allocation.assetId && (!allocation.asset || !local(allocation.asset) || allocation.quantity !== 1
+        || allocation.asset.itemGroupId !== itemGroupId))
       throw new ConflictException("原投保分配与订单行不可核对");
     return { kind: "allocation" as const, allocationId: allocation.id, orderLineId: line.id,
-      itemGroupId: allocation.itemGroupId, assetId: allocation.assetId, quantity: allocation.quantity };
+      itemGroupId, assetId: allocation.assetId, quantity: allocation.quantity };
   });
   const incidents: InsuranceOrderSource["incidents"] = [];
   for (const inspection of inspections) {
@@ -63,12 +77,16 @@ export async function readInsuranceOrderSource(tx: Prisma.TransactionClient, sco
     effectiveEndAt: order.effectiveEndAt?.toISOString(), carrierRentalDueAt: order.carrierRentalDueAt?.toISOString(),
     updatedAt: order.updatedAt.toISOString() }, lines, allocations,
     inspections.map(item => ({ ...item, createdAt: item.createdAt.toISOString() }))]);
-  return insuranceOrderSource.parse({ ...scope, orderNo: order.orderNo, orderVersion: order.updatedAt.toISOString(),
+  const result = insuranceOrderSource.safeParse({ ...scope, orderNo: order.orderNo, orderVersion: order.updatedAt.toISOString(),
     sourceVersion: version, currency: order.currency, categoryCode: order.categoryCode,
     customerId: order.customerId, customerType: order.customerType,
     locationIds: [...new Set([order.fulfillmentLocationId, order.returnLocationId].filter((value): value is string => !!value))],
     startAt: order.startAt.toISOString(), endAt: (order.carrierRentalDueAt ?? order.effectiveEndAt ?? order.endAt).toISOString(),
     status: order.status, subjects: [...subjects, ...assigned],
-    subjectStates: [...lines.map(line => ({ kind: "order_line", id: line.id, status: order.status })),
+    // 历史标的保留原份数供理赔和退保核验，新投保只允许仍有效的行份额。
+    subjectStates: [...lines.map(line => ({ kind: "order_line", id: line.id, status: order.status,
+      activeQuantity: line.quantity - line.cancelledQuantity })),
       ...allocations.map(allocation => ({ kind: "allocation", id: allocation.id, status: allocation.status }))], incidents });
+  if (!result.success) throw new ConflictException("投保标的、事故或主体资料不完整，请核对原单");
+  return result.data;
 }

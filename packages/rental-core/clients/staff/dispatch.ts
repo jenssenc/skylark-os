@@ -5,13 +5,20 @@ import type { DispatchAssessment, DispatchAssignment, DispatchCancellation, Disp
   DispatchSource, DispatchCapabilities, DispatchCarrierQuery, DispatchCarrierQueryResult,
   DispatchRoutingQuery, DispatchRoutingQueryResult, DispatchCarrierCallbackLookup, DispatchCarrierCallbackResult } from "../../src/transport-dispatch";
 import type { RentalStaffClientPorts } from "./ports";
+import type { DispatchReliefAssessment, DispatchReliefAssignment, DispatchReliefAcceptance, DispatchReliefCancellation,
+  DispatchReliefCommand, DispatchReliefDecline, DispatchReliefPreview } from "../../src/transport-dispatch-relief";
 
 const base = "/rental/v1/dispatch";
 
 export function createRentalStaffDispatchApi({ request }: RentalStaffClientPorts) {
-  const write = (suffix: string, data: DispatchResourceCommand | DispatchAssignment | DispatchDecision | DispatchCancellation | DispatchExecution | DispatchIntake) =>
+  const write = (suffix: string, data: DispatchResourceCommand | DispatchAssignment | DispatchDecision | DispatchCancellation | DispatchExecution | DispatchIntake | DispatchReliefCommand) =>
     request<DispatchReceipt>(base + suffix, { method: "POST", data, idempotencyKey: data.operationId, replayAfterRefresh: false });
   return {
+    reliefPreview: (data: DispatchReliefAssessment) => request<DispatchReliefPreview>(base + "/relief/preview", { method: "POST", data }),
+    assignRelief: (data: DispatchReliefAssignment) => write("/relief/assign", data),
+    acceptRelief: (data: DispatchReliefAcceptance) => write("/relief/accept", data),
+    cancelRelief: (data: DispatchReliefCancellation) => write("/relief/cancel", data),
+    declineRelief: (data: DispatchReliefDecline) => write("/relief/decline", data),
     capabilities: (id: string) => request<DispatchCapabilities>(base + "/capabilities/" + encodeURIComponent(id)),
     carrierQuery: (data: DispatchCarrierQuery) => request<DispatchCarrierQueryResult>(base + "/carrier/query",
       { method: "POST", data, replayAfterRefresh: false }),

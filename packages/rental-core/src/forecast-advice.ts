@@ -2,6 +2,8 @@
 import type { AssetPeriodTarget } from "./asset-accounting-period";
 import type { AssetExitSource } from "./asset-exit";
 import type { PreventiveExecution } from "./preventive-execution";
+import type { PartnerInput } from "./partner-assets";
+import type { SaveRentalMarketingPlanDraftRequest } from "./contracts";
 
 export const FORECAST_ADVISE = "rental-core:forecast:advise";
 export const FORECAST_ADOPT = "rental-core:forecast:adopt";
@@ -11,6 +13,7 @@ export interface ForecastAdviceGenerateInput {
   operationId: string; sourceRunId: string; evaluationRunId?: string; kind: ForecastAdviceKind; itemGroupId: string;
   /** 只指定要核的原对象，不能提交金额、供给、残值或建议结论。 */
   target?: AssetPeriodTarget; comparisonRunId?: string; preventivePlanId?: string; preventiveProjectId?: string; pricingPlanId?: string;
+  partnerAgreementId?: string; marketingPlanId?: string; preventiveControlTypeCode?: string;
 }
 export interface ForecastAdviceVersion { adviceId: string; revision: number; adviceHash: string }
 export interface ForecastAdviceCommand extends ForecastAdviceVersion { operationId: string }
@@ -21,12 +24,19 @@ export interface ForecastAdviceListQuery { locationId: string; kind?: ForecastAd
 export interface ForecastAdviceEvidence {
   sourceRunId: string; inputSha256: string; evaluationRunId: string | null; sourceAsOf: string; observedAt: string;
   /** 单位、币种及税口径不可混算。原金额只是原事实，不是建议售价或收益承诺。 */
+  /** 本型号在源截止可核且未取消的原订单数。型号/当时状态缺失时保持 null。 */
   observedBookings: number | null; unfulfilledIntents: number | null; missingQuantity: number | null;
   availableQuantity: number | null; currency: string | null; contribution: number | null;
   residual: number | null; residualBasis: "original_depreciation_policy" | "unavailable";
   idleQuantityMillis: string | null; gaps: string[];
   maintenance?: { planId: string; planRevision: number; projectId: string; cycleId: string;
     latestStartAt: string; startAt: string; plannedEndAt: string; capacityObservedAt: string };
+  supply?: { agreementId: string; revision: number; expectedAt: string; startAt: string; endAt: string;
+    plannedQuantity: number; currency: string; fee: PartnerInput<"draft">["terms"]["fee"] };
+  pricing?: { planId: string; revision: number; ruleCount: number; publishedVersion: string | null;
+    historicalQuotes: number; historyObservedAt: string };
+  transfer?: { comparisonRunId: string; locationId: string; sourceAsOf: string; availableQuantity: number | null;
+    transportCost: number | null; transportCurrency: string | null; travelMinutes: number | null };
 }
 export interface ForecastAssetExitPreparation {
   kind: "asset_exit.propose"; objectId: string; operationId: string; expectedRevision: 0;
@@ -36,12 +46,24 @@ export interface ForecastAssetExitPreparation {
 }
 export interface ForecastAdvicePreparation {
   preparationId: string; preparedAt: string; expiresAt: string; sourceHash: string;
-  target: ForecastAssetExitPreparation | ForecastMaintenancePreparation;
+  target: ForecastAssetExitPreparation | ForecastMaintenancePreparation | ForecastSupplyPreparation | ForecastMarketingPreparation;
 }
 export interface ForecastMaintenancePreparation {
   kind: "preventive.arrange"; operationId: string;
   /** 原安排表单须再次确认。不能跨项目改变管控、延期上限或原待办修订。 */
   prefill: Omit<Extract<PreventiveExecution, { action: "arrange"; assetId: string }>, "operationId" | "confirmed" | "reason">;
+  requiresOriginalConfirmation: true;
+}
+export interface ForecastSupplyPreparation {
+  kind: "partner.draft"; objectId: string; operationId: string;
+  /** 只带回已有原草稿和费用条款，签署、接收和验收仍由原合作业务分别办理。 */
+  prefill: Pick<PartnerInput<"draft">, "action" | "expectedRevision" | "terms">;
+  requiresOriginalConfirmation: true;
+}
+export interface ForecastMarketingPreparation {
+  kind: "marketing.save_draft"; objectId: string; operationId: string;
+  /** 原规则只带回草稿。实际折扣、资格和发布仍由原营销业务及用户确认。 */
+  prefill: Omit<SaveRentalMarketingPlanDraftRequest, "operationId" | "changeReason">;
   requiresOriginalConfirmation: true;
 }
 export interface ForecastAdviceEffect {
@@ -52,6 +74,8 @@ export interface ForecastAdviceEffect {
   causalAttribution: false; gaps: string[];
   /** 仅为养护原工单/管控的状态，预计结束不代表实际解除或重新可租。 */
   workOrderId?: string; controlId?: string | null;
+  acceptedSupplyQuantity?: number | null;
+  publishedVersion?: string;
 }
 export interface ForecastAdvice extends ForecastAdviceVersion {
   version: "rental-forecast-advice-1"; kind: ForecastAdviceKind; itemGroupId: string; locationId: string;
@@ -70,3 +94,9 @@ export interface ForecastAdviceReceipt extends ForecastAdviceVersion {
 }
 export type ForecastAdviceOriginal = ForecastAdviceReceipt | { state: "unknown"; operationId: string; retryable: false };
 export interface ForecastAdvicePage { rows: ForecastAdvice[]; next: ForecastAdviceListQuery["before"] | null }
+export interface ForecastAdviceHistoryQuery { adviceId: string; beforeRevision?: number }
+export interface ForecastAdviceHistoryPage {
+  /** 每项为该次原修订，不用当前正文覆盖历史。实时运输/资金另沿原结果观察读取。 */
+  rows: Array<{ receipt: ForecastAdviceReceipt; advice: ForecastAdvice }>;
+  nextBeforeRevision: number | null;
+}

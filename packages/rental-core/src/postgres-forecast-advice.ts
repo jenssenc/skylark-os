@@ -4,7 +4,7 @@ import { sqltag as sql } from "@prisma/client/runtime/library";
 import { requestFingerprint as hash } from "./postgres-idempotency";
 import { postgresUtc } from "./postgres-utc";
 import { adviceReceipt } from "./forecast-advice-validation";
-import type { ForecastAdvice, ForecastAdviceReceipt, ForecastAdviceOriginal, ForecastAdviceListQuery } from "./forecast-advice";
+import type { ForecastAdvice, ForecastAdviceReceipt, ForecastAdviceOriginal, ForecastAdviceListQuery, ForecastAdviceHistoryQuery } from "./forecast-advice";
 import type { ForecastActor } from "./forecast-access";
 import type { ForecastServices } from "./forecast-application";
 import type { AdviceTarget } from "./forecast-advice-targets";
@@ -25,26 +25,35 @@ const namespace="forecast.advice";
 const key=(actor:ForecastActor,operationId:string)=>hash([actor.tenantId,actor.workspaceId,actor.userId,namespace,operationId]);
 export class ForecastAdviceStore {
   constructor(private readonly services:ForecastServices) {}
-  private async prove(tx:Prisma.TransactionClient,actor:ForecastActor,heads:Row[]) {
+  private async prove(tx:Prisma.TransactionClient,actor:ForecastActor,heads:Row[],historical=false) {
     if (!heads.length) return;
     const expected=heads.map(row=>({id:row.id,revision:row.revision,hash:row.bodySha256}));
     const events=await tx.$queryRaw<Array<{id:string;revision:number;digest:string;actorId:string;operationId:string;
-      action:string;occurredAt:Date;receipt:unknown;requestSha256:string;requestHash:string;idempotencyKey:string}>>(sql`
+      action:string;occurredAt:Date;receipt:unknown;requestSha256:string}>>(sql`
       SELECT h.id,e.revision,e."bodySha256" AS digest,e."actorId",e."operationId",e.action,e."occurredAt",e.receipt,
-        e."requestSha256",r."requestHash",r."idempotencyKey"
+        e."requestSha256"
       FROM jsonb_to_recordset(CAST(${JSON.stringify(expected)} AS JSONB)) AS h(id text,revision integer,hash text)
       JOIN rental_forecast_advice_events e ON e."tenantId"=${actor.tenantId} AND e."workspaceId"=${actor.workspaceId}
         AND e."adviceId"=h.id AND e.revision=h.revision AND e."bodySha256"=h.hash
       JOIN rental_forecast_advices a ON a."tenantId"=e."tenantId" AND a."workspaceId"=e."workspaceId" AND a.id=e."adviceId"
-        AND a.revision=e.revision AND a.body=e.body AND a."createdBy"=e."actorId"
-      JOIN rental_order_idempotency_records r ON r."tenantId"=e."tenantId" AND r."workspaceId"=e."workspaceId"
-        AND r.action=${namespace} AND r.status='succeeded' AND r."orderId" IS NULL AND r.response=e.receipt`);
-    if (events.length!==heads.length || new Set(events.map(event=>event.id)).size!==heads.length) throw adviceConflict();
+        AND a."createdBy"=e."actorId" ${historical ? sql``:sql`AND a.revision=e.revision AND a.body=e.body`}`);
+    if (events.length!==heads.length || new Set(events.map(event=>hash([event.id,event.revision]))).size!==heads.length) throw adviceConflict();
+    // 用原键批量核账，避免按 receipt JSON 联接扫描整个建议操作账，也不随每份建议逐条往返。
+    const keys=events.map(event=>key({...actor,userId:event.actorId},event.operationId));
+    if (new Set(keys).size!==events.length) throw adviceConflict();
+    const records=await tx.$queryRaw<Array<{idempotencyKey:string;requestHash:string;response:unknown}>>(sql`
+      SELECT "idempotencyKey","requestHash",response FROM rental_order_idempotency_records
+      WHERE "tenantId"=${actor.tenantId} AND "workspaceId"=${actor.workspaceId} AND action=${namespace}
+        AND "idempotencyKey" IN (SELECT jsonb_array_elements_text(CAST(${JSON.stringify(keys)} AS JSONB)))
+        AND status='succeeded' AND "orderId" IS NULL LIMIT ${events.length+1}`);
+    if (records.length!==events.length || new Set(records.map(row=>row.idempotencyKey)).size!==events.length) throw adviceConflict();
+    const byKey=new Map(records.map(row=>[row.idempotencyKey,row]));
     for (const event of events) {
       const receipt=adviceReceipt.safeParse(event.receipt).data;
+      const record=byKey.get(key({...actor,userId:event.actorId},event.operationId));
       if (!receipt || receipt.adviceId!==event.id || receipt.revision!==event.revision || receipt.adviceHash!==event.digest
         || receipt.operationId!==event.operationId || receipt.action!==event.action || receipt.occurredAt!==event.occurredAt.toISOString()
-        || event.requestHash!==event.requestSha256 || event.idempotencyKey!==key({...actor,userId:event.actorId},event.operationId)) throw adviceConflict();
+        || !record || record.requestHash!==event.requestSha256 || hash(record.response)!==hash(event.receipt)) throw adviceConflict();
     }
   }
   decode(actor:ForecastActor,row:Row) {
@@ -67,7 +76,7 @@ export class ForecastAdviceStore {
   async list(tx:Prisma.TransactionClient,actor:ForecastActor,q:ForecastAdviceListQuery) {
     const rows=await tx.$queryRaw<Row[]>(sql`SELECT * FROM rental_forecast_advices
       WHERE "tenantId"=${actor.tenantId} AND "workspaceId"=${actor.workspaceId} AND "locationId"=${q.locationId}
-      AND "createdBy"=${actor.userId} ${q.kind?sql`AND kind=${q.kind}`:sql``}
+      ${actor.own?sql`AND "createdBy"=${actor.userId}`:sql``} ${q.kind?sql`AND kind=${q.kind}`:sql``}
       ${q.before?sql`AND ("createdAt",id)<(${postgresUtc(new Date(q.before.createdAt))},${q.before.adviceId})`:sql``}
       ORDER BY "createdAt" DESC,id DESC LIMIT 21`);
     const selected=rows.slice(0,20),last=selected.at(-1);
@@ -76,28 +85,58 @@ export class ForecastAdviceStore {
       next:rows.length>20 && last ? {createdAt:last.createdAt.toISOString(),adviceId:last.id}:null};
   }
   async original(tx:Prisma.TransactionClient,actor:ForecastActor,operationId:string,request?:object):Promise<ForecastAdviceOriginal> {
+    return (await this.originalDocument(tx,actor,operationId,request)).receipt;
+  }
+  async history(tx:Prisma.TransactionClient,actor:ForecastActor,q:ForecastAdviceHistoryQuery) {
+    const rows=await tx.$queryRaw<Array<Row & {receipt:unknown}>>(sql`
+      SELECT a."tenantId",a."workspaceId",a.id,a."createdBy",a."sourceRunId",a."locationId",a.kind,a."createdAt",
+        e.revision,e."occurredAt" AS "updatedAt",e."bodySha256",e.body,e.receipt
+      FROM rental_forecast_advices a JOIN rental_forecast_advice_events e
+        ON e."tenantId"=a."tenantId" AND e."workspaceId"=a."workspaceId" AND e."adviceId"=a.id
+      WHERE a."tenantId"=${actor.tenantId} AND a."workspaceId"=${actor.workspaceId} AND a.id=${q.adviceId}
+        ${q.beforeRevision ? sql`AND e.revision<${q.beforeRevision}`:sql``}
+      ORDER BY e.revision DESC LIMIT 21`);
+    const selected=rows.slice(0,20);
+    await this.prove(tx,actor,selected,true);
+    return {rows:selected.map(row=>{
+      const receipt=adviceReceipt.safeParse(row.receipt).data;
+      if (!receipt) throw adviceConflict();
+      return {document:this.decode(actor,row),receipt};
+    }),nextBeforeRevision:rows.length>20 ? selected.at(-1)!.revision:null};
+  }
+  async originalDocument(tx:Prisma.TransactionClient,actor:ForecastActor,operationId:string,request?:object):
+    Promise<{receipt:ForecastAdviceOriginal;document:AdviceDocument|null}> {
     const original=await this.services.foundation.idempotent.readReceipt({tenantId:actor.tenantId,action:namespace,
       key:key(actor,operationId),orderId:null,replay:async value=>adviceReceipt.safeParse(value).data},tx);
     if (!original) {
       const [found]=await tx.$queryRaw<Array<{revision:number}>>(sql`SELECT revision FROM rental_forecast_advice_events
         WHERE "tenantId"=${actor.tenantId} AND "workspaceId"=${actor.workspaceId} AND "actorId"=${actor.userId} AND "operationId"=${operationId} LIMIT 1`);
       if (found) throw adviceConflict();
-      return {state:"unknown",operationId,retryable:false};
+      return {receipt:{state:"unknown",operationId,retryable:false},document:null};
     }
-    const rows=await tx.$queryRaw<Array<{body:AdviceDocument;bodySha256:string;requestSha256:string;receipt:unknown;requestHash:string;occurredAt:Date}>>(sql`
-      SELECT e.body,e."bodySha256",e."requestSha256",e.receipt,r."requestHash",e."occurredAt" FROM rental_forecast_advice_events e
+    const rows=await tx.$queryRaw<Array<{body:AdviceDocument;bodySha256:string;requestSha256:string;receipt:unknown;requestHash:string;occurredAt:Date;
+      createdBy:string;sourceRunId:string;locationId:string;kind:string;createdAt:Date}>>(sql`
+      SELECT e.body,e."bodySha256",e."requestSha256",e.receipt,r."requestHash",e."occurredAt",
+        a."createdBy",a."sourceRunId",a."locationId",a.kind,a."createdAt" FROM rental_forecast_advice_events e
+      JOIN rental_forecast_advices a ON a."tenantId"=e."tenantId" AND a."workspaceId"=e."workspaceId" AND a.id=e."adviceId"
       JOIN rental_order_idempotency_records r ON r."tenantId"=e."tenantId" AND r."workspaceId"=e."workspaceId"
-        AND r.action=${namespace} AND r."idempotencyKey"=${key(actor,operationId)} AND r.status='succeeded' AND r.response=e.receipt
+        AND r.action=${namespace} AND r."idempotencyKey"=${key(actor,operationId)} AND r.status='succeeded' AND r."orderId" IS NULL AND r.response=e.receipt
       WHERE e."tenantId"=${actor.tenantId} AND e."workspaceId"=${actor.workspaceId} AND e."actorId"=${actor.userId}
-        AND e."operationId"=${operationId} AND e."adviceId"=${original.adviceId} AND e.revision=${original.revision}`);
+        AND e."operationId"=${operationId} AND e."adviceId"=${original.adviceId} AND e.revision=${original.revision}
+        AND e.action=${original.action}`);
     const event=rows[0];
     if (rows.length!==1 || original.operationId!==operationId || event.bodySha256!==hash(event.body)
       || original.adviceHash!==event.bodySha256 || event.body.view.revision!==original.revision
       || event.body.view.adviceId!==original.adviceId || hash(event.receipt)!==hash(original)
+      || event.body.ownerId!==event.createdBy || event.body.view.evidence.sourceRunId!==event.sourceRunId
+      || event.body.view.locationId!==event.locationId || event.body.view.kind!==event.kind
+      || event.body.view.createdAt!==event.createdAt.toISOString() || event.body.view.updatedAt!==original.occurredAt
+      || event.body.targetHash!==(event.body.target ? hash(event.body.target):null)
       || event.requestHash!==event.requestSha256 || original.occurredAt!==event.occurredAt.toISOString()
       || request && event.requestSha256!==hash(request)) throw adviceConflict();
     if (event.body.ownerId!==actor.userId) throw new ForbiddenException("只能核对本人建议操作");
-    return original;
+    // 后续修订只改变当前投影，不能替换该操作的原正文，也不参与该原号的完整性判断。
+    return {receipt:original,document:event.body};
   }
   async record(tx:Prisma.TransactionClient,actor:ForecastActor,request:{action:ForecastAdviceReceipt["action"];input:{operationId:string}},
     produce:()=>Promise<AdviceDocument>):Promise<ForecastAdviceReceipt> {

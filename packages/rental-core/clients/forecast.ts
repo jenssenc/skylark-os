@@ -2,7 +2,8 @@
 import type { ForecastCaptureInput, ForecastCaptureReceipt, ForecastOriginal, ForecastRunListQuery, ForecastRunPage,
   ForecastSourceInput, ForecastSourceQuery, ForecastRun, ForecastEvaluationInput, ForecastEvaluationReceipt,
   ForecastAdviceGenerateInput, ForecastAdviceReceipt, ForecastAdviceListQuery, ForecastAdvicePage, ForecastAdvice,
-  ForecastAdviceCommand, ForecastAdvicePrepareInput, ForecastAdviceObserveInput, ForecastAdviceOriginal } from "../src/forecast";
+  ForecastAdviceCommand, ForecastAdvicePrepareInput, ForecastAdviceObserveInput, ForecastAdviceOriginal,
+  ForecastAdviceHistoryQuery, ForecastAdviceHistoryPage } from "../src/forecast";
 export interface RentalForecastClientPorts {
   request<T>(path: string, input: { method: "GET" | "POST"; data?: unknown; idempotencyKey?: string; replayAfterRefresh: false }): Promise<T>;
 }
@@ -15,6 +16,7 @@ export function createRentalForecastClient({ request }: RentalForecastClientPort
       generate:(data:ForecastAdviceGenerateInput)=>adviceCommand<ForecastAdviceReceipt>("generate",data),
       list:(data:ForecastAdviceListQuery)=>request<ForecastAdvicePage>(base+"/advice/list",{method:"POST",data,replayAfterRefresh:false}),
       detail:(id:string)=>request<ForecastAdvice>(base+"/advice/"+encodeURIComponent(id),{method:"GET",replayAfterRefresh:false}),
+      history:(data:ForecastAdviceHistoryQuery)=>request<ForecastAdviceHistoryPage>(base+"/advice/history",{method:"POST",data,replayAfterRefresh:false}),
       view:(data:ForecastAdviceCommand)=>adviceCommand<ForecastAdviceReceipt>("view",data),
       ignore:(data:ForecastAdviceCommand)=>adviceCommand<ForecastAdviceReceipt>("ignore",data),
       prepare:(data:ForecastAdvicePrepareInput)=>adviceCommand<ForecastAdviceReceipt>("prepare",data),

@@ -9,7 +9,7 @@ const cycleRead = [{ resource: "cycle", action: "view" }, { resource: "order", a
 export const RENTAL_ORDER_PAGES = {
   forecast: {
     id: "forecast-sources", path: "/forecast",
-    title: { default: "经营分析来源", translations: { "en-US": "Operating analysis sources" } },
+    title: { default: "经营预测与建议", translations: { "en-US": "Operating forecasts and advice" } },
     permissions: [{ resource: "forecast", action: "view" }, { resource: "report", action: "view" }, { resource: "order", action: "view" }],
     menu: { group: { default: "概览", translations: { "en-US": "Overview" } }, order: 30 }
   },
