@@ -29,6 +29,7 @@ import { isStrictAiTaskTransactionBoundary, withRequiredHeldAiTaskTransaction, t
 import { aiTaskAccessFromContext, assertOriginalTaskRecoveryLease, type AiTaskRepositoryOperation } from './runtime/task-persistence.repository';
 import type { AiTaskExecutionScopeSource } from './task-resource-ledger';
 import { isRecoveryTimeLease } from './runtime/runner/task-execution-budget.repository';
+import { originalAiBodyStorageDatabase } from './runtime/privacy/prisma-ai-body-storage';
 import { createPublicTaskActionAuthority, createPublicTenantNativeTaskActionAuthority, readPublicTenantNativeResourceScope,
   type PublicTenantTaskContext as TenantContext } from './task-policy-authorization';
 
@@ -486,7 +487,7 @@ function collaborationWorker(input: WorkerInput & { assertNodeInput: unknown }, 
   if (!isStrictAiTaskTransactionBoundary(transactions) || typeof db?.$transaction !== 'function'
     || [assertDataAvailable, assertNodeInput, assertReference, assertTaskAction, entryPermission].some(port => typeof port !== 'function'))
     throw unavailable();
-  const lockSession = PlatformIdentityRepository.bindOriginalOperatorSession(input.identity, db);
+  const lockSession = PlatformIdentityRepository.bindOriginalOperatorSession(input.identity, originalAiBodyStorageDatabase(db));
   const options = { isolationLevel: 'Serializable', maxWait: 2500, timeout: 5000 } as const;
 
   async function locate(tx: Tx, job: WorkerWakeup) {

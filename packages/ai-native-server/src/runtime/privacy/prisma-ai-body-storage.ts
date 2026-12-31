@@ -305,6 +305,16 @@ export function createAiBodyStorageDatabase<T extends object>(db: T, cipher: AiB
   return createAiBodyStorageView(db, new AiBodyStorageCodec(cipher), metadata);
 }
 
+/** Internal same-database checks use only this view's original registration.
+ * Keep all AI reads and transactions on the protected view; a copied marker
+ * or an unregistered proxy cannot nominate another identity database. */
+export function originalAiBodyStorageDatabase(db: object): object {
+  const registered = nativeClients.get(db);
+  if (registered) return registered.native;
+  if (Reflect.get(db, AI_BODY_STORAGE) !== undefined) throw unavailable();
+  return db;
+}
+
 /** Original Core transactions arrive from its unchanged PrismaService. Bind
  * only the AI participant's view to this SAME transaction and codec; never
  * start/nest a transaction or copy data. Legacy explicitly plain internal
