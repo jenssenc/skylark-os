@@ -165,7 +165,9 @@ Provision an empty PostgreSQL 17 database (`zelo_platform_*`) and export `ZELO_P
 ```bash
 npm ci
 npm run db:generate && npm run build
-npm run db:migrate:deploy && npm run db:initialize
+npm run db:migrate:deploy  # migration role
+# Switch ZELO_PLATFORM_DATABASE_URL to the runtime role on the same database.
+npm run db:initialize
 npm run dev:platform
 ```
 

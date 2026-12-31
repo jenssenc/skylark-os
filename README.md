@@ -165,7 +165,9 @@ clients/
 ```bash
 npm ci
 npm run db:generate && npm run build
-npm run db:migrate:deploy && npm run db:initialize
+npm run db:migrate:deploy  # 迁移角色
+# 将 ZELO_PLATFORM_DATABASE_URL 切换为同一数据库的运行角色
+npm run db:initialize
 npm run dev:platform
 ```
 
