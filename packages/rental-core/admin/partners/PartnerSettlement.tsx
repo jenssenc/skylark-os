@@ -13,7 +13,7 @@ import { PartnerButton, PartnerTarget, SourceLink, type RecordProps } from "./Pa
 import { PartnerAmount, partnerTime } from "./PartnerTerms";
 
 const sources = { fixed: "固定租入费", received: "原净租金实收", refunded: "原租金退款", voided: "原租金冲销", work_order: "养护成本" };
-function StatementLine({ line, month, zone, currency, work }: Pick<RecordProps, "work"> & {
+function StatementLine({ line, month, zone, currency, work, agreement }: Pick<RecordProps, "work" | "agreement"> & {
   line: PartnerSettlementLine; month: string; zone: string; currency: string;
 }) {
   const { t, locale } = useLocale();
@@ -23,7 +23,14 @@ function StatementLine({ line, month, zone, currency, work }: Pick<RecordProps, 
     <RecordFacts items={[
       { key: "target", label: t("经营对象"), value: <PartnerTarget target={line.target} work={work} month={month} />, wide: true },
       { key: "receipt", label: t("原接收编号"), value: line.receiptId }, { key: "quantity", label: t("数量"), value: line.quantity },
-      { key: "base", label: t("原费用基数"), value: money(line.base) }, { key: "deductions", label: t("实际扣项"), value: money(line.deductions) },
+      { key: "base", label: t("原费用基数"), value: money(line.base) }, { key: "deductions", label: t("实际扣项"),
+        value: line.deductions === null && agreement.terms.fee?.deduction === "none" ? t("无扣项") : money(line.deductions) },
+      ...(line.share ? [
+        { key: "rate", label: t("分成比例（基点）"), value: line.share.rateBps },
+        { key: "prior", label: t("上次累计分成基数"), value: money(line.share.basisBefore) },
+        { key: "next", label: t("本次累计分成基数"), value: money(line.share.basisAfter) },
+        { key: "change", label: t("应付扣项变动"), value: money(line.share.deductionChange) }
+      ] : []),
       { key: "payable", label: t("应付金额"), value: money(line.payable) }, { key: "previous", label: t("已确认累计"), value: money(line.previouslyConfirmed) },
       { key: "delta", label: t("本次应付差额"), value: money(line.difference) }
     ]} />
@@ -33,6 +40,19 @@ function StatementLine({ line, month, zone, currency, work }: Pick<RecordProps, 
       title={[t(sources[source.kind] ?? "待核实"), source.sourceId, at(source.occurredAt)].join(" · ")}>
       <RecordFacts items={[
         { key: "reference", label: t("受权原件"), value: source.sourceId, wide: true },
+        ...(source.fixed ? [
+          { key: "quantity", label: t("租入件数"), value: source.fixed.quantity },
+          { key: "days", label: t("计费营业日数"), value: source.fixed.days },
+          { key: "daily", label: t("每件日费"), value: money(source.fixed.dailyUnitFee) },
+          ...(source.fixed.exitId ? [{ key: "exit", label: t("签退依据"), value: source.fixed.exitId, wide: true }] : [])
+        ] : []),
+        ...(source.rent ? [
+          { key: "line", label: t("原报价行号"), value: source.rent.quoteLine },
+          { key: "fee", label: t("原行净租金"), value: money(source.rent.feeAmount) },
+          { key: "assigned", label: t("本件归属租金"), value: money(source.rent.attributedAmount) },
+          { key: "event", label: t("原资金事件"), value: source.rent.cashEventId, wide: true },
+          { key: "confirmed", label: t("租金归属确认时间"), value: at(source.rent.confirmedAt), wide: true }
+        ] : []),
         { key: "revision", label: t("修订"), value: source.revision }, { key: "amount", label: t("金额"), value: money(source.amount) },
         { key: "occurred", label: t("发生时间"), value: at(source.occurredAt) }, { key: "recorded", label: t("登记时间"), value: at(source.recordedAt) }
       ]} />
@@ -49,7 +69,8 @@ function SettlementPreview({ agreement, work, edit, month, onMonth }: RecordProp
     queryKey: ["rental-core", "partner-preview", work.context.catalog.scopeKey, agreement.id, agreement.revision, month],
     enabled: valid && work.seeSettlement(), queryFn: () => work.protect(async () => {
       const preview = await work.api.preview(agreement.id, month);
-      if (!work.seeSettlement() || preview.termsRevision !== agreement.termsRevision || preview.currency !== agreement.terms.currency
+      if (!work.seeSettlement() || preview.month !== month || typeof preview.hasChanges !== "boolean"
+        || preview.termsRevision !== agreement.termsRevision || preview.currency !== agreement.terms.currency
         || new Set(preview.lines.map(line => line.receiptId)).size !== preview.lines.length || preview.lines.some(line => !agreement.receipts.some(row =>
           row.id === line.receiptId && row.target.id === line.target.id && row.target.kind === line.target.kind && row.quantity === line.quantity)))
         throw new Error(t("合作协议或原件已变化，请重新核对"));
@@ -58,7 +79,8 @@ function SettlementPreview({ agreement, work, edit, month, onMonth }: RecordProp
   const preview = valid && query.isSuccess && !query.isPlaceholderData && query.fetchStatus === "idle" ? query.data : undefined;
   const prior = agreement.settlements?.filter(row => row.month === month && row.status !== "superseded") ?? [];
   const disputed = prior.some(row => row.lines.some(line => line.disputed));
-  const unchanged = prior.some(row => row.status === "confirmed") && preview?.lines.every(line => line.difference === 0);
+  // 收退相抵或分成尾差都可能令差额为零。新依据由服务端逐接收与上次确认的原件比对。
+  const unchanged = preview?.hasChanges === false;
   return <ListSection title={t("本次结算试算")}>
     <ListFilterBar>
       <ListFilterItem label={t("结算月份")} width="date"><DatePicker picker="month" value={valid ? dayjs(month) : null} disabled={work.busy}
@@ -75,10 +97,13 @@ function SettlementPreview({ agreement, work, edit, month, onMonth }: RecordProp
       ]} />
       {!preview.lines.length && <p>{t("本期没有可对账行")}</p>}
       {preview.lines.map(line => <RecordDisclosure key={line.receiptId} title={line.target.id + " · " + line.receiptId}>
-        <StatementLine line={line} month={month} zone={preview.zone} currency={preview.currency} work={work} />
+        <StatementLine line={line} month={month} zone={preview.zone} currency={preview.currency} work={work} agreement={agreement} />
       </RecordDisclosure>)}
-      {disputed ? <Alert type="warning" title={t("请先沿原结算行解决争议")} /> : unchanged ? <p>{t("该月已确认，当前没有新的合作款差额")}</p>
-        : !!preview.lines.length && <PartnerButton work={work} edit={edit} target={{ action: "reconcile", preview }} />}
+      {!!preview.lines.length && (disputed ? <Alert type="warning" title={t("请先沿原结算行解决争议")} />
+        : unchanged ? <p>{t("本月已确认，结算依据和金额均无变化。")}</p> : <>
+          {preview.difference === 0 && <p>{t("本次应付差额为零，仍有新的结算依据需要核对。")}</p>}
+          <PartnerButton work={work} edit={edit} target={{ action: "reconcile", preview }} />
+        </>)}
     </RecordDetailStack>}
   </ListSection>;
 }
@@ -97,7 +122,7 @@ function Statement({ agreement, work, edit, bill, disputes }: RecordProps & { bi
     ]} />
     {bill.lines.filter(row => !disputes || row.disputed).map(line => <RecordDisclosure key={line.id}
       title={[t(line.disputed ? "本行争议中" : line.confirmed ? "本行已确认" : "本行待确认"), line.target.id, line.id].join(" · ")}>
-      <StatementLine line={line} work={work} month={bill.month} zone={bill.zone} currency={bill.currency} />
+      <StatementLine line={line} work={work} month={bill.month} zone={bill.zone} currency={bill.currency} agreement={agreement} />
       {active && <PartnerButton {...actions} target={{ action: line.disputed ? "resolve" : "dispute", bill, line }} />}
     </RecordDisclosure>)}
     {!disputes && bill.status === "reconciling" && <PartnerButton {...actions} target={{ action: "submit", bill }} />}

@@ -145,8 +145,18 @@ export interface PartnerAccount {
 export interface PartnerSettlementSource {
   kind: "received" | "refunded" | "voided" | "fixed" | "work_order";
   sourceId: string; key: string; revision: string; amount: number; occurredAt: string; recordedAt: string;
-  rent?: { orderLineId: string; quoteLine: number; feeAmount: number; attributedAmount: number; confirmedAt: string; cashEventId: string };
-  fixed?: { quantity: number; days: number; dailyUnitFee: number; exitId: string | null; exitRevision: number | null };
+  /** 可归属到本次扣项的原工单价内税。扣分成基数时沿用未税口径，直接扣应付沿实际确认费用。 */
+  workIncludedTax?: number;
+  rent?: { orderLineId: string; quoteLine: number; feeAmount: number; attributedAmount: number; confirmedAt: string; cashEventId: string;
+    /** amount 保留原实收或实退。整笔可核的价内税仅在分成基数中扣一次，退款沿同一报价的税额变化。 */
+    tax?: { basis: "quote" | "adjusted" | "reduction"; quoteId: string; rate: number; includedTax: number };
+    /** 原人工归属正式撤销后，本期该份额为零。原发生日和分录键不变，登记日取撤销日，原款不发生收退。 */
+    withdrawal?: { id: string; allocationId: string; originalAmount: number; originalRecordedAt: string };
+    /** 原费用核减。本接收份额跨服务月合计的负数，只作依据，不能与实收或实退相加。 */
+    reduction?: { key: string; revision: string; amount: number; recordedAt: string } };
+  fixed?: { quantity: number; days: number; dailyUnitFee: number; exitId: string | null; exitRevision: number | null;
+    /** 正式终止截短计费时引用原终止修订，原计价版本仍沿来源 revision。 */
+    terminationRevision?: number };
 }
 export interface PartnerSettlementLine {
   receiptId: string; target: PartnerReceipt["target"]; quantity: number; base: number | null; deductions: number | null;
@@ -193,7 +203,9 @@ export interface PartnerAgreement extends PartnerAgreementSummary {
   /** 读取须同时具备原协议及后继原件的当前权限。 */
   ownershipChanges: Array<PartnerOwnershipChange & { revision: number; recordedAt: string }> | null;
   receipts: PartnerReceipt[]; settlements: PartnerSettlement[] | null; accounts: PartnerAccount[] | null;
-  history: Array<{ revision: number; action: PartnerAction; recordedAt: string; recordedBy: string; reason: string; evidenceReference: string }>;
+  history: Array<{ revision: number; action: PartnerAction; recordedAt: string; recordedBy: string; reason: string; evidenceReference: string;
+    /** 按原事件关联受权结算单、争议行及本次核款记录。冲回的原付款见对应 payments 行。 */
+    settlementId?: string; lineId?: string; paymentId?: string }>;
   /** poolOnly 表示原单只能定位到地点和型号，不能认定占用的就是该件或该批。 */
   conflicts: Array<{ receiptId: string; code: "reservation" | "work_order" | "control" | "in_transit" | "in_use" | "disposition" | "source_changed";
     poolOnly?: true }>;

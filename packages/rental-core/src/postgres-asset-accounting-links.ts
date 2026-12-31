@@ -20,10 +20,17 @@ function grouped(ids: readonly string[], rows: Link[], label: string) {
 /** 原件的授权和版本仍经原交易及成本读口裁定。这里只交付去重、稳定排序的关联标识。 */
 export async function accountingLinks(tx: RentalCoreFactTransaction, scope: Pick<AccountingScope, "tenantId" | "workspaceId">,
   kind: "asset" | "lot", ids: readonly string[]) {
+  const works = kind === "asset" ? await accountingWorkLinks(tx, scope, ids) : grouped(ids, [], "工单");
+  return { works, orders: await accountingOrderLinks(tx, scope, kind, ids) };
+}
+
+/** 纯工单扣项按同一原件及分摊目标核对，不经过客户订单。 */
+export async function accountingWorkLinks(tx: RentalCoreFactTransaction, scope: Pick<AccountingScope, "tenantId" | "workspaceId">,
+  ids: readonly string[]) {
   const { tenantId, workspaceId } = scope;
-  if (!ids.length) return { works: new Map<string, string[]>(), orders: new Map<string, string[]>() };
+  if (!ids.length) return new Map<string, string[]>();
   const requested = sql`SELECT jsonb_array_elements_text(CAST(${JSON.stringify(ids)} AS JSONB)) AS id`;
-  const workRows = kind === "asset" ? await tx.$queryRaw<Link[]>(sql`WITH requested AS (${requested}),
+  const workRows = await tx.$queryRaw<Link[]>(sql`WITH requested AS (${requested}),
     scoped AS MATERIALIZED (
       SELECT w.id,w."assetId",w."reviewedAt",c.id AS "costId",c.body->'shares' AS shares
       FROM rental_work_orders w LEFT JOIN rental_work_order_costs c
@@ -38,9 +45,8 @@ export async function accountingLinks(tx: RentalCoreFactTransaction, scope: Pick
         JOIN requested r ON share.body->'assetId'=to_jsonb(r.id)
     ), ranked AS (
       SELECT *,row_number() OVER (PARTITION BY "targetId" ORDER BY id) AS position FROM links
-    ) SELECT "targetId",id FROM ranked WHERE position<=501 ORDER BY "targetId",id`) : [];
-  const works = grouped(ids, workRows, "工单");
-  return { works, orders: await accountingOrderLinks(tx, scope, kind, ids) };
+    ) SELECT "targetId",id FROM ranked WHERE position<=501 ORDER BY "targetId",id`);
+  return grouped(ids, workRows, "工单");
 }
 
 /** 纯出租交接只取原订单关联，沿用同一身份与第501项哨兵，不额外查询养护成本。 */

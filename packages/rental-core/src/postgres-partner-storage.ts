@@ -7,16 +7,18 @@ import type { RentalCoreFactTransaction } from "./core-fact-storage";
 import { requestFingerprint } from "./postgres-idempotency";
 import { sumMoney } from "./money";
 import { partnerPaymentPosition, paymentState } from "./partner-payments";
-import { partnerLineAmounts, type ConfirmedPartnerAmounts } from "./partner-settlement-amounts";
+import { partnerLineAmounts, partnerSourceAmounts, type ConfirmedPartnerAmounts } from "./partner-settlement-amounts";
 import { partnerCommand, partnerTermsSchema, PARTNER_WRITE_CODES, PARTNER_VIEW, PARTNER_MANAGE, PARTNER_ACCOUNT,
   PARTNER_PAY, PARTNER_SETTLE, PARTNER_RECEIVE, type PartnerAction, type PartnerAgreement, type PartnerAgreementSummary,
   type PartnerTerms, type PartnerCommand, type PartnerOperation, type PartnerAccount, type PartnerSettlement } from "./partner-assets";
 
 export type PartnerTx = Pick<RentalCoreFactTransaction, "$queryRaw" | "$executeRaw">;
 export interface PartnerScope { tenantId: string; workspaceId: string }
+/** 允许拆分的对账单随原件冻结各接收的来源版本。旧单只有整单依据，继续完整比对。 */
+type StoredSettlement = PartnerSettlement & { receiptVersions?: Record<string, string> };
 export interface PartnerRecord extends Omit<PartnerAgreement,
   "terms" | "settlements" | "accounts" | "history" | "conflicts" | "versions" | "handovers" | "terminatedAt" | "ownershipChanges"> {
-  createdBy: string; activatedAt: string | null; terms: PartnerTerms; accounts: PartnerAccount[]; settlements: PartnerSettlement[];
+  createdBy: string; activatedAt: string | null; terms: PartnerTerms; accounts: PartnerAccount[]; settlements: StoredSettlement[];
 }
 export type PartnerActor = ReturnType<typeof partnerActor>;
 export type PartnerSuccess = Extract<PartnerOperation, {status: "committed"}>;
@@ -276,7 +278,21 @@ function applyConfirmedAmounts(fee: PartnerTerms["fee"], bill: PartnerSettlement
   balances: Map<string, ConfirmedPartnerAmounts>) {
   for (const line of bill.lines) {
     if (!line.confirmed) continue;
+    const totals = partnerSourceAmounts(fee, line.sources);
+    if (!totals || totals.base !== line.base || totals.deductions !== line.deductions) throw invalidPartner();
     const balance: ConfirmedPartnerAmounts = balances.get(line.receiptId) ?? { byMonth: new Map(), basis: 0 };
+    // 归属撤销只释放同一接收、同一月曾经确认的分配。以后再调整时原撤销标记原样保留。
+    if (line.sources.some(source => source.rent?.withdrawal)) {
+      const prior = new Map(balance.byMonth.get(bill.month)?.sources.map(row => [JSON.stringify([row.kind, row.sourceId, row.key]), row]));
+      for (const row of line.sources) {
+        if (!row.rent?.withdrawal) continue;
+        const previous = prior.get(JSON.stringify([row.kind, row.sourceId, row.key]));
+        const { withdrawal, ...rent } = row.rent;
+        if (!previous || !bill.confirmedAt || !(Date.parse(row.recordedAt) <= Date.parse(bill.confirmedAt))
+          || !isDeepStrictEqual(previous, previous.rent?.withdrawal ? row : { ...row, rent,
+            amount: withdrawal.originalAmount, recordedAt: withdrawal.originalRecordedAt })) throw invalidPartner();
+      }
+    }
     const amounts = partnerLineAmounts(fee, balance, bill.month, line.base, line.deductions);
     if (amounts.difference === null || line.previouslyConfirmed !== amounts.previouslyConfirmed
       || line.difference === null || line.payable !== sumMoney([line.previouslyConfirmed, line.difference])
@@ -296,6 +312,8 @@ function settlementEvidence(record: PartnerRecord, events: StoredEvent[]) {
   const submitted = new Set<string>();
   const frozen = new Map<string, PartnerAccount>();
   const disputed = new Set<string>();
+  const receipts = new Map(record.receipts.map(receipt => [receipt.id, receipt]));
+  const received = new Set<string>();
   const bills = new Map<string, PartnerSettlement>();
   const lines = new Map<string, string>();
   const payments = new Map<string, PartnerSettlement["payments"][number]>();
@@ -311,6 +329,7 @@ function settlementEvidence(record: PartnerRecord, events: StoredEvent[]) {
   let account: PartnerAccount | undefined;
   for (const event of events) {
     const { input } = event.body;
+    if (input.action === "receive") received.add(event.id);
     if (input.action === "account") {
       account = record.accounts[accountCount++];
       if (!account || account.revision !== event.revision || account.accountReference !== input.accountReference
@@ -321,6 +340,16 @@ function settlementEvidence(record: PartnerRecord, events: StoredEvent[]) {
     if (input.action === "reconcile") {
       const bill = record.settlements[billCount++];
       if (bill?.id !== event.id || bills.has(event.id)) throw invalidPartner();
+      // 逐接收复核原对账范围。后到的新接收不参与旧单，分行争议不能换成同型号的另一件。
+      for (const line of bill.lines) {
+        const receipt = receipts.get(line.receiptId);
+        if (!receipt || !received.has(receipt.id) || line.quantity !== receipt.quantity
+          || !isDeepStrictEqual(line.target, receipt.target)) throw invalidPartner();
+      }
+      const versions = bill.receiptVersions;
+      if (versions !== undefined && (!record.terms.splitDisputed || !versions || Object.keys(versions).length !== received.size
+        || Object.entries(versions).some(([id, version]) => !received.has(id) || !/^[a-f0-9]{64}$/u.test(version))))
+        throw invalidPartner();
       bills.set(event.id, bill);
     }
     if (!("settlementId" in input)) continue;

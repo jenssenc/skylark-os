@@ -11,7 +11,7 @@ import { RENTAL_INDUSTRY_FEATURES, requireRentalIndustryEntitlement } from "./in
 import { decodePartner, invalidPartner, partnerActor, partnerHistories, type AgreementRow, type PartnerRecord } from "./postgres-partner-storage";
 import { requestFingerprint } from "./postgres-idempotency";
 import { partnerPaymentPosition } from "./partner-payments";
-import { pendingPartnerCash } from "./postgres-partner-settlement";
+import { pendingFixedCosts, pendingPartnerSources } from "./postgres-partner-settlement";
 import type { PartnerSettlementLine } from "./partner-assets";
 
 type Source = Awaited<ReturnType<typeof accountingSources>>;
@@ -19,7 +19,7 @@ type History = Awaited<ReturnType<typeof partnerHistories>> extends Map<string, 
 type Entry = Omit<AssetPeriodEntry, "source" | "metric"> & { source: "partner"; metric: "expense" | "expensePaid" };
 export interface PartnerCostBasis {
   entries: Entry[];
-  gaps: Array<{ month: string | null; code: string; recordedAt: string | null }>;
+  gaps: Array<{ month: string | null; throughMonth?: string; code: string; recordedAt: string | null }>;
   version: string;
   changedAt: string | null;
 }
@@ -105,13 +105,20 @@ function projectCosts(record: PartnerRecord, history: History, targets: Map<stri
       }
     }
   }
+  // 迟于观察时间的签收、终止和调账不能用今天的条款回填。原已确认分录仍沿上面逐笔的登记时点读取。
+  const currentHistory = Date.parse(changedAt) <= cutoff;
+  const fixed = currentHistory ? pendingFixedCosts(record, history, zone, cutoff) : undefined;
   for (const receipt of receipts.values()) {
-    const output = result.get(receipt.target.id)!;
-    const pending = pendingPartnerCash(record, receipt, targets.get(receipt.target.id)!, cutoff,
-      confirmedLines.get(receipt.id), terminatedAt);
+    const output = result.get(receipt.target.id)!, facts = targets.get(receipt.target.id)!;
+    if (!currentHistory) output.gaps.push({ code: "partner_cost_unverified", month: null, recordedAt: null });
+    const pending = pendingPartnerSources(record, receipt, facts, cutoff, confirmedLines.get(receipt.id), terminatedAt);
     const open = new Set(output.gaps.filter(gap => gap.code === "partner_settlement_pending").map(gap => gap.month));
     for (const [month, recordedAt] of pending) {
       if (!open.has(month)) output.gaps.push({ month, code: "partner_settlement_pending", recordedAt });
+    }
+    for (const gap of fixed?.(receipt, facts) ?? []) {
+      if (gap.month !== gap.throughMonth || !open.has(gap.month) && !pending.has(gap.month))
+        output.gaps.push({ ...gap, code: "partner_settlement_pending" });
     }
     output.version = requestFingerprint([record.id, receipt.id, record.termsRevision, output.entries, output.gaps]);
   }

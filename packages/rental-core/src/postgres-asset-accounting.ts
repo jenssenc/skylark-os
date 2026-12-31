@@ -7,7 +7,7 @@ import { isDeepStrictEqual } from "node:util";
 import { ASSET_ACCOUNTING_VIEW, ASSET_ACCOUNTING_EXPORT, ASSET_DEPRECIATION_VIEW, ASSET_PERIOD_WRITES, ASSET_PERIOD_ACTIONS,
   assetPeriodCommand, assetPeriodTarget, periodMonth, type AssetPeriodAction, type AssetPeriodCommand, type AssetPeriodTarget,
   type AssetPeriodReceipt } from "./asset-accounting-period";
-import { accountingSources, accountingSourcesByTarget, type AccountingSources, type AccountingScope } from "./postgres-asset-accounting-sources";
+import { accountingSources, accountingSourcesByTarget, accountingWorkBasis, type AccountingSources, type AccountingScope } from "./postgres-asset-accounting-sources";
 import { readPartnerCostsByTarget } from "./postgres-partner-costs";
 import { accountingGapSource } from "./asset-accounting-gaps";
 import { addAccountingMonths, periodInstant } from "./asset-depreciation";
@@ -20,6 +20,7 @@ import { assetUtilizationBounds, type AssetUtilizationWindow } from "./asset-uti
 import { ACQUISITION_COST_VIEW } from "./acquisition-cost-basis";
 import { ACQUISITION_READ_CODES } from "./asset-acquisitions";
 import { RENTAL_REVENUE_VIEW } from "./order-rent-basis";
+import { PARTNER_PAY, PARTNER_SETTLE, PARTNER_VIEW } from "./partner-assets";
 import { RENT_CASH_FINANCE_READ } from "./confirmed-rent-cash";
 import { ASSET_EXIT_READ_CODES, ASSET_EXIT_CASH } from "./asset-exit";
 import { assertAssetPaymentReferenceAvailable } from "./postgres-asset-exit-storage";
@@ -33,21 +34,40 @@ import type { RentalCoreFactContacts, RentalCoreFactStorage, RentalCoreFactTrans
 
 const forbidden = () => new ForbiddenException("缺少资产、成本、原交易或经营期间的当前权限");
 const invalid = () => new ServiceUnavailableException("经营期间版本与原办理记录不一致");
-export function periodAuthority(identity: Partial<RequestIdentity> | undefined, tenantId: string, workspaceId: string,
-  target: Pick<AssetPeriodTarget,"kind">, action?: AssetPeriodAction) {
+function sourceAuthority(identity: Partial<RequestIdentity> | undefined, tenantId: string, workspaceId: string,
+  target: Pick<AssetPeriodTarget,"kind">) {
   const any = (codes: readonly string[]) => !!identity?.permissions?.some(code => code === "*" || codes.includes(code));
   if (!workspaceId || !identity?.userId || identity.isSaasAdmin || identity.tenantId !== tenantId || identity.workspaceId !== workspaceId
     || !["operator","staff"].includes(identity.audience ?? "") || !Array.isArray(identity.permissions)
     || !any([ASSET_ACCOUNTING_VIEW]) || !any([ACQUISITION_COST_VIEW]) || !any(ACQUISITION_READ_CODES)
     || !any(["rental-core:asset:view","rental-core:asset:manage"]) || !any(RENT_CASH_FINANCE_READ)
-    || !any([ASSET_EXIT_READ_CODES[0], ASSET_EXIT_CASH]) || !any(target.kind === "asset" ? ASSET_PROFILE_READ_CODES : LOT_READ_CODES)
-    || target.kind === "asset" && (![RENTAL_REVENUE_VIEW,"rental-os:order:view","rental-core:maintenance:view"].every(code => any([code])))) throw forbidden();
+    || !any([ASSET_EXIT_READ_CODES[0], ASSET_EXIT_CASH]) || !any(target.kind === "asset" ? ASSET_PROFILE_READ_CODES : LOT_READ_CODES)) throw forbidden();
+  return { actor: identity.userId, audience: identity.audience, any };
+}
+export function periodAuthority(identity: Partial<RequestIdentity> | undefined, tenantId: string, workspaceId: string,
+  target: Pick<AssetPeriodTarget,"kind">, action?: AssetPeriodAction) {
+  const { actor, audience, any } = sourceAuthority(identity, tenantId, workspaceId, target);
+  if (target.kind === "asset" && ![RENTAL_REVENUE_VIEW,"rental-os:order:view","rental-core:maintenance:view"].every(code => any([code]))) throw forbidden();
   const depreciation = any([ASSET_DEPRECIATION_VIEW]);
-  const actions = ASSET_PERIOD_ACTIONS.filter(value => identity.audience === "operator" && any([ASSET_PERIOD_WRITES[value]])
+  const actions = ASSET_PERIOD_ACTIONS.filter(value => audience === "operator" && any([ASSET_PERIOD_WRITES[value]])
     && (depreciation || !["close","adjust","depreciation"].includes(value)));
   if (action && !actions.includes(action)) throw forbidden();
   const access: PeriodAccess = { actions, depreciation, exportable: any([ASSET_ACCOUNTING_EXPORT]) };
-  return { actor: identity.userId, access };
+  return { actor, access };
+}
+function leaseWorkAuthority(identity: Partial<RequestIdentity> | undefined, tenantId: string, workspaceId: string,
+  target: Pick<AssetPeriodTarget,"kind">) {
+  const { actor, audience, any } = sourceAuthority(identity, tenantId, workspaceId, target);
+  if (audience !== "operator" || identity?.staffApi || !any([PARTNER_VIEW]) || !any([PARTNER_SETTLE, PARTNER_PAY])
+    || !any(["rental-core:maintenance:view"])) throw forbidden();
+  const access: PeriodAccess = { actions: [], depreciation: false, exportable: false };
+  return { actor, access };
+}
+function checkSourceBatch(tx: RentalCoreFactTransaction, kind: "asset" | "lot", ids: readonly string[]) {
+  if (!tx || "$transaction" in tx) throw new BadRequestException("经营来源须沿调用方原事务读取");
+  if (kind !== "asset" && kind !== "lot" || !Array.isArray(ids) || ids.length > 100
+    || ids.some(id => !assetPeriodTarget.safeParse({ kind, id }).success))
+    throw new BadRequestException("一次最多核对一百个有效经营对象");
 }
 type EventRow = Pick<PeriodEvent,"id"|"revision"|"recordedBy"> & { kind: AssetPeriodTarget["kind"]; targetId: string; recordedAt: Date; operationId: string; action: string;
   month: string; closedMonth: string | null; adjustmentMonth: string | null; paymentLine: string | null; body: unknown };
@@ -84,10 +104,12 @@ async function histories(tx: RentalCoreFactTransaction, scope: Omit<AccountingSc
 export class RentalAssetAccountingRepository<Tx extends RentalCoreFactTransaction> {
   constructor(private readonly store: RentalCoreFactStorage<Tx>, private readonly contacts: RentalCoreFactContacts<Tx>,
     private readonly dependencies: AccountingSources<Tx>) {}
-  private async context(tx: Tx, tenantId: string, target: Pick<AssetPeriodTarget,"kind">, action?: AssetPeriodAction) {
+  private async context(tx: Tx, tenantId: string, target: Pick<AssetPeriodTarget,"kind">, action?: AssetPeriodAction,
+    authority = periodAuthority) {
     const identity = structuredClone(this.contacts.getRequestIdentity()) as Partial<RequestIdentity> | undefined;
     const workspaceId = this.contacts.getRequestWorkspaceId() ?? "", locations = structuredClone(this.contacts.getRequestLocationIds());
-    const dataScope = this.contacts.getRequestDataScope(), { actor, access } = periodAuthority(identity,tenantId,workspaceId,target,action);
+    const dataScope = this.contacts.getRequestDataScope();
+    const { actor, access } = authority(identity, tenantId, workspaceId, target, action);
     const assertCurrent = () => {
       if (!isDeepStrictEqual(identity,this.contacts.getRequestIdentity())
         || this.contacts.getRequestUserId() !== actor || this.contacts.getRequestWorkspaceId() !== workspaceId
@@ -135,11 +157,11 @@ export class RentalAssetAccountingRepository<Tx extends RentalCoreFactTransactio
       if (!facts) throw invalid();
       facts.partnerCosts = basis;
       facts.revisions.push(basis.version);
-      for (const { month, code, recordedAt } of basis.gaps) {
+      for (const { month, throughMonth, code, recordedAt } of basis.gaps) {
         facts.gaps.add(code);
         if (!month) continue;
         facts.gapSources.push(accountingGapSource(code, [{ id, revision: basis.version, recordedAt,
-          from: periodInstant(month, scope.zone), until: periodInstant(addAccountingMonths(month, 1), scope.zone) }], scope.zone, "cash"));
+          from: periodInstant(month, scope.zone), until: periodInstant(addAccountingMonths(throughMonth ?? month, 1), scope.zone) }], scope.zone, "cash"));
       }
     }
   }
@@ -151,14 +173,21 @@ export class RentalAssetAccountingRepository<Tx extends RentalCoreFactTransactio
       throw new ConflictException("原经营币种或时区已变化，须先核对既有期间");
     return { events, facts };
   }
+  /** 合作域入口核合作权益、原实物和签退。原号恢复仅复核工单读权，不把关闭合作权益当作原收据失效。 */
+  async leaseWorkBasis(tx: Tx, tenantId: string, kind: "asset" | "lot", ids: readonly string[]) {
+    checkSourceBatch(tx, kind, ids);
+    const { workspaceId, actor, locations, dataScope, current } = await this.context(tx, tenantId, { kind }, undefined, leaseWorkAuthority);
+    const zone = await this.timeZone(tx, tenantId, workspaceId, false);
+    const scope = { tenantId, workspaceId, actor, locations, own: dataScope === "own", zone };
+    const rows = await accountingWorkBasis(tx, scope, this.dependencies, kind, [...new Set(ids)]);
+    await current();
+    return new Map([...rows].map(([id, facts]) => [id, { scope, facts }]));
+  }
   /** 内部联查沿调用方原事务。facts/events 是当前已核版，先核 changedAfter，再按发生与登记时点选择口径。
    * lotCostBasis 标识原根成本，inheritedPayments 标识承接原款。跨父子追溯按原份额与现金编号核对。 */
   async operatingBasis(tx: Tx, tenantId: string, kind: "asset" | "lot", ids: readonly string[],
     observedAt: string): Promise<Map<string, OperatingBasis>> {
-    if (!tx || "$transaction" in tx) throw new BadRequestException("经营来源须沿调用方原事务读取");
-    if (kind !== "asset" && kind !== "lot" || !Array.isArray(ids) || ids.length > 100
-      || ids.some(id => !assetPeriodTarget.safeParse({ kind, id }).success))
-      throw new BadRequestException("一次最多核对一百个有效经营对象");
+    checkSourceBatch(tx, kind, ids);
     const cutoff = accountingCutoffAt(observedAt);
     const { workspaceId, actor, access, locations, dataScope, current, assertCurrent } = await this.context(tx, tenantId, { kind });
     const zone = await this.timeZone(tx, tenantId, workspaceId, false);

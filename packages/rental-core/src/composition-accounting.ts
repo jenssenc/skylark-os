@@ -564,7 +564,7 @@ export interface CompositionInvestmentSummary {
 /** 固定组合逐笔经营与资金归属核对行：说明原凭证份额如何拆分为组合已归属、可证明待归属与其他/独立经营，绝不补差造平。 */
 export interface CompositionAttributionRow {
   id: string;
-  sourceType: "order" | "receipt" | "work_order" | "depreciation" | "disposal";
+  sourceType: AssetPeriodEntry["source"];
   sourceId: string;
   sourceRevision: string;
   key: string;
@@ -897,7 +897,7 @@ export interface CompositionOperatingEvent {
   amount: number | null;
   currency: string | null;
   taxBasis: CompositionTaxBasis | null;
-  sourceType: "composition" | "order" | "receipt" | "work_order" | "depreciation" | "disposal" | "period_event" | "profile";
+  sourceType: "composition" | AssetPeriodEntry["source"] | "period_event" | "profile";
   sourceId: string;
   sourceRevision: string | null;
   evidenceStatus: CompositionEventEvidenceStatus;

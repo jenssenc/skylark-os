@@ -6,13 +6,14 @@ import { isDeepStrictEqual } from "node:util";
 import type { RentalCoreFactTransaction } from "./core-fact-storage";
 import type { RentalRuleConfig } from "./contracts";
 import { categoryAdoptionRuleStructureErrors } from "./category-adoption-rule-structure";
-import { effectiveTaxRule } from "./rule-defaults";
+import { effectiveTaxRule, inclusiveTaxAmount } from "./rule-defaults";
 import type { RentalAssetAccountingRepository } from "./postgres-asset-accounting";
-import type { accountingSources } from "./postgres-asset-accounting-sources";
+import type { accountingSources, AccountingWorkBasis } from "./postgres-asset-accounting-sources";
 import { accountingGapCodes } from "./asset-accounting-gaps";
+import { assetMonth } from "./asset-accounting-ledger";
 import { addAccountingMonths, periodInstant } from "./asset-depreciation";
 import { businessDayIndex, isValidTimeZone } from "./business-day";
-import { partnerLineAmounts } from "./partner-settlement-amounts";
+import { partnerLineAmounts, partnerSourceAmounts } from "./partner-settlement-amounts";
 import { assertAssetPaymentReferenceAvailable } from "./postgres-asset-exit-storage";
 import { requestFingerprint } from "./postgres-idempotency";
 import { rentCashTargetKey } from "./rent-cash-reconciliation";
@@ -23,11 +24,16 @@ import { invalidPartner, partnerConflict, partnerReturnLocation, type partnerHis
 
 type Facts = Awaited<ReturnType<typeof accountingSources>>;
 type Sources = PartnerSettlementLine["sources"];
+type RentSource = NonNullable<Sources[number]["rent"]>;
+type RentReduction = NonNullable<RentSource["reduction"]>;
+type OrderTax = { id: string; quoteId: string; rate: number; quoted: number; adjusted: number; quotedTax: number; adjustedTax: number };
+type FixedHandover = Pick<PartnerHandover, "exitId" | "exitRevision" | "quantity" | "handedOverAt" | "type" | "recordedAt" | "awaitingAcknowledgement">;
 type SettlementInput = PartnerInput<"reconcile" | "submit" | "dispute" | "resolve" | "confirm" | "pay" | "reverse_payment">;
 type History = Awaited<ReturnType<typeof partnerHistory>>;
 type Period = { zone: string; month: string; start: number; end: number; observedAt: string;
   confirmed: History["confirmed"]; signatures: Map<string, { recordedAt: string; revision: number }>;
-  accepted: History["accepted"]; breaks: Array<{ start: number; end: number }>; terminatedAt: number };
+  accepted: History["accepted"]; breaks: Array<{ start: number; end: number }>; versions: History["versions"];
+  termination?: Pick<History["timeline"][number], "recordedAt" | "revision">; terminatedAt: number };
 const day = (time: number, zone: string) => businessDayIndex(new Date(time).toISOString(), zone);
 const targetKey = ({ target }: Pick<PartnerReceipt, "target">) => JSON.stringify([target.kind, target.id]);
 
@@ -43,60 +49,166 @@ function agreementBreaks(versions: History["versions"]) {
 const uncovered = (period: Period, from: number, until: number) =>
   period.breaks.some(gap => from < gap.end && gap.start < until);
 
+/** 同一次读到的条款、签收和终止修订同时供对账与经营待核使用。 */
+function settlementPeriods(history: History, zone: string, now: Date) {
+  const signatures = new Map(history.timeline.flatMap(({ input, recordedAt, revision }) =>
+    input.action === "return" ? [[input.exitId, { recordedAt, revision }] as const] : []));
+  const termination = history.timeline.find(row => row.action === "terminate");
+  const terminatedAt = history.terminatedAt ? Date.parse(history.terminatedAt) : Infinity;
+  const breaks = agreementBreaks(history.versions);
+  return (month: string): Period => {
+    const start = Date.parse(periodInstant(month, zone));
+    const end = Math.min(now.getTime() + 1, Date.parse(periodInstant(addAccountingMonths(month, 1), zone)));
+    if (!(start < end)) throw new ConflictException("结算月份尚未开始");
+    return { zone, month, start, end, observedAt: now.toISOString(), accepted: history.accepted,
+      confirmed: history.confirmed, signatures, versions: history.versions, breaks, termination, terminatedAt };
+  };
+}
+
 /** 协议明确按实际占有的营业日计费。提前交回只按各原交接的数量减免，半开区间在零点结束不多计一天。 */
 function fixedCost(record: PartnerRecord, receipt: PartnerReceipt, period: Period, sources: Sources, gaps: Set<string>,
-  handovers: readonly PartnerHandover[]) {
+  handovers: readonly FixedHandover[]) {
   const { fee } = record.terms;
   if (fee.mode !== "fixed") throw invalidPartner();
   const from = Math.max(Date.parse(record.startAt), Date.parse(receipt.receivedAt), period.start);
-  const until = Math.min(Date.parse(record.endAt), period.end, period.terminatedAt);
+  const agreedUntil = Math.min(Date.parse(record.endAt), period.end);
+  const until = Math.min(agreedUntil, period.terminatedAt);
   const prior = period.confirmed.get(receipt.id)?.byMonth.get(period.month);
   if (from >= until && !prior) return;
-  const charge = (quantity: number, returned?: PartnerHandover) => {
+  const charge = (quantity: number, returned?: FixedHandover) => {
     const end = returned ? Math.min(until, Date.parse(returned.handedOverAt)) : until;
-    // 月初前已签退的份额不再计费或待验。首次确认后才补签的早退保留零天依据，供历次调整复核。
+    // 早退减免沿签收。没有约定早退减免时，双方正式终止仍会结束计费。
     const signature = returned && period.signatures.get(returned.exitId);
-    if (!quantity || from >= end && !(prior && signature && signature.revision > prior.firstConfirmedRevision)) return;
+    const termination = !returned && until < agreedUntil ? period.termination : undefined;
+    const release = signature ?? termination;
+    if (!quantity || from >= end && !(prior && release && release.revision > prior.firstConfirmedRevision)) return;
     if (!receipt.acceptedAt) gaps.add("inspection_pending");
     if (from < end && uncovered(period, from, end)) { gaps.add("basis_missing"); return; }
+    // 沿用可覆盖本段的原条款修订。延长后月期限不会把已核月份变成新的固定费来源。
+    const key = returned?.exitId ?? receipt.id;
+    const previous = prior?.sources.find(row => row.kind === "fixed" && row.key === key);
+    const covers = (version: History["versions"][number]) => Date.parse(version.terms.endAt) >= end;
+    const version = period.versions.find(row => String(row.revision) === previous?.revision && covers(row))
+      ?? period.versions.find(covers);
+    if (!version) throw invalidPartner();
     const days = from >= end ? 0 : day(end - 1, period.zone) - day(from, period.zone) + 1;
     const cents = Math.round(fee.dailyUnitFee * 100) * quantity * days;
     if (!Number.isSafeInteger(cents) || days < 0) throw new ConflictException("租入期间或日费金额超出可核范围");
-    sources.push({ kind: "fixed", sourceId: receipt.id, key: returned?.exitId ?? receipt.id,
-      revision: String(record.termsRevision), amount: cents / 100, occurredAt: new Date(from).toISOString(),
-      recordedAt: signature?.recordedAt ?? returned?.recordedAt ?? receipt.recordedAt,
-      fixed: { quantity, days, dailyUnitFee: fee.dailyUnitFee, exitId: returned?.exitId ?? null, exitRevision: returned?.exitRevision ?? null } });
+    sources.push({ kind: "fixed", sourceId: receipt.id, key,
+      revision: String(version.revision), amount: cents / 100, occurredAt: new Date(from).toISOString(),
+      recordedAt: release?.recordedAt ?? returned?.recordedAt ?? receipt.recordedAt,
+      fixed: { quantity, days, dailyUnitFee: fee.dailyUnitFee, exitId: returned?.exitId ?? null, exitRevision: returned?.exitRevision ?? null,
+        ...(termination && { terminationRevision: termination.revision }) } });
   };
   let units = receipt.quantity;
   if (fee.earlyReturnRelief) for (const returned of handovers) {
-    if (Date.parse(returned.handedOverAt) >= Math.min(period.end, Date.parse(record.endAt))) continue;
-    if (returned.awaitingAcknowledgement || returned.type !== "return_to_owner") gaps.add("handover_pending");
+    if (Date.parse(returned.handedOverAt) >= agreedUntil) continue;
+    // 其他授权处置没有供应方签退。只按正式终止依据结束这部分租入，缺依据时保留待核。
+    if (returned.type !== "return_to_owner") {
+      if (!period.termination) gaps.add("basis_missing");
+      continue;
+    }
+    if (returned.awaitingAcknowledgement) {
+      gaps.add("handover_pending");
+      continue;
+    }
     units -= returned.quantity;
     charge(returned.quantity, returned);
   }
   charge(units);
 }
 
+/** 固定费没有下游收款触发器。未对账的连续月份只留一个缺口，已确认月沿原签收重核，不提前记费用。 */
+export function pendingFixedCosts(record: PartnerRecord, history: History, zone: string, cutoff: number) {
+  const { fee } = record.terms;
+  if (fee.mode !== "fixed") return;
+  const period = settlementPeriods(history, zone, new Date(cutoff));
+  const terminatedAt = history.terminatedAt ? Date.parse(history.terminatedAt) : Infinity;
+  return (receipt: PartnerReceipt, facts: Facts) => {
+    const gaps: { month: string; throughMonth: string; recordedAt: string }[] = [];
+    const start = Math.max(Date.parse(record.startAt), Date.parse(receipt.receivedAt));
+    let end = Math.min(cutoff + 1, Date.parse(record.endAt), terminatedAt);
+    const signed = new Map(receipt.returns.map(row => [row.exitId, row]));
+    const exits = facts.handovers.map(row => {
+      const original = signed.get(row.exitId);
+      if (original && (row.type !== "return_to_owner" || row.revision !== original.exitRevision
+        || row.quantity !== original.quantity || Date.parse(row.handedOverAt) !== Date.parse(original.handedOverAt))) throw invalidPartner();
+      signed.delete(row.exitId);
+      return { ...row, exitRevision: row.revision, awaitingAcknowledgement: row.type === "return_to_owner" && !original };
+    });
+    if (signed.size) throw invalidPartner();
+    const lastExit = exits.at(-1);
+    if (fee.earlyReturnRelief && lastExit?.remainingQuantity === 0
+      && exits.every(row => row.type === "return_to_owner" && !row.awaitingAcknowledgement))
+      end = Math.min(end, Date.parse(lastExit.handedOverAt));
+    const first = assetMonth(new Date(start).toISOString(), zone);
+    const last = start < end ? assetMonth(new Date(end - 1).toISOString(), zone) : null;
+    let next = first;
+    const missingThrough = (throughMonth: string) => {
+      if (next <= throughMonth) gaps.push({ month: next, throughMonth, recordedAt: receipt.recordedAt });
+    };
+    const confirmed = history.confirmed.get(receipt.id)?.byMonth;
+    for (const [month, line] of [...(confirmed ?? [])].sort(([a], [b]) => a.localeCompare(b))) {
+      if (last && next < month && next <= last) missingThrough(month > last ? last : addAccountingMonths(month, -1));
+      next = addAccountingMonths(month, 1);
+      const previous = line.sources.filter(row => row.kind === "fixed");
+      const current: Sources = [], issues = new Set<string>();
+      fixedCost(record, receipt, period(month), current, issues, exits);
+      current.sort((a, b) => a.key.localeCompare(b.key));
+      if (issues.size || !sameSources(current, previous)) {
+        const recordedAt = current.reduce((latest, source) => source.recordedAt > latest ? source.recordedAt : latest, receipt.recordedAt);
+        gaps.push({ month, throughMonth: month, recordedAt });
+      }
+    }
+    if (last) missingThrough(last);
+    return gaps;
+  };
+}
+
 /** 报价和订单的原税率、税额及冻结规则必须相符。只有完整原规则整组缺省税项时才沿用计价域的缺省口径。 */
-async function untaxedOrders(tx: RentalCoreFactTransaction, actor: PartnerActor, ids: Set<string>, currency: string) {
-  const verified = new Set<string>();
+async function orderTaxes(tx: RentalCoreFactTransaction, actor: PartnerActor, ids: Set<string>, currency: string) {
+  const verified = new Map<string, OrderTax>();
   if (!ids.size) return verified;
-  const rows = await tx.$queryRaw<{ ids: string[]; rule: RentalRuleConfig }[]>(sql`
-    SELECT array_agg(o.id) AS ids, q."ruleSnapshot" AS rule FROM rental_orders o JOIN rental_quotes q
+  const rows = await tx.$queryRaw<{ orders: OrderTax[]; rule: RentalRuleConfig }[]>(sql`
+    SELECT q."ruleSnapshot" AS rule, jsonb_agg(jsonb_build_object(
+      'id',o.id,'quoteId',q.id,'rate',q."taxRate",'quoted',q."payableAmount",'adjusted',o."finalPayableAmount",
+      'quotedTax',q."taxAmount",'adjustedTax',o."taxAmount")) AS orders FROM rental_orders o JOIN rental_quotes q
     ON q."tenantId"=o."tenantId" AND q."workspaceId"=o."workspaceId" AND q.id=o."quoteId"
     WHERE o."tenantId"=${actor.tenantId} AND o."workspaceId"=${actor.workspaceId}
       AND o.id IN (SELECT jsonb_array_elements_text(CAST(${JSON.stringify([...ids])} AS JSONB)))
-      AND o.currency=${currency} AND q.currency=o.currency AND o."taxRate"=0 AND q."taxRate"=0 AND o."taxAmount"=0 AND q."taxAmount"=0
+      AND o.currency=${currency} AND q.currency=o.currency AND o."taxRate"=q."taxRate" AND o."payableAmount"=q."payableAmount"
       AND NOT o."legacyDepositUnverified" AND NOT q."legacyDepositUnverified"
       AND o."ruleVersion"=q."ruleVersion" AND btrim(q."ruleVersion")<>''
       AND o."ruleSnapshot"=q."ruleSnapshot" AND jsonb_typeof(q."ruleSnapshot")='object'
     GROUP BY q."ruleSnapshot"`);
-  for (const { rule, ids: matches } of rows) {
+  for (const { rule, orders } of rows) {
     if (rule.tax === null || rule.tax === undefined && categoryAdoptionRuleStructureErrors(rule).length) continue;
     const tax = effectiveTaxRule(rule);
-    if (tax.inclusive === true && tax.rate === 0) for (const id of matches) verified.add(id);
+    if (tax.inclusive !== true || !Number.isFinite(tax.rate) || tax.rate < 0 || tax.rate > 1) continue;
+    for (const original of orders) {
+      if (original.rate !== tax.rate || original.quotedTax !== inclusiveTaxAmount(original.quoted, tax.rate)
+        || original.adjustedTax !== inclusiveTaxAmount(original.adjusted, tax.rate)) continue;
+      verified.set(original.id, original);
+    }
   }
   return verified;
+}
+
+/** 价内税属于整张原报价或整笔核减。多目标、分笔到账或部分实退没有独立税额时保留待核。 */
+function wholeRentTax(tax: OrderTax, facts: Facts, service: Facts["rentPeriods"][number], row: Facts["entries"][number],
+  reduction: RentReduction | null | undefined): RentSource["tax"] {
+  const original = facts.soleRentQuotes.get(row.sourceId);
+  if (!original || original.quoteId !== tax.quoteId || service.feeAmount !== tax.quoted
+    || service.attributedAmount !== tax.quoted || tax.adjusted < 0 || tax.adjusted > tax.quoted) return;
+  const { quoteId, rate } = tax;
+  if (row.metric === "received" && row.amount === tax.quoted && original.collected === row.amount)
+    return { quoteId, rate, basis: "quote", includedTax: tax.quotedTax };
+  if (!reduction || reduction.amount !== sumMoney([tax.adjusted, -tax.quoted])) return;
+  if (row.metric === "received" && row.amount === tax.adjusted && original.collected === row.amount && !original.refunded)
+    return { quoteId, rate, basis: "adjusted", includedTax: tax.adjustedTax };
+  if (row.metric === "refunded" && row.amount === -reduction.amount && original.refunded === row.amount
+    && original.collected === tax.quoted)
+    return { quoteId, rate, basis: "reduction", includedTax: sumMoney([tax.quotedTax, -tax.adjustedTax]) };
 }
 
 /** 只解开 orderEntries 冻结的内部键。原费用行、原资金和分配修订各自保留，不拿付款时间替代租期。 */
@@ -104,6 +216,42 @@ function cashReference({ sourceId, key }: { sourceId: string; key: string }) {
   const [line, cashEventId] = JSON.parse(key) as string[];
   if (!line || !cashEventId) throw invalidPartner();
   return { line: JSON.stringify([sourceId, line]), cashEventId };
+}
+
+/** 人工归属撤销会从 ALC 有效分配中消失。只在原接收、原费用行和原分配都能勾回时释放该笔已确认份额。 */
+function withdrawnShare(facts: Facts, periods: ReturnType<typeof serviceScope>["periods"], source: Sources[number], cutoff: number) {
+  const { rent, sourceId, key } = source;
+  const proof = facts.rentWithdrawals.get(sourceId)?.get(key);
+  if (!proof || !rent || rent.tax || proof.metric !== source.kind || !(Date.parse(proof.recordedAt) <= cutoff)) return;
+  const { line, cashEventId } = cashReference(source);
+  const service = periods.get(line);
+  const originalAmount = rent.withdrawal?.originalAmount ?? source.amount;
+  const originalRecordedAt = rent.withdrawal?.originalRecordedAt ?? source.recordedAt;
+  if (!service?.slices.length || service.orderLineId !== rent.orderLineId || service.quoteLine !== rent.quoteLine
+    || service.confirmedAt !== rent.confirmedAt || service.feeAmount !== rent.feeAmount || service.attributedAmount !== rent.attributedAmount
+    || cashEventId !== rent.cashEventId || Date.parse(proof.occurredAt) !== Date.parse(source.occurredAt)
+    || Date.parse(proof.allocatedAt) !== Date.parse(source.revision) || !(originalAmount > 0 && originalAmount <= proof.amount)
+    || !(Date.parse(originalRecordedAt) <= Date.parse(proof.recordedAt))) return;
+  const withdrawal = { id: proof.id, allocationId: proof.allocationId, originalAmount, originalRecordedAt };
+  return { ...source, amount: 0, recordedAt: proof.recordedAt, rent: { ...rent, withdrawal } };
+}
+
+/** 提前交回核减挂原报价行，换货和续租各有独立目标。只合并同一原件的服务月切片。 */
+function rentReductions(facts: Facts, cutoff: number) {
+  const reductions = new Map<string, RentReduction | null>();
+  for (const row of facts.entries) {
+    if (row.source !== "order" || row.metric !== "rent" || row.amount >= 0 || !(Date.parse(row.recordedAt) <= cutoff)) continue;
+    const { sourceId, key, revision, recordedAt } = row;
+    const [kind, , quoteLine] = JSON.parse(key) as [string, string, number];
+    const line = JSON.stringify([sourceId, kind === "reduction" ? rentCashTargetKey({ quoteLine }) : key]);
+    const prior = reductions.get(line);
+    if (prior === null || prior && (prior.key !== key || prior.revision !== revision || prior.recordedAt !== recordedAt)) {
+      reductions.set(line, null);
+      continue;
+    }
+    reductions.set(line, { key, revision, recordedAt, amount: sumMoney([prior?.amount ?? 0, row.amount]) });
+  }
+  return reductions;
 }
 
 /** 归属只沿原服务交集。先收后用、退场后到账和跨期退款仍按各自真实资金发生月核对。 */
@@ -118,107 +266,168 @@ function serviceScope(record: PartnerRecord, receipt: PartnerReceipt, facts: Fac
   return { start, end, periods, outside };
 }
 
-/** 已确认后新增的实收、实退和企业原核销冲回不会自动改账。按接收、月份和原分配标记待核，
- * 同月多次确认只与最后一次的整月来源比较。这里不读取合作成本或任何客户身份字段。 */
-export function pendingPartnerCash(record: PartnerRecord, receipt: PartnerReceipt, facts: Facts, cutoff: number,
+function workExpenses(facts: AccountingWorkBasis | undefined, start: number, end: number) {
+  // 同一原工单的资本化与费用共用确认修订。全额转资本化后，仍可由它定位撤销扣项的登记月。
+  const costs = new Map<string, Facts["costs"][number]>();
+  for (const cost of facts?.costs ?? []) {
+    if (cost.kind !== "work_order") continue;
+    if (cost.classification === "expense" || !costs.has(cost.id)) costs.set(cost.id, cost);
+  }
+  function applicable(row: Facts["entries"][number]) {
+    const cost = costs.get(row.sourceId);
+    if (cost?.classification !== "expense" || String(cost.revision) !== row.revision) throw invalidPartner();
+    const from = Date.parse(cost.serviceFrom), until = Date.parse(cost.serviceTo);
+    // 旧工单在接收时刻截止不参与扣款。恰在接收时刻发生的一次性工单仍保留。
+    if (until < start || until === start && from < until || from >= end) return null;
+    return cost;
+  }
+  return { costs, applicable };
+}
+
+/** 后到的收退、核销冲回和允许扣除的工单更正只提示复核。仅与同一接收最后确认的月度来源比较。 */
+export function pendingPartnerSources(record: PartnerRecord, receipt: PartnerReceipt, facts: Facts, cutoff: number,
   confirmed: ReadonlyMap<string, PartnerSettlementLine> | undefined, terminatedAt: number) {
   const pending = new Map<string, string | null>();
-  if (record.terms.fee.mode !== "share" || Date.parse(receipt.recordedAt) > cutoff) return pending;
-  const { outside } = serviceScope(record, receipt, facts, terminatedAt);
+  const { fee } = record.terms;
+  if (fee.mode === "fixed" && fee.deduction === "none" || Date.parse(receipt.recordedAt) > cutoff) return pending;
+  const { outside, start, end, periods } = serviceScope(record, receipt, facts, terminatedAt);
+  const expenses = fee.deduction !== "none" ? workExpenses(facts, start, end) : undefined;
+  const reductions = fee.mode === "share" ? rentReductions(facts, cutoff) : undefined;
   const original = new Map<string, { month: string; source: Sources[number] }>();
   for (const [month, line] of confirmed ?? []) {
     for (const source of line.sources) {
-      if (source.kind === "work_order") continue;
+      if (source.kind === "fixed") continue;
       const key = JSON.stringify([month, source.kind, source.sourceId, source.key]);
       if (original.has(key)) throw invalidPartner();
       original.set(key, { month, source });
     }
   }
   for (const row of facts.entries) {
-    if (row.source !== "order" || row.metric !== "received" && row.metric !== "refunded" && row.metric !== "voided"
-      || Date.parse(row.recordedAt) > cutoff || Date.parse(row.occurredAt) > cutoff || outside(cashReference(row).line)) continue;
-    const key = JSON.stringify([row.month, row.metric, row.sourceId, row.key]);
+    if (Date.parse(row.recordedAt) > cutoff || Date.parse(row.occurredAt) > cutoff) continue;
+    let reduction: RentReduction | null | undefined;
+    if (row.source === "order" && reductions && ["received", "refunded", "voided"].includes(row.metric)) {
+      const { line } = cashReference(row);
+      if (outside(line)) continue;
+      reduction = reductions.get(line);
+    } else if (row.source !== "work_order" || row.metric !== "expense" || !expenses?.applicable(row)) continue;
+    const key = JSON.stringify([row.month, row.source === "work_order" ? row.source : row.metric, row.sourceId, row.key]);
     const before = original.get(key)?.source;
     original.delete(key);
-    if (before && sameSource(before, row)) continue;
-    const registered = Math.max(Date.parse(receipt.recordedAt), Date.parse(row.recordedAt));
+    if (row.metric !== "refunded" && !before?.rent?.reduction) reduction = undefined;
+    const tax = row.source === "work_order" ? facts.workExpenseTax.get(row.sourceId) : undefined;
+    const sameDeduction = row.source !== "work_order" || tax != null && (before?.workIncludedTax === tax
+      || before?.workIncludedTax === undefined && (tax === 0 || fee.deduction !== "basis"));
+    if (before && sameSource(before, row) && sameDeduction
+      && (!before.rent?.tax || facts.soleRentQuotes.get(row.sourceId)?.quoteId === before.rent.tax.quoteId)
+      && (!before.rent?.reduction || isDeepStrictEqual(before.rent.reduction, reduction))) continue;
+    const registered = Math.max(Date.parse(receipt.recordedAt), Date.parse(row.recordedAt),
+      reduction ? Date.parse(reduction.recordedAt) : -Infinity);
     const prior = pending.get(row.month);
     if (!prior || Date.parse(prior) < registered) pending.set(row.month, new Date(registered).toISOString());
   }
-  // 原归属已撤销但缺可证的更正登记时刻，保留原月份待核，不编造一条现金冲销。
-  for (const { month } of original.values()) if (!pending.has(month)) pending.set(month, null);
+  // 更正移走旧月份的扣项时，原月仍待调整。无法证明撤回时间的原款不补造冲销。
+  for (const { month, source } of original.values()) {
+    const withdrawn = source.rent && withdrawnShare(facts, periods, source, cutoff);
+    if (withdrawn && isDeepStrictEqual(source, withdrawn)) continue;
+    const changed = source.kind === "work_order" ? expenses?.costs.get(source.sourceId) : undefined;
+    const recordedAt = withdrawn?.recordedAt ?? (changed && changed.revision > Number(source.revision) ? changed.recordedAt : null);
+    if (!recordedAt || !(Date.parse(recordedAt) <= cutoff)) {
+      pending.set(month, null);
+      continue;
+    }
+    const prior = pending.get(month);
+    if (prior === undefined || prior !== null && Date.parse(prior) < Date.parse(recordedAt)) pending.set(month, recordedAt);
+  }
   return pending;
+}
+
+/** 成本修订可能改变服务月份。先释放先前多扣的月份，其他月份才能用同一目标的剩余份额。 */
+function deductedWork(period: Period, receiptId: string) {
+  const used = new Map<string, { current: number; other: number }>();
+  for (const [month, line] of period.confirmed.get(receiptId)?.byMonth ?? []) {
+    for (const row of line.sources) {
+      if (row.kind !== "work_order") continue;
+      const amounts = used.get(row.sourceId) ?? { current: 0, other: 0 };
+      if (month === period.month) amounts.current = row.amount;
+      else amounts.other = sumMoney([amounts.other, row.amount]);
+      used.set(row.sourceId, amounts);
+    }
+  }
+  return used;
 }
 
 /** 原费用与实际退款各有自己的时点。单件或批次已在 ALC 分好，按原单及费用行核累计，
  * 同一行的核减不能在下个月再次全额使用。原核销冲回沿原核销，不占用退款依据。 */
 function rentEvidence(facts: Facts, period: Period, receiptId: string) {
-  const received = new Set<string>(), refundBalance = new Map<string, number>();
+  const received = new Set<string>(), refundUsage = new Map<string, number>();
   const cutoff = Date.parse(period.observedAt);
   const refunds = new Map<string, { line: string; actual: number; confirmed: number }>();
-  const reserve = (month: string, line: string, amount: number, kind: "actual" | "confirmed") => {
-    const key = JSON.stringify([month, line]);
+  const reserve = (month: string, source: Pick<Sources[number], "sourceId" | "key" | "amount">, kind: "actual" | "confirmed") => {
+    const { line, cashEventId } = cashReference(source);
+    // 同月同费用行可能换过退款凭证。只有同一原实退的分配和已确认份额能合并占用。
+    const key = JSON.stringify([month, line, cashEventId]);
     const row = refunds.get(key) ?? { line, actual: 0, confirmed: 0 };
-    row[kind] = sumMoney([row[kind], amount]);
+    row[kind] = sumMoney([row[kind], source.amount]);
     refunds.set(key, row);
   };
   for (const row of facts.entries) {
     if (row.source !== "order" || !(Date.parse(row.recordedAt) <= cutoff)) continue;
-    if (row.metric === "rent" && row.amount < 0) {
-      // 提前归还核减仍指向原报价行。换货、续租负数有独立的现金目标，不能抵用其他费用行。
-      const [kind, , quoteLine] = JSON.parse(row.key) as [string, string, number];
-      const line = kind === "reduction" ? rentCashTargetKey({ quoteLine }) : row.key;
-      const key = JSON.stringify([row.sourceId, line]);
-      refundBalance.set(key, sumMoney([refundBalance.get(key) ?? 0, -row.amount]));
-    } else if (row.metric === "received" || row.metric === "refunded") {
-      const key = cashReference(row).line;
-      if (row.metric === "received") received.add(key);
-      else if (Date.parse(row.occurredAt) < period.end) reserve(row.month, key, row.amount, "actual");
-    }
+    if (row.metric === "received") received.add(cashReference(row).line);
+    if (row.metric === "refunded" && Date.parse(row.occurredAt) < period.end) reserve(row.month, row, "actual");
   }
   // 补办早月时保留后月已用的核减。其他月份改归属后，原结算未更正前不得重复占用这份额度。
   // 本月用新原件替换上版，各月仍在原账的同笔退款只占一次。
   for (const [month, line] of period.confirmed.get(receiptId)?.byMonth ?? []) {
     if (month === period.month) continue;
-    for (const row of line.sources) if (row.kind === "refunded") reserve(month, cashReference(row).line, row.amount, "confirmed");
+    for (const row of line.sources) if (row.kind === "refunded") reserve(month, row, "confirmed");
   }
   for (const { line, actual, confirmed } of refunds.values())
-    refundBalance.set(line, sumMoney([refundBalance.get(line) ?? 0, -Math.max(actual, confirmed)]));
-  return { received, refundBalance };
+    refundUsage.set(line, sumMoney([refundUsage.get(line) ?? 0, Math.max(actual, confirmed)]));
+  return { received, refundUsage, reductions: rentReductions(facts, cutoff) };
 }
 
-function settlementLine(record: PartnerRecord, receipt: PartnerReceipt, facts: Facts | undefined, period: Period,
-  untaxed: ReadonlySet<string>, handovers: readonly PartnerHandover[]): PartnerSettlementLine {
+function settlementLine(record: PartnerRecord, receipt: PartnerReceipt, basis: Facts | AccountingWorkBasis | undefined, period: Period,
+  taxes: ReadonlyMap<string, OrderTax>, handovers: readonly PartnerHandover[]): PartnerSettlementLine {
   const { fee } = record.terms;
   const { start, end, month, observedAt } = period;
   const sources: Sources = [], gaps = new Set<string>();
-  const { start: lifetimeStart, end: lifetimeEnd, periods, outside } = serviceScope(record, receipt, facts, period.terminatedAt);
-  if (!facts && (fee.mode !== "fixed" || fee.deduction !== "none")) throw invalidPartner();
-  if (facts && (facts.currency !== record.terms.currency || facts.owner !== "external" || facts.quantity !== receipt.quantity
-    || facts.itemGroupId !== record.itemGroupId || facts.restructuredAt
-    || !partnerReturnLocation(record.terms, facts.locationId))) gaps.add("source_changed");
+  const facts = basis && "rentPeriods" in basis ? basis : undefined;
+  if (fee.mode === "share" && !facts || fee.deduction !== "none" && !basis) throw invalidPartner();
+  if (basis && (basis.currency !== record.terms.currency || basis.owner !== "external" || basis.quantity !== receipt.quantity
+    || basis.itemGroupId !== record.itemGroupId || basis.restructuredAt
+    || !partnerReturnLocation(record.terms, basis.locationId))) gaps.add("source_changed");
+  const lastExit = handovers.find(row => row.remainingQuantity === 0);
+  const serviceEnd = lastExit ? Math.min(period.terminatedAt, Date.parse(lastExit.handedOverAt)) : period.terminatedAt;
+  const { start: lifetimeStart, end: lifetimeEnd, periods, outside } = serviceScope(record, receipt, facts, serviceEnd);
   for (const code of facts ? accountingGapCodes(facts, start, end, observedAt) : []) {
-    if (fee.mode === "share" && (code.startsWith("cash_") || ["line_unconfirmed", "period_unverified", "original_conflict",
-      "original_missing", "fee_unlinked", "lot_order_unlinked", "lot_history_pending"].includes(code))) gaps.add(code);
-    if (fee.deduction !== "none" && ["work_cost_pending", "lot_work_unlinked"].includes(code)) gaps.add(code);
+    if (code.startsWith("cash_") || ["line_unconfirmed", "period_unverified", "original_conflict",
+      "original_missing", "fee_unlinked", "lot_order_unlinked", "lot_history_pending"].includes(code)) gaps.add(code);
+  }
+  // 工单只在上游实物占有期内产生可扣项。客户先付或晚退仍按原收退月核对。
+  if (fee.deduction !== "none" && basis && start < lifetimeEnd && end > lifetimeStart) {
+    for (const code of accountingGapCodes(basis, Math.max(start, lifetimeStart), Math.min(end, lifetimeEnd), observedAt))
+      if (code === "work_cost_pending" || code === "lot_work_unlinked") gaps.add(code);
   }
   if (fee.mode === "fixed") fixedCost(record, receipt, period, sources, gaps, handovers);
-  const expenses = new Map(facts?.costs.filter(cost => cost.kind === "work_order" && cost.classification === "expense")
-    .map(cost => [cost.id, cost]));
+  const expenses = fee.deduction !== "none" ? workExpenses(basis, lifetimeStart, lifetimeEnd) : undefined;
+  const deducted = expenses && deductedWork(period, receipt.id);
   const evidence = fee.mode === "share" && facts ? rentEvidence(facts, period, receipt.id) : null;
   const positiveRent = new Set<string>();
-  for (const row of facts?.entries ?? []) {
+  for (const row of basis?.entries ?? []) {
     if (row.month !== month || Date.parse(row.occurredAt) >= end) continue;
     const { sourceId, key, revision, amount, occurredAt, recordedAt } = row;
-    if (row.source === "work_order" && row.metric === "expense" && fee.deduction !== "none") {
-      const cost = expenses.get(sourceId);
-      if (!cost || String(cost.revision) !== revision) throw invalidPartner();
+    if (row.source === "work_order" && row.metric === "expense" && expenses) {
+      const cost = expenses.applicable(row);
+      if (!cost) continue;
       const from = Date.parse(cost.serviceFrom), until = Date.parse(cost.serviceTo);
-      // 区间截止落在接收时刻的旧工单不扣。恰在接收时刻发生的一次性工单仍保留。
-      if (until < lifetimeStart || until === lifetimeStart && from < until || from >= lifetimeEnd) continue;
+      const prior = deducted?.get(sourceId);
       if (!(lifetimeStart <= from && from <= until && until <= lifetimeEnd && Date.parse(recordedAt) <= Date.parse(observedAt))
-        || uncovered(period, from, Math.max(from + 1, until))) gaps.add("deduction_period_unverified");
-      else sources.push({ kind: "work_order", sourceId, key, revision, amount, occurredAt, recordedAt });
+        || uncovered(period, from, Math.max(from + 1, until))
+        || prior && amount >= prior.current && sumMoney([prior.other, amount]) > cost.amount) gaps.add("deduction_period_unverified");
+      const workIncludedTax = basis?.workExpenseTax.get(sourceId) ?? null;
+      if (workIncludedTax === null) gaps.add("deduction_tax_unverified");
+      sources.push({ kind: "work_order", sourceId, key, revision, amount, occurredAt, recordedAt,
+        ...(workIncludedTax !== null && { workIncludedTax }) });
     }
     if (!evidence || row.source !== "order") continue;
     if (row.metric === "rent" && row.amount > 0) {
@@ -241,27 +450,42 @@ function settlementLine(record: PartnerRecord, receipt: PartnerReceipt, facts: F
         && until <= Math.min(lifetimeEnd, Date.parse(service.until))) || uncovered(period, from, until);
     })) gaps.add("rent_period_unverified");
     if (!(Date.parse(recordedAt) <= Date.parse(observedAt))) gaps.add("cash_unverified");
+    const orderTax = taxes.get(sourceId);
+    const deduction = evidence.reductions.get(original);
+    const tax = orderTax?.rate && facts ? wholeRentTax(orderTax, facts, service, row, deduction) : undefined;
+    if (orderTax?.rate !== 0 && !tax) gaps.add("tax_unassigned");
+    const reduction = row.metric === "refunded" || tax?.basis === "adjusted" ? deduction : undefined;
     if (row.metric === "refunded") {
-      const balance = evidence.refundBalance.get(original);
-      if (balance === undefined || balance < 0) gaps.add("cash_unverified");
+      const used = evidence.refundUsage.get(original);
+      if (!reduction || used === undefined || used > -reduction.amount) gaps.add("cash_unverified");
     }
-    if (!untaxed.has(sourceId)) gaps.add("tax_unassigned");
     const { orderLineId, quoteLine, feeAmount, attributedAmount, confirmedAt } = service;
     sources.push({ kind: row.metric, sourceId, key, revision, amount, occurredAt, recordedAt,
-      rent: { orderLineId, quoteLine, feeAmount, attributedAmount, confirmedAt, cashEventId } });
+      rent: { orderLineId, quoteLine, feeAmount, attributedAmount, confirmedAt, cashEventId,
+        ...(tax && { tax }), ...(reduction && { reduction }) } });
+  }
+  const history = period.confirmed.get(receipt.id);
+  const previous = history?.byMonth.get(month);
+  if (facts && evidence && previous) {
+    const current = new Set(sources.map(row => JSON.stringify([row.kind, row.sourceId, row.key])));
+    for (const row of previous.sources) {
+      if (row.kind === "work_order" || current.has(JSON.stringify([row.kind, row.sourceId, row.key]))) continue;
+      const withdrawn = withdrawnShare(facts, periods, row, Date.parse(observedAt));
+      if (withdrawn) sources.push(withdrawn);
+      else gaps.add("cash_unverified");
+    }
   }
   sources.sort((a, b) => a.sourceId.localeCompare(b.sourceId) || a.key.localeCompare(b.key) || a.kind.localeCompare(b.kind));
-  const revenue = sources.filter(row => row.kind !== "work_order");
+  const totals = partnerSourceAmounts(fee, sources);
+  if (!totals) throw invalidPartner();
   // 已核预收、晚到账都只在资金发生月参与一次分成。跨月服务行不能再把同一原款标成缺失。
-  if (evidence && !revenue.length && [...positiveRent].some(key => !evidence.received.has(key))) gaps.add("cash_unverified");
-  const base = gaps.size || !revenue.length ? null : sumMoney(revenue.map(row =>
-    row.kind === "refunded" || row.kind === "voided" ? -row.amount : row.amount));
-  const deductionPending = gaps.has("work_cost_pending") || gaps.has("lot_work_unlinked") || gaps.has("deduction_period_unverified");
-  const deductions = fee.deduction === "none" || deductionPending ? null
-    : sumMoney(sources.filter(row => row.kind === "work_order").map(row => row.amount));
-  const history = period.confirmed.get(receipt.id);
+  if (evidence && totals.base === null && [...positiveRent].some(key => !evidence.received.has(key))) gaps.add("cash_unverified");
+  const base = gaps.size ? null : totals.base;
+  const deductionPending = gaps.has("work_cost_pending") || gaps.has("lot_work_unlinked")
+    || gaps.has("deduction_period_unverified") || gaps.has("deduction_tax_unverified");
+  const deductions = deductionPending ? null : totals.deductions;
   const amounts = partnerLineAmounts(fee, history, month, base, deductions);
-  if (amounts.payable === null && (history?.byMonth.has(month) || !revenue.length && sources.length)) gaps.add("basis_missing");
+  if (amounts.payable === null && (history?.byMonth.has(month) || totals.base === null && sources.length)) gaps.add("basis_missing");
   return { receiptId: receipt.id, target: receipt.target, quantity: receipt.quantity, sources, base, deductions,
     ...amounts, gaps: [...gaps].sort() };
 }
@@ -270,7 +494,7 @@ function settlementLine(record: PartnerRecord, receipt: PartnerReceipt, facts: F
 export async function partnerBases<Tx extends RentalCoreFactTransaction>(tx: Tx, accounting: RentalAssetAccountingRepository<Tx>,
   actor: PartnerActor, record: PartnerRecord, at: Date) {
   if (!actor.seeSettlement) throw new ForbiddenException("合作对账需财务读取权限");
-  const all = new Map<string, Facts>();
+  const all = new Map<string, Facts | AccountingWorkBasis>();
   // 纯日租费只用已核的原接收、实际交接和营业日。没有下游订单甚至没有下游成交权限也能对账。
   if (record.terms.fee.mode === "fixed" && record.terms.fee.deduction === "none") {
     const settings = await tx.$queryRaw<{ zone: string }[]>(sql`SELECT settings #>> '{calendar,timeZone}' AS zone
@@ -280,12 +504,15 @@ export async function partnerBases<Tx extends RentalCoreFactTransaction>(tx: Tx,
       throw new ConflictException("原固定费时区或结算模式已变化");
     return { all, zone: settings[0].zone };
   }
-  if (!actor.has("rental-os:order:view")) throw new ForbiddenException("合作分摊需要原交易读取权限");
+  const share = record.terms.fee.mode === "share";
+  if (share && !actor.has("rental-os:order:view")) throw new ForbiddenException("合作分摊需要原交易读取权限");
   let zone = "";
   for (const kind of ["asset", "lot"] as const) {
     const ids = record.receipts.filter(receipt => receipt.target.kind === kind).map(receipt => receipt.target.id);
     for (let index = 0; index < ids.length; index += 100) {
-      const batch = await accounting.operatingBasis(tx, actor.tenantId, kind, ids.slice(index, index + 100), at.toISOString());
+      const selected = ids.slice(index, index + 100);
+      const batch = share ? await accounting.operatingBasis(tx, actor.tenantId, kind, selected, at.toISOString())
+        : await accounting.leaseWorkBasis(tx, actor.tenantId, kind, selected);
       for (const [id, source] of batch) {
         if (source.scope.workspaceId !== actor.workspaceId || source.scope.actor !== actor.userId || zone && source.scope.zone !== zone)
           throw invalidPartner();
@@ -294,7 +521,7 @@ export async function partnerBases<Tx extends RentalCoreFactTransaction>(tx: Tx,
       }
     }
   }
-  if (record.receipts.length !== all.size) throw invalidPartner();
+  if (record.receipts.length !== all.size || record.settlements.some(bill => bill.zone !== zone)) throw invalidPartner();
   // 撤权、原件移除或门店变化不能经旧结算快照绕过。
   for (const settlement of record.settlements) for (const line of settlement.lines) {
     const facts = all.get(targetKey(line));
@@ -307,35 +534,53 @@ export async function partnerBases<Tx extends RentalCoreFactTransaction>(tx: Tx,
 
 export async function partnerPreview<Tx extends RentalCoreFactTransaction>(tx: Tx, accounting: RentalAssetAccountingRepository<Tx>,
   actor: PartnerActor, record: PartnerRecord, month: string, now: Date, handovers: readonly PartnerHandover[], history: History): Promise<PartnerPreview> {
+  const { preview } = await settlementBasis(tx, accounting, actor, record, month, now, handovers, history);
+  return preview;
+}
+
+async function settlementBasis<Tx extends RentalCoreFactTransaction>(tx: Tx, accounting: RentalAssetAccountingRepository<Tx>,
+  actor: PartnerActor, record: PartnerRecord, month: string, now: Date, handovers: readonly PartnerHandover[], history: History) {
   if (!record.activatedAt || !record.receipts.length) throw new ConflictException("合作协议尚无实际接收依据");
   const { all, zone } = await partnerBases(tx, accounting, actor, record, now);
-  const start = Date.parse(periodInstant(month, zone));
-  const end = Math.min(now.getTime() + 1, Date.parse(periodInstant(addAccountingMonths(month, 1), zone)));
-  if (!(start < end)) throw new ConflictException("结算月份尚未开始");
+  const period = settlementPeriods(history, zone, now)(month);
   const ids = new Set<string>();
   if (record.terms.fee.mode === "share") for (const facts of all.values()) for (const row of facts.entries)
     if (row.month === month && row.source === "order") ids.add(row.sourceId);
   const currency = record.terms.currency;
-  const untaxed = await untaxedOrders(tx, actor, ids, currency);
-  const period: Period = { zone, month, start, end, observedAt: now.toISOString(), accepted: history.accepted,
-    confirmed: history.confirmed, signatures: new Map(history.timeline.flatMap(({ input, recordedAt, revision }) =>
-      input.action === "return" ? [[input.exitId, { recordedAt, revision }] as const] : [])),
-    breaks: agreementBreaks(history.versions), terminatedAt: history.terminatedAt ? Date.parse(history.terminatedAt) : Infinity };
+  const taxes = await orderTaxes(tx, actor, ids, currency);
   const exits = new Map<string, PartnerHandover[]>();
   for (const exit of handovers) {
     const rows = exits.get(exit.receiptId) ?? [];
     rows.push(exit);
     exits.set(exit.receiptId, rows);
   }
-  const lines = record.receipts.map(receipt => settlementLine(record, receipt, all.get(targetKey(receipt)), period, untaxed,
-    exits.get(receipt.id) ?? []))
-    .filter(line => line.sources.length || line.gaps.length || line.previouslyConfirmed);
+  const rows = record.receipts.map(receipt => settlementLine(record, receipt, all.get(targetKey(receipt)), period, taxes,
+    exits.get(receipt.id) ?? []));
+  const lines = rows.filter(line => line.sources.length || line.gaps.length || line.previouslyConfirmed);
   const difference = !lines.length || lines.some(line => line.difference === null) ? null : sumMoney(lines.map(row => row.difference!));
   const result = { month, currency, zone, termsRevision: record.termsRevision, lines, difference };
+  const revisions = new Map([...all].map(([id, facts]) => [id, "rentPeriods" in facts
+    ? [id, facts.revisions.filter(version => version !== facts.partnerCosts?.version), facts.rentPeriods]
+    : [id, facts.revisions]] as const));
   const previewToken = requestFingerprint({ id: record.id, termsRevision: record.termsRevision, result,
-    revisions: [...all].map(([id, facts]) => [id, facts.revisions.filter(version => version !== facts.partnerCosts?.version), facts.rentPeriods]) });
+    revisions: [...revisions.values()] });
   const hasChanges = lines.some(line => !unchangedLine(line, history.confirmed.get(line.receiptId)?.byMonth.get(month)));
-  return { ...result, previewToken, hasChanges };
+  // 连同本月暂时无金额的接收一起冻结，避免争议期间漏掉新增费用。整单令牌继续沿用原口径。
+  const receiptVersions = record.terms.splitDisputed && rows.length > 1
+    ? Object.fromEntries(rows.map(row => [row.receiptId, requestFingerprint([row, revisions.get(targetKey(row))])]))
+    : undefined;
+  return { preview: { ...result, previewToken, hasChanges }, receiptVersions };
+}
+
+/** 重读所有获权原件后，仅允许明确冻结的接收发生变化。原版没有分行证据时必须重新对账。 */
+function unchangedOutsideDispute(bill: PartnerRecord["settlements"][number], preview: PartnerPreview,
+  current: Record<string, string> | undefined) {
+  const before = bill.receiptVersions;
+  if (!before || !current || bill.termsRevision !== preview.termsRevision || bill.zone !== preview.zone
+    || bill.currency !== preview.currency || Object.keys(before).length !== Object.keys(current).length) return false;
+  const frozen = new Set(bill.lines.filter(line => line.disputed).map(line => line.receiptId));
+  if (!frozen.size || frozen.size === bill.lines.length) return false;
+  return Object.entries(current).every(([id, version]) => Object.hasOwn(before, id) && (frozen.has(id) || before[id] === version));
 }
 
 function sameSource(prior: Sources[number], row: Pick<Sources[number], "amount" | "revision" | "occurredAt" | "recordedAt">) {
@@ -345,25 +590,37 @@ function sameSource(prior: Sources[number], row: Pick<Sources[number], "amount" 
 
 /** 比例为零或分摊尾差可让真实新增收退的应付差额为零。按原接收的当月来源判断是否重复确认。 */
 function unchangedLine(line: PartnerSettlementLine, previous: PartnerSettlementLine | undefined) {
-  if (!previous || line.difference !== 0 || previous.base !== line.base || previous.deductions !== line.deductions
-    || previous.sources.length !== line.sources.length) return false;
-  return line.sources.every((row, index) => {
-    const prior = previous.sources[index];
+  return !!previous && line.difference === 0 && previous.base === line.base && previous.deductions === line.deductions
+    && sameSources(line.sources, previous.sources);
+}
+
+function sameSources(current: Sources, previous: Sources) {
+  return current.length === previous.length && current.every((row, index) => {
+    const prior = previous[index];
     return row.kind === prior.kind && row.sourceId === prior.sourceId && row.key === prior.key && sameSource(prior, row)
-      && (!prior.rent || isDeepStrictEqual(row.rent, prior.rent)) && (!prior.fixed || isDeepStrictEqual(row.fixed, prior.fixed));
+      && (prior.workIncludedTax === undefined || row.workIncludedTax === prior.workIncludedTax)
+      && (!prior.rent || sameRentSource(prior.rent, row.rent)) && (!prior.fixed || isDeepStrictEqual(row.fixed, prior.fixed));
   });
+}
+
+function sameRentSource(prior: RentSource, current: RentSource | undefined) {
+  if (!current || prior.reduction) return isDeepStrictEqual(prior, current);
+  // 旧结算没有冻结核减明细。仅增加说明字段不能要求重复确认旧款。
+  const { reduction: _reduction, ...original } = current;
+  return isDeepStrictEqual(prior, original);
 }
 
 export async function partnerSettle<Tx extends RentalCoreFactTransaction>(tx: Tx, accounting: RentalAssetAccountingRepository<Tx>,
   actor: PartnerActor, record: PartnerRecord, input: SettlementInput, eventId: string, now: Date, handovers: readonly PartnerHandover[], history: History) {
   if (input.action === "reconcile") {
-    const { hasChanges, ...preview } = await partnerPreview(tx, accounting, actor, record, input.month, now, handovers, history);
+    const { preview: { hasChanges, ...preview }, receiptVersions } = await settlementBasis(tx, accounting, actor, record, input.month, now, handovers, history);
     if (preview.previewToken !== input.previewToken || !preview.lines.length) throw partnerConflict();
     const old = record.settlements.filter(row => row.month === input.month && row.status !== "superseded");
     if (old.some(row => row.lines.some(line => line.disputed))) throw new ConflictException("请先沿原结算行解决争议");
     if (!hasChanges) throw new ConflictException("该月已确认，当前没有新的合作款来源或差额");
     for (const row of old) if (row.status !== "confirmed") row.status = "superseded";
     record.settlements.push({ ...preview, id: eventId, status: "reconciling", confirmedAt: null, accountRevision: null,
+      ...(receiptVersions && { receiptVersions }),
       lines: preview.lines.map(row => ({ ...row, id: randomUUID(), disputed: false, confirmed: false })),
       payments: [], paymentStatus: null, paid: null, outstanding: null });
     return;
@@ -372,14 +629,23 @@ export async function partnerSettle<Tx extends RentalCoreFactTransaction>(tx: Tx
   if (!bill || bill.status === "superseded") throw new NotFoundException("未找到可办理的原结算单");
   if (input.action === "confirm" || input.action === "submit") {
     if (bill.status !== (input.action === "submit" ? "reconciling" : "submitted")) throw partnerConflict();
-    const preview = await partnerPreview(tx, accounting, actor, record, bill.month, now, handovers, history);
-    if (preview.previewToken !== bill.previewToken) throw new ConflictException("原费用、退款或资产依据已变化，请重新对账");
+    const { preview, receiptVersions } = await settlementBasis(tx, accounting, actor, record, bill.month, now, handovers, history);
+    if (preview.previewToken !== bill.previewToken && !unchangedOutsideDispute(bill, preview, receiptVersions))
+      throw new ConflictException("原费用、退款或资产依据已变化，请重新对账");
+    // 追加单对账后，原已确认行也可能刚被登记争议。不能借新单继续确认同一接收的差额。
+    const eligible = bill.lines.filter(line => !line.disputed);
+    const participating = new Set(eligible.map(line => line.receiptId));
+    if (record.settlements.some(old => old.status === "confirmed" && old.month === bill.month && old.lines.some(line =>
+      line.disputed && (!record.terms.splitDisputed || participating.has(line.receiptId)))))
+      throw new ConflictException("请先沿原结算行解决争议");
     if (input.action === "submit") { bill.status = "submitted"; return; }
     const account = record.accounts.at(-1);
-    const eligible = bill.lines.filter(line => !line.disputed);
+    // 仅显式冻结的行可在约定分拆时留待后续处理。缺证但未冻结的行不能被自动跳过。
     if (!eligible.length || eligible.length !== bill.lines.length && !record.terms.splitDisputed
-      || bill.lines.some(line => line.gaps.length || line.difference === null))
+      || eligible.some(line => line.gaps.length || line.difference === null || line.payable === null))
       throw new ConflictException("尚有未归集来源或未解争议，当前协议不能确认这些行");
+    if (eligible.every(line => unchangedLine(line, history.confirmed.get(line.receiptId)?.byMonth.get(bill.month))))
+      throw new ConflictException("未冻结的行均已确认，请核对原结算及争议行");
     const total = sumMoney(eligible.map(line => line.difference!));
     for (const line of eligible) line.confirmed = true;
     bill.status = "confirmed";

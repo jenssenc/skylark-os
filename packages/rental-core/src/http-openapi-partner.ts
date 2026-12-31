@@ -65,12 +65,19 @@ const receiptFields = { ...receive, replacesAgreement: nullable(replacesAgreemen
   returns: arrayOf(obj({ ...handover, locationId: id, handedOverAt: at, evidenceReference })) } satisfies Record<keyof PartnerReceipt, SchemaObject>;
 const receipt = objectOf(receiptFields, Object.keys(receiptFields).filter(key => key !== "replacesAgreement"), false);
 const sourceFields = { kind: values("received", "refunded", "voided", "fixed", "work_order"), sourceId: id, key: { type: "string" },
-  revision: { type: "string" }, amount, occurredAt: at, recordedAt: at,
-  rent: obj({ orderLineId: id, quoteLine: { ...count, minimum: 1 }, feeAmount: amount, attributedAmount: amount,
-    confirmedAt: at, cashEventId: id }),
-  fixed: obj({ quantity, days: count, dailyUnitFee: money, exitId: nullable(uuid), exitRevision: nullable(revision) })
+  revision: { type: "string" }, amount, occurredAt: at, recordedAt: at, workIncludedTax: { ...amount, minimum: 0 },
+  rent: objectOf({ orderLineId: id, quoteLine: { ...count, minimum: 1 }, feeAmount: amount, attributedAmount: amount,
+    confirmedAt: at, cashEventId: id,
+    tax: obj({ basis: values("quote", "adjusted", "reduction"), quoteId: id, rate: { type: "number", minimum: 0, maximum: 1 },
+      includedTax: { ...amount, minimum: 0 } }),
+    withdrawal: obj({ id, allocationId: id, originalAmount: { ...amount, minimum: 0.01 }, originalRecordedAt: at }),
+    reduction: obj({ key: { type: "string" }, revision: { type: "string" },
+      amount: { ...amount, maximum: -0.01 }, recordedAt: at }) },
+    ["orderLineId", "quoteLine", "feeAmount", "attributedAmount", "confirmedAt", "cashEventId"], false),
+  fixed: objectOf({ quantity, days: count, dailyUnitFee: money, exitId: nullable(uuid), exitRevision: nullable(revision),
+    terminationRevision: revision }, ["quantity", "days", "dailyUnitFee", "exitId", "exitRevision"], false)
 } satisfies Record<keyof PartnerSettlementSource, SchemaObject>;
-const source = objectOf(sourceFields, Object.keys(sourceFields).filter(key => key !== "rent" && key !== "fixed"), false);
+const source = objectOf(sourceFields, ["kind", "sourceId", "key", "revision", "amount", "occurredAt", "recordedAt"], false);
 const line = { receiptId: uuid, target, quantity, base: nullable(amount), deductions: nullable(amount), payable: nullable(amount),
   previouslyConfirmed: amount, difference: nullable(amount), gaps: arrayOf({ type: "string" }), sources: arrayOf(source),
   share: obj({ rateBps: { ...count, maximum: 10000 }, basisBefore: amount, basisAfter: amount, deductionChange: amount })
@@ -119,7 +126,9 @@ export const PARTNER_SCHEMAS: Record<string, SchemaObject> = {
       quantity, remainingQuantity: count, handedOverAt: at, recordedAt: at, sourceLocationId: id, locationId: id, awaitingAcknowledgement: bool })),
     ownershipChanges: nullable(arrayOf(obj({ ...ownershipChange, revision, recordedAt: at }))),
     settlements: nullable(arrayOf(settlement)), accounts: nullable(arrayOf(obj({ ...account, revision, evidenceReference }))),
-    history: arrayOf(obj({ revision, action, recordedAt: at, recordedBy: id, reason, evidenceReference })),
+    history: arrayOf(objectOf({ revision, action, recordedAt: at, recordedBy: id, reason, evidenceReference,
+      ...dispute, paymentId: uuid } satisfies Record<keyof PartnerAgreement["history"][number], SchemaObject>,
+      ["revision", "action", "recordedAt", "recordedBy", "reason", "evidenceReference"], false)),
     conflicts
   } satisfies Record<keyof PartnerAgreement, SchemaObject>)
 };

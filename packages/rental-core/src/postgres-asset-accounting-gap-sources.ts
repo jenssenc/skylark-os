@@ -254,12 +254,13 @@ export async function orderDeliveryGapEvidence(tx: RentalCoreFactTransaction, sc
 
 /** 同池未映射的原件只列缺口。已核实的养护工单只交给对应批次，不能在其他批次继续列为未归属。 */
 export async function poolGapSources(tx: RentalCoreFactTransaction, scope: Scope, value: readonly GapPool[],
-  workByLot: Map<string, LotWorkOrigin[]> | false) {
+  workByLot: Map<string, LotWorkOrigin[]> | false, includeDeliveries = true) {
   const pools = [...new Map(value.map(pool => [gapPoolKey(pool), pool])).values()];
   const result = new Map<string, AccountingGapSource[]>();
   if (!pools.length) return result;
   const evidence = new Map(pools.map(pool => [gapPoolKey(pool), { orders: [] as AccountingGapEvidence[], works: [] as AccountingGapEvidence[] }]));
-  for (const { row, value } of await deliveryRows(tx, scope, { pools })) {
+  const deliveries = includeDeliveries ? await deliveryRows(tx, scope, { pools }) : [];
+  for (const { row, value } of deliveries) {
     const pool = evidence.get(gapPoolKey(row));
     if (!pool) throw new ServiceUnavailableException("缺口来源超出原数量池范围");
     pool.orders.push(value);
@@ -281,7 +282,8 @@ export async function poolGapSources(tx: RentalCoreFactTransaction, scope: Scope
     pool.works.push(workEvidence(row));
   }
   for (const [key, pool] of evidence) result.set(key, [
-    accountingGapSource("lot_order_unlinked", pool.orders, scope.zone), accountingGapSource("lot_work_unlinked", pool.works, scope.zone)
+    ...(includeDeliveries ? [accountingGapSource("lot_order_unlinked", pool.orders, scope.zone)] : []),
+    accountingGapSource("lot_work_unlinked", pool.works, scope.zone)
   ]);
   return result;
 }

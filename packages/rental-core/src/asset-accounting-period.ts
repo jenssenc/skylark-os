@@ -69,8 +69,10 @@ export interface AssetPeriodHandover {
 export const ASSET_PERIOD_METRICS = ["rent", "expense", "capital", "depreciation", "impairment", "received", "refunded", "voided",
   "expensePaid", "capitalPaid", "disposal"] as const;
 export type AssetPeriodMetric = typeof ASSET_PERIOD_METRICS[number];
+/** 合作结算只投影已确认差额与原实付，不能作为本账再次登记支出的成本凭据。 */
+export const ASSET_PERIOD_SOURCES = ["order", "receipt", "work_order", "depreciation", "disposal", "partner"] as const;
 export interface AssetPeriodEntry {
-  source: "order" | "receipt" | "work_order" | "depreciation" | "disposal";
+  source: typeof ASSET_PERIOD_SOURCES[number];
   sourceId: string; key: string; revision: string; metric: AssetPeriodMetric;
   amount: number; occurredAt: string; recordedAt: string; month: string; recordedMonth: string;
 }

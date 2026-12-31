@@ -92,6 +92,7 @@ const SOURCE_LABELS: Record<CompositionOperatingEvent["sourceType"], string> = {
   work_order: "维修养护工单",
   depreciation: "折旧政策",
   disposal: "资产退出与处置",
+  partner: "合作结算",
   period_event: "经营期间记录",
   profile: "资产经营档案",
 };
@@ -297,6 +298,10 @@ export function CompositionEventsSection({
       if (canOpen(loc)) {
         buttons.push({ key: "wo", label: t("查看工单"), onClick: () => navigateTo(loc) });
       }
+    } else if (ev.sourceType === "partner") {
+      const loc: CorePageLocation = { coreId: "rental", pageId: "partner-agreement", params: { agreementId: ev.sourceId } };
+      if (canOpen(loc)) buttons.push({ key: "partner", label: t("查看合作协议"), onClick: () => navigateTo(loc,
+        ev.detailCode === "expensePaid" ? { tab: "payments" } : { tab: "bills", month: ev.month }) });
     } else if (ev.sourceType === "disposal") {
       const loc: CorePageLocation = {
         coreId: "rental",

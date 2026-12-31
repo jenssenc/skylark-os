@@ -59,6 +59,7 @@ const SOURCE_LABELS: Record<CompositionAttributionRow["sourceType"], string> = {
   work_order: "维修养护工单",
   depreciation: "折旧政策",
   disposal: "资产退出与处置",
+  partner: "合作结算",
 };
 
 const TAX_LABELS: Record<CompositionTaxBasis, string> = {
@@ -212,6 +213,10 @@ export function CompositionAttributionSection({
     } else if (row.sourceType === "work_order") {
       const loc = rentalWorkOrderLocation(row.sourceId);
       if (canOpen(loc)) buttons.push({ key: "wo", label: t("查看工单"), onClick: () => navigateTo(loc) });
+    } else if (row.sourceType === "partner") {
+      const loc: CorePageLocation = { coreId: "rental", pageId: "partner-agreement", params: { agreementId: row.sourceId } };
+      if (canOpen(loc)) buttons.push({ key: "partner", label: t("查看合作协议"), onClick: () => navigateTo(loc,
+        row.metric === "expensePaid" ? { tab: "payments" } : { tab: "bills", month: row.month }) });
     } else if (row.sourceType === "disposal") {
       const loc: CorePageLocation = { coreId: "rental", pageId: RENTAL_CATALOG_PAGES.exitDetail.id, params: { exitId: row.sourceId } };
       if (canOpen(loc)) buttons.push({ key: "exit", label: t("查看处置单"), onClick: () => navigateTo(loc) });

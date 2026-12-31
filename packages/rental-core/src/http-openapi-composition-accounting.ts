@@ -1,6 +1,6 @@
 /** 固定组合版本只读经营归属、逐笔归属核对、实际履约与交接凭据、三口径投资回报、经营事件履历、跨期趋势、同版受权导出与批量利用率 OpenAPI 合同。
  * 成员可沿已获权期间条目回到原件，组合层与成员层均按原币和税口径分别汇总，严禁平均利用率推算整套可用率、跨月重复累计整单租金或混入独立经营现金。 */
-import { ASSET_ACCOUNTING_EXPORT, ASSET_ACCOUNTING_VIEW, ASSET_PERIOD_METRICS, type AssetPayback, type AssetPeriodAmounts } from "./asset-accounting-period";
+import { ASSET_ACCOUNTING_EXPORT, ASSET_ACCOUNTING_VIEW, ASSET_PERIOD_METRICS, ASSET_PERIOD_SOURCES, type AssetPayback, type AssetPeriodAmounts } from "./asset-accounting-period";
 import { ASSET_REPORT_BASES } from "./asset-accounting-report";
 import {
   ASSET_TIME_GAPS,
@@ -139,7 +139,7 @@ const unassignedGroup = object({
 } satisfies Record<keyof CompositionUnassignedGroup, SchemaObject>);
 const gaps = list(text(200));
 const entry = object({
-  source: { type: "string", enum: ["order", "receipt", "work_order", "depreciation", "disposal"] },
+  source: { type: "string", enum: [...ASSET_PERIOD_SOURCES] },
   sourceId: text(191),
   key: text(2048),
   revision: text(128),
@@ -416,7 +416,7 @@ const investmentSummarySchema = object({
 
 const attributionRowSchema = object({
   id: text(2500),
-  sourceType: { type: "string", enum: ["order", "receipt", "work_order", "depreciation", "disposal"] },
+  sourceType: { type: "string", enum: [...ASSET_PERIOD_SOURCES] },
   sourceId: text(191),
   sourceRevision: text(128),
   key: text(2048),
@@ -706,7 +706,7 @@ const operatingEventFields = {
   amount: nullableAmount,
   currency: nullableCurrency,
   taxBasis: nullableTaxBasis,
-  sourceType: { type: "string", enum: ["composition", "order", "receipt", "work_order", "depreciation", "disposal", "period_event", "profile"] },
+  sourceType: { type: "string", enum: ["composition", ...ASSET_PERIOD_SOURCES, "period_event", "profile"] },
   sourceId: text(191),
   sourceRevision: nullableText(128),
   evidenceStatus: { type: "string", enum: [...COMPOSITION_EVENT_EVIDENCE_STATUSES] },

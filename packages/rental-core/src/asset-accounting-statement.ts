@@ -55,6 +55,13 @@ export function statement(scope: AccountingScope, facts: Sources, events: Period
   return projectStatement(scope, facts, events, month, observedAt, access, sourceGapBasis).view;
 }
 
+/** 合作账已按目标、原行、确认和付款修订去重。在经营读口汇入，原租金及工单仍独立供合作方计费。 */
+export function operatingEntries(facts: Sources, observedAt: string) {
+  if (!facts.partnerCosts) return facts.entries;
+  const cutoff = Date.parse(observedAt);
+  return facts.entries.concat(facts.partnerCosts.entries.filter(entry => Date.parse(entry.recordedAt) <= cutoff));
+}
+
 /** 同次投影返回展示口径、当前可见服务期缺口及差异事实，HTTP 视图由 statement 读取。 */
 export function projectStatement(scope: AccountingScope, facts: Sources, events: PeriodEvent[], month: string, observedAt: string,
   access: PeriodAccess, sourceGapBasis: "service" | "recorded" = "service"): { view: AssetPeriodView; adjustmentPending: boolean; serviceGaps: readonly string[] } {
@@ -72,12 +79,13 @@ export function projectStatement(scope: AccountingScope, facts: Sources, events:
   const addGap = (code: string) => { gaps.add(code); serviceGaps.add(code); };
   const cumulativeGaps = accountingGapCodes(facts, Number.NEGATIVE_INFINITY, cutoff + 1, observedAt);
   const paymentGaps = new Set<string>();
-  const entries = [...facts.entries, ...paymentEntries(costs, payments, timeZone, paymentGaps, cutoff)];
+  const sources = operatingEntries(facts, observedAt);
+  const entries = [...sources, ...paymentEntries(costs, payments, timeZone, paymentGaps, cutoff)];
   for (const code of paymentGaps) { addGap(code); cumulativeGaps.add(code); }
   const policies = events.flatMap(row => row.policy ?? []);
   const valuation = access.depreciation ? managementDepreciation(policies, day, month, facts) : null;
   const depreciation = valuation?.depreciation ?? null;
-  if (access.depreciation && !depreciation)
+  if (access.depreciation && !depreciation && (facts.owner !== "external" || policies.length))
     addGap(policies.some(row => row.startDate <= day) ? "depreciation_handover_changed" : "depreciation_missing");
   if (depreciation) {
     if (depreciation.disposedBookValue === null) addGap("depreciation_unvalued_exit");
@@ -129,9 +137,10 @@ export function projectStatement(scope: AccountingScope, facts: Sources, events:
     return true;
   });
   // 原件已按当前权限复核。历史快照中的旧来源若已不可见，不得借原版绕回旧权限。
-  const visible = new Set(facts.entries.map(row => JSON.stringify([row.source,row.sourceId])));
+  const origin = (row: AssetPeriodEntry) => JSON.stringify([row.source, row.sourceId, row.source === "partner" ? row.key : null]);
+  const visible = new Set(sources.map(origin));
   for (const row of [...(closed?.entries ?? []), ...(adjusted?.entries ?? []), ...adjustments.flatMap(item=>item.entries)]) {
-    if (row.source !== "depreciation" && !visible.has(JSON.stringify([row.source,row.sourceId])))
+    if (row.source !== "depreciation" && !visible.has(origin(row)))
       throw new ForbiddenException("已结期间原件不在当前可核范围");
   }
   const cash = entries.filter(row => Date.parse(row.occurredAt) <= cutoff);

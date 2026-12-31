@@ -18,7 +18,7 @@ import type {
   AssetPeriodView,
 } from "./asset-accounting-period";
 import { periodAuthority, type RentalAssetAccountingRepository } from "./postgres-asset-accounting";
-import { paymentOf, projectStatement } from "./asset-accounting-statement";
+import { operatingEntries, paymentOf, projectStatement } from "./asset-accounting-statement";
 import { accountingGapCodes } from "./asset-accounting-gaps";
 import { rentCashTargetKey } from "./rent-cash-reconciliation";
 import { assetMonth, paymentEntries, periodTotals } from "./asset-accounting-ledger";
@@ -1639,7 +1639,7 @@ function buildCompositionInvestmentAndAttributions(
     const paymentGaps = new Set<string>();
     const payments = basis.facts.inheritedPayments.concat(basis.events.flatMap(row => paymentOf(row) ?? []));
     const allEntries = [
-      ...basis.facts.entries,
+      ...operatingEntries(basis.facts, period.observedAt),
       ...paymentEntries(basis.facts.costs.map(row => ({ ...row })), payments, period.timeZone, paymentGaps, cutoff),
     ];
     for (const code of paymentGaps) cumulativeGaps.add(code);
@@ -1882,7 +1882,7 @@ function buildCompositionInvestmentAndAttributions(
     const paymentGaps = new Set<string>();
     const payments = basis.facts.inheritedPayments.concat(basis.events.flatMap(row => paymentOf(row) ?? []));
     const lifetime = [
-      ...basis.facts.entries,
+      ...operatingEntries(basis.facts, period.observedAt),
       ...paymentEntries(basis.facts.costs.map(row => ({ ...row })), payments, period.timeZone, paymentGaps, cutoff),
     ].filter(row => Date.parse(row.occurredAt) <= cutoff);
     const segments = collectMemberCompositionSegments(history, info.kind, info.id, view, cutoff);

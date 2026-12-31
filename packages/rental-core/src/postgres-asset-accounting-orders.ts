@@ -23,6 +23,10 @@ type OrderPortion = { entries: AssetPeriodEntry[]; gaps: Set<string>; gapSources
 type OrderLocation = { locationId: string; returnLocationId: string | null };
 export type AccountingServiceSlice = { startAt: string; endAt: string; quantity: number };
 type TargetLine = AssetAccounting["lines"][number] & { serviceSlices: AccountingServiceSlice[] };
+type AllocationWithdrawal = {
+  id: string; allocationId: string; recordedAt: string; allocatedAt: string; amount: number;
+  occurredAt: string; metric: "received" | "refunded" | "voided";
+};
 export interface AccountingOrder {
   projection: AssetAccounting;
   /** 原订单的取还地点，同版核权后透传，实物途中地点沿交接原件读取。 */
@@ -34,6 +38,7 @@ export interface AccountingOrder {
   recordedAt: string;
   lines: Map<string, TargetLine[]>;
   sources: Map<string, ConfirmedRentCash["sources"][number]>;
+  withdrawals: ReadonlyMap<string, AllocationWithdrawal>;
   portions: Map<string, OrderPortion>;
   cashGaps: AccountingOrderCashGaps;
 }
@@ -208,6 +213,27 @@ async function fundingRegistrations(tx: RentalCoreFactTransaction, scope: Scope,
   return result;
 }
 
+/** 调节域已按修订逐笔复核原分配和撤销。只为旧结算保留原分录键及撤销依据，不能再生成一笔退款。 */
+function allocationWithdrawals(funds: ConfirmedRentCash, events: AccountingOrder["sources"]) {
+  const result = new Map<string, AllocationWithdrawal>();
+  const entries = funds.reconciliation?.entries;
+  if (!entries?.length) return result;
+  const allocations = new Map(entries.flatMap(row => row.kind === "allocate" ? [[row.id, row] as const] : []));
+  for (const row of entries) {
+    if (row.kind !== "reverse") continue;
+    const original = allocations.get(row.allocationId), event = events.get(row.eventId);
+    if (!original || !event || !(Date.parse(original.recordedAt) <= Date.parse(row.recordedAt))) continue;
+    const ref = [rentCashTargetKey(original), event.id, original.id];
+    const proof = { id: row.id, allocationId: original.id, recordedAt: row.recordedAt,
+      allocatedAt: original.recordedAt, amount: original.amount };
+    result.set(JSON.stringify([...ref, null]), { ...proof, occurredAt: event.at,
+      metric: event.action === "refund" ? "refunded" : "received" });
+    if (event.reversal) result.set(JSON.stringify([...ref, event.reversal.id]), {
+      ...proof, occurredAt: event.reversal.at, metric: "voided" });
+  }
+  return result;
+}
+
 function projectOrder({ projection, funds, rentBasis, bases }: OriginalOrder,
   recorded: ReadonlyMap<string, string | null>, location: OrderLocation): AccountingOrder {
   const cashGaps = accountingOrderCashGaps(projection, funds, recorded);
@@ -248,7 +274,7 @@ function projectOrder({ projection, funds, rentBasis, bases }: OriginalOrder,
   let latest = Number.NEGATIVE_INFINITY;
   for (const time of times) latest = Math.max(latest, time === null ? NaN : Date.parse(time));
   return { projection, location, funds, rentBasis, lines, recordedAt: Number.isFinite(latest) ? new Date(latest).toISOString() : "",
-    sources: sourceEvents, portions: new Map(), cashGaps,
+    sources: sourceEvents, withdrawals: allocationWithdrawals(funds, sourceEvents), portions: new Map(), cashGaps,
     version: requestFingerprint({ ...projection, observedAt: undefined, location, cashRevision: cashGaps.revision }) };
 }
 

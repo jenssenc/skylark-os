@@ -21,6 +21,10 @@ export const partnerGaps: Record<string, string> = {
   cash_unverified: "原净租金实收待核", basis_missing: "缺少本期费用基数"
 };
 export const partnerMessages: AdminMessages = {
+  "上次累计分成基数": "Previous cumulative share basis", "本次累计分成基数": "New cumulative share basis",
+  "应付扣项变动": "Change in payable deductions", "原报价行号": "Original quote line", "原行净租金": "Net rent on line",
+  "本件归属租金": "Attributed rent", "原资金事件": "Original payment event", "租金归属确认时间": "Rent attribution confirmed at",
+  "租入件数": "Leased units", "计费营业日数": "Charged business days", "每件日费": "Daily unit fee", "签退依据": "Return reference",
   "合作供给": "Partner supply", "合作协议详情": "Partner agreement details", "登记合作协议": "New partner agreement",
   "合作协议目录": "Partner agreements", "合作协议或原件已变化，请重新核对": "The agreement or its source has changed. Reload and check again.",
   "请核对合作协议、原件修订和本次办理内容": "Check the agreement, source revisions and submitted details.",
@@ -105,7 +109,8 @@ export const partnerMessages: AdminMessages = {
   "原费用、退款或资产依据已变化，请重新对账": "Fees, refunds or asset sources changed. Reconcile again.",
   "本次凭证涉及多行，请提供原付款或冲回的分行金额": "Enter the payment or reversal amount for each line.",
   "请先沿原结算行解决争议": "Resolve disputes against their original lines first.",
-  "该月已确认，当前没有新的合作款差额": "No further difference for this confirmed month.",
+  "本月已确认，结算依据和金额均无变化。": "This month is confirmed. Sources and amounts are unchanged.",
+  "本次应付差额为零，仍有新的结算依据需要核对。": "The payable difference is zero. New settlement records still need review.",
   "分行合计须与实际凭证金额相符": "Allocated amounts must match the evidence.",
   "尚有未归集来源或未解争议，当前协议不能确认这些行": "Unattributed sources or disputes prevent confirmation under these terms."
 };

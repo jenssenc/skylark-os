@@ -1,5 +1,5 @@
 /** 期间预览、同版导出、经营办理与本人原收据。读权和每次办理权限由原业务事务分别核验。 */
-import { ASSET_ACCOUNTING_EXPORT, ASSET_ACCOUNTING_VIEW, ASSET_PERIOD_ACTIONS, ASSET_PERIOD_METRICS, ASSET_PERIOD_WRITES,
+import { ASSET_ACCOUNTING_EXPORT, ASSET_ACCOUNTING_VIEW, ASSET_PERIOD_ACTIONS, ASSET_PERIOD_METRICS, ASSET_PERIOD_SOURCES, ASSET_PERIOD_WRITES,
   type AssetDepreciation, type AssetPeriodView, type AssetPeriodAmounts, type AssetPeriodEntry, type AssetPeriodHandover } from "./asset-accounting-period";
 import { ASSET_EXIT_TYPES } from "./asset-exit";
 import { ASSET_PROFILE_ID_PATTERN } from "./asset-operating-profile";
@@ -30,7 +30,7 @@ const handover = obj({ exitId: uuid, revision, type: en(...ASSET_EXIT_TYPES), ha
   saleTaxBasis: opt(en("tax_included","tax_excluded","exempt")), saleDifference: opt(amount), netReceived: opt(amount),
   outstanding: opt(amount) } satisfies Record<keyof AssetPeriodHandover,SchemaObject>);
 const policy = { closeEnabled: flag,allowPartial: flag };
-const entry = obj({ source: en("order","receipt","work_order","depreciation","disposal"),sourceId: id,key: str(2048),revision: str(128),
+const entry = obj({ source: en(...ASSET_PERIOD_SOURCES),sourceId: id,key: str(2048),revision: str(128),
   metric: en(...ASSET_PERIOD_METRICS),amount,occurredAt: at,recordedAt: at,month,recordedMonth: month } satisfies Record<keyof AssetPeriodEntry,SchemaObject>);
 const fields: (keyof AssetPeriodAmounts)[] = [...ASSET_PERIOD_METRICS,"contribution","afterDepreciation","netCash"];
 const snapshot = obj({ version,observedAt: at,amounts: obj(Object.fromEntries(fields.map(key => [key,opt(amount)]))),entries: arr(entry),gaps: arr(str(200)) });

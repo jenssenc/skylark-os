@@ -21,7 +21,7 @@ import { PurchaseReturnLookup } from "./PurchaseReturnLookup";
 import { accountingGap, accountingMetrics as metrics, lotHandoverGaps } from "./asset-accounting-messages";
 import { itemKey, type periodLedgerSelection, type CostFilter } from "./asset-period-selection";
 const coverage = { incomplete: "回本依据不足", not_applicable: "不适用", uncovered: "尚未回本", covered: "已回本", uncovered_again: "回本后再次出现缺口" };
-export const periodOrigins = { order: "订单", work_order: "养护工单", receipt: "取得凭证", disposal: "实物处置", depreciation: "管理折旧" };
+export const periodOrigins = { order: "订单", work_order: "养护工单", receipt: "取得凭证", disposal: "实物处置", depreciation: "管理折旧", partner: "合作结算" };
 const costKey = (row: AssetCostReference) => [row.kind, row.id, row.revision, row.classification].join(":");
 type Metric = keyof AssetPeriodAmounts;
 
@@ -37,6 +37,7 @@ export function usePeriodSource(context: RentalCatalogPageContext, check: () => 
     if (source === "order") to = rentalOrderLocation(id);
     if (source === "work_order") to = rentalWorkOrderLocation(id);
     if (source === "disposal") to = assetExitLocation(id);
+    if (source === "partner") to = { coreId: "rental", pageId: "partner-agreement", params: { agreementId: id } };
     const canReadCost = () => host.canAccess("rental", RENTAL_CATALOG_PAGES.acquisitionDetail.permissions)
       && host.canAccess("rental", [{ resource: "asset.cost", action: "view" }]);
     if (source === "receipt" && canReadCost()) {
@@ -54,6 +55,11 @@ export function usePeriodSource(context: RentalCatalogPageContext, check: () => 
       check();
       if (!to || !access(to)) return;
       const path = resolveCorePageLocation(host.pages, to);
+      if (source === "partner" && entry?.source === source && entry.sourceId === id) {
+        // 实付月可能晚于费用月，回到原付款记录，不拿支付月份重算分成。
+        const params = new URLSearchParams(entry.metric === "expensePaid" ? { tab: "payments" } : { tab: "bills", month: entry.month });
+        return host.navigate(path + "?" + params);
+      }
       if (source === "disposal" && entry?.source === source && entry.sourceId === id && entry.metric === "disposal") {
         const query = new URLSearchParams({ cashEntry: entry.key });
         if (target) { query.set("kind", target.kind); query.set("targetId", target.id); }

@@ -7,6 +7,7 @@ import type { RentalReceiptCostRepository } from "./postgres-receipt-costs";
 import type { RentalWorkOrderCostRepository } from "./postgres-work-order-costs";
 import type { AssetPeriodCost, AssetPeriodEntry, AssetPeriodTarget } from "./asset-accounting-period";
 import type { AssetAccounting } from "./asset-accounting";
+import { RENTAL_CURRENCY_CODES } from "./contracts";
 import { costEntries, costKey, periodEntry, type Payment } from "./asset-accounting-ledger";
 import type { ConfirmedRentCash } from "./confirmed-rent-cash";
 import type { OrderRentBasis } from "./order-rent-basis";
@@ -19,7 +20,7 @@ import { businessDateKey } from "./business-day";
 import { sumMoney } from "./money";
 import { requestFingerprint } from "./postgres-idempotency";
 import { accountingSourcesChangedAfter, type AccountingSourceChange, type AccountingSourceReference } from "./postgres-asset-accounting-cutoff";
-import { accountingLinks } from "./postgres-asset-accounting-links";
+import { accountingLinks, accountingWorkLinks } from "./postgres-asset-accounting-links";
 import type { LotWorkOrigin } from "./postgres-asset-lot-work";
 import { accountingOrderBatch, accountingOrderPortion, type AccountingOrder, type AccountingServiceSlice } from "./postgres-asset-accounting-orders";
 import type { AccountingRentBasis } from "./postgres-rent-cash-basis";
@@ -48,11 +49,57 @@ type PreparedSources<Tx extends RentalCoreFactTransaction> = {
   single: Awaited<ReturnType<RentalAssetOperatingProfileRepository<Tx>["accountingSource"]>> | null;
   lot: OperatingLotAccountingSource | null;
   acquisition?: SerializedAcquisitionCost; receipts: Map<string, ReceiptCostRecord | null>;
-  works: Array<{ id: string; cost?: WorkCostRecord | null; origin?: LotWorkOrigin }>;
+  works: WorkLink[];
   orders: AccountingOrder[];
   deliveries: Map<string, AccountingGapEvidence[]>;
   exits: Awaited<ReturnType<typeof readExitHandovers>>; gapSources: AccountingGapSource[];
 };
+
+/** 固定租入扣项与经营月账只认同一工单凭证、服务期间和受益份额。 */
+function costProjection(zone: string, revisions: string[], sourceLocations: Map<string, AccountingSourceLocation>) {
+  const costs = new Map<string, AssetPeriodCost>(), workExpenseTax = new Map<string, number | null>();
+  const add = (kind: AssetPeriodCost["kind"], cost: { id: string; revision: number; recordedAt: string; source: { locationId: string } },
+    fields: ReceiptCostFields, capital: number, expense: number, taxBasis: AssetPeriodCost["taxBasis"]) => {
+    sourceLocations.set(JSON.stringify([kind, cost.id]), { source: kind, sourceId: cost.id, revision: String(cost.revision),
+      locationId: cost.source.locationId, targetLocationId: null });
+    for (const classification of ["capital", "expense"] as const) {
+      if (!fields.allocations.some(row => row.classification === classification)) continue;
+      const ref = { kind, classification, id: cost.id, revision: cost.revision };
+      const key = costKey(ref), previous = costs.get(key);
+      const amount = sumMoney([previous?.amount ?? 0, classification === "capital" ? capital : expense]);
+      costs.set(key, { ...ref, amount, serviceFrom: fields.serviceFrom, serviceTo: fields.serviceTo, taxBasis,
+        recordedAt: cost.recordedAt, paid: null, outstanding: amount });
+    }
+    revisions.push(requestFingerprint(cost));
+  };
+  function work(target: AssetPeriodTarget, subject: { itemGroupId: string; locationId: string; currency: string },
+    link: { id: string; origin?: LotWorkOrigin }, cost: WorkCostRecord) {
+    const share = cost.shares?.find(item => item.assetId === target.id);
+    if (cost.id !== link.id || cost.fields.currency !== subject.currency) throw invalid();
+    if (target.kind === "lot") {
+      if (link.origin?.lotId !== target.id || link.origin.sourceHash !== requestFingerprint(cost.source)
+        || cost.source.itemGroupId !== subject.itemGroupId || cost.source.locationId !== subject.locationId || cost.shares) throw invalid();
+    } else if (cost.shares ? !share : cost.source.assetId !== target.id) throw invalid();
+    const amount = (key: "capital" | "expense") => share?.[key] ?? cost.fields.classification.allocations.find(row => row.classification === key)?.amount ?? 0;
+    const expense = amount("expense"), { lines } = cost.fields;
+    const taxes = lines.flatMap(line => line.includedTax ?? []);
+    const tax = taxes.length === lines.length ? sumMoney(taxes) : null;
+    // 工单原税额只到凭证行。跨资产或混合资本化时，费用份额没有独立税拆分，不能按金额占比推算。
+    workExpenseTax.set(cost.id, tax === 0 || !cost.shares && expense === sumMoney(lines.map(line => line.amount)) ? tax : null);
+    add("work_order", cost, cost.fields.classification, amount("capital"), expense, tax === null ? "unspecified" : "tax_included");
+  }
+  function project(entries: AssetPeriodEntry[]) {
+    for (const row of costs.values()) {
+      const slices = costEntries(row, zone);
+      // 即使某月因分摊尾差取到整笔金额，原工单也没有按月拆税的依据。
+      if (row.kind === "work_order" && row.classification === "expense" && slices.length > 1 && workExpenseTax.get(row.id) !== 0)
+        workExpenseTax.set(row.id, null);
+      entries.push(...slices);
+    }
+    return { costs: [...costs.values()], workExpenseTax };
+  }
+  return { add, work, project };
+}
 
 export async function accountingSources<Tx extends RentalCoreFactTransaction>(tx: Tx, scope: AccountingScope,
   deps: AccountingSources<Tx>, lock: boolean, observedAt: string, prepared?: PreparedSources<Tx>) {
@@ -62,10 +109,12 @@ export async function accountingSources<Tx extends RentalCoreFactTransaction>(tx
   const inheritedPayments: Payment[] = [];
   const rentPeriods: Array<{ orderId: string; key: string; orderLineId: string; quoteLine: number; feeAmount: number;
     attributedAmount: number; confirmedAt: string; from: string; until: string; slices: AccountingServiceSlice[] }> = [];
+  const soleRentQuotes = new Map<string, { quoteId: string; collected: number; refunded: number }>();
+  const rentWithdrawals = new Map<string, AccountingOrder["withdrawals"]>();
   // 原根份额用于辨认父子批次的承接余额，实际退出量另沿交接原件核对。
   let lotCostBasis: OperatingLotCosts | null = null;
   const sourceLocations = new Map<string, AccountingSourceLocation>();
-  const costs = new Map<string, AssetPeriodCost>(), receipts = new Map<string, ReceiptCostRecord>();
+  const receipts = new Map<string, ReceiptCostRecord>();
   const receipt = async (client: Tx, claim: string) => {
     if (prepared && (client !== tx || !prepared.receipts.has(claim))) throw invalid();
     const cost = prepared ? prepared.receipts.get(claim)! : await deps.receipts.confirmedSource(client, tenantId, claim);
@@ -88,20 +137,8 @@ export async function accountingSources<Tx extends RentalCoreFactTransaction>(tx
   let exitedAt: string | null = null;
   if (!activatedAt) gaps.add("activation_missing");
   revisions.push(requestFingerprint(single ?? lot));
-  const add = (kind: AssetPeriodCost["kind"], cost: { id: string; revision: number; recordedAt: string; source: { locationId: string } },
-    fields: ReceiptCostFields, capital: number, expense: number, taxBasis: AssetPeriodCost["taxBasis"]) => {
-    sourceLocations.set(JSON.stringify([kind, cost.id]), { source: kind, sourceId: cost.id, revision: String(cost.revision),
-      locationId: cost.source.locationId, targetLocationId: null });
-    for (const classification of ["capital", "expense"] as const) {
-      if (!fields.allocations.some(row => row.classification === classification)) continue;
-      const ref = { kind, classification, id: cost.id, revision: cost.revision };
-      const key = costKey(ref), previous = costs.get(key);
-      const amount = sumMoney([previous?.amount ?? 0, classification === "capital" ? capital : expense]);
-      costs.set(key, { ...ref, amount, serviceFrom: fields.serviceFrom, serviceTo: fields.serviceTo, taxBasis,
-        recordedAt: cost.recordedAt, paid: null, outstanding: amount });
-    }
-    revisions.push(requestFingerprint(cost));
-  };
+  const projection = costProjection(zone, revisions, sourceLocations);
+  const { add } = projection;
   if (single) {
     const row = prepared ? prepared.acquisition! : await deps.profiles.acquisitionCost(tenantId, id, receipt, tx);
     if (row.status !== "confirmed") gaps.add("acquisition_" + row.status);
@@ -134,15 +171,7 @@ export async function accountingSources<Tx extends RentalCoreFactTransaction>(tx
     const cost = prepared ? work.cost : await deps.works.accountingSource(tx, tenantId, work.id);
     if (work.origin) revisions.push(work.origin.version);
     if (!cost) { gaps.add("work_cost_pending"); pending.push(work.id); continue; }
-    const share = cost.shares?.find(item => item.assetId === id);
-    if (cost.id !== work.id || cost.fields.currency !== currency) throw invalid();
-    if (lot) {
-      if (work.origin?.lotId !== id || work.origin.sourceHash !== requestFingerprint(cost.source)
-        || cost.source.itemGroupId !== itemGroupId || cost.source.locationId !== locationId || cost.shares) throw invalid();
-    } else if (cost.shares ? !share : cost.source.assetId !== id) throw invalid();
-    const amount = (key: "capital" | "expense") => share?.[key] ?? cost.fields.classification.allocations.find(row=>row.classification===key)?.amount ?? 0;
-    add("work_order", cost, cost.fields.classification, amount("capital"), amount("expense"),
-      cost.fields.lines.every(line=>line.includedTax !== null) ? "tax_included" : "unspecified");
+    projection.work(target, { itemGroupId, locationId, currency }, work, cost);
   }
   if (!prepared) {
     if (directLot) gapSources.push(...directLot.gaps);
@@ -164,6 +193,13 @@ export async function accountingSources<Tx extends RentalCoreFactTransaction>(tx
     const issues = new Set<string>();
     const targetKey = single ? id : "lot:" + id;
     entries.push(...accountingOrderPortion(order, targetKey, issues, gapSources));
+    // 只有原收款域已核整单唯一租金行、且原行仅归一个目标时，整单税额才可能归到这份接收。
+    const { funds } = order;
+    if (order.withdrawals.size) rentWithdrawals.set(funds.orderId, order.withdrawals);
+    if (funds.status === "attributed" && funds.assets.length === 1 && funds.assets[0].assetId === targetKey
+      && funds.sources.filter(row => row.action !== "refund").length === 1) {
+      soleRentQuotes.set(funds.orderId, { quoteId: funds.quoteId, collected: funds.totals.collected, refunded: funds.totals.refunded });
+    }
     // 到账可在领取之前或交回之后。出租归属仍须引用本目标在原单的冻结服务段。
     for (const line of order.lines.get(targetKey) ?? []) {
       if (line.reductionCode) continue;
@@ -209,14 +245,90 @@ export async function accountingSources<Tx extends RentalCoreFactTransaction>(tx
       date: businessDateKey(handedOverAt, zone), type: record.fields.type, sale: record.fields.sale, payments };
   });
   if (lot && !restructuredAt && lot.remainingQuantity !== remaining) throw invalid();
-  for (const row of costs.values()) entries.push(...costEntries(row, zone));
+  const { costs, workExpenseTax } = projection.project(entries);
   const gapLifetime = { from: lot ? new Date(effectiveFrom).toISOString() : null, until: exitedAt };
   const locationsBySource = [...sourceLocations.values()].sort((a, b) => a.source.localeCompare(b.source) || a.sourceId.localeCompare(b.sourceId));
   revisions.push(...gapSources.map(source => source.revision), requestFingerprint(gapLifetime), requestFingerprint(locationsBySource));
   await reader?.current();
   return { currency, itemGroupId, locationId, label, owner, unit, quantity, activatedAt, exitedAt, entries, inheritedPayments, lotCostBasis,
-    rentPeriods, partnerCosts: null as PartnerCostBasis | null, conflictingLotSnapshots: prepared?.lot?.conflictingSnapshots,
-    handovers, restructuredAt, gaps, gapSources, gapLifetime, revisions, costs: [...costs.values()], sourceLocations: locationsBySource };
+    rentPeriods, soleRentQuotes, rentWithdrawals, workExpenseTax, partnerCosts: null as PartnerCostBasis | null, conflictingLotSnapshots: prepared?.lot?.conflictingSnapshots,
+    handovers, restructuredAt, gaps, gapSources, gapLifetime, revisions, costs, sourceLocations: locationsBySource };
+}
+
+type WorkLink = { id: string; origin?: LotWorkOrigin; cost?: WorkCostRecord | null };
+type WorkLinks = Map<string, { works: WorkLink[]; gaps: AccountingGapSource[] }>;
+
+/** 共享工单按受益目标展开一次。原成本及全部分摊对象在同一事务批量核权。 */
+async function prepareWorks(tx: RentalCoreFactTransaction, scope: Omit<AccountingScope, "target">,
+  kind: AssetPeriodTarget["kind"], links: WorkLinks, read: (ids: string[]) => Promise<Map<string, WorkCostRecord | null>>) {
+  const ids = [...new Set([...links.values()].flatMap(row => row.works.map(work => work.id)))];
+  const costs = await read(ids);
+  const missing = await pendingWorkGapEvidence(tx, scope, ids.filter(id => !costs.get(id)));
+  for (const { works, gaps } of links.values()) {
+    const pending: AccountingGapEvidence[] = [];
+    for (const work of works) {
+      if (!costs.has(work.id)) throw invalid();
+      work.cost = costs.get(work.id)!;
+      if (!work.cost) pending.push(missing.get(work.id)!);
+    }
+    if (kind === "asset" || pending.length) gaps.push(accountingGapSource("work_cost_pending", pending, scope.zone));
+  }
+}
+
+function singleWorkLinks(ids: Map<string, string[]>): WorkLinks {
+  return new Map([...ids].map(([id, works]) => [id, { works: works.map(id => ({ id })), gaps: [] }]));
+}
+
+export type AccountingWorkBasis = Pick<Awaited<ReturnType<typeof accountingSources>>,
+  "currency" | "owner" | "itemGroupId" | "quantity" | "locationId" | "restructuredAt" | "entries" | "costs" | "workExpenseTax"
+  | "revisions" | "gaps" | "gapSources" | "gapLifetime" | "sourceLocations">;
+
+/** 固定费只需要获权实物和工单份额。接收、签退及计费窗口由合作协议原件提供。 */
+export async function accountingWorkBasis<Tx extends RentalCoreFactTransaction>(tx: Tx, scope: Omit<AccountingScope, "target">,
+  deps: AccountingSources<Tx>, kind: AssetPeriodTarget["kind"], targets: readonly string[]) {
+  const { tenantId, zone } = scope;
+  const result = new Map<string, AccountingWorkBasis>();
+  if (!targets.length) return result;
+  const subjects = new Map<string, Pick<AccountingWorkBasis,
+    "currency" | "owner" | "itemGroupId" | "quantity" | "locationId" | "restructuredAt" | "gapLifetime"> & { revision: number }>();
+  let links: WorkLinks;
+  if (kind === "asset") {
+    const singles = await deps.profiles.accountingSources(tx, tenantId, targets);
+    for (const [id, { member, profile }] of singles) {
+      if (!profile.currency) throw invalid();
+      subjects.set(id, { currency: profile.currency, owner: profile.ownerKind, itemGroupId: member.itemGroupId,
+        quantity: member.quantity, locationId: member.locationId, revision: member.revision, restructuredAt: null,
+        gapLifetime: { from: null, until: null } });
+    }
+    links = singleWorkLinks(await accountingWorkLinks(tx, scope, targets));
+  } else {
+    const lots = await deps.lots.timeSources(tx, tenantId, targets);
+    for (const lot of lots) {
+      const currency = RENTAL_CURRENCY_CODES.find(code => code === lot.currency);
+      if (!currency) throw invalid();
+      subjects.set(lot.id, { currency, owner: lot.owner.kind, itemGroupId: lot.itemGroupId,
+        quantity: lot.quantity, locationId: lot.locationId, revision: lot.revision, restructuredAt: lot.effectiveTo,
+        gapLifetime: { from: lot.effectiveFrom, until: lot.effectiveTo } });
+    }
+    links = await lotSourceLinks(tx, scope, lots.map(row => ({ id: row.id, group: row.itemGroupId, location: row.locationId })), false);
+  }
+  await prepareWorks(tx, scope, kind, links, ids => deps.works.accountingSources(tx, tenantId, ids));
+  for (const id of targets) {
+    const subject = subjects.get(id), related = links.get(id);
+    if (!subject || !related) throw invalid();
+    if (scope.locations && !scope.locations.includes(subject.locationId)) throw forbidden();
+    const revisions = [requestFingerprint(subject), ...related.gaps.map(row => row.revision)];
+    const entries: AssetPeriodEntry[] = [], locations = new Map<string, AccountingSourceLocation>();
+    const projection = costProjection(zone, revisions, locations);
+    for (const link of related.works) {
+      if (link.origin) revisions.push(link.origin.version);
+      if (link.cost) projection.work({ kind, id }, subject, link, link.cost);
+    }
+    const gaps = new Set(related.gaps.filter(row => row.evidence.length).map(row => row.code));
+    result.set(id, { ...subject, ...projection.project(entries), entries, revisions, gaps, gapSources: related.gaps,
+      sourceLocations: [...locations.values()] });
+  }
+  return result;
 }
 
 /** 报表先核整批原对象，再按原交易去重读取。逐对象阶段只做投影，全部来源保留在调用方的同一快照。 */
@@ -248,29 +360,18 @@ export async function accountingSourcesByTarget<Tx extends RentalCoreFactTransac
     ? await deps.lots.accountingSources(tx, tenantId, targets, zone, confirmed) : new Map();
   const reader = await accountingOrderBatch(tx, scope, deps);
   const links = await accountingLinks(tx, scope, kind, targets);
-  const lotLinks = kind === "lot" ? await lotSourceLinks(tx, scope, targets.map(id => {
+  const workLinks = kind === "lot" ? await lotSourceLinks(tx, scope, targets.map(id => {
     const lot = lots.get(id);
     if (!lot) throw invalid();
     return { id, location: lot.source.target.locationId, group: lot.source.itemGroupId };
-  })) : undefined;
-  const workIds = [...new Set(targets.flatMap(id => lotLinks ? lotLinks.get(id)!.works.map(row => row.id) : links.works.get(id)!))];
-  const works = await reader.workCosts(workIds);
-  const pendingWorks = await pendingWorkGapEvidence(tx, scope, workIds.filter(id => !works.get(id)));
+  })) : singleWorkLinks(links.works);
+  await prepareWorks(tx, scope, kind, workLinks, reader.workCosts);
   const prepared = new Map<string, PreparedSources<Tx>>();
   for (const id of targets) {
     if (kind === "asset" && (!singles.has(id) || !acquisitions.has(id)) || kind === "lot" && !lots.has(id)) throw invalid();
-    const lotLink = lotLinks?.get(id);
-    const selected: PreparedSources<Tx>["works"] = lotLink?.works ?? links.works.get(id)!.map(id => ({ id }));
-    const gapSources = [...(lotLink?.gaps ?? [])];
-    const pending: AccountingGapEvidence[] = [];
-    for (const work of selected) {
-      if (!works.has(work.id)) throw invalid();
-      work.cost = works.get(work.id)!;
-      if (!work.cost) pending.push(pendingWorks.get(work.id)!);
-    }
-    if (kind === "asset" || pending.length) gapSources.push(accountingGapSource("work_cost_pending", pending, zone));
+    const related = workLinks.get(id)!;
     prepared.set(id, { single: singles.get(id) ?? null, lot: lots.get(id) ?? null, acquisition: acquisitions.get(id), receipts,
-      works: selected, orders: [], deliveries: new Map(), exits: [], gapSources });
+      works: related.works, orders: [], deliveries: new Map(), exits: [], gapSources: related.gaps });
   }
   const orders = await reader.readMany([...new Set([...links.orders.values()].flat())]);
   const deliveries = kind === "asset" ? await orderDeliveryGapEvidence(tx, scope,
@@ -320,12 +421,12 @@ export async function accountingSourcesByTarget<Tx extends RentalCoreFactTransac
 
 /** 数量池的交接和养护若缺少逐批映射，只提示来源缺口，不把同型号费用任意分给某一批次。 */
 async function lotSourceLinks(tx: RentalCoreFactTransaction, scope: Pick<AccountingScope, "tenantId" | "workspaceId" | "zone">,
-  requests: Array<{ id: string; location: string; group: string }>) {
+  requests: Array<{ id: string; location: string; group: string }>, includeDeliveries = true): Promise<WorkLinks> {
   const byLot = new Map(requests.map(({ id }) => [id, [] as LotWorkOrigin[]]));
-  const pools = await poolGapSources(tx, scope, requests, byLot);
+  const pools = await poolGapSources(tx, scope, requests, byLot, includeDeliveries);
   return new Map(requests.map(row => {
     const sources = pools.get(gapPoolKey(row));
     if (!sources) throw invalid();
-    return [row.id, { gaps: sources, works: byLot.get(row.id)!.map(origin => ({ id: origin.id, origin })) }];
+    return [row.id, { gaps: [...sources], works: byLot.get(row.id)!.map(origin => ({ id: origin.id, origin })) }];
   }));
 }

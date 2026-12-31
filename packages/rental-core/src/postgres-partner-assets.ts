@@ -89,10 +89,15 @@ export class RentalPartnerRepository<Tx extends RentalCoreFactTransaction> {
         const code = PARTNER_WRITE_CODES[event.action];
         if (code === PARTNER_ACCOUNT && !actor.seeAccount || code === PARTNER_SETTLE && !actor.seeSettlement
           || code === PARTNER_PAY && (!actor.seeSettlement || !actor.seeAccount)) return [];
+        const { input } = event;
         return [{ revision: event.revision, recordedAt: event.recordedAt, recordedBy: event.recordedBy, action: event.action,
-          reason: event.reason, evidenceReference: event.evidenceReference }];
+          reason: event.reason, evidenceReference: event.evidenceReference,
+          ...(input.action === "reconcile" && { settlementId: event.eventId }),
+          ...("settlementId" in input && { settlementId: input.settlementId }),
+          ...("lineId" in input && { lineId: input.lineId }),
+          ...(code === PARTNER_PAY && { paymentId: event.eventId }) }];
       });
-      const settlements = actor.seeSettlement ? record.settlements.map(row => ({ ...row,
+      const settlements = actor.seeSettlement ? record.settlements.map(({ receiptVersions: _internal, ...row }) => ({ ...row,
         paymentStatus: partnerPaymentPosition(row).paymentStatus,
         payments: actor.seeAccount ? row.payments : [] })) : null;
       return { ...partnerSummary(record), terms: { ...record.terms, fee: actor.seeTerms ? record.terms.fee : null },

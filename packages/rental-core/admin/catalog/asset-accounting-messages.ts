@@ -37,6 +37,9 @@ export const gapLabels: Record<string, string> = {
   acquisition_unlinked: "取得登记尚未关联接收单", work_cost_pending: "养护成本待确认", lot_order_unlinked: "批次尚未关联原订单",
   partial_exit: "部分数量已退出", payment_conflict: "实付与成本不符", payment_incomplete: "实付核验未完成",
   payment_source_changed: "原付款成本来源已变化",
+  partner_settlement_pending: "合作费用待对账确认", partner_disputed: "合作结算行有争议",
+  partner_recoverable: "合作款待抵扣或追回", partner_overpaid: "合作款多付待核",
+  partner_cost_overlap: "合作费用与取得成本可能重复", partner_cost_unverified: "合作费用依据待核",
   depreciation_missing: "折旧政策待登记", depreciation_cost_changed: "折旧成本依据已变化",
   depreciation_unvalued_exit: "政策起点前的交接未补算净值",
   lot_work_unlinked: "养护成本未归属到本批次",
@@ -45,6 +48,10 @@ export const gapLabels: Record<string, string> = {
 export const accountingGap = (code: string) => Object.hasOwn(gapLabels, code) ? gapLabels[code] : code;
 
 export const rentalAssetAccountingMessages: AdminMessages = {
+  "合作结算": "Partner settlement", "查看合作协议": "View partner agreement",
+  "合作费用待对账确认": "Partner costs pending reconciliation", "合作结算行有争议": "Partner settlement line in dispute",
+  "合作款待抵扣或追回": "Partner payment awaiting offset or recovery", "合作款多付待核": "Partner overpayment under review",
+  "合作费用与取得成本可能重复": "Partner and acquisition costs may overlap", "合作费用依据待核": "Partner cost evidence unavailable",
   "关期差异": "Close-period differences",
   "核对缺口变化": "Review gap changes",
   "关期有待调整": "A period adjustment is pending",
