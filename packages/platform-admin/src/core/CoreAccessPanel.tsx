@@ -248,7 +248,7 @@ function CoreAccessEditor(props: Panel) {
     await recorded(pending);
   });
   if (!canManage) return <Result status="403" title={text("无权管理此 Core", "Core management is unavailable")} />;
-  const fact = observedReceipt(query.data);
+  const fact = query.isSuccess ? observedReceipt(query.data) : undefined;
   const enabled = fact?.state === "enabled" || fact?.state === "assigned" || fact?.state === "accepting";
   const state = props.kind === "deployment"
     ? text(enabled ? "接受新业务" : fact ? "已停新" : "准入未核定", enabled ? "Accepting new business" : fact ? "New business paused" : "Admission unconfirmed")
@@ -311,7 +311,7 @@ function CoreAccessEditor(props: Panel) {
           {text("刷新", "Refresh")}
         </Button>
       </div>
-      <QueryState loading={query.isPending} error={query.error} onRetry={retryRead}>
+      <QueryState loading={query.isPending} error={query.error} onRetry={retryRead} hasData={false}>
         <div className={grantStyles.relationBar}>
           <div className={grantStyles.relationMember}>
             <span className={grantStyles.relationAvatar} aria-hidden="true">{target.name.slice(0, 1)}</span>
@@ -420,7 +420,7 @@ function CoreAccessEditor(props: Panel) {
       {primaryAction && <div className={ui.panelActions}>{primaryAction}</div>}
     </div>
 
-    <QueryState loading={query.isPending} error={query.error} onRetry={retryRead}>
+    <QueryState loading={query.isPending} error={query.error} onRetry={retryRead} hasData={false}>
       <div className={`${ui.factsStrip} ${ui.factsStripThree}`}>
         <div className={ui.factCell}>
           <span className={ui.factLabel}>{props.kind === "deployment" ? text("目标 Core", "Business Core") : props.kind === "tenant" ? text("目标租户", "Tenant") : text("目标成员", "Member")}</span>
@@ -435,7 +435,7 @@ function CoreAccessEditor(props: Panel) {
         <div className={ui.factCell}>
           <span className={ui.factLabel}>{text("当前修订", "Current revision")}</span>
           <span className={ui.factValue}>{fact ? `v${fact.revision}` : "—"}</span>
-          <span className={ui.factSub}>{fact ? text("受 CAS 并发修订保护", "CAS protected") : text("尚未登记操作修订", "No recorded revision")}</span>
+          <span className={ui.factSub}>{text("读取时间", "Read at")} {new Date(query.dataUpdatedAt).toLocaleString(locale, { hour12: false })}</span>
         </div>
       </div>
 

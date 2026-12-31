@@ -1,7 +1,7 @@
 /** 公共目录选择真实租户/成员和已登记Core；授权命令及原结果由同一Core管理面板处理。 */
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { useSearchParams } from "react-router-dom";
+import { Link, useSearchParams } from "react-router-dom";
 import { Blocks, Box, Building2, Check, Truck, User, UserCheck, Users, X } from "lucide-react";
 import type { CoreSessionContext } from "@rental-os/core-contracts";
 import type { PlatformTenantSummary, SystemUserRow } from "@rental-os/platform-contracts";
@@ -11,7 +11,7 @@ import { CoreDeploymentAdmissionPanel, CoreMemberAssignmentPanel, CoreTenantGran
 import { useAdminSession } from "./runtime";
 import { useLocale } from "./app/locale";
 import { usePlatformApplication } from "./application-context";
-import { canManagePublicResource } from "./application-access";
+import { canManagePublicResource, canReadTenantSetup } from "./application-access";
 import ui from "./components/platform/PlatformConsole.module.css";
 import grantStyles from "./components/settings/MemberCoreGrants.module.css";
 
@@ -29,7 +29,7 @@ function MemberGrantsWorkbench({ cores, targets, loading, error, retry }: {
   targets: readonly Target[]; loading: boolean; error: unknown; retry: () => unknown;
 }) {
   const { brandName } = usePlatformApplication(), { locale } = useLocale(), en = locale === "en-US";
-  const { tenant } = useAdminSession();
+  const { tenant, user } = useAdminSession();
   const [params, setParams] = useSearchParams();
   const [keyword, setKeyword] = useState("");
   const requestedTarget = params.get("target");
@@ -48,7 +48,11 @@ function MemberGrantsWorkbench({ cores, targets, loading, error, retry }: {
   const visibleMembers = q ? targets.filter(item => `${item.name} ${item.account ?? ""} ${item.roleText ?? ""}`.toLowerCase().includes(q)) : targets;
 
   return <div className={grantStyles.page}>
-    <PageHeading title={en ? "Member Core access" : "成员 Core 分配"} brandName={brandName} />
+    <PageHeading title={en ? "Member Core access" : "成员 Core 分配"} brandName={brandName}
+      extra={!loading && !error && target && core && canReadTenantSetup(user) &&
+        <Link to={"/settings/tenant-setup?" + new URLSearchParams({ target: target.id, core: core.id })}>
+          {en ? "Setup checklist" : "启用清单"}
+        </Link>} />
     <header className={grantStyles.header}>
       <h2>{en ? "Member Core access" : "成员 Core 分配"}</h2>
       {tenant?.tenantName && <span className={grantStyles.tenantBadge}><Building2 size={14} aria-hidden="true" />{tenant.tenantName}</span>}
@@ -139,9 +143,9 @@ function MemberGrantsWorkbench({ cores, targets, loading, error, retry }: {
   </div>;
 }
 
-function AccessDirectory({ audience, cores, targets, loading, error, retry }: {
+function AccessDirectory({ audience, cores, targets, loading, error, retry, readAt }: {
   audience: "saas" | "tenant"; cores: readonly Pick<CoreSessionContext["assignable"][number], "id" | "name" | "version">[];
-  targets: readonly Target[]; loading: boolean; error: unknown; retry: () => unknown;
+  targets: readonly Target[]; loading: boolean; error: unknown; retry: () => unknown; readAt: number;
 }) {
   const { brandName } = usePlatformApplication(), { locale } = useLocale(), en = locale === "en-US";
   const [params, setParams] = useSearchParams();
@@ -166,8 +170,9 @@ function AccessDirectory({ audience, cores, targets, loading, error, retry }: {
     ? (en ? "Active" : "正常")
     : target?.status === "frozen" ? (en ? "Frozen" : "已冻结") : (en ? "Disabled" : "已停用");
 
-  return <><PageHeading title={title} brandName={brandName} />
-    <QueryState loading={loading} error={error} onRetry={retry}>
+  return <><PageHeading title={title} brandName={brandName}
+    summary={!loading && !error && readAt > 0 && <>{en ? "Registry read at" : "登记目录读取时间"} {new Date(readAt).toLocaleString(locale, { hour12: false })}</>} />
+    <QueryState loading={loading} error={error} onRetry={retry} hasData={false}>
       <div className={ui.root}>
         {selectionMissing && <Alert type="warning" title={en ? "The selection is outside the current authorized directory. Choose it again." : "所选对象不在当前授权目录中，请重新选择。"} />}
         {!error && !loading && (!cores.length
@@ -175,6 +180,7 @@ function AccessDirectory({ audience, cores, targets, loading, error, retry }: {
             <span className={ui.stateIcon}><Blocks size={20} strokeWidth={1.75} aria-hidden="true" /></span>
             <Empty description={audience === "saas" ? en ? "No Core is registered in this deployment." : "当前部署尚未注册业务 Core。"
               : en ? "Ask your SaaS administrator to enable a Core for this tenant." : "请联系 SaaS 管理员为租户开通业务 Core。"} />
+            {audience === "saas" && <Link to="/platform/core-packages">{en ? "Check installed packages" : "核对已安装的业务包"}</Link>}
           </div></section>
           : <>
             <section className={ui.panelCard} aria-label={en ? "Target and Core selection" : "授权对象与 Core 选择"}>
@@ -296,7 +302,7 @@ function TenantDirectory() {
   const cores = useQuery({ queryKey: [...key, "registered"], queryFn: ({ signal }) => api.registered(signal), meta: { liveRefresh: false } });
   return <AccessDirectory audience="saas" cores={cores.data ?? []} targets={(tenants.data ?? []).filter(item => item.tenantCode !== "platform")
     .map(item => ({ id: item.tenantId, tenantCode: item.tenantCode, name: item.tenantName, label: `${item.tenantName} (${item.tenantCode})`, status: item.tenantStatus }))}
-    loading={tenants.isPending || cores.isPending} error={tenants.error || cores.error}
+    loading={tenants.isPending || cores.isPending} error={tenants.error || cores.error} readAt={cores.dataUpdatedAt}
     retry={() => Promise.all([tenants.refetch(), cores.refetch()])} />;
 }
 
@@ -307,6 +313,7 @@ function MemberDirectory() {
     enabled: context.data?.canManageMembers === true, meta: { liveRefresh: false } });
   if (context.data && !context.data.canManageMembers) return <Result status="403" title="403" />;
   return <MemberGrantsWorkbench cores={context.data?.assignable ?? []} targets={(members.data ?? [])
+    .filter(item => item.tenantId === context.data?.tenantId && !item.isSaasAdmin)
     .map(item => ({ id: item.id, name: item.displayName, account: item.account, roleText: item.roleNames?.filter(Boolean)[0], label: `${item.displayName} (${item.account})`, status: item.isActive ? "active" : "disabled" }))}
     loading={context.isPending || !context.error && members.isPending} error={context.error || members.error}
     retry={async () => {

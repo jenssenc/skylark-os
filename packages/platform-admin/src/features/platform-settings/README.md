@@ -1,6 +1,12 @@
 # 公共平台管理界面
 
-本模块持有原组织列表、编辑表单、安全基线设置和运维概览。公共应用与原后台从同一出口消费组件、请求方法和双语文案，宿主供给当前会话、请求、查询缓存及 UIArc 适配。[正式包出口](../../../package.json) · [公共应用](../../application.tsx) · [请求与会话](../../runtime/index.ts)
+本模块持有企业启用清单、组织列表、编辑表单、安全基线设置和运维概览。公共应用与原后台从同一出口消费组件、请求方法和双语文案，宿主供给当前会话、请求、查询缓存及 UIArc 适配。[正式包出口](../../../package.json) · [公共应用](../../application.tsx) · [请求与会话](../../runtime/index.ts)
+
+## 企业启用
+
+平台管理员在 `/platform/core-access` 核对部署登记、准入与租户开通。目录为空时可进入[包管理](../core-packages/README.md)核对安装。租户管理员从企业资料或成员分配进入 `/settings/tenant-setup`，需同时有租户和成员管理权。此处只列已开通的可分配业务，不能从空列表推断部署未安装。
+
+业务准备只读查看人当前的[目录和范围](../../core/README.md#core首次设置)。未绑定或缺配置时，只链接同范围、已获权且登记为 `configuration` 的设置页。清单不会触发初始化。分配记录只说明所选成员获得了业务分配，首次办理仍以成员在原业务的回执为准。各项时间是本次会话最近一次成功读取的时间；读取失败时刷新核对。
 
 ## 阅读与接入
 
@@ -8,6 +14,7 @@
 | --- | --- |
 | [页面与客户端出口](index.ts) | `OrganizationsPage`、`PlatformSecuritySettings`、`PlatformSecurityOverview` 和公共客户端 |
 | [组织列表与编辑器](OrganizationsPage.tsx) | 原名称、编码、类型、父组织和状态字段；`embedded` 模式供原组织页签使用 |
+| [企业启用清单](TenantSetupPage.tsx) | 从企业资料或[成员分配](../../CoreAccessPage.tsx)进入，核对本人范围、配置缺项和所选成员的分配状态 |
 | [安全设置与概览](PlatformSecuritySettings.tsx) | 原登录限流、密码策略、脱敏和二次确认配置，沿原表单分区、校验及重新读取确认 |
 | [六个原接口](client.ts) | 复用宿主请求，保留路径、payload、操作人字段及失败 Promise；读取传递取消信号 |
 | [路由和可见性](platformSettingsAccess.ts) | 组织读取与全租户维护分别判定，安全基线读取与 SaaS 保存分别判定 |

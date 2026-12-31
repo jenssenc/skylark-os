@@ -1,20 +1,21 @@
 /** 企业启用只汇总当前授权读口。业务就绪属于查看人的当前范围，成员分配不证明本人已办理。 */
-import { useState } from "react";
+import { useState, useSyncExternalStore } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { Boxes, Building2, ClipboardCheck, ListChecks, RefreshCw, UserRoundCheck } from "lucide-react";
-import { coreNavigationEntries, matchesCoreScope } from "@rental-os/core-contracts";
+import { coreNavigationEntries, type CoreScopeReference } from "@rental-os/core-contracts";
 import type { PlatformTenantSummary, SystemUserRow } from "@rental-os/platform-contracts";
 import { useLocale } from "../../app/locale";
 import { canReadTenantSetup } from "../../application-access";
 import { usePlatformApplication } from "../../application-context";
-import { ActionButton, Button, DataTableStatus, Drawer, Progress, RecordFacts, Result, Select, Steps, Tabs, useCompactList } from "../../components/ui";
+import { ActionButton, Alert, Button, DataTableStatus, Drawer, Progress, RecordFacts, Result, Select, Steps, Tabs, useCompactList } from "../../components/ui";
 import { useCoreManagementApi, useCoreSession } from "../../core";
 import { readCoreNavigationPreference } from "../../core/shell-navigation";
 import { useMemberCoreScope } from "../../core/useCoreScope";
 import { useAdminSession } from "../../runtime";
 import { PageHeading, QueryState } from "../../shell";
 import { useAgentWorkspaceControls } from "../workbench/AgentResultWorkspace";
+import { agentTaskContainerKeyForCore } from "../workbench/agent-task-sources";
 import { canReadOrganizations, PLATFORM_SETTINGS_ROUTES } from "./platformSettingsAccess";
 import styles from "./TenantSetupPage.module.css";
 
@@ -63,12 +64,24 @@ function Checklist({ tenantId, userId, showOrganizations }: { tenantId: string; 
   const core = businessId !== null ? choices.find(row => row.id === businessId)
     : choices.find(row => row.id === initial?.coreId) ?? choices[0];
   const service = directory.data?.cores.find(row => row.core.id === core?.id);
-  const entry = pages && core && directory.canAccess(core.id, [])
-    ? entries.find(item => item.coreId === core.id
-      && !pages.get(item.key)?.definition.workEntry && !pages.get(item.key)?.definition.purpose) : undefined;
-  const page = entry && pages?.get(entry.key);
-  const container = page && getCoreContainer?.(page.coreId, page.definition.id);
-  const checkScope = Boolean(page && core && matchesCoreScope(core.scope, container));
+  // 停新时导航可能已换成原记录读页。业务准备只认当前获权的原页面和同范围配置页。
+  const available = entries.filter(item => {
+    const page = pages?.get(item.key);
+    return page && item.coreId === core?.id && page.path === item.path && !page.definition.workEntry
+      && directory.canAccess(item.coreId, page.definition.permissions);
+  });
+  const entry = available.find(item => !pages?.get(item.key)?.definition.purpose);
+  const settings = available.filter(item => pages?.get(item.key)?.definition.purpose === "configuration");
+  const scopeKey = (item: typeof entry) => {
+    const page = item && pages?.get(item.key);
+    if (!page || !service || service.core.version !== core?.version || !directory.isCurrent(page.coreId)) return null;
+    try { return agentTaskContainerKeyForCore(service.core.scope, getCoreContainer?.(page.coreId, page.definition.id)); }
+    catch { return null; }
+  };
+  const readScope = () => scopeKey(entry ?? settings[0]);
+  const key = useSyncExternalStore(session.runtime.subscribe, readScope, readScope);
+  const checkScope = key !== null;
+  const container: CoreScopeReference["container"] = key ? JSON.parse(key) : undefined;
   const scope = useMemberCoreScope(directory, checkScope && core ? core.id : "", container);
   const access = useQuery({
     queryKey: ["platform-core-access", epoch, tenantId, userId, "member", person?.id, core?.id],
@@ -81,14 +94,17 @@ function Checklist({ tenantId, userId, showOrganizations }: { tenantId: string; 
   const assignment = access.isSuccess && access.data.status === "recorded" ? access.data.assignment : undefined;
   const matched = assignment?.tenantId === tenantId && assignment.userId === person?.id && assignment.coreId === core?.id;
   const profileReady = profile.data?.tenantId === tenantId && profile.data.tenantStatus === "active" && Boolean(profile.data.tenantName.trim());
-  const ready = checkScope && scope.ready;
+  const observed = checkScope && scope.isCurrent();
+  const ready = observed && scope.ready;
+  const readSetup = () => observed ? settings.find(item => scopeKey(item) === key) : undefined;
+  const setup = useSyncExternalStore(session.runtime.subscribe, readSetup, readSetup);
   const assigned = Boolean(person?.isActive && person.roleIds.length && matched && assignment?.state === "assigned");
   const refreshing = directory.isFetching || profile.isFetching || members.isFetching || scope.isFetching || access.isFetching;
   const reload = async () => {
     const latest = await directory.refetch({ throwOnError: true });
     await Promise.all([profile.refetch({ throwOnError: true }),
       latest.data?.canManageMembers && members.refetch({ throwOnError: true }),
-      checkScope && core && directory.canAccess(core.id, []) && scope.refetch({ throwOnError: true }),
+      latest.data?.canManageMembers && checkScope && readScope() === key && scope.refetch({ throwOnError: true }),
       latest.data?.canManageMembers && core && latest.data.assignable.some(item => item.id === core.id) && person
         && access.refetch({ throwOnError: true })]);
   };
@@ -102,22 +118,27 @@ function Checklist({ tenantId, userId, showOrganizations }: { tenantId: string; 
   const waiting = en ? "Needs review" : "待核对";
   const confirmed = en ? "Verified" : "已核对";
   const scopeNote = !core ? (en ? "No business selected" : "尚未选定业务")
+    : !service ? (en ? "This business is not assigned to you. Ask a tenant administrator to check access." : "本人尚未获分配，请联系租户管理员核对。")
     : service?.admission.state === "stopped" ? (en ? "New work has been paused." : "此业务已暂停受理新工作。")
     : service?.admission.state === "unknown" ? (en ? "Availability could not be verified." : "暂时无法核对业务可用性。")
-    : !checkScope ? (en ? "Select an accessible business and workspace to check your scope." : "请切换到本人有权进入的业务和空间后核对。")
-    : scope.isPending ? t("加载中") : scope.data?.status === "unbound" ? (en ? "Workspace not linked yet." : "当前业务范围尚未绑定。")
+    : !entry && !settings.length ? (en ? "No authorized business or setup page is available." : "本人暂无可进入的业务页或配置页。")
+    : !checkScope ? (en ? "Check your workspace and refresh." : "暂时无法核对当前范围，请检查所在空间后刷新。")
+    : scope.isPending ? t("加载中") : !observed ? (en ? "Cannot verify readiness. Refresh to try again." : "暂时无法核对业务准备情况，请刷新重试。")
+    : scope.data?.status === "unbound" ? (en ? "Workspace not linked yet." : "当前业务范围尚未绑定。")
     : scope.data?.status === "bound" && scope.data.readiness.status === "configuration_required"
       ? scope.data.readiness.missing.map(item => item.message).join(en ? ", " : "、")
       : ready ? (en ? "Your current business scope is ready." : "你当前的业务范围已就绪。")
-      : (en ? "Readiness could not be verified. Check the workspace and refresh." : "尚未核实就绪状态，请核对所在空间后刷新。");
+      : (en ? "A business dependency is unavailable. Contact the business administrator." : "业务依赖暂不可用，请联系业务管理员核对。");
   const memberPath = person ? "/tenant/accounts?memberId=" + encodeURIComponent(person.id) : "/tenant/accounts";
   const assignmentPath = person && core ? "/settings/member-cores?" + new URLSearchParams({ target: person.id, core: core.id }) : undefined;
   const rolePath = person ? "/settings/users/" + encodeURIComponent(person.id) : undefined;
   const memberAccess = !person || !core ? waiting : access.isPending ? t("加载中")
     : access.error ? (en ? "Unable to verify. Refresh to try again." : "分配读取失败，请刷新核对。")
+    : access.data?.status === "unavailable" ? (en ? "Business not assigned" : "尚未分配此业务")
     : !matched ? (en ? "Assignment unconfirmed" : "业务分配待核对")
     : assignment?.state === "assigned" ? (en ? "Business assigned" : "业务已分配") : (en ? "Assignment revoked" : "业务分配已撤回");
   const activeBusiness = core && (businessNames?.[core.id] ?? core.name);
+  const readTime = (value: number) => new Date(value).toLocaleString(locale, { hour12: false });
   const otherChoices = choices.filter(item => item.id !== core?.id);
   const viewConditions = <Button icon={<ListChecks size={16} />} onClick={() => setRequirementsOpen(true)}>
     {en ? "View requirements" : "查看准备条件"}
@@ -137,13 +158,16 @@ function Checklist({ tenantId, userId, showOrganizations }: { tenantId: string; 
       {!canManage || !profileName ? <Result status="403" title="403" /> : <>
         <header className={styles.header}>
           <span className="uxd-symbol" aria-hidden="true"><Building2 size={18} /></span>
-          <div><h2>{profileName}</h2><span>{completed} / 4 {en ? "verified" : "已核对"}</span></div>
+          <div><h2>{profileName}</h2><span>{completed} / 4 {en ? "verified" : "已核对"}
+            {directory.dataUpdatedAt > 0 && <> · {en ? "Directory read at" : "目录读取时间"} {readTime(directory.dataUpdatedAt)}</>}</span></div>
           <ActionButton icon={<RefreshCw size={15} />} variant="secondary" label={t("刷新")} disabled={refreshing} onAction={reload} />
         </header>
         {narrow ? <Progress percent={completed * 25} showInfo={false} /> : <Steps current={steps.findIndex(item => !item.done)}
           items={steps.map(item => ({ title: item.title, description: item.done ? confirmed : waiting }))} />}
-        {!choices.length ? <Result icon={<Boxes />} title={en ? "No business enabled yet" : "企业还没有启用业务"}
-          subTitle={en ? "Confirm the service version and enterprise access before assigning members." : "请先核对服务版本和企业使用权，再安排成员分配。"}
+        {(businessId !== null && !core || params.has("target") && !person) && <Alert type="warning" showIcon
+          title={en ? "Your selection is outside the current directory. Choose again." : "所选成员或业务不在当前授权目录中，请重新选择。"} />}
+        {!choices.length ? <Result icon={<Boxes />} title={en ? "No business available for assignment" : "当前没有可分配的业务"}
+          subTitle={en ? "Ask the platform administrator to check installation and enterprise access." : "请联系平台管理员核对业务安装和企业使用权。"}
           extra={viewConditions} /> : <>
         <div className={styles.filters}>
           <div><span>{en ? "Business" : "业务"}</span>
@@ -204,9 +228,13 @@ function Checklist({ tenantId, userId, showOrganizations }: { tenantId: string; 
               { key: "scope", label: en ? "My current scope" : "我的业务范围", value: scopeNote },
               { key: "member", label: en ? "Member" : "成员", value: person?.displayName ?? waiting },
               { key: "assignment", label: en ? "Member access" : "成员访问权", value: memberAccess },
-              { key: "roles", label: en ? "Base roles" : "租户基础角色", value: person?.roleNames.join(en ? ", " : "、") || waiting }
+              { key: "roles", label: en ? "Base roles" : "租户基础角色", value: person?.roleNames.join(en ? ", " : "、") || waiting },
+              ...(observed ? [{ key: "scope-time", label: en ? "Scope checked at" : "范围核对时间", value: readTime(scope.dataUpdatedAt) }] : []),
+              ...(access.isSuccess && (matched || access.data.status === "unavailable")
+                ? [{ key: "access-time", label: en ? "Assignment checked at" : "分配核对时间", value: readTime(access.dataUpdatedAt) }] : [])
             ]} />
-            {entry && checkScope && <Link to={entry.path}>{entry.label}</Link>}
+            {setup && <Link to={setup.path}>{setup.label}</Link>}
+            {entry && ready && <Link to={entry.path}>{entry.label}</Link>}
             {otherChoices.length > 0 && <><h3>{en ? "Other enabled businesses" : "其他已开通业务"}</h3>
               <RecordFacts layout="rows" items={otherChoices.map(item => ({ key: item.id, label: businessNames?.[item.id] ?? item.name, value: item.version }))} />
             </>}
