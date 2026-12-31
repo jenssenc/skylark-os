@@ -594,18 +594,46 @@ function referenceSide(rule, table) {
 
 // 外键列只能定位原对象。两侧核对还要保留原作用域、输入修订及已冻结的凭据，
 // 不按列名猜新关系，也不把可空的历史摘要补成今天的值。
+const eventEvidence = ["eventType", "resourceRevision", "sourceHash", "deduplicationKey", "status", "fence"];
 const referenceEvidence = new Map([
   ["platform.auth_sessions", ["audience", "revokedAt", "expiresAt"]],
   ["platform.OperationLog", ["workspaceId", "rentalOrderId"]],
   ["rental.workspace_members", ["roleId", "isActive", "updatedAt"]],
-  ["ai-native.ai_automation_inputs", ["inputRevision", "resourceRevision", "inputHash", "authorityHash"]],
-  ["rental-ai-ext.ai_business_failure_outbox", ["eventType", "resourceRevision", "sourceHash"]],
+  ["ai-native.ai_automation_inputs", ["inputRevision", "resourceRevision", "deduplicationKey", "inputHash", "authorityHash"]],
+  ["rental-ai-ext.ai_business_failure_outbox", eventEvidence],
   ["rental-ai-ext.ai_inspection_evidence_bindings", ["ownerId", "orderId", "attachmentRevision", "bindingFingerprint",
     "uploadSessionId", "storageFingerprint", "contentHash"]],
   ["rental-ai-ext.ai_client_booking_drafts", ["revision", "inputHash", "bindingHash", "policyHash"]],
   ["rental-ai-ext.ai_task_quote_selections", ["revision", "originalInputHash", "selectionFingerprint", "inputHash"]],
   ["rental-ai-ext.ai_approved_order_snapshots", ["contentHash"]],
-  ["rental-ai-ext.ai_approval_reprepares", ["commandHash", "originalPayloadHash", "replacementPayloadHash", "planHash", "proofHash"]]
+  ["rental-ai-ext.ai_approval_reprepares", ["operationKey", "commandHash", "originalPayloadHash", "replacementRunId",
+    "replacementPayloadHash", "planHash", "proofHash"]]
+]);
+
+// 首项为查回依据，后续为父行需复核的字段；原外键、父主键和归属键按已装结构补齐。
+// 更新时间仅供比对两次观察，不能代替原版本、签发授权或解除同库锁。
+const referenceReads = new Map([
+  ["platform.Tenant", ["platform-fact", "status", "updatedAt"]],
+  ["platform.User", ["platform-fact", "isActive", "updatedAt"]],
+  ["platform.Role", ["platform-fact", "isActive", "updatedAt"]],
+  ["platform.OrganizationUnit", ["platform-fact", "status", "updatedAt"]],
+  ["platform.FileAsset", ["file-version", "businessModule", "businessType", "businessId", "uploadedBy", "uploadScene", "status", "updatedAt"]],
+  ["rental.business_workspaces", ["core-object", "status", "updatedAt"]],
+  ["rental.rental_orders", ["core-object", "status", "updatedAt"]],
+  ["rental.rental_fulfillment_locations", ["core-object", "status", "updatedAt"]],
+  ["rental.rental_notification_logs", ["core-object", "status", "revision"]],
+  ["rental.rental_payment_refunds", ["core-object", "status", "revision"]],
+  ["rental.rental_inspection_records", ["core-object", "revision"]],
+  ["rental.tenant_rental_profiles", ["core-object", "configurationRevision"]],
+  ["rental.rental_core_state_snapshots", ["core-object", "configurationRevision"]],
+  ["rental.rental_tenant_business_settings", ["core-object", "settingsRevision"]],
+  ["rental-ai-ext.ai_business_failure_outbox", ["business-event", ...eventEvidence]],
+  ["ai-native.ai_client_scene_materials", ["ai-original", "revision", "materialHash", "bindingHash"]],
+  ["ai-native.ai_task_original_requests", ["ai-original", "revision", "contentHash", "authorizationBindingHash"]],
+  ["ai-native.ai_runs", ["ai-original", "sequence", "revision", "status", "fencingToken"]],
+  ["ai-native.ai_steps", ["ai-original", "runId", "revision", "status", "effect"]],
+  ["ai-native.ai_proposal_actions", ["ai-original", "proposalRevision", "requestFingerprint"]],
+  ["ai-native.ai_proposal_versions", ["ai-original", "revision", "payloadHash"]]
 ]);
 
 /** 盘点原关系的替代责任，不能凭此解除约束。保存原行与引用的完整条件，
@@ -618,20 +646,27 @@ function referenceObligations(tables, foreignKeys) {
     if (!column) throw new Error("双边引用缺少原核对字段：" + shape.name + "." + name);
     return { name, type: column.type, nullable: column.nullable };
   });
+  const projection = (shape, owner, columns, evidence, label) => {
+    const primary = shape.indexes.find(i => i.primary)?.columns;
+    if (!primary?.length || fields(shape, primary).some(c => c.nullable)) throw new Error("双边引用缺少原主键：" + label);
+    const keys = [...new Set([...primary, ...owner.keys.map(k => k.replace(/\?$/, "")), ...columns, ...evidence])];
+    return { primary, compare: fields(shape, keys) };
+  };
   for (const fk of foreignKeys) {
     const { table, name, columns, targetTable, targetColumns, deleteRule, updateRule } = fk;
     const from = referenceSide(fk.child, table), to = referenceSide(fk.parent, targetTable);
     if (from === to) continue;
     const child = shapes.get(table), parent = shapes.get(targetTable);
-    const primary = child.indexes.find(i => i.primary)?.columns;
     const label = table + "." + name;
     const evidence = referenceEvidence.get(from + "." + table) ?? [];
+    const [read, ...parentEvidence] = referenceReads.get(to + "." + targetTable) ?? [];
+    if (!read) throw new Error("双边引用缺少原事实来源：" + label);
     const lookup = fields(parent, targetColumns);
-    if (!primary?.length || fields(child, primary).some(c => c.nullable) || lookup.some(c => c.nullable)
-      || columns.length !== targetColumns.length
+    if (lookup.some(c => c.nullable) || columns.length !== targetColumns.length
       || !parent.indexes.some(i => i.unique && sameKeys(i.columns, targetColumns)))
       throw new Error("无法按原键核对双边引用：" + label);
-    const compare = [...new Set([...primary, ...fk.child.keys.map(k => k.replace(/\?$/, "")), ...columns, ...evidence])];
+    const { primary, compare } = projection(child, fk.child, columns, evidence, label);
+    const target = projection(parent, fk.parent, targetColumns, parentEvidence, label);
     const nullable = fields(child, columns).filter(c => c.nullable).map(c => c.name);
     // 限制操作须阻止新的并发引用直至核清。旧级联由两侧各守原账，禁止推导为跨库删除许可。
     if (!["RESTRICT", "CASCADE"].includes(updateRule)
@@ -639,11 +674,7 @@ function referenceObligations(tables, foreignKeys) {
       throw new Error("缺少双边引用的原动作责任：" + label);
     result.set(label, {
       from, table, primary, columns, nullable, to, targetTable, targetColumns,
-      deleteRule, updateRule,
-      // 只列需复核的依据。具体核权、版本及保留期限仍由原事实端口裁定。
-      read: to === "platform" ? (targetTable === "FileAsset" ? "file-version" : "platform-fact")
-        : to === "ai-native" ? "ai-original" : to === "rental-ai-ext" ? "business-event" : "core-object",
-      compare: fields(child, compare), lookup
+      deleteRule, updateRule, read, compare, lookup, targetPrimary: target.primary, targetCompare: target.compare
     });
   }
   return result;

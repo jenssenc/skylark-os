@@ -141,7 +141,7 @@ function inventory(target, names, baseline = false) {
   }));
 }
 function auditStructure(target, names, baseline) {
-  const { tables, registered: checked, statements } = inventory(target, names, baseline);
+  const { tables, registered: checked, statements, references } = inventory(target, names, baseline);
   const own = new Map(tables.map(table => [table.name, table]));
   assert.deepEqual(new Set(checked.keys()), new Set(own.keys()), "有表未核归属");
   const verify = checkInheritance(own, checked);
@@ -161,7 +161,7 @@ function auditStructure(target, names, baseline) {
       assert.ok(table.indexes.some(ix => fk.columns.every((c, i) => ix.columns[i] === c)), `外键缺前导索引：${table.name}.${fk.name}`);
     }
   }
-  return tables;
+  return references;
 }
 
 // 只投影核归属需要的列。按每个组合的真实外键和原主键找行，保留零行、多行及不同快照。
@@ -239,8 +239,10 @@ test("§7.2 原 732 表、1,180 外键及全量增量、选装、后置迁移的
     ["platform", ["mcp-server"]], ["platform", ["platform-bridge"]],
     ...Array.from(independent, ([name, core]) => [core, [name]])
   ]) {
-    if (names.every(name => byName.get(name).baseline)) auditStructure(target, names, true);
-    auditStructure(target, names, false);
+    // 平台增量对两种组合同时生效，不能只在增量安装后互相比较。
+    const original = names.every(name => byName.get(name).baseline) && auditStructure(target, names, true);
+    const current = auditStructure(target, names, false);
+    if (original) assert.deepEqual(current, original, names.join("+") + " 增量改变原双边引用的核对条件");
   }
   requiredChecks.delete("迁移清单");
 });
