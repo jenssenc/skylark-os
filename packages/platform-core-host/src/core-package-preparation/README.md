@@ -107,6 +107,18 @@ GitHub 传输复用正式 `@rental-os/core-contracts/github-http`。本模块通
 
 `target.accept` 必须由独立受管进程持久受理原号、独立验签、在切换前复权，并沿同一目标互斥及原发布流程处理实际切换；本适配不执行构建、迁移、命令或重启。`target.readOriginal` 只核原派发，返回独立观察信任根签名的原操作、实际锁及核验收据。成功须有健康和约定冒烟依据，确认失败须有原锁未变及无未决切换依据；其余保持 pending/unknown。原应用还将实际锁与原候选或原基线逐项核同。签发配置、部署权或维护批准失效不关闭仍有权的原读取；缺目标独立读口时拒绝相关新部署。目标读取须重新提供有效观察，不以旧观察到期推断失败或可重做。该适配的离线通过不证明独立部署进程、实际主机身份、数据库权利或版本切换已核收。
 
+### 独立目标端的受理与原号观察
+
+[目标模块](deployment-target.ts)的 `createCorePackageDeploymentTarget` 实现上述同一 `target.accept/readOriginal` 合同，独立受管 Supervisor 经正式服务端出口 `@rental-os/platform-core-host/core-package-preparation/deployment-target` 静态装配。该子路径与既有 Web 使用的包管理入口分开，不自动加载独立目标、安装切换执行器或提供目标权限；没有 Web 路由、命令、作业扫描或自动重试。实际目标仍通过原参加者交接，不经私有深层导入绕过公共装配。
+
+目标配置固定 `targetId`、原候选/派发存储的同一绝对根和分离的意图、观察公钥。新受理先核原 `.deployment-<sha256>.json` 与 `.deployment-id-<dispatchId>.json` 双向绑定，再核签名、原候选、两版锁、原文件摘要和时限。`authority.withAccess(operation, purpose, work)` 须由目标原权威持有当前身份/许可/批准及部署状态的围栏；`work(revalidate)` 前后和持久受理前均复权。`accept` 不消费第二份批准，签名不授予部署许可。缺权威或独立观察来源拒绝新受理。
+
+目标在同一根以独占创建、同步落盘的 `.deployment-accepted-<sha256>.json` 保存收到的原签名意图。它是同一派发的不可变受理凭证，没有新任务号或独立状态账，不能替代原双向绑定、作为切换队列或单凭该文件触发执行。同号重放只按当前原读权核同一凭证，不改有效期、不重签、不再受理。异载、换主体/批准/目标、单边绑定或损坏凭证均拒绝；写入中断、进程重启或失应答只沿原号核对，不清文件后重做。
+
+`read_original` 沿独立当前读权调用目标原 `observation.readOriginal(operation)`，原样核验并交回既有签名收据：目标、操作、原锁与文件摘要、结果状态、实际锁及核验收据均须一致。末次复权后再核观察时效。新办签发配置或原意图过期不撤销独立原读；当前读权撤回、观察过期、缺来源或错绑不返回收据。模块不生成成功/失败观察，不把受理、在磁盘发现文件或安装脚本退出当作版本切换。
+
+目标提供方仍须交付三类实际依据，缺件仅停止相应路径：受管目标身份及原存储归属；能核原经办人、许可、维护批准/窗口、制品和基线且可重新核权的来源；原发布/恢复生命周期的受控切换、互斥以及按同一派发号取得的实际锁、健康/冒烟或原锁未变/无未决变更的签名观察。现有 `platform-doctor-install` 负责本地安装观察、迁移和初始化，`platform-doctor-upgrade` 负责候选准备；固定 Rental 配对更新器保持原范围，均不能据此冒充上述通用目标。软件边界的离线验证与真实受管目标、运行切换和恢复分别核收。
+
 正式入口为 `POST /api/platform/core-packages/dispatch-deployment`，请求只有 `sha256`、UUID `dispatchId` 和原 `approvalReference`。UUID 在正式合同中统一为小写，大小写写法不能形成另一派发身份。宿主 API 使用原 SaaS 身份及 `system:tenant:manage`，目标许可仍由执行器再核。准备相同候选不会产生新的部署许可。`POST /api/platform/core-packages/deployment-receipt` 只接收同一 `sha256`、`dispatchId`；两条路径及类型由 `.../core-package-preparation/deployment-protocol` 同源导出。
 
 应用把真实 `submit` 放进上述围栏，在原候选目录旁以独占文件 `.deployment-<sha256>.json` 及 `.deployment-id-<dispatchId>.json` 持久绑定候选、派发 ID、原主体、执行器及批准引用，两份绑定写完并同步后才提交。文件不包含凭据。候选与派发 ID 双向唯一；并发或重启后的同 ID 请求只核原结果，换候选、ID、主体、批准或执行器不能重派。原文件缺损、单边绑定、部分写入或提交失应答保留 `unknown`／冲突，不能删除意图再试。真正重新执行须交目标执行器的原恢复流程，不由此入口自动重做。

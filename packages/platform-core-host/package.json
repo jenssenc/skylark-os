@@ -129,6 +129,10 @@
       "types": "./dist/core-package-preparation/index.d.ts",
       "default": "./dist/core-package-preparation/index.js"
     },
+    "./core-package-preparation/deployment-target": {
+      "types": "./dist/core-package-preparation/deployment-target.d.ts",
+      "default": "./dist/core-package-preparation/deployment-target.js"
+    },
     "./core-package-audit": {
       "types": "./dist/core-package-audit.d.ts",
       "default": "./dist/core-package-audit.js"
@@ -240,6 +244,9 @@
       ],
       "core-package-preparation": [
         "dist/core-package-preparation/index.d.ts"
+      ],
+      "core-package-preparation/deployment-target": [
+        "dist/core-package-preparation/deployment-target.d.ts"
       ],
       "core-package-audit": [
         "dist/core-package-audit.d.ts"
