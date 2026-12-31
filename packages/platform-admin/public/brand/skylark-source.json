@@ -4,27 +4,27 @@
     "品牌蓝圆角云雀图标（#2563EB 圆角底配纯白昂首云雀）在浅色与深色界面保持一致品牌识别；英文与中英双语组合标按站内主题切换深色/纯白原稿。",
     "浏览器favicon保留原图标路径并带媒体查询定义，租户自定义品牌与图标继续优先。"
   ],
-  "brand": "云雀SaaS / Skylark SaaS",
+  "brand": "云雀 OS / Skylark OS",
   "files": [
     {
       "file": "skylark-icon.svg",
-      "sha256": "f29cd5fe680765f7f8da9b13974d167862b85a6758c5ecbc5b171aecc601c604"
+      "sha256": "3311b5b7f5e79b5ece2718ea3a4ace4b50e24f95c59a2c2de17b3ca06af25434"
     },
     {
       "file": "skylark-mark.svg",
-      "sha256": "f7a883f08d99a5357b038f3597ee1614e19cb350a8604804d620876914a1c026"
+      "sha256": "8110ed76cab83493410c7bb55d582827e21b8d4547de62cb0983ab3f63d492bf"
     },
     {
       "file": "skylark-favicon.svg",
-      "sha256": "e80a465213333d4d8b1e146512df2d8f81cbd5eab644bb499e10501059badd42"
+      "sha256": "c839125584279bb37dfe307872409d03cc31b079a3db2fc78c439f832f5cb386"
     },
     {
       "file": "skylark-icon-black.svg",
-      "sha256": "995588fcb41ee985db36c64b1cf8790532617598b7687353fb25c42f32ae2372"
+      "sha256": "b0fb430d09ed05181eade548613163c830292d058b2c8fc821fa1b7d1f452eeb"
     },
     {
       "file": "skylark-icon-white.svg",
-      "sha256": "b5c3d0d4295a8bf86c1e54fe2bf51668f32ca7245dd2984b42d939de7ad11df9"
+      "sha256": "1a374ca4bdaefb3f5f9cb8f63418747fdfa0a82d744743352bbd96a7ddac5dda"
     },
     {
       "file": "skylark-wordmark-black.svg",
@@ -36,24 +36,24 @@
     },
     {
       "file": "skylark-logo-black.svg",
-      "sha256": "d344d10c4e86654b856a7af4822ca4b99410b20e27515f1e5e49a20ba803b4e9"
+      "sha256": "cac54aa58207fe0f8fbae46b2325a308d6569c766c8dddb0bbed5e7bdd609237"
     },
     {
       "file": "skylark-logo-white.svg",
-      "sha256": "e79ba0fc7d59ca5b8e48dc466e35920b8228e6d17c62865b0013f9a57ae4254f"
+      "sha256": "b7414b3e8d827b02d87f2eea92b80475b642abd41a6a54c7c2c3f0d9e48a2b87"
     },
     {
       "file": "skylark-bilingual-black.svg",
-      "sha256": "1f5d9d4d5c8dc94fcb1ec7569f9d61d7c626d93dcbac6623abaebf90ce1fbbd2"
+      "sha256": "fa8f346258e78e1a6f43d0d2803759bf73a4af305dea5bca66172273f84aa2ac"
     },
     {
       "file": "skylark-bilingual-white.svg",
-      "sha256": "0d11342651ac455d12ae2d7ae1ace0c5d019754484b22288636fccf1bea7087c"
+      "sha256": "d3b4c5f87b6c4bbffd60c6d99a8cfb65b28d61c9840e5a00ef86e8ea2d5a1dde"
     }
   ],
   "hashEncoding": "UTF-8, CRLF normalised to LF for Git checkout portability",
   "source": {
-    "authorization": "负责人确认采用 skylark-07-perky 定稿并将平台品牌定名为云雀SaaS（Skylark SaaS）",
+    "authorization": "负责人确认采用 skylark-07-perky 定稿并将平台品牌定名为云雀 OS（Skylark OS）",
     "selection": "skylark-07-perky 昂首云雀纯矢量图形与中英双语/英文无外部字体依赖纯矢量字标",
     "storage": "维护者确认定稿；构建使用本目录中的纯矢量运行资源"
   },

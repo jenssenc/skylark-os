@@ -1,7 +1,7 @@
 import type { AuthUser, TenantIdentity } from "@rental-os/platform-contracts";
 
-export const ADMIN_BRAND_NAME = "云雀SaaS";
-export const ADMIN_BRAND_NAME_EN = "Skylark SaaS";
+export const ADMIN_BRAND_NAME = "云雀 OS";
+export const ADMIN_BRAND_NAME_EN = "Skylark OS";
 export function localizeAdminBrandName(brandName: string, locale?: string) {
   return brandName === ADMIN_BRAND_NAME && locale === "en-US" ? ADMIN_BRAND_NAME_EN : brandName;
 }

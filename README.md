@@ -1,14 +1,14 @@
-# Skylark SaaS
+# Skylark OS
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="packages/platform-admin/public/brand/skylark-logo-white.svg">
-  <img src="packages/platform-admin/public/brand/skylark-logo-black.svg" alt="Skylark SaaS" width="240">
+  <img src="packages/platform-admin/public/brand/skylark-logo-black.svg" alt="Skylark OS" width="240">
 </picture>
 
-**Open-source, Agent-first multi-tenant Business OS foundation for autonomous Business Cores.**
+**Open-source, Agent-Native Multi-Tenant Business OS for autonomous Business Cores.**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Release](https://img.shields.io/github/v/release/jenssenc/skylark-saas?label=Base&color=0F766E)](https://github.com/jenssenc/skylark-saas/releases/latest)
+[![Release](https://img.shields.io/github/v/release/jenssenc/skylark-os?label=Base&color=0F766E)](https://github.com/jenssenc/skylark-os/releases/latest)
 [![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22.12-339933.svg)](package.json)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.9-3178C6.svg)](package-lock.json)
 [![NestJS](https://img.shields.io/badge/NestJS-10-E0234E.svg)](apps/platform-api/README.md)
@@ -18,9 +18,9 @@
 
 ---
 
-Foundation models solve general reasoning; **Skylark SaaS** solves how reasoning executes safely inside real enterprise operations.
+Foundation models solve general reasoning; **Skylark OS** solves how reasoning executes safely inside real enterprise operations.
 
-Skylark SaaS provides an industry-agnostic multi-tenant kernel (identity, org RBAC, cross-Core object references, transactional events, Model Gateway, and shared UI shell) onto which vertical domains—Rental, CRM, Multimodal/TMS, Ticketing, or custom packages—mount as isolated **Business Cores**. Every installed Core acts simultaneously as:
+Skylark OS provides an industry-agnostic multi-tenant kernel (identity, org RBAC, cross-Core object references, transactional events, Model Gateway, and shared UI shell) onto which vertical domains—Rental, CRM, Multimodal/TMS, Ticketing, or custom packages—mount as isolated **Business Cores**. Every installed Core acts simultaneously as:
 
 1. **A structured capability pack for Agents** — exposing typed `read / simulate / draft / commit` capabilities, mandatory domain checkpoints, and versioned proposal targets under enterprise-governed templates.
 2. **A complete operational GUI for humans** — mounted in the same unified shell beneath the Agent Workbench for supervision, approval, manual takeover, or zero-AI operation without re-login.
@@ -28,7 +28,7 @@ Skylark SaaS provides an industry-agnostic multi-tenant kernel (identity, org RB
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset=".github/media/skylark-agent-workbench-dark.png">
-    <img src=".github/media/skylark-agent-workbench-light.png" alt="Skylark SaaS Workspace" width="100%">
+    <img src=".github/media/skylark-agent-workbench-light.png" alt="Skylark OS Workspace" width="100%">
   </picture>
 </p>
 
@@ -42,7 +42,7 @@ flowchart TD
   Runtime --> Cap[Governed Capability Layer · Discovery, Live ACLs, Proposals & OAuth MCP]
   GUI --> Cap
   Cap --> Cores[Autonomous Business Cores · Rental / CRM / Tickets / Custom Cores]
-  Kernel[Skylark SaaS Kernel · Multi-Tenancy, Org RBAC, CoreObjectReference, Reliable Events, Model Gateway, Audit]
+  Kernel[Skylark OS Kernel · Multi-Tenancy, Org RBAC, CoreObjectReference, Reliable Events, Model Gateway, Audit]
   Kernel -.Shared Authority.-> Runtime
   Kernel -.Shared Authority.-> Cap
   Kernel -.Shared Authority.-> Cores
@@ -139,7 +139,7 @@ Attach a new domain Core without modifying `platform-*` or `core-*`—full walkt
 npm run build -w @rental-os/core-contracts
 node packages/core-contracts/dist/capabilities.js --query SaveButton --json
 node packages/core-contracts/dist/check.js <core-dir> --host <host-json> --json
-npm run export:platform -- --repo . --repository https://github.com/jenssenc/skylark-saas --commit <full-sha> --out skylark-saas-platform.tgz
+npm run export:platform -- --repo . --repository https://github.com/jenssenc/skylark-os --commit <full-sha> --out skylark-os-platform.tgz
 ```
 
 ## Verification & Compatibility

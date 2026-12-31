@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 100 100" fill="none" role="img" aria-label="Skylark SaaS Favicon">
-  <title>云雀SaaS Favicon（自适应浅/深色浏览器标签栏）</title>
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 100 100" fill="none" role="img" aria-label="Skylark OS Favicon">
+  <title>云雀 OS Favicon（自适应浅/深色浏览器标签栏）</title>
   <style>
     .skylark-tile { fill: #2563eb; }
     @media (prefers-color-scheme: dark) {

@@ -18,14 +18,14 @@ const icons = load('packages/platform-admin/src/app/brandIcon.ts', {
 const brand = load('packages/platform-admin/src/app/branding.ts');
 const tenant = { brandLogoUrl: '/uploads/tenant.svg', faviconUrl: '/uploads/not-the-logo.png' };
 const member = { isSaasAdmin: false };
-assert.equal(brand.ADMIN_BRAND_NAME, '云雀SaaS');
-assert.equal(brand.ADMIN_BRAND_NAME_EN, 'Skylark SaaS');
-assert.equal(brand.localizeAdminBrandName(brand.ADMIN_BRAND_NAME, 'zh-CN'), '云雀SaaS');
-assert.equal(brand.localizeAdminBrandName(brand.ADMIN_BRAND_NAME, 'en-US'), 'Skylark SaaS');
+assert.equal(brand.ADMIN_BRAND_NAME, '云雀 OS');
+assert.equal(brand.ADMIN_BRAND_NAME_EN, 'Skylark OS');
+assert.equal(brand.localizeAdminBrandName(brand.ADMIN_BRAND_NAME, 'zh-CN'), '云雀 OS');
+assert.equal(brand.localizeAdminBrandName(brand.ADMIN_BRAND_NAME, 'en-US'), 'Skylark OS');
 assert.equal(brand.localizeAdminBrandName('租户品牌', 'en-US'), '租户品牌');
 assert.equal(brand.resolveAdminBrandName({ brandName: '租户品牌', tenantName: '租户全称' }, member), '租户品牌');
 assert.equal(brand.resolveAdminBrandName({ tenantName: '租户全称' }, member), '租户全称');
-assert.equal(brand.resolveAdminBrandName({ brandName: '租户品牌' }, { isSaasAdmin: true }), '云雀SaaS');
+assert.equal(brand.resolveAdminBrandName({ brandName: '租户品牌' }, { isSaasAdmin: true }), '云雀 OS');
 assert.equal(brand.resolveAdminLogo(tenant, member), tenant.brandLogoUrl);
 for (const resolve of [brand.resolveAdminMark, brand.resolveAdminFavicon]) {
   assert.equal(resolve(tenant, member), tenant.brandLogoUrl);

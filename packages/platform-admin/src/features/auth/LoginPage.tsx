@@ -350,7 +350,7 @@ export function AdminLoginPage({ brandName, tenantCode: urlTenantCode, expired, 
                 {locale === "en-US" ? "Made by " : "由 "}
                 <a href="https://github.com/jenssenc" target="_blank" rel="noopener noreferrer">jenssenc</a>
                 {locale === "en-US" ? ". Source code on " : " 制作。源码发布在 "}
-                <a href="https://github.com/jenssenc/skylark-saas" target="_blank" rel="noopener noreferrer">GitHub</a>
+                <a href="https://github.com/jenssenc/skylark-os" target="_blank" rel="noopener noreferrer">GitHub</a>
                 {locale === "en-US" ? "." : "。"}
               </footer>
             </div>
