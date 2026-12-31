@@ -58,6 +58,7 @@
       "blueprint": ["dist/blueprint.d.ts"],
       "resource": ["dist/resource.d.ts"],
       "server-sdk": ["dist/server-sdk.d.ts"],
+      "testing": ["dist/testing.d.ts"],
       "doctor": ["dist/doctor.d.ts"],
       "scaffold": [
         "dist/scaffold.d.ts"
@@ -153,6 +154,7 @@
     },
     "./resource": { "types": "./dist/resource.d.ts", "default": "./dist/resource.js" },
     "./server-sdk": { "types": "./dist/server-sdk.d.ts", "default": "./dist/server-sdk.js" },
+    "./testing": { "types": "./dist/testing.d.ts", "default": "./dist/testing.js" },
     "./doctor": { "types": "./dist/doctor.d.ts", "default": "./dist/doctor.js" },
     "./scaffold": {
       "types": "./dist/scaffold.d.ts",

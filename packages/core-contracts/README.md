@@ -338,6 +338,27 @@ node packages/core-contracts/dist/plan.js --before <原公开检出目录> --aft
 
 [生成 Core CI](../../.github/workflows/zelo-core-starter-ci.yml)给出可复现的完整命令：从固定公开源码归档生成、按本 Core README 扩展、制作/准备标准包，再用独占 PostgreSQL 17 和临时身份运行正式 API/后台。它复用镜像预装的 Chrome/ChromeDriver 做必要页面操作，保留 HTTP 权限拒绝及停用/重开和进程重启回读；不连接部署者已有数据库、不携带真实供应商凭据，任务材料退出时清理。生成的临时 Core Git 提交仅用于 CI，不是可下载的公开发行。
 
+## 隔离库合规核验
+
+从 Node 侧的 [`@rental-os/core-contracts/testing`](src/testing.ts) 调用 `runCoreComplianceSuite`。它沿用 [Core 注册](src/server.ts)和宿主版本，不加载清单指定的代码，不要求安装示例包。只传 `{ manifest, server, host, others?, ai? }` 是离线预检，不访问数据库，`passed` 始终为假。单独装配 AI HTTP 的宿主可传 `aiHttp`，指定所选清单入口、同版 HTTP 贡献、执行与原结果路由 ID。未选装、声明但未挂载及已挂载缺证据分别见 `ai` 和 `groups`。
+
+实测由已获授权的测试宿主提供[隔离存储和样本](src/testing-types.ts)，沿生成 Core CI 的独占空库和合成身份运行。例：
+
+```ts
+import { runCoreComplianceSuite } from "@rental-os/core-contracts/testing";
+
+const result = await runCoreComplianceSuite({ ...registration, host,
+  sandbox: { withIsolatedStorage, seedFixtures } });
+for (const { group, status, checks } of result.groups) {
+  console.log(group, status, checks.filter(check => check.status !== "not_applicable"));
+}
+```
+
+- `withIsolatedStorage(work)` 只调用一次 `work`，等待结束，在 `finally` 释放独占资源、核实清理。临时材料只在本树 `output/.tmp/<任务标识>`。`seedFixtures(storage, registration)` 接原 Guard、ALS、两级准入及真实服务；拒绝、可见字段和范围取自合成样本的独立预期。把已支持的选装项列入 `required`，缺观察会列为 `unverified`。
+- [认证、范围、撤权和重开](src/testing-access.ts)前先用获权主体成功办理。分页、总数、下载内容和错误体均比较完整投影；停新、原历史和本人收据分别由原合同决定。已装客户端按切换前后、迟到、返回、失联、恢复和明确拒绝提供原消费端可见状态。
+- [命令和原结果](src/testing-operations.ts)使用互不复用的原键。每笔 `original()` 经独立连接核对领域行与原收据，`counts()` 返回所有合成主体的累计数。`commands` 计入进入宿主的业务命令（含拒绝、并发和重放），`reads` 计入实际查询，夹具设置和独立观察不计；写入、收据、事件交接和批准消费分别按原账取数。丢弃成功应答后的 `recover()` 只查原键。Agent 还需比对批准的提案、原结果和消费。
+- [报告](src/testing-observation.ts)只保留检查路径、状态、HTTP 码和计数差异。无 AI 时可单独核前五组；只有装配 AI、原结果已核且六组实测均通过、隔离生命周期正常结束，`passed` 才为真。
+
 ## 取得固定工单示例
 
 零 Core 底座归档中的公共手册引用完整源码的工单示例。在底座根目录执行下面的 Git 命令，取得固定公开版本到相邻目录，原路径及许可证随示例保留。该提交的工单版本为 `0.1.2`。[固定工单原稿](https://github.com/JinPen-G/Zelo/tree/2e6e1714eae13e556a75b63d71070a147e8b1932/packages/example-tickets-core)
