@@ -132,10 +132,20 @@ function projectLock(lock: Lock, root: Package, packages: ReadonlyMap<string, Pa
   return { ...lock, name: root.name, version: root.version, packages: entries };
 }
 
-function platformReadme(source: PlatformSourceIdentity, installation: boolean, builder: boolean): string {
+function platformReadme(source: PlatformSourceIdentity, installation = false): string {
   return `# 云雀 OS 公共底座\n\n` +
-    `这是${builder ? "未装配业务 Core" : "不包含业务 Core"}的底座源码，来源固定于 [${source.commit}](${source.repository}/tree/${source.commit})。\n\n` +
-    `公共 API 和后台提供登录、租户/人员/角色、基础设置及 Core 授权入口。侧栏、面包屑、通知、休息和面板属于公共后台。\n\n` +
+    `这是不包含业务 Core 的底座源码，来源固定于 [${source.commit}](${source.repository}/tree/${source.commit})。\n\n` +
+    platformReadmeBody(installation, false);
+}
+
+function builderPlatformReadme(source: PlatformSourceIdentity, installation: boolean): string {
+  return `# 云雀 OS 公共底座\n\n` +
+    `这是未装配业务 Core 的底座源码，来源固定于 [${source.commit}](${source.repository}/tree/${source.commit})。\n\n` +
+    platformReadmeBody(installation, true);
+}
+
+function platformReadmeBody(installation: boolean, builder: boolean): string {
+  return `公共 API 和后台提供登录、租户/人员/角色、基础设置及 Core 授权入口。侧栏、面包屑、通知、休息和面板属于公共后台。\n\n` +
     `## 本地运行\n\n使用 Node 22.12 或更新的 LTS 补丁与 npm，准备自己的独立 PostgreSQL 17。初始化和API启动直接读取当前进程的 DATABASE_URL、AUTH_TOKEN_SECRET 和 SEED_PLATFORM_PASSWORD，配置模板见 .env.example。PowerShell使用 $env:变量名 = '自己的值'，Bash使用 export 变量名='自己的值'；配置、Client与迁移顺序见[公共API五步](apps/platform-api/README.md#默认零-core-的五步)。\n\n` +
     "```sh\nnpm ci\nnpm run db:generate\nnpm run build\n# 用独立迁移角色执行获准的迁移\nnpm run db:migrate:deploy\n# 将 DATABASE_URL 换为同库运行角色\nnpm run db:initialize\nnpm run dev\n```\n\n" +
     `命令会使用公共 Prisma schema 和迁移；首次初始化建立平台管理账号，重复执行不重置已有账号。后台默认 5176，API 默认 3000；自己的环境、迁移与服务启动由使用者办理。\n\n` +
@@ -220,7 +230,7 @@ export function createPlatformSource(
   });
   files.set("package.json", jsonBytes(root));
   files.set("package-lock.json", jsonBytes(projectLock(json<Lock>(files, "package-lock.json"), root, packages)));
-  files.set("README.md", Buffer.from(platformReadme(source, installation, builder)));
+  files.set("README.md", Buffer.from(builder ? builderPlatformReadme(source, installation) : platformReadme(source, installation)));
   // 组合工程的兼容链接仍可追溯到原提交；私有资料不生成不可访问的公开链接。
   for (const [path, bytes] of files) if (path.endsWith(".md")) {
     // 样板跨包引用要从原 README 所在目录解析。预检输入已是投影路径，不再次移动。
