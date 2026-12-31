@@ -1,7 +1,8 @@
 /** 读取原 Prisma 收据与模块真实物理观察；L1 保留单源，显式目标按各自来源核原账。
  * 无新迁移账、DDL、Client 生成或缺数据成功回退，不证明业务 Core 已完成分库就绪验收。 */
 import { sqltag as sql } from "@prisma/client/runtime/library";
-import { CoreDataContractSchema, CoreDataObservationSchema, CoreIdSchema, CorePhysicalDataObservationSchema,
+import { checkCoreCombination, checkPlatformDataCapabilities, coreDeploymentHostVersions,
+  CoreDataContractSchema, CoreDataObservationSchema, CoreIdSchema, CorePhysicalDataObservationSchema,
   CoreDeploymentLockSchema, type CoreDeploymentLock, type CoreDataContract, type CoreDataObservation,
   type CorePhysicalDataObservation, type CoreMigrationExecution } from "@rental-os/core-contracts";
 import { corePrismaMigrationName, platformCapabilityPrismaMigrationName, resolveCoreDataTargets,
@@ -18,7 +19,8 @@ export interface CorePostgresDataPlan {
   /** 各数据所有者的实际表/列/约束检查；缺失/未知返回undefined，不照抄data.version。 */
   readPhysical(database: Reader): Promise<CorePhysicalDataObservation | undefined>;
 }
-type Receipt = { migrationName: string; checksum: string; finishedAt: Date | null; rolledBackAt: Date | null; hasFailure: number | bigint | boolean };
+type Receipt = { migrationName: string; checksum: string; finishedAt: Date | null; rolledBackAt: Date | null;
+  hasFailure: number | bigint | boolean; invalidReceipt: boolean };
 type ObservationPlans = {
   platform: CorePostgresDataPlan;
   cores: readonly (CorePostgresDataPlan & { coreId: string })[];
@@ -46,6 +48,9 @@ export function createPostgresCoreDeploymentObservationByTarget(input: Observati
   const selected = CoreDeploymentLockSchema.safeParse(input.lock);
   if (!selected.success) throw new CoreAccessError("core_unavailable", "分目标观察缺少完整原部署锁");
   const lock = selected.data;
+  if (checkPlatformDataCapabilities(lock).length
+    || checkCoreCombination(lock.cores.map(pin => pin.manifest), coreDeploymentHostVersions(lock)).issues.length)
+    throw new CoreAccessError("core_unavailable", "分目标数据观察与锁定组合的版本或能力前置不一致");
   let targets: ReadonlyMap<string, CoreDataTarget>;
   try { targets = resolveCoreDataTargets(lock, input.coreTargets); }
   catch { throw new CoreAccessError("core_unavailable", "观察数据目标与原部署锁不一致"); }
@@ -56,6 +61,12 @@ export function createPostgresCoreDeploymentObservationByTarget(input: Observati
   if (!matches(input.platform, lock.platform.data) || input.cores.length !== lock.cores.length
     || new Set(input.cores.map(core => core.coreId)).size !== lock.cores.length)
     throw new CoreAccessError("core_unavailable", "数据观察须完整对应锁定的平台与 Core");
+  // 标准平台迁移已由锁内目录给出原账名；非标准历史材料仍沿宿主的显式映射。
+  for (const [index, migration] of lock.platform.data.migrations.entries()) {
+    const name = /^prisma\/migrations\/([^/]+)\/migration\.sql$/u.exec(migration.file)?.[1];
+    if (name && name !== input.platform.migrationNames[index])
+      throw new CoreAccessError("core_unavailable", "平台原迁移名与锁定目录不一致");
+  }
   for (const core of input.cores) {
     const pin = lock.cores.find(pin => pin.manifest.id === core.coreId);
     if (!pin || !matches(core, pin.manifest.data) || !Array.isArray(core.migrationNames)
@@ -158,19 +169,19 @@ function createObservationBySources(input: ObservationPlans & {
       if (receiptOwner(receipt.migrationName) !== module.owner) continue;
       const id = module.ids.get(receipt.migrationName);
       // 标记回退不等于撤销DDL/数据回填；旧实现仍须认识该所属迁移才能评估原链。
-      if (!id) return;
+      if (!id || receipt.invalidReceipt || ![true, false, 0, 1, 0n, 1n].includes(receipt.hasFailure)
+        || typeof receipt.checksum !== "string" || !/^[a-f0-9]{64}$/u.test(receipt.checksum)) return;
+      // 回退只排除本次尝试。先核原字节与互斥的终态，不能让另一份成功收据掩盖冲突。
+      if ((input.strictTargets || receipt.rolledBackAt !== null) && receipt.checksum !== module.checksums.get(id)) return;
       if (receipt.rolledBackAt !== null) {
-        if (!(receipt.rolledBackAt instanceof Date) || !Number.isFinite(receipt.rolledBackAt.getTime())) return;
+        if (receipt.finishedAt !== null || !(receipt.rolledBackAt instanceof Date) || !Number.isFinite(receipt.rolledBackAt.getTime())) return;
         continue; // 原回滚收据不计已应用，也不证明物理DDL已恢复。
       }
       // 损坏的是所属模块的迁移证据，不能据此关闭另一Core；省略后目标准入明确拒绝。
       if (seen.has(receipt.migrationName)) return;
       seen.add(receipt.migrationName);
-      if (typeof receipt.checksum !== "string" || !/^[a-f0-9]{64}$/.test(receipt.checksum))
-        return;
-      if (input.strictTargets && receipt.checksum !== module.checksums.get(id)) return;
       if (receipt.finishedAt !== null) {
-        if (!(receipt.finishedAt instanceof Date) || !Number.isFinite(receipt.finishedAt.getTime())) return;
+        if (receipt.hasFailure || !(receipt.finishedAt instanceof Date) || !Number.isFinite(receipt.finishedAt.getTime())) return;
         // 保留原账的执行顺序和摘要，不能按清单重排成看似匹配的已应用链。
         appliedMigrations.push({ id, sha256: receipt.checksum });
       }
@@ -200,8 +211,22 @@ function createObservationBySources(input: ObservationPlans & {
           const database = databases.get(target);
           if (!database) return;
           try {
+            // 与物理读取绑定同一 schema。搜索路径落到别处或非普通原表时，即使账为空也返回不可归属行。
             const receipts = await database.$queryRaw<Receipt[]>(sql`
-              SELECT migration_name AS "migrationName", checksum, finished_at AS "finishedAt", rolled_back_at AS "rolledBackAt",
+              SELECT NULL AS id, NULL AS started_at, NULL AS "migrationName", NULL AS checksum,
+                NULL AS "finishedAt", NULL AS "rolledBackAt", true AS "invalidReceipt", false AS "hasFailure"
+              WHERE NOT EXISTS (
+                SELECT 1 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                WHERE c.oid = '_prisma_migrations'::pg_catalog.regclass AND n.nspname = current_schema()
+                  AND c.relkind = 'r' AND c.relpersistence = 'p' AND NOT c.relrowsecurity AND NOT c.relhassubclass
+                  AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_inherits h WHERE h.inhrelid = c.oid)
+              )
+              UNION ALL
+              SELECT id, started_at, migration_name, checksum, finished_at, rolled_back_at,
+                (id IS NULL OR id = '' OR started_at IS NULL OR NOT isfinite(started_at)
+                  OR finished_at IS NOT NULL AND (NOT isfinite(finished_at) OR finished_at < started_at)
+                  OR rolled_back_at IS NOT NULL AND (NOT isfinite(rolled_back_at) OR rolled_back_at < started_at)
+                  OR applied_steps_count IS NULL OR applied_steps_count < 0) AS "invalidReceipt",
                 (logs IS NOT NULL AND logs <> '') AS "hasFailure" FROM _prisma_migrations
               ORDER BY started_at, id`);
             if (!Array.isArray(receipts) || receipts.some(receipt => !receipt || typeof receipt.migrationName !== "string"
