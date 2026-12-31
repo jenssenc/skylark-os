@@ -7,6 +7,8 @@ export const insuranceActions: Record<InsurancePlan["action"], string> = { apply
 export const insuranceRequests: Record<InsuranceRequest["status"], string> = { prepared: "原申请已准备", dispatching: "原申请已提交待回执",
   unknown: "原申请结果未知", observed: "已核到保险人原回执" };
 const messages: AdminMessages = {
+  "原询价查询只读取同一操作，不重新询价。": "The quote query reads the same original operation without requesting another quote.",
+  "查询原询价结果": "Query original quote result",
   "保险原件与办理": "Insurance records and actions", "读取本单保险": "Read insurance for this order", "查看保险原件": "View original insurance",
   "准备本单投保": "Prepare insurance for this order", "重新准备原申请": "Prepare the original application again",
   "本单当前没有保险记录。": "This order has no insurance records in the current scope.",

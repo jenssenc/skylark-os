@@ -20,7 +20,7 @@ const amount = { type: "number",multipleOf: 0.01 }, positive = { ...amount,minim
 const money = { ...positive,minimum: 0 }, previewToken = { type: "string",pattern: "^[0-9a-f]{64}$" };
 const action = en(...ASSET_PERIOD_ACTIONS), uuid = { type: "string",format: "uuid" };
 const operationId = { type: "string",pattern: "^[A-Za-z0-9_-]{1,128}$" };
-const reference = { kind: en("receipt","work_order"),id,revision,classification: en("capital","expense") };
+const reference = { kind: en("receipt","work_order","transport"),id,revision,classification: en("capital","expense") };
 const proof = { source: obj(reference),occurredAt: at,amount: positive,reference: str(200),evidence };
 const shared = { month,previewToken,operationId,confirmed: { type: "boolean",enum: [true] },reason: str(500) };
 const dep = { method: en("straight_line"),startDate: date,months,residual: money,impairment: money,evidence };
@@ -59,8 +59,9 @@ export const ASSET_PERIOD_SCHEMAS: Record<string,SchemaObject> = {
     obj({ ...receipt,status: en("rejected"),message: str(500) })] },
   AssetPeriodView: obj({ target,label: str(300),itemGroupId: id,locationId: id,unit: str(191),quantity: revision,currency: en(...RENTAL_CURRENCY_CODES),
     month,timeZone,startAt: at,endAt: at,observedAt: at,activatedAt: opt(at),exitedAt: opt(at),previewToken,revision: version,allowedActions: arr(action),
-    canExport: flag,policy: opt(obj({ ...policy,revision,timeZone })),costs: arr(obj({ ...reference,amount,serviceFrom: at,serviceTo: at,recordedAt: at,
-      paid: opt(amount),outstanding: amount,taxBasis: en("tax_included","unspecified") })),
+    canExport: flag,policy: opt(obj({ ...policy,revision,timeZone })),costs: arr(objectOf({ ...reference,amount,serviceFrom: at,serviceTo: at,recordedAt: at,
+      paid: opt(amount),outstanding: amount,taxBasis: en("tax_included","unspecified"),status: en("confirmed","reversed") },
+      [...Object.keys(reference),"amount","serviceFrom","serviceTo","recordedAt","paid","outstanding","taxBasis"],false)),
     payments: arr(objectOf({ ...proof,id: uuid,action: en("spend","refund","reverse"),originalId: opt(uuid),recordedAt: at,
       originLotId: uuid,originAmount: positive },[...Object.keys(proof),"id","action","originalId","recordedAt"],false)),
     handovers: arr(handover),

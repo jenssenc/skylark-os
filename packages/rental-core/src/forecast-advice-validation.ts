@@ -7,13 +7,13 @@ export const adviceGenerate=z.object({operationId:forecastOperation,sourceRunId:
   kind:z.enum(FORECAST_ADVICE_KINDS),itemGroupId:forecastId,
   target:z.object({kind:z.enum(["asset","lot"]),id:forecastId}).strict().optional(),
   comparisonRunId:uuid.optional(),preventivePlanId:uuid.optional(),preventiveProjectId:forecastId.optional(),pricingPlanId:forecastId.optional(),
-  partnerAgreementId:uuid.optional(),marketingPlanId:forecastId.optional(),preventiveControlTypeCode:forecastId.optional()
+  partnerAgreementId:uuid.optional(),marketingPlanId:forecastId.optional(),preventiveControlTypeCode:forecastId.optional(),transportCostId:uuid.optional()
 }).strict().superRefine((input,ctx)=>{
   if (input.kind==="asset_exit" && !input.target) ctx.addIssue({code:"custom",message:"退出建议须指定原资产或经营批次"});
   if (input.target && !["asset_exit","transfer","maintenance"].includes(input.kind)
     || input.comparisonRunId && input.kind!=="transfer" || (input.preventivePlanId || input.preventiveProjectId || input.preventiveControlTypeCode) && input.kind!=="maintenance"
     || (input.pricingPlanId || input.marketingPlanId) && input.kind!=="pricing" || input.partnerAgreementId && input.kind!=="replenish"
-    || input.pricingPlanId && input.marketingPlanId)
+    || input.pricingPlanId && input.marketingPlanId || input.transportCostId && input.kind!=="transfer")
     ctx.addIssue({code:"custom",message:"建议类型与原对象不符"});
 });
 export const adviceCommand=z.object({operationId:forecastOperation,adviceId:uuid,revision:z.number().int().positive().max(2147483647),adviceHash:digest}).strict();

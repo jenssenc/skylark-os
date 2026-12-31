@@ -12,21 +12,25 @@ import type { ForecastAdvice, ForecastAdviceGenerateInput, ForecastAdviceEvidenc
 import type { AssetExitSource } from "./asset-exit";
 import { assessMaintenanceAdvice, assertMaintenanceAdviceRead, assertMaintenanceTargetVisible, observeMaintenanceAdvice, type MaintenanceAdviceTarget } from "./forecast-advice-maintenance";
 import type { Prisma } from "@prisma/client";
-import { assessSupplyAdvice, readAdviceSupply, supplyTarget, supplyPreparation, observeSupplyAdvice, type SupplyAdviceTarget } from "./forecast-advice-supply";
+import { assessSupplyAdvice, readAdviceSupply, assertSupplyPreparationIn, supplyPreparation, observeSupplyAdvice, type SupplyAdviceTarget } from "./forecast-advice-supply";
 import { maintenancePreparation } from "./forecast-advice-maintenance";
 import { assessPricingAdvice, readAdvicePricing, assertAdvicePricingAuthority, pricingPreparation, observePricingAdvice,
   type PricingAdviceTarget } from "./forecast-advice-pricing";
+import { assessTransferAdvice, assertTransferTargetVisible, currentTransferTarget, transferPreparation, observeTransferAdvice, transferPreparationDeadline,
+  type TransferAdviceTarget } from "./forecast-advice-transfer";
 
-export type AdviceTarget = AssetExitSource | MaintenanceAdviceTarget | SupplyAdviceTarget | PricingAdviceTarget;
+export type AdviceTarget = AssetExitSource | MaintenanceAdviceTarget | SupplyAdviceTarget | PricingAdviceTarget | TransferAdviceTarget;
 export const isMaintenanceTarget=(target:AdviceTarget):target is MaintenanceAdviceTarget=>"type" in target && target.type==="maintenance";
 export const isSupplyTarget=(target:AdviceTarget):target is SupplyAdviceTarget=>"type" in target && target.type==="supply";
 export const isPricingTarget=(target:AdviceTarget):target is PricingAdviceTarget=>"type" in target && target.type==="pricing";
+export const isTransferTarget=(target:AdviceTarget):target is TransferAdviceTarget=>"type" in target && target.type==="transfer";
 export function adviceTargetDeadline(target:AdviceTarget|null) {
   if (!target) return null;
-  return isMaintenanceTarget(target) ? target.control.startAt
+  return isTransferTarget(target) ? transferPreparationDeadline(target) : isMaintenanceTarget(target) ? target.control.startAt
     : isSupplyTarget(target) ? target.terms.expectedAt : isPricingTarget(target) ? target.plan.draft?.effectiveTo ?? null : null;
 }
 export function advicePreparationTarget(target:AdviceTarget,operationId:string):ForecastAdvicePreparation["target"] {
+  if (isTransferTarget(target)) return transferPreparation(target,operationId);
   if (isMaintenanceTarget(target)) return maintenancePreparation(target,operationId);
   if (isSupplyTarget(target)) return supplyPreparation(target,operationId);
   if (isPricingTarget(target)) return pricingPreparation(target,operationId);
@@ -38,8 +42,9 @@ export interface AdviceAssessment {
   readiness:ForecastAdvice["readiness"];reason:string;assumptions:string[];expectedImpact:string;invalidation:string[];
   evidence:ForecastAdviceEvidence;target:AdviceTarget|null;targetHash:string|null;
 }
-export async function assertAdviceTargetRead(tx:Prisma.TransactionClient,services:ForecastServices,actor:ForecastActor,target:AdviceTarget) {
-  if (isMaintenanceTarget(target)) await assertMaintenanceTargetVisible(tx,services,actor,target);
+export async function assertAdviceTargetRead(tx:Prisma.TransactionClient,services:ForecastServices,actor:ForecastActor,target:AdviceTarget,cache?:Set<string>) {
+  if (isTransferTarget(target)) await assertTransferTargetVisible(tx,services,actor,target,cache);
+  else if (isMaintenanceTarget(target)) await assertMaintenanceTargetVisible(tx,services,actor,target);
   else if (isSupplyTarget(target)) await readAdviceSupply(tx,actor,target.id);
   else if (isPricingTarget(target)) assertAdvicePricingAuthority(actor);
   else exitAuthority(getRequestIdentity(),actor.tenantId,actor.workspaceId);
@@ -79,23 +84,7 @@ export async function assessAdvice(services:ForecastServices,actor:ForecastActor
     if (ambiguousDemand) evidence.gaps.push("normalized_demand_evidence_ambiguous");
     await assessSupplyAdvice(services,actor,input,source,result);
   } else if (kind==="transfer") {
-    if (!comparison || comparison.runId!==input.comparisonRunId) evidence.gaps.push("other_location_original_input_required");
-    else {
-      const other=comparison.input;
-      assertForecastCurrent(actor,other.locationId);
-      if (other.locationId===original.locationId || !other.itemGroupIds.includes(itemGroupId))
-        throw new ConflictException("调拨对照须为同一型号的另一获权地点");
-      const donor=other.capacity?.lines.find(line=>line.itemGroupId===itemGroupId);
-      evidence.transfer={comparisonRunId:comparison.runId,locationId:other.locationId,sourceAsOf:other.asOf,
-        availableQuantity:donor?.availableQuantity ?? null,transportCost:null,transportCurrency:null,travelMinutes:null};
-      if (!original.capacity || !other.capacity || original.capacity.startAt!==other.capacity.startAt
-        || original.capacity.endAt!==other.capacity.endAt) evidence.gaps.push("both_locations_same_original_window_required");
-      if (!donor || donor.availableQuantity<=0) evidence.gaps.push("donor_original_spare_capacity_not_observed");
-      if (evidence.unfulfilledIntents===null || evidence.missingQuantity===null) evidence.gaps.push("original_shortage_coverage_incomplete");
-      result.assumptions.push("两地容量各有原观察时点，不能合称同时锁定的可发数量");
-    }
-    evidence.gaps.push("transport_time_and_cost_unverified");
-    result.reason="调拨须核两地同时段原容量、实物及运输条件，不能按一地历史空闲直接发运";
+    await assessTransferAdvice(services,actor,input,source,comparison,result);
   } else if (kind==="maintenance") {
     await assessMaintenanceAdvice(services,actor,input,source,result);
   } else if (kind==="pricing") {
@@ -140,6 +129,7 @@ export async function assessAdvice(services:ForecastServices,actor:ForecastActor
 
 /** 准备只预分配原表单对象和原号。它不调用 propose/approve/dispose。 */
 export async function currentAdviceTarget(services:ForecastServices,actor:ForecastActor,advice:ForecastAdvice,expected:AdviceTarget) {
+  if (isTransferTarget(expected)) return currentTransferTarget(services,actor,expected);
   if (isPricingTarget(expected)) {
     assertAdvicePricingAuthority(actor,true);
     const {plan}=await readAdvicePricing(services,actor,expected.plan.id);
@@ -148,8 +138,7 @@ export async function currentAdviceTarget(services:ForecastServices,actor:Foreca
   }
   if (isSupplyTarget(expected)) {
     await services.database.$transaction(async tx=>{
-      const {record}=await readAdviceSupply(tx,actor,expected.id,true);
-      if (hash(supplyTarget(record))!==hash(expected)) throw new ConflictException("原合作草稿或费用、到达条款已变化");
+      await assertSupplyPreparationIn(tx,services,actor,expected);
     },{isolationLevel:"RepeatableRead",timeout:15000});
     return;
   }
@@ -168,6 +157,7 @@ export async function currentAdviceTarget(services:ForecastServices,actor:Foreca
 /** 原申请收据与实物结果分开。不能通过相似对象、金额或今天的来源修订认领历史。 */
 export async function observeAdviceTarget(services:ForecastServices,actor:ForecastActor,preparation:ForecastAdvicePreparation):Promise<ForecastAdviceEffect> {
   const ref=preparation.target;
+  if (ref.kind==="asset_transfer.dispatch") return observeTransferAdvice(services,actor,preparation,ref);
   if (ref.kind==="preventive.arrange") return observeMaintenanceAdvice(services,actor,preparation,ref);
   if (ref.kind==="partner.draft") return observeSupplyAdvice(services,actor,preparation,ref);
   if (ref.kind==="marketing.save_draft") return observePricingAdvice(services,actor,preparation,ref);

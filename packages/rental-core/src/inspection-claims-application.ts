@@ -13,6 +13,8 @@ import { assetProfileId } from "./asset-operating-profile";
 import { CLAIM_ACTIONS, CLAIM_MANAGE, CLAIM_VIEW, claimOperationId, inspectionClaimInput, type InspectionClaimReceipt } from "./inspection-claims";
 import { requestFingerprint } from "./postgres-idempotency";
 import { appendClaimEvent, claimDenial, claimRequest, inspectionClaimBook, type ClaimScope } from "./postgres-inspection-claims";
+import { InsuranceClaimApplication } from "./insurance-claim-application";
+import type { RentalInsuranceProvider } from "./rental-insurance-ports";
 
 type Tx = Prisma.TransactionClient;
 type Services = Pick<RentalApplication, "database" | "foundation"> & { entitlement: RentalIndustryEntitlement<Tx> };
@@ -37,9 +39,13 @@ function recover(book: Book, actor: ClaimScope, operationId: string, value: unkn
 }
 
 export class InspectionClaimsApplication {
-  constructor(private readonly services: Services) {}
+  readonly insurance: InsuranceClaimApplication;
+  constructor(private readonly services: Services & Pick<RentalApplication, "claimMaterials">, provider?: RentalInsuranceProvider) {
+    this.insurance = new InsuranceClaimApplication(services, provider,
+      (orderId, mode, work) => this.run(orderId, mode === "write" ? "insurance" : mode, work));
+  }
 
-  private async run<T>(orderId: string, mode: "read" | "original" | "write",
+  private async run<T>(orderId: string, mode: "read" | "original" | "write" | "insurance",
     work: (tx: Tx, actor: ClaimScope, book: Book) => Promise<T>) {
     if (!assetProfileId.safeParse(orderId).success) throw new BadRequestException("请核对案件原订单号");
     const identity = structuredClone(getRentalHumanRequestIdentity());
@@ -55,7 +61,8 @@ export class InspectionClaimsApplication {
       if (mode !== "original") await this.services.entitlement(tx, actor, RENTAL_INDUSTRY_FEATURES.claims);
       const workspace = await tx.businessWorkspace.findFirst({ where: { tenantId, id: workspaceId, status: "ACTIVE" }, select: { id: true } });
       if (!workspace) throw denied();
-      if (mode === "write") {
+      // 报案、核款各自核独立权限，沿争议同一原件、范围和锁序，不授予修改案件的权力。
+      if (mode === "write" || mode === "insurance") {
         const rows = await tx.$queryRaw<{ id: string }[]>(sql`SELECT id FROM rental_orders WHERE "tenantId"=${tenantId}
           AND "workspaceId"=${workspaceId} AND id=${orderId} FOR UPDATE`);
         if (!rows.length) throw new NotFoundException("原检查订单或交接地点不在当前范围");
@@ -65,7 +72,7 @@ export class InspectionClaimsApplication {
       await lockRentalBusinessTenant(tx, tenantId);
       if (!isDeepStrictEqual(identity, getRentalHumanRequestIdentity())) throw denied();
       return result;
-    }, { isolationLevel: mode === "write" ? "Serializable" : "RepeatableRead", timeout: 15000 });
+    }, { isolationLevel: mode === "write" || mode === "insurance" ? "Serializable" : "RepeatableRead", timeout: 15000 });
     for (let attempt = 0; ; attempt++) {
       try { return await transaction(); }
       catch (error) {

@@ -15,11 +15,14 @@ import { useOrderEditor } from "../orders/useOrderEditor";
 import { useAdviceText } from "./advice-messages";
 import { validAdvice } from "./useForecastAdvice";
 
+export const forecastMarketingReadPermissions = ["rental-os:marketing:view", "rental-os:marketing:edit",
+  "rental-os:marketing:publish", "rental-os:marketing:manage", "rental-os:price:manage"] as const;
+
 export function ForecastMarketingPreparationForm({ value, preparation, target, context, scope, assertAdvice }: {
   value: ForecastAdvice; preparation: ForecastAdvicePreparation; target: ForecastMarketingPreparation;
   context: RentalOrderPageContext; scope: string; assertAdvice(): void;
 }) {
-  const { t } = useAdviceText(), host = useCorePageHost(), { compact, toggle } = useCompactList(), { message } = App.useApp();
+  const { t } = useAdviceText(), host = useCorePageHost(), { message } = App.useApp();
   const [form] = Form.useForm<{ changeReason: string; confirmed: boolean }>(), [saved, setSaved] = useState<{ id: string; revision?: number }>();
   const generation = useRef(0), session = context.session;
   const api = createRentalMarketingPlanApi(context.requestOriginal);
@@ -27,8 +30,7 @@ export function ForecastMarketingPreparationForm({ value, preparation, target, c
     assertAdvice();
     const current = context.getSession();
     if (document.visibilityState === "hidden" || rentalOrderSessionIdentity(current, context.runtime.currentSessionEpoch()) !== scope
-      || !["rental-os:marketing:view", "rental-os:marketing:edit", "rental-os:marketing:publish", "rental-os:marketing:manage", "rental-os:price:manage"]
-        .some(code => current.hasPermission(code))) throw new DOMException("Aborted", "AbortError");
+      || !forecastMarketingReadPermissions.some(code => current.hasPermission(code))) throw new DOMException("Aborted", "AbortError");
   };
   const operation = useMarketingOperation({ api, scopeKey: scope,
     currentScopeKey: () => rentalOrderSessionIdentity(context.getSession(), context.runtime.currentSessionEpoch()),
@@ -76,20 +78,7 @@ export function ForecastMarketingPreparationForm({ value, preparation, target, c
   };
   return <>
     <Alert type="info" title={t("复核原营销草稿。发布、资格和正式报价继续沿原营销流程。")} />
-    <RecordFacts items={[
-      { key: "id", label: t("原营销方案编号"), value: target.objectId }, { key: "revision", label: t("原修订"), value: target.prefill.expectedRevision },
-      { key: "name", label: t("方案名称"), value: target.prefill.name }, { key: "code", label: t("方案编码"), value: target.prefill.code }
-    ]} />
-    {toggle}<Table dataSource={target.prefill.rules} rowKey="id" pagination={false} scroll={{ x: "max-content" }}
-      compactRow={compact ? row => <RecordFacts items={[
-        { key: "rule", label: t("原营销规则"), value: row.name + " · " + row.id, wide: true },
-        { key: "type", label: t("优惠方式"), value: t(marketingActionLabels[row.action.type]) },
-        { key: "value", label: t("原规则值"), value: row.action.value }
-      ]} /> : undefined} columns={[
-        { title: t("原营销规则"), render: (_, row) => row.name + " · " + row.id },
-        { title: t("优惠方式"), render: (_, row) => t(marketingActionLabels[row.action.type]) }, { title: t("原规则值"), render: (_, row) => row.action.value }
-      ]} />
-    <RecordDisclosure title={t("原草稿完整条件")}><pre style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{JSON.stringify(target.prefill, null, 2)}</pre></RecordDisclosure>
+    <ForecastMarketingPreparationFacts target={target} />
     <Button onClick={openOriginal}>{t("打开原营销方案")}</Button>
     {operation.pending && <Alert type="warning" title={t("原营销草稿结果待核，仅读取原号。")}
       description={operation.pending.operationId} action={<ActionButton label={t("核对原操作")} disabled={operation.busy} onAction={async () => {
@@ -108,5 +97,25 @@ export function ForecastMarketingPreparationForm({ value, preparation, target, c
       <SaveButton label={t("复核保存原营销草稿")} form={saveForm} pending={editor.busy} onSave={editor.submit} onActionError={editor.onActionError}
         disabled={operation.blocked || !!saved || expired || !canWrite()} />
     </Form>
+  </>;
+}
+
+export function ForecastMarketingPreparationFacts({ target }: { target: ForecastMarketingPreparation }) {
+  const { t } = useAdviceText(), { compact, toggle } = useCompactList();
+  return <>
+    <RecordFacts items={[
+      { key: "id", label: t("原营销方案编号"), value: target.objectId }, { key: "revision", label: t("原修订"), value: target.prefill.expectedRevision },
+      { key: "name", label: t("方案名称"), value: target.prefill.name }, { key: "code", label: t("方案编码"), value: target.prefill.code }
+    ]} />
+    {toggle}<Table dataSource={target.prefill.rules} rowKey="id" pagination={false} scroll={{ x: "max-content" }}
+      compactRow={compact ? row => <RecordFacts items={[
+        { key: "rule", label: t("原营销规则"), value: row.name + " · " + row.id, wide: true },
+        { key: "type", label: t("优惠方式"), value: t(marketingActionLabels[row.action.type]) },
+        { key: "value", label: t("原规则值"), value: row.action.value }
+      ]} /> : undefined} columns={[
+        { title: t("原营销规则"), render: (_, row) => row.name + " · " + row.id },
+        { title: t("优惠方式"), render: (_, row) => t(marketingActionLabels[row.action.type]) }, { title: t("原规则值"), render: (_, row) => row.action.value }
+      ]} />
+    <RecordDisclosure title={t("原草稿完整条件")}><pre style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{JSON.stringify(target.prefill, null, 2)}</pre></RecordDisclosure>
   </>;
 }

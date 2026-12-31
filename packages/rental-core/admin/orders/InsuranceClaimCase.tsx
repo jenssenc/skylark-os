@@ -1,0 +1,117 @@
+/** 在原案件下选择本单原保单。读取、对外提交、查询与逐笔核款各用原权限和原号。 */
+import { useEffect, useState } from "react";
+import { Space } from "antd";
+import {
+  ActionButton, Alert, Button, ListSection, RecordDetailStack, RecordDisclosure, RecordFacts, Table, useCompactList
+} from "@rental-os/platform-admin/ui";
+import { CLAIM_SUBMIT, CLAIM_VERIFY, CLAIM_VIEW, assetProfileId } from "@rental-os/rental-core";
+import type { RentalInsuranceList } from "@rental-os/rental-core/clients/staff";
+import { InsuranceClaimCaseEditor, type InsuranceCaseEdit } from "./InsuranceClaimCaseEditor";
+import { InsuranceClaimCaseFacts, InsuranceClaimPaymentFacts, insuranceCaseTime } from "./InsuranceClaimCaseFacts";
+import { insuranceCaseActions, useInsuranceClaimCaseText } from "./insurance-claim-case-messages";
+import { rentalOrderSessionIdentity, useRentalOrderContext } from "./page-context";
+import { useInsuranceClaimCase, type InsuranceClaimCaseProps } from "./useInsuranceClaimCase";
+
+export function InsuranceClaimCase(props: InsuranceClaimCaseProps) {
+  const context = useRentalOrderContext();
+  const session = context.session;
+  const { t } = useInsuranceClaimCaseText();
+  if (!session.sessionVerified || !session.authenticated || session.user?.isSaasAdmin
+    || rentalOrderSessionIdentity(session, context.runtime.currentSessionEpoch()) !== props.scope
+    || ![CLAIM_VIEW, "rental-os:order:view", "rental-core:insurance:view"].every(code => session.hasPermission(code))) return null;
+  if (!assetProfileId.safeParse(props.orderId).success || !assetProfileId.safeParse(props.caseId).success
+    || !props.scope || !Number.isSafeInteger(props.revision) || props.revision < 1) {
+    return <Alert type="warning" title={t("理赔原件或来源修订已变化，请重新读取。")} />;
+  }
+  return <CasePanel key={JSON.stringify([props.orderId, props.caseId, props.scope, props.revision, props.orderCurrency ?? null])} {...props} />;
+}
+
+function CasePanel(props: InsuranceClaimCaseProps) {
+  const work = useInsuranceClaimCase(props);
+  const { t, view, policies, receipt, saved } = work;
+  const { compact, toggle } = useCompactList();
+  const [edit, setEdit] = useState<InsuranceCaseEdit>();
+  useEffect(() => { if (edit && edit.view !== view) setEdit(undefined); }, [edit, view]);
+  const hasPermission = (code: string) => work.context.getSession().hasPermission(code);
+  const canQuery = !!view?.canQuery && !!view.latestRequestId && (hasPermission(CLAIM_SUBMIT) || hasPermission(CLAIM_VERIFY));
+  const open = (next: InsuranceCaseEdit) => {
+    work.assertView(next.view);
+    if (work.busy || edit || !work.canWrite || !work.allowed(next.action, next.view)
+      || next.action === "supplement" && !next.view.decision?.requirementId
+      || next.action === "verify_payment" && !work.canVerifyPayment(next.view, next.payment)) return;
+    setEdit(next);
+  };
+  const locked = work.busy || !!edit;
+  const policyAction = (row: RentalInsuranceList["records"][number]) => {
+    const hasPolicy = !!row.policy || row.requests.some(request => !!request.observation?.policy);
+    return <ActionButton variant="secondary" label={t("核对原保单与案件")} disabled={locked || !hasPolicy}
+      onAction={() => work.read(row.insuranceId)} />;
+  };
+  return <ListSection title={t("保险报案与赔款核对")} extra={<Space wrap>
+    {toggle}<ActionButton variant="secondary" label={t("读取本单真实保险记录")} disabled={locked}
+      pending={work.busy} onAction={() => work.list()} />
+    {policies?.nextAfter && <ActionButton variant="secondary" label={t("读取下一页保险记录")}
+      disabled={locked} onAction={() => work.list(true)} />}
+  </Space>}>
+    <RecordDetailStack>
+      <Alert type="info" title={t("报案与核定、实际赔款、客户退款和押金分别核对原件。")} />
+      {work.problem && <Alert type="warning" title={work.problem} />}
+      {saved.blocked && <Alert type="warning" title={t("无法可靠保存原操作号，当前仅可查阅。")} />}
+      {saved.pending && <Alert type="warning" title={t("理赔结果未知，仅读取原操作号。")}
+        description={[t(insuranceCaseActions[saved.pending.action]), saved.pending.insuranceId, saved.pending.operationId].join(" · ")}
+        action={<ActionButton intent="review" label={t("核对理赔原操作")} disabled={locked || saved.blocked}
+          onAction={() => work.execute()} />} />}
+      {receipt && <Alert type="success" title={t("理赔原操作已登记")}
+        description={[t(insuranceCaseActions[receipt.action]), receipt.operationId, receipt.requestId,
+          insuranceCaseTime(receipt.recordedAt)].join(" · ")}
+        action={<ActionButton variant="secondary" label={t("查看原理赔")} disabled={locked}
+          onAction={() => work.read(receipt.insuranceId)} />} />}
+      {receipt?.referenceCleanupPending && <Alert type="warning" title={t("本机理赔原号清理待核")} />}
+      {!policies && !view && <span>{t("请先读取本单真实保险记录，再选择原保单核对本案。")}</span>}
+      {policies && <Table dataSource={policies.records} rowKey="insuranceId" pagination={false} scroll={{ x: "max-content" }}
+        compactRow={compact ? row => <RecordFacts items={[
+          { key: "id", label: t("原保险记录编号"), value: row.insuranceId, wide: true },
+          { key: "policy", label: t("原保单号"), value: row.policy?.policyNo ?? t("请核对历史承保原件"), wide: true },
+          { key: "revision", label: t("原保单修订"), value: row.revision },
+          { key: "open", label: t("操作"), value: policyAction(row), wide: true }
+        ]} /> : undefined} columns={[
+          { title: t("原保险记录编号"), dataIndex: "insuranceId" },
+          { title: t("原保单号"), render: (_, row) => row.policy?.policyNo ?? t("请核对历史承保原件") },
+          { title: t("原保单修订"), dataIndex: "revision" },
+          { title: t("操作"), render: (_, row) => policyAction(row) }
+        ]} />}
+      {policies && !policies.records.some(row => row.policy || row.requests.some(request => request.observation?.policy))
+        && <Alert type="info" title={t("本页未提供真实保单，请继续核对其他页或原保险办理。")} />}
+      {view && <>
+        <InsuranceClaimCaseFacts value={view} orderCurrency={props.orderCurrency} />
+        {view.pending && <Alert type="warning" title={t("原申请已登记，保险人结果待核。")}
+          description={t(insuranceCaseActions[view.pending.action]) + " · " + view.pending.requestId} />}
+        <Space wrap>
+          <ActionButton variant="secondary" label={t("刷新原理赔")} disabled={locked}
+            onAction={() => work.read(view.insuranceId)} />
+          {canQuery && <ActionButton intent="review" label={t("查询最新原申请")} disabled={locked}
+            onAction={() => work.query(view)} />}
+          {view.allowed.filter(action => work.allowed(action, view)).map(action => <Button key={action}
+            disabled={locked || !work.canWrite || action === "supplement" && !view.decision?.requirementId}
+            onClick={() => open({ view, action })}>{t(insuranceCaseActions[action])}</Button>)}
+        </Space>
+        {view.allowed.includes("supplement") && !view.decision?.requirementId
+          && <Alert type="warning" title={t("当前补件要求缺失，请重新读取原申请。")} />}
+        <RecordDisclosure title={t("原赔款与追回")}>
+          {!view.payments.length && <span>{t("当前未提供可核的赔款交易。")}</span>}
+          {view.payments.map(payment => <RecordDisclosure key={JSON.stringify([payment.requestId, payment.transactionId])}
+            title={payment.transactionId}>
+            <InsuranceClaimPaymentFacts row={payment} />
+            {payment.verifiedAt === null && work.allowed("verify_payment", view) && !work.canVerifyPayment(view, payment)
+              && <Alert type="warning" title={t("请先核实对应原到账，再核对该笔追回。")} />}
+            {payment.verifiedAt === null && work.allowed("verify_payment", view) && <Button
+              disabled={locked || !work.canWrite || !work.canVerifyPayment(view, payment)}
+              onClick={() => open({ view, action: "verify_payment", payment })}>{t(insuranceCaseActions.verify_payment)}</Button>}
+          </RecordDisclosure>)}
+        </RecordDisclosure>
+      </>}
+      {edit && edit.view === view && <InsuranceClaimCaseEditor work={work} edit={edit}
+        close={() => setEdit(current => current === edit ? undefined : current)} />}
+    </RecordDetailStack>
+  </ListSection>;
+}

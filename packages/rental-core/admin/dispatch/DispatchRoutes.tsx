@@ -7,9 +7,10 @@ import { Alert, Button, Checkbox, DataTableText, Drawer, Form, Input, ListFilter
 import { DISPATCH_STATES, dispatchList, dispatchRouteResources, type DispatchRouteDetail } from "@rental-os/rental-core";
 import { useRentalOrderContext } from "../orders/page-context";
 import { DispatchEditor, type DispatchEditorProps, type DispatchFields } from "./DispatchEditor";
-import { DispatchJourney, DispatchOrder, DispatchTimeField, dispatchTime, matchesManifest } from "./DispatchFacts";
+import { DispatchJourney, DispatchOrder, DispatchTimeField, dispatchManifestPortions, dispatchTime, matchesManifest } from "./DispatchFacts";
 import { DispatchResources } from "./DispatchResources";
 import { DispatchRoutingRecord } from "./DispatchExternalRecords";
+import { DispatchCosts } from "./DispatchCosts";
 import { DispatchReliefDetails } from "./DispatchRelief";
 import { actionLabels, incidentLabels, resourceLabels, stateLabels } from "./messages";
 import { type DispatchWork, useDispatchRead } from "./useDispatch";
@@ -89,12 +90,13 @@ export function DispatchRouteDetails({ work, locationId, id, revision, open, edi
   const { plan, preview, incident, returnLoad } = route;
   const resources = dispatchRouteResources(route);
   const returningGoods = returnLoad?.goods ?? (route.execution?.plan.mode === "return" ? route.execution.preview.goods : undefined);
+  const returningItems = dispatchManifestPortions(plan, preview, returningGoods);
   const manifest = matchesManifest(plan, preview) ? preview.manifest : undefined;
   const at = (date: string) => dispatchTime(date, preview.timeZone, locale);
   const mutable = !revision && edit && work.manage && !!route.reason;
   const assignable = mutable && ["assigned", "accepted", "declined"].includes(route.state);
   const receive = mutable && route.state === "returning" && returningGoods
-    && session.user?.id !== resources.driverId && work.allowed("receive_return") && !!manifest;
+    && session.user?.id !== resources.driverId && work.allowed("receive_return") && returningItems !== null;
   const rescue = mutable && route.state === "incident" && !route.relief && work.allowed("relief_assign")
     && (incident && ["driver", "vehicle"].includes(incident.kind) && !!incident.positionReference
       || route.action === "relief_cancel" || route.action === "relief_decline");
@@ -159,10 +161,22 @@ export function DispatchRouteDetails({ work, locationId, id, revision, open, edi
         ];
       })
     ]} />{!!incident.affected?.length && <p>{t("按本次冻结清单定位原订单，检查、案件与费用仍沿原单办理。")}</p>}</ListSection>}
-    {returnLoad && <ListSection title={t("中止返仓清单")}><RecordFacts items={[
-      { key: "ref", label: t("凭证编号"), value: returnLoad.reference },
-      ...returnLoad.goods.map(item => ({ key: item.allocationId, label: t("原分配与数量"), value: item.allocationId + " × " + item.quantity }))
-    ]} /></ListSection>}
+    {returnLoad && <ListSection title={t("中止返仓清单")}><RecordDetailStack>
+      {!returningItems && <Alert type="warning" title={t("返仓物品与原冻结清单无法核对，请重新读取任务。")} />}
+      <RecordFacts items={[
+        { key: "ref", label: t("凭证编号"), value: returnLoad.reference },
+        ...returnLoad.goods.map((item, index) => ({ key: item.allocationId + "/" + index, label: t("原分配与数量"),
+          value: item.allocationId + " × " + item.quantity }))
+      ]} />
+      {returningItems?.map(item => <RecordFacts key={item.allocationId} items={[
+        { key: "allocation", label: t("原分配编号"), value: item.allocationId, wide: true },
+        { key: "order", label: t("原订单"), value: <DispatchOrder id={item.orderId} />, wide: true },
+        { key: "line", label: t("原订单行"), value: item.orderLineId, wide: true },
+        { key: "model", label: t("型号编号"), value: item.itemGroupId },
+        { key: "asset", label: t("单件资产"), value: item.assetId ?? "—" },
+        { key: "planned", label: t("本趟原计划数量"), value: item.plannedQuantity }
+      ]} />)}
+    </RecordDetailStack></ListSection>}
     {resource && work.resources && <Drawer open title={t(resourceLabels[resource])} size={580} onClose={() => selectResource(undefined)}>
       <DispatchResources work={work} kind={resource} locationId={locationId} zone={preview.timeZone}
         reference={resource === "driver" ? { id: resources.driverId, revision: resources.driverRevision }
@@ -170,32 +184,48 @@ export function DispatchRouteDetails({ work, locationId, id, revision, open, edi
     </Drawer>}
     <ListSection title={t("原派单计划")}><DispatchJourney plan={plan} preview={preview} /></ListSection>
     <DispatchRoutingRecord key={JSON.stringify([id, route.revision])} work={work} route={route} />
+    <DispatchCosts key={JSON.stringify([id, route.revision, "costs"])} work={work} locationId={locationId}
+      zone={route.preview.timeZone} task={{ kind: "route", routeId: id, revision: route.revision }} />
   </RecordDetailStack>;
 }
 
 export function RouteClosure({ action, route, ...props }: DispatchEditorProps & { route: DispatchRouteDetail; action: "cancel" | "receive_return" }) {
   const { t } = useLocale();
   const [form] = Form.useForm<DispatchFields>();
+  const goods = route.returnLoad?.goods ?? (route.execution?.plan.mode === "return" ? route.execution.preview.goods : undefined);
+  const items = dispatchManifestPortions(route.plan, route.preview, goods);
   const returns = route.plan.stops.flatMap((row, index) => row.source.direction === "collection" && index + 1 < route.stop
     ? [{ stop: index + 1, id: row.source.orderId }] : []);
   const payload = () => {
     const values = form.getFieldsValue(true);
     const event = { routeId: route.routeId, occurredAt: values.occurredAt };
     if (action === "cancel") return event;
-    const goods = route.returnLoad?.goods ?? (route.execution?.plan.mode === "return" ? route.execution.preview.goods : undefined);
     const checked = values.checked as boolean[] | undefined;
-    if (!goods || goods.some((_, index) => !checked?.[index])) throw new Error(t("请逐项核对返仓物品"));
+    if (!goods || !items || items.some((_, index) => !checked?.[index])) throw new Error(t("请逐项核对返仓物品"));
     return { ...event, goods, reference: values.reference, returns: returns.map(row => ({ stop: row.stop, reference: values["receipt" + row.stop] })) };
   };
   return <DispatchEditor {...props} identity={route.routeId + "/" + route.revision} title={actionLabels[action]} form={form}
-    revision={route.revision} action={action} payload={payload}>
+    revision={route.revision} action={action} payload={payload} canSave={action === "cancel" || items !== null}>
     <p>{route.routeId} · {t("修订")} {route.revision} · {t(stateLabels[route.state])}</p>
     <DispatchTimeField name="occurredAt" label="发生时间" zone={route.preview.timeZone} />
     {action === "receive_return" && <>
       <Alert type="warning" title={t("按原清单独立清点。已收回物品仍须原订单验收。")}/>
-      {(route.returnLoad?.goods ?? (route.execution?.plan.mode === "return" ? route.execution.preview.goods : undefined))?.map((item, index) => <Form.Item key={item.allocationId} name={["checked", index]} valuePropName="checked">
-        <Checkbox>{item.allocationId} × {item.quantity}</Checkbox>
-      </Form.Item>)}
+      {!items && <Alert type="warning" title={t("返仓物品与原冻结清单无法核对，请重新读取任务。")} />}
+      {items?.map((item, index) => <RecordDetailStack key={item.allocationId}>
+        <RecordFacts items={[
+          { key: "order", label: t("原订单"), value: <DispatchOrder id={item.orderId} />, wide: true },
+          { key: "line", label: t("原订单行"), value: item.orderLineId, wide: true },
+          { key: "allocation", label: t("原分配编号"), value: item.allocationId, wide: true },
+          { key: "model", label: t("型号编号"), value: item.itemGroupId },
+          { key: "asset", label: t("单件资产"), value: item.assetId ?? "—" },
+          { key: "planned", label: t("本趟原计划数量"), value: item.plannedQuantity },
+          { key: "return", label: t("本次返仓数量"), value: item.quantity }
+        ]} />
+        <Form.Item name={["checked", index]} valuePropName="checked">
+          <Checkbox>{t("已核对本次返仓物品及数量")}</Checkbox>
+        </Form.Item>
+      </RecordDetailStack>)}
+      {items?.length === 0 && <p>{t("原返仓清单无随车物品，请核对原凭证及各站验收。")}</p>}
       {returns.map(row => <Form.Item key={row.stop} label={<>{t("原归还操作号")} · <DispatchOrder id={row.id} /></>}
         name={"receipt" + row.stop} rules={[{ required: true, whitespace: true }]}><Input maxLength={191} /></Form.Item>)}
       <Form.Item name="reference" label={t("返仓接收依据")} rules={[{ required: true, whitespace: true }]}><Input maxLength={191} /></Form.Item>

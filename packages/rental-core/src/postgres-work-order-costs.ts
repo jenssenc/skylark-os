@@ -8,6 +8,7 @@ import { assetProfileId } from "./asset-operating-profile";
 import type { RentalCoreFactContacts, RentalCoreFactStorage, RentalCoreFactTransaction } from "./core-fact-storage";
 import { requireRentalIndustryEntitlement, RENTAL_INDUSTRY_FEATURES } from "./industry-entitlements";
 import { confirmedCostAt } from "./postgres-cost-as-of";
+import { claimActualCostSources } from "./postgres-actual-cost-source";
 import { lockRentalBusinessTenant } from "./postgres-business-fence";
 import { assertReceiptCostAuthority } from "./postgres-receipt-costs";
 import { RECEIPT_COST_ACTIONS, nextReceiptCostStatus, type ReceiptCostAction } from "./receipt-costs";
@@ -201,6 +202,7 @@ export class RentalWorkOrderCostRepository<Tx extends RentalCoreFactTransaction>
   }
 
   private async claimLines(tx: Tx, tenantId: string, workspaceId: string, id: string, fields: WorkCostFields) {
+    await claimActualCostSources(tx, { tenantId, workspaceId }, "work_order", id, fields.lines);
     for (const line of fields.lines) {
       const hash = createHash("sha256").update(workCostSourceKey(line)).digest("hex");
       const rows = await tx.$queryRaw<{ workOrderId: string }[]>(sql`SELECT "workOrderId" FROM rental_work_order_cost_sources

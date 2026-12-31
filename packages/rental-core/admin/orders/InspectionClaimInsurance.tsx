@@ -31,6 +31,9 @@ function InsurancePanel(props: InsuranceProps) {
       {work.saved.pending && <Alert type="warning" title={t("原保险结果未知，仅读取原操作号。")}
         description={work.saved.pending.insuranceId + " · " + work.saved.pending.operationId}
         action={<ActionButton label={t("核对原保险操作")} disabled={work.busy || work.saved.blocked} onAction={() => work.execute()} />} />}
+      {work.saved.pending?.action === "prepare" && <Alert type="info" title={t("原询价查询只读取同一操作，不重新询价。")}
+        action={<ActionButton intent="review" label={t("查询原询价结果")} disabled={work.busy || work.saved.blocked}
+          onAction={work.queryQuote} />} />}
       {work.receipt && <Alert type={work.receipt.status === "committed" ? "success" : "warning"}
         title={t(work.receipt.status === "committed" ? "原保险办理已记录" : "原保险办理已拒绝")}
         description={work.receipt.insuranceId + " · " + work.receipt.operationId + (work.receipt.status === "rejected" ? " · " + t(work.receipt.message) : "")}

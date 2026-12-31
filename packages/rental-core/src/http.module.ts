@@ -24,6 +24,7 @@ import { ClientDispatchController, RentalDispatchController } from "./http-dispa
 import { RentalInspectionClaimsController } from "./http-inspection-claims.controller";
 import { ClientClaimMaterialsController, RentalClaimMaterialsController } from "./http-inspection-claim-materials.controller";
 import { RentalInsuranceController } from "./http-rental-insurance.controller";
+import { RentalInsuranceClaimController } from "./http-insurance-claim.controller";
 import { ClientChannelProfileController, MiniProgramChannelController, WebsiteChannelProfileController } from "./http-channels.controller";
 import { MembershipController } from "./http-membership.controller";
 import { CustomerAvatarController } from "./http-customer-avatar.controller";
@@ -87,7 +88,7 @@ export const RENTAL_HTTP_CONTROLLERS = [
   RentalPreventiveController,
   ClientDispatchController, RentalDispatchController,
   RentalInspectionClaimsController,
-  RentalClaimMaterialsController, ClientClaimMaterialsController, RentalInsuranceController,
+  RentalClaimMaterialsController, ClientClaimMaterialsController, RentalInsuranceController, RentalInsuranceClaimController,
   StaffAuthController, CategoryGovernanceController, CategoryAdoptionPreparationController,
   MembershipController, EnterpriseWorkflowsController, EnterpriseReadController, EnterpriseMerchantController,
   EnterpriseRentalHandoffMerchantController, CustomerAvatarController, RentalCoreController, RentalBusinessController,
@@ -157,7 +158,7 @@ export {
   RentalPreventiveController,
   ClientDispatchController, RentalDispatchController,
   RentalInspectionClaimsController,
-  RentalClaimMaterialsController, ClientClaimMaterialsController, RentalInsuranceController,
+  RentalClaimMaterialsController, ClientClaimMaterialsController, RentalInsuranceController, RentalInsuranceClaimController,
 };
 
 export { composeRentalHttpServiceGroups, RENTAL_HTTP_DEPENDENCY_TOKENS } from "./http-assembly";

@@ -4,6 +4,7 @@ import type { AssetExitSource } from "./asset-exit";
 import type { PreventiveExecution } from "./preventive-execution";
 import type { PartnerInput } from "./partner-assets";
 import type { SaveRentalMarketingPlanDraftRequest } from "./contracts";
+import type { DispatchRentalAssetTransferRequest } from "./asset-transfers";
 
 export const FORECAST_ADVISE = "rental-core:forecast:advise";
 export const FORECAST_ADOPT = "rental-core:forecast:adopt";
@@ -14,6 +15,8 @@ export interface ForecastAdviceGenerateInput {
   /** 只指定要核的原对象，不能提交金额、供给、残值或建议结论。 */
   target?: AssetPeriodTarget; comparisonRunId?: string; preventivePlanId?: string; preventiveProjectId?: string; pricingPlanId?: string;
   partnerAgreementId?: string; marketingPlanId?: string; preventiveControlTypeCode?: string;
+  /** 已确认的同向同型号运输成本原件；作为历史参考，不是本次运费或付款承诺。 */
+  transportCostId?: string;
 }
 export interface ForecastAdviceVersion { adviceId: string; revision: number; adviceHash: string }
 export interface ForecastAdviceCommand extends ForecastAdviceVersion { operationId: string }
@@ -36,7 +39,9 @@ export interface ForecastAdviceEvidence {
   pricing?: { planId: string; revision: number; ruleCount: number; publishedVersion: string | null;
     historicalQuotes: number; historyObservedAt: string };
   transfer?: { comparisonRunId: string; locationId: string; sourceAsOf: string; availableQuantity: number | null;
-    transportCost: number | null; transportCurrency: string | null; travelMinutes: number | null };
+    transportCost: number | null; transportCurrency: string | null; travelMinutes: number | null;
+    costBasis?: { costId: string; revision: number; transferId: string; recordedAt: string;
+      scope: "historical_same_route_model"; paymentObserved: false } };
 }
 export interface ForecastAssetExitPreparation {
   kind: "asset_exit.propose"; objectId: string; operationId: string; expectedRevision: 0;
@@ -46,7 +51,13 @@ export interface ForecastAssetExitPreparation {
 }
 export interface ForecastAdvicePreparation {
   preparationId: string; preparedAt: string; expiresAt: string; sourceHash: string;
-  target: ForecastAssetExitPreparation | ForecastMaintenancePreparation | ForecastSupplyPreparation | ForecastMarketingPreparation;
+  target: ForecastAssetExitPreparation | ForecastMaintenancePreparation | ForecastSupplyPreparation | ForecastMarketingPreparation | ForecastTransferPreparation;
+}
+export interface ForecastTransferPreparation {
+  kind: "asset_transfer.dispatch"; objectId: string; operationId: string;
+  /** 只准备指定原实物的调出。预计到达是原目标档期，不认作实际签收或已可出租。 */
+  prefill: Omit<DispatchRentalAssetTransferRequest, "operationId" | "reason" | "confirmed">;
+  requiresOriginalConfirmation: true;
 }
 export interface ForecastMaintenancePreparation {
   kind: "preventive.arrange"; operationId: string;
@@ -74,12 +85,20 @@ export interface ForecastAdviceEffect {
   causalAttribution: false; gaps: string[];
   /** 仅为养护原工单/管控的状态，预计结束不代表实际解除或重新可租。 */
   workOrderId?: string; controlId?: string | null;
+  /** 同一原工单关联管控的实际修订；解除不代表当前可租。旧效果未取该原件时缺省。 */
+  maintenanceControl?: { status: "active" | "cancelled" | "released"; revision: number; updatedAt: string; endedAt: string | null };
+  /** 原准备草稿可核激活后累计已验收量，不等于当前可租；未核到本次激活/验收保持 null。 */
   acceptedSupplyQuantity?: number | null;
   publishedVersion?: string;
+  transfer?: { assetId: string; fromLocationId: string; toLocationId: string; dispatchedAt: string; endedAt: string | null };
+  /** 仅说明本次有界读取的已登记运输成本，不保证全部费用已入账，也不等于实付。缺原件不补零。 */
+  transportCosts?: { coverage: "observed" | "partial" | "not_observed" | "unavailable";
+    records: Array<{ costId: string; revision: number; currency: string; amount: number }>; paymentObserved: false };
 }
 export interface ForecastAdvice extends ForecastAdviceVersion {
   version: "rental-forecast-advice-1"; kind: ForecastAdviceKind; itemGroupId: string; locationId: string;
   createdAt: string; updatedAt: string; expiresAt: string;
+  /** 当前办理阶段；采用的当前结果另见 effect。历史修订保留当次保存的状态和原收据。 */
   state: "generated" | "viewed" | "prepared" | "effective" | "ignored" | "expired";
   readiness: "ready" | "needs_evidence" | "no_action";
   reason: string; assumptions: string[]; expectedImpact: string; invalidation: string[];

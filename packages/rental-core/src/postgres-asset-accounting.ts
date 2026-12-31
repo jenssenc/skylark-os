@@ -9,6 +9,7 @@ import { ASSET_ACCOUNTING_VIEW, ASSET_ACCOUNTING_EXPORT, ASSET_DEPRECIATION_VIEW
   type AssetPeriodReceipt } from "./asset-accounting-period";
 import { accountingSources, accountingSourcesByTarget, accountingWorkBasis, type AccountingSources, type AccountingScope } from "./postgres-asset-accounting-sources";
 import { readPartnerCostsByTarget } from "./postgres-partner-costs";
+import { readDispatchCostsByTarget } from "./postgres-dispatch-cost-accounting";
 import { accountingGapSource } from "./asset-accounting-gaps";
 import { addAccountingMonths, periodInstant } from "./asset-depreciation";
 import { lotReportProjection, parseReport, reportResult, reportRow, reportTargets } from "./postgres-asset-report";
@@ -148,9 +149,27 @@ export class RentalAssetAccountingRepository<Tx extends RentalCoreFactTransactio
     if (settings.length !== 1 || !zone || !isValidTimeZone(zone)) throw new ConflictException("经营核算需要明确有效的营业时区");
     return zone;
   }
-  /** 上游原件在本批订单和工单完成授权后读取，分成只能消费客户原款，不能循环进入合作计费。 */
+  /** 上游原件在本批订单和工单完成授权后读取。运输只归原确认份额，分成不循环进入合作计费。 */
   private async partnerCosts(tx: Tx, scope: Omit<AccountingScope, "target">, kind: AssetPeriodTarget["kind"],
-    targets: Map<string, OperatingBasis["facts"]>, observedAt: string) {
+    targets: Map<string, OperatingBasis["facts"]>, observedAt: string, cutoffAt?: string) {
+    const transport = await readDispatchCostsByTarget(tx, this.contacts, scope, this.dependencies, kind, targets, observedAt, cutoffAt);
+    for (const [id, basis] of transport) {
+      const facts = targets.get(id);
+      if (!facts) throw invalid();
+      facts.transportCosts = basis;
+      facts.costs.push(...basis.costs);
+      facts.entries.push(...basis.entries);
+      facts.revisions.push(...basis.versions);
+      facts.sourceLocations.push(...basis.locations);
+      const issues = new Map<string, typeof basis.gaps>();
+      for (const issue of basis.gaps) {
+        facts.gaps.add(issue.code);
+        const rows = issues.get(issue.code) ?? [];
+        rows.push(issue);
+        issues.set(issue.code, rows);
+      }
+      for (const [code, rows] of issues) facts.gapSources.push(accountingGapSource(code, rows, scope.zone));
+    }
     const costs = await readPartnerCostsByTarget(tx, this.contacts, scope, kind, targets, observedAt);
     for (const [id, basis] of costs) {
       const facts = targets.get(id);
@@ -198,7 +217,7 @@ export class RentalAssetAccountingRepository<Tx extends RentalCoreFactTransactio
     // 实物余量与当前来源同版核验，登记截止另作批量比较，供调用方识别历史是否仍可证明。
     const factsByTarget = await accountingSourcesByTarget(tx, scope, this.dependencies, kind, targets, snapshotAt,
       { observedAt: new Date(cutoff).toISOString(), changedTargets, changes });
-    await this.partnerCosts(tx, scope, kind, factsByTarget, snapshotAt);
+    await this.partnerCosts(tx, scope, kind, factsByTarget, snapshotAt, new Date(cutoff).toISOString());
     const result = new Map<string, OperatingBasis>();
     for (const id of targets) {
       const facts = factsByTarget.get(id), events = eventsByTarget.get(id);
@@ -207,6 +226,8 @@ export class RentalAssetAccountingRepository<Tx extends RentalCoreFactTransactio
       if (events.some(row => row.currency !== facts.currency || row.zone !== zone))
         throw new ConflictException("原经营币种或时区已变化，须先核对既有期间");
       let latestAt = change.latestAt, unknown = change.unknown;
+      if (facts.transportCosts?.changedAt) latestAt = Math.max(latestAt, Date.parse(facts.transportCosts.changedAt));
+      else if (facts.transportCosts?.gaps.length) unknown = true;
       if (facts.partnerCosts) {
         if (!facts.partnerCosts.changedAt) unknown = true;
         else latestAt = Math.max(latestAt, Date.parse(facts.partnerCosts.changedAt));

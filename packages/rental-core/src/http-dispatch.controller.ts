@@ -9,6 +9,7 @@ import type { DispatchAssessment, DispatchAssignment, DispatchCancellation, Disp
   DispatchIntake, DispatchPendingList, DispatchResourceCommand, DispatchResourceKey, DispatchResourceList, DispatchRouteKey, DispatchSource,
   DispatchCarrierQuery, DispatchRoutingQuery, DispatchCarrierCallbackLookup } from "./transport-dispatch";
 
+import type { DispatchCostCommand, DispatchCostList, DispatchCostOriginal, DispatchCostTask } from "./transport-dispatch-costs";
 type Request = { headers?: Record<string, unknown> };
 function checked<T extends { operationId: string }>(req: Request, input: T): T {
   if (!input?.operationId || rentalHttpIdempotencyKey(req) !== input.operationId)
@@ -30,6 +31,17 @@ export class ClientDispatchController {
 @Controller("rental/v1/dispatch")
 export class RentalDispatchController {
   constructor(@Inject(RENTAL_HTTP_DISPATCH) private readonly app: RentalHttpApplications["dispatch"]) {}
+
+  @Post("costs/basis") @HttpCode(200) @Header("Cache-Control", "private, no-store") @Header("Vary", "Authorization")
+  costBasis(@Body() input: DispatchCostTask) { return this.app.costs.basis(input); }
+  @Post("costs/list") @HttpCode(200) @Header("Cache-Control", "private, no-store") @Header("Vary", "Authorization")
+  costs(@Body() input: DispatchCostList) { return this.app.costs.list(input); }
+  @Get("costs/:id") @Header("Cache-Control", "private, no-store") @Header("Vary", "Authorization")
+  cost(@Param("id") id: string) { return this.app.costs.detail(id); }
+  @Post("costs/original") @HttpCode(200) @Header("Cache-Control", "private, no-store") @Header("Vary", "Authorization")
+  costOriginal(@Body() input: DispatchCostOriginal) { return this.app.costs.original(input); }
+  @Post("costs/commands") @HttpCode(200) @Header("Cache-Control", "private, no-store") @Header("Vary", "Authorization")
+  costCommand(@Req() req: Request, @Body() input: DispatchCostCommand) { return this.app.costs.command(checked(req, input)); }
 
   @Get("capabilities/:locationId") capabilities(@Param("locationId") id: string) { return this.app.capabilities(id); }
   @Post("carrier/query") @HttpCode(200) @Header("Cache-Control", "private, no-store") @Header("Vary", "Authorization")

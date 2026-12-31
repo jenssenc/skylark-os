@@ -126,6 +126,8 @@ export function composeRentalApplication<Binding = never, Additional = unknown>(
   /** 静态普通协作沿同一原收据事务交接；未选装不加载其他Core或自动化。 */
   receiptCommitted?: Parameters<typeof createRentalApplication>[0]["receiptCommitted"];
   authSessionExtension?: Parameters<typeof createRentalApplication>[0]["authSessionExtension"];
+  /** 由受信宿主直接装配的真实业务参加者，不依赖 AI，不从 HTTP 或环境变量注入。 */
+  businessParticipants?: Pick<RentalApplicationParticipants, "insurance" | "dispatch">;
   extendCoreHttp?(access: RegisteredCoreHttpAccess): RegisteredCoreHttpAccess;
   /** 同一公共请求作用域与选装Guard共同消费的精确服务/签名路由。 */
   externalHttp?: Parameters<typeof createRentalPlatformApplications>[1]["externalHttp"];
@@ -191,7 +193,8 @@ export function composeRentalApplication<Binding = never, Additional = unknown>(
     receiptCommitted: input.receiptCommitted,
     fileCleanupAuthority: createRentalFileCleanupAuthority({ deploymentForTransaction,
       ...(input.aiMode === "enabled" ? { knowledge: input.ai.fileCleanupKnowledge } : {}) }),
-    participants: input.aiMode === "enabled" ? input.ai.participants : { readInspectionMedia: readBoundedMedia },
+    participants: { ...(input.aiMode === "enabled" ? input.ai.participants : { readInspectionMedia: readBoundedMedia }),
+      ...input.businessParticipants },
     workerAuthority: foundation => createRentalWorkerAuthority<RentalDatabaseTransaction>({
       database, term: dependencies.term, configuration: foundation.coreConfiguration, deploymentForTransaction, admissionForTransaction
     })

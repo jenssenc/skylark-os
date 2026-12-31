@@ -13,6 +13,7 @@ import { DISPATCH_OPERATIONS } from "./http-openapi-dispatch";
 import { INSPECTION_CLAIM_OPERATIONS } from "./http-openapi-inspection-claims";
 import { CLAIM_MATERIAL_OPERATIONS } from "./http-openapi-inspection-claim-materials";
 import { RENTAL_INSURANCE_OPERATIONS } from "./http-openapi-rental-insurance";
+import { RENTAL_INSURANCE_CLAIM_OPERATIONS } from "./http-openapi-insurance-claim";
 import { RENTAL_LOT_OPERATIONS } from "./http-openapi-operating-lots";
 import { RENTAL_EXIT_OPERATIONS } from "./http-openapi-asset-exit";
 import { PURCHASE_RETURN_OPERATIONS } from "./http-openapi-purchase-returns";
@@ -1534,6 +1535,7 @@ export const RENTAL_HTTP_OPERATIONS: ContractOperation[] = [
   ...INSPECTION_CLAIM_OPERATIONS,
   ...CLAIM_MATERIAL_OPERATIONS,
   ...RENTAL_INSURANCE_OPERATIONS,
+  ...RENTAL_INSURANCE_CLAIM_OPERATIONS,
   ...RENTAL_LOT_OPERATIONS,
   ...RENTAL_EXIT_OPERATIONS,
   ...PURCHASE_RETURN_OPERATIONS,

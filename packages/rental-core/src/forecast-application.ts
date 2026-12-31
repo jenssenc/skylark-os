@@ -20,9 +20,10 @@ import { RENTAL_INDUSTRY_FEATURES, type RentalIndustryEntitlement } from "./indu
 import type { RentalApplication } from "./application";
 import type { Prisma } from "@prisma/client";
 import type { PreventiveServices } from "./preventive-maintenance-access";
+import type { DispatchServices } from "./transport-dispatch-access";
 
-export type ForecastServices = Pick<RentalApplication, "database" | "primary" | "customers" | "foundation" | "preventive">
-  & { preventiveServices: PreventiveServices };
+export type ForecastServices = Pick<RentalApplication, "database" | "primary" | "customers" | "foundation" | "preventive" | "dispatch">
+  & { preventiveServices: PreventiveServices; dispatchServices: DispatchServices };
 export class RentalForecastApplication {
   private readonly runs: ForecastRuns;
   readonly advice: ForecastAdviceApplication;

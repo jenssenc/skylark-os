@@ -15,6 +15,7 @@ import { DISPATCH_EXECUTE, DISPATCH_MANAGE, DISPATCH_RESOURCE, DISPATCH_VIEW } f
 import { CLAIM_MANAGE, CLAIM_VIEW } from "./inspection-claims";
 import { CLAIM_DISCLOSE } from "./inspection-claim-materials";
 import { INSURANCE_APPLY, INSURANCE_CHANGE, INSURANCE_VIEW } from "./rental-insurance";
+import { CLAIM_SUBMIT, CLAIM_VERIFY } from "./insurance-claim";
 import { FORECAST_RUN, FORECAST_VIEW, FORECAST_ADVISE, FORECAST_ADOPT } from "./forecast";
 import { COMPOSITION_READ_CODES } from "./fixed-compositions";
 import { ASSET_TRANSFER_READ_CODES } from "./asset-transfers";
@@ -54,8 +55,8 @@ const legacyModules: PermissionModule[] = [
         { code: PARTNER_PAY, name: "合作付款凭证核对", description: "按已确认应付和原账户登记真实付款或凭证冲回" },
         { code: "rental-core:asset:acquisition:view", name: "取得凭证查看", description: "受权地点及本人范围的来源方、金额和原接收关联" },
         { code: "rental-core:asset:acquisition:manage", name: "取得凭证录入", description: "草稿、提交核对、取消及原接收关联，不含确认、库存或资金" },
-        { code: "rental-core:asset:cost:manage", name: "实收成本登记", description: "保存成本分类、服务期间与证据并提交核对" },
-        { code: "rental-core:asset:cost:confirm", name: "实收成本确认", description: "退回、确认实收成本及追加更正" },
+        { code: "rental-core:asset:cost:manage", name: "实收成本登记", description: "按原实收、工单或已执行运输登记成本分类、期间和凭证并提交核对" },
+        { code: "rental-core:asset:cost:confirm", name: "实收成本确认", description: "按原来源退回、确认或追加更正成本，运输撤销保留历史和原付款" },
         { code: ASSET_ACCOUNTING_VIEW, name: "资产经营收益查看", description: "在原订单、成本及资金范围内核对经营贡献和现金回本" },
         { code: ASSET_ACCOUNTING_EXPORT, name: "资产经营明细导出" },
         { code: ASSET_DEPRECIATION_VIEW, name: "管理折旧查看" },
@@ -66,7 +67,7 @@ const legacyModules: PermissionModule[] = [
         { code: ASSET_PERIOD_WRITES.spend, name: "资产支出核验", description: "登记原支出、凭证退回或冲回，不向外付款" },
         { code: RENTAL_REVENUE_VIEW, name: "资产收益查看", description: "按原订单范围读取租金、减免和收益归属依据" },
         { code: RENTAL_REVENUE_CONFIRM, name: "确认资产租金归集", description: "核对原费用和实际区间后冻结逐件分摊" },
-        { code: "rental-core:asset:cost:view", name: "资产成本查看", description: "核实已确认凭证的原接收份额和金额依据" },
+        { code: "rental-core:asset:cost:view", name: "资产成本查看", description: "核实原接收、工单和运输费用的凭证、审批及资产份额" },
         { code: "rental-core:asset:acquisition:confirm", name: "取得凭证确认", description: "独立核对、退回和追加更正，不确认成本或付款" },
         { code: "rental-core:asset:profile:view", name: "资产经营档案查看", description: "当前资产范围内读取来源、权属登记及修订依据，不含成本利润" },
         { code: "rental-core:asset:batch:view", name: "经营批次查看", description: "原数量接收份额、谱系与有效区间，不含采购金额及利润" },
@@ -125,6 +126,8 @@ const legacyModules: PermissionModule[] = [
         { code: INSURANCE_VIEW, name: "真实保险查看", description: "在原单范围内读取产品、冻结条款、原保单和本人操作收据" },
         { code: INSURANCE_APPLY, name: "真实保险投保", description: "确认原产品资格、标的和报价后提交一次真实投保申请" },
         { code: INSURANCE_CHANGE, name: "保险批改与退保", description: "按原保单、真实报价和当前授权发起批改或退保，未知只查原号" },
+        { code: CLAIM_SUBMIT, name: "保险报案与补件", description: "向原承保人提交已逐件授权的报案、补件或重开申请，核对原申请结果" },
+        { code: CLAIM_VERIFY, name: "保险赔款核验", description: "核对原赔款和追回的交易、币种和收款人，不授予调整客户费用或退款权" },
         { code: CLAIM_MANAGE, name: "争议办理", description: "登记和关联检查异常、补录依据、结案和重开，责任与收费独立审核" },
         { code: CLAIM_DISCLOSE, name: "争议材料本人披露", description: "在原案件、订单和检查凭证权限内逐件允许或停止本人查看" },
         { code: DISPATCH_EXECUTE, name: "配送与回收执行", description: "按本人获配任务核对原交接，订单交付与验收另行核权" },

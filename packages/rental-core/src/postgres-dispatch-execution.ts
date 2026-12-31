@@ -154,6 +154,14 @@ async function warehouse(tx: DispatchTx, actor: DispatchActor, route: StoredRout
     await checkUndeliveredStock(tx, actor, route.plan.locationId, incident, cargo.undelivered, command.occurredAt);
   } else if (dispatchBackhaul(route) || route.stop !== manifest.length + 1) throw routeConflict();
   const handovers = await dispatchHandovers(tx, actor, route);
+  return verifyDispatchHandover(tx, actor, "return", route.plan.locationId,
+    dispatchWarehouseChecks(route, manifest, command, handovers, affected));
+}
+
+/** 写入和费用回读共用逐站原键及同一实收窗口，部分归还不能借另一趟或另一批的收据归集。 */
+export function dispatchWarehouseChecks(route: StoredRoute, manifest: Manifest,
+  command: Extract<DispatchExecution, { action: "warehouse" }> | DispatchIntake,
+  handovers: Awaited<ReturnType<typeof dispatchHandovers>>, affected?: ReadonlyMap<string, number>) {
   if (handovers.length !== route.stop - 1) throw new ConflictException("原站点交接不完整");
   const collections = handovers.filter(row => route.plan.stops[row.stop - 1].source.direction === "collection");
   // 单站可直接提供原归还操作号。多站须逐单给出原键，绝不按数组位置猜测归属。
@@ -161,14 +169,13 @@ async function warehouse(tx: DispatchTx, actor: DispatchActor, route: StoredRout
   const byStop = new Map(refs.map(row => [row.stop, row.reference]));
   if (refs.length !== collections.length || byStop.size !== collections.length)
     throw new ConflictException("请按回收站点逐单核对原仓库接收操作号");
-  const checks = collections.map((received): HandoverCheck => {
+  return collections.map((received): HandoverCheck => {
     const entry = manifest[received.stop - 1], reference = byStop.get(received.stop);
     if (!reference) throw new ConflictException("缺少本次回收对应的原归还操作号");
     requireDispatchGoods(received.goods, entry.items, true);
     return { source: route.plan.stops[received.stop - 1].source, appointmentHash: entry.appointmentHash, items: entry.items, reference, affected,
       from: Date.parse(handovers[handovers.length - 1].occurredAt), to: Date.parse(command.occurredAt) };
   });
-  return verifyDispatchHandover(tx, actor, "return", route.plan.locationId, checks);
 }
 
 export async function prepareDispatchExecution(tx: DispatchTx, actor: DispatchActor, services: DispatchServices,

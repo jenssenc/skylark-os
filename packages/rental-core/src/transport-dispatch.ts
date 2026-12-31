@@ -177,8 +177,10 @@ export type DispatchRouteDetail = Pick<DispatchRoute, "routeId" | "revision" | "
   planRevision: number; action: Exclude<DispatchCommand["action"], "resource">; reason?: string; originReceipts: string[];
   execution?: DispatchReliefExecution;
   relief?: { revision: number; operationId: string; plan: DispatchReliefExecution["plan"]; preview: DispatchReliefPreview };
+  /** 当前异常原件供获权调度人和现责任司机办理；库存来源单号按调度管理范围返回。 */
   incident?: Pick<DispatchIncident, "kind" | "reference" | "custody" | "contactAttempt" | "positionReference" | "affected">
     & { stockSourceDocumentNo?: string };
+  /** 原返仓清单可在随后故障和救援办理中按原修订回读，接收与释放另沿实际原件核对。 */
   returnLoad?: Pick<DispatchIntake, "reference" | "goods">;
 };
 export const dispatchList = z.object({ locationId: id, orderId: id.optional(), driverId: id.optional(), capacityId: id.optional(),

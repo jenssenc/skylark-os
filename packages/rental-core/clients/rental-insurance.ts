@@ -18,6 +18,8 @@ export function createRentalStaffInsuranceApi({ request }: RentalStaffClientPort
     submit: (orderId: string, insuranceId: string, data: InsuranceSubmit) => write(orderId, insuranceId, "submit", data),
     original: (orderId: string, insuranceId: string, operationId: string) => request<InsuranceOperationReceipt>(
       detail(orderId, insuranceId) + "/operations/" + segment(operationId), { replayAfterRefresh: false }),
+    queryQuote: (orderId: string, insuranceId: string, operationId: string) => request<InsuranceOperationReceipt>(
+      detail(orderId, insuranceId) + "/quotes/" + segment(operationId) + "/query", { method: "POST", replayAfterRefresh: false }),
     query: (orderId: string, insuranceId: string, requestId: string) => request<RentalInsuranceView>(
       detail(orderId, insuranceId) + "/requests/" + segment(requestId) + "/query", { method: "POST", replayAfterRefresh: false })
   };

@@ -1,0 +1,208 @@
+/** 理赔沿原案件、保单及材料修订办理。只持久化原号，隐藏、换权和读取失败撤下原投影。 */
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { formSnapshotFingerprint } from "@rental-os/platform-admin/forms";
+import { CLAIM_SUBMIT, CLAIM_VERIFY, CLAIM_VIEW, INSURANCE_CLAIM_ACTIONS, INSURANCE_CLAIM_STATES, assetProfileId, claimOperationId,
+  claimPaymentCheck, claimProviderEvidence, claimSubmission, coveredLoss, insuranceClaimPayment, insuranceHash, insuranceTime } from "@rental-os/rental-core";
+import { createRentalStaffInsuranceApi, createRentalStaffInsuranceClaimsApi, type ClaimPaymentCheck, type ClaimSubmission,
+  type InsuranceClaimAction, type InsuranceClaimDetail, type InsuranceClaimReceipt, type RentalInsuranceList } from "@rental-os/rental-core/clients/staff";
+import { rentalOrderSessionIdentity, rentalOrderSessionScope, useRentalOrderContext } from "./page-context";
+import { useInsuranceClaimCaseText } from "./insurance-claim-case-messages";
+
+export type InsuranceClaimCaseProps = { orderId: string; caseId: string; scope: string; revision: number; orderCurrency?: string };
+type Reference = { insuranceId: string; operationId: string; action: InsuranceClaimAction; expectedRevision: number;
+  requestId: string | null; transactionId: string | null };
+export type InsuranceCaseReceipt = InsuranceClaimReceipt & { referenceCleanupPending?: true };
+type Command = { action: "submit"; value: ClaimSubmission } | { action: "verify"; value: ClaimPaymentCheck };
+const uuid = (value: unknown) => typeof value === "string" && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/iu.test(value);
+const same = (left: unknown, right: unknown) => formSnapshotFingerprint(left) === formSnapshotFingerprint(right);
+const actions = [...INSURANCE_CLAIM_ACTIONS, "verify_payment"] as const;
+function parseReference(value: unknown): Reference | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const ref = value as Reference;
+  if (Object.keys(ref).length !== 6 || !uuid(ref.insuranceId) || !claimOperationId.safeParse(ref.operationId).success
+    || !actions.includes(ref.action) || !Number.isSafeInteger(ref.expectedRevision) || ref.expectedRevision < 0) return null;
+  if (ref.action === "verify_payment") {
+    return uuid(ref.requestId) && typeof ref.transactionId === "string" && !!ref.transactionId.trim() ? ref : null;
+  }
+  return ref.requestId === null && ref.transactionId === null ? ref : null;
+}
+function validDetail(value: InsuranceClaimDetail, props: InsuranceClaimCaseProps, insuranceId: string) {
+  return value?.orderId === props.orderId && value.caseId === props.caseId && value.insuranceId === insuranceId
+    && Number.isSafeInteger(value.revision) && value.revision >= 0 && insuranceHash.safeParse(value.sourceVersion).success
+    && Number.isSafeInteger(value.caseRevision) && value.caseRevision >= props.revision
+    && Number.isSafeInteger(value.insuranceRevision) && value.insuranceRevision > 0
+    && Array.isArray(value.allowed) && value.allowed.every(action => INSURANCE_CLAIM_ACTIONS.includes(action))
+    && Array.isArray(value.gaps) && value.gaps.every(gap => typeof gap === "string")
+    && Array.isArray(value.history) && value.history.every(row => Number.isSafeInteger(row.revision) && row.revision > 0
+      && insuranceTime.safeParse(row.recordedAt).success && uuid(row.requestId)
+      && [...actions, "observation", "unknown"].includes(row.action))
+    && Array.isArray(value.payments) && value.payments.every(row => insuranceClaimPayment.strip().safeParse(row).success
+      && uuid(row.requestId) && insuranceHash.safeParse(row.transactionVersion).success
+      && (row.verifiedAt === null || insuranceTime.safeParse(row.verifiedAt).success))
+    && new Set(value.payments.map(row => JSON.stringify([row.requestId, row.transactionId]))).size === value.payments.length
+    && Array.isArray(value.losses) && value.losses.every(loss => coveredLoss.safeParse(loss).success)
+    && Array.isArray(value.materials) && new Set(value.materials.map(row => row.materialId)).size === value.materials.length
+    && value.materials.every(row => insuranceHash.safeParse(row.materialId).success && insuranceHash.safeParse(row.contentHash).success
+      && assetProfileId.safeParse(row.source?.inspectionId).success && Number.isSafeInteger(row.source.exceptionIndex) && row.source.exceptionIndex >= 0)
+    && (value.latestRequestId === null || uuid(value.latestRequestId)) && typeof value.canQuery === "boolean"
+    && typeof value.canVerify === "boolean"
+    && (value.decision === null || INSURANCE_CLAIM_STATES.includes(value.decision.state)
+      && claimProviderEvidence.shape.decisions.safeParse(value.decision.decisions).success);
+}
+
+export function useInsuranceClaimCase(props: InsuranceClaimCaseProps) {
+  const context = useRentalOrderContext(), { t } = useInsuranceClaimCaseText();
+  const { orderId, caseId, scope } = props, { references, runtime, getSession } = context;
+  const [policies, setPolicies] = useState<RentalInsuranceList>();
+  const [view, setView] = useState<InsuranceClaimDetail>(), [receipt, setReceipt] = useState<InsuranceCaseReceipt>();
+  const [busy, setBusy] = useState(false), [problem, setProblem] = useState(""), [, redraw] = useState(0);
+  const mounted = useRef(false), generation = useRef(0), running = useRef<object | undefined>(undefined), snapshot = useRef(view);
+  snapshot.current = view;
+  const owner = rentalOrderSessionScope(context.session);
+  const key = owner ? "rental:insurance-claim:v1:" + JSON.stringify([owner, orderId, caseId]) : "";
+  let storage: Storage | undefined, locks: LockManager | undefined;
+  try { storage = window.localStorage; locks = navigator.locks; } catch { /* 原件仍可按权查阅。 */ }
+  const saved = references.read(storage, key, parseReference);
+  const permitted = () => {
+    const session = getSession();
+    return mounted.current && document.visibilityState !== "hidden" && session.sessionVerified && session.authenticated
+      && !session.user?.isSaasAdmin && rentalOrderSessionIdentity(session, runtime.currentSessionEpoch()) === scope
+      && [CLAIM_VIEW, "rental-os:order:view", "rental-core:insurance:view"].every(code => session.hasPermission(code));
+  };
+  const check = () => { if (!permitted()) throw new DOMException("Aborted", "AbortError"); };
+  const ticket = () => { const version = generation.current; return () => { check(); if (version !== generation.current) throw new DOMException("Aborted", "AbortError"); }; };
+  const request: Parameters<typeof createRentalStaffInsuranceClaimsApi>[0]["request"] = (path, options) => context.requestOriginal(path, {
+    method: options?.method === "POST" ? "post" : "get", data: options?.data, retryAuthentication: false,
+    headers: options?.idempotencyKey ? { "Idempotency-Key": options.idempotencyKey } : undefined
+  });
+  const api = createRentalStaffInsuranceClaimsApi({ request }), insurance = createRentalStaffInsuranceApi({ request });
+  const clear = () => {
+    generation.current++; running.current = undefined; snapshot.current = undefined;
+    setView(undefined); setPolicies(undefined); setReceipt(undefined); setProblem(""); setBusy(false);
+  };
+  useLayoutEffect(() => { mounted.current = true; return () => { mounted.current = false; generation.current++; }; }, []);
+  useEffect(() => {
+    const hidden = () => { if (document.visibilityState === "hidden") clear(); };
+    const changed = (event: StorageEvent) => { if (event.key === null || event.key === key) { clear(); redraw(n => n + 1); } };
+    document.addEventListener("visibilitychange", hidden); window.addEventListener("pagehide", clear); window.addEventListener("storage", changed);
+    return () => { document.removeEventListener("visibilitychange", hidden); window.removeEventListener("pagehide", clear); window.removeEventListener("storage", changed); };
+  }, [key]);
+  const perform = async <T,>(operation: (current: () => void) => Promise<T>) => {
+    const current = ticket(); current();
+    if (running.current) throw new Error(t("正在核对原理赔，请稍候。"));
+    const requestId = {}; running.current = requestId; setBusy(true); setProblem("");
+    try { return await operation(current); }
+    catch (error) {
+      current(); snapshot.current = undefined; setView(undefined); setPolicies(undefined);
+      const status = (error as { status?: number; response?: { status?: number } } | undefined)?.response?.status
+        ?? (error as { status?: number } | undefined)?.status;
+      if (status === 401 || status === 403 || status === 404) setReceipt(undefined);
+      setProblem(t("理赔读取或办理待核，请核对原案件、保单、权限及原操作号。")); throw error;
+    } finally { if (running.current === requestId) { running.current = undefined; if (mounted.current) { setBusy(false); redraw(n => n + 1); } } }
+  };
+  const fetchDetail = async (insuranceId: string, current: () => void) => {
+    const next = await api.detail(orderId, caseId, insuranceId); current();
+    if (!validDetail(next, props, insuranceId)) throw new Error(t("理赔原件或来源修订已变化，请重新读取。"));
+    return next;
+  };
+  const list = (more = false) => perform(async current => {
+    const after = more ? policies?.nextAfter : undefined;
+    if (more && !after) throw new Error(t("请重新读取本单真实保险记录。"));
+    snapshot.current = undefined; setView(undefined); setPolicies(undefined);
+    const next = await insurance.list(orderId, after ?? undefined); current();
+    if (next.orderId !== orderId || !Array.isArray(next.records) || next.records.some(row => row.orderId !== orderId || !uuid(row.insuranceId))
+      || new Set(next.records.map(row => row.insuranceId)).size !== next.records.length || next.nextAfter && (!uuid(next.nextAfter) || next.nextAfter === after))
+      throw new Error(t("请重新读取本单真实保险记录。"));
+    setPolicies(next);
+  });
+  const read = (insuranceId: string) => perform(async current => {
+    if (!policies?.records.some(row => row.insuranceId === insuranceId) && insuranceId !== snapshot.current?.insuranceId
+      && insuranceId !== receipt?.insuranceId)
+      throw new Error(t("请从本单真实保险记录选择原保单。"));
+    snapshot.current = undefined; setView(undefined);
+    const next = await fetchDetail(insuranceId, current); snapshot.current = next; setView(next);
+  });
+  const allowed = (action: InsuranceClaimAction, original: InsuranceClaimDetail) => permitted() && snapshot.current === original
+    && getSession().hasPermission(action === "verify_payment" ? CLAIM_VERIFY : CLAIM_SUBMIT)
+    && (action === "verify_payment" ? original.canVerify : !original.pending && original.allowed.includes(action));
+  const canVerifyPayment = (original: InsuranceClaimDetail, row: InsuranceClaimDetail["payments"][number]) =>
+    allowed("verify_payment", original) && original.payments.includes(row) && row.verifiedAt === null
+    && (row.originalTransactionId === null || original.payments.some(payment =>
+      payment.transactionId === row.originalTransactionId && payment.direction === "payment" && payment.verifiedAt !== null));
+  const assertView = (original: InsuranceClaimDetail) => { check(); if (snapshot.current !== original) throw new DOMException("Aborted", "AbortError"); };
+  const verifyCommand = (command: Command, original: InsuranceClaimDetail) => {
+    assertView(original);
+    const value = command.value, action = command.action === "verify" ? "verify_payment" : command.value.action;
+    if (!allowed(action, original) || value.expectedRevision !== original.revision || value.sourceVersion !== original.sourceVersion)
+      throw new Error(t("理赔原件或来源修订已变化，请重新读取。"));
+    if (command.action === "submit") {
+      const data = command.value;
+      if (!claimSubmission.safeParse(data).success || !original.recipient || data.recipient !== original.recipient.id
+        || data.requirementId !== (data.action === "supplement" ? original.decision?.requirementId ?? null : null)
+        || data.action === "supplement" && !original.decision?.requirementId
+        || data.materials.some(row => !original.materials.some(item => item.materialId === row.materialId && item.contentHash === row.contentHash)))
+        throw new Error(t("请核对原可用材料、接收方及对外授权。"));
+    } else {
+      const data = command.value, row = original.payments.find(item => item.transactionId === data.transactionId && item.requestId === data.requestId);
+      if (!claimPaymentCheck.safeParse(data).success || !row || !canVerifyPayment(original, row) || row.transactionVersion !== data.transactionVersion)
+        throw new Error(t("原交易已变化，请重新读取后逐笔核对。"));
+    }
+  };
+  const execute = (submission?: { original: InsuranceClaimDetail; command: Command }) => perform(async current => {
+    if (!storage || !locks || !key || saved.blocked) throw new Error(t("无法可靠保存原操作号，当前仅可查阅。"));
+    return locks.request(key, { ifAvailable: true }, async lock => {
+      current(); const state = references.read(storage, key, parseReference);
+      if (!lock || state.blocked || (submission ? !!state.pending : !same(state.pending, saved.pending)))
+        throw new Error(t("理赔原操作已变化，请先核对原号。"));
+      let ref = state.pending;
+      if (submission) {
+        const { original, command } = submission; verifyCommand(command, original);
+        const fresh = await fetchDetail(original.insuranceId, current);
+        if (fresh.revision !== original.revision || fresh.sourceVersion !== original.sourceVersion || !same(fresh, original))
+          throw new Error(t("理赔原件或来源修订已变化，请重新读取。"));
+        verifyCommand(command, original);
+        ref = { insuranceId: original.insuranceId, operationId: command.value.operationId, expectedRevision: original.revision,
+          action: command.action === "verify" ? "verify_payment" : command.value.action,
+          requestId: command.action === "verify" ? command.value.requestId : null, transactionId: command.action === "verify" ? command.value.transactionId : null };
+        references.retain(storage, key, ref); redraw(n => n + 1);
+      }
+      if (!ref) throw new Error(t("理赔原操作已变化，请先核对原号。"));
+      const original = ref;
+      const result = await (submission ? submission.command.action === "submit"
+        ? api.submit(orderId, caseId, ref.insuranceId, submission.command.value) : api.verifyPayment(orderId, caseId, ref.insuranceId, submission.command.value)
+        : api.original(orderId, caseId, ref.insuranceId, ref.operationId)); current();
+      if (result.status !== "committed" || result.orderId !== orderId || result.caseId !== caseId || result.insuranceId !== ref.insuranceId
+        || result.operationId !== ref.operationId || result.action !== ref.action || result.revision !== ref.expectedRevision + 1
+        || !uuid(result.requestId) || ref.requestId !== null && result.requestId !== ref.requestId || !Number.isFinite(Date.parse(result.recordedAt)))
+        throw new Error(t("理赔结果未知，仅读取原操作号。"));
+      setReceipt(result); setPolicies(undefined); snapshot.current = undefined; setView(undefined);
+      try { references.clear(storage, key, original); }
+      catch { current(); setReceipt({ ...result, referenceCleanupPending: true }); }
+      try { const next = await fetchDetail(original.insuranceId, current); snapshot.current = next; setView(next); }
+      catch (error) {
+        current();
+        const failure = error as { response?: { status?: number }; status?: number } | undefined;
+        const status = failure?.response?.status ?? failure?.status;
+        if (status === 401 || status === 403 || status === 404) throw error;
+        setProblem(t("理赔原收据已核实，最新详情待核，请按原保单重读。"));
+      }
+      return result;
+    });
+  });
+  const query = (original: InsuranceClaimDetail) => perform(async current => {
+    assertView(original);
+    if (!original.canQuery || !original.latestRequestId
+      || ![CLAIM_SUBMIT, CLAIM_VERIFY].some(code => getSession().hasPermission(code)))
+      throw new Error(t("请沿最新原申请核对保险人结果。"));
+    const latest = await fetchDetail(original.insuranceId, current);
+    if (!latest.canQuery || latest.revision !== original.revision || latest.sourceVersion !== original.sourceVersion || latest.latestRequestId !== original.latestRequestId)
+      throw new Error(t("请沿最新原申请核对保险人结果。"));
+    snapshot.current = undefined; setView(undefined); setPolicies(undefined);
+    const next = await api.query(orderId, caseId, original.insuranceId, original.latestRequestId); current();
+    if (!validDetail(next, props, original.insuranceId) || next.revision < original.revision) throw new Error(t("理赔原件或来源修订已变化，请重新读取。"));
+    snapshot.current = next; setView(next);
+  });
+  return { context, t, policies, view, receipt, busy, problem, saved, list, read, allowed, canVerifyPayment, assertView, execute, query,
+    canWrite: !!storage && !!locks && !!key && !saved.blocked && !saved.pending };
+}
+export type InsuranceClaimCaseWork = ReturnType<typeof useInsuranceClaimCase>;

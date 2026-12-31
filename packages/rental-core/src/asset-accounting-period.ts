@@ -18,7 +18,7 @@ export const periodMonth = z.string().regex(/^[1-9][0-9]{3}-(0[1-9]|1[0-2])$/u);
 export const assetPeriodTarget = z.object({ kind: z.enum(["asset", "lot"]), id: assetProfileId }).strict();
 const note = (limit: number) => z.string().trim().min(1).max(limit);
 const instant = z.string().datetime({ offset: true });
-const ref = z.object({ kind: z.enum(["receipt", "work_order"]), id: assetProfileId,
+const ref = z.object({ kind: z.enum(["receipt", "work_order", "transport"]), id: assetProfileId,
   revision: z.number().int().positive(), classification: z.enum(["capital", "expense"]) }).strict();
 const shared = z.object({ month: periodMonth, operationId: rentOperationId, previewToken: z.string().regex(/^[a-f0-9]{64}$/u),
   confirmed: z.literal(true), reason: note(500) }).strict();
@@ -43,6 +43,8 @@ export type AssetPeriodReceipt = { status: "unknown" } | ({ target: AssetPeriodT
 export interface AssetPeriodCost extends AssetCostReference {
   amount: number; serviceFrom: string; serviceTo: string; recordedAt: string;
   paid: number | null; outstanding: number; taxBasis: "tax_included" | "unspecified";
+  /** 已核运输撤销保留原成本引用供原实付退回，金额为已确认撤销后的零额，不生成新费用。 */
+  status?: "confirmed" | "reversed";
 }
 export interface AssetDepreciationPolicy {
   revision: number; startDate: string; months: number; method: "straight_line"; basis: number; residual: number;
@@ -70,7 +72,7 @@ export const ASSET_PERIOD_METRICS = ["rent", "expense", "capital", "depreciation
   "expensePaid", "capitalPaid", "disposal"] as const;
 export type AssetPeriodMetric = typeof ASSET_PERIOD_METRICS[number];
 /** 合作结算只投影已确认差额与原实付，不能作为本账再次登记支出的成本凭据。 */
-export const ASSET_PERIOD_SOURCES = ["order", "receipt", "work_order", "depreciation", "disposal", "partner"] as const;
+export const ASSET_PERIOD_SOURCES = ["order", "receipt", "work_order", "transport", "depreciation", "disposal", "partner"] as const;
 export interface AssetPeriodEntry {
   source: typeof ASSET_PERIOD_SOURCES[number];
   sourceId: string; key: string; revision: string; metric: AssetPeriodMetric;

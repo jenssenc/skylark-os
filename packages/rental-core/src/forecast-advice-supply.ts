@@ -1,5 +1,6 @@
 /** 补给只核原合作草稿和真实缺口。未签署、未验收均不形成确定库存或收益。 */
 import { ConflictException, ForbiddenException } from "@nestjs/common";
+import { sqltag as sql } from "@prisma/client/runtime/library";
 import { partnerActor, readPartner, partnerHistory, type PartnerRecord } from "./postgres-partner-storage";
 import { RentalPartnerApplication } from "./partner-application";
 import { lockRentalBusinessTenant } from "./postgres-business-fence";
@@ -27,6 +28,23 @@ export async function readAdviceSupply(tx:Prisma.TransactionClient,actor:Forecas
 }
 export const supplyTarget=(record:PartnerRecord):SupplyAdviceTarget=>({type:"supply",id:record.id,revision:record.revision,
   createdBy:record.createdBy,terms:record.terms});
+
+/** 原合作写入先锁空间再锁协议。准备仅持同一空间的共享锁，封住复核到保存之间的改版，不签约或占用供给。 */
+export async function assertSupplyPreparationIn(tx:Prisma.TransactionClient,services:ForecastServices,actor:ForecastActor,target:SupplyAdviceTarget) {
+  await lockRentalBusinessTenant(tx,actor.tenantId);
+  await requireRentalIndustryEntitlement(services.preventiveServices.entitlement,tx,actor,RENTAL_INDUSTRY_FEATURES.partnerAssets);
+  const spaces=await tx.$queryRaw<Array<{id:string}>>(sql`SELECT id FROM business_workspaces
+    WHERE "tenantId"=${actor.tenantId} AND id=${actor.workspaceId} AND status='active' FOR SHARE`);
+  if (spaces.length!==1) throw new ForbiddenException("原合作经营空间已不可用");
+  // 可重复读快照可能早于空间锁取得。再锁定原修订，期间已提交的改版必须回滚本次准备，不能复用旧快照。
+  const rows=await tx.$queryRaw<Array<{id:string}>>(sql`SELECT id FROM rental_partner_agreements
+    WHERE "tenantId"=${actor.tenantId} AND "workspaceId"=${actor.workspaceId} AND id=${target.id}
+      AND revision=${target.revision} FOR SHARE`);
+  if (rows.length!==1) throw new ConflictException("原合作草稿修订已变化");
+  const {record}=await readAdviceSupply(tx,actor,target.id,true);
+  if (record.status!=="draft" || record.receivedQuantity || record.recalledAt || hash(supplyTarget(record))!==hash(target))
+    throw new ConflictException("原合作草稿或费用、到达条款已变化");
+}
 
 export async function assessSupplyAdvice(services:ForecastServices,actor:ForecastActor,input:ForecastAdviceGenerateInput,
   source:ForecastSourceRun,result:AdviceAssessment) {
@@ -95,11 +113,14 @@ export async function observeSupplyAdvice(services:ForecastServices,actor:Foreca
     if (Date.parse(event.recordedAt)>=Date.parse(preparation.expiresAt)) {effect.gaps.push("original_action_after_preparation_expired");return effect;}
     const activation=history.timeline.find(row=>row.revision===receipt.revision+1 && row.action==="activate"
       && Date.parse(row.recordedAt)>=Date.parse(event.recordedAt));
-    effect.state=record.status==="terminated" ? "cancelled":record.status==="active" && activation ? "effective":"original_saved";
+    effect.state=activation && record.status==="terminated" ? "cancelled":activation && record.status==="active" ? "effective":"original_saved";
     if (record.status==="active" && !activation) effect.gaps.push("other_original_draft_precedes_activation");
-    effect.currency=record.terms.currency;
-    effect.acceptedSupplyQuantity=record.receipts.filter(row=>row.acceptedAt!==null).reduce((sum,row)=>sum+row.quantity,0);
-    if (!effect.acceptedSupplyQuantity) effect.gaps.push("original_supply_acceptance_not_observed");
+    // 同协议后来的另一草稿可能已激活并接收实物。原草稿没有紧随激活时，不能认领那些数量或当前条款。
+    const accepted=activation ? record.receipts.filter(row=>row.acceptedAt!==null):[];
+    effect.currency=activation ? ref.prefill.terms.currency:null;
+    effect.acceptedSupplyQuantity=accepted.length ? accepted.reduce((sum,row)=>sum+row.quantity,0):null;
+    if (!activation) effect.gaps.push("original_prepared_draft_activation_not_observed");
+    if (!accepted.length) effect.gaps.push("original_supply_acceptance_not_observed");
     return effect;
   },{isolationLevel:"RepeatableRead",timeout:15000});
 }

@@ -13,7 +13,7 @@ const obj=(properties:Record<string,SchemaObject>,required=Object.keys(propertie
 const nullable=(schema:SchemaObject):SchemaObject=>({...schema,nullable:true});
 const target=obj({kind:values("asset","lot"),id}),kind=values(...FORECAST_ADVICE_KINDS);
 const parameters={kind,itemGroupId:id,target,comparisonRunId:uuid,preventivePlanId:uuid,preventiveProjectId:id,preventiveControlTypeCode:id,
-  pricingPlanId:id,partnerAgreementId:uuid,marketingPlanId:id};
+  pricingPlanId:id,partnerAgreementId:uuid,marketingPlanId:id,transportCostId:uuid};
 const supplyTerms=PARTNER_SCHEMAS.PartnerCommand.oneOf?.find(row=>row.properties?.action?.enum?.includes("draft"))?.properties?.terms;
 if (!supplyTerms?.properties?.fee) throw new Error("原合作草稿合同未装配");
 const originalMarketing=RENTAL_MARKETING_SCHEMAS.SaveRentalMarketingPlanDraftRequest;
@@ -40,11 +40,19 @@ export const FORECAST_ADVICE_SCHEMAS:Record<string,SchemaObject>={
           control:nullable(obj({typeCode:id,revision:count,startAt:nullable(at),plannedEndAt:nullable(at),emergency:{type:"boolean"}}))})}),
       obj({kind:values("partner.draft"),objectId:uuid,operationId,requiresOriginalConfirmation:yes,
         prefill:obj({action:values("draft"),expectedRevision:{type:"integer",minimum:1},terms:supplyTerms})}),
-      obj({kind:values("marketing.save_draft"),objectId:id,operationId,requiresOriginalConfirmation:yes,prefill:marketingPrefill})]}}),
+      obj({kind:values("marketing.save_draft"),objectId:id,operationId,requiresOriginalConfirmation:yes,prefill:marketingPrefill}),
+      obj({kind:values("asset_transfer.dispatch"),objectId:id,operationId,requiresOriginalConfirmation:yes,
+        prefill:obj({assetId:id,fromLocationId:id,toLocationId:id,expectedRevision:{type:"integer",enum:[0]},plannedArrivalAt:at},
+          ["assetId","fromLocationId","toLocationId","expectedRevision"])})]}}),
   ForecastAdviceEffect:obj({state:values("unknown","original_saved","effective","rejected","cancelled"),observedAt:at,
     objectId:nullable(id),operationId,originalRevision:nullable({type:"integer",minimum:1}),originalStatus:nullable(text),
     disposedQuantity:nullable(count),received:nullable(amount),refunded:nullable(amount),currency:nullable(text),
-    causalAttribution:{type:"boolean",enum:[false]},gaps:arrayOf(text),workOrderId:id,controlId:nullable(id),acceptedSupplyQuantity:nullable(count),publishedVersion:text},
+    causalAttribution:{type:"boolean",enum:[false]},gaps:arrayOf(text),workOrderId:id,controlId:nullable(id),acceptedSupplyQuantity:nullable(count),publishedVersion:text,
+    maintenanceControl:obj({status:values("active","cancelled","released"),revision:{type:"integer",minimum:1},updatedAt:at,endedAt:nullable(at)}),
+    transfer:obj({assetId:id,fromLocationId:id,toLocationId:id,dispatchedAt:at,endedAt:nullable(at)}),
+    transportCosts:obj({coverage:values("observed","partial","not_observed","unavailable"),
+      records:{...arrayOf(obj({costId:uuid,revision:{type:"integer",minimum:1},currency:text,amount})),maxItems:100},
+      paymentObserved:{type:"boolean",enum:[false]}})},
     ["state","observedAt","objectId","operationId","originalRevision","originalStatus","disposedQuantity","received","refunded","currency","causalAttribution","gaps"]),
   ForecastAdviceReceipt:obj({...version,state:values("committed"),action:values("generate","view","ignore","prepare","observe"),operationId,occurredAt:at,
     preparationId:uuid},[...Object.keys(version),"state","action","operationId","occurredAt"]),
@@ -61,7 +69,10 @@ export const FORECAST_ADVICE_SCHEMAS:Record<string,SchemaObject>={
         currency:text,fee:supplyTerms.properties.fee}),
       pricing:obj({planId:id,revision:{type:"integer",minimum:1},ruleCount:count,publishedVersion:nullable(text),historicalQuotes:count,historyObservedAt:at}),
       transfer:obj({comparisonRunId:uuid,locationId:id,sourceAsOf:at,availableQuantity:nullable(count),transportCost:nullable(amount),
-        transportCurrency:nullable(text),travelMinutes:nullable({type:"number",minimum:0})})},
+        transportCurrency:nullable(text),travelMinutes:nullable({type:"number",minimum:0}),
+        costBasis:obj({costId:uuid,revision:{type:"integer",minimum:1},transferId:id,recordedAt:at,
+          scope:values("historical_same_route_model"),paymentObserved:{type:"boolean",enum:[false]}})},
+        ["comparisonRunId","locationId","sourceAsOf","availableQuantity","transportCost","transportCurrency","travelMinutes"])},
       ["sourceRunId","inputSha256","evaluationRunId","sourceAsOf","observedAt","observedBookings","unfulfilledIntents","missingQuantity","availableQuantity","currency","contribution","residual","residualBasis","idleQuantityMillis","gaps"]),
     preparation:nullable(ref("ForecastAdvicePreparation")),effect:nullable(ref("ForecastAdviceEffect")),
     actions:arrayOf(values("view","ignore","prepare","observe"))}),

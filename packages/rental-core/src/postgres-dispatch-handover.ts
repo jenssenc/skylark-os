@@ -22,6 +22,16 @@ export interface HandoverCheck {
   to: number;
 }
 
+export interface DispatchReturnAllocation {
+  orderId: string;
+  sourceAllocationId: string;
+  allocationId: string;
+  quantity: number;
+  pickupQuantity: number;
+  receiptId: string;
+  dispositionId: string;
+}
+
 const allocation = z.object({ id, orderId: id, orderLineId: id, itemGroupId: id.nullish(), assetId: id.nullish(),
   status: z.string(), quantity: z.number().int().positive(), metadata: dispatchMetadata.nullish() });
 type ReceiptAllocation = z.infer<typeof allocation>;
@@ -172,7 +182,8 @@ async function directReturnBatches(tx: DispatchTx, actor: DispatchActor, checks:
   return result;
 }
 
-function verifyReturn(check: HandoverCheck, receipt: Receipt, rows: ReceiptAllocation[], order: DispatchOrder, directBatch?: string) {
+function verifyReturn(check: HandoverCheck, receipt: Receipt, rows: ReceiptAllocation[], order: DispatchOrder, directBatch?: string,
+  returnedAllocations?: DispatchReturnAllocation[]) {
   const partial = receipt.orderStatus === "renting";
   if (!partial && receipt.orderStatus !== "settling" || receipt.action === "order.partial-return" && !partial) throw mismatch();
   const expected = new Map(check.items.map(item => [item.allocationId, item]));
@@ -244,13 +255,15 @@ function verifyReturn(check: HandoverCheck, receipt: Receipt, rows: ReceiptAlloc
       || returned && part.receivedAt.getTime() < Date.parse(returned.returnedAt)) throw mismatch();
     expected.delete(sourceId);
     received.push(part.id);
+    returnedAllocations?.push({ orderId: order.id, sourceAllocationId: sourceId, allocationId: row.id,
+      quantity: row.quantity, pickupQuantity: pickup.quantity, receiptId: receipt.id, dispositionId: part.id });
   }
   if (expected.size) throw pending();
   return received;
 }
 
 export async function verifyDispatchHandover(tx: DispatchTx, actor: DispatchActor, stage: "pickup" | "return",
-  locationId: string, checks: HandoverCheck[]) {
+  locationId: string, checks: HandoverCheck[], returnedAllocations?: DispatchReturnAllocation[]) {
   if (!checks.length) return [];
   const orderIds = checks.map(check => check.source.orderId);
   if (new Set(orderIds).size !== orderIds.length) throw mismatch();
@@ -259,6 +272,7 @@ export async function verifyDispatchHandover(tx: DispatchTx, actor: DispatchActo
   const receipts = await handoverReceipts(tx, actor, checks, stage);
   const direct = stage === "return" ? await directReturnBatches(tx, actor, checks, orders, receipts) : undefined;
   const ids: string[] = [];
+  const verifiedReturns: DispatchReturnAllocation[] = [];
   for (const check of checks) {
     const { source } = check;
     const order = orders.get(source.orderId)!, receipt = receipts.get(source.orderId);
@@ -280,7 +294,9 @@ export async function verifyDispatchHandover(tx: DispatchTx, actor: DispatchActo
     ids.push(receipt.id);
     if (receipt.inspectionId) ids.push(receipt.inspectionId);
     if (stage === "pickup") verifyPickup(check, receipt, rows, order);
-    else ids.push(...verifyReturn(check, receipt, rows, order, direct?.get(order.id)));
+    else ids.push(...verifyReturn(check, receipt, rows, order, direct?.get(order.id), returnedAllocations && verifiedReturns));
   }
+  // 整组原回仓依据通过后才投影拆行关系，归集方不能消费半组核验的中间结果。
+  returnedAllocations?.push(...verifiedReturns);
   return ids;
 }

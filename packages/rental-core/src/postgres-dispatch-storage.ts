@@ -99,6 +99,7 @@ const routeRows = sql`SELECT r.*,${routeSourceColumns} FROM rental_dispatch_rout
     AND p."routeId"=r."routeId" AND p.revision=r."planRevision" ${executionJoin}`;
 type RouteScope = Pick<DispatchActor, "tenantId" | "workspaceId">;
 type RouteReader = Pick<DispatchTx, "$queryRaw">;
+type RouteOrderReader = { rentalOrder: Pick<DispatchTx["rentalOrder"], "findMany"> };
 function decodeRoute(row: Row, actor: RouteScope): StoredRoute {
   const { body, original } = row, { tenantId, workspaceId } = actor;
   if (!body || !original || requestFingerprint([tenantId, workspaceId, body]) !== row.digest
@@ -190,7 +191,7 @@ export async function previousCollections(tx: RouteReader, scope: RouteScope, so
   return batches;
 }
 
-export async function visibleDispatchOrderIds(tx: DispatchTx, actor: DispatchActor, ids: string[]) {
+export async function visibleDispatchOrderIds(tx: RouteOrderReader, actor: DispatchActor, ids: string[]) {
   if (!actor.allowed("rental-os:order:view")) throw new ForbiddenException("缺少原订单查看权限");
   const visible = new Set<string>();
   for (let start = 0; start < ids.length; start += 500) {
@@ -203,7 +204,7 @@ export async function visibleDispatchOrderIds(tx: DispatchTx, actor: DispatchAct
   return visible;
 }
 
-async function routeOrdersVisible(tx: DispatchTx, actor: DispatchActor, plans: DispatchPlan[]) {
+async function routeOrdersVisible(tx: RouteOrderReader, actor: DispatchActor, plans: DispatchPlan[]) {
   const ids = [...new Set(plans.flatMap(plan => plan.stops.map(stop => stop.source.orderId)))];
   const visible = await visibleDispatchOrderIds(tx, actor, ids);
   return (plan: DispatchPlan) => plan.stops.every(stop => visible.has(stop.source.orderId));
@@ -222,7 +223,7 @@ function routeViewer(actor: DispatchActor, historical: boolean) {
     OR (${canManage} AND r."createdBy"=${actor.userId}))`;
 }
 
-export async function readDispatchRoute(tx: DispatchTx, actor: DispatchActor, routeId: string, revision?: number,
+export async function readDispatchRoute(tx: RouteReader & RouteOrderReader, actor: DispatchActor, routeId: string, revision?: number,
   receiptOperationId?: string) {
   // 本人只按原操作核对提交结果时仍须命中原经办人、原修订和原请求。调用方只返回收据。
   const scope = receiptOperationId ? sql`AND r.body->>'recordedBy'=${actor.userId} AND r.body->>'operationId'=${receiptOperationId}`
@@ -236,6 +237,17 @@ export async function readDispatchRoute(tx: DispatchTx, actor: DispatchActor, ro
       : receiptOperationId && route.command.action === "relief_decline" ? route.recordedBy : undefined);
   if (!(await routeOrdersVisible(tx, actor, [route.plan]))(route.plan)) throw new NotFoundException("路线包含当前范围以外的原件");
   return route;
+}
+
+/** 调用者已核整条路线及当前责任范围。接管人可追本趟原装载，不向其开放旧司机的其他路线。 */
+export async function dispatchDeparture(tx: RouteReader, scope: RouteScope, route: StoredRoute) {
+  const rows = await tx.$queryRaw<Row[]>(sql`${routeRows} WHERE r."tenantId"=${scope.tenantId} AND r."workspaceId"=${scope.workspaceId}
+    AND r."routeId"=${route.routeId} AND r."planRevision"=${route.planRevision} AND r.revision<=${route.revision}
+    AND r.body#>>'{command,action}'='depart' ORDER BY r.revision LIMIT 2`);
+  if (rows.length !== 1) throw new ConflictException("费用须关联已经真实出发的唯一原运输任务");
+  const result = decodeRoute(rows[0], scope);
+  if (result.command.action !== "depart") throw broken();
+  return result;
 }
 
 /** 已核整条路线权限后，只取本次派单下的交接修订。计划原件已在当前路线核过，避免逐站重复读取。 */
@@ -257,6 +269,27 @@ export async function dispatchHandovers(tx: RouteReader, actor: RouteScope, rout
   });
 }
 
+/** 费用观察批读本趟已发生的实物缺失原件，不能把最新故障说明覆盖前次实际数量变化。 */
+export async function dispatchCargoLosses(tx: RouteReader, scope: RouteScope, route: StoredRoute) {
+  const { tenantId, workspaceId } = scope;
+  const rows = await tx.$queryRaw<Pick<Row, "revision" | "body" | "digest">[]>(sql`
+    SELECT revision,body,digest FROM rental_dispatch_routes
+    WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND "routeId"=${route.routeId}
+      AND "planRevision"=${route.planRevision} AND revision<=${route.revision}
+      AND body#>>'{command,action}'='incident' AND body#>>'{command,kind}' IN ('missing','lost') ORDER BY revision`);
+  return rows.map(({ revision, body, digest }) => {
+    const command = dispatchCommand.safeParse(body.command).data;
+    if (requestFingerprint([tenantId, workspaceId, body]) !== digest || body.revision !== revision
+      || body.routeId !== route.routeId || body.planRevision !== route.planRevision || body.createdBy !== route.createdBy
+      || body.state !== "incident" || !Number.isSafeInteger(body.stop) || body.stop < 1 || body.stop > route.plan.stops.length + 1
+      || command?.action !== "incident" || !["missing", "lost"].includes(command.kind) || !command.affected?.length
+      || command.routeId !== route.routeId || command.expectedRevision !== revision - 1
+      || command.occurredAt !== body.occurredAt || body.operationId !== command.operationId
+      || new Set(command.affected.map(item => item.allocationId)).size !== command.affected.length) throw broken();
+    return { revision, stop: body.stop, command };
+  });
+}
+
 /** 故障交接及退回都绑定同一原异常修订，后续救援安排不能替换原受影响物品。 */
 export async function dispatchIncident(tx: RouteReader, scope: RouteScope, route: StoredRoute, pinnedRevision = route.incidentRevision) {
   if (route.command.action === "incident" && (pinnedRevision === undefined || pinnedRevision === route.revision))
@@ -275,6 +308,24 @@ export async function dispatchIncident(tx: RouteReader, scope: RouteScope, route
 export async function backhaulIncident(tx: RouteReader, scope: RouteScope, route: StoredRoute) {
   if (!dispatchBackhaul(route)) throw broken();
   return (await dispatchIncident(tx, scope, route, route.returnIncidentRevision ?? route.incidentRevision)).command;
+}
+
+/** 退回途中换人换车只追加责任事件，当前任务仍须能回读当时登记的实物返仓清单。 */
+export async function dispatchReturnLoad(tx: RouteReader, scope: RouteScope, route: StoredRoute) {
+  if (route.command.action === "backhaul" || route.command.action === "receive_return")
+    return { reference: route.command.reference, goods: route.command.goods };
+  if (!dispatchBackhaul(route)) return;
+  const [row] = await tx.$queryRaw<Row[]>(sql`${routeRows} WHERE r."tenantId"=${scope.tenantId} AND r."workspaceId"=${scope.workspaceId}
+    AND r."routeId"=${route.routeId} AND r."planRevision"=${route.planRevision} AND r.revision<=${route.revision}
+    AND r.body#>>'{command,action}'='backhaul' ORDER BY r.revision DESC LIMIT 1`);
+  if (!row) return;
+  const original = decodeRoute(row, scope);
+  const originalIncident = original.returnIncidentRevision ?? (await dispatchIncident(tx, scope, original)).revision;
+  const currentIncident = route.returnIncidentRevision ?? (await dispatchIncident(tx, scope, route)).revision;
+  if (original.command.action !== "backhaul" || original.state !== "returning" || original.stop !== route.stop
+    || originalIncident !== currentIncident
+    || Date.parse(original.occurredAt) > Date.parse(route.occurredAt)) throw broken();
+  return { reference: original.command.reference, goods: original.command.goods };
 }
 
 /** 调用方先在同一事务核本人原单。每个方向只取执行中的安排或最近结果，其他站点和人员始终留在本域。 */

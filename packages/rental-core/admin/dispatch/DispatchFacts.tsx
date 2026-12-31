@@ -74,6 +74,24 @@ export function matchesManifest(plan: DispatchPlan, preview: DispatchPreview) {
   });
 }
 
+/** 返仓或接管仅定位原冻结份额，缺证或冲突时不给出已核的物品归属。 */
+export function dispatchManifestPortions(plan: DispatchPlan, preview: DispatchPreview,
+  portions: ReadonlyArray<Pick<DispatchItem, "allocationId" | "quantity">> | undefined) {
+  if (!matchesManifest(plan, preview) || !Array.isArray(portions)) return null;
+  const manifest = preview.manifest!.flatMap(entry => entry.items.map(item => ({
+    ...item, orderId: entry.orderId, plannedQuantity: item.quantity
+  })));
+  const originals = new Map(manifest.map(item => [item.allocationId, item]));
+  if (originals.size !== manifest.length || new Set(portions.map(item => item.allocationId)).size !== portions.length) return null;
+  const result: typeof manifest = [];
+  for (const item of portions) {
+    const original = originals.get(item.allocationId);
+    if (!original || !Number.isSafeInteger(item.quantity) || item.quantity <= 0 || item.quantity > original.quantity) return null;
+    result.push({ ...original, quantity: item.quantity });
+  }
+  return result;
+}
+
 export function DispatchJourney({ plan, preview }: { plan: DispatchPlan; preview: DispatchPreview }) {
   const { t, locale } = useLocale(), { compact, toggle } = useCompactList();
   const at = (value: string) => dispatchTime(value, preview.timeZone, locale);

@@ -14,12 +14,9 @@ export function ForecastAdvicePanel({ context, scope, locationId, run, initialAd
   context: RentalOrderPageContext; scope: string; locationId: string; run?: ForecastRun; initialAdviceId?: string;
   onShowAdvice(id: string): void; openRun(id: string): Promise<void>; assertRun(value: ForecastRun): void;
 }) {
-  const { t } = useAdviceText(), state = useForecastAdvice(context, scope, locationId), { compact, toggle } = useCompactList();
+  const { t } = useAdviceText(), state = useForecastAdvice(context, scope, locationId, onShowAdvice), { compact, toggle } = useCompactList();
   const [kind, setKind] = useState<ForecastAdvice["kind"]>(), [clock, setClock] = useState(Date.now());
   const value = state.view;
-  useEffect(() => {
-    if (value && initialAdviceId !== value.adviceId) onShowAdvice(value.adviceId);
-  }, [value?.adviceId, initialAdviceId]);
   useEffect(() => {
     if (!value) return;
     const next = [value.expiresAt, value.preparation?.expiresAt].filter((at): at is string => !!at)
@@ -28,7 +25,7 @@ export function ForecastAdvicePanel({ context, scope, locationId, run, initialAd
     const timer = window.setTimeout(() => setClock(Date.now()), Math.min(2147483647, Math.max(1, next - Date.now() + 1)));
     return () => window.clearTimeout(timer);
   }, [value, clock]);
-  const open = async (id: string) => { await state.read(id); onShowAdvice(id); };
+  const open = (id: string) => state.read(id);
   return <ListSection title={t("经营建议与采用历史")} extra={<Space wrap>{toggle}
     <ActionButton label={t("读取本地点建议")} disabled={state.busy || !assetProfileId.safeParse(locationId).success}
       onAction={() => state.list(kind)} /></Space>}><RecordDetailStack>

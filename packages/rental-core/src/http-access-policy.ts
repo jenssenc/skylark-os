@@ -39,6 +39,7 @@ import { ClientDispatchController, RentalDispatchController } from "./http-dispa
 import { RentalInspectionClaimsController } from "./http-inspection-claims.controller";
 import { ClientClaimMaterialsController, RentalClaimMaterialsController } from "./http-inspection-claim-materials.controller";
 import { RentalInsuranceController } from "./http-rental-insurance.controller";
+import { RentalInsuranceClaimController } from "./http-insurance-claim.controller";
 import { AssetControlEvidenceController } from "./http-asset-control-evidence.controller";
 import { StaffUploadsController } from "./http-staff-uploads.controller";
 import { PaymentWebhookController } from "./http-payment-webhook.controller";
@@ -99,6 +100,7 @@ const dispatch = RentalDispatchController.prototype, clientDispatch = ClientDisp
 const claims = RentalInspectionClaimsController.prototype;
 const claimFiles = RentalClaimMaterialsController.prototype;
 const insurance = RentalInsuranceController.prototype;
+const insuranceClaims = RentalInsuranceClaimController.prototype;
 const clientClaimFiles = ClientClaimMaterialsController.prototype;
 const controlFiles = AssetControlEvidenceController.prototype;
 const staffAuth = StaffAuthController.prototype, authExtensions = RentalAuthExtensionsController.prototype;
@@ -173,9 +175,13 @@ function unresolved(controller: Type<unknown>, handlers: readonly Function[], re
 /** Only this bounded set has been traced through its current services. Additional
  * declarations must name actual controller functions and their reviewed boundary. */
 export const RENTAL_HTTP_REVIEWED_ACCESS: readonly RentalHttpAccessDeclaration[] = Object.freeze([
+  ...reviewed(RentalInsuranceClaimController, [insuranceClaims.detail, insuranceClaims.original], "buffered-read",
+    "原案件与保单同一原订单，当前权限核对原号和材料范围，资金及材料分别投影"),
+  ...reviewed(RentalInsuranceClaimController, [insuranceClaims.submit, insuranceClaims.verify, insuranceClaims.query], "transactional-write",
+    "原案件、受益方、原交易核款和对外报案分别核权，原意图同事务提交，查询只读取同一请求并登记保险人回复"),
   ...reviewed(RentalInsuranceController, [insurance.catalog, insurance.list, insurance.detail, insurance.original], "buffered-read",
     "原主体、订单地点及保险查看权内核对真实产品、保单与本人收据"),
-  ...reviewed(RentalInsuranceController, [insurance.prepare, insurance.submit, insurance.reconcile], "transactional-write",
+  ...reviewed(RentalInsuranceController, [insurance.prepare, insurance.submit, insurance.reconcile, insurance.queryQuote], "transactional-write",
     "原订单锁内冻结保险人报价、登记唯一派发意图，只沿原申请查询并追加受信回应"),
   ...reviewed(RentalClaimMaterialsController, [claimFiles.detail, claimFiles.original], "buffered-read",
     "按订单、案件、地点和原阶段文件权限读取，只按本人原操作号恢复"),
@@ -197,6 +203,10 @@ export const RENTAL_HTTP_REVIEWED_ACCESS: readonly RentalHttpAccessDeclaration[]
     "原单、承运、调拨和排班按当前经营范围核地点、权益和原件权限，返回前复核身份"),
   ...reviewed(RentalDispatchController, [dispatch.capabilities], "buffered-read",
     "按当前调度权益、空间和地点读取实际宿主参加者、政策及原人工办理方式，返回前复核身份"),
+  ...reviewed(RentalDispatchController, [dispatch.costBasis, dispatch.costs, dispatch.cost, dispatch.costOriginal], "buffered-read",
+    "费用和运输读权交集内核全部原订单、地点、本人范围和资产份额，原号只读本人原收据，返回前复核身份"),
+  ...reviewed(RentalDispatchController, [dispatch.costCommand], "transactional-write",
+    "按实际执行原件、成本动作权限及修订核凭证唯一和真实份额，审批、撤销与原操作收据在同一事务提交"),
   ...reviewed(RentalDispatchController, [dispatch.original], "buffered-read",
     "依本人原键核收据与当时修订，沿当前权限和地点回读"),
   ...reviewed(RentalDispatchController, [dispatch.carrierCallbackOriginal], "buffered-read",

@@ -19,6 +19,11 @@ const at = (value: unknown): value is string => typeof value === "string" && Num
 const versioned = (value: ForecastAdviceVersion) => uuid(value?.adviceId) && Number.isSafeInteger(value.revision)
   && value.revision > 0 && hash(value.adviceHash);
 const id = (value: unknown): value is string => assetProfileId.safeParse(value).success;
+function isAdviceReadDenied(error: unknown) {
+  const failure = error as { status?: number; response?: { status?: number } } | undefined;
+  const status = failure?.response?.status ?? failure?.status;
+  return status === 401 || status === 403 || status === 404;
+}
 function parseReference(value: unknown): Reference | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const ref = value as Reference;
@@ -40,8 +45,44 @@ function validPreparation(value: ForecastAdvicePreparation) {
     && Number.isSafeInteger(target.prefill.expectedRevision) && target.prefill.expectedRevision > 0 && !!target.prefill.terms;
   if (target.kind === "marketing.save_draft") return id(target.objectId) && target.prefill?.id === target.objectId
     && Number.isSafeInteger(target.prefill.expectedRevision) && target.prefill.expectedRevision > 0 && Array.isArray(target.prefill.rules);
+  if (target.kind === "asset_transfer.dispatch") return id(target.objectId) && target.prefill?.assetId === target.objectId
+    && id(target.prefill.fromLocationId) && id(target.prefill.toLocationId) && target.prefill.fromLocationId !== target.prefill.toLocationId
+    && target.prefill.expectedRevision === 0 && (target.prefill.plannedArrivalAt === undefined || at(target.prefill.plannedArrivalAt));
   return target.kind === "preventive.arrange" && target.prefill?.action === "arrange" && id(target.prefill.assetId)
     && Array.isArray(target.prefill.cycles) && target.prefill.cycles.length > 0;
+}
+function validEffectTarget(preparation: ForecastAdvicePreparation, effect: NonNullable<ForecastAdvice["effect"]>) {
+  const target = preparation.target;
+  if (target.kind === "preventive.arrange") {
+    if (effect.objectId !== null && !id(effect.objectId)
+      || effect.workOrderId !== undefined && (!id(effect.workOrderId) || effect.workOrderId !== effect.objectId)
+      || effect.controlId !== undefined && effect.controlId !== null && !id(effect.controlId)) return false;
+    const control = effect.maintenanceControl;
+    return control === undefined || control !== null && typeof control === "object" && id(effect.workOrderId) && id(effect.controlId)
+      && ["active", "cancelled", "released"].includes(control.status)
+      && Number.isSafeInteger(control.revision) && control.revision > 0 && at(control.updatedAt)
+      && (control.endedAt === null || at(control.endedAt));
+  }
+  if (target.kind !== "asset_transfer.dispatch") return effect.objectId === target.objectId;
+  // 调出准备的 objectId 是原资产，执行后 objectId 才是新产生的原调拨单。
+  if (effect.objectId !== null && !id(effect.objectId)) return false;
+  if (effect.transfer && (effect.objectId === null || effect.transfer.assetId !== target.prefill.assetId
+    || effect.transfer.fromLocationId !== target.prefill.fromLocationId || effect.transfer.toLocationId !== target.prefill.toLocationId
+    || !at(effect.transfer.dispatchedAt) || effect.transfer.endedAt !== null && !at(effect.transfer.endedAt))) return false;
+  const costs = effect.transportCosts;
+  return !costs || ["observed", "partial", "not_observed", "unavailable"].includes(costs.coverage)
+    && costs.paymentObserved === false && Array.isArray(costs.records) && costs.records.every(row => uuid(row.costId)
+      && Number.isSafeInteger(row.revision) && row.revision > 0 && typeof row.currency === "string" && !!row.currency.trim()
+      && Number.isFinite(row.amount) && row.amount >= 0)
+    && new Set(costs.records.map(row => row.costId)).size === costs.records.length;
+}
+function validTransferEvidence(value: ForecastAdvice["evidence"]["transfer"]) {
+  if (!value) return true;
+  const basis = value.costBasis;
+  return uuid(value.comparisonRunId) && id(value.locationId) && at(value.sourceAsOf)
+    && (!basis || uuid(basis.costId) && Number.isSafeInteger(basis.revision) && basis.revision > 0
+      && id(basis.transferId) && at(basis.recordedAt) && basis.scope === "historical_same_route_model"
+      && basis.paymentObserved === false);
 }
 export function validAdvice(value: ForecastAdvice, locationId: string) {
   return value?.version === "rental-forecast-advice-1" && versioned(value) && value.locationId === locationId
@@ -53,15 +94,16 @@ export function validAdvice(value: ForecastAdvice, locationId: string) {
     && uuid(value.evidence?.sourceRunId) && hash(value.evidence.inputSha256) && at(value.evidence.sourceAsOf)
     && at(value.evidence.observedAt) && Array.isArray(value.evidence.gaps)
     && (!value.evidence.evaluationRunId || uuid(value.evidence.evaluationRunId))
+    && validTransferEvidence(value.evidence.transfer)
     && (!value.preparation || validPreparation(value.preparation))
     && (!value.effect || value.effect.causalAttribution === false && at(value.effect.observedAt)
       && !!value.preparation && value.effect.operationId === value.preparation.target.operationId
-      && (value.preparation.target.kind === "preventive.arrange" || value.effect.objectId === value.preparation.target.objectId)
+      && validEffectTarget(value.preparation, value.effect)
       && ["unknown", "original_saved", "effective", "rejected", "cancelled"].includes(value.effect.state)
       && Array.isArray(value.effect.gaps));
 }
 
-export function useForecastAdvice(context: RentalOrderPageContext, scope: string, locationId: string) {
+export function useForecastAdvice(context: RentalOrderPageContext, scope: string, locationId: string, onShowAdvice: (id: string) => void) {
   const { t } = useAdviceText(), { references, runtime, getSession } = context;
   const [page, setPage] = useState<ForecastAdvicePage>(), [view, setView] = useState<ForecastAdvice>();
   const [receipt, setReceipt] = useState<AdviceReceipt>(), [problem, setProblem] = useState("");
@@ -115,8 +157,7 @@ export function useForecastAdvice(context: RentalOrderPageContext, scope: string
     catch (error) {
       current(); snapshot.current = undefined; setView(undefined); setPage(undefined);
       historySnapshot.current = undefined; setHistory(undefined);
-      const status = (error as { response?: { status?: number } } | undefined)?.response?.status;
-      if (status === 401 || status === 403) setReceipt(undefined);
+      if (isAdviceReadDenied(error)) setReceipt(undefined);
       setProblem(t("建议或原结果读取失败，请核对当前权限与原操作号。")); throw error;
     } finally {
       if (running.current === request) { running.current = undefined; if (active.current) { setBusy(false); render(n => n + 1); } }
@@ -131,6 +172,7 @@ export function useForecastAdvice(context: RentalOrderPageContext, scope: string
     if (!uuid(adviceId)) throw new Error(t("建议原版本或范围不一致，请重新读取。"));
     snapshot.current = undefined; setView(undefined); historySnapshot.current = undefined; setHistory(undefined);
     const next = await fetchView(adviceId, current); snapshot.current = next; setView(next);
+    onShowAdvice(next.adviceId);
   });
   const readHistory = (more = false) => perform(async current => {
     const original = snapshot.current, previous = historySnapshot.current;
@@ -236,7 +278,9 @@ export function useForecastAdvice(context: RentalOrderPageContext, scope: string
         || !versioned(answer) || !at(answer.occurredAt) || reference.action !== "generate"
         && (answer.adviceId !== reference.input.adviceId || answer.revision !== reference.input.revision + 1))
         throw new Error(t("请先核对原建议操作。"));
-      setReceipt(answer); snapshot.current = undefined; setView(undefined); historySnapshot.current = undefined; setHistory(undefined);
+      setReceipt(answer); setPage(undefined);
+      onShowAdvice(answer.adviceId);
+      snapshot.current = undefined; setView(undefined); historySnapshot.current = undefined; setHistory(undefined);
       try {
         const next = await fetchView(answer.adviceId, current);
         if (next.revision < answer.revision || next.revision === answer.revision && next.adviceHash !== answer.adviceHash
@@ -245,7 +289,9 @@ export function useForecastAdvice(context: RentalOrderPageContext, scope: string
           throw new Error(t("建议原版本或范围不一致，请重新读取。"));
         snapshot.current = next; setView(next);
       } catch (error) {
-        current(); setProblem(t("建议操作已记录，原详情读取待核，请沿已核编号重读。")); return;
+        current();
+        if (isAdviceReadDenied(error)) throw error;
+        setProblem(t("建议操作已记录，原详情读取待核，请沿已核编号重读。")); return;
       }
       try { references.clear(storage, key, reference); }
       catch { current(); setReceipt({ ...answer, referenceCleanupPending: true }); }

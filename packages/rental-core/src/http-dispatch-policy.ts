@@ -1,8 +1,12 @@
 /** 运营端、员工端与接口清单共用路径登记。原订单、调拨两端和运力资料另由应用核权。 */
 import { DISPATCH_EXECUTE, DISPATCH_MANAGE, DISPATCH_RESOURCE, DISPATCH_VIEW } from "./transport-dispatch";
+import { ACQUISITION_COST_VIEW } from "./acquisition-cost-basis";
 
 export function dispatchPermission(method: string, path: string) {
   const verb = method.toUpperCase();
+  if ((verb === "GET" || verb === "HEAD") && /^\/rental\/v1\/dispatch\/costs\/[^/]+$/u.test(path)) return ACQUISITION_COST_VIEW;
+  if (verb === "POST" && ["/rental/v1/dispatch/costs/basis", "/rental/v1/dispatch/costs/list",
+    "/rental/v1/dispatch/costs/original", "/rental/v1/dispatch/costs/commands"].includes(path)) return ACQUISITION_COST_VIEW;
   if (verb === "GET" && /^\/rental\/v1\/dispatch\/(?:operations|capabilities)\/[^/]+$/u.test(path)) return DISPATCH_VIEW;
   if (verb !== "POST") return;
   switch (path) {

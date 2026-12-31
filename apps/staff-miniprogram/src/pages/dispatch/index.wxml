@@ -46,6 +46,7 @@
         <view class="note">{{purpose}}</view>
         <view class="notice" wx:if="{{proofWarning}}">{{proofWarning}}</view>
         <view class="notice" wx:if="{{missingManifest}}">本修订缺少可核实的装载清单，请联系调度员核对原计划。</view>
+        <view class="notice" wx:if="{{missingReturnLoad}}">返仓物品与原冻结清单无法核对，请重新读取任务，确认前保留原记录。</view>
       </view>
       <view class="card" wx:if="{{incidentFacts}}">
         <view class="subtitle">原异常与实物保管</view>
@@ -81,6 +82,7 @@
     </block>
     <view id="task-editor" class="card" wx:if="{{editor.action && !pending && !blocked}}">
       <view class="subtitle">{{editor.title}}</view>
+      <view class="note" wx:if="{{!busy}}">当前内容尚未提交。离开页面会清除本次输入，已提交的操作按原号核对。</view>
       <text wx:if="{{editor.orderId}}" selectable="true">原订单 {{editor.orderId}}</text>
       <block wx:if="{{editor.action === 'incident'}}">
         <picker range="{{editor.incidentChoices}}" value="{{incidentIndex}}" range-key="name" disabled="{{busy}}" bindchange="onKind">

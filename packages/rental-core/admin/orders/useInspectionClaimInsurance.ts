@@ -76,8 +76,9 @@ export function useInspectionClaimInsurance({ orderId, scope }: InsuranceProps) 
     try { return await work(check); }
     catch (error) {
       check(); snapshot.current = undefined; editorSource.current = undefined; setSource(undefined); setView(undefined); setPage(undefined);
-      const status = (error as { response?: { status?: number } } | undefined)?.response?.status;
-      if (status === 401 || status === 403) setReceipt(undefined);
+      const failure = error as { response?: { status?: number }; status?: number } | undefined;
+      const status = failure?.response?.status ?? failure?.status;
+      if (status === 401 || status === 403 || status === 404) setReceipt(undefined);
       setProblem(t("保险读取或办理待核，请核对当前权限、原订单和原操作号。")); throw error;
     } finally { if (running.current === request) { running.current = undefined; if (active.current) { setBusy(false); redraw(n => n + 1); } } }
   };
@@ -115,7 +116,7 @@ export function useInspectionClaimInsurance({ orderId, scope }: InsuranceProps) 
     editorSource.current = result; setSource(result);
   });
   const execute = (submission?: { insuranceId: string; action: "prepare"; data: InsurancePrepare; source: InsuranceEditorSource }
-    | { insuranceId: string; action: "submit"; data: InsuranceSubmit; view: RentalInsuranceView }) => perform(async check => {
+    | { insuranceId: string; action: "submit"; data: InsuranceSubmit; view: RentalInsuranceView }, recoverQuote = false) => perform(async check => {
     if (!storage || !locks || !key || saved.blocked) throw new Error(t("无法可靠保存原操作号，当前仅可查阅。"));
     await locks.request(key, { ifAvailable: true }, async lock => {
       check(); const state = references.read(storage, key, parseReference);
@@ -144,16 +145,26 @@ export function useInspectionClaimInsurance({ orderId, scope }: InsuranceProps) 
         references.retain(storage, key, ref); redraw(n => n + 1);
       } else if (!ref || ref.operationId !== saved.pending?.operationId) throw new Error(t("请核对原保险操作号。"));
       const reference = ref!;
+      if (recoverQuote && (submission || reference.action !== "prepare")) throw new Error(t("请核对原保险操作号。"));
       const result = await (submission ? submission.action === "prepare" ? api.prepare(orderId, reference.insuranceId, submission.data)
-        : api.submit(orderId, reference.insuranceId, submission.data) : api.original(orderId, reference.insuranceId, reference.operationId)); check();
+        : api.submit(orderId, reference.insuranceId, submission.data)
+        : recoverQuote ? api.queryQuote(orderId, reference.insuranceId, reference.operationId)
+          : api.original(orderId, reference.insuranceId, reference.operationId)); check();
       if (result.status === "unknown" || result.orderId !== orderId || result.insuranceId !== reference.insuranceId
         || result.operationId !== reference.operationId || result.action !== reference.action || (result.status === "committed"
           ? result.revision !== reference.expectedRevision + 1 : result.expectedRevision !== reference.expectedRevision))
         throw new Error(t("原保险结果未知，仅读取原操作号。"));
-      setReceipt(result); editorSource.current = undefined; setSource(undefined); snapshot.current = undefined; setView(undefined);
+      setReceipt(result); setPage(undefined);
+      editorSource.current = undefined; setSource(undefined); snapshot.current = undefined; setView(undefined);
       if (result.status === "committed") {
         try { const next = await fetchView(reference.insuranceId, check); snapshot.current = next; setView(next); }
-        catch { check(); setProblem(t("原保险办理已记录，详情读取待核，请按原编号重读。")); }
+        catch (error) {
+          check();
+          const failure = error as { response?: { status?: number }; status?: number } | undefined;
+          const status = failure?.response?.status ?? failure?.status;
+          if (status === 401 || status === 403 || status === 404) throw error;
+          setProblem(t("原保险办理已记录，详情读取待核，请按原编号重读。"));
+        }
       }
       try { references.clear(storage, key, reference); }
       catch { check(); setReceipt({ ...result, referenceCleanupPending: true }); }
@@ -162,13 +173,14 @@ export function useInspectionClaimInsurance({ orderId, scope }: InsuranceProps) 
   });
   const query = (original: RentalInsuranceView, requestId: string) => perform(async check => {
     if (snapshot.current !== original || !original.requests.some(row => row.id === requestId)) throw new DOMException("Aborted", "AbortError");
-    snapshot.current = undefined; setView(undefined);
+    snapshot.current = undefined; setView(undefined); setPage(undefined);
     const next = await api.query(orderId, original.insuranceId, requestId); check();
     if (!validView(next, orderId) || next.insuranceId !== original.insuranceId || next.revision < original.revision
       || !next.requests.some(row => row.id === requestId)) throw new Error(t("保险原件或修订不一致，请重新读取。"));
     snapshot.current = next; setView(next);
   });
   return { context, page, view, source, receipt, problem, busy, saved, list, read, openEditor, execute, query,
+    queryQuote: () => execute(undefined, true),
     canWrite: !!storage && !!locks && !!key && !saved.pending && !saved.blocked,
     closeEditor() { current(); editorSource.current = undefined; setSource(undefined); },
     assertView(value: RentalInsuranceView) { current(); if (snapshot.current !== value) throw new DOMException("Aborted", "AbortError"); }

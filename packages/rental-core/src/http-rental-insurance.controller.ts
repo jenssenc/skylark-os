@@ -39,4 +39,9 @@ export class RentalInsuranceController {
   reconcile(@Param("orderId") orderId: string, @Param("insuranceId") insuranceId: string, @Param("requestId") requestId: string) {
     return this.app.reconcile(orderId, insuranceId, requestId);
   }
+
+  @Post(":insuranceId/quotes/:operationId/query") @HttpCode(200) @Header("Cache-Control", "no-store")
+  queryQuote(@Param("orderId") orderId: string, @Param("insuranceId") insuranceId: string, @Param("operationId") operationId: string) {
+    return this.app.queryQuote(orderId, insuranceId, operationId);
+  }
 }

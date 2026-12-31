@@ -16,6 +16,7 @@ import type { WorkCostRecord } from "./work-order-costs";
 import type { OperatingLotCosts } from "./operating-lot-costs";
 import { readExitHandovers, readExitHandoversByTarget } from "./postgres-asset-exit-storage";
 import type { PartnerCostBasis } from "./postgres-partner-costs";
+import type { DispatchAccountingCost } from "./postgres-dispatch-cost-accounting";
 import { businessDateKey } from "./business-day";
 import { sumMoney } from "./money";
 import { requestFingerprint } from "./postgres-idempotency";
@@ -255,7 +256,8 @@ export async function accountingSources<Tx extends RentalCoreFactTransaction>(tx
   revisions.push(...gapSources.map(source => source.revision), requestFingerprint(gapLifetime), requestFingerprint(locationsBySource));
   await reader?.current();
   return { currency, itemGroupId, locationId, label, owner, unit, quantity, activatedAt, exitedAt, entries, inheritedPayments, lotCostBasis,
-    rentPeriods, soleRentQuotes, rentWithdrawals, workExpenseTax, partnerCosts: null as PartnerCostBasis | null, conflictingLotSnapshots: prepared?.lot?.conflictingSnapshots,
+    rentPeriods, soleRentQuotes, rentWithdrawals, workExpenseTax, partnerCosts: null as PartnerCostBasis | null,
+    transportCosts: null as DispatchAccountingCost | null, conflictingLotSnapshots: prepared?.lot?.conflictingSnapshots,
     handovers, restructuredAt, gaps, gapSources, gapLifetime, revisions, costs, sourceLocations: locationsBySource };
 }
 

@@ -60,11 +60,17 @@ export const insurancePolicy = z.object({ externalApplicationId: text(191), poli
   coverageFrom: insuranceTime, coverageTo: insuranceTime, effectiveAt: insuranceTime, issuedAt: insuranceTime,
   cancelledAt: insuranceTime.nullable(), evidenceReference: text(1000) }).strict();
 export type InsurancePolicy = z.infer<typeof insurancePolicy>;
+/** 原保单与待核申请分别保留分担依据，待核批改不覆盖已承保的适用次序。 */
 export const insuranceRelated = z.object({ insuranceId: z.string().uuid(), revision: z.number().int().positive(),
   state: z.enum(INSURANCE_STATES), policy: insurancePolicy.nullable(), pendingOffer: insuranceOffer.nullable(),
-  coordination: insurancePlan.shape.coordination }).strict();
+  coordination: insurancePlan.shape.coordination, pendingCoordination: insurancePlan.shape.coordination.optional(),
+  policyPeriods: z.array(z.object({ coverageFrom: insuranceTime, coverageTo: insuranceTime, policy: insurancePolicy,
+    coordination: insurancePlan.shape.coordination }).strict().refine(value => Date.parse(value.coverageFrom) < Date.parse(value.coverageTo)))
+    .max(2000).optional() }).strict();
 export type InsuranceRelated = z.infer<typeof insuranceRelated>;
-/** sequence 是保险人同一申请的有序原版本。缺版本、未验签或未知回应须由适配返回 unknown。 */
+/** sequence 沿同一 externalApplicationId 的保险人有序原版，批改和退保换 requestId 后仍继续原序。
+ * occurredAt 沿原事件且不早于本次申请登记，observedAt 为本次受信核验时刻。
+ * 缺版本、未验签或未知回应须由适配返回 unknown。 */
 export const insuranceObservation = z.object({ requestId: z.string().uuid(), requestHash: insuranceHash,
   binding: insuranceBinding, observedAt: insuranceTime, occurredAt: insuranceTime,
   eventId: text(191), sequence: z.number().int().positive().max(2147483647),
@@ -96,8 +102,17 @@ export type InsuranceOperationReceipt = { status: "unknown" } | {
   orderId: string; insuranceId: string; operationId: string; action: "prepare" | "submit";
 } & ({ status: "committed"; revision: number; recordedAt: string; requestId: string | null }
   | { status: "rejected"; expectedRevision: number; message: string });
-export type InsuranceAvailability = { status: "available"; binding: InsuranceBinding }
-  | { status: "unavailable"; code: "adapter_missing" | "configuration_missing" | "not_authorized" | "provider_unavailable";
-    reason: string };
+export const insuranceAvailability = z.discriminatedUnion("status", [
+  z.object({ status: z.literal("available"), binding: insuranceBinding }).strict(),
+  z.object({ status: z.literal("unavailable"),
+    code: z.enum(["adapter_missing", "configuration_missing", "not_authorized", "provider_unavailable"]),
+    reason: text(1000) }).strict()
+]);
+export type InsuranceAvailability = z.infer<typeof insuranceAvailability>;
 export type InsuranceCatalog = { availability: InsuranceAvailability; sourceVersion: string; products: InsuranceProduct[] };
 export type RentalInsuranceList = { orderId: string; records: RentalInsuranceView[]; nextAfter: string | null };
+/** 已验签观察的原落账位置。过时事件只确认被较新原件覆盖，不产生新保单修订。 */
+export interface InsuranceCallbackReceipt {
+  status: "recorded" | "superseded"; orderId: string; insuranceId: string; requestId: string; eventId: string;
+  sequence: number; revision: number; recordedAt: string;
+}

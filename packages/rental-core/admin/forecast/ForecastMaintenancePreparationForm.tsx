@@ -1,6 +1,6 @@
 /** 建议中的养护安排保留原周期与原号。仅确认冻结安排，后续验收和限制解除回原工单。 */
 import { useEffect, useMemo, useRef, useState } from "react";
-import { resolveCorePageLocation } from "@rental-os/core-contracts";
+import { corePageKey, resolveCorePageLocation } from "@rental-os/core-contracts";
 import { UnsavedChangesGuard, useCorePageHost } from "@rental-os/platform-admin/core";
 import { formSnapshotFingerprint } from "@rental-os/platform-admin/forms";
 import { ActionButton, Alert, App, Button, Checkbox, Form, Input, RecordFacts, SaveButton } from "@rental-os/platform-admin/ui";
@@ -12,7 +12,7 @@ import { useRentalCatalogPageContext } from "../catalog/page-context";
 import { useAssetOperation } from "../catalog/useAssetOperation";
 import { rentalOrderSessionIdentity, type RentalOrderPageContext } from "../orders/page-context";
 import { useOrderEditor } from "../orders/useOrderEditor";
-import { rentalWorkOrderLocation } from "../work-orders/pages";
+import { RENTAL_WORK_ORDER_PAGES, rentalWorkOrderLocation } from "../work-orders/pages";
 import { matchesPreventiveReceipt, parsePreventiveReference,
   type PreventiveReference, type PreventiveOperationReceipt } from "../work-orders/usePreventiveOperation";
 import { useAdviceText } from "./advice-messages";
@@ -26,6 +26,8 @@ export function ForecastMaintenancePreparationForm({ value, preparation, target,
   const [form] = Form.useForm<{ reason: string; confirmed: boolean }>(), [denied, setDenied] = useState(false);
   const [receipt, setReceipt] = useState<Exclude<PreventiveOperationReceipt, { status: "unknown" }>>(), [editing, setEditing] = useState(false);
   const generation = useRef(0), fields = target.prefill;
+  const canReadWorkOrder = () => host.pages.has(corePageKey("rental", RENTAL_WORK_ORDER_PAGES.workOrderDetail.id))
+    && host.canAccess("rental", RENTAL_WORK_ORDER_PAGES.workOrderDetail.permissions);
   const mayRead = () => {
     const session = context.getSession(), has = (code: string) => session.hasPermission(code);
     return !denied && document.visibilityState !== "hidden" && session.sessionVerified && session.authenticated && !session.user?.isSaasAdmin
@@ -94,20 +96,15 @@ export function ForecastMaintenancePreparationForm({ value, preparation, target,
   if (!mayRead()) return <Alert type="warning" title={t("养护原件读取失败")} />;
   return <>
     <Alert type="info" title={t("养护准备保留原项目、延期上限和管控；实际验收与重新可租沿原工单和限制核对。")} />
-    <RecordFacts items={[
-      { key: "asset", label: t("原对象编号"), value: fields.assetId },
-      { key: "assignee", label: t("原安排人员"), value: fields.assigneeId ?? t("未指定") },
-      { key: "cycles", label: t("原养护周期"), value: fields.cycles.map(row => [row.planId, row.planRevision, row.cycleId, row.expectedRevision].join(" · ")).join(" / "), wide: true },
-      { key: "type", label: t("原管控类型与修订"), value: fields.control ? fields.control.typeCode + " · " + fields.control.revision : t("未关联管控") },
-      { key: "start", label: t("原安排开始（UTC）"), value: fields.control?.startAt ?? t("待核实") },
-      { key: "end", label: t("原预计结束（UTC）"), value: fields.control?.plannedEndAt ?? t("待核实") }
-    ]} />
+    <ForecastMaintenancePreparationFacts fields={fields} />
     {work.pending && <Alert type="warning" title={t("原养护安排结果待核，请沿准备原号读取。")}
       description={work.pending.operationId} action={work.pending.operationId === target.operationId
         ? <ActionButton label={t("核对原操作")} disabled={work.busy} onAction={async () => { await work.run(); }} /> : undefined} />}
     {receipt && <Alert type={receipt.status === "committed" ? "success" : "warning"} title={t(receipt.status === "committed" ? "原养护安排已记录" : "原养护安排已拒绝")}
-      description={receipt.operationId} action={receipt.status === "committed" && "workOrderId" in receipt ? <Button onClick={() => {
-        work.check(); assertAdvice(); host.navigate(resolveCorePageLocation(host.pages, rentalWorkOrderLocation(receipt.workOrderId)));
+      description={receipt.operationId} action={receipt.status === "committed" && "workOrderId" in receipt && canReadWorkOrder() ? <Button onClick={() => {
+        work.check(); assertAdvice();
+        if (!canReadWorkOrder()) return;
+        host.navigate(resolveCorePageLocation(host.pages, rentalWorkOrderLocation(receipt.workOrderId)));
       }}>{t("打开原工单")}</Button> : undefined} />}
     {expired && <Alert type="warning" title={t("准备期限已过，请核对原号；不能用此准备另建申请。")} />}
     {!editing && !receipt && <ActionButton label={t("打开原养护安排")} disabled={expired || !canWrite() || work.busy || work.blocked || !!work.pending}
@@ -128,4 +125,16 @@ export function ForecastMaintenancePreparationForm({ value, preparation, target,
       </Form>
     </>}
   </>;
+}
+
+export function ForecastMaintenancePreparationFacts({ fields }: { fields: ForecastMaintenancePreparation["prefill"] }) {
+  const { t } = useAdviceText();
+  return <RecordFacts items={[
+    { key: "asset", label: t("原对象编号"), value: fields.assetId },
+    { key: "assignee", label: t("原安排人员"), value: fields.assigneeId ?? t("未指定") },
+    { key: "cycles", label: t("原养护周期"), value: fields.cycles.map(row => [row.planId, row.planRevision, row.cycleId, row.expectedRevision].join(" · ")).join(" / "), wide: true },
+    { key: "type", label: t("原管控类型与修订"), value: fields.control ? fields.control.typeCode + " · " + fields.control.revision : t("未关联管控") },
+    { key: "start", label: t("原安排开始（UTC）"), value: fields.control?.startAt ?? t("待核实") },
+    { key: "end", label: t("原预计结束（UTC）"), value: fields.control?.plannedEndAt ?? t("待核实") }
+  ]} />;
 }

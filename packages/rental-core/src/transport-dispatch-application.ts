@@ -17,10 +17,12 @@ import { DISPATCH_VIEW, DISPATCH_EXECUTE, DISPATCH_MANAGE, DISPATCH_RESOURCE, di
   dispatchSource, type DispatchReceipt, type DispatchResourceCommand, type DispatchResourceKey, type DispatchResourceList,
   type DispatchSource, type DispatchCapabilities, type DispatchPersonalProgress } from "./transport-dispatch";
 import { readDispatchOrigin } from "./postgres-dispatch-source";
+import { TransportDispatchCostApplication } from "./transport-dispatch-cost-application";
 import { assessDispatch, prepareAssignment, prepareDecision } from "./postgres-dispatch-admission";
 import { prepareDispatchExecution } from "./postgres-dispatch-execution";
 import { assessDispatchRelief, prepareDispatchRelief } from "./postgres-dispatch-relief";
 import { dispatchReliefAssessment, dispatchReliefAssignment, dispatchReliefAcceptance, dispatchReliefCancellation, dispatchReliefDecline,
+  dispatchRouteResources,
   type DispatchReliefAssessment, type DispatchReliefAssignment, type DispatchReliefAcceptance,
   type DispatchReliefCancellation, type DispatchReliefDecline, type DispatchReliefCommand } from "./transport-dispatch-relief";
 import { dispatchStockSource } from "./postgres-dispatch-inventory";
@@ -29,7 +31,7 @@ import { readDispatchCarrierCallback, receiveDispatchCarrierCallback } from "./d
 import { dispatchCarrierCallbackLookup, dispatchCarrierQuery, dispatchRoutingQuery,
   type DispatchCarrierCallbackLookup, type DispatchCarrierQuery, type DispatchRoutingQuery } from "./transport-dispatch-external";
 import type { DispatchCarrierCallbackRequest } from "./transport-dispatch-adapters";
-import { appendDispatchRoute, dispatchClock, dispatchResourceVersion, listDispatchResources, listDispatchRoutes, readDispatchRoute,
+import { appendDispatchRoute, dispatchClock, dispatchIncident, dispatchReturnLoad, dispatchResourceVersion, listDispatchResources, listDispatchRoutes, readDispatchRoute,
   listPendingDispatch, personalDispatchProgress, routeConflict, saveDispatchResource, visibleDispatchOrderIds, type StoredRoute } from "./postgres-dispatch-storage";
 
 const action = "rental.transport.dispatch";
@@ -86,7 +88,10 @@ async function recover(tx: DispatchTx, actor: DispatchActor, operationId: string
 }
 
 export class TransportDispatchApplication {
-  constructor(private readonly services: DispatchServices) {}
+  readonly costs: TransportDispatchCostApplication;
+  constructor(private readonly services: DispatchServices) {
+    this.costs = new TransportDispatchCostApplication(services, (permission, work, mode) => this.run(permission, work, mode));
+  }
 
   private async run<T>(permission: string, work: (tx: DispatchTx, actor: DispatchActor) => Promise<T>,
     mode: "read" | "original" | "write" = "read") {
@@ -264,17 +269,19 @@ export class TransportDispatchApplication {
       if (!route || route.command.action === "resource") throw new NotFoundException("当前范围未找到该路线修订");
       const { routeId, revision, planRevision, state, stop, recordedAt, occurredAt, plan, preview, command, originReceipts } = route;
       const manage = actor.managesRoute(route.createdBy);
+      const executionDetails = manage || actor.allowed(DISPATCH_EXECUTE) && dispatchRouteResources(route).driverId === actor.userId;
+      const incident = executionDetails && state === "incident" ? (await dispatchIncident(tx, actor, route)).command : undefined;
+      const returnLoad = executionDetails ? await dispatchReturnLoad(tx, actor, route) : undefined;
       return { routeId, revision, planRevision, state, stop, recordedAt, occurredAt, plan, preview, originReceipts,
         ...(route.execution && { execution: route.execution }),
         ...(command.action === "relief_assign" && route.reliefPreview
           && { relief: { revision, operationId: route.operationId, plan: command.plan, preview: route.reliefPreview } }),
         action: command.action, ...(manage && { reason: command.reason }),
-        ...(manage && command.action === "incident" && { incident: { kind: command.kind, reference: command.reference,
-          custody: command.custody, contactAttempt: command.contactAttempt, positionReference: command.positionReference,
-          affected: command.affected, ...(["missing", "damage", "lost"].includes(command.kind)
-            && { stockSourceDocumentNo: dispatchStockSource(command) }) } }),
-        ...(manage && (command.action === "backhaul" || command.action === "receive_return")
-          && { returnLoad: { reference: command.reference, goods: command.goods } }) };
+        ...(incident && { incident: { kind: incident.kind, reference: incident.reference,
+          custody: incident.custody, contactAttempt: incident.contactAttempt, positionReference: incident.positionReference,
+          affected: incident.affected, ...(manage && ["missing", "damage", "lost"].includes(incident.kind)
+            && { stockSourceDocumentNo: dispatchStockSource(incident) }) } }),
+        ...(returnLoad && { returnLoad }) };
     });
   }
 

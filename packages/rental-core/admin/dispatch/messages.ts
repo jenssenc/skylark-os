@@ -33,6 +33,11 @@ export const originLabels: Record<string, string> = {
 };
 
 export const dispatchMessages: AdminMessages = {
+  "返仓物品与原冻结清单无法核对，请重新读取任务。": "Returned goods could not be matched to the original frozen manifest. Read the task again.",
+  "接管物品与原冻结清单无法核对，请重新读取任务。": "Handover goods could not be matched to the original frozen manifest. Read the task again.",
+  "本趟原计划数量": "Original quantity planned for this trip", "本次返仓数量": "Quantity returning on this trip",
+  "已核对本次返仓物品及数量": "I checked the goods and quantities returning on this trip.",
+  "原返仓清单无随车物品，请核对原凭证及各站验收。": "The original return manifest has no goods on board. Review the original evidence and acceptance at each stop.",
   "安排故障接力": "Arrange incident relief", "确认接力接管": "Confirm relief handover", "取消接力安排": "Cancel relief arrangement",
   "拒绝接力安排": "Decline relief arrangement",
   "接管前人员": "Driver before handover", "接管前运力": "Capacity before handover",

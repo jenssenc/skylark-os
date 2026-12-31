@@ -90,6 +90,7 @@ const SOURCE_LABELS: Record<CompositionOperatingEvent["sourceType"], string> = {
   order: "原订单",
   receipt: "采购/接收单",
   work_order: "维修养护工单",
+  transport: "运输成本",
   depreciation: "折旧政策",
   disposal: "资产退出与处置",
   partner: "合作结算",

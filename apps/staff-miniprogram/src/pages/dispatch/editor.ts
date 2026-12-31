@@ -4,7 +4,7 @@ import { serverNow } from "../../core/clock";
 import { newKey } from "../../core/keys";
 import { zoneSupported, zonedToInstant } from "../../core/time";
 import { actionNames, type TaskAction, type TaskEvent } from "../../api/dispatch";
-import { incidents, itemTitle, reliefItems, taskActions } from "./presentation";
+import { incidents, itemTitle, manifestItemsFor, reliefItems, taskActions } from "./presentation";
 
 export type HandoverProof = { orderId: string; stop: number; stage: "pickup" | "return"; operationKey: string };
 export const emptyEditor = () => ({ action: "" as TaskAction | "", title: "", reason: "", reference: "", custody: "", contactAttempt: "", positionReference: "",
@@ -16,6 +16,13 @@ export type Editor = ReturnType<typeof emptyEditor>;
 
 function itemsFor(route: DispatchRouteDetail, action: TaskAction) {
   if (action === "relief_accept") return reliefItems(route) ?? [];
+  // 后续故障只核原返仓或接管份额，不能恢复为最初的全量装载清单。
+  const returning = route.returnLoad?.goods ?? (route.execution?.plan.mode === "return" ? route.execution.preview.goods : undefined);
+  if (returning && (action === "backhaul" || action === "incident")) {
+    const items = manifestItemsFor(route, returning);
+    if (!items) throw new Error("返仓物品与原冻结清单无法核对，请重新读取任务");
+    return items;
+  }
   return (route.preview.manifest ?? []).flatMap((row, index) => {
     const visited = index + 1 < route.stop, outbound = route.plan.stops[index].source.direction === "outbound";
     if (action === "depart") return outbound ? row.items : [];

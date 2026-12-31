@@ -3,16 +3,21 @@ import { ConflictException } from "@nestjs/common";
 import type { Prisma } from "@prisma/client";
 import { sqltag as sql } from "@prisma/client/runtime/library";
 import { z } from "zod";
-import { insuranceBinding, insuranceHash, insuranceObservation, insuranceOffer, insurancePlan, insurancePrepare, insuranceSubmit, insuranceRelated,
-  type InsuranceOperationReceipt, type InsurancePolicy, type InsuranceRequest } from "./rental-insurance";
+import { insuranceBinding, insuranceHash, insuranceObservation, insuranceOffer, insurancePlan, insurancePrepare, insuranceSubmit, insuranceRelated, insurancePolicy,
+  type InsuranceOperationReceipt, type InsurancePolicy, type InsuranceRequest, type InsuranceCallbackReceipt } from "./rental-insurance";
 import type { InsuranceDispatch, InsuranceScope } from "./rental-insurance-ports";
 import { insuranceOrderSource, insuranceScope } from "./postgres-rental-insurance-source";
 import { requestFingerprint as hash } from "./postgres-idempotency";
 
 export const insuranceAction = "rental.insurance.command";
 export const insuranceKey = (userId: string, operationId: string) => hash([userId, operationId]);
+const insuranceEventLimit = 2000;
 export const insuranceDraft = z.object({ binding: insuranceBinding, plan: insurancePlan, offer: insuranceOffer,
   source: insuranceOrderSource, related: z.array(insuranceRelated).max(100), version: insuranceHash }).strict();
+export const insuranceQuoteBasis = z.object({ binding: insuranceBinding, source: insuranceOrderSource,
+  related: z.array(insuranceRelated).max(100), priorPolicy: insurancePolicy.nullable() }).strict();
+export const insuranceQuoteReservation = z.object({ basisHash: insuranceHash, basis: insuranceQuoteBasis,
+  command: insurancePrepare, insuranceId: z.string().uuid(), recordedBy: z.string().min(1).max(191) }).strict();
 const eventBody = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("prepare"), draft: insuranceDraft, command: insurancePrepare }).strict(),
   z.object({ kind: z.literal("submit"), requestId: z.string().uuid(), command: insuranceSubmit }).strict(),
@@ -30,10 +35,21 @@ export type InsuranceRecord = InsuranceScope & { id: string; revision: number; f
   sourceVersion: string; events: EventRow[] };
 export const insuranceInconsistent = () => new ConflictException("原保险申请、修订或保险人收据不可核对，请保留原号");
 
+/** 从已核的冻结事件还原动作依据，使旧报价的明确拒绝仍按原动作核权。 */
+export function insurancePreparedDraft(record: InsuranceRecord, offerVersion: string): InsuranceDraft | null {
+  for (const row of record.events) {
+    if (row.kind !== "prepare") continue;
+    const event = eventBody.parse(row.body);
+    if (event.kind === "prepare" && event.draft.version === offerVersion) return event.draft;
+  }
+  return null;
+}
+
 function eventFingerprint(scope: InsuranceScope, id: string, row: Omit<EventRow, "fingerprint">) {
   return hash([insuranceScope(scope), id, { ...row, recordedAt: row.recordedAt.toISOString() }]);
 }
 
+/** 调用方先核当前主体的原单、保险读权和地点范围，本读口在同一事务核原件及历次收据。 */
 export async function readRentalInsurance(tx: Prisma.TransactionClient, actor: InsuranceScope, id: string) {
   const scope = insuranceScope(actor);
   const headers = await tx.$queryRaw<Array<{ revision: number }>>(sql`SELECT revision FROM rental_insurance_records
@@ -41,8 +57,8 @@ export async function readRentalInsurance(tx: Prisma.TransactionClient, actor: I
   if (!headers.length) return null;
   const rows = await tx.$queryRaw<EventRow[]>(sql`SELECT revision,kind,"operationId","recordedBy","recordedAt","requestHash",
       "previousHash",fingerprint,body FROM rental_insurance_events WHERE "tenantId"=${scope.tenantId}
-      AND "workspaceId"=${scope.workspaceId} AND "orderId"=${scope.orderId} AND "insuranceId"=${id}::uuid ORDER BY revision LIMIT 2001`);
-  if (rows.length > 2000 || rows.length !== headers[0].revision) throw insuranceInconsistent();
+      AND "workspaceId"=${scope.workspaceId} AND "orderId"=${scope.orderId} AND "insuranceId"=${id}::uuid ORDER BY revision LIMIT ${insuranceEventLimit + 1}`);
+  if (rows.length > insuranceEventLimit || rows.length !== headers[0].revision) throw insuranceInconsistent();
   const keys = rows.filter(row => row.operationId).map(row => insuranceKey(row.recordedBy, row.operationId!));
   const receipts = await tx.rentalOrderIdempotencyRecord.findMany({ where: { tenantId: scope.tenantId, workspaceId: scope.workspaceId,
     orderId: scope.orderId, action: insuranceAction, status: "succeeded", idempotencyKey: { in: keys } },
@@ -71,11 +87,19 @@ export async function readRentalInsurance(tx: Prisma.TransactionClient, actor: I
     }
     if (parsed.kind === "prepare") {
       if (result.requests.some(request => request.status !== "observed" || request.observation?.outcome === "pending")
+        || hash(insuranceScope(parsed.draft.source)) !== hash(scope)
+        || parsed.command.sourceVersion !== parsed.draft.source.sourceVersion
+        || parsed.draft.offer.sourceVersion !== parsed.draft.source.sourceVersion
+        || hash(parsed.command.plan) !== hash(parsed.draft.plan)
+        || result.requests.length && hash(result.requests[0].binding) !== hash(parsed.draft.binding)
+        || parsed.draft.plan.action === "apply" && result.requests.length
+        || parsed.draft.plan.action !== "apply" && (!result.policy || result.state !== "insured")
         || parsed.draft.version !== hash([parsed.draft.binding, parsed.draft.plan, parsed.draft.offer, parsed.draft.source, parsed.draft.related])) throw insuranceInconsistent();
       result.draft = parsed.draft; result.sourceVersion = parsed.draft.source.sourceVersion;
     } else if (parsed.kind === "submit") {
       const draft = result.draft;
-      if (!draft || parsed.command.offerVersion !== draft.version || result.requests.some(request => request.id === parsed.requestId)) throw insuranceInconsistent();
+      if (!draft || parsed.command.offerVersion !== draft.version || parsed.command.sourceVersion !== draft.source.sourceVersion
+        || result.requests.some(request => request.id === parsed.requestId)) throw insuranceInconsistent();
       const dispatch: InsuranceDispatch = { ...scope, insuranceId: id, requestId: parsed.requestId,
         operationId: parsed.command.operationId, binding: draft.binding, action: draft.plan.action, plan: draft.plan, offer: draft.offer,
         source: draft.source, priorPolicy: result.policy, related: draft.related, requestHash: "" };
@@ -93,7 +117,7 @@ export async function readRentalInsurance(tx: Prisma.TransactionClient, actor: I
         request.status = "unknown";
       } else {
         const observation = parsed.observation;
-        assertInsuranceObservation(request, observation);
+        assertInsuranceObservation(request, observation, row.recordedAt.toISOString(), precedingInsuranceSequence(result, request.id));
         request.status = "observed"; request.observation = observation;
         if (observation.outcome === "accepted") {
           result.policy = observation.policy;
@@ -106,11 +130,22 @@ export async function readRentalInsurance(tx: Prisma.TransactionClient, actor: I
   return result;
 }
 
-export function assertInsuranceObservation(request: InsuranceRecord["requests"][number], observation: z.infer<typeof insuranceObservation>) {
+function precedingInsuranceSequence(record: InsuranceRecord, requestId: string) {
+  let sequence = 0;
+  for (const request of record.requests) {
+    if (request.id === requestId) return sequence;
+    sequence = Math.max(sequence, request.observation?.sequence ?? 0);
+  }
+  throw insuranceInconsistent();
+}
+
+export function assertInsuranceObservation(request: InsuranceRecord["requests"][number], observation: z.infer<typeof insuranceObservation>,
+  recordedAt = new Date().toISOString(), precedingSequence = request.dispatch.priorPolicy?.sequence ?? 0) {
   const { dispatch, offer } = request, previous = request.observation;
   if (observation.requestId !== request.id || observation.requestHash !== request.requestHash
     || hash(observation.binding) !== hash(request.binding) || Date.parse(observation.occurredAt) > Date.parse(observation.observedAt)
-    || Date.parse(observation.observedAt) < Date.parse(request.createdAt)
+    || Date.parse(observation.occurredAt) < Date.parse(request.createdAt)
+    || Date.parse(observation.observedAt) > Date.parse(recordedAt) || observation.sequence <= precedingSequence
     || dispatch.priorPolicy && observation.externalApplicationId !== dispatch.priorPolicy.externalApplicationId
     || previous && (observation.externalApplicationId !== previous.externalApplicationId || observation.sequence <= previous.sequence
       || previous.outcome !== "pending")) throw insuranceInconsistent();
@@ -128,12 +163,47 @@ export function assertInsuranceObservation(request: InsuranceRecord["requests"][
   if (policy.cancelledAt && (Date.parse(policy.cancelledAt) < Date.parse(dispatch.plan.effectiveAt)
     || Date.parse(policy.cancelledAt) > Date.parse(observation.occurredAt))) throw insuranceInconsistent();
   if (before && (policy.policyNo !== before.policyNo || policy.limitId !== before.limitId
-    || policy.externalApplicationId !== before.externalApplicationId || policy.sequence <= before.sequence)) throw insuranceInconsistent();
+    || policy.externalApplicationId !== before.externalApplicationId || policy.sequence <= before.sequence
+    || policy.product.insurer.id !== before.product.insurer.id || policy.currency !== before.currency
+    || dispatch.action === "amend" && !before.product.changeSupported
+    || dispatch.action === "cancel" && !before.product.cancellationSupported)) throw insuranceInconsistent();
+}
+
+/** 查询和已验签回调共用原事件核对。重复返回原修订，乱序只读较新事实，同一事件异文拒绝。 */
+export async function recordInsuranceObservation(tx: Prisma.TransactionClient, scope: InsuranceScope, actorId: string,
+  record: InsuranceRecord, requestId: string, value: unknown): Promise<InsuranceCallbackReceipt> {
+  const observation = insuranceObservation.safeParse(value).data;
+  const request = record.requests.find(entry => entry.id === requestId);
+  if (!observation || !request || hash(insuranceScope(record)) !== hash(insuranceScope(scope))) throw insuranceInconsistent();
+  // 批改拒绝也占原保险人的序号，下一申请不能只以上次承保版作为下限。
+  const precedingSequence = precedingInsuranceSequence(record, requestId);
+  assertInsuranceObservation({ ...request, observation: null }, observation, undefined, precedingSequence);
+  const content = (entry: z.infer<typeof insuranceObservation>) => hash({ ...entry, observedAt: undefined });
+  const reference = { orderId: scope.orderId, insuranceId: record.id, requestId, eventId: observation.eventId, sequence: observation.sequence };
+  for (const row of record.events) {
+    const body = eventBody.parse(row.body);
+    if (body.kind !== "observation" || body.observation.eventId !== observation.eventId
+      || body.observation.externalApplicationId !== observation.externalApplicationId
+      || hash(body.observation.binding) !== hash(observation.binding)) continue;
+    if (body.requestId !== requestId || content(body.observation) !== content(observation)) throw insuranceInconsistent();
+    return { ...reference, status: "recorded", revision: row.revision, recordedAt: row.recordedAt.toISOString() };
+  }
+  const previous = request.observation;
+  if (previous && observation.sequence < previous.sequence) {
+    if (previous.externalApplicationId !== observation.externalApplicationId) throw insuranceInconsistent();
+    const last = record.events.at(-1);
+    if (!last) throw insuranceInconsistent();
+    return { ...reference, status: "superseded", revision: record.revision, recordedAt: last.recordedAt.toISOString() };
+  }
+  assertInsuranceObservation(request, observation, undefined, precedingSequence);
+  const appended = await appendInsuranceEvent(tx, scope, record.id, actorId, record, { kind: "observation", requestId, observation });
+  return { ...reference, status: "recorded", revision: appended.revision, recordedAt: appended.recordedAt };
 }
 
 export async function appendInsuranceEvent(tx: Prisma.TransactionClient, scope: InsuranceScope, id: string, actor: string,
   before: InsuranceRecord | null, body: InsuranceEventBody, requestHash: string | null = null) {
   const revision = (before?.revision ?? 0) + 1, recordedAt = new Date();
+  if (revision > insuranceEventLimit) throw new ConflictException("原保险申请已达逐修订核验上限，请保留原申请号核对");
   const operationId = body.kind === "prepare" || body.kind === "submit" ? body.command.operationId : null;
   const facts = { revision, kind: body.kind, operationId, recordedBy: actor, recordedAt,
     requestHash, previousHash: before?.fingerprint ?? null, body };

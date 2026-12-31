@@ -691,7 +691,8 @@ export class RentalCoreFactRepository<TTransaction extends RentalCoreFactTransac
       confirmedCost: (id: string) => this.workOrderCosts().accountingSource(tx, tenantId, id),
       assetWhere: (id?: string) => this.assetVisibilityWhere(tx, tenantId, workspaceId, id),
       orderWhere: () => requestRentalOrderVisibilityWhere(this.contacts),
-      lot: (id: string) => this.lotRepository().rentSource(tx, tenantId, id, false, false)
+      lot: (id: string) => this.lotRepository().rentSource(tx, tenantId, id, false, false),
+      lots: (ids: readonly string[]) => this.lotRepository().timeSources(tx, tenantId, ids)
     };
   }
   partnerRepository(accounting: () => RentalAssetAccountingRepository<TTransaction>, reenter: (tx: TTransaction, ref: AssetReentry) => Promise<void>) {

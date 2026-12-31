@@ -39,20 +39,28 @@ export function taskActions(route: DispatchRouteDetail): TaskAction[] {
   if (!isTaskDriver(route)) return [];
   if (route.state === "assigned") return manifestMatches(route) ? ["accept", "decline"] : ["decline"];
   if (!manifestMatches(route)) return [];
+  const returning = route.returnLoad?.goods ?? (route.execution?.plan.mode === "return" ? route.execution.preview.goods : undefined);
+  if (returning && !manifestItemsFor(route, returning)) return [];
   switch (route.state) {
     case "accepted": return ["depart"];
     case "en_route": return ["arrive", "incident"];
     case "in_review": return route.action === "arrive" ? ["handover", "incident"] : [];
-    case "returning": return route.action === "backhaul" || route.execution?.plan.mode === "return" ? ["incident"] : ["warehouse", "incident"];
+    case "returning": return returning || route.action === "backhaul" ? ["incident"] : ["warehouse", "incident"];
     case "incident": return ["backhaul"];
     default: return [];
   }
 }
 export function reliefItems(route: DispatchRouteDetail): DispatchManifestItem[] | null {
-  if (!route.relief || !manifestMatches(route) || !Array.isArray(route.relief.preview.goods)) return null;
+  return route.relief ? manifestItemsFor(route, route.relief.preview.goods) : null;
+}
+export function manifestItemsFor(
+  route: DispatchRouteDetail,
+  goods: ReadonlyArray<Pick<DispatchManifestItem, "allocationId" | "quantity">> | undefined
+): DispatchManifestItem[] | null {
+  if (!manifestMatches(route) || !Array.isArray(goods)) return null;
   const all = route.preview.manifest!.flatMap(row => row.items), seen = new Set<string>();
   const items: DispatchManifestItem[] = [];
-  for (const row of route.relief.preview.goods) {
+  for (const row of goods) {
     const matches = all.filter(item => item.allocationId === row.allocationId);
     if (seen.has(row.allocationId) || matches.length !== 1 || !Number.isSafeInteger(row.quantity)
       || row.quantity <= 0 || row.quantity > matches[0].quantity) return null;
@@ -65,9 +73,9 @@ export function purpose(route: DispatchRouteDetail) {
   if (route.relief) return isReliefReceiver(route)
     ? "按本次救援原安排，在原故障位置核对全部实际接管物品。确认接管后才变更保管责任。"
     : "已有待确认的救援安排。接收人确认实物前仍沿当前保管责任核对，由调度人员管理原安排。";
-  if (route.action === "backhaul" || route.execution?.plan.mode === "return") return "返仓安排已登记，须由其他获权接收人独立清点。原订单验收另行核对。";
-  if (route.state === "returning") return "各站交接已登记。回收件仍须仓库按原单验收，逐站核对原归还操作号。";
   if (route.state === "incident") return "核对车上仍由本人保管的货物。按实际数量登记返仓，丢失或缺少的物品另循原处置。";
+  if (route.returnLoad || route.action === "backhaul" || route.execution?.plan.mode === "return") return "返仓安排已登记，须由其他获权接收人独立清点。原订单验收另行核对。";
+  if (route.state === "returning") return "各站交接已登记。回收件仍须仓库按原单验收，逐站核对原归还操作号。";
   if (route.state === "accepted") return "请逐件核实本趟送出物品。错货、缺货或需换型请先联系原配货人员。";
   if (route.state === "in_review" && current) return current.source.direction === "outbound"
     ? "请先办理原订单交付，取得原领取或检查的操作号，再核对本站物品。"
@@ -114,7 +122,9 @@ export function presentRoute(route: DispatchRouteDetail) {
   const incident = route.incident;
   const returnLoad = route.returnLoad;
   const execution = route.execution, relief = route.relief, resources = execution?.plan ?? plan;
+  const returning = returnLoad?.goods ?? (execution?.plan.mode === "return" ? execution.preview.goods : undefined);
   return { title: states[route.state], purpose: purpose(route), stops, missingManifest: !manifest,
+    missingReturnLoad: !!returning && !manifestItemsFor(route, returning),
     reliefFacts: relief ? ["原救援安排号 " + relief.operationId + " · 修订 " + relief.revision,
       "待接管人员 " + relief.plan.driverId + " · 修订 " + relief.plan.driverRevision,
       "待接管运力 " + relief.plan.capacityId + " · 修订 " + relief.plan.capacityRevision,
@@ -136,8 +146,12 @@ export function presentRoute(route: DispatchRouteDetail) {
       ...(execution ? ["原接管安排号 " + execution.offerOperationId + " · 修订 " + execution.offerRevision,
         "实际接管 " + at(execution.acceptedAt) + " · 凭证 " + execution.reference,
         "接管前人员 " + execution.fromDriverId + " · 运力 " + execution.fromCapacityId,
-        "接管后预计卸货结束 " + at(execution.preview.endsAt)] : []),
-      "各项峰值 " + weight(preview.peak), "装车 / 返程 / 卸货（分钟） " + [plan.loadingMinutes, plan.returnMinutes, plan.unloadingMinutes].join(" / "),
+        "接管后预计卸货结束 " + at(execution.preview.endsAt),
+        "接管后各项峰值 " + weight(execution.preview.peak),
+        manifestItemsFor(route, execution.preview.goods) ? (execution.preview.goods.length
+          ? portions(execution.preview.goods, "实际接管数量 ") : "原接管清单无随车物品")
+          : "接管物品与原冻结清单无法核对，请重新读取任务"] : []),
+      "原计划各项峰值 " + weight(preview.peak), "原装车 / 返程 / 卸货（分钟） " + [plan.loadingMinutes, plan.returnMinutes, plan.unloadingMinutes].join(" / "),
       "行驶缓冲依据 " + plan.manualTravelBasis, "上次事件 " + at(route.occurredAt),
       ...(route.reason ? ["原办理依据 " + route.reason] : []),
       ...(route.originReceipts.length ? ["关联原收据 " + route.originReceipts.join("、")] : [])].join("\n") };

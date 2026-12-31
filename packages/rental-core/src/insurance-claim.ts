@@ -43,6 +43,11 @@ export const claimProviderEvidence = z.object({ requestId: z.string().uuid(), re
   decisions: z.array(z.object({ source: claimOrigin, amount, decisionReference: reason }).strict()).max(100)
 }).strict();
 export type ClaimProviderEvidence = z.infer<typeof claimProviderEvidence>;
+/** 重复回调返回首次记录的修订，较旧事件只告知已由新原件覆盖。 */
+export interface InsuranceClaimCallbackReceipt {
+  status: "recorded" | "superseded"; orderId: string; caseId: string; insuranceId: string;
+  requestId: string; eventId: string; sequence: number; revision: number; recordedAt: string;
+}
 export const coveredLoss = z.object({ source: claimOrigin, allocationId: assetProfileId,
   itemGroupId: assetProfileId, assetId: assetProfileId.nullable(), quantity: z.number().int().positive(),
   assessed: amount.nullable(), customerCharge: amount.nullable(), waiverReduction: amount.nullable()
@@ -68,6 +73,7 @@ export interface InsuranceClaimDetail {
   recipient: { id: string; name: string } | null;
   materials: Array<z.infer<typeof material> & { source: z.infer<typeof claimOrigin> }>;
   allowed: ClaimSubmission["action"][]; gaps: string[]; canVerify: boolean; canQuery: boolean;
+  latestRequestId: string | null;
   pending: { requestId: string; action: ClaimSubmission["action"]; status: "dispatching" | "unknown" } | null;
   decision: { externalClaimId: string; state: ClaimProviderEvidence["state"]; requirementId: string | null;
     approved: number | null; reason: string; observedAt: string; decisions: ClaimProviderEvidence["decisions"] } | null;
@@ -75,5 +81,8 @@ export interface InsuranceClaimDetail {
     requestId: string; state?: ClaimProviderEvidence["state"]; evidenceReference?: string; reason?: string }>;
   remainingLimit: number | null;
   payments: Array<InsuranceClaimPayment & { requestId: string; transactionVersion: string; verifiedAt: string | null }>;
-  verified: { tenant: number; order_customer: number; repairer: number } | null;
+  verified: { tenant: number | null; order_customer: number | null; repairer: number | null } | null;
+  /** 应收只沿原复核，保险只读原收款人已核交易。需要逐笔复核的客户资金不能当成已退。 */
+  reconciliation: { assessed: number | null; customerCharge: number | null; verifiedTenantPayment: number | null;
+    reviewRequired: boolean; reasons: string[] } | null;
 }

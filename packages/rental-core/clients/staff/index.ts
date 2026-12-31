@@ -20,6 +20,8 @@ export { createRentalStaffClaimMaterialsApi, type ClaimMaterialReader } from "..
 export type * from "../../src/inspection-claim-materials";
 export { createRentalStaffInsuranceApi } from "../rental-insurance";
 export type * from "../../src/rental-insurance";
+export { createRentalStaffInsuranceClaimsApi } from "../insurance-claims";
+export type * from "../../src/insurance-claim";
 export { materialOptions, type PartChoice } from "./preventive-material-options";
 export {
   createRentalStaffOrdersApi,

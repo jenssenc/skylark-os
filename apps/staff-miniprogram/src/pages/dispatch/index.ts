@@ -19,7 +19,7 @@ const initial = () => ({ loading: false, busy: false, error: "", blocked: "", pe
   places: [] as string[], siteIndex: 0, site: "", rows: [] as { id: string; title: string; facts: string }[],
   activeOnly: true, more: false, page: 1, loaded: false, viewing: false, orderNo: "",
   title: "", purpose: "", facts: "", incidentFacts: "", returnLoadFacts: "", reliefFacts: "",
-  missingManifest: false, stops: [] as ReturnType<typeof presentRoute>["stops"],
+  missingManifest: false, missingReturnLoad: false, stops: [] as ReturnType<typeof presentRoute>["stops"],
   proofWarning: "",
   actions: [] as { value: string; name: string }[], canPickup: false, canReturn: false, editor: emptyEditor(),
   signatureWidth: 280, signatureDrawn: false, signatureId: "", uploadPending: "", incidentIndex: 0 });
@@ -37,7 +37,8 @@ function receiptText(result: TaskReceipt) {
 function sameRevision(before: DispatchRouteDetail, after: DispatchRouteDetail, site: string) {
   return canReadTask(after, site, before.routeId) && before.revision === after.revision && before.planRevision === after.planRevision
     && before.stop === after.stop && before.state === after.state && before.action === after.action && before.preview.planHash === after.preview.planHash
-    && JSON.stringify(before.execution) === JSON.stringify(after.execution) && JSON.stringify(before.relief) === JSON.stringify(after.relief);
+    && JSON.stringify(before.execution) === JSON.stringify(after.execution) && JSON.stringify(before.relief) === JSON.stringify(after.relief)
+    && JSON.stringify(before.returnLoad) === JSON.stringify(after.returnLoad) && JSON.stringify(before.incident) === JSON.stringify(after.incident);
 }
 Page({
   behaviors: [themeBehavior], data: initial(),
@@ -120,7 +121,11 @@ Page({
       }
       const locations = context.locations.filter(row => inCurrentLocation(row.id));
       this.sites = locations.map(row => row.id);
-      const site = this.selectedSite || currentLocation()?.id || (locations.length === 1 ? locations[0].id : "");
+      const recoverySite = !this.selectedSite && locations.find(row => {
+        try { return !!pendingDispatch(row.id); }
+        catch { return false; } // 无法核实的引用仍由原地点遮蔽办理，不能据此猜测任务。
+      })?.id;
+      const site = this.selectedSite || recoverySite || currentLocation()?.id || (locations.length === 1 ? locations[0].id : "");
       const siteIndex = this.sites.indexOf(site) + 1;
       this.setData({ places: ["请选择履约地点", ...locations.map(row => row.name + " · " + row.code)], siteIndex,
         site, activeOnly: this.activeOnly, page: this.cursors.length + 1, receipt });

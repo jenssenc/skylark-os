@@ -15,6 +15,12 @@ type Reference = { operationId: string; action: InspectionClaimMaterialCommand["
 export type MaterialReceipt = Exclude<InspectionClaimMaterialReceipt, { status: "unknown" }> & { referenceCleanupPending?: true };
 const same = (left: unknown, right: unknown) => formSnapshotFingerprint(left) === formSnapshotFingerprint(right);
 
+function isMaterialReadDenied(error: unknown) {
+  const failure = error as { response?: { status?: number }; status?: number } | undefined;
+  const status = failure?.response?.status ?? failure?.status;
+  return status === 401 || status === 403 || status === 404;
+}
+
 function parseReference(value: unknown): Reference | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const row = value as Reference;
@@ -139,6 +145,7 @@ export function useInspectionClaimMaterials(props: ClaimMaterialsProps) {
     try { const next = await fetchView(); current(); snapshot.current = next; setView(next); }
     catch (error) {
       if (running.current !== request) throw new DOMException("Aborted", "AbortError");
+      if (isMaterialReadDenied(error)) setReceipt(undefined);
       if (active.current && visible() && shown.current)
         setProblem(t("材料读取失败，请核对案件、文件及地点权限后重新读取。"));
       throw error;
@@ -209,10 +216,15 @@ export function useInspectionClaimMaterials(props: ClaimMaterialsProps) {
       });
       current(); setReceipt(result); snapshot.current = undefined; setView(undefined);
       try { const next = await fetchView(); current(); snapshot.current = next; setView(next); }
-      catch { current(); setProblem(t("原操作结果已核实，最新材料清单读取失败，请重新读取。")); }
+      catch (error) {
+        current();
+        if (isMaterialReadDenied(error)) throw error;
+        setProblem(t("原操作结果已核实，最新材料清单读取失败，请重新读取。"));
+      }
       return result;
     } catch (error) {
       if (running.current !== request) throw new DOMException("Aborted", "AbortError");
+      if (isMaterialReadDenied(error)) setReceipt(undefined);
       if (active.current && visible() && shown.current) {
         const retained = read();
         clear(t(retained.pending || retained.blocked ? "材料办理结果待核，请保留原操作号。" : "材料或案件修订已变化，请重新读取后办理。"));

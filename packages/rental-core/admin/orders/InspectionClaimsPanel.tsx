@@ -8,6 +8,7 @@ import type { InspectionClaimItem, InspectionClaimsView } from "@rental-os/renta
 import { useInspectionClaims } from "./useInspectionClaims";
 import { InspectionClaimEditor, type ClaimEdit } from "./InspectionClaimEditor";
 import { InspectionClaimMaterials } from "./InspectionClaimMaterials";
+import { InsuranceClaimCase } from "./InsuranceClaimCase";
 import { claimActions, gapNames, incidents } from "./claim-messages";
 import { OrderMoney } from "./OrderDetailSummary";
 
@@ -132,6 +133,7 @@ export function InspectionClaimsPanel({ orderId, scope, inspectionsUpdatedAt }: 
           onClick={() => setEdit({ view, target, action })}>{t(claimActions[action])}</Button>)}</Space>
         {view.items.filter(item => item.caseId === target.id).map(loss)}
         <InspectionClaimMaterials orderId={orderId} caseId={target.id} scope={scope} revision={target.revision} />
+        <InsuranceClaimCase orderId={orderId} caseId={target.id} scope={scope} revision={target.revision} orderCurrency={view.currency} />
         <RecordDisclosure title={t("登记历史")}>
           {target.history.map(step => <RecordFacts key={step.revision} items={[
             { key: "action", label: t(claimActions[step.action]) + " · " + step.revision, value: step.reason, wide: true },

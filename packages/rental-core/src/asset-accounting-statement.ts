@@ -139,6 +139,8 @@ export function projectStatement(scope: AccountingScope, facts: Sources, events:
   // 原件已按当前权限复核。历史快照中的旧来源若已不可见，不得借原版绕回旧权限。
   const origin = (row: AssetPeriodEntry) => JSON.stringify([row.source, row.sourceId, row.source === "partner" ? row.key : null]);
   const visible = new Set(sources.map(origin));
+  // 已核原运输撤销或重分摊后仍可查看原关期并登记差额，读权凭据不能伪装成零金额分录。
+  for (const id of facts.transportCosts?.visibleSourceIds ?? []) visible.add(JSON.stringify(["transport", id, null]));
   for (const row of [...(closed?.entries ?? []), ...(adjusted?.entries ?? []), ...adjustments.flatMap(item=>item.entries)]) {
     if (row.source !== "depreciation" && !visible.has(origin(row)))
       throw new ForbiddenException("已结期间原件不在当前可核范围");
@@ -223,10 +225,12 @@ export function recordPeriod(scope: AccountingScope, facts: Sources, events: Per
     }
     default: {
       const source = view.costs.find(cost => costKey(cost) === costKey(input.source));
-      if (!source || Date.parse(input.occurredAt) > Date.parse(observedAt) || assetMonth(input.occurredAt,zone) !== month)
+      const originalTransport = input.action !== "spend" && input.source.kind === "transport"
+        && facts.transportCosts?.visibleSourceIds.includes(input.source.id);
+      if (!source && !originalTransport || Date.parse(input.occurredAt) > Date.parse(observedAt) || assetMonth(input.occurredAt,zone) !== month)
         throw new ConflictException("请核对原成本和资金发生月，不能登记未来付款");
       if (input.action === "spend") {
-        if (source.revision !== input.source.revision || input.amount > source.outstanding
+        if (!source || source.revision !== input.source.revision || input.amount > source.outstanding
           || !canSpendAt(source, view.payments, input.occurredAt, input.amount))
           throw new ConflictException("成本版本已变化或实付超过剩余额度");
       } else {

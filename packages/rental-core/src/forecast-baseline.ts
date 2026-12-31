@@ -93,7 +93,11 @@ function metricEvents(input: ForecastSourceRun["input"]) {
 function trail(events: Event[], start: number, before: number, knownAt: number, unknown: Set<number>) {
   const values = new Array<number>(before - start).fill(0);
   if ([...unknown].some(day => start <= day && day < before)) return null;
-  for (const event of events) if (event.day >= start && event.day < before && event.knownAt <= knownAt) values[event.day - start] += event.value;
+  for (const event of events) if (event.day >= start && event.day < before) {
+    // 固定输入中已能证实该日有迟到原件；在较早原点不能把未核全的日值当作零或部分总数。
+    if (event.knownAt > knownAt) return null;
+    values[event.day - start] += event.value;
+  }
   return values;
 }
 function predictions(history: number[], targetOffset: number) {
@@ -112,6 +116,7 @@ function projectSeries(metric: MetricEvents, first: number, before: number, cuto
   const { events, unavailableDays, gaps } = metric;
   const knownThrough=new Map<number,number>();
   for (const event of events) knownThrough.set(event.day,Math.max(knownThrough.get(event.day) ?? 0,event.knownAt));
+  if (events.some(event=>event.knownAt>midnight(event.day+1,zone))) gaps.add("late_original_booking_evidence");
   // 一天结束才知道该日的总数。迟到的原建单收据还会推迟可知时点，不能以业务发生日代替。
   const actualKnownAt=(date:string)=>{
     const day=Math.floor(Date.parse(date+"T00:00:00.000Z")/86400000);
@@ -207,7 +212,7 @@ export function evaluateForecast(run: ForecastSourceRun, horizonDays: number): F
   return { version: "rental-forecast-baseline-1", sourceRunId: run.runId, sourceInputSha256: run.inputSha256,
     cutoff: input.asOf, timeZone: zone, horizonDays, maxValidatedHorizonDays: Math.max(0, ...series.map(s => s.validatedHorizonDays)),
     parameters: { granularity: "business_day", trainingDays: 28, baselineDays: 7, weekdaySamples: 4,
-      maxOrigins: 35, minOriginsPerHorizon: 7, residualQuantile: 0.9, intervalGuarantee: "empirical_only" },
+      maxOrigins: 35, minOriginsPerHorizon: 7, residualQuantile: 0.9, intervalGuarantee: "empirical_only", samplePolicy: "complete_known_day_2" },
     target: "observed_visible_booking_creation", series,
     gaps: ["observed_bookings_are_not_total_demand", "no_automatic_business_action",
       ...(input.orders.some(o => o.lifecycle === null) ? ["some_historical_lifecycle_unavailable"] : [])] };

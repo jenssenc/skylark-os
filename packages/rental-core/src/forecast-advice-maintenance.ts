@@ -3,12 +3,18 @@ import { ConflictException, ForbiddenException } from "@nestjs/common";
 import { sqltag as sql } from "@prisma/client/runtime/library";
 import { requestFingerprint as hash } from "./postgres-idempotency";
 import { assertForecastCurrent, type ForecastActor } from "./forecast-access";
-import { preventiveActor } from "./preventive-maintenance-access";
+import { enterPreventive, preventiveActor } from "./preventive-maintenance-access";
 import { PREVENTIVE_ARRANGE, type PreventiveDue, type PreventiveProject, type PreventiveVersion } from "./preventive-maintenance";
 import { commercialDeferralLimit } from "./preventive-deferral";
 import { preventiveExecutionAction } from "./postgres-preventive-lot";
 import { lockRentalBusinessTenant } from "./postgres-business-fence";
-import { authorizedPlan } from "./postgres-preventive-plans";
+import { authorizedPlan, lostPlan, planVersions } from "./postgres-preventive-plans";
+import { automaticSource, readPreventiveWork, taskPlan, verifyPendingTask } from "./postgres-preventive-work";
+import { observePreventive } from "./preventive-maintenance-application";
+import { lockActiveCategoryBinding } from "./postgres-category-write";
+import { assertAssetControlType } from "./asset-control-policy";
+import { RENTAL_ASSET_CONTROL_DEFAULT_TYPES, type RentalAssetControlType } from "./asset-controls";
+import { controlFields, decodeAssetControl, type AssetControlRow } from "./postgres-asset-control-read";
 import { adviceClock } from "./postgres-forecast-advice";
 import type { ForecastServices } from "./forecast-application";
 import type { ForecastSourceRun } from "./forecast";
@@ -92,6 +98,51 @@ export function maintenancePreparation(target:MaintenanceAdviceTarget,operationI
       cycles:[{planId:target.plan.planId,planRevision:target.plan.revision,cycleId:target.due.cycleId,
         expectedRevision:target.due.executionRevision}],control:target.control}};
 }
+/** 调用方使用 ReadCommitted：空间锁封住追加式计划/管控配置，再读最新计划和原周期，不能沿等待前的快照准备。 */
+export async function assertMaintenancePreparationIn(tx:Prisma.TransactionClient,services:ForecastServices,
+  actor:ForecastActor,target:MaintenanceAdviceTarget) {
+  const authority=assertMaintenanceAdviceRead(actor,true),{plan,due,project,control}=target;
+  const startAt=control.startAt,latest=commercialDeferralLimit([project]);
+  if (!startAt || !control.plannedEndAt || control.emergency || !latest) throw lostPlan();
+  await lockActiveCategoryBinding(tx,actor.tenantId,actor.workspaceId,plan.basis,plan.basis.categoryCode);
+  await enterPreventive(services.preventiveServices,tx,authority);
+  assertForecastCurrent(actor,due.target.locationId);
+  const current=await planVersions(tx,authority,plan.planId);
+  if (!current?.active || hash(current.active)!==hash(plan)) throw lostPlan();
+  await authorizedPlan(tx,services.preventiveServices,authority,current.active.plan);
+  const cycles=await tx.$queryRaw<Array<{cycleId:string}>>(sql`SELECT "cycleId" FROM rental_preventive_cycles
+    WHERE "tenantId"=${actor.tenantId} AND "workspaceId"=${actor.workspaceId} AND "cycleId"=${due.cycleId}
+      AND "planId"=${plan.planId} AND "planRevision"=${plan.revision} FOR SHARE`);
+  if (cycles.length!==1) throw lostPlan();
+  if (due.workOrderId) {
+    const works=await tx.$queryRaw<Array<{id:string}>>(sql`SELECT id FROM rental_work_orders
+      WHERE "tenantId"=${actor.tenantId} AND "workspaceId"=${actor.workspaceId} AND id=${due.workOrderId} FOR SHARE`);
+    if (works.length!==1) throw lostPlan();
+  }
+  const task=await automaticSource(tx,authority,services.preventiveServices,due.cycleId);
+  if (hash(task.version)!==hash(plan) || hash(task.project)!==hash(project)
+    || (task.eventRevision ?? 0)!==due.executionRevision || task.workOrderId!==due.workOrderId
+    || task.controlId!==due.controlId) throw lostPlan();
+  const now=await adviceClock(tx),preview=await observePreventive(tx,services.preventiveServices,authority,
+    plan.planId,plan.revision,taskPlan(plan,due.target.id),plan.basis,now,"preview");
+  const refreshed=preview.rows.find(row=>row.cycleId===due.cycleId);
+  verifyPendingTask(task,refreshed);
+  if (!refreshed || hash(refreshed)!==hash(due)) throw lostPlan();
+  const types=await tx.$queryRaw<Array<{revision:number;body:RentalAssetControlType|string}>>(sql`SELECT revision,body
+    FROM rental_asset_control_types WHERE "tenantId"=${actor.tenantId} AND "workspaceId"=${actor.workspaceId}
+      AND code=${control.typeCode} LIMIT 2`);
+  const stored=types[0],policy:RentalAssetControlType|undefined=stored
+    ? typeof stored.body==="string" ? JSON.parse(stored.body):stored.body
+    : RENTAL_ASSET_CONTROL_DEFAULT_TYPES.find(row=>row.code===control.typeCode);
+  if (types.length>1 || !policy) throw lostPlan();
+  assertAssetControlType(policy);
+  if (policy.code!==control.typeCode || policy.revision!==control.revision
+    || types[0] && types[0].revision!==policy.revision || !policy.enabled || !policy.blocksRental
+    || !policy.requiresWorkOrder || !policy.releaseRequiresAcceptance || policy.workOrderType!==project.workType
+    || project.mandatory || Date.parse(startAt)>Date.parse(latest)
+    || Date.parse(now)>=Date.parse(startAt)) throw lostPlan();
+  authority.current();assertForecastCurrent(actor,due.target.locationId);
+}
 /** 原执行读口先核收据与对象，以下只核同一准备的原安排，不执行业务。 */
 export async function observeMaintenanceAdvice(services:ForecastServices,actor:ForecastActor,
   preparation:ForecastAdvicePreparation,ref:ForecastMaintenancePreparation):Promise<ForecastAdviceEffect> {
@@ -102,14 +153,17 @@ export async function observeMaintenanceAdvice(services:ForecastServices,actor:F
   if (receipt.status==="unknown") {effect.gaps.push("original_result_not_observed");return effect;}
   if (receipt.action!=="arrange" || receipt.operationId!==ref.operationId) throw new ConflictException("原养护收据与准备不符");
   if (receipt.status==="rejected") {effect.state="rejected";return effect;}
-  const work=await services.preventive.work(receipt.workOrderId),expected=ref.prefill.cycles;
-  if (receipt.cycles.length!==expected.length || work.projects.length!==expected.length
-    || expected.some(cycle=>!receipt.cycles.some(row=>row.cycleId===cycle.cycleId && row.revision===cycle.expectedRevision+1)
-      || !work.projects.some(row=>row.cycleId===cycle.cycleId && row.planId===cycle.planId && row.planRevision===cycle.planRevision)))
-    throw new ConflictException("原工单的周期或计划修订与准备不符");
   return services.database.$transaction(async tx=>{
     await lockRentalBusinessTenant(tx,actor.tenantId);
     const authority=assertMaintenanceAdviceRead(actor);
+    // 沿原工单读取的同一准入和对象范围，在一个快照中核项目验收与管控解除。
+    await enterPreventive(services.preventiveServices,tx,authority);
+    const {view:work}=await readPreventiveWork(tx,authority,services.preventiveServices,receipt.workOrderId);
+    const expected=ref.prefill.cycles;
+    if (receipt.cycles.length!==expected.length || work.projects.length!==expected.length || work.controlId!==receipt.controlId
+      || expected.some(cycle=>!receipt.cycles.some(row=>row.cycleId===cycle.cycleId && row.revision===cycle.expectedRevision+1)
+        || !work.projects.some(row=>row.cycleId===cycle.cycleId && row.planId===cycle.planId && row.planRevision===cycle.planRevision)))
+      throw new ConflictException("原工单的周期、管控或计划修订与准备不符");
     const origin=await services.foundation.receipts.find(actor.tenantId,preventiveExecutionAction,
       hash([authority.audience,actor.userId,ref.operationId]),tx);
     const rows=await tx.$queryRaw<Array<{body:{reason:string;recordedAt:string};recordedAt:Date;assetId:string|null;
@@ -132,11 +186,26 @@ export async function observeMaintenanceAdvice(services:ForecastServices,actor:F
     if (!control || !deferral || deferral.startAt!==control.startAt || deferral.plannedEndAt!==control.plannedEndAt
       || deferral.typeCode!==control.typeCode || deferral.typeRevision!==control.revision
       || Date.parse(event.body.recordedAt)>=Date.parse(preparation.expiresAt)) {
-      effect.gaps.push("original_arrangement_not_within_prepared_basis");return effect;
+      effect.gaps.push("original_arrangement_not_within_prepared_basis");
+      await enterPreventive(services.preventiveServices,tx,authority);return effect;
     }
     effect.state=work.status==="cancelled" ? "cancelled" : work.status==="completed"
       && work.projects.every(row=>row.result?.decision==="passed") ? "effective" : "original_saved";
-    if (receipt.controlId) effect.gaps.push("capacity_release_requires_original_control_result");
+    if (receipt.controlId) {
+      const controls=await tx.$queryRaw<AssetControlRow[]>(sql`SELECT ${controlFields} FROM rental_asset_controls c
+        WHERE c."tenantId"=${actor.tenantId} AND c."workspaceId"=${actor.workspaceId} AND c.id=${receipt.controlId}
+          AND c."workOrderId"=${receipt.workOrderId} AND c."assetId"=${ref.prefill.assetId} LIMIT 2`);
+      if (controls.length!==1 || !controls[0].linked) throw new ConflictException("原养护管控缺少一致的创建或变更依据");
+      const original=decodeAssetControl(controls[0]);
+      if (original.startAt!==control.startAt || original.policy.code!==control.typeCode || original.policy.revision!==control.revision)
+        throw new ConflictException("原养护管控与准备的冻结策略不符");
+      effect.maintenanceControl={status:original.status,revision:original.revision,updatedAt:original.updatedAt,endedAt:original.endedAt ?? null};
+      if (original.status==="active") effect.gaps.push("capacity_release_requires_original_control_result");
+      // 即使本条管控已经解除，也不能据此替代当前库存对其他预约、调拨和限制的裁定。
+      effect.gaps.push("current_rentable_capacity_not_observed");
+    }
+    await enterPreventive(services.preventiveServices,tx,authority);
+    assertForecastCurrent(actor,event.locationId);
     return effect;
   },{isolationLevel:"RepeatableRead",timeout:15000});
 }

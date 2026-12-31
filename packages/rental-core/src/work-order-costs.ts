@@ -1,22 +1,15 @@
 import { z } from "zod";
-import { acquisitionMoney } from "./asset-acquisitions";
 import { assetProfileId, ASSET_PROFILE_OPERATION_PATTERN } from "./asset-operating-profile";
 import { RENTAL_CURRENCY_CODES, RENTAL_WORK_ORDER_TYPES } from "./contracts";
 import { splitCostCents } from "./operating-lot-costs";
 import { sumMoney } from "./money";
 import { ReceiptCostFields, type ReceiptCostAction } from "./receipt-costs";
+import { WorkCostSourceLine, workCostSourceKey } from "./actual-cost-source";
+export { WorkCostSourceLine, workCostSourceKey } from "./actual-cost-source";
 
 const reference = z.string().trim().min(1).max(191);
 const instant = z.string().datetime({ offset: true });
 const revision = z.number().int().min(1).max(2_000_000_000);
-export const WorkCostSourceLine = z.object({
-  issuer: reference, document: reference, line: reference,
-  amount: acquisitionMoney, includedTax: acquisitionMoney.nullable()
-}).strict().refine(row => row.includedTax === null || row.includedTax <= row.amount, "其中税额不可超过原行金额");
-
-export const workCostSourceKey = (row: z.infer<typeof WorkCostSourceLine>) =>
-  JSON.stringify([row.issuer, row.document, row.line].map(value => value.normalize("NFKC").trim().toLowerCase()));
-
 const target = z.object({
   workOrderId: assetProfileId, updatedAt: instant, assetId: assetProfileId, locationId: assetProfileId,
   minutes: z.number().int().positive().max(10_000_000).nullable()

@@ -1,6 +1,8 @@
 /** 调价/营销建议只准备原草稿。历史价格不改写，不推断价格弹性或许诺收益，发布权独立保留。 */
 import { ConflictException, ForbiddenException } from "@nestjs/common";
 import { getRequestIdentity } from "@rental-os/platform-server/request-identity";
+import { sqltag as sql } from "@prisma/client/runtime/library";
+import type { Prisma } from "@prisma/client";
 import { assertMarketingAuthority } from "./marketing-plan";
 import { requestFingerprint as hash } from "./postgres-idempotency";
 import { assertForecastCurrent, type ForecastActor } from "./forecast-access";
@@ -15,6 +17,19 @@ import type { ForecastAdviceGenerateInput, ForecastAdviceEffect, ForecastAdviceP
 export interface PricingAdviceTarget {type:"pricing";plan:RentalMarketingPlan}
 export function assertAdvicePricingAuthority(actor:ForecastActor,write=false) {
   return assertMarketingAuthority(getRequestIdentity(),actor,write?"save_draft":"read");
+}
+/** 原营销草稿的全部修改沿同一行 CAS 修订；保存准备时封住锁外核验后的改版，不保存或发布方案。 */
+export async function assertPricingPreparationIn(tx:Prisma.TransactionClient,actor:ForecastActor,target:PricingAdviceTarget) {
+  assertAdvicePricingAuthority(actor,true);
+  const plan=target.plan;
+  if (!plan.draft) throw new ConflictException("原营销草稿待核");
+  const rows=await tx.$queryRaw<Array<{id:string}>>(sql`SELECT id FROM rental_marketing_plans
+    WHERE "tenantId"=${actor.tenantId} AND "workspaceId"=${actor.workspaceId} AND id=${plan.id}
+      AND revision=${plan.revision} AND "categoryCode"=${plan.categoryCode} AND status=${plan.status}
+      AND draft=CAST(${JSON.stringify(plan.draft)} AS JSONB)
+      AND "publishedVersion" IS NOT DISTINCT FROM ${plan.published?.version ?? null} FOR SHARE`);
+  if (rows.length!==1) throw new ConflictException("原营销草稿、适用范围或修订已变化");
+  assertAdvicePricingAuthority(actor,true);
 }
 export async function readAdvicePricing(services:ForecastServices,actor:ForecastActor,id:string) {
   assertAdvicePricingAuthority(actor);
@@ -98,7 +113,11 @@ export async function observePricingAdvice(services:ForecastServices,actor:Forec
   // 只把紧随该原草稿的发布计入采用；后来的另一份草稿或相似规则不能替代它。
   const published=history.events.find(row=>row.revision===receipt.revision+1 && row.action==="publish" && Date.parse(row.at)>=Date.parse(event.at));
   const version=published && history.versions.find(row=>row.version===published.publishedVersion);
-  effect.state=plan.status==="ended" || plan.status==="paused" ? "cancelled":version && plan.published?.version===version.version ? "effective":"original_saved";
+  // 暂停或结束只归属本次原草稿直接发布的版本，不能拿另一份草稿的后继状态认领本建议。
+  const current=version && plan.published?.version===version.version;
+  effect.state=current ? plan.status==="ended" || plan.status==="paused" ? "cancelled":"effective":"original_saved";
+  if (!version) effect.gaps.push("original_prepared_draft_publication_not_observed");
+  else if (!current) effect.gaps.push("original_published_version_no_longer_current");
   if (version) effect.publishedVersion=version.version;
   return effect;
 }

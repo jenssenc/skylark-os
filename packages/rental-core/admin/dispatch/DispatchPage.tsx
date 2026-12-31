@@ -5,7 +5,7 @@ import { useQuery } from "@tanstack/react-query";
 import { CorePage } from "@rental-os/platform-admin/core";
 import { useLocale } from "@rental-os/platform-admin/locale";
 import { ActionButton, Alert, Button, Input, ListFilterBar, ListFilterItem, RecordDetailStack, Select, Tabs } from "@rental-os/platform-admin/ui";
-import { assetProfileId, dispatchRouteKey, type DispatchResource, type DispatchResourceVersion } from "@rental-os/rental-core";
+import { ACQUISITION_COST_VIEW, assetProfileId, dispatchRouteKey, type DispatchResource, type DispatchResourceVersion } from "@rental-os/rental-core";
 import { isValidTimeZone } from "@rental-os/rental-core/business-day";
 import { rentalOrderSessionIdentity, rentalRecordRead, useRentalOrderContext } from "../orders/page-context";
 import { DispatchResources, ResourceEditor } from "./DispatchResources";
@@ -14,6 +14,9 @@ import { DispatchSources, type LocalSource } from "./DispatchSources";
 import { DispatchPlanner } from "./DispatchPlanner";
 import { DispatchReliefCancellation, DispatchReliefPlanner } from "./DispatchRelief";
 import { DispatchConnections } from "./DispatchConnections";
+import { DispatchCosts } from "./DispatchCosts";
+import { useDispatchCostText } from "./cost-messages";
+import { readDispatchCostReference } from "./useDispatchCosts";
 import { actionLabels, resourceLabels } from "./messages";
 import { type DispatchWork, type VerifiedDispatch, useDispatch } from "./useDispatch";
 
@@ -29,7 +32,9 @@ export function DispatchPage() {
 
 function DispatchWorkspace({ scope, reset }: { scope: string; reset(): void }) {
   const { t } = useLocale();
-  const { api, session } = useRentalOrderContext();
+  const context = useRentalOrderContext();
+  const { api, session } = context;
+  const [initialCost] = useState(() => readDispatchCostReference(context).pending);
   const [params, setParams] = useSearchParams();
   const [withdrawn, setWithdrawn] = useState<"permission" | "hidden">();
   const [completed, setLast] = useState<{ locationId: string; receipt: VerifiedDispatch }>();
@@ -49,7 +54,10 @@ function DispatchWorkspace({ scope, reset }: { scope: string; reset(): void }) {
     .map(site => ({ value: site.id, label: site.name + " · " + site.id })) : (allowedIds ?? []).map(id => ({ value: id, label: id }));
   const pending = work.pending;
   const canRecover = pending && work.allowed(pending.action) && (!allowedIds || allowedIds.includes(pending.locationId));
-  const locationId = params.get("locationId") ?? (canRecover ? pending.locationId : options.length === 1 ? options[0].value : "");
+  const restoreCost = !params.toString() && initialCost && session.hasPermission(ACQUISITION_COST_VIEW)
+    && (!allowedIds || allowedIds.includes(initialCost.locationId)) && !canRecover;
+  const locationId = params.get("locationId") ?? (canRecover ? pending.locationId : restoreCost ? initialCost.locationId
+    : options.length === 1 ? options[0].value : "");
   const valid = assetProfileId.safeParse(locationId).success && (!allowedIds || allowedIds.includes(locationId));
   const last = valid && completed?.locationId === locationId
     && (!pending || pending.operationId === completed.receipt.operationId) ? completed.receipt : undefined;
@@ -107,24 +115,28 @@ function DispatchWorkspace({ scope, reset }: { scope: string; reset(): void }) {
         <Alert type="warning" title={t("营业时区读取失败，时间以 UTC 显示。")}/>}
       {valid && <DispatchConnections key={JSON.stringify([scope, locationId])} work={work} locationId={locationId} zone={zone} />}
       {valid && !calendar.isFetching ? <DispatchContent key={JSON.stringify([params.toString(), locationId, generation, zone])}
-        work={work} locationId={locationId} params={params} zone={zone} change={change} open={open} complete={complete} />
+        work={work} locationId={locationId} params={params} zone={zone} change={change} open={open} complete={complete}
+        initialTab={restoreCost ? "costs" : undefined} />
         : !valid && <p>{t("请选择当前获权的调度地点")}</p>}
     </RecordDetailStack>
   </CorePage>;
 }
 
-function DispatchContent({ work, locationId, zone, params, change, open, complete }: {
+function DispatchContent({ work, locationId, zone, params, change, open, complete, initialTab }: {
   work: DispatchWork; locationId: string; zone: string; params: URLSearchParams; change(values: Record<string, string | undefined>): void;
-  open(id: string, revision?: number): void; complete(receipt: VerifiedDispatch): void;
+  open(id: string, revision?: number): void; complete(receipt: VerifiedDispatch): void; initialTab?: "costs";
 }) {
   const { t } = useLocale();
+  const { session } = useRentalOrderContext();
+  const { t: costText } = useDispatchCostText();
   const [editing, edit] = useState<Edit>();
   const tabs = [
     ...(work.orders || work.transfers ? [{ key: "sources", label: t(work.manage ? "待派与来源" : "运输来源") }] : []),
     ...(work.routes ? [{ key: "routes", label: t("任务与日程") }] : []),
+    ...(session.hasPermission(ACQUISITION_COST_VIEW) ? [{ key: "costs", label: costText("运输成本") }] : []),
     ...(work.resources ? Object.entries(resourceLabels).map(([key, label]) => ({ key, label: t(label) })) : [])
   ];
-  const tab = tabs.find(row => row.key === params.get("tab"))?.key ?? tabs[0]?.key;
+  const tab = tabs.find(row => row.key === params.get("tab"))?.key ?? tabs.find(row => row.key === initialTab)?.key ?? tabs[0]?.key;
   const id = params.get("routeId");
   const route = dispatchRouteKey.safeParse({ routeId: id, revision: params.has("revision") ? Number(params.get("revision")) : undefined });
   const blocked = !!work.pending || work.busy || work.blocked;
@@ -142,6 +154,8 @@ function DispatchContent({ work, locationId, zone, params, change, open, complet
       {route.success ? <DispatchRouteDetails work={work} locationId={locationId} zone={zone} id={id} revision={route.data.revision}
         open={open} edit={blocked ? undefined : edit} /> : <Alert type="warning" title={t("请核对路线筛选条件")} />}
     </> : <DispatchRoutes work={work} locationId={locationId} zone={zone} params={params} change={change} open={open} />)}
+    {tab === "costs" && <DispatchCosts work={work} locationId={locationId} zone={zone} costId={params.get("costId") ?? undefined}
+      costRevision={params.get("costRevision") ?? undefined} />}
     {(tab === "driver" || tab === "capacity") && <DispatchResources work={work} kind={tab} locationId={locationId} zone={zone}
       schedule={work.routes ? id => change({ tab: "routes", state: "active", after: undefined, orderId: undefined,
         driverId: tab === "driver" ? id : undefined, capacityId: tab === "capacity" ? id : undefined,

@@ -4,6 +4,7 @@ import { ASSET_PROFILE_ID_PATTERN, ASSET_PROFILE_OPERATION_PATTERN } from "./ass
 import { dispatchPermission } from "./http-dispatch-policy";
 import { DISPATCH_EXTERNAL_SCHEMAS, dispatchExternalCapability } from "./http-openapi-dispatch-external";
 import { DISPATCH_RELIEF_SCHEMAS } from "./http-openapi-dispatch-relief";
+import { DISPATCH_COST_OPERATIONS, DISPATCH_COST_SCHEMAS } from "./http-openapi-dispatch-costs";
 import { DISPATCH_EXCEPTIONS, DISPATCH_PENDING_PAGE, DISPATCH_STATES, dispatchCommand } from "./transport-dispatch";
 
 const obj = (fields: Record<string, SchemaObject>, required = Object.keys(fields)) => objectOf(fields, required, false);
@@ -64,6 +65,7 @@ const routeDetail = { ...routeFields, planRevision: positive, occurredAt: time, 
 export const DISPATCH_SCHEMAS: Record<string, SchemaObject> = {
   ...DISPATCH_EXTERNAL_SCHEMAS,
   ...DISPATCH_RELIEF_SCHEMAS,
+  ...DISPATCH_COST_SCHEMAS,
   DispatchPersonalProgress: obj({ orderId: id, stops: list(obj({ direction, plannedAt: time,
     status: values("scheduled", "travelling", "arrived", "in_transit", "completed", "follow_up") }), 2) }),
   DispatchCapabilities: obj({ locationId: id, observedAt: time,
@@ -107,10 +109,11 @@ export const DISPATCH_SCHEMAS: Record<string, SchemaObject> = {
       items: list(obj({ ...item, sourceQuantity: positive }), 1000, 1) },
       ["orderId", "orderStatus", "appointmentHash", "windowStart", "windowEnd", "items"]), 100, 1)
   }, ["planHash", "timeZone", "startsAt", "endsAt", "peak", "legs"]),
-  DispatchRouteDetail: obj({ ...routeDetail, reason: bounded(500), incident: obj({ ...incident, ...extraEvidence,
-    stockSourceDocumentNo: { ...bounded(100), description: "未交付数量件原库存作业的来源单据号，仅关联本次异常修订" }
-  }, Object.keys(incident)),
-    returnLoad: obj(returnLoad), execution: ref("DispatchReliefExecution"), relief: ref("DispatchReliefOffer") }, Object.keys(routeDetail)),
+  DispatchRouteDetail: obj({ ...routeDetail, reason: bounded(500), incident: { ...obj({ ...incident, ...extraEvidence,
+    stockSourceDocumentNo: { ...bounded(100), description: "获权调度人可核的未交付数量件原库存来源单号，关联本次异常修订" }
+  }, Object.keys(incident)), description: "供获权调度人和现责任司机核对当前异常，救援取消或拒绝后仍沿原异常修订回读。" },
+    returnLoad: { ...obj(returnLoad), description: "同趟原返仓登记清单，退回途中故障或救援后仍保留原凭证和逐项数量。" },
+    execution: ref("DispatchReliefExecution"), relief: ref("DispatchReliefOffer") }, Object.keys(routeDetail)),
   DispatchOrigin: obj({ ...origin,
     local: obj({ locationId: id, mode: text, categoryCode: id, appointmentAt: time, hasDestination: bool,
       destinationKind: values("customer_address", "tenant_location") }, ["locationId", "mode", "categoryCode", "appointmentAt", "hasDestination"]),
@@ -137,6 +140,7 @@ function endpoint(suffix: string, name: string, summary: string, response: strin
       schema: operationId, description: "须与原操作号一致" }] : [] };
 }
 export const DISPATCH_OPERATIONS: ContractOperation[] = [
+  ...DISPATCH_COST_OPERATIONS,
   endpoint("relief/preview", "ReliefPreview", "沿原故障和在途清单核定救援人车、原剩余站序或退回安排", "ReliefPreview", "ReliefAssessment"),
   endpoint("relief/assign", "AssignRelief", "按试排原依据安排救援，实物接管另由接收人确认", "Receipt", "ReliefAssignment"),
   endpoint("relief/accept", "AcceptRelief", "接收人核对原位置、在途物品和原安排后确认实际责任交接", "Receipt", "ReliefAcceptance"),

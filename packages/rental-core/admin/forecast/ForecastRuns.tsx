@@ -19,6 +19,11 @@ type Reference = { operationId: string; locationId: string; action?: "capture" }
 type SavedReceipt = (ForecastCaptureReceipt | ForecastEvaluationReceipt) & { referenceCleanupPending?: true };
 const hash = (value: unknown): value is string => typeof value === "string" && /^[a-f0-9]{64}$/u.test(value);
 const at = (value: string) => Number.isFinite(Date.parse(value));
+function isRunReadDenied(error: unknown) {
+  const failure = error as { status?: number; response?: { status?: number } } | undefined;
+  const status = failure?.response?.status ?? failure?.status;
+  return status === 401 || status === 403 || status === 404;
+}
 function parseReference(value: unknown): Reference | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const ref = value as Reference;
@@ -115,6 +120,7 @@ export function ForecastRuns({ context, scope, locationId, query, openOrder, onS
       if (allowed() && version === generation.current) {
         snapshot.current = undefined; setRun(undefined); setPage(undefined); setProblem(t("运行读取或保存结果待核，请沿原号及当前权限核对。"));
         setReturnEvaluationId(undefined);
+        if (isRunReadDenied(error)) setReceipt(undefined);
       }
       throw error;
     } finally {
@@ -187,6 +193,7 @@ export function ForecastRuns({ context, scope, locationId, query, openOrder, onS
         await readRun(answer.runId, check, { receipt: answer, ref: reference }); check();
       } catch (error) {
         check(); snapshot.current = undefined; setRun(undefined);
+        if (isRunReadDenied(error)) throw error;
         setProblem(t("原运行已固定，明细读取失败；可按已核运行号重新读取。"));
         return;
       }
@@ -289,9 +296,13 @@ export function ForecastRuns({ context, scope, locationId, query, openOrder, onS
 function EvaluationParameters({ value }: { value: ForecastEvaluation["parameters"] | undefined }) {
   const { t } = useForecastText();
   const number = (n: number | undefined) => typeof n === "number" && Number.isFinite(n) ? n : t("待核实");
+  const completeKnownDays = value?.samplePolicy === "complete_known_day_2";
   return <RecordDisclosure title={t("原评估参数")}>
     <RecordFacts items={[
       { key: "granularity", label: t("时间粒度"), value: t(value?.granularity === "business_day" ? "营业日" : "待核实") },
+      { key: "sampling", label: t("采样口径"), value: t(completeKnownDays
+        ? "按当时已知的完整营业日采样" : value?.samplePolicy === undefined ? "原记录未列采样口径" : "待核实"), wide: true },
+      ...(value?.samplePolicy ? [{ key: "samplingVersion", label: t("原采样策略编号"), value: value.samplePolicy, wide: true }] : []),
       { key: "training", label: t("训练窗口（营业日）"), value: number(value?.trainingDays) },
       { key: "baseline", label: t("朴素基线窗口（营业日）"), value: number(value?.baselineDays) },
       { key: "weekday", label: t("同星期样本数"), value: number(value?.weekdaySamples) },
@@ -300,6 +311,7 @@ function EvaluationParameters({ value }: { value: ForecastEvaluation["parameters
       { key: "quantile", label: t("绝对残差经验分位"), value: number(value?.residualQuantile) },
       { key: "guarantee", label: t("区间依据"), value: t(value?.intervalGuarantee === "empirical_only" ? "仅原样本经验区间" : "待核实") }
     ]} />
+    {completeKnownDays && <p>{t("含迟到原建单依据的营业日，须在原回测起点已核全后才可进入训练。未核全的日值保留缺失。")}</p>}
   </RecordDisclosure>;
 }
 

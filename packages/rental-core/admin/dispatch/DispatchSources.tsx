@@ -10,6 +10,7 @@ import { RENTAL_CATALOG_PAGES } from "../catalog/pages";
 import { detailFulfillmentLabels, detailStatusLabels, SERVICE_EXECUTION_STATUS_LABELS } from "../orders/orderDetailPresentation";
 import { DispatchGoods, DispatchOrder, dispatchTime } from "./DispatchFacts";
 import { DispatchCarrierRecord } from "./DispatchExternalRecords";
+import { DispatchEventCosts } from "./DispatchCosts";
 import { directionLabels, originLabels } from "./messages";
 import { type DispatchWork, useDispatchRead } from "./useDispatch";
 
@@ -165,6 +166,7 @@ function SourceDetails({ work, value, zone, locationId, read, choose, exclude, r
       {source.kind === "carrier" && carrier && <DispatchCarrierRecord key={source.orderId} work={work} orderId={source.orderId} zone={zone} />}
       {events.map(event => <DataTableText key={event.id} primary={[t(originLabels[event.type] ?? "待核实"), at(event.occurredAt),
         t(event.verified ? "已核实" : "待核实")].join(" · ")} secondary={event.id} />)}
+      {source.kind !== "local" && <DispatchEventCosts work={work} origin={value} locationId={locationId} zone={zone ?? "UTC"} />}
       {localSource && items.length > 0 && <DispatchGoods items={items} />}
       {choose && localSource && local && (local.locationId !== locationId ? <Alert type="warning" title={t("请选择原交接地点后排程")} />
         : <Button type="primary" disabled={!!gaps.length || !items.length || !value.windowStart || !value.windowEnd || exclude.includes(localSource.orderId)}

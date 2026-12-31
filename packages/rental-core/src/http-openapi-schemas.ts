@@ -25,6 +25,7 @@ import { DISPATCH_SCHEMAS } from "./http-openapi-dispatch";
 import { INSPECTION_CLAIM_SCHEMAS } from "./http-openapi-inspection-claims";
 import { CLAIM_MATERIAL_SCHEMAS } from "./http-openapi-inspection-claim-materials";
 import { RENTAL_INSURANCE_SCHEMAS } from "./http-openapi-rental-insurance";
+import { RENTAL_INSURANCE_CLAIM_SCHEMAS } from "./http-openapi-insurance-claim";
 import { RENTAL_LOT_SCHEMAS } from "./http-openapi-operating-lots";
 import { RENTAL_EXIT_SCHEMAS } from "./http-openapi-asset-exit";
 import { PURCHASE_RETURN_SCHEMAS } from "./http-openapi-purchase-returns";
@@ -63,6 +64,7 @@ export const RENTAL_HTTP_COMPONENT_SCHEMAS: Record<string, SchemaObject> = {
   ...INSPECTION_CLAIM_SCHEMAS,
   ...CLAIM_MATERIAL_SCHEMAS,
   ...RENTAL_INSURANCE_SCHEMAS,
+  ...RENTAL_INSURANCE_CLAIM_SCHEMAS,
   ...RENTAL_LOT_SCHEMAS,
   ...RENTAL_EXIT_SCHEMAS,
   ...PURCHASE_RETURN_SCHEMAS,

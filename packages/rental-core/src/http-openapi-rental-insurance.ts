@@ -3,7 +3,7 @@ import { objectOf, arrayOf, type ContractOperation, type SchemaObject } from "./
 import { ASSET_PROFILE_ID_PATTERN, ASSET_PROFILE_OPERATION_PATTERN } from "./asset-operating-profile";
 import { RENTAL_CURRENCY_CODES } from "./contracts";
 import { INSURANCE_ACTIONS, INSURANCE_STATES, INSURANCE_REQUEST_STATES, INSURANCE_VIEW, insuranceParty,
-  insuranceProduct, insuranceOffer } from "./rental-insurance";
+  insuranceProduct, insuranceOffer, insuranceAvailability } from "./rental-insurance";
 
 const object = (fields: Record<string, SchemaObject>) => objectOf(fields, Object.keys(fields), false);
 const values = (...items: string[]): SchemaObject => ({ type: "string", enum: items });
@@ -37,7 +37,8 @@ export const RENTAL_INSURANCE_SCHEMAS: Record<string, SchemaObject> = {
     validFrom: time, validTo: time, changeSupported: flag, cancellationSupported: flag }),
   InsuranceCoordination: object({ priority: { ...positive, maximum: 100 }, basis: reason, precedingInsuranceIds: { ...arrayOf(uuid), maxItems: 100 } }),
   InsurancePlan: object({ action: values(...INSURANCE_ACTIONS), productId: text, productVersion: text,
-    subjects: { ...arrayOf(object({ kind: values("allocation", "order_line"), id, quantity: positive })), minItems: 1, maxItems: 100 },
+    subjects: { ...arrayOf(object({ kind: values("allocation", "order_line"), id, quantity: positive })), minItems: 1, maxItems: 100,
+      description: "退保引用原保单全部冻结标的和份额，批改核当前标的及原承保份额" },
     effectiveAt: time, coverageFrom: time, coverageTo: time,
     policyholder: values(...insuranceParty.shape.kind.options), insured: values(...insuranceParty.shape.kind.options),
     beneficiary: values(...insuranceParty.shape.kind.options), consentReference: reason, coordination: ref("InsuranceCoordination") }),
@@ -55,10 +56,10 @@ export const RENTAL_INSURANCE_SCHEMAS: Record<string, SchemaObject> = {
     observation: nullable(ref("InsuranceObservation")) }),
   RentalInsuranceView: object({ orderId: id, insuranceId: uuid, revision: positive, sourceVersion: nullable(digest), state: values(...INSURANCE_STATES),
     policy: nullable(ref("InsurancePolicy")), draft: nullable(object({ plan: ref("InsurancePlan"), offer: ref("InsuranceOffer"), version: digest })),
-    requests: arrayOf(ref("InsuranceRequest")), sourceChanged: flag }),
+    requests: arrayOf(ref("InsuranceRequest")), sourceChanged: { ...flag, description: "当前订单与最后承保原版的来源差异，准备批改草稿后仍按原保单判断" } }),
   RentalInsuranceList: object({ orderId: id, records: arrayOf(ref("RentalInsuranceView")), nextAfter: nullable(uuid) }),
   InsuranceCatalog: object({ availability: { oneOf: [object({ status: values("available"), binding }),
-    object({ status: values("unavailable"), code: values("adapter_missing", "configuration_missing", "not_authorized", "provider_unavailable"), reason })] },
+    object({ status: values("unavailable"), code: values(...insuranceAvailability.options[1].shape.code.options), reason })] },
     sourceVersion: digest, products: { ...arrayOf(ref("InsuranceProduct")), maxItems: 200 } }),
   InsurancePrepare: object({ ...common, plan: ref("InsurancePlan") }),
   InsuranceSubmit: object({ ...common, offerVersion: digest }),
@@ -82,5 +83,7 @@ export const RENTAL_INSURANCE_OPERATIONS: ContractOperation[] = [
   { ...read, method: "post", path: path + "/{insuranceId}/submit", operationId: "submitRentalInsurance", successStatus: 200,
     summary: "复核当前动作权后提交唯一原申请，失应答沿原号查询", parameters: [key], requestSchema: "InsuranceSubmit", responseSchema: "InsuranceOperationReceipt" },
   { ...read, method: "post", path: path + "/{insuranceId}/requests/{requestId}/query", operationId: "queryRentalInsuranceRequest", successStatus: 200,
-    summary: "仅查询冻结的原外部申请并追加受信回应", responseSchema: "RentalInsuranceView" }
+    summary: "仅查询冻结的原外部申请并追加受信回应", responseSchema: "RentalInsuranceView" },
+  { ...read, method: "post", path: path + "/{insuranceId}/quotes/{operationId}/query", operationId: "queryRentalInsuranceQuote", successStatus: 200,
+    summary: "只查本人原询价，重核后冻结原报价或回读原拒绝", responseSchema: "InsuranceOperationReceipt" }
 ];

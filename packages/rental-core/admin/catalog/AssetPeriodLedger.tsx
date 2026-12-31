@@ -21,7 +21,10 @@ import { PurchaseReturnLookup } from "./PurchaseReturnLookup";
 import { accountingGap, accountingMetrics as metrics, lotHandoverGaps } from "./asset-accounting-messages";
 import { itemKey, type periodLedgerSelection, type CostFilter } from "./asset-period-selection";
 const coverage = { incomplete: "回本依据不足", not_applicable: "不适用", uncovered: "尚未回本", covered: "已回本", uncovered_again: "回本后再次出现缺口" };
-export const periodOrigins = { order: "订单", work_order: "养护工单", receipt: "取得凭证", disposal: "实物处置", depreciation: "管理折旧", partner: "合作结算" };
+export const periodOrigins: Record<AssetPeriodEntry["source"], string> = {
+  order: "订单", work_order: "养护工单", receipt: "取得凭证", transport: "运输成本",
+  disposal: "实物处置", depreciation: "管理折旧", partner: "合作结算"
+};
 const costKey = (row: AssetCostReference) => [row.kind, row.id, row.revision, row.classification].join(":");
 type Metric = keyof AssetPeriodAmounts;
 

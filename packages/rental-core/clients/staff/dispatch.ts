@@ -5,6 +5,8 @@ import type { DispatchAssessment, DispatchAssignment, DispatchCancellation, Disp
   DispatchSource, DispatchCapabilities, DispatchCarrierQuery, DispatchCarrierQueryResult,
   DispatchRoutingQuery, DispatchRoutingQueryResult, DispatchCarrierCallbackLookup, DispatchCarrierCallbackResult } from "../../src/transport-dispatch";
 import type { RentalStaffClientPorts } from "./ports";
+import type { DispatchCostBasis, DispatchCostCommand, DispatchCostList, DispatchCostOriginal,
+  DispatchCostPage, DispatchCostReceipt, DispatchCostTask, DispatchCostView } from "../../src/transport-dispatch-costs";
 import type { DispatchReliefAssessment, DispatchReliefAssignment, DispatchReliefAcceptance, DispatchReliefCancellation,
   DispatchReliefCommand, DispatchReliefDecline, DispatchReliefPreview } from "../../src/transport-dispatch-relief";
 
@@ -14,6 +16,13 @@ export function createRentalStaffDispatchApi({ request }: RentalStaffClientPorts
   const write = (suffix: string, data: DispatchResourceCommand | DispatchAssignment | DispatchDecision | DispatchCancellation | DispatchExecution | DispatchIntake | DispatchReliefCommand) =>
     request<DispatchReceipt>(base + suffix, { method: "POST", data, idempotencyKey: data.operationId, replayAfterRefresh: false });
   return {
+    costBasis: (data: DispatchCostTask) => request<DispatchCostBasis>(base + "/costs/basis", { method: "POST", data }),
+    costs: (data: DispatchCostList) => request<DispatchCostPage>(base + "/costs/list", { method: "POST", data }),
+    cost: (id: string) => request<DispatchCostView>(base + "/costs/" + encodeURIComponent(id)),
+    costCommand: (data: DispatchCostCommand) => request<DispatchCostReceipt>(base + "/costs/commands",
+      { method: "POST", data, idempotencyKey: data.operationId, replayAfterRefresh: false }),
+    costOriginal: (data: DispatchCostOriginal) => request<DispatchCostReceipt>(base + "/costs/original",
+      { method: "POST", data, replayAfterRefresh: false }),
     reliefPreview: (data: DispatchReliefAssessment) => request<DispatchReliefPreview>(base + "/relief/preview", { method: "POST", data }),
     assignRelief: (data: DispatchReliefAssignment) => write("/relief/assign", data),
     acceptRelief: (data: DispatchReliefAcceptance) => write("/relief/accept", data),

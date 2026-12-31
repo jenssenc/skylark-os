@@ -104,7 +104,9 @@ export interface ForecastEvaluation {
   version: "rental-forecast-baseline-1"; sourceRunId: string; sourceInputSha256: string;
   cutoff: string; timeZone: string; horizonDays: number; maxValidatedHorizonDays: number;
   parameters: { granularity: "business_day"; trainingDays: 28; baselineDays: 7; weekdaySamples: 4;
-    maxOrigins: 35; minOriginsPerHorizon: 7; residualQuantile: 0.9; intervalGuarantee: "empirical_only" };
+    maxOrigins: 35; minOriginsPerHorizon: 7; residualQuantile: 0.9; intervalGuarantee: "empirical_only";
+    /** 缺省为旧件原样保留；新版训练不会将迟到原件所在日视作已知零值。 */
+    samplePolicy?: "complete_known_day_2" };
   /** 所有训练窗口与回测原点均在固定截止之前；候补和当前容量不加入订单序列。 */
   target: "observed_visible_booking_creation"; series: ForecastSeries[]; gaps: string[];
 }

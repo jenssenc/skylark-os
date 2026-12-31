@@ -41,6 +41,8 @@ import { RentalInsuranceApplication } from "./rental-insurance-application";
 import type { RentalInsuranceProvider } from "./rental-insurance-ports";
 
 export type * from "./transport-dispatch-adapters";
+export type * from "./rental-insurance-ports";
+export type * from "./insurance-claim-ports";
 
 type Transaction = Prisma.TransactionClient;
 type IntegrationInput = RentalIntegrationFoundationDependencies;
@@ -191,14 +193,16 @@ export function createRentalApplication(input: {
   const waitlist: WaitlistApplication = createWaitlistApplication({ database, primary, client, customers, integrations, foundation, authSource, secrets },
     industryEntitlement, workerAuthority);
   const cycles = new RecurringRentalApplication({ database, foundation, client, customers, primary },industryEntitlement);
-  const claims = new InspectionClaimsApplication({ database, foundation, entitlement: industryEntitlement });
   const claimMaterials = new InspectionClaimMaterialsApplication({ database, foundation, integrations, client, entitlement: industryEntitlement });
+  const claims = new InspectionClaimsApplication({ database, foundation, claimMaterials, entitlement: industryEntitlement }, participants.insurance);
   const insurance = new RentalInsuranceApplication({ database, foundation, entitlement: industryEntitlement }, participants.insurance);
   const preventiveServices = { database, foundation, primary, fileAccess: integrations.fileAccess, entitlement: industryEntitlement };
   const preventive = new PreventiveMaintenanceApplication(preventiveServices);
-  const forecast = new RentalForecastApplication({ database, primary, customers, foundation, preventive, preventiveServices }, industryEntitlement);
-  const dispatch = new TransportDispatchApplication({ database, authSource, foundation, clientAuth: client.auth, fileAccess: integrations.fileAccess,
-    entitlement: industryEntitlement, external: participants.dispatch });
+  const dispatchServices = { database, authSource, foundation, clientAuth: client.auth, fileAccess: integrations.fileAccess,
+    entitlement: industryEntitlement, external: participants.dispatch };
+  const dispatch = new TransportDispatchApplication(dispatchServices);
+  const forecast = new RentalForecastApplication({ database, primary, customers, foundation, preventive, preventiveServices,
+    dispatch, dispatchServices }, industryEntitlement);
   const workers = createRentalApplicationParticipants<Transaction>({ database, facts: foundation.coreFacts, ...primary,
     idempotent: foundation.idempotent, serviceCapacities: foundation.serviceCapacities,
     corporateSettlement: customers.corporateSettlement, payments: integrations.payments, scanWaitlist: waitlist.scan,

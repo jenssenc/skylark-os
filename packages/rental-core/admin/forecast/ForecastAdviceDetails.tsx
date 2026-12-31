@@ -1,23 +1,27 @@
 /** 建议、准备与实际结果分别投影，金额只取原记录；原来源和原退出仍逐次核权。 */
 import { ActionButton, Alert, Button, ConfirmAction, RecordDetailStack, RecordDisclosure, RecordFacts } from "@rental-os/platform-admin/ui";
 import { useCorePageHost } from "@rental-os/platform-admin/core";
-import { resolveCorePageLocation } from "@rental-os/core-contracts";
-import { formatRentalMoney, type ForecastAdvice, type ForecastAdviceReceipt } from "@rental-os/rental-core";
-import { assetExitLocation } from "../catalog/pages";
+import { corePageKey, resolveCorePageLocation } from "@rental-os/core-contracts";
+import { ACQUISITION_COST_VIEW, ASSET_TRANSFER_READ_CODES, PARTNER_VIEW, formatRentalMoney, type ForecastAdvice,
+  type ForecastAdvicePreparation, type ForecastAdviceReceipt } from "@rental-os/rental-core";
+import { assetExitLocation, RENTAL_CATALOG_PAGES } from "../catalog/pages";
 import { useUtilizationDuration } from "../catalog/UtilizationPanel";
 import { adviceActions, adviceKinds, adviceReadiness, adviceStates, useAdviceText } from "./advice-messages";
 import { ForecastExitPreparation } from "./ForecastExitPreparation";
-import { ForecastMaintenancePreparationForm } from "./ForecastMaintenancePreparationForm";
+import { ForecastMaintenancePreparationFacts, ForecastMaintenancePreparationForm } from "./ForecastMaintenancePreparationForm";
 import { ForecastSupplyPreparationForm } from "./ForecastSupplyPreparationForm";
-import { ForecastMarketingPreparationForm } from "./ForecastMarketingPreparationForm";
-import { PartnerAmount } from "../partners/PartnerTerms";
+import { ForecastTransferPreparationForm } from "./ForecastTransferPreparationForm";
+import { ForecastMarketingPreparationFacts, ForecastMarketingPreparationForm, forecastMarketingReadPermissions } from "./ForecastMarketingPreparationForm";
+import { PartnerAmount, PartnerTermsFacts } from "../partners/PartnerTerms";
 import { exitStates } from "../catalog/AssetExitDetails";
-import { rentalWorkOrderLocation } from "../work-orders/pages";
+import { RENTAL_WORK_ORDER_PAGES, rentalWorkOrderLocation } from "../work-orders/pages";
 import { WORK_ORDER_STATUS_LABELS } from "../work-orders/work-order-labels";
 import { partnerStatuses } from "../partners/partner-messages";
+import { PARTNER_PAGES } from "../partners/PartnerPage";
 import { marketingStatusLabels } from "../commercial/MarketingPlanEditor";
 import { RENTAL_COMMERCIAL_PAGES } from "../commercial/pages";
 import type { RentalOrderPageContext } from "../orders/page-context";
+import { RENTAL_ORDER_PAGES } from "../orders/pages";
 
 export function ForecastAdviceDetails({ value, context, scope, busy, canWrite, expired, historical = false, assertCurrent, command, openRun }: {
   value: ForecastAdvice; context: RentalOrderPageContext; scope: string; busy: boolean; canWrite: boolean; expired: boolean;
@@ -28,9 +32,28 @@ export function ForecastAdviceDetails({ value, context, scope, busy, canWrite, e
   const money = (n: unknown, currency: string | null) => typeof n === "number" && Number.isFinite(n) && currency
     ? formatRentalMoney(n, currency) : t("待核实");
   const { evidence, preparation, effect } = value;
+  const maintenance = preparation?.target.kind === "preventive.arrange" ? preparation.target : undefined;
+  const canReadWorkOrder = () => host.pages.has(corePageKey("rental", RENTAL_WORK_ORDER_PAGES.workOrderDetail.id))
+    && host.canAccess("rental", RENTAL_WORK_ORDER_PAGES.workOrderDetail.permissions);
+  const canReadControl = () => host.pages.has(corePageKey("rental", RENTAL_CATALOG_PAGES.controls.id))
+    && host.canAccess("rental", RENTAL_CATALOG_PAGES.controls.permissions);
+  const canReadTransportCost = () => context.getSession().hasPermission(ACQUISITION_COST_VIEW)
+    && host.pages.has(corePageKey("rental", RENTAL_ORDER_PAGES.dispatch.id))
+    && host.canAccess("rental", RENTAL_ORDER_PAGES.dispatch.permissions);
+  const costLink = (row: { costId: string; revision: number }, locationId: string) => canReadTransportCost()
+    ? <Button type="link" disabled={busy} onClick={() => {
+      assertCurrent();
+      if (!canReadTransportCost()) return;
+      host.navigate(resolveCorePageLocation(host.pages, { coreId: "rental", pageId: RENTAL_ORDER_PAGES.dispatch.id })
+        + "?" + new URLSearchParams({ tab: "costs", locationId, costId: row.costId, costRevision: String(row.revision) }));
+    }}>{t("核对原运输成本")}</Button> : null;
   const originalState = (status: string | null) => {
     if (!status) return t("待核实");
     if (preparation?.target.kind === "preventive.arrange") return t(WORK_ORDER_STATUS_LABELS[status]?.label ?? "待核实");
+    if (preparation?.target.kind === "asset_transfer.dispatch") {
+      const labels: Record<string, string> = { in_transit: "在途", received: "已签收", returned: "已返源" };
+      return t(labels[status] ?? "待核实");
+    }
     const labels: Record<string, string> = preparation?.target.kind === "marketing.save_draft" ? marketingStatusLabels
       : preparation?.target.kind === "partner.draft" ? partnerStatuses : exitStates;
     return t(Object.prototype.hasOwnProperty.call(labels, status) ? labels[status] : "待核实");
@@ -98,15 +121,29 @@ export function ForecastAdviceDetails({ value, context, scope, busy, canWrite, e
       { key: "quotes", label: t("原历史报价数"), value: number(evidence.pricing.historicalQuotes) },
       { key: "observed", label: t("营销历史观察时点（UTC）"), value: evidence.pricing.historyObservedAt }
     ]} />}
-    {evidence.transfer && <RecordFacts items={[
+    {evidence.transfer && <RecordDetailStack><RecordFacts items={[
       { key: "run", label: t("原比较运行编号"), value: <ActionButton label={t("查看原运行")} disabled={busy}
         onAction={() => openRun(evidence.transfer!.comparisonRunId)} /> },
       { key: "location", label: t("原对照地点"), value: evidence.transfer.locationId },
       { key: "cutoff", label: t("原对照来源截止（UTC）"), value: evidence.transfer.sourceAsOf },
       { key: "quantity", label: t("原对照可承诺数量"), value: number(evidence.transfer.availableQuantity) },
-      { key: "cost", label: t("原运输成本"), value: money(evidence.transfer.transportCost, evidence.transfer.transportCurrency) },
-      { key: "travel", label: t("原行驶时长（分钟）"), value: number(evidence.transfer.travelMinutes) }
-    ]} />}
+      { key: "cost", label: t("历史运输成本参考"), value: money(evidence.transfer.transportCost, evidence.transfer.transportCurrency) },
+      { key: "travel", label: t("历史运输耗时（分钟）"), value: number(evidence.transfer.travelMinutes) }
+    ]} />
+      {evidence.transfer.costBasis ? <RecordDisclosure title={t("历史同向同型号运输依据")}>
+        <RecordFacts items={[
+          { key: "id", label: t("原成本编号"), value: evidence.transfer.costBasis.costId, wide: true },
+          { key: "revision", label: t("原引用修订"), value: evidence.transfer.costBasis.revision },
+          { key: "transfer", label: t("原历史调拨编号"), value: evidence.transfer.costBasis.transferId, wide: true },
+          { key: "recorded", label: t("原成本登记时间（UTC）"), value: evidence.transfer.costBasis.recordedAt },
+          { key: "scope", label: t("参考范围"), value: t("已完成的同向同型号运输") },
+          { key: "payment", label: t("实际付款"), value: t("待核实") },
+          ...(canReadTransportCost() ? [{ key: "original", label: t("原件"),
+            value: costLink(evidence.transfer.costBasis, evidence.transfer.locationId) }] : [])
+        ]} />
+      </RecordDisclosure> : (evidence.transfer.transportCost !== null || evidence.transfer.travelMinutes !== null)
+        && <Alert type="warning" title={t("历史运输成本引用待核，请保留原运行与原金额核对。")} />}
+    </RecordDetailStack>}
     {!historical && command && <div>{value.actions.map(action => action === "observe" || !expired ? <ConfirmAction key={action} label={t(adviceActions[action])}
       disabled={busy || !canWrite} prompt={value.adviceId + " · " + value.revision + " · " + t(adviceActions[action])}
       onConfirm={async () => { assertCurrent(); await command(action); }} /> : null)}</div>}
@@ -118,6 +155,9 @@ export function ForecastAdviceDetails({ value, context, scope, busy, canWrite, e
         ...(preparation.target.kind !== "preventive.arrange" ? [{ key: "object", label: t("原对象编号"), value: preparation.target.objectId }] : []),
         { key: "operation", label: t("原操作号"), value: preparation.target.operationId, wide: true }
       ]} />
+      {historical && <RecordDisclosure title={t("原准备冻结条件")}><HistoricalPreparation
+        target={preparation.target} context={context} assertCurrent={assertCurrent} />
+      </RecordDisclosure>}
       {!historical && (preparation.target.kind === "asset_exit.propose"
         ? <ForecastExitPreparation key={preparation.preparationId} value={value} preparation={preparation} target={preparation.target}
           context={context} scope={scope} assertAdvice={assertCurrent} />
@@ -125,8 +165,11 @@ export function ForecastAdviceDetails({ value, context, scope, busy, canWrite, e
           preparation={preparation} target={preparation.target} context={context} scope={scope} assertAdvice={assertCurrent} />
           : preparation.target.kind === "partner.draft" ? <ForecastSupplyPreparationForm key={preparation.preparationId} value={value}
             preparation={preparation} target={preparation.target} context={context} scope={scope} assertAdvice={assertCurrent} />
-            : <ForecastMarketingPreparationForm key={preparation.preparationId} value={value} preparation={preparation}
-              target={preparation.target} context={context} scope={scope} assertAdvice={assertCurrent} />)}
+            : preparation.target.kind === "marketing.save_draft"
+              ? <ForecastMarketingPreparationForm key={preparation.preparationId} value={value} preparation={preparation}
+                target={preparation.target} context={context} scope={scope} assertAdvice={assertCurrent} />
+              : <ForecastTransferPreparationForm key={preparation.preparationId} value={value} preparation={preparation}
+                target={preparation.target} context={context} scope={scope} assertAdvice={assertCurrent} />)}
     </>}
     {effect && <>
       <Alert type={effect.state === "unknown" ? "warning" : "info"} title={t(effects[effect.state])}
@@ -144,16 +187,119 @@ export function ForecastAdviceDetails({ value, context, scope, busy, canWrite, e
         ...(effect.publishedVersion ? [{ key: "published", label: t("原已发布版本"), value: effect.publishedVersion }] : []),
         { key: "gaps", label: t("来源缺口"), value: effect.gaps.length ? effect.gaps.map(gap).join(" · ") : "—", wide: true }
       ]} />
+      {maintenance && <RecordDisclosure title={t("原养护管控实际结果")}>
+        <RecordFacts items={[
+          { key: "work", label: t("原工单编号"), value: effect.workOrderId ?? t("待核实"), wide: true },
+          { key: "control", label: t("原管控编号"), value: effect.controlId ?? t("待核实"), wide: true },
+          { key: "status", label: t("原管控状态"), value: effect.maintenanceControl
+            ? t({ active: "管控中", cancelled: "已取消", released: "已解除" }[effect.maintenanceControl.status])
+            : t("原记录未列管控观察") },
+          { key: "revision", label: t("原管控修订"), value: number(effect.maintenanceControl?.revision) },
+          { key: "updated", label: t("原管控更新时间（UTC）"), value: effect.maintenanceControl?.updatedAt ?? t("待核实") },
+          { key: "ended", label: t("原实际结束（UTC）"), value: effect.maintenanceControl?.endedAt ?? t("待核实") }
+        ]} />
+        <Alert type="info" title={t("工单完成、管控解除与当前可租容量分别核对。")} />
+        {effect.controlId && canReadControl() && <Button disabled={busy} onClick={() => {
+          assertCurrent();
+          if (!canReadControl()) return;
+          host.navigate(resolveCorePageLocation(host.pages, { coreId: "rental", pageId: RENTAL_CATALOG_PAGES.controls.id })
+            + "?" + new URLSearchParams({ assetId: maintenance.prefill.assetId, controlId: effect.controlId! }));
+        }}>{t("打开原管控")}</Button>}
+      </RecordDisclosure>}
+      {effect.transfer && <RecordDisclosure title={t("原调拨实际结果")}>
+        <RecordFacts items={[
+          { key: "asset", label: t("原对象编号"), value: effect.transfer.assetId, wide: true },
+          { key: "from", label: t("原调出地点"), value: effect.transfer.fromLocationId, wide: true },
+          { key: "to", label: t("原调入地点"), value: effect.transfer.toLocationId, wide: true },
+          { key: "dispatched", label: t("原实际调出（UTC）"), value: effect.transfer.dispatchedAt },
+          { key: "ended", label: t("原实际结束（UTC）"), value: effect.transfer.endedAt ?? t("待核实") }
+        ]} />
+        {effect.objectId && host.pages.has(corePageKey("rental", RENTAL_CATALOG_PAGES.transfers.id))
+          && host.canAccess("rental", RENTAL_CATALOG_PAGES.transfers.permissions) && <Button onClick={() => {
+            assertCurrent();
+            if (!host.canAccess("rental", RENTAL_CATALOG_PAGES.transfers.permissions)) return;
+            host.navigate(resolveCorePageLocation(host.pages, { coreId: "rental", pageId: RENTAL_CATALOG_PAGES.transfers.id })
+              + "?" + new URLSearchParams({ assetId: effect.transfer!.assetId, transferId: effect.objectId! }));
+          }}>{t("读取原调拨单")}</Button>}
+      </RecordDisclosure>}
+      {effect.transportCosts && <RecordDisclosure title={t("本次原运输成本观察")}>
+        <RecordFacts items={[
+          { key: "coverage", label: t("原成本覆盖"), value: t({ observed: "已核到已确认运输成本", partial: "仅核到部分运输成本",
+            not_observed: "本次运输成本待核", unavailable: "运输成本读取受限" }[effect.transportCosts.coverage]) },
+          { key: "payment", label: t("实际付款"), value: t("待核实") }
+        ]} />
+        {effect.transportCosts.records.map(row => <RecordFacts key={row.costId + "/" + row.revision} items={[
+          { key: "id", label: t("原成本编号"), value: row.costId, wide: true },
+          { key: "revision", label: t("原修订"), value: row.revision },
+          { key: "amount", label: t("原确认成本"), value: money(row.amount, row.currency) },
+          ...(effect.transfer && canReadTransportCost() ? [{
+            key: "source", label: t("原件"), value: costLink(row, effect.transfer.fromLocationId)
+          }] : [])
+        ]} />)}
+      </RecordDisclosure>}
       {preparation?.target.kind === "asset_exit.propose" && effect.objectId && effect.originalRevision !== null && effect.originalStatus !== null && <Button onClick={() => {
         assertCurrent(); host.navigate(resolveCorePageLocation(host.pages, assetExitLocation(effect.objectId!)));
       }}>{t("读取原退出单")}</Button>}
-      {effect.workOrderId && <Button onClick={() => {
-        assertCurrent(); host.navigate(resolveCorePageLocation(host.pages, rentalWorkOrderLocation(effect.workOrderId!)));
+      {effect.workOrderId && canReadWorkOrder() && <Button onClick={() => {
+        assertCurrent();
+        if (!canReadWorkOrder()) return;
+        host.navigate(resolveCorePageLocation(host.pages, rentalWorkOrderLocation(effect.workOrderId!)));
       }}>{t("打开原工单")}</Button>}
-      {preparation?.target.kind === "marketing.save_draft" && effect.objectId && <Button onClick={() => {
+      {!historical && preparation?.target.kind === "marketing.save_draft" && effect.objectId && <Button onClick={() => {
         assertCurrent(); host.navigate(resolveCorePageLocation(host.pages, { coreId: "rental", pageId: RENTAL_COMMERCIAL_PAGES.marketingPlanDetail.id,
           params: { planId: effect.objectId! } }));
       }}>{t("打开原营销方案")}</Button>}
     </>}
   </RecordDetailStack>;
+}
+
+function HistoricalPreparation({ target, context, assertCurrent }: {
+  target: ForecastAdvicePreparation["target"]; context: RentalOrderPageContext; assertCurrent(): void;
+}) {
+  const { t } = useAdviceText(), host = useCorePageHost();
+  const has = (code: string) => context.getSession().hasPermission(code);
+  switch (target.kind) {
+    case "asset_transfer.dispatch": {
+      if (!ASSET_TRANSFER_READ_CODES.some(has)) return <Alert type="warning" title={t("建议操作权限或原版本已变化。")} />;
+      return <RecordFacts items={[
+        { key: "asset", label: t("原对象编号"), value: target.prefill.assetId, wide: true },
+        { key: "from", label: t("原调出地点"), value: target.prefill.fromLocationId, wide: true },
+        { key: "to", label: t("原调入地点"), value: target.prefill.toLocationId, wide: true },
+        { key: "arrival", label: t("原预计到达（UTC）"), value: target.prefill.plannedArrivalAt ?? t("待核实") }
+      ]} />;
+    }
+    case "asset_exit.propose": return <RecordFacts items={[
+      { key: "kind", label: t("原对象类型"), value: t(target.prefill.target.kind === "asset" ? "单件资产" : "经营批次") },
+      { key: "id", label: t("原对象编号"), value: target.prefill.target.id, wide: true },
+      { key: "quantity", label: t("准备数量"), value: target.prefill.quantity }
+    ]} />;
+    case "preventive.arrange": return <ForecastMaintenancePreparationFacts fields={target.prefill} />;
+    case "partner.draft": {
+      const canRead = () => [PARTNER_VIEW, "rental-os:station:view"].every(has);
+      if (!canRead()) return <Alert type="warning" title={t("合作原件读取受限，请核对当前权限。")} />;
+      return <RecordDetailStack>
+        <RecordFacts items={[{ key: "revision", label: t("原修订"), value: target.prefill.expectedRevision }]} />
+        <PartnerTermsFacts terms={target.prefill.terms} />
+        <Button onClick={() => {
+          assertCurrent();
+          if (!canRead()) throw new Error(t("合作原件读取受限，请核对当前权限。"));
+          host.navigate(resolveCorePageLocation(host.pages, { coreId: "rental", pageId: PARTNER_PAGES.detail.id,
+            params: { agreementId: target.objectId } }));
+        }}>{t("打开原合作协议")}</Button>
+      </RecordDetailStack>;
+    }
+    case "marketing.save_draft": {
+      const canRead = () => forecastMarketingReadPermissions.some(has);
+      if (!canRead()) return <Alert type="warning" title={t("建议操作权限或原版本已变化。")} />;
+      return <RecordDetailStack>
+        <ForecastMarketingPreparationFacts target={target} />
+        <Button onClick={() => {
+          assertCurrent();
+          if (!canRead()) throw new Error(t("建议操作权限或原版本已变化。"));
+          host.navigate(resolveCorePageLocation(host.pages, { coreId: "rental", pageId: RENTAL_COMMERCIAL_PAGES.marketingPlanDetail.id,
+            params: { planId: target.objectId } }));
+        }}>{t("打开原营销方案")}</Button>
+      </RecordDetailStack>;
+    }
+  }
 }

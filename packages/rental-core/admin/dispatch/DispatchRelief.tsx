@@ -8,7 +8,7 @@ import { ActionButton, Alert, Button, Checkbox, Drawer, Form, FormSection, Input
 import { dispatchReliefPlan, dispatchReliefPreview, type DispatchReliefPlan, type DispatchReliefPreview,
   type DispatchResourceVersion, type DispatchRouteDetail } from "@rental-os/rental-core";
 import { DispatchEditor, type DispatchEditorProps, type DispatchFields } from "./DispatchEditor";
-import { DispatchLoad, DispatchOrder, DispatchTimeField, dispatchTime } from "./DispatchFacts";
+import { DispatchLoad, DispatchOrder, DispatchTimeField, dispatchManifestPortions, dispatchTime } from "./DispatchFacts";
 import { DispatchResources } from "./DispatchResources";
 import { resourceLabels } from "./messages";
 
@@ -16,6 +16,8 @@ export function DispatchReliefDetails({ route, plan, preview }: {
   route: DispatchRouteDetail; plan: DispatchReliefPlan; preview: DispatchReliefPreview;
 }) {
   const { t, locale } = useLocale(), { compact, toggle } = useCompactList();
+  const items = dispatchManifestPortions(route.plan, route.preview, preview.goods);
+  const goods = preview.goods.map((row, index) => ({ ...row, original: items?.[index] }));
   const at = (value: string) => dispatchTime(value, preview.timeZone, locale);
   const destination = (from: number) => {
     const index = from === 0 ? 0 : plan.stops.findIndex(row => row.stop === from) + 1;
@@ -39,12 +41,24 @@ export function DispatchReliefDetails({ route, plan, preview }: {
       { key: "minutes", label: t("接管装卸 / 返程 / 卸货（分钟）"), value: [plan.handlingMinutes, plan.returnMinutes, plan.unloadingMinutes].join(" / ") }
     ]} />
     <ListSection title={t("接管物品与数量")} extra={toggle}>
-      <Table dataSource={preview.goods} rowKey="allocationId" pagination={false} scroll={{ x: "max-content" }}
+      {!items && <Alert type="warning" title={t("接管物品与原冻结清单无法核对，请重新读取任务。")} />}
+      <Table dataSource={goods} rowKey={(row, index) => JSON.stringify([row.allocationId, index])} pagination={false} scroll={{ x: "max-content" }}
         compactRow={compact ? row => <RecordFacts items={[
           { key: "id", label: t("原分配编号"), value: row.allocationId, wide: true },
-          { key: "quantity", label: t("数量"), value: row.quantity }
+          { key: "order", label: t("原订单"), value: row.original ? <DispatchOrder id={row.original.orderId} /> : t("待核实"), wide: true },
+          { key: "line", label: t("原订单行"), value: row.original?.orderLineId ?? t("待核实"), wide: true },
+          { key: "model", label: t("型号编号"), value: row.original?.itemGroupId ?? t("待核实") },
+          { key: "asset", label: t("单件资产"), value: row.original ? row.original.assetId ?? "—" : t("待核实") },
+          { key: "quantity", label: t("数量"), value: row.quantity },
+          { key: "planned", label: t("本趟原计划数量"), value: row.original?.plannedQuantity ?? t("待核实") }
         ]} /> : undefined} columns={[
-          { title: t("原分配编号"), dataIndex: "allocationId" }, { title: t("数量"), dataIndex: "quantity" }
+          { title: t("原分配编号"), dataIndex: "allocationId" },
+          { title: t("原订单"), render: (_, row) => row.original ? <DispatchOrder id={row.original.orderId} /> : t("待核实") },
+          { title: t("原订单行"), render: (_, row) => row.original?.orderLineId ?? t("待核实") },
+          { title: t("型号编号"), render: (_, row) => row.original?.itemGroupId ?? t("待核实") },
+          { title: t("单件资产"), render: (_, row) => row.original ? row.original.assetId ?? "—" : t("待核实") },
+          { title: t("数量"), dataIndex: "quantity" },
+          { title: t("本趟原计划数量"), render: (_, row) => row.original?.plannedQuantity ?? t("待核实") }
         ]} />
       {!preview.goods.length && <p>{t("原救援安排清单无随车物品")}</p>}
     </ListSection>
@@ -116,7 +130,8 @@ export function DispatchReliefPlanner({ route, ...props }: DispatchEditorProps &
       const answer = await work.protect(() => work.api.reliefPreview({ routeId: route.routeId, expectedRevision: route.revision, plan }));
       const parsed = dispatchReliefPreview.safeParse(answer);
       if (!parsed.success || version !== generation.current || formSnapshotFingerprint(readPlan()) !== formSnapshotFingerprint(plan)
-        || parsed.data.sourceRevision !== route.revision || parsed.data.timeZone !== zone || parsed.data.startsAt !== plan.startsAt)
+        || parsed.data.sourceRevision !== route.revision || parsed.data.timeZone !== zone || parsed.data.startsAt !== plan.startsAt
+        || !dispatchManifestPortions(route.plan, route.preview, parsed.data.goods))
         throw new Error(t("救援依据已变化，请重新试排"));
       setVerified({ plan, preview: parsed.data });
     } finally { setReading(false); }

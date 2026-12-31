@@ -1,4 +1,4 @@
-/** 固定依据上的建议和采用准备。锁外读取原域、锁内只保存建议，不代办目标业务或重做未知动作。 */
+/** 固定依据上的建议和采用准备。锁外评估、锁内复核原修订并保存建议，不代办目标业务或重做未知动作。 */
 import { ConflictException, ForbiddenException } from "@nestjs/common";
 import { randomUUID } from "node:crypto";
 import { requestFingerprint as hash } from "./postgres-idempotency";
@@ -12,9 +12,13 @@ import { forecastId, forecastOperation, readForecastInput } from "./forecast-val
 import { adviceCommand, adviceGenerate, adviceList, adviceHistory, adviceObserve, advicePrepare } from "./forecast-advice-validation";
 import { ForecastAdviceStore, adviceClock, adviceConflict, type AdviceDocument } from "./postgres-forecast-advice";
 import { ForecastRuns } from "./postgres-forecast-runs";
-import { assessAdvice, assertAdviceTargetRead, currentAdviceTarget, observeAdviceTarget, isMaintenanceTarget, isSupplyTarget, isPricingTarget,
+import { assessAdvice, assertAdviceTargetRead, currentAdviceTarget, observeAdviceTarget, isMaintenanceTarget, isSupplyTarget, isPricingTarget, isTransferTarget,
   advicePreparationTarget, adviceTargetDeadline } from "./forecast-advice-targets";
 import { RENTAL_MARKETING_EDIT_PERMISSIONS } from "./marketing-plan";
+import { assertTransferPreparationIn, assertTransferCostVisibleIn } from "./forecast-advice-transfer";
+import { assertSupplyPreparationIn } from "./forecast-advice-supply";
+import { assertPricingPreparationIn } from "./forecast-advice-pricing";
+import { assertMaintenancePreparationIn } from "./forecast-advice-maintenance";
 import { exitAuthority } from "./asset-exit-policy";
 import { getRequestIdentity } from "@rental-os/platform-server/request-identity";
 import type { ForecastServices } from "./forecast-application";
@@ -23,6 +27,8 @@ import type { RentalIndustryEntitlement } from "./industry-entitlements";
 import type { Prisma } from "@prisma/client";
 const scopeHash=(actor:ForecastActor)=>hash([actor.tenantId,actor.workspaceId,actor.userId,actor.dataScope,
   actor.locations ? [...actor.locations].sort():null]);
+const currentAdviceState=(view:AdviceDocument["view"])=>view.state==="effective" && view.preparation
+  && view.effect && view.effect.state!=="effective" ? "prepared":view.state;
 
 export class ForecastAdviceApplication {
   private readonly store:ForecastAdviceStore;
@@ -30,14 +36,15 @@ export class ForecastAdviceApplication {
   constructor(private readonly services:ForecastServices,private readonly entitlement:RentalIndustryEntitlement<Prisma.TransactionClient>) {
     this.store=new ForecastAdviceStore(services);this.runs=new ForecastRuns(services);
   }
-  private async transaction<T>(actor:ForecastActor,work:(tx:Prisma.TransactionClient)=>Promise<T>) {
+  private async transaction<T>(actor:ForecastActor,work:(tx:Prisma.TransactionClient)=>Promise<T>,
+    isolationLevel:"RepeatableRead"|"ReadCommitted"="RepeatableRead") {
     return this.services.database.$transaction(async (tx:Prisma.TransactionClient)=>{
       await lockRentalBusinessTenant(tx,actor.tenantId);
       if (forecastActor().identityHash!==actor.identityHash) throw new ForbiddenException("建议办理身份已变化");
       const value=await work(tx);
       if (forecastActor().identityHash!==actor.identityHash) throw new ForbiddenException("建议办理范围已变化");
       return value;
-    },{isolationLevel:"RepeatableRead",timeout:20000});
+    },{isolationLevel,timeout:20000});
   }
   private permit(actor:ForecastActor,code:string) {
     if (!forecastAllows(actor,code)) throw new ForbiddenException("当前岗位没有该建议动作权限");
@@ -50,20 +57,26 @@ export class ForecastAdviceApplication {
   private async visible(tx:Prisma.TransactionClient,actor:ForecastActor,doc:AdviceDocument,cache=new Set<string>()) {
     if (actor.own && doc.ownerId!==actor.userId) throw new ForbiddenException("建议不在本人范围");
     assertForecastCurrent(actor,doc.view.locationId);
-    if (doc.target) await assertAdviceTargetRead(tx,this.services,actor,doc.target);
+    if (doc.target) await assertAdviceTargetRead(tx,this.services,actor,doc.target,cache);
+    // 缺件/排程尚不支持准备时也可能已列示运输参考成本，读取不能因 target 为空绕过原成本权限。
+    const cost=doc.view.evidence.transfer?.costBasis;
+    if (cost && (!doc.target || !isTransferTarget(doc.target))) await assertTransferCostVisibleIn(tx,this.services,actor,cost.costId,cache);
     for (const id of [doc.view.evidence.sourceRunId,doc.view.evidence.evaluationRunId,doc.view.parameters.comparisonRunId]) if (id && !cache.has(id)) {
       await this.runs.read(tx,actor,id);cache.add(id);
     }
   }
-  private project(actor:ForecastActor,doc:AdviceDocument,at:string):ForecastAdvice {
+  private project(actor:ForecastActor,doc:AdviceDocument,at:string,historical=false):ForecastAdvice {
     const v=doc.view,expired=Date.parse(at)>=Date.parse(v.expiresAt);
-    const state=expired && !["effective","ignored"].includes(v.state) ? "expired" as const:v.state;
+    // 旧件可能在后继取消/待核后仍留着 effective。只校正当前投影，原历史正文与摘要保持不变。
+    const currentState=historical ? v.state:currentAdviceState(v);
+    const state=expired && !["effective","ignored"].includes(currentState) ? "expired" as const:currentState;
     const actions:ForecastAdvice["actions"]=[];
     if (doc.ownerId===actor.userId) {
       actions.push("view");
       if (!v.preparation && state!=="ignored" && forecastAllows(actor,FORECAST_ADVISE)) actions.push("ignore");
       const targetCodes=doc.target && isMaintenanceTarget(doc.target)
         ? ["rental-core:preventive:arrange","rental-core:maintenance:manage","rental-core:asset:control:manage"]
+        : doc.target && isTransferTarget(doc.target) ? ["rental-core:asset:transfer:dispatch"]
         : doc.target && isSupplyTarget(doc.target) ? ["rental-core:partner:manage"] : doc.target && isPricingTarget(doc.target)
           ? [] : ["rental-core:asset:exit:manage"];
       if (!expired && !v.preparation && state!=="ignored" && v.readiness==="ready"
@@ -110,7 +123,7 @@ export class ForecastAdviceApplication {
       for (const row of page.rows) await this.visible(tx,actor,row.document,cache);
       return {rows:page.rows.map(row=>({receipt:row.receipt,
         // 历史条目展示原状态/时点；不显示可用于新动作的按钮，也不随今天时钟改成过期。
-        advice:{...this.project(actor,row.document,row.receipt.occurredAt),actions:[]}})),nextBeforeRevision:page.nextBeforeRevision};
+        advice:{...this.project(actor,row.document,row.receipt.occurredAt,true),actions:[]}})),nextBeforeRevision:page.nextBeforeRevision};
     });
   }
   private async originalIn(tx:Prisma.TransactionClient,actor:ForecastActor,operationId:string,request?:object) {
@@ -162,7 +175,7 @@ export class ForecastAdviceApplication {
         const doc=await this.editable(tx,actor,value),now=await adviceClock(tx);
         if (action==="ignore" && doc.view.preparation) throw new ConflictException("已准备的原动作只能按原号核对，不能以忽略清除");
         return {...doc,view:{...doc.view,revision:doc.view.revision+1,updatedAt:now,
-          state:action==="ignore" ? "ignored":doc.view.state==="generated" ? "viewed":doc.view.state}};
+          state:action==="ignore" ? "ignored":doc.view.state==="generated" ? "viewed":currentAdviceState(doc.view)}};
       });
     });
   }
@@ -188,24 +201,33 @@ export class ForecastAdviceApplication {
       const evaluationId=doc.view.evidence.evaluationRunId;
       const run=evaluationId ? await this.runs.read(tx,actor,evaluationId):undefined;
       if (run && run.algorithm!=="rental-forecast-baseline-1") throw adviceConflict();
-      return {doc,source,evaluation:run,at};
+      const comparisonId=doc.view.parameters.comparisonRunId;
+      const comparison=comparisonId ? await this.source(tx,actor,comparisonId):undefined;
+      return {doc,source,evaluation:run,comparison,at};
     });
     if (before.previous) return before.previous;
     const doc=before.doc;
     if (!doc?.target) throw adviceConflict();
     await currentAdviceTarget(this.services,actor,this.project(actor,doc,new Date().toISOString()),doc.target);
     const reassessed=await assessAdvice(this.services,actor,{...doc.view.parameters,operationId:value.operationId,
-      sourceRunId:doc.view.evidence.sourceRunId},before.source!,before.evaluation,before.at!);
+      sourceRunId:doc.view.evidence.sourceRunId},before.source!,before.evaluation,before.at!,before.comparison);
     const original=doc.view.evidence,currentEvidence=reassessed.evidence;
     if (reassessed.readiness!=="ready" || reassessed.targetHash!==doc.targetHash
       || original.currency!==currentEvidence.currency || original.contribution!==currentEvidence.contribution
       || original.residual!==currentEvidence.residual || original.idleQuantityMillis!==currentEvidence.idleQuantityMillis)
       throw new ConflictException("建议依赖的原需求、对象或业务依据已变化，请重新生成建议");
     return this.transaction(actor,tx=>this.store.record(tx,actor,request,async()=>{
-      const current=await this.editable(tx,actor,value),now=await adviceClock(tx);
+      const current=await this.editable(tx,actor,value);
       await enterForecast(tx,actor,current.view.locationId,this.entitlement);
-      if (current.view.preparation || Date.parse(now)>=Date.parse(current.view.expiresAt) || current.targetHash!==doc.targetHash) throw adviceConflict();
+      if (current.view.preparation || current.targetHash!==doc.targetHash) throw adviceConflict();
       const target=doc.target!;
+      if (isTransferTarget(target)) await assertTransferPreparationIn(tx,actor,target);
+      else if (isSupplyTarget(target)) await assertSupplyPreparationIn(tx,this.services,actor,target);
+      else if (isPricingTarget(target)) await assertPricingPreparationIn(tx,actor,target);
+      else if (isMaintenanceTarget(target)) await assertMaintenancePreparationIn(tx,this.services,actor,target);
+      // 等待原修订锁期间窗口也可能到期，不能用等待前的时钟签发准备。
+      const now=await adviceClock(tx);
+      if (Date.parse(now)>=Date.parse(current.view.expiresAt)) throw adviceConflict();
       const boundary=adviceTargetDeadline(target),expires=Math.min(Date.parse(current.view.expiresAt),Date.parse(now)+15*60000,
         boundary ? Date.parse(boundary):Infinity);
       if (!Number.isFinite(expires) || expires<=Date.parse(now)) throw new ConflictException("原准备的办理窗口已过，请重新核对原依据");
@@ -214,7 +236,7 @@ export class ForecastAdviceApplication {
         target:advicePreparationTarget(target,"fore_"+randomUUID())};
       return {...current,preparationIdentity:scopeHash(actor),
         view:{...current.view,revision:current.view.revision+1,updatedAt:now,state:"prepared",preparation}};
-    }));
+    }),isMaintenanceTarget(doc.target)?"ReadCommitted":"RepeatableRead");
   }
   async observe(input:ForecastAdviceObserveInput):Promise<ForecastAdviceReceipt> {
     const value=readForecastInput(adviceObserve,input),actor=forecastActor(),request={action:"observe" as const,input:value};
@@ -234,7 +256,8 @@ export class ForecastAdviceApplication {
       const current=await this.editable(tx,actor,value),now=await adviceClock(tx);
       if (current.preparationIdentity!==scopeHash(actor) || current.view.preparation?.preparationId!==value.preparationId) throw adviceConflict();
       return {...current,view:{...current.view,revision:current.view.revision+1,updatedAt:now,
-        state:effect.state==="effective"?"effective":current.view.state,effect}};
+        // 已准备的原号保持不变。后继取消或结果待核不能继续沿用先前的当前生效标签。
+        state:effect.state==="effective"?"effective":"prepared",effect}};
     }));
   }
 }
