@@ -2,7 +2,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { UnsavedChangesGuard } from "@rental-os/platform-admin/core";
 import { useLocale } from "@rental-os/platform-admin/locale";
-import { ActionButton, Alert, App, Checkbox, Drawer, Form, Input, ListSection, RecordFacts, SaveButton } from "@rental-os/platform-admin/ui";
+import { ActionButton, Alert, App, Checkbox, DataTableText, Drawer, Form, Input, ListSection, RecordFacts, SaveButton, Table, useCompactList } from "@rental-os/platform-admin/ui";
 import type { RentalCycleAgreement, RentalCycleReceipt, RentalCycleReschedulePreview } from "@rental-os/rental-core";
 import { currentCycleReschedule, cycleReschedulePreview } from "@rental-os/rental-core/clients/staff";
 import { cycleRescheduleTerm } from "../../clients/cycle-reschedule";
@@ -10,6 +10,51 @@ import { CyclePeriods, cycleTime, useCycleExpired } from "./CyclePlan";
 import { OrderMoney } from "./OrderDetailSummary";
 import { cycleId, type useCycleOperation } from "./useCycleOperation";
 import { useOrderEditor } from "./useOrderEditor";
+
+function IssuedAdjustments({ view, offer }: { view: RentalCycleAgreement; offer: RentalCycleReschedulePreview }) {
+  const { t, locale } = useLocale(), { compact, toggle } = useCompactList();
+  const at = (value: string) => cycleTime(value, view.plan.timeZone, locale) ?? t("待核实");
+  const money = (value: number | undefined) => value === undefined || !Number.isFinite(value) ? t("待核实") : <OrderMoney value={value} currency={offer.currency} />;
+  const range = (period: RentalCycleReschedulePreview["periods"][number] | null) => period === null
+    ? t("该版未排该期") : period ? at(period.startAt) + " — " + at(period.endAt) : t("待核实");
+  const rows = offer.issuedAdjustments;
+  if (!Array.isArray(rows)) return view.bills.length ? <Alert type="warning" title={t("本版未提供已出账期调整依据，请核对原账单。")} /> : null;
+  if (!rows.length) return null;
+  const facts = (row: typeof rows[number]) => <RecordFacts items={[
+    { key: "bill", label: t("账单编号"), value: row.billId, wide: true },
+    { key: "sequence", label: t("期次"), value: row.sequence },
+    { key: "revision", label: t("原出账修订"), value: row.issuedRevision },
+    { key: "issued", label: t("原出账金额"), value: money(view.bills.find(bill => bill.billId === row.billId)?.issuedAmount) },
+    { key: "current", label: t("本期当前金额"), value: money(view.bills.find(bill => bill.billId === row.billId)?.amount) },
+    { key: "before", label: t("改期前区间"), value: range(row.before), wide: true },
+    ...(row.before ? [
+      { key: "beforeDue", label: t("改前应付时点"), value: at(row.before.dueAt) },
+      { key: "beforeAmount", label: t("改前本期金额"), value: money(row.before.amount) }
+    ] : []),
+    { key: "after", label: t("改期后区间"), value: range(row.after), wide: true },
+    ...(row.after ? [
+      { key: "afterDue", label: t("改后应付时点"), value: at(row.after.dueAt) },
+      { key: "afterAmount", label: t("改后本期金额"), value: money(row.after.amount) }
+    ] : []),
+    { key: "difference", label: t("本次账期差额"), value: money(row.differenceAmount) },
+    ...(row.after === null ? [{ key: "stopped", label: t("本期停开"), value: t("原账单与收退记录保留"), wide: true }] : [])
+  ]} />;
+  return <ListSection title={t("已出账期逐期调整")} extra={toggle}>
+    <Alert type="info" title={t("逐期明细用于核对本次整单租金增减，原账单与收退记录保留。")} />
+    <Table rowKey="billId" dataSource={rows} pagination={{ pageSize: 12 }} scroll={{ x: "max-content" }}
+      compactRow={compact ? facts : undefined} columns={[
+        { title: t("账单编号"), render: (_, row) => <DataTableText primary={row.billId} secondary={t("期次") + " " + row.sequence} /> },
+        { title: t("原出账金额"), render: (_, row) => <DataTableText primary={money(view.bills.find(bill => bill.billId === row.billId)?.issuedAmount)}
+          secondary={t("原出账修订") + " " + row.issuedRevision} /> },
+        { title: t("本期当前金额"), render: (_, row) => money(view.bills.find(bill => bill.billId === row.billId)?.amount) },
+        { title: t("改期前区间"), render: (_, row) => <DataTableText primary={range(row.before)}
+          secondary={row.before ? <>{t("改前本期金额")} · {money(row.before.amount)} · {t("改前应付时点")} · {at(row.before.dueAt)}</> : undefined} /> },
+        { title: t("改期后区间"), render: (_, row) => <DataTableText primary={range(row.after)}
+          secondary={row.after ? <>{t("改后本期金额")} · {money(row.after.amount)} · {t("改后应付时点")} · {at(row.after.dueAt)}</> : row.after === null ? t("本期停开") : t("待核实")} /> },
+        { title: t("本次账期差额"), render: (_, row) => money(row.differenceAmount) }
+      ]} expandable={compact ? undefined : { expandedRowRender: facts }} />
+  </ListSection>;
+}
 
 function RescheduleFacts({ view, offer }: { view: RentalCycleAgreement; offer: RentalCycleReschedulePreview }) {
   const { t, locale } = useLocale(), at = (value: string) => cycleTime(value, view.plan.timeZone, locale) ?? t("待核实");
@@ -21,12 +66,13 @@ function RescheduleFacts({ view, offer }: { view: RentalCycleAgreement; offer: R
       { key: "old", label: t("改期前区间"), value: at(offer.originalStartAt) + " — " + at(offer.originalEndAt), wide: true },
       { key: "new", label: t("改期后区间"), value: at(offer.startAt) + " — " + at(offer.endAt), wide: true },
       { key: "expiry", label: t("本次确认截止"), value: at(offer.expiresAt) },
-      { key: "amount", label: t("改后应付"), value: money(offer.payableAmount) },
-      { key: "add", label: t("待补收差额"), value: money(offer.additionalAmount) },
-      { key: "refund", label: t("待核退差额"), value: money(offer.refundReviewAmount) }
+      { key: "amount", label: t("改期后租金"), value: money(offer.payableAmount) },
+      { key: "add", label: t("租金增加"), value: money(offer.additionalAmount) },
+      { key: "refund", label: t("租金核减"), value: money(offer.refundReviewAmount) }
     ]} />
+    <IssuedAdjustments view={view} offer={offer} />
     <CyclePeriods title={t("本次改期账期")} plan={{ ...offer, timeZone: view.plan.timeZone }} />
-    <Alert type="info" title={t("差额不是到账或退款凭证；库存须本人确认时重新核定。")} />
+    <Alert type="info" title={t("实际待收、超收和可退金额请沿原订单当前余额核对。库存须本人确认时重新核定。")} />
   </>;
 }
 
@@ -71,8 +117,11 @@ export function CycleRescheduleEditor({ view, operation, current, onClose, onCom
         || values.quoteId?.trim() !== offer.quoteId || !cycleReschedulePreview(view, offer)) throw new Error(t("请重新核对原件、未过期报价和改期原因"));
       const latest = await operation.protect(() => operation.api.detail(view.agreementId));
       if (!current() || latest.agreementId !== view.agreementId || latest.revision !== view.revision || latest.planHash !== view.planHash
-        || latest.orderId !== view.orderId || JSON.stringify(latest.plan) !== JSON.stringify(view.plan) || !cycleReschedulePreview(latest, offer))
+        || latest.orderId !== view.orderId || JSON.stringify(latest.plan) !== JSON.stringify(view.plan)
+        || JSON.stringify(latest.bills) !== JSON.stringify(view.bills) || !cycleReschedulePreview(latest, offer)) {
+        setOffer(undefined); form.setFieldValue("confirmed", false);
         throw new Error(t("原协议或报价已变化，请重新读取并试算"));
+      }
       const version = { agreementId: view.agreementId, revision: view.revision, planHash: view.planHash, operationId: crypto.randomUUID() };
       const result = await operation.run({ reference: { ...version, action: "reschedule_prepare", orderId: view.orderId!, quoteId: offer.quoteId, sourceHash: offer.sourceHash },
         check: () => { if (!current() || !cycleReschedulePreview(view, offer)) throw new Error(t("原协议或报价已变化，请重新读取并试算")); },
@@ -116,7 +165,7 @@ export function CycleRescheduleEditor({ view, operation, current, onClose, onCom
       {offer && <RescheduleFacts view={view} offer={offer} />}
       {expired && <Alert type="warning" title={t("改期提案已过期或原件待核，请重新读取。")} />}
       <Form.Item name="confirmed" valuePropName="checked" rules={[{ validator: async (_, value) => { if (value !== true) throw new Error(t("请确认本次办理")); } }]}>
-        <Checkbox disabled={disabled || !offer || expired}>{t("已核对区间、期次、金额与原因；仍须客户本人确认")}</Checkbox>
+        <Checkbox disabled={disabled || !offer || expired}>{t("已核对区间、逐期调整、金额与原因，仍须客户本人确认")}</Checkbox>
       </Form.Item>
     </Form>
   </Drawer>;

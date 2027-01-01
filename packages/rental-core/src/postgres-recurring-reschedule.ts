@@ -7,6 +7,7 @@ import { requestFingerprint as hash } from "./postgres-idempotency";
 import { cycleClock, cycleQuote, frozenCycleQuote, type CycleTx, type CycleScope } from "./postgres-recurring-source";
 import { cycleConflict, cycleKey, type AgreementRow, type CycleStore } from "./postgres-recurring-rental";
 import { cycleInputs } from "./recurring-rental-validation";
+import { cycleBillAdjustments, cycleBillProjection, readCycleIssues } from "./postgres-recurring-bill-adjustments";
 import type { CycleActor } from "./recurring-rental-access";
 import type { RentalQuoteSnapshotV1, RescheduleRentalOrderChangeRequest } from "./contracts";
 import type { RentalCyclePlan, RentalCycleReceipt, RentalCycleReschedule, RentalCycleReschedulePreview,
@@ -52,6 +53,7 @@ export async function readCycleReschedules(tx:Pick<CycleTx,"$queryRaw">,actor:Cy
   let plan=row.plan, payable=plan.payable, expectedStart=plan.startAt, expectedEnd=plan.endAt;
   const originalQuote=revisions.length ? await findQuote(row.quoteId) : undefined;
   if (revisions.length && !originalQuote) throw cycleConflict();
+  const issues=revisions.length ? await readCycleIssues(tx,actor,row,through) : undefined;
   const proposals=new Map<string,CycleRescheduleProposal>(), reschedules:RentalCycleReschedule[]=[], timeline=new Map<number,number>();
   for (const revision of revisions) {
     const evidence=revision.evidence as Record<string,unknown>, receipt=revision.receipt as RentalCycleReceipt;
@@ -83,6 +85,10 @@ export async function readCycleReschedules(tx:Pick<CycleTx,"$queryRaw">,actor:Cy
       const quoted=await findQuote(preview.quoteId);
       const quote=frozenCycleQuote(actor,termsFor(row,preview.quoteId),quoted,proposed);
       if (!quoted || pricingBasis(quoted)!==pricingBasis(originalQuote!)) throw cycleConflict();
+      // 同毫秒出账与改期按协议原修订排序。后开的单据不进入早先的提案或其签名。
+      const adjustments=cycleBillAdjustments(issues!,row.plan,reschedules,plan,quote.plan,preview.revision);
+      if (adjustments ? !preview.issuedAdjustments || hash(preview.issuedAdjustments)!==hash(adjustments)
+        : preview.issuedAdjustments!==undefined) throw cycleConflict();
       if (preview.expiresAt!==undefined && preview.expiresAt!==expiresAt(proposed))throw cycleConflict();
       if (quote.quoteHash!==quoteHash || hash(quote.plan)!==hash(proposed) || quote.customerId!==row.customerId
         || hash(quote.places)!==hash(row.places)) throw cycleConflict();
@@ -129,9 +135,7 @@ export async function readCycleReschedules(tx:Pick<CycleTx,"$queryRaw">,actor:Cy
         AND c.diff=CAST(${JSON.stringify({quoteId:proposal.preview.quoteId,sourceHash:proposal.preview.sourceHash,
           agreementId:row.id,proposalId:proposal.proposalId,differenceAmount:proposal.preview.differenceAmount,
           funding:"unchanged",originalQuoteId:row.quoteId})} AS JSONB)
-        AND q."consumedOrderId"=c."orderId" AND q."consumedAt"=c."appliedAt"
-        AND NOT EXISTS (SELECT 1 FROM rental_cycle_bills b WHERE b."tenantId"=c."tenantId" AND b."workspaceId"=c."workspaceId"
-          AND b."agreementId"=${row.id} AND b."issuedAt"<=c."appliedAt")`);
+        AND q."consumedOrderId"=c."orderId" AND q."consumedAt"=c."appliedAt"`);
     if (!native?.valid) throw cycleConflict();
     plan=proposal.plan; payable=plan.payable; expectedStart=plan.startAt; expectedEnd=plan.endAt;
     reschedules.push({...proposal.preview,expiresAt:expiresAt(proposal.plan),proposalId:proposal.proposalId,changeId:receipt.changeId,appliedAt:receipt.occurredAt,appliedRevision:revision.revision});
@@ -139,6 +143,7 @@ export async function readCycleReschedules(tx:Pick<CycleTx,"$queryRaw">,actor:Cy
   // 逐笔穷尽已生效改期，拒绝/未生效记录不进入计价链；孤儿已生效原件仍须拒绝。
   // 历史收据仅核其原序号以前；当前视图须逐笔穷尽。
   const last=reschedules.at(-1);
+  if (issues && through===row.revision) for (const bill of issues) cycleBillProjection(bill,last,true);
   if (row.orderId && (through===row.revision || last)) {
     const native=await tx.$queryRaw<Array<{id:string;status:string}>>(sql`SELECT c.id,c.status FROM rental_order_changes c
       WHERE c."tenantId"=${tenantId} AND c."workspaceId"=${workspaceId} AND c."orderId"=${row.orderId} AND c.type='reschedule' AND c.status='applied'
@@ -158,7 +163,7 @@ export async function readCycleReschedules(tx:Pick<CycleTx,"$queryRaw">,actor:Cy
     if (orphan) throw cycleConflict();
   }
   const latest=[...proposals.values()].at(-1);
-  return {plan,payable,reschedules,timeline,proposals,
+  return {plan,payable,reschedules,timeline,proposals,issues,
     proposal:latest?.revision===through ? {proposalId:latest.proposalId,preparedRevision:latest.revision,preparedAt:latest.occurredAt,
       reason:latest.input.reason,preview:{...latest.preview,expiresAt:expiresAt(latest.plan)}} : undefined};
 }
@@ -169,9 +174,6 @@ export async function prepareCycleReschedule(tx:CycleTx,store:CycleStore,actor:C
   const {tenantId,workspaceId}=actor, sources=store.access.sources;
   const order=await sources.primary.core.lockOrderForUpdate(tenantId,row.orderId,tx);
   if (!await store.orderBound(tx,actor,row)) throw cycleConflict();
-  const [{count}]=await tx.$queryRaw<Array<{count:bigint}>>(sql`SELECT count(*) AS count FROM rental_cycle_bills
-    WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND "agreementId"=${row.id}`);
-  if (Number(count)!==0) throw new ConflictException("本期已出账或已有收款分配，须保留原账，不能整体改写租期");
   const history=await cycleReschedules(tx,store,actor,row);
   if (query.revision===row.revision && history.timeline.size>364) throw new ConflictException("改期原修订已达协议上限，须核对后续协议");
   if (order.startAt!==history.plan.startAt || (order.effectiveEndAt??order.endAt)!==history.plan.endAt
@@ -188,10 +190,14 @@ export async function prepareCycleReschedule(tx:CycleTx,store:CycleStore,actor:C
   const at=await cycleClock(tx);
   if (Date.parse(next.plan.expiresAt)<=at.getTime() || Date.parse(next.plan.startAt)<=at.getTime()) throw cycleConflict();
   const difference=roundMoney(next.plan.payable-history.plan.payable);
+  const issues=history.issues ?? await readCycleIssues(tx,actor,row,row.revision);
+  if (!history.issues) for (const bill of issues) cycleBillProjection(bill,undefined,true);
+  const issuedAdjustments=cycleBillAdjustments(issues,row.plan,history.reschedules,history.plan,next.plan,query.revision);
   const basis:Omit<RentalCycleReschedulePreview,"sourceHash">={...query,orderId:row.orderId,expectedUpdatedAt:order.updatedAt,
     originalStartAt:history.plan.startAt,originalEndAt:history.plan.endAt,startAt:next.plan.startAt,endAt:next.plan.endAt,expiresAt:expiresAt(next.plan),
     currency:next.plan.currency,payableAmount:next.plan.payable,differenceAmount:difference,additionalAmount:Math.max(0,difference),
-    refundReviewAmount:Math.max(0,-difference),periods:next.plan.periods,inventory:"recheck_on_confirm"};
+    refundReviewAmount:Math.max(0,-difference),periods:next.plan.periods,inventory:"recheck_on_confirm",
+    ...(issuedAdjustments?{issuedAdjustments}:{})};
   return {preview:{...basis,sourceHash:sourceHash(basis,next.quoteHash,next.plan)},plan:next.plan,quoteHash:next.quoteHash,quote};
 }
 

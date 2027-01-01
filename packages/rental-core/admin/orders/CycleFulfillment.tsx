@@ -19,6 +19,7 @@ type Props = { view: RentalCycleAgreement; progress: RentalCycleProgress; financ
 export function CycleFulfillment({ view, progress, financial }: Props) {
   const { t, locale } = useLocale();
   const { handovers, changes, periods, usage, originalServices } = progress;
+  const handoversComplete = progress.changesComplete && handovers.evidenceComplete;
   const final = financial ? view.settlement?.closeout : undefined;
   const checks = final?.checks;
   const early = final?.earlyReturn;
@@ -59,14 +60,14 @@ export function CycleFulfillment({ view, progress, financial }: Props) {
         ]} />
         <p>{t("费用核减只调整应付，已退金额请查原退款记录。")}</p>
       </>}
-      {(!progress.changesComplete || !handovers.evidenceComplete) && <Alert type="warning"
+      {!handoversComplete && <Alert type="warning"
         title={t("交接或变更记录不完整，请回原单核对待归还数量。")} />}
       <RecordDisclosure title={t("实际交接明细")}>
         {!handovers.pickups.length && !handovers.returns.length && !handovers.warehouseReceipts.length && !handovers.consumptions?.length
           && <p>{t("本次没有可核的交接明细。")}</p>}
         <RecordFacts items={[
           ...handovers.pickups.map((row, i) => ({ key: "in" + i, label: t("领取") + " · " + at(row.pickedUpAt), wide: true,
-            value: [row.orderLineId, qty(row.itemGroupId, row.quantity), t("待归还数量") + " " + (row.pendingReturnQuantity ?? missing)].join(" · ") })),
+            value: [row.orderLineId, qty(row.itemGroupId, row.quantity), t("待归还数量") + " " + (handoversComplete ? row.pendingReturnQuantity ?? missing : missing)].join(" · ") })),
           ...(handovers.consumptions ?? []).map((row, i) => ({ key: "used" + i, label: t("已耗用"), wide: true,
             value: row.orderLineId + " · " + qty(row.itemGroupId, row.quantity) })),
           ...handovers.returns.map((row, i) => ({ key: "out" + i, label: t("归还") + " · " + at(row.returnedAt), wide: true,

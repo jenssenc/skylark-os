@@ -14,6 +14,7 @@ import type { RentalEnterpriseCycleBillPage, RentalEnterpriseCycleBillQuery } fr
 import type { RentalCycleBillPage, RentalStaffCycleBillQuery, RentalCycleCorrectInput } from "./recurring-rental";
 import { prepareCycleRenewal } from "./postgres-recurring-renewal";
 import { prepareCycleReschedule, applyCycleReschedule, cycleRescheduleProposalId } from "./postgres-recurring-reschedule";
+import { applyCycleBillSchedule, cycleBillProjection } from "./postgres-recurring-bill-adjustments";
 import type { RentalCycleRescheduleQuery, RentalCycleReschedulePrepareInput, RentalCycleRescheduleInput } from "./recurring-rental";
 import { cycleIssueState, cycleProgress } from "./postgres-recurring-progress";
 import type { RentalCycleRenewalInput, RentalCycleRenewalQuery } from "./recurring-rental";
@@ -24,6 +25,7 @@ import { CYCLE_BILL, CYCLE_CONTACT, CYCLE_MANAGE, CYCLE_RECONCILE, type RentalCy
   type RentalCycleDraftInput, type RentalCycleIssueInput, type RentalCycleListQuery, type RentalCycleOriginal,
   type RentalCyclePage, type RentalCycleReceipt, type RentalCycleTerms, type RentalCycleWithdrawInput } from "./recurring-rental";
 
+// 改期后的应付日同时用于筛选、排序与游标。整期冲回保留旧日期供原账检索，绝不产生催收。
 function billWindow({after,dueFrom,dueBefore}:RentalEnterpriseCycleBillQuery | RentalStaffCycleBillQuery) {
   return sql`${dueFrom?sql`AND b."dueAt">=${postgresUtc(new Date(dueFrom))}`:sql``}
     ${dueBefore?sql`AND b."dueAt"<${postgresUtc(new Date(dueBefore))}`:sql``}
@@ -99,7 +101,7 @@ export class RecurringRentalApplication {
           ${billWindow(input)}
         ORDER BY b."dueAt",b.id LIMIT ${limit+1}`);
       const checked=new Map<string,{agreement:AgreementRow;state:CycleBilling}>();
-      const headers=new Map<string,{agreement:AgreementRow;bills:RentalCycleAgreement["bills"]}>();
+      const headers=new Map<string,{agreement:AgreementRow} & Awaited<ReturnType<typeof cycleStatementHeaders>>>();
       const page:RentalCycleBillPage={observedAt:at.toISOString(),items:[]};
       const selected=candidates.slice(0,limit), corporate=new Map<string,AgreementRow>();
       for (const id of new Set(selected.map(k=>k.agreementId))) {
@@ -119,8 +121,8 @@ export class RecurringRentalApplication {
       for (const key of selected) {
         const entry=checked.get(key.agreementId);
         if (!entry) {
-          const {agreement,bills}=headers.get(key.agreementId)!;
-          const bill=bills[key.sequence-1], period=agreement.plan.periods[key.sequence-1];
+          const {agreement,bills,windows}=headers.get(key.agreementId)!;
+          const bill=bills[key.sequence-1], period=windows[key.sequence-1];
           if (!period || !bill || bill.billId!==key.billId || bill.dueAt!==key.dueAt.toISOString() || !agreement.orderId) throw cycleConflict();
           if (input.collection && input.collection!=="unknown" || input.overdue!==undefined) continue;
           const {allocations:_,...view}=bill;
@@ -381,7 +383,8 @@ export class RecurringRentalApplication {
       throw new ConflictException("续约整期收费必须单独确认，折算方式不得变更");
     const current=await cycleBilling(tx,this.store,actor,row,true);
     if (current.review && current.review!=="allocation_pending" || current.renewals.length>=366) throw cycleConflict();
-    return prepareCycleRenewal(tx,this.sources,actor,row,input,current.periods.length,this.entitlement);
+    if (current.issued.length>current.periods.length) throw new ConflictException("改期已冲回原账期，续约不能复用已开出的期号");
+    return prepareCycleRenewal(tx,this.sources,actor,{...row,plan:current.effectivePlan},input,current.periods.length,this.entitlement);
   }
   renewal(actor:CycleActor,input:RentalCycleRenewalQuery) {
     return this.access.run(actor,async tx=>(await this.prepareRenewal(tx,actor,input)).preview);
@@ -444,17 +447,18 @@ export class RecurringRentalApplication {
     return this.access.run(actor,async tx=>{
       const {row,prior}=await this.lockedAction(tx,actor,request);
       if (prior) return prior;
-      const {result,at}=await applyCycleReschedule(tx,this.store,actor,row,input);
+      const {result,at,proposal}=await applyCycleReschedule(tx,this.store,actor,row,input);
       return this.store.record(tx,actor,request,{state:"committed",action:"reschedule",operationId:input.operationId,
         agreementId:row.id,revision:row.revision+1,planHash:row.planHash,orderId:row.orderId!,proposalId:input.proposalId,
-        changeId:result.change.id,occurredAt:at.toISOString()},{input},async()=>{});
+        changeId:result.change.id,occurredAt:at.toISOString()},{input},
+      ()=>applyCycleBillSchedule(tx,actor,row,proposal.preview.issuedAdjustments));
     },false,true);
   }
   detail(actor: CycleActor, id: string): Promise<RentalCycleAgreement> {
     return this.access.run(actor,async tx => {
       const row = await this.store.get(tx,actor,id);
       if (row.status==="active" && row.plan.enterprisePayer && (actor.client || !cycleAllowed(actor,"rental-os:finance:view"))) {
-        const headers=await cycleStatementHeaders(tx,this.store,actor,row);
+        const {windows:_,...headers}=await cycleStatementHeaders(tx,this.store,actor,row);
         return {...cycleSummary(row),plan:row.plan,observedAt:(await cycleClock(tx)).toISOString(),confirmedAt:row.confirmedAt?.toISOString(),...headers};
       }
       const state = row.status==="active" ? await cycleBilling(tx,this.store,actor,row,false) : undefined;
@@ -477,8 +481,8 @@ export class RecurringRentalApplication {
       view.bills=state.issued.map(b=>{
         const bill=cycleBillView(state,b,at,mayContact);
         if (financial) return bill;
-        const {billId,sequence,issuedAt,dueAt,amount,issuedAmount,termination}=bill;
-        return {billId,sequence,issuedAt,dueAt,amount,issuedAmount,termination,allocations:[],collected:null,refunded:null,unpaid:null,overdue:null,collection:"unknown" as const};
+        const {billId,sequence,issuedRevision,issuedAt,dueAt,amount,issuedAmount,termination}=bill;
+        return {billId,sequence,issuedRevision,issuedAt,dueAt,amount,issuedAmount,termination,allocations:[],collected:null,refunded:null,unpaid:null,overdue:null,collection:"unknown" as const};
       });
       if (financial) {
         view.settlement=cycleSettlement(state,view.bills,at);
@@ -545,7 +549,9 @@ export class RecurringRentalApplication {
       if (input.planHash!==row.planHash || input.revision>row.revision) throw cycleConflict();
       const state=await cycleBilling(tx,this.store,actor,row,true);
       const bill=state.issued.find(b=>b.id===input.billId);
-      if (!bill || bill.revision>input.revision || contactKey(state.orderId,bill)!==input.reminderId) throw cycleConflict();
+      if (!bill || bill.revision>input.revision) throw cycleConflict();
+      const original=cycleBillProjection(bill,state.reschedules.filter(r=>r.appliedRevision<=input.revision).at(-1),false);
+      if (original.stopped || contactKey(state.orderId,original)!==input.reminderId) throw cycleConflict();
       const at=await cycleClock(tx), current=cycleBillView(state,bill,at,true);
       const reason=input.revision!==row.revision?"revision_changed":current.collection==="settled"?"bill_settled":
         state.contacts.has(bill.id)?"already_contacted":undefined;
@@ -572,8 +578,8 @@ export class RecurringRentalApplication {
         || Date.parse(source.occurredAt)>at.getTime()) throw cycleConflict();
       const current=cycleBillView(state,bill,at);
       // 新核销不能将已停止的未来期变成已履行。原来已分配的款项仍允许沿同一原款核实实退。
-      if (source.kind!=="refund" && state.ending && (!state.closing || state.closing.cutoff>at
-        || state.feeReviewPending!==false || current.termination==="stopped")) throw cycleConflict();
+      if (source.kind!=="refund" && (bill.stopped || state.ending && (!state.closing || state.closing.cutoff>at
+        || state.feeReviewPending!==false || current.termination==="stopped"))) throw cycleConflict();
       if (current.allocations.some(a=>a.sourceId===source.sourceId) || current.collected===null || current.refunded===null)
         throw cycleConflict();
       const net=sumMoney([current.collected,current.corporateApplied ?? 0,-current.refunded]);

@@ -203,5 +203,5 @@ async function readRenewals(tx:CycleTx,store:CycleStore,actor:CycleActor,row:Agr
   }
   await verifyPaidRenewals(tx,actor,orderId,row.customerId,renewals);
   return {renewals,periods,payable,endAt,periodRates,effectivePlan:plan,reschedules:rescheduled.reschedules,
-    rescheduleProposal:rescheduled.proposal,rescheduleTimeline:rescheduled.timeline};
+    rescheduleProposal:rescheduled.proposal,rescheduleTimeline:rescheduled.timeline,issues:rescheduled.issues};
 }

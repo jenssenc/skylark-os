@@ -216,7 +216,7 @@ function AgreementDetails({ view, operation, current, disabled, open, reload }: 
         disabled={disabled || view.funding?.pending !== false || !!view.settlement?.pendingRenewal}
         onClick={() => open("correct")}>{t("追加账期更正")}</Button>}
       {view.status === "draft" && operation.allowed("withdraw") && <Button disabled={disabled} onClick={() => open("withdraw")}>{t("撤回协议草稿")}</Button>}
-      {view.status === "active" && view.orderId && !view.bills.length && (view.orderStatus === "reserved" || view.orderStatus === "ready_for_pickup")
+      {view.status === "active" && view.orderId && (view.orderStatus === "reserved" || view.orderStatus === "ready_for_pickup")
         && operation.allowed("reschedule_prepare") && <Button disabled={disabled} onClick={() => open("reschedule_prepare")}>{t("经办准备改期")}</Button>}
       {view.nextIssue && operation.allowed("issue") && <Button disabled={disabled} onClick={() => open("issue")}>{t("登记本期出账")} · {view.nextIssue}</Button>}
       {operation.allowed("allocate") && availableCycleSources(view).length > 0 && <Button disabled={disabled}
@@ -268,8 +268,9 @@ function AgreementDetails({ view, operation, current, disabled, open, reload }: 
           { key: "state", label: t("收款状态"), value: t(cycleCollections[row.collection]) },
           { key: "issue", label: t("出账时点"), value: at(row.issuedAt) },
           { key: "due", label: t("应付时点"), value: at(row.dueAt) },
-          { key: "amount", label: t("本期租金"), value: money(row.amount) },
-          ...(row.issuedAmount == null ? [] : [{ key: "issued", label: t("原出账金额"), value: money(row.issuedAmount) }]),
+          { key: "amount", label: t("本期当前金额"), value: money(row.amount) },
+          { key: "issued", label: t("原出账金额"), value: money(row.issuedAmount) },
+          ...(row.termination ? [{ key: "termination", label: t("本期履约"), value: t(row.termination === "stopped" ? "本期停开" : "期内结束，沿原单核费") }] : []),
           ...(row.collection === "excess" ? [{ key: "excess", label: t("本期超收"), value: money(row.excess ?? null) }] : []),
           ...(row.corporateApplied == null ? [] : [{ key: "corporate", label: t("本期企业净核销"), value: money(row.corporateApplied) }]),
           { key: "collected", label: t("本期已核收款"), value: money(row.collected) },
@@ -283,8 +284,8 @@ function AgreementDetails({ view, operation, current, disabled, open, reload }: 
           { title: t("收款状态"), render: (_, row) => t(cycleCollections[row.collection]) },
           { title: t("出账时点"), render: (_, row) => at(row.issuedAt) },
           { title: t("应付时点"), render: (_, row) => at(row.dueAt) },
-          { title: t("本期租金"), render: (_, row) => <DataTableText primary={money(row.amount)}
-            secondary={row.issuedAmount != null ? <>{t("原出账金额")} · {money(row.issuedAmount)}</> : undefined} /> },
+          { title: t("本期当前金额"), render: (_, row) => <DataTableText primary={money(row.amount)}
+            secondary={<>{t("原出账金额")} · {money(row.issuedAmount)}{row.termination && <> · {t(row.termination === "stopped" ? "本期停开" : "期内结束，沿原单核费")}</>}</>} /> },
           { title: t("本期已核收款"), render: (_, row) => <DataTableText primary={money(row.collected)}
             secondary={row.corporateApplied != null ? <>{t("本期企业净核销")} · {money(row.corporateApplied)}</> : undefined} /> },
           { title: t("本期已核退款"), render: (_, row) => money(row.refunded) },

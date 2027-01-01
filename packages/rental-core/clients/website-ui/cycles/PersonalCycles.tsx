@@ -66,7 +66,7 @@ function Agreements({ owner }: { owner: Owner }) {
         : "原操作已拒绝，门店未能确认该租期的供给，未建立订单。");
       return;
     }
-    if (failure instanceof AuthError && [401, 403].includes(failure.status)) clear();
+    if (failure instanceof AuthError && [401, 403, 404].includes(failure.status)) clear();
     setError(command.pending || failure instanceof Error && failure.message === "cycle_original"
       ? (en ? "Check the saved original operation before continuing." : "请先沿已保存的原操作号核对结果。")
       : failure instanceof AuthError ? failure.message : en ? "Unable to verify this agreement. Read it again." : "暂时无法核对周期协议，请重新读取。");
@@ -194,6 +194,7 @@ function Agreements({ owner }: { owner: Owner }) {
         if (!live()) return false;
         if (latest.agreementId !== original.agreementId || latest.revision !== original.revision || latest.planHash !== original.planHash
           || JSON.stringify(latest.plan) !== JSON.stringify(original.plan)
+          || JSON.stringify(latest.bills) !== JSON.stringify(original.bills)
           || JSON.stringify(currentCycleReschedule(latest)) !== JSON.stringify(proposal)) {
           clear(); update(n => n + 1);
           setError(en ? "The original proposal or deadline changed. Read and accept it again." : "原提案、租期或截止时间已变化，请重新读取并明确确认。");
@@ -226,9 +227,9 @@ function Agreements({ owner }: { owner: Owner }) {
       {reschedule && !expired && <section className="wait-item">
         <h3>{en ? "Confirm the original reschedule proposal" : "确认原改期提案"}</h3>
         <p>{reschedule.proposalId} · {en ? "Reason" : "原因"} · {reschedule.reason}</p>
-        <RescheduleTerms offer={reschedule.preview} zone={view.plan.timeZone} />
+        <RescheduleTerms offer={reschedule.preview} zone={view.plan.timeZone} bills={view.bills} />
         <label className="wait-check"><input type="checkbox" checked={accepted} disabled={disabled} onChange={event => setAccepted(event.target.checked)} />{en
-          ? "I accept these revised dates, period charges and the original agreement terms." : "我接受本次改期时段、周期费用及原协议条款。"}</label>
+          ? "I reviewed and accept the revised dates, adjustments to issued periods, charges and original agreement terms." : "我已核对并接受本次改期时段、已出账期逐期调整、费用及原协议条款。"}</label>
         {view.plan.terms.proration === "whole_period" && <label className="wait-check"><input type="checkbox" checked={wholePeriod} disabled={disabled}
           onChange={event => setWholePeriod(event.target.checked)} />{en ? "I accept whole-period charges for partial periods." : "我明确接受不足整期也按整期收费。"}</label>}
         {view.plan.enterprisePayer && <label className="wait-check"><input type="checkbox" checked={enterpriseAccepted} disabled={disabled}

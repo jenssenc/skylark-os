@@ -53,7 +53,7 @@ export function RenewalTerms({ offer, zone }: { offer: RentalCycleRenewalPreview
   </>;
 }
 
-export function RescheduleTerms({ offer, zone }: { offer: RentalCycleReschedulePreview; zone: string }) {
+export function RescheduleTerms({ offer, zone, bills }: { offer: RentalCycleReschedulePreview; zone: string; bills: RentalCycleAgreement["bills"] }) {
   const en = useSite().language === "en";
   const at = (value: string) => cycleDate(value, zone, en);
   const money = (value: number) => knownMoney(value, offer.currency) ?? (en ? "Amount unverified" : "金额待核实");
@@ -62,11 +62,41 @@ export function RescheduleTerms({ offer, zone }: { offer: RentalCycleRescheduleP
     <p>{en ? "Previous term" : "当前原租期"} · {at(offer.originalStartAt)} — {at(offer.originalEndAt)}</p>
     <p>{en ? "Requested term" : "申请改至"} · {at(offer.startAt)} — {at(offer.endAt)} · {zone}</p>
     <p>{en ? "Confirm before (server deadline)" : "确认截止（服务端）"} · {at(offer.expiresAt)}</p>
-    <p>{en ? "Revised rental payable" : "改期后租金应付"} · {money(offer.payableAmount)}</p>
-    <p>{en ? "Additional amount to collect" : "待补收差额"} · {money(offer.additionalAmount)}</p>
-    <p>{en ? "Reduction pending refund review" : "核减后待核退差额"} · {money(offer.refundReviewAmount)}</p>
-    <p role="status">{en ? "Inventory is checked again on confirmation. These differences are not receipts or completed refunds; check payments on the original order."
-      : "确认时仍会复核库存；差额不代表实收或退款完成，请回原订单核对资金。"}</p>
+    <p>{en ? "Rescheduled rent" : "改期后租金"} · {money(offer.payableAmount)}</p>
+    <p>{en ? "Rent increase" : "租金增加"} · {money(offer.additionalAmount)}</p>
+    <p>{en ? "Rent reduction" : "租金核减"} · {money(offer.refundReviewAmount)}</p>
+    <p role="status">{en ? "Check actual amounts due, overpayments and refundable amounts against the original order's current balance. Availability is checked again on confirmation."
+      : "实际待收、超收和可退金额请沿原订单当前余额核对。确认时仍须复核库存。"}</p>
+    {!Array.isArray(offer.issuedAdjustments) && !!bills.length && <p role="status">{en
+      ? "This version has no adjustment evidence for issued periods. Review the original bills." : "本版未提供已出账期调整依据，请核对原账单。"}</p>}
+    {offer.issuedAdjustments?.length ? <section>
+      <h4>{en ? "Adjustments to issued periods" : "已出账期逐期调整"}</h4>
+      <p>{en ? "Period details explain this reschedule's order-level rent change. Original bills, payments and refunds are retained."
+        : "逐期明细用于核对本次整单租金增减，原账单与收退记录保留。"}</p>
+      {offer.issuedAdjustments.map(row => <details key={row.billId} className="wait-item">
+        <summary>{en ? "Period" : "期次"} {row.sequence} · {en ? "Difference" : "本次账期差额"} · {money(row.differenceAmount)}</summary>
+        <p>{en ? "Bill ID / original bill revision" : "账单编号／原出账修订"} · {row.billId} · {row.issuedRevision}</p>
+        <p>{en ? "Originally billed" : "原出账金额"} · {knownMoney(bills.find(bill => bill.billId === row.billId)?.issuedAmount, offer.currency) ?? (en ? "Amount unverified" : "金额待核实")}</p>
+        <p>{en ? "Current period amount" : "本期当前金额"} · {knownMoney(bills.find(bill => bill.billId === row.billId)?.amount, offer.currency) ?? (en ? "Amount unverified" : "金额待核实")}</p>
+        <div className="wait-grid">
+          <div><h5>{en ? "Before rescheduling" : "改期前"}</h5>
+            {row.before === null ? <p>{en ? "This period is absent from this version's schedule." : "该版未排该期。"}</p> : row.before ? <>
+              <p>{at(row.before.startAt)} — {at(row.before.endAt)}</p>
+              <p>{en ? "Payment due" : "应付时点"} · {at(row.before.dueAt)}</p>
+              <p>{en ? "Period amount" : "本期金额"} · {money(row.before.amount)}</p>
+            </> : <p>{en ? "Pending verification" : "待核实"}</p>}
+          </div>
+          <div><h5>{en ? "After rescheduling" : "改期后"}</h5>
+            {row.after === null ? <p>{en ? "This period is absent from this version's schedule. Billing for this period stops and the original bill is retained."
+              : "该版未排该期，本期停开，原账单保留。"}</p> : row.after ? <>
+              <p>{at(row.after.startAt)} — {at(row.after.endAt)}</p>
+              <p>{en ? "Payment due" : "应付时点"} · {at(row.after.dueAt)}</p>
+              <p>{en ? "Period amount" : "本期金额"} · {money(row.after.amount)}</p>
+            </> : <p>{en ? "Pending verification" : "待核实"}</p>}
+          </div>
+        </div>
+      </details>)}
+    </section> : null}
     <Periods rows={offer.periods} currency={offer.currency} zone={zone} />
   </>;
 }
@@ -148,6 +178,14 @@ export function CycleDetails({ view }: { view: RentalCycleAgreement }) {
     <section className="wait-item"><h3>{en ? "Original period schedule" : "原账期计划"}</h3>
       <Periods rows={plan.periods} currency={view.currency} zone={plan.timeZone} />
     </section>
+    {view.status === "active" && !Array.isArray(view.reschedules) && <p role="status">{en
+      ? "Reschedule history needs verification. Review the original order." : "改期历史待核，请查看原订单。"}</p>}
+    {view.reschedules?.map(row => <details key={row.changeId} className="wait-item">
+      <summary>{en ? "Reschedule applied" : "原单已生效改期"} · {at(row.appliedAt)}</summary>
+      <p>{en ? "Change / proposal" : "原变更／原提案"} · {row.changeId} · {row.proposalId}</p>
+      <p>{en ? "Applied agreement revision" : "生效协议修订"} · {row.appliedRevision}</p>
+      <RescheduleTerms offer={row} zone={plan.timeZone} bills={view.bills} />
+    </details>)}
     {view.status === "active" && <section className="wait-item">
       <h3>{en ? "Renewal requests" : "续约申请"}</h3>
       {!view.renewals && <p>{en ? "Renewal history unverified. Check the original order." : "续约记录待核，请核对原订单。"}</p>}
@@ -197,7 +235,11 @@ export function CycleDetails({ view }: { view: RentalCycleAgreement }) {
         {pair(en ? "Bill ID" : "账单编号", row.billId)}
         {pair(en ? "Issued" : "出账时点", at(row.issuedAt))}
         {pair(en ? "Payment due" : "应付时点", at(row.dueAt))}
-        {row.issuedAmount != null && pair(en ? "Originally billed" : "原出账金额", money(row.issuedAmount))}
+        {pair(en ? "Current period amount" : "本期当前金额", money(row.amount))}
+        {pair(en ? "Originally billed" : "原出账金额", money(row.issuedAmount))}
+        {row.termination && pair(en ? "Period fulfillment" : "本期履约", row.termination === "stopped"
+          ? (en ? "Period stopped. Original bills, payments and refunds are retained." : "本期停开，原账单与收退记录保留。")
+          : (en ? "Ended during this period. Review charges on the original order." : "期内结束，沿原单核费。"))}
         {row.collection === "excess" && pair(en ? "Overpaid this period" : "本期超收", money(row.excess ?? null))}
         {row.corporateApplied != null && pair(en ? "Net corporate credit" : "本期企业净核销", money(row.corporateApplied))}
         {pair(en ? "Verified collections" : "本期已核收款", money(row.collected))}

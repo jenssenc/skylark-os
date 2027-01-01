@@ -40,7 +40,7 @@ const review=values("original_changed","original_cancelled","funding_pending","a
 const billFields={billId:id,sequence,issuedAt:at,dueAt:at,amount,collected:optionalAmount,
   refunded:optionalAmount,unpaid:optionalAmount,overdue:{...bool,nullable:true},collection};
 const termination=values("cut_short","stopped");
-const bill=obj({...billFields,termination,allocations:arrayOf(allocation),issuedAmount:amount,corporateApplied:amount,excess:amount,contactReminderId:planHash},[...Object.keys(billFields),"allocations"]);
+const bill=obj({...billFields,termination,allocations:arrayOf(allocation),issuedRevision:version.revision,issuedAmount:amount,corporateApplied:amount,excess:amount,contactReminderId:planHash},[...Object.keys(billFields),"allocations"]);
 const correction={changeId:id,appliedAt:at,originalRent:amount,revisedRent:amount,
   periods:arrayOf(obj({sequence,originalAmount:amount,amount,delta:{type:"number",multipleOf:0.01}}))};
 const contactFields={billId:id,reminderId:planHash,channel:values("phone","in_person"),outcome:values("reached","unanswered","disputed")};
@@ -96,9 +96,15 @@ const renewal=obj({...renewalPreview,extensionId:id,confirmedAt:at,effectiveAt:a
   [...Object.keys(renewalPreview),"extensionId","confirmedAt","status"]);
 const rescheduleQuery={...version,quoteId:id};
 const reschedulePreview={...rescheduleQuery,orderId:id,sourceHash:planHash,expectedUpdatedAt:at,originalStartAt:at,originalEndAt:at,
-  startAt:at,endAt:at,expiresAt:at,currency:text,payableAmount:amount,differenceAmount:delta,additionalAmount:amount,refundReviewAmount:amount,
+  startAt:at,endAt:at,expiresAt:at,currency:text,payableAmount:amount,differenceAmount:delta,
+  additionalAmount:{...amount,description:"本次改期增加的租金。实际待收沿原单核定。"},
+  refundReviewAmount:{...amount,description:"本次改期核减的租金。退款另核原单余额和实际收款。"},
   periods:arrayOf(period),inventory:values("recheck_on_confirm")};
-const reschedule=obj({...reschedulePreview,changeId:id,proposalId,appliedAt:at,appliedRevision:version.revision});
+const issuedAdjustments=arrayOf(obj({billId:id,sequence,issuedRevision:version.revision,
+  before:{...period,nullable:true},after:{...period,nullable:true},differenceAmount:delta}));
+const previewSchema=obj({...reschedulePreview,issuedAdjustments},Object.keys(reschedulePreview));
+const reschedule=obj({...reschedulePreview,issuedAdjustments,changeId:id,proposalId,appliedAt:at,appliedRevision:version.revision},
+  [...Object.keys(reschedulePreview),"changeId","proposalId","appliedAt","appliedRevision"]);
 const receipt=obj({...version,operationId,state:values("committed"),action:values("draft","withdraw","confirm","issue","allocate","renew","contact","correct","reschedule_prepare","reschedule"),changeId:id,proposalId,
   extensionId:id,extensionState:values("pending_payment","effective"),
   occurredAt:at,orderId:id,sequence,billId:id,allocationId:id},[...Object.keys(version),"operationId","state","action","occurredAt"]);
@@ -115,22 +121,23 @@ export const CYCLE_SCHEMAS: Record<string,SchemaObject> = {
   CycleEnterpriseBillPage:obj({corporateCustomerId:id,workspaceId:id,permissionRevision:text,observedAt:at,
     items:arrayOf(obj({...enterpriseBill,termination,corporateApplied:amount,issuedAmount:amount,excess:amount,review},Object.keys(enterpriseBill))),next:cursor},
     ["corporateCustomerId","workspaceId","permissionRevision","observedAt","items"]),
-  CycleBillPage:obj({observedAt:at,items:arrayOf(obj({...billItem,termination,issuedAmount:amount,corporateApplied:amount,excess:amount,review,contactReminderId:planHash},Object.keys(billItem))),next:cursor},["observedAt","items"]),
+  CycleBillPage:obj({observedAt:at,items:arrayOf(obj({...billItem,termination,issuedRevision:version.revision,issuedAmount:amount,corporateApplied:amount,excess:amount,review,contactReminderId:planHash},Object.keys(billItem))),next:cursor},["observedAt","items"]),
   CyclePage:obj({items:arrayOf(obj({...head,orderId:id},Object.keys(head))),total:count,page:positive,pageSize:positive}),
   CycleDetail:obj({...head,orderId:id,confirmedAt:at,plan,observedAt:at,orderStatus:text,bills:arrayOf(bill),nextIssue:sequence,renewals:arrayOf(renewal),
-    reschedules:arrayOf(reschedule),rescheduleProposal:obj({proposalId,preparedRevision:version.revision,preparedAt:at,reason:text,preview:obj(reschedulePreview)}),
+    reschedules:arrayOf(reschedule),rescheduleProposal:obj({proposalId,preparedRevision:version.revision,preparedAt:at,reason:text,preview:previewSchema}),
     review,progress,settlement,contacts:arrayOf(contact),reminders:arrayOf(reminder),
     correction:obj({...correction,revision:version.revision,recordedAt:at}),
     corrections:{...arrayOf(obj({...correction,revision:version.revision,recordedAt:at})),maxItems:51},
     pendingCorrection:obj({...correction,sourceHash:planHash}),
-    funding:obj({...funds,security,corporatePaid:amount,unallocatedCorporate:amount},Object.keys(funds)),
+    funding:obj({...funds,security,corporatePaid:amount,unallocatedCorporate:amount,
+      excess:{...optionalAmount,description:"当前原单超收，已计入未生效续约占款。与各期超收不能相加，退款另核。"}},Object.keys(funds)),
     sources:arrayOf(obj({sourceId:id,sourceHash:planHash,kind,occurredAt:at,amount,remaining:amount,
       reversedAt:at,paymentSourceId:id},["sourceId","sourceHash","kind","occurredAt","amount","remaining"]))},
     [...Object.keys(head),"plan","observedAt","bills"]),
   CycleDraft:obj({operationId,terms,planHash}),CycleWithdraw:obj({...command,reason:{...text,minLength:1,maxLength:500}}),
   CycleConfirm:obj({...command,acceptTerms:yes,acceptWholePeriod:yes,acceptEnterprisePayer:yes},[...Object.keys(command),"acceptTerms"]),
   CycleRenewalQuery:obj(renewalQuery),CycleRenewalPreview:obj(renewalPreview),
-  CycleRescheduleQuery:obj(rescheduleQuery),CycleReschedulePreview:obj(reschedulePreview),
+  CycleRescheduleQuery:obj(rescheduleQuery),CycleReschedulePreview:previewSchema,
   CycleReschedulePrepare:obj({...rescheduleQuery,operationId,sourceHash:planHash,reason:{...text,minLength:1,maxLength:500},operatorConfirmed:yes}),
   CycleReschedule:obj({...command,proposalId,sourceHash:planHash,acceptTerms:yes,acceptWholePeriod:yes,acceptEnterprisePayer:yes},
     [...Object.keys(command),"proposalId","sourceHash","acceptTerms"]),

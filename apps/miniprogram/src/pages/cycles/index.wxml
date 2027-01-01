@@ -23,6 +23,13 @@
       <view wx:if="{{detail.balance}}" class="card"><view class="subtitle">到期租金与收退明细</view><text selectable="true">{{detail.balance}}</text></view>
       <view class="card"><view class="subtitle">原周期账单</view><view wx:if="{{!detail.bills.length}}" class="note">本次未返回已出账记录。</view>
         <view wx:for="{{detail.bills}}" wx:key="key" class="entry"><view class="strong">{{item.title}}</view><text selectable="true">{{item.text}}</text></view></view>
+      <view wx:if="{{detail.rescheduleHistoryNote || detail.reschedules.length}}" class="card"><view class="subtitle">原改期记录</view>
+        <view wx:if="{{detail.rescheduleHistoryNote}}" class="note">{{detail.rescheduleHistoryNote}}</view>
+        <view wx:for="{{detail.reschedules}}" wx:key="id" class="entry">
+          <view class="strong">{{item.title}}</view><text selectable="true">{{item.evidence}}</text><text selectable="true">{{item.facts}}</text>
+          <view wx:for="{{item.periods}}" wx:for-item="period" wx:key="key" class="entry"><view>{{period.title}}</view><text selectable="true">{{period.text}}</text></view>
+        </view>
+      </view>
       <view wx:if="{{detail.renewalNote || detail.renewals.length}}" class="card"><view class="subtitle">续约申请</view>
         <view wx:if="{{detail.renewalNote}}" class="note">{{detail.renewalNote}}</view>
         <view wx:for="{{detail.renewals}}" wx:key="id" class="entry">
@@ -36,7 +43,7 @@
       <view wx:if="{{canReschedule && reschedule}}" class="card"><view class="subtitle">核对并接受改期</view>
         <text selectable="true">{{reschedule.facts}}</text>
         <view wx:for="{{reschedule.periods}}" wx:key="key" class="entry"><view class="strong">{{item.title}}</view><text selectable="true">{{item.text}}</text></view>
-        <checkbox-group bindchange="onAccept"><label class="check"><checkbox value="terms" checked="{{accepted}}" disabled="{{busy || pending}}" />我接受本次新取还时间、金额与原协议条款</label>
+        <checkbox-group bindchange="onAccept"><label class="check"><checkbox value="terms" checked="{{accepted}}" disabled="{{busy || pending}}" />我已核对并接受新取还时间、已出账期逐期调整、金额与原协议条款</label>
           <label wx:if="{{detail.enterprisePayer}}" class="check"><checkbox value="enterprise" checked="{{acceptedEnterprise}}" disabled="{{busy || pending}}" />我确认仍由以下企业签约并付款 · {{detail.enterprisePayer}}</label>
           <label wx:if="{{wholePeriod}}" class="check"><checkbox value="whole" checked="{{acceptedWhole}}" disabled="{{busy || pending}}" />我明确接受不足整期也按整期收费</label></checkbox-group>
         <button class="btn btn--primary" loading="{{busy}}" disabled="{{busy || pending || !accepted || wholePeriod && !acceptedWhole || detail.enterprisePayer && !acceptedEnterprise}}" bindtap="onReschedule">确认本次改期</button>

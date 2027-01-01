@@ -20,6 +20,7 @@ import { cycleClock, cycleConflict, cycleQuote, type CycleTx } from "./postgres-
 import { cycleChangeFacts, keepsCycleRent } from "./postgres-recurring-progress";
 import { cycleRenewals } from "./postgres-recurring-renewal";
 import { cycleReschedules } from "./postgres-recurring-reschedule";
+import { cycleBillProjection, readCycleIssues } from "./postgres-recurring-bill-adjustments";
 import { cycleCorrection, type CycleReturnCredit } from "./postgres-recurring-correction";
 import type { RentalCycleAgreement, RentalCycleAllocation, RentalCycleBill, RentalCycleCashSource, RentalCycleContact, RentalCycleReminder, RentalCycleSettlement, RentalCyclePlan, RentalCycleReschedule } from "./recurring-rental";
 
@@ -28,9 +29,13 @@ interface EntryProof {
   revision:number; audience:string; actorId:string; operationKey:string; operationId:string;
   requestHash:string; evidence:Record<string,unknown>; valid:boolean;
 }
-interface Issued extends EntryProof {
-  id:string; sequence:number; startAt:Date; endAt:Date; issuedAt:Date; dueAt:Date;
-  amount:string; currency:string;
+type Issued=ReturnType<typeof cycleBillProjection>;
+function scheduledAmount(bill:Issued,periods:RentalCyclePlan["periods"]) {
+  const period=periods[bill.sequence-1];
+  if (bill.stopped && !period) return 0;
+  if (!period || bill.stopped || period.sequence!==bill.sequence || period.startAt!==bill.startAt.toISOString()
+    || period.endAt!==bill.endAt.toISOString() || period.dueAt!==bill.dueAt.toISOString()) throw cycleConflict();
+  return period.amount;
 }
 interface Applied extends EntryProof {
   id:string; billId:string; sourceKind:string; sourceId:string; sourceHash:string; amount:string;
@@ -235,7 +240,10 @@ async function orderBilling(tx:CycleTx,store:CycleStore,actor:CycleActor,row:Agr
     || balance.deposit.pendingExtensionAmount>0 || balance.preauthorization.pendingExtensionAmount>0);
   const pendingApplication=awaitingRenewal && changes.extensionIds.length===1 && pending.length===1
     && pending[0].extensionId===changes.extensionIds[0] ? pending[0] : undefined;
-  return {orderStatus,review,funding,ending,terminal,sources,issued,allocations,appliedPayments,orderId,renewals,periods,endAt,contacts,
+  // 期次冲回后可能仍有别期欠款。只取原资金账扣除待生效续约后的超收，不能按费用差额或逐期超收推算。
+  const position=ending ? funding : {...funding,excess:uncertain || changed || feeReviewPending!==false
+    ? null : balance.rental.excess ?? null};
+  return {orderStatus,review,funding:position,ending,terminal,sources,issued,allocations,appliedPayments,orderId,renewals,periods,endAt,contacts,
     effectivePlan:ledger.effectivePlan,reschedules:ledger.reschedules,rescheduleProposal:ledger.rescheduleProposal,
     awaitingRenewal,pendingApplication,carrier:changes.carrier,feeReviewPending,
     billedExcess:ledger.billedExcess,
@@ -274,45 +282,41 @@ async function cycleSchedule(tx:CycleTx,store:CycleStore,actor:CycleActor,row:Ag
     if (timeline.has(c.revision)) throw cycleConflict();
     timeline.set(c.revision,Date.parse(c.recordedAt));
   }
+  const latest=schedule.reschedules.at(-1);
+  // 先还原事件当时已经生效的计划。待确认的改期从不改变旧账，后来的改期也不能冲掉当时合法的分配。
   const atRevision=(revision:number)=>{
     for (let i=versions.length-1;i>=0;i--) if (versions[i].correction.revision<=revision) return versions[i].periods;
-    return original;
+    if (!latest || latest.appliedRevision<=revision) return original;
+    for (let i=schedule.reschedules.length-2;i>=0;i--) {
+      const before=schedule.reschedules[i];
+      if (before.appliedRevision<=revision) return before.periods;
+    }
+    return plan.periods;
   };
-  const checkEntry=(entry:EntryProof, bill:Issued, at:Date, allocation?:Applied)=>{
-    const {audience,actorId,operationKey,operationId,revision,evidence}=entry;
-    if (!entry.valid || !actorId || (audience!=="operator" && audience!=="staff") || !cycleOperation.safeParse(operationId).success
+  const checkEntry=(allocation:Applied,bill:Issued)=>{
+    const {audience,actorId,operationKey,operationId,revision,evidence,allocatedAt}=allocation;
+    if (!allocation.valid || !actorId || (audience!=="operator" && audience!=="staff") || !cycleOperation.safeParse(operationId).success
       || operationKey!=="cycle:"+hash([tenantId,workspaceId,audience,actorId,operationId]) || timeline.has(revision)) throw cycleConflict();
-    const action=allocation?"allocate":"issue";
-    const version={agreementId:row.id,revision:revision-1,planHash:row.planHash,operationId};
-    const input=allocation ? {...version,billId:bill.id,sourceId:allocation.sourceId,sourceHash:allocation.sourceHash,amount:money(allocation.amount)}
-      : {...version,sequence:bill.sequence};
-    const receipt={...version,state:"committed",action,revision,orderId,sequence:bill.sequence,billId:bill.id,occurredAt:at.toISOString(),
-      ...(allocation?{allocationId:allocation.id}:{})};
-    if (entry.requestHash!==hash({action,input}) || hash(evidence)!==hash(allocation ? {...input,receipt}
-      : {period:atRevision(revision)[bill.sequence-1],quoteHash:row.quoteHash,receipt})) throw cycleConflict();
-    timeline.set(revision,at.getTime());
+    const action="allocate",version={agreementId:row.id,revision:revision-1,planHash:row.planHash,operationId};
+    const input={...version,billId:bill.id,sourceId:allocation.sourceId,sourceHash:allocation.sourceHash,amount:money(allocation.amount)};
+    const receipt={...version,state:"committed",action,revision,orderId,sequence:bill.sequence,billId:bill.id,occurredAt:allocatedAt.toISOString(),
+      allocationId:allocation.id};
+    if (allocation.requestHash!==hash({action,input}) || hash(evidence)!==hash({...input,receipt})) throw cycleConflict();
+    timeline.set(revision,allocatedAt.getTime());
   };
   const fields=sql`v.audience,v."actorId",v."operationKey",v."requestHash",v.evidence,r.response->>'operationId' AS "operationId"`;
   const proof = sql`v."requestHash"=r."requestHash" AND r.status='succeeded' AND r.response=v.evidence->'receipt'
     AND r.response->>'orderId'=${orderId} AND r.response->>'agreementId'=${row.id} AND r.response->>'planHash'=${row.planHash}
     AND r.response->>'action'=v.action AND r.response->>'revision'=v.revision::text`;
-  const issued = await tx.$queryRaw<Issued[]>(sql`SELECT ${fields},b.id,b.revision,b.sequence,b."startAt",b."endAt",b."issuedAt",b."dueAt",
-      b.amount::text AS amount,b.currency,(${proof} AND v.action='issue' AND r.response->>'billId'=b.id
-      AND r.response->>'sequence'=b.sequence::text AND b."orderId"=${orderId} AND v."occurredAt"=b."issuedAt") AS valid
-    FROM rental_cycle_bills b LEFT JOIN rental_cycle_revisions v ON v."tenantId"=b."tenantId" AND v."workspaceId"=b."workspaceId"
-      AND v."agreementId"=b."agreementId" AND v.revision=b.revision
-    LEFT JOIN rental_order_idempotency_records r ON r."tenantId"=b."tenantId" AND r."workspaceId"=b."workspaceId"
-      AND r."orderId"=b."orderId" AND r.action='recurring.agreement' AND r."idempotencyKey"=v."operationKey"
-    WHERE b."tenantId"=${tenantId} AND b."workspaceId"=${workspaceId} AND b."agreementId"=${row.id}
-      AND b.revision<=${through} ORDER BY b.sequence LIMIT 367`);
-  for (const [index,b] of issued.entries()) {
-    const p=atRevision(b.revision)[index];
-    if (!b.valid || !p || b.sequence!==p.sequence || b.revision>row.revision || b.revision<=(issued[index-1]?.revision ?? 2)
-      || b.startAt.toISOString()!==p.startAt || b.endAt.toISOString()!==p.endAt || b.dueAt.toISOString()!==p.dueAt
-      || b.issuedAt<row.confirmedAt || b.issuedAt.getTime()<Date.parse(p.issueAt) || money(b.amount)!==p.amount
-      || b.currency!==plan.currency) throw cycleConflict();
-    checkEntry(b,b,b.issuedAt);
-  }
+  const issues=schedule.issues ?? await readCycleIssues(tx,actor,row,through);
+  const issued=issues.map(b=>{
+    const originalPeriod=atRevision(b.revision)[b.sequence-1];
+    if (timeline.has(b.revision) || !originalPeriod || hash(originalPeriod)!==hash(b.period)) throw cycleConflict();
+    timeline.set(b.revision,b.issuedAt.getTime());
+    const projected=cycleBillProjection(b,latest,through===row.revision);
+    scheduledAmount(projected,periods);
+    return projected;
+  });
   return {renewals,periods,payable,endAt,timeline,issued,checkEntry,proof,fields,atRevision,correction,corrections:versions.map(v=>v.correction),
     effectivePlan:schedule.effectivePlan,reschedules:schedule.reschedules,rescheduleProposal:schedule.rescheduleProposal,
     pendingCorrection:amendment?.pendingTarget!==undefined ? amendment.pending : undefined,correctionTarget:amendment?.pendingTarget};
@@ -324,11 +328,13 @@ export async function cycleStatementHeaders(tx:CycleTx,store:CycleStore,actor:Cy
   const order=await store.access.order(tx,actor,row.orderId,row.customerId);
   if (order.quoteId!==row.quoteId || order.currency!==row.plan.currency) throw cycleConflict();
   const {issued,periods,correction,corrections,reschedules,rescheduleProposal}=await cycleSchedule(tx,store,actor,row,row.revision);
-  const bills=issued.map((bill):RentalCycleBill=>({billId:bill.id,sequence:bill.sequence,amount:periods[bill.sequence-1].amount,
-    ...(correction && bill.revision<correction.revision?{issuedAmount:money(bill.amount)}:{}),
+  const bills=issued.map((bill):RentalCycleBill=>({billId:bill.id,sequence:bill.sequence,issuedRevision:bill.revision,amount:scheduledAmount(bill,periods),
+    ...(bill.stopped?{termination:"stopped"}:{}),
+    issuedAmount:money(bill.amount),
     issuedAt:bill.issuedAt.toISOString(),dueAt:bill.dueAt.toISOString(),allocations:[],collected:null,refunded:null,
     unpaid:null,overdue:null,collection:"unknown"}));
-  return {bills,orderStatus:order.status.toLowerCase(),correction,reschedules,rescheduleProposal,...(corrections.length?{corrections}:{})};
+  const windows=issued.map(b=>({startAt:b.startAt.toISOString(),endAt:b.endAt.toISOString()}));
+  return {windows,bills,orderStatus:order.status.toLowerCase(),correction,reschedules,rescheduleProposal,...(corrections.length?{corrections}:{})};
 }
 
 export async function cycleLedger(tx:CycleTx,store:CycleStore,actor:CycleActor,row:AgreementRow,through:number) {
@@ -443,13 +449,14 @@ async function readLedger(tx:CycleTx,store:CycleStore,actor:CycleActor,row:Agree
     if (!a.valid || !source || source.sourceHash!==a.sourceHash || source.kind!==a.sourceKind || source.remaining<amount
       || !b || b.issuedAt>a.allocatedAt || b.revision>=a.revision || a.revision>row.revision || amount<=0
       || Date.parse(source.occurredAt)>a.allocatedAt.getTime()) throw cycleConflict();
-    checkEntry(a,b,a.allocatedAt,a);
+    checkEntry(a,b);
     // 原企业核销冲销仅撤销归属，不算客户退款，原分配与原收据仍可追溯。
     if (source.reversedAt && Date.parse(source.reversedAt)<a.allocatedAt.getTime()) throw cycleConflict();
     const active=source.reversedAt?0:source.kind==="refund"?-amount:amount;
     const net=sumMoney([appliedByBill.get(b.id) ?? 0,active]);
     // 更正不改当时的上限。已超收仅能用同笔原款的实退逐次冲减；不能追加收款。
-    if (net<0 || active>0 && net>atRevision(a.revision)[b.sequence-1].amount) throw cycleConflict();
+    const period=atRevision(a.revision)[b.sequence-1];
+    if (net<0 || source.kind!=="refund" && (!period || net>period.amount)) throw cycleConflict();
     appliedByBill.set(b.id,net);
     const payments=appliedPayments.get(b.id) ?? new Map<string,number>();
     const payment=source.kind==="refund" ? source.paymentSourceId : source.sourceId;
@@ -478,16 +485,17 @@ async function readLedger(tx:CycleTx,store:CycleStore,actor:CycleActor,row:Agree
     const {revision,actorId,audience,operationId,occurredAt}=event;
     const input=cycleInputs.contact.safeParse(event.evidence?.input).data;
     const bill=input && billsById.get(input.billId);
+    const original=bill && atRevision(revision)[bill.sequence-1];
     if (!event.valid || !input || !bill || !actorId || (audience!=="operator" && audience!=="staff") || timeline.has(revision)
       || input.operationId!==operationId || input.revision+1!==revision || input.agreementId!==row.id || input.planHash!==row.planHash
       || event.operationKey!=="cycle:"+hash([tenantId,workspaceId,audience,actorId,operationId])
-      || event.requestHash!==hash({action:"contact",input}) || bill.revision>=revision || occurredAt<=bill.dueAt
-      || contacts.has(bill.id) || input.reminderId!==contactKey(orderId,bill)) throw cycleConflict();
+      || event.requestHash!==hash({action:"contact",input}) || bill.revision>=revision || !original || occurredAt.getTime()<=Date.parse(original.dueAt)
+      || contacts.has(bill.id) || input.reminderId!==contactKey(orderId,{...bill,dueAt:new Date(original.dueAt)})) throw cycleConflict();
     while (prior<entries.length && entries[prior].revision<revision) {
       const a=entries[prior++];
       paidAtContact.set(a.billId,sumMoney([paidAtContact.get(a.billId) ?? 0,a.sourceKind==="refund"?-money(a.amount):money(a.amount)]));
     }
-    const unpaidAtContact=sumMoney([atRevision(revision)[bill.sequence-1].amount,-(paidAtContact.get(bill.id) ?? 0)]);
+    const unpaidAtContact=sumMoney([original.amount,-(paidAtContact.get(bill.id) ?? 0)]);
     const receipt={state:"committed",action:"contact",agreementId:row.id,operationId,orderId,planHash:row.planHash,revision,
       billId:bill.id,sequence:bill.sequence,occurredAt:occurredAt.toISOString()};
     if (unpaidAtContact<=0 || hash(event.evidence)!==hash({input,unpaidAtContact,receipt})) throw cycleConflict();
@@ -513,7 +521,7 @@ async function readLedger(tx:CycleTx,store:CycleStore,actor:CycleActor,row:Agree
       pendingExtensionPreauthorization:balance.preauthorization.pendingExtensionAmount},
     unallocated:total("payment","remaining"),unallocatedRefund:total("refund","remaining")};
   // 更正可能使一期超收而另一期仍欠款。只计本期已入账的净分配，绝不将它转作另一期实收。
-  const billedExcess=sumMoney(issued.map(b=>Math.max(0,sumMoney([appliedByBill.get(b.id) ?? 0,-periods[b.sequence-1].amount]))));
+  const billedExcess=sumMoney(issued.map(b=>Math.max(0,sumMoney([appliedByBill.get(b.id) ?? 0,-scheduledAmount(b,periods)]))));
   return {balance,uncertain,unverifiedSecurity,funding,sources,issued,allocations,appliedPayments,renewals,periods,payable,endAt,contacts,billedExcess,
     correction,corrections,pendingCorrection,correctionTarget,effectivePlan,reschedules,rescheduleProposal};
 }
@@ -894,7 +902,8 @@ export function cycleReminders(state:CycleBilling, view:RentalCycleAgreement) {
   const finalPeriod=state.periods.at(-1);
   if (pending) add("renewal_pending",pending.extensionId,pending.confirmedAt);
   else if (!state.awaitingRenewal && !state.carrier && !view.plan.enterprisePayer && state.feeReviewPending===false
-    && state.renewals.length<366 && state.periods.length<366 && finalPeriod && finalPeriod.startAt<=view.observedAt && view.observedAt<state.endAt
+    && state.renewals.length<366 && state.periods.length<366 && state.issued.length<=state.periods.length
+    && finalPeriod && finalPeriod.startAt<=view.observedAt && view.observedAt<state.endAt
     && (state.orderStatus==="ready_for_pickup" || state.orderStatus==="renting")
     && (!state.review || state.review==="allocation_pending") && view.progress?.changesComplete
     && view.progress.effectiveEndAt===state.endAt && !state.unverifiedSecurity
@@ -941,22 +950,22 @@ export function cycleBillView(state: CycleBilling, bill: Issued, at:Date, mayCon
   const refunded=sumMoney(allocations.filter(a=>a.kind==="refund").map(a=>a.amount));
   if (refunded>collected) throw cycleConflict();
   const corporateApplied=sumMoney(allocations.filter(a=>a.kind==="corporate_allocation" && !a.reversedAt).map(a=>a.amount));
-  const amount=state.periods[bill.sequence-1].amount, delta=sumMoney([amount,-collected,-corporateApplied,refunded]);
+  const amount=scheduledAmount(bill,state.periods), delta=sumMoney([amount,-collected,-corporateApplied,refunded]);
   const settled=delta===0 && !state.funding.unallocatedRefund && (state.review==="allocation_pending" || state.separateFees);
   // 可以提前开单。整单已经交回而该期还没开始时，保留账单与分配原件，
   // 不按日历把这笔待核余额推成逾期，也不把它并入可催收的整单到期额。
   const cutoff=state.closing && state.closing.cutoff<=at ? state.closing.cutoff : undefined;
-  const termination=cutoff && cutoff<bill.endAt ? cutoff<=bill.startAt?"stopped":"cut_short" : undefined;
+  const termination=bill.stopped?"stopped":cutoff && cutoff<bill.endAt ? cutoff<=bill.startAt?"stopped":"cut_short" : undefined;
   const entered=!state.ending || !!cutoff && termination!=="stopped" && state.feeReviewPending===false;
   const known=(state.review===undefined || settled) && (entered || delta<=0);
   const overdue=known ? delta>0 && at>bill.dueAt : null;
   const contact=mayContact && overdue===true && state.billedExcess===0 && state.funding.due>=delta && !state.creditSettlement
     && !state.contacts.has(bill.id) && state.feeReviewPending===false && !state.awaitingRenewal;
-  return {billId:bill.id,sequence:bill.sequence,issuedAt:bill.issuedAt.toISOString(),dueAt:bill.dueAt.toISOString(),amount,
+  return {billId:bill.id,sequence:bill.sequence,issuedRevision:bill.revision,issuedAt:bill.issuedAt.toISOString(),dueAt:bill.dueAt.toISOString(),amount,
     ...(termination?{termination}:{}),
     ...(state.creditSettlement?{corporateApplied}:{}),
     ...(known && delta<0?{excess:-delta}:{}),
-    ...(state.correction && bill.revision<state.correction.revision?{issuedAmount:money(bill.amount)}:{}),
+    issuedAmount:money(bill.amount),
     ...(contact?{contactReminderId:contactKey(state.orderId,bill)}:{}),
     allocations,collected,refunded,unpaid:known?Math.max(0,delta):null,overdue,
     collection:!known?"unknown":delta<0?"excess":delta===0?"settled":delta<amount?"partial":"unpaid"};

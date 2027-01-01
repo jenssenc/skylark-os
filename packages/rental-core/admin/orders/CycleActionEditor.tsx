@@ -7,6 +7,7 @@ import { Alert, App, Checkbox, Drawer, Form, Input, RecordDisclosure, RecordFact
 import type { RentalCycleAgreement, RentalCycleContactInput, RentalCycleReceipt } from "@rental-os/rental-core";
 import { roundMoney, sumMoney } from "@rental-os/rental-core/money";
 import { cycleCashLabel } from "@rental-os/rental-core/clients/staff";
+import { cycleRescheduleTerm } from "../../clients/cycle-reschedule";
 import { useOrderEditor } from "./useOrderEditor";
 import { type CycleAction, type CycleReference, type useCycleOperation } from "./useCycleOperation";
 import { cycleActions, cycleChannels, cycleOutcomes } from "./cycle-messages";
@@ -66,11 +67,16 @@ export function CycleActionEditor({ edit, operation, current, onClose, onComplet
   const choices = selectedBill ? availableCycleSources(view, selectedBill) : [];
   const source = choices.find(row => row.sourceId === sourceId);
   const sequence = action === "issue" ? view.nextIssue : selectedBill?.sequence;
-  const period = view.plan.periods.find(row => row.sequence === sequence)
-    ?? view.renewals?.filter(row => row.status === "effective").flatMap(row => row.periods).find(row => row.sequence === sequence);
+  // 原签约快照保留不动，出账确认沿已核生效改期的当前账期。
+  const reschedules = view.reschedules;
+  const scheduleVerified = !reschedules?.length || !!cycleRescheduleTerm(view);
+  const periods = reschedules?.length ? reschedules[reschedules.length - 1].periods : view.plan.periods;
+  const period = scheduleVerified ? periods.find(row => row.sequence === sequence)
+    ?? view.renewals?.filter(row => row.status === "effective").flatMap(row => row.periods).find(row => row.sequence === sequence) : undefined;
   const money = (amount: number | null) => amount == null ? t("待核实") : <OrderMoney value={amount} currency={view.currency} />;
   const at = (value: string) => cycleTime(value, view.plan.timeZone, locale) ?? t("待核实");
   const disabled = !current() || operation.blocked || operation.busy || !!operation.pending || !operation.allowed(action)
+    || action === "issue" && (!view.nextIssue || !period)
     || action === "correct" && (!change || !!view.correction || view.funding?.pending !== false || !!view.settlement?.pendingRenewal);
   const editor = useOrderEditor({ form, identity: JSON.stringify([view.agreementId, view.revision, view.planHash, action]), disabled,
     onError: error => message.error(error instanceof Error ? t(error.message) : t("请核对办理内容")),
@@ -125,6 +131,7 @@ export function CycleActionEditor({ edit, operation, current, onClose, onComplet
       { key: "order", label: t("原订单"), value: view.orderId ?? t("待核实") },
       ...(action === "issue" ? [{ key: "sequence", label: t("待出账期次"), value: view.nextIssue }] : [])
     ]} />
+    {action === "issue" && !period && <Alert type="warning" title={t("当前周期原件不可用，请重新读取。")} />}
     {period && <RecordFacts items={[
       { key: "interval", label: t("服务区间"), value: at(period.startAt) + " — " + at(period.endAt), wide: true },
       { key: "amount", label: t("本期租金"), value: money(selectedBill?.amount ?? view.correction?.periods.find(p => p.sequence === period.sequence)?.amount ?? period.amount) },

@@ -104,7 +104,11 @@ export function CycleBillDirectory({ scope, operation, params, change, open }: {
             { key: "bill", label: t("账单编号"), value: find(row), wide: true },
             { key: "due", label: t("应付时点"), value: time(row.dueAt), wide: true },
             { key: "state", label: t("收款状态"), value: state(row) },
-            { key: "rent", label: t("本期租金"), value: money(row, row.amount) },
+            { key: "rent", label: t("本期当前金额"), value: money(row, row.amount) },
+            { key: "issued", label: t("原出账金额"), value: money(row, row.issuedAmount) },
+            { key: "issuedRevision", label: t("原出账修订"), value: row.issuedRevision ?? t("待核实") },
+            ...(row.termination ? [{ key: "termination", label: t("本期履约"),
+              value: t(row.termination === "stopped" ? "本期停开" : "期内结束，沿原单核费") }] : []),
             { key: "dueAmount", label: t("本期未付"), value: balance(row) },
             ...(row.corporateApplied == null ? [] : [{ key: "company", label: t("本期企业净核销"), value: money(row, row.corporateApplied) }]),
             { key: "order", label: t("原订单"), value: row.orderId },
@@ -114,7 +118,9 @@ export function CycleBillDirectory({ scope, operation, params, change, open }: {
             { title: t("账单编号"), render: (_, row) => <DataTableText primary={find(row)} secondary={row.orderId} /> },
             { title: t("应付时点"), render: (_, row) => time(row.dueAt) },
             { title: t("收款状态"), render: (_, row) => state(row) },
-            { title: t("本期租金"), render: (_, row) => money(row, row.amount) },
+            { title: t("本期当前金额"), render: (_, row) => <DataTableText primary={money(row, row.amount)}
+              secondary={<>{t("原出账金额")} · {money(row, row.issuedAmount)} · {t("原出账修订")} {row.issuedRevision ?? t("待核实")}
+                {row.termination && <> · {t(row.termination === "stopped" ? "本期停开" : "期内结束，沿原单核费")}</>}</>} /> },
             { title: t("本期未付"), render: (_, row) => balance(row) },
             { title: t("本期企业净核销"), render: (_, row) => row.corporateApplied == null ? "—" : money(row, row.corporateApplied) },
             { title: t("地点编号"), render: (_, row) => place(row) }

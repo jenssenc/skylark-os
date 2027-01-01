@@ -28,14 +28,31 @@ export function presentRenewal(row: RentalCycleRenewalPreview, zone: string) {
     "续约租金 " + money(row.rentalAmount), "续约申请金额 " + money(row.payableAmount), "增加押金 " + money(row.depositDelta),
     "增加预授权 " + money(row.preAuthDelta)].join("\n"), periods: periods(row.periods, row.currency, zone) };
 }
-export function presentReschedule(row: RentalCycleReschedulePreview, zone: string) {
+export function presentReschedule(row: RentalCycleReschedulePreview, zone: string, bills: RentalCycleAgreement["bills"]) {
   const money = (value: unknown) => cycleMoney(value, row.currency);
+  const period = (label: string, value: RentalCyclePeriod | null) => {
+    if (value === null) return label + " 该版未排该期";
+    if (!value) return label + " 待核实";
+    return [label + " " + cycleAt(value.startAt, zone) + " 至 " + cycleAt(value.endAt, zone),
+      "应付时点 " + cycleAt(value.dueAt, zone), "本期金额 " + money(value.amount)].join("\n");
+  };
+  const issued = row.issuedAdjustments;
+  const adjustments = Array.isArray(issued) ? issued.map(item => [
+    "已出账期 " + item.sequence + " · 账单编号 " + item.billId + " · 原出账修订 " + item.issuedRevision,
+    "原出账金额 " + money(bills.find(bill => bill.billId === item.billId)?.issuedAmount),
+    "本期当前金额 " + money(bills.find(bill => bill.billId === item.billId)?.amount),
+    period("改期前", item.before), period("改期后", item.after),
+    "本次账期差额 " + money(item.differenceAmount),
+    ...(item.after === null ? ["本期停开，原账单与收退记录保留。"] : [])
+  ].join("\n")) : bills.length ? ["本版未提供已出账期调整依据，请核对原账单。"] : [];
   return { facts: ["原订单 " + row.orderId, "本次报价 " + row.quoteId,
     "原区间 " + cycleAt(row.originalStartAt, zone) + " 至 " + cycleAt(row.originalEndAt, zone),
     "新领取 " + cycleAt(row.startAt, zone), "新归还 " + cycleAt(row.endAt, zone),
-    "本次确认截止 " + cycleAt(row.expiresAt, zone), "改后应付 " + money(row.payableAmount),
-    "待补收差额 " + money(row.additionalAmount), "待核退差额 " + money(row.refundReviewAmount),
-    "差额不是到账或退款凭证；确认时仍须复核库存。"].join("\n"), periods: periods(row.periods, row.currency, zone) };
+    "本次确认截止 " + cycleAt(row.expiresAt, zone), "改期后租金 " + money(row.payableAmount),
+    "租金增加 " + money(row.additionalAmount), "租金核减 " + money(row.refundReviewAmount),
+    ...adjustments,
+    ...(issued?.length ? ["逐期明细用于核对本次整单租金增减，原账单与收退记录保留。"] : []),
+    "实际待收、超收和可退金额请沿原订单当前余额核对。确认时仍须复核库存。"].join("\n"), periods: periods(row.periods, row.currency, zone) };
 }
 export function presentCycle(view: RentalCycleAgreement) {
   const { plan } = view, money = (value: unknown) => cycleMoney(value, view.currency);
@@ -60,6 +77,10 @@ export function presentCycle(view: RentalCycleAgreement) {
       { label: "押金", value: money(plan.deposit) }, { label: "预授权", value: money(plan.preauthorization) }],
     items: pricing.lines, pricing: pricing.summary,
     periods: periods(plan.periods, view.currency, plan.timeZone),
+    rescheduleHistoryNote: view.status === "active" && !Array.isArray(view.reschedules) ? "改期历史待核，请查看原订单。" : "",
+    reschedules: (view.reschedules ?? []).map(row => ({ ...presentReschedule(row, plan.timeZone, view.bills), id: row.changeId,
+      title: "原单已生效改期 · " + at(row.appliedAt),
+      evidence: "原变更 " + row.changeId + " · 原提案 " + row.proposalId + " · 生效协议修订 " + row.appliedRevision })),
     renewalNote: view.status !== "active" ? "" : !view.renewals ? "续约记录待核，请核对原订单。" : view.renewals.length ? "" : "截至核对时点暂无续约申请。",
     renewals: (view.renewals ?? []).map(row => ({ ...presentRenewal(row, plan.timeZone), id: row.extensionId,
       title: renewalStates[row.status] ?? "续约状态待核", time: ["申请确认时间 " + at(row.confirmedAt),
@@ -72,7 +93,8 @@ export function presentCycle(view: RentalCycleAgreement) {
       "原单持有预授权 " + money(view.funding.preauthorizationHeld), view.funding.pending && "原资金尚待核对"].filter(Boolean).join("\n") : "",
     bills: view.bills.map(row => ({ key: row.billId, title: "期次 " + row.sequence + " · " + collections[row.collection] + " · " + money(row.amount),
       text: ["账单编号 " + row.billId, "出账时点 " + at(row.issuedAt), "应付时点 " + at(row.dueAt),
-        ...(row.issuedAmount == null ? [] : ["原出账金额 " + money(row.issuedAmount)]),
+        "本期当前金额 " + money(row.amount), "原出账金额 " + money(row.issuedAmount),
+        ...(row.termination ? [row.termination === "stopped" ? "本期停开，原账单与收退记录保留。" : "期内结束，沿原单核费。"] : []),
         ...(row.collection === "excess" ? ["本期超收 " + money(row.excess ?? null)] : []),
         ...(row.corporateApplied == null ? [] : ["本期企业净核销 " + money(row.corporateApplied)]),
         "本期已核收款 " + money(row.collected), "本期已核退款 " + money(row.refunded), "本期未付 " + money(row.unpaid),

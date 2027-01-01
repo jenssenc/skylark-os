@@ -41,6 +41,9 @@ export function cycleBalance(view: RentalCycleAgreement, money: (amount: number 
   const ended = cancelled || status === "completed";
   const settling = status === "settling";
   const final = settlement?.closeout;
+  if (!final && !ended && !settling && (funding.excess !== undefined || settlement?.billedExcess
+    || view.reschedules?.length || view.bills.some(row => row.collection === "excess")))
+    add("整单超收", "Order overpayment", funding.pending ? null : funding.excess);
   if (final) {
     add("整单核定费用", "Order charges", final.payable);
     if (final.cancellation) {
@@ -91,7 +94,8 @@ export function cycleBalance(view: RentalCycleAgreement, money: (amount: number 
       : "归还待结，请核对押金和预授权是否曾经足额，退款及解冻另核。") : rentNote;
   const caution = settlement?.billedExcess || view.bills.some(row => row.collection === "excess")
     ? (en ? " A period overpayment does not settle another period. Check the order balance separately."
-      : " 各期超收不能自动抵扣其他账期，也不能与整单超收相加。") : "";
+      : " 各期超收不能自动抵扣其他账期，也不能与整单超收相加。")
+    : funding.excess ? (en ? " Check the original payment records for any refund." : " 退款进度请核对原收退记录。") : "";
   const renewal = !awaiting ? "" : !funding.pending && funding.due === 0
     ? (en ? " The order has no unpaid rental charges. Do not pay again. Check the deposit, preauthorization and renewal status separately."
       : " 整单租金及费用已无待收，请勿重复付款。押金、预授权和续约生效结果请分别核对。")

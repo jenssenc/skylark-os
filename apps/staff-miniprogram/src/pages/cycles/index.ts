@@ -20,11 +20,38 @@ const collections = { unknown: "收款待核", unpaid: "本期未收款", partia
 const reviews = { original_changed: "原订单已变化，请核对原单", original_cancelled: "原单已撤，账期及收退记录继续保留",
   funding_pending: "原资金尚待核对", allocation_pending: "原款存在待分配份额" };
 const idValid = (value: unknown): value is string => typeof value === "string" && /^[A-Za-z0-9_.:-]{1,191}$/u.test(value);
+function rescheduleFacts(view: RentalCycleAgreement, offer: RentalCycleReschedulePreview) {
+  const at = (value: string) => accountingTime(value, view.plan.timeZone);
+  const money = (value: number | null | undefined) => accountingMoney(value, offer.currency);
+  const period = (label: string, value: RentalCyclePeriod | null) => {
+    if (value === null) return label + " 该版未排该期";
+    if (!value) return label + " 待核实";
+    return [label + " " + at(value.startAt) + " 至 " + at(value.endAt),
+      "应付时点 " + at(value.dueAt), "本期金额 " + money(value.amount)].join("\n");
+  };
+  const issued = offer.issuedAdjustments;
+  const adjustments = Array.isArray(issued) ? issued.map(row => [
+    "已出账期 " + row.sequence + " · 账单编号 " + row.billId + " · 原出账修订 " + row.issuedRevision,
+    "原出账金额 " + money(view.bills.find(bill => bill.billId === row.billId)?.issuedAmount),
+    "本期当前金额 " + money(view.bills.find(bill => bill.billId === row.billId)?.amount),
+    period("改期前", row.before), period("改期后", row.after), "本次账期差额 " + money(row.differenceAmount),
+    ...(row.after === null ? ["本期停开，原账单与收退记录保留。"] : [])
+  ].join("\n")) : view.bills.length ? ["本版未提供已出账期调整依据，请核对原账单。"] : [];
+  return ["原订单 " + offer.orderId, "新报价 " + offer.quoteId,
+    "原区间 " + at(offer.originalStartAt) + " 至 " + at(offer.originalEndAt), "新取还 " + at(offer.startAt) + " 至 " + at(offer.endAt),
+    "本次截止 " + at(offer.expiresAt), "改期后租金 " + money(offer.payableAmount),
+    "租金增加 " + money(offer.additionalAmount), "租金核减 " + money(offer.refundReviewAmount),
+    ...adjustments,
+    ...(issued?.length ? ["逐期明细用于核对本次整单租金增减，原账单与收退记录保留。"] : []),
+    ...offer.periods.map(row => period("期次 " + row.sequence, row)),
+    "实际待收、超收和可退金额请沿原订单当前余额核对。库存仍须客户确认时复核，经办准备须客户本人同意。"].join("\n");
+}
 const initial = () => ({ loading: false, error: "", title: "", facts: "", items: "", funding: "", balance: "", review: "", location: "", orderId: "",
-  busy: false, pending: "", canPrepare: false, quoteId: "", reason: "", offerFacts: "", offerReady: false, preparedNote: "", accepted: false,
+  busy: false, pending: "", canPrepare: false, quoteId: "", reason: "", offerFacts: "", offerReady: false, preparedNote: "", preparedFacts: "", accepted: false,
   rows: [] as Array<{ id: string; title: string; text: string }>, periods: [] as Array<{ key: string; title: string; text: string }>,
   fulfillment: [] as ReturnType<typeof cycleFulfillment>,
   renewalNote: "", renewals: [] as Array<{ id: string; title: string; facts: string; periods: Array<{ key: string; title: string; text: string }> }>,
+  rescheduleHistoryNote: "", reschedules: [] as Array<{ id: string; title: string; facts: string }>,
   bills: [] as Array<{ id: string; title: string; text: string }>, page: 1, pages: 0, loaded: false, canOrder: false });
 Page({
   behaviors: [themeBehavior], data: initial(),
@@ -33,6 +60,7 @@ Page({
   owner: undefined as ReturnType<typeof captureRescheduleOwner> | undefined,
   offer: undefined as RentalCycleReschedulePreview | undefined,
   timer: undefined as ReturnType<typeof setTimeout> | undefined,
+  proposalTimer: undefined as ReturnType<typeof setTimeout> | undefined,
   offSession: undefined as (() => void) | undefined, offContext: undefined as (() => void) | undefined,
   onLoad(query: Record<string, string>) { this.query = query; },
   onShow() { this.visible = true; void this.load(); },
@@ -40,6 +68,7 @@ Page({
   onUnload() { this.visible = false; this.withdraw(); },
   withdraw() {
     if (this.timer) clearTimeout(this.timer); this.timer = undefined; this.offer = undefined; this.owner = undefined;
+    if (this.proposalTimer) clearTimeout(this.proposalTimer); this.proposalTimer = undefined;
     this.generation++; this.scope = ""; this.original = undefined;
     this.offSession?.(); this.offContext?.(); this.offSession = undefined; this.offContext = undefined;
     this.setData(initial());
@@ -57,7 +86,8 @@ Page({
       const scope = assetPageScopeKey();
       if (!scope || !canReadCycles()) throw new Error("缺少周期协议或原业务读取权限");
       this.scope = scope;
-      this.owner = captureRescheduleOwner(); this.retained();
+      this.owner = captureRescheduleOwner();
+      if (!this.retained()) return;
       const changed = () => { if (!this.current(generation)) { this.withdraw(); this.setData({ error: "本人、空间或地点已变化，请重新读取原协议。" }); } };
       this.offSession = sessionEvents.on(changed); this.offContext = contextEvents.on(changed);
       this.setData({ location: currentLocation()?.name ?? "全部受权地点" });
@@ -83,7 +113,10 @@ Page({
       }
     } catch (error) {
       if (!this.visible || generation !== this.generation) return;
-      this.original = undefined; this.setData({ ...initial(), error: describeError(error).message });
+      this.original = undefined; this.setData(initial());
+      this.fail(error);
+      // 协议读取失联时仍可核对已保存的准备原号；失权由 fail 撤回整个页面范围。
+      if (this.current(generation)) this.retained();
     } finally { if (this.visible && generation === this.generation) this.setData({ loading: false }); }
   },
   present(view: RentalCycleAgreement) {
@@ -94,9 +127,9 @@ Page({
       text: ["服务区间 " + at(row.startAt) + " 至 " + at(row.endAt), "原周期区间 " + at(row.periodStartAt) + " 至 " + at(row.periodEndAt),
         "服务天数／原周期天数 " + row.days + " / " + row.periodDays, "出账时点 " + at(row.issueAt), "应付时点 " + at(row.dueAt), "原尾差（分） " + row.roundingCent].join("\n") }));
     this.setData({ loaded: true, title: statuses[view.status], orderId: view.orderId ?? "", canOrder: can("rental-os:order:view"),
-      canPrepare: canPrepareCycleReschedule() && view.status === "active" && !!view.orderId && !view.bills.length
+      canPrepare: canPrepareCycleReschedule() && view.status === "active" && !!view.orderId
         && (view.orderStatus === "reserved" || view.orderStatus === "ready_for_pickup"),
-      preparedNote: view.rescheduleProposal ? currentCycleReschedule(view, serverNow()) ? "本次改期提案已准备，须由客户本人重新核对并明确确认；目前尚未改动原单或收退款。" : "改期提案已过期或待核，请沿原号核对，不能代客户确认。" : "",
+      preparedFacts: view.rescheduleProposal ? rescheduleFacts(view, view.rescheduleProposal.preview) : "",
       review: view.review ? reviews[view.review] : "",
       facts: ["协议编号 " + view.agreementId, "原协议修订 " + view.revision, "核对时点 " + at(view.observedAt), "营业时区 " + plan.timeZone,
         ...(plan.enterprisePayer ? ["企业合同及付款主体 " + plan.enterprisePayer.name + " · " + plan.enterprisePayer.noticeVersion] : []),
@@ -118,6 +151,9 @@ Page({
         "原单未付 " + money(view.funding.due), "原单持有押金 " + money(view.funding.depositHeld), "原单持有预授权 " + money(view.funding.preauthorizationHeld),
         view.funding.pending && "原资金尚待核对"].filter(Boolean).join("\n") : "",
       periods: periods(plan.periods, view.currency),
+      rescheduleHistoryNote: view.status === "active" && !Array.isArray(view.reschedules) ? "改期历史待核，请查看原订单。" : "",
+      reschedules: (view.reschedules ?? []).map(row => ({ id: row.changeId, title: "原单已生效改期 · " + at(row.appliedAt),
+        facts: ["原变更 " + row.changeId, "原提案 " + row.proposalId, "生效协议修订 " + row.appliedRevision, rescheduleFacts(view, row)].join("\n") })),
       renewalNote: view.status !== "active" ? "" : !view.renewals ? "续约记录待核，请核对原订单。" : view.renewals.length ? "" : "截至核对时点暂无续约申请。",
       renewals: (view.renewals ?? []).map(row => ({ id: row.extensionId, title: renewalStates[row.status] ?? "续约状态待核",
         facts: ["原申请 " + row.extensionId, "申请确认时间 " + at(row.confirmedAt),
@@ -127,8 +163,9 @@ Page({
           "增加预授权 " + accountingMoney(row.preAuthDelta, row.currency), row.status === "effective" ? "已接续账期" : "原申请试算账期"].filter(Boolean).join("\n"),
         periods: periods(row.periods, row.currency) })),
       bills: view.bills.map(row => ({ id: row.billId, title: "期次 " + row.sequence + " · " + collections[row.collection],
-        text: ["账单编号 " + row.billId, "出账时点 " + at(row.issuedAt), "应付时点 " + at(row.dueAt), "本期租金 " + money(row.amount),
-          ...(row.issuedAmount == null ? [] : ["原出账金额 " + money(row.issuedAmount)]),
+        text: ["账单编号 " + row.billId, "出账时点 " + at(row.issuedAt), "应付时点 " + at(row.dueAt), "本期当前金额 " + money(row.amount),
+          "原出账金额 " + accountingMoney(row.issuedAmount, view.currency),
+          ...(row.termination ? [row.termination === "stopped" ? "本期停开，原账单与收退记录保留。" : "期内结束，沿原单核费。"] : []),
           ...(row.collection === "excess" ? ["本期超收 " + money(row.excess ?? null)] : []),
           ...(row.corporateApplied == null ? [] : ["本期企业净核销 " + money(row.corporateApplied)]),
           "本期已核收款 " + money(row.collected), "本期已核退款 " + money(row.refunded), "本期未付 " + money(row.unpaid),
@@ -136,14 +173,41 @@ Page({
           ...row.allocations.map(item => "原款 " + item.sourceId + " · " + cycleCashLabel(item, at) + " " + money(item.amount)
             + " · 归属编号 " + item.allocationId + " · 登记于 " + at(item.allocatedAt))].join("\n") }))
     });
+    this.proposalDeadline(view);
+  },
+  proposalDeadline(view: RentalCycleAgreement) {
+    if (this.proposalTimer) clearTimeout(this.proposalTimer);
+    this.proposalTimer = undefined;
+    const generation = this.generation;
+    if (!this.current(generation) || this.original !== view) return;
+    const proposal = currentCycleReschedule(view, serverNow());
+    this.setData({ preparedNote: view.rescheduleProposal ? proposal
+      ? "本次改期提案已准备，须由客户本人重新核对并明确确认；目前尚未改动原单或收退款。"
+      : "改期提案已过期或待核，请沿原号核对，不能代客户确认。" : "" });
+    if (proposal) this.proposalTimer = setTimeout(() => {
+      if (this.current(generation) && this.original === view) this.proposalDeadline(view);
+    }, Math.max(1, Math.min(2147483647, Date.parse(proposal.preview.expiresAt) - serverNow())));
   },
   retained() {
-    const ref = this.owner?.pending();
-    this.setData({ pending: ref ? "原操作 " + ref.operationId + " · 原协议 " + ref.agreementId + " · 提交修订 " + ref.revision + "。只可查询原结果，不可另号重办。" : "" });
+    try {
+      const ref = this.owner?.pending();
+      this.setData({ pending: ref ? "原操作 " + ref.operationId + " · 原协议 " + ref.agreementId + " · 提交修订 " + ref.revision + "。只可查询原结果，不可另号重办。" : "" });
+      return true;
+    } catch {
+      this.withdraw();
+      this.setData({ error: "周期原操作引用无法读取，请保留本机记录核对，不可重新准备。" });
+      return false;
+    }
   },
   clearOffer() {
     if (this.timer) clearTimeout(this.timer); this.timer = undefined; this.offer = undefined;
     this.setData({ offerFacts: "", offerReady: false, accepted: false });
+  },
+  fail(error: unknown) {
+    const problem = describeError(error);
+    if (["UNAUTHENTICATED", "AUTH_REQUIRED", "AUTH_EXPIRED", "FORBIDDEN", "NOT_FOUND", "STALE_CONTEXT"].includes(problem.code)) this.withdraw();
+    else this.clearOffer();
+    this.setData({ error: problem.message });
   },
   onPrepareField(event: WechatMiniprogram.Input) {
     if (!this.current(this.generation) || this.data.busy || this.data.pending) return;
@@ -156,27 +220,24 @@ Page({
   },
   async onPreparePreview() {
     const view = this.original, owner = this.owner, generation = this.generation, quoteId = this.data.quoteId.trim();
-    if (!view || !owner || !this.current(generation) || this.data.busy || owner.pending() || !canPrepareCycleReschedule()) return;
+    if (!view || !owner || !this.current(generation) || this.data.busy || !canPrepareCycleReschedule()) return;
+    if (!this.retained() || this.data.pending) return;
     this.clearOffer(); this.setData({ busy: true, error: "" });
     try {
       if (!idValid(quoteId) || quoteId === view.quoteId) throw new Error("请填写同原客户、商品及地点的新报价编号，不能复用初签报价");
       const offer = await cycles.reschedulePreview({ agreementId: view.agreementId, revision: view.revision, planHash: view.planHash, quoteId });
       if (!this.current(generation) || this.original !== view || this.owner !== owner) return;
       if (!cycleReschedulePreview(view, offer, serverNow()) || offer.quoteId !== quoteId) throw new Error("试算与原协议、新报价、期次或截止不符，请重读");
-      const at = (value: string) => accountingTime(value, view.plan.timeZone), money = (value: number) => accountingMoney(value, offer.currency);
       this.offer = offer;
-      this.setData({ offerReady: true, offerFacts: ["原订单 " + offer.orderId, "新报价 " + offer.quoteId,
-        "原区间 " + at(offer.originalStartAt) + " 至 " + at(offer.originalEndAt), "新取还 " + at(offer.startAt) + " 至 " + at(offer.endAt),
-        "本次截止 " + at(offer.expiresAt), "改后应付 " + money(offer.payableAmount), "待补收 " + money(offer.additionalAmount), "待核退 " + money(offer.refundReviewAmount),
-        ...offer.periods.map(row => "期次 " + row.sequence + " · " + at(row.startAt) + " 至 " + at(row.endAt) + " · " + money(row.amount)),
-        "差额不是到账或退款；库存仍须客户确认时复核；经办准备不等于客户同意。"].join("\n") });
+      this.setData({ offerReady: true, offerFacts: rescheduleFacts(view, offer) });
       this.timer = setTimeout(() => { if (this.current(generation) && this.offer === offer) { this.clearOffer(); this.setData({ error: "本次报价已到截止，请重新读取原报价。" }); } }, Math.max(1, Math.min(2147483647, Date.parse(offer.expiresAt) - serverNow())));
-    } catch (error) { if (this.current(generation)) this.setData({ error: describeError(error).message }); }
+    } catch (error) { if (this.current(generation)) this.fail(error); }
     finally { if (this.current(generation)) this.setData({ busy: false }); }
   },
   async onPrepare() {
     const view = this.original, owner = this.owner, offer = this.offer, generation = this.generation, reason = this.data.reason.trim();
-    if (!view || !owner || !offer || !this.current(generation) || this.data.busy || owner.pending() || !this.data.accepted || !canPrepareCycleReschedule()) return;
+    if (!view || !owner || !offer || !this.current(generation) || this.data.busy || !this.data.accepted || !canPrepareCycleReschedule()) return;
+    if (!this.retained() || this.data.pending) return;
     const live = () => this.current(generation) && this.original === view && this.owner === owner;
     this.setData({ busy: true, error: "" });
     try {
@@ -186,20 +247,31 @@ Page({
       if (!live()) return;
       if (this.offer !== offer || !this.data.accepted || latest.revision !== view.revision || latest.planHash !== view.planHash
         || latest.orderId !== view.orderId || JSON.stringify(latest.plan) !== JSON.stringify(view.plan)
+        || JSON.stringify(latest.bills) !== JSON.stringify(view.bills)
         || !cycleReschedulePreview(latest, offer, serverNow())) { this.clearOffer(); throw new Error("原件或报价已变化，请重新读取并试算"); }
       const result = await owner.run(live, { orderId: view.orderId!, input: { agreementId: view.agreementId, revision: view.revision,
         planHash: view.planHash, quoteId: offer.quoteId, sourceHash: offer.sourceHash, operationId: newKey("cyc-reschedule"), reason, operatorConfirmed: true } });
       if (live()) { this.query.agreementId = result.agreementId; this.setData({ busy: false }); await this.load(); }
-    } catch (error) { if (live()) { this.clearOffer(); this.setData({ error: describeError(error).message }); this.retained(); } }
+    } catch (error) {
+      if (live()) {
+        this.fail(error);
+        if (live()) this.retained();
+      }
+    }
     finally { if (this.current(generation)) this.setData({ busy: false }); }
   },
   async onOriginal() {
     const owner = this.owner, generation = this.generation;
-    if (!owner || !this.current(generation) || this.data.busy || !owner.pending()) return;
+    if (!owner || !this.current(generation) || this.data.busy || !this.retained() || !this.data.pending) return;
     const live = () => this.current(generation) && this.owner === owner;
     this.setData({ busy: true, error: "" });
     try { const result = await owner.run(live); if (live()) { this.query.agreementId = result.agreementId; this.setData({ busy: false }); await this.load(); } }
-    catch (error) { if (live()) { this.setData({ error: describeError(error).message }); this.retained(); } }
+    catch (error) {
+      if (live()) {
+        this.fail(error);
+        if (live()) this.retained();
+      }
+    }
     finally { if (this.current(generation)) this.setData({ busy: false }); }
   },
   onReload() { if (!this.data.busy) void this.load(); },

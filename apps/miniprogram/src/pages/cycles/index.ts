@@ -65,7 +65,7 @@ Page({
     }
   },
   fail(error: unknown) {
-    if (error instanceof ApiError && [401, 403].includes(error.status)) { this.withdraw(); this.setData({ error: error.message }); return; }
+    if (error instanceof ApiError && [401, 403, 404].includes(error.status)) { this.withdraw(); this.setData({ error: error.message }); return; }
     this.setData({ error: error instanceof Error ? error.message : "暂时无法读取原周期协议" });
   },
   async load() {
@@ -116,7 +116,7 @@ Page({
     const canConfirm = original?.status === "draft" && !original.orderId && remaining > 0;
     const canRenew = !!end && remaining > 0 && zoneSupported(zone);
     this.setData({ canConfirm, confirmExpired: original.status === "draft" && !original.orderId && !(remaining > 0), canRenew,
-      canReschedule: !!proposal && remaining > 0, reschedule: proposal ? presentReschedule(proposal.preview, zone) : null,
+      canReschedule: !!proposal && remaining > 0, reschedule: proposal ? presentReschedule(proposal.preview, zone, original.bills) : null,
       rescheduleNote: original.rescheduleProposal && !proposal ? "改期提案已过期或原件待核，请联系门店重读，不可按旧排期确认。" : "",
       currentEnd: end ? cycleAt(end, zone) + " · " + zone : "", renewalStart: end && canRenew ? splitInstant(end, zone).date : "",
       renewalNote: !end || canRenew ? "" : remaining > 0 ? "设备无法核实营业时区，请使用官网办理。" : "续约办理时点已过，请核对原订单。" });
@@ -211,6 +211,7 @@ Page({
       const current = currentCycleReschedule(latest, serverNow());
       if (latest.agreementId !== original.agreementId || latest.revision !== original.revision || latest.planHash !== original.planHash
         || latest.orderId !== original.orderId || JSON.stringify(latest.plan) !== JSON.stringify(original.plan)
+        || JSON.stringify(latest.bills) !== JSON.stringify(original.bills)
         || !current || JSON.stringify(current) !== JSON.stringify(proposal)) {
         this.original = undefined; this.setData({ detail: null, reschedule: null, canReschedule: false, canRenew: false, canConfirm: false });
         this.clearPreview(); throw new Error("改期提案、版本或截止已变化，请重新读取后确认。");

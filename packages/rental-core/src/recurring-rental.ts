@@ -89,13 +89,21 @@ export interface RentalCycleIssueInput extends RentalCycleVersion {
 }
 /** 只承接原订单已经生效、租金差额可单独核实的变更。客户不提交金额，不产生第二笔应收或退款。 */
 export interface RentalCycleRescheduleQuery extends RentalCycleVersion { quoteId:string; }
+/** 以原账单身份逐期列示。null 仅指该版合同已取消这一期，不代表账单或实收不存在。 */
+export interface RentalCycleRescheduleBillAdjustment {
+  billId:string; sequence:number; issuedRevision:number;
+  before:RentalCyclePeriod|null; after:RentalCyclePeriod|null; differenceAmount:number;
+}
 export interface RentalCycleReschedulePreview extends RentalCycleRescheduleQuery {
   orderId:string; sourceHash:string; expectedUpdatedAt:string;
   originalStartAt:string; originalEndAt:string; startAt:string; endAt:string; currency:string;
   /** 服务端取原新报价有效期与新计划开始时点的较早值；到期须重取原报价/提案。 */
   expiresAt:string;
+  /** 两个方向均为本次租金变化。当前待收及超收另按原单资金核对，不能以费用核减申请退款。 */
   payableAmount:number; differenceAmount:number; additionalAmount:number; refundReviewAmount:number;
   periods:RentalCyclePeriod[];
+  /** 存在原账时逐笔列出，差额已含在整单差额内，不能二次收费或直接退款。 */
+  issuedAdjustments?:RentalCycleRescheduleBillAdjustment[];
   /** 预览不是库存承诺，本人确认时必须在原事务重核。 */
   inventory:"recheck_on_confirm";
 }
@@ -205,9 +213,11 @@ export interface RentalCycleBillPage {
 }
 export interface RentalCycleBill {
   billId: string; sequence: number; issuedAt: string; amount: number;
+  /** 首次出账修订。旧版未返回时只供查看，不能确认涉及该账单的改期。 */
+  issuedRevision?:number;
   /** 提前开单后实际履约截短或整期停开。不能用原账单金额继续催收停止期。 */
   termination?:"cut_short"|"stopped";
-  /** 更正前开出的原账单保留开单金额；amount 为已追加有效差额后的当期金额。 */
+  /** 首次出账的金额，旧回包可缺。amount 为追加有效改期差额和更正后的当期金额。 */
   issuedAmount?:number;
   dueAt: string; allocations: RentalCycleAllocation[];
   collected: number | null; refunded: number | null; unpaid: number | null;
@@ -321,6 +331,8 @@ export interface RentalCycleAgreement extends RentalCycleSummary {
   reminders?: RentalCycleReminder[];
   /** 仅原单范围内的真实资金投影。未完成核对时不展示推测的本期付款入口。 */
   funding?: { collected: number; refunded: number; due: number; depositHeld: number; preauthorizationHeld: number;
+    /** 在租或待领取的原单超收，包含未生效续约的占款影响。与各期超收不相加，关单沿 closeout 核对。 */
+    excess?: number | null;
     corporatePaid?:number; unallocatedCorporate?:number;
     pending: boolean; unallocated: number; unallocatedRefund: number;
     /** 原约定见 plan。取消、爽约和关单后不再补收；归还待结仍沿原结算核对保障是否曾足额。
