@@ -46,6 +46,11 @@ export async function bindTicketsReadCollaborationTask(input: { database: Prisma
     authority: { principalOn: tx => bound.principalOn(tx) }, readCollaborationMemberOn: input.readCollaborationMemberOn });
   const { contract, identity, selected, payloadSchema, ownerFields, basis, sourceOn, inputOn, taskOn, originalReadOn,
     currentOn, historyOn, prepared, sources } = scope;
+  // 无 orderBy 的查询不保证行序。按原节点身份比较同一组派发，保留所有
+  // 原字段的对照，实际代次、持有者或修订变化仍须拒绝交付。
+  const dispatchEvidence = (history: Awaited<ReturnType<typeof historyOn>>) => history.dispatches
+    .map(dispatch => ({ ...dispatch, fence: String(dispatch.fence) }))
+    .sort((left, right) => left.nodeId < right.nodeId ? -1 : left.nodeId > right.nodeId ? 1 : 0);
   bound = await createPublicTenantTaskAuthority({ db, auth: input.auth, principals: input.principals, clock: scene.clock,
     readCollaborationMemberOn: input.readCollaborationMemberOn, creationPermission: permission,
     entryPermission: operation => operations.includes(operation) ? permission : undefined, assertDataAvailable: input.assertDataAvailable,
@@ -118,13 +123,24 @@ export async function bindTicketsReadCollaborationTask(input: { database: Prisma
     if (!original) return contract.responses.original.parse({ operationId, state: 'not_observed', task: null, retryable: false, nextAction: 'reconcile' });
     const observed = await tasks.readCreation(locator(original));
     if (observed.state !== 'observed') return contract.responses.original.parse({ operationId, state: observed.state, task: null, retryable: false, nextAction: 'reconcile' });
-    const saved = await collaboration.read(observed.task.taskId);
-    if (!saved.plan) throw unavailable();
+    // 原号只交付原任务定位和已存计划修订。现状输入失效由逐岗成果读取
+    // 撤下对应正文，不能连同仍获权的历史收据定位一起丢失。
+    const snapshot = () => transaction(async tx => {
+      const context = await bound.readActionOn(tx, observed.task.taskId, 'read_metadata');
+      const history = await historyOn(tx, context, observed.task.taskId);
+      await originalReadOn(tx, context, history);
+      if (history.row.id !== original.row.id || history.row.contentHash !== original.row.contentHash
+        || history.task.revision !== observed.task.revision || history.task.status.toLowerCase() !== observed.task.status) throw changed();
+      return history;
+    });
+    const saved = await snapshot();
+    const evidence = (history: typeof saved) => [history.root, history.plan, history.who.binding,
+      dispatchEvidence(history)];
     const { creationKey: _key, ...receipt } = observed;
     const result = contract.responses.original.parse({ operationId, ...receipt, task: { ...observed.task,
       sceneCode: identity.id, sceneVersion: String(identity.version) }, template: binding.reference, source: original.payload.command.source,
-      configurationRevision: original.row.policyRevision, collaborationId: saved.collaborationId, collaborationRevision: saved.revision, planRevision: saved.plan.revision });
-    await transaction(async tx => { const context = await bound.principalOn(tx); await originalReadOn(tx, context, await sourceOn(tx, context, original.row.id)); });
+      configurationRevision: original.row.policyRevision, collaborationId: saved.root.id, collaborationRevision: saved.root.revision, planRevision: saved.plan.revision });
+    if (hash(evidence(saved)) !== hash(evidence(await snapshot()))) throw changed();
     bound.assertCurrent(); scene.active(); return result;
   }
   /** 仅供宿主原调度参加者。没有 HTTP 创建子任务入口，没有第二份原请求或执行账。
@@ -239,7 +255,7 @@ export async function bindTicketsReadCollaborationTask(input: { database: Prisma
       }
       const after = await snapshot();
       const evidence = (history: typeof before) => [history.root, history.plan,
-        history.dispatches.map(dispatch => ({ ...dispatch, fence: String(dispatch.fence) })), history.row.contentHash];
+        dispatchEvidence(history), history.row.contentHash];
       if (hash(evidence(before)) !== hash(evidence(after)) || after.task.revision !== rootMetadata.revision) throw changed();
       for (const node of nodes) if (node.task && hash(await tasks.readMetadata(node.task.taskId)) !== hash(node.task)) throw changed();
       for (const node of nodes) if (node.result?.output !== null && node.result) {
