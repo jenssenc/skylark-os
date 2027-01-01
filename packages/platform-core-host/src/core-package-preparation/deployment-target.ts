@@ -1,10 +1,11 @@
-/** 独立 Supervisor 的原号受理及观察边界。沿原派发存储留存不可变签名意图，
- * 不领取新任务、不切换程序或运行迁移；当前部署权和原结果必须由目标原权威提供。 */
+/** 独立 Supervisor 的原号受理及单次交接。沿原派发存储留存签名意图并持有目标锁，
+ * 只在目标原发布临界区交接首次受理；实际切换、批准和观察仍归受管目标，不运行主机命令或迁移。 */
 import { createPublicKey, verify } from "node:crypto";
-import { closeSync, fsyncSync, fstatSync, lstatSync, openSync, writeFileSync, type Stats } from "node:fs";
+import { closeSync, fsyncSync, fstatSync, linkSync, lstatSync, openSync, unlinkSync, writeFileSync, type Stats } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { CoreAccessError } from "@rental-os/core-host";
+import { CoreArtifactHashSchema, CoreDeploymentLockSchema, type CoreDeploymentLock } from "@rental-os/core-contracts";
 import { requestFingerprint } from "@rental-os/platform-contracts/request-fingerprint";
 import { readCorePackageOrdinaryFile } from "../core-package-preflight/archive-source";
 import { CorePackageDeploymentOperationSchema, type CorePackageDeploymentOperation } from "./deployment-ports";
@@ -19,27 +20,71 @@ export interface CorePackageDeploymentTargetAuthority {
    * revalidate 在原围栏内复权，不消费批准、不执行切换，不能以签名代替该检查。 */
   withAccess<T>(operation: CorePackageDeploymentOperation, purpose: "accept" | "read_original",
     work: (revalidate: () => Promise<void>) => Promise<T>): Promise<T>;
+  /** 显式的目标恢复权，不从原读或新办权推导。缺此方法保留原锁，不自动解锁。 */
+  withRecoveryAccess?<T>(operation: CorePackageDeploymentOperation,
+    work: (revalidate: () => Promise<void>) => Promise<T>): Promise<T>;
+}
+export type CorePackageDeploymentTarget = Target & {
+  /** 只供受管目标显式核原号并善后，不执行或重发发布。读端与重放 accept 不调用。 */
+  finalizeOriginal(operation: CorePackageDeploymentOperation): Promise<Awaited<ReturnType<Target["readOriginal"]>>>;
+};
+export interface CorePackageDeploymentTargetObservation {
+  /** 只在目标原读围栏内取得已核受理的独立深冻结副本，不授新办权，也不重核旧意图的新办时限。
+   * 原单参数提供方仍兼容；新提供方直接核同这份原签名、两版锁与原字节摘要，不另读或猜受理。 */
+  readOriginal(operation: CorePackageDeploymentOperation, acceptedIntent: CorePackageSignedDeploymentIntent):
+    Promise<Awaited<ReturnType<Target["readOriginal"]>>>;
+}
+
+/** 只能由独立受管目标静态提供，不能从候选、Web 或环境模块路径加载。
+ * withExclusive 须持有原发布生命周期的目标级围栏，覆盖人工发布等其他入口；不能用 JS 内存锁替代。 */
+export interface CorePackageDeploymentTargetLifecycle {
+  readonly targetId: string;
+  withExclusive<T>(operation: CorePackageDeploymentOperation, work: (target: {
+    readonly targetId: string;
+    /** 在上述临界区读取真实运行基线及原文件摘要；缺失或有未决变更时不得返回可切换基线。 */
+    readCurrent(): Promise<{ targetId: string; lock: CoreDeploymentLock; lockSha256: string; unsettledChange: false }>;
+    /** 沿同一原号办理有界交接，真正切换前必须等待 beforeSwitch；不重试或另建执行账。 */
+    publish(intent: CorePackageSignedDeploymentIntent, beforeSwitch: () => Promise<void>): Promise<void>;
+  }) => Promise<T>): Promise<T>;
 }
 
 const sameFile = (left: Stats, right: Stats) => left.dev === right.dev && left.ino === right.ino
   && left.birthtimeMs === right.birthtimeMs;
 const conflict = () => new CoreAccessError("operation_conflict", "目标原受理凭证或派发绑定无法核同，只能核原号");
 const unavailable = () => new CoreAccessError("core_unavailable", "独立目标缺少当前权威或原结果来源");
+function freezeIntent(value: unknown): void {
+  if (value === null || typeof value !== "object") return;
+  Object.values(value).forEach(freezeIntent);
+  Object.freeze(value);
+}
 
 /** 本模块只供受管目标静态装配，不注入 Web 或替代目标的发布/恢复生命周期。
- * directory 须为原 createCorePackagePreparationFileStore 同一根；未迁入原双向绑定的意图一律拒绝。 */
+ * directory 须为该目标唯一的原 createCorePackagePreparationFileStore 根。缺发布参加者停新，旧受理仍只读。
+ * 旧锁或失应答保留在原根，由目标原恢复生命周期核定；不按租期、PID 或查询结果自动删锁。 */
 export function createCorePackageDeploymentTarget(input: {
   targetId: string; directory: string; intentPublicKey: string; observationPublicKey: string;
-  authority: CorePackageDeploymentTargetAuthority; observation: Pick<Target, "readOriginal">; now?: () => number;
-}): Target {
+  authority: CorePackageDeploymentTargetAuthority; observation: CorePackageDeploymentTargetObservation;
+  lifecycle?: CorePackageDeploymentTargetLifecycle; now?: () => number;
+}): CorePackageDeploymentTarget {
   const targetId = CorePackageDeploymentOperationSchema.shape.executorId.parse(input.targetId);
   if (!isAbsolute(input.directory)) throw unavailable();
   const directory = resolve(input.directory), store = createCorePackagePreparationFileStore({ directory });
   const intentKey = input.intentPublicKey, observationKey = input.observationPublicKey, now = input.now ?? Date.now;
   const access = input.authority?.withAccess?.bind(input.authority);
+  const recoveryAccess = input.authority?.withRecoveryAccess?.bind(input.authority);
   const observe = input.observation?.readOriginal?.bind(input.observation);
+  const lifecycleId = input.lifecycle?.targetId;
+  const exclusive = typeof input.lifecycle?.withExclusive === "function"
+    ? input.lifecycle.withExclusive.bind(input.lifecycle) : undefined;
   // 原双向绑定继续拥有唯一身份；这一文件仅保留该原号收到的签名，不是另一份派发队列或执行账。
   const acceptedFile = (operation: CorePackageDeploymentOperation) => join(directory, `.deployment-accepted-${operation.sha256}.json`);
+  const targetFile = join(directory, `.deployment-target-${requestFingerprint(targetId)}.lock`);
+  function syncDirectory() {
+    if (process.platform !== "win32") {
+      const parent = openSync(directory, "r");
+      try { fsyncSync(parent); } finally { closeSync(parent); }
+    }
+  }
   function signature(publicKey: string, value: { payload: unknown; signature: string }) {
     try {
       const key = createPublicKey({ key: Buffer.from(publicKey, "base64"), format: "der", type: "spki" });
@@ -90,7 +135,7 @@ export function createCorePackageDeploymentTarget(input: {
     let descriptor: number;
     try { descriptor = openSync(file, "wx", 0o600); }
     catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "EEXIST") return;
+      if ((error as NodeJS.ErrnoException).code === "EEXIST") return false;
       throw error;
     }
     try {
@@ -100,27 +145,130 @@ export function createCorePackageDeploymentTarget(input: {
         || !opened.isFile() || !path.isFile() || path.isSymbolicLink() || !sameFile(opened, path) || opened.size !== 0) throw conflict();
       writeFileSync(descriptor, bytes);
       fsyncSync(descriptor);
-      if (process.platform !== "win32") {
-        const parent = openSync(directory, "r");
-        try { fsyncSync(parent); } finally { closeSync(parent); }
-      }
+      syncDirectory();
     } finally { closeSync(descriptor); }
     // 写入中断或失应答仍保留此原号，不能删文件、按 TTL 解锁或补写后重派。
+    return true;
   }
-  async function underAccess<T>(operation: CorePackageDeploymentOperation, purpose: "accept" | "read_original",
+  function lockTarget(operation: CorePackageDeploymentOperation, existing = false) {
+    original(operation);
+    const root = lstatSync(directory), source = join(directory, `.deployment-${operation.sha256}.json`);
+    const identity = lstatSync(source);
+    if (!root.isDirectory() || root.isSymbolicLink() || !identity.isFile() || identity.isSymbolicLink()) throw conflict();
+    // 只为原派发文件增加目标级独占硬链接，不复制状态或另建执行账。所有候选竞争同一目标路径。
+    try { if (!existing) linkSync(source, targetFile); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "EEXIST") throw conflict();
+      throw error;
+    }
+    const check = () => {
+      original(operation);
+      const locked = lstatSync(targetFile), currentRoot = lstatSync(directory), currentSource = lstatSync(source);
+      if (!sameFile(root, currentRoot) || !currentRoot.isDirectory() || currentRoot.isSymbolicLink()
+        || !locked.isFile() || locked.isSymbolicLink() || !currentSource.isFile() || currentSource.isSymbolicLink()
+        || !sameFile(identity, locked) || !sameFile(identity, currentSource)) throw conflict();
+    };
+    check();
+    if (!existing) syncDirectory();
+    return { check, release() { check(); unlinkSync(targetFile); syncDirectory(); } };
+  }
+  function candidate(saved: CorePackageSignedDeploymentIntent) {
+    const record = store.read(saved.payload.operation.sha256);
+    if (record.status !== "recorded" || !isDeepStrictEqual(record.record.plan.base, saved.payload.baseLock)
+      || !isDeepStrictEqual(record.record.plan.candidate, saved.payload.candidateLock)
+      || record.record.plan.files.find(file => file.file === "deployment/core.deployment.lock.json")?.sha256 !== saved.payload.candidateLockSha256) throw conflict();
+  }
+  function observation(value: unknown, operation: CorePackageDeploymentOperation, saved: CorePackageSignedDeploymentIntent) {
+    const receipt = CorePackageSignedDeploymentObservationSchema.parse(value);
+    signature(observationKey, receipt);
+    const { payload } = receipt, result = payload.observation;
+    if (payload.targetId !== targetId || !isDeepStrictEqual(payload.operation, operation)
+      || payload.baseLockSha256 !== saved.payload.baseLockSha256 || payload.candidateLockSha256 !== saved.payload.candidateLockSha256
+      || !isDeepStrictEqual(payload.baseLock, saved.payload.baseLock) || !isDeepStrictEqual(payload.candidateLock, saved.payload.candidateLock)
+      || result.sha256 !== operation.sha256 || result.dispatchId !== operation.dispatchId || result.status !== payload.verification.status
+      || Date.parse(payload.observedAt) < Date.parse(saved.payload.issuedAt)
+      || result.status === "succeeded" && !isDeepStrictEqual(result.current, saved.payload.candidateLock)
+      || result.status === "failed" && !isDeepStrictEqual(result.current, saved.payload.baseLock)) throw conflict();
+    current(payload.observedAt, payload.validUntil);
+    return receipt;
+  }
+  async function underAccess<T>(operation: CorePackageDeploymentOperation, purpose: "accept" | "read_original" | "recover_original",
     work: (revalidate: () => Promise<void>) => Promise<T>) {
-    if (!access) throw unavailable();
-    return access(structuredClone(operation), purpose, async revalidate => {
-      if (typeof revalidate !== "function") throw unavailable();
-      await revalidate();
-      original(operation);
-      const result = await work(revalidate);
-      await revalidate();
-      original(operation);
+    if (purpose === "recover_original" ? !recoveryAccess : !access) throw unavailable();
+    const authorize = (callback: (revalidate: () => Promise<void>) => Promise<T>) => purpose === "recover_original"
+      ? recoveryAccess!(structuredClone(operation), callback) : access!(structuredClone(operation), purpose, callback);
+    let active = true, entered = false, completed = false;
+    try {
+      const result = await authorize(async revalidate => {
+        if (!active || entered) throw conflict();
+        entered = true;
+        if (typeof revalidate !== "function") throw unavailable();
+        const check = async () => {
+          if (!active) throw conflict();
+          await revalidate();
+          if (!active) throw conflict();
+          original(operation);
+        };
+        await check();
+        const value = await work(check);
+        await check();
+        completed = true;
+        return value;
+      });
+      if (!completed) throw unavailable();
       return result;
-    });
+    } finally { active = false; }
   }
-  return {
+  const readOriginal: Target["readOriginal"] = async value => {
+    const operation = CorePackageDeploymentOperationSchema.parse(value);
+    if (!observe) throw unavailable();
+    const observed = await underAccess(operation, "read_original", async () => {
+      const saved = await accepted(operation);
+      if (!saved) throw unavailable();
+      const observedIntent = structuredClone(saved);
+      freezeIntent(observedIntent);
+      const receipt = observation(await observe(structuredClone(operation), observedIntent), operation, saved);
+      if (!isDeepStrictEqual(await accepted(operation), saved)) throw conflict();
+      return receipt;
+    });
+    current(observed.payload.observedAt, observed.payload.validUntil);
+    return observed;
+  };
+  const finalizeOriginal: CorePackageDeploymentTarget["finalizeOriginal"] = async value => {
+    const operation = CorePackageDeploymentOperationSchema.parse(value);
+    if (!exclusive || lifecycleId !== targetId) throw unavailable();
+    return underAccess(operation, "recover_original", async revalidate => {
+      let active = true, entered = false, completed = false;
+      try {
+        const receipt = await exclusive(structuredClone(operation), async participant => {
+          if (!active || entered) throw conflict();
+          entered = true;
+          if (participant?.targetId !== targetId || typeof participant.readCurrent !== "function") throw unavailable();
+          const readCurrent = participant.readCurrent.bind(participant);
+          const lock = lockTarget(operation, true), startedAt = now();
+          const observed = await readOriginal(structuredClone(operation)), { payload } = observed, result = payload.observation;
+          if (!Number.isSafeInteger(startedAt) || Date.parse(payload.observedAt) < startedAt) throw conflict();
+          if (result.status === "succeeded" || result.status === "failed") {
+            const baseline = await readCurrent();
+            const expectedLock = result.status === "succeeded" ? payload.candidateLock : payload.baseLock;
+            const expectedSha256 = result.status === "succeeded" ? payload.candidateLockSha256 : payload.baseLockSha256;
+            if (baseline?.targetId !== targetId || baseline.unsettledChange !== false
+              || CoreArtifactHashSchema.parse(baseline.lockSha256) !== expectedSha256
+              || !isDeepStrictEqual(CoreDeploymentLockSchema.parse(baseline.lock), expectedLock)) throw conflict();
+            await revalidate();
+            if (!active) throw conflict();
+            current(payload.observedAt, payload.validUntil);
+            lock.release();
+          }
+          completed = true;
+          return observed;
+        });
+        if (!completed) throw unavailable();
+        return receipt;
+      } finally { active = false; }
+    });
+  };
+  const target: CorePackageDeploymentTarget = {
     async accept(value) {
       const saved = intent(value), { operation } = saved.payload;
       const prior = await accepted(operation);
@@ -131,43 +279,60 @@ export function createCorePackageDeploymentTarget(input: {
           if (!isDeepStrictEqual(await accepted(operation), saved)) throw conflict();
         });
       }
-      if (!observe) throw unavailable();
-      await underAccess(operation, "accept", async revalidate => {
-        const record = store.read(operation.sha256);
-        if (record.status !== "recorded" || !isDeepStrictEqual(record.record.plan.base, saved.payload.baseLock)
-          || !isDeepStrictEqual(record.record.plan.candidate, saved.payload.candidateLock)
-          || record.record.plan.files.find(file => file.file === "deployment/core.deployment.lock.json")?.sha256 !== saved.payload.candidateLockSha256) throw conflict();
-        await revalidate();
-        original(operation);
-        current(saved.payload.checkedAt, saved.payload.validUntil);
-        current(saved.payload.issuedAt, saved.payload.validUntil);
-        persist(saved);
-        if (!isDeepStrictEqual(await accepted(operation), saved)) throw conflict();
-      });
-      current(saved.payload.issuedAt, saved.payload.validUntil);
+      if (!observe || !exclusive || lifecycleId !== targetId) throw unavailable();
+      let lock: ReturnType<typeof lockTarget> | undefined, handedOff = false;
+      try {
+        await underAccess(operation, "accept", async revalidate => {
+          lock = lockTarget(operation);
+          let active = true, entered = false, completed = false;
+          try { await exclusive(structuredClone(operation), async participant => {
+            if (!active || entered) throw conflict();
+            entered = true;
+            if (participant?.targetId !== targetId || typeof participant.readCurrent !== "function"
+              || typeof participant.publish !== "function") throw unavailable();
+            const readCurrent = participant.readCurrent.bind(participant), publish = participant.publish.bind(participant);
+            let live = true, switchRequested = false, switchChecked = false;
+            const check = async () => {
+              if (!active || !live) throw conflict();
+              lock!.check();
+              await revalidate();
+              const baseline = await readCurrent();
+              if (baseline?.targetId !== targetId || baseline.unsettledChange !== false
+                || CoreArtifactHashSchema.parse(baseline.lockSha256) !== saved.payload.baseLockSha256
+                || !isDeepStrictEqual(CoreDeploymentLockSchema.parse(baseline.lock), saved.payload.baseLock)) throw conflict();
+              candidate(saved);
+              await revalidate();
+              if (!active || !live) throw conflict();
+              lock!.check();
+              current(saved.payload.checkedAt, saved.payload.validUntil);
+              current(saved.payload.issuedAt, saved.payload.validUntil);
+            };
+            try {
+              await check();
+              if (!persist(saved) || !isDeepStrictEqual(await accepted(operation), saved)) throw conflict();
+              await check();
+              // 一旦交给原发布器，即使抛错也不能证明未切换；保留原号和目标锁，只能核原观察。
+              handedOff = true;
+              await publish(structuredClone(saved), async () => {
+                if (switchRequested) throw conflict();
+                switchRequested = true;
+                await check();
+                switchChecked = true;
+              });
+              if (!switchChecked || !active || !live) throw conflict();
+              lock!.check();
+              if (!isDeepStrictEqual(await accepted(operation), saved)) throw conflict();
+              completed = true;
+            } finally { live = false; }
+          }); } finally { active = false; }
+          if (!completed) throw unavailable();
+        });
+        // 只有显式恢复权、原目标临界区和新鲜终态能善后；缺权或未决仍保留原锁。
+        if (recoveryAccess) await finalizeOriginal(structuredClone(operation));
+      } finally { if (lock && !handedOff) lock.release(); }
     },
-    async readOriginal(value) {
-      const operation = CorePackageDeploymentOperationSchema.parse(value);
-      if (!observe) throw unavailable();
-      const observed = await underAccess(operation, "read_original", async () => {
-        const saved = await accepted(operation);
-        if (!saved) throw unavailable();
-        const receipt = CorePackageSignedDeploymentObservationSchema.parse(await observe(structuredClone(operation)));
-        signature(observationKey, receipt);
-        const { payload } = receipt, result = payload.observation;
-        if (payload.targetId !== targetId || !isDeepStrictEqual(payload.operation, operation)
-          || payload.baseLockSha256 !== saved.payload.baseLockSha256 || payload.candidateLockSha256 !== saved.payload.candidateLockSha256
-          || !isDeepStrictEqual(payload.baseLock, saved.payload.baseLock) || !isDeepStrictEqual(payload.candidateLock, saved.payload.candidateLock)
-          || result.sha256 !== operation.sha256 || result.dispatchId !== operation.dispatchId || result.status !== payload.verification.status
-          || Date.parse(payload.observedAt) < Date.parse(saved.payload.issuedAt)
-          || result.status === "succeeded" && !isDeepStrictEqual(result.current, saved.payload.candidateLock)
-          || result.status === "failed" && !isDeepStrictEqual(result.current, saved.payload.baseLock)) throw conflict();
-        if (!isDeepStrictEqual(await accepted(operation), saved)) throw conflict();
-        current(payload.observedAt, payload.validUntil);
-        return receipt;
-      });
-      current(observed.payload.observedAt, observed.payload.validUntil);
-      return observed;
-    }
+    readOriginal,
+    finalizeOriginal
   };
+  return target;
 }
