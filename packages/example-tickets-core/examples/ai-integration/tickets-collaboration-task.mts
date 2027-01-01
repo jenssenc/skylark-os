@@ -18,6 +18,8 @@ export type { TicketsReadCollaborationInstallation } from './tickets-collaborati
 
 type Tx = Prisma.TransactionClient;
 type SceneInput = Parameters<typeof createPublicTenantTaskAuthority>[0];
+// 保留正式工厂的端口名称，声明产物不展开公共包内部仓储类型。
+interface TicketsCollaborationPersistence extends ReturnType<typeof createInstalledAiCollaborationPersistence> {}
 const denied = () => new TicketsAiSceneError('permission_denied', 'AI_ACCESS_DENIED');
 const changed = () => new TicketsAiSceneError('basis_changed', 'AI_REVISION_CONFLICT');
 const unavailable = () => new TicketsAiSceneError('original_evidence_unavailable');
@@ -42,7 +44,7 @@ export async function bindTicketsReadCollaborationTask(input: { database: Prisma
     readCollaborationMemberOn: input.readCollaborationMemberOn, creationPermission: permission,
     entryPermission: operation => operations.includes(operation) ? permission : undefined, assertDataAvailable: input.assertDataAvailable,
     assertTaskAction: scope.assertTaskAction, assertReference: scope.assertReference }).bind(input.request, input.signal);
-  const collaboration = createInstalledAiCollaborationPersistence({ db, binding, authority: bound, transactions,
+  const collaboration: TicketsCollaborationPersistence = createInstalledAiCollaborationPersistence({ db, binding, authority: bound, transactions,
     sources: sources.ports, clock: scene.clock, assertDataAvailable: input.assertDataAvailable, assertNodeInput: scope.assertNodeInput });
   const resolve = (live: boolean) => async (sceneCode: string, inputRef: string, native?: Tx) => {
     if (sceneCode !== identity.id) throw denied();
