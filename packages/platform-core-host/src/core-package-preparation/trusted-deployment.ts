@@ -134,6 +134,8 @@ export function createTrustedCorePackageDeploymentExecutor(ports: CorePackageTru
       if (!revalidate || !issue || !accept) throw new CoreAccessError("core_unavailable", "原部署提交端口不可用");
       await revalidate(grant.transaction, structuredClone(grant.decision));
       const payload = CorePackageDeploymentIntentPayloadSchema.parse({ ...grant.decision, format: "core-deployment-intent-1", issuedAt: new Date(now()).toISOString() });
+      // 异步复权可能跨过原窗口；必须在调用签发方前再次同步验时。
+      time(grant.decision.checkedAt, grant.decision.validUntil);
       const intent = CorePackageSignedDeploymentIntentSchema.parse(await issue(structuredClone(payload)));
       if (!isDeepStrictEqual(intent.payload, payload)) throw new CoreAccessError("revision_conflict", "签发方返回了另一份部署意图");
       signature(requireKeys().intent, intent);
