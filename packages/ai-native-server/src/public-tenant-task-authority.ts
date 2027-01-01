@@ -481,8 +481,8 @@ export function createInstalledAiCollaborationWorker(input: WorkerBaseInput & Pi
     const scope = 'bindSources' in input ? input.bindSources(Object.freeze({ principalOn: authority.principalOn })) : input;
     if (!scope || [scope.assertNodeInput, scope.assertReference, scope.assertTaskAction].some(port => typeof port !== 'function')) throw unavailable();
     const { sources, assertNodeInput, assertReference, assertTaskAction } = scope;
-    return { assertReference, assertTaskAction,
-      collaboration: createInstalledAiCollaborationPersistence({ db, transactions, authority, assertDataAvailable, assertNodeInput, binding, sources }) };
+    const collaboration = createInstalledAiCollaborationPersistence({ db, transactions, authority, assertDataAvailable, assertNodeInput, binding, sources });
+    return { assertReference, assertTaskAction, collaboration, installedControl: collaboration };
   });
 }
 
@@ -495,7 +495,9 @@ type WorkerSources = Readonly<{
   readHandoffOn(tx: Tx): ReturnType<SourceChecks['readHandoffOn']>;
 }>;
 type WorkerScope = Readonly<WorkerGuards & { collaboration:
-  Pick<ReturnType<typeof createPublicAiCollaborationPersistence>, 'claimDispatch' | 'assertDispatchOn' | 'resolveExecutionPlanOn'> & { sources?: SourceChecks } }>;
+  Pick<ReturnType<typeof createPublicAiCollaborationPersistence>, 'claimDispatch' | 'assertDispatchOn' | 'resolveExecutionPlanOn'>
+    & { sources?: SourceChecks }; installedControl?: InstalledRootControl }>;
+type InstalledRootControl = Pick<ReturnType<typeof createInstalledAiCollaborationPersistence>, 'replacePlan' | 'registerDispatchOn'>;
 function collaborationWorker(input: WorkerBaseInput, binding: AiCollaborationBinding | undefined,
   bindScope: (authority: Parameters<typeof createPublicAiCollaborationPersistence>[0]['authority']) => WorkerScope) {
   const template = aiCollaborationTemplateIdentity(binding);
@@ -505,6 +507,9 @@ function collaborationWorker(input: WorkerBaseInput, binding: AiCollaborationBin
     throw unavailable();
   const lockSession = PlatformIdentityRepository.bindOriginalOperatorSession(input.identity, originalAiBodyStorageDatabase(db));
   const options = { isolationLevel: 'Serializable', maxWait: 2500, timeout: 5000 } as const;
+  // A completed callback is only an in-process locator for independent root
+  // control. It is not transferable to a second wakeup or an original replay.
+  const completedClaims = new WeakSet<object>();
 
   async function locate(tx: Tx, job: WorkerWakeup) {
     const { scopeId, tenantId, collaborationId, planRevision, nodeId, taskId, dispatchKey } = job;
@@ -669,8 +674,104 @@ function collaborationWorker(input: WorkerBaseInput, binding: AiCollaborationBin
           await checks.resultSources.revalidateOn(tx, request);
         } },
       };
-      return await consume(Object.freeze({ claim, transaction, actions, actionOn, resourceScopes, measuredEffects, resolveExecutionPlanOn,
+      const result = await consume(Object.freeze({ claim, transaction, actions, actionOn, resourceScopes, measuredEffects, resolveExecutionPlanOn,
         ...(sources && { sources: Object.freeze(sources) }) }));
+      completedClaims.add(claim);
+      return result;
+    } finally { authority.close(); }
+  },
+  /** Independent original-member control, never an upgrade of a child Native.
+   * The installed Core still has to prove the original upstream result. */
+  async controlRoot<T>(value: WorkerWakeup, completed: WorkerClaim, consume: (control: Readonly<{
+    transaction: AiTaskTransactionAuthority<Tx>;
+    actionOn(tx: Tx, operation: Action): Promise<AiExecutionContext>;
+    collaboration: InstalledRootControl;
+  }>) => Promise<T>, signal?: AbortSignal): Promise<T> {
+    const parsed = aiCollaborationWorkerWakeup.safeParse(value);
+    if (!binding || !parsed.success || typeof consume !== 'function' || signal?.aborted || !completedClaims.has(completed)) throw denied();
+    completedClaims.delete(completed);
+    const job = parsed.data, source = await db.$transaction(async tx => {
+      await assertDataAvailable(tx);
+      return locate(tx, job);
+    }, options);
+    if (completed.purpose !== 'new_work' || completed.replayed || completed.collaborationId !== job.collaborationId
+      || completed.nodeId !== job.nodeId || completed.taskId !== job.taskId || completed.dispatchKey !== job.dispatchKey
+      || completed.holderId !== job.holderId || completed.fence !== String(BigInt(job.expectedFence) + 1n)
+      || completed.revision !== job.expectedRevision + 1) throw denied();
+    let open = true;
+    const active = () => {
+      if (!open || signal?.aborted || Date.now() >= source.expiresAt || Date.now() >= completed.leaseExpiresAt.getTime()) throw denied();
+    };
+    const originalKey = requestFingerprint(source);
+    const verifyClaimOn = async (tx: Tx, rootCAS = false) => {
+      const dispatch = await tx.aiCollaborationDispatch.findUnique({ where: { scopeId_collaborationId_nodeId: {
+        scopeId: job.scopeId, collaborationId: job.collaborationId, nodeId: job.nodeId } } });
+      if (!dispatch || dispatch.taskId !== job.taskId || dispatch.dispatchKey !== job.dispatchKey || dispatch.grantId !== source.grantId
+        || dispatch.fence !== BigInt(completed.fence) || dispatch.holderId !== completed.holderId
+        || dispatch.leaseExpiresAt.getTime() !== completed.leaseExpiresAt.getTime()) throw denied();
+      if (rootCAS) {
+        const root = await tx.aiCollaboration.findUnique({ where: { scopeId_id: { scopeId: job.scopeId, id: job.collaborationId } } });
+        if (!root || root.revision !== completed.revision || root.planRevision !== job.planRevision) throw denied();
+      }
+      active();
+    };
+    // Plan CAS is checked before entry. After replacePlan, retain the original
+    // session/grant rather than requiring the now-superseded plan revision.
+    const lock = async (tx: Tx) => {
+      active();
+      const member = await lockSession(tx, source);
+      const root = await tx.aiCollaboration.findUnique({ where: { scopeId_id: { scopeId: job.scopeId, id: job.collaborationId } } });
+      if (!root || root.ownerId !== source.userId || root.rootTaskId !== job.collaborationId || root.cancelRequestedAt
+        || root.activeGrantId !== source.grantId || root.expiresAt.getTime() <= Date.now()) throw denied();
+      assertAiCollaborationTemplate(root, binding);
+      const grant = await tx.aiCollaborationGrant.findUnique({ where: { id: source.grantId } });
+      if (!grant || !matchesAiCollaborationGrant(root, grant) || grant.sourceSessionId !== source.sessionId
+        || grant.sourceSessionWorkspaceId !== source.workspaceId || grant.fingerprint !== source.fingerprint
+        || grant.expiresAt.getTime() !== source.expiresAt) throw denied();
+      await verifyClaimOn(tx);
+      active();
+      return member;
+    };
+    const authority = await bindAccount({ db, entryPermission, assertDataAvailable,
+      readCollaborationMemberOn: input.readCollaborationMemberOn,
+      async assertTaskAction(reader, context, id, operation, tx) {
+        if (id !== job.collaborationId) throw denied();
+        await scope.assertTaskAction(reader, context, id, operation, tx);
+      },
+      async assertReference(tx, context, reference) {
+        if (reference.kind !== 'task' && reference.kind !== 'task_control' || reference.taskId !== job.collaborationId) throw denied();
+        await scope.assertReference(tx, context, reference);
+        await lock(tx);
+      }
+    }, 'operator', {
+      tenantId: source.tenantId, userId: source.userId,
+      accessSession: { sessionId: source.sessionId, workspaceId: source.workspaceId, expiresAt: source.expiresAt / 1000 },
+      active, lock, close() { open = false; },
+      authenticate: () => db.$transaction(async tx => (await lock(tx)).user, options),
+      observe: read => db.$transaction(read, options)
+    });
+    const scope: WorkerScope = (() => {
+      try { return Object.freeze(bindScope(authority)); }
+      catch (error) { authority.close(); throw error; }
+    })();
+    try {
+      const control = scope.installedControl;
+      if (!control) throw denied();
+      // The original strict boundary rejects this new binding inside a held
+      // child transaction; no child authority is forwarded to the callback.
+      return await transactions.withAiTaskTransactionAuthority(authority.transaction, async () => {
+        await db.$transaction(async tx => {
+          if (requestFingerprint(await locate(tx, job)) !== originalKey) throw denied();
+          await verifyClaimOn(tx, true);
+          await transactions.withAiTaskTransaction(tx, { kind: 'task_control', taskId: job.collaborationId },
+            () => authority.actionOn(tx, job.collaborationId, 'transition_task'));
+        }, options);
+        active();
+        return consume(Object.freeze({ transaction: authority.transaction,
+          actionOn: (tx: Tx, operation: Action) => authority.actionOn(tx, job.collaborationId, operation),
+          collaboration: Object.freeze({ replacePlan: control.replacePlan.bind(control),
+            registerDispatchOn: control.registerDispatchOn.bind(control) }) }));
+      });
     } finally { authority.close(); }
   } });
 }
