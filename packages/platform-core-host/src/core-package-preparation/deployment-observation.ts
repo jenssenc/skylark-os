@@ -16,20 +16,21 @@ const evidence = z.object({ targetId: reference, operation: CorePackageDeploymen
   acceptedIntentSha256: CoreArtifactHashSchema, observationId: reference,
   observedAt: z.string().datetime(), validUntil: z.string().datetime() }).strict();
 const publication = z.discriminatedUnion("status", [
-  evidence.extend({ status: z.literal("published"), receipt: reference, releaseId: reference, lockSha256: CoreArtifactHashSchema }).strict(),
+  evidence.extend({ status: z.literal("published"), receipt: reference, releaseId: reference, lockSha256: CoreArtifactHashSchema, buildSha256: CoreArtifactHashSchema.optional() }).strict(),
   evidence.extend({ status: z.literal("failed"), receipt: reference }).strict(),
   evidence.extend({ status: z.literal("pending") }).strict(), evidence.extend({ status: z.literal("unknown") }).strict()
 ]);
 const runtime = evidence.extend({ releaseId: reference, lock: CoreDeploymentLockSchema,
-  lockSha256: CoreArtifactHashSchema, unsettledChange: z.boolean() }).strict();
+  lockSha256: CoreArtifactHashSchema, buildSha256: CoreArtifactHashSchema.optional(), unsettledChange: z.boolean() }).strict();
 const check = evidence.extend({ releaseId: reference, lockSha256: CoreArtifactHashSchema,
-  receipt: reference, status: z.enum(["passed", "failed", "unknown"]) }).strict();
-const unchanged = evidence.extend({ lockSha256: CoreArtifactHashSchema, receipt: reference, unsettledChange: z.literal(false) }).strict();
+  buildSha256: CoreArtifactHashSchema.optional(), receipt: reference, status: z.enum(["passed", "failed", "unknown"]) }).strict();
+const unchanged = evidence.extend({ lockSha256: CoreArtifactHashSchema, buildSha256: CoreArtifactHashSchema.optional(), receipt: reference, unsettledChange: z.literal(false) }).strict();
 const factsSchema = evidence.extend({ publication: publication.nullable(), runtime: runtime.nullable(),
   health: check.nullable(), smoke: check.nullable(), unchanged: unchanged.nullable() }).strict();
 
 /** 受管方对同一原发布的一致观察；每份凭证须带原号、原受理指纹、观察组和独立有效期。
- * null 是缺来源，不能填候选预检或把缺失当通过。lockSha256 是实际原文件摘要，非 JSON 重算值。 */
+ * null 是缺来源，不能填候选预检或把缺失当通过。lockSha256 是实际原文件摘要，非 JSON 重算值。
+ * buildSha256 是实际构建原凭证的 payload 指纹（含 API/Web），不从意图、源码锁或 releaseId 回填；缺失不确认终态。 */
 export type CorePackageDeploymentObservationFacts = z.infer<typeof factsSchema>;
 export interface CorePackageDeploymentObservationAuthority {
   readonly targetId: string;
@@ -112,29 +113,38 @@ export function createCorePackageDeploymentObservation(input: {
           time(from, until);
           const running = facts.runtime, published = facts.publication;
           for (const proof of [facts.health, facts.smoke]) {
-            if (proof && running && (proof.releaseId !== running.releaseId || proof.lockSha256 !== running.lockSha256)) throw conflict();
+            if (proof && running && (proof.releaseId !== running.releaseId || proof.lockSha256 !== running.lockSha256
+              || proof.buildSha256 && running.buildSha256 && proof.buildSha256 !== running.buildSha256)) throw conflict();
           }
-          if (facts.unchanged && running && facts.unchanged.lockSha256 !== running.lockSha256) throw conflict();
+          if (facts.unchanged && running && (facts.unchanged.lockSha256 !== running.lockSha256
+            || facts.unchanged.buildSha256 && running.buildSha256 && facts.unchanged.buildSha256 !== running.buildSha256)) throw conflict();
           const query = { sha256: operation.sha256, dispatchId: operation.dispatchId };
           let observation: CorePackageSignedDeploymentObservation["payload"]["observation"] = { ...query, status: "unknown" };
           let verification: CorePackageSignedDeploymentObservation["payload"]["verification"] = { status: "unknown" };
           if (published?.status === "pending") {
             observation = { ...query, status: "pending" }; verification = { status: "pending" };
           } else if (published?.status === "published" && running && running.unsettledChange === false
+            && original.baseBuildSha256 && original.candidateBuildSha256
             && published.releaseId === running.releaseId && published.lockSha256 === original.candidateLockSha256
             && running.lockSha256 === original.candidateLockSha256 && isDeepStrictEqual(running.lock, original.candidateLock)
+            && published.buildSha256 === original.candidateBuildSha256 && running.buildSha256 === original.candidateBuildSha256
+            && facts.health?.buildSha256 === original.candidateBuildSha256 && facts.smoke?.buildSha256 === original.candidateBuildSha256
             && facts.health?.status === "passed" && facts.smoke?.status === "passed") {
             observation = { ...query, status: "succeeded", receipt: published.receipt, current: running.lock };
-            verification = { status: "succeeded", healthReceipt: facts.health.receipt, smokeReceipt: facts.smoke.receipt };
+            verification = { status: "succeeded", healthReceipt: facts.health.receipt, smokeReceipt: facts.smoke.receipt, buildSha256: running.buildSha256 };
           } else if (published?.status === "failed" && running && running.unsettledChange === false
+            && original.baseBuildSha256 && original.candidateBuildSha256
             && running.lockSha256 === original.baseLockSha256 && isDeepStrictEqual(running.lock, original.baseLock)
-            && facts.unchanged?.lockSha256 === original.baseLockSha256) {
+            && running.buildSha256 === original.baseBuildSha256 && facts.unchanged?.buildSha256 === original.baseBuildSha256
+            && facts.unchanged.lockSha256 === original.baseLockSha256) {
             observation = { ...query, status: "failed", receipt: published.receipt, current: running.lock };
-            verification = { status: "failed", unchangedReceipt: facts.unchanged.receipt, unsettledChange: false };
+            verification = { status: "failed", unchangedReceipt: facts.unchanged.receipt, unsettledChange: false, buildSha256: running.buildSha256 };
           }
           const payload = CorePackageSignedDeploymentObservationSchema.shape.payload.parse({
             format: "core-deployment-receipt-1", targetId, operation, baseLockSha256: original.baseLockSha256,
             candidateLockSha256: original.candidateLockSha256, baseLock: original.baseLock, candidateLock: original.candidateLock,
+            ...(original.baseBuildSha256 ? { baseBuildSha256: original.baseBuildSha256 } : {}),
+            ...(original.candidateBuildSha256 ? { candidateBuildSha256: original.candidateBuildSha256 } : {}),
             observedAt: new Date(from).toISOString(), validUntil: new Date(until).toISOString(), observation, verification
           });
           await current(); time(from, until);

@@ -59,11 +59,14 @@ export const CorePackageDeploymentReviewSchema = CorePackageDeploymentRequestSch
 export type CorePackageDeploymentReview = {
   status: "checked"; deployment: "pending"; sha256: string; targetId: string;
   baseLockSha256: string; candidateLockSha256: string;
+  /** 原验签构建 payload 的指纹，含 API/Web 字节及 CI；旧材料缺失时不得推导新部署。 */
+  baseBuildSha256?: string; candidateBuildSha256?: string;
   currentReceipt: string; recoveryReceipt: string; validUntil: string;
 };
 export const CorePackageDeploymentReviewResultSchema = z.union([unavailable, z.object({
   status: z.literal("checked"), deployment: z.literal("pending"), sha256: CoreArtifactHashSchema, targetId: reference,
   baseLockSha256: CoreArtifactHashSchema, candidateLockSha256: CoreArtifactHashSchema,
+  baseBuildSha256: CoreArtifactHashSchema.optional(), candidateBuildSha256: CoreArtifactHashSchema.optional(),
   currentReceipt: reference, recoveryReceipt: reference, validUntil: z.string().datetime()
 }).strict()]);
 export interface CorePackageDeploymentMaterialsSource {

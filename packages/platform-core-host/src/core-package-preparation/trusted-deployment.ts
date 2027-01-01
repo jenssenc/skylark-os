@@ -17,6 +17,8 @@ const instant = z.string().datetime();
 const binding = { targetId: reference, operation: CorePackageDeploymentOperationSchema,
   /** 原文件摘要与解析后的组合分别绑定，不从 JSON 重排后的字节冒充原文件摘要。 */
   baseLockSha256: CoreArtifactHashSchema, candidateLockSha256: CoreArtifactHashSchema,
+  /** 原受信构建的 payload 指纹；旧原件可缺省，不能用源码锁或 releaseId 补齐。 */
+  baseBuildSha256: CoreArtifactHashSchema.optional(), candidateBuildSha256: CoreArtifactHashSchema.optional(),
   baseLock: CoreDeploymentLockSchema, candidateLock: CoreDeploymentLockSchema };
 
 /** 该决定须由原当前部署权、许可和维护批准权威在传入事务内取得；它不是浏览器输入。 */
@@ -37,8 +39,8 @@ export const CorePackageSignedDeploymentObservationSchema = signed(z.object({ ..
   observation: CorePackageDeploymentObservationSchema,
   /** 成功仍须目标核真实运行、健康和约定冒烟；失败须核原锁与无未决切换。 */
   verification: z.discriminatedUnion("status", [
-    z.object({ status: z.literal("succeeded"), healthReceipt: reference, smokeReceipt: reference }).strict(),
-    z.object({ status: z.literal("failed"), unchangedReceipt: reference, unsettledChange: z.literal(false) }).strict(),
+    z.object({ status: z.literal("succeeded"), healthReceipt: reference, smokeReceipt: reference, buildSha256: CoreArtifactHashSchema.optional() }).strict(),
+    z.object({ status: z.literal("failed"), unchangedReceipt: reference, unsettledChange: z.literal(false), buildSha256: CoreArtifactHashSchema.optional() }).strict(),
     z.object({ status: z.literal("pending") }).strict(), z.object({ status: z.literal("unknown") }).strict()
   ])
 }).strict());
@@ -136,9 +138,12 @@ export function createTrustedCorePackageDeploymentExecutor(ports: CorePackageTru
         || !Number.isFinite(Date.parse(review.validUntil))
         || review.candidateLockSha256 !== candidate.plan.files.find(file => file.file === "deployment/core.deployment.lock.json")?.sha256)
         throw new CoreAccessError("revision_conflict", "派发须绑定原事务、目标和同一份已核交付材料");
+      if (!CoreArtifactHashSchema.safeParse(review.baseBuildSha256).success || !CoreArtifactHashSchema.safeParse(review.candidateBuildSha256).success)
+        throw new CoreAccessError("core_unavailable", "新部署缺少已核的两版原构建身份");
       const decision = CorePackageDeploymentDecisionSchema.parse(await authorize(transaction, structuredClone(op), structuredClone(candidate), structuredClone(review)));
       if (decision.targetId !== targetId || !isDeepStrictEqual(decision.operation, op)
         || decision.baseLockSha256 !== review.baseLockSha256 || decision.candidateLockSha256 !== review.candidateLockSha256
+        || decision.baseBuildSha256 !== review.baseBuildSha256 || decision.candidateBuildSha256 !== review.candidateBuildSha256
         || !isDeepStrictEqual(decision.baseLock, candidate.plan.base) || !isDeepStrictEqual(decision.candidateLock, candidate.plan.candidate)
         || Date.parse(decision.validUntil) > Date.parse(review.validUntil))
         throw new CoreAccessError("revision_conflict", "部署决定与原主体、批准、候选或维护窗口不一致");
@@ -193,6 +198,15 @@ export function createTrustedCorePackageDeploymentExecutor(ports: CorePackageTru
         || result.status === "failed" && !isDeepStrictEqual(result.current, payload.baseLock))
         throw new CoreAccessError("revision_conflict", "目标原收据、实际锁或核验依据不一致");
       time(payload.observedAt, payload.validUntil);
+      if (result.status === "succeeded" || result.status === "failed") {
+        const actualBuild = payload.verification.status === "succeeded" || payload.verification.status === "failed"
+          ? payload.verification.buildSha256 : undefined;
+        // 旧收据仍可核身份和原号，但源码锁及互相相等的 releaseId 不证明运行了哪份编译产物。
+        if (!payload.baseBuildSha256 || !payload.candidateBuildSha256 || !actualBuild)
+          return { status: "unknown", sha256: op.sha256, dispatchId: op.dispatchId };
+        if (actualBuild !== (result.status === "succeeded" ? payload.candidateBuildSha256 : payload.baseBuildSha256))
+          throw new CoreAccessError("revision_conflict", "原收据的实际运行构建与原部署决定不一致");
+      }
       return result;
     }
   };
