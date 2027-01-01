@@ -1,7 +1,7 @@
 import { useLocale } from "@rental-os/platform-admin/locale";
 import { Alert, Button, DataTableText, DatePicker, Form, ListSection, RecordDetailStack, RecordFacts,
   Table, useCompactList } from "@rental-os/platform-admin/ui";
-import { type DispatchItem, type DispatchManifestItem, type DispatchPlan, type DispatchPreview, type TransportLoad } from "@rental-os/rental-core";
+import { assetProfileId, type DispatchItem, type DispatchManifestItem, type DispatchPlan, type DispatchPreview, type TransportLoad } from "@rental-os/rental-core";
 import { isValidTimeZone } from "@rental-os/rental-core/business-day";
 import { businessDateBinding, businessInstantValid } from "../business-date";
 import { rentalOrderSessionIdentity, useRentalOrderContext } from "../orders/page-context";
@@ -64,20 +64,35 @@ export function DispatchGoods({ items }: { items: (DispatchItem | DispatchManife
 // 只接受按原站序冻结的清单。改派后不能用同号订单的新配货补写旧站。
 export function matchesManifest(plan: DispatchPlan, preview: DispatchPreview) {
   const manifest = preview.manifest;
-  if (!manifest || manifest.length !== plan.stops.length) return false;
+  if (!Array.isArray(manifest) || !Array.isArray(plan.stops) || !plan.stops.length || plan.stops.length > 100
+    || manifest.length !== plan.stops.length) return false;
+  const orders = new Set<string>(), allocationsSeen = new Set<string>();
   return manifest.every((entry, index) => {
     const stop = plan.stops[index];
+    if (!entry || !stop || !stop.source || stop.source.kind !== "local" || !["outbound", "collection"].includes(stop.source.direction)
+      || !assetProfileId.safeParse(entry.orderId).success || entry.orderId !== stop.source.orderId || orders.has(entry.orderId)
+      || !Array.isArray(entry.items) || !entry.items.length || !Array.isArray(stop.goods)
+      || stop.goods.some(item => !item || !assetProfileId.safeParse(item.allocationId).success
+        || !Number.isSafeInteger(item.quantity) || item.quantity <= 0)) return false;
     const allocations = new Map(stop.goods.map(item => [item.allocationId, item.quantity]));
-    return entry.orderId === stop.source.orderId && allocations.size === stop.goods.length && entry.items.length === allocations.size
-      && new Set(entry.items.map(item => item.allocationId)).size === entry.items.length
-      && entry.items.every(item => item.quantity === allocations.get(item.allocationId) && item.quantity <= item.sourceQuantity);
+    if (allocations.size !== stop.goods.length || entry.items.length !== allocations.size) return false;
+    orders.add(entry.orderId);
+    return entry.items.every(item => {
+      if (!item || !assetProfileId.safeParse(item.allocationId).success || !assetProfileId.safeParse(item.orderLineId).success
+        || !assetProfileId.safeParse(item.itemGroupId).success || item.assetId !== null && !assetProfileId.safeParse(item.assetId).success
+        || allocationsSeen.has(item.allocationId) || allocationsSeen.size >= 1000
+        || !Number.isSafeInteger(item.quantity) || item.quantity <= 0 || !Number.isSafeInteger(item.sourceQuantity)
+        || item.quantity !== allocations.get(item.allocationId) || item.sourceQuantity < item.quantity) return false;
+      allocationsSeen.add(item.allocationId);
+      return true;
+    });
   });
 }
 
 /** 返仓或接管仅定位原冻结份额，缺证或冲突时不给出已核的物品归属。 */
 export function dispatchManifestPortions(plan: DispatchPlan, preview: DispatchPreview,
   portions: ReadonlyArray<Pick<DispatchItem, "allocationId" | "quantity">> | undefined) {
-  if (!matchesManifest(plan, preview) || !Array.isArray(portions)) return null;
+  if (!matchesManifest(plan, preview) || !Array.isArray(portions) || portions.some(item => !item)) return null;
   const manifest = preview.manifest!.flatMap(entry => entry.items.map(item => ({
     ...item, orderId: entry.orderId, plannedQuantity: item.quantity
   })));

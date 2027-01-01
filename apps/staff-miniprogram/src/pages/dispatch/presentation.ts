@@ -20,15 +20,23 @@ function weight(load: TransportLoad) {
 }
 export function manifestMatches(route: DispatchRouteDetail) {
   const { plan, preview } = route;
-  if (!preview.manifest || preview.manifest.length !== plan.stops.length) return false;
-  const seen = new Set<string>();
+  if (!Array.isArray(preview.manifest) || !Array.isArray(plan.stops) || !plan.stops.length || plan.stops.length > 100
+    || preview.manifest.length !== plan.stops.length) return false;
+  const id = (value: unknown) => typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,190}$/u.test(value);
+  const seen = new Set<string>(), orders = new Set<string>();
   return preview.manifest.every((row, index) => {
     const stop = plan.stops[index];
-    if (row.orderId !== stop.source.orderId || !row.items.length || stop.goods.length !== row.items.length) return false;
+    if (!row || !stop || !stop.source || stop.source.kind !== "local" || !["outbound", "collection"].includes(stop.source.direction)
+      || !id(row.orderId) || row.orderId !== stop.source.orderId || orders.has(row.orderId)
+      || !Array.isArray(row.items) || !row.items.length || !Array.isArray(stop.goods) || stop.goods.length !== row.items.length
+      || stop.goods.some(item => !item || !id(item.allocationId) || !Number.isSafeInteger(item.quantity) || item.quantity <= 0)) return false;
     const goods = new Map(stop.goods.map(item => [item.allocationId, item.quantity]));
+    if (goods.size !== stop.goods.length) return false;
+    orders.add(row.orderId);
     return row.items.every(item => {
-      if (seen.has(item.allocationId) || !Number.isSafeInteger(item.quantity) || item.quantity <= 0
-        || item.quantity !== goods.get(item.allocationId) || !(item.sourceQuantity >= item.quantity)) return false;
+      if (!item || !id(item.allocationId) || !id(item.orderLineId) || !id(item.itemGroupId) || item.assetId !== null && !id(item.assetId)
+        || seen.has(item.allocationId) || seen.size >= 1000 || !Number.isSafeInteger(item.quantity) || item.quantity <= 0
+        || !Number.isSafeInteger(item.sourceQuantity) || item.quantity !== goods.get(item.allocationId) || item.sourceQuantity < item.quantity) return false;
       seen.add(item.allocationId);
       return true;
     });
@@ -61,6 +69,7 @@ export function manifestItemsFor(
   const all = route.preview.manifest!.flatMap(row => row.items), seen = new Set<string>();
   const items: DispatchManifestItem[] = [];
   for (const row of goods) {
+    if (!row) return null;
     const matches = all.filter(item => item.allocationId === row.allocationId);
     if (seen.has(row.allocationId) || matches.length !== 1 || !Number.isSafeInteger(row.quantity)
       || row.quantity <= 0 || row.quantity > matches[0].quantity) return null;

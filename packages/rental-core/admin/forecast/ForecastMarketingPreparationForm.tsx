@@ -1,6 +1,6 @@
 /** 采用只复核保存原营销草稿。规则原样带回，发布与旧单计价沿原营销业务。 */
 import { useEffect, useMemo, useRef, useState } from "react";
-import { resolveCorePageLocation } from "@rental-os/core-contracts";
+import { corePageKey, resolveCorePageLocation } from "@rental-os/core-contracts";
 import { UnsavedChangesGuard, useCorePageHost } from "@rental-os/platform-admin/core";
 import { formSnapshotFingerprint } from "@rental-os/platform-admin/forms";
 import { ActionButton, Alert, App, Button, Checkbox, Form, Input, RecordDisclosure, RecordFacts, SaveButton, Table, useCompactList } from "@rental-os/platform-admin/ui";
@@ -72,14 +72,19 @@ export function ForecastMarketingPreparationForm({ value, preparation, target, c
     document.addEventListener("visibilitychange", hidden); window.addEventListener("pagehide", clear);
     return () => { generation.current++; document.removeEventListener("visibilitychange", hidden); window.removeEventListener("pagehide", clear); };
   }, []);
+  const canOpenOriginal = () => forecastMarketingReadPermissions.some(code => context.getSession().hasPermission(code))
+    && host.pages.has(corePageKey("rental", RENTAL_COMMERCIAL_PAGES.marketingPlanDetail.id))
+    && host.canAccess("rental", RENTAL_COMMERCIAL_PAGES.marketingPlanDetail.permissions);
   const openOriginal = () => {
-    check(); host.navigate(resolveCorePageLocation(host.pages, { coreId: "rental", pageId: RENTAL_COMMERCIAL_PAGES.marketingPlanDetail.id,
+    check();
+    if (!canOpenOriginal()) return;
+    host.navigate(resolveCorePageLocation(host.pages, { coreId: "rental", pageId: RENTAL_COMMERCIAL_PAGES.marketingPlanDetail.id,
       params: { planId: target.objectId } }));
   };
   return <>
     <Alert type="info" title={t("复核原营销草稿。发布、资格和正式报价继续沿原营销流程。")} />
     <ForecastMarketingPreparationFacts target={target} />
-    <Button onClick={openOriginal}>{t("打开原营销方案")}</Button>
+    {canOpenOriginal() && <Button onClick={openOriginal}>{t("打开原营销方案")}</Button>}
     {operation.pending && <Alert type="warning" title={t("原营销草稿结果待核，仅读取原号。")}
       description={operation.pending.operationId} action={<ActionButton label={t("核对原操作")} disabled={operation.busy} onAction={async () => {
         const id = await operation.reconcile(); check(); if (id === target.objectId) setSaved({ id });

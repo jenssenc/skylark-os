@@ -1,6 +1,6 @@
 /** 原合作草稿按准备中冻结的条款复核保存；签约、真实接收和验收分别回原业务。 */
 import { useEffect, useMemo, useRef, useState } from "react";
-import { resolveCorePageLocation } from "@rental-os/core-contracts";
+import { corePageKey, resolveCorePageLocation } from "@rental-os/core-contracts";
 import { UnsavedChangesGuard, useCorePageHost } from "@rental-os/platform-admin/core";
 import { formSnapshotFingerprint } from "@rental-os/platform-admin/forms";
 import { ActionButton, Alert, App, Button, Checkbox, Form, Input, SaveButton } from "@rental-os/platform-admin/ui";
@@ -31,6 +31,8 @@ export function ForecastSupplyPreparationForm({ value, preparation, target, cont
       && rentalOrderSessionIdentity(session, context.runtime.currentSessionEpoch()) === scope
       && [PARTNER_VIEW, "rental-os:station:view"].every(code => session.hasPermission(code));
   };
+  const canOpenOriginal = () => mayRead() && host.pages.has(corePageKey("rental", PARTNER_PAGES.detail.id))
+    && host.canAccess("rental", PARTNER_PAGES.detail.permissions);
   const canWrite = () => mayRead() && context.getSession().hasPermission(PARTNER_MANAGE)
     && ["rental-core:catalog:view", "rental-core:catalog:manage"].some(code => context.getSession().hasPermission(code));
   const api = createRentalPartnerClient({ contextVersion: () => context.runtime.currentSessionEpoch(),
@@ -94,11 +96,13 @@ export function ForecastSupplyPreparationForm({ value, preparation, target, cont
         ? <ActionButton label={t("核对原操作")} disabled={work.busy} onAction={async () => { await work.run(); }} /> : undefined} />}
     {receipt && <Alert type={receipt.status === "committed" ? "success" : "warning"} title={t(receipt.status === "committed" ? "原合作草稿已保存" : "原合作草稿保存已拒绝")}
       description={receipt.id + " · " + receipt.operationId} />}
-    <Button onClick={() => {
-      work.check(); assertAdvice(); host.navigate(resolveCorePageLocation(host.pages, {
+    {canOpenOriginal() && <Button onClick={() => {
+      work.check(); assertAdvice();
+      if (!canOpenOriginal()) return;
+      host.navigate(resolveCorePageLocation(host.pages, {
         coreId: "rental", pageId: PARTNER_PAGES.detail.id, params: { agreementId: target.objectId }
       }));
-    }}>{t("打开原合作协议")}</Button>
+    }}>{t("打开原合作协议")}</Button>}
     <UnsavedChangesGuard dirty={editor.dirty} busy={editor.busy} />
     <Form form={form} layout="vertical" {...editor.formProps} disabled={editor.busy || expired || work.busy || !!work.pending || !!receipt}
       onValuesChange={(changed, values) => {

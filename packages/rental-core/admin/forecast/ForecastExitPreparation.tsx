@@ -1,6 +1,6 @@
 /** 采用准备只打开原退出表单。保留预分配对象/原号，提交前复读权属与建议，未知不换号重做。 */
 import { useEffect, useRef, useState } from "react";
-import { resolveCorePageLocation } from "@rental-os/core-contracts";
+import { corePageKey, resolveCorePageLocation } from "@rental-os/core-contracts";
 import { useCorePageHost } from "@rental-os/platform-admin/core";
 import { formSnapshotFingerprint } from "@rental-os/platform-admin/forms";
 import { ActionButton, Alert, Button, RecordFacts } from "@rental-os/platform-admin/ui";
@@ -9,7 +9,7 @@ import { ASSET_EXIT_READ_CODES, type AssetExitCommand, type AssetExitReceipt, ty
 import { createRentalForecastClient } from "@rental-os/rental-core/clients/forecast";
 import { AssetExitEditor } from "../catalog/AssetExitEditor";
 import { useRentalCatalogPageContext } from "../catalog/page-context";
-import { assetExitLocation } from "../catalog/pages";
+import { assetExitLocation, RENTAL_CATALOG_PAGES } from "../catalog/pages";
 import { parseExitReference, type ExitRef } from "../catalog/asset-exit-reference";
 import { useAssetOperation } from "../catalog/useAssetOperation";
 import { rentalOrderSessionIdentity, type RentalOrderPageContext } from "../orders/page-context";
@@ -34,6 +34,8 @@ export function ForecastExitPreparation({ value, preparation, target, context, s
           && ["rental-core:asset:profile:view", "rental-core:asset:profile:manage"].some(has)
         : ["rental-core:asset:batch:view", "rental-core:asset:batch:manage"].some(has));
   };
+  const canOpenOriginal = () => mayRead() && host.pages.has(corePageKey("rental", RENTAL_CATALOG_PAGES.exitDetail.id))
+    && host.canAccess("rental", RENTAL_CATALOG_PAGES.exitDetail.permissions);
   const matches = (ref: ExitRef, result: Exclude<AssetExitReceipt, { status: "unknown" }>) => result.id === ref.id
     && result.operationId === ref.operationId && result.action === ref.action && (result.status === "committed"
       ? result.revision === ref.expectedRevision + 1 : result.expectedRevision === ref.expectedRevision);
@@ -133,8 +135,10 @@ export function ForecastExitPreparation({ value, preparation, target, context, s
         onAction={async () => { await work.run(); currentSource.current = undefined; setSource(undefined); }} /> : undefined} />}
     {receipt && <Alert type={receipt.status === "committed" ? "success" : "warning"}
       title={t(receipt.status === "committed" ? "原退出申请已记录" : "原退出申请明确拒绝")}
-      description={receipt.id + " · " + receipt.operationId} action={receipt.status === "committed" ? <Button onClick={() => {
-        work.check(); assertAdvice(); host.navigate(resolveCorePageLocation(host.pages, assetExitLocation(receipt.id)));
+      description={receipt.id + " · " + receipt.operationId} action={receipt.status === "committed" && canOpenOriginal() ? <Button onClick={() => {
+        work.check(); assertAdvice();
+        if (!canOpenOriginal()) return;
+        host.navigate(resolveCorePageLocation(host.pages, assetExitLocation(receipt.id)));
       }}>{t("读取原退出单")}</Button> : undefined} />}
     {!expired && !receipt && !value.effect?.originalRevision && context.session.hasPermission("rental-core:asset:exit:manage")
       && <ActionButton label={t("打开原退出申请")} pending={busy} disabled={work.busy || work.blocked || !!work.pending} onAction={open} />}

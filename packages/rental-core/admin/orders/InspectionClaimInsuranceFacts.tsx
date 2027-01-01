@@ -7,13 +7,22 @@ import { useInsuranceText } from "./inspection-claim-insurance-messages";
 
 export function InsuranceProductFacts({ product }: { product: InsuranceProduct }) {
   const { t } = useInsuranceText();
+  const subjectKinds = { serialized: "按序列号实物", quantity: "按数量实物", order_line: "原订单行" };
   return <RecordDetailStack><RecordFacts items={[
     { key: "name", label: t("保险产品"), value: product.name },
     { key: "insurer", label: t("保险人"), value: product.insurer.name + " · " + product.insurer.id },
     { key: "id", label: t("原产品与版本"), value: product.productId + " · " + product.productVersion, wide: true },
     { key: "terms", label: t("原条款与版本"), value: product.termsVersion },
-    { key: "hash", label: t("条款摘要"), value: product.termsHash, wide: true }
-  ]} /><RecordDisclosure title={t("条款原文")}><p style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{product.terms}</p></RecordDisclosure></RecordDetailStack>;
+    { key: "hash", label: t("条款摘要"), value: product.termsHash, wide: true },
+    { key: "regions", label: t("原产品适用区域"), value: product.regions.join(" · "), wide: true },
+    { key: "categories", label: t("原产品适用品类"), value: product.categoryCodes.join(" · "), wide: true },
+    { key: "models", label: t("原产品限定商品"), value: product.itemGroupIds.length ? product.itemGroupIds.join(" · ") : t("未限定具体商品"), wide: true },
+    { key: "subjects", label: t("原产品标的类型"), value: product.subjectKinds.map(kind => t(subjectKinds[kind])).join(" · ") },
+    { key: "validity", label: t("原产品有效期间"), value: product.validFrom + " → " + product.validTo, wide: true },
+    { key: "amend", label: t("原产品批改许可"), value: t(product.changeSupported ? "允许" : "不允许") },
+    { key: "cancel", label: t("原产品退保许可"), value: t(product.cancellationSupported ? "允许" : "不允许") }
+  ]} /><p>{t("产品适用条件不替代保险人原资格结论，也不改写已签发保单。")}</p>
+    <RecordDisclosure title={t("条款原文")}><p style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{product.terms}</p></RecordDisclosure></RecordDetailStack>;
 }
 
 export function InsuranceCoverageFacts({ value }: { value: InsuranceOffer | InsurancePolicy }) {

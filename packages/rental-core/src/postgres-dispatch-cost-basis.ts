@@ -1,6 +1,6 @@
 /** 运输费用只认已执行原事件。装载和收回按原分配取量，承运包裹缺内容时不推算资产。 */
 import { ConflictException, NotFoundException } from "@nestjs/common";
-import { readDispatchOrigin } from "./postgres-dispatch-source";
+import { readDispatchOrigin, verifyDispatchOriginAccess } from "./postgres-dispatch-source";
 import { dispatchCargoLosses, dispatchDeparture, dispatchHandovers, readDispatchRoute } from "./postgres-dispatch-storage";
 import { loadDispatchManifest } from "./postgres-dispatch-execution";
 import { requireDispatchGoods } from "./transport-dispatch-load";
@@ -115,5 +115,5 @@ export async function verifyDispatchCostTaskAccess(tx: DispatchTx, actor: Dispat
   }
   const source = task.kind === "carrier" ? { kind: "carrier" as const, orderId: task.orderId }
     : { kind: "transfer" as const, assetId: task.assetId, transferId: task.transferId };
-  await readDispatchOrigin(tx, actor, services, source);
+  await verifyDispatchOriginAccess(tx, actor, services, source);
 }

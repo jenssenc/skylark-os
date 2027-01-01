@@ -35,8 +35,10 @@ function receiptText(result: TaskReceipt) {
     + (result.referenceCleanupPending ? "\n原结果已核实，本机提交定位尚未清理。请保留原操作号并继续核对原结果。" : "");
 }
 function sameRevision(before: DispatchRouteDetail, after: DispatchRouteDetail, site: string) {
+  // 计划摘要不能代替冻结物品、原预约与装载依据的逐项复核。变化后须回到重读的清单重新确认。
   return canReadTask(after, site, before.routeId) && before.revision === after.revision && before.planRevision === after.planRevision
-    && before.stop === after.stop && before.state === after.state && before.action === after.action && before.preview.planHash === after.preview.planHash
+    && before.stop === after.stop && before.state === after.state && before.action === after.action
+    && JSON.stringify(before.plan) === JSON.stringify(after.plan) && JSON.stringify(before.preview) === JSON.stringify(after.preview)
     && JSON.stringify(before.execution) === JSON.stringify(after.execution) && JSON.stringify(before.relief) === JSON.stringify(after.relief)
     && JSON.stringify(before.returnLoad) === JSON.stringify(after.returnLoad) && JSON.stringify(before.incident) === JSON.stringify(after.incident);
 }

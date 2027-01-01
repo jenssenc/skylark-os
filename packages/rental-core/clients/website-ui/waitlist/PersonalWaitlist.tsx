@@ -98,7 +98,7 @@ function latestMatch(row: Pick<WaitlistDetail, "lastMatch" | "lastMatchState">, 
 /** 原单独立核权。展示本人可见的原行、逐笔履约和约定时间，实际时刻缺失时保留待核。 */
 function LinkedOrder({ owner, id, at }: { owner: Owner; id: string; at(value: string): string }) {
   const { language, t } = useSite(), en = language === "en";
-  const [record, setOrder] = useState<{ order: Pick<ClientOrderView, "id" | "orderNo" | "status" | "startAt" | "endAt" | "effectiveEndAt" | "lines" | "allocations">;
+  const [record, setOrder] = useState<{ order: Pick<ClientOrderView, "id" | "orderNo" | "status" | "startAt" | "endAt" | "effectiveEndAt" | "lines" | "allocations" | "updatedAt">;
     source?: Awaited<ReturnType<typeof waitlistApi.orderSource>> } | null>();
   useEffect(() => {
     if (!owner.current()) return;
@@ -111,8 +111,8 @@ function LinkedOrder({ owner, id, at }: { owner: Owner; id: string; at(value: st
       if (!active || !owner.current()) return;
       if (value?.id !== id || !Array.isArray(value.lines) || !value.lines.length || !value.orderNo) throw new Error();
       if (source && source.orderId !== id) throw new Error();
-      const { orderNo, status, startAt, endAt, effectiveEndAt, lines, allocations } = value;
-      setOrder({ order: { id: value.id, orderNo, status, startAt, endAt, effectiveEndAt, lines, allocations }, source });
+      const { orderNo, status, startAt, endAt, effectiveEndAt, lines, allocations, updatedAt } = value;
+      setOrder({ order: { id: value.id, orderNo, status, startAt, endAt, effectiveEndAt, lines, allocations, updatedAt }, source });
     }).catch(() => { if (active && owner.current()) setOrder(null); });
     return () => { active = false; };
   }, [owner.identity, id]);
@@ -131,8 +131,10 @@ function LinkedOrder({ owner, id, at }: { owner: Owner; id: string; at(value: st
     {order.effectiveEndAt && order.effectiveEndAt !== order.endAt && <p>{en ? "Return due" : "约定归还"} · {at(order.effectiveEndAt)}</p>}
     <h5>{en ? "Fulfillment records" : "原单履约记录"}</h5>
     {verified && allocations.length > 0 ? <ul>{allocations.map(row => <li key={row.id}>
-      {lines.get(row.orderLineId)!.itemGroupName} × {row.quantity} · {allocationStatusLabel(row.status, language)}
+      {en ? "Original order line" : "原订单行"} · {lines.get(row.orderLineId)!.itemGroupName} × {row.quantity}
+      {" · "}{allocationStatusLabel(row.status, language)}
       {row.assetNo && " · " + row.assetNo}
+      <br />{en ? "Original line ID" : "原行号"} · {row.orderLineId} · {en ? "Allocation" : "原分配"} · {row.id}
     </li>)}</ul> : <p>{verified
       ? (en ? "No fulfillment allocations yet." : "尚无履约分配。")
       : (en ? "Fulfillment records are pending verification." : "履约明细待核实。")}</p>}

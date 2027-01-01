@@ -1,6 +1,6 @@
 /** 本人订单反查的只读投影。原选择、资金和实际取还分别核对，旧响应缺证时保留待核。 */
 import type { ClientOrderView } from "@rental-os/shared";
-import type { WaitlistOrderSource, WaitlistQuoteSelection } from "@rental-os/rental-core/clients/miniprogram";
+import { waitlistOrderHandovers, type WaitlistOrderSource, type WaitlistQuoteSelection } from "@rental-os/rental-core/clients/miniprogram";
 import { waitlist } from "../../api/waitlist";
 import { ApiError } from "../../core/http";
 import { fulfillmentLabel } from "../../core/labels";
@@ -54,30 +54,28 @@ export function quoteSelectionFacts(selected: WaitlistQuoteSelection, product: (
 
 export function orderSourceFacts(source: WaitlistOrderSource, order: ClientOrderView, at: (value: string) => string) {
   if (source.orderId !== order.id) throw new Error("原订单与找货来源不一致");
-  const lines = new Map(order.lines.map(row => [row.id, row]));
   const items = new Map(order.lines.map(row => [row.itemGroupId, row.itemGroupName]));
-  const progress = source.progress;
+  const progress = waitlistOrderHandovers(source, order);
   const facts: string[] = [];
-  const observed = Date.parse(progress?.observedAt ?? "");
-  const verified = progress && Number.isFinite(observed) && progress.orderNo === order.orderNo && progress.status === order.status
-    && typeof progress.evidenceComplete === "boolean" && Array.isArray(progress.pickups) && Array.isArray(progress.returns) && Array.isArray(progress.warehouseReceipts)
-    && progress.pickups.every(row => lines.has(row.orderLineId) && Number.isSafeInteger(row.quantity) && row.quantity > 0
-      && Number.isFinite(Date.parse(row.pickedUpAt)) && Date.parse(row.pickedUpAt) <= observed)
-    && progress.returns.every(row => lines.has(row.orderLineId) && Number.isSafeInteger(row.quantity) && row.quantity > 0
-      && Number.isFinite(Date.parse(row.returnedAt)) && Date.parse(row.returnedAt) <= observed)
-    && progress.warehouseReceipts.every(row => items.has(row.itemGroupId) && Number.isSafeInteger(row.quantity) && row.quantity > 0
-      && Number.isFinite(Date.parse(row.receivedAt)) && Date.parse(row.receivedAt) <= observed);
   // 来源定位和附加履约证据独立核对，旧投影缺证时仍可返回已核实的原候补。
   const time = (value?: string) => value && Number.isFinite(Date.parse(value)) ? at(value) : "待核实";
-  if (!verified) facts.push("实际取还与撤单详情待核实。");
+  if (!progress) facts.push("实际取还与撤单详情待核实。");
   else {
     facts.push("截至时点 · " + at(progress.observedAt));
-    facts.push(...progress.pickups.map(row => "实际领取 · " + lines.get(row.orderLineId)!.itemGroupName + " × " + row.quantity
-      + " · " + at(row.pickedUpAt) + " · 登记于 " + time(row.recordedAt) + "\n原订单行 " + row.orderLineId + " · 原领取批次 " + row.batchId));
-    facts.push(...progress.returns.map(row => "原单实际归还 · " + lines.get(row.orderLineId)!.itemGroupName + " × " + row.quantity
-      + " · " + at(row.returnedAt) + "\n原订单行 " + row.orderLineId + " · 原归还批次 " + row.batchId + " · 原分配 " + row.allocationId));
-    facts.push(...progress.warehouseReceipts.map(row => "仓库实收到店 · " + items.get(row.itemGroupId) + " × " + row.quantity
-      + " · " + at(row.receivedAt) + " · 原接收 " + row.receiptId));
+    facts.push(...progress.pickups.map(row => "实际领取 · " + (row.itemLabel ?? "实际型号待核实") + " × " + row.quantity
+      + " · " + at(row.pickedUpAt) + " · 登记于 " + time(row.recordedAt) + "\n原订单行 " + row.orderLineId + " · 原领取批次 " + row.batchId
+      + " · 原领取分配 " + row.sourceAllocationId + "\n原件待还数量 · " + (row.pendingReturnQuantity === undefined ? "待核实" : row.pendingReturnQuantity)));
+    facts.push(...progress.returns.map(row => "原单实际归还 · " + (row.itemLabel ?? "实际型号待核实") + " × " + row.quantity
+      + " · " + at(row.returnedAt) + "\n原订单行 " + row.orderLineId + " · 原归还批次 " + row.batchId + " · 原分配 " + row.allocationId
+      + " · 原领取分配 " + row.sourceAllocationId));
+    facts.push(...progress.warehouseReceipts.map(row => "仓库实收到店 · " + (row.itemLabel ?? row.itemGroupId) + " × " + row.quantity
+      + " · " + at(row.receivedAt) + " · 原接收 " + row.receiptId + "\n" + (row.allocation
+        ? "原订单行 " + row.allocation.orderLineId + " · 原分配 " + row.allocation.allocationId
+        : "原实收与订单行、分配的关联待核实。")));
+    facts.push(...(progress.consumptions ?? []).map(row => "原单耗材出库 · " + (row.itemLabel ?? row.itemGroupId) + " × " + row.quantity
+      + "\n原订单行 " + row.orderLineId + " · 原分配 " + row.allocationId));
+    if (progress.consumptions?.length) facts.push("耗材出库不计入待还数量，也不代替客户领取凭据。");
+    if (progress.pickups.some(row => row.pendingReturnQuantity !== undefined)) facts.push("待还数量归零不代表已恢复可租或已完成结算。");
     if (!progress.evidenceComplete) facts.push("履约依据尚不完整，其余实际取还仍待核实。");
     else if (!progress.pickups.length && !progress.returns.length && !progress.warehouseReceipts.length) facts.push("截至该时点暂无已记录的实际取还。");
     if (progress.carrierRentalStartAt) facts.push("原计租起点 · " + time(progress.carrierRentalStartAt));

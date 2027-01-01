@@ -37,6 +37,12 @@ export function ForecastAdviceDetails({ value, context, scope, busy, canWrite, e
     && host.canAccess("rental", RENTAL_WORK_ORDER_PAGES.workOrderDetail.permissions);
   const canReadControl = () => host.pages.has(corePageKey("rental", RENTAL_CATALOG_PAGES.controls.id))
     && host.canAccess("rental", RENTAL_CATALOG_PAGES.controls.permissions);
+  const canReadExit = () => host.pages.has(corePageKey("rental", RENTAL_CATALOG_PAGES.exitDetail.id))
+    && host.canAccess("rental", RENTAL_CATALOG_PAGES.exitDetail.permissions);
+  const canReadMarketing = () => host.pages.has(corePageKey("rental", RENTAL_COMMERCIAL_PAGES.marketingPlanDetail.id))
+    && host.canAccess("rental", RENTAL_COMMERCIAL_PAGES.marketingPlanDetail.permissions);
+  const canReadTransfer = () => host.pages.has(corePageKey("rental", RENTAL_CATALOG_PAGES.transfers.id))
+    && host.canAccess("rental", RENTAL_CATALOG_PAGES.transfers.permissions);
   const canReadTransportCost = () => context.getSession().hasPermission(ACQUISITION_COST_VIEW)
     && host.pages.has(corePageKey("rental", RENTAL_ORDER_PAGES.dispatch.id))
     && host.canAccess("rental", RENTAL_ORDER_PAGES.dispatch.permissions);
@@ -214,10 +220,9 @@ export function ForecastAdviceDetails({ value, context, scope, busy, canWrite, e
           { key: "dispatched", label: t("原实际调出（UTC）"), value: effect.transfer.dispatchedAt },
           { key: "ended", label: t("原实际结束（UTC）"), value: effect.transfer.endedAt ?? t("待核实") }
         ]} />
-        {effect.objectId && host.pages.has(corePageKey("rental", RENTAL_CATALOG_PAGES.transfers.id))
-          && host.canAccess("rental", RENTAL_CATALOG_PAGES.transfers.permissions) && <Button onClick={() => {
+        {effect.objectId && canReadTransfer() && <Button onClick={() => {
             assertCurrent();
-            if (!host.canAccess("rental", RENTAL_CATALOG_PAGES.transfers.permissions)) return;
+            if (!canReadTransfer()) return;
             host.navigate(resolveCorePageLocation(host.pages, { coreId: "rental", pageId: RENTAL_CATALOG_PAGES.transfers.id })
               + "?" + new URLSearchParams({ assetId: effect.transfer!.assetId, transferId: effect.objectId! }));
           }}>{t("读取原调拨单")}</Button>}
@@ -237,16 +242,20 @@ export function ForecastAdviceDetails({ value, context, scope, busy, canWrite, e
           }] : [])
         ]} />)}
       </RecordDisclosure>}
-      {preparation?.target.kind === "asset_exit.propose" && effect.objectId && effect.originalRevision !== null && effect.originalStatus !== null && <Button onClick={() => {
-        assertCurrent(); host.navigate(resolveCorePageLocation(host.pages, assetExitLocation(effect.objectId!)));
+      {preparation?.target.kind === "asset_exit.propose" && effect.objectId && effect.originalRevision !== null && effect.originalStatus !== null && canReadExit() && <Button onClick={() => {
+        assertCurrent();
+        if (!canReadExit()) return;
+        host.navigate(resolveCorePageLocation(host.pages, assetExitLocation(effect.objectId!)));
       }}>{t("读取原退出单")}</Button>}
       {effect.workOrderId && canReadWorkOrder() && <Button onClick={() => {
         assertCurrent();
         if (!canReadWorkOrder()) return;
         host.navigate(resolveCorePageLocation(host.pages, rentalWorkOrderLocation(effect.workOrderId!)));
       }}>{t("打开原工单")}</Button>}
-      {!historical && preparation?.target.kind === "marketing.save_draft" && effect.objectId && <Button onClick={() => {
-        assertCurrent(); host.navigate(resolveCorePageLocation(host.pages, { coreId: "rental", pageId: RENTAL_COMMERCIAL_PAGES.marketingPlanDetail.id,
+      {!historical && preparation?.target.kind === "marketing.save_draft" && effect.objectId && canReadMarketing() && <Button onClick={() => {
+        assertCurrent();
+        if (!canReadMarketing()) return;
+        host.navigate(resolveCorePageLocation(host.pages, { coreId: "rental", pageId: RENTAL_COMMERCIAL_PAGES.marketingPlanDetail.id,
           params: { planId: effect.objectId! } }));
       }}>{t("打开原营销方案")}</Button>}
     </>}
@@ -276,29 +285,33 @@ function HistoricalPreparation({ target, context, assertCurrent }: {
     case "preventive.arrange": return <ForecastMaintenancePreparationFacts fields={target.prefill} />;
     case "partner.draft": {
       const canRead = () => [PARTNER_VIEW, "rental-os:station:view"].every(has);
+      const canOpen = () => canRead() && host.pages.has(corePageKey("rental", PARTNER_PAGES.detail.id))
+        && host.canAccess("rental", PARTNER_PAGES.detail.permissions);
       if (!canRead()) return <Alert type="warning" title={t("合作原件读取受限，请核对当前权限。")} />;
       return <RecordDetailStack>
         <RecordFacts items={[{ key: "revision", label: t("原修订"), value: target.prefill.expectedRevision }]} />
         <PartnerTermsFacts terms={target.prefill.terms} />
-        <Button onClick={() => {
+        {canOpen() && <Button onClick={() => {
           assertCurrent();
-          if (!canRead()) throw new Error(t("合作原件读取受限，请核对当前权限。"));
+          if (!canOpen()) throw new Error(t("合作原件读取受限，请核对当前权限。"));
           host.navigate(resolveCorePageLocation(host.pages, { coreId: "rental", pageId: PARTNER_PAGES.detail.id,
             params: { agreementId: target.objectId } }));
-        }}>{t("打开原合作协议")}</Button>
+        }}>{t("打开原合作协议")}</Button>}
       </RecordDetailStack>;
     }
     case "marketing.save_draft": {
       const canRead = () => forecastMarketingReadPermissions.some(has);
+      const canOpen = () => canRead() && host.pages.has(corePageKey("rental", RENTAL_COMMERCIAL_PAGES.marketingPlanDetail.id))
+        && host.canAccess("rental", RENTAL_COMMERCIAL_PAGES.marketingPlanDetail.permissions);
       if (!canRead()) return <Alert type="warning" title={t("建议操作权限或原版本已变化。")} />;
       return <RecordDetailStack>
         <ForecastMarketingPreparationFacts target={target} />
-        <Button onClick={() => {
+        {canOpen() && <Button onClick={() => {
           assertCurrent();
-          if (!canRead()) throw new Error(t("建议操作权限或原版本已变化。"));
+          if (!canOpen()) throw new Error(t("建议操作权限或原版本已变化。"));
           host.navigate(resolveCorePageLocation(host.pages, { coreId: "rental", pageId: RENTAL_COMMERCIAL_PAGES.marketingPlanDetail.id,
             params: { planId: target.objectId } }));
-        }}>{t("打开原营销方案")}</Button>
+        }}>{t("打开原营销方案")}</Button>}
       </RecordDetailStack>;
     }
   }

@@ -3,10 +3,96 @@ import type { InspectionClaimCase, InspectionClaimItem } from "./inspection-clai
 import type { InsuranceRecord } from "./postgres-rental-insurance";
 import type { InsuranceOrderSource } from "./rental-insurance-ports";
 import type { CoveredLoss } from "./insurance-claim";
-import type { InsurancePolicy } from "./rental-insurance";
+import type { InsurancePolicy, InsuranceSubject } from "./rental-insurance";
+import type { InsuranceAllocationOrigin } from "./rental-insurance-subject-origins";
 import { requestFingerprint as hash } from "./postgres-idempotency";
 
 const stamp = Date.parse;
+type OriginalAllocation = Extract<InsuranceAllocationOrigin, { status: "available" }>;
+function grouped<T>(rows: readonly T[], key: (row: T) => string) {
+  const result = new Map<string, T[]>();
+  for (const row of rows) {
+    const id = key(row), entries = result.get(id);
+    if (entries) entries.push(row); else result.set(id, [row]);
+  }
+  return result;
+}
+function sourceSnapshot(source: InsuranceOrderSource) {
+  const available = (source.allocationOrigins ?? []).filter((row): row is OriginalAllocation => row.status === "available");
+  const states = grouped(source.subjectStates, row => row.kind + ":" + row.id);
+  const held = source.subjects.filter(row => {
+    const entries = states.get("allocation:" + row.allocationId);
+    return row.kind === "allocation" && entries?.length === 1 && ["picked_up", "locked"].includes(entries[0].status);
+  });
+  return { source, states, subjects: grouped(source.subjects, row => row.kind + ":" + (row.allocationId ?? row.orderLineId)),
+    origins: grouped(source.allocationOrigins ?? [], row => row.allocationId),
+    portions: grouped(available, row => row.pickup.sourceAllocationId), held: grouped(held, row => row.orderLineId),
+    fingerprints: new Map(available.map(row => [row.allocationId, hash(row)])),
+    pickupHashes: new Map(available.map(row => [row.allocationId, hash(row.pickup)])),
+    descendants: new Map<string, Set<string> | null>() };
+}
+type SourceSnapshot = ReturnType<typeof sourceSnapshot>;
+function allocationOrigin(snapshot: SourceSnapshot, allocationId: string | null) {
+  const matches = allocationId ? snapshot.origins.get(allocationId) : undefined;
+  return matches?.length === 1 && matches[0].status === "available" ? matches[0] : undefined;
+}
+const sameObject = (left: Pick<OriginalAllocation, "orderLineId" | "itemGroupId" | "assetId">,
+  right: Pick<OriginalAllocation, "orderLineId" | "itemGroupId" | "assetId">) =>
+  left.orderLineId === right.orderLineId && left.itemGroupId === right.itemGroupId && left.assetId === right.assetId;
+
+/** 承保份额核申请时冻结的原分配。根行后续拆出的归还份额仍属于该根行，已在冻结时拆出的份额另核。 */
+function containsOriginalAllocation(subject: InsuranceSubject, portion: OriginalAllocation,
+  current: SourceSnapshot, frozen: SourceSnapshot) {
+  const sourceId = portion.pickup.sourceAllocationId;
+  if (subject.allocationId !== portion.allocationId && subject.allocationId !== sourceId) return false;
+  const origins = subject.allocationId ? frozen.origins.get(subject.allocationId) : undefined;
+  if (origins && (origins.length !== 1 || origins[0].status === "source_conflict")) return false;
+  const original = origins?.[0];
+  if (original?.status !== "available") {
+    // 投保先于领取或旧快照未带来源时，只能以完整的原领取量核同一根行。
+    return subject.allocationId === sourceId && subject.quantity === portion.pickup.quantity;
+  }
+  if (!sameObject(original, subject) || original.quantity !== subject.quantity
+    || frozen.pickupHashes.get(original.allocationId) !== current.pickupHashes.get(portion.allocationId)) return false;
+  if (original.allocationId !== sourceId || original.returned)
+    return frozen.fingerprints.get(original.allocationId) === current.fingerprints.get(portion.allocationId);
+  if (frozen.descendants.has(sourceId)) return frozen.descendants.get(sourceId)?.has(portion.allocationId) ?? false;
+  const before = frozen.portions.get(sourceId) ?? [], after = current.portions.get(sourceId) ?? [];
+  // 既有归还子行须原样保留。只把冻结时的剩余根行映射到此后的根行及新拆出子行。
+  if (before.some(row => row.allocationId !== sourceId && (current.origins.get(row.allocationId)?.length !== 1
+    || frozen.fingerprints.get(row.allocationId) !== current.fingerprints.get(row.allocationId)))) {
+    frozen.descendants.set(sourceId, null);
+    return false;
+  }
+  const ids = new Set(before.map(row => row.allocationId));
+  const descendants = after.filter(row => row.allocationId === sourceId || !ids.has(row.allocationId));
+  const verified = descendants.every(row => current.origins.get(row.allocationId)?.length === 1)
+    && descendants.reduce((sum, row) => sum + row.quantity, 0) === original.quantity
+    ? new Set(descendants.map(row => row.allocationId)) : null;
+  frozen.descendants.set(sourceId, verified);
+  return verified?.has(portion.allocationId) ?? false;
+}
+
+function coversOriginalShare(subject: InsurancePolicy["subjects"][number], portion: OriginalAllocation,
+  current: SourceSnapshot, frozen: SourceSnapshot) {
+  const originals = frozen.subjects.get(subject.kind + ":" + (subject.allocationId ?? subject.orderLineId));
+  if (originals?.length !== 1 || !sameObject(originals[0], subject)) return false;
+  // 数量型部分承保没有逐件份额标识时，不能推定某次拆出的受损件恰在承保部分。
+  if (subject.kind === "allocation") return subject.quantity === originals[0].quantity
+    && containsOriginalAllocation(originals[0], portion, current, frozen);
+  const states = frozen.states.get("order_line:" + subject.orderLineId);
+  if (states?.length !== 1 || subject.quantity !== (states[0].activeQuantity ?? originals[0].quantity)) return false;
+  if (!["renting", "return_inspection"].includes(frozen.source.status.toLowerCase())) {
+    // 按行的起租前承保可核随后首次领取，不能自动扩到换入的新实物。
+    return portion.pickup.basis !== "exchange";
+  }
+  const held = frozen.held.get(subject.orderLineId) ?? [];
+  // 在租行份额核当次冻结的在手分配，已归还的旧子行或后来换入的另一根行不在其中。
+  return held.length > 0 && held.every(row => row.itemGroupId === subject.itemGroupId)
+    && held.reduce((sum, row) => sum + row.quantity, 0) === subject.quantity
+    && held.filter(row => sameObject(row, portion) && containsOriginalAllocation(row, portion, current, frozen)).length === 1;
+}
+
 export function claimCoverage(record: InsuranceRecord, order: InsuranceOrderSource,
   target: InspectionClaimCase, items: InspectionClaimItem[]) {
   const gaps = new Set<string>();
@@ -29,9 +115,12 @@ export function claimCoverage(record: InsuranceRecord, order: InsuranceOrderSour
     }
     const candidate = request.observation?.policy;
     if (request.observation?.outcome !== "accepted" || !candidate || stamp(candidate.effectiveAt) > at) continue;
-    if (candidate.cancelledAt && stamp(candidate.cancelledAt) <= at) { policy = undefined; accepted = undefined; continue; }
     if (stamp(candidate.issuedAt) > at || stamp(request.createdAt) > at) {
       gaps.add("事故发生后的承保或批改不能追溯使用");
+      continue;
+    }
+    if (candidate.cancelledAt) {
+      if (stamp(candidate.cancelledAt) <= at) { policy = undefined; accepted = undefined; }
       continue;
     }
     policy = candidate;
@@ -39,19 +128,32 @@ export function claimCoverage(record: InsuranceRecord, order: InsuranceOrderSour
   }
   if (!policy || !accepted || !(stamp(policy.coverageFrom) <= at && at < stamp(policy.coverageTo))) gaps.add("事故时段无可核承保原件");
   if (policy && policy.currency !== order.currency) gaps.add("保单与订单币种不同，须核对原合同");
+  // 每次核验只为当前原件和当次投保快照建索引，缓存不跨订单、修订或事务复用。
+  const current = sourceSnapshot(order), frozen = accepted && sourceSnapshot(accepted.dispatch.source);
   const losses: CoveredLoss[] = [];
   for (const item of items) {
-    const allocation = order.subjects.find(row => row.kind === "allocation" && row.allocationId === item.allocationId);
-    if (!allocation || !item.allocationId || !item.itemGroupId || !item.quantity || item.quantity > allocation.quantity
-      || allocation.assetId !== item.assetId || item.itemGroupId !== allocation.itemGroupId || !item.incidentNotBefore
-      || !(stamp(item.incidentNotBefore) <= at && at <= stamp(item.discoveredAt))) {
+    const allocations = current.subjects.get("allocation:" + item.allocationId) ?? [];
+    const origin = allocationOrigin(current, item.allocationId), allocation = allocations[0];
+    if (!origin) { gaps.add("受损份额的原领取或拆行来源未核清"); continue; }
+    const states = current.states.get("allocation:" + item.allocationId);
+    if (states?.length !== 1 || !["picked_up", "returned"].includes(states[0].status)
+      || states[0].status === "returned" && !origin.returned) {
+      gaps.add("受损份额的实际持有或归还原时点待核"); continue;
+    }
+    const quantity = item.stage === "pickup" && origin.allocationId === origin.pickup.sourceAllocationId
+      ? origin.pickup.quantity : origin.quantity;
+    if (allocations.length !== 1 || !sameObject(allocation, origin) || allocation.quantity !== origin.quantity
+      || !item.allocationId || !item.itemGroupId || !item.quantity || !Number.isSafeInteger(item.quantity)
+      || item.quantity < 1 || item.quantity > quantity || origin.assetId !== item.assetId || item.itemGroupId !== origin.itemGroupId
+      || !item.incidentNotBefore || !(stamp(item.incidentNotBefore) <= at && at <= stamp(item.discoveredAt))
+      || stamp(origin.pickup.pickedUpAt) > at || origin.returned && stamp(origin.returned.returnedAt) < at) {
       gaps.add("受损对象与实际持有时段待核");
       continue;
     }
-    const matching = policy?.subjects.filter(subject => subject.orderLineId === allocation.orderLineId
+    const matching = policy?.subjects.filter(subject => subject.orderLineId === origin.orderLineId
       && subject.itemGroupId === item.itemGroupId && subject.quantity >= item.quantity!
-      && (subject.kind === "allocation" ? subject.allocationId === item.allocationId && subject.assetId === item.assetId
-        : subject.quantity === order.subjects.find(line => line.kind === "order_line" && line.orderLineId === allocation.orderLineId)?.quantity)
+      && (subject.kind !== "allocation" || subject.assetId === item.assetId)
+      && frozen && coversOriginalShare(subject, origin, current, frozen)
       && stamp(subject.coverageFrom) <= at && at < stamp(subject.coverageTo));
     if (matching?.length !== 1) gaps.add("受损对象缺少唯一的承保标的");
     const reduction = item.interests.find(interest => interest.kind === "liability_reduction");

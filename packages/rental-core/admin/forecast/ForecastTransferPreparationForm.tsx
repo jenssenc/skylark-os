@@ -147,6 +147,8 @@ export function ForecastTransferPreparationForm({ value, preparation, target, co
     if (result.status === "unknown" || !matches(result)) throw new Error(t("调拨原操作仍待核对，请保留原键"));
     setReceipt(result); source.current = undefined; setOptions(undefined);
   });
+  const canOpenOriginal = () => host.pages.has(corePageKey("rental", RENTAL_CATALOG_PAGES.transfers.id))
+    && host.canAccess("rental", RENTAL_CATALOG_PAGES.transfers.permissions);
   if (!permitted()) return <Alert type="warning" title={t("建议操作权限或原版本已变化。")}/>;
   const expired = Date.parse(preparation.expiresAt) <= Date.now() || Date.parse(value.expiresAt) <= Date.now();
   return <RecordDetailStack>
@@ -157,10 +159,10 @@ export function ForecastTransferPreparationForm({ value, preparation, target, co
       action={ownPending ? <ActionButton intent="review" label={t("核对原操作")} pending={busy} disabled={saved.blocked || saved.unavailable} onAction={recover} /> : undefined} />}
     {receipt && <Alert type={receipt.status === "committed" ? "success" : "warning"} title={t(receipt.status === "committed" ? "原调拨已登记" : "原调拨已拒绝")}
       description={receipt.operationId + " · " + (receipt.status === "committed" ? receipt.objectId : receipt.message)}
-      action={receipt.status === "committed" ? <Button onClick={() => {
+      action={receipt.status === "committed" && canOpenOriginal() ? <Button onClick={() => {
         check();
         const page = RENTAL_CATALOG_PAGES.transfers;
-        if (!host.pages.has(corePageKey("rental", page.id)) || !host.canAccess("rental", page.permissions)) return;
+        if (!canOpenOriginal()) return;
         host.navigate(resolveCorePageLocation(host.pages, { coreId: "rental", pageId: page.id }) + "?"
           + new URLSearchParams({ assetId: target.prefill.assetId, transferId: receipt.objectId }));
       }}>{t("读取原调拨单")}</Button> : undefined} />}

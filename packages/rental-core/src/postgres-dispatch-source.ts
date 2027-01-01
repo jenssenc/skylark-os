@@ -759,21 +759,49 @@ export async function readDispatchCarrierEvidence(tx: DispatchTx, scope: Pick<Di
   return { rows, confirmed, actualStart };
 }
 
+async function readDispatchTransferSource(tx: DispatchTx, actor: DispatchActor, services: DispatchServices,
+  source: Extract<DispatchSource, { kind: "transfer" }>) {
+  const { tenantId, workspaceId } = actor;
+  assertAssetTransferAuthority(getRentalHumanRequestIdentity(), tenantId, workspaceId, "read");
+  const visibility = services.foundation.coreFacts.preventiveSources(tx, tenantId, workspaceId);
+  const asset = await tx.rentalAsset.findFirst({ where: { tenantId, workspaceId, id: source.assetId,
+    AND: [await visibility.assetWhere(source.assetId)] }, select: { id: true } });
+  if (!asset) throw notVisible();
+  const sites = actor.locations ? sql`AND ${JSON.stringify(actor.locations)}::jsonb ? (t.body->>'fromLocationId')
+    AND ${JSON.stringify(actor.locations)}::jsonb ? (t.body->>'toLocationId')` : empty;
+  const [row] = await tx.$queryRaw<AssetTransferRow[]>(sql`SELECT t.*, ${transferEvidence} AS linked FROM rental_asset_transfers t
+    WHERE t."tenantId"=${tenantId} AND t."workspaceId"=${workspaceId} AND t."assetId"=${asset.id} AND t.id=${source.transferId} ${sites}`);
+  if (!row) throw notVisible();
+  const transfer = decodeAssetTransfer(row);
+  actor.site(transfer.fromLocationId); actor.site(transfer.toLocationId);
+  return { row, transfer };
+}
+
+async function readDispatchCarrierSource(tx: DispatchTx, actor: DispatchActor,
+  source: Extract<DispatchSource, { kind: "carrier" }>) {
+  const { tenantId, workspaceId } = actor;
+  if (!actor.allowed("rental-os:order:view")) throw notVisible();
+  const order = await tx.rentalOrder.findFirst({ where: { id: source.orderId, tenantId, workspaceId, fulfillmentMode: "carrier_shipping",
+    AND: [actor.orderWhere] }, select: { status: true, fulfillmentLocationId: true, returnLocationId: true, actualRentalStartAt: true,
+      carrierShipmentEvents: { where: { tenantId, workspaceId }, orderBy: [{ occurredAt: "asc" }, { createdAt: "asc" }, { id: "asc" }],
+        select: { id: true, orderId: true, type: true, occurredAt: true, evidenceFileAssetIds: true, trackingNumber: true, carrierName: true } } } });
+  if (!order) throw notVisible();
+  const locationIds = [...new Set([order.fulfillmentLocationId, order.returnLocationId ?? order.fulfillmentLocationId])];
+  locationIds.forEach(actor.site);
+  return { order, locationIds };
+}
+
+/** 原号拒绝回读复用原对象及两端范围，交接凭证继续由实际发生项读取核验。 */
+export async function verifyDispatchOriginAccess(tx: DispatchTx, actor: DispatchActor, services: DispatchServices,
+  source: Exclude<DispatchSource, { kind: "local" }>): Promise<void> {
+  if (source.kind === "transfer") await readDispatchTransferSource(tx, actor, services, source);
+  else await readDispatchCarrierSource(tx, actor, source);
+}
+
 export async function readDispatchOrigin(tx: DispatchTx, actor: DispatchActor, services: DispatchServices, source: DispatchSource): Promise<DispatchOrigin> {
   const { tenantId, workspaceId } = actor;
   if (source.kind === "transfer") {
-    assertAssetTransferAuthority(getRentalHumanRequestIdentity(), tenantId, workspaceId, "read");
-    const visibility = services.foundation.coreFacts.preventiveSources(tx, tenantId, workspaceId);
-    const asset = await tx.rentalAsset.findFirst({ where: { tenantId, workspaceId, id: source.assetId,
-      AND: [await visibility.assetWhere(source.assetId)] }, select: { id: true } });
-    if (!asset) throw notVisible();
-    const sites = actor.locations ? sql`AND ${JSON.stringify(actor.locations)}::jsonb ? (t.body->>'fromLocationId')
-      AND ${JSON.stringify(actor.locations)}::jsonb ? (t.body->>'toLocationId')` : empty;
-    const [row] = await tx.$queryRaw<AssetTransferRow[]>(sql`SELECT t.*, ${transferEvidence} AS linked FROM rental_asset_transfers t
-      WHERE t."tenantId"=${tenantId} AND t."workspaceId"=${workspaceId} AND t."assetId"=${asset.id} AND t.id=${source.transferId} ${sites}`);
-    if (!row) throw notVisible();
-    const transfer = decodeAssetTransfer(row);
-    actor.site(transfer.fromLocationId); actor.site(transfer.toLocationId);
+    const { row, transfer } = await readDispatchTransferSource(tx, actor, services, source);
     if (!row.linked) throw new ConflictException("调拨发运或到达的原交接依据不完整");
     const receipts = await verifyTransferReceipts(tx, tenantId, workspaceId, [transfer]);
     const events = receipts.sort((a, b) => a.revision - b.revision).map(({ id, revision }) => ({ id,
@@ -789,14 +817,7 @@ export async function readDispatchOrigin(tx: DispatchTx, actor: DispatchActor, s
     const orders = await dispatchOrders(tx, actor, [source]);
     return localDispatchOrigin(actor, orders.get(source.orderId)!, source).origin;
   }
-  if (!actor.allowed("rental-os:order:view")) throw notVisible();
-  const order = await tx.rentalOrder.findFirst({ where: { id: source.orderId, tenantId, workspaceId, fulfillmentMode: "carrier_shipping",
-    AND: [actor.orderWhere] }, select: { status: true, fulfillmentLocationId: true, returnLocationId: true, actualRentalStartAt: true,
-      carrierShipmentEvents: { where: { tenantId, workspaceId }, orderBy: [{ occurredAt: "asc" }, { createdAt: "asc" }, { id: "asc" }],
-        select: { id: true, orderId: true, type: true, occurredAt: true, evidenceFileAssetIds: true, trackingNumber: true, carrierName: true } } } });
-  if (!order) throw notVisible();
-  const locationIds = [...new Set([order.fulfillmentLocationId, order.returnLocationId ?? order.fulfillmentLocationId])];
-  locationIds.forEach(actor.site);
+  const { order, locationIds } = await readDispatchCarrierSource(tx, actor, source);
   const { rows, confirmed, actualStart } = await readDispatchCarrierEvidence(tx, actor, source.orderId,
     order.carrierShipmentEvents, order.actualRentalStartAt, Date.now());
   const stage = confirmed.length === rows.length ? shipmentBillingStage(rows, actualStart) : undefined;
