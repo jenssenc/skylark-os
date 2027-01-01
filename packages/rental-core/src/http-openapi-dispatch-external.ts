@@ -14,6 +14,9 @@ const list = (items: SchemaObject, maxItems: number, minItems = 0): SchemaObject
 const number: SchemaObject = { type: "number", minimum: 0 };
 const stop: SchemaObject = { type: "integer", minimum: 0, maximum: 101 };
 const source = { orderId: id, direction: values("outbound", "collection") };
+const sourceHash = { ...text, pattern: "^[a-f0-9]{64}$",
+  description: "服务端已核原申请及外部单绑定摘要。后续查询可带回此值核同一原件，旧响应缺项沿原运单核对。" };
+const carrierResult = { ...source, observedAt: time, fallback: values("original_shipments") };
 const route = { routeId: { ...text, format: "uuid" }, revision: { type: "integer", minimum: 1, maximum: 2147483647 } };
 const unavailable = { status: values("unavailable"), code: values(...DISPATCH_EXTERNAL_FAILURES),
   provider: { ...provider, nullable: true }, reason: text };
@@ -36,16 +39,17 @@ export function dispatchExternalCapability(fallback: "original_shipments" | "man
 }
 
 export const DISPATCH_EXTERNAL_SCHEMAS: Record<string, SchemaObject> = {
-  DispatchCarrierQuery: obj(source),
+  DispatchCarrierQuery: obj({ ...source, sourceHash }, Object.keys(source)),
   DispatchCarrierCallbackLookup: { oneOf: [obj(callbackKey), obj(callbackEventKey)] },
   DispatchCarrierCallbackResult: { oneOf: [obj({ ...callbackReceiptFields, event }),
     obj({ ...callbackKey, status: values("unknown") }), obj({ ...callbackEventKey, status: values("unknown") })] },
   DispatchRoutingQuery: obj(route),
   DispatchCarrierQueryResult: { oneOf: [
-    obj({ ...source, observedAt: time, fallback: values("original_shipments"), ...unavailable }),
-    obj({ ...source, observedAt: time, fallback: values("original_shipments"), ...unknown, original }),
-    obj({ ...source, observedAt: time, fallback: values("original_shipments"), status: values("observed"), provider, original,
-      observation: obj({ observedAt: time, status: values(...DISPATCH_CARRIER_STATUSES), complete: { type: "boolean", enum: [true] }, events: list(event, 1000) }) })
+    obj({ ...carrierResult, ...unavailable, sourceHash, original }, [...Object.keys(carrierResult), ...Object.keys(unavailable)]),
+    obj({ ...carrierResult, ...unknown, sourceHash, original }, [...Object.keys(carrierResult), ...Object.keys(unknown), "original"]),
+    obj({ ...carrierResult, status: values("observed"), provider, sourceHash, original,
+      observation: obj({ observedAt: time, status: values(...DISPATCH_CARRIER_STATUSES), complete: { type: "boolean", enum: [true] }, events: list(event, 1000) }) },
+      [...Object.keys(carrierResult), "status", "provider", "original", "observation"])
   ] },
   DispatchRoutingQueryResult: { oneOf: [
     obj({ ...route, observedAt: time, fallback: values("manual_schedule"), ...unavailable }),

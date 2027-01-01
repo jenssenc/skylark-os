@@ -43,9 +43,9 @@ export async function receiveInsuranceClaimCallback(entitlement: RentalIndustryE
       || hash(original.request.binding) !== hash(observation.binding)) throw claimMismatch();
     // 迟到回执对应事故当时的批次，不能改用今天生效的保单版本。原案件修订由报案行的复合外键确定。
     const insurance = await readRentalInsurance(tx, scope, insuranceId);
-    const accepted = insurance?.requests.filter(item => item.observation?.outcome === "accepted"
+    const accepted = insurance?.requests.some(item => item.observation?.outcome === "accepted"
       && hash(item.binding) === hash(original.request.binding) && hash(item.observation.policy) === hash(original.policy));
-    if (accepted?.length !== 1) throw claimMismatch();
+    if (!accepted) throw claimMismatch();
     const availability = await provider.availability(tx, insuranceScope(scope), structuredClone(original.request.binding));
     if (availability.status !== "available" || hash(insuranceBinding.parse(availability.binding)) !== hash(original.request.binding))
       throw unavailable();

@@ -155,14 +155,15 @@ export async function readInsuranceClaimCustomerFunds(tx: Tx, scope: Scope, item
   if (events.some(row => row.action !== "fail")) gaps.push("order_funds_not_allocated_to_loss");
   if (facts.rentalCash.coverage !== "available") gaps.push("rental_funds_unverified");
   if (facts.deposit.coverage !== "available") gaps.push("deposit_funds_unverified");
-  gaps.push("preauthorization_unverified");
+  if (facts.preauthorization.coverage !== "available") gaps.push("preauthorization_unverified");
   const pending: InsuranceClaimCustomerFunds["pending"] = [];
   const missingFunding = new Set<string>();
   for (const payment of payments) {
     if (payment.currency !== currency || !["rental", "deposit", "preauthorization"].includes(payment.instrument)) throw invalid();
-    if (["pending", "processing", "unknown"].includes(payment.status)) pending.push({ kind: "payment", id: payment.id,
+    if (["pending", "processing", "unknown", "verified_pending_funding", "funding_failed"].includes(payment.status)) pending.push({ kind: "payment", id: payment.id,
       originalPaymentId: null, amount: amount(payment.amount), currency, status: payment.status, recordedAt: instant(payment.createdAt) });
-    if (payment.status === "paid" && !receipts.has(JSON.stringify(["online_payment", payment.id]))) {
+    if (["paid", "verified_pending_funding", "funding_failed"].includes(payment.status)
+      && !receipts.has(JSON.stringify(["online_payment", payment.id]))) {
       gaps.push("payment_funding_missing");
       missingFunding.add(payment.instrument);
     }
@@ -174,7 +175,8 @@ export async function readInsuranceClaimCustomerFunds(tx: Tx, scope: Scope, item
     if (["pending", "accepted", "funding_pending"].includes(refund.status)) pending.push({ kind: "refund", id: refund.id,
       originalPaymentId: refund.paymentIntentId, amount: amount(refund.amount), currency,
       status: refund.status, recordedAt: instant(refund.createdAt) });
-    if (refund.status === "succeeded" && !receipts.has(JSON.stringify(["online_refund", refund.id]))) {
+    if (["succeeded", "funding_pending"].includes(refund.status)
+      && !receipts.has(JSON.stringify(["online_refund", refund.id]))) {
       gaps.push("refund_funding_missing");
       missingFunding.add(payment.instrument);
     }
@@ -197,7 +199,10 @@ export async function readInsuranceClaimCustomerFunds(tx: Tx, scope: Scope, item
       refunded: facts.rentalCash.refunded, netReceived: facts.rentalCash.netReceived } : null,
     deposit: facts.deposit.coverage === "available" && !incomplete("deposit") ? { collected: facts.deposit.collected,
       captured: facts.deposit.captured, refunded: facts.deposit.refunded, balance: facts.deposit.balance } : null,
-    preauthorization: null, gaps: unique([...gaps, ...events.flatMap(row => row.gaps)]) };
+    preauthorization: facts.preauthorization.coverage === "available" && !incomplete("preauthorization")
+      ? { frozen: facts.preauthorization.frozen, captured: facts.preauthorization.captured,
+        released: facts.preauthorization.released, balance: facts.preauthorization.balance } : null,
+    gaps: unique([...gaps, ...events.flatMap(row => row.gaps)]) };
   if (requestFingerprint([getRentalHumanRequestIdentity(), getRequestLocationIds()]) !== binding)
     throw new ForbiddenException("保险资金读取期间身份或地点范围已变化");
   // 可核摘要采用原修订及原时间，查询观察时钟不参与原件版本。

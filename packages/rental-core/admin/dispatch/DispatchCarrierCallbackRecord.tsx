@@ -1,5 +1,6 @@
 /** 沿本单原回执或供应方事件读取留据。缺结果保留原号，交付与计租另核原订单。 */
 import { useState } from "react";
+import { skipToken, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Col, Row } from "antd";
 import { QueryState } from "@rental-os/platform-admin/core";
 import { useLocale } from "@rental-os/platform-admin/locale";
@@ -11,6 +12,11 @@ import { carrierObservationLabels } from "./messages";
 import { useDispatchRead, type DispatchWork } from "./useDispatch";
 
 type Fields = { mode: "receipt" | "event"; receiptId: string; provider: string; eventId: string; direction?: "outbound" | "collection" };
+function callbackFields(input?: DispatchCarrierCallbackLookup): Fields {
+  if (!input || "receiptId" in input)
+    return { mode: "receipt", receiptId: input?.receiptId ?? "", provider: "", eventId: "" };
+  return { mode: "event", receiptId: "", provider: input.provider, eventId: input.eventId, direction: input.direction };
+}
 
 function matchesCallback(value: DispatchCarrierCallbackResult, input: DispatchCarrierCallbackLookup) {
   if (!value || value.orderId !== input.orderId) return false;
@@ -26,22 +32,32 @@ function matchesCallback(value: DispatchCarrierCallbackResult, input: DispatchCa
 
 export function DispatchCarrierCallbackRecord({ work, orderId, zone }: { work: DispatchWork; orderId: string; zone?: string }) {
   const { t, locale } = useLocale();
-  const [fields, setFields] = useState<Fields>({ mode: "receipt", receiptId: "", provider: "", eventId: "" });
-  const [requested, setRequested] = useState(false);
+  const cache = useQueryClient(), owner = JSON.stringify([work.scope, orderId]);
+  const referenceKey = ["rental-core", "dispatch", work.scope, "carrier-callback-reference", orderId];
+  // 仅保存主动提交的原件定位。重新进入须显式核对，缓存不提供留据事实或读权。
+  const reference = useQuery<DispatchCarrierCallbackLookup>({ queryKey: referenceKey, queryFn: skipToken,
+    gcTime: Infinity, meta: { liveRefresh: false } });
+  const [draft, setDraft] = useState(() => ({ owner, fields: callbackFields(reference.data) }));
+  const fields = !work.current() ? callbackFields() : draft.owner === owner ? draft.fields : callbackFields(reference.data);
+  const [request, setRequest] = useState<string>();
   const input = dispatchCarrierCallbackLookup.safeParse(fields.mode === "receipt"
     ? { orderId, receiptId: fields.receiptId.trim() }
     : { orderId, provider: fields.provider.trim(), eventId: fields.eventId.trim(), direction: fields.direction });
+  const identity = JSON.stringify([work.scope, input.success ? input.data : null]), requested = request === identity;
   const query = useDispatchRead(work, ["carrier-callback-original", orderId, input.success ? input.data : null], requested && input.success, async () => {
     if (!input.success) throw new Error(t("请核对原回执号或原供应方、方向及事件号。"));
     const next = await work.api.carrierCallbackOriginal(input.data);
     if (!matchesCallback(next, input.data)) throw new Error(t("承运回调原件不符，请保留原号并重新核对。"));
     return next;
   });
-  const change = (patch: Partial<Fields>) => { work.check(); setRequested(false); setFields({ ...fields, ...patch }); };
+  const change = (patch: Partial<Fields>) => {
+    work.check(); setRequest(undefined); setDraft({ owner, fields: { ...fields, ...patch } });
+  };
   const read = async () => {
     work.check();
     if (!input.success) throw new Error(t("请核对原回执号或原供应方、方向及事件号。"));
-    setRequested(true);
+    cache.setQueryData<DispatchCarrierCallbackLookup>(referenceKey, input.data);
+    setRequest(identity);
     await query.onRetry();
   };
   const view = query.value;

@@ -45,6 +45,7 @@ export function createRentalStaffDispatchApi({ request }: RentalStaffClientPorts
     cancelRelief: (data: DispatchReliefCancellation) => write("/relief/cancel", data),
     declineRelief: (data: DispatchReliefDecline) => write("/relief/decline", data),
     capabilities: (id: string) => request<DispatchCapabilities>(base + "/capabilities/" + encodeURIComponent(id)),
+    /** 后续查询带回已核 sourceHash，原申请变化时沿原号核对。超时保留本次原件引用。 */
     carrierQuery: (data: DispatchCarrierQuery) => request<DispatchCarrierQueryResult>(base + "/carrier/query",
       { method: "POST", data, replayAfterRefresh: false }),
     carrierCallbackOriginal: (data: DispatchCarrierCallbackLookup) => request<DispatchCarrierCallbackResult>(base + "/carrier/callbacks/original",

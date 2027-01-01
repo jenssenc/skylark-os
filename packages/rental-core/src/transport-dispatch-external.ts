@@ -13,7 +13,9 @@ export type DispatchExternalAvailability =
   | { status: "available"; code: "adapter_ready"; provider: string; reason: string }
   | { status: "unavailable"; code: DispatchExternalFailure; provider: string | null; reason: string };
 
-export const dispatchCarrierQuery = z.object({ orderId: id, direction: z.enum(["outbound", "collection"]) }).strict();
+export const dispatchCarrierQuery = z.object({ orderId: id, direction: z.enum(["outbound", "collection"]),
+  /** 后续查询可携带服务端已核的原申请摘要，当前绑定变化时须重新核对原件。 */
+  sourceHash: z.string().regex(/^[a-f0-9]{64}$/u).optional() }).strict();
 export type DispatchCarrierQuery = z.infer<typeof dispatchCarrierQuery>;
 export const DISPATCH_CARRIER_STATUSES = ["pending", "in_transit", "delivered", "exception", "cancelled", "unknown"] as const;
 export const dispatchCarrierEvent = z.object({ eventId: text(191), status: z.enum(DISPATCH_CARRIER_STATUSES),
@@ -26,7 +28,9 @@ export interface DispatchCarrierOriginal {
   externalOrderId: string; carrierName: string; trackingNumber: string; requestedAt: string;
 }
 export type DispatchCarrierQueryResult = DispatchCarrierQuery & { observedAt: string; fallback: "original_shipments" } & (
-  | { status: "unavailable"; code: DispatchExternalFailure; provider: string | null; reason: string }
+  | { status: "unavailable"; code: DispatchExternalFailure; provider: string | null; reason: string;
+      /** 当前范围仍可核回同一申请时保留原号，服务恢复后沿 sourceHash 查询。 */
+      original?: DispatchCarrierOriginal }
   | { status: "unknown"; code: "provider_result_unknown"; provider: string; original: DispatchCarrierOriginal }
   | { status: "observed"; provider: string; original: DispatchCarrierOriginal; observation: DispatchCarrierObservation }
 );
@@ -61,7 +65,8 @@ export interface DispatchCarrierCallbackReceipt {
 }
 export const dispatchCarrierCallbackLookup = z.union([
   z.object({ orderId: id, receiptId: z.string().regex(/^[a-f0-9]{64}$/u) }).strict(),
-  z.object({ ...dispatchCarrierQuery.shape, provider: dispatchExternalProvider, eventId: text(191) }).strict()
+  z.object({ ...dispatchCarrierQuery.pick({ orderId: true, direction: true }).shape,
+    provider: dispatchExternalProvider, eventId: text(191) }).strict()
 ]);
 export type DispatchCarrierCallbackLookup = z.infer<typeof dispatchCarrierCallbackLookup>;
 export type DispatchCarrierCallbackResult = (DispatchCarrierCallbackReceipt & { event: DispatchCarrierEvent })

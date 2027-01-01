@@ -119,9 +119,10 @@ function CasePanel(props: InsuranceClaimCaseProps) {
           {view.payments.map(payment => <RecordDisclosure key={JSON.stringify([payment.requestId, payment.transactionId])}
             title={payment.transactionId}>
             <InsuranceClaimPaymentFacts row={payment} />
-            {payment.verifiedAt === null && work.allowed("verify_payment", view) && !work.canVerifyPayment(view, payment)
+            {payment.conflict && <Alert type="warning" title={t("原交易归属或累计追回金额冲突。保留核款历史，暂停核款和分款。")} />}
+            {!payment.conflict && payment.verifiedAt === null && work.allowed("verify_payment", view) && !work.canVerifyPayment(view, payment)
               && <Alert type="warning" title={t("请先核实对应原到账，再核对该笔追回。")} />}
-            {payment.verifiedAt === null && work.allowed("verify_payment", view) && <Button
+            {!payment.conflict && payment.verifiedAt === null && work.allowed("verify_payment", view) && <Button
               disabled={locked || !work.canWrite || !work.canVerifyPayment(view, payment)}
               onClick={() => open({ view, action: "verify_payment", payment })}>{t(insuranceCaseActions.verify_payment)}</Button>}
           </RecordDisclosure>)}

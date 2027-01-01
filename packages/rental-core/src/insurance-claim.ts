@@ -188,8 +188,11 @@ export interface InsuranceClaimDetail {
     approved: number | null; reason: string; observedAt: string; decisions: ClaimProviderEvidence["decisions"] } | null;
   history: Array<{ revision: number; recordedAt: string; action: InsuranceClaimAction | "observation" | "unknown";
     requestId: string; state?: ClaimProviderEvidence["state"]; evidenceReference?: string; reason?: string }>;
+  /** 同一原限额的已核可用余额。未决、跨案不明或超额时为 null，真实用尽才为零。 */
   remainingLimit: number | null;
-  payments: Array<InsuranceClaimPayment & { requestId: string; transactionVersion: string; verifiedAt: string | null }>;
+  /** 跨原申请累计去重。冲突不抹去原核款时间，但不再作为可用款。 */
+  payments: Array<InsuranceClaimPayment & { requestId: string; transactionVersion: string; verifiedAt: string | null;
+    conflict?: boolean }>;
   verified: { tenant: number | null; order_customer: number | null; repairer: number | null } | null;
   /** 应收只沿原复核，保险只读原收款人已核交易。需要逐笔复核的客户资金不能当成已退。 */
   reconciliation: { assessed: number | null; customerCharge: number | null; verifiedTenantPayment: number | null;

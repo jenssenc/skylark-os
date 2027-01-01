@@ -254,7 +254,7 @@ export class RentalFundingService<TTransaction extends RentalFundingTransaction 
     const read = async (tx: TTransaction) => {
       const where = { id: orderId, tenantId, workspaceId, ...this.contacts.requestRentalOrderVisibilityWhere() };
       const order = await tx.rentalOrder.findFirst({ where, select: { id: true, tenantId: true, workspaceId: true, updatedAt: true,
-        currency: true, legacyDepositUnverified: true, legacyDepositUnverifiedAmount: true } });
+        currency: true, preAuthAmount: true, legacyDepositUnverified: true, legacyDepositUnverifiedAmount: true } });
       if (!order || order.id !== orderId || order.tenantId !== tenantId || order.workspaceId !== workspaceId)
         throw new NotFoundException('资金解释关联订单不可读');
       if (!hasOriginalRentalCurrency(order.currency, order.currency) || typeof order.legacyDepositUnverified !== 'boolean')
@@ -268,6 +268,29 @@ export class RentalFundingService<TTransaction extends RentalFundingTransaction 
         orderBy: [{ registeredAt: 'asc' }, { id: 'asc' }], select: { id: true, tenantId: true, workspaceId: true, orderId: true,
           instrument: true, amount: true, paymentMethod: true, status: true, registeredAt: true,
           confirmedAt: true, confirmedBy: true, fundingEventId: true } });
+      const [fundingEvidence] = await tx.$queryRaw<Array<{ preauthorizationRecorded: boolean; unpostedInstruments: string[] }>>(sql`
+        WITH unposted AS (
+          SELECT instrument FROM rental_payment_intents WHERE "tenantId"=${tenantId}
+            AND "workspaceId"=${workspaceId} AND "orderId"=${orderId}
+            AND status IN ('verified_pending_funding','funding_failed')
+          UNION
+          SELECT coalesce(p.instrument,'unverified') FROM rental_payment_refunds r LEFT JOIN rental_payment_intents p
+            ON p.id=r."paymentIntentId" AND p."tenantId"=r."tenantId"
+              AND p."workspaceId"=r."workspaceId" AND p."orderId"=r."orderId"
+            WHERE r."tenantId"=${tenantId} AND r."workspaceId"=${workspaceId} AND r."orderId"=${orderId}
+              AND r.status='funding_pending'
+        ) SELECT
+        EXISTS (SELECT 1 FROM rental_order_extensions WHERE "tenantId"=${tenantId}
+          AND "workspaceId"=${workspaceId} AND "orderId"=${orderId} AND "preAuthDelta"<>0)
+        OR EXISTS (SELECT 1 FROM rental_order_changes WHERE "tenantId"=${tenantId}
+          AND "workspaceId"=${workspaceId} AND "orderId"=${orderId} AND "preAuthDelta"<>0)
+        OR EXISTS (SELECT 1 FROM rental_payment_intents WHERE "tenantId"=${tenantId}
+          AND "workspaceId"=${workspaceId} AND "orderId"=${orderId} AND instrument='preauthorization') AS "preauthorizationRecorded",
+        ARRAY(SELECT instrument FROM unposted ORDER BY instrument) AS "unpostedInstruments"`);
+      if (!fundingEvidence || typeof fundingEvidence.preauthorizationRecorded !== 'boolean'
+        || !Array.isArray(fundingEvidence.unpostedInstruments)
+        || fundingEvidence.unpostedInstruments.some(instrument => !['rental','deposit','preauthorization'].includes(instrument)))
+        throw new ConflictException('原支付入账状态或预授权历史依据不可核实');
       if (raw.length > 200 || registrations.length > 200) throw new ConflictException('资金解释来源超过有界完整读取上限');
       for (const rows of [raw, registrations]) {
         if (new Set(rows.map(row => row.id)).size !== rows.length || rows.some(row => row.tenantId !== tenantId
@@ -294,25 +317,33 @@ export class RentalFundingService<TTransaction extends RentalFundingTransaction 
           && event.instrument === row.instrument && ['initiate', 'append'].includes(event.action)
           && event.amount === Number(row.amount) && event.paymentMethod === row.paymentMethod
           && event.idempotencyKey === `staff-offline:${row.id}`)));
-      const unverified = missingConfirmation || resolved.some(event => event.provider === 'mock'
+      const unverified = missingConfirmation || resolved.some(event => event.instrument !== 'preauthorization' && event.provider === 'mock'
         && (event.paymentMethod || event.idempotencyKey.startsWith('staff-offline:')));
-      const accounting = resolved.filter(isRealFundingEvent);
-      if (accounting.some(event => event.instrument === 'preauthorization'))
-        throw new ConflictException('原预授权供应商核验来源不可用');
+      // 预授权供应商原件尚无正式核验端口。逐笔保留原记录，并隔离其对实收账的影响。
+      const accounting = resolved.filter(event => event.instrument !== 'preauthorization' && isRealFundingEvent(event));
       const rental = rentalPaymentBalance(0, accounting), ledgers = deriveFundingLedgers(accounting);
-      const rentalCash = unverified ? { coverage: 'unavailable' as const }
+      // 外部已确认的收退尚未进入原流水时，账面余额不能代表完整净实收。
+      const rentalCash = unverified || fundingEvidence.unpostedInstruments.includes('rental') ? { coverage: 'unavailable' as const }
         : { coverage: 'available' as const, collected: rental.collected, refunded: rental.refunded,
           netReceived: roundMoney(rental.collected - rental.refunded) };
-      const deposit = unverified || order.legacyDepositUnverified || legacyAmount > 0 || ledgers.deposit.balance < 0
+      const deposit = unverified || fundingEvidence.unpostedInstruments.includes('deposit')
+        || order.legacyDepositUnverified || legacyAmount > 0 || ledgers.deposit.balance < 0
         ? { coverage: 'unavailable' as const } : { coverage: 'available' as const, ...ledgers.deposit };
+      // 原单、历次续租/变更、申请及完整事件均无预授权使用依据时，才可证明未使用。
+      const preauthUnused = amount(order.preAuthAmount) === 0 && !fundingEvidence.preauthorizationRecorded
+        && !order.legacyDepositUnverified && legacyAmount === 0 && !events.some(event => event.instrument === 'preauthorization');
+      const preauthorization = preauthUnused
+        ? { coverage: 'available' as const, ...ledgers.preauthorization }
+        : { coverage: 'unavailable' as const, reason: 'no_verified_provider_preauthorization_port' as const };
       const output = { tenantId, workspaceId, orderId, currency: order.currency, sourceOrderUpdatedAt: time(order.updatedAt),
         observedAt: new Date().toISOString(), consistency: 'repeatable_read_snapshot_not_provider_refresh' as const,
         coverage: 'complete_within_200_row_caps' as const, source: 'persisted_original_funding_domain' as const,
-        rentalCash, deposit, preauthorization: { coverage: 'unavailable' as const, reason: 'no_verified_provider_preauthorization_port' as const },
+        rentalCash, deposit, preauthorization,
         legacySecurity: { unverified: order.legacyDepositUnverified, unverifiedAmount: legacyAmount },
         events: resolved.map((event, index) => ({ id: event.id, instrument: event.instrument, action: event.action, amount: event.amount,
           recordedProvider: events[index].provider, accountingProvider: event.provider, at: event.at,
-          accounting: isRealFundingEvent(event) ? 'original_recorded_funds' as const : 'simulation_or_unverified_not_real_funds' as const })),
+          accounting: event.instrument !== 'preauthorization' && isRealFundingEvent(event)
+            ? 'original_recorded_funds' as const : 'simulation_or_unverified_not_real_funds' as const })),
         offlineRegistrations: offline.map(row => ({ id: row.id, instrument: row.instrument, amount: Number(row.amount),
           status: row.status, registeredAt: time(row.registeredAt), confirmedAt: row.confirmedAt ? time(row.confirmedAt) : null,
           fundingEventId: row.fundingEventId })),

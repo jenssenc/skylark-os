@@ -26,8 +26,9 @@ function originalLines(detail: InsuranceClaimDetail, customer: Funds["customerFu
     reference: { kind: "insurance_transaction", insuranceId: detail.insuranceId, transactionId: payment.transactionId,
       version: payment.transactionVersion }, amount: payment.amount, currency: payment.currency, occurredAt: payment.occurredAt,
     instrument: "insurance", direction: payment.direction, beneficiary: payment.beneficiary,
-    verified: payment.verifiedAt !== null, original: null, allocations: [], unrelatedAmount: null,
-    unassignedAmount: payment.amount, gaps: payment.verifiedAt === null ? ["insurance_payment_unverified"] : []
+    verified: payment.verifiedAt !== null && !payment.conflict, original: null, allocations: [], unrelatedAmount: null,
+    unassignedAmount: payment.amount, gaps: payment.conflict ? ["insurance_transaction_conflict"]
+      : payment.verifiedAt === null ? ["insurance_payment_unverified"] : []
   }));
   const payments = new Map(detail.payments.map(payment => [payment.transactionId, payment]));
   for (const line of lines) {
@@ -103,7 +104,7 @@ function applyLinks(scope: Scope, lines: InsuranceClaimFundLine[], items: Map<st
 function applyOrigins(lines: InsuranceClaimFundLine[], ledger: ClaimLedger, items: Map<string, InspectionClaimItem>) {
   const single = uniqueRequestedLoss(ledger, items);
   for (const line of lines) {
-    if (!single || line.instrument !== "insurance" || line.direction !== "payment"
+    if (!single || line.instrument !== "insurance" || line.direction !== "payment" || !line.verified
       || line.allocations.length || line.unrelatedAmount !== null || line.gaps.includes("fund_link_source_changed")) continue;
     line.allocations = [{ source: { inspectionId: single.inspectionId, exceptionIndex: single.exceptionIndex },
       inspectionRevision: single.revision, amount: line.amount, basis: "single_loss_request", purpose: null,
@@ -113,10 +114,10 @@ function applyOrigins(lines: InsuranceClaimFundLine[], ledger: ClaimLedger, item
   }
   const byKey = new Map(lines.map(line => [fundKey(line.reference), line]));
   for (const line of lines) {
-    if (line.direction !== "recovery" || !line.original || line.allocations.length || line.unrelatedAmount !== null
+    if (line.direction !== "recovery" || !line.verified || !line.original || line.allocations.length || line.unrelatedAmount !== null
       || line.gaps.includes("fund_link_source_changed")) continue;
     const original = byKey.get(fundKey(line.original));
-    if (!original || original.unassignedAmount || original.unrelatedAmount !== 0 || original.allocations.length !== 1) continue;
+    if (!original?.verified || original.unassignedAmount || original.unrelatedAmount !== 0 || original.allocations.length !== 1) continue;
     line.allocations = [{ ...original.allocations[0], amount: line.amount, basis: "original_transaction" }];
     line.unrelatedAmount = 0;
     line.unassignedAmount = 0;
@@ -172,8 +173,10 @@ function lossFunds(item: InspectionClaimItem, lines: InsuranceClaimFundLine[], f
     insurance[party] = { paid, recovered, net: sumMoney([paid, -recovered]) };
   }
   const customerRows = valid.filter(({ line }) => line.instrument !== "insurance");
+  // 只有原资金域能证明未使用预授权。缺少抵扣原件时仍逐笔列收退，不能据此算客户最终承担。
   const customerComplete = funds.customerFunds !== null && funds.customerFunds.rental !== null
-    && funds.customerFunds.deposit !== null && funds.customerFunds.pending.length === 0;
+    && funds.customerFunds.deposit !== null && funds.customerFunds.preauthorization?.captured === 0
+    && funds.customerFunds.pending.length === 0;
   let customer: InsuranceClaimLossFunds["customer"] = null;
   if (customerRows.length && customerComplete && !incomplete.some(line => line.instrument !== "insurance")) {
     const received = sumMoney(customerRows.filter(({ line }) => line.direction === "receipt").map(row => row.allocation.amount));

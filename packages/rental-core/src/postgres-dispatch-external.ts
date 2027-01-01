@@ -69,7 +69,7 @@ function assertScope(value: DispatchExternalScope, scope: DispatchExternalScope)
 }
 function originalProjection(binding: DispatchCarrierBinding) {
   const { externalOrderId, carrierName, trackingNumber, requestedAt } = binding;
-  return { externalOrderId, carrierName, trackingNumber, requestedAt };
+  return { sourceHash: requestFingerprint(binding), original: { externalOrderId, carrierName, trackingNumber, requestedAt } };
 }
 
 async function carrierSource(tx: DispatchTx, actor: DispatchActor, services: DispatchServices, input: DispatchCarrierQuery) {
@@ -81,7 +81,7 @@ async function carrierSource(tx: DispatchTx, actor: DispatchActor, services: Dis
     locationId: input.direction === "outbound" ? order.fulfillmentLocationId : order.returnLocationId ?? order.fulfillmentLocationId };
   const adapter = services.external?.carrier;
   if (!adapter) return { scope, availability: dispatchExternalUnavailable("adapter_not_registered"), binding: null };
-  const raw = await adapter.original(tx, scope, input);
+  const raw = await adapter.original(tx, scope, { orderId: input.orderId, direction: input.direction });
   if (raw === null) return { scope, availability: dispatchExternalUnavailable("original_not_registered"), binding: null };
   const binding = dispatchCarrierBinding.safeParse(raw).data;
   if (!binding) throw new ServiceUnavailableException(reasons.evidence_incomplete);
@@ -92,6 +92,8 @@ async function carrierSource(tx: DispatchTx, actor: DispatchActor, services: Dis
   const verified = new Set(origin.events.filter(row => row.verified).map(row => row.id));
   if (!parcel?.eventIds.some(id => verified.has(id)))
     return { scope, availability: dispatchExternalUnavailable("evidence_incomplete", binding.provider), binding: null };
+  if (input.sourceHash !== undefined && input.sourceHash !== requestFingerprint(binding))
+    throw new ConflictException("原承运申请或外部单绑定已变化，请沿已持有的原号核对");
   const current = dispatchExternalAvailability(await adapter.availability(tx, scope, binding));
   if (current.status === "available" && current.provider !== binding.provider) throw new ConflictException("原承运商与当前适配绑定不符");
   return { scope, availability: current, binding };
@@ -101,34 +103,39 @@ export async function queryDispatchCarrier(services: DispatchServices, read: Dis
   input: DispatchCarrierQuery): Promise<DispatchCarrierQueryResult> {
   const prepared = await read((tx, actor) => carrierSource(tx, actor, services, input));
   const observedAt = new Date().toISOString(), fallback = "original_shipments" as const;
-  if (prepared.availability.status === "unavailable") return { ...input, observedAt, fallback, ...prepared.availability };
-  if (!prepared.binding) return { ...input, observedAt, fallback, ...dispatchExternalUnavailable("evidence_incomplete") };
+  const subject = { orderId: input.orderId, direction: input.direction };
+  if (prepared.availability.status === "unavailable") return { ...subject, observedAt, fallback,
+    ...(prepared.binding && originalProjection(prepared.binding)), ...prepared.availability };
+  if (!prepared.binding) return { ...subject, observedAt, fallback, ...dispatchExternalUnavailable("evidence_incomplete") };
   const { binding } = prepared, provider = binding.provider;
+  const reference = originalProjection(binding);
   let result: DispatchProviderResult<DispatchCarrierObservation> | undefined;
   let failure: DispatchExternalFailure | undefined;
   try { result = await dispatchProviderRead(signal => services.external!.carrier!.query(structuredClone(binding), signal)); }
   catch (error) { failure = error instanceof DispatchProviderTimeout ? "provider_timeout" : "provider_unavailable"; }
   return read(async (tx, actor) => {
     const current = await carrierSource(tx, actor, services, input);
-    const now = await dispatchClock(tx), common = { ...input, observedAt: now, fallback };
-    if (current.availability.status === "unavailable") return { ...common, ...current.availability };
-    if (!current.binding || requestFingerprint(current.binding) !== requestFingerprint(binding))
+    const now = await dispatchClock(tx), common = { ...subject, observedAt: now, fallback };
+    if (current.binding && requestFingerprint(current.binding) !== reference.sourceHash)
       throw new ConflictException("查询期间原运输申请或配置已变化，请沿原号重新核对");
-    if (failure || result?.status === "unavailable") return { ...common, ...dispatchExternalUnavailable(failure ?? "provider_unavailable", provider) };
-    const original = originalProjection(binding);
-    if (result?.status === "unknown") return { ...common, status: "unknown", code: "provider_result_unknown", provider, original };
+    if (current.availability.status === "unavailable") return { ...common,
+      ...(current.binding && reference), ...current.availability };
+    if (!current.binding) return { ...common, ...dispatchExternalUnavailable("evidence_incomplete", provider) };
+    const verified = { ...common, ...reference };
+    if (failure || result?.status === "unavailable") return { ...verified, ...dispatchExternalUnavailable(failure ?? "provider_unavailable", provider) };
+    if (result?.status === "unknown") return { ...verified, status: "unknown", code: "provider_result_unknown", provider };
     const observation = result?.status === "observed" && dispatchCarrierObservation.safeParse(result.observation).data;
     const through = Date.parse(now), requested = Date.parse(binding.requestedAt);
     if (!observation || result?.status !== "observed" || result.sourceHash !== requestFingerprint(binding) || !observation.complete
       || Date.parse(observation.observedAt) > through || Date.parse(observation.observedAt) < requested
       || new Set(observation.events.map(row => row.eventId)).size !== observation.events.length
       || observation.events.some(row => Date.parse(row.occurredAt) > Date.parse(observation.observedAt) || Date.parse(row.occurredAt) < requested))
-      return { ...common, ...dispatchExternalUnavailable("evidence_incomplete", provider) };
+      return { ...verified, ...dispatchExternalUnavailable("evidence_incomplete", provider) };
     const latest = observation.events.reduce((at, event) => Math.max(at, Date.parse(event.occurredAt)), -Infinity);
     if (!observation.events.length && !["pending", "unknown"].includes(observation.status)
       || observation.events.some(event => Date.parse(event.occurredAt) === latest && event.status !== observation.status))
-      return { ...common, ...dispatchExternalUnavailable("evidence_incomplete", provider) };
-    return { ...common, status: "observed", provider, original, observation };
+      return { ...verified, ...dispatchExternalUnavailable("evidence_incomplete", provider) };
+    return { ...verified, status: "observed", provider, observation };
   });
 }
 

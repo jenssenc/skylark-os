@@ -41,8 +41,9 @@ function validDetail(value: InsuranceClaimDetail, props: InsuranceClaimCaseProps
       && [...actions, "observation", "unknown"].includes(row.action))
     && Array.isArray(value.payments) && value.payments.every(row => insuranceClaimPayment.strip().safeParse(row).success
       && uuid(row.requestId) && insuranceHash.safeParse(row.transactionVersion).success
+      && (row.conflict === undefined || typeof row.conflict === "boolean")
       && (row.verifiedAt === null || insuranceTime.safeParse(row.verifiedAt).success))
-    && new Set(value.payments.map(row => JSON.stringify([row.requestId, row.transactionId]))).size === value.payments.length
+    && new Set(value.payments.map(row => row.transactionId)).size === value.payments.length
     && Array.isArray(value.losses) && value.losses.every(loss => coveredLoss.safeParse(loss).success)
     && Array.isArray(value.materials) && new Set(value.materials.map(row => row.materialId)).size === value.materials.length
     && value.materials.every(row => insuranceHash.safeParse(row.materialId).success && insuranceHash.safeParse(row.contentHash).success
@@ -129,9 +130,9 @@ export function useInsuranceClaimCase(props: InsuranceClaimCaseProps) {
     && getSession().hasPermission(action === "verify_payment" ? CLAIM_VERIFY : CLAIM_SUBMIT)
     && (action === "verify_payment" ? original.canVerify : !original.pending && original.allowed.includes(action));
   const canVerifyPayment = (original: InsuranceClaimDetail, row: InsuranceClaimDetail["payments"][number]) =>
-    allowed("verify_payment", original) && original.payments.includes(row) && row.verifiedAt === null
+    allowed("verify_payment", original) && original.payments.includes(row) && row.verifiedAt === null && !row.conflict
     && (row.originalTransactionId === null || original.payments.some(payment =>
-      payment.transactionId === row.originalTransactionId && payment.direction === "payment" && payment.verifiedAt !== null));
+      payment.transactionId === row.originalTransactionId && payment.direction === "payment" && !payment.conflict && payment.verifiedAt !== null));
   const assertView = (original: InsuranceClaimDetail) => { check(); if (snapshot.current !== original) throw new DOMException("Aborted", "AbortError"); };
   const fundAccess = () => permitted() && getSession().hasPermission(CLAIM_VERIFY)
     && ["rental-os:finance:view", "rental-os:finance:reconcile"].some(code => getSession().hasPermission(code));

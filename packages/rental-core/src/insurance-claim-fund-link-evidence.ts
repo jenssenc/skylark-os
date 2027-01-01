@@ -4,7 +4,7 @@ import { z } from "zod";
 import { claimFundLink, claimFundReference, type InsuranceClaimCustomerFunds, type InsuranceClaimFundLine } from "./insurance-claim";
 import { insuranceHash, insuranceTime } from "./rental-insurance";
 import { paymentIdentity } from "./insurance-claim-evidence";
-import { claimTransactionDigest, type ClaimIdentity, type ClaimLedger } from "./postgres-insurance-claims";
+import { claimPaymentEvidence, type ClaimIdentity, type ClaimLedger } from "./postgres-insurance-claims";
 import { requestFingerprint as hash } from "./postgres-idempotency";
 
 const common = { key: insuranceHash, identity: insuranceHash, amount: claimFundLink.shape.unrelatedAmount,
@@ -24,16 +24,16 @@ export function insuranceClaimFundEvidence(scope: ClaimIdentity, line: Insurance
   const reference = line.reference;
   let source: ClaimFundSource;
   if (reference.kind === "insurance_transaction") {
-    const decision = ledger.decision, request = decision && ledger.applications.get(decision.requestId)?.request;
-    const payment = decision?.payments.find(row => row.transactionId === reference.transactionId);
-    if (reference.insuranceId !== scope.insuranceId || !request || !payment || !decision
-      || !ledger.verified.has(payment.transactionId) || claimTransactionDigest(decision, payment) !== reference.version) throw invalid();
+    if (reference.insuranceId !== scope.insuranceId) throw invalid();
+    const { payment, request } = claimPaymentEvidence(ledger, null, reference.transactionId, reference.version);
+    if (!ledger.verified.has(payment.transactionId) || ledger.paymentConflicts.has(payment.transactionId)
+      || payment.originalTransactionId && ledger.paymentConflicts.has(payment.originalTransactionId)) throw invalid();
     const fact = (row: typeof payment) => {
       const key = hash(["insurance_transaction", paymentIdentity(request, row.transactionId)]);
       return { key, identity: hash([key, row]), amount: row.amount, currency: row.currency, occurredAt: row.occurredAt,
         instrument: "insurance" as const, beneficiary: row.beneficiary };
     };
-    const original = payment.originalTransactionId && decision.payments.find(row => row.transactionId === payment.originalTransactionId);
+    const original = payment.originalTransactionId && ledger.payments.get(payment.originalTransactionId);
     if (payment.direction === "recovery" && (!original || original.direction !== "payment"
       || !ledger.verified.has(original.transactionId) || original.currency !== payment.currency
       || original.beneficiary !== payment.beneficiary || original.recipientId !== payment.recipientId)) throw invalid();

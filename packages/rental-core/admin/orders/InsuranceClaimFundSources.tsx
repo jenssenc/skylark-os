@@ -16,7 +16,10 @@ const instruments = { rental: "租金与费用", deposit: "押金", preauthoriza
 const actions = { initiate: "发起", append: "追加", capture: "抵扣", refund: "退款", release: "释放", fail: "记录失败" };
 const receipts = { online_payment: "原线上收款", online_refund: "原线上退款", offline_registration: "原线下登记", offline_disposition: "原线下处置" };
 const pendingKinds = { payment: "原收款请求", refund: "原退款请求", offline_registration: "原线下登记" };
-const pendingStates: Record<string, string> = { pending: "待处理", processing: "处理中", unknown: "结果未知", accepted: "已受理", funding_pending: "退款资金入账待核" };
+const pendingStates: Record<string, string> = {
+  pending: "待处理", processing: "处理中", unknown: "结果未知", accepted: "已受理", funding_pending: "退款资金入账待核",
+  verified_pending_funding: "渠道已确认收款，内部待入账", funding_failed: "渠道已确认收款，内部入账失败"
+};
 const referenceStates = { resolved: "已登记原责任关联", disputed: "原结算行有争议", superseded: "历史关联已被后版替代" };
 const sourceKinds = { received: "原实收", refunded: "原实退", voided: "原核销冲销", fixed: "原固定费用", work_order: "原工单费用" };
 const responses = { confirmed: "客户已确认", disputed: "客户有异议", pending: "待客户确认或申诉", not_required: "无需客户确认" };
@@ -243,7 +246,7 @@ export function InsuranceClaimFundSources({ value, disabled, assertCurrent, acti
     && sources.transactions.every(row => row.amountScope === "insurance_case" && value.payments.some(payment =>
       row.requestId === payment.requestId && row.transactionId === payment.transactionId
       && row.originalTransactionId === payment.originalTransactionId && row.beneficiary === payment.beneficiary
-      && row.verified === (payment.verifiedAt !== null)));
+      && row.verified === (payment.verifiedAt !== null && !payment.conflict)));
   if (!valid) return <Alert type="warning" title={t("资金关联与原案件不一致，请重新读取原理赔。")} />;
   const canOpenPartner = () => {
     const session = context.getSession();

@@ -33,10 +33,13 @@ const history = objectOf({ revision: positive, recordedAt: time, requestId: uuid
   action: values(...INSURANCE_CLAIM_ACTIONS, "verify_payment", "observation", "unknown") },
   ["revision", "recordedAt", "action", "requestId"], false);
 const check = { requestId: uuid, transactionId: reference, transactionVersion: digest };
-const transaction = object({ ...check, direction: values("payment", "recovery"), occurredAt: time,
+const transactionFields = { ...check, direction: values("payment", "recovery"), occurredAt: time,
   amount: { ...money, exclusiveMinimum: true }, currency, originalTransactionId: nullable(reference),
   beneficiary: values("tenant", "order_customer", "repairer"), recipientId: reference,
-  evidenceReference: reason, authorityReference: reason, verifiedAt: nullable(time) });
+  evidenceReference: reason, authorityReference: reason, verifiedAt: nullable(time) };
+const transaction = objectOf({ ...transactionFields, conflict: { ...flag,
+  description: "交易归属或累计追回冲突时保留核款历史，禁止继续核款或分款。旧版可能未返回该字段。" } },
+  Object.keys(transactionFields), false);
 const partnerAgreement = PARTNER_SCHEMAS.PartnerAgreement.properties!;
 const partnerBill = partnerAgreement.settlements.items!.properties!;
 const partnerLine = partnerBill.lines.items!.properties!;
@@ -141,7 +144,8 @@ export const RENTAL_INSURANCE_CLAIM_SCHEMAS: Record<string, SchemaObject> = {
     pending: nullable(object({ requestId: uuid, action, status: values("dispatching", "unknown") })),
     decision: nullable(object({ externalClaimId: reference, state, requirementId: nullable(reference), approved: nullable(money),
       reason, observedAt: time, decisions: arrayOf(object({ source, amount: money, decisionReference: reason })) })),
-    history: arrayOf(history), remainingLimit: nullable(money), payments: arrayOf(transaction),
+    history: arrayOf(history), remainingLimit: { ...nullable(money), description: "同一保险商户与保障限额跨案累计。事故时段保额、币种或批改关系不明，尚有未决申请或超额时为空。确已用尽为零。" },
+    payments: { ...arrayOf(transaction), description: "按同一案件跨申请累计去重的原到账与追回，逐笔保留来源申请与核款时点。" },
     verified: nullable(object({ tenant: amount, order_customer: amount, repairer: amount })),
     reconciliation: nullable(objectOf({ assessed: amount, customerCharge: amount, verifiedTenantPayment: amount,
       reviewRequired: flag, reasons: arrayOf(text), sources: fundSources },

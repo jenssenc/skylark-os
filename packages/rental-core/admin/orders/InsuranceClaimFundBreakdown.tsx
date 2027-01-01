@@ -4,18 +4,13 @@ import { Alert, DataTableText, RecordDetailStack, RecordDisclosure, RecordFacts,
 import { claimFundReference } from "@rental-os/rental-core";
 import type { InsuranceClaimDetail } from "@rental-os/rental-core/clients/staff";
 import { InsuranceClaimAmount, insuranceCaseTime } from "./InsuranceClaimCaseFacts";
-import { insuranceCaseBeneficiaries, insuranceClaimFundReasons, useInsuranceClaimCaseText } from "./insurance-claim-case-messages";
+import { insuranceCaseBeneficiaries, insuranceClaimFundReasons, insuranceFundDirections as directions,
+  insuranceFundInstruments as instruments, useInsuranceClaimCaseText } from "./insurance-claim-case-messages";
 
 type FundSources = NonNullable<NonNullable<InsuranceClaimDetail["reconciliation"]>["sources"]>;
 type FundLine = NonNullable<FundSources["allocations"]>[number];
 type LossFunds = NonNullable<FundSources["losses"]>[number];
 type FundReference = FundLine["reference"];
-const instruments: Record<FundLine["instrument"], string> = {
-  insurance: "保险赔款", rental: "租金与费用", deposit: "押金", preauthorization: "预授权"
-};
-const directions: Record<FundLine["direction"], string> = {
-  payment: "赔付", recovery: "追回", receipt: "实收", refund: "实退", capture: "抵扣"
-};
 const bases: Record<FundLine["allocations"][number]["basis"], string> = {
   single_loss_request: "原申请唯一损失", original_transaction: "对应原交易分款", recorded_reference: "已登记原分款依据"
 };

@@ -9,7 +9,7 @@ export interface DispatchExternalScope { tenantId: string; workspaceId: string; 
 export type DispatchAdapterAvailability =
   | { status: "available"; provider: string }
   | { status: "unavailable"; code: DispatchExternalFailure; provider: string | null };
-export interface DispatchCarrierBinding extends DispatchExternalScope, DispatchCarrierQuery, DispatchCarrierOriginal {
+export interface DispatchCarrierBinding extends DispatchExternalScope, Pick<DispatchCarrierQuery, "orderId" | "direction">, DispatchCarrierOriginal {
   id: string; revision: string; provider: string; integrationId: string; originalOperationId: string;
 }
 /** observed.sourceHash 对应本次完整绑定/坐标依据的 requestFingerprint，适配还须核 Provider 回应中的原商户及外部单。 */
@@ -19,7 +19,7 @@ export interface DispatchCarrierCallbackRequest {
   provider: string; integrationId: string;
   rawBody: Uint8Array; headers: Readonly<Record<string, string | readonly string[] | undefined>>;
 }
-export interface DispatchVerifiedCarrierCallback extends DispatchExternalScope, DispatchCarrierQuery {
+export interface DispatchVerifiedCarrierCallback extends DispatchExternalScope, Pick<DispatchCarrierQuery, "orderId" | "direction"> {
   provider: string; integrationId: string; bindingId: string; externalOrderId: string;
   event: DispatchCarrierEvent;
 }
@@ -27,7 +27,7 @@ export interface DispatchCarrierAdapter {
   /** 在调用方事务中核真实配置、当前租户政策和原账户。查询旧单时按传入绑定核原供应方。 */
   availability(tx: DispatchTx, scope: DispatchExternalScope, binding?: DispatchCarrierBinding): Promise<DispatchAdapterAvailability>;
   /** 只返回该原单原方向唯一的持久申请/外部单绑定；歧义或缺原件明确拒绝或返回 null。 */
-  original(tx: DispatchTx, scope: DispatchExternalScope, source: DispatchCarrierQuery): Promise<DispatchCarrierBinding | null>;
+  original(tx: DispatchTx, scope: DispatchExternalScope, source: Pick<DispatchCarrierQuery, "orderId" | "direction">): Promise<DispatchCarrierBinding | null>;
   /** 查询固定原外部单。分页未读全须 complete=false，超时或 unknown 后沿同一绑定查询。 */
   query(binding: Readonly<DispatchCarrierBinding>, signal: AbortSignal): Promise<DispatchProviderResult<DispatchCarrierObservation>>;
   /** 校验原字节签名、时间窗、供应方及原商户账户后返回映射。签名失败须拒绝。 */

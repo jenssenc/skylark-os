@@ -30,7 +30,7 @@ import type { RentalIndustryEntitlement } from "./industry-entitlements";
 import { receiveInsuranceClaimCallback } from "./insurance-claim-callback";
 import { claimCoverage } from "./insurance-claim-source";
 import { claimMismatch, netClaimPayments } from "./insurance-claim-evidence";
-import { appendClaim, claimAction, claimKey, claimRequestDigest, claimTransactionDigest, commandInput, readClaimLedger,
+import { appendClaim, claimAction, claimKey, claimPaymentFacts, claimRequestDigest, commandInput, readClaimLedger,
   recordClaimObservation, type ClaimIdentity, type ClaimStored } from "./postgres-insurance-claims";
 import { requestFingerprint as hash } from "./postgres-idempotency";
 import { sumMoney } from "./money";
@@ -93,12 +93,17 @@ export class InsuranceClaimApplication {
     if (!group || !insurance) throw absent();
     const order = await readInsuranceOrderSource(tx, scope);
     const coverage = claimCoverage(insurance, order, group.target, group.items);
-    const { ledger, elsewhere, sameLoss } = await readClaimLedger(tx, scope, coverage.limitKey);
-    const { latest, decision, pending } = ledger, { policy, binding, losses, incidentAt } = coverage;
+    const { policy, binding, losses, incidentAt, limitKey } = coverage;
+    // 首次报案还没有本案申请。上限取本事务核过的事故时段保单，并与同限额的历史保单一起核对。
+    const basis = policy && binding && incidentAt ? { policy, binding, incidentAt } : undefined;
+    const { ledger, elsewhere, elsewhereUnverified, elsewhereVersion, limitCurrency, limitVersion, sameLoss,
+      limitAmount, limitAmountUnverified, limitBasisVersion, paymentOwnershipVersion }
+      = await readClaimLedger(tx, scope, limitKey, basis);
+    const { latest, decision, pending } = ledger;
     const gaps = [...coverage.gaps];
-    if (latest && (!same(latest.policy, policy ?? null) || !same(latest.request.binding, binding ?? null)
-      || latest.request.incidentAt !== incidentAt || ledger.limitKey !== coverage.limitKey))
-      gaps.push("事故时段原保单已变化，须核对首次申请");
+    const changedPolicy = !!latest && (!same(latest.policy, policy ?? null) || !same(latest.request.binding, binding ?? null)
+      || latest.request.incidentAt !== incidentAt || ledger.limitKey !== coverage.limitKey);
+    if (changedPolicy) gaps.push("事故时段原保单已变化，须核对首次申请");
     if (sameLoss.some(other => other.pending || !coverage.coordination?.precedingInsuranceIds.includes(other.latest!.request.insuranceId)))
       gaps.push("同一损失的其他保障、适用次序或分担待核");
     // 财务核验不授予材料读权。没有对外提交权时不返回材料引用或第三方许可。
@@ -112,24 +117,32 @@ export class InsuranceClaimApplication {
     if (canSubmit && !materials.length) gaps.push("尚无可核的报案材料");
     const configured = binding ? await this.configured(tx, scope, binding) : false;
     if (!configured) gaps.push("未取得原保险人的理赔接入许可");
-    const remainingLimit = policy && (!ledger.limitKey || ledger.limitKey === coverage.limitKey)
-      ? sumMoney([policy.sumInsured, -ledger.committedAmount, -elsewhere]) : null;
-    if (remainingLimit !== null && remainingLimit < 0) gaps.push("累计赔付与原保额待核");
+    const currencyConflict = !!policy && limitCurrency !== null && policy.currency !== limitCurrency;
+    if (currencyConflict) gaps.push("共享额度与事故保单币种不一致，须核对原保障");
+    const balance = basis && limitKey && !changedPolicy && !currencyConflict && !limitAmountUnverified && limitAmount !== null
+      ? sumMoney([limitAmount, -ledger.committedAmount, -elsewhere]) : null;
+    // 未决申请不能假作零占用。原案补件和重开仍沿原外部案件办理，不再申请一份新额度。
+    const remainingLimit = balance === null || balance < 0 || elsewhereUnverified || ledger.limitUnverified ? null : balance;
     const allowed: InsuranceClaimDetail["allowed"] = [];
     if (canSubmit && !gaps.length && !pending) {
       if (!latest && remainingLimit !== null && remainingLimit > 0) allowed.push("report");
       if (decision?.state === "materials_requested") allowed.push("supplement");
       if (decision?.state === "denied" || decision?.state === "closed") allowed.push("reopen");
     }
+    const limitGap = limitAmountUnverified ? "共享额度的原保额、币种或批改依据待核" : "累计赔付与原保额待核";
+    if (policy && remainingLimit === null) gaps.push(limitGap);
+    if (!latest && remainingLimit === 0) gaps.push("同一保障的可用额度已用尽");
+    // 本案先登记派发意图，随后每份材料发送前重核来源。他案换版会使意图失效，本案登记本身不会。
     const originVersion = hash([scope, order.sourceVersion, insurance.fingerprint, book.view.sourceVersion,
-      group.target.revision, materialView?.sourceVersion ?? null, elsewhere,
-      sameLoss.map(value => value.fingerprint), policy ?? null, losses, configured]);
-    const sourceVersion = hash([originVersion, ledger.fingerprint]);
-    const payments: InsuranceClaimDetail["payments"] = canVerify && decision ? decision.payments.map(payment => ({ ...payment,
-      requestId: decision.requestId, transactionVersion: claimTransactionDigest(decision, payment),
-      verifiedAt: ledger.verified.get(payment.transactionId) ?? null })) : [];
-    const verified = payments.filter(row => row.verifiedAt !== null);
+      group.target.revision, materialView?.sourceVersion ?? null, elsewhere, elsewhereUnverified, elsewhereVersion,
+      limitBasisVersion, paymentOwnershipVersion, sameLoss.map(value => value.fingerprint), policy ?? null, losses, configured]);
+    const sourceVersion = hash([originVersion, ledger.fingerprint, limitVersion, remainingLimit]);
+    const payments: InsuranceClaimDetail["payments"] = canVerify ? claimPaymentFacts(ledger).map(payment => ({ ...payment,
+      conflict: ledger.paymentConflicts.has(payment.transactionId)
+        || payment.originalTransactionId !== null && ledger.paymentConflicts.has(payment.originalTransactionId) })) : [];
+    const verified = payments.filter(row => row.verifiedAt !== null && !row.conflict);
     const total = (party: "tenant" | "order_customer" | "repairer") => {
+      if (payments.some(row => row.beneficiary === party && row.conflict)) return null;
       const items = verified.filter(row => row.beneficiary === party);
       return items.length ? netClaimPayments(items) : null;
     };
@@ -141,12 +154,14 @@ export class InsuranceClaimApplication {
       const item = losses.find(loss => same(loss.source, row.source));
       return item?.assessed != null && row.amount > item.assessed;
     })) reasons.push("保险人逐项核定高于原核损，请核对保障范围及独立费用");
-    if (payments.length !== verified.length) reasons.push("尚有未核实的赔付或追回交易");
+    if (policy && remainingLimit === null) reasons.push(limitGap);
+    if (payments.some(row => row.conflict)) reasons.push("赔款归属或累计追回金额冲突，相关受益方净额待核");
+    if (payments.some(row => row.verifiedAt === null)) reasons.push("尚有未核实的赔付或追回交易");
     if (totals?.tenant != null && totals.tenant > 0) {
       reasons.push("须按合同核对原债权、客户实收、押金抵扣及退款");
     }
     if (sameLoss.length) reasons.push("须与同一事件的其他保障逐项勾稽");
-    if (decision?.approved != null && netClaimPayments(decision.payments) !== decision.approved)
+    if (decision?.approved != null && netClaimPayments(ledger.payments.values()) !== decision.approved)
       reasons.push("最新核定与保险人交易净额不符，须核后续支付或追回");
     const detail: InsuranceClaimDetail = { orderId, insuranceId, caseId, sourceVersion, revision: ledger.revision,
       caseRevision: group.target.revision, insuranceRevision: insurance.revision, incidentAt, losses,
@@ -158,7 +173,7 @@ export class InsuranceClaimApplication {
       history: ledger.history.filter(event => canVerify || event.action !== "verify_payment"),
       decision: decision ? { externalClaimId: decision.externalClaimId, state: decision.state, requirementId: decision.requirementId,
         approved: decision.approved, reason: decision.reason, observedAt: decision.observedAt, decisions: decision.decisions } : null,
-      remainingLimit: remainingLimit === null ? null : Math.max(0, remainingLimit), payments, verified: totals,
+      remainingLimit, payments, verified: totals,
       reconciliation: canVerify ? { assessed, customerCharge, verifiedTenantPayment: totals?.tenant ?? null,
         reviewRequired: reasons.length > 0, reasons } : null };
     return { ledger, detail, coverage, originVersion };
@@ -380,7 +395,7 @@ export class InsuranceClaimApplication {
             throw new ConflictException("案件、原保单、核损或材料已变化，请核对当前修订");
           if (!("action" in command)) {
             const payment = detail.payments.find(item => item.requestId === command.requestId && item.transactionId === command.transactionId);
-            if (!detail.canVerify || !payment || payment.verifiedAt || !ledger.limitKey
+            if (!detail.canVerify || !payment || payment.verifiedAt || payment.conflict || !ledger.limitKey
               || payment.transactionVersion !== command.transactionVersion) throw claimMismatch();
             if (payment.originalTransactionId && !ledger.verified.has(payment.originalTransactionId))
               throw new ConflictException("请先核验原到账交易，再单独核对该笔追回");

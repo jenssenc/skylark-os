@@ -1,16 +1,23 @@
 /** 按需读取原运输参加者的观察。同一原单、方向和路线修订绑定结果，查询不产生运输或改派。 */
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import { skipToken, useQuery, useQueryClient } from "@tanstack/react-query";
 import { QueryState } from "@rental-os/platform-admin/core";
 import { useLocale } from "@rental-os/platform-admin/locale";
 import { ActionButton, Alert, RecordDetailStack, RecordDisclosure, RecordFacts, Select, Table, useCompactList } from "@rental-os/platform-admin/ui";
-import { DISPATCH_EXTERNAL_FAILURES, dispatchCarrierObservation, dispatchCoordinate, dispatchExternalProvider, dispatchExternalTime,
-  dispatchRoutingObservation, type DispatchCarrierQueryResult, type DispatchRouteDetail, type DispatchRoutingQueryResult } from "@rental-os/rental-core";
+import { DISPATCH_EXTERNAL_FAILURES, dispatchCarrierObservation, dispatchCarrierQuery, dispatchCoordinate, dispatchExternalProvider, dispatchExternalTime,
+  dispatchRoutingObservation, type DispatchCarrierOriginal, type DispatchCarrierQueryResult, type DispatchRouteDetail, type DispatchRoutingQueryResult } from "@rental-os/rental-core";
 import { dispatchTime } from "./DispatchFacts";
 import { DispatchCarrierCallbackRecord } from "./DispatchCarrierCallbackRecord";
 import { carrierObservationLabels, externalCapabilityLabels } from "./messages";
 import { useDispatchRead, type DispatchWork } from "./useDispatch";
 
 type ExternalRead = DispatchCarrierQueryResult | DispatchRoutingQueryResult;
+type CarrierReference = { sourceHash?: string; original: DispatchCarrierOriginal };
+function sameCarrierReference(left: CarrierReference, right: CarrierReference) {
+  return left.sourceHash === right.sourceHash && left.original.externalOrderId === right.original.externalOrderId
+    && left.original.carrierName === right.original.carrierName && left.original.trackingNumber === right.original.trackingNumber
+    && Date.parse(left.original.requestedAt) === Date.parse(right.original.requestedAt);
+}
 function validRead(value: ExternalRead) {
   if (!value || !dispatchExternalTime.safeParse(value.observedAt).success) return false;
   if (value.status === "unavailable") return DISPATCH_EXTERNAL_FAILURES.includes(value.code)
@@ -26,18 +33,37 @@ function ReadStatus({ value }: { value: ExternalRead }) {
 }
 export function DispatchCarrierRecord({ work, orderId, zone }: { work: DispatchWork; orderId: string; zone?: string }) {
   const { t, locale } = useLocale(), { compact, toggle } = useCompactList();
-  const [direction, setDirection] = useState<"outbound" | "collection">(), [requested, setRequested] = useState(false);
+  const cache = useQueryClient();
+  const [direction, setDirection] = useState<"outbound" | "collection">(), [request, setRequest] = useState<string>();
+  const identity = JSON.stringify([work.scope, orderId, direction]), requested = request === identity;
+  const referenceKey = ["rental-core", "dispatch", work.scope, "carrier-original-reference", orderId, direction];
+  // 宿主换身份会清除此缓存。跨页面仅保留原申请定位，观察与当前读权仍逐次读取。
+  const reference = useQuery<CarrierReference>({ queryKey: referenceKey, queryFn: skipToken,
+    gcTime: Infinity, meta: { liveRefresh: false } });
+  const legacy = work.current() && !!reference.data && reference.data.sourceHash === undefined;
   const query = useDispatchRead(work, ["carrier-observation", orderId, direction], requested && !!direction, async () => {
     if (!direction) throw new Error(t("外部能力暂不可核对，请按原入口办理。"));
-    const next = await work.api.carrierQuery({ orderId, direction });
-    if (!validRead(next) || next.orderId !== orderId || next.direction !== direction || next.fallback !== "original_shipments")
+    const retained = cache.getQueryData<CarrierReference>(referenceKey);
+    if (retained && retained.sourceHash === undefined)
+      throw new Error(t("旧响应缺少原申请摘要，请按原回执号或供应方事件号核对。"));
+    const next = await work.protect(() => work.api.carrierQuery({ orderId, direction,
+      ...(retained && { sourceHash: retained.sourceHash }) }));
+    if (!validRead(next) || next.orderId !== orderId || next.direction !== direction || next.fallback !== "original_shipments"
+      || !dispatchCarrierQuery.safeParse({ orderId, direction, sourceHash: next.sourceHash }).success
+      || next.sourceHash !== undefined && !next.original)
       throw new Error(t("外部能力暂不可核对，请按原入口办理。"));
-    if (next.status === "observed" || next.status === "unknown") {
+    if (next.original || next.status !== "unavailable") {
       const original = next.original;
       if (!original || ![original.externalOrderId, original.carrierName, original.trackingNumber]
         .every(value => typeof value === "string" && !!value.trim()) || !dispatchExternalTime.safeParse(original.requestedAt).success
         || next.status === "observed" && !dispatchCarrierObservation.safeParse(next.observation).success)
         throw new Error(t("外部能力暂不可核对，请按原入口办理。"));
+      cache.setQueryData<CarrierReference>(referenceKey, previous => {
+        const received = { sourceHash: next.sourceHash, original };
+        if (previous && !sameCarrierReference(previous, received))
+          throw new Error(t("原承运申请已变化，请保留原号核对。"));
+        return previous ?? received;
+      });
     }
     return next;
   });
@@ -46,16 +72,19 @@ export function DispatchCarrierRecord({ work, orderId, zone }: { work: DispatchW
   return <RecordDisclosure title={t("查询原承运结果")}><RecordDetailStack>
     <Select aria-label={t("承运方向")} value={direction} placeholder={t("请选择承运方向")} disabled={query.loading}
       options={[{ value: "outbound", label: t("承运去程") }, { value: "collection", label: t("承运返程") }]}
-      onChange={value => { work.check(); setRequested(false); setDirection(value); }} />
-    <ActionButton label={t("查询原承运结果")} disabled={!direction} pending={query.loading} onAction={async () => {
-      work.check(); setRequested(true); await query.onRetry();
+      onChange={value => { work.check(); setRequest(undefined); setDirection(value); }} />
+    <ActionButton label={t("查询原承运结果")} disabled={!direction || legacy} pending={query.loading} onAction={async () => {
+      work.check(); setRequest(identity); await query.onRetry();
     }} />
-    {requested && <QueryState {...query}>{view && <>
+    {legacy && <Alert type="warning" title={t("旧响应缺少原申请摘要，请按原回执号或供应方事件号核对。")} />}
+    {requested && query.error && reference.data && work.current() && <Alert type="warning"
+      title={t("本次未核回原申请，请保留原号继续核对。")} />}
+    {requested && <QueryState {...query} onRetry={legacy ? undefined : query.onRetry}>{view && <>
       <ReadStatus value={view} /><RecordFacts items={[
         { key: "provider", label: t("原供应方"), value: view.provider ?? t("未提供") },
         { key: "queried", label: t("本次查询时点"), value: at(view.observedAt) }
       ]} />
-      {(view.status === "observed" || view.status === "unknown") && <RecordFacts items={[
+      {view.original && <RecordFacts items={[
         { key: "original", label: t("原外部单号"), value: view.original.externalOrderId, wide: true },
         { key: "carrier", label: t("承运服务"), value: view.original.carrierName },
         { key: "tracking", label: t("运单号"), value: view.original.trackingNumber },
@@ -81,7 +110,9 @@ export function DispatchCarrierRecord({ work, orderId, zone }: { work: DispatchW
 }
 
 export function DispatchRoutingRecord({ work, route }: { work: DispatchWork; route: DispatchRouteDetail }) {
-  const { t, locale } = useLocale(), { compact, toggle } = useCompactList(), [requested, setRequested] = useState(false);
+  const { t, locale } = useLocale(), { compact, toggle } = useCompactList(), [request, setRequest] = useState<string>();
+  const identity = JSON.stringify([work.scope, route.routeId, route.revision]), requested = request === identity;
+  const [clock, setClock] = useState(Date.now);
   // 接管后的地图点序只覆盖当前安排，客户站仍沿原路线站号定位。
   const sourceStops = [0, ...(route.execution ? route.execution.plan.stops.map(stop => stop.stop)
     : route.plan.stops.map((_, index) => index + 1)), route.plan.stops.length + 1];
@@ -106,12 +137,28 @@ export function DispatchRoutingRecord({ work, route }: { work: DispatchWork; rou
     return next;
   });
   const view = query.value;
+  const expiresAt = view?.status === "observed" ? Date.parse(view.observation.expiresAt) : undefined;
+  const expired = expiresAt !== undefined && expiresAt <= Math.max(clock, Date.now());
+  useEffect(() => {
+    if (expiresAt === undefined) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const check = () => {
+      clearTimeout(timer);
+      const now = Date.now();
+      setClock(now);
+      if (now < expiresAt) timer = setTimeout(check, Math.min(expiresAt - now + 1, 2147483647));
+    };
+    check();
+    window.addEventListener("focus", check);
+    document.addEventListener("visibilitychange", check);
+    return () => { clearTimeout(timer); window.removeEventListener("focus", check); document.removeEventListener("visibilitychange", check); };
+  }, [expiresAt]);
   const at = (value: string) => dispatchTime(value, (route.execution?.preview ?? route.preview).timeZone, locale);
   const stopName = (index: number) => index === 0 ? t(route.execution ? "接管出发点" : "调度出发点")
     : sourceStops[index] === route.plan.stops.length + 1 ? t("回仓") : t("第 {n} 站", { n: sourceStops[index] });
   return <RecordDisclosure title={t("查询本修订地图观察")}><RecordDetailStack>
     <ActionButton label={t("查询本修订地图观察")} pending={query.loading} onAction={async () => {
-      work.check(); setRequested(true); await query.onRetry();
+      work.check(); setRequest(identity); await query.onRetry();
     }} />
     {requested && <QueryState {...query}>{view && <>
       <ReadStatus value={view} /><RecordFacts items={[
@@ -120,6 +167,7 @@ export function DispatchRoutingRecord({ work, route }: { work: DispatchWork; rou
         { key: "at", label: t("本次查询时点"), value: at(view.observedAt) }
       ]} />
       {view.status === "observed" && <>
+        {expired && <Alert type="warning" title={t("地图观察已过期，请重新核对本修订，并按已核人工缓冲保守排程。")} />}
         <RecordFacts items={[
           ...(view.sourceRevision === undefined ? [] : [{ key: "source-revision", label: t("地图所用安排修订"), value: view.sourceRevision }]),
           { key: "departure", label: t(route.execution ? "接管后路线出发时间" : "原路线出发时间"), value: at(view.departureAt) },
@@ -131,11 +179,11 @@ export function DispatchRoutingRecord({ work, route }: { work: DispatchWork; rou
             { key: "leg", label: t("路线区间"), value: stopName(row.fromStop) + " → " + stopName(row.toStop), wide: true },
             { key: "distance", label: t("距离（米）"), value: row.distanceMeters },
             { key: "duration", label: t("行驶时间（秒）"), value: row.durationSeconds },
-            { key: "arrival", label: t("地图预计到达"), value: at(row.estimatedArrivalAt), wide: true }
+            { key: "arrival", label: t(expired ? "过期观察中的预计到达" : "地图预计到达"), value: at(row.estimatedArrivalAt), wide: true }
           ]} /> : undefined} columns={[
             { title: t("路线区间"), render: (_, row) => stopName(row.fromStop) + " → " + stopName(row.toStop) },
             { title: t("距离（米）"), dataIndex: "distanceMeters" }, { title: t("行驶时间（秒）"), dataIndex: "durationSeconds" },
-            { title: t("地图预计到达"), render: (_, row) => at(row.estimatedArrivalAt) }]} />
+            { title: t(expired ? "过期观察中的预计到达" : "地图预计到达"), render: (_, row) => at(row.estimatedArrivalAt) }]} />
         <RecordDisclosure title={t("原坐标依据")}>{view.points.map(row => <RecordFacts key={row.stop} items={[
           { key: "stop", label: t("地点"), value: stopName(row.stop) },
           { key: "coordinate", label: t("坐标与坐标系"), value: row.coordinate.latitude + ", " + row.coordinate.longitude + " · " + row.coordinate.system },
@@ -148,5 +196,6 @@ export function DispatchRoutingRecord({ work, route }: { work: DispatchWork; rou
       </>}
     </>}</QueryState>}
     <p>{t("地图观察仅供本修订核对。原人工排程、交接状态和原单费用分别办理。")}</p>
+    <p>{t("缺少有效地图观察时，请核对地点和时间，并沿原规则明确人工行驶缓冲。")}</p>
   </RecordDetailStack></RecordDisclosure>;
 }

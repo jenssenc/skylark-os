@@ -8,7 +8,7 @@ import { claimFundLink, claimOperationId, type ClaimFundLink, type InsuranceClai
   type InsuranceClaimFundLinks, type InsuranceClaimFundReceipt } from "@rental-os/rental-core";
 import { sumMoney } from "@rental-os/rental-core/money";
 import { InsuranceClaimAmount, insuranceCaseTime } from "./InsuranceClaimCaseFacts";
-import { insuranceCaseBeneficiaries } from "./insurance-claim-case-messages";
+import { insuranceCaseBeneficiaries, insuranceFundDirections, insuranceFundInstruments } from "./insurance-claim-case-messages";
 import type { InsuranceClaimCaseWork } from "./useInsuranceClaimCase";
 import { useOrderEditor } from "./useOrderEditor";
 
@@ -102,12 +102,17 @@ export function InsuranceFundEditor({ work, edit, close }: { work: InsuranceClai
         { key: "case", label: t("案件编号"), value: view.caseId, wide: true },
         { key: "policy", label: t("原保单号"), value: view.policy?.policyNo ?? view.insuranceId, wide: true },
         { key: "ref", label: t("逐笔原款编号"), value: id, wide: true },
+        { key: "instrument", label: t("账户"), value: t(insuranceFundInstruments[line.instrument]) },
+        { key: "direction", label: t("类型"), value: t(insuranceFundDirections[line.direction]) },
         { key: "version", label: t("原款来源版本"), value: ref.version, wide: true },
         { key: "original", label: t("对应原款编号"), value: original ? (original.kind === "insurance_transaction" ? original.transactionId : original.eventId) : "—", wide: true },
+        ...(original ? [{ key: "originalVersion", label: t("对应原款版本"), value: original.version, wide: true }] : []),
         { key: "party", label: t("原受益方"), value: t(insuranceCaseBeneficiaries[line.beneficiary]) },
         { key: "time", label: t("实际发生时间（UTC）"), value: insuranceCaseTime(line.occurredAt) },
         { key: "amount", label: t("原款金额"), value: amount(line.amount) },
-        { key: "revision", label: t("原分款修订"), value: sources.linkRevision },
+        { key: "revision", label: t("分款账当前修订"), value: sources.linkRevision },
+        ...(prior ? [{ key: "priorRevision", label: t("该笔上次登记修订"), value: prior.revision },
+          { key: "priorUnrelated", label: t("上次登记不归本案金额"), value: amount(prior.input.unrelatedAmount) }] : []),
         { key: "contract", label: t("原合同依据"), value: prior?.input.contractReference ?? "—", wide: true },
         { key: "op", label: t("分款原操作号"), value: prior?.input.operationId ?? "—", wide: true }
       ]} />
@@ -118,6 +123,10 @@ export function InsuranceFundEditor({ work, edit, close }: { work: InsuranceClai
         { key: "amount", label: t("本损失关联金额"), value: amount(row.amount) }
       ]} />)}
       <Form form={form} layout="vertical" preserve={false} disabled={disabled || editor.busy} {...editor.formProps}
+        onValuesChange={(delta, values) => {
+          if (values.confirmed && Object.keys(delta).some(key => key !== "confirmed")) form.setFieldValue("confirmed", false);
+          editor.formProps.onValuesChange?.(delta, form.getFieldsValue(true));
+        }}
         initialValues={{ unrelatedAmount: previous?.unrelatedAmount, portions: losses.map(loss => Object.fromEntries(
           (previous?.allocations ?? []).filter(row => lossName(row.source) === lossName(loss.source)).map(row => [row.purpose, row.amount]))) }}>
         {losses.map((loss, index) => <ListSection key={lossName(loss.source)} title={lossName(loss.source)}>

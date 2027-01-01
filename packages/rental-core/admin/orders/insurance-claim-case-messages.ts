@@ -1,4 +1,5 @@
 import { translateAdminText, useLocale } from "@rental-os/platform-admin/locale";
+import type { InsuranceClaimFundLine } from "@rental-os/rental-core";
 import type { InsuranceClaimAction } from "@rental-os/rental-core/clients/staff";
 import { partnerGaps } from "../partners/partner-messages";
 import { gapNames } from "./claim-messages";
@@ -10,6 +11,12 @@ export const insuranceCaseActions: Record<InsuranceClaimAction | "link_funds", s
 export const insuranceCaseStates = { reported: "保险人已登记报案", investigating: "保险人调查中", materials_requested: "保险人要求补件",
   approved: "保险人已核定", partial: "保险人部分核定", denied: "保险人已拒赔", closed: "保险人已关闭" };
 export const insuranceCaseBeneficiaries = { tenant: "商户", order_customer: "订单本人", repairer: "维修方" };
+export const insuranceFundInstruments: Record<InsuranceClaimFundLine["instrument"], string> = {
+  insurance: "保险赔款", rental: "租金与费用", deposit: "押金", preauthorization: "预授权"
+};
+export const insuranceFundDirections: Record<InsuranceClaimFundLine["direction"], string> = {
+  payment: "赔付", recovery: "追回", receipt: "实收", refund: "实退", capture: "抵扣"
+};
 const fundGaps: Record<string, string> = {
   ...gapNames, ...partnerGaps,
   customer_funds_unverified: "原客户资金依据待核", partner_sources_unavailable: "原合作结算读取暂不可用",
@@ -24,6 +31,7 @@ const fundGaps: Record<string, string> = {
   partner_source_changed: "原合作实物来源已变化", deduction_source_changed: "原费用扣项来源已变化",
   partner_responsibility_unverified: "原合作责任关联待核", partner_evidence_changed: "原合作责任依据已变化",
   insurance_payment_unverified: "原赔款或追回尚未逐笔核实", beneficiary_funds_link_unverified: "赔款与受益方原账的关联待核",
+  insurance_transaction_conflict: "原交易归属或累计追回金额冲突。保留核款历史，暂停核款和分款。",
   partner_sources_unverified: "原合作结算依据待核", fund_links_unverified: "原分款账读取或版本待核",
   fund_link_source_changed: "原分款依据或损失版本已变化",
   fund_links_require_correction: "同源分款超占，逐损失实得暂不列示",
@@ -68,6 +76,10 @@ const messages: Record<string, string> = {
   "已登记原分款依据": "Recorded original allocation reference", "原合同用途": "Original contractual purpose",
   "同一损失赔偿": "Compensation for the same loss", "独立费用": "Independent expense",
   "原合同依据": "Original contractual evidence", "原分款修订": "Original allocation revision",
+  "分款账当前修订": "Current allocation ledger revision", "该笔上次登记修订": "Previous revision of this entry",
+  "上次登记不归本案金额": "Amount outside this case in the previous entry",
+  "渠道已确认收款，内部待入账": "Payment confirmed by channel, awaiting posting",
+  "渠道已确认收款，内部入账失败": "Payment confirmed by channel, posting failed",
   "本笔原款尚未提供逐损失分款。": "No per-loss allocations were provided for this fund entry.",
   "本次未列可核的逐笔款项。": "No verifiable individual fund entries were listed.",
   "逐损失收退与赔偿核对": "Reconcile receipts, refunds and compensation by loss",
@@ -244,6 +256,11 @@ const messages: Record<string, string> = {
   "尚无可核的报案材料": "No verified claim-report materials are available.",
   "未取得原保险人的理赔接入许可": "Claims access to the original insurer has not been authorized.",
   "累计赔付与原保额待核": "Cumulative payments and the original coverage limit need verification.",
+  "共享额度的原保额、币种或批改依据待核": "Check the original insured amount, currency and endorsements for the shared limit.",
+  "原交易归属或累计追回金额冲突。保留核款历史，暂停核款和分款。": "Transaction ownership or cumulative recoveries conflict. Prior checks remain on record. Further verification and allocation are on hold.",
+  "共享额度与事故保单币种不一致，须核对原保障": "The shared limit and the policy at the time of the incident use different currencies. Review the original coverage.",
+  "同一保障的可用额度已用尽": "The available limit for this coverage has been exhausted.",
+  "赔款归属或累计追回金额冲突，相关受益方净额待核": "The net amount for the affected beneficiary is unverified due to conflicting payment ownership or recoveries.",
   "原核损或客户费用仍待核": "The original loss assessment or customer charges need verification.",
   "保险人逐项核定高于原核损，请核对保障范围及独立费用": "An insurer item assessment exceeds the original loss. Review coverage and independently supported charges.",
   "尚有未核实的赔付或追回交易": "Some payments or recoveries still require verification.",
