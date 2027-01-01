@@ -3,7 +3,7 @@
  */
 import { useEffect, useId, useRef, useState } from "react";
 import { TICKETS_START_TOOL, validateTicketsAiInput, type TicketsAiTaskResponses } from "@rental-os/example-tickets-core/ai-http";
-import { TICKETS_CORE_VERSION } from "@rental-os/example-tickets-core";
+import { TICKETS_CORE_VERSION } from "@rental-os/example-tickets-core/contracts";
 import { useLocale } from "@rental-os/platform-admin/locale";
 import { ActionButton, Alert, Button, CopyButton, Input } from "@rental-os/platform-admin/ui";
 import styles from "./tickets-ai-debug.module.css";
