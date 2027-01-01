@@ -131,7 +131,7 @@ GitHub 传输复用正式 `@rental-os/core-contracts/github-http`。本模块通
 
 已有号的 `dispatch`、首次提交后的读取、`receipt` 和 `state` 共用同一原件核回：先在独立短事务沿原主体、会话和当前 SaaS 管理读权取得候选及双向派发绑定，退出事务后才等待 `executor.observe`；返回前另开短事务逐次复权并比对同一原操作和完整候选。会话复验及事务退出后仍同步核原件，变化、失权或失应答不交旧成功正文。原请求身份只用于前后核同，每段事务仍重新取得当前授权，不缓存读权。慢目标观察不占管理员事务；首次 `authorize/submit` 仍在原 `deploymentSourceGuard` 的身份事务与提交围栏内，未知只核原号，不触发新签发。
 
-`state` 中的 `binding.recorded` 携带原操作及 `pending`、`unknown`、`succeeded` 或 `failed` 观察。FileStore 的可选 `readDeploymentById` 从原派发号反查并核对摘要原件，复用同一份双向文件，不另建派发账。摘要正向原件缺失时，FileStore 核对原反向文件，发现本候选的孤立原号或无法识别的原件即拒绝新提交，不能换号重做。单边、错配和损坏的原件拒绝核定，不补写或重发。`not_observed` 仅表示本次未观察到该摘要的绑定，不能排除并发或未返回的请求；它与 `unknown` 均不证明“从未提交”，不授予重发权。缺存储、执行器或原候选时保留对应待核状态；`submissionAvailable` 只报告宿主端口是否接入，始终 `executionGranted: false`。
+`state` 中的 `binding.recorded` 携带原操作及 `pending`、`unknown`、`succeeded` 或 `failed` 观察。FileStore 的可选 `readDeploymentById` 从原派发号反查并核对摘要原件，复用同一份双向文件，不另建派发账。摘要正向原件缺失时，FileStore 核对原反向文件，发现本候选的孤立原号或无法识别的原件即拒绝新提交，不能换号重做。单边、错配和损坏的原件拒绝核定，不补写或重发。`not_observed` 仅表示本次未观察到该摘要的绑定，不能排除并发或未返回的请求；它与 `unknown` 均不证明“从未提交”，不授予重发权。缺存储、执行器或原候选时保留对应待核状态；`submissionAvailable` 只报告宿主必需接点未发现缺配，始终 `executionGranted: false`。原执行器可选的 `assertSubmissionAvailable` 只核接点，不取得部署权或调用签发、受理；可信适配复用原签发方和目标的就绪检查，已知缺配或通道失联即返回 `false`。慢检查与目标观察均在管理事务外等待，返回前仍沿原短事务复核主体、会话、读权及同一候选和双向绑定。新办不可用不阻止获权原号读取，旧执行器省略该口时保留原兼容判断。
 
 旧 `dispatch`／`receipt` 的输入和结果保持不变。自定义旧存储可省略 `readDeploymentById`，旧应用可省略 `state`，仍可使用原回执；新控制器以 `deployment_state_unavailable` 明确这一缺配，旧路由不存在或该明确缺配时，管理端仅读取原回执，其他拒绝或存储故障不触发回退。新状态路由不可用时不能从旧 `unknown` 推断未提交。原管理侧栏仅在候选准备流程中显式核对批准并提交一次，可靠保存原候选和派发号后才发请求；恢复视图只读原号。失应答、缺配或冲突均保留原号，核定相符终态才清本机指针。
 

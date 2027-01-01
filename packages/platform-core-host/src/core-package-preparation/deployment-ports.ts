@@ -48,7 +48,7 @@ export const CorePackageDeploymentStateSchema = z.object({
     z.object({ status: z.literal("not_observed") }).strict(),
     z.object({ status: z.literal("unknown") }).strict()
   ]),
-  /** 仅表示本宿主接有提交端口；当次许可、批准、来源及目标仍由原派发服务核验。 */
+  /** 仅表示本宿主提交接点未发现缺配；当次许可、批准、来源及目标仍由原派发服务核验。 */
   submissionAvailable: z.boolean(), executionGranted: z.literal(false)
 }).strict();
 export type CorePackageDeploymentStateQuery = z.infer<typeof CorePackageDeploymentStateQuerySchema>;
@@ -76,6 +76,8 @@ export interface CorePackageDeploymentMaterialsSource {
 export interface CorePackageDeploymentExecutor {
   /** 稳定目标标识，变更执行器后不能将旧意图转给新目标。 */
   readonly id: string;
+  /** 只核宿主必需接点是否可用，不取执行权、不签发或受理；旧执行器可省略。 */
+  assertSubmissionAvailable?(): Promise<void>;
   /** 必须核实际目标的当前部署权和许可/维护批准；持有原身份/来源事务时调用。 */
   authorize(transaction: PlatformCoreTransaction, operation: CorePackageDeploymentOperation,
     record: CorePackagePreparationRecord, review?: CorePackageDeploymentReview): Promise<void | CorePackageDeploymentAuthorization>;

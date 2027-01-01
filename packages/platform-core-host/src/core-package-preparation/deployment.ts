@@ -20,6 +20,7 @@ export function composeCorePackageDeployment<Tx extends PlatformCoreTransaction>
   const now = input.now ?? Date.now, principals = new PlatformPrincipalAuthority(input.users, now, input.users.currentIdentity);
   const executor = input.executor && { id: input.executor.id, authorize: input.executor.authorize.bind(input.executor),
     submit: input.executor.submit.bind(input.executor), observe: input.executor.observe.bind(input.executor),
+    assertSubmissionAvailable: input.executor.assertSubmissionAvailable?.bind(input.executor),
     revalidateAuthorization: input.executor.revalidateAuthorization?.bind(input.executor),
     releaseAuthorization: input.executor.releaseAuthorization?.bind(input.executor) };
   const unavailable = (): CorePackageDeploymentResult => ({ status: "unavailable", error: {
@@ -158,12 +159,19 @@ export function composeCorePackageDeployment<Tx extends PlatformCoreTransaction>
     },
     async state(value) {
       const query = CorePackageDeploymentStateQuerySchema.parse(value);
-      const { operation, candidate, result } = await readObserved(query);
+      const identity = structuredClone(getRequestIdentity());
+      const before = await readSnapshot(query, undefined, identity);
+      let submissionAvailable = Boolean(executor && input.store?.claimDeployment && input.store.readDeployment);
+      // 接点检查可能等待隔离通道；不占管理员事务，原读也不以新办就绪为前提。
+      if (submissionAvailable && executor?.assertSubmissionAvailable) {
+        try { await executor.assertSubmissionAvailable(); } catch { submissionAvailable = false; }
+      }
+      const { operation, candidate, result } = await readObserved(query, undefined, identity, before);
       const binding: CorePackageDeploymentState["binding"] = operation
         ? { status: "recorded", operation, result: result ?? unknown({ sha256: operation.sha256, dispatchId: operation.dispatchId }) }
         : { status: input.store?.readDeployment && input.store.readDeploymentById ? "not_observed" : "unknown" };
       return CorePackageDeploymentStateSchema.parse({ status: "observed", sha256: query.sha256, candidate, binding,
-        submissionAvailable: Boolean(executor && input.store?.claimDeployment && input.store.readDeployment), executionGranted: false });
+        submissionAvailable, executionGranted: false });
     }
   };
 }

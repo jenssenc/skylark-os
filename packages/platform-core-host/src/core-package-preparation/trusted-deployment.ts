@@ -105,6 +105,13 @@ export function createTrustedCorePackageDeploymentExecutor(ports: CorePackageTru
       return { intent: trustedKey(intentPublicKey), receipt: trustedKey(observationPublicKey) };
     } catch { throw new CoreAccessError("core_unavailable", "可信部署缺少分离的签发和目标观察信任根"); }
   };
+  const assertSubmissionAvailable = async () => {
+    if (!authorize || !revalidate || !issue || !accept || !read)
+      throw new CoreAccessError("core_unavailable", "新部署缺少原权威、签发或独立结果读取");
+    requireKeys();
+    await issueAvailable?.();
+    await submissionAvailable?.();
+  };
   const grants = new WeakMap<CorePackageDeploymentAuthorization, { transaction: PlatformCoreTransaction;
     decision: CorePackageDeploymentDecision; recordSha256: string }>();
   const time = (from: string, until: string) => {
@@ -118,12 +125,10 @@ export function createTrustedCorePackageDeploymentExecutor(ports: CorePackageTru
   };
   return {
     id: targetId,
+    assertSubmissionAvailable,
     async authorize(transaction, operation, record, review) {
-      if (!authorize || !revalidate || !issue || !accept || !read)
-        throw new CoreAccessError("core_unavailable", "新部署缺少原权威、签发或独立结果读取");
-      requireKeys();
-      await issueAvailable?.();
-      await submissionAvailable?.();
+      if (!authorize) throw new CoreAccessError("core_unavailable", "新部署缺少原部署权威");
+      await assertSubmissionAvailable();
       const op = CorePackageDeploymentOperationSchema.parse(operation), candidate = CorePackagePreparationRecordSchema.parse(record);
       if (!transaction || "$transaction" in transaction || op.executorId !== targetId || candidate.sha256 !== op.sha256
         || candidate.sha256 !== requestFingerprint(candidate.plan) || !review || review.status !== "checked"
