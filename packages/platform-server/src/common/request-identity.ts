@@ -150,7 +150,7 @@ export function getRequestOrganizationId(): string | undefined {
 }
 
 /** 服务端地点过滤条件；selected 空集合对应不可能命中的 sentinel，保持 fail-closed。 */
-export function staffLocationWhere(field = "locationId") {
+export function staffLocationWhere(field = "locationId"): Record<string, { in: string[] }> {
   const ids = getRequestStaffLocationIds();
   if (ids === undefined) return {};
   return { [field]: { in: ids.length ? ids : ["__no_authorized_location__"] } };
