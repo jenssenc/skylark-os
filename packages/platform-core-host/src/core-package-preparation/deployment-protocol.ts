@@ -1,8 +1,14 @@
 /** 浏览器仅传固定候选、原批准引用及派发 ID；没有命令、目标路径或凭据字段。 */
-export type { CorePackageDeploymentRequest, CorePackageDeploymentResult, CorePackageDeploymentReview,
+import { z } from "zod";
+import { CorePackageDeploymentReviewResultSchema as InternalReviewResultSchema } from "./deployment-ports";
+export type { CorePackageDeploymentRequest, CorePackageDeploymentResult,
   CorePackageDeploymentStateQuery, CorePackageDeploymentState } from "./deployment-ports";
 export { CorePackageDeploymentRequestSchema, CorePackageDeploymentStateQuerySchema, CorePackageDeploymentStateSchema,
-  CorePackageDeploymentResultSchema, CorePackageDeploymentReviewResultSchema } from "./deployment-ports";
+  CorePackageDeploymentResultSchema } from "./deployment-ports";
+// 构建身份沿服务端材料和签发权威传递；保持已公布的浏览器严格合同，不扩字段要求旧客户端升级。
+export const CorePackageDeploymentReviewResultSchema = z.union([InternalReviewResultSchema.options[0],
+  InternalReviewResultSchema.options[1].omit({ baseBuildSha256: true, candidateBuildSha256: true })]);
+export type CorePackageDeploymentReview = Extract<z.infer<typeof CorePackageDeploymentReviewResultSchema>, { status: "checked" }>;
 export const CORE_PACKAGE_DEPLOYMENT_HTTP = {
   dispatch: { method: "POST", path: "dispatch-deployment" },
   receipt: { method: "POST", path: "deployment-receipt" },

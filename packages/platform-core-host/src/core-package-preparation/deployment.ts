@@ -109,7 +109,12 @@ export function composeCorePackageDeployment<Tx extends PlatformCoreTransaction>
   return {
     async review(value) {
       const { sha256, approvalReference } = CorePackageDeploymentReviewSchema.parse(value);
-      return input.guard.withAccess(sha256, async (_record, _transaction, _revalidate, review) => review ?? {
+      return input.guard.withAccess(sha256, async (_record, _transaction, _revalidate, review) => review ? {
+        // 对外沿原白名单投影；派发仍在下方原事务中使用完整材料，不能从页面取回构建依据。
+        status: review.status, deployment: review.deployment, sha256: review.sha256, targetId: review.targetId,
+        baseLockSha256: review.baseLockSha256, candidateLockSha256: review.candidateLockSha256,
+        currentReceipt: review.currentReceipt, recoveryReceipt: review.recoveryReceipt, validUntil: review.validUntil
+      } : {
         status: "unavailable" as const, error: { code: "deployment_materials_unavailable", message: "宿主未提供可信目标及交付材料" }
       }, { approvalReference });
     },
