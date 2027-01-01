@@ -642,7 +642,9 @@ function TicketsTaskObservations({ taskId, focusFromUrl, receiptFromUrl, visibil
       descriptor={collaboration} taskId={metadata.taskId} until={detailDeadline}
       isCurrent={() => !!boundary.current && pageCurrent(boundary.current) && !!selectedRead && detailCurrent(selectedRead)}
       onInvalidate={() => { retireFlight(); setBusy(false); clearResult(); setEvents(undefined); setEventRetryCursor(undefined); }} />}
-    {detailVisible && readCollaboration && <TicketsReadCollaborationResultView value={readCollaboration} />}
+    {detailVisible && readCollaboration && collaboration && <TicketsReadCollaborationResultView value={readCollaboration}
+      delivery={{ descriptor: collaboration, until: detailDeadline,
+        isCurrent: () => !!boundary.current && pageCurrent(boundary.current) && !!selectedRead && detailCurrent(selectedRead) }} />}
     {detailVisible && metadata && !result && !readCollaboration && <Alert type="warning" title={text("已核对原任务摘要；当前未展示原结果", "Original task summary verified; result is not displayed")}
       description={<><code>{metadata.taskId}</code> · {statusNames[metadata.status][en ? 1 : 0]} · <time dateTime={metadata.updatedAt}>
         {new Date(metadata.updatedAt).toLocaleString(locale)}</time></>} />}

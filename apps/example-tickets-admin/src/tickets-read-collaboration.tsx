@@ -5,11 +5,11 @@ import { CORE_AI_MEMBER_COLLABORATIONS_HTTP as directory } from "@rental-os/core
 import { coreAiCollaborationConfigurationKey as referenceKey, type CoreAiMemberCollaboration } from "@rental-os/core-contracts/ai/collaboration-configuration";
 import { createTicketsReadCollaborationContract, TICKETS_READ_COLLABORATION_STATUS_HTTP, type TicketsReadCollaborationDescriptor,
   type TicketsReadCollaborationStatus, type TicketsReadCollaborationObservation, type TicketsReadCollaborationResult,
-  type TicketsReadCollaborationTaskResponses, type TicketsCollaborationControlAction,
+  type TicketsReadCollaborationTaskResponses, type TicketsReadCollaborationDelivery, type TicketsCollaborationControlAction,
   type TicketsCollaborationControlState, type TicketsCollaborationControlResult } from "@rental-os/example-tickets-core/ai-http";
 import { bindAiTaskMetadataWindow, isAiTaskMetadataPage } from "@rental-os/platform-contracts";
 import type { AgentCollaborationContribution, AgentCollaborationProps } from "@rental-os/platform-admin/application";
-import { ORIGINAL_TASK_DETAIL_READ_WINDOW_MS, useLocale, useOriginalTaskReadExpiry } from "@rental-os/platform-admin/core";
+import { AgentTaskDeliverySummary, ORIGINAL_TASK_DETAIL_READ_WINDOW_MS, useLocale, useOriginalTaskReadExpiry } from "@rental-os/platform-admin/core";
 import { useAdminRuntime, useAdminSession, type AdminRuntime } from "@rental-os/platform-admin/runtime";
 import { ActionButton, Alert, ConfirmAction, Input } from "@rental-os/platform-admin/ui";
 import styles from "./tickets-ai-debug.module.css";
@@ -131,7 +131,92 @@ export async function readTicketsReadCollaborationResult(runtime: AdminRuntime, 
   return { value, until };
 }
 
-export function TicketsReadCollaborationResultView({ value }: { value: TicketsReadCollaborationResult }) {
+type CollaborationResultRead = { value: TicketsReadCollaborationResult; until: number };
+type CollaborationDeliveryRead = { value: TicketsReadCollaborationDelivery; until: number };
+
+/** 显式核整次交付，沿原结果路径和当前独立读权。原岗位收据只作版本依据，
+ * 不据其 completeMeasurement 推定原编排资源或 Gateway 账已结清。 */
+export async function readTicketsReadCollaborationDelivery(runtime: AdminRuntime, descriptor: TicketsReadCollaborationDescriptor,
+  basis: CollaborationResultRead, signal: AbortSignal, current: () => boolean): Promise<CollaborationDeliveryRead> {
+  const contract = createTicketsReadCollaborationContract(descriptor), boundary = readBoundary(runtime, signal, current);
+  const original = contract.task.responses.result.parse(basis.value);
+  if (!(basis.until > performance.now()) || !("kind" in original) || original.kind !== "read_collaboration") throw Error("AI_SCOPE_CHANGED");
+  const taskId = original.task.taskId, query = { taskIds: [taskId], limit: 1, sceneCode: descriptor.sceneCode };
+  const readTask = async () => {
+    boundary.check();
+    if (!(basis.until > performance.now())) throw Error("AI_SCOPE_CHANGED");
+    const route = contract.task.http.taskList, started = performance.now();
+    const raw = await runtime.request(`/cores/${descriptor.reference.coreId}${route.path}`, { method: "post", data: route.body.parse(query),
+      signal: boundary.active, retryAuthentication: false });
+    boundary.check(); const page = route.response.parse(raw);
+    if (page.nextCursor !== null || page.items.length !== 1 || !isAiTaskMetadataPage(page, query)
+      || !same(page.items[0], original.task)) throw Error("AI_REVISION_CONFLICT");
+    const until = bindAiTaskMetadataWindow(page, started, ORIGINAL_TASK_DETAIL_READ_WINDOW_MS).records[0]?.until ?? 0;
+    if (!(until > performance.now())) throw Error("AI_SCOPE_CHANGED");
+    return until;
+  };
+  const beforeUntil = await readTask(), route = contract.http.delivery;
+  boundary.check();
+  if (!(basis.until > performance.now())) throw Error("AI_SCOPE_CHANGED");
+  const raw = await runtime.request(`/cores/${descriptor.reference.coreId}${route.path}`, { method: "post",
+    data: route.body.parse({ taskId, view: "delivery" }), signal: boundary.active, retryAuthentication: false });
+  boundary.check(); const value = route.response.parse(raw), task = value.delivery.verification.plans.task;
+  if (value.taskId !== taskId || value.collaborationRevision !== original.collaborationRevision || value.planRevision !== original.planRevision
+    || referenceKey(value.template) !== referenceKey(original.template) || task.taskId !== taskId || task.revision !== original.task.revision
+    || task.status !== original.task.status || task.sceneCode !== original.task.sceneCode || task.sceneVersion !== original.task.sceneVersion)
+    throw Error("AI_REVISION_CONFLICT");
+  const afterUntil = await readTask(), until = Math.min(boundary.until, basis.until, beforeUntil, afterUntil);
+  boundary.check(); if (!(until > performance.now())) throw Error("AI_SCOPE_CHANGED");
+  return { value, until };
+}
+
+/** 交付结论独立过期和撤下；失败不清除仍获权的原岗位收据，也不自动续接。 */
+export function TicketsReadCollaborationDeliveryView({ descriptor, basis, isCurrent }: { descriptor: TicketsReadCollaborationDescriptor;
+  basis: CollaborationResultRead; isCurrent(): boolean }) {
+  const runtime = useAdminRuntime(), session = useAdminSession(), { locale } = useLocale();
+  const text = (zh: string, en: string) => locale === "en-US" ? en : zh;
+  const identity = JSON.stringify([runtime.currentSessionEpoch(), session.tenant?.tenantId, session.user]);
+  const owner = JSON.stringify([identity, session.sessionVerified, descriptor, basis]);
+  const latest = useRef({ owner, isCurrent }), mounted = useRef(false), flight = useRef<AbortController | undefined>(undefined);
+  latest.current = { owner, isCurrent };
+  const [readyOwner, setReadyOwner] = useState<string>();
+  const [report, setReport] = useState<CollaborationDeliveryRead & { owner: string }>();
+  const [busy, setBusy] = useState(false), [failed, setFailed] = useState(false), [expired, setExpired] = useState(false);
+  const current = () => {
+    const now = runtime.getSession();
+    return mounted.current && latest.current.owner === owner && latest.current.isCurrent() && basis.until > performance.now()
+      && now.sessionVerified && !document.hidden && identity === JSON.stringify([runtime.currentSessionEpoch(), now.tenant?.tenantId, now.user]);
+  };
+  const retire = () => { flight.current?.abort(); flight.current = undefined; setReport(undefined); setBusy(false); };
+  useLayoutEffect(() => {
+    mounted.current = true; retire(); setReadyOwner(owner); setFailed(false); setExpired(false);
+    const withdraw = () => { if (!current()) retire(); };
+    const stop = runtime.subscribe(withdraw); document.addEventListener("visibilitychange", withdraw);
+    return () => { mounted.current = false; flight.current?.abort(); stop(); document.removeEventListener("visibilitychange", withdraw); };
+  }, [runtime, owner]);
+  useOriginalTaskReadExpiry(Math.min(basis.until, report?.until ?? Infinity), () => { retire(); setExpired(true); });
+  const read = async () => {
+    if (!current() || flight.current) throw Error("AI_SCOPE_CHANGED");
+    const controller = new AbortController(); flight.current = controller; setReport(undefined); setBusy(true); setFailed(false); setExpired(false);
+    try {
+      const next = await readTicketsReadCollaborationDelivery(runtime, descriptor, basis, controller.signal, current);
+      if (!current() || controller.signal.aborted || flight.current !== controller) throw Error("AI_SCOPE_CHANGED");
+      setReport({ ...next, owner });
+    } catch (error) { if (current() && flight.current === controller) { setReport(undefined); setFailed(true); } throw error; }
+    finally { if (flight.current === controller) { flight.current = undefined; if (current()) setBusy(false); } }
+  };
+  const visible = report?.owner === owner && current() && report.until > performance.now() ? report : undefined;
+  return <section className={styles.stack} aria-label={text("整次交付核对", "Verify this delivery")} aria-busy={busy}>
+    <ActionButton intent="review" label={text("核对本次交付与用量", "Verify delivery and usage")} disabled={busy || readyOwner !== owner || !current()} onAction={read} />
+    {busy && <p role="status">{text("正在按原任务核对交付与用量…", "Verifying delivery and usage for the original task…")}</p>}
+    {failed && <Alert type="warning" title={text("本次交付与用量尚不可核实，请重新读取同一原任务。", "Delivery and usage remain unverified. Read the same original task again.")} />}
+    {expired && <p role="status">{text("上次交付核对已到期，请重新读取原任务。", "The last delivery check has expired. Read the original task again.")}</p>}
+    {visible && <AgentTaskDeliverySummary report={visible.value.delivery} />}
+  </section>;
+}
+
+export function TicketsReadCollaborationResultView({ value, delivery }: { value: TicketsReadCollaborationResult;
+  delivery?: { descriptor: TicketsReadCollaborationDescriptor; until: number; isCurrent(): boolean } }) {
   const { locale } = useLocale(), en = locale === "en-US", text = (zh: string, english: string) => en ? english : zh;
   const [ticket, receipt] = value.nodes;
   return <section className={styles.stack} aria-label={text("双角色原任务结果", "Original two-role task result")}>
@@ -144,13 +229,14 @@ export function TicketsReadCollaborationResultView({ value }: { value: TicketsRe
       <h4>{node.id === "ticket" ? text("当前工单核对 · 负责人", "Current ticket check · coordinator") : text("本人原操作核对", "My original operation check")}</h4>
       <p>{node.role.id} · {node.role.version} · {node.task ? `${node.task.status} · v${node.task.revision}` : text("尚未观察到岗位任务", "Role task not observed")}</p>
       {node.result && <p>{text("原成果", "Original result")} <code>{node.result.resultId}</code> · {node.result.status}
-        {' · '}{node.result.completeMeasurement ? text("计量完整", "Measurement complete") : text("计量待核", "Measurement unresolved")}</p>}
+        {' · '}{node.result.completeMeasurement ? text("该步骤计量完整", "This step's measurement is complete") : text("该步骤计量待核", "This step's measurement is unresolved")}</p>}
       {!node.result?.output && <p>{text("原岗位结果待核，未取得证据不能推断办成或重新办理。", "The original role result is unresolved. Missing evidence permits neither success nor re-execution.")}</p>}
     </div>)}
     {ticket.result?.output && <p>{text("核对时的工单状态", "Ticket state at verification")}：{ticket.result.output.state} · v{ticket.result.output.revision}</p>}
     {receipt.result?.output?.status === "recorded" ? <p>{text("本人原收据历史快照", "My historical receipt snapshot")}：
       {receipt.result.output.ticket.state} · v{receipt.result.output.ticket.revision}</p> : <Alert type="warning" title={text("本人原收据仍待核实", "My original receipt remains unresolved")} />}
-    <p>{text("以上来自同一原协作的岗位成果，不代表再次办理工单；历史收据与核对时的现状分别保留。", "These are role results from the original collaboration. They do not represent another ticket operation; historical receipt and verified state remain separate.")}</p>
+    <p>{text("以上来自同一原协作的岗位成果。步骤计量完整不代表整次交付或两账结清；历史收据与核对时的现状分别保留。", "These are role results from the original collaboration. Complete step measurement does not establish delivery or ledger settlement; historical receipt and verified state remain separate.")}</p>
+    {delivery && <TicketsReadCollaborationDeliveryView descriptor={delivery.descriptor} basis={{ value, until: delivery.until }} isCurrent={delivery.isCurrent} />}
   </section>;
 }
 
@@ -417,6 +503,6 @@ export function TicketsReadCollaborationPanel({ status, collaboration, isCurrent
       : text("尚未取得可办理依据，请重新核对当前条件。", "The required basis is unavailable. Read the current conditions again.")} />}
     {observed?.state === "observed" && <p>{text("原任务已观察到，创建不代表岗位已完成。", "The original task was observed; creation does not establish role completion.")} <code>{observed.task.taskId}</code></p>}
     {observed && observed.state !== "observed" && <p>{text("原交办保持待核，缺记录不表示可以重发。", "The original collaboration remains unresolved. Missing records do not permit resubmission.")}</p>}
-    {result && current() && <TicketsReadCollaborationResultView value={result.value} />}
+    {result && current() && <TicketsReadCollaborationResultView value={result.value} delivery={{ descriptor, until: result.until, isCurrent: current }} />}
   </section>;
 }
