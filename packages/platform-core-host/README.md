@@ -260,6 +260,14 @@ SaaS 管理员沿原 operator 会话及 `system:tenant:manage` 权限，在“Co
 
 独立目标通过服务端子路径 `@rental-os/platform-core-host/core-package-preparation/deployment-observation` 的 `createCorePackageDeploymentObservation`，将原发布、实际运行锁、健康和冒烟凭证接到目标的 `observation.readOriginal`。[观察模块](src/core-package-preparation/deployment-observation.ts)仅核同一已受理意图和当前获权观察组，缺证据保持待核；停新或原意图到期不替代当前独立读权。观察签名设施和意图签发使用不同信任根，两份权威各自独立。这两个子路径均须显式由受管服务端进程装配，不从包根、原准备出口或 Web 自动加载。
 
+原 `trustedDeployment.target` 可使用独立服务端子路径 `@rental-os/platform-core-host/core-package-preparation/deployment-ipc` 的 `createCorePackageDeploymentIpcTarget({ targetId, channel })`。`channel` 只能由受管启动器静态交入已连接的 Node `ChildProcess`；本模块不创建进程、不读取模块名或命令、不重连或重发。Web 只持该代理，仍沿原静态装配注入签发方和当前权威，不持受管目标对象、私钥或主机权限。新代理的 `assertSubmissionAvailable` 在授权和首次签发前核处理器装配；这只是有界就绪检查，不能代替当前部署权、许可或批准。旧自有通道不要求新增此方法。
+
+同一服务端子路径的 `createCorePackageDeploymentIpcSigner({ targetId, channel })` 实现 Web 的原 `signer.issue`，使用与目标分离的静态 Node IPC 连接。独立签发进程构造原 `createCorePackageDeploymentIssuer`，并等待 `serveCorePackageDeploymentIssuerIpc({ targetId, channel: process, signer: issuer, onFailure })`。此端仅受理固定目标的严格原意图载荷及就绪检查，不开放任意摘要签名；原 issuer 继续独立复核材料、双向派发、当前权利和首次依据。`assertIssueAvailable` 在原授权和首次签发前核处理器，缺件停新；断线或应答丢失不补签。两端均不接收浏览器凭据、命令或密钥，Web 和目标不持签发私钥。
+
+受管进程静态构造原目标后，必须等待 `serveCorePackageDeploymentIpc({ targetId, channel: process, target, onFailure })`。它仅接受就绪、完整签名意图提交和原号观察三种封闭消息，无通用方法调用或恢复入口。原 `target.receive` 在互斥、独立复权、原受理落盘验回后应答；Web 严格比对同目标、完整原操作及签名意图摘要后即退出提交等待，不等待发布或健康核验。受管进程继续等待同一次发布、切换前复权及善后；连接断开也不取消或补办。`onFailure` 供受管进程记录，不能据此重派。
+
+受理应答只证明原意图已持久受理，不是部署成功。缺处理器在签发前停新；缺配、超时、背压、失应答或不一致应答均不证明未提交，调用方保留原派发 ID。只有显式原号查询才走独立 `readOriginal`，仍由原目标逐次核读权，并由原执行器核独立观察签名、有效期、实际锁及终态凭证。停新不关闭仍获权的原读。代理的 `close()` 只清理本代理等待和监听，不断开或终止受管进程；受管启动器负责进程及通道生命周期，不能让请求结束杀死已受理发布。
+
 配置 `storageDirectory` 时，本地包默认从 `archives/index.json` 的正式登记读取，归档位于同一普通目录。部署人员准备 `.tgz`、原完整发行投影和唯一引用，后台通过“使用已下载包”进入原校验链。首次成功读取固定本进程登记，原文件路径和字节每次复核；宿主显式提供 `localArtifacts` 时消费该来源。[登记与读取](src/core-package-preflight/README.md)
 
 `createPublicCorePackageDeploymentSources` 为零 Core 标准底座读取启动锁及本地底座引用。宿主从当前运行入口固定底座根和六个服务端模块目录，读取器核当前 Node / 已加载合同版本，复用原发行检查及 `readPackageArtifacts` 核完整标准包，再核数据计划与锁定合同。版本读取委托原 `createPostgresCoreDeploymentObservation`，候选材料供给同一原迁移字节。缺证据、目录/源码差异及原账失败保留不可用，启动锁固定到本次进程。[源码](src/core-package-deployment.ts) · [默认宿主配置](../../apps/platform-api/README.md)

@@ -141,6 +141,10 @@
       "types": "./dist/core-package-preparation/deployment-observation.d.ts",
       "default": "./dist/core-package-preparation/deployment-observation.js"
     },
+    "./core-package-preparation/deployment-ipc": {
+      "types": "./dist/core-package-preparation/deployment-ipc.d.ts",
+      "default": "./dist/core-package-preparation/deployment-ipc.js"
+    },
     "./core-package-audit": {
       "types": "./dist/core-package-audit.d.ts",
       "default": "./dist/core-package-audit.js"
@@ -261,6 +265,9 @@
       ],
       "core-package-preparation/deployment-observation": [
         "dist/core-package-preparation/deployment-observation.d.ts"
+      ],
+      "core-package-preparation/deployment-ipc": [
+        "dist/core-package-preparation/deployment-ipc.d.ts"
       ],
       "core-package-audit": [
         "dist/core-package-audit.d.ts"

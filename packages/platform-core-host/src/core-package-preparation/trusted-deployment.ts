@@ -63,6 +63,8 @@ export interface CorePackageTrustedDeploymentPorts {
     revalidateIn(transaction: PlatformCoreTransaction, decision: CorePackageDeploymentDecision): Promise<void>;
   };
   readonly signer: {
+    /** 可选隔离签发客户端只核处理器可用，不能代替签发方独立复权。 */
+    assertIssueAvailable?(): Promise<void>;
     /** 独立签发方先核原批准、权限与目标，不接受任意摘要签名；私钥不得进入 Web。 */
     issue(payload: z.infer<typeof CorePackageDeploymentIntentPayloadSchema>): Promise<CorePackageSignedDeploymentIntent>;
   };
@@ -91,6 +93,8 @@ export function createTrustedCorePackageDeploymentExecutor(ports: CorePackageTru
   const authorize = typeof ports.authority?.authorizeIn === "function" ? ports.authority.authorizeIn.bind(ports.authority) : undefined,
     revalidate = typeof ports.authority?.revalidateIn === "function" ? ports.authority.revalidateIn.bind(ports.authority) : undefined,
     issue = typeof ports.signer?.issue === "function" ? ports.signer.issue.bind(ports.signer) : undefined,
+    issueAvailable = typeof ports.signer?.assertIssueAvailable === "function"
+      ? ports.signer.assertIssueAvailable.bind(ports.signer) : undefined,
     submissionAvailable = typeof ports.target?.assertSubmissionAvailable === "function"
       ? ports.target.assertSubmissionAvailable.bind(ports.target) : undefined,
     accept = typeof ports.target?.accept === "function" ? ports.target.accept.bind(ports.target) : undefined,
@@ -118,6 +122,7 @@ export function createTrustedCorePackageDeploymentExecutor(ports: CorePackageTru
       if (!authorize || !revalidate || !issue || !accept || !read)
         throw new CoreAccessError("core_unavailable", "新部署缺少原权威、签发或独立结果读取");
       requireKeys();
+      await issueAvailable?.();
       await submissionAvailable?.();
       const op = CorePackageDeploymentOperationSchema.parse(operation), candidate = CorePackagePreparationRecordSchema.parse(record);
       if (!transaction || "$transaction" in transaction || op.executorId !== targetId || candidate.sha256 !== op.sha256
@@ -144,6 +149,7 @@ export function createTrustedCorePackageDeploymentExecutor(ports: CorePackageTru
         throw new CoreAccessError("denied", "新部署缺少当前首次回调的原授权依据");
       time(grant.decision.checkedAt, grant.decision.validUntil);
       if (!revalidate || !issue || !accept) throw new CoreAccessError("core_unavailable", "原部署提交端口不可用");
+      await issueAvailable?.();
       await submissionAvailable?.();
       await revalidate(grant.transaction, structuredClone(grant.decision));
       const payload = CorePackageDeploymentIntentPayloadSchema.parse({ ...grant.decision, format: "core-deployment-intent-1", issuedAt: new Date(now()).toISOString() });
