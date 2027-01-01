@@ -1,18 +1,21 @@
 /** 官网与小程序只使用当前可见的周期原件。交回与入库分别展示，不用履约状态推算收款或释放占用。 */
 import type { RentalCycleAgreement } from "../src/recurring-rental";
+import { cycleRescheduleProposalId, cycleRescheduleTerm } from "./cycle-reschedule";
 
 /** 这里只决定是否显示试算入口。正式报价、资格、授权窗与库存仍由原交易复核。 */
 export function cycleRenewalEnd(view?: RentalCycleAgreement) {
   if (view?.status !== "active" || view.plan.enterprisePayer || !view.orderId || !/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,190}$/.test(view.orderId)
     || (view.orderStatus !== "ready_for_pickup" && view.orderStatus !== "renting")
-    || !Array.isArray(view.renewals) || view.review && view.review !== "allocation_pending" || view.funding?.pending !== false) return;
+    || view.rescheduleProposal || !Array.isArray(view.renewals) || view.review && view.review !== "allocation_pending" || view.funding?.pending !== false) return;
   const progress = view.progress;
   if (!progress?.changesComplete || !progress.handovers.evidenceComplete || progress.orderRenewalPending
     || progress.changes.some(change => change.type === "partial_line_cancel")) return;
   // 每次已核换货也有一笔换出交回。不能把换出件当成部分退租，或把不完整的换货当成已替换。
   const exchanges = progress.changes.filter(change => change.type === "post_pickup_exchange");
   if (exchanges.some(change => !change.exchange) || progress.handovers.returns.length !== exchanges.length) return;
-  let end = view.plan.endAt;
+  const term = cycleRescheduleTerm(view);
+  if (!term) return;
+  let end = term.endAt;
   for (const row of view.renewals) {
     if (row.agreementId !== view.agreementId || row.orderId !== view.orderId || row.originalEndAt !== end) return;
     if (row.status === "effective" && Date.parse(row.effectiveAt ?? "") <= Date.parse(view.observedAt)
@@ -30,6 +33,17 @@ export function cycleFulfillment(view: RentalCycleAgreement, at: (time: string) 
   const missing = label("待核实", "Unverified");
   const parts: Section[] = [];
   const section = (title: string, lines: string[]) => { if (lines.length) parts.push({ title, lines }); };
+  if (Array.isArray(view.reschedules) && view.reschedules.length) section(label("已生效的原单改期", "Applied original-order reschedules"),
+    view.reschedules.flatMap(row => row.agreementId !== view.agreementId || row.orderId !== view.orderId
+      || row.planHash !== view.planHash || !cycleRescheduleProposalId(row.proposalId) ? [missing] : [
+      label("原变更", "Original change") + " · " + row.changeId + " · " + at(row.appliedAt),
+      label("原租期", "Previous term") + " · " + at(row.originalStartAt) + " — " + at(row.originalEndAt),
+      label("改期后租期", "Rescheduled term") + " · " + at(row.startAt) + " — " + at(row.endAt),
+      ...(money ? [label("改期后应付", "Rescheduled payable") + " · " + money(row.payableAmount),
+        label("待补收差额", "Additional amount to collect") + " · " + money(row.additionalAmount),
+        label("待核退差额", "Reduction pending refund review") + " · " + money(row.refundReviewAmount)] : []),
+      label("差额不代表已收款或已退款；原签约与原收据保留。", "Differences are not payments or refunds; original signing and receipts are retained.")
+    ]));
   const progress = view.progress;
   if (!progress) {
     // 企业用单人仅获得原协议和本人期次，不把受限投影说成无交接。

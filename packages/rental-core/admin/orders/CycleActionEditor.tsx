@@ -13,7 +13,7 @@ import { cycleActions, cycleChannels, cycleOutcomes } from "./cycle-messages";
 import { cycleTime } from "./CyclePlan";
 import { OrderMoney } from "./OrderDetailSummary";
 
-export type CycleEdit = { action: Exclude<CycleAction, "draft">; view: RentalCycleAgreement; billId?: string };
+export type CycleEdit = { action: Exclude<CycleAction, "draft" | "reschedule_prepare">; view: RentalCycleAgreement; billId?: string };
 type Fields = { reason?: string; billId?: string; sourceId?: string; amount?: number; confirmed: boolean }
   & Partial<Pick<RentalCycleContactInput, "channel" | "outcome">>;
 type Bill = RentalCycleAgreement["bills"][number];

@@ -20,7 +20,83 @@ export interface AgreementRow {
   plan: RentalCyclePlan; quoteHash: string; planHash: string; orderId: string | null; orderKey: string | null; orderHash: string | null;
 }
 export { cycleConflict };
-export function cycleKey(actor: CycleActor, operationId: string) {
+/** 原单创建及本人签约原件，与下游计价共用；调用方另核当前业务权限。 */
+export async function cycleOrderBound(tx:Pick<CycleTx,"$queryRaw">, actor:Pick<CycleActor,"tenantId"|"workspaceId">, row:AgreementRow) {
+  if (!row.orderKey || !row.orderId || !cycleHash.safeParse(row.orderHash).success) return false;
+  const [bound] = await tx.$queryRaw<{ id: string }[]>(sql`SELECT o.id FROM rental_orders o
+    JOIN rental_quotes q ON q."tenantId"=o."tenantId" AND q."workspaceId"=o."workspaceId" AND q.id=o."quoteId"
+      AND q."consumedOrderId"=o.id AND q."consumedAt" BETWEEN q."createdAt" AND o."createdAt" AND o."createdAt"<q."expiresAt"
+    JOIN rental_order_idempotency_records r ON r."tenantId"=o."tenantId" AND r."workspaceId"=o."workspaceId" AND r."orderId"=o.id
+      AND r.action='rental.order.create' AND r."idempotencyKey"=${row.orderKey} AND r."requestHash"=${row.orderHash}
+      AND r.status='succeeded' AND r.response->>'orderId'=o.id
+    WHERE o."tenantId"=${actor.tenantId} AND o."workspaceId"=${actor.workspaceId} AND o.id=${row.orderId}
+      AND o."customerId"=${row.customerId} AND o."quoteId"=${row.quoteId} AND o.currency=${row.plan.currency}
+      AND o."customerType"='personal' AND o."createdBy"=${row.customerId}
+      AND COALESCE(o."userSubjectCustomerId",o."customerId")=o."customerId" AND o."agentId" IS NULL
+      AND q.request->>'customerId'=o."customerId" AND q.request->>'customerType'='personal'
+      ${row.plan.enterprisePayer ? sql`AND o."contractSubjectCustomerId"=o."payerSubjectCustomerId"
+        AND o."userSubjectCustomerId"=o."customerId" AND o."payerSubjectCustomerId"<>o."customerId"
+        AND q.request#>>'{bookingIdentity,corporateCustomerId}'=o."payerSubjectCustomerId"
+        AND q.request#>'{bookingIdentity,enterpriseContractAndPayer}'='true'::jsonb
+        AND q."membershipSnapshot"->>'corporateCustomerId'=o."payerSubjectCustomerId"
+        AND q."membershipSnapshot"->>'personalCustomerId'=o."customerId"
+        AND q."membershipSnapshot"->>'bookingIdentity'='enterprise_employee'
+        AND q."membershipSnapshot"->'enterpriseContractAndPayer'='true'::jsonb
+        AND q."membershipSnapshot"->>'corporateCustomerName'=${row.plan.enterprisePayer.name}
+        AND q."membershipSnapshot"#>>'{enterpriseBasis,noticeVersion}'=${row.plan.enterprisePayer.noticeVersion}
+        AND q."membershipSnapshot"#>>'{enterpriseBasis,approvalMode}'='without_per_order'
+        AND q."membershipSnapshot"->>'corporateMembershipId'=o."membershipSnapshot"->>'corporateMembershipId'
+        AND q."membershipSnapshot"->'enterpriseBasis'=o."membershipSnapshot"->'enterpriseBasis'
+        AND o."membershipSnapshot"->>'bookingIdentity'='enterprise_employee'
+        AND o."membershipSnapshot"->>'corporateCustomerId'=o."payerSubjectCustomerId"
+        AND o."membershipSnapshot"->>'personalCustomerId'=o."customerId"
+        AND o."membershipSnapshot"->'enterpriseContractAndPayer'='true'::jsonb` : sql`
+      AND COALESCE(o."contractSubjectCustomerId",o."customerId")=o."customerId"
+      AND COALESCE(o."payerSubjectCustomerId",o."customerId")=o."customerId"
+      AND (o."membershipSnapshot" IS NULL OR o."membershipSnapshot"='null'::jsonb OR (
+        o."membershipSnapshot"->>'personalCustomerId'=o."customerId"
+        AND o."membershipSnapshot"->'enterpriseContractAndPayer'='false'::jsonb))
+      AND COALESCE(q.request#>'{bookingIdentity,enterpriseContractAndPayer}','false'::jsonb)='false'::jsonb
+      AND (q."membershipSnapshot" IS NULL OR q."membershipSnapshot"='null'::jsonb OR (
+        q."membershipSnapshot"->>'personalCustomerId'=o."customerId"
+        AND q."membershipSnapshot"->'enterpriseContractAndPayer'='false'::jsonb))`}
+      AND NOT EXISTS (SELECT 1 FROM rental_waitlist_selections s WHERE s."tenantId"=o."tenantId"
+        AND s."workspaceId"=o."workspaceId" AND s."quoteId"=q.id)
+      AND NOT q."legacyDepositUnverified" AND q.currency=o.currency AND q."quoteNo"=${row.plan.quoteNo}
+      AND q."rentalAmount"=${row.plan.gross} AND q."payableAmount"=${row.plan.payable}
+      AND q."depositAmount"=${row.plan.deposit} AND q."preAuthAmount"=${row.plan.preauthorization}
+      AND q."consumedAt">=${postgresUtc(row.createdAt)} AND o."createdAt"<${postgresUtc(new Date(row.plan.startAt))}
+      ${row.status==="draft" ? sql`AND NOT o."legacyDepositUnverified" AND o."adjustmentAmount"=0
+        AND (o."rentalAmount",o."discountAmount",o."couponAmount",o."serviceAmount",o."fulfillmentAmount",
+          o."payableAmount",o."depositAmount",o."preAuthAmount",o."taxRate",o."taxAmount")=
+          (q."rentalAmount",q."discountAmount",q."couponAmount",q."serviceAmount",q."fulfillmentAmount",
+          q."payableAmount",q."depositAmount",q."preAuthAmount",q."taxRate",q."taxAmount")` : sql``}
+      AND NOT EXISTS (SELECT 1 FROM rental_orders other WHERE other."tenantId"=o."tenantId"
+        AND other."workspaceId"=o."workspaceId" AND other."quoteId"=o."quoteId" AND other.id<>o.id)`);
+  if (!bound) return false;
+  // 初次建单先核原交易，再同事务写确认修订。历史读取不能以订单存在替代本人明确确认，
+  // 也不能用后续续期、部分归还或退款后的实时金额覆盖首期原件。
+  if (row.status==="draft") return true;
+  if (row.status!=="active" || !row.confirmedAt || row.revision<2) return false;
+  const [confirmed]=await tx.$queryRaw<{input:unknown; requestHash:string; response:unknown}[]>(sql`
+    SELECT v.evidence->'input' AS input,v."requestHash",r.response
+    FROM rental_cycle_revisions v JOIN rental_order_idempotency_records r ON r."tenantId"=v."tenantId"
+      AND r."workspaceId"=v."workspaceId" AND r."idempotencyKey"=v."operationKey" AND r.action=${command}
+      AND r.status='succeeded' AND r."orderId"=${row.orderId} AND r."requestHash"=v."requestHash" AND r.response=v.evidence->'receipt'
+    WHERE v."tenantId"=${actor.tenantId} AND v."workspaceId"=${actor.workspaceId} AND v."agreementId"=${row.id}
+      AND v.action='confirm' AND v.revision=2 AND v.audience='client' AND v."actorId"=${row.customerId}
+      AND v."occurredAt"=${postgresUtc(row.confirmedAt)} AND v."operationKey"=${row.orderKey}
+      AND v.evidence->>'orderKey'=v."operationKey" AND v.evidence->>'orderHash'=${row.orderHash}`);
+  const input=cycleInputs.confirm.safeParse(confirmed?.input).data;
+  if (!input || input.agreementId!==row.id || input.revision!==1 || input.planHash!==row.planHash
+    || !!row.plan.enterprisePayer!==(input.acceptEnterprisePayer===true)
+    || (row.plan.terms.proration==="whole_period")!==(input.acceptWholePeriod===true)
+    || row.orderKey!=="cycle:"+hash([actor.tenantId,actor.workspaceId,"client",row.customerId,input.operationId])
+    || confirmed.requestHash!==hash({action:"confirm",input})) return false;
+  return hash(confirmed.response)===hash({state:"committed",action:"confirm",agreementId:row.id,revision:2,
+    planHash:row.planHash,operationId:input.operationId,orderId:row.orderId,occurredAt:row.confirmedAt.toISOString()});
+}
+export function cycleKey(actor: Pick<CycleActor,"tenantId"|"workspaceId"|"audience"|"userId">, operationId: string) {
   return "cycle:" + hash([actor.tenantId,actor.workspaceId,actor.audience,actor.userId,operationId]);
 }
 export function cycleSummary(row: AgreementRow): RentalCycleSummary {
@@ -29,7 +105,7 @@ export function cycleSummary(row: AgreementRow): RentalCycleSummary {
     quoteId: row.quoteId, planHash: row.planHash, locationId: row.locationId, startAt,endAt,currency,rent,
     ...(row.orderId ? {orderId: row.orderId} : {}) };
 }
-export function checkCyclePlan(actor: CycleActor, row: AgreementRow) {
+export function checkCyclePlan(actor: Pick<CycleActor,"tenantId"|"workspaceId">, row: AgreementRow) {
   const { planHash, ...snapshot } = row.plan;
   const { customerId, places, quoteHash } = row;
   if (row.status==="draft" && row.revision!==1 || row.status==="withdrawn" && row.revision!==2 || row.status==="active" && row.revision<2
@@ -37,6 +113,15 @@ export function checkCyclePlan(actor: CycleActor, row: AgreementRow) {
     || !Array.isArray(places) || !places.includes(row.locationId) || !cycleHash.safeParse(quoteHash).success
     || row.planHash !== planHash || planHash !== hash({ tenantId: actor.tenantId, workspaceId: actor.workspaceId, customerId,places,quoteHash,snapshot }))
     throw cycleConflict();
+}
+export type CycleDraftRow=AgreementRow & {createdBy:string;draftAudience:string;draftKey:string;draftHash:string;draftReceipt:unknown;draftValid:boolean};
+export function checkCycleDraft(actor:Pick<CycleActor,"tenantId"|"workspaceId">,row:CycleDraftRow) {
+  checkCyclePlan(actor,row);
+  const draft=receiptSchema.safeParse(row.draftReceipt).data;
+  if (!row.draftValid || !draft || row.draftKey!=="cycle:"+hash([actor.tenantId,actor.workspaceId,row.draftAudience,row.createdBy,draft.operationId])
+    || row.draftHash!==hash({action:"draft",input:{operationId:draft.operationId,terms:row.plan.terms,planHash:row.planHash}})
+    || hash(draft)!==hash({state:"committed",action:"draft",agreementId:row.id,revision:1,operationId:draft.operationId,
+      planHash:row.planHash,occurredAt:row.createdAt.toISOString()})) throw cycleConflict();
 }
 const receiptSchema = z.object({ action: z.enum(["draft","withdraw","confirm","issue","allocate","renew","contact","correct","reschedule_prepare","reschedule"]), operationId: cycleOperation,
   changeId:cycleId.optional(),proposalId:cycleRescheduleProposal.optional(),
@@ -99,12 +184,7 @@ export class CycleStore {
         AND r."idempotencyKey"=v."operationKey" AND r.action=${command} AND r.status='succeeded' AND r."orderId" IS NULL
       WHERE ${scope} AND a.id=${id} ${lock ? sql`FOR UPDATE OF a` : sql``}`);
     if (!row) throw new NotFoundException("周期协议不存在或不可见");
-    checkCyclePlan(actor,row);
-    const draft=receiptSchema.safeParse(row.draftReceipt).data;
-    if (!row.draftValid || !draft || row.draftKey!=="cycle:"+hash([actor.tenantId,actor.workspaceId,row.draftAudience,row.createdBy,draft.operationId])
-      || row.draftHash!==hash({action:"draft",input:{operationId:draft.operationId,terms:row.plan.terms,planHash:row.planHash}})
-      || hash(draft)!==hash({state:"committed",action:"draft",agreementId:id,revision:1,operationId:draft.operationId,
-        planHash:row.planHash,occurredAt:row.createdAt.toISOString()})) throw cycleConflict();
+    checkCycleDraft(actor,row);
     return row;
   }
   // 拒绝不生成协议修订。沿原动作账封存请求和当时的上一份有效修订，不能按今天的草稿或余额反推旧号失败。
@@ -259,79 +339,7 @@ export class CycleStore {
     return verified;
   }
   async orderBound(tx: CycleTx, actor: CycleActor, row: AgreementRow) {
-    if (!row.orderKey || !row.orderId || !cycleHash.safeParse(row.orderHash).success) return false;
-    const [bound] = await tx.$queryRaw<{ id: string }[]>(sql`SELECT o.id FROM rental_orders o
-      JOIN rental_quotes q ON q."tenantId"=o."tenantId" AND q."workspaceId"=o."workspaceId" AND q.id=o."quoteId"
-        AND q."consumedOrderId"=o.id AND q."consumedAt" BETWEEN q."createdAt" AND o."createdAt" AND o."createdAt"<q."expiresAt"
-      JOIN rental_order_idempotency_records r ON r."tenantId"=o."tenantId" AND r."workspaceId"=o."workspaceId" AND r."orderId"=o.id
-        AND r.action='rental.order.create' AND r."idempotencyKey"=${row.orderKey} AND r."requestHash"=${row.orderHash}
-        AND r.status='succeeded' AND r.response->>'orderId'=o.id
-      WHERE o."tenantId"=${actor.tenantId} AND o."workspaceId"=${actor.workspaceId} AND o.id=${row.orderId}
-        AND o."customerId"=${row.customerId} AND o."quoteId"=${row.quoteId} AND o.currency=${row.plan.currency}
-        AND o."customerType"='personal' AND o."createdBy"=${row.customerId}
-        AND COALESCE(o."userSubjectCustomerId",o."customerId")=o."customerId" AND o."agentId" IS NULL
-        AND q.request->>'customerId'=o."customerId" AND q.request->>'customerType'='personal'
-        ${row.plan.enterprisePayer ? sql`AND o."contractSubjectCustomerId"=o."payerSubjectCustomerId"
-          AND o."userSubjectCustomerId"=o."customerId" AND o."payerSubjectCustomerId"<>o."customerId"
-          AND q.request#>>'{bookingIdentity,corporateCustomerId}'=o."payerSubjectCustomerId"
-          AND q.request#>'{bookingIdentity,enterpriseContractAndPayer}'='true'::jsonb
-          AND q."membershipSnapshot"->>'corporateCustomerId'=o."payerSubjectCustomerId"
-          AND q."membershipSnapshot"->>'personalCustomerId'=o."customerId"
-          AND q."membershipSnapshot"->>'bookingIdentity'='enterprise_employee'
-          AND q."membershipSnapshot"->'enterpriseContractAndPayer'='true'::jsonb
-          AND q."membershipSnapshot"->>'corporateCustomerName'=${row.plan.enterprisePayer.name}
-          AND q."membershipSnapshot"#>>'{enterpriseBasis,noticeVersion}'=${row.plan.enterprisePayer.noticeVersion}
-          AND q."membershipSnapshot"#>>'{enterpriseBasis,approvalMode}'='without_per_order'
-          AND q."membershipSnapshot"->>'corporateMembershipId'=o."membershipSnapshot"->>'corporateMembershipId'
-          AND q."membershipSnapshot"->'enterpriseBasis'=o."membershipSnapshot"->'enterpriseBasis'
-          AND o."membershipSnapshot"->>'bookingIdentity'='enterprise_employee'
-          AND o."membershipSnapshot"->>'corporateCustomerId'=o."payerSubjectCustomerId"
-          AND o."membershipSnapshot"->>'personalCustomerId'=o."customerId"
-          AND o."membershipSnapshot"->'enterpriseContractAndPayer'='true'::jsonb` : sql`
-        AND COALESCE(o."contractSubjectCustomerId",o."customerId")=o."customerId"
-        AND COALESCE(o."payerSubjectCustomerId",o."customerId")=o."customerId"
-        AND (o."membershipSnapshot" IS NULL OR o."membershipSnapshot"='null'::jsonb OR (
-          o."membershipSnapshot"->>'personalCustomerId'=o."customerId"
-          AND o."membershipSnapshot"->'enterpriseContractAndPayer'='false'::jsonb))
-        AND COALESCE(q.request#>'{bookingIdentity,enterpriseContractAndPayer}','false'::jsonb)='false'::jsonb
-        AND (q."membershipSnapshot" IS NULL OR q."membershipSnapshot"='null'::jsonb OR (
-          q."membershipSnapshot"->>'personalCustomerId'=o."customerId"
-          AND q."membershipSnapshot"->'enterpriseContractAndPayer'='false'::jsonb))`}
-        AND NOT EXISTS (SELECT 1 FROM rental_waitlist_selections s WHERE s."tenantId"=o."tenantId"
-          AND s."workspaceId"=o."workspaceId" AND s."quoteId"=q.id)
-        AND NOT q."legacyDepositUnverified" AND q.currency=o.currency AND q."quoteNo"=${row.plan.quoteNo}
-        AND q."rentalAmount"=${row.plan.gross} AND q."payableAmount"=${row.plan.payable}
-        AND q."depositAmount"=${row.plan.deposit} AND q."preAuthAmount"=${row.plan.preauthorization}
-        AND q."consumedAt">=${postgresUtc(row.createdAt)} AND o."createdAt"<${postgresUtc(new Date(row.plan.startAt))}
-        ${row.status==="draft" ? sql`AND NOT o."legacyDepositUnverified" AND o."adjustmentAmount"=0
-          AND (o."rentalAmount",o."discountAmount",o."couponAmount",o."serviceAmount",o."fulfillmentAmount",
-            o."payableAmount",o."depositAmount",o."preAuthAmount",o."taxRate",o."taxAmount")=
-            (q."rentalAmount",q."discountAmount",q."couponAmount",q."serviceAmount",q."fulfillmentAmount",
-            q."payableAmount",q."depositAmount",q."preAuthAmount",q."taxRate",q."taxAmount")` : sql``}
-        AND NOT EXISTS (SELECT 1 FROM rental_orders other WHERE other."tenantId"=o."tenantId"
-          AND other."workspaceId"=o."workspaceId" AND other."quoteId"=o."quoteId" AND other.id<>o.id)`);
-    if (!bound) return false;
-    // 初次建单先核原交易，再同事务写确认修订。历史读取不能以订单存在替代本人明确确认，
-    // 也不能用后续续期、部分归还或退款后的实时金额覆盖首期原件。
-    if (row.status==="draft") return true;
-    if (row.status!=="active" || !row.confirmedAt || row.revision<2) return false;
-    const [confirmed]=await tx.$queryRaw<{input:unknown; requestHash:string; response:unknown}[]>(sql`
-      SELECT v.evidence->'input' AS input,v."requestHash",r.response
-      FROM rental_cycle_revisions v JOIN rental_order_idempotency_records r ON r."tenantId"=v."tenantId"
-        AND r."workspaceId"=v."workspaceId" AND r."idempotencyKey"=v."operationKey" AND r.action=${command}
-        AND r.status='succeeded' AND r."orderId"=${row.orderId} AND r."requestHash"=v."requestHash" AND r.response=v.evidence->'receipt'
-      WHERE v."tenantId"=${actor.tenantId} AND v."workspaceId"=${actor.workspaceId} AND v."agreementId"=${row.id}
-        AND v.action='confirm' AND v.revision=2 AND v.audience='client' AND v."actorId"=${row.customerId}
-        AND v."occurredAt"=${postgresUtc(row.confirmedAt)} AND v."operationKey"=${row.orderKey}
-        AND v.evidence->>'orderKey'=v."operationKey" AND v.evidence->>'orderHash'=${row.orderHash}`);
-    const input=cycleInputs.confirm.safeParse(confirmed?.input).data;
-    if (!input || input.agreementId!==row.id || input.revision!==1 || input.planHash!==row.planHash
-      || !!row.plan.enterprisePayer!==(input.acceptEnterprisePayer===true)
-      || (row.plan.terms.proration==="whole_period")!==(input.acceptWholePeriod===true)
-      || row.orderKey!=="cycle:"+hash([actor.tenantId,actor.workspaceId,"client",row.customerId,input.operationId])
-      || confirmed.requestHash!==hash({action:"confirm",input})) return false;
-    return hash(confirmed.response)===hash({state:"committed",action:"confirm",agreementId:row.id,revision:2,
-      planHash:row.planHash,operationId:input.operationId,orderId:row.orderId,occurredAt:row.confirmedAt.toISOString()});
+    return cycleOrderBound(tx,actor,row);
   }
   async record(tx: CycleTx, actor: CycleActor, request: object, receipt: RentalCycleReceipt, evidence: object,
     apply: () => Promise<void>): Promise<RentalCycleReceipt> {

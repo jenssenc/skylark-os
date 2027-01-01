@@ -92,6 +92,8 @@ export interface RentalCycleRescheduleQuery extends RentalCycleVersion { quoteId
 export interface RentalCycleReschedulePreview extends RentalCycleRescheduleQuery {
   orderId:string; sourceHash:string; expectedUpdatedAt:string;
   originalStartAt:string; originalEndAt:string; startAt:string; endAt:string; currency:string;
+  /** 服务端取原新报价有效期与新计划开始时点的较早值；到期须重取原报价/提案。 */
+  expiresAt:string;
   payableAmount:number; differenceAmount:number; additionalAmount:number; refundReviewAmount:number;
   periods:RentalCyclePeriod[];
   /** 预览不是库存承诺，本人确认时必须在原事务重核。 */

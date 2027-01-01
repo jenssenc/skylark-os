@@ -16,6 +16,8 @@ import { assertInspectionRequiredResults } from "./inspection-result-validation"
 import { optionalUsageReading, usageDelta } from "./usage-reading";
 import { hasWholeEarlyReturnReduction } from "./early-return";
 import { quoteRentalLineSource } from "./quote-line-source";
+import { feeReviewPricingBasis, originalOrderPricing, assertOriginalPricingBasis } from "./postgres-order-pricing-source";
+import type { RentalOrderReschedulePricingBasis } from "./contracts";
 import { inventoryBasisGroups, assertInventoryBasisContext, assertRentalInventoryBasis, readInventoryDependencies } from "./quote-inventory-basis";
 import { selectDamageWaiver } from "./damage-waiver";
 import { inspectionClosureError } from "./inspection-customer-response";
@@ -105,6 +107,7 @@ import {
   type RentalOrderExchangeDisposition,
   type RentalOrderServiceOccurrence,
   type RentalOrderFeeReview,
+  type RentalOrderFeeReviewPricingBasis,
   type RentalOrderExtension,
   type RentalOrderExtensionPreview,
   type RentalPricingRate,
@@ -2976,7 +2979,6 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
 
   /** 续租预检与事务内复检共用：排除本单，按真实预占组成与已分配资产检查含缓冲区间。 */
   async assertOrderExtensionAvailable(tenantId: string, order: RentalOrder, newEndAt: string, tx?: TTransaction) {
-    await this.assertOriginalReschedulePricing(tenantId,order,tx);
     const state = this.state(tenantId);
     if (![RentalCoreOrderStatus.ReadyForPickup, RentalCoreOrderStatus.Renting].includes(order.status)) {
       throw new ConflictException("只有待领取或租用中的订单可以续租");
@@ -3001,7 +3003,7 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
     return this.assertOrderInventoryPeriodAvailable(tenantId, order, order.actualRentalStartAt ?? order.startAt, newEndAt, tx);
   }
 
-  /** 下游重算尚未采用改期原报价时，不能把最初报价冒充当前计价基数。实物交回不受此闸门阻塞。 */
+  /** 部分撤行尚未接通改期分摊，保留独立关闭闸门；续租、换货和归还另核完整计价原件。 */
   private async assertOriginalReschedulePricing(tenantId:string,order:RentalOrder,tx?:TTransaction) {
     if ((await this.factStore.listOrderChanges(tenantId,order.id,tx)).some(change=>change.type==="reschedule" && change.status==="applied"))
       throw new ConflictException("订单已有原报价改期，后续重算须先采用该次改期计价原件，不能复用最初报价");
@@ -4483,7 +4485,7 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
     overdueCharge = 0,
     tx?: TTransaction,
     operator?: string,
-    earlyReturnRefund?: { amount: number | null; maximumAmount?: number; requiresReview: boolean; basis: string[] },
+    earlyReturnRefund?: { amount: number | null; maximumAmount?: number; requiresReview: boolean; basis: string[]; pricingBasis?: RentalOrderFeeReviewPricingBasis },
     overdueReview?: { maximumAmount?: number; basis: string[]; returnedAt: string }
   ) {
     const state = this.state(tenantId);
@@ -4518,6 +4520,9 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
     } else {
       if (order.ruleSnapshot.fulfillment.returnInspectionRequired) throw new ConflictException("当前规则要求完成归还检查");
       if (order.status !== RentalCoreOrderStatus.Renting) throw new ConflictException("只有租赁中的订单可以归还");
+      if (earlyReturnRefund?.requiresReview && !hasWholeEarlyReturnReduction(order)) {
+        await this.assertFeeReviewPricingBasis(tenantId, order, earlyReturnRefund.pricingBasis, tx, "order.handover");
+      }
       await this.runHook(
         tenantId,
         "return_inspection",
@@ -4723,7 +4728,7 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
       overdue?: { amount: number; returnedAt: string; batchId?: string; review?: { maximumAmount?: number; basis: string[] } };
       damage?: { amount: number; detail: string };
       /** 提前归还退款（需求 4.6.8）。`requiresReview` 时只记录不落账，等人工审批。 */
-      earlyReturn?: { amount: number | null; maximumAmount?: number; requiresReview: boolean; basis: string[] };
+      earlyReturn?: { amount: number | null; maximumAmount?: number; requiresReview: boolean; basis: string[]; pricingBasis?: RentalOrderFeeReviewPricingBasis };
       /** SHIP-01：按签收至客户交寄重算的租金差额。 */
       carrierRentalAdjustment?: { amount: number; signedAt: string; handoffAt: string; priceVersion?: string };
     } = {},
@@ -4754,6 +4759,9 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
       throw new ConflictException("承运寄送订单必须在仓库实物验收时整单结算，不能通过部分归还提前释放在途库存");
     }
     const partialReturnItems = template.stage === "return" && input.returnItems?.length ? input.returnItems : undefined;
+    if (template.stage === "return" && !partialReturnItems && charges.earlyReturn?.requiresReview && !hasWholeEarlyReturnReduction(order)) {
+      await this.assertFeeReviewPricingBasis(tenantId, order, charges.earlyReturn.pricingBasis, tx, "order.inspection");
+    }
     await assertDispatchHandover(tx, this.workspaceOf(tenantId), order, template.stage, partialReturnItems, input.exceptions ?? []);
     const returnableAllocationIds = new Set(
       partialReturnItems?.map((item) => item.allocationId)
@@ -5311,7 +5319,8 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
     if (!input.inspectionSnapshot?.customerConfirmed) throw new ConflictException("换货检查必须取得客户确认");
     const state = await this.factContext(tenantId);
     const order = await this.lockedOrder(tenantId, orderId, tx);
-    await this.assertOriginalReschedulePricing(tenantId,order,tx);
+    const pricing=await originalOrderPricing(tx,{tenantId,workspaceId:this.workspaceOf(tenantId)},order);
+    assertOriginalPricingBasis(pricing.basis,priced.exchange?.executionBasis?.reschedulePricingBasis);
     if (order.status !== RentalCoreOrderStatus.Renting) throw new ConflictException("只有租赁中的订单可以办理取货后换货");
     // The extra path is an in-process authority issued only after Core verifies
     // the exact approval/consent/preparation in this transaction. A body flag or
@@ -5398,7 +5407,7 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
       locationIds: [order.fulfillmentLocationId, order.returnLocationId].filter((id): id is string => Boolean(id)),
       customerType: order.customerType, startAt: basis.effectiveFrom, endAt: dueAt,
       timeZone: basis.linePricing.segments.at(-1)!.context.timeZone,
-      rentalAmount: roundMoney(order.lines.reduce((sum, row) => sum + (row.id === line.id ? exchange.replacementAmount : row.amount), 0)),
+      rentalAmount: roundMoney(pricing.order.lines.reduce((sum, row) => sum + (row.id === line.id ? exchange.replacementAmount : row.amount), 0)),
       workspaceId: this.resolveWorkspaceId(tenantId)
     };
     const resolvedServices = resolveExchangeServices(services, serviceContext, order.serviceSnapshots ?? [],
@@ -5697,7 +5706,8 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
         `取货后换货退款差额 ${-differenceAmount}`,
         exchange.priceBasis === "original_order_price" ? "按原订单价格重算" : `按换货时价格版本 ${exchange.replacementPriceVersion ?? "unknown"} 重算`,
         "归还结算前需人工审核退款"
-      ], changeId);
+      ], changeId, undefined, feeReviewPricingBasis(pricing, { action: "order.change.post-pickup-exchange",
+        idempotencyKey, requestHash: requestFingerprint({ orderId: order.id, ...input }) }));
     }
     this.applySecurityDeltaTo(order, { deposit: priced.depositDelta, preAuth: priced.preAuthDelta });
     order.updatedAt = at;
@@ -5959,14 +5969,15 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
           )) AS protected`);
       if (origin?.protected !== false) throw new ConflictException("周期续约仍待生效，请先按原申请核对收款与保障，不能改期重提");
     }
-    this.assertExtensionPriceBase(order, existing, priced.pricingSnapshot);
+    const pricingOrder=await this.assertExtensionPriceBase(order, existing, priced.pricingSnapshot,priced.executionBasis?.reschedulePricingBasis,tx);
+    if(priced.reschedulePricingBasis)assertOriginalPricingBasis(priced.reschedulePricingBasis,priced.executionBasis?.reschedulePricingBasis);
     const effectiveCount = existing.filter((row) => row.status === "effective").length;
     if (rule.maxTimes !== undefined && effectiveCount >= rule.maxTimes) {
       throw new ConflictException(`本订单的续租次数已达规则上限 ${rule.maxTimes} 次`);
     }
     if (rule.maxTotalDays !== undefined) {
       // 累计延长按**原始** endAt 起算，不是上一次续租后的时间——否则多次小额续租可以绕过上限。
-      const totalDays = Math.ceil((new Date(priced.newEndAt).getTime() - new Date(order.endAt).getTime()) / 86_400_000);
+      const totalDays = Math.ceil((new Date(priced.newEndAt).getTime() - new Date(pricingOrder.endAt).getTime()) / 86_400_000);
       if (totalDays > rule.maxTotalDays) {
         throw new ConflictException(`累计延长 ${totalDays} 天，超过规则上限 ${rule.maxTotalDays} 天`);
       }
@@ -6081,7 +6092,7 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
     if (effectiveExtensionRule(order.ruleSnapshot).pricingMode === "original_total" && Date.parse(now()) > Date.parse(from)) throw new ConflictException("补款时已超过原约定归还时间，请先人工处理逾时，不能直接生效原价全租期续租");
     await this.assertOrderQualification(tenantId, order, "extension", extension.newEndAt, tx);
     await this.assertExtensionMembershipSecurity(tenantId, order, extension.pricingSnapshot, tx);
-    this.assertExtensionPriceBase(order, rows, extension.pricingSnapshot);
+    await this.assertExtensionPriceBase(order, rows, extension.pricingSnapshot,extension.executionBasis?.reschedulePricingBasis,tx);
     await this.assertOrderExtensionAvailable(tenantId, order, extension.newEndAt, tx);
     await this.assertExtensionCapabilityExecution(tenantId, order, extension.executionBasis, tx, false);
     const creditAllowed = await this.extensionCreditAllowed(tenantId, order, extension.settlementMode, tx);
@@ -6181,13 +6192,18 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
     order.updatedAt = at;
   }
 
-  private assertExtensionPriceBase(order: RentalOrder, rows: RentalOrderExtension[], snapshot: RentalOrderExtension["pricingSnapshot"]) {
-    if (!snapshot) return; // 旧版待补款记录仍按已经确认的原快照生效。
+  private async assertExtensionPriceBase(order: RentalOrder, rows: RentalOrderExtension[], snapshot: RentalOrderExtension["pricingSnapshot"],
+    basis:RentalOrderReschedulePricingBasis|undefined,tx:TTransaction) {
+    const pricing=await originalOrderPricing(tx,{tenantId:order.tenantId,workspaceId:this.workspaceOf(order.tenantId)},order);
+    assertOriginalPricingBasis(pricing.basis,basis);
+    order=pricing.order;
+    if (!snapshot) return order; // 旧版待补款记录仍按已经确认的原快照生效，但不能绕过改期原件核对。
     const expected = roundMoney(order.payableAmount + rows.filter((row) => row.status === "effective").reduce((sum, row) => sum + row.payableAmount -
       (row.pricingSnapshot?.refundReview?.status === "approved" ? row.pricingSnapshot.refundReview.amount : 0), 0));
     assertOriginalTotalExtensionLedger(order, rows, expected);
     assertCurrentExtensionReductionBasis(snapshot, rows);
     if (expected !== snapshot.previousPayableAmount) throw new ConflictException("已计金额或退款审核状态已变化，请重新试算续租差额");
+    return order;
   }
 
   async reviewExtensionRefund(tenantId: string, orderId: string, extensionId: string, input: { decision: "approved" | "rejected"; reason: string }, operator: string, tx: TTransaction) {
@@ -6200,7 +6216,7 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
     const review = snapshot?.refundReview;
     if (!extension || extension.status !== "effective" || !snapshot || review?.status !== "pending") throw new ConflictException("该续租没有待审核退款，或已被后续续租替代");
     if (input.decision === "approved") {
-      this.assertExtensionPriceBase(order, rows, snapshot);
+      await this.assertExtensionPriceBase(order, rows, snapshot,extension.executionBasis?.reschedulePricingBasis,tx);
       if (review.amount > order.finalPayableAmount) throw new ConflictException("原续租核减超过当前应收，须核对已有核减");
     }
     const at = now();
@@ -6216,6 +6232,62 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
     return { order, extension: { ...extension, pricingSnapshot: next } };
   }
 
+  /** 创建与批准都在调用方已持有的订单锁/事务内重读；只验原件，不重定价历史。 */
+  private async assertFeeReviewPricingBasis(tenantId: string, order: RentalOrder,
+    expected: RentalOrderFeeReviewPricingBasis | undefined, tx?: TTransaction,
+    creationAction?: RentalOrderFeeReviewPricingBasis["creationReceipt"]["action"]
+  ): Promise<RentalOrderFeeReviewPricingBasis["creationReceipt"]> {
+    const original = expected?.creationReceipt;
+    if (!tx || !original || !["order.inspection", "order.handover", "order.change.post-pickup-exchange"].includes(original.action)
+      || typeof original.idempotencyKey !== "string" || !original.idempotencyKey || original.idempotencyKey.trim() !== original.idempotencyKey
+      || original.idempotencyKey.length > 191 || typeof original.requestHash !== "string" || !/^[a-f0-9]{64}$/u.test(original.requestHash)
+      || creationAction && original.action !== creationAction) {
+      throw new ConflictException("退款待审缺少原创建收据或已核计价依据，须人工核对，不得补算后批准");
+    }
+    const pricing = await originalOrderPricing(tx, { tenantId, workspaceId: this.workspaceOf(tenantId) }, order);
+    const actual = feeReviewPricingBasis(pricing, original);
+    if (requestFingerprint(actual) !== requestFingerprint(expected)) {
+      throw new ConflictException("退款待审的原报价或改期计价链已变化/缺件，拒绝按当前价格批准旧待办");
+    }
+    return actual.creationReceipt;
+  }
+
+  /** 绑定原动作的精确成功收据，不扫描后续动作复制的待办，不以今天的重算代替原审批原件。 */
+  private async assertFeeReviewCreationReceipt(tenantId: string, order: RentalOrder, review: RentalOrderFeeReview,
+    original: RentalOrderFeeReviewPricingBasis["creationReceipt"], tx: TTransaction
+  ) {
+    const fail = () => new ConflictException("退款待审与原创建成功收据/原变更不一致或缺件，禁止批准；可驳回并核对原件");
+    if ((order.feeReviews ?? []).filter(row => row.id === review.id).length !== 1
+      || (review.sourceId ? original.action !== "order.change.post-pickup-exchange"
+        : original.action !== "order.inspection" && original.action !== "order.handover")) throw fail();
+    const responseOrder = original.action === "order.handover" ? sql`r.response` : sql`r.response->'order'`;
+    const rows = await tx.$queryRaw<Array<{ order: RentalOrder | null; change: RentalOrderChange | null; inspection: RentalInspectionRecord | null }>>(sql`
+      SELECT ${responseOrder} AS "order", r.response->'change' AS change, r.response->'inspection' AS inspection
+      FROM rental_order_idempotency_records r WHERE r."tenantId"=${tenantId} AND r."workspaceId"=${this.workspaceOf(tenantId)}
+        AND r."orderId"=${order.id} AND r.action=${original.action} AND r."idempotencyKey"=${original.idempotencyKey}
+        AND r."requestHash"=${original.requestHash} AND r.status='succeeded' LIMIT 2`);
+    const frozen = rows[0]?.order;
+    const copies = frozen && Array.isArray(frozen.feeReviews) ? frozen.feeReviews.filter(row => row && row.id === review.id) : [];
+    if (rows.length !== 1 || !frozen || frozen.id !== order.id || frozen.tenantId !== tenantId
+      || frozen.quoteId !== order.quoteId || frozen.customerId !== order.customerId || frozen.currency !== order.currency
+      || copies.length !== 1 || requestFingerprint(copies[0]) !== requestFingerprint(review)) throw fail();
+    if (!review.sourceId) {
+      if (frozen.status !== RentalCoreOrderStatus.Settling
+        || original.action === "order.inspection" && (rows[0].inspection?.stage !== "return"
+          || rows[0].inspection.orderId !== order.id || rows[0].inspection.tenantId !== tenantId)) throw fail();
+      return;
+    }
+    const changes = (await this.factStore.listOrderChanges(tenantId, order.id, tx)).filter(row => row.id === review.sourceId);
+    const change = changes[0];
+    if (changes.length !== 1 || !change || change.type !== "post_pickup_exchange" || change.status !== "applied"
+      || change.tenantId !== tenantId || change.workspaceId !== this.workspaceOf(tenantId) || change.orderId !== order.id
+      || change.idempotencyKey !== original.idempotencyKey || !change.appliedAt || !change.request.customerConfirmed
+      || change.refundAmount !== review.suggestedAmount || !exchangeBasis(change)
+      || requestFingerprint(change) !== requestFingerprint(rows[0].change)
+      || requestFingerprint({ orderId: order.id, ...change.request }) !== original.requestHash) throw fail();
+    assertOriginalPricingBasis(exchangeBasis(change)?.reschedulePricingBasis, review.pricingBasis?.reschedulePricingBasis);
+  }
+
   /**
    * 往订单挂一张待人工裁定的费用审核单（需求 4.6.10 / 4.6.8）。
    *
@@ -6228,8 +6300,10 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
     suggestedAmount: number | null,
     basis: string[],
     sourceId?: string,
-    maximumAmount?: number
+    maximumAmount?: number,
+    pricingBasis?: RentalOrderFeeReviewPricingBasis
   ) {
+    if (type === "early_return_refund" && !pricingBasis) throw new ConflictException("退款待审缺少已核计价原件，拒绝创建");
     if (suggestedAmount === null) {
       if (type === "overdue" && sourceId === "bundle-return") {
         if (maximumAmount !== undefined && (!Number.isFinite(maximumAmount) || maximumAmount < 0)) throw new BadRequestException("套装逾期费用上限无效");
@@ -6242,7 +6316,8 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
     const kept = (order.feeReviews ?? []).filter((row) => !(row.type === type && row.sourceId === sourceId && row.status === "pending"));
     const review: RentalOrderFeeReview = { id: randomUUID(), type, sourceId,
       suggestedAmount: suggestedAmount === null ? null : roundMoney(suggestedAmount),
-      ...(suggestedAmount === null && maximumAmount !== undefined ? { maximumAmount: roundMoney(maximumAmount) } : {}), basis, status: "pending", createdAt: at };
+      ...(suggestedAmount === null && maximumAmount !== undefined ? { maximumAmount: roundMoney(maximumAmount) } : {}),
+      ...(pricingBasis ? { pricingBasis: structuredClone(pricingBasis) } : {}), basis, status: "pending", createdAt: at };
     order.feeReviews = [
       ...kept,
       review
@@ -6295,22 +6370,22 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
    */
   private applyEarlyReturnRefundTo(
     order: RentalOrder,
-    refund: { amount: number | null; maximumAmount?: number; requiresReview: boolean; basis: string[] }
+    refund: { amount: number | null; maximumAmount?: number; requiresReview: boolean; basis: string[]; pricingBasis?: RentalOrderFeeReviewPricingBasis }
   ) {
     if (hasWholeEarlyReturnReduction(order)) return;
     if (refund.amount === null) {
       if (!refund.requiresReview) throw new ConflictException("退款金额尚待核定，不能自动落账");
-      this.raiseFeeReview(order, "early_return_refund", null, refund.basis, undefined, refund.maximumAmount);
+      this.raiseFeeReview(order, "early_return_refund", null, refund.basis, undefined, refund.maximumAmount, refund.pricingBasis);
       return;
     }
     if (!Number.isFinite(refund.amount) || refund.amount < 0) throw new BadRequestException("退款金额必须为有限的非负数字");
     if (refund.amount <= 0) {
       // 已知零额仍可待人工确认，但它不能授权正额核减。新版未知结果必须显式为null。
-      if (refund.requiresReview) this.raiseFeeReview(order, "early_return_refund", 0, refund.basis);
+      if (refund.requiresReview) this.raiseFeeReview(order, "early_return_refund", 0, refund.basis, undefined, undefined, refund.pricingBasis);
       return;
     }
     if (refund.requiresReview) {
-      this.raiseFeeReview(order, "early_return_refund", refund.amount, refund.basis);
+      this.raiseFeeReview(order, "early_return_refund", refund.amount, refund.basis, undefined, undefined, refund.pricingBasis);
       return;
     }
     const before = order.finalPayableAmount ?? order.payableAmount;
@@ -6377,6 +6452,11 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
     }
     if (input.decision === "approved" && review.type === "early_return_refund" && !review.sourceId
       && hasWholeEarlyReturnReduction(order)) throw new ConflictException("原提前归还来源已经核减，请驳回重复待办并核对原收据");
+    if (input.decision === "approved" && review.type === "early_return_refund") {
+      // 零额批准同样核验；不拿今日规则/报价重算旧建议额或为旧待办补原件。
+      const original = await this.assertFeeReviewPricingBasis(tenantId, order, review.pricingBasis, tx);
+      await this.assertFeeReviewCreationReceipt(tenantId, order, review, original, tx);
+    }
     const unknownAmount = review.suggestedAmount === null;
     const bundleOverdue = review.type === "overdue" && review.sourceId === "bundle-return" && unknownAmount;
     if (bundleOverdue && order.status !== RentalCoreOrderStatus.Settling) throw new ConflictException("套装须整单归还后统一裁定逾期费用");

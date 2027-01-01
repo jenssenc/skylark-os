@@ -11,6 +11,7 @@ import { formatRentalMoney, type RentalCycleAgreement, type RentalCycleListQuery
 import { cycleBalance, cycleCashLabel } from "@rental-os/rental-core/clients/staff";
 import { availableCycleSources, canLogContact, CycleActionEditor, type CycleEdit } from "./CycleActionEditor";
 import { CycleDraftForm } from "./CycleDraftForm";
+import { CycleRescheduleEditor, CycleRescheduleRecords } from "./CycleReschedule";
 import { CycleBillDirectory } from "./CycleBillDirectory";
 import { CyclePlan, CycleRenewals, cycleTime, useCycleExpired } from "./CyclePlan";
 import { CycleFulfillment } from "./CycleFulfillment";
@@ -20,6 +21,8 @@ import { OrderMoney } from "./OrderDetailSummary";
 import { rentalOrderSessionIdentity, rentalRecordRead, useRentalOrderContext } from "./page-context";
 import { RENTAL_ORDER_PAGES, rentalOrderLocation } from "./pages";
 import { cycleId, useCycleOperation } from "./useCycleOperation";
+
+type CyclePanelEdit = CycleEdit | { action: "reschedule_prepare"; view: RentalCycleAgreement };
 
 export function RecurringRentalPage() {
   const { agreementId } = useParams<{ agreementId: string }>();
@@ -33,7 +36,7 @@ function Agreements({ scope, agreementId }: { scope: string; agreementId?: strin
   const { t } = useLocale(), host = useCorePageHost();
   const [params, setParams] = useSearchParams();
   const { compact, toggle } = useCompactList();
-  const [denied, setDenied] = useState(false), [editing, setEditing] = useState<CycleEdit>();
+  const [denied, setDenied] = useState(false), [editing, setEditing] = useState<CyclePanelEdit>();
   const [receipt, setReceipt] = useState<RentalCycleReceipt>(), [refreshFailed, setRefreshFailed] = useState(false);
   const operation = useCycleOperation(scope, () => { setDenied(true); setEditing(undefined); setReceipt(undefined); });
   const available = () => !denied && operation.allowed() && host.canAccess("rental", RENTAL_ORDER_PAGES.cycles.permissions);
@@ -129,7 +132,8 @@ function Agreements({ scope, agreementId }: { scope: string; agreementId?: strin
                 const bill = value.bills.find(row => row.billId === params.get("selectedBill"));
                 const eligible = bill && (action === "contact" && canLogContact(bill)
                   || action === "allocate" && availableCycleSources(value, bill).length > 0);
-                setEditing({ action, view: value, billId: eligible ? bill.billId : undefined });
+                if (action === "reschedule_prepare") setEditing({ action, view: value });
+                else setEditing({ action, view: value, billId: eligible ? bill.billId : undefined });
               }
             }} />}
         </QueryState>)}
@@ -163,6 +167,8 @@ function Agreements({ scope, agreementId }: { scope: string; agreementId?: strin
       </>)}
       {editing && (current.current !== editing.view ? <Alert type="warning" title={t("当前周期原件不可用，请重新读取。")}
         action={<Button onClick={() => setEditing(undefined)}>{t("放弃本次编辑")}</Button>} />
+        : editing.action === "reschedule_prepare" ? <CycleRescheduleEditor view={editing.view} operation={operation}
+            current={() => available() && current.current === editing.view} onClose={() => setEditing(undefined)} onComplete={complete} />
         : <CycleActionEditor edit={editing} operation={operation} current={() => available() && current.current === editing.view}
             onClose={() => setEditing(undefined)} onComplete={complete} />)}
     </RecordDetailStack>
@@ -171,7 +177,7 @@ function Agreements({ scope, agreementId }: { scope: string; agreementId?: strin
 
 function AgreementDetails({ view, operation, current, disabled, open, reload }: {
   view: RentalCycleAgreement; operation: ReturnType<typeof useCycleOperation>; current(): boolean; disabled: boolean;
-  open(action: CycleEdit["action"]): void; reload(): Promise<unknown>;
+  open(action: CyclePanelEdit["action"]): void; reload(): Promise<unknown>;
 }) {
   const { t, locale } = useLocale(), host = useCorePageHost(), { compact, toggle } = useCompactList();
   const [params] = useSearchParams();
@@ -210,12 +216,15 @@ function AgreementDetails({ view, operation, current, disabled, open, reload }: 
         disabled={disabled || view.funding?.pending !== false || !!view.settlement?.pendingRenewal}
         onClick={() => open("correct")}>{t("追加账期更正")}</Button>}
       {view.status === "draft" && operation.allowed("withdraw") && <Button disabled={disabled} onClick={() => open("withdraw")}>{t("撤回协议草稿")}</Button>}
+      {view.status === "active" && view.orderId && !view.bills.length && (view.orderStatus === "reserved" || view.orderStatus === "ready_for_pickup")
+        && operation.allowed("reschedule_prepare") && <Button disabled={disabled} onClick={() => open("reschedule_prepare")}>{t("经办准备改期")}</Button>}
       {view.nextIssue && operation.allowed("issue") && <Button disabled={disabled} onClick={() => open("issue")}>{t("登记本期出账")} · {view.nextIssue}</Button>}
       {operation.allowed("allocate") && availableCycleSources(view).length > 0 && <Button disabled={disabled}
         onClick={() => open("allocate")}>{t("分配原款到本期")}</Button>}
       {operation.allowed("contact") && view.bills.some(canLogContact) && <Button disabled={disabled}
         onClick={() => open("contact")}>{t("登记逾期沟通")}</Button>}
     </ListSection>
+    {view.status === "active" && <CycleRescheduleRecords view={view} />}
     {view.status === "active" && view.progress && <CycleFulfillment view={view} progress={view.progress}
       financial={operation.canViewFinance()} />}
     {view.correction && <ListSection title={t("账期更正记录")}><RecordFacts items={[

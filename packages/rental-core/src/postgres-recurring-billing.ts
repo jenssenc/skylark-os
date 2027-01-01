@@ -19,8 +19,9 @@ import { type CycleActor } from "./recurring-rental-access";
 import { cycleClock, cycleConflict, cycleQuote, type CycleTx } from "./postgres-recurring-source";
 import { cycleChangeFacts, keepsCycleRent } from "./postgres-recurring-progress";
 import { cycleRenewals } from "./postgres-recurring-renewal";
+import { cycleReschedules } from "./postgres-recurring-reschedule";
 import { cycleCorrection, type CycleReturnCredit } from "./postgres-recurring-correction";
-import type { RentalCycleAgreement, RentalCycleAllocation, RentalCycleBill, RentalCycleCashSource, RentalCycleContact, RentalCycleReminder, RentalCycleSettlement } from "./recurring-rental";
+import type { RentalCycleAgreement, RentalCycleAllocation, RentalCycleBill, RentalCycleCashSource, RentalCycleContact, RentalCycleReminder, RentalCycleSettlement, RentalCyclePlan, RentalCycleReschedule } from "./recurring-rental";
 
 type Source = RentalCycleCashSource;
 interface EntryProof {
@@ -185,10 +186,11 @@ async function orderBilling(tx:CycleTx,store:CycleStore,actor:CycleActor,row:Agr
     FROM rental_orders o WHERE o."tenantId"=${tenantId} AND o."workspaceId"=${workspaceId} AND o.id=${orderId}
       AND o."customerId"=${row.customerId} AND o."quoteId"=${row.quoteId}`);
   if (!changes) throw cycleConflict();
+  const rescheduling=await cycleReschedules(tx,store,actor,row);
   const changeFacts=changes.applied || ending && !cancelled
-    ? await cycleChangeFacts(tx,actor,row,changes.unlinked,observed) : undefined;
+    ? await cycleChangeFacts(tx,actor,{...row,plan:rescheduling.plan},changes.unlinked,observed,rescheduling.reschedules) : undefined;
   const returned=closing?.returnRecordedAt && closing.returnRecordedAt<=observed
-    ? await earlyReturnEvidence(tx,store,actor,row,closing.returnRecordedAt.toISOString(),(order.effectiveEndAt ?? order.endAt).toISOString(),observed,changeFacts)
+    ? await earlyReturnEvidence(tx,store,actor,row,closing.returnRecordedAt.toISOString(),(order.effectiveEndAt ?? order.endAt).toISOString(),observed,changeFacts,rescheduling.plan,rescheduling.reschedules)
     : undefined;
   const earlyReturn=returned ? returned.view : ending && !cancelled ? null : undefined;
   const ledger=await readLedger(tx,store,actor,row,row.revision,corporateId,returned?.credit,changeFacts);
@@ -259,8 +261,8 @@ async function cycleSchedule(tx:CycleTx,store:CycleStore,actor:CycleActor,row:Ag
     if (status!=="completed" && status!=="settling") return;
     const closing=await closingEvidence(tx,actor,row,orderId,status), observed=await cycleClock(tx);
     if (!closing?.returnRecordedAt || closing.returnRecordedAt>observed) return;
-    const facts=changes ?? await cycleChangeFacts(tx,actor,row,false,observed);
-    return (await earlyReturnEvidence(tx,store,actor,row,closing.returnRecordedAt.toISOString(),endAt,observed,facts))?.credit;
+    const facts=changes ?? await cycleChangeFacts(tx,actor,{...row,plan:schedule.effectivePlan},false,observed,schedule.reschedules);
+    return (await earlyReturnEvidence(tx,store,actor,row,closing.returnRecordedAt.toISOString(),endAt,observed,facts,schedule.effectivePlan,schedule.reschedules))?.credit;
   },changes);
   const correction=amendment?.correction;
   const versions=amendment?.versions ?? [];
@@ -557,7 +559,8 @@ const returnLines=z.array(z.object({code:z.string(),type:z.literal("early_return
 
 /** 原整单交接有且只有一个来源。只核该次直接核减或无 sourceId 的整单审核，不能按同行金额认领换货或服务退款。 */
 async function earlyReturnEvidence(tx:CycleTx,store:CycleStore,{tenantId,workspaceId}:Pick<CycleActor,"tenantId"|"workspaceId">,
-  row:AgreementRow,returnedAt:string,endAt:string,at:Date,changes?:ChangeFacts):Promise<{view:Closeout["earlyReturn"];credit?:CycleReturnCredit}|null> {
+  row:AgreementRow,returnedAt:string,endAt:string,at:Date,changes?:ChangeFacts,effectivePlan:RentalCyclePlan=row.plan,
+  reschedules:RentalCycleReschedule[]=[]):Promise<{view:Closeout["earlyReturn"];credit?:CycleReturnCredit}|null> {
   if (!row.orderId || !row.confirmedAt) return null;
   // 原换货逐笔更正，原整单核减独立归期。只承接交接、费用和时间链均完整的纯租金差额，
   // 不把服务、保障变化或未核准差额混入整单早退，也不拿当前余额推算原核减。
@@ -642,11 +645,20 @@ async function earlyReturnEvidence(tx:CycleTx,store:CycleStore,{tenantId,workspa
     // 续租可按增量或原价重算。只认原订单的生效行和对应的费用来源，不能按已付金额认领某一期。
     const renewals=(await store.access.sources.primary.core.listOrderExtensions(tenantId,row.orderId,tx)).filter(e=>e.status==="effective");
     const extensions:CycleReturnCredit["extensions"]=[];
-    let cursor=row.plan.endAt,total=row.plan.rent;
+    let cursor=effectivePlan.endAt,total=effectivePlan.rent;
     const prices=traceable ? [...priced].sort((a,b)=>Date.parse(a.recordedAt)-Date.parse(b.recordedAt)) : [];
     const priceCodes=new Map(prices.map(price=>[price.delta>0 ? "exchange:"+price.changeId
       : "early_return_refund:"+row.orderId+":"+price.changeId,price]));
     const added=posted.slice(original.length,-1);
+    const rescheduleCodes=new Map(reschedules.filter(change=>change.differenceAmount!==0)
+      .map(change=>[`order-change:reschedule:${change.changeId}`,change]));
+    const originalReschedules=added.filter(line=>line.code.startsWith("order-change:reschedule:"));
+    if (rescheduleCodes.size!==reschedules.filter(change=>change.differenceAmount!==0).length
+      || originalReschedules.length!==rescheduleCodes.size
+      || reschedules.some(change=>Date.parse(change.appliedAt)>Date.parse(returnedAt))
+      || originalReschedules.some(line=>line.type!=="order_change" || line.amount!==rescheduleCodes.get(line.code)?.differenceAmount)
+      || new Set(originalReschedules.map(line=>line.code)).size!==originalReschedules.length
+      || sumMoney(originalReschedules.map(line=>line.amount))!==sumMoney([effectivePlan.rent,-row.plan.rent])) return {view};
     if (priceCodes.size!==prices.length || [...priceCodes].some(([code,price])=>{
       const lines=added.filter(line=>line.code===code);
       return lines.length!==1 || lines[0].amount!==price.delta
@@ -679,7 +691,7 @@ async function earlyReturnEvidence(tx:CycleTx,store:CycleStore,{tenantId,workspa
       total=sumMoney([total,e.payableAmount]);
     }
     if (!applyPrices(returnedAt) || pricedThrough!==prices.length || cursor!==endAt
-      || added.some(line=>!line.code.startsWith("extension:") && !priceCodes.has(line.code)) || total<view.reduction) return {view};
+      || added.some(line=>!line.code.startsWith("extension:") && !priceCodes.has(line.code) && !rescheduleCodes.has(line.code)) || total<view.reduction) return {view};
     const adjustment=sumMoney([total,-row.plan.rent,-view.reduction]);
     if (renewals.length) {
       const currency=RENTAL_CURRENCY_CODES.find(code=>code===row.plan.currency);
@@ -687,18 +699,18 @@ async function earlyReturnEvidence(tx:CycleTx,store:CycleStore,{tenantId,workspa
       try {
         const exchangeAmount=sumMoney(prices.map(price=>price.delta));
         assertOriginalTotalExtensionLedger({tenantId,id:row.orderId,currency,
-          chargeLines:source.posted,payableAmount:row.plan.rent,adjustmentAmount:adjustment,
+          chargeLines:source.posted,payableAmount:effectivePlan.rent,adjustmentAmount:sumMoney([adjustment,row.plan.rent,-effectivePlan.rent]),
           finalPayableAmount:sumMoney([total,-view.reduction])},renewals,sumMoney([total,-exchangeAmount]));
       } catch (error) {
         if (error instanceof ConflictException) return {view};
         throw error;
       }
-    } else if (added.some(line=>!priceCodes.has(line.code))) return {view};
+    } else if (added.some(line=>!priceCodes.has(line.code) && !rescheduleCodes.has(line.code))) return {view};
     // 后续追加费用只阻断新的更正；已确认的更正仍按核减当时的唯一费用快照回读。
     const single=current.length===posted.length && Number(source.adjustment)===adjustment;
     const proofHash=hash([source.requestHash,source.reviewHash,source.lines,source.review,...(renewals.length?[source.posted]:[]),
       ...(unchanged && changes && (changes.changes.length || changes.resumedAt.length) ? [changes.changes,changes.resumedAt] : []),
-      ...(prices.length ? [prices] : [])]);
+      ...(prices.length ? [prices] : []),...(reschedules.length ? [reschedules] : [])]);
     return {view,credit:{changeId:entry.code,appliedAt:new Date(view.recordedAt),returnedAt,reduction:view.reduction,proofHash,single,extensions,
       ...(prices.length ? {priorChanges:prices.map(price=>price.changeId),payableBeforeReturn:total} : {})}};
   };
@@ -881,7 +893,7 @@ export function cycleReminders(state:CycleBilling, view:RentalCycleAgreement) {
   const pending=state.pendingApplication;
   const finalPeriod=state.periods.at(-1);
   if (pending) add("renewal_pending",pending.extensionId,pending.confirmedAt);
-  else if (!state.awaitingRenewal && !state.reschedules.length && !state.carrier && !view.plan.enterprisePayer && state.feeReviewPending===false
+  else if (!state.awaitingRenewal && !state.carrier && !view.plan.enterprisePayer && state.feeReviewPending===false
     && state.renewals.length<366 && state.periods.length<366 && finalPeriod && finalPeriod.startAt<=view.observedAt && view.observedAt<state.endAt
     && (state.orderStatus==="ready_for_pickup" || state.orderStatus==="renting")
     && (!state.review || state.review==="allocation_pending") && view.progress?.changesComplete

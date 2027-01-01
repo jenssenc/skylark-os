@@ -14,6 +14,8 @@ import type {
   RentalMembershipSnapshot,
   RentalOrder,
   RentalOrderFeeReview,
+  RentalOrderFeeReviewPricingBasis,
+  RentalOrderReschedulePricingBasis,
   RentalOrderLine,
   RentalOrderListSummary,
   RentalOrderPage,
@@ -201,12 +203,32 @@ export const RENTAL_ORDER_COMPONENT_SCHEMAS: Record<string, SchemaObject> = {
     } satisfies Record<keyof RentalQuoteChargeLine, SchemaObject>, ["code", "name", "type", "amount"]),
     description: "原追加费用事实。提前归还退款和订单变更差额按原记录保留金额正负号。"
   },
+  RentalOrderFeeReviewPricingBasis: objectOf({
+    version: { type: "integer", enum: [1] },
+    orderId: stringSchema, originalQuoteId: stringSchema, quoteId: stringSchema,
+    quoteHash: { type: "string", pattern: "^[a-f0-9]{64}$" },
+    reschedulePricingBasis: objectOf({
+      version: { type: "integer", enum: [1] }, agreementId: stringSchema, originalQuoteId: stringSchema, quoteId: stringSchema,
+      appliedRevision: { type: "integer", minimum: 1 },
+      planHash: { type: "string", pattern: "^[a-f0-9]{64}$" }, sourceHash: { type: "string", pattern: "^[a-f0-9]{64}$" },
+      changeIds: { ...arrayOf(stringSchema), minItems: 1, uniqueItems: true }
+    } satisfies Record<keyof RentalOrderReschedulePricingBasis, SchemaObject>,
+    ["version", "agreementId", "originalQuoteId", "quoteId", "appliedRevision", "planHash", "sourceHash", "changeIds"], false),
+    creationReceipt: objectOf({
+      action: { type: "string", enum: ["order.inspection", "order.handover", "order.change.post-pickup-exchange"] },
+      idempotencyKey: { type: "string", minLength: 1, maxLength: 191 },
+      requestHash: { type: "string", pattern: "^[a-f0-9]{64}$" }
+    } satisfies Record<keyof RentalOrderFeeReviewPricingBasis["creationReceipt"], SchemaObject>,
+    ["action", "idempotencyKey", "requestHash"], false)
+  } satisfies Record<keyof RentalOrderFeeReviewPricingBasis, SchemaObject>,
+  ["version", "orderId", "originalQuoteId", "quoteId", "quoteHash", "creationReceipt"], false),
   RentalOrderFeeReview: objectOf({
     id: stringSchema,
     type: stringSchema,
     sourceId: stringSchema,
     suggestedAmount: { type: "number", nullable: true, description: "原建议金额。null 表示金额待核定。" },
     maximumAmount: numberSchema,
+    pricingBasis: ref("RentalOrderFeeReviewPricingBasis"),
     basis: arrayOf(stringSchema),
     status: { type: "string", enum: ["pending", "approved", "rejected"] },
     decidedAmount: numberSchema,

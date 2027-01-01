@@ -4,7 +4,7 @@ import { sqltag as sql } from "@prisma/client/runtime/library";
 import { roundMoney } from "./money";
 import { postgresUtc } from "./postgres-utc";
 import { requestFingerprint as hash } from "./postgres-idempotency";
-import { cycleClock, cycleQuote, type CycleTx } from "./postgres-recurring-source";
+import { cycleClock, cycleQuote, frozenCycleQuote, type CycleTx, type CycleScope } from "./postgres-recurring-source";
 import { cycleConflict, cycleKey, type AgreementRow, type CycleStore } from "./postgres-recurring-rental";
 import { cycleInputs } from "./recurring-rental-validation";
 import type { CycleActor } from "./recurring-rental-access";
@@ -17,9 +17,10 @@ export type CycleRescheduleProposal = { proposalId:string; revision:number; occu
 type Revision = { revision:number; action:string; actorId:string; audience:"staff"|"operator"|"client";
   idempotencyKey:string; requestHash:string; occurredAt:Date; evidence:unknown; receipt:unknown; original:boolean };
 const nativeKey = (row:AgreementRow,proposalId:string) => `cycle-reschedule:${hash([row.id,proposalId])}`;
-export const cycleRescheduleProposalId = (row:AgreementRow,actor:CycleActor,operationId:string,revision:number) =>
+export const cycleRescheduleProposalId = (row:AgreementRow,actor:Pick<CycleActor,"tenantId"|"workspaceId"|"audience"|"userId">,operationId:string,revision:number) =>
   `cycle-reschedule:${hash([row.id,cycleKey(actor,operationId),revision])}`;
-const sourceHash = (preview:Omit<RentalCycleReschedulePreview,"sourceHash">,quoteHash:string,plan:RentalCyclePlan) => hash({preview,quoteHash,plan});
+const sourceHash = (preview:Omit<RentalCycleReschedulePreview,"sourceHash"|"expiresAt"> & {expiresAt?:string},quoteHash:string,plan:RentalCyclePlan) => hash({preview,quoteHash,plan});
+const expiresAt=(plan:RentalCyclePlan)=>new Date(Math.min(Date.parse(plan.expiresAt),Date.parse(plan.startAt))).toISOString();
 const termsFor = (row:AgreementRow,quoteId:string) => ({...row.plan.terms,quoteId});
 const pricingBasis = (quote:RentalQuoteSnapshotV1) => hash({version:quote.pricingPlanVersion,
   priceVersionId:quote.priceVersionId,priceVersion:quote.priceVersion,calendarVersion:quote.calendarVersion,
@@ -31,7 +32,13 @@ function nativeInput(row:AgreementRow,proposal:CycleRescheduleProposal):Reschedu
 }
 
 /** 即使没有账单，改期也须具有独立可回读原件。草案不改变排期；只有完整已提交链条才替换未来周期。 */
-export async function cycleReschedules(tx:CycleTx,store:CycleStore,actor:CycleActor,row:AgreementRow,through=row.revision) {
+export function cycleReschedules(tx:CycleTx,store:CycleStore,actor:CycleActor,row:AgreementRow,through=row.revision) {
+  return readCycleReschedules(tx,actor,row,id=>store.access.sources.foundation.businessFacts.findQuote(actor.tenantId,id,tx),through);
+}
+
+/** 计价复用同一完整原件链；不取得周期管理权限，不另开事务或反向取得协议锁。 */
+export async function readCycleReschedules(tx:Pick<CycleTx,"$queryRaw">,actor:CycleScope,row:AgreementRow,
+  findQuote:(id:string)=>Promise<RentalQuoteSnapshotV1|undefined>,through=row.revision) {
   const {tenantId,workspaceId}=actor;
   const revisions=await tx.$queryRaw<Revision[]>(sql`SELECT v.revision,v.action,v."actorId",v.audience,v."operationKey" AS "idempotencyKey",
     v."requestHash",v."occurredAt",v.evidence,v.evidence->'receipt' AS receipt,
@@ -43,7 +50,7 @@ export async function cycleReschedules(tx:CycleTx,store:CycleStore,actor:CycleAc
       AND v.revision<=${through} AND v.action IN ('reschedule_prepare','reschedule') ORDER BY v.revision LIMIT 367`);
   if (revisions.length>366 || !row.orderId) { if (revisions.length) throw cycleConflict(); }
   let plan=row.plan, payable=plan.payable, expectedStart=plan.startAt, expectedEnd=plan.endAt;
-  const originalQuote=revisions.length ? await store.access.sources.foundation.businessFacts.findQuote(tenantId,row.quoteId,tx) : undefined;
+  const originalQuote=revisions.length ? await findQuote(row.quoteId) : undefined;
   if (revisions.length && !originalQuote) throw cycleConflict();
   const proposals=new Map<string,CycleRescheduleProposal>(), reschedules:RentalCycleReschedule[]=[], timeline=new Map<number,number>();
   for (const revision of revisions) {
@@ -73,9 +80,10 @@ export async function cycleReschedules(tx:CycleTx,store:CycleStore,actor:CycleAc
         || hash({action:revision.action,input:parsed.data})!==revision.requestHash) throw cycleConflict();
       const {sourceHash:declared,...basis}=preview;
       if (sourceHash(basis,quoteHash,proposed)!==declared) throw cycleConflict();
-      const quote=await cycleQuote(store.access.sources,tx,actor,termsFor(row,preview.quoteId),false,proposed);
-      const quoted=await store.access.sources.foundation.businessFacts.findQuote(tenantId,preview.quoteId,tx);
+      const quoted=await findQuote(preview.quoteId);
+      const quote=frozenCycleQuote(actor,termsFor(row,preview.quoteId),quoted,proposed);
       if (!quoted || pricingBasis(quoted)!==pricingBasis(originalQuote!)) throw cycleConflict();
+      if (preview.expiresAt!==undefined && preview.expiresAt!==expiresAt(proposed))throw cycleConflict();
       if (quote.quoteHash!==quoteHash || hash(quote.plan)!==hash(proposed) || quote.customerId!==row.customerId
         || hash(quote.places)!==hash(row.places)) throw cycleConflict();
       proposals.set(receipt.proposalId!,{proposalId:receipt.proposalId!,revision:revision.revision,occurredAt:receipt.occurredAt,
@@ -126,13 +134,14 @@ export async function cycleReschedules(tx:CycleTx,store:CycleStore,actor:CycleAc
           AND b."agreementId"=${row.id} AND b."issuedAt"<=c."appliedAt")`);
     if (!native?.valid) throw cycleConflict();
     plan=proposal.plan; payable=plan.payable; expectedStart=plan.startAt; expectedEnd=plan.endAt;
-    reschedules.push({...proposal.preview,proposalId:proposal.proposalId,changeId:receipt.changeId,appliedAt:receipt.occurredAt,appliedRevision:revision.revision});
+    reschedules.push({...proposal.preview,expiresAt:expiresAt(proposal.plan),proposalId:proposal.proposalId,changeId:receipt.changeId,appliedAt:receipt.occurredAt,appliedRevision:revision.revision});
   }
-  // 不能只排除变更类型而漏掉孤儿原件。历史收据仅核其原序号以前；当前视图须逐笔穷尽。
+  // 逐笔穷尽已生效改期，拒绝/未生效记录不进入计价链；孤儿已生效原件仍须拒绝。
+  // 历史收据仅核其原序号以前；当前视图须逐笔穷尽。
   const last=reschedules.at(-1);
   if (row.orderId && (through===row.revision || last)) {
     const native=await tx.$queryRaw<Array<{id:string;status:string}>>(sql`SELECT c.id,c.status FROM rental_order_changes c
-      WHERE c."tenantId"=${tenantId} AND c."workspaceId"=${workspaceId} AND c."orderId"=${row.orderId} AND c.type='reschedule'
+      WHERE c."tenantId"=${tenantId} AND c."workspaceId"=${workspaceId} AND c."orderId"=${row.orderId} AND c.type='reschedule' AND c.status='applied'
         AND (${through===row.revision} OR c.sequence<=(SELECT x.sequence FROM rental_order_changes x
           WHERE x."tenantId"=c."tenantId" AND x."workspaceId"=c."workspaceId" AND x."orderId"=c."orderId" AND x.id=${last?.changeId??null}))
       ORDER BY c.sequence LIMIT 367`);
@@ -142,7 +151,7 @@ export async function cycleReschedules(tx:CycleTx,store:CycleStore,actor:CycleAc
   if (row.orderId && through===row.revision) {
     const [orphan]=await tx.$queryRaw<Array<{id:string}>>(sql`SELECT r.id FROM rental_order_idempotency_records r
       WHERE r."tenantId"=${tenantId} AND r."workspaceId"=${workspaceId} AND r."orderId"=${row.orderId}
-        AND r.action='order.change.reschedule' AND r.status='succeeded'
+        AND r.action='order.change.reschedule' AND r.status='succeeded' AND r.response#>>'{change,status}' IS DISTINCT FROM 'rejected'
         AND NOT EXISTS (SELECT 1 FROM rental_order_changes c WHERE c."tenantId"=r."tenantId" AND c."workspaceId"=r."workspaceId"
           AND c."orderId"=r."orderId" AND c.type='reschedule' AND c.status='applied'
           AND c."idempotencyKey"=r."idempotencyKey" AND c.id=r.response#>>'{change,id}') LIMIT 1`);
@@ -151,7 +160,7 @@ export async function cycleReschedules(tx:CycleTx,store:CycleStore,actor:CycleAc
   const latest=[...proposals.values()].at(-1);
   return {plan,payable,reschedules,timeline,proposals,
     proposal:latest?.revision===through ? {proposalId:latest.proposalId,preparedRevision:latest.revision,preparedAt:latest.occurredAt,
-      reason:latest.input.reason,preview:latest.preview} : undefined};
+      reason:latest.input.reason,preview:{...latest.preview,expiresAt:expiresAt(latest.plan)}} : undefined};
 }
 
 export async function prepareCycleReschedule(tx:CycleTx,store:CycleStore,actor:CycleActor,row:AgreementRow,
@@ -180,7 +189,7 @@ export async function prepareCycleReschedule(tx:CycleTx,store:CycleStore,actor:C
   if (Date.parse(next.plan.expiresAt)<=at.getTime() || Date.parse(next.plan.startAt)<=at.getTime()) throw cycleConflict();
   const difference=roundMoney(next.plan.payable-history.plan.payable);
   const basis:Omit<RentalCycleReschedulePreview,"sourceHash">={...query,orderId:row.orderId,expectedUpdatedAt:order.updatedAt,
-    originalStartAt:history.plan.startAt,originalEndAt:history.plan.endAt,startAt:next.plan.startAt,endAt:next.plan.endAt,
+    originalStartAt:history.plan.startAt,originalEndAt:history.plan.endAt,startAt:next.plan.startAt,endAt:next.plan.endAt,expiresAt:expiresAt(next.plan),
     currency:next.plan.currency,payableAmount:next.plan.payable,differenceAmount:difference,additionalAmount:Math.max(0,difference),
     refundReviewAmount:Math.max(0,-difference),periods:next.plan.periods,inventory:"recheck_on_confirm"};
   return {preview:{...basis,sourceHash:sourceHash(basis,next.quoteHash,next.plan)},plan:next.plan,quoteHash:next.quoteHash,quote};
@@ -194,7 +203,11 @@ export async function applyCycleReschedule(tx:CycleTx,store:CycleStore,actor:Cyc
     || !!proposal.plan.enterprisePayer!==(input.acceptEnterprisePayer===true)) throw new ConflictException("须确认本次整期计费及企业付款告知");
   const fresh=await prepareCycleReschedule(tx,store,actor,row,{agreementId:row.id,revision:proposal.preview.revision,
     planHash:row.planHash,quoteId:proposal.preview.quoteId});
-  if (hash(fresh.preview)!==hash(proposal.preview) || hash(fresh.plan)!==hash(proposal.plan)) throw cycleConflict();
+  // 旧原件没有显示用截止字段时，保留其原 sourceHash；截止仍由本次锁内原报价/计划重核。
+  const {expiresAt:_expiresAt,sourceHash:_sourceHash,...legacyBasis}=fresh.preview;
+  const freshPreview=proposal.preview.expiresAt===undefined
+    ? {...legacyBasis,sourceHash:sourceHash(legacyBasis,fresh.quoteHash,fresh.plan)} : fresh.preview;
+  if (hash(freshPreview)!==hash(proposal.preview) || hash(fresh.plan)!==hash(proposal.plan)) throw cycleConflict();
   const sources=store.access.sources, request=nativeInput(row,proposal), key=nativeKey(row,proposal.proposalId);
   const result=await sources.foundation.idempotent.executeInTransaction({tenantId:actor.tenantId,action:"order.change.reschedule",key,fallbackKey:key,
     request:{orderId:row.orderId,input:request},orderId:row.orderId,

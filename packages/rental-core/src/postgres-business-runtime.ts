@@ -187,6 +187,8 @@ import { extensionPaymentRequired } from "./extension-lifecycle";
 import { exchangeBasis } from "./exchange-inspection";
 import { assertExchangePricingSegments, assertIncrementalPricingSnapshot, currentExchangePricingIds } from "./exchange-pricing-source";
 import { quoteRentalLineSource } from "./quote-line-source";
+import { originalOrderPricing, originalPricingChanges, type PricingOrder, type OriginalOrderPricing } from "./postgres-order-pricing-source";
+import type { RentalOrderReschedulePricingBasis } from "./contracts";
 import { applyReplacementDiscountLayers, assertExchangeDiscountChange, assertExchangeDiscountPricing, exchangeDiscountEvaluations, isIndependentBenefitFreeSegment, originalExchangeDiscounts, replacementDiscount, replacementDiscountEligible, sameExchangeDiscounts, segmentDiscount, segmentDiscountLayers, segmentMarketingAmount, splitSegmentDiscount, splitSegmentDiscountLayers, remainingSegmentDiscountLayers } from "./exchange-discount";
 import { assertExchangeCouponChange, assertExchangeCouponPricing, originalExchangeCoupon, sameExchangeCoupon, segmentCoupon, splitSegmentCoupon } from "./exchange-coupon";
 import { assertExchangeMembershipChange, assertExchangeMembershipPricing, originalExchangeMembership, sameExchangeMembership, segmentMembership, splitSegmentMembership } from "./exchange-membership";
@@ -8866,10 +8868,19 @@ export class RentalBusinessService<TTransaction extends RentalBusinessRuntimeTra
    * 不是价格。价格必须重新命中，单位不能变——否则同一张订单前后两段用不同单位计费，
    * 客户看到的账无法解释。
    */
+  /** 使用当前调用事务；只有提交方的订单锁及原业务授权能允许后续写入。 */
+  async originalOrderPricing<T extends PricingOrder>(tenantId:string,context:BusinessContext,order:T,tx?:TTransaction):Promise<OriginalOrderPricing<T>> {
+    const quote=await this.loadQuote(tenantId,context,order.quoteId,tx),storage=tx??this.prisma;
+    if(!storage)throw new ConflictException("原订单改期计价原件读取未装配，不能退回最初排期核价");
+    return originalOrderPricing(storage,{tenantId,workspaceId:this.workspaceOf(tenantId)},order,quote);
+  }
+
   private async quoteIncrementalExtension(
     tenantId: string,
     context: BusinessContext,
     args: {
+      originalQuote:RentalQuoteSnapshotV1;
+      reschedulePricingBasis?:RentalOrderReschedulePricingBasis;
       order: Pick<RentalOrder, "id" | "startAt" | "endAt" | "effectiveEndAt" | "quoteId" | "depositAmount" | "preAuthAmount" | "lines">
         & Partial<Pick<RentalOrder, "tenantId" | "allocations" | "feeReviews" | "chargeLines">>;
       previousExtensions?: RentalOrderExtension[];
@@ -8892,7 +8903,7 @@ export class RentalBusinessService<TTransaction extends RentalBusinessRuntimeTra
       throw new BadRequestException("新的归还时间必须晚于当前归还时间");
     }
     const rule = this.currentRule(tenantId, context, args.appliedAt);
-    const originalQuote = await this.loadQuote(tenantId, context, args.order.quoteId, args.tx);
+    const originalQuote = args.originalQuote;
     const extensionRule = effectiveExtensionRule(originalQuote.ruleSnapshot);
     if (!extensionRule.enabled) throw new ConflictException("当前经营空间的规则不允许续租");
     if (!hasOriginalRentalCurrency(originalQuote.currency, context.settings.pricing.currency)) {
@@ -9097,7 +9108,8 @@ export class RentalBusinessService<TTransaction extends RentalBusinessRuntimeTra
       priceVersion: versionedSpaceVersion.version,
       ruleVersion: rule.version,
       executionBasis: { ...await this.extensionExecutionBasis(tenantId, context, originalQuote, rateSnapshot, "incremental", rule.config, args.lines),
-        incrementalPricing },
+        incrementalPricing, reschedulePricingBasis:args.reschedulePricingBasis },
+      reschedulePricingBasis:args.reschedulePricingBasis,
       rateSnapshot,
       ruleSnapshot: structuredClone({ ...rule.config, extension: extensionRule })
     };
@@ -9169,6 +9181,9 @@ export class RentalBusinessService<TTransaction extends RentalBusinessRuntimeTra
     }
   ): Promise<RentalOrderExtensionPreview & { rateSnapshot: RentalPricingRate[]; ruleSnapshot: RentalRuleConfig }> {
     if (args.mode === "post_pickup_exchange") throw new ConflictException("换货须通过稳定行剩余计价入口，不能全租期套用替换价格");
+    const pricing=await this.originalOrderPricing(tenantId,context,args.order,args.tx);
+    if(pricing.basis && args.mode)throw new ConflictException("改期后的部分撤行或承运全租期重算尚不支持，不能替代原业务动作");
+    args={...args,order:pricing.order,previousChanges:originalPricingChanges(args.previousChanges??[],pricing.basis)};
     const hasExchange = args.order.allocations?.some(row => ["picked_up", "locked"].includes(row.status) && row.metadata?.exchangeId);
     if (hasExchange && args.mode) {
       throw new ConflictException("换货后全租期或承运重算缺少稳定行来源接线，须人工核价，不能重算已履行段");
@@ -9188,11 +9203,11 @@ export class RentalBusinessService<TTransaction extends RentalBusinessRuntimeTra
       : new Date(args.newEndAt).getTime() <= new Date(from).getTime())) {
       throw new BadRequestException(carrierReturnRepricing ? "承运实际计租结束时间必须晚于客户签收时间" : "新的归还时间必须晚于当前归还时间");
     }
-    const originalQuote = await this.loadQuote(tenantId, context, args.order.quoteId, args.tx);
+    const originalQuote = pricing.quote;
     const rule = { config: originalQuote.ruleSnapshot, version: originalQuote.ruleVersion };
     if (!lineCancellation && !carrierRepricing && !effectiveExtensionRule(rule.config).enabled) throw new ConflictException("原订单规则不允许续租");
     if (!lineCancellation && !carrierRepricing && (effectiveExtensionRule(rule.config).pricingMode ?? "incremental") === "incremental") {
-      return this.quoteIncrementalExtension(tenantId, context, args);
+      return this.quoteIncrementalExtension(tenantId, context, {...args,originalQuote,reschedulePricingBasis:pricing.basis});
     }
     if (hasExchange) throw new ConflictException("换货后全租期重算缺少稳定行来源接线，须人工核价，不能重算已履行段");
     if (!lineCancellation && !carrierRepricing && Date.parse(args.appliedAt) > Date.parse(from)) throw new ConflictException("订单已逾时，请先人工核价处理；不能通过原价全租期重算清除逾时费用");
@@ -9610,7 +9625,9 @@ export class RentalBusinessService<TTransaction extends RentalBusinessRuntimeTra
         chargeLines: deltaLines, fullChargeLines: chargeLines,
         refundReview: differenceAmount < 0 ? { amount: -differenceAmount, status: "pending" } : undefined
       },
-      executionBasis: await this.extensionExecutionBasis(tenantId, context, originalQuote, rateSnapshot, "original_total", rule.config),
+      executionBasis: {...await this.extensionExecutionBasis(tenantId, context, originalQuote, rateSnapshot, "original_total", rule.config),
+        reschedulePricingBasis:pricing.basis},
+      reschedulePricingBasis:pricing.basis,
       ruleVersion: rule.version,
       rateSnapshot,
       ruleSnapshot: structuredClone(rule.config)
@@ -9641,7 +9658,7 @@ export class RentalBusinessService<TTransaction extends RentalBusinessRuntimeTra
       categoryPolicySnapshot: current?.definition, effectiveFrom, priceBasis,
       pricingStrategies: [...units].map(rentalPricingStrategyReference),
       rateSnapshot: priced.rateSnapshot, ruleSnapshot: priced.ruleSnapshot, calendarSnapshot: priced.calendarSnapshot,
-      pricingSnapshot: priced.pricingSnapshot, linePricing: priced.linePricing,
+      pricingSnapshot: priced.pricingSnapshot, linePricing: priced.linePricing, reschedulePricingBasis:priced.reschedulePricingBasis,
       inspectionTemplateSnapshots: templates.filter((row) => row.enabled).map((row) => snapshotInspectionTemplate(context.category, row, capabilityBasis.capabilityRequirementsSnapshot)),
       ...capabilityBasis
     });
@@ -10145,7 +10162,9 @@ export class RentalBusinessService<TTransaction extends RentalBusinessRuntimeTra
       customerType: "personal" | "corporate";
     }
   ) {
-    const originalQuote = await this.loadQuote(tenantId, context, args.order.quoteId, args.tx);
+    const pricing=await this.originalOrderPricing(tenantId,context,args.order,args.tx);
+    args={...args,order:pricing.order,previousChanges:originalPricingChanges(args.previousChanges??[],pricing.basis)};
+    const originalQuote = pricing.quote;
     if (!hasOriginalRentalCurrency(originalQuote.currency, args.priceBasis === "replacement_current_price"
       ? context.settings.pricing.currency : originalQuote.currency)) {
       throw new ConflictException("换货原币种缺失或当前替换价格币种不一致，不能换汇或改标金额");
@@ -10517,6 +10536,7 @@ export class RentalBusinessService<TTransaction extends RentalBusinessRuntimeTra
     assertExchangeDiscountPricing(linePricing);
     const priced: RentalOrderExtensionPreview & { rateSnapshot: RentalPricingRate[]; ruleSnapshot: RentalRuleConfig;
       linePricing: typeof linePricing } = {
+      reschedulePricingBasis:pricing.basis,
       orderId: args.order.id, originalEndAt: dueAt, newEndAt: dueAt, billableUnits: segments.reduce((sum, row) => sum + row.billableUnits, 0),
       rentalAmount: rentalDelta, serviceAmount: roundMoney(addedServiceAmount - serviceRefund), serviceSnapshots: resolvedServices.snapshots,
       payableAmount: Math.max(0, differenceAmount), depositDelta, preAuthDelta,

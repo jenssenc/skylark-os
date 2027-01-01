@@ -9,7 +9,7 @@ import { apportionRentalCycleAmount, rentalCyclePeriods } from "./recurring-rent
 import { roundMoney, sumMoney } from "./money";
 import { rentalPricingStrategy } from "./pricing";
 import type { AgreementRow } from "./postgres-recurring-rental";
-import type { RentalCycleAppliedCorrection, RentalCycleCorrection, RentalCyclePeriod, RentalCycleRenewal } from "./recurring-rental";
+import type { RentalCycleAppliedCorrection, RentalCycleCorrection, RentalCyclePeriod, RentalCycleRenewal, RentalCycleReschedule } from "./recurring-rental";
 import type { RentalPricingRate } from "./contracts";
 
 export interface CycleReturnCredit {
@@ -19,6 +19,7 @@ export interface CycleReturnCredit {
   priorChanges?:readonly string[];payableBeforeReturn?:number;
 }
 type Schedule={periods:RentalCyclePeriod[];payable:number;endAt:string;renewals:readonly RentalCycleRenewal[];
+  reschedules?:readonly Pick<RentalCycleReschedule,"changeId">[];
   periodRates?:ReadonlyMap<number,readonly Pick<RentalPricingRate,"unit">[]>};
 type Changes=Awaited<ReturnType<typeof cycleChangeFacts>>;
 
@@ -156,7 +157,7 @@ export async function cycleCorrection(tx:CycleTx,{tenantId,workspaceId}:CycleSco
       cancellations.set(candidateId,await partialCancellation(tx,{tenantId,workspaceId},row,orderId,candidateId));
     const cancelled=originalCredit?undefined:cancellations.get(candidateId);
     if (!facts && decision && !originalCredit && cancelled?.changeId!==input?.changeId)
-      facts=await cycleChangeFacts(tx,{tenantId,workspaceId},row,false,await cycleClock(tx));
+      facts=await cycleChangeFacts(tx,{tenantId,workspaceId},row,false,await cycleClock(tx),schedule.reschedules);
     const candidate=knownCandidate ?? (candidateId ? facts?.exchangePrices.get(candidateId) : undefined);
     const exchange=candidate && facts && !originalCredit ? exchangePeriods(plan,working,candidate,facts,corrected) : undefined;
     const source=originalCredit ? returnPeriods(row,originalCredit,working) : exchange ?? cancelled;

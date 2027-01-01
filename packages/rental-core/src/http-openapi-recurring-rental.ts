@@ -96,7 +96,7 @@ const renewal=obj({...renewalPreview,extensionId:id,confirmedAt:at,effectiveAt:a
   [...Object.keys(renewalPreview),"extensionId","confirmedAt","status"]);
 const rescheduleQuery={...version,quoteId:id};
 const reschedulePreview={...rescheduleQuery,orderId:id,sourceHash:planHash,expectedUpdatedAt:at,originalStartAt:at,originalEndAt:at,
-  startAt:at,endAt:at,currency:text,payableAmount:amount,differenceAmount:delta,additionalAmount:amount,refundReviewAmount:amount,
+  startAt:at,endAt:at,expiresAt:at,currency:text,payableAmount:amount,differenceAmount:delta,additionalAmount:amount,refundReviewAmount:amount,
   periods:arrayOf(period),inventory:values("recheck_on_confirm")};
 const reschedule=obj({...reschedulePreview,changeId:id,proposalId,appliedAt:at,appliedRevision:version.revision});
 const receipt=obj({...version,operationId,state:values("committed"),action:values("draft","withdraw","confirm","issue","allocate","renew","contact","correct","reschedule_prepare","reschedule"),changeId:id,proposalId,

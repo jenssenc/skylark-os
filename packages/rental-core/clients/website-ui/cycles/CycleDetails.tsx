@@ -1,5 +1,5 @@
 /** 本人周期方案与账单只展示服务端原值，押金、租金及实收各自列示。 */
-import type { RentalCycleAgreement, RentalCyclePeriod, RentalCycleRenewalPreview } from "@rental-os/rental-core/clients/website";
+import type { RentalCycleAgreement, RentalCyclePeriod, RentalCycleRenewalPreview, RentalCycleReschedulePreview } from "@rental-os/rental-core/clients/website";
 import { cycleBalance, cycleCashLabel, cycleFulfillment, cycleQuoteBreakdown } from "@rental-os/rental-core/clients/website";
 import { originalBookingUnitLabel } from "../features/ai-native/booking-handoff";
 import { useSite } from "../SiteContext";
@@ -49,6 +49,24 @@ export function RenewalTerms({ offer, zone }: { offer: RentalCycleRenewalPreview
       <p>{en ? "Additional deposit" : "增加押金"} · {money(offer.depositDelta)}</p>
       <p>{en ? "Additional preauthorization" : "增加预授权"} · {money(offer.preAuthDelta)}</p>
     </div>
+    <Periods rows={offer.periods} currency={offer.currency} zone={zone} />
+  </>;
+}
+
+export function RescheduleTerms({ offer, zone }: { offer: RentalCycleReschedulePreview; zone: string }) {
+  const en = useSite().language === "en";
+  const at = (value: string) => cycleDate(value, zone, en);
+  const money = (value: number) => knownMoney(value, offer.currency) ?? (en ? "Amount unverified" : "金额待核实");
+  return <>
+    <p>{en ? "Original order / new quote" : "原订单／本次原报价"} · {offer.orderId} · {offer.quoteId}</p>
+    <p>{en ? "Previous term" : "当前原租期"} · {at(offer.originalStartAt)} — {at(offer.originalEndAt)}</p>
+    <p>{en ? "Requested term" : "申请改至"} · {at(offer.startAt)} — {at(offer.endAt)} · {zone}</p>
+    <p>{en ? "Confirm before (server deadline)" : "确认截止（服务端）"} · {at(offer.expiresAt)}</p>
+    <p>{en ? "Revised rental payable" : "改期后租金应付"} · {money(offer.payableAmount)}</p>
+    <p>{en ? "Additional amount to collect" : "待补收差额"} · {money(offer.additionalAmount)}</p>
+    <p>{en ? "Reduction pending refund review" : "核减后待核退差额"} · {money(offer.refundReviewAmount)}</p>
+    <p role="status">{en ? "Inventory is checked again on confirmation. These differences are not receipts or completed refunds; check payments on the original order."
+      : "确认时仍会复核库存；差额不代表实收或退款完成，请回原订单核对资金。"}</p>
     <Periods rows={offer.periods} currency={offer.currency} zone={zone} />
   </>;
 }

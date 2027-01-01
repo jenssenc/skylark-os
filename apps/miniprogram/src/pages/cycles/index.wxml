@@ -32,6 +32,15 @@
         </view>
       </view>
       <button wx:if="{{orderId}}" class="btn btn--primary" disabled="{{busy}}" bindtap="onOrder">核对原订单与付款</button>
+      <view wx:if="{{rescheduleNote}}" class="note">{{rescheduleNote}}</view>
+      <view wx:if="{{canReschedule && reschedule}}" class="card"><view class="subtitle">核对并接受改期</view>
+        <text selectable="true">{{reschedule.facts}}</text>
+        <view wx:for="{{reschedule.periods}}" wx:key="key" class="entry"><view class="strong">{{item.title}}</view><text selectable="true">{{item.text}}</text></view>
+        <checkbox-group bindchange="onAccept"><label class="check"><checkbox value="terms" checked="{{accepted}}" disabled="{{busy || pending}}" />我接受本次新取还时间、金额与原协议条款</label>
+          <label wx:if="{{detail.enterprisePayer}}" class="check"><checkbox value="enterprise" checked="{{acceptedEnterprise}}" disabled="{{busy || pending}}" />我确认仍由以下企业签约并付款 · {{detail.enterprisePayer}}</label>
+          <label wx:if="{{wholePeriod}}" class="check"><checkbox value="whole" checked="{{acceptedWhole}}" disabled="{{busy || pending}}" />我明确接受不足整期也按整期收费</label></checkbox-group>
+        <button class="btn btn--primary" loading="{{busy}}" disabled="{{busy || pending || !accepted || wholePeriod && !acceptedWhole || detail.enterprisePayer && !acceptedEnterprise}}" bindtap="onReschedule">确认本次改期</button>
+      </view>
       <view wx:if="{{renewalNote}}" class="note">{{renewalNote}}</view>
       <view wx:if="{{canRenew}}" class="card">
         <view class="subtitle">申请续约</view><view class="note">当前到期 {{currentEnd}}</view>

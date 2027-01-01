@@ -2,7 +2,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Link, useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import type { RentalCycleAgreement, RentalCyclePage, RentalCycleReceipt, RentalCycleRenewalPreview } from "@rental-os/rental-core/clients/website";
-import { cycleRenewalEnd as renewableThrough } from "@rental-os/rental-core/clients/website";
+import { cycleRenewalEnd as renewableThrough, currentCycleReschedule } from "@rental-os/rental-core/clients/website";
 import { useAuth } from "../AuthContext";
 import { useSite } from "../SiteContext";
 import { orderPath, PersonalWorkspace } from "../components/PersonalWorkspace";
@@ -10,7 +10,7 @@ import { AuthError, captureCustomerHostSession, cycleApi } from "../data/authCli
 import { knownMoney } from "../data/money";
 import { validId } from "../waitlist/entry";
 import { readTime } from "../waitlist/DemandEditor";
-import { cycleDate, CycleDetails, RenewalTerms } from "./CycleDetails";
+import { cycleDate, CycleDetails, RenewalTerms, RescheduleTerms } from "./CycleDetails";
 import { cycleLoginPath } from "./entry";
 import { useCycleConfirmation } from "./useCycleConfirmation";
 import "../waitlist/waitlist.css";
@@ -101,8 +101,9 @@ function Agreements({ owner }: { owner: Owner }) {
     void read().catch(failure => { if (current(generation)) fail(failure); }).finally(() => { if (current(generation)) setLoading(false); });
     return () => { if (lifetime.current.generation === generation) lifetime.current.generation++; };
   }, [agreementId, page, revision]);
-  const through = renewableThrough(view);
-  const deadline = view?.status === "draft" ? Math.min(Date.parse(view.plan.expiresAt), Date.parse(view.plan.startAt)) : Date.parse(through ?? "");
+  const reschedule = currentCycleReschedule(view), through = view?.rescheduleProposal ? undefined : renewableThrough(view);
+  const deadline = view?.status === "draft" ? Math.min(Date.parse(view.plan.expiresAt), Date.parse(view.plan.startAt))
+    : Date.parse(reschedule?.preview.expiresAt ?? through ?? "");
   useEffect(() => {
     let timer: number | undefined;
     const check = () => {
@@ -181,6 +182,28 @@ function Agreements({ owner }: { owner: Owner }) {
       if (live()) complete(result);
     } catch (failure) { if (live()) { resetOffer(); fail(failure); } }
   };
+  const confirmReschedule = async () => {
+    const original = view, proposal = reschedule, generation = lifetime.current.generation;
+    const live = () => current(generation) && currentView.current === original;
+    if (!original || !proposal || !live() || disabled || !accepted || expired
+      || original.plan.enterprisePayer && !enterpriseAccepted || original.plan.terms.proration === "whole_period" && !wholePeriod) return;
+    setError("");
+    try {
+      const result = await command.run({view:original,wholePeriod,enterpriseAccepted,reschedule:proposal,prepare:async () => {
+        const latest = await cycleApi.detail(original.agreementId);
+        if (!live()) return false;
+        if (latest.agreementId !== original.agreementId || latest.revision !== original.revision || latest.planHash !== original.planHash
+          || JSON.stringify(latest.plan) !== JSON.stringify(original.plan)
+          || JSON.stringify(currentCycleReschedule(latest)) !== JSON.stringify(proposal)) {
+          clear(); update(n => n + 1);
+          setError(en ? "The original proposal or deadline changed. Read and accept it again." : "原提案、租期或截止时间已变化，请重新读取并明确确认。");
+          return false;
+        }
+        return true;
+      }},live);
+      if (live()) complete(result);
+    } catch (failure) { if (live()) fail(failure); }
+  };
   return <div className="personal-waitlist">
     <div className="wait-actions">
       {agreementId && <Link className="button button-outline" to={path()}>{en ? "Agreement directory" : "协议目录"}</Link>}
@@ -198,6 +221,22 @@ function Agreements({ owner }: { owner: Owner }) {
     {loading && <p role="status">{en ? "Reading original records…" : "正在读取原件…"}</p>}
     {view && <>
       <CycleDetails view={view} />
+      {view.rescheduleProposal && !reschedule && <p role="alert">{en ? "This reschedule proposal is expired or unverified. Read the original agreement again; no confirmation is available."
+        : "本次改期提案已过期或原件待核，请重新读取原协议，当前不可确认。"}</p>}
+      {reschedule && !expired && <section className="wait-item">
+        <h3>{en ? "Confirm the original reschedule proposal" : "确认原改期提案"}</h3>
+        <p>{reschedule.proposalId} · {en ? "Reason" : "原因"} · {reschedule.reason}</p>
+        <RescheduleTerms offer={reschedule.preview} zone={view.plan.timeZone} />
+        <label className="wait-check"><input type="checkbox" checked={accepted} disabled={disabled} onChange={event => setAccepted(event.target.checked)} />{en
+          ? "I accept these revised dates, period charges and the original agreement terms." : "我接受本次改期时段、周期费用及原协议条款。"}</label>
+        {view.plan.terms.proration === "whole_period" && <label className="wait-check"><input type="checkbox" checked={wholePeriod} disabled={disabled}
+          onChange={event => setWholePeriod(event.target.checked)} />{en ? "I accept whole-period charges for partial periods." : "我明确接受不足整期也按整期收费。"}</label>}
+        {view.plan.enterprisePayer && <label className="wait-check"><input type="checkbox" checked={enterpriseAccepted} disabled={disabled}
+          onChange={event => acceptEnterprise(event.target.checked)} />{en ? "I acknowledge the unchanged company and payer for this proposal." : "我明确确认本次仍沿原企业合同及付款主体。"}</label>}
+        <button type="button" className="button button-dark" onClick={() => void confirmReschedule()} disabled={disabled || !accepted
+          || view.plan.terms.proration === "whole_period" && !wholePeriod || !!view.plan.enterprisePayer && !enterpriseAccepted}>
+          {en ? "Confirm reschedule" : "确认本次改期"}</button>
+      </section>}
       {view.orderId && validId(view.orderId) && <Link className="button button-dark" to={href(orderPath(view.orderId, owner.workspaceCode))}>{en ? "Original order and payments" : "核对原订单与付款"}</Link>}
       {through && !expired && <section className="wait-item">
         <h3>{en ? "Request a renewal" : "申请续约"}</h3>

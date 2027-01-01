@@ -5,6 +5,7 @@ export { createRentalStaffCycleApi, matchesCycleRefusal } from "../recurring-ren
 export { cycleQuoteBreakdown, cycleQuoteText } from "../cycle-pricing";
 export { cycleBalance, cycleBalanceText, cycleCashLabel } from "../cycle-balance";
 export { cycleFulfillment } from "../cycle-fulfillment";
+export { currentCycleReschedule, cycleRescheduleProposalId, cycleReschedulePreview } from "../cycle-reschedule";
 export type * from "../../src/recurring-rental";
 export { canArrangePreventive, createRentalStaffPreventiveApi, matchesPreventiveWork, preventiveArrangementTarget,
   preventiveProjectComplete } from "../preventive-maintenance";

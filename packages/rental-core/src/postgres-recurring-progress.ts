@@ -130,18 +130,29 @@ export function cycleIssueState(state:CycleBilling,period:CycleBilling["periods"
 }
 
 /** 变更对账和交接投影共用一份订单快照。未经实际交接核对的换货，不能仅凭差额为零继续出账。 */
-export async function cycleChangeFacts(tx:CycleTx,scope:CycleScope,agreement:AgreementRow,unlinked:boolean,at:Date) {
+export async function cycleChangeFacts(tx:CycleTx,scope:CycleScope,agreement:AgreementRow,unlinked:boolean,at:Date,
+  reschedules:readonly {changeId:string}[]=[]) {
   const {tenantId,workspaceId}=scope, {orderId}=agreement;
   if (!agreement.orderKey || !orderId) throw cycleConflict();
   const facts=await orderHandovers(tx,scope,agreement.customerId,orderId,agreement.orderKey,at);
   const changes:Change[]=[];
   const exchangePrices=new Map<string,CycleExchangePrice>();
   const replacements=new Map<string,{allocationId:string;category:string|null;templates:unknown}>();
+  // 只扣除确实可见的未生效记录所占序号，不用行排名掩盖缺失的已生效原件。
+  const appliedSequence=sql`c.sequence-(SELECT count(*)::integer FROM rental_order_changes inactive
+    WHERE inactive."tenantId"=c."tenantId" AND inactive."workspaceId"=c."workspaceId" AND inactive."orderId"=c."orderId"
+      AND inactive.status<>'applied' AND inactive.sequence>0 AND inactive.sequence<c.sequence)`;
+  // 只有调用方已经沿协议完整原件链核过的改期，才占用此前已生效变更序号；不能按类型跳号。
+  const preceding=reschedules.length ? await tx.$queryRaw<Array<{id:string;appliedSequence:number}>>(sql`
+    SELECT c.id,${appliedSequence} AS "appliedSequence" FROM rental_order_changes c WHERE c."tenantId"=${tenantId} AND c."workspaceId"=${workspaceId}
+      AND c."orderId"=${orderId} AND c.type='reschedule' AND c.status='applied' ORDER BY c.sequence LIMIT 367`) : [];
+  if (preceding.length!==reschedules.length || preceding.some((entry,index)=>entry.id!==reschedules[index].changeId || entry.appliedSequence!==index+1))
+    throw cycleConflict();
   const rows=await tx.$queryRaw<Array<Omit<Change,"type"> & ExchangeSource & ExchangeLedger & {type:Change["type"]|"resume_pickup";
-    valid:boolean;additional:string;refund:string;deposit:string;preauth:string;requestHash:string;request:object;
+    appliedSequence:number;valid:boolean;additional:string;refund:string;deposit:string;preauth:string;requestHash:string;request:object;
     service:unknown;unaffected:boolean|null;category:string|null;templates:unknown;approved:ApprovedHistory|null;
     exchangeEnd:string|null;beforeRent:number|null}>>(sql`
-    SELECT c.id AS "changeId",c.sequence,c.type,to_char(c."appliedAt",'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "appliedAt",
+    SELECT c.id AS "changeId",c.sequence,${appliedSequence} AS "appliedSequence",c.type,to_char(c."appliedAt",'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "appliedAt",
       c."additionalAmount"::text AS additional,c."refundAmount"::text AS refund,
       c."depositDelta"::text AS deposit,c."preAuthDelta"::text AS preauth,
       c.request->>'orderLineId' AS "lineId",c.request->>'allocationId' AS removed,
@@ -267,7 +278,7 @@ export async function cycleChangeFacts(tx:CycleTx,scope:CycleScope,agreement:Agr
   let serviceCredit=0;
   for (const row of rows.slice(0,50)) {
     const {changeId,sequence,type,appliedAt}=row;
-    if (!row.valid || sequence!==changes.length+resumedAt.length+1
+    if (!row.valid || row.appliedSequence!==preceding.length+changes.length+resumedAt.length+1
       || !["partial_line_cancel","service_cancel","post_pickup_exchange","resume_pickup"].includes(type)
       || !agreement.confirmedAt || !(Date.parse(appliedAt)>=agreement.confirmedAt.getTime() && Date.parse(appliedAt)<=at.getTime())) {
       changesComplete=false; continue;
@@ -359,7 +370,7 @@ function possession(source:Awaited<ReturnType<typeof cycleChangeFacts>>,state:Cy
 export async function cycleProgress(tx:CycleTx,scope:CycleScope,agreement:AgreementRow,state:CycleBilling,
   at:Date,financial:boolean):Promise<RentalCycleProgress> {
   agreement={...agreement,plan:state.effectivePlan};
-  const source=state.changeFacts ?? await cycleChangeFacts(tx,scope,agreement,state.unlinkedChange,at);
+  const source=state.changeFacts ?? await cycleChangeFacts(tx,scope,agreement,state.unlinkedChange,at,state.reschedules);
   const {facts,changesComplete,replacements,resumedAt}=source;
   const changes=financial?source.changes:source.changes.map(({amounts,exchangeAdjustment,...change})=>change);
   const now=at.toISOString();

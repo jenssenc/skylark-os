@@ -9,11 +9,11 @@ import { OrderMoney } from "./OrderDetailSummary";
 import { cycleCadences, cyclePricing, cycleRenewalStates } from "./cycle-messages";
 
 // 草稿只能在报价和起租两个期限之前办理。保留过时的方案供核对，不再沿它提交。
-export function cycleDeadline(plan: RentalCyclePlan) {
+export function cycleDeadline(plan: Pick<RentalCyclePlan, "expiresAt" | "startAt">) {
   return Math.min(Date.parse(plan.expiresAt), Date.parse(plan.startAt));
 }
 
-export function useCycleExpired(plan?: RentalCyclePlan) {
+export function useCycleExpired(plan?: Pick<RentalCyclePlan, "expiresAt" | "startAt">) {
   const deadline = plan && cycleDeadline(plan);
   const [, refresh] = useState(0);
   const expired = deadline !== undefined && !(deadline > Date.now());
@@ -116,7 +116,7 @@ export function CyclePlan({ plan }: { plan: RentalCyclePlan }) {
   </RecordDetailStack>;
 }
 
-function CyclePeriods({ title, plan }: { title: string; plan: Pick<RentalCyclePlan, "periods" | "timeZone" | "currency"> }) {
+export function CyclePeriods({ title, plan }: { title: string; plan: Pick<RentalCyclePlan, "periods" | "timeZone" | "currency"> }) {
   const { t, locale } = useLocale(), { compact, toggle } = useCompactList();
   const at = (value: string) => cycleTime(value, plan.timeZone, locale) ?? t("待核实");
   const money = (value: number) => Number.isFinite(value) ? <OrderMoney value={value} currency={plan.currency} /> : t("待核实");

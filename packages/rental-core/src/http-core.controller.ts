@@ -1,5 +1,6 @@
 /** 所选Rental的核心履约HTTP入口。原Guard/ALS形成可信身份，业务、事务和原收据由同一应用实例裁定。 */
 import { RENTAL_CARRIER_SHIPMENT_EVENT_TYPES } from "./contracts";
+import { feeReviewPricingBasis, originalPricingChanges } from "./postgres-order-pricing-source";
 import { prismaRuntime } from "@rental-os/platform-server/prisma-runtime";
 import type { SystemUserRow } from "@rental-os/platform-contracts";
 import { RENTAL_HTTP_CORE, RENTAL_HTTP_ALLOCATION, RENTAL_HTTP_BUSINESS, RENTAL_HTTP_ORDER_CONFIRMATION, RENTAL_HTTP_IDEMPOTENT, RENTAL_HTTP_REPORTS, RENTAL_HTTP_DATABASE, RENTAL_HTTP_SERVICE_CAPACITIES, RENTAL_HTTP_FUNDING, RENTAL_HTTP_DOCUMENTS, RENTAL_HTTP_OPERATION_LOGS, RENTAL_HTTP_CORPORATE_SETTLEMENT, RENTAL_HTTP_MEMBERSHIPS, RENTAL_HTTP_FAILURE_EVENTS, RENTAL_HTTP_EXCHANGE_PREVIEW, RENTAL_HTTP_EXCHANGE_INSPECTIONS, RENTAL_HTTP_EXCHANGE_INSPECTION_MEDIA, type RentalHttpApplications } from "./http-applications";
@@ -21,6 +22,7 @@ import type {
   RentalAvailabilityRequest,
   RentalMembershipSnapshot,
   RentalOrder,
+  RentalOrderFeeReviewPricingBasis,
   RentalServiceExecutionReceipt,
   SaveRentalAssetRequest,
   SaveRentalCouponTemplateRequest,
@@ -2713,16 +2715,19 @@ export class RentalCoreController {
     tx: Prisma.TransactionClient,
     partialReturnItems?: Array<{ allocationId: string; quantity: number }>,
     batchId?: string,
-    includeEarlyReturn = true
+    includeEarlyReturn = true,
+    creationReceipt?: RentalOrderFeeReviewPricingBasis["creationReceipt"]
   ) {
     const locked = await this.service.lockOrderForUpdate(tenantId, orderId, tx);
-    const quote = await this.business.loadQuote(tenantId, context, locked.quoteId, tx);
+    const pricing=await this.business.originalOrderPricing(tenantId,context,locked,tx);
+    const {quote,order:pricingOrder}=pricing;
     const dueAt = locked.fulfillmentMode === "carrier_shipping" ? rentalOrderDueAt(locked) : (locked.effectiveEndAt ?? locked.endAt);
     const effectiveExtensions = (await this.service.listOrderExtensions(tenantId, orderId, tx))
       .filter((row) => row.status === "effective");
     const extensions = effectiveExtensions.at(-1)?.pricingSnapshot;
     const hasExchange = locked.allocations.some(row => (row.status === "picked_up" || row.status === "locked") && row.metadata?.exchangeId);
-    const changes = includeEarlyReturn || hasExchange ? await this.service.listOrderChanges(tenantId, orderId, tx) : [];
+    const originalChanges = includeEarlyReturn || hasExchange ? await this.service.listOrderChanges(tenantId, orderId, tx) : [];
+    const changes=originalPricingChanges(originalChanges,pricing.basis);
     const quantityScope = partialReturnItems
       ? returnedQuantitiesOf(locked, partialReturnItems)
       : outstandingQuantitiesOf(locked);
@@ -2754,8 +2759,8 @@ export class RentalCoreController {
       if (bundleReview(actualReturnedAt)) return 0;
       if (!hasExchange) return this.business.calculateOverdueCharge(tenantId, context, quote, actualReturnedAt, dueAt,
         quantityScope, { ruleSnapshot: locked.ruleSnapshot });
-      const extendedSources = this.business.exchangeReturnPricingSources(tenantId, context, quote, locked, effectiveExtensions, changes, partialReturnItems);
-      const slices = returnPricingSlices(tenantId, this.service.resolveWorkspaceId(tenantId), quote, locked, changes, partialReturnItems, extendedSources);
+      const extendedSources = this.business.exchangeReturnPricingSources(tenantId, context, quote, pricingOrder, effectiveExtensions, changes, partialReturnItems);
+      const slices = returnPricingSlices(tenantId, this.service.resolveWorkspaceId(tenantId), quote, pricingOrder, changes, partialReturnItems, extendedSources);
       const amount = roundMoney(slices.reduce((sum, slice) => sum + this.business.calculateOverdueCharge(tenantId, context,
         slice.quote, actualReturnedAt, dueAt, slice.quantities,
         { ruleSnapshot: locked.ruleSnapshot, billedLinePricing: slice.billedLinePricing }), 0));
@@ -2812,6 +2817,9 @@ export class RentalCoreController {
         earlyReturn: undefined
       };
     }
+    const earlyReturn = includeEarlyReturn
+      ? this.business.calculateEarlyReturnRefund(tenantId, context, quote, dueAt, returnedAt, extensionRentalOf(pricingOrder, effectiveExtensions), extensions, { ...pricingOrder, changes }, effectiveExtensions)
+      : undefined;
     return {
       overdue: {
         // 归还计费的规则与费率取订单冻结快照（§4.2），而非报价缓存；缺字段时计算侧回落报价并告警一次。
@@ -2820,9 +2828,8 @@ export class RentalCoreController {
         review: bundleReview(returnedAt),
         batchId
       },
-      earlyReturn: includeEarlyReturn
-        ? this.business.calculateEarlyReturnRefund(tenantId, context, quote, dueAt, returnedAt, extensionRentalOf(locked, effectiveExtensions), extensions, { ...locked, changes }, effectiveExtensions)
-        : undefined
+      earlyReturn: earlyReturn ? { ...earlyReturn,
+        ...(earlyReturn.requiresReview && creationReceipt ? { pricingBasis: feeReviewPricingBasis(pricing, creationReceipt) } : {}) } : undefined
     };
   }
 
@@ -2896,6 +2903,16 @@ export class RentalCoreController {
       warehouseProof = await this.assertCarrierProofFiles(req, id, proofIds, ["return-evidence", "carrier-shipment-evidence"]);
     }
     const submissionBody = { ...body, attachments, ...(getRequestIdentity()?.staffApi ? { operator: req.user.displayName } : {}) };
+    const inspectionFallbackKey = `order.inspection:${id}:${stage ?? "unknown"}:${body.returnBatchNo ?? "whole"}`;
+    // 同一份原请求同时形成收据指纹与待审原件引用；returnedAt 不进入幂等请求。
+    const inspectionRequest = {
+      orderId: id, templateId: submissionBody.templateId, results: submissionBody.results,
+      returnItems: submissionBody.returnItems ?? [], returnBatchNo: submissionBody.returnBatchNo,
+      exceptions: submissionBody.exceptions ?? [],
+      // 照片/证据属于原请求事实，补证据不能误回放为同一次提交。
+      attachments: submissionBody.attachments ?? [],
+      handoverSignatureFileAssetId: submissionBody.handoverSignatureFileAssetId, carrierActualAt: submissionBody.carrierActualAt
+    };
     // 逾期费与提前归还退款都在事务内锁单之后重算（见 returnCharges）。这里只留下
     // 与订单当前事实无关的判定。
     if (stage === "pickup" && current.fulfillmentMode !== "carrier_shipping") await this.business.assertPickupOpenAt(tenantId, context, current.fulfillmentLocationId, returnedAt, current.fulfillmentMode);
@@ -2911,21 +2928,9 @@ export class RentalCoreController {
       // 不纳入订单当前状态（理由见执行器注释），也不纳入 returnedAt——
       // 那是服务端每次取的当前时间，纳入后每次重试都算出新键，幂等直接失效。
       // 分批归还按调用方给的批次号区分，整单归还固定用 "whole"。
-      fallbackKey: `order.inspection:${id}:${stage ?? "unknown"}:${body.returnBatchNo ?? "whole"}`,
+      fallbackKey: inspectionFallbackKey,
       // returnedAt 同样不能进指纹，否则重试必然被判为"同键不同内容"而 409。
-      request: {
-        orderId: id,
-        templateId: submissionBody.templateId,
-        results: submissionBody.results,
-        returnItems: submissionBody.returnItems ?? [],
-        returnBatchNo: submissionBody.returnBatchNo,
-        exceptions: submissionBody.exceptions ?? [],
-        // 检查照片/证据引用属于请求事实的一部分；必须进入幂等指纹，
-        // 否则同一批次先空提交、后补证据会被错误当作同一次请求回放。
-        attachments: submissionBody.attachments ?? [],
-        handoverSignatureFileAssetId: submissionBody.handoverSignatureFileAssetId,
-        carrierActualAt: submissionBody.carrierActualAt
-      },
+      request: inspectionRequest,
       orderId: id,
       run: async (tx) => {
         if (stage === "pickup") {
@@ -2952,7 +2957,8 @@ export class RentalCoreController {
               tx,
               partialReturn ? body.returnItems : undefined,
               partialReturn ? (body.returnBatchNo ?? inspectionKey ?? "inspection-return") : undefined,
-              !partialReturn
+              !partialReturn,
+              { action: "order.inspection", idempotencyKey: inspectionKey ?? inspectionFallbackKey, requestHash: requestFingerprint(inspectionRequest) }
             )
           : undefined;
         overdueAmount = charges?.overdue.amount ?? 0;
@@ -3042,6 +3048,7 @@ export class RentalCoreController {
     const context = (await this.context(tenantId));
     const current = await this.service.getOrder(tenantId, id);
     const handoverBatchId = idempotencyKeyOf(req) ?? `order.handover:${id}:${stage}`;
+    const handoverRequest = { orderId: id, stage, handoverSignatureFileAssetId: body.handoverSignatureFileAssetId };
     await this.assertStaffHandoverEvidence(req, current, stage, handoverBatchId, body.handoverSignatureFileAssetId);
     const returnedAt = new Date().toISOString();
     if (stage === "pickup") {
@@ -3059,7 +3066,7 @@ export class RentalCoreController {
       action: "order.handover",
       key: idempotencyKeyOf(req),
       fallbackKey: `order.handover:${id}:${stage}`,
-      request: { orderId: id, stage, handoverSignatureFileAssetId: body.handoverSignatureFileAssetId },
+      request: handoverRequest,
       orderId: id,
       run: async (tx) => {
         if (stage === "pickup") {
@@ -3073,7 +3080,8 @@ export class RentalCoreController {
             { skipRentalPayment: usesCredit }
           );
         }
-        const charges = stage === "return" ? await this.returnCharges(tenantId, context, id, returnedAt, tx) : undefined;
+        const charges = stage === "return" ? await this.returnCharges(tenantId, context, id, returnedAt, tx, undefined, undefined, true,
+          { action: "order.handover", idempotencyKey: handoverBatchId, requestHash: requestFingerprint(handoverRequest) }) : undefined;
         overdueAmount = charges?.overdue.amount ?? 0;
         const completed = await this.service.completeHandoverWithoutInspection(tenantId, id, stage, overdueAmount, tx, req.user.displayName, charges?.earlyReturn,
           charges?.overdue.review ? { ...charges.overdue.review, returnedAt: charges.overdue.returnedAt } : undefined);

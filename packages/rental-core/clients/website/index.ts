@@ -25,6 +25,7 @@ export type { ClientInspectionClaimMaterials } from "../../src/inspection-claim-
 export { cycleQuoteBreakdown } from "../cycle-pricing";
 export { cycleBalance, cycleCashLabel } from "../cycle-balance";
 export { cycleFulfillment, cycleRenewalEnd } from "../cycle-fulfillment";
+export { currentCycleReschedule, cycleRescheduleProposalId } from "../cycle-reschedule";
 export type * from "../../src/recurring-rental";
 export { createRentalWebsiteSessionClient, type RentalWebsiteSessionRequest } from "./session";
 export { createRentalWebsiteAuthClient, createRentalWebsiteAccountClient } from "./auth";

@@ -53,6 +53,32 @@ function cyclePricingBasis(quote: RentalQuoteSnapshotV1, basis: OrderRentBasis):
 export async function cycleQuote(sources: CycleSources, tx: CycleTx, {tenantId,workspaceId}: CycleScope,
   terms: RentalCycleTerms, current: boolean, frozen?: RentalCyclePlan) {
   const quote = await sources.foundation.businessFacts.findQuote(tenantId,terms.quoteId,tx);
+  const evidence = frozenCycleQuote({tenantId,workspaceId},terms,quote,frozen);
+  if (current) {
+    const member=quote!.membershipSnapshot;
+    if (member?.enterpriseContractAndPayer) {
+      const policies=sources.customers.enterprisePolicies;
+      policies.assertSameBasis(member.enterpriseBasis!,await policies.revalidateQuote(tenantId,workspaceId,quote!,tx));
+      await policies.assertQuoteAmount(tenantId,member.corporateCustomerId!,member.corporateMembershipId!,quote!,tx);
+    }
+    const [valid] = await tx.$queryRaw<{ id: string }[]>(sql`SELECT q.id FROM rental_quotes q JOIN rental_tenant_business_settings b
+      ON b."tenantId"=q."tenantId" AND b."workspaceId"=q."workspaceId"
+      WHERE q."tenantId"=${tenantId} AND q."workspaceId"=${workspaceId} AND q.id=${quote!.id}
+        AND jsonb_typeof(b.settings->'calendar')='object'
+        AND COALESCE(b.settings#>>'{calendar,timeZone}',${DEFAULT_BUSINESS_TIME_ZONE})=${evidence.plan.timeZone} AND NOT q."legacyDepositUnverified"
+        AND q."consumedAt" IS NULL AND q."consumedOrderId" IS NULL AND q."expiresAt">(clock_timestamp() AT TIME ZONE 'UTC')
+        AND NOT EXISTS (SELECT 1 FROM rental_waitlist_selections s WHERE s."tenantId"=q."tenantId"
+          AND s."workspaceId"=q."workspaceId" AND s."quoteId"=q.id)
+        AND NOT EXISTS (SELECT 1 FROM rental_orders o WHERE o."tenantId"=q."tenantId" AND o."workspaceId"=q."workspaceId" AND o."quoteId"=q.id)`);
+    if (!valid || evidence.consumedAt || evidence.consumedOrderId || Date.parse(evidence.plan.startAt) <= (await cycleClock(tx)).getTime())
+      throw new ConflictException("须使用当前时区、未过期、未占用且保障明确的正式报价");
+  }
+  return evidence;
+}
+
+/** 原报价/改期计价共用同一冻结原件校验；不授予当前报价、订单或经营范围权限。 */
+export function frozenCycleQuote({tenantId,workspaceId}:CycleScope,terms:RentalCycleTerms,
+  quote:RentalQuoteSnapshotV1|undefined,frozen?:RentalCyclePlan) {
   if (!quote || quote.tenantId !== tenantId || quote.id !== terms.quoteId || !quote.sourceSnapshot
     || quote.sourceSnapshot.workspaceId !== workspaceId) throw new NotFoundException("未找到当前经营空间的原报价");
   assertQuoteReadAccess(quote);
@@ -72,11 +98,6 @@ export async function cycleQuote(sources: CycleSources, tx: CycleTx, {tenantId,w
       || !member.corporateCustomerName?.trim() || !basis || basis.approvalMode!=="without_per_order" || basis.employeeRevision<1
       || !basis.noticeVersion || identity.enterpriseDisclosure?.acknowledged!==true || identity.enterpriseDisclosure.noticeVersion!==basis.noticeVersion)
       throw new ForbiddenException("企业周期协议须使用本人已告知、明确免逐单审批的企业付款报价");
-    if (current) {
-      const policies=sources.customers.enterprisePolicies;
-      policies.assertSameBasis(basis,await policies.revalidateQuote(tenantId,workspaceId,quote,tx));
-      await policies.assertQuoteAmount(tenantId,member.corporateCustomerId,member.corporateMembershipId,quote,tx);
-    }
     enterprisePayer={name:member.corporateCustomerName,noticeVersion:basis.noticeVersion};
   }
   if (!pricingContext?.timeZone || !quote.currency || !Number.isFinite(Date.parse(request.startAt))
@@ -90,19 +111,6 @@ export async function cycleQuote(sources: CycleSources, tx: CycleTx, {tenantId,w
     ...(request.services ?? []).map(s => s.serviceLocationId), ...(quote.serviceSnapshots ?? []).map(s => s.serviceLocationId)]
     .filter((id): id is string => id !== undefined))].sort();
   if (!places.length || places.some(id => !cycleId.safeParse(id).success)) throw new ConflictException("原报价地点依据缺失");
-  if (current) {
-    const [valid] = await tx.$queryRaw<{ id: string }[]>(sql`SELECT q.id FROM rental_quotes q JOIN rental_tenant_business_settings b
-      ON b."tenantId"=q."tenantId" AND b."workspaceId"=q."workspaceId"
-      WHERE q."tenantId"=${tenantId} AND q."workspaceId"=${workspaceId} AND q.id=${quote.id}
-        AND jsonb_typeof(b.settings->'calendar')='object'
-        AND COALESCE(b.settings#>>'{calendar,timeZone}',${DEFAULT_BUSINESS_TIME_ZONE})=${timeZone} AND NOT q."legacyDepositUnverified"
-        AND q."consumedAt" IS NULL AND q."consumedOrderId" IS NULL AND q."expiresAt">(clock_timestamp() AT TIME ZONE 'UTC')
-        AND NOT EXISTS (SELECT 1 FROM rental_waitlist_selections s WHERE s."tenantId"=q."tenantId"
-          AND s."workspaceId"=q."workspaceId" AND s."quoteId"=q.id)
-        AND NOT EXISTS (SELECT 1 FROM rental_orders o WHERE o."tenantId"=q."tenantId" AND o."workspaceId"=q."workspaceId" AND o."quoteId"=q.id)`);
-    if (!valid || consumedAt || consumedOrderId || Date.parse(startAt) <= (await cycleClock(tx)).getTime())
-      throw new ConflictException("须使用当前时区、未过期、未占用且保障明确的正式报价");
-  }
   const basis = originalRentBasis(workspaceId,{ orderId: "", quoteId: quote.id, quoteNo: quote.quoteNo,
     currency: quote.currency, orderUpdatedAt: quote.createdAt }, { rentalAmount: quote.rentalAmount,
     discountAmount: quote.discountAmount, couponAmount: quote.couponAmount, lines: request.lines, charges: quote.chargeLines,

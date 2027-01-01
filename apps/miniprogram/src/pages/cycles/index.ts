@@ -1,6 +1,6 @@
 /** 本人周期协议只在当前服务读取。确认前重读原版本，切店与旧回包立即失效。 */
 import type { RentalCycleAgreement, RentalCycleReceipt, RentalCycleRenewalPreview } from "@rental-os/rental-core/clients/miniprogram";
-import { cycleRenewalEnd as renewalEnd } from "@rental-os/rental-core/clients/miniprogram";
+import { cycleRenewalEnd as renewalEnd, currentCycleReschedule } from "@rental-os/rental-core/clients/miniprogram";
 import { captureCycle, cycleId, cycles } from "../../api/cycles";
 import { serverNow } from "../../core/clock";
 import { ensureServiceForOrder, resolveOrderService, verifyOrderService } from "../../core/flow";
@@ -9,7 +9,7 @@ import { currentService, currentSession, principalVersion, sessionEvents } from 
 import { themeBehavior } from "../../core/theme-behavior";
 import { buildUrl, confirmDialog, navigate, requireSignIn, ROUTES } from "../../core/ui";
 import { splitInstant, zonedToInstant, zoneSupported } from "../../core/time";
-import { cycleAt, cycleMoney, cycleStatuses, presentCycle, presentRenewal } from "./presentation";
+import { cycleAt, cycleMoney, cycleStatuses, presentCycle, presentRenewal, presentReschedule } from "./presentation";
 
 async function readPreview(view: RentalCycleAgreement, newEndAt: string) {
   const { agreementId, revision, planHash } = view;
@@ -27,6 +27,7 @@ async function readPreview(view: RentalCycleAgreement, newEndAt: string) {
 const initial = () => ({ loading: false, busy: false, error: "", pending: "", pendingAgreement: "", switchTo: "", serviceName: "",
   directory: false, canRenew: false, renewalNote: "", renewalDate: "", renewalTime: "", renewalStart: "", currentEnd: "",
   offer: null as ReturnType<typeof presentRenewal> | null, requiresPayment: false,
+  reschedule: null as ReturnType<typeof presentReschedule> | null, canReschedule: false, rescheduleNote: "",
   rows: [] as Array<{ id: string; title: string; text: string }>, detail: null as ReturnType<typeof presentCycle> | null,
   page: 1, pages: 0, orderId: "", canConfirm: false, confirmExpired: false, wholePeriod: false, accepted: false, acceptedWhole: false, acceptedEnterprise: false });
 
@@ -108,15 +109,18 @@ Page({
     if (this.timer) clearTimeout(this.timer);
     const original = this.original, generation = this.generation;
     if (!original) return;
-    const end = renewalEnd(original), zone = original.plan.timeZone;
-    const deadline = end ? Date.parse(end) : Math.min(Date.parse(original.plan.expiresAt), Date.parse(original.plan.startAt));
+    const end = renewalEnd(original), zone = original.plan.timeZone, proposal = currentCycleReschedule(original, serverNow());
+    const deadline = original.rescheduleProposal ? proposal ? Date.parse(proposal.preview.expiresAt) : NaN
+      : end ? Date.parse(end) : Math.min(Date.parse(original.plan.expiresAt), Date.parse(original.plan.startAt));
     const remaining = deadline ? deadline - serverNow() : NaN;
     const canConfirm = original?.status === "draft" && !original.orderId && remaining > 0;
     const canRenew = !!end && remaining > 0 && zoneSupported(zone);
     this.setData({ canConfirm, confirmExpired: original.status === "draft" && !original.orderId && !(remaining > 0), canRenew,
+      canReschedule: !!proposal && remaining > 0, reschedule: proposal ? presentReschedule(proposal.preview, zone) : null,
+      rescheduleNote: original.rescheduleProposal && !proposal ? "改期提案已过期或原件待核，请联系门店重读，不可按旧排期确认。" : "",
       currentEnd: end ? cycleAt(end, zone) + " · " + zone : "", renewalStart: end && canRenew ? splitInstant(end, zone).date : "",
       renewalNote: !end || canRenew ? "" : remaining > 0 ? "设备无法核实营业时区，请使用官网办理。" : "续约办理时点已过，请核对原订单。" });
-    if (canConfirm || canRenew) this.timer = setTimeout(() => {
+    if (canConfirm || canRenew || proposal) this.timer = setTimeout(() => {
       if (!this.current(generation) || this.original !== original) return;
       if (serverNow() >= deadline) this.clearPreview();
       this.deadline();
@@ -124,7 +128,7 @@ Page({
   },
   clearPreview() {
     this.preview = undefined;
-    this.setData({ offer: null, requiresPayment: false, accepted: false, acceptedWhole: false });
+    this.setData({ offer: null, requiresPayment: false, accepted: false, acceptedWhole: false, acceptedEnterprise: false });
   },
   onTime(event: WechatMiniprogram.PickerChange) {
     if (!this.current(this.generation) || this.data.busy || this.data.pending || !this.data.canRenew) return;
@@ -189,6 +193,36 @@ Page({
       if (this.current(generation)) this.retained();
     }
     finally { if (this.current(generation)) this.setData({ busy: false }); }
+  },
+  async onReschedule() {
+    const original = this.original, owner = this.owner, generation = this.generation;
+    const proposal = original && currentCycleReschedule(original, serverNow());
+    if (!original || !owner || !proposal || !this.current(generation) || !this.data.canReschedule
+      || this.data.busy || this.data.pending || !this.data.accepted || this.data.wholePeriod && !this.data.acceptedWhole
+      || original.plan.enterprisePayer && !this.data.acceptedEnterprise) return;
+    const live = () => this.current(generation) && this.original === original;
+    this.setData({ busy: true, error: "" });
+    try {
+      const approved = await confirmDialog({ title: "接受本次周期改期？", content: this.data.reschedule!.facts + "\n" + original.plan.timeZone, confirmText: "确认改期" });
+      if (!approved || !live() || !this.data.accepted || this.data.wholePeriod && !this.data.acceptedWhole
+        || original.plan.enterprisePayer && !this.data.acceptedEnterprise) return;
+      const latest = await cycles.detail(original.agreementId);
+      if (!live()) return;
+      const current = currentCycleReschedule(latest, serverNow());
+      if (latest.agreementId !== original.agreementId || latest.revision !== original.revision || latest.planHash !== original.planHash
+        || latest.orderId !== original.orderId || JSON.stringify(latest.plan) !== JSON.stringify(original.plan)
+        || !current || JSON.stringify(current) !== JSON.stringify(proposal)) {
+        this.original = undefined; this.setData({ detail: null, reschedule: null, canReschedule: false, canRenew: false, canConfirm: false });
+        this.clearPreview(); throw new Error("改期提案、版本或截止已变化，请重新读取后确认。");
+      }
+      const result = await owner.run(live, { view: original, wholePeriod: this.data.acceptedWhole,
+        enterpriseAccepted: this.data.acceptedEnterprise, reschedule: proposal });
+      if (live()) this.complete(result);
+    } catch (error) {
+      if (!this.current(generation)) return;
+      this.clearPreview(); this.fail(error);
+      if (this.current(generation)) this.retained();
+    } finally { if (this.current(generation)) this.setData({ busy: false }); }
   },
   async onOriginal() {
     const owner = this.owner, generation = this.generation, expected = this.data.pending;

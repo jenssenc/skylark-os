@@ -6102,6 +6102,21 @@ export interface RentalReservation {
   createdAt: string;
 }
 
+/** 待审退款的已核计价原件；收据身份只由创建该待办的服务端原动作冻结。 */
+export interface RentalOrderFeeReviewPricingBasis {
+  version: 1;
+  orderId: string;
+  originalQuoteId: string;
+  quoteId: string;
+  quoteHash: string;
+  reschedulePricingBasis?: RentalOrderReschedulePricingBasis;
+  creationReceipt: {
+    action: "order.inspection" | "order.handover" | "order.change.post-pickup-exchange";
+    idempotencyKey: string;
+    requestHash: string;
+  };
+}
+
 /**
  * 费用审核单（需求 4.6.10 的人工催收、4.6.8 的人工审核退款）。
  *
@@ -6127,6 +6142,8 @@ export interface RentalOrderFeeReview {
   suggestedAmount: number | null;
   /** 金额待核定时服务端冻结的上限：退款为最大核减额，套装逾期为原规则费用上限；缺失不可批准。 */
   maximumAmount?: number;
+  /** 提前归还/换货退款创建时冻结；旧缺件仍可驳回，不得批准或按今天的价格补算。 */
+  pricingBasis?: RentalOrderFeeReviewPricingBasis;
   /** 逐条依据：应归还/实际归还时间、规则模式与金额构成。客服据此向客户解释。 */
   basis: string[];
   status: "pending" | "approved" | "rejected";
@@ -6856,6 +6873,8 @@ export interface RentalOrderExtensionRequest {
  * 用 `Partial` 表达会让调用方分不清"这个字段现在没有"和"这个字段永远没有"。
  */
 export interface RentalOrderExtensionPreview {
+  /** 服务端原件解析所得；不能由请求体授予改期后计价权限。 */
+  reschedulePricingBasis?: RentalOrderReschedulePricingBasis;
   executionBasis?: RentalOrderActionExecutionBasis;
   pricingSnapshot?: RentalExtensionPricingSnapshot;
   orderId: string;
@@ -6903,7 +6922,19 @@ export interface RentalIncrementalPricingSnapshot {
     billedHours: number; selectedUnitAmount: number }>;
 }
 
+export interface RentalOrderReschedulePricingBasis {
+  version: 1;
+  agreementId: string;
+  originalQuoteId: string;
+  quoteId: string;
+  appliedRevision: number;
+  planHash: string;
+  sourceHash: string;
+  changeIds: string[];
+}
+
 export interface RentalOrderActionExecutionBasis {
+  reschedulePricingBasis?: RentalOrderReschedulePricingBasis;
   incrementalPricing?: RentalIncrementalPricingSnapshot;
   pricingMode: "incremental" | "original_total";
   policySource: "current_workspace" | "original_quote";
@@ -6971,6 +7002,7 @@ export interface RentalOrderExchangePricingSegment {
 
 /** Server-created replacement-goods evidence; never supplied by an exchange request. */
 export interface RentalOrderExchangeExecutionBasis {
+  reschedulePricingBasis?: RentalOrderReschedulePricingBasis;
   categoryCode: RentalCategoryCode;
   categoryVersionId?: string;
   adoptionRevision?: number;

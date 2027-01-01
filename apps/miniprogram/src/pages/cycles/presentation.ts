@@ -1,5 +1,5 @@
 /** 周期方案和账单的只读展示，不汇总、不补算原金额。 */
-import type { RentalCycleAgreement, RentalCyclePeriod, RentalCycleRenewalPreview } from "@rental-os/rental-core/clients/miniprogram";
+import type { RentalCycleAgreement, RentalCyclePeriod, RentalCycleRenewalPreview, RentalCycleReschedulePreview } from "@rental-os/rental-core/clients/miniprogram";
 import { cycleBalanceText, cycleCashLabel, cycleFulfillment, cycleQuoteText } from "@rental-os/rental-core/clients/miniprogram";
 import { formatMoney } from "../../core/money";
 import { formatBusinessDateTime, zoneSupported } from "../../core/time";
@@ -27,6 +27,15 @@ export function presentRenewal(row: RentalCycleRenewalPreview, zone: string) {
   return { facts: ["原到期 " + cycleAt(row.originalEndAt, zone), "申请续至 " + cycleAt(row.newEndAt, zone),
     "续约租金 " + money(row.rentalAmount), "续约申请金额 " + money(row.payableAmount), "增加押金 " + money(row.depositDelta),
     "增加预授权 " + money(row.preAuthDelta)].join("\n"), periods: periods(row.periods, row.currency, zone) };
+}
+export function presentReschedule(row: RentalCycleReschedulePreview, zone: string) {
+  const money = (value: unknown) => cycleMoney(value, row.currency);
+  return { facts: ["原订单 " + row.orderId, "本次报价 " + row.quoteId,
+    "原区间 " + cycleAt(row.originalStartAt, zone) + " 至 " + cycleAt(row.originalEndAt, zone),
+    "新领取 " + cycleAt(row.startAt, zone), "新归还 " + cycleAt(row.endAt, zone),
+    "本次确认截止 " + cycleAt(row.expiresAt, zone), "改后应付 " + money(row.payableAmount),
+    "待补收差额 " + money(row.additionalAmount), "待核退差额 " + money(row.refundReviewAmount),
+    "差额不是到账或退款凭证；确认时仍须复核库存。"].join("\n"), periods: periods(row.periods, row.currency, zone) };
 }
 export function presentCycle(view: RentalCycleAgreement) {
   const { plan } = view, money = (value: unknown) => cycleMoney(value, view.currency);

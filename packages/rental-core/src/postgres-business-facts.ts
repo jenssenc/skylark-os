@@ -4,6 +4,7 @@ import { matchesRentalCategoryCode, rentalCategoryStorageCode } from "./category
 import { verifyWaitConsumption } from "./postgres-waitlist-order";
 import { waitClock, waitDispatchEvidence, waitNoticeSource, waitReceiptQueryable } from "./postgres-waitlist";
 import { postgresUtc } from "./postgres-utc";
+import { rentalQuoteSnapshot } from "./postgres-quote-snapshot";
 import { validateNewQuoteCapabilitySnapshot, validateQuotedCapabilityRequirements } from "./postgres-quote-capabilities";
 import { ConflictException, ForbiddenException, NotFoundException, ServiceUnavailableException } from "@nestjs/common";
 import type { Prisma, $Enums } from "@prisma/client";
@@ -1556,56 +1557,7 @@ export class RentalBusinessFactRepository<TTransaction extends RentalBusinessFac
   /* ---------- 行 → 领域对象 ---------- */
 
   private toQuote(row: Prisma.RentalQuoteGetPayload<object>): RentalQuoteSnapshotV1 {
-    return {
-      id: row.id,
-      tenantId: row.tenantId,
-      quoteNo: row.quoteNo,
-      categoryCode: lower<RentalCategoryCode>(row.categoryCode),
-      categoryVersionId: row.categoryVersionId ?? undefined,
-      sourceSnapshot: row.sourceSnapshot === null ? undefined : row.sourceSnapshot as unknown as RentalQuoteSnapshotV1['sourceSnapshot'],
-      inventoryBasis: row.inventoryBasis == null ? undefined : row.inventoryBasis as unknown as RentalQuoteSnapshotV1['inventoryBasis'],
-      deliveryAddressSnapshot: row.deliveryAddressSnapshot === null ? undefined : row.deliveryAddressSnapshot as unknown as RentalQuoteSnapshotV1['deliveryAddressSnapshot'],
-      rentalLineAmounts: row.rentalLineAmounts === null ? undefined : row.rentalLineAmounts as unknown as RentalQuoteSnapshotV1['rentalLineAmounts'],
-      inspectionTemplateSnapshots: row.inspectionTemplateSnapshots === null ? undefined : row.inspectionTemplateSnapshots as unknown as RentalQuoteSnapshotV1["inspectionTemplateSnapshots"],
-      request: row.request as unknown as RentalQuoteRequest,
-      membershipSnapshot: (row.membershipSnapshot ?? undefined) as unknown as RentalQuoteSnapshotV1["membershipSnapshot"],
-      membershipBenefitEvaluations: (row.membershipBenefitEvaluations ?? undefined) as unknown as RentalQuoteSnapshotV1["membershipBenefitEvaluations"],
-      chargeLines: (row.chargeLines ?? []) as unknown as RentalQuoteChargeLine[],
-      rentalAmount: num(row.rentalAmount),
-      discountAmount: num(row.discountAmount),
-      couponAmount: num(row.couponAmount),
-      serviceAmount: num(row.serviceAmount),
-      fulfillmentAmount: num(row.fulfillmentAmount),
-      rateSnapshot: (row.rateSnapshot ?? []) as unknown as RentalQuoteSnapshotV1["rateSnapshot"],
-      calendarSnapshot: (row.calendarSnapshot ?? []) as unknown as RentalQuoteSnapshotV1["calendarSnapshot"],
-      pricingContext: row.pricingContext ? row.pricingContext as unknown as RentalQuoteSnapshotV1["pricingContext"] : undefined,
-      calendarWarnings: (row.calendarWarnings ?? []) as unknown as RentalQuoteSnapshotV1["calendarWarnings"],
-      preAuthAmount: num(row.preAuthAmount),
-      receivableAmount: num(row.receivableAmount),
-      taxRate: num(row.taxRate),
-      taxAmount: num(row.taxAmount),
-      currency: row.currency as RentalQuoteSnapshotV1["currency"],
-      depositAmount: num(row.depositAmount),
-      payableAmount: num(row.payableAmount),
-      pricingPlanVersion: row.pricingPlanVersion,
-      priceVersionId: row.priceVersionId ?? undefined,
-      priceVersion: row.priceVersion ?? undefined,
-      ruleVersion: row.ruleVersion,
-      ruleSnapshot: row.ruleSnapshot as unknown as RentalRuleConfig,
-      calendarVersion: row.calendarVersion ?? undefined,
-      appliedDiscountPlanIds: (row.appliedDiscountPlanIds ?? []) as string[],
-      discountEvaluations: (row.discountEvaluations ?? []) as unknown as RentalQuoteSnapshotV1["discountEvaluations"],
-      serviceSnapshots: (row.serviceSnapshots ?? []) as unknown as RentalQuoteSnapshotV1["serviceSnapshots"],
-      couponEvaluation: (row.couponEvaluation ?? undefined) as unknown as RentalQuoteSnapshotV1["couponEvaluation"],
-      capabilitySnapshot: (row.capabilitySnapshot ?? undefined) as unknown as RentalQuoteSnapshotV1["capabilitySnapshot"],
-      capabilityRequirementsSnapshot: (row.capabilityRequirementsSnapshot ?? undefined) as unknown as RentalQuoteSnapshotV1["capabilityRequirementsSnapshot"],
-      capabilityDecisions: (row.capabilityDecisions ?? undefined) as unknown as RentalQuoteSnapshotV1["capabilityDecisions"],
-      customerCouponId: row.customerCouponId ?? undefined,
-      expiresAt: iso(row.expiresAt),
-      createdAt: iso(row.createdAt),
-      consumedAt: optionalIso(row.consumedAt),
-      consumedOrderId: row.consumedOrderId ?? undefined
-    };
+    return rentalQuoteSnapshot(row);
   }
 
   private toCoupon(row: Prisma.RentalCustomerCouponGetPayload<object>): RentalCustomerCoupon {
