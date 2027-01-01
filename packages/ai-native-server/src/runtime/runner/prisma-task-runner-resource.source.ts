@@ -6,7 +6,7 @@ import { taskStepChargesValid, isTaskModelCountCharge, reconcileTaskModelCountCh
 import type { AiTaskExecutionScopeSource } from './task-execution-budget.repository';
 import type { AiTaskRunnerLease, AiTaskRunnerStepRef, AiTaskRunnerResourceTicket } from '@rental-os/platform-server/ai-runtime';
 import type { AiTaskRunnerResourceEvidenceSource } from './persistent-task-runner-resource-gate';
-import type { TaskRunPlanRepository } from './task-run-plan.repository';
+import { consumeOriginalTaskRunPlanObservation, type TaskRunPlanRepository } from './task-run-plan.repository';
 import { PrismaTaskResourceRecoverySource } from './prisma-task-resource-recovery.source';
 import { savedPlanResourcePolicy } from './persisted-plan-resource-policy.source';
 
@@ -29,15 +29,18 @@ const uuid = (hash: string) => `${hash.slice(0, 8)}-${hash.slice(8, 12)}-4${hash
  */
 export class PrismaTaskRunnerResourceSource implements AiTaskRunnerResourceEvidenceSource {
   private readonly recovery: PrismaTaskResourceRecoverySource;
+  private readonly workPlan?: ReturnType<typeof consumeOriginalTaskRunPlanObservation>;
   constructor(private readonly db: Pick<PrismaClient, 'aiTask' | 'aiRun' | 'aiStep' | 'aiTaskExecutionCharge' | 'aiTaskExecutionBudget' | 'aiGatewayInvocation'>,
     private readonly scopes: AiTaskExecutionScopeSource, private readonly plans: Pick<TaskRunPlanRepository, 'resolve' | 'resourceOrigin'>,
     private readonly catalog: AiTaskToolResourceCatalog, private readonly clock: () => Date = () => new Date(),
     private readonly invocations?: AiTaskModelInvocationPreparation, originalSettlement = false,
     /** Only the strict factory supplies its original plan participant. A legacy
      * plans object with a same-named method does not opt into Native reads. */
-    private readonly readObservation?: TaskRunPlanRepository['withRunObservation']) {
+    private readonly readObservation?: TaskRunPlanRepository['withRunObservation'], planObservation?: object) {
     if (typeof plans?.resolve !== 'function' || typeof plans.resourceOrigin !== 'function' || typeof catalog?.resolve !== 'function'
-      || readObservation && (!originalSettlement || typeof readObservation !== 'function')) throw fail();
+      || readObservation && (!originalSettlement || typeof readObservation !== 'function')
+      || planObservation && !readObservation) throw fail();
+    if (planObservation) this.workPlan = consumeOriginalTaskRunPlanObservation(planObservation, plans);
     this.originalAccess = originalSettlement ? 'settle' : 'write';
     this.recovery = new PrismaTaskResourceRecoverySource(db, scopes, clock, this.originalAccess);
   }
@@ -57,9 +60,16 @@ export class PrismaTaskRunnerResourceSource implements AiTaskRunnerResourceEvide
     const db = native ?? this.db, access = structuredClone(await this.scopes.resolve(lease.taskId, lease, 'write', native));
     const task = await db.aiTask.findFirst({ where: { AND: [access.taskWhere, { scopeId: access.scopeId }] } });
     if (!task || task.id !== lease.taskId || task.scopeId !== access.scopeId || task.cancelRequestedAt !== null) throw fail();
-    const plan = structuredClone(await this.plans.resolve({ taskId: task.id, revision: task.revision,
-      status: task.status.toLowerCase() as AiTaskStatusDraft, cancelRequestedAt: null }, lease, false, false, native));
-    const origin = structuredClone(await this.plans.resourceOrigin(plan, lease, false, native));
+    const metadata = { taskId: task.id, revision: task.revision,
+      status: task.status.toLowerCase() as AiTaskStatusDraft, cancelRequestedAt: null };
+    if (this.workPlan && !native) throw new AiTaskExecutionBudgetError('AI_ACCESS_DENIED');
+    // The original participant reads this plan and its immutable origin together,
+    // with full current authorization and Run fences on both sides. No result
+    // survives this read; catalogue callbacks remain outside its Native.
+    const grouped = this.workPlan && native ? await this.workPlan(lease, native, metadata) : undefined;
+    if (grouped && grouped.scopeId !== access.scopeId) throw new AiTaskExecutionBudgetError('AI_ACCESS_DENIED');
+    const plan = structuredClone(grouped?.plan ?? await this.plans.resolve(metadata, lease, false, false, native));
+    const origin = structuredClone(grouped?.origin ?? await this.plans.resourceOrigin(plan, lease, false, native));
     if (plan.taskId !== lease.taskId || plan.runId !== lease.runId || origin.taskId !== lease.taskId
       || Object.entries(origin.limits).some(([name, ceiling]) => plan.limits[name as keyof typeof plan.limits] > ceiling)) throw fail();
     const policy = savedPlanResourcePolicy(lease.taskId, origin);
