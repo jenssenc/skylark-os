@@ -36,7 +36,7 @@ type Row = Omit<Slot, "envelopeHash" | "interrupted"> & {
 };
 type Page = { mandateId: string; revision: number; policyRevision: number; policyHash: string; timeZone: string;
   periods: Window[]; observedAt: string; sourceComplete: boolean; counts: (number | null)[]; rows: Row[]; next?: string };
-type OriginalResult = { mandateId: string; revision: number; policyRevision: number; policyHash: string;
+type OriginalResult = { mandateId: string; revision: number; originalMandateRevision: number | null; policyRevision: number; policyHash: string;
   eventKey: string; occurredAt: string | null; observedAt: string;
   observation: "not_observed" | "unknown" | "blocked_self_trigger" | "coalesced" | "located"; run?: Row["run"] };
 export interface DelegatedJobHistory {
@@ -293,7 +293,7 @@ async function receiptsIn(tx: Tx, ports: Ports, history: DelegatedJobHistory, ac
 
 async function runIn(tx: Tx, ports: Ports, history: DelegatedJobHistory, actor: Actor, m: Mandate,
   record: NonNullable<Awaited<ReturnType<typeof readDelegationWakeupOn>>>, signal: AbortSignal,
-  runReads: RunRead[], slot?: Slot): Promise<Row["run"]> {
+  runReads: RunRead[], slot?: Slot): Promise<{ mandateRevision: number; run: NonNullable<Row["run"]> } | undefined> {
   if (!record.occurredAt) return;
   // 原桥本来就拥有事务入口；这里给它当前的同一 Native，不能在持有委托头锁时另起根事务。
   const bridge = createDelegatedRunHost({ ...ports, store: { ...ports.store, withTransaction: work => work(tx) } });
@@ -334,10 +334,11 @@ async function runIn(tx: Tx, ports: Ports, history: DelegatedJobHistory, actor: 
   const read = structuredClone({ actor, record, taskId, runId });
   if (await ports.canReadRunIn(tx, structuredClone(read)) !== true) throw unavailable();
   runReads.push(read);
-  return { taskId, runId, taskStatus: task.status, runStatus: run.status,
+  // 当前委托头可因暂停或撤销前进；原受理修订只取已与冻结输入核同的 Task 原值。
+  return { mandateRevision: task.policyRevision, run: { taskId, runId, taskStatus: task.status, runStatus: run.status,
     createdAt: task.createdAt.toISOString(), startedAt: run.startedAt?.toISOString() ?? null, endedAt: run.endedAt?.toISOString() ?? null,
     startedWithinWindow: run.startedAt && slot?.deadline ? run.startedAt.getTime() < Date.parse(slot.deadline) : null,
-    admissionPeriod, unsettled, ...original };
+    admissionPeriod, unsettled, ...original } };
 }
 
 async function rowIn(tx: Tx, ports: Ports, history: DelegatedJobHistory, actor: Actor, m: Mandate,
@@ -352,8 +353,8 @@ async function rowIn(tx: Tx, ports: Ports, history: DelegatedJobHistory, actor: 
   const unknown: Row = { ...base, observation: "unknown" };
   if (!slot.revision || !slot.deadline || Date.parse(record.occurredAt ?? "") !== Date.parse(slot.at)) return unknown;
   if (record.status === "blocked_self_trigger" || record.status === "coalesced") return { ...base, observation: record.status };
-  const run = await runIn(tx, ports, history, actor, m, record, signal, runReads, slot);
-  return run ? { ...base, observation: "located", run } : unknown;
+  const original = await runIn(tx, ports, history, actor, m, record, signal, runReads, slot);
+  return original ? { ...base, observation: "located", run: original.run } : unknown;
 }
 
 export function bindJobHistory(history: DelegatedJobHistory, host: {
@@ -415,12 +416,13 @@ export function bindJobHistory(history: DelegatedJobHistory, host: {
     return read(mandateId, signal, async (tx, ports, actor, m, now, runReads): Promise<OriginalResult> => {
       // 原输入已由原桥核绑定；这里不要求当前事件仍在列表内，也不重建当时的新办授权。
       const record = await readDelegationWakeupOn(tx, m, eventKey);
-      const result = { mandateId, revision: m.revision, policyRevision: m.policy!.revision, policyHash: m.policy!.sourceHash,
+      const result = { mandateId, revision: m.revision, originalMandateRevision: null, policyRevision: m.policy!.revision, policyHash: m.policy!.sourceHash,
         eventKey, occurredAt: record?.occurredAt ?? null, observedAt: now.toISOString() };
       if (!record) return { ...result, observation: "not_observed" };
       if (record.status === "blocked_self_trigger" || record.status === "coalesced") return { ...result, observation: record.status };
-      const run = await runIn(tx, ports, history, actor, m, record, signal, runReads);
-      return run ? { ...result, observation: "located", run } : { ...result, observation: "unknown" };
+      const original = await runIn(tx, ports, history, actor, m, record, signal, runReads);
+      return original ? { ...result, originalMandateRevision: original.mandateRevision, observation: "located", run: original.run }
+        : { ...result, observation: "unknown" };
     });
   });
 }
