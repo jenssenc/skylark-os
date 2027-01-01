@@ -1,16 +1,17 @@
-/** 选装双角色任务的显式创建及原号/原 Task 读取。目录只约束新建，
- * 历史读取沿当前独立读权；不派发岗位、不调用快查补成果或重发未知创建。 */
+/** 选装双角色任务的显式创建、原号读取与原围栏控制。目录只约束新建，
+ * 历史读取沿当前独立读权；不自行派发岗位、调用快查补成果或重发未知操作。 */
 import { useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { CORE_AI_MEMBER_COLLABORATIONS_HTTP as directory } from "@rental-os/core-contracts/ai/http";
 import { coreAiCollaborationConfigurationKey as referenceKey, type CoreAiMemberCollaboration } from "@rental-os/core-contracts/ai/collaboration-configuration";
 import { createTicketsReadCollaborationContract, TICKETS_READ_COLLABORATION_STATUS_HTTP, type TicketsReadCollaborationDescriptor,
   type TicketsReadCollaborationStatus, type TicketsReadCollaborationObservation, type TicketsReadCollaborationResult,
-  type TicketsReadCollaborationTaskResponses } from "@rental-os/example-tickets-core/ai-http";
+  type TicketsReadCollaborationTaskResponses, type TicketsCollaborationControlAction,
+  type TicketsCollaborationControlState, type TicketsCollaborationControlResult } from "@rental-os/example-tickets-core/ai-http";
 import { bindAiTaskMetadataWindow, isAiTaskMetadataPage } from "@rental-os/platform-contracts";
 import type { AgentCollaborationContribution, AgentCollaborationProps } from "@rental-os/platform-admin/application";
 import { ORIGINAL_TASK_DETAIL_READ_WINDOW_MS, useLocale, useOriginalTaskReadExpiry } from "@rental-os/platform-admin/core";
 import { useAdminRuntime, useAdminSession, type AdminRuntime } from "@rental-os/platform-admin/runtime";
-import { ActionButton, Alert, Input } from "@rental-os/platform-admin/ui";
+import { ActionButton, Alert, ConfirmAction, Input } from "@rental-os/platform-admin/ui";
 import styles from "./tickets-ai-debug.module.css";
 import { TicketsReadCollaborationSelectionSchema, type TicketsReadCollaborationSelection } from "./tickets-collaboration-metadata";
 
@@ -150,6 +151,136 @@ export function TicketsReadCollaborationResultView({ value }: { value: TicketsRe
     {receipt.result?.output?.status === "recorded" ? <p>{text("本人原收据历史快照", "My historical receipt snapshot")}：
       {receipt.result.output.ticket.state} · v{receipt.result.output.ticket.revision}</p> : <Alert type="warning" title={text("本人原收据仍待核实", "My original receipt remains unresolved")} />}
     <p>{text("以上来自同一原协作的岗位成果，不代表再次办理工单；历史收据与核对时的现状分别保留。", "These are role results from the original collaboration. They do not represent another ticket operation; historical receipt and verified state remain separate.")}</p>
+  </section>;
+}
+
+type ControlRead = { value: TicketsCollaborationControlState; until: number };
+export async function readTicketsReadCollaborationControlState(runtime: AdminRuntime, descriptor: TicketsReadCollaborationDescriptor,
+  taskId: string, signal: AbortSignal, current: () => boolean): Promise<ControlRead> {
+  const contract = createTicketsReadCollaborationContract(descriptor), boundary = readBoundary(runtime, signal, current);
+  const route = contract.http.controlState, data = route.body.parse({ taskId });
+  const raw = await runtime.request(`/cores/${descriptor.reference.coreId}${route.path}`, { method: "post", data,
+    signal: boundary.active, retryAuthentication: false });
+  boundary.check(); const value = route.response.parse(raw);
+  if (value.taskId !== data.taskId) throw Error("AI_REVISION_CONFLICT");
+  return { value, until: boundary.until };
+}
+
+function canControl(value: TicketsCollaborationControlState, action: TicketsCollaborationControlAction) {
+  // 这里只消费原权威的首次续接判定，不能用 queued、租约过期或无正文推导可办。
+  return value.recovery.state === "available" && value.recovery.reason === "never_started"
+    && !!value.receiptTaskId && value.controlState !== "cancelled"
+    && (action === "resume" || value.controlState === "active" || value.controlState === "paused");
+}
+
+export async function controlTicketsReadCollaboration(runtime: AdminRuntime, descriptor: TicketsReadCollaborationDescriptor,
+  basis: ControlRead, action: TicketsCollaborationControlAction, signal: AbortSignal, current: () => boolean) {
+  const contract = createTicketsReadCollaborationContract(descriptor), boundary = readBoundary(runtime, signal, current);
+  const original = contract.responses.controlState.parse(basis.value);
+  if (!(basis.until > performance.now()) || !canControl(original, action)) throw Error("AI_REVISION_CONFLICT");
+  const route = contract.http.control, data = route.body.parse({ taskId: original.taskId, action,
+    expectedRevision: original.collaborationRevision, planRevision: original.planRevision, expectedControlRevision: original.controlRevision });
+  const raw = await runtime.request(`/cores/${descriptor.reference.coreId}${route.path}`, { method: "post", data,
+    signal: boundary.active, retryAuthentication: false });
+  boundary.check(); const value = route.response.parse(raw);
+  if (!(basis.until > performance.now()) || value.taskId !== data.taskId || value.action !== data.action
+    || value.planRevision !== original.planRevision || value.collaborationRevision < original.collaborationRevision
+    || value.controlRevision < original.controlRevision || value.receiptTaskId !== original.receiptTaskId
+    || value.wakeup === "forwarded" && (action !== "resume" || value.controlState !== "active"
+      || value.collaborationRevision <= original.collaborationRevision || value.controlRevision <= original.controlRevision)) throw Error("AI_REVISION_CONFLICT");
+  return { value, until: Math.min(basis.until, boundary.until) };
+}
+
+/** 原 Task 的有限控制快照。挂载/核状态不续接；一次明确操作即撤下旧依据，
+ * 失应答只能重读同一 Task，不能认证重发、重放旧控制或由唤醒推断执行成功。 */
+export function TicketsReadCollaborationControl({ descriptor, taskId, until, isCurrent, onInvalidate }: {
+  descriptor: TicketsReadCollaborationDescriptor; taskId: string; until: number; isCurrent(): boolean; onInvalidate(): void;
+}) {
+  const runtime = useAdminRuntime(), session = useAdminSession(), { locale } = useLocale();
+  const text = (zh: string, en: string) => locale === "en-US" ? en : zh;
+  const identity = JSON.stringify([runtime.currentSessionEpoch(), session.tenant?.tenantId, session.user]);
+  const owner = JSON.stringify([identity, session.sessionVerified, descriptor, taskId, until]);
+  const latest = useRef({ owner, isCurrent, onInvalidate }), mounted = useRef(false); latest.current = { owner, isCurrent, onInvalidate };
+  const flight = useRef<AbortController | undefined>(undefined), retained = useRef<ControlRead | undefined>(undefined);
+  const [proof, setProof] = useState<ControlRead>(), [outcome, setOutcome] = useState<TicketsCollaborationControlResult>();
+  const [busy, setBusy] = useState(false), [failed, setFailed] = useState(false), [expired, setExpired] = useState(false);
+  const current = () => {
+    const now = runtime.getSession();
+    return mounted.current && latest.current.owner === owner && latest.current.isCurrent() && until > performance.now()
+      && now.sessionVerified && !document.hidden && identity === JSON.stringify([runtime.currentSessionEpoch(), now.tenant?.tenantId, now.user]);
+  };
+  const retire = () => {
+    flight.current?.abort(); flight.current = undefined; retained.current = undefined; setProof(undefined); setOutcome(undefined);
+  };
+  useLayoutEffect(() => {
+    mounted.current = true; retire(); setBusy(false); setFailed(false); setExpired(false);
+    const withdraw = () => { if (!current()) { retire(); setBusy(false); } };
+    const stop = runtime.subscribe(withdraw); document.addEventListener("visibilitychange", withdraw);
+    return () => { mounted.current = false; flight.current?.abort(); stop(); document.removeEventListener("visibilitychange", withdraw); };
+  }, [runtime, owner]);
+  useOriginalTaskReadExpiry(proof?.until ?? Infinity, deadline => {
+    if (proof?.until === deadline) { retire(); setBusy(false); setExpired(true); }
+  });
+  const perform = async (action?: TicketsCollaborationControlAction) => {
+    if (!current() || flight.current) throw Error("AI_SCOPE_CHANGED");
+    const basis = retained.current;
+    if (action && (!basis || basis !== proof || basis.until <= performance.now() || !canControl(basis.value, action))) throw Error("AI_REVISION_CONFLICT");
+    const controller = new AbortController(); flight.current = controller;
+    // 清掉原成果和控制依据后才发出显式请求；返回的新快照也不自动成为下一次控制依据。
+    retained.current = undefined; setProof(undefined); setOutcome(undefined); setBusy(true); setFailed(false); setExpired(false);
+    try {
+      latest.current.onInvalidate();
+      const next = action ? await controlTicketsReadCollaboration(runtime, descriptor, basis!, action, controller.signal, current)
+        : await readTicketsReadCollaborationControlState(runtime, descriptor, taskId, controller.signal, current);
+      if (!current() || controller.signal.aborted || flight.current !== controller) throw Error("AI_SCOPE_CHANGED");
+      const saved = { value: next.value, until: Math.min(until, next.until) };
+      if (!(saved.until > performance.now())) throw Error("AI_SCOPE_CHANGED");
+      setProof(saved);
+      if (action) setOutcome(next.value as TicketsCollaborationControlResult);
+      else retained.current = saved;
+    } catch (error) {
+      if (current() && flight.current === controller) { setFailed(true); retained.current = undefined; setProof(undefined); setOutcome(undefined); }
+      throw error;
+    } finally { if (flight.current === controller) { flight.current = undefined; if (current()) setBusy(false); } }
+  };
+  const visible = current() && proof && proof.until > performance.now() ? proof : undefined;
+  const value = visible?.value, actionable = !!visible && retained.current === visible && !busy;
+  const reasons: Record<TicketsCollaborationControlState["recovery"]["reason"], string> = {
+    never_started: text("原权威已核实首次工作尚未开始", "The original authority verified that work has not started"),
+    not_registered: text("尚未核实原派发", "Original dispatch is unverified"), lease_active: text("原领取租约仍有效", "Original claim lease is active"),
+    already_started: text("原工作已开始，仅核对原状态", "Original work has started; reconcile its state only"),
+    unsettled: text("原执行或计量未决", "Original execution or measurement is unresolved"), window_closed: text("原办理窗口已关闭", "Original action window is closed"),
+    authority_unavailable: text("当前办理依据不可用", "Current action authority is unavailable"),
+    evidence_unavailable: text("原恢复证据不完整", "Original recovery evidence is incomplete"),
+  };
+  const names: Record<TicketsCollaborationControlState["controlState"], string> = { active: text("活动", "Active"), paused: text("已暂停", "Paused"),
+    taken_over_by_human: text("人工接管", "Human takeover"), cancelled: text("已取消", "Cancelled") };
+  return <section className={styles.stack} aria-label={text("原协作接管与续接", "Original collaboration takeover and resume")} aria-busy={busy}>
+    <h3>{text("原协作接管与续接", "Original collaboration takeover and resume")}</h3>
+    <p>{text("仅针对当前原任务；先核对控制状态，再明确操作。核对与刷新不会启动岗位。", "Check this original task's control state before an explicit action. Checking or refreshing does not start a role.")}</p>
+    <ActionButton intent="review" label={text("核对原协作控制状态", "Check original collaboration control state")} disabled={busy || !current()} onAction={() => perform()} />
+    {busy && <p role="status">{text("正在核对原控制记录…", "Checking original control records…")}</p>}
+    {failed && <Alert type="warning" title={text("未取得完整控制结果，请重新核对同一原任务。", "The control result is incomplete. Check the same original task again.")}
+      description={text("不会重发上次操作；缺少记录不证明可以续接。", "The previous command will not be resent. Missing records do not permit resuming.")} />}
+    {expired && <p role="status">{text("上次控制核对已到期，请重新读取。", "The last control check has expired. Read it again.")}</p>}
+    {value && <>
+      <p>{text("原任务", "Original task")} <code>{value.taskId}</code> · {text("协作修订", "Collaboration revision")} {value.collaborationRevision}
+        {' · '}{text("计划修订", "Plan revision")} {value.planRevision}</p>
+      <p>{text("控制状态", "Control state")}：{names[value.controlState]} · v{value.controlRevision}</p>
+      <p>{reasons[value.recovery.reason]}</p>
+      {value.receiptTaskId && <p>{text("本人原操作核对岗的原派发任务", "Original dispatch task for my operation check")} <code>{value.receiptTaskId}</code></p>}
+      <div className={styles.actions}>
+        <ConfirmAction label={text("明确人工接管", "Take over explicitly")} disabled={!actionable || !canControl(value, "human_takeover")}
+          doneLabel={text("已核回状态", "State received")} retryLabel={text("请重新核对", "Check state again")}
+          prompt={text("按以上原任务及修订转为人工接管？不会代办工单。", "Take over this original task at the shown revisions? This does not perform a ticket action.")} onConfirm={() => perform("human_takeover")} />
+        <ConfirmAction label={text("明确续接原任务", "Resume original task explicitly")} disabled={!actionable || !canControl(value, "resume")}
+          doneLabel={text("已核回状态", "State received")} retryLabel={text("请重新核对", "Check state again")}
+          prompt={text("按以上原修订请求原后台续接？唤醒不代表已执行，仍须核原成果。", "Ask the original background worker to resume at these revisions? A wakeup is not execution; verify original results separately.")} onConfirm={() => perform("resume")} />
+      </div>
+      {outcome && <p role="status">{outcome.wakeup === "forwarded"
+        ? text("唤醒已转交原后台；尚不能据此确认已领取、执行或产生成果。", "Wakeup forwarded to the original worker. This does not confirm claiming, execution or results.")
+        : text("已核回原控制状态，本次未转交唤醒。", "Original control state returned. No wakeup was forwarded by this request.")}</p>}
+    </>}
   </section>;
 }
 

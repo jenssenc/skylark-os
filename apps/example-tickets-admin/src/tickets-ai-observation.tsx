@@ -1,5 +1,5 @@
-/** 当前本人原Task的只读检索和事件/收据投影。时间只筛选原创建时间，分页不假称全量。
- * 切换身份清空结果；从此页不能创建、批准、执行或重新发送 unknown。
+/** 当前本人原Task的检索与事件/收据投影。时间只筛选原创建时间，分页不假称全量。
+ * 选装协作可显式核原围栏后接管或续接；不创建、批准、直接执行或重发 unknown。
  */
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentProps } from "react";
 import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
@@ -19,7 +19,8 @@ import { ticketsAgentTaskSource, ticketsTaskSearchScenes } from "./tickets-agent
 import { readTicketsAttentionQuery, readTicketsHistoryState, readTicketsReceiptQuery, ticketsHistoryScope, ticketsHistoryState,
   type TicketsHistoryView, type TicketsOriginalAttentionFocus, type TicketsOriginalReceiptFocus } from "./tickets-task-history-location";
 import { watchTicketsTaskChanges } from "./tickets-task-changes";
-import { readTicketsReadCollaborationResult, TicketsReadCollaborationResultView, TicketsReadCollaborationRecovery, TicketsReadCollaborationHost } from "./tickets-read-collaboration";
+import { readTicketsReadCollaborationResult, TicketsReadCollaborationResultView, TicketsReadCollaborationRecovery,
+  TicketsReadCollaborationHost, TicketsReadCollaborationControl } from "./tickets-read-collaboration";
 import type { TicketsReadCollaborationSelection } from "./tickets-collaboration-metadata";
 import styles from "./tickets-ai-debug.module.css";
 
@@ -637,8 +638,12 @@ function TicketsTaskObservations({ taskId, focusFromUrl, receiptFromUrl, visibil
     {expiredTaskId && <Alert type="warning" title={text("原详情已到期，请重新读取此任务。", "Read this original task again to see its current details.")}
       action={!taskId && <ActionButton intent="review" label={text("重新读取原任务", "Read original task again")} disabled={busy}
         onAction={() => readTask(expiredTaskId)} />} />}
+    {detailVisible && metadata && collaboration && metadata.sceneCode === collaboration.sceneCode && <TicketsReadCollaborationControl
+      descriptor={collaboration} taskId={metadata.taskId} until={detailDeadline}
+      isCurrent={() => !!boundary.current && pageCurrent(boundary.current) && !!selectedRead && detailCurrent(selectedRead)}
+      onInvalidate={() => { retireFlight(); setBusy(false); clearResult(); setEvents(undefined); setEventRetryCursor(undefined); }} />}
     {detailVisible && readCollaboration && <TicketsReadCollaborationResultView value={readCollaboration} />}
-    {detailVisible && metadata && !result && !readCollaboration && <Alert type="warning" title={text("已核对原任务摘要；原结果当前不可读", "Original task summary verified; result unavailable")}
+    {detailVisible && metadata && !result && !readCollaboration && <Alert type="warning" title={text("已核对原任务摘要；当前未展示原结果", "Original task summary verified; result is not displayed")}
       description={<><code>{metadata.taskId}</code> · {statusNames[metadata.status][en ? 1 : 0]} · <time dateTime={metadata.updatedAt}>
         {new Date(metadata.updatedAt).toLocaleString(locale)}</time></>} />}
     {detailVisible && metadata && !result && approval?.decision && <TicketDecisionRecord approval={approval} locale={locale} />}
