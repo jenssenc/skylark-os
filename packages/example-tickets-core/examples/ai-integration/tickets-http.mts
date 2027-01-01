@@ -56,6 +56,18 @@ export const TICKETS_AI_HTTP = Object.fromEntries(Object.entries(TICKETS_AI_INPU
   write: boolean; permission: "read" | "start"; purpose: "business" | "original_receipt"; summary: string } };
 export type TicketsAiResponses = { [Action in TicketsAiAction]: ZodInfer<typeof responses[Action]> };
 
+/** 同一次已装配合同同时约束入口、交付、文档和开发错误定位；不改变路由政策。
+ * 未选协作或不属于 Task 的动作仍使用原单助手/发布/技能合同。
+ */
+function selectAiHttpRoute(action: TicketsAiAction, collaboration?: TicketsReadCollaborationContract) {
+  const route = TICKETS_AI_HTTP[action];
+  const installed = collaboration?.task.http[action as keyof TicketsReadCollaborationContract['task']['http']];
+  return { ...route, body: installed?.body ?? route.body, response: installed?.response ?? route.response,
+    inputSource: installed
+      ? { module: '@rental-os/example-tickets-core/ai-http', file: 'src/ai-http.ts', symbol: 'createTicketsReadCollaborationContract' }
+      : { module: '@rental-os/example-tickets-core/ai', file: 'examples/ai-integration/tickets-application.mts', symbol: 'TICKETS_AI_INPUTS' } };
+}
+
 /** 仅补此HTTP合同的联合/null与原事实跨字段约束；标量仍由正式转换器校验。
  * OpenAPI 3.0不能表达字段相等，明确登记该约束；运行时继续使用同一个superRefine。
  */
@@ -106,11 +118,12 @@ export function createTicketsAiHttpContribution() {
 }
 export function createTicketsAiOpenApi(collaboration?: TicketsReadCollaborationContract) {
   const document = createTicketsOpenApi(), json = (name: string) => ({ "application/json": { schema: { $ref: `#/components/schemas/${name}` } } });
-  for (const [action, route] of Object.entries(TICKETS_AI_HTTP)) {
+  for (const action of Object.keys(TICKETS_AI_HTTP) as TicketsAiAction[]) {
+    const route = selectAiHttpRoute(action, collaboration);
     const name = `example-tickets.ai.${action}`;
-    document.schemas[`${name}.Request`] = describeAiSchema(collaboration?.task.http[action as keyof TicketsReadCollaborationContract['task']['http']]?.body ?? route.body);
+    document.schemas[`${name}.Request`] = describeAiSchema(route.body);
     document.schemas[`${name}.Response`] = { type: "object", required: ["data", "requestId"], properties: {
-      data: describeAiSchema(collaboration?.task.http[action as keyof TicketsReadCollaborationContract['task']['http']]?.response ?? route.response), requestId: { type: "string" } } };
+      data: describeAiSchema(route.response), requestId: { type: "string" } } };
     document.paths[`/api/cores/example-tickets/${route.path}`] = { post: { operationId: name, summary: route.summary,
       security: [{ bearerAuth: [] }], requestBody: { required: true, content: json(`${name}.Request`) },
       "x-core-permissions": [`example-tickets:ticket:${route.permission}`], "x-core-audiences": ["operator"],
@@ -183,7 +196,7 @@ class TicketsAiController {
   async consume(@Param("action") name: string, @Req() request: TicketsAiHttpRequest, @Body() body: unknown) {
     const selected = Object.entries(TICKETS_AI_HTTP).find(([, route]) => route.path === `ai/${name}`);
     if (!selected) throw new HttpException({ code: "AI_INVALID_INPUT", retryable: false }, 400);
-    const action = selected[0] as TicketsAiAction, route = selected[1];
+    const action = selected[0] as TicketsAiAction, route = selectAiHttpRoute(action, this.requests.collaborationContract);
     let called = false, taskContinuation = false, phase: "input" | "request" | "response" = "input";
     try {
       const command = route.body.parse(body); called = true; phase = "request";
@@ -192,13 +205,11 @@ class TicketsAiController {
       return await withTicketsAiRequest(request, async signal => {
         const result = await this.requests.consume(action, request, command, signal);
         phase = "response";
-        const response = action === 'result' && this.requests.collaborationContract ? this.requests.collaborationContract.task.responses.result : route.response;
-        return response.parse(result);
+        return route.response.parse(result);
       });
     } catch (error) {
       if (!called && error instanceof z.ZodError) throw new HttpException({ code: "AI_INVALID_INPUT", retryable: false,
-        validation: validateAiDevelopmentInput({ source: { module: "@rental-os/example-tickets-core/ai", file: "examples/ai-integration/tickets-application.mts",
-          symbol: "TICKETS_AI_INPUTS" }, schema: route.body, value: body }) }, 400);
+        validation: validateAiDevelopmentInput({ source: route.inputSource, schema: route.body, value: body }) }, 400);
       if (called && route.write) {
         // 只记服务端固定阶段与有限错误码，不记输入、身份、SQL、堆栈或凭据；保留原HTTP错误映射。
         const original = error instanceof TicketsAiUnknownError && error.cause ? error.cause : error;

@@ -193,6 +193,8 @@ console.log(reviewAiToolDevelopmentChange(original, { ...original, effect: 'read
 
 OpenAPI从同一输入/输出schema投影，联合状态和仅null分支使用OpenAPI 3.0的显式表示。此投影的ESM入口通过`createRequire`消费与普通Core相同的Zod实例，避免Zod双入口导致类型判断不一致。原事实的tenant、对象ID和修订相等约束登记在`x-field-equalities`；它是文档说明，运行时仍由原`superRefine`及服务权威执行，不以文档约束替代校验。
 
+显式选装双角色时，`createTicketsAiOpenApi(contract)`与请求端口的`collaborationContract`须来自同一装配。Controller 的 Task 输入、全部响应及开发校验错误定位，与 OpenAPI 一起选择 `contract.task.http`；列表、待办、交付摘要和原结果不能只在文档扩展场景，也不能只切换 `result` 响应。输入错误定位到 `/ai-http` 的 `src/ai-http.ts:createTicketsReadCollaborationContract`，不回显输入值；未装协作及非 Task 动作仍沿原合同和原错误定位。该同步不改变权限、原游标、写动作或 unknown 的原号核对规则，亦不代替应用层列表/对象复权、后台执行及原成果验收。
+
 请求顺序是`prepareInput`保存受权事实 → `createTask`创建原任务 → `prepareApproval`计量准备并释放租约 → `approval`展示原提案 → `decide`记录人类决定 → `execute`明确执行 → `result`读取原收据。写请求失败、断线或超时后只用`originalInput`、`originalTask`、`approval`、`result`核对原引用，不换操作键或自动重发。`observeInterrupted`仅接原Runner的恢复观察，不能证明未消耗或重新派发工具。发布也有独立的`publicationOperation`原结果读口。
 
 `execute`在领取新Run前复用上述真实状态参加者读取同一Task的原累计账。已确认剩余额度不足以保留完整工具区间时，返回`unavailable/manual_handoff`，不领取租约、预占更小区间或改写原Task/Run/Step及资源账；这不是任务失败或未曾提交的证明。已有unknown仍按原结果核对。可用状态不授予执行权，正常请求继续由原Runner逐次复权、计量、批准消费和执行，原5秒事务、15秒区间与计时起点保持。
