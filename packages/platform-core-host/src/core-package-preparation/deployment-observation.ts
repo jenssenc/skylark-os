@@ -8,7 +8,7 @@ import { CoreArtifactHashSchema, CoreDeploymentLockSchema } from "@rental-os/cor
 import { requestFingerprint } from "@rental-os/platform-contracts/request-fingerprint";
 import { CorePackageDeploymentOperationSchema, type CorePackageDeploymentOperation } from "./deployment-ports";
 import type { CorePackageDeploymentTargetObservation } from "./deployment-target";
-import { CorePackageSignedDeploymentIntentSchema, CorePackageSignedDeploymentObservationSchema,
+import { CorePackageDeploymentRecoveryEvidenceSchema, CorePackageSignedDeploymentIntentSchema, CorePackageSignedDeploymentObservationSchema,
   type CorePackageSignedDeploymentObservation } from "./trusted-deployment";
 
 const reference = CorePackageDeploymentOperationSchema.shape.executorId;
@@ -26,13 +26,15 @@ const check = evidence.extend({ releaseId: reference, lockSha256: CoreArtifactHa
   buildSha256: CoreArtifactHashSchema.optional(), receipt: reference, status: z.enum(["passed", "failed", "unknown"]) }).strict();
 const unchanged = evidence.extend({ lockSha256: CoreArtifactHashSchema, buildSha256: CoreArtifactHashSchema.optional(), receipt: reference, unsettledChange: z.literal(false) }).strict();
 const factsSchema = evidence.extend({ publication: publication.nullable(), runtime: runtime.nullable(),
-  health: check.nullable(), smoke: check.nullable(), unchanged: unchanged.nullable() }).strict();
+  health: check.nullable(), smoke: check.nullable(), unchanged: unchanged.nullable(),
+  recovery: CorePackageDeploymentRecoveryEvidenceSchema.nullable().optional() }).strict();
 
 /** 受管方对同一原发布的一致观察；每份凭证须带原号、原受理指纹、观察组和独立有效期。
  * null 是缺来源，不能填候选预检或把缺失当通过。lockSha256 是实际原文件摘要，非 JSON 重算值。
  * buildSha256 是实际构建原凭证的 payload 指纹（含 API/Web），不从意图、源码锁或 releaseId 回填；缺失不确认终态。
  * unchanged 只接原发布权威对本次从未切换的证明，不是当前又回到基线的快照；
- * 已切换或无法证明未切换时须为 null。本合同不证明后续恢复批准、数据兼容或未结业务已处理。 */
+ * 已切换或无法证明未切换时须为 null。recovery 仅接同号原批准及已执行恢复的独立原件投影，
+ * 与 unchanged 互斥；缺实际批准、执行、数据/迁移或未结业务来源时为 null 或省略，不生成恢复事实。 */
 export type CorePackageDeploymentObservationFacts = z.infer<typeof factsSchema>;
 export interface CorePackageDeploymentObservationAuthority {
   readonly targetId: string;
@@ -103,8 +105,9 @@ export function createCorePackageDeploymentObservation(input: {
             if (!active) throw conflict();
           };
           await current();
-          const facts = factsSchema.parse(await read()), items = [facts, facts.publication, facts.runtime, facts.health, facts.smoke, facts.unchanged]
-            .filter((item): item is NonNullable<typeof item> => item !== null);
+          const facts = factsSchema.parse(await read()), items = [facts, facts.publication, facts.runtime, facts.health, facts.smoke, facts.unchanged,
+            ...Object.values(facts.recovery ?? {})].filter((item): item is NonNullable<typeof item> => item !== null);
+          if (facts.recovery && facts.unchanged) throw conflict();
           let from = Date.parse(original.issuedAt), until = Infinity;
           for (const item of items) {
             if (item.targetId !== targetId || !isDeepStrictEqual(item.operation, operation) || item.acceptedIntentSha256 !== intentSha256
@@ -120,6 +123,14 @@ export function createCorePackageDeploymentObservation(input: {
           }
           if (facts.unchanged && running && (facts.unchanged.lockSha256 !== running.lockSha256
             || facts.unchanged.buildSha256 && running.buildSha256 && facts.unchanged.buildSha256 !== running.buildSha256)) throw conflict();
+          const recovery = facts.recovery;
+          if (recovery && (published?.status !== "failed" || recovery.execution.failureReceipt !== published.receipt
+            || recovery.approval.lockSha256 !== original.baseLockSha256 || recovery.approval.buildSha256 !== original.baseBuildSha256
+            || Date.parse(recovery.execution.startedAt) < Date.parse(original.issuedAt)
+            || running && (recovery.execution.releaseId !== running.releaseId || recovery.execution.lockSha256 !== running.lockSha256
+              || recovery.execution.buildSha256 !== running.buildSha256)
+            || [running, facts.health, facts.smoke].some(item => item && Date.parse(item.observedAt) < Date.parse(recovery.execution.completedAt))))
+            throw conflict();
           const query = { sha256: operation.sha256, dispatchId: operation.dispatchId };
           let observation: CorePackageSignedDeploymentObservation["payload"]["observation"] = { ...query, status: "unknown" };
           let verification: CorePackageSignedDeploymentObservation["payload"]["verification"] = { status: "unknown" };
@@ -141,6 +152,16 @@ export function createCorePackageDeploymentObservation(input: {
             && facts.unchanged.lockSha256 === original.baseLockSha256) {
             observation = { ...query, status: "failed", receipt: published.receipt, current: running.lock };
             verification = { status: "failed", unchangedReceipt: facts.unchanged.receipt, unsettledChange: false, buildSha256: running.buildSha256 };
+          } else if (published?.status === "failed" && running && running.unsettledChange === false
+            && original.baseBuildSha256 && original.candidateBuildSha256
+            && running.lockSha256 === original.baseLockSha256 && isDeepStrictEqual(running.lock, original.baseLock)
+            && running.buildSha256 === original.baseBuildSha256 && recovery?.compatibility.status === "compatible"
+            && recovery.business.status === "verified" && recovery.business.unsettledChange === false
+            && facts.health?.status === "passed" && facts.smoke?.status === "passed"
+            && facts.health.buildSha256 === original.baseBuildSha256 && facts.smoke.buildSha256 === original.baseBuildSha256) {
+            observation = { ...query, status: "failed", receipt: published.receipt, current: running.lock };
+            verification = { status: "failed", recovery, healthReceipt: facts.health.receipt, smokeReceipt: facts.smoke.receipt,
+              unsettledChange: false, buildSha256: running.buildSha256 };
           }
           const payload = CorePackageSignedDeploymentObservationSchema.shape.payload.parse({
             format: "core-deployment-receipt-1", targetId, operation, baseLockSha256: original.baseLockSha256,

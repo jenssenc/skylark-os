@@ -34,17 +34,71 @@ const signed = <T extends z.ZodTypeAny>(payload: T) => z.object({ payload,
   signature: z.string().length(128).regex(/^[a-f0-9]+$/) }).strict();
 export const CorePackageSignedDeploymentIntentSchema = signed(CorePackageDeploymentIntentPayloadSchema);
 export type CorePackageSignedDeploymentIntent = z.infer<typeof CorePackageSignedDeploymentIntentSchema>;
+const recoveryEvidence = z.object({ targetId: reference, operation: CorePackageDeploymentOperationSchema,
+  acceptedIntentSha256: CoreArtifactHashSchema, observationId: reference, receipt: reference,
+  observedAt: instant, validUntil: instant }).strict();
+const recoveredBuild = { lockSha256: CoreArtifactHashSchema, buildSha256: CoreArtifactHashSchema };
+/** 只投影受管方已核的原恢复事实，不授恢复权。数据摘要来自实际原观察，迁移和未结业务各有原凭证；
+ * 不能用提交前 recoveryReceipt、当前基线或读权生成。observedAt/validUntil 是本次重读窗口，
+ * 原批准/兼容判定的产生和生效时间须另核在执行开始前，不能用事后重读时间替代。 */
+export const CorePackageDeploymentRecoveryEvidenceSchema = z.object({
+  approval: recoveryEvidence.extend({ status: z.literal("approved"), failureReceipt: reference,
+    approvedAt: instant, effectiveAt: instant, expiresAt: instant, ...recoveredBuild }).strict(),
+  execution: recoveryEvidence.extend({ status: z.literal("restored"), approvalReceipt: reference, failureReceipt: reference,
+    compatibilityReceipt: reference, dataReceipt: reference, migrationReceipt: reference, dataSha256: CoreArtifactHashSchema,
+    switchReceipt: reference, startedAt: instant, completedAt: instant, releaseId: reference, ...recoveredBuild }).strict(),
+  compatibility: recoveryEvidence.extend({ status: z.enum(["compatible", "incompatible", "unknown"]),
+    decidedAt: instant, effectiveAt: instant, expiresAt: instant,
+    dataReceipt: reference, migrationReceipt: reference, dataSha256: CoreArtifactHashSchema, ...recoveredBuild }).strict(),
+  business: recoveryEvidence.extend({ status: z.enum(["verified", "unknown"]), executionReceipt: reference,
+    compatibilityReceipt: reference, dataSha256: CoreArtifactHashSchema, unsettledChange: z.boolean() }).strict()
+}).strict().superRefine((proof, context) => {
+  const { approval, execution, compatibility, business } = proof;
+  if (Object.values(proof).some(item => item.targetId !== approval.targetId || !isDeepStrictEqual(item.operation, approval.operation)
+    || item.acceptedIntentSha256 !== approval.acceptedIntentSha256 || item.observationId !== approval.observationId)
+    || execution.approvalReceipt !== approval.receipt || execution.failureReceipt !== approval.failureReceipt
+    || execution.compatibilityReceipt !== compatibility.receipt || business.executionReceipt !== execution.receipt
+    || execution.dataReceipt !== compatibility.dataReceipt || execution.migrationReceipt !== compatibility.migrationReceipt
+    || execution.dataSha256 !== compatibility.dataSha256
+    || business.compatibilityReceipt !== compatibility.receipt || business.dataSha256 !== compatibility.dataSha256
+    || [execution, compatibility].some(item => item.lockSha256 !== approval.lockSha256 || item.buildSha256 !== approval.buildSha256)
+    || Object.values(proof).some(item => Date.parse(item.observedAt) >= Date.parse(item.validUntil))
+    || Date.parse(approval.observedAt) < Date.parse(approval.approvedAt)
+    || Date.parse(approval.approvedAt) > Date.parse(approval.effectiveAt)
+    || Date.parse(compatibility.decidedAt) > Date.parse(compatibility.effectiveAt)
+    || [approval, compatibility].some(item => Date.parse(item.effectiveAt) > Date.parse(execution.startedAt)
+      || Date.parse(item.expiresAt) <= Date.parse(execution.startedAt))
+    || Date.parse(execution.startedAt) < Date.parse(execution.operation.requestedAt)
+    || Date.parse(execution.startedAt) > Date.parse(execution.completedAt)
+    || [execution, compatibility, business].some(item => Date.parse(item.observedAt) < Date.parse(execution.completedAt)))
+    context.addIssue({ code: "custom", message: "原恢复批准、执行、兼容或未结业务凭证无法核同" });
+});
 export const CorePackageSignedDeploymentObservationSchema = signed(z.object({ ...binding,
   format: z.literal("core-deployment-receipt-1"), observedAt: instant, validUntil: instant,
   observation: CorePackageDeploymentObservationSchema,
-  /** 成功仍须目标核真实运行、健康和约定冒烟；失败的 unchangedReceipt 证明本次从未切换、原锁未变且无未决，
-   * 不表示切换后恢复成功，也不代替原恢复批准、数据兼容或未结业务的核验。 */
-  verification: z.discriminatedUnion("status", [
+  /** 两条失败依据互斥：unchangedReceipt 只证从未切换；recovery 须核原批准恢复及恢复后的检查。 */
+  verification: z.union([
     z.object({ status: z.literal("succeeded"), healthReceipt: reference, smokeReceipt: reference, buildSha256: CoreArtifactHashSchema.optional() }).strict(),
     z.object({ status: z.literal("failed"), unchangedReceipt: reference, unsettledChange: z.literal(false), buildSha256: CoreArtifactHashSchema.optional() }).strict(),
+    z.object({ status: z.literal("failed"), recovery: CorePackageDeploymentRecoveryEvidenceSchema, healthReceipt: reference,
+      smokeReceipt: reference, unsettledChange: z.literal(false), buildSha256: CoreArtifactHashSchema }).strict(),
     z.object({ status: z.literal("pending") }).strict(), z.object({ status: z.literal("unknown") }).strict()
   ])
-}).strict());
+}).strict().superRefine((payload, context) => {
+  const verification = payload.verification;
+  if (verification.status !== "failed" || !("recovery" in verification)) return;
+  const { approval, execution, compatibility, business } = verification.recovery;
+  if (payload.observation.status !== "failed" || payload.observation.receipt !== execution.failureReceipt
+    || !isDeepStrictEqual(payload.observation.current, payload.baseLock) || !payload.baseBuildSha256 || !payload.candidateBuildSha256
+    || approval.targetId !== payload.targetId || !isDeepStrictEqual(approval.operation, payload.operation)
+    || approval.lockSha256 !== payload.baseLockSha256 || approval.buildSha256 !== payload.baseBuildSha256
+    || verification.buildSha256 !== payload.baseBuildSha256 || compatibility.status !== "compatible"
+    || business.status !== "verified" || business.unsettledChange !== false
+    || Date.parse(payload.observedAt) < Date.parse(execution.completedAt)
+    || Object.values(verification.recovery).some(item => Date.parse(item.observedAt) > Date.parse(payload.observedAt)
+      || Date.parse(item.validUntil) < Date.parse(payload.validUntil)))
+    context.addIssue({ code: "custom", message: "恢复后的原失败收据缺少同号基线、兼容或未结业务依据" });
+}));
 export type CorePackageSignedDeploymentObservation = z.infer<typeof CorePackageSignedDeploymentObservationSchema>;
 
 /** 可信通道只据此确认同一意图已持久受理，不能据此推导发布或切换结果。 */
