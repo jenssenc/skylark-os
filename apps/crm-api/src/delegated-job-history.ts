@@ -17,6 +17,9 @@ type Tx = Parameters<Ports["authorizeIn"]>[0];
 type Window = { start: string; end: string };
 type Request = { mandateId: string; firstPeriodStart: string; after?: string };
 type SourceEntry = { envelope: Trigger; replayUntil: Date };
+type SourcePageRequest = { after?: string; snapshot?: string; countWindows: readonly Readonly<Window>[] };
+type SourcePage = { snapshot: string; offset: number; total: number; after?: string; next?: string; counts?: readonly number[] | null };
+type EventCursor = { binding: string; snapshot: string; pageHash: string; last: string; sourceAfter?: string };
 type Original = Pick<Ports, "db" | "transactions"> & { mandates: Pick<Ports["mandates"], "authorizeMandateReceiptReadIn"> };
 type Measured = Parameters<typeof createPublicAiTaskMeasuredRunnerPorts>[0];
 type RunKey = { scopeId: string; taskId: string; runId: string };
@@ -34,9 +37,13 @@ type Page = { mandateId: string; revision: number; policyRevision: number; polic
 export interface DelegatedJobHistory {
   /** 来源为本次请求中获权的真实成员；不得使用后台自动化身份。 */
   memberIn(tx: Tx): Promise<Actor | null>;
-  /** Core 按原对象、事件规则和本人的当前读权独立列出整个半开区间，不能从派发记录倒推。 */
-  eventsIn?(tx: Tx, mandate: Readonly<Mandate>, window: Readonly<Window>, limit: number): Promise<{
-    window: Window; complete: boolean; entries: readonly SourceEntry[];
+  /** Core 按原对象、规则及当前读权列出半开区间，不从派发倒推。旧提供方可省略 page。
+   * 分页项须按原时间/键唯一递增；snapshot 核整个来源及可见范围，after/next 只作定位。
+   * offset/total 核该来源中的连续位置及去重总量；complete 证明整个区间覆盖。
+   * counts 为各 countWindows 的精确去重数，缺证不得填零。 */
+  eventsIn?(tx: Tx, mandate: Readonly<Mandate>, window: Readonly<Window>, limit: number,
+    page?: Readonly<SourcePageRequest>): Promise<{
+    window: Window; complete: boolean; entries: readonly SourceEntry[]; page?: SourcePage;
   } | null>;
   /** 由本人原 Task 参加者提供，复用计量工厂与同一事务边界。只读取状态，不投影业务正文。 */
   receiptsIn?(tx: Tx, native: Original, actor: Readonly<Actor>, taskId: string): Promise<{
@@ -47,6 +54,23 @@ export interface DelegatedJobHistory {
 const unavailable = () => Error("delegated_history_unavailable");
 const iso = (at: number) => new Date(at).toISOString();
 const limit = 100;
+const digest = (value: unknown) => typeof value === "string" && /^[a-f0-9]{64}$/u.test(value);
+const locator = (value: unknown) => typeof value === "string" && /^[\x21-\x7e]{1,1024}$/u.test(value);
+const compare = (a: { at: string; eventKey: string }, b: { at: string; eventKey: string }) =>
+  a.at.localeCompare(b.at) || a.eventKey.localeCompare(b.eventKey, "en");
+const encodeCursor = (cursor: EventCursor) => "events1." + Buffer.from(JSON.stringify(cursor)).toString("base64url");
+function eventCursor(after?: string): EventCursor | undefined {
+  if (after === undefined || digest(after)) return; // 原日历及旧单页提供方保留原游标。
+  if (typeof after !== "string" || !/^events1\.[A-Za-z0-9_-]{1,4096}$/u.test(after)) throw unavailable();
+  try {
+    const value = JSON.parse(Buffer.from(after.slice(8), "base64url").toString("utf8"));
+    if (!value || typeof value !== "object" || Array.isArray(value)
+      || Object.keys(value).some(key => !["binding", "snapshot", "pageHash", "last", "sourceAfter"].includes(key))
+      || ![value.binding, value.snapshot, value.pageHash, value.last].every(digest)
+      || value.sourceAfter !== undefined && !locator(value.sourceAfter) || encodeCursor(value) !== after) throw unavailable();
+    return value;
+  } catch { throw unavailable(); }
+}
 
 function closedPeriods(m: Mandate, start: string, now: Date) {
   const first = delegationBudgetPeriod(m, new Date(start));
@@ -56,19 +80,21 @@ function closedPeriods(m: Mandate, start: string, now: Date) {
   return [first, second];
 }
 
-/** 用完整日历，不用派发的 latest / bounded 窗口裁剪分母。暂停期间也保留原计划时刻。 */
-async function expectedIn(tx: Tx, history: DelegatedJobHistory, m: Mandate, window: Window) {
+/** 应检来源不受派发窗口裁剪。每次有界取本页、紧邻续页及必要的首段计数证据，返回前同样复读。 */
+async function expectedIn(tx: Tx, history: DelegatedJobHistory, m: Mandate, periods: Window[], actor: Actor, after?: string) {
+  const window = { start: periods[0].start, end: periods[1].end };
   const rule = m.triggerAllowlist[0], start = Date.parse(window.start), end = Date.parse(window.end);
-  const { periods, truncated } = await readDelegationActivePeriodsOn(tx, m);
+  const active = await readDelegationActivePeriodsOn(tx, m);
+  const { periods: activePeriods, truncated } = active;
   const entries = new Map<string, Slot>();
-  let complete = !truncated || !!periods.length && periods[0].start <= start;
+  let complete = !truncated || !!activePeriods.length && activePeriods[0].start <= start;
   const append = (envelope: Trigger, replayUntil?: number) => {
     if (!validateAiWakeupTriggerEnvelopeDraft(envelope) || envelope.tenantId !== m.tenantId
       || hash(envelope.trigger) !== hash(rule)) throw unavailable();
     const { eventKey, occurredAt } = envelope, at = Date.parse(occurredAt);
     if (!(start <= at && at < end) || rule.kind === "domain_event" && !Number.isFinite(replayUntil)) throw unavailable();
-    const active = periods.find(p => p.start <= at && at < p.end);
-    if (!active && truncated && (!periods.length || at < periods[0].start)) { complete = false; return; }
+    const active = activePeriods.find(p => p.start <= at && at < p.end);
+    if (!active && truncated && (!activePeriods.length || at < activePeriods[0].start)) { complete = false; return; }
     const cutoff = delegationCatchUpDeadline(m, at, replayUntil);
     const deadline = active ? iso(Math.min(active.end, cutoff)) : null;
     const interrupted = !!active && active.end < Date.parse(m.expiresAt) && active.end < cutoff;
@@ -76,6 +102,17 @@ async function expectedIn(tx: Tx, history: DelegatedJobHistory, m: Mandate, wind
     const previous = entries.get(eventKey);
     if (previous && hash(previous) !== hash(item)) throw unavailable();
     entries.set(eventKey, item);
+  };
+  const legacy = (source: unknown) => {
+    const slots = [...entries.values()].sort(compare), binding = hash({ actor, m, periods, complete, slots });
+    const cursor = (slot: Slot) => hash({ binding, eventKey: slot.eventKey });
+    const offset = after === undefined ? 0 : slots.findIndex(slot => cursor(slot) === after) + 1;
+    if (after !== undefined && (!offset || offset >= slots.length)) throw unavailable();
+    const page = slots.slice(offset, offset + 4);
+    return { complete, slots: page, counts: periods.map(period => complete ? slots.filter(slot => slot.revision !== null
+      && slot.at >= period.start && slot.at < period.end).length : null),
+      proof: hash({ binding, active, source }),
+      ...(offset + page.length < slots.length && { next: cursor(page[page.length - 1]) }) };
   };
   if (rule.kind === "schedule") {
     const preview = previewAutomationSchedule(delegationCalendar(m, start), iso(start - 1), iso(end - 1), limit);
@@ -85,15 +122,116 @@ async function expectedIn(tx: Tx, history: DelegatedJobHistory, m: Mandate, wind
       append({ contractVersion: AI_DELEGATION_MANDATE_VERSION, tenantId: m.tenantId, trigger: rule, eventKey,
         occurredAt: at, causalityChain: [{ origin: "schedule", eventId: eventKey }] });
     }
-  } else {
-    const source = await history.eventsIn?.(tx, structuredClone(m), { ...window }, limit);
-    if (!source) return { complete: false, slots: [] };
-    if (hash(source.window) !== hash(window) || !Array.isArray(source.entries) || source.entries.length > limit) throw unavailable();
-    if (source.complete !== true) complete = false;
-    for (const item of source.entries) append(item.envelope, item.replayUntil.getTime());
+    return legacy(null);
   }
-  const slots = [...entries.values()].sort((a, b) => a.at.localeCompare(b.at) || a.eventKey.localeCompare(b.eventKey, "en"));
-  return { complete, slots };
+  const saved = eventCursor(after);
+  // 计数窗口只覆盖已证明生效的区间；暂停时段仍逐项展示，但不计作漏办分母。
+  const countWindows = periods.flatMap((period, index) => activePeriods.flatMap(active => {
+    const start = Math.max(Date.parse(period.start), active.start), end = Math.min(Date.parse(period.end), active.end);
+    return start < end ? [{ start: iso(start), end: iso(end), index }] : [];
+  }));
+  const read = async (sourceAfter?: string, snapshot?: string) => {
+    const source = structuredClone(await history.eventsIn?.(tx, structuredClone(m), { ...window }, limit,
+      { ...(sourceAfter !== undefined && { after: sourceAfter }), ...(snapshot && { snapshot }),
+        countWindows: countWindows.map(({ start, end }) => ({ start, end })) }));
+    if (!source) { complete = false; return { source, items: [], binding: "", pageHash: hash(null), sourceAfter }; }
+    if (hash(source.window) !== hash(window) || !Array.isArray(source.entries) || source.entries.length > limit) throw unavailable();
+    entries.clear();
+    const items = source.entries.map(item => {
+      if (!(item?.replayUntil instanceof Date)) throw unavailable();
+      const replayUntil = item.replayUntil.getTime();
+      append(item.envelope, replayUntil);
+      return { eventKey: item.envelope.eventKey, at: iso(Date.parse(item.envelope.occurredAt)),
+        original: hash({ envelope: item.envelope, replayUntil }), slot: entries.get(item.envelope.eventKey) };
+    });
+    const page = source.page;
+    if (source.complete !== true) complete = false;
+    if (!page) {
+      if (saved || sourceAfter !== undefined) throw unavailable();
+      return { source, items, binding: "", pageHash: hash(items), sourceAfter };
+    }
+    if (!digest(page.snapshot) || snapshot !== undefined && page.snapshot !== snapshot || page.after !== sourceAfter
+      || !Number.isSafeInteger(page.offset) || page.offset < 0 || !Number.isSafeInteger(page.total) || page.total < 0
+      || sourceAfter === undefined && page.offset !== 0 || page.offset + items.length > page.total
+      || (page.offset + items.length === page.total) !== (page.next === undefined)
+      || page.next !== undefined && (!locator(page.next) || page.next === sourceAfter || !items.length)
+      || items.some((item, index) => index > 0 && compare(items[index - 1], item) >= 0)
+      || new Set(items.map(item => item.eventKey)).size !== items.length) throw unavailable();
+    if (page.counts != null && (!Array.isArray(page.counts) || page.counts.length !== countWindows.length
+      || page.counts.some((count, index) => !Number.isSafeInteger(count) || count < 0
+        || count < items.filter(item => item.at >= countWindows[index].start && item.at < countWindows[index].end).length)))
+      throw unavailable();
+    if (page.counts == null) complete = false;
+    else if (page.counts.reduce((total, count) => total + count, 0) > page.total) throw unavailable();
+    const binding = hash({ actor, m, periods, active, snapshot: page.snapshot, total: page.total,
+      complete: source.complete, counts: page.counts ?? null });
+    return { source, items, binding, pageHash: hash({ source: { ...source, entries: items.map(item => item.original) } }), sourceAfter };
+  };
+  let current = await read(saved?.sourceAfter, saved?.snapshot), offset = 0;
+  if (!current.source?.page) return legacy({ source: current.source, items: current.items });
+  if (after !== undefined && !saved) throw unavailable();
+  const observed = [current];
+  if (saved) {
+    if (current.binding !== saved.binding || current.pageHash !== saved.pageHash) throw unavailable();
+    offset = current.items.findIndex(item => item.original === saved.last) + 1;
+    if (!offset) throw unavailable();
+    if (offset === current.items.length && current.source.page.next !== undefined) {
+      const previous = current;
+      current = await read(previous.source!.page!.next, previous.source!.page!.snapshot);
+      if (!current.source?.page || current.binding !== previous.binding || !current.items.length
+        || current.source.page.offset !== previous.source!.page!.offset + previous.items.length
+        || compare(previous.items[previous.items.length - 1], current.items[0]) >= 0) throw unavailable();
+      observed.push(current);
+      offset = 0;
+    } else if (offset >= current.items.length) throw unavailable();
+  }
+  // 连续页的位置可证明时间边界前的项数。不能仅凭提供方计数不小于本页就报整期完整。
+  const countsProven = () => {
+    const source = current.source!.page!, counts = source.counts;
+    if (counts == null) return false;
+    if (countWindows[0]?.start === window.start && countWindows.at(-1)?.end === window.end
+      && countWindows.every((item, index) => index === 0 || countWindows[index - 1].end === item.start)
+      && counts.reduce((total, count) => total + count, 0) !== source.total) throw unavailable();
+    const before = (at: string) => {
+      if (at <= window.start) return [0, 0];
+      if (at >= window.end) return [source.total, source.total];
+      let lower = 0, upper = source.total;
+      for (const page of observed) {
+        const count = page.items.filter(item => item.at < at).length, offset = page.source!.page!.offset;
+        if (count) lower = Math.max(lower, offset + count);
+        if (count < page.items.length) upper = Math.min(upper, offset + count);
+      }
+      if (lower > upper) throw unavailable();
+      return [lower, upper];
+    };
+    let exact = true;
+    for (const [index, window] of countWindows.entries()) {
+      const [startLower, startUpper] = before(window.start), [endLower, endUpper] = before(window.end);
+      const lower = Math.max(0, endLower - startUpper), upper = endUpper - startLower;
+      if (counts[index] < lower || counts[index] > upper) throw unavailable();
+      if (lower !== upper) exact = false;
+    }
+    return exact;
+  };
+  let proven = countsProven();
+  if (!proven && current.sourceAfter !== undefined && observed.every(page => page.sourceAfter !== undefined)) {
+    const first = await read(undefined, current.source!.page!.snapshot);
+    if (!first.source?.page || first.binding !== current.binding) throw unavailable();
+    observed.push(first);
+    proven = countsProven();
+  }
+  if (!proven) complete = false;
+  const page = current.items.slice(offset, offset + 4), counts: (number | null)[] = periods.map(() => complete ? 0 : null);
+  if (complete) for (const [index, count] of current.source!.page!.counts!.entries()) {
+    const bucket = countWindows[index].index, total = counts[bucket]! + count;
+    if (!Number.isSafeInteger(total)) throw unavailable();
+    counts[bucket] = total;
+  }
+  return { complete, slots: page.flatMap(item => item.slot ? [item.slot] : []), counts,
+    proof: hash({ active, proofs: observed.map(page => page.pageHash), complete, counts, binding: current.binding }),
+    ...(page.length && (offset + page.length < current.items.length || current.source!.page!.next !== undefined)
+      ? { next: encodeCursor({ binding: current.binding, snapshot: current.source!.page!.snapshot, pageHash: current.pageHash,
+        last: page[page.length - 1].original, ...(current.sourceAfter !== undefined && { sourceAfter: current.sourceAfter }) }) } : {}) };
 }
 
 /** 登记步骤只作原收据的定位。即使任务已结束，也不能凭状态推断原业务结果。 */
@@ -225,25 +363,19 @@ export function bindJobHistory(history: DelegatedJobHistory, host: {
       };
       await authorize();
       const now = ports.clock(), periods = closedPeriods(m, firstPeriodStart, now);
-      const { complete, slots } = await expectedIn(tx, history, m, { start: firstPeriodStart, end: periods[1].end });
-      const binding = hash({ actor, m, periods, complete, slots });
-      const cursor = (slot: Slot) => hash({ binding, eventKey: slot.eventKey });
-      const offset = after === undefined ? 0 : slots.findIndex(slot => cursor(slot) === after) + 1;
-      if (after !== undefined && (!offset || offset >= slots.length)) throw unavailable();
-      const page = slots.slice(offset, offset + 4), rows: Row[] = [];
-      for (const slot of page) {
+      const expected = await expectedIn(tx, history, m, periods, actor, after), rows: Row[] = [];
+      for (const slot of expected.slots) {
         signal.throwIfAborted();
         rows.push(await rowIn(tx, ports, history, actor, m, slot, now, signal));
       }
-      const counts = periods.map(period => complete ? slots.filter(slot => slot.revision !== null
-        && slot.at >= period.start && slot.at < period.end).length : null);
+      if ((await expectedIn(tx, history, m, periods, actor, after)).proof !== expected.proof) throw unavailable();
       await host.requireData(tx);
       const current = await history.memberIn(tx);
       if (!current || hash(current) !== hash(actor)) throw unavailable();
       await authorize();
       return { mandateId, revision: m.revision, policyRevision: m.policy.revision, policyHash: m.policy.sourceHash,
-        timeZone: m.policy.timeZone, periods, observedAt: now.toISOString(), sourceComplete: complete, counts, rows,
-        ...(offset + page.length < slots.length && { next: cursor(page[page.length - 1]) }) };
+        timeZone: m.policy.timeZone, periods, observedAt: now.toISOString(), sourceComplete: expected.complete, counts: expected.counts, rows,
+        ...(expected.next !== undefined && { next: expected.next }) };
     }, serial);
   });
 }
