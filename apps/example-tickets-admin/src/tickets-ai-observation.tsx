@@ -20,7 +20,8 @@ import { readTicketsAttentionQuery, readTicketsHistoryState, readTicketsReceiptQ
   type TicketsHistoryView, type TicketsOriginalAttentionFocus, type TicketsOriginalReceiptFocus } from "./tickets-task-history-location";
 import { watchTicketsTaskChanges } from "./tickets-task-changes";
 import { readTicketsReadCollaborationResult, TicketsReadCollaborationResultView, TicketsReadCollaborationRecovery,
-  TicketsReadCollaborationHost, TicketsReadCollaborationControl } from "./tickets-read-collaboration";
+  TicketsReadCollaborationHost, TicketsReadCollaborationControl, isTicketsReadCollaborationManualHandoff,
+  TicketsReadCollaborationManualHandoffNotice } from "./tickets-read-collaboration";
 import type { TicketsReadCollaborationSelection } from "./tickets-collaboration-metadata";
 import styles from "./tickets-ai-debug.module.css";
 
@@ -132,6 +133,7 @@ function TicketsTaskObservations({ taskId, focusFromUrl, receiptFromUrl, visibil
   const [searchDraft, setSearchDraft] = useState(retained?.filters.query ?? "");
   const [listRead, setListRead] = useState<TicketListRead>(), [result, setResult] = useState<Result>();
   const [readCollaboration, setReadCollaboration] = useState<TicketsReadCollaborationResult>();
+  const [manualHandoff, setManualHandoff] = useState(false);
   const selected = useMemo(() => collaboration ? createTicketsReadCollaborationContract(collaboration) : undefined, [collaboration]);
   const latestList = useRef<TicketListRead | undefined>(undefined), listGeneration = useRef(0);
   const [metadata, setMetadata] = useState<TaskMetadata>();
@@ -166,7 +168,7 @@ function TicketsTaskObservations({ taskId, focusFromUrl, receiptFromUrl, visibil
   };
   const publishDetailDeadline = (deadline: number) => { currentDeadline.current = deadline; setDetailDeadline(deadline); };
   const clearResult = () => {
-    setResult(undefined); setReadCollaboration(undefined); setSource(undefined); setApproval(undefined);
+    setResult(undefined); setReadCollaboration(undefined); setManualHandoff(false); setSource(undefined); setApproval(undefined);
     setDiagnostics(undefined); setDiagnosticsFailed(false); setTicketOpenFailed(false);
   };
   const clearDetail = () => {
@@ -360,14 +362,20 @@ function TicketsTaskObservations({ taskId, focusFromUrl, receiptFromUrl, visibil
     if (collaboration && initial.sceneCode === collaboration.sceneCode) {
       if (focus || receiptFocus) { setFocusIssue("changed"); finishDetail(initial, read); return; }
       if (!resultReadable) { finishDetail(initial, read); return; }
-      const observed = await optionalOriginalRead(read, () => readTicketsReadCollaborationResult(runtime, collaboration, id, read.signal,
-        () => { read.check(); return true; }, { task: initial, until: currentDeadline.current }));
+      let requiresHandoff = false;
+      const observed = await optionalOriginalRead(read, async () => {
+        try { return await readTicketsReadCollaborationResult(runtime, collaboration, id, read.signal,
+          () => { read.check(); return true; }, { task: initial, until: currentDeadline.current }); }
+        catch (error) { read.check(); requiresHandoff = isTicketsReadCollaborationManualHandoff(error); throw error; }
+      });
       read.check();
       if (observed) {
         publishDetailDeadline(Math.min(currentDeadline.current, observed.until));
         setReadCollaboration(observed.value); finishDetail(observed.value.task, read);
       } else {
         const final = await exactMetadata(id, read);
+        // 原结果拒绝的处置仍须同一获权根任务支持；不能套用到 C05 或其他场景。
+        setManualHandoff(requiresHandoff && JSON.stringify(final) === JSON.stringify(initial));
         finishDetail(final, read);
       }
       return;
@@ -573,7 +581,7 @@ function TicketsTaskObservations({ taskId, focusFromUrl, receiptFromUrl, visibil
   }
   return <div className={styles.stack} aria-busy={busy} data-tickets-ai-observation="tasks">
     <p>{text("仅查看当前成员受权的工单任务。读取轨迹不会执行动作；未取得原记录时不能推断未消耗。", "View ticket tasks authorized for the current member. Reading history does not execute actions. Missing records do not prove no consumption.")}</p>
-    {!taskId && collaboration && originalReadable && <TicketsReadCollaborationRecovery descriptor={collaboration}
+    {!taskId && originalReadable && <TicketsReadCollaborationRecovery descriptor={collaboration}
       isCurrent={() => !!boundary.current && pageCurrent(boundary.current)} onTask={id => goToHistory(retained, id)} />}
     {taskId ? <div className={styles.actions}>
       <Button onClick={() => goToHistory(retained)}>{text("返回本人任务", "Back to my tasks")}</Button>
@@ -645,6 +653,7 @@ function TicketsTaskObservations({ taskId, focusFromUrl, receiptFromUrl, visibil
     {detailVisible && readCollaboration && collaboration && <TicketsReadCollaborationResultView value={readCollaboration}
       delivery={{ descriptor: collaboration, until: detailDeadline,
         isCurrent: () => !!boundary.current && pageCurrent(boundary.current) && !!selectedRead && detailCurrent(selectedRead) }} />}
+    {detailVisible && manualHandoff && <TicketsReadCollaborationManualHandoffNotice />}
     {detailVisible && metadata && !result && !readCollaboration && <Alert type="warning" title={text("已核对原任务摘要；当前未展示原结果", "Original task summary verified; result is not displayed")}
       description={<><code>{metadata.taskId}</code> · {statusNames[metadata.status][en ? 1 : 0]} · <time dateTime={metadata.updatedAt}>
         {new Date(metadata.updatedAt).toLocaleString(locale)}</time></>} />}

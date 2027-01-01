@@ -202,6 +202,12 @@ export const TicketsReadCollaborationStatusSchema = z.object({ descriptor: Ticke
 export const TICKETS_READ_COLLABORATION_STATUS_HTTP = { path: "/ai/read-collaboration-status",
   body: TicketsReadCollaborationStatusInputSchema, response: TicketsReadCollaborationStatusSchema } as const;
 export type TicketsReadCollaborationStatus = z.infer<typeof TicketsReadCollaborationStatusSchema>;
+/** 缺当前 binding 时仍可显式定位原号；没有 descriptor 就不能解释或交付成功正文。
+ * 只读定位不证明原号存在、当前可新建或获准续接，HTTP 仍核当前原读权。 */
+export const TICKETS_READ_COLLABORATION_ORIGINAL_HTTP = { path: "/ai/read-collaboration/original",
+  body: TICKETS_AI_TASK_INPUTS.originalInput } as const;
+export const TicketsReadCollaborationManualHandoffSchema = z.object({ code: z.literal("AI_RESOURCE_UNAVAILABLE"),
+  retryable: z.literal(false), nextAction: z.literal("manual_handoff") }).strict();
 export const TicketsReadCollaborationSourceSchema = z.object({ ticketId: TicketIdSchema,
   expectedRevision: ChangeTicketStateSchema.shape.expectedRevision, originalOperationId: TicketIdSchema }).strict();
 
@@ -289,7 +295,7 @@ export function createTicketsReadCollaborationContract(value: unknown) {
       [Action in TicketsAiTaskAction]: { path: string; body: typeof inputs[Action]; response: typeof responses[Action] }
     };
   // 创建操作号与本人业务原操作号各有职责。同号查询只定位原创建，不携带当前配置或新输入。
-  const original = z.object({ operationId: TicketIdSchema }).strict();
+  const original = TICKETS_READ_COLLABORATION_ORIGINAL_HTTP.body;
   const create = original.extend({ template, configurationRevision: revision, source: TicketsReadCollaborationSourceSchema }).strict();
   const observedTask = originalTask.options[0].shape.task.extend({ sceneCode: z.literal(descriptor.sceneCode),
     sceneVersion: z.literal(descriptor.sceneVersion) });
@@ -307,7 +313,7 @@ export function createTicketsReadCollaborationContract(value: unknown) {
     responses: { create: observation, original: observation, delivery,
       controlState: TicketsCollaborationControlStateSchema, control: TicketsCollaborationControlResultSchema },
     http: { create: { path: "/ai/read-collaboration/create", body: create, response: observation },
-      original: { path: "/ai/read-collaboration/original", body: original, response: observation },
+      original: { ...TICKETS_READ_COLLABORATION_ORIGINAL_HTTP, response: observation },
       delivery: { path: TICKETS_AI_TASK_HTTP.result.path, body: deliveryInput, response: delivery },
       controlState: { path: "/ai/read-collaboration/control-state", body: taskRef, response: TicketsCollaborationControlStateSchema },
       control: { path: "/ai/read-collaboration/control", body: TicketsCollaborationControlCommandSchema, response: TicketsCollaborationControlResultSchema } } } as const;

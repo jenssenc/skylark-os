@@ -3,11 +3,13 @@
 import { useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { CORE_AI_MEMBER_COLLABORATIONS_HTTP as directory } from "@rental-os/core-contracts/ai/http";
 import { coreAiCollaborationConfigurationKey as referenceKey, type CoreAiMemberCollaboration } from "@rental-os/core-contracts/ai/collaboration-configuration";
-import { createTicketsReadCollaborationContract, TICKETS_READ_COLLABORATION_STATUS_HTTP, type TicketsReadCollaborationDescriptor,
+import { createTicketsReadCollaborationContract, TICKETS_READ_COLLABORATION_STATUS_HTTP, TICKETS_READ_COLLABORATION_ORIGINAL_HTTP,
+  TicketsReadCollaborationManualHandoffSchema, type TicketsReadCollaborationDescriptor,
   type TicketsReadCollaborationStatus, type TicketsReadCollaborationObservation, type TicketsReadCollaborationResult,
   type TicketsReadCollaborationTaskResponses, type TicketsReadCollaborationDelivery, type TicketsCollaborationControlAction,
   type TicketsCollaborationControlState, type TicketsCollaborationControlResult } from "@rental-os/example-tickets-core/ai-http";
 import { bindAiTaskMetadataWindow, isAiTaskMetadataPage } from "@rental-os/platform-contracts";
+import { TICKETS_CORE_ID } from "@rental-os/example-tickets-core/contracts";
 import type { AgentCollaborationContribution, AgentCollaborationProps } from "@rental-os/platform-admin/application";
 import { AgentTaskDeliverySummary, ORIGINAL_TASK_DETAIL_READ_WINDOW_MS, useLocale, useOriginalTaskReadExpiry } from "@rental-os/platform-admin/core";
 import { useAdminRuntime, useAdminSession, type AdminRuntime } from "@rental-os/platform-admin/runtime";
@@ -16,6 +18,19 @@ import styles from "./tickets-ai-debug.module.css";
 import { TicketsReadCollaborationSelectionSchema, type TicketsReadCollaborationSelection } from "./tickets-collaboration-metadata";
 
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+/** 只认原服务明确返回的处置依据，不从错误文字、普通不可用或客户端版本推断。 */
+export function isTicketsReadCollaborationManualHandoff(error: unknown) {
+  const response = (error as { response?: { status?: unknown; data?: unknown } } | null)?.response;
+  return response?.status === 503 && TicketsReadCollaborationManualHandoffSchema.safeParse(response.data).success;
+}
+
+export function TicketsReadCollaborationManualHandoffNotice() {
+  const { locale } = useLocale(), en = locale === "en-US";
+  return <Alert type="warning" title={en ? "Reconcile this original collaboration manually" : "原协作需按原号人工核对"}
+    description={en ? "Keep the original operation or task ID. An authorized operator must check the original version and records. This page will not recreate, redispatch or resume the task."
+      : "请保留原交办号或任务号，由有权人员核对原版本与原记录。页面不会重新创建、派发或续接任务。"} />;
+}
+
 export function matchesTicketsReadCollaboration(descriptor: TicketsReadCollaborationSelection, member: CoreAiMemberCollaboration) {
   return referenceKey(descriptor.reference) === referenceKey(member.reference) && member.executionGranted === false
     && member.coordinator === "ticket" && member.nodes.length === 2 && ["ticket", "receipt"].every(id => {
@@ -109,7 +124,7 @@ export async function readTicketsReadCollaborationResult(runtime: AdminRuntime, 
   const consume = async (action: "taskList" | "result", input: unknown) => {
     boundary.check(); const route = contract.task.http[action];
     const raw = await runtime.request(`/cores/${descriptor.reference.coreId}${route.path}`, { method: "post",
-      data: route.body.parse(input), signal: boundary.active, retryAuthentication: false });
+      data: route.body.parse(input), signal: boundary.active, retryAuthentication: false }).catch(error => { boundary.check(); throw error; });
     boundary.check(); return route.response.parse(raw);
   };
   const query = { taskIds: [taskId], limit: 1, sceneCode: descriptor.sceneCode }, started = performance.now();
@@ -159,7 +174,7 @@ export async function readTicketsReadCollaborationDelivery(runtime: AdminRuntime
   boundary.check();
   if (!(basis.until > performance.now())) throw Error("AI_SCOPE_CHANGED");
   const raw = await runtime.request(`/cores/${descriptor.reference.coreId}${route.path}`, { method: "post",
-    data: route.body.parse({ taskId, view: "delivery" }), signal: boundary.active, retryAuthentication: false });
+    data: route.body.parse({ taskId, view: "delivery" }), signal: boundary.active, retryAuthentication: false }).catch(error => { boundary.check(); throw error; });
   boundary.check(); const value = route.response.parse(raw), task = value.delivery.verification.plans.task;
   if (value.taskId !== taskId || value.collaborationRevision !== original.collaborationRevision || value.planRevision !== original.planRevision
     || referenceKey(value.template) !== referenceKey(original.template) || task.taskId !== taskId || task.revision !== original.task.revision
@@ -182,12 +197,13 @@ export function TicketsReadCollaborationDeliveryView({ descriptor, basis, isCurr
   const [readyOwner, setReadyOwner] = useState<string>();
   const [report, setReport] = useState<CollaborationDeliveryRead & { owner: string }>();
   const [busy, setBusy] = useState(false), [failed, setFailed] = useState(false), [expired, setExpired] = useState(false);
+  const [manualHandoff, setManualHandoff] = useState(false);
   const current = () => {
     const now = runtime.getSession();
     return mounted.current && latest.current.owner === owner && latest.current.isCurrent() && basis.until > performance.now()
       && now.sessionVerified && !document.hidden && identity === JSON.stringify([runtime.currentSessionEpoch(), now.tenant?.tenantId, now.user]);
   };
-  const retire = () => { flight.current?.abort(); flight.current = undefined; setReport(undefined); setBusy(false); };
+  const retire = () => { flight.current?.abort(); flight.current = undefined; setReport(undefined); setBusy(false); setManualHandoff(false); };
   useLayoutEffect(() => {
     mounted.current = true; retire(); setReadyOwner(owner); setFailed(false); setExpired(false);
     const withdraw = () => { if (!current()) retire(); };
@@ -197,19 +213,20 @@ export function TicketsReadCollaborationDeliveryView({ descriptor, basis, isCurr
   useOriginalTaskReadExpiry(Math.min(basis.until, report?.until ?? Infinity), () => { retire(); setExpired(true); });
   const read = async () => {
     if (!current() || flight.current) throw Error("AI_SCOPE_CHANGED");
-    const controller = new AbortController(); flight.current = controller; setReport(undefined); setBusy(true); setFailed(false); setExpired(false);
+    const controller = new AbortController(); flight.current = controller; setReport(undefined); setBusy(true); setFailed(false); setExpired(false); setManualHandoff(false);
     try {
       const next = await readTicketsReadCollaborationDelivery(runtime, descriptor, basis, controller.signal, current);
       if (!current() || controller.signal.aborted || flight.current !== controller) throw Error("AI_SCOPE_CHANGED");
       setReport({ ...next, owner });
-    } catch (error) { if (current() && flight.current === controller) { setReport(undefined); setFailed(true); } throw error; }
+    } catch (error) { if (current() && flight.current === controller) { setReport(undefined); setFailed(true); setManualHandoff(isTicketsReadCollaborationManualHandoff(error)); } throw error; }
     finally { if (flight.current === controller) { flight.current = undefined; if (current()) setBusy(false); } }
   };
   const visible = report?.owner === owner && current() && report.until > performance.now() ? report : undefined;
   return <section className={styles.stack} aria-label={text("整次交付核对", "Verify this delivery")} aria-busy={busy}>
     <ActionButton intent="review" label={text("核对本次交付与用量", "Verify delivery and usage")} disabled={busy || readyOwner !== owner || !current()} onAction={read} />
     {busy && <p role="status">{text("正在按原任务核对交付与用量…", "Verifying delivery and usage for the original task…")}</p>}
-    {failed && <Alert type="warning" title={text("本次交付与用量尚不可核实，请重新读取同一原任务。", "Delivery and usage remain unverified. Read the same original task again.")} />}
+    {failed && (manualHandoff && current() ? <TicketsReadCollaborationManualHandoffNotice />
+      : <Alert type="warning" title={text("本次交付与用量尚不可核实，请重新读取同一原任务。", "Delivery and usage remain unverified. Read the same original task again.")} />)}
     {expired && <p role="status">{text("上次交付核对已到期，请重新读取原任务。", "The last delivery check has expired. Read the original task again.")}</p>}
     {visible && <AgentTaskDeliverySummary report={visible.value.delivery} />}
   </section>;
@@ -379,39 +396,50 @@ export function createTicketsReadCollaborationContribution(selection: TicketsRea
 }
 
 /** 原读页独立恢复交办；不以当前成员仍可新建该模板为前置。 */
-export function TicketsReadCollaborationRecovery({ descriptor, isCurrent, onTask }: { descriptor: TicketsReadCollaborationDescriptor;
+export function TicketsReadCollaborationRecovery({ descriptor, isCurrent, onTask }: { descriptor?: TicketsReadCollaborationDescriptor;
   isCurrent(): boolean; onTask(taskId: string): void }) {
   const runtime = useAdminRuntime(), session = useAdminSession(), { locale } = useLocale(), id = useId();
   const text = (zh: string, en: string) => locale === "en-US" ? en : zh;
   const identity = JSON.stringify([runtime.currentSessionEpoch(), session.tenant?.tenantId, session.user, descriptor]);
   const [operationId, setOperationId] = useState(""), [busy, setBusy] = useState(false), [unresolved, setUnresolved] = useState(false);
+  const [manualHandoff, setManualHandoff] = useState(false);
   const flight = useRef<AbortController | undefined>(undefined), latest = useRef({ identity, isCurrent });
   latest.current = { identity, isCurrent };
   useLayoutEffect(() => {
-    flight.current?.abort(); flight.current = undefined; setOperationId(""); setBusy(false); setUnresolved(false);
+    flight.current?.abort(); flight.current = undefined; setOperationId(""); setBusy(false); setUnresolved(false); setManualHandoff(false);
     return () => flight.current?.abort();
   }, [identity]);
   const read = async () => {
     if (flight.current || !latest.current.isCurrent()) throw Error("AI_SCOPE_CHANGED");
-    const controller = new AbortController(); flight.current = controller; setBusy(true); setUnresolved(false);
+    const controller = new AbortController(); flight.current = controller; setBusy(true); setUnresolved(false); setManualHandoff(false);
     try {
       const boundary = readBoundary(runtime, controller.signal, () => latest.current.identity === identity && latest.current.isCurrent());
-      const contract = createTicketsReadCollaborationContract(descriptor), data = contract.inputs.original.parse({ operationId });
-      const raw = await runtime.request(`/cores/${descriptor.reference.coreId}${contract.http.original.path}`, { method: "post", data,
-        signal: boundary.active, retryAuthentication: false });
+      const route = TICKETS_READ_COLLABORATION_ORIGINAL_HTTP, data = route.body.parse({ operationId });
+      const raw = await runtime.request(`/cores/${TICKETS_CORE_ID}${route.path}`, { method: "post", data,
+        signal: boundary.active, retryAuthentication: false }).catch(error => { boundary.check(); throw error; });
       boundary.check();
+      // 无本版 descriptor 只消费原服务的无正文指引，不以成功回包推算场景或展示旧内容。
+      if (!descriptor) { setUnresolved(true); return; }
+      const contract = createTicketsReadCollaborationContract(descriptor);
       const result = contract.responses.original.parse(raw);
       if (result.operationId !== data.operationId) throw Error("AI_REVISION_CONFLICT");
       if (result.state === "observed") onTask(result.task.taskId);
       else setUnresolved(true);
-    } catch (error) { if (!controller.signal.aborted && latest.current.identity === identity) setUnresolved(true); throw error; }
+    } catch (error) {
+      if (!controller.signal.aborted && latest.current.identity === identity && latest.current.isCurrent()) {
+        setUnresolved(true); setManualHandoff(isTicketsReadCollaborationManualHandoff(error));
+      }
+      throw error;
+    }
     finally { if (flight.current === controller) { flight.current = undefined; if (!controller.signal.aborted && latest.current.identity === identity) setBusy(false); } }
   };
   return <section className={styles.stack} aria-label={text("核回原协作交办", "Recover original collaboration")}>
     <label htmlFor={id}>{text("原协作交办号", "Original collaboration operation ID")}</label>
-    <Input id={id} value={operationId} disabled={busy} onChange={e => { setUnresolved(false); setOperationId(e.target.value); }} />
-    <ActionButton intent="review" label={text("按原号打开获权任务", "Open authorized task by original operation")} disabled={busy || !operationId} onAction={read} />
-    {unresolved && <Alert type="warning" title={text("原交办仍待核实，请保留原号；不会重新创建或派发。", "The original collaboration remains unresolved. Keep its ID; it will not be created or dispatched again.")} />}
+    <Input id={id} value={operationId} disabled={busy} onChange={e => { setUnresolved(false); setManualHandoff(false); setOperationId(e.target.value); }} />
+    <ActionButton intent="review" label={descriptor ? text("按原号打开获权任务", "Open authorized task by original operation")
+      : text("按原号核对原协作", "Reconcile collaboration by original operation")} disabled={busy || !operationId} onAction={read} />
+    {unresolved && (manualHandoff && latest.current.identity === identity && isCurrent() ? <TicketsReadCollaborationManualHandoffNotice />
+      : <Alert type="warning" title={text("原交办仍待核实，请保留原号；不会重新创建或派发。", "The original collaboration remains unresolved. Keep its ID; it will not be created or dispatched again.")} />)}
   </section>;
 }
 
@@ -423,6 +451,7 @@ export function TicketsReadCollaborationPanel({ status, collaboration, isCurrent
   const identity = JSON.stringify([runtime.currentSessionEpoch(), session.tenant?.tenantId, session.user]), owner = JSON.stringify([identity, collaboration, status]);
   const [ticketId, setTicketId] = useState(""), [originalOperationId, setOriginalOperationId] = useState(""), [revision, setRevision] = useState("");
   const [operationId, setOperationId] = useState(""), [busy, setBusy] = useState(false), [failed, setFailed] = useState(false);
+  const [manualHandoff, setManualHandoff] = useState(false);
   const [observed, setObserved] = useState<TicketsReadCollaborationObservation>(), [result, setResult] = useState<{ value: TicketsReadCollaborationResult; until: number }>();
   const mounted = useRef(false), flight = useRef<AbortController | undefined>(undefined), latest = useRef({ owner, isCurrent });
   latest.current = { owner, isCurrent };
@@ -431,7 +460,7 @@ export function TicketsReadCollaborationPanel({ status, collaboration, isCurrent
     return mounted.current && latest.current.owner === owner && !document.hidden && latest.current.isCurrent()
       && now.sessionVerified && JSON.stringify([runtime.currentSessionEpoch(), now.tenant?.tenantId, now.user]) === identity;
   };
-  const retire = () => { flight.current?.abort(); flight.current = undefined; setObserved(undefined); setResult(undefined); setBusy(false); };
+  const retire = () => { flight.current?.abort(); flight.current = undefined; setObserved(undefined); setResult(undefined); setBusy(false); setManualHandoff(false); };
   useLayoutEffect(() => {
     mounted.current = true; retire(); setTicketId(""); setOriginalOperationId(""); setRevision(""); setOperationId("");
     const withdraw = () => { if (!current()) retire(); };
@@ -441,7 +470,8 @@ export function TicketsReadCollaborationPanel({ status, collaboration, isCurrent
   useOriginalTaskReadExpiry(result?.until ?? Infinity, () => setResult(undefined));
   const perform = async (create: boolean) => {
     if (!current() || flight.current) throw Error("AI_SCOPE_CHANGED");
-    const controller = new AbortController(); flight.current = controller; setBusy(true); setFailed(false); setObserved(undefined); setResult(undefined);
+    const controller = new AbortController(); flight.current = controller; setBusy(true); setFailed(false); setObserved(undefined); setResult(undefined); setManualHandoff(false);
+    let originalRead = false;
     try {
       const boundary = readBoundary(runtime, controller.signal, current);
       const fresh = await readTicketsReadCollaborationStatus(runtime, { reference: descriptor.reference, roles: descriptor.roles }, boundary.active, current);
@@ -471,16 +501,24 @@ export function TicketsReadCollaborationPanel({ status, collaboration, isCurrent
         value = contract.inputs.original.parse({ operationId });
       }
       boundary.check();
-      const raw = await runtime.request(`/cores/${descriptor.reference.coreId}${route.path}`, { method: "post", data: value, signal: boundary.active, retryAuthentication: false });
+      originalRead = !create;
+      const raw = await runtime.request(`/cores/${descriptor.reference.coreId}${route.path}`, { method: "post", data: value, signal: boundary.active, retryAuthentication: false })
+        .catch(error => { boundary.check(); throw error; });
       boundary.check();
       const next = contract.responses.original.parse(raw), requested = contract.inputs.original.parse(create ? { operationId: (value as { operationId: string }).operationId } : value);
       if (next.operationId !== requested.operationId) throw Error("AI_REVISION_CONFLICT");
       setObserved(next);
       if (next.state === "observed" && fresh.value.result.state === "available") {
+        originalRead = true;
         const read = await readTicketsReadCollaborationResult(runtime, descriptor, next.task.taskId, boundary.active, current);
         boundary.check(); if (!same(read.value.source, next.source)) throw Error("AI_REVISION_CONFLICT"); setResult(read);
       }
-    } catch (error) { if (current() && flight.current === controller) { setFailed(true); setObserved(undefined); setResult(undefined); } throw error; }
+    } catch (error) {
+      if (current() && flight.current === controller) {
+        setFailed(true); setObserved(undefined); setResult(undefined); setManualHandoff(originalRead && isTicketsReadCollaborationManualHandoff(error));
+      }
+      throw error;
+    }
     finally { if (flight.current === controller) { flight.current = undefined; if (current()) setBusy(false); } }
   };
   const eligible = status.create.state === "available" && matchesTicketsReadCollaboration(descriptor, collaboration) && isCurrent();
@@ -498,9 +536,9 @@ export function TicketsReadCollaborationPanel({ status, collaboration, isCurrent
     <Input id={id + "-operation"} value={operationId} disabled={busy} onChange={e => { retire(); setOperationId(e.target.value); }} />
     <ActionButton intent="review" label={text("只核回原交办", "Read original collaboration only")} disabled={status.original.state !== "available" || busy || !operationId} onAction={() => perform(false)} />
     {busy && <p role="status">{text("正在核对原任务…", "Checking the original task…")}</p>}
-    {failed && <Alert type="warning" title={operationId
+    {failed && (manualHandoff && current() ? <TicketsReadCollaborationManualHandoffNotice /> : <Alert type="warning" title={operationId
       ? text("原结果未完整取得，请保留原交办号核对，不要重新创建。", "The original result is incomplete. Keep the operation ID and reconcile without creating another task.")
-      : text("尚未取得可办理依据，请重新核对当前条件。", "The required basis is unavailable. Read the current conditions again.")} />}
+      : text("尚未取得可办理依据，请重新核对当前条件。", "The required basis is unavailable. Read the current conditions again.")} />)}
     {observed?.state === "observed" && <p>{text("原任务已观察到，创建不代表岗位已完成。", "The original task was observed; creation does not establish role completion.")} <code>{observed.task.taskId}</code></p>}
     {observed && observed.state !== "observed" && <p>{text("原交办保持待核，缺记录不表示可以重发。", "The original collaboration remains unresolved. Missing records do not permit resubmission.")}</p>}
     {result && current() && <TicketsReadCollaborationResultView value={result.value} delivery={{ descriptor, until: result.until, isCurrent: current }} />}
