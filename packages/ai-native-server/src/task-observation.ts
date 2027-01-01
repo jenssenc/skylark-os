@@ -24,6 +24,8 @@ import type { AiTaskGoalVerificationReadDraft } from '@rental-os/platform-contra
 export { aiTaskMetadataQuerySchema, type AiTaskListAuthority } from './runtime/ai-task-list.repository';
 export { TaskEventReader, type TaskEventDatabase, type TaskResultKind } from './runtime/task-event-reader';
 export { aiTaskAccessFromContext } from './runtime/task-owner-access';
+/** Keep inferred Core declarations on this formal entry instead of an internal dist path. */
+export type { AiPersistenceScopeColumns as AiTaskAccessScope } from './runtime/persistence-scope';
 export { aiTaskHasUnresolvedEffects, aiTaskHasUnsettledExecution, canSettlePendingCancellation } from './runtime/task-unresolved-effects';
 export { createRelatedTaskObservation, type TaskReadRelationSource, type TaskRelationSubject } from './runtime/task-related-read';
 export { createPersistedTaskReadRelationSource, type TaskReadRelationDatabase, type TaskReadRelationPolicy } from './runtime/task-read-relation.source';
