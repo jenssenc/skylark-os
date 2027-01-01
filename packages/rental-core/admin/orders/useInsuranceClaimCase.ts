@@ -2,6 +2,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { formSnapshotFingerprint } from "@rental-os/platform-admin/forms";
 import { CLAIM_SUBMIT, CLAIM_VERIFY, CLAIM_VIEW, INSURANCE_CLAIM_ACTIONS, INSURANCE_CLAIM_STATES, assetProfileId, claimOperationId,
+  claimFundLink, claimFundLinkReceipt, insuranceClaimFundLinks, type ClaimFundLink, type InsuranceClaimFundLine, type InsuranceClaimFundReceipt,
   claimPaymentCheck, claimProviderEvidence, claimSubmission, coveredLoss, insuranceClaimPayment, insuranceHash, insuranceTime } from "@rental-os/rental-core";
 import { createRentalStaffInsuranceApi, createRentalStaffInsuranceClaimsApi, type ClaimPaymentCheck, type ClaimSubmission,
   type InsuranceClaimAction, type InsuranceClaimDetail, type InsuranceClaimReceipt, type RentalInsuranceList } from "@rental-os/rental-core/clients/staff";
@@ -9,13 +10,15 @@ import { rentalOrderSessionIdentity, rentalOrderSessionScope, useRentalOrderCont
 import { useInsuranceClaimCaseText } from "./insurance-claim-case-messages";
 
 export type InsuranceClaimCaseProps = { orderId: string; caseId: string; scope: string; revision: number; orderCurrency?: string };
-type Reference = { insuranceId: string; operationId: string; action: InsuranceClaimAction; expectedRevision: number;
+type Reference = { insuranceId: string; operationId: string; action: InsuranceClaimAction | "link_funds"; expectedRevision: number;
   requestId: string | null; transactionId: string | null };
-export type InsuranceCaseReceipt = InsuranceClaimReceipt & { referenceCleanupPending?: true };
-type Command = { action: "submit"; value: ClaimSubmission } | { action: "verify"; value: ClaimPaymentCheck };
+export type InsuranceCaseReceipt = (InsuranceClaimReceipt | (InsuranceClaimFundReceipt & { action: "link_funds" }))
+  & { referenceCleanupPending?: true };
+type Command = { action: "submit"; value: ClaimSubmission } | { action: "verify"; value: ClaimPaymentCheck }
+  | { action: "link_funds"; value: ClaimFundLink };
 const uuid = (value: unknown) => typeof value === "string" && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/iu.test(value);
 const same = (left: unknown, right: unknown) => formSnapshotFingerprint(left) === formSnapshotFingerprint(right);
-const actions = [...INSURANCE_CLAIM_ACTIONS, "verify_payment"] as const;
+const actions = [...INSURANCE_CLAIM_ACTIONS, "verify_payment", "link_funds"] as const;
 function parseReference(value: unknown): Reference | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const ref = value as Reference;
@@ -130,8 +133,55 @@ export function useInsuranceClaimCase(props: InsuranceClaimCaseProps) {
     && (row.originalTransactionId === null || original.payments.some(payment =>
       payment.transactionId === row.originalTransactionId && payment.direction === "payment" && payment.verifiedAt !== null));
   const assertView = (original: InsuranceClaimDetail) => { check(); if (snapshot.current !== original) throw new DOMException("Aborted", "AbortError"); };
+  const fundAccess = () => permitted() && getSession().hasPermission(CLAIM_VERIFY)
+    && ["rental-os:finance:view", "rental-os:finance:reconcile"].some(code => getSession().hasPermission(code));
+  const canLink = (original: InsuranceClaimDetail, line: InsuranceClaimFundLine) => {
+    const sources = original.reconciliation?.sources;
+    return fundAccess() && snapshot.current === original && !!sources?.allocations?.includes(line) && line.verified
+      && !!sources.losses?.length && sources.losses.every(loss => loss.currency === line.currency)
+      && Number.isSafeInteger(sources.linkRevision) && insuranceHash.safeParse(sources.linkSourceVersion).success
+      && !sources.gaps.includes("fund_links_unverified") && (line.direction !== "recovery" && line.direction !== "refund" || !!line.original);
+  };
+  const prepareLink = (original: InsuranceClaimDetail, line: InsuranceClaimFundLine) => perform(async current => {
+    assertView(original);
+    if (!canLink(original, line)) throw new Error(t("资金关联与原案件不一致，请重新读取原理赔。"));
+    const links = insuranceClaimFundLinks.safeParse(await api.fundLinks(orderId, caseId, original.insuranceId)).data;
+    current(); assertView(original);
+    const sources = original.reconciliation!.sources!;
+    if (!canLink(original, line) || !links || links.orderId !== orderId || links.caseId !== caseId || links.insuranceId !== original.insuranceId
+      || links.revision !== sources.linkRevision || links.sourceVersion !== sources.linkSourceVersion
+      || links.correctionRequired !== sources.correctionRequired)
+      throw new Error(t("资金关联与原案件不一致，请重新读取原理赔。"));
+    const ref = line.reference;
+    const matches = links.links.filter(({ input: { reference: row } }) => row.kind === "insurance_transaction"
+      ? ref.kind === row.kind && row.insuranceId === ref.insuranceId && row.transactionId === ref.transactionId
+      : ref.kind === row.kind && row.eventId === ref.eventId);
+    if (matches.length > 1 || (matches.length && (matches[0].revision > links.revision || matches[0].input.currency !== line.currency)))
+      throw new Error(t("资金关联与原案件不一致，请重新读取原理赔。"));
+    return matches[0] ?? null;
+  });
+  const lookupLink = (original: InsuranceClaimDetail, operationId: string) => perform(async current => {
+    assertView(original);
+    if (!fundAccess() || !claimOperationId.safeParse(operationId).success) throw new Error(t("请核对分款原操作号。"));
+    const result = await api.fundLinkOriginal(orderId, caseId, original.insuranceId, operationId);
+    current(); assertView(original);
+    if (!fundAccess()) throw new DOMException("Aborted", "AbortError");
+    if (result.status === "unknown" && result.retryable === false) return null;
+    const checked = claimFundLinkReceipt.safeParse(result).data;
+    if (!checked || checked.orderId !== orderId || checked.caseId !== caseId || checked.insuranceId !== original.insuranceId
+      || checked.operationId !== operationId) throw new Error(t("请核对分款原操作号。"));
+    return checked;
+  });
   const verifyCommand = (command: Command, original: InsuranceClaimDetail) => {
     assertView(original);
+    if (command.action === "link_funds") {
+      const data = command.value, sources = original.reconciliation?.sources;
+      const line = sources?.allocations?.find(row => same(row.reference, data.reference));
+      if (!sources || !line || !canLink(original, line) || !claimFundLink.safeParse(data).success
+        || data.expectedRevision !== sources.linkRevision || data.sourceVersion !== sources.sourceVersion || data.currency !== line.currency)
+        throw new Error(t("资金关联与原案件不一致，请重新读取原理赔。"));
+      return;
+    }
     const value = command.value, action = command.action === "verify" ? "verify_payment" : command.value.action;
     if (!allowed(action, original) || value.expectedRevision !== original.revision || value.sourceVersion !== original.sourceVersion)
       throw new Error(t("理赔原件或来源修订已变化，请重新读取。"));
@@ -161,21 +211,37 @@ export function useInsuranceClaimCase(props: InsuranceClaimCaseProps) {
         if (fresh.revision !== original.revision || fresh.sourceVersion !== original.sourceVersion || !same(fresh, original))
           throw new Error(t("理赔原件或来源修订已变化，请重新读取。"));
         verifyCommand(command, original);
-        ref = { insuranceId: original.insuranceId, operationId: command.value.operationId, expectedRevision: original.revision,
-          action: command.action === "verify" ? "verify_payment" : command.value.action,
+        ref = { insuranceId: original.insuranceId, operationId: command.value.operationId, expectedRevision: command.value.expectedRevision,
+          action: command.action === "verify" ? "verify_payment" : command.action === "link_funds" ? "link_funds" : command.value.action,
           requestId: command.action === "verify" ? command.value.requestId : null, transactionId: command.action === "verify" ? command.value.transactionId : null };
         references.retain(storage, key, ref); redraw(n => n + 1);
       }
       if (!ref) throw new Error(t("理赔原操作已变化，请先核对原号。"));
       const original = ref;
       setReceipt(undefined);
-      const result = await (submission ? submission.command.action === "submit"
-        ? api.submit(orderId, caseId, ref.insuranceId, submission.command.value) : api.verifyPayment(orderId, caseId, ref.insuranceId, submission.command.value)
-        : api.original(orderId, caseId, ref.insuranceId, ref.operationId)); current();
-      if (result.status !== "committed" || result.orderId !== orderId || result.caseId !== caseId || result.insuranceId !== ref.insuranceId
-        || result.operationId !== ref.operationId || result.action !== ref.action || result.revision !== ref.expectedRevision + 1
-        || !uuid(result.requestId) || ref.requestId !== null && result.requestId !== ref.requestId || !Number.isFinite(Date.parse(result.recordedAt)))
-        throw new Error(t("理赔结果未知，仅读取原操作号。"));
+      let result: InsuranceCaseReceipt;
+      const command = submission?.command;
+      if (ref.action === "link_funds") {
+        if (!fundAccess() || (command && command.action !== "link_funds")) throw new DOMException("Aborted", "AbortError");
+        const response = command ? await api.linkFunds(orderId, caseId, ref.insuranceId, command.value)
+          : await api.fundLinkOriginal(orderId, caseId, ref.insuranceId, ref.operationId);
+        current();
+        const checked = claimFundLinkReceipt.safeParse(response).data;
+        if (!fundAccess() || !checked || checked.orderId !== orderId || checked.caseId !== caseId || checked.insuranceId !== ref.insuranceId
+          || checked.operationId !== ref.operationId || (checked.status === "committed" ? checked.revision !== ref.expectedRevision + 1
+            : checked.expectedRevision !== ref.expectedRevision)) throw new Error(t("理赔结果未知，仅读取原操作号。"));
+        result = { ...checked, action: "link_funds" };
+      } else {
+        if (command?.action === "link_funds") throw new Error(t("理赔原操作已变化，请先核对原号。"));
+        const response = await (command ? command.action === "submit"
+          ? api.submit(orderId, caseId, ref.insuranceId, command.value) : api.verifyPayment(orderId, caseId, ref.insuranceId, command.value)
+          : api.original(orderId, caseId, ref.insuranceId, ref.operationId)); current();
+        if (response.status !== "committed" || response.orderId !== orderId || response.caseId !== caseId || response.insuranceId !== ref.insuranceId
+          || response.operationId !== ref.operationId || response.action !== ref.action || response.revision !== ref.expectedRevision + 1
+          || !uuid(response.requestId) || ref.requestId !== null && response.requestId !== ref.requestId || !Number.isFinite(Date.parse(response.recordedAt)))
+          throw new Error(t("理赔结果未知，仅读取原操作号。"));
+        result = response;
+      }
       setReceipt(result); setPolicies(undefined); snapshot.current = undefined; setView(undefined);
       try { references.clear(storage, key, original); }
       catch { current(); setReceipt({ ...result, referenceCleanupPending: true }); }
@@ -204,6 +270,7 @@ export function useInsuranceClaimCase(props: InsuranceClaimCaseProps) {
     snapshot.current = next; setView(next);
   });
   return { context, t, policies, view, receipt, busy, problem, saved, list, read, allowed, canVerifyPayment, assertView, execute, query,
+    canLink, prepareLink, lookupLink, fundAccess,
     canWrite: !!storage && !!locks && !!key && !saved.blocked && !saved.pending };
 }
 export type InsuranceClaimCaseWork = ReturnType<typeof useInsuranceClaimCase>;

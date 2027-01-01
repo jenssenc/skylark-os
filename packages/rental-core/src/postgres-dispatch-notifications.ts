@@ -10,7 +10,7 @@ import { DISPATCH_MANAGE } from "./transport-dispatch";
 import { dispatchNotificationDelivery, DISPATCH_INCIDENT_NOTIFICATION_EVENT,
   type DispatchNotificationLog, type DispatchNotificationObservation, type DispatchNotificationSend } from "./transport-dispatch-notifications";
 import { assertDispatchNotificationLog, assertDispatchNotificationOperation, dispatchNotificationBinding, dispatchNotificationHash,
-  dispatchNotificationReference, dispatchNotificationStableKey, dispatchNotificationTemplateHash, findDispatchNotification,
+  dispatchNotificationReceiptHash, dispatchNotificationReference, dispatchNotificationStableKey, dispatchNotificationTemplateHash, findDispatchNotification,
   type DispatchNotificationBinding, type DispatchNotificationLogRow } from "./postgres-dispatch-notification-source";
 export { assertDispatchNotificationLog, dispatchNotificationTemplateHash, findDispatchNotification } from "./postgres-dispatch-notification-source";
 export type { DispatchNotificationBinding, DispatchNotificationLogRow } from "./postgres-dispatch-notification-source";
@@ -41,11 +41,14 @@ function notificationObservation(body: DispatchNotificationBinding, log: Dispatc
     throw new ServiceUnavailableException("本次异常的原通知状态待核");
   const original: DispatchNotificationLog = { id: log.id, eventCode: log.eventCode, channel: "sms",
     status: log.status as DispatchNotificationLog["status"], createdAt: log.createdAt.toISOString() };
-  const delivery = dispatchNotificationDelivery(log.status);
+  let delivery = dispatchNotificationDelivery(log.status);
+  // 状态码不能补出原受理依据。与回执查询共用同一次发送凭据，缺项时仍保留原日志供核对。
+  if ((delivery === "accepted" || delivery === "delivered" || log.status === "delivery_failed")
+    && (!dispatchNotificationReceiptHash(log) || log.provider !== body.channel.provider)) delivery = "unverified";
   return { reference: dispatchNotificationReference(body), incidentDelivery: delivery, original, reasons: delivery === "unknown"
     ? ["本次异常通知尚未取得确定投递结果，只查原通知号，禁止换号重发"]
     : delivery === "failed" ? ["本次异常的原通知未送达或发送前复核未通过，请沿原通知号核对原因"]
-      : delivery === "unverified" ? ["原通知状态尚无可核投递依据，不能认定本次异常已送达"] : [] };
+      : delivery === "unverified" ? ["原通知缺少同一原渠道、受理号或受理时点的完整依据，本次异常投递状态待核，只查原通知号"] : [] };
 }
 
 /** 明确确认后在原业务事务入队，当前方法不调用供应商。缺真实出口时整笔回滚。 */
@@ -120,6 +123,6 @@ export async function queueDispatchNotification(tx: DispatchTx, actor: DispatchA
     ("tenantId","workspaceId","routeId","routeRevision","planRevision","incidentRevision",stop,"orderId","notificationId",body,digest)
     VALUES (${actor.tenantId},${actor.workspaceId},${route.routeId},${route.revision},${route.planRevision},${incident.revision},${input.stop},
       ${body.orderId},${saved.id},${JSON.stringify(body)}::jsonb,${requestFingerprint(body)})`);
-  // 原成功收据由调用方随后在同一事务写入，首次观察采用本次已核原件；持久回读另核明确确认收据。
+  // 原成功收据由调用方随后在同一事务写入。首次观察采用本次已核原件，持久回读另核明确确认收据。
   return notificationObservation(body, saved);
 }

@@ -5,7 +5,7 @@ import { sqltag as sql } from "@prisma/client/runtime/library";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { assetProfileId as id } from "./asset-operating-profile";
-import { dispatchAppointment, dispatchDestination, dispatchMetadata, dispatchOrders, matchedDeliverySource,
+import { dispatchAppointment, dispatchDestination, dispatchMetadata, dispatchOrders, dispatchOrderAppointmentAt, matchedDeliverySource,
   matchesDispatchIntake, splitReceipts, type DispatchOrder } from "./postgres-dispatch-source";
 import { dispatchReservationLookup } from "./transport-dispatch-load";
 import { holdDispatchSources } from "./postgres-dispatch-admission";
@@ -283,7 +283,9 @@ export async function verifyDispatchHandover(tx: DispatchTx, actor: DispatchActo
       || !matchedDeliverySource(order, source.occurrenceId, occurrences[0], Date.parse(receipt.updatedAt))?.verified))
       throw pending();
     const destination = dispatchDestination(order, source, receipt.destination, receipt.point, receipt.categoryVersionId);
-    const appointment = dispatchAppointment(source, receipt.mode, receipt.pickup, receipt.returned, receipt.endpoint,
+    const arrangement = dispatchOrderAppointmentAt(order, Date.parse(receipt.updatedAt));
+    const endpoint = stage === "return" && source.occurrenceId === null ? arrangement.collectionAt ?? receipt.endpoint : receipt.endpoint;
+    const appointment = dispatchAppointment(source, receipt.mode, receipt.pickup, receipt.returned, endpoint,
       destination, occurrences[0]);
     if (!appointment) throw pending();
     if (appointment !== check.appointmentHash) throw new ConflictException("原交接时的地点、地址或预约条件与派单不一致");

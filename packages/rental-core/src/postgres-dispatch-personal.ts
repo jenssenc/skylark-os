@@ -70,11 +70,14 @@ export async function personalDispatchAppointment(tx: DispatchTx, scope: { tenan
   if (!original && promised.some(row => row.appointmentChangeId)) return pending();
   const result: DispatchPersonalAppointment = {
     ...reference, state: "available", selection,
+    ...(snapshot?.collectionAt !== undefined && { collectionAt: snapshot.collectionAt }),
     windows: promised.map(row => ({ occurrenceId: row.occurrenceId, serviceId: row.serviceId, name: row.serviceName,
       quantity: row.quantity, scheduledStartAt: row.scheduledStartAt, scheduledEndAt: row.scheduledEndAt })),
     reasons: []
   };
-  if (!result.windows.length) result.reasons.push("原单未单列配送服务预约窗，实际配送安排沿原调度进度核对");
+  if (!result.windows.length) result.reasons.push(result.collectionAt
+    ? "回收时点沿本次已生效更正确认，实际排车进度另行核对"
+    : "原单未单列配送服务预约窗，实际配送安排沿原调度进度核对");
   if (selection === "original") result.reasons.push("此为原更正生效时的预约，当前安排请读取本人订单最新进度");
   return result;
 }

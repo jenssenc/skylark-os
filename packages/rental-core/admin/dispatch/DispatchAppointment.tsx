@@ -1,20 +1,20 @@
-/** 从原运输来源更正本单地址与配送服务预约，明确准备、客户确认和原结果。 */
+/** 从原运输来源更正送货约定或在租余件的回收时刻。改约不产生交接、续租或费用。 */
 import { useEffect, useMemo, useState } from "react";
 import { UnsavedChangesGuard } from "@rental-os/platform-admin/core";
 import { ActionButton, Alert, App, Button, Checkbox, Drawer, Form, Input, ListSection,
   RecordDetailStack, RecordFacts, SaveButton, Table, useCompactList } from "@rental-os/platform-admin/ui";
-import type { DispatchAppointmentPreparation, DispatchAppointmentPreview, RentalDeliveryAddressSnapshot, RentalOrder } from "@rental-os/rental-core";
+import type { DispatchAppointmentPreparation, DispatchAppointmentPreview, DispatchOrigin, RentalDeliveryAddressSnapshot, RentalOrder } from "@rental-os/rental-core";
 import { isValidTimeZone } from "@rental-os/rental-core/business-day";
 import { OrderMoney } from "../orders/OrderDetailSummary";
 import { knownMoney } from "../orders/orderDetailPresentation";
 import { useOrderEditor } from "../orders/useOrderEditor";
-import { DispatchOrder, DispatchTimeField, dispatchTime } from "./DispatchFacts";
+import { DispatchGoods, DispatchOrder, DispatchTimeField, dispatchTime } from "./DispatchFacts";
 import { useDispatchAppointment, type DispatchAppointmentWork } from "./useDispatchAppointment";
 import { useDispatchAppointmentText } from "./appointment-messages";
 import type { DispatchWork } from "./useDispatch";
 
-type Edit = { kind: "prepare"; order: RentalOrder } | { kind: "apply"; order: RentalOrder; preview: DispatchAppointmentPreview };
-type Fields = { changeAddress?: boolean; address?: DispatchAppointmentPreparation["deliveryAddressDraft"];
+type Edit = { kind: "prepare"; order: RentalOrder; collection?: DispatchOrigin } | { kind: "apply"; order: RentalOrder; preview: DispatchAppointmentPreview };
+type Fields = { collectionAt?: string; changeAddress?: boolean; address?: DispatchAppointmentPreparation["deliveryAddressDraft"];
   services?: Array<{ change?: boolean; scheduledStartAt: string; scheduledEndAt: string; serviceLocationId: string }>;
   customerConfirmed?: boolean; confirmationReference?: string; reason?: string };
 
@@ -23,13 +23,25 @@ function addressText(value?: Omit<RentalDeliveryAddressSnapshot, "phone">) {
     value.detail, value.postalCode].filter(Boolean).join(" · ") : undefined;
 }
 
-function AppointmentMoney({ value, currency }: { value?: number; currency?: string }) {
+function AppointmentMoney({ value, currency }: { value?: number | null; currency?: string }) {
   const { t } = useDispatchAppointmentText();
   return currency && knownMoney(value) ? <OrderMoney value={value} currency={currency} /> : <>{t("待核实")}</>;
 }
 
-export function DispatchAppointment({ work, orderId, zone, refreshSource }: {
-  work: DispatchWork; orderId: string; zone?: string; refreshSource(): void;
+function CollectionReviews({ order }: { order: RentalOrder }) {
+  const { t } = useDispatchAppointmentText();
+  const rows = order.feeReviews?.filter(row => row.type === "overdue" && row.status === "pending");
+  if (!rows?.length) return null;
+  return <Alert type="warning" title={t("前批逾期费仍待审核，改约不会确认、免除或收取这笔费用。")}
+    description={rows.map(row => <RecordFacts key={row.id} items={[
+      { key: "review", label: t("原费用审核号"), value: row.id, wide: true },
+      { key: "batch", label: t("原归还来源"), value: row.sourceId ?? t("待核实") },
+      { key: "suggestion", label: t("逾期建议金额"), value: <AppointmentMoney value={row.suggestedAmount} currency={order.currency} /> }
+    ]} />)} />;
+}
+
+export function DispatchAppointment({ work, orderId, zone, origin, refreshSource }: {
+  work: DispatchWork; orderId: string; zone?: string; origin: DispatchOrigin; refreshSource(): void;
 }) {
   const state = useDispatchAppointment(work, orderId);
   const { t, locale } = useDispatchAppointmentText();
@@ -38,8 +50,15 @@ export function DispatchAppointment({ work, orderId, zone, refreshSource }: {
   useEffect(() => {
     if (edit && (edit.order !== order || edit.kind === "apply" && edit.preview !== preview)) setEdit(undefined);
   }, [order, preview, edit]);
-  const ordinary = !!order && ["delivery", "onsite_delivery"].includes(order.fulfillmentMode)
-    && ["reserved", "ready_for_pickup"].includes(order.status) && !order.actualRentalStartAt;
+  const source = origin.source.kind === "local" && origin.source.orderId === orderId ? origin.source : undefined;
+  const collecting = source?.direction === "collection";
+  const delivery = !!order && ["delivery", "onsite_delivery"].includes(order.fulfillmentMode);
+  const ordinary = delivery && source?.direction === "outbound" && ["reserved", "ready_for_pickup"].includes(order.status) && !order.actualRentalStartAt;
+  const collection = delivery && collecting && order.status === "renting" && origin.status === "renting"
+    && source.occurrenceId === null && origin.occurrences.length === 0 && !origin.gaps.length && origin.items.length > 0
+    && !!origin.windowStart && origin.windowStart === origin.windowEnd && origin.local?.appointmentAt === origin.windowStart;
+  const eligible = ordinary || collection;
+  const matchingSource = preview?.collectionAt !== undefined ? collection : ordinary;
   const beforeMatches = !!preview && order?.updatedAt === preview.expectedUpdatedAt;
   const zoneReady = !!zone && isValidTimeZone(zone);
   const verifiedPending = !!saved.pending && receipt?.status !== "prepared" && receipt?.operationId === saved.pending.operationId;
@@ -53,10 +72,11 @@ export function DispatchAppointment({ work, orderId, zone, refreshSource }: {
   if (!state.canManage && !saved.pending && !receipt) return null;
   const at = (value?: string) => dispatchTime(value, zone, locale);
   return <>
-    <Button onClick={() => { state.check(); setOpen(true); }}>{t("更正地址与服务预约")}</Button>
-    {open && <Drawer open destroyOnHidden size={880} title={t("普通配送更正")} onClose={dismiss}>
+    <Button onClick={() => { state.check(); setOpen(true); }}>{t(collecting ? "更正回收预约" : "更正地址与服务预约")}</Button>
+    {open && <Drawer open destroyOnHidden size={880} title={t(collecting ? "更正回收预约" : "普通配送更正")} onClose={dismiss}>
       <RecordDetailStack>
-        <Alert type="info" title={t("本入口保留原商品、租期及逐项费用。原库存与服务容量在确认时重新核对。")} />
+        <Alert type="info" title={t(collecting ? "只调整剩余物品的回收时刻。租期、费用和实收数量不变，仍须排车和办理交回。"
+          : "本入口保留原商品、租期及逐项费用。原库存与服务容量在确认时重新核对。")} />
         <DispatchOrder id={orderId} />
         {state.problem && <Alert type="warning" title={state.problem} />}
         {!state.canPersist && <Alert type="warning" title={t("无法可靠保存原操作号，当前仅可查阅。")} />}
@@ -81,17 +101,26 @@ export function DispatchAppointment({ work, orderId, zone, refreshSource }: {
           { key: "deposit", label: t("押金"), value: <AppointmentMoney value={order.depositAmount} currency={order.currency} /> },
           { key: "preauth", label: t("预授权"), value: <AppointmentMoney value={order.preAuthAmount} currency={order.currency} /> }
         ]} />}
-        {order && !ordinary && <Alert type="warning" title={t("仅原未领取配送单可准备，其他办理条件由原服务端核定。")} />}
-        {ordinary && state.canManage && !saved.pending && <Button type="primary" disabled={locked || !state.canPersist || !zoneReady}
-          onClick={() => { state.check(); if (order) setEdit({ kind: "prepare", order }); }}>{t("准备配送更正")}</Button>}
+        {collection && <>
+          <RecordFacts items={[{ key: "before", label: t("当前回收时刻"), value: at(origin.windowStart ?? undefined) }]} />
+          {!preview && <CollectionReviews order={order} />}
+          <DispatchGoods items={origin.items} />
+        </>}
+        {order && !eligible && <Alert type="warning" title={t(collecting ? "仅可为无单列配送服务、仍有待回收物品的在租订单改约。请核对原分配和运输进度。"
+          : "仅原未领取配送单可准备，其他办理条件由原服务端核定。")} />}
+        {eligible && state.canManage && !saved.pending && <Button type="primary" disabled={locked || !state.canPersist || !zoneReady}
+          onClick={() => { state.check(); if (order) setEdit({ kind: "prepare", order, collection: collection ? origin : undefined }); }}>
+          {t(collection ? "准备回收改约" : "准备配送更正")}</Button>}
         {preview && <>
           <AppointmentPreview value={preview} original={beforeMatches ? order : undefined} zone={zone} />
           {state.expired && <Alert type="warning" title={t("准备已过期，请结束本次已核准备后重新读取。")} />}
           {order && !beforeMatches && <Alert type="warning" title={t("当前原单与准备版本不一致，请结束已核准备后重新读取。")} />}
+          {beforeMatches && !matchingSource && <Alert type="warning" title={t("请从本次准备对应的送货或回收来源核对原操作。")} />}
           <ActionButton variant="secondary" label={t("结束本次已核准备")} disabled={locked || !state.canPersist}
             onAction={() => state.discard(preview)} />
-          {state.canManage && <Button type="primary" disabled={locked || !state.canPersist || state.expired || !beforeMatches || !zoneReady}
-            onClick={() => { state.check(); if (order && beforeMatches) setEdit({ kind: "apply", order, preview }); }}>{t("确认原配送准备")}</Button>}
+          {state.canManage && <Button type="primary" disabled={locked || !state.canPersist || state.expired || !beforeMatches || !matchingSource || !zoneReady}
+            onClick={() => { state.check(); if (order && beforeMatches && matchingSource) setEdit({ kind: "apply", order, preview }); }}>
+            {t(preview.collectionAt ? "确认回收改约" : "确认原配送准备")}</Button>}
         </>}
       </RecordDetailStack>
     </Drawer>}
@@ -123,13 +152,15 @@ function AppointmentPreview({ value, original, zone }: { value: DispatchAppointm
         { key: "expires", label: t("准备有效期"), value: at(value.expiresAt) },
         { key: "hash", label: t("准备摘要"), value: value.previewHash, wide: true },
         { key: "beforeAddress", label: t("更正前地址"), value: addressText(original?.deliveryAddressSnapshot) ?? t("地址依据待核"), wide: true },
-        { key: "address", label: t("更正后地址"), value: addressText(value.deliveryAddressSnapshot) ?? t("地址依据待核"), wide: true },
+        value.collectionAt ? { key: "collection", label: t("新回收时刻"), value: at(value.collectionAt), wide: true }
+          : { key: "address", label: t("更正后地址"), value: addressText(value.deliveryAddressSnapshot) ?? t("地址依据待核"), wide: true },
         { key: "payable", label: t("原应付金额"), value: <AppointmentMoney value={value.payableAmount} currency={value.currency} /> },
         { key: "deposit", label: t("押金"), value: <AppointmentMoney value={value.depositAmount} currency={value.currency} /> },
         { key: "preauth", label: t("预授权"), value: <AppointmentMoney value={value.preAuthAmount} currency={value.currency} /> },
         { key: "difference", label: t("本次费用差额"), value: <AppointmentMoney value={value.differenceAmount} currency={value.currency} /> }
       ]} />
-      <Table dataSource={value.services} rowKey="occurrenceId" pagination={false} scroll={{ x: "max-content" }}
+      {value.collectionAt && original && <CollectionReviews order={original} />}
+      {value.services.length > 0 && <Table dataSource={value.services} rowKey="occurrenceId" pagination={false} scroll={{ x: "max-content" }}
         compactRow={compact ? row => <RecordFacts items={[
           { key: "name", label: t("原服务约定"), value: row.name + " · " + row.serviceId, wide: true },
           { key: "id", label: t("原服务发生项"), value: row.occurrenceId, wide: true },
@@ -146,8 +177,9 @@ function AppointmentPreview({ value, original, zone }: { value: DispatchAppointm
           { title: t("本次是否更正"), render: (_, row) => t(row.changed ? "本次更正" : "沿原约定") },
           { title: t("更正前"), render: (_, row) => previous(row) },
           { title: t("更正后"), render: (_, row) => selected(row) }
-        ]} />
-      <Alert type="info" title={t("原商品、原租期和金额请沿原订单核对。准备不锁货。")} />
+        ]} />}
+      <Alert type="info" title={t(value.collectionAt ? "只调整剩余物品的回收时刻。租期、费用和实收数量不变，仍须排车和办理交回。"
+        : "原商品、原租期和金额请沿原订单核对。准备不锁货。")} />
     </RecordDetailStack>
   </ListSection>;
 }
@@ -171,6 +203,11 @@ function AppointmentEditor({ work, source, zone, close }: {
       if (source.kind === "apply") {
         if (values.customerConfirmed !== true) throw new Error(t("请记录客户明确确认。"));
         result = await work.confirm(source.preview, values.confirmationReference?.trim() ?? "", values.reason?.trim() ?? "");
+      } else if (source.collection) {
+        const { collectionAt } = values;
+        if (!collectionAt || !(Date.parse(collectionAt) > Date.now()) || Date.parse(collectionAt) === Date.parse(source.collection.windowStart ?? ""))
+          throw new Error(t("请选择晚于当前时间且不同于原预约的回收时刻。"));
+        result = await work.prepare(source.order, { collectionAt });
       } else {
         if (invalidServices) throw new Error(t("服务发生项依据待核，请沿原订单核对。"));
         const address = values.address;
@@ -198,7 +235,8 @@ function AppointmentEditor({ work, source, zone, close }: {
     if (!editor.dirty) return close();
     modal.confirm({ title: t("放弃本次编辑？"), okText: t("放弃"), cancelText: t("继续编辑"), onOk: () => editor.dismiss(close) });
   });
-  const label = t(source.kind === "prepare" ? "准备配送更正" : "确认原配送准备");
+  const label = t(source.kind === "prepare" ? (source.collection ? "准备回收改约" : "准备配送更正")
+    : (source.preview.collectionAt ? "确认回收改约" : "确认原配送准备"));
   return <Drawer open destroyOnHidden title={label} size={760} onClose={dismiss}
     footer={<SaveButton label={label} form={saveForm} pending={editor.busy} disabled={disabled}
       onSave={editor.submit} onActionError={editor.onActionError} />}>
@@ -206,7 +244,15 @@ function AppointmentEditor({ work, source, zone, close }: {
     <Form form={form} layout="vertical" {...editor.formProps} preserve={false} disabled={disabled || editor.busy}
       initialValues={{ services: originals.map(row => ({ change: false, scheduledStartAt: row.scheduledStartAt,
         scheduledEndAt: row.scheduledEndAt, serviceLocationId: row.serviceLocationId })) }}>
-      {source.kind === "prepare" ? <>
+      {source.kind === "prepare" && source.collection ? <>
+        <RecordFacts items={[
+          { key: "before", label: t("当前回收时刻"), value: dispatchTime(source.collection.windowStart, zone, locale) },
+          { key: "end", label: t("原租期截止"), value: dispatchTime(source.order.effectiveEndAt ?? source.order.endAt, zone, locale) }
+        ]} />
+        <DispatchTimeField name="collectionAt" label={t("新回收时刻")} zone={zone} />
+        <CollectionReviews order={source.order} />
+        <DispatchGoods items={source.collection.items} />
+      </> : source.kind === "prepare" ? <>
         <Alert type="info" title={t("本单新地址仅用于本次更正，原地址簿另行维护。")} />
         <Form.Item name="changeAddress" valuePropName="checked"><Checkbox>{t("登记本单新地址")}</Checkbox></Form.Item>
         {changeAddress && ([
@@ -239,7 +285,8 @@ function AppointmentEditor({ work, source, zone, close }: {
         <Form.Item name="reason" label={t("更正原因")} rules={[{ required: true, whitespace: true }]}><Input.TextArea maxLength={500} autoSize={{ minRows: 2, maxRows: 5 }} /></Form.Item>
         <Form.Item name="customerConfirmed" valuePropName="checked" rules={[{ validator: async (_, value) => {
           if (value !== true) throw new Error(t("请记录客户明确确认。"));
-        } }]}><Checkbox>{t("已向客户核对新地址、服务时地及原费用，并记录明确确认")}</Checkbox></Form.Item>
+        } }]}><Checkbox>{t(source.preview.collectionAt ? "已向客户核对待回收物品、新回收时刻和不变的租期及费用，并记录明确确认"
+          : "已向客户核对新地址、服务时地及原费用，并记录明确确认")}</Checkbox></Form.Item>
       </>}
     </Form>
   </Drawer>;

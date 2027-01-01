@@ -2,6 +2,7 @@
 import { ConflictException, ForbiddenException, NotFoundException, ServiceUnavailableException } from "@nestjs/common";
 import { sqltag as sql, join, empty } from "@prisma/client/runtime/library";
 import { requestFingerprint } from "./postgres-idempotency";
+import { readDispatchAppointments } from "./postgres-dispatch-appointments";
 import type { RentalOrder } from "./contracts";
 import { activeDispatchStates, collectionDispatchForOrder, isLocalDelivery, outgoingDispatchForOrder } from "./postgres-dispatch-occupancy";
 import { dispatchReservationLookup, requireDispatchGoods } from "./transport-dispatch-load";
@@ -515,25 +516,52 @@ export async function listPendingDispatch(tx: DispatchTx, actor: DispatchActor, 
   actor.site(locationId);
   if (!actor.allowed(DISPATCH_MANAGE) || !actor.allowed("rental-os:order:view")) throw new ForbiddenException("待派查询须具备调度和原订单权限");
   const outbound = direction === "outbound";
-  const appointment = outbound ? sql`o."startAt"` : sql`coalesce(o."effectiveEndAt",o."endAt")`;
+  const originalAppointment = outbound ? sql`o."startAt"` : sql`coalesce(o."effectiveEndAt",o."endAt")`;
+  // 仅以候选页内逐份可回核的原更正排期。时区转换与原 timestamp(3) 列统一，游标仍使用真实时刻。
+  const revised = outbound ? empty : sql`LEFT JOIN LATERAL (
+    SELECT c."afterSnapshot" AS snapshot FROM rental_order_changes c
+    WHERE c."tenantId"=o."tenantId" AND c."workspaceId"=o."workspaceId" AND c."orderId"=o.id
+      AND c.type='delivery_appointment' AND c.status='applied' ORDER BY c.sequence DESC LIMIT 1
+  ) appointment_change ON true`;
+  const collection = sql`appointment_change.snapshot->>'collectionAt'`;
+  // 缺字段沿旧约定，有字段但损坏则为 NULL 并进入待核，不能把它降回原到期日。
+  const appointment = outbound ? originalAppointment : sql`CASE WHEN appointment_change.snapshot ? 'collectionAt' THEN
+    CASE WHEN jsonb_typeof(appointment_change.snapshot->'collectionAt')='string'
+      AND ${collection} ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]([.][0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$'
+      AND pg_input_is_valid(${collection}, 'timestamp with time zone')
+      THEN (${collection})::timestamptz AT TIME ZONE 'UTC' END
+    ELSE ${originalAppointment} END`;
   const site = outbound ? sql`o."fulfillmentLocationId"` : sql`coalesce(o."returnLocationId",o."fulfillmentLocationId")`;
   const source = outbound ? sql`o.status='ready_for_pickup' AND NOT ${outgoingDispatchForOrder}`
     : sql`o.status='renting' AND NOT ${collectionDispatchForOrder} AND EXISTS (
         SELECT 1 FROM rental_allocations a WHERE a."orderId"=o.id AND a.quantity>0
           AND (a.status='picked_up' OR a.status='locked' AND nullif(a.metadata->>'exchangeId','') IS NOT NULL))`;
-  const cursor = after ? sql`AND (${appointment},o.id) > (${after.appointmentAt}::timestamptz AT TIME ZONE 'UTC',${after.orderId})` : empty;
-  const orders = await tx.$queryRaw<{ id: string; orderNo: string; appointmentAt: Date; mode: string }[]>(sql`
-    SELECT o.id,o."orderNo",${appointment} AS "appointmentAt",o."fulfillmentMode" AS mode FROM rental_orders o
+  const cursor = after ? sql`AND (${appointment} IS NULL OR (${appointment},o.id)
+    > (${new Date(after.appointmentAt).toISOString()}::timestamptz AT TIME ZONE 'UTC',${after.orderId}))` : empty;
+  const orders = await tx.$queryRaw<{ id: string; orderNo: string; appointmentAt: Date | null; originalAppointmentAt: Date; mode: string }[]>(sql`
+    SELECT o.id,o."orderNo",${appointment} AS "appointmentAt",${originalAppointment} AS "originalAppointmentAt",
+      o."fulfillmentMode" AS mode FROM rental_orders o ${revised}
     WHERE o."tenantId"=${tenantId} AND o."workspaceId"=${workspaceId} AND ${site}=${locationId}
       AND o."fulfillmentMode" IN ('delivery','onsite_delivery') AND ${source}
       ${dispatchOrderFilter(actor)} ${cursor}
-    ORDER BY ${appointment},o.id LIMIT ${pageSize + 1}`);
+    ORDER BY ${appointment} NULLS FIRST,o.id LIMIT ${pageSize + 1}`);
   if (!orders.length) return { rows: [], nextAfter: null };
   const visible = await visibleDispatchOrderIds(tx, actor, orders.map(row => row.id));
   if (visible.size !== orders.length) throw new ForbiddenException("待派原单的可见范围已变化，请重新核对");
-  const rows = orders.slice(0, pageSize).map(({ id, orderNo, appointmentAt, mode }) => ({
-    source: { kind: "local" as const, orderId: id, direction, occurrenceId: null }, orderNo, appointmentAt: appointmentAt.toISOString(), mode
-  }));
+  if (!outbound) {
+    const histories = await readDispatchAppointments(tx, actor, orders.map(row => row.id));
+    for (const row of orders) {
+      const history = histories.get(row.id);
+      const at = history?.at(-1)?.after.collectionAt;
+      if (history === null || !row.appointmentAt || row.appointmentAt.getTime() !== (at ? Date.parse(at) : row.originalAppointmentAt.getTime()))
+        throw new ConflictException("原回收预约时点或更正收据待核，请核对原操作后重新读取待派目录");
+    }
+  }
+  const rows = orders.slice(0, pageSize).map(({ id, orderNo, appointmentAt, mode }) => {
+    if (!appointmentAt) throw broken();
+    return { source: { kind: "local" as const, orderId: id, direction, occurrenceId: null },
+      orderNo, appointmentAt: appointmentAt.toISOString(), mode };
+  });
   const last = rows[rows.length - 1];
   return { rows, nextAfter: orders.length > rows.length ? { appointmentAt: last.appointmentAt, orderId: last.source.orderId } : null };
 }

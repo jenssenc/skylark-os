@@ -150,6 +150,10 @@ class StandardRentalDueJobs<TTransaction extends RentalApplicationParticipantTra
           requireJob("retry_due_notifications", request.tenantId);
           await dependencies.business.pollWaitlistReceipts(request.tenantId, request.workspaceId, signal);
         }
+        if (signal && !signal.aborted) {
+          requireJob("retry_due_notifications", request.tenantId);
+          await dependencies.business.pollDispatchReceipts(request.tenantId, request.workspaceId, signal);
+        }
         return dispatch;
       },
       runDuePriceAdjustments: async (...args) => {

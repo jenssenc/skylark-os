@@ -2,6 +2,7 @@
  * 保存历史快照及原操作依据，复用调用方事务和金额精度；外部短信执行与批准由原服务负责。 */
 import { matchesRentalCategoryCode, rentalCategoryStorageCode } from "./category-identity";
 import { DISPATCH_INCIDENT_NOTIFICATION_EVENT, DISPATCH_INCIDENT_NOTIFICATION_KEY } from "./transport-dispatch-notifications";
+import { dispatchNotificationReceiptHash, lockDispatchNotificationReceipt } from "./postgres-dispatch-notification-source";
 import { verifyWaitConsumption } from "./postgres-waitlist-order";
 import { waitClock, waitDispatchEvidence, waitNoticeSource, waitReceiptQueryable } from "./postgres-waitlist";
 import { postgresUtc } from "./postgres-utc";
@@ -63,6 +64,10 @@ export interface RentalNotificationDeliveryObservation {
   readonly waitlistDispatchHash?: string;
   /** 仅同一次已受理的短信回执核对使用。不随查询状态、错误信息或版本号变化，不能用于认领。 */
   readonly waitlistReceiptHash?: string;
+  /** 本次运输异常的原受理依据。仅用于同源回执终态收敛，不授予再次发送权。 */
+  readonly dispatchIncidentReceiptHash?: string;
+  /** 由同版原日志投影，用于让异常短信的认领与首次受理共用数据库 UTC。 */
+  readonly dispatchIncident?: true;
 }
 
 type NotificationRow = Prisma.RentalNotificationLogGetPayload<object>;
@@ -223,6 +228,9 @@ export interface RentalBusinessFactStore<TTransaction extends RentalBusinessFact
   listSentNotificationDeliveries(tenantId: string, workspaceId: string, take: number): Promise<RentalNotificationDeliveryRecord[]>;
   /** 候补作业只查已受理的原机会，不把其他通知或缺失来源的短信纳入派发。 */
   listWaitlistReceipts?(tenantId: string, workspaceId: string, through: Date, after: string | undefined,
+    take: number): Promise<RentalNotificationDeliveryRecord[]>;
+  /** 只选原渠道已受理的运输异常通知；查询前仍核本次异常的正式来源和原确认收据。 */
+  listDispatchReceipts?(tenantId: string, workspaceId: string, through: Date, after: string | undefined,
     take: number): Promise<RentalNotificationDeliveryRecord[]>;
 }
 
@@ -1280,12 +1288,16 @@ export class RentalBusinessFactRepository<TTransaction extends RentalBusinessFac
 
   private notificationDelivery(row: NotificationRow): RentalNotificationDeliveryRecord {
     const receipt = waitlistReceiptHash(row);
+    const dispatchReceipt = dispatchNotificationReceiptHash(row);
     return {
       log: this.toNotificationLog(row),
       recipientEncrypted: row.recipientEncrypted ?? undefined,
       maxAttempts: row.maxAttempts,
       observation: Object.freeze({ tenantId: row.tenantId, workspaceId: row.workspaceId, id: row.id, revision: row.revision,
-        ...(receipt && { waitlistReceiptHash: receipt }) })
+        ...(row.businessObjectType === "order" && row.eventCode === DISPATCH_INCIDENT_NOTIFICATION_EVENT
+          && row.channel === "sms" && row.idempotencyKey?.startsWith(DISPATCH_INCIDENT_NOTIFICATION_KEY)
+          ? { dispatchIncident: true as const } : {}),
+        ...(receipt && { waitlistReceiptHash: receipt }), ...(dispatchReceipt && { dispatchIncidentReceiptHash: dispatchReceipt }) })
     };
   }
 
@@ -1299,17 +1311,25 @@ export class RentalBusinessFactRepository<TTransaction extends RentalBusinessFac
   async listDueNotificationDeliveries(tenantId: string, at: string, limit: number, excludeWaitlist = false): Promise<RentalNotificationDeliveryRecord[]> {
     const workspaceId = await this.contacts.resolveWorkspaceId(this.store, tenantId);
     const due = (now: Date) => ({ nextAttemptAt: { lte: now }, OR: [{ leaseUntil: null }, { leaseUntil: { lte: now } }] });
-    // 两种时钟分开在分页前筛选。普通业务沿调用方给定的观察时点，候补与原机会、认领同取库时。
-    const ordinary = { eventCode: { notIn: ["waitlist.available", ...(!this.contacts.dispatchIncident ? [DISPATCH_INCIDENT_NOTIFICATION_EVENT] : [])] },
+    // 分页前按原业务分开时钟。候补和运输异常的到期、入队、认领均使用同一库时。
+    const ordinary = { eventCode: { notIn: ["waitlist.available", DISPATCH_INCIDENT_NOTIFICATION_EVENT] },
       AND: [{ OR: [{ businessObjectType: null }, { businessObjectType: { not: "waitlist" } }] },
-        ...(!this.contacts.dispatchIncident ? [{ OR: [{ idempotencyKey: null },
-          { NOT: { idempotencyKey: { startsWith: DISPATCH_INCIDENT_NOTIFICATION_KEY } } }] }] : [])], ...due(date(at)) };
+        { OR: [{ idempotencyKey: null }, { NOT: { idempotencyKey: { startsWith: DISPATCH_INCIDENT_NOTIFICATION_KEY } } }] }],
+      ...due(date(at)) };
     // 候补只允许一次派发。限频等待没有消耗次数；已耗尽、已受理或留有运输结果的旧行
     // 即使残留到期时间也不能反复占用首页。真正发送仍由认领后的原机会和批准人复核裁定。
-    const eligible = excludeWaitlist || !this.contacts.waitlistDispatch ? ordinary : { OR: [ordinary, {
-      eventCode: "waitlist.available", businessObjectType: "waitlist", attempts: 0, maxAttempts: 1,
-      sentAt: null, providerMessageId: null, ...due(await waitClock(this.store))
-    }] };
+    const eligible: Prisma.RentalNotificationLogWhereInput[] = [ordinary];
+    if (this.contacts.dispatchIncident || !excludeWaitlist && this.contacts.waitlistDispatch) {
+      const now = await waitClock(this.store);
+      if (!excludeWaitlist && this.contacts.waitlistDispatch) eligible.push({
+        eventCode: "waitlist.available", businessObjectType: "waitlist", attempts: 0, maxAttempts: 1,
+        sentAt: null, providerMessageId: null, ...due(now)
+      });
+      if (this.contacts.dispatchIncident) eligible.push({
+        eventCode: DISPATCH_INCIDENT_NOTIFICATION_EVENT, businessObjectType: "order",
+        idempotencyKey: { startsWith: DISPATCH_INCIDENT_NOTIFICATION_KEY }, ...due(now)
+      });
+    }
     const rows = await this.store.rentalNotificationLog.findMany({
       where: {
         tenantId,
@@ -1317,7 +1337,7 @@ export class RentalBusinessFactRepository<TTransaction extends RentalBusinessFac
         channel: "sms",
         status: { in: ["queued", "failed"] },
         // 仅筛选到期调度候选；租约过期不证明上次未发送，是否可重试仍由原服务/收据裁定。
-        ...eligible
+        OR: eligible
       },
       orderBy: [{ nextAttemptAt: "asc" }, { createdAt: "asc" }, { id: "asc" }],
       take: Math.max(1, Math.min(limit, 100))
@@ -1373,7 +1393,9 @@ export class RentalBusinessFactRepository<TTransaction extends RentalBusinessFac
     return Object.freeze({ tenantId, id, workspaceId: observation.workspaceId, revision: observation.revision,
       ...(observation.waitlistOpportunityId ? { waitlistOpportunityId: observation.waitlistOpportunityId } : {}),
       ...(observation.waitlistDispatchHash ? { waitlistDispatchHash: observation.waitlistDispatchHash } : {}),
-      ...(observation.waitlistReceiptHash ? { waitlistReceiptHash: observation.waitlistReceiptHash } : {}) });
+      ...(observation.waitlistReceiptHash ? { waitlistReceiptHash: observation.waitlistReceiptHash } : {}),
+      ...(observation.dispatchIncident === true ? { dispatchIncident: true as const } : {}),
+      ...(observation.dispatchIncidentReceiptHash ? { dispatchIncidentReceiptHash: observation.dispatchIncidentReceiptHash } : {}) });
   }
 
   private async readNotificationClaim(tx: TTransaction, observed: RentalNotificationDeliveryObservation) {
@@ -1507,6 +1529,25 @@ export class RentalBusinessFactRepository<TTransaction extends RentalBusinessFac
     return rows.map(row => this.notificationDelivery(row));
   }
 
+  async listDispatchReceipts(tenantId: string, workspaceId: string, through: Date, after: string | undefined, take: number) {
+    // 固定轮次上界并按原号续读，坏来源和长期 pending 不反复占首页。查询窗口沿原短信渠道能力。
+    const rows = await this.store.$queryRaw<NotificationRow[]>(sql`
+      SELECT l.* FROM rental_notification_logs l
+      WHERE l."tenantId"=${tenantId} AND l."workspaceId"=${workspaceId}
+        AND l."businessObjectType"='order' AND l."businessObjectId" IS NOT NULL
+        AND l."eventCode"=${DISPATCH_INCIDENT_NOTIFICATION_EVENT}
+        AND l."idempotencyKey" LIKE ${DISPATCH_INCIDENT_NOTIFICATION_KEY + "%"} AND l.channel='sms'
+        AND l.status IN ('sent','delivery_pending','delivery_uncertain')
+        AND l.attempts>0 AND l."recipientEncrypted" IS NOT NULL AND l."recipientFingerprint" IS NOT NULL
+        AND length(trim(l."providerMessageId"))>0 AND l."sentAt"<=${postgresUtc(through)}
+        AND l."sentAt" BETWEEN (statement_timestamp() AT TIME ZONE 'UTC')-
+          CASE l.provider WHEN 'aliyun_sms' THEN interval '30 days' WHEN 'tencent_sms' THEN interval '7 days' END
+          AND (statement_timestamp() AT TIME ZONE 'UTC')
+        ${after === undefined ? sql`` : sql`AND l.id>${after}`}
+      ORDER BY l.id LIMIT ${Math.max(1, Math.min(take, 200))}`);
+    return rows.map(row => this.notificationDelivery(row));
+  }
+
   async listSentNotificationDeliveries(tenantId: string, workspaceId: string, take: number): Promise<RentalNotificationDeliveryRecord[]> {
     const rows = await this.store.rentalNotificationLog.findMany({
       where: { tenantId, workspaceId, channel: "sms", providerMessageId: { not: null }, recipientEncrypted: { not: null },
@@ -1530,7 +1571,7 @@ export class RentalBusinessFactRepository<TTransaction extends RentalBusinessFac
       // 记录已派发结果不产生新的发送权；沿原范围/版本 CAS，不能因撤权或请求
       // 退出丢失供应商结果，也不能覆盖另一轮认领。未传版本的旧调用保持原范围解析。
       const workspaceId = observation?.workspaceId ?? await this.contacts.resolveWorkspaceId(tx, tenantId);
-      // 平台只返回受理结果和回执号，未返回供应商时钟。候补的派发、首次受理落账和送达观察
+      // 平台只返回受理结果和回执号，未返回供应商时钟。候补与异常短信的认领和首次受理
       // 同取数据库 UTC，避免跨节点时钟偏差导致受理早于派发。未知且未受理的请求仍无 sentAt。
       const opportunity = observation?.waitlistOpportunityId;
       let revision = observation?.revision;
@@ -1553,9 +1594,24 @@ export class RentalBusinessFactRepository<TTransaction extends RentalBusinessFac
           && !(current.status === "sent" && current.revision === observation.revision)) return undefined;
         revision = current.revision;
       }
-      const sentAt = opportunity && patch.sentAt && patch.countAttempt ? await waitClock(tx) : optionalDate(patch.sentAt);
+      if (terminal && observation?.dispatchIncidentReceiptHash) {
+        if (opportunity || observation.waitlistReceiptHash || patch.countAttempt || patch.provider !== undefined
+          || patch.providerMessageId !== undefined || patch.sentAt !== undefined || patch.nextAttemptAt != null
+          || patch.lastAttemptAt !== undefined) return undefined;
+        const current = await lockDispatchNotificationReceipt(tx, { ...observation,
+          dispatchIncidentReceiptHash: observation.dispatchIncidentReceiptHash });
+        if (!current) return undefined;
+        if (current.status === patch.status) return this.toNotificationLog(current);
+        if (current.status !== "delivery_pending" && current.status !== "delivery_uncertain"
+          && !(current.status === "sent" && current.revision === observation.revision)) return undefined;
+        revision = current.revision;
+      }
+      const sentAt = (opportunity || observation?.dispatchIncident) && patch.sentAt && patch.countAttempt
+        ? await waitClock(tx) : optionalDate(patch.sentAt);
       const result = await tx.rentalNotificationLog.updateMany({
         where: { id, tenantId, workspaceId, ...(revision !== undefined ? { revision } : {}),
+          ...(observation?.dispatchIncident ? { businessObjectType: "order", eventCode: DISPATCH_INCIDENT_NOTIFICATION_EVENT,
+            channel: "sms", idempotencyKey: { startsWith: DISPATCH_INCIDENT_NOTIFICATION_KEY } } : {}),
           ...(opportunity ? { businessObjectType: "waitlist", businessObjectId: opportunity, eventCode: "waitlist.available",
             channel: "sms", idempotencyKey: "waitlist.available:" + opportunity, status: "delivery_uncertain", attempts: 0, sentAt: null } : {}) },
         data: {

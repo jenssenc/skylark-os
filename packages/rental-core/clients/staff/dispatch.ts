@@ -24,6 +24,7 @@ export function createRentalStaffDispatchApi({ request }: RentalStaffClientPorts
       { method: "POST", data, idempotencyKey: data.operationId, replayAfterRefresh: false }),
     notificationOriginal: (data: DispatchNotificationOriginal) => request<DispatchNotificationReceipt>(base + "/notifications/original",
       { method: "POST", data, replayAfterRefresh: false }),
+    /** 已领取且无单列配送服务时仅传 collectionAt。准备后沿同一原件确认，未知只查原号。 */
     appointmentPrepare: (data: DispatchAppointmentPreparation) => request<DispatchAppointmentReceipt>(base + "/appointments/prepare",
       { method: "POST", data, idempotencyKey: data.operationId, replayAfterRefresh: false }),
     appointmentConfirm: (data: DispatchAppointmentConfirmation) => request<DispatchAppointmentReceipt>(base + "/appointments/confirm",

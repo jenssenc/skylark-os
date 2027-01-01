@@ -185,6 +185,8 @@ export interface DispatchPersonalAppointment {
   changeId: string | null;
   changedAt: string | null;
   addressChanged: boolean | null;
+  /** 原客户已确认的无单列服务回收时点，独立于租期和是否已排车。 */
+  collectionAt?: string;
   windows: Array<{ occurrenceId: string; serviceId: string; name: string; quantity: number;
     scheduledStartAt: string; scheduledEndAt: string }>;
   reasons: string[];

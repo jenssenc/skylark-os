@@ -7,7 +7,7 @@ export function dispatchPermission(method: string, path: string) {
   if ((verb === "GET" || verb === "HEAD") && /^\/rental\/v1\/dispatch\/costs\/[^/]+$/u.test(path)) return ACQUISITION_COST_VIEW;
   if (verb === "POST" && ["/rental/v1/dispatch/costs/basis", "/rental/v1/dispatch/costs/list",
     "/rental/v1/dispatch/costs/original", "/rental/v1/dispatch/costs/commands"].includes(path)) return ACQUISITION_COST_VIEW;
-  if (verb === "GET" && /^\/rental\/v1\/dispatch\/(?:operations|capabilities)\/[^/]+$/u.test(path)) return DISPATCH_VIEW;
+  if ((verb === "GET" || verb === "HEAD") && /^\/rental\/v1\/dispatch\/(?:operations|capabilities)\/[^/]+$/u.test(path)) return DISPATCH_VIEW;
   if (verb !== "POST") return;
   switch (path) {
     case "/rental/v1/dispatch/origin":

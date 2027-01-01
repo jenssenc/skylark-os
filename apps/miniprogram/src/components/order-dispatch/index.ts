@@ -11,11 +11,12 @@ const statuses: Record<Stop["status"], string> = {
 };
 type Row = { direction: string; label: string; status: string; plannedAt: string };
 type AppointmentView = {
-  unverified: boolean; changeId: string; changedAt: string; addressChanged: string; empty: boolean;
+  unverified: boolean; changeId: string; changedAt: string; addressChanged: string; collectionAt: string; empty: boolean;
   windows: { occurrenceId: string; name: string; quantity: number; startAt: string; endAt: string }[];
   reasons: string[];
 };
 const appointmentReasons: Record<string, string> = {
+  "回收时点沿本次已生效更正确认，实际排车进度另行核对": "回收时刻以本次生效的更正为准。",
   "配送预约依据待核，已核生效更正保留原更正号与生效时间": "配送预约依据待核，已核生效更正保留原更正号与生效时间。",
   "原配送预约或生效更正收据待核，请沿原订单和已持有的更正号查询": "原配送预约或生效更正收据待核，请沿原订单和已持有的更正号查询。",
   "原单未单列配送服务预约窗，实际配送安排沿原调度进度核对": "原单未单列配送服务预约窗，实际配送安排沿原调度进度核对。",
@@ -36,6 +37,8 @@ function verify(view: DispatchPersonalProgress, orderId: string, changeId?: stri
     || !(appointment.changeId === null || typeof appointment.changeId === "string" && !!appointment.changeId)
     || !(appointment.changedAt === null || typeof appointment.changedAt === "string" && Number.isFinite(Date.parse(appointment.changedAt)))
     || !(appointment.addressChanged === null || typeof appointment.addressChanged === "boolean")
+    || (appointment.collectionAt !== undefined && (appointment.state !== "available"
+      || typeof appointment.collectionAt !== "string" || !Number.isFinite(Date.parse(appointment.collectionAt))))
     || !Array.isArray(appointment.reasons) || appointment.reasons.some(reason => typeof reason !== "string")
     || !Array.isArray(appointment.windows)
     || new Set(appointment.windows.map(row => row.occurrenceId)).size !== appointment.windows.length
@@ -52,7 +55,8 @@ function present(appointment?: Appointment): AppointmentView | null {
     unverified: appointment.state === "unverified", changeId: appointment.changeId ?? "未提供",
     changedAt: appointment.changedAt ? instant(appointment.changedAt) : "未提供",
     addressChanged: appointment.addressChanged === null ? "更址依据未提供" : appointment.addressChanged ? "已更址" : "本次更正未更址",
-    empty: appointment.state === "available" && appointment.windows.length === 0,
+    collectionAt: appointment.collectionAt ? instant(appointment.collectionAt) : "",
+    empty: appointment.state === "available" && !appointment.collectionAt && appointment.windows.length === 0 && !appointment.reasons.length,
     windows: appointment.windows.map((row, index) => ({ occurrenceId: row.occurrenceId,
       name: String(index + 1) + ". " + row.name, quantity: row.quantity,
       startAt: instant(row.scheduledStartAt), endAt: instant(row.scheduledEndAt) })),

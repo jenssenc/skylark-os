@@ -10,10 +10,12 @@ import type { DispatchWork } from "./useDispatch";
 
 type OriginalReference = { orderId: string; operationId: string; expectedUpdatedAt: string };
 type Reference = OriginalReference & ({ phase: "prepare" } | { phase: "apply"; preparedOperationId: string; previewHash: string });
-type Edits = Pick<DispatchAppointmentPreparation, "deliveryAddressDraft" | "deliveryAddressId" | "services">;
+type Edits = Pick<DispatchAppointmentPreparation, "deliveryAddressDraft" | "deliveryAddressId" | "services" | "collectionAt">;
 type KnownReceipt = Exclude<DispatchAppointmentReceipt, { status: "unknown" }>;
 const same = (left: unknown, right: unknown) => formSnapshotFingerprint(left) === formSnapshotFingerprint(right);
 const instant = (value: unknown): value is string => typeof value === "string" && Number.isFinite(Date.parse(value));
+const validUntil = (value: DispatchAppointmentPreview) => Math.min(Date.parse(value.expiresAt),
+  value.collectionAt === undefined ? Infinity : Date.parse(value.collectionAt));
 
 function parseReference(value: unknown): Reference | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
@@ -30,6 +32,7 @@ function parseReference(value: unknown): Reference | null {
 function validPreview(value: DispatchAppointmentPreview, ref: Reference) {
   return ref.phase === "prepare" && value.expectedUpdatedAt === ref.expectedUpdatedAt
     && /^[a-f0-9]{64}$/u.test(value.previewHash) && instant(value.expiresAt)
+    && (value.collectionAt === undefined || instant(value.collectionAt))
     && typeof value.currency === "string" && !!value.currency && value.differenceAmount === 0
     && [value.payableAmount, value.depositAmount, value.preAuthAmount].every(amount => Number.isFinite(amount) && amount >= 0)
     && value.confirmationChannel === "admin_recorded" && value.inventory === "recheck_on_confirm"
@@ -76,7 +79,7 @@ export function useDispatchAppointment(work: DispatchWork, orderId: string) {
   }, [key]);
   useEffect(() => {
     if (!preview) return;
-    const remaining = Date.parse(preview.expiresAt) - Date.now();
+    const remaining = validUntil(preview) - Date.now();
     if (remaining <= 0) return;
     const timer = window.setTimeout(() => redraw(n => n + 1), Math.min(remaining + 1, 2147483647));
     return () => window.clearTimeout(timer);
@@ -157,7 +160,7 @@ export function useDispatchAppointment(work: DispatchWork, orderId: string) {
   }));
   const confirm = (value: DispatchAppointmentPreview, confirmationReference: string, reason: string) => perform(current => locked(current, async ref => {
     if (!canManage() || prepared.current !== value || !ref || ref.phase !== "prepare" || ref.operationId !== value.operationId
-      || value.orderId !== orderId || original.current?.updatedAt !== value.expectedUpdatedAt || Date.parse(value.expiresAt) <= Date.now())
+      || value.orderId !== orderId || original.current?.updatedAt !== value.expectedUpdatedAt || validUntil(value) <= Date.now())
       throw new Error(t("原配送准备已变化或过期，请核对原号后重新准备。"));
     const command = dispatchAppointmentConfirmation.parse({ orderId, operationId: crypto.randomUUID(), preparedOperationId: value.operationId,
       previewHash: value.previewHash, customerConfirmed: true, confirmationReference, reason });
@@ -172,7 +175,7 @@ export function useDispatchAppointment(work: DispatchWork, orderId: string) {
     context.references.clear(storage, key, ref); prepared.current = undefined; setPreview(undefined); setReceipt(undefined);
   }));
   return { t, context, order, preview, receipt, saved, busy, problem, load, recover, prepare, confirm, discard, check,
-    canManage: canManage(), expired: !!preview && Date.parse(preview.expiresAt) <= Date.now(),
+    canManage: canManage(), expired: !!preview && validUntil(preview) <= Date.now(),
     canPersist: !!key && !!storage && !!locks && !saved.blocked };
 }
 export type DispatchAppointmentWork = ReturnType<typeof useDispatchAppointment>;

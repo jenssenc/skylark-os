@@ -93,6 +93,7 @@ export type InsuranceClaimFundOriginal = InsuranceClaimFundReceipt | { status: "
 /** 只读口接原写入方已核过官方回执的当前分款版，历史继续归原操作账。 */
 export const insuranceClaimFundLinks = z.object({ orderId: assetProfileId, caseId: assetProfileId, insuranceId: z.string().uuid(),
   revision: z.number().int().min(0).max(2147483647), sourceVersion: insuranceHash,
+  correctionRequired: z.literal(true).optional(),
   links: z.array(z.object({ revision: z.number().int().positive(), recordedAt: insuranceTime, input: claimFundLink }).strict()).max(400)
 }).strict();
 export type InsuranceClaimFundLinks = z.infer<typeof insuranceClaimFundLinks>;
@@ -170,7 +171,9 @@ export interface InsuranceClaimFundSources {
   transactions: Array<{ requestId: string; transactionId: string; originalTransactionId: string | null;
     beneficiary: InsuranceClaimPayment["beneficiary"]; verified: boolean; amountScope: "insurance_case"; gaps: string[] }>;
   gaps: string[];
-  linkRevision?: number; allocations?: InsuranceClaimFundLine[]; losses?: InsuranceClaimLossFunds[];
+  /** 与受权分款原账核对同一修订和跨案占用。待更正时只保留原款明细，逐项净额暂不成立。 */
+  linkRevision?: number; linkSourceVersion?: string; correctionRequired?: true;
+  allocations?: InsuranceClaimFundLine[]; losses?: InsuranceClaimLossFunds[];
 }
 export interface InsuranceClaimDetail {
   orderId: string; caseId: string; insuranceId: string; revision: number; sourceVersion: string;

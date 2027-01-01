@@ -13,6 +13,7 @@ const states: Record<Stop["status"], [string, string]> = {
 };
 
 const appointmentReasons: Record<string, [string, string]> = {
+  "回收时点沿本次已生效更正确认，实际排车进度另行核对": ["回收时刻以本次生效的更正为准。", "This collection time reflects the confirmed change."],
   "配送预约依据待核，已核生效更正保留原更正号与生效时间": ["配送预约依据待核，已核生效更正保留原更正号与生效时间。", "Appointment evidence is pending verification. The verified correction reference and effective time are retained."],
   "原配送预约或生效更正收据待核，请沿原订单和已持有的更正号查询": ["原配送预约或生效更正收据待核，请沿原订单和已持有的更正号查询。", "The appointment or effective correction receipt needs verification. Check this order using the correction reference you already hold."],
   "原单未单列配送服务预约窗，实际配送安排沿原调度进度核对": ["原单未单列配送服务预约窗，实际配送安排沿原调度进度核对。", "This order has no separately recorded delivery service window. Review its transport progress for the arrangement."],
@@ -33,6 +34,8 @@ function verifyProgress(value: DispatchPersonalProgress, orderId: string, change
     || !(appointment.changeId === null || typeof appointment.changeId === "string" && !!appointment.changeId)
     || !(appointment.changedAt === null || typeof appointment.changedAt === "string" && Number.isFinite(Date.parse(appointment.changedAt)))
     || !(appointment.addressChanged === null || typeof appointment.addressChanged === "boolean")
+    || (appointment.collectionAt !== undefined && (appointment.state !== "available"
+      || typeof appointment.collectionAt !== "string" || !Number.isFinite(Date.parse(appointment.collectionAt))))
     || !Array.isArray(appointment.reasons) || appointment.reasons.some(reason => typeof reason !== "string")
     || !Array.isArray(appointment.windows)
     || new Set(appointment.windows.map(row => row.occurrenceId)).size !== appointment.windows.length
@@ -45,7 +48,7 @@ function verifyProgress(value: DispatchPersonalProgress, orderId: string, change
 
 function AppointmentFacts({ appointment, original, en }: { appointment?: Appointment; original?: boolean; en: boolean }) {
   return <div>
-    <h3>{original ? (en ? "Appointment at the original correction" : "原更正生效时预约") : (en ? "Current delivery appointment" : "当前配送预约")}</h3>
+    <h3>{original ? (en ? "Appointment at the original correction" : "原更正生效时预约") : (en ? "Current appointment" : "当前预约")}</h3>
     {!appointment ? <p role="status">{en ? "This version provides no verified appointment evidence." : "当前版本未提供可核预约依据。"}</p> : <>
       {appointment.state === "unverified" && <p role="status">{en ? "Appointment evidence is pending verification." : "配送预约依据待核。"}</p>}
       <dl className="spec-list">
@@ -53,13 +56,18 @@ function AppointmentFacts({ appointment, original, en }: { appointment?: Appoint
         <div><dt>{en ? "Effective time" : "更正生效时刻"}</dt><dd>{appointment.changedAt ? instant(appointment.changedAt) : (en ? "Not provided" : "未提供")}</dd></div>
         <div><dt>{en ? "Address changed" : "是否更址"}</dt><dd>{appointment.addressChanged === null ? (en ? "Evidence not provided" : "更址依据未提供")
           : appointment.addressChanged ? (en ? "Changed" : "已更址") : (en ? "Unchanged in this correction" : "本次更正未更址")}</dd></div>
+        {appointment.collectionAt && <div><dt>{en ? "Collection appointment" : "预约回收时刻"}</dt>
+          <dd><time dateTime={appointment.collectionAt}>{instant(appointment.collectionAt)}</time><br />
+            {en ? "Check transport progress for a scheduled route and the order for actual returns. The rental term and charges are unchanged."
+              : "租期与费用不变。排车请看运输进度，实际交回请核对原订单。"}</dd></div>}
         {appointment.windows.map((row, index) => <div key={row.occurrenceId}>
           <dt>{index + 1}. {row.name}</dt><dd>{en ? "Service quantity " : "服务数量 "}{row.quantity}<br />
             <time dateTime={row.scheduledStartAt}>{instant(row.scheduledStartAt)}</time><br />
             {en ? "to " : "至 "}<time dateTime={row.scheduledEndAt}>{instant(row.scheduledEndAt)}</time></dd>
         </div>)}
       </dl>
-      {appointment.state === "available" && appointment.windows.length === 0 && <p>{en ? "No separate delivery service window was recorded." : "原单未单列配送服务预约窗。"}</p>}
+      {appointment.state === "available" && !appointment.collectionAt && appointment.windows.length === 0 && !appointment.reasons.length &&
+        <p>{en ? "No separate delivery service window was recorded." : "原单未单列配送服务预约窗。"}</p>}
       {Array.from(new Set(appointment.reasons)).map((reason, index) => <p key={index}>{appointmentReasons[reason]?.[en ? 1 : 0]
         ?? (en ? "Some appointment evidence needs verification with the merchant." : "部分预约依据仍须与商户核对。")}</p>)}
     </>}

@@ -28,6 +28,18 @@ export function dispatchNotificationHash(row: Pick<DispatchNotificationLogRow, "
   return requestFingerprint([row.id, row.templateId, row.templateVersion, row.eventCode, row.channel,
     row.variables, row.renderedTitle, row.renderedBody, row.recipientFingerprint, row.recipientEncrypted]);
 }
+/** 同一次实际受理的回执身份。查询状态和修订变化不改写身份，再次认领或派发则须重新核对。 */
+export function dispatchNotificationReceiptHash(row: DispatchNotificationLogRow) {
+  if (row.businessObjectType !== "order" || !row.businessObjectId || row.eventCode !== DISPATCH_INCIDENT_NOTIFICATION_EVENT
+    || !row.idempotencyKey?.startsWith(DISPATCH_INCIDENT_NOTIFICATION_KEY) || row.channel !== "sms"
+    || !row.recipientEncrypted || !row.recipientFingerprint || !row.sentAt || !Number.isFinite(row.sentAt.getTime())
+    || !row.providerMessageId?.trim() || row.provider !== "aliyun_sms" && row.provider !== "tencent_sms"
+    || !Number.isSafeInteger(row.attempts) || row.attempts < 1
+    || row.lastAttemptAt && !Number.isFinite(row.lastAttemptAt.getTime())) return;
+  return requestFingerprint([row.tenantId, row.workspaceId, row.businessObjectId, row.idempotencyKey,
+    dispatchNotificationHash(row), row.provider, row.providerMessageId, row.sentAt.toISOString(),
+    row.attempts, row.lastAttemptAt?.toISOString() ?? null]);
+}
 export function dispatchNotificationTemplateHash(row: Pick<Prisma.RentalNotificationTemplateGetPayload<object>, "id" | "version" | "eventCode" | "channel" | "title" | "body" | "variableSchema" | "providerTemplateCode" | "status">) {
   return requestFingerprint([row.id, row.version, row.eventCode, row.channel, row.title, row.body,
     row.variableSchema, row.providerTemplateCode, row.status]);
@@ -93,12 +105,15 @@ export async function assertDispatchNotificationReceiptSource(tx: {
   $queryRaw: Prisma.TransactionClient["$queryRaw"];
   rentalNotificationLog: Pick<Prisma.TransactionClient["rentalNotificationLog"], "findFirst">;
 }, observed: { tenantId: string; workspaceId: string; id: string; revision: number }) {
-  const log = await tx.rentalNotificationLog.findFirst({ where: observed });
+  const log = await tx.rentalNotificationLog.findFirst({ where: { tenantId: observed.tenantId,
+    workspaceId: observed.workspaceId, id: observed.id, revision: observed.revision } });
   if (!log) throw new ConflictException("原通知已变化，请刷新原记录后核对");
   const body = await findDispatchNotification(tx, observed, { notificationId: observed.id });
   if (!body) throw new ServiceUnavailableException("本次异常的原通知关联待核，不能采用同单其他通知回执");
   assertDispatchNotificationLog(body, log);
   await assertDispatchNotificationOperation(tx, body, log);
+  if (!dispatchNotificationReceiptHash(log) || log.provider !== body.channel.provider)
+    throw new ServiceUnavailableException("本次异常缺少同一原渠道的实际受理依据，只能沿原通知号核对");
   const [source] = await tx.$queryRaw<Array<{ route: string; incident: string; plan: string }>>(sql`
     SELECT r.digest AS route,i.digest AS incident,p.digest AS plan FROM rental_dispatch_routes r
     JOIN rental_dispatch_routes i ON i."tenantId"=r."tenantId" AND i."workspaceId"=r."workspaceId" AND i."routeId"=r."routeId" AND i.revision=${body.incidentRevision}
@@ -108,4 +123,29 @@ export async function assertDispatchNotificationReceiptSource(tx: {
     WHERE r."tenantId"=${body.tenantId} AND r."workspaceId"=${body.workspaceId} AND r."routeId"=${body.routeId} AND r.revision=${body.revision}`);
   if (!source || source.route !== body.routeDigest || source.incident !== body.incidentDigest || source.plan !== body.planDigest)
     throw new ServiceUnavailableException("本次异常的原运输依据不完整，通知回执待核");
+  return body.channel;
+}
+
+/** 原配置写口对密钥和设置修订严格递增。查询前后均核同一原修订，变更中的结果保留待核。 */
+export async function assertDispatchNotificationReceiptChannel(tx: {
+  tenantIntegrationConfig?: Pick<Prisma.TransactionClient["tenantIntegrationConfig"], "findFirst">;
+}, tenantId: string, channel: DispatchNotificationBinding["channel"]) {
+  const original = await tx.tenantIntegrationConfig?.findFirst({ where: { tenantId, id: channel.id,
+    capability: "sms", provider: channel.provider, enabled: true, updatedAt: new Date(channel.updatedAt) },
+    select: { id: true } });
+  if (!original) throw new ServiceUnavailableException("原短信渠道配置已变化或无法核对，保留原通知号及待核回执");
+}
+
+/** 终态落账前锁住原日志，查询之间的 pending/unknown 不丢弃同一次已受理的确定结果。 */
+export async function lockDispatchNotificationReceipt(tx: {
+  $queryRaw: Prisma.TransactionClient["$queryRaw"];
+  rentalNotificationLog: Pick<Prisma.TransactionClient["rentalNotificationLog"], "findFirst">;
+}, observed: { tenantId: string; workspaceId: string; id: string; revision: number; dispatchIncidentReceiptHash: string }) {
+  const [log] = await tx.$queryRaw<DispatchNotificationLogRow[]>(sql`SELECT * FROM rental_notification_logs
+    WHERE "tenantId"=${observed.tenantId} AND "workspaceId"=${observed.workspaceId} AND id=${observed.id}
+      AND revision>=${observed.revision} FOR UPDATE`);
+  if (!log || dispatchNotificationReceiptHash(log) !== observed.dispatchIncidentReceiptHash) return;
+  await assertDispatchNotificationReceiptSource(tx, { tenantId: observed.tenantId, workspaceId: observed.workspaceId,
+    id: observed.id, revision: log.revision });
+  return log;
 }

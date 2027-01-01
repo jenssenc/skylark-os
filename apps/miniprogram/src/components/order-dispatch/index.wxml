@@ -6,13 +6,17 @@
   <view wx:if="{{error}}" class="notice notice--warning mt-16" role="alert">{{error}}</view>
   <view wx:if="{{returned}}" class="muted small mt-8">返回页面后请重新读取运输进度。</view>
   <view wx:if="{{loaded}}" class="mt-16">
-    <view class="subtitle">当前配送预约</view>
+    <view class="subtitle">当前预约</view>
     <view wx:if="{{!appointment}}" class="notice notice--warning mt-8">当前版本未提供可核预约依据。</view>
     <view wx:else>
       <view wx:if="{{appointment.unverified}}" class="notice notice--warning mt-8">配送预约依据待核。</view>
       <view class="kv"><text class="kv__label">生效更正号</text><text class="kv__value" selectable="true">{{appointment.changeId}}</text></view>
       <view class="kv"><text class="kv__label">更正生效时刻</text><text class="kv__value">{{appointment.changedAt}}</text></view>
       <view class="kv"><text class="kv__label">是否更址</text><text class="kv__value">{{appointment.addressChanged}}</text></view>
+      <block wx:if="{{appointment.collectionAt}}">
+        <view class="kv"><text class="kv__label">预约回收时刻</text><text class="kv__value">{{appointment.collectionAt}}</text></view>
+        <view class="muted small mt-8">租期与费用不变。排车请看运输进度，实际交回请核对原订单。</view>
+      </block>
       <view wx:for="{{appointment.windows}}" wx:key="occurrenceId" class="mt-16">
         <view>{{item.name}}</view>
         <view class="kv"><text class="kv__label">服务数量</text><text class="kv__value">{{item.quantity}}</text></view>
@@ -36,6 +40,7 @@
     <view class="kv"><text class="kv__label">生效更正号</text><text class="kv__value" selectable="true">{{original.changeId}}</text></view>
     <view class="kv"><text class="kv__label">更正生效时刻</text><text class="kv__value">{{original.changedAt}}</text></view>
     <view class="kv"><text class="kv__label">是否更址</text><text class="kv__value">{{original.addressChanged}}</text></view>
+    <view wx:if="{{original.collectionAt}}" class="kv"><text class="kv__label">当次预约回收时刻</text><text class="kv__value">{{original.collectionAt}}</text></view>
     <view wx:for="{{original.windows}}" wx:key="occurrenceId" class="mt-16">
       <view>{{item.name}}</view>
       <view class="kv"><text class="kv__label">服务数量</text><text class="kv__value">{{item.quantity}}</text></view>

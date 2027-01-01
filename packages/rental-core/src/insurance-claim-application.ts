@@ -22,8 +22,8 @@ import { readInsuranceClaimCustomerFunds } from "./postgres-insurance-claim-fund
 import { claimFundReferenceKey, projectInsuranceClaimFunds } from "./insurance-claim-fund-projection";
 import { insuranceClaimFundEvidence } from "./insurance-claim-fund-link-evidence";
 import { appendClaimFundLink, claimFundAccess, claimFundAction, claimFundLinks, claimFundOperationKey,
-  claimFundRequest, readClaimFundLedger, readClaimFundOriginal, readInsuranceClaimFundLinks, rejectedClaimFundLink,
-  type ClaimFundStored } from "./postgres-insurance-claim-fund-links";
+  claimFundRequest, readClaimFundLedger, readClaimFundOriginal, rejectedClaimFundLink,
+  type ClaimFundLedger, type ClaimFundStored } from "./postgres-insurance-claim-fund-links";
 import type { InsuranceClaimRequest, InsuranceClaimResult } from "./insurance-claim-ports";
 import type { InsuranceCallbackRequest, RentalInsuranceProvider } from "./rental-insurance-ports";
 import type { RentalIndustryEntitlement } from "./industry-entitlements";
@@ -55,6 +55,12 @@ const absent = () => new NotFoundException("当前原单范围未找到对应案
 const denied = () => new ForbiddenException("当前缺少理赔、原件或对外材料许可");
 const has = (code: string) => !!getRentalHumanRequestIdentity()?.permissions?.some(p => p === code || p === "*");
 const same = (a: unknown, b: unknown) => hash(a) === hash(b);
+
+// 只有原核款入口可查看待更正的原分款。跨案仅带版本摘要，不返回他案明细。
+function reviewLinks(scope: ClaimIdentity, ledger: ClaimFundLedger): InsuranceClaimFundLinks {
+  const links = claimFundLinks(scope, ledger);
+  return ledger.correctionRequired ? { ...links, correctionRequired: true } : links;
+}
 
 export class InsuranceClaimApplication {
   constructor(private readonly services: Services, private readonly provider: RentalInsuranceProvider | undefined, private readonly run: Run) {}
@@ -202,7 +208,7 @@ export class InsuranceClaimApplication {
       try {
         if (!knownLinks) links = this.services.insuranceClaimFundLinks
           ? await this.services.insuranceClaimFundLinks(tx, structuredClone(scope))
-          : await readInsuranceClaimFundLinks(tx, scope);
+          : reviewLinks(scope, await readClaimFundLedger(tx, scope, { allowCorrection: true }));
       } catch (error) {
         if (!(error instanceof ConflictException) && !(error instanceof ServiceUnavailableException)) throw error;
         gaps.push("fund_links_unverified");
@@ -233,9 +239,11 @@ export class InsuranceClaimApplication {
 
   fundLinks(p: Params) {
     return this.within(p, "read", CLAIM_VERIFY, async (tx, scope) => {
-      claimFundAccess(tx, scope)();
+      const current = claimFundAccess(tx, scope);
       if (!await readRentalInsurance(tx, scope, scope.insuranceId)) throw absent();
-      return readInsuranceClaimFundLinks(tx, scope);
+      const links = reviewLinks(scope, await readClaimFundLedger(tx, scope, { allowCorrection: true }));
+      current();
+      return links;
     });
   }
 
@@ -267,10 +275,11 @@ export class InsuranceClaimApplication {
         }, run: async () => {
           await tx.$executeRaw(sql`SAVEPOINT rental_claim_fund_link`);
           try {
-            const ledger = await readClaimFundLedger(tx, scope), links = claimFundLinks(scope, ledger);
+            const ledger = await readClaimFundLedger(tx, scope, { allowCorrection: true }), links = reviewLinks(scope, ledger);
             const loaded = await this.load(tx, scope, book), items = book.groups.get(scope.caseId)!.items;
             const detail = await this.withFundSources(tx, scope, book, loaded, links), sources = detail.reconciliation?.sources;
-            if (!sources || sources.sourceVersion !== input.sourceVersion || ledger.revision !== input.expectedRevision)
+            if (!sources || sources.sourceVersion !== input.sourceVersion || sources.linkSourceVersion !== links.sourceVersion
+              || ledger.revision !== input.expectedRevision)
               throw new ConflictException("原资金、损失或分款修订已变化，请读取当前依据");
             const byLoss = new Map(items.map(item => [JSON.stringify([item.inspectionId, item.exceptionIndex]), item]));
             for (const allocation of input.allocations) {
@@ -294,7 +303,9 @@ export class InsuranceClaimApplication {
             const projected = projectInsuranceClaimFunds(loaded.detail, loaded.ledger, items,
               { customerFunds: sources.customerFunds, partner: sources.partner, currency: book.view.currency }, candidate);
             const checked = projected.allocations.find(row => claimFundReferenceKey(row.reference) === referenceKey);
-            if (!checked || !checked.verified || checked.unassignedAmount || checked.gaps.length)
+            // 分步减占期间退款组仍可能超占。原款锁下复核前后差额，仅允许确实减少缺口的原修订。
+            if (!checked || !checked.verified || checked.unassignedAmount || checked.gaps.some(gap =>
+              !ledger.correctionRequired || gap !== "original_fund_allocation_overdrawn"))
               throw new ConflictException("该笔分款与原款、逐项余额或当前损失依据不一致，请先核对原分款");
             const stored = await appendClaimFundLink(tx, scope, actor.userId, ledger, detail.caseRevision,
               loaded.ledger.revision, input, evidence);

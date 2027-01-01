@@ -329,6 +329,7 @@ export async function dispatchOrders(tx: DispatchTx, actor: DispatchActor, sourc
       throw new ConflictException("原订单品类及配送目的地版本待核");
     return [row.id, { ...row, inspections, pickups, deliveries: deliveries.get(row.id), deliveryOriginals: deliveries.get(row.id),
       appointments: appointments.get(row.id),
+      collectionAt: undefined as string | undefined,
       appointmentCurrent: { deliveryAddressSnapshot: row.deliveryAddressSnapshot, serviceSnapshots: row.serviceSnapshots },
       reductions: reductions.get(row.id),
       collections: collections.get(row.id),
@@ -340,23 +341,24 @@ export async function dispatchOrders(tx: DispatchTx, actor: DispatchActor, sourc
 export type DispatchOrder = Awaited<ReturnType<typeof dispatchOrders>> extends Map<string, infer T> ? T : never;
 
 /** 只从已核原变更取当时的地址与服务；今天的更正不能改变旧趟次的预约、交接或费用。 */
-function dispatchOrderAppointmentAt(order: DispatchOrder, through: number): DispatchOrder {
+export function dispatchOrderAppointmentAt(order: DispatchOrder, through: number): DispatchOrder {
   const versions = order.appointments;
   if (versions === null || !Number.isFinite(through)) throw new ConflictException("原配送更正与客户确认收据待核");
-  if (!versions?.length) return order;
+  if (!versions?.length) return { ...order, collectionAt: undefined };
   const following = versions.find(row => row.effectiveAt > through);
   const latest = versions.filter(row => row.effectiveAt <= through).at(-1);
   const snapshot = following?.before ?? latest?.after;
   const current = following ? { ...order,
     deliveryAddressSnapshot: following.before.deliveryAddressSnapshot as unknown as DispatchOrder["deliveryAddressSnapshot"],
-    serviceSnapshots: following.before.serviceSnapshots as unknown as DispatchOrder["serviceSnapshots"] } : { ...order, ...order.appointmentCurrent };
+    serviceSnapshots: following.before.serviceSnapshots as unknown as DispatchOrder["serviceSnapshots"] }
+    : { ...order, ...order.appointmentCurrent };
   if (!following && latest && requestFingerprint(current.deliveryAddressSnapshot ?? null) !== requestFingerprint(latest.after.deliveryAddressSnapshot))
     throw new ConflictException("当前配送地址与原更正收据不符");
   // 递归核服务时仍从本次读取的原单及原报价起步，保证每个时点投影独立。
   const originals = order.deliveryOriginals;
   const deliveries: DeliverySources | null | undefined = originals === null ? null : originals ? new Map(originals) : undefined;
   const rows = z.array(z.object({ occurrenceId: service.shape.occurrenceId, appointmentChangeId: id.optional() }))
-    .safeParse(current.serviceSnapshots).data;
+    .safeParse(current.serviceSnapshots ?? []).data;
   if (!rows) throw new ConflictException("原配送更正缺少服务发生项依据");
   const expected = new Set<string>();
   if (deliveries && snapshot) for (const value of snapshot.serviceSnapshots) {
@@ -382,7 +384,7 @@ function dispatchOrderAppointmentAt(order: DispatchOrder, through: number): Disp
   }
   if (rows.some(row => row?.appointmentChangeId && !expected.has(row.occurrenceId)))
     throw new ConflictException("配送服务携带未能对应原件的更正身份");
-  return { ...current, deliveries };
+  return { ...current, deliveries, collectionAt: snapshot?.collectionAt };
 }
 
 export function dispatchPeriod(order: Pick<DispatchOrder, "startAt" | "endAt" | "effectiveEndAt" | "ruleSnapshot">) {
@@ -709,7 +711,8 @@ export function localDispatchOrigin(actor: DispatchActor, order: DispatchOrder, 
   if (source.orderId !== order.id || !["delivery", "onsite_delivery"].includes(order.fulfillmentMode)) throw notVisible();
   const gaps: string[] = [], outbound = source.direction === "outbound";
   const place = outbound ? order.fulfillmentLocationId : order.returnLocationId ?? order.fulfillmentLocationId;
-  const endpoint = (outbound ? order.startAt : order.effectiveEndAt ?? order.endAt).toISOString();
+  const endpoint = outbound ? order.startAt.toISOString()
+    : order.collectionAt ?? (order.effectiveEndAt ?? order.endAt).toISOString();
   if (order.status !== (outbound ? "READY_FOR_PICKUP" : "RENTING")) gaps.push(outbound ? "原订单尚不可装载" : "原订单当前不可上门回收");
   const serviceGaps: string[] = [];
   const { occurrences, chosen, reservation } = serviceBasis(actor, order, source, serviceGaps, collectingAt);

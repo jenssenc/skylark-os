@@ -8,7 +8,7 @@ import type { InsuranceClaimCustomerFunds, InsuranceClaimDetail, InsuranceClaimP
 import { PARTNER_PAGES } from "../partners/PartnerPage";
 import { billStates, deductions } from "../partners/partner-messages";
 import { InsuranceClaimAmount, insuranceCaseTime } from "./InsuranceClaimCaseFacts";
-import { InsuranceClaimFundBreakdown } from "./InsuranceClaimFundBreakdown";
+import { InsuranceClaimFundBreakdown, type FundLineAction } from "./InsuranceClaimFundBreakdown";
 import { insuranceCaseBeneficiaries, insuranceClaimFundReasons, useInsuranceClaimCaseText } from "./insurance-claim-case-messages";
 import { useRentalOrderContext } from "./page-context";
 
@@ -225,8 +225,8 @@ function PartnerFunds({ value, openLine }: { value: InsuranceClaimPartnerSources
   </RecordDetailStack></RecordDisclosure>;
 }
 
-export function InsuranceClaimFundSources({ value, disabled, assertCurrent }: { value: InsuranceClaimDetail;
-  disabled: boolean; assertCurrent(): void }) {
+export function InsuranceClaimFundSources({ value, disabled, assertCurrent, action }: { value: InsuranceClaimDetail;
+  disabled: boolean; assertCurrent(): void; action?: FundLineAction }) {
   const { t } = useInsuranceClaimCaseText();
   const host = useCorePageHost(), context = useRentalOrderContext();
   const sources = value.reconciliation?.sources;
@@ -265,7 +265,7 @@ export function InsuranceClaimFundSources({ value, disabled, assertCurrent }: { 
       { key: "version", label: t("资金关联来源版本"), value: sources.sourceVersion, wide: true },
       { key: "gaps", label: t("待核依据"), value: insuranceClaimFundReasons(t, sources.gaps), wide: true }
     ]} />
-    <InsuranceClaimFundBreakdown value={value} />
+    <InsuranceClaimFundBreakdown value={value} action={action} />
     {customer ? <CustomerFunds value={customer} /> : <Alert type="warning"
       title={t(sources.gaps.includes("customer_funds_unverified") ? "原客户资金依据待核，本次未提供可核读数。" : "当前受权投影未提供原订单资金来源。")} />}
     {partner ? <PartnerFunds value={partner} openLine={openLine} /> : <Alert type="info"

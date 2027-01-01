@@ -2729,7 +2729,7 @@ export class RentalCoreFactRepository<TTransaction extends RentalCoreFactTransac
     for (const orderId of [...new Set(input.parts.map(part => part.orderId))].sort())
       await this.lockOrder(input.tenantId, orderId, tx);
     // 本次只处置数量池，保留同池全部有效预占，避免读取无关单件的管控和调拨历史。
-    const reservations = await readInventoryReservations(tx, input.tenantId, input.workspaceId, new Date(), {
+    const reservations = (at: Date) => readInventoryReservations(tx, input.tenantId, input.workspaceId, at, {
       itemGroupIds: [...new Set(input.parts.map(part => part.itemGroupId))],
       locationIds: [input.locationId], assetIds: []
     });

@@ -22,7 +22,7 @@ export interface DispatchAppointmentVersion {
   changedOccurrenceIds: string[];
 }
 
-export async function readDispatchAppointments(tx: DispatchTx, actor: Pick<DispatchActor, "tenantId" | "workspaceId">, ids: string[]) {
+export async function readDispatchAppointments(tx: Pick<DispatchTx, "$queryRaw">, actor: Pick<DispatchActor, "tenantId" | "workspaceId">, ids: string[]) {
   const result = new Map<string, DispatchAppointmentVersion[] | null>();
   if (!ids.length) return result;
   // 自由文本客户没有会员号。仅在原单和原结果都缺该号时，给共用原件校验一个相同的局部比较值。
@@ -31,7 +31,9 @@ export async function readDispatchAppointments(tx: DispatchTx, actor: Pick<Dispa
   const rows = await tx.$queryRaw<Array<{ id: string; orderId: string; appliedAt: Date; beforeSnapshot: unknown;
     afterSnapshot: unknown; diff: unknown; request: unknown; response: unknown; requestHash: string | null;
     idempotencyKey: string | null; verified: boolean | null }>>(sql`
-    SELECT c.id,c."orderId",c."appliedAt",c."beforeSnapshot",c."afterSnapshot",c.diff,c.request,r.response,r."requestHash",r."idempotencyKey",
+    SELECT c.id,c."orderId",c."appliedAt",c."beforeSnapshot",c."afterSnapshot",c.diff,c.request,
+      jsonb_build_object('actorId',r.response->'actorId','audience',r.response->'audience','request',r.response->'request',
+        'plan',r.response->'plan','receipt',r.response->'receipt') AS response,r."requestHash",r."idempotencyKey",
       (r.status='succeeded' AND r."orderId" IS NULL AND ${orderChangeReceipt(response, sql`COALESCE(o."customerId",'')`, sql`o."quoteId"`)}
         AND c."requestedBy"=r.response->>'actorId' AND c."appliedBy"=c."requestedBy"
         AND r.response#>>'{plan,originalQuoteId}'=o."quoteId" AND c.diff#>>'{deliveryAppointment,originalQuoteId}'=o."quoteId"
@@ -64,20 +66,28 @@ export async function readDispatchAppointments(tx: DispatchTx, actor: Pick<Dispa
       || diff.deliveryAppointment.sourceHash !== plan.sourceHash || plan.previousChangeId !== (versions.at(-1)?.id ?? null)
       || diff.deliveryAppointment.previousChangeId !== plan.previousChangeId
       || versions.some(previous => previous.id === row.id || previous.effectiveAt >= at)
+      || plan.collectionAt !== undefined && (!z.string().datetime({ offset: true }).safeParse(plan.collectionAt).success
+        || !Number.isFinite(Date.parse(plan.collectionAt)) || Date.parse(plan.collectionAt) <= at
+        || plan.changedOccurrenceIds.length > 0 || plan.serviceSnapshots.some(service => service.serviceType === "delivery")
+        || requestFingerprint(plan.before.deliveryAddressSnapshot) !== requestFingerprint(plan.deliveryAddressSnapshot ?? null)
+        || requestFingerprint(plan.before.serviceSnapshots) !== requestFingerprint(plan.serviceSnapshots))
+      || plan.before.collectionAt !== undefined && !z.string().datetime({ offset: true }).safeParse(plan.before.collectionAt).success
       || !Number.isFinite(Date.parse(plan.expiresAt)) || at >= Date.parse(plan.expiresAt)) {
       result.set(row.orderId, null); continue;
     }
     const { hash, expiresAt: _expiry, ...basis } = plan;
     const after = { ...plan.before, deliveryAddressSnapshot: plan.deliveryAddressSnapshot ?? null,
-      serviceSnapshots: plan.serviceSnapshots, updatedAt: row.appliedAt.toISOString() };
+      serviceSnapshots: plan.serviceSnapshots, updatedAt: row.appliedAt.toISOString(),
+      ...(plan.collectionAt !== undefined && { collectionAt: plan.collectionAt }) };
     if (hash !== deliveryAppointmentPlanHash(basis)
       || requestFingerprint(redactDeliveryAddressPhone(plan.before)) !== requestFingerprint(row.beforeSnapshot)
       || requestFingerprint(redactDeliveryAddressPhone(after)) !== requestFingerprint(row.afterSnapshot)) {
       result.set(row.orderId, null); continue;
     }
     const previous = versions.at(-1);
-    if (previous && requestFingerprint([previous.after.deliveryAddressSnapshot, previous.after.serviceSnapshots])
-      !== requestFingerprint([plan.before.deliveryAddressSnapshot, plan.before.serviceSnapshots])) {
+    if (previous && requestFingerprint([previous.after.deliveryAddressSnapshot, previous.after.serviceSnapshots, previous.after.collectionAt ?? null])
+      !== requestFingerprint([plan.before.deliveryAddressSnapshot, plan.before.serviceSnapshots, plan.before.collectionAt ?? null])
+      || !previous && plan.before.collectionAt !== undefined) {
       result.set(row.orderId, null); continue;
     }
     versions.push({ id: row.id, effectiveAt: at, before: plan.before, after, changedOccurrenceIds: plan.changedOccurrenceIds });

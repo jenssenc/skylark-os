@@ -7,6 +7,7 @@ import { claimFundLink, insuranceClaimFundLinks, type ClaimFundReference, type I
   type InsuranceClaimFundLine, type InsuranceClaimFundLinks,
   type InsuranceClaimFundSources, type InsuranceClaimLossFunds } from "./insurance-claim";
 import { requestFingerprint as hash } from "./postgres-idempotency";
+import { partnerDeductionKey } from "./partner-claim-reference";
 import { sumMoney } from "./money";
 
 type Funds = Pick<InsuranceClaimFundSources, "customerFunds" | "partner"> & { currency: RentalCurrency };
@@ -182,13 +183,21 @@ function lossFunds(item: InspectionClaimItem, lines: InsuranceClaimFundLine[], f
   }
   const partnerLoss = funds.partner?.losses.find(loss => lossKey(loss.source) === key);
   const partnerLines = new Map(funds.partner?.lines.map(line => [line.key, line]));
-  const references: NonNullable<InsuranceClaimLossFunds["partner"]>["references"] = [];
+  const partnerReferences = new Map<string, NonNullable<InsuranceClaimLossFunds["partner"]>["references"][number]>();
+  const deductions = new Set<string>();
   for (const ref of partnerLoss?.references ?? []) {
     const line = partnerLines.get(ref.lineKey);
-    if (ref.state !== "resolved" || ref.gaps.length || !line?.confirmed || line.disputed || line.status === "superseded"
-      || references.some(row => row.lineKey === ref.lineKey && row.revision === ref.revision)) continue;
-    references.push({ lineKey: ref.lineKey, revision: ref.revision, amount: ref.amount });
+    if (ref.state !== "resolved" || ref.gaps.length || !line?.confirmed || line.disputed || line.status === "superseded") continue;
+    const referenceKey = JSON.stringify([ref.lineKey, ref.revision]);
+    const deductionKey = JSON.stringify([referenceKey, partnerDeductionKey(ref.deduction)]);
+    if (deductions.has(deductionKey)) continue;
+    deductions.add(deductionKey);
+    // 同一责任修订可核定多个原扣项。逐扣项去重后才合成原对外行，保留责任与实付的边界。
+    const previous = partnerReferences.get(referenceKey);
+    partnerReferences.set(referenceKey, { lineKey: ref.lineKey, revision: ref.revision,
+      amount: sumMoney([previous?.amount ?? 0, ref.amount]) });
   }
+  const references = [...partnerReferences.values()].sort((a, b) => a.lineKey.localeCompare(b.lineKey) || a.revision - b.revision);
   const responsibility = references.length ? sumMoney(references.map(ref => ref.amount)) : null;
   if (partnerLoss) gaps.push(...partnerLoss.gaps);
   const sameLoss = valid.filter(({ allocation }) => allocation.purpose === "same_loss" && !!allocation.contractReference);
@@ -228,8 +237,16 @@ export function projectInsuranceClaimFunds(detail: InsuranceClaimDetail, ledger:
     line.gaps = unique(line.gaps);
   }
   allocations.sort((a, b) => fundKey(a.reference).localeCompare(fundKey(b.reference)));
-  const losses = items.map(item => lossFunds(item, allocations, funds))
-    .sort((a, b) => lossKey(a.source).localeCompare(lossKey(b.source)));
+  // 旧账超占和未能读取原账都不能用单案原款推出逐损失实得。保留原行，供有权经办人按原件更正。
+  const unavailable = !links ? "fund_links_unverified" : links.correctionRequired ? "fund_links_require_correction" : null;
+  if (unavailable) linkResult.gaps.push(unavailable);
+  const losses = items.map(item => {
+    const result = lossFunds(item, allocations, funds);
+    if (!unavailable) return result;
+    return { ...result, insurance: { tenant: null, order_customer: null, repairer: null }, customer: null,
+      tenantCompensation: null, compensationExcess: null,
+      gaps: unique([...result.gaps.filter(gap => gap !== "duplicate_compensation"), unavailable]) };
+  }).sort((a, b) => lossKey(a.source).localeCompare(lossKey(b.source)));
   const byFund = new Map(allocations.map(line => [fundKey(line.reference), line]));
   const transactions: InsuranceClaimFundSources["transactions"] = detail.payments.map(payment => {
     const line = byFund.get(fundKey({ kind: "insurance_transaction", insuranceId: detail.insuranceId,
@@ -238,6 +255,8 @@ export function projectInsuranceClaimFunds(detail: InsuranceClaimDetail, ledger:
       beneficiary: payment.beneficiary, verified: line.verified, amountScope: "insurance_case", gaps: line.gaps };
   });
   return { allocations, losses, transactions, linkRevision: linkResult.revision,
+    ...(links && { linkSourceVersion: links.sourceVersion }),
+    ...(links?.correctionRequired && { correctionRequired: true as const }),
     gaps: unique([...linkResult.gaps, ...allocations.flatMap(line => line.gaps), ...losses.flatMap(loss => loss.gaps)]),
     sourceVersion: hash([detail.sourceVersion, funds.customerFunds?.sourceVersion ?? null,
       funds.partner?.sourceVersion ?? null, links?.sourceVersion ?? null, allocations, losses]) };

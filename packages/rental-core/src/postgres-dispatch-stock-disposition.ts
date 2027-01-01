@@ -36,8 +36,8 @@ type Quarantine<Tx> = (tx: Tx, disposition: RentalStockDisposition, orderNo: str
 /** 沿调用方原订单锁核对并锁库存，返回的写入在全部运输校验通过后与路线、原收据同事务执行。 */
 export async function prepareDispatchStockDispositions<Tx extends RentalCoreFactTransaction>(tx: Tx,
   contacts: RentalCoreFactContacts<Tx>, input: DispatchStockDispositionInput,
-  orderWhere: Prisma.RentalOrderWhereInput, reservations: { itemGroupId: string; locationId: string;
-    startAt: string; endAt: string; quantity: number }[], quarantine: Quarantine<Tx>) {
+  orderWhere: Prisma.RentalOrderWhereInput, readReservations: (at: Date) => Promise<{ itemGroupId: string; locationId: string;
+    startAt: string; endAt: string; quantity: number }[]>, quarantine: Quarantine<Tx>) {
   const { tenantId, workspaceId, locationId, incident, intake, parts } = input;
   const identity = structuredClone(getRentalHumanRequestIdentity());
   const locations = structuredClone(contacts.getRequestLocationIds());
@@ -126,6 +126,8 @@ export async function prepareDispatchStockDispositions<Tx extends RentalCoreFact
       throw new ConflictException("原在手量不足或异常份额已被其他隔离占用，请先核对原库存");
   }
   const [{ at: now }] = await tx.$queryRaw<{ at: Date }[]>(sql`SELECT clock_timestamp()::timestamptz(3) AS at`);
+  // 先取得原库存锁，再以同一数据库时点核有效预占及入账，避免节点时钟差使到期或逾期判断分叉。
+  const reservations = await readReservations(now);
   const reservationsByGroup = new Map(groupIds.map(id => [id, [] as typeof reservations]));
   for (const row of reservations) {
     if (row.locationId === locationId) reservationsByGroup.get(row.itemGroupId)?.push(row);

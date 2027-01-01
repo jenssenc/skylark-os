@@ -109,14 +109,16 @@ const fundLink = object({ ...common, currency, reference: fundReference, contrac
 const fundSourceProperties = { sourceVersion: digest, customerFunds: nullable(customerFunds), partner: nullable(partnerFunds),
   transactions: arrayOf(object({ requestId: uuid, transactionId: reference, originalTransactionId: nullable(reference),
     beneficiary: values("tenant", "order_customer", "repairer"), verified: flag, amountScope: values("insurance_case"), gaps })), gaps,
-  linkRevision: count, allocations: arrayOf(fundLine), losses: arrayOf(lossFunds)
+  linkRevision: count, linkSourceVersion: digest, correctionRequired: { ...flag, enum: [true] },
+  allocations: arrayOf(fundLine), losses: arrayOf(lossFunds)
 } satisfies Record<keyof InsuranceClaimFundSources, SchemaObject>;
 const fundSources = objectOf(fundSourceProperties, ["sourceVersion", "customerFunds", "partner", "transactions", "gaps"], false);
 export const RENTAL_INSURANCE_CLAIM_SCHEMAS: Record<string, SchemaObject> = {
   InsuranceClaimFundReference: fundReference,
   InsuranceClaimFundLink: fundLink,
-  InsuranceClaimFundLinks: object({ ...target, revision: count, sourceVersion: digest,
-    links: { ...arrayOf(object({ revision: positive, recordedAt: time, input: fundLink })), maxItems: 400 } }),
+  InsuranceClaimFundLinks: objectOf({ ...target, revision: count, sourceVersion: digest, correctionRequired: { ...flag, enum: [true] },
+    links: { ...arrayOf(object({ revision: positive, recordedAt: time, input: fundLink })), maxItems: 400 } },
+    [...Object.keys(target), "revision", "sourceVersion", "links"], false),
   InsuranceClaimFundOriginal: { oneOf: [
     object({ status: values("unknown"), retryable: { ...flag, enum: [false] } }),
     object({ ...target, operationId, status: values("committed"), revision: positive, recordedAt: time }),

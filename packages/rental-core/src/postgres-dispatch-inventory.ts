@@ -10,7 +10,7 @@ import { readSupplyAssignments, readWaitlistAssetHolds, readWaitlistBalances, re
 import type { DispatchActor, DispatchServices, DispatchTx } from "./transport-dispatch-access";
 import { dispatchMetadata, dispatchOrders, type DispatchOrder } from "./postgres-dispatch-source";
 import { dispatchStockSource } from "./postgres-dispatch-stock-disposition";
-import type { StoredRoute } from "./postgres-dispatch-storage";
+import { dispatchClock, type StoredRoute } from "./postgres-dispatch-storage";
 import { dispatchReservationLookup, requireDispatchGoods } from "./transport-dispatch-load";
 import type { DispatchIncident, DispatchIntake, DispatchItem } from "./transport-dispatch";
 export { dispatchStockSource } from "./postgres-dispatch-stock-disposition";
@@ -178,7 +178,8 @@ export async function checkDispatchInventory(tx: DispatchTx, actor: DispatchActo
     }
   }
   const ids = targets.filter(row => row.inventoryMode !== RentalInventoryMode.Serialized).map(row => row.itemGroupId);
-  const now = new Date();
+  // 原运输和隔离均按数据库时间登记，缓冲与软预占到期沿同一时钟裁定。
+  const now = new Date(await dispatchClock(tx));
   const balances = await readWaitlistBalances(tx, tenantId, workspaceId, locationId, ids, now);
   const available = new Map(balances.map(row => [row.itemGroupId, row.onHandQuantity - row.maintenanceQuantity]));
   await serialCapacity(tx, actor, locationId, pools, loading, now, available);

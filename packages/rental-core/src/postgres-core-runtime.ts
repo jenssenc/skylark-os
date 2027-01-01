@@ -19,8 +19,10 @@ import { hasWholeEarlyReturnReduction } from "./early-return";
 import { quoteRentalLineSource } from "./quote-line-source";
 import { feeReviewPricingBasis, originalOrderPricing, assertOriginalPricingBasis } from "./postgres-order-pricing-source";
 import type { RentalOrderReschedulePricingBasis } from "./contracts";
-import { assertDeliveryAppointmentOrder, deliveryAppointmentRequestKey, deliveryAppointmentSnapshot,
+import { assertCollectionAppointmentOrder, assertDeliveryAppointmentOrder, deliveryAppointmentRequestKey, deliveryAppointmentSnapshot,
   type OrderDeliveryAppointmentPlan } from "./order-delivery-appointment";
+import { readDispatchAppointments } from "./postgres-dispatch-appointments";
+import { readCollectionAppointmentFeeBasis } from "./postgres-dispatch-appointment-fees";
 import type { DispatchAppointmentConfirmation } from "./transport-dispatch-appointment";
 import { inventoryBasisGroups, assertInventoryBasisContext, assertRentalInventoryBasis, readInventoryDependencies } from "./quote-inventory-basis";
 import { selectDamageWaiver } from "./damage-waiver";
@@ -3079,11 +3081,23 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
 
   /** 配送更正仍走原库存、证照、企业及两端地点裁定，不套用自取改期或改变原预占。 */
   async assertOrderDeliveryAppointmentAvailable(tenantId: string, orderId: string, expectedUpdatedAt: string,
-    quote: RentalQuoteSnapshotV1, tx: TTransaction) {
+    quote: RentalQuoteSnapshotV1, tx: TTransaction, collectionAt?: string) {
     const order = await this.lockedOrder(tenantId, orderId, tx);
     if (Date.parse(order.updatedAt) !== Date.parse(expectedUpdatedAt)) throw new ConflictException("原订单版本已变化，请重新准备配送更正");
     const changes = await this.factStore.listOrderChanges(tenantId, orderId, tx);
     const extensions = await this.factStore.listExtensions(tenantId, orderId, tx);
+    if (collectionAt !== undefined) {
+      const reviews = assertCollectionAppointmentOrder(order, this.workspaceOf(tenantId), quote, changes, extensions.length > 0);
+      const collectionFeeBasis = await readCollectionAppointmentFeeBasis(tx, this.workspaceOf(tenantId), order, reviews);
+      const [cycle] = await tx.$queryRaw<{ present: boolean }[]>(sql`SELECT EXISTS (
+        SELECT 1 FROM rental_cycle_agreements WHERE "tenantId"=${tenantId}
+          AND "workspaceId"=${this.workspaceOf(tenantId)} AND "orderId"=${orderId}) AS present`);
+      if (!cycle || cycle.present) throw new ConflictException("周期原单的回收须沿原协议办理，不能以普通配送更正覆盖");
+      await assertCollectionMutable(tx, this.workspaceOf(tenantId), order);
+      const locationId = order.returnLocationId ?? order.fulfillmentLocationId;
+      await this.fulfillmentAdmission(tenantId, [{ locationId, capability: "return" }, { locationId, capability: "delivery" }], tx);
+      return { order, changes, collectionFeeBasis };
+    }
     assertDeliveryAppointmentOrder(order, this.workspaceOf(tenantId), quote, changes, extensions.length > 0);
     await assertDispatchResourcesMutable(tx, tenantId, this.workspaceOf(tenantId), orderId);
     for (const row of order.serviceSnapshots ?? []) {
@@ -3094,10 +3108,18 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
     await this.assertExtensionMembershipSecurity(tenantId, order, undefined, tx);
     await this.enterprisePolicies?.assertOrderAction(tenantId, this.workspaceOf(tenantId), order, tx, 0);
     await this.assertOrderInventoryPeriodAvailable(tenantId, order, order.startAt, order.effectiveEndAt ?? order.endAt, tx, quote);
-    return { order, changes };
+    return { order, changes, collectionFeeBasis: undefined };
   }
 
   async assertOrderDeliveryAppointmentCapacity(tenantId: string, order: RentalOrder, plan: OrderDeliveryAppointmentPlan, tx: TTransaction) {
+    if (plan.collectionAt !== undefined) {
+      // 回收改约没有新服务份额。已执行的其他服务保留原容量，不借本动作重新预留或确认。
+      if (plan.changedOccurrenceIds.length || (order.serviceSnapshots ?? []).some(row => row.serviceType === "delivery")
+        || requestFingerprint(plan.serviceSnapshots) !== requestFingerprint(order.serviceSnapshots ?? [])
+        || requestFingerprint(plan.deliveryAddressSnapshot ?? null) !== requestFingerprint(order.deliveryAddressSnapshot ?? null))
+        throw new ConflictException("余量回收改约不能更改原地址、服务或服务容量");
+      return;
+    }
     const changed = new Set(plan.changedOccurrenceIds), before = order.serviceSnapshots ?? [];
     if (before.some(row => row.requiresCapacity) && !this.serviceCapacities)
       throw new ServiceUnavailableException("配送服务容量未装配，不能确认更正");
@@ -3116,12 +3138,14 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
     if (!Number.isFinite(Date.parse(timestamp)) || Date.parse(timestamp) <= Date.parse(order.updatedAt)
       || Date.parse(timestamp) >= Date.parse(plan.expiresAt))
       throw new ConflictException("配送更正的原版本时点或准备有效期已变化，请重新核对原操作");
-    if (requestFingerprint(deliveryAppointmentSnapshot(order)) !== requestFingerprint(plan.before))
+    const versions = (await readDispatchAppointments(tx, { tenantId, workspaceId: this.workspaceOf(tenantId) }, [orderId])).get(orderId);
+    const previousCollectionAt = versions?.at(-1)?.after.collectionAt;
+    if (versions === null || requestFingerprint(deliveryAppointmentSnapshot(order, previousCollectionAt)) !== requestFingerprint(plan.before))
       throw new ConflictException("原订单或服务已变化，请重新准备并取得客户确认");
     await this.assertOrderDeliveryAppointmentCapacity(tenantId, order, plan, tx);
-    const beforeSnapshot = deliveryAppointmentSnapshot(this.publicOrder(order));
+    const beforeSnapshot = deliveryAppointmentSnapshot(this.publicOrder(order), previousCollectionAt);
     const changed = new Set(plan.changedOccurrenceIds);
-    if (this.serviceCapacities) {
+    if (this.serviceCapacities && plan.collectionAt === undefined) {
       for (const row of (order.serviceSnapshots ?? []).filter(row => row.requiresCapacity && changed.has(row.occurrenceId ?? "")))
         await this.serviceCapacities.releaseForOccurrence(tenantId, orderId, row.reservationKey, input.reason, timestamp, tx);
       const moved = plan.serviceSnapshots.filter(row => changed.has(row.occurrenceId ?? ""));
@@ -3130,20 +3154,26 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
       await this.serviceCapacities.confirmForOrder(tenantId, orderId, timestamp, tx, true,
         moved.flatMap(row => row.reservationKey ? [row.reservationKey] : []));
     }
-    order.deliveryAddressSnapshot = structuredClone(plan.deliveryAddressSnapshot);
-    order.serviceSnapshots = structuredClone(plan.serviceSnapshots);
+    if (plan.collectionAt === undefined) {
+      order.deliveryAddressSnapshot = structuredClone(plan.deliveryAddressSnapshot);
+      order.serviceSnapshots = structuredClone(plan.serviceSnapshots);
+    }
     order.updatedAt = timestamp;
     const previous = await this.factStore.listOrderChanges(tenantId, orderId, tx);
     const change: RentalOrderChange = { id: plan.changeId, tenantId, workspaceId: this.workspaceOf(tenantId), orderId,
       sequence: (previous.at(-1)?.sequence ?? 0) + 1, type: "delivery_appointment", status: "applied",
       request: { ...structuredClone(input), type: "delivery_appointment" }, beforeSnapshot,
-      afterSnapshot: deliveryAppointmentSnapshot(this.publicOrder(order)), diff: { deliveryAppointment: {
+      afterSnapshot: deliveryAppointmentSnapshot(this.publicOrder(order), plan.collectionAt ?? previousCollectionAt), diff: { deliveryAppointment: {
         version: 1, originalQuoteId: plan.originalQuoteId, previousChangeId: plan.previousChangeId,
         sourceHash: plan.sourceHash, previewHash: plan.hash, changedOccurrenceIds: plan.changedOccurrenceIds,
         preparedOperationId: input.preparedOperationId, confirmationChannel: "admin_recorded", differenceAmount: 0 } },
       refundAmount: 0, additionalAmount: 0, depositDelta: 0, preAuthDelta: 0, idempotencyKey: input.operationId,
       requestedBy: operatorId, appliedBy: operatorId, requestedAt: timestamp, appliedAt: timestamp, createdAt: timestamp };
-    await this.factStore.saveOrderAggregate(order, [], tx);
+    if (plan.collectionAt !== undefined) {
+      // 无新库存或服务写入，仅推进原单 CAS 版本；前批分配、预占和实收原文均保留。
+      await tx.rentalOrder.update({ where: { id: orderId, tenantId, workspaceId: this.workspaceOf(tenantId),
+        updatedAt: new Date(plan.before.updatedAt) }, data: { updatedAt: new Date(timestamp) }, select: { id: true } });
+    } else await this.factStore.saveOrderAggregate(order, [], tx);
     await this.factStore.insertOrderChange(change, tx);
     return { order: this.publicOrder(order), change };
   }

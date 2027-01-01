@@ -31,7 +31,8 @@ type Event = z.infer<typeof eventSchema>;
 type Raw = Omit<Event, "recordedAt" | "body"> & { recordedAt: Date; body: unknown;
   receiptOrderId: string | null; receiptRequestHash: string | null; receiptStatus: string | null; receiptResponse: unknown };
 export type ClaimFundStored = { receipt: InsuranceClaimFundReceipt; fingerprint?: string; rejectionFingerprint?: string };
-export type ClaimFundLedger = { revision: number; fingerprint: string | null; events: Event[]; current: Map<string, Event> };
+export type ClaimFundLedger = { revision: number; fingerprint: string | null; events: Event[]; current: Map<string, Event>;
+  correctionRequired: boolean; conservationVersion: string };
 const broken = () => new ConflictException("原分款、官方收据或同源份额不可完整核对，请沿原号处理");
 const overdrawn = () => new ConflictException("该原款或对应损失份额已被分配、退回或追回，请核对当前原件");
 const target = (value: ClaimIdentity): ClaimIdentity => ({ tenantId: value.tenantId, workspaceId: value.workspaceId,
@@ -40,6 +41,11 @@ const scopeKey = (value: ClaimIdentity) => JSON.stringify([value.workspaceId, va
 const lossKey = (value: ClaimFundLink["allocations"][number]) => JSON.stringify([value.source.inspectionId,
   value.source.exceptionIndex, value.purpose]);
 const same = (a: unknown, b: unknown) => hash(a) === hash(b);
+function matchesFundSource(scope: ClaimIdentity, input: ClaimFundLink, source: ClaimFundSource) {
+  return same(source.reference, input.reference) && source.currency === input.currency
+    && (input.reference.kind !== "insurance_transaction" || input.reference.insuranceId === scope.insuranceId)
+    && sumMoney([input.unrelatedAmount, ...input.allocations.map(value => value.amount)]) === source.amount;
+}
 export const claimFundRequest = (scope: ClaimIdentity, actorId: string, input: ClaimFundLink) => ({ ...target(scope), actorId, input });
 const digest = ({ fingerprint: _, ...event }: Event) => hash(event);
 const stored = (event: Event): ClaimFundStored => ({ fingerprint: event.fingerprint, receipt: {
@@ -71,9 +77,7 @@ function decode(row: Raw): Event {
     || event.revision !== event.body.input.expectedRevision + 1 || event.operationId !== event.body.input.operationId
     || event.receiptKey !== claimFundOperationKey(event.actorId, event.operationId)
     || event.sourceKey !== event.body.source.key || event.rootKey !== claimFundRoot(event.body.source)
-    || !same(event.body.source.reference, event.body.input.reference)
-    || event.body.source.currency !== event.body.input.currency
-    || sumMoney([event.body.input.unrelatedAmount, ...event.body.input.allocations.map(value => value.amount)]) !== event.body.source.amount
+    || !matchesFundSource(event, event.body.input, event.body.source)
     || row.receiptStatus !== "succeeded" || row.receiptOrderId !== event.orderId
     || row.receiptRequestHash !== hash(claimFundRequest(event, event.actorId, event.body.input))
     || !same(row.receiptResponse, stored(event))) throw broken();
@@ -97,16 +101,22 @@ function selected(scope: ClaimIdentity) {
     AND e."caseId"=${scope.caseId} AND e."insuranceId"=${scope.insuranceId}::uuid`;
 }
 
-export async function readClaimFundLedger(tx: Tx, scope: ClaimIdentity): Promise<ClaimFundLedger> {
+/** 更正模式仅返回已核官方原件及待更正标记。财务读取沿默认守恒校验，候选更正在原款锁内再次核对。 */
+export async function readClaimFundLedger(tx: Tx, scope: ClaimIdentity, options: { allowCorrection?: boolean } = {}): Promise<ClaimFundLedger> {
   const currentAccess = claimFundAccess(tx, scope), events = await rows(tx, scope.tenantId, selected(scope), 4000);
-  const ledger: ClaimFundLedger = { revision: 0, fingerprint: null, events, current: new Map() };
+  const ledger: ClaimFundLedger = { revision: 0, fingerprint: null, events, current: new Map(),
+    correctionRequired: false, conservationVersion: "" };
   for (const event of events) {
     if (event.revision !== ledger.revision + 1 || event.previousHash !== ledger.fingerprint) throw broken();
     ledger.current.set(event.sourceKey, event);
     ledger.revision = event.revision; ledger.fingerprint = event.fingerprint;
   }
   if (ledger.current.size > 400) throw new ConflictException("原分款交易超过单次完整读取范围");
-  conservation(await rootEvents(tx, scope.tenantId, [...ledger.current.values()].map(event => event.rootKey)));
+  const related = await rootEvents(tx, scope.tenantId, [...ledger.current.values()].map(event => event.rootKey));
+  const balance = conservation(related);
+  ledger.conservationVersion = hash(related.map(event => event.fingerprint));
+  ledger.correctionRequired = balance.gaps.size > 0;
+  if (ledger.correctionRequired && !options.allowCorrection) throw overdrawn();
   currentAccess();
   return ledger;
 }
@@ -114,7 +124,7 @@ export async function readClaimFundLedger(tx: Tx, scope: ClaimIdentity): Promise
 export function claimFundLinks(scope: ClaimIdentity, ledger: ClaimFundLedger): InsuranceClaimFundLinks {
   const current = [...ledger.current.values()].sort((a, b) => a.sourceKey.localeCompare(b.sourceKey));
   return insuranceClaimFundLinks.parse({ orderId: scope.orderId, caseId: scope.caseId, insuranceId: scope.insuranceId,
-    revision: ledger.revision, sourceVersion: hash([target(scope), ledger.fingerprint]),
+    revision: ledger.revision, sourceVersion: hash([target(scope), ledger.fingerprint, ledger.conservationVersion]),
     links: current.map(event => ({ revision: event.revision, recordedAt: event.recordedAt, input: event.body.input })) });
 }
 
@@ -122,6 +132,10 @@ const immutable = ({ reference: _, ...source }: ClaimFundSource) => source;
 
 function conservation(events: Event[]) {
   const facts = new Map<string, ClaimFundSource>(), latest = new Map<string, Event>();
+  const gaps = new Map<string, number>();
+  const limit = (key: string[], amount: number, available: number) => {
+    if (amount > available) gaps.set(JSON.stringify(key), sumMoney([amount, -available]));
+  };
   for (const event of events) {
     const source = event.body.source, previous = facts.get(source.key);
     if (previous && !same(immutable(previous), immutable(source))) throw broken();
@@ -131,26 +145,37 @@ function conservation(events: Event[]) {
   }
   const assigned = new Map<string, number>(), returns = new Map<string, number>();
   const consumed = new Map<string, Map<string, number>>();
+  const returnedAssignments = new Map<string, number>(), netAllocations = new Map<string, number>();
   for (const source of facts.values()) if (source.original) {
     const original = facts.get(source.original.key);
     if (!original || original.original || !same(immutable(original), { ...source.original, original: null })) throw broken();
     const total = sumMoney([returns.get(original.key) ?? 0, source.amount]);
-    if (total > original.amount) throw overdrawn();
+    limit(["returns", original.key], total, original.amount);
     returns.set(original.key, total);
   }
   for (const event of latest.values()) {
     const { source, input } = event.body;
+    for (const allocation of input.allocations) {
+      const key = JSON.stringify([scopeKey(event), event.rootKey, lossKey(allocation)]);
+      netAllocations.set(key, sumMoney([netAllocations.get(key) ?? 0, source.original ? -allocation.amount : allocation.amount]));
+    }
     const total = sumMoney([assigned.get(source.key) ?? 0, ...input.allocations.map(value => value.amount)]);
-    if (total > source.amount) throw overdrawn();
+    limit(["assigned", source.key], total, source.amount);
     assigned.set(source.key, total);
     if (!source.original) continue;
+    returnedAssignments.set(source.original.key, sumMoney([returnedAssignments.get(source.original.key) ?? 0,
+      ...input.allocations.map(value => value.amount)]));
     const parentKey = JSON.stringify([scopeKey(event), source.original.key]), parent = latest.get(parentKey);
-    if (!parent || parent.body.source.identity !== source.original.identity || parent.body.source.currency !== source.currency
-      || Date.parse(source.occurredAt) < Date.parse(parent.body.source.occurredAt)) throw overdrawn();
+    if (!parent) {
+      gaps.set(JSON.stringify(["parent_missing", parentKey, source.key]), 1);
+      continue;
+    }
+    if (parent.body.source.identity !== source.original.identity || parent.body.source.currency !== source.currency
+      || Date.parse(source.occurredAt) < Date.parse(parent.body.source.occurredAt)) throw broken();
     const amounts = consumed.get(parentKey) ?? new Map<string, number>();
     const add = (key: string, amount: number, available: number) => {
       const next = sumMoney([amounts.get(key) ?? 0, amount]);
-      if (next > available) throw overdrawn();
+      limit(["consumed", parentKey, key], next, available);
       amounts.set(key, next);
     };
     const byLoss = new Map(parent.body.input.allocations.map(value => [lossKey(value), value.amount]));
@@ -158,6 +183,27 @@ function conservation(events: Event[]) {
     for (const allocation of input.allocations) add(lossKey(allocation), allocation.amount, byLoss.get(lossKey(allocation)) ?? 0);
     consumed.set(parentKey, amounts);
   }
+  // 各案共用同一原款余额。退款中未归属损失的部分，也须占用可供其他保单分配的原款净额。
+  for (const [originalKey, returned] of returns) {
+    const occupied = sumMoney([assigned.get(originalKey) ?? 0, returned, -(returnedAssignments.get(originalKey) ?? 0)]);
+    limit(["net_assigned", originalKey], occupied, facts.get(originalKey)!.amount);
+  }
+  return { gaps, netAllocations };
+}
+
+/** 存量更正保留各损失和用途的原占用上限。可先释放自己的份额，再修正退款，未解除的超占继续待核。 */
+function correctionReduces(ledger: ClaimFundLedger, source: ClaimFundSource, input: ClaimFundLink,
+  before: ReturnType<typeof conservation>, after: ReturnType<typeof conservation>) {
+  const previous = ledger.current.get(source.key);
+  if (!ledger.correctionRequired || !previous || !before.gaps.size) return false;
+  const assigned = new Map(previous.body.input.allocations.map(value => [lossKey(value), value.amount]));
+  if (!source.original && input.allocations.some(value => value.amount > (assigned.get(lossKey(value)) ?? 0))) return false;
+  if ([...after.gaps].some(([key, amount]) => amount > (before.gaps.get(key) ?? 0))) return false;
+  // 退款可更正到原款已核的损失，只有净占用不增加且原份额缺口不恶化时才放行。
+  if ([...after.netAllocations].some(([key, amount]) => Math.max(0, amount) > Math.max(0, before.netAllocations.get(key) ?? 0))) return false;
+  const released = sumMoney(input.allocations.map(value => value.amount))
+    < sumMoney(previous.body.input.allocations.map(value => value.amount));
+  return released || [...before.gaps].some(([key, amount]) => (after.gaps.get(key) ?? 0) < amount);
 }
 
 /** 只读同源关联的原收据，不向调用者返回其他案件或空间的原件。过期来源仍占原份额，显式更正才能释放。 */
@@ -177,6 +223,8 @@ export async function appendClaimFundLink(tx: Tx, scope: ClaimIdentity, actorId:
   caseRevision: number, claimRevision: number, input: ClaimFundLink, source: ClaimFundSource): Promise<ClaimFundStored> {
   const current = claimFundAccess(tx, scope), rootKey = claimFundRoot(source);
   if (input.expectedRevision !== ledger.revision || actorId !== getRentalHumanRequestIdentity()?.userId) throw broken();
+  const previous = ledger.current.get(source.key);
+  if (previous && !same(immutable(previous.body.source), immutable(source))) throw broken();
   if (ledger.events.length >= 4000 || !ledger.current.has(source.key) && ledger.current.size >= 400)
     throw new ConflictException("原分款关联已达完整核对范围，请先核对原账");
   // 只锁原款标识，不锁他案订单。冲突行也写一次 MVCC 版本，使旧 Serializable 快照必须重读原号。
@@ -187,10 +235,17 @@ export async function appendClaimFundLink(tx: Tx, scope: ClaimIdentity, actorId:
     sourceKey: source.key, rootKey, previousHash: ledger.fingerprint, fingerprint: "", body: { input, source } };
   event.fingerprint = digest(event);
   eventSchema.parse(event);
-  if (sumMoney([input.unrelatedAmount, ...input.allocations.map(value => value.amount)]) !== source.amount) throw overdrawn();
-  const related = await rootEvents(tx, scope.tenantId, [...ledger.current.values()].map(value => value.rootKey).concat(rootKey));
-  if (related.length >= 4000) throw new ConflictException("同源分款关联已达完整核对范围，请先核对原账");
-  conservation([...related, event]);
+  if (!matchesFundSource(scope, input, source)) throw broken();
+  const priorRoots = new Set([...ledger.current.values()].map(value => value.rootKey));
+  const originalEvents = await rootEvents(tx, scope.tenantId, [...priorRoots, rootKey]);
+  if (originalEvents.length >= 4000) throw new ConflictException("同源分款关联已达完整核对范围，请先核对原账");
+  if (hash(originalEvents.filter(value => priorRoots.has(value.rootKey)).map(value => value.fingerprint)) !== ledger.conservationVersion)
+    throw new ConflictException("原款关联依据已变化，请读取当前原件后沿原号核对");
+  const related = originalEvents.filter(value => value.rootKey === rootKey);
+  const existing = conservation(related);
+  const remaining = conservation([...related, event]);
+  if ((ledger.correctionRequired || existing.gaps.size || remaining.gaps.size)
+    && !correctionReduces(ledger, source, input, existing, remaining)) throw overdrawn();
   const changed = await tx.$executeRaw(sql`INSERT INTO rental_claim_fund_link_events
     ("tenantId","workspaceId","orderId","caseId","insuranceId",revision,"caseRevision","claimRevision","actorId",
       "operationId","receiptKey","recordedAt","sourceKey","rootKey","previousHash",fingerprint,body)

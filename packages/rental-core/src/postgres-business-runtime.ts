@@ -9,7 +9,8 @@ import { isPrismaKnownRequestError } from "@rental-os/platform-server/prisma-run
 import { canManageWorkspaceWideNotifications } from "./workbench";
 import { canonicalSmsRecipient } from "./business-runtime-ports";
 import { DISPATCH_INCIDENT_NOTIFICATION_EVENT, DISPATCH_INCIDENT_NOTIFICATION_KEY } from "./transport-dispatch-notifications";
-import { assertDispatchNotificationReceiptSource } from "./postgres-dispatch-notification-source";
+import { assertDispatchNotificationReceiptChannel, assertDispatchNotificationReceiptSource,
+  type DispatchNotificationBinding } from "./postgres-dispatch-notification-source";
 import { waitClock, waitNoticeSource, waitReceiptQueryable } from "./postgres-waitlist";
 import { hasRentalBusinessTenantFence, lockRentalBusinessTenant } from "./postgres-business-fence";
 import { isNotificationDraftCacheLog, isVerifiedNotificationDraftCacheLog, readNotificationDraftCacheLog, stripNotificationDraftCacheBody } from "./notification-log-cache";
@@ -321,9 +322,15 @@ function isSmsRecipient(value: string): boolean {
   return /^\+?[0-9][0-9\- ]{5,24}$/u.test(normalized);
 }
 
-/** 人工核对与作业轮询共用。一次候补运输只有一个终态，迟到的受理或待核结果不能覆盖它。 */
-function hasFinalWaitReceipt(previous: RentalNotificationSendLogV1 | undefined, log: RentalNotificationSendLogV1) {
-  return previous?.businessObjectType === "waitlist" && previous.eventCode === "waitlist.available"
+/** 人工核对与作业轮询共用。同一次实际受理已有终态时，迟到的受理或待核结果不能覆盖它。 */
+function hasFinalNotificationReceipt(previous: RentalNotificationSendLogV1 | undefined, log: RentalNotificationSendLogV1) {
+  const waitlist = previous?.businessObjectType === "waitlist" && previous.eventCode === "waitlist.available";
+  const dispatch = previous?.businessObjectType === "order" && previous.eventCode === DISPATCH_INCIDENT_NOTIFICATION_EVENT
+    && log.businessObjectType === "order" && log.eventCode === DISPATCH_INCIDENT_NOTIFICATION_EVENT
+    && previous.idempotencyKey?.startsWith(DISPATCH_INCIDENT_NOTIFICATION_KEY)
+    && previous.provider === log.provider && previous.providerMessageId === log.providerMessageId
+    && previous.sentAt === log.sentAt && previous.attempts === log.attempts && previous.lastAttemptAt === log.lastAttemptAt;
+  return (waitlist || dispatch) && previous
     && previous.id === log.id && previous.tenantId === log.tenantId && previous.businessObjectId === log.businessObjectId
     && previous.idempotencyKey === log.idempotencyKey && !!previous.providerMessageId && !!previous.sentAt
     && (previous.status === "delivered" || previous.status === "delivery_failed");
@@ -519,6 +526,7 @@ export class RentalBusinessService<TTransaction extends RentalBusinessRuntimeTra
   private readonly states = new Map<string, RentalBusinessState>();
   // 仅调度位置，重启从头核原号，不保存任何授权或运输结论。轮次有固定上界，持续入队也会回到前页。
   private readonly waitReceiptPages = new Map<string, { through: Date; after: string }>();
+  private readonly dispatchReceiptPages = new Map<string, { through: Date; after: string }>();
   /** 「租户 → 默认经营空间」。state() 是同步的，无会话路径需要它解析空间。 */
   private readonly defaultWorkspaceByTenant = new Map<string, string>();
   /** 启动预热时按经营空间收集品类，用于业务快照行丢失后重建状态。 */
@@ -5192,7 +5200,7 @@ export class RentalBusinessService<TTransaction extends RentalBusinessRuntimeTra
   applyNotificationLogToCache(tenantId: string, context: BusinessContext, log: RentalNotificationSendLogV1) {
     const state = this.state(tenantId, context);
     const index = state.notificationLogs.findIndex((item) => item.id === log.id);
-    if (hasFinalWaitReceipt(state.notificationLogs[index], log)) return;
+    if (hasFinalNotificationReceipt(state.notificationLogs[index], log)) return;
     // This synchronous callback cannot prove a draft's current deletion
     // journal. Keep it bodyless and unavailable until original readback.
     const cached = isNotificationDraftCacheLog(log) ? stripNotificationDraftCacheBody(log) : log;
@@ -5407,19 +5415,21 @@ export class RentalBusinessService<TTransaction extends RentalBusinessRuntimeTra
     }
   }
 
-  private async assertNotificationReceiptAccess(tenantId: string, record: RentalNotificationDeliveryRecord): Promise<void> {
+  private async assertNotificationReceiptAccess(tenantId: string, record: RentalNotificationDeliveryRecord): Promise<DispatchNotificationBinding["channel"] | undefined> {
     const { log, observation } = record;
     const waitlist = log.businessObjectType === "waitlist" || log.eventCode === "waitlist.available";
     const dispatchIncident = log.eventCode === DISPATCH_INCIDENT_NOTIFICATION_EVENT
       || log.idempotencyKey?.startsWith(DISPATCH_INCIDENT_NOTIFICATION_KEY) === true;
     if (this.prisma) {
-      await this.prisma.$transaction(async tx => {
+      return this.prisma.$transaction(async tx => {
         await lockRentalBusinessTenant(tx, tenantId);
         if (dispatchIncident) {
           if (!observation || observation.tenantId !== tenantId || observation.workspaceId !== getRequestWorkspaceId() || observation.id !== log.id)
             throw new ForbiddenException("原异常通知记录不属于当前经营空间");
-          await assertDispatchNotificationReceiptSource(tx, observation);
-          return;
+          const channel = await assertDispatchNotificationReceiptSource(tx, observation);
+          if (["delivered", "delivery_failed"].includes(log.status)) return;
+          await assertDispatchNotificationReceiptChannel(tx, tenantId, channel);
+          return channel;
         }
         if (!waitlist) return;
         // 通用通知管理页可直接用日志号查询。仍须核到同一原机会和版本，不能把已过查询期
@@ -5435,6 +5445,23 @@ export class RentalBusinessService<TTransaction extends RentalBusinessRuntimeTra
     } else if (waitlist || dispatchIncident || this.hasAuthoritativeConfiguration()) {
       throw new ServiceUnavailableException("通知回执查询缺少原事务权威接点");
     }
+  }
+
+  /** 外部查询沿原运行层。查询期间原配置一旦变化，结果不进入本次异常回执。 */
+  private async queryOriginalNotificationReceipt(tenantId: string, record: RentalNotificationDeliveryRecord,
+    recipient: string, channel: DispatchNotificationBinding["channel"] | undefined) {
+    if (!this.notificationRuntime) throw new ServiceUnavailableException("短信平台运行组件未就绪");
+    if (!record.log.providerMessageId) throw new ConflictException("短信没有可查询的服务商回执号");
+    const queried = await this.notificationRuntime.queryNotificationDelivery(tenantId, recipient,
+      record.log.providerMessageId, record.log.sentAt, notificationReceiptProvider(record.log));
+    if (channel) {
+      if (!this.prisma) throw new ServiceUnavailableException("通知回执查询缺少原事务权威接点");
+      await this.prisma.$transaction(async tx => {
+        await lockRentalBusinessTenant(tx, tenantId);
+        await assertDispatchNotificationReceiptChannel(tx, tenantId, channel);
+      }, { isolationLevel: "ReadCommitted" });
+    }
+    return queried;
   }
 
   /** 人工核对和轮询可并发。原仓储在同一个事务核候补运输原件并收敛终态；
@@ -5473,7 +5500,7 @@ export class RentalBusinessService<TTransaction extends RentalBusinessRuntimeTra
     if (["simulated", "simulation_failed"].includes(current.log.status)) throw new BadRequestException("模拟通知没有服务商回执");
     const dispatchIncident = current.log.eventCode === DISPATCH_INCIDENT_NOTIFICATION_EVENT
       || current.log.idempotencyKey?.startsWith(DISPATCH_INCIDENT_NOTIFICATION_KEY) === true;
-    if (dispatchIncident) await this.assertNotificationReceiptAccess(tenantId, current);
+    const channel = dispatchIncident ? await this.assertNotificationReceiptAccess(tenantId, current) : undefined;
     if (["delivered", "delivery_failed"].includes(current.log.status)) return current.log;
     if (!current.log.providerMessageId) throw new ConflictException("短信没有可查询的服务商回执号");
     if (!current.recipientEncrypted || !this.secretBox) throw new ServiceUnavailableException("通知收件人密文不可用，无法查询回执");
@@ -5482,13 +5509,7 @@ export class RentalBusinessService<TTransaction extends RentalBusinessRuntimeTra
     if (!dispatchIncident) await this.assertNotificationReceiptAccess(tenantId,current);
     let queried: Awaited<ReturnType<RentalBusinessNotifications["queryNotificationDelivery"]>>;
     try {
-      queried = await this.notificationRuntime.queryNotificationDelivery(
-        tenantId,
-        decrypted.recipient,
-        current.log.providerMessageId,
-        current.log.sentAt,
-        notificationReceiptProvider(current.log)
-      );
+      queried = await this.queryOriginalNotificationReceipt(tenantId, current, decrypted.recipient, channel);
     } catch (error) {
       if (!(error instanceof NotificationDeliveryUnknownError)) throw error;
       const message = (error instanceof Error ? error.message : "短信回执查询结果未知").slice(0, 191);
@@ -5524,63 +5545,79 @@ export class RentalBusinessService<TTransaction extends RentalBusinessRuntimeTra
     if (getRequestTenantId() !== tenantId || getRequestWorkspaceId() !== workspaceId)
       throw new ForbiddenException("候补回执查询偏离原作业范围");
     signal.throwIfAborted();
-    return this.pollReceipts(tenantId, workspaceId, 5, signal);
+    return this.pollReceipts(tenantId, workspaceId, 5, { source: "waitlist", signal });
   }
 
-  private async pollReceipts(tenantId: string, workspaceId: string, take: number, waitlist?: AbortSignal) {
+  /** 原通知作业只补查已受理的异常通知，不认领、不发送，也不从同单其他消息推断状态。 */
+  async pollDispatchReceipts(tenantId: string, workspaceId: string, signal: AbortSignal) {
+    if (!hasRentalBusinessTenantFence() || getRequestTenantId() !== tenantId || getRequestWorkspaceId() !== workspaceId
+      || getRequestIdentity()?.audience !== undefined) throw new ForbiddenException("运输异常回执查询偏离原作业范围");
+    signal.throwIfAborted();
+    if (!this.factStore.supportsDispatchIncidentNotifications?.()) return;
+    if (!this.factStore.listDispatchReceipts) throw new ServiceUnavailableException("运输异常回执缺少原任务批读接点");
+    return this.pollReceipts(tenantId, workspaceId, 5, { source: "dispatch", signal });
+  }
+
+  private async pollReceipts(tenantId: string, workspaceId: string, take: number,
+    work?: { source: "waitlist" | "dispatch"; signal: AbortSignal }) {
     const results: RentalNotificationSendLogV1[] = [];
     const errors: Array<{ id: string; message: string }> = [];
     if (!this.notificationRuntime || !this.secretBox) return { polled: 0, delivered: 0, deliveryFailed: 0, pending: 0, uncertain: 0, ids: [], errors };
     const key = JSON.stringify([tenantId, workspaceId]);
-    const cursor = waitlist && this.waitReceiptPages.get(key);
-    if (waitlist && !this.prisma) throw new ServiceUnavailableException("候补回执轮询缺少原事务权威接点");
-    const through = cursor?.through ?? (waitlist && this.prisma ? await waitClock(this.prisma) : new Date());
-    const rows = waitlist
-      ? await this.factStore.listWaitlistReceipts?.(tenantId, workspaceId, through, cursor?.after, take) ?? []
+    const pages = work?.source === "dispatch" ? this.dispatchReceiptPages : this.waitReceiptPages;
+    const cursor = work && pages.get(key);
+    if (work && !this.prisma) throw new ServiceUnavailableException("通知回执轮询缺少原事务权威接点");
+    const through = cursor?.through ?? (work && this.prisma ? await waitClock(this.prisma) : new Date());
+    const rows = work
+      ? await (work.source === "dispatch" ? this.factStore.listDispatchReceipts : this.factStore.listWaitlistReceipts)
+        ?.call(this.factStore, tenantId, workspaceId, through, cursor?.after, take) ?? []
       : await this.factStore.listSentNotificationDeliveries(tenantId, workspaceId, take);
-    if (waitlist && !rows.length) this.waitReceiptPages.delete(key);
+    if (work && !rows.length) pages.delete(key);
     const cache = this.states.get(workspaceId);
     const remember = (log: RentalNotificationSendLogV1) => {
       results.push(log);
       if (!cache) return;
       const index = cache.notificationLogs.findIndex((item) => item.id === log.id);
-      if (index >= 0 && !hasFinalWaitReceipt(cache.notificationLogs[index], log)) cache.notificationLogs[index] = log;
+      if (index >= 0 && !hasFinalNotificationReceipt(cache.notificationLogs[index], log)) cache.notificationLogs[index] = log;
     };
     for (const row of rows) {
-      if (waitlist) {
-        waitlist.throwIfAborted();
+      if (work) {
+        work.signal.throwIfAborted();
         // 一条坏回执或缺配也应让出下轮名额。只在原轮次结束后重新开始，避免首页长期 pending 挤掉后页。
-        if (rows.length < take && row === rows[rows.length-1]) this.waitReceiptPages.delete(key);
-        else this.waitReceiptPages.set(key, { through, after: row.log.id });
+        if (rows.length < take && row === rows[rows.length-1]) pages.delete(key);
+        else pages.set(key, { through, after: row.log.id });
         if (row.observation?.tenantId !== tenantId || row.observation.workspaceId !== workspaceId || row.observation.id !== row.log.id
-          || row.log.businessObjectType !== "waitlist" || row.log.eventCode !== "waitlist.available"
+          || (work.source === "waitlist"
+            ? row.log.businessObjectType !== "waitlist" || row.log.eventCode !== "waitlist.available"
+            : row.log.businessObjectType !== "order" || row.log.eventCode !== DISPATCH_INCIDENT_NOTIFICATION_EVENT
+              || !row.observation.dispatchIncidentReceiptHash)
           || !["sent", "delivery_pending", "delivery_uncertain"].includes(row.log.status)) continue;
       }
       if (!row.log.providerMessageId || !row.recipientEncrypted) continue;
-      let queried: Awaited<ReturnType<RentalBusinessNotifications["queryNotificationDelivery"]>>;
       try {
-        const decrypted = this.secretBox.decrypt(row.recipientEncrypted);
-        await this.assertNotificationReceiptAccess(tenantId,row);
-        waitlist?.throwIfAborted();
-        queried = await this.notificationRuntime.queryNotificationDelivery(
-          tenantId,
-          decrypted.recipient,
-          row.log.providerMessageId,
-          row.log.sentAt,
-          notificationReceiptProvider(row.log)
-        );
-      } catch (error) {
-        const message = (error instanceof Error ? error.message : String(error)).slice(0, 191);
-        if (error instanceof NotificationDeliveryUnknownError) {
-          const updated = await this.factStore.updateNotificationDelivery(tenantId, row.log.id, { observation: row.observation, status: "delivery_uncertain", errorMessage: message, nextAttemptAt: null, releaseLease: true });
+        let queried: Awaited<ReturnType<RentalBusinessNotifications["queryNotificationDelivery"]>>;
+        try {
+          const decrypted = this.secretBox.decrypt(row.recipientEncrypted);
+          const channel = await this.assertNotificationReceiptAccess(tenantId,row);
+          work?.signal.throwIfAborted();
+          queried = await this.queryOriginalNotificationReceipt(tenantId, row, decrypted.recipient, channel);
+        } catch (error) {
+          if (!(error instanceof NotificationDeliveryUnknownError)) throw error;
+          const message = error.message.slice(0, 191);
+          const updated = await this.factStore.updateNotificationDelivery(tenantId, row.log.id, {
+            observation: row.observation, status: "delivery_uncertain", errorMessage: message,
+            nextAttemptAt: null, releaseLease: true
+          });
           if (updated) remember(updated);
-        } else {
-          errors.push({ id: row.log.id, message });
+          continue;
         }
-        continue;
+        const updated = await this.recordDeliveryReceipt(tenantId,row,queried);
+        if (updated) remember(updated);
+      } catch (error) {
+        // 原件复核或落账失败只影响本条。供应商结果没有持久化依据时保留原记录，后续仍只核原号。
+        const message = (error instanceof Error ? error.message : String(error)).slice(0, 191);
+        errors.push({ id: row.log.id, message });
       }
-      const updated = await this.recordDeliveryReceipt(tenantId,row,queried);
-      if (updated) remember(updated);
     }
     return {
       polled: rows.length,
@@ -7280,6 +7317,23 @@ export class RentalBusinessService<TTransaction extends RentalBusinessRuntimeTra
         startAt: order.startAt, endAt: order.effectiveEndAt ?? order.endAt, lines: order.lines.map(row => ({
           itemGroupId: row.itemGroupId, pricingGroupId: row.pricingGroupId, quantity: row.quantity })),
         deliveryAddressId: input.deliveryAddressId, deliveryAddressDraft: input.deliveryAddressDraft };
+      if (input.collectionAt !== undefined) {
+        if (input.deliveryAddressId || input.deliveryAddressDraft || input.services !== undefined
+          || occurrences.some(row => row.serviceType === "delivery"))
+          throw new ConflictException("无单列服务的余量回收只能更正回收时点，不能更改地址或服务");
+        const location = context.locations.find(row => row.id === (order.returnLocationId ?? order.fulfillmentLocationId));
+        const operator = location?.operatorId ? context.operators.find(row => row.id === location.operatorId) : undefined;
+        if (!location || location.status !== "enabled" || operator?.status !== "enabled"
+          || !location.capabilities.includes("return") || !location.capabilities.includes("delivery"))
+          throw new ConflictException("原回收地点当前缺少有效归还和配送承接能力");
+        const deliveryAddressSnapshot = await this.resolveDeliveryAddressSnapshot(tenantId, context, request, order.deliveryAddressSnapshot, tx);
+        if (deliveryAddressSnapshot && !evaluateDeliveryServiceArea(context.settings.fulfillment.deliveryServiceArea, deliveryAddressSnapshot).allowed)
+          throw new ConflictException("原回收地址超出当前经营空间配送服务区域");
+        const collectionAt = new Date(input.collectionAt).toISOString();
+        this.assertFulfillmentDayOpen(tenantId, context, { ...request, endAt: collectionAt },
+          context.settings.calendar.timeZone ?? DEFAULT_BUSINESS_TIME_ZONE, context.settings, "return");
+        return { deliveryAddressSnapshot, serviceSnapshots: structuredClone(occurrences), collectionAt };
+      }
       this.validateFulfillmentLocations(context, request);
       this.assertOrderDaysOpenForConfirmation(tenantId, context, request);
       const deliveryAddressSnapshot = await this.resolveDeliveryAddressSnapshot(tenantId, context, request,

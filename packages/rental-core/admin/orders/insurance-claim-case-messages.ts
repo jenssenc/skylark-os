@@ -3,7 +3,8 @@ import type { InsuranceClaimAction } from "@rental-os/rental-core/clients/staff"
 import { partnerGaps } from "../partners/partner-messages";
 import { gapNames } from "./claim-messages";
 
-export const insuranceCaseActions: Record<InsuranceClaimAction, string> = {
+export const insuranceCaseActions: Record<InsuranceClaimAction | "link_funds", string> = {
+  link_funds: "登记原款关联",
   report: "向原保险人报案", supplement: "按原要求补件", reopen: "申请重开原理赔", verify_payment: "逐笔核实原赔款"
 };
 export const insuranceCaseStates = { reported: "保险人已登记报案", investigating: "保险人调查中", materials_requested: "保险人要求补件",
@@ -25,6 +26,7 @@ const fundGaps: Record<string, string> = {
   insurance_payment_unverified: "原赔款或追回尚未逐笔核实", beneficiary_funds_link_unverified: "赔款与受益方原账的关联待核",
   partner_sources_unverified: "原合作结算依据待核", fund_links_unverified: "原分款账读取或版本待核",
   fund_link_source_changed: "原分款依据或损失版本已变化",
+  fund_links_require_correction: "同源分款超占，逐损失实得暂不列示",
   original_fund_allocation_unverified: "原退款或追回对应的分款依据待核",
   original_fund_allocation_overdrawn: "退款或追回份额超出原分款，需复核",
   loss_funds_scope_unverified: "本损失资金范围未核全，净额待核",
@@ -40,6 +42,20 @@ export function insuranceClaimFundReasons(t: (text: string) => string, reasons: 
     ? fundGaps[reason] : "原关联待核")).join(" · ") : t("未列待核原因");
 }
 const messages: Record<string, string> = {
+  "登记原款关联": "Record allocation",
+  "与原款差额": "Difference from original amount",
+  "仅登记合同分款。实际收付、押金、费用和合作结算仍沿各自原单办理。": "This records the contractual allocation only. Handle payments, deposits, charges and partner settlements on their original records.",
+  "已核实原交易、受益方、各项合同用途与未归本案金额": "I verified the original transaction, beneficiary, contractual purposes and amount outside this case.",
+  "各项分款与不归本案金额之和须等于原款金额。": "The allocations and the amount outside this case must add up to the original amount.",
+  "核对并登记原款关联": "Review and allocate funds",
+  "原款关联已拒绝": "Allocation rejected",
+  "同源分款超占，逐损失实得暂不列示": "Allocations exceed the original funds. Per-loss net totals are withheld.",
+  "只能更正原分款并减少超占。请核原款与对应退款或追回，不能增加其他损失的净占用。": "Correct the existing allocation to reduce the excess. Check the original and its refunds or recoveries. No other loss may receive a larger net allocation.",
+  "请核对分款原操作号。": "Check the original allocation operation ID.",
+  "分款原操作号": "Allocation operation ID",
+  "核对分款收据": "Check allocation receipt",
+  "原款关联已登记": "Allocation recorded",
+  "分款结果待核，请保留原号查询。": "Allocation pending verification. Keep the original ID for lookup.",
   "逐笔原款与损失分款": "Original fund entries and their loss allocations",
   "逐笔原款编号": "Original fund entry ID", "原款来源类型": "Original fund source type",
   "原款来源版本": "Original fund source version", "原款金额": "Original fund amount",

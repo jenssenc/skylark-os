@@ -5,6 +5,8 @@ import { z } from "zod";
 import { requestFingerprint } from "./postgres-idempotency";
 import { dispatchClock } from "./postgres-dispatch-storage";
 import { readDispatchAppointments } from "./postgres-dispatch-appointments";
+import { dispatchOrders, localDispatchOrigin } from "./postgres-dispatch-source";
+import { dispatchCalendar } from "./postgres-dispatch-calendar";
 import { DISPATCH_MANAGE, DISPATCH_VIEW } from "./transport-dispatch";
 import { DELIVERY_APPOINTMENT_APPLY, DELIVERY_APPOINTMENT_PREPARE, deliveryAppointmentPlanHash,
   deliveryAppointmentSnapshot, plannedDeliveryOccurrences, type OrderDeliveryAppointmentPlan } from "./order-delivery-appointment";
@@ -23,7 +25,7 @@ const key = (actor: DispatchActor, operationId: string) => requestFingerprint([a
 const actionOf = (phase: "prepare" | "apply") => phase === "prepare" ? DELIVERY_APPOINTMENT_PREPARE : DELIVERY_APPOINTMENT_APPLY;
 const parse = <T extends z.ZodTypeAny>(schema: T, input: unknown): z.output<T> => {
   const value = schema.safeParse(input);
-  if (!value.success) throw new BadRequestException("请明确原单版本、原服务发生项、地址或预约时段及原操作号");
+  if (!value.success) throw new BadRequestException("请明确原单版本、原服务发生项、地址、预约或回收时点及原操作号");
   return value.data;
 };
 
@@ -52,6 +54,9 @@ export class TransportDispatchAppointmentApplication {
     const { hash: planHash, expiresAt: _expires, ...planBasis } = saved.plan;
     if (planHash !== deliveryAppointmentPlanHash(planBasis)) return;
     if (input.phase === "prepare") {
+      const collectionAt = (request as DispatchAppointmentPreparation).collectionAt;
+      if (saved.plan.collectionAt !== (collectionAt === undefined ? undefined : new Date(collectionAt).toISOString())
+        || saved.receipt.status === "prepared" && saved.receipt.collectionAt !== saved.plan.collectionAt) return;
       return saved.receipt.status === "prepared" && saved.receipt.previewHash === saved.plan.hash
         && saved.receipt.expiresAt === saved.plan.expiresAt ? saved : undefined;
     }
@@ -85,11 +90,12 @@ export class TransportDispatchAppointmentApplication {
     if (!raw) throw new NotFoundException("当前范围未找到配送原单");
     const context = await primary.core.readBusinessContext(actor.tenantId, tx);
     const quote = await primary.business.loadQuote(actor.tenantId, context, raw.quoteId, tx);
-    const { order, changes } = await primary.core.assertOrderDeliveryAppointmentAvailable(actor.tenantId, input.orderId,
-      input.expectedUpdatedAt, quote, tx);
+    const { order, changes, collectionFeeBasis } = await primary.core.assertOrderDeliveryAppointmentAvailable(actor.tenantId, input.orderId,
+      input.expectedUpdatedAt, quote, tx, input.collectionAt);
+    const versions = (await readDispatchAppointments(tx, actor, [order.id])).get(order.id);
+    if (versions === null) throw new ConflictException("原配送更正与已生效安排缺少完整收据，请先核对原操作");
+    const previous = versions?.at(-1);
     if (changes.length) {
-      const versions = (await readDispatchAppointments(tx, actor, [order.id])).get(order.id);
-      const previous = versions?.at(-1);
       if (!versions || versions.length !== changes.length || !previous
         || requestFingerprint([previous.after.deliveryAddressSnapshot, previous.after.serviceSnapshots])
           !== requestFingerprint([order.deliveryAddressSnapshot ?? null, order.serviceSnapshots ?? []]))
@@ -98,17 +104,39 @@ export class TransportDispatchAppointmentApplication {
     if (!order.currency) throw new ConflictException("原订单币种缺少依据，不能确认费用不变");
     const resolved = await primary.business.previewOrderDeliveryAppointment(actor.tenantId, context, order, input, tx);
     for (const row of resolved.serviceSnapshots) actor.site(row.serviceLocationId);
-    const moved = plannedDeliveryOccurrences(order, resolved.serviceSnapshots, changeId, actor.userId);
+    const collectionAt = resolved.collectionAt;
+    let collectionSource: unknown;
+    if (collectionAt !== undefined) {
+      const source = { kind: "local", orderId: order.id, direction: "collection", occurrenceId: null } as const;
+      const current = (await dispatchOrders(tx, actor, [source])).get(order.id);
+      if (!current) throw new ConflictException("原分配和回收余量未能核实");
+      const { origin } = localDispatchOrigin(actor, current, source, Date.parse(now));
+      if (origin.gaps.length || !origin.items.length || origin.occurrences.length)
+        throw new ConflictException(origin.gaps[0] ?? "原回收余量或无单列服务依据待核");
+      const at = Date.parse(collectionAt);
+      const calendar = await dispatchCalendar(tx, actor, order.categoryCode, [{ from: at, to: at + 1 }]);
+      collectionSource = { originHash: origin.sourceHash, items: origin.items, calendar,
+        ...(collectionFeeBasis && { feeReviews: collectionFeeBasis }) };
+    }
+    const moved = collectionAt === undefined ? plannedDeliveryOccurrences(order, resolved.serviceSnapshots, changeId, actor.userId)
+      : { serviceSnapshots: structuredClone(order.serviceSnapshots ?? []), changedOccurrenceIds: [] as string[] };
     const addressChanged = requestFingerprint(resolved.deliveryAddressSnapshot ?? null) !== requestFingerprint(order.deliveryAddressSnapshot ?? null);
-    if (!addressChanged && !moved.changedOccurrenceIds.length) throw new ConflictException("本次地址和原配送预约均未变化");
-    const future = resolved.serviceSnapshots.filter(row => row.serviceType === "delivery").map(row => Date.parse(row.scheduledStartAt));
+    const collectionChanged = collectionAt !== undefined
+      && Date.parse(collectionAt) !== Date.parse(previous?.after.collectionAt ?? order.effectiveEndAt ?? order.endAt);
+    if (!addressChanged && !moved.changedOccurrenceIds.length && !collectionChanged)
+      throw new ConflictException("本次地址、原配送预约和回收时点均未变化");
+    const future = collectionAt === undefined
+      ? resolved.serviceSnapshots.filter(row => row.serviceType === "delivery").map(row => Date.parse(row.scheduledStartAt))
+      : [Date.parse(collectionAt)];
     if (!future.length) future.push(Date.parse(order.startAt));
     if (future.some(value => !Number.isFinite(value) || value <= Date.parse(now)))
       throw new ConflictException("原配送预约已过，请明确可办理的未来配送服务时段；本入口不改变原租期");
-    const before = deliveryAppointmentSnapshot(order);
+    const before = deliveryAppointmentSnapshot(order, previous?.after.collectionAt);
     const value = { changeId, originalQuoteId: quote.id, previousChangeId: changes.at(-1)?.id ?? null,
       sourceHash: requestFingerprint({ tenantId: actor.tenantId, workspaceId: actor.workspaceId, orderId: order.id,
-        before, quote, context, resolved }), before, deliveryAddressSnapshot: resolved.deliveryAddressSnapshot, ...moved };
+        before, quote, context, resolved, ...(collectionAt !== undefined && { collectionSource }) }),
+      before, deliveryAddressSnapshot: resolved.deliveryAddressSnapshot, ...moved,
+      ...(collectionAt !== undefined && { collectionAt }) };
     const plan: OrderDeliveryAppointmentPlan = { ...value, hash: deliveryAppointmentPlanHash(value),
       expiresAt: new Date(Math.min(Date.parse(now) + 600000, ...future)).toISOString() };
     await primary.core.assertOrderDeliveryAppointmentCapacity(actor.tenantId, order, plan, tx);
@@ -116,7 +144,8 @@ export class TransportDispatchAppointmentApplication {
     const receipt: DispatchAppointmentPreview = { status: "prepared", orderId: order.id, operationId: input.operationId,
       expectedUpdatedAt: order.updatedAt, previewHash: plan.hash, expiresAt: plan.expiresAt,
       currency: order.currency, payableAmount: order.finalPayableAmount, depositAmount: order.depositAmount, preAuthAmount: order.preAuthAmount,
-      differenceAmount: 0, ...(resolved.deliveryAddressSnapshot && { deliveryAddressSnapshot: masked as Omit<NonNullable<RentalOrder["deliveryAddressSnapshot"]>, "phone"> }),
+      differenceAmount: 0, ...(collectionAt !== undefined && { collectionAt }),
+      ...(resolved.deliveryAddressSnapshot && { deliveryAddressSnapshot: masked as Omit<NonNullable<RentalOrder["deliveryAddressSnapshot"]>, "phone"> }),
       services: moved.serviceSnapshots.map(row => ({ occurrenceId: row.occurrenceId!, serviceId: row.serviceId,
         name: row.serviceName, quantity: row.quantity, scheduledStartAt: row.scheduledStartAt, scheduledEndAt: row.scheduledEndAt,
         serviceLocationId: row.serviceLocationId, changed: moved.changedOccurrenceIds.includes(row.occurrenceId!) })),

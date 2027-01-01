@@ -104,12 +104,12 @@ async function otherReferences(tx: RentalCoreFactTransaction, actor: PartnerActo
   references: readonly PartnerClaimReference[]) {
   const orderIds = [...new Set(references.map(row => row.orderId))];
   const rows = await tx.$queryRaw<AgreementRow[]>(sql`SELECT a.* FROM rental_partner_agreements a
-    WHERE a."tenantId"=${actor.tenantId} AND a."workspaceId"=${actor.workspaceId} AND EXISTS (
+    WHERE a."tenantId"=${actor.tenantId} AND a."workspaceId"=${actor.workspaceId} AND (a.id=${record.id} OR EXISTS (
       SELECT 1 FROM rental_partner_events e CROSS JOIN LATERAL jsonb_array_elements(
         CASE WHEN jsonb_typeof(e.body#>'{input,claimReferences}')='array'
           THEN e.body#>'{input,claimReferences}' ELSE '[]'::jsonb END) ref
       WHERE e."tenantId"=a."tenantId" AND e."workspaceId"=a."workspaceId" AND e."agreementId"=a.id AND e.action='resolve'
-        AND ref->>'orderId' IN (SELECT jsonb_array_elements_text(${JSON.stringify(orderIds)}::jsonb)))
+        AND ref->>'orderId' IN (SELECT jsonb_array_elements_text(${JSON.stringify(orderIds)}::jsonb))))
     ORDER BY a.id LIMIT 501`);
   if (rows.length > 500) throw mismatch();
   const records = rows.map(row => {
@@ -165,7 +165,9 @@ export async function verifyPartnerClaimReferences<Tx extends RentalCoreFactTran
     WHERE "tenantId"=${actor.tenantId} AND "workspaceId"=${actor.workspaceId}
       AND id IN (SELECT jsonb_array_elements_text(${JSON.stringify(beneficiaryIds)}::jsonb))`);
   const byWork = new Map(works.map(row => [row.id, row]));
-  const totals = new Map<string, number>();
+  const totals = new Map<string, number>(), allocatedCosts = new Map<string, number>();
+  const expenseLimits = new Map(facts.costs.filter(row => row.kind === "work_order" && row.classification === "expense")
+    .map(row => [row.id, row.amount]));
   for (const reference of references) {
     const book = books.get(reference.orderId)!, item = partnerClaimItem(book, reference);
     const cost = byCost.get(reference.deduction.sourceId);
@@ -180,17 +182,26 @@ export async function verifyPartnerClaimReferences<Tx extends RentalCoreFactTran
       || !facts.entries.some(row => row.source === "work_order" && row.sourceId === original.sourceId && row.key === original.key
         && row.revision === original.revision && row.month === bill.month && row.amount === original.amount)) throw mismatch();
     totals.set(partnerLossKey(reference), sumMoney([totals.get(partnerLossKey(reference)) ?? 0, reference.amount]));
+    allocatedCosts.set(cost.id, sumMoney([allocatedCosts.get(cost.id) ?? 0, reference.amount]));
   }
   const existing = await otherReferences(tx, actor, record, line, references);
   for (const row of existing) {
     for (const reference of row.references) {
       const key = partnerLossKey(reference);
       if (totals.has(key)) totals.set(key, sumMoney([totals.get(key)!, reference.amount]));
+      if (row.target.kind === line.target.kind && row.target.id === line.target.id && allocatedCosts.has(reference.deduction.sourceId))
+        allocatedCosts.set(reference.deduction.sourceId, sumMoney([allocatedCosts.get(reference.deduction.sourceId)!, reference.amount]));
       if (row.month === bill.month && row.target.kind === line.target.kind && row.target.id === line.target.id
         && references.some(current => current.deduction.sourceId === reference.deduction.sourceId
           && current.deduction.key === reference.deduction.key))
         throw new ConflictException("本次原扣项已在另一结算行关联损失，请沿原行核对");
     }
+  }
+  // 正常跨月费用各占原份额。后续改期、改版或换订单不能让旧引用与新引用叠加超过这件标的的原费用。
+  for (const [costId, amount] of allocatedCosts) {
+    const limit = expenseLimits.get(costId);
+    if (limit === undefined) throw mismatch();
+    if (amount > limit) throw new ConflictException("同一原工单的合作责任已占用费用份额，请沿原结算行更正或清除引用");
   }
   for (const reference of references) {
     if (totals.get(partnerLossKey(reference))! > partnerClaimItem(books.get(reference.orderId)!, reference)!.assessed!)

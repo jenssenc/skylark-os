@@ -1,4 +1,5 @@
-/** 同版原款、分款与逐损失净额只读核对，金额及缺口沿受权投影，换版随原案件撤回。 */
+/** 同版原款与逐损失净额沿受权投影，原款关联由案件页按核款和财务权限办理。 */
+import type { ReactNode } from "react";
 import { Alert, DataTableText, RecordDetailStack, RecordDisclosure, RecordFacts, Table, useCompactList } from "@rental-os/platform-admin/ui";
 import { claimFundReference } from "@rental-os/rental-core";
 import type { InsuranceClaimDetail } from "@rental-os/rental-core/clients/staff";
@@ -26,7 +27,8 @@ const referenceId = (reference: FundReference) => reference.kind === "insurance_
 const referenceKey = (reference: FundReference) => JSON.stringify(reference.kind === "insurance_transaction"
   ? [reference.kind, reference.insuranceId, reference.transactionId] : [reference.kind, reference.eventId]);
 
-function OriginalFundLines({ rows }: { rows: FundLine[] }) {
+export type FundLineAction = (line: FundLine) => ReactNode;
+function OriginalFundLines({ rows, action }: { rows: FundLine[]; action?: FundLineAction }) {
   const { t } = useInsuranceClaimCaseText(), { compact, toggle } = useCompactList();
   const details = (line: FundLine) => <RecordDetailStack>
     <RecordFacts items={[
@@ -58,6 +60,7 @@ function OriginalFundLines({ rows }: { rows: FundLine[] }) {
       ]} />
     </RecordDisclosure>)}
     {!line.allocations.length && <span>{t("本笔原款尚未提供逐损失分款。")}</span>}
+    {compact && action?.(line)}
   </RecordDetailStack>;
   return <RecordDisclosure title={t("逐笔原款与损失分款")}><RecordDetailStack>
     {toggle}<Table dataSource={rows} rowKey={row => referenceKey(row.reference)} pagination={false} scroll={{ x: "max-content" }}
@@ -67,7 +70,8 @@ function OriginalFundLines({ rows }: { rows: FundLine[] }) {
         { title: t("原款金额"), render: (_, row) => <InsuranceClaimAmount value={row.amount} currency={row.currency} /> },
         { title: t("逐损失未归属金额"), render: (_, row) => <InsuranceClaimAmount value={row.unassignedAmount} currency={row.currency} /> },
         { title: t("原交易核实状态"), render: (_, row) => t(row.verified ? "原交易已逐笔核实" : "待逐笔核实") },
-        { title: t("待核依据"), render: (_, row) => insuranceClaimFundReasons(t, row.gaps) }
+        { title: t("待核依据"), render: (_, row) => insuranceClaimFundReasons(t, row.gaps) },
+        ...(action ? [{ title: t("操作"), render: (_: unknown, row: FundLine) => action(row) }] : [])
       ]} />
     {!rows.length && <span>{t("本次未列可核的逐笔款项。")}</span>}
   </RecordDetailStack></RecordDisclosure>;
@@ -123,7 +127,7 @@ function IndividualLossFunds({ rows }: { rows: LossFunds[] }) {
   </RecordDetailStack></RecordDisclosure>;
 }
 
-export function InsuranceClaimFundBreakdown({ value }: { value: InsuranceClaimDetail }) {
+export function InsuranceClaimFundBreakdown({ value, action }: { value: InsuranceClaimDetail; action?: FundLineAction }) {
   const { t } = useInsuranceClaimCaseText();
   const sources = value.reconciliation?.sources;
   if (!sources) return null;
@@ -146,7 +150,9 @@ export function InsuranceClaimFundBreakdown({ value }: { value: InsuranceClaimDe
   return <RecordDetailStack>
     <Alert type="info" title={t("逐损失金额沿本次受权来源版本读取。客户收退、保险赔付与追回分别列示，合作付款沿原结算凭据核对。")} />
     <RecordFacts items={[{ key: "revision", label: t("原分款修订"), value: sources.linkRevision ?? t("待核实") }]} />
-    {lines ? <OriginalFundLines rows={lines} /> : <Alert type="info" title={t("当前原件未提供逐笔分款，请核对读取权限与接口版本。")} />}
+    {sources.correctionRequired && <Alert type="warning" title={t("同源分款超占，逐损失实得暂不列示")}
+      description={t("只能更正原分款并减少超占。请核原款与对应退款或追回，不能增加其他损失的净占用。")} />}
+    {lines ? <OriginalFundLines rows={lines} action={action} /> : <Alert type="info" title={t("当前原件未提供逐笔分款，请核对读取权限与接口版本。")} />}
     {losses ? <IndividualLossFunds rows={losses} /> : <Alert type="info" title={t("当前原件未提供逐损失净额，请核对读取权限与接口版本。")} />}
   </RecordDetailStack>;
 }
