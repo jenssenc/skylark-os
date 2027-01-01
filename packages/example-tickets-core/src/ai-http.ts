@@ -197,6 +197,24 @@ export type TicketsReadCollaborationStatus = z.infer<typeof TicketsReadCollabora
 export const TicketsReadCollaborationSourceSchema = z.object({ ticketId: TicketIdSchema,
   expectedRevision: ChangeTicketStateSchema.shape.expectedRevision, originalOperationId: TicketIdSchema }).strict();
 
+/** 显式控制同一原协作，不接收持有者、租约或授权凭据。原任务、控制与唤醒
+ * 分别核对；forwarded 仅表示交给原后台，不表示已领取、执行或产生成果。 */
+export const TicketsCollaborationControlActionSchema = z.enum(["human_takeover", "resume"]);
+export const TicketsCollaborationControlCommandSchema = taskRef.extend({ expectedRevision: revision, planRevision: revision,
+  expectedControlRevision: z.number().int().min(0).max(4294967295), action: TicketsCollaborationControlActionSchema }).strict();
+export const TicketsCollaborationControlStateSchema = taskRef.extend({ collaborationRevision: revision, planRevision: revision,
+  controlRevision: z.number().int().min(0).max(4294967295),
+  controlState: z.enum(["active", "paused", "taken_over_by_human", "cancelled"]), receiptTaskId: ref.nullable(),
+  recovery: z.object({ state: z.enum(["available", "blocked"]), reason: z.enum(["never_started", "not_registered",
+    "lease_active", "already_started", "unsettled", "window_closed", "authority_unavailable", "evidence_unavailable"]) }).strict(),
+  retryable: z.literal(false), executionGranted: z.literal(false) }).strict();
+export const TicketsCollaborationControlResultSchema = TicketsCollaborationControlStateSchema.extend({
+  action: TicketsCollaborationControlActionSchema, wakeup: z.enum(["not_sent", "forwarded"]) }).strict();
+export type TicketsCollaborationControlAction = z.infer<typeof TicketsCollaborationControlActionSchema>;
+export type TicketsCollaborationControlCommand = z.infer<typeof TicketsCollaborationControlCommandSchema>;
+export type TicketsCollaborationControlState = z.infer<typeof TicketsCollaborationControlStateSchema>;
+export type TicketsCollaborationControlResult = z.infer<typeof TicketsCollaborationControlResultSchema>;
+
 /** 只生成传输合同，不注册 HTTP 处理器。宿主须先接同单核验及原协作创建，
  * 再显式选用此合同；没有原服务时保持旧入口，不能以快查代替协作 Task。 */
 export function createTicketsReadCollaborationContract(value: unknown) {
@@ -265,11 +283,21 @@ export function createTicketsReadCollaborationContract(value: unknown) {
     if (result.state === "observed" && result.collaborationId !== result.task.taskId)
       context.addIssue({ code: "custom", message: "协作必须属于同一原根任务" });
   });
-  return { descriptor, task: { inputs, responses, http }, inputs: { create, original }, responses: { create: observation, original: observation },
+  return { descriptor, task: { inputs, responses, http },
+    inputs: { create, original, controlState: taskRef, control: TicketsCollaborationControlCommandSchema },
+    responses: { create: observation, original: observation,
+      controlState: TicketsCollaborationControlStateSchema, control: TicketsCollaborationControlResultSchema },
     http: { create: { path: "/ai/read-collaboration/create", body: create, response: observation },
-      original: { path: "/ai/read-collaboration/original", body: original, response: observation } } } as const;
+      original: { path: "/ai/read-collaboration/original", body: original, response: observation },
+      controlState: { path: "/ai/read-collaboration/control-state", body: taskRef, response: TicketsCollaborationControlStateSchema },
+      control: { path: "/ai/read-collaboration/control", body: TicketsCollaborationControlCommandSchema, response: TicketsCollaborationControlResultSchema } } } as const;
 }
 export type TicketsReadCollaborationContract = ReturnType<typeof createTicketsReadCollaborationContract>;
+export type TicketsReadCollaborationControlContract = {
+  inputs: Pick<TicketsReadCollaborationContract["inputs"], "controlState" | "control">;
+  responses: Pick<TicketsReadCollaborationContract["responses"], "controlState" | "control">;
+  http: Pick<TicketsReadCollaborationContract["http"], "controlState" | "control">;
+};
 export type TicketsReadCollaborationCreation = z.infer<TicketsReadCollaborationContract["inputs"]["create"]>;
 export type TicketsReadCollaborationObservation = z.infer<TicketsReadCollaborationContract["responses"]["original"]>;
 export type TicketsReadCollaborationTaskResponses = {
