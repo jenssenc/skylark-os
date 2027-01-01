@@ -84,29 +84,49 @@ export interface ForecastPoint {
   date: string; value: number; baseline: number; lower: number | null; upper: number | null;
   /** 来自同一 horizon 的历史绝对残差，仅表示经验区间，不声明概率保证。 */
   interval: "empirical_absolute_residual" | "unavailable";
+  intervalSamples?: number;
+}
+export type ForecastMethod = "trailing_7_day_mean" | "same_weekday_4_week_mean";
+/** 只用原点已知结果作出的估计。原点过后的实际值只能用于核对。 */
+export interface ForecastOriginEstimate {
+  method: ForecastMethod; value: number; selectionSamples: number; validationSamples: number;
+  intervalSamples: number; lower: number | null; upper: number | null;
 }
 export interface ForecastBacktestPoint {
   origin: string; date: string; horizonDay: number; actual: number; baseline: number; candidate: number;
+  /** 旧评估没有原点选模记录，不能按最终选择补算。偏差为预测减实际。 */
+  assessment?: ForecastOriginEstimate & {
+    actualKnownAt: string; bias: number; absoluteError: number; covered: boolean | null; includedInQuality: boolean;
+  };
+}
+export interface ForecastBacktestGap {
+  origin: string; date: string; horizonDay: number;
+  reason: "training_day_unverified" | "target_day_unverified" | "pricing_or_rule_version_changed";
+  /** 训练完整但目标观察缺失时仍保留当时预测，不计入质量与区间统计。 */
+  estimate?: ForecastOriginEstimate; baseline?: number; candidate?: number;
 }
 export interface ForecastQuality {
   observations: number; meanAbsoluteError: number | null; meanBias: number | null;
   baselineMeanAbsoluteError: number | null; candidateMeanAbsoluteError: number | null;
   empiricalCoverage: number | null;
+  intervalObservations?: number; intervalHits?: number;
 }
 export interface ForecastSeries {
   metric: ForecastMetric; state: "forecast" | "baseline" | "insufficient";
   validatedHorizonDays: number;
-  selected: "trailing_7_day_mean" | "same_weekday_4_week_mean" | "none";
+  selected: ForecastMethod | "none";
   observed: Array<{ date: string; value: number | null }>; forecast: ForecastPoint[];
-  backtest: ForecastBacktestPoint[]; quality: ForecastQuality; gaps: string[];
+  backtest: ForecastBacktestPoint[]; backtestGaps?: ForecastBacktestGap[]; quality: ForecastQuality; gaps: string[];
 }
 export interface ForecastEvaluation {
   version: "rental-forecast-baseline-1"; sourceRunId: string; sourceInputSha256: string;
   cutoff: string; timeZone: string; horizonDays: number; maxValidatedHorizonDays: number;
   parameters: { granularity: "business_day"; trainingDays: 28; baselineDays: 7; weekdaySamples: 4;
     maxOrigins: 35; minOriginsPerHorizon: 7; residualQuantile: 0.9; intervalGuarantee: "empirical_only";
-    /** 缺省为旧件原样保留；新版训练不会将迟到原件所在日视作已知零值。 */
-    samplePolicy?: "complete_known_day_2" };
+    /** 缺省为旧件。第 2 版核迟到原件所在日，第 3 版同时核训练窗口起点当时是否已可知。 */
+    samplePolicy?: "complete_known_day_2" | "complete_known_day_3";
+    /** 历史评估没有该参数，其原统计只按旧口径展示。 */
+    evaluationPolicy?: "rolling_origin_1" };
   /** 所有训练窗口与回测原点均在固定截止之前；候补和当前容量不加入订单序列。 */
   target: "observed_visible_booking_creation"; series: ForecastSeries[]; gaps: string[];
 }

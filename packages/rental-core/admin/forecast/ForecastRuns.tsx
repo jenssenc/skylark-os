@@ -11,6 +11,7 @@ import { businessDateKey, businessInstantAt, isValidTimeZone } from "@rental-os/
 import { rentalOrderSessionIdentity, rentalOrderSessionScope, type RentalOrderPageContext } from "../orders/page-context";
 import { ForecastSources } from "./ForecastSources";
 import { ForecastSeriesChart } from "./ForecastSeriesChart";
+import { ForecastBacktest } from "./ForecastBacktest";
 import { ForecastAdvicePanel } from "./ForecastAdvicePanel";
 import { useForecastText } from "./messages";
 
@@ -280,7 +281,8 @@ export function ForecastRuns({ context, scope, locationId, query, openOrder, onS
             })} /> },
           { key: "gaps", label: t("来源缺口"), value: run.evaluation.gaps.map(code => gap(code)).join(" · ") || "—", wide: true }
         ]} /><EvaluationParameters value={run.evaluation.parameters} />
-        {run.evaluation.series.map(series => <Series key={series.metric.key} value={series} compact={compact} />)}</>}
+        {run.evaluation.series.map(series => <Series key={series.metric.key} value={series} compact={compact}
+          rolling={run.evaluation.parameters?.evaluationPolicy === "rolling_origin_1"} />)}</>}
       </>}
       <ForecastAdvicePanel context={context} scope={scope} locationId={locationId} run={run} initialAdviceId={initialAdviceId}
         onShowAdvice={onShowAdvice} openRun={id => perform(check => readRun(id, check))}
@@ -296,13 +298,16 @@ export function ForecastRuns({ context, scope, locationId, query, openOrder, onS
 function EvaluationParameters({ value }: { value: ForecastEvaluation["parameters"] | undefined }) {
   const { t } = useForecastText();
   const number = (n: number | undefined) => typeof n === "number" && Number.isFinite(n) ? n : t("待核实");
-  const completeKnownDays = value?.samplePolicy === "complete_known_day_2";
+  const verifiedStart = value?.samplePolicy === "complete_known_day_3";
+  const completeKnownDays = verifiedStart || value?.samplePolicy === "complete_known_day_2";
   return <RecordDisclosure title={t("原评估参数")}>
     <RecordFacts items={[
       { key: "granularity", label: t("时间粒度"), value: t(value?.granularity === "business_day" ? "营业日" : "待核实") },
       { key: "sampling", label: t("采样口径"), value: t(completeKnownDays
         ? "按当时已知的完整营业日采样" : value?.samplePolicy === undefined ? "原记录未列采样口径" : "待核实"), wide: true },
       ...(value?.samplePolicy ? [{ key: "samplingVersion", label: t("原采样策略编号"), value: value.samplePolicy, wide: true }] : []),
+      { key: "evaluation", label: t("回测方法"), value: value?.evaluationPolicy === "rolling_origin_1"
+        ? t("逐日向前选模") + " · " + value.evaluationPolicy : t("旧版统计未记录逐日选模"), wide: true },
       { key: "training", label: t("训练窗口（营业日）"), value: number(value?.trainingDays) },
       { key: "baseline", label: t("朴素基线窗口（营业日）"), value: number(value?.baselineDays) },
       { key: "weekday", label: t("同星期样本数"), value: number(value?.weekdaySamples) },
@@ -312,14 +317,18 @@ function EvaluationParameters({ value }: { value: ForecastEvaluation["parameters
       { key: "guarantee", label: t("区间依据"), value: t(value?.intervalGuarantee === "empirical_only" ? "仅原样本经验区间" : "待核实") }
     ]} />
     {completeKnownDays && <p>{t("含迟到原建单依据的营业日，须在原回测起点已核全后才可进入训练。未核全的日值保留缺失。")}</p>}
+    {verifiedStart && <p>{t("回测时须已有覆盖训练起点的原始记录。首笔凭据尚未到达时，空白日保留缺失。")}</p>}
   </RecordDisclosure>;
 }
 
-function Series({ value, compact }: { value: ForecastSeries; compact: boolean }) {
+function Series({ value, compact, rolling }: { value: ForecastSeries; compact: boolean; rolling: boolean }) {
   const { t, gap } = useForecastText(), { locale } = useLocale();
   const number = (n: number | null) => n !== null && Number.isFinite(n) ? n.toLocaleString(locale, { maximumSignificantDigits: 12 }) : t("待核实");
   const metricNames = { bookings: "原订单笔数", requested_quantity: "原需求数量", quoted_rent: "原报价租金" };
   const states = { forecast: "采用候选基线", baseline: "保留朴素基线", insufficient: "样本不足" };
+  const { intervalHits, intervalObservations } = value.quality;
+  const intervalCount = intervalHits == null || intervalObservations == null ? t("待核实")
+    : intervalObservations === 0 ? t("无可核区间") : intervalHits + " / " + intervalObservations;
   return <RecordDisclosure title={[t(metricNames[value.metric.kind]), value.metric.itemGroupId,
     value.metric.currency, value.metric.unit].filter(Boolean).join(" · ")}>
     <RecordFacts items={[
@@ -327,40 +336,35 @@ function Series({ value, compact }: { value: ForecastSeries; compact: boolean })
       { key: "method", label: t("基线方法"), value: t(value.selected === "trailing_7_day_mean" ? "近七日均值"
         : value.selected === "same_weekday_4_week_mean" ? "前四周同星期均值" : "待核实") },
       { key: "validated", label: t("已验证窗口天数"), value: value.validatedHorizonDays },
-      { key: "n", label: t("原回测观察数"), value: value.quality.observations },
+      { key: "n", label: t(rolling ? "验证段观察数" : "原回测观察数"), value: value.quality.observations },
       { key: "mae", label: t("平均绝对误差"), value: number(value.quality.meanAbsoluteError) + " · " + value.metric.unit },
       { key: "bias", label: t("平均方向偏差"), value: number(value.quality.meanBias) + " · " + value.metric.unit },
       { key: "baseline", label: t("朴素基线误差"), value: number(value.quality.baselineMeanAbsoluteError) },
       { key: "candidate", label: t("候选基线误差"), value: number(value.quality.candidateMeanAbsoluteError) },
-      { key: "coverage", label: t("原样本经验覆盖率"), value: value.quality.empiricalCoverage == null
+      ...(rolling ? [{ key: "intervals", label: t("命中数 / 可核区间数"), value: intervalCount }] : []),
+      { key: "coverage", label: t("原样本经验覆盖率"), value: rolling && intervalObservations === 0 ? t("无可核区间") : value.quality.empiricalCoverage == null
         || !Number.isFinite(value.quality.empiricalCoverage) ? t("待核实")
         : new Intl.NumberFormat(locale, { style: "percent", maximumFractionDigits: 2 }).format(value.quality.empiricalCoverage) },
-      { key: "tax", label: t("税率"), value: value.metric.taxRate ?? t("待核实") },
+      ...(value.metric.kind === "quoted_rent" ? [{ key: "tax", label: t("税率"), value: value.metric.taxRate ?? t("待核实") }] : []),
       { key: "gaps", label: t("来源缺口"), value: value.gaps.map(code => gap(code)).join(" · ") || "—", wide: true }
     ]} />
+    <p>{t(rolling ? "误差只统计验证段当时采用的预测。偏差为预测减实际，正值表示高估。" : "旧版统计未记录逐日选模，不能用来判定前向预测质量。")}</p>
     <ForecastSeriesChart value={value} />
     <Table rowKey="date" dataSource={value.forecast} pagination={{ pageSize: 20 }} scroll={{ x: "max-content" }}
       compactRow={compact ? row => <RecordFacts items={[
         { key: "date", label: t("日期"), value: row.date }, { key: "value", label: t("预测值"), value: number(row.value) },
         { key: "baseline", label: t("朴素基线"), value: number(row.baseline) },
-        { key: "range", label: t("经验区间"), value: number(row.lower) + " → " + number(row.upper) }
+        { key: "range", label: t("经验区间"), value: number(row.lower) + " → " + number(row.upper) },
+        ...(rolling ? [{ key: "samples", label: t("区间样本数"), value: number(row.intervalSamples ?? null) }] : [])
       ]} /> : undefined} columns={[{ title: t("日期"), dataIndex: "date" },
         { title: t("预测值"), render: (_, row) => number(row.value) }, { title: t("朴素基线"), render: (_, row) => number(row.baseline) },
-        { title: t("经验区间"), render: (_, row) => number(row.lower) + " → " + number(row.upper) }]} />
+        { title: t("经验区间"), render: (_, row) => number(row.lower) + " → " + number(row.upper) },
+        ...(rolling ? [{ title: t("区间样本数"), dataIndex: "intervalSamples" }] : [])]} />
     <RecordDisclosure title={t("原历史观察")}><Table rowKey="date" dataSource={value.observed} pagination={{ pageSize: 20 }} scroll={{ x: "max-content" }}
       compactRow={compact ? row => <RecordFacts items={[
         { key: "date", label: t("日期"), value: row.date }, { key: "actual", label: t("实际观察"), value: number(row.value) }
       ]} /> : undefined}
       columns={[{ title: t("日期"), dataIndex: "date" }, { title: t("实际观察"), render: (_, row) => number(row.value) }]} /></RecordDisclosure>
-    <RecordDisclosure title={t("原回测逐日记录")}><Table rowKey={row => JSON.stringify([row.origin, row.date, row.horizonDay])}
-      dataSource={value.backtest} pagination={{ pageSize: 20 }} scroll={{ x: "max-content" }}
-      compactRow={compact ? row => <RecordFacts items={[
-        { key: "origin", label: t("回测起点"), value: row.origin }, { key: "date", label: t("日期"), value: row.date },
-        { key: "horizon", label: t("窗口日序"), value: row.horizonDay }, { key: "actual", label: t("实际观察"), value: number(row.actual) },
-        { key: "baseline", label: t("朴素基线"), value: number(row.baseline) }, { key: "candidate", label: t("候选基线"), value: number(row.candidate) }
-      ]} /> : undefined}
-      columns={[{ title: t("回测起点"), dataIndex: "origin" }, { title: t("日期"), dataIndex: "date" },
-        { title: t("窗口日序"), dataIndex: "horizonDay" }, { title: t("实际观察"), render: (_, row) => number(row.actual) },
-        { title: t("朴素基线"), render: (_, row) => number(row.baseline) }, { title: t("候选基线"), render: (_, row) => number(row.candidate) }]} /></RecordDisclosure>
+    <ForecastBacktest series={value} compact={compact} />
   </RecordDisclosure>;
 }

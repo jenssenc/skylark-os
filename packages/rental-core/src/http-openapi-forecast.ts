@@ -50,13 +50,21 @@ const metric = obj({ key: text, kind: values("bookings", "requested_quantity", "
   unit: text, currency: nullable(text), taxRate: nullable(amount) });
 const observed = obj({ date: { ...text, format: "date" }, value: nullable(amount) });
 const point = obj({ date: { ...text, format: "date" }, value: amount, baseline: amount, lower: nullable(amount), upper: nullable(amount),
-  interval: values("empirical_absolute_residual", "unavailable") });
-const backtest = obj({ origin: { ...text, format: "date" }, date: { ...text, format: "date" }, horizonDay: { type: "integer", minimum: 1, maximum: 7 },
-  actual: amount, baseline: amount, candidate: amount });
-const series = obj({ metric, state: values("forecast", "baseline", "insufficient"), validatedHorizonDays: { ...count, maximum: 7 },
+  interval: values("empirical_absolute_residual", "unavailable"), intervalSamples: count }, ["date", "value", "baseline", "lower", "upper", "interval"]);
+const fold = { origin: { ...text, format: "date" }, date: { ...text, format: "date" }, horizonDay: { type: "integer", minimum: 1, maximum: 7 } };
+const estimate = { method: values("trailing_7_day_mean", "same_weekday_4_week_mean"), value: amount,
+  selectionSamples: count, validationSamples: count, intervalSamples: count, lower: nullable(amount), upper: nullable(amount) };
+const backtest = obj({ ...fold, actual: amount, baseline: amount, candidate: amount, assessment: obj({ ...estimate, actualKnownAt: at,
+  bias: { type: "number" }, absoluteError: amount, covered: nullable({ type: "boolean" }), includedInQuality: { type: "boolean" } }) },
+  [...Object.keys(fold), "actual", "baseline", "candidate"]);
+const omitted = obj({ ...fold, reason: values("training_day_unverified", "target_day_unverified", "pricing_or_rule_version_changed"),
+  estimate: obj(estimate), baseline: amount, candidate: amount }, [...Object.keys(fold), "reason"]);
+const quality = { observations: count, meanAbsoluteError: nullable(amount), meanBias: nullable({ type: "number" }),
+  baselineMeanAbsoluteError: nullable(amount), candidateMeanAbsoluteError: nullable(amount), empiricalCoverage: nullable({ type: "number", minimum: 0, maximum: 1 }) };
+const seriesFields = { metric, state: values("forecast", "baseline", "insufficient"), validatedHorizonDays: { ...count, maximum: 7 },
   selected: values("trailing_7_day_mean", "same_weekday_4_week_mean", "none"), observed: arrayOf(observed), forecast: arrayOf(point),
-  backtest: arrayOf(backtest), quality: obj({ observations: count, meanAbsoluteError: nullable(amount), meanBias: nullable({ type: "number" }),
-    baselineMeanAbsoluteError: nullable(amount), candidateMeanAbsoluteError: nullable(amount), empiricalCoverage: nullable({ type: "number", minimum: 0, maximum: 1 }) }), gaps: arrayOf(text) });
+  backtest: arrayOf(backtest), quality: obj({ ...quality, intervalObservations: count, intervalHits: count }, Object.keys(quality)), gaps: arrayOf(text) };
+const series = obj({ ...seriesFields, backtestGaps: arrayOf(omitted) }, Object.keys(seriesFields));
 export const FORECAST_SCHEMAS: Record<string, SchemaObject> = {
   ...FORECAST_ADVICE_SCHEMAS,
   ForecastSourceQuery: obj({ from: at, before: at, asOf: at, locationId: id,
@@ -71,7 +79,8 @@ export const FORECAST_SCHEMAS: Record<string, SchemaObject> = {
     cutoff: at, timeZone: text, horizonDays: { type: "integer", minimum: 1, maximum: 7 }, maxValidatedHorizonDays: { ...count, maximum: 7 },
     parameters: obj({ granularity: values("business_day"), trainingDays: { type: "integer", enum: [28] }, baselineDays: { type: "integer", enum: [7] },
       weekdaySamples: { type: "integer", enum: [4] }, maxOrigins: { type: "integer", enum: [35] }, minOriginsPerHorizon: { type: "integer", enum: [7] },
-      residualQuantile: { type: "number", enum: [0.9] }, intervalGuarantee: values("empirical_only"),samplePolicy:values("complete_known_day_2") },
+      residualQuantile: { type: "number", enum: [0.9] }, intervalGuarantee: values("empirical_only"), samplePolicy: values("complete_known_day_2", "complete_known_day_3"),
+      evaluationPolicy: values("rolling_origin_1") },
       ["granularity","trainingDays","baselineDays","weekdaySamples","maxOrigins","minOriginsPerHorizon","residualQuantile","intervalGuarantee"]),
     target: values("observed_visible_booking_creation"), series: arrayOf(series), gaps: arrayOf(text) }),
   ForecastEvaluationRun: obj({ ...reference, version: values("rental-forecast-run-1"), algorithm: values("rental-forecast-baseline-1"),
