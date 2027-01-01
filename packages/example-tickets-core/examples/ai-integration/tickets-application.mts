@@ -29,7 +29,7 @@ import { createTicketsAiResultReaders } from "./tickets-results.mjs";
 import { createTicketsAiRunner } from "./tickets-runner.mjs";
 import { createTicketsAiStepEvidence } from "./tickets-evidence.mjs";
 import { readTicketsAiDiagnostics } from './tickets-diagnostics.mjs';
-import { bindTicketsReadCollaborationTask, type TicketsReadCollaborationInstallation } from './tickets-collaboration-task.mjs';
+import { bindTicketsReadCollaborationTask, type TicketsReadCollaborationInstallation, type TicketsCollaborationWakeup } from './tickets-collaboration-task.mjs';
 import { ticketsReadCollaborationContract } from './tickets-collaboration.mjs';
 
 type Tx = Prisma.TransactionClient;
@@ -54,6 +54,8 @@ export function createTicketsAiRequests(input: {
   readCollaborationMemberOn?: Parameters<typeof createPublicTenantTaskAuthority>[0]['readCollaborationMemberOn'];
   readCapabilities?: TicketsAiReadRequests;
   readCollaboration?: TicketsReadCollaborationInstallation;
+  /** 仅宿主注入的原后台唤醒通知，不接收 HTTP 参数或旧 Native。 */
+  onCollaborationWakeup?: (wakeup: TicketsCollaborationWakeup) => void;
   runnerDiagnostic?: Parameters<typeof createTicketsAiRunner>[0]["diagnostic"];
   recorder?: PlatformDiagnosticRecorder;
 }) {
@@ -61,11 +63,15 @@ export function createTicketsAiRequests(input: {
   const clock = input.clock ?? (() => new Date());
   const recorder = input.recorder;
   const collaborationContract = input.readCollaboration && ticketsReadCollaborationContract(input.readCollaboration.binding);
+  // HTTP and this original consumer select the same installed contract. A
+  // caller cannot choose another template or widen the host's scene set.
+  const requestInputs = { ...TICKETS_AI_INPUTS, ...(collaborationContract?.task.inputs ?? {}) };
+  const taskScenes = [TICKETS_START_TOOL.scene, ...(collaborationContract ? [collaborationContract.descriptor.sceneCode] : [])];
   const collaboration = async (request: TicketsAiRequest, signal: AbortSignal) => {
     if (!input.readCollaboration) throw new TicketsAiSceneError('authority_unavailable');
     return bindTicketsReadCollaborationTask({ database: db, scene: new TicketsAiAuthority(db, input.tickets, input.subscriptions, signal, clock),
       installation: input.readCollaboration, auth: input.auth, principals: input.principals, assertDataAvailable: input.assertDataAvailable,
-      readCollaborationMemberOn: input.readCollaborationMemberOn, request, signal });
+      readCollaborationMemberOn: input.readCollaborationMemberOn, onWakeup: input.onCollaborationWakeup, request, signal });
   };
   return Object.freeze({ collaborationContract,
     async consumeReadCollaboration(action: 'status' | 'create' | 'original', request: TicketsAiRequest, value: unknown, signal: AbortSignal) {
@@ -89,8 +95,8 @@ export function createTicketsAiRequests(input: {
     },
     async consume<Action extends TicketsAiAction>(action: Action, request: TicketsAiRequest,
     value: unknown, signal: AbortSignal): Promise<unknown> {
-    if (!Object.hasOwn(TICKETS_AI_INPUTS, action)) throw new TicketsAiSceneError("authority_unavailable");
-    const command = TICKETS_AI_INPUTS[action].parse(value);
+    if (!Object.hasOwn(requestInputs, action)) throw new TicketsAiSceneError("authority_unavailable");
+    const command = requestInputs[action].parse(value);
     if (action === 'readTicket' || action === 'readReceipt') {
       if (!input.readCapabilities) throw new TicketsAiSceneError('authority_unavailable');
       return input.readCapabilities.consume(action, command, signal);
@@ -169,8 +175,10 @@ export function createTicketsAiRequests(input: {
           }), TICKETS_AI_TRANSACTION));
       };
       const observation = createPublicTaskObservation({ db, clock, actions: { resolve: observeTaskAction }, list: originalListPrincipal,
+        ...(collaborationContract ? { sceneCodes: taskScenes, excludeCollaborationChildren: true } : {}),
         resultKind: code => code === TICKETS_START_TOOL.code ? "confirmation" : undefined });
-      const listOriginalTasks = (query: AiTaskMetadataQueryDraft) => observation.list(query, { observePersistedMetadataPolicy: true });
+      const listOriginalTasks = (query: AiTaskMetadataQueryDraft) => observation.list({ ...query,
+        ...(!collaborationContract ? { sceneCode: TICKETS_START_TOOL.scene } : {}) }, { observePersistedMetadataPolicy: true });
 
       async function currentResult(task: AiTaskAttentionItem['task']) {
         const current = await results.read({ taskId: task.taskId });
@@ -223,15 +231,15 @@ export function createTicketsAiRequests(input: {
       }
 
       async function taskAttention(raw: unknown) {
-        const selected = TICKETS_AI_INPUTS.taskAttention.parse(raw);
+        const selected = requestInputs.taskAttention.parse(raw);
         const taskId = "taskId" in selected ? selected.taskId : undefined;
         const selection: Pick<AiTaskMetadataQueryDraft, "cursor" | "sceneCode" | "status" | "query"
           | "searchSceneCodes" | "createdFrom" | "createdBefore"> = "taskId" in selected ? {} : selected;
         const { sceneCode, status, cursor, ...filters } = selection;
         const statuses: NonNullable<AiTaskMetadataQueryDraft["statuses"]> = ["running", "waiting_external", "cancel_requested"];
-        const outside = sceneCode !== undefined && sceneCode !== TICKETS_START_TOOL.scene || status !== undefined && !statuses.includes(status);
+        const outside = sceneCode !== undefined && !taskScenes.includes(sceneCode) || status !== undefined && !statuses.includes(status);
         if (outside && cursor) throw new TicketsAiSceneError("basis_changed");
-        const query: AiTaskMetadataQueryDraft = { ...filters, sceneCode: TICKETS_START_TOOL.scene,
+        const query: AiTaskMetadataQueryDraft = { ...filters, ...(sceneCode ? { sceneCode } : {}),
           ...(status !== undefined ? { status } : { statuses }), ...(cursor ? { cursor } : {}),
           ...(taskId ? { taskIds: [taskId] } : {}), limit: taskId || outside ? 1 : AI_TASK_ATTENTION_PAGE_SIZE };
         const page = await listOriginalTasks(query);
@@ -240,6 +248,10 @@ export function createTicketsAiRequests(input: {
         if (outside) { bound.assertCurrent(); scene.active(); return { items: [], nextCursor: null, incomplete: false }; }
         let approvalUnavailable = false;
         const candidates = await readOriginalCandidates(page.items, async task => {
+          // This producer has C05 proposal/Step locators, not collaboration
+          // attention evidence. A read-only role result is neither a pending
+          // approval nor proof of an unknown original C05 Step.
+          if (task.sceneCode !== TICKETS_START_TOOL.scene) return null;
           // This scene has one Step. A proven open proposal needs it pending;
           // otherwise independently check the original Step's result state.
           const pending = task.status === "running" ? await approvals.attention(task).catch(() => {
@@ -267,6 +279,18 @@ export function createTicketsAiRequests(input: {
       }
 
       async function observeDelivery(task: AiTaskDeliveryItem['task']) {
+        if (collaborationContract && task.sceneCode === collaborationContract.descriptor.sceneCode) {
+          const current = collaborationObservation ??= await collaboration(request, signal);
+          const result = collaborationContract.task.responses.result.parse(await current.result({ taskId: task.taskId }));
+          if (!("kind" in result) || result.kind !== 'read_collaboration' || hash(result.task) !== hash(task))
+            throw new TicketsAiSceneError("basis_changed");
+          // A successful read, even one observing an old receipt, does not
+          // prove a C05 write. Only original unknown role results are unresolved.
+          if (!result.nodes.some(node => node.result?.status === 'unknown')) return null;
+          await observeTaskAction(task.taskId, "read_step_terminal", task);
+          return { item: { task, observations: [{ kind: "unresolved" as const, observedAt: clock().toISOString() }] },
+            reference: null, evidence: hash(result) };
+        }
         const result = await currentResult(task), kinds: AiTaskDeliveryKind[] = [];
         const receipt = result.originalReceipt;
         const reference = ticketsOriginalReceiptReference(TICKETS_AI_TASK_RESPONSES.result.parse(result));
@@ -287,7 +311,7 @@ export function createTicketsAiRequests(input: {
       }
 
       async function taskDeliveryPreview() {
-        const query: AiTaskMetadataQueryDraft = { sceneCode: TICKETS_START_TOOL.scene, limit: AI_TASK_DELIVERY_WINDOW,
+        const query: AiTaskMetadataQueryDraft = { limit: AI_TASK_DELIVERY_WINDOW,
           statuses: ["succeeded", "partially_succeeded", "failed", "waiting_external", "cancel_requested"] };
         const page = await listOriginalTasks(query);
         const candidates = await readOriginalCandidates(page.items, observeDelivery);
@@ -393,11 +417,11 @@ export function createTicketsAiRequests(input: {
       let result: unknown;
       switch (action) {
         case "status": result = await status(command); break;
-        case "taskList": result = await listOriginalTasks({ ...TICKETS_AI_INPUTS.taskList.parse(command), sceneCode: TICKETS_START_TOOL.scene }); break;
+        case "taskList": result = await listOriginalTasks(requestInputs.taskList.parse(command)); break;
         case "taskAttention": result = await taskAttention(command); break;
         case "taskDeliveries": result = (await taskDeliveryPreview()).page; break;
         case "taskDeliveryPreview": result = await taskDeliveryPreview(); break;
-        case "taskEvents": result = await observation.events(TICKETS_AI_INPUTS.taskEvents.parse(command)); break;
+        case "taskEvents": result = await observation.events(requestInputs.taskEvents.parse(command)); break;
         case "taskDiagnostics":
           if (!recorder) throw new TicketsAiSceneError("authority_unavailable");
           result = await readTicketsAiDiagnostics({ db, scene, bound, transactions, recorder, results }, taskRef.parse(command).taskId); break;
