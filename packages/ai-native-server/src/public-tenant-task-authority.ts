@@ -235,6 +235,7 @@ async function bindAccount<Audience extends 'operator' | 'client'>(
         return actionsFor(tx, principal, tx).resolve(taskId, operation);
       }) }) : actionsFor(db, identities);
       const grants = new WeakMap<Tx, ReturnType<typeof actionsFor>>();
+      const nativePrincipals = new WeakMap<Tx, Awaited<ReturnType<typeof lockPrincipal>>>();
       const resourceScopes: AiTaskExecutionScopeSource = { async resolve(taskId, lease, purpose, tx) {
         active();
         if (!lease || lease.taskId !== taskId || !['write', 'read', 'settle', 'settle_released_run', 'recovery_time'].includes(purpose)) throw denied();
@@ -272,6 +273,10 @@ async function bindAccount<Audience extends 'operator' | 'client'>(
           await available(tx);
           const nativeIdentity = await lockPrincipal(tx);
           const nativeActions = actionsFor(tx, nativeIdentity, tx);
+          // The host's first reference check also reads the current principal.
+          // Reuse this Native's locked reader during that check; action grants
+          // remain unavailable until the complete reference has passed.
+          nativePrincipals.set(tx, nativeIdentity);
           const verify = async (next: AiTaskTransactionReference) => {
             await available(tx);
             const principal = await nativeIdentity.resolve();
@@ -285,25 +290,40 @@ async function bindAccount<Audience extends 'operator' | 'client'>(
             await input.assertReference(tx, principal, structuredClone(next));
             await nativeIdentity.resolve();
           };
-          await verify(reference);
-          grants.set(tx, nativeActions);
-          return { verifyReference: verify, revalidate: () => verify(reference), close: () => { grants.delete(tx); } };
+          const close = () => { grants.delete(tx); nativePrincipals.delete(tx); };
+          try {
+            await verify(reference);
+            grants.set(tx, nativeActions);
+            return { verifyReference: verify, revalidate: () => verify(reference), close };
+          } catch (error) { close(); throw error; }
         } });
       // Original accounting has its own action permission and can outlive a
       // run's write lease. Its enclosing ledger transaction still uses the
       // original signed principal and same Native connection.
       const principalOn = async (tx: Tx) => {
-        const nativeIdentity = await lockPrincipal(tx);
+        // Reuse only the held Native's reader, never a resolved permission
+        // snapshot. Each read still revalidates the original account; the
+        // participant independently fences references and transaction exit.
+        const held = nativePrincipals.get(tx);
+        const nativeIdentity = held ?? await lockPrincipal(tx);
         await available(tx);
-        return nativeIdentity.resolve();
+        const context = await nativeIdentity.resolve();
+        if (held && nativePrincipals.get(tx) !== held) throw denied();
+        return context;
       };
       // Delivery can verify the original read policy under the same principal
       // lock without claiming a Run or granting a write action.
       const readActionOn = async (tx: Tx, taskId: string, operation: 'read_metadata' | 'read_step_terminal') => {
         if (operation !== 'read_metadata' && operation !== 'read_step_terminal') throw denied();
-        const nativeIdentity = await lockPrincipal(tx);
+        // The owning participant already holds the account/session/role locks.
+        // Reuse its reader, not a permission snapshot: the full original read
+        // still resolves current identity, both owner/policy gates and Core ACLs.
+        const held = nativePrincipals.get(tx);
+        const nativeIdentity = held ?? await lockPrincipal(tx);
         await available(tx);
-        return actionsFor(tx, nativeIdentity, tx).resolve(taskId, operation);
+        const context = await actionsFor(tx, nativeIdentity, tx).resolve(taskId, operation);
+        if (held && nativePrincipals.get(tx) !== held) throw denied();
+        return context;
       };
       const actionOn = (tx: Tx, taskId: string, operation: Action) => {
         const held = grants.get(tx);
@@ -642,21 +662,21 @@ function collaborationWorker(input: WorkerBaseInput, binding: AiCollaborationBin
       if (claim.purpose !== 'new_work' || claim.taskId !== taskId || claim.dispatchKey !== dispatchKey) throw denied();
       if (claim.replayed) return { status: 'already_claimed' as const, taskId, fence: claim.fence };
       const transaction = bindPublicAiCollaborationDispatchAuthority({ original: authority, collaboration, claim });
-      const actionOn = (tx: Tx, operation: Action) => {
+      const heldActionOn = async (tx: Tx, operation: Action) => {
         active();
         if (!['claim_run', 'release_run', 'read_metadata', 'read_step_terminal', 'transition_task'].includes(operation)) throw denied();
+        const context = await authority.actionOn(tx, taskId, operation);
+        active();
+        return context;
+      };
+      const actionOn = (tx: Tx, operation: Action) => {
         return transactions.withAiTaskTransactionAuthority(transaction, () => withRequiredHeldAiTaskTransaction(
-          transactions, tx, { kind: 'task_control', taskId }, async () => {
-            active();
-            const context = await authority.actionOn(tx, taskId, operation);
-            active();
-            return context;
-          }));
+          transactions, tx, { kind: 'task_control', taskId }, () => heldActionOn(tx, operation)));
       };
       const actions = Object.freeze({ async resolve(id: string, operation: Action) {
         if (id !== taskId) throw denied();
         return transactions.withAiTaskTransactionAuthority(transaction, () => db.$transaction(tx =>
-          transactions.withAiTaskTransaction(tx, { kind: 'task_control', taskId }, () => actionOn(tx, operation)), options));
+          transactions.withAiTaskTransaction(tx, { kind: 'task_control', taskId }, () => heldActionOn(tx, operation)), options));
       } });
       // Reuse the original scope reader instead of asking a host to synthesize
       // a second accounting identity. Both root observations and held Native
@@ -665,13 +685,16 @@ function collaborationWorker(input: WorkerBaseInput, binding: AiCollaborationBin
         active();
         if (id !== taskId || !lease || lease.taskId !== taskId) throw denied();
         const reference = { kind: 'task_control' as const, taskId };
-        const read = (native: Tx) => withRequiredHeldAiTaskTransaction(transactions, native, reference, async () => {
+        const read = async (native: Tx) => {
           active();
           const scope = await authority.resourceScopes.resolve(id, lease, purpose, native);
           active();
           return scope;
-        });
-        return tx ? read(tx) : transactions.withAiTaskTransactionAuthority(transaction, () => db.$transaction(native =>
+        };
+        // A supplied Native must already be held. A newly opened Native is
+        // entered once; its participant still fences entry and transaction exit.
+        return tx ? withRequiredHeldAiTaskTransaction(transactions, tx, reference, () => read(tx))
+          : transactions.withAiTaskTransactionAuthority(transaction, () => db.$transaction(native =>
           transactions.withAiTaskTransaction(native, reference, () => read(native)), options));
       } });
       const measuredEffects = () => bindMeasuredEffectPorts({ db, transaction, active,

@@ -26,9 +26,9 @@ export function createTicketsCollaborationRunner(input: { scene: TicketsAiAuthor
   const once = <T,>(consume: () => Promise<T>) => transactions.withAiTaskTransactionAuthority(work.transaction, consume);
   const scopes: AiTaskExecutionScopeSource = { resolve(taskId, lease, purpose, native) {
     if (taskId !== work.claim.taskId) throw denied();
-    if (native) return work.resourceScopes.resolve(taskId, lease, purpose, native);
-    return once(() => db.$transaction(tx => transactions.withAiTaskTransaction(tx, { kind: 'task', taskId },
-      () => work.resourceScopes.resolve(taskId, lease, purpose, tx)), TICKETS_AI_TRANSACTION));
+    // Worker 的原资源端口已在缺 Native 时建立同一次领取的事务；
+    // 这里不再为资源观察额外发起一次 claim_run 核验。
+    return work.resourceScopes.resolve(taskId, lease, purpose, native);
   } };
   const executor: TaskRegisteredExecutor = { async resolve(code, version) {
     if (!admits(code, version)) return null;
@@ -62,6 +62,8 @@ export function createTicketsCollaborationRunner(input: { scene: TicketsAiAuthor
     tx => measured.tasks.readMetadata(taskId, tx), TICKETS_AI_TRANSACTION)) };
   class ReadEvidence extends TaskStepEvidenceAuthority<string> {
     protected accepts(step: AiStep, operation: string) { return operation === 'readonly' && admits(step.toolCode, step.toolVersion); }
+    // 计划复权须读本次步骤转换的同一 Native，不能另开事务等待自己持有的原锁。
+    protected planTransaction(tx?: Tx) { return tx; }
     protected current(taskId: string, _reason: Parameters<ReadEvidence['resolve']>[0]['reason'], tx?: Tx) {
       if (taskId !== work.claim.taskId) throw denied();
       return plans.own(tx, native => work.actionOn(native, 'transition_task'));
@@ -108,8 +110,9 @@ export function createTicketsCollaborationRunner(input: { scene: TicketsAiAuthor
       await measured.plans.savePlan({ ...definition, taskRevision }, lease,
         (tx, scopeId) => plans.publishInput(tx, scopeId, before.task.id, before.run.id));
       const metadata = await runnerTasks.readMetadata(before.task.id);
-      await plans.own(undefined, tx => work.resolveExecutionPlanOn(tx, measured.plans, metadata, lease));
-    }, before.definition), Math.min(15000, leaseMs));
+      if (metadata.status !== 'running' || metadata.cancelRequestedAt) throw denied();
+      await plans.own(undefined, tx => work.resolveExecutionPlanOn(tx, measured.plans, { ...metadata, status: 'running' }, lease));
+    }, plans.preparationDefinition(before.definition)), Math.min(15000, leaseMs));
     return once(async () => {
       const outcome = await runner.runPrepared({ taskId: before.task.id, runId: before.run.id, expectedTaskRevision: before.task.revision,
       expectedRunRevision: before.run.revision, expectedFencingToken: before.run.fencingToken.toFixed(0),

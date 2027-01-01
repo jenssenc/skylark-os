@@ -22,15 +22,18 @@ const unavailable = () => new TicketsAiSceneError('original_evidence_unavailable
 export function createTicketsCollaborationPlans(input: { scene: TicketsAiAuthority; work: TicketsCollaborationWork;
   scope: TicketsCollaborationScope; transactions: AiTaskTransactionBoundary<Tx> }) {
   const { scene, work, scope, transactions } = input, db = scene.database;
+  // 原 Native 的每个入口仍先由 originalOn/work.actionOn 核当前派发。
+  // 不为同一次计划核对的内部读取重复进入整套 claim_run 事务参加者。
   const own = async <T,>(native: Tx | undefined, consume: (tx: Tx) => Promise<T>): Promise<T> => native
-    ? transactions.withHeldAiTaskTransaction(native, { kind: 'task', taskId: work.claim.taskId }, () => consume(native))
+    ? consume(native)
     : transactions.withAiTaskTransactionAuthority(work.transaction, () => db.$transaction(tx =>
-      transactions.withAiTaskTransaction(tx, { kind: 'task', taskId: work.claim.taskId }, () => consume(tx)), TICKETS_AI_TRANSACTION));
+      transactions.withAiTaskTransaction(tx, { kind: 'task_control', taskId: work.claim.taskId }, () => consume(tx)), TICKETS_AI_TRANSACTION));
 
   async function originalOn(tx: Tx, readOnly = false) {
+    // Worker 的完整动作已在本 Native 核当前成员、Core 来源与原派发输入；
+    // 以下只重建同一输入，不再发起一轮未消费结果的 handoff 复权。
     const context = await work.actionOn(tx, readOnly ? 'read_step_terminal' : 'transition_task');
     const original = await scope.taskOn(tx, context, work.claim.taskId);
-    if (readOnly) await scope.originalReadOn(tx, context, original); else await scope.currentOn(tx, context, original);
     const history = await scope.historyOn(tx, context, work.claim.collaborationId);
     const node = history.plan.nodes.find(node => node.nodeId === work.claim.nodeId);
     const dispatch = history.dispatches.find(dispatch => dispatch.nodeId === work.claim.nodeId);
@@ -39,11 +42,14 @@ export function createTicketsCollaborationPlans(input: { scene: TicketsAiAuthori
       || dispatch.leaseExpiresAt.getTime() !== work.claim.leaseExpiresAt.getTime()) throw denied();
     const kind: 'readTicket' | 'readReceipt' | null = node.role === 'ticket' ? 'readTicket' : node.role === 'receipt' ? 'readReceipt' : null;
     if (!kind || !work.sources) throw denied();
-    await work.sources.readHandoffOn(tx);
     const parents = await scope.parentsOn(tx, history, history.plan, node.nodeId);
     const prepared = scope.sources.prepareInput({ scopeId: history.who.scopeId, goalHash: history.row.contentHash,
       basis: history.payload.basis, plan: history.plan, nodeId: node.nodeId, parents });
     if (!prepared.manifest || prepared.input.inputRevision !== dispatch.inputRevision || prepared.input.inputHash !== dispatch.inputHash) throw denied();
+    // Reuse only the reconstructed immutable input, as the publishing path
+    // already does. Source participants still recheck the current principal,
+    // original receipt and persisted plan/dispatch on every use.
+    scope.prepared.set(prepared.input.inputHash, structuredClone({ basis: history.payload.basis, manifest: prepared.manifest }));
     return { context, original, history, node, dispatch, kind, manifest: prepared.manifest };
   }
   const stepFor = (source: Awaited<ReturnType<typeof originalOn>>) => ({
@@ -63,8 +69,13 @@ export function createTicketsCollaborationPlans(input: { scene: TicketsAiAuthori
     if (policy.contractVersion !== 'ai-collaboration-policy-v2') throw unavailable();
     const role = policy.roles[source.node.role];
     if (!role?.enabled) throw denied();
-    const r = role.resources, limits = { maxSteps: r.steps, maxCalls: r.calls, maxConcurrent: 1 as const,
-      maxTotalMs: r.active_ms, maxStepMs: r.active_ms, maxOutputBytes: r.output_bytes };
+    const r = role.resources;
+    // 一次只读使用原 Native 的事务时限，并受原派发政策约束。单步和编排
+    // 共用岗位累计账，各自最多占一半；准备、结清仍逐段按实耗入原账。
+    const maxStepMs = Math.min(TICKETS_AI_TRANSACTION.timeout, policy.maxLeaseMs, Math.floor(r.active_ms / 2));
+    if (maxStepMs < 1) throw unavailable();
+    const limits = { maxSteps: r.steps, maxCalls: r.calls, maxConcurrent: 1 as const,
+      maxTotalMs: r.active_ms, maxStepMs, maxOutputBytes: r.output_bytes };
     const tool = TICKETS_READ_TOOLS[source.kind], step = stepFor(source);
     const capability = { coreId: scope.contract.descriptor.reference.coreId, id: tool.id, version: tool.version };
     const definition: AiTaskPreparationDefinition = { taskId, runId, steps: [step], limits,
@@ -91,13 +102,31 @@ export function createTicketsCollaborationPlans(input: { scene: TicketsAiAuthori
       expiresAt: source.original.row.expiresAt.toISOString() };
   }
   const definition = (taskId: string, runId: string, native?: Tx) => own(native, async tx => (await preparedOn(tx, taskId, runId)).definition);
-  const proof = (plan: AiTaskPreparationDefinition | AiTaskRunnerPlan, lease: AiTaskRunnerLease, native?: Tx) => own(native, async tx => {
-    const prepared = await preparedOn(tx, lease.taskId, lease.runId), { bindingHash, ...base } = prepared.definition;
+  const preparationDefinition = ({ goalPlan: _goal, ...resources }: AiTaskPreparationDefinition) => resources;
+  const proofFor = (plan: AiTaskPreparationDefinition | AiTaskRunnerPlan, prepared: Awaited<ReturnType<typeof preparedOn>>) => {
+    const { bindingHash, ...base } = prepared.definition;
     const actual = 'bindingHash' in plan ? plan : { taskId: plan.taskId, runId: plan.runId, steps: plan.steps, limits: plan.limits, goalPlan: plan.goalPlan };
-    if (hash(actual) !== hash('bindingHash' in plan ? prepared.definition : base)) throw denied();
+    // 准备收据只冻结资源定义；可执行目标仍在正式发布时完整复权。
+    if (hash(actual) !== hash('bindingHash' in plan ? preparationDefinition(prepared.definition) : base)) throw denied();
     return { authorityHash: bindingHash, policyVersion: prepared.policyVersion, expiresAt: prepared.expiresAt };
-  });
-  const authority = { authorize: proof, authorizePreparation: proof } satisfies TaskRunPlanAuthority;
+  };
+  const proof = (plan: AiTaskPreparationDefinition | AiTaskRunnerPlan, lease: AiTaskRunnerLease, native?: Tx) =>
+    own(native, async tx => proofFor(plan, await preparedOn(tx, lease.taskId, lease.runId)));
+  const authority = { authorize: proof, authorizePreparation: proof,
+    async authorizeGoalPlan(plan, lease, native) {
+      return own(native, async tx => {
+        const prepared = await preparedOn(tx, lease.taskId, lease.runId);
+        proofFor(plan, prepared);
+        const role = scope.selected.nodes.find(node => node.id === prepared.source.node.role);
+        if (!role) throw denied();
+        // 目录来自本次装配已核摘要的原岗位，不接受拟发布图自报工具或检查点。
+        return { catalogue: { capabilities: role.capabilities.map(capability => ({
+          coreId: role.reference.coreId, id: capability.id, version: capability.version, effectLevel: capability.effectLevel,
+          tool: capability.tool, approvalPolicy: capability.approvalPolicy, preconditions: capability.preconditions,
+          hasReconcileRead: capability.reconcileRead !== undefined, modelCall: false
+        })), checkpoints: [] } };
+      });
+    } } satisfies TaskRunPlanAuthority;
 
   async function registered(command: AiStepRegistrationCommand, readOnly: boolean, native?: Tx) {
     return own(native, async tx => {
@@ -128,5 +157,5 @@ export function createTicketsCollaborationPlans(input: { scene: TicketsAiAuthori
       toolCode: step.toolCode, toolVersion: step.toolVersion, payload, fingerprint: hash(payload),
       policyRevision: source.original.row.policyRevision, expiresAt: source.original.row.expiresAt } });
   }
-  return { own, originalOn, definition, authority, registration, publishInput, stepFor, payloadFor };
+  return { own, originalOn, definition, preparationDefinition, authority, registration, publishInput, stepFor, payloadFor };
 }
