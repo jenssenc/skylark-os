@@ -23,7 +23,9 @@ type Native = Pick<DelegatedRunPorts, "db" | "transactions">;
 type HandoffPosition = Pick<CoreMandateHandoffLocator, "taskId" | "itemId">;
 type Source = Pick<DelegatedRunPorts, "canReadRunIn"> & Partial<Pick<DelegatedRunPorts, "authorizeIn">>
   & Pick<DelegationMandateServicePorts<Tx>, "authority" | "budgetUsage"> & {
-    /** 业务端按原事件时间及原键定位尚未登记的首项，复核因果链、来源和重放截止。 */
+    /** 业务端按原事件时间及原键有界选取尚未登记、仍可新办的首项，复核因果链、来源和补查截止。
+     * 只有原权威确证前项过期且原政策、顺序及因果允许后续独立事项继续时，才能在源端排除前项。
+     * 缺权、来源或继续依据须拒绝，不能用 null 冒充没有事项；宿主不凭 verifyIn 的截止时间越项或补造去重记录。 */
     events?: {
       nextIn(tx: Tx, mandate: Readonly<Mandate>): Promise<Trigger | null>;
       verifyIn(tx: Tx, mandate: Readonly<Mandate>, trigger: Readonly<Trigger>): Promise<Date | null>;
