@@ -1,7 +1,7 @@
 /** 同版工单协作的原 Native 依据。前台和后台各自注入当次真实 principalOn；
  * 本参加者不缓存授权，不创建 Task、调度或计量记录。 */
 import { z } from 'zod';
-import type { Prisma } from '@prisma/client';
+import type { AiTask, Prisma } from '@prisma/client';
 import type { AiExecutionContext } from '@rental-os/platform-contracts/ai-gateway';
 import { AI_COLLABORATION_PLAN_V2 } from '@rental-os/platform-contracts/ai-collaboration';
 import { requestFingerprint as hash } from '@rental-os/platform-contracts/request-fingerprint';
@@ -62,16 +62,20 @@ export function createTicketsReadCollaborationScope(input: { scene: TicketsAiAut
       || payload.command.source.expectedRevision !== payload.basis.current.revision) throw unavailable();
     return { who, row, payload };
   }
+  // 只复用本次直接调用在同一 Native 已读的行和原件；不跨复权或调用缓存。
+  function checkedRootTask(row: AiTask, original: Awaited<ReturnType<typeof sourceOn>>) {
+    if (row.inputRevision !== 1) throw denied();
+    if (row.scopeId !== original.who.scopeId || row.ownerId !== original.who.actorId || row.inputHash !== original.row.contentHash
+      || row.creationKey !== identifyAiCollaborationCreation({ tenantId: original.who.principal.tenantId, ownerId: row.ownerId, scopeId: row.scopeId,
+        inputHash: row.inputHash, mode: 'multi', operationKey: original.payload.command.operationId }, binding).creationKey) throw unavailable();
+    return { who: original.who, row: original.row, payload: original.payload, task: row };
+  }
   async function rootTaskOn(tx: Tx, context: AiExecutionContext, taskId: string) {
     const access = aiTaskAccessFromContext(context, taskId, scene.clock());
     const row = await tx.aiTask.findFirst({ where: { ...access.where, id: taskId, archivedAt: null, sceneCode: identity.id, sceneVersion: String(identity.version) } });
     if (!row?.inputRef || row.sceneCode !== identity.id || row.sceneVersion !== String(identity.version)
       || row.id !== taskId || row.ownerKind !== 'USER' || row.audience !== 'OPERATOR' || row.inputRevision !== 1) throw denied();
-    const original = await sourceOn(tx, context, row.inputRef);
-    if (row.scopeId !== original.who.scopeId || row.ownerId !== original.who.actorId || row.inputHash !== original.row.contentHash
-      || row.creationKey !== identifyAiCollaborationCreation({ tenantId: original.who.principal.tenantId, ownerId: row.ownerId, scopeId: row.scopeId,
-        inputHash: row.inputHash, mode: 'multi', operationKey: original.payload.command.operationId }, binding).creationKey) throw unavailable();
-    return { ...original, task: row };
+    return checkedRootTask(row, await sourceOn(tx, context, row.inputRef));
   }
   const originalReadOn = async (tx: Tx, context: AiExecutionContext, original: Awaited<ReturnType<typeof sourceOn>>) => {
     if (original.row.createdAt.getTime() + TICKETS_AI_RETENTION_MS <= scene.clock().getTime()) throw unavailable();
@@ -120,7 +124,7 @@ export function createTicketsReadCollaborationScope(input: { scene: TicketsAiAut
     if (!row?.inputRef || row.sceneCode !== identity.id || row.sceneVersion !== String(identity.version) || row.id !== taskId
       || row.ownerKind !== 'USER' || row.audience !== 'OPERATOR') throw denied();
     const original = await inputOn(tx, context, row.inputRef);
-    if (!original.node) return rootTaskOn(tx, context, taskId);
+    if (!original.node) return checkedRootTask(row, original);
     if (row.scopeId !== original.who.scopeId || row.ownerId !== original.who.actorId || row.creationKey !== original.node.taskKey
       || row.inputHash !== original.input.inputHash || row.inputRevision !== original.input.inputRevision
       || original.history.root.rootTaskId === row.id) throw unavailable();
