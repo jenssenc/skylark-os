@@ -15,6 +15,8 @@ export interface AssetExitSubject {
   restructuredAt?: string | null;
   /** 仅供已获原取得权限的追溯读取使用，不能并入退出申请的公开权属快照。 */
   registrationId?: string;
+  /** 仅供经营分析核时间边界。单件启用日与档案生效日可能不同。 */
+  serviceStart?: { at: string | null; recordedAt: string };
   portions?: Array<{ source: OperatingLotSource; quantity: number }>;
   ownershipKnown: boolean;
 }

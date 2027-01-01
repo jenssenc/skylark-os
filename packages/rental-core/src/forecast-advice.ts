@@ -34,6 +34,8 @@ export interface ForecastAdviceEvidence {
   idleQuantityMillis: string | null; gaps: string[];
   /** 旧建议没有逐段闲置凭据，仍可读原记录。完整营业日和在册下限均以原分析窗口为准。 */
   idleWindow?: { startAt: string; endAt: string; timeZone: string; wholeBusinessDays: number;
+    /** 旧版未留时点。新版本只认截至原运行时已登记的单件启用或批次生效。 */
+    serviceStartedAt?: string | null;
     status: "continuous" | "interrupted" | "unverified"; minimumRegistered: number | null;
     remainingQuantity: number; unit: string; sourceRevision: number; ledgerMonth: string | null; evidenceHash: string };
   maintenance?: { planId: string; planRevision: number; projectId: string; cycleId: string;

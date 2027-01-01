@@ -18,7 +18,7 @@ function wholeBusinessDays({from,before,timeZone}:ForecastSourceInput) {
   return Math.max(0,end-start-(Date.parse(from)>first ? 1:0));
 }
 
-function continuity(time:AssetUtilizationView,source:AssetExitSource,input:ForecastSourceInput):
+function continuity(time:AssetUtilizationView,source:AssetExitSource,input:ForecastSourceInput,serviceStartedAt:string|null):
   Pick<NonNullable<ForecastAdviceEvidence["idleWindow"]>,"status"|"minimumRegistered"> {
   const target=time.target,location=input.locationId;
   const start=Date.parse(input.from),end=Date.parse(input.before);
@@ -27,7 +27,16 @@ function continuity(time:AssetUtilizationView,source:AssetExitSource,input:Forec
     || time.window.asOf!==input.asOf || time.window.startAt!==input.from || time.window.endAt!==input.before
     || target.kind!==source.target.kind || (target.kind==="asset" ? target.assetId!==source.target.id || target.locationId!==location
       : target.lotId!==source.target.id) || time.sources.some(row=>row.kind==="registered" && row.locationId!==location)
-    || !["complete","not_applicable"].includes(time.status) || time.gaps.length || time.quantityMillis.idle===null
+    || !serviceStartedAt || !Number.isFinite(Date.parse(serviceStartedAt))) return unknown;
+  // 启用之前在册必为零。后段缺少交接地点不能抹去这个结论，也不能由此推定后段闲置。
+  if (Date.parse(serviceStartedAt)>start) {
+    const opening=time.slices[0];
+    if (!opening || Date.parse(opening.startAt)!==start || Date.parse(opening.endAt)<=start || opening.issues.length
+      || opening.quantities.registered!==0 || opening.idle!==0 || time.sources.some(fact=>fact.kind==="registered"
+        && Date.parse(fact.startAt)<Date.parse(serviceStartedAt))) return unknown;
+    return {status:"interrupted",minimumRegistered:0};
+  }
+  if (!["complete","not_applicable"].includes(time.status) || time.gaps.length || time.quantityMillis.idle===null
     || time.coveredMillis!==end-start || !time.slices.length || !Number.isFinite(Date.parse(source.effectiveFrom))) return unknown;
   // 总闲置量等于总在册量也可能只是新启用、整段离店或中途归零。只认原对象连续可证的剩余份数。
   let cursor=start, minimumRegistered=Number.MAX_SAFE_INTEGER;
@@ -51,7 +60,7 @@ export async function assessExitAdvice(tx:Prisma.TransactionClient,services:Fore
   const costs=original.costs.filter(row=>row.result.itemGroupId===itemGroupId && row.result.locationId===original.locationId);
   const matches=costs.flatMap(row=>row.result.assets.filter(a=>a.target.kind===target.kind && a.target.id===target.id));
   const cost=costs.length===1 && matches.length===1 ? matches[0] : undefined;
-  const {source,period,ended,ownershipKnown}=await core.assetExitBasisIn(tx,actor.tenantId,target,original.asOf,cost?.ledgerMonth,preparing);
+  const {source,period,ended,ownershipKnown,serviceStart}=await core.assetExitBasisIn(tx,actor.tenantId,target,original.asOf,cost?.ledgerMonth,preparing);
   if (source.target.locationId!==original.locationId || source.itemGroupId!==itemGroupId)
     throw new ForbiddenException("退出对象不在原分析地点和型号内");
   if (source.timeZone!==original.timeZone || period && (period.itemGroupId!==itemGroupId || period.locationId!==original.locationId
@@ -62,13 +71,18 @@ export async function assessExitAdvice(tx:Prisma.TransactionClient,services:Fore
   const time=await core.assetUtilization(actor.tenantId,{kind:target.kind,
     ...(target.kind==="asset"?{assetId:target.id,locationId:original.locationId}:{lotId:target.id}),
     startAt:window.startAt,endAt:window.endAt},tx,original.asOf);
-  const check=continuity(time,source,original);
+  const serviceStartedAt=serviceStart && Date.parse(serviceStart.recordedAt)<=Date.parse(original.asOf)
+    && serviceStart.at && Date.parse(serviceStart.at)<=Date.parse(serviceStart.recordedAt) ? serviceStart.at:null;
+  const check=continuity(time,source,original,serviceStartedAt);
   const days=wholeBusinessDays(original);
-  evidence.idleWindow={...check,startAt:original.from,endAt:original.before,timeZone:original.timeZone,wholeBusinessDays:days,
+  evidence.idleWindow={...check,serviceStartedAt,startAt:original.from,endAt:original.before,timeZone:original.timeZone,wholeBusinessDays:days,
     remainingQuantity:source.remainingQuantity,sourceRevision:source.target.revision,unit:source.unit,ledgerMonth:cost?.ledgerMonth ?? null,
-    evidenceHash:hash({window,slices:time.slices,period:period?.previewToken ?? null,source:result.targetHash})};
-  evidence.idleQuantityMillis=check.status==="unverified" ? null:time.quantityMillis.idle;
-  if (check.status==="unverified") evidence.gaps.push("historical_idle_unverified");
+    evidenceHash:hash({window,serviceStartedAt,slices:time.slices,period:period?.previewToken ?? null,source:result.targetHash})};
+  evidence.idleQuantityMillis=check.status==="unverified" || time.gaps.length ? null:time.quantityMillis.idle;
+  if (check.status==="unverified" || time.gaps.length) evidence.gaps.push("historical_idle_unverified");
+  if (time.gaps.some(gap=>gap.reason==="location_missing")) evidence.gaps.push("idle_location_missing");
+  if (time.gaps.some(gap=>gap.reason==="status_missing")) evidence.gaps.push("idle_status_missing");
+  if (!serviceStartedAt) evidence.gaps.push("idle_activation_unverified");
   if (check.status==="interrupted") {evidence.gaps.push("not_continuously_idle");result.readiness="no_action";}
   if (days<28) evidence.gaps.push("idle_observation_less_than_four_weeks");
   if (ended || !ownershipKnown || source.remainingQuantity<=0 || source.requiresOwnerAuthorization)
@@ -86,7 +100,9 @@ export async function assessExitAdvice(tx:Prisma.TransactionClient,services:Fore
   }
   if (evidence.residual===null) evidence.gaps.push("original_residual_basis_missing");
   if (!evidence.gaps.length) result.readiness="ready";
-  result.reason=result.readiness==="ready" ? "原区间内持续闲置，成本与残值可核，可准备人工退出评估" : "退出评估的闲置、成本、残值或处分权仍需核对";
+  result.reason=result.readiness==="ready" ? "原区间内持续闲置，成本与残值可核，可准备人工退出评估"
+    : check.status==="interrupted" && serviceStartedAt && Date.parse(serviceStartedAt)>Date.parse(original.from)
+    ? "启用或批次生效晚于观察起点，未满足全段在册条件" : "退出评估的闲置、成本、残值或处分权仍需核对";
   result.assumptions.push("本版只对至少28天且全段可核的持续闲置提出退出评估","账面残值不是市场售价或实际回款","历史闲置不保证未来无需求");
   assertForecastCurrent(actor,original.locationId);
 }

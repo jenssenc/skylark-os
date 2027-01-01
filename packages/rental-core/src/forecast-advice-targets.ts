@@ -76,14 +76,16 @@ export async function assessAdvice(services:ForecastServices,actor:ForecastActor
     else unique.set(row.demandIdentity,row);
   }
   const quantities=[...unique.values()].flatMap(row=>row.originalMissing.filter(line=>line.itemGroupId===itemGroupId).map(line=>line.missingQuantity));
+  // 空集合只在原缺件观察完整时代表零。部分覆盖时也不能将已知几行的合计当作整体缺口。
+  const covered=!ambiguousDemand && original.coverage.some(row=>row.source==="waitlist" && row.state==="observed");
   const capacity=original.capacity?.lines.find(line=>line.itemGroupId===itemGroupId);
   const orders=original.orders.filter(row=>row.lines.some(line=>line.itemGroupId===itemGroupId));
   const unidentifiedOrder=original.orders.some(row=>!row.lines.length || row.lines.some(line=>line.itemGroupId===null));
   const evidence:ForecastAdviceEvidence={sourceRunId:source.runId,inputSha256:source.inputSha256,evaluationRunId:evaluation?.runId ?? null,
     sourceAsOf:original.asOf,observedAt,observedBookings:unidentifiedOrder || orders.some(row=>row.knownAt===null || row.gaps.length || !row.lifecycle)
       ? null : orders.filter(row=>row.lifecycle!.cancelledAt===null).length,
-    unfulfilledIntents:!ambiguousDemand && original.coverage.some(row=>row.source==="waitlist" && row.state==="observed") ? unique.size : null,
-    missingQuantity:!ambiguousDemand && quantities.length && quantities.every((n):n is number=>n!==null) ? quantities.reduce((a,b)=>a+b,0) : null,
+    unfulfilledIntents:covered ? unique.size : null,
+    missingQuantity:covered && quantities.every((n):n is number=>n!==null) ? quantities.reduce((a,b)=>a+b,0) : null,
     availableQuantity:capacity?.availableQuantity ?? null,currency:null,contribution:null,residual:null,residualBasis:"unavailable",
     idleQuantityMillis:null,gaps:[]};
   const result:AdviceAssessment={readiness:"needs_evidence",reason:"原依据尚不足以准备业务动作",

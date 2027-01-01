@@ -124,7 +124,7 @@ export async function assessTransferAdvice(services:ForecastServices,actor:Forec
   if (!donor || donor.inventoryMode!=="serialized" || donor.availableQuantity<1) evidence.gaps.push("donor_original_spare_capacity_not_observed");
   if (evidence.unfulfilledIntents===null || evidence.missingQuantity===null) evidence.gaps.push("original_shortage_coverage_incomplete");
   else if (evidence.unfulfilledIntents===0 || evidence.missingQuantity===0) {
-    result.readiness="no_action";evidence.gaps.push("no_original_unfulfilled_shortage");
+    result.readiness="no_action";result.reason="未观察到可核的未成交缺货意向";
   }
   if (input.target?.kind!=="asset" || !input.transportCostId) {evidence.gaps.push("original_transfer_asset_and_cost_required");return;}
   const asset=await transferAsset(services,actor,input.target.id),{cost,prior}=await transferCost(services,actor,input.transportCostId);
@@ -145,7 +145,7 @@ export async function assessTransferAdvice(services:ForecastServices,actor:Forec
   if (!capacity || Date.parse(capacity.startAt)<=Date.parse(at)+(minutes ?? 0)*60000)
     evidence.gaps.push("original_transfer_arrival_window_insufficient");
   if (capacity && Date.parse(capacity.endAt)-Date.parse(at)>93*86400000) evidence.gaps.push("asset_schedule_window_not_supported");
-  if (evidence.gaps.length || !capacity || !prior) return;
+  if (result.readiness==="no_action" || evidence.gaps.length || !capacity || !prior) return;
   const demands=original.waitlist.filter(row=>row.status==="active" && row.locationId===original.locationId
     && row.conversion?.state!=="observed" && Date.parse(row.startAt)>Date.parse(at)
     && row.originalMissing.some(line=>line.itemGroupId===input.itemGroupId && line.missingQuantity!==null && line.missingQuantity>0));

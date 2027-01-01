@@ -104,10 +104,10 @@ export class RentalAssetExitRepository<Tx extends RentalCoreFactTransaction> {
     if (!ASSET_EXIT_KINDS.includes(kind) || !assetProfileId.safeParse(id).success) throw new BadRequestException("退出对象引用无效");
     const scope = await this.scope(tx, tenantId, preparing ? "propose" : undefined);
     // 已结束的对象仍可从原清单回查，剩余量为零，写入时另核终止原件。
-    const { source, ownershipKnown, ended } = await this.dependencies.subject(tx, tenantId, kind, id, preparing);
+    const { source, ownershipKnown, ended, serviceStart } = await this.dependencies.subject(tx, tenantId, kind, id, preparing);
     if (!scope.includes(source.target.locationId)) throw new ForbiddenException("实物当前地点不在办理范围");
     await scope.current();
-    return { source, ownershipKnown, ended };
+    return { source, ownershipKnown, ended, serviceStart };
   }
 
   list(tenantId: string, value: unknown): Promise<Omit<AssetExitList, "timeZone">> {

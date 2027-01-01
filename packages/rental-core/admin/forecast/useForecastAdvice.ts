@@ -81,6 +81,7 @@ function validIdleEvidence(value: ForecastAdvice["evidence"]["idleWindow"]) {
   if (value === undefined) return true;
   const count = (n: number) => Number.isSafeInteger(n) && n >= 0;
   return !!value && at(value.startAt) && at(value.endAt) && Date.parse(value.startAt) < Date.parse(value.endAt)
+    && (value.serviceStartedAt == null || at(value.serviceStartedAt))
     && typeof value.timeZone === "string" && !!value.timeZone && ["continuous", "interrupted", "unverified"].includes(value.status)
     && count(value.wholeBusinessDays) && count(value.remainingQuantity) && count(value.sourceRevision) && value.sourceRevision > 0
     && (value.minimumRegistered === null ? value.status === "unverified" : count(value.minimumRegistered))

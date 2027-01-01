@@ -106,7 +106,8 @@ export function ForecastAdviceDetails({ value, context, scope, busy, canWrite, e
       { key: "gaps", label: t("来源缺口"), value: evidence.gaps.length ? evidence.gaps.map(gap).join(" · ") : "—", wide: true }
     ]} />
     {evidence.idleWindow && <RecordFacts items={[
-      { key: "target", label: t("原对象编号"), value: value.parameters.target?.id ?? t("待核实"), wide: true },
+      { key: "target", label: t("原对象编号"), value: value.parameters?.target?.id ?? t("待核实"), wide: true },
+      { key: "started", label: t("单件启用或批次生效（UTC）"), value: evidence.idleWindow.serviceStartedAt ?? t("待核实") },
       { key: "continuity", label: t("连续闲置核对"), value: t({ continuous: "全段在册且闲置", interrupted: "在册或闲置中断", unverified: "待核实" }[evidence.idleWindow.status]) },
       { key: "days", label: t("观察范围内完整营业日数"), value: number(evidence.idleWindow.wholeBusinessDays) },
       { key: "min", label: t("区间最少在册量"), value: evidence.idleWindow.minimumRegistered === null ? t("待核实") : evidence.idleWindow.minimumRegistered + " " + evidence.idleWindow.unit },

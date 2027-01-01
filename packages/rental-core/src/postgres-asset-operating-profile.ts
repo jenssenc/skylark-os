@@ -113,6 +113,7 @@ export class RentalAssetOperatingProfileRepository<Tx extends RentalCoreFactTran
       && registration.status !== "conflict" && claims.length <= 1
       && claims.every(row => row.status === "confirmed" && row.quantity === 1 && row.source === profile.source);
     return { ended: count === 1, ownershipKnown: known,
+      serviceStart: { at: profile.activatedAt, recordedAt: profile.recordedAt },
       registrationId: registration.status === "recorded" ? registration.eventId : undefined,
       source: { target: { kind: "asset", id: assetId, revision: profile.revision, locationId: member.locationId },
         itemGroupId: member.itemGroupId, label: member.label, unit: member.unit, quantity: 1, exitedQuantity: count, remainingQuantity: 1 - count,
