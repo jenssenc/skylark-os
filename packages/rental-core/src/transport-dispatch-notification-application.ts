@@ -18,6 +18,13 @@ type Runner = <T>(permission: string, work: (tx: DispatchTx, actor: DispatchActo
 type Stored = { actorId: string; audience: DispatchActor["audience"]; request: DispatchNotificationSend;
   receipt: Exclude<DispatchNotificationReceipt, { status: "unknown" }> };
 const action = DISPATCH_NOTIFICATION_ACTION;
+// 从当前已核请求投影旧拒绝和新拒绝，避免披露模板变量，也不改写原收据及其摘要。
+function publicReceipt({ request, receipt }: Stored): DispatchNotificationReceipt {
+  if (receipt.status === "queued") return receipt;
+  const { routeId, revision, stop, incidentRevision, incidentOperationId } = request;
+  return { status: "rejected", operationId: receipt.operationId, message: receipt.message,
+    source: { routeId, revision, stop, incidentRevision, incidentOperationId } };
+}
 const key = (actor: DispatchActor, operationId: string) => dispatchNotificationOperationKey(actor, actor.userId, operationId);
 const parse = <T extends z.ZodTypeAny>(schema: T, input: unknown): z.output<T> => {
   const result = schema.safeParse(input);
@@ -57,7 +64,8 @@ export class TransportDispatchNotificationApplication {
       dispatchNotificationAuthority(actor);
       const saved = await this.services.foundation.receipts.find(actor.tenantId, action, key(actor, query.operationId), tx);
       if (saved?.status !== "succeeded" || saved.orderId !== null) return { status: "unknown" as const };
-      return (await this.recover(tx, actor, query.operationId, saved.response, saved.requestHash))?.receipt ?? { status: "unknown" as const };
+      const original = await this.recover(tx, actor, query.operationId, saved.response, saved.requestHash);
+      return original ? publicReceipt(original) : { status: "unknown" as const };
     }, "original");
   }
 
@@ -86,7 +94,7 @@ export class TransportDispatchNotificationApplication {
           }
         }
       }, tx);
-      return result.receipt;
+      return publicReceipt(result);
     }, "write");
   }
 

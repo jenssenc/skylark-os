@@ -37,6 +37,20 @@ export const originLabels: Record<string, string> = {
 };
 
 export const dispatchMessages: AdminMessages = {
+  "本方向排车": "Dispatch for this direction", "已有安排": "Assigned", "当前无排车": "No active trip",
+  "排车核对时点": "Dispatch checked at", "查看当前路线": "View current route",
+  "本次改派可重新选入原站点，仍须重新试排。": "You can add this stop back to the same route. Check the revised schedule again.",
+  "请在原路线办理改派。": "Reassign from the existing route.",
+  "当前安排仍有效，请沿原任务核对。": "This trip is still active. Review the existing task.",
+  "排车依据待核，请重新核对原件。": "Check the original records to verify dispatch availability.",
+  "原订单当前方向已有调度安排，请沿获权原任务核对": "This direction already has a trip. Review the authorized task.",
+  "须先沿原任务处理当前安排，再准备原方向更正": "Resolve the current trip before preparing an appointment change.",
+  "原方向的当前安排与来源依据待核，请按原操作查回": "Check the original operation to verify the trip and its source.",
+  "原方向安排待核，核清前保留原预约": "Keep the existing appointment until the trip is verified.",
+  "原方向待办实物份额待核": "The remaining items for this direction need verification.",
+  "当前主体缺少调度安排权限": "You do not have dispatch management permission.",
+  "配送更正须有调度管理与原订单办理权限": "Appointment changes require both dispatch and order management permissions.",
+  "配送更正须有原订单办理权限": "Order management permission is required to correct delivery details.",
   "未交付数量件的原异常处置": "Original incident disposition for undelivered quantity items",
   "数量件处置方式": "Quantity item disposition",
   "核对已登记的原库存处置": "Verify the recorded original stock disposition",

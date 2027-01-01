@@ -5,17 +5,29 @@ import { QueryState, useCorePageHost } from "@rental-os/platform-admin/core";
 import { useLocale } from "@rental-os/platform-admin/locale";
 import { Alert, Button, DataTableText, Input, ListFilterBar, ListFilterItem, ListSection, RecordDetailStack, RecordFacts,
   Select, Table, useCompactList } from "@rental-os/platform-admin/ui";
-import { dispatchSource, type DispatchLocal, type DispatchOrigin, type DispatchPendingList, type DispatchSource } from "@rental-os/rental-core";
+import { dispatchRouteKey, dispatchSource, type DispatchLocal, type DispatchOrigin, type DispatchPendingList, type DispatchSource } from "@rental-os/rental-core";
 import { RENTAL_CATALOG_PAGES } from "../catalog/pages";
 import { detailFulfillmentLabels, detailStatusLabels, SERVICE_EXECUTION_STATUS_LABELS } from "../orders/orderDetailPresentation";
 import { DispatchGoods, DispatchOrder, dispatchTime } from "./DispatchFacts";
 import { DispatchCarrierRecord } from "./DispatchExternalRecords";
 import { DispatchEventCosts } from "./DispatchCosts";
 import { DispatchAppointment } from "./DispatchAppointment";
-import { directionLabels, originLabels } from "./messages";
+import { directionLabels, originLabels, stateLabels } from "./messages";
 import { type DispatchWork, useDispatchRead } from "./useDispatch";
 
 export type LocalSource = DispatchOrigin & { source: DispatchLocal };
+type EditingRoute = { routeId: string; revision: number };
+type OpenRoutes = (orderId: string, routeId?: string) => void;
+
+/** 原路线删除本站后可按同修订重新选入。不可把改派的许可复用为另开路线。 */
+function canAdd(value: DispatchOrigin, editing?: EditingRoute) {
+  const status = value.scheduling;
+  if (!status || !Number.isFinite(Date.parse(status.observedAt))) return false;
+  if (status.occupancy === "clear") return !status.currentRoute && status.newAssignment?.status === "review_required";
+  const route = status.currentRoute;
+  return !!editing && status.occupancy === "occupied" && route?.reassignment === "review_required"
+    && route.routeId === editing.routeId && route.revision === editing.revision;
+}
 export function sameSource(left: DispatchSource, right: DispatchSource) {
   if (left.kind === "transfer") return right.kind === "transfer" && left.transferId === right.transferId && left.assetId === right.assetId;
   if (left.kind === "carrier") return right.kind === "carrier" && left.orderId === right.orderId;
@@ -36,10 +48,10 @@ function linkedSource(work: DispatchWork, params?: URLSearchParams) {
   if (parsed.success && parsed.data.kind !== "transfer") return parsed.data;
 }
 
-export function DispatchSources({ work, locationId, zone, choose, exclude = [], localOnly = false, params, routes,
+export function DispatchSources({ work, locationId, zone, choose, exclude = [], localOnly = false, params, routes, editing,
   allowAppointmentCorrection = false, appointmentTimeZone }: {
   work: DispatchWork; locationId: string; zone?: string; choose?(origin: LocalSource): void; exclude?: string[]; localOnly?: boolean;
-  params?: URLSearchParams; routes?(orderId: string): void;
+  params?: URLSearchParams; routes?: OpenRoutes; editing?: EditingRoute;
   allowAppointmentCorrection?: boolean; appointmentTimeZone?: string;
 }) {
   const { t, locale } = useLocale(), { compact, toggle } = useCompactList();
@@ -91,7 +103,7 @@ export function DispatchSources({ work, locationId, zone, choose, exclude = [], 
     </ListFilterBar>
     {source && <QueryState {...origin}>{origin.value && <SourceDetails work={work} value={origin.value} zone={zone}
       allowAppointmentCorrection={allowAppointmentCorrection} appointmentTimeZone={appointmentTimeZone}
-      locationId={locationId} read={read} choose={choose} exclude={exclude} routes={routes} />}</QueryState>}
+      locationId={locationId} read={read} choose={choose} exclude={exclude} routes={routes} editing={editing} />}</QueryState>}
     {pending && <ListSection title={t("待派订单")} extra={toggle}>
       <QueryState {...list}>{list.value && <>
         <Table dataSource={list.value.rows} rowKey={row => row.source.orderId} pagination={false} scroll={{ x: "max-content" }}
@@ -113,9 +125,9 @@ export function DispatchSources({ work, locationId, zone, choose, exclude = [], 
   </RecordDetailStack>;
 }
 
-function SourceDetails({ work, value, zone, locationId, read, choose, exclude, routes, allowAppointmentCorrection, appointmentTimeZone }: {
+function SourceDetails({ work, value, zone, locationId, read, choose, exclude, routes, editing, allowAppointmentCorrection, appointmentTimeZone }: {
   work: DispatchWork; value: DispatchOrigin; zone?: string; locationId: string; read(source: DispatchSource): void;
-  choose?(origin: LocalSource): void; exclude: string[]; routes?(orderId: string): void;
+  choose?(origin: LocalSource): void; exclude: string[]; routes?: OpenRoutes; editing?: EditingRoute;
   allowAppointmentCorrection: boolean; appointmentTimeZone?: string;
 }) {
   const { t, locale } = useLocale(), host = useCorePageHost();
@@ -130,6 +142,14 @@ function SourceDetails({ work, value, zone, locationId, read, choose, exclude, r
         + "?" + new URLSearchParams({ assetId: source.assetId, transferId: source.transferId }));
   };
   const localSource = source.kind === "local" ? source : undefined;
+  const scheduling = localSource && value.scheduling;
+  const occupied = scheduling?.occupancy === "occupied";
+  const route = occupied ? scheduling?.currentRoute : undefined;
+  const current = route && dispatchRouteKey.safeParse({ routeId: route.routeId, revision: route.revision }).success
+    && Object.prototype.hasOwnProperty.call(stateLabels, route.state) ? route : undefined;
+  const add = canAdd(value, editing);
+  const reasons = Array.from(new Set([scheduling?.newAssignment, scheduling?.appointmentChange]
+    .flatMap(check => check && check.status !== "review_required" && Array.isArray(check.reasons) ? check.reasons : [])));
   const status = (code: string) => t(detailStatusLabels[code as keyof typeof detailStatusLabels] ?? originLabels[code] ?? "待核实");
   return <ListSection title={t("运输来源")} extra={localSource && local?.locationId === locationId && routes &&
     <Button onClick={() => { work.check(); routes(localSource.orderId); }}>{t("本单路线与修订")}</Button>}>
@@ -149,6 +169,24 @@ function SourceDetails({ work, value, zone, locationId, read, choose, exclude, r
           { key: "destination", label: t("目的地"), value: t(!local.hasDestination ? "待核实" : local.destinationKind === "tenant_location" ? "履约据点" : "客户地址已核") }] : []),
         ...(!carrier ? [{ key: "range", label: t(transfer ? "调出及预计到达" : "原预约窗"), value: at(value.windowStart) + " — " + at(value.windowEnd), wide: true }] : [])
       ]} />
+      {localSource && <>
+        <RecordFacts items={[
+          { key: "occupancy", label: t("本方向排车"), value: t(occupied ? "已有安排" : scheduling?.occupancy === "clear" ? "当前无排车" : "待核实") },
+          { key: "checked", label: t("排车核对时点"), value: at(scheduling?.observedAt) },
+          ...(current ? [{ key: "route", label: t("路线编号"), value: current.routeId, wide: true },
+            { key: "state", label: t("路线状态"), value: t(stateLabels[current.state]) },
+            { key: "revision", label: t("修订"), value: current.revision }] : [])
+        ]} />
+        {occupied ? <Alert type="info" title={t(add ? "本次改派可重新选入原站点，仍须重新试排。"
+          : current?.reassignment === "review_required" ? "请在原路线办理改派。" : "当前安排仍有效，请沿原任务核对。")}
+          description={add ? undefined : reasons.map(message => t(message)).join(" · ")}
+          action={current && routes && local?.locationId === locationId && <Button onClick={() => {
+            work.check(); routes(localSource.orderId, current.routeId);
+          }}>{t("查看当前路线")}</Button>} />
+          : (!add || scheduling?.appointmentChange?.status === "unverified") && work.manage && <Alert type="warning"
+            title={t("排车依据待核，请重新核对原件。")}
+            description={reasons.filter(message => !gaps.includes(message)).map(message => t(message)).join(" · ")} />}
+      </>}
       {gaps.length > 0 && <Alert type="warning" title={t("原件待核")} description={gaps.map(message => t(message)).join(" · ")} />}
       {localSource && occurrences.map(item => <ListSection key={item.occurrenceId} title={item.name}>
         <RecordFacts items={[
@@ -172,11 +210,12 @@ function SourceDetails({ work, value, zone, locationId, read, choose, exclude, r
       {events.map(event => <DataTableText key={event.id} primary={[t(originLabels[event.type] ?? "待核实"), at(event.occurredAt),
         t(event.verified ? "已核实" : "待核实")].join(" · ")} secondary={event.id} />)}
       {source.kind !== "local" && <DispatchEventCosts work={work} origin={value} locationId={locationId} zone={zone ?? "UTC"} />}
-      {localSource && allowAppointmentCorrection && <DispatchAppointment key={JSON.stringify([work.scope, localSource.orderId, value.sourceHash, appointmentTimeZone])}
+      {localSource && allowAppointmentCorrection && <DispatchAppointment key={JSON.stringify([work.scope, localSource.orderId,
+        value.sourceHash, appointmentTimeZone, scheduling?.occupancy, scheduling?.appointmentChange?.status])}
         work={work} orderId={localSource.orderId} zone={appointmentTimeZone} origin={value} refreshSource={() => read(localSource)} />}
       {localSource && items.length > 0 && <DispatchGoods items={items} />}
       {choose && localSource && local && (local.locationId !== locationId ? <Alert type="warning" title={t("请选择原交接地点后排程")} />
-        : <Button type="primary" disabled={!!gaps.length || !items.length || !value.windowStart || !value.windowEnd || exclude.includes(localSource.orderId)}
+        : add && <Button type="primary" disabled={!!gaps.length || !items.length || !value.windowStart || !value.windowEnd || exclude.includes(localSource.orderId)}
           onClick={() => { work.check(); choose({ ...value, source: localSource }); }}>{t(exclude.includes(localSource.orderId) ? "本路线已含该订单" : "加入排程")}</Button>)}
     </RecordDetailStack>
   </ListSection>;

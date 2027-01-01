@@ -408,7 +408,10 @@ export async function personalDispatchProgress(tx: RouteReader, scope: RouteScop
     }
     const scheduled = execution?.plan.stops.find(stop => stop.stop === row.sourceStop);
     if (execution?.plan.mode === "continue" && !scheduled) throw broken();
-    stops.push({ direction: row.sourceDirection, plannedAt: scheduled?.arrivalAt ?? stop.arrivalAt, status });
+    // 首批已实收、拒单或中止退回后，原安排仍可回看。异常占用尚在时不能提示已无排车。
+    const previousPlanOnly = status === "follow_up" && fulfillmentPending[row.sourceDirection] && row.activeCount === 0;
+    stops.push({ direction: row.sourceDirection, plannedAt: scheduled?.arrivalAt ?? stop.arrivalAt, status,
+      ...(previousPlanOnly && { previousPlanOnly: true }) });
   }
   return { orderId, stops };
 }

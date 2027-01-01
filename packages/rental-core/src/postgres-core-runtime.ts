@@ -178,7 +178,7 @@ import { assertCurrentExtensionReductionBasis, assertOriginalTotalExtensionLedge
 import { effectiveExtensionRule, effectiveNoShowRule, effectiveUnpaidHoldRule, inclusiveTaxAmount } from "./rule-defaults";
 import { redactDeliveryAddressPhone } from "./delivery-address-privacy";
 import { carrierSerializedCapacityConflict, carrierShipmentInventoryMutationBlocked, rentalOrderDueAt, shiftedCarrierDueAt } from "./carrier-shipment";
-import { assertDispatchResourcesMutable, isLocalDelivery } from "./postgres-dispatch-occupancy";
+import { assertDispatchAppointmentMutable, assertDispatchResourcesMutable, isLocalDelivery } from "./postgres-dispatch-occupancy";
 import { assertCollectionMutable, assertDispatchHandover } from "./postgres-dispatch-storage";
 import { RentalFundingService } from "./postgres-funding";
 
@@ -3084,6 +3084,8 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
     quote: RentalQuoteSnapshotV1, tx: TTransaction, collectionAt?: string) {
     const order = await this.lockedOrder(tenantId, orderId, tx);
     if (Date.parse(order.updatedAt) !== Date.parse(expectedUpdatedAt)) throw new ConflictException("原订单版本已变化，请重新准备配送更正");
+    await assertDispatchAppointmentMutable(tx, tenantId, this.workspaceOf(tenantId), orderId,
+      collectionAt === undefined ? "outbound" : "collection");
     const changes = await this.factStore.listOrderChanges(tenantId, orderId, tx);
     const extensions = await this.factStore.listExtensions(tenantId, orderId, tx);
     if (collectionAt !== undefined) {
@@ -3135,6 +3137,8 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
   async applyOrderDeliveryAppointment(tenantId: string, orderId: string, plan: OrderDeliveryAppointmentPlan,
     input: DispatchAppointmentConfirmation, operatorId: string, tx: TTransaction, timestamp: string) {
     const order = await this.lockedOrder(tenantId, orderId, tx);
+    await assertDispatchAppointmentMutable(tx, tenantId, this.workspaceOf(tenantId), orderId,
+      plan.collectionAt === undefined ? "outbound" : "collection");
     if (!Number.isFinite(Date.parse(timestamp)) || Date.parse(timestamp) <= Date.parse(order.updatedAt)
       || Date.parse(timestamp) >= Date.parse(plan.expiresAt))
       throw new ConflictException("配送更正的原版本时点或准备有效期已变化，请重新核对原操作");

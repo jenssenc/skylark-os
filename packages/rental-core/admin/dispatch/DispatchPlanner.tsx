@@ -141,7 +141,8 @@ export function DispatchPlanner(props: DispatchEditorProps & ({ initial: LocalSo
       })}
       <Button disabled={fields.length >= 100 || reading || work.busy} onClick={() => setPicker("stop")}>{t("添加站点")}</Button>
       {picker === "stop" && <Drawer open size={740} title={t("添加站点")} onClose={() => setPicker(undefined)}>
-        <DispatchSources work={work} locationId={locationId} zone={zone} localOnly exclude={stops.map(item => item.source.orderId)} choose={origin => {
+        <DispatchSources work={work} locationId={locationId} zone={zone} localOnly editing={route}
+          exclude={stops.map(item => item.source.orderId)} choose={origin => {
           if (stops.some(item => item.source.orderId === origin.source.orderId)) return;
           setOrigins(previous => [...previous, origin]);
           actions.add(stopOf(origin));

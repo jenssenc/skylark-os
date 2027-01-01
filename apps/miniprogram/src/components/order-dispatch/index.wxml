@@ -54,6 +54,6 @@
   <view wx:if="{{rows.length}}" class="subtitle mt-16">当前运输进度</view>
   <view wx:for="{{rows}}" wx:key="direction" class="mt-16">
     <view class="kv"><text class="kv__label">{{item.label}}</text><text class="kv__value">{{item.status}}</text></view>
-    <view class="kv"><text class="kv__label">计划到场</text><text class="kv__value">{{item.plannedAt}}</text></view>
+    <view class="kv"><text class="kv__label">{{item.planLabel}}</text><text class="kv__value">{{item.plannedAt}}</text></view>
   </view>
 </view></view>

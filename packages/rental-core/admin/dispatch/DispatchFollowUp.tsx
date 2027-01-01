@@ -9,6 +9,8 @@ import { DISPATCH_FOLLOW_UP_STATES, dispatchFollowUpQuery, type DispatchFollowUp
 import { useRentalOrderContext } from "../orders/page-context";
 import { notificationChannelLabels, notificationEventLabels } from "../governance/ruleOptionLabels";
 import { DispatchGoods, DispatchOrder, dispatchManifestPortions, dispatchTime, matchesManifest } from "./DispatchFacts";
+import { DispatchIncidentNotification } from "./DispatchIncidentNotification";
+import { useDispatchNotification } from "./useDispatchNotification";
 import { followUpStateLabels, followUpNotificationLabels, followUpIncidentDeliveryLabels, useDispatchFollowUpText } from "./follow-up-messages";
 import type { DispatchWork } from "./useDispatch";
 
@@ -35,6 +37,8 @@ function sameFollowUp(value: DispatchFollowUpView, route: DispatchRouteDetail, i
     || value.claims.state === "restricted" && value.claims.references.length > 0) return false;
   const { notifications } = value, { reference, original } = notifications;
   if (!Object.prototype.hasOwnProperty.call(followUpIncidentDeliveryLabels, notifications.incidentDelivery)
+    || !notifications.canRead && (notifications.canSend || notifications.templates?.length)
+    || notifications.templates?.length && (!notifications.canSend || notifications.state !== "pending" || original || reference || input.notificationId)
     || original && (!notifications.canRead || notifications.state !== "available"
       || original.id !== (input.notificationId ?? reference?.notificationId))) return false;
   // 新版可沿异常原件自动核回通知，旧版同单引用仍须显式提供原通知号。
@@ -123,7 +127,8 @@ export function DispatchFollowUp({ work, route, incident, close }: {
         && <Alert type="warning" title={t(physical ? "本修订未核到异常物品对应站点，请沿原异常修订核对。"
           : "本修订未核到该异常可核对的站点，请沿原异常修订核对。")} />}
       {query.variables && <QueryState loading={query.isPending} error={query.error} onRetry={read}>
-        {value && <FollowUpFacts work={work} value={value} zone={route.preview.timeZone} />}
+        {value && <FollowUpFacts key={JSON.stringify([value.routeId, value.revision, value.incident.operationId, value.stop, value.observedAt])}
+          work={work} value={value} zone={route.preview.timeZone} />}
       </QueryState>}
     </RecordDetailStack>
   </Drawer>;
@@ -136,7 +141,11 @@ function FollowUpFacts({ work, value, zone }: { work: DispatchWork; value: Dispa
     <Alert type={part.state === "available" ? "info" : "warning"} title={t(followUpStateLabels[part.state] ?? "待核实")} />
     {part.reasons.map((reason, index) => <p key={index}>{t(reason)}</p>)}
   </>;
-  const { original, reference } = value.notifications;
+  const notice = useDispatchNotification(work, value);
+  const notification: DispatchFollowUpView["notifications"] = notice.receipt?.status === "queued" && notice.canRead
+    ? { scope: "order", state: "available", canRead: true, canSend: false, ...notice.receipt.observation }
+    : value.notifications;
+  const { original, reference } = notification;
   return <RecordDetailStack>
     <RecordFacts items={[
       { key: "observed", label: t("本次查询时点"), value: at(value.observedAt) },
@@ -194,10 +203,10 @@ function FollowUpFacts({ work, value, zone }: { work: DispatchWork; value: Dispa
         ]} />}
     </ListSection>
     <ListSection title={t("原订单通知核对")}>
-      {state(value.notifications)}
+      {state(notification)}
       <RecordFacts items={[
         { key: "binding", label: t("异常与通知关联"), value: t(reference ? "已核回原异常与站点" : "原异常关联待核") },
-        { key: "delivery", label: t("本次异常通知状态"), value: t(followUpIncidentDeliveryLabels[value.notifications.incidentDelivery]) }
+        { key: "delivery", label: t("本次异常通知状态"), value: t(followUpIncidentDeliveryLabels[notification.incidentDelivery]) }
       ]} />
       {reference && <RecordFacts items={[
         { key: "operation", label: t("原通知操作号"), value: reference.operationId, wide: true },
@@ -214,6 +223,7 @@ function FollowUpFacts({ work, value, zone }: { work: DispatchWork; value: Dispa
         { key: "state", label: t("原通知运输状态"), value: t(followUpNotificationLabels[original.status] ?? "待核实") },
         { key: "created", label: t("原通知登记时间"), value: at(original.createdAt) }
       ]} />}
+      <DispatchIncidentNotification state={notice} originalId={reference?.operationId} />
       {work.orders && <p>{t("检查及案件请回对应原订单继续核对。")}</p>}
     </ListSection>
   </RecordDetailStack>;

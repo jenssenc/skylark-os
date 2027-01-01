@@ -3,6 +3,7 @@ import { ConflictException, ServiceUnavailableException } from "@nestjs/common";
 import { sqltag as sql } from "@prisma/client/runtime/library";
 import type { RentalCoreFactTransaction } from "./core-fact-storage";
 import type { DispatchLoading } from "./occupancy";
+import type { DispatchLocal, DispatchRoute } from "./transport-dispatch";
 
 type Reader = Pick<RentalCoreFactTransaction, "$queryRaw">;
 export const isLocalDelivery = (mode: string) => mode === "delivery" || mode === "onsite_delivery";
@@ -20,6 +21,22 @@ export const outgoingDispatchForOrder = sql`EXISTS (SELECT 1 ${loads}
   AND s."tenantId"=o."tenantId" AND s."workspaceId"=o."workspaceId" AND s."orderId"=o.id)`;
 export const collectionDispatchForOrder = sql`EXISTS (SELECT 1 ${occupied} AND s.direction='collection'
   AND s."tenantId"=o."tenantId" AND s."workspaceId"=o."workspaceId" AND s."orderId"=o.id)`;
+
+/** 与待派目录共用当前计划和方向口径。两条足以识别冲突，完整路线读权由调用者复核。 */
+export function readDispatchDirectionOccupancy(tx: Reader, tenantId: string, workspaceId: string,
+  orderId: string, direction: DispatchLocal["direction"]) {
+  return tx.$queryRaw<Array<{ routeId: string; revision: number; planRevision: number; stop: number;
+    state: DispatchRoute["state"] }>>(sql`SELECT d."routeId",d.revision,d."planRevision",s.stop,d.state ${occupied}
+    AND s."tenantId"=${tenantId} AND s."workspaceId"=${workspaceId} AND s."orderId"=${orderId}
+    AND s.direction=${direction} ORDER BY d."routeId",s.stop LIMIT 2`);
+}
+
+/** 更正持有原订单排他锁，派单持有同一原单共享锁，两条写入均在 Serializable 事务重核。 */
+export async function assertDispatchAppointmentMutable(tx: Reader, tenantId: string, workspaceId: string,
+  orderId: string, direction: DispatchLocal["direction"]) {
+  if ((await readDispatchDirectionOccupancy(tx, tenantId, workspaceId, orderId, direction)).length)
+    throw new ConflictException("原方向已有调度安排，请先沿原任务改派、取消未出发安排或完成实物交回，再准备更正");
+}
 
 export async function readDispatchLoads(tx: Reader, tenantId: string, workspaceId: string, orderIds: string[]) {
   const byOrder = new Map<string, DispatchLoading>();
@@ -41,7 +58,7 @@ export async function readDispatchLoads(tx: Reader, tenantId: string, workspaceI
   return byOrder;
 }
 
-/** 原订单写事务已持有订单行锁。预约或已接单仍可变更，出发后须先按原路线完成交接或退回。 */
+/** 取消、换货等原动作已持有订单行锁，出发后的实物先沿原路线交接或退回。配送更正另核当前方向的全部有效安排。 */
 export async function assertDispatchResourcesMutable(tx: Reader, tenantId: string, workspaceId: string, orderId: string,
   occurrenceId?: string) {
   const scope = occurrenceId === undefined ? sql`s.direction='outbound'` : sql`EXISTS (

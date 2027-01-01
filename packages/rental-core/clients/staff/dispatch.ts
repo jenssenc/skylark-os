@@ -9,6 +9,7 @@ import type { DispatchAppointmentPreparation, DispatchAppointmentConfirmation, D
   DispatchAppointmentReceipt } from "../../src/transport-dispatch-appointment";
 import type { DispatchFollowUpQuery, DispatchFollowUpView } from "../../src/transport-dispatch-follow-up";
 import type { DispatchNotificationSend, DispatchNotificationOriginal, DispatchNotificationReceipt } from "../../src/transport-dispatch-notifications";
+export type { DispatchNotificationTemplate } from "../../src/transport-dispatch-notifications";
 import type { DispatchCostBasis, DispatchCostCommand, DispatchCostList, DispatchCostOriginal,
   DispatchCostPage, DispatchCostReceipt, DispatchCostTask, DispatchCostView } from "../../src/transport-dispatch-costs";
 import type { DispatchReliefAssessment, DispatchReliefAssignment, DispatchReliefAcceptance, DispatchReliefCancellation,

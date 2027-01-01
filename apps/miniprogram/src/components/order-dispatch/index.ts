@@ -9,7 +9,7 @@ const statuses: Record<Stop["status"], string> = {
   scheduled: "已安排", travelling: "前往交接地点", arrived: "已到场，待交接",
   in_transit: "回收在途", completed: "本次运输已完成", follow_up: "待商户跟进"
 };
-type Row = { direction: string; label: string; status: string; plannedAt: string };
+type Row = { direction: string; label: string; status: string; planLabel: string; plannedAt: string };
 type AppointmentView = {
   unverified: boolean; changeId: string; changedAt: string; addressChanged: string; collectionAt: string; empty: boolean;
   windows: { occurrenceId: string; name: string; quantity: number; startAt: string; endAt: string }[];
@@ -28,6 +28,7 @@ function verify(view: DispatchPersonalProgress, orderId: string, changeId?: stri
   if (view?.orderId !== orderId || !Array.isArray(view.stops)
     || new Set(view.stops.map(row => row.direction)).size !== view.stops.length
     || view.stops.some(row => !["outbound", "collection"].includes(row.direction)
+      || row.previousPlanOnly !== undefined && (typeof row.previousPlanOnly !== "boolean" || row.previousPlanOnly && row.status !== "follow_up")
       || !Object.prototype.hasOwnProperty.call(statuses, row.status) || !Number.isFinite(Date.parse(row.plannedAt)))) throw new Error();
   const appointment = view.appointment;
   if (!appointment) { if (changeId) throw new Error(); return; }
@@ -124,8 +125,10 @@ Component({
         if (changeId) { this.setData({ original: present(view.appointment) }); return; }
         this.setData({ loaded: true, appointment: present(view.appointment), changeId: view.appointment?.changeId ?? "",
           rows: view.stops.map(row => ({ direction: row.direction,
-          label: row.direction === "outbound" ? "送货" : "回收", status: statuses[row.status],
-          plannedAt: instant(row.plannedAt) })) });
+            label: row.direction === "outbound" ? "送货" : "回收",
+            status: row.previousPlanOnly ? "尚未重新排车，待商户跟进" : statuses[row.status],
+            planLabel: row.previousPlanOnly ? "上次计划到场" : row.status === "follow_up" ? "该趟原计划到场" : "计划到场",
+            plannedAt: instant(row.plannedAt) })) });
       } catch (error) {
         if (this.current(epoch, scope, orderId)) {
           const status = (error as { status?: number; response?: { status?: number } })?.response?.status

@@ -3,7 +3,7 @@ import { z } from "zod";
 import { assetProfileId } from "./asset-operating-profile";
 import type { RentalNotificationSendLogV1 } from "./contracts";
 import type { DispatchLocal, DispatchManifestItem, DispatchRouteIncident, DispatchRoute } from "./transport-dispatch";
-import type { DispatchNotificationDelivery, DispatchNotificationReference } from "./transport-dispatch-notifications";
+import type { DispatchNotificationDelivery, DispatchNotificationReference, DispatchNotificationTemplate } from "./transport-dispatch-notifications";
 
 const revision = z.number().int().min(1).max(2147483647);
 export const dispatchFollowUpQuery = z.object({
@@ -37,6 +37,8 @@ export interface DispatchFollowUpView {
     scope: "order"; state: DispatchFollowUpState; canRead: boolean; canSend: boolean;
     incidentDelivery: DispatchNotificationDelivery;
     reference?: DispatchNotificationReference;
+    /** 当前原异常尚无绑定且发送准备通过时返回，旧响应缺字段沿原通知只读。 */
+    templates?: DispatchNotificationTemplate[];
     original: Pick<RentalNotificationSendLogV1, "id" | "eventCode" | "channel" | "status" | "createdAt"> | null;
     reasons: string[];
   };

@@ -18,6 +18,7 @@ import { DISPATCH_VIEW, DISPATCH_EXECUTE, DISPATCH_MANAGE, DISPATCH_RESOURCE, di
   dispatchSource, type DispatchReceipt, type DispatchResourceCommand, type DispatchResourceKey, type DispatchResourceList,
   type DispatchSource, type DispatchCapabilities, type DispatchPersonalProgress } from "./transport-dispatch";
 import { readDispatchOrigin } from "./postgres-dispatch-source";
+import { readDispatchOriginScheduling } from "./postgres-dispatch-origin-status";
 import { TransportDispatchCostApplication } from "./transport-dispatch-cost-application";
 import { TransportDispatchNotificationApplication } from "./transport-dispatch-notification-application";
 import { assessDispatch, prepareAssignment, prepareDecision } from "./postgres-dispatch-admission";
@@ -215,7 +216,10 @@ export class TransportDispatchApplication {
 
   origin(input: DispatchSource) {
     const source = read(dispatchSource, input);
-    return this.run(DISPATCH_VIEW, (tx, actor) => readDispatchOrigin(tx, actor, this.services, source));
+    return this.run(DISPATCH_VIEW, async (tx, actor) => {
+      const origin = await readDispatchOrigin(tx, actor, this.services, source);
+      return { ...origin, scheduling: await readDispatchOriginScheduling(tx, actor, origin) };
+    });
   }
 
   followUp(input: DispatchFollowUpQuery) {

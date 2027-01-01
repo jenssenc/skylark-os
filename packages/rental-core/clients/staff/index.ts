@@ -13,7 +13,7 @@ export type * from "../../src/preventive-maintenance";
 export { matchesPreventiveSchedule, preventiveDates } from "./preventive-schedule";
 export type * from "../../src/preventive-execution";
 export type * from "../../src/preventive-materials";
-export { createRentalStaffDispatchApi } from "./dispatch";
+export { createRentalStaffDispatchApi, type DispatchNotificationTemplate } from "./dispatch";
 export type * from "../../src/transport-dispatch";
 export { createRentalStaffClaimsApi } from "./inspection-claims";
 export type * from "../../src/inspection-claims";

@@ -149,8 +149,8 @@ function DispatchContent({ work, locationId, zone, params, change, open, complet
       source: undefined, sourceOrderId: undefined, assetId: undefined, transferId: undefined })} />
     {tab === "sources" && <DispatchSources work={work} locationId={locationId} zone={zone}
       allowAppointmentCorrection appointmentTimeZone={appointmentTimeZone}
-      params={params} routes={work.routes ? orderId => change({ tab: "routes", orderId, after: undefined, state: undefined,
-        driverId: undefined, capacityId: undefined, revision: undefined, routeId: undefined }) : undefined}
+      params={params} routes={work.routes ? (orderId, routeId) => change({ tab: "routes", orderId, after: undefined, state: undefined,
+        driverId: undefined, capacityId: undefined, revision: undefined, routeId }) : undefined}
       choose={!blocked && work.manage && zone && work.orders ? initial => edit({ action: "new", initial }) : undefined} />}
     {tab === "routes" && (id ? <>
       <Button onClick={() => change({ routeId: undefined, revision: undefined })}>{t("返回任务清单")}</Button>

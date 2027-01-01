@@ -55,12 +55,28 @@ export type DispatchOccurrence = Pick<RentalOrderServiceOccurrence, "origin" | "
   executedQuantity?: number;
   startAt: string; endAt: string; locationId: string;
 };
+export interface DispatchSchedulingCheck {
+  status: "review_required" | "blocked" | "unverified";
+  reasons: string[];
+}
+/** 点查时的当前方向安排。正式更正、派单及改派继续逐次核验原单、库存和容量。 */
+export interface DispatchOriginScheduling {
+  observedAt: string;
+  occupancy: "clear" | "occupied" | "unverified";
+  newAssignment: DispatchSchedulingCheck;
+  appointmentChange: DispatchSchedulingCheck;
+  /** 原路线及全部原单均可见时返回，引用仅含本站与当前修订。 */
+  currentRoute?: { routeId: string; revision: number; planRevision: number; stop: number;
+    state: typeof DISPATCH_STATES[number]; reassignment: "review_required" | "not_supported" };
+}
 export interface DispatchOrigin {
   source: DispatchSource; sourceHash: string; locationIds: string[]; status: string;
   windowStart: string | null; windowEnd: string | null; items: DispatchItem[];
   /** 本事件及其前序原件均可核实。后续缺证时整单仍可为 unknown，库存恢复须另核原验收。 */
   events: { id: string; type: string; occurredAt: string; verified: boolean }[];
   occurrences: DispatchOccurrence[];
+  /** 当前本地来源的独立观察，历史来源仍沿原 sourceHash 核对。 */
+  scheduling?: DispatchOriginScheduling;
   local?: { locationId: string; mode: string; categoryCode: string; appointmentAt: string; hasDestination: boolean;
     destinationKind?: "customer_address" | "tenant_location" };
   transfer?: { assetId: string; itemGroupId: string; fromLocationId: string; toLocationId: string; revision: number };
@@ -174,7 +190,13 @@ export interface DispatchResourcePage {
 /** 每个方向投影当前执行中的安排，或最近一份已办结果。plannedAt 沿已确认接管安排，已办站取当次交接所用安排，旧件沿初始派单。
  * 空列表表示尚无调度安排，正式交付与实收仍读原订单。 */
 export interface DispatchPersonalProgress {
-  orderId: string; stops: { direction: DispatchLocal["direction"]; plannedAt: string; status: "scheduled" | "travelling" | "arrived" | "in_transit" | "completed" | "follow_up" }[];
+  orderId: string;
+  stops: {
+    direction: DispatchLocal["direction"]; plannedAt: string;
+    status: "scheduled" | "travelling" | "arrived" | "in_transit" | "completed" | "follow_up";
+    /** 本方向仍待履约且已没有有效派车，所列时点只属于前一趟。旧响应缺此字段时不推断。 */
+    previousPlanOnly?: boolean;
+  }[];
   /** 原预约独立于是否排车。original 按本人订单的已生效变更号回读，不表示仍为当前安排。 */
   appointment?: DispatchPersonalAppointment;
 }

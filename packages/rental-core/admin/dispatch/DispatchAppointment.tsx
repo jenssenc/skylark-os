@@ -51,6 +51,10 @@ export function DispatchAppointment({ work, orderId, zone, origin, refreshSource
     if (edit && (edit.order !== order || edit.kind === "apply" && edit.preview !== preview)) setEdit(undefined);
   }, [order, preview, edit]);
   const source = origin.source.kind === "local" && origin.source.orderId === orderId ? origin.source : undefined;
+  // 新派车可能发生在准备和确认之间。占用期间保留原号查询与结束准备，禁止另作更正。
+  const canChange = state.canManage && !!source && origin.scheduling?.occupancy === "clear"
+    && !origin.scheduling.currentRoute && Number.isFinite(Date.parse(origin.scheduling.observedAt))
+    && origin.scheduling.appointmentChange?.status === "review_required";
   const collecting = source?.direction === "collection";
   const delivery = !!order && ["delivery", "onsite_delivery"].includes(order.fulfillmentMode);
   const ordinary = delivery && source?.direction === "outbound" && ["reserved", "ready_for_pickup"].includes(order.status) && !order.actualRentalStartAt;
@@ -62,17 +66,18 @@ export function DispatchAppointment({ work, orderId, zone, origin, refreshSource
   const beforeMatches = !!preview && order?.updatedAt === preview.expectedUpdatedAt;
   const zoneReady = !!zone && isValidTimeZone(zone);
   const verifiedPending = !!saved.pending && receipt?.status !== "prepared" && receipt?.operationId === saved.pending.operationId;
-  const locked = state.busy || !!edit;
+  const locked = state.busy || canChange && !!edit;
   const dismiss = () => {
     if (locked) return;
     state.check();
     setOpen(false);
     if (receipt?.status === "committed") refreshSource();
   };
-  if (!state.canManage && !saved.pending && !receipt) return null;
+  if (!canChange && !saved.pending && !receipt) return null;
   const at = (value?: string) => dispatchTime(value, zone, locale);
   return <>
-    <Button onClick={() => { state.check(); setOpen(true); }}>{t(collecting ? "更正回收预约" : "更正地址与服务预约")}</Button>
+    <Button onClick={() => { state.check(); setOpen(true); }}>{t(!canChange ? "核对配送原操作"
+      : collecting ? "更正回收预约" : "更正地址与服务预约")}</Button>
     {open && <Drawer open destroyOnHidden size={880} title={t(collecting ? "更正回收预约" : "普通配送更正")} onClose={dismiss}>
       <RecordDetailStack>
         <Alert type="info" title={t(collecting ? "只调整剩余物品的回收时刻。租期、费用和实收数量不变，仍须排车和办理交回。"
@@ -108,7 +113,7 @@ export function DispatchAppointment({ work, orderId, zone, origin, refreshSource
         </>}
         {order && !eligible && <Alert type="warning" title={t(collecting ? "仅可为无单列配送服务、仍有待回收物品的在租订单改约。请核对原分配和运输进度。"
           : "仅原未领取配送单可准备，其他办理条件由原服务端核定。")} />}
-        {eligible && state.canManage && !saved.pending && <Button type="primary" disabled={locked || !state.canPersist || !zoneReady}
+        {eligible && canChange && !saved.pending && <Button type="primary" disabled={locked || !state.canPersist || !zoneReady}
           onClick={() => { state.check(); if (order) setEdit({ kind: "prepare", order, collection: collection ? origin : undefined }); }}>
           {t(collection ? "准备回收改约" : "准备配送更正")}</Button>}
         {preview && <>
@@ -118,13 +123,13 @@ export function DispatchAppointment({ work, orderId, zone, origin, refreshSource
           {beforeMatches && !matchingSource && <Alert type="warning" title={t("请从本次准备对应的送货或回收来源核对原操作。")} />}
           <ActionButton variant="secondary" label={t("结束本次已核准备")} disabled={locked || !state.canPersist}
             onAction={() => state.discard(preview)} />
-          {state.canManage && <Button type="primary" disabled={locked || !state.canPersist || state.expired || !beforeMatches || !matchingSource || !zoneReady}
+          {canChange && <Button type="primary" disabled={locked || !state.canPersist || state.expired || !beforeMatches || !matchingSource || !zoneReady}
             onClick={() => { state.check(); if (order && beforeMatches && matchingSource) setEdit({ kind: "apply", order, preview }); }}>
             {t(preview.collectionAt ? "确认回收改约" : "确认原配送准备")}</Button>}
         </>}
       </RecordDetailStack>
     </Drawer>}
-    {edit && zone && zoneReady && <AppointmentEditor key={JSON.stringify([edit.kind, edit.order.updatedAt, edit.kind === "apply" ? edit.preview.operationId : null])}
+    {canChange && edit && zone && zoneReady && <AppointmentEditor key={JSON.stringify([edit.kind, edit.order.updatedAt, edit.kind === "apply" ? edit.preview.operationId : null])}
       work={state} source={edit} zone={zone} close={() => setEdit(undefined)} />}
   </>;
 }

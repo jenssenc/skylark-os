@@ -1,18 +1,15 @@
 /** 按原异常修订和站点读取后续入口。运输回执证明交接关系，案件及通知仍各自核权和核原件。 */
 import { BadRequestException, ConflictException, ForbiddenException, NotFoundException, ServiceUnavailableException } from "@nestjs/common";
 import { isDeepStrictEqual } from "node:util";
-import { getRentalHumanRequestIdentity } from "./server-fact-context";
 import { RENTAL_INDUSTRY_FEATURES } from "./industry-entitlements";
 import { CLAIM_MANAGE, CLAIM_VIEW } from "./inspection-claims";
 import { inspectionClaimBook } from "./postgres-inspection-claims";
-import { canManageWorkspaceWideNotifications } from "./workbench";
 import { backhaulIncident, dispatchClock, dispatchHandovers, dispatchRelatedRevision,
   type StoredRoute } from "./postgres-dispatch-storage";
 import { dispatchReturnCargo, dispatchWarehouseChecks, loadDispatchManifest } from "./postgres-dispatch-execution";
 import { verifyDispatchHandover, type DispatchReturnAllocation, type HandoverCheck } from "./postgres-dispatch-handover";
-import { DISPATCH_MANAGE } from "./transport-dispatch";
 import { readDispatchIncidentSource } from "./postgres-dispatch-incident-source";
-import { findDispatchNotification, observeDispatchNotification } from "./postgres-dispatch-notifications";
+import { findDispatchNotification, observeDispatchNotification, prepareDispatchNotification } from "./postgres-dispatch-notifications";
 import type { DispatchActor, DispatchServices, DispatchTx } from "./transport-dispatch-access";
 import type { DispatchFollowUpInspection, DispatchFollowUpQuery, DispatchFollowUpState, DispatchFollowUpView } from "./transport-dispatch-follow-up";
 
@@ -132,12 +129,10 @@ async function readClaims(tx: DispatchTx, actor: DispatchActor, services: Dispat
   }
 }
 
-async function readNotification(tx: DispatchTx, actor: DispatchActor, route: StoredRoute, incident: StoredRoute,
+async function readNotification(tx: DispatchTx, actor: DispatchActor, services: DispatchServices, route: StoredRoute, incident: StoredRoute,
   stop: number, orderId: string, notificationId?: string): Promise<DispatchFollowUpView["notifications"]> {
   const canRead = actor.allowed("system:integration:manage");
-  const canSend = canRead && actor.allowed(DISPATCH_MANAGE)
-    && canManageWorkspaceWideNotifications(getRentalHumanRequestIdentity()?.dataScope, actor.locations);
-  const base = { scope: "order" as const, canRead, canSend, incidentDelivery: "unverified" as const, original: null };
+  const base = { scope: "order" as const, canRead, canSend: false, incidentDelivery: "unverified" as const, original: null };
   if (!canRead) return { ...base, state: "restricted", reasons: ["原通知查看和人工发送另按外部接入权限及当前对象范围核对"] };
   try {
     const binding = await findDispatchNotification(tx, actor, notificationId ? { notificationId }
@@ -148,13 +143,24 @@ async function readNotification(tx: DispatchTx, actor: DispatchActor, route: Sto
       const observation = await observeDispatchNotification(tx, actor, binding);
       return { ...base, state: "available", canSend: false, ...observation };
     }
+    if (binding && !notificationId) throw new ConflictException("本次异常通知关联与原件不符");
   } catch (error) {
     const state = unavailableSource(error);
     return { ...base, state, canSend: false, reasons: [state === "restricted"
       ? "本次异常的原通知不在当前可核范围，原异常待办保留"
       : "本次异常的通知来源、原通知或部署接点待核，只查原号，禁止另号发送"] };
   }
-  if (!notificationId) return { ...base, state: "pending", reasons: ["本次异常尚无已核原通知关联，可沿原异常站点明确确认办理；历史同单通知仍待核"] };
+  if (!notificationId) {
+    try {
+      const preparation = await prepareDispatchNotification(tx, actor, services, { routeId: route.routeId, revision: route.revision,
+        incidentRevision: incident.revision, incidentOperationId: incident.operationId, stop });
+      return { ...base, state: "pending", canSend: true, templates: preparation.templates.map(row => row.preview),
+        reasons: ["本次异常尚无原通知关联，请按原模板填写变量并明确确认，正式办理仍须重新核对原件及配置"] };
+    } catch (error) {
+      const state = unavailableSource(error);
+      return { ...base, state, templates: [], reasons: [error instanceof Error ? error.message : "本次异常通知的发送准备依据待核"] };
+    }
+  }
   const row = await tx.rentalNotificationLog.findFirst({ where: { tenantId: actor.tenantId, workspaceId: actor.workspaceId,
     id: notificationId, businessObjectType: "order", businessObjectId: orderId, status: { not: "draft" } },
     select: { id: true, eventCode: true, channel: true, status: true, createdAt: true } });
@@ -176,7 +182,7 @@ export async function readDispatchFollowUp(tx: DispatchTx, actor: DispatchActor,
   const command = incident.command;
   const inspection = await readInspections(tx, actor, route, incident, query.stop, items);
   const claims = await readClaims(tx, actor, services, selected.source.orderId, inspection);
-  const notifications = await readNotification(tx, actor, route, incident, query.stop, selected.source.orderId, query.notificationId);
+  const notifications = await readNotification(tx, actor, services, route, incident, query.stop, selected.source.orderId, query.notificationId);
   const { kind, reference, custody, contactAttempt, positionReference, affected } = command;
   return { routeId: route.routeId, revision: route.revision, planRevision: route.planRevision, state: route.state,
     observedAt: await dispatchClock(tx), incident: { revision: incident.revision, operationId: incident.operationId,

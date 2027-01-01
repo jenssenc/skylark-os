@@ -5047,6 +5047,16 @@ export class RentalBusinessService<TTransaction extends RentalBusinessRuntimeTra
     }
   }
 
+  /** 准备与入队共用实际运行组件和联系方式校验，配置与原来源由各自同事务读口核对。 */
+  assertDispatchIncidentNotificationReady(tenantId: string, context: BusinessContext, recipient: string) {
+    this.state(tenantId, context);
+    if (!this.factStore.supportsDispatchIncidentNotifications?.()
+      || typeof this.notificationRuntime?.sendNotificationSmsAtRevision !== "function"
+      || typeof this.notificationRuntime.hasEnabledProvider !== "function" || !this.secretBox)
+      throw new ServiceUnavailableException("运输异常通知的原来源、正式短信出口或安全组件尚未装配");
+    if (!isSmsRecipient(recipient)) throw new ConflictException("原订单缺少可核短信联系方式，保留原异常待办");
+  }
+
   /**
    * 写入通知 outbox。真实短信先落 queued，再在事务提交后投递；这样数据库事务
    * 回滚不会留下已经调用第三方的孤儿短信。收件人明文只在当前调用栈中存在，
@@ -5072,9 +5082,7 @@ export class RentalBusinessService<TTransaction extends RentalBusinessRuntimeTra
     const waitlist = template.eventCode === "waitlist.available";
     const dispatchIncident = template.eventCode === DISPATCH_INCIDENT_NOTIFICATION_EVENT
       || options.idempotencyKey?.startsWith(DISPATCH_INCIDENT_NOTIFICATION_KEY) === true;
-    if (dispatchIncident && (!this.factStore.supportsDispatchIncidentNotifications?.()
-      || typeof this.notificationRuntime?.sendNotificationSmsAtRevision !== "function"))
-      throw new ServiceUnavailableException("运输异常通知的原来源及正式短信出口复核尚未装配");
+    if (dispatchIncident) this.assertDispatchIncidentNotificationReady(tenantId, context, input.recipient);
     if (dispatchIncident && (!tx || template.eventCode !== DISPATCH_INCIDENT_NOTIFICATION_EVENT || template.channel !== "sms"
       || options.businessObjectType !== "order" || !options.businessObjectId
       || !new RegExp("^" + DISPATCH_INCIDENT_NOTIFICATION_KEY.replace(".", "\\.") + "[a-f0-9]{64}$", "u").test(options.idempotencyKey ?? "")))

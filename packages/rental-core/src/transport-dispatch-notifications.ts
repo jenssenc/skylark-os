@@ -19,6 +19,11 @@ export const dispatchNotificationOriginal = z.object({ operationId: dispatchOper
 export type DispatchNotificationSource = z.infer<typeof dispatchNotificationSource>;
 export type DispatchNotificationSend = z.infer<typeof dispatchNotificationSend>;
 export type DispatchNotificationOriginal = z.infer<typeof dispatchNotificationOriginal>;
+/** 获权准备只投影原短信模板的填写资料，供应商编码与原订单联系资料留在服务端。 */
+export interface DispatchNotificationTemplate {
+  templateId: string; templateVersion: string; name: string; title: string; body: string;
+  variables: Array<{ name: string; label: string; required: boolean }>;
+}
 export type DispatchNotificationLog = Pick<RentalNotificationSendLogV1, "id" | "eventCode" | "channel" | "status" | "createdAt">;
 export interface DispatchNotificationReference extends DispatchNotificationSource {
   planRevision: number; orderId: string; notificationId: string; operationId: string;
@@ -32,7 +37,8 @@ export interface DispatchNotificationObservation {
 }
 export type DispatchNotificationReceipt = { status: "unknown" }
   | { status: "queued"; operationId: string; observation: DispatchNotificationObservation }
-  | { status: "rejected"; operationId: string; message: string };
+  /** 仅标识原拒绝请求的定位。旧接口可能未提供，不能由此认定通知已与异常绑定。 */
+  | { status: "rejected"; operationId: string; message: string; source?: DispatchNotificationSource };
 
 /** 受理不等于送达，失联和模拟均不能充当本次异常的已送达证据。 */
 export function dispatchNotificationDelivery(status: string): DispatchNotificationDelivery {

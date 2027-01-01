@@ -67,6 +67,9 @@ export async function readCollectionAppointmentFeeBasis(tx: Pick<RentalCoreFactT
       AND (SELECT count(*)=1 AND bool_and(original=w.review)
         FROM jsonb_array_elements(CASE WHEN jsonb_typeof(o.snapshot->'feeReviews')='array' THEN o.snapshot->'feeReviews' END) original
         WHERE original->>'id'=w.id) AND intake.received IS NOT NULL
+      AND jsonb_array_length(intake.received)=(SELECT count(*)
+        FROM jsonb_array_elements(CASE WHEN jsonb_typeof(o.snapshot->'allocations')='array' THEN o.snapshot->'allocations' END) expected
+        WHERE expected#>>'{metadata,returnReceipt,batchId}'=w.batch)
       AND (r.action='order.inspection' OR r."idempotencyKey"=w.batch
         OR r."idempotencyKey"=concat('order.partial-return:',r."orderId",':',w.batch))
     ORDER BY w.id,r.id`);

@@ -15,6 +15,9 @@ const original = obj({ id, eventCode: text, channel: values("sms"), createdAt: t
   status: values("queued", "sent", "delivery_pending", "delivered", "failed", "delivery_failed", "delivery_uncertain") });
 
 export const DISPATCH_NOTIFICATION_SCHEMAS: Record<string, SchemaObject> = {
+  DispatchNotificationTemplate: { ...obj({ templateId: id, templateVersion: { ...text, minLength: 1, maxLength: 191 },
+    name: text, title: text, body: text, variables: arrayOf(obj({ name: text, label: text, required: { type: "boolean" } })) }),
+    description: "当前获权运输异常短信模板的原名称、正文和变量定义。供应商编码、配置和原订单联系资料留在服务端。" },
   DispatchNotificationSend: { ...obj({ ...source, operationId, templateId: id,
     templateVersion: { ...text, minLength: 1, maxLength: 191 },
     variables: { type: "object", additionalProperties: { ...text, maxLength: 1000 }, maxProperties: 30 },
@@ -29,7 +32,9 @@ export const DISPATCH_NOTIFICATION_SCHEMAS: Record<string, SchemaObject> = {
     original, reasons: arrayOf(text) }),
   DispatchNotificationReceipt: { oneOf: [obj({ status: values("unknown") }),
     obj({ status: values("queued"), operationId, observation: ref("DispatchNotificationObservation") }),
-    obj({ status: values("rejected"), operationId, message: text })],
+    obj({ status: values("rejected"), operationId, message: text, source: { ...obj(source),
+      description: "原请求中的路线、修订、站点与异常操作。旧版可缺，拒绝不产生通知绑定。" } },
+      ["status", "operationId", "message"])],
     description: "queued 表示本次确认已提交原通知队列。实际投递须核 observation，查询不新发、不改变原收件范围。" }
 };
 export const DISPATCH_NOTIFICATION_OPERATIONS: ContractOperation[] = [

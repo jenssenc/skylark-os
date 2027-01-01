@@ -25,6 +25,7 @@ function verifyProgress(value: DispatchPersonalProgress, orderId: string, change
   if (value?.orderId !== orderId || !Array.isArray(value.stops)
     || new Set(value.stops.map(row => row.direction)).size !== value.stops.length
     || value.stops.some(row => !["outbound", "collection"].includes(row.direction)
+      || row.previousPlanOnly !== undefined && (typeof row.previousPlanOnly !== "boolean" || row.previousPlanOnly && row.status !== "follow_up")
       || !Object.prototype.hasOwnProperty.call(states, row.status) || !Number.isFinite(Date.parse(row.plannedAt)))) throw new Error();
   const appointment = value.appointment;
   if (!appointment) { if (changeId) throw new Error(); return; }
@@ -162,8 +163,12 @@ export function OrderDispatchProgress({ orderId, current, en }: { orderId: strin
       : "当前原单尚无自营运输安排。"}</p>}
     {view && view.stops.length > 0 && <><h3>{en ? "Current transport progress" : "当前运输进度"}</h3><dl className="spec-list">{view.stops.map(stop => <div key={stop.direction}>
       <dt>{stop.direction === "outbound" ? (en ? "Delivery" : "送货") : (en ? "Collection" : "回收")}</dt>
-      <dd>{states[stop.status][en ? 1 : 0]}<br />{en ? "Planned arrival " : "计划到场 "}
-        <time dateTime={stop.plannedAt}>{new Date(stop.plannedAt).toISOString().slice(0, 19).replace("T", " ")} UTC</time></dd>
+      <dd>{stop.previousPlanOnly ? (en ? "Awaiting a new trip. The merchant will follow up." : "尚未重新排车，待商户跟进")
+        : states[stop.status][en ? 1 : 0]}<br />
+        {stop.previousPlanOnly ? (en ? "Previous planned arrival " : "上次计划到场 ")
+          : stop.status === "follow_up" ? (en ? "Original planned arrival for this trip " : "该趟原计划到场 ")
+          : (en ? "Planned arrival " : "计划到场 ")}
+        <time dateTime={stop.plannedAt}>{instant(stop.plannedAt)}</time></dd>
     </div>)}</dl></>}
   </section>;
 }

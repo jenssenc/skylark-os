@@ -71,6 +71,22 @@ Rental Core 按租户与经营空间（`rental-workspace`）双层边界隔离�
 
 新增 HTTP 能力从[合同出口](src/index.ts)、[路由许可](src/http-auth.ts)、[处理器登记](src/http-access-policy.ts)和[OpenAPI](src/http-openapi.ts)逐项核对。各端只用[正式包出口](package.json)。升级前核对[数据计划](src/data.ts)、旧迁移账、备份及原数量金额，按序追加。旧版本缺字段按原含义展示，不自动开账或通知。先用同版宿主核对授权读取、原命令和收据，再开放对应端入口。
 
+### 配送改约与分批回收
+
+从[调度来源](admin/dispatch/DispatchSources.tsx)选择原订单和方向。未领取的送货单可按原服务发生项更正地址或预约。已领取的普通本地订单仍有余件、又没有单列配送服务时，可单独提交带时区的回收时刻 `collectionAt`。更正保留原租期、收费、押金、历史路线和已经验收的数量。前批待审逾期费须能核回原检查或分批归还收据及实物处置，仍由原费用审核处理。
+
+[准备与确认](src/transport-dispatch-appointment-application.ts)各有独立操作号。准备只读当前分配、在途安排和营业条件。确认须提供客户明确同意的依据，并在原事务核对订单版本、准备摘要和有效期。确认后另行排车。人员接收、仓库接收和检查后恢复可租分别按[原交接](src/postgres-dispatch-handover.ts)办理。失联时由[原操作入口](clients/staff/dispatch.ts)带回同一订单、阶段和操作号。客户可在[本人进度](clients/dispatch.ts)核对当前预约或按生效更正号回看当次约定。
+
+[异常后续](admin/dispatch/DispatchFollowUp.tsx)按原路线、异常修订、站点和订单核对检查、案件与通知。短信仅在[发送准备](src/postgres-dispatch-notifications.ts)确认当前权限、原联系人、短信政策、正式渠道及模板版本后开放。经办人复核内容并确认后，系统只保留一条站点通知关联。断线后用本人原操作号查询。入队、渠道受理和送达各自取证。客户在上一趟中止并实际接收返仓后可看到待跟进和上次计划时间，余件须另行安排。
+
+### 理赔核款与分款
+
+[案件页](admin/orders/InsuranceClaimCase.tsx)沿同一订单、案件和保险记录读取原赔款、追回与客户资金。分款另核原核款及财务权限。先读[分款原账](src/http-insurance-claim.controller.ts)和同版来源，再按原款版本、币种、检查异常及修订登记合同用途。同一损失赔偿、独立费用和不归本案金额的合计必须等于原款。退款或追回沿各自对应的原收款核对。该登记只确定份额，费用、押金处置、退款和合作调整须各自从原业务办理。
+
+[跨案份额](src/postgres-insurance-claim-fund-links.ts)在同一原款锁内复核，超占时只允许有依据的减占更正，逐损失实得在更正前保持待核。旧版未提供原账版本时仅可查阅。[原号查询](clients/insurance-claims.ts)可复查本人的成功或拒绝收据，未知结果保留原号。
+
+自营运输和普通争议可独立办理。接入外部服务的宿主须分别提供[承运与地图适配](src/transport-dispatch-adapters.ts)、[真实保险](src/rental-insurance-ports.ts)及[理赔](src/insurance-claim-ports.ts)的受信来源。运行时仍须核验租户政策、配置、原申请和回执。无地图时人工明确行驶缓冲，无承保依据时只展示可核的原记录。
+
 ### 资产经营和缺货候补
 
 资产经营与候补按租户订阅、经营空间和岗位分别开通。启用前由宿主按[数据计划](src/data.ts)顺序应用 PostgreSQL 17 的追加迁移，保留原有入库、订单和资金记录。可先核对以下入口。
