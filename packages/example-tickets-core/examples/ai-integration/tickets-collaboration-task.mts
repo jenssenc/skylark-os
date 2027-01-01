@@ -4,17 +4,20 @@ import { randomUUID } from 'node:crypto';
 import type { Prisma, PrismaClient } from '@prisma/client';
 import { AI_COLLABORATION_PLAN_V2 } from '@rental-os/platform-contracts/ai-collaboration';
 import { requestFingerprint as hash } from '@rental-os/platform-contracts/request-fingerprint';
+import { aiTaskOriginalGoalSpec } from '@rental-os/platform-contracts/ai-task-plan';
 import { createPublicTenantTaskAuthority } from '@rental-os/ai-native-server/public-tenant-task-authority';
 import { createPublicAiTaskPersistence, type AiTaskCreationAuthority } from '@rental-os/ai-native-server/task-persistence';
 import { createAiTaskTransactionBoundary } from '@rental-os/ai-native-server/task-transactions';
 import { createInstalledAiCollaborationPersistence, bindPublicAiCollaborationTaskCreation, aiCollaborationWorkerWakeup } from '@rental-os/ai-native-server/collaboration-persistence';
 import { identifyAiCollaborationCreation, type AiInstalledCollaborationPlan } from '@rental-os/ai-native-server/collaboration-plan';
-import { aiTaskAccessFromContext } from '@rental-os/ai-native-server/task-observation';
+import { aiTaskAccessFromContext, createPublicTaskObservation, createPublicTaskDeliveryEvidenceSource } from '@rental-os/ai-native-server/task-observation';
+import { createPublicTaskDeliveryView } from '@rental-os/ai-native-server/task-delivery-presentation';
 import { TicketsAiAuthority, TicketsAiSceneError, TicketsAiUnknownError, TICKETS_AI_TRANSACTION,
   TICKETS_AI_RETENTION_MS, ticketsAiPrincipal, type TicketsBoundAuthority } from './tickets-authority.mjs';
 import { createTicketsReadCollaborationScope, TICKETS_COLLABORATION_PERMISSION as permission, TICKETS_COLLABORATION_OPERATIONS as operations,
   isTicketsCollaborationWork, ticketsCollaborationNodeInputRef, type TicketsReadCollaborationInstallation } from './tickets-collaboration-scope.mjs';
 import { createTicketsReadCollaborationControl } from './tickets-collaboration-control.mjs';
+import { createTicketsReadCollaborationGoalEvidenceSources } from './tickets-collaboration-sources.mjs';
 export type { TicketsReadCollaborationInstallation } from './tickets-collaboration-scope.mjs';
 
 type Tx = Prisma.TransactionClient;
@@ -108,6 +111,37 @@ export async function bindTicketsReadCollaborationTask(input: { database: Prisma
   const tasksFor = (dispatch?: NodeDispatch) => createPublicAiTaskPersistence({ db, actions: bound.actions, transactions, creation: creationFor(dispatch),
     creationReceipt: { resolve: resolve(false) }, resultSources: collaboration.sources.resultSources, clock: scene.clock });
   const tasks = tasksFor();
+  // 岗位 Artifact、目标与整次原账分别核验。所有参加者沿同一选装数据视图，
+  // 原 Task 读权逐次复核；没有原目标或完整成员证据时由公共读口保留缺项。
+  const delivery = createPublicTaskDeliveryView(createPublicTaskObservation({ db, planDb: db, clock: scene.clock,
+    actions: { resolve: (taskId, operation) => {
+      if (operation === 'read_events') return transactions.withAiTaskTransactionAuthority(bound.transaction, () => transaction(tx =>
+        transactions.withAiTaskTransaction(tx, { kind: 'task_control', taskId }, () => bound.actionOn(tx, taskId, operation))));
+      if (operation !== 'read_metadata' && operation !== 'read_step_terminal') throw denied();
+      return transaction(tx => bound.readActionOn(tx, taskId, operation));
+    }, readMetadataInTransaction: (taskId, tx) => bound.readActionOn(tx, taskId, 'read_metadata') },
+    list: bound.identities.resolve, resultKind: () => undefined,
+    verification: { db, resultSources: collaboration.sources.resultSources,
+      delivery: createPublicTaskDeliveryEvidenceSource({ clock: scene.clock,
+        readAuthorityOn: (tx, taskId, operation) => bound.readActionOn(tx, taskId, operation) }),
+      sources: createTicketsReadCollaborationGoalEvidenceSources({ binding, async readBasis(verification, kind) {
+        return transaction(async tx => {
+          const { taskId, plans } = verification, context = await bound.readActionOn(tx, taskId, 'read_step_terminal');
+          const original = await taskOn(tx, context, taskId), source = await inputOn(tx, context, original.task.inputRef!);
+          const history = source.history ?? await historyOn(tx, context, taskId);
+          const dispatch = history.dispatches.find(item => item.taskId === taskId);
+          const node = history.plan.nodes.find(item => item.nodeId === dispatch?.nodeId);
+          const goal = aiTaskOriginalGoalSpec(plans), access = aiTaskAccessFromContext(context, taskId, scene.clock());
+          if (access.bindingKey !== verification.access.bindingKey || original.task.revision !== plans.task.revision
+            || String(original.task.eventCursor) !== plans.task.cursor || original.task.status.toLowerCase() !== plans.task.status
+            || !node || node.role !== (kind === 'readTicket' ? 'ticket' : 'receipt')
+            || !goal || hash(goal.source) !== hash({ inputRef: original.task.inputRef,
+              inputRevision: original.task.inputRevision, inputHash: original.task.inputHash })) throw changed();
+          await basis.verifyOriginalOn(tx, context, original.payload.basis, kind);
+          if (aiTaskAccessFromContext(await bound.readActionOn(tx, taskId, 'read_step_terminal'), taskId, scene.clock()).bindingKey !== access.bindingKey) throw denied();
+          return structuredClone(original.payload.basis);
+        });
+      } }) } }));
   const locator = (original: Awaited<ReturnType<typeof sourceOn>>) => ({ inputRef: original.row.id, sceneCode: identity.id,
     creationKey: identifyAiCollaborationCreation({ tenantId: original.who.principal.tenantId, ownerId: original.who.actorId,
       scopeId: original.who.scopeId, mode: 'multi', inputHash: original.row.contentHash, operationKey: original.payload.command.operationId }, binding).creationKey });
@@ -221,11 +255,37 @@ export async function bindTicketsReadCollaborationTask(input: { database: Prisma
       return row?.sceneCode === identity.id && row.sceneVersion === String(identity.version);
     }); },
     async result(value: unknown) {
-      const { taskId } = contract.task.inputs.result.parse(value);
+      const command = contract.task.inputs.result.parse(value), { taskId } = command;
       const snapshot = () => transaction(async tx => {
         const context = await bound.readActionOn(tx, taskId, 'read_step_terminal'), history = await historyOn(tx, context, taskId);
         await originalReadOn(tx, context, history); return history;
       });
+      const evidence = (history: Awaited<ReturnType<typeof snapshot>>) => [history.root, history.plan,
+        dispatchEvidence(history), history.row.contentHash, history.who.binding, binding.reference];
+      if ('view' in command && command.view === 'delivery') {
+        const deliverySnapshot = () => transaction(async tx => {
+          const context = await bound.readActionOn(tx, taskId, 'read_step_terminal'), history = await historyOn(tx, context, taskId);
+          await originalReadOn(tx, context, history);
+          const members = [];
+          for (const id of [...new Set([taskId, ...history.dispatches.map(item => item.taskId)])].sort()) {
+            const current = await bound.readActionOn(tx, id, 'read_step_terminal'), original = await taskOn(tx, current, id);
+            await originalReadOn(tx, current, original);
+            if (aiTaskAccessFromContext(current, id, scene.clock()).bindingKey !== history.who.binding) throw denied();
+            const task = original.task;
+            members.push([task.id, task.revision, String(task.eventCursor), task.status, task.inputRef, task.inputRevision, task.inputHash, task.creationKey]);
+          }
+          return { history, members };
+        });
+        const before = await deliverySnapshot();
+        const observed = await delivery.delivery({ taskId }, input.signal);
+        const after = await deliverySnapshot(), originalTask = observed.verification.plans.task;
+        if (hash(evidence(before.history)) !== hash(evidence(after.history)) || hash(before.members) !== hash(after.members)
+          || originalTask.taskId !== taskId || originalTask.revision !== after.history.task.revision
+          || originalTask.cursor !== String(after.history.task.eventCursor) || originalTask.status !== after.history.task.status.toLowerCase()) throw changed();
+        bound.assertCurrent(); scene.active();
+        return contract.responses.delivery.parse({ kind: 'read_collaboration_delivery', taskId,
+          collaborationRevision: after.history.root.revision, planRevision: after.history.plan.revision, template: binding.reference, delivery: observed });
+      }
       const before = await snapshot(), rootMetadata = await tasks.readMetadata(taskId);
       const nodes = [];
       // 槽位顺序沿浏览器正式合同；没有原派发或原成功计量时正文为空。
@@ -254,8 +314,6 @@ export async function bindTicketsReadCollaborationTask(input: { database: Prisma
         nodes.push({ id, role, task: metadata, runId: runs[0].id, result });
       }
       const after = await snapshot();
-      const evidence = (history: typeof before) => [history.root, history.plan,
-        dispatchEvidence(history), history.row.contentHash];
       if (hash(evidence(before)) !== hash(evidence(after)) || after.task.revision !== rootMetadata.revision) throw changed();
       for (const node of nodes) if (node.task && hash(await tasks.readMetadata(node.task.taskId)) !== hash(node.task)) throw changed();
       for (const node of nodes) if (node.result?.output !== null && node.result) {

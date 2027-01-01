@@ -7,7 +7,7 @@ import { TICKETS_AI_READ_INPUTS, TICKETS_AI_READ_RESPONSES, TicketsReadCollabora
   TICKETS_READ_COLLABORATION } from '@rental-os/example-tickets-core/ai-http';
 import type { AiExecutionContext } from '@rental-os/platform-contracts/ai-gateway';
 import { requestFingerprint as hash } from '@rental-os/platform-contracts/request-fingerprint';
-import { aiTaskAccessFromContext } from '@rental-os/ai-native-server/task-observation';
+import { aiTaskAccessFromContext, type TaskGoalEvidenceContext, type TaskGoalEvidenceSource } from '@rental-os/ai-native-server/task-observation';
 import { aiCollaborationSourceManifest, pendingAiCollaborationInput, type AiCollaborationSourceParticipant,
   type AiCollaborationSourcePorts, type AiCollaborationSourceManifest } from '@rental-os/ai-native-server/collaboration-persistence';
 import { installedAiCollaboration,
@@ -117,6 +117,43 @@ type PrepareInput = { scopeId: string; goalHash: string; basis: TicketsCollabora
  * Core 每次重新读取业务，两端身份、计划、原成果及计量仍由公共 sources 核定。 */
 export interface TicketsCollaborationOriginalSources {
   readOn(tx: Tx, subject: SourceSubject, input?: SourceInput): Promise<{ basis: unknown; manifest: unknown }>;
+}
+
+/** 只核原目标声明的岗位成果。公共结果仓储先核原 Artifact 及全部来源，本参加者
+ * 再按当次原任务读权核 Core 依据；历史收据既不代替现状，也不证明整次原账结清。 */
+export function createTicketsReadCollaborationGoalEvidenceSources(input: { binding: AiCollaborationBinding;
+  readBasis(context: TaskGoalEvidenceContext, kind: keyof typeof TICKETS_AI_READ_INPUTS): Promise<TicketsCollaborationBasis>
+}): readonly TaskGoalEvidenceSource[] {
+  const contract = ticketsReadCollaborationContract(input.binding), selected = installedAiCollaboration(input.binding);
+  return (['readTicket', 'readReceipt'] as const).map(kind => {
+    const tool = TICKETS_READ_TOOLS[kind], roleId = kind === 'readTicket' ? TICKETS_READ_COLLABORATION.ticketNode : TICKETS_READ_COLLABORATION.receiptNode;
+    const role = selected.nodes.find(node => node.id === roleId);
+    if (!role || role.capabilities.length !== 1 || role.capabilities[0].id !== tool.id
+      || role.capabilities[0].version !== tool.version || role.capabilities[0].effectLevel !== 'read'
+      || hash(role.capabilities[0].tool) !== hash(tool.tool)) throw unavailable();
+    const selector = { capability: { coreId: contract.descriptor.reference.coreId, id: tool.id, version: tool.version },
+      kind: 'scheme_output' as const, evidencePolicy: 'original-measured-read' };
+    return { selector, evidenceKind: 'source_revalidated_result' as const, tool: tool.tool, async read(context: TaskGoalEvidenceContext) {
+      const { taskId, originalResult: original, criterion, node, step, signal } = context;
+      if (signal?.aborted) throw unavailable();
+      if (!original || !node || !step || original.taskId !== taskId || context.plans.task.taskId !== taskId
+        || context.plans.task.sceneCode !== contract.descriptor.sceneCode || context.plans.task.sceneVersion !== contract.descriptor.sceneVersion
+        || criterion.kind !== selector.kind || criterion.evidencePolicy !== selector.evidencePolicy
+        || criterion.verificationSource !== undefined || hash(criterion.capability) !== hash(selector.capability)
+        || hash(node.tool) !== hash(tool.tool) || step.toolCode !== tool.tool.code || step.toolVersion !== tool.tool.version
+        || step.registration.state !== 'observed' || step.registration.status !== 'succeeded' || step.registration.effect !== 'none'
+        || step.registration.resultId !== original.resultId || step.registration.stepId !== original.stepId
+        || node.binding.runId !== original.runId) throw unavailable();
+      const basis = TicketsCollaborationBasisSchema.parse(await input.readBasis(context, kind));
+      const projection = kind === 'readTicket' ? basis.current : basis.original;
+      if (signal?.aborted) throw unavailable();
+      if (hash(projection) !== original.contentHash) throw changed();
+      return { criterionId: criterion.id, state: 'verified' as const, evidence: { kind: 'source_revalidated_result' as const,
+        nodeId: node.id, runId: original.runId, stepId: original.stepId, resultId: original.resultId, contentHash: original.contentHash,
+        observationHash: hash({ template: input.binding.reference, role: role.reference, capability: selector.capability,
+          original, projection }) } };
+    } };
+  });
 }
 
 /** 同版双角色来源参加者。公开层继续负责计划依赖、Task/Step/Artifact 与原账；

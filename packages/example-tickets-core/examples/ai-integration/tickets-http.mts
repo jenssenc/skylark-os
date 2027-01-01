@@ -7,10 +7,11 @@ import { createRequire } from "node:module";
 import type { ZodTypeAny, infer as ZodInfer } from "zod";
 import { CoreHttpContributionSchema, CoreOpenApiContributionSchema, coreOpenApiSchema } from "@rental-os/core-contracts";
 import { createTicketsHttpContribution, createTicketsOpenApi, TicketError } from "@rental-os/example-tickets-core";
-import { TicketsStartOriginalSchema, TicketsTaskDiagnosticsSchema, TICKETS_TASK_DIAGNOSTICS_DOCUMENT, TICKETS_AI_TASK_RESPONSES,
+import { TicketsStartOriginalSchema, TicketsTaskDiagnosticsSchema, TicketsTaskDeliveryViewSchema, TICKETS_TASK_DIAGNOSTICS_DOCUMENT, TICKETS_AI_TASK_RESPONSES,
   TICKETS_AI_READ_HTTP, TICKETS_AI_READ_RESPONSES as TICKETS_READ_RESPONSES } from "@rental-os/example-tickets-core/ai-http";
 import { TICKETS_READ_COLLABORATION_STATUS_HTTP, type TicketsReadCollaborationContract } from '@rental-os/example-tickets-core/ai-http';
 import { aiLeafToOpenApi30 } from '@rental-os/platform-contracts/ai-gateway';
+import { AI_TASK_DELIVERY_VIEW_SCHEMAS } from '@rental-os/platform-contracts/ai-task-delivery';
 import { TICKETS_AI_INPUTS, type TicketsAiAction, type TicketsAiRequests, type TicketsAiRequest } from "./tickets-application.mjs";
 import { TicketsAiPolicySchema, TicketsAiPublicationReceiptSchema } from "./tickets-publication.mjs";
 import { TicketsAiSceneError, TicketsAiUnknownError } from "./tickets-authority.mjs";
@@ -44,7 +45,7 @@ const descriptions: Record<TicketsAiAction, string> = {
   publish: "显式发布或停用唯一工单工具", publicationOperation: "读取原发布操作结果", prepareInput: "保存原受权工单事实",
   originalInput: "读取原操作键对应输入", createTask: "从同一原输入创建任务元数据", originalTask: "读取原输入的任务创建结果",
   prepareApproval: "计量准备原计划、步骤和待批准提案", approval: "读取原工单提案及人类决定", decide: "记录人类批准或拒绝，不执行工单",
-  execute: "经原Runner执行已批准的同一工单动作", observeInterrupted: "计量观察原中断任务，不重放工具", result: "核对原任务、批准消费和工单收据" };
+  execute: "经原Runner执行已批准的同一工单动作", observeInterrupted: "计量观察原中断任务，不重放工具", result: "核对原任务、批准消费和工单收据；已装双岗可显式只读原交付与原账，缺证保持待核" };
 export const TICKETS_AI_HTTP = Object.fromEntries(Object.entries(TICKETS_AI_INPUTS).map(([name, body]) => {
   const action = name as TicketsAiAction;
   const path = action === 'readTicket' || action === 'readReceipt' ? TICKETS_AI_READ_HTTP[action].path.slice(1)
@@ -73,6 +74,7 @@ function selectAiHttpRoute(action: TicketsAiAction, collaboration?: TicketsReadC
  */
 function describeAiSchema(schema: ZodTypeAny): Record<string, unknown> {
   if (schema === TicketsTaskDiagnosticsSchema) return { ...aiLeafToOpenApi30(TICKETS_TASK_DIAGNOSTICS_DOCUMENT, 'TicketsTaskDiagnostics') };
+  if (schema === TicketsTaskDeliveryViewSchema) return { ...aiLeafToOpenApi30(AI_TASK_DELIVERY_VIEW_SCHEMAS.AiTaskDeliveryViewDraft, 'AiTaskDeliveryViewDraft') };
   if (schema === TicketsStartOriginalSchema) return { ...describeAiSchema(TicketsStartOriginalSchema.innerType()),
     "x-field-equalities": ["fact.tenantId=principal.tenantId", "fact.id=command.ticketId", "fact.revision=command.expectedRevision"] };
   if (schema instanceof z.ZodEffects) return { ...describeAiSchema(schema.innerType()), 'x-runtime-refinement': true };
@@ -120,6 +122,8 @@ export function createTicketsAiHttpContribution() {
 }
 export function createTicketsAiOpenApi(collaboration?: TicketsReadCollaborationContract) {
   const document = createTicketsOpenApi(), json = (name: string) => ({ "application/json": { schema: { $ref: `#/components/schemas/${name}` } } });
+  if (collaboration) for (const [name, schema] of Object.entries(AI_TASK_DELIVERY_VIEW_SCHEMAS))
+    document.schemas[name] = { ...aiLeafToOpenApi30(schema, name) };
   for (const action of Object.keys(TICKETS_AI_HTTP) as TicketsAiAction[]) {
     const route = selectAiHttpRoute(action, collaboration);
     const name = `example-tickets.ai.${action}`;
@@ -138,6 +142,8 @@ export function createTicketsAiOpenApi(collaboration?: TicketsReadCollaborationC
   if (collaboration) {
     const routes = { status: TICKETS_READ_COLLABORATION_STATUS_HTTP, ...collaboration.http };
     for (const [action, route] of Object.entries(routes)) {
+      // delivery 是原 result 的显式视图，完整联合合同已在上面登记；不能覆盖旧回包文档。
+      if (action === 'delivery') continue;
       const name = `example-tickets.ai.read-collaboration.${action}`;
       document.schemas[`${name}.Request`] = describeAiSchema(route.body);
       document.schemas[`${name}.Response`] = { type: 'object', required: ['data', 'requestId'], additionalProperties: false,

@@ -107,8 +107,13 @@ export function createTicketsAiRequests(input: {
       return input.readCapabilities.consume(action, command, signal);
     }
     if (action === 'result' && collaborationContract) {
+      const selected = collaborationContract.task.inputs.result.parse(command);
       const current = await collaboration(request, signal);
-      try { if (await current.ownsTask(taskRef.parse(command).taskId)) return await current.result(command); }
+      try {
+        if (await current.ownsTask(selected.taskId)) return await current.result(selected);
+        // 核账视图只属于已装双岗，不能剥去 view 后落回旧 start/C05。
+        if ('view' in selected) throw new TicketsAiSceneError('permission_denied');
+      }
       finally { current.close(); }
     }
     const scene = new TicketsAiAuthority(db, input.tickets, input.subscriptions, signal, clock);
