@@ -367,6 +367,10 @@ Core 的 `assertNotCommittedInTransaction` 在同一事务锁定并核对原操�
 
 同一场景有多类任务时，宿主可在 [createPublicTaskObservation](src/task-observation.ts) 中同时指定 `observePersistedMetadataPolicy` 和 `metadataPermission`。列表、下一页锚点和预读都按原元数据策略中的权限过滤，每项仍按当前主体核权。
 
+同一收件箱需要多个场景时，宿主可在该工厂或 `AiTaskListAuthority` 上指定 `sceneCodes?: readonly string[]`；只接收 1～64 个不重复的有效场景号，构造时复制并排序。另设 `excludeCollaborationChildren?: true`，在分页前联合原 `rootCollaborations` 与 `collaborationDispatches` 排除实际子任务。负责人派发复用根 Task，不能因它存在派发记录而排除：同一获权范围的已派根、未派根与普通任务仍可同页。两个选项只由服务端装配，不加入列表请求 DTO，也不授予读取或执行权。原 `collaborationRootsOnly` 仍独立表示仅看协作根；不传新选项时沿原宿主范围。
+
+主查询、前瞻和原锚点共用宿主场景与子任务范围。请求的单一 `sceneCode` 与该集合取交集，搜索、状态、时间和任务号继续收窄，不能借 `searchSceneCodes` 扩大宿主场景。游标绑定规范化的宿主集合、排除模式、原主体和调用方筛选；换范围或沿新范围使用无绑定的旧游标均须从首页重读。同一集合改变声明顺序不改变游标范围，旧宿主的单场景与原游标兼容。锚点仅改变状态时仍按原规则复权，不以旧页显示或游标代替逐任务当前授权。
+
 单次只读任务的宿主在同一事务核实原输入和对象权限后，可用 [cancelIdleReadTask](src/task-transitions.ts) 结束本人尚未派发的任务。若领取后中断，须核实原运行修订、持有者、到期时间和围栏，并由步骤和计量证明尚未派发。出现并发领取或未决效果时，租约回收、取消请求和结算事件一起回滚。失应答按原任务重新读取。
 
 [readOriginalTaskResourceUsageOn](src/collaboration-resource-budget.ts) 由宿主在已授权的事务中传入原资源起始运行。它按原计划或准备定义核对上限、计量指纹和逐笔记录。缺失时返回 `null`，宿主另核是否确实未启动计量。

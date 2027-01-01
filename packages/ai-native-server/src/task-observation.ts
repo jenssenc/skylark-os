@@ -166,6 +166,10 @@ export function createPublicTaskObservation(input: { db: TaskEventDatabase;
   observePersistedMetadataPolicy?: true;
   /** Host-owned selection within a shared scene, in addition to individual read authorization. */
   metadataPermission?: string;
+  /** Server-owned finite scene set; caller/search filters can only narrow it. */
+  sceneCodes?: readonly string[];
+  /** Keep ordinary Tasks and collaboration roots, but omit dispatched children before pagination. */
+  excludeCollaborationChildren?: true;
   /** Filter before pagination so child executions cannot consume the goal window. */
   collaborationRootsOnly?: true;
   /** Same selected database, explicitly supplied; never an alternate store. */
@@ -181,7 +185,8 @@ export function createPublicTaskObservation(input: { db: TaskEventDatabase;
     throw new AiTaskRepositoryError('AI_ACCESS_DENIED');
   const rows = new AiTaskListRepository(db, { resolveList: list, authorizeMetadata: id => actions.resolve(id, 'read_metadata'),
     observePersistedMetadataPolicy: input.observePersistedMetadataPolicy, metadataPermission: input.metadataPermission,
-    collaborationRootsOnly: input.collaborationRootsOnly }, clock);
+    collaborationRootsOnly: input.collaborationRootsOnly, sceneCodes: input.sceneCodes,
+    excludeCollaborationChildren: input.excludeCollaborationChildren }, clock);
   const access: Pick<TaskPersistenceRepository, 'resolveAccess'> = { async resolveAccess(taskId, operation) {
     try { return aiTaskAccessFromContext(await actions.resolve(taskId, operation), taskId, clock()); }
     catch { throw new AiTaskRepositoryError('AI_ACCESS_DENIED'); }

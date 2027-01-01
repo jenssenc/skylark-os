@@ -1,3 +1,5 @@
+/** Owner-scoped metadata pagination. Host scenes and child exclusions constrain
+ * every storage window and cursor; neither selection nor a cursor grants read access. */
 import type { Prisma, PrismaClient } from '@prisma/client';
 import { z } from 'zod';
 import { AI_TASK_DRAFT_VERSION, AI_TASK_STATUSES_DRAFT } from '@rental-os/platform-contracts/ai-task';
@@ -11,6 +13,8 @@ const taskId = z.string().min(1).max(191).regex(/^[A-Za-z0-9][A-Za-z0-9._:-]*$/u
 const statusSchema = z.enum(AI_TASK_STATUSES_DRAFT);
 const instant = z.string().max(40).datetime({ offset: true }).transform(value => new Date(value).toISOString());
 const fingerprint = z.string().regex(/^[a-f0-9]{64}$/u);
+const sceneSelectionSchema = z.array(taskId).min(1).max(AI_TASK_SEARCH_SCENE_LIMIT)
+  .refine(values => new Set(values).size === values.length).transform(values => values.sort());
 const cursorPayload = z.union([
   z.object({ id: taskId, updatedAt: instant, binding: fingerprint }).strict(),
   z.object({ id: taskId, updatedAt: instant, filterHash: fingerprint }).strict(),
@@ -54,6 +58,10 @@ type MetadataObservationOptions = {
 };
 
 export interface AiTaskListAuthority extends MetadataObservationOptions {
+  /** Server-owned finite scene set, intersected with caller filters before pagination. */
+  sceneCodes?: readonly string[];
+  /** Omit dispatched child Tasks independently of roots-only mode; ordinary Tasks remain. */
+  excludeCollaborationChildren?: true;
   /** A collaboration inbox pages goals, not individual executions. Set by the host only. */
   collaborationRootsOnly?: true;
   /** Restrict a shared scene to tasks whose persisted metadata policy names this permission. */
@@ -92,8 +100,17 @@ function checkedMetadataPolicy(row: MetadataPolicyRow, required?: string) {
 
 /** Read-only AIN-12 task-center adapter; it is not an HTTP route or action executor. */
 export class AiTaskListRepository {
+  private readonly sceneCodes?: readonly string[];
+  private readonly excludeCollaborationChildren: boolean;
   constructor(private readonly db: ListDb, private readonly authority: AiTaskListAuthority, private readonly clock: () => Date = () => new Date()) {
     if (typeof db?.aiTask?.findMany !== 'function' || typeof authority?.resolveList !== 'function') throw new AiTaskRepositoryError('AI_ACCESS_DENIED');
+    const scenes = authority.sceneCodes === undefined ? undefined : sceneSelectionSchema.safeParse(authority.sceneCodes);
+    if ((scenes && !scenes.success) || (authority.excludeCollaborationChildren !== undefined && authority.excludeCollaborationChildren !== true))
+      throw new AiTaskRepositoryError('AI_ACCESS_DENIED');
+    // The host's source array cannot widen a live reader across awaits. A changed
+    // selection creates a new reader and invalidates cursors from the old subset.
+    this.sceneCodes = scenes?.success ? Object.freeze(scenes.data) : undefined;
+    this.excludeCollaborationChildren = authority.excludeCollaborationChildren === true;
   }
 
   async readPage(value: unknown, options: MetadataObservationOptions = {}): Promise<AiTaskMetadataPage> {
@@ -132,16 +149,27 @@ export class AiTaskListRepository {
     if (input.initiatorId !== undefined && input.initiatorId !== access.actorId) throw new AiTaskRepositoryError('AI_ACCESS_DENIED');
     const { id: _ignored, ...owner } = access.where;
     const roots = this.authority.collaborationRootsOnly;
-    const ownerScopeWhere: Prisma.AiTaskWhereInput = roots ? { ...owner,
-      rootCollaborations: { some: { scopeKind: 'TENANT', ownerId: access.actorId } } } : owner;
+    const rootSelection: Prisma.AiTaskWhereInput = { rootCollaborations: { some: { scopeKind: 'TENANT', ownerId: access.actorId } } };
+    // The coordinator dispatch reuses the root Task. A dispatch alone therefore
+    // does not identify a child; keep original roots under the same owner scope.
+    // Nest this OR so neither text search AND nor the keyset cursor OR can replace it.
+    const childSelection: Prisma.AiTaskWhereInput[] = this.excludeCollaborationChildren
+      ? [{ OR: [rootSelection, { collaborationDispatches: { none: {} } }] }] : [];
+    const ownerScopeWhere: Prisma.AiTaskWhereInput = { ...owner,
+      ...(roots ? rootSelection : {}), ...(childSelection.length ? { AND: childSelection } : {}),
+      ...(this.sceneCodes ? { sceneCode: { in: this.sceneCodes.filter(scene => input.sceneCode === undefined || scene === input.sceneCode) } }
+        : input.sceneCode ? { sceneCode: input.sceneCode } : {}) };
     // Apply the same server-side subset to the page, lookahead and anchor. Per-task authorization still runs.
     const actionPolicies: Prisma.AiTaskWhereInput['actionPolicies'] = {
       ...(permission && { some: { operation: 'read_metadata', requiredPermissions: { array_contains: [permission] } } }),
       none: { operation: 'read_metadata', expiresAt: { lte: readStarted } }
     };
     const binding = requestFingerprint([roots ? 'owner-collaboration-list' : 'owner-task-list', access.bindingKey, filterHash,
-      ...(permission ? [permission] : [])]);
-    if ((roots || permission) && cursor && !cursor.binding) throw new AiTaskRepositoryError('AI_INVALID_INPUT');
+      ...(permission ? [permission] : []),
+      ...(this.sceneCodes || this.excludeCollaborationChildren ? ['host-task-subset-v1',
+        { sceneCodes: this.sceneCodes ?? null, excludeCollaborationChildren: this.excludeCollaborationChildren }] : [])]);
+    if ((roots || permission || this.sceneCodes || this.excludeCollaborationChildren) && cursor && !cursor.binding)
+      throw new AiTaskRepositoryError('AI_INVALID_INPUT');
     if (cursor?.binding !== undefined && cursor.binding !== binding)
       throw new AiTaskRepositoryError('AI_INVALID_INPUT');
     const authorizeMetadata = async (id: string) => {
@@ -179,8 +207,7 @@ export class AiTaskListRepository {
       ...(input.status ? { status: input.status.toUpperCase() as Prisma.AiTaskWhereInput['status'] } : {}),
       ...(input.statuses ? { status: { in: input.statuses.map(value => value.toUpperCase()) as import('@prisma/client').AiTaskStatus[] } } : {}),
       ...(input.taskIds ? { id: { in: input.taskIds } } : {}),
-      ...(input.sceneCode ? { sceneCode: input.sceneCode } : {}),
-      ...(input.query ? { AND: [{ OR: [{ id: { contains: input.query } }, { sceneCode: { contains: input.query } },
+      ...(input.query ? { AND: [...childSelection, { OR: [{ id: { contains: input.query } }, { sceneCode: { contains: input.query } },
         ...(input.searchSceneCodes ? [{ sceneCode: { in: input.searchSceneCodes } }] : [])] }] } : {}),
       ...(input.createdFrom || input.createdBefore ? { createdAt: {
         ...(input.createdFrom ? { gte: new Date(input.createdFrom) } : {}),
