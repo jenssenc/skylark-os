@@ -1,5 +1,5 @@
 /** 独立 Supervisor 的原号受理及单次交接。沿原派发存储留存签名意图并持有目标锁，
- * 只在目标原发布临界区交接首次受理；实际切换、批准和观察仍归受管目标，不运行主机命令或迁移。 */
+ * 受管进程完整等待原发布，提交通道可先取得已落盘的受理应答；实际切换、批准和观察仍归原目标。 */
 import { createPublicKey, verify } from "node:crypto";
 import { closeSync, fsyncSync, fstatSync, linkSync, lstatSync, openSync, unlinkSync, writeFileSync, type Stats } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
@@ -10,10 +10,23 @@ import { requestFingerprint } from "@rental-os/platform-contracts/request-finger
 import { readCorePackageOrdinaryFile } from "../core-package-preflight/archive-source";
 import { CorePackageDeploymentOperationSchema, type CorePackageDeploymentOperation } from "./deployment-ports";
 import { createCorePackagePreparationFileStore } from "./file-store";
-import { CorePackageSignedDeploymentIntentSchema, CorePackageSignedDeploymentObservationSchema,
-  type CorePackageSignedDeploymentIntent, type CorePackageTrustedDeploymentPorts } from "./trusted-deployment";
+import { CorePackageSignedDeploymentIntentSchema, CorePackageSignedDeploymentObservationSchema, CorePackageDeploymentTargetAcceptanceSchema,
+  type CorePackageDeploymentTargetAcceptance, type CorePackageSignedDeploymentIntent, type CorePackageTrustedDeploymentPorts } from "./trusted-deployment";
+
+export { CorePackageDeploymentTargetAcceptanceSchema, type CorePackageDeploymentTargetAcceptance } from "./trusted-deployment";
 
 type Target = CorePackageTrustedDeploymentPorts["target"];
+/** 由受管进程静态接入的可信单次提交通道，不从 Web 参数构造，也不随 Web 断线取消办理。
+ * acknowledge 只做有界的本地应答写入，不等待远端确认、发布或健康观察；丢应答后只读原号。
+ * 受管进程须 await receive，通道须保持该次 work 的生命周期，不扫描原件或重试投递。 */
+export interface CorePackageDeploymentTargetSubmission {
+  readonly targetId: string;
+  withRequest<T>(work: (request: {
+    readonly intent: CorePackageSignedDeploymentIntent;
+    acknowledge(acceptance: CorePackageDeploymentTargetAcceptance): Promise<void>;
+  }) => Promise<T>): Promise<T>;
+}
+
 export interface CorePackageDeploymentTargetAuthority {
   /** 目标沿原身份、软件许可、维护批准及部署状态核权并持有原围栏。
    * accept 须核原批准/候选/目标、当前许可与制品；read_original 仅核独立当前读权。
@@ -25,6 +38,8 @@ export interface CorePackageDeploymentTargetAuthority {
     work: (revalidate: () => Promise<void>) => Promise<T>): Promise<T>;
 }
 export type CorePackageDeploymentTarget = Target & {
+  /** 独立受管端的单次请求处理；应答后仍 await 原发布、末次复权与善后，不交回 Web 执行。 */
+  receive(submission: CorePackageDeploymentTargetSubmission): Promise<void>;
   /** 只供受管目标显式核原号并善后，不执行或重发发布。读端与重放 accept 不调用。 */
   finalizeOriginal(operation: CorePackageDeploymentOperation): Promise<Awaited<ReturnType<Target["readOriginal"]>>>;
 };
@@ -268,69 +283,109 @@ export function createCorePackageDeploymentTarget(input: {
       } finally { active = false; }
     });
   };
-  const target: CorePackageDeploymentTarget = {
-    async accept(value) {
-      const saved = intent(value), { operation } = saved.payload;
-      const prior = await accepted(operation);
-      if (prior) {
-        if (!isDeepStrictEqual(prior, saved)) throw conflict();
-        // 同号已受理只核原结果，不续签、不重取新办权；原意图到期不抹去原号。
-        return underAccess(operation, "read_original", async () => {
-          if (!isDeepStrictEqual(await accepted(operation), saved)) throw conflict();
-        });
-      }
-      if (!observe || !exclusive || lifecycleId !== targetId) throw unavailable();
-      let lock: ReturnType<typeof lockTarget> | undefined, handedOff = false;
-      try {
-        await underAccess(operation, "accept", async revalidate => {
-          lock = lockTarget(operation);
-          let active = true, entered = false, completed = false;
-          try { await exclusive(structuredClone(operation), async participant => {
-            if (!active || entered) throw conflict();
-            entered = true;
-            if (participant?.targetId !== targetId || typeof participant.readCurrent !== "function"
-              || typeof participant.publish !== "function") throw unavailable();
-            const readCurrent = participant.readCurrent.bind(participant), publish = participant.publish.bind(participant);
-            let live = true, switchRequested = false, switchChecked = false;
-            const check = async () => {
-              if (!active || !live) throw conflict();
-              lock!.check();
-              await revalidate();
-              const baseline = await readCurrent();
-              if (baseline?.targetId !== targetId || baseline.unsettledChange !== false
-                || CoreArtifactHashSchema.parse(baseline.lockSha256) !== saved.payload.baseLockSha256
-                || !isDeepStrictEqual(CoreDeploymentLockSchema.parse(baseline.lock), saved.payload.baseLock)) throw conflict();
-              candidate(saved);
-              await revalidate();
-              if (!active || !live) throw conflict();
-              lock!.check();
-              current(saved.payload.checkedAt, saved.payload.validUntil);
-              current(saved.payload.issuedAt, saved.payload.validUntil);
-            };
-            try {
-              await check();
-              if (!persist(saved) || !isDeepStrictEqual(await accepted(operation), saved)) throw conflict();
-              await check();
-              // 一旦交给原发布器，即使抛错也不能证明未切换；保留原号和目标锁，只能核原观察。
+  const accept = async (value: CorePackageSignedDeploymentIntent,
+    acknowledge?: (saved: CorePackageSignedDeploymentIntent) => Promise<void>) => {
+    const saved = intent(value), { operation } = saved.payload;
+    const prior = await accepted(operation);
+    if (prior) {
+      if (!isDeepStrictEqual(prior, saved)) throw conflict();
+      // 同号已受理只核原结果，不续签、不重取新办权；原意图到期不抹去原号。
+      return underAccess(operation, "read_original", async () => {
+        if (!isDeepStrictEqual(await accepted(operation), saved)) throw conflict();
+        await acknowledge?.(saved);
+      });
+    }
+    if (!observe || !exclusive || lifecycleId !== targetId) throw unavailable();
+    let lock: ReturnType<typeof lockTarget> | undefined, handedOff = false;
+    try {
+      await underAccess(operation, "accept", async revalidate => {
+        lock = lockTarget(operation);
+        let active = true, entered = false, completed = false;
+        try { await exclusive(structuredClone(operation), async participant => {
+          if (!active || entered) throw conflict();
+          entered = true;
+          if (participant?.targetId !== targetId || typeof participant.readCurrent !== "function"
+            || typeof participant.publish !== "function") throw unavailable();
+          const readCurrent = participant.readCurrent.bind(participant), publish = participant.publish.bind(participant);
+          let live = true, switchRequested = false, switchChecked = false;
+          const check = async () => {
+            if (!active || !live) throw conflict();
+            lock!.check();
+            await revalidate();
+            const baseline = await readCurrent();
+            if (baseline?.targetId !== targetId || baseline.unsettledChange !== false
+              || CoreArtifactHashSchema.parse(baseline.lockSha256) !== saved.payload.baseLockSha256
+              || !isDeepStrictEqual(CoreDeploymentLockSchema.parse(baseline.lock), saved.payload.baseLock)) throw conflict();
+            candidate(saved);
+            await revalidate();
+            if (!active || !live) throw conflict();
+            lock!.check();
+            current(saved.payload.checkedAt, saved.payload.validUntil);
+            current(saved.payload.issuedAt, saved.payload.validUntil);
+          };
+          try {
+            await check();
+            if (!persist(saved) || !isDeepStrictEqual(await accepted(operation), saved)) throw conflict();
+            await check();
+            if (acknowledge) {
+              // 应答可能已送达，即使通道随后失联也不能放弃原号、释放目标锁或补办。
               handedOff = true;
-              await publish(structuredClone(saved), async () => {
-                if (switchRequested) throw conflict();
-                switchRequested = true;
-                await check();
-                switchChecked = true;
-              });
-              if (!switchChecked || !active || !live) throw conflict();
-              lock!.check();
-              if (!isDeepStrictEqual(await accepted(operation), saved)) throw conflict();
-              completed = true;
-            } finally { live = false; }
-          }); } finally { active = false; }
-          if (!completed) throw unavailable();
+              await acknowledge(saved);
+              // 通道写入不延长原许可或窗口；发布仍只采信目标此刻的独立复核。
+              await check();
+            }
+            // 一旦交给原发布器，即使抛错也不能证明未切换；保留原号和目标锁，只能核原观察。
+            handedOff = true;
+            await publish(structuredClone(saved), async () => {
+              if (switchRequested) throw conflict();
+              switchRequested = true;
+              await check();
+              switchChecked = true;
+            });
+            if (!switchChecked || !active || !live) throw conflict();
+            lock!.check();
+            if (!isDeepStrictEqual(await accepted(operation), saved)) throw conflict();
+            completed = true;
+          } finally { live = false; }
+        }); } finally { active = false; }
+        if (!completed) throw unavailable();
+      });
+      // 只有显式恢复权、原目标临界区和新鲜终态能善后；缺权或未决仍保留原锁。
+      if (recoveryAccess) await finalizeOriginal(structuredClone(operation));
+    } finally { if (lock && !handedOff) lock.release(); }
+  };
+  const receive: CorePackageDeploymentTarget["receive"] = async submission => {
+    if (submission?.targetId !== targetId || typeof submission.withRequest !== "function") throw unavailable();
+    const withRequest = submission.withRequest.bind(submission);
+    let open = true, entered = false, channelFailed = false, acknowledgementFailed = false;
+    let completion: Promise<{ ok: true } | { ok: false; error: unknown }> | undefined;
+    try {
+      await withRequest(request => {
+        if (!open || entered) throw conflict();
+        entered = true;
+        if (typeof request?.acknowledge !== "function") throw unavailable();
+        const reply = request.acknowledge.bind(request);
+        const work = accept(request.intent, async saved => {
+          const receipt = CorePackageDeploymentTargetAcceptanceSchema.parse({ format: "core-deployment-accepted-1",
+            targetId, operation: saved.payload.operation, intentSha256: requestFingerprint(saved) });
+          freezeIntent(receipt);
+          try { await reply(receipt); }
+          catch { acknowledgementFailed = true; }
         });
-        // 只有显式恢复权、原目标临界区和新鲜终态能善后；缺权或未决仍保留原锁。
-        if (recoveryAccess) await finalizeOriginal(structuredClone(operation));
-      } finally { if (lock && !handedOff) lock.release(); }
-    },
+        // 即使通道先结束，受管端仍持有并等待同一次原发布，不留下悬空办理或按原件补派。
+        completion = work.then(() => ({ ok: true as const }), error => ({ ok: false as const, error }));
+        return work;
+      });
+    } catch { channelFailed = true; }
+    finally { open = false; }
+    if (!completion) throw unavailable();
+    const result = await completion;
+    if (!result.ok) throw result.error;
+    if (channelFailed || acknowledgementFailed) throw unavailable();
+  };
+  const target: CorePackageDeploymentTarget = {
+    accept: value => accept(value),
+    receive,
     readOriginal,
     finalizeOriginal
   };
