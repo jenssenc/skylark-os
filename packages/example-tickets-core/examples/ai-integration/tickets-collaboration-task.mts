@@ -25,13 +25,16 @@ const changed = () => new TicketsAiSceneError('basis_changed', 'AI_REVISION_CONF
 const unavailable = () => new TicketsAiSceneError('original_evidence_unavailable');
 const nodeDispatch = aiCollaborationWorkerWakeup.omit({ scopeId: true, tenantId: true, taskId: true, dispatchKey: true, expectedFence: true });
 type NodeDispatch = ReturnType<typeof nodeDispatch.parse>;
+export type TicketsCollaborationWakeup = ReturnType<typeof aiCollaborationWorkerWakeup.parse>;
 
 /** 安装引用只由宿主原 catalogue 提供。每个请求另绑定签名身份和当前成员；
  * 停新后的 original 不读取新配置，不重新准备输入或创建 Task。 */
 export async function bindTicketsReadCollaborationTask(input: { database: PrismaClient; scene: TicketsAiAuthority;
   installation: TicketsReadCollaborationInstallation; auth: SceneInput['auth']; principals: SceneInput['principals'];
   readCollaborationMemberOn: SceneInput['readCollaborationMemberOn']; assertDataAvailable: SceneInput['assertDataAvailable'];
-  request: Parameters<ReturnType<typeof createPublicTenantTaskAuthority>['bind']>[0]; signal: AbortSignal }) {
+  request: Parameters<ReturnType<typeof createPublicTenantTaskAuthority>['bind']>[0]; signal: AbortSignal;
+  /** 仅转交本次原登记成功的服务端 wakeup；不是 HTTP 参数或重试口。 */
+  onWakeup?: (wakeup: TicketsCollaborationWakeup) => void }) {
   const { database: db, scene, installation: { binding } } = input;
   const transactions = createAiTaskTransactionBoundary<Tx>();
   const transaction = <T,>(consume: (tx: Tx) => Promise<T>) => db.$transaction(consume, TICKETS_AI_TRANSACTION);
@@ -120,57 +123,57 @@ export async function bindTicketsReadCollaborationTask(input: { database: Prisma
     await transaction(async tx => { const context = await bound.principalOn(tx); await originalReadOn(tx, context, await sourceOn(tx, context, original.row.id)); });
     bound.assertCurrent(); scene.active(); return result;
   }
-  return Object.freeze({ contract, bound, tasks, collaboration,
-    /** 仅供宿主原调度参加者。没有 HTTP 创建子任务入口，没有第二份原请求或执行账。
-     * 创建、动作政策、Run 和原派发由公共 Task 的同一个 Native 提交。重放只观察原号。 */
-    async registerNode(value: unknown) {
-      const command = nodeDispatch.parse(value);
-      const before = await transaction(async tx => {
-        const context = await bound.principalOn(tx), history = await historyOn(tx, context, command.collaborationId);
-        await originalReadOn(tx, context, history); return history;
-      });
-      const node = before.plan.nodes.find(item => item.nodeId === command.nodeId);
-      if (!node) throw denied();
-      const observeDispatch = async () => transaction(async tx => {
-        const context = await bound.principalOn(tx), history = await historyOn(tx, context, command.collaborationId);
-        await originalReadOn(tx, context, history);
-        const dispatch = history.dispatches.find(item => item.nodeId === node.nodeId);
-        if (!dispatch || dispatch.dispatchKey !== node.dispatchKey) throw unavailable();
-        const participant = await taskOn(tx, context, dispatch.taskId);
-        await originalReadOn(tx, context, participant);
-        return { history, dispatch };
-      });
-      const previous = before.dispatches.find(item => item.nodeId === node.nodeId);
-      if (previous) {
-        const original = await observeDispatch();
-        return { state: 'observed' as const, taskId: original.dispatch.taskId, wakeup: null, retryable: false as const };
+  /** 仅供宿主原调度参加者。没有 HTTP 创建子任务入口，没有第二份原请求或执行账。
+   * 创建、动作政策、Run 和原派发由公共 Task 的同一个 Native 提交。重放只观察原号。 */
+  async function registerNode(value: unknown) {
+    const command = nodeDispatch.parse(value);
+    const before = await transaction(async tx => {
+      const context = await bound.principalOn(tx), history = await historyOn(tx, context, command.collaborationId);
+      await originalReadOn(tx, context, history); return history;
+    });
+    const node = before.plan.nodes.find(item => item.nodeId === command.nodeId);
+    if (!node) throw denied();
+    const observeDispatch = async () => transaction(async tx => {
+      const context = await bound.principalOn(tx), history = await historyOn(tx, context, command.collaborationId);
+      await originalReadOn(tx, context, history);
+      const dispatch = history.dispatches.find(item => item.nodeId === node.nodeId);
+      if (!dispatch || dispatch.dispatchKey !== node.dispatchKey) throw unavailable();
+      const participant = await taskOn(tx, context, dispatch.taskId);
+      await originalReadOn(tx, context, participant);
+      return { history, dispatch };
+    });
+    const previous = before.dispatches.find(item => item.nodeId === node.nodeId);
+    if (previous) {
+      const original = await observeDispatch();
+      return { state: 'observed' as const, taskId: original.dispatch.taskId, wakeup: null, retryable: false as const };
+    }
+    if (before.root.revision !== command.expectedRevision || before.root.planRevision !== command.planRevision) throw changed();
+    try {
+      let replayed: boolean;
+      if (node.nodeId === 'coordinator:1') {
+        const registered = await transactions.withAiTaskTransactionAuthority(bound.transaction, () => transaction(tx =>
+          transactions.withAiTaskTransaction(tx, { kind: 'task_control', taskId: before.root.rootTaskId }, () =>
+            collaboration.registerDispatchOn(tx, { ...command, taskId: before.root.rootTaskId }))));
+        replayed = registered.replayed;
+      } else {
+        const inputRef = ticketsCollaborationNodeInputRef(before.root.rootTaskId, node.nodeId);
+        const registered = await tasksFor(command).create(bound.transaction, { inputRef, sceneCode: identity.id, creationKey: node.taskKey });
+        replayed = registered.replayed;
       }
-      if (before.root.revision !== command.expectedRevision || before.root.planRevision !== command.planRevision) throw changed();
-      try {
-        let replayed: boolean;
-        if (node.nodeId === 'coordinator:1') {
-          const registered = await transactions.withAiTaskTransactionAuthority(bound.transaction, () => transaction(tx =>
-            transactions.withAiTaskTransaction(tx, { kind: 'task_control', taskId: before.root.rootTaskId }, () =>
-              collaboration.registerDispatchOn(tx, { ...command, taskId: before.root.rootTaskId }))));
-          replayed = registered.replayed;
-        } else {
-          const inputRef = ticketsCollaborationNodeInputRef(before.root.rootTaskId, node.nodeId);
-          const registered = await tasksFor(command).create(bound.transaction, { inputRef, sceneCode: identity.id, creationKey: node.taskKey });
-          replayed = registered.replayed;
-        }
-        const { history, dispatch } = await observeDispatch();
-        // 原应答重放、竞争后的旧号或已经换过租约都不能产生第二次自动执行。
-        if (replayed || dispatch.fence !== 1n || dispatch.holderId !== command.holderId
-          || history.root.revision !== command.expectedRevision + 1 || history.root.planRevision !== command.planRevision
-          || dispatch.planRevision !== command.planRevision || dispatch.leaseExpiresAt <= scene.clock()
-          || dispatch.leaseExpiresAt.getTime() > command.leaseExpiresAt.getTime())
-          return { state: 'observed' as const, taskId: dispatch.taskId, wakeup: null, retryable: false as const };
-        return { state: 'registered' as const, taskId: dispatch.taskId, retryable: false as const,
-          wakeup: aiCollaborationWorkerWakeup.parse({ ...command, scopeId: history.who.scopeId, tenantId: history.who.principal.tenantId,
-            taskId: dispatch.taskId, dispatchKey: dispatch.dispatchKey, expectedRevision: history.root.revision,
-            planRevision: history.root.planRevision, expectedFence: String(dispatch.fence), leaseExpiresAt: dispatch.leaseExpiresAt }) };
-      } catch (error) { throw new TicketsAiUnknownError('registration', error); }
-    },
+      const { history, dispatch } = await observeDispatch();
+      // 原应答重放、竞争后的旧号或已经换过租约都不能产生第二次自动执行。
+      if (replayed || dispatch.fence !== 1n || dispatch.holderId !== command.holderId
+        || history.root.revision !== command.expectedRevision + 1 || history.root.planRevision !== command.planRevision
+        || dispatch.planRevision !== command.planRevision || dispatch.leaseExpiresAt <= scene.clock()
+        || dispatch.leaseExpiresAt.getTime() > command.leaseExpiresAt.getTime())
+        return { state: 'observed' as const, taskId: dispatch.taskId, wakeup: null, retryable: false as const };
+      return { state: 'registered' as const, taskId: dispatch.taskId, retryable: false as const,
+        wakeup: aiCollaborationWorkerWakeup.parse({ ...command, scopeId: history.who.scopeId, tenantId: history.who.principal.tenantId,
+          taskId: dispatch.taskId, dispatchKey: dispatch.dispatchKey, expectedRevision: history.root.revision,
+          planRevision: history.root.planRevision, expectedFence: String(dispatch.fence), leaseExpiresAt: dispatch.leaseExpiresAt }) };
+    } catch (error) { throw new TicketsAiUnknownError('registration', error); }
+  }
+  return Object.freeze({ contract, bound, tasks, collaboration, registerNode,
     /** 公共原列表、事件投递的动作参加者；不复用 start/C05 的输入断言。 */
     async readAction(taskId: string, operation: typeof operations[number], expected?: { taskId: string; revision: number; status: string }) {
       if (operation !== 'read_metadata' && operation !== 'read_step_terminal' && operation !== 'read_events') throw denied();
@@ -277,8 +280,30 @@ export async function bindTicketsReadCollaborationTask(input: { database: Prisma
           await currentOn(tx, context, original); preparedHere = true; callbackCompleted = true; return original;
         });
         // 已有原号只查回。先前可能在输入保存或 Task 创建之后丢应答，不自动重发。
-        if (preparedHere) await tasks.create(bound.transaction, locator(original));
-        return await observe(command.operationId);
+        const created = preparedHere ? await tasks.create(bound.transaction, locator(original)) : null;
+        const observed = await observe(command.operationId);
+        // 只有本次确定新建的根才可交首岗。旧回执、丢应答和查回均不补派。
+        if (created && !created.replayed && input.onWakeup && observed.state === 'observed') {
+          const first = await transaction(async tx => {
+            const context = await bound.principalOn(tx), history = await historyOn(tx, context, created.taskId);
+            await currentOn(tx, context, history);
+            const candidates = history.plan.nodes.filter(node => node.role === 'receipt' && node.dependsOn.length === 0
+              && node.nodeId !== 'coordinator:1');
+            if (history.root.rootTaskId !== created.taskId || history.task.id !== created.taskId
+              || history.task.status !== 'QUEUED' || history.dispatches.length !== 0 || candidates.length !== 1) throw changed();
+            const runs = await tx.aiRun.findMany({ where: { scopeId: history.who.scopeId, taskId: created.taskId }, take: 2 });
+            if (runs.length !== 1 || runs[0].id !== created.runId || runs[0].status !== 'QUEUED' || runs[0].sequence !== 1
+              || runs[0].fencingToken.toFixed(0) !== '0' || runs[0].leaseOwnerId !== null || runs[0].leaseExpiresAt !== null
+              || runs[0].inputReceiptId || runs[0].resourceOriginRunId) throw changed();
+            const leaseExpiresAt = new Date(Math.min(scene.clock().getTime() + 30_000, history.row.expiresAt.getTime(), history.root.expiresAt.getTime()));
+            if (leaseExpiresAt.getTime() - scene.clock().getTime() < 1000) throw unavailable();
+            return { collaborationId: history.root.id, expectedRevision: history.root.revision, planRevision: history.root.planRevision,
+              nodeId: candidates[0].nodeId, holderId: 'tickets-collaboration:' + randomUUID(), leaseExpiresAt };
+          });
+          const registered = await registerNode(first);
+          if (registered.wakeup) input.onWakeup(registered.wakeup);
+        }
+        return observed;
       } catch (error) { if (callbackCompleted) throw new TicketsAiUnknownError(undefined, error); throw error; }
     },
     original(value: unknown) { return observe(contract.inputs.original.parse(value).operationId); },
