@@ -265,10 +265,12 @@ export async function bindTicketsReadCollaborationTask(input: { database: Prisma
           node.id === 'ticket' ? 'readTicket' : 'readReceipt')); }
         catch { node.result.output = null; }
       }
-      await snapshot();
-      return contract.task.responses.result.parse({ kind: 'read_collaboration', task: rootMetadata, collaborationId: after.root.id,
-        collaborationRevision: after.root.revision, planRevision: after.plan.revision, template: binding.reference,
-        source: after.payload.command.source, nodes, retryable: false, executionGranted: false });
+      const final = await snapshot();
+      // 岗位元数据和对象复权仍会等待；末次原件变化时，不能交付先前的完成投影。
+      if (hash(evidence(after)) !== hash(evidence(final)) || final.task.revision !== rootMetadata.revision) throw changed();
+      return contract.task.responses.result.parse({ kind: 'read_collaboration', task: rootMetadata, collaborationId: final.root.id,
+        collaborationRevision: final.root.revision, planRevision: final.plan.revision, template: binding.reference,
+        source: final.payload.command.source, nodes, retryable: false, executionGranted: false });
     },
     async create(value: unknown) {
       const command = contract.inputs.create.parse(value);
