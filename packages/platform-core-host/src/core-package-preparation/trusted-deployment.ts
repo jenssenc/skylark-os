@@ -44,6 +44,13 @@ export const CorePackageSignedDeploymentObservationSchema = signed(z.object({ ..
 }).strict());
 export type CorePackageSignedDeploymentObservation = z.infer<typeof CorePackageSignedDeploymentObservationSchema>;
 
+/** 可信通道只据此确认同一意图已持久受理，不能据此推导发布或切换结果。 */
+export const CorePackageDeploymentTargetAcceptanceSchema = z.object({
+  format: z.literal("core-deployment-accepted-1"), targetId: reference,
+  operation: CorePackageDeploymentOperationSchema, intentSha256: CoreArtifactHashSchema
+}).strict();
+export type CorePackageDeploymentTargetAcceptance = z.infer<typeof CorePackageDeploymentTargetAcceptanceSchema>;
+
 export interface CorePackageTrustedDeploymentPorts {
   readonly targetId: string;
   /** 运维固定的 Ed25519 SPKI DER 公钥，签发与目标观察使用不同信任根。 */
@@ -60,7 +67,9 @@ export interface CorePackageTrustedDeploymentPorts {
     issue(payload: z.infer<typeof CorePackageDeploymentIntentPayloadSchema>): Promise<CorePackageSignedDeploymentIntent>;
   };
   readonly target: {
-    /** 只受理配置内目标的原号。持久受理、互斥、切换前复权与唯一执行归目标原通道。 */
+    /** 隔离通道可在签发前核配置及处理器可用；就绪不是许可，也不影响独立原读。 */
+    assertSubmissionAvailable?(): Promise<void>;
+    /** Web 只等配置内目标同号持久受理应答，发布、互斥及切换前复权由独立进程完整等待。 */
     accept(intent: CorePackageSignedDeploymentIntent): Promise<void>;
     /** 当前获权管理人只查该原操作；不得借查询重发或续签意图。 */
     readOriginal(operation: CorePackageDeploymentOperation): Promise<CorePackageSignedDeploymentObservation>;
@@ -82,6 +91,8 @@ export function createTrustedCorePackageDeploymentExecutor(ports: CorePackageTru
   const authorize = typeof ports.authority?.authorizeIn === "function" ? ports.authority.authorizeIn.bind(ports.authority) : undefined,
     revalidate = typeof ports.authority?.revalidateIn === "function" ? ports.authority.revalidateIn.bind(ports.authority) : undefined,
     issue = typeof ports.signer?.issue === "function" ? ports.signer.issue.bind(ports.signer) : undefined,
+    submissionAvailable = typeof ports.target?.assertSubmissionAvailable === "function"
+      ? ports.target.assertSubmissionAvailable.bind(ports.target) : undefined,
     accept = typeof ports.target?.accept === "function" ? ports.target.accept.bind(ports.target) : undefined,
     read = typeof ports.target?.readOriginal === "function" ? ports.target.readOriginal.bind(ports.target) : undefined;
   const requireKeys = () => {
@@ -107,6 +118,7 @@ export function createTrustedCorePackageDeploymentExecutor(ports: CorePackageTru
       if (!authorize || !revalidate || !issue || !accept || !read)
         throw new CoreAccessError("core_unavailable", "新部署缺少原权威、签发或独立结果读取");
       requireKeys();
+      await submissionAvailable?.();
       const op = CorePackageDeploymentOperationSchema.parse(operation), candidate = CorePackagePreparationRecordSchema.parse(record);
       if (!transaction || "$transaction" in transaction || op.executorId !== targetId || candidate.sha256 !== op.sha256
         || candidate.sha256 !== requestFingerprint(candidate.plan) || !review || review.status !== "checked"
@@ -132,6 +144,7 @@ export function createTrustedCorePackageDeploymentExecutor(ports: CorePackageTru
         throw new CoreAccessError("denied", "新部署缺少当前首次回调的原授权依据");
       time(grant.decision.checkedAt, grant.decision.validUntil);
       if (!revalidate || !issue || !accept) throw new CoreAccessError("core_unavailable", "原部署提交端口不可用");
+      await submissionAvailable?.();
       await revalidate(grant.transaction, structuredClone(grant.decision));
       const payload = CorePackageDeploymentIntentPayloadSchema.parse({ ...grant.decision, format: "core-deployment-intent-1", issuedAt: new Date(now()).toISOString() });
       // 异步复权可能跨过原窗口；必须在调用签发方前再次同步验时。
