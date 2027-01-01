@@ -17,7 +17,10 @@ import { identifyAiCollaborationCreation, prepareAiCollaborationPlan,
   aiCollaborationCreationFingerprint, verifyAiCollaborationRootTask, aiCollaborationTemplateIdentity,
   assertAiCollaborationTemplate, type AiCollaborationBinding, type AiInstalledCollaborationPlan } from './collaboration-plan';
 import { registerCollaborationAccount } from './collaboration-sources';
-import { isAiCollaborationAssignee, type AiCollaborationAssignees } from './collaboration-policy';
+import { isAiCollaborationAssignee, readAiCollaborationPolicySnapshot, type AiCollaborationAssignees } from './collaboration-policy';
+import { readOriginalTaskResourceUsageOn } from './collaboration-resource-budget';
+import { readOriginalCollaborationTaskModelUsageOn } from './collaboration-model-budget';
+import { aiTaskHasUnresolvedEffects } from './runtime/task-unresolved-effects';
 import { aiCollaborationWorkerWakeup, bindPublicAiCollaborationDispatchAuthority, matchesAiCollaborationGrant,
   createInstalledAiCollaborationPersistence, createPublicAiCollaborationPersistence } from './collaboration-persistence';
 import { aiTaskAssignmentCreationKey, aiTaskCreationEvidenceSelect, aiTaskOriginalCreationFingerprint } from './runtime/task-creation-persistence.repository';
@@ -456,6 +459,8 @@ type WorkerClaim = Awaited<ReturnType<ReturnType<typeof createPublicAiCollaborat
 type ExecutionPlanReader = ReturnType<typeof createPublicAiCollaborationPersistence>['resolveExecutionPlanOn'];
 type WorkerPlanReader = ExecutionPlanReader extends (tx: Tx, claim: object, ...args: infer Args) => infer Result
   ? (tx: Tx, ...args: Args) => Result : never;
+type WorkerSettlement = Readonly<{ scopeId: string; collaborationId: string; nodeId: string; taskId: string;
+  runId: string; modelCalls: number; fingerprint: string }>;
 
 export function createPublicAiCollaborationWorker(input: WorkerInput & Pick<
   Parameters<typeof createPublicAiCollaborationPersistence>[0], 'assertNodeInput'>) {
@@ -472,7 +477,7 @@ export function createInstalledAiCollaborationWorker(input: WorkerBaseInput & Pi
   Parameters<typeof createInstalledAiCollaborationPersistence>[0], 'binding'> & (InstalledWorkerScope | {
   /** Rebind Core sources and all their guards together, never retain a
    * foreground request or share mutable account state between wakeups. */
-  bindSources(authority: Readonly<Pick<PublicAccountTaskAuthority, 'principalOn'>>): InstalledWorkerScope;
+  bindSources(authority: Readonly<Pick<Awaited<ReturnType<ReturnType<typeof createPublicTenantTaskAuthority>['bind']>>, 'principalOn'>>): InstalledWorkerScope;
 })) {
   const { db, transactions, assertDataAvailable, binding } = input;
   if (!binding || ('bindSources' in input ? typeof input.bindSources !== 'function'
@@ -499,13 +504,14 @@ type WorkerScope = Readonly<WorkerGuards & { collaboration:
     & { sources?: SourceChecks }; installedControl?: InstalledRootControl }>;
 type InstalledRootControl = Pick<ReturnType<typeof createInstalledAiCollaborationPersistence>, 'replacePlan' | 'registerDispatchOn'>;
 function collaborationWorker(input: WorkerBaseInput, binding: AiCollaborationBinding | undefined,
-  bindScope: (authority: Parameters<typeof createPublicAiCollaborationPersistence>[0]['authority']) => WorkerScope) {
+  bindScope: (authority: Awaited<ReturnType<ReturnType<typeof createPublicTenantTaskAuthority>['bind']>>) => WorkerScope) {
   const template = aiCollaborationTemplateIdentity(binding);
   const { db, transactions, assertDataAvailable, entryPermission } = input;
   if (!isStrictAiTaskTransactionBoundary(transactions) || typeof db?.$transaction !== 'function'
     || [assertDataAvailable, entryPermission].some(port => typeof port !== 'function'))
     throw unavailable();
   const lockSession = PlatformIdentityRepository.bindOriginalOperatorSession(input.identity, originalAiBodyStorageDatabase(db));
+  const continueSession = PlatformIdentityRepository.bindOriginalOperatorContinuation(input.identity, originalAiBodyStorageDatabase(db));
   const options = { isolationLevel: 'Serializable', maxWait: 2500, timeout: 5000 } as const;
   // A completed callback is only an in-process locator for independent root
   // control. It is not transferable to a second wakeup or an original replay.
@@ -532,6 +538,29 @@ function collaborationWorker(input: WorkerBaseInput, binding: AiCollaborationBin
       grantId: grant.id, expiresAt: grant.expiresAt.getTime(), fingerprint: grant.fingerprint };
   }
 
+  // Caller holds this wakeup's original account/dispatch lock. This finite
+  // projection is read-only, cannot select another Task and creates no ledger.
+  async function settlementOn(tx: Tx, job: WorkerWakeup): Promise<WorkerSettlement> {
+    const { scopeId, collaborationId, nodeId, taskId, tenantId } = job;
+    const root = await tx.aiCollaboration.findUnique({ where: { scopeId_id: { scopeId, id: collaborationId } } });
+    const task = await tx.aiTask.findUnique({ where: { scopeId_id: { scopeId, id: taskId } } });
+    const run = await tx.aiRun.findFirst({ where: { scopeId, taskId }, orderBy: { sequence: 'desc' } });
+    if (!binding || !root || !task || !run || task.status !== 'SUCCEEDED' || task.cancelRequestedAt
+      || task.ownerKind !== 'USER' || task.ownerId !== root.ownerId || task.archivedAt || task.audience !== 'OPERATOR'
+      || run.status !== 'SUCCEEDED' || run.actorKind !== 'USER' || run.actorId !== root.ownerId || !run.endedAt
+      || run.leaseOwnerId !== null || run.leaseExpiresAt !== null) throw unavailable();
+    if (await aiTaskHasUnresolvedEffects(tx, scopeId, taskId, { kind: 'TENANT', tenantId, workspaceId: null })) throw unavailable();
+    const resources = await readOriginalTaskResourceUsageOn(tx, { scopeId, taskId, runId: run.id });
+    if (!resources || resources.some(row => row.reserved !== 0 || row.pending !== 0)
+      || !resources.some(row => row.resource === 'steps' && row.consumed > 0)) throw unavailable();
+    const policy = readAiCollaborationPolicySnapshot(root);
+    const models = await readOriginalCollaborationTaskModelUsageOn(tx, root, taskId, tenantId, policy.model);
+    if (!models?.settled) throw unavailable();
+    return Object.freeze({ scopeId, collaborationId, nodeId, taskId, runId: run.id, modelCalls: models.calls,
+      fingerprint: requestFingerprint({ scopeId, collaborationId, nodeId, taskId, runId: run.id,
+        taskRevision: task.revision, runRevision: run.revision, resources, models: models.fingerprint }) });
+  }
+
   return Object.freeze({ async run<T>(value: WorkerWakeup, consume: (work: Readonly<{
     claim: WorkerClaim; transaction: AiTaskTransactionAuthority<Tx>;
     resolveExecutionPlanOn: WorkerPlanReader;
@@ -542,6 +571,7 @@ function collaborationWorker(input: WorkerBaseInput, binding: AiCollaborationBin
     measuredEffects(): ReturnType<PublicAccountTaskAuthority['measuredEffects']>;
     actions: { resolve(taskId: string, operation: Action): Promise<AiExecutionContext> };
     actionOn(tx: Tx, operation: Action): Promise<AiExecutionContext>;
+    readSettlementOn(tx: Tx): Promise<WorkerSettlement>;
   }>) => Promise<T>, signal?: AbortSignal) {
     const parsed = aiCollaborationWorkerWakeup.safeParse(value);
     if (!parsed.success || typeof consume !== 'function' || signal?.aborted) throw denied();
@@ -551,6 +581,7 @@ function collaborationWorker(input: WorkerBaseInput, binding: AiCollaborationBin
       await assertDataAvailable(tx);
       return locate(tx, job);
     }, options);
+    return continueSession(source, async () => {
     const { userId, sessionId, workspaceId, expiresAt } = source;
     let open = true;
     const active = () => {
@@ -674,17 +705,20 @@ function collaborationWorker(input: WorkerBaseInput, binding: AiCollaborationBin
           await checks.resultSources.revalidateOn(tx, request);
         } },
       };
-      const result = await consume(Object.freeze({ claim, transaction, actions, actionOn, resourceScopes, measuredEffects, resolveExecutionPlanOn,
+      const readSettlementOn = async (tx: Tx) => { await actionOn(tx, 'read_step_terminal'); return settlementOn(tx, job); };
+      const result = await consume(Object.freeze({ claim, transaction, actions, actionOn, readSettlementOn, resourceScopes, measuredEffects, resolveExecutionPlanOn,
         ...(sources && { sources: Object.freeze(sources) }) }));
       completedClaims.add(claim);
       return result;
     } finally { authority.close(); }
+    });
   },
   /** Independent original-member control, never an upgrade of a child Native.
    * The installed Core still has to prove the original upstream result. */
   async controlRoot<T>(value: WorkerWakeup, completed: WorkerClaim, consume: (control: Readonly<{
     transaction: AiTaskTransactionAuthority<Tx>;
     actionOn(tx: Tx, operation: Action): Promise<AiExecutionContext>;
+    readSettlementOn(tx: Tx): Promise<WorkerSettlement>;
     collaboration: InstalledRootControl;
   }>) => Promise<T>, signal?: AbortSignal): Promise<T> {
     const parsed = aiCollaborationWorkerWakeup.safeParse(value);
@@ -698,6 +732,7 @@ function collaborationWorker(input: WorkerBaseInput, binding: AiCollaborationBin
       || completed.nodeId !== job.nodeId || completed.taskId !== job.taskId || completed.dispatchKey !== job.dispatchKey
       || completed.holderId !== job.holderId || completed.fence !== String(BigInt(job.expectedFence) + 1n)
       || completed.revision !== job.expectedRevision + 1) throw denied();
+    return continueSession(source, async () => {
     let open = true;
     const active = () => {
       if (!open || signal?.aborted || Date.now() >= source.expiresAt || Date.now() >= completed.leaseExpiresAt.getTime()) throw denied();
@@ -735,7 +770,14 @@ function collaborationWorker(input: WorkerBaseInput, binding: AiCollaborationBin
     const authority = await bindAccount({ db, entryPermission, assertDataAvailable,
       readCollaborationMemberOn: input.readCollaborationMemberOn,
       async assertTaskAction(reader, context, id, operation, tx) {
-        if (id !== job.collaborationId) throw denied();
+        if (id !== job.collaborationId) {
+          // 独立根控制可重读本棵树的原成果，不能领取或推进另一 Task。
+          // 来源口再核确切依赖/版本；这里只保留根本人的原只读资格。
+          if (!tx || operation !== 'read_metadata' && operation !== 'read_step_terminal') throw denied();
+          const original = await tx.aiCollaborationDispatch.findUnique({ where: { scopeId_taskId: { scopeId: job.scopeId, taskId: id } } });
+          if (!original || original.collaborationId !== job.collaborationId || original.taskId !== id
+            || original.scopeId !== job.scopeId || original.planRevision > job.planRevision) throw denied();
+        }
         await scope.assertTaskAction(reader, context, id, operation, tx);
       },
       async assertReference(tx, context, reference) {
@@ -769,9 +811,15 @@ function collaborationWorker(input: WorkerBaseInput, binding: AiCollaborationBin
         active();
         return consume(Object.freeze({ transaction: authority.transaction,
           actionOn: (tx: Tx, operation: Action) => authority.actionOn(tx, job.collaborationId, operation),
+          async readSettlementOn(tx: Tx) {
+            await authority.actionOn(tx, job.collaborationId, 'transition_task');
+            await authority.readActionOn(tx, job.taskId, 'read_step_terminal');
+            return settlementOn(tx, job);
+          },
           collaboration: Object.freeze({ replacePlan: control.replacePlan.bind(control),
             registerDispatchOn: control.registerDispatchOn.bind(control) }) }));
       });
     } finally { authority.close(); }
+    });
   } });
 }

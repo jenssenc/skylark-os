@@ -1,9 +1,10 @@
-/** 显式工单+公共AI宿主：同一数据库、原Guard/ALS与生命周期，只装配单个受控工单工具。
+/** 显式工单+公共AI宿主：同一数据库、原Guard/ALS与生命周期，装配已选只读协作与原单项工具。
  * 不创建模型、权益、发布或角色；真实数据账/物理结构在每个原事务内复验。
  */
 import "reflect-metadata";
 import { isAbsolute, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { AsyncResource } from 'node:async_hooks';
 import { Logger, Module } from "@nestjs/common";
 import type { Prisma } from "@prisma/client";
 import { CoreDeploymentLockSchema, checkPlatformDataCapabilities, type CoreDeploymentLock } from "@rental-os/core-contracts";
@@ -13,11 +14,13 @@ import { composePublicAiPrismaSchema } from "@rental-os/ai-native-data/public-da
 import { createPublicAiPostgresDataPlan } from "@rental-os/ai-native-data/public-postgres-data";
 import { PlatformDatabaseClient, PlatformDatabaseModule } from "@rental-os/platform-api/database";
 import { PlatformAuthService, SecretBox, SubscriptionService, PLATFORM_AUTH_DATA_STORE } from "@rental-os/platform-server";
+import { PlatformAuthenticationRepository } from '@rental-os/platform-server/authentication';
 import type { PlatformDiagnosticRecorder } from "@rental-os/platform-server/diagnostics";
 import { TicketsHttpModule } from "@rental-os/example-tickets-core/nest";
 import { createTicketsAiStatus, TicketAiRouteStateSchema } from "@rental-os/example-tickets-core";
 import { createTicketsAiRequests, TICKETS_AI_DIAGNOSTIC_OPERATIONS, TicketsAiHttpModule, createTicketsAiHttpContribution, createTicketsAiOpenApi,
-  withTicketsAiRequest, createTicketsAiContribution, ticketsReadCollaborationContract, type TicketsAiHttpRequest, type TicketsAiRequests } from "@rental-os/example-tickets-core/ai";
+  withTicketsAiRequest, createTicketsAiContribution, ticketsReadCollaborationContract, createTicketsCollaborationBackend,
+  type TicketsCollaborationWakeup, type TicketsAiHttpRequest, type TicketsAiRequests } from "@rental-os/example-tickets-core/ai";
 import { createTicketsAiCollaborationHost } from './ai-collaboration.mjs';
 import { bootstrapTickets } from "./main.js";
 import { ticketsApplicationModule, type TicketsAssembly } from "./app.module.js";
@@ -55,13 +58,33 @@ export function selectTicketsAiApplication(value: CoreDeploymentLock, directory:
       if (!diagnostics) throw new Error("工单AI诊断须显式共用原宿主runtime");
       const requestsToken = Symbol("tickets.ai.selected-requests");
       @Module({ imports: [platformServer, dependencies, PlatformDatabaseModule, diagnostics.runtime], providers: [{ provide: requestsToken,
-        inject: [assembledToken, PlatformDatabaseClient, PLATFORM_AUTH_DATA_STORE, PlatformAuthService, SecretBox, SubscriptionService, diagnostics.recorderToken],
+        inject: [assembledToken, PlatformDatabaseClient, PLATFORM_AUTH_DATA_STORE, PlatformAuthService, SecretBox, SubscriptionService, diagnostics.recorderToken, PlatformAuthenticationRepository],
         useFactory: (assembly: TicketsAssembly, database: PlatformDatabaseClient, originalDatabase: object,
-          auth: PlatformAuthService, secrets: SecretBox, subscriptions: SubscriptionService, recorder: PlatformDiagnosticRecorder) => {
+          auth: PlatformAuthService, secrets: SecretBox, subscriptions: SubscriptionService, recorder: PlatformDiagnosticRecorder,
+          identity: PlatformAuthenticationRepository) => {
           if (database !== originalDatabase || delegates.some(name => !Object.hasOwn(database, name)
             || typeof Reflect.get(database, name)?.findFirst !== "function"))
             throw new Error("工单AI须与原Auth共用已选公共AI Client，不能使用另一连接池或普通平台Client");
           const logger = new Logger("TicketsAi");
+          if (!collaborationHost) throw new Error('工单协作后台须来自本次原目录装配');
+          const backend = createTicketsCollaborationBackend({ database, identity, secrets, subscriptions,
+            tickets: assembly.tickets, installation: collaborationHost.readCollaboration,
+            readCollaborationMemberOn: (tx, reference) => assembly.application.aiConfiguration.readCollaborationMemberOn(tx, reference),
+            assertDataAvailable: tx => assembly.requireDataCapabilityAvailable('ai-native', tx) });
+          // 启动期创建上下文；转交时不保留 HTTP 身份、AbortSignal 或旧 Native。
+          // 只转交本次登记的原唤醒；后继由 Core 决定，不做队列、重试或恢复调度。
+          const background = new AsyncResource('tickets-collaboration-wakeup');
+          const controllers = new Set<AbortController>(), pending = new Set<Promise<void>>();
+          let stopping = false;
+          const onCollaborationWakeup = (first: TicketsCollaborationWakeup): void => {
+            if (stopping) throw new Error('工单后台正在关闭，仅保留原号查回');
+            const controller = new AbortController(); controllers.add(controller);
+            const work = background.runInAsyncScope(() => backend.consume(first, controller.signal)).catch(() => {
+              // 未知/未闭账停在原号；不从异常正文泄露任务、对象或重新派发。
+              logger.warn(JSON.stringify({ event: 'tickets-collaboration-background-stopped', retryable: false }));
+            }).finally(() => { controllers.delete(controller); pending.delete(work); });
+            pending.add(work);
+          };
           const costEnabled = process.env.TICKETS_AI_COST_DIAGNOSTICS === "1";
           const observe = createTicketsAiCostObserver(costEnabled, value => logger.log(JSON.stringify(value)));
           database.$use(async (parameters, next) => {
@@ -85,6 +108,7 @@ export function selectTicketsAiApplication(value: CoreDeploymentLock, directory:
           });
           const requests = createTicketsAiRequests({ database: costEnabled ? withTicketsAiTransactionCosts(database) : database,
             readCollaboration: collaborationHost?.readCollaboration,
+            onCollaborationWakeup,
             readCapabilities: assembly.aiReads, readCollaborationMemberOn: (tx, reference) =>
               assembly.application.aiConfiguration.readCollaborationMemberOn(tx, reference),
             auth, secrets, subscriptions, recorder, tickets: assembly.tickets,
@@ -93,8 +117,11 @@ export function selectTicketsAiApplication(value: CoreDeploymentLock, directory:
             })) } : {}),
             principals: assembly.tickets.principals, assertDataAvailable: (tx: Pick<Prisma.TransactionClient, "$queryRaw">) =>
               assembly.requireDataCapabilityAvailable("ai-native", tx) });
-          return Object.freeze({ ...requests, consume: (action, request, value, signal) =>
-            observe(action, () => requests.consume(action, request, value, signal)) } satisfies TicketsAiRequests);
+          return Object.freeze({ ...requests, async onModuleDestroy() {
+            stopping = true; for (const controller of controllers) controller.abort();
+            await Promise.allSettled(pending); background.emitDestroy();
+          }, consume: (action, request, value, signal) =>
+            observe(action, () => requests.consume(action, request, value, signal)) } satisfies TicketsAiRequests & { onModuleDestroy(): Promise<void> });
         } }], exports: [requestsToken] })
       class TicketsAiRequestsModule {}
       return {

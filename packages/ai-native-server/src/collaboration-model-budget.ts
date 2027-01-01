@@ -195,6 +195,21 @@ export async function readAiCollaborationModelUsage(tx: Tx, root: Root, taskIds:
     remaining: format(limit > usage.total ? limit - usage.total : 0n), limit: limits.total };
 }
 
+/** An already-authorized worker may inspect only its original dispatched Task.
+ * Use the same reservation/invocation/receipt checks as admission and root
+ * observation; zero invocations alone does not prove that its Run has no hold. */
+export async function readOriginalCollaborationTaskModelUsageOn(tx: Tx, root: Root, taskId: string, tenantId: string,
+  limits: { total: AiUsageQuantityDraft; maximumReservations: number }) {
+  if (!Number.isSafeInteger(limits.maximumReservations) || limits.maximumReservations < 1 || limits.maximumReservations > 256) throw unavailable();
+  const original = await readOriginalUsage(tx, root, [taskId], tenantId, limits.total, limits.maximumReservations).catch(error => {
+    if (error instanceof BudgetError && error.code === 'UNAVAILABLE') return null;
+    throw error;
+  });
+  return original && { calls: original.count, settled: original.usage.reserved === 0n && original.usage.pending === 0n,
+    fingerprint: requestFingerprint({ calls: original.count, consumed: String(original.usage.consumed),
+      reserved: String(original.usage.reserved), pending: String(original.usage.pending), reported: original.reportedUsage ?? null }) };
+}
+
 function storedQuantity(row: Prisma.AiBudgetReservationGetPayload<{}>, actual: boolean): AiUsageQuantityDraft {
   const tokens = actual ? row.actualTokens : row.reservedTokens;
   const calls = actual ? row.actualCalls : row.reservedCalls;

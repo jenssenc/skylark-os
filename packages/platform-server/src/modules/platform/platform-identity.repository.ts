@@ -11,7 +11,7 @@ import {
   type PlatformTenantSummary,
 } from "@rental-os/platform-contracts";
 import { hashPassword, verifyPassword } from "../../common/password";
-import { getRequestIdentity, type RequestIdentity } from "../../common/request-identity";
+import { getRequestIdentity, runWithRequestIdentity, type RequestIdentity } from "../../common/request-identity";
 import { PlatformPrincipalAuthority, type PlatformClientPrincipalAuthority } from "./platform-principal.authority";
 import { lockOperatorRoles } from "./platform-operator-roles";
 import type { PlatformAuthDataStore, PlatformAuthTransaction, StoredPlatformUser,
@@ -66,6 +66,32 @@ export class PlatformIdentityRepository {
   static bindOriginalOperatorSession(repository: PlatformIdentityRepository, database: object) {
     if (!repository || !(#lockOriginalSession in repository) || repository.prisma !== database) throw invalidIdentity();
     return repository.#lockOriginalSession.bind(repository);
+  }
+
+  /** 后台先沿原会话重鉴权，再建立独立的短命上下文，绝不继承 HTTP ALS。
+   * 上下文只定位原账号/会话；每个 Core Native 仍必须沿原主体锁复验，
+   * 不把此次权限快照或委托本身提升为 Core 执行权。 */
+  static bindOriginalOperatorContinuation(repository: PlatformIdentityRepository, database: object) {
+    if (!repository || !(#lockOriginalSession in repository) || repository.prisma !== database) throw invalidIdentity();
+    return async <T>(value: Readonly<{ tenantId: string; userId: string; sessionId: string;
+      workspaceId: string | null; expiresAt: number }>, consume: () => Promise<T>): Promise<T> => {
+      const source = Object.freeze({ ...value });
+      if (typeof consume !== 'function' || !Number.isSafeInteger(source.expiresAt) || source.expiresAt <= Date.now()) throw invalidIdentity();
+      const identity = await repository.prisma.$transaction(async tx => {
+        const lease = await repository.#lockOriginalSession(tx, source);
+        const facts = await repository.readCurrentIdentityInPostgresTransaction(tx, {
+          ...source, audience: 'operator', now: new Date() });
+        const user = await lease.revalidate(), session = facts.session;
+        if (!facts.user || facts.user.id !== user.id || !session || session.id !== source.sessionId
+          || session.currentWorkspaceId !== source.workspaceId || session.revokedAt !== null
+          || source.expiresAt > session.expiresAt.getTime()) throw invalidIdentity();
+        return { tenantId: user.tenantId, userId: user.id, audience: 'operator' as const,
+          accessSession: { sessionId: session.id, workspaceId: session.currentWorkspaceId,
+            expiresAt: Math.floor(source.expiresAt / 1000) }, permissions: [...user.permissions],
+          isPlatformAdmin: user.isPlatformAdmin, isSaasAdmin: user.isSaasAdmin };
+      });
+      return runWithRequestIdentity(identity, consume);
+    };
   }
 
   async #lockOriginalSession(tx: PlatformAuthTransaction, source: Readonly<{

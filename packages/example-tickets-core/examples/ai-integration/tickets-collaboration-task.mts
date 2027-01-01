@@ -36,6 +36,8 @@ export async function bindTicketsReadCollaborationTask(input: { database: Prisma
   /** 仅转交本次原登记成功的服务端 wakeup；不是 HTTP 参数或重试口。 */
   onWakeup?: (wakeup: TicketsCollaborationWakeup) => void }) {
   const { database: db, scene, installation: { binding } } = input;
+  const onWakeup = typeof input.onWakeup === 'function' ? input.onWakeup : undefined;
+  const requireExecution = () => { if (!onWakeup) throw new TicketsAiSceneError('authority_unavailable'); };
   const transactions = createAiTaskTransactionBoundary<Tx>();
   const transaction = <T,>(consume: (tx: Tx) => Promise<T>) => db.$transaction(consume, TICKETS_AI_TRANSACTION);
   let bound: TicketsBoundAuthority;
@@ -263,6 +265,8 @@ export async function bindTicketsReadCollaborationTask(input: { database: Prisma
             if (hash(original.payload.command) !== hash(command)) throw changed();
             await originalReadOn(tx, context, original); callbackCompleted = true; return original;
           }
+          // 缺后台接点时只保留已受理原号的只读查回；拒绝必须早于原交办及 Task 落库。
+          requireExecution();
           const member = await currentOn(tx, context);
           if (member.configurationRevision !== command.configurationRevision) throw changed();
           const frozen = await basis.readSourceOn(tx, context, command.source);
@@ -283,7 +287,7 @@ export async function bindTicketsReadCollaborationTask(input: { database: Prisma
         const created = preparedHere ? await tasks.create(bound.transaction, locator(original)) : null;
         const observed = await observe(command.operationId);
         // 只有本次确定新建的根才可交首岗。旧回执、丢应答和查回均不补派。
-        if (created && !created.replayed && input.onWakeup && observed.state === 'observed') {
+        if (created && !created.replayed && onWakeup && observed.state === 'observed') {
           const first = await transaction(async tx => {
             const context = await bound.principalOn(tx), history = await historyOn(tx, context, created.taskId);
             await currentOn(tx, context, history);
@@ -301,13 +305,13 @@ export async function bindTicketsReadCollaborationTask(input: { database: Prisma
               nodeId: candidates[0].nodeId, holderId: 'tickets-collaboration:' + randomUUID(), leaseExpiresAt };
           });
           const registered = await registerNode(first);
-          if (registered.wakeup) input.onWakeup(registered.wakeup);
+          if (registered.wakeup) onWakeup(registered.wakeup);
         }
         return observed;
       } catch (error) { if (callbackCompleted) throw new TicketsAiUnknownError(undefined, error); throw error; }
     },
     original(value: unknown) { return observe(contract.inputs.original.parse(value).operationId); },
-    async current() { return transaction(async tx => {
+    async current() { requireExecution(); return transaction(async tx => {
       const context = await bound.principalOn(tx), member = await currentOn(tx, context);
       const after = await bound.principalOn(tx);
       if (aiTaskAccessFromContext(context, 'tickets-collaboration-status', scene.clock()).bindingKey

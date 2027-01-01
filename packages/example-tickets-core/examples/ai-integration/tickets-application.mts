@@ -81,9 +81,12 @@ export function createTicketsAiRequests(input: {
         if (action === 'original') return await current.original(value);
         TICKETS_READ_COLLABORATION_STATUS_HTTP.body.parse(value);
         const ready = { state: 'available' as const, reason: 'current_authorities_verified' as const };
-        let create: TicketAiRouteState = ready;
+        let create: TicketAiRouteState = { state: 'unavailable', reason: 'authority_unavailable' };
         await current.assertOriginalReader();
-        try { await current.current(); } catch (error) {
+        try {
+          if (typeof input.onCollaborationWakeup !== 'function') throw new TicketsAiSceneError('authority_unavailable');
+          await current.current(); create = ready;
+        } catch (error) {
           const code = error && typeof error === 'object' && 'code' in error ? error.code : undefined;
           create = code === 'AI_ACCESS_DENIED' ? { state: 'denied', reason: 'policy_denied' }
             : { state: 'unavailable', reason: 'authority_unavailable' };

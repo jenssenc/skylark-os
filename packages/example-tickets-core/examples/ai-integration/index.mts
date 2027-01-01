@@ -9,3 +9,7 @@ export { createTicketsAiContribution, TICKETS_READ_INPUTS, TICKETS_READ_RESPONSE
 export { createTicketsCollaborationBasisReader, createTicketsReadCollaborationSources, TicketsCollaborationBasisSchema,
   type TicketsCollaborationBasis, type TicketsCollaborationOriginalSources } from './tickets-collaboration-sources.mjs';
 export type { TicketsTransactionHost } from './tickets-start.mjs';
+export type { TicketsCollaborationWakeup } from './tickets-collaboration-task.mjs';
+export { createTicketsCollaborationRunner } from './tickets-collaboration-runner.mjs';
+export { createTicketsCollaborationBackend, type TicketsCollaborationBackendInput,
+  type TicketsCollaborationBackendOutcome } from './tickets-collaboration-backend.mjs';

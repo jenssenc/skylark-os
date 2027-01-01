@@ -20,6 +20,22 @@ type Database = ConstructorParameters<typeof TaskPersistenceRepository>[0] & Con
   & ConstructorParameters<typeof AiTaskResultRepository>[0];
 type Authority = AiTaskTransactionAuthority<Prisma.TransactionClient>;
 
+/** Result-only participant for a bound request/worker. It reuses the original
+ * access and artifact readers without fabricating unused creation authority. */
+export function createPublicAiTaskResultReader(input: {
+  db: ConstructorParameters<typeof AiTaskResultRepository>[0] & ConstructorParameters<typeof TaskPersistenceRepository>[0];
+  actions: ConstructorParameters<typeof TaskPersistenceRepository>[1];
+  transactions: AiTaskTransactionBoundary<Prisma.TransactionClient>;
+  resultSources?: AiTaskResultSourceAuthority; clock?: () => Date;
+}): Pick<ReturnType<typeof createPublicAiTaskPersistence>, 'readResult' | 'readRunResults'> {
+  if (!isStrictAiTaskTransactionBoundary(input?.transactions)) throw new AiTaskRepositoryError('AI_RESOURCE_UNAVAILABLE');
+  const clock = input.clock ?? (() => new Date());
+  const tasks = new TaskPersistenceRepository(input.db, input.actions, clock, input.transactions);
+  const results = new AiTaskResultRepository(input.db, tasks, clock, input.resultSources);
+  return Object.freeze({ readResult: (value: unknown) => results.read(value),
+    readRunResults: (value: unknown) => results.readRunResults(value) });
+}
+
 /** The application binds its real request or worker authority per operation.
  * Creation/source checks must use the same transaction or already held authority;
  * callers must not put a second writer or a model call behind those ports. */
