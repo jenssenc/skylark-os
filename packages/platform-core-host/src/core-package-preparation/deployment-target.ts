@@ -56,8 +56,9 @@ export interface CorePackageDeploymentTargetLifecycle {
   readonly targetId: string;
   withExclusive<T>(operation: CorePackageDeploymentOperation, work: (target: {
     readonly targetId: string;
-    /** 在上述临界区读取真实运行基线及原文件摘要；缺失或有未决变更时不得返回可切换基线。 */
-    readCurrent(): Promise<{ targetId: string; lock: CoreDeploymentLock; lockSha256: string; unsettledChange: false }>;
+    /** 在上述临界区读取真实运行基线及原文件摘要。buildSha256 来自受管方实际运行构建的原凭证，
+     * 不从锁、releaseId 或候选回填；旧参加者可缺省，但缺证不得新办或释放原锁。 */
+    readCurrent(): Promise<{ targetId: string; lock: CoreDeploymentLock; lockSha256: string; buildSha256?: string; unsettledChange: false }>;
     /** 沿同一原号办理有界交接，真正切换前必须等待 beforeSwitch；不重试或另建执行账。 */
     publish(intent: CorePackageSignedDeploymentIntent, beforeSwitch: () => Promise<void>): Promise<void>;
   }) => Promise<T>): Promise<T>;
@@ -198,18 +199,32 @@ export function createCorePackageDeploymentTarget(input: {
       || !isDeepStrictEqual(record.record.plan.candidate, saved.payload.candidateLock)
       || record.record.plan.files.find(file => file.file === "deployment/core.deployment.lock.json")?.sha256 !== saved.payload.candidateLockSha256) throw conflict();
   }
+  function buildSha256(value: unknown) {
+    const parsed = CoreArtifactHashSchema.safeParse(value);
+    if (!parsed.success) throw unavailable();
+    return parsed.data;
+  }
+  function originalBuilds(saved: CorePackageSignedDeploymentIntent) {
+    return { base: buildSha256(saved.payload.baseBuildSha256), candidate: buildSha256(saved.payload.candidateBuildSha256) };
+  }
   function observation(value: unknown, operation: CorePackageDeploymentOperation, saved: CorePackageSignedDeploymentIntent) {
     const receipt = CorePackageSignedDeploymentObservationSchema.parse(value);
     signature(observationKey, receipt);
     const { payload } = receipt, result = payload.observation;
     if (payload.targetId !== targetId || !isDeepStrictEqual(payload.operation, operation)
       || payload.baseLockSha256 !== saved.payload.baseLockSha256 || payload.candidateLockSha256 !== saved.payload.candidateLockSha256
+      || payload.baseBuildSha256 !== saved.payload.baseBuildSha256 || payload.candidateBuildSha256 !== saved.payload.candidateBuildSha256
       || !isDeepStrictEqual(payload.baseLock, saved.payload.baseLock) || !isDeepStrictEqual(payload.candidateLock, saved.payload.candidateLock)
       || result.sha256 !== operation.sha256 || result.dispatchId !== operation.dispatchId || result.status !== payload.verification.status
       || Date.parse(payload.observedAt) < Date.parse(saved.payload.issuedAt)
       || result.status === "succeeded" && !isDeepStrictEqual(result.current, saved.payload.candidateLock)
       || result.status === "failed" && !isDeepStrictEqual(result.current, saved.payload.baseLock)) throw conflict();
     current(payload.observedAt, payload.validUntil);
+    if (payload.verification.status === "succeeded" || payload.verification.status === "failed") {
+      const builds = originalBuilds(saved);
+      // 目标不重签或补齐旧收据；缺原构建的终态须由观察提供方保留为 unknown/pending。
+      if (buildSha256(payload.verification.buildSha256) !== (payload.verification.status === "succeeded" ? builds.candidate : builds.base)) throw conflict();
+    }
     return receipt;
   }
   async function underAccess<T>(operation: CorePackageDeploymentOperation, purpose: "accept" | "read_original" | "recover_original",
@@ -272,8 +287,10 @@ export function createCorePackageDeploymentTarget(input: {
             const baseline = await readCurrent();
             const expectedLock = result.status === "succeeded" ? payload.candidateLock : payload.baseLock;
             const expectedSha256 = result.status === "succeeded" ? payload.candidateLockSha256 : payload.baseLockSha256;
+            const expectedBuild = buildSha256(result.status === "succeeded" ? payload.candidateBuildSha256 : payload.baseBuildSha256);
             if (baseline?.targetId !== targetId || baseline.unsettledChange !== false
               || CoreArtifactHashSchema.parse(baseline.lockSha256) !== expectedSha256
+              || buildSha256(baseline.buildSha256) !== expectedBuild
               || !isDeepStrictEqual(CoreDeploymentLockSchema.parse(baseline.lock), expectedLock)) throw conflict();
             await revalidate();
             if (!active) throw conflict();
@@ -300,7 +317,7 @@ export function createCorePackageDeploymentTarget(input: {
         await acknowledge?.(saved);
       });
     }
-    const withExclusive = submissionLifecycle();
+    const withExclusive = submissionLifecycle(), builds = originalBuilds(saved);
     let lock: ReturnType<typeof lockTarget> | undefined, handedOff = false;
     try {
       await underAccess(operation, "accept", async revalidate => {
@@ -320,6 +337,7 @@ export function createCorePackageDeploymentTarget(input: {
             const baseline = await readCurrent();
             if (baseline?.targetId !== targetId || baseline.unsettledChange !== false
               || CoreArtifactHashSchema.parse(baseline.lockSha256) !== saved.payload.baseLockSha256
+              || buildSha256(baseline.buildSha256) !== builds.base
               || !isDeepStrictEqual(CoreDeploymentLockSchema.parse(baseline.lock), saved.payload.baseLock)) throw conflict();
             candidate(saved);
             await revalidate();
