@@ -76,6 +76,9 @@ export function createCorePackageDeploymentIssuer(input: {
     const review = CorePackageDeploymentReviewResultSchema.parse(value);
     if (review.status !== "checked" || review.sha256 !== payload.operation.sha256 || review.targetId !== targetId
       || review.baseLockSha256 !== payload.baseLockSha256 || review.candidateLockSha256 !== payload.candidateLockSha256
+      // 同源码、同锁可有不同编译产物；新签发只认原验签材料与原决定中的完整构建指纹。
+      || !payload.baseBuildSha256 || !payload.candidateBuildSha256
+      || review.baseBuildSha256 !== payload.baseBuildSha256 || review.candidateBuildSha256 !== payload.candidateBuildSha256
       || Date.parse(payload.validUntil) > Date.parse(review.validUntil)) throw conflict();
     time(payload);
     return review;

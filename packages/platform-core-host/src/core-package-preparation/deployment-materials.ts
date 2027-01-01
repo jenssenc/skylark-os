@@ -140,6 +140,7 @@ export function createPublicDeploymentMaterials(input: {
               throw new CoreAccessError("denied", "维护批准或目标观察不在有效期内");
             return { status: "checked", deployment: "pending", sha256: record.sha256, targetId: target.targetId,
               baseLockSha256: previous.lockSha256, candidateLockSha256: next.lockSha256,
+              baseBuildSha256: baseBuild, candidateBuildSha256: candidateBuild,
               currentReceipt: observation.currentReceipt, recoveryReceipt: observation.recoveryReceipt,
               validUntil: new Date(expiresAt).toISOString() };
           }

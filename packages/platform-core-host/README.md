@@ -254,6 +254,8 @@ SaaS 管理员沿原 operator 会话及 `system:tenant:manage` 权限，在“Co
 
 独立受管签发进程通过服务端子路径 `@rental-os/platform-core-host/core-package-preparation/deployment-issuer` 的 `createCorePackageDeploymentIssuer` 实现原 `signer.issue`。[签发模块](src/core-package-preparation/deployment-issuer.ts)重读同一 FileStore 的双向原派发、候选清单与文件，按原 artifact 来源和 `CorePackageDeploymentMaterialsSource` 独立核材料、目标、原锁与目标锁、批准和有效窗口。零 Core 可复用原 `createPublicDeploymentMaterials`；其他组合只有提供相应真实材料来源才可办理。它不提供 HTTP、部署命令或默认权威，也不自动进入 Web 装配。
 
+原材料读取器将发行签名核定的两版构建指纹交给原部署决定，指纹包含各自 API、Web 字节与 CI 来源。独立签发须把原材料、决定和意图中的两版指纹逐项核同；同源码、同锁下更换构建也拒绝。缺完整指纹停止新签发，不能从请求或同名发行号补出依据；旧原号继续按其独立读权核对。
+
 签发方的 `authority.withFirstIssue` 须独立认证当前调用方与原主体，按 `authorityReference` 读取原决定，核当前部署权、软件许可、维护批准和当前首次提交依据，并在整个回调内持原围栏、提供复权。未知或重启后的旧号不能因本地没有尝试文件而补签；普通材料核验、管理员读权和旧决定均不能替代这份当前依据。受管签名设施只向独立签发进程注入与固定公钥匹配的 Ed25519 私有 `KeyObject`；沿原平台租约的签名方式签 `requestFingerprint(payload)`，不加载密钥文件、不把私钥放入 Web 配置或客户端。
 
 签名前在原根旁独占持久化 `.deployment-issue-<候选摘要>.json`，只记录该原号的不可重用尝试及载荷摘要，不授予部署权、不创建新的派发身份。任何既有文件、残件、并发、签发失败或丢应答均拒绝再次签发，不删除或按到期解锁；调用方沿原 `receipt/observe` 只读核回。当前权威、许可、签名设施与真实目标仍须受管方提供，离线签发通过不表示目标已经受理、部署或切换。
