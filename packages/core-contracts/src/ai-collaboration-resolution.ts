@@ -16,7 +16,8 @@ const key = ({ id, version }: CoreAiCapabilityReference) => JSON.stringify([id, 
 // 根合同同样供无 Node 类型的客户端读取；仅计算时探测真实服务端的内置 SHA-256。
 function digest(value: unknown): string {
   const unavailable = () => new Error("协作摘要需要服务端内置 SHA-256 能力");
-  const runtime: unknown = "process" in globalThis ? globalThis.process : undefined;
+  const globals: object = globalThis;
+  const runtime: unknown = "process" in globals ? globals.process : undefined;
   if (!runtime || typeof runtime !== "object" || !("getBuiltinModule" in runtime)
     || typeof runtime.getBuiltinModule !== "function") throw unavailable();
   const crypto: unknown = runtime.getBuiltinModule("node:crypto");
