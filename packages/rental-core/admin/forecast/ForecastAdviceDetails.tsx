@@ -79,6 +79,10 @@ export function ForecastAdviceDetails({ value, context, scope, busy, canWrite, e
       { key: "impact", label: t("预计影响范围"), value: t(value.expectedImpact), wide: true }
     ]} />
     {expired && <Alert type="warning" title={t("建议已到期，仅可查阅原记录与原结果。")} />}
+    {value.kind === "transfer" && <RecordFacts items={[
+      { key: "asset", label: t("指定调拨实物"), value: value.parameters ? value.parameters.target?.id ?? t("未指定") : t("待核实"), wide: true },
+      { key: "cost", label: t("指定历史运输成本编号"), value: value.parameters ? value.parameters.transportCostId ?? t("未指定") : t("待核实"), wide: true }
+    ]} />}
     <RecordDisclosure title={t("原假设")}><ul>{value.assumptions.map((text, index) => <li key={index}>{t(text)}</li>)}</ul></RecordDisclosure>
     <RecordDisclosure title={t("失效条件")}><ul>{value.invalidation.map((text, index) => <li key={index}>{t(text)}</li>)}</ul></RecordDisclosure>
     <RecordFacts items={[
@@ -230,7 +234,8 @@ export function ForecastAdviceDetails({ value, context, scope, busy, canWrite, e
       {effect.transportCosts && <RecordDisclosure title={t("本次原运输成本观察")}>
         <RecordFacts items={[
           { key: "coverage", label: t("原成本覆盖"), value: t({ observed: "已核到已确认运输成本", partial: "仅核到部分运输成本",
-            not_observed: "本次运输成本待核", unavailable: "运输成本读取受限" }[effect.transportCosts.coverage]) },
+            not_observed: "本次运输成本待核", unavailable: effect.gaps.includes("actual_transport_cost_scope_limited")
+              ? "运输成本读取受限" : "本次运输成本待核" }[effect.transportCosts.coverage]) },
           { key: "payment", label: t("实际付款"), value: t("待核实") }
         ]} />
         {effect.transportCosts.records.map(row => <RecordFacts key={row.costId + "/" + row.revision} items={[

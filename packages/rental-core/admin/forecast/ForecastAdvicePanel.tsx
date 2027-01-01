@@ -82,7 +82,7 @@ function AdviceGenerator({ run, busy, disabled, generate }: { run: ForecastRun; 
   generate(input: Omit<ForecastAdviceGenerateInput, "operationId">): Promise<void> }) {
   const { t } = useAdviceText(), [form] = Form.useForm<{ kind: ForecastAdvice["kind"]; itemGroupId: string; targetKind?: "asset" | "lot";
     targetId?: string; comparisonRunId?: string; preventivePlanId?: string; preventiveProjectId?: string; preventiveControlTypeCode?: string;
-    pricingPlanId?: string; partnerAgreementId?: string; marketingPlanId?: string }>();
+    pricingPlanId?: string; partnerAgreementId?: string; marketingPlanId?: string; transportCostId?: string }>();
   const kind = Form.useWatch("kind", form);
   const sourceRunId = run.algorithm === "source-snapshot-1" ? run.runId : run.evaluation.sourceRunId;
   const models = run.algorithm === "source-snapshot-1" ? run.input.itemGroupIds
@@ -100,6 +100,7 @@ function AdviceGenerator({ run, busy, disabled, generate }: { run: ForecastRun; 
       input.target = target.data;
     }
     if (value.kind === "transfer" && value.comparisonRunId?.trim()) input.comparisonRunId = value.comparisonRunId.trim();
+    if (value.kind === "transfer" && value.transportCostId?.trim()) input.transportCostId = value.transportCostId.trim();
     if (value.kind === "maintenance" && value.preventivePlanId?.trim()) input.preventivePlanId = value.preventivePlanId.trim();
     if (value.kind === "maintenance" && value.preventiveProjectId?.trim()) input.preventiveProjectId = value.preventiveProjectId.trim();
     if (value.kind === "maintenance" && value.preventiveControlTypeCode?.trim()) input.preventiveControlTypeCode = value.preventiveControlTypeCode.trim();
@@ -126,7 +127,11 @@ function AdviceGenerator({ run, busy, disabled, generate }: { run: ForecastRun; 
           <Input maxLength={191} />
         </Form.Item></Col>
       </>}
-      {kind === "transfer" && <Col span={24}><Form.Item name="comparisonRunId" label={t("原比较运行编号")}><Input maxLength={36} /></Form.Item></Col>}
+      {kind === "transfer" && <>
+        <Col xs={24} md={12}><Form.Item name="comparisonRunId" label={t("原比较运行编号")}><Input maxLength={36} /></Form.Item></Col>
+        <Col xs={24} md={12}><Form.Item name="transportCostId" label={t("指定历史运输成本编号")}><Input maxLength={36} /></Form.Item></Col>
+        <Col span={24}><p>{t("引用已确认、已完成的同向同型号调拨运输成本。金额和耗时沿原件核对，本次费用与实付另行办理。")}</p></Col>
+      </>}
       {kind === "maintenance" && <>
         <Col xs={24} md={12}><Form.Item name="preventivePlanId" label={t("原养护计划编号")}><Input maxLength={36} /></Form.Item></Col>
         <Col xs={24} md={12}><Form.Item name="preventiveProjectId" label={t("原养护项目编号")}><Input maxLength={191} /></Form.Item></Col>

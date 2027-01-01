@@ -30,6 +30,7 @@ function parseReference(value: unknown): Reference | null {
   if (!uuid(ref.operationId) || !id(ref.locationId) || !ref.input || typeof ref.input !== "object") return null;
   if (ref.action === "generate") return uuid(ref.input.sourceRunId) && id(ref.input.itemGroupId)
     && FORECAST_ADVICE_KINDS.includes(ref.input.kind) && (!ref.input.evaluationRunId || uuid(ref.input.evaluationRunId))
+    && (ref.input.transportCostId === undefined || ref.input.kind === "transfer" && uuid(ref.input.transportCostId))
     && (!ref.input.target || ["asset", "lot"].includes(ref.input.target.kind) && id(ref.input.target.id)) ? ref : null;
   return ["view", "ignore", "prepare", "observe"].includes(ref.action) && versioned(ref.input)
     && (ref.action !== "observe" || uuid(ref.preparationId)) ? ref : null;
@@ -227,6 +228,7 @@ export function useForecastAdvice(context: RentalOrderPageContext, scope: string
             || input.preventivePlanId && !uuid(input.preventivePlanId) || input.preventiveProjectId && !id(input.preventiveProjectId)
             || input.preventiveControlTypeCode && !id(input.preventiveControlTypeCode)
             || input.partnerAgreementId && !uuid(input.partnerAgreementId)
+            || input.transportCostId !== undefined && !uuid(input.transportCostId)
             || input.marketingPlanId && !id(input.marketingPlanId)
             || input.pricingPlanId && !id(input.pricingPlanId) || input.kind === "asset_exit" && !input.target)
             throw new Error(t("请核对建议参数与原固定输入。"));
@@ -236,6 +238,7 @@ export function useForecastAdvice(context: RentalOrderPageContext, scope: string
             || input.comparisonRunId && input.kind !== "transfer"
             || (input.preventivePlanId || input.preventiveProjectId || input.preventiveControlTypeCode) && input.kind !== "maintenance"
             || (input.pricingPlanId || input.marketingPlanId) && input.kind !== "pricing"
+            || input.transportCostId !== undefined && input.kind !== "transfer"
             || input.partnerAgreementId && input.kind !== "replenish") throw new Error(t("请核对建议参数与原固定输入。"));
           const source = await client.detail(input.sourceRunId); current();
           if (source.algorithm !== "source-snapshot-1" || source.runId !== input.sourceRunId || source.input.locationId !== locationId
@@ -273,6 +276,7 @@ export function useForecastAdvice(context: RentalOrderPageContext, scope: string
           case "ignore": return api.ignore(command);
         }
       };
+      setReceipt(undefined);
       const answer = await (action === "original" ? api.original(reference.operationId) : send()); current();
       if (answer.state !== "committed" || answer.operationId !== reference.operationId || answer.action !== reference.action
         || !versioned(answer) || !at(answer.occurredAt) || reference.action !== "generate"
@@ -285,7 +289,8 @@ export function useForecastAdvice(context: RentalOrderPageContext, scope: string
         const next = await fetchView(answer.adviceId, current);
         if (next.revision < answer.revision || next.revision === answer.revision && next.adviceHash !== answer.adviceHash
           || reference.action === "generate" && (next.evidence.sourceRunId !== reference.input.sourceRunId
-            || next.kind !== reference.input.kind || next.itemGroupId !== reference.input.itemGroupId))
+            || next.kind !== reference.input.kind || next.itemGroupId !== reference.input.itemGroupId
+            || next.parameters?.transportCostId !== reference.input.transportCostId))
           throw new Error(t("建议原版本或范围不一致，请重新读取。"));
         snapshot.current = next; setView(next);
       } catch (error) {

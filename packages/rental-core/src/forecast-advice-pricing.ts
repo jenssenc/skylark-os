@@ -103,16 +103,21 @@ export async function observePricingAdvice(services:ForecastServices,actor:Forec
     createdAt:_created,updatedAt:_updated,legacySource:_legacy,rules,...fields}=saved.result.draft;
   const originalRules=z.array(z.record(z.unknown())).safeParse(rules).data;
   const {id:_prefillId,expectedRevision:_revision,...expected}=ref.prefill;
-  if (!originalRules || hash({...fields,rules:originalRules.map(({version:_ruleVersion,...rule})=>rule)})!==hash(expected))
+  if (_id!==ref.objectId || _tenant!==actor.tenantId || _space!==actor.workspaceId || _version!=="draft-"+receipt.revision
+    || _status!=="draft" || !originalRules || hash({...fields,rules:originalRules.map(({version:_ruleVersion,...rule})=>rule)})!==hash(expected))
     throw new ConflictException("原保存的营销规则与采用准备不同，不能认领为该建议结果");
   const {plan,history}=await readAdvicePricing(services,actor,ref.objectId),event=history.events.find(row=>row.revision===receipt.revision);
   if (receipt.revision!==ref.prefill.expectedRevision+1 || !event || event.actorUserId!==actor.userId || event.action!=="save_draft"
-    || Date.parse(event.at)<Date.parse(preparation.preparedAt)) throw new ConflictException("原营销草稿缺少同一准备的修订和原时点");
+    || event.at!==_updated || Date.parse(event.at)<Date.parse(preparation.preparedAt))
+    throw new ConflictException("原营销草稿缺少同一准备的修订和原时点");
   effect.originalRevision=receipt.revision;effect.originalStatus=plan.status;
   if (Date.parse(event.at)>=Date.parse(preparation.expiresAt)) {effect.gaps.push("original_action_after_preparation_expired");return effect;}
   // 只把紧随该原草稿的发布计入采用；后来的另一份草稿或相似规则不能替代它。
   const published=history.events.find(row=>row.revision===receipt.revision+1 && row.action==="publish" && Date.parse(row.at)>=Date.parse(event.at));
   const version=published && history.versions.find(row=>row.version===published.publishedVersion);
+  if (version && (version.id!==ref.objectId || version.tenantId!==actor.tenantId || version.workspaceId!==actor.workspaceId
+    || version.updatedAt!==published?.at || hash(content(version))!==hash(expected)))
+    throw new ConflictException("原发布版本与采用准备的营销范围、规则或时间不符");
   // 暂停或结束只归属本次原草稿直接发布的版本，不能拿另一份草稿的后继状态认领本建议。
   const current=version && plan.published?.version===version.version;
   effect.state=current ? plan.status==="ended" || plan.status==="paused" ? "cancelled":"effective":"original_saved";
