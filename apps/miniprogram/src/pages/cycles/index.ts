@@ -31,7 +31,7 @@ const initial = () => ({ loading: false, busy: false, error: "", pending: "", pe
   rows: [] as Array<{ id: string; title: string; text: string }>, detail: null as ReturnType<typeof presentCycle> | null,
   page: 1, pages: 0, orderId: "", canConfirm: false, confirmExpired: false, wholePeriod: false, accepted: false, acceptedWhole: false, acceptedEnterprise: false,
   terminationFacts: "", terminationTerms: "", terminationZone: "", terminationDate: "", terminationTime: "", terminationReason: "", terminationAccepted: false,
-  canTerminationNotice: false, canTerminationWithdraw: false, terminationRevision: 0 });
+  canTerminationNotice: false, canTerminationWithdraw: false, terminationRevision: 0, terminationReceipt: "" });
 
 function terminationView(view: RentalCycleAgreement) {
   const notices = view.termination?.notices;
@@ -60,6 +60,7 @@ Page({
   query: {} as Record<string, string>, visible: false, generation: 0,
   unsubscribe: undefined as (() => void) | undefined, timer: undefined as ReturnType<typeof setTimeout> | undefined,
   owner: undefined as ReturnType<typeof captureCycle> | undefined, original: undefined as RentalCycleAgreement | undefined,
+  completedTermination: undefined as { receipt: RentalCycleReceipt; owner: ReturnType<typeof captureCycle> } | undefined,
   preview: undefined as RentalCycleRenewalPreview | undefined,
   onLoad(query: Record<string, string>) {
     this.query = query;
@@ -75,7 +76,8 @@ Page({
   withdraw() {
     this.generation++;
     if (this.timer) clearTimeout(this.timer);
-    this.timer = undefined; this.owner = undefined; this.original = undefined; this.preview = undefined; this.setData(initial());
+    this.timer = undefined; this.owner = undefined; this.original = undefined; this.preview = undefined;
+    this.completedTermination = undefined; this.setData(initial());
   },
   current(generation: number) { return this.visible && generation === this.generation && !!this.owner?.current(); },
   retained() {
@@ -94,6 +96,7 @@ Page({
   },
   async load() {
     if (!this.visible || this.data.busy || this.data.loading) return;
+    const completed = this.completedTermination;
     this.withdraw();
     const generation = this.generation;
     if (!requireSignIn(buildUrl(ROUTES.cycles, this.query))) return;
@@ -108,12 +111,23 @@ Page({
       if (!this.retained()) return;
       this.setData({ loading: true, serviceName: currentService()?.name ?? session.serviceCode });
       if (!await verifyOrderService(session.serviceCode) || !this.current(generation)) throw new Error("本人服务绑定待核，请重新进入原服务");
+      if (completed?.owner.current() && completed.receipt.agreementId === this.query.agreementId) {
+        this.completedTermination = completed;
+        const receipt = completed.receipt;
+        this.setData({ terminationReceipt: [receipt.action === "termination_notice" ? "原通知已登记" : "原通知撤回已登记",
+          "原操作 " + receipt.operationId, "原协议 " + receipt.agreementId + " · 登记修订 " + receipt.revision,
+          "通知修订 " + receipt.noticeRevision, "原订单 " + receipt.orderId, "原发生时刻 " + receipt.occurredAt,
+          "本结果已按原操作核实。最新协议、实际交回与收退请继续沿原件分别核对。"].join("\n") });
+      }
       if (this.query.agreementId !== undefined) {
         if (!cycleId(this.query.agreementId)) throw new Error("周期协议原编号无效");
         const detail = await cycles.detail(this.query.agreementId);
         if (!this.current(generation)) return;
         if (detail.agreementId !== this.query.agreementId || detail.planHash !== detail.plan?.planHash || detail.quoteId !== detail.plan.terms.quoteId
           || detail.currency !== detail.plan.currency || !Object.prototype.hasOwnProperty.call(cycleStatuses, detail.status)) throw new Error("原周期协议不符，请重新读取");
+        const recorded = this.completedTermination?.receipt;
+        if (recorded && (detail.revision < recorded.revision || detail.planHash !== recorded.planHash || detail.orderId !== recorded.orderId))
+          throw new Error("最新协议与已核原收据不符，请重新读取原件");
         this.original = detail;
         const termination = terminationView(detail);
         this.setData({ detail: presentCycle(detail), orderId: detail.orderId ?? "", wholePeriod: detail.plan.terms.proration === "whole_period",
@@ -324,8 +338,11 @@ Page({
     finally { if (this.current(generation)) this.setData({ busy: false }); }
   },
   complete(result: RentalCycleReceipt) {
+    const owner = this.owner;
+    if (!owner?.current()) return;
     if (result.action === "termination_notice" || result.action === "termination_withdraw") {
-      this.withdraw(); this.query.agreementId = result.agreementId; void this.load(); return;
+      this.withdraw(); this.query.agreementId = result.agreementId;
+      this.completedTermination = { receipt: result, owner }; void this.load(); return;
     }
     if (!cycleId(result.orderId)) return;
     // 从目录或另一份协议核回原操作时，只跳该收据对应的订单。

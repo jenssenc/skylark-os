@@ -16,7 +16,19 @@ export function CycleTermination({ view, operation, current, disabled, onComplet
   const [busy, setBusy] = useState(false), [checked, setChecked] = useState(false), [outstanding, setOutstanding] = useState(false);
   const [error, setError] = useState("");
   const lifetime = useRef({ active: true, sequence: 0 });
-  useEffect(() => { lifetime.current.active = true; return () => { lifetime.current.active = false; lifetime.current.sequence++; }; }, []);
+  useEffect(() => {
+    lifetime.current.active = true;
+    const hidden = () => {
+      if (!document.hidden) return;
+      lifetime.current.sequence++;
+      setReview(undefined); setChecked(false); setOutstanding(false); setBusy(false); setError("");
+    };
+    document.addEventListener("visibilitychange", hidden);
+    return () => {
+      document.removeEventListener("visibilitychange", hidden);
+      lifetime.current.active = false; lifetime.current.sequence++;
+    };
+  }, []);
   const at = (value: string | null | undefined) => value ? cycleTime(value, view.plan.timeZone, locale) ?? t("待核实") : t("待核实");
   const mayReview = () => current() && view.status === "active" && !!view.orderId && operation.allowed("termination_record");
   const live = (sequence: number) => lifetime.current.active && sequence === lifetime.current.sequence && mayReview() && !document.hidden;

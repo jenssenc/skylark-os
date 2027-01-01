@@ -118,7 +118,7 @@ export class RentalForecastApplication {
     source("orders", orders.some(o => o.gaps.length) ? "partial" : "observed", orders.length,
       "orderId; original quoteLine identifies requested quantities", orders.flatMap(o => o.gaps));
     const priceGaps = orders.flatMap(o => o.gaps.filter(gap => ["original_price_unverified", "original_promotion_basis_missing",
-      "original_adjustments_invalid", "legacy_security_unverified"].includes(gap)));
+      "original_adjustments_invalid", "legacy_security_unverified", "original_price_version_missing"].includes(gap)));
     if (orders.some(o => !o.price)) priceGaps.push("original_price_missing");
     if (orders.some(o => o.price?.taxRate === null)) priceGaps.push("historical_tax_basis_missing");
     source("prices", priceGaps.length ? "partial" : "observed", orders.filter(o => o.price).length,

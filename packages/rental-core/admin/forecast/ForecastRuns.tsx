@@ -272,7 +272,7 @@ export function ForecastRuns({ context, scope, locationId, query, openOrder, onS
           { key: "cutoff", label: t("当时可知截止"), value: run.evaluation.cutoff },
           { key: "zone", label: t("营业时区"), value: run.evaluation.timeZone },
           { key: "horizon", label: t("预测天数"), value: run.evaluation.horizonDays },
-          { key: "validated", label: t("已验证窗口天数"), value: run.evaluation.maxValidatedHorizonDays },
+          { key: "validated", label: t("历史回测最长验证天数"), value: run.evaluation.maxValidatedHorizonDays },
           { key: "source", label: t("原固定输入"), value: <ActionButton label={t("查看原运行")} disabled={busy}
             onAction={() => perform(async check => {
               if (snapshot.current !== run) throw new DOMException("Aborted", "AbortError");
@@ -308,6 +308,8 @@ function EvaluationParameters({ value }: { value: ForecastEvaluation["parameters
       ...(value?.samplePolicy ? [{ key: "samplingVersion", label: t("原采样策略编号"), value: value.samplePolicy, wide: true }] : []),
       { key: "evaluation", label: t("回测方法"), value: value?.evaluationPolicy === "rolling_origin_1"
         ? t("逐日向前选模") + " · " + value.evaluationPolicy : t("旧版统计未记录逐日选模"), wide: true },
+      { key: "pricePolicy", label: t("租金可比性"), value: value?.pricePolicy === "frozen_price_version_1"
+        ? t("按原基础价、计价方案和规则版本核对") + " · " + value.pricePolicy : t("原评估未记录基础价核对口径"), wide: true },
       { key: "training", label: t("训练窗口（营业日）"), value: number(value?.trainingDays) },
       { key: "baseline", label: t("朴素基线窗口（营业日）"), value: number(value?.baselineDays) },
       { key: "weekday", label: t("同星期样本数"), value: number(value?.weekdaySamples) },
@@ -335,7 +337,8 @@ function Series({ value, compact, rolling }: { value: ForecastSeries; compact: b
       { key: "state", label: t("状态"), value: t(states[value.state]) },
       { key: "method", label: t("基线方法"), value: t(value.selected === "trailing_7_day_mean" ? "近七日均值"
         : value.selected === "same_weekday_4_week_mean" ? "前四周同星期均值" : "待核实") },
-      { key: "validated", label: t("已验证窗口天数"), value: value.validatedHorizonDays },
+      { key: "validated", label: t("历史回测验证天数"), value: value.validatedHorizonDays },
+      { key: "forecastDays", label: t("本次可用预测天数"), value: value.forecast.length },
       { key: "n", label: t(rolling ? "验证段观察数" : "原回测观察数"), value: value.quality.observations },
       { key: "mae", label: t("平均绝对误差"), value: number(value.quality.meanAbsoluteError) + " · " + value.metric.unit },
       { key: "bias", label: t("平均方向偏差"), value: number(value.quality.meanBias) + " · " + value.metric.unit },

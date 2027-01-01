@@ -26,6 +26,8 @@ export interface ForecastSourceQuery {
 export interface ForecastOriginalPrice {
   currency: RentalCurrency; taxRate: number | null; rentalAmount: number; payableAmount: number;
   depositAmount: number; preAuthAmount: number; pricingPlanVersion: string; ruleVersion: string;
+  /** 原报价使用的空间基础价。旧快照缺省，原件无可核版本时为 null，不能以当前价格回填。 */
+  priceVersionId?: string | null; priceVersion?: string | null;
   calendarVersion: string | null; quoteCreatedAt: string;
   /** 原优惠与附加费用，缺省的历史件不以现行活动补齐。 */
   adjustments?: { discountAmount: number; couponAmount: number; serviceAmount: number; fulfillmentAmount: number;
@@ -101,7 +103,7 @@ export interface ForecastBacktestPoint {
 }
 export interface ForecastBacktestGap {
   origin: string; date: string; horizonDay: number;
-  reason: "training_day_unverified" | "target_day_unverified" | "pricing_or_rule_version_changed";
+  reason: "training_day_unverified" | "target_day_unverified" | "pricing_or_rule_version_changed" | "original_price_version_missing";
   /** 训练完整但目标观察缺失时仍保留当时预测，不计入质量与区间统计。 */
   estimate?: ForecastOriginEstimate; baseline?: number; candidate?: number;
 }
@@ -126,7 +128,9 @@ export interface ForecastEvaluation {
     /** 缺省为旧件。第 2 版核迟到原件所在日，第 3 版同时核训练窗口起点当时是否已可知。 */
     samplePolicy?: "complete_known_day_2" | "complete_known_day_3";
     /** 历史评估没有该参数，其原统计只按旧口径展示。 */
-    evaluationPolicy?: "rolling_origin_1" };
+    evaluationPolicy?: "rolling_origin_1";
+    /** 旧评估只比较计价方案和规则。新评估同时核原报价冻结的基础价编号与版本。 */
+    pricePolicy?: "frozen_price_version_1" };
   /** 所有训练窗口与回测原点均在固定截止之前；候补和当前容量不加入订单序列。 */
   target: "observed_visible_booking_creation"; series: ForecastSeries[]; gaps: string[];
 }

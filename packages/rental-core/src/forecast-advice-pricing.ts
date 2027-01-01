@@ -60,7 +60,7 @@ export async function assessPricingAdvice(services:ForecastServices,actor:Foreca
   if (!draft || plan.status==="ended") {evidence.gaps.push("original_edit_draft_not_available");return;}
   if (draft.applicableItemGroupIds.length ? !draft.applicableItemGroupIds.includes(input.itemGroupId)
     : (draft.applicablePricingGroupIds?.length ?? 0)>0) evidence.gaps.push("original_draft_model_scope_not_proved");
-  if (!quotes.length || quotes.some(row=>!row.price || row.gaps.length)
+  if (!quotes.length || quotes.some(row=>!row.price?.priceVersionId || !row.price.priceVersion || row.gaps.length)
     || !original.coverage.some(row=>row.source==="prices" && row.state==="observed")) evidence.gaps.push("historical_price_and_activity_incomplete");
   if (!original.capacity || evidence.availableQuantity===null) evidence.gaps.push("original_capacity_observation_required");
   if (!history.events.length || history.events.at(-1)?.revision!==plan.revision) evidence.gaps.push("original_marketing_history_incomplete");

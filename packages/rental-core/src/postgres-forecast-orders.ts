@@ -37,6 +37,7 @@ interface Original {
   createdAt: Date; consumedAt: Date | null; consumedOrderId: string | null;
   rentalAmount: string; payableAmount: string; depositAmount: string; preAuthAmount: string; currency: string; taxRate: string | null;
   pricingPlanVersion: string; ruleVersion: string; calendarVersion: string | null;
+  priceVersionId: string | null; priceVersion: string | null;
   discountAmount: string; couponAmount: string; serviceAmount: string; fulfillmentAmount: string;
   appliedDiscountPlanIds: unknown; couponEvaluation: unknown; legacyDepositUnverified: boolean;
 }
@@ -70,7 +71,7 @@ export async function forecastOrderSources(tx: Prisma.TransactionClient, actor: 
     "createdAt","consumedAt","consumedOrderId","rentalAmount"::text,"payableAmount"::text,"depositAmount"::text,"preAuthAmount"::text,
     "discountAmount"::text,"couponAmount"::text,"serviceAmount"::text,"fulfillmentAmount"::text,
     "appliedDiscountPlanIds","couponEvaluation","legacyDepositUnverified",
-    currency,"taxRate"::text,"pricingPlanVersion","ruleVersion","calendarVersion" FROM rental_quotes
+    currency,"taxRate"::text,"pricingPlanVersion","ruleVersion","priceVersionId","priceVersion","calendarVersion" FROM rental_quotes
     WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId}
       AND id IN (SELECT jsonb_array_elements_text(CAST(${JSON.stringify([...new Set(orders.map(o => o.quoteId))])} AS JSONB)))`);
   const receipts = await tx.$queryRaw<Receipt[]>(sql`SELECT "orderId","createdAt","updatedAt","requestHash",response,status
@@ -124,6 +125,10 @@ export async function forecastOrderSources(tx: Prisma.TransactionClient, actor: 
     if (recorded && !quote.legacyDepositUnverified) row.price = price.safeParse({ ...quote, quoteCreatedAt: quote.createdAt.toISOString(), scope: "order" }).data ?? null;
     if (quote.legacyDepositUnverified) gaps.push("legacy_security_unverified");
     if (row.price) {
+      // 版本缺失只限制可比性，已冻结的原报价金额仍应在事实表可见。
+      row.price.priceVersionId = forecastId.safeParse(quote.priceVersionId).data ?? null;
+      row.price.priceVersion = quote.priceVersion?.trim() ? quote.priceVersion : null;
+      if (!row.price.priceVersionId || !row.price.priceVersion) gaps.push("original_price_version_missing");
       const adjustments = z.object({ discountAmount: amount, couponAmount: amount, serviceAmount: amount,
         fulfillmentAmount: amount }).safeParse(quote).data;
       if (adjustments) {

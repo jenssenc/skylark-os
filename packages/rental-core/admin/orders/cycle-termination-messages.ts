@@ -2,6 +2,11 @@ import type { AdminMessages } from "@rental-os/platform-admin/locale";
 
 export const cycleTerminationMessages: AdminMessages = {
   "提前终止通知与复核": "Early termination notices and review",
+  "已核交回复核收据": "Verified return review receipt",
+  "收据原协议": "Receipt agreement", "收据原订单": "Receipt order", "收据登记修订": "Receipt revision",
+  "收据原发生时刻": "Original receipt time", "收据来源摘要": "Receipt source digest",
+  "读取本次原协议": "Read this original agreement",
+  "本结果已按原操作核实。最新协议、实际交回与收退请继续沿原件分别核对。": "This result was verified using the original operation. Review the latest agreement, returns and funds separately.",
   "通知、整单交回和终止复核分别登记。收退款、押金与企业债权请沿原单逐项核对。": "Notices, full returns and termination reviews are recorded separately. Check payments, refunds, security and company receivables on the original order.",
   "本版未提供终止通知记录，请核对原单。": "Termination notice history is unavailable in this version. Check the original order.",
   "截至核对时点暂无终止通知。": "No termination notices as of this review.",

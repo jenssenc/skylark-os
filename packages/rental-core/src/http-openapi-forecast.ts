@@ -13,9 +13,10 @@ const nullable = (schema: SchemaObject): SchemaObject => ({ ...schema, nullable:
 const range = { startAt: at, endAt: at };
 const priceFields = { currency: text, taxRate: nullable(amount), rentalAmount: amount, payableAmount: amount, depositAmount: amount,
   preAuthAmount: amount, pricingPlanVersion: text, ruleVersion: text, calendarVersion: nullable(text), quoteCreatedAt: at, scope: values("order"),
+  priceVersionId: nullable(id), priceVersion: nullable(text),
   adjustments: obj({ discountAmount: amount, couponAmount: amount, serviceAmount: amount, fulfillmentAmount: amount,
     discountPlanIds: nullable(arrayOf(id)), couponTemplate: nullable(obj({ id, version: text })) }) } satisfies Record<keyof ForecastOriginalPrice, SchemaObject>;
-const price=obj(priceFields,Object.keys(priceFields).filter(key=>key!=="adjustments"));
+const price=obj(priceFields,Object.keys(priceFields).filter(key=>!["adjustments","priceVersionId","priceVersion"].includes(key)));
 const waitlistFields = { intentId: id, revision: { type: "integer", minimum: 1 }, createdAt: at, revisionAt: at,
   demandIdentity: text, status: text, locationId: id, ...range, observedAt: nullable(at),
   originalMissing: arrayOf(obj({ itemGroupId: id, missingQuantity: nullable({ type: "integer", minimum: 1 }) })),
@@ -57,7 +58,7 @@ const estimate = { method: values("trailing_7_day_mean", "same_weekday_4_week_me
 const backtest = obj({ ...fold, actual: amount, baseline: amount, candidate: amount, assessment: obj({ ...estimate, actualKnownAt: at,
   bias: { type: "number" }, absoluteError: amount, covered: nullable({ type: "boolean" }), includedInQuality: { type: "boolean" } }) },
   [...Object.keys(fold), "actual", "baseline", "candidate"]);
-const omitted = obj({ ...fold, reason: values("training_day_unverified", "target_day_unverified", "pricing_or_rule_version_changed"),
+const omitted = obj({ ...fold, reason: values("training_day_unverified", "target_day_unverified", "pricing_or_rule_version_changed", "original_price_version_missing"),
   estimate: obj(estimate), baseline: amount, candidate: amount }, [...Object.keys(fold), "reason"]);
 const quality = { observations: count, meanAbsoluteError: nullable(amount), meanBias: nullable({ type: "number" }),
   baselineMeanAbsoluteError: nullable(amount), candidateMeanAbsoluteError: nullable(amount), empiricalCoverage: nullable({ type: "number", minimum: 0, maximum: 1 }) };
@@ -80,7 +81,7 @@ export const FORECAST_SCHEMAS: Record<string, SchemaObject> = {
     parameters: obj({ granularity: values("business_day"), trainingDays: { type: "integer", enum: [28] }, baselineDays: { type: "integer", enum: [7] },
       weekdaySamples: { type: "integer", enum: [4] }, maxOrigins: { type: "integer", enum: [35] }, minOriginsPerHorizon: { type: "integer", enum: [7] },
       residualQuantile: { type: "number", enum: [0.9] }, intervalGuarantee: values("empirical_only"), samplePolicy: values("complete_known_day_2", "complete_known_day_3"),
-      evaluationPolicy: values("rolling_origin_1") },
+      evaluationPolicy: values("rolling_origin_1"), pricePolicy: values("frozen_price_version_1") },
       ["granularity","trainingDays","baselineDays","weekdaySamples","maxOrigins","minOriginsPerHorizon","residualQuantile","intervalGuarantee"]),
     target: values("observed_visible_booking_creation"), series: arrayOf(series), gaps: arrayOf(text) }),
   ForecastEvaluationRun: obj({ ...reference, version: values("rental-forecast-run-1"), algorithm: values("rental-forecast-baseline-1"),

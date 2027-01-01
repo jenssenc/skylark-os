@@ -5,7 +5,10 @@ import { roundMoney } from "./money";
 import type { ForecastBacktestGap, ForecastBacktestPoint, ForecastEvaluation, ForecastMethod, ForecastMetric, ForecastOriginEstimate, ForecastSeries, ForecastSourceRun } from "./forecast";
 
 interface Event { day: number; knownAt: number; value: number }
-interface MetricEvents { metric: ForecastMetric; events: Event[]; unavailableDays: Set<number>; gaps: Set<string>; versions: Map<string, number> }
+interface MetricEvents {
+  metric: ForecastMetric; events: Event[]; unavailableDays: Set<number>; gaps: Set<string>;
+  versions: Map<string, number>; unverifiedVersionAt?: number;
+}
 const average = (values: number[]) => values.reduce((sum, n) => sum + n, 0) / values.length;
 const six = (value: number) => Math.round(value * 1000000) / 1000000;
 const midnight = (day: number, zone: string) => businessInstantAt(businessDateKeyFromIndex(day), 0, zone);
@@ -50,8 +53,15 @@ function metricEvents(input: ForecastSourceRun["input"]) {
     if (row.price) {
       const { currency, taxRate, rentalAmount } = row.price;
       const rent = get({ kind: "quoted_rent", itemGroupId: null, unit: "currency", currency, taxRate });
-      const version = JSON.stringify([row.price.pricingPlanVersion, row.price.ruleVersion]);
-      rent.versions.set(version, Math.min(knownAt, rent.versions.get(version) ?? Infinity));
+      // 同一计价方案可以引用不同的空间基础价。旧快照缺该证据时不猜版本，也不抹掉已知租金。
+      const { pricingPlanVersion, ruleVersion, priceVersionId, priceVersion } = row.price;
+      if (priceVersionId && priceVersion) {
+        const version = JSON.stringify([pricingPlanVersion, ruleVersion, priceVersionId, priceVersion]);
+        rent.versions.set(version, Math.min(knownAt, rent.versions.get(version) ?? Infinity));
+      } else {
+        rent.unverifiedVersionAt = Math.min(knownAt, rent.unverifiedVersionAt ?? Infinity);
+        rent.gaps.add("original_price_version_missing");
+      }
       if (taxRate === null) {
         rent.unavailableDays.add(day); rent.gaps.add("historical_tax_basis_missing");
         markUnknown(missingTax,currency,day);
@@ -163,6 +173,8 @@ function projectSeries(metric: MetricEvents, first: number, before: number, cuto
   if (events.some(event => event.knownAt > midnight(event.day + 1, zone))) gaps.add("late_original_booking_evidence");
   // 不能让稍后才出现的计价版本改变先前原点的选模或校准。
   const changedAt = [...metric.versions.values()].sort((a, b) => a - b)[1] ?? Infinity;
+  const versionGapAt = (instant: number) => changedAt <= instant ? "pricing_or_rule_version_changed" as const
+    : (metric.unverifiedVersionAt ?? Infinity) <= instant ? "original_price_version_missing" as const : undefined;
   const missing: ForecastBacktestGap[] = [];
   const output: ForecastSeries = { metric: metric.metric, state: "insufficient", selected: "none", validatedHorizonDays: 0,
     observed: [], forecast: [], backtest: [], backtestGaps: missing, quality: { observations: 0, meanAbsoluteError: null, meanBias: null,
@@ -182,14 +194,14 @@ function projectSeries(metric: MetricEvents, first: number, before: number, cuto
   const prior: Result[] = [];
   for (let origin = start + 28; origin < before; origin++) {
     const originAt = midnight(origin, zone);
-    const history = changedAt <= originAt ? null : trail(events, origin - 28, origin, originAt, unavailableDays);
+    const versionGap = versionGapAt(originAt);
+    const history = versionGap ? null : trail(events, origin - 28, origin, originAt, unavailableDays);
     const choice = history && decide(prior, origin, originAt, horizon, zone);
     for (let offset = 0; offset < horizon && origin + offset < before; offset++) {
       const target = origin + offset;
       const keys = { origin: businessDateKeyFromIndex(origin), date: businessDateKeyFromIndex(target), horizonDay: offset + 1 };
       if (!history || !choice) {
-        if (origin >= reportFrom) missing.push({ ...keys, reason: changedAt <= originAt
-          ? "pricing_or_rule_version_changed" : "training_day_unverified" });
+        if (origin >= reportFrom) missing.push({ ...keys, reason: versionGap ?? "training_day_unverified" });
         continue;
       }
       const predicted = estimate(history, offset, choice, round);
@@ -232,7 +244,7 @@ function projectSeries(metric: MetricEvents, first: number, before: number, cuto
   }
   const current = trail(events, before - 28, before, cutoff, unavailableDays);
   if (!current) gaps.add("training_day_unverified");
-  if (current && changedAt > cutoff && choice.validated === horizon && choice.independent) {
+  if (current && !versionGapAt(cutoff) && choice.validated === horizon && choice.independent) {
     output.selected = choice.method;
     output.state = choice.method === "same_weekday_4_week_mean" ? "forecast" : "baseline";
     if (output.state === "baseline") gaps.add("candidate_not_better_than_baseline");
@@ -257,7 +269,7 @@ export function evaluateForecast(run: ForecastSourceRun, horizonDays: number): F
     cutoff: input.asOf, timeZone: zone, horizonDays, maxValidatedHorizonDays: Math.max(0, ...series.map(s => s.validatedHorizonDays)),
     parameters: { granularity: "business_day", trainingDays: 28, baselineDays: 7, weekdaySamples: 4,
       maxOrigins, minOriginsPerHorizon: minSamples, residualQuantile: 0.9, intervalGuarantee: "empirical_only", samplePolicy: "complete_known_day_3",
-      evaluationPolicy: "rolling_origin_1" },
+      evaluationPolicy: "rolling_origin_1", pricePolicy: "frozen_price_version_1" },
     target: "observed_visible_booking_creation", series,
     gaps: ["observed_bookings_are_not_total_demand", "no_automatic_business_action",
       ...(input.orders.some(o => o.lifecycle === null) ? ["some_historical_lifecycle_unavailable"] : [])] };

@@ -46,6 +46,8 @@ function Agreements({ owner }: { owner: Owner }) {
   const { href, language } = useSite(), en = language === "en", navigate = useNavigate();
   const [params] = useSearchParams(), agreementId = params.get("agreementId"), page = Number(params.get("page") ?? 1);
   const [view, setView] = useState<RentalCycleAgreement>(), [list, setList] = useState<RentalCyclePage>();
+  const [terminationReceipt, setTerminationReceipt] = useState<RentalCycleReceipt>();
+  const confirmedTermination = useRef<RentalCycleReceipt | undefined>(undefined);
   const [loading, setLoading] = useState(false), [error, setError] = useState(""), [revision, update] = useState(0);
   const [accepted, setAccepted] = useState(false), [wholePeriod, setWholePeriod] = useState(false), [expired, setExpired] = useState(false);
   const [proposed, setProposed] = useState(""), [offer, setOffer] = useState<RentalCycleRenewalPreview>();
@@ -56,9 +58,10 @@ function Agreements({ owner }: { owner: Owner }) {
   const command = useCycleConfirmation(owner);
   useLayoutEffect(() => { lifetime.current.active = true; return () => { lifetime.current.active = false; lifetime.current.generation++; }; }, []);
   const current = (generation: number) => lifetime.current.active && generation === lifetime.current.generation && owner.current() && !document.hidden;
-  const clear = () => {
+  const clear = (keepReceipt = false) => {
     lifetime.current.generation++; currentView.current = undefined;
     setView(undefined); setList(undefined); setProposed(""); resetOffer(); setLoading(false);
+    if (!keepReceipt) { confirmedTermination.current = undefined; setTerminationReceipt(undefined); }
   };
   const fail = (failure: unknown) => {
     if (failure instanceof Error && failure.message === "cycle_termination_refused") {
@@ -100,6 +103,9 @@ function Agreements({ owner }: { owner: Owner }) {
         if (result.agreementId !== agreementId || result.planHash !== result.plan?.planHash || result.quoteId !== result.plan.terms.quoteId
           || result.currency !== result.plan.currency || !["draft", "active", "withdrawn"].includes(result.status)
           || !Number.isFinite(Date.parse(result.observedAt))) throw new Error("cycle_scope");
+        const recorded = confirmedTermination.current;
+        if (recorded?.agreementId === result.agreementId && (result.revision < recorded.revision
+          || result.planHash !== recorded.planHash || result.orderId !== recorded.orderId)) throw new Error("cycle_scope");
         currentView.current = result; setView(result);
       } else {
         if (!Number.isSafeInteger(page) || page < 1 || page > 100000) throw new Error("cycle_scope");
@@ -135,7 +141,9 @@ function Agreements({ owner }: { owner: Owner }) {
   };
   const complete = (result: RentalCycleReceipt | undefined) => {
     if (result && (result.action === "termination_notice" || result.action === "termination_withdraw") && owner.current()) {
-      clear(); navigate(path(result.agreementId), { replace: true }); update(n => n + 1); return;
+      clear(); confirmedTermination.current = result; setTerminationReceipt(result);
+      if (result.agreementId === agreementId) update(n => n + 1);
+      return;
     }
     if (result?.orderId && owner.current()) navigate(href(orderPath(result.orderId, owner.workspaceCode)));
   };
@@ -246,7 +254,7 @@ function Agreements({ owner }: { owner: Owner }) {
   return <div className="personal-waitlist">
     <div className="wait-actions">
       {agreementId && <Link className="button button-outline" to={path()}>{en ? "Agreement directory" : "协议目录"}</Link>}
-      <button type="button" className="button button-outline" disabled={command.busy || loading} onClick={() => { clear(); update(n => n + 1); }}>{en ? "Read again" : "重新读取"}</button>
+      <button type="button" className="button button-outline" disabled={command.busy || loading} onClick={() => { clear(true); update(n => n + 1); }}>{en ? "Read again" : "重新读取"}</button>
     </div>
     {command.blocked && <p role="alert">{en ? "Reliable operation storage is unavailable. Restore storage before confirming." : "原操作无法可靠保存，请恢复浏览器存储后办理。"}</p>}
     {command.pending && <section className="wait-item"><p role="status">{en ? "Result unverified. Check the original operation." : "办理结果待核，请查询原操作。"}</p>
@@ -255,6 +263,19 @@ function Agreements({ owner }: { owner: Owner }) {
         const generation = lifetime.current.generation; setError("");
         void command.run(undefined, () => current(generation)).then(result => { if (current(generation)) complete(result); }).catch(failure => { if (current(generation)) fail(failure); });
       }}>{en ? "Check original result" : "核对原结果"}</button>
+    </section>}
+    {terminationReceipt && <section className="wait-item" role="status">
+      <h3>{terminationReceipt.action === "termination_notice" ? (en ? "Original notice recorded" : "原通知已登记")
+        : (en ? "Original notice withdrawal recorded" : "原通知撤回已登记")}</h3>
+      <p>{en ? "Original operation" : "原操作"} · {terminationReceipt.operationId}</p>
+      <p>{en ? "Original agreement" : "原协议"} · {terminationReceipt.agreementId} · {en ? "Recorded revision" : "登记修订"} {terminationReceipt.revision}</p>
+      <p>{en ? "Notice revision" : "通知修订"} · {terminationReceipt.noticeRevision}</p>
+      <p>{en ? "Original order" : "原订单"} · {terminationReceipt.orderId}</p>
+      <p>{en ? "Original recorded time" : "原发生时刻"} · {terminationReceipt.occurredAt}</p>
+      <p>{en ? "This result was verified using the original operation. Review the latest agreement, returns and funds separately."
+        : "本结果已按原操作核实。最新协议、实际交回与收退请继续沿原件分别核对。"}</p>
+      {terminationReceipt.agreementId !== agreementId && <Link className="button button-outline" to={path(terminationReceipt.agreementId)}>
+        {en ? "Read this original agreement" : "读取本次原协议"}</Link>}
     </section>}
     {error && <p role="alert">{error}</p>}
     {loading && <p role="status">{en ? "Reading original records…" : "正在读取原件…"}</p>}

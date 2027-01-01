@@ -83,6 +83,8 @@ export function ForecastSources({ input, openOrder, assertCurrent }: {
       { key: "preauth", label: t("预授权"), value: money(row.price.preAuthAmount, row.price.currency) },
       { key: "tax", label: t("税率"), value: row.price.taxRate ?? t("待核实") },
       { key: "priced", label: t("原报价创建时间"), value: at(row.price.quoteCreatedAt) },
+      { key: "base", label: t("原基础价编号与版本"), value: [row.price.priceVersionId ?? t("待核实"),
+        row.price.priceVersion ?? t("待核实")].join(" · "), wide: true },
       { key: "plan", label: t("历史计价依据"), value: [row.price.pricingPlanVersion, row.price.ruleVersion,
         row.price.calendarVersion ?? t("待核实")].join(" · "), wide: true }
     ] : [{ key: "price", label: t("原报价金额"), value: t("待核实") }]),

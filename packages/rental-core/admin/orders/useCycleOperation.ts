@@ -27,7 +27,7 @@ function parse(value: unknown): CycleReference | null {
   return Object.keys(ref).length === 5 ? ref : null;
 }
 
-export function useCycleOperation(scope: string, onDenied: () => void) {
+export function useCycleOperation(scope: string, onDenied: () => void, canReceive: () => boolean) {
   const { t } = useLocale();
   const { session, getSession, runtime, requestOriginal, references } = useRentalOrderContext();
   const owner = rentalOrderSessionScope(session), key = owner ? "rental:cycle:v1:" + owner : "";
@@ -83,19 +83,24 @@ export function useCycleOperation(scope: string, onDenied: () => void) {
   const pending = read();
   const blocked = pending.blocked || !key || !storage || !locks;
   const run = async (submission?: { reference: CycleReference; check(): void; send(): Promise<RentalCycleOriginal> }) => {
-    check(submission?.reference.action);
+    // 切到后台再返回时，旧请求也不能清除待核引用。只允许新页面按原操作号核对。
+    const checkPage = (action?: CycleAction) => {
+      check(action);
+      if (!canReceive()) throw new DOMException(t("周期协议范围已变化"), "AbortError");
+    };
+    checkPage(submission?.reference.action);
     if (blocked || !locks || inFlight.current) throw new Error(t("无法可靠保存原操作"));
     inFlight.current = true; setBusy(true);
     try {
       return await locks.request(key, { ifAvailable: true }, async lock => {
-        check(submission?.reference.action);
+        checkPage(submission?.reference.action);
         const saved = read(), ref = submission?.reference ?? saved.pending;
         if (!lock || saved.blocked || !ref || !parse(ref) || (submission ? !!saved.pending : JSON.stringify(ref) !== JSON.stringify(pending.pending)))
           throw new Error(t("原操作已变化，请重新核对"));
-        check(ref.action);
+        checkPage(ref.action);
         if (submission) { submission.check(); references.retain(storage, key, ref); redraw(n => n + 1); }
         const result = await protect(() => submission ? submission.send() : api.original(ref.operationId));
-        check(ref.action);
+        checkPage(ref.action);
         if (ref.action === "termination_record" && matchesCycleRefusal(result, {
           ...ref, action: ref.action, agreementId: ref.agreementId!, revision: ref.revision!, orderId: ref.orderId!,
           noticeRevision: ref.noticeRevision!, sourceHash: ref.sourceHash!
@@ -122,7 +127,7 @@ export function useCycleOperation(scope: string, onDenied: () => void) {
           || ref.agreementId && ref.agreementId !== result.agreementId || ref.sequence && ref.sequence !== result.sequence
           || ref.billId && ref.billId !== result.billId || ref.changeId && ref.changeId !== result.changeId
           || ref.action === "termination_record" && (result.orderId !== ref.orderId || result.noticeRevision !== ref.noticeRevision
-            || result.sourceHash !== ref.sourceHash)
+            || result.sourceHash !== ref.sourceHash || !Number.isFinite(Date.parse(result.occurredAt)))
           || ref.action === "reschedule_prepare" && (ref.orderId !== result.orderId || result.sourceHash !== ref.sourceHash
             || result.quoteId !== ref.quoteId || !cycleRescheduleProposalId(result.proposalId)))
           throw new Error(t("办理结果待核，请查询原操作"));

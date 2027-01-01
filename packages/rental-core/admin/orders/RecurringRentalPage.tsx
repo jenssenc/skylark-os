@@ -1,5 +1,5 @@
 /** 周期协议复用原订单宿主。协议、原单、账期和收退投影分别核对，旧身份及旧修订不能继续办理。 */
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useParams, useSearchParams } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 import { resolveCorePageLocation } from "@rental-os/core-contracts";
@@ -39,7 +39,23 @@ function Agreements({ scope, agreementId }: { scope: string; agreementId?: strin
   const { compact, toggle } = useCompactList();
   const [denied, setDenied] = useState(false), [editing, setEditing] = useState<CyclePanelEdit>();
   const [receipt, setReceipt] = useState<RentalCycleReceipt>(), [refreshFailed, setRefreshFailed] = useState(false);
-  const operation = useCycleOperation(scope, () => { setDenied(true); setEditing(undefined); setReceipt(undefined); });
+  const confirmedReceipt = useRef<RentalCycleReceipt | undefined>(undefined);
+  // 隐藏前发起的办理回包不能恢复已撤下的收据。
+  const visibilityVersion = useRef(0), [receiptVersion, setReceiptVersion] = useState(0);
+  const canReceive = () => !document.hidden && receiptVersion === visibilityVersion.current;
+  const operation = useCycleOperation(scope, () => {
+    setDenied(true); setEditing(undefined); confirmedReceipt.current = undefined; setReceipt(undefined);
+  }, canReceive);
+  useLayoutEffect(() => {
+    const hidden = () => {
+      if (!document.hidden) return;
+      visibilityVersion.current++;
+      setReceiptVersion(visibilityVersion.current);
+      confirmedReceipt.current = undefined; setReceipt(undefined); setRefreshFailed(false);
+    };
+    document.addEventListener("visibilitychange", hidden);
+    return () => document.removeEventListener("visibilitychange", hidden);
+  }, []);
   const available = () => !denied && operation.allowed() && host.canAccess("rental", RENTAL_ORDER_PAGES.cycles.permissions);
   const creating = !agreementId && params.get("view") === "new";
   const bills = !agreementId && !creating && params.get("tab") === "bills";
@@ -71,8 +87,18 @@ function Agreements({ scope, agreementId }: { scope: string; agreementId?: strin
         || !Object.hasOwn(cycleStatuses, result.status) || !Number.isSafeInteger(result.revision) || result.revision < 1
         || !Number.isFinite(Date.parse(result.observedAt)) || !Array.isArray(result.bills)
         || new Set(result.bills.map(row => row.billId)).size !== result.bills.length) throw new Error(t("当前周期原件不可用，请重新读取。"));
+      const recorded = confirmedReceipt.current;
+      if (recorded?.action === "termination_record" && recorded.agreementId === result.agreementId
+        && (result.revision < recorded.revision || result.planHash !== recorded.planHash || result.orderId !== recorded.orderId))
+        throw new Error(t("当前周期原件不可用，请重新读取。"));
       return result;
     }) });
+  useLayoutEffect(() => {
+    const failure = detail.error as { status?: number; response?: { status?: number } } | null;
+    if ([401, 403, 404].includes(failure?.response?.status ?? failure?.status ?? 0)) {
+      confirmedReceipt.current = undefined; setReceipt(undefined); setRefreshFailed(false); setEditing(undefined);
+    }
+  }, [detail.error]);
   const value = available() && detail.isSuccess && !detail.isPlaceholderData && detail.fetchStatus === "idle" ? detail.data : undefined;
   const current = useRef(value);
   current.current = value;
@@ -97,13 +123,14 @@ function Agreements({ scope, agreementId }: { scope: string; agreementId?: strin
   };
   const complete = async (result: RentalCycleReceipt) => {
     operation.check();
-    setEditing(undefined); setReceipt(result); setRefreshFailed(false);
+    if (!available() || !canReceive()) return;
+    setEditing(undefined); confirmedReceipt.current = result; setReceipt(result); setRefreshFailed(false);
     if (agreementId !== result.agreementId) return;
     try { await detail.refetch({ throwOnError: true }); }
-    catch { if (available()) setRefreshFailed(true); }
+    catch { if (available() && canReceive()) setRefreshFailed(true); }
   };
   // 已核收据先卸载草稿的离页保护，避免保存中跳转被同一表单拦截。
-  const nextAgreement = receipt && receipt.agreementId !== agreementId ? receipt.agreementId : undefined;
+  const nextAgreement = receipt && receipt.action !== "termination_record" && receipt.agreementId !== agreementId ? receipt.agreementId : undefined;
   useEffect(() => {
     if (nextAgreement && available()) go(nextAgreement);
   }, [nextAgreement]);
@@ -121,6 +148,18 @@ function Agreements({ scope, agreementId }: { scope: string; agreementId?: strin
     <RecordDetailStack>
       {recovery}
       {receipt && <Alert type="success" title={t("周期原操作已核实")} description={receipt.operationId + " · " + receipt.agreementId + " · " + receipt.revision} />}
+      {receipt?.action === "termination_record" && <ListSection title={t("已核交回复核收据")}>
+        <RecordFacts items={[
+          { key: "agreement", label: t("收据原协议"), value: receipt.agreementId, wide: true },
+          { key: "order", label: t("收据原订单"), value: receipt.orderId, wide: true },
+          { key: "revision", label: t("收据登记修订"), value: receipt.revision },
+          { key: "notice", label: t("通知修订"), value: receipt.noticeRevision },
+          { key: "time", label: t("收据原发生时刻"), value: receipt.occurredAt },
+          { key: "source", label: t("收据来源摘要"), value: receipt.sourceHash, wide: true }
+        ]} />
+        <p>{t("本结果已按原操作核实。最新协议、实际交回与收退请继续沿原件分别核对。")}</p>
+        {receipt.agreementId !== agreementId && <Button onClick={() => go(receipt.agreementId)}>{t("读取本次原协议")}</Button>}
+      </ListSection>}
       {refreshFailed && <Alert type="warning" title={t("原操作已完成，最新原件读取失败，请重新读取。")} />}
       {creating && !receipt && operation.allowed("draft") && <CycleDraftForm operation={operation} scope={scope}
         quoteId={cycleId(params.get("quoteId")) ? params.get("quoteId")! : undefined} onComplete={complete} />}

@@ -75,23 +75,26 @@ export function InsuranceClaimCaseFacts({ value, orderCurrency }: { value: Insur
       <RecordFacts items={[
         { key: "claim", label: t("保险人原案件号"), value: value.decision.externalClaimId, wide: true },
         { key: "requirement", label: t("原要求编号"), value: value.decision.requirementId ?? "—", wide: true },
-        { key: "approved", label: t("原核定金额"), value: money(value.decision.approved) },
+        { key: "approved", label: t("原核定金额"), value: policyMoney(value.decision.approved) },
         { key: "observed", label: t("原观察时间（UTC）"), value: insuranceCaseTime(value.decision.observedAt) ?? t("待核实") },
         { key: "reason", label: t("原依据"), value: value.decision.reason, wide: true }
       ]} />
       {value.decision.decisions.map(row => <RecordFacts key={source(row.source)} items={[
         { key: "source", label: t("原检查与异常序号"), value: source(row.source), wide: true },
-        { key: "amount", label: t("保险人逐项核定"), value: money(row.amount) },
+        { key: "amount", label: t("保险人逐项核定"), value: policyMoney(row.amount) },
         { key: "reason", label: t("原核定依据"), value: row.decisionReference, wide: true }
       ]} />)}
     </RecordDisclosure>}
-    <RecordDisclosure title={t("已核款汇总")}><RecordFacts items={Object.entries(insuranceCaseBeneficiaries).map(([key, label]) => ({
-      key, label: t(label), value: money(value.verified?.[key as keyof NonNullable<InsuranceClaimDetail["verified"]>])
-    }))} /></RecordDisclosure>
+    <RecordDisclosure title={t("已核款汇总")}>
+      <Alert type="info" title={t("核定金额与已核赔款沿原保单币种，核损与客户应收沿原订单币种。")} />
+      <RecordFacts items={Object.entries(insuranceCaseBeneficiaries).map(([key, label]) => ({
+        key, label: t(label), value: policyMoney(value.verified?.[key as keyof NonNullable<InsuranceClaimDetail["verified"]>])
+      }))} />
+    </RecordDisclosure>
     {value.reconciliation && <RecordDisclosure title={t("原应收核对")}><RecordFacts items={[
       { key: "assessed", label: t("原始核损"), value: money(value.reconciliation.assessed) },
       { key: "charge", label: t("原客户应收"), value: money(value.reconciliation.customerCharge) },
-      { key: "received", label: t("已核商户赔款"), value: money(value.reconciliation.verifiedTenantPayment) },
+      { key: "received", label: t("已核商户赔款"), value: policyMoney(value.reconciliation.verifiedTenantPayment) },
       { key: "review", label: t("状态"), value: t(value.reconciliation.reviewRequired ? "仍需原复核" : "按原结果查阅") },
       { key: "reasons", label: t("原依据"), value: value.reconciliation.reasons.map(t).join(" · ") || "—", wide: true }
     ]} /></RecordDisclosure>}

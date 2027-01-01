@@ -3,6 +3,7 @@
   <view class="section cycles">
     <view class="muted">{{serviceName}}</view>
     <button class="btn" disabled="{{busy || loading}}" bindtap="onReload">按当前范围重新读取</button>
+    <view wx:if="{{terminationReceipt}}" class="card"><text selectable="true">{{terminationReceipt}}</text></view>
     <view wx:if="{{error}}" class="card"><text>{{error}}</text></view>
     <button wx:if="{{switchTo}}" class="btn" disabled="{{busy}}" bindtap="onSwitchService">核对并切换原服务</button>
     <view wx:if="{{pending}}" class="card"><view class="subtitle">办理结果待核，请查询原操作。</view><text selectable="true">{{pending}} · {{pendingAgreement}}</text>

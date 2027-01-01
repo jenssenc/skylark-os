@@ -218,6 +218,7 @@ const messages: Record<string, string> = {
   "原收款人": "Original recipient", "原收款授权": "Original payment authority", "原资金凭据": "Original funds evidence",
   "核实时间（UTC）": "Verification time (UTC)", "待逐笔核实": "Individual verification required",
   "已核款汇总": "Verified payment summary", "原应收核对": "Original receivable reconciliation",
+  "核定金额与已核赔款沿原保单币种，核损与客户应收沿原订单币种。": "Assessments and verified insurance payments use the original policy currency. Loss assessments and customer receivables use the original order currency.",
   "已核商户赔款": "Verified merchant payment", "仍需原复核": "Original review still required",
   "按原结果查阅": "Review original result", "理赔原历史": "Original claim history",
   "保险人原结果观察": "Original insurer observation", "原请求结果待核": "Original request result unknown",

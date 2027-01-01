@@ -1,1 +1,2 @@
 :host { display: block; }
+.kv__value { overflow-wrap: anywhere; word-break: break-all; }
