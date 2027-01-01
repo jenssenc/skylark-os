@@ -29,7 +29,8 @@ import { createTicketsAiResultReaders } from "./tickets-results.mjs";
 import { createTicketsAiRunner } from "./tickets-runner.mjs";
 import { createTicketsAiStepEvidence } from "./tickets-evidence.mjs";
 import { readTicketsAiDiagnostics } from './tickets-diagnostics.mjs';
-import { bindTicketsReadCollaborationTask, type TicketsReadCollaborationInstallation, type TicketsCollaborationWakeup } from './tickets-collaboration-task.mjs';
+import { bindTicketsReadCollaborationTask, assertTicketsMissingCollaborationOriginal,
+  type TicketsReadCollaborationInstallation, type TicketsCollaborationWakeup } from './tickets-collaboration-task.mjs';
 import { ticketsReadCollaborationContract } from './tickets-collaboration.mjs';
 
 type Tx = Prisma.TransactionClient;
@@ -73,8 +74,23 @@ export function createTicketsAiRequests(input: {
       installation: input.readCollaboration, auth: input.auth, principals: input.principals, assertDataAvailable: input.assertDataAvailable,
       readCollaborationMemberOn: input.readCollaborationMemberOn, onWakeup: input.onCollaborationWakeup, request, signal });
   };
+  const originalTaskAuthority = async (request: TicketsAiRequest, signal: AbortSignal) => {
+    const scene = new TicketsAiAuthority(db, input.tickets, input.subscriptions, signal, clock);
+    const authority = await createPublicTenantTaskAuthority({ db, auth: input.auth, principals: input.principals,
+      readCollaborationMemberOn: input.readCollaborationMemberOn,
+      creationPermission: "example-tickets:ticket:start", entryPermission: ticketsAiEntryPermission, clock,
+      assertDataAvailable: input.assertDataAvailable, assertTaskAction: scene.assertTaskAction.bind(scene), assertReference: scene.assertReference.bind(scene) }).bind(request, signal);
+    return { scene, authority };
+  };
   return Object.freeze({ collaborationContract,
     async consumeReadCollaboration(action: 'status' | 'create' | 'original' | 'controlState' | 'control', request: TicketsAiRequest, value: unknown, signal: AbortSignal) {
+      if (!collaborationContract && action === 'original') {
+        const locator = operationRef.parse(value), { scene, authority } = await originalTaskAuthority(request, signal);
+        try {
+          await assertTicketsMissingCollaborationOriginal({ scene, bound: authority, locator });
+          throw new TicketsAiSceneError('authority_unavailable');
+        } finally { authority.close(); }
+      }
       const current = await collaboration(request, signal);
       try {
         if (action === 'create') return await current.create(value);
@@ -116,11 +132,7 @@ export function createTicketsAiRequests(input: {
       }
       finally { current.close(); }
     }
-    const scene = new TicketsAiAuthority(db, input.tickets, input.subscriptions, signal, clock);
-    const originalAuthority = await createPublicTenantTaskAuthority({ db, auth: input.auth, principals: input.principals,
-      readCollaborationMemberOn: input.readCollaborationMemberOn,
-      creationPermission: "example-tickets:ticket:start", entryPermission: ticketsAiEntryPermission, clock,
-      assertDataAvailable: input.assertDataAvailable, assertTaskAction: scene.assertTaskAction.bind(scene), assertReference: scene.assertReference.bind(scene) }).bind(request, signal);
+    const { scene, authority: originalAuthority } = await originalTaskAuthority(request, signal);
     // Root action observations also use one original Native: the public action
     // checker re-reads identity/policy repeatedly. Separate autocommit schema
     // scans at each read needlessly consume the original preparation interval.
@@ -133,6 +145,8 @@ export function createTicketsAiRequests(input: {
       readMetadataInTransaction: (taskId: string, tx: Tx) => originalAuthority.actionOn(tx, taskId, "read_metadata") } });
     let collaborationObservation: Awaited<ReturnType<typeof collaboration>> | undefined;
     try {
+      if (action === 'result' && !collaborationContract)
+        await assertTicketsMissingCollaborationOriginal({ scene, bound, locator: taskRef.parse(command) });
       const tasks = createPublicAiTaskPersistence({ db, actions: bound.actions, transactions, clock, creation: scene.creation(bound),
         creationReceipt: { async resolve(sceneCode, inputRef) {
           if (sceneCode !== TICKETS_START_TOOL.scene) throw new TicketsAiSceneError("permission_denied");

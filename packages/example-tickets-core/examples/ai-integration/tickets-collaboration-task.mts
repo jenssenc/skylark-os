@@ -13,6 +13,8 @@ import { identifyAiCollaborationCreation, aiCollaborationOriginalReference, isAi
   type AiInstalledCollaborationPlan } from '@rental-os/ai-native-server/collaboration-plan';
 import { aiTaskAccessFromContext, createPublicTaskObservation, createPublicTaskDeliveryEvidenceSource } from '@rental-os/ai-native-server/task-observation';
 import { createPublicTaskDeliveryView } from '@rental-os/ai-native-server/task-delivery-presentation';
+import { TICKETS_CORE_ID } from '@rental-os/example-tickets-core';
+import { TICKETS_READ_COLLABORATION } from '@rental-os/example-tickets-core/ai-http';
 import { TicketsAiAuthority, TicketsAiSceneError, TicketsAiUnknownError, TICKETS_AI_TRANSACTION,
   TICKETS_AI_RETENTION_MS, ticketsAiPrincipal, type TicketsBoundAuthority } from './tickets-authority.mjs';
 import { createTicketsReadCollaborationScope, TICKETS_COLLABORATION_PERMISSION as permission, TICKETS_COLLABORATION_OPERATIONS as operations,
@@ -31,6 +33,51 @@ const unavailable = () => new TicketsAiSceneError('original_evidence_unavailable
 /** 仅说明原版本无法由本安装解释；不交付正文或授予历史任务执行权。 */
 export class TicketsCollaborationOriginalVersionUnavailableError extends TicketsAiSceneError {
   constructor() { super('original_evidence_unavailable'); }
+}
+type OriginalVersionTask = { id: string; scopeId: string; sceneCode: string; sceneVersion: string };
+const originalVersionTaskSelect = { id: true, scopeId: true, sceneCode: true, sceneVersion: true } satisfies Prisma.AiTaskSelect;
+async function needsOriginalVersionOn(tx: Tx, scene: TicketsAiAuthority, bound: TicketsBoundAuthority,
+  context: Parameters<typeof ticketsAiPrincipal>[0], task: OriginalVersionTask, template: { coreId: string; id: string }) {
+  if (!isAiCollaborationScene(task.sceneCode)) return false;
+  const access = aiTaskAccessFromContext(context, task.id, scene.clock());
+  const original = await tx.aiCollaboration.findUnique({ where: { scopeId_rootTaskId: { scopeId: task.scopeId, rootTaskId: task.id } } });
+  if (!original || original.rootTaskId !== task.id || original.scopeId !== task.scopeId || original.scopeKind !== access.scope.kind
+    || original.ownerId !== access.actorId || original.templateId !== task.sceneCode || String(original.templateVersion) !== task.sceneVersion) return false;
+  // 原快照只识别本模板的历史任务，不以当前模板解释，也不把其他场景的同号当遗留。
+  const reference = aiCollaborationOriginalReference(original);
+  if (reference?.coreId !== template.coreId || reference.id !== template.id) return false;
+  await scene.tickets.withTransaction(tx, service => service.assertOriginalTaskRead(ticketsAiPrincipal(context)));
+  await bound.principalOn(tx);
+  return true;
+}
+
+/** 仅供仍安装完整 AI 的原应用核对已知旧号。缺当前模板时不能构造 binding
+ * 或交付成果；只有原根与当前原读权均可证明时才给既定的人工核对提示。 */
+export async function assertTicketsMissingCollaborationOriginal(input: { scene: TicketsAiAuthority; bound: TicketsBoundAuthority;
+  locator: { operationId: string } | { taskId: string } }): Promise<void> {
+  const { scene, bound, locator } = input;
+  await scene.database.$transaction(async tx => {
+    const context = await bound.principalOn(tx), who = await scene.owner(tx, context);
+    await scene.tickets.withTransaction(tx, service => service.assertOriginalTaskRead(who.principal));
+    let task: OriginalVersionTask | null = null;
+    if ('taskId' in locator) {
+      const access = aiTaskAccessFromContext(context, locator.taskId, scene.clock());
+      task = await tx.aiTask.findFirst({ where: access.where, select: originalVersionTaskSelect });
+    } else {
+      const owner = { scopeId: who.scopeId, audience: 'OPERATOR' as const, ownerKind: 'USER' as const, ownerId: who.actorId };
+      const original = await tx.aiTaskOriginalRequest.findUnique({ where: { scopeId_audience_ownerKind_ownerId_requestKey: {
+        ...owner, requestKey: locator.operationId } } });
+      if (original) {
+        const tasks = await tx.aiTask.findMany({ where: { ...owner, inputRef: original.id, archivedAt: null,
+          sceneCode: original.sceneCode, sceneVersion: original.sceneVersion }, take: 2, select: originalVersionTaskSelect });
+        if (tasks.length === 1) task = tasks[0];
+      }
+    }
+    if (task && await needsOriginalVersionOn(tx, scene, bound, context, task, { coreId: TICKETS_CORE_ID, id: TICKETS_READ_COLLABORATION.id }))
+      throw new TicketsCollaborationOriginalVersionUnavailableError();
+    await bound.principalOn(tx);
+  }, TICKETS_AI_TRANSACTION);
+  bound.assertCurrent(); scene.active();
 }
 const nodeDispatch = aiCollaborationWorkerWakeup.omit({ scopeId: true, tenantId: true, taskId: true, dispatchKey: true, expectedFence: true });
 type NodeDispatch = ReturnType<typeof nodeDispatch.parse>;
@@ -66,20 +113,6 @@ export async function bindTicketsReadCollaborationTask(input: { database: Prisma
   const collaboration: TicketsCollaborationPersistence = createInstalledAiCollaborationPersistence({ db, binding, authority: bound, transactions,
     sources: sources.ports, clock: scene.clock, assertDataAvailable: input.assertDataAvailable, assertNodeInput: scope.assertNodeInput });
   const controls = createTicketsReadCollaborationControl({ scene, bound, scope, collaboration, contract, onWakeup });
-  const needsOriginalVersionOn = async (tx: Tx, context: Parameters<typeof ticketsAiPrincipal>[0],
-    task: { id: string; scopeId: string; sceneCode: string; sceneVersion: string }) => {
-    if (!isAiCollaborationScene(task.sceneCode)) return false;
-    const access = aiTaskAccessFromContext(context, task.id, scene.clock());
-    const original = await tx.aiCollaboration.findUnique({ where: { scopeId_rootTaskId: { scopeId: task.scopeId, rootTaskId: task.id } } });
-    if (!original || original.rootTaskId !== task.id || original.scopeId !== task.scopeId || original.scopeKind !== access.scope.kind
-      || original.ownerId !== access.actorId || original.templateId !== task.sceneCode || String(original.templateVersion) !== task.sceneVersion) return false;
-    // 原快照只识别本模板的历史任务，不以当前模板解释，也不把其他场景的同号当遗留。
-    const reference = aiCollaborationOriginalReference(original);
-    if (reference?.coreId !== binding.reference.coreId || reference.id !== binding.reference.id) return false;
-    await scene.tickets.withTransaction(tx, service => service.assertOriginalTaskRead(ticketsAiPrincipal(context)));
-    await bound.principalOn(tx);
-    return true;
-  };
   const resolve = (live: boolean) => async (sceneCode: string, inputRef: string, native?: Tx) => {
     if (sceneCode !== identity.id) throw denied();
     const read = async (tx: Tx) => {
@@ -173,7 +206,7 @@ export async function bindTicketsReadCollaborationTask(input: { database: Prisma
       if (row.sceneCode !== identity.id || row.sceneVersion !== String(identity.version)) {
         const tasks = await tx.aiTask.findMany({ where: { ...ownerFields(who), inputRef: row.id, archivedAt: null,
           sceneCode: row.sceneCode, sceneVersion: row.sceneVersion }, take: 2, select: { id: true, scopeId: true, sceneCode: true, sceneVersion: true } });
-        if (tasks.length === 1 && await needsOriginalVersionOn(tx, context, tasks[0]))
+        if (tasks.length === 1 && await needsOriginalVersionOn(tx, scene, bound, context, tasks[0], binding.reference))
           throw new TicketsCollaborationOriginalVersionUnavailableError();
         throw unavailable();
       }
@@ -277,7 +310,8 @@ export async function bindTicketsReadCollaborationTask(input: { database: Prisma
     async ownsTask(taskId: string) { return transaction(async tx => {
       const context = await bound.principalOn(tx), access = aiTaskAccessFromContext(context, taskId, scene.clock());
       const row = await tx.aiTask.findFirst({ where: { ...access.where, id: taskId }, select: { id: true, scopeId: true, sceneCode: true, sceneVersion: true } });
-      if (row && (row.sceneCode !== identity.id || row.sceneVersion !== String(identity.version)) && await needsOriginalVersionOn(tx, context, row))
+      if (row && (row.sceneCode !== identity.id || row.sceneVersion !== String(identity.version))
+        && await needsOriginalVersionOn(tx, scene, bound, context, row, binding.reference))
         throw new TicketsCollaborationOriginalVersionUnavailableError();
       await bound.principalOn(tx);
       return row?.sceneCode === identity.id && row.sceneVersion === String(identity.version);

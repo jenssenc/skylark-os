@@ -209,13 +209,17 @@ class TicketsAiController {
   }
   private async readCollaboration(action: 'status' | 'create' | 'original' | 'controlState' | 'control', request: TicketsAiHttpRequest, body: unknown) {
     const contract = this.requests.collaborationContract;
-    if (!contract) throw new HttpException({ code: 'AI_RESOURCE_UNAVAILABLE', retryable: false }, 503);
-    const route = action === 'status' ? TICKETS_READ_COLLABORATION_STATUS_HTTP : contract.http[action];
+    if (!contract && action !== 'original') throw new HttpException({ code: 'AI_RESOURCE_UNAVAILABLE', retryable: false }, 503);
+    const route = contract ? action === 'status' ? TICKETS_READ_COLLABORATION_STATUS_HTTP : contract.http[action] : undefined;
     let valid = false;
     try {
-      const command = route.body.parse(body); valid = true;
-      return await withTicketsAiRequest(request, async signal => route.response.parse(
-        await this.requests.consumeReadCollaboration(action, request, command, signal)));
+      const command = (route?.body ?? TICKETS_AI_INPUTS.originalInput).parse(body); valid = true;
+      return await withTicketsAiRequest(request, async signal => {
+        const result = await this.requests.consumeReadCollaboration(action, request, command, signal);
+        // 缺模板的 original 只允许无正文的旧号提示，不能伪造当前响应合同。
+        if (!route) throw new TicketsAiSceneError('authority_unavailable');
+        return route.response.parse(result);
+      });
     } catch (error) {
       const code = error && typeof error === 'object' && 'code' in error ? error.code : undefined;
       const safe = !valid && error instanceof z.ZodError ? 'AI_INVALID_INPUT'
