@@ -13,13 +13,22 @@ type Call = <T>(path: string, body?: object, operationId?: string) => Promise<T>
 /** 只接受绑定原操作和原协议的明确裁定。旧版未知结果不能解除本地待核。 */
 export function matchesCycleRefusal(result: RentalCycleOriginal, reference: {
   operationId: string; agreementId: string; revision: number; planHash: string;
-} & ({ action: "confirm" } | { action: "contact"; billId: string })) {
+} & ({ action: "confirm" } | { action: "contact"; billId: string }
+  | {action:"reschedule_prepare"; orderId:string; quoteId:string; sourceHash:string}
+  | {action:"reschedule"; orderId:string; proposalId:string; sourceHash:string})) {
   if (result.state !== "rejected" || result.retryable !== false || result.operationId !== reference.operationId
     || result.agreementId !== reference.agreementId || result.planHash !== reference.planHash || result.revision !== reference.revision
     || !Number.isSafeInteger(result.observedRevision) || result.observedRevision < reference.revision
     || !Number.isFinite(Date.parse(result.occurredAt))) return false;
   if (reference.action === "confirm") return result.action === "confirm" && result.reason === "supply_not_approved"
     && result.observedRevision === reference.revision;
+  if (reference.action === "reschedule_prepare" || reference.action === "reschedule") {
+    if (result.action !== reference.action || result.orderId !== reference.orderId || result.sourceHash !== reference.sourceHash
+      || !/^[a-f0-9]{64}$/.test(reference.sourceHash) || !(result.reason === "revision_changed" ? result.observedRevision > reference.revision
+        : result.reason === "recheck_failed" && result.observedRevision === reference.revision)) return false;
+    return reference.action === "reschedule_prepare" ? result.action === "reschedule_prepare" && result.quoteId === reference.quoteId
+      : result.action === "reschedule" && result.proposalId === reference.proposalId;
+  }
   return result.action === "contact" && result.billId === reference.billId
     && (result.reason === "revision_changed" ? result.observedRevision > reference.revision
       : result.observedRevision === reference.revision && (result.reason === "bill_settled" || result.reason === "already_contacted"));

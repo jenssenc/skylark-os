@@ -265,6 +265,7 @@ export const rentalCycleMessages: AdminMessages = {
   "经办准备不等于客户同意；必须由本人另行核对并明确确认。": "Operator preparation is not customer consent. The customer must independently review and explicitly confirm.",
   "改期原因": "Reason for rescheduling",
   "改期提案已过期或原件待核，请重新读取。": "The proposal has expired or its evidence needs verification. Read it again.",
+  "原操作已拒绝，未生成改期提案。请重新核对协议和报价。": "The original request was declined. No proposal was created. Review the agreement and quote again.",
   "原单已生效改期": "Reschedule applied to the original order",
   "原改期提案": "Original reschedule proposal",
   "请重新核对原件、未过期报价和改期原因": "Review the original evidence, unexpired quote, and reason again",

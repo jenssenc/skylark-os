@@ -106,7 +106,7 @@ const previewSchema=obj({...reschedulePreview,issuedAdjustments},Object.keys(res
 const reschedule=obj({...reschedulePreview,issuedAdjustments,changeId:id,proposalId,appliedAt:at,appliedRevision:version.revision},
   [...Object.keys(reschedulePreview),"changeId","proposalId","appliedAt","appliedRevision"]);
 const receipt=obj({...version,operationId,state:values("committed"),action:values("draft","withdraw","confirm","issue","allocate","renew","contact","correct","reschedule_prepare","reschedule"),changeId:id,proposalId,
-  extensionId:id,extensionState:values("pending_payment","effective"),
+  quoteId:id,sourceHash:planHash,extensionId:id,extensionState:values("pending_payment","effective"),
   occurredAt:at,orderId:id,sequence,billId:id,allocationId:id},[...Object.keys(version),"operationId","state","action","occurredAt"]);
 const command={...version,operationId}, yes={...bool,enum:[true]};
 const refused={...command,state:values("rejected"),occurredAt:at,observedRevision:version.revision,retryable:{...bool,enum:[false]}};
@@ -114,6 +114,8 @@ export const CYCLE_SCHEMAS: Record<string,SchemaObject> = {
   CycleTerms:terms,CyclePlan:plan,CycleReceipt:receipt,CycleOriginal:{oneOf:[receipt,
     obj({...refused,action:values("confirm"),reason:values("supply_not_approved")}),
     obj({...refused,action:values("contact"),reason:values("revision_changed","bill_settled","already_contacted"),billId:id}),
+    obj({...refused,action:values("reschedule_prepare"),reason:values("revision_changed","recheck_failed"),orderId:id,quoteId:id,sourceHash:planHash}),
+    obj({...refused,action:values("reschedule"),reason:values("revision_changed","recheck_failed"),orderId:id,proposalId,sourceHash:planHash}),
     obj({state:values("unknown"),operationId,retryable:{...bool,enum:[false]}})]},
   CycleList:obj({page:{...positive,maximum:100000},pageSize:{...positive,maximum:100},locationId:id,status},[]),
   CycleBills:obj(billQuery,[]),CycleStaffBills:obj({...billQuery,customerId:id},[]),

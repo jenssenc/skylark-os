@@ -13,7 +13,7 @@ import { EnterpriseOrderReaderService } from "./postgres-enterprise-orders";
 import type { RentalEnterpriseCycleBillPage, RentalEnterpriseCycleBillQuery } from "./recurring-rental";
 import type { RentalCycleBillPage, RentalStaffCycleBillQuery, RentalCycleCorrectInput } from "./recurring-rental";
 import { prepareCycleRenewal } from "./postgres-recurring-renewal";
-import { prepareCycleReschedule, applyCycleReschedule, cycleRescheduleProposalId } from "./postgres-recurring-reschedule";
+import { prepareCycleReschedule, checkCycleReschedule, applyCycleReschedule, cycleRescheduleProposalId } from "./postgres-recurring-reschedule";
 import { applyCycleBillSchedule, cycleBillProjection } from "./postgres-recurring-bill-adjustments";
 import type { RentalCycleRescheduleQuery, RentalCycleReschedulePrepareInput, RentalCycleRescheduleInput } from "./recurring-rental";
 import { cycleIssueState, cycleProgress } from "./postgres-recurring-progress";
@@ -66,7 +66,7 @@ export class RecurringRentalApplication {
   /** 同号并发可能在等协议锁时已经提交。写事务取锁后用新语句核原收据，再对首次办理核修订。
    * 沟通有独立的旧修订拒绝收据，仍走 contact 的判定。 */
   private async lockedAction(tx:CycleTx, actor:CycleActor, request:{action:string;
-    input:RentalCycleRenewalInput|RentalCycleIssueInput|RentalCycleAllocateInput|RentalCycleCorrectInput|RentalCycleReschedulePrepareInput|RentalCycleRescheduleInput}) {
+    input:RentalCycleRenewalInput|RentalCycleIssueInput|RentalCycleAllocateInput|RentalCycleCorrectInput}) {
     const {agreementId,operationId,revision,planHash}=request.input;
     const row=await this.store.get(tx,actor,agreementId,"lock");
     const prior=await this.previous(tx,actor,operationId,request);
@@ -425,34 +425,57 @@ export class RecurringRentalApplication {
       return (await prepareCycleReschedule(tx,this.store,actor,row,input)).preview;
     },false,true);
   }
+  /** 只在锁内、未改动原单时封存拒绝。原生变更、报价消费及协议落账的失败必须整笔回滚。
+   * HTTP 冲突在事务提交以后才抛出，丢失回包的四端可沿原号核回裁定。 */
+  private async rescheduleDecision<T>(actor:CycleActor,request:{action:"reschedule_prepare";input:RentalCycleReschedulePrepareInput}
+    |{action:"reschedule";input:RentalCycleRescheduleInput},check:(tx:CycleTx,row:AgreementRow)=>Promise<T>,
+    commit:(tx:CycleTx,row:AgreementRow,verified:T)=>Promise<RentalCycleReceipt>) {
+    const result=await this.access.run(actor,async tx=>{
+      const {input}=request;
+      const row=await this.store.get(tx,actor,input.agreementId,"lock");
+      const prior=await this.previous(tx,actor,input.operationId,request);
+      if (prior) return prior;
+      if (input.planHash!==row.planHash || input.revision>row.revision || !row.orderId || row.status!=="active") throw cycleConflict();
+      if (input.revision<row.revision) return this.store.refuse(tx,actor,row,{...request,reason:"revision_changed"});
+      let checked:T;
+      try { checked=await check(tx,row); }
+      catch (error) {
+        if (!(error instanceof ConflictException)) throw error;
+        return this.store.refuse(tx,actor,row,{...request,reason:"recheck_failed"});
+      }
+      return commit(tx,row,checked);
+    },false,true);
+    if (result.state==="rejected") throw cycleRejected(result);
+    return result;
+  }
   reschedulePrepare(actor:CycleActor,input:RentalCycleReschedulePrepareInput):Promise<RentalCycleReceipt> {
     cyclePermit(actor,CYCLE_MANAGE);
-    const request={action:"reschedule_prepare",input};
-    return this.access.run(actor,async tx=>{
-      const {row,prior}=await this.lockedAction(tx,actor,request);
-      if (prior) return prior;
+    const request={action:"reschedule_prepare" as const,input};
+    return this.rescheduleDecision(actor,request,async (tx,row)=>{
       const {preview,plan,quoteHash}=await prepareCycleReschedule(tx,this.store,actor,row,
         {agreementId:input.agreementId,revision:input.revision,planHash:input.planHash,quoteId:input.quoteId});
-      if (!input.operatorConfirmed || preview.sourceHash!==input.sourceHash) throw cycleConflict();
       const at=await cycleClock(tx);
-      return this.store.record(tx,actor,request,{state:"committed",action:"reschedule_prepare",operationId:input.operationId,
+      if (!input.operatorConfirmed || preview.sourceHash!==input.sourceHash || Date.parse(preview.expiresAt)<=at.getTime()) throw cycleConflict();
+      return {preview,plan,quoteHash,at};
+    },async (tx,row,{preview,plan,quoteHash,at})=>{
+      const receipt=await this.store.record(tx,actor,request,{state:"committed",action:"reschedule_prepare",operationId:input.operationId,
         agreementId:row.id,revision:row.revision+1,planHash:row.planHash,orderId:row.orderId!,
         proposalId:cycleRescheduleProposalId(row,actor,input.operationId,row.revision+1),
         occurredAt:at.toISOString()},{input,preview,plan,quoteHash},async()=>{});
-    },false,true);
+      return {...receipt,quoteId:preview.quoteId,sourceHash:preview.sourceHash};
+    });
   }
   reschedule(actor:CycleActor,input:RentalCycleRescheduleInput):Promise<RentalCycleReceipt> {
     if (!actor.client || !input.acceptTerms) throw new ForbiddenException("请由原客户本人明确确认改期");
-    const request={action:"reschedule",input};
-    return this.access.run(actor,async tx=>{
-      const {row,prior}=await this.lockedAction(tx,actor,request);
-      if (prior) return prior;
-      const {result,at,proposal}=await applyCycleReschedule(tx,this.store,actor,row,input);
-      return this.store.record(tx,actor,request,{state:"committed",action:"reschedule",operationId:input.operationId,
+    const request={action:"reschedule" as const,input};
+    return this.rescheduleDecision(actor,request,(tx,row)=>checkCycleReschedule(tx,this.store,actor,row,input),async (tx,row,verified)=>{
+      const {result,at,proposal}=await applyCycleReschedule(tx,this.store,actor,row,verified);
+      const receipt=await this.store.record(tx,actor,request,{state:"committed",action:"reschedule",operationId:input.operationId,
         agreementId:row.id,revision:row.revision+1,planHash:row.planHash,orderId:row.orderId!,proposalId:input.proposalId,
         changeId:result.change.id,occurredAt:at.toISOString()},{input},
       ()=>applyCycleBillSchedule(tx,actor,row,proposal.preview.issuedAdjustments));
-    },false,true);
+      return {...receipt,quoteId:proposal.preview.quoteId,sourceHash:proposal.preview.sourceHash};
+    });
   }
   detail(actor: CycleActor, id: string): Promise<RentalCycleAgreement> {
     return this.access.run(actor,async tx => {

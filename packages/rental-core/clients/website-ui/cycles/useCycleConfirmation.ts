@@ -71,6 +71,11 @@ export function useCycleConfirmation(owner: Owner) {
             : renewal ? await cycleApi.renew({ ...acceptance, newEndAt: renewal.newEndAt, previewHash: renewal.previewHash })
             : await cycleApi.confirm({ ...acceptance, ...(input.enterpriseAccepted && { acceptEnterprisePayer: true as const }) });
         verify();
+        if (orderId && proposalId && sourceHash && matchesCycleRefusal(result, { ...version, action: "reschedule", orderId, proposalId, sourceHash })) {
+          storage.removeItem(key);
+          if (storage.getItem(key) !== null) throw new Error("cycle_original");
+          throw new Error("cycle_reschedule_refused");
+        }
         if (!orderId && result.state === "rejected" && matchesCycleRefusal(result, { ...version, action: "confirm" })) {
           storage.removeItem(key);
           if (storage.getItem(key) !== null) throw new Error("cycle_original");
@@ -79,7 +84,7 @@ export function useCycleConfirmation(owner: Owner) {
         if (result.state !== "committed" || result.action !== (proposalId ? "reschedule" : orderId ? "renew" : "confirm") || result.operationId !== reference.operationId
           || result.agreementId !== reference.agreementId || result.revision !== reference.revision + 1
           || result.planHash !== reference.planHash || !validId(result.orderId)
-          || proposalId && (result.proposalId !== proposalId || !sourceHash || !validId(result.changeId))
+          || proposalId && (result.proposalId !== proposalId || !sourceHash || result.sourceHash !== sourceHash || !validId(result.changeId))
           || orderId && (result.orderId !== orderId || !proposalId && (!validId(result.extensionId)
             || result.extensionState !== "pending_payment" && result.extensionState !== "effective"))) throw new Error("cycle_original");
         storage.removeItem(key);

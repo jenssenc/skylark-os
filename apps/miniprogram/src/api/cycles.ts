@@ -58,6 +58,11 @@ export function captureCycle() {
         : renewal ? await cycles.renew({ ...acceptance, newEndAt: renewal.newEndAt, previewHash: renewal.previewHash })
         : await cycles.confirm({ ...acceptance, ...(input.enterpriseAccepted && { acceptEnterprisePayer: true as const }) });
     verify();
+    if (orderId && proposalId && sourceHash && matchesCycleRefusal(result, { ...version, action: "reschedule", orderId, proposalId, sourceHash })) {
+      removeStorage(key);
+      if (pending()) throw new Error("原收据已读取，请继续核对原操作引用");
+      throw new Error("本次改期未生效。请重新读取协议，核对最新提案和确认截止时间。");
+    }
     if (!orderId && result.state === "rejected" && matchesCycleRefusal(result, { ...version, action: "confirm" })) {
       removeStorage(key);
       if (pending()) throw new Error("原收据已读取，请继续核对原操作引用");
@@ -65,7 +70,7 @@ export function captureCycle() {
     }
     if (result.state !== "committed" || result.action !== (proposalId ? "reschedule" : orderId ? "renew" : "confirm") || result.operationId !== reference.operationId
       || result.agreementId !== reference.agreementId || result.planHash !== reference.planHash || result.revision !== reference.revision + 1
-      || !cycleId(result.orderId) || proposalId && (result.proposalId !== proposalId || !sourceHash || !cycleId(result.changeId))
+      || !cycleId(result.orderId) || proposalId && (result.proposalId !== proposalId || !sourceHash || result.sourceHash !== sourceHash || !cycleId(result.changeId))
       || orderId && (orderId !== result.orderId || !proposalId && (!cycleId(result.extensionId)
         || result.extensionState !== "pending_payment" && result.extensionState !== "effective"))) throw new Error("周期办理结果待核，请继续查询原操作");
     removeStorage(key);

@@ -1,6 +1,6 @@
 /** 经办只准备改期，本人确认另行办理；丢失响应永远只查已保存的原号。 */
 import type { RentalCycleReschedulePrepareInput } from "@rental-os/rental-core/clients/staff";
-import { cycleRescheduleProposalId } from "@rental-os/rental-core/clients/staff";
+import { cycleRescheduleProposalId, matchesCycleRefusal } from "@rental-os/rental-core/clients/staff";
 import { canPrepareCycleReschedule, canReadCycles, cycles } from "../../api/cycles";
 import { currentSession } from "../../core/session";
 import { readRequiredStorage, removeStorage, STORAGE_KEYS, writeRequiredStorage } from "../../core/storage";
@@ -40,7 +40,13 @@ export function captureRescheduleOwner() {
       if (!ref) throw new Error("没有已保存的原操作");
       const result = input ? await cycles.reschedulePrepare(input) : await cycles.original(ref.operationId);
       check();
-      if (!visible() || JSON.stringify(pending()) !== JSON.stringify(ref) || result.state !== "committed"
+      if (!visible() || JSON.stringify(pending()) !== JSON.stringify(ref)) throw new Error("准备结果待核，仅可查询原操作");
+      if (matchesCycleRefusal(result, { ...ref, action: "reschedule_prepare" })) {
+        removeStorage(key);
+        if (pending()) throw new Error("原收据已返回，请核对本机引用保留状态");
+        throw new Error("原操作已拒绝，未生成改期提案。请重新核对协议和报价。");
+      }
+      if (result.state !== "committed" || result.quoteId !== ref.quoteId || result.sourceHash !== ref.sourceHash
         || result.action !== "reschedule_prepare" || result.operationId !== ref.operationId || result.agreementId !== ref.agreementId
         || result.orderId !== ref.orderId || result.planHash !== ref.planHash || result.revision !== ref.revision + 1
         || !cycleRescheduleProposalId(result.proposalId)) throw new Error("准备结果待核，仅可查询原操作");

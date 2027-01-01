@@ -165,6 +165,9 @@ export interface RentalCycleReceipt extends RentalCycleVersion {
   operationId: string; action: "draft" | "withdraw" | "confirm" | "issue" | "allocate" | "renew" | "contact" | "correct" | "reschedule_prepare" | "reschedule";
   changeId?:string;
   proposalId?:string;
+  /** 改期收据从原修订补回当时的报价和试算依据，不能用当前提案代替。 */
+  quoteId?:string;
+  sourceHash?:string;
   state: "committed"; occurredAt: string;
   orderId?: string; sequence?: number; billId?: string; allocationId?: string;
   /** 申请原收据不因后来补款而变化，当前生效状态读协议明细。 */
@@ -174,7 +177,9 @@ export interface RentalCycleReceipt extends RentalCycleVersion {
 export type RentalCycleRejection = RentalCycleVersion & {
   state: "rejected"; operationId: string; occurredAt: string; observedRevision: number; retryable: false;
 } & ({action:"confirm"; reason:"supply_not_approved"} |
-  {action:"contact"; reason:"revision_changed"|"bill_settled"|"already_contacted"; billId:string});
+  {action:"contact"; reason:"revision_changed"|"bill_settled"|"already_contacted"; billId:string} |
+  {action:"reschedule_prepare"; reason:"revision_changed"|"recheck_failed"; orderId:string; quoteId:string; sourceHash:string} |
+  {action:"reschedule"; reason:"revision_changed"|"recheck_failed"; orderId:string; proposalId:string; sourceHash:string});
 export type RentalCycleOriginal = RentalCycleReceipt | RentalCycleRejection | { state: "unknown"; operationId: string; retryable: false };
 export interface RentalCycleListQuery {
   page?: number; pageSize?: number; status?: RentalCycleStatus; locationId?: string;

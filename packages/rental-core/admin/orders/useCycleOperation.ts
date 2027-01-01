@@ -92,6 +92,13 @@ export function useCycleOperation(scope: string, onDenied: () => void) {
         if (submission) { submission.check(); references.retain(storage, key, ref); redraw(n => n + 1); }
         const result = await protect(() => submission ? submission.send() : api.original(ref.operationId));
         check(ref.action);
+        if (ref.action === "reschedule_prepare" && matchesCycleRefusal(result, {
+          action: ref.action, operationId: ref.operationId, agreementId: ref.agreementId!, revision: ref.revision!, planHash: ref.planHash,
+          orderId: ref.orderId!, quoteId: ref.quoteId!, sourceHash: ref.sourceHash!
+        })) {
+          references.clear(storage, key, ref);
+          throw new Error(t("原操作已拒绝，未生成改期提案。请重新核对协议和报价。"));
+        }
         if (ref.action === "contact" && result.state === "rejected" && result.action === "contact"
           && matchesCycleRefusal(result, { ...ref, action: "contact", agreementId: ref.agreementId!, revision: ref.revision!, billId: ref.billId! })) {
           references.clear(storage, key, ref);
@@ -103,7 +110,8 @@ export function useCycleOperation(scope: string, onDenied: () => void) {
           || result.revision !== (ref.action === "draft" ? 1 : ref.revision! + 1)
           || ref.agreementId && ref.agreementId !== result.agreementId || ref.sequence && ref.sequence !== result.sequence
           || ref.billId && ref.billId !== result.billId || ref.changeId && ref.changeId !== result.changeId
-          || ref.action === "reschedule_prepare" && (ref.orderId !== result.orderId || !cycleRescheduleProposalId(result.proposalId)))
+          || ref.action === "reschedule_prepare" && (ref.orderId !== result.orderId || result.sourceHash !== ref.sourceHash
+            || result.quoteId !== ref.quoteId || !cycleRescheduleProposalId(result.proposalId)))
           throw new Error(t("办理结果待核，请查询原操作"));
         references.clear(storage, key, ref);
         return result;

@@ -11,7 +11,7 @@ import { CYCLE_BILL, CYCLE_CONTACT, CYCLE_MANAGE, CYCLE_RECONCILE, type RentalCy
 import { cycleClock, cycleConflict, type CycleTx } from "./postgres-recurring-source";
 import { contactKey, cycleLedger } from "./postgres-recurring-billing";
 import { originalCycleRenewal } from "./postgres-recurring-renewal";
-import { cycleReschedules } from "./postgres-recurring-reschedule";
+import { cycleReschedules, refusedRescheduleSource } from "./postgres-recurring-reschedule";
 import { cycleBillProjection, readCycleIssues } from "./postgres-recurring-bill-adjustments";
 import { EnterpriseOrderReaderService } from "./postgres-enterprise-orders";
 
@@ -138,14 +138,16 @@ const refusal = z.object({state:z.literal("rejected"),occurredAt:z.string().date
   basis:cycleHash,decisionHash:cycleHash}).strict();
 const refusalSchema = z.discriminatedUnion("action",[
   refusal.extend({action:z.literal("confirm"),input:cycleInputs.confirm,reason:z.literal("supply_not_approved")}),
-  refusal.extend({action:z.literal("contact"),input:cycleInputs.contact,reason:z.enum(["revision_changed","bill_settled","already_contacted"])})
+  refusal.extend({action:z.literal("contact"),input:cycleInputs.contact,reason:z.enum(["revision_changed","bill_settled","already_contacted"])}),
+  refusal.extend({action:z.literal("reschedule_prepare"),input:cycleInputs.reschedulePrepare,reason:z.enum(["revision_changed","recheck_failed"])}),
+  refusal.extend({action:z.literal("reschedule"),input:cycleInputs.reschedule,reason:z.enum(["revision_changed","recheck_failed"])})
 ]);
 type Decision = z.output<typeof refusalSchema>;
-type Refused = Pick<Extract<Decision,{action:"confirm"}>,"action"|"input"|"reason"> |
-  Pick<Extract<Decision,{action:"contact"}>,"action"|"input"|"reason">;
+type Refused = { [K in Decision["action"]]: Pick<Extract<Decision,{action:K}>,"action"|"input"|"reason"> }[Decision["action"]];
 export function cycleRejected(receipt:RentalCycleRejection) {
   return new ConflictException({...receipt,message:receipt.action==="confirm" ? "本次确认未通过原供给审核，请核对原协议" :
-    "账单版本、结清或跟进状态已变化，本次未登记沟通"});
+    receipt.action==="contact" ? "账单版本、结清或跟进状态已变化，本次未登记沟通" :
+    receipt.reason==="revision_changed" ? "协议修订已变化，本次未办理改期，请重新读取" : "改期复核未通过，请核对提案、有效期及原订单"});
 }
 export class CycleStore {
   constructor(readonly access: CycleAccess) {}
@@ -193,11 +195,12 @@ export class CycleStore {
     const {tenantId,workspaceId}=actor, {input}=refusal, key=cycleKey(actor,input.operationId);
     if (row.planHash!==input.planHash || row.id!==input.agreementId || revision>row.revision || input.revision>revision
       || !Number.isFinite(at.getTime())) return;
+    let rescheduleSource:string|undefined;
     if (refusal.action==="confirm") {
       if (!actor.client || row.customerId!==actor.userId || revision!==1 || row.orderKey===key
         || !!row.plan.enterprisePayer!==(refusal.input.acceptEnterprisePayer===true)
         || (row.plan.terms.proration==="whole_period")!==(refusal.input.acceptWholePeriod===true)) return;
-    } else {
+    } else if (refusal.action==="contact") {
       cyclePermit(actor,CYCLE_CONTACT);
       if (row.status!=="active" || !row.orderId || !await this.orderBound(tx,actor,row)
         || (input.revision<revision)!==(refusal.reason==="revision_changed")) return;
@@ -209,6 +212,13 @@ export class CycleStore {
       if (!issued || issued.issuedAt>at) return;
       const bill=cycleBillProjection(issued,history.reschedules.at(-1),input.revision===row.revision);
       if (bill.stopped || bill.dueAt>=at || contactKey(row.orderId,bill)!==refusal.input.reminderId) return;
+    } else {
+      if (refusal.action==="reschedule_prepare") cyclePermit(actor,CYCLE_MANAGE);
+      else if (!actor.client || actor.userId!==row.customerId) throw new ForbiddenException("改期确认仅供本人核对");
+      if (row.status!=="active" || !row.orderId || !await this.orderBound(tx,actor,row)
+        || (input.revision<revision)!==(refusal.reason==="revision_changed")) return;
+      rescheduleSource=await refusedRescheduleSource(tx,this,actor,row,refusal.input,at);
+      if (!rescheduleSource) return;
     }
     const [anchor]=await tx.$queryRaw<Array<{requestHash:string; receipt:unknown}>>(sql`
       SELECT v."requestHash",r.response AS receipt FROM rental_cycle_revisions v
@@ -223,7 +233,7 @@ export class CycleStore {
           AND t."workspaceId"=v."workspaceId" AND t."operationKey"=${key})
         AND NOT EXISTS (SELECT 1 FROM rental_order_idempotency_records a WHERE a."tenantId"=v."tenantId"
           AND a."workspaceId"=v."workspaceId" AND a."idempotencyKey"=${key} AND a.action IN ('rental.order.create','order.extend'))`);
-    if (anchor) return hash([key,row.customerId,row.quoteHash,anchor]);
+    if (anchor) return hash([key,row.customerId,row.quoteHash,anchor,...(rescheduleSource?[rescheduleSource]:[])]);
   }
   private async verifyRejection(tx:CycleTx, actor:CycleActor, row:AgreementRow, decision:Decision, requestHash:string):Promise<RentalCycleRejection|undefined> {
     const {decisionHash,...saved}=decision, {observedRevision,occurredAt,input}=saved;
@@ -231,8 +241,12 @@ export class CycleStore {
       || await this.rejectionBasis(tx,actor,row,saved,observedRevision,new Date(occurredAt))!==saved.basis) return;
     const {operationId,agreementId,planHash,revision}=input;
     const data={state:"rejected" as const,operationId,agreementId,planHash,revision,observedRevision,occurredAt,retryable:false as const};
-    return saved.action==="confirm" ? {...data,action:saved.action,reason:saved.reason}
-      : {...data,action:saved.action,reason:saved.reason,billId:saved.input.billId};
+    if (saved.action==="confirm") return {...data,action:saved.action,reason:saved.reason};
+    if (saved.action==="contact") return {...data,action:saved.action,reason:saved.reason,billId:saved.input.billId};
+    if (!row.orderId) return;
+    const bound={...data,orderId:row.orderId,sourceHash:saved.input.sourceHash,reason:saved.reason};
+    return saved.action==="reschedule_prepare" ? {...bound,action:saved.action,quoteId:saved.input.quoteId}
+      : {...bound,action:saved.action,proposalId:saved.input.proposalId};
   }
   async refuse(tx:CycleTx, actor:CycleActor, row:AgreementRow, rejected:Refused) {
     const {action,input}=rejected, key=cycleKey(actor,input.operationId), request={action,input};
@@ -311,9 +325,12 @@ export class CycleStore {
       } else if (verified.action==="reschedule_prepare" || verified.action==="reschedule") {
         try {
           const history=await cycleReschedules(tx,this,actor,row,verified.revision);
-          if (verified.action==="reschedule_prepare" ? history.proposals.get(verified.proposalId!)?.revision!==verified.revision
+          const proposal=history.proposals.get(verified.proposalId!);
+          if (!proposal || (verified.action==="reschedule_prepare" ? proposal.revision!==verified.revision
             : !history.reschedules.some(change=>change.appliedRevision===verified.revision && change.changeId===verified.changeId
-              && change.proposalId===verified.proposalId)) return unknown();
+              && change.proposalId===verified.proposalId))) return unknown();
+          // 旧收据没有报价字段。只从其修订里的提案补回，保持原幂等账字节不变。
+          return {...verified,quoteId:proposal.preview.quoteId,sourceHash:proposal.preview.sourceHash};
         } catch (error) { if (error instanceof ConflictException) return unknown(); throw error; }
       } else if (verified.action !== "confirm") {
         // 只核到本次修订。之后的退款、冲正或下一期出账不改写这次办理的原结果。

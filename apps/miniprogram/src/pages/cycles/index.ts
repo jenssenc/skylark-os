@@ -235,8 +235,12 @@ Page({
       this.complete(result);
     } catch (error) {
       if (this.current(generation)) this.fail(error);
-      if (this.current(generation) && this.retained() && !this.data.pending)
-        this.setData({ accepted: false, acceptedWhole: false, acceptedEnterprise: false });
+      if (this.current(generation) && this.retained() && !this.data.pending) {
+        // 已核回原号拒绝，当前页仍可能是旧修订，重新读取后才能再次勾选。
+        const message = this.data.error;
+        this.withdraw();
+        this.setData({ error: message });
+      }
     }
     finally { if (this.current(generation)) this.setData({ busy: false }); }
   },

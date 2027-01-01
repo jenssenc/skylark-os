@@ -60,6 +60,12 @@ function Agreements({ owner }: { owner: Owner }) {
     setView(undefined); setList(undefined); setProposed(""); resetOffer(); setLoading(false);
   };
   const fail = (failure: unknown) => {
+    if (failure instanceof Error && failure.message === "cycle_reschedule_refused") {
+      clear();
+      setError(en ? "This request did not change the dates. Reload the agreement to check the latest proposal and deadline."
+        : "本次改期未生效。请重新读取协议，核对最新提案和确认截止时间。");
+      return;
+    }
     if (failure instanceof Error && failure.message === "cycle_supply_refused") {
       resetOffer();
       setError(en ? "The store could not confirm supply for the requested period. No order was created."
