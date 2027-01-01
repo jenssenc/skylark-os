@@ -59,7 +59,7 @@ export interface CorePackageTrustedDeploymentPorts {
   readonly authority: {
     authorizeIn(transaction: PlatformCoreTransaction, operation: CorePackageDeploymentOperation,
       record: CorePackagePreparationRecord, review: CorePackageDeploymentReview): Promise<CorePackageDeploymentDecision>;
-    /** 同一事务、同一决定，签发前后仍核当前权利；不得以旧决定代替。 */
+    /** 同一事务、同一决定，持久派发前及签发前后核当前权利；不消费批准，不以旧决定代替。 */
     revalidateIn(transaction: PlatformCoreTransaction, decision: CorePackageDeploymentDecision): Promise<void>;
   };
   readonly signer: {
@@ -141,6 +141,18 @@ export function createTrustedCorePackageDeploymentExecutor(ports: CorePackageTru
       const authorization = Object.freeze({}) as CorePackageDeploymentAuthorization;
       grants.set(authorization, { transaction, decision: structuredClone(decision), recordSha256: requestFingerprint(candidate) });
       return authorization;
+    },
+    async revalidateAuthorization(authorization) {
+      const grant = grants.get(authorization);
+      if (!grant || !revalidate) throw new CoreAccessError("denied", "持久派发前缺少原短时部署依据");
+      const assertCurrent = () => {
+        if (grants.get(authorization) !== grant) throw new CoreAccessError("denied", "原短时部署依据已结束");
+        time(grant.decision.checkedAt, grant.decision.validUntil);
+      };
+      assertCurrent();
+      await revalidate(grant.transaction, structuredClone(grant.decision));
+      // 返回同步断言，调用方跨过此 Promise 的等待后、落盘前仍须即时核时。
+      return assertCurrent;
     },
     async submit(operation, record, authorization) {
       const grant = authorization && grants.get(authorization);

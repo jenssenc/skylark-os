@@ -20,6 +20,7 @@ export function composeCorePackageDeployment<Tx extends PlatformCoreTransaction>
   const now = input.now ?? Date.now, principals = new PlatformPrincipalAuthority(input.users, now, input.users.currentIdentity);
   const executor = input.executor && { id: input.executor.id, authorize: input.executor.authorize.bind(input.executor),
     submit: input.executor.submit.bind(input.executor), observe: input.executor.observe.bind(input.executor),
+    revalidateAuthorization: input.executor.revalidateAuthorization?.bind(input.executor),
     releaseAuthorization: input.executor.releaseAuthorization?.bind(input.executor) };
   const unavailable = (): CorePackageDeploymentResult => ({ status: "unavailable", error: {
     code: "deployment_executor_unavailable", message: "宿主未接入可信部署执行器及持久派发存储，候选仍为待部署"
@@ -129,6 +130,12 @@ export function composeCorePackageDeployment<Tx extends PlatformCoreTransaction>
           const authorization = await executor.authorize(transaction, structuredClone(operation), structuredClone(record), review);
           try {
             await revalidate();
+            if (executor.revalidateAuthorization) {
+              if (!authorization) throw new CoreAccessError("denied", "持久派发前缺少原短时部署依据");
+              const assertCurrent = await executor.revalidateAuthorization(authorization);
+              if (typeof assertCurrent !== "function") throw new CoreAccessError("denied", "持久派发前缺少原部署末次复核");
+              assertCurrent();
+            }
             // 文件意图不随外部提交或数据库事务失败撤回；崩溃窗口只能沿同 ID 观察/人工恢复。
             claimedOrUncertain = true;
             const claim = input.store!.claimDeployment!(operation);

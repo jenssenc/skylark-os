@@ -79,6 +79,8 @@ export interface CorePackageDeploymentExecutor {
   /** 必须核实际目标的当前部署权和许可/维护批准；持有原身份/来源事务时调用。 */
   authorize(transaction: PlatformCoreTransaction, operation: CorePackageDeploymentOperation,
     record: CorePackagePreparationRecord, review?: CorePackageDeploymentReview): Promise<void | CorePackageDeploymentAuthorization>;
+  /** 来源复验后沿原事务复核同一短时依据，返回落盘前立即调用的同步断言；不消费依据。旧执行器可省略。 */
+  revalidateAuthorization?(authorization: CorePackageDeploymentAuthorization): Promise<() => void>;
   /** 仅提交真实有界动作。此方法不会自动重试；长任务及失败恢复沿宿主原执行生命周期。 */
   submit(operation: CorePackageDeploymentOperation, record: CorePackagePreparationRecord,
     authorization?: CorePackageDeploymentAuthorization): Promise<void>;
