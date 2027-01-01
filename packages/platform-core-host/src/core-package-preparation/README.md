@@ -115,13 +115,21 @@ GitHub 传输复用正式 `@rental-os/core-contracts/github-http`。本模块通
 
 目标在同一根以独占创建、同步落盘的 `.deployment-accepted-<sha256>.json` 保存收到的原签名意图。它是同一派发的不可变受理凭证，没有新任务号或独立状态账，不能替代原双向绑定、作为切换队列或单凭该文件触发执行。同号重放只按当前原读权核同一凭证，不改有效期、不重签、不再受理。异载、换主体/批准/目标、单边绑定或损坏凭证均拒绝；写入中断、进程重启或失应答只沿原号核对，不清文件后重做。
 
-`read_original` 沿独立当前读权调用目标原 `observation.readOriginal(operation)`，原样核验并交回既有签名收据：目标、操作、原锁与文件摘要、结果状态、实际锁及核验收据均须一致。末次复权后再核观察时效。新办签发配置或原意图过期不撤销独立原读；当前读权撤回、观察过期、缺来源或错绑不返回收据。模块不生成成功/失败观察，不把受理、在磁盘发现文件或安装脚本退出当作版本切换。
+实际首次交接须装入同一目标的 `lifecycle.withExclusive`，由受管方持有覆盖原发布与人工发布的目标围栏。它在原临界区读取真实 `readCurrent()` 基线，`publish(intent, beforeSwitch)` 真正切换前必须等待 `beforeSwitch()` 复核。原派发文件的目标级独占硬链接只防并发交接，不替代受管方生命周期。交接后未知或中断保留原锁；查询和同号重放均不善后、不重发。显式 `finalizeOriginal` 另需 `authority.withRecoveryAccess`，在原目标围栏核新鲜终态、实际锁及无未决，再释放同一原锁。缺恢复权或证据仍保留锁，不能按租期、PID 或文件年龄释放。
+
+受管进程可通过同一目标的 `receive(submission)` 接入可信单次通道，原 `accept/readOriginal/finalizeOriginal` 保留。`submission` 由受管进程静态提供 `targetId` 和 `withRequest(work)`，只将原签名 `intent` 与有界本地 `acknowledge` 交入回调；进程须完整等待 `receive`，覆盖原发布、`beforeSwitch` 复权与善后。受理应答在持久目标锁、独立授权、真实基线与制品核验、原受理落盘回读及复权后、`publish` 前发出，严格包含 `{format:"core-deployment-accepted-1",targetId,operation,intentSha256}`，其中摘要取完整签名意图的 `requestFingerprint`。应答只确认同号受理，实际切换结果仍沿独立原观察核回。通道丢应答或先结束仍等待本次原办理；同号重放仅核已受理原件，不重复发布。通道的身份与交付保证由独立受管方提供，不能从 Web 请求构造或将受理应答当作实际部署验收。
+
+`read_original` 沿独立当前读权调用目标原 `observation.readOriginal(operation, acceptedIntent)`，第二参数是已核受理意图的独立深冻结副本，旧单参数提供方保持兼容。目标核验原签名收据的目标、完整操作、两版锁及文件摘要、结果状态、实际锁和凭证，重读受理绑定并在末次复权后再核观察时效。新办签发配置或原意图过期不撤销独立原读；当前读权撤回、观察过期、缺来源或错绑不返回收据。目标模块不把受理文件或脚本退出当作版本切换。
+
+[原观察提供方](deployment-observation.ts)的 `createCorePackageDeploymentObservation` 可供独立受管进程静态装配到上述 `observation`。它复用传入的原受理，不另读或复制受理校验；沿 `authority.withOriginal` 取得同一原发布、运行锁、健康、约定冒烟及原锁未变凭证，核原号、受理指纹、观察组、版本和时效后调用独立的 `signer.signObservation`。成功须实际候选锁且健康/冒烟通过，确认失败须实际原锁、原失败凭证及无未决；缺证保留 unknown，混合观察或失权不交终态。签名设施异步返回后重读原事实并复权。意图与观察信任根分离，本模块不加载私钥、不新增状态账；真实身份、原观察权及事实来源仍由受管方提供。
 
 目标提供方仍须交付三类实际依据，缺件仅停止相应路径：受管目标身份及原存储归属；能核原经办人、许可、维护批准/窗口、制品和基线且可重新核权的来源；原发布/恢复生命周期的受控切换、互斥以及按同一派发号取得的实际锁、健康/冒烟或原锁未变/无未决变更的签名观察。现有 `platform-doctor-install` 负责本地安装观察、迁移和初始化，`platform-doctor-upgrade` 负责候选准备；固定 Rental 配对更新器保持原范围，均不能据此冒充上述通用目标。软件边界的离线验证与真实受管目标、运行切换和恢复分别核收。
 
 正式入口为 `POST /api/platform/core-packages/dispatch-deployment`，请求只有 `sha256`、UUID `dispatchId` 和原 `approvalReference`。UUID 在正式合同中统一为小写，大小写写法不能形成另一派发身份。宿主 API 使用原 SaaS 身份及 `system:tenant:manage`，目标许可仍由执行器再核。准备相同候选不会产生新的部署许可。`POST /api/platform/core-packages/deployment-receipt` 只接收同一 `sha256`、`dispatchId`；两条路径及类型由 `.../core-package-preparation/deployment-protocol` 同源导出。
 
 同一[浏览器协议](deployment-protocol.ts)还提供 `review-deployment` 和 `deployment-state` 两个只读入口。前者以 `sha256`、原 `approvalReference` 核对目标与交付材料，`checked` 仍不授予部署许可。后者输入 `sha256` 和可选的原 `dispatchId`，分别投影候选原件、原派发绑定与目标观察；不读取新办批准或取包资格，不调用 `submit`。原主体当前仍有管理读权时，来源撤销或新办材料不可用不阻止原结果核对；原主体、当前读权或绑定不符则拒绝正文。完整候选文件仍标记 `deployment: pending`，实际运行结果只取目标原观察。
+
+已有号的 `dispatch`、首次提交后的读取、`receipt` 和 `state` 共用同一原件核回：先在独立短事务沿原主体、会话和当前 SaaS 管理读权取得候选及双向派发绑定，退出事务后才等待 `executor.observe`；返回前另开短事务逐次复权并比对同一原操作和完整候选。会话复验及事务退出后仍同步核原件，变化、失权或失应答不交旧成功正文。原请求身份只用于前后核同，每段事务仍重新取得当前授权，不缓存读权。慢目标观察不占管理员事务；首次 `authorize/submit` 仍在原 `deploymentSourceGuard` 的身份事务与提交围栏内，未知只核原号，不触发新签发。
 
 `state` 中的 `binding.recorded` 携带原操作及 `pending`、`unknown`、`succeeded` 或 `failed` 观察。FileStore 的可选 `readDeploymentById` 从原派发号反查并核对摘要原件，复用同一份双向文件，不另建派发账。摘要正向原件缺失时，FileStore 核对原反向文件，发现本候选的孤立原号或无法识别的原件即拒绝新提交，不能换号重做。单边、错配和损坏的原件拒绝核定，不补写或重发。`not_observed` 仅表示本次未观察到该摘要的绑定，不能排除并发或未返回的请求；它与 `unknown` 均不证明“从未提交”，不授予重发权。缺存储、执行器或原候选时保留对应待核状态；`submissionAvailable` 只报告宿主端口是否接入，始终 `executionGranted: false`。
 
