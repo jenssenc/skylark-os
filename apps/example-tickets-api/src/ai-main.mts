@@ -52,7 +52,8 @@ export function selectTicketsAiApplication(value: CoreDeploymentLock, directory:
     openapi: createTicketsAiOpenApi(),
     openapiFromAssembly() {
       if (!collaborationHost) throw new Error('工单协作处理器须经实际目录装配');
-      return createTicketsAiOpenApi(ticketsReadCollaborationContract(collaborationHost.readCollaboration.binding));
+      return createTicketsAiOpenApi(collaborationHost.readCollaboration
+        ? ticketsReadCollaborationContract(collaborationHost.readCollaboration.binding) : undefined);
     },
     business({ platformServer, dependencies, assembledToken, diagnostics }) {
       if (!diagnostics) throw new Error("工单AI诊断须显式共用原宿主runtime");
@@ -67,7 +68,7 @@ export function selectTicketsAiApplication(value: CoreDeploymentLock, directory:
             throw new Error("工单AI须与原Auth共用已选公共AI Client，不能使用另一连接池或普通平台Client");
           const logger = new Logger("TicketsAi");
           if (!collaborationHost) throw new Error('工单协作后台须来自本次原目录装配');
-          const backend = createTicketsCollaborationBackend({ database, identity, secrets, subscriptions,
+          const backend = collaborationHost.readCollaboration && createTicketsCollaborationBackend({ database, identity, secrets, subscriptions,
             tickets: assembly.tickets, installation: collaborationHost.readCollaboration,
             readCollaborationMemberOn: (tx, reference) => assembly.application.aiConfiguration.readCollaborationMemberOn(tx, reference),
             assertDataAvailable: tx => assembly.requireDataCapabilityAvailable('ai-native', tx) });
@@ -76,7 +77,7 @@ export function selectTicketsAiApplication(value: CoreDeploymentLock, directory:
           const background = new AsyncResource('tickets-collaboration-wakeup');
           const controllers = new Set<AbortController>(), pending = new Set<Promise<void>>();
           let stopping = false;
-          const onCollaborationWakeup = (first: TicketsCollaborationWakeup): void => {
+          const onCollaborationWakeup = backend ? (first: TicketsCollaborationWakeup): void => {
             if (stopping) throw new Error('工单后台正在关闭，仅保留原号查回');
             const controller = new AbortController(); controllers.add(controller);
             const work = background.runInAsyncScope(() => backend.consume(first, controller.signal)).catch(() => {
@@ -84,7 +85,7 @@ export function selectTicketsAiApplication(value: CoreDeploymentLock, directory:
               logger.warn(JSON.stringify({ event: 'tickets-collaboration-background-stopped', retryable: false }));
             }).finally(() => { controllers.delete(controller); pending.delete(work); });
             pending.add(work);
-          };
+          } : undefined;
           const costEnabled = process.env.TICKETS_AI_COST_DIAGNOSTICS === "1";
           const observe = createTicketsAiCostObserver(costEnabled, value => logger.log(JSON.stringify(value)));
           database.$use(async (parameters, next) => {

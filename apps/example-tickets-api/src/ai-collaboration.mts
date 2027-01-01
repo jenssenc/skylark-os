@@ -2,7 +2,7 @@
  * 宿主不声明角色、不提供模型外发、不增加业务写口；普通入口不导入本模块。 */
 import type { Prisma, PrismaClient } from '@prisma/client';
 import { coreAiCollaborationSkill, listCoreAiCollaborationTemplates } from '@rental-os/core-contracts';
-import type { CoreAiContribution } from '@rental-os/core-contracts/ai';
+import type { CoreAiCollaborationReference, CoreAiContribution } from '@rental-os/core-contracts/ai';
 import type { CoreDeployedCatalogue } from '@rental-os/core-host';
 import type { composePlatformCoreAiConfiguration } from '@rental-os/platform-core-host';
 import type { PlatformPrincipalAuthority } from '@rental-os/platform-server';
@@ -31,8 +31,10 @@ export function createTicketsAiCollaborationHost(input: { database: PrismaClient
   configuration(): Configuration; assertDataAvailable(tx: Pick<Tx, '$queryRaw'>): Promise<void> }) {
   const { database, principals, contribution } = input;
   if (input.catalogue.registrations.get(contribution.coreId)?.ai !== contribution) throw unavailable();
-  const bindings = listCoreAiCollaborationTemplates(input.catalogue.registrations).map(item =>
-    bindAiCollaborationTemplate(input.catalogue.registrations, item.reference));
+  // 目录已完成整包校验；缺提供方只使相应模板不可绑定，不阻断独立技能或其他模板。
+  const bindings = listCoreAiCollaborationTemplates(input.catalogue.registrations)
+    .filter(item => item.status === 'available')
+    .map(item => bindAiCollaborationTemplate(input.catalogue.registrations, item.reference));
   const participant = createTenantConfigurationTransactions<Tx>({ principalAuthority: principals,
     requiredPermission: 'system:params:manage', assertDataAvailable: input.assertDataAvailable });
   const context = (): TenantConfigurationContext => {
@@ -130,12 +132,11 @@ export function createTicketsAiCollaborationHost(input: { database: PrismaClient
   } };
   const binding = bindings.find(binding => binding.reference.coreId === contribution.coreId
     && binding.reference.id === TICKETS_READ_COLLABORATION.id && binding.reference.version === TICKETS_READ_COLLABORATION.version);
-  if (!binding) throw unavailable();
-  return { configuration, reads, readCollaboration: { binding,
-    async readCollaborationRoleRestrictions(tx: Tx, reference: typeof binding.reference, nodeId: string) {
+  return { configuration, reads, readCollaboration: binding ? { binding,
+    async readCollaborationRoleRestrictions(tx: Tx, reference: CoreAiCollaborationReference, nodeId: string) {
       const selected = await input.configuration().readCollaborationRoleRestrictions(tx, reference, nodeId);
       const { executionGranted, ...limits } = selected.limits;
       if (executionGranted !== false) throw unavailable();
       return { ...selected, limits };
-    } } };
+    } } : undefined };
 }
