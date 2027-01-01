@@ -41,8 +41,15 @@ export function createCorePackageDeploymentIssuer(input: {
     if (!(key instanceof KeyObject) || key.type !== "private" || key.asymmetricKeyType !== "ed25519"
       || createPublicKey(key).export({ type: "spki", format: "der" }).toString("base64") !== input.intentPublicKey) throw unavailable();
   } catch { throw unavailable(); }
-  const readArtifact = input.artifacts?.read?.bind(input.artifacts), artifactAccess = input.artifacts?.authorize?.bind(input.artifacts);
-  const readMaterials = input.materials?.read?.bind(input.materials), access = input.authority?.withFirstIssue?.bind(input.authority);
+  const readArtifact = typeof input.artifacts?.read === "function" ? input.artifacts.read.bind(input.artifacts) : undefined,
+    artifactAccess = input.artifacts?.authorize?.bind(input.artifacts);
+  const readMaterials = typeof input.materials?.read === "function" ? input.materials.read.bind(input.materials) : undefined,
+    access = typeof input.authority?.withFirstIssue === "function" ? input.authority.withFirstIssue.bind(input.authority) : undefined;
+  // 仅核实际捕获的必需参加者，不读取候选或取得当前签发权；供原派发占号前停新。
+  function issueSources() {
+    if (!readArtifact || !readMaterials || !access) throw unavailable();
+    return { readArtifact, readMaterials, access };
+  }
   const time = (payload: CorePackageSignedDeploymentIntent["payload"]) => {
     const at = now(), checked = Date.parse(payload.checkedAt), issued = Date.parse(payload.issuedAt), until = Date.parse(payload.validUntil);
     if (!Number.isSafeInteger(at) || Date.parse(payload.operation.requestedAt) > checked || checked > issued || issued > at || at >= until)
@@ -95,10 +102,11 @@ export function createCorePackageDeploymentIssuer(input: {
     // 占用在签名前落盘。中断、空文件、签发失败或失应答均不删除、不补写、不续签。
   }
   return {
+    async assertIssueAvailable() { issueSources(); },
     async issue(value) {
       const payload = CorePackageDeploymentIntentPayloadSchema.parse(value);
       time(payload);
-      if (!readArtifact || !readMaterials || !access) throw unavailable();
+      const { readArtifact, readMaterials, access } = issueSources();
       const record = candidate(payload), reference = record.plan.request.package.reference;
       const sourceAccess = artifactAccess ? await artifactAccess(reference) : undefined;
       if (!isDeepStrictEqual(sourceAccess?.privateRelease, record.plan.privateRelease)) throw unavailable();

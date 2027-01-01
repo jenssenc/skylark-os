@@ -201,11 +201,14 @@ export async function serveCorePackageDeploymentIssuerIpc(input: ManagedInput & 
 }): Promise<void> {
   const targetId = address.targetId.parse(input.targetId);
   const issue = typeof input.signer?.issue === "function" ? input.signer.issue.bind(input.signer) : undefined;
+  const issueAvailable = typeof input.signer?.assertIssueAvailable === "function"
+    ? input.signer.assertIssueAvailable.bind(input.signer) : undefined;
   return serve(input, async (request, reply, report) => {
     try {
       if (request.targetId !== targetId) throw conflict();
       if (!issue) throw unavailable();
       if (request.kind === "issue_available") {
+        if (issueAvailable) await issueAvailable();
         await reply({ format, targetId, requestId: request.requestId, kind: "available" });
       } else if (request.kind === "issue") {
         if (request.payload.targetId !== targetId || request.payload.operation.executorId !== targetId) throw conflict();
@@ -223,11 +226,13 @@ export async function serveCorePackageDeploymentIssuerIpc(input: ManagedInput & 
 /** 仅在独立受管进程调用并 await。本函数不 spawn、不补派；断线后仍等全部原 receive 善后。
  * onFailure 只交受管进程记录，错误正文不跨 IPC；它不能触发重交或恢复。 */
 export async function serveCorePackageDeploymentIpc(input: ManagedInput & {
-  target: Pick<CorePackageDeploymentTarget, "receive" | "readOriginal">;
+  target: Pick<CorePackageDeploymentTarget, "receive" | "readOriginal" | "assertSubmissionAvailable">;
 }): Promise<void> {
   const targetId = address.targetId.parse(input.targetId);
   const receive = typeof input.target?.receive === "function" ? input.target.receive.bind(input.target) : undefined;
   const read = typeof input.target?.readOriginal === "function" ? input.target.readOriginal.bind(input.target) : undefined;
+  const submissionAvailable = typeof input.target?.assertSubmissionAvailable === "function"
+    ? input.target.assertSubmissionAvailable.bind(input.target) : undefined;
   return serve(input, async (request, reply, report) => {
     const base = { format, targetId, requestId: request.requestId } as const;
     let attemptedAcknowledgement = false;
@@ -235,6 +240,7 @@ export async function serveCorePackageDeploymentIpc(input: ManagedInput & {
       if (request.targetId !== targetId) throw conflict();
       if (request.kind === "submission_available") {
         if (!receive || !read) throw unavailable();
+        if (submissionAvailable) await submissionAvailable();
         await reply({ ...base, kind: "available" });
       } else if (request.kind === "read_original") {
         if (!read) throw unavailable();
