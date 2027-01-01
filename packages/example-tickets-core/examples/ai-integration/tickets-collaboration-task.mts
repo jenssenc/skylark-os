@@ -14,6 +14,7 @@ import { TicketsAiAuthority, TicketsAiSceneError, TicketsAiUnknownError, TICKETS
   TICKETS_AI_RETENTION_MS, ticketsAiPrincipal, type TicketsBoundAuthority } from './tickets-authority.mjs';
 import { createTicketsReadCollaborationScope, TICKETS_COLLABORATION_PERMISSION as permission, TICKETS_COLLABORATION_OPERATIONS as operations,
   isTicketsCollaborationWork, ticketsCollaborationNodeInputRef, type TicketsReadCollaborationInstallation } from './tickets-collaboration-scope.mjs';
+import { createTicketsReadCollaborationControl } from './tickets-collaboration-control.mjs';
 export type { TicketsReadCollaborationInstallation } from './tickets-collaboration-scope.mjs';
 
 type Tx = Prisma.TransactionClient;
@@ -51,6 +52,7 @@ export async function bindTicketsReadCollaborationTask(input: { database: Prisma
     assertTaskAction: scope.assertTaskAction, assertReference: scope.assertReference }).bind(input.request, input.signal);
   const collaboration: TicketsCollaborationPersistence = createInstalledAiCollaborationPersistence({ db, binding, authority: bound, transactions,
     sources: sources.ports, clock: scene.clock, assertDataAvailable: input.assertDataAvailable, assertNodeInput: scope.assertNodeInput });
+  const controls = createTicketsReadCollaborationControl({ scene, bound, scope, collaboration, contract, onWakeup });
   const resolve = (live: boolean) => async (sceneCode: string, inputRef: string, native?: Tx) => {
     if (sceneCode !== identity.id) throw denied();
     const read = async (tx: Tx) => {
@@ -176,6 +178,7 @@ export async function bindTicketsReadCollaborationTask(input: { database: Prisma
     } catch (error) { throw new TicketsAiUnknownError('registration', error); }
   }
   return Object.freeze({ contract, bound, tasks, collaboration, registerNode,
+    controlState: controls.controlState, control: controls.control,
     /** 公共原列表、事件投递的动作参加者；不复用 start/C05 的输入断言。 */
     async readAction(taskId: string, operation: typeof operations[number], expected?: { taskId: string; revision: number; status: string }) {
       if (operation !== 'read_metadata' && operation !== 'read_step_terminal' && operation !== 'read_events') throw denied();

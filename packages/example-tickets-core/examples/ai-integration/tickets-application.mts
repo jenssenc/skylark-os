@@ -74,11 +74,13 @@ export function createTicketsAiRequests(input: {
       readCollaborationMemberOn: input.readCollaborationMemberOn, onWakeup: input.onCollaborationWakeup, request, signal });
   };
   return Object.freeze({ collaborationContract,
-    async consumeReadCollaboration(action: 'status' | 'create' | 'original', request: TicketsAiRequest, value: unknown, signal: AbortSignal) {
+    async consumeReadCollaboration(action: 'status' | 'create' | 'original' | 'controlState' | 'control', request: TicketsAiRequest, value: unknown, signal: AbortSignal) {
       const current = await collaboration(request, signal);
       try {
         if (action === 'create') return await current.create(value);
         if (action === 'original') return await current.original(value);
+        if (action === 'controlState') return await current.controlState(value);
+        if (action === 'control') return await current.control(value);
         TICKETS_READ_COLLABORATION_STATUS_HTTP.body.parse(value);
         const ready = { state: 'available' as const, reason: 'current_authorities_verified' as const };
         let create: TicketAiRouteState = { state: 'unavailable', reason: 'authority_unavailable' };

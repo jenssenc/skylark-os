@@ -106,13 +106,15 @@ function describeAiSchema(schema: ZodTypeAny): Record<string, unknown> {
   return coreOpenApiSchema(schema);
 }
 
-const collaborationPaths = ['/ai/read-collaboration-status', '/ai/read-collaboration/create', '/ai/read-collaboration/original'] as const;
+const collaborationPaths = ['/ai/read-collaboration-status', '/ai/read-collaboration/create', '/ai/read-collaboration/original',
+  '/ai/read-collaboration/control-state', '/ai/read-collaboration/control'] as const;
 export function createTicketsAiHttpContribution() {
   const regular = createTicketsHttpContribution();
   return CoreHttpContributionSchema.parse({ ...regular, routes: [...regular.routes, ...Object.entries(TICKETS_AI_HTTP).map(([action, route]) => ({
     id: `ai.${route.path.slice(3)}`, path: `/${route.path}`, method: route.method, audiences: ["operator"],
     permissions: [{ resource: "ticket", action: route.permission }], purpose: route.purpose, startsNewBusiness: false })),
-    ...collaborationPaths.map((path, index) => ({ id: ['ai.read-collaboration-status', 'ai.read-collaboration.create', 'ai.read-collaboration.original'][index],
+    ...collaborationPaths.map((path, index) => ({ id: ['ai.read-collaboration-status', 'ai.read-collaboration.create', 'ai.read-collaboration.original',
+      'ai.read-collaboration.control-state', 'ai.read-collaboration.control'][index],
       path, method: 'POST', audiences: ['operator'], permissions: [{ resource: 'ticket', action: 'read' }],
       purpose: index === 1 ? 'business' : 'original_receipt', startsNewBusiness: false }))] });
 }
@@ -141,7 +143,8 @@ export function createTicketsAiOpenApi(collaboration?: TicketsReadCollaborationC
       document.schemas[`${name}.Response`] = { type: 'object', required: ['data', 'requestId'], additionalProperties: false,
         properties: { data: describeAiSchema(route.response), requestId: { type: 'string' } } };
       document.paths[`/api/cores/example-tickets${route.path}`] = { post: { operationId: name, summary: action === 'create'
-        ? '明确选择同单双角色只读协作，沿原Task登记' : '按当前读权只读原协作定位与就绪，禁止重发', security: [{ bearerAuth: [] }],
+        ? '明确选择同单双角色只读协作，沿原Task登记' : action === 'control'
+        ? '显式接管或按原计划续接，转交唤醒不代表已领取或执行' : '按当前读权只读原协作定位与就绪，禁止重发', security: [{ bearerAuth: [] }],
         requestBody: { required: true, content: json(`${name}.Request`) }, 'x-core-permissions': ['example-tickets:ticket:read'],
         'x-core-audiences': ['operator'], 'x-core-purpose': action === 'create' ? 'business' : 'original_receipt', 'x-core-starts-new-business': false,
         responses: { 200: { description: '原协作观察，不授执行权', content: json(`${name}.Response`) }, 400: { description: '闭合输入不符' },
@@ -170,10 +173,11 @@ class TicketsAiController {
   collaborationStatus(@Req() request: TicketsAiHttpRequest, @Body() body: unknown) { return this.readCollaboration('status', request, body); }
   @Post('read-collaboration/:action') @HttpCode(200) @Header('Cache-Control', 'no-store')
   collaboration(@Param('action') action: string, @Req() request: TicketsAiHttpRequest, @Body() body: unknown) {
-    if (action !== 'create' && action !== 'original') throw new HttpException({ code: 'AI_INVALID_INPUT', retryable: false }, 400);
+    if (action === 'control-state') return this.readCollaboration('controlState', request, body);
+    if (action !== 'create' && action !== 'original' && action !== 'control') throw new HttpException({ code: 'AI_INVALID_INPUT', retryable: false }, 400);
     return this.readCollaboration(action, request, body);
   }
-  private async readCollaboration(action: 'status' | 'create' | 'original', request: TicketsAiHttpRequest, body: unknown) {
+  private async readCollaboration(action: 'status' | 'create' | 'original' | 'controlState' | 'control', request: TicketsAiHttpRequest, body: unknown) {
     const contract = this.requests.collaborationContract;
     if (!contract) throw new HttpException({ code: 'AI_RESOURCE_UNAVAILABLE', retryable: false }, 503);
     const route = action === 'status' ? TICKETS_READ_COLLABORATION_STATUS_HTTP : contract.http[action];
@@ -187,7 +191,7 @@ class TicketsAiController {
       const safe = !valid && error instanceof z.ZodError ? 'AI_INVALID_INPUT'
         : error instanceof TicketError && ['denied', 'not_found'].includes(error.code) || code === 'AI_ACCESS_DENIED' ? 'AI_ACCESS_DENIED'
         : code === 'AI_REVISION_CONFLICT' || code === 'TICKETS_AI_BASIS_CHANGED' ? 'AI_REVISION_CONFLICT'
-        : action === 'create' && valid ? 'AI_RESULT_UNKNOWN' : 'AI_RESOURCE_UNAVAILABLE';
+        : (action === 'create' || action === 'control') && valid ? 'AI_RESULT_UNKNOWN' : 'AI_RESOURCE_UNAVAILABLE';
       throw new HttpException({ code: safe, retryable: false, ...(safe === 'AI_RESULT_UNKNOWN' ? { nextAction: 'read_original_result' } : {}) },
         safe === 'AI_INVALID_INPUT' ? 400 : safe === 'AI_ACCESS_DENIED' ? 403 : safe === 'AI_RESOURCE_UNAVAILABLE' ? 503 : 409);
     }
