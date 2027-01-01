@@ -22,7 +22,8 @@ import { PrismaGatewayRecordedPricing } from '../budget/prisma-gateway-recorded-
 import { gatewayPricingSelectionSchema, type GatewayPricingSelection } from '../budget/gateway-pricing-evidence';
 import { createPersistedGatewayBudget } from '../budget/gateway-budget.composition';
 import { RoutedModelTransport, type GatewayConnectionResolver } from '../routed-model-transport';
-import type { ModelAdapter } from '../model-gateway.ports';
+import type { ModelAdapter, WorkspaceGatewayContext } from '../model-gateway.ports';
+import type { TenantModelConfigService } from '../tenant-model-config.service';
 import type { PublicGatewayRuntime } from '../public-ai-gateway.service';
 import type { UnifiedGatewayAudit } from '../unified-ai-gateway.ports';
 import type { AiRouteScene } from '../provider-router.ports';
@@ -114,7 +115,7 @@ export async function composeClientTaskModelConfiguration(input: AiClientTaskDep
   const scopes = new AiScopeRepository(dependencies.db, {
     resolve: () => authorization.execution.authorize(taskId)
   }, clock);
-  const configuration = createPersistedTenantModelConfiguration({ db: dependencies.db, secrets,
+  const configuration: TenantModelConfigService<WorkspaceGatewayContext> = createPersistedTenantModelConfiguration({ db: dependencies.db, secrets,
     authorize: async (value, action) => {
       const expected = structuredClone(value);
       if (action !== 'invoke') throw new ModelGatewayError('FORBIDDEN');
