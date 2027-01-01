@@ -1,6 +1,7 @@
 /** 选装宿主在原后台节拍内消费已登记的长期委托。扫描只定位，原事件桥登记 Task/Run，
  * 领取、批准、提交与失应答恢复均归原持久执行器。没有独立授权时不能借用只读巡检。 */
-import { type CoreAiPresetReference, recoverableCoreAiCapabilities, resolveCoreAiPreset } from "@rental-os/core-contracts/ai";
+import { type CoreAiPresetReference, type CoreMandateHandoffLocator, CoreMandateHandoffLocatorSchema,
+  recoverableCoreAiCapabilities, resolveCoreAiPreset } from "@rental-os/core-contracts/ai";
 import { coreAiTemplateDigest } from "@rental-os/platform-core-host";
 import { dueAutomationSchedule } from "@rental-os/platform-server/automation";
 import { AI_DELEGATION_MANDATE_VERSION, validateAiDelegationMandateDraft, validateAiWakeupTriggerEnvelopeDraft,
@@ -8,7 +9,7 @@ import { AI_DELEGATION_MANDATE_VERSION, validateAiDelegationMandateDraft, valida
 import { requestFingerprint as hash } from "@rental-os/platform-contracts/request-fingerprint";
 import { createAiBodyStorageDatabase } from "@rental-os/ai-native-server/task-persistence";
 import { createAiTaskTransactionBoundary } from "@rental-os/ai-native-server/task-transactions";
-import { createDelegatedRunHost, createDelegatedRunWorker, createDelegationMandateService,
+import { createDelegatedRunHost, createDelegatedRunWorker, createDelegationMandateService, createReadMandates,
   createPrismaDelegationMandateStore, createPrismaDelegationWakeupStore, readDelegationWakeupRecord,
   delegationCalendar, delegationCatchUpDeadline, type DelegatedRunPorts, type DelegatedWorkerPorts,
   type DelegationMandateServicePorts } from "@rental-os/ai-native-server/delegation";
@@ -19,6 +20,7 @@ import { bindJobHistory, type DelegatedJobHistory } from "./delegated-job-histor
 type Tx = Parameters<DelegatedRunPorts["authorizeIn"]>[0];
 type Host = Pick<RentalHostAssembly, "catalogue" | "coreReadSources" | "rental" | "additionalCores">;
 type Native = Pick<DelegatedRunPorts, "db" | "transactions">;
+type HandoffPosition = Pick<CoreMandateHandoffLocator, "taskId" | "itemId">;
 type Source = Pick<DelegatedRunPorts, "canReadRunIn"> & Partial<Pick<DelegatedRunPorts, "authorizeIn">>
   & Pick<DelegationMandateServicePorts<Tx>, "authority" | "budgetUsage"> & {
     /** 业务端按原事件时间及原键定位尚未登记的首项，复核因果链、来源和重放截止。 */
@@ -35,6 +37,13 @@ export interface DelegatedJobSelection {
   readonly mode?: "history" | "run";
   /** 原成员读取与 Worker 分开装配。不得从浏览器参数拼装主体。 */
   readonly history?: DelegatedJobHistory;
+  /** 原待办权威按 taskId/itemId 的 JavaScript 字符串顺序选取本委托在 after 后的首项到期或未决事项。
+   * 每轮有界处理，位置只供下轮续取，重启从头核原号；只能转交原 createReadMandates 的 handoff。
+   * 与新办的能力、模型及余额分开装配。不配置时不猜待办，也不宣称已完成到期升级。 */
+  readonly handoff?: (context: Native & { tenantId: string; host: Host }) => {
+    nextIn(tx: Tx, mandate: Readonly<Mandate>, query: Readonly<{ after?: HandoffPosition }>): Promise<CoreMandateHandoffLocator | null>;
+    service: Pick<NonNullable<ReturnType<typeof createReadMandates>["handoff"]>, "advance">;
+  };
   /** 静态参加者。不得缓存成员、对象授权或引用 HTTP 会话。 */
   connect(context: Native & { tenantId: string; host: Host }): Source;
 }
@@ -42,6 +51,48 @@ const unavailable = () => Error("delegated_job_unavailable");
 const serial = { isolationLevel: "Serializable", maxWait: 2500, timeout: 5000 } as const;
 const ownership = (m: Mandate) => ({ scope: { is: { tenantId: m.tenantId } }, ownerKind: "AUTOMATION",
   ownerId: m.principal.userId, audience: "AUTOMATION", policyId: m.mandateId } as const);
+
+/** 只定位原事项，结束短事务后由原 handoff 自己锁原主体、待办、派发及 GUI 围栏。
+ * 这里不授权接手、不发送通知，不持有查询事务等待另一事务的升级或停办。 */
+async function advanceHandoff(native: Native, host: Host, route: DelegatedJobSelection, seen: Mandate, signal: AbortSignal,
+  after: HandoffPosition | undefined, remember: (position?: HandoffPosition) => void) {
+  if (!seen.policy?.escalation?.length) return false;
+  if (!route.handoff) throw unavailable();
+  const participant = route.handoff({ ...native, host, tenantId: seen.tenantId });
+  if (typeof participant?.nextIn !== "function" || typeof participant.service?.advance !== "function") throw unavailable();
+  let blocked = false;
+  for (let count = 0; count < 4; count++) {
+    if (signal.aborted) return true;
+    const point = await native.db.$transaction(async tx => {
+      signal.throwIfAborted();
+      await host.coreReadSources.catalogueForTransaction(tx).requireDataCapabilityAvailable("ai-native");
+      const store = createPrismaDelegationMandateStore<Tx>({ tenantId: seen.tenantId, withTransaction: work => work(tx) });
+      const current = await store.lockMandateIn(tx, seen.tenantId, seen.mandateId);
+      if (!current || hash(current) !== hash(seen)) throw unavailable();
+      const value = await participant.nextIn(tx, structuredClone(current), after ? { after: { ...after } } : {});
+      signal.throwIfAborted();
+      if (value === null) return;
+      const point = CoreMandateHandoffLocatorSchema.parse(value);
+      if (after && !(point.taskId > after.taskId || point.taskId === after.taskId && point.itemId > after.itemId))
+        throw unavailable();
+      const task = await tx.aiTask.findFirst({ where: { ...ownership(current), id: point.taskId, revision: point.taskRevision,
+        policyRevision: current.revision, sceneCode: route.scene.code, sceneVersion: route.scene.version, archivedAt: null },
+        select: { id: true, revision: true } });
+      if (!task || task.id !== point.taskId || task.revision !== point.taskRevision) throw unavailable();
+      return point;
+    }, serial);
+    if (!point) { remember(); return blocked; }
+    after = { taskId: point.taskId, itemId: point.itemId };
+    // 不依赖未知通知是否前进来轮换。位置来自原权威的稳定次序，不是授权或一次性执行凭据。
+    remember(after);
+    if (signal.aborted) return true;
+    // 丢应答只留原事项供下轮核对；不能改键、重新通知或借升级结果授权 Worker。
+    const result = await participant.service.advance(point);
+    if (!["waiting", "offered", "stopped", "restricted", "unknown"].includes(result)) throw unavailable();
+    blocked ||= result === "stopped" || result === "restricted" || result === "unknown";
+  }
+  return blocked;
+}
 
 // 即使原触发已离开新办窗口，批准或失应答后的续办仍从原任务定位。这里不取得租约。
 async function pendingIn(tx: Tx, m: Mandate, scene: DelegatedRunPorts["scene"], now: Date, after: string) {
@@ -200,6 +251,7 @@ export function bindDelegatedJobs(database: RentalHostCoreContext["database"], h
     const { coreId, presetId, templateVersion } = route.preset;
     const history = route.history, mode = route.mode === undefined ? (history === undefined ? "run" : "history") : route.mode;
     if (mode !== "run" && mode !== "history" || mode === "history" && !history
+      || route.handoff !== undefined && typeof route.handoff !== "function"
       || history && (typeof history.attach !== "function" || typeof history.memberIn !== "function")) throw unavailable();
     const ai = registered.get(coreId)?.ai, id = hash(route.preset);
     if (!ai || ids.has(id) || typeof route.connect !== "function" || !route.scene.code || !route.scene.version) throw unavailable();
@@ -207,9 +259,10 @@ export function bindDelegatedJobs(database: RentalHostCoreContext["database"], h
     const { capabilities, limits } = resolveCoreAiPreset(ai, route.preset, {});
     if (!capabilities.some(item => item.effectLevel !== "read")) throw unavailable();
     const digest = coreAiTemplateDigest(ai, route.preset);
-    const fixed = { preset: structuredClone(route.preset), scene: structuredClone(route.scene), connect: route.connect.bind(route) };
+    const fixed = { preset: structuredClone(route.preset), scene: structuredClone(route.scene), connect: route.connect.bind(route),
+      ...(route.handoff && { handoff: route.handoff.bind(route) }) };
     return { fixed, history, mode, coreId, presetId, templateVersion, digest, capabilities, approvals: limits.requireApprovalFor,
-      after: "", runs: new Map<string, string>() };
+      after: "", runs: new Map<string, string>(), handoffs: new Map<string, HandoffPosition>() };
   });
   if (!selected.length) throw unavailable();
   const native = { db: createAiBodyStorageDatabase(database, host.rental.secrets), transactions: createAiTaskTransactionBoundary<Tx>() };
@@ -247,6 +300,14 @@ export function bindDelegatedJobs(database: RentalHostCoreContext["database"], h
         || m.presetRef.templateDigest !== digest || m.target?.coreId !== coreId || !m.target.revision || !m.policy
         || m.autonomyBoundary === "read" || m.status !== "active" || m.triggerAllowlist.length !== 1
         || Date.parse(m.validFrom) > Date.now() || Date.parse(m.expiresAt) <= Date.now()) continue;
+      try {
+        // 升级在新办能力、批准、模型及预算检查之前，关页或余额不足不推迟原截止。
+        if (await advanceHandoff(native, host, job.fixed, m, signal, job.handoffs.get(row.id), position => {
+          job.handoffs.delete(row.id);
+          if (position) job.handoffs.set(row.id, position);
+        })) continue;
+      } catch { failed = true; continue; }
+      if (signal.aborted) return;
       const allowed = recoverableCoreAiCapabilities(job.capabilities.filter(c =>
         m.allowedCapabilities.some(ref => c.id === ref.id && c.version === ref.version)));
       const levels = ["read", "simulate", "draft", "commit"];

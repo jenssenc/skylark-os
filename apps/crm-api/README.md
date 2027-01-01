@@ -85,6 +85,10 @@ npm run start:collaboration -w @rental-os/crm-api
 
 受信宿主可在 `bootstrapRentalCrmActivatedAi` 的 `delegatedJobs` 显式选择[后台受托作业](src/delegated-jobs.ts)。默认未选。每项绑定已安装的 Core、模板版本、场景和该业务的事务端口。先查同一委托修订下的原任务，再按原日历或业务事件受理。缺少独立授权、原收据读取能力或强制审批接点时不新办。CRM 跟进仍须逐笔批准；只读巡检不提供办理权。作业只复用[原 Worker](../../packages/platform-server/src/modules/automation/worker.ts)的计时和停机排空，规则开关和管理端推进均不能触发受托作业。原事件、任务、审批及业务收据仍由原服务保存。
 
+已配置升级政策的作业还须选择 `handoff({ db, transactions, tenantId, host })`，返回 `{ nextIn, service }`。`service` 复用该 Core 原 `createReadMandates(...).handoff` 的 `advance`，不能代建接手或通知服务；`nextIn(tx, mandate, { after? })` 由原待办权威依次按 `taskId`、`itemId` 排序（与 JavaScript 字符串 `<`、`>` 比较一致），取严格位于 `after` 后的首项到期或未决原待办，返回准确 `taskId/taskRevision/itemId/itemRevision` 或 `null`。位置仅含两项原 ID；宿主每个委托每轮最多处理四项并按该位置续取，到尾后下一轮从头核原号，进程重启也从头复核。前项仍在等待或通知未知不能挡住后面的到期项，未知通知不换号重发。
+
+每项先在原短事务核委托、主体归属、场景和修订，退出定位事务后由原服务重新核当前权限、原事项、截止、通知回执及 GUI 围栏，沿原账去重升级、接手或受限停办；停止信号不进入下一项。升级先于新业务能力、批准、模型和余额检查，不借用这些新办条件取得接手权。缺原待办来源或原服务时报告 `delegated_job_unavailable` 并停该项新办理，不猜责任人、期限或资格；无升级政策的旧路径保持原样。当前 CRM 跟进与运输巡检的既有装配尚未注入原待办参加者，不能视为已具备真实到期升级。停新后的本人原读仍沿下述历史读口及原收据权限独立核验。
+
 只核对历史时，给该项提供 [`history`](src/delegated-job-history.ts)，默认 `mode: "history"`，不会加入后台轮询。需要同时办理时显式设 `mode: "run"`；未配置 `history` 的原作业仍按原方式运行。宿主通过 `history.attach` 取得读取函数，以 `{ mandateId, firstPeriodStart, after? }` 和取消信号查询。`firstPeriodStart` 填原政策下首期起点的 UTC ISO 时间（含毫秒），两期均须已结束，翻页时将 `next` 原样传给 `after`。
 
 每页用 `memberIn` 核本人当前读权。按日历或 Core 的 `eventsIn` 对照应检项，来源不全时两期总数留空。应检时间、受理预算周期、任务起止与未结操作分别显示；定位到任务不代表业务已完成。`receiptsIn` 只按原步骤和原操作键核收据状态，缺少读口或结果时不重发。
