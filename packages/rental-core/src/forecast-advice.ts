@@ -32,6 +32,10 @@ export interface ForecastAdviceEvidence {
   availableQuantity: number | null; currency: string | null; contribution: number | null;
   residual: number | null; residualBasis: "original_depreciation_policy" | "unavailable";
   idleQuantityMillis: string | null; gaps: string[];
+  /** 旧建议没有逐段闲置凭据，仍可读原记录。完整营业日和在册下限均以原分析窗口为准。 */
+  idleWindow?: { startAt: string; endAt: string; timeZone: string; wholeBusinessDays: number;
+    status: "continuous" | "interrupted" | "unverified"; minimumRegistered: number | null;
+    remainingQuantity: number; unit: string; sourceRevision: number; ledgerMonth: string | null; evidenceHash: string };
   maintenance?: { planId: string; planRevision: number; projectId: string; cycleId: string;
     latestStartAt: string; startAt: string; plannedEndAt: string; capacityObservedAt: string };
   supply?: { agreementId: string; revision: number; expectedAt: string; startAt: string; endAt: string;

@@ -2097,6 +2097,16 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
   async assetExitSource(tenantId: string, kind: import("./asset-exit").AssetExitKind, id: string) {
     return (await this.acquisitionRead(tenantId, () => this.exitRepository(tenantId).source(tenantId, kind, id)))!;
   }
+  /** 经营建议内部读口。处置资格取当前原件，期间及政策只能按固定截止取证。 */
+  async assetExitBasisIn(tx: TTransaction, tenantId: string, target: AssetPeriodTarget, asOf: string,
+    month: string | undefined, preparing: boolean) {
+    if (!tx) throw new ServiceUnavailableException("退出评估缺少原业务事务");
+    return this.utilizationRead(tenantId, [], tx, asOf, async (at, zone) => {
+      const subject = await this.exitRepository(tenantId).sourceIn(tx, tenantId, target.kind, target.id, preparing);
+      const period = month ? await this.assetAccounting(tenantId).periodAt(tx, tenantId, target, month, at) : null;
+      return { ...subject, source: { ...subject.source, timeZone: await zone(tx) }, period };
+    });
+  }
   async assetExits(tenantId: string, query: unknown) {
     return (await this.acquisitionRead(tenantId, () => this.exitRepository(tenantId).list(tenantId, query)))!;
   }

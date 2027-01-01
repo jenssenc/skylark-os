@@ -68,8 +68,9 @@ export async function assertForecastInputVisible(tx: Prisma.TransactionClient, a
       const current = await services.primary.core.operatingComparison(tx, tenantId,
         { locationId: input.locationId, itemGroupId: cost.result.itemGroupId },
         { startAt: input.from, endAt: input.before, asOf: input.asOf }, input.timeZone);
-      const available = new Set(current.result.assets.map(a => JSON.stringify(a.target)));
-      if (cost.result.assets.some(a => !available.has(JSON.stringify(a.target)))) throw deny();
+      // jsonb 读回的字段顺序未必与内存构造顺序一致。对象按原类型和编号核对。
+      const available = new Set(current.result.assets.map(a => a.target.kind + ":" + a.target.id));
+      if (cost.result.assets.some(a => !available.has(a.target.kind + ":" + a.target.id))) throw deny();
     }
   }
   assertForecastCurrent(actor, input.locationId);

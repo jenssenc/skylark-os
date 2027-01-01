@@ -95,14 +95,19 @@ export class RentalAssetExitRepository<Tx extends RentalCoreFactTransaction> {
   }
 
   source(tenantId: string, kind: AssetExitKind, id: string) {
+    return this.store.$transaction(async tx => (await this.sourceIn(tx, tenantId, kind, id, false)).source,
+      { isolationLevel: "RepeatableRead" });
+  }
+
+  /** 采用准备沿原业务事务重新核定档案、地点和交接余量。权属明细只在退出域内读取。 */
+  async sourceIn(tx: Tx, tenantId: string, kind: AssetExitKind, id: string, preparing: boolean) {
     if (!ASSET_EXIT_KINDS.includes(kind) || !assetProfileId.safeParse(id).success) throw new BadRequestException("退出对象引用无效");
-    return this.store.$transaction(async tx => {
-      const scope = await this.scope(tx, tenantId);
-      // 已结束的对象仍可从原清单回查，剩余量为零，写入时另核终止原件。
-      const { source } = await this.dependencies.subject(tx, tenantId, kind, id, false);
-      await scope.current();
-      return source;
-    }, { isolationLevel: "RepeatableRead" });
+    const scope = await this.scope(tx, tenantId, preparing ? "propose" : undefined);
+    // 已结束的对象仍可从原清单回查，剩余量为零，写入时另核终止原件。
+    const { source, ownershipKnown, ended } = await this.dependencies.subject(tx, tenantId, kind, id, preparing);
+    if (!scope.includes(source.target.locationId)) throw new ForbiddenException("实物当前地点不在办理范围");
+    await scope.current();
+    return { source, ownershipKnown, ended };
   }
 
   list(tenantId: string, value: unknown): Promise<Omit<AssetExitList, "timeZone">> {

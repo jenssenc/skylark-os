@@ -7,7 +7,7 @@ export const adviceStates: Record<ForecastAdvice["state"], string> = { generated
   prepared: "原动作已准备", effective: "原业务已生效", ignored: "建议已忽略", expired: "建议已过期" };
 export const adviceActions: Record<ForecastAdviceReceipt["action"], string> = { generate: "生成经营建议", view: "记录已查看",
   ignore: "忽略本建议", prepare: "准备原动作", observe: "读取原结果与效果" };
-export const adviceReadiness: Record<ForecastAdvice["readiness"], string> = { ready: "依据可核，可准备", needs_evidence: "依据待补齐", no_action: "当前无需准备" };
+export const adviceReadiness: Record<ForecastAdvice["readiness"], string> = { ready: "依据可核", needs_evidence: "依据待补齐", no_action: "当前无需准备" };
 const gaps: Record<string, string> = {
   actual_arrival_after_original_target_start: "实际到达晚于原目标档期起点",
   actual_transport_cost_scope_limited: "本次实际运输成本读取受限",
@@ -36,6 +36,7 @@ const gaps: Record<string, string> = {
   alternative_capacity_unverified: "替代容量待核", original_pricing_and_comparison_required: "原价格与比较依据待核",
   complete_original_cost_required: "原成本与贡献完整性待核", original_residual_basis_missing: "原折旧残值依据缺失",
   historical_idle_unverified: "历史闲置依据待核", not_continuously_idle: "原区间并非持续闲置",
+  original_period_source_changed: "原期间依据已变化，请重新核对",
   price_policy_revision_and_original_draft_required: "原定价修订与草稿待核", price_elasticity_not_estimated: "价格弹性尚未估计",
   original_plan_and_serialized_asset_required: "原养护计划与单件资产待核", active_plan_and_original_due_missing: "原生效计划或到期待办缺失",
   unique_original_project_required: "原养护项目无法唯一核对", original_pending_cycle_not_ready: "原养护周期尚不可安排",
@@ -114,7 +115,12 @@ const messages: AdminMessages = {
   "原业务已生效": "Original business action effective", "建议已忽略": "Advice ignored", "建议已过期": "Advice expired",
   "生成经营建议": "Generate operating advice", "记录已查看": "Record as viewed", "忽略本建议": "Ignore this advice",
   "准备原动作": "Prepare original action", "读取原结果与效果": "Read original result and effects",
-  "依据可核，可准备": "Evidence verified for preparation", "依据待补齐": "More evidence required", "当前无需准备": "No preparation required",
+  "依据可核": "Evidence verified", "依据待补齐": "More evidence required", "当前无需准备": "No preparation required",
+  "原草稿已保存": "Original draft saved", "原期间依据已变化，请重新核对": "The original period data has changed. Review it again.",
+  "连续闲置核对": "Continuous idle status", "全段在册且闲置": "Registered and idle throughout", "在册或闲置中断": "Registration or idle time interrupted",
+  "观察范围内完整营业日数": "Whole business days in the window", "区间最少在册量": "Minimum registered quantity",
+  "评估时剩余量": "Remaining at assessment", "原对象修订": "Source revision", "残值依据月份": "Residual value month",
+  "营业时区": "Business time zone", "观察区间（UTC）": "Observation window (UTC)", "闲置依据摘要": "Idle evidence digest",
   "读取本地点建议": "Read advice for this location", "建议类型": "Advice type", "全部建议类型": "All advice types",
   "原建议编号": "Original advice ID", "查看原建议": "View original advice", "原建议修订": "Original advice revision",
   "建议有效至（UTC）": "Advice expires at (UTC)", "建议依据": "Advice evidence", "建议理由": "Reason for advice",

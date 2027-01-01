@@ -18,6 +18,7 @@ import { RENTAL_MARKETING_EDIT_PERMISSIONS } from "./marketing-plan";
 import { assertTransferPreparationIn, assertTransferCostVisibleIn } from "./forecast-advice-transfer";
 import { assertSupplyPreparationIn } from "./forecast-advice-supply";
 import { assertPricingPreparationIn } from "./forecast-advice-pricing";
+import { periodAuthority } from "./postgres-asset-accounting";
 import { assertMaintenancePreparationIn } from "./forecast-advice-maintenance";
 import { exitAuthority } from "./asset-exit-policy";
 import { getRequestIdentity } from "@rental-os/platform-server/request-identity";
@@ -58,6 +59,11 @@ export class ForecastAdviceApplication {
     if (actor.own && doc.ownerId!==actor.userId) throw new ForbiddenException("建议不在本人范围");
     assertForecastCurrent(actor,doc.view.locationId);
     if (doc.target) await assertAdviceTargetRead(tx,this.services,actor,doc.target,cache);
+    if (doc.view.kind==="asset_exit" && doc.view.evidence.residual!==null) {
+      const target=doc.view.parameters.target;
+      if (!target || !periodAuthority(getRequestIdentity(),actor.tenantId,actor.workspaceId,target).access.depreciation)
+        throw new ForbiddenException("读取原退出残值须有折旧查看权限");
+    }
     // 缺件/排程尚不支持准备时也可能已列示运输参考成本，读取不能因 target 为空绕过原成本权限。
     const cost=doc.view.evidence.transfer?.costBasis;
     if (cost && (!doc.target || !isTransferTarget(doc.target))) await assertTransferCostVisibleIn(tx,this.services,actor,cost.costId,cache);
@@ -80,6 +86,7 @@ export class ForecastAdviceApplication {
         : doc.target && isSupplyTarget(doc.target) ? ["rental-core:partner:manage"] : doc.target && isPricingTarget(doc.target)
           ? [] : ["rental-core:asset:exit:manage"];
       if (!expired && !v.preparation && state!=="ignored" && v.readiness==="ready"
+        && (v.kind!=="asset_exit" || v.evidence.idleWindow?.status==="continuous")
         && forecastAllows(actor,FORECAST_ADOPT,...targetCodes) && (!doc.target || !isPricingTarget(doc.target)
           || RENTAL_MARKETING_EDIT_PERMISSIONS.some(code=>forecastAllows(actor,code)))) actions.push("prepare");
       if (v.preparation && forecastAllows(actor,FORECAST_ADOPT)) actions.push("observe");
@@ -150,10 +157,11 @@ export class ForecastAdviceApplication {
     if (before.previous) return before.previous;
     const {source,evaluation,at,comparison}=before;
     if (!source || !at) throw adviceConflict();
-    const assessment=await assessAdvice(this.services,actor,value,source,evaluation,at,comparison);
+    const prior=value.kind==="asset_exit" ? undefined:await assessAdvice(this.services,actor,value,source,evaluation,at,comparison);
     return this.transaction(actor,async tx=>this.store.record(tx,actor,request,async()=>{
       await enterForecast(tx,actor,source.input.locationId,this.entitlement);
       await this.source(tx,actor,source.runId);
+      const assessment=prior ?? await assessAdvice(this.services,actor,value,source,evaluation,at,comparison,{tx,preparing:false});
       const now=await adviceClock(tx),{operationId,sourceRunId,evaluationRunId,...parameters}=value;
       const boundary=adviceTargetDeadline(assessment.target);
       const view:AdviceDocument["view"]={version:"rental-forecast-advice-1",adviceId:randomUUID(),revision:1,kind:value.kind,
@@ -209,17 +217,21 @@ export class ForecastAdviceApplication {
     const doc=before.doc;
     if (!doc?.target) throw adviceConflict();
     await currentAdviceTarget(this.services,actor,this.project(actor,doc,new Date().toISOString()),doc.target);
-    const reassessed=await assessAdvice(this.services,actor,{...doc.view.parameters,operationId:value.operationId,
-      sourceRunId:doc.view.evidence.sourceRunId},before.source!,before.evaluation,before.at!,before.comparison);
-    const original=doc.view.evidence,currentEvidence=reassessed.evidence;
-    if (reassessed.readiness!=="ready" || reassessed.targetHash!==doc.targetHash
-      || original.currency!==currentEvidence.currency || original.contribution!==currentEvidence.contribution
-      || original.residual!==currentEvidence.residual || original.idleQuantityMillis!==currentEvidence.idleQuantityMillis)
-      throw new ConflictException("建议依赖的原需求、对象或业务依据已变化，请重新生成建议");
+    const params={...doc.view.parameters,operationId:value.operationId,sourceRunId:doc.view.evidence.sourceRunId};
+    const prior=doc.view.kind==="asset_exit" ? undefined:await assessAdvice(this.services,actor,params,
+      before.source!,before.evaluation,before.at!,before.comparison);
     return this.transaction(actor,tx=>this.store.record(tx,actor,request,async()=>{
       const current=await this.editable(tx,actor,value);
       await enterForecast(tx,actor,current.view.locationId,this.entitlement);
       if (current.view.preparation || current.targetHash!==doc.targetHash) throw adviceConflict();
+      const reassessed=prior ?? await assessAdvice(this.services,actor,params,before.source!,before.evaluation,
+        before.at!,before.comparison,{tx,preparing:true});
+      const original=doc.view.evidence,currentEvidence=reassessed.evidence;
+      if (reassessed.readiness!=="ready" || reassessed.targetHash!==doc.targetHash
+        || original.currency!==currentEvidence.currency || original.contribution!==currentEvidence.contribution
+        || original.residual!==currentEvidence.residual || original.idleQuantityMillis!==currentEvidence.idleQuantityMillis
+        || doc.view.kind==="asset_exit" && (!original.idleWindow || original.idleWindow.evidenceHash!==currentEvidence.idleWindow?.evidenceHash))
+        throw new ConflictException("建议依赖的原需求、对象或业务依据已变化，请重新生成建议");
       const target=doc.target!;
       if (isTransferTarget(target)) await assertTransferPreparationIn(tx,actor,target);
       else if (isSupplyTarget(target)) await assertSupplyPreparationIn(tx,this.services,actor,target);

@@ -4,6 +4,7 @@ import { getRequestIdentity } from "@rental-os/platform-server/request-identity"
 import { requestFingerprint as hash } from "./postgres-idempotency";
 import { randomUUID } from "node:crypto";
 import { exitAuthority } from "./asset-exit-policy";
+import { assessExitAdvice } from "./forecast-advice-exit";
 import { RentalAssetExitApplication } from "./asset-exit-application";
 import { assertForecastCurrent, type ForecastActor } from "./forecast-access";
 import type { ForecastServices } from "./forecast-application";
@@ -47,10 +48,19 @@ export async function assertAdviceTargetRead(tx:Prisma.TransactionClient,service
   else if (isMaintenanceTarget(target)) await assertMaintenanceTargetVisible(tx,services,actor,target);
   else if (isSupplyTarget(target)) await readAdviceSupply(tx,actor,target.id);
   else if (isPricingTarget(target)) assertAdvicePricingAuthority(actor);
-  else exitAuthority(getRequestIdentity(),actor.tenantId,actor.workspaceId);
+  else {
+    exitAuthority(getRequestIdentity(),actor.tenantId,actor.workspaceId);
+    const {kind,id}=target.target,key="exit:"+kind+":"+id;
+    if (!cache?.has(key)) {
+      const {source}=await services.primary.core.assetExitBasisIn(tx,actor.tenantId,{kind,id},new Date().toISOString(),undefined,false);
+      assertForecastCurrent(actor,source.target.locationId);
+      cache?.add(key);
+    }
+  }
 }
 export async function assessAdvice(services:ForecastServices,actor:ForecastActor,input:ForecastAdviceGenerateInput,
-  source:ForecastSourceRun,evaluation:ForecastEvaluationRun|undefined,observedAt:string,comparison?:ForecastSourceRun):Promise<AdviceAssessment> {
+  source:ForecastSourceRun,evaluation:ForecastEvaluationRun|undefined,observedAt:string,comparison?:ForecastSourceRun,
+  exit?:{tx:Prisma.TransactionClient;preparing:boolean}):Promise<AdviceAssessment> {
   const original=source.input,{kind,itemGroupId}=input;
   if (!original.itemGroupIds.includes(itemGroupId)) throw new ForbiddenException("建议型号不在固定输入范围");
   assertForecastCurrent(actor,original.locationId);
@@ -89,39 +99,9 @@ export async function assessAdvice(services:ForecastServices,actor:ForecastActor
     await assessMaintenanceAdvice(services,actor,input,source,result);
   } else if (kind==="pricing") {
     await assessPricingAdvice(services,actor,input,source,result);
-  } else if (input.target) {
-    const target=await services.primary.core.assetExitSource(actor.tenantId,input.target.kind,input.target.id);
-    assertForecastCurrent(actor,original.locationId);
-    if (target.target.locationId!==original.locationId || target.itemGroupId!==itemGroupId)
-      throw new ForbiddenException("退出对象不在原分析地点和型号内");
-    result.target=target;result.targetHash=hash(target);
-    const costs=original.costs.filter(row=>row.result.itemGroupId===itemGroupId && row.result.locationId===original.locationId);
-    const found=costs.flatMap(row=>row.result.assets.filter(asset=>asset.target.kind===input.target!.kind && asset.target.id===input.target!.id));
-    const cost=found.length===1 ? found[0] : undefined;
-    const time=await services.primary.core.assetUtilization(actor.tenantId,{kind:input.target.kind,
-      ...(input.target.kind==="asset"?{assetId:input.target.id,locationId:original.locationId}:{lotId:input.target.id}),
-      startAt:original.from,endAt:original.before});
-    const period=cost && await services.primary.core.assetPeriod(actor.tenantId,input.target,cost.ledgerMonth,false);
-    assertForecastCurrent(actor,original.locationId);
-    evidence.currency=cost?.currency ?? null;evidence.contribution=cost?.contribution ?? null;
-    evidence.idleQuantityMillis=time.status==="complete" && !time.gaps.length ? time.quantityMillis.idle : null;
-    const depreciation=period?.depreciation;
-    if (depreciation?.policies.length && depreciation.remainingQuantity===target.remainingQuantity && period?.current.gaps.length===0) {
-      evidence.residual=depreciation.remainingResidual;evidence.residualBasis="original_depreciation_policy";
-    }
-    if (!cost || cost.gaps.length || costs.some(row=>row.result.gaps.length) || cost.contribution===null || cost.restructuredAt) evidence.gaps.push("complete_original_cost_required");
-    if (evidence.residual===null) evidence.gaps.push("original_residual_basis_missing");
-    if (evidence.idleQuantityMillis===null) evidence.gaps.push("historical_idle_unverified");
-    else if (time.quantityMillis.idle!==time.quantityMillis.registered || time.quantityMillis.registered==="0") {
-      evidence.gaps.push("not_continuously_idle");result.readiness="no_action";
-    }
-    if (Date.parse(original.before)-Date.parse(original.from)<28*86400000) evidence.gaps.push("idle_observation_less_than_four_weeks");
-    if (target.remainingQuantity<=0 || target.requiresOwnerAuthorization) evidence.gaps.push("disposal_right_or_quantity_unverified");
-    if (period && (period.itemGroupId!==itemGroupId || period.locationId!==original.locationId || period.currency!==cost?.currency))
-      throw new ConflictException("原期间与退出对象的地点、型号或币种不符");
-    if (!evidence.gaps.length) result.readiness="ready";
-    result.reason=result.readiness==="ready" ? "原区间内持续闲置，成本与残值可核，可准备人工退出评估" : "退出评估的闲置、成本、残值或处分权仍需核对";
-    result.assumptions.push("本版只对至少28天且全段可核的持续闲置提出退出评估","账面残值不是市场售价或实际回款","历史闲置不保证未来无需求");
+  } else if (kind==="asset_exit") {
+    if (!exit) throw new ConflictException("退出建议缺少同一事务下的原件核对");
+    await assessExitAdvice(exit.tx,services,actor,input,original,result,exit.preparing);
   }
   evidence.gaps=[...new Set(evidence.gaps)];
   return result;
@@ -149,9 +129,8 @@ export async function currentAdviceTarget(services:ForecastServices,actor:Foreca
     assertForecastCurrent(actor,advice.locationId);return;
   }
   exitAuthority(getRequestIdentity(),actor.tenantId,actor.workspaceId,"propose");
-  const current=await services.primary.core.assetExitSource(actor.tenantId,expected.target.kind,expected.target.id);
+  // 退出目标、政策和在册证据统一在准备事务内重读，避免锁前的旧份额通过准备。
   assertForecastCurrent(actor,advice.locationId);
-  if (hash(current)!==hash(expected)) throw new ConflictException("原权属、地点或数量已变化，请重新生成建议，不能续用旧准备");
 }
 
 /** 原申请收据与实物结果分开。不能通过相似对象、金额或今天的来源修订认领历史。 */

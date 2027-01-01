@@ -32,6 +32,9 @@ export function ForecastAdviceDetails({ value, context, scope, busy, canWrite, e
   const money = (n: unknown, currency: string | null) => typeof n === "number" && Number.isFinite(n) && currency
     ? formatRentalMoney(n, currency) : t("待核实");
   const { evidence, preparation, effect } = value;
+  // 已有确定原结果时只回看冻结条件。后续发布、处置和收款仍从原对象办理。
+  const readOnlyPreparation = historical || !value.actions.includes("observe") || !!effect
+    && (effect.state !== "unknown" || effect.originalRevision !== null);
   const maintenance = preparation?.target.kind === "preventive.arrange" ? preparation.target : undefined;
   const canReadWorkOrder = () => host.pages.has(corePageKey("rental", RENTAL_WORK_ORDER_PAGES.workOrderDetail.id))
     && host.canAccess("rental", RENTAL_WORK_ORDER_PAGES.workOrderDetail.permissions);
@@ -64,7 +67,8 @@ export function ForecastAdviceDetails({ value, context, scope, busy, canWrite, e
       : preparation?.target.kind === "partner.draft" ? partnerStatuses : exitStates;
     return t(Object.prototype.hasOwnProperty.call(labels, status) ? labels[status] : "待核实");
   };
-  const effects = { unknown: "原业务结果待核", original_saved: "原申请已保存", effective: "原业务已生效", rejected: "原申请已拒绝", cancelled: "原业务已取消" };
+  const effects = { unknown: "原业务结果待核", original_saved: value.kind === "pricing" || value.kind === "replenish" ? "原草稿已保存" : "原申请已保存",
+    effective: "原业务已生效", rejected: "原申请已拒绝", cancelled: "原业务已取消" };
   return <RecordDetailStack>
     <RecordFacts items={[
       { key: "id", label: t("原建议编号"), value: value.adviceId, wide: true },
@@ -101,8 +105,20 @@ export function ForecastAdviceDetails({ value, context, scope, busy, canWrite, e
       { key: "idle", label: t("原可证闲置数量时长"), value: duration(evidence.idleQuantityMillis) },
       { key: "gaps", label: t("来源缺口"), value: evidence.gaps.length ? evidence.gaps.map(gap).join(" · ") : "—", wide: true }
     ]} />
-    {evidence.idleQuantityMillis !== null && <RecordDisclosure title={t("原精确读数")}>
-      <RecordFacts items={[{ key: "idle", label: t("数量 × ms"), value: evidence.idleQuantityMillis }]} />
+    {evidence.idleWindow && <RecordFacts items={[
+      { key: "target", label: t("原对象编号"), value: value.parameters.target?.id ?? t("待核实"), wide: true },
+      { key: "continuity", label: t("连续闲置核对"), value: t({ continuous: "全段在册且闲置", interrupted: "在册或闲置中断", unverified: "待核实" }[evidence.idleWindow.status]) },
+      { key: "days", label: t("观察范围内完整营业日数"), value: number(evidence.idleWindow.wholeBusinessDays) },
+      { key: "min", label: t("区间最少在册量"), value: evidence.idleWindow.minimumRegistered === null ? t("待核实") : evidence.idleWindow.minimumRegistered + " " + evidence.idleWindow.unit },
+      { key: "left", label: t("评估时剩余量"), value: evidence.idleWindow.remainingQuantity + " " + evidence.idleWindow.unit },
+      { key: "revision", label: t("原对象修订"), value: number(evidence.idleWindow.sourceRevision) },
+      { key: "month", label: t("残值依据月份"), value: evidence.idleWindow.ledgerMonth ?? t("待核实") },
+      { key: "zone", label: t("营业时区"), value: evidence.idleWindow.timeZone },
+      { key: "window", label: t("观察区间（UTC）"), value: evidence.idleWindow.startAt + " — " + evidence.idleWindow.endAt, wide: true }
+    ]} />}
+    {(evidence.idleQuantityMillis !== null || evidence.idleWindow) && <RecordDisclosure title={t("原精确读数")}>
+      <RecordFacts items={[{ key: "idle", label: t("数量 × ms"), value: evidence.idleQuantityMillis ?? t("待核实") },
+        ...(evidence.idleWindow ? [{ key: "proof", label: t("闲置依据摘要"), value: evidence.idleWindow.evidenceHash, wide: true }] : [])]} />
     </RecordDisclosure>}
     {evidence.maintenance && <RecordFacts items={[
       { key: "plan", label: t("原养护计划编号"), value: evidence.maintenance.planId + " · " + evidence.maintenance.planRevision },
@@ -165,10 +181,10 @@ export function ForecastAdviceDetails({ value, context, scope, busy, canWrite, e
         ...(preparation.target.kind !== "preventive.arrange" ? [{ key: "object", label: t("原对象编号"), value: preparation.target.objectId }] : []),
         { key: "operation", label: t("原操作号"), value: preparation.target.operationId, wide: true }
       ]} />
-      {historical && <RecordDisclosure title={t("原准备冻结条件")}><HistoricalPreparation
+      {readOnlyPreparation && <RecordDisclosure title={t("原准备冻结条件")}><HistoricalPreparation
         target={preparation.target} context={context} assertCurrent={assertCurrent} />
       </RecordDisclosure>}
-      {!historical && (preparation.target.kind === "asset_exit.propose"
+      {!readOnlyPreparation && (preparation.target.kind === "asset_exit.propose"
         ? <ForecastExitPreparation key={preparation.preparationId} value={value} preparation={preparation} target={preparation.target}
           context={context} scope={scope} assertAdvice={assertCurrent} />
         : preparation.target.kind === "preventive.arrange" ? <ForecastMaintenancePreparationForm key={preparation.preparationId} value={value}

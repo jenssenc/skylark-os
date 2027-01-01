@@ -248,6 +248,14 @@ export class RentalAssetAccountingRepository<Tx extends RentalCoreFactTransactio
     await current();
     return result;
   }
+  /** 与固定经营输入同一截止。后来登记的折旧政策、回款或交接不能用于补齐当时的残值。 */
+  async periodAt(tx: Tx, tenantId: string, target: AssetPeriodTarget, month: string, asOf: string) {
+    if (!assetPeriodTarget.safeParse(target).success || !periodMonth.safeParse(month).success)
+      throw new BadRequestException("经营对象或月份无效");
+    const basis = (await this.operatingBasis(tx, tenantId, target.kind, [target.id], asOf)).get(target.id);
+    if (!basis || basis.changedAfterCutoff) return null;
+    return statement(basis.scope, basis.facts, basis.events, month, asOf, basis.access);
+  }
   /** 原出租交接按需读取，调用方继续以原组合身份与逐版成员核对；本口不认定组套成交。 */
   async rentalHandovers(tx: Tx, tenantId: string, kind: "asset" | "lot", ids: readonly string[], window: AssetUtilizationWindow) {
     if (!tx || "$transaction" in tx) throw new BadRequestException("出租交接须沿调用方原事务读取");

@@ -77,6 +77,16 @@ function validEffectTarget(preparation: ForecastAdvicePreparation, effect: NonNu
       && Number.isFinite(row.amount) && row.amount >= 0)
     && new Set(costs.records.map(row => row.costId)).size === costs.records.length;
 }
+function validIdleEvidence(value: ForecastAdvice["evidence"]["idleWindow"]) {
+  if (value === undefined) return true;
+  const count = (n: number) => Number.isSafeInteger(n) && n >= 0;
+  return !!value && at(value.startAt) && at(value.endAt) && Date.parse(value.startAt) < Date.parse(value.endAt)
+    && typeof value.timeZone === "string" && !!value.timeZone && ["continuous", "interrupted", "unverified"].includes(value.status)
+    && count(value.wholeBusinessDays) && count(value.remainingQuantity) && count(value.sourceRevision) && value.sourceRevision > 0
+    && (value.minimumRegistered === null ? value.status === "unverified" : count(value.minimumRegistered))
+    && (value.ledgerMonth === null || /^\d{4}-(?:0[1-9]|1[0-2])$/u.test(value.ledgerMonth))
+    && typeof value.unit === "string" && !!value.unit && hash(value.evidenceHash);
+}
 function validTransferEvidence(value: ForecastAdvice["evidence"]["transfer"]) {
   if (!value) return true;
   const basis = value.costBasis;
@@ -96,6 +106,7 @@ export function validAdvice(value: ForecastAdvice, locationId: string) {
     && at(value.evidence.observedAt) && Array.isArray(value.evidence.gaps)
     && (!value.evidence.evaluationRunId || uuid(value.evidence.evaluationRunId))
     && validTransferEvidence(value.evidence.transfer)
+    && validIdleEvidence(value.evidence.idleWindow)
     && (!value.preparation || validPreparation(value.preparation))
     && (!value.effect || value.effect.causalAttribution === false && at(value.effect.observedAt)
       && !!value.preparation && value.effect.operationId === value.preparation.target.operationId
