@@ -91,6 +91,11 @@ export function createCorePackageDeploymentTarget(input: {
   const lifecycleId = input.lifecycle?.targetId;
   const exclusive = typeof input.lifecycle?.withExclusive === "function"
     ? input.lifecycle.withExclusive.bind(input.lifecycle) : undefined;
+  // 仅核本工厂实际捕获的新办接点，不取得部署权、进入目标临界区或影响停新后的原读。
+  function submissionLifecycle() {
+    if (!access || !observe || !exclusive || lifecycleId !== targetId) throw unavailable();
+    return exclusive;
+  }
   // 原双向绑定继续拥有唯一身份；这一文件仅保留该原号收到的签名，不是另一份派发队列或执行账。
   const acceptedFile = (operation: CorePackageDeploymentOperation) => join(directory, `.deployment-accepted-${operation.sha256}.json`);
   const targetFile = join(directory, `.deployment-target-${requestFingerprint(targetId)}.lock`);
@@ -295,13 +300,13 @@ export function createCorePackageDeploymentTarget(input: {
         await acknowledge?.(saved);
       });
     }
-    if (!observe || !exclusive || lifecycleId !== targetId) throw unavailable();
+    const withExclusive = submissionLifecycle();
     let lock: ReturnType<typeof lockTarget> | undefined, handedOff = false;
     try {
       await underAccess(operation, "accept", async revalidate => {
         lock = lockTarget(operation);
         let active = true, entered = false, completed = false;
-        try { await exclusive(structuredClone(operation), async participant => {
+        try { await withExclusive(structuredClone(operation), async participant => {
           if (!active || entered) throw conflict();
           entered = true;
           if (participant?.targetId !== targetId || typeof participant.readCurrent !== "function"
@@ -384,6 +389,7 @@ export function createCorePackageDeploymentTarget(input: {
     if (channelFailed || acknowledgementFailed) throw unavailable();
   };
   const target: CorePackageDeploymentTarget = {
+    async assertSubmissionAvailable() { submissionLifecycle(); },
     accept: value => accept(value),
     receive,
     readOriginal,
