@@ -1,7 +1,7 @@
 /** 本人周期协议只在当前服务读取。确认前重读原版本，切店与旧回包立即失效。 */
 import type { RentalCycleAgreement, RentalCycleReceipt, RentalCycleRenewalPreview } from "@rental-os/rental-core/clients/miniprogram";
 import { cycleRenewalEnd as renewalEnd, currentCycleReschedule } from "@rental-os/rental-core/clients/miniprogram";
-import { captureCycle, cycleId, cycles } from "../../api/cycles";
+import { captureCycle, cycleId, cycles, type PersonalTermination } from "../../api/cycles";
 import { serverNow } from "../../core/clock";
 import { ensureServiceForOrder, resolveOrderService, verifyOrderService } from "../../core/flow";
 import { ApiError } from "../../core/http";
@@ -29,7 +29,31 @@ const initial = () => ({ loading: false, busy: false, error: "", pending: "", pe
   offer: null as ReturnType<typeof presentRenewal> | null, requiresPayment: false,
   reschedule: null as ReturnType<typeof presentReschedule> | null, canReschedule: false, rescheduleNote: "",
   rows: [] as Array<{ id: string; title: string; text: string }>, detail: null as ReturnType<typeof presentCycle> | null,
-  page: 1, pages: 0, orderId: "", canConfirm: false, confirmExpired: false, wholePeriod: false, accepted: false, acceptedWhole: false, acceptedEnterprise: false });
+  page: 1, pages: 0, orderId: "", canConfirm: false, confirmExpired: false, wholePeriod: false, accepted: false, acceptedWhole: false, acceptedEnterprise: false,
+  terminationFacts: "", terminationTerms: "", terminationZone: "", terminationDate: "", terminationTime: "", terminationReason: "", terminationAccepted: false,
+  canTerminationNotice: false, canTerminationWithdraw: false, terminationRevision: 0 });
+
+function terminationView(view: RentalCycleAgreement) {
+  const notices = view.termination?.notices;
+  const valid = Array.isArray(notices) && notices.every(row => Number.isSafeInteger(row.revision) && row.revision >= 3 && row.revision <= view.revision)
+    && new Set(notices.map(row => row.revision)).size === notices.length;
+  const rows = valid ? notices : [];
+  const active = rows.filter(row => !row.recorded && !row.withdrawn);
+  const recorded = rows.some(row => row.recorded);
+  const canNotice = valid && !recorded && active.length === 0 && view.status === "active" && !!view.orderId && !!view.confirmedAt
+    && ["ready_for_pickup", "renting", "return_inspection", "settling", "completed"].includes(view.orderStatus ?? "") && !!view.progress?.effectiveEndAt;
+  const canWithdraw = valid && !recorded && active.length === 1 && view.status === "active" && !!view.orderId;
+  const at = (value: string | undefined) => value ? cycleAt(value, view.plan.timeZone) : "待核实";
+  const facts = !valid || active.length > 1 ? "本版终止通知记录缺失或冲突，请重新读取协议。"
+    : rows.length ? rows.map(row => ["通知修订 " + row.revision,
+      row.recorded ? "已登记交回复核" : row.withdrawn ? "通知已撤回" : "通知待门店复核",
+      "登记 " + at(row.notifiedAt), "申请交回 " + at(row.requestedReturnAt), row.reason,
+      row.withdrawn && ("撤回修订 " + row.withdrawn.revision + " · " + at(row.withdrawn.recordedAt) + " · " + row.withdrawn.reason),
+      row.recorded && ("复核登记修订 " + row.recorded.revision + " · " + at(row.recorded.recordedAt) + " · 整单归还 " + at(row.recorded.returnRecordedAt)),
+      row.recorded && ("原来源摘要 " + (row.recorded.sourceHash ?? "待核实"))].filter(Boolean).join("\n")
+    ).join("\n\n") : "截至核对时点暂无终止通知。";
+  return { valid, rows, active, facts, canNotice, canWithdraw };
+}
 
 Page({
   behaviors: [themeBehavior], data: initial(),
@@ -90,7 +114,12 @@ Page({
         if (!this.current(generation)) return;
         if (detail.agreementId !== this.query.agreementId || detail.planHash !== detail.plan?.planHash || detail.quoteId !== detail.plan.terms.quoteId
           || detail.currency !== detail.plan.currency || !Object.prototype.hasOwnProperty.call(cycleStatuses, detail.status)) throw new Error("原周期协议不符，请重新读取");
-        this.original = detail; this.setData({ detail: presentCycle(detail), orderId: detail.orderId ?? "", wholePeriod: detail.plan.terms.proration === "whole_period" });
+        this.original = detail;
+        const termination = terminationView(detail);
+        this.setData({ detail: presentCycle(detail), orderId: detail.orderId ?? "", wholePeriod: detail.plan.terms.proration === "whole_period",
+          terminationFacts: termination.facts, terminationTerms: detail.plan.terms.termination, terminationZone: detail.plan.timeZone,
+          canTerminationNotice: termination.canNotice, canTerminationWithdraw: termination.canWithdraw,
+          terminationRevision: termination.active[0]?.revision ?? 0 });
         this.deadline();
       } else {
         const page = Number(this.query.page ?? 1);
@@ -131,10 +160,60 @@ Page({
     this.setData({ offer: null, requiresPayment: false, accepted: false, acceptedWhole: false, acceptedEnterprise: false });
   },
   onTime(event: WechatMiniprogram.PickerChange) {
-    if (!this.current(this.generation) || this.data.busy || this.data.pending || !this.data.canRenew) return;
-    this.clearPreview();
-    if (event.currentTarget.dataset.field === "date") this.setData({ renewalDate: String(event.detail.value) });
-    else if (event.currentTarget.dataset.field === "time") this.setData({ renewalTime: String(event.detail.value) });
+    if (!this.current(this.generation) || this.data.busy || this.data.pending) return;
+    const field = event.currentTarget.dataset.field;
+    if (field === "date" || field === "time") {
+      if (!this.data.canRenew) return;
+      this.clearPreview();
+      if (field === "date") this.setData({ renewalDate: String(event.detail.value) });
+      else this.setData({ renewalTime: String(event.detail.value) });
+    } else if (field === "terminationDate") this.setData({ terminationDate: String(event.detail.value), terminationAccepted: false });
+    else if (field === "terminationTime") this.setData({ terminationTime: String(event.detail.value), terminationAccepted: false });
+  },
+  onTerminationField(event: WechatMiniprogram.Input) {
+    if (!this.current(this.generation) || this.data.busy || this.data.pending || !this.data.canTerminationNotice && !this.data.canTerminationWithdraw) return;
+    this.setData({ terminationReason: event.detail.value, terminationAccepted: false });
+  },
+  onTerminationAccept(event: WechatMiniprogram.CheckboxGroupChange) {
+    if (this.current(this.generation) && !this.data.busy && !this.data.pending)
+      this.setData({ terminationAccepted: event.detail.value.includes("termination") });
+  },
+  async onTermination() {
+    const original = this.original, owner = this.owner, generation = this.generation;
+    if (!original || !owner || !this.current(generation) || this.data.busy || this.data.pending
+      || !this.data.terminationAccepted || !this.data.terminationReason.trim()
+      || !this.data.canTerminationNotice && !this.data.canTerminationWithdraw) return;
+    const live = () => this.current(generation) && this.original === original && this.owner === owner;
+    this.setData({ busy: true, error: "" });
+    try {
+      const reason = this.data.terminationReason.trim();
+      if (reason.length > 400) throw new Error("终止原因最多400字");
+      const termination: PersonalTermination = this.data.canTerminationWithdraw
+        ? { action: "termination_withdraw", noticeRevision: this.data.terminationRevision, reason }
+        : { action: "termination_notice", requestedReturnAt: zonedToInstant(this.data.terminationDate, this.data.terminationTime, original.plan.timeZone), reason };
+      if (termination.action === "termination_notice"
+        && !(Date.parse(termination.requestedReturnAt) >= Date.parse(original.confirmedAt ?? "")
+          && Date.parse(termination.requestedReturnAt) < Date.parse(original.progress?.effectiveEndAt ?? "")))
+        throw new Error("申请交回时间须从原确认时间起，且早于当前约定结束时间");
+      const approved = await confirmDialog({ title: termination.action === "termination_notice" ? "提交提前终止通知？" : "撤回提前终止通知？",
+        content: "按原协议归还，通知不等于已经归还或结清。请沿原订单核对交回、费用、退款、押金和企业债权。", confirmText: termination.action === "termination_notice" ? "提交通知" : "撤回通知" });
+      if (!approved || !live()) return;
+      const latest = await cycles.detail(original.agreementId);
+      if (!live()) return;
+      if (latest.agreementId !== original.agreementId || latest.status !== "active" || latest.revision !== original.revision
+        || latest.planHash !== original.planHash || latest.orderId !== original.orderId
+        || latest.orderStatus !== original.orderStatus || JSON.stringify(latest.plan) !== JSON.stringify(original.plan)
+        || JSON.stringify(latest.termination) !== JSON.stringify(original.termination)
+        || latest.progress?.effectiveEndAt !== original.progress?.effectiveEndAt) {
+        this.withdraw();
+        this.setData({ error: "原通知、条款或订单已变化，请重新读取并明确确认" });
+        return;
+      }
+      const result = await owner.run(live, { view: original, wholePeriod: false, termination });
+      if (live()) this.complete(result);
+    } catch (error) {
+      if (live()) { this.setData({ terminationAccepted: false }); this.fail(error); this.retained(); }
+    } finally { if (this.current(generation)) this.setData({ busy: false }); }
   },
   async onPreview() {
     const original = this.original, generation = this.generation;
@@ -245,6 +324,9 @@ Page({
     finally { if (this.current(generation)) this.setData({ busy: false }); }
   },
   complete(result: RentalCycleReceipt) {
+    if (result.action === "termination_notice" || result.action === "termination_withdraw") {
+      this.withdraw(); this.query.agreementId = result.agreementId; void this.load(); return;
+    }
     if (!cycleId(result.orderId)) return;
     // 从目录或另一份协议核回原操作时，只跳该收据对应的订单。
     this.withdraw();

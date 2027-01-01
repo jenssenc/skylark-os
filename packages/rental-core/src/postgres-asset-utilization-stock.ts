@@ -10,6 +10,7 @@ import { carrierEvidence, poolKey, readLotPossessions, readStockPossessions, sto
   type Shipment, type StockRead, type UtilizationPool, type UtilizationSourceScope } from "./postgres-asset-utilization-possession";
 import { readLotMappings, type LotRead, type LotSourceBatchReader, type LotSourceReader } from "./postgres-asset-utilization-lot";
 import { exitPhysicalEvidence } from "./postgres-asset-exit-facts";
+import { readDispatchStockTimings } from "./postgres-dispatch-stock-evidence";
 import { originalAssetTime } from "./postgres-asset-control-time";
 import { utilizationExitSource, type UtilizationExitAccess } from "./postgres-asset-utilization-exit";
 import { listCleaningProgress } from "./postgres-work-order-cleaning";
@@ -194,8 +195,14 @@ export async function readLotUtilization(tx: Tx, scope: UtilizationSourceScope, 
 
 /** 旧整批恢复按处置时点修正流水默认时间。清洁分次恢复的流水时间即本次交接时间，不能套用最后一次恢复时点。 */
 async function stockTimings(tx: Tx, scope: UtilizationSourceScope, stocks: StockRead[], ids: string[],
-  carrier: ReadonlyMap<string, Shipment>): Promise<StockTimeAdjustment[]> {
+  carrier: ReadonlyMap<string, Shipment>, dispatchIds: ReadonlySet<string>): Promise<StockTimeAdjustment[]> {
   if (!ids.length) return [];
+  const dispatchTimings = await readDispatchStockTimings(tx, scope, [...dispatchIds]);
+  const ordinaryIds = ids.filter(id => !dispatchIds.has(id));
+  if (!ordinaryIds.length) {
+    if (dispatchTimings.length !== ids.length) throw new ConflictException("运输处置与原库存流水无法逐项对应");
+    return dispatchTimings;
+  }
   const { tenantId, workspaceId, orders, locations } = scope;
   const pools = stocks.map(row => row.pool);
   type Adjustment = StockTimeAdjustment & { cleaningId: string | null; peerLocation: string | null; carrierOrder: string | null };
@@ -216,7 +223,7 @@ async function stockTimings(tx: Tx, scope: UtilizationSourceScope, stocks: Stock
         AND i."tenantId"=o."tenantId" AND i."workspaceId"=o."workspaceId"
       WHERE l."tenantId"=${tenantId} AND l."workspaceId"=${workspaceId}
         AND (l."itemGroupId",l."locationId") IN (${join(pools.map(pool => sql`(${pool.itemGroupId},${pool.locationId})`))})
-        AND l.id IN (${join(ids)})
+        AND l.id IN (${join(ordinaryIds)})
     )
     SELECT l.id,l."createdAt" AS "postedAt",l."quantityDelta",l."maintenanceDelta",
       CASE WHEN l."operationType"='maintenance_release' AND c.id IS NULL THEN d."restoredAt" ELSE l."createdAt" END AS at,
@@ -282,6 +289,7 @@ async function stockTimings(tx: Tx, scope: UtilizationSourceScope, stocks: Stock
         AND "inspectionId" IS NOT DISTINCT FROM l."sourceInspectionId"
         AND starts_with("dedupeKey",l."batchNo" || ':' || r.id || ':')
     ) d WHERE l."operationType" IN ('transfer','return_transfer','maintenance_quarantine')`);
+  rows.push(...dispatchTimings.map(row => ({ ...row, cleaningId: null, peerLocation: null, carrierOrder: null })));
   if (rows.length !== ids.length || new Set(rows.map(row => row.id)).size !== ids.length)
     throw new ConflictException("调拨、归还或处置与库存流水无法逐项对应");
   if (locations && rows.some(row => row.peerLocation !== null && !locations.includes(row.peerLocation)))
@@ -340,7 +348,8 @@ async function stockCancellations(tx: Tx, { tenantId, workspaceId }: Utilization
   return result;
 }
 
-type LedgerEntry = StockTimeEntry & UtilizationPool & { operationType: string; assetExit: boolean; timingOnly: boolean; preventiveCycle: string | null };
+type LedgerEntry = StockTimeEntry & UtilizationPool & { operationType: string; idempotencyKey: string;
+  assetExit: boolean; timingOnly: boolean; preventiveCycle: string | null };
 
 /** 一批池共享查询，各池通过范围索引取期初、窗内和期末后首批。同毫秒的前后像须保留整组。 */
 async function readLedgers(tx: Tx, scope: UtilizationSourceScope, stocks: StockRead[], carrier: ReadonlyMap<string, Shipment>) {
@@ -351,7 +360,7 @@ async function readLedgers(tx: Tx, scope: UtilizationSourceScope, stocks: StockR
     CROSS JOIN LATERAL (
       WITH ledger AS NOT MATERIALIZED (
         SELECT id,"operationType","createdAt","onHandBefore","onHandAfter","quantityDelta","maintenanceQuantity","maintenanceDelta",
-          "sourceOrderId","sourceDispositionId","batchNo","idempotencyKey",
+          "sourceOrderId","sourceDispositionId","sourceDocumentNo","batchNo","idempotencyKey",
           CASE WHEN starts_with("idempotencyKey",'preventive:') AND "operationType" IN ('maintenance_quarantine','maintenance_release')
             THEN "sourceDocumentNo" END AS "preventiveCycle",
           starts_with("idempotencyKey",'asset-exit:') AS "assetExit"
@@ -365,7 +374,7 @@ async function readLedgers(tx: Tx, scope: UtilizationSourceScope, stocks: StockR
         UNION ALL
         -- 两个边界之外的记账也可能足月错位。只补有相交原交接的差量，不能把孤立后像接入连续余额链。
         SELECT l.*,true FROM ledger l,bounds WHERE l."createdAt" NOT BETWEEN first_at AND last_at
-          AND l."operationType" IN ('return_transfer','maintenance_quarantine','maintenance_release')
+          AND (l."operationType" IN ('return_transfer','maintenance_quarantine','maintenance_release')
           AND EXISTS (
             SELECT 1 FROM rental_stock_dispositions d
             WHERE d."tenantId"=${tenantId} AND d."workspaceId"=${workspaceId} AND d."assetId" IS NULL
@@ -378,10 +387,17 @@ async function readLedgers(tx: Tx, scope: UtilizationSourceScope, stocks: StockR
                 SELECT 1 FROM rental_carrier_shipment_events e WHERE e."tenantId"=d."tenantId" AND e."workspaceId"=d."workspaceId"
                   AND e."orderId"=d."orderId" AND e.type='warehouse_received' AND e."createdAt"<=${asOf} AND e."occurredAt"<requested.hi
               ) END
-          )
+          ) OR l."operationType"='scrap' AND l."createdAt">last_at
+            AND starts_with(l."idempotencyKey",'dispatch-stock:') AND EXISTS (
+            SELECT 1 FROM rental_dispatch_routes i
+            WHERE i."tenantId"=${tenantId} AND i."workspaceId"=${workspaceId}
+              AND i."routeId"=split_part(l."sourceDocumentNo",':',2) AND i.revision::text=split_part(l."sourceDocumentNo",':',3)
+              AND i.body#>>'{command,action}'='incident' AND i.body#>>'{command,kind}' IN ('missing','lost')
+              AND ${originalAssetTime(sql`i.body#>>'{command,occurredAt}'`)}<requested.hi
+          ))
       )
       SELECT id,"operationType","createdAt","onHandBefore","onHandAfter","quantityDelta","maintenanceQuantity","maintenanceDelta",
-        "assetExit","timingOnly","preventiveCycle" FROM relevant LIMIT ${maxRows + 1}
+        "assetExit","timingOnly","preventiveCycle","idempotencyKey" FROM relevant LIMIT ${maxRows + 1}
     ) entries LIMIT ${maxRows + 1}`));
   const batches = new Map(stocks.map(({ pool, history }) => [poolKey(pool), { pool, history,
     entries: [] as LedgerEntry[], timings: [] as StockTimeAdjustment[] }]));
@@ -396,7 +412,8 @@ async function readLedgers(tx: Tx, scope: UtilizationSourceScope, stocks: StockR
     if (entry.preventiveCycle) {
       // 养护按本次入账时间生效，不能套用归还处置的缓冲或末次恢复时点。
       if (!verified.has(entry.id)) batch.history.gap("ledger_conflict", batch.history.start, batch.history.end, entry.id);
-    } else if (adjusted.has(entry.operationType)) timingPools.set(entry.id, batch.timings);
+    } else if (adjusted.has(entry.operationType)
+      || entry.operationType === "scrap" && entry.idempotencyKey.startsWith("dispatch-stock:")) timingPools.set(entry.id, batch.timings);
   }
   const openings = new Map<string, number>(), current: UtilizationPool[] = [];
   for (const [key, { history, pool, entries }] of batches) {
@@ -413,7 +430,9 @@ async function readLedgers(tx: Tx, scope: UtilizationSourceScope, stocks: StockR
     const batch = batches.get(poolKey({ itemGroupId: exit.itemGroupId, locationId: exit.stockLocationId }))!;
     batch.timings.push({ ...exit, quantityDelta: -exit.quantity, maintenanceDelta: 0 });
   }
-  const timings = await stockTimings(tx, scope, stocks, [...timingPools.keys()], carrier);
+  const dispatchIds = new Set(entries.filter(entry => ["maintenance_quarantine", "scrap"].includes(entry.operationType)
+    && entry.idempotencyKey.startsWith("dispatch-stock:")).map(entry => entry.id));
+  const timings = await stockTimings(tx, scope, stocks, [...timingPools.keys()], carrier, dispatchIds);
   for (const timing of timings) timingPools.get(timing.id)!.push(timing);
   for (const [key, { history, pool, entries, timings }] of batches) {
     for (const row of entries) {

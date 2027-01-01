@@ -356,6 +356,7 @@ export const rentalAssetAccountingMessages: AdminMessages = {
   "冲回实付登记": "Reverse payment entry",
   "经营月份": "Operating month",
   "成本来源": "Cost source",
+  "运输成本": "Transport costs",
   "分类": "Classification",
   "尚待核验": "Pending verification",
   "原付款": "Original payment",

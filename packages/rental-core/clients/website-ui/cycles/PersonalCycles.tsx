@@ -12,7 +12,8 @@ import { validId } from "../waitlist/entry";
 import { readTime } from "../waitlist/DemandEditor";
 import { cycleDate, CycleDetails, RenewalTerms, RescheduleTerms } from "./CycleDetails";
 import { cycleLoginPath } from "./entry";
-import { useCycleConfirmation } from "./useCycleConfirmation";
+import { useCycleConfirmation, type PersonalTermination } from "./useCycleConfirmation";
+import { PersonalCycleTermination } from "./PersonalCycleTermination";
 import "../waitlist/waitlist.css";
 type Owner = NonNullable<ReturnType<typeof captureCustomerHostSession>>;
 
@@ -60,6 +61,11 @@ function Agreements({ owner }: { owner: Owner }) {
     setView(undefined); setList(undefined); setProposed(""); resetOffer(); setLoading(false);
   };
   const fail = (failure: unknown) => {
+    if (failure instanceof Error && failure.message === "cycle_termination_refused") {
+      clear(); update(n => n + 1);
+      setError(en ? "The notice action was declined. Review the latest original notice and returns." : "本次通知操作未登记，请核对最新原通知及交回记录。");
+      return;
+    }
     if (failure instanceof Error && failure.message === "cycle_reschedule_refused") {
       clear();
       setError(en ? "This request did not change the dates. Reload the agreement to check the latest proposal and deadline."
@@ -128,7 +134,33 @@ function Agreements({ owner }: { owner: Owner }) {
     return href("/account?" + query);
   };
   const complete = (result: RentalCycleReceipt | undefined) => {
+    if (result && (result.action === "termination_notice" || result.action === "termination_withdraw") && owner.current()) {
+      clear(); navigate(path(result.agreementId), { replace: true }); update(n => n + 1); return;
+    }
     if (result?.orderId && owner.current()) navigate(href(orderPath(result.orderId, owner.workspaceCode)));
+  };
+  const terminate = async (termination: PersonalTermination) => {
+    const original = view, generation = lifetime.current.generation;
+    const live = () => current(generation) && currentView.current === original;
+    if (!original || !live() || command.busy || command.pending || command.blocked || loading) return;
+    setError("");
+    try {
+      const result = await command.run({ view: original, wholePeriod: false, termination, prepare: async () => {
+        const latest = await cycleApi.detail(original.agreementId);
+        if (!live()) return false;
+        if (latest.agreementId !== original.agreementId || latest.revision !== original.revision || latest.planHash !== original.planHash
+          || latest.status !== "active" || latest.orderId !== original.orderId || latest.orderStatus !== original.orderStatus
+          || JSON.stringify(latest.plan) !== JSON.stringify(original.plan)
+          || JSON.stringify(latest.termination) !== JSON.stringify(original.termination)
+          || latest.progress?.effectiveEndAt !== original.progress?.effectiveEndAt) {
+          clear(); update(n => n + 1);
+          setError(en ? "The original notice, terms or order changed. Read and confirm again." : "原通知、条款或订单已变化，请重新读取并明确确认。");
+          return false;
+        }
+        return true;
+      } }, live);
+      if (live()) complete(result);
+    } catch (failure) { if (live()) fail(failure); }
   };
   const confirm = async () => {
     const original = view, generation = lifetime.current.generation;
@@ -228,6 +260,8 @@ function Agreements({ owner }: { owner: Owner }) {
     {loading && <p role="status">{en ? "Reading original records…" : "正在读取原件…"}</p>}
     {view && <>
       <CycleDetails view={view} />
+      {view.status === "active" && <PersonalCycleTermination key={JSON.stringify([view.agreementId, view.revision, view.observedAt])}
+        view={view} disabled={disabled} submit={terminate} />}
       {view.rescheduleProposal && !reschedule && <p role="alert">{en ? "This reschedule proposal is expired or unverified. Read the original agreement again; no confirmation is available."
         : "本次改期提案已过期或原件待核，请重新读取原协议，当前不可确认。"}</p>}
       {reschedule && !expired && <section className="wait-item">

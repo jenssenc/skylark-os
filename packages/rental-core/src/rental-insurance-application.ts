@@ -151,9 +151,14 @@ export class RentalInsuranceApplication {
       const request = record.requests[index];
       const policy = request.observation?.outcome === "accepted" ? request.observation.policy : null;
       if (!policy) continue;
+      if (policy.cancelledAt) {
+        // 退保原件只以实际终止时点截断此前各版，不能把退保时的标的倒填为更早保障。
+        supersededAt = Math.min(supersededAt, Date.parse(policy.cancelledAt));
+        continue;
+      }
       const effectiveAt = Date.parse(policy.effectiveAt);
       const startsAt = Math.max(effectiveAt, Date.parse(policy.coverageFrom));
-      const endsAt = Math.min(supersededAt, Date.parse(policy.coverageTo), policy.cancelledAt ? Date.parse(policy.cancelledAt) : Infinity);
+      const endsAt = Math.min(supersededAt, Date.parse(policy.coverageTo));
       // 后一原版即使提前生效，也不能让被替代的未来旧版再次恢复保障。
       supersededAt = Math.min(supersededAt, effectiveAt);
       if (startsAt >= endsAt || planFrom >= endsAt || startsAt >= planTo) continue;

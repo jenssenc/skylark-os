@@ -96,7 +96,7 @@ export function itemTitle(item: DispatchManifestItem) {
     "订单行 " + item.orderLineId, "原分配 " + item.allocationId, "本次 " + item.quantity + " / 原分配 " + item.sourceQuantity].join("\n");
 }
 export function presentRoute(route: DispatchRouteDetail) {
-  const { plan, preview } = route;
+  const { plan, preview, execution } = route;
   const at = (value: string) => time(value, preview.timeZone);
   const manifest = manifestMatches(route) ? preview.manifest : undefined;
   const portions = (rows: { allocationId: string; quantity: number }[], label: string) => rows.map(row => {
@@ -110,8 +110,12 @@ export function presentRoute(route: DispatchRouteDetail) {
       : ["原物品归属待核，请核对冻结清单与原单"])].join("\n");
   }).join("\n\n");
   const stops = plan.stops.map((stop, index) => {
-    const entry = manifest?.[index], leg = (route.execution?.preview ?? preview).legs.find(row => row.fromStop === index);
-    const replacement = route.execution?.plan.stops.find(row => row.stop === index + 1);
+    const entry = manifest?.[index], leg = preview.legs.find(row => row.fromStop === index);
+    const replacementIndex = execution?.plan.stops.findIndex(row => row.stop === index + 1) ?? -1;
+    const replacement = execution?.plan.stops[replacementIndex];
+    // 接管首段从故障点 0 出发，后续路段沿原站号追溯。
+    const replacementFrom = replacementIndex > 0 ? execution?.plan.stops[replacementIndex - 1]?.stop : 0;
+    const replacementLeg = replacement && execution?.preview.legs.find(row => row.fromStop === replacementFrom);
     const number = index + 1, stage = stop.source.direction === "outbound" ? "送出" : "回收";
     return { orderId: stop.source.orderId, number, title: "第 " + number + " 站 · " + stage, recoverable: false,
       pickup: isTaskDriver(route) && stop.source.direction === "outbound" && number === route.stop && route.state === "in_review" && !!entry,
@@ -121,19 +125,35 @@ export function presentRoute(route: DispatchRouteDetail) {
         entry ? "原预约窗 " + at(entry.windowStart) + " 至 " + at(entry.windowEnd) : "原预约窗待核",
         "原预计到站 " + at(stop.arrivalAt), "原行驶 " + stop.travelMinutes + " 分钟 · 原装卸 " + stop.handlingMinutes + " 分钟",
         ...(replacement ? ["接管后预计到站 " + at(replacement.arrivalAt),
-          "接管后行驶 " + replacement.travelMinutes + " 分钟 · 装卸 " + replacement.handlingMinutes + " 分钟"] : []),
+          "接管后行驶 " + replacement.travelMinutes + " 分钟 · 装卸 " + replacement.handlingMinutes + " 分钟",
+          "接管后途中载荷 " + (replacementLeg ? weight(replacementLeg.load) : "待核实")] : []),
         "现场条件 " + stop.siteConditions, "所需资质 " + stop.requiredQualifications.join("、"),
         ...(stop.requiredHandling.length ? ["装卸要求 " + stop.requiredHandling.join("、")] : []),
         "本站载荷 " + weight(stop.load), "载荷依据 " + stop.loadReference,
-        ...(leg ? ["途中载荷 " + weight(leg.load)] : [])].join("\n"),
+        ...(leg ? ["原计划途中载荷 " + weight(leg.load)] : [])].join("\n"),
       items: entry?.items.map(item => ({ id: item.allocationId, text: itemTitle(item) })) ?? [] };
   });
   const incident = route.incident;
+  const returnIncident = route.returnIncident;
+  const sameIncident = incident?.revision !== undefined && Number.isSafeInteger(incident.revision) && incident.revision > 0
+    && incident.revision === returnIncident?.revision;
+  const incidentFacts = (value: NonNullable<DispatchRouteDetail["incident"]>) => ["异常类型 " + incidents[value.kind],
+    "异常原件修订 " + (value.revision !== undefined && Number.isSafeInteger(value.revision) && value.revision > 0
+      && value.revision <= route.revision ? value.revision : "待核实"), "原异常凭证 " + value.reference,
+    "实物保管情况 " + value.custody, "联系尝试 " + (value.contactAttempt ?? "未提供"),
+    "位置依据 " + (value.positionReference ?? "未提供"),
+    ...(value.stockSourceDocumentNo ? ["库存来源单号 " + value.stockSourceDocumentNo] : []),
+    ...(value.affected?.length ? [portions(value.affected, "本次涉及数量 ")] : [])].join("\n");
   const returnLoad = route.returnLoad;
-  const execution = route.execution, relief = route.relief, resources = execution?.plan ?? plan;
+  const relief = route.relief, resources = execution?.plan ?? plan;
+  const returnFrom = execution?.plan.stops.length ? execution.plan.stops[execution.plan.stops.length - 1].stop : 0;
+  const returnLeg = execution?.preview.legs.find(row => row.fromStop === returnFrom);
   const returning = returnLoad?.goods ?? (execution?.plan.mode === "return" ? execution.preview.goods : undefined);
   return { title: states[route.state], purpose: purpose(route), stops, missingManifest: !manifest,
     missingReturnLoad: !!returning && !manifestItemsFor(route, returning),
+    missingReturnIncident: !!returning && !returnIncident,
+    returnIncidentTitle: sameIncident ? "返仓起因与当前异常" : "返仓起因",
+    returnIncidentFacts: returnIncident ? incidentFacts(returnIncident) : "",
     reliefFacts: relief ? ["原救援安排号 " + relief.operationId + " · 修订 " + relief.revision,
       "待接管人员 " + relief.plan.driverId + " · 修订 " + relief.plan.driverRevision,
       "待接管运力 " + relief.plan.capacityId + " · 修订 " + relief.plan.capacityRevision,
@@ -141,11 +161,7 @@ export function presentRoute(route: DispatchRouteDetail) {
       "后续安排 " + (relief.plan.mode === "return" ? "回原仓核验" : "沿原剩余站点继续"),
       "原保管人 " + relief.preview.fromDriverId + " · 原运力 " + relief.preview.fromCapacityId,
       reliefItems(route) ? (relief.preview.goods.length ? portions(relief.preview.goods, "待接管数量 ") : "原安排清单无随车物品") : "接管物品与原冻结清单无法核对，须联系调度人员重新安排"].join("\n") : "",
-    incidentFacts: incident ? ["异常类型 " + incidents[incident.kind], "原异常凭证 " + incident.reference,
-      "实物保管情况 " + incident.custody, "联系尝试 " + (incident.contactAttempt ?? "未提供"),
-      "位置依据 " + (incident.positionReference ?? "未提供"),
-      ...(incident.stockSourceDocumentNo ? ["库存来源单号 " + incident.stockSourceDocumentNo] : []),
-      ...(incident.affected?.length ? [portions(incident.affected, "本次涉及数量 ")] : [])].join("\n") : "",
+    incidentFacts: incident && !sameIncident ? incidentFacts(incident) : "",
     returnLoadFacts: returnLoad ? ["原返仓凭证 " + returnLoad.reference, returnLoad.goods.length
       ? portions(returnLoad.goods, "实际返仓数量 ") : "本次返仓清单未登记物品。"].join("\n") : "",
     facts: ["路线 " + route.routeId + " · 修订 " + route.revision + " · 排程修订 " + route.planRevision,
@@ -157,6 +173,7 @@ export function presentRoute(route: DispatchRouteDetail) {
         "接管前人员 " + execution.fromDriverId + " · 运力 " + execution.fromCapacityId,
         "接管后预计卸货结束 " + at(execution.preview.endsAt),
         "接管后各项峰值 " + weight(execution.preview.peak),
+        "接管后返仓途中载荷 " + (returnLeg ? weight(returnLeg.load) : "待核实"),
         manifestItemsFor(route, execution.preview.goods) ? (execution.preview.goods.length
           ? portions(execution.preview.goods, "实际接管数量 ") : "原接管清单无随车物品")
           : "接管物品与原冻结清单无法核对，请重新读取任务"] : []),

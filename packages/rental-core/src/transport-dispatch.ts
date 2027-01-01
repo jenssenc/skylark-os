@@ -7,6 +7,7 @@ import { dispatchReliefAssignment, dispatchReliefAcceptance, dispatchReliefCance
   type DispatchReliefExecution, type DispatchReliefPreview } from "./transport-dispatch-relief";
 export * from "./transport-dispatch-external";
 export * from "./transport-dispatch-relief";
+export * from "./transport-dispatch-follow-up";
 
 export const DISPATCH_VIEW = "rental-core:dispatch:view";
 export const DISPATCH_RESOURCE = "rental-core:dispatch:resource";
@@ -131,7 +132,10 @@ const incident = event.extend({ action: z.literal("incident"), kind: z.enum(DISP
 export type DispatchIncident = z.infer<typeof incident>;
 // 司机提回与仓库接收是两个不同的事实。未交付货物没有客户领取，不能借用租赁归还释放预占。
 const backhaul = event.extend({ action: z.literal("backhaul"), reference: text(191), goods: z.array(check).max(1000) });
-export const dispatchIntake = backhaul.extend({ action: z.literal("receive_return"), returns: warehouseReceipts });
+export const dispatchIntake = backhaul.extend({ action: z.literal("receive_return"), returns: warehouseReceipts,
+  /** 独立收货人核对未交付数量件或耗材的有据损失。数量件损坏走维修隔离，耗材不进入维修；均保留客户原预占。 */
+  stockDispositions: z.array(check.extend({ action: z.enum(["loss", "repair"]), reference: text(191) }))
+    .min(1).max(1000).optional() });
 export type DispatchIntake = z.infer<typeof dispatchIntake>;
 export const dispatchExecution = z.discriminatedUnion("action", [
   event.extend({ action: z.literal("depart"), loaded: z.array(check).max(1000) }),
@@ -167,19 +171,36 @@ export interface DispatchResourcePage {
   rows: { id: string; name: string; enabled: boolean; revision: number; recordedAt: string }[];
   nextAfter: string | null;
 }
-/** 每个方向投影当前执行中的安排，或最近一份已办结果。空列表表示尚无调度安排，正式交付与实收仍读原订单。 */
+/** 每个方向投影当前执行中的安排，或最近一份已办结果。plannedAt 沿已确认接管安排，已办站取当次交接所用安排，旧件沿初始派单。
+ * 空列表表示尚无调度安排，正式交付与实收仍读原订单。 */
 export interface DispatchPersonalProgress {
   orderId: string; stops: { direction: DispatchLocal["direction"]; plannedAt: string; status: "scheduled" | "travelling" | "arrived" | "in_transit" | "completed" | "follow_up" }[];
+  /** 原预约独立于是否排车。original 按本人订单的已生效变更号回读，不表示仍为当前安排。 */
+  appointment?: DispatchPersonalAppointment;
+}
+/** 本人只读的配送预约与更正，不包含地址、联系方式、人员、原内部操作号或路线。 */
+export interface DispatchPersonalAppointment {
+  state: "available" | "unverified";
+  selection: "current" | "original";
+  changeId: string | null;
+  changedAt: string | null;
+  addressChanged: boolean | null;
+  windows: Array<{ occurrenceId: string; serviceId: string; name: string; quantity: number;
+    scheduledStartAt: string; scheduledEndAt: string }>;
+  reasons: string[];
 }
 export const dispatchRouteKey = z.object({ routeId: z.string().uuid(), revision: positive.optional() }).strict();
 export type DispatchRouteKey = z.infer<typeof dispatchRouteKey>;
+export type DispatchRouteIncident = Pick<DispatchIncident, "kind" | "reference" | "custody" | "contactAttempt" | "positionReference" | "affected">
+  & { revision?: number; stockSourceDocumentNo?: string };
 export type DispatchRouteDetail = Pick<DispatchRoute, "routeId" | "revision" | "state" | "stop" | "recordedAt" | "occurredAt" | "plan" | "preview"> & {
   planRevision: number; action: Exclude<DispatchCommand["action"], "resource">; reason?: string; originReceipts: string[];
   execution?: DispatchReliefExecution;
   relief?: { revision: number; operationId: string; plan: DispatchReliefExecution["plan"]; preview: DispatchReliefPreview };
   /** 当前异常原件供获权调度人和现责任司机办理；库存来源单号按调度管理范围返回。 */
-  incident?: Pick<DispatchIncident, "kind" | "reference" | "custody" | "contactAttempt" | "positionReference" | "affected">
-    & { stockSourceDocumentNo?: string };
+  incident?: DispatchRouteIncident;
+  /** 退回起因保留原异常修订，退回途中再次故障沿 incident 分别核对。 */
+  returnIncident?: DispatchRouteIncident;
   /** 原返仓清单可在随后故障和救援办理中按原修订回读，接收与释放另沿实际原件核对。 */
   returnLoad?: Pick<DispatchIntake, "reference" | "goods">;
 };

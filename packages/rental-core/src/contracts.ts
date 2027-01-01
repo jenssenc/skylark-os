@@ -13,6 +13,7 @@ export type {
   RegisterOfficialCalendarSourceVersionRequest
 } from "@rental-os/platform-contracts/official-calendar";
 import { RentalCategoryCode } from "./rental-category-code";
+import type { DispatchAppointmentConfirmation } from "./transport-dispatch-appointment";
 export { RentalCategoryCode, RENTAL_CATEGORY_CODE_PATTERN, isRentalCategoryCode, type BuiltinRentalCategoryCode } from "./rental-category-code";
 
 /** ACCESS-01C：账号、租户角色和经营空间授权沿原事务一次提交。 */
@@ -4081,6 +4082,8 @@ export interface RentalOrderServiceOccurrence extends RentalQuoteServiceSnapshot
   origin?: "order" | "extension" | "exchange";
   /** 原不可变换货变更，origin 为 exchange 时给出。 */
   exchangeId?: string;
+  /** 普通配送预约更正的原订单变更；发生项本身仍沿原订单稳定编号。 */
+  appointmentChangeId?: string;
   /** 后台代录客户确认的人员与渠道；不是客户本人在线签署的证明。 */
   customerConfirmationRecordedBy?: string;
   customerConfirmationChannel?: "admin_recorded";
@@ -7147,9 +7150,10 @@ export interface RentalOrderChange {
   workspaceId: string;
   orderId: string;
   sequence: number;
-  type: "partial_line_cancel" | "service_cancel" | "post_pickup_exchange" | "resume_pickup" | "reschedule";
+  type: "partial_line_cancel" | "service_cancel" | "post_pickup_exchange" | "resume_pickup" | "reschedule" | "delivery_appointment";
   status: "applied" | "rejected";
-  request: ApplyRentalOrderChangeRequest | ResumePickupRentalOrderChangeRequest | RescheduleRentalOrderChangeRequest;
+  request: ApplyRentalOrderChangeRequest | ResumePickupRentalOrderChangeRequest | RescheduleRentalOrderChangeRequest
+    | (DispatchAppointmentConfirmation & { type: "delivery_appointment" });
   beforeSnapshot: Record<string, unknown>;
   afterSnapshot: Record<string, unknown>;
   diff: Record<string, unknown>;

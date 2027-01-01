@@ -2,6 +2,7 @@
 import { BadRequestException, ConflictException, ForbiddenException, NotFoundException, ServiceUnavailableException } from "@nestjs/common";
 import { isPrismaKnownRequestError } from "@rental-os/platform-server/prisma-runtime";
 import { getRequestIdentity } from "@rental-os/platform-server/request-identity";
+import { sqltag as sql } from "@prisma/client/runtime/library";
 import { z } from "zod";
 import type { ClientRequestContext } from "./client-context";
 import { clientOwnsRentalOrder } from "./client-order-ownership";
@@ -18,11 +19,16 @@ import { DISPATCH_VIEW, DISPATCH_EXECUTE, DISPATCH_MANAGE, DISPATCH_RESOURCE, di
   type DispatchSource, type DispatchCapabilities, type DispatchPersonalProgress } from "./transport-dispatch";
 import { readDispatchOrigin } from "./postgres-dispatch-source";
 import { TransportDispatchCostApplication } from "./transport-dispatch-cost-application";
+import { TransportDispatchNotificationApplication } from "./transport-dispatch-notification-application";
 import { assessDispatch, prepareAssignment, prepareDecision } from "./postgres-dispatch-admission";
 import { prepareDispatchExecution } from "./postgres-dispatch-execution";
+import { readDispatchFollowUp } from "./postgres-dispatch-follow-up";
+import { personalDispatchAppointment } from "./postgres-dispatch-personal";
+import { TransportDispatchAppointmentApplication } from "./transport-dispatch-appointment-application";
+import { dispatchFollowUpQuery, type DispatchFollowUpQuery } from "./transport-dispatch-follow-up";
 import { assessDispatchRelief, prepareDispatchRelief } from "./postgres-dispatch-relief";
 import { dispatchReliefAssessment, dispatchReliefAssignment, dispatchReliefAcceptance, dispatchReliefCancellation, dispatchReliefDecline,
-  dispatchRouteResources,
+  dispatchBackhaul, dispatchRouteResources,
   type DispatchReliefAssessment, type DispatchReliefAssignment, type DispatchReliefAcceptance,
   type DispatchReliefCancellation, type DispatchReliefDecline, type DispatchReliefCommand } from "./transport-dispatch-relief";
 import { dispatchStockSource } from "./postgres-dispatch-inventory";
@@ -54,6 +60,13 @@ function read<T extends z.ZodTypeAny>(schema: T, input: unknown): z.output<T> {
   const result = schema.safeParse(input);
   if (!result.success) throw new BadRequestException("请核对调度来源、人员运力、时间窗及原操作号与修订");
   return result.data;
+}
+
+function incidentDetail({ command, revision }: Awaited<ReturnType<typeof dispatchIncident>>, manage: boolean) {
+  return { revision, kind: command.kind, reference: command.reference, custody: command.custody,
+    contactAttempt: command.contactAttempt, positionReference: command.positionReference, affected: command.affected,
+    ...(manage && ["missing", "damage", "lost"].includes(command.kind)
+      && { stockSourceDocumentNo: dispatchStockSource(command) }) };
 }
 
 async function recover(tx: DispatchTx, actor: DispatchActor, operationId: string, value: unknown, requestHash: string) {
@@ -89,8 +102,12 @@ async function recover(tx: DispatchTx, actor: DispatchActor, operationId: string
 
 export class TransportDispatchApplication {
   readonly costs: TransportDispatchCostApplication;
+  readonly notifications: TransportDispatchNotificationApplication;
+  readonly appointments: TransportDispatchAppointmentApplication;
   constructor(private readonly services: DispatchServices) {
     this.costs = new TransportDispatchCostApplication(services, (permission, work, mode) => this.run(permission, work, mode));
+    this.notifications = new TransportDispatchNotificationApplication(services, (permission, work, mode) => this.run(permission, work, mode));
+    this.appointments = new TransportDispatchAppointmentApplication(services, (permission, work, mode) => this.run(permission, work, mode));
   }
 
   private async run<T>(permission: string, work: (tx: DispatchTx, actor: DispatchActor) => Promise<T>,
@@ -117,8 +134,9 @@ export class TransportDispatchApplication {
     }
   }
 
-  async personal(context: ClientRequestContext, input: string): Promise<DispatchPersonalProgress> {
+  async personal(context: ClientRequestContext, input: string, appointmentChangeId?: string): Promise<DispatchPersonalProgress> {
     const orderId = read(assetProfileId, input), identity = getRequestIdentity();
+    const changeId = appointmentChangeId === undefined ? undefined : read(assetProfileId, appointmentChangeId);
     if (!hasRentalBusinessTenantFence() || identity?.audience !== "client" || identity.isSaasAdmin
       || context.customerType !== "personal" || context.customerId !== identity.userId
       || context.tenantId !== identity.tenantId || context.workspaceId !== identity.workspaceId)
@@ -130,16 +148,24 @@ export class TransportDispatchApplication {
       const lease = await auth.lockCurrentSession(tx, context);
       await lockRentalBusinessTenant(tx, tenantId);
       await this.services.entitlement(tx, context, RENTAL_INDUSTRY_FEATURES.dispatch);
+      // 原单与改约收据按同一已锁版本读取，避免改约提交间隙混用当前安排和历史结果。
+      const locked = await tx.$queryRaw<{ id: string }[]>(sql`SELECT id FROM rental_orders
+        WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND id=${orderId}
+          AND ("customerId"=${context.customerId} OR "membershipSnapshot"->>'personalCustomerId'=${context.customerId})
+        FOR SHARE`);
+      if (locked.length !== 1) throw new NotFoundException("当前范围未找到该订单");
       const order = await tx.rentalOrder.findFirst({ where: { tenantId, workspaceId, id: orderId },
-        select: { tenantId: true, customerId: true, membershipSnapshot: true, status: true } });
+        select: { id: true, tenantId: true, customerId: true, membershipSnapshot: true, status: true,
+          fulfillmentMode: true, serviceSnapshots: true, deliveryAddressSnapshot: true } });
       if (!order || !clientOwnsRentalOrder(context, order)) throw new NotFoundException("当前范围未找到该订单");
+      const appointment = await personalDispatchAppointment(tx, { tenantId, workspaceId }, order, changeId);
       const result = await personalDispatchProgress(tx, { tenantId, workspaceId }, orderId, {
         outbound: order.status === "READY_FOR_PICKUP", collection: order.status === "RENTING"
       });
       await lockRentalBusinessTenant(tx, tenantId);
       await this.services.entitlement(tx, context, RENTAL_INDUSTRY_FEATURES.dispatch);
       await lease.revalidate();
-      return result;
+      return { ...result, ...(appointment && { appointment }) };
     }, { isolationLevel: "ReadCommitted", timeout: 15000 });
   }
 
@@ -192,6 +218,11 @@ export class TransportDispatchApplication {
     return this.run(DISPATCH_VIEW, (tx, actor) => readDispatchOrigin(tx, actor, this.services, source));
   }
 
+  followUp(input: DispatchFollowUpQuery) {
+    const query = read(dispatchFollowUpQuery, input);
+    return this.run(DISPATCH_VIEW, (tx, actor) => readDispatchFollowUp(tx, actor, this.services, query));
+  }
+
   preview(input: DispatchAssessment) {
     const request = read(dispatchAssessment, input);
     return this.run(DISPATCH_MANAGE, async (tx, actor) => (await assessDispatch(tx, actor, this.services, request)).preview);
@@ -231,6 +262,7 @@ export class TransportDispatchApplication {
           const { locationId } = plan;
           actor.site(locationId);
           let next: StoredRoute;
+          let applyStock: (() => Promise<void>) | undefined;
           try {
             if (request.action === "assign") next = await prepareAssignment(tx, actor, this.services, request);
             else if (request.action === "accept" || request.action === "decline" || request.action === "cancel")
@@ -238,7 +270,11 @@ export class TransportDispatchApplication {
             else if (request.action === "relief_assign" || request.action === "relief_accept"
               || request.action === "relief_cancel" || request.action === "relief_decline")
               next = await prepareDispatchRelief(tx, actor, this.services, current!, request);
-            else next = await prepareDispatchExecution(tx, actor, this.services, current!, request);
+            else {
+              const prepared = await prepareDispatchExecution(tx, actor, this.services, current!, request);
+              next = prepared.route;
+              applyStock = prepared.applyStock;
+            }
           } catch (error) {
             if (!(error instanceof ConflictException || error instanceof BadRequestException)) throw error;
             const orderIds = [...new Set(plan.stops.map(stop => stop.source.orderId))];
@@ -247,7 +283,8 @@ export class TransportDispatchApplication {
             return { kind: "route", locationId, orderIds, receipt: { status: "rejected", action: request.action,
               operationId, message: error.message } };
           }
-          // 从停用旧修订开始，任一写入失败都须回滚，不能留下拒绝收据或半条路线。
+          // 库存处置与路线、原号一同提交。写入后失败须整笔回滚，不能保存拒绝收据和部分库存事实。
+          await applyStock?.();
           await appendDispatchRoute(tx, actor, next);
           return { kind: "route", locationId, receipt: { status: "committed", action: request.action,
             operationId, id: next.routeId, revision: next.revision } };
@@ -270,17 +307,17 @@ export class TransportDispatchApplication {
       const { routeId, revision, planRevision, state, stop, recordedAt, occurredAt, plan, preview, command, originReceipts } = route;
       const manage = actor.managesRoute(route.createdBy);
       const executionDetails = manage || actor.allowed(DISPATCH_EXECUTE) && dispatchRouteResources(route).driverId === actor.userId;
-      const incident = executionDetails && state === "incident" ? (await dispatchIncident(tx, actor, route)).command : undefined;
+      const incident = executionDetails && state === "incident" ? await dispatchIncident(tx, actor, route) : undefined;
+      const returnIncident = executionDetails && dispatchBackhaul(route)
+        ? await dispatchIncident(tx, actor, route, route.returnIncidentRevision ?? route.incidentRevision) : undefined;
       const returnLoad = executionDetails ? await dispatchReturnLoad(tx, actor, route) : undefined;
       return { routeId, revision, planRevision, state, stop, recordedAt, occurredAt, plan, preview, originReceipts,
         ...(route.execution && { execution: route.execution }),
         ...(command.action === "relief_assign" && route.reliefPreview
           && { relief: { revision, operationId: route.operationId, plan: command.plan, preview: route.reliefPreview } }),
         action: command.action, ...(manage && { reason: command.reason }),
-        ...(incident && { incident: { kind: incident.kind, reference: incident.reference,
-          custody: incident.custody, contactAttempt: incident.contactAttempt, positionReference: incident.positionReference,
-          affected: incident.affected, ...(manage && ["missing", "damage", "lost"].includes(incident.kind)
-            && { stockSourceDocumentNo: dispatchStockSource(incident) }) } }),
+        ...(incident && { incident: incidentDetail(incident, manage) }),
+        ...(returnIncident && { returnIncident: incidentDetail(returnIncident, manage) }),
         ...(returnLoad && { returnLoad }) };
     });
   }

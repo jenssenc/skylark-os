@@ -4,6 +4,9 @@ import { assetProfileId } from "./asset-operating-profile";
 import { claimOperationId, claimOrigin } from "./inspection-claims";
 import { insuranceBinding, insuranceHash, insuranceTime, insurancePolicy } from "./rental-insurance";
 import { roundMoney } from "./money";
+import type { RentalCurrency, RentalFundingAction, RentalFundingInstrument } from "./contracts";
+import type { ClaimOrigin, InspectionClaimItem } from "./inspection-claims";
+import type { PartnerClaimReference, PartnerSettlement, PartnerSettlementSource, PartnerTerms } from "./partner-assets";
 
 export const CLAIM_SUBMIT = "rental-core:claim:submit";
 export const CLAIM_VERIFY = "rental-core:claim:verify-payment";
@@ -66,6 +69,109 @@ export interface InsuranceClaimReceipt {
   revision: number; recordedAt: string; requestId: string; action: InsuranceClaimAction;
 }
 export type InsuranceClaimOriginal = InsuranceClaimReceipt | { status: "unknown"; retryable: false };
+/** expectedRevision 沿分款账修订，sourceVersion 沿本次辅助来源摘要；写入方逐次核原回执、合同及跨案累计份额。 */
+export const claimFundReference = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("insurance_transaction"), insuranceId: z.string().uuid(), transactionId: reference,
+    version: insuranceHash }).strict(),
+  z.object({ kind: z.literal("customer_funding_event"), eventId: assetProfileId, version: insuranceHash }).strict()
+]);
+export const claimFundLink = z.object({ ...common, currency: insurancePolicy.shape.currency, reference: claimFundReference,
+  contractReference: reason, unrelatedAmount: amount,
+  allocations: z.array(z.object({ source: claimOrigin, inspectionRevision: z.number().int().positive(), amount: money,
+    purpose: z.enum(["same_loss", "independent_cost"]) }).strict()).max(100)
+    .refine(rows => new Set(rows.map(row => JSON.stringify([row.source, row.purpose]))).size === rows.length)
+}).strict();
+export type ClaimFundReference = z.infer<typeof claimFundReference>;
+export type ClaimFundLink = z.infer<typeof claimFundLink>;
+const fundReceiptTarget = { orderId: assetProfileId, caseId: assetProfileId, insuranceId: z.string().uuid(), operationId: claimOperationId };
+export const claimFundLinkReceipt = z.discriminatedUnion("status", [
+  z.object({ ...fundReceiptTarget, status: z.literal("committed"), revision: z.number().int().positive(), recordedAt: insuranceTime }).strict(),
+  z.object({ ...fundReceiptTarget, status: z.literal("rejected"), expectedRevision: common.expectedRevision, message: reason }).strict()
+]);
+export type InsuranceClaimFundReceipt = z.infer<typeof claimFundLinkReceipt>;
+export type InsuranceClaimFundOriginal = InsuranceClaimFundReceipt | { status: "unknown"; retryable: false };
+/** 只读口接原写入方已核过官方回执的当前分款版，历史继续归原操作账。 */
+export const insuranceClaimFundLinks = z.object({ orderId: assetProfileId, caseId: assetProfileId, insuranceId: z.string().uuid(),
+  revision: z.number().int().min(0).max(2147483647), sourceVersion: insuranceHash,
+  links: z.array(z.object({ revision: z.number().int().positive(), recordedAt: insuranceTime, input: claimFundLink }).strict()).max(400)
+}).strict();
+export type InsuranceClaimFundLinks = z.infer<typeof insuranceClaimFundLinks>;
+export interface InsuranceClaimFundAllocation {
+  source: ClaimOrigin; inspectionRevision: number; amount: number;
+  basis: "single_loss_request" | "original_transaction" | "recorded_reference";
+  purpose: "same_loss" | "independent_cost" | null; contractReference: string | null; linkRevision: number | null;
+}
+export interface InsuranceClaimFundLine {
+  reference: ClaimFundReference; amount: number; currency: RentalCurrency; occurredAt: string;
+  instrument: "insurance" | RentalFundingInstrument;
+  direction: "payment" | "recovery" | "receipt" | "refund" | "capture";
+  beneficiary: InsuranceClaimPayment["beneficiary"]; verified: boolean;
+  original: ClaimFundReference | null; allocations: InsuranceClaimFundAllocation[];
+  unrelatedAmount: number | null; unassignedAmount: number; gaps: string[];
+}
+export interface InsuranceClaimLossFunds {
+  source: ClaimOrigin; inspectionRevision: number; currency: RentalCurrency; assessed: number | null; customerCharge: number | null;
+  waiverReduction: number | null;
+  /** 对应受益方或客户仍有无法定向的原款、退回或缺证时，整组净额保留 null。 */
+  insurance: Record<InsuranceClaimPayment["beneficiary"], { paid: number; recovered: number; net: number } | null>;
+  customer: { received: number; refunded: number; captured: number; net: number } | null;
+  partner: { responsibility: number | null; references: Array<{ lineKey: string; revision: number; amount: number }> } | null;
+  /** 当前可见、明确归本损失且有合同依据的租赁商实得及超核损额，完整性另见 gaps。 */
+  tenantCompensation: number | null; compensationExcess: number | null; gaps: string[];
+}
+/** 原订单资金只按原交易列示。没有逐损失分款依据时，整单余额不能充当本案已收或已退。 */
+export interface InsuranceClaimCustomerFunds {
+  orderId: string; caseId: string; currency: RentalCurrency; sourceVersion: string; amountScope: "order";
+  source: "persisted_original_funding_domain"; consistency: "repeatable_read_snapshot_not_provider_refresh";
+  coverage: "complete_within_200_row_caps";
+  losses: Array<{ source: ClaimOrigin; inspectionRevision: number; assessed: number | null; customerCharge: number | null;
+    charges: InspectionClaimItem["charges"]; adjustments: InspectionClaimItem["adjustments"];
+    waiverReduction: number | null; response: InspectionClaimItem["response"]; gaps: string[] }>;
+  events: Array<{ id: string; instrument: RentalFundingInstrument; action: RentalFundingAction; amount: number;
+    currency: RentalCurrency; occurredAt: string; recordedAt: string; originalEventId: string | null;
+    accounting: "original_recorded_funds" | "simulation_or_unverified_not_real_funds";
+    receipt: { kind: "online_payment" | "online_refund" | "offline_registration" | "offline_disposition";
+      id: string; originalId: string | null; revision: number | null; status: string } | null;
+    amountScope: "order"; gaps: string[] }>;
+  pending: Array<{ kind: "payment" | "refund" | "offline_registration"; id: string; originalPaymentId: string | null;
+    amount: number; currency: RentalCurrency; status: string; recordedAt: string }>;
+  rental: { collected: number; refunded: number; netReceived: number } | null;
+  deposit: { collected: number; captured: number; refunded: number; balance: number } | null;
+  preauthorization: { frozen: number; captured: number; released: number; balance: number } | null;
+  gaps: string[];
+}
+export interface InsuranceClaimPartnerReference {
+  lineKey: string; revision: number; operationId: string; recordedAt: string; termsRevision: number;
+  caseRevision: number; inspectionRevision: number; sourceVersion: string; incidentAt: string;
+  allocationId: string; quantity: number; amount: number; deduction: PartnerClaimReference["deduction"];
+  state: "resolved" | "disputed" | "superseded"; gaps: string[];
+}
+export interface InsuranceClaimPartnerLine {
+  key: string; agreementId: string; agreementRevision: number; receiptId: string; settlementId: string; lineId: string;
+  target: PartnerSettlement["lines"][number]["target"]; month: string; currency: RentalCurrency; termsRevision: number;
+  status: PartnerSettlement["status"]; disputed: boolean; confirmed: boolean; confirmedAt: string | null;
+  fee: PartnerTerms["fee"]; base: number | null; share: NonNullable<PartnerSettlement["lines"][number]["share"]> | null;
+  deductions: number | null; payable: number | null; previouslyConfirmed: number; difference: number | null;
+  paid: number | null; outstanding: number | null;
+  sources: Array<Pick<PartnerSettlementSource, "kind" | "sourceId" | "key" | "revision" | "amount" | "occurredAt" | "recordedAt" | "workIncludedTax">>;
+  payments: Array<{ id: string; revision: number; action: "pay" | "reverse_payment"; originalPaymentId: string | null;
+    amount: number; paymentAmount: number; currency: RentalCurrency; occurredAt: string; recordedAt: string }> | null;
+  amountScope: "settlement_line"; gaps: string[];
+}
+export interface InsuranceClaimPartnerSources {
+  orderId: string; caseId: string; currency: RentalCurrency; sourceVersion: string;
+  losses: Array<{ source: ClaimOrigin; allocationId: string | null; quantity: number | null; assessed: number | null;
+    liability: InspectionClaimItem["liability"]; references: InsuranceClaimPartnerReference[]; gaps: string[] }>;
+  lines: InsuranceClaimPartnerLine[];
+}
+/** 两类内部来源各核独立读权。交易仍归原受益方，未有原引用时不以同额或同时间推定核销。 */
+export interface InsuranceClaimFundSources {
+  sourceVersion: string; customerFunds: InsuranceClaimCustomerFunds | null; partner: InsuranceClaimPartnerSources | null;
+  transactions: Array<{ requestId: string; transactionId: string; originalTransactionId: string | null;
+    beneficiary: InsuranceClaimPayment["beneficiary"]; verified: boolean; amountScope: "insurance_case"; gaps: string[] }>;
+  gaps: string[];
+  linkRevision?: number; allocations?: InsuranceClaimFundLine[]; losses?: InsuranceClaimLossFunds[];
+}
 export interface InsuranceClaimDetail {
   orderId: string; caseId: string; insuranceId: string; revision: number; sourceVersion: string;
   caseRevision: number; insuranceRevision: number; incidentAt: string | null; losses: CoveredLoss[];
@@ -84,5 +190,5 @@ export interface InsuranceClaimDetail {
   verified: { tenant: number | null; order_customer: number | null; repairer: number | null } | null;
   /** 应收只沿原复核，保险只读原收款人已核交易。需要逐笔复核的客户资金不能当成已退。 */
   reconciliation: { assessed: number | null; customerCharge: number | null; verifiedTenantPayment: number | null;
-    reviewRequired: boolean; reasons: string[] } | null;
+    reviewRequired: boolean; reasons: string[]; sources?: InsuranceClaimFundSources } | null;
 }

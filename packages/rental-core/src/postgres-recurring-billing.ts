@@ -21,6 +21,7 @@ import { cycleChangeFacts, keepsCycleRent } from "./postgres-recurring-progress"
 import { cycleRenewals } from "./postgres-recurring-renewal";
 import { cycleReschedules } from "./postgres-recurring-reschedule";
 import { cycleBillProjection, readCycleIssues } from "./postgres-recurring-bill-adjustments";
+import { cycleTerminations, type CycleTerminationReturnReference } from "./postgres-recurring-termination";
 import { cycleCorrection, type CycleReturnCredit } from "./postgres-recurring-correction";
 import type { RentalCycleAgreement, RentalCycleAllocation, RentalCycleBill, RentalCycleCashSource, RentalCycleContact, RentalCycleReminder, RentalCycleSettlement, RentalCyclePlan, RentalCycleReschedule } from "./recurring-rental";
 
@@ -109,8 +110,8 @@ export async function enterpriseCycleBilling(tx:CycleTx,store:CycleStore,actor:C
 /** 原单转入待结的唯一动作决定已进入哪些期次。部分交回、换出件的实收、后续结算和查询时间
  * 都不是整单交回。原单履约结束后仍可核对收退，不凭计划日期补造终止时点。 */
 async function closingEvidence(tx:CycleTx,{tenantId,workspaceId}:CycleActor,row:AgreementRow,orderId:string,status:string) {
-  const records=await tx.$queryRaw<Array<{action:string;moment:string|null;valid:boolean|null}>>(sql`
-    SELECT r.action,CASE WHEN r.action='order.settle' THEN s.body->>'completedAt'
+  const records=await tx.$queryRaw<Array<{action:string;key:string;requestHash:string;moment:string|null;valid:boolean|null}>>(sql`
+    SELECT r.action,r."idempotencyKey" AS key,r."requestHash",CASE WHEN r.action='order.settle' THEN s.body->>'completedAt'
         WHEN r.action IN ('order.inspection','order.handover') THEN s.body->>'updatedAt'
         ELSE s.body->>'cancelledAt' END AS moment,
       r.status='succeeded' AND s.body->>'id'=o.id AND s.body->>'tenantId'=o."tenantId"
@@ -133,16 +134,19 @@ async function closingEvidence(tx:CycleTx,{tenantId,workspaceId}:CycleActor,row:
       AND (r.action NOT IN ('order.handover','order.inspection') OR s.body->>'status'='settling') LIMIT 3`);
   if (!row.confirmedAt || records.length!==(status==="completed"?2:1)) return;
   let returnedAt:Date|undefined,completedAt:Date|undefined,cancelledAt:Date|undefined;
-  for (const {action,moment,valid} of records) {
+  let returnReference:CycleTerminationReturnReference|undefined;
+  for (const {action,key,requestHash,moment,valid} of records) {
     const at=moment && new Date(moment);
     if (!valid || !at || !(at>=row.confirmedAt) || at.toISOString()!==moment) return;
     if (action==="order.settle") completedAt=at;
-    else if (action==="order.inspection" || action==="order.handover") returnedAt=at;
+    else if (action==="order.inspection" || action==="order.handover") {
+      returnedAt=at; returnReference={action,key,requestHash,returnedAt:at.toISOString()};
+    }
     else cancelledAt=at;
   }
   if (status==="cancelled" || status==="no_show") return cancelledAt && {cutoff:cancelledAt,cancelledAt};
   if (!returnedAt || status==="completed" && (!completedAt || completedAt<returnedAt)) return;
-  return {cutoff:returnedAt,returnRecordedAt:returnedAt,completedAt};
+  return {cutoff:returnedAt,returnRecordedAt:returnedAt,completedAt,returnReference};
 }
 
 async function orderBilling(tx:CycleTx,store:CycleStore,actor:CycleActor,row:AgreementRow,orderId:string,
@@ -277,6 +281,11 @@ async function cycleSchedule(tx:CycleTx,store:CycleStore,actor:CycleActor,row:Ag
   const periods=amendment?.revised ? [...amendment.revised,...original.slice(amendment.revised.length)] : original;
   const payable=versions.reduce((total,{correction:c})=>sumMoney([total,c.revisedRent,-c.originalRent]),originalPayable);
   const timeline=new Map<number,number>(schedule.rescheduleTimeline);
+  const terminations=await cycleTerminations(tx,actor,row,through);
+  for (const [revision,at] of terminations.timeline) {
+    if (timeline.has(revision)) throw cycleConflict();
+    timeline.set(revision,at);
+  }
   for (const renewal of renewals) timeline.set(renewal.revision+1,Date.parse(renewal.confirmedAt));
   for (const {correction:c} of versions) {
     if (timeline.has(c.revision)) throw cycleConflict();

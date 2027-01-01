@@ -21,6 +21,10 @@ import type { RentalCycleRenewalInput, RentalCycleRenewalQuery } from "./recurri
 import { sumMoney } from "./money";
 import { CycleStore, cycleKey, cycleConflict, cycleRejected, checkCyclePlan, cycleSummary, type AgreementRow } from "./postgres-recurring-rental";
 import { partnerCycleSupply } from "./postgres-partner-supply";
+import { CycleTerminationApplication } from "./recurring-rental-termination-application";
+import { cycleTerminations } from "./postgres-recurring-termination";
+import type { RentalCycleTerminationNoticeInput, RentalCycleTerminationWithdrawInput, RentalCycleTerminationRecordInput,
+  RentalCycleTerminationQuery } from "./recurring-rental-termination";
 import { CYCLE_BILL, CYCLE_CONTACT, CYCLE_MANAGE, CYCLE_RECONCILE, type RentalCycleContactInput, type RentalCycleAllocateInput, type RentalCycleAgreement, type RentalCycleConfirmInput,
   type RentalCycleDraftInput, type RentalCycleIssueInput, type RentalCycleListQuery, type RentalCycleOriginal,
   type RentalCyclePage, type RentalCycleReceipt, type RentalCycleTerms, type RentalCycleWithdrawInput } from "./recurring-rental";
@@ -49,9 +53,23 @@ async function lockBillOrders(tx:CycleTx,actor:CycleActor,ids:string[]) {
 export class RecurringRentalApplication {
   private readonly access: CycleAccess;
   private readonly store: CycleStore;
+  private readonly termination: CycleTerminationApplication;
   constructor(private readonly sources: CycleSources, private readonly entitlement: RentalIndustryEntitlement<CycleTx>) {
     this.access = new CycleAccess(sources,entitlement);
     this.store = new CycleStore(this.access);
+    this.termination = new CycleTerminationApplication(this.access,this.store);
+  }
+  terminationReview(actor:CycleActor,input:RentalCycleTerminationQuery) {
+    return this.termination.preview(actor,input);
+  }
+  terminationNotice(actor:CycleActor,input:RentalCycleTerminationNoticeInput) {
+    return this.termination.notice(actor,input);
+  }
+  terminationWithdraw(actor:CycleActor,input:RentalCycleTerminationWithdrawInput) {
+    return this.termination.withdraw(actor,input);
+  }
+  terminationRecord(actor:CycleActor,input:RentalCycleTerminationRecordInput) {
+    return this.termination.record(actor,input);
   }
   async original(actor: CycleActor, operationId: string): Promise<RentalCycleOriginal> {
     return this.access.run(actor, async tx => (await this.store.original(tx,actor,operationId)) ??
@@ -480,13 +498,14 @@ export class RecurringRentalApplication {
   detail(actor: CycleActor, id: string): Promise<RentalCycleAgreement> {
     return this.access.run(actor,async tx => {
       const row = await this.store.get(tx,actor,id);
+      const termination=row.status==="active" ? {notices:(await cycleTerminations(tx,actor,row)).notices} : undefined;
       if (row.status==="active" && row.plan.enterprisePayer && (actor.client || !cycleAllowed(actor,"rental-os:finance:view"))) {
         const {windows:_,...headers}=await cycleStatementHeaders(tx,this.store,actor,row);
-        return {...cycleSummary(row),plan:row.plan,observedAt:(await cycleClock(tx)).toISOString(),confirmedAt:row.confirmedAt?.toISOString(),...headers};
+        return {...cycleSummary(row),plan:row.plan,observedAt:(await cycleClock(tx)).toISOString(),confirmedAt:row.confirmedAt?.toISOString(),...headers,termination};
       }
       const state = row.status==="active" ? await cycleBilling(tx,this.store,actor,row,false) : undefined;
       const at = await cycleClock(tx);
-      const view: RentalCycleAgreement = { ...cycleSummary(row),plan:row.plan,observedAt:at.toISOString(),bills:[] };
+      const view: RentalCycleAgreement = { ...cycleSummary(row),plan:row.plan,observedAt:at.toISOString(),bills:[],termination };
       if (!state) return view;
       const financial = !!actor.client || actor.permissions.some(p=>["*","rental-os:finance:view"].includes(p));
       if (state.correction) { view.correction=state.correction; view.corrections=state.corrections; }

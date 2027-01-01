@@ -5,6 +5,10 @@ import type { DispatchAssessment, DispatchAssignment, DispatchCancellation, Disp
   DispatchSource, DispatchCapabilities, DispatchCarrierQuery, DispatchCarrierQueryResult,
   DispatchRoutingQuery, DispatchRoutingQueryResult, DispatchCarrierCallbackLookup, DispatchCarrierCallbackResult } from "../../src/transport-dispatch";
 import type { RentalStaffClientPorts } from "./ports";
+import type { DispatchAppointmentPreparation, DispatchAppointmentConfirmation, DispatchAppointmentOriginal,
+  DispatchAppointmentReceipt } from "../../src/transport-dispatch-appointment";
+import type { DispatchFollowUpQuery, DispatchFollowUpView } from "../../src/transport-dispatch-follow-up";
+import type { DispatchNotificationSend, DispatchNotificationOriginal, DispatchNotificationReceipt } from "../../src/transport-dispatch-notifications";
 import type { DispatchCostBasis, DispatchCostCommand, DispatchCostList, DispatchCostOriginal,
   DispatchCostPage, DispatchCostReceipt, DispatchCostTask, DispatchCostView } from "../../src/transport-dispatch-costs";
 import type { DispatchReliefAssessment, DispatchReliefAssignment, DispatchReliefAcceptance, DispatchReliefCancellation,
@@ -16,6 +20,16 @@ export function createRentalStaffDispatchApi({ request }: RentalStaffClientPorts
   const write = (suffix: string, data: DispatchResourceCommand | DispatchAssignment | DispatchDecision | DispatchCancellation | DispatchExecution | DispatchIntake | DispatchReliefCommand) =>
     request<DispatchReceipt>(base + suffix, { method: "POST", data, idempotencyKey: data.operationId, replayAfterRefresh: false });
   return {
+    notificationSend: (data: DispatchNotificationSend) => request<DispatchNotificationReceipt>(base + "/notifications/send",
+      { method: "POST", data, idempotencyKey: data.operationId, replayAfterRefresh: false }),
+    notificationOriginal: (data: DispatchNotificationOriginal) => request<DispatchNotificationReceipt>(base + "/notifications/original",
+      { method: "POST", data, replayAfterRefresh: false }),
+    appointmentPrepare: (data: DispatchAppointmentPreparation) => request<DispatchAppointmentReceipt>(base + "/appointments/prepare",
+      { method: "POST", data, idempotencyKey: data.operationId, replayAfterRefresh: false }),
+    appointmentConfirm: (data: DispatchAppointmentConfirmation) => request<DispatchAppointmentReceipt>(base + "/appointments/confirm",
+      { method: "POST", data, idempotencyKey: data.operationId, replayAfterRefresh: false }),
+    appointmentOriginal: (data: DispatchAppointmentOriginal) => request<DispatchAppointmentReceipt>(base + "/appointments/original",
+      { method: "POST", data, replayAfterRefresh: false }),
     costBasis: (data: DispatchCostTask) => request<DispatchCostBasis>(base + "/costs/basis", { method: "POST", data }),
     costs: (data: DispatchCostList) => request<DispatchCostPage>(base + "/costs/list", { method: "POST", data }),
     cost: (id: string) => request<DispatchCostView>(base + "/costs/" + encodeURIComponent(id)),
@@ -39,6 +53,8 @@ export function createRentalStaffDispatchApi({ request }: RentalStaffClientPorts
     origin: (data: DispatchSource) => request<DispatchOrigin>(base + "/origin", { method: "POST", data }),
     routes: (data: DispatchList) => request<DispatchPage>(base + "/routes", { method: "POST", data }),
     route: (data: DispatchRouteKey) => request<DispatchRouteDetail>(base + "/route", { method: "POST", data }),
+    followUp: (data: DispatchFollowUpQuery) => request<DispatchFollowUpView>(base + "/follow-up",
+      { method: "POST", data, replayAfterRefresh: false }),
     resources: (data: DispatchResourceList) => request<DispatchResourcePage>(base + "/resources", { method: "POST", data }),
     resource: (data: DispatchResourceKey) => request<DispatchResourceVersion>(base + "/resource", { method: "POST", data }),
     recordResource: (data: DispatchResourceCommand) => write("/resources/record", data),
@@ -46,6 +62,7 @@ export function createRentalStaffDispatchApi({ request }: RentalStaffClientPorts
     assign: (data: DispatchAssignment) => write("/assign", data),
     decide: (data: DispatchDecision) => write("/decide", data),
     execute: (data: DispatchExecution) => write("/execute", data),
+    /** 独立收货人与原库存权限共同核数量异常，stockDispositions 随原接收提交；结果未知只查原操作号。 */
     receiveReturn: (data: DispatchIntake) => write("/receive-return", data),
     cancel: (data: DispatchCancellation) => write("/cancel", data),
     original: (id: string) => request<DispatchReceipt>(base + "/operations/" + encodeURIComponent(id), { replayAfterRefresh: false })

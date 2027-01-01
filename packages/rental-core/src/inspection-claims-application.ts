@@ -13,7 +13,7 @@ import { assetProfileId } from "./asset-operating-profile";
 import { CLAIM_ACTIONS, CLAIM_MANAGE, CLAIM_VIEW, claimOperationId, inspectionClaimInput, type InspectionClaimReceipt } from "./inspection-claims";
 import { requestFingerprint } from "./postgres-idempotency";
 import { appendClaimEvent, claimDenial, claimRequest, inspectionClaimBook, type ClaimScope } from "./postgres-inspection-claims";
-import { InsuranceClaimApplication } from "./insurance-claim-application";
+import { InsuranceClaimApplication, type InsuranceClaimSourceReads } from "./insurance-claim-application";
 import type { RentalInsuranceProvider } from "./rental-insurance-ports";
 
 type Tx = Prisma.TransactionClient;
@@ -40,7 +40,8 @@ function recover(book: Book, actor: ClaimScope, operationId: string, value: unkn
 
 export class InspectionClaimsApplication {
   readonly insurance: InsuranceClaimApplication;
-  constructor(private readonly services: Services & Pick<RentalApplication, "claimMaterials">, provider?: RentalInsuranceProvider) {
+  constructor(private readonly services: Services & Pick<RentalApplication, "claimMaterials"> & InsuranceClaimSourceReads,
+    provider?: RentalInsuranceProvider) {
     this.insurance = new InsuranceClaimApplication(services, provider,
       (orderId, mode, work) => this.run(orderId, mode === "write" ? "insurance" : mode, work));
   }

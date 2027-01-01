@@ -443,6 +443,7 @@ export const RENTAL_ORDER_COMPONENT_SCHEMAS: Record<string, SchemaObject> = {
     origin: stringSchema,
     exchangeId: stringSchema,
     customerConfirmationRecordedBy: stringSchema,
+    appointmentChangeId: { ...stringSchema, description: "原普通配送改约变更号，稳定发生项仍属于原订单" },
     customerConfirmationChannel: stringSchema,
     extensionId: stringSchema,
     extensionSequence: numberSchema,

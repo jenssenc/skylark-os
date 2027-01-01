@@ -8,7 +8,7 @@ export type InsuranceCasePayment = InsuranceClaimDetail["payments"][number];
 export function insuranceCaseTime(value?: string | null) {
   return value && Number.isFinite(Date.parse(value)) ? new Date(value).toISOString().replace("T", " ") : undefined;
 }
-function Amount({ value, currency }: { value?: number | null; currency?: string | null }) {
+export function InsuranceClaimAmount({ value, currency }: { value?: number | null; currency?: string | null }) {
   const { t } = useInsuranceClaimCaseText();
   return value != null && Number.isFinite(value) && currency ? <OrderMoney value={value} currency={currency} /> : <>{t("待核实")}</>;
 }
@@ -20,7 +20,7 @@ export function InsuranceClaimPaymentFacts({ row }: { row: InsuranceCasePayment 
     { key: "request", label: t("原保险申请号"), value: row.requestId, wide: true },
     { key: "direction", label: t("类型"), value: t(row.direction === "payment" ? "赔付" : "追回") },
     { key: "original", label: t("对应原交易"), value: row.originalTransactionId ?? "—", wide: true },
-    { key: "amount", label: t("金额"), value: <Amount value={row.amount} currency={row.currency} /> },
+    { key: "amount", label: t("金额"), value: <InsuranceClaimAmount value={row.amount} currency={row.currency} /> },
     { key: "at", label: t("实际交易时间（UTC）"), value: insuranceCaseTime(row.occurredAt) ?? t("待核实") },
     { key: "beneficiary", label: t("原受益方"), value: t(insuranceCaseBeneficiaries[row.beneficiary]) },
     { key: "recipient", label: t("原收款人"), value: row.recipientId, wide: true },
@@ -33,8 +33,8 @@ export function InsuranceClaimPaymentFacts({ row }: { row: InsuranceCasePayment 
 export function InsuranceClaimCaseFacts({ value, orderCurrency }: { value: InsuranceClaimDetail; orderCurrency?: string }) {
   const { t } = useInsuranceClaimCaseText(), { compact, toggle } = useCompactList();
   // 原申请须先核订单同币种。核损、应收和原申请汇总沿原案件，逐笔交易保留各自原币种。
-  const money = (amount: number | null | undefined) => <Amount value={amount} currency={orderCurrency} />;
-  const policyMoney = (amount: number | null | undefined) => <Amount value={amount} currency={value.policy?.currency} />;
+  const money = (amount: number | null | undefined) => <InsuranceClaimAmount value={amount} currency={orderCurrency} />;
+  const policyMoney = (amount: number | null | undefined) => <InsuranceClaimAmount value={amount} currency={value.policy?.currency} />;
   const source = (row: { inspectionId: string; exceptionIndex: number }) => row.inspectionId + " / " + row.exceptionIndex;
   return <RecordDetailStack>
     <RecordFacts items={[

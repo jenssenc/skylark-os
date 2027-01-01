@@ -168,6 +168,7 @@ export function useInsuranceClaimCase(props: InsuranceClaimCaseProps) {
       }
       if (!ref) throw new Error(t("理赔原操作已变化，请先核对原号。"));
       const original = ref;
+      setReceipt(undefined);
       const result = await (submission ? submission.command.action === "submit"
         ? api.submit(orderId, caseId, ref.insuranceId, submission.command.value) : api.verifyPayment(orderId, caseId, ref.insuranceId, submission.command.value)
         : api.original(orderId, caseId, ref.insuranceId, ref.operationId)); current();

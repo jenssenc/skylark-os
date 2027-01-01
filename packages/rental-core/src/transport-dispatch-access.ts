@@ -18,6 +18,7 @@ import { DISPATCH_EXECUTE, DISPATCH_MANAGE, DISPATCH_RESOURCE, DISPATCH_VIEW, ty
 
 export type DispatchTx = Prisma.TransactionClient;
 export type DispatchServices = Pick<RentalApplication, "database" | "authSource" | "foundation"> & {
+  primary?: RentalApplication["primary"];
   entitlement: RentalIndustryEntitlement<DispatchTx>;
   fileAccess: Pick<RentalApplication["integrations"]["fileAccess"], "assertRead">;
   clientAuth?: Pick<RentalApplication["client"]["auth"], "lockCurrentSession">;
@@ -39,7 +40,7 @@ export function dispatchActor(permission: string) {
   const identity = structuredClone(getRentalHumanRequestIdentity()), locations = structuredClone(getRequestLocationIds());
   const allowed = (code: string) => !!identity?.permissions?.some(value => value === "*" || value === code);
   if (!hasRentalBusinessTenantFence() || !identity?.tenantId || !identity.workspaceId || !identity.userId || identity.isSaasAdmin
-    || !["operator", "staff"].includes(identity.audience ?? "") || !identity.dataScope || !identity.locationScope
+    || identity.audience !== "operator" && identity.audience !== "staff" || !identity.dataScope || !identity.locationScope
     || identity.dataScope === "organization" && identity.locationScope.mode !== "selected"
     || identity.locationScope.mode === "selected" && !locations?.length || !allowed(DISPATCH_VIEW) || !allowed(permission)) throw inactive();
   const { tenantId, workspaceId, userId, audience } = identity;

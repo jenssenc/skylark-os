@@ -47,9 +47,15 @@
         <view class="notice" wx:if="{{proofWarning}}">{{proofWarning}}</view>
         <view class="notice" wx:if="{{missingManifest}}">本修订缺少可核实的装载清单，请联系调度员核对原计划。</view>
         <view class="notice" wx:if="{{missingReturnLoad}}">返仓物品与原冻结清单无法核对，请重新读取任务，确认前保留原记录。</view>
+        <view class="notice" wx:if="{{missingReturnIncident}}">返仓起因原件待核，请核对原异常修订。</view>
+      </view>
+      <view class="card" wx:if="{{returnIncidentFacts}}">
+        <view class="subtitle">{{returnIncidentTitle}}</view>
+        <text selectable="true">{{returnIncidentFacts}}</text>
+        <view class="note">涉及数量沿原异常修订核对，实际返仓数量见原返仓清单。</view>
       </view>
       <view class="card" wx:if="{{incidentFacts}}">
-        <view class="subtitle">原异常与实物保管</view>
+        <view class="subtitle">当前异常与实物保管</view>
         <text selectable="true">{{incidentFacts}}</text>
         <view class="note">涉及数量沿本次异常记录，费用、案件及库存处置须分别核对原单。</view>
       </view>
@@ -69,12 +75,34 @@
         <view wx:for="{{stop.items}}" wx:key="id" class="note"><text selectable="true">{{item.text}}</text></view>
         <block wx:if="{{!editor.action}}">
           <button class="btn" data-stop="{{stop.number}}" disabled="{{busy}}" bindtap="onOrder">查看原订单</button>
+          <button wx:for="{{stop.followUps}}" wx:key="revision" wx:for-item="followUp" class="btn"
+            data-stop="{{stop.number}}" data-revision="{{followUp.revision}}" disabled="{{busy || loading}}" bindtap="onFollowUp">{{followUp.title}}</button>
           <block wx:if="{{!blocked && !pending}}">
             <button wx:if="{{stop.recoverable}}" class="btn btn--secondary" data-stop="{{stop.number}}" disabled="{{busy}}" bindtap="onReadOriginal">按本站原号读取交接收据</button>
             <button wx:if="{{stop.pickup && canPickup}}" class="btn btn--secondary" data-stop="{{stop.number}}" disabled="{{busy}}" bindtap="onOriginal">原订单领取与检查</button>
             <button wx:if="{{stop.receive && canReturn}}" class="btn btn--secondary" data-stop="{{stop.number}}" disabled="{{busy}}" bindtap="onOriginal">按本站回收量办理原单验收</button>
           </block>
         </block>
+      </view>
+      <view wx:if="{{followUpView && !editor.action}}" class="card">
+        <view class="subtitle">原异常后续核对</view>
+        <text selectable="true">{{followUpView.facts}}</text>
+        <view class="note" wx:for="{{followUpView.items}}" wx:key="id"><text selectable="true">{{item.text}}</text></view>
+        <view class="subtitle">原检查与事后依据</view>
+        <text selectable="true">{{followUpView.inspection}}</text>
+        <view class="subtitle">本批原案件</view>
+        <text selectable="true">{{followUpView.claims}}</text>
+        <view class="subtitle">原订单通知核对</view>
+        <text selectable="true">{{followUpView.notification}}</text>
+        <block wx:if="{{followUpView.canReadNotification}}">
+          <view class="field">已持有的原通知号</view>
+          <input class="entry" maxlength="191" value="{{followUpNotificationId}}" disabled="{{busy || loading}}" bindinput="onFollowUpNotificationInput" />
+          <button class="btn" disabled="{{busy || loading || !followUpNotificationId}}" bindtap="onFollowUpNotification">只读核对原通知</button>
+        </block>
+        <view class="actions">
+          <button class="btn" data-stop="{{followUpView.stop}}" disabled="{{busy || loading}}" bindtap="onOrder">回原订单核对检查与案件</button>
+          <button class="btn" disabled="{{busy || loading}}" bindtap="onCloseFollowUp">收起后续核对</button>
+        </view>
       </view>
       <view wx:if="{{!editor.action && !pending && !blocked}}" class="actions">
         <button wx:for="{{actions}}" wx:key="value" class="btn {{index === 0 ? 'btn--primary' : ''}}" disabled="{{busy}}" data-action="{{item.value}}" bindtap="onEdit">{{item.name}}</button>

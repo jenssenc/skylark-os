@@ -7,6 +7,7 @@ import { BadRequestException, ConflictException, ForbiddenException, Logger, Not
 import { createHash, randomUUID } from "node:crypto";
 import { confirmedCorporateSettlement } from "./corporate-settlement-basis";
 import { RENTAL_EXCHANGE_INSPECTION_MEDIA_SCENE } from "./exchange-inspection-preparation";
+import { DISPATCH_INCIDENT_NOTIFICATION_EVENT } from "./transport-dispatch-notifications";
 import { allocationPickupReceiptSchema, inspectionPossessionStart, stampAllocationPickup } from "./allocation-pickup-evidence";
 import { sqltag as sql, join } from "@prisma/client/runtime/library";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
@@ -18,6 +19,9 @@ import { hasWholeEarlyReturnReduction } from "./early-return";
 import { quoteRentalLineSource } from "./quote-line-source";
 import { feeReviewPricingBasis, originalOrderPricing, assertOriginalPricingBasis } from "./postgres-order-pricing-source";
 import type { RentalOrderReschedulePricingBasis } from "./contracts";
+import { assertDeliveryAppointmentOrder, deliveryAppointmentRequestKey, deliveryAppointmentSnapshot,
+  type OrderDeliveryAppointmentPlan } from "./order-delivery-appointment";
+import type { DispatchAppointmentConfirmation } from "./transport-dispatch-appointment";
 import { inventoryBasisGroups, assertInventoryBasisContext, assertRentalInventoryBasis, readInventoryDependencies } from "./quote-inventory-basis";
 import { selectDamageWaiver } from "./damage-waiver";
 import { inspectionClosureError } from "./inspection-customer-response";
@@ -1251,7 +1255,7 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
     };
     validateRewardCoupon(input.membership.signupRewardEnabled, input.membership.signupRewardType, input.membership.signupRewardAmount, input.membership.signupRewardCouponTemplateId);
     validateRewardCoupon(input.membership.referralRewardEnabled, input.membership.referralRewardType, Math.max(input.membership.referrerRewardAmount, input.membership.inviteeRewardAmount), input.membership.referralRewardCouponTemplateId);
-    const supportedNotificationEvents = new Set(["member.registered", "referral.rewarded", "order.created", "order.confirmed", "order.cancelled", "order.pickup_overdue", "order.no_show", "pickup.completed", "return.completed", "pickup.reminder", "return.reminder", "order.overdue", "qualification.reviewed", "refund.completed", "asset.exception", "waitlist.available"]);
+    const supportedNotificationEvents = new Set(["member.registered", "referral.rewarded", "order.created", "order.confirmed", "order.cancelled", "order.pickup_overdue", "order.no_show", "pickup.completed", "return.completed", "pickup.reminder", "return.reminder", "order.overdue", "qualification.reviewed", "refund.completed", "asset.exception", "waitlist.available", DISPATCH_INCIDENT_NOTIFICATION_EVENT]);
     if (!input.notifications.editableChannels.length || input.notifications.enabledEvents.some((event) => !supportedNotificationEvents.has(event))) throw new BadRequestException("通知渠道不能为空，且只能启用已注册的系统事件");
     const nextSettings = {
       ...input,
@@ -3071,6 +3075,77 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
           throw new ConflictException("续租与后续租赁（含准备/周转缓冲）库存冲突，请调整归还时间");
       }
     }
+  }
+
+  /** 配送更正仍走原库存、证照、企业及两端地点裁定，不套用自取改期或改变原预占。 */
+  async assertOrderDeliveryAppointmentAvailable(tenantId: string, orderId: string, expectedUpdatedAt: string,
+    quote: RentalQuoteSnapshotV1, tx: TTransaction) {
+    const order = await this.lockedOrder(tenantId, orderId, tx);
+    if (Date.parse(order.updatedAt) !== Date.parse(expectedUpdatedAt)) throw new ConflictException("原订单版本已变化，请重新准备配送更正");
+    const changes = await this.factStore.listOrderChanges(tenantId, orderId, tx);
+    const extensions = await this.factStore.listExtensions(tenantId, orderId, tx);
+    assertDeliveryAppointmentOrder(order, this.workspaceOf(tenantId), quote, changes, extensions.length > 0);
+    await assertDispatchResourcesMutable(tx, tenantId, this.workspaceOf(tenantId), orderId);
+    for (const row of order.serviceSnapshots ?? []) {
+      if (row.occurrenceId) await assertDispatchResourcesMutable(tx, tenantId, this.workspaceOf(tenantId), orderId, row.occurrenceId);
+    }
+    await this.assertOrderFulfillmentAdmission(tenantId, order, tx, true);
+    await this.assertOrderQualification(tenantId, order, "pickup", order.effectiveEndAt ?? order.endAt, tx);
+    await this.assertExtensionMembershipSecurity(tenantId, order, undefined, tx);
+    await this.enterprisePolicies?.assertOrderAction(tenantId, this.workspaceOf(tenantId), order, tx, 0);
+    await this.assertOrderInventoryPeriodAvailable(tenantId, order, order.startAt, order.effectiveEndAt ?? order.endAt, tx, quote);
+    return { order, changes };
+  }
+
+  async assertOrderDeliveryAppointmentCapacity(tenantId: string, order: RentalOrder, plan: OrderDeliveryAppointmentPlan, tx: TTransaction) {
+    const changed = new Set(plan.changedOccurrenceIds), before = order.serviceSnapshots ?? [];
+    if (before.some(row => row.requiresCapacity) && !this.serviceCapacities)
+      throw new ServiceUnavailableException("配送服务容量未装配，不能确认更正");
+    if (!this.serviceCapacities) return;
+    const released = before.filter(row => changed.has(row.occurrenceId ?? ""));
+    await this.serviceCapacities.assertServiceChangeForExchange(tenantId, order.id,
+      before.filter(row => !changed.has(row.occurrenceId ?? "")), released, tx);
+    await this.serviceCapacities.assertAvailableForExchange(tenantId, order.id,
+      plan.serviceSnapshots.filter(row => changed.has(row.occurrenceId ?? "")), released, tx);
+  }
+
+  /** 调用者已在本事务核原准备、身份和库存。写入只更正原安排，逐项费用与全部原资金不动。 */
+  async applyOrderDeliveryAppointment(tenantId: string, orderId: string, plan: OrderDeliveryAppointmentPlan,
+    input: DispatchAppointmentConfirmation, operatorId: string, tx: TTransaction, timestamp: string) {
+    const order = await this.lockedOrder(tenantId, orderId, tx);
+    if (!Number.isFinite(Date.parse(timestamp)) || Date.parse(timestamp) <= Date.parse(order.updatedAt)
+      || Date.parse(timestamp) >= Date.parse(plan.expiresAt))
+      throw new ConflictException("配送更正的原版本时点或准备有效期已变化，请重新核对原操作");
+    if (requestFingerprint(deliveryAppointmentSnapshot(order)) !== requestFingerprint(plan.before))
+      throw new ConflictException("原订单或服务已变化，请重新准备并取得客户确认");
+    await this.assertOrderDeliveryAppointmentCapacity(tenantId, order, plan, tx);
+    const beforeSnapshot = deliveryAppointmentSnapshot(this.publicOrder(order));
+    const changed = new Set(plan.changedOccurrenceIds);
+    if (this.serviceCapacities) {
+      for (const row of (order.serviceSnapshots ?? []).filter(row => row.requiresCapacity && changed.has(row.occurrenceId ?? "")))
+        await this.serviceCapacities.releaseForOccurrence(tenantId, orderId, row.reservationKey, input.reason, timestamp, tx);
+      const moved = plan.serviceSnapshots.filter(row => changed.has(row.occurrenceId ?? ""));
+      await this.serviceCapacities.reserveForOrder(tenantId, { id: order.id, reservations: order.reservations,
+        serviceSnapshots: moved }, deliveryAppointmentRequestKey(plan.changeId), tx, true);
+      await this.serviceCapacities.confirmForOrder(tenantId, orderId, timestamp, tx, true,
+        moved.flatMap(row => row.reservationKey ? [row.reservationKey] : []));
+    }
+    order.deliveryAddressSnapshot = structuredClone(plan.deliveryAddressSnapshot);
+    order.serviceSnapshots = structuredClone(plan.serviceSnapshots);
+    order.updatedAt = timestamp;
+    const previous = await this.factStore.listOrderChanges(tenantId, orderId, tx);
+    const change: RentalOrderChange = { id: plan.changeId, tenantId, workspaceId: this.workspaceOf(tenantId), orderId,
+      sequence: (previous.at(-1)?.sequence ?? 0) + 1, type: "delivery_appointment", status: "applied",
+      request: { ...structuredClone(input), type: "delivery_appointment" }, beforeSnapshot,
+      afterSnapshot: deliveryAppointmentSnapshot(this.publicOrder(order)), diff: { deliveryAppointment: {
+        version: 1, originalQuoteId: plan.originalQuoteId, previousChangeId: plan.previousChangeId,
+        sourceHash: plan.sourceHash, previewHash: plan.hash, changedOccurrenceIds: plan.changedOccurrenceIds,
+        preparedOperationId: input.preparedOperationId, confirmationChannel: "admin_recorded", differenceAmount: 0 } },
+      refundAmount: 0, additionalAmount: 0, depositDelta: 0, preAuthDelta: 0, idempotencyKey: input.operationId,
+      requestedBy: operatorId, appliedBy: operatorId, requestedAt: timestamp, appliedAt: timestamp, createdAt: timestamp };
+    await this.factStore.saveOrderAggregate(order, [], tx);
+    await this.factStore.insertOrderChange(change, tx);
+    return { order: this.publicOrder(order), change };
   }
 
   /** 未领取原单的正式换窗。原报价、原始 endAt、明细原价及所有资金原件不改写。 */

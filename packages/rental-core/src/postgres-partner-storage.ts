@@ -8,6 +8,7 @@ import { requestFingerprint } from "./postgres-idempotency";
 import { sumMoney } from "./money";
 import { partnerPaymentPosition, paymentState } from "./partner-payments";
 import { partnerLineAmounts, partnerSourceAmounts, type ConfirmedPartnerAmounts } from "./partner-settlement-amounts";
+import { partnerClaimLineValid } from "./partner-claim-reference";
 import { partnerCommand, partnerTermsSchema, PARTNER_WRITE_CODES, PARTNER_VIEW, PARTNER_MANAGE, PARTNER_ACCOUNT,
   PARTNER_PAY, PARTNER_SETTLE, PARTNER_RECEIVE, type PartnerAction, type PartnerAgreement, type PartnerAgreementSummary,
   type PartnerTerms, type PartnerCommand, type PartnerOperation, type PartnerAccount, type PartnerSettlement } from "./partner-assets";
@@ -375,6 +376,8 @@ function settlementEvidence(record: PartnerRecord, events: StoredEvent[]) {
     }
     if (input.action === "dispute" || input.action === "resolve") {
       if (lines.get(input.lineId)?.settlementId !== bill.id || disputed.has(input.lineId) === (input.action === "dispute")) throw invalidPartner();
+      if (input.action === "resolve" && input.claimReferences?.length
+        && !partnerClaimLineValid(bill.lines.find(line => line.id === input.lineId)!, input.claimReferences)) throw invalidPartner();
       if (input.action === "dispute") disputed.add(input.lineId);
       else disputed.delete(input.lineId);
     }

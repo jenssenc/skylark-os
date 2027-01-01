@@ -5,10 +5,10 @@ import { createRentalStaffCycleApi, matchesCycleRefusal, cycleRescheduleProposal
 import { CYCLE_BILL, CYCLE_CONTACT, CYCLE_MANAGE, CYCLE_RECONCILE, CYCLE_VIEW } from "@rental-os/rental-core";
 import { rentalOrderSessionIdentity, rentalOrderSessionScope, useRentalOrderContext } from "./page-context";
 
-export type CycleAction = Extract<RentalCycleReceipt["action"], "draft" | "withdraw" | "issue" | "allocate" | "contact" | "correct" | "reschedule_prepare">;
+export type CycleAction = Extract<RentalCycleReceipt["action"], "draft" | "withdraw" | "issue" | "allocate" | "contact" | "correct" | "reschedule_prepare" | "termination_record">;
 export type CycleReference = { action: CycleAction; operationId: string; planHash: string;
-  agreementId?: string; revision?: number; sequence?: number; billId?: string; changeId?: string; orderId?: string; quoteId?: string; sourceHash?: string };
-const actions: CycleAction[] = ["draft", "withdraw", "issue", "allocate", "contact", "correct", "reschedule_prepare"];
+  agreementId?: string; revision?: number; sequence?: number; billId?: string; changeId?: string; orderId?: string; quoteId?: string; sourceHash?: string; noticeRevision?: number };
+const actions: CycleAction[] = ["draft", "withdraw", "issue", "allocate", "contact", "correct", "reschedule_prepare", "termination_record"];
 export const cycleId = (id: unknown): id is string => typeof id === "string" && /^[A-Za-z0-9_.:-]{1,191}$/u.test(id);
 function parse(value: unknown): CycleReference | null {
   const ref = value as CycleReference | null;
@@ -16,6 +16,9 @@ function parse(value: unknown): CycleReference | null {
     || typeof ref.planHash !== "string" || !/^[a-f0-9]{64}$/u.test(ref.planHash)) return null;
   if (ref.action === "draft") return Object.keys(ref).length === 3 ? ref : null;
   if (!cycleId(ref.agreementId) || !Number.isSafeInteger(ref.revision) || !ref.revision || ref.revision < 1) return null;
+  if (ref.action === "termination_record") return Object.keys(ref).length === 8 && cycleId(ref.orderId)
+    && Number.isSafeInteger(ref.noticeRevision) && ref.noticeRevision! >= 3 && ref.noticeRevision! <= ref.revision
+    && typeof ref.sourceHash === "string" && /^[a-f0-9]{64}$/u.test(ref.sourceHash) ? ref : null;
   if (ref.action === "reschedule_prepare") return Object.keys(ref).length === 8 && cycleId(ref.orderId) && cycleId(ref.quoteId)
     && typeof ref.sourceHash === "string" && /^[a-f0-9]{64}$/u.test(ref.sourceHash) ? ref : null;
   if (ref.action === "issue") return Object.keys(ref).length === 6 && Number.isSafeInteger(ref.sequence) && !!ref.sequence && ref.sequence > 0 ? ref : null;
@@ -44,6 +47,7 @@ export function useCycleOperation(scope: string, onDenied: () => void) {
       || rentalOrderSessionIdentity(current, runtime.currentSessionEpoch()) !== scope) return false;
     const required = [CYCLE_VIEW, "rental-os:order:view", "rental-os:member:view"];
     if (action === "draft" || action === "withdraw" || action === "reschedule_prepare") required.push(CYCLE_MANAGE, "rental-os:order:operate");
+    if (action === "termination_record") required.push(CYCLE_MANAGE, "rental-os:order:operate", "rental-os:finance:view");
     if (action === "issue" || action === "allocate" || action === "correct") required.push("rental-os:finance:view", "rental-os:order:settle");
     if (action === "issue" || action === "correct") required.push(CYCLE_BILL);
     if (action === "allocate" || action === "correct") required.push(CYCLE_RECONCILE, "rental-os:finance:reconcile");
@@ -92,6 +96,13 @@ export function useCycleOperation(scope: string, onDenied: () => void) {
         if (submission) { submission.check(); references.retain(storage, key, ref); redraw(n => n + 1); }
         const result = await protect(() => submission ? submission.send() : api.original(ref.operationId));
         check(ref.action);
+        if (ref.action === "termination_record" && matchesCycleRefusal(result, {
+          ...ref, action: ref.action, agreementId: ref.agreementId!, revision: ref.revision!, orderId: ref.orderId!,
+          noticeRevision: ref.noticeRevision!, sourceHash: ref.sourceHash!
+        })) {
+          references.clear(storage, key, ref);
+          throw new Error(t("本次终止复核未登记，请重新读取原通知与交回依据。"));
+        }
         if (ref.action === "reschedule_prepare" && matchesCycleRefusal(result, {
           action: ref.action, operationId: ref.operationId, agreementId: ref.agreementId!, revision: ref.revision!, planHash: ref.planHash,
           orderId: ref.orderId!, quoteId: ref.quoteId!, sourceHash: ref.sourceHash!
@@ -110,6 +121,8 @@ export function useCycleOperation(scope: string, onDenied: () => void) {
           || result.revision !== (ref.action === "draft" ? 1 : ref.revision! + 1)
           || ref.agreementId && ref.agreementId !== result.agreementId || ref.sequence && ref.sequence !== result.sequence
           || ref.billId && ref.billId !== result.billId || ref.changeId && ref.changeId !== result.changeId
+          || ref.action === "termination_record" && (result.orderId !== ref.orderId || result.noticeRevision !== ref.noticeRevision
+            || result.sourceHash !== ref.sourceHash)
           || ref.action === "reschedule_prepare" && (ref.orderId !== result.orderId || result.sourceHash !== ref.sourceHash
             || result.quoteId !== ref.quoteId || !cycleRescheduleProposalId(result.proposalId)))
           throw new Error(t("办理结果待核，请查询原操作"));

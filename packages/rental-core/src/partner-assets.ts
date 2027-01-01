@@ -6,6 +6,8 @@ import { ASSET_PROFILE_OPERATION_PATTERN, assetProfileId } from "./asset-operati
 import { RENTAL_CURRENCY_CODES, RENTAL_FULFILLMENT_MODES, type RentalCurrency } from "./contracts";
 import { acquisitionMoney } from "./asset-acquisitions";
 import { ASSET_EXIT_TYPES } from "./asset-exit";
+import { partnerClaimReferences } from "./partner-claim-reference";
+export { partnerClaimReference, partnerClaimReferences, type PartnerClaimReference } from "./partner-claim-reference";
 
 export const PARTNER_VIEW = "rental-core:partner:view";
 export const PARTNER_MANAGE = "rental-core:partner:manage";
@@ -95,7 +97,7 @@ export const partnerCommand = z.discriminatedUnion("action", [
   command.extend({ action: z.literal("reconcile"), month: partnerMonth, previewToken: z.string().regex(/^[a-f0-9]{64}$/u) }),
   settlement.extend({ action: z.literal("submit") }),
   settlement.extend({ action: z.literal("dispute"), lineId: uuid }),
-  settlement.extend({ action: z.literal("resolve"), lineId: uuid }),
+  settlement.extend({ action: z.literal("resolve"), lineId: uuid, claimReferences: partnerClaimReferences.optional() }),
   settlement.extend({ action: z.literal("confirm") }),
   payment.extend({ action: z.literal("pay"), accountRevision: revision, channel: text(100), beneficiary: text(200) }),
   payment.extend({ action: z.literal("reverse_payment"), paymentId: uuid })

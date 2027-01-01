@@ -1,6 +1,8 @@
 /** 周期租赁只组织原报价、订单和收款来源。试算不占货、不生成债权；到期与失联均不授权重试。 */
 import type { RentalPricingUnit } from "./contracts";
 import type { RentalOriginalServiceProgress } from "./waitlist";
+import type { RentalCycleTermination, RentalCycleTerminationAction } from "./recurring-rental-termination";
+export * from "./recurring-rental-termination";
 
 export const CYCLE_VIEW = "rental-core:cycle:view";
 export const CYCLE_MANAGE = "rental-core:cycle:manage";
@@ -162,7 +164,8 @@ export interface RentalCycleWithdrawInput extends RentalCycleVersion {
 }
 export type RentalCycleStatus = "draft" | "withdrawn" | "active";
 export interface RentalCycleReceipt extends RentalCycleVersion {
-  operationId: string; action: "draft" | "withdraw" | "confirm" | "issue" | "allocate" | "renew" | "contact" | "correct" | "reschedule_prepare" | "reschedule";
+  operationId: string; action: "draft" | "withdraw" | "confirm" | "issue" | "allocate" | "renew" | "contact" | "correct" | "reschedule_prepare" | "reschedule" | RentalCycleTerminationAction;
+  noticeRevision?: number;
   changeId?:string;
   proposalId?:string;
   /** 改期收据从原修订补回当时的报价和试算依据，不能用当前提案代替。 */
@@ -179,7 +182,10 @@ export type RentalCycleRejection = RentalCycleVersion & {
 } & ({action:"confirm"; reason:"supply_not_approved"} |
   {action:"contact"; reason:"revision_changed"|"bill_settled"|"already_contacted"; billId:string} |
   {action:"reschedule_prepare"; reason:"revision_changed"|"recheck_failed"; orderId:string; quoteId:string; sourceHash:string} |
-  {action:"reschedule"; reason:"revision_changed"|"recheck_failed"; orderId:string; proposalId:string; sourceHash:string});
+  {action:"reschedule"; reason:"revision_changed"|"recheck_failed"; orderId:string; proposalId:string; sourceHash:string} |
+  {action:"termination_notice"; reason:"revision_changed"|"recheck_failed"; orderId:string} |
+  {action:"termination_withdraw"; reason:"revision_changed"|"recheck_failed"; orderId:string; noticeRevision:number} |
+  {action:"termination_record"; reason:"revision_changed"|"recheck_failed"; orderId:string; noticeRevision:number; sourceHash:string});
 export type RentalCycleOriginal = RentalCycleReceipt | RentalCycleRejection | { state: "unknown"; operationId: string; retryable: false };
 export interface RentalCycleListQuery {
   page?: number; pageSize?: number; status?: RentalCycleStatus; locationId?: string;
@@ -317,6 +323,7 @@ export interface RentalCycleProgress {
     warehouseReceipts:Array<{itemGroupId:string;quantity:number;receivedAt:string}>;evidenceComplete:boolean};
 }
 export interface RentalCycleAgreement extends RentalCycleSummary {
+  termination?: RentalCycleTermination;
   /** 只有已核原变更才进入有效排期；原 plan 保留初始签约快照。 */
   reschedules?:RentalCycleReschedule[];
   rescheduleProposal?:{proposalId:string;preparedRevision:number;preparedAt:string;reason:string;preview:RentalCycleReschedulePreview};

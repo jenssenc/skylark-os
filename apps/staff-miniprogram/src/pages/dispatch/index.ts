@@ -14,12 +14,15 @@ import { buildTask, editTask, emptyEditor, type HandoverProof } from "./editor";
 import { dispatchOrderSites, forgetHandovers, handoverReferences, rememberHandover, verifyHandover, type HandoverReference } from "./handover";
 import { presentRoute, states, taskActions, time } from "./presentation";
 import { canSignCollection, collectionSignature, finishCollection } from "./signature";
+import { followUpMatches, followUpOptions, presentFollowUp } from "./follow-up";
 
 const initial = () => ({ loading: false, busy: false, error: "", blocked: "", pending: "", pendingAction: "", receipt: "",
   places: [] as string[], siteIndex: 0, site: "", rows: [] as { id: string; title: string; facts: string }[],
   activeOnly: true, more: false, page: 1, loaded: false, viewing: false, orderNo: "",
-  title: "", purpose: "", facts: "", incidentFacts: "", returnLoadFacts: "", reliefFacts: "",
-  missingManifest: false, missingReturnLoad: false, stops: [] as ReturnType<typeof presentRoute>["stops"],
+  title: "", purpose: "", facts: "", incidentFacts: "", returnIncidentTitle: "", returnIncidentFacts: "", returnLoadFacts: "", reliefFacts: "",
+  missingManifest: false, missingReturnLoad: false, missingReturnIncident: false,
+  stops: [] as Array<ReturnType<typeof presentRoute>["stops"][number] & { followUps: ReturnType<typeof followUpOptions> }>,
+  followUpView: null as ReturnType<typeof presentFollowUp> | null, followUpNotificationId: "",
   proofWarning: "",
   actions: [] as { value: string; name: string }[], canPickup: false, canReturn: false, editor: emptyEditor(),
   signatureWidth: 280, signatureDrawn: false, signatureId: "", uploadPending: "", incidentIndex: 0 });
@@ -40,7 +43,8 @@ function sameRevision(before: DispatchRouteDetail, after: DispatchRouteDetail, s
     && before.stop === after.stop && before.state === after.state && before.action === after.action
     && JSON.stringify(before.plan) === JSON.stringify(after.plan) && JSON.stringify(before.preview) === JSON.stringify(after.preview)
     && JSON.stringify(before.execution) === JSON.stringify(after.execution) && JSON.stringify(before.relief) === JSON.stringify(after.relief)
-    && JSON.stringify(before.returnLoad) === JSON.stringify(after.returnLoad) && JSON.stringify(before.incident) === JSON.stringify(after.incident);
+    && JSON.stringify(before.returnLoad) === JSON.stringify(after.returnLoad) && JSON.stringify(before.incident) === JSON.stringify(after.incident)
+    && JSON.stringify(before.returnIncident) === JSON.stringify(after.returnIncident);
 }
 Page({
   behaviors: [themeBehavior], data: initial(),
@@ -184,9 +188,10 @@ Page({
   },
   showTask(route: DispatchRouteDetail, target: TaskLocation) {
     const view = presentRoute(route);
+    const stops = view.stops.map(row => ({ ...row, followUps: isTaskDriver(route) ? followUpOptions(route, row.number) : [] }));
     let saved: HandoverReference[] = [], proofWarning = "";
     try {
-      if (!isTaskDriver(route)) { this.setData({ ...view, proofWarning }); return; }
+      if (!isTaskDriver(route)) { this.setData({ ...view, stops, proofWarning }); return; }
       if (target.received) {
         rememberHandover(route, target.received);
         delete target.received;
@@ -195,7 +200,7 @@ Page({
     } catch {
       proofWarning = "本机无法保留或读取交接定位，请记下本站原操作号并按原单核对。";
     }
-    this.setData({ ...view, proofWarning, stops: view.stops.map(row => {
+    this.setData({ ...view, proofWarning, stops: stops.map(row => {
       const proof = target.proofs.find(item => item.stop === row.number && item.orderId === row.orderId);
       if (proof) return { ...row, pickup: false, receive: false, facts: row.facts + "\n已读取原交接操作号 " + proof.operationKey + "，本站关联以调度核对为准。" };
       if (saved.some(item => item.stop === row.number)) return { ...row, pickup: false, receive: false, recoverable: true };
@@ -258,6 +263,51 @@ Page({
     if (this.ready() && !this.data.editor.action && route && source && this.selection && canReadTask(route, this.selectedSite, this.selection.id))
       navigate(buildUrl(ROUTES.order, { id: source.orderId, dispatchRoute: route.routeId, dispatchRevision: route.revision, dispatchStop: stop }));
   },
+  onFollowUp(event: WechatMiniprogram.TouchEvent) {
+    void this.readFollowUp(Number(event.currentTarget.dataset.stop), Number(event.currentTarget.dataset.revision));
+  },
+  async readFollowUp(stop: number, incidentRevision: number, notificationId?: string) {
+    const { task, selection, generation } = this;
+    if (!this.ready() || !task || !selection || this.data.editor.action || !ownsTask(task, selection.site, selection.id)
+      || !followUpOptions(task, stop).some(row => row.revision === incidentRevision)) return;
+    const incident = [task.returnIncident, task.incident].find(row => row?.revision === incidentRevision);
+    if (!incident) return;
+    if (notificationId && !can("system:integration:manage")) {
+      this.setData({ followUpView: null, followUpNotificationId: "", error: "当前原通知读取权限已变化，请重新读取任务。" });
+      return;
+    }
+    if (notificationId && !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,190}$/.test(notificationId)) {
+      this.setData({ error: "原通知号格式不符，请核对已持有的原编号。" });
+      return;
+    }
+    this.setData({ busy: true, error: "", followUpView: null, followUpNotificationId: notificationId ?? "" });
+    try {
+      const fresh = await dispatch.route({ routeId: task.routeId });
+      if (!this.current(generation) || this.task !== task || this.selection !== selection) return;
+      if (!sameRevision(task, fresh, selection.site)) { await this.load(); return; }
+      const value = await dispatch.followUp({ routeId: task.routeId, revision: task.revision, incidentRevision, stop,
+        ...(notificationId && { notificationId }) });
+      if (!this.current(generation) || this.task !== task || this.selection !== selection) return;
+      if (!followUpMatches(value, fresh, incident, stop, notificationId))
+        throw new Error("异常后续原件与本修订不符，请重新读取路线。");
+      this.setData({ followUpView: presentFollowUp(value, fresh.preview.timeZone) });
+    } catch (error) { this.fail(error, generation); }
+    finally { if (this.current(generation)) this.setData({ busy: false }); }
+  },
+  onFollowUpNotificationInput(event: WechatMiniprogram.Input) {
+    const view = this.data.followUpView;
+    if (!this.ready() || !view?.canReadNotification || !can("system:integration:manage")) return;
+    this.setData({ followUpNotificationId: event.detail.value.trim(), error: "",
+      followUpView: { ...view, notification: "原通知号已变化，请重新读取核对。" } });
+  },
+  onFollowUpNotification() {
+    const view = this.data.followUpView, id = this.data.followUpNotificationId;
+    if (!view?.canReadNotification || !id) return;
+    void this.readFollowUp(view.stop, view.incidentRevision, id);
+  },
+  onCloseFollowUp() {
+    if (this.ready()) this.setData({ followUpView: null, followUpNotificationId: "" });
+  },
   onOriginal(event: WechatMiniprogram.TouchEvent) {
     const route = this.task, target = this.selection, stop = Number(event.currentTarget.dataset.stop);
     if (!this.ready() || !route || !target || this.data.editor.action || this.data.pending || this.data.blocked) return;
@@ -289,7 +339,7 @@ Page({
       const generation = this.generation;
       const row = editor.collection ? collectionSignature(route, () => this.current(generation)).read() : undefined;
       const signatureWidth = Math.max(180, wx.getSystemInfoSync().windowWidth - 80);
-      this.setData({ editor, signatureId: row?.fileId ?? "", uploadPending: row && !row.fileId ? row.uploadKey : "", signatureWidth,
+      this.setData({ editor, followUpView: null, followUpNotificationId: "", signatureId: row?.fileId ?? "", uploadPending: row && !row.fileId ? row.uploadKey : "", signatureWidth,
         signatureDrawn: false, error: "", incidentIndex: 0 }, () => {
         if (!this.current(generation) || !this.data.editor.action) return;
         if (editor.collection) this.canvas = wx.createCanvasContext("collectionSignature", this);

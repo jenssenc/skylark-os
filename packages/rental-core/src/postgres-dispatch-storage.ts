@@ -239,6 +239,19 @@ export async function readDispatchRoute(tx: RouteReader & RouteOrderReader, acto
   return route;
 }
 
+/** 调用者已核整条路线及当前责任范围。后续办理只追同一派单内明确指定的原修订。 */
+export async function dispatchRelatedRevision(tx: RouteReader, scope: RouteScope, route: StoredRoute, revision: number) {
+  if (!Number.isSafeInteger(revision) || revision < route.planRevision || revision > route.revision) throw broken();
+  if (revision === route.revision) return route;
+  const [row] = await tx.$queryRaw<Row[]>(sql`${routeRows}
+    WHERE r."tenantId"=${scope.tenantId} AND r."workspaceId"=${scope.workspaceId}
+      AND r."routeId"=${route.routeId} AND r."planRevision"=${route.planRevision} AND r.revision=${revision}`);
+  if (!row) throw broken();
+  const original = decodeRoute(row, scope);
+  if (original.createdBy !== route.createdBy || Date.parse(original.occurredAt) > Date.parse(route.occurredAt)) throw broken();
+  return original;
+}
+
 /** 调用者已核整条路线及当前责任范围。接管人可追本趟原装载，不向其开放旧司机的其他路线。 */
 export async function dispatchDeparture(tx: RouteReader, scope: RouteScope, route: StoredRoute) {
   const rows = await tx.$queryRaw<Row[]>(sql`${routeRows} WHERE r."tenantId"=${scope.tenantId} AND r."workspaceId"=${scope.workspaceId}
@@ -361,6 +374,7 @@ export async function personalDispatchProgress(tx: RouteReader, scope: RouteScop
       || directions.has(row.sourceDirection) || entry && (entry.orderId !== orderId || !entry.items.length)) throw broken();
     directions.add(row.sourceDirection);
     let status: DispatchPersonalProgress["stops"][number]["status"] = "follow_up";
+    let execution = route.execution;
     if (entry) {
       requireDispatchGoods(stop.goods, entry.items, true);
       const visited = row.sourceStop < route.stop;
@@ -368,6 +382,18 @@ export async function personalDispatchProgress(tx: RouteReader, scope: RouteScop
         const handovers = await dispatchHandovers(tx, scope, route);
         if (handovers.length !== route.stop - 1 || !handovers[index]) throw broken();
         requireDispatchGoods(handovers[index].goods, entry.items, true);
+        if (execution && !execution.plan.stops.some(stop => stop.stop === row.sourceStop)) {
+          // 后次接管只保存余下站点，已交接站须回到当次原件，不能套用初始或后次安排。
+          const original = await tx.$queryRaw<Row[]>(sql`${routeRows}
+            WHERE r."tenantId"=${tenantId} AND r."workspaceId"=${workspaceId} AND r."routeId"=${route.routeId}
+              AND r."planRevision"=${route.planRevision} AND r.revision<=${route.revision}
+              AND r.body#>>'{command,action}'='handover' AND r.body#>>'{command,stop}'=${String(row.sourceStop)} LIMIT 2`);
+          if (original.length !== 1) throw broken();
+          const handed = decodeRoute(original[0], scope);
+          if (handed.command.action !== "handover" || handed.command.operationId !== handovers[index].operationId
+            || handed.stop !== row.sourceStop + 1 || Date.parse(handed.occurredAt) > Date.parse(route.occurredAt)) throw broken();
+          execution = handed.execution;
+        }
         const received = route.state === "completed" || route.state === "cancelled" && route.command.action === "receive_return";
         if (row.sourceDirection === "outbound" || received && !fulfillmentPending.collection) status = "completed";
         else if (received) status = "follow_up";
@@ -379,7 +405,9 @@ export async function personalDispatchProgress(tx: RouteReader, scope: RouteScop
         else if (route.state === "en_route" || route.state === "in_review") status = "travelling";
       }
     }
-    stops.push({ direction: row.sourceDirection, plannedAt: stop.arrivalAt, status });
+    const scheduled = execution?.plan.stops.find(stop => stop.stop === row.sourceStop);
+    if (execution?.plan.mode === "continue" && !scheduled) throw broken();
+    stops.push({ direction: row.sourceDirection, plannedAt: scheduled?.arrivalAt ?? stop.arrivalAt, status });
   }
   return { orderId, stops };
 }

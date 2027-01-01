@@ -1,4 +1,4 @@
-/** 只办理已获权原案件和承保记录之间的报案。保险人回执和交易内容不能由这个 HTTP 入口填报。 */
+/** 原案件与承保记录的受权报案、核款和分款入口。资金事实沿受信交易，分款保存原款关联与修订。 */
 import { Body, Controller, Get, Header, HttpCode, Inject, Param, Post, Req } from "@nestjs/common";
 import { RENTAL_HTTP_CLAIMS, type RentalHttpApplications } from "./http-applications";
 import { rentalHttpIdempotencyKey } from "./http-context";
@@ -15,6 +15,19 @@ export class RentalInsuranceClaimController {
 
   @Get("operations/:operationId") @Header("Cache-Control", "private, no-store")
   original(@Param() target: Params, @Param("operationId") id: string) { return this.claims.insurance.original(target, id); }
+
+  @Get("fund-links") @Header("Cache-Control", "private, no-store")
+  fundLinks(@Param() target: Params) { return this.claims.insurance.fundLinks(target); }
+
+  @Get("fund-links/operations/:operationId") @Header("Cache-Control", "private, no-store")
+  fundLinkOriginal(@Param() target: Params, @Param("operationId") id: string) {
+    return this.claims.insurance.fundLinkOriginal(target, id);
+  }
+
+  @Post("fund-links") @HttpCode(200) @Header("Cache-Control", "private, no-store")
+  linkFunds(@Param() target: Params, @Body() input: unknown, @Req() req: Request) {
+    return this.claims.insurance.linkFunds(target, input, rentalHttpIdempotencyKey(req));
+  }
 
   @Post("submit") @HttpCode(200) @Header("Cache-Control", "private, no-store")
   submit(@Param() target: Params, @Body() input: unknown, @Req() req: Request) {

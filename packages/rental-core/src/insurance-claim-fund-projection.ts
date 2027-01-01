@@ -1,0 +1,244 @@
+/** 逐损失只投影已核原款和明确分款。保险批准、客户应收与合作责任分别列示，原资金账保持唯一。 */
+import { ConflictException } from "@nestjs/common";
+import type { ClaimOrigin, InspectionClaimItem } from "./inspection-claims";
+import type { RentalCurrency } from "./contracts";
+import type { ClaimLedger } from "./postgres-insurance-claims";
+import { claimFundLink, insuranceClaimFundLinks, type ClaimFundReference, type InsuranceClaimDetail,
+  type InsuranceClaimFundLine, type InsuranceClaimFundLinks,
+  type InsuranceClaimFundSources, type InsuranceClaimLossFunds } from "./insurance-claim";
+import { requestFingerprint as hash } from "./postgres-idempotency";
+import { sumMoney } from "./money";
+
+type Funds = Pick<InsuranceClaimFundSources, "customerFunds" | "partner"> & { currency: RentalCurrency };
+type Scope = Pick<InsuranceClaimDetail, "orderId" | "caseId" | "insuranceId">;
+const lossKey = (source: ClaimOrigin) => JSON.stringify([source.inspectionId, source.exceptionIndex]);
+const fundKey = (ref: ClaimFundReference) => ref.kind === "insurance_transaction"
+  ? JSON.stringify([ref.kind, ref.insuranceId, ref.transactionId]) : JSON.stringify([ref.kind, ref.eventId]);
+export { fundKey as claimFundReferenceKey };
+const unique = (values: string[]) => [...new Set(values)].sort();
+const invalid = () => new ConflictException("原分款、损失版本或逐笔余额待核");
+const allocatedMoney = (line: InsuranceClaimFundLine) => line.verified && line.gaps.every(gap =>
+  gap === "compensation_contract_unverified" || gap === "fund_loss_allocation_unverified");
+
+function originalLines(detail: InsuranceClaimDetail, customer: Funds["customerFunds"]) {
+  const lines: InsuranceClaimFundLine[] = detail.payments.map(payment => ({
+    reference: { kind: "insurance_transaction", insuranceId: detail.insuranceId, transactionId: payment.transactionId,
+      version: payment.transactionVersion }, amount: payment.amount, currency: payment.currency, occurredAt: payment.occurredAt,
+    instrument: "insurance", direction: payment.direction, beneficiary: payment.beneficiary,
+    verified: payment.verifiedAt !== null, original: null, allocations: [], unrelatedAmount: null,
+    unassignedAmount: payment.amount, gaps: payment.verifiedAt === null ? ["insurance_payment_unverified"] : []
+  }));
+  const payments = new Map(detail.payments.map(payment => [payment.transactionId, payment]));
+  for (const line of lines) {
+    if (line.reference.kind !== "insurance_transaction") continue;
+    const payment = payments.get(line.reference.transactionId)!;
+    const original = payment.originalTransactionId && payments.get(payment.originalTransactionId);
+    if (original) line.original = { kind: "insurance_transaction", insuranceId: detail.insuranceId,
+      transactionId: original.transactionId, version: original.transactionVersion };
+  }
+  const events = new Map(customer?.events.map(event => [event.id, event]));
+  const reference = (event: NonNullable<Funds["customerFunds"]>["events"][number]): ClaimFundReference =>
+    ({ kind: "customer_funding_event", eventId: event.id, version: hash(event) });
+  for (const event of customer?.events ?? []) {
+    const receipt = event.instrument === "rental" && (event.action === "initiate" || event.action === "append");
+    const refund = event.instrument === "rental" && event.action === "refund";
+    const capture = event.instrument === "deposit" && event.action === "capture";
+    // 冻结、退押及未动用押金保留原订单范围，只有实际抵扣才可能偿付本损失。
+    if (!receipt && !refund && !capture) continue;
+    const original = event.originalEventId && events.get(event.originalEventId);
+    const gaps = [...event.gaps];
+    if (event.accounting !== "original_recorded_funds" || !event.receipt) gaps.push("funding_receipt_unverified");
+    lines.push({ reference: reference(event), amount: event.amount, currency: event.currency, occurredAt: event.occurredAt,
+      instrument: event.instrument, direction: refund ? "refund" : capture ? "capture" : "receipt",
+      beneficiary: refund ? "order_customer" : "tenant", verified: gaps.length === 0,
+      original: original ? reference(original) : null, allocations: [], unrelatedAmount: null,
+      unassignedAmount: event.amount, gaps: unique(gaps) });
+  }
+  return lines;
+}
+
+/** 仅在所有原申请始终只有同一项损失时，整笔案件款才有唯一对象；变更过清单不能套用当前单项。 */
+function uniqueRequestedLoss(ledger: ClaimLedger, items: Map<string, InspectionClaimItem>) {
+  const applications = [...ledger.applications.values()];
+  const first = applications[0]?.request.losses;
+  if (!first || first.length !== 1) return null;
+  const key = lossKey(first[0].source);
+  const item = items.get(key);
+  if (!item) return null;
+  const target = hash([item.allocationId, item.itemGroupId, item.assetId, item.quantity]);
+  if (applications.some(row => row.request.losses.length !== 1 || row.request.losses.some(loss =>
+    lossKey(loss.source) !== key || hash([loss.allocationId, loss.itemGroupId, loss.assetId, loss.quantity]) !== target))
+    || ledger.decision?.decisions.some(row => lossKey(row.source) !== key)) return null;
+  return item;
+}
+
+function applyLinks(scope: Scope, lines: InsuranceClaimFundLine[], items: Map<string, InspectionClaimItem>,
+  input: InsuranceClaimFundLinks | null) {
+  if (!input) return { revision: 0, gaps: [] as string[] };
+  const parsed = insuranceClaimFundLinks.safeParse(input).data;
+  if (!parsed || parsed.orderId !== scope.orderId || parsed.caseId !== scope.caseId || parsed.insuranceId !== scope.insuranceId)
+    throw invalid();
+  const byKey = new Map(lines.map(line => [fundKey(line.reference), line]));
+  const used = new Set<string>(), gaps: string[] = [];
+  for (const link of parsed.links) {
+    const command = claimFundLink.parse(link.input), key = fundKey(command.reference), line = byKey.get(key);
+    if (used.has(key) || link.revision > parsed.revision || Date.parse(link.recordedAt) > Date.now()) throw invalid();
+    used.add(key);
+    if (!line || !line.verified || hash(line.reference) !== hash(command.reference) || command.currency !== line.currency
+      || command.allocations.some(row => items.get(lossKey(row.source))?.revision !== row.inspectionRevision)
+      || sumMoney([command.unrelatedAmount, ...command.allocations.map(row => row.amount)]) !== line.amount) {
+      if (line) line.gaps.push("fund_link_source_changed");
+      gaps.push("fund_link_source_changed");
+      continue;
+    }
+    line.allocations = command.allocations.map(row => ({ ...row, basis: "recorded_reference", contractReference: command.contractReference,
+      linkRevision: link.revision }));
+    line.unrelatedAmount = command.unrelatedAmount;
+    line.unassignedAmount = 0;
+  }
+  return { revision: parsed.revision, gaps };
+}
+
+function applyOrigins(lines: InsuranceClaimFundLine[], ledger: ClaimLedger, items: Map<string, InspectionClaimItem>) {
+  const single = uniqueRequestedLoss(ledger, items);
+  for (const line of lines) {
+    if (!single || line.instrument !== "insurance" || line.direction !== "payment"
+      || line.allocations.length || line.unrelatedAmount !== null || line.gaps.includes("fund_link_source_changed")) continue;
+    line.allocations = [{ source: { inspectionId: single.inspectionId, exceptionIndex: single.exceptionIndex },
+      inspectionRevision: single.revision, amount: line.amount, basis: "single_loss_request", purpose: null,
+      contractReference: null, linkRevision: null }];
+    line.unrelatedAmount = 0;
+    line.unassignedAmount = 0;
+  }
+  const byKey = new Map(lines.map(line => [fundKey(line.reference), line]));
+  for (const line of lines) {
+    if (line.direction !== "recovery" || !line.original || line.allocations.length || line.unrelatedAmount !== null
+      || line.gaps.includes("fund_link_source_changed")) continue;
+    const original = byKey.get(fundKey(line.original));
+    if (!original || original.unassignedAmount || original.unrelatedAmount !== 0 || original.allocations.length !== 1) continue;
+    line.allocations = [{ ...original.allocations[0], amount: line.amount, basis: "original_transaction" }];
+    line.unrelatedAmount = 0;
+    line.unassignedAmount = 0;
+  }
+  // 逐笔退款、追回只能消耗对应原分款。多损失退款没有逐笔引用时不按比例摊回。
+  const returns = new Map<string, InsuranceClaimFundLine[]>();
+  for (const line of lines) {
+    if (line.direction !== "recovery" && line.direction !== "refund") continue;
+    if (!line.original) { line.gaps.push("original_fund_allocation_unverified"); continue; }
+    const key = fundKey(line.original), rows = returns.get(key) ?? [];
+    rows.push(line); returns.set(key, rows);
+  }
+  for (const [key, rows] of returns) {
+    const original = byKey.get(key);
+    if (!original || !original.verified || original.gaps.length || original.unassignedAmount > 0
+      || rows.some(line => hash(line.original) !== hash(original.reference) || line.currency !== original.currency
+        || line.instrument !== original.instrument || Date.parse(line.occurredAt) < Date.parse(original.occurredAt)
+        || (line.direction === "recovery" ? original.direction !== "payment" || line.beneficiary !== original.beneficiary
+          : original.direction !== "receipt"))) {
+      rows.forEach(line => line.gaps.push("original_fund_allocation_unverified"));
+      continue;
+    }
+    const totals = new Map<string, number>([["unrelated", sumMoney(rows.map(line => line.unrelatedAmount ?? 0))]]);
+    for (const line of rows) for (const allocation of line.allocations) {
+      const allocationKey = JSON.stringify([lossKey(allocation.source), allocation.purpose]);
+      totals.set(allocationKey, sumMoney([totals.get(allocationKey) ?? 0, allocation.amount]));
+    }
+    const available = new Map<string, number>();
+    available.set("unrelated", original.unrelatedAmount ?? 0);
+    for (const allocation of original.allocations) {
+      const allocationKey = JSON.stringify([lossKey(allocation.source), allocation.purpose]);
+      available.set(allocationKey, sumMoney([available.get(allocationKey) ?? 0, allocation.amount]));
+    }
+    // 累计超退使这组原款分配整体待核，返回顺序不能决定哪笔退款参与净额。
+    if ([...totals].some(([allocationKey, total]) => total > (available.get(allocationKey) ?? 0)))
+      rows.forEach(line => line.gaps.push("original_fund_allocation_overdrawn"));
+  }
+}
+
+function lossFunds(item: InspectionClaimItem, lines: InsuranceClaimFundLine[], funds: Funds): InsuranceClaimLossFunds {
+  const source = { inspectionId: item.inspectionId, exceptionIndex: item.exceptionIndex }, key = lossKey(source);
+  const gaps: string[] = [...item.gaps];
+  const rows = lines.flatMap(line => line.allocations.filter(row => lossKey(row.source) === key).map(allocation => ({ line, allocation })));
+  const valid = rows.filter(({ line }) => allocatedMoney(line));
+  const relevant = lines.filter(line => line.unassignedAmount > 0 || line.allocations.some(row => lossKey(row.source) === key));
+  const incomplete = relevant.filter(line => line.unassignedAmount > 0 || !allocatedMoney(line));
+  const insurance: InsuranceClaimLossFunds["insurance"] = { tenant: null, order_customer: null, repairer: null };
+  for (const party of ["tenant", "order_customer", "repairer"] as const) {
+    const selected = valid.filter(({ line }) => line.instrument === "insurance" && line.beneficiary === party);
+    if (!selected.length || incomplete.some(line => line.instrument === "insurance" && line.beneficiary === party)) continue;
+    const paid = sumMoney(selected.filter(({ line }) => line.direction === "payment").map(row => row.allocation.amount));
+    const recovered = sumMoney(selected.filter(({ line }) => line.direction === "recovery").map(row => row.allocation.amount));
+    insurance[party] = { paid, recovered, net: sumMoney([paid, -recovered]) };
+  }
+  const customerRows = valid.filter(({ line }) => line.instrument !== "insurance");
+  const customerComplete = funds.customerFunds !== null && funds.customerFunds.rental !== null
+    && funds.customerFunds.deposit !== null && funds.customerFunds.pending.length === 0;
+  let customer: InsuranceClaimLossFunds["customer"] = null;
+  if (customerRows.length && customerComplete && !incomplete.some(line => line.instrument !== "insurance")) {
+    const received = sumMoney(customerRows.filter(({ line }) => line.direction === "receipt").map(row => row.allocation.amount));
+    const refunded = sumMoney(customerRows.filter(({ line }) => line.direction === "refund").map(row => row.allocation.amount));
+    const captured = sumMoney(customerRows.filter(({ line }) => line.direction === "capture").map(row => row.allocation.amount));
+    customer = { received, refunded, captured, net: sumMoney([received, captured, -refunded]) };
+  }
+  const partnerLoss = funds.partner?.losses.find(loss => lossKey(loss.source) === key);
+  const partnerLines = new Map(funds.partner?.lines.map(line => [line.key, line]));
+  const references: NonNullable<InsuranceClaimLossFunds["partner"]>["references"] = [];
+  for (const ref of partnerLoss?.references ?? []) {
+    const line = partnerLines.get(ref.lineKey);
+    if (ref.state !== "resolved" || ref.gaps.length || !line?.confirmed || line.disputed || line.status === "superseded"
+      || references.some(row => row.lineKey === ref.lineKey && row.revision === ref.revision)) continue;
+    references.push({ lineKey: ref.lineKey, revision: ref.revision, amount: ref.amount });
+  }
+  const responsibility = references.length ? sumMoney(references.map(ref => ref.amount)) : null;
+  if (partnerLoss) gaps.push(...partnerLoss.gaps);
+  const sameLoss = valid.filter(({ allocation }) => allocation.purpose === "same_loss" && !!allocation.contractReference);
+  const amounts = sameLoss.filter(({ line }) => line.instrument !== "insurance" || line.beneficiary === "tenant")
+    .map(({ line, allocation }) => (line.direction === "refund" || line.direction === "recovery" ? -1 : 1) * allocation.amount);
+  const tenantIncomplete = !customerComplete || incomplete.some(line => line.instrument !== "insurance" || line.beneficiary === "tenant")
+    || relevant.some(line => (line.instrument !== "insurance" || line.beneficiary === "tenant")
+      && line.allocations.some(allocation => lossKey(allocation.source) === key && allocation.purpose === null));
+  const tenantCompensation = amounts.length && !tenantIncomplete ? sumMoney(amounts) : null;
+  const unresolved = !customerComplete || relevant.some(line => line.unassignedAmount > 0 || line.gaps.length || !line.verified
+    || line.allocations.some(allocation => lossKey(allocation.source) === key && allocation.purpose === null));
+  if (unresolved) gaps.push("loss_funds_scope_unverified");
+  if (rows.some(({ line }) => !allocatedMoney(line))) gaps.push("loss_funds_unverified");
+  if (responsibility !== null) gaps.push("partner_responsibility_not_payment");
+  const compensationExcess = tenantCompensation !== null && item.assessed !== null
+    && !item.gaps.includes("charge_unverified")
+    ? Math.max(0, sumMoney([tenantCompensation, -item.assessed])) : null;
+  if (compensationExcess !== null && compensationExcess > 0) gaps.push("duplicate_compensation");
+  return { source, inspectionRevision: item.revision, currency: funds.currency, assessed: item.assessed, customerCharge: item.chargeNet,
+    waiverReduction: item.interests.find(interest => interest.kind === "liability_reduction")?.amount ?? null,
+    insurance, customer, partner: funds.partner ? { responsibility, references } : null,
+    tenantCompensation, compensationExcess, gaps: unique(gaps) };
+}
+
+export function projectInsuranceClaimFunds(detail: InsuranceClaimDetail, ledger: ClaimLedger, items: readonly InspectionClaimItem[],
+  funds: Funds, links: InsuranceClaimFundLinks | null = null) {
+  const byLoss = new Map(items.map(item => [lossKey(item), item]));
+  if (byLoss.size !== items.length) throw invalid();
+  const allocations = originalLines(detail, funds.customerFunds);
+  if (new Set(allocations.map(line => fundKey(line.reference))).size !== allocations.length) throw invalid();
+  for (const line of allocations) if (line.currency !== funds.currency) line.gaps.push("fund_currency_conflict");
+  const linkResult = applyLinks(detail, allocations, byLoss, links);
+  applyOrigins(allocations, ledger, byLoss);
+  for (const line of allocations) {
+    if (line.unassignedAmount) line.gaps.push("fund_loss_allocation_unverified");
+    if (line.allocations.some(allocation => allocation.purpose === null)) line.gaps.push("compensation_contract_unverified");
+    line.gaps = unique(line.gaps);
+  }
+  allocations.sort((a, b) => fundKey(a.reference).localeCompare(fundKey(b.reference)));
+  const losses = items.map(item => lossFunds(item, allocations, funds))
+    .sort((a, b) => lossKey(a.source).localeCompare(lossKey(b.source)));
+  const byFund = new Map(allocations.map(line => [fundKey(line.reference), line]));
+  const transactions: InsuranceClaimFundSources["transactions"] = detail.payments.map(payment => {
+    const line = byFund.get(fundKey({ kind: "insurance_transaction", insuranceId: detail.insuranceId,
+      transactionId: payment.transactionId, version: payment.transactionVersion }))!;
+    return { requestId: payment.requestId, transactionId: payment.transactionId, originalTransactionId: payment.originalTransactionId,
+      beneficiary: payment.beneficiary, verified: line.verified, amountScope: "insurance_case", gaps: line.gaps };
+  });
+  return { allocations, losses, transactions, linkRevision: linkResult.revision,
+    gaps: unique([...linkResult.gaps, ...allocations.flatMap(line => line.gaps), ...losses.flatMap(loss => loss.gaps)]),
+    sourceVersion: hash([detail.sourceVersion, funds.customerFunds?.sourceVersion ?? null,
+      funds.partner?.sourceVersion ?? null, links?.sourceVersion ?? null, allocations, losses]) };
+}

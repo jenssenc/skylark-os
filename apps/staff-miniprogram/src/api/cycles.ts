@@ -4,6 +4,7 @@ import { request } from "../core/http";
 import { can, currentSession } from "../core/session";
 export const cycles = createRentalStaffCycleApi({ request });
 export const canPrepareCycleReschedule = () => canReadCycles() && can("rental-core:cycle:manage") && can("rental-os:order:operate");
+export const canReviewCycleTermination = () => canPrepareCycleReschedule() && can("rental-os:finance:view");
 export function canReadCycles() {
   const session = currentSession();
   return !!session?.user.id && !session.user.mustChangePassword && !!session.currentWorkspaceId

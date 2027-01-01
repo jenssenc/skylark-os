@@ -4,7 +4,7 @@ import { sqltag as sql } from "@prisma/client/runtime/library";
 import { z } from "zod";
 import { postgresUtc } from "./postgres-utc";
 import { requestFingerprint as hash } from "./postgres-idempotency";
-import { type CycleActor, CycleAccess, cyclePermit } from "./recurring-rental-access";
+import { type CycleActor, CycleAccess, cyclePermit, cycleAllowed } from "./recurring-rental-access";
 import { cycleId, cycleHash, cycleOperation, cycleRescheduleProposal, cycleInputs } from "./recurring-rental-validation";
 import { CYCLE_BILL, CYCLE_CONTACT, CYCLE_MANAGE, CYCLE_RECONCILE, type RentalCycleSummary, type RentalCycleVersion,
   type RentalCyclePlan, type RentalCycleReceipt, type RentalCycleOriginal, type RentalCycleRejection, type RentalCycleStatus } from "./recurring-rental";
@@ -14,6 +14,7 @@ import { originalCycleRenewal } from "./postgres-recurring-renewal";
 import { cycleReschedules, refusedRescheduleSource } from "./postgres-recurring-reschedule";
 import { cycleBillProjection, readCycleIssues } from "./postgres-recurring-bill-adjustments";
 import { EnterpriseOrderReaderService } from "./postgres-enterprise-orders";
+import { cycleTerminations } from "./postgres-recurring-termination";
 
 export interface AgreementRow {
   id: string; revision: number; status: RentalCycleStatus; customerId: string; locationId: string; quoteId: string;
@@ -124,7 +125,9 @@ export function checkCycleDraft(actor:Pick<CycleActor,"tenantId"|"workspaceId">,
     || hash(draft)!==hash({state:"committed",action:"draft",agreementId:row.id,revision:1,operationId:draft.operationId,
       planHash:row.planHash,occurredAt:row.createdAt.toISOString()})) throw cycleConflict();
 }
-const receiptSchema = z.object({ action: z.enum(["draft","withdraw","confirm","issue","allocate","renew","contact","correct","reschedule_prepare","reschedule"]), operationId: cycleOperation,
+const receiptSchema = z.object({ action: z.enum(["draft","withdraw","confirm","issue","allocate","renew","contact","correct","reschedule_prepare","reschedule",
+  "termination_notice","termination_withdraw","termination_record"]), operationId: cycleOperation,
+  noticeRevision:z.number().int().min(3).optional(),sourceHash:cycleHash.optional(),
   changeId:cycleId.optional(),proposalId:cycleRescheduleProposal.optional(),
   state: z.literal("committed"), agreementId: cycleId, revision: z.number().int().positive(), planHash: cycleHash,
   occurredAt: z.string().datetime(), orderId: cycleId.optional(), sequence: z.number().int().positive().optional(),
@@ -132,7 +135,9 @@ const receiptSchema = z.object({ action: z.enum(["draft","withdraw","confirm","i
   extensionState:z.enum(["pending_payment","effective"]).optional() }).strict().refine(r=>r.action==="renew"
     ? !!r.extensionId && !!r.extensionState && !!r.orderId && !r.billId && !r.allocationId && !r.sequence
     : !r.extensionId && !r.extensionState).refine(r=>r.action==="correct" || r.action==="reschedule" ? !!r.changeId && !!r.orderId && !r.billId && !r.allocationId && !r.sequence : !r.changeId)
-    .refine(r=>r.action==="reschedule" || r.action==="reschedule_prepare" ? !!r.proposalId && !!r.orderId && !r.billId && !r.allocationId && !r.sequence : !r.proposalId);
+    .refine(r=>r.action==="reschedule" || r.action==="reschedule_prepare" ? !!r.proposalId && !!r.orderId && !r.billId && !r.allocationId && !r.sequence : !r.proposalId)
+    .refine(r=>r.action.startsWith("termination_") ? !!r.noticeRevision && !!r.orderId && !r.sequence && !r.billId && !r.allocationId
+      && (r.action==="termination_record" ? !!r.sourceHash : !r.sourceHash) : !r.noticeRevision && !r.sourceHash);
 const command = "recurring.agreement";
 const refusal = z.object({state:z.literal("rejected"),occurredAt:z.string().datetime(),observedRevision:z.number().int().positive(),
   basis:cycleHash,decisionHash:cycleHash}).strict();
@@ -140,13 +145,17 @@ const refusalSchema = z.discriminatedUnion("action",[
   refusal.extend({action:z.literal("confirm"),input:cycleInputs.confirm,reason:z.literal("supply_not_approved")}),
   refusal.extend({action:z.literal("contact"),input:cycleInputs.contact,reason:z.enum(["revision_changed","bill_settled","already_contacted"])}),
   refusal.extend({action:z.literal("reschedule_prepare"),input:cycleInputs.reschedulePrepare,reason:z.enum(["revision_changed","recheck_failed"])}),
-  refusal.extend({action:z.literal("reschedule"),input:cycleInputs.reschedule,reason:z.enum(["revision_changed","recheck_failed"])})
+  refusal.extend({action:z.literal("reschedule"),input:cycleInputs.reschedule,reason:z.enum(["revision_changed","recheck_failed"])}),
+  refusal.extend({action:z.literal("termination_notice"),input:cycleInputs.terminationNotice,reason:z.enum(["revision_changed","recheck_failed"])}),
+  refusal.extend({action:z.literal("termination_withdraw"),input:cycleInputs.terminationWithdraw,reason:z.enum(["revision_changed","recheck_failed"])}),
+  refusal.extend({action:z.literal("termination_record"),input:cycleInputs.terminationRecord,reason:z.enum(["revision_changed","recheck_failed"])})
 ]);
 type Decision = z.output<typeof refusalSchema>;
 type Refused = { [K in Decision["action"]]: Pick<Extract<Decision,{action:K}>,"action"|"input"|"reason"> }[Decision["action"]];
 export function cycleRejected(receipt:RentalCycleRejection) {
   return new ConflictException({...receipt,message:receipt.action==="confirm" ? "本次确认未通过原供给审核，请核对原协议" :
     receipt.action==="contact" ? "账单版本、结清或跟进状态已变化，本次未登记沟通" :
+    receipt.action.startsWith("termination_") ? "终止通知、协议版本或原交回依据已变化，请查本次原号和当前原单" :
     receipt.reason==="revision_changed" ? "协议修订已变化，本次未办理改期，请重新读取" : "改期复核未通过，请核对提案、有效期及原订单"});
 }
 export class CycleStore {
@@ -212,6 +221,13 @@ export class CycleStore {
       if (!issued || issued.issuedAt>at) return;
       const bill=cycleBillProjection(issued,history.reschedules.at(-1),input.revision===row.revision);
       if (bill.stopped || bill.dueAt>=at || contactKey(row.orderId,bill)!==refusal.input.reminderId) return;
+    } else if (refusal.action==="termination_notice" || refusal.action==="termination_withdraw" || refusal.action==="termination_record") {
+      if (refusal.action==="termination_record") {
+        cyclePermit(actor,CYCLE_MANAGE);
+        if (!cycleAllowed(actor,"rental-os:finance:view")) throw new ForbiddenException("终止复核须具备原单财务读权");
+      } else if (!actor.client || actor.userId!==row.customerId) throw new ForbiddenException("终止通知仅供本人核对");
+      if (row.status!=="active" || !row.orderId || !await this.orderBound(tx,actor,row)
+        || (input.revision<revision)!==(refusal.reason==="revision_changed")) return;
     } else {
       if (refusal.action==="reschedule_prepare") cyclePermit(actor,CYCLE_MANAGE);
       else if (!actor.client || actor.userId!==row.customerId) throw new ForbiddenException("改期确认仅供本人核对");
@@ -244,6 +260,12 @@ export class CycleStore {
     if (saved.action==="confirm") return {...data,action:saved.action,reason:saved.reason};
     if (saved.action==="contact") return {...data,action:saved.action,reason:saved.reason,billId:saved.input.billId};
     if (!row.orderId) return;
+    if (saved.action==="termination_notice")
+      return {...data,action:saved.action,reason:saved.reason,orderId:row.orderId};
+    if (saved.action==="termination_withdraw") return {...data,action:saved.action,reason:saved.reason,orderId:row.orderId,
+      noticeRevision:saved.input.noticeRevision};
+    if (saved.action==="termination_record") return {...data,action:saved.action,reason:saved.reason,orderId:row.orderId,
+      noticeRevision:saved.input.noticeRevision,sourceHash:saved.input.sourceHash};
     const bound={...data,orderId:row.orderId,sourceHash:saved.input.sourceHash,reason:saved.reason};
     return saved.action==="reschedule_prepare" ? {...bound,action:saved.action,quoteId:saved.input.quoteId}
       : {...bound,action:saved.action,proposalId:saved.input.proposalId};
@@ -294,11 +316,14 @@ export class CycleStore {
     if (!verified || verified.operationId !== operationId || verified.agreementId !== record.agreementId || verified.action !== record.action
       || verified.revision !== record.revision || verified.occurredAt !== record.occurredAt.toISOString()
       || (verified.orderId ?? null) !== record.orderId) return unknown();
-    if (verified.action === "confirm" || verified.action === "renew" || verified.action === "reschedule") {
+    if (verified.action === "confirm" || verified.action === "renew" || verified.action === "reschedule"
+      || verified.action==="termination_notice" || verified.action==="termination_withdraw") {
       if (!actor.client) throw new ForbiddenException("客户确认结果仅供本人核对");
     } else cyclePermit(actor, verified.action === "issue" ? CYCLE_BILL : verified.action === "allocate" || verified.action==="correct" ? CYCLE_RECONCILE
       : verified.action === "contact" ? CYCLE_CONTACT : CYCLE_MANAGE);
     if (verified.action==="correct") cyclePermit(actor,CYCLE_BILL);
+    if (verified.action==="termination_record" && !cycleAllowed(actor,"rental-os:finance:view"))
+      throw new ForbiddenException("终止复核须具备原单财务读权");
     let row: AgreementRow;
     try { row = await this.get(tx,actor,verified.agreementId); }
     catch (error) {
@@ -331,6 +356,11 @@ export class CycleStore {
               && change.proposalId===verified.proposalId))) return unknown();
           // 旧收据没有报价字段。只从其修订里的提案补回，保持原幂等账字节不变。
           return {...verified,quoteId:proposal.preview.quoteId,sourceHash:proposal.preview.sourceHash};
+        } catch (error) { if (error instanceof ConflictException) return unknown(); throw error; }
+      } else if (verified.action==="termination_notice" || verified.action==="termination_withdraw" || verified.action==="termination_record") {
+        try {
+          const history=await cycleTerminations(tx,actor,row,verified.revision);
+          return hash(history.receipts.get(verified.revision))===hash(verified) ? verified : unknown();
         } catch (error) { if (error instanceof ConflictException) return unknown(); throw error; }
       } else if (verified.action !== "confirm") {
         // 只核到本次修订。之后的退款、冲正或下一期出账不改写这次办理的原结果。

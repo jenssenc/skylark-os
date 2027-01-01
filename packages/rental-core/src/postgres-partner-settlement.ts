@@ -21,6 +21,8 @@ import { sumMoney } from "./money";
 import { partnerPaymentAllocations, partnerPaymentPosition, paymentState } from "./partner-payments";
 import type { PartnerHandover, PartnerInput, PartnerPreview, PartnerReceipt, PartnerSettlementLine } from "./partner-assets";
 import { invalidPartner, partnerConflict, partnerReturnLocation, type partnerHistory, type PartnerActor, type PartnerRecord } from "./postgres-partner-storage";
+import { partnerClaimBooks, verifyPartnerClaimReferences } from "./postgres-insurance-claim-partner-references";
+import { partnerClaimResolutions } from "./partner-claim-reference";
 
 type Facts = Awaited<ReturnType<typeof accountingSources>>;
 type Sources = PartnerSettlementLine["sources"];
@@ -698,10 +700,19 @@ export async function partnerSettle<Tx extends RentalCoreFactTransaction>(tx: Tx
     bill.paymentStatus = paymentState(total, null);
     return;
   }
-  await partnerBases(tx, accounting, actor, record, now);
+  const basis = await partnerBases(tx, accounting, actor, record, now);
   if (input.action === "dispute" || input.action === "resolve") {
     const line = bill.lines.find(row => row.id === input.lineId);
     if (!line || line.disputed === (input.action === "dispute")) throw partnerConflict();
+    if (input.action === "resolve") {
+      const previous = partnerClaimResolutions(history.timeline)
+        .filter(resolution => resolution.lineId === line.id).at(-1)?.references ?? [];
+      const references = input.claimReferences ?? previous;
+      const removed = previous.filter(ref => !references.some(next => next.orderId === ref.orderId && next.caseId === ref.caseId));
+      if (removed.length) await partnerClaimBooks(tx, actor, removed);
+      if (references.length)
+        await verifyPartnerClaimReferences(tx, accounting, actor, record, bill, line, references, history, basis.all, now);
+    }
     line.disputed = input.action === "dispute";
     return;
   }

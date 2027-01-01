@@ -8,6 +8,7 @@ import { CLAIM_SUBMIT, CLAIM_VERIFY, CLAIM_VIEW, assetProfileId } from "@rental-
 import type { RentalInsuranceList } from "@rental-os/rental-core/clients/staff";
 import { InsuranceClaimCaseEditor, type InsuranceCaseEdit } from "./InsuranceClaimCaseEditor";
 import { InsuranceClaimCaseFacts, InsuranceClaimPaymentFacts, insuranceCaseTime } from "./InsuranceClaimCaseFacts";
+import { InsuranceClaimFundSources } from "./InsuranceClaimFundSources";
 import { insuranceCaseActions, useInsuranceClaimCaseText } from "./insurance-claim-case-messages";
 import { rentalOrderSessionIdentity, useRentalOrderContext } from "./page-context";
 import { useInsuranceClaimCase, type InsuranceClaimCaseProps } from "./useInsuranceClaimCase";
@@ -84,6 +85,8 @@ function CasePanel(props: InsuranceClaimCaseProps) {
         && <Alert type="info" title={t("本页未提供真实保单，请继续核对其他页或原保险办理。")} />}
       {view && <>
         <InsuranceClaimCaseFacts value={view} orderCurrency={props.orderCurrency} />
+        {view.reconciliation && <InsuranceClaimFundSources value={view} disabled={locked}
+          assertCurrent={() => work.assertView(view)} />}
         {view.pending && <Alert type="warning" title={t("原申请已登记，保险人结果待核。")}
           description={t(insuranceCaseActions[view.pending.action]) + " · " + view.pending.requestId} />}
         <Space wrap>

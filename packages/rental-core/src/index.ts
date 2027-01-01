@@ -16,6 +16,8 @@ export * from "./preventive-execution";
 export * from "./preventive-materials";
 export * from "./transport-dispatch";
 export * from "./transport-dispatch-costs";
+export * from "./transport-dispatch-notifications";
+export * from "./transport-dispatch-appointment";
 export * from "./inspection-claims";
 export * from "./inspection-claim-materials";
 export * from "./rental-insurance";

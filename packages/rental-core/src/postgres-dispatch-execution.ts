@@ -3,7 +3,7 @@ import { ConflictException, ForbiddenException } from "@nestjs/common";
 import { isDeepStrictEqual } from "node:util";
 import { assessDispatch, holdDispatchSources } from "./postgres-dispatch-admission";
 import { collectionSignature, verifyDispatchHandover, type HandoverCheck } from "./postgres-dispatch-handover";
-import { checkUndeliveredStock } from "./postgres-dispatch-inventory";
+import { prepareUndeliveredStock } from "./postgres-dispatch-inventory";
 import { collectionBasis, dispatchMetadata, dispatchOrders, localDispatchOrigin, type DispatchOrder } from "./postgres-dispatch-source";
 import { backhaulIncident, dispatchClock, dispatchHandovers, dispatchIncident, routeConflict, type StoredRoute } from "./postgres-dispatch-storage";
 import type { DispatchActor, DispatchServices, DispatchTx } from "./transport-dispatch-access";
@@ -137,13 +137,16 @@ async function reportIncident(tx: DispatchTx, actor: DispatchActor, route: Store
   await verifyDispatchCustody(tx, actor, route, manifest, affected);
 }
 
-async function warehouse(tx: DispatchTx, actor: DispatchActor, route: StoredRoute, manifest: Manifest,
+async function warehouse(tx: DispatchTx, actor: DispatchActor, services: DispatchServices, route: StoredRoute, manifest: Manifest,
   command: Extract<DispatchExecution, { action: "warehouse" }> | DispatchIntake) {
   if (route.state !== "returning") throw routeConflict();
   let affected: ReadonlyMap<string, number> | undefined;
+  let applyStock: (() => Promise<void>) | undefined;
+  let returnIncidentRevision: number | undefined;
   if (command.action === "receive_return") {
     if (!dispatchBackhaul(route)) throw routeConflict();
     const incident = await backhaulIncident(tx, actor, route);
+    returnIncidentRevision = incident.expectedRevision + 1;
     const cargo = dispatchReturnCargo(route, manifest, incident);
     affected = cargo.affected;
     const returningGoods = route.command.action === "backhaul" ? route.command.goods : route.execution?.preview.goods;
@@ -151,11 +154,12 @@ async function warehouse(tx: DispatchTx, actor: DispatchActor, route: StoredRout
     requireDispatchGoods(returningGoods, cargo.goods, true);
     requireDispatchGoods(command.goods, cargo.goods, true);
     await verifyDispatchCustody(tx, actor, route, manifest);
-    await checkUndeliveredStock(tx, actor, route.plan.locationId, incident, cargo.undelivered, command.occurredAt);
+    applyStock = await prepareUndeliveredStock(tx, actor, services, route, incident, cargo.undelivered, command);
   } else if (dispatchBackhaul(route) || route.stop !== manifest.length + 1) throw routeConflict();
   const handovers = await dispatchHandovers(tx, actor, route);
-  return verifyDispatchHandover(tx, actor, "return", route.plan.locationId,
+  const receipts = await verifyDispatchHandover(tx, actor, "return", route.plan.locationId,
     dispatchWarehouseChecks(route, manifest, command, handovers, affected));
+  return { receipts, applyStock, returnIncidentRevision };
 }
 
 /** 写入和费用回读共用逐站原键及同一实收窗口，部分归还不能借另一趟或另一批的收据归集。 */
@@ -179,7 +183,7 @@ export function dispatchWarehouseChecks(route: StoredRoute, manifest: Manifest,
 }
 
 export async function prepareDispatchExecution(tx: DispatchTx, actor: DispatchActor, services: DispatchServices,
-  current: StoredRoute, command: DispatchExecution | DispatchIntake): Promise<StoredRoute> {
+  current: StoredRoute, command: DispatchExecution | DispatchIntake): Promise<{ route: StoredRoute; applyStock?: () => Promise<void> }> {
   if (command.action === "receive_return") {
     if (dispatchRouteResources(current).driverId === actor.userId || !actor.allowed("rental-os:order:return") && !actor.allowed("rental-os:order:operate"))
       throw new ForbiddenException("中止运输须由有原归还权限的其他收货人独立清点接收");
@@ -192,6 +196,7 @@ export async function prepareDispatchExecution(tx: DispatchTx, actor: DispatchAc
   const manifest = loadDispatchManifest(current);
   const next: StoredRoute = { ...current, revision: expectedRevision + 1, recordedBy: actor.userId,
     command, operationId, recordedAt, occurredAt, originReceipts: [] };
+  let applyStock: (() => Promise<void>) | undefined;
   switch (command.action) {
     case "depart":
       await depart(tx, actor, services, current, command, manifest);
@@ -217,9 +222,15 @@ export async function prepareDispatchExecution(tx: DispatchTx, actor: DispatchAc
       break;
     }
     case "warehouse":
-      next.originReceipts = await warehouse(tx, actor, current, manifest, command);
-      next.state = "completed";
+    case "receive_return": {
+      const prepared = await warehouse(tx, actor, services, current, manifest, command);
+      next.originReceipts = prepared.receipts;
+      applyStock = prepared.applyStock;
+      // 旧退回安排可能尚未冻结起因修订，本次接收只绑定刚核实的原异常，供库存和费用继续追原件。
+      if (prepared.returnIncidentRevision !== undefined) next.returnIncidentRevision = prepared.returnIncidentRevision;
+      next.state = command.action === "warehouse" || current.stop > manifest.length ? "completed" : "cancelled";
       break;
+    }
     case "incident":
       await reportIncident(tx, actor, current, manifest, command);
       if (dispatchBackhaul(current)) next.returnIncidentRevision = current.returnIncidentRevision
@@ -234,10 +245,6 @@ export async function prepareDispatchExecution(tx: DispatchTx, actor: DispatchAc
         (await dispatchIncident(tx, actor, current, next.returnIncidentRevision)).command).goods, true);
       next.state = "returning";
       break;
-    case "receive_return":
-      next.originReceipts = await warehouse(tx, actor, current, manifest, command);
-      next.state = current.stop > manifest.length ? "completed" : "cancelled";
-      break;
   }
-  return next;
+  return { route: next, applyStock };
 }

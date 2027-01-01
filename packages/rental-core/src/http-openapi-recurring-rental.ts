@@ -105,17 +105,40 @@ const issuedAdjustments=arrayOf(obj({billId:id,sequence,issuedRevision:version.r
 const previewSchema=obj({...reschedulePreview,issuedAdjustments},Object.keys(reschedulePreview));
 const reschedule=obj({...reschedulePreview,issuedAdjustments,changeId:id,proposalId,appliedAt:at,appliedRevision:version.revision},
   [...Object.keys(reschedulePreview),"changeId","proposalId","appliedAt","appliedRevision"]);
-const receipt=obj({...version,operationId,state:values("committed"),action:values("draft","withdraw","confirm","issue","allocate","renew","contact","correct","reschedule_prepare","reschedule"),changeId:id,proposalId,
+const receipt=obj({...version,operationId,state:values("committed"),action:values("draft","withdraw","confirm","issue","allocate","renew","contact","correct","reschedule_prepare","reschedule",
+  "termination_notice","termination_withdraw","termination_record"),changeId:id,proposalId,noticeRevision:{...positive,minimum:3},
   quoteId:id,sourceHash:planHash,extensionId:id,extensionState:values("pending_payment","effective"),
   occurredAt:at,orderId:id,sequence,billId:id,allocationId:id},[...Object.keys(version),"operationId","state","action","occurredAt"]);
 const command={...version,operationId}, yes={...bool,enum:[true]};
 const refused={...command,state:values("rejected"),occurredAt:at,observedRevision:version.revision,retryable:{...bool,enum:[false]}};
+const noticeRevision={...positive,minimum:3};
+const terminationNotice=obj({revision:noticeRevision,notifiedAt:at,requestedReturnAt:at,reason:text,
+  withdrawn:obj({revision:noticeRevision,recordedAt:at,reason:text}),
+  recorded:obj({revision:noticeRevision,recordedAt:at,returnRecordedAt:at,sourceHash:planHash})},
+  ["revision","notifiedAt","requestedReturnAt","reason"]);
+const enterpriseDebt:SchemaObject={oneOf:[
+  obj({status:values("not_applicable"),settlement:values("per_order")},["status"]),
+  obj({status:values("unverified"),settlement:values("credit")},["status"]),
+  obj({status:values("verified"),settlement:values("credit"),receivable:amount,reserved:amount,
+    settlementRecorded:bool,basisVersion:planHash})]};
+const terminationReviewFields={...version,orderId:id,currency:text,observedAt:at,sourceHash:planHash,basisVersion:planHash,
+  terms:text,mode:values("return"),buyout:values("not_configured"),orderStatus:text,scheduledEndAt:at,
+  notice:terminationNotice,noticeTiming:{...values("before_return","after_return"),nullable:true},
+  returnRecordedAt:{...at,nullable:true},remainingQuantity:{...count,nullable:true},
+  handovers:progress.properties!.handovers,usage:progress.properties!.usage,
+  periods:arrayOf(obj({sequence,startAt:at,endAt:at,phase:values("future","current","elapsed"),termination,billId:id},
+    ["sequence","startAt","endAt","phase"])),
+  financial:obj({settlement,charges:arrayOf(obj({code:text,type:text,amount:delta,recordedAt:at},["code","type","amount"])),
+    enterpriseReceivable:bool,enterpriseDebt,contractCharge:values("manual_review")},["settlement","charges","contractCharge"]),canRecord:bool};
 export const CYCLE_SCHEMAS: Record<string,SchemaObject> = {
   CycleTerms:terms,CyclePlan:plan,CycleReceipt:receipt,CycleOriginal:{oneOf:[receipt,
     obj({...refused,action:values("confirm"),reason:values("supply_not_approved")}),
     obj({...refused,action:values("contact"),reason:values("revision_changed","bill_settled","already_contacted"),billId:id}),
     obj({...refused,action:values("reschedule_prepare"),reason:values("revision_changed","recheck_failed"),orderId:id,quoteId:id,sourceHash:planHash}),
     obj({...refused,action:values("reschedule"),reason:values("revision_changed","recheck_failed"),orderId:id,proposalId,sourceHash:planHash}),
+    obj({...refused,action:values("termination_notice"),reason:values("revision_changed","recheck_failed"),orderId:id}),
+    obj({...refused,action:values("termination_withdraw"),reason:values("revision_changed","recheck_failed"),orderId:id,noticeRevision}),
+    obj({...refused,action:values("termination_record"),reason:values("revision_changed","recheck_failed"),orderId:id,noticeRevision,sourceHash:planHash}),
     obj({state:values("unknown"),operationId,retryable:{...bool,enum:[false]}})]},
   CycleList:obj({page:{...positive,maximum:100000},pageSize:{...positive,maximum:100},locationId:id,status},[]),
   CycleBills:obj(billQuery,[]),CycleStaffBills:obj({...billQuery,customerId:id},[]),
@@ -126,6 +149,7 @@ export const CYCLE_SCHEMAS: Record<string,SchemaObject> = {
   CycleBillPage:obj({observedAt:at,items:arrayOf(obj({...billItem,termination,issuedRevision:version.revision,issuedAmount:amount,corporateApplied:amount,excess:amount,review,contactReminderId:planHash},Object.keys(billItem))),next:cursor},["observedAt","items"]),
   CyclePage:obj({items:arrayOf(obj({...head,orderId:id},Object.keys(head))),total:count,page:positive,pageSize:positive}),
   CycleDetail:obj({...head,orderId:id,confirmedAt:at,plan,observedAt:at,orderStatus:text,bills:arrayOf(bill),nextIssue:sequence,renewals:arrayOf(renewal),
+    termination:obj({notices:arrayOf(terminationNotice)}),
     reschedules:arrayOf(reschedule),rescheduleProposal:obj({proposalId,preparedRevision:version.revision,preparedAt:at,reason:text,preview:previewSchema}),
     review,progress,settlement,contacts:arrayOf(contact),reminders:arrayOf(reminder),
     correction:obj({...correction,revision:version.revision,recordedAt:at}),
@@ -140,6 +164,12 @@ export const CYCLE_SCHEMAS: Record<string,SchemaObject> = {
   CycleConfirm:obj({...command,acceptTerms:yes,acceptWholePeriod:yes,acceptEnterprisePayer:yes},[...Object.keys(command),"acceptTerms"]),
   CycleRenewalQuery:obj(renewalQuery),CycleRenewalPreview:obj(renewalPreview),
   CycleRescheduleQuery:obj(rescheduleQuery),CycleReschedulePreview:previewSchema,
+  CycleTerminationQuery:obj(version),
+  CycleTerminationNotice:obj({...command,requestedReturnAt:at,reason:{...text,minLength:1,maxLength:500},acceptTerms:yes}),
+  CycleTerminationWithdraw:obj({...command,noticeRevision,reason:{...text,minLength:1,maxLength:500}}),
+  CycleTerminationRecord:obj({...command,noticeRevision,sourceHash:planHash,confirmContractReview:yes,acknowledgeOutstanding:yes}),
+  CycleTerminationReview:obj(terminationReviewFields,Object.keys(terminationReviewFields).filter(key=>
+    !["notice","usage","financial"].includes(key))),
   CycleReschedulePrepare:obj({...rescheduleQuery,operationId,sourceHash:planHash,reason:{...text,minLength:1,maxLength:500},operatorConfirmed:yes}),
   CycleReschedule:obj({...command,proposalId,sourceHash:planHash,acceptTerms:yes,acceptWholePeriod:yes,acceptEnterprisePayer:yes},
     [...Object.keys(command),"proposalId","sourceHash","acceptTerms"]),
@@ -172,6 +202,10 @@ export const CYCLE_OPERATIONS: ContractOperation[] = [
   endpoint(true,"renewal","Renewal","本人复核原单下一段有限租期及应补金额，不占货","RenewalQuery","RenewalPreview"),
   endpoint(true,"renew","Renew","按已确认试算提交原续租申请，待补款不延长租期","Renew"),
   endpoint(true,"reschedule","Reschedule","本人确认经办原报价方案，同事务核库存并改期，不派发补退款","Reschedule"),
+  endpoint(true,"termination-notice","TerminationNotice","本人提交普通提前终止通知，实际交回与收退款沿原单办理","TerminationNotice"),
+  endpoint(true,"termination-withdraw","TerminationWithdraw","本人撤回未登记交回复核的通知，保留原通知及实物历史","TerminationWithdraw"),
+  endpoint(false,"termination-review","TerminationReview","复核原合同、实际交回及财务待办，只读当前受权原件","TerminationQuery","TerminationReview"),
+  endpoint(false,"termination-record","TerminationRecord","登记已证实的提前交回与合同复核，原待收待退逐项保留","TerminationRecord"),
   endpoint(false,"reschedule-preview","ReschedulePreview","按未使用原报价核原单可改排期，确认时重新核库存","RescheduleQuery","ReschedulePreview"),
   endpoint(false,"reschedule-prepare","ReschedulePrepare","经办确认改期方案，保留原号并等待原客户本人确认","ReschedulePrepare"),
   endpoint(false,"preview","Preview","按原报价试算，不占货或产生应收","Terms","Plan"),

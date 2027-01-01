@@ -5,6 +5,10 @@ import { dispatchPermission } from "./http-dispatch-policy";
 import { DISPATCH_EXTERNAL_SCHEMAS, dispatchExternalCapability } from "./http-openapi-dispatch-external";
 import { DISPATCH_RELIEF_SCHEMAS } from "./http-openapi-dispatch-relief";
 import { DISPATCH_COST_OPERATIONS, DISPATCH_COST_SCHEMAS } from "./http-openapi-dispatch-costs";
+import { DISPATCH_APPOINTMENT_OPERATIONS, DISPATCH_APPOINTMENT_SCHEMAS } from "./http-openapi-dispatch-appointment";
+import { DISPATCH_NOTIFICATION_OPERATIONS, DISPATCH_NOTIFICATION_SCHEMAS } from "./http-openapi-dispatch-notifications";
+import { DISPATCH_NOTIFICATION_DELIVERY } from "./transport-dispatch-notifications";
+import { DISPATCH_FOLLOW_UP_STATES } from "./transport-dispatch-follow-up";
 import { DISPATCH_EXCEPTIONS, DISPATCH_PENDING_PAGE, DISPATCH_STATES, dispatchCommand } from "./transport-dispatch";
 
 const obj = (fields: Record<string, SchemaObject>, required = Object.keys(fields)) => objectOf(fields, required, false);
@@ -58,16 +62,30 @@ const warehouse = { ...event, action: values("warehouse"), reference: { ...bound
 const returns = list(obj({ stop: positive, reference: bounded(191) }), 100);
 const incident = { kind: values(...DISPATCH_EXCEPTIONS), reference: bounded(191), custody: bounded(500), contactAttempt: nullable(bounded(500)) };
 const extraEvidence = { positionReference: bounded(191), affected: list(check, 1000, 1) };
+const routeIncident = obj({ ...incident, ...extraEvidence, revision: positive,
+  stockSourceDocumentNo: { ...bounded(100), description: "获权调度人可核的未交付数量件原库存来源单号，关联该异常的原修订" }
+}, Object.keys(incident));
 const returnLoad = { reference: bounded(191), goods: { ...list(check, 1000),
   description: "逐项填写实际退回数量。已报缺件或丢失的数量单独沿原异常核对，受损实物计入清单。" } };
 const routeDetail = { ...routeFields, planRevision: positive, occurredAt: time, plan: ref("DispatchPlan"),
   preview: ref("DispatchPreview"), originReceipts: arrayOf(text), action: values(...routeActions) };
+const followUpState = values(...DISPATCH_FOLLOW_UP_STATES);
 export const DISPATCH_SCHEMAS: Record<string, SchemaObject> = {
   ...DISPATCH_EXTERNAL_SCHEMAS,
   ...DISPATCH_RELIEF_SCHEMAS,
   ...DISPATCH_COST_SCHEMAS,
-  DispatchPersonalProgress: obj({ orderId: id, stops: list(obj({ direction, plannedAt: time,
-    status: values("scheduled", "travelling", "arrived", "in_transit", "completed", "follow_up") }), 2) }),
+  ...DISPATCH_APPOINTMENT_SCHEMAS,
+  ...DISPATCH_NOTIFICATION_SCHEMAS,
+  DispatchPersonalAppointment: obj({ state: values("available", "unverified"), selection: values("current", "original"),
+    changeId: nullable(id), changedAt: nullable(time), addressChanged: nullable(bool),
+    windows: arrayOf(obj({ occurrenceId: text, serviceId: id, name: text, quantity: positive,
+      scheduledStartAt: time, scheduledEndAt: time })), reasons: arrayOf(text) }),
+  DispatchPersonalProgress: obj({ orderId: id, stops: list(obj({ direction,
+    plannedAt: { ...time, description: "本站已确认安排的计划到场时点。接管后采用该次安排，已办站保留当次交接依据；无接管原件沿初始派单。" },
+    status: values("scheduled", "travelling", "arrived", "in_transit", "completed", "follow_up") }), 2),
+    appointment: { ...ref("DispatchPersonalAppointment"),
+      description: "本人原预约和已生效更正独立于排车读取。original 为所选更正的当时原件，运输 stops 始终投影当前路线进度。" }
+  }, ["orderId", "stops"]),
   DispatchCapabilities: obj({ locationId: id, observedAt: time,
     carrier: dispatchExternalCapability("original_shipments"), routing: dispatchExternalCapability("manual_schedule") }),
   DispatchSource: source,
@@ -85,6 +103,32 @@ export const DISPATCH_SCHEMAS: Record<string, SchemaObject> = {
       "capacityId", "capacityRevision", "plannedStartAt", "plannedEndAt"]), 50), nextAfter: nullable(routeId) }),
   DispatchRouteKey: obj({ routeId, revision: { ...positive,
     description: "调度员按管理范围核对历史修订，司机仅可查看当前获派计划内的修订。" } }, ["routeId"]),
+  DispatchFollowUpQuery: obj({ routeId, revision: positive, incidentRevision: { ...positive,
+    description: "同一派单内明确的原异常修订，后续救援或返仓不能替换该原件。" },
+    stop: { ...positive, maximum: 100 }, notificationId: { ...id,
+      description: "可选的已持有原通知号，只核同一原订单，草稿沿原独立权限入口。" } },
+    ["routeId", "incidentRevision", "stop"]),
+  DispatchFollowUpInspection: obj({ inspectionId: id, revision: positive, stage: values("pickup", "return"), locationId: id,
+    role: { ...values("baseline", "handover"), description: "baseline 早于异常或同刻，不能代替本次异常的事后检查。" },
+    items: list(obj({ sourceAllocationId: id, allocationId: id, itemGroupId: id, assetId: nullable(id), quantity: positive }), 1000) }),
+  DispatchFollowUpView: obj({ routeId, revision: positive, planRevision: positive, state, observedAt: time,
+    incident: obj({ ...incident, ...extraEvidence, revision: positive, operationId, occurredAt: time, stop: positive },
+      [...Object.keys(incident), "revision", "operationId", "occurredAt", "stop"]),
+    stop: { ...positive, maximum: 100 }, source: local, locationId: id, items: list(obj({ ...item, sourceQuantity: positive }), 1000),
+    inspection: obj({ state: { ...followUpState, description: "仅核到异常前或同刻的原基线时保留 pending，事后检查沿原订单核对。" }, canRecord: { ...bool,
+      description: "仅代表当前原订单检查动作权限，实际办理阶段与资格仍由原订单逐次核定。" },
+      references: list(ref("DispatchFollowUpInspection"), 1), reasons: arrayOf(text) }),
+    claims: obj({ state: followUpState, sourceVersion: nullable(hash),
+      references: arrayOf(obj({ inspectionId: id, exceptionIndex: number, allocationId: id, quantity: positive,
+        caseId: nullable(id), caseRevision: nullable(positive), caseState: nullable(values("open", "closed")), canRegister: bool })),
+      reasons: arrayOf(text) }),
+    notifications: obj({ scope: values("order"), state: followUpState, canRead: bool, canSend: bool,
+      incidentDelivery: { ...values(...DISPATCH_NOTIFICATION_DELIVERY), description: "只沿本次异常、派单修订、站点及原单的正式关联投影。历史同单通知继续 unverified，送达只核原渠道回执。" },
+      reference: ref("DispatchNotificationReference"),
+      original: nullable(obj({ id, eventCode: text, channel: values("sms", "app_push", "wechat", "email"),
+        status: values("queued", "sent", "delivery_pending", "delivered", "delivery_failed", "failed", "delivery_uncertain", "simulated", "simulation_failed"),
+        createdAt: time })), reasons: arrayOf(text) },
+      ["scope", "state", "canRead", "canSend", "incidentDelivery", "original", "reasons"]) }),
   DispatchAssessment: obj({ expectedRevision: number, plan: ref("DispatchPlan") }),
   DispatchAssignment: obj({ ...command, action: values("assign"), plan: ref("DispatchPlan"), planHash: hash }),
   DispatchDecision: obj({ ...event, action: values("accept", "decline") }),
@@ -97,7 +141,10 @@ export const DISPATCH_SCHEMAS: Record<string, SchemaObject> = {
     obj({ ...event, action: values("incident"), ...incident, ...extraEvidence }, [...Object.keys(event), "action", ...Object.keys(incident)]),
     obj({ ...event, action: values("backhaul"), ...returnLoad })
   ] },
-  DispatchIntake: obj({ ...event, action: values("receive_return"), ...returnLoad, returns }),
+  DispatchIntake: obj({ ...event, action: values("receive_return"), ...returnLoad, returns,
+    stockDispositions: { ...list(obj({ allocationId: id, quantity: positive, action: values("loss", "repair"),
+      reference: bounded(191) }), 1000, 1), description: "有库存管理权的独立收货人逐原异常分配核对实际份额。loss 用于未交付数量件或耗材的已证损失，repair 仅用于实际退回的损坏数量件并沿原处置和工单隔离。耗材不进入维修。与路线同事务入原库存账，保留客户原预占；省略沿旧原件核对。" }
+  }, [...Object.keys(event), "action", ...Object.keys(returnLoad), "returns"]),
   DispatchCancellation: obj({ ...event, action: values("cancel") }),
   DispatchPlan: obj({ routeId, locationId: id, driverId: id, driverRevision: positive, capacityId: id, capacityRevision: positive,
     startsAt: time, loadingMinutes: positive, stops: list(stop, 100, 1), returnMinutes: positive, unloadingMinutes: positive,
@@ -109,9 +156,9 @@ export const DISPATCH_SCHEMAS: Record<string, SchemaObject> = {
       items: list(obj({ ...item, sourceQuantity: positive }), 1000, 1) },
       ["orderId", "orderStatus", "appointmentHash", "windowStart", "windowEnd", "items"]), 100, 1)
   }, ["planHash", "timeZone", "startsAt", "endsAt", "peak", "legs"]),
-  DispatchRouteDetail: obj({ ...routeDetail, reason: bounded(500), incident: { ...obj({ ...incident, ...extraEvidence,
-    stockSourceDocumentNo: { ...bounded(100), description: "获权调度人可核的未交付数量件原库存来源单号，关联本次异常修订" }
-  }, Object.keys(incident)), description: "供获权调度人和现责任司机核对当前异常，救援取消或拒绝后仍沿原异常修订回读。" },
+  DispatchRouteDetail: obj({ ...routeDetail, reason: bounded(500),
+    incident: { ...routeIncident, description: "供获权调度人和现责任司机核对当前异常，救援取消或拒绝后仍沿原异常修订回读。" },
+    returnIncident: { ...routeIncident, description: "同趟退回起因的原异常及修订，返仓登记和随后故障分别保留原件。沿当前路线读权返回。" },
     returnLoad: { ...obj(returnLoad), description: "同趟原返仓登记清单，退回途中故障或救援后仍保留原凭证和逐项数量。" },
     execution: ref("DispatchReliefExecution"), relief: ref("DispatchReliefOffer") }, Object.keys(routeDetail)),
   DispatchOrigin: obj({ ...origin,
@@ -141,13 +188,17 @@ function endpoint(suffix: string, name: string, summary: string, response: strin
 }
 export const DISPATCH_OPERATIONS: ContractOperation[] = [
   ...DISPATCH_COST_OPERATIONS,
+  ...DISPATCH_APPOINTMENT_OPERATIONS,
+  ...DISPATCH_NOTIFICATION_OPERATIONS,
   endpoint("relief/preview", "ReliefPreview", "沿原故障和在途清单核定救援人车、原剩余站序或退回安排", "ReliefPreview", "ReliefAssessment"),
   endpoint("relief/assign", "AssignRelief", "按试排原依据安排救援，实物接管另由接收人确认", "Receipt", "ReliefAssignment"),
   endpoint("relief/accept", "AcceptRelief", "接收人核对原位置、在途物品和原安排后确认实际责任交接", "Receipt", "ReliefAcceptance"),
   endpoint("relief/cancel", "CancelRelief", "撤回尚未实物接管的原救援安排，原路线和在途责任继续核对", "Receipt", "ReliefCancellation"),
   endpoint("relief/decline", "DeclineRelief", "本次接收人拒绝原救援安排，保留原责任和待办", "Receipt", "ReliefDecline"),
   clientOperation("get", "/api/client/v1/orders/{orderId}/dispatch", "getClientDispatchProgress",
-    "读取本人订单各方向当前安排或最近结果。空列表表示尚无安排，正式交付、计租和库存沿原订单核对", { responseSchema: "DispatchPersonalProgress" }),
+    "读取本人订单的原配送预约、更正及各方向当前运输进度。尚未排车仍可核已生效更正", {
+      responseSchema: "DispatchPersonalProgress", parameters: [{ name: "appointmentChangeId", in: "query", schema: id,
+        description: "可选的本人原订单已生效更正号。指定时 appointment 回读当时原件，stops 保留当前运输进度。" }] }),
   endpoint("capabilities/{locationId}", "Capabilities", "读取获权地点实际承运、地图参加者状态及原人工办理方式", "Capabilities"),
   endpoint("carrier/query", "CarrierQuery", "查询获权原单已登记的唯一外部运输单，未知沿原号核对", "CarrierQueryResult", "CarrierQuery"),
   endpoint("carrier/callbacks/original", "CarrierCallbackOriginal", "按获权原订单及原回执号或供应方事件号核承运观察原件，未见记录保持未知", "CarrierCallbackResult", "CarrierCallbackLookup"),
@@ -162,6 +213,7 @@ export const DISPATCH_OPERATIONS: ContractOperation[] = [
   endpoint("cancel", "Cancel", "取消尚未出发的原排程", "Receipt", "Cancellation"),
   endpoint("routes", "Routes", "按地点、原单、人员或运力查询获权路线与当前分配", "Page", "List"),
   endpoint("route", "Route", "核对当前或指定修订的站序、原交接及载荷", "RouteDetail", "RouteKey"),
+  endpoint("follow-up", "FollowUp", "按原异常和原站核交接检查、普通案件及原订单通知入口；缺证保留待办，读取不执行办理", "FollowUpView", "FollowUpQuery"),
   endpoint("resources", "Resources", "按授权地点翻阅核定人员或运力的当前修订", "ResourcePage", "ResourceList"),
   endpoint("resource", "Resource", "核对人员资质、班次或运力原修订", "ResourceVersion", "ResourceKey"),
   endpoint("resources/record", "RecordResource", "核定或停用人员及运力排班", "Receipt", "ResourceCommand"),

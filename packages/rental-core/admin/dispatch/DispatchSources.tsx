@@ -1,4 +1,4 @@
-/** 只从订单原分配和已核的服务发生项选站。承运与调拨独立回读，不加入自营路线。 */
+/** 运输来源沿原分配和服务发生项读取、选站；主调度页可另行准备原单配送更正。承运与调拨独立回读。 */
 import { useState } from "react";
 import { corePageKey, resolveCorePageLocation } from "@rental-os/core-contracts";
 import { QueryState, useCorePageHost } from "@rental-os/platform-admin/core";
@@ -11,6 +11,7 @@ import { detailFulfillmentLabels, detailStatusLabels, SERVICE_EXECUTION_STATUS_L
 import { DispatchGoods, DispatchOrder, dispatchTime } from "./DispatchFacts";
 import { DispatchCarrierRecord } from "./DispatchExternalRecords";
 import { DispatchEventCosts } from "./DispatchCosts";
+import { DispatchAppointment } from "./DispatchAppointment";
 import { directionLabels, originLabels } from "./messages";
 import { type DispatchWork, useDispatchRead } from "./useDispatch";
 
@@ -35,9 +36,11 @@ function linkedSource(work: DispatchWork, params?: URLSearchParams) {
   if (parsed.success && parsed.data.kind !== "transfer") return parsed.data;
 }
 
-export function DispatchSources({ work, locationId, zone, choose, exclude = [], localOnly = false, params, routes }: {
+export function DispatchSources({ work, locationId, zone, choose, exclude = [], localOnly = false, params, routes,
+  allowAppointmentCorrection = false, appointmentTimeZone }: {
   work: DispatchWork; locationId: string; zone?: string; choose?(origin: LocalSource): void; exclude?: string[]; localOnly?: boolean;
   params?: URLSearchParams; routes?(orderId: string): void;
+  allowAppointmentCorrection?: boolean; appointmentTimeZone?: string;
 }) {
   const { t, locale } = useLocale(), { compact, toggle } = useCompactList();
   const initial = localOnly ? undefined : linkedSource(work, params);
@@ -87,6 +90,7 @@ export function DispatchSources({ work, locationId, zone, choose, exclude = [], 
       <Button disabled={!typed.success || origin.loading} onClick={() => { if (typed.success) read(typed.data); }}>{t("核对原件")}</Button>
     </ListFilterBar>
     {source && <QueryState {...origin}>{origin.value && <SourceDetails work={work} value={origin.value} zone={zone}
+      allowAppointmentCorrection={allowAppointmentCorrection} appointmentTimeZone={appointmentTimeZone}
       locationId={locationId} read={read} choose={choose} exclude={exclude} routes={routes} />}</QueryState>}
     {pending && <ListSection title={t("待派订单")} extra={toggle}>
       <QueryState {...list}>{list.value && <>
@@ -109,9 +113,10 @@ export function DispatchSources({ work, locationId, zone, choose, exclude = [], 
   </RecordDetailStack>;
 }
 
-function SourceDetails({ work, value, zone, locationId, read, choose, exclude, routes }: {
+function SourceDetails({ work, value, zone, locationId, read, choose, exclude, routes, allowAppointmentCorrection, appointmentTimeZone }: {
   work: DispatchWork; value: DispatchOrigin; zone?: string; locationId: string; read(source: DispatchSource): void;
   choose?(origin: LocalSource): void; exclude: string[]; routes?(orderId: string): void;
+  allowAppointmentCorrection: boolean; appointmentTimeZone?: string;
 }) {
   const { t, locale } = useLocale(), host = useCorePageHost();
   const { source, transfer, local, carrier, items, occurrences, events, gaps } = value;
@@ -167,6 +172,8 @@ function SourceDetails({ work, value, zone, locationId, read, choose, exclude, r
       {events.map(event => <DataTableText key={event.id} primary={[t(originLabels[event.type] ?? "待核实"), at(event.occurredAt),
         t(event.verified ? "已核实" : "待核实")].join(" · ")} secondary={event.id} />)}
       {source.kind !== "local" && <DispatchEventCosts work={work} origin={value} locationId={locationId} zone={zone ?? "UTC"} />}
+      {localSource && allowAppointmentCorrection && <DispatchAppointment key={JSON.stringify([work.scope, localSource.orderId, value.sourceHash, appointmentTimeZone])}
+        work={work} orderId={localSource.orderId} zone={appointmentTimeZone} refreshSource={() => read(localSource)} />}
       {localSource && items.length > 0 && <DispatchGoods items={items} />}
       {choose && localSource && local && (local.locationId !== locationId ? <Alert type="warning" title={t("请选择原交接地点后排程")} />
         : <Button type="primary" disabled={!!gaps.length || !items.length || !value.windowStart || !value.windowEnd || exclude.includes(localSource.orderId)}

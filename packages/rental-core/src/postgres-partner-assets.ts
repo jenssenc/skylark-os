@@ -20,6 +20,9 @@ import { partnerStatement, statementQuery } from "./postgres-partner-statement";
 import { partnerDirectoryScope, partnerPositions } from "./postgres-partner-positions";
 import { ownershipChanges, verifyNewPartnerOwnership, visiblePartnerOwnership, visiblePartnerReentries } from "./postgres-partner-ownership";
 import { canReenter, prepareAssetReentry, type AssetReentry } from "./postgres-asset-reentry";
+import { readInsuranceClaimPartnerSources } from "./postgres-insurance-claim-partner";
+import { partnerClaimBooks } from "./postgres-insurance-claim-partner-references";
+import { partnerClaimResolutions } from "./partner-claim-reference";
 
 const uuid = z.string().uuid();
 const unavailable = () => new NotFoundException("合作协议不在当前范围");
@@ -67,6 +70,12 @@ export class RentalPartnerRepository<Tx extends RentalCoreFactTransaction> {
     const parsed = partnerAssetQuery.safeParse(query);
     if (!parsed.success) throw new BadRequestException("合作实物筛选条件无效");
     return this.observe(tenantId, (tx, actor) => partnerPositions(tx, this.reads, actor, parsed.data));
+  }
+  /** 理赔消费原交易内的合作勾稽。原案件、订单、协议、实物及资金读权逐次复核。 */
+  async insuranceClaimSources(tx: Tx, tenantId: string, orderId: string, caseId: string) {
+    const actor = partnerActor(tenantId);
+    await this.check(tx, actor);
+    return readInsuranceClaimPartnerSources(tx, actor, orderId, caseId, { reads: this.reads, accounting: this.accounting() });
   }
   detail(tenantId: string, id: string): Promise<PartnerAgreement> {
     if (!uuid.safeParse(id).success) throw new BadRequestException("合作协议引用无效");
@@ -188,6 +197,13 @@ export class RentalPartnerRepository<Tx extends RentalCoreFactTransaction> {
       }
       if (record && receipt.status === "committed" && event && ownershipChanges(event.input).length
         && !await visiblePartnerOwnership(tx, this.reads, actor, record, [event])) throw unavailable();
+      if (receipt.status === "committed" && event?.input.action === "resolve" && history) {
+        const lineId = event.input.lineId;
+        const resolutions = partnerClaimResolutions(history.timeline.slice(0, revision));
+        const selected = resolutions.filter(row => row.lineId === lineId);
+        const references = [...(selected.at(-2)?.references ?? []), ...(selected.at(-1)?.references ?? [])];
+        if (references.length) await partnerClaimBooks(tx, actor, references);
+      }
       actor.current();
       if (receipt.status === "rejected") {
         const { rejectionFingerprint, ...rejected } = receipt;

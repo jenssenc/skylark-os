@@ -11,15 +11,21 @@ export function dispatchPermission(method: string, path: string) {
   if (verb !== "POST") return;
   switch (path) {
     case "/rental/v1/dispatch/origin":
+    case "/rental/v1/dispatch/appointments/original":
+    case "/rental/v1/dispatch/notifications/original":
     case "/rental/v1/dispatch/carrier/query":
     case "/rental/v1/dispatch/carrier/callbacks/original":
     case "/rental/v1/dispatch/routing/query":
     case "/rental/v1/dispatch/routes":
     case "/rental/v1/dispatch/route":
+    case "/rental/v1/dispatch/follow-up":
     case "/rental/v1/dispatch/resources":
     case "/rental/v1/dispatch/resource": return DISPATCH_VIEW;
     case "/rental/v1/dispatch/resources/record": return DISPATCH_RESOURCE;
     case "/rental/v1/dispatch/pending":
+    case "/rental/v1/dispatch/appointments/prepare":
+    case "/rental/v1/dispatch/appointments/confirm":
+    case "/rental/v1/dispatch/notifications/send":
     case "/rental/v1/dispatch/relief/preview":
     case "/rental/v1/dispatch/relief/assign":
     case "/rental/v1/dispatch/relief/cancel":

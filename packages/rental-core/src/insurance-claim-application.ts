@@ -2,7 +2,10 @@
 import { BadRequestException, ConflictException, ForbiddenException, NotFoundException, ServiceUnavailableException } from "@nestjs/common";
 import { createHash, randomUUID } from "node:crypto";
 import type { Prisma } from "@prisma/client";
+import { sqltag as sql } from "@prisma/client/runtime/library";
 import { z } from "zod";
+import { getRequestLocationIds } from "@rental-os/platform-server/request-identity";
+import { isPrismaKnownRequestError } from "@rental-os/platform-server/prisma-runtime";
 import type { RentalApplication } from "./application";
 import { getRentalHumanRequestIdentity } from "./server-fact-context";
 import { assetProfileId } from "./asset-operating-profile";
@@ -11,8 +14,16 @@ import { type ClaimScope, type inspectionClaimBook } from "./postgres-inspection
 import { INSURANCE_VIEW, insuranceBinding, type InsuranceBinding } from "./rental-insurance";
 import { insuranceScope, readInsuranceOrderSource } from "./postgres-rental-insurance-source";
 import { readRentalInsurance } from "./postgres-rental-insurance";
-import { CLAIM_SUBMIT, CLAIM_VERIFY, claimPaymentCheck, claimRequest, claimSubmission,
+import { CLAIM_SUBMIT, CLAIM_VERIFY, claimFundLink, claimPaymentCheck, claimRequest, claimSubmission,
   type ClaimPaymentCheck, type ClaimSubmission, type InsuranceClaimDetail, type InsuranceClaimOriginal } from "./insurance-claim";
+import type { InsuranceClaimFundLinks, InsuranceClaimFundOriginal, InsuranceClaimFundSources, InsuranceClaimPartnerSources } from "./insurance-claim";
+import { PARTNER_VIEW, PARTNER_SETTLE, PARTNER_PAY } from "./partner-assets";
+import { readInsuranceClaimCustomerFunds } from "./postgres-insurance-claim-funds";
+import { claimFundReferenceKey, projectInsuranceClaimFunds } from "./insurance-claim-fund-projection";
+import { insuranceClaimFundEvidence } from "./insurance-claim-fund-link-evidence";
+import { appendClaimFundLink, claimFundAccess, claimFundAction, claimFundLinks, claimFundOperationKey,
+  claimFundRequest, readClaimFundLedger, readClaimFundOriginal, readInsuranceClaimFundLinks, rejectedClaimFundLink,
+  type ClaimFundStored } from "./postgres-insurance-claim-fund-links";
 import type { InsuranceClaimRequest, InsuranceClaimResult } from "./insurance-claim-ports";
 import type { InsuranceCallbackRequest, RentalInsuranceProvider } from "./rental-insurance-ports";
 import type { RentalIndustryEntitlement } from "./industry-entitlements";
@@ -27,7 +38,13 @@ import { sumMoney } from "./money";
 type Tx = Prisma.TransactionClient;
 type Book = Awaited<ReturnType<typeof inspectionClaimBook>>;
 type Run = <T>(orderId: string, mode: "write" | "original" | "read", work: (tx: Tx, actor: ClaimScope, book: Book) => Promise<T>) => Promise<T>;
-type Services = Pick<RentalApplication, "foundation" | "claimMaterials"> & { entitlement: RentalIndustryEntitlement<Tx> };
+/** 合作仓储由原应用装配注入，读取沿理赔当前事务和合作域本身的授权。 */
+export interface InsuranceClaimSourceReads {
+  insuranceClaimPartnerSources?: (tx: Tx, tenantId: string, orderId: string, caseId: string) => Promise<InsuranceClaimPartnerSources>;
+  /** 原写入方在同事务核官方回执、跨案份额和当前读权，只返回每笔原交易的当前分款版。 */
+  insuranceClaimFundLinks?: (tx: Tx, scope: ClaimIdentity) => Promise<InsuranceClaimFundLinks | null>;
+}
+type Services = Pick<RentalApplication, "foundation" | "claimMaterials"> & InsuranceClaimSourceReads & { entitlement: RentalIndustryEntitlement<Tx> };
 type Intent = { request: InsuranceClaimRequest; originVersion: string; userId: string };
 type Params = Pick<ClaimIdentity, "orderId" | "insuranceId" | "caseId">;
 const uuid = z.string().uuid();
@@ -121,8 +138,6 @@ export class InsuranceClaimApplication {
     if (payments.length !== verified.length) reasons.push("尚有未核实的赔付或追回交易");
     if (totals?.tenant != null && totals.tenant > 0) {
       reasons.push("须按合同核对原债权、客户实收、押金抵扣及退款");
-      if (assessed !== null && customerCharge !== null && sumMoney([customerCharge, totals.tenant]) > assessed)
-        reasons.push("租赁商已核赔款和客户应收合计超过核损，请复核同一损失的重复承担");
     }
     if (sameLoss.length) reasons.push("须与同一事件的其他保障逐项勾稽");
     if (decision?.approved != null && netClaimPayments(decision.payments) !== decision.approved)
@@ -144,7 +159,166 @@ export class InsuranceClaimApplication {
   }
 
   detail(p: Params) {
-    return this.within(p, "read", undefined, async (tx, scope, _actor, book) => (await this.load(tx, scope, book)).detail);
+    return this.within(p, "read", undefined, async (tx, scope, _actor, book) => {
+      return this.withFundSources(tx, scope, book, await this.load(tx, scope, book));
+    });
+  }
+
+  private async withFundSources(tx: Tx, scope: ClaimIdentity, book: Book,
+    loaded: Awaited<ReturnType<InsuranceClaimApplication["load"]>>, knownLinks?: InsuranceClaimFundLinks) {
+      const { detail, ledger } = loaded;
+      // 原写入摘要只描述报案和核款依据。辅助账源单独投影，避免使资金读取成为报案派发的依赖。
+      const identity = structuredClone(getRentalHumanRequestIdentity());
+      const accessVersion = hash([identity, getRequestLocationIds()]);
+      const financial = has("rental-os:finance:view") || has("rental-os:finance:reconcile");
+      if (!detail.reconciliation || !financial) return detail;
+      const gaps: string[] = [];
+      let customerFunds: InsuranceClaimFundSources["customerFunds"] = null;
+      try {
+        const original = await readInsuranceClaimCustomerFunds(tx, scope, book.groups.get(scope.caseId)!.items, this.services.foundation.funding);
+        if (original.orderId !== scope.orderId || original.caseId !== scope.caseId || original.currency !== book.view.currency) throw claimMismatch();
+        customerFunds = original;
+        gaps.push(...original.gaps);
+      } catch (error) {
+        if (!(error instanceof ConflictException)) throw error;
+        gaps.push("customer_funds_unverified");
+      }
+      let partner: InsuranceClaimPartnerSources | null = null;
+      if (financial && identity?.audience === "operator" && !identity.staffApi && has(PARTNER_VIEW) && (has(PARTNER_SETTLE) || has(PARTNER_PAY))) {
+        if (!this.services.insuranceClaimPartnerSources) gaps.push("partner_sources_unavailable");
+        else {
+          try {
+            const original = await this.services.insuranceClaimPartnerSources(tx, scope.tenantId, scope.orderId, scope.caseId);
+            if (original.orderId !== scope.orderId || original.caseId !== scope.caseId || original.currency !== book.view.currency) throw claimMismatch();
+            partner = original;
+            gaps.push(...partner.losses.flatMap(loss => loss.gaps), ...partner.lines.flatMap(line => line.gaps));
+          } catch (error) {
+            if (!(error instanceof ConflictException) && !(error instanceof ServiceUnavailableException)) throw error;
+            gaps.push("partner_sources_unverified");
+          }
+        }
+      }
+      let links: InsuranceClaimFundLinks | null = knownLinks ?? null;
+      try {
+        if (!knownLinks) links = this.services.insuranceClaimFundLinks
+          ? await this.services.insuranceClaimFundLinks(tx, structuredClone(scope))
+          : await readInsuranceClaimFundLinks(tx, scope);
+      } catch (error) {
+        if (!(error instanceof ConflictException) && !(error instanceof ServiceUnavailableException)) throw error;
+        gaps.push("fund_links_unverified");
+      }
+      const items = book.groups.get(scope.caseId)!.items;
+      let projected: ReturnType<typeof projectInsuranceClaimFunds>;
+      try {
+        projected = projectInsuranceClaimFunds(detail, ledger, items, { customerFunds, partner, currency: book.view.currency }, links);
+      } catch (error) {
+        if (!(error instanceof ConflictException)) throw error;
+        gaps.push("fund_links_unverified");
+        projected = projectInsuranceClaimFunds(detail, ledger, items, { customerFunds, partner, currency: book.view.currency });
+      }
+      gaps.push(...projected.gaps);
+      const pendingCustomerAllocation = projected.allocations.some(line => line.instrument !== "insurance"
+        && (line.unassignedAmount > 0 || line.gaps.length > 0));
+      const sourceGaps = [...new Set(gaps)].filter(gap => gap !== "order_funds_not_allocated_to_loss" || pendingCustomerAllocation).sort();
+      const sources: InsuranceClaimFundSources = { ...projected, sourceVersion: hash([scope, projected.sourceVersion,
+        sourceGaps]), customerFunds, partner, gaps: sourceGaps };
+      detail.reconciliation.sources = sources;
+      detail.reconciliation.reviewRequired ||= sources.gaps.length > 0;
+      if (sources.losses?.some(loss => loss.compensationExcess !== null && loss.compensationExcess > 0))
+        detail.reconciliation.reasons.push("当前可见且有合同分款依据的同项实得超过原核损，请沿原款及费用复核");
+      if (sources.gaps.length) detail.reconciliation.reasons.push("原客户资金、合作责任或保险交易仍有待核关联，请沿各自原件办理");
+      if (accessVersion !== hash([getRentalHumanRequestIdentity(), getRequestLocationIds()])) throw denied();
+      return detail;
+  }
+
+  fundLinks(p: Params) {
+    return this.within(p, "read", CLAIM_VERIFY, async (tx, scope) => {
+      claimFundAccess(tx, scope)();
+      if (!await readRentalInsurance(tx, scope, scope.insuranceId)) throw absent();
+      return readInsuranceClaimFundLinks(tx, scope);
+    });
+  }
+
+  async fundLinkOriginal(p: Params, operationId: string): Promise<InsuranceClaimFundOriginal> {
+    if (!claimOperationId.safeParse(operationId).success) throw new BadRequestException("请核对原分款操作号");
+    return this.within<InsuranceClaimFundOriginal>(p, "original", CLAIM_VERIFY, async (tx, scope, actor) => {
+      const current = claimFundAccess(tx, scope), key = claimFundOperationKey(actor.userId, operationId);
+      const saved = await this.services.foundation.receipts.find(scope.tenantId, claimFundAction, key, tx);
+      if (!saved) { current(); return { status: "unknown", retryable: false }; }
+      const receipt = await readClaimFundOriginal(tx, scope, actor.userId, operationId, saved);
+      current();
+      return receipt;
+    });
+  }
+
+  linkFunds(p: Params, value: unknown, header: string | undefined): Promise<InsuranceClaimFundOriginal> {
+    const input = claimFundLink.safeParse(value).data;
+    if (!input || input.operationId !== header) throw new BadRequestException("请核对分款原号、逐项金额、合同依据及确认内容");
+    return this.within(p, "write", CLAIM_VERIFY, async (tx, scope, actor, book) => {
+      const current = claimFundAccess(tx, scope), key = claimFundOperationKey(actor.userId, input.operationId);
+      const { result } = await this.services.foundation.idempotent.executeInTransaction<ClaimFundStored>({
+        tenantId: scope.tenantId, orderId: scope.orderId, action: claimFundAction, key, fallbackKey: key,
+        request: claimFundRequest(scope, actor.userId, input), replay: async response => {
+          const saved = await this.services.foundation.receipts.find(scope.tenantId, claimFundAction, key, tx);
+          if (!saved || !same(saved.response, response)) throw claimMismatch();
+          await readClaimFundOriginal(tx, scope, actor.userId, input.operationId, saved);
+          current();
+          return saved.response as ClaimFundStored;
+        }, run: async () => {
+          await tx.$executeRaw(sql`SAVEPOINT rental_claim_fund_link`);
+          try {
+            const ledger = await readClaimFundLedger(tx, scope), links = claimFundLinks(scope, ledger);
+            const loaded = await this.load(tx, scope, book), items = book.groups.get(scope.caseId)!.items;
+            const detail = await this.withFundSources(tx, scope, book, loaded, links), sources = detail.reconciliation?.sources;
+            if (!sources || sources.sourceVersion !== input.sourceVersion || ledger.revision !== input.expectedRevision)
+              throw new ConflictException("原资金、损失或分款修订已变化，请读取当前依据");
+            const byLoss = new Map(items.map(item => [JSON.stringify([item.inspectionId, item.exceptionIndex]), item]));
+            for (const allocation of input.allocations) {
+              const item = byLoss.get(JSON.stringify([allocation.source.inspectionId, allocation.source.exceptionIndex]));
+              if (!item || item.caseId !== scope.caseId || item.revision !== allocation.inspectionRevision)
+                throw new ConflictException("分款只能引用本案当前原检查异常及其修订");
+              // 独立费用须由获权人员明确引用合同，并已有原裁定及费用依据；分款不能创建新费用。
+              if (allocation.purpose === "independent_cost" && (item.review === "pending" || item.chargeNet === null
+                || item.assessed === null || !item.reviewReason))
+                throw new ConflictException("独立费用须先具备原裁定、费用及明确合同依据");
+            }
+            const referenceKey = claimFundReferenceKey(input.reference);
+            const line = sources.allocations?.find(row => claimFundReferenceKey(row.reference) === referenceKey);
+            if (!line || !same(line.reference, input.reference) || line.currency !== input.currency || input.currency !== book.view.currency)
+              throw new ConflictException("当前范围未找到可核的原交易版本或币种");
+            const evidence = insuranceClaimFundEvidence(scope, line, loaded.ledger, sources.customerFunds);
+            const candidate: InsuranceClaimFundLinks = { ...links, revision: ledger.revision + 1,
+              links: [...links.links.filter(row => claimFundReferenceKey(row.input.reference) !== referenceKey),
+                { revision: ledger.revision + 1, recordedAt: new Date().toISOString(), input }] };
+            if (candidate.links.length > 400) throw new ConflictException("原分款交易已达完整核对范围，请先核对原账");
+            const projected = projectInsuranceClaimFunds(loaded.detail, loaded.ledger, items,
+              { customerFunds: sources.customerFunds, partner: sources.partner, currency: book.view.currency }, candidate);
+            const checked = projected.allocations.find(row => claimFundReferenceKey(row.reference) === referenceKey);
+            if (!checked || !checked.verified || checked.unassignedAmount || checked.gaps.length)
+              throw new ConflictException("该笔分款与原款、逐项余额或当前损失依据不一致，请先核对原分款");
+            const stored = await appendClaimFundLink(tx, scope, actor.userId, ledger, detail.caseRevision,
+              loaded.ledger.revision, input, evidence);
+            current();
+            await tx.$executeRaw(sql`RELEASE SAVEPOINT rental_claim_fund_link`);
+            return stored;
+          } catch (error) {
+            if (!(error instanceof ConflictException) && !(error instanceof BadRequestException)) throw error;
+            current();
+            await tx.$executeRaw(sql`ROLLBACK TO SAVEPOINT rental_claim_fund_link`);
+            await tx.$executeRaw(sql`RELEASE SAVEPOINT rental_claim_fund_link`);
+            return rejectedClaimFundLink(scope, actor.userId, input, error.message);
+          }
+        }
+      }, tx);
+      current();
+      return result.receipt;
+    }).catch(error => {
+      // 事务已回滚的争用只返回可核原号的冲突；连接失联继续保留未知，不派第二次写入。
+      if (isPrismaKnownRequestError(error) && (error.code === "P2034" || error.code === "P2002"
+        || error.code === "P2010" && ["40001", "40P01", "23505"].includes(String(error.meta?.code))))
+        throw new ConflictException("原分款或同源份额发生并发变化，请只核对本次原操作号");
+      throw error;
+    });
   }
 
   async original(p: Params, operationId: string): Promise<InsuranceClaimOriginal> {

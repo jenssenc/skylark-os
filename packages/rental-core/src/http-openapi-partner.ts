@@ -49,6 +49,14 @@ const allocations = { ...arrayOf(obj({ lineId: uuid, amount: { ...money, minimum
 const payment = { reference: text(200), amount: { ...money, minimum: 0.01 }, occurredAt: at, currency, allocations };
 const payee = { channel: text(100), beneficiary: text(200), accountRevision: revision };
 const bill = { settlementId: uuid }, dispute = { ...bill, lineId: uuid };
+const claimReference = obj({ orderId: id, caseId: id,
+  source: obj({ inspectionId: id, exceptionIndex: { ...count, maximum: 2147483647 } }),
+  caseRevision: revision, inspectionRevision: revision, termsRevision: revision, sourceVersion: previewToken,
+  allocationId: id, quantity, incidentAt: at,
+  deduction: obj({ sourceId: id, key: text(2000), revision: text(191) }),
+  amount: money, counterpartyConfirmation: evidenceReference });
+const claimReferences = { ...arrayOf(claimReference), maxItems: 50,
+  description: "省略时沿用该行原损失关联，空数组明确清除，替换或清除仍核原案件与订单读权" };
 const variants = {
   draft: { terms: obj(terms), expectedRevision: { ...revision, minimum: 0 } },
   activate: { counterpartyConfirmation: evidenceReference, rateConfirmed: yes },
@@ -58,7 +66,7 @@ const variants = {
   return: { receiptId: uuid, ...handover, ownershipChanges }, terminate: { effectiveAt: at, ownershipChanges },
   reenter: { receiptId: uuid, returnExitId: uuid, exitRevision: revision, assetNo: text(191), serialNo: text(191) },
   account, reconcile: { month, previewToken },
-  submit: bill, dispute, resolve: dispute, confirm: bill, pay: { ...bill, ...payment, ...payee },
+  submit: bill, dispute, resolve: { ...dispute, claimReferences }, confirm: bill, pay: { ...bill, ...payment, ...payee },
   reverse_payment: { ...bill, ...payment, paymentId: uuid }
 } satisfies Record<PartnerAction, Record<string, SchemaObject>>;
 const receiptFields = { ...receive, replacesAgreement: nullable(replacesAgreement), id: uuid, recordedAt: at, acceptedAt: nullable(at), recalledAt: nullable(at),
@@ -103,8 +111,10 @@ const assetState = values(...PARTNER_ASSET_STATES);
 export const PARTNER_SCHEMAS: Record<string, SchemaObject> = {
   PartnerCommand: { oneOf: PARTNER_ACTIONS.map(name => {
     const fields = { action: values(name), operationId, expectedRevision: revision, reason, confirmed: yes, evidenceReference, ...variants[name] };
-    return objectOf(fields, Object.keys(fields).filter(key => key !== "allocations" && key !== "ownershipChanges" && key !== "replacesAgreement"), false);
+    return objectOf(fields, Object.keys(fields).filter(key => key !== "allocations" && key !== "ownershipChanges"
+      && key !== "replacesAgreement" && key !== "claimReferences"), false);
   }) },
+  PartnerClaimReference: claimReference,
   PartnerOperation: { oneOf: [obj({ status: values("unknown") }),
     obj({ ...key, status: values("committed"), revision, eventId: uuid, recordedAt: at }),
     obj({ ...key, status: values("rejected"), expectedRevision: count, message: { type: "string" } })] },

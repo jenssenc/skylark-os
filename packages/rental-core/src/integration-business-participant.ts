@@ -1,5 +1,6 @@
 /** Rental 租户集成业务参加者。原结算配置与支付、短信、文件依赖沿同一数据库和配置锁事务核验。 */
 import { ConflictException } from "@nestjs/common";
+import { DISPATCH_INCIDENT_NOTIFICATION_EVENT, DISPATCH_INCIDENT_NOTIFICATION_KEY } from "./transport-dispatch-notifications";
 import type { Prisma, PrismaClient } from "@prisma/client";
 import { RENTAL_CURRENCY_CODES, type RentalCurrency } from "./contracts";
 import type { TenantIntegrationCapability, TenantIntegrationProvider } from "@rental-os/platform-contracts/tenant-integrations";
@@ -62,7 +63,7 @@ export class RentalIntegrationBusinessParticipant implements TenantIntegrationBu
           },
           select: { id: true }
         }),
-        // 候补在运输前先提交 uncertain，此时可能尚未回写实际渠道；仍须保护原出口。
+        // 候补和运输异常在外调前先提交 uncertain，此时可能尚未回写实际渠道；仍须保护原出口。
         // 仅候补的已拦截 (0/0) 或明确耗尽 (1/1) 且无租约、重试和回执的失败已终结。
         tx.rentalNotificationLog.findFirst({
           where: {
@@ -72,6 +73,8 @@ export class RentalIntegrationBusinessParticipant implements TenantIntegrationBu
             OR: [
               { status: "queued" },
               { status: "delivery_uncertain", businessObjectType: "waitlist" },
+              { status: "delivery_uncertain", eventCode: DISPATCH_INCIDENT_NOTIFICATION_EVENT },
+              { status: "delivery_uncertain", idempotencyKey: { startsWith: DISPATCH_INCIDENT_NOTIFICATION_KEY } },
               { status: "failed", OR: [
                 { businessObjectType: null }, { businessObjectType: { not: "waitlist" } }, { eventCode: { not: "waitlist.available" } },
                 { businessObjectId: null }, { idempotencyKey: null }, { providerMessageId: { not: null } }, { sentAt: { not: null } },

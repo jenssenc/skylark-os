@@ -1,5 +1,6 @@
 /** 周期协议页面文案。账期、资金和原订单分别展示，状态沿正式合同读取。 */
 import type { AdminMessages } from "@rental-os/platform-admin/locale";
+import { cycleTerminationMessages } from "./cycle-termination-messages";
 export const cycleStatuses = { draft: "协议草稿", withdrawn: "协议已撤回", active: "协议已生效" };
 export const cyclePricing = { installments: "整段租金分期收款", per_cycle: "逐周期形成租金" };
 export const cycleCadences = { fixed_days: "固定日数", calendar_month: "自然月", calendar_quarter: "自然季",
@@ -12,6 +13,7 @@ export const cycleReviews = { original_changed: "原订单已变化，请先核�
   funding_pending: "原资金尚待核对", allocation_pending: "原款存在待分配份额" };
 export const cycleRenewalStates = { pending_payment: "资金待核，尚未生效", effective: "续约已生效", cancelled: "续约已取消", expired: "续约已过期" };
 export const rentalCycleMessages: AdminMessages = {
+  ...cycleTerminationMessages,
   "履约与交回核对": "Fulfillment and return review",
   "整单归还登记": "Full return recorded", "恢复领取资格时间": "Pickup eligibility restored at",
   "原续约申请被替换时间": "Renewal request replaced at",

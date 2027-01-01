@@ -59,6 +59,7 @@ import type { ConfirmRentInput } from "./order-rent-confirmation";
 import type { ReadOrderFunding, ReadCorporateRentCash } from "./postgres-order-rent-confirmation";
 import type { RentCashCommand, RentCashReceipt } from "./rent-cash-reconciliation";
 import { readAllocationPickupInput } from "./postgres-order-allocation-pickup";
+import { prepareDispatchStockDispositions, type DispatchStockDispositionInput } from "./postgres-dispatch-stock-disposition";
 import { RentalOperatingLotRepository } from "./postgres-operating-lots";
 import { readAssetUtilizationBatch } from "./postgres-asset-utilization";
 import { parseTimeReport, readAssetTimeReport } from "./postgres-asset-time-report";
@@ -473,6 +474,8 @@ export interface RentalCoreFactStore<TTransaction extends RentalCoreFactTransact
   applyStockCount(input: StockCountInput): Promise<RentalStockBalance>;
   listStockLedger(tenantId: string, filters?: { itemGroupId?: string; locationId?: string; limit?: number }, tx?: TTransaction): Promise<RentalStockLedgerEntry[]>;
   applyStockOperation(input: StockOperationInput): Promise<AppliedStockOperation>;
+  /** 仅供原运输接收事务核对未交付异常，全部业务校验通过后调用返回的写入。 */
+  prepareDispatchStockDispositions(input: DispatchStockDispositionInput, tx: TTransaction): Promise<() => Promise<void>>;
   /** 锁余额、扣在手、追加 consume 流水；调用方随后在同一事务内保存订单领取事实。 */
   consumeStockForOrder(tenantId: string, orderId: string, lines: ConsumableStockConsumption[], operator: string, tx: TTransaction): Promise<void>;
   listStockDispositions(tenantId: string, orderId?: string, tx?: TTransaction): Promise<RentalStockDisposition[]>;
@@ -2078,7 +2081,8 @@ export class RentalCoreFactRepository<TTransaction extends RentalCoreFactTransac
     change: StockQuarantineChange,
     delta: number,
     operationType: "maintenance_quarantine" | "maintenance_release",
-    cleaningOperationId?: string
+    cleaningOperationId?: string,
+    record?: { recordedAt: Date; operationId: string; reservedQuantity: number }
   ) {
     if (!Number.isInteger(delta) || delta === 0) throw new BadRequestException("维修隔离量变更必须是非零整数");
     const fingerprint = createHash("sha256").update(JSON.stringify({
@@ -2104,8 +2108,7 @@ export class RentalCoreFactRepository<TTransaction extends RentalCoreFactTransac
     `);
     const balance = rows[0];
     if (!balance) throw new ConflictException(`商品 ${change.itemGroupId} 在网点 ${change.locationId} 没有库存台账，无法记录维修隔离变更`);
-    const reservations = await this.activeReservations(tenantId, client);
-    const reservedQuantity = peakReservedQuantity(reservations
+    const reservedQuantity = record?.reservedQuantity ?? peakReservedQuantity((await this.activeReservations(tenantId, client))
       .filter(row => row.itemGroupId === change.itemGroupId && row.locationId === change.locationId),
       new Date().toISOString(), "9999-12-31T00:00:00.000Z");
     const nextMaintenance = balance.maintenanceQuantity + delta;
@@ -2123,9 +2126,9 @@ export class RentalCoreFactRepository<TTransaction extends RentalCoreFactTransac
     });
     if (updated.count !== 1) throw new ConflictException("库存维修隔离量已变化，请刷新后重试");
     return client.rentalStockLedgerEntry.create({ data: {
-      id: randomUUID(), tenantId, workspaceId, operationId: cleaningOperationId ?? `maintenance_${fingerprint.slice(0, 32)}`,
+      id: randomUUID(), tenantId, workspaceId, operationId: record?.operationId ?? cleaningOperationId ?? `maintenance_${fingerprint.slice(0, 32)}`,
       // 切片按锁内实际释放时刻计量，不能用 PG 的事务起点或处置最终恢复时间代替。
-      ...(cleaningOperationId ? { createdAt: new Date() } : {}),
+      ...(record ? { createdAt: record.recordedAt } : cleaningOperationId ? { createdAt: new Date() } : {}),
       entryKind: "single", operationType, itemGroupId: change.itemGroupId, locationId: change.locationId,
       quantityDelta: 0, onHandBefore: balance.onHandQuantity, onHandAfter: balance.onHandQuantity,
       maintenanceDelta: delta, reservedQuantity, maintenanceQuantity: nextMaintenance,
@@ -2713,7 +2716,33 @@ export class RentalCoreFactRepository<TTransaction extends RentalCoreFactTransac
       throw new BadRequestException("归还处置流水只能由原恢复或核销操作生成");
     if (typeof input.idempotencyKey === "string" && input.idempotencyKey.startsWith("asset-exit:"))
       throw new BadRequestException("资产退出流水只能由原退出单的实际交接生成");
+    if (typeof input.idempotencyKey === "string" && input.idempotencyKey.startsWith("dispatch-stock:"))
+      throw new BadRequestException("运输异常流水只能沿原运输接收事务生成");
     return this.stockOperation(input);
+  }
+
+  async prepareDispatchStockDispositions(input: DispatchStockDispositionInput, tx: TTransaction) {
+    input = structuredClone(input);
+    await lockRentalBusinessTenant(tx, input.tenantId);
+    if (await this.contacts.resolveWorkspaceId(tx, input.tenantId) !== input.workspaceId)
+      throw new ForbiddenException("运输异常处置的经营空间已变化");
+    for (const orderId of [...new Set(input.parts.map(part => part.orderId))].sort())
+      await this.lockOrder(input.tenantId, orderId, tx);
+    // 本次只处置数量池，保留同池全部有效预占，避免读取无关单件的管控和调拨历史。
+    const reservations = await readInventoryReservations(tx, input.tenantId, input.workspaceId, new Date(), {
+      itemGroupIds: [...new Set(input.parts.map(part => part.itemGroupId))],
+      locationIds: [input.locationId], assetIds: []
+    });
+    return prepareDispatchStockDispositions(tx, this.contacts, input, requestRentalOrderVisibilityWhere(this.contacts),
+      reservations, async (client, disposition, orderNo, key, recordedAt, reservedQuantity) => {
+        await this.upsertStockDisposition(disposition, client);
+        await this.applyStockMaintenanceDelta(client, input.tenantId, input.workspaceId, {
+          itemGroupId: disposition.itemGroupId, locationId: disposition.locationId, quantity: disposition.quantity,
+          sourceOrderId: disposition.orderId, sourceOrderNo: orderNo, sourceDispositionId: disposition.id,
+          batchNo: disposition.returnBatchKey, idempotencyKey: key, reason: input.intake.reason,
+          operator: this.contacts.getRequestUserId()!
+        }, disposition.quantity, "maintenance_quarantine", undefined, { recordedAt, operationId: input.intake.operationId, reservedQuantity });
+      });
   }
 
   /** 与退出单、修订、终止事实和原收据共用调用者事务，库存作业仍沿原准入和余额锁。 */

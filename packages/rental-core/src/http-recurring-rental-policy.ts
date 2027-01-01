@@ -5,6 +5,7 @@ export function cyclePermission(method:string,path:string):string | undefined {
   if (method.toUpperCase()!=="POST") return;
   if (path==="/rental/v1/cycles/list") return CYCLE_VIEW;
   if (path==="/rental/v1/cycles/bills") return "rental-os:finance:view";
+  if (path==="/rental/v1/cycles/termination-review" || path==="/rental/v1/cycles/termination-record") return CYCLE_MANAGE;
   if (path==="/rental/v1/cycles/reschedule-preview" || path==="/rental/v1/cycles/reschedule-prepare") return CYCLE_MANAGE;
   if (/^\/rental\/v1\/cycles\/(preview|draft|withdraw)$/u.test(path)) return CYCLE_MANAGE;
   if (path==="/rental/v1/cycles/issue") return CYCLE_BILL;

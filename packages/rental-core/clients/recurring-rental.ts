@@ -8,6 +8,8 @@ import type { RentalStaffClientPorts } from "./staff/ports";
 import type { RentalEnterpriseCycleBillPage, RentalEnterpriseCycleBillQuery } from "../src/recurring-rental";
 import type { RentalCycleRescheduleQuery, RentalCycleReschedulePreview, RentalCycleReschedulePrepareInput, RentalCycleRescheduleInput } from "../src/recurring-rental";
 import type { RentalCycleBillPage, RentalCycleBillQuery, RentalStaffCycleBillQuery, RentalCycleContactInput, RentalCycleCorrectInput } from "../src/recurring-rental";
+import type { RentalCycleTerminationNoticeInput, RentalCycleTerminationWithdrawInput,
+  RentalCycleTerminationRecordInput, RentalCycleTerminationQuery, RentalCycleTerminationReview } from "../src/recurring-rental";
 
 type Call = <T>(path: string, body?: object, operationId?: string) => Promise<T>;
 /** 只接受绑定原操作和原协议的明确裁定。旧版未知结果不能解除本地待核。 */
@@ -15,13 +17,26 @@ export function matchesCycleRefusal(result: RentalCycleOriginal, reference: {
   operationId: string; agreementId: string; revision: number; planHash: string;
 } & ({ action: "confirm" } | { action: "contact"; billId: string }
   | {action:"reschedule_prepare"; orderId:string; quoteId:string; sourceHash:string}
-  | {action:"reschedule"; orderId:string; proposalId:string; sourceHash:string})) {
+  | {action:"reschedule"; orderId:string; proposalId:string; sourceHash:string}
+  | {action:"termination_notice";orderId:string}
+  | {action:"termination_withdraw";orderId:string;noticeRevision:number}
+  | {action:"termination_record";orderId:string;noticeRevision:number;sourceHash:string})) {
   if (result.state !== "rejected" || result.retryable !== false || result.operationId !== reference.operationId
     || result.agreementId !== reference.agreementId || result.planHash !== reference.planHash || result.revision !== reference.revision
     || !Number.isSafeInteger(result.observedRevision) || result.observedRevision < reference.revision
     || !Number.isFinite(Date.parse(result.occurredAt))) return false;
   if (reference.action === "confirm") return result.action === "confirm" && result.reason === "supply_not_approved"
     && result.observedRevision === reference.revision;
+  if (reference.action==="termination_notice" || reference.action==="termination_withdraw" || reference.action==="termination_record") {
+    if (result.action!==reference.action || result.orderId!==reference.orderId
+      || !(result.reason==="revision_changed" ? result.observedRevision>reference.revision
+        : result.reason==="recheck_failed" && result.observedRevision===reference.revision)) return false;
+    if (reference.action==="termination_notice") return true;
+    if (result.action==="termination_notice" || result.noticeRevision!==reference.noticeRevision
+      || !Number.isSafeInteger(reference.noticeRevision) || reference.noticeRevision<3) return false;
+    return reference.action==="termination_withdraw" || result.action==="termination_record"
+      && result.sourceHash===reference.sourceHash && /^[a-f0-9]{64}$/.test(reference.sourceHash);
+  }
   if (reference.action === "reschedule_prepare" || reference.action === "reschedule") {
     if (result.action !== reference.action || result.orderId !== reference.orderId || result.sourceHash !== reference.sourceHash
       || !/^[a-f0-9]{64}$/.test(reference.sourceHash) || !(result.reason === "revision_changed" ? result.observedRevision > reference.revision
@@ -53,6 +68,8 @@ function personal(call: Call) {
     confirm: (input: RentalCycleConfirmInput) => call<RentalCycleReceipt>("/confirm", input, input.operationId),
     renewal: (query: RentalCycleRenewalQuery) => call<RentalCycleRenewalPreview>("/renewal", query),
     reschedule:(input:RentalCycleRescheduleInput)=>call<RentalCycleReceipt>("/reschedule",input,input.operationId),
+    terminationNotice:(input:RentalCycleTerminationNoticeInput)=>call<RentalCycleReceipt>("/termination-notice",input,input.operationId),
+    terminationWithdraw:(input:RentalCycleTerminationWithdrawInput)=>call<RentalCycleReceipt>("/termination-withdraw",input,input.operationId),
     renew: (input: RentalCycleRenewalInput) => call<RentalCycleReceipt>("/renew", input, input.operationId) };
 }
 export function createRentalMiniProgramCycleApi({ request }: RentalMiniProgramClientPorts) {
@@ -72,6 +89,8 @@ export function createRentalStaffCycleApi({ request }: RentalStaffClientPorts) {
     preview: (terms: RentalCycleTerms) => call<RentalCyclePlan>("/preview", terms),
     reschedulePreview:(input:RentalCycleRescheduleQuery)=>call<RentalCycleReschedulePreview>("/reschedule-preview",input),
     reschedulePrepare:(input:RentalCycleReschedulePrepareInput)=>call<RentalCycleReceipt>("/reschedule-prepare",input,input.operationId),
+    terminationReview:(input:RentalCycleTerminationQuery)=>call<RentalCycleTerminationReview>("/termination-review",input),
+    terminationRecord:(input:RentalCycleTerminationRecordInput)=>call<RentalCycleReceipt>("/termination-record",input,input.operationId),
     draft: (input: RentalCycleDraftInput) => call<RentalCycleReceipt>("/draft", input, input.operationId),
     withdraw: (input: RentalCycleWithdrawInput) => call<RentalCycleReceipt>("/withdraw", input, input.operationId),
     issue: (input: RentalCycleIssueInput) => call<RentalCycleReceipt>("/issue", input, input.operationId),

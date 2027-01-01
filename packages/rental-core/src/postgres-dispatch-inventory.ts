@@ -8,12 +8,43 @@ import { readAssetControlReservations, readAssetControls } from "./postgres-asse
 import { partnerPoolKey, type PartnerWindow } from "./postgres-partner-supply";
 import { readSupplyAssignments, readWaitlistAssetHolds, readWaitlistBalances, readWaitlistReservations } from "./postgres-waitlist-matching";
 import type { DispatchActor, DispatchServices, DispatchTx } from "./transport-dispatch-access";
-import type { DispatchOrder } from "./postgres-dispatch-source";
-import type { DispatchIncident, DispatchItem } from "./transport-dispatch";
+import { dispatchMetadata, dispatchOrders, type DispatchOrder } from "./postgres-dispatch-source";
+import { dispatchStockSource } from "./postgres-dispatch-stock-disposition";
+import type { StoredRoute } from "./postgres-dispatch-storage";
+import { dispatchReservationLookup, requireDispatchGoods } from "./transport-dispatch-load";
+import type { DispatchIncident, DispatchIntake, DispatchItem } from "./transport-dispatch";
+export { dispatchStockSource } from "./postgres-dispatch-stock-disposition";
 
-/** 原库存作业的来源单据号绑定到唯一异常修订。同一线路多次安排、同店同型号均不能互借流水。 */
-export function dispatchStockSource(incident: DispatchIncident) {
-  return `dispatch:${incident.routeId}:${incident.expectedRevision + 1}`;
+/** 新处置逐原分配提交，旧接收继续核原流水。单件仍沿原停租管控，数量件交原库存权威。 */
+export async function prepareUndeliveredStock(tx: DispatchTx, actor: DispatchActor, services: DispatchServices,
+  route: StoredRoute, incident: DispatchIncident, items: DispatchItem[], intake: DispatchIntake) {
+  const { locationId } = route.plan;
+  if (!intake.stockDispositions) {
+    await checkUndeliveredStock(tx, actor, locationId, incident, items, intake.occurredAt);
+    return;
+  }
+  const quantityItems = items.filter(item => !item.assetId);
+  requireDispatchGoods(intake.stockDispositions, quantityItems, true);
+  await checkUndeliveredStock(tx, actor, locationId, incident, items.filter(item => item.assetId), intake.occurredAt);
+  const sources = route.plan.stops.filter(stop => stop.source.direction === "outbound").map(stop => stop.source);
+  const orders = await dispatchOrders(tx, actor, sources);
+  const allocations = new Map<string, { orderId: string; reservationId: string; sourceQuantity: number }>();
+  for (const order of orders.values()) {
+    const reservationFor = dispatchReservationLookup(order);
+    for (const row of order.allocations) {
+      if (allocations.has(row.id)) throw new ConflictException("运输异常原分配重复");
+      const reservation = reservationFor(row, dispatchMetadata.safeParse(row.metadata).data);
+      if (reservation) allocations.set(row.id, { orderId: order.id, reservationId: reservation.id, sourceQuantity: row.quantity });
+    }
+  }
+  const byItem = new Map(quantityItems.map(item => [item.allocationId, item]));
+  const parts = intake.stockDispositions.map(part => {
+    const item = byItem.get(part.allocationId), original = allocations.get(part.allocationId);
+    if (!item || !original) throw new ConflictException("运输异常数量件缺少原订单分配及预占");
+    return { ...part, ...original, orderLineId: item.orderLineId, itemGroupId: item.itemGroupId };
+  });
+  return services.foundation.coreFacts.prepareDispatchStockDispositions({ tenantId: actor.tenantId, workspaceId: actor.workspaceId,
+    locationId, incident, intake, parts }, tx);
 }
 
 /** 未交付件没有租赁归还检查。退车清点不会自行报损或解除库存，只复核原单件阻租和实际数量减量。 */

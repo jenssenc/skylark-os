@@ -39,7 +39,7 @@ export async function assessDispatchRelief(tx: DispatchTx, actor: DispatchActor,
   const expected = plan.mode === "return" ? [] : route.plan.stops.slice(next);
   if (plan.stops.length !== expected.length || plan.stops.some((stop, index) => stop.stop !== next + index + 1
     || stop.handlingMinutes < expected[index].handlingMinutes))
-    throw new ConflictException("救援须沿原剩余站序和装卸要求安排，改约或改货回原订单办理");
+    throw new ConflictException("救援须沿原剩余站序和装卸要求安排，改约或改货须先完成实物退回，再回原订单办理");
   const carried: TransportLoad = { pieces: 0, grams: 0, cubicCentimeters: 0 };
   const qualifications = new Set<string>(), handling = new Set<string>();
   for (const [index, stop] of route.plan.stops.entries()) {
@@ -81,7 +81,7 @@ export async function assessDispatchRelief(tx: DispatchTx, actor: DispatchActor,
     const visit = visits[index + 1];
     if (!source.origin.windowStart || !source.origin.windowEnd || visit.from < Date.parse(source.origin.windowStart)
       || (stop.source.occurrenceId ? visit.to > Date.parse(source.origin.windowEnd) : visit.from !== Date.parse(source.origin.windowEnd)))
-      throw new ConflictException("救援后无法满足原预约时点或配送服务窗口，须先办理原改约或退回");
+      throw new ConflictException("救援后无法满足原预约，须先按原路线退回核验，再从原订单配送更正入口重核服务预约");
     const point = source.destination.kind === "tenant_location" ? source.destination.locationId : undefined;
     const driverAreas = driver.resource.areas.filter(area => area.locationId === point);
     const capacityAreas = capacity.resource.areas.filter(area => area.locationId === point);

@@ -10,6 +10,8 @@ import { resolveRentalCategoryVersionBody } from "./category-runtime";
 import { returnBatchKey } from "./postgres-asset-possession";
 import { bufferedRentalPeriod } from "./occupancy";
 import { requestFingerprint } from "./postgres-idempotency";
+import { readDispatchAppointments } from "./postgres-dispatch-appointments";
+import { deliveryAppointmentRequestKey } from "./order-delivery-appointment";
 import { getRentalHumanRequestIdentity } from "./server-fact-context";
 import { assertAssetTransferAuthority } from "./postgres-asset-transfers";
 import { decodeAssetTransfer, transferEvidence, verifyTransferReceipts, type AssetTransferRow } from "./postgres-asset-transfer-read";
@@ -38,8 +40,10 @@ const site = z.object({ id, name: z.string().trim().min(1), address: z.string().
 const serviceTerms = service.omit({ executionStatus: true, executedQuantity: true, actualStartAt: true, actualEndAt: true });
 const promisedService = serviceTerms.omit({ occurrenceId: true, reservationKey: true }).extend({ termsVersion: z.string().min(1) });
 const promisedOccurrence = promisedService.extend({ ...occurrenceSource.shape, occurrenceId: service.shape.occurrenceId,
+  appointmentChangeId: id.optional(),
   cancelledQuantity: z.number().int().nonnegative().safe().default(0) });
-type DeliverySources = Map<string, { item: z.infer<typeof promisedService>; source: z.infer<typeof occurrenceSource>; effectiveAt: number }>;
+type DeliverySources = Map<string, { item: z.infer<typeof promisedService>; source: z.infer<typeof occurrenceSource>;
+  effectiveAt: number; appointmentChangeId?: string }>;
 const deliverySegments = z.array(z.object({ quantity: z.number().int().positive().safe(),
   actualStartAt: instant.optional(), actualEndAt: instant }));
 const deliveryExecution = service.pick({ quantity: true, executionStatus: true, executedQuantity: true,
@@ -256,13 +260,14 @@ async function deliveryReductions(tx: DispatchTx, actor: DispatchActor, orders: 
 
 /** 派单和交接共用原件。旧发生项可缺续租序号，但须有同一续租号，已保存的序号必须与原件一致。 */
 export function matchedDeliverySource(order: DispatchOrder, occurrenceId: string, value: unknown, through: number) {
+  order = dispatchOrderAppointmentAt(order, through);
   const original = order.deliveries?.get(occurrenceId);
   const occurrence = promisedOccurrence.safeParse(value).data;
   if (!original || !occurrence || !Number.isFinite(through) || original.effectiveAt > through) return;
-  const { origin, extensionId, extensionSequence, exchangeId, occurrenceId: key, cancelledQuantity: removed, ...current } = occurrence;
+  const { origin, extensionId, extensionSequence, exchangeId, appointmentChangeId, occurrenceId: key, cancelledQuantity: removed, ...current } = occurrence;
   const { source } = original;
   if (key !== occurrenceId || origin !== source.origin || extensionId !== source.extensionId || exchangeId !== source.exchangeId
-    || extensionSequence !== undefined && extensionSequence !== source.extensionSequence) return;
+    || extensionSequence !== undefined && extensionSequence !== source.extensionSequence || appointmentChangeId !== original.appointmentChangeId) return;
   // 减量不改无容量服务的 capacityQuantity，整项取消也保留原约定。
   const history = order.reductions?.get(occurrenceId) ?? [];
   if ((history.at(-1)?.total ?? 0) !== removed || history.some(part => part.appliedAt < order.createdAt
@@ -271,7 +276,7 @@ export function matchedDeliverySource(order: DispatchOrder, occurrenceId: string
     capacityQuantity: current.capacityQuantity + (current.requiresCapacity ? removed : 0) })) return;
   // 续租、换货自该次生效才有约定。取货前最后一次减量也须先于剩余份额的履约。
   const effectiveAt = Math.max(order.createdAt.getTime(), original.effectiveAt, history.at(-1)?.appliedAt.getTime() ?? original.effectiveAt);
-  return { source, verified: deliveryProgress(value, effectiveAt, through) };
+  return { source, appointmentChangeId, verified: deliveryProgress(value, effectiveAt, through) };
 }
 
 export async function dispatchOrders(tx: DispatchTx, actor: DispatchActor, sources: readonly DispatchLocal[]) {
@@ -310,6 +315,7 @@ export async function dispatchOrders(tx: DispatchTx, actor: DispatchActor, sourc
   const inspections = await returnInspections(tx, actor, rows);
   const pickups = await pickupSources(tx, actor, rows);
   const deliveries = await deliverySources(tx, actor, ids);
+  const appointments = await readDispatchAppointments(tx, actor, ids);
   const reductions = await deliveryReductions(tx, actor, rows);
   const collections = await previousCollections(tx, actor, sources);
   // 同一车次的原订单可来自多个已采用版本。每一版只读一次，旧单缺版本时只接受明确的原收货地址。
@@ -321,7 +327,10 @@ export async function dispatchOrders(tx: DispatchTx, actor: DispatchActor, sourc
     const definition = row.categoryVersionId ? byId.get(row.categoryVersionId) : undefined;
     if (row.categoryVersionId && definition?.code !== readRentalCategoryCode(row.categoryCode))
       throw new ConflictException("原订单品类及配送目的地版本待核");
-    return [row.id, { ...row, inspections, pickups, deliveries: deliveries.get(row.id), reductions: reductions.get(row.id),
+    return [row.id, { ...row, inspections, pickups, deliveries: deliveries.get(row.id), deliveryOriginals: deliveries.get(row.id),
+      appointments: appointments.get(row.id),
+      appointmentCurrent: { deliveryAddressSnapshot: row.deliveryAddressSnapshot, serviceSnapshots: row.serviceSnapshots },
+      reductions: reductions.get(row.id),
       collections: collections.get(row.id),
       permitsDirectPickup: directPickup.safeParse(row.ruleSnapshot).success,
       permitsDirectReturn: directReturn.safeParse(row.ruleSnapshot).success,
@@ -329,6 +338,52 @@ export async function dispatchOrders(tx: DispatchTx, actor: DispatchActor, sourc
   }));
 }
 export type DispatchOrder = Awaited<ReturnType<typeof dispatchOrders>> extends Map<string, infer T> ? T : never;
+
+/** 只从已核原变更取当时的地址与服务；今天的更正不能改变旧趟次的预约、交接或费用。 */
+function dispatchOrderAppointmentAt(order: DispatchOrder, through: number): DispatchOrder {
+  const versions = order.appointments;
+  if (versions === null || !Number.isFinite(through)) throw new ConflictException("原配送更正与客户确认收据待核");
+  if (!versions?.length) return order;
+  const following = versions.find(row => row.effectiveAt > through);
+  const latest = versions.filter(row => row.effectiveAt <= through).at(-1);
+  const snapshot = following?.before ?? latest?.after;
+  const current = following ? { ...order,
+    deliveryAddressSnapshot: following.before.deliveryAddressSnapshot as unknown as DispatchOrder["deliveryAddressSnapshot"],
+    serviceSnapshots: following.before.serviceSnapshots as unknown as DispatchOrder["serviceSnapshots"] } : { ...order, ...order.appointmentCurrent };
+  if (!following && latest && requestFingerprint(current.deliveryAddressSnapshot ?? null) !== requestFingerprint(latest.after.deliveryAddressSnapshot))
+    throw new ConflictException("当前配送地址与原更正收据不符");
+  // 递归核服务时仍从本次读取的原单及原报价起步，保证每个时点投影独立。
+  const originals = order.deliveryOriginals;
+  const deliveries: DeliverySources | null | undefined = originals === null ? null : originals ? new Map(originals) : undefined;
+  const rows = z.array(z.object({ occurrenceId: service.shape.occurrenceId, appointmentChangeId: id.optional() }))
+    .safeParse(current.serviceSnapshots).data;
+  if (!rows) throw new ConflictException("原配送更正缺少服务发生项依据");
+  const expected = new Set<string>();
+  if (deliveries && snapshot) for (const value of snapshot.serviceSnapshots) {
+    if (value.serviceType !== "delivery") continue;
+    const item = promisedOccurrence.safeParse(value).data;
+    if (!item || expected.has(item.occurrenceId)) throw new ConflictException("原配送更正缺少唯一服务发生项");
+    expected.add(item.occurrenceId);
+    const actual = rows.filter(row => row?.occurrenceId === item.occurrenceId);
+    if (actual.length !== 1 || actual[0]?.appointmentChangeId !== item.appointmentChangeId)
+      throw new ConflictException("配送发生项与原更正身份不符");
+    if (!item.appointmentChangeId) continue;
+    const version = versions.find(row => row.id === item.appointmentChangeId && row.effectiveAt <= through);
+    const source = deliveries.get(item.occurrenceId);
+    if (!version || !source || !version.changedOccurrenceIds.includes(item.occurrenceId)
+      || version.after.serviceSnapshots.filter(row => row.occurrenceId === item.occurrenceId && row.appointmentChangeId === version.id).length !== 1)
+      throw new ConflictException("配送发生项与原更正份额或生效时点不符");
+    const original = version.after.serviceSnapshots.find(row => row.occurrenceId === item.occurrenceId)!;
+    const frozen = promisedService.safeParse(original).data;
+    if (!frozen || requestFingerprint(promisedService.parse(item)) !== requestFingerprint(frozen))
+      throw new ConflictException("配送服务安排与原更正不符");
+    deliveries.set(item.occurrenceId, { item: frozen, source: source.source,
+      effectiveAt: version.effectiveAt, appointmentChangeId: version.id });
+  }
+  if (rows.some(row => row?.appointmentChangeId && !expected.has(row.occurrenceId)))
+    throw new ConflictException("配送服务携带未能对应原件的更正身份");
+  return { ...current, deliveries };
+}
 
 export function dispatchPeriod(order: Pick<DispatchOrder, "startAt" | "endAt" | "effectiveEndAt" | "ruleSnapshot">) {
   const rule = buffers.safeParse(order.ruleSnapshot).data;
@@ -464,7 +519,8 @@ function serviceBasis(actor: DispatchActor, order: DispatchOrder, source: Dispat
     if (!original) {
       gaps.push("配送发生项与原报价、续租或换货约定不符，请核对原服务"); continue;
     }
-    const requestKey = basis.origin === "extension" ? extensionRequestKey(owner) : basis.origin === "exchange" ? `exchange:${owner}` : orderKey;
+    const requestKey = original.appointmentChangeId ? deliveryAppointmentRequestKey(original.appointmentChangeId)
+      : basis.origin === "extension" ? extensionRequestKey(owner) : basis.origin === "exchange" ? `exchange:${owner}` : orderKey;
     if (item.requiresCapacity ? !requestKey || item.reservationKey !== serviceReservationKey(requestKey, item) || keys.has(item.reservationKey)
       : item.reservationKey !== undefined) gaps.push("原配送服务与容量收据未能逐项对应");
     if (item.reservationKey) keys.add(item.reservationKey);
@@ -649,6 +705,7 @@ function allocatedGoods(order: DispatchOrder, outbound: boolean, gaps: string[],
 }
 
 export function localDispatchOrigin(actor: DispatchActor, order: DispatchOrder, source: DispatchLocal, collectingAt?: number) {
+  order = dispatchOrderAppointmentAt(order, collectingAt ?? Date.now());
   if (source.orderId !== order.id || !["delivery", "onsite_delivery"].includes(order.fulfillmentMode)) throw notVisible();
   const gaps: string[] = [], outbound = source.direction === "outbound";
   const place = outbound ? order.fulfillmentLocationId : order.returnLocationId ?? order.fulfillmentLocationId;

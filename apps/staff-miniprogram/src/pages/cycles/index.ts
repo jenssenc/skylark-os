@@ -1,10 +1,12 @@
 /** 员工按当前地点核对原周期协议、账单与原单。本人确认保留在客户侧，财务字段按原投影展示。 */
-import type { RentalCycleAgreement, RentalCyclePeriod, RentalCycleReschedulePreview } from "@rental-os/rental-core/clients/staff";
+import type { RentalCycleAgreement, RentalCyclePeriod, RentalCycleReceipt, RentalCycleReschedulePreview, RentalCycleTerminationReview } from "@rental-os/rental-core/clients/staff";
 import { cycleBalanceText, cycleCashLabel, cycleFulfillment, cycleQuoteText, cycleReschedulePreview, currentCycleReschedule } from "@rental-os/rental-core/clients/staff";
-import { canReadCycles, canPrepareCycleReschedule, cycles } from "../../api/cycles";
+import { canReadCycles, canPrepareCycleReschedule, canReviewCycleTermination, cycles } from "../../api/cycles";
 import { serverNow } from "../../core/clock";
 import { newKey } from "../../core/keys";
 import { captureRescheduleOwner } from "./reschedule-operation";
+import { captureTerminationOwner } from "./termination-operation";
+import { presentTerminationReview, terminationHistory, terminationReviewMatches } from "./termination";
 import { contextEvents, currentLocation, loadContext } from "../../core/context";
 import { describeError } from "../../core/errors";
 import { orderStatusLabel } from "../../core/labels";
@@ -52,12 +54,18 @@ const initial = () => ({ loading: false, error: "", title: "", facts: "", items:
   fulfillment: [] as ReturnType<typeof cycleFulfillment>,
   renewalNote: "", renewals: [] as Array<{ id: string; title: string; facts: string; periods: Array<{ key: string; title: string; text: string }> }>,
   rescheduleHistoryNote: "", reschedules: [] as Array<{ id: string; title: string; facts: string }>,
-  bills: [] as Array<{ id: string; title: string; text: string }>, page: 1, pages: 0, loaded: false, canOrder: false });
+  bills: [] as Array<{ id: string; title: string; text: string }>, page: 1, pages: 0, loaded: false, canOrder: false,
+  terminationHistory: "", canReviewTermination: false, terminationPending: "", terminationReady: false, terminationReceipt: "",
+  terminationContract: false, terminationOutstanding: false,
+  terminationSections: [] as ReturnType<typeof presentTerminationReview> });
 Page({
   behaviors: [themeBehavior], data: initial(),
   query: {} as Record<string, string>, visible: false, generation: 0, scope: "",
   original: undefined as RentalCycleAgreement | undefined,
   owner: undefined as ReturnType<typeof captureRescheduleOwner> | undefined,
+  terminationOwner: undefined as ReturnType<typeof captureTerminationOwner> | undefined,
+  terminationReview: undefined as RentalCycleTerminationReview | undefined,
+  completedTermination: undefined as { receipt: RentalCycleReceipt; scope: string } | undefined,
   offer: undefined as RentalCycleReschedulePreview | undefined,
   timer: undefined as ReturnType<typeof setTimeout> | undefined,
   proposalTimer: undefined as ReturnType<typeof setTimeout> | undefined,
@@ -68,6 +76,7 @@ Page({
   onUnload() { this.visible = false; this.withdraw(); },
   withdraw() {
     if (this.timer) clearTimeout(this.timer); this.timer = undefined; this.offer = undefined; this.owner = undefined;
+    this.terminationOwner = undefined; this.terminationReview = undefined; this.completedTermination = undefined;
     if (this.proposalTimer) clearTimeout(this.proposalTimer); this.proposalTimer = undefined;
     this.generation++; this.scope = ""; this.original = undefined;
     this.offSession?.(); this.offContext?.(); this.offSession = undefined; this.offContext = undefined;
@@ -76,6 +85,7 @@ Page({
   current(generation: number) { return this.visible && generation === this.generation && !!this.scope && this.scope === assetPageScopeKey() && canReadCycles(); },
   async load() {
     if (!this.visible || this.data.loading) return;
+    const completed = this.completedTermination;
     this.withdraw();
     if (!isSignedIn()) { relaunch(ROUTES.login); return; }
     const generation = this.generation;
@@ -87,7 +97,16 @@ Page({
       if (!scope || !canReadCycles()) throw new Error("缺少周期协议或原业务读取权限");
       this.scope = scope;
       this.owner = captureRescheduleOwner();
+      this.terminationOwner = canReviewCycleTermination() ? captureTerminationOwner() : undefined;
       if (!this.retained()) return;
+      if (completed && completed.scope === scope && canReviewCycleTermination() && completed.receipt.agreementId === this.query.agreementId) {
+        this.completedTermination = completed;
+        const receipt = completed.receipt;
+        this.setData({ terminationReceipt: ["已按原操作核实交回复核登记", "原操作 " + receipt.operationId,
+          "原协议 " + receipt.agreementId + " · 登记修订 " + receipt.revision + " · 通知修订 " + receipt.noticeRevision,
+          "原订单 " + receipt.orderId, "原登记时刻 " + receipt.occurredAt, "原来源摘要 " + receipt.sourceHash,
+          "收退款、押金、预授权及企业债权继续沿原单办理。"].join("\n") });
+      }
       const changed = () => { if (!this.current(generation)) { this.withdraw(); this.setData({ error: "本人、空间或地点已变化，请重新读取原协议。" }); } };
       this.offSession = sessionEvents.on(changed); this.offContext = contextEvents.on(changed);
       this.setData({ location: currentLocation()?.name ?? "全部受权地点" });
@@ -98,6 +117,9 @@ Page({
         if (view.agreementId !== this.query.agreementId || view.planHash !== view.plan?.planHash || view.quoteId !== view.plan.terms.quoteId
           || view.currency !== view.plan.currency || !Object.prototype.hasOwnProperty.call(statuses, view.status)
           || currentLocation()?.id && view.locationId !== currentLocation()?.id) throw new Error("原周期协议不在当前对象或地点范围");
+        const recorded = this.completedTermination?.receipt;
+        if (recorded && (view.revision < recorded.revision || view.planHash !== recorded.planHash || view.orderId !== recorded.orderId))
+          throw new Error("交回复核登记已核实，协议新版本尚未读回，请重新读取原协议");
         this.original = view; this.present(view);
       } else {
         const page = Number(this.query.page ?? 1), locationId = currentLocation()?.id;
@@ -113,7 +135,7 @@ Page({
       }
     } catch (error) {
       if (!this.visible || generation !== this.generation) return;
-      this.original = undefined; this.setData(initial());
+      this.original = undefined; this.setData({ ...initial(), terminationReceipt: this.data.terminationReceipt });
       this.fail(error);
       // 协议读取失联时仍可核对已保存的准备原号；失权由 fail 撤回整个页面范围。
       if (this.current(generation)) this.retained();
@@ -127,6 +149,7 @@ Page({
       text: ["服务区间 " + at(row.startAt) + " 至 " + at(row.endAt), "原周期区间 " + at(row.periodStartAt) + " 至 " + at(row.periodEndAt),
         "服务天数／原周期天数 " + row.days + " / " + row.periodDays, "出账时点 " + at(row.issueAt), "应付时点 " + at(row.dueAt), "原尾差（分） " + row.roundingCent].join("\n") }));
     this.setData({ loaded: true, title: statuses[view.status], orderId: view.orderId ?? "", canOrder: can("rental-os:order:view"),
+      terminationHistory: terminationHistory(view), canReviewTermination: view.status === "active" && !!view.orderId && canReviewCycleTermination(),
       canPrepare: canPrepareCycleReschedule() && view.status === "active" && !!view.orderId
         && (view.orderStatus === "reserved" || view.orderStatus === "ready_for_pickup"),
       preparedFacts: view.rescheduleProposal ? rescheduleFacts(view, view.rescheduleProposal.preview) : "",
@@ -191,11 +214,14 @@ Page({
   retained() {
     try {
       const ref = this.owner?.pending();
-      this.setData({ pending: ref ? "原操作 " + ref.operationId + " · 原协议 " + ref.agreementId + " · 提交修订 " + ref.revision + "。只可查询原结果，不可另号重办。" : "" });
+      const termination = this.terminationOwner?.pending();
+      this.setData({ pending: ref ? "原操作 " + ref.operationId + " · 原协议 " + ref.agreementId + " · 提交修订 " + ref.revision + "。只可查询原结果，不可另号重办。" : "",
+        terminationPending: termination ? "原终止操作 " + termination.operationId + " · 原协议 " + termination.agreementId
+          + " · 提交修订 " + termination.revision + " · 通知修订 " + termination.noticeRevision + "。请只查询原结果。" : "" });
       return true;
     } catch {
       this.withdraw();
-      this.setData({ error: "周期原操作引用无法读取，请保留本机记录核对，不可重新准备。" });
+      this.setData({ error: "周期原操作引用无法读取，请保留本机记录核对，不可重新办理。" });
       return false;
     }
   },
@@ -203,25 +229,29 @@ Page({
     if (this.timer) clearTimeout(this.timer); this.timer = undefined; this.offer = undefined;
     this.setData({ offerFacts: "", offerReady: false, accepted: false });
   },
+  clearTermination() {
+    this.terminationReview = undefined;
+    this.setData({ terminationSections: [], terminationReady: false, terminationContract: false, terminationOutstanding: false });
+  },
   fail(error: unknown) {
     const problem = describeError(error);
     if (["UNAUTHENTICATED", "AUTH_REQUIRED", "AUTH_EXPIRED", "FORBIDDEN", "NOT_FOUND", "STALE_CONTEXT"].includes(problem.code)) this.withdraw();
-    else this.clearOffer();
+    else { this.clearOffer(); this.clearTermination(); }
     this.setData({ error: problem.message });
   },
   onPrepareField(event: WechatMiniprogram.Input) {
-    if (!this.current(this.generation) || this.data.busy || this.data.pending) return;
+    if (!this.current(this.generation) || this.data.busy || this.data.pending || this.data.terminationPending) return;
     const field = event.currentTarget.dataset.field;
     if (field !== "quoteId" && field !== "reason") return;
     this.clearOffer(); this.setData({ [field]: event.detail.value });
   },
   onAcceptPrepare(event: WechatMiniprogram.CheckboxGroupChange) {
-    if (this.current(this.generation) && !this.data.busy && !this.data.pending) this.setData({ accepted: event.detail.value.includes("prepare") });
+    if (this.current(this.generation) && !this.data.busy && !this.data.pending && !this.data.terminationPending) this.setData({ accepted: event.detail.value.includes("prepare") });
   },
   async onPreparePreview() {
     const view = this.original, owner = this.owner, generation = this.generation, quoteId = this.data.quoteId.trim();
     if (!view || !owner || !this.current(generation) || this.data.busy || !canPrepareCycleReschedule()) return;
-    if (!this.retained() || this.data.pending) return;
+    if (!this.retained() || this.data.pending || this.data.terminationPending) return;
     this.clearOffer(); this.setData({ busy: true, error: "" });
     try {
       if (!idValid(quoteId) || quoteId === view.quoteId) throw new Error("请填写同原客户、商品及地点的新报价编号，不能复用初签报价");
@@ -237,7 +267,7 @@ Page({
   async onPrepare() {
     const view = this.original, owner = this.owner, offer = this.offer, generation = this.generation, reason = this.data.reason.trim();
     if (!view || !owner || !offer || !this.current(generation) || this.data.busy || !this.data.accepted || !canPrepareCycleReschedule()) return;
-    if (!this.retained() || this.data.pending) return;
+    if (!this.retained() || this.data.pending || this.data.terminationPending) return;
     const live = () => this.current(generation) && this.original === view && this.owner === owner;
     this.setData({ busy: true, error: "" });
     try {
@@ -260,6 +290,73 @@ Page({
     }
     finally { if (this.current(generation)) this.setData({ busy: false }); }
   },
+  async readTermination(view: RentalCycleAgreement) {
+    if (!canReviewCycleTermination()) throw new Error("缺少终止复核或原单财务读取权限");
+    const review = await cycles.terminationReview({ agreementId: view.agreementId, revision: view.revision, planHash: view.planHash });
+    if (!terminationReviewMatches(view, review)) throw new Error("终止依据已变化或缺失，请重新读取协议");
+    return review;
+  },
+  async onTerminationReview() {
+    const view = this.original, owner = this.terminationOwner, generation = this.generation;
+    if (!view || !owner || !this.current(generation) || this.data.busy || !this.data.canReviewTermination || !canReviewCycleTermination()) return;
+    if (!this.retained() || this.data.pending || this.data.terminationPending) return;
+    const live = () => this.current(generation) && this.original === view && this.terminationOwner === owner && owner.current();
+    this.clearTermination(); this.clearOffer(); this.setData({ busy: true, error: "" });
+    try {
+      const review = await this.readTermination(view);
+      if (!live()) return;
+      this.terminationReview = review;
+      this.setData({ terminationSections: presentTerminationReview(view, review), terminationReady: review.canRecord });
+    } catch (error) { if (live()) this.fail(error); }
+    finally { if (this.current(generation)) this.setData({ busy: false }); }
+  },
+  onTerminationAccept(event: WechatMiniprogram.CheckboxGroupChange) {
+    if (!this.current(this.generation) || this.data.busy || this.data.pending || this.data.terminationPending || !this.data.terminationReady) return;
+    this.setData({ terminationContract: event.detail.value.includes("contract"), terminationOutstanding: event.detail.value.includes("outstanding") });
+  },
+  async onTerminationRecord() {
+    const view = this.original, owner = this.terminationOwner, review = this.terminationReview, generation = this.generation;
+    if (!view || !owner || !review?.canRecord || !review.notice || !this.current(generation) || this.data.busy
+      || !this.data.terminationContract || !this.data.terminationOutstanding || !canReviewCycleTermination()) return;
+    if (!this.retained() || this.data.pending || this.data.terminationPending) return;
+    const live = () => this.current(generation) && this.original === view && this.terminationOwner === owner && owner.current();
+    this.setData({ busy: true, error: "" });
+    try {
+      const confirmed = await confirmDialog({ title: "登记原交回复核？", confirmText: "登记复核",
+        content: "原协议 " + view.agreementId + " · 修订 " + view.revision + " · 通知修订 " + review.notice.revision
+          + "\n整单归还登记 " + accountingTime(review.returnRecordedAt!, view.plan.timeZone)
+          + "\n已核对冻结条款和原单未结事项。收退款、押金、预授权及企业债权继续沿原单办理。" });
+      if (!confirmed || !live() || this.terminationReview !== review || !this.data.terminationContract || !this.data.terminationOutstanding) return;
+      const latest = await this.readTermination(view);
+      if (!live()) return;
+      if (!latest.canRecord || latest.sourceHash !== review.sourceHash || latest.basisVersion !== review.basisVersion
+        || latest.notice?.revision !== review.notice.revision) throw new Error("原交回、资金或通知已变化，请重新读取并核对");
+      const result = await owner.run(live, { orderId: review.orderId, input: { agreementId: view.agreementId, revision: view.revision,
+        planHash: view.planHash, operationId: newKey("cyc-termination"), noticeRevision: review.notice.revision, sourceHash: review.sourceHash,
+        confirmContractReview: true, acknowledgeOutstanding: true } });
+      if (live()) {
+        this.completedTermination = { receipt: result, scope: this.scope };
+        this.query.agreementId = result.agreementId; this.setData({ busy: false }); await this.load();
+      }
+    } catch (error) {
+      if (live()) { this.fail(error); if (live()) this.retained(); }
+    } finally { if (this.current(generation)) this.setData({ busy: false }); }
+  },
+  async onTerminationOriginal() {
+    const owner = this.terminationOwner, generation = this.generation;
+    if (!owner || !this.current(generation) || this.data.busy || !this.retained() || !this.data.terminationPending) return;
+    const live = () => this.current(generation) && this.terminationOwner === owner && owner.current();
+    this.clearTermination(); this.clearOffer(); this.setData({ busy: true, error: "" });
+    try {
+      const result = await owner.run(live);
+      if (live()) {
+        this.completedTermination = { receipt: result, scope: this.scope };
+        this.query.agreementId = result.agreementId; this.setData({ busy: false }); await this.load();
+      }
+    } catch (error) {
+      if (live()) { this.fail(error); if (live()) this.retained(); }
+    } finally { if (this.current(generation)) this.setData({ busy: false }); }
+  },
   async onOriginal() {
     const owner = this.owner, generation = this.generation;
     if (!owner || !this.current(generation) || this.data.busy || !this.retained() || !this.data.pending) return;
@@ -277,14 +374,14 @@ Page({
   onReload() { if (!this.data.busy) void this.load(); },
   onOpen(event: WechatMiniprogram.TouchEvent) {
     const id = event.currentTarget.dataset.id;
-    if (this.current(this.generation) && this.data.rows.some(row => row.id === id)) navigate(buildUrl(ROUTES.cycles, { agreementId: id }));
+    if (this.current(this.generation) && !this.data.busy && this.data.rows.some(row => row.id === id)) navigate(buildUrl(ROUTES.cycles, { agreementId: id }));
   },
   onOrder() {
-    if (this.current(this.generation) && idValid(this.original?.orderId) && can("rental-os:order:view")) navigate(buildUrl(ROUTES.order, { id: this.original!.orderId }));
+    if (this.current(this.generation) && !this.data.busy && idValid(this.original?.orderId) && can("rental-os:order:view")) navigate(buildUrl(ROUTES.order, { id: this.original!.orderId }));
   },
   onPage(event: WechatMiniprogram.TouchEvent) {
     const page = Number(event.currentTarget.dataset.page);
-    if (!this.current(this.generation) || this.data.loading || !Number.isSafeInteger(page) || page < 1 || page > this.data.pages) return;
+    if (!this.current(this.generation) || this.data.loading || this.data.busy || !Number.isSafeInteger(page) || page < 1 || page > this.data.pages) return;
     this.query.page = String(page); void this.load();
   }
 });

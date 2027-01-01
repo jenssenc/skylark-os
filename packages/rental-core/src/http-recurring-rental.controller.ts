@@ -47,6 +47,12 @@ export class ClientCyclesController {
   @Post("reschedule") @HttpCode(200) reschedule(@Req() req:Request,@Body() input:unknown) {
     return this.cycles.reschedule(personal(req),command(req,readCycleInput(cycleInputs.reschedule,input)));
   }
+  @Post("termination-notice") @HttpCode(200) terminationNotice(@Req() req:Request,@Body() input:unknown) {
+    return this.cycles.terminationNotice(personal(req),command(req,readCycleInput(cycleInputs.terminationNotice,input)));
+  }
+  @Post("termination-withdraw") @HttpCode(200) terminationWithdraw(@Req() req:Request,@Body() input:unknown) {
+    return this.cycles.terminationWithdraw(personal(req),command(req,readCycleInput(cycleInputs.terminationWithdraw,input)));
+  }
 }
 @Controller("rental/v1/cycles")
 export class RentalCyclesController {
@@ -71,6 +77,12 @@ export class RentalCyclesController {
   }
   @Post("reschedule-prepare") @HttpCode(200) reschedulePrepare(@Req() req:Request,@Body() input:unknown) {
     return this.cycles.reschedulePrepare(cycleActor(),command(req,readCycleInput(cycleInputs.reschedulePrepare,input)));
+  }
+  @Post("termination-review") @HttpCode(200) @Header("Cache-Control","no-store") terminationReview(@Body() input:unknown) {
+    return this.cycles.terminationReview(cycleActor(),readCycleInput(cycleInputs.terminationQuery,input));
+  }
+  @Post("termination-record") @HttpCode(200) terminationRecord(@Req() req:Request,@Body() input:unknown) {
+    return this.cycles.terminationRecord(cycleActor(),command(req,readCycleInput(cycleInputs.terminationRecord,input)));
   }
   @Post("draft") @HttpCode(200) draft(@Req() req:Request,@Body() input:unknown) {
     return this.cycles.draft(cycleActor(),command(req,readCycleInput(cycleInputs.draft,input)));

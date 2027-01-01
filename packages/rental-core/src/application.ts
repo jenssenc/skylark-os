@@ -159,7 +159,9 @@ export function createRentalApplication(input: {
   const industryEntitlement = createRentalIndustryEntitlement<Transaction>(subscriptions);
   const foundation = createRentalDomainFoundation<Transaction>({ database, configuration, events: participants.events,
     receiptCommitted: input.receiptCommitted,
-    industryEntitlement, waitlistDispatch: (tx, log) => waitlist.dispatch(tx, log) });
+    industryEntitlement, waitlistDispatch: (tx, log) => waitlist.dispatch(tx, log),
+    // 发送认领沿原通知事务回查异常、站点和收件人，不能用同一订单的其他消息代替。
+    dispatchIncident: (tx, log, recipient) => dispatch.notifications.beforeDispatch(tx, log, recipient) });
   const workerAuthority = typeof input.workerAuthority === "function" ? input.workerAuthority(foundation) : input.workerAuthority;
   const officialCalendarSources = new OfficialCalendarSourceService(database);
   const auth = new RentalAuthService(authSource, configuration, foundation.capabilities,
@@ -194,13 +196,16 @@ export function createRentalApplication(input: {
     industryEntitlement, workerAuthority);
   const cycles = new RecurringRentalApplication({ database, foundation, client, customers, primary },industryEntitlement);
   const claimMaterials = new InspectionClaimMaterialsApplication({ database, foundation, integrations, client, entitlement: industryEntitlement });
-  const claims = new InspectionClaimsApplication({ database, foundation, claimMaterials, entitlement: industryEntitlement }, participants.insurance);
+  const claims = new InspectionClaimsApplication({ database, foundation, claimMaterials, entitlement: industryEntitlement,
+    insuranceClaimPartnerSources: (tx, tenantId, orderId, caseId) =>
+      primary.core.partnerAgreements(tenantId).insuranceClaimSources(tx, tenantId, orderId, caseId)
+  }, participants.insurance);
   const insurance = new RentalInsuranceApplication({ database, foundation, entitlement: industryEntitlement }, participants.insurance);
   const preventiveServices = { database, foundation, primary, fileAccess: integrations.fileAccess, entitlement: industryEntitlement };
   const preventive = new PreventiveMaintenanceApplication(preventiveServices);
-  const dispatchServices = { database, authSource, foundation, clientAuth: client.auth, fileAccess: integrations.fileAccess,
+  const dispatchServices = { database, authSource, foundation, primary, clientAuth: client.auth, fileAccess: integrations.fileAccess,
     entitlement: industryEntitlement, external: participants.dispatch };
-  const dispatch = new TransportDispatchApplication(dispatchServices);
+  const dispatch: TransportDispatchApplication = new TransportDispatchApplication(dispatchServices);
   const forecast = new RentalForecastApplication({ database, primary, customers, foundation, preventive, preventiveServices,
     dispatch, dispatchServices }, industryEntitlement);
   const workers = createRentalApplicationParticipants<Transaction>({ database, facts: foundation.coreFacts, ...primary,

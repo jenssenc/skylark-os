@@ -1,5 +1,5 @@
 import type { AdminMessages } from "@rental-os/platform-admin/locale";
-import type { DispatchCommand, DispatchExternalAvailability, DispatchIncident, DispatchRouteDetail } from "@rental-os/rental-core";
+import type { DispatchCarrierEvent, DispatchCommand, DispatchExternalAvailability, DispatchIncident, DispatchRouteDetail } from "@rental-os/rental-core";
 
 export const directionLabels = { outbound: "自营送出", collection: "上门回收" };
 export const resourceLabels = { driver: "配送人员", capacity: "核定运力" };
@@ -25,6 +25,10 @@ export const externalCapabilityLabels: Record<DispatchExternalAvailability["code
   provider_timeout: "原运输服务查询超时，继续沿原号核对",
   evidence_incomplete: "原运输来源、采样或完整结果待核"
 };
+export const carrierObservationLabels: Record<DispatchCarrierEvent["status"], string> = {
+  pending: "承运待处理", in_transit: "承运途中", delivered: "承运方已记送达",
+  exception: "承运异常", cancelled: "承运单已取消", unknown: "承运结果待核"
+};
 export const originLabels: Record<string, string> = {
   order: "原订单", exchange: "换货", extension: "续租", not_started: "未开始", in_progress: "执行中", in_transit: "在途",
   received: "已签收", returned: "已返源", dispatch: "实际调出", receive: "目的地签收", return_to_source: "确认返源",
@@ -33,6 +37,31 @@ export const originLabels: Record<string, string> = {
 };
 
 export const dispatchMessages: AdminMessages = {
+  "未交付数量件的原异常处置": "Original incident disposition for undelivered quantity items",
+  "数量件处置方式": "Quantity item disposition",
+  "核对已登记的原库存处置": "Verify the recorded original stock disposition",
+  "本次一并登记实际处置": "Record the actual disposition with this intake",
+  "登记实际损失或维修隔离须有当前库存管理权，请由获权人员办理。": "Current stock management permission is required to record actual losses or repair quarantine. Ask an authorized operator to process them.",
+  "按原异常份额登记实际损失或维修隔离，客户原预占保留，后续沿原订单处理。": "Record actual losses or repair quarantine for the original incident portions. Customer reservations remain in place for follow-up through the original order.",
+  "原异常数量": "Original incident quantity", "实际处置": "Actual disposition",
+  "登记维修隔离": "Record repair quarantine", "登记实际损失": "Record actual loss", "原处置凭据": "Original disposition evidence",
+  "已核对该原分配的异常数量及处置凭据": "I checked the incident quantity and disposition evidence for this original allocation.",
+  "请逐项核对异常数量与原处置凭据": "Check each incident quantity and its original disposition evidence.",
+  "原异常数量依据待核，请重新读取任务。": "The original incident quantity evidence needs verification. Read the task again.",
+  "运输数量处置须有当前库存管理权及原订单、地点范围": "Transport quantity disposition requires current stock management permission and access to the original order and location.",
+  "运输数量处置与本次原接收不符": "The transport quantity disposition differs from this original intake.",
+  "运输数量处置缺少同一异常修订的原件": "The transport quantity disposition lacks the original record for the same incident revision.",
+  "异常原分配重复或缺失": "Original incident allocations are duplicated or missing.",
+  "当前范围未找到异常原订单": "The original incident order is unavailable in the current scope.",
+  "运输数量处置仅适用于原数量型库存": "Transport quantity disposition applies to the original quantity-based stock.",
+  "本次异常已有原库存处置，请沿原件核对，不能另行重复减量或隔离": "An original stock disposition already exists for this incident. Verify that record before any further stock handling.",
+  "运输异常处置的原分配、地点、实际份额或处置方式不符": "The original allocation, location, actual portion or disposition type differs from the transport incident.",
+  "运输异常处置超过原有效预占份额": "The transport incident disposition exceeds the original active reservation portion.",
+  "原在手量不足或异常份额已被其他隔离占用，请先核对原库存": "Original stock on hand is insufficient, or another quarantine already uses the incident portion. Check the original stock first.",
+  "原库存余额已变化，运输损失不能提交": "The original stock balance changed. Review it before submitting the transport loss.",
+  "运输异常数量件缺少原订单分配及预占": "The transport incident quantity items lack their original order allocations and reservations.",
+  "运输异常原分配重复": "Original allocations are duplicated in the transport incident.",
+  "运输损失不能扣除其他原维修隔离份额": "The transport loss would consume stock held by another original repair quarantine. Check the original stock first.",
   "返仓物品与原冻结清单无法核对，请重新读取任务。": "Returned goods could not be matched to the original frozen manifest. Read the task again.",
   "接管物品与原冻结清单无法核对，请重新读取任务。": "Handover goods could not be matched to the original frozen manifest. Read the task again.",
   "本趟原计划数量": "Original quantity planned for this trip", "本次返仓数量": "Quantity returning on this trip",
@@ -96,8 +125,19 @@ export const dispatchMessages: AdminMessages = {
   "承运观察状态": "Observed carrier state", "供应方采样时点": "Provider observation time", "原事件号": "Original event ID",
   "承运待处理": "Carrier processing pending", "承运途中": "Carrier in transit", "承运方已记送达": "Carrier reports delivery",
   "承运异常": "Carrier exception", "承运单已取消": "Carrier order cancelled", "承运结果待核": "Carrier outcome unverified",
+  "本次承运事件未查全，未列事件仍待核。": "Carrier events are incomplete in this result. Unlisted events still need verification.",
+  "核对原承运回调": "Check original carrier callback", "回调核对方式": "Callback lookup method",
+  "按原回执号": "By original receipt ID", "按原供应方事件号": "By original provider event ID",
+  "原回执号": "Original receipt ID", "原回执号（64 位 SHA-256）": "Original receipt ID (64-character SHA-256)",
+  "请核对原回执号或原供应方、方向及事件号。": "Check the original receipt ID or the original provider, direction and event ID.",
+  "承运回调原件不符，请保留原号并重新核对。": "The original carrier callback does not match. Keep its reference and check again.",
+  "原承运回调留据待核，请继续沿同一原号核对。": "The original carrier callback receipt is unverified. Keep checking the same reference.",
+  "原承运回调已留据": "Original carrier callback recorded", "回调留据时间": "Callback recorded at",
+  "回调留据与供应方当前查询分别核对，原交付、计租及库存仍沿原订单和仓库验收办理。": "Review callback receipts and current provider queries separately. Use the original order and warehouse acceptance for handover, rental timing and inventory.",
   "承运观察沿原外部单核对，交付、计租和库存恢复仍由原订单及仓库验收确认。": "Review carrier observations against the original external order. The original order and warehouse acceptance confirm handover, rental timing and stock recovery.",
   "查询本修订地图观察": "Query map observation for this revision", "调度出发点": "Dispatch origin",
+  "接管出发点": "Departure point after custody handover", "地图所用安排修订": "Arrangement revision used by the map",
+  "接管后路线出发时间": "Route departure after custody handover",
   "原路线出发时间": "Original route departure", "观察有效期": "Observation expires", "地图时效来源": "Routing time source",
   "实时交通": "Live traffic", "历史交通": "Historical traffic", "静态路网": "Static road network",
   "路线区间": "Route leg", "距离（米）": "Distance (m)", "行驶时间（秒）": "Travel time (s)", "地图预计到达": "Map estimated arrival",
@@ -133,6 +173,9 @@ export const dispatchMessages: AdminMessages = {
   "有效占用": "Active reservations", "路线状态": "Route status", "路线详情": "Route details", "路线编号": "Route ID",
   "重新排程": "Reschedule", "历史修订仅供核对": "Historical revision, read only", "修订 / 排程修订": "Revision / plan revision",
   "当前站序": "Current stop", "已走完站点": "All stops visited", "关联原收据": "Source receipt", "异常凭证": "Incident evidence",
+  "异常类型": "Incident type", "异常原件修订": "Original incident revision", "当前异常": "Current incident",
+  "返仓起因": "Reason for the return", "返仓起因与当前异常": "Return reason and current incident",
+  "返仓起因原件待核，请核对原异常修订。": "The original reason for the return is unverified. Check the original incident revision.",
   "实物保管情况": "Goods in custody", "联系尝试": "Contact attempts", "库存来源单号": "Inventory source document",
   "异常分配与数量": "Affected allocation and quantity", "中止返仓清单": "Return manifest after incident", "原分配与数量": "Allocation and quantity",
   "对应原订单": "Related original order", "原订单归属待核": "Original order association unverified",

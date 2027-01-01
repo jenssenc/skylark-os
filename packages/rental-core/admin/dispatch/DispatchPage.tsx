@@ -116,15 +116,17 @@ function DispatchWorkspace({ scope, reset }: { scope: string; reset(): void }) {
       {valid && <DispatchConnections key={JSON.stringify([scope, locationId])} work={work} locationId={locationId} zone={zone} />}
       {valid && !calendar.isFetching ? <DispatchContent key={JSON.stringify([params.toString(), locationId, generation, zone])}
         work={work} locationId={locationId} params={params} zone={zone} change={change} open={open} complete={complete}
+        appointmentTimeZone={configuredZone}
         initialTab={restoreCost ? "costs" : undefined} />
         : !valid && <p>{t("请选择当前获权的调度地点")}</p>}
     </RecordDetailStack>
   </CorePage>;
 }
 
-function DispatchContent({ work, locationId, zone, params, change, open, complete, initialTab }: {
+function DispatchContent({ work, locationId, zone, params, change, open, complete, initialTab, appointmentTimeZone }: {
   work: DispatchWork; locationId: string; zone: string; params: URLSearchParams; change(values: Record<string, string | undefined>): void;
   open(id: string, revision?: number): void; complete(receipt: VerifiedDispatch): void; initialTab?: "costs";
+  appointmentTimeZone?: string;
 }) {
   const { t } = useLocale();
   const { session } = useRentalOrderContext();
@@ -146,6 +148,7 @@ function DispatchContent({ work, locationId, zone, params, change, open, complet
     <Tabs activeKey={tab} items={tabs} onChange={tab => change({ tab, routeId: undefined, revision: undefined,
       source: undefined, sourceOrderId: undefined, assetId: undefined, transferId: undefined })} />
     {tab === "sources" && <DispatchSources work={work} locationId={locationId} zone={zone}
+      allowAppointmentCorrection appointmentTimeZone={appointmentTimeZone}
       params={params} routes={work.routes ? orderId => change({ tab: "routes", orderId, after: undefined, state: undefined,
         driverId: undefined, capacityId: undefined, revision: undefined, routeId: undefined }) : undefined}
       choose={!blocked && work.manage && zone && work.orders ? initial => edit({ action: "new", initial }) : undefined} />}

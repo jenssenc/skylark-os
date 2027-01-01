@@ -344,8 +344,9 @@ Page({
         order.lines.map(line => line.itemGroupName + " × " + line.quantity).join("、"),
         "下单约定租期 " + this.at(order.startAt) + " 至 " + this.at(order.endAt),
         order.effectiveEndAt && order.effectiveEndAt !== order.endAt && "约定归还 " + this.at(order.effectiveEndAt),
-        ...(verified && allocations.length > 0 ? allocations.map(row => [lines.get(row.orderLineId)!.itemGroupName + " × " + row.quantity,
-          allocationLabel(row.status), row.assetNo].filter(Boolean).join(" · ")) : [verified ? "尚无履约分配" : "履约明细待核实"]),
+        ...(verified && allocations.length > 0 ? allocations.map(row => ["原订单行 " + lines.get(row.orderLineId)!.itemGroupName + " × " + row.quantity,
+          allocationLabel(row.status), row.assetNo].filter(Boolean).join(" · ")
+          + "\n原行号 " + row.orderLineId + " · 原分配 " + row.id) : [verified ? "尚无履约分配" : "履约明细待核实"]),
         source ? orderSourceFacts(source, order, value => this.at(value)) : "实际领取与归还时刻待核实。",
         order.status === "cancelled" && "订单已取消，原候补保留转单记录。仍有需要可按原清单重新找货。"
       ].filter(Boolean).join("\n") });

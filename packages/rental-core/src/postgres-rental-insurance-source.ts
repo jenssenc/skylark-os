@@ -7,6 +7,7 @@ import { assetProfileId as id } from "./asset-operating-profile";
 import { insuranceHash, insuranceSubject, insuranceTime } from "./rental-insurance";
 import { insuranceLineQuantities } from "./rental-insurance-quantities";
 import { insuranceAllocationOrigin, insuranceAllocationOrigins } from "./rental-insurance-subject-origins";
+import { readInsuranceAllocationReturns } from "./postgres-rental-insurance-returns";
 import { inventoryBasisGroups } from "./quote-inventory-basis";
 import type { RentalQuoteInventoryBasis } from "./contracts";
 import type { InsuranceOrderSource, InsuranceScope } from "./rental-insurance-ports";
@@ -32,7 +33,8 @@ export async function readInsuranceOrderSource(tx: Prisma.TransactionClient, act
   const { tenantId, workspaceId, orderId } = scope;
   const order = await tx.rentalOrder.findFirst({ where: { tenantId, workspaceId, id: orderId },
     select: { orderNo: true, currency: true, categoryCode: true, customerId: true, customerType: true, startAt: true, endAt: true,
-      effectiveEndAt: true, carrierRentalDueAt: true, fulfillmentLocationId: true, returnLocationId: true, status: true,
+      effectiveEndAt: true, carrierRentalDueAt: true, actualRentalStartAt: true, fulfillmentMode: true,
+      fulfillmentLocationId: true, returnLocationId: true, status: true,
       updatedAt: true, serviceSnapshots: true, membershipSnapshot: true, quoteId: true } });
   if (!order) throw new NotFoundException("原保险订单不在当前范围");
   const owner = { tenantId: true, workspaceId: true } as const;
@@ -60,9 +62,11 @@ export async function readInsuranceOrderSource(tx: Prisma.TransactionClient, act
     const line = byLine.get(allocation.orderLineId);
     // 换货可沿同一订单行产生不同型号的真实分配，冻结实际标的而非套回当前行型号。
     const itemGroupId = allocation.itemGroupId ?? allocation.asset?.itemGroupId;
+    // 已归还实物后续可维护型号，历史标的沿明确保存的原分配型号及领取份额核验。
+    const historicalGroup = allocation.status === "returned" && allocation.itemGroupId !== null;
     if (!line || !itemGroupId || allocation.itemGroup && !local(allocation.itemGroup)
       || allocation.assetId && (!allocation.asset || !local(allocation.asset) || allocation.quantity !== 1
-        || allocation.asset.itemGroupId !== itemGroupId))
+        || !historicalGroup && allocation.asset.itemGroupId !== itemGroupId))
       throw new ConflictException("原投保分配与订单行不可核对");
     return { kind: "allocation" as const, allocationId: allocation.id, orderLineId: line.id,
       itemGroupId, assetId: allocation.assetId, quantity: allocation.quantity };
@@ -92,13 +96,17 @@ export async function readInsuranceOrderSource(tx: Prisma.TransactionClient, act
         discoveredAt: inspection.createdAt.toISOString() });
     }
   }
-  const origins = insuranceAllocationOrigins(allocations.map((allocation, index) =>
-    ({ subject: assigned[index], status: allocation.status, metadata: allocation.metadata })));
+  const returns = await readInsuranceAllocationReturns(tx, scope, order,
+    insuranceAllocationOrigins(allocations.map((allocation, index) =>
+      ({ subject: assigned[index], status: allocation.status, metadata: allocation.metadata }))),
+    new Map(allocations.map(allocation => [allocation.id, allocation.status])));
+  const origins = returns.origins;
   const version = hash([scope, { ...order, startAt: order.startAt.toISOString(), endAt: order.endAt.toISOString(),
     effectiveEndAt: order.effectiveEndAt?.toISOString(), carrierRentalDueAt: order.carrierRentalDueAt?.toISOString(),
+    actualRentalStartAt: order.actualRentalStartAt?.toISOString(),
     updatedAt: order.updatedAt.toISOString() }, lines, allocations,
     reservations.map(hold => ({ ...hold, updatedAt: hold.updatedAt.toISOString() })), groups ?? null,
-    inspections.map(item => ({ ...item, createdAt: item.createdAt.toISOString() })), origins]);
+    inspections.map(item => ({ ...item, createdAt: item.createdAt.toISOString() })), origins, returns.version]);
   const result = insuranceOrderSource.safeParse({ ...scope, orderNo: order.orderNo, orderVersion: order.updatedAt.toISOString(),
     sourceVersion: version, currency: order.currency, categoryCode: order.categoryCode,
     customerId: order.customerId, customerType: order.customerType,

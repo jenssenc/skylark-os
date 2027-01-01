@@ -15,6 +15,7 @@ import { CycleRescheduleEditor, CycleRescheduleRecords } from "./CycleReschedule
 import { CycleBillDirectory } from "./CycleBillDirectory";
 import { CyclePlan, CycleRenewals, cycleTime, useCycleExpired } from "./CyclePlan";
 import { CycleFulfillment } from "./CycleFulfillment";
+import { CycleTermination } from "./CycleTermination";
 import { detailStatusLabels } from "./orderDetailPresentation";
 import { cycleChannels, cycleCollections, cycleOutcomes, cycleReviews, cycleStatuses } from "./cycle-messages";
 import { OrderMoney } from "./OrderDetailSummary";
@@ -126,7 +127,7 @@ function Agreements({ scope, agreementId }: { scope: string; agreementId?: strin
       {agreementId && (!cycleId(agreementId) ? <Alert type="warning" title={t("当前周期原件不可用，请重新读取。")} />
         : <QueryState loading={detail.isPending || detail.isFetching} error={detail.error} onRetry={() => detail.refetch({ throwOnError: true })}>
           {value && <AgreementDetails view={value} operation={operation} current={() => available() && current.current === value}
-            reload={() => detail.refetch({ throwOnError: true })} disabled={!!editing || !!operation.pending || operation.busy} open={action => {
+            reload={() => detail.refetch({ throwOnError: true })} onComplete={complete} disabled={!!editing || !!operation.pending || operation.busy} open={action => {
               operation.check(action);
               if (current.current === value && operation.allowed(action)) {
                 const bill = value.bills.find(row => row.billId === params.get("selectedBill"));
@@ -175,9 +176,10 @@ function Agreements({ scope, agreementId }: { scope: string; agreementId?: strin
   </CorePage>;
 }
 
-function AgreementDetails({ view, operation, current, disabled, open, reload }: {
+function AgreementDetails({ view, operation, current, disabled, open, reload, onComplete }: {
   view: RentalCycleAgreement; operation: ReturnType<typeof useCycleOperation>; current(): boolean; disabled: boolean;
   open(action: CyclePanelEdit["action"]): void; reload(): Promise<unknown>;
+  onComplete(result: RentalCycleReceipt): Promise<void>;
 }) {
   const { t, locale } = useLocale(), host = useCorePageHost(), { compact, toggle } = useCompactList();
   const [params] = useSearchParams();
@@ -225,6 +227,8 @@ function AgreementDetails({ view, operation, current, disabled, open, reload }: 
         onClick={() => open("contact")}>{t("登记逾期沟通")}</Button>}
     </ListSection>
     {view.status === "active" && <CycleRescheduleRecords view={view} />}
+    {view.status === "active" && <CycleTermination key={JSON.stringify([view.agreementId, view.revision, view.observedAt])}
+      view={view} operation={operation} current={current} disabled={disabled || operation.blocked} onComplete={onComplete} />}
     {view.status === "active" && view.progress && <CycleFulfillment view={view} progress={view.progress}
       financial={operation.canViewFinance()} />}
     {view.correction && <ListSection title={t("账期更正记录")}><RecordFacts items={[

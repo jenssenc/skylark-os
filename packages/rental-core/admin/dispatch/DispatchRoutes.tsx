@@ -7,11 +7,13 @@ import { Alert, Button, Checkbox, DataTableText, Drawer, Form, Input, ListFilter
 import { DISPATCH_STATES, dispatchList, dispatchRouteResources, type DispatchRouteDetail } from "@rental-os/rental-core";
 import { useRentalOrderContext } from "../orders/page-context";
 import { DispatchEditor, type DispatchEditorProps, type DispatchFields } from "./DispatchEditor";
-import { DispatchJourney, DispatchOrder, DispatchTimeField, dispatchManifestPortions, dispatchTime, matchesManifest } from "./DispatchFacts";
+import { DispatchJourney, DispatchOrder, DispatchTimeField, dispatchManifestPortions, dispatchTime } from "./DispatchFacts";
 import { DispatchResources } from "./DispatchResources";
 import { DispatchRoutingRecord } from "./DispatchExternalRecords";
 import { DispatchCosts } from "./DispatchCosts";
 import { DispatchReliefDetails } from "./DispatchRelief";
+import { DispatchFollowUp } from "./DispatchFollowUp";
+import { useDispatchFollowUpText } from "./follow-up-messages";
 import { actionLabels, incidentLabels, resourceLabels, stateLabels } from "./messages";
 import { type DispatchWork, useDispatchRead } from "./useDispatch";
 
@@ -73,6 +75,42 @@ export function DispatchRoutes({ work, locationId, zone, open, params, change }:
   </RecordDetailStack>;
 }
 
+function RouteIncident({ title, incident, route, open, work }: {
+  title: string; incident: NonNullable<DispatchRouteDetail["incident"]>; route: DispatchRouteDetail;
+  open(id: string, revision?: number): void; work: DispatchWork;
+}) {
+  const { t } = useLocale();
+  const { t: followUpText } = useDispatchFollowUpText();
+  const [followUp, setFollowUp] = useState(false);
+  // 原异常沿同一排程修订回读，物品归属只核对该修订的冻结清单。
+  const affected = dispatchManifestPortions(route.plan, route.preview, incident.affected);
+  const revision = incident.revision;
+  const canOpen = revision !== undefined && Number.isSafeInteger(revision) && revision > 0 && revision <= route.revision;
+  return <ListSection title={t(title)}><RecordFacts items={[
+    { key: "kind", label: t("异常类型"), value: t(incidentLabels[incident.kind]) },
+    { key: "revision", label: t("异常原件修订"), value: canOpen
+      ? <Button type="link" onClick={() => open(route.routeId, revision)}>{revision}</Button> : t("待核实") },
+    { key: "reference", label: t("异常凭证"), value: incident.reference },
+    { key: "custody", label: t("实物保管情况"), value: incident.custody },
+    { key: "attempt", label: t("联系尝试"), value: incident.contactAttempt ?? "—" },
+    { key: "position", label: t("位置依据"), value: incident.positionReference ?? "—" },
+    ...(incident.stockSourceDocumentNo ? [{ key: "stock", label: t("库存来源单号"), value: incident.stockSourceDocumentNo }] : []),
+    ...(incident.affected ?? []).flatMap((row, index) => {
+      const original = affected?.[index];
+      const key = row.allocationId + "/" + index;
+      return [
+        { key, label: t("异常分配与数量"), value: row.allocationId + " × " + row.quantity },
+        { key: key + "/order", label: t("对应原订单"), value: original
+          ? <DispatchOrder id={original.orderId} /> : t("原订单归属待核") }
+      ];
+    })
+  ]} />{!!incident.affected?.length && <p>{t("按本次冻结清单定位原订单，检查、案件与费用仍沿原单办理。")}</p>}
+    {canOpen && <Button onClick={() => { work.check(); setFollowUp(true); }}>{followUpText("核对原异常后续")}</Button>}
+    {followUp && <DispatchFollowUp key={JSON.stringify([work.scope, route.routeId, route.revision, revision])}
+      work={work} route={route} incident={incident} close={() => setFollowUp(false)} />}
+  </ListSection>;
+}
+
 export function DispatchRouteDetails({ work, locationId, id, revision, open, edit }: RouteProps & {
   id: string; revision?: number; edit?(input: RouteEdit): void;
 }) {
@@ -87,11 +125,12 @@ export function DispatchRouteDetails({ work, locationId, id, revision, open, edi
   });
   const route = query.value;
   if (!route) return <QueryState {...query}>{null}</QueryState>;
-  const { plan, preview, incident, returnLoad } = route;
+  const { plan, preview, incident, returnIncident, returnLoad } = route;
+  const sameIncident = incident?.revision !== undefined && Number.isSafeInteger(incident.revision) && incident.revision > 0
+    && incident.revision === returnIncident?.revision;
   const resources = dispatchRouteResources(route);
   const returningGoods = returnLoad?.goods ?? (route.execution?.plan.mode === "return" ? route.execution.preview.goods : undefined);
   const returningItems = dispatchManifestPortions(plan, preview, returningGoods);
-  const manifest = matchesManifest(plan, preview) ? preview.manifest : undefined;
   const at = (date: string) => dispatchTime(date, preview.timeZone, locale);
   const mutable = !revision && edit && work.manage && !!route.reason;
   const assignable = mutable && ["assigned", "accepted", "declined"].includes(route.state);
@@ -144,23 +183,10 @@ export function DispatchRouteDetails({ work, locationId, id, revision, open, edi
       ]}/>
       <DispatchReliefDetails route={route} plan={route.execution.plan} preview={route.execution.preview} />
     </ListSection>}
-    {incident && <ListSection title={t(incidentLabels[incident.kind])}><RecordFacts items={[
-      { key: "reference", label: t("异常凭证"), value: incident.reference }, { key: "custody", label: t("实物保管情况"), value: incident.custody },
-      { key: "attempt", label: t("联系尝试"), value: incident.contactAttempt ?? "—" },
-      { key: "position", label: t("位置依据"), value: incident.positionReference ?? "—" },
-      ...(incident.stockSourceDocumentNo ? [{ key: "stock", label: t("库存来源单号"), value: incident.stockSourceDocumentNo }] : []),
-      ...(incident.affected ?? []).flatMap(row => {
-        const matches = manifest?.flatMap(entry => entry.items.filter(item => item.allocationId === row.allocationId)
-          .map(item => ({ orderId: entry.orderId, item }))) ?? [];
-        const original = matches.length === 1 && Number.isSafeInteger(row.quantity) && row.quantity > 0
-          && row.quantity <= matches[0].item.quantity ? matches[0] : undefined;
-        return [
-          { key: row.allocationId, label: t("异常分配与数量"), value: row.allocationId + " × " + row.quantity },
-          { key: row.allocationId + "/order", label: t("对应原订单"), value: original
-            ? <DispatchOrder id={original.orderId} /> : t("原订单归属待核") }
-        ];
-      })
-    ]} />{!!incident.affected?.length && <p>{t("按本次冻结清单定位原订单，检查、案件与费用仍沿原单办理。")}</p>}</ListSection>}
+    {returningGoods && !returnIncident && <Alert type="warning" title={t("返仓起因原件待核，请核对原异常修订。")} />}
+    {returnIncident && <RouteIncident title={sameIncident ? "返仓起因与当前异常" : "返仓起因"}
+      incident={returnIncident} route={route} open={open} work={work} />}
+    {incident && !sameIncident && <RouteIncident title="当前异常" incident={incident} route={route} open={open} work={work} />}
     {returnLoad && <ListSection title={t("中止返仓清单")}><RecordDetailStack>
       {!returningItems && <Alert type="warning" title={t("返仓物品与原冻结清单无法核对，请重新读取任务。")} />}
       <RecordFacts items={[
@@ -189,11 +215,30 @@ export function DispatchRouteDetails({ work, locationId, id, revision, open, edi
   </RecordDetailStack>;
 }
 
+function returnStockParts(route: DispatchRouteDetail) {
+  const original = route.returnIncident;
+  if (!original || !["missing", "lost", "damage"].includes(original.kind)
+    || typeof original.revision !== "number" || !Number.isSafeInteger(original.revision)
+    || original.revision < 1 || original.revision >= route.revision
+    || !original.stockSourceDocumentNo?.trim()) return null;
+  const affected = dispatchManifestPortions(route.plan, route.preview, original.affected);
+  if (!affected) return null;
+  const undelivered = new Set(route.preview.manifest!.flatMap((entry, index) =>
+    index + 1 >= route.stop && route.plan.stops[index].source.direction === "outbound"
+      ? entry.items.map(item => item.allocationId) : []));
+  return { original, action: original.kind === "damage" ? "repair" as const : "loss" as const,
+    items: affected.filter(item => item.assetId === null && undelivered.has(item.allocationId)) };
+}
+
 export function RouteClosure({ action, route, ...props }: DispatchEditorProps & { route: DispatchRouteDetail; action: "cancel" | "receive_return" }) {
   const { t } = useLocale();
+  const { session, getSession } = useRentalOrderContext();
   const [form] = Form.useForm<DispatchFields>();
+  const stockMode = Form.useWatch("stockMode", form);
   const goods = route.returnLoad?.goods ?? (route.execution?.plan.mode === "return" ? route.execution.preview.goods : undefined);
   const items = dispatchManifestPortions(route.plan, route.preview, goods);
+  const stock = returnStockParts(route);
+  const canRecordStock = session.hasPermission("rental-core:asset:manage") && !!stock?.items.length;
   const returns = route.plan.stops.flatMap((row, index) => row.source.direction === "collection" && index + 1 < route.stop
     ? [{ stop: index + 1, id: row.source.orderId }] : []);
   const payload = () => {
@@ -202,10 +247,19 @@ export function RouteClosure({ action, route, ...props }: DispatchEditorProps & 
     if (action === "cancel") return event;
     const checked = values.checked as boolean[] | undefined;
     if (!goods || !items || items.some((_, index) => !checked?.[index])) throw new Error(t("请逐项核对返仓物品"));
-    return { ...event, goods, reference: values.reference, returns: returns.map(row => ({ stop: row.stop, reference: values["receipt" + row.stop] })) };
+    const stockDispositions = values.stockMode === "record" ? stock?.items.map((item, index) => {
+      const reference = values["stockReference" + index];
+      if (!getSession().hasPermission("rental-core:asset:manage") || values["stockChecked" + index] !== true
+        || typeof reference !== "string" || !reference.trim()) throw new Error(t("请逐项核对异常数量与原处置凭据"));
+      return { allocationId: item.allocationId, quantity: item.quantity, action: stock.action, reference: reference.trim() };
+    }) : undefined;
+    if (values.stockMode === "record" && !stockDispositions?.length) throw new Error(t("原异常数量依据待核，请重新读取任务。"));
+    return { ...event, goods, reference: values.reference, returns: returns.map(row => ({ stop: row.stop, reference: values["receipt" + row.stop] })),
+      ...(stockDispositions && { stockDispositions }) };
   };
   return <DispatchEditor {...props} identity={route.routeId + "/" + route.revision} title={actionLabels[action]} form={form}
-    revision={route.revision} action={action} payload={payload} canSave={action === "cancel" || items !== null}>
+    initial={{ stockMode: "existing" }} revision={route.revision} action={action} payload={payload}
+    canSave={action === "cancel" || items !== null && (stockMode !== "record" || canRecordStock)}>
     <p>{route.routeId} · {t("修订")} {route.revision} · {t(stateLabels[route.state])}</p>
     <DispatchTimeField name="occurredAt" label="发生时间" zone={route.preview.timeZone} />
     {action === "receive_return" && <>
@@ -226,6 +280,38 @@ export function RouteClosure({ action, route, ...props }: DispatchEditorProps & 
         </Form.Item>
       </RecordDetailStack>)}
       {items?.length === 0 && <p>{t("原返仓清单无随车物品，请核对原凭证及各站验收。")}</p>}
+      {!!stock?.items.length && <ListSection title={t("未交付数量件的原异常处置")}>
+        <RecordFacts items={[
+          { key: "revision", label: t("原故障修订"), value: stock.original.revision },
+          { key: "source", label: t("库存来源单号"), value: stock.original.stockSourceDocumentNo, wide: true },
+          { key: "kind", label: t("异常类型"), value: t(incidentLabels[stock.original.kind]) }
+        ]} />
+        {canRecordStock ? <Form.Item name="stockMode" label={t("数量件处置方式")}>
+          <Select options={[
+            { value: "existing", label: t("核对已登记的原库存处置") },
+            { value: "record", label: t("本次一并登记实际处置") }
+          ]} placeholder={t("核对已登记的原库存处置")} />
+        </Form.Item> : <p>{t("登记实际损失或维修隔离须有当前库存管理权，请由获权人员办理。")}</p>}
+        {stockMode === "record" && canRecordStock && <RecordDetailStack>
+          <Alert type="warning" title={t("按原异常份额登记实际损失或维修隔离，客户原预占保留，后续沿原订单处理。")} />
+          {stock.items.map((item, index) => <RecordDetailStack key={item.allocationId}>
+            <RecordFacts items={[
+              { key: "order", label: t("原订单"), value: <DispatchOrder id={item.orderId} />, wide: true },
+              { key: "line", label: t("原订单行"), value: item.orderLineId, wide: true },
+              { key: "allocation", label: t("原分配编号"), value: item.allocationId, wide: true },
+              { key: "model", label: t("型号编号"), value: item.itemGroupId },
+              { key: "quantity", label: t("原异常数量"), value: item.quantity },
+              { key: "action", label: t("实际处置"), value: t(stock.action === "repair" ? "登记维修隔离" : "登记实际损失") }
+            ]} />
+            <Form.Item name={"stockReference" + index} label={t("原处置凭据")} rules={[{ required: true, whitespace: true }]}>
+              <Input maxLength={191} />
+            </Form.Item>
+            <Form.Item name={"stockChecked" + index} valuePropName="checked">
+              <Checkbox>{t("已核对该原分配的异常数量及处置凭据")}</Checkbox>
+            </Form.Item>
+          </RecordDetailStack>)}
+        </RecordDetailStack>}
+      </ListSection>}
       {returns.map(row => <Form.Item key={row.stop} label={<>{t("原归还操作号")} · <DispatchOrder id={row.id} /></>}
         name={"receipt" + row.stop} rules={[{ required: true, whitespace: true }]}><Input maxLength={191} /></Form.Item>)}
       <Form.Item name="reference" label={t("返仓接收依据")} rules={[{ required: true, whitespace: true }]}><Input maxLength={191} /></Form.Item>

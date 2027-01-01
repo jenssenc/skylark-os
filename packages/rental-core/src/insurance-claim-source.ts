@@ -114,13 +114,15 @@ export function claimCoverage(record: InsuranceRecord, order: InsuranceOrderSour
       continue;
     }
     const candidate = request.observation?.policy;
-    if (request.observation?.outcome !== "accepted" || !candidate || stamp(candidate.effectiveAt) > at) continue;
-    if (stamp(candidate.issuedAt) > at || stamp(request.createdAt) > at) {
-      gaps.add("事故发生后的承保或批改不能追溯使用");
-      continue;
-    }
+    if (request.observation?.outcome !== "accepted" || !candidate) continue;
+    // 退保回执可以晚于事故登记，保障仍沿原承保版和实际终止时刻核对。
     if (candidate.cancelledAt) {
       if (stamp(candidate.cancelledAt) <= at) { policy = undefined; accepted = undefined; }
+      continue;
+    }
+    if (stamp(candidate.effectiveAt) > at) continue;
+    if (stamp(candidate.issuedAt) > at || stamp(request.createdAt) > at) {
+      gaps.add("事故发生后的承保或批改不能追溯使用");
       continue;
     }
     policy = candidate;

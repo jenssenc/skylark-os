@@ -29,14 +29,17 @@ export type RentalBusinessFactStorage<TTransaction extends RentalBusinessFactTra
 };
 
 /** 仅在派发事务和随后一次运输调用之间传递，不落日志，不携带配置内容。 */
-export interface WaitlistDispatchTemplate {
+export interface NotificationDispatchTemplate {
   providerTemplateCode: string; variableKeys: string[];
   channel: { id: string; provider: "aliyun_sms" | "tencent_sms"; updatedAt: Date; expiresAt: Date };
 }
+export type WaitlistDispatchTemplate = NotificationDispatchTemplate;
 
 export interface RentalBusinessFactContacts<TTransaction extends RentalBusinessFactTransaction> {
   /** 只在原发送认领事务中执行。拒绝会关闭本条候补提醒，不触发新发送。 */
   waitlistDispatch?(tx: TTransaction, log: Prisma.RentalNotificationLogGetPayload<object>): Promise<WaitlistNoticeReason | WaitlistDispatchTemplate>;
+  /** 原异常通知只在原发送认领事务复核。收件人明文仅在当前调用栈，禁止写入来源或收据。 */
+  dispatchIncident?(tx: TTransaction, log: Prisma.RentalNotificationLogGetPayload<object>, recipient?: string): Promise<string | NotificationDispatchTemplate>;
   resolveWorkspaceId(client: RentalBusinessFactTransaction, tenantId: string): PromiseLike<string>;
   /** 每次从原服务端身份生成，前后读取不缓存旧权限。 */
   orderVisibilityWhere(): Prisma.RentalOrderWhereInput;
