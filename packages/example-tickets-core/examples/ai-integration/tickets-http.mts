@@ -6,7 +6,7 @@ import { Body, Controller, Header, HttpCode, HttpException, Inject, Logger, Modu
 import { createRequire } from "node:module";
 import type { ZodTypeAny, infer as ZodInfer } from "zod";
 import { CoreHttpContributionSchema, CoreOpenApiContributionSchema, coreOpenApiSchema } from "@rental-os/core-contracts";
-import { createTicketsHttpContribution, createTicketsOpenApi, TicketError } from "@rental-os/example-tickets-core";
+import { createTicketsHttpContribution, createTicketsOpenApi, TicketError, TICKETS_CORE_ID } from "@rental-os/example-tickets-core";
 import { TicketsStartOriginalSchema, TicketsTaskDiagnosticsSchema, TicketsTaskDeliveryViewSchema, TICKETS_TASK_DIAGNOSTICS_DOCUMENT, TICKETS_AI_TASK_RESPONSES,
   TICKETS_AI_READ_HTTP, TICKETS_AI_READ_RESPONSES as TICKETS_READ_RESPONSES } from "@rental-os/example-tickets-core/ai-http";
 import { TICKETS_READ_COLLABORATION_STATUS_HTTP, type TicketsReadCollaborationContract } from '@rental-os/example-tickets-core/ai-http';
@@ -69,12 +69,34 @@ function selectAiHttpRoute(action: TicketsAiAction, collaboration?: TicketsReadC
       : { module: '@rental-os/example-tickets-core/ai', file: 'examples/ai-integration/tickets-application.mts', symbol: 'TICKETS_AI_INPUTS' } };
 }
 
+const deliverySchemaName = (name: string) => `${TICKETS_CORE_ID}.ai.delivery.${name}`;
+const deliverySchemaReference = (name: string) => `#/components/schemas/${deliverySchemaName(name)}`;
+
+/** 公共合同保留原名；仅在本 Core 文档投影内改名，并将传递引用绑定到同一组登记。
+ * 遍历 schema 关键字，不改 example/default 等业务值；转换器返回的新对象可安全就地投影。 */
+function deliveryOpenApiSchema(schema: unknown, name: string) {
+  const project = (value: ReturnType<typeof aiLeafToOpenApi30>) => {
+    if (value.$ref) {
+      const target = value.$ref.slice('#/components/schemas/'.length);
+      if (!Object.hasOwn(AI_TASK_DELIVERY_VIEW_SCHEMAS, target)) throw new Error('工单交付文档缺少原公共定义');
+      value.$ref = deliverySchemaReference(target);
+    }
+    for (const child of Object.values(value.properties ?? {})) project(child);
+    for (const child of [value.items, value.not]) if (child) project(child);
+    for (const children of [value.oneOf, value.allOf, value.anyOf]) for (const child of children ?? []) project(child);
+    if (typeof value.additionalProperties === 'object') project(value.additionalProperties);
+  };
+  const projected = aiLeafToOpenApi30(schema, name);
+  project(projected);
+  return projected;
+}
+
 /** 仅补此HTTP合同的联合/null与原事实跨字段约束；标量仍由正式转换器校验。
  * OpenAPI 3.0不能表达字段相等，明确登记该约束；运行时继续使用同一个superRefine。
  */
 function describeAiSchema(schema: ZodTypeAny): Record<string, unknown> {
   if (schema === TicketsTaskDiagnosticsSchema) return { ...aiLeafToOpenApi30(TICKETS_TASK_DIAGNOSTICS_DOCUMENT, 'TicketsTaskDiagnostics') };
-  if (schema === TicketsTaskDeliveryViewSchema) return { ...aiLeafToOpenApi30(AI_TASK_DELIVERY_VIEW_SCHEMAS.AiTaskDeliveryViewDraft, 'AiTaskDeliveryViewDraft') };
+  if (schema === TicketsTaskDeliveryViewSchema) return { $ref: deliverySchemaReference('AiTaskDeliveryViewDraft') };
   if (schema === TicketsStartOriginalSchema) return { ...describeAiSchema(TicketsStartOriginalSchema.innerType()),
     "x-field-equalities": ["fact.tenantId=principal.tenantId", "fact.id=command.ticketId", "fact.revision=command.expectedRevision"] };
   if (schema instanceof z.ZodEffects) return { ...describeAiSchema(schema.innerType()), 'x-runtime-refinement': true };
@@ -123,7 +145,7 @@ export function createTicketsAiHttpContribution() {
 export function createTicketsAiOpenApi(collaboration?: TicketsReadCollaborationContract) {
   const document = createTicketsOpenApi(), json = (name: string) => ({ "application/json": { schema: { $ref: `#/components/schemas/${name}` } } });
   if (collaboration) for (const [name, schema] of Object.entries(AI_TASK_DELIVERY_VIEW_SCHEMAS))
-    document.schemas[name] = { ...aiLeafToOpenApi30(schema, name) };
+    document.schemas[deliverySchemaName(name)] = { ...deliveryOpenApiSchema(schema, name) };
   for (const action of Object.keys(TICKETS_AI_HTTP) as TicketsAiAction[]) {
     const route = selectAiHttpRoute(action, collaboration);
     const name = `example-tickets.ai.${action}`;
