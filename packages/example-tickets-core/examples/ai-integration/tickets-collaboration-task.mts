@@ -9,7 +9,8 @@ import { createPublicTenantTaskAuthority } from '@rental-os/ai-native-server/pub
 import { createPublicAiTaskPersistence, type AiTaskCreationAuthority } from '@rental-os/ai-native-server/task-persistence';
 import { createAiTaskTransactionBoundary } from '@rental-os/ai-native-server/task-transactions';
 import { createInstalledAiCollaborationPersistence, bindPublicAiCollaborationTaskCreation, aiCollaborationWorkerWakeup } from '@rental-os/ai-native-server/collaboration-persistence';
-import { identifyAiCollaborationCreation, type AiInstalledCollaborationPlan } from '@rental-os/ai-native-server/collaboration-plan';
+import { identifyAiCollaborationCreation, aiCollaborationOriginalReference, isAiCollaborationScene,
+  type AiInstalledCollaborationPlan } from '@rental-os/ai-native-server/collaboration-plan';
 import { aiTaskAccessFromContext, createPublicTaskObservation, createPublicTaskDeliveryEvidenceSource } from '@rental-os/ai-native-server/task-observation';
 import { createPublicTaskDeliveryView } from '@rental-os/ai-native-server/task-delivery-presentation';
 import { TicketsAiAuthority, TicketsAiSceneError, TicketsAiUnknownError, TICKETS_AI_TRANSACTION,
@@ -27,6 +28,10 @@ interface TicketsCollaborationPersistence extends ReturnType<typeof createInstal
 const denied = () => new TicketsAiSceneError('permission_denied', 'AI_ACCESS_DENIED');
 const changed = () => new TicketsAiSceneError('basis_changed', 'AI_REVISION_CONFLICT');
 const unavailable = () => new TicketsAiSceneError('original_evidence_unavailable');
+/** 仅说明原版本无法由本安装解释；不交付正文或授予历史任务执行权。 */
+export class TicketsCollaborationOriginalVersionUnavailableError extends TicketsAiSceneError {
+  constructor() { super('original_evidence_unavailable'); }
+}
 const nodeDispatch = aiCollaborationWorkerWakeup.omit({ scopeId: true, tenantId: true, taskId: true, dispatchKey: true, expectedFence: true });
 type NodeDispatch = ReturnType<typeof nodeDispatch.parse>;
 export type TicketsCollaborationWakeup = ReturnType<typeof aiCollaborationWorkerWakeup.parse>;
@@ -61,6 +66,20 @@ export async function bindTicketsReadCollaborationTask(input: { database: Prisma
   const collaboration: TicketsCollaborationPersistence = createInstalledAiCollaborationPersistence({ db, binding, authority: bound, transactions,
     sources: sources.ports, clock: scene.clock, assertDataAvailable: input.assertDataAvailable, assertNodeInput: scope.assertNodeInput });
   const controls = createTicketsReadCollaborationControl({ scene, bound, scope, collaboration, contract, onWakeup });
+  const needsOriginalVersionOn = async (tx: Tx, context: Parameters<typeof ticketsAiPrincipal>[0],
+    task: { id: string; scopeId: string; sceneCode: string; sceneVersion: string }) => {
+    if (!isAiCollaborationScene(task.sceneCode)) return false;
+    const access = aiTaskAccessFromContext(context, task.id, scene.clock());
+    const original = await tx.aiCollaboration.findUnique({ where: { scopeId_rootTaskId: { scopeId: task.scopeId, rootTaskId: task.id } } });
+    if (!original || original.rootTaskId !== task.id || original.scopeId !== task.scopeId || original.scopeKind !== access.scope.kind
+      || original.ownerId !== access.actorId || original.templateId !== task.sceneCode || String(original.templateVersion) !== task.sceneVersion) return false;
+    // 原快照只识别本模板的历史任务，不以当前模板解释，也不把其他场景的同号当遗留。
+    const reference = aiCollaborationOriginalReference(original);
+    if (reference?.coreId !== binding.reference.coreId || reference.id !== binding.reference.id) return false;
+    await scene.tickets.withTransaction(tx, service => service.assertOriginalTaskRead(ticketsAiPrincipal(context)));
+    await bound.principalOn(tx);
+    return true;
+  };
   const resolve = (live: boolean) => async (sceneCode: string, inputRef: string, native?: Tx) => {
     if (sceneCode !== identity.id) throw denied();
     const read = async (tx: Tx) => {
@@ -151,6 +170,13 @@ export async function bindTicketsReadCollaborationTask(input: { database: Prisma
       await scene.tickets.withTransaction(tx, service => service.assertOriginalTaskRead(who.principal));
       const row = await tx.aiTaskOriginalRequest.findUnique({ where: { scopeId_audience_ownerKind_ownerId_requestKey: { ...ownerFields(who), requestKey: operationId } } });
       if (!row) { await bound.principalOn(tx); return null; }
+      if (row.sceneCode !== identity.id || row.sceneVersion !== String(identity.version)) {
+        const tasks = await tx.aiTask.findMany({ where: { ...ownerFields(who), inputRef: row.id, archivedAt: null,
+          sceneCode: row.sceneCode, sceneVersion: row.sceneVersion }, take: 2, select: { id: true, scopeId: true, sceneCode: true, sceneVersion: true } });
+        if (tasks.length === 1 && await needsOriginalVersionOn(tx, context, tasks[0]))
+          throw new TicketsCollaborationOriginalVersionUnavailableError();
+        throw unavailable();
+      }
       const original = await sourceOn(tx, context, row.id);
       await originalReadOn(tx, context, original); return original;
     });
@@ -250,7 +276,9 @@ export async function bindTicketsReadCollaborationTask(input: { database: Prisma
     },
     async ownsTask(taskId: string) { return transaction(async tx => {
       const context = await bound.principalOn(tx), access = aiTaskAccessFromContext(context, taskId, scene.clock());
-      const row = await tx.aiTask.findFirst({ where: { ...access.where, id: taskId }, select: { sceneCode: true, sceneVersion: true } });
+      const row = await tx.aiTask.findFirst({ where: { ...access.where, id: taskId }, select: { id: true, scopeId: true, sceneCode: true, sceneVersion: true } });
+      if (row && (row.sceneCode !== identity.id || row.sceneVersion !== String(identity.version)) && await needsOriginalVersionOn(tx, context, row))
+        throw new TicketsCollaborationOriginalVersionUnavailableError();
       await bound.principalOn(tx);
       return row?.sceneCode === identity.id && row.sceneVersion === String(identity.version);
     }); },

@@ -15,6 +15,7 @@ import { AI_TASK_DELIVERY_VIEW_SCHEMAS } from '@rental-os/platform-contracts/ai-
 import { TICKETS_AI_INPUTS, type TicketsAiAction, type TicketsAiRequests, type TicketsAiRequest } from "./tickets-application.mjs";
 import { TicketsAiPolicySchema, TicketsAiPublicationReceiptSchema } from "./tickets-publication.mjs";
 import { TicketsAiSceneError, TicketsAiUnknownError } from "./tickets-authority.mjs";
+import { TicketsCollaborationOriginalVersionUnavailableError } from './tickets-collaboration-task.mjs';
 import { AiTaskRunnerError } from "@rental-os/platform-server/ai-runtime";
 import { validateAiDevelopmentInput } from "@rental-os/core-contracts/development-ai";
 
@@ -159,7 +160,7 @@ export function createTicketsAiOpenApi(collaboration?: TicketsReadCollaborationC
       description: "当前Core/对象准入及原tenant签名身份；发布另核system:params:manage，批准不授予执行权。读写均不自动重发。",
       responses: { 200: { description: "当前观察或原操作结果", content: json(`${name}.Response`) }, 400: { description: "闭合输入不符" },
         401: { description: "原会话无效" }, 403: { description: "当前权限、权益或发布不足" },
-        409: { description: "依据/额度冲突或原写结果待核对，不自动重发" }, 503: { description: "原权威或原证据不可用" } } } };
+        409: { description: "依据/额度冲突或原写结果待核对，不自动重发" }, 503: { description: "原权威或原证据不可用；同Core同模板的原版本缺失时仅提示人工核对，不交付正文" } } } };
   }
   if (collaboration) {
     const routes = { status: TICKETS_READ_COLLABORATION_STATUS_HTTP, ...collaboration.http };
@@ -176,7 +177,8 @@ export function createTicketsAiOpenApi(collaboration?: TicketsReadCollaborationC
         requestBody: { required: true, content: json(`${name}.Request`) }, 'x-core-permissions': ['example-tickets:ticket:read'],
         'x-core-audiences': ['operator'], 'x-core-purpose': action === 'create' ? 'business' : 'original_receipt', 'x-core-starts-new-business': false,
         responses: { 200: { description: '原协作观察，不授执行权', content: json(`${name}.Response`) }, 400: { description: '闭合输入不符' },
-          403: { description: '当前读权不足' }, 409: { description: '原号冲突或结果待核，不重发' }, 503: { description: '原权威不可用' } } } };
+          403: { description: '当前读权不足' }, 409: { description: '原号冲突或结果待核，不重发' },
+          503: { description: '原权威或原证据不可用；同Core同模板的原版本缺失时仅提示人工核对，不交付正文' } } } };
     }
   }
   return CoreOpenApiContributionSchema.parse(document);
@@ -220,7 +222,8 @@ class TicketsAiController {
         : error instanceof TicketError && ['denied', 'not_found'].includes(error.code) || code === 'AI_ACCESS_DENIED' ? 'AI_ACCESS_DENIED'
         : code === 'AI_REVISION_CONFLICT' || code === 'TICKETS_AI_BASIS_CHANGED' ? 'AI_REVISION_CONFLICT'
         : (action === 'create' || action === 'control') && valid ? 'AI_RESULT_UNKNOWN' : 'AI_RESOURCE_UNAVAILABLE';
-      throw new HttpException({ code: safe, retryable: false, ...(safe === 'AI_RESULT_UNKNOWN' ? { nextAction: 'read_original_result' } : {}) },
+      throw new HttpException({ code: safe, retryable: false, ...(safe === 'AI_RESULT_UNKNOWN' ? { nextAction: 'read_original_result' }
+        : safe === 'AI_RESOURCE_UNAVAILABLE' && error instanceof TicketsCollaborationOriginalVersionUnavailableError ? { nextAction: 'manual_handoff' } : {}) },
         safe === 'AI_INVALID_INPUT' ? 400 : safe === 'AI_ACCESS_DENIED' ? 403 : safe === 'AI_RESOURCE_UNAVAILABLE' ? 503 : 409);
     }
   }
@@ -276,7 +279,8 @@ class TicketsAiController {
         : code === "AI_ACCESS_DENIED" || code === "FORBIDDEN" ? "AI_ACCESS_DENIED"
         : code === "TICKETS_AI_BASIS_CHANGED" || code === "AI_REVISION_CONFLICT" ? "AI_PROPOSAL_STALE"
         : code === "AI_RUN_LIMIT" ? "AI_RUN_LIMIT" : route.write ? "AI_RESULT_UNKNOWN" : "AI_RESOURCE_UNAVAILABLE";
-      throw new HttpException({ code: safe, retryable: false, ...(safe === "AI_RESULT_UNKNOWN" ? { nextAction: "read_original_result" } : {}) },
+      throw new HttpException({ code: safe, retryable: false, ...(safe === "AI_RESULT_UNKNOWN" ? { nextAction: "read_original_result" }
+        : safe === "AI_RESOURCE_UNAVAILABLE" && error instanceof TicketsCollaborationOriginalVersionUnavailableError ? { nextAction: "manual_handoff" } : {}) },
         safe === "AI_ACCESS_DENIED" ? 403 : safe === "AI_INVALID_INPUT" ? 400 : safe === "AI_RESOURCE_UNAVAILABLE" ? 503 : 409);
     }
   }
