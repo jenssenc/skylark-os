@@ -450,6 +450,8 @@ type WorkerWakeup = z.infer<typeof aiCollaborationWorkerWakeup>;
 type WorkerInput = Pick<AccountAuthorityInput<'operator'>, 'entryPermission' | 'assertDataAvailable' | 'assertReference' | 'assertTaskAction' | 'readCollaborationMemberOn'>
   & Pick<Parameters<typeof createPublicAiCollaborationPersistence>[0], 'db' | 'transactions'>
   & { identity: PlatformIdentityRepository };
+type WorkerGuards = Pick<WorkerInput, 'assertReference' | 'assertTaskAction'>;
+type WorkerBaseInput = Omit<WorkerInput, keyof WorkerGuards>;
 type WorkerClaim = Awaited<ReturnType<ReturnType<typeof createPublicAiCollaborationPersistence>['claimDispatch']>>;
 type ExecutionPlanReader = ReturnType<typeof createPublicAiCollaborationPersistence>['resolveExecutionPlanOn'];
 type WorkerPlanReader = ExecutionPlanReader extends (tx: Tx, claim: object, ...args: infer Args) => infer Result
@@ -457,18 +459,31 @@ type WorkerPlanReader = ExecutionPlanReader extends (tx: Tx, claim: object, ...a
 
 export function createPublicAiCollaborationWorker(input: WorkerInput & Pick<
   Parameters<typeof createPublicAiCollaborationPersistence>[0], 'assertNodeInput'>) {
-  const { db, transactions, assertDataAvailable, assertNodeInput } = input;
-  return collaborationWorker(input, undefined, authority =>
-    createPublicAiCollaborationPersistence({ db, transactions, authority, assertDataAvailable, assertNodeInput }));
+  const { db, transactions, assertDataAvailable, assertNodeInput, assertReference, assertTaskAction } = input;
+  if ([assertNodeInput, assertReference, assertTaskAction].some(port => typeof port !== 'function')) throw unavailable();
+  return collaborationWorker(input, undefined, authority => ({ assertReference, assertTaskAction,
+    collaboration: createPublicAiCollaborationPersistence({ db, transactions, authority, assertDataAvailable, assertNodeInput }) }));
 }
 
+type InstalledWorkerScope = Pick<Parameters<typeof createInstalledAiCollaborationPersistence>[0], 'assertNodeInput' | 'sources'> & WorkerGuards;
+
 /** 唤醒参数只有原派发定位。模板和岗位读取口由受信宿主预先绑定。 */
-export function createInstalledAiCollaborationWorker(input: WorkerInput & Pick<
-  Parameters<typeof createInstalledAiCollaborationPersistence>[0], 'binding' | 'assertNodeInput' | 'sources'>) {
-  const { db, transactions, assertDataAvailable, assertNodeInput, binding, sources } = input;
-  if (!binding) throw unavailable();
-  return collaborationWorker(input, binding, authority =>
-    createInstalledAiCollaborationPersistence({ db, transactions, authority, assertDataAvailable, assertNodeInput, binding, sources }));
+export function createInstalledAiCollaborationWorker(input: WorkerBaseInput & Pick<
+  Parameters<typeof createInstalledAiCollaborationPersistence>[0], 'binding'> & (InstalledWorkerScope | {
+  /** Rebind Core sources and all their guards together, never retain a
+   * foreground request or share mutable account state between wakeups. */
+  bindSources(authority: Readonly<Pick<PublicAccountTaskAuthority, 'principalOn'>>): InstalledWorkerScope;
+})) {
+  const { db, transactions, assertDataAvailable, binding } = input;
+  if (!binding || ('bindSources' in input ? typeof input.bindSources !== 'function'
+    : [input.assertNodeInput, input.assertReference, input.assertTaskAction].some(port => typeof port !== 'function'))) throw unavailable();
+  return collaborationWorker(input, binding, authority => {
+    const scope = 'bindSources' in input ? input.bindSources(Object.freeze({ principalOn: authority.principalOn })) : input;
+    if (!scope || [scope.assertNodeInput, scope.assertReference, scope.assertTaskAction].some(port => typeof port !== 'function')) throw unavailable();
+    const { sources, assertNodeInput, assertReference, assertTaskAction } = scope;
+    return { assertReference, assertTaskAction,
+      collaboration: createInstalledAiCollaborationPersistence({ db, transactions, authority, assertDataAvailable, assertNodeInput, binding, sources }) };
+  });
 }
 
 /** 只让已登记的岗位在原派发内继续。每次唤醒重建当前主体，领取与每个 Native
@@ -479,13 +494,14 @@ type WorkerSources = Readonly<{
   resultSources: SourceChecks['resultSources'];
   readHandoffOn(tx: Tx): ReturnType<SourceChecks['readHandoffOn']>;
 }>;
-function collaborationWorker(input: WorkerInput & { assertNodeInput: unknown }, binding: AiCollaborationBinding | undefined,
-  persistence: (authority: Parameters<typeof createPublicAiCollaborationPersistence>[0]['authority']) =>
-    Pick<ReturnType<typeof createPublicAiCollaborationPersistence>, 'claimDispatch' | 'assertDispatchOn' | 'resolveExecutionPlanOn'> & { sources?: SourceChecks }) {
+type WorkerScope = Readonly<WorkerGuards & { collaboration:
+  Pick<ReturnType<typeof createPublicAiCollaborationPersistence>, 'claimDispatch' | 'assertDispatchOn' | 'resolveExecutionPlanOn'> & { sources?: SourceChecks } }>;
+function collaborationWorker(input: WorkerBaseInput, binding: AiCollaborationBinding | undefined,
+  bindScope: (authority: Parameters<typeof createPublicAiCollaborationPersistence>[0]['authority']) => WorkerScope) {
   const template = aiCollaborationTemplateIdentity(binding);
-  const { db, transactions, assertDataAvailable, assertNodeInput, assertReference, assertTaskAction, entryPermission } = input;
+  const { db, transactions, assertDataAvailable, entryPermission } = input;
   if (!isStrictAiTaskTransactionBoundary(transactions) || typeof db?.$transaction !== 'function'
-    || [assertDataAvailable, assertNodeInput, assertReference, assertTaskAction, entryPermission].some(port => typeof port !== 'function'))
+    || [assertDataAvailable, entryPermission].some(port => typeof port !== 'function'))
     throw unavailable();
   const lockSession = PlatformIdentityRepository.bindOriginalOperatorSession(input.identity, originalAiBodyStorageDatabase(db));
   const options = { isolationLevel: 'Serializable', maxWait: 2500, timeout: 5000 } as const;
@@ -547,6 +563,8 @@ function collaborationWorker(input: WorkerInput & { assertNodeInput: unknown }, 
       await verifySource(tx);
       return lease;
     };
+    // Binding authenticates only. Task guards run after the immutable local
+    // scope exists; neither the scope nor its principal is shared by wakeups.
     const authority = await bindAccount({ db, entryPermission, assertDataAvailable, readCollaborationMemberOn: input.readCollaborationMemberOn,
       async assertTaskAction(reader, context, id, operation, tx) {
         if (id !== job.collaborationId && id !== taskId) {
@@ -567,9 +585,9 @@ function collaborationWorker(input: WorkerInput & { assertNodeInput: unknown }, 
           }
           if (!dependencies.has(sent.nodeId)) throw denied();
         }
-        await assertTaskAction(reader, context, id, operation, tx);
+        await scope.assertTaskAction(reader, context, id, operation, tx);
       }, async assertReference(tx, context, reference) {
-        await assertReference(tx, context, reference);
+        await scope.assertReference(tx, context, reference);
         await verifySource(tx);
       } }, 'operator', {
       tenantId, userId, accessSession: { sessionId, workspaceId, expiresAt: expiresAt / 1000 },
@@ -577,8 +595,12 @@ function collaborationWorker(input: WorkerInput & { assertNodeInput: unknown }, 
       authenticate: () => db.$transaction(async tx => (await lock(tx)).user, options),
       observe: read => db.$transaction(read, options)
     });
+    const scope: WorkerScope = (() => {
+      try { return Object.freeze(bindScope(authority)); }
+      catch (error) { authority.close(); throw error; }
+    })();
     try {
-      const collaboration = persistence(authority);
+      const { collaboration } = scope;
       const claim = await collaboration.claimDispatch({ collaborationId, nodeId, planRevision,
         expectedRevision, expectedFence, holderId, leaseExpiresAt, newWorkOnly: true });
       if (claim.purpose !== 'new_work' || claim.taskId !== taskId || claim.dispatchKey !== dispatchKey) throw denied();

@@ -200,6 +200,8 @@ const collaborationConfiguration = createInstalledAiCollaborationConfigurationAu
 
 通用模板的持久层和后台领取器使用同一套 `sources`。每个岗位按 Core、角色、版本与摘要登记 `participants`，在当前事务读回服务端冻结的 `aiCollaborationSourceManifest`，逐项复核原对象、字段、用途及依赖成果。计划节点只存清单的 `inputRevision` 和摘要 `inputHash`。等上游时用 `pendingAiCollaborationInput(plan, node)`，待成果就绪后按新计划修订冻结接收输入；等待标记不能领取。已派发节点保留原输入和计划版本。未选择的可选依赖列入 `missing`，必要依赖缺失则停止。
 
+`createInstalledAiCollaborationWorker` 可改用同步工厂 `bindSources({ principalOn }) => ({ sources, assertNodeInput, assertTaskAction, assertReference })`，替代静态的这四个端口。工厂在每次唤醒建立原后台账户后、领取派发前调用，仅取得本次账户冻结的 `principalOn` 读口；一起创建本 Core 的当前来源参加者、节点输入校验及 Task／引用政策，不复用前台账户闭包或跨唤醒共享可变“当前账户”。四者按每次唤醒的局部只读绑定接回同一原账户，仍使用原模板、持久层、Native 和派发围栏，不能取得额外 Task 操作权。原四个静态端口的用法保持兼容；办理结束、领取重放或工厂异常后，本次原主体口失效。
+
 跨 Core 用 `memberReads` 逐笔核原显式映射，两端分别执行 `assertTransferOn`。宿主的 `assertNodeInput` 仍须校验领域输入。前台用 `collaboration.sources.readHandoffOn(tx, scopeId, taskId)`，后台在本次领取事务用 `work.sources.readHandoffOn(tx)`；只取得直接依赖的获权输出。用同一绑定的 `modelSources` 接网关 `sourceAuthority`，`resultSources` 接任务与交付读取。原步骤输入保存同一 `sourceManifest`。交付时沿来源链复核原输入、成果、计量和模型调用；缺少复验口不能交付正文。
 
 客户历史读取单独用 `createInstalledAiCollaborationSources`，绑定 `createPublicClientTaskAuthority` 的本人任务及同一客户模板。由原 Core 的 `client.representationOn` 逐项核本人或获权代表、企业和关系版本，跨 Core 还须 `client.mappedPairOn`。缺关系、切换企业或撤销即停止交付。客户原快照只供来源复验，不授予成员配置、后台派发、计量或新调用资格。
