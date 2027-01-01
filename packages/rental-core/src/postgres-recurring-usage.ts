@@ -23,6 +23,7 @@ interface Inspection {
   id:string;revision:number;at:Date;stage:string;templateId:string;code:string;version:string;
   originals:unknown;readings:unknown;corrections:unknown;baselineId:string|null;
   allocationId:string|null;receiptId:string|null;exchangeId:string|null;assetId:string|null;bound:boolean|null;
+  exchangeUsage:Record<string,unknown>|null;
 }
 
 // 更正只追加，当前值必须由原始观察沿原修正链得到；未知/换表不转为零消耗。
@@ -44,6 +45,19 @@ function validReading(row:Inspection,code:string,cutoff:number) {
   }
   if (current!==matches[0].current) return;
   return {...matches[0],corrected:changes.length>0};
+}
+
+// 普通换出检查保留双方确认的原始快照，不生成通用归还基线。只能在原交接和实收均唯一时
+// 读取快照本身的读数。不能将换入机的领取值接到旧机上，也不回填写入原检查。
+function exchangeReading(end:Inspection,code:string,baseline:number,cutoff:number) {
+  if (!end.exchangeUsage || !Object.hasOwn(end.exchangeUsage,code) || end.at.getTime()>cutoff
+    || end.baselineId!==null || !Array.isArray(end.readings) || end.readings.length
+    || !Array.isArray(end.corrections) || end.corrections.length || !Number.isSafeInteger(end.revision) || end.revision<1) return;
+  try {
+    const current=optionalUsageReading(end.exchangeUsage[code],"换出检查读数");
+    if (current===undefined || current<baseline) return;
+    return {current,baseline,delta:usageDelta(current,baseline),corrected:false};
+  } catch (error) { if (!(error instanceof BadRequestException)) throw error; }
 }
 
 /** 同一协议快照批读。只取已冻结计量字段，返回的检查必须和实收入库行一起指向原分配。 */
@@ -89,6 +103,18 @@ export async function cycleUsage(tx:CycleTx,{tenantId,workspaceId}:CycleScope,ro
       i.results#>>'{__r1InspectionMeta,baselineInspectionId}' AS "baselineId",i.results#>>'{__r1InspectionMeta,exchangeId}' AS "exchangeId",
       i.results#>'{__r1InspectionMeta,usageReadings}' AS readings,i.results#>'{__r1InspectionMeta,usageCorrections}' AS corrections,
       (SELECT jsonb_object_agg(k,i.results->k) FROM jsonb_array_elements_text(${JSON.stringify(metrics)}::jsonb) AS keys(k)) AS originals,
+      CASE WHEN i.stage='return' AND jsonb_typeof(i.results#>'{exchangeInspectionSnapshot,usage}')='object'
+        AND i.results-ARRAY['__r1InspectionMeta','exchangeInspectionSnapshot']='{}'::jsonb
+        AND EXISTS (SELECT 1 FROM rental_order_changes c WHERE c."tenantId"=i."tenantId" AND c."workspaceId"=i."workspaceId"
+          AND c."orderId"=i."orderId" AND c.id=i.results#>>'{__r1InspectionMeta,exchangeId}'
+          AND c.type='post_pickup_exchange' AND c.status='applied' AND c."appliedAt"=i."createdAt"
+          AND d."returnBatchKey"='exchange:'||c.id AND c.request->>'allocationId'=a.id AND c.request->>'orderLineId'=a."orderLineId"
+          AND c."beforeSnapshot"#>>'{allocation,assetId}'=a."assetId" AND c."beforeSnapshot"#>>'{allocation,itemGroupId}'=a."itemGroupId"
+          AND c."beforeSnapshot"#>'{allocation,metadata,pickupReceipt}'=a.metadata->'pickupReceipt'
+          AND c.request#>'{inspectionSnapshot,customerConfirmed}'='true'::jsonb
+          AND c.request->'inspectionSnapshot'=i.results->'exchangeInspectionSnapshot')
+        THEN (SELECT jsonb_object_agg(k,i.results#>'{exchangeInspectionSnapshot,usage}'->k)
+          FROM jsonb_array_elements_text(${JSON.stringify(metrics)}::jsonb) AS fields(k)) END AS "exchangeUsage",
       a.id AS "allocationId",a."assetId",d.id AS "receiptId",
       CASE WHEN i.stage='pickup' THEN CASE WHEN a.metadata#>>'{pickupReceipt,basis}'='exchange'
         THEN i.results#>'{__r1InspectionMeta,pickupItems}'=jsonb_build_array(jsonb_build_object('allocationId',a.id,'quantity',1,
@@ -117,8 +143,8 @@ export async function cycleUsage(tx:CycleTx,{tenantId,workspaceId}:CycleScope,ro
 function measuredIntervals(records:Inspection[],templates:Templates,exchanged:ReadonlyMap<string,Replacement<Templates>>,
   facts:WaitlistOrderProgress,periods:readonly RentalCyclePeriod[],evidenceComplete:boolean):Usage {
   const intervals:Usage["intervals"]=[], cutoff=Date.parse(facts.observedAt);
-  const fields=(record:Inspection)=>{
-    const frozen=record.exchangeId?exchanged.get(record.exchangeId)?.templates:templates;
+  const fields=(record:Inspection,origin:string|null)=>{
+    const frozen=origin?exchanged.get(origin)?.templates:templates;
     const matching=frozen?.filter(t=>(t.sourceTemplateId ?? t.id)===record.templateId && t.code===record.code
       && t.version===record.version && t.stage===record.stage);
     return matching?.length===1 ? matching[0].fields.filter(f=>f.usageMetric && f.type==="number") : [];
@@ -132,22 +158,28 @@ function measuredIntervals(records:Inspection[],templates:Templates,exchanged:Re
     const replacement=exchanged.get(batchId);
     const batch=records.filter(r=>r.stage==="pickup" && (replacement?r.exchangeId===batchId:r.id===batchId && !r.exchangeId));
     if (batch.length!==1 || replacement && replacement.allocationId!==sourceAllocationId) {complete=false;continue;}
-    const first=batch[0], last=records.filter(r=>r.stage==="return" && r.baselineId===first.id);
+    const first=batch[0], last=records.filter(r=>r.stage==="return" && (r.baselineId===first.id || r.allocationId===sourceAllocationId));
     const end=last[0];
+    const outgoing=end?.exchangeUsage && end.exchangeId && evidenceComplete && exchanged.has(end.exchangeId)
+      && facts.returns.filter(r=>r.allocationId===sourceAllocationId && r.sourceAllocationId===sourceAllocationId
+        && r.batchId==="exchange:"+end.exchangeId && r.orderLineId===orderLineId && r.itemGroupId===itemGroupId
+        && r.quantity===1 && Date.parse(r.returnedAt)===end.at.getTime()).length===1;
     if (!unique.get(first.id) || !first.bound || !first.assetId || !itemGroupId || part.quantity!==1 || first.allocationId!==sourceAllocationId
-      || facts.pickups.filter(p=>p.batchId===batchId).length!==1 || last.length!==1 || !unique.get(end.id) || end.exchangeId!==first.exchangeId
+      || facts.pickups.filter(p=>p.batchId===batchId).length!==1 || last.length!==1 || !unique.get(end.id)
+      || !outgoing && (end.baselineId!==first.id || end.exchangeId!==first.exchangeId)
       || !end.bound || end.assetId!==first.assetId || end.allocationId!==sourceAllocationId
       || first.at.getTime()!==Date.parse(replacement?part.pickedUpAt:part.recordedAt) || end.at<=first.at
       || !facts.warehouseReceipts.some(r=>r.receiptId===end.receiptId && r.allocation?.allocationId===sourceAllocationId
         && r.itemGroupId===itemGroupId && r.quantity===1 && r.allocation.orderLineId===orderLineId)) {complete=false;continue;}
-    const startFields=fields(first),endFields=fields(end);
+    const startFields=fields(first,first.exchangeId),endFields=fields(end,first.exchangeId);
     if (!startFields.length || startFields.length!==endFields.length) complete=false;
     const startAt=first.at.toISOString(),endAt=end.at.toISOString();
     const period=periods.find(p=>p.startAt<=startAt && p.endAt>=endAt);
     if (!period) complete=false;
     for (const {code,unit} of startFields) {
       // 归还已引用的领取读数不允许事后单改；不能接受归还后才形成的基线更正。
-      const before=validReading(first,code,end.at.getTime()),after=validReading(end,code,cutoff);
+      const before=validReading(first,code,end.at.getTime());
+      const after=outgoing && before ? exchangeReading(end,code,before.current,cutoff) : validReading(end,code,cutoff);
       if (!unit?.trim() || !endFields.some(f=>f.code===code && f.unit===unit) || !before || !after
         || before.baseline!==undefined || before.delta!==undefined || after.baseline!==before.current || after.current<before.current
         || after.delta===undefined || after.delta!==usageDelta(after.current,before.current)) {complete=false;continue;}

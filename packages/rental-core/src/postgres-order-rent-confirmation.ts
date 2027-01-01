@@ -4,6 +4,7 @@ import type { RentalOrder } from "./contracts";
 import { randomUUID } from "node:crypto";
 import { hasOriginalRentalCurrency, sumMoney } from "./money";
 import { exchangeRentAdjustment, type OrderExchangeRentAdjustments } from "./exchange-rent-adjustment";
+import { exchangeRentDiff } from "./postgres-exchange-rent-diff";
 import { join, sqltag as sql } from "@prisma/client/runtime/library";
 import type { RentalCoreFactContacts, RentalCoreFactStorage, RentalCoreFactTransaction } from "./core-fact-storage";
 import { requireRentalIndustryEntitlement, RENTAL_INDUSTRY_FEATURES } from "./industry-entitlements";
@@ -203,7 +204,7 @@ export class RentalOrderRentConfirmationRepository<Tx extends RentalCoreFactTran
         throw new ConflictException("原换货费用和确认租金行无法核对");
       const rows = lines.size ? await tx.$queryRaw<{ id: string; orderLineId: string; appliedAt: Date | null; diff: unknown }[]>(sql`
         SELECT id, (request ->> 'orderLineId') AS "orderLineId", "appliedAt",
-          CASE WHEN OCTET_LENGTH(CAST(diff AS TEXT))<=262144 THEN diff ELSE NULL END AS diff
+          ${exchangeRentDiff(sql`diff`)} AS diff
         FROM rental_order_changes
         WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND "orderId"=${orderId}
         AND type='post_pickup_exchange' AND status='applied' ORDER BY sequence LIMIT 101`) : [];

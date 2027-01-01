@@ -13,6 +13,7 @@ import { z } from "zod";
 import { sumMoney } from "./money";
 import { serviceCancellationAmounts } from "./service-cancellation";
 import { exchangeRentAdjustment } from "./exchange-rent-adjustment";
+import { exchangeRentDiff } from "./postgres-exchange-rent-diff";
 import { assertExchangePricingSegments } from "./exchange-pricing-source";
 import type { RentalOrderExchangeExecutionBasis } from "./contracts";
 import type { RentalCycleProgress } from "./recurring-rental";
@@ -163,7 +164,7 @@ export async function cycleChangeFacts(tx:CycleTx,scope:CycleScope,agreement:Agr
           'requestedAt',to_char(c."requestedAt",'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
           'appliedAt',to_char(c."appliedAt",'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
           'createdAt',to_char(c."createdAt",'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'))) END AS approved,
-      CASE WHEN c.type='post_pickup_exchange' AND octet_length(c.diff::text)<=262144 THEN c.diff END AS "exchangeDiff",
+      CASE WHEN c.type='post_pickup_exchange' THEN ${exchangeRentDiff(sql`c.diff`)} END AS "exchangeDiff",
       coalesce(r.response#>>'{order,effectiveEndAt}',r.response#>>'{order,endAt}') AS "exchangeEnd",
       CASE WHEN c.type='post_pickup_exchange' AND c.diff->'addedServices'='[]'::jsonb AND c.diff->'cancelledServices'='[]'::jsonb
         AND c."afterSnapshot"->'finalPayableAmount'=r.response#>'{order,finalPayableAmount}'
