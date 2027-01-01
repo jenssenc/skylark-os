@@ -23,6 +23,7 @@ type EventCursor = { binding: string; snapshot: string; pageHash: string; last: 
 type Original = Pick<Ports, "db" | "transactions"> & { mandates: Pick<Ports["mandates"], "authorizeMandateReceiptReadIn"> };
 type Measured = Parameters<typeof createPublicAiTaskMeasuredRunnerPorts>[0];
 type RunKey = { scopeId: string; taskId: string; runId: string };
+type RunRead = Parameters<Ports["canReadRunIn"]>[1];
 type Commit = { stepId: string; state: "committed" | "unavailable" | "unknown" | "not_checked" };
 type Plan = { revision: number; hash: string; plannedCommits: number };
 type Slot = { eventKey: string; at: string; revision: number | null; deadline: string | null; envelopeHash: string; interrupted: boolean };
@@ -285,7 +286,7 @@ async function receiptsIn(tx: Tx, ports: Ports, history: DelegatedJobHistory, ac
 }
 
 async function rowIn(tx: Tx, ports: Ports, history: DelegatedJobHistory, actor: Actor, m: Mandate,
-  slot: Slot, now: Date, signal: AbortSignal): Promise<Row> {
+  slot: Slot, now: Date, signal: AbortSignal, runReads: RunRead[]): Promise<Row> {
   const { envelopeHash, interrupted, ...base } = slot;
   const record = await readDelegationWakeupOn(tx, m, slot.eventKey);
   if (!record) {
@@ -330,7 +331,9 @@ async function rowIn(tx: Tx, ports: Ports, history: DelegatedJobHistory, actor: 
   const unsettled = await aiTaskHasUnsettledExecution(tx, key.scopeId, taskId, { tenantId: m.tenantId,
     workspaceId: task.scope.workspaceId, ...(task.scope.kind === "TENANT" && { kind: "TENANT" as const }) });
   const original = await planIn(tx, ports, history, actor, key, task.scope, task.inputHash, delegationHash, signal);
-  if (await ports.canReadRunIn(tx, { actor: { ...actor }, record: { ...record }, taskId, runId }) !== true) throw unavailable();
+  const read = structuredClone({ actor, record, taskId, runId });
+  if (await ports.canReadRunIn(tx, structuredClone(read)) !== true) throw unavailable();
+  runReads.push(read);
   return { ...base, observation: "located", run: { taskId, runId, taskStatus: task.status, runStatus: run.status,
     createdAt: task.createdAt.toISOString(), startedAt: run.startedAt?.toISOString() ?? null, endedAt: run.endedAt?.toISOString() ?? null,
     startedWithinWindow: run.startedAt ? run.startedAt.getTime() < Date.parse(slot.deadline) : null,
@@ -363,16 +366,22 @@ export function bindJobHistory(history: DelegatedJobHistory, host: {
       };
       await authorize();
       const now = ports.clock(), periods = closedPeriods(m, firstPeriodStart, now);
-      const expected = await expectedIn(tx, history, m, periods, actor, after), rows: Row[] = [];
+      const expected = await expectedIn(tx, history, m, periods, actor, after), rows: Row[] = [], runReads: RunRead[] = [];
       for (const slot of expected.slots) {
         signal.throwIfAborted();
-        rows.push(await rowIn(tx, ports, history, actor, m, slot, now, signal));
+        rows.push(await rowIn(tx, ports, history, actor, m, slot, now, signal, runReads));
       }
       if ((await expectedIn(tx, history, m, periods, actor, after)).proof !== expected.proof) throw unavailable();
       await host.requireData(tx);
       const current = await history.memberIn(tx);
       if (!current || hash(current) !== hash(actor)) throw unavailable();
       await authorize();
+      // 后续行与来源复读可能跨过原 Run 撤权；本人和委托读权不能替代逐笔原结果读权。
+      for (const read of runReads) {
+        signal.throwIfAborted();
+        if (await ports.canReadRunIn(tx, structuredClone(read)) !== true) throw unavailable();
+      }
+      signal.throwIfAborted();
       return { mandateId, revision: m.revision, policyRevision: m.policy.revision, policyHash: m.policy.sourceHash,
         timeZone: m.policy.timeZone, periods, observedAt: now.toISOString(), sourceComplete: expected.complete, counts: expected.counts, rows,
         ...(expected.next !== undefined && { next: expected.next }) };
