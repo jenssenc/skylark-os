@@ -121,6 +121,8 @@ GitHub 传输复用正式 `@rental-os/core-contracts/github-http`。本模块通
 
 实际首次交接须装入同一目标的 `lifecycle.withExclusive`，由受管方持有覆盖原发布与人工发布的目标围栏。它在原临界区读取真实 `readCurrent()` 基线，`publish(intent, beforeSwitch)` 真正切换前必须等待 `beforeSwitch()` 复核。原派发文件的目标级独占硬链接只防并发交接，不替代受管方生命周期。交接后未知或中断保留原锁；查询和同号重放均不善后、不重发。显式 `finalizeOriginal` 另需 `authority.withRecoveryAccess`，在原目标围栏核新鲜终态、实际锁及无未决，再释放同一原锁。缺恢复权或证据仍保留锁，不能按租期、PID 或文件年龄释放。
 
+`readCurrent().buildSha256` 必须来自受管方实际运行构建的原凭证。新受理及每次 `beforeSwitch` 均核它与原意图的 `baseBuildSha256` 相同；目标原观察还核两版构建与持久受理原件一致。显式善后时，再核实际构建与终态 `verification.buildSha256` 同为原成功候选或失败基线。旧参加者或旧受理缺原构建依据时保持停新、待核和不解锁，不从源码锁、候选或相等的 `releaseId` 补造；获权原号的 pending/unknown 仍可读取。
+
 受管进程可通过同一目标的 `receive(submission)` 接入可信单次通道，原 `accept/readOriginal/finalizeOriginal` 保留。`submission` 由受管进程静态提供 `targetId` 和 `withRequest(work)`，只将原签名 `intent` 与有界本地 `acknowledge` 交入回调；进程须完整等待 `receive`，覆盖原发布、`beforeSwitch` 复权与善后。受理应答在持久目标锁、独立授权、真实基线与制品核验、原受理落盘回读及复权后、`publish` 前发出，严格包含 `{format:"core-deployment-accepted-1",targetId,operation,intentSha256}`，其中摘要取完整签名意图的 `requestFingerprint`。应答只确认同号受理，实际切换结果仍沿独立原观察核回。通道丢应答或先结束仍等待本次原办理；同号重放仅核已受理原件，不重复发布。通道的身份与交付保证由独立受管方提供，不能从 Web 请求构造或将受理应答当作实际部署验收。
 
 `read_original` 沿独立当前读权调用目标原 `observation.readOriginal(operation, acceptedIntent)`，第二参数是已核受理意图的独立深冻结副本，旧单参数提供方保持兼容。目标核验原签名收据的目标、完整操作、两版锁及文件摘要、结果状态、实际锁和凭证，重读受理绑定并在末次复权后再核观察时效。新办签发配置或原意图过期不撤销独立原读；当前读权撤回、观察过期、缺来源或错绑不返回收据。目标模块不把受理文件或脚本退出当作版本切换。
