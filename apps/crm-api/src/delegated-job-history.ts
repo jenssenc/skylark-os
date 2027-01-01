@@ -16,6 +16,7 @@ import { createPublicAiTaskMeasuredRunnerPorts } from "@rental-os/ai-native-serv
 type Tx = Parameters<Ports["authorizeIn"]>[0];
 type Window = { start: string; end: string };
 type Request = { mandateId: string; firstPeriodStart: string; after?: string };
+type OriginalRequest = { mandateId: string; eventKey: string };
 type SourceEntry = { envelope: Trigger; replayUntil: Date };
 type SourcePageRequest = { after?: string; snapshot?: string; countWindows: readonly Readonly<Window>[] };
 type SourcePage = { snapshot: string; offset: number; total: number; after?: string; next?: string; counts?: readonly number[] | null };
@@ -35,6 +36,9 @@ type Row = Omit<Slot, "envelopeHash" | "interrupted"> & {
 };
 type Page = { mandateId: string; revision: number; policyRevision: number; policyHash: string; timeZone: string;
   periods: Window[]; observedAt: string; sourceComplete: boolean; counts: (number | null)[]; rows: Row[]; next?: string };
+type OriginalResult = { mandateId: string; revision: number; policyRevision: number; policyHash: string;
+  eventKey: string; occurredAt: string | null; observedAt: string;
+  observation: "not_observed" | "unknown" | "blocked_self_trigger" | "coalesced" | "located"; run?: Row["run"] };
 export interface DelegatedJobHistory {
   /** 来源为本次请求中获权的真实成员；不得使用后台自动化身份。 */
   memberIn(tx: Tx): Promise<Actor | null>;
@@ -51,6 +55,8 @@ export interface DelegatedJobHistory {
     authority: AiTaskTransactionAuthority<Tx>; measured: Omit<Measured, "db" | "transactions" | "wall">;
   } | null>;
   attach(read: (request: Request, signal: AbortSignal) => Promise<Page>): void;
+  /** 已知原事件键的即时核回，不依赖两期窗口或当前应检来源，不取得新办权。 */
+  attachOriginal?(read: (request: OriginalRequest, signal: AbortSignal) => Promise<OriginalResult>): void;
 }
 const unavailable = () => Error("delegated_history_unavailable");
 const iso = (at: number) => new Date(at).toISOString();
@@ -285,6 +291,55 @@ async function receiptsIn(tx: Tx, ports: Ports, history: DelegatedJobHistory, ac
     }));
 }
 
+async function runIn(tx: Tx, ports: Ports, history: DelegatedJobHistory, actor: Actor, m: Mandate,
+  record: NonNullable<Awaited<ReturnType<typeof readDelegationWakeupOn>>>, signal: AbortSignal,
+  runReads: RunRead[], slot?: Slot): Promise<Row["run"]> {
+  if (!record.occurredAt) return;
+  // 原桥本来就拥有事务入口；这里给它当前的同一 Native，不能在持有委托头锁时另起根事务。
+  const bridge = createDelegatedRunHost({ ...ports, store: { ...ports.store, withTransaction: work => work(tx) } });
+  const proof = await bridge.readOriginalWakeup(actor, m.mandateId, record.eventKey);
+  if (proof.status === "unavailable") throw unavailable();
+  if (proof.status !== "dispatched" || proof.wakeupId !== record.wakeupId) return;
+  const { taskId, runId } = proof;
+  const task = await tx.aiTask.findFirst({ where: { id: taskId, ...(slot && { policyRevision: slot.revision }), creationKey: record.dispatchKey,
+    policyId: m.mandateId, inputRef: record.wakeupId, ownerId: actor.subjectId, scope: { is: { tenantId: m.tenantId } } },
+    select: { scopeId: true, status: true, createdAt: true, inputHash: true, policyRevision: true,
+      scope: { select: { tenantId: true, workspaceId: true, kind: true, scopeKey: true } } } });
+  if (!task || !task.inputHash || task.scope.tenantId !== m.tenantId
+    || !task.policyRevision || task.policyRevision > m.revision) return;
+  const key = { scopeId: task.scopeId, taskId, runId };
+  const input = await tx.aiTaskActionInput.findFirst({ where: { ...key, fingerprint: task.inputHash, toolCode: "delegation.wakeup" },
+    select: { payload: true } });
+  const source = input?.payload;
+  const delegationHash = hash({ mandateId: m.mandateId, mandateRevision: task.policyRevision, policyRevision: m.policy!.revision,
+    policyHash: m.policy!.sourceHash, wakeupId: record.wakeupId, dispatchKey: record.dispatchKey });
+  if (!source || typeof source !== "object" || Array.isArray(source) || slot && source.eventHash !== slot.envelopeHash
+    || source.eventKey !== record.eventKey || source.occurredAt !== record.occurredAt
+    || hash(source) !== task.inputHash || hash(source.delegation ?? null) !== delegationHash) return;
+  // 跨期补查时，事件归原应检期，受理占用归原登记期。不能用当前周期替换任一个。
+  const period = source.period;
+  if (!period || typeof period !== "object" || Array.isArray(period) || typeof period.start !== "string"
+    || typeof period.end !== "string") return;
+  const admissionPeriod = delegationBudgetPeriod(m, new Date(period.start));
+  if (Date.parse(admissionPeriod.start) !== Date.parse(period.start) || Date.parse(admissionPeriod.end) !== Date.parse(period.end))
+    return;
+  // Task.createdAt 是数据库事务时间，Run.authorizedAt 会在复权时更新。两者都不能证明检查已开始。
+  const run = await tx.aiRun.findFirst({ where: { scopeId: key.scopeId, taskId, id: runId, sequence: 1 },
+    select: { status: true, startedAt: true, endedAt: true } });
+  if (!run || run.startedAt && (run.startedAt.getTime() < Date.parse(record.occurredAt) || run.endedAt && run.endedAt < run.startedAt))
+    return;
+  const unsettled = await aiTaskHasUnsettledExecution(tx, key.scopeId, taskId, { tenantId: m.tenantId,
+    workspaceId: task.scope.workspaceId, ...(task.scope.kind === "TENANT" && { kind: "TENANT" as const }) });
+  const original = await planIn(tx, ports, history, actor, key, task.scope, task.inputHash, delegationHash, signal);
+  const read = structuredClone({ actor, record, taskId, runId });
+  if (await ports.canReadRunIn(tx, structuredClone(read)) !== true) throw unavailable();
+  runReads.push(read);
+  return { taskId, runId, taskStatus: task.status, runStatus: run.status,
+    createdAt: task.createdAt.toISOString(), startedAt: run.startedAt?.toISOString() ?? null, endedAt: run.endedAt?.toISOString() ?? null,
+    startedWithinWindow: run.startedAt && slot?.deadline ? run.startedAt.getTime() < Date.parse(slot.deadline) : null,
+    admissionPeriod, unsettled, ...original };
+}
+
 async function rowIn(tx: Tx, ports: Ports, history: DelegatedJobHistory, actor: Actor, m: Mandate,
   slot: Slot, now: Date, signal: AbortSignal, runReads: RunRead[]): Promise<Row> {
   const { envelopeHash, interrupted, ...base } = slot;
@@ -297,47 +352,8 @@ async function rowIn(tx: Tx, ports: Ports, history: DelegatedJobHistory, actor: 
   const unknown: Row = { ...base, observation: "unknown" };
   if (!slot.revision || !slot.deadline || Date.parse(record.occurredAt ?? "") !== Date.parse(slot.at)) return unknown;
   if (record.status === "blocked_self_trigger" || record.status === "coalesced") return { ...base, observation: record.status };
-  // 原桥本来就拥有事务入口；这里给它当前的同一 Native，不能在持有委托头锁时另起根事务。
-  const bridge = createDelegatedRunHost({ ...ports, store: { ...ports.store, withTransaction: work => work(tx) } });
-  const proof = await bridge.readOriginalWakeup(actor, m.mandateId, slot.eventKey);
-  if (proof.status === "unavailable") throw unavailable();
-  if (proof.status !== "dispatched" || proof.wakeupId !== record.wakeupId) return unknown;
-  const { taskId, runId } = proof;
-  const task = await tx.aiTask.findFirst({ where: { id: taskId, policyRevision: slot.revision, creationKey: record.dispatchKey,
-    policyId: m.mandateId, inputRef: record.wakeupId, ownerId: actor.subjectId, scope: { is: { tenantId: m.tenantId } } },
-    select: { scopeId: true, status: true, createdAt: true, inputHash: true,
-      scope: { select: { tenantId: true, workspaceId: true, kind: true, scopeKey: true } } } });
-  if (!task || !task.inputHash || task.scope.tenantId !== m.tenantId) return unknown;
-  const key = { scopeId: task.scopeId, taskId, runId };
-  const input = await tx.aiTaskActionInput.findFirst({ where: { ...key, fingerprint: task.inputHash, toolCode: "delegation.wakeup" },
-    select: { payload: true } });
-  const source = input?.payload;
-  const delegationHash = hash({ mandateId: m.mandateId, mandateRevision: slot.revision, policyRevision: m.policy!.revision,
-    policyHash: m.policy!.sourceHash, wakeupId: record.wakeupId, dispatchKey: record.dispatchKey });
-  if (!source || typeof source !== "object" || Array.isArray(source) || source.eventHash !== envelopeHash
-    || hash(source) !== task.inputHash || hash(source.delegation ?? null) !== delegationHash) return unknown;
-  // 跨期补查时，事件归原应检期，受理占用归原登记期。不能用当前周期替换任一个。
-  const period = source.period;
-  if (!period || typeof period !== "object" || Array.isArray(period) || typeof period.start !== "string"
-    || typeof period.end !== "string") return unknown;
-  const admissionPeriod = delegationBudgetPeriod(m, new Date(period.start));
-  if (Date.parse(admissionPeriod.start) !== Date.parse(period.start) || Date.parse(admissionPeriod.end) !== Date.parse(period.end))
-    return unknown;
-  // Task.createdAt 是数据库事务时间，Run.authorizedAt 会在复权时更新。两者都不能证明检查已开始。
-  const run = await tx.aiRun.findFirst({ where: { scopeId: key.scopeId, taskId, id: runId, sequence: 1 },
-    select: { status: true, startedAt: true, endedAt: true } });
-  if (!run || run.startedAt && (run.startedAt.getTime() < Date.parse(slot.at) || run.endedAt && run.endedAt < run.startedAt))
-    return unknown;
-  const unsettled = await aiTaskHasUnsettledExecution(tx, key.scopeId, taskId, { tenantId: m.tenantId,
-    workspaceId: task.scope.workspaceId, ...(task.scope.kind === "TENANT" && { kind: "TENANT" as const }) });
-  const original = await planIn(tx, ports, history, actor, key, task.scope, task.inputHash, delegationHash, signal);
-  const read = structuredClone({ actor, record, taskId, runId });
-  if (await ports.canReadRunIn(tx, structuredClone(read)) !== true) throw unavailable();
-  runReads.push(read);
-  return { ...base, observation: "located", run: { taskId, runId, taskStatus: task.status, runStatus: run.status,
-    createdAt: task.createdAt.toISOString(), startedAt: run.startedAt?.toISOString() ?? null, endedAt: run.endedAt?.toISOString() ?? null,
-    startedWithinWindow: run.startedAt ? run.startedAt.getTime() < Date.parse(slot.deadline) : null,
-    admissionPeriod, unsettled, ...original } };
+  const run = await runIn(tx, ports, history, actor, m, record, signal, runReads, slot);
+  return run ? { ...base, observation: "located", run } : unknown;
 }
 
 export function bindJobHistory(history: DelegatedJobHistory, host: {
@@ -345,8 +361,8 @@ export function bindJobHistory(history: DelegatedJobHistory, host: {
   preset: Mandate["presetRef"]; open(m: Mandate, signal: AbortSignal): Ports; requireData(tx: Tx): Promise<unknown>;
 }) {
   const { db, serial } = host;
-  history.attach(async (request, signal) => {
-    const { mandateId, firstPeriodStart, after } = request;
+  const read = async <T>(mandateId: string, signal: AbortSignal,
+    work: (tx: Tx, ports: Ports, actor: Actor, m: Mandate, now: Date, runReads: RunRead[]) => Promise<T>) => {
     signal.throwIfAborted();
     return db.$transaction(async tx => {
       await host.requireData(tx);
@@ -365,13 +381,7 @@ export function bindJobHistory(history: DelegatedJobHistory, host: {
         signal.throwIfAborted();
       };
       await authorize();
-      const now = ports.clock(), periods = closedPeriods(m, firstPeriodStart, now);
-      const expected = await expectedIn(tx, history, m, periods, actor, after), rows: Row[] = [], runReads: RunRead[] = [];
-      for (const slot of expected.slots) {
-        signal.throwIfAborted();
-        rows.push(await rowIn(tx, ports, history, actor, m, slot, now, signal, runReads));
-      }
-      if ((await expectedIn(tx, history, m, periods, actor, after)).proof !== expected.proof) throw unavailable();
+      const runReads: RunRead[] = [], result = await work(tx, ports, actor, m, ports.clock(), runReads);
       await host.requireData(tx);
       const current = await history.memberIn(tx);
       if (!current || hash(current) !== hash(actor)) throw unavailable();
@@ -382,9 +392,35 @@ export function bindJobHistory(history: DelegatedJobHistory, host: {
         if (await ports.canReadRunIn(tx, structuredClone(read)) !== true) throw unavailable();
       }
       signal.throwIfAborted();
-      return { mandateId, revision: m.revision, policyRevision: m.policy.revision, policyHash: m.policy.sourceHash,
-        timeZone: m.policy.timeZone, periods, observedAt: now.toISOString(), sourceComplete: expected.complete, counts: expected.counts, rows,
-        ...(expected.next !== undefined && { next: expected.next }) };
+      return result;
     }, serial);
+  };
+  history.attach(async (request, signal) => {
+    const { mandateId, firstPeriodStart, after } = request;
+    return read(mandateId, signal, async (tx, ports, actor, m, now, runReads): Promise<Page> => {
+      const periods = closedPeriods(m, firstPeriodStart, now);
+      const expected = await expectedIn(tx, history, m, periods, actor, after), rows: Row[] = [];
+      for (const slot of expected.slots) {
+        signal.throwIfAborted();
+        rows.push(await rowIn(tx, ports, history, actor, m, slot, now, signal, runReads));
+      }
+      if ((await expectedIn(tx, history, m, periods, actor, after)).proof !== expected.proof) throw unavailable();
+      return { mandateId, revision: m.revision, policyRevision: m.policy!.revision, policyHash: m.policy!.sourceHash,
+        timeZone: m.policy!.timeZone, periods, observedAt: now.toISOString(), sourceComplete: expected.complete, counts: expected.counts, rows,
+        ...(expected.next !== undefined && { next: expected.next }) };
+    });
+  });
+  history.attachOriginal?.(async (request, signal) => {
+    const { mandateId, eventKey } = request;
+    return read(mandateId, signal, async (tx, ports, actor, m, now, runReads): Promise<OriginalResult> => {
+      // 原输入已由原桥核绑定；这里不要求当前事件仍在列表内，也不重建当时的新办授权。
+      const record = await readDelegationWakeupOn(tx, m, eventKey);
+      const result = { mandateId, revision: m.revision, policyRevision: m.policy!.revision, policyHash: m.policy!.sourceHash,
+        eventKey, occurredAt: record?.occurredAt ?? null, observedAt: now.toISOString() };
+      if (!record) return { ...result, observation: "not_observed" };
+      if (record.status === "blocked_self_trigger" || record.status === "coalesced") return { ...result, observation: record.status };
+      const run = await runIn(tx, ports, history, actor, m, record, signal, runReads);
+      return run ? { ...result, observation: "located", run } : { ...result, observation: "unknown" };
+    });
   });
 }
