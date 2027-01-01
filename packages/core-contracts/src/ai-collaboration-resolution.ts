@@ -13,12 +13,24 @@ type Registrations = ReadonlyMap<string, CoreServerRegistration>;
 type Issue = (field: string, message: string) => undefined;
 const key = ({ id, version }: CoreAiCapabilityReference) => JSON.stringify([id, version]);
 
-// 根合同同样供浏览器读取。只在服务端装配时取内置 SHA-256，排序与原技能指纹一致。
+// 根合同同样供无 Node 类型的客户端读取；仅计算时探测真实服务端的内置 SHA-256。
 function digest(value: unknown): string {
-  const crypto = process.getBuiltinModule("node:crypto");
+  const unavailable = () => new Error("协作摘要需要服务端内置 SHA-256 能力");
+  const runtime: unknown = "process" in globalThis ? globalThis.process : undefined;
+  if (!runtime || typeof runtime !== "object" || !("getBuiltinModule" in runtime)
+    || typeof runtime.getBuiltinModule !== "function") throw unavailable();
+  const crypto: unknown = runtime.getBuiltinModule("node:crypto");
+  if (!crypto || typeof crypto !== "object" || !("createHash" in crypto)
+    || typeof crypto.createHash !== "function") throw unavailable();
+  const hash: unknown = crypto.createHash("sha256");
+  if (!hash || typeof hash !== "object" || !("update" in hash) || typeof hash.update !== "function"
+    || !("digest" in hash) || typeof hash.digest !== "function") throw unavailable();
   const payload = JSON.stringify(value, (_, item) => item && typeof item === "object" && !Array.isArray(item)
     ? Object.fromEntries(Object.keys(item).sort().map(name => [name, item[name]])) : item);
-  return crypto.createHash("sha256").update(payload).digest("hex");
+  hash.update(payload);
+  const result: unknown = hash.digest("hex");
+  if (typeof result !== "string" || !/^[a-f0-9]{64}$/u.test(result)) throw unavailable();
+  return result;
 }
 
 type Provider = Pick<CoreAiContribution, "contractVersion" | "coreId" | "implementationVersion">;
