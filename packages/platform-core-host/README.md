@@ -252,6 +252,14 @@ SaaS 管理员沿原 operator 会话及 `system:tenant:manage` 权限，在“Co
 
 撤销取包权只阻止新的受限获取、准备和派发。已安装组合继续核本地原包及原数据观察，原回执仍由当前管理权限读取；不自动停用 Core、改租户授权、撤回成员、删除候选或业务数据。停用、运行权益及模型消费账分别沿原管理权威。商业授权只预留在原部署准入/租户授权/成员分配接点，收费、期限和离线宽限未实现，缺许可依据不得用下载成功补成允许。
 
+独立受管签发进程通过服务端子路径 `@rental-os/platform-core-host/core-package-preparation/deployment-issuer` 的 `createCorePackageDeploymentIssuer` 实现原 `signer.issue`。[签发模块](src/core-package-preparation/deployment-issuer.ts)重读同一 FileStore 的双向原派发、候选清单与文件，按原 artifact 来源和 `CorePackageDeploymentMaterialsSource` 独立核材料、目标、原锁与目标锁、批准和有效窗口。零 Core 可复用原 `createPublicDeploymentMaterials`；其他组合只有提供相应真实材料来源才可办理。它不提供 HTTP、部署命令或默认权威，也不自动进入 Web 装配。
+
+签发方的 `authority.withFirstIssue` 须独立认证当前调用方与原主体，按 `authorityReference` 读取原决定，核当前部署权、软件许可、维护批准和当前首次提交依据，并在整个回调内持原围栏、提供复权。未知或重启后的旧号不能因本地没有尝试文件而补签；普通材料核验、管理员读权和旧决定均不能替代这份当前依据。受管签名设施只向独立签发进程注入与固定公钥匹配的 Ed25519 私有 `KeyObject`；沿原平台租约的签名方式签 `requestFingerprint(payload)`，不加载密钥文件、不把私钥放入 Web 配置或客户端。
+
+签名前在原根旁独占持久化 `.deployment-issue-<候选摘要>.json`，只记录该原号的不可重用尝试及载荷摘要，不授予部署权、不创建新的派发身份。任何既有文件、残件、并发、签发失败或丢应答均拒绝再次签发，不删除或按到期解锁；调用方沿原 `receipt/observe` 只读核回。当前权威、许可、签名设施与真实目标仍须受管方提供，离线签发通过不表示目标已经受理、部署或切换。
+
+独立目标通过服务端子路径 `@rental-os/platform-core-host/core-package-preparation/deployment-observation` 的 `createCorePackageDeploymentObservation`，将原发布、实际运行锁、健康和冒烟凭证接到目标的 `observation.readOriginal`。[观察模块](src/core-package-preparation/deployment-observation.ts)仅核同一已受理意图和当前获权观察组，缺证据保持待核；停新或原意图到期不替代当前独立读权。观察签名设施和意图签发使用不同信任根，两份权威各自独立。这两个子路径均须显式由受管服务端进程装配，不从包根、原准备出口或 Web 自动加载。
+
 配置 `storageDirectory` 时，本地包默认从 `archives/index.json` 的正式登记读取，归档位于同一普通目录。部署人员准备 `.tgz`、原完整发行投影和唯一引用，后台通过“使用已下载包”进入原校验链。首次成功读取固定本进程登记，原文件路径和字节每次复核；宿主显式提供 `localArtifacts` 时消费该来源。[登记与读取](src/core-package-preflight/README.md)
 
 `createPublicCorePackageDeploymentSources` 为零 Core 标准底座读取启动锁及本地底座引用。宿主从当前运行入口固定底座根和六个服务端模块目录，读取器核当前 Node / 已加载合同版本，复用原发行检查及 `readPackageArtifacts` 核完整标准包，再核数据计划与锁定合同。版本读取委托原 `createPostgresCoreDeploymentObservation`，候选材料供给同一原迁移字节。缺证据、目录/源码差异及原账失败保留不可用，启动锁固定到本次进程。[源码](src/core-package-deployment.ts) · [默认宿主配置](../../apps/platform-api/README.md)

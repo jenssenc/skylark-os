@@ -133,6 +133,14 @@
       "types": "./dist/core-package-preparation/deployment-target.d.ts",
       "default": "./dist/core-package-preparation/deployment-target.js"
     },
+    "./core-package-preparation/deployment-issuer": {
+      "types": "./dist/core-package-preparation/deployment-issuer.d.ts",
+      "default": "./dist/core-package-preparation/deployment-issuer.js"
+    },
+    "./core-package-preparation/deployment-observation": {
+      "types": "./dist/core-package-preparation/deployment-observation.d.ts",
+      "default": "./dist/core-package-preparation/deployment-observation.js"
+    },
     "./core-package-audit": {
       "types": "./dist/core-package-audit.d.ts",
       "default": "./dist/core-package-audit.js"
@@ -247,6 +255,12 @@
       ],
       "core-package-preparation/deployment-target": [
         "dist/core-package-preparation/deployment-target.d.ts"
+      ],
+      "core-package-preparation/deployment-issuer": [
+        "dist/core-package-preparation/deployment-issuer.d.ts"
+      ],
+      "core-package-preparation/deployment-observation": [
+        "dist/core-package-preparation/deployment-observation.d.ts"
       ],
       "core-package-audit": [
         "dist/core-package-audit.d.ts"
