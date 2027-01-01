@@ -131,6 +131,10 @@ GitHub 传输复用正式 `@rental-os/core-contracts/github-http`。本模块通
 
 发布、运行、健康和冒烟凭证中的 `buildSha256` 各自由原实际构建凭证取得，成功时共同核对原 `candidateBuildSha256`；确认失败时运行与未变凭证共同核对原 `baseBuildSha256`。彼此相同的 `releaseId` 只用于观察关联，不替代这项核对。签名收据的终态 `verification.buildSha256` 保留实际核到的构建身份；可信消费者再次核对原期望构建。旧收据缺此依据时只保留 unknown，原操作和读权不变。
 
+失败观察中的 `unchanged` 与签名结果的 `unchangedReceipt` 只接受原发布权威对本次原号从未切换、原版未变且无未决变更的证明。实际锁和构建又等于基线，只能说明当前运行身份，不能产生该证明。已确认切换过或无法证实未切换时，提供方须将 `unchanged` 留为 `null`，原结果保持 `unknown`；显式 `finalizeOriginal` 也不会释放目标锁。旧合同的真实未切换凭证仍沿原号读取，不重发或重新批准。
+
+切换后按批准恢复原版另须目标原恢复权威核实同号关联的原恢复批准及执行结果、实际程序构建、数据/迁移兼容性和未结业务；当前观察合同没有承载这些恢复事实的接点，不能据此确认该类恢复已完成。前置 `review.recoveryReceipt` 仅属于提交前材料，不是实际恢复回执；`withRecoveryAccess` 只授显式善后核对，也不证明恢复已办。缺上述真实提供方时继续保留原号、待核和目标锁，不用候选、源码锁相同或前置兼容预检补齐，不在此新增恢复动作或收据。
+
 目标提供方仍须交付三类实际依据，缺件仅停止相应路径：受管目标身份及原存储归属；能核原经办人、许可、维护批准/窗口、制品和基线且可重新核权的来源；原发布/恢复生命周期的受控切换、互斥以及按同一派发号取得的实际锁、健康/冒烟或原锁未变/无未决变更的签名观察。现有 `platform-doctor-install` 负责本地安装观察、迁移和初始化，`platform-doctor-upgrade` 负责候选准备；固定 Rental 配对更新器保持原范围，均不能据此冒充上述通用目标。软件边界的离线验证与真实受管目标、运行切换和恢复分别核收。
 
 正式入口为 `POST /api/platform/core-packages/dispatch-deployment`，请求只有 `sha256`、UUID `dispatchId` 和原 `approvalReference`。UUID 在正式合同中统一为小写，大小写写法不能形成另一派发身份。宿主 API 使用原 SaaS 身份及 `system:tenant:manage`，目标许可仍由执行器再核。准备相同候选不会产生新的部署许可。`POST /api/platform/core-packages/deployment-receipt` 只接收同一 `sha256`、`dispatchId`；两条路径及类型由 `.../core-package-preparation/deployment-protocol` 同源导出。

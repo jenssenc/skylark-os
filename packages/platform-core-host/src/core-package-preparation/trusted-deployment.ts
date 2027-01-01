@@ -37,7 +37,8 @@ export type CorePackageSignedDeploymentIntent = z.infer<typeof CorePackageSigned
 export const CorePackageSignedDeploymentObservationSchema = signed(z.object({ ...binding,
   format: z.literal("core-deployment-receipt-1"), observedAt: instant, validUntil: instant,
   observation: CorePackageDeploymentObservationSchema,
-  /** 成功仍须目标核真实运行、健康和约定冒烟；失败须核原锁与无未决切换。 */
+  /** 成功仍须目标核真实运行、健康和约定冒烟；失败的 unchangedReceipt 证明本次从未切换、原锁未变且无未决，
+   * 不表示切换后恢复成功，也不代替原恢复批准、数据兼容或未结业务的核验。 */
   verification: z.discriminatedUnion("status", [
     z.object({ status: z.literal("succeeded"), healthReceipt: reference, smokeReceipt: reference, buildSha256: CoreArtifactHashSchema.optional() }).strict(),
     z.object({ status: z.literal("failed"), unchangedReceipt: reference, unsettledChange: z.literal(false), buildSha256: CoreArtifactHashSchema.optional() }).strict(),

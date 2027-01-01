@@ -30,7 +30,9 @@ const factsSchema = evidence.extend({ publication: publication.nullable(), runti
 
 /** 受管方对同一原发布的一致观察；每份凭证须带原号、原受理指纹、观察组和独立有效期。
  * null 是缺来源，不能填候选预检或把缺失当通过。lockSha256 是实际原文件摘要，非 JSON 重算值。
- * buildSha256 是实际构建原凭证的 payload 指纹（含 API/Web），不从意图、源码锁或 releaseId 回填；缺失不确认终态。 */
+ * buildSha256 是实际构建原凭证的 payload 指纹（含 API/Web），不从意图、源码锁或 releaseId 回填；缺失不确认终态。
+ * unchanged 只接原发布权威对本次从未切换的证明，不是当前又回到基线的快照；
+ * 已切换或无法证明未切换时须为 null。本合同不证明后续恢复批准、数据兼容或未结业务已处理。 */
 export type CorePackageDeploymentObservationFacts = z.infer<typeof factsSchema>;
 export interface CorePackageDeploymentObservationAuthority {
   readonly targetId: string;
