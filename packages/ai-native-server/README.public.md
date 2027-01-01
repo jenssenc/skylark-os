@@ -1,6 +1,6 @@
 # Zelo 公共 AI 服务端
 
-`@rental-os/ai-native-server/collaboration-plan` 按固定续租模板核对提案、依赖和原派发记录，生成受限的计划修订及原客户待办意图标识。默认单人协调，多角色模式只支持客户、租赁、政策知识三项分析。已派发或结果未明的节点保留原绑定。宿主必须核验当前权限、计划修订、原批准与业务收据，本模块不启动任务或创建待办。
+`@rental-os/ai-native-server/collaboration-plan` 同时保留首期续租兼容入口和已装模板的通用入口。未传安装绑定的旧入口仍按原续租模板核客户、租赁、政策知识三项分析；新 Core 从正式 AI 贡献登记角色、依赖和模板，由受信宿主用 `bindAiCollaborationTemplate` 绑定完整版本与摘要，再调用 `prepareInstalledAiCollaborationPlan`。默认单人协调，用户明确选择且当前政策允许时才采用所装模板的多角色模式，岗位范围由该模板的正式贡献确定。已派发或结果未明的节点保留原绑定。宿主仍须核当前权限、计划修订、适用的原批准与原收据；计划检查不启动任务或创建业务待办。接入见下文[已装模板](#installed-collaboration)、[独立配置](#collaboration-configuration)及[目标与两账核验](#core-目标结果核验)。
 
 通过 `@rental-os/ai-native-server/delegation` 的 `createPrismaDelegationMandateStore` 接入原租户事务，配合 `createDelegationMandateService` 保存长期委托和控制回执。宿主须提供当前管理权、原收据权、委托主体与预算核验。只读收据不触发派发。
 
@@ -22,7 +22,7 @@
 
 客户工厂必须提供 `clientPermissions(database, { tenantId, userId }, transaction?)`：所属 Core 从传入数据库读取当前客户成员、权益及已发布场景，只返回明确的客户能力名；不能从后台角色、请求体或模型生成权限。投影固定为 `dataScope: own`、空地点范围，不接受通配权限。`assertTaskAction`、`assertReference` 继续核原对象、字段、工具发布、批准、数据准入和原键；写入时所有参加者使用传入的同一 Native，权限变化使当前绑定失效，不能替旧任务换身份继续。后台管理配置及公共文本诊断仍只接受 operator。
 
-客户数据须选择[数据 SDK](../ai-native-data/README.md) `0.2.17`／能力发行 `0.2.16`／数据 `0.2.1`，并在装配时调用 `assertPublicAiClientAccountData(contribution)`，再通过原部署锁、迁移账和物理观察提供 `assertDataAvailable`。零 Core 数据观察可显式设置 `clientAccounts: true`。旧数据包仍可读取，缺客户账号迁移时不能启用客户任务；不能修改 initial SQL 或用虚假的 availability 回调绕过。
+客户新装沿同次[数据 SDK](../ai-native-data/README.md)、数据能力发行与部署锁，并在装配时调用 `assertPublicAiClientAccountData(contribution)`，再通过原迁移账和物理观察提供 `assertDataAvailable`。零 Core 数据观察可显式设置 `clientAccounts: true`。持有旧 SDK `0.2.17`／能力发行 `0.2.16`／数据 `0.2.1` 的安装继续按原包、原锁与兼容入口核对，不把旧版本号用于当前新装。缺客户账号数据时不能启用客户任务；不能修改 initial SQL 或用虚假的 availability 回调绕过。
 
 同一 bound 可接原 `task-persistence`、`task-runner-resources`、`task-measured-effects`、批准仓储及 `createPublicTenantTaskGateway`；Gateway 仍按原 Task、保存输入、当前场景、预算、数据和能力证据准入，在最后派发的同一 Native 读取真实 audience。原操作查询保持 Task 归属，不用新调用替代 unknown。这个工厂不自动注册客户 HTTP、工具或产品页面；具体 Core 还须提供上述真实参加者和客户操作界面，并核真实宿主完整流程。现有管理工作中心不能改成货主助手或作为其验收替代。
 
@@ -53,9 +53,15 @@
 - `model-configuration` 的 `createPublicTenantInvocationConfiguration` 读取原租户模式和加密 BYOK 连接，平台托管连接沿 `PrismaPlatformModelConnection`。两者均需当次执行权。管理设置、正常请求路由、场景输入发布、有效能力证明及正式费率／输入上限由现有授权入口提供。
 - `model-adapters` 注册原 Chat Completions、Responses 和 Messages 编解码器及受控 HTTPS，从服务端挂到同一 Gateway。普通文本和流式沿原错误、取消、用量和终态合同。媒体、结构化结果及 Embedding 探测按显式协议选项启用，仍须当前能力证据。业务工具由其 Core 贡献，不从模型文本注册。
 - `public-tenant-task-authority` 用原签名请求、原主体锁和已保存的 Task action policy 提供当前动作与同事务复核。宿主必须固定实际权限、已发布场景和对象来源，注入真实 `assertTaskAction`、`assertReference` 和数据观察，并在请求结束关闭请求绑定。此入口不登记 HTTP 或任何默认场景。
-- `collaboration-plan` 提供续租模板版本、有限计划校验和稳定键。原租户 Task 权威在同一 Native 核 Task 关系并观察会话授权来源。`collaboration-persistence` 在原 Task 创建事务登记协作与单次委托，计划修改与派发登记共用修订锁；失应答按原修订/摘要读取，取消保留原 Task/账，重新认证续接先核原效果及 Gateway 结清。请求 bound 对象不可交给 worker。使用前须装配数据 `0.3.1`／SDK `0.3.2`、后台原会话复权、原 Core 来源、模板政策和根子预算；迁移与类型通过不表示运行链已接通。
+- `collaboration-plan` 的首期续租入口保留原模板和稳定键；已装模板入口沿正式 Core 贡献核角色、依赖、完整引用和有限计划。原租户 Task 权威在同一 Native 核 Task 关系并观察会话授权来源。`collaboration-persistence` 在原 Task 创建事务登记协作与单次委托，计划修改与派发登记共用修订锁；失应答按原修订/摘要读取，取消保留原 Task/账，重新认证续接先核原效果及 Gateway 结清。当前同源公共组合使用服务 SDK `0.2.1`、数据 SDK `0.3.3`、数据能力发行及数据版本 `0.3.2`；三者身份分别从同次包、部署锁与数据材料核回，不能用 SDK 版本代替迁移版本。后台原会话复权、原 Core 来源、模板政策和根子预算均须实际装配，迁移与类型通过不表示运行链已接通。
+
+<a id="installed-collaboration"></a>
 
 `collaboration-persistence` 的 `createInstalledAiCollaborationPersistence` 和 `public-tenant-task-authority` 的 `createInstalledAiCollaborationWorker` 绑定同一 `bindAiCollaborationTemplate` 结果，使用同一套 `sources`。每个岗位按 Core、角色、版本与摘要登记 `participants`，在当前事务读回服务端冻结的 `aiCollaborationSourceManifest`，逐项复核原对象、字段、用途及依赖成果。计划节点只存清单的 `inputRevision` 和摘要 `inputHash`。等上游时用 `pendingAiCollaborationInput(plan, node)`，待成果就绪后按新计划修订冻结接收输入；等待标记不能领取。已派发节点保留原输入和计划版本。未选择的可选依赖列入 `missing`，必要依赖缺失则停止。
+
+安装目录来自同版 `@rental-os/core-contracts/server` 的 `registerCoreServers` 与 `listCoreAiCollaborationTemplates`，角色、技能和模板必须由所选 Core 的正式 AI 贡献提供，不能从工具名、MCP 或页面推断。用 `/collaboration-persistence` 的 `bindPublicAiCollaborationTaskCreation` 将根命令及 `initialPlan` 接回原 Task 创建权威，在原创建事务登记协作根及初始计划；岗位 Task 继续沿原创建与派发登记接口办理。原号恢复只读取原创建及派发，不再登记或补唤醒。零 Core 公开组合不预装业务模板、Core 对象权限或业务 Worker，独立 Core 仍须提供真实来源、当前对象读权和后台原账户。
+
+每次后台唤醒在原账户认证完成后、`claimDispatch` 前同步调用 `bindSources({ principalOn })`，返回同一个新建 Core scope 的 `{ sources, assertNodeInput, assertTaskAction, assertReference }`。传入视图只含被冻结的原 `principalOn`；来源和三个 guard 必须一起绑定本次账户，不能只换 `sources`、缓存前台 bound 或共享可变的当前账户。工厂失败会关闭本次账户，不回退到静态 guard。旧静态四端口配置保持兼容，但不允许把请求身份跨唤醒复用。实际办理仍走原 Runner、计量、适用的批准与原收据，Worker 工厂不是新调度器或执行许可。
 
 跨 Core 用 `memberReads` 逐笔核原显式映射，两端分别执行 `assertTransferOn`。宿主的 `assertNodeInput` 仍须校验领域输入。前台用 `collaboration.sources.readHandoffOn(tx, scopeId, taskId)`，后台在本次领取事务用 `work.sources.readHandoffOn(tx)`；只取得直接依赖的获权输出。用同一绑定的 `modelSources` 接网关 `sourceAuthority`，`resultSources` 接任务与交付读取。原步骤输入保存同一 `sourceManifest`。交付时沿来源链复核原输入、成果、计量和模型调用；缺少复验口不能交付正文。
 
@@ -132,7 +138,7 @@ const taskOutcome = createPublicAiTaskRunnerOutcomePort(transitions, tasks);
 
 `createPublicTaskObservation({ ..., planDb, verification: { db, sources } })` 要求数据库引用完全相同；`verification({ taskId }, signal)` 使用原计划和当前权限。需要原目标正文投影的 Core 可直接创建 reader，计划端口仍必须读取同一原库及受权原输入。来源返回值复用正式合同逐条件校验；已核实来源在交付前复读，临时失败仅撤下对应证明，权限拒绝、Task／计划或证据内容变化撤回整份结果。整次读取限制5秒，取消后停止后续读取；没有模型调用、任务转换、重派、批准或金融账结清。
 
-同库宿主可把 `/task-observation` 的 `createPublicTaskDeliveryEvidenceSource({ readAuthorityOn })` 交给 `verification.delivery`。该回调在传入的同一事务逐项核原任务、当前成员及账务读权；缺少协作成员、原版本或账目依据时不能宣称已核清。使用 `/task-delivery-presentation` 的 `createPublicTaskDeliveryView(reader).delivery({ taskId }, signal)` 一次取得可展示的业务与用量核对状态。原 `verification` 调用不读账。
+同库宿主可把 `/task-observation` 的 `createPublicTaskDeliveryEvidenceSource({ readAuthorityOn })` 交给 `verification.delivery`。该回调在传入的同一事务逐项核原任务、当前成员及账务读权；缺少协作成员、原版本或账目依据时不能宣称已核清。使用 `/task-delivery-presentation` 的 `createPublicTaskDeliveryView(reader).delivery({ taskId }, signal)` 一次取得正式 `@rental-os/platform-contracts/ai-task-delivery` 的业务与用量核对状态。原目标来源、岗位 Artifact、Task 资源和 Gateway 原账分别取证；单岗成功、两份正文或单步 `completeMeasurement` 均不证明整次结清，`UNKNOWN` 编排占用保留待核。零模型路径也须经原调用与预占的完整读取确认，不能仅凭声明填零。原 `verification` 调用不读账，查询不结清、不唤醒或重发。
 
 工作空间仅支持 `operator` 或 `staff` 成员本人的独立任务。回调须返回该空间当前获权的完整执行上下文。原准入、预算预占和 Gateway 回执必须属于同一租户、同一空间；不能借用租户账或其他空间的账。独立输入计数等额外预占缺少对应原凭证时保留待核。
 
@@ -153,15 +159,19 @@ const taskOutcome = createPublicAiTaskRunnerOutcomePort(transitions, tasks);
 
 ## 源码与构建边界
 
-[公共保留清单](https://github.com/JinPen-G/Zelo/blob/main/packages/ai-native-server/public-source-files.json) 列出本包的公共 TypeScript 源、metadata、构建配置、装包函数和说明。入口清单继续标识原7个后继出口，已在正式 metadata 中完整登记；投影仅接受与之完全一致的声明。通过 `projectPublicAiServerSources(sources, ts)` 取得同一次固定公共投影，再以所选115模型 Client 编译和装包。
+[公共保留清单](https://github.com/JinPen-G/Zelo/blob/main/packages/ai-native-server/public-source-files.json) 列出本包的公共 TypeScript 源、metadata、构建配置、装包函数和说明。入口清单继续标识原7个后继出口，已在正式 metadata 中完整登记；投影仅接受与之完全一致的声明。通过 `projectPublicAiServerSources(sources, ts)` 取得同一次固定公共投影，再以同次宿主 schema 对应的 Client 编译和装包，不依赖默认混合 Client 或固定模型数量。
 
 直接宿主见 [公共 API 选装入口](https://github.com/JinPen-G/Zelo/blob/main/apps/platform-api/src/ai-main.ts)及[公共数据准入](https://github.com/JinPen-G/Zelo/blob/main/packages/ai-native-data/README.md)。服务端依赖公共 `platform-contracts`、`platform-server`、NestJS Common、Ajv、Ajv Formats、Zod 和宿主的 Prisma 5.22 Client。包本身不提供依赖默认混合 Client 的构建钩子，固定宿主构建沿 [prepare-platform-public-ai](https://github.com/JinPen-G/Zelo/blob/main/scripts/prepare-platform-public-ai.cjs)。
+
+维护者从固定完整提交运行原 `scripts/prepare-platform-public-ai.cjs --repo <源码目录> --repository <稳定来源仓库> --commit <完整SHA> --deps <已有依赖目录> --out <新tgz绝对路径>`，保留同源 SDK、投影锁及待部署材料。使用该公开组合时，从[组合安装入口](../../README.md)和[选装 API 说明](../../apps/platform-api/README.md#选装公共-ai-管理)进入；`public-ai.workspace.json` 固定源码、SDK 摘要、schema 和文件清单，`apps/platform-api/prisma-deployment/core.deployment.lock.json` 固定平台及数据能力发行，`public-ai-data` 保留独立数据包原件。源码网页链接仅作导航，精确版本以归档原文件与这些固定引用核回。`deployment: pending` 表示尚待获权部署，不代表安装、迁移或运行通过；本包不提供业务 Core 的事实、授权或可执行默认模板。
 
 业务兼容源码和测试由[独立 Rental 仓库](https://github.com/JinPen-G/Zelo-rental-core)维护。源码迁移期间保留清单外的旧叶供固定对照，统一移除由集成方在原兼容验证闭合后办理。公开使用只依赖清单内的源码和正式出口。
 
 `collaboration-policy` 校验有限并发、期限、纯读重试、角色配额、上下文/输出、模型总额与专业份额，并把创建时政策保存在协作根。`createPublicAiCollaborationBudgets` 从该原快照绑定两类原账参加者；补充分析与同角色首节点共用角色额度。`collaboration-settings` 的读/保存/停用沿原租户配置主体参加者办理，宿主须检查真实路由和工具登记；未提供这些检查不可启用。默认单 Agent，显式多 Agent仍须当前原权限。管理页面和 HTTP 按宿主选装。
 
-公开协作配置从 `@rental-os/ai-native-server/collaboration-configuration` 导入 `createInstalledAiCollaborationConfigurationAuthority`，将结果静态传给原宿主的 `collaborationConfiguration` 选项，管理和成员 HTTP／OpenAPI 复用 `@rental-os/core-contracts/ai/collaboration-configuration` 的同版合同。
+<a id="collaboration-configuration"></a>
+
+公开协作配置从 `@rental-os/ai-native-server/collaboration-configuration` 导入 `createInstalledAiCollaborationConfigurationAuthority`，将结果静态传给原宿主的 `collaborationConfiguration` 选项，管理和成员 HTTP／OpenAPI 复用 `@rental-os/core-contracts/ai/collaboration-configuration` 的同版合同。配置按完整模板引用独立保存，不能借用公共文本诊断或其他模板的政策。`defaultMode` 仍为 `single`；成员明确选择多角色时，原交办命令的 `mode` 才取 `multi`，不是改写配置默认值。
 
 ```ts
 const collaborationConfiguration = createInstalledAiCollaborationConfigurationAuthority({
@@ -179,6 +189,8 @@ const collaborationConfiguration = createInstalledAiCollaborationConfigurationAu
 `installedBindings` 来自服务端 `bindAiCollaborationTemplate` 的完整引用（含摘要）；`originalSettingsDependencies` 沿 `createInstalledAiCollaborationSettings` 原参数，不含 `binding`，复用原身份参加者、配置授权、登记检查和时钟。`context()` 只取当前服务端租户/经办人。公开限制不含路由；保存所需路线来自原 settings 的当前已核文本路线，不生成默认政策。
 
 `withOriginalMemberRead(coreId, work)` 必须沿宿主已有只读 Native 核该 Core 的当前成员与范围，并将同一 `tx` 和原 `principalOn` 权威传给 `work`，返回前复权。原 `readInstalledAiCollaborationForMemberOn` 在该 Native 核本人分配与节点原技能配置修订，适配不重复查询角色或另开事务。成员只看获权模板和节点的白名单，名单、路线和内部政策不外传；`executionGranted: false` 不授执行权，原 Task 和业务权限保持独立。
+
+运行宿主还须把原成员窄读接到 `public-tenant-task-authority` 的 `readCollaborationMemberOn`，并沿同一 Native 的 `readCollaborationRoleRestrictions` 核准确技能配置修订。管理设置权、成员可见性与实际任务／对象执行权分别核对；停用只阻止相关新办理，原 Task、原号、原成果和两账核验继续按当前独立读权处理，不能以成员投影授执行权或用当前政策重建旧快照。
 
 管理 `read` 缺原操作号或原凭据时返回 `unavailable`；`change` 核同号原结果与可编辑字段，异载拒绝。失应答只用 `readOperation({reference, operationId})` 核原号，不能换号补存。停用、升级或路线撤下不妨碍原主体按当前读权核原收据，不以当前版本重建旧政策。未选装 AI 的宿主不必引用此包，旧首期配置入口保持原语义。
 
