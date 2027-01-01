@@ -116,12 +116,13 @@ export class RentalAllocationService<TTransaction extends RentalAllocationTransa
   private async occupancies(
     tenantId: string,
     tx: TTransaction,
+    selectedAssetId?: string,
   ): Promise<Map<string, AssignmentOccupancy[]>> {
     const workspaceId = await resolveScopeWorkspaceId(tx, tenantId);
     const rows = await tx.rentalAllocation.findMany({
       where: {
         status: { in: ACTIVE_ASSIGNMENTS },
-        assetId: { not: null },
+        assetId: selectedAssetId ?? { not: null },
         order: { tenantId, workspaceId },
       },
       select: {
@@ -153,7 +154,7 @@ export class RentalAllocationService<TTransaction extends RentalAllocationTransa
           r.order.returnLocationId ?? r.order.fulfillmentLocationId,
       };
     });
-    const controls = await readAssetControlReservations(tx, tenantId, workspaceId);
+    const controls = await readAssetControlReservations(tx, tenantId, workspaceId, selectedAssetId ? [selectedAssetId] : undefined);
     return byAsset<AssignmentOccupancy>([...assignments, ...controls.map(row => ({ orderId: `control:${row.assetIds[0]}`, assetId: row.assetIds[0],
       startAt: row.startAt, endAt: row.endAt, status: "asset_control", locationId: row.locationId, returnLocationId: row.locationId }))]);
   }
@@ -181,14 +182,17 @@ export class RentalAllocationService<TTransaction extends RentalAllocationTransa
     order: RentalOrder,
     itemGroupId: string,
     locationId: string,
-    tx: TTransaction
+    tx: TTransaction,
+    selectedAssetId?: string,
+    transactionGroup?: { id: string; inventoryMode: RentalInventoryMode }
   ) {
     if (locationId !== order.fulfillmentLocationId) return [];
-    const group = this.core.listItemGroups(tenantId).find((row) => row.id === itemGroupId);
-    if (!group || group.inventoryMode !== RentalInventoryMode.Serialized) return [];
+    const group = transactionGroup ?? this.core.listItemGroups(tenantId).find((row) => row.id === itemGroupId);
+    if (group?.id !== itemGroupId || group.inventoryMode !== RentalInventoryMode.Serialized) return [];
+    // 试算和提交已有目标件，只按该件读全时段分配、在途与管控。未选件的候选列表仍查整池。
     const [assets, occupancy] = await Promise.all([
-      this.facts.listAssets(tenantId, tx),
-      this.occupancies(tenantId, tx)
+      this.facts.listAssets(tenantId, tx, selectedAssetId ? [selectedAssetId] : undefined),
+      this.occupancies(tenantId, tx, selectedAssetId)
     ]);
     // 换入件只承担交接后的剩余租期。候选按同一时点复核合作授权和冲突，确认时沿锁内重报价的生效时刻再核。
     const exchangeAt = Date.now();

@@ -590,8 +590,9 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
    * 先读取当前持久配置，缺档案或经营设置时拒绝，避免业务访问重新初始化空间。
    * 明确的内存/演示宿主才沿原路径补落配置与样本；同一空间的并发读取共用一次初始化。
    */
-  private async factContext(tenantId: string, readOnly = false) {
-    const committed = await this.refreshCommittedWorkspace(tenantId);
+  private async factContext(tenantId: string, readOnly = false, tx?: TTransaction) {
+    const committed = tx ? await this.loadCommittedWorkspace(tenantId, this.workspaceOf(tenantId), tx)
+      : await this.refreshCommittedWorkspace(tenantId);
     if (committed && !committed.effectiveProfile) throw new ConflictException("经营空间档案尚未持久化，不能通过业务访问重新初始化");
     if (committed && !committed.businessSettings) throw new ConflictException("经营设置尚未持久化，不能通过业务访问重新初始化空间");
     if (committed) {
@@ -4570,7 +4571,7 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
     order = order && structuredClone(order);
     returnAllocationIds = returnAllocationIds && [...returnAllocationIds];
     await this.prepareColdWorkspace(tenantId, tx);
-    const state = this.state(tenantId);
+    this.workspaceOf(tenantId);
     if (order && order.tenantId !== tenantId) throw new ForbiddenException("订单不属于当前租户");
     if (order) {
       if (stage === "return") {
@@ -4606,7 +4607,7 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
       return exchangeInspectionTemplates(order, originals, await this.factStore.listOrderChanges(tenantId, order.id, tx)).filter((row) => !stage || row.stage === stage);
     }
     const definition = await this.getWorkspaceCategory(tenantId);
-    const originals = state.inspectionTemplates
+    const originals = this.state(tenantId).inspectionTemplates
       .filter((row) => !stage || row.stage === stage)
       .map((row) => this.inspectionTemplateForRead(definition, row));
     return originals;
@@ -5001,14 +5002,14 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
   /** 订单的续租记录，按序号升序。订单详情与幂等重放都读它。 */
   async listOrderExtensions(tenantId: string, orderId: string, tx?: TTransaction) {
     await this.prepareColdWorkspace(tenantId, tx);
-    this.state(tenantId);
+    this.workspaceOf(tenantId);
     return this.factStore.listExtensions(tenantId, orderId, tx);
   }
 
   /** 订单变更历史只读；原订单与原报价快照不从这里重写。 */
   async listOrderChanges(tenantId: string, orderId: string, tx?: TTransaction) {
     await this.prepareColdWorkspace(tenantId, tx);
-    this.state(tenantId);
+    this.workspaceOf(tenantId);
     return this.factStore.listOrderChanges(tenantId, orderId, tx);
   }
 
@@ -5317,7 +5318,7 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
     if (!input.customerConfirmed) throw new ConflictException("必须先取得客户确认才能应用换货");
     if (!input.reason?.trim()) throw new BadRequestException("换货原因不能为空");
     if (!input.inspectionSnapshot?.customerConfirmed) throw new ConflictException("换货检查必须取得客户确认");
-    const state = await this.factContext(tenantId);
+    const state = await this.factContext(tenantId, false, tx);
     const order = await this.lockedOrder(tenantId, orderId, tx);
     const pricing=await originalOrderPricing(tx,{tenantId,workspaceId:this.workspaceOf(tenantId)},order);
     assertOriginalPricingBasis(pricing.basis,priced.exchange?.executionBasis?.reschedulePricingBasis);
@@ -5493,7 +5494,8 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
       }
       if (!this.configStore?.listInspectionTemplates) throw new ConflictException("换货领取检查权威读取未装配");
       const currentTemplates = await this.configStore.listInspectionTemplates(tenantId, this.resolveWorkspaceId(tenantId), tx);
-      const definition = basis.categoryPolicySnapshot ?? await this.getWorkspaceCategory(tenantId);
+      const definition = basis.categoryPolicySnapshot ?? await this.getWorkspaceCategoryInTransaction(tenantId,
+        this.workspaceOf(tenantId), basis.categoryCode, tx);
       const currentPickups = currentTemplates.filter(row => row.stage === "pickup" && row.enabled)
         .map(row => snapshotInspectionTemplate(definition, row));
       const byId = (rows: RentalInspectionTemplate[]) => [...rows].sort((left, right) => left.id < right.id ? -1 : left.id > right.id ? 1 : 0);
@@ -5519,7 +5521,9 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
     const replacementAllocation: RentalAllocation = { ...allocation, id: replacementAllocationId, itemGroupId: replacement.id, assetId: input.replacementAssetId,
       assetNo: input.replacementAssetId ? inventory.assets.find(asset => asset.id === input.replacementAssetId)?.assetNo : undefined,
       metadata: { source: "manual", protected: true, assignedAt: exchangeAt, exchangeId } };
-    await this.validateAllocationEquipment(tenantId, replacementOrder, [replacementAllocation], tx, operator);
+    await this.assertOrderFulfillmentAdmission(tenantId, replacementOrder, tx);
+    // 本次换入的实物与证照按锁内已核的库存和商品原件判断，避免再查一次或混用进程缓存。
+    await this.checkAllocationEquipment(tenantId, replacementOrder, [replacementAllocation], tx, inventory.assets, operator, state);
     // A replacement is a new handover. Allocation compatibility does not run
     // delivery-only capabilities; the old asset's return inspection cannot stand
     // in for a replacement pickup check. Scope the hook to the replacement only.
@@ -7179,8 +7183,7 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
   }
 
   /** 商品组查找表，供公共富化使用。 */
-  private capabilityEquipmentGroups(tenantId: string): Map<string, CapabilityEquipmentGroup> {
-    const state = this.state(tenantId);
+  private capabilityEquipmentGroups(tenantId: string, state = this.state(tenantId)): Map<string, CapabilityEquipmentGroup> {
     return new Map(
       state.itemGroups.map((group) => [
         group.id,
@@ -7412,15 +7415,15 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
 
   // 仅供已经核过履约准入的同一事务复用本次分配原件，避免领取时二次读取全空间调拨和退出历史。
   private async checkAllocationEquipment(tenantId: string, order: RentalOrder, allocations: RentalAllocation[],
-    tx: TTransaction, assets: RentalAsset[], operator?: string) {
-    const groups = this.capabilityEquipmentGroups(tenantId);
+    tx: TTransaction, assets: RentalAsset[], operator?: string, state = this.state(tenantId)) {
+    const groups = this.capabilityEquipmentGroups(tenantId, state);
     const picked = allocations.filter((a) => a.assetId).map((a) => {
       const asset = assets.find((s) => s.id === a.assetId);
       const itemGroupId = a.itemGroupId ?? order.lines.find(line => line.id === a.orderLineId)?.itemGroupId;
       if (!asset || !itemGroupId || asset.itemGroupId !== itemGroupId) throw new ConflictException("实际交付资产缺失或商品归属已变化，不能略过安全检查");
       return asset;
     });
-    for (const asset of picked) this.assertAssetDocumentsCoverPeriod(this.state(tenantId), asset, rentalOrderDueAt(order));
+    for (const asset of picked) this.assertAssetDocumentsCoverPeriod(state, asset, rentalOrderDueAt(order));
     const executionFields = await this.orderCapabilityFields(order, tx);
     const equipment = [...buildCapabilityEquipmentFromAssets(groups, picked, executionFields), ...buildCapabilityEquipment(groups, allocations.filter((a) => !a.assetId).map((a) => ({ itemGroupId: a.itemGroupId!, quantity: a.quantity })), executionFields)];
     await this.runHook(tenantId, "allocation_dispatch", { type: "order", id: order.id }, { ...order, equipment, capabilityExceptions: (order.capabilityExceptions ?? []).map((a) => ({ capability: a.capability, code: a.riskCode, reason: a.reason })) }, tx, operator, this.orderHookInstances(tenantId, order));

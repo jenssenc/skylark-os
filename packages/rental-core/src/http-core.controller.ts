@@ -2412,6 +2412,8 @@ export class RentalCoreController {
       tenantId,
       action: "order.change.post-pickup-exchange",
       key: explicitKey,
+      // 换出交回、换入检查、原单价款与两份库存交接必须同一事务落账。
+      transactionTimeoutMs: 15000,
       fallbackKey,
       request: { orderId: id, ...exchangeInput },
       orderId: id,

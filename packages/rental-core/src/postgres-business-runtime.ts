@@ -492,6 +492,24 @@ function serviceType(name: string): RentalValueAddedService["serviceType"] {
   return "other";
 }
 
+type ExchangePricingInput<TTransaction> = {
+  order: Pick<RentalOrder, "id" | "startAt" | "endAt" | "effectiveEndAt" | "quoteId" | "depositAmount" | "preAuthAmount" | "serviceSnapshots" | "lines">
+    & Partial<Pick<RentalOrder, "tenantId" | "ruleSnapshot" | "allocations" | "finalPayableAmount" | "feeReviews" | "chargeLines">>;
+  previousExtensions?: RentalOrderExtension[];
+  previousChanges?: RentalOrderChange[];
+  tx?: TTransaction;
+  orderLineId: string;
+  replacementItemGroupId: string;
+  replacementPricingGroupId?: string;
+  priceBasis: RentalOrderExchangePriceBasis;
+  exchangeCancelledServiceOccurrenceIds?: string[];
+  services?: RentalQuoteRequest["services"];
+  appliedAt: string;
+  fulfillmentMode: RentalFulfillmentMode;
+  locationIds: string[];
+  customerType: "personal" | "corporate";
+};
+
 export class RentalBusinessService<TTransaction extends RentalBusinessRuntimeTransaction = RentalBusinessRuntimeTransaction> implements OnModuleInit, OnApplicationBootstrap {
   /** SPACE-03：业务状态以**经营空间**为键，与核心服务同构。 */
   private readonly states = new Map<string, RentalBusinessState>();
@@ -8833,7 +8851,7 @@ export class RentalBusinessService<TTransaction extends RentalBusinessRuntimeTra
   }
 
   private async captureActionCapabilityBasis(tenantId: string, context: BusinessContext,
-    lines: Parameters<typeof capabilityRequirementRoots>[0], fulfillmentMode: RentalFulfillmentMode, categoryVersionId?: string) {
+    lines: Parameters<typeof capabilityRequirementRoots>[0], fulfillmentMode: RentalFulfillmentMode, categoryVersionId?: string, tx?: TTransaction) {
     const conditional = Boolean(context.category.conditionalCapabilities?.length);
     const requiredHooks = requiresCapabilityHookRuntime(context.category.requiredCapabilities);
     assertCapabilityHookRuntimeAvailable(this.hooks, context.category.requiredCapabilities);
@@ -8841,7 +8859,7 @@ export class RentalBusinessService<TTransaction extends RentalBusinessRuntimeTra
     if (conditional || requiredHooks) this.hooks!.assertCategoryComposition(context.category);
     const capabilityRequirementsSnapshot = conditional
       ? captureCapabilityRequirements(context.category, context.groups, capabilityRequirementRoots(lines), fulfillmentMode) : undefined;
-    const capabilitySnapshot = this.capabilities ? await this.capabilities.snapshotEnabled(tenantId, this.workspaceOf(tenantId)) : undefined;
+    const capabilitySnapshot = this.capabilities ? await this.capabilities.snapshotEnabled(tenantId, this.workspaceOf(tenantId), tx) : undefined;
     if (conditional || requiredHooks) {
       const requirements = resolveCapabilityRequirements(context.category, capabilityRequirementsSnapshot);
       const equipment = buildCapabilityEquipment(new Map(context.groups.map(group => [group.id, group])),
@@ -9639,18 +9657,21 @@ export class RentalBusinessService<TTransaction extends RentalBusinessRuntimeTra
     tenantId: string, context: BusinessContext, priceBasis: RentalOrderExchangePriceBasis, effectiveFrom: string,
     priced: RentalOrderExtensionPreview & { rateSnapshot: RentalPricingRate[]; ruleSnapshot: RentalRuleConfig;
       linePricing?: RentalOrderExchangeExecutionBasis["linePricing"] },
-    actual?: { itemGroupId: string; fulfillmentMode: RentalFulfillmentMode }
+    actual?: { itemGroupId: string; fulfillmentMode: RentalFulfillmentMode }, tx?: TTransaction
   ): Promise<RentalOrderExchangeExecutionBasis> {
-    const current = this.categoryResolver ? await this.categoryResolver.forWorkspace(tenantId, this.workspaceOf(tenantId)) : undefined;
-    if (current && !isDeepStrictEqual(current.definition, context.category)) throw new ConflictException("品类版本在换货准备期间已变化，请重新试算");
+    const current = this.categoryResolver ? await this.categoryResolver.forWorkspace(tenantId, this.workspaceOf(tenantId), tx) : undefined;
+    if (current && (!isDeepStrictEqual(current.definition, context.category)
+      || context.categoryVersionId !== undefined && current.categoryVersionId !== context.categoryVersionId
+      || context.categoryAdoptionRevision !== undefined && current.adoptionRevision !== context.categoryAdoptionRevision))
+      throw new ConflictException("品类版本在换货准备期间已变化，请重新试算");
     if (!this.coreConfigStore.listInspectionTemplates) throw new ConflictException("换货检查配置读取未就绪，不能伪造空检查依据");
-    const templates = await this.coreConfigStore.listInspectionTemplates(tenantId, this.workspaceOf(tenantId));
+    const templates = await this.coreConfigStore.listInspectionTemplates(tenantId, this.workspaceOf(tenantId), tx);
     if (templates.some((row) => row.tenantId !== tenantId || row.categoryCode !== context.category.code)) throw new ConflictException("换货检查模板与租户或品类不一致");
     const units = new Set(priced.rateSnapshot.map((row) => row.unit));
     if (units.has("hour") && priced.ruleSnapshot.pricing?.hourToDayEnabled) units.add("day_24h");
     if (context.category.conditionalCapabilities?.length && !actual) throw new ConflictException("换货缺少实际商品及履约条件，不能套用原商品依据");
-    const capabilityBasis = actual ? await this.captureActionCapabilityBasis(tenantId, context, [{ itemGroupId: actual.itemGroupId }], actual.fulfillmentMode, current?.categoryVersionId)
-      : { capabilityRequirementsSnapshot: undefined, capabilitySnapshot: this.capabilities ? await this.capabilities.snapshotEnabled(tenantId, this.workspaceOf(tenantId)) : undefined };
+    const capabilityBasis = actual ? await this.captureActionCapabilityBasis(tenantId, context, [{ itemGroupId: actual.itemGroupId }], actual.fulfillmentMode, current?.categoryVersionId, tx)
+      : { capabilityRequirementsSnapshot: undefined, capabilitySnapshot: this.capabilities ? await this.capabilities.snapshotEnabled(tenantId, this.workspaceOf(tenantId), tx) : undefined };
     if (context.category.conditionalCapabilities?.length) this.hooks!.assertInspectionComposition(templates, resolveCapabilityRequirements(context.category, capabilityBasis.capabilityRequirementsSnapshot).required,
       WorkspaceCapabilityService.instancesFromSnapshot(tenantId, this.workspaceOf(tenantId), capabilityBasis.capabilitySnapshot!));
     return structuredClone({
@@ -10141,27 +10162,11 @@ export class RentalBusinessService<TTransaction extends RentalBusinessRuntimeTra
    * 原价不重新启动最低起租、阶梯或优惠。现价只作用于确认后的时间，差额仍由
    * Core 追加落账；旧来源缺失或不能确定优惠分摊时拒绝自动核价。
    */
-  async quotePostPickupExchange(
-    tenantId: string,
-    context: BusinessContext,
-    args: {
-      order: Pick<RentalOrder, "id" | "startAt" | "endAt" | "effectiveEndAt" | "quoteId" | "depositAmount" | "preAuthAmount" | "serviceSnapshots" | "lines">
-        & Partial<Pick<RentalOrder, "tenantId" | "ruleSnapshot" | "allocations" | "finalPayableAmount" | "feeReviews" | "chargeLines">>;
-      previousExtensions?: RentalOrderExtension[];
-      previousChanges?: RentalOrderChange[];
-      tx?: TTransaction;
-      orderLineId: string;
-      replacementItemGroupId: string;
-      replacementPricingGroupId?: string;
-      priceBasis: "original_order_price" | "replacement_current_price";
-      exchangeCancelledServiceOccurrenceIds?: string[];
-      services?: RentalQuoteRequest["services"];
-      appliedAt: string;
-      fulfillmentMode: RentalFulfillmentMode;
-      locationIds: string[];
-      customerType: "personal" | "corporate";
-    }
-  ) {
+  async quotePostPickupExchange(tenantId: string, context: BusinessContext, args: ExchangePricingInput<TTransaction>) {
+    return this.withOrderChangePricing(tenantId, context, args.tx, "换货", () => this.priceExchange(tenantId, context, args));
+  }
+
+  private async priceExchange(tenantId: string, context: BusinessContext, args: ExchangePricingInput<TTransaction>) {
     const pricing=await this.originalOrderPricing(tenantId,context,args.order,args.tx);
     args={...args,order:pricing.order,previousChanges:originalPricingChanges(args.previousChanges??[],pricing.basis)};
     const originalQuote = pricing.quote;
@@ -10484,7 +10489,7 @@ export class RentalBusinessService<TTransaction extends RentalBusinessRuntimeTra
     const deposit = this.repriceMembershipSecurity(originalQuote, context, securityLines, "deposit", security.deposit.amount, this.workspaceOf(tenantId), true);
     const preAuth = this.repriceMembershipSecurity(originalQuote, context, securityLines, "preauthorization", security.preauthorization.amount, this.workspaceOf(tenantId), true);
     if ((deposit.evaluation || preAuth.evaluation) && (!this.memberships?.hasOpenRiskForBooking
-      || !originalQuote.membershipSnapshot || await this.memberships.hasOpenRiskForBooking(tenantId, this.workspaceOf(tenantId), originalQuote.membershipSnapshot))) {
+      || !originalQuote.membershipSnapshot || await this.memberships.hasOpenRiskForBooking(tenantId, this.workspaceOf(tenantId), originalQuote.membershipSnapshot, args.tx))) {
       throw new ConflictException("会员当前保证金风险无法核实，不能批准换货减免");
     }
     const previous = (args.previousExtensions ?? []).filter(row => row.status === "effective");
@@ -10598,19 +10603,23 @@ export class RentalBusinessService<TTransaction extends RentalBusinessRuntimeTra
       settlementMode: "immediate",
       mode: "line_cancellation"
     });
-    const { tx } = args;
+    return this.withOrderChangePricing(tenantId, context, args.tx, "部分取消", calculate);
+  }
+
+  private async withOrderChangePricing<T>(tenantId: string, context: BusinessContext, tx: TTransaction | undefined,
+    action: "部分取消" | "换货", calculate: () => Promise<T>): Promise<T> {
     if (!tx) return calculate();
     const workspaceId = this.workspaceOf(tenantId);
     if (!context.categoryVersionId || context.categoryAdoptionRevision === undefined) {
-      if (this.hasAuthoritativeConfiguration()) throw new ConflictException("部分取消缺少经营空间的品类版本");
+      if (this.hasAuthoritativeConfiguration()) throw new ConflictException(action + "缺少经营空间的品类版本");
       return calculate();
     }
     // 原日历、优惠历史及原报价都在调用方事务内核验。未提交的配置不发布到共享缓存。
-    if (!this.configStore.loadWorkspaceSnapshot) throw new ServiceUnavailableException("部分取消缺少事务内配置读取器");
+    if (!this.configStore.loadWorkspaceSnapshot) throw new ServiceUnavailableException(action + "缺少事务内配置读取器");
     const config = await this.configStore.loadWorkspaceSnapshot(tenantId, workspaceId,
       { categoryVersionId: context.categoryVersionId, adoptionRevision: context.categoryAdoptionRevision }, tx);
     if (config.tenantId !== tenantId || config.workspaceId !== workspaceId || config.categoryCode !== context.category.code || !config.hasPersistedConfig)
-      throw new ConflictException("部分取消的空间或品类配置已变化");
+      throw new ConflictException(action + "的空间或品类配置已变化");
     const state: RentalBusinessState = { ...config, categoryCode: context.category.code, quotes: [],
       customerCoupons: [], rewardLedger: [], benefitAccounts: [], referrals: [], notificationLogs: [], configPersisted: true };
     return extensionPricingContext.run({ tenantId, workspaceId, tx, state }, calculate);
