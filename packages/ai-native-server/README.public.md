@@ -59,7 +59,7 @@
 
 `collaboration-persistence` 的 `createInstalledAiCollaborationPersistence` 和 `public-tenant-task-authority` 的 `createInstalledAiCollaborationWorker` 绑定同一 `bindAiCollaborationTemplate` 结果，使用同一套 `sources`。每个岗位按 Core、角色、版本与摘要登记 `participants`，在当前事务读回服务端冻结的 `aiCollaborationSourceManifest`，逐项复核原对象、字段、用途及依赖成果。计划节点只存清单的 `inputRevision` 和摘要 `inputHash`。等上游时用 `pendingAiCollaborationInput(plan, node)`，待成果就绪后按新计划修订冻结接收输入；等待标记不能领取。已派发节点保留原输入和计划版本。未选择的可选依赖列入 `missing`，必要依赖缺失则停止。
 
-安装目录来自同版 `@rental-os/core-contracts/server` 的 `registerCoreServers` 与 `listCoreAiCollaborationTemplates`，角色、技能和模板必须由所选 Core 的正式 AI 贡献提供，不能从工具名、MCP 或页面推断。用 `/collaboration-persistence` 的 `bindPublicAiCollaborationTaskCreation` 将根命令及 `initialPlan` 接回原 Task 创建权威，在原创建事务登记协作根及初始计划；岗位 Task 继续沿原创建与派发登记接口办理。原号恢复只读取原创建及派发，不再登记或补唤醒。零 Core 公开组合不预装业务模板、Core 对象权限或业务 Worker，独立 Core 仍须提供真实来源、当前对象读权和后台原账户。
+安装目录来自同版 `@rental-os/core-contracts` 包根正式导出的 `registerCoreServers` 与 `listCoreAiCollaborationTemplates`，角色、技能和模板必须由所选 Core 的正式 AI 贡献提供，不能从工具名、MCP 或页面推断。用 `/collaboration-persistence` 的 `bindPublicAiCollaborationTaskCreation` 将根命令及 `initialPlan` 接回原 Task 创建权威，在原创建事务登记协作根及初始计划；岗位 Task 继续沿原创建与派发登记接口办理。原号恢复只读取原创建及派发，不再登记或补唤醒。零 Core 公开组合不预装业务模板、Core 对象权限或业务 Worker，独立 Core 仍须提供真实来源、当前对象读权和后台原账户。
 
 每次后台唤醒在原账户认证完成后、`claimDispatch` 前同步调用 `bindSources({ principalOn })`，返回同一个新建 Core scope 的 `{ sources, assertNodeInput, assertTaskAction, assertReference }`。传入视图只含被冻结的原 `principalOn`；来源和三个 guard 必须一起绑定本次账户，不能只换 `sources`、缓存前台 bound 或共享可变的当前账户。工厂失败会关闭本次账户，不回退到静态 guard。旧静态四端口配置保持兼容，但不允许把请求身份跨唤醒复用。实际办理仍走原 Runner、计量、适用的批准与原收据，Worker 工厂不是新调度器或执行许可。
 
