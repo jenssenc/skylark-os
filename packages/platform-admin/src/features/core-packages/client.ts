@@ -15,6 +15,10 @@ import {
   type CorePackagePrepareRequest, type CorePackagePreparationResult,
   type CorePackagePreparationQuery, type CorePackagePreparationRead
 } from "@rental-os/platform-core-host/core-package-preparation/protocol";
+import { CORE_PACKAGE_DEPLOYMENT_HTTP, corePackageDeploymentFailureMessage, CorePackageDeploymentRequestSchema, CorePackageDeploymentStateQuerySchema,
+  CorePackageDeploymentStateSchema, CorePackageDeploymentResultSchema, CorePackageDeploymentReviewResultSchema,
+  type CorePackageDeploymentRequest, type CorePackageDeploymentStateQuery
+} from "@rental-os/platform-core-host/core-package-preparation/deployment-protocol";
 import { canManagePublicResource } from "../../application-access";
 import { CORE_PACKAGE_SOURCE_HTTP, type CorePackageSourceSettings, type CorePackageSourceSettingsRequest
 } from "@rental-os/platform-core-host/core-package-source-protocol";
@@ -38,6 +42,20 @@ export function createCorePackagesApi(runtime: AdminRuntime) {
       throw new DOMException("Core 包管理响应不能写入变化后的会话", "AbortError");
     return result;
   }
+  async function sendDeployment<Output>(route: { method: "POST"; path: string }, signal: AbortSignal, data: unknown,
+    options: Pick<AdminRequestOptions, "timeout" | "retryAuthentication"> = {}): Promise<Output> {
+    try { return await send<Output>(route, signal, data, options); }
+    catch (error) {
+      if (error instanceof DOMException && error.name === "AbortError") throw error;
+      const failure = error as { response?: { status?: number; data?: { code?: string } }; status?: number; code?: string } | null;
+      const status = failure?.response?.status ?? failure?.status;
+      const code = failure?.response?.data?.code ?? failure?.code
+        ?? (status === 400 ? "input_invalid" : status === 403 || status === 401 ? "denied"
+          : status === 409 ? "operation_conflict" : "deployment_unavailable");
+      // 保留缺路由回退所需的原状态与代码，页面只接收同源的安全说明。
+      throw Object.assign(new Error(corePackageDeploymentFailureMessage(code)), { status, code });
+    }
+  }
   return {
     privateSource: (signal: AbortSignal) => send<CorePackageSourceSettings>(CORE_PACKAGE_SOURCE_HTTP.read, signal),
     savePrivateSource: (input: CorePackageSourceSettingsRequest, signal: AbortSignal) =>
@@ -59,6 +77,38 @@ export function createCorePackagesApi(runtime: AdminRuntime) {
       send<CorePackagePreparationResult>(CORE_PACKAGE_PREPARATION_HTTP.prepare, signal, input,
         { timeout: 240_000, retryAuthentication: false }),
     preparationReceipt: (input: CorePackagePreparationQuery, signal: AbortSignal) =>
-      send<CorePackagePreparationRead>(CORE_PACKAGE_PREPARATION_HTTP.receipt, signal, input)
+      send<CorePackagePreparationRead>(CORE_PACKAGE_PREPARATION_HTTP.receipt, signal, input),
+    reviewDeployment: async (value: Pick<CorePackageDeploymentRequest, "sha256" | "approvalReference">, signal: AbortSignal) => {
+      const input = CorePackageDeploymentRequestSchema.pick({ sha256: true, approvalReference: true }).parse(value);
+      const result = CorePackageDeploymentReviewResultSchema.parse(await sendDeployment(CORE_PACKAGE_DEPLOYMENT_HTTP.review, signal, input));
+      if (result.status !== "unavailable" && result.sha256 !== input.sha256) throw new Error("部署材料与原候选不一致");
+      return result;
+    },
+    dispatchDeployment: async (value: CorePackageDeploymentRequest, signal: AbortSignal) => {
+      const input = CorePackageDeploymentRequestSchema.parse(value);
+      const result = CorePackageDeploymentResultSchema.parse(await sendDeployment(CORE_PACKAGE_DEPLOYMENT_HTTP.dispatch, signal, input,
+        { retryAuthentication: false }));
+      if (result.status !== "unavailable" && (result.sha256 !== input.sha256 || result.dispatchId !== input.dispatchId))
+        throw new Error("部署响应与原候选或派发 ID 不一致，请保留原号核对");
+      return result;
+    },
+    deploymentReceipt: async (value: Required<CorePackageDeploymentStateQuery>, signal: AbortSignal) => {
+      const input = CorePackageDeploymentStateQuerySchema.required().parse(value);
+      const result = CorePackageDeploymentResultSchema.parse(await sendDeployment(CORE_PACKAGE_DEPLOYMENT_HTTP.receipt, signal, input));
+      if (result.status !== "unavailable" && (result.sha256 !== input.sha256 || result.dispatchId !== input.dispatchId))
+        throw new Error("原部署回执与原候选或派发 ID 不一致");
+      return result;
+    },
+    deploymentState: async (value: CorePackageDeploymentStateQuery, signal: AbortSignal) => {
+      const input = CorePackageDeploymentStateQuerySchema.parse(value);
+      const result = CorePackageDeploymentStateSchema.parse(await sendDeployment(CORE_PACKAGE_DEPLOYMENT_HTTP.state, signal, input));
+      const binding = result.binding;
+      if (result.sha256 !== input.sha256 || result.candidate.status === "prepared" && result.candidate.record.sha256 !== input.sha256
+        || binding.status === "recorded" && (binding.operation.sha256 !== input.sha256
+          || input.dispatchId !== undefined && binding.operation.dispatchId !== input.dispatchId
+          || binding.result.sha256 !== input.sha256 || binding.result.dispatchId !== binding.operation.dispatchId))
+        throw new Error("部署状态与原候选或派发 ID 不一致，请继续核对原号");
+      return result;
+    }
   };
 }

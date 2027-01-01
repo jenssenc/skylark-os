@@ -17,7 +17,8 @@ import { CorePackagePreparationRequestSchema, CorePackagePrepareRequestSchema, C
 import { CORE_PACKAGE_SOURCE_HTTP } from "../core-package-source-protocol";
 import { CORE_PACKAGE_DEPLOYMENT_HTTP } from "../core-package-preparation/deployment-protocol";
 import { CorePackageDeploymentDispatchIdInputSchema, CorePackageDeploymentRequestSchema,
-  CorePackageDeploymentQuerySchema } from "../core-package-preparation/deployment-ports";
+  CorePackageDeploymentQuerySchema, CorePackageDeploymentOperationSchema, CorePackageDeploymentReviewSchema,
+  CorePackageDeploymentStateQuerySchema } from "../core-package-preparation/deployment-ports";
 
 type Schema = Record<string, unknown>;
 const namespace = "PlatformCorePackage";
@@ -43,6 +44,8 @@ function schemas(): CoreOpenApiContribution["schemas"] {
   const dispatchId = { ...coreOpenApiSchema(CorePackageDeploymentDispatchIdInputSchema), "x-normalization": "lowercase" };
   const deploymentRequest = extend(coreOpenApiSchema(CorePackageDeploymentRequestSchema.omit({ dispatchId: true })), { dispatchId });
   const deploymentQuery = extend(coreOpenApiSchema(CorePackageDeploymentQuerySchema.omit({ dispatchId: true })), { dispatchId });
+  const deploymentStateQuery = extend(coreOpenApiSchema(CorePackageDeploymentStateQuerySchema.omit({ dispatchId: true })), { dispatchId }, []);
+  const deploymentOperation = extend(coreOpenApiSchema(CorePackageDeploymentOperationSchema.omit({ dispatchId: true })), { dispatchId });
   const version = coreOpenApiSchema(CoreReleaseVersionSchema);
   const coreId = coreOpenApiSchema(CoreIdSchema);
   const range = { ...coreOpenApiSchema(CoreVersionRangeSchema.innerType()),
@@ -233,6 +236,17 @@ function schemas(): CoreOpenApiContribution["schemas"] {
     [`${namespace}.PreparationQuery`]: coreOpenApiSchema(CorePackagePreparationQuerySchema),
     [`${namespace}.DeploymentRequest`]: deploymentRequest,
     [`${namespace}.DeploymentQuery`]: deploymentQuery,
+    [`${namespace}.DeploymentStateQuery`]: deploymentStateQuery,
+    [`${namespace}.DeploymentReviewRequest`]: coreOpenApiSchema(CorePackageDeploymentReviewSchema),
+    [`${namespace}.DeploymentReview`]: variants(ref("Unavailable"), object({ status: values("checked"), deployment: values("pending"),
+      sha256, targetId: text, baseLockSha256: sha256, candidateLockSha256: sha256, currentReceipt: text, recoveryReceipt: text, validUntil: timestamp })),
+    [`${namespace}.DeploymentOperation`]: deploymentOperation,
+    [`${namespace}.DeploymentObservation`]: variants(extend(deploymentQuery, { status: values("pending", "unknown") }),
+      extend(deploymentQuery, { status: values("succeeded", "failed"), receipt: text, current: ref("DeploymentLock") })),
+    [`${namespace}.DeploymentState`]: object({ status: values("observed"), sha256,
+      candidate: variants(object({ status: values("prepared"), record: ref("PreparationRecord") }), object({ status: values("unknown") })),
+      binding: variants(object({ status: values("recorded"), operation: ref("DeploymentOperation"), result: ref("DeploymentObservation") }),
+        object({ status: values("not_observed", "unknown") })), submissionAvailable: flag, executionGranted: values(false) }),
     [`${namespace}.DeploymentResult`]: variants(ref("Unavailable"),
       extend(deploymentQuery, { status: values("pending", "unknown") }),
       extend(deploymentQuery, { status: values("succeeded", "failed"),
@@ -265,6 +279,8 @@ export function createCorePackageOpenApi(): CoreOpenApiContribution {
     { id: "preparationReceipt", route: CORE_PACKAGE_PREPARATION_HTTP.receipt, summary: "读取同一原候选摘要与全部文件证据", request: "PreparationQuery", response: "PreparationRead", effect: "read" },
     { id: "dispatchDeployment", route: CORE_PACKAGE_DEPLOYMENT_HTTP.dispatch, summary: "向已批准的可信宿主单次提交固定候选", request: "DeploymentRequest", response: "DeploymentResult", effect: "write" },
     { id: "deploymentReceipt", route: CORE_PACKAGE_DEPLOYMENT_HTTP.receipt, summary: "按同一派发 ID 读取宿主真实部署结果", request: "DeploymentQuery", response: "DeploymentResult", effect: "read" },
+    { id: "reviewDeployment", route: CORE_PACKAGE_DEPLOYMENT_HTTP.review, summary: "核对原候选、目标和批准材料，不提交部署", request: "DeploymentReviewRequest", response: "DeploymentReview", effect: "read" },
+    { id: "deploymentState", route: CORE_PACKAGE_DEPLOYMENT_HTTP.state, summary: "分别核对原候选、双向绑定和目标原结果", request: "DeploymentStateQuery", response: "DeploymentState", effect: "read" },
     { id: "privateSource", route: CORE_PACKAGE_SOURCE_HTTP.read, summary: "读取 SaaS 私有来源脱敏配置", response: "PrivateSource", effect: "read" },
     { id: "savePrivateSource", route: CORE_PACKAGE_SOURCE_HTTP.save, summary: "配置轮换或撤销私有来源凭据", request: "SavePrivateSource", response: "PrivateSource", effect: "write" }
   ];
@@ -277,7 +293,7 @@ export function createCorePackageOpenApi(): CoreOpenApiContribution {
     paths[path] = { ...paths[path], [operation.route.method.toLowerCase()]: {
       operationId: `${namespace}.${operation.id}`, summary: operation.summary, tags: ["Core packages"], security: [{ bearerAuth: [] }],
       "x-requiredPermissions": ["system:tenant:manage"], "x-core-management-audience": "saas", "x-effect": operation.effect,
-      description: "需要原 operator 签名会话、当前 SaaS 管理身份和对应权限，返回前复验当前主体。发行元数据、包校验、待部署、注册和租户/成员授权分别成立。unknown 继续沿原引用或 SHA-256 读取，准备结果始终 pending。",
+      description: "需要原 operator 签名会话、当前 SaaS 管理身份和对应权限，返回前复验当前主体。发行元数据、候选准备、持久绑定、目标结果和租户/成员授权分别成立。unknown 或 not_observed 不证明从未提交，不授予重发权；submissionAvailable 只表示宿主接点。原结果沿同一摘要和派发 ID 读取，候选准备仍为 pending。",
       ...(operation.request ? { requestBody: { required: true, content: content(ref(operation.request)) } } : {}),
       responses: {
         200: { description: "原读取结果、不可用原因或原操作回执", content: content(ref(name)) },

@@ -986,6 +986,8 @@ node packages/core-contracts/dist/github-release.js discover [关键词] [页码
 
 只需发现查询与结果时，使用正式子出口 `@rental-os/core-contracts/github-discovery`，其 JavaScript 和类型声明随同一包构建。后台客户端通过 `import type` 复用这些类型，实际查询由服务端的发现入口处理。[发现合同与实现](src/github-discovery.ts)
 
+浏览器校验固定发行选择或原引用时使用 `@rental-os/core-contracts/github-protocol` 的[纯合同](src/github-protocol.ts)，与原 `/github` 重导出共享同一 schema、Tag 规则、私有仓库绑定和[归档上限](src/archive-limits.ts)。此出口不含凭据、下载、文件系统或安装实现，不授予取包或部署权。服务端 `/github`、`/archive` 的原导入和约束保持不变。
+
 返回状态为`fresh`、`cached`或`unavailable`。远端不可达/限流/格式错误时，`unavailable.error`保留原因；有原缓存时附带`stale`及其原始查询时间，没有缓存时不伪造空结果。`discover`命令始终将这个结构写stdout，unavailable退出1，成功退出0；用法错误写stderr并退出1。实际已安装Core继续由宿主独立维护，发现失败不触碰它们。
 
 候选仓库通过下面的固定根清单/索引读取核定Core元数据，再由固定Release入口准备包。SaaS 管理员通过[公共包管理页](../platform-admin/src/features/core-packages/README.md)和[服务端接点](../platform-core-host/README.md#core-包管理接入)查看来源、许可、底座/Core 版本及固定候选，确认后准备待部署材料；构建、迁移、注册、租户授权和成员分配仍是各自明确步骤。检索规则依据[GitHub仓库搜索](https://docs.github.com/en/rest/search/search#search-repositories)。

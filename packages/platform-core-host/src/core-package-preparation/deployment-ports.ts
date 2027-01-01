@@ -4,7 +4,7 @@ import { z } from "zod";
 import { CoreArtifactHashSchema, CoreDeploymentLockSchema } from "@rental-os/core-contracts";
 import type { PlatformCoreTransaction } from "../ports";
 import type { CorePackageArtifact } from "../core-package-preflight/ports";
-import type { CorePackagePreparationRecord, CorePackagePreparationUnavailable } from "./ports";
+import { CorePackagePreparationRecordSchema, type CorePackagePreparationRecord, type CorePackagePreparationUnavailable } from "./ports";
 
 const reference = z.string().min(1).max(128).regex(/^[a-zA-Z0-9][a-zA-Z0-9._:-]*$(?![\s\S])/);
 /** 文档复用原输入约束；运行时在该约束之后统一派发身份。 */
@@ -29,6 +29,30 @@ export const CorePackageDeploymentObservationSchema = z.discriminatedUnion("stat
 ]);
 export type CorePackageDeploymentObservation = z.infer<typeof CorePackageDeploymentObservationSchema>;
 export type CorePackageDeploymentResult = CorePackagePreparationUnavailable | CorePackageDeploymentObservation;
+const unavailable = z.object({ status: z.literal("unavailable"), error: z.object({
+  code: z.string(), message: z.string(), retryAfterSeconds: z.number().optional()
+}).strict() }).strict();
+export const CorePackageDeploymentResultSchema = z.union([unavailable, CorePackageDeploymentObservationSchema]);
+
+/** 未观察到绑定不证明从未提交；状态读取不产生 ID、许可或重发依据。 */
+export const CorePackageDeploymentStateQuerySchema = CorePackageDeploymentQuerySchema.partial({ dispatchId: true });
+export const CorePackageDeploymentStateSchema = z.object({
+  status: z.literal("observed"), sha256: CoreArtifactHashSchema,
+  candidate: z.discriminatedUnion("status", [
+    z.object({ status: z.literal("prepared"), record: CorePackagePreparationRecordSchema }).strict(),
+    z.object({ status: z.literal("unknown") }).strict()
+  ]),
+  binding: z.discriminatedUnion("status", [
+    z.object({ status: z.literal("recorded"), operation: CorePackageDeploymentOperationSchema,
+      result: CorePackageDeploymentObservationSchema }).strict(),
+    z.object({ status: z.literal("not_observed") }).strict(),
+    z.object({ status: z.literal("unknown") }).strict()
+  ]),
+  /** 仅表示本宿主接有提交端口；当次许可、批准、来源及目标仍由原派发服务核验。 */
+  submissionAvailable: z.boolean(), executionGranted: z.literal(false)
+}).strict();
+export type CorePackageDeploymentStateQuery = z.infer<typeof CorePackageDeploymentStateQuerySchema>;
+export type CorePackageDeploymentState = z.infer<typeof CorePackageDeploymentStateSchema>;
 
 /** 仅在服务端查询已准备的候选。可恢复指保有同版原构建，不表示获准切换或回退。 */
 export const CorePackageDeploymentReviewSchema = CorePackageDeploymentRequestSchema.pick({ sha256: true, approvalReference: true });
@@ -37,6 +61,11 @@ export type CorePackageDeploymentReview = {
   baseLockSha256: string; candidateLockSha256: string;
   currentReceipt: string; recoveryReceipt: string; validUntil: string;
 };
+export const CorePackageDeploymentReviewResultSchema = z.union([unavailable, z.object({
+  status: z.literal("checked"), deployment: z.literal("pending"), sha256: CoreArtifactHashSchema, targetId: reference,
+  baseLockSha256: CoreArtifactHashSchema, candidateLockSha256: CoreArtifactHashSchema,
+  currentReceipt: reference, recoveryReceipt: reference, validUntil: z.string().datetime()
+}).strict()]);
 export interface CorePackageDeploymentMaterialsSource {
   /** 大文件在锁外核对。只将本次复核方法带入主体事务，不传凭据、主机路径或执行票据。 */
   read(record: CorePackagePreparationRecord, artifact: CorePackageArtifact): Promise<{
@@ -65,10 +94,14 @@ export interface CorePackageDeploymentOperationStore {
   /** 原候选摘要与派发 ID 双向唯一绑定；崩溃后不能换 ID 或候选再次执行。 */
   claimDeployment(operation: CorePackageDeploymentOperation): { claimed: boolean; operation: CorePackageDeploymentOperation };
   readDeployment(sha256: string): CorePackageDeploymentOperation | undefined;
+  /** 独立核原派发号的反向原件；缺此口的旧存储不能证明未观察到双向绑定。 */
+  readDeploymentById?(dispatchId: string): CorePackageDeploymentOperation | undefined;
 }
 export interface CorePackageDeploymentApplication {
   /** 宿主内部只读检查；不占用派发 ID，也不授予部署权。 */
   review(value: unknown): Promise<CorePackageDeploymentReview | CorePackagePreparationUnavailable>;
   dispatch(value: unknown): Promise<CorePackageDeploymentResult>;
   receipt(value: unknown): Promise<CorePackageDeploymentResult>;
+  /** 只读投影候选、原绑定及目标观察。旧宿主省略时不影响原 receipt。 */
+  state?(value: unknown): Promise<CorePackageDeploymentState>;
 }

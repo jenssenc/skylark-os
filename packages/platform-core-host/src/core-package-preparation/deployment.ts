@@ -9,8 +9,9 @@ import { requestFingerprint } from "@rental-os/platform-contracts/request-finger
 import type { PlatformCoreTransaction, PlatformCoreUsers } from "../ports";
 import { CorePackagePreparationRecordSchema, type CorePackagePreparationStore, type CorePackageDeploymentSourceGuard } from "./ports";
 import { CorePackageDeploymentOperationSchema, CorePackageDeploymentRequestSchema, CorePackageDeploymentQuerySchema, CorePackageDeploymentReviewSchema,
-  CorePackageDeploymentObservationSchema, type CorePackageDeploymentApplication, type CorePackageDeploymentExecutor,
-  type CorePackageDeploymentOperation, type CorePackageDeploymentResult } from "./deployment-ports";
+  CorePackageDeploymentObservationSchema, CorePackageDeploymentStateQuerySchema, CorePackageDeploymentStateSchema,
+  type CorePackageDeploymentApplication, type CorePackageDeploymentExecutor,
+  type CorePackageDeploymentOperation, type CorePackageDeploymentObservation, type CorePackageDeploymentResult, type CorePackageDeploymentState } from "./deployment-ports";
 
 export function composeCorePackageDeployment<Tx extends PlatformCoreTransaction>(input: {
   database: CoreHostSqlClient<Tx>; users: PlatformCoreUsers<Tx>; store?: CorePackagePreparationStore;
@@ -23,7 +24,7 @@ export function composeCorePackageDeployment<Tx extends PlatformCoreTransaction>
   const unavailable = (): CorePackageDeploymentResult => ({ status: "unavailable", error: {
     code: "deployment_executor_unavailable", message: "宿主未接入可信部署执行器及持久派发存储，候选仍为待部署"
   } });
-  const unknown = (query: { sha256: string; dispatchId: string }): CorePackageDeploymentResult => ({ status: "unknown", ...query });
+  const unknown = (query: { sha256: string; dispatchId: string }): CorePackageDeploymentObservation => ({ status: "unknown", ...query });
   async function locked<T>(work: (actor: CorePackageDeploymentOperation["actor"]) => Promise<T>): Promise<T> {
     const original = structuredClone(getRequestIdentity());
     return input.database.$transaction(async transaction => {
@@ -39,16 +40,20 @@ export function composeCorePackageDeployment<Tx extends PlatformCoreTransaction>
       finally { check(await lease.revalidate()); }
     }, { isolationLevel: "ReadCommitted", timeout: 30_000 });
   }
-  function original(query: { sha256: string; dispatchId: string }, actor: CorePackageDeploymentOperation["actor"], approval?: string) {
+  function original(query: { sha256: string; dispatchId?: string }, actor: CorePackageDeploymentOperation["actor"], approval?: string) {
     const value = input.store?.readDeployment?.(query.sha256);
+    const reverse = query.dispatchId ? input.store?.readDeploymentById?.(query.dispatchId) : undefined;
+    if (reverse && (!value || !isDeepStrictEqual(value, reverse))
+      || value && query.dispatchId && input.store?.readDeploymentById && !reverse)
+      throw new CoreAccessError("operation_conflict", "原候选和派发号的双向绑定不完整，保留原 ID 核对");
     if (!value) return undefined;
     const operation = CorePackageDeploymentOperationSchema.parse(value);
-    if (operation.sha256 !== query.sha256 || operation.dispatchId !== query.dispatchId
+    if (operation.sha256 !== query.sha256 || query.dispatchId !== undefined && operation.dispatchId !== query.dispatchId
       || !isDeepStrictEqual(operation.actor, actor) || approval !== undefined && operation.approvalReference !== approval)
       throw new CoreAccessError("operation_conflict", "原候选已绑定另一派发、主体或批准，须核对原 ID");
     return operation;
   }
-  async function observe(operation: CorePackageDeploymentOperation): Promise<CorePackageDeploymentResult> {
+  async function observe(operation: CorePackageDeploymentOperation): Promise<CorePackageDeploymentObservation> {
     const query = { sha256: operation.sha256, dispatchId: operation.dispatchId };
     if (!executor || executor.id !== operation.executorId) return unknown(query);
     try {
@@ -115,6 +120,33 @@ export function composeCorePackageDeployment<Tx extends PlatformCoreTransaction>
       return locked(async actor => {
         const operation = original(query, actor);
         return operation ? observe(operation) : unknown(query);
+      });
+    },
+    async state(value) {
+      const query = CorePackageDeploymentStateQuerySchema.parse(value);
+      return locked(async actor => {
+        // 先核原经办关系。候选来源撤销不阻止同一主体独立读取已持久化的原结果。
+        const operation = original(query, actor);
+        let candidate: CorePackageDeploymentState["candidate"] = { status: "unknown" };
+        try {
+          const saved = input.store?.read(query.sha256);
+          if (saved?.status === "recorded") {
+            const record = CorePackagePreparationRecordSchema.parse(saved.record);
+            if (record.sha256 === query.sha256 && requestFingerprint(record.plan) === query.sha256)
+              candidate = { status: "prepared", record };
+          }
+        } catch { /* 原文件不完整只保留待核，不能推定候选或派发未发生。 */ }
+        let binding: CorePackageDeploymentState["binding"] = { status: input.store?.readDeployment
+          && input.store.readDeploymentById ? "not_observed" : "unknown" };
+        if (operation) {
+          const result = await observe(operation);
+          const current = original({ sha256: query.sha256, dispatchId: operation.dispatchId }, actor);
+          if (!current || !isDeepStrictEqual(current, operation))
+            throw new CoreAccessError("operation_conflict", "读取中原派发绑定已变化，请继续核对原 ID");
+          binding = { status: "recorded", operation, result };
+        }
+        return CorePackageDeploymentStateSchema.parse({ status: "observed", sha256: query.sha256, candidate, binding,
+          submissionAvailable: Boolean(executor && input.store?.claimDeployment && input.store.readDeployment), executionGranted: false });
       });
     }
   };

@@ -4,10 +4,12 @@ import { useId, useLayoutEffect, useState } from "react";
 import type { GitHubCoreReleasePin } from "@rental-os/core-contracts/github";
 import type { CorePackageCatalogue } from "@rental-os/platform-core-host/core-package-ports";
 import type { CorePackagePreparationPlan, CorePackagePreparationRequest } from "@rental-os/platform-core-host/core-package-preparation/protocol";
+import { CorePackageDeploymentStateQuerySchema } from "@rental-os/platform-core-host/core-package-preparation/deployment-protocol";
 import { ActionButton, Alert, Button, DataTableStatus, DataTableText, Input, ListSection, Modal, RecordFacts, Table, Tabs } from "../../components/ui";
 import { useLocale } from "../../app/locale";
 import { formSnapshotFingerprint } from "../../app/serverFormSnapshot";
 import type { CorePackagePreparationControls } from "./useCorePackagePreparation";
+import { CorePackageDeploymentPanel } from "./CorePackageDeploymentPanel";
 
 export type CorePackageUpdateTarget = { kind: "platform" } | { kind: "core"; coreId: string }
   | { kind: "platform-capability"; capabilityId: string };
@@ -15,7 +17,7 @@ export type CorePackagePreparationTarget = { kind: "release"; release: GitHubCor
   | { kind: "reference"; name: string; update?: CorePackageUpdateTarget; reference?: string }
   | { kind: "receipt" };
 
-function Candidate({ plan, hash, en }: { plan: CorePackagePreparationPlan; hash: string; en: boolean }) {
+function Candidate({ plan, hash, en, prepared }: { plan: CorePackagePreparationPlan; hash: string; en: boolean; prepared: boolean }) {
   const manifest = plan.artifact.kind === "core" ? plan.artifact.pin.manifest : undefined;
   const rows = [{ id: "platform", name: en ? "Platform" : "底座", current: plan.base.platform.versions.platform,
     candidate: plan.candidate.platform.versions.platform, data: plan.candidate.platform.data.version }, ...plan.candidate.cores.map(core => ({
@@ -29,7 +31,8 @@ function Candidate({ plan, hash, en }: { plan: CorePackagePreparationPlan; hash:
   }))];
   return <>
     <RecordFacts items={[
-      { key: "state", label: en ? "Deployment" : "部署状态", value: <DataTableStatus variant="soft" tone="warning">{en ? "Pending deployment" : "待部署"}</DataTableStatus> },
+      { key: "state", label: en ? "Candidate files" : "候选文件", value: <DataTableStatus variant="soft" tone="warning">{prepared
+        ? en ? "Prepared" : "已准备" : en ? "Preview, not prepared" : "预览，尚未准备"}</DataTableStatus> },
       { key: "operation", label: en ? "Operation" : "操作", value: plan.request.operation === "install" ? en ? "Install Core" : "安装 Core" : en ? "Update module" : "更新模块" },
       { key: "reference", label: en ? "Package reference" : "包引用", value: plan.request.package.reference, wide: true },
       { key: "hash", label: en ? "Candidate SHA-256" : "候选 SHA-256", value: hash, wide: true },
@@ -68,17 +71,23 @@ export function CorePackagePreparationDialog({ target, open, catalogue, controls
   onClose: () => void;
   afterClose: () => void;
 }) {
-  const { locale } = useLocale(), en = locale === "en-US", referenceId = useId();
+  const { locale } = useLocale(), en = locale === "en-US", referenceId = useId(), dispatchIdLabel = useId();
   const [reference, setReference] = useState(target.kind === "reference" ? target.reference ?? "" : "");
-  const [receiptKind, setReceiptKind] = useState<"release" | "preparation">(controls.pending?.kind
-    ?? (controls.selected && !controls.prepared ? "release" : "preparation"));
+  const [receiptKind, setReceiptKind] = useState<"release" | "preparation" | "deployment">(controls.pending?.kind
+    ?? (controls.deploymentResult || controls.deployment ? "deployment" : controls.selected && !controls.prepared ? "release" : "preparation"));
   const [receiptValue, setReceiptValue] = useState(controls.pending?.kind === "release" ? controls.pending.reference
-    : controls.pending?.kind === "preparation" ? controls.pending.sha256 : controls.prepared?.sha256 ?? controls.selected?.reference ?? "");
+    : controls.pending ? controls.pending.sha256 : controls.prepared?.sha256 ?? controls.deployment?.sha256
+      ?? (controls.deploymentResult && controls.deploymentResult.status !== "unavailable" ? controls.deploymentResult.sha256 : undefined)
+      ?? controls.selected?.reference ?? "");
+  const [dispatchId, setDispatchId] = useState(controls.pending?.kind === "deployment" ? controls.pending.dispatchId
+    : controls.deployment?.binding.status === "recorded" ? controls.deployment.binding.operation.dispatchId
+      : controls.deploymentResult && controls.deploymentResult.status !== "unavailable" ? controls.deploymentResult.dispatchId : "");
   useLayoutEffect(() => {
     if (target.kind !== "receipt" || !controls.pending) return;
     // 存储恢复后可能发现另一份原指针，输入和结果必须跟随当前核对对象。
     setReceiptKind(controls.pending.kind);
     setReceiptValue(controls.pending.kind === "release" ? controls.pending.reference : controls.pending.sha256);
+    if (controls.pending.kind === "deployment") setDispatchId(controls.pending.dispatchId);
   }, [target.kind, controls.pending]);
   const fixed = target.kind === "release" ? target.release
     : target.kind === "receipt" && receiptKind === "release" && controls.selected?.reference === receiptValue ? controls.selected.release : undefined;
@@ -96,12 +105,15 @@ export function CorePackagePreparationDialog({ target, open, catalogue, controls
   // 原结果视图只展示已核定回执；本页预览仍属于确认准备前的材料。
   const preview = controls.preview && target.kind !== "receipt"
     && request && formSnapshotFingerprint(controls.preview.plan.request) === formSnapshotFingerprint(request) ? controls.preview : undefined;
-  const prepared = controls.prepared && (target.kind === "receipt" && receiptKind === "preparation" && controls.prepared.sha256 === receiptValue
+  const prepared = controls.prepared && (target.kind === "receipt" && receiptKind !== "release" && controls.prepared.sha256 === receiptValue
     || request && formSnapshotFingerprint(controls.prepared.plan.request) === formSnapshotFingerprint(request)) ? controls.prepared : undefined;
   const blocked = controls.busy || Boolean(controls.pending) || Boolean(controls.storageError);
   const receiptBlocked = controls.busy || Boolean(controls.pending);
   const plan = prepared?.plan ?? preview?.plan;
   const hash = prepared?.sha256 ?? preview?.sha256;
+  const deploymentHash = target.kind === "receipt" && receiptKind === "deployment"
+    ? /^[a-f0-9]{64}$/.test(receiptValue) ? receiptValue : undefined : hash;
+  const deploymentQuery = CorePackageDeploymentStateQuerySchema.safeParse({ sha256: receiptValue, ...(dispatchId ? { dispatchId } : {}) });
   const title = target.kind === "release" ? `${fixed?.coreId} · ${fixed?.version}`
     : target.kind === "reference" ? target.name : en ? "Original result" : "原操作结果";
   return <Modal presentation="side" title={title} open={open} closable={!controls.busy}
@@ -135,19 +147,32 @@ export function CorePackagePreparationDialog({ target, open, catalogue, controls
     </ListSection>}
     {target.kind === "receipt" && <ListSection title={en ? "Read original result" : "核对原结果"}>
       <Tabs className="uxd-section-tabs" activeKey={receiptKind} onChange={value => {
-        if (controls.isCurrent() && !receiptBlocked) { setReceiptKind(value as "release" | "preparation"); setReceiptValue(""); }
+        if (controls.isCurrent() && !receiptBlocked) { setReceiptKind(value as typeof receiptKind); setReceiptValue(""); setDispatchId(""); }
       }} items={[
         { key: "preparation", label: en ? "Candidate SHA-256" : "候选 SHA-256", disabled: receiptBlocked },
+        { key: "deployment", label: en ? "Deployment result" : "部署原结果", disabled: receiptBlocked },
         { key: "release", label: en ? "Release reference" : "发行引用", disabled: receiptBlocked }
       ]} />
       <label htmlFor={referenceId}>{receiptKind === "release" ? en ? "Original release reference" : "原发行引用" : en ? "Original candidate SHA-256" : "原候选 SHA-256"}</label>
       <Input id={referenceId} value={receiptValue} maxLength={71} disabled={receiptBlocked}
         onChange={event => { if (controls.isCurrent() && !receiptBlocked) setReceiptValue(event.target.value); }} />
-      <ActionButton label={en ? "Read original result" : "核对原结果"} intent="review" pending={controls.busy}
+      {receiptKind === "deployment" && <>
+        <label htmlFor={dispatchIdLabel}>{en ? "Original dispatch ID (if available)" : "原派发 ID（有原号时填写）"}</label>
+        <Input id={dispatchIdLabel} value={dispatchId} maxLength={36} disabled={receiptBlocked}
+          onChange={event => { if (controls.isCurrent() && !receiptBlocked) setDispatchId(event.target.value); }} />
+      </>}
+      {receiptKind !== "deployment" && <ActionButton label={en ? "Read original result" : "核对原结果"} intent="review" pending={controls.busy}
         disabled={controls.busy || (receiptKind === "release"
           ? !/^github-[a-f0-9]{64}$/.test(receiptValue) : !/^[a-f0-9]{64}$/.test(receiptValue))}
         onAction={() => controls.reconcile(receiptKind === "release" ? { kind: "release", reference: receiptValue }
-          : { kind: "preparation", sha256: receiptValue })} />
+          : { kind: "preparation", sha256: receiptValue })} />}
+      {receiptKind === "deployment" && <ActionButton label={en ? "Reconcile deployment" : "核对部署原结果"}
+        intent="review" pending={controls.busy} disabled={controls.busy || !deploymentQuery.success}
+        onAction={() => {
+          const query = CorePackageDeploymentStateQuerySchema.parse({ sha256: receiptValue, ...(dispatchId ? { dispatchId } : {}) });
+          return query.dispatchId ? controls.reconcile({ kind: "deployment", sha256: query.sha256, dispatchId: query.dispatchId })
+            : controls.readDeploymentState(query.sha256);
+        }} />}
     </ListSection>}
     {target.kind !== "receipt" && !versions && <Alert type="warning"
       title={catalogue?.versions.status === "unavailable" ? catalogue.versions.error.message
@@ -156,14 +181,18 @@ export function CorePackagePreparationDialog({ target, open, catalogue, controls
       label={en ? "Preview candidate" : "预览候选"} intent="review" pending={controls.busy}
       disabled={blocked || !versions || !request || !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(packageReference ?? "")}
       onAction={async () => { if (!request) throw new Error(en ? "Select a package first" : "请先选择包引用"); await controls.previewPreparation(request); }} />}
-    {plan && hash && <Candidate plan={plan} hash={hash} en={en} />}
+    {plan && hash && <Candidate plan={plan} hash={hash} en={en} prepared={Boolean(prepared)} />}
     {target.kind !== "receipt" && preview && !prepared && !controls.pending && <ActionButton label={en ? "Prepare candidate" : "准备候选"}
       intent="confirm" pending={controls.busy} disabled={blocked} onAction={controls.prepare} />}
-    {prepared && <Alert type="info" title={en ? "Candidate prepared, pending deployment" : "候选已准备，待部署"}
+    {prepared && <Alert type="info" title={en ? "Candidate files prepared" : "候选文件已准备"}
       description={en ? "A deployment operator continues with the fixed combination, required backup, compatibility checks, migrations and runtime verification. Registration and tenant/member access follow their management entries."
         : "部署人员按固定组合继续备份、兼容核查、迁移及运行验证，再沿管理入口办理注册、租户授权和成员分配。"} />}
+    {deploymentHash && <CorePackageDeploymentPanel key={deploymentHash} sha256={deploymentHash} controls={controls} en={en}
+      dispatchId={target.kind === "receipt" && receiptKind === "deployment" ? dispatchId.toLowerCase() || undefined : undefined}
+      allowSubmit={target.kind !== "receipt" && Boolean(prepared)} />}
     {controls.pending && <Alert type="warning" title={en ? "Confirm the original result" : "请核对原操作结果"}
-      description={controls.pending.kind === "release" ? controls.pending.reference : controls.pending.sha256}
+      description={controls.pending.kind === "release" ? controls.pending.reference : controls.pending.kind === "deployment"
+        ? `${controls.pending.sha256} · ${controls.pending.dispatchId}` : controls.pending.sha256}
       action={<ActionButton label={en ? "Read original result" : "核对原结果"} intent="review" pending={controls.busy} onAction={controls.reconcile} />} />}
     {controls.storageError && <Alert type="warning" title={controls.storageError} />}
     {controls.error && <Alert type="error" title={controls.error} />}

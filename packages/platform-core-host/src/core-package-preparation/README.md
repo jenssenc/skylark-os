@@ -121,6 +121,14 @@ GitHub 传输复用正式 `@rental-os/core-contracts/github-http`。本模块通
 
 正式入口为 `POST /api/platform/core-packages/dispatch-deployment`，请求只有 `sha256`、UUID `dispatchId` 和原 `approvalReference`。UUID 在正式合同中统一为小写，大小写写法不能形成另一派发身份。宿主 API 使用原 SaaS 身份及 `system:tenant:manage`，目标许可仍由执行器再核。准备相同候选不会产生新的部署许可。`POST /api/platform/core-packages/deployment-receipt` 只接收同一 `sha256`、`dispatchId`；两条路径及类型由 `.../core-package-preparation/deployment-protocol` 同源导出。
 
+同一[浏览器协议](deployment-protocol.ts)还提供 `review-deployment` 和 `deployment-state` 两个只读入口。前者以 `sha256`、原 `approvalReference` 核对目标与交付材料，`checked` 仍不授予部署许可。后者输入 `sha256` 和可选的原 `dispatchId`，分别投影候选原件、原派发绑定与目标观察；不读取新办批准或取包资格，不调用 `submit`。原主体当前仍有管理读权时，来源撤销或新办材料不可用不阻止原结果核对；原主体、当前读权或绑定不符则拒绝正文。完整候选文件仍标记 `deployment: pending`，实际运行结果只取目标原观察。
+
+`state` 中的 `binding.recorded` 携带原操作及 `pending`、`unknown`、`succeeded` 或 `failed` 观察。FileStore 的可选 `readDeploymentById` 从原派发号反查并核对摘要原件，复用同一份双向文件，不另建派发账。摘要正向原件缺失时，FileStore 核对原反向文件，发现本候选的孤立原号或无法识别的原件即拒绝新提交，不能换号重做。单边、错配和损坏的原件拒绝核定，不补写或重发。`not_observed` 仅表示本次未观察到该摘要的绑定，不能排除并发或未返回的请求；它与 `unknown` 均不证明“从未提交”，不授予重发权。缺存储、执行器或原候选时保留对应待核状态；`submissionAvailable` 只报告宿主端口是否接入，始终 `executionGranted: false`。
+
+旧 `dispatch`／`receipt` 的输入和结果保持不变。自定义旧存储可省略 `readDeploymentById`，旧应用可省略 `state`，仍可使用原回执；新控制器以 `deployment_state_unavailable` 明确这一缺配，旧路由不存在或该明确缺配时，管理端仅读取原回执，其他拒绝或存储故障不触发回退。新状态路由不可用时不能从旧 `unknown` 推断未提交。原管理侧栏仅在候选准备流程中显式核对批准并提交一次，可靠保存原候选和派发号后才发请求；恢复视图只读原号。失应答、缺配或冲突均保留原号，核定相符终态才清本机指针。
+
+HTTP 保留原 `code`／状态码，按同源安全说明分别呈现输入不符、拒绝、操作／版本冲突及依赖不可用，不回传原异常正文。目标观察合同没有公开失败原因时，管理端明确待核；成功仅核候选实际锁相符，失败仅核仍为原组合，不据此认定数据或外部效果已恢复。
+
 应用把真实 `submit` 放进上述围栏，在原候选目录旁以独占文件 `.deployment-<sha256>.json` 及 `.deployment-id-<dispatchId>.json` 持久绑定候选、派发 ID、原主体、执行器及批准引用，两份绑定写完并同步后才提交。文件不包含凭据。候选与派发 ID 双向唯一；并发或重启后的同 ID 请求只核原结果，换候选、ID、主体、批准或执行器不能重派。原文件缺损、单边绑定、部分写入或提交失应答保留 `unknown`／冲突，不能删除意图再试。真正重新执行须交目标执行器的原恢复流程，不由此入口自动重做。
 
 `submit` 返回不代表部署成功。`observe` 的成功必须带同一 ID、摘要、原收据引用及实际候选锁；明确失败须证实当前仍为原组合，部分切换或观察不明保持 `unknown`。等待构建、迁移、进程切换、健康观察和恢复沿原执行器生命周期进行，不占用这段 30 秒主体事务。源失权发生在新派发前时不调用执行器，保留当前组合；已有意图的原结果读取独立于取包凭据。

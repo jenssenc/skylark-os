@@ -2,7 +2,7 @@
  * pending 文件由部署者继续构建、迁移和注册，租户使用权沿原授权入口管理。 */
 import { z } from "zod";
 import { CoreArtifactHashSchema, CoreDeploymentLockSchema, CorePackagePathSchema } from "@rental-os/core-contracts";
-import { GitHubCoreReleasePinSchema } from "@rental-os/core-contracts/github";
+import { GitHubCoreReleasePinSchema } from "@rental-os/core-contracts/github-protocol";
 import {
   CorePackageArtifactSchema, CorePackageInspectRequestSchema, CorePackageUpdatePlanRequestSchema,
   type CorePackageArtifact

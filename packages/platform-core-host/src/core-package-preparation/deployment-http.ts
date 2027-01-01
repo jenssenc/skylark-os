@@ -6,7 +6,7 @@ import type { RegisteredCoreHttpAccess } from "@rental-os/platform-server";
 import { CORE_PACKAGE_HTTP_BASE } from "../core-package-ports";
 import { corePackageAccess } from "../core-package-access";
 import type { CorePackageDeploymentApplication } from "./deployment-ports";
-import { CORE_PACKAGE_DEPLOYMENT_HTTP } from "./deployment-protocol";
+import { CORE_PACKAGE_DEPLOYMENT_HTTP, corePackageDeploymentFailureMessage } from "./deployment-protocol";
 
 export const CORE_PACKAGE_DEPLOYMENT_APPLICATION = Symbol("platform.core-packages.deployment");
 export function createCorePackageDeploymentHttpAccess(): RegisteredCoreHttpAccess {
@@ -19,14 +19,22 @@ export class CorePackageDeploymentController {
   dispatch(@Body() value: unknown) { return this.respond(() => this.application.dispatch(value)); }
   @Post(CORE_PACKAGE_DEPLOYMENT_HTTP.receipt.path) @HttpCode(200) @Header("Cache-Control", "no-store")
   receipt(@Body() value: unknown) { return this.respond(() => this.application.receipt(value)); }
+  @Post(CORE_PACKAGE_DEPLOYMENT_HTTP.review.path) @HttpCode(200) @Header("Cache-Control", "no-store")
+  review(@Body() value: unknown) { return this.respond(() => this.application.review(value)); }
+  @Post(CORE_PACKAGE_DEPLOYMENT_HTTP.state.path) @HttpCode(200) @Header("Cache-Control", "no-store")
+  state(@Body() value: unknown) {
+    const read = this.application.state;
+    if (!read) throw new HttpException({ code: "deployment_state_unavailable", message: corePackageDeploymentFailureMessage("deployment_state_unavailable") }, 503);
+    return this.respond(() => read.call(this.application, value));
+  }
   private async respond<T>(work: () => Promise<T>): Promise<T> {
     try { return await work(); }
     catch (error) {
-      if (error instanceof z.ZodError) throw new HttpException({ code: "input_invalid", message: "部署请求须携带原候选、批准及派发 ID" }, 400);
+      if (error instanceof z.ZodError) throw new HttpException({ code: "input_invalid", message: corePackageDeploymentFailureMessage("input_invalid") }, 400);
       if (error instanceof CoreAccessError) throw new HttpException({ code: error.code,
-        message: "当前部署权限、批准或候选状态不允许继续，请核对原派发 ID" },
+        message: corePackageDeploymentFailureMessage(error.code) },
         error.code === "denied" ? 403 : error.code === "core_unavailable" ? 503 : 409);
-      throw new HttpException({ code: "deployment_unavailable", message: "部署未取得确定结果，请按原候选和派发 ID 核对" }, 503);
+      throw new HttpException({ code: "deployment_unavailable", message: corePackageDeploymentFailureMessage("deployment_unavailable") }, 503);
     }
   }
 }

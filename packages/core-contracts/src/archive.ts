@@ -4,10 +4,11 @@
  */
 import { createHash } from "node:crypto";
 import { gunzipSync, gzipSync } from "node:zlib";
-import { CORE_PACKAGE_FILE_LIMIT, CoreArtifactHashSchema, CorePackagePathSchema } from "./manifest";
+import { CoreArtifactHashSchema, CorePackagePathSchema } from "./manifest";
 import { isPrivatePackagePath } from "./package-directory";
+import { CORE_ARCHIVE_LIMITS } from "./archive-limits";
+export { CORE_ARCHIVE_LIMITS } from "./archive-limits";
 
-export const CORE_ARCHIVE_LIMITS = Object.freeze({ files: CORE_PACKAGE_FILE_LIMIT, fileBytes: 32 * 1024 * 1024, totalBytes: 256 * 1024 * 1024 });
 export interface CoreArchive { files: ReadonlyMap<string, Uint8Array>; sha256: string }
 const block = 512;
 const digest = (data: Uint8Array) => createHash("sha256").update(data).digest("hex");

@@ -14,7 +14,8 @@ import { prepareCoreInstall } from "@rental-os/core-contracts/install";
 import { requestFingerprint } from "@rental-os/platform-contracts/request-fingerprint";
 import { CoreAccessError } from "@rental-os/core-host";
 import type { CorePackageLegacyApiRoutes } from "../core-package-ports";
-import { CorePackageDeploymentOperationSchema, type CorePackageDeploymentOperation, type CorePackageDeploymentOperationStore } from "./deployment-ports";
+import { CorePackageDeploymentDispatchIdInputSchema, CorePackageDeploymentOperationSchema,
+  type CorePackageDeploymentOperation, type CorePackageDeploymentOperationStore } from "./deployment-ports";
 import {
   CorePackagePreparationRecordSchema, type CorePackagePreparationBundle,
   type CorePackagePreparationRecord, type CorePackagePreparationStore
@@ -118,7 +119,8 @@ export function createCorePackagePreparationFileStore(input: {
   const legacyApiRoutes = structuredClone(input.legacyApiRoutes ?? {});
   const target = (sha256: string) => join(root, CoreArtifactHashSchema.parse(sha256));
   const deploymentFile = (sha256: string) => join(root, `.deployment-${CoreArtifactHashSchema.parse(sha256)}.json`);
-  const dispatchFile = (operation: CorePackageDeploymentOperation) => join(root, `.deployment-id-${operation.dispatchId}.json`);
+  const dispatchFile = (operation: Pick<CorePackageDeploymentOperation, "dispatchId">) =>
+    join(root, `.deployment-id-${CorePackageDeploymentDispatchIdInputSchema.parse(operation.dispatchId).toLowerCase()}.json`);
   const intentConflict = () => new CoreAccessError("operation_conflict", "原部署意图不可核定，保留原 ID 和文件处理，不可再次派发");
   function readIntent(file: string): CorePackageDeploymentOperation | undefined {
     ordinaryDirectory(root);
@@ -129,9 +131,27 @@ export function createCorePackagePreparationFileStore(input: {
   }
   function readDeployment(sha256: string): CorePackageDeploymentOperation | undefined {
     const operation = readIntent(deploymentFile(sha256));
-    if (!operation) return undefined;
+    if (!operation) {
+      // 正向原件丢失时仍可能保有本候选的反向意图。仅在缺正向件时核原文件，
+      // 不能将孤立原号当作从未派发，更不能换号重新执行。不可识别的原件也停新。
+      for (const file of readdirSync(ordinaryDirectory(root))) {
+        if (!file.startsWith(".deployment-id-") || !file.endsWith(".json")) continue;
+        const reverse = readIntent(join(root, file));
+        if (!reverse || reverse.sha256 === sha256) throw intentConflict();
+      }
+      return undefined;
+    }
     const dispatch = readIntent(dispatchFile(operation));
     if (operation.sha256 !== sha256 || !dispatch || requestFingerprint(dispatch) !== requestFingerprint(operation)) throw intentConflict();
+    return operation;
+  }
+  function readDeploymentById(dispatchId: string): CorePackageDeploymentOperation | undefined {
+    const normalized = CorePackageDeploymentDispatchIdInputSchema.parse(dispatchId).toLowerCase();
+    const operation = readIntent(dispatchFile({ dispatchId: normalized }));
+    if (!operation) return undefined;
+    const candidate = readDeployment(operation.sha256);
+    if (operation.dispatchId !== normalized || !candidate
+      || requestFingerprint(candidate) !== requestFingerprint(operation)) throw intentConflict();
     return operation;
   }
   function writeIntent(file: string, operation: CorePackageDeploymentOperation): boolean {
@@ -171,6 +191,7 @@ export function createCorePackagePreparationFileStore(input: {
 
   return {
     readDeployment,
+    readDeploymentById,
     claimDeployment(value) {
       const operation = CorePackageDeploymentOperationSchema.parse(value), file = deploymentFile(operation.sha256);
       readRecord(target(operation.sha256), operation.sha256);

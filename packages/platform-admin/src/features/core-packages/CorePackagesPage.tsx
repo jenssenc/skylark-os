@@ -414,11 +414,12 @@ function CorePackagesContent({ brandName }: { brandName: string }) {
           loading={catalogue.isFetching} onClick={() => { void refresh().catch(() => undefined); }} />
       </div>
       {preparation.pending && <Alert type="warning" title={en ? "The original operation needs confirmation" : "原操作等待核对"}
-        description={preparation.pending.kind === "release" ? preparation.pending.reference : preparation.pending.sha256}
+        description={preparation.pending.kind === "release" ? preparation.pending.reference : preparation.pending.kind === "deployment"
+          ? `${preparation.pending.sha256} · ${preparation.pending.dispatchId}` : preparation.pending.sha256}
         action={<ActionButton label={en ? "Read original result" : "核对原结果"} intent="review" pending={preparation.busy} onAction={preparation.reconcile} />} />}
       {preparation.storageError && <Alert type="warning" title={preparation.storageError} />}
       {preparation.error && !dialog?.open && <Alert type="error" title={preparation.error} />}
-      {preparation.prepared && <Alert type="info" title={en ? "Candidate prepared, pending deployment" : "候选已准备，待部署"}
+      {preparation.prepared && <Alert type="info" title={en ? "Candidate files prepared" : "候选文件已准备"}
         description={preparation.prepared.sha256} action={<Button disabled={preparation.busy} onClick={showReceipt}>{en ? "View candidate" : "查看候选"}</Button>} />}
       {preparation.selected && !preparation.prepared && !dialog?.open && <Alert type="info"
         title={en ? "Release selection recorded" : "发行选择已保存"} description={preparation.selected.reference}

@@ -47,6 +47,9 @@
       "github": [
         "dist/github.d.ts"
       ],
+      "github-protocol": [
+        "dist/github-protocol.d.ts"
+      ],
       "development": [
         "dist/development.d.ts"
       ],
@@ -137,6 +140,10 @@
     "./github": {
       "types": "./dist/github.d.ts",
       "default": "./dist/github.js"
+    },
+    "./github-protocol": {
+      "types": "./dist/github-protocol.d.ts",
+      "default": "./dist/github-protocol.js"
     },
     "./development": {
       "types": "./dist/development.d.ts",

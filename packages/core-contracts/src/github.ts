@@ -3,9 +3,11 @@
  * 只读远端数据，不使用本机凭据、执行包内代码、切换部署或授予租户权限。
  */
 import { z } from "zod";
-import { CORE_ARCHIVE_LIMITS } from "./archive";
-import { CoreArtifactHashSchema, CoreIdSchema, CoreSourceSchema } from "./manifest";
-import { CoreReleaseVersionSchema } from "./version";
+import { CoreSourceSchema } from "./manifest";
+import { GitHubCoreReleasePinSchema, GitHubCoreReleaseSelectionSchema,
+  type GitHubCoreReleasePin, type GitHubCoreReleaseSelection } from "./github-protocol";
+export { GitHubCoreRepositorySchema, GitHubCoreReleaseSelectionSchema, GitHubCoreReleasePinSchema } from "./github-protocol";
+export type { GitHubCoreReleaseSelection, GitHubCoreReleasePin } from "./github-protocol";
 import type { CoreHostVersions } from "./compatibility";
 import { prepareCoreInstall } from "./install";
 import { GITHUB_API, GITHUB_PRIVATE_TOKEN_PATTERN, GitHubCoreReadError, officialRentalReleaseSource, readGitHubJson, readGitHubResponse,
@@ -18,29 +20,7 @@ export type { GitHubCoreDiscoveryPage, GitHubCoreDiscoveryResult } from "./githu
 /** 服务端凭据输入与传输使用同一有界字符合同；真实类型、到期与权限由 GitHub 核定。 */
 export const GitHubPrivateTokenSchema = z.string().min(20).max(4096).regex(GITHUB_PRIVATE_TOKEN_PATTERN, "GitHub token 格式无效");
 
-export const GitHubCoreRepositorySchema = z.string().regex(/^https:\/\/github\.com\/[a-zA-Z0-9][a-zA-Z0-9-]*\/[a-zA-Z0-9_.-]+$(?![\s\S])/)
-  .refine(value => !value.endsWith(".git") && ![".", ".."].includes(value.split("/").at(-1)!), "使用https://github.com/owner/repo仓库地址，不带.git后缀");
-const selectionFields = {
-  repository: GitHubCoreRepositorySchema, coreId: CoreIdSchema, version: CoreReleaseVersionSchema, tag: z.string().min(1).max(160),
-  visibility: z.literal("private").optional()
-};
-const validTag = (value: { coreId: string; version: string; tag: string }) =>
-  value.tag === `v${value.version}` || value.tag === `${value.coreId}/v${value.version}`;
-const tagMessage = "Tag使用v<版本>；同仓多个Core使用<Core ID>/v<版本>";
-export const GitHubCoreReleaseSelectionSchema = z.object(selectionFields).strict().refine(validTag, tagMessage);
-export type GitHubCoreReleaseSelection = z.infer<typeof GitHubCoreReleaseSelectionSchema>;
-const remoteId = z.number().int().positive().max(Number.MAX_SAFE_INTEGER);
-export const GitHubCoreReleasePinSchema = z.object({
-  ...selectionFields,
-  commit: CoreSourceSchema.shape.commit,
-  releaseId: remoteId,
-  assetId: remoteId,
-  repositoryId: remoteId.optional(),
-  sha256: CoreArtifactHashSchema,
-  size: z.number().int().positive().max(CORE_ARCHIVE_LIMITS.totalBytes)
-}).strict().refine(value => validTag(value) && (value.visibility === "private") === (value.repositoryId !== undefined),
-  `${tagMessage}；私有发行必须绑定实际仓库 ID，公开发行不带私有字段`);
-export type GitHubCoreReleasePin = z.infer<typeof GitHubCoreReleasePinSchema>;
+const remoteId = GitHubCoreReleasePinSchema.innerType().shape.releaseId;
 
 /** Check a reader's result at the application boundary. The reader itself must
  * have verified the public numeric repository ID before issuing an alias pin.

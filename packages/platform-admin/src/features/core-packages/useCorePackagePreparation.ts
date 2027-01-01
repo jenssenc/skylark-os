@@ -8,12 +8,16 @@ import type {
 import type {
   CorePackagePreparationPreview, CorePackagePreparationRequest, CorePackagePreparationRecord
 } from "@rental-os/platform-core-host/core-package-preparation/protocol";
+import { CorePackageDeploymentStateQuerySchema, corePackageDeploymentFailureMessage, type CorePackageDeploymentRequest, type CorePackageDeploymentResult,
+  type CorePackageDeploymentState, type CorePackageDeploymentReview
+} from "@rental-os/platform-core-host/core-package-preparation/deployment-protocol";
 import { formSnapshotFingerprint } from "../../app/serverFormSnapshot";
 import { canManagePublicResource } from "../../application-access";
 import { useAdminRuntime, useAdminSession } from "../../runtime";
 import type { CorePackagesApi } from "./client";
 
-export type CorePackagePending = { kind: "release"; reference: string } | { kind: "preparation"; sha256: string };
+export type CorePackagePending = { kind: "release"; reference: string } | { kind: "preparation"; sha256: string }
+  | { kind: "deployment"; sha256: string; dispatchId: string };
 type ReleasePreview = Extract<CorePackageReleasePreview, { status: "inspected" }>;
 type PreparationPreview = Extract<CorePackagePreparationPreview, { status: "ready" }>;
 type State = {
@@ -25,6 +29,9 @@ type State = {
   selected?: CorePackageReleaseReferenceRecord;
   preview?: PreparationPreview;
   prepared?: CorePackagePreparationRecord;
+  deployment?: CorePackageDeploymentState;
+  deploymentResult?: CorePackageDeploymentResult;
+  deploymentReview?: { approvalReference: string; value: CorePackageDeploymentReview };
 };
 
 const sha256 = /^[a-f0-9]{64}$/;
@@ -37,6 +44,10 @@ function storedPending(key: string): CorePackagePending | undefined {
     return { kind: "release", reference: value.reference };
   if (value?.kind === "preparation" && typeof value.sha256 === "string" && sha256.test(value.sha256))
     return { kind: "preparation", sha256: value.sha256 };
+  if (value?.kind === "deployment") {
+    const query = CorePackageDeploymentStateQuerySchema.required().safeParse({ sha256: value.sha256, dispatchId: value.dispatchId });
+    if (query.success) return { kind: "deployment", ...query.data };
+  }
   throw new Error("本机原操作核对指针不可读取，请保留原记录并核对存储状态");
 }
 
@@ -152,14 +163,16 @@ export function useCorePackagePreparation(api: CorePackagesApi) {
   const isCurrent = () => live() && state === current.current;
   const resetPreview = (): boolean => {
     if (!isCurrent() || current.current.busy || current.current.pending || current.current.storageError) return false;
-    update({ release: undefined, selected: undefined, preview: undefined, prepared: undefined, error: undefined });
+    update({ release: undefined, selected: undefined, preview: undefined, prepared: undefined, deployment: undefined,
+      deploymentResult: undefined, deploymentReview: undefined, error: undefined });
     return true;
   };
   const previewRelease = (expected: GitHubCoreReleasePin) => {
     const pinned = structuredClone(expected);
     return run("preview-release", pinned, async signal => {
       requireIdle();
-      update({ release: undefined, selected: undefined, preview: undefined, prepared: undefined });
+      update({ release: undefined, selected: undefined, preview: undefined, prepared: undefined,
+        deployment: undefined, deploymentResult: undefined, deploymentReview: undefined });
       const { repository, coreId, version, tag, visibility } = pinned;
       const result = await api.previewRelease({ repository, coreId, version, tag, ...(visibility ? { visibility } : {}) }, signal);
       controller(signal);
@@ -194,7 +207,7 @@ export function useCorePackagePreparation(api: CorePackagesApi) {
     const expected = structuredClone(request);
     return run("preview-preparation", expected, async signal => {
       requireIdle();
-      update({ preview: undefined, prepared: undefined });
+      update({ preview: undefined, prepared: undefined, deployment: undefined, deploymentResult: undefined, deploymentReview: undefined });
       const result = await api.previewPreparation(expected, signal);
       controller(signal);
       if (result.status === "unavailable") throw new Error(result.error.message);
@@ -225,11 +238,18 @@ export function useCorePackagePreparation(api: CorePackagesApi) {
   });
   const reconcile = (original?: CorePackagePending) => {
     const pending = structuredClone(original ?? state.pending);
+    if (pending?.kind === "deployment") {
+      const query = CorePackageDeploymentStateQuerySchema.required().safeParse({ sha256: pending.sha256, dispatchId: pending.dispatchId });
+      if (query.success) pending.dispatchId = query.data.dispatchId;
+    }
     return run("receipt", pending, async signal => {
-      if (!pending || (pending.kind === "release" ? !/^github-[a-f0-9]{64}$/.test(pending.reference) : !sha256.test(pending.sha256)))
+      if (!pending || (pending.kind === "release" ? !/^github-[a-f0-9]{64}$/.test(pending.reference) : !sha256.test(pending.sha256))
+        || pending.kind === "deployment" && !CorePackageDeploymentStateQuerySchema.required().safeParse({
+          sha256: pending.sha256, dispatchId: pending.dispatchId }).success)
         throw new Error("请填写原发行引用或候选 SHA-256");
       if (current.current.pending && formSnapshotFingerprint(pending) !== formSnapshotFingerprint(current.current.pending))
         throw new Error("已有其他原操作等待核对，请保留当前指针");
+      update({ deployment: undefined, deploymentResult: undefined, deploymentReview: undefined });
       // 本机指针丢失时只登记手工提供的原标识，随后仍仅读取原回执。
       if (!current.current.pending) {
         try { remember(pending); }
@@ -241,6 +261,28 @@ export function useCorePackagePreparation(api: CorePackagesApi) {
           update({ pending });
         }
         update({ selected: undefined, prepared: undefined });
+      }
+      if (pending.kind === "deployment") {
+        // 每次主动核对先撤下旧结论；失败、撤权和迟到都不能保留旧终态。
+        update({ deployment: undefined, deploymentResult: undefined, deploymentReview: undefined, prepared: undefined });
+        let result: CorePackageDeploymentState;
+        try { result = await api.deploymentState({ sha256: pending.sha256, dispatchId: pending.dispatchId }, signal); }
+        catch (error) {
+          controller(signal);
+          const failure = error as { response?: { status?: number; data?: { code?: string } }; status?: number; code?: string };
+          const status = failure?.response?.status ?? failure?.status, code = failure?.response?.data?.code ?? failure?.code;
+          if (status !== 404 && status !== 405 && !(status === 503 && code === "deployment_state_unavailable")) throw error;
+          // 旧宿主缺新状态路由时只调用原回执，不借 unknown 建新提交或清原指针。
+          const receipt = await api.deploymentReceipt({ sha256: pending.sha256, dispatchId: pending.dispatchId }, signal);
+          controller(signal);
+          update({ deploymentResult: receipt });
+          if (receipt.status === "succeeded" || receipt.status === "failed") forget(pending);
+          return;
+        }
+        controller(signal);
+        const receipt = acceptDeploymentState(result);
+        if (receipt?.status === "succeeded" || receipt?.status === "failed") forget(pending);
+        return;
       }
       if (pending.kind === "release") {
         const result = await api.releaseReceipt({ reference: pending.reference }, signal);
@@ -264,7 +306,75 @@ export function useCorePackagePreparation(api: CorePackagesApi) {
       forget(pending);
     });
   };
-  return { ...state, isCurrent, resetPreview, previewRelease, selectRelease, previewPreparation, prepare, reconcile };
+  function acceptDeploymentState(result: CorePackageDeploymentState) {
+    const binding = result.binding;
+    if (binding.status === "recorded" && (binding.operation.actor.tenantId !== owner.tenantId
+      || binding.operation.actor.userId !== owner.userId)) throw new Error("原部署主体与当前本人不一致");
+    const prepared = result.candidate.status === "prepared" ? result.candidate.record : undefined;
+    if (prepared) verifyPreparation(result.sha256, prepared);
+    const receipt = binding.status === "recorded" ? binding.result : undefined;
+    if (receipt?.status === "succeeded" || receipt?.status === "failed") {
+      const expected = receipt.status === "succeeded" ? prepared?.plan.candidate : prepared?.plan.base;
+      if (!expected || formSnapshotFingerprint(receipt.current) !== formSnapshotFingerprint(expected))
+        throw new Error("原部署终态与固定候选或原锁不一致，请继续核对原号");
+    }
+    update({ deployment: result, deploymentResult: receipt, prepared });
+    return receipt;
+  }
+  const readDeploymentState = (hash: string) => run("deployment-state", hash, async signal => {
+    const pending = current.current.pending;
+    if (pending && (pending.kind !== "deployment" || pending.sha256 !== hash)) throw new Error("请先核对当前原操作");
+    update({ deployment: undefined, deploymentResult: undefined, deploymentReview: undefined, prepared: undefined });
+    const result = await api.deploymentState({ sha256: hash, ...(pending?.kind === "deployment" ? { dispatchId: pending.dispatchId } : {}) }, signal);
+    controller(signal);
+    const receipt = acceptDeploymentState(result);
+    if (pending && (receipt?.status === "succeeded" || receipt?.status === "failed")) forget(pending);
+  });
+  const reviewDeployment = (approvalReference: string) => run("review-deployment", { prepared: state.prepared, approvalReference }, async signal => {
+    requireIdle();
+    const prepared = state.prepared;
+    if (!prepared || prepared !== current.current.prepared) throw new Error("请先核对本次已准备的候选");
+    update({ deployment: undefined, deploymentResult: undefined, deploymentReview: undefined });
+    const observed = await api.deploymentState({ sha256: prepared.sha256 }, signal);
+    controller(signal);
+    if (observed.candidate.status !== "prepared") throw new Error("原候选尚不可核定，不能新提交");
+    verifyPreparation(prepared.sha256, observed.candidate.record, { status: "ready", sha256: prepared.sha256, plan: prepared.plan });
+    update({ deployment: observed });
+    if (observed.binding.status !== "not_observed") throw new Error("已有原绑定或绑定证据不完整，请沿原派发号核对");
+    if (!observed.submissionAvailable) throw new Error("宿主未接可信提交端口或持久存储，候选继续待部署");
+    const review = await api.reviewDeployment({ sha256: prepared.sha256, approvalReference }, signal);
+    controller(signal);
+    if (review.status === "unavailable") throw new Error(corePackageDeploymentFailureMessage(review.error.code));
+    if (review.sha256 !== prepared.sha256) throw new Error("目标材料与当前候选不一致");
+    update({ deploymentReview: { approvalReference, value: review } });
+  });
+  const dispatchDeployment = (value: CorePackageDeploymentRequest) => {
+    const request = structuredClone(value);
+    return run("dispatch-deployment", request, async signal => {
+      requireIdle();
+      const review = state.deploymentReview, prepared = state.prepared;
+      if (!prepared || prepared !== current.current.prepared || prepared.sha256 !== request.sha256
+        || !review || review !== current.current.deploymentReview || review.approvalReference !== request.approvalReference
+        || review.value.sha256 !== request.sha256 || Date.parse(review.value.validUntil) <= Date.now())
+        throw new Error("候选或批准材料已变化，请重新核对目标；原结果未知时只查原号");
+      const query = CorePackageDeploymentStateQuerySchema.required().parse({ sha256: request.sha256, dispatchId: request.dispatchId });
+      const pending: CorePackagePending = { kind: "deployment", ...query };
+      remember(pending);
+      update({ deployment: undefined, deploymentResult: undefined, deploymentReview: undefined });
+      const result = await api.dispatchDeployment({ ...request, ...query }, signal);
+      controller(signal);
+      if (result.status === "succeeded" || result.status === "failed") {
+        const expected = result.status === "succeeded" ? prepared.plan.candidate : prepared.plan.base;
+        if (formSnapshotFingerprint(result.current) !== formSnapshotFingerprint(expected))
+          throw new Error("原部署终态的实际锁与固定候选不一致，请按原号核对");
+      }
+      update({ deploymentResult: result });
+      // unavailable 也不证明历史上从未提交，不以缺配或一次失败清掉原派发号。
+      if (result.status === "succeeded" || result.status === "failed") forget(pending);
+    });
+  };
+  return { ...state, isCurrent, resetPreview, previewRelease, selectRelease, previewPreparation, prepare, reconcile,
+    readDeploymentState, reviewDeployment, dispatchDeployment };
 }
 
 export type CorePackagePreparationControls = ReturnType<typeof useCorePackagePreparation>;
