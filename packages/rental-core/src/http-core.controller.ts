@@ -2924,6 +2924,8 @@ export class RentalCoreController {
       tenantId,
       action: "order.inspection",
       key: inspectionKey,
+      // 检查、实物、资金与原收据必须同办，单独给交接有界时间，不拆事务或跳过复核。
+      transactionTimeoutMs: 15000,
       // 键按订单 + 阶段：同一阶段的检查只应生效一次，换阶段是另一个动作。
       // 不纳入订单当前状态（理由见执行器注释），也不纳入 returnedAt——
       // 那是服务端每次取的当前时间，纳入后每次重试都算出新键，幂等直接失效。

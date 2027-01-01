@@ -364,20 +364,26 @@ export class RentalFundingService<TTransaction extends RentalFundingTransaction 
     options: { skipRentalPayment?: boolean } = {}
   ): Promise<void> {
     const order = await this.lockedOrderScope(tx, tenantId, workspaceId, orderId);
-    const ledgers = deriveFundingLedgers((await this.orderFundingContext(tenantId, workspaceId, orderId, order, tx)).accountingEvents);
+    const { accountingEvents, corporatePaid } = await this.orderFundingContext(tenantId, workspaceId, orderId, order, tx);
+    const ledgers = deriveFundingLedgers(accountingEvents);
     if (order.depositAmount > 0 && ledgers.deposit.balance < order.depositAmount) {
       throw new ConflictException(`领取前须足额收取押金 ¥${order.depositAmount.toFixed(2)}`);
     }
     if (order.preAuthAmount > 0 && ledgers.preauthorization.balance < order.preAuthAmount) {
       throw new ConflictException(`领取前须足额冻结预授权 ¥${order.preAuthAmount.toFixed(2)}`);
     }
-    if (!options.skipRentalPayment) await this.assertPaid(tenantId, workspaceId, orderId, tx, order.payable);
+    // 订单锁一直由本事务持有，领取的三种资金门槛复用同次原账，避免再次锁单并重读全部资金。
+    if (!options.skipRentalPayment) this.assertRentalPaid(order.payable, accountingEvents, corporatePaid);
   }
 
   async assertPaid(tenantId: string, workspaceId: string, orderId: string, tx: TTransaction, payable?: number) {
     const order = await this.lockedOrderScope(tx, tenantId, workspaceId, orderId);
     const { accountingEvents, corporatePaid } = await this.orderFundingContext(tenantId, workspaceId, orderId, order, tx);
-    const balance = rentalPaymentBalance(payable ?? order.payable, accountingEvents);
+    this.assertRentalPaid(payable ?? order.payable, accountingEvents, corporatePaid);
+  }
+
+  private assertRentalPaid(payable: number, accountingEvents: RentalFundingEvent[], corporatePaid: number) {
+    const balance = rentalPaymentBalance(payable, accountingEvents);
     const due = roundMoney(balance.balance - corporatePaid);
     if (due > 0.005) throw new ConflictException(`租金及费用尚需收款 ${due.toFixed(2)}，请先登记收款`);
   }

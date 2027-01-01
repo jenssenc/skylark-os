@@ -41,6 +41,8 @@ export interface IdempotentActionInput<T, TTransaction = RentalBusinessTenantTra
    * 列本身可空——表名带 order 是历史原因，不代表只能记订单动作。
    */
   orderId?: string | null;
+  /** 仅由服务端为多事实交接设置有界事务时间，不改变锁等待、授权或原号恢复。 */
+  transactionTimeoutMs?: number;
   /** 在事务内执行业务变更，返回要登记并回放的结果。 */
   run: (tx: TTransaction) => Promise<T>;
   /**
@@ -138,6 +140,10 @@ export class RentalIdempotentActionService<TTransaction extends RentalBusinessTe
   async execute<T>(input: IdempotentActionInput<T, TTransaction>, attempt = 0): Promise<T> {
     const key = input.key?.trim() || input.fallbackKey;
     const fingerprint = requestFingerprint(input.request);
+    if (input.transactionTimeoutMs !== undefined && (!Number.isSafeInteger(input.transactionTimeoutMs)
+      || input.transactionTimeoutMs < 1 || input.transactionTimeoutMs > 15000)) {
+      throw new ConflictException("业务事务时限必须在 1 至 15000 毫秒之间");
+    }
 
     // 事务外先命中，避免重复请求白跑一遍状态检查与库存读取。
     const early = await this.idempotency.find(input.tenantId, input.action, key);
@@ -174,7 +180,7 @@ export class RentalIdempotentActionService<TTransaction extends RentalBusinessTe
           );
           return result;
         },
-        { isolationLevel: "ReadCommitted" }
+        { isolationLevel: "ReadCommitted", ...(input.transactionTimeoutMs !== undefined ? { timeout: input.transactionTimeoutMs } : {}) }
       );
     } catch (error) {
       if (error instanceof IdempotentReplay) {
