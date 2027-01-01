@@ -240,6 +240,8 @@ async function consume(native: Native, host: Host, route: DelegatedJobSelection,
   if (!event || signal.aborted) return;
   if (!validateAiWakeupTriggerEnvelopeDraft(event) || event.tenantId !== tenantId) throw unavailable();
   const [outcome] = await bridge.handleTrigger(event);
+  // 已选原事件缺证不能等同于确实无事项；沿本轮原错误口报告，其他委托仍继续。
+  if (outcome?.disposition === "unavailable") throw unavailable();
   // 响应丢失或并发重复时不据此再执行；下轮从已持久的原 Task 独立领取。
   if (outcome?.disposition === "dispatched" && !signal.aborted)
     await run({ tenantId, mandateId, eventKey: event.eventKey }, signal);
