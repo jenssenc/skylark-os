@@ -31,6 +31,7 @@
         <text wx:for="{{caseRecord.history}}" wx:key="id" class="small mt-12" selectable="true">{{item.text}}</text>
       </block>
     </view>
+    <view wx:if="{{caseRecord && !canReadFunds}}" class="notice mt-12">原款明细需财务读取权限。</view>
     <view wx:if="{{caseRecord && canReadFunds}}" class="card">
       <view class="subtitle">原款与逐损失归属</view>
       <view class="muted small mt-12">以下整单金额沿原资金记录核对，逐损失归属单独列示。收款请求、案件结案和保险核定分别保留原状态。</view>
@@ -56,7 +57,8 @@
           <text class="small mt-8" selectable="true">{{item.facts}}</text>
         </view>
         <view class="subtitle mt-16">本案逐损失客户收退</view>
-        <view wx:if="{{!funds.allocationAvailable}}" class="notice notice--warning mt-12">逐损失资金明细待核，请核对核款读取权限和原接口版本。</view>
+        <view wx:if="{{!canAllocateFunds}}" class="notice mt-12">逐损失分款明细及原分款收据需案件核款权限。</view>
+        <view wx:elif="{{!funds.allocationAvailable}}" class="notice notice--warning mt-12">当前原件未提供逐损失分款与净额，请核对读取权限与接口版本。</view>
         <text wx:if="{{funds.allocationAvailable}}" class="muted small mt-8" selectable="true">{{funds.allocationFacts}}</text>
         <view wx:if="{{funds.correctionRequired}}" class="notice notice--warning mt-12">同源分款超占，逐损失实得暂不列示。请由获权人员核对原分款。</view>
         <view wx:if="{{funds.allocationGaps}}" class="notice notice--warning mt-12">{{funds.allocationGaps}}</view>

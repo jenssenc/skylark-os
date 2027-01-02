@@ -160,7 +160,7 @@ function committedOrder(operationId: string, orderId: string, intentId: string |
 }
 /** 原号、补关联与统计按同一条件验本人收据。仅核来源，读取报价仍须调用者另验当前读权。
  * 转单收据可在原事务中尚未写入，也可在断线时缺失。若存在，必须指向原消费号，不能以待修复的选择投影作证。 */
-async function tradeEvidence(tx: WaitTx, scope: WaitScope, batch: readonly TradeReference[]) {
+async function tradeEvidence(tx: WaitTx, scope: WaitScope, batch: readonly TradeReference[], cutoff?: Date) {
   type Proof = QuoteProof & Parameters<typeof assertQuoteReadAccess>[0] & {
     quoteId: string; candidateId: string; revision: number | null; observedAt: Date; demand: unknown;
     demandKey: string; locationId: string; places: unknown; items: unknown;
@@ -211,8 +211,10 @@ async function tradeEvidence(tx: WaitTx, scope: WaitScope, batch: readonly Trade
         AND h."intentId"=s."intentId" AND h.revision=s.revision
       LEFT JOIN rental_order_idempotency_records a ON a."tenantId"=s."tenantId" AND a."workspaceId"=s."workspaceId"
         AND a.action='waitlist.command' AND a."idempotencyKey"=k."quoteKey"
+        ${cutoff ? sql`AND a."updatedAt" BETWEEN s."createdAt" AND ${postgresUtc(cutoff)}` : sql``}
       LEFT JOIN rental_order_idempotency_records b ON b."tenantId"=s."tenantId" AND b."workspaceId"=s."workspaceId"
-        AND b.action='waitlist.command' AND b."idempotencyKey"=k."orderKey"`);
+        AND b.action='waitlist.command' AND b."idempotencyKey"=k."orderKey"
+        ${cutoff ? sql`AND b."updatedAt"<=${postgresUtc(cutoff)}` : sql``}`);
   // 缺原观察/报价的旧选择会在内连接中缺席，只能使该选择缺证，不能清空同批其余原单证明。
   // 同一报价重复返回或重复请求也仅隔离该键；统计调用方仍以全批证明数核完整性，不能漏计。
   const indexed = new Map<string, Proof>(), ambiguous = new Set<string>(), requested = new Set<string>();
@@ -269,6 +271,20 @@ export async function verifyWaitTradeKeys(tx: WaitTx, scope: WaitScope, sources:
     if (proofs.size !== batch.length) throw new ConflictException("候补原报价或原建单操作依据不一致，暂不能汇总");
     for (const row of proofs.values()) assertQuoteReadAccess(row);
   }
+}
+/** 固定截止的可核原键集合。缺证或当前缺报价读权只隔离该原件，不让另一人的失败意向消失；
+ * 调用方仍须独立核原单、源修订和截至当时的消费/关联，不能把缺席解释成未成交。 */
+export async function verifiedWaitTradeKeysAt(tx: WaitTx, scope: WaitScope, sources: readonly TradeReference[], cutoff: Date) {
+  const verified = new Set<string>();
+  for (let start = 0; start < sources.length; start += 256) {
+    const proofs = await tradeEvidence(tx, scope, sources.slice(start, start + 256), cutoff);
+    for (const [quoteId, proof] of proofs) {
+      try { assertQuoteReadAccess(proof); }
+      catch (error) { if (error instanceof ForbiddenException) continue; throw error; }
+      verified.add(quoteId);
+    }
+  }
+  return verified;
 }
 /** 新比较先定位同修订（或同次观察）的最近原价，再核原件与本次比较时的办理截止。
  * 历史收据只核已固定的原比较号和原差额；不套用新比较的时限、消费及选价规则。 */

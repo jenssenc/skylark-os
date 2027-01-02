@@ -80,7 +80,8 @@ const messages: Record<string, string> = {
   "原通知编号": "Original notification ID",
   "原通知事件": "Original notification event",
   "原通知渠道": "Original notification channel",
-  "原通知运输状态": "Original notification delivery state",
+  "原通知日志状态": "Original notification log status",
+  "本次异常的受理与送达须核对原异常关联和渠道凭据。": "Verify this incident's notification acceptance and delivery against its incident relationship and original channel receipt.",
   "原通知登记时间": "Original notification recorded at",
   "异常与通知关联": "Incident and notification relationship",
   "已核回原异常与站点": "Verified against the original incident and stop",
@@ -127,6 +128,7 @@ const messages: Record<string, string> = {
   "本次异常通知尚未取得确定投递结果，只查原通知号，禁止换号重发": "Delivery of this incident notification remains unknown. Read the original notification ID.",
   "本次异常的原通知未送达或发送前复核未通过，请沿原通知号核对原因": "Delivery failed or the pre-send review failed for this incident notification. Review the reason using its original notification ID.",
   "原通知状态尚无可核投递依据，不能认定本次异常已送达": "Delivery evidence for this incident remains unverified. Review the original notification record.",
+  "原通知缺少同一原渠道、受理号或受理时点的完整依据，本次异常投递状态待核，只查原通知号": "Evidence for the original channel, acceptance reference or acceptance time is incomplete. Delivery for this incident remains unverified. Check the original notification ID.",
   "原渠道回执及其与本次异常的关联须分别核对。": "Review the original channel receipt and its relationship to this incident separately."
 };
 

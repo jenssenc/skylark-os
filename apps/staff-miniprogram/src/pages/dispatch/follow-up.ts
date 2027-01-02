@@ -58,15 +58,18 @@ export function followUpMatches(value: TaskFollowUp, route: DispatchRouteDetail,
   const { notifications } = value, { reference, original } = notifications;
   if (!Object.prototype.hasOwnProperty.call(incidentDeliveryStates, notifications.incidentDelivery)
     || original && (!notifications.canRead || notifications.state !== "available"
+      || !Number.isFinite(Date.parse(original.createdAt))
       || original.id !== (notificationId ?? reference?.notificationId))) return false;
   // 仅正式原异常绑定可自动回读，同单历史通知仍沿明确输入的原号核对。
   if (reference) {
     if (!original || reference.routeId !== route.routeId || reference.planRevision !== route.planRevision
       || !Number.isSafeInteger(reference.revision) || reference.revision < value.incident.revision
+      || reference.revision > route.revision
       || reference.incidentRevision !== value.incident.revision || reference.incidentOperationId !== value.incident.operationId
       || reference.stop !== stop || reference.orderId !== source.orderId || reference.notificationId !== original.id
       || reference.recipientScope !== "order_contact" || typeof reference.operationId !== "string" || !reference.operationId.trim()
-      || !Number.isFinite(Date.parse(reference.recordedAt)) || original.eventCode !== "dispatch.incident") return false;
+      || !Number.isFinite(Date.parse(reference.recordedAt)) || original.eventCode !== "dispatch.incident"
+      || original.channel !== "sms") return false;
   } else if (notifications.incidentDelivery !== "unverified") return false;
   const physical = ["missing", "damage", "lost"].includes(incident.kind);
   const affected = physical ? incident.affected?.filter(part => manifest.items.some(item => item.allocationId === part.allocationId)) : undefined;
@@ -120,6 +123,7 @@ export function presentFollowUp(value: TaskFollowUp, zone: string) {
         "异常通知关联登记 " + at(reference.recordedAt)] : []),
       ...(notification ? ["原通知 " + notification.id,
       "原事件 " + (notification.eventCode === "dispatch.incident" ? "运输异常通知" : notification.eventCode), "原渠道 " + (channels[notification.channel] ?? "待核实"),
-      "原运输状态 " + (notificationStates[notification.status] ?? "待核实"), "原登记时间 " + at(notification.createdAt)] : [])].join("\n")
+      "原通知日志状态 " + (notificationStates[notification.status] ?? "待核实"), "原登记时间 " + at(notification.createdAt),
+      "本次异常的受理与送达须核对原异常关联和渠道凭据。"] : [])].join("\n")
   };
 }

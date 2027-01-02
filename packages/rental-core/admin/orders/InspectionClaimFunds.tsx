@@ -73,7 +73,9 @@ export function InspectionClaimFunds({ operation, caseId }: { operation: ReturnT
           onClick={() => { work.assertView(funds); setEdit({ funds, line }); }}>{t("登记原款关联")}</Button> : undefined} />
         <IndividualLossFunds rows={allocation.losses} showInsurance={false} />
       </>}
-      {!allocation && work.permitted(true) && <Alert type="info" title={t("当前原件未提供逐损失分款与净额，请核对读取权限与接口版本。")} />}
+      {!allocation && <Alert type="info" title={t(work.permitted(true)
+        ? "当前原件未提供逐损失分款与净额，请核对读取权限与接口版本。"
+        : "逐损失分款明细及原分款收据需案件核款权限。")} />}
     </>}
     {currentEdit && allocation && <ClaimFundEditor orderId={currentEdit.funds.orderId} caseId={caseId} identity="customer_funding_event"
       line={currentEdit.line} prior={prior(currentEdit.line)} sourceVersion={allocation.sourceVersion}

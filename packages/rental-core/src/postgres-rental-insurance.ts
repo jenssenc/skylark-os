@@ -8,6 +8,7 @@ import { insuranceBinding, insuranceHash, insuranceObservation, insuranceOffer, 
 import type { InsuranceDispatch, InsuranceScope } from "./rental-insurance-ports";
 import { insuranceOrderSource, insuranceScope } from "./postgres-rental-insurance-source";
 import { requestFingerprint as hash } from "./postgres-idempotency";
+import { insuranceSameCoveredSubject, insuranceSameProduct, insuranceSameTime } from "./rental-insurance-policy";
 
 export const insuranceAction = "rental.insurance.command";
 export const insuranceKey = (userId: string, operationId: string) => hash([userId, operationId]);
@@ -153,11 +154,13 @@ export function assertInsuranceObservation(request: InsuranceRecord["requests"][
   if (observation.outcome !== "accepted") { if (policy) throw insuranceInconsistent(); return; }
   if (!policy || policy.externalApplicationId !== observation.externalApplicationId || policy.currency !== offer.currency
     || policy.sequence !== observation.sequence || Date.parse(policy.issuedAt) > Date.parse(observation.observedAt)
-    || hash(policy.product) !== hash(offer.product) || hash(policy.subjects) !== hash(offer.subjects)
+    || !insuranceSameProduct(policy.product, offer.product) || policy.subjects.length !== offer.subjects.length
+    || policy.subjects.some((subject, index) => !insuranceSameCoveredSubject(subject, offer.subjects[index]))
     || hash(policy.policyholder) !== hash(offer.policyholder) || hash(policy.insured) !== hash(offer.insured)
     || hash(policy.beneficiary) !== hash(offer.beneficiary) || policy.region !== offer.region
     || policy.premium !== offer.premium || policy.sumInsured !== offer.sumInsured || policy.deductible !== offer.deductible
-    || policy.coverageFrom !== offer.coverageFrom || policy.coverageTo !== offer.coverageTo || policy.effectiveAt !== dispatch.plan.effectiveAt
+    || !insuranceSameTime(policy.coverageFrom, offer.coverageFrom) || !insuranceSameTime(policy.coverageTo, offer.coverageTo)
+    || !insuranceSameTime(policy.effectiveAt, dispatch.plan.effectiveAt)
     || (dispatch.action === "cancel") !== (policy.cancelledAt !== null)) throw insuranceInconsistent();
   const before = dispatch.priorPolicy;
   if (policy.cancelledAt && (Date.parse(policy.cancelledAt) < Date.parse(dispatch.plan.effectiveAt)

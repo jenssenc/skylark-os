@@ -40,15 +40,18 @@ function sameFollowUp(value: DispatchFollowUpView, route: DispatchRouteDetail, i
     || !notifications.canRead && (notifications.canSend || notifications.templates?.length)
     || notifications.templates?.length && (!notifications.canSend || notifications.state !== "pending" || original || reference || input.notificationId)
     || original && (!notifications.canRead || notifications.state !== "available"
+      || !Number.isFinite(Date.parse(original.createdAt))
       || original.id !== (input.notificationId ?? reference?.notificationId))) return false;
   // 新版可沿异常原件自动核回通知，旧版同单引用仍须显式提供原通知号。
   if (reference) {
     if (!original || reference.routeId !== route.routeId || reference.planRevision !== route.planRevision
       || !Number.isSafeInteger(reference.revision) || reference.revision < value.incident.revision
+      || reference.revision > route.revision
       || reference.incidentRevision !== value.incident.revision || reference.incidentOperationId !== value.incident.operationId
       || reference.stop !== input.stop || reference.orderId !== source.orderId || reference.notificationId !== original.id
       || reference.recipientScope !== "order_contact" || typeof reference.operationId !== "string" || !reference.operationId.trim()
-      || !Number.isFinite(Date.parse(reference.recordedAt)) || original.eventCode !== "dispatch.incident") return false;
+      || !Number.isFinite(Date.parse(reference.recordedAt)) || original.eventCode !== "dispatch.incident"
+      || original.channel !== "sms") return false;
   } else if (notifications.incidentDelivery !== "unverified") return false;
   const physical = ["missing", "damage", "lost"].includes(incident.kind);
   const affected = physical ? incident.affected?.filter(part => manifest.items.some(item => item.allocationId === part.allocationId)) : undefined;
@@ -215,14 +218,16 @@ function FollowUpFacts({ work, value, zone }: { work: DispatchWork; value: Dispa
         { key: "recipient", label: t("通知接收范围"), value: t("原订单联系人") },
         { key: "recorded", label: t("异常通知关联登记时间"), value: at(reference.recordedAt) }
       ]} />}
-      {original && <RecordFacts items={[
+      {original && <><RecordFacts items={[
         { key: "id", label: t("原通知编号"), value: original.id, wide: true },
         { key: "event", label: t("原通知事件"), value: t(original.eventCode === "dispatch.incident"
           ? "运输异常通知" : notificationEventLabels[original.eventCode] ?? original.eventCode) },
         { key: "channel", label: t("原通知渠道"), value: t(notificationChannelLabels[original.channel] ?? original.channel) },
-        { key: "state", label: t("原通知运输状态"), value: t(followUpNotificationLabels[original.status] ?? "待核实") },
+        { key: "state", label: t("原通知日志状态"), value: t(followUpNotificationLabels[original.status] ?? "待核实") },
         { key: "created", label: t("原通知登记时间"), value: at(original.createdAt) }
-      ]} />}
+      ]} />
+        <p>{t("本次异常的受理与送达须核对原异常关联和渠道凭据。")}</p>
+      </>}
       <DispatchIncidentNotification state={notice} originalId={reference?.operationId} />
       {work.orders && <p>{t("检查及案件请回对应原订单继续核对。")}</p>}
     </ListSection>

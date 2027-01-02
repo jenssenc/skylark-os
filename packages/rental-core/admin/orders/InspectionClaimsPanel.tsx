@@ -12,6 +12,7 @@ import { InspectionClaimMaterials } from "./InspectionClaimMaterials";
 import { InspectionClaimFunds } from "./InspectionClaimFunds";
 import { InsuranceClaimCase } from "./InsuranceClaimCase";
 import { claimActions, claimLiability as liability, claimResponses as responses, claimReview, gapNames, incidents } from "./claim-messages";
+import { useInsuranceClaimCaseText } from "./insurance-claim-case-messages";
 import { OrderMoney } from "./OrderDetailSummary";
 
 function at(value: string) { return dayjs(value).format("YYYY-MM-DD HH:mm:ss Z"); }
@@ -85,7 +86,7 @@ export function InspectionClaimsPanel({ orderId, scope, inspectionsUpdatedAt, fu
   orderId: string; scope: string; inspectionsUpdatedAt: number; fundsVersion: string;
   orderUpdatedAt?: string; events?: RentalFundingEvent[]; refreshOrder(): Promise<void>;
 }) {
-  const { t } = useLocale();
+  const { t } = useInsuranceClaimCaseText();
   const operation = useInspectionClaims(orderId, scope, { refreshOrder, matches: value => {
     if (!value.customerFunds) return true;
     // 押金抵扣、退款不一定改动订单行。除原单时间，还要逐笔核对原资金事件。
@@ -144,6 +145,7 @@ export function InspectionClaimsPanel({ orderId, scope, inspectionsUpdatedAt, fu
           onClick={() => setEdit({ view, target, action })}>{t(claimActions[action])}</Button>)}</Space>
         {view.items.filter(item => item.caseId === target.id).map(loss)}
         <InspectionClaimMaterials orderId={orderId} caseId={target.id} scope={scope} revision={target.revision} />
+        {!operation.canReadFunds() && <Alert type="info" title={t("原款明细需财务读取权限。")} />}
         {operation.canReadFunds() && !busy && <InspectionClaimFunds
           key={JSON.stringify([scope, view.sourceVersion, target.id, target.revision, fundsVersion])}
           operation={operation} caseId={target.id} />}

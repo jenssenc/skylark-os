@@ -121,6 +121,8 @@ const messages: Record<string, string> = {
   "本损失保险已核追回": "Verified insurance recoveries for this loss", "本损失保险已核净额": "Verified net insurance amount for this loss",
   "原结算修订": "Original settlement revision", "本次未列可核的逐损失收退。": "No verifiable per-loss receipts or refunds were listed.",
   "当前原件未提供逐损失分款与净额，请核对读取权限与接口版本。": "This record has no per-loss allocations or net amounts. Check read access and the interface version.",
+  "原款明细需财务读取权限。": "Original fund details require financial read permission.",
+  "逐损失分款明细及原分款收据需案件核款权限。": "Per-loss allocation details and original allocation receipts require case fund-verification permission.",
   "逐损失账源与原案件版本不一致，请重新读取原理赔。": "Per-loss fund sources differ from the original case version. Read the original claim again.",
   "逐损失金额沿本次受权来源版本读取。客户收退、保险赔付与追回分别列示，合作付款沿原结算凭据核对。": "Per-loss amounts use this authorized source version. Customer receipts and refunds and insurance payments and recoveries are shown separately. Review partner payments through original settlement receipts.",
   "当前原件未提供逐笔分款，请核对读取权限与接口版本。": "This record has no individual fund allocations. Check read access and the interface version.",

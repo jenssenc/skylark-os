@@ -5,7 +5,7 @@ import { rentalOrderLocation } from "./pages";
 import { RecordDisclosure, RecordFacts } from "@rental-os/platform-admin/ui";
 import { DataTableStatus, ListSection, SaveButton, Tabs } from "@rental-os/platform-admin/ui";
 import { ArrowLeftOutlined, CheckCircleOutlined, MinusCircleOutlined, PlusOutlined, RetweetOutlined, SafetyCertificateOutlined, UploadOutlined } from "@rental-os/platform-admin/ui";
-import { RentalCoreOrderStatus, formatRentalMoney, rentalCurrencySymbol, type AdjustRentalInspectionExceptionRequest, type ApplyRentalOrderChangeRequest, type CorrectRentalInspectionUsageRequest, type CreateRentalInspectionRequest, type PreviewRentalOrderChangeRequest, type RecordRentalInspectionExceptionCustomerResponseRequest, type RentalAllocation, type RentalDeliveryAddressSnapshot, type RentalFundingAction, type RentalFundingInstrument, type RentalInspectionTemplate, type RentalOfflinePaymentMethod, type RentalOrderExtension, type RentalOrderExtensionPreview, type RentalOrderFeeReview, type RentalOrderServiceOccurrence, type RentalReservation, type RentalServiceExecutionAction, type UpdateRentalServiceOccurrenceRequest, type RentalWorkOrder, type RentalStockDisposition, type RentalOrderChangePreview } from "@rental-os/rental-core";
+import { RentalCoreOrderStatus, formatRentalMoney, rentalCurrencySymbol, type AdjustRentalInspectionExceptionRequest, type ApplyRentalOrderChangeRequest, type CorrectRentalInspectionUsageRequest, type CreateRentalInspectionRequest, type PreviewRentalOrderChangeRequest, type RecordRentalInspectionExceptionCustomerResponseRequest, type RentalDeliveryAddressSnapshot, type RentalFundingAction, type RentalFundingInstrument, type RentalInspectionTemplate, type RentalOfflinePaymentMethod, type RentalOrderExtension, type RentalOrderExtensionPreview, type RentalOrderFeeReview, type RentalOrderServiceOccurrence, type RentalReservation, type RentalServiceExecutionAction, type UpdateRentalServiceOccurrenceRequest, type RentalWorkOrder, type RentalStockDisposition, type RentalOrderChangePreview } from "@rental-os/rental-core";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { isAxiosError } from "axios";
 import { Card, Descriptions, InputNumber, Space, Typography } from "antd";
@@ -28,6 +28,7 @@ import { QueryState } from "@rental-os/platform-admin/ui";
 import { ExchangeInspectionPreparationPanel } from "./ExchangeInspectionPreparationPanel";
 import { ApprovedEnterpriseExchangePanel } from "./ApprovedEnterpriseExchangePanel";
 import { OrderAllocationPanel } from "./OrderAllocationPanel";
+import { OrderAllocationHistory } from "./OrderAllocationHistory";
 import { OrderQuickActionNotice } from "./OrderQuickActionNotice";
 import { OrderExtensionPreparationNotice } from "./OrderExtensionPreparationNotice";
 import { OrderDocumentsPanel } from "./OrderDocumentsPanel";
@@ -228,6 +229,7 @@ function RentalOrderDetailContent() {
   const canCancel = canOperate || hasPermission("rental-os:order:cancel");
   const [search] = useSearchParams();
   const [detailView, setDetailView] = useState({ id, tab: canViewFunding && search.get("tab") === "finance" ? "finance" : "fulfillment" });
+  const [allocationHistoryOpen, setAllocationHistoryOpen] = useState(false);
   const [operationSession, setOperationSession] = useState<{ id: string; token?: string }>();
   const operationToken = operationSession?.id === id ? operationSession.token : sessionStorage.getItem(`rental-operation:${id}`) ?? undefined;
   const setOperationToken = (token?: string) => { if (token) sessionStorage.setItem(`rental-operation:${id}`, token); else sessionStorage.removeItem(`rental-operation:${id}`); setOperationSession({ id, token }); };
@@ -1159,8 +1161,8 @@ function RentalOrderDetailContent() {
   const zeroReview = feeReview?.suggestedAmount === 0 || reviewAmount === 0;
   const refundReview = feeReview && feeReview.type !== "overdue";
   // 依据是按归还批次冻结的有序文本。同一审核单可有多条内容相同的原始依据。
-  const reviewBasis = (review: RentalOrderFeeReview) => (review.basis ?? []).map((text, index) =>
-    <span key={review.id + ":" + index}>{text}</span>);
+  const reviewBasis = (review: RentalOrderFeeReview) => review.basis?.length ? review.basis.map((text, index) =>
+    <span key={review.id + ":" + index} style={{ overflowWrap: "anywhere" }}>{text}</span>) : <span>{t("原审核依据未提供")}</span>;
   const pendingInspectionCount = (inspections.data ?? []).reduce((count, record) => count + record.exceptions.filter(row => row.reviewStatus === "pending" || row.reviewStatus === "approved" && Number(row.approvedChargeAmount ?? 0) > 0 && row.customerResponseStatus !== "confirmed").length, 0);
   const pendingExtensionRefundCount = (extensions.data ?? []).filter(row => row.pricingSnapshot?.refundReview?.status === "pending").length;
   const orderHasPendingFee = hasPendingFeeReview(detail ?? {});
@@ -1369,11 +1371,7 @@ function RentalOrderDetailContent() {
     <Alert type="info" showIcon title={t("企业账期结算")} description={t("结算后，未收租金及费用将计入企业应收。回款后按原账核销。")}/>}
   {detail.status === RentalCoreOrderStatus.Settling && settleBlockers.length > 0 && <Alert type="warning" showIcon title={t("结算前还需处理")} description={<ul>{settleBlockers.map(reason => <li key={reason}>{t(reason)}</li>)}</ul>} />}
   <Tabs className="uxd-section-tabs" aria-label={t("订单详情分区")} activeKey={detailView.id === id ? detailView.tab : "fulfillment"} onChange={tab => setDetailView({ id, tab })} items={[
-    { key: "fulfillment", label: t("履约与商品"), children: <div className={detailStyles.stack}><ListSection title={t("商品明细")}><Table rowKey="id" pagination={false} scroll={{ x: "max-content" }} dataSource={detail.lines} columns={[{ title: t("商品"), dataIndex: "itemGroupName" }, { title: t("数量"), dataIndex: "quantity", render: (value, row) => <Space size={6} wrap><span>{value}</span>{row.cancelledQuantity ? <DataTableStatus variant="soft" tone="neutral">{t("已取消")} {row.cancelledQuantity}</DataTableStatus> : null}</Space> }, { title: t("租金"), dataIndex: "amount", render: (value) => money(Number(value)) }]} /></ListSection><div id="rental-order-allocation" tabIndex={-1} data-order-action={canOperate && [RentalCoreOrderStatus.Reserved, RentalCoreOrderStatus.ReadyForPickup].includes(detail.status) ? "allocation" : undefined}><OrderAllocationPanel key={detail.id} order={detail} /></div><details><summary>{t("资源拆分与归还记录")}</summary><ListSection>{detail.allocations.length ? <Table<RentalAllocation> rowKey="id" pagination={false} scroll={{ x: "max-content" }} dataSource={detail.allocations} columns={[
-        { title: t("实际商品"), render: (_, row) => groups.data?.find((group) => group.id === row.itemGroupId)?.name ?? row.assetNo ?? t("历史分配") },
-        { title: t("资产 / 数量"), render: (_, row) => row.assetNo ?? `${row.quantity} ${t("件")}` },
-        { title: t("状态"), dataIndex: "status", render: (value) => <DataTableStatus variant="soft" tone={value === "picked_up" ? "info" : value === "returned" ? "success" : "neutral"}>{t(detailResourceLabels[String(value)] ?? String(value))}</DataTableStatus> }
-      ]} /> : <Table<RentalReservation> rowKey="id" pagination={false} scroll={{ x: "max-content" }} dataSource={detail.reservations} columns={[
+    { key: "fulfillment", label: t("履约与商品"), children: <div className={detailStyles.stack}><ListSection title={t("商品明细")}><Table rowKey="id" pagination={false} scroll={{ x: "max-content" }} dataSource={detail.lines} columns={[{ title: t("商品"), dataIndex: "itemGroupName" }, { title: t("数量"), dataIndex: "quantity", render: (value, row) => <Space size={6} wrap><span>{value}</span>{row.cancelledQuantity ? <DataTableStatus variant="soft" tone="neutral">{t("已取消")} {row.cancelledQuantity}</DataTableStatus> : null}</Space> }, { title: t("租金"), dataIndex: "amount", render: (value) => money(Number(value)) }]} /></ListSection><div id="rental-order-allocation" tabIndex={-1} data-order-action={canOperate && [RentalCoreOrderStatus.Reserved, RentalCoreOrderStatus.ReadyForPickup].includes(detail.status) ? "allocation" : undefined}><OrderAllocationPanel key={detail.id} order={detail} /></div><details open={allocationHistoryOpen} onToggle={event => setAllocationHistoryOpen(event.currentTarget.open)}><summary>{t("资源拆分与归还记录")}</summary><ListSection>{detail.allocations.length ? <OrderAllocationHistory order={detail} /> : <Table<RentalReservation> rowKey="id" pagination={false} scroll={{ x: "max-content" }} dataSource={detail.reservations} columns={[
         { title: t("实际预占商品"), render: (_, row) => groups.data?.find((group) => group.id === row.itemGroupId)?.name ?? row.itemGroupId },
         { title: t("数量"), render: (_, row) => `${Math.max(0, row.quantity - row.releasedQuantity)} / ${row.quantity}` },
         { title: t("状态"), dataIndex: "status", render: (value) => <DataTableStatus variant="soft" tone={value === "active" ? "info" : "neutral"}>{t(detailResourceLabels[String(value)] ?? String(value))}</DataTableStatus> },
@@ -1488,11 +1486,13 @@ function RentalOrderDetailContent() {
           type="info"
           showIcon
           title={t("零元审批仅记录裁定。实际收退款由具备资金权限的人员在资金区单独办理。")}
+          description={t("原规则建议和审核依据保留创建时状态，当前裁定结果单独展示。")}
         />
+        <Button type="link" onClick={() => { setAllocationHistoryOpen(true); setDetailView({ id, tab: "fulfillment" }); }}>{t("核对当前分批履约原件")}</Button>
         {feeReviews.length ? <Table<RentalOrderFeeReview> rowKey="id" size="small" pagination={false} scroll={{ x: "max-content" }} onRefresh={() => order.refetch()} loading={order.isLoading} refreshing={order.isFetching} dataSource={feeReviews} columns={[
           { title: t("类型"), dataIndex: "type", render: (value) => t(FEE_REVIEW_TYPE_LABELS[value as RentalOrderFeeReview["type"]] ?? String(value)) },
           { title: t("来源"), render: () => t("订单费用审核") },
-          { title: t("建议金额"), dataIndex: "suggestedAmount", render: (value) => knownMoney(value) ? money(value) : t("金额待核定") },
+          { title: t("规则建议金额"), dataIndex: "suggestedAmount", render: (value, row) => knownMoney(value) ? money(value) : t(row.status === "pending" ? "金额待核定" : "原建议金额未核定") },
           { title: t("依据"), dataIndex: "basis", render: (_, row) => <Space orientation="vertical" size={0}>{reviewBasis(row)}</Space> },
           { title: t("状态"), render: (_, row) => <DataTableStatus variant="soft" tone={softToneFromColor(FEE_REVIEW_STATUS_COLORS[row.status])}>
             {t(row.status === "approved" && !knownMoney(row.decidedAmount) ? "已批准，裁定金额待核实" : feeReviewStatusText(row))}
