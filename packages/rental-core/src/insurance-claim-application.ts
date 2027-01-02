@@ -178,7 +178,7 @@ export class InsuranceClaimApplication {
       return item?.assessed != null && row.amount > item.assessed;
     })) reasons.push("保险人逐项核定高于原核损，请核对保障范围及独立费用");
     if (policy && remainingLimit === null) reasons.push(limitGap);
-    if (payments.some(row => row.conflict)) reasons.push("赔款归属或累计追回金额冲突，相关受益方净额待核");
+    if (payments.some(row => row.conflict)) reasons.push("赔款归属、交易时序或累计追回金额冲突，相关受益方净额待核");
     if (payments.some(row => row.verifiedAt === null)) reasons.push("尚有未核实的赔付或追回交易");
     if (totals?.tenant != null && totals.tenant > 0) {
       reasons.push("须按合同核对原债权、客户实收、押金抵扣及退款");

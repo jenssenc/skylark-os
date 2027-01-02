@@ -10,6 +10,7 @@ import { requestFingerprint as hash } from "./postgres-idempotency";
 import { partnerDeductionKey } from "./partner-claim-reference";
 import { inspectionClaimFundLinks, type InspectionClaimFundLinks } from "./inspection-claim-fund-links";
 import { sumMoney } from "./money";
+import { insuranceCompareTime } from "./rental-insurance-policy";
 
 type Funds = Pick<InsuranceClaimFundSources, "customerFunds" | "partner"> & { currency: RentalCurrency };
 type Scope = Pick<InsuranceClaimDetail, "orderId" | "caseId"> & { insuranceId?: string };
@@ -157,7 +158,7 @@ function applyOrigins(lines: InsuranceClaimFundLine[], ledger: ClaimLedger | nul
     const original = byKey.get(key);
     if (!original || !original.verified || original.gaps.length || original.unassignedAmount > 0
       || rows.some(line => hash(line.original) !== hash(original.reference) || line.currency !== original.currency
-        || line.instrument !== original.instrument || Date.parse(line.occurredAt) < Date.parse(original.occurredAt)
+        || line.instrument !== original.instrument || !(insuranceCompareTime(original.occurredAt, line.occurredAt) <= 0)
         || (line.direction === "recovery" ? original.direction !== "payment" || line.beneficiary !== original.beneficiary
           : original.direction !== "receipt"))) {
       rows.forEach(line => line.gaps.push("original_fund_allocation_unverified"));

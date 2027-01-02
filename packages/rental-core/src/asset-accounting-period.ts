@@ -4,7 +4,7 @@ import { acquisitionMoney } from "./asset-acquisitions";
 import { assetProfileId } from "./asset-operating-profile";
 import type { AssetExitFields, AssetExitType } from "./asset-exit";
 import { rentOperationId } from "./order-rent-confirmation";
-export type { AssetCompensation, AssetCompensationFund, AssetCompensationPartner } from "./asset-accounting-compensation";
+export type { AssetCompensation, AssetCompensationFund, AssetCompensationInsuranceFund, AssetCompensationPartner } from "./asset-accounting-compensation";
 
 export const ASSET_ACCOUNTING_VIEW = "rental-core:asset:profit:view";
 export const ASSET_ACCOUNTING_EXPORT = "rental-core:asset:profit:export";

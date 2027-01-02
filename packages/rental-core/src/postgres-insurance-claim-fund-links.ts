@@ -9,6 +9,7 @@ import { CLAIM_VIEW } from "./inspection-claims";
 import { CLAIM_VERIFY, claimFundLink, claimFundLinkReceipt, insuranceClaimFundLinks,
   type ClaimFundLink, type InsuranceClaimFundLinks, type InsuranceClaimFundReceipt } from "./insurance-claim";
 import { INSURANCE_VIEW, insuranceHash, insuranceTime } from "./rental-insurance";
+import { insuranceCompareTime } from "./rental-insurance-policy";
 import { inspectionClaimFundLinks, inspectionClaimFundReceipt, type InspectionClaimFundLinks,
   type InspectionClaimFundReceipt } from "./inspection-claim-fund-links";
 import { claimFundRoot, claimFundSource, customerFundingFact, type ClaimFundSource } from "./insurance-claim-fund-link-evidence";
@@ -41,6 +42,8 @@ export type CaseFundStored = { receipt: InspectionClaimFundReceipt; fingerprint?
 type FundStored = ClaimFundStored | CaseFundStored;
 export type ClaimFundLedger = { revision: number; fingerprint: string | null; events: Event[]; current: Map<string, Event>;
   correctionRequired: boolean; conservationVersion: string;
+  /** 只读原款组依据供期间核验，包含对应追回。跨案时间仅供内部判断，不能直接披露。 */
+  insuranceRoots?: ReadonlyMap<string, { version: string; correctionRequired: boolean; recordedAt: string }>;
   rental?: { read: RentCashOccupationReader; evidence: RentCashOccupation } };
 const broken = () => new ConflictException("原分款、官方收据或同源份额不可完整核对，请沿原号处理");
 const overdrawn = () => new ConflictException("该原款或对应损失份额已被分配、退回或追回，请核对当前原件");
@@ -142,6 +145,7 @@ export async function readClaimFundLedger(tx: Tx, scope: ClaimFundScope,
   const balance = conservation(related, rental);
   ledger.conservationVersion = balanceVersion(related, rental);
   ledger.correctionRequired = balance.gaps.size > 0;
+  ledger.insuranceRoots = insuranceRootBases(related);
   if (ledger.correctionRequired && !options.allowCorrection) throw overdrawn();
   currentAccess();
   return ledger;
@@ -176,6 +180,7 @@ export async function readCaseClaimFundLedgers(tx: Tx, scope: ClaimIdentity, ins
     if (rental && rentalReader) ledger.rental = { read: rentalReader, evidence: rental };
     ledger.conservationVersion = balanceVersion(original, rental);
     ledger.correctionRequired = conservation(original, rental).gaps.size > 0;
+    ledger.insuranceRoots = insuranceRootBases(original);
   }
   currentAccess();
   return ledgers;
@@ -197,6 +202,18 @@ const immutable = ({ reference: _, ...source }: ClaimFundSource) => source;
 function balanceVersion(events: Event[], rental?: RentCashOccupation) {
   const originals = events.map(event => event.fingerprint);
   return rental ? hash([originals, rental.version]) : hash(originals);
+}
+
+// 沿已核的同源原件复用守恒判定，另一笔原款的修订不会改变本组依据。
+function insuranceRootBases(events: Event[]): NonNullable<ClaimFundLedger["insuranceRoots"]> {
+  const groups = new Map<string, Event[]>();
+  for (const event of events) if (event.body.source.instrument === "insurance") {
+    const group = groups.get(event.rootKey) ?? [];
+    group.push(event); groups.set(event.rootKey, group);
+  }
+  return new Map([...groups].map(([root, group]) => [root, { version: balanceVersion(group),
+    correctionRequired: conservation(group).gaps.size > 0,
+    recordedAt: new Date(Math.max(...group.map(event => Date.parse(event.recordedAt)))).toISOString() }]));
 }
 
 function conservation(events: Event[], rental?: RentCashOccupation, rentalRoots?: ReadonlySet<string>) {
@@ -241,6 +258,9 @@ function conservation(events: Event[], rental?: RentCashOccupation, rentalRoots?
     }
     if (parent.body.source.identity !== source.original.identity || parent.body.source.currency !== source.currency
       || Date.parse(source.occurredAt) < Date.parse(parent.body.source.occurredAt)) throw broken();
+    // 旧版接受过同毫秒的先后倒置。保留原收据和金额占用，禁止这份依据直接放行新分款。
+    if (insuranceCompareTime(source.occurredAt, parent.body.source.occurredAt) < 0)
+      gaps.set(JSON.stringify(["original_time_conflict", parentKey, source.key]), 1);
     const amounts = consumed.get(parentKey) ?? new Map<string, number>();
     const add = (key: string, amount: number, available: number) => {
       const next = sumMoney([amounts.get(key) ?? 0, amount]);

@@ -221,11 +221,12 @@ export function AssetPeriodLedger({ context, view, can, check, open, disabled, s
       {focusExit ? exitEntries(shown) : entries(shown)}
     </ListSection>;
   };
-  const losses = (rows: AssetPeriodSnapshot["compensations"], gap?: string) => {
+  const losses = (rows: AssetPeriodSnapshot["compensations"], gap?: string, observedAt = view.observedAt) => {
     const shown = selection.selectLosses(rows, gap);
     if (!shown?.length && !(rows === undefined && !metric && !focused && !focusExit && !gap)) return null;
     return <RecordDisclosure title={t("损失与分款")}>
       <AssetCompensationDetails rows={shown} timeZone={view.timeZone} periodBasis={tab === "recorded" ? "recorded" : "service"}
+        period={{ month: view.month, observedAt }}
         order={id => link("order", id)} agreement={id => link("partner", id)} />
     </RecordDisclosure>;
   };
@@ -247,7 +248,7 @@ export function AssetPeriodLedger({ context, view, can, check, open, disabled, s
           {t(accountingGap(code))} {reviewGap(code)}
         </div>)} />
     </ListSection>}
-    {losses(snapshot.compensations, filter && snapshot.gaps.includes(filter) ? filter : undefined)}
+    {losses(snapshot.compensations, filter && snapshot.gaps.includes(filter) ? filter : undefined, snapshot.observedAt)}
     {breakdown(snapshot.entries)}
   </RecordDetailStack>;
   const act = (edit: PeriodEdit) => can(edit.action) && <Button disabled={disabled} onClick={() => open(edit)}>{t(periodActions[edit.action])}</Button>;

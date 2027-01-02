@@ -1,6 +1,6 @@
 /** 逐项赔偿的期间证据与当前字段裁剪。原应收和订单款不参与租金、经营收支的二次合计。 */
 import { ForbiddenException } from "@nestjs/common";
-import type { AssetCompensation, AssetCompensationFund, AssetCompensationPartner } from "./asset-accounting-compensation";
+import type { AssetCompensation, AssetCompensationFund, AssetCompensationInsuranceFund, AssetCompensationPartner } from "./asset-accounting-compensation";
 import type { AssetPeriodSnapshot } from "./asset-accounting-period";
 import type { AssetAccounting } from "./asset-accounting";
 import { accountingGapSource, type AccountingGapSource } from "./asset-accounting-gaps";
@@ -27,6 +27,17 @@ const fundLinkIdentity = (fund: AssetCompensationFund) => requestFingerprint([fu
   fund.linkRecordedAt, fund.allocatedAmount, fund.allocations.map(part => requestFingerprint(part)).sort()]);
 const hasFundLink = (fund: AssetCompensationFund) => fund.allocatedAmount !== null || fund.allocations.length > 0
   || fund.linkVersion != null || fund.linkRevision != null || fund.linkRecordedAt != null;
+const insuranceFundKey = (fund: AssetCompensationInsuranceFund) => JSON.stringify([fund.caseId, fund.insuranceId, fund.transactionId]);
+const insuranceFundIdentity = (fund: AssetCompensationInsuranceFund) => requestFingerprint([insuranceFundKey(fund), fund.requestId,
+  fund.policyVersion, fund.transactionVersion, fund.originalTransactionId, fund.beneficiary, fund.direction,
+  fund.currency, fund.transactionAmount, fund.occurredAt, fund.recordedAt]);
+const insuranceFundLinkIdentity = (fund: AssetCompensationInsuranceFund) => requestFingerprint([fund.linkVersion,
+  fund.linkRecordedAt, fund.allocatedAmount, fund.verifiedAt, fund.basisRecordedAt, fund.allocations.map(part => requestFingerprint(part)).sort()]);
+function unverifiedInsuranceFund(fund: AssetCompensationInsuranceFund, gap: string): AssetCompensationInsuranceFund {
+  return { ...fund, insuranceRevision: null, claimRevision: null, allocatedAmount: null, allocations: [],
+    verifiedAt: null, basisRecordedAt: null, linkRecordedAt: null, linkVersion: null,
+    gaps: [...new Set([gap, ...fund.gaps.filter(code => code.endsWith("_restricted"))])].sort() };
+}
 
 /** 已定位但费用原件未核的异常只影响原目标，无法定位或非损失费用缺证继续影响整单。 */
 export function compensationFeeGaps(order: Pick<AssetAccounting, "compensations" | "fees" | "confirmedAdjustments">) {
@@ -70,6 +81,13 @@ export function compensationGapSources(rows: readonly AssetCompensation[], zone:
         recordedAt: fund.linkRecordedAt && Date.parse(fund.linkRecordedAt) > Date.parse(fund.recordedAt) ? fund.linkRecordedAt : fund.recordedAt,
         registrations: [fund.recordedAt, ...(fund.linkRecordedAt ? [fund.linkRecordedAt] : [])]
       });
+    } else if (code === "compensation_insurance_funds_unverified" && row.insuranceFunds?.length) {
+      for (const fund of row.insuranceFunds) if (fund.gaps.length) items.push({
+        id: compensationKey(row) + ":" + insuranceFundKey(fund), revision: requestFingerprint(fund),
+        from: fund.occurredAt, until: fund.occurredAt, recordedAt: fund.basisRecordedAt ?? fund.recordedAt,
+        registrations: [fund.recordedAt, ...(fund.basisRecordedAt ? [fund.basisRecordedAt] : []), ...(fund.verifiedAt ? [fund.verifiedAt] : []),
+          ...(fund.linkRecordedAt ? [fund.linkRecordedAt] : [])]
+      });
     } else {
       const unknownFunds = code === "compensation_funding_incomplete";
       items.push({ id: compensationKey(row), revision: row.sourceVersion, from: unknownFunds ? null : row.incidentAt,
@@ -78,7 +96,8 @@ export function compensationGapSources(rows: readonly AssetCompensation[], zone:
     evidence.set(code, items);
   }
   return [...evidence].map(([code, items]) => accountingGapSource(code, items, zone,
-    code === "compensation_funds_unverified" || code === "compensation_funding_incomplete" ? "cash" : "service"));
+    code === "compensation_funds_unverified" || code === "compensation_funding_incomplete"
+      || code === "compensation_insurance_funds_unverified" ? "cash" : "service"));
 }
 
 /** changes 沿各自原登记，chargeNet 仍是原异常净额。不能还原的历史保留待核，当前来源修订只供重读核对。 */
@@ -88,7 +107,8 @@ export function periodCompensations(rows: readonly AssetCompensation[] | null, m
   const cutoff = Date.parse(observedAt);
   const knownAt = (at: string | null | undefined) => typeof at === "string"
     && Number.isFinite(Date.parse(at)) && Date.parse(at) <= cutoff;
-  const inMonth = (at: string) => knownAt(at) && businessDateKey(at, zone).slice(0, 7) === month;
+  const inMonth = (at: string | null | undefined) => typeof at === "string"
+    && knownAt(at) && businessDateKey(at, zone).slice(0, 7) === month;
   const projected: AssetCompensation[] = [];
   for (const original of rows) {
     if (!knownAt(original.discoveredAt)) continue;
@@ -109,6 +129,12 @@ export function periodCompensations(rows: readonly AssetCompensation[] | null, m
           return unverifiedFundLink(fund, "fund_link_history_unverified");
         return fund;
       });
+    const insuranceFunds = !known && row.insuranceFunds !== undefined ? null
+      : row.insuranceFunds?.filter(fund => knownAt(fund.recordedAt) && (basis === "recorded"
+      ? inMonth(fund.recordedAt) || inMonth(fund.basisRecordedAt) || fund.verifiedAt !== null && inMonth(fund.verifiedAt)
+        || fund.linkRecordedAt !== null && inMonth(fund.linkRecordedAt) : inMonth(fund.occurredAt)))
+      .map(fund => knownAt(fund.basisRecordedAt) && (fund.verifiedAt === null || knownAt(fund.verifiedAt)) ? fund
+        : unverifiedInsuranceFund(fund, "insurance_fund_history_unverified")) ?? row.insuranceFunds;
     // 原引用的登记时点不能证明当前争议、替代和跨协议占用状态在当时已存在。
     const partner = known ? row.partner?.filter(part => knownAt(part.recordedAt) && (basis === "recorded"
       ? inMonth(part.recordedAt) : row.incidentAt !== null && inMonth(row.incidentAt)))
@@ -116,7 +142,7 @@ export function periodCompensations(rows: readonly AssetCompensation[] | null, m
         gaps: ["partner_history_unverified", ...part.gaps.filter(code => code.endsWith("_restricted"))].sort() }) ?? null : null;
     const listed = basis === "recorded" ? inMonth(known ? row.recordedAt! : row.discoveredAt)
       : inMonth(row.incidentAt ?? row.discoveredAt);
-    if (!listed && !changes.length && !funds.length && !partner?.length) continue;
+    if (!listed && !changes.length && !funds.length && !insuranceFunds?.length && !partner?.length) continue;
     if (!known) {
       row.review = null; row.reviewedAt = null; row.waiver = null;
       row.assessed = null; row.approved = null; row.chargeNet = null; row.liability = null; row.response = null;
@@ -125,8 +151,13 @@ export function periodCompensations(rows: readonly AssetCompensation[] | null, m
       row.gaps = ["compensation_history_unverified", ...row.gaps.filter(code => code.endsWith("_restricted"))];
     }
     row.changes = changes; row.funds = funds; row.partner = partner;
-    row.gaps = row.gaps.filter(code => code !== "compensation_funds_unverified" && code !== "compensation_partner_unverified");
+    if (insuranceFunds !== undefined) row.insuranceFunds = insuranceFunds;
+    row.gaps = row.gaps.filter(code => code !== "compensation_funds_unverified" && code !== "compensation_partner_unverified"
+      && code !== "compensation_insurance_funds_unverified");
     if (funds.some(fund => fund.gaps.length)) row.gaps.push("compensation_funds_unverified");
+    if (insuranceFunds?.some(fund => fund.gaps.length)
+      || insuranceFunds === null && original.gaps.includes("compensation_insurance_funds_unverified"))
+      row.gaps.push("compensation_insurance_funds_unverified");
     if (partner?.some(part => !part.confirmed && !part.gaps.includes("responsibility_superseded")))
       row.gaps.push("compensation_partner_unverified");
     if (partner?.some(part => part.gaps.includes("partner_history_unverified"))) row.gaps.push("compensation_history_unverified");
@@ -163,6 +194,26 @@ export function visibleCompensationSnapshot(snapshot: AssetPeriodSnapshot | null
       row.gaps.push(linksReadable ? "compensation_funds_unverified" : "compensation_fund_links_restricted");
       return [unverifiedFundLink(fund, linksReadable ? "fund_link_source_changed" : "fund_links_restricted")];
     });
+    if (row.insuranceFunds !== undefined) {
+      if (source.insuranceFunds == null) {
+        row.insuranceFunds = null;
+        row.gaps.push(source.gaps.includes("compensation_insurance_funds_restricted")
+          ? "compensation_insurance_funds_restricted" : "compensation_insurance_funds_unverified");
+      } else {
+        const insurance = new Map(source.insuranceFunds.map(fund => [insuranceFundKey(fund), fund]));
+        row.insuranceFunds = row.insuranceFunds?.flatMap(fund => {
+          const allowed = insurance.get(insuranceFundKey(fund));
+          if (!allowed || insuranceFundIdentity(fund) !== insuranceFundIdentity(allowed)) {
+            row.gaps.push("compensation_insurance_funds_unverified");
+            return [];
+          }
+          if (frozen.caseId === source.caseId && !allowed.gaps.length && fund.linkVersion !== null
+            && insuranceFundLinkIdentity(fund) === insuranceFundLinkIdentity(allowed)) return [fund];
+          row.gaps.push("compensation_insurance_funds_unverified");
+          return [unverifiedInsuranceFund(fund, "fund_link_source_changed")];
+        }) ?? row.insuranceFunds;
+      }
+    }
     if (source.partner === null || frozen.caseId !== source.caseId) {
       if (row.partner?.length) row.gaps.push("compensation_partner_unverified");
       row.partner = null;

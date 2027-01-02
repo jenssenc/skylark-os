@@ -1,6 +1,6 @@
 /** 保险准备与实际申请分开确认。只按原订单、修订及冻结报价办理，结果未知仅读原操作。 */
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { assetProfileId, type RentalOrder } from "@rental-os/rental-core";
+import { assetProfileId, insuranceCompareTime, insuranceTime, type RentalOrder } from "@rental-os/rental-core";
 import { createRentalStaffInsuranceApi, type InsuranceCatalog, type InsuranceOperationReceipt, type InsurancePrepare,
   type InsuranceSubmit, type RentalInsuranceList, type RentalInsuranceView } from "@rental-os/rental-core/clients/staff";
 import { rentalOrderSessionIdentity, rentalOrderSessionScope, useRentalOrderContext } from "./page-context";
@@ -135,7 +135,8 @@ export function useInspectionClaimInsurance({ orderId, scope }: InsuranceProps) 
           if (snapshot.current !== submission.view || !draft || fresh.revision !== submission.view.revision || fresh.sourceChanged || !fresh.draft
             || submission.data.expectedRevision !== submission.view.revision || submission.data.offerVersion !== draft.version
             || fresh.sourceVersion !== submission.data.sourceVersion || fresh.draft.version !== submission.data.offerVersion
-            || draft.version !== fresh.draft.version || Date.parse(fresh.draft.offer.expiresAt) <= Date.now()
+            || draft.version !== fresh.draft.version || !insuranceTime.safeParse(fresh.draft.offer.expiresAt).success
+            || !(insuranceCompareTime(new Date().toISOString(), fresh.draft.offer.expiresAt) < 0)
             || fresh.requests.some(row => row.status === "dispatching" || row.status === "unknown" || row.observation?.outcome === "pending"))
             throw new Error(t("保险办理权限或原修订已变化。"));
         }

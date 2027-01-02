@@ -1,18 +1,29 @@
 /** 冻结保险人原报价与当前订单标的逐项核对。未知事故时点交资格原件保留，已确认承保历史沿原保单版本。 */
 import { createHash } from "node:crypto";
 import { ConflictException } from "@nestjs/common";
-import type { InsuranceOffer, InsurancePlan, InsurancePolicy, InsuranceProduct, InsuranceSubject } from "./rental-insurance";
+import type { InsuranceOffer, InsurancePlan, InsurancePolicy, InsuranceProduct, InsuranceSubject, InsuranceRelated } from "./rental-insurance";
+import { insuranceCompareTime, insuranceSameTime } from "./rental-insurance";
 import type { InsuranceOrderSource } from "./rental-insurance-ports";
 import { requestFingerprint as hash } from "./postgres-idempotency";
 
+export { insuranceCompareTime, insuranceSameTime } from "./rental-insurance";
+
 export const insuranceSubjectKey = (subject: InsuranceSubject) => subject.kind + ":" + (subject.allocationId ?? subject.orderLineId);
-/** ISO 合同允许 UTC 偏移；只在比较期间时核同一时刻，不改冻结原文及其摘要。
- * 毫秒以下的原精度仍参与相等判断，不能因 Date 截断而认成同一保障时点。 */
-export function insuranceSameTime(left: string, right: string) {
-  const time = Date.parse(left);
-  const remainder = (value: string) => (/\.(\d+)(?:Z|[+-]\d{2}:?\d{2})$/u.exec(value)?.[1] ?? "")
-    .slice(3).replace(/0+$/u, "");
-  return Number.isFinite(time) && time === Date.parse(right) && remainder(left) === remainder(right);
+
+/** 派生期间可沿同一原时点的旧写法核回；保单正文、修订、顺序和缺失字段仍须完全相同。
+ * 不把被毫秒截断的旧边界当成当前精确原件，也不重写旧报价及其摘要。 */
+export function insuranceSameRelated(left: readonly InsuranceRelated[], right: readonly InsuranceRelated[]) {
+  return left.length === right.length && left.every((entry, index) => {
+    const { policyPeriods: periods, ...identity } = entry;
+    const { policyPeriods: other, ...otherIdentity } = right[index];
+    if (hash(identity) !== hash(otherIdentity)) return false;
+    if (periods === undefined || other === undefined) return periods === other;
+    return periods.length === other.length && periods.every((period, position) => {
+      const { coverageFrom, coverageTo, ...facts } = period;
+      const { coverageFrom: otherFrom, coverageTo: otherTo, ...otherFacts } = other[position];
+      return hash(facts) === hash(otherFacts) && insuranceSameTime(coverageFrom, otherFrom) && insuranceSameTime(coverageTo, otherTo);
+    });
+  });
 }
 
 export function insuranceSameProduct(left: InsuranceProduct, right: InsuranceProduct) {
@@ -55,17 +66,18 @@ export function assertInsuranceOffer(offer: InsuranceOffer, source: InsuranceOrd
   prior: InsurancePolicy | null, now: Date) {
   const invalid = () => new ConflictException("保险人产品、资格、标的或冻结报价不可核对，请重新准备");
   const product = offer.product, selected = insuranceSubjects(source, plan, prior);
+  const nowAt = now.toISOString();
   const cancellation = plan.action === "cancel";
   if (plan.action === "apply" && ["completed", "cancelled", "closed"].includes(source.status.toLowerCase())) throw invalid();
   if (offer.sourceVersion !== source.sourceVersion || product.productId !== plan.productId || product.productVersion !== plan.productVersion
     || product.termsHash !== createHash("sha256").update(product.terms).digest("hex")
     || offer.currency !== (cancellation ? prior?.currency : source.currency)
     || !product.regions.includes(offer.region) || !cancellation && (!product.categoryCodes.includes(source.categoryCode)
-      || !(Date.parse(product.validFrom) <= now.getTime() && now.getTime() < Date.parse(product.validTo)))
-    || !(now.getTime() < Date.parse(offer.expiresAt)) || !(now.getTime() <= Date.parse(plan.effectiveAt))
-    || !(Date.parse(plan.coverageFrom) < Date.parse(plan.coverageTo))
+      || !(insuranceCompareTime(product.validFrom, nowAt) <= 0 && insuranceCompareTime(nowAt, product.validTo) < 0))
+    || !(insuranceCompareTime(nowAt, offer.expiresAt) < 0) || !(insuranceCompareTime(nowAt, plan.effectiveAt) <= 0)
+    || !(insuranceCompareTime(plan.coverageFrom, plan.coverageTo) < 0)
     || !insuranceSameTime(offer.coverageFrom, plan.coverageFrom) || !insuranceSameTime(offer.coverageTo, plan.coverageTo)
-    || plan.action === "apply" && (prior !== null || Date.parse(plan.coverageFrom) < Date.parse(plan.effectiveAt))
+    || plan.action === "apply" && (prior !== null || insuranceCompareTime(plan.coverageFrom, plan.effectiveAt) < 0)
     || plan.action !== "apply" && !prior
     || plan.action === "amend" && (!prior?.product.changeSupported || !product.changeSupported)
     || plan.action === "cancel" && !product.cancellationSupported) throw invalid();
@@ -88,8 +100,8 @@ export function assertInsuranceOffer(offer: InsuranceOffer, source: InsuranceOrd
     const item = quoted.get(insuranceSubjectKey(subject));
     if (!item) throw invalid();
     const { coverageFrom, coverageTo, ...identity } = item;
-    if (hash(identity) !== hash(subject) || !(Date.parse(coverageFrom) < Date.parse(coverageTo))
-      || Date.parse(coverageFrom) < Date.parse(offer.coverageFrom) || Date.parse(coverageTo) > Date.parse(offer.coverageTo)
+    if (hash(identity) !== hash(subject) || !(insuranceCompareTime(coverageFrom, coverageTo) < 0)
+      || insuranceCompareTime(coverageFrom, offer.coverageFrom) < 0 || insuranceCompareTime(coverageTo, offer.coverageTo) > 0
       || product.itemGroupIds.length && !product.itemGroupIds.includes(subject.itemGroupId)
       || !product.subjectKinds.includes(subject.kind === "order_line" ? "order_line" : subject.assetId ? "serialized" : "quantity")) throw invalid();
     const before = prior?.subjects.find(entry => insuranceSubjectKey(entry) === insuranceSubjectKey(subject)
@@ -98,7 +110,8 @@ export function assertInsuranceOffer(offer: InsuranceOffer, source: InsuranceOrd
     if (cancellation && (!before || !insuranceSameCoveredSubject(item, before))) throw invalid();
     const state = source.subjectStates.find(entry => entry.kind === subject.kind && entry.id === (subject.allocationId ?? subject.orderLineId));
     if (plan.action !== "cancel" && !before && (!state || ["returned", "released", "cancelled", "completed", "closed"].includes(state.status.toLowerCase()))) throw invalid();
-    if ((!before || !insuranceSameTime(coverageFrom, before.coverageFrom)) && Date.parse(coverageFrom) < Date.parse(plan.effectiveAt)) throw invalid();
+    if ((!before || !insuranceSameTime(coverageFrom, before.coverageFrom))
+      && insuranceCompareTime(coverageFrom, plan.effectiveAt) < 0) throw invalid();
   }
   return selected;
 }

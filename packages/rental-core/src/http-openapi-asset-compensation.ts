@@ -1,5 +1,5 @@
 /** 订单和经营期间共用逐项损失说明。订单原款总额与明确分款分别列示，旧期间可省略整个可选投影。 */
-import type { AssetCompensation, AssetCompensationFund, AssetCompensationPartner } from "./asset-accounting-compensation";
+import type { AssetCompensation, AssetCompensationFund, AssetCompensationInsuranceFund, AssetCompensationPartner } from "./asset-accounting-compensation";
 import { ASSET_PROFILE_ID_PATTERN } from "./asset-operating-profile";
 import { objectOf, type SchemaObject } from "./http-openapi-contract";
 
@@ -29,6 +29,19 @@ const partnerFields = { agreementId: id, settlementId: id, lineId: id, revision:
   basisRecordedAt: nullable(at)
 } satisfies Record<keyof AssetCompensationPartner, SchemaObject>;
 const partner = objectOf(partnerFields, Object.keys(partnerFields).filter(key => key !== "basisRecordedAt"), false);
+const insuranceFund = obj({ caseId: id, insuranceId: { type: "string", format: "uuid" },
+  requestId: { type: "string", format: "uuid" }, policyVersion: text,
+  insuranceRevision: nullable(version), claimRevision: nullable(version),
+  transactionId: text, originalTransactionId: nullable(text), transactionVersion: token,
+  beneficiary: en("tenant", "order_customer", "repairer"), direction: en("payment", "recovery"),
+  currency: text, transactionAmount: { ...amount, description: "原保险案整笔实际交易金额，不能按资产行累加。" },
+  allocatedAmount: nullable({ ...amount, description: "当前损失有明确合同依据的份额，缺证保持 null。" }),
+  occurredAt: at, recordedAt: at, verifiedAt: nullable(at),
+  basisRecordedAt: nullable({ ...at, description: "本原款及对应追回可证明的依据时点。历史或跨案依据不可证明时为 null。" }),
+  linkRecordedAt: nullable(at), linkVersion: nullable(token),
+  allocations: arr(obj({ revision: version, recordedAt: at, inspectionRevision: version, amount,
+    purpose: en("same_loss", "independent_cost"), contractReference: text })), gaps: arr(text)
+} satisfies Record<keyof AssetCompensationInsuranceFund, SchemaObject>);
 const compensationFields = { orderId: id, source: origin, inspectionRevision: version, caseId: nullable(id),
   caseRevision: nullable(version), caseSourceVersion: token, target: nullable(obj({ kind: en("asset", "lot"), id })),
   allocationId: nullable(id), quantity: nullable(version), locationId: id, currency: text, incidentAt: nullable(at),
@@ -41,7 +54,8 @@ const compensationFields = { orderId: id, source: origin, inspectionRevision: ve
   response: nullable(en("not_required", "pending", "confirmed", "disputed")), assessed: nullable(amount), approved: nullable(amount),
   chargeNet: nullable(amount), charges: arr(obj({ code: text, amount })),
   changes: arr(obj({ key: text, amount, occurredAt: nullable(at), recordedAt: at })), funds: arr(fund),
+  insuranceFunds: nullable(arr(insuranceFund)),
   partner: nullable(arr(partner)), gaps: arr(text), sourceVersion: token
 } satisfies Record<keyof AssetCompensation, SchemaObject>;
 export const ASSET_COMPENSATION_SCHEMA = objectOf(compensationFields,
-  Object.keys(compensationFields).filter(key => !["review", "reviewedAt", "waiver"].includes(key)), false);
+  Object.keys(compensationFields).filter(key => !["review", "reviewedAt", "waiver", "insuranceFunds"].includes(key)), false);

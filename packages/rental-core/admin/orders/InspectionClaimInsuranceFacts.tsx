@@ -3,12 +3,14 @@ import { useLocale } from "@rental-os/platform-admin/locale";
 import { ListSection, RecordDetailStack, RecordDisclosure, RecordFacts, Table, useCompactList } from "@rental-os/platform-admin/ui";
 import { formatRentalMoney } from "@rental-os/rental-core";
 import type { InsuranceOffer, InsurancePolicy, InsuranceProduct } from "@rental-os/rental-core/clients/staff";
+import { insuranceCaseTime } from "./InsuranceClaimCaseFacts";
 import { useInsuranceText } from "./inspection-claim-insurance-messages";
 
 export function InsuranceProductFacts({ product }: { product: InsuranceProduct }) {
   const { t } = useInsuranceText();
+  const at = (value: string) => insuranceCaseTime(value) ?? t("待核实");
   const subjectKinds = { serialized: "按序列号实物", quantity: "按数量实物", order_line: "原订单行" };
-  return <RecordDetailStack><RecordFacts items={[
+  return <RecordDetailStack><p>{t("原件时间统一换算为 UTC，保留原小数精度。")}</p><RecordFacts items={[
     { key: "name", label: t("保险产品"), value: product.name },
     { key: "insurer", label: t("保险人"), value: product.insurer.name + " · " + product.insurer.id },
     { key: "id", label: t("原产品与版本"), value: product.productId + " · " + product.productVersion, wide: true },
@@ -18,7 +20,7 @@ export function InsuranceProductFacts({ product }: { product: InsuranceProduct }
     { key: "categories", label: t("原产品适用品类"), value: product.categoryCodes.join(" · "), wide: true },
     { key: "models", label: t("原产品限定商品"), value: product.itemGroupIds.length ? product.itemGroupIds.join(" · ") : t("未限定具体商品"), wide: true },
     { key: "subjects", label: t("原产品标的类型"), value: product.subjectKinds.map(kind => t(subjectKinds[kind])).join(" · ") },
-    { key: "validity", label: t("原产品有效期间"), value: product.validFrom + " → " + product.validTo, wide: true },
+    { key: "validity", label: t("原产品有效期间（UTC）"), value: at(product.validFrom) + " → " + at(product.validTo), wide: true },
     { key: "amend", label: t("原产品批改许可"), value: t(product.changeSupported ? "允许" : "不允许") },
     { key: "cancel", label: t("原产品退保许可"), value: t(product.cancellationSupported ? "允许" : "不允许") }
   ]} /><p>{t("产品适用条件不替代保险人原资格结论，也不改写已签发保单。")}</p>
@@ -27,6 +29,7 @@ export function InsuranceProductFacts({ product }: { product: InsuranceProduct }
 
 export function InsuranceCoverageFacts({ value }: { value: InsuranceOffer | InsurancePolicy }) {
   const { t } = useInsuranceText(), { locale } = useLocale(), { compact, toggle } = useCompactList();
+  const at = (value: string | null) => insuranceCaseTime(value) ?? t("待核实");
   const money = (n: unknown) => typeof n === "number" && Number.isFinite(n) && value.currency ? formatRentalMoney(n, value.currency) : t("待核实");
   const parties = ["policyholder", "insured", "beneficiary"] as const;
   const labels = { policyholder: "投保人", insured: "被保险人", beneficiary: "受益人" };
@@ -35,24 +38,24 @@ export function InsuranceCoverageFacts({ value }: { value: InsuranceOffer | Insu
     <RecordFacts items={[
       ...parties.map(key => ({ key, label: t(labels[key]), value: value[key].label + " · " + value[key].id + " · " + value[key].version, wide: true })),
       { key: "region", label: t("保险区域"), value: value.region },
-      { key: "from", label: t("承保开始（UTC）"), value: value.coverageFrom },
-      { key: "to", label: t("承保结束（UTC）"), value: value.coverageTo },
+      { key: "from", label: t("承保开始（UTC）"), value: at(value.coverageFrom) },
+      { key: "to", label: t("承保结束（UTC）"), value: at(value.coverageTo) },
       { key: "premium", label: t("原保费报价"), value: money(value.premium) },
       { key: "sumInsured", label: t("原保险金额"), value: money(value.sumInsured) },
       { key: "deductible", label: t("原免赔额"), value: money(value.deductible) },
       { key: "evidence", label: t("原依据"), value: value.evidenceReference, wide: true },
       ...("offerId" in value ? [
         { key: "quote", label: t("保险人原报价号"), value: value.quoteReference },
-        { key: "expires", label: t("冻结报价有效至（UTC）"), value: value.expiresAt },
+        { key: "expires", label: t("冻结报价有效至（UTC）"), value: at(value.expiresAt) },
         { key: "delta", label: t("本次保费变化"), value: money(value.premiumDelta) },
         { key: "refund", label: t("预计退费报价"), value: money(value.expectedRefund) }
       ] : [
         { key: "no", label: t("原保单号"), value: value.policyNo },
         { key: "version", label: t("原保单版本"), value: value.policyVersion + " · " + value.sequence },
         { key: "application", label: t("保险人原申请号"), value: value.externalApplicationId },
-        { key: "effective", label: t("原生效时间（UTC）"), value: value.effectiveAt },
-        { key: "issued", label: t("原出单时间（UTC）"), value: value.issuedAt },
-        { key: "cancelled", label: t("原退保时点（UTC）"), value: value.cancelledAt ?? "—" }
+        { key: "effective", label: t("原生效时间（UTC）"), value: at(value.effectiveAt) },
+        { key: "issued", label: t("原出单时间（UTC）"), value: at(value.issuedAt) },
+        { key: "cancelled", label: t("原退保时点（UTC）"), value: value.cancelledAt === null ? "—" : at(value.cancelledAt) }
       ])
     ]} />
     <ListSection title={t("保险原标的")} extra={toggle}>
@@ -63,12 +66,12 @@ export function InsuranceCoverageFacts({ value }: { value: InsuranceOffer | Insu
           { key: "model", label: t("型号"), value: row.itemGroupId },
           { key: "asset", label: t("原资产"), value: row.assetId ?? "—" },
           { key: "quantity", label: t("数量"), value: row.quantity.toLocaleString(locale) },
-          { key: "period", label: t("原保障期间（UTC）"), value: row.coverageFrom + " → " + row.coverageTo, wide: true }
+          { key: "period", label: t("原保障期间（UTC）"), value: at(row.coverageFrom) + " → " + at(row.coverageTo), wide: true }
         ]} /> : undefined} columns={[
           { title: t("原订单行"), dataIndex: "orderLineId" }, { title: t("原分配"), render: (_, row) => row.allocationId ?? "—" },
           { title: t("型号"), dataIndex: "itemGroupId" }, { title: t("原资产"), render: (_, row) => row.assetId ?? "—" },
           { title: t("数量"), dataIndex: "quantity" },
-          { title: t("原保障期间（UTC）"), render: (_, row) => row.coverageFrom + " → " + row.coverageTo }
+          { title: t("原保障期间（UTC）"), render: (_, row) => at(row.coverageFrom) + " → " + at(row.coverageTo) }
         ]} />
     </ListSection>
     {"eligibility" in value && <RecordDisclosure title={t("原资格与事故依据")}>

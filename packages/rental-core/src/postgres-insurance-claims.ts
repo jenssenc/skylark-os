@@ -9,6 +9,7 @@ import type { InsuranceClaimRequest } from "./insurance-claim-ports";
 import { checkClaimEvidence, claimMismatch, claimPolicyCoversIncident, claimPolicyVersionAtIncident, eventIdentity,
   netClaimPayments, paymentIdentity, type ClaimLimitBasis } from "./insurance-claim-evidence";
 import { insurancePolicy, type InsurancePolicy } from "./rental-insurance";
+import { insuranceCompareTime } from "./rental-insurance-policy";
 import type { InsuranceScope } from "./rental-insurance-ports";
 import { readRentalInsurance } from "./postgres-rental-insurance";
 import { requestFingerprint as hash } from "./postgres-idempotency";
@@ -40,7 +41,7 @@ export type ClaimLedger = {
   limitKey?: string; latest?: Submitted; applications: Map<string, Submitted>; observations: Map<string, Observed>;
   pending: InsuranceClaimDetail["pending"]; decision?: ClaimProviderEvidence;
   payments: Map<string, InsuranceClaimPayment>; paymentOrigins: Map<string, Map<string, ClaimProviderEvidence>>;
-  paymentChecks: Map<string, { requestId: string; transactionVersion: string }>;
+  paymentChecks: Map<string, { requestId: string; transactionVersion: string; revision: number }>;
   verified: Map<string, string>; originals: Map<string, ClaimStored>; committedAmount: number;
   /** 含超额追回的原款与追回，以及跨案重复归属的交易及其原款。历史收据仍沿首次原版核对。 */
   limitUnverified: boolean; paymentConflicts: Set<string>;
@@ -76,7 +77,7 @@ export function claimPaymentEvidence(ledger: ClaimLedger, requestId: string | nu
 
 /** 当前案件的累计原交易。已核交易使用首次核款的原申请，迟到交易仍返回其独立原件。 */
 export function claimPaymentFacts(ledger: ClaimLedger): InsuranceClaimDetail["payments"] {
-  return [...ledger.payments.values()].sort((a, b) => Date.parse(a.occurredAt) - Date.parse(b.occurredAt)
+  return [...ledger.payments.values()].sort((a, b) => insuranceCompareTime(a.occurredAt, b.occurredAt)
     || a.transactionId.localeCompare(b.transactionId)).map(payment => {
     const check = ledger.paymentChecks.get(payment.transactionId);
     const evidence = check
@@ -88,8 +89,8 @@ export function claimPaymentFacts(ledger: ClaimLedger): InsuranceClaimDetail["pa
   });
 }
 
-function paymentConflicts(ledger: ClaimLedger) {
-  const recovered = new Map<string, number>(), conflicts = new Set<string>();
+function paymentConflicts(ledger: ClaimLedger, conflicts = new Set<string>()) {
+  const recovered = new Map<string, number>();
   for (const payment of ledger.payments.values()) {
     if (payment.direction !== "recovery") continue;
     const original = ledger.payments.get(payment.originalTransactionId!);
@@ -113,20 +114,38 @@ function committedPayments(ledger: ClaimLedger) {
   }));
 }
 
-function summarize(ledger: ClaimLedger) {
-  const observations = [...ledger.observations.values()].map(value => value.evidence).sort((a, b) => a.sequence - b.sequence);
+function summarize(ledger: ClaimLedger, incomingEvent?: string) {
+  const entries = [...ledger.observations.values()].sort((a, b) => a.evidence.sequence - b.evidence.sequence);
   const requests = new Map<string, ClaimProviderEvidence>();
+  const timeConflicts = new Set<string>();
+  let uncertainTime = false;
   let previous: ClaimProviderEvidence | undefined;
-  for (const evidence of observations) {
+  for (const { evidence, receipt } of entries) {
     if (previous && (externalCaseKey(previous) !== externalCaseKey(evidence) || previous.currency !== evidence.currency
       || previous.sequence === evidence.sequence || Date.parse(previous.occurredAt) > Date.parse(evidence.occurredAt)))
       throw claimMismatch();
+    // 迟到事件须同时满足前后两条原序号的时点。旧账保留原收据，精度不足的历史不能释放额度或确认相关款。
+    if (previous && insuranceCompareTime(previous.occurredAt, evidence.occurredAt) > 0) {
+      if (previous.eventId === incomingEvent || evidence.eventId === incomingEvent) throw claimMismatch();
+      uncertainTime = true;
+    }
+    const application = ledger.applications.get(evidence.requestId)!;
+    const timingGap = insuranceCompareTime(evidence.occurredAt, evidence.observedAt) > 0
+      || insuranceCompareTime(evidence.observedAt, receipt.recordedAt) > 0;
+    uncertainTime ||= timingGap;
+    for (const payment of evidence.payments) {
+      const root = payment.originalTransactionId ?? payment.transactionId;
+      if (timingGap || insuranceCompareTime(payment.occurredAt, application.request.incidentAt) < 0
+        || insuranceCompareTime(payment.occurredAt, evidence.observedAt) > 0
+        || payment.originalTransactionId && insuranceCompareTime(ledger.payments.get(root)!.occurredAt, payment.occurredAt) > 0)
+        timeConflicts.add(root);
+    }
     const original = requests.get(evidence.requestId);
     if (original && original.state !== "reported" && evidence.state === "reported") throw claimMismatch();
     requests.set(evidence.requestId, evidence);
     previous = evidence;
   }
-  observations.sort((a, b) => ledger.applications.get(a.requestId)!.revision
+  const observations = entries.map(entry => entry.evidence).sort((a, b) => ledger.applications.get(a.requestId)!.revision
     - ledger.applications.get(b.requestId)!.revision || a.sequence - b.sequence);
   let approved = 0, assessed = false;
   for (const evidence of observations) {
@@ -137,7 +156,7 @@ function summarize(ledger: ClaimLedger) {
   }
   const lateDecisions = observations.filter(evidence => ledger.decision && evidence.sequence > ledger.decision.sequence);
   for (const evidence of lateDecisions) approved = Math.max(approved, evidence.approved ?? 0);
-  ledger.paymentConflicts = paymentConflicts(ledger);
+  ledger.paymentConflicts = paymentConflicts(ledger, timeConflicts);
   const payments = [...ledger.payments.values()];
   // 未核实的追回保留原件并继续占用原款，完成核款后才可能释放原限额。
   ledger.committedAmount = Math.max(approved, committedPayments(ledger));
@@ -145,16 +164,17 @@ function summarize(ledger: ClaimLedger) {
   const state = ledger.decision?.state;
   const overApproved = ledger.decision?.approved != null
     && ledger.decision.approved > ledger.applications.get(ledger.decision.requestId)!.policy.sumInsured;
-  ledger.limitUnverified = !!ledger.pending || !assessed || !state || lateDecisions.length > 0
+  ledger.limitUnverified = uncertainTime || !!ledger.pending || !assessed || !state || lateDecisions.length > 0
     || !["approved", "denied", "closed"].includes(state) || overApproved || ledger.paymentConflicts.size > 0
     || ledger.committedAmount > (ledger.latest?.policy.sumInsured ?? 0)
     || payments.some(payment => payment.direction === "recovery" && !ledger.verified.has(payment.transactionId))
     || [...ledger.payments.keys()].some(id => !current.has(id));
 }
 
-function observe(ledger: ClaimLedger, original: Submitted, evidence: ClaimProviderEvidence, recordedAt: number, legacy: boolean) {
+function observe(ledger: ClaimLedger, original: Submitted, evidence: ClaimProviderEvidence, recordedAt: number, legacy: boolean,
+  timing: "incoming" | "recorded") {
   checkClaimEvidence(original.request, original.policy, evidence, legacy ? ledger.decision : undefined,
-    original.sentAt, recordedAt, ledger.payments, !legacy);
+    original.sentAt, recordedAt, ledger.payments, !legacy, timing);
   const decision = ledger.decision, decided = decision && ledger.applications.get(decision.requestId);
   // 新申请答复沿申请修订取代旧状态，旧申请的迟到交易另行累计。全案序号和时序仍逐件核对。
   const advances = legacy || !decision || !decided
@@ -176,7 +196,7 @@ function observe(ledger: ClaimLedger, original: Submitted, evidence: ClaimProvid
   return advances || added || evidence.sequence > (decision?.sequence ?? 0) ? "recorded" as const : "superseded" as const;
 }
 
-function applyRow(ledger: ClaimLedger, row: ClaimRow) {
+function applyRow(ledger: ClaimLedger, row: ClaimRow, timing: "incoming" | "recorded") {
   const body = eventBody.safeParse(row.body).data, recordedAt = row.recordedAt.toISOString();
   if (!body || row.revision !== ledger.revision + 1 || row.previousHash !== ledger.fingerprint
     || ledger.limitKey && ledger.limitKey !== row.limitKey || row.fingerprint !== digest(row)
@@ -214,7 +234,7 @@ function applyRow(ledger: ClaimLedger, row: ClaimRow) {
     const root = payment.originalTransactionId ?? payment.transactionId;
     if (paymentConflicts(ledger).has(root)) throw claimMismatch();
     ledger.verified.set(payment.transactionId, recordedAt);
-    ledger.paymentChecks.set(payment.transactionId, { requestId: command.requestId, transactionVersion: command.transactionVersion });
+    ledger.paymentChecks.set(payment.transactionId, { requestId: command.requestId, transactionVersion: command.transactionVersion, revision: row.revision });
     stamp.evidenceReference = payment.evidenceReference;
     stamp.reason = command.reason;
   } else {
@@ -227,7 +247,7 @@ function applyRow(ledger: ClaimLedger, row: ClaimRow) {
       const { evidence } = body;
       const eventKey = eventIdentity(original.request, evidence.eventId);
       if (eventKey !== row.externalEventKey || ledger.observations.has(eventKey)) throw claimMismatch();
-      const status = observe(ledger, original, evidence, row.recordedAt.getTime(), body.schemaVersion !== 2);
+      const status = observe(ledger, original, evidence, row.recordedAt.getTime(), body.schemaVersion !== 2, timing);
       ledger.observations.set(eventKey, { content: observationContent(evidence), evidence, receipt: {
         status, orderId: row.orderId, caseId: row.caseId, insuranceId: row.insuranceId, requestId: row.requestId,
         eventId: evidence.eventId, sequence: evidence.sequence, revision: row.revision, recordedAt } });
@@ -265,7 +285,7 @@ async function readClaimBooks(tx: Tx, tenantId: string, rows: ClaimRow[]) {
   const originals = new Map(saved.map(row => [receiptKey(row.workspaceId, row.idempotencyKey), row]));
   for (const row of rows) {
     const ledger = books.get(bookId(row)) ?? emptyLedger();
-    const body = applyRow(ledger, row);
+    const body = applyRow(ledger, row, "recorded");
     if ("command" in body) {
       const key = claimKey(row.actorId, body.command.operationId), saved = originals.get(receiptKey(row.workspaceId, key));
       const identity = { tenantId, workspaceId: row.workspaceId, orderId: row.orderId, caseId: row.caseId, insuranceId: row.insuranceId };
@@ -456,8 +476,8 @@ export async function appendClaim(tx: Tx, scope: ClaimIdentity, ledger: ClaimLed
     paymentKey: body.kind === "verify_payment" ? paymentIdentity(request, body.command.transactionId) : null,
     previousHash: ledger.fingerprint, fingerprint: "", body, requestId, action: body.kind === "submit" ? body.command.action : body.kind };
   row.fingerprint = digest(row);
-  applyRow(ledger, row);
-  summarize(ledger);
+  applyRow(ledger, row, "incoming");
+  summarize(ledger, body.kind === "observation" ? body.evidence.eventId : undefined);
   await tx.$executeRaw(sql`INSERT INTO rental_insurance_claim_events (${columns}) VALUES
     (${tenantId},${workspaceId},${orderId},${caseId},${insuranceId}::uuid,${row.revision},${caseRevision},${row.action},${requestId}::uuid,
       ${row.submission},${row.operationId},${actorId},${row.recordedAt},${limitKey},${row.externalCaseKey},${row.externalEventKey},${row.paymentKey},${row.previousHash},
@@ -470,10 +490,10 @@ export async function recordClaimObservation(tx: Tx, scope: ClaimIdentity, actor
   requestId: string, input: unknown): Promise<InsuranceClaimCallbackReceipt> {
   const evidence = claimProviderEvidence.safeParse(input).data, original = ledger.applications.get(requestId);
   if (!evidence || !original || !ledger.limitKey) throw claimMismatch();
-  checkClaimEvidence(original.request, original.policy, evidence, undefined, original.sentAt, Date.now(), ledger.payments, true);
   const key = eventIdentity(original.request, evidence.eventId), prior = ledger.observations.get(key);
   if (prior) {
     if (prior.content !== observationContent(evidence)) throw claimMismatch();
+    checkClaimEvidence(original.request, original.policy, evidence, undefined, original.sentAt, Date.now(), ledger.payments, true, "recorded");
     return prior.receipt;
   }
   await appendClaim(tx, scope, ledger, actorId, original.caseRevision, requestId, ledger.limitKey,

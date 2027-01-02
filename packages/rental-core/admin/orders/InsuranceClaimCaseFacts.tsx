@@ -1,12 +1,18 @@
 /** 原核损、保险核定及逐笔实收分别展示，缺少币种或金额保留待核。 */
 import { Alert, RecordDetailStack, RecordDisclosure, RecordFacts, Table, useCompactList } from "@rental-os/platform-admin/ui";
+import { insuranceTime } from "@rental-os/rental-core";
 import type { InsuranceClaimDetail } from "@rental-os/rental-core/clients/staff";
 import { OrderMoney } from "./OrderDetailSummary";
 import { insuranceCaseActions, insuranceCaseBeneficiaries, insuranceCaseStates, useInsuranceClaimCaseText } from "./insurance-claim-case-messages";
 
 export type InsuranceCasePayment = InsuranceClaimDetail["payments"][number];
 export function insuranceCaseTime(value?: string | null) {
-  return value && Number.isFinite(Date.parse(value)) ? new Date(value).toISOString().replace("T", " ") : undefined;
+  const parsed = insuranceTime.safeParse(value);
+  if (!parsed.success) return undefined;
+  const original = parsed.data;
+  const fraction = /\.(\d+)(?:Z|[+-]\d{2}:?\d{2})$/u.exec(original)?.[1];
+  // UTC 偏移只改变整秒，原小数直接保留，避免 Date 的毫秒精度合并不同交易时刻。
+  return new Date(original).toISOString().replace(/\.\d{3}Z$/u, (fraction ? "." + fraction : "") + "Z").replace("T", " ");
 }
 export function InsuranceClaimAmount({ value, currency }: { value?: number | null; currency?: string | null }) {
   const { t } = useInsuranceClaimCaseText();
@@ -37,6 +43,7 @@ export function InsuranceClaimCaseFacts({ value, orderCurrency }: { value: Insur
   const policyMoney = (amount: number | null | undefined) => <InsuranceClaimAmount value={amount} currency={value.policy?.currency} />;
   const source = (row: { inspectionId: string; exceptionIndex: number }) => row.inspectionId + " / " + row.exceptionIndex;
   return <RecordDetailStack>
+    <p>{t("原件时间统一换算为 UTC，保留原小数精度。")}</p>
     <RecordFacts items={[
       { key: "order", label: t("原订单"), value: value.orderId, wide: true }, { key: "case", label: t("案件编号"), value: value.caseId, wide: true },
       { key: "insurance", label: t("原保险记录编号"), value: value.insuranceId, wide: true },

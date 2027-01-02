@@ -20,6 +20,7 @@ import type { AccountingRentBasis } from "./postgres-rent-cash-basis";
 import { getRentalHumanRequestIdentity } from "./server-fact-context";
 import { sumMoney } from "./money";
 import { insuranceAllocationOrigins, type InsuranceAllocationOrigin } from "./rental-insurance-subject-origins";
+import { attachInsuranceCompensationFunds, type CompensationFundLedgerReader } from "./postgres-asset-accounting-compensation-insurance";
 
 type Funding = RentalApplication["foundation"]["funding"];
 type FundingFacts = Awaited<ReturnType<Funding["readOrderExplanationFacts"]>>;
@@ -113,7 +114,7 @@ const needsFundEvidence = (row: AssetCompensation) => row.chargeNet !== 0
 
 async function attachFunds(tx: RentalCoreFactTransaction, scope: { tenantId: string; workspaceId: string },
   book: Awaited<ReturnType<typeof inspectionClaimBook>>, projection: AssetAccounting, funding: OrderFundingCashSource,
-  result: AssetCompensation[], has: (code: string) => boolean) {
+  result: AssetCompensation[], has: (code: string) => boolean, readLinks: CompensationFundLedgerReader) {
   const facts = explanation(funding);
   const caseId = result.find(row => row.caseId !== null)?.caseId;
   const first = caseId ? book.groups.get(caseId) : undefined;
@@ -156,7 +157,7 @@ async function attachFunds(tx: RentalCoreFactTransaction, scope: { tenantId: str
       }
       const group = book.groups.get(subject.caseId);
       if (!group) throw invalid();
-      const ledger = await readClaimFundLedger(originalTx, { ...scope, ...subject, orderId: projection.orderId }, { allowCorrection: true });
+      const ledger = await readLinks(subject);
       // 同原款在另一案撤回、重分或新增退款也改变守恒依据，不能沿本案旧登记时间投影当前状态。
       for (const event of ledger.events) {
         if (event.body.source.reference.kind !== "customer_funding_event") continue;
@@ -281,10 +282,25 @@ export async function accountingCompensations(tx: RentalCoreFactTransaction, sco
       itemGroupId: row.itemGroupId, assetId: row.assetId ?? null, quantity: row.quantity }, status: row.status, metadata: row.metadata
   }] : [])).map(row => [row.allocationId, row]));
   const result = book.view.items.map(item => compensation(item, order, bases, origins, book));
-  try { await attachFunds(tx, scope, book, projection, funding, result, has); }
+  const ledgers = new Map<string, ReturnType<CompensationFundLedgerReader>>();
+  const readLinks: CompensationFundLedgerReader = subject => {
+    const key = JSON.stringify([subject.caseId, subject.insuranceId]);
+    let pending = ledgers.get(key);
+    if (!pending) {
+      pending = readClaimFundLedger(tx as Prisma.TransactionClient, { ...scope, ...subject, orderId: order.id }, { allowCorrection: true });
+      ledgers.set(key, pending);
+    }
+    return pending;
+  };
+  try { await attachFunds(tx, scope, book, projection, funding, result, has, readLinks); }
   catch (error) {
     if (!(error instanceof ConflictException) && !(error instanceof ServiceUnavailableException)) throw error;
     result.forEach(row => { row.funds = []; row.gaps.push("compensation_funds_unverified"); });
+  }
+  try { await attachInsuranceCompensationFunds(tx as Prisma.TransactionClient, { ...scope, orderId: order.id }, book, result, has, readLinks); }
+  catch (error) {
+    if (!(error instanceof ConflictException) && !(error instanceof ServiceUnavailableException)) throw error;
+    result.forEach(row => { row.insuranceFunds = null; row.gaps.push("compensation_insurance_funds_unverified"); });
   }
   for (const row of result) {
     if (row.funds.some(fund => fund.gaps.length)) row.gaps.push("compensation_funds_unverified");

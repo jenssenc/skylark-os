@@ -6,8 +6,8 @@ import type { CoveredLoss } from "./insurance-claim";
 import type { InsurancePolicy, InsuranceSubject } from "./rental-insurance";
 import type { InsuranceAllocationOrigin } from "./rental-insurance-subject-origins";
 import { requestFingerprint as hash } from "./postgres-idempotency";
+import { insuranceCompareTime, insuranceSameTime } from "./rental-insurance-policy";
 
-const stamp = Date.parse;
 type OriginalAllocation = Extract<InsuranceAllocationOrigin, { status: "available" }>;
 function grouped<T>(rows: readonly T[], key: (row: T) => string) {
   const result = new Map<string, T[]>();
@@ -100,35 +100,36 @@ export function claimCoverage(record: InsuranceRecord, order: InsuranceOrderSour
   // 原案件未另行补录时，仅接受全部受损行已经核准且相同的事故时刻。发现和登记永远不能代替事故。
   const verified = items.filter(item => item.incidentAt && !item.gaps.includes("incident_unverified"));
   const originalAt = verified.length && verified.length === items.length
-    && verified.every(item => stamp(item.incidentAt!) === stamp(verified[0].incidentAt!)) ? verified[0].incidentAt : null;
+    && verified.every(item => insuranceSameTime(item.incidentAt!, verified[0].incidentAt!)) ? verified[0].incidentAt : null;
   const incidentAt = target.timing?.occurredAt ?? originalAt;
-  const at = incidentAt ? stamp(incidentAt) : NaN;
-  if (!Number.isFinite(at) || target.gaps.includes("incident_conflict")) gaps.add("实际事故时点未核清");
+  const at = incidentAt ?? "";
+  if (!Number.isFinite(Date.parse(at)) || target.gaps.includes("incident_conflict")) gaps.add("实际事故时点未核清");
   if (target.gaps.some(gap => ["allocation_unknown", "baseline_missing", "waiver_unverified"].includes(gap)))
     gaps.add("原分配、交付基线或免赔依据未核清");
   let policy: InsurancePolicy | undefined;
   let accepted: InsuranceRecord["requests"][number] | undefined;
   for (const request of record.requests) {
     if (request.status !== "observed" || request.observation?.outcome === "pending") {
-      if (stamp(request.dispatch.plan.effectiveAt) <= at) gaps.add("有影响事故时段的保险申请待核");
+      if (insuranceCompareTime(request.dispatch.plan.effectiveAt, at) <= 0) gaps.add("有影响事故时段的保险申请待核");
       continue;
     }
     const candidate = request.observation?.policy;
     if (request.observation?.outcome !== "accepted" || !candidate) continue;
     // 退保回执可以晚于事故登记，保障仍沿原承保版和实际终止时刻核对。
     if (candidate.cancelledAt) {
-      if (stamp(candidate.cancelledAt) <= at) { policy = undefined; accepted = undefined; }
+      if (insuranceCompareTime(candidate.cancelledAt, at) <= 0) { policy = undefined; accepted = undefined; }
       continue;
     }
-    if (stamp(candidate.effectiveAt) > at) continue;
-    if (stamp(candidate.issuedAt) > at || stamp(request.createdAt) > at) {
+    if (insuranceCompareTime(candidate.effectiveAt, at) > 0) continue;
+    if (insuranceCompareTime(candidate.issuedAt, at) > 0 || insuranceCompareTime(request.createdAt, at) > 0) {
       gaps.add("事故发生后的承保或批改不能追溯使用");
       continue;
     }
     policy = candidate;
     accepted = request;
   }
-  if (!policy || !accepted || !(stamp(policy.coverageFrom) <= at && at < stamp(policy.coverageTo))) gaps.add("事故时段无可核承保原件");
+  if (!policy || !accepted || !(insuranceCompareTime(policy.coverageFrom, at) <= 0
+    && insuranceCompareTime(at, policy.coverageTo) < 0)) gaps.add("事故时段无可核承保原件");
   if (policy && policy.currency !== order.currency) gaps.add("保单与订单币种不同，须核对原合同");
   // 每次核验只为当前原件和当次投保快照建索引，缓存不跨订单、修订或事务复用。
   const current = sourceSnapshot(order), frozen = accepted && sourceSnapshot(accepted.dispatch.source);
@@ -147,8 +148,10 @@ export function claimCoverage(record: InsuranceRecord, order: InsuranceOrderSour
     if (allocations.length !== 1 || !sameObject(allocation, origin) || allocation.quantity !== origin.quantity
       || !item.allocationId || !item.itemGroupId || !item.quantity || !Number.isSafeInteger(item.quantity)
       || item.quantity < 1 || item.quantity > quantity || origin.assetId !== item.assetId || item.itemGroupId !== origin.itemGroupId
-      || !item.incidentNotBefore || !(stamp(item.incidentNotBefore) <= at && at <= stamp(item.discoveredAt))
-      || stamp(origin.pickup.pickedUpAt) > at || origin.returned && stamp(origin.returned.returnedAt) < at) {
+      || !item.incidentNotBefore || !(insuranceCompareTime(item.incidentNotBefore, at) <= 0
+        && insuranceCompareTime(at, item.discoveredAt) <= 0)
+      || insuranceCompareTime(origin.pickup.pickedUpAt, at) > 0
+      || origin.returned && insuranceCompareTime(origin.returned.returnedAt, at) < 0) {
       gaps.add("受损对象与实际持有时段待核");
       continue;
     }
@@ -156,7 +159,7 @@ export function claimCoverage(record: InsuranceRecord, order: InsuranceOrderSour
       && subject.itemGroupId === item.itemGroupId && subject.quantity >= item.quantity!
       && (subject.kind !== "allocation" || subject.assetId === item.assetId)
       && frozen && coversOriginalShare(subject, origin, current, frozen)
-      && stamp(subject.coverageFrom) <= at && at < stamp(subject.coverageTo));
+      && insuranceCompareTime(subject.coverageFrom, at) <= 0 && insuranceCompareTime(at, subject.coverageTo) < 0);
     if (matching?.length !== 1) gaps.add("受损对象缺少唯一的承保标的");
     const reduction = item.interests.find(interest => interest.kind === "liability_reduction");
     losses.push({ source: { inspectionId: item.inspectionId, exceptionIndex: item.exceptionIndex },

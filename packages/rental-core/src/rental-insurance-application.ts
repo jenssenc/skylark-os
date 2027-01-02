@@ -17,10 +17,10 @@ import { INSURANCE_APPLY, INSURANCE_CHANGE, INSURANCE_VIEW, insuranceAvailabilit
 import type { InsuranceCallbackRequest, InsuranceDispatch, InsuranceOrderSource, InsuranceProviderResult, InsuranceQuoteResult, InsuranceScope, RentalInsuranceProvider } from "./rental-insurance-ports";
 import { receiveRentalInsuranceCallback } from "./rental-insurance-callback";
 import { waitForInsuranceProvider } from "./rental-insurance-provider-wait";
-import { assertInsuranceOffer, insuranceSubjects } from "./rental-insurance-policy";
+import { assertInsuranceOffer, insuranceCompareTime, insuranceSameRelated, insuranceSubjects } from "./rental-insurance-policy";
 import { insuranceScope, readInsuranceOrderSource } from "./postgres-rental-insurance-source";
 import { appendInsuranceEvent, insuranceAction, insuranceInconsistent, insuranceKey,
-  insurancePreparedDraft, insuranceQuoteReservation, readRentalInsurance, recordInsuranceObservation, type InsuranceRecord } from "./postgres-rental-insurance";
+  insurancePreparedDraft, insuranceQuoteBasis, insuranceQuoteReservation, readRentalInsurance, recordInsuranceObservation, type InsuranceRecord } from "./postgres-rental-insurance";
 import { requestFingerprint as hash } from "./postgres-idempotency";
 
 type Tx = Prisma.TransactionClient;
@@ -34,6 +34,13 @@ const permission = (plan: InsurancePlan) => plan.action === "apply" ? INSURANCE_
 const quoteAction = "rental.insurance.quote";
 type QuoteInput = Pick<InsuranceDispatch, "binding" | "source" | "related" | "priorPolicy">;
 type QuoteStage = { receipt: InsuranceOperationReceipt } | { basis: QuoteInput; command: InsurancePrepare; requestHash: string };
+// 只选原边界，不重建时刻或改变保险人原文；时钟仍沿各原办理入口。
+const earlierTime = (left: string, right: string) => insuranceCompareTime(left, right) <= 0 ? left : right;
+const laterTime = (left: string, right: string) => insuranceCompareTime(left, right) >= 0 ? left : right;
+const sameQuoteInput = (left: QuoteInput, right: QuoteInput) => {
+  const { related, ...original } = left, { related: currentRelated, ...current } = right;
+  return isDeepStrictEqual(original, current) && insuranceSameRelated(related, currentRelated);
+};
 
 export class RentalInsuranceApplication {
   constructor(private readonly services: Services, private readonly provider?: RentalInsuranceProvider) {}
@@ -139,7 +146,8 @@ export class RentalInsuranceApplication {
     const accepted = record.requests.filter(request => request.observation?.outcome === "accepted").at(-1);
     const coveredVersion = record.policy ? accepted?.dispatch.source.sourceVersion : record.sourceVersion;
     return { orderId: record.orderId, insuranceId: record.id, revision: record.revision, sourceVersion,
-      state: record.state === "insured" && record.policy && Date.parse(record.policy.coverageTo) <= Date.now() ? "expired" : record.state,
+      state: record.state === "insured" && record.policy
+        && insuranceCompareTime(record.policy.coverageTo, new Date().toISOString()) <= 0 ? "expired" : record.state,
       policy: record.policy, draft: record.draft && { plan: record.draft.plan, offer: record.draft.offer, version: record.draft.version },
       requests: record.requests.map(({ dispatch: _dispatch, ...request }) => request),
       sourceChanged: sourceVersion === null || coveredVersion !== sourceVersion };
@@ -147,24 +155,25 @@ export class RentalInsuranceApplication {
 
   private relatedPolicyPeriods(record: InsuranceRecord, plan: InsurancePlan): NonNullable<InsuranceRelated["policyPeriods"]> {
     const periods: NonNullable<InsuranceRelated["policyPeriods"]> = [];
-    const planFrom = Math.max(Date.parse(plan.coverageFrom), Date.parse(plan.effectiveAt)), planTo = Date.parse(plan.coverageTo);
-    let supersededAt = Infinity;
+    const planFrom = laterTime(plan.coverageFrom, plan.effectiveAt), planTo = plan.coverageTo;
+    let supersededAt: string | undefined;
     for (let index = record.requests.length - 1; index >= 0; index--) {
       const request = record.requests[index];
       const policy = request.observation?.outcome === "accepted" ? request.observation.policy : null;
       if (!policy) continue;
       if (policy.cancelledAt) {
         // 退保原件只以实际终止时点截断此前各版，不能把退保时的标的倒填为更早保障。
-        supersededAt = Math.min(supersededAt, Date.parse(policy.cancelledAt));
+        supersededAt = supersededAt === undefined ? policy.cancelledAt : earlierTime(supersededAt, policy.cancelledAt);
         continue;
       }
-      const effectiveAt = Date.parse(policy.effectiveAt);
-      const startsAt = Math.max(effectiveAt, Date.parse(policy.coverageFrom));
-      const endsAt = Math.min(supersededAt, Date.parse(policy.coverageTo));
+      const effectiveAt = policy.effectiveAt;
+      const startsAt = laterTime(effectiveAt, policy.coverageFrom);
+      const endsAt = supersededAt === undefined ? policy.coverageTo : earlierTime(supersededAt, policy.coverageTo);
       // 后一原版即使提前生效，也不能让被替代的未来旧版再次恢复保障。
-      supersededAt = Math.min(supersededAt, effectiveAt);
-      if (startsAt >= endsAt || planFrom >= endsAt || startsAt >= planTo) continue;
-      periods.push({ coverageFrom: new Date(startsAt).toISOString(), coverageTo: new Date(endsAt).toISOString(),
+      supersededAt = supersededAt === undefined ? effectiveAt : earlierTime(supersededAt, effectiveAt);
+      if (insuranceCompareTime(startsAt, endsAt) >= 0 || insuranceCompareTime(planFrom, endsAt) >= 0
+        || insuranceCompareTime(startsAt, planTo) >= 0) continue;
+      periods.push({ coverageFrom: startsAt, coverageTo: endsAt,
         policy, coordination: request.dispatch.plan.coordination });
     }
     return periods.reverse();
@@ -185,14 +194,15 @@ export class RentalInsuranceApplication {
       if (!record) throw insuranceInconsistent();
       const request = pending(record);
       const policyPeriods = this.relatedPolicyPeriods(record, plan);
-      const coverages = policyPeriods.map(period => ({ from: Date.parse(period.coverageFrom), to: Date.parse(period.coverageTo),
+      const coverages = policyPeriods.map(period => ({ from: period.coverageFrom, to: period.coverageTo,
         subjects: period.policy.subjects, coordination: period.coordination }));
       // 待核申请另占预期范围，不能替代仍然有效的已承保区间。
-      if (request) coverages.push({ from: Math.max(Date.parse(request.offer.coverageFrom), Date.parse(request.dispatch.plan.effectiveAt)),
-        to: Date.parse(request.offer.coverageTo), subjects: request.offer.subjects, coordination: request.dispatch.plan.coordination });
-      const planFrom = Math.max(Date.parse(plan.coverageFrom), Date.parse(plan.effectiveAt)), planTo = Date.parse(plan.coverageTo);
+      if (request) coverages.push({ from: laterTime(request.offer.coverageFrom, request.dispatch.plan.effectiveAt),
+        to: request.offer.coverageTo, subjects: request.offer.subjects, coordination: request.dispatch.plan.coordination });
+      const planFrom = laterTime(plan.coverageFrom, plan.effectiveAt), planTo = plan.coverageTo;
       const overlapping = coverages.filter(coverage => coverage.subjects.some(existing =>
-        Math.max(planFrom, coverage.from, Date.parse(existing.coverageFrom)) < Math.min(planTo, coverage.to, Date.parse(existing.coverageTo))
+        insuranceCompareTime(laterTime(laterTime(planFrom, coverage.from), existing.coverageFrom),
+          earlierTime(earlierTime(planTo, coverage.to), existing.coverageTo)) < 0
         && selected.some(subject => {
           // 同一实物再次配入会产生新分配，原保单仍按冻结的实物和保障时段核重叠。
           const sameAsset = existing.assetId !== null && existing.assetId === subject.assetId;
@@ -252,7 +262,10 @@ export class RentalInsuranceApplication {
     // 明确不可用时尚未登记新询价，或仅取得原报价，准备拒绝沿原命令收据保存。
     if (available.status !== "available") return available.reason;
     const related = await this.related(tx, actor, insuranceId, command.plan, source, record?.policy ?? null);
-    return { binding: available.binding, source, related, priorPolicy: record?.policy ?? null };
+    const basis = { binding: available.binding, source, related, priorPolicy: record?.policy ?? null };
+    // 外询前按原合同核可冻结性，不能先持久化一个之后无法沿原号读取的关联期间。
+    if (!insuranceQuoteBasis.safeParse(basis).success) return "关联保障时段或冻结依据无法按原合同核对，请保留原申请";
+    return basis;
   }
 
   /** 原订单锁串行化询价登记；失联的同一申请不能借新操作号或另一经办人再次询价。 */
@@ -330,11 +343,18 @@ export class RentalInsuranceApplication {
           };
           if (typeof basis === "string") return reject(basis);
           const reservation = insuranceQuoteReservation.safeParse(issued?.response).data;
-          const expected = reservation ? { basisHash: hash(basis), basis, command, insuranceId, recordedBy: actor.userId }
-            : { basisHash: hash(basis) };
-          if (!answer || !issued || !isDeepStrictEqual(issued.response, expected))
+          if (!answer || !issued) return reject("询价期间原保单、保险配置或关联保障已变化，原报价不可采用");
+          let quoted = basis;
+          if (reservation) {
+            const { basis: frozen, basisHash, ...identity } = reservation;
+            if (!isDeepStrictEqual(issued.response, reservation) || basisHash !== hash(frozen)
+              || !isDeepStrictEqual(identity, { command, insuranceId, recordedBy: actor.userId }) || !sameQuoteInput(frozen, basis))
+              return reject("询价期间原保单、保险配置或关联保障已变化，原报价不可采用");
+            // 当前期间只参与重核，实际继续保险人已询的原正文，不能重算旧摘要。
+            quoted = frozen;
+          } else if (!isDeepStrictEqual(issued.response, { basisHash: hash(basis) }))
             return reject("询价期间原保单、保险配置或关联保障已变化，原报价不可采用");
-          const { source, binding, related, priorPolicy } = basis, { offer } = answer;
+          const { source, binding, related, priorPolicy } = quoted, { offer } = answer;
           try { assertInsuranceOffer(offer, source, command.plan, priorPolicy, new Date()); }
           catch (error) {
             if (!(error instanceof ConflictException)) throw error;
@@ -450,7 +470,7 @@ export class RentalInsuranceApplication {
             const source = await readInsuranceOrderSource(tx, actor);
             if (source.sourceVersion !== command.sourceVersion || draft.source.sourceVersion !== source.sourceVersion)
               return reject("确认后原订单或标的已变化，请重新准备");
-            if (hash(await this.related(tx, actor, insuranceId, draft.plan, source, record.policy)) !== hash(draft.related))
+            if (!insuranceSameRelated(await this.related(tx, actor, insuranceId, draft.plan, source, record.policy), draft.related))
               return reject("确认后原关联保障已变化，请重新准备");
             const available = await this.available(tx, actor, draft.binding);
             if (available.status !== "available") return reject(available.reason);
@@ -489,7 +509,7 @@ export class RentalInsuranceApplication {
       const source = await readInsuranceOrderSource(tx, actor), available = await this.available(tx, actor, request.binding);
       if (source.sourceVersion !== request.source.sourceVersion || available.status !== "available")
         throw new ConflictException("派发前原投保对象或配置已变化，请核对原申请");
-      if (hash(await this.related(tx, actor, insuranceId, request.plan, source, request.priorPolicy)) !== hash(request.related))
+      if (!insuranceSameRelated(await this.related(tx, actor, insuranceId, request.plan, source, request.priorPolicy), request.related))
         throw new ConflictException("派发前原关联保障已变化，请核对原申请");
       // 提交意图与本次派发之间会释放订单锁。再次等待后不能把过期报价或已过的拟生效时点外发。
       // 意图已有原收据，拒绝派发也不撤销它，更不能据此另起申请或补买过去的保障。

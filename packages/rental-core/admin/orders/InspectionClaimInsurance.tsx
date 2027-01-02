@@ -3,10 +3,12 @@ import { useEffect, useMemo, useState } from "react";
 import { useLocale } from "@rental-os/platform-admin/locale";
 import { UnsavedChangesGuard } from "@rental-os/platform-admin/core";
 import { ActionButton, Alert, App, Button, Checkbox, Form, Input, ListSection, RecordDetailStack, RecordDisclosure, RecordFacts, SaveButton, Table, useCompactList } from "@rental-os/platform-admin/ui";
+import { insuranceCompareTime, insuranceTime } from "@rental-os/rental-core";
 import type { RentalInsuranceView } from "@rental-os/rental-core/clients/staff";
 import { rentalOrderSessionIdentity, useRentalOrderContext } from "./page-context";
 import { useOrderEditor } from "./useOrderEditor";
 import { InsuranceCoverageFacts } from "./InspectionClaimInsuranceFacts";
+import { insuranceCaseTime } from "./InsuranceClaimCaseFacts";
 import { InspectionClaimInsuranceEditor } from "./InspectionClaimInsuranceEditor";
 import { useInspectionClaimInsurance, type InsuranceProps, type InsuranceWork } from "./useInspectionClaimInsurance";
 import { insuranceActions, insuranceRequests, insuranceStates, useInsuranceText } from "./inspection-claim-insurance-messages";
@@ -70,12 +72,17 @@ function InsurancePanel(props: InsuranceProps) {
 function InsuranceDetails({ value, work }: { value: RentalInsuranceView; work: InsuranceWork }) {
   const { t } = useInsuranceText(), { locale } = useLocale();
   const [clock, setClock] = useState(Date.now());
+  const expiresAt = value.draft?.offer.expiresAt;
+  const expiry = insuranceTime.safeParse(expiresAt);
+  const expiryComparison = expiry.success ? insuranceCompareTime(new Date().toISOString(), expiry.data) : NaN;
   useEffect(() => {
-    const expiry = value.draft && Date.parse(value.draft.offer.expiresAt);
-    if (!expiry || expiry <= Date.now()) return;
-    const timer = window.setTimeout(() => setClock(Date.now()), Math.min(2147483647, expiry - Date.now() + 1));
+    const deadline = insuranceTime.safeParse(expiresAt), now = new Date();
+    if (!deadline.success || !(insuranceCompareTime(now.toISOString(), deadline.data) < 0)) return;
+    // 毫秒差仅用于唤醒界面，能否办理始终沿正式比较保留原时刻精度。
+    const delay = Math.min(2147483647, Math.max(1, new Date(deadline.data).getTime() - now.getTime() + 1));
+    const timer = window.setTimeout(() => setClock(Date.now()), delay);
     return () => window.clearTimeout(timer);
-  }, [value, clock]);
+  }, [expiresAt, clock]);
   const pending = value.requests.some(row => row.status === "dispatching" || row.status === "unknown" || row.observation?.outcome === "pending");
   const canPrepare = !pending && (!value.requests.length && !value.policy && work.context.session.hasPermission("rental-core:insurance:apply")
     || value.state === "insured" && !!value.policy && work.context.session.hasPermission("rental-core:insurance:change"));
@@ -94,7 +101,8 @@ function InsuranceDetails({ value, work }: { value: RentalInsuranceView; work: I
         { key: "prior", label: t("在先保障原记录"), value: value.draft.plan.coordination.precedingInsuranceIds.join(" · ") || "—", wide: true },
         { key: "consent", label: t("本人同意及保险告知依据"), value: value.draft.plan.consentReference, wide: true }
       ]} />
-      {Date.parse(value.draft.offer.expiresAt) <= Date.now() ? <Alert type="warning" title={t("原报价已过期，请重新准备；原申请未知时继续查原号。")} />
+      {!Number.isFinite(expiryComparison) ? <Alert type="warning" title={t("原报价有效期依据待核，请重新读取。原申请未知时继续查原号。")} />
+        : expiryComparison >= 0 ? <Alert type="warning" title={t("原报价已过期，请重新准备；原申请未知时继续查原号。")} />
         : !value.sourceChanged && !pending && <InsuranceSubmission value={value} work={work} />}
     </>}
     {canPrepare && <ActionButton label={t("重新准备原申请")} disabled={work.busy || !work.canWrite}
@@ -106,8 +114,8 @@ function InsuranceDetails({ value, work }: { value: RentalInsuranceView; work: I
         ...(row.observation ? [
           { key: "application", label: t("保险人原申请号"), value: row.observation.externalApplicationId, wide: true },
           { key: "event", label: t("原回执编号"), value: row.observation.eventId }, { key: "sequence", label: t("保险人原序号"), value: row.observation.sequence },
-          { key: "occurred", label: t("原回执发生时间（UTC）"), value: row.observation.occurredAt },
-          { key: "observed", label: t("原回执观察时间（UTC）"), value: row.observation.observedAt },
+          { key: "occurred", label: t("原回执发生时间（UTC）"), value: insuranceCaseTime(row.observation.occurredAt) ?? t("待核实") },
+          { key: "observed", label: t("原回执观察时间（UTC）"), value: insuranceCaseTime(row.observation.observedAt) ?? t("待核实") },
           { key: "outcome", label: t("保险人原结果"), value: t(row.observation.outcome === "pending" ? "保险人仍在处理" : row.observation.outcome === "accepted" ? "保险人已接受原申请" : "保险人已拒绝") },
           { key: "reason", label: t("原依据"), value: row.observation.reason + " · " + row.observation.evidenceReference, wide: true }
         ] : [])
@@ -132,7 +140,8 @@ function InsuranceSubmission({ value, work }: { value: RentalInsuranceView; work
   const editor = useOrderEditor({ form, identity: JSON.stringify([value.insuranceId, value.revision, value.draft?.version]), disabled: !can || !work.canWrite || work.busy,
     onError: error => message.error(error instanceof Error ? error.message : t("请核对办理内容")), onSave: async fields => {
       work.assertView(value);
-      if (!value.sourceVersion || !value.draft || fields.confirmed !== true || Date.parse(value.draft.offer.expiresAt) <= Date.now())
+      if (!value.sourceVersion || !value.draft || fields.confirmed !== true || !insuranceTime.safeParse(value.draft.offer.expiresAt).success
+        || !(insuranceCompareTime(new Date().toISOString(), value.draft.offer.expiresAt) < 0))
         throw new Error(t("保险办理权限或原修订已变化。"));
       await work.execute({ action: "submit", insuranceId: value.insuranceId, view: value, data: {
         operationId: crypto.randomUUID(), expectedRevision: value.revision, sourceVersion: value.sourceVersion,

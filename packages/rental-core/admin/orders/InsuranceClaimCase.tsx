@@ -10,7 +10,7 @@ import { InsuranceClaimCaseEditor, type InsuranceCaseEdit } from "./InsuranceCla
 import { InsuranceClaimCaseFacts, InsuranceClaimPaymentFacts, insuranceCaseTime } from "./InsuranceClaimCaseFacts";
 import { InsuranceClaimFundSources } from "./InsuranceClaimFundSources";
 import { InsuranceFundEditor, InsuranceFundLookup, type FundEdit } from "./InsuranceFundEditor";
-import { insuranceCaseActions, useInsuranceClaimCaseText } from "./insurance-claim-case-messages";
+import { insuranceCaseActions, insuranceClaimFundReasons, useInsuranceClaimCaseText } from "./insurance-claim-case-messages";
 import { rentalOrderSessionIdentity, useRentalOrderContext } from "./page-context";
 import { useInsuranceClaimCase, type InsuranceClaimCaseProps } from "./useInsuranceClaimCase";
 
@@ -119,7 +119,8 @@ function CasePanel(props: InsuranceClaimCaseProps) {
           {view.payments.map(payment => <RecordDisclosure key={JSON.stringify([payment.requestId, payment.transactionId])}
             title={payment.transactionId}>
             <InsuranceClaimPaymentFacts row={payment} />
-            {payment.conflict && <Alert type="warning" title={t("原交易归属或累计追回金额冲突。保留核款历史，暂停核款和分款。")} />}
+            {payment.conflict && <Alert type="warning" title={insuranceClaimFundReasons(t, ["insurance_transaction_conflict"])}
+              description={t("历史核款记录保留，当前可用净额待核。暂停核款和分款，请沿最新原件核对。")} />}
             {!payment.conflict && payment.verifiedAt === null && work.allowed("verify_payment", view) && !work.canVerifyPayment(view, payment)
               && <Alert type="warning" title={t("请先核实对应原到账，再核对该笔追回。")} />}
             {!payment.conflict && payment.verifiedAt === null && work.allowed("verify_payment", view) && <Button

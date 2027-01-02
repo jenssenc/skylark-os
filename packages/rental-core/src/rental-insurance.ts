@@ -4,6 +4,22 @@ import { assetProfileId as id, ASSET_PROFILE_OPERATION_PATTERN } from "./asset-o
 import { RENTAL_CURRENCY_CODES, type RentalCurrency } from "./contracts";
 import { roundMoney } from "./money";
 
+/** 比较原 ISO 时刻，保留 UTC 偏移和毫秒以下精度；不读取当前时钟、不改冻结原文或摘要。 */
+export function insuranceCompareTime(left: string, right: string) {
+  const difference = Date.parse(left) - Date.parse(right);
+  if (!Number.isFinite(difference)) return NaN;
+  if (difference !== 0) return Math.sign(difference);
+  const remainder = (value: string) => (/\.(\d+)(?:Z|[+-]\d{2}:?\d{2})$/u.exec(value)?.[1] ?? "")
+    .slice(3).replace(/0+$/u, "");
+  const a = remainder(left), b = remainder(right), precision = Math.max(a.length, b.length);
+  const first = a.padEnd(precision, "0"), second = b.padEnd(precision, "0");
+  return first === second ? 0 : first < second ? -1 : 1;
+}
+
+export function insuranceSameTime(left: string, right: string) {
+  return insuranceCompareTime(left, right) === 0;
+}
+
 export const INSURANCE_VIEW = "rental-core:insurance:view";
 export const INSURANCE_APPLY = "rental-core:insurance:apply";
 export const INSURANCE_CHANGE = "rental-core:insurance:change";
@@ -65,7 +81,7 @@ export const insuranceRelated = z.object({ insuranceId: z.string().uuid(), revis
   state: z.enum(INSURANCE_STATES), policy: insurancePolicy.nullable(), pendingOffer: insuranceOffer.nullable(),
   coordination: insurancePlan.shape.coordination, pendingCoordination: insurancePlan.shape.coordination.optional(),
   policyPeriods: z.array(z.object({ coverageFrom: insuranceTime, coverageTo: insuranceTime, policy: insurancePolicy,
-    coordination: insurancePlan.shape.coordination }).strict().refine(value => Date.parse(value.coverageFrom) < Date.parse(value.coverageTo)))
+    coordination: insurancePlan.shape.coordination }).strict().refine(value => insuranceCompareTime(value.coverageFrom, value.coverageTo) < 0))
     .max(2000).optional() }).strict();
 export type InsuranceRelated = z.infer<typeof insuranceRelated>;
 /** sequence 沿同一 externalApplicationId 的保险人有序原版，批改和退保换 requestId 后仍继续原序。

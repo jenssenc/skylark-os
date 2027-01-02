@@ -3,6 +3,7 @@ import { ConflictException } from "@nestjs/common";
 import { z } from "zod";
 import { claimFundLink, claimFundReference, type InsuranceClaimCustomerFunds, type InsuranceClaimFundLine } from "./insurance-claim";
 import { insuranceHash, insuranceTime } from "./rental-insurance";
+import { insuranceCompareTime } from "./rental-insurance-policy";
 import { paymentIdentity } from "./insurance-claim-evidence";
 import { claimPaymentEvidence, type ClaimIdentity, type ClaimLedger } from "./postgres-insurance-claims";
 import { requestFingerprint as hash } from "./postgres-idempotency";
@@ -77,6 +78,6 @@ function checkedSource(line: InsuranceClaimFundLine, source: ClaimFundSource): C
   if (source.amount !== line.amount || source.currency !== line.currency || source.occurredAt !== line.occurredAt
     || source.beneficiary !== line.beneficiary || source.direction !== line.direction || source.instrument !== line.instrument
     || (source.direction === "refund" || source.direction === "recovery") !== (source.original !== null)
-    || source.original && Date.parse(source.original.occurredAt) > Date.parse(source.occurredAt)) throw invalid();
+    || source.original && !(insuranceCompareTime(source.original.occurredAt, source.occurredAt) <= 0)) throw invalid();
   return claimFundSource.parse(source);
 }

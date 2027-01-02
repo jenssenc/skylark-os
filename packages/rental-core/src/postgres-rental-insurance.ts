@@ -8,7 +8,7 @@ import { insuranceBinding, insuranceHash, insuranceObservation, insuranceOffer, 
 import type { InsuranceDispatch, InsuranceScope } from "./rental-insurance-ports";
 import { insuranceOrderSource, insuranceScope } from "./postgres-rental-insurance-source";
 import { requestFingerprint as hash } from "./postgres-idempotency";
-import { insuranceSameCoveredSubject, insuranceSameProduct, insuranceSameTime } from "./rental-insurance-policy";
+import { insuranceCompareTime, insuranceSameCoveredSubject, insuranceSameProduct, insuranceSameTime } from "./rental-insurance-policy";
 
 export const insuranceAction = "rental.insurance.command";
 export const insuranceKey = (userId: string, operationId: string) => hash([userId, operationId]);
@@ -198,7 +198,15 @@ export async function recordInsuranceObservation(tx: Prisma.TransactionClient, s
     if (!last) throw insuranceInconsistent();
     return { ...reference, status: "superseded", revision: record.revision, recordedAt: last.recordedAt.toISOString() };
   }
-  assertInsuranceObservation(request, observation, undefined, precedingSequence);
+  // 新观察按原精度核时序；重复和已存事件沿原回执读取，不改写历史正文或摘要。
+  const recordedAt = new Date().toISOString(), policy = observation.policy;
+  assertInsuranceObservation(request, observation, recordedAt, precedingSequence);
+  if (insuranceCompareTime(observation.occurredAt, observation.observedAt) > 0
+    || insuranceCompareTime(observation.occurredAt, request.createdAt) < 0
+    || insuranceCompareTime(observation.observedAt, recordedAt) > 0
+    || policy && (insuranceCompareTime(policy.issuedAt, observation.observedAt) > 0
+      || policy.cancelledAt !== null && (insuranceCompareTime(policy.cancelledAt, request.dispatch.plan.effectiveAt) < 0
+        || insuranceCompareTime(policy.cancelledAt, observation.occurredAt) > 0))) throw insuranceInconsistent();
   const appended = await appendInsuranceEvent(tx, scope, record.id, actorId, record, { kind: "observation", requestId, observation });
   return { ...reference, status: "recorded", revision: appended.revision, recordedAt: appended.recordedAt };
 }

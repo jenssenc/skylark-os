@@ -6,6 +6,7 @@ import type { ClaimProviderEvidence, InsuranceClaimPayment } from "./insurance-c
 import type { InsuranceClaimRequest } from "./insurance-claim-ports";
 import type { InsuranceBinding, InsurancePolicy } from "./rental-insurance";
 import type { InsuranceRecord } from "./postgres-rental-insurance";
+import { insuranceCompareTime } from "./rental-insurance-policy";
 
 export const claimMismatch = () => new ConflictException("原报案、承保版本或赔款依据不一致，须核对原申请");
 const same = (a: unknown, b: unknown) => hash(a) === hash(b);
@@ -19,48 +20,52 @@ export const eventIdentity = (request: InsuranceClaimRequest, eventId: string) =
 export type ClaimLimitBasis = { binding: InsuranceBinding; policy: InsurancePolicy; incidentAt: string };
 
 export function claimPolicyCoversIncident({ policy, incidentAt }: ClaimLimitBasis) {
-  const at = Date.parse(incidentAt);
-  return Number.isFinite(at) && Date.parse(policy.issuedAt) <= at && Date.parse(policy.effectiveAt) <= at
-    && Date.parse(policy.coverageFrom) <= at && at < Date.parse(policy.coverageTo)
-    && (policy.cancelledAt === null || at < Date.parse(policy.cancelledAt));
+  return insuranceCompareTime(policy.issuedAt, incidentAt) <= 0 && insuranceCompareTime(policy.effectiveAt, incidentAt) <= 0
+    && insuranceCompareTime(policy.coverageFrom, incidentAt) <= 0 && insuranceCompareTime(incidentAt, policy.coverageTo) < 0
+    && (policy.cancelledAt === null || insuranceCompareTime(incidentAt, policy.cancelledAt) < 0);
 }
 
 /** 保额变化只沿同一原申请的已承保批改链取证，事故后的批改不能倒填到原事故。 */
 export function claimPolicyVersionAtIncident(record: InsuranceRecord, basis: ClaimLimitBasis) {
   if (!claimPolicyCoversIncident(basis)) return false;
-  const at = Date.parse(basis.incidentAt);
+  const at = basis.incidentAt;
   let applicable: InsurancePolicy | null = null;
   for (const request of record.requests) {
     if (request.status !== "observed" || request.observation?.outcome === "pending") {
-      if (Date.parse(request.dispatch.plan.effectiveAt) <= at) return false;
+      if (insuranceCompareTime(request.dispatch.plan.effectiveAt, at) <= 0) return false;
       continue;
     }
     const policy = request.observation?.policy;
     if (request.observation?.outcome !== "accepted" || !policy) continue;
     if (policy.cancelledAt !== null) {
-      if (Date.parse(policy.cancelledAt) <= at) applicable = null;
+      if (insuranceCompareTime(policy.cancelledAt, at) <= 0) applicable = null;
       continue;
     }
-    if (Date.parse(policy.effectiveAt) > at) continue;
-    if (Date.parse(policy.issuedAt) > at || Date.parse(request.createdAt) > at
+    if (insuranceCompareTime(policy.effectiveAt, at) > 0) continue;
+    if (insuranceCompareTime(policy.issuedAt, at) > 0 || insuranceCompareTime(request.createdAt, at) > 0
       || !same(request.binding, basis.binding)) return false;
     applicable = policy;
   }
   return applicable !== null && same(applicable, basis.policy);
 }
 
+/** 旧账按登记时的毫秒规则复核原件。新回执沿供应商原精度校验，不能把先追回后到账视为同时发生。 */
 export function checkClaimEvidence(request: InsuranceClaimRequest, policy: InsurancePolicy,
   evidence: ClaimProviderEvidence, previous: ClaimProviderEvidence | undefined, sentAt: string, recordedAt = Date.now(),
-  knownPayments: ReadonlyMap<string, InsuranceClaimPayment> = new Map(), keepConflictingAmounts = false) {
+  knownPayments: ReadonlyMap<string, InsuranceClaimPayment> = new Map(), keepConflictingAmounts = false,
+  timing: "incoming" | "recorded" = "incoming") {
+  const ordered = timing === "incoming"
+    ? (first: string, second: string) => insuranceCompareTime(first, second) <= 0
+    : (first: string, second: string) => Date.parse(first) <= Date.parse(second);
   if (request.requestId !== evidence.requestId || request.requestHash !== evidence.requestHash
     || !same(request.binding, evidence.binding) || request.policyNo !== evidence.policyNo
     || request.policyVersion !== evidence.policyVersion || request.limitId !== evidence.limitId
     || request.currency !== evidence.currency || request.externalClaimId && request.externalClaimId !== evidence.externalClaimId
-    || Date.parse(evidence.observedAt) < Date.parse(evidence.occurredAt)
-    || Date.parse(evidence.occurredAt) < Date.parse(sentAt) || Date.parse(evidence.observedAt) > recordedAt
+    || !ordered(evidence.occurredAt, evidence.observedAt) || !ordered(sentAt, evidence.occurredAt)
+    || !Number.isFinite(recordedAt) || !ordered(evidence.observedAt, new Date(recordedAt).toISOString())
     || (evidence.state === "materials_requested") !== !!evidence.requirementId) throw claimMismatch();
   if (previous && (previous.externalClaimId !== evidence.externalClaimId || previous.sequence >= evidence.sequence
-    || Date.parse(previous.occurredAt) > Date.parse(evidence.occurredAt)
+    || !ordered(previous.occurredAt, evidence.occurredAt)
     || previous.requestId === request.requestId && previous.state !== "reported" && evidence.state === "reported")) throw claimMismatch();
   const accepted = evidence.state === "partial" || evidence.state === "approved";
   if (accepted && !evidence.approved || evidence.state === "denied" && evidence.approved !== 0
@@ -80,8 +85,7 @@ export function checkClaimEvidence(request: InsuranceClaimRequest, policy: Insur
   const previousPayments = new Map(previous?.payments.map(payment => [payment.transactionId, payment]));
   for (const payment of evidence.payments) {
     if (payments.has(payment.transactionId) || payment.currency !== request.currency
-      || Date.parse(payment.occurredAt) < Date.parse(request.incidentAt)
-      || Date.parse(payment.occurredAt) > Date.parse(evidence.observedAt)
+      || !ordered(request.incidentAt, payment.occurredAt) || !ordered(payment.occurredAt, evidence.observedAt)
       || (payment.direction === "recovery") !== (payment.originalTransactionId !== null)) throw claimMismatch();
     const known = knownPayments.get(payment.transactionId) ?? previousPayments.get(payment.transactionId);
     // 原款及其追回沿首次受信原件的受益方，后续批改只约束新增付款。
@@ -102,7 +106,7 @@ export function checkClaimEvidence(request: InsuranceClaimRequest, policy: Insur
     const original = payments.get(row.originalTransactionId!) ?? knownPayments.get(row.originalTransactionId!);
     if (!original || original.direction !== "payment" || original.recipientId !== row.recipientId
       || original.currency !== row.currency || original.beneficiary !== row.beneficiary
-      || Date.parse(original.occurredAt) > Date.parse(row.occurredAt)) throw claimMismatch();
+      || !ordered(original.occurredAt, row.occurredAt)) throw claimMismatch();
     const amount = sumMoney([recovered.get(original.transactionId) ?? 0, row.amount]);
     // 新观察保留受信但超额的追回原件，由原账冲突投影阻止核款和释放额度。
     if (amount > original.amount && !keepConflictingAmounts) throw claimMismatch();
