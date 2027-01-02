@@ -23,7 +23,26 @@ const invalid = () => new ConflictException("原分款、损失版本或逐笔�
 const allocatedMoney = (line: InsuranceClaimFundLine) => line.verified && line.gaps.every(gap =>
   gap === "compensation_contract_unverified" || gap === "fund_loss_allocation_unverified");
 
-function originalLines(detail: InsuranceClaimDetail | null, customer: Funds["customerFunds"]) {
+/** 未分款为订单资金的派生提示。只在同次获权投影覆盖每笔可关联原款后移除，原资金版本保持原样。 */
+export function reconciledCustomerFundGaps(customer: Funds["customerFunds"], lines: readonly InsuranceClaimFundLine[],
+  complete: boolean, gaps: readonly string[]) {
+  const pending = "order_funds_not_allocated_to_loss";
+  const events = customer?.events.filter(event => event.amount > 0 && (event.action === "capture"
+    || event.instrument === "rental" && ["initiate", "append", "refund"].includes(event.action))) ?? [];
+  const byEvent = new Map(lines.flatMap(line => line.reference.kind === "customer_funding_event" ? [[line.reference.eventId, line] as const] : []));
+  const resolved = complete && customer !== null && customer.pending.length === 0 && events.length > 0
+    && customer.gaps.every(gap => gap === pending) && events.every(event => {
+      const line = byEvent.get(event.id);
+      return line?.reference.kind === "customer_funding_event" && line.reference.version === hash(event)
+        && line.verified && !line.gaps.length && line.currency === event.currency && line.amount === event.amount
+        && line.unrelatedAmount !== null && line.unassignedAmount === 0
+        && sumMoney([line.unrelatedAmount, ...line.allocations.map(part => part.amount)]) === event.amount;
+    });
+  return { customerFunds: resolved ? { ...customer, gaps: customer.gaps.filter(gap => gap !== pending) } : customer,
+    gaps: unique(gaps.filter(gap => gap !== pending || !resolved)) };
+}
+
+function originalLines(detail: Pick<InsuranceClaimDetail, "insuranceId" | "payments"> | null, customer: Funds["customerFunds"]) {
   const lines: InsuranceClaimFundLine[] = detail ? detail.payments.map(payment => ({
     reference: { kind: "insurance_transaction", insuranceId: detail.insuranceId, transactionId: payment.transactionId,
       version: payment.transactionVersion }, amount: payment.amount, currency: payment.currency, occurredAt: payment.occurredAt,
@@ -272,6 +291,80 @@ export function projectInsuranceClaimFunds(detail: InsuranceClaimDetail, ledger:
       beneficiary: payment.beneficiary, verified: line.verified, amountScope: "insurance_case", gaps: line.gaps };
   });
   return { ...result, transactions };
+}
+
+/** 同案其他获权账源使用同一逐笔核验，原款和申请仍归对应保险或普通案件账。 */
+export function projectClaimFundScope(scope: Scope, sourceVersion: string, ledger: ClaimLedger | null,
+  payments: InsuranceClaimDetail["payments"], items: readonly InspectionClaimItem[], funds: Funds, links: FundLinks) {
+  const insurance = scope.insuranceId ? { insuranceId: scope.insuranceId, payments } : null;
+  return projectFunds(scope, sourceVersion, ledger, items, funds, links, originalLines(insurance, funds.customerFunds));
+}
+
+export interface ClaimFundReconciliationSource {
+  scope: Scope;
+  projection: ReturnType<typeof projectFunds>;
+}
+
+function originalFundIdentity(line: InsuranceClaimFundLine) {
+  return { reference: line.reference, amount: line.amount, currency: line.currency, occurredAt: line.occurredAt,
+    instrument: line.instrument, direction: line.direction, beneficiary: line.beneficiary, original: line.original };
+}
+
+/** 同一原客户交易只列一次，各原账的明确份额分别保留。缺少某账或原件冲突时不推定总实得。 */
+export function reconcileClaimFundScopes(items: readonly InspectionClaimItem[], funds: Funds,
+  sources: readonly ClaimFundReconciliationSource[], complete: boolean) {
+  const lines = new Map<string, { line: InsuranceClaimFundLine; assigned: boolean }>();
+  const seen = new Set<string>(), gaps: string[] = [];
+  const ordered = [...sources].sort((a, b) => JSON.stringify(a.scope).localeCompare(JSON.stringify(b.scope)));
+  for (const { scope, projection } of ordered) {
+    const scopeKey = JSON.stringify([scope.orderId, scope.caseId, scope.insuranceId ?? null]);
+    if (seen.has(scopeKey)) throw invalid();
+    seen.add(scopeKey);
+    if (!projection.linkSourceVersion || projection.correctionRequired) complete = false;
+    if (projection.gaps.includes("fund_link_source_changed")) complete = false;
+    gaps.push(...projection.gaps.filter(gap => gap === "fund_links_unverified"
+      || gap === "fund_links_require_correction" || gap === "fund_link_source_changed"));
+    for (const original of projection.allocations) {
+      const key = fundKey(original.reference), entry = lines.get(key);
+      if (entry && hash(originalFundIdentity(entry.line)) !== hash(originalFundIdentity(original))) throw invalid();
+      const combined = entry ?? { line: { ...structuredClone(original), allocations: [], gaps: [] }, assigned: false };
+      combined.line.verified &&= original.verified;
+      combined.assigned ||= original.unrelatedAmount !== null;
+      // 空账也会看见整单退款。其尚未分款的关系缺口不应覆盖另一原账已核的退款份额。
+      const linked = original.allocations.length > 0 || original.unrelatedAmount !== null;
+      combined.line.gaps.push(...original.gaps.filter(gap => gap !== "fund_loss_allocation_unverified"
+        && gap !== "compensation_contract_unverified" && (linked || gap !== "original_fund_allocation_unverified"
+          && gap !== "original_fund_allocation_overdrawn")));
+      combined.line.allocations.push(...original.allocations.map(allocation => ({ ...structuredClone(allocation),
+        recordedIn: { caseId: scope.caseId, insuranceId: scope.insuranceId ?? null } })));
+      lines.set(key, combined);
+    }
+  }
+  const allocations = [...lines.values()].map(({ line, assigned }) => {
+    const amount = sumMoney(line.allocations.map(allocation => allocation.amount));
+    if (amount > line.amount) line.gaps.push("fund_link_allocation_overdrawn");
+    line.unrelatedAmount = assigned && amount <= line.amount ? sumMoney([line.amount, -amount]) : null;
+    line.unassignedAmount = assigned && amount <= line.amount ? 0 : Math.max(0, sumMoney([line.amount, -amount]));
+    return line;
+  }).sort((a, b) => fundKey(a.reference).localeCompare(fundKey(b.reference)));
+  // 各账原已核退款关系仍须在合并后的原款及用途上守恒，不能以另一个账的份额补缺。
+  applyOrigins(allocations, null, new Map(items.map(item => [lossKey(item), item])));
+  for (const line of allocations) {
+    if (line.unassignedAmount) line.gaps.push("fund_loss_allocation_unverified");
+    if (line.allocations.some(allocation => allocation.purpose === null)) line.gaps.push("compensation_contract_unverified");
+    line.gaps = unique(line.gaps);
+  }
+  const losses = items.map(item => {
+    const result = lossFunds(item, allocations, funds);
+    if (complete) return result;
+    return { ...result, insurance: { tenant: null, order_customer: null, repairer: null }, customer: null,
+      tenantCompensation: null, compensationExcess: null,
+      gaps: unique([...result.gaps.filter(gap => gap !== "duplicate_compensation"), "case_fund_sources_unverified"]) };
+  }).sort((a, b) => lossKey(a.source).localeCompare(lossKey(b.source)));
+  if (!complete) gaps.push("case_fund_sources_unverified");
+  return { allocations, losses, complete,
+    gaps: unique([...gaps, ...allocations.flatMap(line => line.gaps), ...losses.flatMap(loss => loss.gaps)]),
+    sourceVersion: hash([ordered.map(source => [source.scope, source.projection.sourceVersion]), complete, allocations, losses]) };
 }
 
 /** 普通案件只接客户原款和明确合作责任。保险原申请的唯一对象推定仅供保险入口使用。 */

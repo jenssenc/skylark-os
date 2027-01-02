@@ -61,6 +61,7 @@ export function useInspectionClaimMaterials(props: ClaimMaterialsProps) {
   const [view, setView] = useState<InspectionClaimMaterialsView>();
   const [busy, setBusy] = useState(false), [problem, setProblem] = useState("");
   const [receipt, setReceipt] = useState<MaterialReceipt>();
+  const confirmedRevision = useRef(props.revision);
   const [, render] = useState(0), snapshot = useRef(view);
   snapshot.current = view;
   let storage: Storage | undefined, locks: LockManager | undefined;
@@ -106,7 +107,7 @@ export function useInspectionClaimMaterials(props: ClaimMaterialsProps) {
   useEffect(() => {
     const withdraw = (message: string) => {
       // 离页后允许重新读取，旧请求仍由代次、原号和同一把锁约束，不能结束后来请求的忙碌状态。
-      clear(message); running.current = undefined; setBusy(false); setReceipt(undefined);
+      clear(message); running.current = undefined; setBusy(false); setReceipt(undefined); confirmedRevision.current = props.revision;
     };
     const leave = () => { shown.current = false; withdraw(t("页面返回后请重新读取案件材料。")); };
     const returned = () => { shown.current = document.visibilityState !== "hidden"; };
@@ -133,7 +134,8 @@ export function useInspectionClaimMaterials(props: ClaimMaterialsProps) {
   const fetchView = async () => {
     const current = ticket(), next = await api.detail(orderId, caseId);
     current();
-    if (!validView(next, props)) throw new Error(t("材料或案件修订已变化，请重新读取后办理。"));
+    if (!validView(next, props) || next.revision < confirmedRevision.current)
+      throw new Error(t("材料或案件修订已变化，请重新读取后办理。"));
     return next;
   };
   const refresh = async () => {
@@ -145,7 +147,7 @@ export function useInspectionClaimMaterials(props: ClaimMaterialsProps) {
     try { const next = await fetchView(); current(); snapshot.current = next; setView(next); }
     catch (error) {
       if (running.current !== request) throw new DOMException("Aborted", "AbortError");
-      if (isMaterialReadDenied(error)) setReceipt(undefined);
+      if (isMaterialReadDenied(error)) { setReceipt(undefined); confirmedRevision.current = props.revision; }
       if (active.current && visible() && shown.current)
         setProblem(t("材料读取失败，请核对案件、文件及地点权限后重新读取。"));
       throw error;
@@ -215,6 +217,7 @@ export function useInspectionClaimMaterials(props: ClaimMaterialsProps) {
         }
       });
       current(); setReceipt(result); snapshot.current = undefined; setView(undefined);
+      if (result.status === "committed") confirmedRevision.current = Math.max(confirmedRevision.current, result.revision);
       try { const next = await fetchView(); current(); snapshot.current = next; setView(next); }
       catch (error) {
         current();
@@ -224,7 +227,7 @@ export function useInspectionClaimMaterials(props: ClaimMaterialsProps) {
       return result;
     } catch (error) {
       if (running.current !== request) throw new DOMException("Aborted", "AbortError");
-      if (isMaterialReadDenied(error)) setReceipt(undefined);
+      if (isMaterialReadDenied(error)) { setReceipt(undefined); confirmedRevision.current = props.revision; }
       if (active.current && visible() && shown.current) {
         const retained = read();
         clear(t(retained.pending || retained.blocked ? "材料办理结果待核，请保留原操作号。" : "材料或案件修订已变化，请重新读取后办理。"));

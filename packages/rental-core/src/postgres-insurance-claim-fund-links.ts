@@ -11,11 +11,13 @@ import { CLAIM_VERIFY, claimFundLink, claimFundLinkReceipt, insuranceClaimFundLi
 import { INSURANCE_VIEW, insuranceHash, insuranceTime } from "./rental-insurance";
 import { inspectionClaimFundLinks, inspectionClaimFundReceipt, type InspectionClaimFundLinks,
   type InspectionClaimFundReceipt } from "./inspection-claim-fund-links";
-import { claimFundRoot, claimFundSource, type ClaimFundSource } from "./insurance-claim-fund-link-evidence";
+import { claimFundRoot, claimFundSource, customerFundingFact, type ClaimFundSource } from "./insurance-claim-fund-link-evidence";
+import type { RentCashOccupation, RentCashOccupationReader } from "./postgres-rent-cash-occupation";
 import { claimKey, type ClaimIdentity } from "./postgres-insurance-claims";
 import { requestFingerprint as hash } from "./postgres-idempotency";
 import { getRentalHumanRequestIdentity } from "./server-fact-context";
 import { sumMoney } from "./money";
+import { RENTAL_REVENUE_CONFIRM } from "./order-rent-confirmation";
 
 type Tx = Prisma.TransactionClient;
 export const claimFundAction = "rental.insurance.claim.fund-link";
@@ -38,7 +40,8 @@ export type ClaimFundStored = { receipt: InsuranceClaimFundReceipt; fingerprint?
 export type CaseFundStored = { receipt: InspectionClaimFundReceipt; fingerprint?: string; rejectionFingerprint?: string };
 type FundStored = ClaimFundStored | CaseFundStored;
 export type ClaimFundLedger = { revision: number; fingerprint: string | null; events: Event[]; current: Map<string, Event>;
-  correctionRequired: boolean; conservationVersion: string };
+  correctionRequired: boolean; conservationVersion: string;
+  rental?: { read: RentCashOccupationReader; evidence: RentCashOccupation } };
 const broken = () => new ConflictException("原分款、官方收据或同源份额不可完整核对，请沿原号处理");
 const overdrawn = () => new ConflictException("该原款或对应损失份额已被分配、退回或追回，请核对当前原件");
 const target = (value: ClaimFundScope): ClaimFundScope => ({ tenantId: value.tenantId, workspaceId: value.workspaceId,
@@ -98,7 +101,7 @@ const eventColumns = sql`"tenantId","workspaceId","orderId","caseId",revision,"c
 export const claimFundEvents = sql`(SELECT ${eventColumns},"insuranceId","claimRevision" FROM rental_claim_fund_link_events
   UNION ALL SELECT ${eventColumns},NULL::uuid AS "insuranceId",0 AS "claimRevision" FROM rental_case_fund_link_events)`;
 
-async function rows(tx: Tx, tenantId: string, where: Sql, limit: number) {
+async function rows(tx: Pick<Tx, "$queryRaw">, tenantId: string, where: Sql, limit: number) {
   const found = await tx.$queryRaw<Raw[]>(sql`SELECT e.*, r."orderId" AS "receiptOrderId", r."requestHash" AS "receiptRequestHash",
       r.status AS "receiptStatus", r.response AS "receiptResponse"
     FROM ${claimFundEvents} e LEFT JOIN rental_order_idempotency_records r
@@ -115,9 +118,7 @@ function selected(scope: ClaimFundScope) {
     AND e."caseId"=${scope.caseId} AND e."insuranceId" IS NOT DISTINCT FROM ${scope.insuranceId}::uuid`;
 }
 
-/** 更正模式仅返回已核官方原件及待更正标记。财务读取沿默认守恒校验，候选更正在原款锁内再次核对。 */
-export async function readClaimFundLedger(tx: Tx, scope: ClaimFundScope, options: { allowCorrection?: boolean } = {}): Promise<ClaimFundLedger> {
-  const currentAccess = claimFundAccess(tx, scope), events = await rows(tx, scope.tenantId, selected(scope), 4000);
+function restoreFundLedger(events: Event[]): ClaimFundLedger {
   const ledger: ClaimFundLedger = { revision: 0, fingerprint: null, events, current: new Map(),
     correctionRequired: false, conservationVersion: "" };
   for (const event of events) {
@@ -126,13 +127,58 @@ export async function readClaimFundLedger(tx: Tx, scope: ClaimFundScope, options
     ledger.revision = event.revision; ledger.fingerprint = event.fingerprint;
   }
   if (ledger.current.size > 400) throw new ConflictException("原分款交易超过单次完整读取范围");
+  return ledger;
+}
+
+/** 更正模式仅返回已核官方原件及待更正标记。财务读取沿默认守恒校验，候选更正在原款锁内再次核对。 */
+export async function readClaimFundLedger(tx: Tx, scope: ClaimFundScope,
+  options: { allowCorrection?: boolean; rental?: RentCashOccupationReader } = {}): Promise<ClaimFundLedger> {
+  const currentAccess = claimFundAccess(tx, scope), events = await rows(tx, scope.tenantId, selected(scope), 4000);
+  const ledger = restoreFundLedger(events);
   const related = await rootEvents(tx, scope.tenantId, [...ledger.current.values()].map(event => event.rootKey));
-  const balance = conservation(related);
-  ledger.conservationVersion = hash(related.map(event => event.fingerprint));
+  const rental = options.rental ? await options.rental(tx) : undefined;
+  if (rental && (rental.tenantId !== scope.tenantId || rental.workspaceId !== scope.workspaceId || rental.orderId !== scope.orderId)) throw broken();
+  if (rental && options.rental) ledger.rental = { read: options.rental, evidence: rental };
+  const balance = conservation(related, rental);
+  ledger.conservationVersion = balanceVersion(related, rental);
   ledger.correctionRequired = balance.gaps.size > 0;
   if (ledger.correctionRequired && !options.allowCorrection) throw overdrawn();
   currentAccess();
   return ledger;
+}
+
+/** 保险核款专用。同案各账共用一次原件及跨案余额读取，普通案件读口不调用此方法。 */
+export async function readCaseClaimFundLedgers(tx: Tx, scope: ClaimIdentity, insuranceIds: readonly string[] = [],
+  rentalReader?: RentCashOccupationReader): Promise<Map<string | null, ClaimFundLedger>> {
+  if (!z.string().uuid().safeParse(scope.insuranceId).success)
+    throw new ForbiddenException("同案保障勾稽须有原保险核款读权");
+  const currentAccess = claimFundAccess(tx, scope);
+  const events = await rows(tx, scope.tenantId, sql`e."workspaceId"=${scope.workspaceId}
+    AND e."orderId"=${scope.orderId} AND e."caseId"=${scope.caseId}`, 4000);
+  const grouped = new Map<string | null, Event[]>([[null, []], [scope.insuranceId, []]]);
+  for (const id of insuranceIds) {
+    if (!z.string().uuid().safeParse(id).success) throw broken();
+    grouped.set(id, []);
+  }
+  for (const event of events) {
+    const group = grouped.get(event.insuranceId) ?? [];
+    group.push(event);
+    grouped.set(event.insuranceId, group);
+  }
+  if (grouped.size > 101) throw new ConflictException("同案保障分款超过完整核对范围");
+  const ledgers = new Map([...grouped].map(([id, group]) => [id, restoreFundLedger(group)]));
+  const related = await rootEvents(tx, scope.tenantId, events.map(event => event.rootKey));
+  const rental = rentalReader ? await rentalReader(tx) : undefined;
+  if (rental && (rental.tenantId !== scope.tenantId || rental.workspaceId !== scope.workspaceId || rental.orderId !== scope.orderId)) throw broken();
+  for (const ledger of ledgers.values()) {
+    const roots = new Set([...ledger.current.values()].map(event => event.rootKey));
+    const original = related.filter(event => roots.has(event.rootKey));
+    if (rental && rentalReader) ledger.rental = { read: rentalReader, evidence: rental };
+    ledger.conservationVersion = balanceVersion(original, rental);
+    ledger.correctionRequired = conservation(original, rental).gaps.size > 0;
+  }
+  currentAccess();
+  return ledgers;
 }
 
 export function claimFundLinks(scope: ClaimIdentity, ledger: ClaimFundLedger): InsuranceClaimFundLinks;
@@ -148,7 +194,12 @@ export function claimFundLinks(scope: ClaimFundScope, ledger: ClaimFundLedger): 
 
 const immutable = ({ reference: _, ...source }: ClaimFundSource) => source;
 
-function conservation(events: Event[]) {
+function balanceVersion(events: Event[], rental?: RentCashOccupation) {
+  const originals = events.map(event => event.fingerprint);
+  return rental ? hash([originals, rental.version]) : hash(originals);
+}
+
+function conservation(events: Event[], rental?: RentCashOccupation, rentalRoots?: ReadonlySet<string>) {
   const facts = new Map<string, ClaimFundSource>(), latest = new Map<string, Event>();
   const gaps = new Map<string, number>();
   const limit = (key: string[], amount: number, available: number) => {
@@ -206,6 +257,46 @@ function conservation(events: Event[]) {
     const occupied = sumMoney([assigned.get(originalKey) ?? 0, returned, -(returnedAssignments.get(originalKey) ?? 0)]);
     limit(["net_assigned", originalKey], occupied, facts.get(originalKey)!.amount);
   }
+  if (rental) {
+    const roots = rentalRoots ?? new Set([...facts.values()].filter(source => source.instrument === "rental").map(claimFundRoot));
+    const evidence = new Map(rental.events.filter(row => row.instrument === "rental" && (facts.has(customerFundingFact(rental.orderId, row).key)
+      || roots.has(hash(["customer_funding_event", rental.orderId, row.originalEventId ?? row.id]))))
+      .map(row => [customerFundingFact(rental.orderId, row).key, row]));
+    for (const source of facts.values()) if (source.instrument === "rental" && (assigned.get(source.key) ?? 0) > 0) {
+      const original = evidence.get(source.key);
+      if (!original || customerFundingFact(rental.orderId, original).identity !== source.identity
+        || original.currency !== rental.currency || !original.receipt || original.gaps.length
+        || original.accounting !== "original_recorded_funds" || rental.assigned === null)
+        gaps.set(JSON.stringify(["rent_source_unverified", source.key]), 1);
+    }
+    const refunds = new Map<string, typeof rental.events>();
+    for (const row of evidence.values()) {
+      const key = customerFundingFact(rental.orderId, row).key;
+      const rent = rental.assigned?.get(row.id) ?? 0, loss = assigned.get(key) ?? 0;
+      const root = hash(["customer_funding_event", rental.orderId, row.originalEventId ?? row.id]);
+      if ((!row.receipt || row.gaps.length || row.accounting !== "original_recorded_funds")
+        && (loss > 0 || (assigned.get(root) ?? 0) > 0))
+        gaps.set(JSON.stringify(["rent_source_unverified", root]), 1);
+      limit(["rent_and_loss", key], sumMoney([rent, loss]), row.amount);
+      if (row.action !== "refund") continue;
+      if (!row.originalEventId) {
+        if (rent > 0 || loss > 0) gaps.set(JSON.stringify(["rent_refund_original_unverified", key]), 1);
+        continue;
+      }
+      const list = refunds.get(row.originalEventId) ?? [];
+      list.push(row); refunds.set(row.originalEventId, list);
+    }
+    for (const row of evidence.values()) if (row.action === "initiate" || row.action === "append") {
+      const key = customerFundingFact(rental.orderId, row).key, returned = refunds.get(row.id) ?? [];
+      const rentReceived = rental.assigned?.get(row.id) ?? 0;
+      const rentReturned = sumMoney(returned.map(refund => rental.assigned?.get(refund.id) ?? 0));
+      const lossReturned = sumMoney(returned.map(refund => assigned.get(customerFundingFact(rental.orderId, refund).key) ?? 0));
+      // 退款必须核原收款，其他收款的租金份额不能支持本笔退款。未分款退款仍占用原净额。
+      limit(["rent_refunded", key], rentReturned, rentReceived);
+      limit(["rent_and_loss_net", key], sumMoney([rentReceived, assigned.get(key) ?? 0,
+        ...returned.map(refund => refund.amount), -rentReturned, -lossReturned]), row.amount);
+    }
+  }
   return { gaps, netAllocations };
 }
 
@@ -225,10 +316,37 @@ function correctionReduces(ledger: ClaimFundLedger, source: ClaimFundSource, inp
 }
 
 /** 只读同源关联的原收据，不向调用者返回其他案件或空间的原件。过期来源仍占原份额，显式更正才能释放。 */
-async function rootEvents(tx: Tx, tenantId: string, roots: readonly string[]) {
+async function rootEvents(tx: Pick<Tx, "$queryRaw">, tenantId: string, roots: readonly string[]) {
   if (!roots.length) return [];
   return rows(tx, tenantId, sql`e."rootKey" IN
     (SELECT jsonb_array_elements_text(${JSON.stringify([...new Set(roots)])}::jsonb))`, 4000);
+}
+
+/** 原租金写入口已核订单及资产范围。本方法仅作内部互斥校验，不返回案件、保单或损失正文。 */
+export async function assertClaimFundRentChange(tx: Pick<Tx, "$queryRaw" | "$executeRaw">, before: RentCashOccupation, after: RentCashOccupation) {
+  const actor = getRentalHumanRequestIdentity(), binding = hash([actor, getRequestLocationIds()]);
+  if (!tx || "$transaction" in tx || !actor?.userId || actor.isSaasAdmin
+    || !["operator", "staff"].includes(actor.audience ?? "") || actor.tenantId !== before.tenantId
+    || actor.workspaceId !== before.workspaceId || !actor.permissions?.some(code =>
+      code === "*" || code === "rental-os:finance:reconcile" || code === RENTAL_REVENUE_CONFIRM)
+    || !same([before.tenantId, before.workspaceId, before.orderId, before.currency, before.events],
+      [after.tenantId, after.workspaceId, after.orderId, after.currency, after.events])
+    || !after.assigned) throw broken();
+  const roots = new Set(after.events.filter(row => row.instrument === "rental"
+    && before.assigned?.get(row.id) !== after.assigned!.get(row.id))
+    .map(row => hash(["customer_funding_event", after.orderId, row.originalEventId ?? row.id])));
+  if (after.events.some(row => (after.assigned!.get(row.id) ?? 0) > (before.assigned?.get(row.id) ?? 0)
+    && (!row.receipt || row.gaps.length || row.accounting !== "original_recorded_funds"))) throw overdrawn();
+  for (const root of [...roots].sort()) await tx.$executeRaw(sql`INSERT INTO rental_claim_fund_link_roots ("tenantId","rootKey")
+    VALUES (${before.tenantId},${root}) ON CONFLICT ("tenantId","rootKey") DO UPDATE SET "rootKey"=EXCLUDED."rootKey"`);
+  const events = await rootEvents(tx, before.tenantId, [...roots]);
+  const original = conservation(events, before, roots), candidate = conservation(events, after, roots);
+  if (candidate.gaps.size) {
+    const increased = [...after.assigned].some(([id, amount]) => amount > (before.assigned?.get(id) ?? 0));
+    const worsened = [...candidate.gaps].some(([key, amount]) => amount > (original.gaps.get(key) ?? 0));
+    if (increased || worsened || !original.gaps.size) throw overdrawn();
+  }
+  if (binding !== hash([getRentalHumanRequestIdentity(), getRequestLocationIds()])) throw new ForbiddenException("原资金归属期间身份变化");
 }
 
 export async function readInsuranceClaimFundLinks(tx: Tx, scope: ClaimIdentity): Promise<InsuranceClaimFundLinks> {
@@ -262,12 +380,16 @@ export async function appendClaimFundLink(tx: Tx, scope: ClaimFundScope, actorId
   const priorRoots = new Set([...ledger.current.values()].map(value => value.rootKey));
   const originalEvents = await rootEvents(tx, scope.tenantId, [...priorRoots, rootKey]);
   if (originalEvents.length >= 4000) throw new ConflictException("同源分款关联已达完整核对范围，请先核对原账");
-  if (hash(originalEvents.filter(value => priorRoots.has(value.rootKey)).map(value => value.fingerprint)) !== ledger.conservationVersion)
+  const rental = ledger.rental ? await ledger.rental.read(tx) : undefined;
+  if (rental && (rental.tenantId !== scope.tenantId || rental.workspaceId !== scope.workspaceId || rental.orderId !== scope.orderId)) throw broken();
+  if (source.instrument === "rental" && !rental && (input.allocations.length || previous?.body.input.allocations.length))
+    throw new ConflictException("原租金占用尚未核对，不能分配该笔实收");
+  if (balanceVersion(originalEvents.filter(value => priorRoots.has(value.rootKey)), rental) !== ledger.conservationVersion)
     throw new ConflictException("原款关联依据已变化，请读取当前原件后沿原号核对");
   const related = originalEvents.filter(value => value.rootKey === rootKey);
-  const existing = conservation(related);
-  const remaining = conservation([...related, event]);
-  if ((ledger.correctionRequired || existing.gaps.size || remaining.gaps.size)
+  const existing = conservation(related, rental);
+  const remaining = conservation([...related, event], rental);
+  if ((existing.gaps.size || remaining.gaps.size)
     && !correctionReduces(ledger, source, input, existing, remaining)) throw overdrawn();
   const values = sql`${event.tenantId},${event.workspaceId},${event.orderId},${event.caseId},${event.revision},
     ${event.caseRevision},${event.actorId},${event.operationId},${event.receiptKey},${new Date(event.recordedAt)},

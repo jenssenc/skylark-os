@@ -51,12 +51,7 @@ export function customerClaimFundEvidence(scope: Pick<ClaimIdentity, "orderId" |
   const event = customer?.events.find(row => row.id === reference.eventId);
   if (!event || !customer || customer.orderId !== scope.orderId || customer.caseId !== scope.caseId
     || reference.version !== hash(event) || event.accounting !== "original_recorded_funds" || !event.receipt || event.gaps.length) throw invalid();
-  const fact = (row: typeof event) => {
-    const key = hash(["customer_funding_event", scope.orderId, row.id]);
-    return { key, identity: hash([key, row.instrument, row.action, row.amount, row.currency, row.occurredAt,
-      row.recordedAt, row.originalEventId, row.receipt]), amount: row.amount, currency: row.currency,
-      occurredAt: row.occurredAt, instrument: row.instrument, beneficiary: "tenant" as const };
-  };
+  const fact = (row: typeof event) => customerFundingFact(scope.orderId, row);
   const refund = event.instrument === "rental" && event.action === "refund";
   const receipt = event.instrument === "rental" && (event.action === "initiate" || event.action === "append");
   const capture = event.instrument === "deposit" && event.action === "capture";
@@ -68,6 +63,14 @@ export function customerClaimFundEvidence(scope: Pick<ClaimIdentity, "orderId" |
     direction: refund ? "refund" : capture ? "capture" : "receipt",
     original: original ? { ...fact(original), direction: "receipt" } : null });
   return checkedSource(line, source);
+}
+
+/** 原客户款的稳定身份也用于租金与损失间守恒，保持既有原分款指纹。 */
+export function customerFundingFact(orderId: string, row: InsuranceClaimCustomerFunds["events"][number]) {
+  const key = hash(["customer_funding_event", orderId, row.id]);
+  return { key, identity: hash([key, row.instrument, row.action, row.amount, row.currency, row.occurredAt,
+    row.recordedAt, row.originalEventId, row.receipt]), amount: row.amount, currency: row.currency,
+    occurredAt: row.occurredAt, instrument: row.instrument, beneficiary: "tenant" as const };
 }
 
 function checkedSource(line: InsuranceClaimFundLine, source: ClaimFundSource): ClaimFundSource {

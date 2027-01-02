@@ -90,9 +90,11 @@ const fundReference: SchemaObject = { oneOf: [
   object({ kind: values("insurance_transaction"), insuranceId: uuid, transactionId: reference, version: digest }),
   object({ kind: values("customer_funding_event"), eventId: id, version: digest })
 ] };
-const fundAllocation = object({ source, inspectionRevision: positive, amount: money,
+const fundAllocation = objectOf({ source, inspectionRevision: positive, amount: money,
   basis: values("single_loss_request", "original_transaction", "recorded_reference"),
-  purpose: nullable(values("same_loss", "independent_cost")), contractReference: nullable(reason), linkRevision: nullable(positive) });
+  purpose: nullable(values("same_loss", "independent_cost")), contractReference: nullable(reason), linkRevision: nullable(positive),
+  recordedIn: object({ caseId: id, insuranceId: nullable(uuid) }) },
+  ["source", "inspectionRevision", "amount", "basis", "purpose", "contractReference", "linkRevision"], false);
 const fundLine = object({ reference: fundReference, amount: money, currency, occurredAt: time,
   instrument: values("insurance", "rental", "deposit", "preauthorization"),
   direction: values("payment", "recovery", "receipt", "refund", "capture"),
@@ -113,7 +115,8 @@ const fundSourceProperties = { sourceVersion: digest, customerFunds: nullable(cu
   transactions: arrayOf(object({ requestId: uuid, transactionId: reference, originalTransactionId: nullable(reference),
     beneficiary: values("tenant", "order_customer", "repairer"), verified: flag, amountScope: values("insurance_case"), gaps })), gaps,
   linkRevision: count, linkSourceVersion: digest, correctionRequired: { ...flag, enum: [true] },
-  allocations: arrayOf(fundLine), losses: arrayOf(lossFunds)
+  allocations: arrayOf(fundLine), losses: arrayOf(lossFunds), reconciliationAllocations: arrayOf(fundLine),
+  reconciliationScope: object({ kind: values("case_customer_and_insurance"), complete: flag, sourceVersion: digest })
 } satisfies Record<keyof InsuranceClaimFundSources, SchemaObject>;
 const fundSources = objectOf(fundSourceProperties, ["sourceVersion", "customerFunds", "partner", "transactions", "gaps"], false);
 export const RENTAL_INSURANCE_CLAIM_SCHEMAS: Record<string, SchemaObject> = {

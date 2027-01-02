@@ -456,8 +456,9 @@ function frozenConflict(history: UtilizationHistory, kind: AssetPeriodTarget["ki
       history.gap("source_conflict", Date.parse(slice.startAt), Date.parse(slice.endAt), orderId);
     return;
   }
-  if (source && kind === "lot" && source.itemGroupId !== itemGroupId) return;
   const rows = source ? byLine.get(JSON.stringify([orderId, source.orderLineId])) : undefined;
+  // 套装父型号不同于已核子件，实际同行交接仍能精确界定受影响份额。
+  if (!rows?.length && source && kind === "lot" && source.itemGroupId !== itemGroupId) return;
   if (rows?.length) {
     for (const row of rows) history.gap("source_conflict", Date.parse(row.pickup.pickedUpAt),
       row.returned ? Date.parse(row.returned.occurredAt) : history.end, orderId);

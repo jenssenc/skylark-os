@@ -5,10 +5,10 @@ import { UnsavedChangesGuard } from "@rental-os/platform-admin/core";
 import { ActionButton, Alert, App, Checkbox, Drawer, Form, Input, ListSection, RecordDetailStack,
   RecordFacts, SaveButton } from "@rental-os/platform-admin/ui";
 import { claimFundLink, claimOperationId, type ClaimFundLink, type InsuranceClaimDetail, type InsuranceClaimFundLine,
-  type InsuranceClaimFundLinks, type InsuranceClaimFundReceipt } from "@rental-os/rental-core";
+  type InsuranceClaimFundLinks, type InsuranceClaimLossFunds } from "@rental-os/rental-core";
 import { sumMoney } from "@rental-os/rental-core/money";
 import { InsuranceClaimAmount, insuranceCaseTime } from "./InsuranceClaimCaseFacts";
-import { insuranceCaseBeneficiaries, insuranceFundDirections, insuranceFundInstruments } from "./insurance-claim-case-messages";
+import { insuranceCaseBeneficiaries, insuranceFundDirections, insuranceFundInstruments, useInsuranceClaimCaseText } from "./insurance-claim-case-messages";
 import type { InsuranceClaimCaseWork } from "./useInsuranceClaimCase";
 import { useOrderEditor } from "./useOrderEditor";
 
@@ -23,7 +23,7 @@ const lossName = (row: ClaimFundLink["allocations"][number]["source"]) => row.in
 export function InsuranceFundLookup({ work, view, disabled }: { work: InsuranceClaimCaseWork; view: InsuranceClaimDetail; disabled: boolean }) {
   const { t } = work;
   const [operation, setOperation] = useState("");
-  const [read, setRead] = useState<{ view: InsuranceClaimDetail; operation: string; result: InsuranceClaimFundReceipt | null }>();
+  const [read, setRead] = useState<{ view: InsuranceClaimDetail; operation: string }>();
   const current = read?.view === view && read.operation === operation ? read : undefined;
   return <ListSection title={t("核对分款收据")}>
     <RecordDetailStack>
@@ -33,38 +33,53 @@ export function InsuranceFundLookup({ work, view, disabled }: { work: InsuranceC
         onAction={async () => {
           setRead(undefined);
           const result = await work.lookupLink(view, operation);
-          work.assertView(view); setRead({ view, operation, result });
+          if (!result) { work.assertView(view); setRead({ view, operation }); }
         }} />
-      {current && <Alert type={current.result?.status === "committed" ? "success" : "warning"}
-        title={t(!current.result ? "分款结果待核，请保留原号查询。" : current.result.status === "committed" ? "原款关联已登记" : "原款关联已拒绝")}
-        description={[current.operation, current.result?.status === "committed" ? t("原分款修订") + " " + current.result.revision
-          : undefined, current.result?.status === "committed" ? insuranceCaseTime(current.result.recordedAt)
-          : current.result ? t(current.result.message) : undefined].filter(Boolean).join(" · ")} />}
+      {current && <Alert type="warning" title={t("分款结果待核，请保留原号查询。")} description={current.operation} />}
     </RecordDetailStack>
   </ListSection>;
 }
 
 export function InsuranceFundEditor({ work, edit, close }: { work: InsuranceClaimCaseWork; edit: FundEdit; close(): void }) {
-  const { t } = work, { view, line, prior } = edit;
+  const { view, line, prior } = edit, sources = view.reconciliation!.sources!;
+  return <ClaimFundEditor orderId={view.orderId} caseId={view.caseId} line={line} prior={prior} close={close}
+    policyReference={view.policy?.policyNo ?? view.insuranceId} identity={view.insuranceId}
+    sourceVersion={sources.sourceVersion} linkRevision={sources.linkRevision!} losses={sources.losses!}
+    correctionRequired={sources.correctionRequired} busy={work.busy}
+    disabled={!work.canWrite || !work.canLink(view, line)} assertCurrent={() => work.assertView(view)}
+    save={async value => {
+      const result = await work.execute({ original: view, command: { action: "link_funds", value } });
+      if (result.status === "rejected") throw new Error(work.t(result.message));
+    }} />;
+}
+
+/** 只共享原款用途表单；保险和普通案件分别校验其真实来源、权限及原收据。 */
+export function ClaimFundEditor({ orderId, caseId, policyReference, identity, line, prior, sourceVersion, linkRevision,
+  correctionRequired, losses, busy, disabled: restricted, assertCurrent, save, close }: {
+  orderId: string; caseId: string; policyReference?: string; identity: string; line: InsuranceClaimFundLine;
+  prior: InsuranceClaimFundLinks["links"][number] | null; sourceVersion: string; linkRevision: number;
+  correctionRequired?: boolean; losses: InsuranceClaimLossFunds[]; busy: boolean; disabled: boolean;
+  assertCurrent(): void; save(value: ClaimFundLink): Promise<unknown>; close(): void;
+}) {
+  const { t } = useInsuranceClaimCaseText();
   const { message, modal } = App.useApp();
   const [form] = Form.useForm<Fields>();
   const portions = Form.useWatch("portions", form), unrelated = Form.useWatch("unrelatedAmount", form);
-  const sources = view.reconciliation!.sources!, losses = sources.losses!;
   const ref = line.reference, id = ref.kind === "insurance_transaction" ? ref.transactionId : ref.eventId;
   const original = line.original;
   const changed = !!prior && (prior.input.reference.version !== ref.version || prior.input.allocations.some(row =>
     !losses.some(loss => lossName(loss.source) === lossName(row.source) && loss.inspectionRevision === row.inspectionRevision)));
   // 已变更的原检查留作对照，不能把旧份额自动填到新修订。无明确用途的推算也不预填。
   const previous = changed ? null : prior?.input;
-  const disabled = work.busy || !work.canWrite || !work.canLink(view, line) || (!!sources.correctionRequired && !prior);
+  const disabled = busy || restricted || (!!correctionRequired && !prior);
   const amounts = (rows: Parts[] = []) => rows.flatMap(row => purposes.map(key => row?.[key]).filter((n): n is number => n != null));
   const selected = amounts(portions);
   const remainder = money.safeParse(unrelated).success && selected.every(value => money.safeParse(value).success)
     ? sumMoney([line.amount, -unrelated, ...selected.map(value => -value)]) : null;
-  const editor = useOrderEditor({ form, disabled, identity: JSON.stringify([view.orderId, view.caseId, view.insuranceId,
-    sources.sourceVersion, sources.linkRevision, ref]), onError: error => message.error(error instanceof Error ? error.message : t("请核对本次办理内容。")),
+  const editor = useOrderEditor({ form, disabled, identity: JSON.stringify([orderId, caseId, identity,
+    sourceVersion, linkRevision, ref]), onError: error => message.error(error instanceof Error ? error.message : t("请核对本次办理内容。")),
     onSave: async values => {
-      work.assertView(view);
+      assertCurrent();
       if (disabled || values.confirmed !== true || !money.safeParse(values.unrelatedAmount).success
         || amounts(values.portions).some(value => !money.safeParse(value).success)) throw new Error(t("请核对本次办理内容。"));
       const allocations: ClaimFundLink["allocations"] = [];
@@ -76,11 +91,11 @@ export function InsuranceFundEditor({ work, edit, close }: { work: InsuranceClai
       });
       if (sumMoney([values.unrelatedAmount, ...allocations.map(row => row.amount)]) !== line.amount)
         throw new Error(t("各项分款与不归本案金额之和须等于原款金额。"));
-      const command = claimFundLink.safeParse({ reference: ref, currency: line.currency, expectedRevision: sources.linkRevision,
-        sourceVersion: sources.sourceVersion, operationId: crypto.randomUUID(), unrelatedAmount: values.unrelatedAmount,
+      const command = claimFundLink.safeParse({ reference: ref, currency: line.currency, expectedRevision: linkRevision,
+        sourceVersion, operationId: crypto.randomUUID(), unrelatedAmount: values.unrelatedAmount,
         allocations, contractReference: values.contractReference, reason: values.reason, confirmed: true });
       if (!command.success) throw new Error(t("请核对本次办理内容。"));
-      await work.execute({ original: view, command: { action: "link_funds", value: command.data } });
+      await save(command.data);
       close();
     }
   });
@@ -96,11 +111,11 @@ export function InsuranceFundEditor({ work, edit, close }: { work: InsuranceClai
     <UnsavedChangesGuard dirty={editor.dirty} busy={editor.busy} />
     <RecordDetailStack>
       <Alert type="info" title={t("仅登记合同分款。实际收付、押金、费用和合作结算仍沿各自原单办理。")}/>
-      {sources.correctionRequired && <Alert type="warning" title={t("只能更正原分款并减少超占。请核原款与对应退款或追回，不能增加其他损失的净占用。")} />}
+      {correctionRequired && <Alert type="warning" title={t("只能更正原分款并减少超占。请核原款与对应退款或追回，不能增加其他损失的净占用。")} />}
       {changed && <Alert type="warning" title={t("原分款依据或损失版本已变化")} />}
       <RecordFacts items={[
-        { key: "case", label: t("案件编号"), value: view.caseId, wide: true },
-        { key: "policy", label: t("原保单号"), value: view.policy?.policyNo ?? view.insuranceId, wide: true },
+        { key: "case", label: t("案件编号"), value: caseId, wide: true },
+        ...(policyReference ? [{ key: "policy", label: t("原保单号"), value: policyReference, wide: true }] : []),
         { key: "ref", label: t("逐笔原款编号"), value: id, wide: true },
         { key: "instrument", label: t("账户"), value: t(insuranceFundInstruments[line.instrument]) },
         { key: "direction", label: t("类型"), value: t(insuranceFundDirections[line.direction]) },
@@ -110,7 +125,7 @@ export function InsuranceFundEditor({ work, edit, close }: { work: InsuranceClai
         { key: "party", label: t("原受益方"), value: t(insuranceCaseBeneficiaries[line.beneficiary]) },
         { key: "time", label: t("实际发生时间（UTC）"), value: insuranceCaseTime(line.occurredAt) },
         { key: "amount", label: t("原款金额"), value: amount(line.amount) },
-        { key: "revision", label: t("分款账当前修订"), value: sources.linkRevision },
+        { key: "revision", label: t("分款账当前修订"), value: linkRevision },
         ...(prior ? [{ key: "priorRevision", label: t("该笔上次登记修订"), value: prior.revision },
           { key: "priorUnrelated", label: t("上次登记不归本案金额"), value: amount(prior.input.unrelatedAmount) }] : []),
         { key: "contract", label: t("原合同依据"), value: prior?.input.contractReference ?? "—", wide: true },

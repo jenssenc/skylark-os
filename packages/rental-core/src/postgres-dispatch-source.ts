@@ -11,6 +11,7 @@ import { returnBatchKey } from "./postgres-asset-possession";
 import { bufferedRentalPeriod } from "./occupancy";
 import { requestFingerprint } from "./postgres-idempotency";
 import { readDispatchAppointments } from "./postgres-dispatch-appointments";
+import { matchesDispatchIntake, readDispatchReturnInspections } from "./postgres-dispatch-collection-occupancy";
 import { deliveryAppointmentRequestKey } from "./order-delivery-appointment";
 import { getRentalHumanRequestIdentity } from "./server-fact-context";
 import { assertAssetTransferAuthority } from "./postgres-asset-transfers";
@@ -23,6 +24,7 @@ import { previousCollections } from "./postgres-dispatch-storage";
 import { dispatchReservationLookup } from "./transport-dispatch-load";
 import type { DispatchActor, DispatchServices, DispatchTx } from "./transport-dispatch-access";
 import type { DispatchItem, DispatchLocal, DispatchOrigin, DispatchSource } from "./transport-dispatch";
+export { matchesDispatchIntake } from "./postgres-dispatch-collection-occupancy";
 
 const instant = z.string().datetime({ offset: true }).refine(value => Number.isFinite(Date.parse(value)));
 const buffers = z.object({ fulfillment: z.object({ pickupBufferMinutes: z.number().int().nonnegative().optional(),
@@ -76,36 +78,8 @@ export const dispatchMetadata = z.object({ reservationId: id.optional(), locatio
     returnedAt: instant, quantity: z.number().int().positive() }).optional() });
 const notVisible = () => new NotFoundException("当前范围未找到运输原件");
 
-const inspectedGoods = z.array(z.object({ allocationId: id, quantity: z.number().int().positive().safe() }));
 const directReturn = z.object({ fulfillment: z.object({ returnInspectionRequired: z.literal(false) }) });
 const directPickup = z.object({ fulfillment: z.object({ pickupInspectionRequired: z.literal(false) }) });
-
-/** 分批检查保存的是实收拆行。按本车已获权原单批读，每张检查只投影一次数量，不加载检查内容或附件。 */
-async function returnInspections(tx: DispatchTx, actor: DispatchActor, orders: {
-  id: string; stockDispositions: { inspectionId: string | null }[];
-}[]) {
-  const wanted = orders.flatMap(order => {
-    const counts = new Map<string, number>();
-    for (const { inspectionId } of order.stockDispositions) {
-      if (inspectionId) counts.set(inspectionId, (counts.get(inspectionId) ?? 0) + 1);
-    }
-    return [...counts].map(([inspectionId, count]) => ({ orderId: order.id, inspectionId, count }));
-  });
-  const verified = new Map<string, { orderId: string; createdAt: Date; quantities: Map<string, number> }>();
-  if (!wanted.length) return verified;
-  const inspections = await tx.$queryRaw<{ id: string; orderId: string; createdAt: Date; count: number; items: unknown }[]>(sql`
-    SELECT i.id,i."orderId",i."createdAt",w.count,i.results#>'{__r1InspectionMeta,returnedItems}' AS items
-    FROM jsonb_to_recordset(${JSON.stringify(wanted)}::jsonb) w("orderId" text,"inspectionId" text,count integer)
-    JOIN rental_inspection_records i ON i.id=w."inspectionId" AND i."orderId"=w."orderId"
-      AND i."tenantId"=${actor.tenantId} AND i."workspaceId"=${actor.workspaceId} AND i.stage='return'`);
-  for (const row of inspections) {
-    const parts = inspectedGoods.safeParse(row.items).data;
-    if (!parts || parts.length > 0 && parts.length !== row.count) continue;
-    const quantities = new Map(parts.map(part => [part.allocationId, part.quantity]));
-    if (quantities.size === parts.length) verified.set(row.id, { orderId: row.orderId, createdAt: row.createdAt, quantities });
-  }
-  return verified;
-}
 
 /** 仅核仍待回收的分配。换货批号指向生效变更，按交付时的原份数对照，不能拿部分归还后的余量核换入。 */
 async function pickupSources(tx: DispatchTx, actor: DispatchActor, orders: { id: string; status: string }[]) {
@@ -313,7 +287,7 @@ export async function dispatchOrders(tx: DispatchTx, actor: DispatchActor, sourc
     if (row.reservations.some(({ itemGroup }) => itemGroup.tenantId !== tenantId || itemGroup.workspaceId !== workspaceId)
       || row.allocations.some(({ asset }) => asset && (asset.tenantId !== tenantId || asset.workspaceId !== workspaceId))) throw notVisible();
   }
-  const inspections = await returnInspections(tx, actor, rows);
+  const inspections = await readDispatchReturnInspections(tx, actor, rows);
   const pickups = await pickupSources(tx, actor, rows);
   const deliveries = await deliverySources(tx, actor, ids);
   const appointments = await readDispatchAppointments(tx, actor, ids);
@@ -558,16 +532,6 @@ function serviceBasis(actor: DispatchActor, order: DispatchOrder, source: Dispat
   return { occurrences, chosen, reservation };
 }
 
-/** 直接归还没有检查号。整单检查清单为空，分批检查必须逐项落到实收分配，不能用同量的原行代替。 */
-export function matchesDispatchIntake(order: DispatchOrder, part: DispatchOrder["stockDispositions"][number],
-  allocationId: string, partial: boolean, through: number) {
-  if (part.receivedAt < order.createdAt || part.receivedAt > part.createdAt || part.createdAt.getTime() > through) return false;
-  if (part.inspectionId === null) return order.permitsDirectReturn;
-  const inspection = order.inspections.get(part.inspectionId);
-  if (!inspection || inspection.orderId !== order.id || inspection.createdAt < order.createdAt || inspection.createdAt > part.receivedAt) return false;
-  return partial ? inspection.quantities.get(allocationId) === part.quantity : inspection.quantities.size === 0;
-}
-
 /** 分次归还把已收份额拆成新分配，原行保留剩余量。只累计同一领取原件且有独立实收的拆行。 */
 export function splitReceipts(order: DispatchOrder, through: number, reservationFor: ReturnType<typeof dispatchReservationLookup>) {
   const stock = new Map(order.stockDispositions.map(row => [row.dedupeKey, row]));
@@ -808,10 +772,7 @@ export async function readDispatchCarrierEvidence(tx: DispatchTx, scope: Pick<Di
   // 同毫秒交接按原业务顺序核准，后续缺证保留此前可核的原件。
   for (const type of RENTAL_CARRIER_SHIPMENT_EVENT_TYPES) {
     const row = rows.find(item => item.type === type && item.hasEvidence);
-    if (!row || row.occurredAt.getTime() > observedAt) break;
-    const previous = confirmed.at(-1);
-    if ((type === "customer_signed" || type === "warehouse_received")
-      && (row.trackingNumber !== previous?.trackingNumber || row.carrierName !== previous.carrierName)) break;
+    if (!row || row.orderId !== orderId || row.occurredAt.getTime() > observedAt) break;
     if (type === "outbound_dispatched") {
       if (actualRentalStartAt && row.occurredAt > actualRentalStartAt) break;
     } else if (!shipmentBillingStage([...confirmed, row], actualStart)) break;

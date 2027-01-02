@@ -16,6 +16,7 @@ import { INSURANCE_APPLY, INSURANCE_CHANGE, INSURANCE_VIEW, insuranceAvailabilit
   type RentalInsuranceView, type RentalInsuranceList } from "./rental-insurance";
 import type { InsuranceCallbackRequest, InsuranceDispatch, InsuranceOrderSource, InsuranceProviderResult, InsuranceQuoteResult, InsuranceScope, RentalInsuranceProvider } from "./rental-insurance-ports";
 import { receiveRentalInsuranceCallback } from "./rental-insurance-callback";
+import { waitForInsuranceProvider } from "./rental-insurance-provider-wait";
 import { assertInsuranceOffer, insuranceSubjects } from "./rental-insurance-policy";
 import { insuranceScope, readInsuranceOrderSource } from "./postgres-rental-insurance-source";
 import { appendInsuranceEvent, insuranceAction, insuranceInconsistent, insuranceKey,
@@ -88,7 +89,8 @@ export class RentalInsuranceApplication {
       source: await readInsuranceOrderSource(tx, actor), availability: await this.available(tx, actor), userId: actor.userId
     }));
     if (availability.status !== "available") return { availability, sourceVersion: source.sourceVersion, products: [] };
-    const response = await this.provider!.catalog(structuredClone(availability.binding), structuredClone(source), AbortSignal.timeout(8000));
+    const response = await waitForInsuranceProvider(signal =>
+      this.provider!.catalog(structuredClone(availability.binding), structuredClone(source), signal));
     const products = z.array(insuranceProduct).max(200).safeParse(response).data;
     if (!products || new Set(products.map(p => JSON.stringify([p.productId, p.productVersion]))).size !== products.length)
       throw insuranceInconsistent();
@@ -358,8 +360,9 @@ export class RentalInsuranceApplication {
     const { binding, source, related, priorPolicy } = structuredClone(prepared.basis);
     let offer: InsuranceOffer;
     try {
-      offer = insuranceOffer.parse(await this.provider!.quote(binding, source, structuredClone(command.plan), priorPolicy,
-        AbortSignal.timeout(8000), related, { insuranceId, operationId: command.operationId, requestHash: prepared.requestHash }));
+      offer = insuranceOffer.parse(await waitForInsuranceProvider(signal =>
+        this.provider!.quote(binding, source, structuredClone(command.plan), priorPolicy, signal, related,
+          { insuranceId, operationId: command.operationId, requestHash: prepared.requestHash })));
     } catch { return { status: "unknown" }; }
     const frozen = await this.prepareStage(orderId, insuranceId, command, { offer, requestHash: prepared.requestHash });
     if (!("receipt" in frozen)) throw insuranceInconsistent();
@@ -400,11 +403,12 @@ export class RentalInsuranceApplication {
     });
     if ("receipt" in original) return original.receipt;
     if (!this.provider?.queryQuote) throw new ServiceUnavailableException("原保险询价查询尚未装配，请保留原号");
+    const queryQuote = this.provider.queryQuote.bind(this.provider);
     const { basis, command, requestHash } = original;
     let result: InsuranceQuoteResult;
     try {
-      result = await this.provider.queryQuote({ ...insuranceScope(basis.source), insuranceId, operationId, requestHash,
-        ...structuredClone(basis), plan: structuredClone(command.plan) }, AbortSignal.timeout(8000));
+      result = await waitForInsuranceProvider(signal => queryQuote({ ...insuranceScope(basis.source), insuranceId, operationId, requestHash,
+        ...structuredClone(basis), plan: structuredClone(command.plan) }, signal));
     } catch { return { status: "unknown" }; }
     if (result?.status !== "observed") return { status: "unknown" };
     const offer = insuranceOffer.safeParse(result.offer).data;
@@ -497,7 +501,7 @@ export class RentalInsuranceApplication {
     });
     // 原申请意图已经落账。网络调用不占订单锁，超时、断线或登记失败都只能查这个申请。
     let result: InsuranceProviderResult;
-    try { result = await this.provider!.submit(structuredClone(request), AbortSignal.timeout(8000)); }
+    try { result = await waitForInsuranceProvider(signal => this.provider!.submit(structuredClone(request), signal)); }
     catch { result = { status: "unknown" }; }
     await this.observe(orderId, insuranceId, request.requestId, result);
   }
@@ -513,7 +517,7 @@ export class RentalInsuranceApplication {
       const available = await this.run(orderId, "read", undefined, (tx, actor) => this.available(tx, actor, request.binding));
       if (available.status !== "available") throw new ServiceUnavailableException(available.reason);
       let result: InsuranceProviderResult;
-      try { result = await this.provider!.query(structuredClone(request.dispatch), AbortSignal.timeout(8000)); }
+      try { result = await waitForInsuranceProvider(signal => this.provider!.query(structuredClone(request.dispatch), signal)); }
       catch { result = { status: "unknown" }; }
       await this.observe(orderId, insuranceId, requestId, result);
       return this.detail(orderId, insuranceId);

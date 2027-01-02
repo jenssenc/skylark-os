@@ -89,20 +89,24 @@ async function carrierSource(tx: DispatchTx, actor: DispatchActor, services: Dis
   if (binding.orderId !== input.orderId || binding.direction !== input.direction) throw new ConflictException("运输绑定与原单方向不符");
   const parcel = origin.carrier?.parcels.find(row => row.direction === input.direction && row.carrierName === binding.carrierName
     && row.trackingNumber === binding.trackingNumber);
-  const verified = new Set(origin.events.filter(row => row.verified).map(row => row.id));
-  if (!parcel?.eventIds.some(id => verified.has(id)))
-    return { scope, availability: dispatchExternalUnavailable("evidence_incomplete", binding.provider), binding: null };
+  // 与验签回调同样定位本方向的原发运或交寄。申请时点也须在查询之前核实，超时没有观察结果可供事后校验。
+  const startType = input.direction === "outbound" ? "outbound_dispatched" : "customer_handoff";
+  const original = origin.events.find(event => event.verified && event.type === startType);
+  const observedAt = await dispatchClock(tx);
+  if (!original || !parcel?.eventIds.includes(original.id) || Date.parse(original.occurredAt) > Date.parse(observedAt)
+    || Date.parse(binding.requestedAt) > Date.parse(observedAt))
+    return { scope, observedAt, availability: dispatchExternalUnavailable("evidence_incomplete", binding.provider), binding: null };
   if (input.sourceHash !== undefined && input.sourceHash !== requestFingerprint(binding))
     throw new ConflictException("原承运申请或外部单绑定已变化，请沿已持有的原号核对");
   const current = dispatchExternalAvailability(await adapter.availability(tx, scope, binding));
   if (current.status === "available" && current.provider !== binding.provider) throw new ConflictException("原承运商与当前适配绑定不符");
-  return { scope, availability: current, binding };
+  return { scope, observedAt, availability: current, binding };
 }
 
 export async function queryDispatchCarrier(services: DispatchServices, read: DispatchExternalRead,
   input: DispatchCarrierQuery): Promise<DispatchCarrierQueryResult> {
   const prepared = await read((tx, actor) => carrierSource(tx, actor, services, input));
-  const observedAt = new Date().toISOString(), fallback = "original_shipments" as const;
+  const observedAt = prepared.observedAt ?? new Date().toISOString(), fallback = "original_shipments" as const;
   const subject = { orderId: input.orderId, direction: input.direction };
   if (prepared.availability.status === "unavailable") return { ...subject, observedAt, fallback,
     ...(prepared.binding && originalProjection(prepared.binding)), ...prepared.availability };
@@ -115,7 +119,7 @@ export async function queryDispatchCarrier(services: DispatchServices, read: Dis
   catch (error) { failure = error instanceof DispatchProviderTimeout ? "provider_timeout" : "provider_unavailable"; }
   return read(async (tx, actor) => {
     const current = await carrierSource(tx, actor, services, input);
-    const now = await dispatchClock(tx), common = { ...subject, observedAt: now, fallback };
+    const now = current.observedAt ?? await dispatchClock(tx), common = { ...subject, observedAt: now, fallback };
     if (current.binding && requestFingerprint(current.binding) !== reference.sourceHash)
       throw new ConflictException("查询期间原运输申请或配置已变化，请沿原号重新核对");
     if (current.availability.status === "unavailable") return { ...common,

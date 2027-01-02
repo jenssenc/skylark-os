@@ -1003,6 +1003,19 @@ export interface ClientFeeResponseResult {
   replayed: boolean;
 }
 
+/** 仅证明本人原操作。后续调整后的金额及回应状态另从当前费用明细读取。 */
+export type ClientFeeResponseReceipt = {
+  apiVersion: typeof CLIENT_API_VERSION;
+  orderId: string;
+  inspectionId: string;
+  exceptionIndex: number;
+  operationKey: string;
+} & ({ status: "unknown" } | {
+  status: "committed";
+  decision: ClientFeeResponseRequest["decision"];
+  respondedAt: string;
+});
+
 /* ---------- MP-02B：本人注销 ---------- */
 
 export interface ClientAccountClosurePreview {

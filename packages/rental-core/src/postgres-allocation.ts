@@ -26,7 +26,9 @@ import type { RentalCoreFactStore } from "./postgres-core-facts";
 import type { RentalCoreService } from "./postgres-core-runtime";
 import { resolveScopeWorkspaceId } from "./postgres-workspace-scope";
 import { bufferedRentalPeriod, peakReservedQuantity, reservedRentalPeriod } from "./occupancy";
-import { isLocalDelivery, readDispatchLoads } from "./postgres-dispatch-occupancy";
+import { isLocalDelivery, readCarrierLoads, readDispatchLoads } from "./postgres-dispatch-occupancy";
+import { readDispatchCollections } from "./postgres-dispatch-collection-occupancy";
+import { rentalOrderDueAt } from "./carrier-shipment";
 import { excludedPartnerControl, partnerPoolKey, type PartnerPool } from "./postgres-partner-supply";
 import { readAssetControlReservations } from "./postgres-asset-control-read";
 import { getRequestIdentity, getRequestTenantId, getRequestWorkspaceId, runWithRequestIdentity } from "@rental-os/platform-server/request-identity";
@@ -126,23 +128,35 @@ export class RentalAllocationService<TTransaction extends RentalAllocationTransa
         order: { tenantId, workspaceId },
       },
       select: {
-        orderId: true, assetId: true, status: true,
+        id: true, orderId: true, assetId: true, status: true,
         order: { select: {
-          startAt: true, effectiveEndAt: true, endAt: true, ruleSnapshot: true,
+          startAt: true, effectiveEndAt: true, endAt: true, actualRentalStartAt: true, carrierRentalDueAt: true, ruleSnapshot: true,
           fulfillmentMode: true, fulfillmentLocationId: true, returnLocationId: true,
         } },
       },
     });
-    const loads = await readDispatchLoads(tx, tenantId, workspaceId, rows.flatMap(row =>
-      row.status !== "picked_up" && isLocalDelivery(row.order.fulfillmentMode) ? [row.orderId] : []));
     const clock = new Date();
+    const outgoing: string[] = [], returning: string[] = [], shipping: string[] = [];
+    for (const row of rows) {
+      if (row.order.fulfillmentMode === "carrier_shipping") shipping.push(row.orderId);
+      if (!isLocalDelivery(row.order.fulfillmentMode)) continue;
+      if (row.status !== "picked_up") outgoing.push(row.orderId);
+      // 旧版换入的单件可能仍为 locked，只有原回收交接能证明它已在车上。
+      if (row.status === "picked_up" || row.status === "locked") returning.push(row.orderId);
+    }
+    const [loads, carriers, collected] = await Promise.all([
+      readDispatchLoads(tx, tenantId, workspaceId, outgoing),
+      readCarrierLoads(tx, tenantId, workspaceId, shipping, clock),
+      readDispatchCollections(tx, tenantId, workspaceId, returning, clock)
+    ]);
     const assignments = rows.map((r) => {
+      const startAt = r.order.fulfillmentMode === "carrier_shipping" ? r.order.actualRentalStartAt ?? r.order.startAt : r.order.startAt;
       const p = reservedRentalPeriod(
-        r.order.startAt.toISOString(),
-        (r.order.effectiveEndAt ?? r.order.endAt).toISOString(),
+        startAt.toISOString(),
+        rentalOrderDueAt(r.order),
         r.status === "picked_up" ? "FULFILLED" : "CONFIRMED",
         r.order.ruleSnapshot as unknown as RentalRuleConfig,
-        clock, loads.get(r.orderId),
+        clock, collected.allocations.get(r.id) ?? loads.get(r.orderId) ?? carriers.get(r.orderId),
       );
       return {
         orderId: r.orderId,

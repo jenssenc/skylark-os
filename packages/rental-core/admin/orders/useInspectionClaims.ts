@@ -1,12 +1,13 @@
 /** 案件只保存恢复所需的引用。属主、订单、原动作和修订全部核实后才解除写入互斥。 */
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { useLocale } from "@rental-os/platform-admin/locale";
 import { CLAIM_ACTIONS, CLAIM_MANAGE, CLAIM_VIEW } from "@rental-os/rental-core";
 import { createRentalStaffClaimsApi, type InspectionClaimFundsView, type InspectionClaimInput, type InspectionClaimReceipt,
   type InspectionClaimsView } from "@rental-os/rental-core/clients/staff";
 import { rentalOrderSessionIdentity, rentalOrderSessionScope, useRentalOrderContext } from "./page-context";
+import { useInsuranceClaimCaseText } from "./insurance-claim-case-messages";
 
 type Reference = Pick<InspectionClaimInput["command"], "operationId" | "expectedRevision" | "action"> & { caseId: string | null };
+type Receipt = Exclude<InspectionClaimReceipt, { status: "unknown" }> & { referenceCleanupPending?: true };
 function parse(value: unknown): Reference | null {
   const ref = value as Reference | null;
   if (!ref || Object.keys(ref).length !== 4 || !CLAIM_ACTIONS.includes(ref.action)
@@ -20,15 +21,16 @@ export function useInspectionClaims(orderId: string, scope: string, parent: {
   matches(value: InspectionClaimFundsView): boolean;
   refreshOrder(): Promise<void>;
 }) {
-  const { t } = useLocale();
+  const { t } = useInsuranceClaimCaseText();
   const { requestOriginal, session, getSession, runtime, references } = useRentalOrderContext();
   const owner = rentalOrderSessionScope(session);
   const key = owner && orderId ? "rental:inspection-claim:v1:" + owner + ":" + orderId : "";
-  const active = useRef(false), running = useRef(false), generation = useRef(0);
+  const active = useRef(false), running = useRef<object | undefined>(undefined), generation = useRef(0);
+  const confirmedRevisions = useRef(new Map<string, number>());
   const [busy, setBusy] = useState(false), [, render] = useState(0);
   const [view, setView] = useState<InspectionClaimsView>();
   const [problem, setProblem] = useState<string>();
-  const [receipt, setReceipt] = useState<Exclude<InspectionClaimReceipt, { status: "unknown" }>>();
+  const [receipt, setReceipt] = useState<Receipt>();
   let storage: Storage | undefined, locks: LockManager | undefined;
   try { storage = window.localStorage; locks = navigator.locks; } catch { /* 无本地存储时仅可查看。 */ }
   const read = () => references.read(storage, key, parse);
@@ -39,7 +41,7 @@ export function useInspectionClaims(orderId: string, scope: string, parent: {
   }) });
   const allowed = (write = false) => {
     const current = getSession();
-    return !!key && current.sessionVerified && current.authenticated && !current.user?.isSaasAdmin
+    return !!key && document.visibilityState !== "hidden" && current.sessionVerified && current.authenticated && !current.user?.isSaasAdmin
       && rentalOrderSessionIdentity(current, runtime.currentSessionEpoch()) === scope
       && current.hasPermission("rental-os:order:view") && current.hasPermission(CLAIM_VIEW)
       && (!write || current.hasPermission(CLAIM_MANAGE));
@@ -63,28 +65,50 @@ export function useInspectionClaims(orderId: string, scope: string, parent: {
     }
     return result;
   };
-  const invalidate = () => { generation.current++; setView(undefined); setReceipt(undefined); setProblem(undefined); };
+  const invalidate = () => {
+    generation.current++; running.current = undefined; confirmedRevisions.current.clear();
+    setView(undefined); setReceipt(undefined); setProblem(undefined); setBusy(false);
+  };
   useLayoutEffect(() => {
-    active.current = true;
+    active.current = true; invalidate();
     return () => { active.current = false; generation.current++; };
   }, [key, scope]);
   useEffect(() => {
     const changed = (event: StorageEvent) => {
       if (event.key === key || event.key === null) { invalidate(); render(n => n + 1); }
     };
-    window.addEventListener("storage", changed);
-    return () => window.removeEventListener("storage", changed);
-  }, [key]);
+    const returned = () => { if (active.current) render(n => n + 1); };
+    const hidden = () => { if (document.visibilityState === "hidden") invalidate(); else returned(); };
+    window.addEventListener("storage", changed); window.addEventListener("pagehide", invalidate);
+    window.addEventListener("pageshow", returned);
+    document.addEventListener("visibilitychange", hidden);
+    return () => {
+      window.removeEventListener("storage", changed); window.removeEventListener("pagehide", invalidate);
+      window.removeEventListener("pageshow", returned);
+      document.removeEventListener("visibilitychange", hidden);
+    };
+  }, [key, scope]);
   const refresh = async () => {
     const ticket = ++generation.current;
     setProblem(undefined); setView(undefined);
     if (!allowed()) return;
     try {
       const next = await api.detail(orderId);
-      if (next.orderId !== orderId) throw new Error(t("请核对原检查订单"));
+      if (next.orderId !== orderId || !Array.isArray(next.cases)) throw new Error(t("请核对原检查订单"));
+      // 已核原收据是版本下限，刷新失联或读到旧版不能重新开放旧案办理。
+      for (const [caseId, revision] of confirmedRevisions.current) {
+        const entries = next.cases.filter(entry => entry.id === caseId);
+        if (entries.length !== 1 || !Number.isSafeInteger(entries[0].revision) || entries[0].revision < revision)
+          throw new Error(t("原单、检查或资金已变化，请重新读取本单争议。"));
+      }
       if (active.current && ticket === generation.current && allowed()) setView(next);
     } catch (error) {
-      if (active.current && ticket === generation.current && allowed()) setProblem(t("争议记录暂不可读，请核对试点权益、原单与地点权限。"));
+      if (active.current && ticket === generation.current && allowed()) {
+        const failure = error as { status?: number; response?: { status?: number } } | undefined;
+        const status = failure?.response?.status ?? failure?.status;
+        if (status === 401 || status === 403 || status === 404) { confirmedRevisions.current.clear(); setReceipt(undefined); }
+        setProblem(t("争议记录暂不可读，请核对试点权益、原单与地点权限。"));
+      }
       throw error;
     }
   };
@@ -95,9 +119,10 @@ export function useInspectionClaims(orderId: string, scope: string, parent: {
     const check = () => { if (!active.current || !allowed(!!input) || generation.current !== ticket) throw stale(); };
     check();
     if (running.current || !storage || !locks || blocked) throw stale();
-    running.current = true; setBusy(true); setReceipt(undefined);
+    const requestId = {}; running.current = requestId; setBusy(true); setReceipt(undefined);
+    let verified: Receipt | undefined;
     try {
-      const result = await locks.request(key, { ifAvailable: true }, async lock => {
+      const result: Receipt = await locks.request(key, { ifAvailable: true }, async lock => {
         check();
         const saved = read();
         const ref = input ? parse({ caseId: input.caseId, action: input.command.action, expectedRevision: input.command.expectedRevision,
@@ -114,22 +139,33 @@ export function useInspectionClaims(orderId: string, scope: string, parent: {
         check();
         if (answer.status === "unknown" || answer.orderId !== orderId || answer.operationId !== ref.operationId
           || answer.action !== ref.action || !answer.caseId || ref.caseId && ref.caseId !== answer.caseId
-          || (answer.status === "committed" ? answer.revision !== ref.expectedRevision + 1 : answer.expectedRevision !== ref.expectedRevision)) throw unknown();
-        references.clear(storage, key, ref);
+          || (answer.status === "committed" ? answer.revision !== ref.expectedRevision + 1 || !Number.isFinite(Date.parse(answer.recordedAt))
+            : answer.expectedRevision !== ref.expectedRevision)) throw unknown();
+        if (answer.status === "committed") confirmedRevisions.current.set(answer.caseId,
+          Math.max(confirmedRevisions.current.get(answer.caseId) ?? 0, answer.revision));
+        try { references.clear(storage, key, ref); }
+        catch { return { ...answer, referenceCleanupPending: true as const }; }
         return answer;
       });
       check();
-      setReceipt(result);
-      // 旧收据与最新案情分别呈现。即使权益已失效，也能单独核实原收据。
+      verified = result; setReceipt(result);
+      // 已核结果与最新案情分别呈现，读取失败保留收据，失权仍撤去页内资料。
+      const refreshedGeneration = generation.current + 1;
       await refresh().catch(() => undefined);
+      if (active.current && generation.current === refreshedGeneration && allowed() && result.referenceCleanupPending)
+        setProblem(previous => [previous, t("原结果已核实，本机引用尚未清理，请继续按原号核对。")].filter(Boolean).join(" · "));
       if (result.status === "rejected") throw new Error(result.message);
       return result;
     } catch (error) {
-      if (active.current && read().pending) { setView(undefined); setProblem(unknown().message); }
+      if (active.current && generation.current === ticket && allowed() && !verified && read().pending) {
+        setView(undefined); setProblem(unknown().message);
+      }
       throw error;
     } finally {
-      running.current = false;
-      if (active.current) { setBusy(false); render(n => n + 1); }
+      if (running.current === requestId) {
+        running.current = undefined;
+        if (active.current) { setBusy(false); render(n => n + 1); }
+      }
     }
   };
   return { view, receipt, problem, pending, busy, refresh, run, invalidate, visible: allowed(), canReadFunds, readFunds,

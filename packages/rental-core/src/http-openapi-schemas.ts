@@ -1555,6 +1555,17 @@ export const RENTAL_HTTP_COMPONENT_SCHEMAS: Record<string, SchemaObject> = {
   ClientFeeItemsResponse: objectOf({ apiVersion: stringSchema, orderId: stringSchema, items: arrayOf(ref("ClientFeeItem")), pendingCount: numberSchema }, ["apiVersion", "orderId", "items", "pendingCount"], false),
   ClientFeeResponseRequest: objectOf({ decision: { type: "string", enum: ["confirmed", "disputed"] }, reason: stringSchema }, ["decision", "reason"]),
   ClientFeeResponseResult: objectOf({ apiVersion: stringSchema, item: ref("ClientFeeItem"), replayed: booleanSchema }, ["apiVersion", "item", "replayed"], false),
+  ClientFeeResponseReceipt: {
+    oneOf: [
+      objectOf({ apiVersion: stringSchema, orderId: stringSchema, inspectionId: stringSchema,
+        exceptionIndex: { type: "integer", minimum: 0 }, operationKey: stringSchema, status: { type: "string", enum: ["unknown"] } },
+      ["apiVersion", "orderId", "inspectionId", "exceptionIndex", "operationKey", "status"], false),
+      objectOf({ apiVersion: stringSchema, orderId: stringSchema, inspectionId: stringSchema,
+        exceptionIndex: { type: "integer", minimum: 0 }, operationKey: stringSchema, status: { type: "string", enum: ["committed"] },
+        decision: { type: "string", enum: ["confirmed", "disputed"] }, respondedAt: { type: "string", format: "date-time" } },
+      ["apiVersion", "orderId", "inspectionId", "exceptionIndex", "operationKey", "status", "decision", "respondedAt"], false)
+    ]
+  },
   ClientMembershipStatus: objectOf(
     {
       apiVersion: stringSchema,

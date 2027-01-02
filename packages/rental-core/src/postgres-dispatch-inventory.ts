@@ -3,7 +3,8 @@
 import { ConflictException, ServiceUnavailableException } from "@nestjs/common";
 import { checkAssignmentWindow } from "./allocation-policy";
 import { RentalInventoryMode } from "./contracts";
-import { peakReservedQuantity, reservedRentalPeriod } from "./occupancy";
+import { peakReservedQuantity } from "./occupancy";
+import { reservationPeriods } from "./postgres-dispatch-occupancy";
 import { readAssetControlReservations, readAssetControls } from "./postgres-asset-control-read";
 import { partnerPoolKey, type PartnerWindow } from "./postgres-partner-supply";
 import { readSupplyAssignments, readWaitlistAssetHolds, readWaitlistBalances, readWaitlistReservations } from "./postgres-waitlist-matching";
@@ -90,24 +91,24 @@ export interface DispatchCargo {
 
 const factLimit = 10000;
 type Occupancy = DispatchCargo["period"] & { quantity: number };
-type Pool = { inventoryMode: RentalInventoryMode; orders: Map<string, number>; withheld: number; inTransit: number; periods: Occupancy[] };
+type Pool = { inventoryMode: RentalInventoryMode; orders: Map<string, number>; withheld: number; periods: Occupancy[] };
 
 /** 单件还须能从上一单归还地点接到本次装车，并从本次归还地点接到下一单。机号不另扣同池数量。 */
 async function checkOtherLoads(tx: DispatchTx, actor: DispatchActor, loading: Map<string, DispatchCargo>,
   cargo: Map<string, DispatchCargo>, reservations: Awaited<ReturnType<typeof readWaitlistReservations>>, now: Date) {
   const { tenantId, workspaceId } = actor;
-  const { occupancy, loads, inTransit } = await readSupplyAssignments(tx, tenantId, workspaceId,
+  const { occupancy, loads, collections } = await readSupplyAssignments(tx, tenantId, workspaceId,
     [...loading.keys()], reservations, now, factLimit, new Set(cargo.keys()));
   for (const [id, { order, period }] of loading) {
     const rows = occupancy.get(id);
     if (!rows?.some(row => row.orderId === order.id && row.locationId === order.fulfillmentLocationId))
       throw new ServiceUnavailableException("装车单件缺少对应的原预占");
-    if (rows.some(row => row.orderId !== order.id && (row.status === "picked_up" || loads.get(row.orderId)?.departed || inTransit.has(row.orderId))))
+    if (rows.some(row => row.orderId !== order.id && (row.status === "picked_up" || loads.get(row.orderId)?.departed)))
       throw new ConflictException("装车单件已在途或仍缺原归还依据");
     const result = checkAssignmentWindow(order, { id, locationId: order.fulfillmentLocationId }, rows, period);
     if (typeof result === "string") throw new ConflictException(result);
   }
-  return { loads, inTransit };
+  return { loads, collections };
 }
 
 /** 同型号中尚未落实机号的其他订单也要留量。原管控和调拨按实物取并集，
@@ -147,7 +148,7 @@ export async function checkDispatchInventory(tx: DispatchTx, actor: DispatchActo
     for (const row of order.reservations) {
       if (row.status !== "CONFIRMED" || row.releasedQuantity === row.quantity) continue;
       const inventoryMode = inventoryModeFor(row.itemGroup.inventoryMode);
-      const pool = pools.get(row.itemGroupId) ?? { inventoryMode, orders: new Map<string, number>(), withheld: 0, inTransit: 0, periods: [] };
+      const pool = pools.get(row.itemGroupId) ?? { inventoryMode, orders: new Map<string, number>(), withheld: 0, periods: [] };
       if (row.locationId !== locationId || pool.inventoryMode !== inventoryMode) throw new ConflictException("装车库存池来源不一致");
       pool.orders.set(order.id, (pool.orders.get(order.id) ?? 0) + row.quantity - row.releasedQuantity);
       pools.set(row.itemGroupId, pool);
@@ -188,28 +189,24 @@ export async function checkDispatchInventory(tx: DispatchTx, actor: DispatchActo
   const reservations = await readWaitlistReservations(tx, tenantId, workspaceId, locationId, [...pools.keys()],
     { ...first, additional, consumableIds }, now, factLimit);
   if (reservations.length > factLimit) throw new ServiceUnavailableException("装车预占超出本次完整核对范围");
-  const { loads, inTransit } = await checkOtherLoads(tx, actor, loading, cargo, reservations, now);
+  const observed = await checkOtherLoads(tx, actor, loading, cargo, reservations, now);
   for (const row of reservations) {
     const orderId = row.order.id, quantity = row.quantity - row.releasedQuantity;
     if (!quantity) continue;
     const pool = pools.get(row.itemGroupId)!;
-    // 已发出未验收的份额贯穿本次装车窗，不能再按原预计租期扣第二次。
-    if (inTransit.has(orderId)) {
-      pool.inTransit += quantity;
-      continue;
-    }
-    const period = reservedRentalPeriod(row.startAt.toISOString(), row.endAt.toISOString(), row.status,
-      row.order.ruleSnapshot, now, loads.get(orderId));
     const entry = cargo.get(orderId);
     if (entry) {
       if (row.status !== "CONFIRMED" || !pool.orders.has(orderId)) throw new ConflictException("装车单据与原预占状态不符");
       pool.orders.set(orderId, pool.orders.get(orderId)! - quantity);
-      if (entry.period.startAt < period.startAt) period.startAt = entry.period.startAt;
-      if (entry.period.endAt > period.endAt) period.endAt = entry.period.endAt;
     }
-    pool.periods.push({ ...period, quantity });
+    // 发出待签、交回待验和逾期由原预占延长。已签收且按期在租的份额只占实际租期及周转，出发再核。
+    for (const { period, quantity: amount } of reservationPeriods(row, now, observed)) {
+      if (entry && entry.period.startAt < period.startAt) period.startAt = entry.period.startAt;
+      if (entry && entry.period.endAt > period.endAt) period.endAt = entry.period.endAt;
+      pool.periods.push({ ...period, quantity: amount });
+    }
   }
-  for (const [id, { inventoryMode, orders, withheld, inTransit: shippingQuantity, periods: rows }] of pools) {
+  for (const [id, { inventoryMode, orders, withheld, periods: rows }] of pools) {
     const quantity = available.get(id);
     if (quantity === undefined || [...orders.values()].some(value => value !== 0))
       throw new ServiceUnavailableException("装车数量缺少对应的原余额或原预占");
@@ -218,7 +215,7 @@ export async function checkDispatchInventory(tx: DispatchTx, actor: DispatchActo
     const endAt = periods.reduce((last, row) => row.endAt > last ? row.endAt : last, periods[0].endAt);
     const required = inventoryMode === RentalInventoryMode.Consumable ? rows.reduce((sum, row) => sum + row.quantity, 0)
       : peakReservedQuantity(rows, startAt, endAt);
-    if (required + shippingQuantity > quantity - withheld)
+    if (required > quantity - withheld)
       throw new ConflictException("从装车到归还周转的同池数量不足，请核对原预占、养护及在途份额");
   }
 }

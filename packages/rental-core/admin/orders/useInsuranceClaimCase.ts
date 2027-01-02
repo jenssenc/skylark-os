@@ -61,6 +61,8 @@ export function useInsuranceClaimCase(props: InsuranceClaimCaseProps) {
   const [view, setView] = useState<InsuranceClaimDetail>(), [receipt, setReceipt] = useState<InsuranceCaseReceipt>();
   const [busy, setBusy] = useState(false), [problem, setProblem] = useState(""), [, redraw] = useState(0);
   const mounted = useRef(false), generation = useRef(0), running = useRef<object | undefined>(undefined), snapshot = useRef(view);
+  const confirmedClaim = useRef<InsuranceClaimReceipt | undefined>(undefined);
+  const confirmedFundRevisions = useRef(new Map<string, number>());
   snapshot.current = view;
   const owner = rentalOrderSessionScope(context.session);
   const key = owner ? "rental:insurance-claim:v1:" + JSON.stringify([owner, orderId, caseId]) : "";
@@ -82,6 +84,8 @@ export function useInsuranceClaimCase(props: InsuranceClaimCaseProps) {
   const api = createRentalStaffInsuranceClaimsApi({ request }), insurance = createRentalStaffInsuranceApi({ request });
   const clear = () => {
     generation.current++; running.current = undefined; snapshot.current = undefined;
+    confirmedClaim.current = undefined;
+    confirmedFundRevisions.current.clear();
     setView(undefined); setPolicies(undefined); setReceipt(undefined); setProblem(""); setBusy(false);
   };
   useLayoutEffect(() => { mounted.current = true; return () => { mounted.current = false; generation.current++; }; }, []);
@@ -100,14 +104,27 @@ export function useInsuranceClaimCase(props: InsuranceClaimCaseProps) {
       current(); snapshot.current = undefined; setView(undefined); setPolicies(undefined);
       const status = (error as { status?: number; response?: { status?: number } } | undefined)?.response?.status
         ?? (error as { status?: number } | undefined)?.status;
-      if (status === 401 || status === 403 || status === 404) setReceipt(undefined);
+      if (status === 401 || status === 403 || status === 404) {
+        confirmedClaim.current = undefined; confirmedFundRevisions.current.clear(); setReceipt(undefined);
+      }
       setProblem(t("理赔读取或办理待核，请核对原案件、保单、权限及原操作号。")); throw error;
     } finally { if (running.current === requestId) { running.current = undefined; if (mounted.current) { setBusy(false); redraw(n => n + 1); } } }
   };
+  const checkDetail = (next: InsuranceClaimDetail, insuranceId: string) => {
+    const confirmed = confirmedClaim.current;
+    const fundRevision = confirmedFundRevisions.current.get(insuranceId);
+    const sources = next.reconciliation?.sources;
+    // 两本原账分别核修订，已核分款不能被较旧的资金明细覆盖。
+    if (!validDetail(next, props, insuranceId) || confirmed?.insuranceId === insuranceId && next.revision < confirmed.revision)
+      throw new Error(t("理赔原件或来源修订已变化，请重新读取。"));
+    if (fundAccess() && fundRevision !== undefined && (sources?.linkRevision === undefined
+      || !Number.isSafeInteger(sources.linkRevision) || sources.linkRevision < fundRevision))
+      throw new Error(t("资金关联与原案件不一致，请重新读取原理赔。"));
+    return next;
+  };
   const fetchDetail = async (insuranceId: string, current: () => void) => {
     const next = await api.detail(orderId, caseId, insuranceId); current();
-    if (!validDetail(next, props, insuranceId)) throw new Error(t("理赔原件或来源修订已变化，请重新读取。"));
-    return next;
+    return checkDetail(next, insuranceId);
   };
   const list = (more = false) => perform(async current => {
     const after = more ? policies?.nextAfter : undefined;
@@ -171,6 +188,17 @@ export function useInsuranceClaimCase(props: InsuranceClaimCaseProps) {
     const checked = claimFundLinkReceipt.safeParse(result).data;
     if (!checked || checked.orderId !== orderId || checked.caseId !== caseId || checked.insuranceId !== original.insuranceId
       || checked.operationId !== operationId) throw new Error(t("请核对分款原操作号。"));
+    if (checked.status === "committed") confirmedFundRevisions.current.set(checked.insuranceId,
+      Math.max(confirmedFundRevisions.current.get(checked.insuranceId) ?? 0, checked.revision));
+    setReceipt({ ...checked, action: "link_funds" }); snapshot.current = undefined; setView(undefined); setPolicies(undefined);
+    try { const next = await fetchDetail(original.insuranceId, current); snapshot.current = next; setView(next); }
+    catch (error) {
+      current();
+      const failure = error as { response?: { status?: number }; status?: number } | undefined;
+      const status = failure?.response?.status ?? failure?.status;
+      if (status === 401 || status === 403 || status === 404) throw error;
+      setProblem(t("原分款收据已核实，最新资金明细待核，请重新读取。"));
+    }
     return checked;
   });
   const verifyCommand = (command: Command, original: InsuranceClaimDetail) => {
@@ -231,6 +259,8 @@ export function useInsuranceClaimCase(props: InsuranceClaimCaseProps) {
         if (!fundAccess() || !checked || checked.orderId !== orderId || checked.caseId !== caseId || checked.insuranceId !== ref.insuranceId
           || checked.operationId !== ref.operationId || (checked.status === "committed" ? checked.revision !== ref.expectedRevision + 1
             : checked.expectedRevision !== ref.expectedRevision)) throw new Error(t("理赔结果未知，仅读取原操作号。"));
+        if (checked.status === "committed") confirmedFundRevisions.current.set(checked.insuranceId,
+          Math.max(confirmedFundRevisions.current.get(checked.insuranceId) ?? 0, checked.revision));
         result = { ...checked, action: "link_funds" };
       } else {
         if (command?.action === "link_funds") throw new Error(t("理赔原操作已变化，请先核对原号。"));
@@ -242,6 +272,8 @@ export function useInsuranceClaimCase(props: InsuranceClaimCaseProps) {
           || !uuid(response.requestId) || ref.requestId !== null && response.requestId !== ref.requestId || !Number.isFinite(Date.parse(response.recordedAt)))
           throw new Error(t("理赔结果未知，仅读取原操作号。"));
         result = response;
+        const confirmed = confirmedClaim.current;
+        if (confirmed?.insuranceId !== response.insuranceId || confirmed.revision < response.revision) confirmedClaim.current = response;
       }
       setReceipt(result); setPolicies(undefined); snapshot.current = undefined; setView(undefined);
       try { references.clear(storage, key, original); }
@@ -267,7 +299,8 @@ export function useInsuranceClaimCase(props: InsuranceClaimCaseProps) {
       throw new Error(t("请沿最新原申请核对保险人结果。"));
     snapshot.current = undefined; setView(undefined); setPolicies(undefined);
     const next = await api.query(orderId, caseId, original.insuranceId, original.latestRequestId); current();
-    if (!validDetail(next, props, original.insuranceId) || next.revision < original.revision) throw new Error(t("理赔原件或来源修订已变化，请重新读取。"));
+    checkDetail(next, original.insuranceId);
+    if (next.revision < original.revision) throw new Error(t("理赔原件或来源修订已变化，请重新读取。"));
     snapshot.current = next; setView(next);
   });
   return { context, t, policies, view, receipt, busy, problem, saved, list, read, allowed, canVerifyPayment, assertView, execute, query,

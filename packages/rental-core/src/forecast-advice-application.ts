@@ -15,7 +15,7 @@ import { ForecastRuns } from "./postgres-forecast-runs";
 import { assessAdvice, assertAdviceTargetRead, currentAdviceTarget, observeAdviceTarget, isMaintenanceTarget, isSupplyTarget, isPricingTarget, isTransferTarget,
   advicePreparationTarget, adviceTargetDeadline } from "./forecast-advice-targets";
 import { RENTAL_MARKETING_EDIT_PERMISSIONS } from "./marketing-plan";
-import { assertTransferPreparationIn, assertTransferCostVisibleIn } from "./forecast-advice-transfer";
+import { assertTransferPreparationIn, assertTransferCostVisibleIn, transferEffectCostGapIn } from "./forecast-advice-transfer";
 import { assertSupplyPreparationIn } from "./forecast-advice-supply";
 import { assertPricingPreparationIn } from "./forecast-advice-pricing";
 import { periodAuthority } from "./postgres-asset-accounting";
@@ -70,8 +70,11 @@ export class ForecastAdviceApplication {
     for (const id of [doc.view.evidence.sourceRunId,doc.view.evidence.evaluationRunId,doc.view.parameters.comparisonRunId]) if (id && !cache.has(id)) {
       await this.runs.read(tx,actor,id);cache.add(id);
     }
+    const costs=doc.view.effect?.transportCosts;
+    return costs ? transferEffectCostGapIn(tx,this.services,actor,costs.records,cache):undefined;
   }
-  private project(actor:ForecastActor,doc:AdviceDocument,at:string,historical=false):ForecastAdvice {
+  private project(actor:ForecastActor,doc:AdviceDocument,at:string,historical=false,
+    transportCostGap?:Awaited<ReturnType<typeof transferEffectCostGapIn>>):ForecastAdvice {
     const v=doc.view,expired=Date.parse(at)>=Date.parse(v.expiresAt);
     // 旧件可能在后继取消/待核后仍留着 effective。只校正当前投影，原历史正文与摘要保持不变。
     const currentState=historical ? v.state:currentAdviceState(v);
@@ -92,6 +95,10 @@ export class ForecastAdviceApplication {
       if (v.preparation && forecastAllows(actor,FORECAST_ADOPT)) actions.push("observe");
     }
     let effect=v.effect;
+    // 原收据和历史正文不变。当前读权或成本原件不足时，只收起金额及成本引用，调拨事实仍按原观察展示。
+    if (effect?.transportCosts && transportCostGap) effect={...effect,
+      transportCosts:{coverage:"unavailable",records:[],paymentObserved:false},
+      gaps:[...new Set([...effect.gaps,transportCostGap])]};
     if (effect && v.kind==="asset_exit" && !exitAuthority(getRequestIdentity(),actor.tenantId,actor.workspaceId).seeCash)
       effect={...effect,received:null,refunded:null,currency:null,gaps:[...new Set([...effect.gaps,"original_funds_scope_limited"])]};
     return {...v,state,effect,adviceHash:hash(doc),actions};
@@ -99,8 +106,8 @@ export class ForecastAdviceApplication {
   async detail(input:string):Promise<ForecastAdvice> {
     const id=readForecastInput(forecastId,input),actor=forecastActor();
     return this.transaction(actor,async tx=>{
-      const doc=await this.store.read(tx,actor,id);await this.visible(tx,actor,doc);
-      return this.project(actor,doc,await adviceClock(tx));
+      const doc=await this.store.read(tx,actor,id),costGap=await this.visible(tx,actor,doc);
+      return this.project(actor,doc,await adviceClock(tx),false,costGap);
     });
   }
   async list(input:ForecastAdviceListQuery):Promise<ForecastAdvicePage> {
@@ -108,8 +115,12 @@ export class ForecastAdviceApplication {
     return this.transaction(actor,async tx=>{
       assertForecastCurrent(actor,q.locationId);
       const result=await this.store.list(tx,actor,q),cache=new Set<string>(),at=await adviceClock(tx);
-      for (const doc of result.documents) await this.visible(tx,actor,doc,cache);
-      return {rows:result.documents.map(doc=>this.project(actor,doc,at)),next:result.next};
+      const rows:ForecastAdvice[]=[];
+      for (const doc of result.documents) {
+        const costGap=await this.visible(tx,actor,doc,cache);
+        rows.push(this.project(actor,doc,at,false,costGap));
+      }
+      return {rows,next:result.next};
     });
   }
   async original(input:string):Promise<ForecastAdviceOriginal> {
@@ -127,10 +138,13 @@ export class ForecastAdviceApplication {
       const head=await this.store.read(tx,actor,value.adviceId),cache=new Set<string>();
       await this.visible(tx,actor,head,cache);
       const page=await this.store.history(tx,actor,value);
-      for (const row of page.rows) await this.visible(tx,actor,row.document,cache);
-      return {rows:page.rows.map(row=>({receipt:row.receipt,
-        // 历史条目展示原状态/时点；不显示可用于新动作的按钮，也不随今天时钟改成过期。
-        advice:{...this.project(actor,row.document,row.receipt.occurredAt,true),actions:[]}})),nextBeforeRevision:page.nextBeforeRevision};
+      const rows:ForecastAdviceHistoryPage["rows"]=[];
+      for (const row of page.rows) {
+        const costGap=await this.visible(tx,actor,row.document,cache);
+        // 历史条目保留原状态/时点；当前 ACL 仍独立裁定可披露的成本，不改原历史或据此生成新动作。
+        rows.push({receipt:row.receipt,advice:{...this.project(actor,row.document,row.receipt.occurredAt,true,costGap),actions:[]}});
+      }
+      return {rows,nextBeforeRevision:page.nextBeforeRevision};
     });
   }
   private async originalIn(tx:Prisma.TransactionClient,actor:ForecastActor,operationId:string,request?:object) {

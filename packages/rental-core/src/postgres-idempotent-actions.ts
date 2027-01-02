@@ -105,13 +105,16 @@ export class RentalIdempotentActionService<TTransaction extends RentalBusinessTe
   /** Read an original receipt only. Absence is unknown, never permission to run. */
   async readReceipt<T>(input: {
     tenantId: string; action: string; key: string; orderId: string | null;
-    replay: (response: unknown) => Promise<T | undefined>;
+    /** 面向本人查询时，不能透露其他订单是否使用过该键。 */
+    hideOtherOrders?: boolean;
+    /** 旧收据可能只存对象编号。仅在服务端以原请求指纹核对追加历史，不向调用端返回指纹。 */
+    replay: (response: unknown, original: { requestHash: string; status?: string }) => Promise<T | undefined>;
   }, tx?: TTransaction): Promise<T | undefined> {
     const read = async () => {
       const original = await this.idempotency.find(input.tenantId, input.action, input.key, tx);
-      if (!original) return undefined;
+      if (!original || (input.hideOtherOrders && original.orderId !== input.orderId)) return undefined;
       if (original.orderId !== input.orderId) throw new ConflictException("原操作收据与当前订单不一致");
-      const result = await input.replay(original.response);
+      const result = await input.replay(original.response, { requestHash: original.requestHash, status: original.status });
       if (result === undefined) throw new ConflictException("原操作收据缺少安全恢复依据，禁止重新执行");
       return result;
     };

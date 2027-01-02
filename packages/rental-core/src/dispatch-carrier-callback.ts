@@ -12,25 +12,26 @@ import { dispatchClock } from "./postgres-dispatch-storage";
 import { readDispatchCarrierEvidence, readDispatchOrigin } from "./postgres-dispatch-source";
 import { dispatchCarrierBinding, dispatchExternalAvailability, dispatchProviderRead, DispatchProviderTimeout } from "./postgres-dispatch-external";
 import type { DispatchActor, DispatchServices, DispatchTx } from "./transport-dispatch-access";
-import type { DispatchCarrierCallbackRequest } from "./transport-dispatch-adapters";
+import type { DispatchCarrierAdapter, DispatchCarrierCallbackAuthority, DispatchCarrierCallbackRequest,
+  DispatchVerifiedCarrierCallback } from "./transport-dispatch-adapters";
 import { dispatchCarrierEvent, dispatchExternalProvider, dispatchExternalTime, type DispatchCarrierCallbackReceipt,
   type DispatchCarrierCallbackLookup, type DispatchCarrierCallbackResult } from "./transport-dispatch-external";
 
 const text = z.string().trim().min(1).max(191);
-const verified = z.object({ tenantId: id, workspaceId: id, locationId: id, orderId: id,
+export const verifiedDispatchCarrierCallback = z.object({ tenantId: id, workspaceId: id, locationId: id, orderId: id,
   provider: dispatchExternalProvider, integrationId: text, bindingId: id, externalOrderId: text,
   direction: z.enum(["outbound", "collection"]), event: dispatchCarrierEvent }).strict();
 const receipt = z.object({ status: z.literal("recorded"), receiptId: z.string().regex(/^[a-f0-9]{64}$/u),
   provider: dispatchExternalProvider, eventId: text, orderId: id,
-  direction: verified.shape.direction, receivedAt: dispatchExternalTime, review: z.literal("original_order") }).strict();
-const originalSource = verified.extend({ originalOperationId: text });
+  direction: verifiedDispatchCarrierCallback.shape.direction, receivedAt: dispatchExternalTime, review: z.literal("original_order") }).strict();
+const originalSource = verifiedDispatchCarrierCallback.extend({ originalOperationId: text });
 const observationRecord = z.object({ receipt, source: originalSource }).strict();
 const originalKey = (source: z.infer<typeof originalSource>) => requestFingerprint([source.tenantId, source.workspaceId,
   source.provider, source.integrationId, source.bindingId, source.orderId, source.direction, source.event.eventId]);
 const action = "rental.dispatch.carrier-observation";
 const unavailable = () => new ServiceUnavailableException("承运回调的原适配、验签或原对象事务参加者尚不可用");
 
-function callbackRequest(input: DispatchCarrierCallbackRequest): DispatchCarrierCallbackRequest {
+export function dispatchCarrierCallbackRequest(input: DispatchCarrierCallbackRequest): DispatchCarrierCallbackRequest {
   if (!input || !dispatchExternalProvider.safeParse(input.provider).success || !text.safeParse(input.integrationId).success
     || !(input.rawBody instanceof Uint8Array) || !input.rawBody.byteLength || input.rawBody.byteLength > 262144
     || !input.headers || typeof input.headers !== "object" || Array.isArray(input.headers))
@@ -51,11 +52,49 @@ function callbackRequest(input: DispatchCarrierCallbackRequest): DispatchCarrier
   return { provider: input.provider, integrationId: input.integrationId, rawBody: new Uint8Array(input.rawBody), headers };
 }
 
-export async function receiveDispatchCarrierCallback(services: DispatchServices,
+type CallbackAdapter = Pick<DispatchCarrierAdapter, "availability" | "original" | "verifyCallback">;
+type CallbackServices = Pick<DispatchServices, "entitlement"> & {
+  external?: { carrier?: CallbackAdapter; callbackAuthority?: DispatchCarrierCallbackAuthority };
+};
+
+/** 原回调与独立事务参加者复用同一原单映射，不能用签名中的地点替代订单原方向。 */
+export async function readDispatchCarrierCallbackOrder(tx: DispatchTx, subject: Readonly<DispatchVerifiedCarrierCallback>) {
+  const { tenantId, workspaceId, orderId, locationId, direction } = subject;
+  const orders = await tx.$queryRaw<{ id: string; fulfillmentLocationId: string; returnLocationId: string | null;
+    actualRentalStartAt: Date | null }[]>(sql`
+    SELECT id,"fulfillmentLocationId","returnLocationId","actualRentalStartAt" FROM rental_orders
+    WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND id=${orderId} AND "fulfillmentMode"='carrier_shipping' FOR UPDATE`);
+  const order = orders.length === 1 ? orders[0] : undefined;
+  if (!order || order.id !== orderId || locationId !== (direction === "outbound" ? order.fulfillmentLocationId
+    : order.returnLocationId ?? order.fulfillmentLocationId)) throw new UnauthorizedException("承运回调未命中原经营空间、地点及寄送订单");
+  return order;
+}
+
+export async function readDispatchCarrierCallbackBinding(tx: DispatchTx, adapter: Pick<CallbackAdapter, "original">,
+  subject: Readonly<DispatchVerifiedCarrierCallback>) {
+  const { tenantId, workspaceId, locationId, orderId, direction, provider, integrationId } = subject;
+  const raw = await adapter.original(tx, { tenantId, workspaceId, locationId }, { orderId, direction });
+  const binding = dispatchCarrierBinding.safeParse(raw).data;
+  if (!binding || binding.tenantId !== tenantId || binding.workspaceId !== workspaceId || binding.locationId !== locationId
+    || binding.orderId !== orderId || binding.direction !== direction || binding.provider !== provider
+    || binding.integrationId !== integrationId || binding.id !== subject.bindingId || binding.externalOrderId !== subject.externalOrderId)
+    throw new UnauthorizedException("承运回执与原申请、外部单或商户绑定不符");
+  return binding;
+}
+
+export async function assertDispatchCarrierCallbackConfiguration(tx: DispatchTx, adapter: Pick<CallbackAdapter, "availability">,
+  subject: Readonly<DispatchVerifiedCarrierCallback>, binding: z.infer<typeof dispatchCarrierBinding>) {
+  const available = dispatchExternalAvailability(await adapter.availability(tx, subject, structuredClone(binding)));
+  if (available.status !== "available" || available.provider !== subject.provider) throw unavailable();
+}
+
+export async function receiveDispatchCarrierCallback(services: CallbackServices,
   input: DispatchCarrierCallbackRequest): Promise<DispatchCarrierCallbackReceipt> {
   const adapter = services.external?.carrier, authority = services.external?.callbackAuthority;
-  if (!adapter || !authority) throw unavailable();
-  const request = callbackRequest(input);
+  if (!adapter || typeof adapter.verifyCallback !== "function" || typeof adapter.original !== "function"
+    || typeof adapter.availability !== "function" || typeof authority?.withOriginal !== "function") throw unavailable();
+  const request = dispatchCarrierCallbackRequest(input);
+  const requestedProvider = request.provider, requestedIntegrationId = request.integrationId;
   let value: unknown;
   try { value = await dispatchProviderRead(signal => adapter.verifyCallback(request, signal)); }
   catch (error) {
@@ -64,8 +103,8 @@ export async function receiveDispatchCarrierCallback(services: DispatchServices,
     if (error instanceof DispatchProviderTimeout) throw new ServiceUnavailableException("原承运回调验签超时，请保留原事件号核对");
     throw unavailable();
   }
-  const parsed = verified.safeParse(value).data;
-  if (!parsed || parsed.provider !== request.provider || parsed.integrationId !== request.integrationId)
+  const parsed = verifiedDispatchCarrierCallback.safeParse(value).data;
+  if (!parsed || parsed.provider !== requestedProvider || parsed.integrationId !== requestedIntegrationId)
     throw new UnauthorizedException("承运回执的签名渠道、原商户或映射不符");
   const subject = Object.freeze({ ...parsed, event: Object.freeze({ ...parsed.event }) });
   let entered = false;
@@ -79,24 +118,12 @@ export async function receiveDispatchCarrierCallback(services: DispatchServices,
     await revalidate();
     const { tenantId, workspaceId, locationId, orderId, direction, provider, integrationId, event } = subject;
     await lockRentalBusinessTenant(tx, tenantId);
-    const orders = await tx.$queryRaw<{ id: string; fulfillmentLocationId: string; returnLocationId: string | null;
-      actualRentalStartAt: Date | null }[]>(sql`
-      SELECT id,"fulfillmentLocationId","returnLocationId","actualRentalStartAt" FROM rental_orders
-      WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND id=${orderId} AND "fulfillmentMode"='carrier_shipping' FOR UPDATE`);
-    const order = orders.length === 1 ? orders[0] : undefined;
-    if (!order || order.id !== orderId || locationId !== (direction === "outbound" ? order.fulfillmentLocationId
-      : order.returnLocationId ?? order.fulfillmentLocationId)) throw new UnauthorizedException("承运回调未命中原经营空间、地点及寄送订单");
+    const order = await readDispatchCarrierCallbackOrder(tx, subject);
     await assertRentalBusinessOrderAccessAfterLock(tx, tenantId, workspaceId, orderId);
     await assertRentalBusinessOperationAccessAfterLock(tx, tenantId, workspaceId, orderId);
     await services.entitlement(tx, subject, RENTAL_INDUSTRY_FEATURES.dispatch);
-    const raw = await adapter.original(tx, { tenantId, workspaceId, locationId }, { orderId, direction });
-    const binding = dispatchCarrierBinding.safeParse(raw).data;
-    if (!binding || binding.tenantId !== tenantId || binding.workspaceId !== workspaceId || binding.locationId !== locationId
-      || binding.orderId !== orderId || binding.direction !== direction || binding.provider !== provider
-      || binding.integrationId !== integrationId || binding.id !== subject.bindingId || binding.externalOrderId !== subject.externalOrderId)
-      throw new UnauthorizedException("承运回执与原申请、外部单或商户绑定不符");
-    const available = dispatchExternalAvailability(await adapter.availability(tx, subject, binding));
-    if (available.status !== "available" || available.provider !== provider) throw unavailable();
+    const binding = await readDispatchCarrierCallbackBinding(tx, adapter, subject);
+    await assertDispatchCarrierCallbackConfiguration(tx, adapter, subject, binding);
     const receivedAt = await dispatchClock(tx);
     const originalEvents = await tx.rentalCarrierShipmentEvent.findMany({ where: { tenantId, workspaceId, orderId },
       orderBy: [{ occurredAt: "asc" }, { createdAt: "asc" }, { id: "asc" }],

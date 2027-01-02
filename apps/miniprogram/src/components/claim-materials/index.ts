@@ -6,7 +6,7 @@ import { contextVersion, currentSession, principalVersion, sessionEvents } from 
 type Material = ClientInspectionClaimMaterials["materials"][number];
 interface Instance {
   data: { orderId: string; available: boolean; busy: boolean; loaded: boolean; error: string;
-    items: Array<Material & { label: string; disclosed: string }>; selected: string; image: string };
+    items: Array<Material & { label: string; inspection: string; exception: string; uploaded: string; disclosed: string }>; selected: string; image: string };
   setData(value: Record<string, unknown>): void;
   epoch: number; shown: boolean; unsubscribe?: () => void;
   clear(): void; current(epoch: number, scope: string): boolean;
@@ -15,6 +15,11 @@ function owner() {
   const session = currentSession();
   return session?.customer.customerType === "personal"
     ? JSON.stringify([principalVersion(), contextVersion(), session.tenantCode, session.customer.customerId, session.serviceCode]) : "";
+}
+
+function materialTime(value?: string) {
+  if (!value || !Number.isFinite(Date.parse(value))) return "待核实";
+  return new Date(value).toISOString().replace("T", " ").replace("Z", " UTC");
 }
 
 Component({
@@ -51,8 +56,13 @@ Component({
         const view = await claimMaterials.list(orderId);
         if (!this.current(epoch, scope)) return;
         if (view.orderId !== orderId || !Array.isArray(view.materials)) throw new Error();
-        this.setData({ loaded: true, items: view.materials.map((item, index) => ({ ...item,
-          label: "检查照片 " + (index + 1), disclosed: item.disclosedAt.replace("T", " ").slice(0, 16) + " UTC" })) });
+        this.setData({ loaded: true, items: view.materials.map((item, index) => {
+          const exceptionIndex = item.source?.exceptionIndex;
+          return { ...item, label: "检查照片 " + (index + 1),
+            inspection: item.source?.inspectionId || "待核实",
+            exception: Number.isInteger(exceptionIndex) && exceptionIndex >= 0 ? String(exceptionIndex + 1) : "待核实",
+            uploaded: materialTime(item.uploadedAt), disclosed: materialTime(item.disclosedAt) };
+        }) });
       } catch {
         if (this.current(epoch, scope)) this.setData({ items: [], error: "材料或查看权限暂不可核对，请重新读取。" });
       } finally { if (this.current(epoch, scope)) this.setData({ busy: false }); }

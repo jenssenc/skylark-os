@@ -6,6 +6,11 @@ import { Receipt } from "./SiteIcon";
 
 type Material = ClientInspectionClaimMaterials["materials"][number];
 
+function materialTime(value?: string) {
+  if (!value || !Number.isFinite(Date.parse(value))) return undefined;
+  return new Date(value).toISOString();
+}
+
 export function ClaimMaterials({ orderId, current, en }: { orderId: string; current(): boolean; en: boolean }) {
   const [items, setItems] = useState<Material[]>();
   const [selected, setSelected] = useState<{ id: string; url: string }>();
@@ -72,12 +77,21 @@ export function ClaimMaterials({ orderId, current, en }: { orderId: string; curr
     {items?.length === 0 && <p role="status">{en ? "No files have been shared with you." : "目前没有向你披露的材料。"}</p>}
     {items?.map((item, index) => {
       const open = selected?.id === item.materialId;
+      const uploadedAt = materialTime(item.uploadedAt);
+      const disclosedAt = materialTime(item.disclosedAt);
+      const unverified = en ? "Not verified" : "待核实";
+      const exceptionIndex = item.source?.exceptionIndex;
       const label = en ? `Inspection photo ${index + 1}` : `检查照片 ${index + 1}`;
       return <div className="claim-material" key={item.materialId}>
         <button type="button" className="button button-outline" aria-expanded={open} disabled={busy} onClick={() => void view(item)}>
           {open ? (en ? "Hide" : "收起") : label}
         </button>
-        <time dateTime={item.disclosedAt}>{en ? "Shared " : "披露于 "}{item.disclosedAt.slice(0, 16).replace("T", " ")} UTC</time>
+        <dl className="spec-list">
+          <div><dt>{en ? "Original inspection" : "原检查编号"}</dt><dd>{item.source?.inspectionId || unverified}</dd></div>
+          <div><dt>{en ? "Exception item" : "异常项"}</dt><dd>{Number.isInteger(exceptionIndex) && exceptionIndex >= 0 ? exceptionIndex + 1 : unverified}</dd></div>
+          <div><dt>{en ? "Uploaded" : "上传时间"}</dt><dd><time dateTime={uploadedAt}>{uploadedAt ? uploadedAt.replace("T", " ").replace("Z", " UTC") : unverified}</time></dd></div>
+          <div><dt>{en ? "Shared" : "披露时间"}</dt><dd><time dateTime={disclosedAt}>{disclosedAt ? disclosedAt.replace("T", " ").replace("Z", " UTC") : unverified}</time></dd></div>
+        </dl>
         {open && <img src={selected.url} alt={label} onError={() => { clear(); setFailed(true); }} />}
       </div>;
     })}

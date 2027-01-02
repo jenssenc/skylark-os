@@ -16,7 +16,7 @@ import { assertForecastCurrent, forecastAllows, type ForecastActor } from "./for
 import { ACQUISITION_COST_VIEW } from "./acquisition-cost-basis";
 import { DISPATCH_VIEW } from "./transport-dispatch";
 import { dispatchActor, enterDispatch } from "./transport-dispatch-access";
-import { dispatchCostView } from "./postgres-dispatch-costs";
+import { decodeDispatchCost, decodeDispatchCostEvent, dispatchCostView, verifyDispatchCostAccess, type DispatchCostRow } from "./postgres-dispatch-costs";
 import { requireRentalIndustryEntitlement, RENTAL_INDUSTRY_FEATURES } from "./industry-entitlements";
 import type { ForecastServices } from "./forecast-application";
 import type { ForecastSourceRun } from "./forecast";
@@ -78,6 +78,53 @@ export async function assertTransferCostVisibleIn(tx:Prisma.TransactionClient,se
   await enterDispatch(tx,authority,services.dispatchServices,true);
   await dispatchCostView(tx,authority,services.dispatchServices,id);
   authority.current();cache.add(key);
+}
+/** 已保存的效果不是永久读权。成批核当次成本修订与当前原件，复用原成本 ACL/来源校验，
+ * 只决定能否披露冻结金额；后来更正不回写旧效果，也不抹掉独立可核的调拨结果。 */
+export async function transferEffectCostGapIn(tx:Prisma.TransactionClient,services:ForecastServices,actor:ForecastActor,
+  records:NonNullable<ForecastAdviceEffect["transportCosts"]>["records"],cache=new Set<string>()) {
+  if (!records.length) return;
+  const basis="actual_transport_cost_basis_not_observed" as const;
+  const key=(record:typeof records[number])=>"forecast-transfer-effect-cost:"+hash(record);
+  // 原结果最多两次交接、每次五十份成本。旧件越界或重复不截成“全部可核”。
+  if (records.length>100 || records.some(record=>!record.costId || !Number.isSafeInteger(record.revision) || record.revision<1)
+    || new Set(records.map(record=>hash([record.costId,record.revision]))).size!==records.length) return basis;
+  const pending=records.filter(record=>!cache.has(key(record)));
+  if (!pending.length) return;
+  try {
+    const authority=dispatchActor(ACQUISITION_COST_VIEW);
+    if (authority.tenantId!==actor.tenantId || authority.workspaceId!==actor.workspaceId || authority.userId!==actor.userId)
+      throw new ForbiddenException("运输成本与分析身份不符");
+    await enterDispatch(tx,authority,services.dispatchServices,true);
+    const rows=await tx.$queryRaw<Array<DispatchCostRow & { originalRevision:number;originalBody:unknown;
+      originalDigest:string;originalRecordedAt:Date }>>(sql`
+      SELECT c.*,e.revision AS "originalRevision",e.body AS "originalBody",e.digest AS "originalDigest",e."recordedAt" AS "originalRecordedAt"
+      FROM jsonb_to_recordset(CAST(${JSON.stringify(pending.map(record=>({id:record.costId,revision:record.revision})))} AS JSONB))
+        AS expected(id text,revision integer)
+      JOIN rental_dispatch_costs c ON c."tenantId"=${actor.tenantId} AND c."workspaceId"=${actor.workspaceId} AND c.id=expected.id
+      JOIN rental_dispatch_cost_events e ON e."tenantId"=c."tenantId" AND e."workspaceId"=c."workspaceId" AND e.id=c.id
+        AND e.revision=expected.revision LIMIT ${pending.length+1}`);
+    if (rows.length!==pending.length) return basis;
+    const byOriginal=new Map(rows.map(row=>[hash([row.id,row.originalRevision]),row]));
+    if (byOriginal.size!==pending.length) return basis;
+    // 来源/资产缓存只属于本次读取；同一调拨的多份成本不逐份重查相同原事件。
+    const observed:NonNullable<Parameters<typeof verifyDispatchCostAccess>[4]>={sources:new Map(),assets:new Set(),lots:new Set()};
+    for (const record of pending) {
+      const row=byOriginal.get(hash([record.costId,record.revision]));
+      if (!row) return basis;
+      const current=decodeDispatchCost(row),original=decodeDispatchCostEvent(actor,{id:row.id,revision:row.originalRevision,
+        body:row.originalBody,digest:row.originalDigest,recordedAt:row.originalRecordedAt}).after;
+      if (current.revision<original.revision || original.status!=="confirmed" || original.fields.currency!==record.currency
+        || sumMoney(original.fields.lines.map(line=>line.amount))!==record.amount) return basis;
+      await verifyDispatchCostAccess(tx,authority,services.dispatchServices,current,observed);
+      await verifyDispatchCostAccess(tx,authority,services.dispatchServices,original,observed);
+    }
+    authority.current();pending.forEach(record=>cache.add(key(record)));
+  } catch (error) {
+    if (error instanceof ForbiddenException || error instanceof NotFoundException) return "actual_transport_cost_scope_limited" as const;
+    if (error instanceof ConflictException || error instanceof ServiceUnavailableException) return basis;
+    throw error;
+  }
 }
 async function transferCost(services:ForecastServices,actor:ForecastActor,id:string) {
   const view=await services.dispatch.costs.detail(id),cost=view.record,task=cost.source.task;

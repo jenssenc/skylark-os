@@ -15,6 +15,7 @@ import { preventivePermission } from "./http-preventive-policy";
 import { dispatchPermission } from "./http-dispatch-policy";
 import { inspectionClaimsPermission } from "./http-inspection-claims-policy";
 import { rentalInsurancePermission } from "./http-rental-insurance-policy";
+import { rentalProviderCallbackRoute } from "./provider-callback-route";
 import { ACQUISITION_ACTIONS, ACQUISITION_READ_CODES, acquisitionWritePermission, type AcquisitionAction } from "./asset-acquisitions";
 import type { Prisma, PrismaClient } from "@prisma/client";
 import {
@@ -1216,7 +1217,8 @@ class RentalApiAuthGuard implements CanActivate {
     const path = matchableRequestPath(request.url), method = request.method.toUpperCase();
     const get = /^\/client\/v1\/(?:auth\/(?:me|contribution-context)|contribution-page-access|catalog|my\/orders|orders\/[A-Za-z0-9][A-Za-z0-9._:-]{0,190}(?:\/cancel-receipt|\/fee-items|\/payment-intents\/[A-Za-z0-9][A-Za-z0-9._:-]{0,190})?|quotes\/[A-Za-z0-9][A-Za-z0-9._:-]{0,190}|membership\/(?:corporates|booking-options)|profile(?:\/addresses)?)$/u;
     const post = /^\/client\/v1\/(?:availability|orders\/[A-Za-z0-9][A-Za-z0-9._:-]{0,190}\/cancel\/preview)$/u;
-    if (!(method === 'GET' && get.test(path) || method === 'POST' && post.test(path))) {
+    const feeReceipt = /^\/client\/v1\/orders\/[A-Za-z0-9][A-Za-z0-9._:-]{0,190}\/fee-items\/[A-Za-z0-9][A-Za-z0-9._:-]{0,190}\/(?:0|[1-9][0-9]*)\/response-receipt$/u;
+    if (!(method === 'GET' && (get.test(path) || feeReceipt.test(path)) || method === 'POST' && post.test(path))) {
       throw new ForbiddenException('该接口不是已注册的客户端只读复验入口');
     }
     this.clientReadRevalidations.add(request);
@@ -1323,6 +1325,15 @@ class RentalApiAuthGuard implements CanActivate {
       throw new ForbiddenException("该接口未向员工小程序开放");
     }
     const permissions = staffApiRequest && isStaffAuthPath(path) ? [] : requiredPermissions(request.method, path);
+
+    // 回执只准进入独立验签处理器。租户、空间与原单来自受信回执，不能从请求身份补入。
+    if (rentalProviderCallbackRoute(request)) {
+      const identity = getRequestIdentity();
+      if (staffApiRequest || request.user || request.client && request.client !== request.socket
+        || !identity || Reflect.ownKeys(identity).length)
+        throw new ForbiddenException("外部业务回执不得借用已有身份");
+      return true;
+    }
 
     if (request.method === "POST" && path === "/public/demo-requests") {
       if (!this.clientRateLimit) throw new UnauthorizedException("预约提交安全策略未就绪");

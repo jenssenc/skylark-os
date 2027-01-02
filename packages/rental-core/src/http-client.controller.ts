@@ -551,6 +551,18 @@ export class ClientApiController {
     return this.api.feeItems(currentClient(req), id);
   }
 
+  @Get("orders/:id/fee-items/:inspectionId/:exceptionIndex/response-receipt")
+  async feeResponseReceipt(@Req() req: ClientRequest, @Param("id") id: string, @Param("inspectionId") inspectionId: string, @Param("exceptionIndex") index: string) {
+    const key = rentalHttpIdempotencyKey(req);
+    if (!key) throw new BadRequestException("核对原费用回应必须携带 Idempotency-Key");
+    if (!/^(0|[1-9][0-9]*)$/.test(index) || !Number.isSafeInteger(Number(index))) throw new BadRequestException("异常序号无效");
+    const original = structuredClone(currentClient(req));
+    const receipt = await this.api.feeResponseReceipt(original, id, inspectionId, Number(index), key);
+    await this.revalidateContributionRead(req, original,
+      `/api/client/v1/orders/${encodeURIComponent(id)}/fee-items/${encodeURIComponent(inspectionId)}/${index}/response-receipt`);
+    return receipt;
+  }
+
   @Post("orders/:id/fee-items/:inspectionId/:exceptionIndex/response")
   respondToFee(@Req() req: ClientRequest, @Param("id") id: string, @Param("inspectionId") inspectionId: string, @Param("exceptionIndex") exceptionIndex: string, @Body() body: ClientFeeResponseRequestDto) {
     return this.api.respondToFee(currentClient(req), id, inspectionId, Number(exceptionIndex), body, req);

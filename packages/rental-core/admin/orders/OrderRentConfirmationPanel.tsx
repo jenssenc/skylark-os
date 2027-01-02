@@ -30,14 +30,18 @@ function accessDenied(error: unknown) {
 /** 原归还分配号是份额的定位键。部分归还可共用领取号，实际地点沿该项的原预约核对。 */
 function lotAllocationRows(order: RentalOrder, line: RentBasisLine) {
   const reservations = new Map(order.reservations.map(row => [row.id, row]));
+  const bundle = order.lines.find(item => item.id === line.originalOrderLineId)?.inventoryMode === RentalInventoryMode.Bundle;
   return order.allocations.filter(row => row.orderId === order.id && row.orderLineId === line.originalOrderLineId
     && row.status === "returned" && !row.assetId && row.quantity > 0).map(row => {
     const reservation = row.metadata?.reservationId ? reservations.get(row.metadata.reservationId) : undefined;
     const locationId = reservation?.locationId ?? row.metadata?.locationId;
-    const mismatch = (row.itemGroupId && row.itemGroupId !== line.itemGroupId) || (reservation &&
-      (reservation.orderId !== order.id || reservation.orderLineId !== row.orderLineId || reservation.itemGroupId !== line.itemGroupId
+    // 报价行保留套装身份，选择经营批次时只按本次交接的组成型号和预占地点查找。
+    const itemGroupId = bundle ? row.itemGroupId : line.itemGroupId;
+    const mismatch = (bundle && (!reservation || !itemGroupId || itemGroupId === line.itemGroupId))
+      || (row.itemGroupId && row.itemGroupId !== itemGroupId) || (reservation &&
+      (reservation.orderId !== order.id || reservation.orderLineId !== row.orderLineId || reservation.itemGroupId !== itemGroupId
         || row.metadata?.locationId && reservation.locationId !== row.metadata.locationId));
-    return { ...row, locationId: mismatch ? undefined : locationId };
+    return { ...row, itemGroupId, locationId: mismatch ? undefined : locationId };
   });
 }
 
@@ -49,8 +53,27 @@ export function lotRentIssue(order: RentalOrder, line: RentBasisLine) {
     return "原订单行已取消部分数量或与原报价不一致";
   const rows = lotAllocationRows(order, line);
   if (!rows.length) return "此报价行暂无可核对的已归还数量分配项";
-  if (rows.some(row => !row.locationId) || rows.reduce((total, row) => total + row.quantity, 0) !== line.quantity)
+  if (rows.some(row => !row.locationId || !row.itemGroupId || !Number.isSafeInteger(row.quantity))
+    || new Set(rows.map(row => row.id)).size !== rows.length)
     return "原分配地点或归还数量待核，请先核对交接记录";
+  if (original.inventoryMode === RentalInventoryMode.Bundle) {
+    // 分批归还的多个分配项可以对应同一次预占。同池散租属于另一原行，不能在这里补足数量。
+    const parts = order.reservations.filter(row => row.orderLineId === original.id);
+    const remaining = new Map(parts.map(row => [row.id, row.quantity]));
+    const problem = "套装组成与交接数量待核，请逐项核对原预占和归还记录";
+    if (!parts.length || parts.length !== remaining.size || parts.some(row => row.orderId !== order.id
+      || row.status !== "released" || row.releasedQuantity !== row.quantity || !Number.isSafeInteger(row.quantity) || row.quantity <= 0)
+      || order.allocations.some(row => row.orderLineId === original.id && row.status !== "released"
+        && (row.orderId !== order.id || row.status !== "returned" || row.assetId))) return problem;
+    for (const row of rows) {
+      const id = row.metadata?.reservationId;
+      if (!id || !remaining.has(id)) return problem;
+      remaining.set(id, remaining.get(id)! - row.quantity);
+    }
+    if ([...remaining.values()].some(quantity => quantity !== 0)) return problem;
+  } else if (original.inventoryMode !== RentalInventoryMode.Quantity || rows.reduce((sum, row) => sum + row.quantity, 0) !== line.quantity) {
+    return "原分配地点或归还数量待核，请先核对交接记录";
+  }
   if (rows.length > 400) return "一次最多选择30个批次、400份";
 }
 
@@ -121,8 +144,7 @@ export function OrderRentConfirmationPanel({ order, scopeKey, basis, checkingBas
     .map(value => ({ label: t("报价行") + " " + value, value }));
   const lotLines = canAssignLots && basis?.status === "available" && basis.lineLinkStatus === "available"
     ? basis.groups.flatMap(group => group.lines).filter(line => line.net != null && line.originalOrderLineId
-      && !completed.has(line.quoteLine) && !basis.previewTokens[line.quoteLine] && order.lines.some(item =>
-        item.id === line.originalOrderLineId && item.inventoryMode === RentalInventoryMode.Quantity) && !lotRentIssue(order, line)) : [];
+      && !completed.has(line.quoteLine) && !basis.previewTokens[line.quoteLine] && !lotRentIssue(order, line)) : [];
   for (const line of lotLines) {
     const name = order.lines.find(item => item.id === line.originalOrderLineId)?.itemGroupName;
     options.push({ label: [t("报价行") + " " + line.quoteLine, name, t("经营批次")].join(" · "), value: line.quoteLine });
@@ -326,7 +348,7 @@ function LotRentEditor({ order, line, scopeKey, disabled, onPrepared, onDirty }:
   const ready = list.isSuccess && !list.isPlaceholderData && !denied && authorized();
   const candidates = ready ? list.data.pages.flatMap(page => page.rows).filter(lot => lot.currency === order.currency) : [];
   const lots = new Map(allocations.map(allocation => {
-    return [allocation.id, candidates.filter(lot => lot.itemGroupId === line.itemGroupId && lot.locationId === allocation.locationId)];
+    return [allocation.id, candidates.filter(lot => lot.itemGroupId === allocation.itemGroupId && lot.locationId === allocation.locationId)];
   }));
   const version = useRef({ choices, evidence, pages: list.data });
   version.current = { choices, evidence, pages: ready ? list.data : undefined };
@@ -382,7 +404,7 @@ function LotRentEditor({ order, line, scopeKey, disabled, onPrepared, onDirty }:
         {allocations.map(allocation => {
           const parts = choices.filter(row => row.allocationId === allocation.id);
           const assigned = parts.reduce((total, part) => total + (part.quantity ?? 0), 0);
-          const item = allocation.metadata?.itemGroupName || line.itemGroupId;
+          const item = allocation.metadata?.itemGroupName || allocation.itemGroupId;
           const place = allocation.locationId === order.fulfillmentLocationId ? order.fulfillmentLocationName || allocation.locationId : allocation.locationId;
           const options = lots.get(allocation.id) ?? [];
           const pickup = allocation.metadata?.pickupReceipt;

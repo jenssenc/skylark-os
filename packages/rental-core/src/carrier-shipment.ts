@@ -28,22 +28,29 @@ interface ShipmentPageEvent {
 
 type ShipmentBillingStage = NonNullable<RentalOrderPage["shipments"]>[number]["billingStage"];
 
+/** 只比对同一方向的两端。返程可另选承运商，也可沿用去程单号。 */
+function sameParcel(start: ShipmentPageEvent, end: ShipmentPageEvent) {
+  return start.carrierName === end.carrierName && start.trackingNumber === end.trackingNumber && start.occurredAt <= end.occurredAt;
+}
+
 /** 按整单核对原签收、交寄凭证和实际起租时间，缺失或冲突时留待核实。 */
 export function shipmentBillingStage(events: readonly ShipmentPageEvent[], actualRentalStartAt?: string): ShipmentBillingStage {
-  const dispatch = events.filter(event => event.type === "outbound_dispatched");
-  if (dispatch.length !== 1 || !dispatch[0].hasEvidence) return;
-  if (!actualRentalStartAt) {
-    return events.length === 1 ? "awaiting_signature" : undefined;
+  const milestones = new Map<string, ShipmentPageEvent>();
+  for (const event of events) {
+    if (event.orderId !== events[0].orderId || !event.hasEvidence || !event.carrierName?.trim() || !event.trackingNumber?.trim()
+      || !Number.isFinite(event.occurredAt.getTime()) || milestones.has(event.type)
+      || !RENTAL_CARRIER_SHIPMENT_EVENT_TYPES.some(type => type === event.type)) return;
+    milestones.set(event.type, event);
   }
-  const signed = events.filter(event => event.type === "customer_signed");
-  if (signed.length !== 1 || !signed[0].hasEvidence || signed[0].occurredAt.getTime() !== timestamp(actualRentalStartAt)
-    || signed[0].occurredAt < dispatch[0].occurredAt) return;
-  const handoff = events.filter(event => event.type === "customer_handoff");
-  const received = events.filter(event => event.type === "warehouse_received");
-  if (!handoff.length) return received.length ? undefined : "started";
-  if (handoff.length !== 1 || !handoff[0].hasEvidence) return;
-  if (received.length > 1 || received.length && received[0].occurredAt < handoff[0].occurredAt) return;
-  return carrierBillableWindow({ signedAt: signed[0].occurredAt, handoffAt: handoff[0].occurredAt }) ? "stopped" : undefined;
+  const dispatch = milestones.get("outbound_dispatched");
+  if (!dispatch) return;
+  if (!actualRentalStartAt) return events.length === 1 ? "awaiting_signature" : undefined;
+  const signed = milestones.get("customer_signed");
+  if (!signed || !sameParcel(dispatch, signed) || signed.occurredAt.getTime() !== timestamp(actualRentalStartAt)) return;
+  const handoff = milestones.get("customer_handoff"), received = milestones.get("warehouse_received");
+  if (!handoff) return received ? undefined : "started";
+  if (received && !sameParcel(handoff, received)) return;
+  return carrierBillableWindow({ signedAt: signed.occurredAt, handoffAt: handoff.occurredAt }) ? "stopped" : undefined;
 }
 
 /** 与 queryOrders 的订单字段匹配一致。仅命中运单号时，同单其它号码不出现在结果中。 */

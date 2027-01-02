@@ -162,7 +162,7 @@ import { type RentalConfigStore } from "./postgres-core-configuration";
 import { RentalServiceCapacityService } from "./postgres-service-capacity";
 import { serviceCancellationAmounts, type ServiceCancellationSelection } from "./service-cancellation";
 
-import { DEFAULT_BUSINESS_TIME_ZONE, businessDateKey, businessTimeOfDay, businessDateKeyFromIndex, businessDayIndex, businessInstantAt, businessYearFromDateKey, isCalendarDateKey, businessHoursError } from "./business-day";
+import { DEFAULT_BUSINESS_TIME_ZONE, businessDateKey, businessTimeOfDay, businessDateKeyFromIndex, businessDayIndex, businessInstantAt, businessYearFromDateKey, isCalendarDateKey, businessHoursError, isValidTimeZone } from "./business-day";
 import {
   applyRangeFieldsToDay,
   assertRangeDateTimeScope,
@@ -186,7 +186,8 @@ import { buildMarketingSchedule, marketingScheduleRange } from "./marketing-sche
 import { resolveQuoteServices, resolveExchangeServices } from "./service-catalog";
 import { applyPricingGroupSecurityRateOverrides, computeSecurityAmounts, type SecurityLineInput, type RentalPricingSecurityRateOverride, validateSecurityRateCoverage, validateSecurityRules } from "./security-deposit";
 import { hasOriginalRentalCurrency, roundMoney } from "./money";
-import { computeEarlyReturnRefund, hasWholeEarlyReturnReduction, type EarlyReturnRefund } from "./early-return";
+import { computeEarlyReturnRefund, computeEarlyReturnServiceRefund, hasWholeEarlyReturnReduction, type EarlyReturnRefund } from "./early-return";
+import { inspectionPossessionStart } from "./allocation-pickup-evidence";
 import { rentalOrderDueAt } from "./carrier-shipment";
 import { extensionPaymentRequired } from "./extension-lifecycle";
 import { exchangeBasis } from "./exchange-inspection";
@@ -7898,7 +7899,7 @@ export class RentalBusinessService<TTransaction extends RentalBusinessRuntimeTra
   calculateEarlyReturnRefund(
     tenantId: string, context: BusinessContext, quote: RentalQuoteSnapshotV1, scheduledEndAt: string, returnedAt: string,
     extensionRentalAmount = 0, extensionPricing?: RentalOrderExtension["pricingSnapshot"],
-    orderSnapshot?: Pick<RentalOrder, "ruleSnapshot"> & Partial<Pick<RentalOrder, "id" | "tenantId" | "currency" | "payableAmount" | "adjustmentAmount" | "startAt" | "endAt" | "effectiveEndAt" | "allocations" | "lines" | "serviceSnapshots" | "chargeLines" | "feeReviews" | "finalPayableAmount">>
+    orderSnapshot?: Pick<RentalOrder, "ruleSnapshot"> & Partial<Pick<RentalOrder, "id" | "tenantId" | "currency" | "payableAmount" | "adjustmentAmount" | "startAt" | "endAt" | "effectiveEndAt" | "allocations" | "reservations" | "lines" | "serviceSnapshots" | "chargeLines" | "feeReviews" | "finalPayableAmount">>
       & { rateSnapshot?: RentalPricingRate[]; changes?: RentalOrderChange[] },
     effectiveExtensions?: RentalOrderExtension[]
   ): EarlyReturnRefund {
@@ -7919,8 +7920,7 @@ export class RentalBusinessService<TTransaction extends RentalBusinessRuntimeTra
         basis: ["原提前归还来源已经核减，本次仅观察历史，不另立同来源退款"] };
     }
     const services: RentalOrderServiceOccurrence[] = orderSnapshot?.serviceSnapshots ?? quote.serviceSnapshots ?? [];
-    const serviceRefund = computeEarlyReturnRefund(rule, { scheduledEndAt, returnedAt, totalUnits: 1, unusedUnits: 0,
-      rentalAmount: 0, rentalDiscountAmount: 0, rentalCouponAmount: 0,
+    const serviceRefund = computeEarlyReturnServiceRefund(rule, { scheduledEndAt, returnedAt,
       services: services.map(service => {
         if (![service.amount, service.discountAllocatedAmount ?? 0, service.couponAllocatedAmount ?? 0].every(value => Number.isFinite(value) && value >= 0)) {
           throw new ConflictException("原服务金额及优惠分摊无效，不能自动退款");
@@ -7972,7 +7972,10 @@ export class RentalBusinessService<TTransaction extends RentalBusinessRuntimeTra
       if (!Number.isFinite(maximum) || maximum! < 0) throw new ConflictException("分批归还缺少原应收核减上限");
       return { amount: null, rentalRefund: null, serviceRefund: serviceRefund.serviceRefund,
         maximumAmount: roundMoney(Math.min(maximum!, rule.maxRefundAmount ?? maximum!)), requiresReview: true,
-        basis: ["此前分批归还的实际数量和时点须按原批次核对，不能把全部原数量套用最后归还时间", ...serviceRefund.basis] };
+        basis: ["此前分批归还的实际数量和时点须按原批次核对，不能把全部原数量套用最后归还时间",
+          ...(unchanged && !extensionPricing && !extensionRentalAmount && !effectiveExtensions?.length
+            ? this.partialReturnReviewBasis(tenantId, context, quote, scheduledEndAt, returnedAt, orderSnapshot) : []),
+          ...serviceRefund.basis] };
     }
     const exchangeHistory = orderSnapshot?.changes?.filter(change => change.type === "post_pickup_exchange" && change.status === "applied") ?? [];
     const retainedRental = exchangeHistory.length && effectiveExtensions?.length === 0
@@ -8120,6 +8123,104 @@ export class RentalBusinessService<TTransaction extends RentalBusinessRuntimeTra
       rentalRefund: knownRental, serviceRefund: knownServices, maximumAmount,
       requiresReview: rental.requiresReview || serviceRefund.requiresReview,
       basis: [...rental.basis, ...serviceRefund.basis] };
+  }
+
+  /** Review evidence only: bundle components have physical quantities, not a
+   * producer-owned rental split. Keep that amount unknown even when every
+   * physical batch's original billable units can be verified. No current catalog. */
+  private partialReturnReviewBasis(tenantId: string, context: BusinessContext, quote: RentalQuoteSnapshotV1,
+    scheduledEndAt: string, returnedAt: string,
+    order: Partial<Pick<RentalOrder, "id" | "tenantId" | "startAt" | "allocations" | "reservations" | "lines">> | undefined): string[] {
+    const missing = ["原报价、预占或实际交接依据不完整，逐批计费单位仍待核，不以缺失值计零"];
+    if (!order?.id || order.tenantId !== tenantId || quote.tenantId !== tenantId || !order.lines?.length
+      || !order.allocations?.length || !order.reservations?.length || !quote.pricingContext?.timeZone
+      || !isValidTimeZone(quote.pricingContext.timeZone)
+      || order.startAt !== quote.request.startAt || scheduledEndAt !== quote.request.endAt
+      || !Number.isFinite(Date.parse(returnedAt)) || Date.parse(returnedAt) < Date.parse(quote.request.startAt)
+      || order.lines.length !== quote.request.lines.length
+      || new Set(order.lines.map(line => line.id)).size !== order.lines.length
+      || new Set(order.allocations.map(row => row.id)).size !== order.allocations.length
+      || new Set(order.reservations.map(row => row.id)).size !== order.reservations.length
+      || order.allocations.some(row => !order.lines!.some(line => line.id === row.orderLineId))) return missing;
+    const charges = quote.request.lines.map((_, index) => {
+      try { return quoteRentalLineSource(quote, index).charge; }
+      catch (error) { if (error instanceof ConflictException) return undefined; throw error; }
+    });
+    if (charges.some(row => !row) || !Number.isFinite(quote.rentalAmount) || quote.rentalAmount < 0
+      || roundMoney(charges.reduce((sum, row) => sum + row!.amount, 0)) !== roundMoney(quote.rentalAmount)) return missing;
+    const basis = [`原报价租金 ${quote.rentalAmount}（优惠前原额，不代表核减或实退金额）`];
+    const usedLines = new Set<string>();
+    for (const [index, request] of quote.request.lines.entries()) {
+      const matches = order.lines.filter(line => line.itemGroupId === request.itemGroupId && line.pricingGroupId === request.pricingGroupId
+        && line.quantity === request.quantity && !line.cancelledQuantity);
+      const line = matches[0], charge = charges[index]!;
+      if (matches.length !== 1 || usedLines.has(line.id) || line.amount !== charge.amount) return missing;
+      usedLines.add(line.id);
+      const prefix = `订单行 ${line.id}（原数量 ${line.quantity}，原租金 ${charge.amount}）`;
+      const target = line.pricingGroupId ?? line.itemGroupId;
+      const rates = quote.rateSnapshot.filter(rate => pricingTargetId(rate) === target)
+        .filter((rate, rateIndex, rows) => !rows.slice(0, rateIndex).some(previous => isDeepStrictEqual(previous, rate)));
+      const rate = rates[0];
+      const rows = order.allocations.filter(row => row.orderLineId === line.id);
+      const reservations = order.reservations.filter(row => row.orderLineId === line.id);
+      const group = quote.inventoryBasis?.groups.find(row => row.id === line.itemGroupId && row.tenantId === tenantId);
+      const components = line.inventoryMode === RentalInventoryMode.Bundle ? group?.bundleComponents : undefined;
+      const required = line.inventoryMode === RentalInventoryMode.Bundle
+        ? components?.length && components.every(row => !row.optional && !row.substitutionGroup)
+          ? components.map(row => ({ itemGroupId: row.itemGroupId, quantity: row.quantity * line.quantity })) : undefined
+        : line.inventoryMode === RentalInventoryMode.Consumable ? undefined : [{ itemGroupId: line.itemGroupId, quantity: line.quantity }];
+      if (!Number.isSafeInteger(line.quantity) || line.quantity < 1 || rates.length !== 1 || !rate
+        || rate.unit === "usage" || rate.unit === "package" || !Number.isFinite(rate.minimumUnits) || rate.minimumUnits < 0
+        || rate.unit === "hour" && quote.ruleSnapshot.pricing?.hourToDayEnabled
+        || !required || new Set(required.map(row => row.itemGroupId)).size !== required.length
+        || line.inventoryMode === RentalInventoryMode.Bundle && (quote.inventoryBasis?.version !== "rental-quote-inventory-1"
+          || quote.inventoryBasis.tenantId !== tenantId || quote.inventoryBasis.workspaceId !== this.workspaceOf(tenantId)
+          || group?.inventoryMode !== RentalInventoryMode.Bundle)
+        || !rows.length || reservations.length !== required.length
+        || required.some(component => !Number.isSafeInteger(component.quantity) || component.quantity < 1
+          || reservations.filter(reservation => reservation.itemGroupId === component.itemGroupId && reservation.quantity === component.quantity).length !== 1)) {
+        basis.push(`${prefix}：缺少唯一原费率、组成或预占，逐批计费单位待核`); continue;
+      }
+      const parts: string[] = [];
+      let complete = true;
+      for (const reservation of reservations) {
+        const allocations = rows.filter(row => row.metadata?.reservationId === reservation.id);
+        if (reservation.orderId !== order.id || !["fulfilled", "released"].includes(reservation.status)
+          || !allocations.length || allocations.some(row => row.orderId !== order.id || row.itemGroupId !== reservation.itemGroupId
+            || row.metadata?.exchangeId || row.metadata?.exchangeDisposition || !["returned", "picked_up"].includes(row.status)
+            || !Number.isSafeInteger(row.quantity) || row.quantity < 1)
+          || allocations.reduce((sum, row) => sum + row.quantity, 0) !== reservation.quantity
+          || allocations.filter(row => row.status === "returned").reduce((sum, row) => sum + row.quantity, 0) !== reservation.releasedQuantity) {
+          complete = false; break;
+        }
+        for (const row of allocations) {
+          const receipt = row.metadata?.returnReceipt;
+          const at = row.status === "returned" ? receipt?.returnedAt : returnedAt;
+          if (!row.metadata?.pickupReceipt || !at || !Number.isFinite(Date.parse(at))
+            || Date.parse(at) < Date.parse(quote.request.startAt) || Date.parse(at) > Date.parse(returnedAt)
+            || row.status === "returned" && (!receipt?.batchId || receipt.sourceAllocationId !== row.metadata.pickupReceipt.sourceAllocationId
+              || receipt.orderLineId !== line.id || receipt.quantity !== row.quantity)
+            || row.status === "picked_up" && receipt) { complete = false; break; }
+          let pickup: number;
+          try { pickup = inspectionPossessionStart({ id: order.id, startAt: quote.request.startAt, allocations: order.allocations }, row.id); }
+          catch (error) { if (error instanceof ConflictException) { complete = false; break; } throw error; }
+          if (!Number.isFinite(pickup) || pickup > Date.parse(at) || Date.parse(row.metadata.pickupReceipt.recordedAt) > Date.parse(at)) {
+            complete = false; break;
+          }
+          const units = this.earlyReturnBillableUnits(context, quote, rate, scheduledEndAt, at);
+          if (![units.totalUnits, units.usedUnits, units.unusedUnits].every(value => Number.isFinite(value) && value >= 0)
+            || units.totalUnits <= 0) { complete = false; break; }
+          parts.push(`原预占 ${reservation.id}；分配 ${row.id}；${line.inventoryMode === RentalInventoryMode.Bundle ? "组件" : "商品"} ${reservation.itemGroupId} 数量 ${row.quantity}；`
+            + `原领取 ${new Date(pickup).toISOString()}；${row.status === "returned" ? `原归还批次 ${receipt!.batchId}` : "本批整单归还"} ${at}；`
+            + `按原租期 ${quote.request.startAt} 至 ${scheduledEndAt}、时区 ${quote.pricingContext.timeZone}，原计费 ${units.totalUnits} ${rate.unit}、已用 ${units.usedUnits}、未用 ${units.unusedUnits}`);
+        }
+        if (!complete) break;
+      }
+      if (rows.some(row => !reservations.some(reservation => reservation.id === row.metadata?.reservationId))) complete = false;
+      basis.push(`${prefix}：${complete ? parts.join("；") : "实际领取、归还批次或预占数量不完整，逐批计费单位待核"}`);
+      if (line.inventoryMode === RentalInventoryMode.Bundle) basis.push("套装原租金未分摊到组件；不按实物数量均分套装价格，核减金额仍须人工裁定");
+    }
+    return basis;
   }
 
   /** Whole-period repricing replaces the billed net only after its original
@@ -8869,6 +8970,36 @@ export class RentalBusinessService<TTransaction extends RentalBusinessRuntimeTra
     if (!timeRate) {
       return { amount: 0, rentalRefund: 0, serviceRefund: 0, requiresReview: false, basis: ["整单按使用量或包段计价，不做时间折算退款"] };
     }
+    const { totalUnits, unusedUnits } = this.earlyReturnBillableUnits(context, quote, timeRate, scheduledEndAt, returnedAt, extensionPricing);
+    // 优惠与券按作用对象拆：只有打在租金上的那部分参与净租金，履约费与服务费的优惠不算。
+    const rentalDiscountAmount = roundMoney(
+      (extensionPricing?.discountEvaluations ?? quote.discountEvaluations)
+        .filter((row) => row.applied && row.appliesTo === "rental")
+        .reduce((sum, row) => sum + row.discountAmount, 0)
+    );
+    const membershipRentalDiscountAmount = roundMoney(
+      (extensionPricing?.membershipBenefitEvaluations ?? quote.membershipBenefitEvaluations ?? [])
+        .filter((row) => row.appliesTo === "rental")
+        .reduce((sum, row) => sum + row.appliedAmount, 0)
+    );
+    const coupon = extensionPricing?.couponEvaluation ?? quote.couponEvaluation;
+    const rentalCouponAmount = coupon?.appliesTo === "rental" ? coupon.discountAmount : 0;
+    return computeEarlyReturnRefund(rule, {
+      scheduledEndAt,
+      returnedAt,
+      totalUnits,
+      unusedUnits,
+      rentalAmount: extensionPricing?.recalculatedRentalAmount ?? roundMoney(quote.rentalAmount + Math.max(0, extensionRentalAmount)),
+      rentalDiscountAmount: roundMoney(rentalDiscountAmount + membershipRentalDiscountAmount),
+      rentalCouponAmount,
+      services: [] // Service reductions are independently derived from current original occurrences.
+    }, deferRentalRounding);
+  }
+
+  /** The same original unit calculation backs both rental refunds and the
+   * amount-unknown physical batch review. It never prices bundle components. */
+  private earlyReturnBillableUnits(context: BusinessContext, quote: RentalQuoteSnapshotV1, timeRate: RentalPricingRate,
+    scheduledEndAt: string, returnedAt: string, extensionPricing?: RentalOrderExtension["pricingSnapshot"]) {
     const strategy = rentalPricingStrategy(timeRate.unit);
     const pricingContext = {
       timeZone: extensionPricing?.context.timeZone ?? quote.pricingContext?.timeZone ?? context.settings.calendar.timeZone ?? DEFAULT_BUSINESS_TIME_ZONE,
@@ -8897,29 +9028,7 @@ export class RentalBusinessService<TTransaction extends RentalBusinessRuntimeTra
       totalUnits = this.convertedHourCoverage(context, quote, timeRate, scheduledEndAt);
       usedUnits = Math.min(totalUnits, this.convertedHourCoverage(context, quote, timeRate, returnedAt));
     }
-    // 优惠与券按作用对象拆：只有打在租金上的那部分参与净租金，履约费与服务费的优惠不算。
-    const rentalDiscountAmount = roundMoney(
-      (extensionPricing?.discountEvaluations ?? quote.discountEvaluations)
-        .filter((row) => row.applied && row.appliesTo === "rental")
-        .reduce((sum, row) => sum + row.discountAmount, 0)
-    );
-    const membershipRentalDiscountAmount = roundMoney(
-      (extensionPricing?.membershipBenefitEvaluations ?? quote.membershipBenefitEvaluations ?? [])
-        .filter((row) => row.appliesTo === "rental")
-        .reduce((sum, row) => sum + row.appliedAmount, 0)
-    );
-    const coupon = extensionPricing?.couponEvaluation ?? quote.couponEvaluation;
-    const rentalCouponAmount = coupon?.appliesTo === "rental" ? coupon.discountAmount : 0;
-    return computeEarlyReturnRefund(rule, {
-      scheduledEndAt,
-      returnedAt,
-      totalUnits,
-      unusedUnits: Math.max(0, totalUnits - usedUnits),
-      rentalAmount: extensionPricing?.recalculatedRentalAmount ?? roundMoney(quote.rentalAmount + Math.max(0, extensionRentalAmount)),
-      rentalDiscountAmount: roundMoney(rentalDiscountAmount + membershipRentalDiscountAmount),
-      rentalCouponAmount,
-      services: [] // Service reductions are independently derived from current original occurrences.
-    }, deferRentalRounding);
+    return { totalUnits, usedUnits, unusedUnits: Math.max(0, totalUnits - usedUnits) };
   }
 
   private convertedHourCoverage(context: BusinessContext, quote: RentalQuoteSnapshotV1, rate: RentalPricingRate, endAt: string) {

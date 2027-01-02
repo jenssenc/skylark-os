@@ -27,11 +27,16 @@ export interface OrderFundingCashSource {
   rentalCash: { coverage: "unavailable" } | { coverage: "available"; collected: number; refunded: number; netReceived: number };
   events: readonly { id: string; instrument: string; action: string; amount: number; at: string; accounting: string }[];
 }
-type CashOrder = Pick<RentalOrder, "id" | "quoteId" | "currency" | "updatedAt" | "lines" | "chargeLines"
-  | "rentalAmount" | "payableAmount" | "finalPayableAmount" | "feeReviews" | "fulfillmentMode">;
+export type RentCashOrder = Pick<RentalOrder, "id" | "quoteId" | "currency" | "updatedAt"
+  | "rentalAmount" | "payableAmount" | "finalPayableAmount"> & {
+  fulfillmentMode: string;
+  lines: readonly { id: string; cancelledQuantity?: number }[];
+  chargeLines: readonly { code: string; type: string; amount: number; originalOrderLineId?: string }[];
+  feeReviews?: readonly { type: string; status: string; sourceId?: string; decidedAmount?: number }[];
+};
 
 /** 原租金与核减沿同一冻结行勾稽。另列的损失费保留在整单应收中，现金归属另核。 */
-export function singleRentReductionBasis(order: CashOrder, frozen: ConfirmedRent) {
+export function singleRentReductionBasis(order: RentCashOrder, frozen: ConfirmedRent) {
   if (frozen.orderId !== order.id || frozen.quoteId !== order.quoteId || frozen.currency !== order.currency
     || order.lines.length !== 1 || order.lines[0].id !== frozen.orderLineId || (order.lines[0].cancelledQuantity ?? 0) !== 0
     || frozen.quoteLine !== 1 || order.payableAmount !== frozen.amount) return null;
@@ -71,12 +76,12 @@ export function singleRentReductionBasis(order: CashOrder, frozen: ConfirmedRent
 
 /** An order-only cash event is attributable without manual evidence only when
  * its entire receivable is independently proven to belong to one frozen fee. */
-export function singleRentReduction(order: CashOrder, frozen: ConfirmedRent): number | null {
+export function singleRentReduction(order: RentCashOrder, frozen: ConfirmedRent): number | null {
   const basis = singleRentReductionBasis(order, frozen);
   return basis?.exclusive ? basis.amount : null;
 }
 
-export function confirmedRentCash(order: CashOrder, frozen: readonly ConfirmedRent[], source: OrderFundingCashSource,
+export function confirmedRentCash(order: RentCashOrder, frozen: readonly ConfirmedRent[], source: OrderFundingCashSource,
   allowAutomaticReversal = false): ConfirmedRentCash {
   const header: Header = { orderId: order.id, orderUpdatedAt: order.updatedAt, currency: source.currency, observedAt: source.observedAt, sources: [] };
   const pending = (reason: typeof RENT_CASH_PENDING[number], totals: CashTotals | null = null): ConfirmedRentCash =>

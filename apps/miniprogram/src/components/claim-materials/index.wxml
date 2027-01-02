@@ -5,7 +5,10 @@
   <view wx:if="{{loaded && !items.length}}" class="muted mt-12">目前没有向你披露的材料。</view>
   <view wx:for="{{items}}" wx:key="materialId" class="claim-material">
     <button class="btn btn--outline btn--block" data-id="{{item.materialId}}" bindtap="view" disabled="{{busy}}">{{selected === item.materialId ? '收起照片' : item.label}}</button>
-    <view class="muted small mt-8">披露于 {{item.disclosed}}</view>
+    <view class="muted small mt-8">原检查编号 {{item.inspection}}</view>
+    <view class="muted small mt-8">异常项 {{item.exception}}</view>
+    <view class="muted small mt-8">上传时间 {{item.uploaded}}</view>
+    <view class="muted small mt-8">披露时间 {{item.disclosed}}</view>
     <image wx:if="{{selected === item.materialId && image}}" class="claim-material-image" src="{{image}}" mode="widthFix" show-menu-by-longpress="{{false}}" binderror="imageError"></image>
   </view>
 </view></view>

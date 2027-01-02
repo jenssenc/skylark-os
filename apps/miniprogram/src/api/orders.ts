@@ -18,6 +18,7 @@ export const {
   activatePaidExtension,
   fetchFeeItems,
   respondToFee,
+  readFeeResponseReceipt,
   readBookingHostCapabilities,
   readBookingHandoff,
   readBookingAcceptance,

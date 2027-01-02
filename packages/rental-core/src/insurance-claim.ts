@@ -101,6 +101,8 @@ export interface InsuranceClaimFundAllocation {
   source: ClaimOrigin; inspectionRevision: number; amount: number;
   basis: "single_loss_request" | "original_transaction" | "recorded_reference";
   purpose: "same_loss" | "independent_cost" | null; contractReference: string | null; linkRevision: number | null;
+  /** 同案只读勾稽中的原分款账。普通账没有保险身份，修订仍归各自原账。 */
+  recordedIn?: { caseId: string; insuranceId: string | null };
 }
 export interface InsuranceClaimFundLine {
   reference: ClaimFundReference; amount: number; currency: RentalCurrency; occurredAt: string;
@@ -174,6 +176,10 @@ export interface InsuranceClaimFundSources {
   /** 与受权分款原账核对同一修订和跨案占用。待更正时只保留原款明细，逐项净额暂不成立。 */
   linkRevision?: number; linkSourceVersion?: string; correctionRequired?: true;
   allocations?: InsuranceClaimFundLine[]; losses?: InsuranceClaimLossFunds[];
+  /** 编辑仍沿 allocations 和本保单修订。此数组按原交易去重，只供同案资金勾稽读取。 */
+  reconciliationAllocations?: InsuranceClaimFundLine[];
+  /** complete 仅说明获权原账读取范围完整，各笔是否已核仍沿明细及缺口。 */
+  reconciliationScope?: { kind: "case_customer_and_insurance"; complete: boolean; sourceVersion: string };
 }
 export interface InsuranceClaimDetail {
   orderId: string; caseId: string; insuranceId: string; revision: number; sourceVersion: string;

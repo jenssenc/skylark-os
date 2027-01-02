@@ -41,6 +41,8 @@ export function OrderRentBasisPanel({ order, scopeKey, refreshOrder }: {
       const line = lines.get(quoteLine);
       const original = line?.originalOrderLineId && order.lines.find(row => row.id === line.originalOrderLineId);
       if (!line || !original || original.itemGroupId !== line.itemGroupId) return t("原订单行关联待核");
+      if (original.inventoryMode === RentalInventoryMode.Bundle)
+        return t(lotRentIssue(order, line) ?? "套装按原报价行计租一次。请逐项核对归还的组成件和经营批次。");
       if (original.inventoryMode === RentalInventoryMode.Quantity)
         return t(lotRentIssue(order, line) ?? "数量履约按已归还分配项核对经营批次。确认结果见原租金分摊。");
     }

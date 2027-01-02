@@ -21,16 +21,43 @@ const lossLabel = (source: LossFunds["source"]) => source.inspectionId + " / " +
 const referenceId = (reference: FundReference) => reference.kind === "insurance_transaction" ? reference.transactionId : reference.eventId;
 const referenceKey = (reference: FundReference) => JSON.stringify(reference.kind === "insurance_transaction"
   ? [reference.kind, reference.insuranceId, reference.transactionId] : [reference.kind, reference.eventId]);
+const allocationKey = (allocation: FundLine["allocations"][number]) => JSON.stringify([
+  allocation.recordedIn?.caseId ?? null, allocation.recordedIn?.insuranceId ?? null,
+  lossKey(allocation.source), allocation.purpose
+]);
+
+/** 同案原款沿受权快照和各原账定位，编辑继续使用本保单的独立原账。 */
+function matchingReconciliation(value: InsuranceClaimDetail, sources: FundSources) {
+  const rows = sources.reconciliationAllocations, scope = sources.reconciliationScope;
+  const currency = sources.customerFunds?.currency ?? value.policy?.currency;
+  return scope?.kind === "case_customer_and_insurance" && typeof scope.complete === "boolean"
+    && /^[a-f0-9]{64}$/u.test(scope.sourceVersion) && Array.isArray(rows)
+    && new Set(rows.map(row => referenceKey(row.reference))).size === rows.length
+    && rows.every(row => claimFundReference.safeParse(row.reference).success && (!currency || row.currency === currency)
+      && (row.reference.kind === "insurance_transaction" || sources.customerFunds?.events.some(event =>
+        row.reference.kind === "customer_funding_event" && event.id === row.reference.eventId))
+      && Array.isArray(row.allocations)
+      && new Set(row.allocations.map(allocationKey)).size === row.allocations.length
+      && row.allocations.every(part => part.recordedIn?.caseId === value.caseId
+        && (part.recordedIn.insuranceId === null || typeof part.recordedIn.insuranceId === "string" && !!part.recordedIn.insuranceId.trim())
+        && sources.losses?.some(loss => lossKey(loss.source) === lossKey(part.source)
+          && loss.inspectionRevision === part.inspectionRevision)));
+}
 
 export type FundLineAction = (line: FundLine) => ReactNode;
-function OriginalFundLines({ rows, action }: { rows: FundLine[]; action?: FundLineAction }) {
+export function OriginalFundLines({ rows, action, title = "逐笔原款与损失分款", unrelatedText = "本笔已核与本案损失无关" }:
+  { rows: FundLine[]; action?: FundLineAction; title?: string; unrelatedText?: string }) {
   const { t } = useInsuranceClaimCaseText(), { compact, toggle } = useCompactList();
+  const emptyAllocationText = (line: FundLine) => t(line.verified === true
+    && Number.isFinite(line.amount) && line.amount >= 0 && line.unrelatedAmount === line.amount
+    && line.unassignedAmount === 0 && line.gaps?.length === 0
+    ? unrelatedText : "本笔原款尚未提供逐损失分款。");
   const details = (line: FundLine) => <RecordDetailStack>
     <RecordFacts items={[
       { key: "reference", label: t("逐笔原款编号"), value: referenceId(line.reference), wide: true },
       { key: "kind", label: t("原款来源类型"), value: t(line.reference.kind === "insurance_transaction" ? "原保险交易" : "原订单资金事件") },
       { key: "version", label: t("原款来源版本"), value: line.reference.version, wide: true },
-      { key: "insurance", label: t("原保险编号"), value: line.reference.kind === "insurance_transaction" ? line.reference.insuranceId : "—", wide: true },
+      ...(line.reference.kind === "insurance_transaction" ? [{ key: "insurance", label: t("原保险编号"), value: line.reference.insuranceId, wide: true }] : []),
       { key: "instrument", label: t("账户"), value: t(instruments[line.instrument]) },
       { key: "direction", label: t("类型"), value: t(directions[line.direction]) },
       { key: "amount", label: t("原款金额"), value: <InsuranceClaimAmount value={line.amount} currency={line.currency} /> },
@@ -44,8 +71,15 @@ function OriginalFundLines({ rows, action }: { rows: FundLine[]; action?: FundLi
       { key: "gaps", label: t("待核依据"), value: insuranceClaimFundReasons(t, line.gaps), wide: true }
     ]} />
     {line.allocations.map(allocation => <RecordDisclosure
-      key={JSON.stringify([lossKey(allocation.source), allocation.purpose])} title={lossLabel(allocation.source)}>
+      key={allocationKey(allocation)} title={lossLabel(allocation.source)}>
       <RecordFacts items={[
+        ...(allocation.recordedIn ? [
+          { key: "ledger", label: t("原分款账类型"), value: t(allocation.recordedIn.insuranceId === null ? "普通案件原分款账" : "保险原分款账") },
+          { key: "case", label: t("原分款案件编号"), value: allocation.recordedIn.caseId, wide: true },
+          ...(allocation.recordedIn.insuranceId === null ? [] : [
+            { key: "insurance", label: t("原保险编号"), value: allocation.recordedIn.insuranceId, wide: true }
+          ])
+        ] : []),
         { key: "revision", label: t("原检查修订"), value: allocation.inspectionRevision },
         { key: "amount", label: t("本损失关联金额"), value: <InsuranceClaimAmount value={allocation.amount} currency={line.currency} /> },
         { key: "basis", label: t("分款依据"), value: t(bases[allocation.basis]) },
@@ -54,17 +88,19 @@ function OriginalFundLines({ rows, action }: { rows: FundLine[]; action?: FundLi
         { key: "linkRevision", label: t("原分款修订"), value: allocation.linkRevision ?? t("待核实") }
       ]} />
     </RecordDisclosure>)}
-    {!line.allocations.length && <span>{t("本笔原款尚未提供逐损失分款。")}</span>}
+    {!line.allocations.length && <span>{emptyAllocationText(line)}</span>}
     {compact && action?.(line)}
   </RecordDetailStack>;
-  return <RecordDisclosure title={t("逐笔原款与损失分款")}><RecordDetailStack>
+  return <RecordDisclosure title={t(title)}><RecordDetailStack>
     {toggle}<Table dataSource={rows} rowKey={row => referenceKey(row.reference)} pagination={false} scroll={{ x: "max-content" }}
       compactRow={compact ? details : undefined} expandable={compact ? undefined : { expandedRowRender: details }} columns={[
         { title: t("逐笔原款编号"), render: (_, row) => <DataTableText primary={referenceId(row.reference)}
           secondary={t(instruments[row.instrument]) + " · " + t(directions[row.direction])} /> },
         { title: t("原款金额"), render: (_, row) => <InsuranceClaimAmount value={row.amount} currency={row.currency} /> },
         { title: t("逐损失未归属金额"), render: (_, row) => <InsuranceClaimAmount value={row.unassignedAmount} currency={row.currency} /> },
-        { title: t("原交易核实状态"), render: (_, row) => t(row.verified ? "原交易已逐笔核实" : "待逐笔核实") },
+        { title: t("原交易核实状态"), render: (_, row) => <DataTableText
+          primary={t(row.verified ? "原交易已逐笔核实" : "待逐笔核实")}
+          secondary={!row.allocations.length ? emptyAllocationText(row) : undefined} /> },
         { title: t("待核依据"), render: (_, row) => insuranceClaimFundReasons(t, row.gaps) },
         ...(action ? [{ title: t("操作"), render: (_: unknown, row: FundLine) => action(row) }] : [])
       ]} />
@@ -72,7 +108,7 @@ function OriginalFundLines({ rows, action }: { rows: FundLine[]; action?: FundLi
   </RecordDetailStack></RecordDisclosure>;
 }
 
-function IndividualLossFunds({ rows }: { rows: LossFunds[] }) {
+export function IndividualLossFunds({ rows, showInsurance = true }: { rows: LossFunds[]; showInsurance?: boolean }) {
   const { t } = useInsuranceClaimCaseText(), { compact, toggle } = useCompactList();
   const details = (loss: LossFunds) => {
     const money = (amount?: number | null) => <InsuranceClaimAmount value={amount} currency={loss.currency} />;
@@ -93,13 +129,13 @@ function IndividualLossFunds({ rows }: { rows: LossFunds[] }) {
         { key: "excess", label: t("本损失超核损额"), value: money(loss.compensationExcess) },
         { key: "gaps", label: t("待核依据"), value: insuranceClaimFundReasons(t, loss.gaps), wide: true }
       ]} />
-      <Table dataSource={beneficiaries.map(beneficiary => ({ beneficiary, value: loss.insurance[beneficiary] }))}
+      {showInsurance && <Table dataSource={beneficiaries.map(beneficiary => ({ beneficiary, value: loss.insurance[beneficiary] }))}
         rowKey="beneficiary" pagination={false} scroll={{ x: "max-content" }} columns={[
           { title: t("原受益方"), render: (_, row) => t(insuranceCaseBeneficiaries[row.beneficiary]) },
           { title: t("本损失保险已核赔付"), render: (_, row) => money(row.value?.paid) },
           { title: t("本损失保险已核追回"), render: (_, row) => money(row.value?.recovered) },
           { title: t("本损失保险已核净额"), render: (_, row) => money(row.value?.net) }
-        ]} />
+        ]} />}
       {loss.partner?.references.map(reference => <RecordFacts key={JSON.stringify([reference.lineKey, reference.revision])} items={[
         { key: "line", label: t("结算行号"), value: reference.lineKey, wide: true },
         { key: "revision", label: t("原结算修订"), value: reference.revision },
@@ -108,7 +144,8 @@ function IndividualLossFunds({ rows }: { rows: LossFunds[] }) {
     </RecordDetailStack>;
   };
   return <RecordDisclosure title={t("逐损失收退与赔偿核对")}><RecordDetailStack>
-    <Alert type="info" title={t("客户净额含本损失已核抵扣，实际收退分列。保险金额按原受益方分别核对。")} />
+    <Alert type="info" title={t(showInsurance ? "客户净额含本损失已核抵扣，实际收退分列。保险金额按原受益方分别核对。"
+      : "客户净额含本损失已核抵扣，实际收退分列。")} />
     {toggle}<Table dataSource={rows} rowKey={row => lossKey(row.source)} pagination={false} scroll={{ x: "max-content" }}
       compactRow={compact ? details : undefined} expandable={compact ? undefined : { expandedRowRender: details }} columns={[
         { title: t("原损失"), render: (_, row) => <DataTableText primary={lossLabel(row.source)}
@@ -127,7 +164,11 @@ export function InsuranceClaimFundBreakdown({ value, action }: { value: Insuranc
   const sources = value.reconciliation?.sources;
   if (!sources) return null;
   const lines = sources.allocations, losses = sources.losses;
-  if (!lines && !losses) return <Alert type="info" title={t("当前原件未提供逐损失分款与净额，请核对读取权限与接口版本。")} />;
+  const caseLines = sources.reconciliationAllocations, caseScope = sources.reconciliationScope;
+  const hasReconciliation = caseLines !== undefined || caseScope !== undefined;
+  const reconciliationValid = !hasReconciliation || matchingReconciliation(value, sources);
+  if (!lines && !losses && !hasReconciliation)
+    return <Alert type="info" title={t("当前原件未提供逐损失分款与净额，请核对读取权限与接口版本。")} />;
   const valid = (!lines || new Set(lines.map(line => referenceKey(line.reference))).size === lines.length
     && lines.every(line => {
       const reference = line.reference;
@@ -147,7 +188,20 @@ export function InsuranceClaimFundBreakdown({ value, action }: { value: Insuranc
     <RecordFacts items={[{ key: "revision", label: t("原分款修订"), value: sources.linkRevision ?? t("待核实") }]} />
     {sources.correctionRequired && <Alert type="warning" title={t("同源分款超占，逐损失实得暂不列示")}
       description={t("只能更正原分款并减少超占。请核原款与对应退款或追回，不能增加其他损失的净占用。")} />}
-    {lines ? <OriginalFundLines rows={lines} action={action} /> : <Alert type="info" title={t("当前原件未提供逐笔分款，请核对读取权限与接口版本。")} />}
-    {losses ? <IndividualLossFunds rows={losses} /> : <Alert type="info" title={t("当前原件未提供逐损失净额，请核对读取权限与接口版本。")} />}
+    {lines ? <OriginalFundLines rows={lines} action={action} title={hasReconciliation ? "本保单逐笔原款与分款" : undefined}
+      unrelatedText={hasReconciliation ? "本笔在本保单账已核无损失分款，同案归属沿各账核对。" : undefined} />
+      : <Alert type="info" title={t("当前原件未提供逐笔分款，请核对读取权限与接口版本。")} />}
+    {hasReconciliation && (reconciliationValid && caseScope && caseLines ? <RecordDetailStack>
+      <Alert type={caseScope.complete ? "info" : "warning"}
+        title={t(caseScope.complete ? "本次已完整读取受权原账" : "同案原账读取范围待核")}
+        description={t("逐笔原款按原交易列一次，各账份额分别保留。读取范围完整后，各笔核实状态与待核项仍须逐项核对。")} />
+      <RecordFacts items={[
+        { key: "version", label: t("同案原账来源版本"), value: caseScope.sourceVersion, wide: true }
+      ]} />
+      <OriginalFundLines rows={caseLines} title="同案逐笔原款与各账份额"
+        unrelatedText={caseScope.complete ? undefined : "同案原账读取范围待核"} />
+    </RecordDetailStack> : <Alert type="warning" title={t("同案原款与原账身份待核，请重新读取原理赔。")} />)}
+    {reconciliationValid && (losses ? <IndividualLossFunds rows={losses} />
+      : <Alert type="info" title={t("当前原件未提供逐损失净额，请核对读取权限与接口版本。")} />)}
   </RecordDetailStack>;
 }

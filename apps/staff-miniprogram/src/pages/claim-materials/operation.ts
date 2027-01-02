@@ -1,6 +1,6 @@
 /** 材料写入和上传分别保留本人原号。失应答后只观察原请求，完整正文和文件字节不写本地缓存。 */
 import type { StaffUploadObservationRequest } from "@rental-os/shared";
-import type { InspectionClaimMaterialCommand, InspectionClaimMaterialsView, LocalStaffImage } from "@rental-os/rental-core/clients/staff";
+import type { InspectionClaimMaterialCommand, InspectionClaimMaterialReceipt, InspectionClaimMaterialsView, LocalStaffImage } from "@rental-os/rental-core/clients/staff";
 import { claimMaterials } from "../../api/claim-materials";
 import { completeObservedStaffUpload, observeOriginalStaffUpload, uploadStaffImage } from "../../api/uploads";
 import { isStaffUploadObservationRequest } from "../../components/ai-native/inspection-wire";
@@ -14,7 +14,10 @@ const validId = (value: unknown): value is string => typeof value === "string" &
 type Source = InspectionClaimMaterialsView["sources"][number];
 type Subject = { orderId: string; caseId: string };
 type Scope = Subject & { actor: string };
-type Reference = { orderId: string; caseId: string; operationId: string; action: InspectionClaimMaterialCommand["action"]; expectedRevision: number };
+type Reference = { orderId: string; caseId: string; operationId: string; action: InspectionClaimMaterialCommand["action"];
+  expectedRevision: number; fileAssetId?: string };
+export type MaterialOperationReceipt = Exclude<InspectionClaimMaterialReceipt, { status: "unknown" }>
+  & { referenceCleanupPending?: true; uploadSelectionRetained?: true };
 type Upload = { orderId: string; caseId: string; source: Source; operationKey: string; file: StaffUploadObservationRequest["file"];
   sessionId: string | null; fileAssetId: string | null; completed: boolean };
 
@@ -73,11 +76,13 @@ export function pendingMaterialOperation(orderId: string, caseId?: string) {
   if (ref === undefined) return;
   if (!ref || !validId(ref.orderId) || !validId(ref.caseId) || typeof ref.operationId !== "string" || !operationId.test(ref.operationId)
     || !["attach", "disclose", "withdraw"].includes(ref.action) || !Number.isSafeInteger(ref.expectedRevision)
-    || ref.expectedRevision < 1 || Object.keys(ref).length !== 5) throw new Error("材料原号无法核对，请保留本机记录");
+    || ref.expectedRevision < 1 || Object.keys(ref).length !== (ref.fileAssetId === undefined ? 5 : 6)
+    || ref.fileAssetId !== undefined && (ref.action !== "attach" || !validId(ref.fileAssetId)))
+    throw new Error("材料原号无法核对，请保留本机记录");
   return ref;
 }
 export async function handleMaterialOperation(current: () => boolean, orderId: string, caseId: string,
-  command: InspectionClaimMaterialCommand | string) {
+  command: InspectionClaimMaterialCommand | string): Promise<MaterialOperationReceipt> {
   const scope = subjectScope(orderId, caseId);
   const check = () => { if (!current() || scope.actor !== owner()) throw new Error("本人或地点已变化，请回原案件核对"); };
   check();
@@ -85,7 +90,8 @@ export async function handleMaterialOperation(current: () => boolean, orderId: s
   if (typeof command !== "string") {
     if (ref || !can("rental-core:claim:manage") || command.action !== "attach" && !can("rental-core:claim:disclose"))
       throw new Error("请先核对材料办理权限和原号");
-    ref = { orderId, caseId, operationId: command.operationId, action: command.action, expectedRevision: command.expectedRevision };
+    ref = { orderId, caseId, operationId: command.operationId, action: command.action, expectedRevision: command.expectedRevision,
+      ...(command.action === "attach" ? { fileAssetId: command.fileAssetId } : {}) };
     save(STORAGE_KEYS.claimMaterials, scope, ref);
   } else if (!operationId.test(command) || ref && (ref.orderId !== orderId || ref.caseId !== caseId || ref.operationId !== command)) {
     throw new Error("请回原订单和案件核对待查操作");
@@ -97,11 +103,27 @@ export async function handleMaterialOperation(current: () => boolean, orderId: s
   if (result.status === "unknown") throw new Error("原材料结果仍未知，请保留原号继续核对");
   if (result.orderId !== orderId || result.caseId !== caseId || result.operationId !== id
     || !["attach", "disclose", "withdraw"].includes(result.action)
+    || (result.status === "committed" ? !Number.isSafeInteger(result.revision) || result.revision < 1
+      || !/^[a-f0-9]{64}$/u.test(result.materialId) || !Number.isFinite(Date.parse(result.recordedAt))
+      : result.status !== "rejected" || !Number.isSafeInteger(result.expectedRevision) || result.expectedRevision < 1
+        || typeof result.message !== "string" || !result.message.trim())
     || ref && (result.action !== ref.action || JSON.stringify(ref) !== JSON.stringify(pendingMaterialOperation(orderId, caseId))
       || (result.status === "committed" ? result.revision !== ref.expectedRevision + 1 : result.expectedRevision !== ref.expectedRevision)))
     throw new Error("原收据与待查操作不一致，请保留原号");
-  if (ref) save(STORAGE_KEYS.claimMaterials, scope, undefined);
-  return result;
+  try {
+    let uploadSelectionRetained: true | undefined;
+    const upload = result.status === "committed" && ref?.action === "attach" ? pendingMaterialUpload(orderId, caseId) : undefined;
+    if (upload && ref) {
+      // 旧引用缺少文件定位时保留上传选择，不能清除同案后来选择的另一份文件。
+      if (ref.fileAssetId && upload.completed && upload.fileAssetId === ref.fileAssetId)
+        finishMaterialUpload(orderId, caseId, ref.fileAssetId);
+      else uploadSelectionRetained = true;
+    }
+    if (ref) save(STORAGE_KEYS.claimMaterials, scope, undefined);
+    return { ...result, ...(uploadSelectionRetained ? { uploadSelectionRetained } : {}) };
+  } catch {
+    return { ...result, referenceCleanupPending: true };
+  }
 }
 
 export function pendingMaterialUpload(orderId: string, caseId?: string) {
@@ -172,10 +194,12 @@ export async function verifyMaterialUpload(current: () => boolean, orderId: stri
   save(STORAGE_KEYS.claimMaterialUploads, scope, completed);
   return completed;
 }
-export function finishMaterialUpload(orderId: string, caseId: string) {
+function finishMaterialUpload(orderId: string, caseId: string, fileAssetId: string) {
   const scope = subjectScope(orderId, caseId), ref = pendingMaterialUpload(orderId, caseId);
-  if (ref?.orderId === orderId && ref.caseId === caseId && ref.completed)
-    save(STORAGE_KEYS.claimMaterialUploads, scope, undefined);
+  if (!ref) return;
+  if (ref.orderId !== orderId || ref.caseId !== caseId || !ref.completed || ref.fileAssetId !== fileAssetId)
+    throw new Error("已核补件与本机上传引用不同，请保留原号核对");
+  save(STORAGE_KEYS.claimMaterialUploads, scope, undefined);
 }
 
 /** 仅结束已核终态的本机待关联选择，原文件和服务端历史继续保留。未知上传不能换号。 */

@@ -3,6 +3,7 @@
 import { prismaRuntime } from "@rental-os/platform-server/prisma-runtime";
 import type { Prisma } from "@prisma/client";
 import { clientOwnsRentalOrder } from "./client-order-ownership";
+import { clientFeeResponseAction, originalClientFeeResponse } from "./client-fee-response-receipt";
 import {
   BadRequestException,
   ConflictException,
@@ -25,6 +26,7 @@ import {
   type ClientPublicDocumentResponse,
   type ClientFeeItemView,
   type ClientFeeItemsResponse,
+  type ClientFeeResponseReceipt,
   type ClientFeeResponseRequest,
   type ClientFeeResponseResult,
   type ClientMiniProgramPaymentIntentRequest,
@@ -1647,6 +1649,33 @@ export class ClientApiService {
     return { apiVersion: CLIENT_API_VERSION, orderId, items, pendingCount: items.filter((row) => row.responseStatus === "pending").length };
   }
 
+  private async originalFeeAnswer(context: ClientRequestContext, target: { orderId: string; inspectionId: string; exceptionIndex: number },
+    snapshot: unknown, requestHash: string) {
+    const row = await this.prisma.rentalInspectionRecord.findFirst({ where: {
+      tenantId: context.tenantId, workspaceId: context.workspaceId, orderId: target.orderId, id: target.inspectionId
+    }, select: { exceptions: true } });
+    const item = Array.isArray(row?.exceptions) ? row.exceptions[target.exceptionIndex] : undefined;
+    if (!item || typeof item !== "object" || Array.isArray(item)) return;
+    return originalClientFeeResponse(target, context.customerId, snapshot, requestHash, item.customerResponseHistory);
+  }
+
+  async feeResponseReceipt(context: ClientRequestContext, orderId: string, inspectionId: string, exceptionIndex: number,
+    operationKey: string): Promise<ClientFeeResponseReceipt> {
+    if (!Number.isSafeInteger(exceptionIndex) || exceptionIndex < 0 || !operationKey.trim() || operationKey.length > 191)
+      throw new BadRequestException("请核对原费用序号和操作号");
+    await this.assertClientOrder(context, orderId);
+    const target = { orderId, inspectionId, exceptionIndex };
+    const receipt = await this.idempotent.readReceipt<ClientFeeResponseReceipt>({ tenantId: context.tenantId,
+      action: clientFeeResponseAction, orderId, key: operationKey, hideOtherOrders: true,
+      replay: async (snapshot, proof) => {
+        const original = proof.status === "succeeded" && await this.originalFeeAnswer(context, target, snapshot, proof.requestHash);
+        return original ? { ...target, apiVersion: CLIENT_API_VERSION, operationKey, status: "committed", ...original }
+          : { ...target, apiVersion: CLIENT_API_VERSION, operationKey, status: "unknown" };
+      } });
+    await this.assertClientOrder(context, orderId);
+    return receipt ?? { ...target, apiVersion: CLIENT_API_VERSION, operationKey, status: "unknown" };
+  }
+
   /**
    * 本人确认/异议：复用运营端同一条追加式响应链（同一校验、同一幂等动作），
    * 只是操作人是客户本人；不接受金额、裁定结果或改写旧响应。
@@ -1658,12 +1687,14 @@ export class ClientApiService {
     const reason = input.reason?.trim();
     if (!reason) throw new BadRequestException(input.decision === "disputed" ? "提出异议必须填写原因" : "请填写确认说明");
     const operator = `client:${context.customerId}`;
-    const outcome = await this.idempotent.executeWithReplayFlag({
+    const target = { orderId, inspectionId, exceptionIndex };
+    const request = { ...target, decision: input.decision, reason };
+    const outcome = await this.idempotent.executeWithReplayFlag<{ inspectionId: string; exceptionIndex: number }>({
       tenantId: context.tenantId,
-      action: "order.inspection-exception.customer-response",
+      action: clientFeeResponseAction,
       key: idempotencyKeyOf(requestContext),
       fallbackKey: `client:inspection-exception.customer-response:${inspectionId}:${exceptionIndex}:${input.decision}`,
-      request: { orderId, inspectionId, exceptionIndex, decision: input.decision, reason },
+      request,
       orderId,
       run: async (tx) => {
         await this.assertClientOrder(context, orderId);
@@ -1687,13 +1718,12 @@ export class ClientApiService {
           data: { exceptions: exceptions as Prisma.InputJsonValue, revision: { increment: 1 } } });
         // 所选宿主未启用 AI 时不登记 AI 出箱；原检查事实和业务收据仍在同一事务提交。
         if (this.failures !== null) await this.failures.inspection(tx, { tenantId: context.tenantId, workspaceId: context.workspaceId }, inspectionId);
-        return { inspectionId, exceptionIndex };
+        return { inspectionId, exceptionIndex, customerId: context.customerId, historyIndex: history.length - 1, respondedAt };
       },
-      replay: async () => {
+      replay: async snapshot => {
         await this.assertClientOrder(context, orderId);
-        const row = await this.prisma.rentalInspectionRecord.findFirst({ where: { id: inspectionId, tenantId: context.tenantId, workspaceId: context.workspaceId, orderId } });
-        const exception = (row?.exceptions as unknown as Array<Record<string, unknown>> | undefined)?.[exceptionIndex];
-        return exception && exception.customerResponseStatus === input.decision ? { inspectionId, exceptionIndex } : undefined;
+        const original = await this.originalFeeAnswer(context, target, snapshot, requestFingerprint(request));
+        return original ? { inspectionId, exceptionIndex } : undefined;
       }
     });
     await Promise.all([this.core.persist(context.tenantId), this.business.persist(context.tenantId)]);

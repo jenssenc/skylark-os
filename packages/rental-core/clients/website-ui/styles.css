@@ -2014,6 +2014,10 @@ input[type="radio"] {
 .claim-material time {
   font-size: 14px;
 }
+.claim-material .spec-list {
+  flex-basis: 100%;
+  min-width: 0;
+}
 .claim-material img {
   width: 100%;
   max-height: 70vh;

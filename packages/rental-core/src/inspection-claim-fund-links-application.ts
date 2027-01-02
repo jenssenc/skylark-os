@@ -11,7 +11,8 @@ import { inspectionClaimFundLink, type InspectionClaimFundAllocationView, type I
   type InspectionClaimFundOriginal } from "./inspection-claim-fund-links";
 import { readInspectionClaimFunds } from "./inspection-claim-funds";
 import type { InsuranceClaimSourceReads } from "./insurance-claim-application";
-import { projectInspectionClaimFunds, claimFundReferenceKey } from "./insurance-claim-fund-projection";
+import { projectInspectionClaimFunds, claimFundReferenceKey, reconciledCustomerFundGaps } from "./insurance-claim-fund-projection";
+import { readRentCashOccupation, type RentCashOccupationReader } from "./postgres-rent-cash-occupation";
 import { customerClaimFundEvidence } from "./insurance-claim-fund-link-evidence";
 import { appendClaimFundLink, claimFundAccess, claimFundAction, claimFundLinks, claimFundOperationKey, claimFundRequest,
   readClaimFundLedger, readClaimFundOriginal, rejectedClaimFundLink, type CaseFundIdentity, type CaseFundStored }
@@ -31,6 +32,11 @@ const changed = () => new ConflictException("原资金、损失或分款依据�
 export class InspectionClaimFundLinksApplication {
   constructor(private readonly services: Services, private readonly run: Run) {}
 
+  private rental(scope: CaseFundIdentity): RentCashOccupationReader {
+    return tx => readRentCashOccupation(tx, scope, (tenantId, workspaceId, orderId, originalTx) =>
+      this.services.foundation.funding.readOrderExplanationFacts(tenantId, workspaceId, orderId, originalTx));
+  }
+
   private scope(actor: ClaimScope, book: Book, caseId: string): CaseFundIdentity {
     if (!assetProfileId.safeParse(caseId).success) throw new BadRequestException("请核对原争议案件号");
     if (!book.groups.has(caseId)) throw new NotFoundException("当前订单未找到该争议案件");
@@ -42,16 +48,19 @@ export class InspectionClaimFundLinksApplication {
     const { insuranceId: _, ...fundScope } = scope;
     const source = funds ?? await readInspectionClaimFunds(tx, fundScope, book,
       this.services.foundation.funding, this.services.insuranceClaimPartnerSources);
-    const ledger = await readClaimFundLedger(tx, scope, { allowCorrection: true });
+    const ledger = await readClaimFundLedger(tx, scope, { allowCorrection: true, rental: this.rental(scope) });
     const links = claimFundLinks(scope, ledger);
     if (ledger.correctionRequired) links.correctionRequired = true;
     const projected = projectInspectionClaimFunds(scope, source.sourceVersion, book.groups.get(caseId)!.items,
       { customerFunds: source.customerFunds, partner: source.partner, currency: source.currency }, links);
+    const reconciled = reconciledCustomerFundGaps(source.customerFunds, projected.allocations,
+      !ledger.correctionRequired && !!projected.linkSourceVersion && !projected.gaps.includes("fund_link_source_changed"),
+      [...source.gaps, ...projected.gaps]);
     const view: InspectionClaimFundAllocationView = { orderId: scope.orderId, caseId, caseRevision: source.caseRevision,
       currency: source.currency, sourceVersion: hash([source.sourceVersion, links.sourceVersion, projected.sourceVersion]),
-      links, allocations: projected.allocations, losses: projected.losses, gaps: [...new Set([...source.gaps, ...projected.gaps])].sort() };
+      links, allocations: projected.allocations, losses: projected.losses, gaps: reconciled.gaps };
     current();
-    return { scope, ledger, source, view };
+    return { scope, ledger, source, view, reconciled };
   }
 
   /** 已有案件资金读者保持原投影。分款明细只在同次当前核款权下追加。 */
@@ -62,8 +71,9 @@ export class InspectionClaimFundLinksApplication {
       this.services.foundation.funding, this.services.insuranceClaimPartnerSources);
     const identity = getRentalHumanRequestIdentity();
     if (!identity?.permissions?.some(code => code === "*" || code === CLAIM_VERIFY)) return source;
-    const { view } = await this.load(tx, actor, book, caseId, source);
-    return { ...source, allocation: view };
+    const { view, reconciled } = await this.load(tx, actor, book, caseId, source);
+    return { ...source, customerFunds: reconciled.customerFunds, gaps: reconciled.gaps,
+      sourceVersion: hash([source.sourceVersion, view.sourceVersion, reconciled.gaps]), allocation: view };
   }
 
   detail(orderId: string, caseId: string): Promise<InspectionClaimFundAllocationView> {

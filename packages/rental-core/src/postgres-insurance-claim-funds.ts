@@ -1,14 +1,13 @@
 /** 普通争议和保险核款共用原单收退与逐项费用。没有分款凭据时，资金只归订单。 */
 import { BadRequestException, ConflictException, ForbiddenException } from "@nestjs/common";
 import type { Prisma } from "@prisma/client";
-import { Decimal, sqltag as sql } from "@prisma/client/runtime/library";
 import { getRequestLocationIds } from "@rental-os/platform-server/request-identity";
 import type { RentalApplication } from "./application";
 import { assetProfileId } from "./asset-operating-profile";
 import { RENTAL_CURRENCY_CODES } from "./contracts";
 import type { InsuranceClaimCustomerFunds } from "./insurance-claim";
 import type { InspectionClaimItem } from "./inspection-claims";
-import { roundMoney, sumMoney } from "./money";
+import { cashEvidenceAmount as amount, cashEvidenceTime as instant, readOrderCashEvidence } from "./postgres-order-cash-evidence";
 import { requestFingerprint } from "./postgres-idempotency";
 import { getRentalHumanRequestIdentity } from "./server-fact-context";
 
@@ -16,19 +15,7 @@ type Tx = Prisma.TransactionClient;
 type Scope = { tenantId: string; workspaceId: string; orderId: string; caseId: string };
 type Reader = Pick<RentalApplication["foundation"]["funding"], "readOrderExplanationFacts">;
 type Projection = InsuranceClaimCustomerFunds["events"][number];
-type Disposition = { id: string; action: string; fundingEventId: string | null; sourceEventId: string | null;
-  amount: unknown; idempotencyKey: string | null; paymentMethod: string | null; hasEvidence: boolean; createdAt: Date };
 const invalid = () => new ConflictException("原客户资金、收退凭据或原款关系待核");
-const instant = (value: Date) => {
-  if (!(value instanceof Date) || !Number.isFinite(value.getTime())) throw invalid();
-  return value.toISOString();
-};
-const amount = (value: unknown) => {
-  if (typeof value !== "number" && !Decimal.isDecimal(value)) throw invalid();
-  const number = Number(value);
-  if (!Number.isFinite(number) || number < 0 || number > 9999999999.99 || roundMoney(number) !== number) throw invalid();
-  return number;
-};
 const unique = (values: string[]) => [...new Set(values)].sort();
 
 export async function readInsuranceClaimCustomerFunds(tx: Tx, scope: Scope, items: readonly InspectionClaimItem[], funding: Reader)
@@ -41,116 +28,9 @@ export async function readInsuranceClaimCustomerFunds(tx: Tx, scope: Scope, item
   const facts = await funding.readOrderExplanationFacts(scope.tenantId, scope.workspaceId, scope.orderId, tx);
   const currency = RENTAL_CURRENCY_CODES.find(code => code === facts.currency);
   if (!currency || !items.length || items.length > 100 || items.some(item => item.caseId !== scope.caseId)) throw invalid();
-  const { tenantId, workspaceId, orderId, caseId } = scope, where = { tenantId, workspaceId, orderId };
-  const [raw, payments, refunds, dispositions] = await Promise.all([
-    tx.rentalFundingEvent.findMany({ where, take: 201, orderBy: [{ at: "asc" }, { id: "asc" }],
-      select: { id: true, instrument: true, action: true, amount: true, provider: true, paymentMethod: true,
-        idempotencyKey: true, at: true, createdAt: true } }),
-    tx.rentalPaymentIntent.findMany({ where, take: 201, orderBy: [{ createdAt: "asc" }, { id: "asc" }],
-      select: { id: true, instrument: true, provider: true, method: true, amount: true, currency: true, status: true,
-        externalTransactionId: true, paidAt: true, createdAt: true, updatedAt: true } }),
-    tx.rentalPaymentRefund.findMany({ where, take: 201, orderBy: [{ createdAt: "asc" }, { id: "asc" }],
-      select: { id: true, paymentIntentId: true, provider: true, method: true, amount: true, currency: true,
-        status: true, revision: true, externalRefundId: true, succeededAt: true, fundedAt: true, createdAt: true, updatedAt: true } }),
-    tx.$queryRaw<Disposition[]>(sql`SELECT id, action, "createdAt", detail->>'fundingEventId' AS "fundingEventId",
-        detail#>>'{request,sourceEventId}' AS "sourceEventId", detail#>'{request,amount}' AS amount,
-        detail#>>'{request,idempotencyKey}' AS "idempotencyKey", detail#>>'{request,paymentMethod}' AS "paymentMethod",
-        NULLIF(detail#>>'{request,evidenceFileAssetId}','') IS NOT NULL AS "hasEvidence"
-      FROM "OperationLog" WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND "rentalOrderId"=${orderId}
-        AND action IN ('deposit.offline.refund','deposit.offline.capture','rental.offline.refund')
-      ORDER BY "createdAt", id LIMIT 201`)
-  ]);
-  if ([raw, payments, refunds, dispositions].some(rows => rows.length > 200) || raw.length !== facts.events.length)
-    throw new ConflictException("原资金勾稽超过完整读取上限或读取期间已变化");
-  const eventsById = new Map(raw.map(row => [row.id, row]));
+  const { tenantId, workspaceId, orderId, caseId } = scope;
+  const { events, payments, refunds, dispositions, receipts } = await readOrderCashEvidence(tx, scope, facts);
   const paymentById = new Map(payments.map(row => [row.id, row]));
-  const refundById = new Map(refunds.map(row => [row.id, row]));
-  const confirmedRegistrations = facts.offlineRegistrations.filter(row => row.fundingEventId !== null);
-  const registrations = new Map(confirmedRegistrations.map(row => [row.fundingEventId, row]));
-  if (registrations.size !== confirmedRegistrations.length) throw invalid();
-  const byKey = new Map(raw.map(row => [JSON.stringify([row.instrument, row.action, row.idempotencyKey]), row]));
-  const disposed = new Map<string, Disposition[]>();
-  for (const row of dispositions) {
-    if (!row.fundingEventId || !eventsById.has(row.fundingEventId)) throw invalid();
-    const list = disposed.get(row.fundingEventId) ?? [];
-    list.push(row); disposed.set(row.fundingEventId, list);
-  }
-  const events: Projection[] = facts.events.map(original => {
-    const row = eventsById.get(original.id);
-    if (!row || row.instrument !== original.instrument || row.action !== original.action || amount(row.amount) !== original.amount
-      || instant(row.at) !== original.at || row.provider !== original.recordedProvider) throw invalid();
-    const gaps: string[] = [], event: Projection = { id: row.id, instrument: original.instrument, action: original.action,
-      amount: original.amount, currency, occurredAt: original.at, recordedAt: instant(row.createdAt),
-      originalEventId: null, accounting: original.accounting, receipt: null, amountScope: "order", gaps };
-    if (row.action === "fail") return event;
-    if (original.accounting !== "original_recorded_funds") { gaps.push("funds_unverified"); return event; }
-    if (row.action === "initiate" || row.action === "append") {
-      if (original.accountingProvider === "offline") {
-        const receipt = registrations.get(row.id);
-        if (receipt?.status === "confirmed" && receipt.confirmedAt && receipt.amount === event.amount
-          && receipt.instrument === row.instrument && row.idempotencyKey === "staff-offline:" + receipt.id)
-          event.receipt = { kind: "offline_registration", id: receipt.id, originalId: null, revision: null, status: receipt.status };
-      } else {
-        const payment = paymentById.get(row.idempotencyKey.slice("payment:".length));
-        if (row.idempotencyKey.startsWith("payment:") && payment?.status === "paid" && payment.paidAt
-          && payment.externalTransactionId && payment.instrument === row.instrument && payment.provider === row.provider
-          && payment.currency === currency && amount(payment.amount) === event.amount)
-          event.receipt = { kind: "online_payment", id: payment.id, originalId: null, revision: null, status: payment.status };
-      }
-    } else if (original.accountingProvider === "offline") {
-      const logs = disposed.get(row.id) ?? [], log = logs.length === 1 ? logs[0] : undefined;
-      const source = log?.sourceEventId ? eventsById.get(log.sourceEventId) : undefined;
-      const receipt = source ? registrations.get(source.id) : undefined;
-      if (log?.hasEvidence && source && receipt?.status === "confirmed" && receipt.confirmedAt
-        && source.instrument === row.instrument && ["initiate", "append"].includes(source.action)
-        && ["offline", "mock"].includes(source.provider) && source.idempotencyKey === "staff-offline:" + receipt.id
-        && amount(source.amount) === receipt.amount && receipt.instrument === source.instrument
-        && log.action === row.instrument + ".offline." + row.action && log.idempotencyKey === row.idempotencyKey
-        && amount(log.amount) === event.amount && (row.action !== "refund" || log.paymentMethod === row.paymentMethod
-          && source.paymentMethod === row.paymentMethod)) {
-        event.originalEventId = source.id;
-        event.receipt = { kind: "offline_disposition", id: log.id, originalId: receipt.id, revision: null, status: "recorded" };
-      }
-    } else if (row.action === "refund") {
-      const refund = refundById.get(row.idempotencyKey.slice("payment-refund:".length));
-      const payment = refund && paymentById.get(refund.paymentIntentId);
-      const source = payment && ["initiate", "append"].flatMap(action => {
-        const item = byKey.get(JSON.stringify([row.instrument, action, "payment:" + payment.id]));
-        return item ? [item] : [];
-      });
-      if (row.idempotencyKey.startsWith("payment-refund:") && refund?.status === "succeeded" && refund.fundedAt
-        && refund.succeededAt && refund.externalRefundId && payment?.status === "paid" && payment.externalTransactionId
-        && payment.paidAt && source?.length === 1 && payment.instrument === row.instrument
-        && refund.currency === currency && payment.currency === currency
-        && refund.provider === row.provider && payment.provider === row.provider && refund.method === payment.method
-        && amount(refund.amount) === event.amount && amount(payment.amount) === amount(source[0].amount)) {
-        event.originalEventId = source[0].id;
-        event.receipt = { kind: "online_refund", id: refund.id, originalId: payment.id, revision: refund.revision, status: refund.status };
-      }
-    }
-    if (!event.receipt) gaps.push("funding_receipt_unverified");
-    return event;
-  });
-  const receipts = new Map<string, Projection[]>();
-  for (const event of events) if (event.receipt) {
-    const key = JSON.stringify([event.receipt.kind, event.receipt.id]);
-    const uses = receipts.get(key) ?? [];
-    uses.push(event); receipts.set(key, uses);
-  }
-  for (const uses of receipts.values()) if (uses.length > 1) uses.forEach(event => event.gaps.push("receipt_reused"));
-  const projected = new Map(events.map(row => [row.id, row]));
-  const used = new Map<string, Projection[]>();
-  for (const event of events) if (event.originalEventId) {
-    const source = projected.get(event.originalEventId);
-    if (!source?.receipt || source.gaps.length || Date.parse(source.occurredAt) > Date.parse(event.occurredAt))
-      event.gaps.push("original_receipt_unverified");
-    const list = used.get(event.originalEventId) ?? [];
-    list.push(event); used.set(event.originalEventId, list);
-  }
-  for (const [id, rows] of used) {
-    const source = projected.get(id)!;
-    if (sumMoney(rows.map(row => row.amount)) > source.amount) rows.forEach(row => row.gaps.push("original_receipt_overdrawn"));
-  }
   const gaps: string[] = [];
   // 收押、退押或冻结本身均不抵偿损失。仅原收退和确有抵扣的金额需要继续核对损失归属。
   if (events.some(row => row.amount > 0 && (row.action === "capture" || row.instrument === "rental"

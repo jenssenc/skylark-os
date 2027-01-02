@@ -1,8 +1,12 @@
-/** 自营送货只扩展原预占的时间。按当前派单关联原订单，不生成第二份数量或实物占用。 */
+/** 自营送取与承运只扩展原预占的时间。原派单和承运交接均不生成第二份数量或实物占用。 */
 import { ConflictException, ServiceUnavailableException } from "@nestjs/common";
 import { sqltag as sql } from "@prisma/client/runtime/library";
+import { ASSET_PROFILE_ID_PATTERN } from "./asset-operating-profile";
+import { carrierBillableWindow, carrierShipmentInventoryMutationBlocked } from "./carrier-shipment";
+import { RENTAL_CARRIER_SHIPMENT_EVENT_TYPES, type RentalCarrierShipmentEventType, type RentalRuleConfig } from "./contracts";
 import type { RentalCoreFactTransaction } from "./core-fact-storage";
-import type { DispatchLoading } from "./occupancy";
+import { reservedRentalPeriod, type DispatchLoading } from "./occupancy";
+import { readDispatchCollections, type CollectionHold } from "./postgres-dispatch-collection-occupancy";
 import type { DispatchLocal, DispatchRoute } from "./transport-dispatch";
 
 type Reader = Pick<RentalCoreFactTransaction, "$queryRaw">;
@@ -56,6 +60,139 @@ export async function readDispatchLoads(tx: Reader, tenantId: string, workspaceI
     byOrder.set(row.orderId, { startAt: row.startsAt.toISOString(), departed: row.departed, awaitingIntake: row.awaitingIntake });
   }
   return byOrder;
+}
+
+// e 是同一租户、空间和观察截止内的原里程碑。只对照本方向唯一的发运或交寄，后续错单不抹去起点。
+const parcelStart = sql`FILTER (WHERE e.type IN ('outbound_dispatched','customer_handoff'))
+  OVER (PARTITION BY e."orderId",(e.type IN ('customer_handoff','warehouse_received')))`;
+export const matchesCarrierParcel = sql`(e."carrierName" ~ '[^[:space:]]' AND e."trackingNumber" ~ '[^[:space:]]'
+  AND count(*) ${parcelStart}=1 AND e."carrierName"=min(e."carrierName") ${parcelStart}
+  AND e."trackingNumber"=min(e."trackingNumber") ${parcelStart}
+  AND e."occurredAt">=min(e."occurredAt") ${parcelStart}) IS TRUE`;
+
+/** 按原单批核发运至仓收的交接。库存与原单资源变更共用同一判定，不传出运单号或凭证内容。 */
+async function carrierInventoryEvidence(tx: Reader, tenantId: string, workspaceId: string, orderIds: string[], now: Date) {
+  type Order = { orderId: string; orderStatus: string; actualRentalStartAt: Date | null };
+  type Event = Order & { type: RentalCarrierShipmentEventType; occurredAt: Date; sameParcel: boolean; hasEvidence: boolean;
+    signing: boolean };
+  const pending = new Map<string, DispatchLoading>();
+  const byOrder = new Map<string, Event[]>();
+  if (!orderIds.length) return { pending, byOrder };
+  const orders = [...new Set(orderIds)];
+  const rows = await tx.$queryRaw<Array<Event | (Order & { type: null })>>(sql`
+    SELECT o.id AS "orderId",o.status::text AS "orderStatus",e.type,e."occurredAt",o."actualRentalStartAt",
+      -- 领取检查先插入签收事件，再锁库存复核平移后的租期，最后保存起租。只识别本事务写入的这一笔。
+      (e.type='customer_signed' AND o.status='ready_for_pickup' AND o."actualRentalStartAt" IS NULL
+        AND e.xmin=pg_current_xact_id_if_assigned()::xid) IS TRUE AS signing,
+      ${matchesCarrierParcel} AS "sameParcel",
+      (SELECT count(*)>0 AND count(DISTINCT proof.value)=count(*)
+          AND bool_and(jsonb_typeof(proof.value)='string' AND (proof.value #>> '{}') ~ ${ASSET_PROFILE_ID_PATTERN})
+        FROM jsonb_array_elements(CASE WHEN jsonb_typeof(e."evidenceFileAssetIds")='array'
+          THEN e."evidenceFileAssetIds" END) AS proof(value)) AS "hasEvidence"
+    FROM rental_orders o LEFT JOIN rental_carrier_shipment_events e ON o.id=e."orderId"
+      AND o."tenantId"=e."tenantId" AND o."workspaceId"=e."workspaceId"
+    WHERE o."tenantId"=${tenantId} AND o."workspaceId"=${workspaceId} AND o."fulfillmentMode"='carrier_shipping'
+      AND o.id IN (SELECT jsonb_array_elements_text(${JSON.stringify(orders)}::jsonb))
+    LIMIT ${orders.length * RENTAL_CARRIER_SHIPMENT_EVENT_TYPES.length + 1}`);
+  for (const row of rows) {
+    if (row.type === null) {
+      if (row.actualRentalStartAt || ["renting", "return_inspection", "settling", "completed"].includes(row.orderStatus))
+        throw new ServiceUnavailableException("承运实际起租缺少原签收依据");
+      byOrder.set(row.orderId, []);
+      continue;
+    }
+    const events = byOrder.get(row.orderId) ?? [];
+    if (!RENTAL_CARRIER_SHIPMENT_EVENT_TYPES.includes(row.type) || !row.sameParcel || !row.hasEvidence
+      || !Number.isFinite(row.occurredAt.getTime()) || row.occurredAt > now)
+      throw new ServiceUnavailableException("承运包裹、交接时间或凭据无法核对");
+    if (events.some(event => event.type === row.type)) throw new ServiceUnavailableException("承运出入库依据重复");
+    events.push(row);
+    byOrder.set(row.orderId, events);
+  }
+  if (byOrder.size !== orders.length) throw new ServiceUnavailableException("承运原单与库存范围不一致");
+  for (const [id, events] of byOrder) {
+    if (!events.length) continue;
+    const sent = events.find(event => event.type === "outbound_dispatched");
+    const signature = events.find(event => event.type === "customer_signed");
+    const signed = signature?.occurredAt;
+    const handoff = events.find(event => event.type === "customer_handoff")?.occurredAt;
+    const received = events.find(event => event.type === "warehouse_received")?.occurredAt;
+    if (!sent || !signature?.signing && signed?.getTime() !== sent.actualRentalStartAt?.getTime() || signed && signed < sent.occurredAt
+      || handoff && (!signed || signature?.signing || !carrierBillableWindow({ signedAt: signed, handoffAt: handoff }))
+      || received && (!handoff || received < handoff || !["settling", "completed"].includes(sent.orderStatus)))
+      throw new ServiceUnavailableException("承运出入库交接依据不完整");
+    // 已签收且仍正常在租的订单沿实际租期排后单。去程未签收、返程未验收都缺确定的可用终点。
+    if (carrierShipmentInventoryMutationBlocked(events)) pending.set(id, {
+      startAt: sent.occurredAt.toISOString(), departed: true, awaitingIntake: !signature || signature.signing || !!handoff
+    });
+  }
+  return { pending, byOrder };
+}
+
+export async function readCarrierLoads(tx: Reader, tenantId: string, workspaceId: string, orderIds: string[], now: Date) {
+  return (await carrierInventoryEvidence(tx, tenantId, workspaceId, orderIds, now)).pending;
+}
+
+/** 取消、爽约和改配仍由原订单裁定。只有核到同一退件的完整交接才能把仓收交给原放行规则。 */
+export async function readCarrierResourceEvents(tx: Reader, tenantId: string, workspaceId: string, orderId: string) {
+  const { byOrder } = await carrierInventoryEvidence(tx, tenantId, workspaceId, [orderId], new Date());
+  return byOrder.get(orderId)!.map(event => event.type);
+}
+
+export type SupplyReservation = {
+  id: string; status: string; quantity: number; releasedQuantity: number; startAt: Date; endAt: Date;
+  order: { id: string; fulfillmentMode: string; ruleSnapshot: unknown };
+};
+
+/** 查货、装车、落单复核和排班共用未释放的原预占。单件跨店前后单也只查一次交接。 */
+export async function readReservationLoads(tx: Reader, tenantId: string, workspaceId: string, now: Date,
+  rows: readonly SupplyReservation[], assignments: readonly { orderId: string; fulfillmentMode: string; fulfilled: boolean }[] = [],
+  replanned?: ReadonlySet<string>) {
+  const local = new Set<string>(), shipping = new Set<string>(), returning = new Set<string>();
+  for (const { order, status, quantity, releasedQuantity } of rows) {
+    if (quantity === releasedQuantity) continue;
+    if (order.fulfillmentMode === "carrier_shipping") shipping.add(order.id);
+    else if (status === "CONFIRMED" && isLocalDelivery(order.fulfillmentMode)) local.add(order.id);
+    else if (status === "FULFILLED" && isLocalDelivery(order.fulfillmentMode)) returning.add(order.id);
+  }
+  for (const row of assignments) {
+    if (row.fulfillmentMode === "carrier_shipping") shipping.add(row.orderId);
+    else if (isLocalDelivery(row.fulfillmentMode)) (row.fulfilled ? returning : local).add(row.orderId);
+  }
+  // 重排只替换本次送出的装车起点，不能抹掉另一方向已经办理的接收。
+  if (replanned) for (const id of replanned) local.delete(id);
+  const [loads, carriers, collected] = await Promise.all([
+    readDispatchLoads(tx, tenantId, workspaceId, [...local]),
+    readCarrierLoads(tx, tenantId, workspaceId, [...shipping], now),
+    readDispatchCollections(tx, tenantId, workspaceId, [...returning], now)
+  ]);
+  for (const [id, load] of carriers) loads.set(id, load);
+  return { loads, collections: collected.reservations, collectedAllocations: collected.allocations };
+}
+
+/** 回收可以只提走同一预占的一部分。按实物和数量分开原占用，仍在客户手中的余量沿原租期及周转。 */
+export function reservationPeriods(row: SupplyReservation, now: Date, observed: {
+  loads: ReadonlyMap<string, DispatchLoading>; collections: ReadonlyMap<string, CollectionHold>;
+}, assigned?: string[]) {
+  const quantity = row.quantity - row.releasedQuantity;
+  if (row.quantity <= 0 || row.releasedQuantity < 0 || quantity < 0 || (assigned?.length ?? 0) > quantity)
+    throw new ServiceUnavailableException("原预占、释放份额与单件分配数量无法对平");
+  const start = row.startAt.toISOString(), end = row.endAt.toISOString();
+  const part = (count: number, assetIds: string[], loading?: DispatchLoading) => ({
+    quantity: count, assetIds, loading,
+    period: reservedRentalPeriod(start, end, row.status, row.order.ruleSnapshot as RentalRuleConfig, now, loading)
+  });
+  const held = observed.collections.get(row.id);
+  if (!held) return [part(quantity, assigned ?? [], observed.loads.get(row.order.id))];
+  const rest = quantity - held.quantity;
+  const remaining = assigned?.filter(id => !held.assetIds.has(id)) ?? [];
+  if (row.status !== "FULFILLED" || held.remaining !== quantity || rest < 0 || remaining.length > rest
+    || held.assetIds.size > 0 && held.assetIds.size !== held.quantity
+    || assigned && assigned.length - remaining.length !== held.assetIds.size)
+    throw new ServiceUnavailableException("回收在途数量或实物与原预占不符，请核对原交接");
+  const parts = [part(held.quantity, [...held.assetIds], held.loading)];
+  if (rest) parts.push(part(rest, remaining));
+  return parts;
 }
 
 /** 取消、换货等原动作已持有订单行锁，出发后的实物先沿原路线交接或退回。配送更正另核当前方向的全部有效安排。 */

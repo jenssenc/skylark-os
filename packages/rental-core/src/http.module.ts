@@ -5,6 +5,7 @@ import { RENTAL_HTTP_SERVICE_TOKENS } from "./http-assembly";
 import { Module, type DynamicModule, type FactoryProvider, type ModuleMetadata } from "@nestjs/common";
 import { RentalCoreController } from "./http-core.controller";
 import { RentalBusinessController } from "./http-business.controller";
+import { RentalProviderCallbackController, RENTAL_PROVIDER_CALLBACKS, type RentalProviderCallbacks } from "./http-provider-callback.controller";
 import { WorkspaceCapabilityController } from "./http-workspace-capabilities.controller";
 import { StaffOfflinePaymentController } from "./http-staff-payments.controller";
 import { CategoryGovernanceController } from "./http-category-governance.controller";
@@ -44,6 +45,8 @@ import { type RentalFileLedgerHttpApplication, type RentalFileStorageHttpApplica
 
 
 export interface RentalHttpServiceGroups {
+  /** 由同一宿主明确装配。没有渠道验签参加者时原业务仍可用，渠道回执拒绝办理。 */
+  businessCallbacks?: RentalProviderCallbacks;
   rental: rental.RentalHttpApplications;
   enterprise: RentalEnterpriseHttpApplications;
   client: RentalClientHttpApplications;
@@ -81,6 +84,7 @@ export interface RentalHttpRegistration
 
 // 同一原类供旧宿主、完整模块及接口资料消费；应用服务只有宿主供给的一份实例。
 export const RENTAL_HTTP_CONTROLLERS = [
+  RentalProviderCallbackController,
   RentalForecastController,
   RentalForecastAdviceController,
   ClientWaitlistController, RentalWaitlistController,
@@ -138,6 +142,8 @@ export class RentalHttpModule {
       controllers: RENTAL_HTTP_CONTROLLERS,
       providers: [
         { provide: APPLICATIONS, inject: options.inject, useFactory: options.useFactory },
+        { provide: RENTAL_PROVIDER_CALLBACKS, inject: [APPLICATIONS],
+          useFactory: (applications: RentalHttpServiceGroups) => applications.businessCallbacks ?? Object.freeze({}) },
         ...applicationProviders,
         CategoryGovernancePreviewGuard,
       ],
@@ -162,3 +168,4 @@ export {
 };
 
 export { composeRentalHttpServiceGroups, RENTAL_HTTP_DEPENDENCY_TOKENS } from "./http-assembly";
+export { PROVIDER_CALLBACK_LIMIT, rentalProviderCallbackRoute } from "./provider-callback-route";

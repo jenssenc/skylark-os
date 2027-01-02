@@ -86,7 +86,7 @@ export function createRentalHostModule<Host extends RentalHostAssembly>(input: {
       inject: [RENTAL_HOST_ASSEMBLY, { token: RENTAL_STAFF_INSPECTION_EVIDENCE, optional: true }],
       useFactory: (host: Host, evidence?: RentalStaffInspectionEvidence) => {
         if (Boolean(evidence) !== Boolean(ai)) throw new Error("Rental HTTP 与可选 AI 检查参加者不属于同一组合");
-        return createRentalHttpApplicationViews({ ...host.http,
+        return createRentalHttpApplicationViews({ ...host.http, businessCallbacks: host.businessCallbacks,
           staff: { ...host.http.staff, inspectionEvidence: evidence } });
       } }], exports: [HTTP_APPLICATIONS] };
   const core = CoreHostModule.register({ imports: [assembly], inject: [RENTAL_HOST_ASSEMBLY],

@@ -7,6 +7,7 @@ import type { UtilizationHistory } from "./asset-utilization-history";
 import type { UtilizationSourceScope } from "./postgres-asset-utilization-possession";
 import { decodePossessionJson } from "./postgres-asset-possession";
 import { confirmedRentSchema, LOT_RENT_METHOD, type LotRentPreview } from "./order-rent-confirmation";
+import { quantityRentInventory, type LotRentInventory } from "./order-lot-rent-inventory";
 import { postgresUtc } from "./postgres-utc";
 import { UtilizationReadLimit, type UtilizationRead } from "./postgres-asset-utilization-batch";
 import { originalAssetTime } from "./postgres-asset-control-time";
@@ -26,7 +27,8 @@ const limit = 10000;
 const overflow = () => new UtilizationReadLimit("经营批次的原交接");
 export type LotRead = { lot: OperatingLot; history: UtilizationHistory; until: number; read?: UtilizationRead };
 type RentKey = { orderId: string; quoteLine: number; lotIds: string[]; views: number[] };
-type FrozenRent = Pick<RentKey, "orderId" | "quoteLine"> & { originalLineId: string | null; lineQuantity: number | null; body: unknown; basisVersion?: string };
+type FrozenRent = Pick<RentKey, "orderId" | "quoteLine"> & { originalLineId: string | null; line: unknown;
+  requestLines: unknown; inventoryBasis: unknown; body: unknown; basisVersion?: string };
 export type LotSourceReader = (id: string) => Promise<OperatingLot>;
 export type LotSourceBatchReader = (ids: readonly string[]) => Promise<OperatingLot[]>;
 
@@ -76,7 +78,10 @@ async function readCompanions(ids: string[], sources: Map<string, OperatingLot |
 
 // 一条归属涉及多个批次时，共同份额也要过原批次及本人范围。拆并后原修订仍可核对。
 function lotSourceIssue(shares: LotRentPreview["assets"], recorded: number, lot: OperatingLot,
-  sources: ReadonlyMap<string, OperatingLot | null>) {
+  sources: ReadonlyMap<string, OperatingLot | null>, inventory: LotRentInventory | null) {
+  if (!inventory) return "source_conflict";
+  const pools = new Map(inventory.pools.map(pool => [pool.itemGroupId, pool]));
+  const quantities = new Map<string, number>();
   for (const part of shares) {
     const source = sources.get(part.lotId);
     if (!source) return "scope_limited";
@@ -84,11 +89,15 @@ function lotSourceIssue(shares: LotRentPreview["assets"], recorded: number, lot:
     const end = source.effectiveTo ? Date.parse(source.effectiveTo) : Infinity;
     if (source.tenantId !== lot.tenantId || source.workspaceId !== lot.workspaceId || source.currency !== lot.currency
       || source.id !== part.lotId || source.revision < part.lotRevision
-      || source.itemGroupId !== lot.itemGroupId || source.locationId !== lot.locationId || source.unit !== lot.unit
+      || source.locationId !== lot.locationId || pools.get(source.itemGroupId)?.unit !== source.unit
       || recorded < Date.parse(source.recordedAt) || part.lotRevision === 2 && recorded < end
       || part.slices.some(slice => Date.parse(slice.pickedUpAt) < Date.parse(source.effectiveFrom)
         || Date.parse(slice.returnedAt) > Math.min(recorded, end))) return "source_conflict";
+    const quantity = part.slices.reduce((sum, slice) => sum + slice.quantity, 0);
+    quantities.set(source.itemGroupId, (quantities.get(source.itemGroupId) ?? 0) + quantity);
   }
+  if (quantities.size !== pools.size || inventory.pools.some(pool => quantities.get(pool.itemGroupId) !== pool.quantity))
+    return "source_conflict";
 }
 
 /** 一批不同库存池共享确认行索引。每条原费用行单独核型号、地点、币种和冻结单位，不能借用相邻行。 */
@@ -156,37 +165,28 @@ export async function readLotMappings(tx: Tx, scope: UtilizationSourceScope, rea
       target.history.gap("scope_limited", target.from, target.until);
   }
   const sources = new Map<string, OperatingLot | null>(reads.map(({ lot }) => [lot.id, lot]));
-  // 一笔原确认正文上限 256 KiB。只认报价冻结的唯一型号和原单位，目录改名不能换算历史份额。
+  // 一笔原确认正文上限 256 KiB。父费用只核一次，实物型号和单位来自冻结必选组成。
   // 原价单或库存快照失配时保留归集正文，仅标记本次交接的窗口。
   const batchSize = 64;
   let portionCount = 0;
   for (let offset = 0; offset < keys.length; offset += batchSize) {
     const batch = keys.slice(offset, offset + batchSize);
-    // 一行可能来自多个批次。先用本行命中的原批次核报价，随后逐份验证同池及各自有效期。
-    const lines = batch.map(({ orderId, quoteLine, lotIds }) => {
-      const { itemGroupId, unit } = targets.get(lotIds[0])!.lot;
-      return sql`(${orderId}::text,${quoteLine}::integer,${itemGroupId}::text,${unit}::text)`;
-    });
+    const lines = batch.map(({ orderId, quoteLine }) => sql`(${orderId}::text,${quoteLine}::integer)`);
     const records = await tx.$queryRaw<FrozenRent[]>(sql`SELECT r."orderId",r."quoteLine",
       CASE WHEN jsonb_typeof(o."chargeLines")='array' AND octet_length(o."chargeLines"::text)<=1048576 THEN
         jsonb_path_query_array(o."chargeLines", '$[*] ? (@.type == "rental")')->(r."quoteLine"-1)->>'originalOrderLineId'
-      END AS "originalLineId", CASE WHEN q.id IS NOT NULL THEN l.quantity END AS "lineQuantity",
+      END AS "originalLineId", CASE WHEN l.id IS NOT NULL AND l."cancelledQuantity"=0 THEN
+        jsonb_build_object('itemGroupId',l."itemGroupId",'inventoryMode',l."inventoryMode",'quantity',l.quantity) END AS line,
+      CASE WHEN octet_length(q.request::text)<=262144 THEN q.request->'lines' END AS "requestLines",
+      CASE WHEN octet_length(q."inventoryBasis"::text)<=262144 THEN q."inventoryBasis" END AS "inventoryBasis",
       CASE WHEN octet_length(r.body::text)<=262144 THEN r.body END AS body
       ${observe ? sql`,encode(sha256(convert_to(jsonb_build_object('line',to_jsonb(l),
         'inventory',q."inventoryBasis",'request',q.request)::text,'UTF8')),'hex') AS "basisVersion"` : sql``}
-      FROM (VALUES ${join(lines)}) AS requested("orderId","quoteLine","itemGroupId",unit)
+      FROM (VALUES ${join(lines)}) AS requested("orderId","quoteLine")
       JOIN rental_confirmed_rent r ON r."orderId"=requested."orderId" AND r."quoteLine"=requested."quoteLine"
       JOIN rental_orders o ON o."tenantId"=r."tenantId" AND o."workspaceId"=r."workspaceId" AND o.id=r."orderId"
       LEFT JOIN rental_order_lines l ON l."orderId"=o.id AND l.id=r.body->>'orderLineId'
-        AND l."inventoryMode"='quantity' AND l."itemGroupId"=requested."itemGroupId" AND l."cancelledQuantity"=0
       LEFT JOIN rental_quotes q ON q.id=o."quoteId" AND q."tenantId"=o."tenantId" AND q."workspaceId"=o."workspaceId"
-        AND q.request->'lines'->(r."quoteLine"-1) @> jsonb_build_object('itemGroupId',l."itemGroupId",'quantity',l.quantity)
-        AND q."inventoryBasis"->>'version'='rental-quote-inventory-1'
-        AND q."inventoryBasis"->>'tenantId'=o."tenantId" AND q."inventoryBasis"->>'workspaceId'=o."workspaceId"
-        AND (SELECT count(*)=1 AND bool_and(g @> jsonb_build_object(
-          'id',l."itemGroupId",'tenantId',o."tenantId",'inventoryMode','quantity','unit',requested.unit))
-          FROM jsonb_array_elements(CASE WHEN jsonb_typeof(q."inventoryBasis"->'groups')='array'
-            THEN q."inventoryBasis"->'groups' END) g WHERE g->>'id'=l."itemGroupId")
       WHERE r."tenantId"=${tenantId} AND r."workspaceId"=${workspaceId}
       ORDER BY r."orderId",r."quoteLine"`);
     const recordsByKey = new Map(records.map(row => [JSON.stringify([row.orderId, row.quoteLine]), row]));
@@ -213,13 +213,15 @@ export async function readLotMappings(tx: Tx, scope: UtilizationSourceScope, rea
           && Date.parse(slice.returnedAt) > target.history.start);
       });
       if (!relevant.length) return [];
+      const inventory = quantityRentInventory(tenantId, workspaceId, key.quoteLine, decodePossessionJson(row.line),
+        decodePossessionJson(row.requestLines), decodePossessionJson(row.inventoryBasis));
       for (const { lotId } of record.assets) if (!sources.has(lotId)) missing.add(lotId);
-      return [{ key, row, order, pool, record, recorded, relevant }];
+      return [{ key, row, order, pool, record, recorded, relevant, inventory }];
     });
     await readCompanions([...missing], sources, readLot, readLots);
-    for (const { key, row, order, pool, record, recorded, relevant } of confirmed) {
+    for (const { key, row, order, pool, record, recorded, relevant, inventory } of confirmed) {
       const { totals, quantity } = allocationTotals(record.assets);
-      const issue = lotSourceIssue(record.assets, recorded, pool, sources);
+      const issue = lotSourceIssue(record.assets, recorded, pool, sources, inventory);
       if (observe) {
         const companions = [...new Set(record.assets.map(part => part.lotId))].sort()
           .map(id => ({ id, source: sources.get(id) ?? null }));
@@ -228,7 +230,7 @@ export async function readLotMappings(tx: Tx, scope: UtilizationSourceScope, rea
       }
       for (const share of relevant) {
         const { lot, from, until, history, seen, portions } = targets.get(share.lotId)!;
-        if (issue || record.orderLineId !== row.originalLineId || quantity !== row.lineQuantity) {
+        if (issue || !inventory || record.orderLineId !== row.originalLineId || quantity !== inventory.quantity) {
           for (const slice of share.slices) history.gap(issue ?? "source_conflict",
             Math.max(from, Date.parse(slice.pickedUpAt)), Math.min(until, Date.parse(slice.returnedAt)), lot.id);
           continue;
@@ -248,7 +250,8 @@ export async function readLotMappings(tx: Tx, scope: UtilizationSourceScope, rea
             history.gap("source_conflict", Math.max(from, pickup), Math.min(returned, until), lot.id);
             continue;
           }
-          portions.set(allocationId, { orderId: order.id, orderLineId: record.orderLineId, assigned: total.assigned, lineQuantity: row.lineQuantity,
+          portions.set(allocationId, { orderId: order.id, orderLineId: record.orderLineId, assigned: total.assigned,
+            lineQuantity: inventory.pools.find(part => part.itemGroupId === lot.itemGroupId)!.quantity,
             quantity, pickupBatchId, returnKind, returnId, pickup, returned, recorded });
         }
       }

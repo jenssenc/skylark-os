@@ -14,6 +14,7 @@ import { INSPECTION_CLAIM_OPERATIONS } from "./http-openapi-inspection-claims";
 import { CLAIM_MATERIAL_OPERATIONS } from "./http-openapi-inspection-claim-materials";
 import { RENTAL_INSURANCE_OPERATIONS } from "./http-openapi-rental-insurance";
 import { RENTAL_INSURANCE_CLAIM_OPERATIONS } from "./http-openapi-insurance-claim";
+import { RENTAL_PROVIDER_CALLBACK_OPERATIONS } from "./http-openapi-provider-callbacks";
 import { RENTAL_LOT_OPERATIONS } from "./http-openapi-operating-lots";
 import { RENTAL_EXIT_OPERATIONS } from "./http-openapi-asset-exit";
 import { PURCHASE_RETURN_OPERATIONS } from "./http-openapi-purchase-returns";
@@ -1480,6 +1481,8 @@ export const RENTAL_HTTP_OPERATIONS: ContractOperation[] = [
   clientOperation("get", "/api/client/v1/orders/{id}/documents/{type}", "getClientOrderDocument", "Render a customer-readable order document snapshot for the current member", { responseSchema: "GenericObject" }),
   clientOperation("get", "/api/client/v1/orders/{id}/documents/{type}/versions", "listClientOrderDocumentVersions", "List immutable document versions for the current member order", { responseSchema: "GenericObject" }),
   clientOperation("get", "/api/client/v1/orders/{id}/fee-items", "listClientFeeItems", "Approved inspection charges that need the customer's confirmation or dispute", { responseSchema: "ClientFeeItemsResponse" }),
+  clientOperation("get", "/api/client/v1/orders/{id}/fee-items/{inspectionId}/{exceptionIndex}/response-receipt", "readClientFeeResponseReceipt", "按本人原操作号核对费用回应。未知时保留原号，不重复提交。", { responseSchema: "ClientFeeResponseReceipt",
+    parameters: [{ name: "Idempotency-Key", in: "header", required: true, schema: { type: "string", minLength: 1, maxLength: 191 } }] }),
   clientOperation("post", "/api/client/v1/orders/{id}/fee-items/{inspectionId}/{exceptionIndex}/response", "respondClientFeeItem", "Record the customer's confirmation or dispute for an approved inspection charge (append-only)", { requestSchema: "ClientFeeResponseRequest", responseSchema: "ClientFeeResponseResult" }),
   clientOperation("post", "/api/client/v1/orders/{id}/cancel/preview", "previewClientCancellation", "Preview the existing cancellation charge without cancelling or refunding; final cancellation rechecks state and time", { responseSchema: "ClientCancellationPreview" }),
   clientOperation("post", "/api/client/v1/orders/{id}/cancel", "cancelClientOrder", "Cancel a customer order", { requestSchema: "ClientCancelOrderRequest", responseSchema: "ClientOrderMutation" }),
@@ -1538,6 +1541,7 @@ export const RENTAL_HTTP_OPERATIONS: ContractOperation[] = [
   ...CLAIM_MATERIAL_OPERATIONS,
   ...RENTAL_INSURANCE_OPERATIONS,
   ...RENTAL_INSURANCE_CLAIM_OPERATIONS,
+  ...RENTAL_PROVIDER_CALLBACK_OPERATIONS,
   ...RENTAL_LOT_OPERATIONS,
   ...RENTAL_EXIT_OPERATIONS,
   ...PURCHASE_RETURN_OPERATIONS,

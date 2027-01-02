@@ -22,6 +22,7 @@ export const STORAGE_KEYS = {
   /** 材料只保存本人、空间和原号定位，退出时随私有数据清理。 */
   claimMaterials: PREFIX + "claim-material-operations",
   claimMaterialUploads: PREFIX + "claim-material-uploads",
+  claimFundLinks: PREFIX + "claim-fund-operations",
   /** Subscription reminder dismissals; keys inside the map include account and tenant. */
   subscriptionDismissals: `${PREFIX}subscription-dismissals`,
   themeMode: `${PREFIX}theme-mode`

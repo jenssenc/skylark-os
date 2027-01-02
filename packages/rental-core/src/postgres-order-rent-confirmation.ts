@@ -2,7 +2,7 @@ import { ConflictException, ForbiddenException, NotFoundException, ServiceUnavai
 import type { Prisma } from "@prisma/client";
 import type { RentalOrder } from "./contracts";
 import { randomUUID } from "node:crypto";
-import { hasOriginalRentalCurrency, sumMoney } from "./money";
+import { hasOriginalRentalCurrency } from "./money";
 import { exchangeRentAdjustment, type OrderExchangeRentAdjustments } from "./exchange-rent-adjustment";
 import { exchangeRentDiff } from "./postgres-exchange-rent-diff";
 import { join, sqltag as sql } from "@prisma/client/runtime/library";
@@ -13,19 +13,22 @@ import { orderRentScope, readOriginalOrderRentBasis } from "./postgres-order-ren
 import type { OrderRentBasis } from "./order-rent-basis";
 import { RentConfirmationSourceInvalid } from "./asset-accounting-rent-source";
 import { confirmedRentSchema, RENTAL_REVENUE_CONFIRM, type ConfirmedRent, type ConfirmRentInput } from "./order-rent-confirmation";
-import { confirmedRentCash, RENT_CASH_FINANCE_READ, type OrderFundingCashSource } from "./confirmed-rent-cash";
+import { RENT_CASH_FINANCE_READ, type OrderFundingCashSource } from "./confirmed-rent-cash";
+import { originalRentCashSnapshot, readConfirmedRent, readRentCashEntries } from "./postgres-rent-cash-source";
+import { readRentCashOccupation, rentCashOccupation, type ReadRentOccupationFunding } from "./postgres-rent-cash-occupation";
+import { readOrderCashEvidence } from "./postgres-order-cash-evidence";
+import { assertClaimFundRentChange } from "./postgres-insurance-claim-fund-links";
 import { readRentCashBases, type AccountingRentBasis } from "./postgres-rent-cash-basis";
 import { projectOrderAccounting } from "./asset-accounting-projection";
 import { accountingCompensations } from "./postgres-asset-accounting-compensation";
 import { compensationFeeGaps } from "./asset-accounting-compensation-projection";
-import { reflectCorporateCashReversals } from "./rent-cash-corporate-reversals";
 import type { RentalOperatingLotRepository } from "./postgres-operating-lots";
 import { previewLotRent } from "./postgres-order-lot-rent";
 import type { LotRentPreviewInput } from "./order-rent-confirmation";
 import type { CorporateRentCash } from "./confirmed-rent-cash";
 export type ReadCorporateRentCash<Tx> = (tenantId: string, workspaceId: string, orderId: string, tx: Tx, order: RentalOrder) => Promise<CorporateRentCash | undefined>;
 
-import { reconcileRentCash, RENT_CASH_ENTRY_LIMIT, RENT_CASH_RECONCILE, rentCashEntrySchema,
+import { reconcileRentCash, RENT_CASH_ENTRY_LIMIT, RENT_CASH_RECONCILE,
   rentCashTargetKey, type RentCashBasis, type RentCashCommand, type RentCashEntry, type RentCashReceipt } from "./rent-cash-reconciliation";
 
 export type ReadOrderFunding<Tx> = (tenantId: string, workspaceId: string, orderId: string, tx: Tx, order: RentalOrder) => Promise<OrderFundingCashSource>;
@@ -45,17 +48,7 @@ export class RentalOrderRentConfirmationRepository<Tx extends RentalCoreFactTran
   }
 
   private async load(tx: Tx, tenantId: string, workspaceId: string, orderId: string, only?: number) {
-    const rows = await tx.$queryRaw<{ quoteLine: number | bigint; body: unknown }[]>(sql`
-      SELECT "quoteLine",CASE WHEN OCTET_LENGTH(CAST(body AS TEXT))<=262144 THEN body ELSE NULL END AS body
-      FROM rental_confirmed_rent WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND "orderId"=${orderId}
-      ${only === undefined ? sql`` : sql`AND "quoteLine"=${only}`} ORDER BY "quoteLine" LIMIT 201`);
-    if (rows.length > 200) throw new ServiceUnavailableException("原确认分摊行数不能核对");
-    return rows.map(row => {
-      const parsed = confirmedRentSchema.safeParse(decodePossessionJson(row.body));
-      if (!parsed.success || parsed.data.orderId !== orderId || parsed.data.quoteLine !== Number(row.quoteLine))
-        throw new RentConfirmationSourceInvalid(Number(row.quoteLine));
-      return parsed.data;
-    });
+    return readConfirmedRent(tx, tenantId, workspaceId, orderId, only);
   }
 
   private async assetsVisible(tx: Tx, tenantId: string, workspaceId: string, record: Pick<ConfirmedRent, "assets">, lock = false) {
@@ -232,18 +225,7 @@ export class RentalOrderRentConfirmationRepository<Tx extends RentalCoreFactTran
   }
 
   private async cashEntries(tx: Tx, tenantId: string, workspaceId: string, orderId: string, entryId?: string) {
-    const rows = await tx.$queryRaw<{ sequence: number | bigint; entryId: string; quoteLine: number | bigint; body: unknown }[]>(sql`
-      SELECT sequence,"entryId","quoteLine",CASE WHEN OCTET_LENGTH(CAST(body AS TEXT))<=4096 THEN body ELSE NULL END AS body
-      FROM rental_rent_cash_reconciliation WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND "orderId"=${orderId}
-      ${entryId === undefined ? sql`` : sql`AND "entryId"=${entryId}`}
-      ORDER BY sequence LIMIT ${RENT_CASH_ENTRY_LIMIT + 1}`);
-    if (rows.length > RENT_CASH_ENTRY_LIMIT) throw new ServiceUnavailableException("原现金归属履历超过核对范围");
-    return rows.map(row => {
-      const parsed = rentCashEntrySchema.safeParse(decodePossessionJson(row.body));
-      if (!parsed.success || parsed.data.id !== row.entryId || parsed.data.sequence !== Number(row.sequence)
-        || parsed.data.quoteLine !== Number(row.quoteLine)) throw new ServiceUnavailableException("原现金归属履历无法核对");
-      return parsed.data;
-    });
+    return readRentCashEntries(tx, tenantId, workspaceId, orderId, entryId);
   }
 
   private async cashBases(tx: Tx, tenantId: string, workspaceId: string, orderId: string, lock = false) {
@@ -273,27 +255,7 @@ export class RentalOrderRentConfirmationRepository<Tx extends RentalCoreFactTran
       || funding.currency !== order.currency || funding.sourceOrderUpdatedAt !== order.updatedAt)
       throw new ConflictException("原资金和归集的订单修订无法核对");
     const entries = await this.cashEntries(tx, tenantId, workspaceId, orderId);
-    const automatic = complete && !entries.length && bases.length === 1 && !bases[0].target;
-    const cash = confirmedRentCash(order, frozen, funding, automatic);
-    const direct = cash.totals && sumMoney(cash.sources.filter(row => row.action !== "refund").map(row => row.amount)) === cash.totals.collected
-      && sumMoney(cash.sources.filter(row => row.action === "refund").map(row => row.amount)) === cash.totals.refunded
-      && cash.totals.refunded <= cash.totals.collected && sumMoney([cash.totals.collected, -cash.totals.refunded, -(cash.totals.voided ?? 0)]) === cash.totals.net;
-    if (entries.length && entries.some(row => !bases.some(line => rentCashTargetKey(line) === rentCashTargetKey(row))))
-      throw new ForbiddenException("原现金归属包含当前不可读取的资产");
-    if (!direct || !frozen.length) {
-      if (entries.length) throw new ConflictException("原资金依据暂无法核对，请刷新后核对原履历");
-      return cash;
-    }
-    if (!entries.length && (cash.status === "attributed" && bases.every(row => !row.target) || !complete)) return cash;
-    const originalReconciliation = reconcileRentCash(bases, cash.sources, entries);
-    if (!originalReconciliation) throw new ConflictException("原现金归属金额与履历无法核对");
-    const reconciliation = reflectCorporateCashReversals(bases, originalReconciliation);
-    // 原人工归属已逐笔勾稽。多收及待分配份额沿原事件保留，自动归属的拒绝由本次核对结果接续。
-    return { orderId: cash.orderId, orderUpdatedAt: cash.orderUpdatedAt, observedAt: cash.observedAt, currency: cash.currency,
-      sources: cash.sources, totals: cash.totals, status: "pending" as const,
-      reason: "mixed_or_unlinked" as const,
-      reconciliation: { ...reconciliation, canAllocate: complete && !reconciliation.sourceReversed && entries.filter(row => row.kind === "allocate").length < RENT_CASH_ENTRY_LIMIT / 2,
-        canReverse: complete } };
+    return originalRentCashSnapshot(order, funding, frozen, bases, entries, complete);
   }
 
   async reconcileCash(tenantId: string, orderId: string, input: RentCashCommand, tx: Tx,
@@ -305,7 +267,9 @@ export class RentalOrderRentConfirmationRepository<Tx extends RentalCoreFactTran
     await this.assertOrder(tx, tenantId, workspaceId, orderId);
     const { originals, bases, complete } = await this.cashBases(tx, tenantId, workspaceId, orderId, true);
     if (!complete) throw scope.forbidden();
-    const cash = await this.cashSnapshot(tx, tenantId, workspaceId, orderId, originals, bases, readFunding, readOrder);
+    let funding: OrderFundingCashSource | undefined;
+    const cash = await this.cashSnapshot(tx, tenantId, workspaceId, orderId, originals, bases,
+      async (...args) => { funding = await readFunding(...args); return funding; }, readOrder);
     const sheet = cash.reconciliation;
     if (!sheet || cash.orderUpdatedAt !== input.orderUpdatedAt || sheet.entries.length !== input.expectedSequence)
       throw new ConflictException("资金归属依据已变化，请刷新原订单");
@@ -330,8 +294,15 @@ export class RentalOrderRentConfirmationRepository<Tx extends RentalCoreFactTran
         ...(prior.origin ? { origin: prior.origin } : {}),
         eventId: prior.eventId, amount: prior.amount };
     }
-    if (!reconcileRentCash(bases, cash.sources, [...sheet.entries, entry]))
+    const candidate = reconcileRentCash(bases, cash.sources, [...sheet.entries, entry]);
+    if (!candidate)
       throw new ConflictException("归属超出原流水、租金行或已归属实收，或原归属已经撤销");
+    if (!funding) throw new ConflictException("原资金读取未完成，请核原号");
+    const cashScope = { tenantId, workspaceId, orderId };
+    const { events } = await readOrderCashEvidence(tx, cashScope, funding);
+    const proposed = { ...cash, reconciliation: { ...candidate, canAllocate: sheet.canAllocate, canReverse: sheet.canReverse } };
+    await assertClaimFundRentChange(tx, rentCashOccupation(cashScope, cash.currency, cash, events, sheet.entries),
+      rentCashOccupation(cashScope, cash.currency, proposed, events, candidate.entries));
     await this.assertOrder(tx, tenantId, workspaceId, orderId);
     scope.assertCurrent();
     const written = await tx.$executeRaw(sql`
@@ -388,7 +359,8 @@ export class RentalOrderRentConfirmationRepository<Tx extends RentalCoreFactTran
   }
 
   /** The caller already holds the original tenant fence and owns the original receipt transaction. */
-  async confirm(tenantId: string, orderId: string, input: ConfirmRentInput, tx: Tx): Promise<void> {
+  async confirm(tenantId: string, orderId: string, input: ConfirmRentInput, tx: Tx,
+    readFunding: ReadRentOccupationFunding<Tx>): Promise<void> {
     const scope = orderRentScope(this.contacts, tenantId, orderId), { workspaceId } = scope;
     if (!scope.has(RENTAL_REVENUE_CONFIRM) || !(scope.has("rental-core:asset:view") || scope.has("rental-core:asset:manage")))
       throw scope.forbidden();
@@ -414,10 +386,17 @@ export class RentalOrderRentConfirmationRepository<Tx extends RentalCoreFactTran
     scope.assertCurrent();
     const body = JSON.stringify(record);
     if (Buffer.byteLength(body) > 262144) throw new ConflictException("原分摊来源超过可核对范围");
+    const cashScope = { tenantId, workspaceId, orderId };
+    const previousCash = await readRentCashOccupation(tx, cashScope, readFunding);
     const written = await tx.$executeRaw(sql`
       INSERT INTO rental_confirmed_rent ("tenantId","workspaceId","orderId","quoteLine",body)
       VALUES (${tenantId},${workspaceId},${orderId},${input.quoteLine},CAST(${body} AS JSONB))`);
     if (Number(written) !== 1) throw new ServiceUnavailableException("原租金归集未保存");
+    // 租金归属可能同时触发自动核销。仅在形成可核对的逐笔占用时核减原款余额。
+    const currentCash = await readRentCashOccupation(tx, cashScope, readFunding);
+    if (currentCash.assigned) await assertClaimFundRentChange(tx, previousCash, currentCash);
+    await this.assertOrder(tx, tenantId, workspaceId, orderId);
+    scope.assertCurrent();
   }
 
   async verifyReceipt(tenantId: string, orderId: string, key?: { quoteLine: number; previewToken: string }) {

@@ -43,6 +43,8 @@ import { RentalInsuranceClaimController } from "./http-insurance-claim.controlle
 import { AssetControlEvidenceController } from "./http-asset-control-evidence.controller";
 import { StaffUploadsController } from "./http-staff-uploads.controller";
 import { PaymentWebhookController } from "./http-payment-webhook.controller";
+import { RentalProviderCallbackController } from "./http-provider-callback.controller";
+import { PROVIDER_CALLBACK_CHANNELS, PROVIDER_CALLBACK_PATH, rentalProviderCallbackRoute } from "./provider-callback-route";
 import { isRentalPaymentCallbackRoute } from "./application-payment-callback-access";
 import { declareRentalRecovery, type RentalRecoveryDeclaration, type RentalRecoveryKind } from "./application-recovery-policy";
 import { RENTAL_INTEGRATION_HTTP_ACCESS } from "./http-integration-access";
@@ -55,7 +57,7 @@ export type RentalHttpAccessReview = (
   | { readonly kind: "transactional-write"; readonly evidence: string }
   | { readonly kind: "disabled-feature"; readonly feature: "inspection-evidence"; readonly evidence: string }
   | { readonly kind: "pending"; readonly reason: string; readonly evidence: string })
-  & { readonly response?: "buffered-native"; readonly ingress?: "client-public" | "platform-identity" | "payment-callback" };
+  & { readonly response?: "buffered-native"; readonly ingress?: "client-public" | "platform-identity" | "payment-callback" | "provider-callback" };
 
 /** These are trusted composition inputs, never request body/query/header metadata.
  * evidence names the original read implementation or every commit participant.
@@ -124,7 +126,7 @@ const recoveryHandlers = new Map<Function, RentalRecoveryKind>([
     core.listCarrierShipmentEvents, core.revealOrderDeliveryAddress, core.listInternalOrderNotes,
     core.getServiceExecutionReceipt, business.fundingEvents,
     client.cancellationReceipt, client.listOrders, client.myOrders, client.orderDetail, client.fulfillment, client.orderDocument,
-    client.orderDocumentVersions, client.feeItems, client.extensions, client.funding, client.paymentIntent, client.paymentIntentReceipt,
+    client.orderDocumentVersions, client.feeItems, client.feeResponseReceipt, client.extensions, client.funding, client.paymentIntent, client.paymentIntentReceipt,
     PaymentOperationsController.prototype.listPaymentIntents,
     PaymentOperationsController.prototype.listPaymentRefunds].map(handler => [handler, "history"] as const),
   ...[core.allocate, core.allocationCandidates, core.manageAllocations, core.operationLock,
@@ -144,6 +146,9 @@ const recoveryHandlers = new Map<Function, RentalRecoveryKind>([
 ]);
 const callbackHandlers: readonly Function[] = [webhook.alipay, webhook.wechatPay, webhook.stripe,
   webhook.alipayRefund, webhook.wechatRefund];
+const providerCallbackPaths = new Map<Function, string>(PROVIDER_CALLBACK_CHANNELS.map(channel => [
+  RentalProviderCallbackController.prototype[channel], "/" + PROVIDER_CALLBACK_PATH + "/" + channel + "/:provider/:integrationid"
+] as const));
 // Identity/session maintenance must remain available when ordinary Core business is
 // unavailable. Only these existing handlers may use the original Guard/service alone;
 // declarations supplied by another module cannot turn a business handler into identity.
@@ -323,6 +328,9 @@ export const RENTAL_HTTP_REVIEWED_ACCESS: readonly RentalHttpAccessDeclaration[]
     "original current client Auth/Guard identity only, minimal session projection and read-only same-identity recheck; no business grant")
     .map(item => ({ ...item, review: { ...item.review, ingress: "platform-identity" as const } })),
   ...RENTAL_INTEGRATION_HTTP_ACCESS,
+  ...[...providerCallbackPaths.keys()].map(handler => Object.freeze({ controller: RentalProviderCallbackController, handler,
+    review: Object.freeze({ kind: "transactional-write" as const, ingress: "provider-callback" as const,
+      evidence: "Only the registered channel verifies original bytes. Its independent Tenant/Core, order and workspace transaction rechecks the original binding and writes the original receipt without an operator session." }) })),
   ...callbackHandlers.map(handler => Object.freeze({ controller: PaymentWebhookController, handler,
     review: Object.freeze({ kind: "transactional-write" as const, ingress: "payment-callback" as const,
       evidence: "original signature/merchant/amount verification binds the persisted payment/refund; exact current config, Tenant/Core/binding/deployment and original Order/Workspace precede result consumption; original funding/CAS/idempotency retained, no actor or new dispatch" }) })),
@@ -352,7 +360,7 @@ export const RENTAL_HTTP_REVIEWED_ACCESS: readonly RentalHttpAccessDeclaration[]
     client.notifications, client.bookingOptions, client.membershipPlans, client.membershipAssignments,
     client.membershipBenefits, client.corporateIdentities, client.qualificationTypes, client.qualifications,
     client.catalog, client.availability, client.quoteDetail, client.myOrders, client.listOrders, client.orderDetail,
-    client.fulfillment, client.rentalHandoffMaterial, client.orderDocumentVersions, client.feeItems,
+    client.fulfillment, client.rentalHandoffMaterial, client.orderDocumentVersions, client.feeItems, client.feeResponseReceipt,
     client.contributionAccess, client.contributionPageAccess, client.cancellationReceipt, client.previewCancellation, client.extensions, client.previewExtension, client.funding], "buffered-read",
     "original client applications read own customer/current workspace and original order/payment/member projections; complete PostgreSQL context readers refresh committed cache without initialization, displayed expired assignments are projections only; funding order lock reads existing facts; no financial or membership command"),
   ...reviewed(ClientApiController, [client.coupons, client.orderDocument], "maintained-read",
@@ -805,6 +813,9 @@ export function compileRentalHttpAccessPolicy(input: {
       && (declaration.controller !== PaymentWebhookController || !callbackHandlers.includes(declaration.handler))) {
       throw new Error("Rental 支付回调包装只接受原五个验签处理器");
     }
+    if (declaration.review.ingress === "provider-callback" && (declaration.controller !== RentalProviderCallbackController
+      || !providerCallbackPaths.has(declaration.handler) || declaration.review.kind !== "transactional-write"))
+      throw new Error("业务回执只接受已登记的承运、承保和报案原件处理器");
     if (declaration.review.kind === "disabled-feature" && (input.inspectionEvidence !== "unavailable"
       || declaration.controller !== StaffUploadsController || declaration.handler !== staffFiles.bindInspectionEvidence
       || declaration.review.feature !== "inspection-evidence")) {
@@ -842,6 +853,9 @@ export function compileRentalHttpAccessPolicy(input: {
             || controller === StaffAuthController && ["login", "refresh", "logout"].includes(handlerName)
               && review.ingress !== "platform-identity") {
             review = pending("anonymous-ingress", "需原可信租户/渠道/原刷新会话解析及同事务 Core 准入；不可构造成员身份或退回 legacy");
+          } else if (controller === RentalProviderCallbackController && (method !== "POST" || review.ingress !== "provider-callback"
+            || providerCallbackPaths.get(handler) !== path)) {
+            review = pending("callback-ingress", "渠道回执必须与原签名地址和对应处理器一致");
           } else if (controller === PaymentWebhookController
             && (review.ingress !== "payment-callback" || !isRentalPaymentCallbackRoute(method, path))) {
             review = pending("callback-ingress", "支付回调必须使用精确原路径及验签后的原单据范围");
@@ -882,6 +896,12 @@ export function compileRentalHttpAccessPolicy(input: {
       const method = request.method.toUpperCase(), path = matchableRequestPath(request.url);
       return routes.some(route => route.review.kind !== "pending" && route.review.ingress === "platform-identity"
         && (route.method === method || method === "HEAD" && route.method === "GET") && patterns.get(route)?.test(path));
+    },
+    isProviderCallbackRoute(request: { method: string; url: string }): boolean {
+      const target = rentalProviderCallbackRoute(request);
+      return !!target && routes.some(route => route.review.kind === "transactional-write"
+        && route.review.ingress === "provider-callback" && route.controller === RentalProviderCallbackController
+        && route.handler === RentalProviderCallbackController.prototype[target.channel]);
     },
     isPaymentCallbackRoute(request: { method: string; url: string }): boolean {
       const method = request.method.toUpperCase(), path = matchableRequestPath(request.url);

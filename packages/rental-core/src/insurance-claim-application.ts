@@ -14,11 +14,13 @@ import { type ClaimScope, type inspectionClaimBook } from "./postgres-inspection
 import { INSURANCE_VIEW, insuranceBinding, type InsuranceBinding } from "./rental-insurance";
 import { insuranceScope, readInsuranceOrderSource } from "./postgres-rental-insurance-source";
 import { readRentalInsurance } from "./postgres-rental-insurance";
-import { CLAIM_SUBMIT, CLAIM_VERIFY, claimFundLink, claimPaymentCheck, claimRequest, claimSubmission,
+import { CLAIM_SUBMIT, CLAIM_VERIFY, claimFundLink, insuranceClaimFundLinks, claimPaymentCheck, claimRequest, claimSubmission,
   type ClaimPaymentCheck, type ClaimSubmission, type InsuranceClaimDetail, type InsuranceClaimOriginal } from "./insurance-claim";
 import type { InsuranceClaimFundLinks, InsuranceClaimFundOriginal, InsuranceClaimFundSources } from "./insurance-claim";
 import { readInspectionClaimFunds, type ClaimPartnerReader } from "./inspection-claim-funds";
-import { claimFundReferenceKey, projectInsuranceClaimFunds } from "./insurance-claim-fund-projection";
+import { claimFundReferenceKey, projectInsuranceClaimFunds, reconciledCustomerFundGaps } from "./insurance-claim-fund-projection";
+import { readRentCashOccupation, type RentCashOccupationReader } from "./postgres-rent-cash-occupation";
+import { readInsuranceClaimFundReconciliation } from "./postgres-insurance-claim-fund-reconciliation";
 import { insuranceClaimFundEvidence } from "./insurance-claim-fund-link-evidence";
 import { appendClaimFundLink, claimFundAccess, claimFundAction, claimFundLinks, claimFundOperationKey,
   claimFundRequest, readClaimFundLedger, readClaimFundOriginal, rejectedClaimFundLink,
@@ -27,6 +29,7 @@ import type { InsuranceClaimRequest, InsuranceClaimResult } from "./insurance-cl
 import type { InsuranceCallbackRequest, RentalInsuranceProvider } from "./rental-insurance-ports";
 import type { RentalIndustryEntitlement } from "./industry-entitlements";
 import { receiveInsuranceClaimCallback } from "./insurance-claim-callback";
+import { waitForInsuranceProvider } from "./rental-insurance-provider-wait";
 import { claimCoverage } from "./insurance-claim-source";
 import { claimMismatch, netClaimPayments } from "./insurance-claim-evidence";
 import { appendClaim, claimAction, claimKey, claimPaymentFacts, claimRequestDigest, commandInput, readClaimLedger,
@@ -63,6 +66,27 @@ function reviewLinks(scope: ClaimIdentity, ledger: ClaimFundLedger): InsuranceCl
 
 export class InsuranceClaimApplication {
   constructor(private readonly services: Services, private readonly provider: RentalInsuranceProvider | undefined, private readonly run: Run) {}
+
+  private rental(scope: ClaimIdentity): RentCashOccupationReader {
+    return tx => readRentCashOccupation(tx, scope, (tenantId, workspaceId, orderId, originalTx) =>
+      this.services.foundation.funding.readOrderExplanationFacts(tenantId, workspaceId, orderId, originalTx));
+  }
+
+  private async currentFundLinks(tx: Tx, scope: ClaimIdentity): Promise<InsuranceClaimFundLinks | null> {
+    const reader = this.services.insuranceClaimFundLinks;
+    const supplied = reader ? await reader(tx, structuredClone(scope)) : undefined;
+    if (supplied === null) return null;
+    const original = reviewLinks(scope, await readClaimFundLedger(tx, scope, { allowCorrection: true, rental: this.rental(scope) }));
+    if (!reader) return original;
+    const checked = insuranceClaimFundLinks.safeParse(supplied).data;
+    const ordered = (value: InsuranceClaimFundLinks) => [...value.links]
+      .sort((a, b) => claimFundReferenceKey(a.input.reference).localeCompare(claimFundReferenceKey(b.input.reference)));
+    if (!checked || !same([checked.orderId, checked.caseId, checked.insuranceId, checked.revision, ordered(checked)],
+      [original.orderId, original.caseId, original.insuranceId, original.revision, ordered(original)]))
+      throw new ConflictException("原分款端口与当前官方原件无法核对");
+    // 存量端口的摘要未含租金占用。原事件逐项相符后，沿本次原件生成带互斥依据的新摘要。
+    return checked.correctionRequired ? { ...original, correctionRequired: true } : original;
+  }
 
   /** 宿主只可从验签回调入口调用，普通经营 API 不接收保险人结论。 */
   callback(input: InsuranceCallbackRequest) {
@@ -175,7 +199,7 @@ export class InsuranceClaimApplication {
       remainingLimit, payments, verified: totals,
       reconciliation: canVerify ? { assessed, customerCharge, verifiedTenantPayment: totals?.tenant ?? null,
         reviewRequired: reasons.length > 0, reasons } : null };
-    return { ledger, detail, coverage, originVersion };
+    return { ledger, detail, coverage, originVersion, sameLoss };
   }
 
   detail(p: Params) {
@@ -196,9 +220,7 @@ export class InsuranceClaimApplication {
         this.services.foundation.funding, this.services.insuranceClaimPartnerSources);
       let links: InsuranceClaimFundLinks | null = knownLinks ?? null;
       try {
-        if (!knownLinks) links = this.services.insuranceClaimFundLinks
-          ? await this.services.insuranceClaimFundLinks(tx, structuredClone(scope))
-          : reviewLinks(scope, await readClaimFundLedger(tx, scope, { allowCorrection: true }));
+        if (!knownLinks) links = await this.currentFundLinks(tx, scope);
       } catch (error) {
         if (!(error instanceof ConflictException) && !(error instanceof ServiceUnavailableException)) throw error;
         gaps.push("fund_links_unverified");
@@ -212,12 +234,15 @@ export class InsuranceClaimApplication {
         gaps.push("fund_links_unverified");
         projected = projectInsuranceClaimFunds(detail, ledger, items, { customerFunds, partner, currency: book.view.currency });
       }
-      gaps.push(...projected.gaps);
-      const pendingCustomerAllocation = projected.allocations.some(line => line.instrument !== "insurance"
-        && (line.unassignedAmount > 0 || line.gaps.length > 0));
-      const sourceGaps = [...new Set(gaps)].filter(gap => gap !== "order_funds_not_allocated_to_loss" || pendingCustomerAllocation).sort();
+      const reconciled = await readInsuranceClaimFundReconciliation(tx, scope, items,
+        { customerFunds, partner, currency: book.view.currency }, projected, loaded.sameLoss, this.rental(scope));
+      gaps.push(...reconciled.gaps);
+      const summary = reconciledCustomerFundGaps(customerFunds, reconciled.allocations, reconciled.complete, gaps);
+      const sourceGaps = summary.gaps;
       const sources: InsuranceClaimFundSources = { ...projected, sourceVersion: hash([scope, projected.sourceVersion,
-        sourceGaps]), customerFunds, partner, gaps: sourceGaps };
+        reconciled.sourceVersion, sourceGaps]), customerFunds: summary.customerFunds, partner, gaps: sourceGaps, losses: reconciled.losses,
+        reconciliationAllocations: reconciled.allocations, reconciliationScope: { kind: "case_customer_and_insurance",
+          complete: reconciled.complete, sourceVersion: reconciled.sourceVersion } };
       detail.reconciliation.sources = sources;
       detail.reconciliation.reviewRequired ||= sources.gaps.length > 0;
       if (sources.losses?.some(loss => loss.compensationExcess !== null && loss.compensationExcess > 0))
@@ -231,7 +256,7 @@ export class InsuranceClaimApplication {
     return this.within(p, "read", CLAIM_VERIFY, async (tx, scope) => {
       const current = claimFundAccess(tx, scope);
       if (!await readRentalInsurance(tx, scope, scope.insuranceId)) throw absent();
-      const links = reviewLinks(scope, await readClaimFundLedger(tx, scope, { allowCorrection: true }));
+      const links = reviewLinks(scope, await readClaimFundLedger(tx, scope, { allowCorrection: true, rental: this.rental(scope) }));
       current();
       return links;
     });
@@ -265,7 +290,7 @@ export class InsuranceClaimApplication {
         }, run: async () => {
           await tx.$executeRaw(sql`SAVEPOINT rental_claim_fund_link`);
           try {
-            const ledger = await readClaimFundLedger(tx, scope, { allowCorrection: true }), links = reviewLinks(scope, ledger);
+            const ledger = await readClaimFundLedger(tx, scope, { allowCorrection: true, rental: this.rental(scope) }), links = reviewLinks(scope, ledger);
             const loaded = await this.load(tx, scope, book), items = book.groups.get(scope.caseId)!.items;
             const detail = await this.withFundSources(tx, scope, book, loaded, links), sources = detail.reconciliation?.sources;
             if (!sources || sources.sourceVersion !== input.sourceVersion || sources.linkSourceVersion !== links.sourceVersion
@@ -418,31 +443,30 @@ export class InsuranceClaimApplication {
     });
   }
 
-  private async *attachments(p: Params, intent: Intent, signal: AbortSignal) {
+  private async *attachments(p: Params, intent: Intent, assertPending: () => void) {
     // 只持有正在发送的一件原图。每次读回后重核原订单、文件和对外许可，禁止延迟读取已撤权材料。
     for (const item of intent.request.materials) {
-      signal.throwIfAborted();
+      assertPending();
       const file = await this.services.claimMaterials.read(p.orderId, p.caseId, item.materialId);
+      assertPending();
       if (createHash("sha256").update(file.bytes).digest("hex") !== item.contentHash) throw claimMismatch();
+      assertPending();
       await this.revalidateSubmission(p, intent);
-      signal.throwIfAborted();
+      assertPending();
       yield { materialId: item.materialId, mediaType: file.mediaType, bytes: file.bytes };
     }
   }
 
   private async dispatch(p: Params, intent: Intent) {
     const { request } = intent;
-    const operation = new AbortController();
     // 每件沿原图读取时限另给时间，不能因材料较多重置外部提交次数。
-    const signal = AbortSignal.any([operation.signal, AbortSignal.timeout(8000 + 10000 * request.materials.length)]);
     let result: InsuranceClaimResult;
     try {
-      await this.revalidateSubmission(p, intent);
-      signal.throwIfAborted();
-      result = await this.provider!.claims!.submit(structuredClone(request), this.attachments(p, intent, signal), signal);
+      result = await waitForInsuranceProvider((signal, assertPending) => this.provider!.claims!.submit(
+        structuredClone(request), this.attachments(p, intent, assertPending), signal),
+        8000 + 10000 * request.materials.length, () => this.revalidateSubmission(p, intent));
     }
     catch { result = { status: "unknown" }; }
-    finally { operation.abort(); }
     await this.accept(p, request, result);
   }
 
@@ -457,7 +481,7 @@ export class InsuranceClaimApplication {
       return request;
     });
     let result: InsuranceClaimResult;
-    try { result = await this.provider!.claims!.query(structuredClone(request), AbortSignal.timeout(8000)); }
+    try { result = await waitForInsuranceProvider(signal => this.provider!.claims!.query(structuredClone(request), signal)); }
     catch { result = { status: "unknown" }; }
     await this.accept(p, request, result);
     return this.detail(p);

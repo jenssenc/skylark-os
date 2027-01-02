@@ -25,6 +25,8 @@ export const rentalLotMessages = {
   "订单进入待结算或已完成后可核对批次归集": "Review lot allocations once the order is settling or complete.",
   "原订单行已取消部分数量或与原报价不一致": "The order line was partially cancelled or differs from the original quote.",
   "原分配地点或归还数量待核，请先核对交接记录": "Verify the location and quantity returned against the handover records.",
+  "套装组成与交接数量待核，请逐项核对原预占和归还记录": "Check each bundle component and quantity against its original reservation and returns.",
+  "套装按原报价行计租一次。请逐项核对归还的组成件和经营批次。": "Rent is counted once for the quoted bundle. Match each returned component to its operating lot.",
   "批次归集预览失败，请核对原分配与批次": "Cannot preview lot allocation. Check the original allocation and lots.",
   "按原分配项填写实际归还的批次份额，每项须分完。最多选择30个批次、400份。": "Assign all returned units for each allocation to their actual lots. You can select up to 30 lots and 400 shares.",
   "数量履约按已归还分配项核对经营批次。确认结果见原租金分摊。": "Match returned quantities to their operating lots. See confirmed original rent allocations for the result.",

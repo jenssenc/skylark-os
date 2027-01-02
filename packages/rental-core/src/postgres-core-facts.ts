@@ -86,9 +86,9 @@ import type { ReceiptCostAction } from "./receipt-costs";
 import { RentalFixedCompositionRepository } from "./postgres-fixed-compositions";
 import { lockActiveCategoryBinding, replaceCategoryUniqueClaims, validateActiveCategoryWrite, type CategoryWriteBinding } from "./postgres-category-write";
 import { readRentalFulfillmentAdmission } from "./postgres-fulfillment-admission";
-import { bufferedRentalPeriod, peakReservedQuantity, reservedRentalPeriod } from "./occupancy";
-import { ACTIVE_RESERVATION_STATES, readInventoryReservations } from "./postgres-inventory-reservations";
-import { isLocalDelivery, readDispatchLoads } from "./postgres-dispatch-occupancy";
+import { bufferedRentalPeriod, peakReservedQuantity } from "./occupancy";
+import { activeReservationFilter, readInventoryReservations } from "./postgres-inventory-reservations";
+import { readCarrierResourceEvents, readReservationLoads, reservationPeriods } from "./postgres-dispatch-occupancy";
 import { ACTIVE_ASSIGNMENTS as IN_USE_ALLOCATION_STATES } from "./allocation-policy";
 import type { RentalAssetSchedule, RentalAssetScheduleQuery } from "./asset-schedule";
 import { readRentalAssetSchedule } from "./postgres-asset-schedule";
@@ -958,8 +958,13 @@ export class RentalCoreFactRepository<TTransaction extends RentalCoreFactTransac
   verifyRentCashReceipt(tenantId: string, id: string, receipt?: Extract<RentCashReceipt, { status: "committed" }>, corporate?: ReadCorporateRentCash<TTransaction>) {
     return this.rentConfirmation(tenantId).verifyCashReceipt(tenantId, id, receipt, corporate, (tenant, order, tx) => this.findOrder(tenant, order, tx));
   }
-  confirmOriginalRent(tenantId: string, id: string, input: ConfirmRentInput, tx: TTransaction) {
-    return this.rentConfirmation(tenantId).confirm(tenantId, id, input, tx);
+  confirmOriginalRent(tenantId: string, id: string, input: ConfirmRentInput, tx: TTransaction, funding: ReadOrderFunding<TTransaction>) {
+    // 归属确认本身可能触发原收款的自动核销。在同一订单锁内取本单及企业原账，不凭结算方式猜测实收。
+    return this.rentConfirmation(tenantId).confirm(tenantId, id, input, tx, async (tenant, workspace, orderId, sourceTx) => {
+      const order = await this.findOrder(tenant, orderId, sourceTx);
+      if (!order || order.id !== id || tenant !== tenantId) throw new NotFoundException("无法核对原租金订单");
+      return funding(tenant, workspace, orderId, sourceTx, order);
+    });
   }
   verifyRentConfirmationReceipt(tenantId: string, id: string, key?: { quoteLine: number; previewToken: string }) {
     return this.rentConfirmation(tenantId).verifyReceipt(tenantId, id, key);
@@ -1622,11 +1627,7 @@ export class RentalCoreFactRepository<TTransaction extends RentalCoreFactTransac
   async listCarrierShipmentEventTypes(tenantId: string, orderId: string, tx?: TTransaction): Promise<string[]> {
     const client = tx ?? this.store;
     const workspaceId = await this.contacts.resolveWorkspaceId(client, tenantId);
-    const rows = await client.rentalCarrierShipmentEvent.findMany({
-      where: { tenantId, workspaceId, orderId },
-      select: { type: true }
-    });
-    return rows.map((row) => row.type);
+    return readCarrierResourceEvents(client, tenantId, workspaceId, orderId);
   }
 
   /**
@@ -2227,9 +2228,8 @@ export class RentalCoreFactRepository<TTransaction extends RentalCoreFactTransac
     const at = new Date();
     const [reservations, currentAssets, stocks] = await Promise.all([
       waitlist ? readWaitlistReservations(client, tenantId, workspaceId, query.locationId, query.itemGroupIds, waitlist, at, AVAILABILITY_FACT_LIMIT)
-        : client.rentalReservation.findMany({ where: { ...where, status: { in: ACTIVE_RESERVATION_STATES },
-          OR: [{ expiresAt: null }, { expiresAt: { gte: at } }] },
-          select: { tenantId: true, workspaceId: true, itemGroupId: true, locationId: true, quantity: true, releasedQuantity: true,
+        : client.rentalReservation.findMany({ where: { ...where, ...activeReservationFilter(at) },
+          select: { id: true, tenantId: true, workspaceId: true, itemGroupId: true, locationId: true, quantity: true, releasedQuantity: true,
             startAt: true, endAt: true, status: true, order: { select: { id: true, tenantId: true, workspaceId: true,
               fulfillmentMode: true, ruleSnapshot: true } } },
           orderBy: { id: 'asc' }, take: AVAILABILITY_FACT_LIMIT + 1 }),
@@ -2297,17 +2297,15 @@ export class RentalCoreFactRepository<TTransaction extends RentalCoreFactTransac
     const supply = waitlist && await readWaitlistCapacity(client, tenantId, workspaceId, waitlist,
       assets.map(row => ({ id: row.id, itemGroupId: row.itemGroupId, locationId: row.locationId,
         status: lower<RentalAssetStatus>(row.status) })), controls, reservations, at, AVAILABILITY_FACT_LIMIT);
-    const loads = supply?.loads ?? await readDispatchLoads(client, tenantId, workspaceId, reservations.flatMap(row =>
-      row.status === "CONFIRMED" && isLocalDelivery(row.order.fulfillmentMode) ? [row.order.id] : []));
+    const loads = supply ?? await readReservationLoads(client, tenantId, workspaceId, at, reservations);
     if (!isDeepStrictEqual(identity, this.contacts.getRequestIdentity()) || await this.contacts.resolveWorkspaceId(client, tenantId) !== workspaceId)
       throw new ForbiddenException('库存读取身份或范围变化');
     return { ...(supply && { waitlistCapacity: supply.capacity, waitlistAlternatives: supply.additional, waitlistHolds }),
-      reservations: [...reservations.map(row => ({ itemGroupId: row.itemGroupId, locationId: row.locationId,
-        quantity: Math.max(0, row.quantity - row.releasedQuantity),
-        ...(supply && (row.status === "FULFILLED" || supply.inTransit.has(row.order.id)) && row.releasedQuantity < row.quantity
-          ? { awaitingReturn: true as const } : {}),
-        ...reservedRentalPeriod(iso(row.startAt), iso(row.endAt), row.status, row.order.ruleSnapshot as unknown as RentalRuleConfig,
-          at, loads.get(row.order.id)) })), ...controls],
+      reservations: [...reservations.flatMap(row => reservationPeriods(row, at, loads).map(({ quantity, period }) => ({
+        itemGroupId: row.itemGroupId, locationId: row.locationId, quantity, ...period,
+        ...(supply && quantity > 0 && (row.status === "FULFILLED" || supply.inTransit.has(row.order.id))
+          ? { awaitingReturn: true as const } : {})
+      }))), ...controls],
       assets: assets.map(row => ({ id: row.id, itemGroupId: row.itemGroupId, locationId: row.locationId, status: lower<RentalAssetStatus>(row.status) })),
       stocks: stocks.map(row => ({ itemGroupId: row.itemGroupId, locationId: row.locationId,
         onHandQuantity: row.onHandQuantity, maintenanceQuantity: row.maintenanceQuantity })) };
@@ -3040,8 +3038,7 @@ export class RentalCoreFactRepository<TTransaction extends RentalCoreFactTransac
           orderId: { not: orderId },
           itemGroupId: line.itemGroupId,
           locationId: line.locationId,
-          status: { in: ACTIVE_RESERVATION_STATES },
-          OR: [{ expiresAt: null }, { expiresAt: { gte: now } }]
+          ...activeReservationFilter(now)
         },
         select: { quantity: true, releasedQuantity: true }
       });

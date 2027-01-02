@@ -1,1 +1,1 @@
-{ "usingComponents": { "nav-bar": "/components/nav-bar/index" } }
+{ "usingComponents": { "nav-bar": "/components/nav-bar/index", "sheet": "/components/sheet/index" } }

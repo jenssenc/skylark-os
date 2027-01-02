@@ -2401,8 +2401,11 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
   }
   confirmOriginalRent(tenantId: string, id: string, input: import("./order-rent-confirmation").ConfirmRentInput, tx: TTransaction) {
     this.workspaceOf(tenantId);
-    if (!tx || !this.factStore.confirmOriginalRent) throw new ServiceUnavailableException("原租金分摊确认事务未装配");
-    return this.factStore.confirmOriginalRent(tenantId, id, input, tx);
+    const funding = this.funding;
+    if (!tx || !this.factStore.confirmOriginalRent || !funding) throw new ServiceUnavailableException("原租金分摊确认事务或原款读取未装配");
+    return this.factStore.confirmOriginalRent(tenantId, id, input, tx,
+      async (tenant, workspace, order, sourceTx, record) => ({ ...await funding.readOrderExplanationFacts(tenant, workspace, order, sourceTx),
+        corporate: await this.corporateRentCashSource(tenant, workspace, order, sourceTx, record) }));
   }
   verifyRentConfirmationReceipt(tenantId: string, id: string, key?: { quoteLine: number; previewToken: string }) {
     this.workspaceOf(tenantId);
