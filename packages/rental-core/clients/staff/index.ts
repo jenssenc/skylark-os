@@ -17,6 +17,7 @@ export { createRentalStaffDispatchApi, type DispatchNotificationTemplate } from 
 export type * from "../../src/transport-dispatch";
 export { createRentalStaffClaimsApi } from "./inspection-claims";
 export type * from "../../src/inspection-claims";
+export type * from "../../src/inspection-claim-fund-links";
 export { createRentalStaffClaimMaterialsApi, type ClaimMaterialReader } from "../inspection-claim-materials";
 export type * from "../../src/inspection-claim-materials";
 export { createRentalStaffInsuranceApi } from "../rental-insurance";

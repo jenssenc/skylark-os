@@ -253,6 +253,37 @@ export class RentalInsuranceApplication {
     return { binding: available.binding, source, related, priorPolicy: record?.policy ?? null };
   }
 
+  /** 原订单锁串行化询价登记；失联的同一申请不能借新操作号或另一经办人再次询价。 */
+  private async assertNoPendingQuote(tx: Tx, actor: Actor, insuranceId: string, record: InsuranceRecord | null) {
+    const rows = await tx.$queryRaw<Array<{ key: string; requestHash: string; status: string;
+      recordedBy: string | null; operationId: string | null; completionHash: string | null;
+      completionStatus: string | null; completion: unknown }>>(sql`
+      SELECT q."idempotencyKey" AS key,q."requestHash",q.status,q.response->>'recordedBy' AS "recordedBy",
+        q.response#>>'{command,operationId}' AS "operationId",c."requestHash" AS "completionHash",
+        c.status AS "completionStatus",c.response AS completion
+      FROM rental_order_idempotency_records q
+      LEFT JOIN rental_order_idempotency_records c ON c."tenantId"=q."tenantId" AND c."workspaceId"=q."workspaceId"
+        AND c."orderId"=q."orderId" AND c.action=${insuranceAction} AND c."idempotencyKey"=q."idempotencyKey"
+      WHERE q."tenantId"=${actor.tenantId} AND q."workspaceId"=${actor.workspaceId} AND q."orderId"=${actor.orderId}
+        AND q.action=${quoteAction} AND (q.response->>'insuranceId'=${insuranceId}
+          OR q.response->>'insuranceId' IS NULL AND (c.response#>>'{receipt,insuranceId}' IS NULL
+            OR c.response#>>'{receipt,insuranceId}'=${insuranceId}))
+      ORDER BY q."idempotencyKey" LIMIT 2001`);
+    if (rows.length > 2000) throw new ConflictException("原保险询价超过核验范围，请保留原号核对");
+    for (const row of rows) {
+      if (row.status !== "succeeded" || row.completionStatus !== "succeeded" || row.completionHash !== row.requestHash)
+        throw new ConflictException("本申请仍有原询价待核，请查询原询价号，不得换号重新询价");
+      // 旧询价只存摘要时，仅可从本申请已核事件补回经办和原号，不能拿当前订单重造询价。
+      const original = record?.events.find(event => event.kind === "prepare" && event.operationId
+        && insuranceKey(event.recordedBy, event.operationId) === row.key);
+      const userId = row.recordedBy ?? original?.recordedBy, operationId = row.operationId ?? original?.operationId;
+      if (!userId || !operationId || insuranceKey(userId, operationId) !== row.key)
+        throw new ConflictException("原询价身份或结果缺少可核依据，请保留原号");
+      const receipt = this.recover(record, { ...actor, userId }, insuranceId, operationId, row.completion, row.requestHash).receipt;
+      if (receipt.action !== "prepare") throw insuranceInconsistent();
+    }
+  }
+
   private prepareStage(orderId: string, insuranceId: string, command: InsurancePrepare,
     answer?: { offer: InsuranceOffer; requestHash: string }): Promise<QuoteStage> {
     return this.run<QuoteStage>(orderId, "write", permission(command.plan), async (tx, actor) => {
@@ -272,7 +303,10 @@ export class RentalInsuranceApplication {
       if (issued && !answer) return { receipt: { status: "unknown" } };
       if (!issued && answer) throw insuranceInconsistent();
       let basis: QuoteInput | string;
-      try { basis = await this.quoteInput(tx, actor, insuranceId, record, command); }
+      try {
+        if (!issued) await this.assertNoPendingQuote(tx, actor, insuranceId, record);
+        basis = await this.quoteInput(tx, actor, insuranceId, record, command);
+      }
       catch (error) {
         if (!(error instanceof ConflictException)) throw error;
         basis = error.message;
@@ -414,9 +448,10 @@ export class RentalInsuranceApplication {
               return reject("确认后原订单或标的已变化，请重新准备");
             if (hash(await this.related(tx, actor, insuranceId, draft.plan, source, record.policy)) !== hash(draft.related))
               return reject("确认后原关联保障已变化，请重新准备");
-            assertInsuranceOffer(draft.offer, source, draft.plan, record.policy, new Date());
             const available = await this.available(tx, actor, draft.binding);
             if (available.status !== "available") return reject(available.reason);
+            // 配置锁也可能等待；使用全部原件已重核后的时刻裁定冻结报价和拟生效期限。
+            assertInsuranceOffer(draft.offer, source, draft.plan, record.policy, new Date());
           } catch (error) {
             if (!(error instanceof ConflictException)) throw error;
             return reject(error.message);
@@ -452,6 +487,13 @@ export class RentalInsuranceApplication {
         throw new ConflictException("派发前原投保对象或配置已变化，请核对原申请");
       if (hash(await this.related(tx, actor, insuranceId, request.plan, source, request.priorPolicy)) !== hash(request.related))
         throw new ConflictException("派发前原关联保障已变化，请核对原申请");
+      // 提交意图与本次派发之间会释放订单锁。再次等待后不能把过期报价或已过的拟生效时点外发。
+      // 意图已有原收据，拒绝派发也不撤销它，更不能据此另起申请或补买过去的保障。
+      try { assertInsuranceOffer(request.offer, source, request.plan, request.priorPolicy, new Date()); }
+      catch (error) {
+        if (!(error instanceof ConflictException)) throw error;
+        throw new ConflictException("原申请已登记，但派发前冻结报价或保障依据已失效，请保留原号核对");
+      }
     });
     // 原申请意图已经落账。网络调用不占订单锁，超时、断线或登记失败都只能查这个申请。
     let result: InsuranceProviderResult;

@@ -20,6 +20,7 @@ export * from "./carrier-parcel-contents";
 export * from "./transport-dispatch-notifications";
 export * from "./transport-dispatch-appointment";
 export * from "./inspection-claims";
+export * from "./inspection-claim-fund-links";
 export * from "./inspection-claim-materials";
 export * from "./rental-insurance";
 export * from "./insurance-claim";

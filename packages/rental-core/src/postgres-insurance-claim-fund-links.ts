@@ -9,6 +9,8 @@ import { CLAIM_VIEW } from "./inspection-claims";
 import { CLAIM_VERIFY, claimFundLink, claimFundLinkReceipt, insuranceClaimFundLinks,
   type ClaimFundLink, type InsuranceClaimFundLinks, type InsuranceClaimFundReceipt } from "./insurance-claim";
 import { INSURANCE_VIEW, insuranceHash, insuranceTime } from "./rental-insurance";
+import { inspectionClaimFundLinks, inspectionClaimFundReceipt, type InspectionClaimFundLinks,
+  type InspectionClaimFundReceipt } from "./inspection-claim-fund-links";
 import { claimFundRoot, claimFundSource, type ClaimFundSource } from "./insurance-claim-fund-link-evidence";
 import { claimKey, type ClaimIdentity } from "./postgres-insurance-claims";
 import { requestFingerprint as hash } from "./postgres-idempotency";
@@ -19,7 +21,9 @@ type Tx = Prisma.TransactionClient;
 export const claimFundAction = "rental.insurance.claim.fund-link";
 export const claimFundOperationKey = claimKey;
 const identity = { tenantId: assetProfileId, workspaceId: assetProfileId, orderId: assetProfileId,
-  caseId: assetProfileId, insuranceId: z.string().uuid() };
+  caseId: assetProfileId, insuranceId: z.string().uuid().nullable() };
+export type CaseFundIdentity = Omit<ClaimIdentity, "insuranceId"> & { insuranceId: null };
+export type ClaimFundScope = ClaimIdentity | CaseFundIdentity;
 const positive = z.number().int().positive().max(2147483647);
 const body = z.object({ input: claimFundLink, source: claimFundSource }).strict();
 const eventSchema = z.object({ ...identity, revision: positive, caseRevision: positive,
@@ -31,36 +35,38 @@ type Event = z.infer<typeof eventSchema>;
 type Raw = Omit<Event, "recordedAt" | "body"> & { recordedAt: Date; body: unknown;
   receiptOrderId: string | null; receiptRequestHash: string | null; receiptStatus: string | null; receiptResponse: unknown };
 export type ClaimFundStored = { receipt: InsuranceClaimFundReceipt; fingerprint?: string; rejectionFingerprint?: string };
+export type CaseFundStored = { receipt: InspectionClaimFundReceipt; fingerprint?: string; rejectionFingerprint?: string };
+type FundStored = ClaimFundStored | CaseFundStored;
 export type ClaimFundLedger = { revision: number; fingerprint: string | null; events: Event[]; current: Map<string, Event>;
   correctionRequired: boolean; conservationVersion: string };
 const broken = () => new ConflictException("原分款、官方收据或同源份额不可完整核对，请沿原号处理");
 const overdrawn = () => new ConflictException("该原款或对应损失份额已被分配、退回或追回，请核对当前原件");
-const target = (value: ClaimIdentity): ClaimIdentity => ({ tenantId: value.tenantId, workspaceId: value.workspaceId,
+const target = (value: ClaimFundScope): ClaimFundScope => ({ tenantId: value.tenantId, workspaceId: value.workspaceId,
   orderId: value.orderId, caseId: value.caseId, insuranceId: value.insuranceId });
-const scopeKey = (value: ClaimIdentity) => JSON.stringify([value.workspaceId, value.orderId, value.caseId, value.insuranceId]);
+const scopeKey = (value: ClaimFundScope) => JSON.stringify([value.workspaceId, value.orderId, value.caseId, value.insuranceId]);
 const lossKey = (value: ClaimFundLink["allocations"][number]) => JSON.stringify([value.source.inspectionId,
   value.source.exceptionIndex, value.purpose]);
 const same = (a: unknown, b: unknown) => hash(a) === hash(b);
-function matchesFundSource(scope: ClaimIdentity, input: ClaimFundLink, source: ClaimFundSource) {
+function matchesFundSource(scope: ClaimFundScope, input: ClaimFundLink, source: ClaimFundSource) {
   return same(source.reference, input.reference) && source.currency === input.currency
     && (input.reference.kind !== "insurance_transaction" || input.reference.insuranceId === scope.insuranceId)
     && sumMoney([input.unrelatedAmount, ...input.allocations.map(value => value.amount)]) === source.amount;
 }
-export const claimFundRequest = (scope: ClaimIdentity, actorId: string, input: ClaimFundLink) => ({ ...target(scope), actorId, input });
+export const claimFundRequest = (scope: ClaimFundScope, actorId: string, input: ClaimFundLink) => ({ ...target(scope), actorId, input });
 const digest = ({ fingerprint: _, ...event }: Event) => hash(event);
-const stored = (event: Event): ClaimFundStored => ({ fingerprint: event.fingerprint, receipt: {
-  ...{ orderId: event.orderId, caseId: event.caseId, insuranceId: event.insuranceId }, status: "committed",
+const stored = (event: Event): FundStored => ({ fingerprint: event.fingerprint, receipt: {
+  orderId: event.orderId, caseId: event.caseId, ...(event.insuranceId !== null && { insuranceId: event.insuranceId }), status: "committed",
   operationId: event.operationId, revision: event.revision, recordedAt: event.recordedAt } });
 
 /** 领域内部读口仍要求当前核款和财务读权；原订单、案件和地点对象权由调用方原事务逐次裁定。 */
-export function claimFundAccess(tx: Tx, scope: ClaimIdentity) {
+export function claimFundAccess(tx: Tx, scope: ClaimFundScope) {
   const actor = structuredClone(getRentalHumanRequestIdentity()), locations = structuredClone(getRequestLocationIds());
   const has = (code: string) => !!actor?.permissions?.some(value => value === "*" || value === code);
   if (!tx || "$transaction" in tx || !z.object(identity).safeParse(scope).success)
     throw new BadRequestException("分款须沿原订单和案件事务办理");
   if (!actor?.userId || actor.tenantId !== scope.tenantId || actor.workspaceId !== scope.workspaceId
     || actor.isSaasAdmin || !["operator", "staff"].includes(actor.audience ?? "")
-    || ![INSURANCE_VIEW, CLAIM_VIEW, CLAIM_VERIFY, "rental-os:order:view"].every(has)
+    || ![CLAIM_VIEW, CLAIM_VERIFY, "rental-os:order:view"].every(has) || scope.insuranceId !== null && !has(INSURANCE_VIEW)
     || !has("rental-os:finance:view") && !has("rental-os:finance:reconcile") || locations?.length === 0)
     throw new ForbiddenException("当前缺少原案件、原订单或财务核款读权");
   const version = hash([actor, locations]);
@@ -74,6 +80,7 @@ function decode(row: Raw): Event {
   if (!(row.recordedAt instanceof Date) || !Number.isFinite(row.recordedAt.getTime())) throw broken();
   const event = eventSchema.safeParse({ ...row, recordedAt: row.recordedAt.toISOString() }).data;
   if (!event || event.recordedAt > new Date().toISOString() || event.fingerprint !== digest(event)
+    || event.insuranceId === null && (event.claimRevision !== 0 || event.body.input.reference.kind !== "customer_funding_event")
     || event.revision !== event.body.input.expectedRevision + 1 || event.operationId !== event.body.input.operationId
     || event.receiptKey !== claimFundOperationKey(event.actorId, event.operationId)
     || event.sourceKey !== event.body.source.key || event.rootKey !== claimFundRoot(event.body.source)
@@ -84,10 +91,17 @@ function decode(row: Raw): Event {
   return event;
 }
 
+// 既有保险修订以保单为主键的一部分。普通修订只关联原案件，读取时还原同一事件合同。
+// 逐损失分配、跨案原款余额和原号都从此处读取，避免分别消费同一份额。
+const eventColumns = sql`"tenantId","workspaceId","orderId","caseId",revision,"caseRevision","actorId","operationId",
+  "receiptKey","recordedAt","sourceKey","rootKey","previousHash",fingerprint,body`;
+export const claimFundEvents = sql`(SELECT ${eventColumns},"insuranceId","claimRevision" FROM rental_claim_fund_link_events
+  UNION ALL SELECT ${eventColumns},NULL::uuid AS "insuranceId",0 AS "claimRevision" FROM rental_case_fund_link_events)`;
+
 async function rows(tx: Tx, tenantId: string, where: Sql, limit: number) {
   const found = await tx.$queryRaw<Raw[]>(sql`SELECT e.*, r."orderId" AS "receiptOrderId", r."requestHash" AS "receiptRequestHash",
       r.status AS "receiptStatus", r.response AS "receiptResponse"
-    FROM rental_claim_fund_link_events e LEFT JOIN rental_order_idempotency_records r
+    FROM ${claimFundEvents} e LEFT JOIN rental_order_idempotency_records r
       ON r."tenantId"=e."tenantId" AND r."workspaceId"=e."workspaceId" AND r.action=${claimFundAction}
       AND r."idempotencyKey"=e."receiptKey"
     WHERE e."tenantId"=${tenantId} AND ${where}
@@ -96,13 +110,13 @@ async function rows(tx: Tx, tenantId: string, where: Sql, limit: number) {
   return found.map(decode);
 }
 
-function selected(scope: ClaimIdentity) {
+function selected(scope: ClaimFundScope) {
   return sql`e."workspaceId"=${scope.workspaceId} AND e."orderId"=${scope.orderId}
-    AND e."caseId"=${scope.caseId} AND e."insuranceId"=${scope.insuranceId}::uuid`;
+    AND e."caseId"=${scope.caseId} AND e."insuranceId" IS NOT DISTINCT FROM ${scope.insuranceId}::uuid`;
 }
 
 /** 更正模式仅返回已核官方原件及待更正标记。财务读取沿默认守恒校验，候选更正在原款锁内再次核对。 */
-export async function readClaimFundLedger(tx: Tx, scope: ClaimIdentity, options: { allowCorrection?: boolean } = {}): Promise<ClaimFundLedger> {
+export async function readClaimFundLedger(tx: Tx, scope: ClaimFundScope, options: { allowCorrection?: boolean } = {}): Promise<ClaimFundLedger> {
   const currentAccess = claimFundAccess(tx, scope), events = await rows(tx, scope.tenantId, selected(scope), 4000);
   const ledger: ClaimFundLedger = { revision: 0, fingerprint: null, events, current: new Map(),
     correctionRequired: false, conservationVersion: "" };
@@ -121,9 +135,13 @@ export async function readClaimFundLedger(tx: Tx, scope: ClaimIdentity, options:
   return ledger;
 }
 
-export function claimFundLinks(scope: ClaimIdentity, ledger: ClaimFundLedger): InsuranceClaimFundLinks {
+export function claimFundLinks(scope: ClaimIdentity, ledger: ClaimFundLedger): InsuranceClaimFundLinks;
+export function claimFundLinks(scope: CaseFundIdentity, ledger: ClaimFundLedger): InspectionClaimFundLinks;
+export function claimFundLinks(scope: ClaimFundScope, ledger: ClaimFundLedger): InsuranceClaimFundLinks | InspectionClaimFundLinks {
   const current = [...ledger.current.values()].sort((a, b) => a.sourceKey.localeCompare(b.sourceKey));
-  return insuranceClaimFundLinks.parse({ orderId: scope.orderId, caseId: scope.caseId, insuranceId: scope.insuranceId,
+  const schema = scope.insuranceId === null ? inspectionClaimFundLinks : insuranceClaimFundLinks;
+  return schema.parse({ orderId: scope.orderId, caseId: scope.caseId,
+    ...(scope.insuranceId !== null && { insuranceId: scope.insuranceId }),
     revision: ledger.revision, sourceVersion: hash([target(scope), ledger.fingerprint, ledger.conservationVersion]),
     links: current.map(event => ({ revision: event.revision, recordedAt: event.recordedAt, input: event.body.input })) });
 }
@@ -219,8 +237,12 @@ export async function readInsuranceClaimFundLinks(tx: Tx, scope: ClaimIdentity):
   return claimFundLinks(scope, ledger);
 }
 
-export async function appendClaimFundLink(tx: Tx, scope: ClaimIdentity, actorId: string, ledger: ClaimFundLedger,
-  caseRevision: number, claimRevision: number, input: ClaimFundLink, source: ClaimFundSource): Promise<ClaimFundStored> {
+export function appendClaimFundLink(tx: Tx, scope: ClaimIdentity, actorId: string, ledger: ClaimFundLedger,
+  caseRevision: number, claimRevision: number, input: ClaimFundLink, source: ClaimFundSource): Promise<ClaimFundStored>;
+export function appendClaimFundLink(tx: Tx, scope: CaseFundIdentity, actorId: string, ledger: ClaimFundLedger,
+  caseRevision: number, claimRevision: number, input: ClaimFundLink, source: ClaimFundSource): Promise<CaseFundStored>;
+export async function appendClaimFundLink(tx: Tx, scope: ClaimFundScope, actorId: string, ledger: ClaimFundLedger,
+  caseRevision: number, claimRevision: number, input: ClaimFundLink, source: ClaimFundSource): Promise<FundStored> {
   const current = claimFundAccess(tx, scope), rootKey = claimFundRoot(source);
   if (input.expectedRevision !== ledger.revision || actorId !== getRentalHumanRequestIdentity()?.userId) throw broken();
   const previous = ledger.current.get(source.key);
@@ -235,6 +257,7 @@ export async function appendClaimFundLink(tx: Tx, scope: ClaimIdentity, actorId:
     sourceKey: source.key, rootKey, previousHash: ledger.fingerprint, fingerprint: "", body: { input, source } };
   event.fingerprint = digest(event);
   eventSchema.parse(event);
+  if (scope.insuranceId === null && (claimRevision !== 0 || input.reference.kind !== "customer_funding_event")) throw broken();
   if (!matchesFundSource(scope, input, source)) throw broken();
   const priorRoots = new Set([...ledger.current.values()].map(value => value.rootKey));
   const originalEvents = await rootEvents(tx, scope.tenantId, [...priorRoots, rootKey]);
@@ -246,30 +269,38 @@ export async function appendClaimFundLink(tx: Tx, scope: ClaimIdentity, actorId:
   const remaining = conservation([...related, event]);
   if ((ledger.correctionRequired || existing.gaps.size || remaining.gaps.size)
     && !correctionReduces(ledger, source, input, existing, remaining)) throw overdrawn();
-  const changed = await tx.$executeRaw(sql`INSERT INTO rental_claim_fund_link_events
-    ("tenantId","workspaceId","orderId","caseId","insuranceId",revision,"caseRevision","claimRevision","actorId",
-      "operationId","receiptKey","recordedAt","sourceKey","rootKey","previousHash",fingerprint,body)
-    VALUES (${event.tenantId},${event.workspaceId},${event.orderId},${event.caseId},${event.insuranceId}::uuid,${event.revision},
-      ${event.caseRevision},${event.claimRevision},${event.actorId},${event.operationId},${event.receiptKey},${new Date(event.recordedAt)},
-      ${event.sourceKey},${event.rootKey},${event.previousHash},${event.fingerprint},${JSON.stringify(event.body)}::jsonb)
-    ON CONFLICT DO NOTHING`);
+  const values = sql`${event.tenantId},${event.workspaceId},${event.orderId},${event.caseId},${event.revision},
+    ${event.caseRevision},${event.actorId},${event.operationId},${event.receiptKey},${new Date(event.recordedAt)},
+    ${event.sourceKey},${event.rootKey},${event.previousHash},${event.fingerprint},${JSON.stringify(event.body)}::jsonb`;
+  const changed = await tx.$executeRaw(event.insuranceId === null
+    ? sql`INSERT INTO rental_case_fund_link_events (${eventColumns}) VALUES (${values}) ON CONFLICT DO NOTHING`
+    : sql`INSERT INTO rental_claim_fund_link_events (${eventColumns},"insuranceId","claimRevision")
+        VALUES (${values},${event.insuranceId}::uuid,${event.claimRevision}) ON CONFLICT DO NOTHING`);
   if (changed !== 1) throw new ConflictException("原分款修订或操作号已被使用，请核对原号");
   current();
   return stored(event);
 }
 
-export function rejectedClaimFundLink(scope: ClaimIdentity, actorId: string, input: ClaimFundLink, message: string): ClaimFundStored {
-  const receipt: InsuranceClaimFundReceipt = { orderId: scope.orderId, caseId: scope.caseId, insuranceId: scope.insuranceId,
-    operationId: input.operationId, status: "rejected", expectedRevision: input.expectedRevision, message };
+export function rejectedClaimFundLink(scope: ClaimIdentity, actorId: string, input: ClaimFundLink, message: string): ClaimFundStored;
+export function rejectedClaimFundLink(scope: CaseFundIdentity, actorId: string, input: ClaimFundLink, message: string): CaseFundStored;
+export function rejectedClaimFundLink(scope: ClaimFundScope, actorId: string, input: ClaimFundLink, message: string): FundStored {
+  const receipt = { orderId: scope.orderId, caseId: scope.caseId,
+    ...(scope.insuranceId !== null && { insuranceId: scope.insuranceId }),
+    operationId: input.operationId, status: "rejected" as const, expectedRevision: input.expectedRevision, message };
   return { receipt, rejectionFingerprint: hash([target(scope), actorId, receipt, hash(claimFundRequest(scope, actorId, input))]) };
 }
 
-export async function readClaimFundOriginal(tx: Tx, scope: ClaimIdentity, actorId: string, operationId: string,
-  saved: { orderId: string | null; response: unknown; requestHash: string; status?: string }): Promise<InsuranceClaimFundReceipt> {
-  const current = claimFundAccess(tx, scope), value = z.object({ receipt: claimFundLinkReceipt,
+type SavedReceipt = { orderId: string | null; response: unknown; requestHash: string; status?: string };
+export function readClaimFundOriginal(tx: Tx, scope: ClaimIdentity, actorId: string, operationId: string, saved: SavedReceipt): Promise<InsuranceClaimFundReceipt>;
+export function readClaimFundOriginal(tx: Tx, scope: CaseFundIdentity, actorId: string, operationId: string, saved: SavedReceipt): Promise<InspectionClaimFundReceipt>;
+export async function readClaimFundOriginal(tx: Tx, scope: ClaimFundScope, actorId: string, operationId: string,
+  saved: SavedReceipt): Promise<InsuranceClaimFundReceipt | InspectionClaimFundReceipt> {
+  const schema = scope.insuranceId === null ? inspectionClaimFundReceipt : claimFundLinkReceipt;
+  const current = claimFundAccess(tx, scope), value = z.object({ receipt: schema,
     fingerprint: insuranceHash.optional(), rejectionFingerprint: insuranceHash.optional() }).strict().safeParse(saved.response).data;
   if (!value || saved.status !== "succeeded" || saved.orderId !== scope.orderId || actorId !== getRentalHumanRequestIdentity()?.userId
-    || value.receipt.orderId !== scope.orderId || value.receipt.caseId !== scope.caseId || value.receipt.insuranceId !== scope.insuranceId
+    || value.receipt.orderId !== scope.orderId || value.receipt.caseId !== scope.caseId
+    || ("insuranceId" in value.receipt ? value.receipt.insuranceId : null) !== scope.insuranceId
     || value.receipt.operationId !== operationId) throw broken();
   if (value.receipt.status === "rejected") {
     if (value.fingerprint || value.rejectionFingerprint !== hash([target(scope), actorId, value.receipt, saved.requestHash])) throw broken();

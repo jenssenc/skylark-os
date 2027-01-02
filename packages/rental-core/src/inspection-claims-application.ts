@@ -14,7 +14,7 @@ import { CLAIM_ACTIONS, CLAIM_MANAGE, CLAIM_VIEW, claimOperationId, inspectionCl
 import { requestFingerprint } from "./postgres-idempotency";
 import { appendClaimEvent, claimDenial, claimRequest, inspectionClaimBook, type ClaimScope } from "./postgres-inspection-claims";
 import { InsuranceClaimApplication, type InsuranceClaimSourceReads } from "./insurance-claim-application";
-import { readInspectionClaimFunds } from "./inspection-claim-funds";
+import { InspectionClaimFundLinksApplication } from "./inspection-claim-fund-links-application";
 import type { RentalInsuranceProvider } from "./rental-insurance-ports";
 
 type Tx = Prisma.TransactionClient;
@@ -41,9 +41,12 @@ function recover(book: Book, actor: ClaimScope, operationId: string, value: unkn
 
 export class InspectionClaimsApplication {
   readonly insurance: InsuranceClaimApplication;
+  readonly fundLinks: InspectionClaimFundLinksApplication;
   constructor(private readonly services: Services & Pick<RentalApplication, "claimMaterials"> & InsuranceClaimSourceReads,
     provider?: RentalInsuranceProvider) {
     this.insurance = new InsuranceClaimApplication(services, provider,
+      (orderId, mode, work) => this.run(orderId, mode === "write" ? "insurance" : mode, work));
+    this.fundLinks = new InspectionClaimFundLinksApplication(services,
       (orderId, mode, work) => this.run(orderId, mode === "write" ? "insurance" : mode, work));
   }
 
@@ -90,9 +93,7 @@ export class InspectionClaimsApplication {
 
   funds(orderId: string, caseId: string) {
     if (!assetProfileId.safeParse(caseId).success) throw new BadRequestException("请核对原争议案件号");
-    return this.run(orderId, "read", (tx, { tenantId, workspaceId }, book) =>
-      readInspectionClaimFunds(tx, { tenantId, workspaceId, orderId, caseId }, book,
-        this.services.foundation.funding, this.services.insuranceClaimPartnerSources));
+    return this.run(orderId, "read", (tx, actor, book) => this.fundLinks.readFunds(tx, actor, book, caseId));
   }
 
   original(orderId: string, operationId: string): Promise<InspectionClaimReceipt> {

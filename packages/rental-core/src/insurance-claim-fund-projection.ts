@@ -8,10 +8,12 @@ import { claimFundLink, insuranceClaimFundLinks, type ClaimFundReference, type I
   type InsuranceClaimFundSources, type InsuranceClaimLossFunds } from "./insurance-claim";
 import { requestFingerprint as hash } from "./postgres-idempotency";
 import { partnerDeductionKey } from "./partner-claim-reference";
+import { inspectionClaimFundLinks, type InspectionClaimFundLinks } from "./inspection-claim-fund-links";
 import { sumMoney } from "./money";
 
 type Funds = Pick<InsuranceClaimFundSources, "customerFunds" | "partner"> & { currency: RentalCurrency };
-type Scope = Pick<InsuranceClaimDetail, "orderId" | "caseId" | "insuranceId">;
+type Scope = Pick<InsuranceClaimDetail, "orderId" | "caseId"> & { insuranceId?: string };
+type FundLinks = InsuranceClaimFundLinks | InspectionClaimFundLinks;
 const lossKey = (source: ClaimOrigin) => JSON.stringify([source.inspectionId, source.exceptionIndex]);
 const fundKey = (ref: ClaimFundReference) => ref.kind === "insurance_transaction"
   ? JSON.stringify([ref.kind, ref.insuranceId, ref.transactionId]) : JSON.stringify([ref.kind, ref.eventId]);
@@ -21,17 +23,17 @@ const invalid = () => new ConflictException("原分款、损失版本或逐笔�
 const allocatedMoney = (line: InsuranceClaimFundLine) => line.verified && line.gaps.every(gap =>
   gap === "compensation_contract_unverified" || gap === "fund_loss_allocation_unverified");
 
-function originalLines(detail: InsuranceClaimDetail, customer: Funds["customerFunds"]) {
-  const lines: InsuranceClaimFundLine[] = detail.payments.map(payment => ({
+function originalLines(detail: InsuranceClaimDetail | null, customer: Funds["customerFunds"]) {
+  const lines: InsuranceClaimFundLine[] = detail ? detail.payments.map(payment => ({
     reference: { kind: "insurance_transaction", insuranceId: detail.insuranceId, transactionId: payment.transactionId,
       version: payment.transactionVersion }, amount: payment.amount, currency: payment.currency, occurredAt: payment.occurredAt,
     instrument: "insurance", direction: payment.direction, beneficiary: payment.beneficiary,
     verified: payment.verifiedAt !== null && !payment.conflict, original: null, allocations: [], unrelatedAmount: null,
     unassignedAmount: payment.amount, gaps: payment.conflict ? ["insurance_transaction_conflict"]
       : payment.verifiedAt === null ? ["insurance_payment_unverified"] : []
-  }));
-  const payments = new Map(detail.payments.map(payment => [payment.transactionId, payment]));
-  for (const line of lines) {
+  })) : [];
+  const payments = new Map(detail?.payments.map(payment => [payment.transactionId, payment]));
+  if (detail) for (const line of lines) {
     if (line.reference.kind !== "insurance_transaction") continue;
     const payment = payments.get(line.reference.transactionId)!;
     const original = payment.originalTransactionId && payments.get(payment.originalTransactionId);
@@ -75,10 +77,12 @@ function uniqueRequestedLoss(ledger: ClaimLedger, items: Map<string, InspectionC
 }
 
 function applyLinks(scope: Scope, lines: InsuranceClaimFundLine[], items: Map<string, InspectionClaimItem>,
-  input: InsuranceClaimFundLinks | null) {
+  input: FundLinks | null) {
   if (!input) return { revision: 0, gaps: [] as string[] };
-  const parsed = insuranceClaimFundLinks.safeParse(input).data;
-  if (!parsed || parsed.orderId !== scope.orderId || parsed.caseId !== scope.caseId || parsed.insuranceId !== scope.insuranceId)
+  const schema = scope.insuranceId === undefined ? inspectionClaimFundLinks : insuranceClaimFundLinks;
+  const parsed = schema.safeParse(input).data;
+  if (!parsed || parsed.orderId !== scope.orderId || parsed.caseId !== scope.caseId
+    || ("insuranceId" in parsed ? parsed.insuranceId : undefined) !== scope.insuranceId)
     throw invalid();
   const byKey = new Map(lines.map(line => [fundKey(line.reference), line]));
   const used = new Set<string>(), gaps: string[] = [];
@@ -101,8 +105,8 @@ function applyLinks(scope: Scope, lines: InsuranceClaimFundLine[], items: Map<st
   return { revision: parsed.revision, gaps };
 }
 
-function applyOrigins(lines: InsuranceClaimFundLine[], ledger: ClaimLedger, items: Map<string, InspectionClaimItem>) {
-  const single = uniqueRequestedLoss(ledger, items);
+function applyOrigins(lines: InsuranceClaimFundLine[], ledger: ClaimLedger | null, items: Map<string, InspectionClaimItem>) {
+  const single = ledger ? uniqueRequestedLoss(ledger, items) : null;
   for (const line of lines) {
     if (!single || line.instrument !== "insurance" || line.direction !== "payment" || !line.verified
       || line.allocations.length || line.unrelatedAmount !== null || line.gaps.includes("fund_link_source_changed")) continue;
@@ -225,14 +229,13 @@ function lossFunds(item: InspectionClaimItem, lines: InsuranceClaimFundLine[], f
     tenantCompensation, compensationExcess, gaps: unique(gaps) };
 }
 
-export function projectInsuranceClaimFunds(detail: InsuranceClaimDetail, ledger: ClaimLedger, items: readonly InspectionClaimItem[],
-  funds: Funds, links: InsuranceClaimFundLinks | null = null) {
+function projectFunds(scope: Scope, originalSourceVersion: string, ledger: ClaimLedger | null, items: readonly InspectionClaimItem[],
+  funds: Funds, links: FundLinks | null, allocations: InsuranceClaimFundLine[]) {
   const byLoss = new Map(items.map(item => [lossKey(item), item]));
   if (byLoss.size !== items.length) throw invalid();
-  const allocations = originalLines(detail, funds.customerFunds);
   if (new Set(allocations.map(line => fundKey(line.reference))).size !== allocations.length) throw invalid();
   for (const line of allocations) if (line.currency !== funds.currency) line.gaps.push("fund_currency_conflict");
-  const linkResult = applyLinks(detail, allocations, byLoss, links);
+  const linkResult = applyLinks(scope, allocations, byLoss, links);
   applyOrigins(allocations, ledger, byLoss);
   for (const line of allocations) {
     if (line.unassignedAmount) line.gaps.push("fund_loss_allocation_unverified");
@@ -250,17 +253,30 @@ export function projectInsuranceClaimFunds(detail: InsuranceClaimDetail, ledger:
       tenantCompensation: null, compensationExcess: null,
       gaps: unique([...result.gaps.filter(gap => gap !== "duplicate_compensation"), unavailable]) };
   }).sort((a, b) => lossKey(a.source).localeCompare(lossKey(b.source)));
-  const byFund = new Map(allocations.map(line => [fundKey(line.reference), line]));
+  return { allocations, losses, linkRevision: linkResult.revision,
+    ...(links && { linkSourceVersion: links.sourceVersion }),
+    ...(links?.correctionRequired && { correctionRequired: true as const }),
+    gaps: unique([...linkResult.gaps, ...allocations.flatMap(line => line.gaps), ...losses.flatMap(loss => loss.gaps)]),
+    sourceVersion: hash([originalSourceVersion, funds.customerFunds?.sourceVersion ?? null,
+      funds.partner?.sourceVersion ?? null, links?.sourceVersion ?? null, allocations, losses]) };
+}
+
+export function projectInsuranceClaimFunds(detail: InsuranceClaimDetail, ledger: ClaimLedger, items: readonly InspectionClaimItem[],
+  funds: Funds, links: InsuranceClaimFundLinks | null = null) {
+  const result = projectFunds(detail, detail.sourceVersion, ledger, items, funds, links, originalLines(detail, funds.customerFunds));
+  const byFund = new Map(result.allocations.map(line => [fundKey(line.reference), line]));
   const transactions: InsuranceClaimFundSources["transactions"] = detail.payments.map(payment => {
     const line = byFund.get(fundKey({ kind: "insurance_transaction", insuranceId: detail.insuranceId,
       transactionId: payment.transactionId, version: payment.transactionVersion }))!;
     return { requestId: payment.requestId, transactionId: payment.transactionId, originalTransactionId: payment.originalTransactionId,
       beneficiary: payment.beneficiary, verified: line.verified, amountScope: "insurance_case", gaps: line.gaps };
   });
-  return { allocations, losses, transactions, linkRevision: linkResult.revision,
-    ...(links && { linkSourceVersion: links.sourceVersion }),
-    ...(links?.correctionRequired && { correctionRequired: true as const }),
-    gaps: unique([...linkResult.gaps, ...allocations.flatMap(line => line.gaps), ...losses.flatMap(loss => loss.gaps)]),
-    sourceVersion: hash([detail.sourceVersion, funds.customerFunds?.sourceVersion ?? null,
-      funds.partner?.sourceVersion ?? null, links?.sourceVersion ?? null, allocations, losses]) };
+  return { ...result, transactions };
+}
+
+/** 普通案件只接客户原款和明确合作责任。保险原申请的唯一对象推定仅供保险入口使用。 */
+export function projectInspectionClaimFunds(scope: Pick<Scope, "orderId" | "caseId">, sourceVersion: string,
+  items: readonly InspectionClaimItem[], funds: Funds, links: InspectionClaimFundLinks) {
+  return projectFunds({ orderId: scope.orderId, caseId: scope.caseId }, sourceVersion, null, items, funds, links,
+    originalLines(null, funds.customerFunds));
 }

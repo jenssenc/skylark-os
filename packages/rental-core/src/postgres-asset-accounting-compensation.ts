@@ -14,7 +14,7 @@ import { CLAIM_VERIFY } from "./insurance-claim";
 import { INSURANCE_VIEW } from "./rental-insurance";
 import { inspectionClaimBook } from "./postgres-inspection-claims";
 import { readInsuranceClaimCustomerFunds } from "./postgres-insurance-claim-funds";
-import { readClaimFundLedger } from "./postgres-insurance-claim-fund-links";
+import { claimFundEvents, readClaimFundLedger } from "./postgres-insurance-claim-fund-links";
 import { requestFingerprint as hash } from "./postgres-idempotency";
 import type { AccountingRentBasis } from "./postgres-rent-cash-basis";
 import { getRentalHumanRequestIdentity } from "./server-fact-context";
@@ -134,19 +134,23 @@ async function attachFunds(tx: RentalCoreFactTransaction, scope: { tenantId: str
     row.sourceVersion = customer.sourceVersion;
     if (needsFundEvidence(row) && (customer.pending.length || customer.gaps.some(code => code !== "order_funds_not_allocated_to_loss")))
       row.gaps.push("compensation_funding_incomplete");
-    if (!has(INSURANCE_VIEW) || !has(CLAIM_VERIFY)) row.gaps.push("compensation_fund_links_restricted");
+    if (!has(CLAIM_VERIFY)) row.gaps.push("compensation_fund_links_restricted");
   }
   type Allocation = { amount: number; parts: AssetCompensationFund["allocations"]; recordedAt: string; gaps: string[] };
   const allocated = new Map<string, Map<string, Allocation>>(), conflicts = new Set<string>();
   const linkStates = new Map<string, { recordedAt: string; versions: string[] }>();
   const rootStates = new Map<string, { recordedAt: string; versions: Set<string> }>();
-  if (has(INSURANCE_VIEW) && has(CLAIM_VERIFY)) {
-    const subjects = await tx.$queryRaw<Array<{ caseId: string; insuranceId: string }>>(sql`
-      SELECT DISTINCT "caseId","insuranceId"::text FROM rental_claim_fund_link_events
+  if (has(CLAIM_VERIFY)) {
+    const subjects = await tx.$queryRaw<Array<{ caseId: string; insuranceId: string | null }>>(sql`
+      SELECT DISTINCT "caseId","insuranceId"::text AS "insuranceId" FROM ${claimFundEvents} AS events
       WHERE "tenantId"=${scope.tenantId} AND "workspaceId"=${scope.workspaceId} AND "orderId"=${projection.orderId}
       ORDER BY "caseId","insuranceId" LIMIT 401`);
     if (subjects.length > 400) throw new ConflictException("原损失分款范围超过完整读取上限");
     for (const subject of subjects) {
+      if (subject.insuranceId !== null && !has(INSURANCE_VIEW)) {
+        for (const row of result) row.gaps.push("compensation_fund_links_restricted");
+        continue;
+      }
       if (!book.groups.has(subject.caseId)) throw invalid();
       const ledger = await readClaimFundLedger(originalTx, { ...scope, ...subject, orderId: projection.orderId }, { allowCorrection: true });
       // 同原款在另一案撤回、重分或新增退款也改变守恒依据，不能沿本案旧登记时间投影当前状态。

@@ -119,6 +119,11 @@ export const RENTAL_DATA_MIGRATIONS = [{
   file: "prisma/migrations/20270101030000_rental_dispatch_notification_sources/migration.sql",
   name: "20270101030000_rental_dispatch_notification_sources",
   sha256: "2ebbb6ba5a5f2a1f3c05868de30f8d9de7bf143ebc50a44257f22b13f797265f"
+}, {
+  id: "rental.20270102010000-case-fund-links",
+  file: "prisma/migrations/20270102010000_rental_case_fund_links/migration.sql",
+  name: "20270102010000_rental_case_fund_links",
+  sha256: "3b6612a7f2be7f2bfcf2d9baaa6385c531fb15fc6402af9b1f450375914023a6"
 }] as const;
 
 export interface RentalMigrationArtifact {

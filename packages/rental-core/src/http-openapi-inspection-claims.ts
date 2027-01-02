@@ -4,6 +4,8 @@ import { ASSET_PROFILE_ID_PATTERN, ASSET_PROFILE_OPERATION_PATTERN } from "./ass
 import { CLAIM_ACTIONS, CLAIM_GAPS, CLAIM_INCIDENTS, CLAIM_MANAGE, CLAIM_VIEW, type InspectionClaimFundsView } from "./inspection-claims";
 import { customerFunds, partnerFunds } from "./http-openapi-insurance-claim";
 import { RENTAL_CURRENCY_CODES } from "./contracts";
+import { INSPECTION_CLAIM_FUND_SCHEMAS, INSPECTION_CLAIM_FUND_OPERATIONS,
+  inspectionClaimFundAllocationSchema } from "./http-openapi-inspection-claim-fund-links";
 
 const obj = (fields: Record<string, SchemaObject>) => objectOf(fields, Object.keys(fields), false);
 const values = (...list: string[]) => ({ type: "string", enum: list });
@@ -42,9 +44,12 @@ const caseRecord = obj({ id, revision, incident, state: values("open", "closed")
   history: arrayOf(event), gaps, actions: arrayOf(values(...CLAIM_ACTIONS.slice(1))) });
 const reference = { orderId: id, caseId: id, operationId, action: values(...CLAIM_ACTIONS) };
 export const INSPECTION_CLAIM_SCHEMAS: Record<string, SchemaObject> = {
-  InspectionClaimFundsView: obj({ orderId: id, caseId: id, caseRevision: revision, caseSourceVersion: sourceVersion,
+  ...INSPECTION_CLAIM_FUND_SCHEMAS,
+  InspectionClaimFundsView: objectOf({ orderId: id, caseId: id, caseRevision: revision, caseSourceVersion: sourceVersion,
     sourceOrderUpdatedAt: optional(time), sourceVersion, currency: values(...RENTAL_CURRENCY_CODES), gaps: arrayOf(text),
-    customerFunds: optional(customerFunds), partner: optional(partnerFunds) } satisfies Record<keyof InspectionClaimFundsView, SchemaObject>),
+    customerFunds: optional(customerFunds), partner: optional(partnerFunds), allocation: inspectionClaimFundAllocationSchema
+  } satisfies Record<keyof InspectionClaimFundsView, SchemaObject>,
+  ["orderId", "caseId", "caseRevision", "caseSourceVersion", "sourceOrderUpdatedAt", "sourceVersion", "currency", "gaps", "customerFunds", "partner"], false),
   InspectionClaimsView: obj({ orderId: id, orderNo: text, currency: text, sourceVersion, canRegister: { type: "boolean" },
     items: arrayOf(item), cases: arrayOf(caseRecord), protections: optional(arrayOf(protection)) }),
   InspectionClaimInput: { oneOf: [
@@ -61,6 +66,7 @@ export const INSPECTION_CLAIM_SCHEMAS: Record<string, SchemaObject> = {
 const path = "/api/rental/v1/inspection-claims/{orderId}", tag = "RentalCore";
 const read = { tag, permissions: [CLAIM_VIEW, "rental-os:order:view"], permissionMode: "all" as const };
 export const INSPECTION_CLAIM_OPERATIONS: ContractOperation[] = [
+  ...INSPECTION_CLAIM_FUND_OPERATIONS,
   { ...read, method: "get", path, operationId: "getInspectionClaims", summary: "按原订单核对争议和未归案的检查异常", responseSchema: "InspectionClaimsView" },
   { ...read, method: "get", path: path + "/cases/{caseId}/funds", operationId: "getInspectionClaimFunds",
     summary: "只读整单收退与本案费用，另须财务查看或对账权。合作责任按原结算权限读取，无需保单", responseSchema: "InspectionClaimFundsView" },
