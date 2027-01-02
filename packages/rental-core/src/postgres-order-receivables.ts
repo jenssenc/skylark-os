@@ -7,7 +7,8 @@ import type { RentalFundingEvent } from "./contracts";
 import type { RentalOrderReceivableStorage, RentalOrderReceivableTransaction } from "./corporate-receivable-storage";
 export type { RentalOrderReceivableStorage, RentalOrderReceivableTransaction } from "./corporate-receivable-storage";
 import { rentalPaymentBalance } from "./funding-events";
-import { confirmedCorporateSettlement } from "./corporate-settlement-basis";
+import { confirmedCorporateSettlement, hasOriginalCreditEntry } from "./corporate-settlement-basis";
+import type { RentalFundingOrderReference } from "./funding-storage";
 import { readCorporateCreditLedger } from "./postgres-corporate-ledger";
 import { corporateOrderPaid } from "./corporate-payment-receipts";
 
@@ -33,23 +34,27 @@ export class RentalOrderReceivableRepository<TTransaction extends RentalOrderRec
   }
 
   async corporatePaid(tenantId: string, workspaceId: string, orderId: string,
-    order: { membershipSnapshot?: unknown; payerSubjectCustomerId?: string | null; contractSubjectCustomerId?: string | null; currency?: string }, tx?: TTransaction): Promise<number> {
+    order: RentalFundingOrderReference, tx?: TTransaction): Promise<number> {
+    return (await this.corporateFunding(tenantId, workspaceId, orderId, order, tx)).corporatePaid;
+  }
+
+  async corporateFunding(tenantId: string, workspaceId: string, orderId: string,
+    order: RentalFundingOrderReference, tx?: TTransaction): Promise<{ corporatePaid: number; creditSettlement?: boolean }> {
     const customerId = this.payer(order);
-    if (!customerId) return 0;
-    if (!tx) return this.prisma.$transaction(transaction => this.corporatePaid(tenantId, workspaceId, orderId, order, transaction),
+    if (!customerId) return { corporatePaid: 0 };
+    if (!tx) return this.prisma.$transaction(transaction => this.corporateFunding(tenantId, workspaceId, orderId, order, transaction),
       { isolationLevel: "ReadCommitted" });
     const settlement = confirmedCorporateSettlement(order);
-    const credit = tx
-      ? (await tx.$queryRaw<Array<{ id: string }>>(sql`SELECT id FROM customer_corporate_credits
-          WHERE "tenantId" = ${tenantId} AND "customerId" = ${customerId} FOR UPDATE`))[0]
-      : await this.prisma.customerCorporateCredit.findFirst({ where: { tenantId, customerId }, select: { id: true } });
+    const credit = (await tx.$queryRaw<Array<{ id: string }>>(sql`SELECT id FROM customer_corporate_credits
+      WHERE "tenantId" = ${tenantId} AND "customerId" = ${customerId} FOR UPDATE`))[0];
     const rows = await this.ledgerRows(tenantId, customerId, tx);
     if (rows.some(row => row.orderId === orderId) && !credit) throw new ConflictException("企业原授信账户缺失，须财务核对原账");
     const paid = this.paidFromRows(workspaceId, orderId, order.currency, rows);
     if (settlement?.mode === "per_order" && rows.some(row => row.orderId === orderId)) {
       throw new ConflictException("原按单订单与企业债权冲突，须财务核对");
     }
-    return paid;
+    const creditSettlement = settlement ? settlement.mode === "credit" : hasOriginalCreditEntry(rows, workspaceId, orderId) || undefined;
+    return { corporatePaid: paid, creditSettlement };
   }
 
   private paidFromRows(workspaceId: string, orderId: string, currency: string | undefined,

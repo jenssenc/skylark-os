@@ -355,6 +355,9 @@ export interface ClientPaymentIntentRequest {
   instrument: "rental" | "deposit" | "preauthorization";
   method: "alipay" | "wechat_pay" | "stripe";
   idempotencyKey: string;
+  /** 仅用于核对本人刚确认的原单余额。实际支付金额及币种仍由服务端锁单后裁定。 */
+  expectedAmount?: number;
+  expectedCurrency?: string;
 }
 
 /** 小程序不接受客户端提交 openid；微信身份必须由服务端可信绑定取得。 */
@@ -974,6 +977,8 @@ export interface ClientFeeItemView {
   amount: number;
   currency: string;
   reviewedAt?: string;
+  /** 本人所见单项费用及其回应、复核历史的稳定版本。 */
+  responseVersion?: string;
   responseStatus: "pending" | "confirmed" | "disputed";
   responseReason?: string;
   respondedAt?: string;
@@ -982,16 +987,24 @@ export interface ClientFeeItemView {
   evidenceCount: number;
 }
 
+/** 本人曾回应的正额费用经原复核调零，仅供回查，不能再次确认。 */
+export interface ClientResolvedFeeItemView extends Omit<ClientFeeItemView, "responseStatus"> {
+  responseStatus: "not_required";
+}
+
 export interface ClientFeeItemsResponse {
   apiVersion: typeof CLIENT_API_VERSION;
   orderId: string;
   items: ClientFeeItemView[];
+  resolvedItems?: ClientResolvedFeeItemView[];
   pendingCount: number;
 }
 
 export interface ClientFeeResponseRequest {
   decision: "confirmed" | "disputed";
   reason: string;
+  /** 新调用传入本人所见 responseVersion，存量无版本请求沿原规则办理。 */
+  expectedVersion?: string;
 }
 
 export interface ClientFeeResponseResult {
@@ -999,6 +1012,23 @@ export interface ClientFeeResponseResult {
   item: ClientFeeItemView;
   replayed: boolean;
 }
+
+/** 仅证明本人原操作。后续调整后的金额及回应状态另从当前费用明细读取。 */
+export type ClientFeeResponseReceipt = {
+  apiVersion: typeof CLIENT_API_VERSION;
+  orderId: string;
+  inspectionId: string;
+  exceptionIndex: number;
+  operationKey: string;
+} & ({ status: "unknown" } | {
+  status: "committed";
+  decision: ClientFeeResponseRequest["decision"];
+  respondedAt: string;
+} | {
+  status: "rejected";
+  code: "fee_version_changed";
+  message: string;
+});
 
 /* ---------- MP-02B：本人注销 ---------- */
 

@@ -1,0 +1,231 @@
+/** 运输外部观察先核原范围和原绑定，调用后再核同一来源。网络等待位于业务事务之外，查询结果只作原件证据。 */
+import { ConflictException, ServiceUnavailableException } from "@nestjs/common";
+import { z } from "zod";
+import { assetProfileId } from "./asset-operating-profile";
+import { requestFingerprint } from "./postgres-idempotency";
+import { dispatchClock, readDispatchRoute } from "./postgres-dispatch-storage";
+import { readDispatchOrigin } from "./postgres-dispatch-source";
+import { dispatchBackhaul } from "./transport-dispatch-relief";
+import type { DispatchPlan } from "./transport-dispatch";
+import type { DispatchActor, DispatchServices, DispatchTx } from "./transport-dispatch-access";
+import type { DispatchAdapterAvailability, DispatchCarrierBinding, DispatchExternalScope, DispatchProviderResult,
+  DispatchRoutingBasis, DispatchRoutingSelection } from "./transport-dispatch-adapters";
+import { DISPATCH_EXTERNAL_FAILURES, dispatchCarrierObservation, dispatchCoordinate, dispatchExternalProvider, dispatchExternalTime,
+  dispatchRoutingObservation, type DispatchCarrierQuery, type DispatchCarrierQueryResult, type DispatchExternalAvailability,
+  type DispatchExternalFailure, type DispatchCarrierObservation, type DispatchRoutingObservation,
+  type DispatchRoutingQuery, type DispatchRoutingQueryResult } from "./transport-dispatch-external";
+
+export type DispatchExternalRead = <T>(work: (tx: DispatchTx, actor: DispatchActor) => Promise<T>) => Promise<T>;
+const text = z.string().trim().min(1).max(191);
+export const dispatchCarrierBinding = z.object({ tenantId: assetProfileId, workspaceId: assetProfileId, locationId: assetProfileId,
+  orderId: assetProfileId, direction: z.enum(["outbound", "collection"]), id: assetProfileId,
+  revision: text, provider: dispatchExternalProvider, integrationId: text, originalOperationId: text,
+  externalOrderId: text, carrierName: z.string().trim().min(1).max(120), trackingNumber: text, requestedAt: dispatchExternalTime }).strict();
+const routingBasis = z.object({ tenantId: assetProfileId, workspaceId: assetProfileId, locationId: assetProfileId,
+  provider: dispatchExternalProvider, revision: text, routeId: z.string().uuid(), planRevision: z.number().int().positive(),
+  departureAt: dispatchExternalTime,
+  points: z.array(z.object({ stop: z.number().int().min(0).max(101), coordinate: dispatchCoordinate,
+    handlingSeconds: z.number().int().nonnegative().safe() }).strict()).min(2).max(102),
+  sourceRevision: z.number().int().positive().max(2147483647).optional(),
+  sourceStops: z.array(z.number().int().min(0).max(101)).min(2).max(102).optional(),
+  positionReference: text.optional() }).strict();
+const availability = z.discriminatedUnion("status", [
+  z.object({ status: z.literal("available"), provider: dispatchExternalProvider }).strict(),
+  z.object({ status: z.literal("unavailable"), code: z.enum(DISPATCH_EXTERNAL_FAILURES), provider: dispatchExternalProvider.nullable() }).strict()
+]);
+const reasons: Record<DispatchExternalFailure, string> = {
+  adapter_not_registered: "当前宿主尚未装配此项运输适配，请沿原单或人工排程办理",
+  not_enabled: "当前经营范围的原运输服务尚未启用，请核对配置及授权",
+  original_not_registered: "尚未核到唯一原申请与外部单绑定，请沿原号核对",
+  provider_unavailable: "原运输服务当前不可用，请保留原号核对",
+  provider_timeout: "原运输服务查询超时，请继续核对同一原号",
+  evidence_incomplete: "原运输服务的来源、采样或完整结果待核"
+};
+export function dispatchExternalUnavailable(code: DispatchExternalFailure, provider: string | null = null): Extract<DispatchExternalAvailability, { status: "unavailable" }> {
+  return { status: "unavailable", code, provider, reason: reasons[code] };
+}
+export function dispatchExternalAvailability(value: DispatchAdapterAvailability): DispatchExternalAvailability {
+  const current = availability.safeParse(value).data;
+  if (!current) return dispatchExternalUnavailable("evidence_incomplete");
+  return current.status === "available" ? { ...current, code: "adapter_ready", reason: "本次原范围已核到运输参加者，原单结果须逐次查询" }
+    : dispatchExternalUnavailable(current.code, current.provider);
+}
+
+export class DispatchProviderTimeout extends Error {}
+/** 固定一次只读调用预算。迟到结果失去本次消费权，unknown 后仍只查原号。 */
+export async function dispatchProviderRead<T>(read: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([Promise.resolve().then(() => read(controller.signal)), new Promise<never>((_, reject) => {
+      timer = setTimeout(() => { reject(new DispatchProviderTimeout()); controller.abort(); }, 5000);
+    })]);
+  } finally { if (timer) clearTimeout(timer); controller.abort(); }
+}
+
+function assertScope(value: DispatchExternalScope, scope: DispatchExternalScope) {
+  if (value.tenantId !== scope.tenantId || value.workspaceId !== scope.workspaceId || value.locationId !== scope.locationId)
+    throw new ConflictException("运输原件的租户、经营空间或地点已变化，请重查原单");
+}
+function originalProjection(binding: DispatchCarrierBinding) {
+  const { externalOrderId, carrierName, trackingNumber, requestedAt } = binding;
+  return { sourceHash: requestFingerprint(binding), original: { externalOrderId, carrierName, trackingNumber, requestedAt } };
+}
+
+async function carrierSource(tx: DispatchTx, actor: DispatchActor, services: DispatchServices, input: DispatchCarrierQuery) {
+  const origin = await readDispatchOrigin(tx, actor, services, { kind: "carrier", orderId: input.orderId });
+  const order = await tx.rentalOrder.findFirst({ where: { tenantId: actor.tenantId, workspaceId: actor.workspaceId, id: input.orderId,
+    AND: [actor.orderWhere] }, select: { fulfillmentLocationId: true, returnLocationId: true } });
+  if (!order) throw new ConflictException("原承运订单的当前范围已变化，请重查原单");
+  const scope: DispatchExternalScope = { tenantId: actor.tenantId, workspaceId: actor.workspaceId,
+    locationId: input.direction === "outbound" ? order.fulfillmentLocationId : order.returnLocationId ?? order.fulfillmentLocationId };
+  const adapter = services.external?.carrier;
+  if (!adapter) return { scope, availability: dispatchExternalUnavailable("adapter_not_registered"), binding: null };
+  const raw = await adapter.original(tx, scope, { orderId: input.orderId, direction: input.direction });
+  if (raw === null) return { scope, availability: dispatchExternalUnavailable("original_not_registered"), binding: null };
+  const binding = dispatchCarrierBinding.safeParse(raw).data;
+  if (!binding) throw new ServiceUnavailableException(reasons.evidence_incomplete);
+  assertScope(binding, scope);
+  if (binding.orderId !== input.orderId || binding.direction !== input.direction) throw new ConflictException("运输绑定与原单方向不符");
+  const parcel = origin.carrier?.parcels.find(row => row.direction === input.direction && row.carrierName === binding.carrierName
+    && row.trackingNumber === binding.trackingNumber);
+  // 与验签回调同样定位本方向的原发运或交寄。申请时点也须在查询之前核实，超时没有观察结果可供事后校验。
+  const startType = input.direction === "outbound" ? "outbound_dispatched" : "customer_handoff";
+  const original = origin.events.find(event => event.verified && event.type === startType);
+  const observedAt = await dispatchClock(tx);
+  if (!original || !parcel?.eventIds.includes(original.id) || Date.parse(original.occurredAt) > Date.parse(observedAt)
+    || Date.parse(binding.requestedAt) > Date.parse(observedAt))
+    return { scope, observedAt, availability: dispatchExternalUnavailable("evidence_incomplete", binding.provider), binding: null };
+  if (input.sourceHash !== undefined && input.sourceHash !== requestFingerprint(binding))
+    throw new ConflictException("原承运申请或外部单绑定已变化，请沿已持有的原号核对");
+  const current = dispatchExternalAvailability(await adapter.availability(tx, scope, binding));
+  if (current.status === "available" && current.provider !== binding.provider) throw new ConflictException("原承运商与当前适配绑定不符");
+  return { scope, observedAt, availability: current, binding };
+}
+
+export async function queryDispatchCarrier(services: DispatchServices, read: DispatchExternalRead,
+  input: DispatchCarrierQuery): Promise<DispatchCarrierQueryResult> {
+  const prepared = await read((tx, actor) => carrierSource(tx, actor, services, input));
+  const observedAt = prepared.observedAt ?? new Date().toISOString(), fallback = "original_shipments" as const;
+  const subject = { orderId: input.orderId, direction: input.direction };
+  if (prepared.availability.status === "unavailable") return { ...subject, observedAt, fallback,
+    ...(prepared.binding && originalProjection(prepared.binding)), ...prepared.availability };
+  if (!prepared.binding) return { ...subject, observedAt, fallback, ...dispatchExternalUnavailable("evidence_incomplete") };
+  const { binding } = prepared, provider = binding.provider;
+  const reference = originalProjection(binding);
+  let result: DispatchProviderResult<DispatchCarrierObservation> | undefined;
+  let failure: DispatchExternalFailure | undefined;
+  try { result = await dispatchProviderRead(signal => services.external!.carrier!.query(structuredClone(binding), signal)); }
+  catch (error) { failure = error instanceof DispatchProviderTimeout ? "provider_timeout" : "provider_unavailable"; }
+  return read(async (tx, actor) => {
+    const current = await carrierSource(tx, actor, services, input);
+    const now = current.observedAt ?? await dispatchClock(tx), common = { ...subject, observedAt: now, fallback };
+    if (current.binding && requestFingerprint(current.binding) !== reference.sourceHash)
+      throw new ConflictException("查询期间原运输申请或配置已变化，请沿原号重新核对");
+    if (current.availability.status === "unavailable") return { ...common,
+      ...(current.binding && reference), ...current.availability };
+    if (!current.binding) return { ...common, ...dispatchExternalUnavailable("evidence_incomplete", provider) };
+    const verified = { ...common, ...reference };
+    if (failure || result?.status === "unavailable") return { ...verified, ...dispatchExternalUnavailable(failure ?? "provider_unavailable", provider) };
+    if (result?.status === "unknown") return { ...verified, status: "unknown", code: "provider_result_unknown", provider };
+    const observation = result?.status === "observed" && dispatchCarrierObservation.safeParse(result.observation).data;
+    const through = Date.parse(now), requested = Date.parse(binding.requestedAt);
+    if (!observation || result?.status !== "observed" || result.sourceHash !== requestFingerprint(binding) || !observation.complete
+      || Date.parse(observation.observedAt) > through || Date.parse(observation.observedAt) < requested
+      || new Set(observation.events.map(row => row.eventId)).size !== observation.events.length
+      || observation.events.some(row => Date.parse(row.occurredAt) > Date.parse(observation.observedAt) || Date.parse(row.occurredAt) < requested))
+      return { ...verified, ...dispatchExternalUnavailable("evidence_incomplete", provider) };
+    const latest = observation.events.reduce((at, event) => Math.max(at, Date.parse(event.occurredAt)), -Infinity);
+    if (!observation.events.length && !["pending", "unknown"].includes(observation.status)
+      || observation.events.some(event => Date.parse(event.occurredAt) === latest && event.status !== observation.status))
+      return { ...verified, ...dispatchExternalUnavailable("evidence_incomplete", provider) };
+    return { ...verified, status: "observed", provider, observation };
+  });
+}
+
+async function routingSource(tx: DispatchTx, actor: DispatchActor, services: DispatchServices, input: DispatchRoutingQuery): Promise<{
+  availability: DispatchExternalAvailability; basis: DispatchRoutingBasis | null; selection?: DispatchRoutingSelection;
+}> {
+  const route = await readDispatchRoute(tx, actor, input.routeId);
+  if (!route || route.revision !== input.revision) throw new ConflictException("原路线修订已变化，请核对当前安排");
+  const scope = { tenantId: actor.tenantId, workspaceId: actor.workspaceId, locationId: route.plan.locationId };
+  const adapter = services.external?.routing;
+  if (!adapter) return { availability: dispatchExternalUnavailable("adapter_not_registered"), basis: null };
+  const current = dispatchExternalAvailability(await adapter.availability(tx, scope));
+  if (current.status === "unavailable") return { availability: current, basis: null };
+  if (route.state === "incident" || dispatchBackhaul(route) && route.execution?.plan.mode !== "return")
+    return { availability: dispatchExternalUnavailable("evidence_incomplete", current.provider), basis: null };
+  const execution = route.execution;
+  const plan: DispatchPlan = execution ? { ...route.plan, startsAt: execution.acceptedAt,
+    driverId: execution.plan.driverId, driverRevision: execution.plan.driverRevision,
+    capacityId: execution.plan.capacityId, capacityRevision: execution.plan.capacityRevision,
+    loadingMinutes: execution.plan.handlingMinutes, returnMinutes: execution.plan.returnMinutes,
+    unloadingMinutes: execution.plan.unloadingMinutes, manualTravelBasis: execution.plan.manualTravelBasis,
+    manualTravelConfirmed: execution.plan.manualTravelConfirmed, stops: execution.plan.stops.map(({ stop, ...timing }) => ({
+      ...route.plan.stops[stop - 1], ...timing
+    })) } : route.plan;
+  const selection: DispatchRoutingSelection = { sourceRevision: execution ? execution.offerRevision + 1 : route.planRevision,
+    sourceStops: [0, ...(execution ? execution.plan.stops.map(stop => stop.stop) : route.plan.stops.map((_, index) => index + 1)),
+      route.plan.stops.length + 1], ...(execution && { positionReference: execution.plan.positionReference }) };
+  const raw = await adapter.original(tx, scope, structuredClone(plan), route.planRevision, structuredClone(selection));
+  const basis = routingBasis.safeParse(raw).data;
+  if (!basis) return { availability: dispatchExternalUnavailable(raw === null ? "original_not_registered" : "evidence_incomplete", current.provider), basis: null };
+  assertScope(basis, scope);
+  if (basis.sourceRevision !== undefined && basis.sourceRevision !== selection.sourceRevision
+    || basis.sourceStops !== undefined && (basis.sourceStops.length !== selection.sourceStops.length
+      || basis.sourceStops.some((stop, index) => stop !== selection.sourceStops[index]))
+    || basis.positionReference !== undefined && basis.positionReference !== selection.positionReference)
+    throw new ConflictException("地图采用的执行安排或原站号已变化，请核对原路线");
+  if (execution && (basis.sourceRevision === undefined || basis.sourceStops === undefined
+    || basis.positionReference !== selection.positionReference || basis.points[0].coordinate.reference !== selection.positionReference
+    || Date.parse(basis.points[0].coordinate.observedAt) > Date.parse(execution.acceptedAt)))
+    return { availability: dispatchExternalUnavailable("evidence_incomplete", current.provider), basis: null };
+  if (basis.routeId !== route.routeId || basis.planRevision !== route.planRevision || basis.provider !== current.provider
+    || Date.parse(basis.departureAt) !== Date.parse((execution?.preview ?? route.preview).legs[0]?.departAt)
+    || basis.points.length !== plan.stops.length + 2 || basis.points.some((point, index) => point.stop !== index)
+    || basis.points.some((point, index) => point.handlingSeconds !== (index > 0 && index <= plan.stops.length
+      ? plan.stops[index - 1].handlingMinutes * 60 : 0))
+    || new Set(basis.points.map(point => point.coordinate.system)).size !== 1)
+    throw new ConflictException("原路线站序、坐标来源或地图适配不符，请重查原件");
+  const now = Date.parse(await dispatchClock(tx));
+  if (basis.points.some(point => Date.parse(point.coordinate.observedAt) > now))
+    return { availability: dispatchExternalUnavailable("evidence_incomplete", current.provider), basis: null };
+  return { availability: current, basis, selection };
+}
+
+export async function queryDispatchRouting(services: DispatchServices, read: DispatchExternalRead,
+  input: DispatchRoutingQuery): Promise<DispatchRoutingQueryResult> {
+  const prepared = await read((tx, actor) => routingSource(tx, actor, services, input));
+  const fallback = "manual_schedule" as const, observedAt = new Date().toISOString();
+  if (prepared.availability.status === "unavailable") return { ...input, observedAt, fallback, ...prepared.availability };
+  if (!prepared.basis || !prepared.selection) return { ...input, observedAt, fallback, ...dispatchExternalUnavailable("evidence_incomplete") };
+  const { basis, selection } = prepared, provider = basis.provider;
+  let result: DispatchProviderResult<DispatchRoutingObservation> | undefined;
+  let failure: DispatchExternalFailure | undefined;
+  try { result = await dispatchProviderRead(signal => services.external!.routing!.query(structuredClone(basis), signal)); }
+  catch (error) { failure = error instanceof DispatchProviderTimeout ? "provider_timeout" : "provider_unavailable"; }
+  return read(async (tx, actor) => {
+    const current = await routingSource(tx, actor, services, input);
+    const now = await dispatchClock(tx), common = { ...input, observedAt: now, fallback };
+    if (current.availability.status === "unavailable") return { ...common, ...current.availability };
+    if (!current.basis || requestFingerprint(current.basis) !== requestFingerprint(basis))
+      throw new ConflictException("查询期间原路线或坐标依据已变化，请重新核对");
+    if (failure || result?.status === "unavailable") return { ...common, ...dispatchExternalUnavailable(failure ?? "provider_unavailable", provider) };
+    if (result?.status === "unknown") return { ...common, status: "unknown", code: "provider_result_unknown", provider };
+    const observation = result?.status === "observed" && dispatchRoutingObservation.safeParse(result.observation).data;
+    if (!observation || result?.status !== "observed" || result.sourceHash !== requestFingerprint(basis)
+      || Date.parse(observation.observedAt) > Date.parse(now) || Date.parse(observation.expiresAt) <= Date.parse(now)
+      || basis.points.some(point => Date.parse(point.coordinate.observedAt) > Date.parse(observation.observedAt))
+      || Date.parse(observation.expiresAt) <= Date.parse(observation.observedAt) || observation.legs.length !== basis.points.length - 1
+      || observation.legs.some((leg, index) => {
+        const departure = index === 0 ? Date.parse(basis.departureAt)
+          : Date.parse(observation.legs[index - 1].estimatedArrivalAt) + basis.points[index].handlingSeconds * 1000;
+        const earliest = departure + leg.durationSeconds * 1000;
+        return leg.fromStop !== index || leg.toStop !== index + 1 || !Number.isFinite(earliest)
+          || Date.parse(leg.estimatedArrivalAt) < earliest;
+      }))
+      return { ...common, ...dispatchExternalUnavailable("evidence_incomplete", provider) };
+    return { ...common, status: "observed", provider, departureAt: basis.departureAt, points: basis.points,
+      sourceRevision: selection.sourceRevision, sourceStops: selection.sourceStops, observation };
+  });
+}
