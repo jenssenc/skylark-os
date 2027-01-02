@@ -47,6 +47,8 @@ export interface DispatchPendingPage {
 export interface DispatchItem {
   allocationId: string; orderLineId: string; itemGroupId: string; assetId: string | null; quantity: number;
 }
+/** 承运核物只读本方向原包裹，不附订单行、文件、经办人或费用依据。 */
+export type DispatchParcelItem = Omit<DispatchItem, "orderLineId">;
 export type DispatchManifestItem = DispatchItem & { sourceQuantity: number };
 /** 同一服务可随续租或换货再次约定。来源沿原发生项，旧响应缺项时不能拆解编号推算。 */
 export type DispatchOccurrence = Pick<RentalOrderServiceOccurrence, "origin" | "extensionId" | "extensionSequence" | "exchangeId"> & {
@@ -82,7 +84,9 @@ export interface DispatchOrigin {
   transfer?: { assetId: string; itemGroupId: string; fromLocationId: string; toLocationId: string; revision: number };
   // 只列原运单确有的方向与凭证关联，去程和回程同号仍分开。包裹内的数量不能从订单总量推算。
   carrier?: { orderStatus: string; parcels: { direction: DispatchLocal["direction"]; carrierName: string;
-    trackingNumber: string; eventIds: string[] }[] };
+    trackingNumber: string; eventIds: string[];
+    /** 仅点查已核实的发运或交寄原件。旧单缺此项时不可根据签收或当前配货补写。 */
+    contents?: { eventId: string; items: DispatchParcelItem[] } }[] };
   gaps: string[];
 }
 

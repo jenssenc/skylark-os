@@ -220,7 +220,7 @@ export class TransportDispatchApplication {
   origin(input: DispatchSource) {
     const source = read(dispatchSource, input);
     return this.run(DISPATCH_VIEW, async (tx, actor) => {
-      const origin = await readDispatchOrigin(tx, actor, this.services, source);
+      const origin = await readDispatchOrigin(tx, actor, this.services, source, "detail");
       return { ...origin, scheduling: await readDispatchOriginScheduling(tx, actor, origin) };
     });
   }

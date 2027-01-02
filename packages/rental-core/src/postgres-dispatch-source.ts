@@ -16,6 +16,7 @@ import { getRentalHumanRequestIdentity } from "./server-fact-context";
 import { assertAssetTransferAuthority } from "./postgres-asset-transfers";
 import { decodeAssetTransfer, transferEvidence, verifyTransferReceipts, type AssetTransferRow } from "./postgres-asset-transfer-read";
 import { shipmentBillingStage } from "./carrier-shipment";
+import { readCarrierParcelContents } from "./postgres-carrier-parcel-contents";
 import { RENTAL_CARRIER_SHIPMENT_EVENT_TYPES, RENTAL_SERVICE_EXECUTION_STATUSES, type RentalRuleConfig } from "./contracts";
 import { extensionRequestKey, occurrenceIdOf, serviceReservationKey } from "./service-occurrence";
 import { previousCollections } from "./postgres-dispatch-storage";
@@ -844,7 +845,8 @@ async function readDispatchCarrierSource(tx: DispatchTx, actor: DispatchActor,
   const order = await tx.rentalOrder.findFirst({ where: { id: source.orderId, tenantId, workspaceId, fulfillmentMode: "carrier_shipping",
     AND: [actor.orderWhere] }, select: { status: true, fulfillmentLocationId: true, returnLocationId: true, actualRentalStartAt: true,
       carrierShipmentEvents: { where: { tenantId, workspaceId }, orderBy: [{ occurredAt: "asc" }, { createdAt: "asc" }, { id: "asc" }],
-        select: { id: true, orderId: true, type: true, occurredAt: true, evidenceFileAssetIds: true, trackingNumber: true, carrierName: true } } } });
+        select: { id: true, orderId: true, type: true, occurredAt: true, evidenceFileAssetIds: true, trackingNumber: true, carrierName: true,
+          tenantId: true, workspaceId: true, createdAt: true, idempotencyKey: true } } } });
   if (!order) throw notVisible();
   const locationIds = [...new Set([order.fulfillmentLocationId, order.returnLocationId ?? order.fulfillmentLocationId])];
   locationIds.forEach(actor.site);
@@ -858,7 +860,8 @@ export async function verifyDispatchOriginAccess(tx: DispatchTx, actor: Dispatch
   else await readDispatchCarrierSource(tx, actor, source);
 }
 
-export async function readDispatchOrigin(tx: DispatchTx, actor: DispatchActor, services: DispatchServices, source: DispatchSource): Promise<DispatchOrigin> {
+export async function readDispatchOrigin(tx: DispatchTx, actor: DispatchActor, services: DispatchServices, source: DispatchSource,
+  projection: "source" | "detail" = "source"): Promise<DispatchOrigin> {
   const { tenantId, workspaceId } = actor;
   if (source.kind === "transfer") {
     const { row, transfer } = await readDispatchTransferSource(tx, actor, services, source);
@@ -878,8 +881,11 @@ export async function readDispatchOrigin(tx: DispatchTx, actor: DispatchActor, s
     return localDispatchOrigin(actor, orders.get(source.orderId)!, source).origin;
   }
   const { order, locationIds } = await readDispatchCarrierSource(tx, actor, source);
+  // 原始事件摘要不含新增的收据定位字段。成本、回调和外部查询仍核原版本，不向供应商发送核物清单。
+  const events = order.carrierShipmentEvents.map(({ id, orderId, type, occurredAt, evidenceFileAssetIds, trackingNumber, carrierName }) =>
+    ({ id, orderId, type, occurredAt, evidenceFileAssetIds, trackingNumber, carrierName }));
   const { rows, confirmed, actualStart } = await readDispatchCarrierEvidence(tx, actor, source.orderId,
-    order.carrierShipmentEvents, order.actualRentalStartAt, Date.now());
+    events, order.actualRentalStartAt, Date.now());
   const stage = confirmed.length === rows.length ? shipmentBillingStage(rows, actualStart) : undefined;
   const parcels: NonNullable<DispatchOrigin["carrier"]>["parcels"] = [];
   for (const row of rows) {
@@ -889,6 +895,19 @@ export async function readDispatchOrigin(tx: DispatchTx, actor: DispatchActor, s
       && item.carrierName === row.carrierName);
     if (parcel) parcel.eventIds.push(row.id);
     else parcels.push({ direction, trackingNumber: row.trackingNumber, carrierName: row.carrierName, eventIds: [row.id] });
+  }
+  if (projection === "detail") {
+    const verified = new Set(confirmed.map(event => event.id));
+    const originals = await readCarrierParcelContents(tx, actor, order.carrierShipmentEvents.filter(event => verified.has(event.id)));
+    for (const parcel of parcels) {
+      const eventId = parcel.eventIds.find(id => originals.has(id));
+      if (!eventId) continue;
+      const { contents } = originals.get(eventId)!;
+      const locationId = parcel.direction === "outbound" ? order.fulfillmentLocationId : order.returnLocationId ?? order.fulfillmentLocationId;
+      if (contents.direction !== parcel.direction || contents.locationId !== locationId) continue;
+      parcel.contents = { eventId, items: contents.items.map(({ allocationId, itemGroupId, assetId, quantity }) =>
+        ({ allocationId, itemGroupId, assetId, quantity })) };
+    }
   }
   return { source, sourceHash: requestFingerprint({ tenantId, workspaceId, source, locationIds, orderStatus: order.status,
     actualStart,

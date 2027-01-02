@@ -1,7 +1,7 @@
 import { useLocale } from "@rental-os/platform-admin/locale";
 import { Alert, Button, DataTableText, DatePicker, Form, ListSection, RecordDetailStack, RecordFacts,
   Table, useCompactList } from "@rental-os/platform-admin/ui";
-import { assetProfileId, type DispatchItem, type DispatchManifestItem, type DispatchPlan, type DispatchPreview, type TransportLoad } from "@rental-os/rental-core";
+import { assetProfileId, type DispatchItem, type DispatchManifestItem, type DispatchParcelItem, type DispatchPlan, type DispatchPreview, type TransportLoad } from "@rental-os/rental-core";
 import { isValidTimeZone } from "@rental-os/rental-core/business-day";
 import { businessDateBinding, businessInstantValid } from "../business-date";
 import { rentalOrderSessionIdentity, useRentalOrderContext } from "../orders/page-context";
@@ -43,19 +43,23 @@ export function DispatchLoad({ value }: { value: TransportLoad }) {
     grams: value.grams.toLocaleString(locale), volume: value.cubicCentimeters.toLocaleString(locale) })}</>;
 }
 
-export function DispatchGoods({ items }: { items: (DispatchItem | DispatchManifestItem)[] }) {
+type GoodsRow = DispatchItem | DispatchManifestItem | DispatchParcelItem;
+export function DispatchGoods({ items }: { items: GoodsRow[] }) {
   const { t } = useLocale(), { compact, toggle } = useCompactList();
-  const amount = (row: DispatchItem | DispatchManifestItem) => "sourceQuantity" in row
+  const showLine = items.some(row => "orderLineId" in row);
+  const amount = (row: GoodsRow) => "sourceQuantity" in row
     ? t("本次 {count} / 原分配 {total}", { count: row.quantity, total: row.sourceQuantity }) : row.quantity;
   return <ListSection title={t("物品核对")} extra={toggle}>
-    <Table dataSource={items} rowKey="allocationId" pagination={false} scroll={{ x: "max-content" }}
+    <Table dataSource={items} rowKey="allocationId" pagination={items.length > 20 ? { pageSize: 20 } : false} scroll={{ x: "max-content" }}
       compactRow={compact ? row => <RecordFacts items={[
         { key: "group", label: t("型号编号"), value: row.itemGroupId }, { key: "asset", label: t("单件资产"), value: row.assetId ?? "—" },
         { key: "allocation", label: t("原分配编号"), value: row.allocationId, wide: true },
-        { key: "line", label: t("原订单行"), value: row.orderLineId }, { key: "amount", label: t("数量"), value: amount(row) }
+        ...("orderLineId" in row ? [{ key: "line", label: t("原订单行"), value: row.orderLineId }] : []),
+        { key: "amount", label: t("数量"), value: amount(row) }
       ]} /> : undefined} columns={[
         { title: t("型号与单件"), render: (_, row) => <DataTableText primary={row.itemGroupId} secondary={row.assetId ?? undefined} /> },
-        { title: t("原订单行"), dataIndex: "orderLineId" }, { title: t("原分配编号"), dataIndex: "allocationId" },
+        ...(showLine ? [{ title: t("原订单行"), dataIndex: "orderLineId" }] : []),
+        { title: t("原分配编号"), dataIndex: "allocationId" },
         { title: t("数量"), render: (_, row) => amount(row) }
       ]} />
   </ListSection>;

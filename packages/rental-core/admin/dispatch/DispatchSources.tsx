@@ -266,11 +266,20 @@ function SourceDetails({ work, value, zone, locationId, read, choose, exclude, r
           onClick={() => read({ ...localSource, occurrenceId: item.occurrenceId })}>{t(localSource.occurrenceId === item.occurrenceId ? "已选发生项" : "核对该发生项")}</Button>
       </ListSection>)}
       {localSource?.occurrenceId && <Button onClick={() => read({ ...localSource, occurrenceId: null })}>{t("返回原单约定")}</Button>}
-      {carrier?.parcels.map(parcel => <RecordFacts key={JSON.stringify([parcel.direction, parcel.carrierName, parcel.trackingNumber])} items={[
-        { key: "carrier", label: t(parcel.direction === "outbound" ? "承运去程" : "承运返程"), value: parcel.carrierName },
-        { key: "tracking", label: t("运单号"), value: parcel.trackingNumber },
-        { key: "ids", label: t("关联事件"), value: parcel.eventIds.join(" · "), wide: true }
-      ]} />)}
+      {carrier?.parcels.map(parcel => {
+        const { contents, direction, eventIds } = parcel;
+        const verified = contents && eventIds.includes(contents.eventId) && events.some(event => event.verified
+          && event.id === contents.eventId && event.type === (direction === "outbound" ? "outbound_dispatched" : "customer_handoff"));
+        return <RecordDetailStack key={JSON.stringify([direction, parcel.carrierName, parcel.trackingNumber])}>
+          <RecordFacts items={[
+            { key: "carrier", label: t(direction === "outbound" ? "承运去程" : "承运返程"), value: parcel.carrierName },
+            { key: "tracking", label: t("运单号"), value: parcel.trackingNumber },
+            { key: "ids", label: t("关联事件"), value: eventIds.join(" · "), wide: true }
+          ]} />
+          {verified && contents.items?.length ? <DispatchGoods items={contents.items} />
+            : <Alert type="info" title={t("该方向的原包裹清单待核，无法按当前分配确认寄送数量。")} />}
+        </RecordDetailStack>;
+      })}
       {source.kind === "carrier" && carrier && <>
         <Alert type="info" title={t("承运返程的交寄凭证与仓库实收分别核对，库存恢复仍须原验收和处置。")} />
         <DispatchOrder id={source.orderId} label={t("回原订单核对承运、归还检查与仓库验收")} />

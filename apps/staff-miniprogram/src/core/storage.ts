@@ -17,6 +17,8 @@ export const STORAGE_KEYS = {
   drafts: `${PREFIX}drafts`,
   /** 关键动作（取消/交接/收款）的幂等键：结果未知时同键重放，绝不新键重试。 */
   actionKeys: `${PREFIX}action-keys`,
+  /** 仓库实收附件只保留本人原上传定位。 */
+  carrierReturnProofs: PREFIX + "carrier-return-proof-uploads",
   /** 材料只保存本人、空间和原号定位，退出时随私有数据清理。 */
   claimMaterials: PREFIX + "claim-material-operations",
   claimMaterialUploads: PREFIX + "claim-material-uploads",

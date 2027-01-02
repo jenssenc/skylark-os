@@ -1,5 +1,6 @@
 import type { RentalFundingBalance, RentalInspectionRecord, RentalOrder, RentalOrderExtension, RentalOrderExtensionPreview } from "@rental-os/shared";
 import { listItemGroups } from "../../api/context";
+import { carrierOrderSnapshot, type StaffCarrierOrder } from "../../api/carrier-shipment";
 import { getCustomer } from "../../api/customers";
 import { waitlist } from "../../api/waitlist";
 import { cancelOrder, confirmOrder, confirmNoShow, confirmOfflinePayment, createInternalOrderNote, expirePendingOrder, getOrder, getOrderFunding, listExtensions, listInspections, listInternalOrderNotes, listOfflinePaymentRegistrations, markPickupOverdue, operationLock, previewExtension, reReviewInspectionException, registerOfflinePayment, requestExtension, respondInspectionException, resumePickup, reviewExtensionRefund, reviewInspectionException, sendNoShowNotice, type RentalOrderInternalNote, type StaffOfflinePaymentRegistration } from "../../api/orders";
@@ -48,6 +49,7 @@ Page({
   behaviors: [themeBehavior],
   data: { aiEntryActionsAvailable: false, aiEntryActionsContext: "", canReadInspectionTasks: false, aiInspectionTaskChoosing: false, aiInspectionTaskVisible: false, aiInspectionTaskLoading: false, aiInspectionTaskMessage: "",
     sourceAvailable: false, sourceText: "", sourceIntent: "", sourceBusy: false, cancellation: "",
+    carrierOrder: null as StaffCarrierOrder | null,
     dispatchLinks: [] as ReturnType<typeof dispatchOrderSites>, dispatchLabel: "", canReadClaimMaterials: false,
     aiNativeEntryVisible: false, aiNativeTasks: [], aiNativePreviewTask: null, aiNativeSteps: [], aiNativeFields: [], aiNativeProposal: null, aiNativeSources: [], aiNativeMemories: [], aiNativeInspection: [], aiNativeOrderProjection: null, view: loadingState() as ViewState, id: "", orderNo: "", status: "", tone: "neutral", createdAt: "", customer: "", phone: "", customerCompany: "", customerRegion: "", period: "", pickupLocation: "", returnLocation: "", mode: "", itemLabel: "物品", pickupLabel: "领取", returnLabel: "归还", identifierLabel: "编号", hasDeliveryAddress: false, deliveryLabel: "配送", deliveryRecipient: "", deliveryPhone: "", deliveryPhoneCallable: "", deliveryAddressText: "", lines: [] as Array<{ id: string; name: string; quantity: number; imagePath: string; resources: Array<{ id: string; assetNo: string; quantity: number; statusLabel: string }> }>, totalQuantity: 0, amount: "", deposit: "", rentalAmount: "", discountAmount: "", serviceAmount: "", hasDiscount: false, hasService: false, hasActions: false, canConfirm: false, canAllocate: false, canPickup: false, canReturn: false, canCancel: false, canForceReleaseLock: false, operationLockOwner: "", operationLockExpiresAt: "", internalNotes: [] as RentalOrderInternalNote[], canAddInternalNote: false, internalNoteDraft: "", internalNotesBusy: false, showOfflinePayments: false, canRegisterOffline: false, canConfirmOffline: false, rentalOutstanding: 0, depositOutstanding: 0, rentalBalanceLabel: "—", offlineRegistrations: [] as Array<StaffOfflinePaymentRegistration & { instrumentLabel: string; methodLabel: string; amountLabel: string }>, offlineInstrument: "rental" as "rental" | "deposit", offlineInstrumentOptions: ["租金 / 费用", "押金"], offlineMethodOptions: ["现金", "银行转账"], offlineMethodIndex: 0, offlineAmount: "", offlineReason: "现场线下收款", offlineEvidenceId: "", offlineEvidencePath: "", hasOfflineFunding: false, onlineCollections: [] as Array<{ id: string; methodLabel: string; directionLabel: string; amountLabel: string; refund: boolean }>, hasOnlineCollections: false, canExpirePending: false, canMarkOverdue: false, isPickupOverdue: false, noticeSent: false, noShowNoticeAtLabel: "", pickupOverdueAtLabel: "", canSendNoShowNotice: false, canConfirmNoShow: false, canResumePickup: false, canExtend: false, currentEndLabel: "", extendOpen: false, extendDate: "", extendTime: "", extendMinDate: "", extendZoneHint: "", extendBusy: false, extendPreviewReady: false, extendPreview: null as null | { newEndLabel: string; payableLabel: string; depositDeltaLabel: string; hasDepositDelta: boolean; preAuthDeltaLabel: string; hasPreAuthDelta: boolean; rentalLabel: string; serviceLabel: string; hasService: boolean; billableUnits: number; paymentRequired: boolean; monthly: boolean }, extensionReviews: [] as Array<{ id: string; sequence: number; newEndLabel: string; amountLabel: string }>, hasInspectionExceptions: false, reviewBusy: false, busy: false, error: "" },
   order: undefined as RentalOrder | undefined,
@@ -67,7 +69,7 @@ Page({
     this.inspectionPageEpoch++;
     this.inspectionLoadedScope = "";
     this.order = undefined;
-    this.setData({ dispatchLabel: "", dispatchLinks: [], canReadClaimMaterials: false });
+    this.setData({ dispatchLabel: "", dispatchLinks: [], canReadClaimMaterials: false, carrierOrder: null });
     this.setData({ sourceAvailable: false, sourceText: "", sourceIntent: "", sourceBusy: false });
     this.selectComponent?.("#ai-entry-actions")?.withdraw?.();
     clearInspectionTaskPage(this);
@@ -101,6 +103,7 @@ Page({
   },
   onHide() {
     this.inspectionPageShown = false; this.inspectionPageEpoch++;
+    this.setData({ carrierOrder: null });
     if (this.dispatchOrigin) this.clearInspectionReadContext();
     this.selectComponent?.("#ai-entry-actions")?.withdraw?.();
     this.setData({ aiEntryActionsAvailable: false, aiEntryActionsContext: "", aiInspectionTaskChoosing: false });
@@ -120,7 +123,9 @@ Page({
     void loadSubscription(true).catch(() => undefined); void this.load();
   },
   onPullDownRefresh() { this.load().finally(() => wx.stopPullDownRefresh()); },
+  onCarrierReload() { void this.load(); },
   async load() {
+    this.setData({ carrierOrder: null });
     this.setData({ sourceAvailable: false, sourceText: "", sourceIntent: "", sourceBusy: false });
     if (!this.data.id) { this.setData({ view: blockedState("缺少订单编号", "请从订单列表重新进入") }); return; }
     let work: InspectionPageWorkContext;
@@ -215,6 +220,7 @@ Page({
       const deliveryPhonePlain = delivery?.phone ?? "";
       this.setData({
         aiEntryActionsAvailable: true,
+        carrierOrder: carrierOrderSnapshot(order),
         dispatchLinks: target ? [] : dispatchOrderSites(order),
         dispatchLabel: target && stop ? "返回第 " + target.stop + " 站核对" + (stop.source.direction === "outbound" ? "送出" : "回收") + "清单" : "",
         cancellation: order.status === "cancelled" ? [order.cancellationReason || "已取消", order.cancelledAt && formatBusinessDateTime(order.cancelledAt, timeZone)].filter(Boolean).join(" · ") : "",

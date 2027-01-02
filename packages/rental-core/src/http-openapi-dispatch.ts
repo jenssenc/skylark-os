@@ -1,6 +1,7 @@
 /** 运输来源、核定人员与运力沿原 Guard 路径生成接口。原服务发生项和原运单各自保留身份。 */
 import { arrayOf, clientOperation, objectOf, ref, type ContractOperation, type SchemaObject } from "./http-openapi-contract";
 import { ASSET_PROFILE_ID_PATTERN, ASSET_PROFILE_OPERATION_PATTERN } from "./asset-operating-profile";
+import { RENTAL_CARRIER_PARCEL_LIMIT } from "./carrier-parcel-contents";
 import { dispatchPermission } from "./http-dispatch-policy";
 import { DISPATCH_EXTERNAL_SCHEMAS, dispatchExternalCapability } from "./http-openapi-dispatch-external";
 import { DISPATCH_RELIEF_SCHEMAS } from "./http-openapi-dispatch-relief";
@@ -178,7 +179,11 @@ export const DISPATCH_SCHEMAS: Record<string, SchemaObject> = {
     local: obj({ locationId: id, mode: text, categoryCode: id, appointmentAt: time, hasDestination: bool,
       destinationKind: values("customer_address", "tenant_location") }, ["locationId", "mode", "categoryCode", "appointmentAt", "hasDestination"]),
     transfer: obj({ assetId: id, itemGroupId: id, fromLocationId: id, toLocationId: id, revision: positive }),
-    carrier: obj({ orderStatus: text, parcels: arrayOf(obj({ direction, carrierName: text, trackingNumber: text, eventIds: arrayOf(id) })) })
+    carrier: obj({ orderStatus: text, parcels: arrayOf(obj({ direction, carrierName: text, trackingNumber: text, eventIds: arrayOf(id),
+      contents: { ...obj({ eventId: id, items: list(obj({ allocationId: id, itemGroupId: id, assetId: nullable(id),
+        quantity: { type: "integer", minimum: 1, maximum: Number.MAX_SAFE_INTEGER } }), RENTAL_CARRIER_PARCEL_LIMIT, 1) }),
+        description: "获权点查中已核发运或交寄收据的原包裹。缺失时待核，不能视作空包裹。" }
+    }, ["direction", "carrierName", "trackingNumber", "eventIds"])) })
   }, Object.keys(origin)),
   DispatchSchedulingCheck: obj({ status: { ...values("review_required", "blocked", "unverified"),
     description: "review_required 须沿原对象正式准备或核定，blocked 为当前限制，unverified 为依据待核。" }, reasons: arrayOf(text) }),

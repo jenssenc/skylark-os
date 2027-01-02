@@ -1,6 +1,8 @@
 import type { RentalInspectionTemplate, RentalOrder } from "@rental-os/shared";
 import { createInspection, getOrder, getOrderFunding, handover, listInspectionTemplates, operationLock } from "../../api/orders";
 import { listItemGroups } from "../../api/context";
+import { carrierInstant } from "../../api/carrier-shipment";
+import { serverNow } from "../../core/clock";
 import { loadContext, terms } from "../../core/context";
 import { describeError } from "../../core/errors";
 import { inspectionResults, inspectionRows, type InspectionFieldRow } from "../../core/inspection-form";
@@ -52,7 +54,8 @@ function inspectionReadBlock(): ViewState | null {
 
 Page({
   behaviors: [themeBehavior],
-  data: { ...emptyInspectionHandover(), aiInspectionRecording: false, aiInspectionMediaBusy: false, aiInspectionMediaReady: false, aiInspectionCanUpload: false, aiInspectionCanSaveDraft: false, aiInspectionCanRecoverMedia: false, aiInspectionCanVerifyUpload: false, aiInspectionMediaMessage: '', aiInspectionTaskVisible: false, aiInspectionTaskLoading: false, aiInspectionTaskMessage: "", aiInspectionVisible: false, aiInspectionHistoryLoading: false, aiInspectionHistoryMessage: "", view: loadingState() as ViewState, id: "", orderNo: "", customer: "", phone: "", period: "", location: "", itemLabel: "物品", pickupLabel: "领取", groups: [] as DeviceGroup[], sharedFields: [] as InspectionFieldRow[], hasBulk: false, gates: [] as GateItem[], templateName: "", noTemplate: false, hasDeliveryAddress: false, deliveryLabel: "配送", deliveryRecipient: "", deliveryPhone: "", deliveryAddressText: "", busy: false, uploading: false, signatureWidth: 320, signatureHeight: 150, signatureDrawn: false, signatureFileAssetId: "", error: "" },
+  // 原签收时间随本次原单与表单失效，不能从运单发出时间或设备当前时间补填。
+  data: { carrierShipping: false, carrierActualAt: "", ...emptyInspectionHandover(), aiInspectionRecording: false, aiInspectionMediaBusy: false, aiInspectionMediaReady: false, aiInspectionCanUpload: false, aiInspectionCanSaveDraft: false, aiInspectionCanRecoverMedia: false, aiInspectionCanVerifyUpload: false, aiInspectionMediaMessage: '', aiInspectionTaskVisible: false, aiInspectionTaskLoading: false, aiInspectionTaskMessage: "", aiInspectionVisible: false, aiInspectionHistoryLoading: false, aiInspectionHistoryMessage: "", view: loadingState() as ViewState, id: "", orderNo: "", customer: "", phone: "", period: "", location: "", itemLabel: "物品", pickupLabel: "领取", groups: [] as DeviceGroup[], sharedFields: [] as InspectionFieldRow[], hasBulk: false, gates: [] as GateItem[], templateName: "", noTemplate: false, hasDeliveryAddress: false, deliveryLabel: "配送", deliveryRecipient: "", deliveryPhone: "", deliveryAddressText: "", busy: false, uploading: false, signatureWidth: 320, signatureHeight: 150, signatureDrawn: false, signatureFileAssetId: "", error: "" },
   order: undefined as RentalOrder | undefined,
   task: undefined as ReturnType<typeof dispatchTarget>,
   template: undefined as RentalInspectionTemplate | undefined,
@@ -72,7 +75,7 @@ Page({
     this.order = undefined; this.template = undefined; this.boolCodes = []; this.inspectionLoadedScope = '';
     this.signatureDrawing = false; this.signatureContext = undefined;
     clearInspectionPage(this); clearInspectionTaskPage(this);
-    this.setData({ orderNo: '', customer: '', phone: '', period: '', location: '', sharedFields: [], busy: false, uploading: false,
+    this.setData({ orderNo: '', customer: '', phone: '', period: '', location: '', sharedFields: [], busy: false, uploading: false, carrierShipping: false, carrierActualAt: '',
       signatureDrawn: false, signatureFileAssetId: '', templateName: '', noTemplate: true, error: '', aiInspectionRecording: false, aiInspectionMediaBusy: false, aiInspectionMediaReady: false, aiInspectionCanUpload: false, aiInspectionCanSaveDraft: false, aiInspectionCanRecoverMedia: false, aiInspectionCanVerifyUpload: false, aiInspectionMediaMessage: '', groups: [], gates: [], hasDeliveryAddress: false, deliveryRecipient: '', deliveryPhone: '', deliveryAddressText: '' });
   },
   observeInspectionAccess() {
@@ -132,6 +135,7 @@ Page({
     finally { if (work.current()) { this.setData({ uploading: false }); showInspectionHandover(this, session); } }
   },
   onHide() { this.inspectionPageShown = false; this.inspectionPageEpoch++; this.inspectionUploadAbort?.(); this.inspectionUploadAbort = undefined;
+    this.setData({ carrierActualAt: "" });
     hideInspectionHumanForm(this);
     stopInspectionPageRecording(this, true); cancelInspectionPageUpload(this); hideInspectionPage(this); hideInspectionTaskPage(this); this.setData({ uploading: false, busy: false, aiInspectionRecording: false, aiInspectionMediaBusy: false }); },
   onUnload() { this.inspectionPageShown = false; this.clearInspectionContext(); this.inspectionContextUnsubscribe?.(); this.inspectionContextUnsubscribe = undefined; },
@@ -199,6 +203,7 @@ Page({
       const groups: DeviceGroup[] = rawDevices.map((device) => ({ allocationId: device.allocationId, itemGroupId: device.itemGroupId, title: device.title, identifier: device.identifier, imagePath: "", fields: boolRows.map((row) => ({ ...row })) }));
       // 配送/上门类订单带收货地址快照：派送前需要知道送到哪；取还与送车到点类为空，仍只按门店显示。
       const delivery = order.deliveryAddressSnapshot;
+      this.setData({ carrierShipping: order.fulfillmentMode === "carrier_shipping", carrierActualAt: "" });
       this.setData({ view: readyState(), orderNo: order.orderNo, customer: order.customerName, phone: maskPhone(order.contactPhone), period: formatBusinessRange(order.startAt, order.effectiveEndAt ?? order.endAt, timeZone), location: order.fulfillmentLocationName, hasDeliveryAddress: Boolean(delivery), deliveryLabel: terms().deliveryLabel ?? "配送", deliveryRecipient: delivery?.recipient ?? "", deliveryPhone: delivery?.phone || delivery?.phoneMasked || "", deliveryAddressText: delivery ? [delivery.province, delivery.city, delivery.district, delivery.detail].filter(Boolean).join(" ") : "", itemLabel: terms().itemLabel, pickupLabel: terms().pickupLabel, groups, sharedFields, hasBulk: boolRows.length > 0, gates: this.buildGates(order, funding), templateName: this.template?.name ?? "无需检查模板", noTemplate: !this.template, error: "" }, () => { if (work.current()) this.initSignatureCanvas(); });
       groups.forEach((group, index) => { const source = itemGroupCover(itemGroups.find((entry) => entry.id === group.itemGroupId)); if (source) void resolveImage(source).then((path) => { if (work.current() && path && this.data.id === order.id && this.data.groups[index]?.allocationId === group.allocationId) this.setData({ [`groups[${index}].imagePath`]: path }); }); });
     } catch (error) { if (work.current()) this.setData({ view: errorState(error) }); }
@@ -234,6 +239,10 @@ Page({
     return gates;
   },
   onFieldInput(event: WechatMiniprogram.Input) { if (!beginInspectionFormEdit(this)) return; const index = Number(event.currentTarget.dataset.index); this.setData({ [`sharedFields[${index}].value`]: String(event.detail.value ?? ""), error: "" }); },
+  onCarrierActualAt(event: WechatMiniprogram.Input) {
+    if (this.order?.fulfillmentMode !== "carrier_shipping" || !beginInspectionFormEdit(this)) return;
+    this.setData({ carrierActualAt: event.detail.value, error: "" });
+  },
   onFieldBool(event: WechatMiniprogram.SwitchChange) { if (!beginInspectionFormEdit(this)) return; const gi = Number(event.currentTarget.dataset.gi); const fi = Number(event.currentTarget.dataset.fi); this.setData({ [`groups[${gi}].fields[${fi}].checked`]: Boolean(event.detail.value), error: "" }); },
   onFieldSelect(event: WechatMiniprogram.PickerChange) { if (!beginInspectionFormEdit(this)) return; const index = Number(event.currentTarget.dataset.index); this.setData({ [`sharedFields[${index}].value`]: this.data.sharedFields[index]?.options[Number(event.detail.value)] ?? "", error: "" }); },
   onBulkPass() { if (!beginInspectionFormEdit(this)) return; const groups = this.data.groups.map((group) => ({ ...group, fields: group.fields.map((field) => ({ ...field, checked: true })) })); this.setData({ groups, error: "" }); },
@@ -249,7 +258,7 @@ Page({
     wx.chooseImage({ count: 5 - field.photos.length, sourceType: ['camera', 'album'], sizeType: ['compressed'], success: result => {
       if (!work.current() || this.data.sharedFields[index]?.code !== fieldCode) return;
       void this.uploadInspectionPhotos(index, result.tempFiles.map(file => ({ path: file.path, size: file.size })), work);
-    }, fail: () => { if (work.current()) this.setData({ error: '相机或相册不可用，可继续原人工检查' }); } });
+    }, fail: () => { if (work.current()) this.setData({ error: '拍照或相册不可用，可继续原人工检查' }); } });
   },
   async uploadInspectionPhotos(index: number, files: Array<{ path: string; size: number }>, original?: InspectionPageWorkContext) {
     let work: InspectionPageWorkContext;
@@ -358,8 +367,17 @@ Page({
     const template = this.template;
     const { results, error } = this.collectResults();
     if (error) { this.setData({ error }); return; }
+    let carrierActualAt: string | undefined;
+    if (this.order.fulfillmentMode === "carrier_shipping") {
+      try {
+        carrierActualAt = carrierInstant(this.data.carrierActualAt);
+        if (Date.parse(carrierActualAt) > serverNow()) throw new Error("客户实际签收时间不能晚于当前时刻");
+      } catch (caught) { this.setData({ error: describeError(caught).message }); return; }
+    }
     this.setData({ busy: true });
-    if (!await confirmDialog({ title: "确认交付", content: "提交后订单将进入使用中，请先与客户当面核对资源及检查结果。" })) { if (work.current()) this.setData({ busy: false }); return; }
+    if (!await confirmDialog({ title: "确认交付", content: carrierActualAt
+      ? "已按原凭据核对客户实际签收时间及全部物品、检查结果，确认后沿原签收依据开始计租。"
+      : "提交后订单将进入使用中，请先与客户当面核对资源及检查结果。" })) { if (work.current()) this.setData({ busy: false }); return; }
     if (!work.current()) return;
     const operation = template ? 'inspection' as const : 'pickup' as const;
     this.setData({ busy: true, error: "" });
@@ -378,8 +396,8 @@ Page({
       const handoverSignatureFileAssetId = await this.uploadSignature(key);
       if (!work.current()) return;
       session.markSubmitted(operation, template?.id); showInspectionHandover(this, session);
-      if (template) await createInspection(work.orderId, { templateId: template.id, results, handoverSignatureFileAssetId }, { idempotencyKey: key, operationToken: lockToken });
-      else await handover(work.orderId, "pickup", { idempotencyKey: key, operationToken: lockToken, handoverSignatureFileAssetId });
+      if (template) await createInspection(work.orderId, { templateId: template.id, results, handoverSignatureFileAssetId, ...(carrierActualAt ? { carrierActualAt } : {}) }, { idempotencyKey: key, operationToken: lockToken });
+      else await handover(work.orderId, "pickup", { idempotencyKey: key, operationToken: lockToken, handoverSignatureFileAssetId, ...(carrierActualAt ? { carrierActualAt } : {}) });
       if (!work.current()) return;
       this.setData({ busy: false });
       await this.onReadHandoverReceipt();

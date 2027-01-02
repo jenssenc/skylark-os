@@ -194,6 +194,7 @@ export const dispatchMessages: AdminMessages = {
   "已执行 / 原服务份数": "Completed / booked service units", "服务状态": "Service status", "服务时段": "Service window",
   "已选发生项": "Selected occurrence", "核对该发生项": "Check this occurrence", "返回原单约定": "Use order appointment",
   "关联事件": "Related events", "请选择原交接地点后排程": "Choose the original handover location to schedule.",
+  "该方向的原包裹清单待核，无法按当前分配确认寄送数量。": "The original parcel list for this leg is unverified. Current allocations cannot confirm the shipped quantities.",
   "本路线已含该订单": "Order already on route", "加入排程": "Add to route", "原单约定": "Order appointment",
   "{pieces} 件 · {grams} 克 · {volume} 立方厘米": "{pieces} pcs · {grams} g · {volume} cm³", "本次 {count} / 原分配 {total}": "This trip {count} / allocated {total}",
   "物品核对": "Check items", "原分配编号": "Allocation ID", "原订单行": "Order line", "型号与单件": "Model and unit",

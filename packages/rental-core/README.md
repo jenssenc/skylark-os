@@ -77,6 +77,8 @@ Rental Core 按租户与经营空间（`rental-workspace`）双层边界隔离�
 
 商户在[原订单](admin/orders/CarrierShipmentPanel.tsx)登记发运或交寄时，须核对本次整单分配、实物、数量和交接凭证。沿[包裹合同](src/carrier-parcel-contents.ts)确认的清单随里程碑成功收据冻结。签收、交寄和实收分别沿原时点办理，交寄须晚于签收。失联后用原操作号查询同一单的承运事件，空结果保持待核。旧事件缺少清单时不能从现有分配倒推。运输成本可引用同方向的[原包裹或验收清单](src/postgres-dispatch-carrier-cost-contents.ts)，未核到实物批次的金额保留待归集。
 
+运营和员工查看[承运调度来源](src/transport-dispatch-application.ts)时须同时拥有调度、原订单和取还两地的读权。每个方向只提供已核实发运或交寄原件中的分配编号、型号、单件编号和数量。缺少清单时仍可核对已经发生的里程碑。员工经[原订单检查](clients/staff/orders.ts)办理签收和仓库验收，商户手工登记运单的权限不随派单下放。
+
 从[调度来源](admin/dispatch/DispatchSources.tsx)选择原订单和方向。未领取的送货单可按原服务发生项更正地址或预约。已领取的普通本地订单仍有余件、又没有单列配送服务时，可单独提交带时区的回收时刻 `collectionAt`。更正保留原租期、收费、押金、历史路线和已经验收的数量。前批待审逾期费须能核回原检查或分批归还收据及实物处置，仍由原费用审核处理。
 
 [准备与确认](src/transport-dispatch-appointment-application.ts)各有独立操作号。准备只读当前分配、在途安排和营业条件。确认须提供客户明确同意的依据，并在原事务核对订单版本、准备摘要和有效期。确认后另行排车。人员接收、仓库接收和检查后恢复可租分别按[原交接](src/postgres-dispatch-handover.ts)办理。失联时由[原操作入口](clients/staff/dispatch.ts)带回同一订单、阶段和操作号。客户可在[本人进度](clients/dispatch.ts)核对当前预约或按生效更正号回看当次约定。
