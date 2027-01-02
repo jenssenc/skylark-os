@@ -2,6 +2,7 @@
 import { useLocale } from "@rental-os/platform-admin/locale";
 import { Alert, ListSection, RecordDetailStack, RecordDisclosure, RecordFacts } from "@rental-os/platform-admin/ui";
 import type { RentalCycleAgreement, RentalCycleProgress } from "@rental-os/rental-core";
+import { cycleUnassignedUsage, cycleUsageStatus } from "@rental-os/rental-core/clients/staff";
 import { SERVICE_EXECUTION_STATUS_LABELS } from "./orderDetailPresentation";
 import { OrderMoney } from "./OrderDetailSummary";
 import { cycleTime } from "./CyclePlan";
@@ -46,7 +47,8 @@ export function CycleFulfillment({ view, progress, financial }: Props) {
           { key: "security", label: t("押金或预授权待处理"), value: pending(checks?.securityPending) },
           { key: "unbilled", label: t("已进入但未出账的期次"), value: unbilled == null ? missing : unbilled.length ? unbilled.join("、") : t("无"), wide: true }
         ] : []),
-        { key: "usage", label: t("用量依据"), value: t(usageLabels[checks?.usage ?? usage?.state ?? "incomplete"] ?? "待核实") }
+        { key: "usage", label: t("用量依据"), value: checks?.usage && checks.usage !== usage?.state
+          ? t(usageLabels[checks.usage] ?? "待核实") : cycleUsageStatus(usage, locale === "en-US") }
       ]} />
       {progress.orderRenewalPending && <Alert type="warning" title={t("原订单有待核续租，请先查原申请。认定生效前仍按原租期办理。")} />}
       {early === null && <Alert type="warning" title={t("提前归还费用依据不完整，请核对原单。")}/>}
@@ -120,7 +122,7 @@ export function CycleFulfillment({ view, progress, financial }: Props) {
       </RecordDisclosure>)}
       {!!usage?.intervals.length && <RecordDisclosure title={t("原检查读数")}>
         <RecordFacts items={usage.intervals.map((row, i) => ({ key: String(i), wide: true,
-          label: [row.sequence == null ? t("账期归属待核") : period(row.sequence), range(row.startAt, row.endAt)].join(" · "),
+          label: [row.sequence == null ? cycleUnassignedUsage(row.unassignedReason, locale === "en-US") : period(row.sequence), range(row.startAt, row.endAt)].join(" · "),
           value: [row.orderLineId, row.itemGroupId, row.fieldCode, row.baseline + " → " + row.current,
             t("用量") + " " + row.delta + " " + row.unit, row.corrected && t("已更正")].filter(Boolean).join(" · ") }))} />
       </RecordDisclosure>}

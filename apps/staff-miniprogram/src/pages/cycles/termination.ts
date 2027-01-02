@@ -1,6 +1,6 @@
 /** 终止通知和原交回复核的受权投影。金额沿原单来源，缺失字段保留待核。 */
 import type { RentalCycleAgreement, RentalCycleTerminationReview } from "@rental-os/rental-core/clients/staff";
-import { cycleCashLabel } from "@rental-os/rental-core/clients/staff";
+import { cycleCashLabel, cycleUnassignedUsage, cycleUsageStatus } from "@rental-os/rental-core/clients/staff";
 import { orderStatusLabel } from "../../core/labels";
 import { accountingMoney, accountingTime } from "../asset-ledger/accounting-record";
 
@@ -55,10 +55,10 @@ export function presentTerminationReview(view: RentalCycleAgreement, review: Ren
     ...handovers.returns.map(row => "归还 · 原行 " + row.orderLineId + " · 型号 " + (row.itemGroupId ?? "待核实") + " · " + row.quantity + " 件 · " + at(row.returnedAt)),
     ...handovers.warehouseReceipts.map(row => "仓库实收 · 型号 " + row.itemGroupId + " · " + row.quantity + " 件 · " + at(row.receivedAt))].join("\n") });
   sections.push({ key: "usage", title: "原单使用量", text: !review.usage ? "使用量依据待核实。"
-    : [review.usage.state === "recorded" ? "已提供原读数" : review.usage.state === "not_applicable" ? "原用量不适用" : "原读数不完整，待核实",
+    : [cycleUsageStatus(review.usage),
       ...review.usage.intervals.map(row => ["原行 " + row.orderLineId + " · 型号 " + row.itemGroupId + " · " + row.fieldCode,
         at(row.startAt) + " 至 " + at(row.endAt), row.baseline + " → " + row.current + " · 原用量 " + row.delta + " " + row.unit,
-        row.sequence == null ? "跨期或归属期次待核实" : "原期次 " + row.sequence,
+        row.sequence == null ? cycleUnassignedUsage(row.unassignedReason) : "原期次 " + row.sequence,
         row.corrected ? "已核原修正" : "原检查读数"].join("\n"))].join("\n") });
   sections.push({ key: "periods", title: "原账期与终止影响", text: review.periods.length ? review.periods.map(row => [
     "期次 " + row.sequence, at(row.startAt) + " 至 " + at(row.endAt),

@@ -4,7 +4,7 @@ import { readRentalCategoryCode, rentalCategoryStorageCode } from "./category-id
 import { BadRequestException, ConflictException, ForbiddenException, NotFoundException, ServiceUnavailableException } from "@nestjs/common";
 import { createHash, randomUUID } from "node:crypto";
 import { lockRentalBusinessTenant, assertRentalBusinessOrderAccessAfterLock } from "./postgres-business-fence";
-import { usageDelta } from "./usage-reading";
+import { usageDelta, verifiedUsageDelta } from "./usage-reading";
 import { isDeepStrictEqual } from "node:util";
 import type { Prisma, $Enums } from "@prisma/client";
 import { Decimal, sqltag as sql, join, empty, objectEnumValues, PrismaClientKnownRequestError } from "@prisma/client/runtime/library";
@@ -4016,7 +4016,9 @@ export class RentalCoreFactRepository<TTransaction extends RentalCoreFactTransac
       results,
       baselineInspectionId: meta?.baselineInspectionId,
       comparisons: meta?.comparisons,
-      usageReadings: meta?.usageReadings,
+      usageReadings: meta?.usageReadings?.map(reading => reading.delta === undefined ? reading : {
+        ...reading, delta: verifiedUsageDelta(reading.current, reading.baseline, reading.delta)
+      }),
       usageCorrections: meta?.usageCorrections,
       returnedItems: meta?.returnedItems,
       exceptions: (row.exceptions ?? []) as RentalInspectionRecord["exceptions"],

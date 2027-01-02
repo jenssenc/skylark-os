@@ -293,11 +293,12 @@ export interface RentalCycleProgress {
   pickupResumedAt?:string[];
   /** 原服务逐次列出，不按账期复制，不从预定时段推断已完成。 */
   originalServices?: RentalOriginalServiceProgress;
-  /** 已核的原检查读数。仅在两个读数落在同一账期时标注该期；跨期绝不平均分摊。
-   * 缺读数、换件缺交接或修正依据不全时为 incomplete；读数本身不是一笔应收。 */
-  usage?: {state:"recorded"|"incomplete"|"not_applicable";
+  /** 原检查读数齐全与账期归属分别核定。旧客户端仍以 incomplete 保留待办。
+   * 仅同一期内的完整区间可标期次，跨期或约定期外用量不自动分摊或形成应收。 */
+  usage?: {state:"recorded"|"incomplete"|"not_applicable";readingsComplete?:boolean;
     intervals:Array<{orderLineId:string;itemGroupId:string;fieldCode:string;unit:string;
-      startAt:string;endAt:string;baseline:number;current:number;delta:number;corrected:boolean;sequence?:number}>};
+      startAt:string;endAt:string;baseline:number;current:number;delta:number;corrected:boolean;sequence?:number;
+      unassignedReason?:"before_term"|"after_term"|"term_boundary"|"cross_period"|"unverified"}>};
   periods:Array<{sequence:number; startAt:string; endAt:string; phase:"future"|"current"|"elapsed";
     /** 仅已生效的续约期关联原申请。金额只在原财务范围显示，指分期计划，不是应付或可退金额。 */
     extensionId?:string;plannedAmount?:number;scheduledAmount?:number;

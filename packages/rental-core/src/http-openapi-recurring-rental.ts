@@ -72,7 +72,10 @@ const change={changeId:id,sequence:positive,appliedAt:at,type:values("partial_li
 const reading={orderLineId:id,itemGroupId:id,fieldCode:text,unit:text,startAt:at,endAt:at,
   baseline:unitValue,current:unitValue,delta:unitValue,corrected:bool};
 const progress=obj({effectiveStartAt:at,effectiveEndAt:at,orderRenewalPending:bool,pickupResumedAt:arrayOf(at),changesComplete:bool,originalServices:ref("RentalOriginalServiceProgress"),
-  usage:obj({state:values("recorded","incomplete","not_applicable"),intervals:arrayOf(obj({...reading,sequence},Object.keys(reading)))}),
+  usage:obj({state:values("recorded","incomplete","not_applicable"),
+    readingsComplete:{...bool,description:"原取还读数与修正证据是否齐全。已核读数仍可能尚未归入某一期。"},
+    intervals:arrayOf(obj({...reading,sequence,unassignedReason:values("before_term","after_term","term_boundary","cross_period","unverified")},
+      Object.keys(reading)))},["state","intervals"]),
   changes:arrayOf(obj({...change,amounts:obj({additional:amount,refund:amount,depositDelta:delta,preauthorizationDelta:delta}),
     exchangeAdjustment:{oneOf:[obj({status:values("awaiting_review","not_posted","unresolved")}),
       obj({status:values("posted"),rentalDelta:delta,serviceDelta:delta,totalDelta:delta,recordedAt:at})]},

@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import { useLocale } from "@rental-os/platform-admin/locale";
 import { ActionButton, Alert, Checkbox, ListSection, RecordDetailStack, RecordDisclosure, RecordFacts } from "@rental-os/platform-admin/ui";
 import type { RentalCycleAgreement, RentalCycleReceipt, RentalCycleTerminationReview } from "@rental-os/rental-core";
-import { cycleCashLabel } from "@rental-os/rental-core/clients/staff";
+import { cycleCashLabel, cycleUnassignedUsage, cycleUsageStatus } from "@rental-os/rental-core/clients/staff";
 import { cycleTime } from "./CyclePlan";
 import { OrderMoney } from "./OrderDetailSummary";
 import type { useCycleOperation } from "./useCycleOperation";
@@ -123,7 +123,7 @@ export function CycleTermination({ view, operation, current, disabled, onComplet
 }
 
 function TerminationFacts({ review, at }: { review: RentalCycleTerminationReview; at(value: string | null | undefined): string }) {
-  const { t } = useLocale();
+  const { t, locale } = useLocale();
   const financial = review.financial, closeout = financial?.settlement.closeout, checks = closeout?.checks, debt = financial?.enterpriseDebt;
   const money = (value: number | null | undefined) => value == null || !Number.isFinite(value)
     ? t("待核实") : <OrderMoney value={value} currency={review.currency} />;
@@ -149,11 +149,11 @@ function TerminationFacts({ review, at }: { review: RentalCycleTerminationReview
       ...(review.handovers.consumptions ?? []).map((row, index) => ({ key: "c" + index, label: t("已耗用"), value: [row.orderLineId, row.itemGroupId, row.quantity].join(" · "), wide: true }))
     ]} /></RecordDisclosure>
     <RecordDisclosure title={t("用量依据")}>
-      <p>{t(review.usage?.state === "recorded" ? "已有读数" : review.usage?.state === "not_applicable" ? "不适用" : "读数或所属账期待核")}</p>
+      <p>{cycleUsageStatus(review.usage, locale === "en-US")}</p>
       <RecordFacts items={(review.usage?.intervals ?? []).map((row, index) => ({ key: String(index), wide: true,
         label: [row.orderLineId, row.fieldCode, row.unit].join(" · "),
         value: [at(row.startAt) + " — " + at(row.endAt), row.baseline + " → " + row.current, t("用量") + " " + row.delta,
-          row.sequence == null ? t("账期归属待核") : t("期次") + " " + row.sequence].join(" · ") }))} />
+          row.sequence == null ? cycleUnassignedUsage(row.unassignedReason, locale === "en-US") : t("期次") + " " + row.sequence].join(" · ") }))} />
     </RecordDisclosure>
     <RecordDisclosure title={t("终止时的原账期")}><RecordFacts items={review.periods.map(row => ({ key: String(row.sequence), wide: true,
       label: t("期次") + " " + row.sequence,

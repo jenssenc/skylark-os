@@ -1,5 +1,5 @@
 /** 官网与小程序只使用当前可见的周期原件。交回与入库分别展示，不用履约状态推算收款或释放占用。 */
-import type { RentalCycleAgreement } from "../src/recurring-rental";
+import type { RentalCycleAgreement, RentalCycleProgress } from "../src/recurring-rental";
 import { cycleRescheduleProposalId, cycleRescheduleTerm } from "./cycle-reschedule";
 
 /** 这里只决定是否显示试算入口。正式报价、资格、授权窗与库存仍由原交易复核。 */
@@ -25,6 +25,26 @@ export function cycleRenewalEnd(view?: RentalCycleAgreement) {
     else if (row.status !== "cancelled" && row.status !== "expired") return;
   }
   return progress.effectiveEndAt === end && Date.parse(end) > Date.parse(view.observedAt) ? end : undefined;
+}
+
+type Usage = NonNullable<RentalCycleProgress["usage"]>;
+
+/** 旧回执只提供合并状态，不从部分明细推断其余读数齐全。 */
+export function cycleUsageStatus(usage: Usage | undefined, en = false) {
+  if (usage?.state === "not_applicable") return en ? "Not applicable" : "不适用";
+  if (usage?.state === "recorded") return en ? "Readings recorded" : "已有读数";
+  if (usage?.readingsComplete === true) return en ? "Readings complete. Verify the billing period." : "读数齐全，账期归属待核";
+  return en ? "Verify the readings and billing period" : "读数或账期归属待核实";
+}
+
+export function cycleUnassignedUsage(reason: Usage["intervals"][number]["unassignedReason"], en = false) {
+  switch (reason) {
+    case "before_term": return en ? "Before the first period. Unassigned." : "首期开始前，未分配到账期";
+    case "after_term": return en ? "After the last period. Unassigned." : "末期结束后，未分配到账期";
+    case "term_boundary": return en ? "Partly outside the rental term. Unassigned." : "部分用量在约定租期外，未分配到账期";
+    case "cross_period": return en ? "Spans billing periods. Usage has not been split." : "跨越多个账期，用量尚未拆分";
+    default: return en ? "Period unverified" : "账期归属待核";
+  }
 }
 
 type Section = { title: string; lines: string[] };
@@ -175,8 +195,8 @@ export function cycleFulfillment(view: RentalCycleAgreement, at: (time: string) 
           + (review.reduction == null ? missing : money(review.reduction)) : undefined)) ?? [missing]);
   }
   if (usage?.state !== "not_applicable") section(label("用量记录", "Usage readings"), [
-    ...(usage?.state === "recorded" ? [] : [label("读数或账期归属待核实", "Readings or period assignment need verification")]),
-    ...(usage?.intervals ?? []).map(r => line(r.sequence == null ? label("账期待核", "Period unverified") : period(r.sequence),
+    ...(usage?.state === "recorded" ? [] : [cycleUsageStatus(usage, en)]),
+    ...(usage?.intervals ?? []).map(r => line(r.sequence == null ? cycleUnassignedUsage(r.unassignedReason, en) : period(r.sequence),
       r.orderLineId, r.itemGroupId, r.fieldCode, at(r.startAt) + " – " + at(r.endAt), r.baseline + " → " + r.current,
       r.delta + " " + r.unit, r.corrected ? label("已更正", "Corrected") : undefined))
   ]);

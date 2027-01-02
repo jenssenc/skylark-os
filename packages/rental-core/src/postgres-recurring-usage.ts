@@ -4,7 +4,7 @@ import { sqltag as sql } from "@prisma/client/runtime/library";
 import { z } from "zod";
 import { readFrozenInspectionTemplates } from "./inspection-template-snapshot";
 import { matchesRentalCategoryCode, readRentalCategoryCode } from "./category-identity";
-import { optionalUsageReading, usageDelta } from "./usage-reading";
+import { optionalUsageReading, usageDelta, verifiedUsageDelta } from "./usage-reading";
 import type { RentalCycleProgress, RentalCyclePeriod } from "./recurring-rental";
 import type { WaitlistOrderProgress } from "./waitlist";
 import type { CycleScope, CycleTx } from "./postgres-recurring-source";
@@ -140,6 +140,19 @@ export async function cycleUsage(tx:CycleTx,{tenantId,workspaceId}:CycleScope,ro
   return measuredIntervals(records,templates,exchanged,facts,periods,evidenceComplete);
 }
 
+// 取还可早于约定或晚于到期。只沿连续的原计划判断，不把约定期外读数挪到相邻账期。
+function periodOfReading(periods:readonly RentalCyclePeriod[],start:number,end:number):
+  Pick<Usage["intervals"][number],"sequence"|"unassignedReason"> {
+  if (!periods.length || periods.some((p,i)=>!(Date.parse(p.startAt)<Date.parse(p.endAt))
+    || i>0 && Date.parse(periods[i-1].endAt)!==Date.parse(p.startAt))) return {unassignedReason:"unverified"};
+  const first=Date.parse(periods[0].startAt),last=Date.parse(periods[periods.length-1].endAt);
+  if (end<=first) return {unassignedReason:"before_term"};
+  if (start>=last) return {unassignedReason:"after_term"};
+  if (start<first || end>last) return {unassignedReason:"term_boundary"};
+  const period=periods.find(p=>Date.parse(p.startAt)<=start && Date.parse(p.endAt)>=end);
+  return period ? {sequence:period.sequence} : {unassignedReason:"cross_period"};
+}
+
 function measuredIntervals(records:Inspection[],templates:Templates,exchanged:ReadonlyMap<string,Replacement<Templates>>,
   facts:WaitlistOrderProgress,periods:readonly RentalCyclePeriod[],evidenceComplete:boolean):Usage {
   const intervals:Usage["intervals"]=[], cutoff=Date.parse(facts.observedAt);
@@ -174,18 +187,20 @@ function measuredIntervals(records:Inspection[],templates:Templates,exchanged:Re
     const startFields=fields(first,first.exchangeId),endFields=fields(end,first.exchangeId);
     if (!startFields.length || startFields.length!==endFields.length) complete=false;
     const startAt=first.at.toISOString(),endAt=end.at.toISOString();
-    const period=periods.find(p=>p.startAt<=startAt && p.endAt>=endAt);
-    if (!period) complete=false;
+    const assignment=periodOfReading(periods,first.at.getTime(),end.at.getTime());
     for (const {code,unit} of startFields) {
       // 归还已引用的领取读数不允许事后单改；不能接受归还后才形成的基线更正。
       const before=validReading(first,code,end.at.getTime());
       const after=outgoing && before ? exchangeReading(end,code,before.current,cutoff) : validReading(end,code,cutoff);
       if (!unit?.trim() || !endFields.some(f=>f.code===code && f.unit===unit) || !before || !after
-        || before.baseline!==undefined || before.delta!==undefined || after.baseline!==before.current || after.current<before.current
-        || after.delta===undefined || after.delta!==usageDelta(after.current,before.current)) {complete=false;continue;}
+        || before.baseline!==undefined || before.delta!==undefined || after.baseline!==before.current) {complete=false;continue;}
+      const delta=verifiedUsageDelta(after.current,before.current,after.delta);
+      if (delta===undefined) {complete=false;continue;}
       intervals.push({orderLineId,itemGroupId,fieldCode:code,unit,startAt,endAt,baseline:before.current,current:after.current,
-        delta:after.delta,corrected:before.corrected || after.corrected,...(period?{sequence:period.sequence}:{})});
+        delta,corrected:before.corrected || after.corrected,...assignment});
     }
   }
-  return {state:complete && intervals.length ? "recorded" : "incomplete",intervals};
+  const readingsComplete=complete && intervals.length>0;
+  return {state:readingsComplete && intervals.every(r=>r.sequence!==undefined) ? "recorded" : "incomplete",
+    readingsComplete,intervals};
 }
