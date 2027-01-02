@@ -773,6 +773,8 @@ export interface RentalCarrierShipmentEvent {
   evidenceFileAssetIds: string[];
   recordedBy: string;
   createdAt: string;
+  /** 原发运/交寄成功收据中的明确清单。旧件省略，签收与仓库实收沿各自原检查。 */
+  parcelContents?: import("./carrier-parcel-contents").RentalCarrierParcelSnapshot;
 }
 
 export interface CreateRentalCarrierShipmentEventRequest {
@@ -781,6 +783,8 @@ export interface CreateRentalCarrierShipmentEventRequest {
   carrierName: string;
   trackingNumber: string;
   evidenceFileAssetIds: string[];
+  /** 逐分配明确确认并核原订单版本，不能以当前分配补写旧里程碑。 */
+  contents?: import("./carrier-parcel-contents").RentalCarrierParcelRequest;
 }
 /**
  * Rental Core 履约地点类型的唯一取值来源。

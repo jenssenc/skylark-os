@@ -1,5 +1,7 @@
 /** 所选Rental的核心履约HTTP入口。原Guard/ALS形成可信身份，业务、事务和原收据由同一应用实例裁定。 */
 import { RENTAL_CARRIER_SHIPMENT_EVENT_TYPES } from "./contracts";
+import { rentalCarrierParcelRequest } from "./carrier-parcel-contents";
+import { assertCarrierParcelItems, freezeCarrierParcelContents, readCarrierParcelContents } from "./postgres-carrier-parcel-contents";
 import { feeReviewPricingBasis, originalPricingChanges } from "./postgres-order-pricing-source";
 import { prismaRuntime } from "@rental-os/platform-server/prisma-runtime";
 import type { SystemUserRow } from "@rental-os/platform-contracts";
@@ -372,7 +374,9 @@ export class RentalCoreController {
     const rows = await (tx ?? this.prisma).rentalCarrierShipmentEvent.findMany({
       where: { tenantId, workspaceId, orderId }, orderBy: [{ occurredAt: "asc" }, { createdAt: "asc" }, { id: "asc" }]
     });
-    return rows.map((row) => ({ ...row, evidenceFileAssetIds: carrierEvidenceIds(row.evidenceFileAssetIds) }));
+    const contents = await readCarrierParcelContents(tx ?? this.prisma, { tenantId, workspaceId }, rows);
+    return rows.map((row) => ({ ...row, evidenceFileAssetIds: carrierEvidenceIds(row.evidenceFileAssetIds),
+      ...(contents.has(row.id) && { parcelContents: contents.get(row.id)!.contents }) }));
   }
 
   private async recordCarrierSignedAtPickup(
@@ -390,6 +394,7 @@ export class RentalCoreController {
     if (error) throw new ConflictException(`${error}；该订单暂不自动起租，请人工核实承运轨迹和凭证`);
     const dispatched = events.find((row) => row.type === "outbound_dispatched");
     if (!dispatched || dispatched.evidenceFileAssetIds.length === 0) throw new ConflictException("缺少已核验的发出运单凭证，暂不自动起租");
+    if (dispatched.parcelContents) assertCarrierParcelItems(order, dispatched.parcelContents);
     return tx.rentalCarrierShipmentEvent.create({
       data: {
         tenantId: req.user.tenantId, workspaceId: this.service.resolveWorkspaceId(req.user.tenantId), orderId: order.id,
@@ -401,7 +406,8 @@ export class RentalCoreController {
   }
 
   @Get("orders/:id/carrier-shipment/events")
-  async listCarrierShipmentEvents(@Req() req: AuthenticatedRequest, @Param("id") id: string) {
+  async listCarrierShipmentEvents(@Req() req: AuthenticatedRequest, @Param("id") id: string,
+    @Query("operationId") operationId?: string) {
     const order = await this.service.getOrder(req.user.tenantId, id);
     if (order.fulfillmentMode !== "carrier_shipping") throw new ConflictException("该订单不是承运寄送订单");
     assertRentalClientOrderLocation(rentalClientLocationId(req), order);
@@ -409,7 +415,12 @@ export class RentalCoreController {
     const billingStage = shipmentBillingStage(events.map(event => ({
       ...event, hasEvidence: event.evidenceFileAssetIds.some(assetId => assetId.trim().length > 0)
     })), order.actualRentalStartAt);
-    return billingStage ? events.map(event => ({ ...event, billingStage })) : events;
+    if (operationId !== undefined && (typeof operationId !== "string" || !operationId.trim()))
+      throw new BadRequestException("请提供本次承运登记的原操作号");
+    const key = idempotencyKeyOf({ headers: { "idempotency-key": operationId } });
+    const expected = key ? createHash("sha256").update(id + ":" + key).digest("hex") : undefined;
+    const selected = expected ? events.filter(event => event.idempotencyKey === expected) : events;
+    return billingStage ? selected.map(event => ({ ...event, billingStage })) : selected;
   }
 
   @Post("orders/:id/carrier-shipment/events")
@@ -430,7 +441,14 @@ export class RentalCoreController {
     const trackingNumber = body.trackingNumber.trim();
     if (!carrierName || !trackingNumber) throw new BadRequestException("承运商和运单号不能为空");
     const evidenceFileAssetIds = await this.assertCarrierProofFiles(req, id, body.evidenceFileAssetIds, ["carrier-shipment-evidence"]);
-    const normalized = { ...body, carrierName, trackingNumber, evidenceFileAssetIds };
+    const contents = body.contents === undefined ? undefined : rentalCarrierParcelRequest.safeParse(body.contents);
+    if (contents && !contents.success) throw new BadRequestException("请逐项明确确认原分配、数量及订单版本");
+    if (contents?.success && (!/(?:Z|[+-]\d{2}:\d{2})$/u.test(body.occurredAt) || !Number.isFinite(Date.parse(body.occurredAt))))
+      throw new BadRequestException("确认包裹清单的发生时点须明确包含时区");
+    const normalized = contents?.success
+      ? { type: body.type, occurredAt: new Date(body.occurredAt).toISOString(), carrierName, trackingNumber,
+        evidenceFileAssetIds, contents: contents.data }
+      : { ...body, carrierName, trackingNumber, evidenceFileAssetIds };
     const eventIdempotencyKey = createHash("sha256").update(`${id}:${key}`).digest("hex");
     const result = await this.idempotent.execute({
       tenantId, action: "order.carrier-shipment-event", key,
@@ -447,17 +465,21 @@ export class RentalCoreController {
           occurredAt: normalized.occurredAt, events: events.map((row) => ({ type: row.type as RentalCarrierShipmentEventType, occurredAt: row.occurredAt }))
         });
         if (error) throw new ConflictException(`${error}；不自动改变计租或库存，请人工核对`);
-        return tx.rentalCarrierShipmentEvent.create({
+        const event = await tx.rentalCarrierShipmentEvent.create({
           data: {
             tenantId, workspaceId: this.service.resolveWorkspaceId(tenantId), orderId: id,
             type: normalized.type, occurredAt: new Date(normalized.occurredAt), carrierName, trackingNumber,
-            evidenceFileAssetIds, recordedBy: req.user.displayName, idempotencyKey: eventIdempotencyKey
+            evidenceFileAssetIds, recordedBy: req.user.displayName, idempotencyKey: eventIdempotencyKey,
+            ...(normalized.contents && { createdAt: new Date() })
           }
         });
+        if (!normalized.contents) return event;
+        const parcelContents = await freezeCarrierParcelContents(tx, { tenantId, workspaceId: event.workspaceId },
+          locked, event, normalized.contents);
+        return { ...event, parcelContents };
       },
-      replay: async () => (await this.prisma.rentalCarrierShipmentEvent.findFirst({
-        where: { tenantId, workspaceId: this.service.resolveWorkspaceId(tenantId), orderId: id, idempotencyKey: eventIdempotencyKey }
-      })) ?? undefined
+      replay: async () => (await this.carrierShipmentEvents(tenantId, id))
+        .find(event => event.idempotencyKey === eventIdempotencyKey)
     });
     return result;
   }
@@ -2976,6 +2998,8 @@ export class RentalCoreController {
           if (error) throw new ConflictException(`${error}；保持库存占用并转人工核实`);
           handoff = events.find(row => row.type === "customer_handoff");
           if (!handoff) throw new ConflictException("缺少客户交寄运单，不能登记仓库验收");
+          const parcel = events.find(row => row.type === "customer_handoff")?.parcelContents;
+          if (parcel) assertCarrierParcelItems(await this.service.lockOrderForUpdate(tenantId, id, tx), parcel);
         }
         const created = await this.service.createInspection(tenantId, id, submissionBody, req.user.displayName, charges ?? {}, tx);
         if (handoff && warehouseProof) {

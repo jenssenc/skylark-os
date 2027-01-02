@@ -1,10 +1,11 @@
-/** 承运成本只采用同运单原签收检查或仓库验收收据。未登记包裹清单的发运、交寄仍待核。
+/** 承运成本采用同运单已确认包裹清单、原签收检查或仓库验收收据。旧发运/交寄缺清单仍待核。
  * 原响应中的领取批次与实收处置逐分配关联，不用当前整单、计租终点或承运送达推算内容。 */
 import { sqltag as sql } from "@prisma/client/runtime/library";
 import { z } from "zod";
 import { assetProfileId as id } from "./asset-operating-profile";
 import { dispatchMetadata } from "./postgres-dispatch-source";
 import { requestFingerprint } from "./postgres-idempotency";
+import { readCarrierParcelContents } from "./postgres-carrier-parcel-contents";
 import { dispatchCostBasis, type DispatchCostBasis } from "./transport-dispatch-costs";
 import type { DispatchActor, DispatchTx } from "./transport-dispatch-access";
 
@@ -24,7 +25,22 @@ export async function readDispatchCarrierCostContents(tx: DispatchTx, actor: Dis
   source: DispatchCostBasis): Promise<DispatchCostBasis> {
   if (source.task.kind !== "carrier" || !source.task.contentsVersion) return source;
   const task = source.task;
-  // 两类手工里程碑没有内容清单。即使后来签收，也不能改写其原费用依据。
+  const event = await tx.rentalCarrierShipmentEvent.findFirst({ where: { tenantId: actor.tenantId,
+    workspaceId: actor.workspaceId, orderId: task.orderId, id: task.eventId } });
+  if (event && (event.type === "outbound_dispatched" || event.type === "customer_handoff")) {
+    const original = (await readCarrierParcelContents(tx, actor, [event])).get(event.id);
+    if (!original) return source;
+    const { contents, receiptId } = original;
+    if (contents.locationId !== source.locationId) return source;
+    const goods = contents.items.map(({ allocationId, ...item }) => ({ ...item, allocationId,
+      key: JSON.stringify([task.orderId, allocationId]), orderId: task.orderId, locationId: contents.locationId,
+      loadedAt: source.startedAt, unloadedAt: source.throughAt }));
+    const parcelManifest = { version: contents.version, direction: contents.direction,
+      eventId: event.id, receiptId, recordedAt: contents.recordedAt, hash: contents.hash };
+    const basis = { ...source, goods, parcelManifest, gaps: [] };
+    return dispatchCostBasis.parse({ ...basis, hash: requestFingerprint(basis) });
+  }
+  // 旧手工里程碑缺清单时保持原依据，即使后来签收也不能推写旧发运内容。
   // 无请求头、只带归还批次号的检查，事件保留批次键，收据保留原 fallbackKey；须由同一检查的处置共同证明。
   const rows = await tx.$queryRaw<Receipt[]>(sql`
     SELECT r.id AS "receiptId",r."requestHash",i.id AS "inspectionId",

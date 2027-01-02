@@ -841,7 +841,9 @@ export const RENTAL_HTTP_OPERATIONS: ContractOperation[] = [
   },
   {
     method: "get", path: "/api/rental/v1/orders/{id}/carrier-shipment/events", tag: "RentalCore", operationId: "listRentalCarrierShipmentEvents",
-    summary: "List carrier shipment milestones and their evidence for one carrier-shipping order", permissions: ["rental-os:order:view"], responseSchema: "RentalCarrierShipmentEventList"
+    summary: "List carrier milestones and original parcel contents; an operationId lookup is read-only and absence remains unknown", permissions: ["rental-os:order:view"], responseSchema: "RentalCarrierShipmentEventList",
+    parameters: [{ name: "operationId", in: "query", required: false, schema: { type: "string", minLength: 1, maxLength: 191 },
+      description: "按原登记操作号只读核对。空列表仅表示未核到原结果，不能据此换号或重发。" }]
   },
   {
     method: "post", path: "/api/rental/v1/orders/{id}/carrier-shipment/events", tag: "RentalCore", operationId: "createRentalCarrierShipmentEvent",

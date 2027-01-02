@@ -7,6 +7,7 @@ import { dispatchOperation } from "./transport-dispatch";
 import { ReceiptCostFields, nextReceiptCostStatus, receiptCostWriteCode, type ReceiptCostAction } from "./receipt-costs";
 import { WorkCostSourceLine, workCostSourceKey } from "./actual-cost-source";
 import { sumMoney } from "./money";
+import { RENTAL_CARRIER_PARCEL_VERSION } from "./carrier-parcel-contents";
 
 const revision = z.number().int().min(1).max(2_000_000_000);
 const instant = z.string().datetime({ offset: true });
@@ -28,9 +29,11 @@ const good = z.object({ key: text(1000), orderId: id.nullable(), orderLineId: id
   loadedAt: instant, unloadedAt: instant }).strict();
 const parcelContents = z.object({ version: z.literal(DISPATCH_CARRIER_CONTENTS_VERSION), direction: z.enum(["outbound", "collection"]),
   eventId: id, receiptId: id, inspectionId: id, inspectedAt: instant, complete: z.boolean() }).strict();
+const parcelManifest = z.object({ version: z.literal(RENTAL_CARRIER_PARCEL_VERSION), direction: z.enum(["outbound", "collection"]),
+  eventId: id, receiptId: id, recordedAt: instant, hash }).strict();
 export const dispatchCostBasis = z.object({ task: dispatchCostTask, hash, locationId: id, locationIds: z.array(id).min(1),
   startedAt: instant, throughAt: instant, goods: z.array(good), gaps: z.array(text(200)),
-  parcelContents: parcelContents.optional() }).strict().superRefine((value, ctx) => {
+  parcelContents: parcelContents.optional(), parcelManifest: parcelManifest.optional() }).strict().superRefine((value, ctx) => {
   const from = Date.parse(value.startedAt), until = Date.parse(value.throughAt);
   if (from > until || !value.locationIds.includes(value.locationId) || new Set(value.locationIds).size !== value.locationIds.length
     || new Set(value.goods.map(row => row.key)).size !== value.goods.length
@@ -38,7 +41,9 @@ export const dispatchCostBasis = z.object({ task: dispatchCostTask, hash, locati
       || Date.parse(row.unloadedAt) > until || Date.parse(row.loadedAt) > Date.parse(row.unloadedAt))
     || value.parcelContents && (value.task.kind !== "carrier" || value.task.contentsVersion !== value.parcelContents.version
       || value.task.eventId !== value.parcelContents.eventId || !value.goods.length
-      || value.parcelContents.complete && value.gaps.length > 0))
+      || value.parcelContents.complete && value.gaps.length > 0)
+    || value.parcelManifest && (value.task.kind !== "carrier" || !value.task.contentsVersion
+      || value.task.eventId !== value.parcelManifest.eventId || !value.goods.length || value.gaps.length > 0 || !!value.parcelContents))
     ctx.addIssue({ code: "custom", message: "运输实际区间、地点或分配原件不一致" });
 });
 export type DispatchCostBasis = z.infer<typeof dispatchCostBasis>;

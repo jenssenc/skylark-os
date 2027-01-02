@@ -1116,8 +1116,12 @@ function RentalOrderDetailContent() {
     disabled: !canReviewFees, onSave: values => decideFeeReview.mutateAsync(values) });
   const detail = order.isSuccess && !order.isPlaceholderData ? order.data : undefined;
   const isCarrierShipping = detail?.fulfillmentMode === "carrier_shipping";
-  const carrierSignedRecorded = carrierShipment.data?.some((event) => event.type === "customer_signed") ?? false;
-  const carrierHandoffRecorded = carrierShipment.data?.some((event) => event.type === "customer_handoff") ?? false;
+  // 承运单只在整单已核起租、尚未交寄时提供续租。旧凭证、失权或读取失败均不能沿用缓存。
+  const carrierRenting = carrierShipment.isSuccess && !carrierShipment.isPlaceholderData && carrierShipment.fetchStatus === "idle"
+    && carrierShipment.data.some(event => event.type === "customer_signed")
+    && carrierShipment.data.every(event => event.orderId === id && event.workspaceId === context.session.currentWorkspaceId
+      && event.tenantId === context.session.tenant?.tenantId && event.billingStage === "started"
+      && (event.type === "customer_signed" || event.type === "outbound_dispatched"));
   const exchangeableAllocations = (detail?.status === RentalCoreOrderStatus.Renting ? detail.allocations : []).filter((allocation) => {
     if (allocation.status !== "picked_up") return false;
     const line = detail?.lines.find((row) => row.id === allocation.orderLineId);
@@ -1344,7 +1348,7 @@ function RentalOrderDetailContent() {
         <CorePageActions slot="content:handover" />
         {canReturn && !isCarrierShipping && detail.status === RentalCoreOrderStatus.Renting && (detail.allocations.filter((allocation) => allocation.status === "picked_up").length > 1 || detail.allocations.some((allocation) => allocation.status === "picked_up" && allocation.quantity > 1)) && <Button disabled={inspectionPreparing || inspectionClosing || operationLock.isPending} onClick={() => setPartialReturnOpen(true)}>{t(detail.ruleSnapshot?.fulfillment?.returnInspectionRequired ? "部分归还检查" : "部分归还")}</Button>}
         <CorePageActions slot="content:settle" />
-        {canExtend && !extensionPending && [RentalCoreOrderStatus.ReadyForPickup, RentalCoreOrderStatus.Renting].includes(detail.status) && (!isCarrierShipping || (detail.status === RentalCoreOrderStatus.Renting && carrierSignedRecorded && !carrierHandoffRecorded)) && (
+        {canExtend && !extensionPending && [RentalCoreOrderStatus.ReadyForPickup, RentalCoreOrderStatus.Renting].includes(detail.status) && (!isCarrierShipping || (detail.status === RentalCoreOrderStatus.Renting && carrierRenting)) && (
           extensions.isError ? <Button loading={extensions.isFetching} onClick={() => void extensions.refetch()}>{t("刷新续租记录")}</Button>
           : pendingRequests.length ? <Button icon={<RetweetOutlined />} onClick={() => setDetailView({ id, tab: "records" })}>{t("核对待生效续租")}</Button>
           : <Button data-order-action="extend" icon={<RetweetOutlined />} disabled={!canStartExtension || order.isFetching} onClick={() => {

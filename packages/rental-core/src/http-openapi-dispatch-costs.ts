@@ -4,6 +4,7 @@ import { ASSET_PROFILE_ID_PATTERN, ASSET_PROFILE_OPERATION_PATTERN } from "./ass
 import { ACQUISITION_COST_VIEW } from "./acquisition-cost-basis";
 import { RENTAL_CURRENCY_CODES } from "./contracts";
 import { DISPATCH_COST_ACTIONS, DISPATCH_CARRIER_CONTENTS_VERSION } from "./transport-dispatch-costs";
+import { RENTAL_CARRIER_PARCEL_VERSION } from "./carrier-parcel-contents";
 
 const text: SchemaObject = { type: "string" }, id = { ...text, pattern: ASSET_PROFILE_ID_PATTERN };
 const uuid = { ...text, format: "uuid" }, time = { ...text, format: "date-time" };
@@ -41,7 +42,9 @@ export const DISPATCH_COST_SCHEMAS: Record<string, SchemaObject> = {
       locationId: id, assetId: nullable(id), quantity: revision, loadedAt: time, unloadedAt: time })), gaps: arrayOf(note(200)),
     parcelContents: { ...obj({ version: values(DISPATCH_CARRIER_CONTENTS_VERSION), direction: values("outbound", "collection"),
       eventId: id, receiptId: id, inspectionId: id, inspectedAt: time, complete: { type: "boolean" } }),
-      description: "只关联本运单、本方向原交接。部分实收或内容未核全保留可证数量，整份费用仍待归集；该依据不代表库存恢复。" }
+      description: "只关联本运单、本方向原交接。部分实收或内容未核全保留可证数量，整份费用仍待归集；该依据不代表库存恢复。" },
+    parcelManifest: { ...obj({ version: values(RENTAL_CARRIER_PARCEL_VERSION), direction: values("outbound", "collection"),
+      eventId: id, receiptId: id, recordedAt: time, hash }), description: "原发运或交寄明确确认的清单，只认原成功收据。签收、仓库实收、库存恢复各自核原件。" }
     }, ["task", "hash", "locationId", "locationIds", "startedAt", "throughAt", "goods", "gaps"]),
   DispatchCostFields: fields, DispatchCostRecord: record,
   DispatchCostCommand: { oneOf: [obj({ ...command, action: values("save", "correct"), fields }),

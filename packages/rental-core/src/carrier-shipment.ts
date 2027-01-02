@@ -211,6 +211,9 @@ export function carrierShipmentEventError(input: CarrierShipmentEventAttempt): s
   if (input.eventType === "customer_handoff") {
     if (input.orderStatus !== "renting") return "只有租赁中的订单可以登记客户交寄";
     if (duplicate("customer_handoff")) return "客户交寄只能登记一次";
+    // 与计租、仓库验收和结算共用同一时间窗，避免留下永远无法确认止租的交寄事件。
+    if (!carrierBillableWindow({ signedAt: signed.occurredAt, handoffAt: input.occurredAt }))
+      return "客户退回揽收时间必须晚于签收时间";
     return undefined;
   }
 

@@ -22,6 +22,7 @@ import { CYCLE_SCHEMAS } from "./http-openapi-recurring-rental";
 import { FORECAST_SCHEMAS } from "./http-openapi-forecast";
 import { PREVENTIVE_SCHEMAS } from "./http-openapi-preventive";
 import { DISPATCH_SCHEMAS } from "./http-openapi-dispatch";
+import { CARRIER_PARCEL_SCHEMAS } from "./http-openapi-carrier-parcel";
 import { INSPECTION_CLAIM_SCHEMAS } from "./http-openapi-inspection-claims";
 import { CLAIM_MATERIAL_SCHEMAS } from "./http-openapi-inspection-claim-materials";
 import { RENTAL_INSURANCE_SCHEMAS } from "./http-openapi-rental-insurance";
@@ -61,6 +62,7 @@ export const RENTAL_HTTP_COMPONENT_SCHEMAS: Record<string, SchemaObject> = {
   ...FORECAST_SCHEMAS,
   ...PREVENTIVE_SCHEMAS,
   ...DISPATCH_SCHEMAS,
+  ...CARRIER_PARCEL_SCHEMAS,
   ...INSPECTION_CLAIM_SCHEMAS,
   ...CLAIM_MATERIAL_SCHEMAS,
   ...RENTAL_INSURANCE_SCHEMAS,
@@ -1164,7 +1166,8 @@ export const RENTAL_HTTP_COMPONENT_SCHEMAS: Record<string, SchemaObject> = {
       occurredAt: { type: "string", format: "date-time" },
       carrierName: { type: "string", minLength: 1, maxLength: 120 },
       trackingNumber: { type: "string", minLength: 1, maxLength: 191 },
-      evidenceFileAssetIds: { type: "array", minItems: 1, uniqueItems: true, items: stringSchema }
+      evidenceFileAssetIds: { type: "array", minItems: 1, uniqueItems: true, items: stringSchema },
+      contents: ref("RentalCarrierParcelRequest")
     },
     ["type", "occurredAt", "carrierName", "trackingNumber", "evidenceFileAssetIds"],
     false
@@ -1175,7 +1178,8 @@ export const RENTAL_HTTP_COMPONENT_SCHEMAS: Record<string, SchemaObject> = {
       id: stringSchema, tenantId: stringSchema, workspaceId: stringSchema, orderId: stringSchema,
       type: { type: "string", enum: ["outbound_dispatched", "customer_signed", "customer_handoff", "warehouse_received"] },
       occurredAt: { type: "string", format: "date-time" }, carrierName: stringSchema, trackingNumber: stringSchema,
-      evidenceFileAssetIds: arrayOf(stringSchema), recordedBy: stringSchema, createdAt: { type: "string", format: "date-time" }
+      evidenceFileAssetIds: arrayOf(stringSchema), recordedBy: stringSchema, createdAt: { type: "string", format: "date-time" },
+      parcelContents: ref("RentalCarrierParcelSnapshot")
     },
     ["id", "tenantId", "workspaceId", "orderId", "type", "occurredAt", "carrierName", "trackingNumber", "evidenceFileAssetIds", "recordedBy", "createdAt"],
     false

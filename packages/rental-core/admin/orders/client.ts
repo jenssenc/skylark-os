@@ -137,14 +137,20 @@ orderPage: (params: RentalOrderListQuery = {}, options?: ReadOptions) => request
       `/rental/v1/orders/${encodeURIComponent(id)}/original-rent-attribution/cash`, readOptions(options)),
     orderAssetAccounting: (id: string, options?: ReadOptions) => request<AssetAccounting>(
       `/rental/v1/orders/${encodeURIComponent(id)}/original-rent-attribution/accounting?includeCash=true`, readOptions(options)),
-    carrierShipmentEvents: (id: string, options?: ReadOptions) => request<RentalCarrierShipmentEvent[]>(`/rental/v1/orders/${id}/carrier-shipment/events`, readOptions(options)),
+    carrierShipmentEvents: (id: string, options?: ReadOptions) => request<RentalCarrierShipmentEvent[]>(
+      `/rental/v1/orders/${encodeURIComponent(id)}/carrier-shipment/events`, readOptions(options)),
+    carrierShipmentEventOriginal: (id: string, operationId: string) => request<RentalCarrierShipmentEvent[]>(
+      `/rental/v1/orders/${encodeURIComponent(id)}/carrier-shipment/events`,
+      { params: { operationId }, retryAuthentication: false }),
     createCarrierShipmentEvent: (id: string, data: CreateRentalCarrierShipmentEventRequest, idempotencyKey: string) => request<RentalCarrierShipmentEvent>(
-    `/rental/v1/orders/${id}/carrier-shipment/events`, { method: "post", data, headers: { "Idempotency-Key": idempotencyKey } }
+    `/rental/v1/orders/${encodeURIComponent(id)}/carrier-shipment/events`,
+    { method: "post", data, retryAuthentication: false, headers: { "Idempotency-Key": idempotencyKey } }
   ),
     createCarrierEvidenceUploadSession: (id: string, data: { fileName: string; mimeType: string; sizeBytes: number; idempotencyKey: string }) =>
-    request<FileUploadSessionSummary>(`/files/rental-orders/${id}/carrier-evidence/upload-sessions`, { method: "post", data }),
+    request<FileUploadSessionSummary>(`/files/rental-orders/${id}/carrier-evidence/upload-sessions`, { method: "post", data, retryAuthentication: false }),
     completeCarrierEvidenceUpload: (id: string, sessionId: string) =>
-    request<{ id: string; mimeType: string }>(`/files/rental-orders/${id}/carrier-evidence/upload-sessions/${sessionId}/complete`, { method: "post", data: {} }),
+    request<{ id: string; mimeType: string }>(`/files/rental-orders/${id}/carrier-evidence/upload-sessions/${sessionId}/complete`,
+      { method: "post", data: {}, retryAuthentication: false }),
     carrierEvidenceDownloadUrl: (id: string, fileAssetId: string, options?: ReadOptions) => request<FileDownloadUrlSummary>(`/files/rental-orders/${id}/carrier-evidence/${fileAssetId}/download-url`, readOptions(options)),
     revealOrderDeliveryAddress: (id: string, options?: ReadOptions) => request<RentalDeliveryAddressSnapshot>(`/rental/v1/orders/${id}/delivery-address/reveal`, readOptions(options)),
     offlinePaymentProofs: (id: string, options?: ReadOptions) => request<FileAssetSummary[]>("/files", {

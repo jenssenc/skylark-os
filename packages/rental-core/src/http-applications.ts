@@ -21,7 +21,7 @@ import type { RentalExchangeInspectionMediaService } from "./postgres-exchange-i
 import type { RentalWorkspaceCapabilitiesHttpApplication, RentalStaffPaymentsHttpApplication } from "./http-service-ports";
 
 type PublicMethods<T> = Pick<T, keyof T>;
-export type RentalHttpDatabase = Pick<PrismaClient, "fileAsset" | "rentalCarrierShipmentEvent" | "$transaction"
+export type RentalHttpDatabase = Pick<PrismaClient, "fileAsset" | "rentalCarrierShipmentEvent" | "$transaction" | "$queryRaw"
   | "rentalOfflinePaymentRegistration" | "operationLog" | "rentalInspectionRecord" | "businessWorkspace">;
 
 export interface RentalHttpMembershipOptions {
