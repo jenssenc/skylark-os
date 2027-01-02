@@ -10,6 +10,7 @@ import { requestFingerprint } from "./postgres-idempotency";
 import { businessDateKey, businessInstantAt, isCalendarDateKey } from "./business-day";
 import { sumMoney } from "./money";
 import { accountingGapCodes, accountingRecordedGapCodes, firstAccountingGap } from "./asset-accounting-gaps";
+import { operatingCompensations, periodCompensations, visibleCompensationSnapshot } from "./asset-accounting-compensation-projection";
 
 type Sources = Awaited<ReturnType<typeof accountingSources>>;
 export interface PeriodEvent {
@@ -43,11 +44,15 @@ const snapshotOf = (snapshot: AssetPeriodSnapshot | undefined, visible: boolean)
 };
 
 /** 按当前可读的服务期核对最后已入账版本，资料完整性的变化独立于可办动作和金额分录数。 */
+const compensationBasis = (rows: AssetPeriodSnapshot["compensations"]) => (rows ?? [])
+  .map(({ sourceVersion: _source, caseSourceVersion: _case, ...row }) => row);
 export function periodAdjustmentPending(view: Pick<AssetPeriodView, "closed" | "adjusted" | "current" | "pendingAdjustment">,
   serviceGaps: readonly string[] = view.current.gaps) {
   const previous = view.adjusted ?? view.closed;
   return !!view.closed && !!previous && (view.pendingAdjustment.length > 0
-    || !isDeepStrictEqual([...previous.gaps].sort(), [...serviceGaps].sort()));
+    || !isDeepStrictEqual([...previous.gaps].sort(), [...serviceGaps].sort())
+    || view.current.compensations !== undefined
+      && !isDeepStrictEqual(compensationBasis(previous.compensations), compensationBasis(view.current.compensations)));
 }
 
 export function statement(scope: AccountingScope, facts: Sources, events: PeriodEvent[], month: string, observedAt: string,
@@ -116,10 +121,13 @@ export function projectStatement(scope: AccountingScope, facts: Sources, events:
         netReceived, outstanding: sale && netReceived !== null ? sumMoney([sale.amount, -netReceived]) : null };
     });
   const period = entries.filter(row => row.month === month);
-  const current = { version: revision, observedAt, entries: period, amounts: periodTotals(period, !!depreciation), gaps: [...gaps].sort() };
+  const compensations = operatingCompensations(facts.compensations, facts.partnerCosts?.responsibilities);
+  const currentCompensations = periodCompensations(compensations, month, timeZone, observedAt, "service");
+  const current: AssetPeriodSnapshot = { version: revision, observedAt, entries: period, amounts: periodTotals(period, !!depreciation),
+    gaps: [...gaps].sort(), ...(currentCompensations === undefined ? {} : { compensations: currentCompensations }) };
   const history = events.filter(row => row.input.month === month);
-  const closed = snapshotOf(history.find(row => row.input.action === "close")?.snapshot, access.depreciation);
-  const adjusted = snapshotOf(history.filter(row => row.input.action === "adjust").at(-1)?.snapshot, access.depreciation);
+  const closed = visibleCompensationSnapshot(snapshotOf(history.find(row => row.input.action === "close")?.snapshot, access.depreciation), compensations);
+  const adjusted = visibleCompensationSnapshot(snapshotOf(history.filter(row => row.input.action === "adjust").at(-1)?.snapshot, access.depreciation), compensations);
   const previous = adjusted ?? closed;
   const pendingAdjustment = previous ? periodDifference(previous.entries, current.entries) : [];
   const visibleServiceGaps = [...serviceGaps].sort();
@@ -160,13 +168,15 @@ export function projectStatement(scope: AccountingScope, facts: Sources, events:
     payback.firstCoveredAt = earlier.firstCoveredAt;
   }
   const recorded = entries.filter(row => row.recordedMonth === month);
+  const recordedCompensations = periodCompensations(compensations, month, timeZone, observedAt, "recorded");
   const previewToken = requestFingerprint({ scope, month, sourceGapBasis, currency, revision, policy, actions, day, access,
     sources: facts.revisions, entries, gaps: current.gaps, serviceGaps: visibleServiceGaps,
-    payback, pendingAdjustment, adjustmentPending, handovers, depreciation });
+    payback, pendingAdjustment, adjustmentPending, handovers, depreciation, compensations: currentCompensations, recordedCompensations });
   const view: AssetPeriodView = { target, label, itemGroupId, locationId, unit, quantity, currency, month, timeZone, startAt, endAt, observedAt, activatedAt,
     exitedAt: exitedAt && Date.parse(exitedAt) <= cutoff ? exitedAt : null, handovers,
     previewToken, revision, allowedActions: actions, canExport: access.exportable, policy, costs, payments, depreciation, payback,
-    closed, adjusted, current, adjustments, recorded, pendingAdjustment };
+    closed, adjusted, current, adjustments, recorded, pendingAdjustment,
+    ...(recordedCompensations === undefined ? {} : { recordedCompensations }) };
   return { view, adjustmentPending, serviceGaps: visibleServiceGaps };
 }
 

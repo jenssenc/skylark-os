@@ -7,6 +7,8 @@ import type { RentalReceiptCostRepository } from "./postgres-receipt-costs";
 import type { RentalWorkOrderCostRepository } from "./postgres-work-order-costs";
 import type { AssetPeriodCost, AssetPeriodEntry, AssetPeriodTarget } from "./asset-accounting-period";
 import type { AssetAccounting } from "./asset-accounting";
+import type { AssetCompensation } from "./asset-accounting-compensation";
+import { compensationGapSources } from "./asset-accounting-compensation-projection";
 import { RENTAL_CURRENCY_CODES } from "./contracts";
 import { costEntries, costKey, periodEntry, type Payment } from "./asset-accounting-ledger";
 import type { ConfirmedRentCash } from "./confirmed-rent-cash";
@@ -108,6 +110,8 @@ export async function accountingSources<Tx extends RentalCoreFactTransaction>(tx
   const gaps = new Set<string>(), entries: AssetPeriodEntry[] = [], revisions: string[] = [];
   const gapSources: AccountingGapSource[] = prepared ? [...prepared.gapSources] : [];
   const inheritedPayments: Payment[] = [];
+  const compensations: AssetCompensation[] = [];
+  let compensationReadable = true;
   const rentPeriods: Array<{ orderId: string; key: string; orderLineId: string; quoteLine: number; feeAmount: number;
     attributedAmount: number; confirmedAt: string; from: string; until: string; slices: AccountingServiceSlice[] }> = [];
   const soleRentQuotes = new Map<string, { quoteId: string; receiptAmount: number; refunded: number }>();
@@ -196,6 +200,8 @@ export async function accountingSources<Tx extends RentalCoreFactTransaction>(tx
     const issues = new Set<string>();
     const targetKey = single ? id : "lot:" + id;
     entries.push(...accountingOrderPortion(order, targetKey, issues, gapSources));
+    compensations.push(...(order.compensations.get(targetKey) ?? []), ...(order.compensations.get(null) ?? []));
+    if (order.projection.compensations === undefined && order.projection.fees.some(fee => fee.type === "damage")) compensationReadable = false;
     // 只有原收款域已核整单唯一租金行、且原行仅归一个目标时，整单税额才可能归到这份接收。
     const { funds } = order;
     if (order.withdrawals.size) rentWithdrawals.set(funds.orderId, order.withdrawals);
@@ -229,6 +235,9 @@ export async function accountingSources<Tx extends RentalCoreFactTransaction>(tx
   for (const [code, evidence] of pendingOrders) gapSources.push(accountingGapSource(code, evidence, zone));
   // 拆并结束的是父批区间。实际退出另核原库存流水、连续余量和两端地点，不能把最后一笔日期套给整批。
   const restructuredAt = exitedAt;
+  const compensationGaps = compensationGapSources(compensations, zone);
+  for (const source of compensationGaps) gaps.add(source.code);
+  gapSources.push(...compensationGaps);
   const exits = prepared ? prepared.exits : await readExitHandovers(tx, scope, observedAt);
   let remaining = quantity;
   const handovers = exits.map(({ exitId, revision, originalQuantity, quantity: count, remainingQuantity, handedOverAt, recordedAt, record, cash }) => {
@@ -258,6 +267,7 @@ export async function accountingSources<Tx extends RentalCoreFactTransaction>(tx
   revisions.push(...gapSources.map(source => source.revision), requestFingerprint(gapLifetime), requestFingerprint(locationsBySource));
   await reader?.current();
   return { currency, itemGroupId, locationId, label, owner, unit, quantity, activatedAt, exitedAt, entries, inheritedPayments, lotCostBasis,
+    compensations: compensationReadable ? compensations : null,
     rentPeriods, soleRentQuotes, rentWithdrawals, rentFeeLinkageComplete, workExpenseTax, partnerCosts: null as PartnerCostBasis | null,
     transportCosts: null as DispatchAccountingCost | null, conflictingLotSnapshots: prepared?.lot?.conflictingSnapshots,
     handovers, restructuredAt, gaps, gapSources, gapLifetime, revisions, costs, sourceLocations: locationsBySource };
@@ -407,6 +417,8 @@ export async function accountingSourcesByTarget<Tx extends RentalCoreFactTransac
           ...(sources.single ? [sources.single.profile.recordedAt] : []),
           ...facts.costs.map(row => row.recordedAt),
           ...facts.entries.map(row => row.recordedAt), ...facts.inheritedPayments.map(row => row.recordedAt),
+          ...(facts.compensations ?? []).flatMap(row => [row.recordedAt ?? "",
+            ...row.funds.flatMap(fund => [fund.recordedAt, ...(fund.linkRecordedAt ? [fund.linkRecordedAt] : [])])]),
           ...sources.exits.map(row => row.record.updatedAt),
           ...sources.orders.map(row => row.recordedAt),
           ...facts.gapSources.filter(row => row.evidence.length).map(row => row.recordedThrough === null

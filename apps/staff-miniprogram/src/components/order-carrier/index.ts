@@ -9,6 +9,7 @@ interface Runtime {
   epoch: number;
   visible: boolean;
   order: StaffCarrierOrder | null;
+  parcels: Progress["parcels"];
   offSession?: () => void;
   offContext?: () => void;
 }
@@ -16,14 +17,21 @@ const runtimes = new WeakMap<object, Runtime>();
 function runtime(owner: object): Runtime {
   let state = runtimes.get(owner);
   if (!state) {
-    state = { epoch: 0, visible: true, order: null };
+    state = { epoch: 0, visible: true, order: null, parcels: [] };
     runtimes.set(owner, state);
   }
   return state;
 }
 type Progress = Awaited<ReturnType<typeof readCarrierProgress>>;
-const empty = () => ({ loaded: false, busy: false, error: "", status: "", missingParcels: false,
-  rows: [] as Progress["rows"], parcels: [] as Progress["parcels"], gaps: [] as string[] });
+const PARCEL_PAGE_SIZE = 50;
+function parcelPage(parcel: Progress["parcels"][number], page = 1) {
+  const total = parcel.contents.length, pages = Math.max(1, Math.ceil(total / PARCEL_PAGE_SIZE));
+  const start = (page - 1) * PARCEL_PAGE_SIZE;
+  return { ...parcel, contents: parcel.contents.slice(start, start + PARCEL_PAGE_SIZE), total, page, pages,
+    first: total ? start + 1 : 0, last: Math.min(total, start + PARCEL_PAGE_SIZE) };
+}
+const empty = () => ({ loaded: false, busy: false, error: "", status: "", missingParcels: false, viewEpoch: 0,
+  rows: [] as Progress["rows"], parcels: [] as ReturnType<typeof parcelPage>[], gaps: [] as string[] });
 
 Component({
   options: { addGlobalClass: true },
@@ -55,7 +63,7 @@ Component({
   methods: {
     withdraw() {
       const state = runtime(this);
-      state.epoch++; state.order = null;
+      state.epoch++; state.order = null; state.parcels = [];
       this.setData(empty());
     },
     async openOrder() {
@@ -74,10 +82,29 @@ Component({
       this.setData({ busy: true });
       try {
         const progress = await readCarrierProgress(order);
-        if (current()) this.setData({ ...progress, loaded: true });
+        if (!current()) return;
+        // 完整原清单仅留本次组件内存，跨微信视图桥接时每个原包裹只送当前页。
+        const { parcels, ...summary } = progress;
+        state.parcels = parcels;
+        this.setData({ ...summary, parcels: parcels.map(parcel => parcelPage(parcel)), viewEpoch: epoch, loaded: true });
       } catch (error) {
         if (current()) this.setData({ error: describeError(error).message });
       } finally { if (current()) this.setData({ busy: false }); }
+    },
+    onParcelPage(event: WechatMiniprogram.TouchEvent) {
+      const state = runtimes.get(this);
+      if (!state || this.data.busy || Number(event.currentTarget.dataset.epoch) !== state.epoch) return;
+      if (!state.visible || !state.order || !canReadCarrierProgress(state.order)) {
+        this.withdraw();
+        this.setData({ error: "本人、权限或地点范围已改变，请重新读取原订单。" });
+        return;
+      }
+      const id = String(event.currentTarget.dataset.parcel ?? "");
+      const index = state.parcels.findIndex(parcel => parcel.id === id);
+      const parcel = state.parcels[index], page = Number(event.currentTarget.dataset.page);
+      if (!parcel || !Number.isSafeInteger(page) || page < 1
+        || page > Math.max(1, Math.ceil(parcel.contents.length / PARCEL_PAGE_SIZE))) return;
+      this.setData({ ["parcels[" + index + "]"]: parcelPage(parcel, page) });
     },
     onReload() { if (!this.data.busy) this.triggerEvent("reload"); }
   }

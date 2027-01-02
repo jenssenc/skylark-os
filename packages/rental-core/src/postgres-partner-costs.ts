@@ -13,6 +13,9 @@ import { requestFingerprint } from "./postgres-idempotency";
 import { partnerPaymentPosition } from "./partner-payments";
 import { pendingFixedCosts, pendingPartnerSources } from "./postgres-partner-settlement";
 import type { PartnerSettlementLine } from "./partner-assets";
+import type { AssetCompensationPartner } from "./asset-accounting-compensation";
+import { accountingPartnerCompensations } from "./postgres-asset-accounting-compensation-partner";
+import { compensationKey } from "./asset-accounting-compensation-projection";
 
 type Source = Awaited<ReturnType<typeof accountingSources>>;
 type History = Awaited<ReturnType<typeof partnerHistories>> extends Map<string, infer H> ? H : never;
@@ -22,6 +25,7 @@ export interface PartnerCostBasis {
   gaps: Array<{ month: string | null; throughMonth?: string; code: string; recordedAt: string | null }>;
   version: string;
   changedAt: string | null;
+  responsibilities?: Map<string, AssetCompensationPartner[]>;
 }
 
 function projectCosts(record: PartnerRecord, history: History, targets: Map<string, Source>, kind: "asset" | "lot",
@@ -164,6 +168,20 @@ export async function readPartnerCostsByTarget<Tx extends RentalCoreFactTransact
   });
   const histories = await partnerHistories(tx, actor, records);
   for (const record of records) projectCosts(record, histories.get(record.id)!, targets, kind, zone, cutoff, result);
+  const responsibilities = await accountingPartnerCompensations(tx, actor, records, histories, kind, targets, records.length !== agreementIds.length);
+  for (const [id, rows] of responsibilities) {
+    const basis = result.get(id);
+    if (!basis) continue;
+    basis.responsibilities = rows;
+    const losses = new Map((targets.get(id)!.compensations ?? []).map(row => [compensationKey(row), row]));
+    for (const [key, references] of rows) {
+      const loss = losses.get(key);
+      for (const reference of references) if (!reference.confirmed && !reference.gaps.includes("responsibility_superseded"))
+        basis.gaps.push({ code: "compensation_partner_unverified", month: loss?.incidentAt ? assetMonth(loss.incidentAt, zone) : null,
+          recordedAt: reference.recordedAt });
+    }
+    basis.version = requestFingerprint([basis.version, [...rows]]);
+  }
   restricted();
   actor.current();
   return result;

@@ -58,9 +58,12 @@ function inspectionReadBlock(): ViewState | null {
   return can("rental-os:order:return") ? null : blockedState("无归还权限", "请联系管理员授权");
 }
 
+const { fulfillmentPending, fulfillmentUnavailable, fulfillmentCanRead, fulfillmentMessage, signaturePending, signatureCanRecover, humanFormPreview } = emptyInspectionHandover();
+const { currency, feeRent, feeFinal, chargeLinesKnown, charges } = orderFees();
+
 Page({
   behaviors: [themeBehavior],
-  data: { carrierShipping: false, carrierProofOperation: "", carrierProofFile: "", carrierProofChanged: false, carrierProofMessage: "", ...emptyInspectionHandover(), ...orderFees(), aiInspectionRecording: false, aiInspectionMediaBusy: false, aiInspectionMediaReady: false, aiInspectionCanUpload: false, aiInspectionCanSaveDraft: false, aiInspectionCanRecoverMedia: false, aiInspectionCanVerifyUpload: false, aiInspectionMediaMessage: '', aiInspectionTaskVisible: false, aiInspectionTaskLoading: false, aiInspectionTaskMessage: "", aiInspectionVisible: false, aiInspectionHistoryLoading: false, aiInspectionHistoryMessage: "", view: loadingState() as ViewState, id: "", orderNo: "", customer: "", phone: "", period: "", itemLabel: "物品", pickupLabel: "领取", returnLabel: "归还", returnLocation: "", allocations: [] as ReturnAllocation[], sharedFields: [] as InspectionFieldRow[], hasBulk: false, templateName: "", noTemplate: false, dispatchBatch: false, busy: false, uploading: false, signatureWidth: 320, signatureHeight: 150, signatureDrawn: false, signatureFileAssetId: "", error: "" },
+  data: { carrierShipping: false, carrierProofOperation: "", carrierProofFile: "", carrierProofChanged: false, carrierProofMessage: "", fulfillmentPending, fulfillmentUnavailable, fulfillmentCanRead, fulfillmentMessage, signaturePending, signatureCanRecover, humanFormPreview, currency, feeRent, feeFinal, chargeLinesKnown, charges, aiInspectionRecording: false, aiInspectionMediaBusy: false, aiInspectionMediaReady: false, aiInspectionCanUpload: false, aiInspectionCanSaveDraft: false, aiInspectionCanRecoverMedia: false, aiInspectionCanVerifyUpload: false, aiInspectionMediaMessage: '', aiInspectionTaskVisible: false, aiInspectionTaskLoading: false, aiInspectionTaskMessage: "", aiInspectionVisible: false, aiInspectionHistoryLoading: false, aiInspectionHistoryMessage: "", view: loadingState() as ViewState, id: "", orderNo: "", customer: "", phone: "", period: "", itemLabel: "物品", pickupLabel: "领取", returnLabel: "归还", returnLocation: "", allocations: [] as ReturnAllocation[], sharedFields: [] as InspectionFieldRow[], hasBulk: false, templateName: "", noTemplate: false, dispatchBatch: false, busy: false, uploading: false, signatureWidth: 320, signatureHeight: 150, signatureDrawn: false, signatureFileAssetId: "", error: "" },
   order: undefined as RentalOrder | undefined,
   task: undefined as ReturnType<typeof dispatchTarget>,
   collected: undefined as Map<string, number> | undefined,
@@ -141,6 +144,7 @@ Page({
     finally { if (work.current()) { this.setData({ uploading: false }); showInspectionHandover(this, session); } }
   },
   onHide() { this.inspectionPageShown = false; this.inspectionPageEpoch++; this.inspectionUploadAbort?.(); this.inspectionUploadAbort = undefined;
+    this.setData({ carrierProofOperation: "", carrierProofFile: "", carrierProofChanged: false, carrierProofMessage: "" });
     hideInspectionHumanForm(this);
     stopInspectionPageRecording(this, true); cancelInspectionPageUpload(this); hideInspectionPage(this); hideInspectionTaskPage(this); this.setData({ uploading: false, busy: false, aiInspectionRecording: false, aiInspectionMediaBusy: false }); },
   onUnload() { this.inspectionPageShown = false; this.clearInspectionContext(); this.inspectionContextUnsubscribe?.(); this.inspectionContextUnsubscribe = undefined; },
@@ -162,6 +166,7 @@ Page({
     if (this.inspectionReadRequired) return;
     if (this.inspectionLoadedScope !== inspectionPageScopeKey()) this.clearInspectionContext();
     this.restoreHandover();
+    this.showCarrierProof();
     void this.selectComponent('#ai-inspection-assist')?.hostShow?.(); showInspectionTaskPage(this);
     if (!this.order) void this.load();
   },
@@ -254,6 +259,7 @@ Page({
     return { work, proof };
   },
   showCarrierProof() {
+    this.setData({ carrierProofOperation: "", carrierProofFile: "", carrierProofChanged: false });
     if (this.order?.fulfillmentMode !== "carrier_shipping") return;
     try {
       const { proof } = this.carrierProofContext(), source = proof.read();

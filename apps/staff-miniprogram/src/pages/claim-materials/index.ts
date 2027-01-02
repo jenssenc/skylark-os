@@ -15,10 +15,39 @@ import { canReadClaimMaterials, endMaterialUpload, finishMaterialUpload, handleM
 
 const labels = { attach: "补件", disclose: "向订单本人披露", withdraw: "停止本人查看" };
 const providers = ["employee", "customer", "third_party"] as const;
-const initial = () => ({ loading: true, busy: false, error: "", result: "", orderNo: "", revision: 0, canAttach: false, canDisclose: false,
+interface ClaimMaterialsData {
+  loading: boolean;
+  busy: boolean;
+  error: string;
+  result: string;
+  orderNo: string;
+  revision: number;
+  canAttach: boolean;
+  canDisclose: boolean;
+  attachmentStorageUnavailable: boolean;
+  cases: string[];
+  caseIndex: number;
+  sources: string[];
+  sourceIndex: number;
+  materials: { id: string; title: string; available: boolean; visible: boolean; hash: string; detail: string; history: string[] }[];
+  providerLabels: string[];
+  providerIndex: number;
+  reason: string;
+  retention: string;
+  date: string;
+  time: string;
+  zone: string;
+  preview: string;
+  image: string;
+  operation: string;
+  pending: string;
+  uploadKey: string;
+  uploaded: string;
+  uploadReady: boolean;
+}
+const initial = (): ClaimMaterialsData => ({ loading: true, busy: false, error: "", result: "", orderNo: "", revision: 0, canAttach: false, canDisclose: false,
   attachmentStorageUnavailable: false,
-  cases: [] as string[], caseIndex: -1, sources: [] as string[], sourceIndex: -1,
-  materials: [] as { id: string; title: string; available: boolean; visible: boolean; hash: string; detail: string; history: string[] }[],
+  cases: [], caseIndex: -1, sources: [], sourceIndex: -1, materials: [],
   providerLabels: ["员工", "客户提供", "第三方提供"], providerIndex: 0, reason: "", retention: "", date: "", time: "", zone: "",
   preview: "", image: "", operation: "", pending: "", uploadKey: "", uploaded: "", uploadReady: false });
 
@@ -50,8 +79,8 @@ Page({
     this.clearImage();
     const message = describeError(error).message;
     if (!this.current() || error instanceof ApiError && [401, 403, 404].includes(error.status)) {
-      this.view = undefined;
-      this.setData({ ...initial(), loading: false, error: message });
+      this.clear();
+      this.setData({ loading: false, error: message });
       return;
     }
     this.setData({ busy: false, loading: false, error: message, preview: "", image: "" });

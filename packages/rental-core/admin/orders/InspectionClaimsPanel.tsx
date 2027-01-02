@@ -11,7 +11,7 @@ import { InspectionClaimEditor, type ClaimEdit } from "./InspectionClaimEditor";
 import { InspectionClaimMaterials } from "./InspectionClaimMaterials";
 import { InspectionClaimFunds } from "./InspectionClaimFunds";
 import { InsuranceClaimCase } from "./InsuranceClaimCase";
-import { claimActions, gapNames, incidents } from "./claim-messages";
+import { claimActions, claimLiability as liability, claimResponses as responses, claimReview, gapNames, incidents } from "./claim-messages";
 import { OrderMoney } from "./OrderDetailSummary";
 
 function at(value: string) { return dayjs(value).format("YYYY-MM-DD HH:mm:ss Z"); }
@@ -45,9 +45,6 @@ function Loss({ item, view }: { item: InspectionClaimItem; view: InspectionClaim
   const { t } = useLocale();
   const missing = t("待核实");
   const money = (value: number | null) => value == null ? missing : <OrderMoney value={value} currency={view.currency} />;
-  const liability = { customer: "客户承担赔偿责任", normal_wear: "正常使用损耗", lessor: "出租方责任",
-    third_party: "第三方责任，非客户承担", undetermined: "责任未明，暂不收费" };
-  const responses = { confirmed: "已确认", disputed: "已申诉", pending: "待确认/申诉", not_required: "无需确认" };
   return <RecordDisclosure title={item.code + " · " + item.description}>
     <RecordFacts items={[
       { key: "ref", label: t("检查与原异常序号"), value: item.inspectionId + " / " + item.exceptionIndex },
@@ -62,7 +59,7 @@ function Loss({ item, view }: { item: InspectionClaimItem; view: InspectionClaim
       { key: "asset", label: t("实物"), value: item.assetId ?? missing },
       { key: "quantity", label: t("数量"), value: item.quantity ?? missing },
       { key: "incident", label: t("发生时间与依据"), value: [item.incidentAt && at(item.incidentAt), item.incidentBasis].filter(Boolean).join(" · ") || missing },
-      { key: "assessment", label: t("审核"), value: t(({ pending: "待审核", approved: "已通过", rejected: "已驳回" })[item.review]) },
+      { key: "assessment", label: t("审核"), value: t(claimReview[item.review]) },
       { key: "decision", label: t("赔偿责任认定"), value: item.liability ? t(liability[item.liability]) : missing },
       { key: "review", label: t("原裁定依据"), value: [item.reviewedAt && at(item.reviewedAt), item.reviewReason].filter(Boolean).join(" · ") || missing },
       { key: "suggested", label: t("建议费用"), value: money(item.proposed) },

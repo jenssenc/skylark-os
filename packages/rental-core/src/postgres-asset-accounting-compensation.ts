@@ -1,0 +1,281 @@
+/** 原订单核权后读取逐项赔偿。复用检查、分款及客户资金原件，缺少原能力时保持待核，不办理任何资金。 */
+import { ConflictException, ForbiddenException, NotFoundException, ServiceUnavailableException } from "@nestjs/common";
+import type { Prisma } from "@prisma/client";
+import { sqltag as sql } from "@prisma/client/runtime/library";
+import { getRequestLocationIds } from "@rental-os/platform-server/request-identity";
+import type { RentalApplication } from "./application";
+import type { RentalOrder } from "./contracts";
+import type { RentalCoreFactTransaction } from "./core-fact-storage";
+import type { AssetAccounting } from "./asset-accounting";
+import type { AssetCompensation, AssetCompensationFund } from "./asset-accounting-compensation";
+import type { OrderFundingCashSource } from "./confirmed-rent-cash";
+import { CLAIM_VIEW, type InspectionClaimItem } from "./inspection-claims";
+import { CLAIM_VERIFY } from "./insurance-claim";
+import { INSURANCE_VIEW } from "./rental-insurance";
+import { inspectionClaimBook } from "./postgres-inspection-claims";
+import { readInsuranceClaimCustomerFunds } from "./postgres-insurance-claim-funds";
+import { readClaimFundLedger } from "./postgres-insurance-claim-fund-links";
+import { requestFingerprint as hash } from "./postgres-idempotency";
+import type { AccountingRentBasis } from "./postgres-rent-cash-basis";
+import { getRentalHumanRequestIdentity } from "./server-fact-context";
+import { sumMoney } from "./money";
+import { insuranceAllocationOrigins, type InsuranceAllocationOrigin } from "./rental-insurance-subject-origins";
+
+type Funding = RentalApplication["foundation"]["funding"];
+type FundingFacts = Awaited<ReturnType<Funding["readOrderExplanationFacts"]>>;
+type CustomerEvent = Awaited<ReturnType<typeof readInsuranceClaimCustomerFunds>>["customer"]["events"][number];
+const sourceKey = (source: { inspectionId: string; exceptionIndex: number }) => JSON.stringify([source.inspectionId, source.exceptionIndex]);
+const invalid = () => new ConflictException("赔偿费用与原订单、检查或资金修订不一致");
+
+// 原宿主返回完整资金解释，旧参加者只承诺租金子集。只有完整原能力在场时才复用其押金和收退原件。
+function explanation(value: OrderFundingCashSource): FundingFacts | null {
+  const facts = value as Partial<FundingFacts>;
+  return facts.source === "persisted_original_funding_domain" && facts.coverage === "complete_within_200_row_caps"
+    && facts.consistency === "repeatable_read_snapshot_not_provider_refresh" && Array.isArray(facts.offlineRegistrations)
+    && facts.deposit && facts.preauthorization && facts.legacySecurity && facts.corporateAllocations === "not_cash_not_loaded"
+    && facts.settlementBalance === "not_computed" && facts.execution === "not_attempted" ? facts as FundingFacts : null;
+}
+
+function targetOf(item: InspectionClaimItem, bases: readonly AccountingRentBasis[],
+  origins: ReadonlyMap<string, InsuranceAllocationOrigin>, at: string | null): AssetCompensation["target"] {
+  if (item.gaps.includes("allocation_unknown") || !item.allocationId || item.quantity === null) return null;
+  if (item.assetId) return item.quantity === 1 ? { kind: "asset", id: item.assetId } : null;
+  const origin = origins.get(item.allocationId);
+  const candidates = new Set<string>();
+  const originTargets = new Set<string>();
+  for (const basis of bases) for (const share of basis.assets) {
+    if (!("lotId" in share)) continue;
+    for (const slice of share.slices) {
+      if (origin?.status === "available" && slice.allocationId === origin.pickup.sourceAllocationId) originTargets.add(share.lotId);
+      const direct = slice.allocationId === item.allocationId && slice.quantity === item.quantity;
+      // 原冻结整份领取只归一个批次时，已核拆行可沿原领取份额反查。多批共享同一领取仍不能猜损失份额。
+      const inherited = origin?.status === "available" && origin.quantity === item.quantity
+        && slice.allocationId === origin.pickup.sourceAllocationId && slice.quantity === origin.pickup.quantity;
+      if ((direct || inherited) && Date.parse(slice.pickedUpAt) <= Date.parse(item.discoveredAt)
+        && (!at || Date.parse(slice.pickedUpAt) <= Date.parse(at) && Date.parse(at) <= Date.parse(slice.returnedAt)))
+        candidates.add(share.lotId);
+    }
+  }
+  return candidates.size === 1 && originTargets.size <= 1 ? { kind: "lot", id: [...candidates][0] } : null;
+}
+
+function compensation(item: InspectionClaimItem, order: RentalOrder, bases: readonly AccountingRentBasis[],
+  origins: ReadonlyMap<string, InsuranceAllocationOrigin>,
+  book: Awaited<ReturnType<typeof inspectionClaimBook>>): AssetCompensation {
+  const group = item.caseId ? book.groups.get(item.caseId)?.target : undefined;
+  const gaps = new Set<string>(item.gaps);
+  let occurredAt = item.gaps.some(code => code === "incident_unverified" || code === "incident_conflict") ? null : item.incidentAt;
+  let incidentRecordedAt = occurredAt ? item.reviewedAt : null;
+  if (group?.gaps.includes("incident_conflict")) {
+    occurredAt = null; incidentRecordedAt = null; gaps.add("incident_conflict");
+  } else if (!occurredAt && group?.timing && !item.gaps.includes("incident_conflict")) {
+    occurredAt = group.timing.occurredAt;
+    incidentRecordedAt = group.history.filter(event => event.timing !== null).at(-1)?.recordedAt ?? null;
+    gaps.delete("incident_unverified");
+  }
+  if (occurredAt && !incidentRecordedAt) gaps.add("compensation_timing_recorded_unverified");
+  const target = targetOf(item, bases, origins, occurredAt);
+  if (!target) gaps.add("compensation_target_unverified");
+  if (item.approved !== null && item.approved > 0 && item.response !== "confirmed") gaps.add("compensation_response_pending");
+  const changes: AssetCompensation["changes"] = [];
+  if (item.chargeNet !== null && item.reviewedAt) {
+    const original = item.adjustments[0]?.fromAmount ?? item.chargeNet;
+    changes.push({ key: "review", amount: original, occurredAt, recordedAt: item.reviewedAt });
+    for (const [index, adjustment] of item.adjustments.entries()) changes.push({ key: "adjustment:" + (index + 1),
+      amount: sumMoney([adjustment.toAmount, -adjustment.fromAmount]), occurredAt, recordedAt: adjustment.adjustedAt });
+  }
+  const times = [item.discoveredAt, item.reviewedAt, ...item.adjustments.map(row => row.adjustedAt),
+    ...item.responses.map(row => row.respondedAt), ...(group?.history.map(row => row.recordedAt) ?? [])]
+    .filter((time): time is string => time !== null);
+  const recordedAt = times.length ? new Date(Math.max(...times.map(Date.parse))).toISOString() : null;
+  const caseRevision = group?.revision ?? null;
+  return { orderId: order.id, source: { inspectionId: item.inspectionId, exceptionIndex: item.exceptionIndex },
+    inspectionRevision: item.revision, caseId: item.caseId, caseRevision, caseSourceVersion: book.view.sourceVersion,
+    target, allocationId: item.allocationId, quantity: item.quantity, locationId: item.locationId, currency: order.currency!,
+    incidentAt: occurredAt, incidentRecordedAt, incidentNotBefore: item.incidentNotBefore, discoveredAt: item.discoveredAt,
+    recordedAt, review: item.review, reviewedAt: item.reviewedAt, waiver: item.waiver ? { ...item.waiver } : null,
+    liability: item.liability, response: item.response,
+    assessed: item.assessed, approved: item.approved, chargeNet: item.chargeNet, charges: item.charges.map(row => ({ ...row })),
+    changes, funds: [], partner: null, gaps: [...gaps].sort(), sourceVersion: "" };
+}
+
+/** 当前原客户款必须仍与正式分款冻结的同一原证一致。核对不依赖金额相似或发生日期相同。 */
+function sameCustomerSource(source: Awaited<ReturnType<typeof readClaimFundLedger>>["events"][number]["body"]["source"],
+  event: CustomerEvent, orderId: string) {
+  const key = hash(["customer_funding_event", orderId, event.id]);
+  return source.key === key && source.reference.kind === "customer_funding_event" && source.reference.eventId === event.id
+    && source.reference.version === hash(event) && source.identity === hash([key, event.instrument, event.action, event.amount,
+      event.currency, event.occurredAt, event.recordedAt, event.originalEventId, event.receipt]);
+}
+
+const needsFundEvidence = (row: AssetCompensation) => row.chargeNet !== 0
+  || row.changes.some(change => change.amount !== 0);
+
+async function attachFunds(tx: RentalCoreFactTransaction, scope: { tenantId: string; workspaceId: string },
+  book: Awaited<ReturnType<typeof inspectionClaimBook>>, projection: AssetAccounting, funding: OrderFundingCashSource,
+  result: AssetCompensation[], has: (code: string) => boolean) {
+  const facts = explanation(funding);
+  const caseId = result.find(row => row.caseId !== null)?.caseId;
+  const first = caseId ? book.groups.get(caseId) : undefined;
+  if (!facts || !first) {
+    for (const row of result) if (needsFundEvidence(row)) row.gaps.push("compensation_funds_unverified");
+    return;
+  }
+  if (facts.tenantId !== scope.tenantId || facts.workspaceId !== scope.workspaceId || facts.orderId !== projection.orderId
+    || facts.currency !== projection.currency || facts.sourceOrderUpdatedAt !== projection.orderUpdatedAt) throw invalid();
+  const originalTx = tx as Prisma.TransactionClient;
+  const { customer } = await readInsuranceClaimCustomerFunds(originalTx, { ...scope, orderId: projection.orderId, caseId: first.target.id },
+    first.items, { async readOrderExplanationFacts(tenant, workspace, orderId, transaction) {
+      if (tenant !== scope.tenantId || workspace !== scope.workspaceId || orderId !== projection.orderId || transaction !== originalTx) throw invalid();
+      return facts;
+    } });
+  const events = new Map(customer.events.map(event => [event.id, event]));
+  for (const row of result) {
+    row.sourceVersion = customer.sourceVersion;
+    if (needsFundEvidence(row) && (customer.pending.length || customer.gaps.some(code => code !== "order_funds_not_allocated_to_loss")))
+      row.gaps.push("compensation_funding_incomplete");
+    if (!has(INSURANCE_VIEW) || !has(CLAIM_VERIFY)) row.gaps.push("compensation_fund_links_restricted");
+  }
+  type Allocation = { amount: number; parts: AssetCompensationFund["allocations"]; recordedAt: string; gaps: string[] };
+  const allocated = new Map<string, Map<string, Allocation>>(), conflicts = new Set<string>();
+  const linkStates = new Map<string, { recordedAt: string; versions: string[] }>();
+  const rootStates = new Map<string, { recordedAt: string; versions: Set<string> }>();
+  if (has(INSURANCE_VIEW) && has(CLAIM_VERIFY)) {
+    const subjects = await tx.$queryRaw<Array<{ caseId: string; insuranceId: string }>>(sql`
+      SELECT DISTINCT "caseId","insuranceId"::text FROM rental_claim_fund_link_events
+      WHERE "tenantId"=${scope.tenantId} AND "workspaceId"=${scope.workspaceId} AND "orderId"=${projection.orderId}
+      ORDER BY "caseId","insuranceId" LIMIT 401`);
+    if (subjects.length > 400) throw new ConflictException("原损失分款范围超过完整读取上限");
+    for (const subject of subjects) {
+      if (!book.groups.has(subject.caseId)) throw invalid();
+      const ledger = await readClaimFundLedger(originalTx, { ...scope, ...subject, orderId: projection.orderId }, { allowCorrection: true });
+      // 同原款在另一案撤回、重分或新增退款也改变守恒依据，不能沿本案旧登记时间投影当前状态。
+      for (const event of ledger.events) {
+        if (event.body.source.reference.kind !== "customer_funding_event") continue;
+        const previous = rootStates.get(event.rootKey);
+        const recordedAt = event.recordedAt;
+        const state = previous ?? { recordedAt, versions: new Set<string>() };
+        if (Date.parse(recordedAt) > Date.parse(state.recordedAt)) state.recordedAt = recordedAt;
+        state.versions.add(event.fingerprint);
+        state.versions.add(ledger.conservationVersion);
+        rootStates.set(event.rootKey, state);
+      }
+      for (const event of ledger.current.values()) {
+        const { source, input } = event.body;
+        if (source.reference.kind !== "customer_funding_event") continue;
+        const current = events.get(source.reference.eventId);
+        if (current) {
+          const previous = linkStates.get(current.id);
+          linkStates.set(current.id, { recordedAt: previous && Date.parse(previous.recordedAt) > Date.parse(event.recordedAt)
+            ? previous.recordedAt : event.recordedAt, versions: [...(previous?.versions ?? []), event.fingerprint, ledger.conservationVersion] });
+        }
+        if (!current || current.gaps.length || !current.receipt || current.accounting !== "original_recorded_funds"
+          || !sameCustomerSource(source, current, projection.orderId) || ledger.correctionRequired) {
+          if (current) conflicts.add(current.id);
+          continue;
+        }
+        const rows = allocated.get(current.id) ?? new Map<string, Allocation>();
+        for (const part of input.allocations) {
+          const key = sourceKey(part.source), previous = rows.get(key);
+          const valid = book.bySource.get(key);
+          const gaps = valid?.caseId === subject.caseId && valid.revision === part.inspectionRevision
+            ? [] : ["fund_link_source_changed"];
+          const allocation = { revision: event.revision, recordedAt: event.recordedAt, amount: part.amount,
+            purpose: part.purpose, contractReference: input.contractReference };
+          rows.set(key, { amount: sumMoney([previous?.amount ?? 0, part.amount]), parts: [...(previous?.parts ?? []), allocation],
+            recordedAt: previous && Date.parse(previous.recordedAt) > Date.parse(event.recordedAt) ? previous.recordedAt : event.recordedAt,
+            gaps: [...(previous?.gaps ?? []), ...gaps] });
+        }
+        allocated.set(current.id, rows);
+      }
+    }
+  }
+  for (const event of customer.events) {
+    const root = rootStates.get(hash(["customer_funding_event", projection.orderId, event.originalEventId ?? event.id]));
+    if (!root) continue;
+    const previous = linkStates.get(event.id);
+    linkStates.set(event.id, { recordedAt: previous && Date.parse(previous.recordedAt) > Date.parse(root.recordedAt)
+      ? previous.recordedAt : root.recordedAt, versions: [...new Set([...(previous?.versions ?? []), ...root.versions])] });
+  }
+  // 原租金分配与损失分配共用一笔原款时，各自只消费有据份额，不能都认作整笔实收。
+  const rent = new Map<string, number>();
+  for (const line of projection.lines) for (const asset of line.assets) for (const part of asset.cashEntries ?? [])
+    if (!part.reversalId) rent.set(part.eventId, sumMoney([rent.get(part.eventId) ?? 0, part.amount]));
+  for (const [id, rows] of allocated) if (sumMoney([rent.get(id) ?? 0, ...[...rows.values()].map(row => row.amount)]) > events.get(id)!.amount)
+    conflicts.add(id);
+  for (const item of result) for (const event of customer.events) {
+    const receipt = event.instrument === "rental" && ["initiate", "append"].includes(event.action);
+    const capture = event.instrument === "deposit" && event.action === "capture";
+    const refund = event.instrument === "rental" && event.action === "refund";
+    // 与原分款入口采用同一资金范围，退余押继续沿订单押金原件核对。
+    if (!receipt && !capture && !refund) continue;
+    const part = allocated.get(event.id)?.get(sourceKey(item.source)), gaps = [...event.gaps, ...(part?.gaps ?? [])];
+    // 明确零裁定、免赔且无历史收费的异常不消费无关订单款。已有明确分款仍须保留核对。
+    if (!part && !needsFundEvidence(item)) continue;
+    // 已核租金份额完整消费原款时，余量已有原证；冲突或仍有未归属份额继续列待核。
+    if (!part && !conflicts.has(event.id) && !event.gaps.length && event.receipt
+      && event.accounting === "original_recorded_funds" && rent.get(event.id) === event.amount) continue;
+    const link = linkStates.get(event.id);
+    if (!part) gaps.push("fund_loss_allocation_unverified");
+    if (conflicts.has(event.id)) gaps.push("fund_source_overlap");
+    if (link && Date.parse(link.recordedAt) > Date.parse(projection.observedAt)) gaps.push("fund_link_history_unverified");
+    const fund: AssetCompensationFund = { eventId: event.id, originalEventId: event.originalEventId, instrument: event.instrument,
+      action: capture ? "capture" : refund ? "refund" : "receipt", currency: event.currency, occurredAt: event.occurredAt,
+      recordedAt: event.recordedAt, linkRecordedAt: link?.recordedAt ?? null, linkVersion: link ? hash([...link.versions].sort()) : null,
+      orderAmount: event.amount, allocatedAmount: part && !gaps.length ? part.amount : null,
+      linkRevision: part?.parts.length === 1 ? part.parts[0].revision : null, allocations: part?.parts ?? [],
+      receipt: event.receipt ? { ...event.receipt } : null,
+      accounting: event.accounting,
+      gaps: [...new Set(gaps)].sort() };
+    item.funds.push(fund);
+  }
+}
+
+export async function accountingCompensations(tx: RentalCoreFactTransaction, scope: { tenantId: string; workspaceId: string },
+  order: RentalOrder, bases: readonly AccountingRentBasis[], projection: AssetAccounting, funding: OrderFundingCashSource) {
+  const identity = getRentalHumanRequestIdentity(), binding = hash([identity, getRequestLocationIds()]);
+  const has = (code: string) => !!identity?.permissions?.some(value => value === "*" || value === code);
+  if (!identity?.userId || !has(CLAIM_VIEW)) return undefined;
+  if (identity.tenantId !== scope.tenantId || identity.workspaceId !== scope.workspaceId)
+    throw new ForbiddenException("赔偿原件不在当前经营空间");
+  if (!order.chargeLines.some(row => row.type === "damage")) {
+    // 零裁定、免赔和待核异常没有费用行。普通无异常订单只做同单索引探测，避免完整案件和资金读取。
+    const [source] = await tx.$queryRaw<Array<{ present: boolean }>>(sql`SELECT EXISTS (
+      SELECT 1 FROM rental_inspection_records
+      WHERE "tenantId"=${scope.tenantId} AND "workspaceId"=${scope.workspaceId} AND "orderId"=${order.id}
+        AND CASE WHEN jsonb_typeof(exceptions)='array' THEN jsonb_array_length(exceptions)>0 ELSE TRUE END
+    ) OR EXISTS (SELECT 1 FROM rental_inspection_claim_events
+      WHERE "tenantId"=${scope.tenantId} AND "workspaceId"=${scope.workspaceId} AND "orderId"=${order.id}
+    ) AS present`);
+    if (source?.present === false) {
+      if (hash([getRentalHumanRequestIdentity(), getRequestLocationIds()]) !== binding)
+        throw new ForbiddenException("读取赔偿期间当前身份或地点范围已变化");
+      return [];
+    }
+  }
+  let book: Awaited<ReturnType<typeof inspectionClaimBook>>;
+  try { book = await inspectionClaimBook(tx as Prisma.TransactionClient, { ...scope, userId: identity.userId, manage: false }, order.id); }
+  catch (error) {
+    if (!(error instanceof ForbiddenException) && !(error instanceof NotFoundException)) throw error;
+    return undefined;
+  }
+  if (book.view.currency !== projection.currency || book.view.orderNo !== order.orderNo) throw invalid();
+  const origins = new Map(insuranceAllocationOrigins(order.allocations.flatMap(row => row.itemGroupId ? [{
+    subject: { kind: "allocation" as const, allocationId: row.id, orderLineId: row.orderLineId,
+      itemGroupId: row.itemGroupId, assetId: row.assetId ?? null, quantity: row.quantity }, status: row.status, metadata: row.metadata
+  }] : [])).map(row => [row.allocationId, row]));
+  const result = book.view.items.map(item => compensation(item, order, bases, origins, book));
+  try { await attachFunds(tx, scope, book, projection, funding, result, has); }
+  catch (error) {
+    if (!(error instanceof ConflictException) && !(error instanceof ServiceUnavailableException)) throw error;
+    result.forEach(row => { row.funds = []; row.gaps.push("compensation_funds_unverified"); });
+  }
+  for (const row of result) {
+    if (row.funds.some(fund => fund.gaps.length)) row.gaps.push("compensation_funds_unverified");
+    row.gaps = [...new Set(row.gaps)].sort();
+    row.sourceVersion = hash(row);
+  }
+  if (hash([getRentalHumanRequestIdentity(), getRequestLocationIds()]) !== binding)
+    throw new ForbiddenException("读取赔偿期间当前身份或地点范围已变化");
+  return result;
+}

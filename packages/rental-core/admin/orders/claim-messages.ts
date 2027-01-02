@@ -6,6 +6,10 @@ export const claimActions: Record<InspectionClaimAction, string> = {
   register: "登记争议", link: "关联同一事件", verify_time: "核实发生时间", supplement: "补充说明", close: "登记结案", reopen: "重开案件"
 };
 export const incidents = { damage: "损坏", accident: "事故", loss: "遗失", carrier_loss: "承运损失", other: "其他" };
+export const claimLiability = { customer: "客户承担赔偿责任", normal_wear: "正常使用损耗", lessor: "出租方责任",
+  third_party: "第三方责任，非客户承担", undetermined: "责任未明，暂不收费" };
+export const claimResponses = { confirmed: "已确认", disputed: "已申诉", pending: "待确认/申诉", not_required: "无需确认" };
+export const claimReview = { pending: "待审核", approved: "已通过", rejected: "已驳回" };
 export const gapNames: Record<ClaimGap, string> = { incident_unverified: "发生时间待核", incident_conflict: "发生时间不符",
   baseline_missing: "交付基线待核", allocation_unknown: "实物分配待核", charge_unverified: "原费用行待核",
   waiver_unverified: "原免赔条款待核", response_unverified: "客户回应记录待核" };

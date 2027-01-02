@@ -1,5 +1,6 @@
 import type { AdminMessages } from "@rental-os/platform-admin/locale";
 import type { AssetAccountingIssue, AssetPeriodAmounts, AssetReportRow } from "@rental-os/rental-core";
+import { gapNames as claimGaps } from "../orders/claim-messages";
 
 export const reportBases = { current: "实时预览", closed: "关期原版", adjusted: "含调整版", recorded: "按登记月" };
 export const reportTaxes: Record<AssetReportRow["taxBasis"], string> = {
@@ -30,6 +31,11 @@ export const lotHandoverGaps = {
 export const gapLabels: Record<string, string> = {
   ...accountingIssues,
   ...lotHandoverGaps,
+  ...Object.fromEntries(Object.entries(claimGaps).map(([code, label]) => ["compensation_" + code, label])),
+  compensation_target_unverified: "损失对应的资产或批次待核", compensation_response_pending: "损失费用待客户回应",
+  compensation_fund_links_restricted: "原分款明细读取受限", compensation_funding_incomplete: "订单收退依据未核全",
+  compensation_funds_unverified: "损失分款依据待核", compensation_history_unverified: "截至当时的损失修订待核",
+  compensation_timing_recorded_unverified: "事故时间的登记依据待核", compensation_partner_unverified: "合作方损失责任待核",
   not_closed: "未关期", adjustment_pending: "关期有待调整",
   order_changed_after_cutoff: "订单在截至时点后有变更", later_attribution: "归属登记晚于截至时点",
   ownership_missing: "缺少权属依据", activation_missing: "启用时间缺失", acquisition_pending: "取得成本待确认",
@@ -48,6 +54,28 @@ export const gapLabels: Record<string, string> = {
 export const accountingGap = (code: string) => Object.hasOwn(gapLabels, code) ? gapLabels[code] : code;
 
 export const rentalAssetAccountingMessages: AdminMessages = {
+  "损失与分款": "Losses and allocations", "费用归属": "Charge attribution",
+  "已关联原损失": "Linked to original loss", "原损失已定位，资产待核": "Loss identified, asset unverified",
+  "损失对应的资产或批次待核": "Asset or lot for this loss unverified", "损失费用待客户回应": "Awaiting the customer's response to the charge",
+  "原分款明细读取受限": "Original allocation details restricted", "订单收退依据未核全": "Payment and refund records are incomplete",
+  "损失分款依据待核": "Loss allocation evidence unverified", "截至当时的损失修订待核": "Loss revision at the cutoff unverified",
+  "事故时间的登记依据待核": "Incident time record unverified", "合作方损失责任待核": "Partner liability for the loss unverified",
+  "该版本缺少可读的逐项损失依据。": "Itemized loss records are unavailable in this version.",
+  "未查到当前范围内的损失记录": "No loss records in this selection",
+  "原款金额属于整笔订单流水。同一笔可关联多项损失，只按核实的分款查看各项份额。": "Each original amount is an order transaction. A transaction may cover several losses. Use verified allocations for each loss.",
+  "原费用与变更": "Original charges and changes", "本项分款": "Allocated to this loss", "订单整笔金额": "Order transaction amount",
+  "本项原费用": "Original charge for this loss", "费用变动": "Charge change", "变更登记时间": "Change recorded",
+  "资金与分款原件": "Transactions and allocation records", "原款对应流水": "Original transaction", "分款登记时间": "Allocation recorded",
+  "原款与损失分配重叠": "The original funds overlap other allocations", "合作扣项历史版本待核": "Partner deduction history unverified",
+  "分款历史版本待核": "Historical allocation unverified", "分款合同依据": "Contract reference", "分款登记份额": "Recorded allocation",
+  "同项损失": "Same loss", "独立成本": "Independent cost", "未查到逐项收付依据": "No itemized transaction evidence found",
+  "原赔偿资金凭据": "Original payment evidence", "模拟或待核资金，未计实收": "Simulated or unverified funds excluded from actual receipts",
+  "合作扣项与责任": "Partner deductions and liability", "本项关联责任": "Linked liability for this loss",
+  "原责任已被后续修订替代": "Superseded by a later liability revision", "当前版本无可读的合作责任依据": "Partner liability records unavailable in this version",
+  "已核责任，实付另核": "Liability verified, payment checked separately", "本项没有已关联的合作扣项": "No partner deductions linked to this loss",
+  "原扣项及修订": "Original deduction and revision", "原案件修订": "Original case revision", "事故登记时间": "Incident time recorded",
+  "损失记录更新于": "Loss record updated", "费用与责任": "Charges and liability", "原单及损失": "Order and loss",
+  "原损失分款、合作扣项仅供核对，不再加计租金或现金。": "Loss allocations and partner deductions are shown for review and do not add to rent or cash totals.",
   "合作结算": "Partner settlement", "查看合作协议": "View partner agreement",
   "合作费用待对账确认": "Partner costs pending reconciliation", "合作结算行有争议": "Partner settlement line in dispute",
   "合作款待抵扣或追回": "Partner payment awaiting offset or recovery", "合作款多付待核": "Partner overpayment under review",

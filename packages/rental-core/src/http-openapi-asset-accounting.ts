@@ -6,8 +6,9 @@ import { ASSET_PROFILE_ID_PATTERN } from "./asset-operating-profile";
 import { ASSET_REPORT_BASES, ASSET_REPORT_TAX_BASES, type AssetReport, type AssetReportRow } from "./asset-accounting-report";
 import { RENTAL_CURRENCY_CODES } from "./contracts";
 import { objectOf, type ContractOperation, type SchemaObject } from "./http-openapi-contract";
+import { ASSET_COMPENSATION_SCHEMA } from "./http-openapi-asset-compensation";
 
-const obj = (fields: Record<string,SchemaObject>) => objectOf(fields,Object.keys(fields),false);
+const obj = (fields: Record<string,SchemaObject>, optional: string[] = []) => objectOf(fields,Object.keys(fields).filter(key => !optional.includes(key)),false);
 const arr = (items: SchemaObject): SchemaObject => ({ type: "array", items });
 const opt = (item: SchemaObject): SchemaObject => ({ ...item, nullable: true });
 const en = (...values: string[]): SchemaObject => ({ type: "string",enum: values });
@@ -33,7 +34,8 @@ const policy = { closeEnabled: flag,allowPartial: flag };
 const entry = obj({ source: en(...ASSET_PERIOD_SOURCES),sourceId: id,key: str(2048),revision: str(128),
   metric: en(...ASSET_PERIOD_METRICS),amount,occurredAt: at,recordedAt: at,month,recordedMonth: month } satisfies Record<keyof AssetPeriodEntry,SchemaObject>);
 const fields: (keyof AssetPeriodAmounts)[] = [...ASSET_PERIOD_METRICS,"contribution","afterDepreciation","netCash"];
-const snapshot = obj({ version,observedAt: at,amounts: obj(Object.fromEntries(fields.map(key => [key,opt(amount)]))),entries: arr(entry),gaps: arr(str(200)) });
+const snapshot = obj({ version,observedAt: at,amounts: obj(Object.fromEntries(fields.map(key => [key,opt(amount)]))),
+  entries: arr(entry),gaps: arr(str(200)),compensations: arr(ASSET_COMPENSATION_SCHEMA) },["compensations"]);
 const receipt = { action,target,operationId };
 const reportFields = { kind,fromMonth: month,throughMonth: month,basis: en(...ASSET_REPORT_BASES),
   locationId: id,itemGroupId: id,targetId: id,gap: str(100) };
@@ -72,8 +74,9 @@ export const ASSET_PERIOD_SCHEMAS: Record<string,SchemaObject> = {
         expense: amount,impairment: amount,bookValue: opt(amount),revision })) } satisfies Record<keyof AssetDepreciation,SchemaObject>)),
     payback: obj({ status: en("incomplete","not_applicable","uncovered","covered","uncovered_again"),firstCoveredAt: opt(date),
       investment: opt(amount),netReturned: opt(amount),remaining: opt(amount) }),closed: opt(snapshot),adjusted: opt(snapshot),current: snapshot,
-    adjustments: arr(obj({ month,adjustmentMonth: month,revision,recordedAt: at,entries: arr(entry) })),recorded: arr(entry),pendingAdjustment: arr(entry)
-  } satisfies Record<keyof AssetPeriodView,SchemaObject>)
+    adjustments: arr(obj({ month,adjustmentMonth: month,revision,recordedAt: at,entries: arr(entry) })),recorded: arr(entry),pendingAdjustment: arr(entry),
+    recordedCompensations: arr(ASSET_COMPENSATION_SCHEMA)
+  } satisfies Record<keyof AssetPeriodView,SchemaObject>,["recordedCompensations"])
 };
 const path = "/api/rental/v1/asset-accounting/{kind}/{id}";
 const route = { name: "kind",in: "path" as const,required: true,schema: kind };

@@ -5,6 +5,8 @@ import { getRequestDataScope, getRequestIdentity, getRequestLocationIds } from "
 import type { RentalCoreFactTransaction } from "./core-fact-storage";
 import type { AccountingScope, AccountingSources } from "./postgres-asset-accounting-sources";
 import type { AssetAccounting } from "./asset-accounting";
+import type { AssetCompensation } from "./asset-accounting-compensation";
+import { compensationFeeGaps } from "./asset-accounting-compensation-projection";
 import type { OrderRentBasis } from "./order-rent-basis";
 import { RentConfirmationSourceInvalid } from "./asset-accounting-rent-source";
 import type { AssetPeriodEntry } from "./asset-accounting-period";
@@ -44,6 +46,8 @@ export interface AccountingOrder {
   withdrawals: ReadonlyMap<string, AllocationWithdrawal>;
   portions: Map<string, OrderPortion>;
   cashGaps: AccountingOrderCashGaps;
+  compensations: Map<string | null, AssetCompensation[]>;
+  feeGaps: Set<string | null>;
 }
 type Snapshot = { isolation: string; snapshot: string; writes: string; tracking: string };
 type Cache = { binding: string; stamp: Snapshot; orderReader: object; workReader: object;
@@ -241,6 +245,14 @@ function projectOrder({ projection, funds, rentBasis, bases }: OriginalOrder,
   recorded: ReadonlyMap<string, string | null>, location: OrderLocation): AccountingOrder {
   const rentFeeLinkageComplete = projection.fees.every(row => row.linked || row.type === "damage")
     && sumMoney(projection.fees.filter(row => row.linked).map(row => row.amount)) === (projection.confirmedAdjustments ?? 0);
+  const compensations = new Map<string | null, AssetCompensation[]>();
+  const targetKey = (row: AssetCompensation) => row.target ? (row.target.kind === "lot" ? "lot:" : "") + row.target.id : null;
+  for (const row of projection.compensations ?? []) {
+    const key = targetKey(row), items = compensations.get(key) ?? [];
+    items.push(row);
+    compensations.set(key, items);
+  }
+  const feeGaps = compensationFeeGaps(projection);
   const cashGaps = accountingOrderCashGaps(projection, funds, recorded);
   const sourceEvents = new Map(funds.sources.map(row => [row.id, row]));
   const lines = new Map<string, TargetLine[]>();
@@ -278,7 +290,7 @@ function projectOrder({ projection, funds, rentBasis, bases }: OriginalOrder,
     ...funds.sources.flatMap(row => [row.at, ...(row.reversal ? [row.reversal.at] : []), ...(row.origin ? [row.origin.paymentAt] : [])])];
   let latest = Number.NEGATIVE_INFINITY;
   for (const time of times) latest = Math.max(latest, time === null ? NaN : Date.parse(time));
-  return { projection, rentFeeLinkageComplete, location, funds, rentBasis, lines, recordedAt: Number.isFinite(latest) ? new Date(latest).toISOString() : "",
+  return { projection, rentFeeLinkageComplete, compensations, feeGaps, location, funds, rentBasis, lines, recordedAt: Number.isFinite(latest) ? new Date(latest).toISOString() : "",
     sources: sourceEvents, withdrawals: allocationWithdrawals(funds, sourceEvents), portions: new Map(), cashGaps,
     version: requestFingerprint({ ...projection, observedAt: undefined, location, cashRevision: cashGaps.revision }) };
 }
@@ -295,7 +307,10 @@ export function accountingOrderPortion(order: AccountingOrder, id: string, gaps:
     const cashGaps = new Set(order.cashGaps.global);
     const gapSources = order.cashGaps.shared.concat(order.cashGaps.targets.get(id) ?? []);
     for (const source of gapSources) cashGaps.add(source.code);
-    const entries = orderEntries({ ...order.projection, lines }, funds, id, issues, cashGaps);
+    // 独立损失沿原检查和实物核对，不能将其加到租金调整，也不把别件已定位的费用缺证传给本件。
+    const linkedFees = !order.feeGaps.has(null) && !order.feeGaps.has(id);
+    const orderIssues = linkedFees ? order.projection.issues.filter(code => code !== "fee_unlinked") : order.projection.issues;
+    const entries = orderEntries({ ...order.projection, lines, issues: orderIssues }, funds, id, issues, cashGaps);
     portion = { entries, gaps: issues, gapSources };
     order.portions.set(id, portion);
   }

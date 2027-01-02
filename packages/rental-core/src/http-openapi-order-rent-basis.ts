@@ -7,6 +7,7 @@ import { RENT_CASH_FINANCE_READ, RENT_CASH_PENDING } from "./confirmed-rent-cash
 import { RENT_CASH_ENTRY_LIMIT, RENT_CASH_TARGET_LIMIT, RENT_CASH_RECONCILE } from "./rent-cash-reconciliation";
 import { EXCHANGE_ATTRIBUTION_PENDING, EXCHANGE_RENT_METHOD } from "./exchange-rent-attribution";
 import { EXTENSION_RENT_METHOD, EXTENSION_RENT_PENDING } from "./extension-rent-attribution";
+import { ASSET_COMPENSATION_SCHEMA } from "./http-openapi-asset-compensation";
 
 const id: SchemaObject = { type: "string" };
 const amount: SchemaObject = { type: "number", minimum: 0, multipleOf: 0.01 };
@@ -163,7 +164,7 @@ const accountingFields: Record<string, SchemaObject> = {
   issues: { type: "array", items: { type: "string", enum: [...ASSET_ACCOUNTING_ISSUES] } }
 };
 ORDER_RENT_CONFIRMATION_SCHEMAS.AssetAccounting = objectOf({ ...accountingFields,
-  cashDetail: ref("ConfirmedRentCash") }, Object.keys(accountingFields), false);
+  cashDetail: ref("ConfirmedRentCash"),compensations: { type: "array",items: ASSET_COMPENSATION_SCHEMA } }, Object.keys(accountingFields), false);
 ORDER_RENT_CONFIRMATION_SCHEMAS.OrderExchangeRentAdjustments = object({
   orderId: id, currency: id, orderUpdatedAt: instant,
   adjustments: { type: "array", maxItems: 100, items: { oneOf: [

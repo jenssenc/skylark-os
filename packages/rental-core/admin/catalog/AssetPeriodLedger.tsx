@@ -15,6 +15,7 @@ import { DispatchCostLink } from "../dispatch/DispatchCostLink";
 import { exitTypes, taxes } from "./AssetExitEditor";
 import { canReversePayment, periodActions, type PeriodEdit } from "./AssetPeriodEditor";
 import { AssetPeriodGapChanges } from "./AssetPeriodGapChanges";
+import { AssetCompensationDetails } from "./AssetCompensationDetails";
 import type { RentalCatalogPageContext } from "./page-context";
 import { assetExitLocation, rentalAssetLocation, RENTAL_CATALOG_PAGES } from "./pages";
 import { UtilizationPanel } from "./UtilizationPanel";
@@ -220,6 +221,13 @@ export function AssetPeriodLedger({ context, view, can, check, open, disabled, s
       {focusExit ? exitEntries(shown) : entries(shown)}
     </ListSection>;
   };
+  const losses = (rows: AssetPeriodSnapshot["compensations"], gap?: string) => {
+    const shown = selection.selectLosses(rows, gap);
+    if (!shown?.length && !(rows === undefined && !metric && !focused && !focusExit && !gap && view.current.compensations?.length)) return null;
+    return <RecordDisclosure title={t("损失与分款")}>
+      <AssetCompensationDetails rows={shown} timeZone={view.timeZone} order={id => link("order", id)} agreement={id => link("partner", id)} />
+    </RecordDisclosure>;
+  };
   const summary = (snapshot: AssetPeriodSnapshot) => <RecordDetailStack>
     <RecordFacts items={[
       { key: "version", label: t("版本"), value: snapshot.version }, { key: "at", label: t("截至时点"), value: at(snapshot.observedAt) },
@@ -238,6 +246,7 @@ export function AssetPeriodLedger({ context, view, can, check, open, disabled, s
           {t(accountingGap(code))} {reviewGap(code)}
         </div>)} />
     </ListSection>}
+    {losses(snapshot.compensations, filter && snapshot.gaps.includes(filter) ? filter : undefined)}
     {breakdown(snapshot.entries)}
   </RecordDetailStack>;
   const act = (edit: PeriodEdit) => can(edit.action) && <Button disabled={disabled} onClick={() => open(edit)}>{t(periodActions[edit.action])}</Button>;
@@ -511,7 +520,9 @@ export function AssetPeriodLedger({ context, view, can, check, open, disabled, s
     { key: "preview", label: t("实时预览"), children: summary(current) },
     ...(closed ? [{ key: "closed", label: t("关期原版"), children: summary(closed) }] : []),
     ...(adjusted ? [{ key: "adjusted", label: t("含调整版"), children: summary(adjusted) }] : []),
-    { key: "recorded", label: t("本月登记"), children: breakdown(view.recorded) },
+    { key: "recorded", label: t("本月登记"), children: <RecordDetailStack>
+      {losses(view.recordedCompensations)}{breakdown(view.recorded)}
+    </RecordDetailStack> },
     { key: "payments", label: t("成本与支出"), children: costs },
     { key: "investment", label: t("折旧与回本"), children: investment },
     { key: "utilization", label: t("历史利用率"), children: tab === "utilization" && <UtilizationPanel context={context}

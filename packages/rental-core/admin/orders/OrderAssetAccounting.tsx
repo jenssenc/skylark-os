@@ -6,6 +6,7 @@ import { Alert, RecordDetailStack, RecordDisclosure, RecordFacts, Table, Tabs, u
 import { rentCashTargetKey, type AssetAccounting, type AssetAccountingLine, type AssetCashPortion } from "@rental-os/rental-core";
 import { businessDateKey } from "@rental-os/rental-core/business-day";
 import { accountingIssues as issues, accountingMetrics } from "../catalog/asset-accounting-messages";
+import { AssetCompensationDetails } from "../catalog/AssetCompensationDetails";
 import { OrderMoney } from "./OrderDetailSummary";
 import { AssetPeriodLink, rentSubject } from "../catalog/AssetPeriodLink";
 import { rentalOrderSessionIdentity, useRentalOrderContext } from "./page-context";
@@ -59,6 +60,18 @@ export function OrderAssetAccounting({ snapshot, pendingReason, renderFundingSou
       throw new DOMException(t("经营范围已变化"), "AbortError");
   };
   const { currency, cash, timeZone } = snapshot;
+  // 只认同一原费用编码和同币金额的唯一关联。冲回和替代费用各有自己的原行，不能按损失净额倒推。
+  const charges = new Map<string, { amount: number; label: string } | null>();
+  for (const loss of snapshot.compensations ?? []) for (const charge of loss.charges) {
+    charges.set(charge.code, charges.has(charge.code) || currency !== loss.currency ? null : {
+      amount: charge.amount, label: loss.target ? "已关联原损失" : "原损失已定位，资产待核"
+    });
+  }
+  const attribution = (fee: AssetAccounting["fees"][number]) => {
+    if (fee.linked) return t("已关联确认租金");
+    const loss = fee.type === "damage" ? charges.get(fee.code) : undefined;
+    return t(loss && loss.amount === fee.amount ? loss.label : "待核实");
+  };
   const time = new Intl.DateTimeFormat(locale, { timeZone, dateStyle: "medium", timeStyle: "medium" });
   const at = (value: string) => Number.isFinite(Date.parse(value)) ? time.format(new Date(value)) : t("待核实");
   // 晚登记的原收付可跨经营月。按经营日历定位对应口径，金额直接使用逐件归属结果。
@@ -233,12 +246,16 @@ export function OrderAssetAccounting({ snapshot, pendingReason, renderFundingSou
           { key: "source", label: t("费用项"), value: t(detailChargeLabels[row.type] ?? row.type) },
           { key: "amount", label: t("金额"), value: money(row.amount) },
           { key: "code", label: t("原费用行编码"), value: row.code, wide: true },
-          { key: "linked", label: t("租金关联"), value: t(row.linked ? "已关联确认租金" : "待核实") }
+          { key: "linked", label: t("费用归属"), value: attribution(row) }
         ]} /> : undefined} columns={[
         { title: t("原费用行编码"), dataIndex: "code" }, { title: t("费用项"), render: (_, row) => t(detailChargeLabels[row.type] ?? row.type) },
         { title: t("金额"), render: (_, row) => money(row.amount) },
-        { title: t("租金关联"), render: (_, row) => t(row.linked ? "已关联确认租金" : "待核实") }
+        { title: t("费用归属"), render: (_, row) => attribution(row) }
       ]} /> },
+      ...(snapshot.compensations?.length || snapshot.fees.some(fee => fee.type === "damage") ? [{ key: "compensations",
+        label: t("损失与分款"), children: <AssetCompensationDetails rows={snapshot.compensations} timeZone={timeZone}
+          funding={renderFundingSource} subject={target => <RentAssetLink asset={{
+            assetId: target.kind === "lot" ? "lot:" + target.id : target.id }} />} /> }] : []),
       { key: "service", label: t("服务月份"), children: months("服务月份", snapshot.serviceMonths) },
       { key: "recorded", label: t("登记月份"), children: months("登记月份", snapshot.recordedMonths) },
       { key: "cash", label: t("资金发生月"), children: movements ?? <Alert type="warning" title={t("原资金凭证待核对")} /> }

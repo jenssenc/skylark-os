@@ -1,5 +1,5 @@
 /** 经营月账页面和导出只筛原读口授权的分录。筛选不能改变全期余额，也不能用全月小计代替局部金额。 */
-import type { AssetCostReference, AssetPeriodAmounts, AssetPeriodEntry, AssetPeriodView } from "@rental-os/rental-core";
+import type { AssetCompensation, AssetCostReference, AssetPeriodAmounts, AssetPeriodEntry, AssetPeriodView } from "@rental-os/rental-core";
 import { businessDateKey } from "@rental-os/rental-core/business-day";
 import { accountingMetrics as metrics, lotHandoverGaps } from "./asset-accounting-messages";
 
@@ -46,6 +46,12 @@ export function periodLedgerSelection(view: AssetPeriodView, params: URLSearchPa
   };
   const focused = fromOrder !== null && (tab === "preview" || tab === "recorded");
   const focusExit = fromExit !== null && (tab === "investment" || tab === "recorded");
+  // 赔偿不是租金、实收或处置款分录。定向查一笔原分录时，不附带整月其他案件和整单资金。
+  const selectLosses = (rows: AssetCompensation[] | undefined, gap?: string) => {
+    if (!rows || metric || focusExit || (focused && (entryKey !== null || serviceMonth !== null))) return undefined;
+    return rows.filter(row => (!focused || row.orderId === fromOrder) && (!gap || row.gaps.some(code =>
+      (code.startsWith("compensation_") ? code : "compensation_" + code) === gap)));
+  };
   // 处置款同时核退出单和原流水编号，未匹配时保留空结果。
   const selectExit = (rows: AssetPeriodEntry[]) => focusExit
     ? rows.filter(row => row.source === "disposal" && row.sourceId === fromExit && row.key === entryKey) : rows;
@@ -107,7 +113,7 @@ export function periodLedgerSelection(view: AssetPeriodView, params: URLSearchPa
   const paymentRows = [...byId.values()].filter(row => focusPayment ? row.id === entryKey : paymentMatches(row.source, row));
   const shares = [...carried.values()].filter(row => focusPayment ? row.key === entryKey : paymentMatches(shareCost(row), row));
   return { tab, tabKey, metric, filter, focused, fromOrder, focusExit, fromExit, entryKey, serviceMonth, isLot, handoverGaps,
-    unassigned, costFilter, focusPayment, byId, carried, shares, costRows, paymentRows, selectEntries, selectedCash };
+    unassigned, costFilter, focusPayment, byId, carried, shares, costRows, paymentRows, selectEntries, selectedCash, selectLosses };
 }
 
 /** 只接导出端重核后的同版月账。原版或调整版不携带今天的实付和退出，局部明细不附整月小计。 */
@@ -115,13 +121,14 @@ export function periodDownload(view: AssetPeriodView, selection: ReturnType<type
   const { target, locationId, month, timeZone, currency, previewToken, observedAt, revision } = view;
   const scope = { target, locationId, month, timeZone, currency, previewToken, observedAt, revision };
   const { tab, tabKey, costRows, paymentRows, costFilter, focusPayment, unassigned, shares, focused, focusExit, fromOrder,
-    fromExit, entryKey, serviceMonth, filter, metric, selectedCash, selectEntries } = selection;
+    fromExit, entryKey, serviceMonth, filter, metric, selectedCash, selectEntries, selectLosses } = selection;
   if (tab === "payments") return { ...scope, basis: tab, filters: focusPayment ? { entryKey } : costFilter,
     costs: focusPayment ? [] : costRows.map(row => unassigned ? { ...row, outstanding: null } : row),
     payments: paymentRows, carried: shares, unassigned };
   const origin = { ...(focused && { fromOrder, serviceMonth, entryKey }), ...(focusExit && { fromExit, entryKey }) };
   if (tab === "investment" && focusExit) return { ...scope, basis: tab, filters: origin, entries: selectedCash };
-  if (tab === "recorded") return { ...scope, basis: tab, filters: { ...origin, metric }, entries: selectEntries(view.recorded) };
+  if (tab === "recorded") return { ...scope, basis: tab, filters: { ...origin, metric }, entries: selectEntries(view.recorded),
+    recordedCompensations: selectLosses(view.recordedCompensations) };
   if (tab === "close" && (tabKey === "closed" || tabKey === "adjusted")) return null;
   if (tab === "preview" || tab === "adjusted" || tab === "closed") {
     const snapshot = tab === "preview" ? view.current : view[tab];
@@ -130,7 +137,8 @@ export function periodDownload(view: AssetPeriodView, selection: ReturnType<type
     const partial = !!metric || !!gap || focused;
     if (tab !== "preview" || partial) return { ...scope, basis: tab, requestedBasis: tabKey === "adjusted" ? tabKey : tab,
       version: snapshot.version, observedAt: snapshot.observedAt, filters: { ...origin, metric, gap },
-      gaps: gap ? [gap] : snapshot.gaps, entries: selectEntries(snapshot.entries), ...(!partial && { amounts: snapshot.amounts }) };
+      gaps: gap ? [gap] : snapshot.gaps, entries: selectEntries(snapshot.entries), compensations: selectLosses(snapshot.compensations, gap),
+      ...(!partial && { amounts: snapshot.amounts }) };
   }
   return view;
 }

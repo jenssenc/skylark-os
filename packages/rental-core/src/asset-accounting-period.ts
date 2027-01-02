@@ -4,6 +4,7 @@ import { acquisitionMoney } from "./asset-acquisitions";
 import { assetProfileId } from "./asset-operating-profile";
 import type { AssetExitFields, AssetExitType } from "./asset-exit";
 import { rentOperationId } from "./order-rent-confirmation";
+export type { AssetCompensation, AssetCompensationFund, AssetCompensationPartner } from "./asset-accounting-compensation";
 
 export const ASSET_ACCOUNTING_VIEW = "rental-core:asset:profit:view";
 export const ASSET_ACCOUNTING_EXPORT = "rental-core:asset:profit:export";
@@ -87,6 +88,8 @@ export interface AssetPayback {
 }
 export interface AssetPeriodSnapshot {
   version: number; observedAt: string; amounts: AssetPeriodAmounts; entries: AssetPeriodEntry[]; gaps: string[];
+  /** 独立于租金和现金合计的逐损失原件，旧关期未冻结此项时省略。 */
+  compensations?: import("./asset-accounting-compensation").AssetCompensation[];
 }
 /** GET /rental/v1/asset-accounting/{kind}/{id}?month=YYYY-MM。导出使用同路径 /export，传 month 与 previewToken。
  * POST 同路径 /commands 传 AssetPeriodCommand。GET /operations/{operationId}?action=... 查本人原收据。 */
@@ -105,4 +108,6 @@ export interface AssetPeriodView {
   closed: AssetPeriodSnapshot | null; adjusted: AssetPeriodSnapshot | null; current: AssetPeriodSnapshot;
   adjustments: { month: string; adjustmentMonth: string; revision: number; recordedAt: string; entries: AssetPeriodEntry[] }[];
   recorded: AssetPeriodEntry[]; pendingAdjustment: AssetPeriodEntry[];
+  /** 按登记月份列示的赔偿变动，与 current 中的事故服务期间分别消费。 */
+  recordedCompensations?: import("./asset-accounting-compensation").AssetCompensation[];
 }
