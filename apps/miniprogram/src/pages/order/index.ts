@@ -7,7 +7,6 @@ import { captureCancellation } from "./cancellation";
 import { captureFeeResponse, pendingFeeResponses } from "./fee-response";
 import { fetchEnterpriseOrderExchangeApprovals } from "../../api/enterprise";
 import { enterpriseExchangeConfirmation } from "../../core/enterprise-exchange-confirmation";
-import { contractMissing } from "../../contracts/planned";
 import { isDeliveryMode } from "../../core/cart";
 import { loadCatalog } from "../../core/catalogStore";
 import { clockCalibrated, serverNow } from "../../core/clock";
@@ -537,7 +536,7 @@ Page({
         fetchFunding(this.orderId).catch(() => undefined),
         fetchFulfillment(this.orderId).catch(() => undefined),
         listExtensions(this.orderId).catch(() => [] as RentalOrderExtension[]),
-        // 费用确认/异议未开通时服务端返回 404/501/503 → 如实标记“未开通”；其他错误（网络等）只标记“暂时读不到”，不冒充未开通。
+        // 旧宿主缺少费用读口时保留未开通提示，临时不可用只说明本次未能读取。
         fetchFeeItems(this.orderId).then(r => {
           if (r?.apiVersion !== "v1" || r.orderId !== this.orderId || !Array.isArray(r.items)
             || r.resolvedItems !== undefined && !Array.isArray(r.resolvedItems))
@@ -549,7 +548,8 @@ Page({
           return { available: true, items: r.items, resolvedItems: r.resolvedItems, pendingCount: r.pendingCount, loadError: "" };
         }).catch(error => {
           if (isApiError(error) && [401, 403].includes(error.status)) throw error;
-          return contractMissing(error) ? { available: false, loadError: "" } : { available: true, loadError: describeError(error).message };
+          return isApiError(error) && [404, 501].includes(error.status)
+            ? { available: false, loadError: "" } : { available: true, loadError: describeError(error).message };
         }),
         service ? loadCatalog(service, false).catch(() => undefined) : Promise.resolve(undefined),
         ensureCurrentZone()

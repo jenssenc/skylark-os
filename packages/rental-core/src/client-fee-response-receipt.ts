@@ -1,6 +1,7 @@
 /** 本人费用的公开投影、单项版本与原回应恢复。旧收据沿追加历史核回，版本拒绝保留原操作凭据。 */
 import { requestFingerprint } from "@rental-os/platform-contracts/request-fingerprint";
 import { z } from "zod";
+import { inspectionResponseRounds } from "./inspection-customer-response";
 import type { ClientFeeItemView, ClientFeeResponseRequest, ClientResolvedFeeItemView } from "./client-contracts";
 
 const index = z.number().int().nonnegative().safe();
@@ -26,7 +27,9 @@ const exceptionSource = z.object({
   approvedChargeAmount: money.optional(), reviewedAt: instant.optional(),
   customerResponseStatus: z.enum(["not_required", "pending", "confirmed", "disputed"]).optional(),
   customerResponseReason: z.string().optional(), customerRespondedAt: instant.optional(),
-  customerResponseHistory: z.array(answer).optional(), adjustmentHistory: z.array(adjustment).optional(),
+  customerResponseHistory: z.array(answer).optional(), adjustmentHistory: z.array(adjustment.extend({
+    paymentReview: z.object({ responseCount: index, receiptKey: version }).strict().nullish()
+  })).optional(),
   evidenceAttachments: z.array(z.unknown()).optional()
 });
 type Target = { orderId: string; inspectionId: string; exceptionIndex: number };
@@ -56,7 +59,8 @@ function itemFields(source: ItemSource, currency: string, row: ExceptionSource) 
   return { inspectionId: source.inspectionId, exceptionIndex: source.exceptionIndex, stage: source.stage,
     code: row.code, description: row.description, amount: row.approvedChargeAmount!, currency,
     reviewedAt: row.reviewedAt, responseReason: row.customerResponseReason, respondedAt: row.customerRespondedAt,
-    adjustments: row.adjustmentHistory ?? [], history: (row.customerResponseHistory ?? []).map(value => ({
+    adjustments: (row.adjustmentHistory ?? []).map(({ fromAmount, toAmount, reason, adjustedAt }) =>
+      ({ fromAmount, toAmount, reason, adjustedAt })), history: (row.customerResponseHistory ?? []).map(value => ({
       decision: value.decision, reason: value.reason, respondedAt: value.respondedAt
     })), evidenceCount: row.evidenceAttachments?.length ?? 0 };
 }
@@ -69,29 +73,14 @@ export function clientFeeItem(orderId: string, currency: string, source: ItemSou
   return { ...item, responseVersion: itemVersion(orderId, item) };
 }
 
-/** 复核只能跟在一次申诉之后。以两条追加链的原顺序核对，同毫秒的合法回应和复核仍能对应。 */
+/** 旧收据沿回应当时的费用版本回读，实赔后的核减不能追溯改变已确认或已申诉的金额。 */
 function feeHistory(row: ExceptionSource) {
   const history = row.customerResponseHistory ?? [], adjustments = row.adjustmentHistory ?? [];
   if (row.reviewStatus !== "approved" || row.approvedChargeAmount === undefined || !history.length) return;
-  const disputes: number[] = [];
-  let previousAt = row.reviewedAt ? Date.parse(row.reviewedAt) : -Infinity;
-  for (let i = 0; i < history.length; i += 1) {
-    const current = history[i];
-    if (Date.parse(current.respondedAt) < previousAt || i > 0 && history[i - 1].decision === "confirmed") return;
-    if (current.decision === "disputed") disputes.push(i);
-    previousAt = Date.parse(current.respondedAt);
-  }
-  if (adjustments.length > disputes.length) return;
-  for (let i = 0; i < adjustments.length; i += 1) {
-    const change = adjustments[i], disputed = disputes[i], next = history[disputed + 1];
-    if (!(change.fromAmount > 0) || i > 0 && change.fromAmount !== adjustments[i - 1].toAmount
-      || Date.parse(change.adjustedAt) < Date.parse(history[disputed].respondedAt)
-      || next && (Date.parse(change.adjustedAt) > Date.parse(next.respondedAt) || change.toAmount === 0)) return;
-  }
-  if (adjustments.length && adjustments[adjustments.length - 1].toAmount !== row.approvedChargeAmount) return;
-  // 连续两次申诉之间必须有原复核，不能用缺失的中间记录补造费用历史。
-  if (disputes.length > adjustments.length + 1) return;
-  return { history, adjustments, disputes };
+  const rounds = inspectionResponseRounds(history, adjustments, row.approvedChargeAmount,
+    row.reviewedAt ? Date.parse(row.reviewedAt) : -Infinity);
+  if (!rounds) return;
+  return { history, adjustments, before: rounds.before };
 }
 
 export function resolvedClientFeeItem(orderId: string, currency: string, source: ItemSource, value: unknown,
@@ -111,13 +100,13 @@ export function legacyClientFeeResponseItem(orderId: string, currency: string, s
   if (!row) return;
   const chain = feeHistory(row), original = chain?.history[historyIndex];
   if (!chain || !original) return;
-  const before = chain.disputes.filter(i => i < historyIndex).length;
-  const applied = original.decision === "confirmed" ? chain.adjustments.length : before;
+  const applied = chain.before[historyIndex];
   const amount = chain.adjustments[applied]?.fromAmount ?? row.approvedChargeAmount;
   if (!(amount! > 0)) return;
   return { ...itemFields(source, currency, row), amount: amount!, responseStatus: original.decision,
     responseReason: original.reason, respondedAt: original.respondedAt,
-    adjustments: chain.adjustments.slice(0, applied), history: chain.history.slice(0, historyIndex + 1).map(value => ({
+    adjustments: chain.adjustments.slice(0, applied).map(({ fromAmount, toAmount, reason, adjustedAt }) =>
+      ({ fromAmount, toAmount, reason, adjustedAt })), history: chain.history.slice(0, historyIndex + 1).map(value => ({
       decision: value.decision, reason: value.reason, respondedAt: value.respondedAt
     })) };
 }

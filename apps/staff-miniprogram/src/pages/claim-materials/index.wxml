@@ -8,6 +8,7 @@
     <view wx:if="{{result}}" class="notice mt-12" role="status">{{result}}</view>
     <text wx:if="{{receiptResult}}" class="notice small mt-12" role="status" selectable="true">{{receiptResult}}</text>
     <text wx:if="{{fundReceipt}}" class="notice small mt-12" role="status" selectable="true">{{fundReceipt}}</text>
+    <text wx:if="{{reductionReceipt}}" class="notice small mt-12" role="status" selectable="true">{{reductionReceipt}}</text>
     <view wx:if="{{!loading && !cases.length && !error}}" class="card">尚无可读取的已登记案件，请从原检查异常办理。</view>
     <picker wx:if="{{cases.length}}" range="{{cases}}" value="{{caseIndex}}" bindchange="selectCase" disabled="{{busy}}">
       <view class="choice">{{caseIndex >= 0 ? cases[caseIndex] : '选择原案件'}}</view>
@@ -31,6 +32,9 @@
         <text wx:for="{{caseRecord.history}}" wx:key="id" class="small mt-12" selectable="true">{{item.text}}</text>
       </block>
     </view>
+    <claim-charge-reductions wx:if="{{chargeTarget}}" target="{{chargeTarget}}" locked="{{busy}}"
+      bindbusychange="chargeReductionBusy" bindunavailable="chargeReductionUnavailable"
+      bindrecorded="chargeReductionRecorded"></claim-charge-reductions>
     <view wx:if="{{caseRecord && !canReadFunds}}" class="notice mt-12">原款明细需财务读取权限。</view>
     <view wx:if="{{caseRecord && canReadFunds}}" class="card">
       <view class="subtitle">客户原款与逐损失归属</view>
@@ -77,6 +81,11 @@
         <view wx:for="{{funds.losses}}" wx:key="id" class="card">
           <view class="subtitle">{{item.title}}</view>
           <text class="small mt-8" selectable="true">{{item.facts}}</text>
+          <view class="subtitle mt-16">客户费用裁定与复核</view>
+          <text class="small mt-8" selectable="true">{{item.liabilityFacts}}</text>
+          <view class="subtitle mt-16">同损失客户原款</view>
+          <text class="small mt-8" selectable="true">{{item.sameLossFacts}}</text>
+          <view class="muted small mt-8">费用核减、免赔减免与同损失客户收退分别核对。独立费用沿原合同，实际退款沿原单和原收据核对。</view>
           <view wx:if="{{item.gaps}}" class="notice notice--warning mt-12">{{item.gaps}}</view>
         </view>
         <view wx:if="{{funds.allocationAvailable && !funds.losses.length}}" class="muted small mt-12">本次未列可核的逐损失收退。</view>

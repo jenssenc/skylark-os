@@ -117,8 +117,24 @@ export function presentClaimFunds(book: InspectionClaimsView, caseId: string, va
         "原免赔减免 " + money(row.waiverReduction), "本损失客户已核实收 " + money(row.customer?.received),
         "本损失客户已核实退 " + money(row.customer?.refunded), "本损失已核押金抵扣 " + money(row.customer?.captured),
         "本损失客户已核净额（含抵扣） " + money(row.customer?.net),
-        "本损失客户多收待核退 " + money(row.customerOverpayment),
+        "本损失客户多收待核退 " + money(row.customerSameLoss === undefined ? row.customerOverpayment : row.customerSameLoss?.refundPending),
         "多收金额沿本次原账核定，实际退回沿原单余额及原退款收据核对。旧版或缺证保留待核。"].join("\n"),
+      liabilityFacts: row.customerLiability ? [
+        "首次核定客户应收 " + money(row.customerLiability.initialCharge),
+        "当前核定客户应收 " + money(row.customerLiability.currentCharge),
+        "历次费用核减 " + money(row.customerLiability.reduced), "历次费用增加 " + money(row.customerLiability.increased),
+        "原费用核定时刻 " + at(row.customerLiability.reviewedAt),
+        ...row.customerLiability.adjustments.map((adjustment, index) => ["调整 " + (index + 1),
+          "调整前原金额 " + money(adjustment.fromAmount), "调整后原金额 " + money(adjustment.toAmount),
+          "原调整时刻 " + at(adjustment.adjustedAt), "原因 " + (adjustment.reason || missing)].join("\n")),
+        ...(!row.customerLiability.adjustments.length ? ["原件未列费用调整。"] : [])
+      ].join("\n") : row.customerLiability === undefined ? "旧版原件未提供客户费用裁定变化，待核实。" : "客户费用裁定依据待核实。",
+      sameLossFacts: row.customerSameLoss ? [
+        "同损失客户实收 " + money(row.customerSameLoss.received),
+        "同损失客户押金抵扣 " + money(row.customerSameLoss.captured),
+        "同损失客户实退 " + money(row.customerSameLoss.refunded),
+        "同损失客户已核净额 " + money(row.customerSameLoss.net)
+      ].join("\n") : row.customerSameLoss === undefined ? "旧版原件未提供同损失客户资金，待核实。" : "同损失客户资金依据待核实。",
       gaps: reasons(row.gaps) }))
   };
 }

@@ -2,7 +2,7 @@
 import { z } from "zod";
 import { assetProfileId } from "./asset-operating-profile";
 import type { ClaimGap, InspectionClaimItem } from "./inspection-claims";
-import { validateInspectionCustomerResponse } from "./inspection-customer-response";
+import { inspectionResponseRounds } from "./inspection-customer-response";
 import { roundMoney, sumMoney } from "./money";
 
 const instant = z.string().datetime({ offset: true }).refine(value => Number.isFinite(Date.parse(value)));
@@ -10,7 +10,9 @@ const amount = z.number().finite().nonnegative();
 const text = z.string().min(1);
 const exactMoney = (value: number) => roundMoney(value) === value && Number.isSafeInteger(Math.round(value * 100));
 export const responseFields = z.object({ decision: z.enum(["confirmed", "disputed"]), respondedAt: instant, reason: text });
-export const adjustmentFields = z.object({ adjustedAt: instant, reason: text, fromAmount: amount, toAmount: amount });
+export const adjustmentFields = z.object({ adjustedAt: instant, reason: text, fromAmount: amount, toAmount: amount,
+  paymentReview: z.object({ responseCount: z.number().int().nonnegative().safe(),
+    receiptKey: z.string().regex(/^[a-f0-9]{64}$/) }).strict().nullish() });
 export const exceptionFields = z.object({
   id: assetProfileId.nullish(), code: text, description: text, allocationId: assetProfileId.nullish(),
   suggestedChargeAmount: amount.nullish(), assessedDamageAmount: amount.nullish(), approvedChargeAmount: amount.nullish(),
@@ -71,28 +73,16 @@ export function inspectionChargeNet(entry: z.infer<typeof inspectionChargeBasis>
   return net === approved ? net : null;
 }
 
-/** 每次复核消费上一个申诉，再开放下一次回应。同毫秒的两次动作靠原数组序号区分。 */
+/** 只以本轮实际回应核当前状态，历史确认不替代核减后的客户选择。 */
 function consistentResponses(entry: Exception, discoveredAt: string) {
   const { customerResponseHistory: responses, customerResponseStatus: status, adjustmentHistory: adjustments } = entry;
   const current = entry.approvedChargeAmount;
-  let since = Date.parse(entry.reviewedAt ?? discoveredAt);
+  const since = Date.parse(entry.reviewedAt ?? discoveredAt);
   if (since < Date.parse(discoveredAt)) return false;
-  for (const [index, adjustment] of adjustments.entries()) {
-    const response = responses[index];
-    if (response?.decision !== "disputed" || entry.reviewStatus !== "approved" || adjustment.fromAmount <= 0
-      || Date.parse(response.respondedAt) < since
-      || Date.parse(response.respondedAt) > Date.parse(adjustment.adjustedAt)
-      || !response.reason.trim() || !adjustment.reason.trim()) return false;
-    since = Date.parse(adjustment.adjustedAt);
-  }
-  let last: InspectionClaimItem["responses"][number] | undefined;
-  for (const response of responses.slice(adjustments.length)) {
-    if (Date.parse(response.respondedAt) < since || !response.reason.trim()
-      || validateInspectionCustomerResponse({ reviewStatus: entry.reviewStatus, approvedChargeAmount: current ?? undefined,
-        currentStatus: last?.decision, decision: response.decision })) return false;
-    since = Date.parse(response.respondedAt);
-    last = response;
-  }
+  if (entry.reviewStatus !== "approved" && (responses.length || adjustments.length)) return false;
+  const rounds = inspectionResponseRounds(responses, adjustments, current ?? 0, since);
+  if (!rounds) return false;
+  const { last } = rounds;
   if (last) return status === last.decision && entry.customerRespondedAt === last.respondedAt
     && entry.customerResponseReason === last.reason;
   if (entry.customerRespondedAt || entry.customerResponseReason) return false;
@@ -154,7 +144,8 @@ export function claimReviews(order: { id: string; workspaceId: string; ruleVersi
       waiver: entry.waiverDecision ? { decision: entry.waiverDecision, occurrenceId: entry.waiverOccurrenceId ?? null,
         termsVersion: entry.waiverTermsVersion ?? null, customerCeiling: entry.waiverCustomerChargeCeiling ?? null } : null,
       response: consistent ? entry.customerResponseStatus ?? null : null,
-      responses: entry.customerResponseHistory, adjustments: entry.adjustmentHistory
+      responses: entry.customerResponseHistory, adjustments: entry.adjustmentHistory.map(({ fromAmount, toAmount, reason, adjustedAt }) =>
+        ({ fromAmount, toAmount, reason, adjustedAt }))
     };
   };
 }

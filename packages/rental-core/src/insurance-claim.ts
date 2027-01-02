@@ -3,7 +3,7 @@ import { z } from "zod";
 import { assetProfileId } from "./asset-operating-profile";
 import { claimOperationId, claimOrigin } from "./inspection-claims";
 import { insuranceBinding, insuranceHash, insuranceTime, insurancePolicy } from "./rental-insurance";
-import { roundMoney } from "./money";
+import { roundMoney, sumMoney } from "./money";
 import type { RentalCurrency, RentalFundingAction, RentalFundingInstrument } from "./contracts";
 import type { ClaimOrigin, InspectionClaimItem } from "./inspection-claims";
 import type { PartnerClaimReference, PartnerSettlement, PartnerSettlementSource, PartnerTerms } from "./partner-assets";
@@ -83,6 +83,33 @@ export const claimFundLink = z.object({ ...common, currency: insurancePolicy.sha
 }).strict();
 export type ClaimFundReference = z.infer<typeof claimFundReference>;
 export type ClaimFundLink = z.infer<typeof claimFundLink>;
+/** 费用裁定只消耗已核实、明确属于同一损失的租赁商实赔。此命令不代办收退款。 */
+export const claimChargeReduction = z.object({ ...common, source: claimOrigin, inspectionRevision: z.number().int().positive(),
+  caseRevision: z.number().int().positive(), transactionId: reference, transactionVersion: insuranceHash,
+  currency: insurancePolicy.shape.currency, contractReference: reason, amount: money }).strict();
+export type ClaimChargeReduction = z.infer<typeof claimChargeReduction>;
+export const claimReductionReceipt = z.object({ orderId: assetProfileId, caseId: assetProfileId, insuranceId: z.string().uuid(),
+  operationId: claimOperationId, source: claimOrigin, transactionId: reference }).strict();
+const committedReduction = claimReductionReceipt.extend({ status: z.literal("committed"), inspectionRevision: z.number().int().positive(),
+  sequence: z.number().int().positive(), fromAmount: money, toAmount: amount, amount: money,
+  currency: insurancePolicy.shape.currency, recordedAt: insuranceTime }).strict();
+const matchesReduction = (row: Pick<z.infer<typeof committedReduction>, "fromAmount" | "toAmount" | "amount">) =>
+  sumMoney([row.fromAmount, -row.toAmount]) === row.amount;
+export const claimReductionResult = z.discriminatedUnion("status", [
+  committedReduction,
+  claimReductionReceipt.extend({ status: z.literal("rejected"), message: reason }).strict()
+]).refine(row => row.status === "rejected" || matchesReduction(row));
+export type ClaimReductionResult = z.infer<typeof claimReductionResult>;
+export type ClaimReductionOriginal = ClaimReductionResult | { status: "unknown"; retryable: false };
+/** 缺少合同、来源或金额的旧投影只供读取，不能从应付或核定额推算可操作额度。 */
+export const claimReductionReviewSchema = z.object({
+  sourceVersion: insuranceHash, blocked: reason.nullable(),
+  options: z.array(claimChargeReduction.pick({ source: true, transactionId: true, transactionVersion: true, currency: true,
+    inspectionRevision: true, contractReference: true }).extend({ currentCharge: money, maximum: money })
+    .refine(row => row.maximum <= row.currentCharge)),
+  history: z.array(committedReduction.omit({ operationId: true }).extend({ contractReference: reason, reason }).refine(matchesReduction))
+}).strict().refine(review => review.blocked === null || !review.options.length);
+export type ClaimReductionReview = z.infer<typeof claimReductionReviewSchema>;
 const fundReceiptTarget = { orderId: assetProfileId, caseId: assetProfileId, insuranceId: z.string().uuid(), operationId: claimOperationId };
 export const claimFundLinkReceipt = z.discriminatedUnion("status", [
   z.object({ ...fundReceiptTarget, status: z.literal("committed"), revision: z.number().int().positive(), recordedAt: insuranceTime }).strict(),
@@ -118,6 +145,11 @@ export interface InsuranceClaimLossFunds {
   /** 对应受益方或客户仍有无法定向的原款、退回或缺证时，整组净额保留 null。 */
   insurance: Record<InsuranceClaimPayment["beneficiary"], { paid: number; recovered: number; net: number } | null>;
   customer: { received: number; refunded: number; captured: number; net: number } | null;
+  /** 沿原费用与复核顺序核对首次裁定和实际变动。核减原因及与赔款的关系继续沿原裁定依据。旧版可省略。 */
+  customerLiability?: { initialCharge: number; currentCharge: number; reduced: number; increased: number;
+    reviewedAt: string; adjustments: InspectionClaimItem["adjustments"] } | null;
+  /** 只累计有明确合同的同损失原款。refundPending 沿当前原应付核对，费用或资金缺证时为 null。旧版可省略。 */
+  customerSameLoss?: { received: number; captured: number; refunded: number; net: number; refundPending: number | null } | null;
   /** 已核同损失客户净实付超过当前原应付的余额。仅按明确合同份额核对，缺证为 null，旧版可省略。 */
   customerOverpayment?: number | null;
   partner: { responsibility: number | null; references: Array<{ lineKey: string; revision: number; amount: number }> } | null;
@@ -171,6 +203,8 @@ export interface InsuranceClaimPartnerSources {
 }
 /** 两类内部来源各核独立读权。交易仍归原受益方，未有原引用时不以同额或同时间推定核销。 */
 export interface InsuranceClaimFundSources {
+  /** 只有同时具备原核款与费用裁定权的经办人可读。历史回复缺此字段时不可推断可核减。 */
+  chargeReductions?: ClaimReductionReview;
   sourceVersion: string; customerFunds: InsuranceClaimCustomerFunds | null; partner: InsuranceClaimPartnerSources | null;
   transactions: Array<{ requestId: string; transactionId: string; originalTransactionId: string | null;
     beneficiary: InsuranceClaimPayment["beneficiary"]; verified: boolean; amountScope: "insurance_case"; gaps: string[] }>;

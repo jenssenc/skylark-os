@@ -1,4 +1,4 @@
-/** 原案件的逐件材料办理。当前页面不持有下载地址，操作和上传失应答各查本人原号。 */
+/** 原案件的材料、原款与赔后合同核对。下载地址不落存储，各类未知结果分别查原号。 */
 import type { InspectionClaimFundLink, InspectionClaimFundsView, InspectionClaimMaterialCommand, InspectionClaimMaterialsView, InspectionClaimsView } from "@rental-os/rental-core/clients/staff";
 import { claimMaterials, claims } from "../../api/claim-materials";
 import { cachedContext, contextEvents, loadContext } from "../../core/context";
@@ -12,6 +12,8 @@ import { confirmDialog } from "../../core/ui";
 import { assetPageScopeKey } from "../asset-ledger/exit-operation";
 import { presentClaimFunds } from "./case-funds";
 import { presentClaimCase } from "./case-record";
+import type { ChargeReductionTarget } from "./charge-reductions";
+import { canReduceClaimCharge, chargeReductionReceiptText, type ChargeReductionReceipt } from "./charge-reduction-operation";
 import { claimFundInput, createClaimFundEditor, type ClaimFundEditor } from "./fund-editor";
 import { canAllocateClaimFunds, captureClaimFundOwner, claimFundReceiptText, type ClaimFundReceipt } from "./fund-operation";
 import { canReadClaimMaterials, endMaterialUpload, handleMaterialOperation, operationId, originalId,
@@ -21,6 +23,7 @@ const labels = { attach: "补件", disclose: "向订单本人披露", withdraw: 
 const providers = ["employee", "customer", "third_party"] as const;
 type Completed = { scope: string; receipt: MaterialOperationReceipt; minimumRevision: number };
 type CompletedFunds = { scope: string; receipt: ClaimFundReceipt };
+type CompletedReduction = { scope: string; receipt: ChargeReductionReceipt };
 function receiptSummary(receipt: MaterialOperationReceipt) {
   return [labels[receipt.action] + (receipt.status === "committed" ? "已登记" : "原操作已拒绝"),
     "原订单 " + receipt.orderId, "原案件 " + receipt.caseId, "原操作号 " + receipt.operationId,
@@ -55,6 +58,8 @@ interface ClaimMaterialsData {
   fundOperation: string;
   fundReceipt: string;
   fundEdit: ClaimFundEditor | null;
+  chargeTarget: ChargeReductionTarget | null;
+  reductionReceipt: string;
   sources: string[];
   sourceIndex: number;
   materials: { id: string; title: string; available: boolean; visible: boolean; hash: string; detail: string; history: string[] }[];
@@ -78,6 +83,7 @@ const initial = (): ClaimMaterialsData => ({ loading: true, busy: false, error: 
   attachmentStorageUnavailable: false,
   cases: [], caseIndex: -1, caseRecord: null, caseExpanded: false, canReadFunds: false, funds: null, fundsError: "",
   canAllocateFunds: false, fundRecoveryReady: false, fundPending: "", fundOperation: "", fundReceipt: "", fundEdit: null,
+  chargeTarget: null, reductionReceipt: "",
   sources: [], sourceIndex: -1, materials: [],
   providerLabels: ["员工", "客户提供", "第三方提供"], providerIndex: 0, reason: "", retention: "", date: "", time: "", zone: "",
   preview: "", image: "", operation: "", pending: "", uploadKey: "", uploaded: "", uploadReady: false });
@@ -89,6 +95,7 @@ Page({
   fundsView: undefined as InspectionClaimFundsView | undefined,
   completed: undefined as Completed | undefined,
   completedFunds: undefined as CompletedFunds | undefined,
+  completedReduction: undefined as CompletedReduction | undefined,
   offSession: undefined as (() => void) | undefined, offContext: undefined as (() => void) | undefined,
   onLoad(query: Record<string, string>) { this.id = query.id ?? ""; this.caseId = query.caseId ?? ""; },
   onShow() { this.shown = true; void this.load(); },
@@ -99,13 +106,17 @@ Page({
       && this.completed.receipt.orderId === this.id && this.completed.receipt.caseId === this.caseId ? this.completed : undefined;
     const completedFunds = keepReceipt && this.completedFunds && this.completedFunds.scope === assetPageScopeKey() && canAllocateClaimFunds()
       && this.completedFunds.receipt.orderId === this.id && this.completedFunds.receipt.caseId === this.caseId ? this.completedFunds : undefined;
+    const completedReduction = keepReceipt && this.completedReduction && this.completedReduction.scope === assetPageScopeKey() && canReduceClaimCharge()
+      && this.completedReduction.receipt.orderId === this.id && this.completedReduction.receipt.caseId === this.caseId ? this.completedReduction : undefined;
     this.clearImage();
     this.epoch++; this.scope = ""; this.view = undefined; this.book = undefined; this.fundsView = undefined; this.caseIds = [];
     this.completed = completed;
     this.completedFunds = completedFunds;
+    this.completedReduction = completedReduction;
     this.offSession?.(); this.offContext?.(); this.offSession = undefined; this.offContext = undefined;
     this.setData({ ...initial(), receiptResult: completed ? receiptSummary(completed.receipt) : "",
       fundReceipt: completedFunds ? claimFundReceiptText(completedFunds.receipt) : "",
+      reductionReceipt: completedReduction ? chargeReductionReceiptText(completedReduction.receipt) : "",
       uploadMustEnd: !!completed?.receipt.uploadSelectionRetained });
   },
   current(epoch?: number) {
@@ -148,6 +159,9 @@ Page({
       if (this.completedFunds && this.completedFunds.scope !== this.scope) {
         this.completedFunds = undefined; this.setData({ fundReceipt: "" });
       }
+      if (this.completedReduction && this.completedReduction.scope !== this.scope) {
+        this.completedReduction = undefined; this.setData({ reductionReceipt: "" });
+      }
       const original = pendingMaterialOperation(this.id) ?? pendingMaterialUpload(this.id);
       if (!this.caseId && original) this.caseId = original.caseId;
       this.recovery();
@@ -165,12 +179,20 @@ Page({
       if (index < 0) {
         this.completed = undefined; this.setData({ receiptResult: "", uploadMustEnd: false });
         this.completedFunds = undefined; this.setData({ fundReceipt: "" });
+        this.completedReduction = undefined; this.setData({ reductionReceipt: "" });
         if (this.caseId) throw new Error("原案件不在当前可读范围，请核对案件编号");
         return;
       }
       const target = book.cases[index];
       if (!Number.isSafeInteger(target.revision) || target.revision < Math.max(1, this.completed?.minimumRevision ?? 1))
         throw new Error("最新案件修订落后于已核原收据，请重新读取。");
+      const reduction = this.completedReduction?.receipt;
+      if (reduction?.status === "committed") {
+        const items = book.items.filter(item => item.inspectionId === reduction.source.inspectionId
+          && item.exceptionIndex === reduction.source.exceptionIndex && item.caseId === this.caseId);
+        if (items.length !== 1 || !Number.isSafeInteger(items[0].revision) || items[0].revision < reduction.inspectionRevision)
+          throw new Error("最新检查修订尚未核到本次合同核减，请保留已核收据并重新读取。");
+      }
       this.book = book;
       this.setData({ caseRecord: presentClaimCase(book, target),
         canReadFunds: can("rental-os:finance:view", "rental-os:finance:reconcile") });
@@ -204,6 +226,8 @@ Page({
             item.uploadedAt && "上传 " + item.uploadedAt, item.occurredAt && "发生 " + item.occurredAt,
             item.retentionBasis && "保留依据 " + item.retentionBasis].filter(Boolean).join("\n"),
           history: item.history.map(row => "修订 " + row.revision + " · " + labels[row.action] + " · " + row.recordedAt + "\n" + row.reason) })) });
+      this.setData({ chargeTarget: canReduceClaimCharge()
+        ? { scope: this.scope, orderId: this.id, caseId: this.caseId, caseRevision: target.revision } : null });
       this.sourceZone(); this.recovery();
     } catch (error) { this.fail(error, epoch); }
   },
@@ -217,6 +241,22 @@ Page({
     this.setData({ zone: cachedContext()?.locations.find(item => item.id === source?.locationId)?.timezone ?? "" });
   },
   refresh() { if (!this.data.busy) void this.load(); },
+  chargeReductionBusy(event: WechatMiniprogram.CustomEvent<{ busy: boolean }>) {
+    if (this.current() && canReduceClaimCharge()) this.setData({ busy: event.detail.busy === true });
+  },
+  chargeReductionUnavailable() {
+    if (!this.current()) return;
+    this.completedReduction = undefined;
+    this.setData({ reductionReceipt: "", busy: false });
+  },
+  async chargeReductionRecorded(event: WechatMiniprogram.CustomEvent<{ receipt: ChargeReductionReceipt }>) {
+    const receipt = event.detail.receipt;
+    if (!this.current() || !canReduceClaimCharge() || receipt.orderId !== this.id || receipt.caseId !== this.caseId
+      || receipt.status !== "committed" && receipt.status !== "rejected") return;
+    this.completedReduction = { scope: this.scope, receipt };
+    await this.load();
+    if (this.current() && this.book && !this.data.error) await this.readFunds();
+  },
   toggleCase() {
     if (this.current() && this.data.caseRecord && !this.data.busy)
       this.setData({ caseExpanded: !this.data.caseExpanded });

@@ -1,10 +1,11 @@
 /** 案件只保存恢复所需的引用。属主、订单、原动作和修订全部核实后才解除写入互斥。 */
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { CLAIM_ACTIONS, CLAIM_MANAGE, CLAIM_VIEW } from "@rental-os/rental-core";
+import { CLAIM_ACTIONS, CLAIM_MANAGE, CLAIM_VERIFY, CLAIM_VIEW, INSURANCE_VIEW } from "@rental-os/rental-core";
 import { createRentalStaffClaimsApi, type InspectionClaimFundsView, type InspectionClaimInput, type InspectionClaimReceipt,
   type InspectionClaimsView } from "@rental-os/rental-core/clients/staff";
 import { rentalOrderSessionIdentity, rentalOrderSessionScope, useRentalOrderContext } from "./page-context";
 import { useInsuranceClaimCaseText } from "./insurance-claim-case-messages";
+import type { AppliedReduction } from "./insurance-charge-reduction";
 
 type Reference = Pick<InspectionClaimInput["command"], "operationId" | "expectedRevision" | "action"> & { caseId: string | null };
 type Receipt = Exclude<InspectionClaimReceipt, { status: "unknown" }> & { referenceCleanupPending?: true };
@@ -31,6 +32,7 @@ export function useInspectionClaims(orderId: string, scope: string, parent: {
   const [view, setView] = useState<InspectionClaimsView>();
   const [problem, setProblem] = useState<string>();
   const [receipt, setReceipt] = useState<Receipt>();
+  const [applied, setApplied] = useState<AppliedReduction>();
   let storage: Storage | undefined, locks: LockManager | undefined;
   try { storage = window.localStorage; locks = navigator.locks; } catch { /* 无本地存储时仅可查看。 */ }
   const read = () => references.read(storage, key, parse);
@@ -48,6 +50,8 @@ export function useInspectionClaims(orderId: string, scope: string, parent: {
   };
   const canReadFunds = () => allowed() && ["rental-os:finance:view", "rental-os:finance:reconcile"]
     .some(code => getSession().hasPermission(code));
+  const canReadReduction = () => canReadFunds() && [CLAIM_VERIFY, INSURANCE_VIEW, "rental-os:order:fee-review"]
+    .every(code => getSession().hasPermission(code));
   const readFunds = async (caseId: string) => {
     const ticket = generation.current, target = view?.cases.find(row => row.id === caseId);
     const current = () => active.current && ticket === generation.current && !running.current && canReadFunds();
@@ -65,9 +69,24 @@ export function useInspectionClaims(orderId: string, scope: string, parent: {
     }
     return result;
   };
-  const invalidate = () => {
+  const invalidateView = () => {
     generation.current++; running.current = undefined; confirmedRevisions.current.clear();
     setView(undefined); setReceipt(undefined); setProblem(undefined); setBusy(false);
+  };
+  const invalidate = () => { invalidateView(); setApplied(undefined); };
+  const onReduced = async (result: AppliedReduction) => {
+    if (!active.current || !canReadReduction() || result.orderId !== orderId || !view?.cases.some(row => row.id === result.caseId))
+      throw new DOMException("Aborted", "AbortError");
+    // 原检查的重新读取会卸载各保单面板。上层只保留已核修订的结果，避免把旧应付与新裁定并列。
+    invalidateView(); setApplied(result);
+    try { await parent.refreshOrder(); }
+    catch (error) {
+      if (!active.current || !canReadReduction()) return;
+      const failure = error as { response?: { status?: number }; status?: number } | undefined;
+      const status = failure?.response?.status ?? failure?.status;
+      if (status === 401 || status === 403 || status === 404) setApplied(undefined);
+      setProblem(t("原收据已核，订单与检查刷新失败，请重新读取。"));
+    }
   };
   useLayoutEffect(() => {
     active.current = true; invalidate();
@@ -106,7 +125,7 @@ export function useInspectionClaims(orderId: string, scope: string, parent: {
       if (active.current && ticket === generation.current && allowed()) {
         const failure = error as { status?: number; response?: { status?: number } } | undefined;
         const status = failure?.response?.status ?? failure?.status;
-        if (status === 401 || status === 403 || status === 404) { confirmedRevisions.current.clear(); setReceipt(undefined); }
+        if (status === 401 || status === 403 || status === 404) { confirmedRevisions.current.clear(); setReceipt(undefined); setApplied(undefined); }
         setProblem(t("争议记录暂不可读，请核对试点权益、原单与地点权限。"));
       }
       throw error;
@@ -168,6 +187,7 @@ export function useInspectionClaims(orderId: string, scope: string, parent: {
       }
     }
   };
-  return { view, receipt, problem, pending, busy, refresh, run, invalidate, visible: allowed(), canReadFunds, readFunds,
+  return { view, receipt, problem, pending, busy, refresh, run, invalidate, invalidateView, visible: allowed(), canReadFunds, readFunds,
+    applied: canReadReduction() ? applied : undefined, onReduced,
     canWrite: allowed(true) && !!storage && !!locks && !blocked && !pending && !busy, blocked: blocked || !storage || !locks };
 }

@@ -49,7 +49,7 @@ export class RentalInsuranceApplication {
     return receiveRentalInsuranceCallback(this.services.entitlement, this.provider, input);
   }
 
-  private async run<T>(orderId: string, mode: "read" | "write" | "original", required: string | undefined,
+  private async run<T>(orderId: string, mode: "read" | "write" | "original" | "query", required: string | undefined,
     consume: (tx: Tx, actor: Actor) => Promise<T>): Promise<T> {
     if (!assetProfileId.safeParse(orderId).success) throw new BadRequestException("请核对原保险订单");
     const identity = structuredClone(getRentalHumanRequestIdentity());
@@ -59,12 +59,13 @@ export class RentalInsuranceApplication {
       || !has(INSURANCE_VIEW) || !has("rental-os:order:view") || required && !has(required))
       throw new ForbiddenException("缺少当前保险、原单或办理权限");
     const actor = { tenantId: identity.tenantId, workspaceId: identity.workspaceId, orderId, userId: identity.userId };
+    // 原申请查询只在锁内读取，不追加业务事件；等到原订单锁后须能看到刚提交的回调。
     return this.services.database.$transaction(async (tx: Tx) => {
       await lockRentalBusinessTenant(tx, actor.tenantId);
       if (mode !== "original") await this.services.entitlement(tx, actor, RENTAL_INDUSTRY_FEATURES.claims);
       const workspace = await tx.businessWorkspace.findFirst({ where: { tenantId: actor.tenantId, id: actor.workspaceId, status: "ACTIVE" }, select: { id: true } });
       if (!workspace) throw absent();
-      if (mode === "write") {
+      if (mode === "write" || mode === "query") {
         const locked = await tx.$queryRaw<unknown[]>(sql`SELECT id FROM rental_orders WHERE "tenantId"=${actor.tenantId}
           AND "workspaceId"=${actor.workspaceId} AND id=${orderId} FOR UPDATE`);
         if (locked.length !== 1) throw absent();
@@ -75,7 +76,7 @@ export class RentalInsuranceApplication {
       await lockRentalBusinessTenant(tx, actor.tenantId);
       if (!isDeepStrictEqual(identity, getRentalHumanRequestIdentity())) throw new ForbiddenException("保险办理期间当前授权已变化");
       return result;
-    }, { isolationLevel: mode === "write" ? "Serializable" : "RepeatableRead", timeout: 15000 });
+    }, { isolationLevel: mode === "query" ? "ReadCommitted" : mode === "write" ? "Serializable" : "RepeatableRead", timeout: 15000 });
   }
 
   private async available(tx: Tx, scope: InsuranceScope, original?: InsuranceDispatch["binding"]): Promise<InsuranceAvailability> {
@@ -419,6 +420,11 @@ export class RentalInsuranceApplication {
         || issued.requestHash !== hash(expected) || reservation.basisHash !== hash(basis)
         || hash(insuranceScope(basis.source)) !== hash(insuranceScope(actor))
         || command.sourceVersion !== basis.source.sourceVersion) throw insuranceInconsistent();
+      // 此恢复可能追加原准备，先核与 prepareStage 相同的办理权，再查询保险人。
+      // 已有原收据在前分支只读返回；落库前仍须重验，不能由只读角色代为完成准备。
+      const identity = getRentalHumanRequestIdentity();
+      if (!identity?.permissions?.some(code => code === "*" || code === permission(command.plan)))
+        throw new ForbiddenException("缺少本次保险办理权");
       const available = await this.available(tx, actor, basis.binding);
       if (available.status !== "available") throw new ServiceUnavailableException(available.reason);
       return { basis, command, requestHash: issued.requestHash };
@@ -536,10 +542,20 @@ export class RentalInsuranceApplication {
       return structuredClone(request);
     }).then(async request => {
       if (request.status === "observed" && request.observation?.outcome !== "pending") return this.detail(orderId, insuranceId);
-      const available = await this.run(orderId, "read", undefined, (tx, actor) => this.available(tx, actor, request.binding));
-      if (available.status !== "available") throw new ServiceUnavailableException(available.reason);
+      const dispatch = await this.run(orderId, "query", undefined, async (tx, actor) => {
+        const record = await readRentalInsurance(tx, actor, insuranceId), current = record?.requests.find(entry => entry.id === requestId);
+        if (!current) throw absent();
+        if (hash(current.dispatch) !== hash(request.dispatch)) throw insuranceInconsistent();
+        // 回调与此复核共用原订单锁。已确认终态只读原结果，不再依赖当前渠道可用性。
+        if (current.status === "observed" && current.observation?.outcome !== "pending") return null;
+        const available = await this.available(tx, actor, current.binding);
+        if (available.status !== "available") throw new ServiceUnavailableException(available.reason);
+        return structuredClone(current.dispatch);
+      });
+      if (!dispatch) return this.detail(orderId, insuranceId);
+      // 外部读取不持订单锁；此后到达的回调仍由原事件号、序号和终态校验防止旧观察倒写。
       let result: InsuranceProviderResult;
-      try { result = await waitForInsuranceProvider(signal => this.provider!.query(structuredClone(request.dispatch), signal)); }
+      try { result = await waitForInsuranceProvider(signal => this.provider!.query(dispatch, signal)); }
       catch { result = { status: "unknown" }; }
       await this.observe(orderId, insuranceId, requestId, result);
       return this.detail(orderId, insuranceId);

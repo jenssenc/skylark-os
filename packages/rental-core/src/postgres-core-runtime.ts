@@ -7157,10 +7157,16 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
     operator: string,
     adjustmentSequence: number,
     tx: TTransaction,
-    waiverCustomerChargeCeiling?: number
+    waiverCustomerChargeCeiling?: number,
+    credit?: import("./postgres-insurance-claim-reduction").ReviewedClaimCredit
   ) {
     const order = await this.lockedOrder(tenantId, orderId, tx);
-    if (order.status !== RentalCoreOrderStatus.Settling) throw new ConflictException("只有待结算订单可以复核异常费用");
+    if (order.status !== RentalCoreOrderStatus.Settling && !(credit && order.status === RentalCoreOrderStatus.Completed))
+      throw new ConflictException("只有待结算订单可以复核异常费用");
+    // 关单后只接受核款事务内同一订单、原检查项的实赔核减。绝不重开订单、增加债务或改已收款。
+    if (credit && (credit.orderId !== orderId || credit.inspectionId !== inspectionId || credit.exceptionIndex !== exceptionIndex
+      || credit.currency !== order.currency || !(credit.amount > 0) || credit.amount !== roundMoney(previousAmount - amount)
+      || credit.amount > order.finalPayableAmount)) throw new ConflictException("实赔核减与原检查、订单应付或币种不一致");
     if (!Number.isFinite(previousAmount) || previousAmount <= 0) throw new ConflictException("当前异常费用没有可复核的正数裁定");
     if (!Number.isFinite(amount) || amount < 0) throw new BadRequestException("复核后的异常费用必须是非负数字");
     previousAmount = roundMoney(previousAmount);
@@ -7193,7 +7199,7 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
       throw new ConflictException("金额复核序号无效或已使用，不能重复写入费用");
     }
     const sequence = adjustmentSequence;
-    const detail = `客户申诉后金额复核：${previousAmount} → ${amount}；复核人：${operator}；${reason.trim()}`;
+    const detail = `${credit ? "合同实赔核减" : "客户申诉后金额复核"}：${previousAmount} → ${amount}；复核人：${operator}；${reason.trim()}`;
     this.applyChargeTo(order, {
       code: `${sourceCode}:adjustment:${sequence}:reversal`,
       name: "检查异常费用复核冲销",

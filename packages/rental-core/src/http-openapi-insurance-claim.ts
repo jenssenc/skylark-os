@@ -105,15 +105,31 @@ const insuranceAmount = nullable(object({ paid: totalMoney, recovered: totalMone
 const lossFundProperties = { source, inspectionRevision: positive, currency, assessed: amount, customerCharge: amount,
   waiverReduction: amount, insurance: object({ tenant: insuranceAmount, order_customer: insuranceAmount, repairer: insuranceAmount }),
   customer: nullable(object({ received: totalMoney, refunded: totalMoney, captured: totalMoney, net: signedMoney })),
+  customerLiability: { ...nullable(object({ initialCharge: totalMoney, currentCharge: totalMoney, reduced: totalMoney, increased: totalMoney,
+    reviewedAt: time, adjustments: arrayOf(object({ adjustedAt: time, reason, fromAmount: money, toAmount: money })) })),
+    description: "原费用已核的首次客户裁定、当前应付和历次复核变动。与赔款的关系沿原裁定依据核对。缺证为 null，旧版可能省略。" },
+  customerSameLoss: { ...nullable(object({ received: totalMoney, captured: totalMoney, refunded: totalMoney, net: signedMoney,
+    refundPending: nullable(totalMoney) })),
+    description: "同损失且有明确合同分款的客户实收、抵扣、实退和净实付。refundPending 为超过当前原应付的待退余额，费用缺证时为 null。资金或分款缺证时整项为 null，旧版可能省略。" },
   customerOverpayment: { ...nullable(totalMoney), description: "已核同损失客户净实付超过当前原应付的余额。独立费用沿各自合同，缺证为 null，旧版可能省略。" },
   partner: nullable(object({ responsibility: amount, references: arrayOf(object({ lineKey: text, revision: positive, amount: money })) })),
   tenantCompensation: amount, compensationExcess: nullable(totalMoney), gaps
 } satisfies Record<keyof InsuranceClaimLossFunds, SchemaObject>;
-const lossFunds = objectOf(lossFundProperties, Object.keys(lossFundProperties).filter(key => key !== "customerOverpayment"), false);
+const lossFunds = objectOf(lossFundProperties, Object.keys(lossFundProperties)
+  .filter(key => key !== "customerOverpayment" && key !== "customerLiability" && key !== "customerSameLoss"), false);
 const fundLink = object({ ...common, currency, reference: fundReference, contractReference: reason, unrelatedAmount: money,
   allocations: { ...arrayOf(object({ source, inspectionRevision: positive, amount: { ...money, exclusiveMinimum: true },
     purpose: values("same_loss", "independent_cost") })), maxItems: 100, uniqueItems: true } });
+const reductionAmount = { ...money, exclusiveMinimum: true };
+const reductionTarget = { source, transactionId: reference };
+const reductionReference = { ...reductionTarget, transactionVersion: digest, inspectionRevision: positive, currency, contractReference: reason };
+const committedReduction = { ...target, ...reductionTarget, status: values("committed"), inspectionRevision: positive,
+  sequence: positive, fromAmount: reductionAmount, toAmount: money, amount: reductionAmount, currency, recordedAt: time };
+const chargeReductions = object({ sourceVersion: digest, blocked: nullable(reason),
+  options: arrayOf(object({ ...reductionReference, currentCharge: reductionAmount, maximum: reductionAmount })),
+  history: arrayOf(object({ ...committedReduction, contractReference: reason, reason })) });
 const fundSourceProperties = { sourceVersion: digest, customerFunds: nullable(customerFunds), partner: nullable(partnerFunds),
+  chargeReductions,
   transactions: arrayOf(object({ requestId: uuid, transactionId: reference, originalTransactionId: nullable(reference),
     beneficiary: values("tenant", "order_customer", "repairer"), verified: flag, amountScope: values("insurance_case"), gaps })), gaps,
   linkRevision: count, linkSourceVersion: digest, correctionRequired: { ...flag, enum: [true] },
@@ -122,6 +138,12 @@ const fundSourceProperties = { sourceVersion: digest, customerFunds: nullable(cu
 } satisfies Record<keyof InsuranceClaimFundSources, SchemaObject>;
 const fundSources = objectOf(fundSourceProperties, ["sourceVersion", "customerFunds", "partner", "transactions", "gaps"], false);
 export const RENTAL_INSURANCE_CLAIM_SCHEMAS: Record<string, SchemaObject> = {
+  InsuranceClaimChargeReduction: object({ ...common, ...reductionReference, caseRevision: positive, amount: reductionAmount }),
+  InsuranceClaimReductionOriginal: { oneOf: [
+    object({ status: values("unknown"), retryable: { ...flag, enum: [false] } }),
+    object({ ...committedReduction, operationId }),
+    object({ ...target, ...reductionTarget, operationId, status: values("rejected"), message: reason })
+  ] },
   InsuranceClaimFundReference: fundReference,
   InsuranceClaimFundLink: fundLink,
   InsuranceClaimFundLinks: objectOf({ ...target, revision: count, sourceVersion: digest, correctionRequired: { ...flag, enum: [true] },
@@ -181,5 +203,12 @@ export const RENTAL_INSURANCE_CLAIM_OPERATIONS: ContractOperation[] = [
     responseSchema: "InsuranceClaimFundOriginal", summary: "同事务核原款、损失与跨案累计份额，仅登记合同关联和修订" },
   { ...read, method: "get", path: path + "/fund-links/operations/{operationId}", operationId: "getRentalInsuranceClaimFundLinkReceipt",
     permissions: [...read.permissions, CLAIM_VERIFY], responseSchema: "InsuranceClaimFundOriginal",
-    summary: "另核原财务范围，只读本人原分款成功或拒绝收据，结果未知不重新执行" }
+    summary: "另核原财务范围，只读本人原分款成功或拒绝收据，结果未知不重新执行" },
+  { ...read, method: "post", path: path + "/charge-reductions", operationId: "reduceRentalClaimCharge", successStatus: 200,
+    permissions: [...read.permissions, CLAIM_VERIFY, "rental-os:order:fee-review"], parameters: [key],
+    requestSchema: "InsuranceClaimChargeReduction", responseSchema: "InsuranceClaimReductionOriginal",
+    summary: "另核财务范围，按合同分款和净实赔复核原检查应付。支持已关单的核减，不执行退款" },
+  { ...read, method: "get", path: path + "/charge-reductions/operations/{operationId}", operationId: "getRentalClaimChargeReductionReceipt",
+    permissions: [...read.permissions, CLAIM_VERIFY, "rental-os:order:fee-review"], responseSchema: "InsuranceClaimReductionOriginal",
+    summary: "另核财务范围，按原核减号核对本人决定及原检查复核序号，未知不重办" }
 ];

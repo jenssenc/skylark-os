@@ -181,6 +181,16 @@ function applyOrigins(lines: InsuranceClaimFundLine[], ledger: ClaimLedger | nul
   }
 }
 
+function customerLiability(item: InspectionClaimItem): NonNullable<InsuranceClaimLossFunds["customerLiability"]> | null {
+  if (item.review === "pending" || item.chargeNet === null || item.reviewedAt === null
+    || item.gaps.includes("charge_unverified")) return null;
+  // chargeNet 已由原读取核完整冲销、替换及复核顺序。首次裁定取原首笔 fromAmount，后续减费与原免赔分别保留。
+  return { initialCharge: item.adjustments[0]?.fromAmount ?? item.chargeNet, currentCharge: item.chargeNet,
+    reduced: sumMoney(item.adjustments.map(row => Math.max(0, sumMoney([row.fromAmount, -row.toAmount])))),
+    increased: sumMoney(item.adjustments.map(row => Math.max(0, sumMoney([row.toAmount, -row.fromAmount])))),
+    reviewedAt: item.reviewedAt, adjustments: structuredClone(item.adjustments) };
+}
+
 function lossFunds(item: InspectionClaimItem, lines: InsuranceClaimFundLine[], funds: Funds): InsuranceClaimLossFunds {
   const source = { inspectionId: item.inspectionId, exceptionIndex: item.exceptionIndex }, key = lossKey(source);
   const gaps: string[] = [...item.gaps];
@@ -228,13 +238,19 @@ function lossFunds(item: InspectionClaimItem, lines: InsuranceClaimFundLine[], f
   const responsibility = references.length ? sumMoney(references.map(ref => ref.amount)) : null;
   if (partnerLoss) gaps.push(...partnerLoss.gaps);
   const sameLoss = valid.filter(({ allocation }) => allocation.purpose === "same_loss" && !!allocation.contractReference);
+  const liability = customerLiability(item);
+  let customerSameLoss: InsuranceClaimLossFunds["customerSameLoss"] = null;
+  if (customer !== null && customerRows.every(({ allocation }) => allocation.purpose !== null && !!allocation.contractReference)) {
+    const customerFunds = sameLoss.filter(({ line }) => line.instrument !== "insurance");
+    const received = sumMoney(customerFunds.filter(({ line }) => line.direction === "receipt").map(row => row.allocation.amount));
+    const captured = sumMoney(customerFunds.filter(({ line }) => line.direction === "capture").map(row => row.allocation.amount));
+    const refunded = sumMoney(customerFunds.filter(({ line }) => line.direction === "refund").map(row => row.allocation.amount));
+    const net = sumMoney([received, captured, -refunded]);
+    customerSameLoss = { received, captured, refunded, net,
+      refundPending: liability === null ? null : Math.max(0, sumMoney([net, -liability.currentCharge])) };
+  }
   // 原责任核减后仍沿原收款逐笔确认实退，独立费用沿各自合同用途核对。
-  const customerOverpayment = customer !== null && item.chargeNet !== null && item.review !== "pending"
-    && !item.gaps.includes("charge_unverified")
-    && customerRows.every(({ allocation }) => allocation.purpose !== null && !!allocation.contractReference)
-    ? Math.max(0, sumMoney([...sameLoss.filter(({ line }) => line.instrument !== "insurance")
-      .map(({ line, allocation }) => line.direction === "refund" ? -allocation.amount : allocation.amount), -item.chargeNet]))
-    : null;
+  const customerOverpayment = customerSameLoss?.refundPending ?? null;
   if (customerOverpayment !== null && customerOverpayment > 0) gaps.push("customer_refund_pending");
   const amounts = sameLoss.filter(({ line }) => line.instrument !== "insurance" || line.beneficiary === "tenant")
     .map(({ line, allocation }) => (line.direction === "refund" || line.direction === "recovery" ? -1 : 1) * allocation.amount);
@@ -253,7 +269,8 @@ function lossFunds(item: InspectionClaimItem, lines: InsuranceClaimFundLine[], f
   if (compensationExcess !== null && compensationExcess > 0) gaps.push("duplicate_compensation");
   return { source, inspectionRevision: item.revision, currency: funds.currency, assessed: item.assessed, customerCharge: item.chargeNet,
     waiverReduction: item.interests.find(interest => interest.kind === "liability_reduction")?.amount ?? null,
-    insurance, customer, customerOverpayment, partner: funds.partner ? { responsibility, references } : null,
+    insurance, customer, customerLiability: liability, customerSameLoss, customerOverpayment,
+    partner: funds.partner ? { responsibility, references } : null,
     tenantCompensation, compensationExcess, gaps: unique(gaps) };
 }
 
@@ -278,7 +295,7 @@ function projectFunds(scope: Scope, originalSourceVersion: string, ledger: Claim
     const result = lossFunds(item, allocations, funds);
     if (!unavailable) return result;
     return { ...result, insurance: { tenant: null, order_customer: null, repairer: null }, customer: null,
-      customerOverpayment: null, tenantCompensation: null, compensationExcess: null,
+      customerSameLoss: null, customerOverpayment: null, tenantCompensation: null, compensationExcess: null,
       gaps: unique([...result.gaps.filter(gap => gap !== "duplicate_compensation" && gap !== "customer_refund_pending"), unavailable]) };
   }).sort((a, b) => lossKey(a.source).localeCompare(lossKey(b.source)));
   return { allocations, losses, linkRevision: linkResult.revision,
@@ -367,7 +384,7 @@ export function reconcileClaimFundScopes(items: readonly InspectionClaimItem[], 
     const result = lossFunds(item, allocations, funds);
     if (complete) return result;
     return { ...result, insurance: { tenant: null, order_customer: null, repairer: null }, customer: null,
-      customerOverpayment: null, tenantCompensation: null, compensationExcess: null,
+      customerSameLoss: null, customerOverpayment: null, tenantCompensation: null, compensationExcess: null,
       gaps: unique([...result.gaps.filter(gap => gap !== "duplicate_compensation" && gap !== "customer_refund_pending"), "case_fund_sources_unverified"]) };
   }).sort((a, b) => lossKey(a.source).localeCompare(lossKey(b.source)));
   if (!complete) gaps.push("case_fund_sources_unverified");

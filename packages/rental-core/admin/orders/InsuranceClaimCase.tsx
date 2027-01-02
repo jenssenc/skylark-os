@@ -10,6 +10,7 @@ import { InsuranceClaimCaseEditor, type InsuranceCaseEdit } from "./InsuranceCla
 import { InsuranceClaimCaseFacts, InsuranceClaimPaymentFacts, insuranceCaseTime } from "./InsuranceClaimCaseFacts";
 import { InsuranceClaimFundSources } from "./InsuranceClaimFundSources";
 import { InsuranceFundEditor, InsuranceFundLookup, type FundEdit } from "./InsuranceFundEditor";
+import { InsuranceChargeReductions, InsuranceReductionEditor, type ReductionEdit } from "./InsuranceChargeReductions";
 import { insuranceCaseActions, insuranceClaimFundReasons, useInsuranceClaimCaseText } from "./insurance-claim-case-messages";
 import { rentalOrderSessionIdentity, useRentalOrderContext } from "./page-context";
 import { useInsuranceClaimCase, type InsuranceClaimCaseProps } from "./useInsuranceClaimCase";
@@ -34,19 +35,23 @@ function CasePanel(props: InsuranceClaimCaseProps) {
   const { compact, toggle } = useCompactList();
   const [edit, setEdit] = useState<InsuranceCaseEdit>();
   const [fund, setFund] = useState<FundEdit>();
+  const [reduction, setReduction] = useState<ReductionEdit>();
+  useEffect(() => { if (reduction && reduction.view !== view) setReduction(undefined); }, [reduction, view]);
   useEffect(() => { if (fund && fund.view !== view) setFund(undefined); }, [fund, view]);
   useEffect(() => { if (edit && edit.view !== view) setEdit(undefined); }, [edit, view]);
   const hasPermission = (code: string) => work.context.getSession().hasPermission(code);
   const canQuery = !!view?.canQuery && !!view.latestRequestId && (hasPermission(CLAIM_SUBMIT) || hasPermission(CLAIM_VERIFY));
   const open = (next: InsuranceCaseEdit) => {
     work.assertView(next.view);
-    if (work.busy || edit || fund || !work.canWrite || !work.allowed(next.action, next.view)
+    if (work.busy || edit || fund || reduction || !work.canWrite || !work.allowed(next.action, next.view)
       || next.action === "supplement" && !next.view.decision?.requirementId
       || next.action === "verify_payment" && !work.canVerifyPayment(next.view, next.payment)) return;
     setEdit(next);
   };
-  const locked = work.busy || !!edit || !!fund;
+  const locked = work.busy || !!edit || !!fund || !!reduction;
   const fundsVisible = work.fundAccess();
+  const reductionVisible = work.reductionAccess();
+  const canRecover = saved.pending?.action === "reduce_charge" ? reductionVisible : saved.pending?.action !== "link_funds" || fundsVisible;
   const policyAction = (row: RentalInsuranceList["records"][number]) => {
     const hasPolicy = !!row.policy || row.requests.some(request => !!request.observation?.policy);
     return <ActionButton variant="secondary" label={t("核对原保单与案件")} disabled={locked || !hasPolicy}
@@ -62,11 +67,14 @@ function CasePanel(props: InsuranceClaimCaseProps) {
       <Alert type="info" title={t("报案与核定、实际赔款、客户退款和押金分别核对原件。")} />
       {work.problem && <Alert type="warning" title={work.problem} />}
       {saved.blocked && <Alert type="warning" title={t("无法可靠保存原操作号，当前仅可查阅。")} />}
-      {saved.pending && <Alert type="warning" title={t("理赔结果未知，仅读取原操作号。")}
+      {saved.pending && !canRecover && <Alert type="warning" title={t("有未核清的操作，请由原经办人恢复权限后核对。")}/>}
+      {saved.pending && canRecover && <Alert type="warning" title={t("理赔结果未知，仅读取原操作号。")}
         description={[t(insuranceCaseActions[saved.pending.action]), saved.pending.insuranceId, saved.pending.operationId].join(" · ")}
         action={<ActionButton intent="review" label={t("核对理赔原操作")} disabled={locked || saved.blocked}
           onAction={() => work.execute()} />} />}
-      {receipt && (receipt.action !== "link_funds" || fundsVisible) && <Alert type={receipt.status === "rejected" ? "warning" : "success"}
+      {receipt?.action === "reduce_charge" && reductionVisible && receipt.status === "rejected" && <Alert type="warning"
+        title={t("本次核减已拒绝")} description={[receipt.operationId, t(receipt.message)].join(" · ")} />}
+      {receipt && receipt.action !== "reduce_charge" && (receipt.action !== "link_funds" || fundsVisible) && <Alert type={receipt.status === "rejected" ? "warning" : "success"}
         title={t(receipt.status === "rejected" ? "原款关联已拒绝" : receipt.action === "link_funds" ? "原款关联已登记" : "理赔原操作已登记")}
         description={receipt.status === "rejected" ? [receipt.operationId, t(receipt.message)].join(" · ")
           : [t(insuranceCaseActions[receipt.action]), receipt.operationId,
@@ -101,6 +109,8 @@ function CasePanel(props: InsuranceClaimCaseProps) {
             }} /> : undefined}
           assertCurrent={() => work.assertView(view)} />}
         {view.reconciliation && fundsVisible && <InsuranceFundLookup key={view.insuranceId} view={view} work={work} disabled={locked} />}
+        {reductionVisible && <InsuranceChargeReductions key={view.insuranceId} view={view} work={work} disabled={locked}
+          open={next => { if (!locked && work.canWrite) setReduction(next); }} />}
         {view.pending && <Alert type="warning" title={t("原申请已登记，保险人结果待核。")}
           description={t(insuranceCaseActions[view.pending.action]) + " · " + view.pending.requestId} />}
         <Space wrap>
@@ -133,6 +143,8 @@ function CasePanel(props: InsuranceClaimCaseProps) {
         close={() => setEdit(current => current === edit ? undefined : current)} />}
       {fund && fund.view === view && fundsVisible && <InsuranceFundEditor work={work} edit={fund}
         close={() => setFund(current => current === fund ? undefined : current)} />}
+      {reduction && reduction.view === view && reductionVisible && <InsuranceReductionEditor work={work} edit={reduction}
+        close={() => setReduction(current => current === reduction ? undefined : current)} />}
     </RecordDetailStack>
   </ListSection>;
 }

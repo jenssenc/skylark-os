@@ -2,28 +2,35 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { formSnapshotFingerprint } from "@rental-os/platform-admin/forms";
 import { CLAIM_SUBMIT, CLAIM_VERIFY, CLAIM_VIEW, INSURANCE_CLAIM_ACTIONS, INSURANCE_CLAIM_STATES, assetProfileId, claimOperationId,
+  type ClaimChargeReduction, type ClaimReductionResult,
   claimFundLink, claimFundLinkReceipt, insuranceClaimFundLinks, type ClaimFundLink, type InsuranceClaimFundLine, type InsuranceClaimFundReceipt,
   claimPaymentCheck, claimProviderEvidence, claimSubmission, coveredLoss, insuranceClaimPayment, insuranceHash, insuranceTime } from "@rental-os/rental-core";
 import { createRentalStaffInsuranceApi, createRentalStaffInsuranceClaimsApi, type ClaimPaymentCheck, type ClaimSubmission,
   type InsuranceClaimAction, type InsuranceClaimDetail, type InsuranceClaimReceipt, type RentalInsuranceList } from "@rental-os/rental-core/clients/staff";
 import { rentalOrderSessionIdentity, rentalOrderSessionScope, useRentalOrderContext } from "./page-context";
 import { useInsuranceClaimCaseText } from "./insurance-claim-case-messages";
+import { checkedReduction, matchingReduction, reductionReference, verifiedReductionView,
+  type AppliedReduction, type ReductionOption, type ReductionReference } from "./insurance-charge-reduction";
 
-export type InsuranceClaimCaseProps = { orderId: string; caseId: string; scope: string; revision: number; orderCurrency?: string };
-type Reference = { insuranceId: string; operationId: string; action: InsuranceClaimAction | "link_funds"; expectedRevision: number;
+export type InsuranceClaimCaseProps = { orderId: string; caseId: string; scope: string; revision: number; orderCurrency?: string;
+  onReduced(receipt: AppliedReduction): Promise<void> };
+type Reference = ReductionReference | { insuranceId: string; operationId: string; action: InsuranceClaimAction | "link_funds"; expectedRevision: number;
   requestId: string | null; transactionId: string | null };
-export type InsuranceCaseReceipt = (InsuranceClaimReceipt | (InsuranceClaimFundReceipt & { action: "link_funds" }))
+export type InsuranceCaseReceipt = (InsuranceClaimReceipt | (InsuranceClaimFundReceipt & { action: "link_funds" })
+  | (ClaimReductionResult & { action: "reduce_charge" }))
   & { referenceCleanupPending?: true };
 type Command = { action: "submit"; value: ClaimSubmission } | { action: "verify"; value: ClaimPaymentCheck }
-  | { action: "link_funds"; value: ClaimFundLink };
+  | { action: "link_funds"; value: ClaimFundLink } | { action: "reduce_charge"; value: ClaimChargeReduction };
 const uuid = (value: unknown) => typeof value === "string" && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/iu.test(value);
 const same = (left: unknown, right: unknown) => formSnapshotFingerprint(left) === formSnapshotFingerprint(right);
 const actions = [...INSURANCE_CLAIM_ACTIONS, "verify_payment", "link_funds"] as const;
 function parseReference(value: unknown): Reference | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const ref = value as Reference;
-  if (Object.keys(ref).length !== 6 || !uuid(ref.insuranceId) || !claimOperationId.safeParse(ref.operationId).success
-    || !actions.includes(ref.action) || !Number.isSafeInteger(ref.expectedRevision) || ref.expectedRevision < 0) return null;
+  if (!uuid(ref.insuranceId) || !claimOperationId.safeParse(ref.operationId).success) return null;
+  if (ref.action === "reduce_charge") return Object.keys(ref).length === 5 && insuranceHash.safeParse(ref.targetHash).success
+    && insuranceHash.safeParse(ref.changeHash).success ? ref : null;
+  if (Object.keys(ref).length !== 6 || !actions.includes(ref.action) || !Number.isSafeInteger(ref.expectedRevision) || ref.expectedRevision < 0) return null;
   if (ref.action === "verify_payment") {
     return uuid(ref.requestId) && typeof ref.transactionId === "string" && !!ref.transactionId.trim() ? ref : null;
   }
@@ -88,7 +95,10 @@ export function useInsuranceClaimCase(props: InsuranceClaimCaseProps) {
     confirmedFundRevisions.current.clear();
     setView(undefined); setPolicies(undefined); setReceipt(undefined); setProblem(""); setBusy(false);
   };
-  useLayoutEffect(() => { mounted.current = true; return () => { mounted.current = false; generation.current++; }; }, []);
+  useLayoutEffect(() => {
+    mounted.current = true; redraw(n => n + 1);
+    return () => { mounted.current = false; generation.current++; };
+  }, []);
   useEffect(() => {
     const hidden = () => { if (document.visibilityState === "hidden") clear(); };
     const changed = (event: StorageEvent) => { if (event.key === null || event.key === key) { clear(); redraw(n => n + 1); } };
@@ -153,6 +163,13 @@ export function useInsuranceClaimCase(props: InsuranceClaimCaseProps) {
   const assertView = (original: InsuranceClaimDetail) => { check(); if (snapshot.current !== original) throw new DOMException("Aborted", "AbortError"); };
   const fundAccess = () => permitted() && getSession().hasPermission(CLAIM_VERIFY)
     && ["rental-os:finance:view", "rental-os:finance:reconcile"].some(code => getSession().hasPermission(code));
+  const reductionAccess = () => fundAccess() && getSession().hasPermission("rental-os:order:fee-review");
+  const reductionView = (original: InsuranceClaimDetail) => reductionAccess() && snapshot.current === original
+    ? verifiedReductionView(original, props.orderCurrency) : undefined;
+  const canReduce = (original: InsuranceClaimDetail, option: ReductionOption) => {
+    const review = reductionView(original);
+    return !!review && !review.blocked && !original.pending && props.revision === original.caseRevision && review.options.includes(option);
+  };
   const canLink = (original: InsuranceClaimDetail, line: InsuranceClaimFundLine) => {
     const sources = original.reconciliation?.sources;
     return fundAccess() && snapshot.current === original && !!sources?.allocations?.includes(line) && line.verified
@@ -201,8 +218,29 @@ export function useInsuranceClaimCase(props: InsuranceClaimCaseProps) {
     }
     return checked;
   });
+  const lookupReduction = (original: InsuranceClaimDetail, operationId: string) => perform(async current => {
+    assertView(original);
+    if (!reductionAccess() || !claimOperationId.safeParse(operationId).success || saved.pending)
+      throw new Error(t("请先核对原核减操作号和费用裁定权限。"));
+    const { insuranceId } = original;
+    const response = await api.reductionOriginal(orderId, caseId, insuranceId, operationId);
+    current(); assertView(original);
+    if (!reductionAccess()) throw new DOMException("Aborted", "AbortError");
+    if (response.status === "unknown" && response.retryable === false) return null;
+    const checked = await checkedReduction(response, orderId, caseId, { insuranceId, operationId });
+    current(); assertView(original);
+    if (!checked || !reductionAccess()) throw new Error(t("请先核对原核减操作号和费用裁定权限。"));
+    setReceipt({ ...checked, action: "reduce_charge" });
+    if (checked.status === "committed") await props.onReduced(checked);
+    return checked;
+  });
   const verifyCommand = (command: Command, original: InsuranceClaimDetail) => {
     assertView(original);
+    if (command.action === "reduce_charge") {
+      if (!reductionAccess() || props.revision !== original.caseRevision || !matchingReduction(original, command.value, props.orderCurrency))
+        throw new Error(t("案件、原费用或实赔分款已变化，请重新核对"));
+      return;
+    }
     if (command.action === "link_funds") {
       const data = command.value, sources = original.reconciliation?.sources;
       const line = sources?.allocations?.find(row => same(row.reference, data.reference));
@@ -240,7 +278,11 @@ export function useInsuranceClaimCase(props: InsuranceClaimCaseProps) {
         if (fresh.revision !== original.revision || fresh.sourceVersion !== original.sourceVersion || !same(fresh, original))
           throw new Error(t("理赔原件或来源修订已变化，请重新读取。"));
         verifyCommand(command, original);
-        ref = { insuranceId: original.insuranceId, operationId: command.value.operationId, expectedRevision: command.value.expectedRevision,
+        if (command.action === "reduce_charge") {
+          const option = matchingReduction(original, command.value, props.orderCurrency)!;
+          ref = await reductionReference(original, command.value, option);
+          current(); verifyCommand(command, original);
+        } else ref = { insuranceId: original.insuranceId, operationId: command.value.operationId, expectedRevision: command.value.expectedRevision,
           action: command.action === "verify" ? "verify_payment" : command.action === "link_funds" ? "link_funds" : command.value.action,
           requestId: command.action === "verify" ? command.value.requestId : null, transactionId: command.action === "verify" ? command.value.transactionId : null };
         references.retain(storage, key, ref); redraw(n => n + 1);
@@ -250,7 +292,14 @@ export function useInsuranceClaimCase(props: InsuranceClaimCaseProps) {
       setReceipt(undefined);
       let result: InsuranceCaseReceipt;
       const command = submission?.command;
-      if (ref.action === "link_funds") {
+      if (ref.action === "reduce_charge") {
+        if (!reductionAccess() || command && command.action !== "reduce_charge") throw new DOMException("Aborted", "AbortError");
+        const response = command ? await api.reduceCharge(orderId, caseId, ref.insuranceId, command.value)
+          : await api.reductionOriginal(orderId, caseId, ref.insuranceId, ref.operationId);
+        const checked = await checkedReduction(response, orderId, caseId, ref); current();
+        if (!checked || !reductionAccess()) throw new Error(t("核减结果待核，请保留原号查询。"));
+        result = { ...checked, action: "reduce_charge" };
+      } else if (ref.action === "link_funds") {
         if (!fundAccess() || (command && command.action !== "link_funds")) throw new DOMException("Aborted", "AbortError");
         const response = command ? await api.linkFunds(orderId, caseId, ref.insuranceId, command.value)
           : await api.fundLinkOriginal(orderId, caseId, ref.insuranceId, ref.operationId);
@@ -263,7 +312,7 @@ export function useInsuranceClaimCase(props: InsuranceClaimCaseProps) {
           Math.max(confirmedFundRevisions.current.get(checked.insuranceId) ?? 0, checked.revision));
         result = { ...checked, action: "link_funds" };
       } else {
-        if (command?.action === "link_funds") throw new Error(t("理赔原操作已变化，请先核对原号。"));
+        if (command?.action === "link_funds" || command?.action === "reduce_charge") throw new Error(t("理赔原操作已变化，请先核对原号。"));
         const response = await (command ? command.action === "submit"
           ? api.submit(orderId, caseId, ref.insuranceId, command.value) : api.verifyPayment(orderId, caseId, ref.insuranceId, command.value)
           : api.original(orderId, caseId, ref.insuranceId, ref.operationId)); current();
@@ -277,7 +326,12 @@ export function useInsuranceClaimCase(props: InsuranceClaimCaseProps) {
       }
       setReceipt(result); setPolicies(undefined); snapshot.current = undefined; setView(undefined);
       try { references.clear(storage, key, original); }
-      catch { current(); setReceipt({ ...result, referenceCleanupPending: true }); }
+      catch { current(); result = { ...result, referenceCleanupPending: true }; setReceipt(result); }
+      if (result.action === "reduce_charge" && result.status === "committed") {
+        // 订单应付和原检查已换版，交由上层撤下旧案情、刷新订单，不能只更新理赔子页。
+        await props.onReduced(result);
+        return result;
+      }
       try { const next = await fetchDetail(original.insuranceId, current); snapshot.current = next; setView(next); }
       catch (error) {
         current();
@@ -304,7 +358,7 @@ export function useInsuranceClaimCase(props: InsuranceClaimCaseProps) {
     snapshot.current = next; setView(next);
   });
   return { context, t, policies, view, receipt, busy, problem, saved, list, read, allowed, canVerifyPayment, assertView, execute, query,
-    canLink, prepareLink, lookupLink, fundAccess,
+    canLink, prepareLink, lookupLink, fundAccess, reductionAccess, reductionView, canReduce, lookupReduction,
     canWrite: !!storage && !!locks && !!key && !saved.blocked && !saved.pending };
 }
 export type InsuranceClaimCaseWork = ReturnType<typeof useInsuranceClaimCase>;

@@ -99,7 +99,7 @@ export function InspectionClaimsPanel({ orderId, scope, inspectionsUpdatedAt, fu
         && event.instrument === row.instrument && Date.parse(event.at) === Date.parse(row.occurredAt);
     });
   } });
-  const { view, pending, busy, problem, receipt } = operation;
+  const { view, pending, busy, problem, receipt, applied } = operation;
   const [edit, setEdit] = useState<ClaimEdit>();
   // 原检查刷新或其他标签处理同一案件后，旧草稿不能占用新版本的办理入口。
   useEffect(() => { if (edit && view !== edit.view) setEdit(undefined); }, [edit, view]);
@@ -107,7 +107,7 @@ export function InspectionClaimsPanel({ orderId, scope, inspectionsUpdatedAt, fu
   useEffect(() => {
     if (previous.current === inspectionsUpdatedAt) return;
     previous.current = inspectionsUpdatedAt;
-    operation.invalidate();
+    operation.invalidateView();
   }, [inspectionsUpdatedAt]);
   if (!operation.visible) return null;
   const loss = (item: InspectionClaimItem) => <Loss key={item.inspectionId + "/" + item.exceptionIndex} item={item} view={view!} />;
@@ -116,6 +116,17 @@ export function InspectionClaimsPanel({ orderId, scope, inspectionsUpdatedAt, fu
     label={t(view ? "刷新记录" : "读取本单争议")} onAction={operation.refresh} />}>
     <Space orientation="vertical" style={{ width: "100%" }}>
       {problem && <Alert type="warning" title={problem} />}
+      {applied && <Alert type="success" title={t("已核实原核减收据，请重新读取争议和资金明细。")}
+        description={<RecordFacts items={[
+          { key: "id", label: t("核减原操作号"), value: applied.operationId, wide: true },
+          { key: "loss", label: t("检查与原异常序号"), value: applied.source.inspectionId + " / " + applied.source.exceptionIndex, wide: true },
+          { key: "from", label: t("核减前应付"), value: <OrderMoney value={applied.fromAmount} currency={applied.currency} /> },
+          { key: "change", label: t("核减金额"), value: <OrderMoney value={applied.amount} currency={applied.currency} /> },
+          { key: "to", label: t("核减后应付"), value: <OrderMoney value={applied.toAmount} currency={applied.currency} /> },
+          { key: "time", label: t("登记时间"), value: at(applied.recordedAt) },
+          { key: "funds", label: t("退款"), value: t("仅核减本项应付，退款须另按原收款办理。"), wide: true }
+        ]} />} />}
+      {applied?.referenceCleanupPending && <Alert type="warning" title={t("本机理赔原号清理待核")} />}
       {operation.blocked && <Alert type="warning" title={t("无法可靠保存原操作")} />}
       {pending && <><Alert type="warning" title={t("尚未核清的案件操作") + " · " + t(claimActions[pending.action]) + " · " + pending.operationId} />
         <ActionButton intent="review" label={t("核对原归案操作")} disabled={busy || operation.blocked} onAction={() => operation.run()} /></>}
@@ -149,7 +160,8 @@ export function InspectionClaimsPanel({ orderId, scope, inspectionsUpdatedAt, fu
         {operation.canReadFunds() && !busy && <InspectionClaimFunds
           key={JSON.stringify([scope, view.sourceVersion, target.id, target.revision, fundsVersion])}
           operation={operation} caseId={target.id} />}
-        <InsuranceClaimCase orderId={orderId} caseId={target.id} scope={scope} revision={target.revision} orderCurrency={view.currency} />
+        <InsuranceClaimCase orderId={orderId} caseId={target.id} scope={scope} revision={target.revision} orderCurrency={view.currency}
+          onReduced={operation.onReduced} />
         <RecordDisclosure title={t("登记历史")}>
           {target.history.map(step => <RecordFacts key={step.revision} items={[
             { key: "action", label: t(claimActions[step.action]) + " · " + step.revision, value: step.reason, wide: true },

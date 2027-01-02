@@ -197,6 +197,7 @@ export function createRentalApplication(input: {
   const cycles = new RecurringRentalApplication({ database, foundation, client, customers, primary },industryEntitlement);
   const claimMaterials = new InspectionClaimMaterialsApplication({ database, foundation, integrations, client, entitlement: industryEntitlement });
   const claims = new InspectionClaimsApplication({ database, foundation, claimMaterials, entitlement: industryEntitlement,
+    chargeWriter: { core: primary.core, failureEvents: participants.failures },
     insuranceClaimPartnerSources: (tx, tenantId, orderId, caseId) =>
       primary.core.partnerAgreements(tenantId).insuranceClaimSources(tx, tenantId, orderId, caseId)
   }, participants.insurance);

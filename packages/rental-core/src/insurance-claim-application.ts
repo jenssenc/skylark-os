@@ -36,12 +36,17 @@ import { appendClaim, claimAction, claimKey, claimPaymentFacts, claimRequestDige
   recordClaimObservation, type ClaimIdentity, type ClaimStored } from "./postgres-insurance-claims";
 import { requestFingerprint as hash } from "./postgres-idempotency";
 import { sumMoney } from "./money";
+import { claimChargeReduction, type ClaimReductionOriginal } from "./insurance-claim";
+import { applyClaimReduction, readReduction, reductionAction, reductionBasis, reductionRequest, refusedReduction,
+  type ClaimChargeWriter, type ReductionStored } from "./postgres-insurance-claim-reduction";
 
 type Tx = Prisma.TransactionClient;
 type Book = Awaited<ReturnType<typeof inspectionClaimBook>>;
 type Run = <T>(orderId: string, mode: "write" | "original" | "read", work: (tx: Tx, actor: ClaimScope, book: Book) => Promise<T>) => Promise<T>;
 /** 合作仓储由原应用装配注入，读取沿理赔当前事务和合作域本身的授权。 */
 export interface InsuranceClaimSourceReads {
+  /** 仅原装配可交付检查费用裁定服务，旧宿主缺少此能力时仍可查原核款。 */
+  chargeWriter?: ClaimChargeWriter;
   insuranceClaimPartnerSources?: ClaimPartnerReader;
   /** 原写入方在同事务核官方回执、跨案份额和当前读权，只返回每笔原交易的当前分款版。 */
   insuranceClaimFundLinks?: (tx: Tx, scope: ClaimIdentity) => Promise<InsuranceClaimFundLinks | null>;
@@ -199,7 +204,7 @@ export class InsuranceClaimApplication {
       remainingLimit, payments, verified: totals,
       reconciliation: canVerify ? { assessed, customerCharge, verifiedTenantPayment: totals?.tenant ?? null,
         reviewRequired: reasons.length > 0, reasons } : null };
-    return { ledger, detail, coverage, originVersion, sameLoss };
+    return { ledger, detail, coverage, originVersion, sameLoss, changedPolicy };
   }
 
   detail(p: Params) {
@@ -244,12 +249,79 @@ export class InsuranceClaimApplication {
         reconciliationAllocations: reconciled.allocations, reconciliationScope: { kind: "case_customer_and_insurance",
           complete: reconciled.complete, sourceVersion: reconciled.sourceVersion } };
       detail.reconciliation.sources = sources;
+      if (this.services.chargeWriter && has("rental-os:order:fee-review")) {
+        try {
+          const unavailable = loaded.changedPolicy ? "事故时段保障已变化，请先核实原申请" : loaded.coverage.gaps[0] ?? null;
+          sources.chargeReductions = await reductionBasis(tx, scope, book, detail, sources, unavailable);
+        } catch (error) {
+          if (!(error instanceof ConflictException)) throw error;
+          // 原费用关系待核时仍允许按权限核回原交易。不能把一份空历史当作尚未核减。
+          detail.reconciliation.reviewRequired = true;
+          detail.reconciliation.reasons.push("原实赔核减依据不完整，请核对原检查和费用收据");
+        }
+      }
       detail.reconciliation.reviewRequired ||= sources.gaps.length > 0;
       if (sources.losses?.some(loss => loss.compensationExcess !== null && loss.compensationExcess > 0))
         detail.reconciliation.reasons.push("当前可见且有合同分款依据的同项实得超过原核损，请沿原款及费用复核");
       if (sources.gaps.length) detail.reconciliation.reasons.push("原客户资金、合作责任或保险交易仍有待核关联，请沿各自原件办理");
       if (accessVersion !== hash([getRentalHumanRequestIdentity(), getRequestLocationIds()])) throw denied();
       return detail;
+  }
+
+  async reductionOriginal(p: Params, operationId: string): Promise<ClaimReductionOriginal> {
+    if (!claimOperationId.safeParse(operationId).success) throw new BadRequestException("请核对实赔核减操作号");
+    return this.within<ClaimReductionOriginal>(p, "original", CLAIM_VERIFY, async (tx, scope, actor, book) => {
+      if (!has("rental-os:order:fee-review")) throw denied();
+      const current = claimFundAccess(tx, scope);
+      const saved = await this.services.foundation.receipts.find(scope.tenantId, reductionAction, claimKey(actor.userId, operationId), tx);
+      if (!saved || saved.orderId !== scope.orderId) { current(); return { status: "unknown", retryable: false }; }
+      const original = await readReduction(tx, scope, actor.userId, operationId, book, saved);
+      current();
+      return original.receipt;
+    });
+  }
+
+  reduceCharge(p: Params, raw: unknown, header: string | undefined): Promise<ClaimReductionOriginal> {
+    const input = claimChargeReduction.safeParse(raw).data;
+    if (!input || input.operationId !== header) throw new BadRequestException("请核对原号、原检查、实赔交易、核减金额和合同依据");
+    return this.within(p, "write", CLAIM_VERIFY, async (tx, scope, actor, book) => {
+      if (!has("rental-os:order:fee-review")) throw denied();
+      const current = claimFundAccess(tx, scope), key = claimKey(actor.userId, input.operationId);
+      const { result } = await this.services.foundation.idempotent.executeInTransaction<ReductionStored>({
+        tenantId: scope.tenantId, orderId: scope.orderId, action: reductionAction, key, fallbackKey: key,
+        request: reductionRequest(scope, actor.userId, input), replay: async response => {
+          const saved = await this.services.foundation.receipts.find(scope.tenantId, reductionAction, key, tx);
+          if (!saved || !same(saved.response, response)) throw claimMismatch();
+          return readReduction(tx, scope, actor.userId, input.operationId, book, saved);
+        }, run: async () => {
+          const writer = this.services.chargeWriter;
+          if (!writer) throw new ServiceUnavailableException("原费用裁定服务尚未接入");
+          const loaded = await this.load(tx, scope, book);
+          const detail = await this.withFundSources(tx, scope, book, loaded);
+          current();
+          // 费用行、检查修订和原收据必须同时生效。业务拒绝同样留在原操作下，失联只能查原号。
+          await tx.$executeRaw(sql`SAVEPOINT rental_claim_reduction`);
+          try {
+            const entry = await applyClaimReduction(tx, writer, scope, actor.userId, book, detail, input);
+            current();
+            await tx.$executeRaw(sql`RELEASE SAVEPOINT rental_claim_reduction`);
+            return entry;
+          } catch (error) {
+            if (!(error instanceof ConflictException) && !(error instanceof BadRequestException)) throw error;
+            await tx.$executeRaw(sql`ROLLBACK TO SAVEPOINT rental_claim_reduction`);
+            await tx.$executeRaw(sql`RELEASE SAVEPOINT rental_claim_reduction`);
+            return refusedReduction(scope, actor.userId, input, error.message);
+          }
+        }
+      }, tx);
+      current();
+      return result.receipt;
+    }).catch(error => {
+      if (isPrismaKnownRequestError(error) && (error.code === "P2034" || error.code === "P2002"
+        || error.code === "P2010" && ["40001", "40P01", "23505"].includes(String(error.meta?.code))))
+        throw new ConflictException("原费用或分款发生并发变化，请按原核减操作号核对");
+      throw error;
+    });
   }
 
   fundLinks(p: Params) {

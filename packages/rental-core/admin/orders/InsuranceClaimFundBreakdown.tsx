@@ -124,12 +124,42 @@ export function IndividualLossFunds({ rows, showInsurance = true }: { rows: Loss
         { key: "refunded", label: t("本损失客户实退"), value: money(loss.customer?.refunded) },
         { key: "captured", label: t("本损失客户抵扣"), value: money(loss.customer?.captured) },
         { key: "net", label: t("本损失客户已核净额"), value: money(loss.customer?.net) },
-        { key: "overpayment", label: t("本损失客户多收待核退"), value: money(loss.customerOverpayment) },
+        { key: "overpayment", label: t("本损失客户多收待核退"), value: money(loss.customerSameLoss === undefined
+          ? loss.customerOverpayment : loss.customerSameLoss?.refundPending) },
         { key: "partner", label: t("本损失合作责任金额"), value: money(loss.partner?.responsibility) },
         { key: "compensation", label: t("本损失租赁商已核实得"), value: money(loss.tenantCompensation) },
         { key: "excess", label: t("本损失超核损额"), value: money(loss.compensationExcess) },
         { key: "gaps", label: t("待核依据"), value: insuranceClaimFundReasons(t, loss.gaps), wide: true }
       ]} />
+      <RecordDisclosure title={t("客户费用裁定与复核")}>
+        {loss.customerLiability ? <RecordDetailStack>
+          <RecordFacts items={[
+            { key: "initial", label: t("首次核定客户应收"), value: money(loss.customerLiability.initialCharge) },
+            { key: "current", label: t("当前核定客户应收"), value: money(loss.customerLiability.currentCharge) },
+            { key: "reduced", label: t("历次费用核减"), value: money(loss.customerLiability.reduced) },
+            { key: "increased", label: t("历次费用增加"), value: money(loss.customerLiability.increased) },
+            { key: "at", label: t("原费用核定时刻（UTC）"),
+              value: insuranceCaseTime(loss.customerLiability.reviewedAt) ?? t("待核实"), wide: true }
+          ]} />
+          {loss.customerLiability.adjustments.map((adjustment, index) => <RecordFacts key={index} items={[
+            { key: "before", label: t("调整前原金额"), value: money(adjustment.fromAmount) },
+            { key: "after", label: t("调整后原金额"), value: money(adjustment.toAmount) },
+            { key: "at", label: t("原调整时间（UTC）"), value: insuranceCaseTime(adjustment.adjustedAt) ?? t("待核实"), wide: true },
+            { key: "reason", label: t("原因"), value: adjustment.reason || t("待核实"), wide: true }
+          ]} />)}
+          {!loss.customerLiability.adjustments.length && <span>{t("原件未列费用调整。")}</span>}
+        </RecordDetailStack> : <span>{t(loss.customerLiability === undefined
+          ? "旧版原件未提供客户费用裁定变化，待核实。" : "客户费用裁定依据待核实。")}</span>}
+      </RecordDisclosure>
+      <RecordDisclosure title={t("同损失客户原款")}>
+        {loss.customerSameLoss ? <RecordFacts items={[
+          { key: "received", label: t("同损失客户实收"), value: money(loss.customerSameLoss.received) },
+          { key: "captured", label: t("同损失客户押金抵扣"), value: money(loss.customerSameLoss.captured) },
+          { key: "refunded", label: t("同损失客户实退"), value: money(loss.customerSameLoss.refunded) },
+          { key: "net", label: t("同损失客户已核净额"), value: money(loss.customerSameLoss.net) }
+        ]} /> : <span>{t(loss.customerSameLoss === undefined
+          ? "旧版原件未提供同损失客户资金，待核实。" : "同损失客户资金依据待核实。")}</span>}
+      </RecordDisclosure>
       {showInsurance && <Table dataSource={beneficiaries.map(beneficiary => ({ beneficiary, value: loss.insurance[beneficiary] }))}
         rowKey="beneficiary" pagination={false} scroll={{ x: "max-content" }} columns={[
           { title: t("原受益方"), render: (_, row) => t(insuranceCaseBeneficiaries[row.beneficiary]) },
@@ -148,12 +178,14 @@ export function IndividualLossFunds({ rows, showInsurance = true }: { rows: Loss
     <Alert type="info" title={t(showInsurance ? "客户净额含本损失已核抵扣，实际收退分列。保险金额按原受益方分别核对。"
       : "客户净额含本损失已核抵扣，实际收退分列。")} />
     <p>{t("多收金额沿本次原账核定，实际退回沿原单余额及原退款收据核对。旧版或缺证保留待核。")}</p>
+    <p>{t("费用核减、免赔减免与同损失客户收退分别核对。独立费用沿原合同，实际退款沿原单和原收据核对。")}</p>
     {toggle}<Table dataSource={rows} rowKey={row => lossKey(row.source)} pagination={false} scroll={{ x: "max-content" }}
       compactRow={compact ? details : undefined} expandable={compact ? undefined : { expandedRowRender: details }} columns={[
         { title: t("原损失"), render: (_, row) => <DataTableText primary={lossLabel(row.source)}
           secondary={t("原检查修订") + " " + row.inspectionRevision} /> },
         { title: t("原始核损"), render: (_, row) => <InsuranceClaimAmount value={row.assessed} currency={row.currency} /> },
-        { title: t("本损失客户多收待核退"), render: (_, row) => <InsuranceClaimAmount value={row.customerOverpayment} currency={row.currency} /> },
+        { title: t("本损失客户多收待核退"), render: (_, row) => <InsuranceClaimAmount value={row.customerSameLoss === undefined
+          ? row.customerOverpayment : row.customerSameLoss?.refundPending} currency={row.currency} /> },
         { title: t("本损失租赁商已核实得"), render: (_, row) => <InsuranceClaimAmount value={row.tenantCompensation} currency={row.currency} /> },
         { title: t("本损失超核损额"), render: (_, row) => <InsuranceClaimAmount value={row.compensationExcess} currency={row.currency} /> },
         { title: t("待核依据"), render: (_, row) => insuranceClaimFundReasons(t, row.gaps) }

@@ -1,8 +1,9 @@
 /** 已获权案件对接原保单。报案和逐笔核款使用独立原号，查询只读取同一申请。 */
-import type { ClaimFundLink, ClaimPaymentCheck, ClaimSubmission, InsuranceClaimDetail,
+import type { ClaimChargeReduction, ClaimReductionOriginal, ClaimFundLink, ClaimPaymentCheck, ClaimSubmission, InsuranceClaimDetail,
   InsuranceClaimFundLinks, InsuranceClaimFundOriginal, InsuranceClaimOriginal } from "../src/insurance-claim";
 import type { RentalStaffClientPorts } from "./staff/ports";
-export type { ClaimFundReference, ClaimFundLink, InsuranceClaimFundLinks, InsuranceClaimFundAllocation,
+export type { ClaimChargeReduction, ClaimReductionOriginal, ClaimReductionReview,
+  ClaimFundReference, ClaimFundLink, InsuranceClaimFundLinks, InsuranceClaimFundAllocation,
   InsuranceClaimFundReceipt, InsuranceClaimFundOriginal,
   InsuranceClaimFundLine, InsuranceClaimLossFunds, InsuranceClaimCustomerFunds, InsuranceClaimFundSources, InsuranceClaimPartnerLine,
   InsuranceClaimPartnerReference, InsuranceClaimPartnerSources } from "../src/insurance-claim";
@@ -33,6 +34,13 @@ export function createRentalStaffInsuranceClaimsApi({ request }: RentalStaffClie
         { method: "POST", data, replayAfterRefresh: false, idempotencyKey: data.operationId }),
     fundLinkOriginal: (orderId: string, caseId: string, insuranceId: string, operationId: string) =>
       request<InsuranceClaimFundOriginal>(root(orderId, caseId, insuranceId) + "/fund-links/operations/" + segment(operationId),
+        { replayAfterRefresh: false }),
+    /** 实赔后按合同调整应付。结果不明只查原号，退款仍由原资金入口办理。 */
+    reduceCharge: (orderId: string, caseId: string, insuranceId: string, data: ClaimChargeReduction) =>
+      request<ClaimReductionOriginal>(root(orderId, caseId, insuranceId) + "/charge-reductions",
+        { method: "POST", data, replayAfterRefresh: false, idempotencyKey: data.operationId }),
+    reductionOriginal: (orderId: string, caseId: string, insuranceId: string, operationId: string) =>
+      request<ClaimReductionOriginal>(root(orderId, caseId, insuranceId) + "/charge-reductions/operations/" + segment(operationId),
         { replayAfterRefresh: false }),
     submit: (orderId: string, caseId: string, insuranceId: string, data: ClaimSubmission) =>
       commit(root(orderId, caseId, insuranceId) + "/submit", data),

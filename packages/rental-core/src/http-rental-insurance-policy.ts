@@ -9,6 +9,8 @@ export function rentalInsurancePermission(method: string, path: string) {
   const claim = /^\/[^/]+\/claims\/[^/]+(\/.*)?$/u.exec(suffix);
   if (claim) {
     const action = claim[1] ?? "";
+    if (verb === "GET" && /^\/charge-reductions\/operations\/[^/]+$/u.test(action)
+      || verb === "POST" && action === "/charge-reductions") return "rental-os:order:fee-review";
     if (verb === "GET" && /^\/fund-links(?:\/operations\/[^/]+)?$/u.test(action)) return CLAIM_VERIFY;
     if (verb === "GET" && /^(?:\/operations\/[^/]+)?$/u.test(action)) return INSURANCE_VIEW;
     if (verb !== "POST") return;

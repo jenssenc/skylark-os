@@ -136,7 +136,7 @@ const recoveryHandlers = new Map<Function, RentalRecoveryKind>([
     .map(handler => [handler, "fulfillment"] as const),
   ...[core.cancel, core.expirePendingOrder, core.settle, core.reviewOrderFeeReview, core.reviewExtensionRefund,
     core.refundServiceOccurrence, core.reviewInspectionException, core.recordInspectionExceptionCustomerResponse,
-    core.reReviewInspectionException, core.previewPartialLineCancellation, core.applyPartialLineCancellation,
+    core.reReviewInspectionException, insuranceClaims.reduceCharge, core.previewPartialLineCancellation, core.applyPartialLineCancellation,
     business.refundFunding, business.releaseFunding, business.failFunding,
     client.respondToFee, client.previewCancellation, client.cancelOrder]
     .map(handler => [handler, "settlement"] as const),
@@ -181,10 +181,10 @@ function unresolved(controller: Type<unknown>, handlers: readonly Function[], re
  * declarations must name actual controller functions and their reviewed boundary. */
 export const RENTAL_HTTP_REVIEWED_ACCESS: readonly RentalHttpAccessDeclaration[] = Object.freeze([
   ...reviewed(RentalInsuranceClaimController, [insuranceClaims.detail, insuranceClaims.original,
-    insuranceClaims.fundLinks, insuranceClaims.fundLinkOriginal], "buffered-read",
+    insuranceClaims.fundLinks, insuranceClaims.fundLinkOriginal, insuranceClaims.reductionOriginal], "buffered-read",
     "原案件与保单同一原订单，当前权限核对原号和材料范围，资金及材料分别投影"),
   ...reviewed(RentalInsuranceClaimController, [insuranceClaims.submit, insuranceClaims.verify, insuranceClaims.query,
-    insuranceClaims.linkFunds], "transactional-write",
+    insuranceClaims.linkFunds, insuranceClaims.reduceCharge], "transactional-write",
     "原案件、受益方、原交易核款和对外报案分别核权，原意图同事务提交，查询只读取同一请求并登记保险人回复"),
   ...reviewed(RentalInsuranceController, [insurance.catalog, insurance.list, insurance.detail, insurance.original], "buffered-read",
     "原主体、订单地点及保险查看权内核对真实产品、保单与本人收据"),

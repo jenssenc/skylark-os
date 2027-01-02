@@ -29,6 +29,16 @@ export class RentalInsuranceClaimController {
     return this.claims.insurance.linkFunds(target, input, rentalHttpIdempotencyKey(req));
   }
 
+  @Post("charge-reductions") @HttpCode(200) @Header("Cache-Control", "private, no-store")
+  reduceCharge(@Param() target: Params, @Body() input: unknown, @Req() req: Request) {
+    return this.claims.insurance.reduceCharge(target, input, rentalHttpIdempotencyKey(req));
+  }
+
+  @Get("charge-reductions/operations/:operationId") @Header("Cache-Control", "private, no-store")
+  reductionOriginal(@Param() target: Params, @Param("operationId") id: string) {
+    return this.claims.insurance.reductionOriginal(target, id);
+  }
+
   @Post("submit") @HttpCode(200) @Header("Cache-Control", "private, no-store")
   submit(@Param() target: Params, @Body() input: unknown, @Req() req: Request) {
     return this.claims.insurance.submit(target, input, rentalHttpIdempotencyKey(req));

@@ -7409,13 +7409,14 @@ export interface RentalInspectionRecord {
       operator: string;
       respondedAt: string;
     }>;
-    /** 客户申诉后的正式金额复核，只追加前后金额，不覆盖原裁定事实。 */
+    /** 申诉复核和实赔核减均在原裁定后追加。实赔核减按当时的回应条数区分各轮，私有核款依据留在原收据。 */
     adjustmentHistory?: Array<{
       fromAmount: number;
       toAmount: number;
       reason: string;
       operator: string;
       adjustedAt: string;
+      paymentReview?: { responseCount: number; receiptKey: string };
     }>;
   }>;
   attachments: string[];
