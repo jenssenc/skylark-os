@@ -1,6 +1,7 @@
 /** Rental 官网登录态业务请求由宿主原 JSON 运输执行。
  * 当前客户身份、刷新和迟到响应由宿主维护，金额、授权与原结果沿服务端裁定。 */
-import type { ClientCatalogResponse, ClientOrderView, ClientPaymentIntentResponse } from "../../src/client-contracts";
+import type { ClientCatalogResponse, ClientFeeItemsResponse, ClientFeeResponseReceipt, ClientFeeResponseRequest,
+  ClientFeeResponseResult, ClientOrderView, ClientPaymentIntentResponse } from "../../src/client-contracts";
 import type { RentalFundingBalance, RentalOrderExtension } from "../../src/contracts";
 import { assertSupportedCatalogVersion } from "./catalog";
 import type {
@@ -34,6 +35,11 @@ import type {
 
 /** 原宿主 authedJson 负责响应解包、错误实例及安全 GET 刷新；业务写入沿原策略执行一次。 */
 export type RentalWebsiteSessionRequest = <T>(path: string, init?: RequestInit) => Promise<T>;
+
+function inspectionFeePath(orderId: string, inspectionId: string, exceptionIndex: number) {
+  if (!Number.isSafeInteger(exceptionIndex) || exceptionIndex < 0) throw new Error("检查异常序号无效");
+  return `/orders/${encodeURIComponent(orderId)}/fee-items/${encodeURIComponent(inspectionId)}/${exceptionIndex}`;
+}
 
 export function createRentalWebsiteSessionClient(authedJson: RentalWebsiteSessionRequest) {
   return {
@@ -137,6 +143,22 @@ export function createRentalWebsiteSessionClient(authedJson: RentalWebsiteSessio
     },
     order(id: string) {
       return authedJson<Record<string, any>>(`/orders/${encodeURIComponent(id)}`, { cache: 'no-store' });
+    },
+    feeItems(orderId: string) {
+      return authedJson<ClientFeeItemsResponse>(`/orders/${encodeURIComponent(orderId)}/fee-items`, { cache: 'no-store' });
+    },
+    /** 每次回应只派发一遍。失联后用原客户和原操作号读取收据，不从当前费用状态推断。 */
+    respondToFee(orderId: string, inspectionId: string, exceptionIndex: number, input: ClientFeeResponseRequest, operationKey: string) {
+      if (!input.expectedVersion || !/^[a-f0-9]{64}$/.test(input.expectedVersion) || !operationKey.trim()
+        || operationKey.length > 191) throw new Error("请重新读取费用和核对原操作号");
+      return authedJson<ClientFeeResponseResult>(inspectionFeePath(orderId, inspectionId, exceptionIndex) + '/response', {
+        method: 'POST', cache: 'no-store', redirect: 'error', headers: { 'Idempotency-Key': operationKey },
+        body: JSON.stringify({ decision: input.decision, reason: input.reason, expectedVersion: input.expectedVersion }),
+      });
+    },
+    feeResponseReceipt(orderId: string, inspectionId: string, exceptionIndex: number, operationKey: string) {
+      return authedJson<ClientFeeResponseReceipt>(inspectionFeePath(orderId, inspectionId, exceptionIndex) + '/response-receipt',
+        { cache: 'no-store', redirect: 'error', headers: { 'Idempotency-Key': operationKey } });
     },
     paymentCapabilities() {
       return authedJson<{

@@ -26,6 +26,7 @@ import { ClientTaskWorkbench } from "../features/ai-native/ClientTaskWorkbench";
 import { EnterpriseExtensionApproval } from "../components/EnterpriseExtensionApproval";
 import { EnterpriseExchangeProgress } from "../components/EnterpriseExchangeProgress";
 import { ClaimMaterials } from "../components/ClaimMaterials";
+import { OrderFees } from "../components/OrderFees";
 import { OrderDispatchProgress } from "../components/OrderDispatchProgress";
 import { EnterpriseExchangeRequest } from "../components/EnterpriseExchangeRequest";
 import { ClientRegisteredEntryActions } from "../features/ai-native/ClientRegisteredEntryActions";
@@ -715,6 +716,9 @@ function OrderDetail() {
                     : (en ? "Fulfillment records are pending verification." : "履约明细待核实。")}</p>}
                   {!shipped && <p>{en ? "Actual collection and return times are pending verification." : "实际领取与归还时刻待核实。"}</p>}
                 </section>
+                {record && session?.customer.customerType === "personal" && <OrderFees key={"fees" + businessIdentity + revision}
+                  orderId={order.id} currency={order.currency} scope={businessIdentity} current={record.current} en={en}
+                  canRespond={currentWorkspace?.membershipStatus === "active"} />}
                 {record && session?.customer.customerType === "personal" && <ClaimMaterials key={businessIdentity} orderId={order.id} current={record.current} en={en} />}
                 {record && session?.customer.customerType === "personal" && <OrderDispatchProgress key={"dispatch" + businessIdentity}
                   orderId={order.id} current={record.current} en={en} shipped={shipped} />}

@@ -22,6 +22,7 @@ const sessionApi = createRentalWebsiteSessionClient(authedJson);
 | 企业政策、批准、委托、续租、换货与原结果 | [企业工作流 HTTP](<../../../src/http-enterprise-workflows.controller.ts>)及客户 HTTP → 原企业授权与业务服务 | [企业建单](<https://github.com/JinPen-G/Nativark/blob/1999dd8bb0cb84f07a6ef16935853aa895835ba0/apps/tenant-website/src/components/useEnterpriseOrderSubmission.ts>)、[续租](<https://github.com/JinPen-G/Nativark/blob/1999dd8bb0cb84f07a6ef16935853aa895835ba0/apps/tenant-website/src/components/EnterpriseExtensionApproval.tsx>)、[换货](<https://github.com/JinPen-G/Nativark/blob/1999dd8bb0cb84f07a6ef16935853aa895835ba0/apps/tenant-website/src/components/enterprise-exchange-request.ts>) |
 | 本人订单列表、建单与原订单 | 客户 HTTP → 客户应用及原 Core | [订单页](<https://github.com/JinPen-G/Nativark/blob/1999dd8bb0cb84f07a6ef16935853aa895835ba0/apps/tenant-website/src/pages/OrderPages.tsx>)与真实预约 |
 | 支付能力与支付意图 | 客户 HTTP → 原支付运行及原金额裁定 | 订单页 |
+| 本人费用、确认与异议 | `feeItems` 核对费用与调整历史，`respondToFee` 携带所见版本与原操作号。失联只调用 `feeResponseReceipt` | [本人订单费用](<../../website-ui/components/OrderFees.tsx>) |
 | 地址、优惠券和通知 | 客户 HTTP → 原客户、会员及通知应用 | [账户页](<https://github.com/JinPen-G/Nativark/blob/1999dd8bb0cb84f07a6ef16935853aa895835ba0/apps/tenant-website/src/pages/AccountPage.tsx>)与真实预约 |
 
 普通客户读取沿本人及正式公开范围。企业请求继续经专用企业关系、角色、空间、付费及字段投影授权。工厂每次调用宿主原请求函数，当前会话及范围由运输与业务服务复验。

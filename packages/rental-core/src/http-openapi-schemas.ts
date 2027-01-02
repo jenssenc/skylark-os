@@ -53,6 +53,17 @@ import { AI_CATEGORY_DRAFT_HTTP_SCHEMAS, AI_EXTENSION_PREVIEW_HTTP_SCHEMAS } fro
 import { aiLeafToOpenApi30 } from "./http-openapi-json-schema";
 import { adminContainerRadiusInput, adminControlRadiusInput, storedAdminRadiusSchema, rentalCategoryCodeSchema, stringSchema, numberSchema, booleanSchema, objectSchema, ref, arrayOf, objectOf, type SchemaObject } from "./http-openapi-contract";
 
+const clientFeeItemProperties = {
+  inspectionId: stringSchema, exceptionIndex: numberSchema, stage: { type: "string", enum: ["pickup", "return"] }, code: stringSchema, description: stringSchema,
+  amount: numberSchema, currency: stringSchema, reviewedAt: { type: "string", format: "date-time" },
+  responseVersion: { type: "string", pattern: "^[a-f0-9]{64}$" },
+  responseReason: stringSchema, respondedAt: { type: "string", format: "date-time" },
+  adjustments: arrayOf(objectOf({ fromAmount: numberSchema, toAmount: numberSchema, reason: stringSchema, adjustedAt: { type: "string", format: "date-time" } }, ["fromAmount", "toAmount", "reason", "adjustedAt"], false)),
+  history: arrayOf(objectOf({ decision: { type: "string", enum: ["confirmed", "disputed"] }, reason: stringSchema, respondedAt: { type: "string", format: "date-time" } }, ["decision", "reason", "respondedAt"], false)),
+  evidenceCount: numberSchema
+} satisfies Record<string, SchemaObject>;
+const clientFeeItemRequired = ["inspectionId", "exceptionIndex", "stage", "code", "description", "amount", "currency", "responseStatus", "adjustments", "history", "evidenceCount"];
+
 export const RENTAL_HTTP_COMPONENT_SCHEMAS: Record<string, SchemaObject> = {
   ...RENTAL_MARKETING_SCHEMAS,
   ...RENTAL_ASSET_SCHEDULE_SCHEMAS,
@@ -1541,20 +1552,20 @@ export const RENTAL_HTTP_COMPONENT_SCHEMAS: Record<string, SchemaObject> = {
     false
   ),
   ClientFeeItem: objectOf(
-    {
-      inspectionId: stringSchema, exceptionIndex: numberSchema, stage: { type: "string", enum: ["pickup", "return"] }, code: stringSchema, description: stringSchema,
-      amount: numberSchema, currency: stringSchema, reviewedAt: { type: "string", format: "date-time" },
-      responseStatus: { type: "string", enum: ["pending", "confirmed", "disputed"] }, responseReason: stringSchema, respondedAt: { type: "string", format: "date-time" },
-      adjustments: arrayOf(objectOf({ fromAmount: numberSchema, toAmount: numberSchema, reason: stringSchema, adjustedAt: { type: "string", format: "date-time" } }, ["fromAmount", "toAmount", "reason", "adjustedAt"], false)),
-      history: arrayOf(objectOf({ decision: { type: "string", enum: ["confirmed", "disputed"] }, reason: stringSchema, respondedAt: { type: "string", format: "date-time" } }, ["decision", "reason", "respondedAt"], false)),
-      evidenceCount: numberSchema
-    },
-    ["inspectionId", "exceptionIndex", "stage", "code", "description", "amount", "currency", "responseStatus", "adjustments", "history", "evidenceCount"],
+    { ...clientFeeItemProperties, responseStatus: { type: "string", enum: ["pending", "confirmed", "disputed"] } },
+    clientFeeItemRequired,
     false
   ),
-  ClientFeeItemsResponse: objectOf({ apiVersion: stringSchema, orderId: stringSchema, items: arrayOf(ref("ClientFeeItem")), pendingCount: numberSchema }, ["apiVersion", "orderId", "items", "pendingCount"], false),
-  ClientFeeResponseRequest: objectOf({ decision: { type: "string", enum: ["confirmed", "disputed"] }, reason: stringSchema }, ["decision", "reason"]),
+  ClientResolvedFeeItem: objectOf(
+    { ...clientFeeItemProperties, responseStatus: { type: "string", enum: ["not_required"] } }, clientFeeItemRequired, false
+  ),
+  ClientFeeItemsResponse: objectOf({ apiVersion: stringSchema, orderId: stringSchema, items: arrayOf(ref("ClientFeeItem")),
+    resolvedItems: arrayOf(ref("ClientResolvedFeeItem")), pendingCount: numberSchema }, ["apiVersion", "orderId", "items", "pendingCount"], false),
+  ClientFeeResponseRequest: objectOf({ decision: { type: "string", enum: ["confirmed", "disputed"] }, reason: stringSchema,
+    expectedVersion: { type: "string", pattern: "^[a-f0-9]{64}$" } }, ["decision", "reason"]),
   ClientFeeResponseResult: objectOf({ apiVersion: stringSchema, item: ref("ClientFeeItem"), replayed: booleanSchema }, ["apiVersion", "item", "replayed"], false),
+  ClientFeeResponseConflict: objectOf({ statusCode: { type: "integer", enum: [409] }, message: stringSchema,
+    code: { type: "string", enum: ["fee_version_changed", "fee_response_snapshot_unavailable"] } }, ["statusCode", "message"], false),
   ClientFeeResponseReceipt: {
     oneOf: [
       objectOf({ apiVersion: stringSchema, orderId: stringSchema, inspectionId: stringSchema,
@@ -1563,7 +1574,11 @@ export const RENTAL_HTTP_COMPONENT_SCHEMAS: Record<string, SchemaObject> = {
       objectOf({ apiVersion: stringSchema, orderId: stringSchema, inspectionId: stringSchema,
         exceptionIndex: { type: "integer", minimum: 0 }, operationKey: stringSchema, status: { type: "string", enum: ["committed"] },
         decision: { type: "string", enum: ["confirmed", "disputed"] }, respondedAt: { type: "string", format: "date-time" } },
-      ["apiVersion", "orderId", "inspectionId", "exceptionIndex", "operationKey", "status", "decision", "respondedAt"], false)
+      ["apiVersion", "orderId", "inspectionId", "exceptionIndex", "operationKey", "status", "decision", "respondedAt"], false),
+      objectOf({ apiVersion: stringSchema, orderId: stringSchema, inspectionId: stringSchema,
+        exceptionIndex: { type: "integer", minimum: 0 }, operationKey: stringSchema, status: { type: "string", enum: ["rejected"] },
+        code: { type: "string", enum: ["fee_version_changed"] }, message: stringSchema },
+      ["apiVersion", "orderId", "inspectionId", "exceptionIndex", "operationKey", "status", "code", "message"], false)
     ]
   },
   ClientMembershipStatus: objectOf(

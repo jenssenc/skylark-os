@@ -1,7 +1,7 @@
 import { themeBehavior } from "../../core/theme-behavior";
 import { captureWaitlist, waitlist } from "../../api/waitlist";
 import { cancelledSearchDemand, orderSourceFacts } from "../waitlist/order-source";
-import type { EnterpriseExchangeApprovalView, ClientCatalogResponse, ClientFeeItemView, ClientFulfillmentView, ClientOrderView, RentalFundingBalance, RentalOrderExtension } from "@rental-os/shared";
+import type { EnterpriseExchangeApprovalView, ClientCatalogResponse, ClientFeeItemsResponse, ClientFulfillmentView, ClientOrderView, RentalFundingBalance, RentalOrderExtension } from "@rental-os/shared";
 import { cancelOrder, fetchFeeItems, fetchFulfillment, fetchFunding, fetchOrder, listExtensions, previewCancellation, readCancellationReceipt, readFeeResponseReceipt, respondToFee, readBookingHostCapabilities } from "../../api/orders";
 import { captureCancellation } from "./cancellation";
 import { captureFeeResponse, pendingFeeResponses } from "./fee-response";
@@ -99,17 +99,44 @@ interface OrderData {
   exchangeConsentTarget: OrderData["exchangeRequests"][number] | null;
   /* MP-11 费用确认与异议 */
   feeAvailable: boolean;
+  feeLoading: boolean;
   feeLoadError: string;
   feePending: number;
   feeReferences: ReturnType<typeof pendingFeeResponses>;
   feeReferenceError: string;
   feeReceiptText: string;
-  feeItems: Array<{ key: string; inspectionId: string; exceptionIndex: number; sourceLabel: string; stage: string; description: string; amount: number; currency: string; statusLabel: string; statusTone: string; actionable: boolean; pendingReference: boolean; note: string }>;
+  feeReceiptRejected: boolean;
+  feeResolvedNote: string;
+  feeItems: Array<{
+    key: string;
+    inspectionId: string;
+    exceptionIndex: number;
+    sourceLabel: string;
+    stage: string;
+    description: string;
+    amount: number;
+    currency: string;
+    statusLabel: string;
+    statusTone: string;
+    responseVersion: string;
+    resolved: boolean;
+    resolvedHeading: boolean;
+    actionable: boolean;
+    pendingReference: boolean;
+    note: string;
+    reviewedAt: string;
+    historyKnown: boolean;
+    adjustmentsKnown: boolean;
+    history: Array<{ key: string; decision: string; reason: string; at: string; originalAt: string }>;
+    adjustments: Array<{ key: string; before: string; after: string; reason: string; at: string; originalAt: string }>;
+  }>;
+  feeHistoryKey: string;
   showFee: boolean;
   feeMode: "confirm" | "dispute";
   feeTargetLabel: string;
   feeTargetAmount: number | null;
   feeTargetCurrency: string;
+  feeTargetVersion: string;
   feeReason: string;
   feeReasons: string[];
   feeSubmitting: boolean;
@@ -193,17 +220,22 @@ function initialOrderData(view: ViewState): OrderData {
     exchangeConsentReason: "",
     exchangeConsentTarget: null,
     feeAvailable: false,
+    feeLoading: false,
     feeLoadError: "",
     feePending: 0,
     feeReferences: [],
     feeReferenceError: "",
     feeReceiptText: "",
+    feeReceiptRejected: false,
+    feeResolvedNote: "",
     feeItems: [],
+    feeHistoryKey: "",
     showFee: false,
     feeMode: "confirm",
     feeTargetLabel: "",
     feeTargetAmount: null,
     feeTargetCurrency: "",
+    feeTargetVersion: "",
     feeReason: "",
     feeReasons: DISPUTE_REASONS,
     feeSubmitting: false,
@@ -464,6 +496,15 @@ Page({
     if (!session) return this.withdrawOrder(blockedState("请登录后核对原订单", "", "去登录", "login"));
     if (!this.orderId) return this.withdrawOrder(blockedState("缺少原订单编号", "请从本人订单重新进入。", "回订单列表", "none"));
     const token = ++this.loadVersion; this.exchangeLoadVersion++; this.exchangeApprovalRows = [];
+    // 刷新会重读费用版本。尚未提交的弹窗须重新选择，原操作与已核收据继续沿原号核对。
+    const keepFeeResult = this.data.feePendingKey || !!this.data.feeReceiptText;
+    if (!keepFeeResult) {
+      this.feeInspectionId = "";
+      this.feeExceptionIndex = 0;
+    }
+    this.setData({ feeLoading: true, ...(!keepFeeResult ? {
+      showFee: false, feeTargetLabel: "", feeTargetAmount: null, feeTargetCurrency: "", feeTargetVersion: "", feeReason: "", feeError: ""
+    } : {}) });
     this.setData({ exchangeRequests: [], exchangeLoadError: "", exchangeLoading: false, exchangeBlocked: true, exchangePending: false, showExchangeConsent: false, exchangeConsentReason: "", exchangeConsentTarget: null, exchangeConfirming: false });
     try {
       // 深链接/历史进入：订单属于其他服务时先经服务端切换（保护未提交清单）。
@@ -498,8 +539,14 @@ Page({
         listExtensions(this.orderId).catch(() => [] as RentalOrderExtension[]),
         // 费用确认/异议未开通时服务端返回 404/501/503 → 如实标记“未开通”；其他错误（网络等）只标记“暂时读不到”，不冒充未开通。
         fetchFeeItems(this.orderId).then(r => {
-          if (r?.orderId !== this.orderId || !Array.isArray(r.items)) throw new ApiError("INVALID_RESPONSE", "费用明细与原订单不一致");
-          return { available: true, items: r.items, pending: r.pendingCount, loadError: "" };
+          if (r?.apiVersion !== "v1" || r.orderId !== this.orderId || !Array.isArray(r.items)
+            || r.resolvedItems !== undefined && !Array.isArray(r.resolvedItems))
+            throw new ApiError("INVALID_RESPONSE", "费用明细与原订单不一致");
+          const allItems = [...r.items, ...(r.resolvedItems ?? [])];
+          if (new Set(allItems.map(item => JSON.stringify([item.inspectionId, item.exceptionIndex]))).size !== allItems.length
+            || r.resolvedItems?.some(item => item.responseStatus !== "not_required" || item.amount !== 0))
+            throw new ApiError("INVALID_RESPONSE", "费用明细与调零历史依据不一致，请重新核对。");
+          return { available: true, items: r.items, resolvedItems: r.resolvedItems, pendingCount: r.pendingCount, loadError: "" };
         }).catch(error => {
           if (isApiError(error) && [401, 403].includes(error.status)) throw error;
           return contractMissing(error) ? { available: false, loadError: "" } : { available: true, loadError: describeError(error).message };
@@ -528,8 +575,13 @@ Page({
         return this.withdrawOrder(blockedState("订单暂不可访问", "该订单不属于你，或所属服务当前不可访问。", "回订单列表", "none"));
       }
       // 只有留在原页、原身份下的普通下拉刷新失败时才保留已有内容。
-      if (this.data.order) toast("刷新失败，已保留已加载的订单信息");
+      if (this.data.order) {
+        this.setData({ feeLoadError: "本次未能重新核实费用，请刷新原订单后再办理。" });
+        toast("刷新失败，已保留已加载的订单信息");
+      }
       else this.setData({ view: errorState(error) });
+    } finally {
+      if (token === this.loadVersion) this.setData({ feeLoading: false });
     }
   },
 
@@ -651,7 +703,14 @@ Page({
     navigate(buildUrl(ROUTES.exchange, { id: this.orderId, service: currentServiceCode() }));
   },
 
-  render(order: ClientOrderView, funding: RentalFundingBalance | undefined, fulfillment: ClientFulfillmentView | undefined, extensions: RentalOrderExtension[], fees: { available: boolean; items?: ClientFeeItemView[]; pending?: number; loadError: string }, catalog?: ClientCatalogResponse) {
+  render(
+    order: ClientOrderView,
+    funding: RentalFundingBalance | undefined,
+    fulfillment: ClientFulfillmentView | undefined,
+    extensions: RentalOrderExtension[],
+    fees: Partial<Pick<ClientFeeItemsResponse, "items" | "resolvedItems" | "pendingCount">> & { available: boolean; loadError: string },
+    catalog?: ClientCatalogResponse
+  ) {
     const knownZone = zoneOf(currentServiceCode());
     const timeZone = knownZone ?? "Asia/Shanghai";
     const currency = order.currency ?? "";
@@ -696,15 +755,15 @@ Page({
     const localDelivery = isDeliveryMode(order.fulfillmentMode);
     const shipped = order.fulfillmentMode === "carrier_shipping";
     const modeLabel = fulfillmentLabel(order.fulfillmentMode);
-    const feeItems = (fees.items ?? []).map((item) => {
+    const feeItems = [...(fees.items ?? []), ...(fees.resolvedItems ?? [])].map((item, index) => {
+      const resolved = item.responseStatus === "not_required";
+      const responseVersion = typeof item.responseVersion === "string" && item.responseVersion.trim() ? item.responseVersion : "";
       const noteParts: string[] = [];
+      if (item.responseStatus === "pending" && !responseVersion)
+        noteParts.push("当前费用缺少可核对版本，请刷新原订单或联系商户核实。");
       let pendingReference = false;
       try { pendingReference = !!captureFeeResponse(order.id, item.inspectionId, item.exceptionIndex).pending(); }
       catch { pendingReference = true; }
-      if (item.adjustments.length) {
-        const last = item.adjustments[item.adjustments.length - 1];
-        noteParts.push(`商户已把金额调整为 ${formatMoney(last.toAmount, item.currency || undefined)}`);
-      }
       if (item.responseReason) noteParts.push(`你的说明：${item.responseReason}`);
       if (item.evidenceCount) noteParts.push(`商户上传凭证 ${item.evidenceCount} 项`);
       return {
@@ -717,11 +776,33 @@ Page({
         description: item.description || chargeLabel(item.code),
         amount: item.amount,
         currency: item.currency,
-        statusLabel: item.responseStatus === "confirmed" ? "已确认" : item.responseStatus === "disputed" ? "已提异议" : "待确认",
-        statusTone: item.responseStatus === "confirmed" ? "success" : item.responseStatus === "disputed" ? "warning" : "danger",
-        actionable: item.responseStatus === "pending",
+        statusLabel: resolved ? "已调零 · 无需再次回应" : item.responseStatus === "confirmed" ? "已确认"
+          : item.responseStatus === "disputed" ? "已提异议" : item.responseStatus === "pending" ? "待确认" : "回应状态待核实",
+        statusTone: resolved ? "neutral" : item.responseStatus === "confirmed" ? "success" : item.responseStatus === "disputed" ? "warning" : "danger",
+        responseVersion,
+        resolved,
+        resolvedHeading: resolved && index === (fees.items?.length ?? 0),
+        actionable: item.responseStatus === "pending" && !!responseVersion,
         pendingReference,
-        note: noteParts.join("；")
+        note: noteParts.join("\n"),
+        reviewedAt: formatBusinessDateTime(item.reviewedAt, timeZone),
+        historyKnown: Array.isArray(item.history),
+        adjustmentsKnown: Array.isArray(item.adjustments),
+        history: (Array.isArray(item.history) ? item.history : []).map((row, index) => ({
+          key: "response:" + index,
+          decision: row.decision === "confirmed" ? "确认费用" : row.decision === "disputed" ? "提出异议" : "回应状态待核实",
+          reason: row.reason || "原记录未提供说明",
+          at: formatBusinessDateTime(row.respondedAt, timeZone),
+          originalAt: row.respondedAt || "时间待提供"
+        })),
+        adjustments: (Array.isArray(item.adjustments) ? item.adjustments : []).map((row, index) => ({
+          key: "adjustment:" + index,
+          before: formatMoney(row.fromAmount, item.currency || undefined),
+          after: formatMoney(row.toAmount, item.currency || undefined),
+          reason: row.reason || "原记录未提供说明",
+          at: formatBusinessDateTime(row.adjustedAt, timeZone),
+          originalAt: row.adjustedAt || "时间待提供"
+        }))
       };
     });
     const feeTarget = this.data.showFee ? feeItems.find(row => row.inspectionId === this.feeInspectionId
@@ -729,7 +810,7 @@ Page({
     this.setData({
       view: readyState(),
       ...(this.data.showFee ? { feeTargetLabel: feeTarget?.description ?? "原检查 " + this.feeInspectionId + " · 异常项 " + (this.feeExceptionIndex + 1),
-        feeTargetAmount: feeTarget?.amount ?? null, feeTargetCurrency: feeTarget?.currency ?? "" } : {}),
+        feeTargetAmount: feeTarget?.amount ?? null, feeTargetCurrency: feeTarget?.currency ?? "", feeTargetVersion: "" } : {}),
       aiEntryActionsAvailable: this.aiOrderFactsActive && order.id === this.orderId && currentSession()?.customer.customerType === 'personal',
       aiEntryActionsContext: JSON.stringify([contextVersion(), currentServiceCode(), currentSession()?.customer.customerId,
         order.id, order.updatedAt, this.loadVersion]),
@@ -775,7 +856,10 @@ Page({
       feeAvailable: fees.available,
       feeLoadError: fees.loadError,
       feeItems,
-      feePending: fees.pending ?? feeItems.filter((row) => row.actionable).length
+      feeHistoryKey: "",
+      feePending: fees.pendingCount ?? (fees.items ?? []).filter(row => row.responseStatus === "pending").length,
+      feeResolvedNote: fees.resolvedItems === undefined ? "原接口未提供调零费用历史，待核实。"
+        : fees.resolvedItems.length ? "" : "原记录未列调零费用历史。"
     });
   },
 
@@ -926,6 +1010,13 @@ Page({
   },
 
   /* ---------- MP-11 费用确认与异议 ---------- */
+  onToggleFeeHistory(event: WechatMiniprogram.TouchEvent) {
+    if (!this.currentOrder() || !this.data.feeAvailable) return;
+    const key = event.currentTarget.dataset.key;
+    if (!this.data.feeItems.some(row => row.key === key)) return;
+    this.setData({ feeHistoryKey: this.data.feeHistoryKey === key ? "" : key });
+  },
+
   refreshFeeReferences() {
     if (!this.currentOrder()) return;
     try {
@@ -936,7 +1027,7 @@ Page({
   },
 
   onFeeOriginal(event: WechatMiniprogram.TouchEvent) {
-    if (!this.currentOrder() || this.data.feeSubmitting) return;
+    if (!this.currentOrder() || this.data.feeLoading || this.data.feeSubmitting) return;
     const ref = this.data.feeReferences.find(row => row.key === event.currentTarget.dataset.key);
     if (!ref) return;
     const item = this.data.feeItems.find(row => row.inspectionId === ref.inspectionId && row.exceptionIndex === ref.exceptionIndex);
@@ -944,12 +1035,12 @@ Page({
     this.feeExceptionIndex = ref.exceptionIndex;
     this.setData({ showFee: true, feeTargetLabel: item?.description ?? "原检查 " + ref.inspectionId + " · 异常项 " + (ref.exceptionIndex + 1),
       feeTargetAmount: item?.amount ?? null, feeTargetCurrency: item?.currency ?? "", feeReason: "", feeError: "",
-      feeReceiptText: "", feePendingKey: true, feeOperationKey: ref.operationKey });
+      feeTargetVersion: "", feeReceiptText: "", feeReceiptRejected: false, feePendingKey: true, feeOperationKey: ref.operationKey });
   },
 
   async onReadFeeReceipt() {
     const version = contextVersion(), load = this.loadVersion;
-    if (!this.currentOrder(version) || !this.data.showFee || this.data.feeSubmitting
+    if (!this.currentOrder(version) || this.data.feeLoading || !this.data.showFee || this.data.feeSubmitting
       || !this.data.feePendingKey || !this.data.feeOperationKey) return;
     const inspectionId = this.feeInspectionId, exceptionIndex = this.feeExceptionIndex, key = this.data.feeOperationKey;
     let owner: ReturnType<typeof captureFeeResponse> | undefined;
@@ -962,15 +1053,20 @@ Page({
       if (!this.currentOrder(version, load) || !owner.current()) return;
       if (owner.pending() !== key || receipt?.apiVersion !== "v1" || receipt.orderId !== this.orderId
         || receipt.inspectionId !== inspectionId || receipt.exceptionIndex !== exceptionIndex || receipt.operationKey !== key
-        || !["committed", "unknown"].includes(receipt.status)) throw new Error("原费用回应收据与本次定位不一致，请保留原号核对。");
+        || !["committed", "unknown", "rejected"].includes(receipt.status)) throw new Error("原费用回应收据与本次定位不一致，请保留原号核对。");
       if (receipt.status === "unknown") throw new Error("尚未查到原费用回应的已提交收据，请保留原号继续查询，不能重新提交。");
-      if (!["confirmed", "disputed"].includes(receipt.decision) || !receipt.respondedAt || !Number.isFinite(Date.parse(receipt.respondedAt)))
+      if (receipt.status === "rejected" && receipt.code !== "fee_version_changed")
+        throw new Error("原费用回应拒绝依据不完整，请保留原号继续核对。");
+      if (receipt.status === "committed" && (!["confirmed", "disputed"].includes(receipt.decision)
+        || !receipt.respondedAt || !Number.isFinite(Date.parse(receipt.respondedAt))))
         throw new Error("原费用回应收据依据不完整，请保留原号继续核对。");
       verified = true;
-      this.setData({ feeReceiptText: ["原费用回应已核实", "原订单 " + receipt.orderId,
+      this.setData({ feeReceiptRejected: receipt.status === "rejected", feeReceiptText: [
+        receipt.status === "rejected" ? "本次原费用回应已拒绝" : "原费用回应已核实", "原订单 " + receipt.orderId,
         "原检查 " + receipt.inspectionId + " · 异常项 " + (receipt.exceptionIndex + 1), "原操作号 " + receipt.operationKey,
-        "当时回应 " + (receipt.decision === "confirmed" ? "确认费用" : "对费用提出异议"),
-        "回应时刻 " + formatBusinessDateTime(receipt.respondedAt, this.data.timeZone), this.data.zoneNote].join("\n") });
+        ...(receipt.status === "rejected" ? ["费用及回应依据已变化，请重读当前费用后重新选择。"] : [
+          "当时回应 " + (receipt.decision === "confirmed" ? "确认费用" : "对费用提出异议"),
+          "回应时刻 " + formatBusinessDateTime(receipt.respondedAt, this.data.timeZone), this.data.zoneNote])].join("\n") });
       owner.clear(key);
       this.setData({ feePendingKey: false, feeSubmitting: false });
       this.refreshFeeReferences();
@@ -980,12 +1076,12 @@ Page({
       if (isApiError(error) && [401, 403, 404].includes(error.status))
         return this.withdrawOrder(blockedState("原费用回应当前不可读取", "请以原账号和所属服务重新核对，原操作引用继续保留。", "重新核对", "retry"));
       this.setData({ feePendingKey: true, feeError: verified
-        ? "原回应收据已核实，本机原引用尚未清理，请继续沿原号核对。" : describeError(error).message });
+        ? "原回应结果已核实，本机原引用尚未清理，请继续沿原号核对。" : describeError(error).message });
     } finally { if (this.currentOrder(version, load)) this.setData({ feeSubmitting: false }); }
   },
 
   onFeeAction(event: WechatMiniprogram.TouchEvent) {
-    if (!this.currentOrder() || this.data.feeSubmitting) return;
+    if (!this.currentOrder() || this.data.feeLoading || this.data.feeSubmitting) return;
     const inspectionId = String(event.currentTarget.dataset.inspection ?? "");
     const exceptionIndex = Number(event.currentTarget.dataset.index ?? 0);
     const mode = String(event.currentTarget.dataset.mode ?? "confirm") === "dispute" ? "dispute" : "confirm";
@@ -997,12 +1093,14 @@ Page({
     try { pending = captureFeeResponse(this.orderId, inspectionId, exceptionIndex).pending(); }
     catch (error) {
       this.setData({ showFee: true, feeTargetLabel: item.description, feeTargetAmount: item.amount, feeTargetCurrency: item.currency,
-        feeReason: "", feeReceiptText: "", feeError: describeError(error).message, feePendingKey: true, feeOperationKey: "" });
+        feeTargetVersion: "", feeReason: "", feeReceiptText: "", feeReceiptRejected: false,
+        feeError: describeError(error).message, feePendingKey: true, feeOperationKey: "" });
       return;
     }
-    if (!item.actionable && !pending) return;
+    if ((!item.actionable || this.data.feeLoadError) && !pending) return;
     this.setData({ showFee: true, feeMode: mode, feeTargetLabel: item.description, feeTargetAmount: item.amount, feeTargetCurrency: item.currency,
-      feeReason: "", feeError: "", feeReceiptText: "", feePendingKey: !!pending, feeOperationKey: pending ?? "" });
+      feeTargetVersion: pending ? "" : item.responseVersion, feeReason: "", feeError: "", feeReceiptText: "", feeReceiptRejected: false,
+      feePendingKey: !!pending, feeOperationKey: pending ?? "" });
   },
 
   onCloseFee() {
@@ -1022,9 +1120,16 @@ Page({
 
   async onSubmitFee() {
     const version = contextVersion(), load = this.loadVersion;
-    if (!this.currentOrder(version) || !this.data.showFee || this.data.feeSubmitting || this.data.feePendingKey || this.data.feeReceiptText) return;
+    if (!this.currentOrder(version) || this.data.feeLoading || this.data.feeLoadError || !this.data.showFee
+      || this.data.feeSubmitting || this.data.feePendingKey || this.data.feeReceiptText) return;
     const inspectionId = this.feeInspectionId, exceptionIndex = this.feeExceptionIndex;
-    if (!this.data.feeItems.some(row => row.inspectionId === inspectionId && row.exceptionIndex === exceptionIndex && row.actionable)) return;
+    const item = this.data.feeItems.find(row => row.inspectionId === inspectionId && row.exceptionIndex === exceptionIndex);
+    const expectedVersion = this.data.feeTargetVersion;
+    if (!item?.actionable || !expectedVersion || item.responseVersion !== expectedVersion
+      || item.amount !== this.data.feeTargetAmount || item.currency !== this.data.feeTargetCurrency) {
+      this.setData({ feeTargetVersion: "", feeError: "费用及回应依据已变化，请刷新原订单后重新选择。" });
+      return;
+    }
     const decision: "confirmed" | "disputed" = this.data.feeMode === "dispute" ? "disputed" : "confirmed";
     const reason = decision === "disputed" ? this.data.feeReason.trim() : this.data.feeReason.trim() || "确认无异议";
     if (decision === "disputed" && !reason) {
@@ -1045,7 +1150,7 @@ Page({
       this.setData({ feePendingKey: true, feeOperationKey: key, feeItems: this.data.feeItems.map(row =>
         row.inspectionId === inspectionId && row.exceptionIndex === exceptionIndex ? { ...row, pendingReference: true } : row) });
       this.refreshFeeReferences();
-      const result = await respondToFee(this.orderId, inspectionId, exceptionIndex, { decision, reason }, key);
+      const result = await respondToFee(this.orderId, inspectionId, exceptionIndex, { decision, reason, expectedVersion }, key);
       if (!this.currentOrder(version, load) || !owner.current()) return;
       if (owner.pending() !== key || result?.apiVersion !== "v1" || result.item?.inspectionId !== inspectionId || result.item.exceptionIndex !== exceptionIndex
         || result.item.responseStatus !== decision || result.item.responseReason !== reason

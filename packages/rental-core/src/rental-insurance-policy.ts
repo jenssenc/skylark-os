@@ -62,24 +62,50 @@ export function insuranceSubjects(source: InsuranceOrderSource, plan: InsuranceP
   });
 }
 
+const invalidInsuranceBasis = () => new ConflictException("保险人产品、资格、标的或冻结报价不可核对，请重新准备");
+const coveredBefore = (prior: InsurancePolicy | null, subject: InsuranceSubject) => prior?.subjects.find(entry =>
+  insuranceSubjectKey(entry) === insuranceSubjectKey(subject) && entry.quantity >= subject.quantity
+  && entry.assetId === subject.assetId && entry.itemGroupId === subject.itemGroupId && entry.orderLineId === subject.orderLineId);
+
+/** 外询前只核原计划与已知原件；保险人资格和报价仍在返回、提交及派发时逐次核验。 */
+export function assertInsurancePlan(source: InsuranceOrderSource, plan: InsurancePlan, prior: InsurancePolicy | null, now: Date) {
+  const selected = insuranceSubjects(source, plan, prior), nowAt = now.toISOString();
+  const cancellation = plan.action === "cancel";
+  if (plan.action === "apply" && ["completed", "cancelled", "closed"].includes(source.status.toLowerCase())
+    || !(insuranceCompareTime(nowAt, plan.effectiveAt) <= 0)
+    || !(insuranceCompareTime(plan.coverageFrom, plan.coverageTo) < 0)
+    || plan.action === "apply" && (prior !== null || insuranceCompareTime(plan.coverageFrom, plan.effectiveAt) < 0)
+    || plan.action !== "apply" && !prior
+    || plan.action === "amend" && !prior?.product.changeSupported
+    || prior && !cancellation && source.currency !== prior.currency) throw invalidInsuranceBasis();
+  // 退保报价必须沿原产品和保障期间；这些条件不需要先向保险人发送订单资料。
+  if (cancellation && (!prior || !prior.product.cancellationSupported
+    || plan.productId !== prior.product.productId || plan.productVersion !== prior.product.productVersion
+    || !insuranceSameTime(plan.coverageFrom, prior.coverageFrom) || !insuranceSameTime(plan.coverageTo, prior.coverageTo)
+    || plan.policyholder !== prior.policyholder.kind || plan.insured !== prior.insured.kind
+    || plan.beneficiary !== prior.beneficiary.kind)) throw invalidInsuranceBasis();
+  for (const subject of selected) {
+    const before = coveredBefore(prior, subject);
+    const state = source.subjectStates.find(entry => entry.kind === subject.kind && entry.id === (subject.allocationId ?? subject.orderLineId));
+    if (!cancellation && !before && (!state
+      || ["returned", "released", "cancelled", "completed", "closed"].includes(state.status.toLowerCase()))) throw invalidInsuranceBasis();
+  }
+  return selected;
+}
+
 export function assertInsuranceOffer(offer: InsuranceOffer, source: InsuranceOrderSource, plan: InsurancePlan,
   prior: InsurancePolicy | null, now: Date) {
-  const invalid = () => new ConflictException("保险人产品、资格、标的或冻结报价不可核对，请重新准备");
-  const product = offer.product, selected = insuranceSubjects(source, plan, prior);
-  const nowAt = now.toISOString();
-  const cancellation = plan.action === "cancel";
-  if (plan.action === "apply" && ["completed", "cancelled", "closed"].includes(source.status.toLowerCase())) throw invalid();
+  const invalid = invalidInsuranceBasis;
+  const product = offer.product, selected = assertInsurancePlan(source, plan, prior, now);
+  const nowAt = now.toISOString(), cancellation = plan.action === "cancel";
   if (offer.sourceVersion !== source.sourceVersion || product.productId !== plan.productId || product.productVersion !== plan.productVersion
     || product.termsHash !== createHash("sha256").update(product.terms).digest("hex")
     || offer.currency !== (cancellation ? prior?.currency : source.currency)
     || !product.regions.includes(offer.region) || !cancellation && (!product.categoryCodes.includes(source.categoryCode)
       || !(insuranceCompareTime(product.validFrom, nowAt) <= 0 && insuranceCompareTime(nowAt, product.validTo) < 0))
-    || !(insuranceCompareTime(nowAt, offer.expiresAt) < 0) || !(insuranceCompareTime(nowAt, plan.effectiveAt) <= 0)
-    || !(insuranceCompareTime(plan.coverageFrom, plan.coverageTo) < 0)
+    || !(insuranceCompareTime(nowAt, offer.expiresAt) < 0)
     || !insuranceSameTime(offer.coverageFrom, plan.coverageFrom) || !insuranceSameTime(offer.coverageTo, plan.coverageTo)
-    || plan.action === "apply" && (prior !== null || insuranceCompareTime(plan.coverageFrom, plan.effectiveAt) < 0)
-    || plan.action !== "apply" && !prior
-    || plan.action === "amend" && (!prior?.product.changeSupported || !product.changeSupported)
+    || plan.action === "amend" && !product.changeSupported
     || plan.action === "cancel" && !product.cancellationSupported) throw invalid();
   // 批改沿原保单身份和计价单位，原条款的变更许可同样参与核验。
   if (prior && (product.insurer.id !== prior.product.insurer.id || offer.currency !== prior.currency)) throw invalid();
@@ -104,12 +130,8 @@ export function assertInsuranceOffer(offer: InsuranceOffer, source: InsuranceOrd
       || insuranceCompareTime(coverageFrom, offer.coverageFrom) < 0 || insuranceCompareTime(coverageTo, offer.coverageTo) > 0
       || product.itemGroupIds.length && !product.itemGroupIds.includes(subject.itemGroupId)
       || !product.subjectKinds.includes(subject.kind === "order_line" ? "order_line" : subject.assetId ? "serialized" : "quantity")) throw invalid();
-    const before = prior?.subjects.find(entry => insuranceSubjectKey(entry) === insuranceSubjectKey(subject)
-      && entry.quantity >= subject.quantity && entry.assetId === subject.assetId && entry.itemGroupId === subject.itemGroupId
-      && entry.orderLineId === subject.orderLineId);
+    const before = coveredBefore(prior, subject);
     if (cancellation && (!before || !insuranceSameCoveredSubject(item, before))) throw invalid();
-    const state = source.subjectStates.find(entry => entry.kind === subject.kind && entry.id === (subject.allocationId ?? subject.orderLineId));
-    if (plan.action !== "cancel" && !before && (!state || ["returned", "released", "cancelled", "completed", "closed"].includes(state.status.toLowerCase()))) throw invalid();
     if ((!before || !insuranceSameTime(coverageFrom, before.coverageFrom))
       && insuranceCompareTime(coverageFrom, plan.effectiveAt) < 0) throw invalid();
   }

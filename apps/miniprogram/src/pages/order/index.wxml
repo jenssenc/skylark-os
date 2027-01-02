@@ -167,23 +167,49 @@
     <view wx:if="{{feeAvailable && feeItems.length}}" class="section section--tight">
       <view class="card">
         <view class="row row--between">
-          <view class="subtitle">检查费用确认</view>
+          <view class="subtitle">检查费用与回应</view>
           <status-tag wx:if="{{feePending}}" label="{{feePending}} 项待确认" tone="danger" small="{{true}}"></status-tag>
         </view>
-        <view class="muted small mt-8">{{pickupActionLabel}}或{{returnActionLabel}}检查产生的费用请逐项处理；提交异议后商户会复核，处理前不影响你已确认的部分。</view>
-        <view class="cell" wx:for="{{feeItems}}" wx:key="key">
-          <view class="cell__body">
-            <view class="cell__title">{{item.stage}} · {{item.description}}</view>
-            <view class="muted small mt-4">{{item.sourceLabel}}</view>
-            <view class="cell__desc">状态：{{item.statusLabel}}</view>
-            <view wx:if="{{item.note}}" class="muted small mt-4">{{item.note}}</view>
-            <button wx:if="{{item.pendingReference}}" class="btn btn--small btn--outline mt-12" hover-class="btn-hover" data-inspection="{{item.inspectionId}}" data-index="{{item.exceptionIndex}}" bindtap="onFeeAction">查看费用回应原号</button>
-            <view wx:elif="{{item.actionable}}" class="row gap-8 mt-12">
-              <button class="btn btn--small btn--secondary" hover-class="btn-hover" data-inspection="{{item.inspectionId}}" data-index="{{item.exceptionIndex}}" data-mode="confirm" bindtap="onFeeAction">确认</button>
-              <button class="btn btn--small btn--outline" hover-class="btn-hover" data-inspection="{{item.inspectionId}}" data-index="{{item.exceptionIndex}}" data-mode="dispute" bindtap="onFeeAction">有异议</button>
+        <view class="muted small mt-8">{{pickupActionLabel}}或{{returnActionLabel}}检查费用沿原记录列出，待回应项可逐项确认或提出异议。</view>
+        <view class="fee-item" wx:for="{{feeItems}}" wx:key="key">
+          <view wx:if="{{item.resolvedHeading}}" class="subtitle mt-16">调零费用历史</view>
+          <view wx:if="{{item.resolved}}" class="muted small mt-8">原正额费用已复核调零，保留历次回应与调整供核对。</view>
+          <view class="cell">
+            <view class="cell__body">
+              <view class="cell__title">{{item.stage}} · {{item.description}}</view>
+              <view class="muted small mt-4">{{item.sourceLabel}}</view>
+              <view class="cell__desc">状态：{{item.statusLabel}}</view>
+              <view wx:if="{{item.note}}" class="muted small mt-4">{{item.note}}</view>
+              <button class="btn btn--small btn--outline mt-12" hover-class="btn-hover" data-key="{{item.key}}" bindtap="onToggleFeeHistory" aria-expanded="{{feeHistoryKey === item.key}}">{{feeHistoryKey === item.key ? '收起回应与调整' : '查看回应与调整'}}</button>
+              <button wx:if="{{item.pendingReference}}" class="btn btn--small btn--outline mt-12" hover-class="btn-hover" data-inspection="{{item.inspectionId}}" data-index="{{item.exceptionIndex}}" bindtap="onFeeAction">查看费用回应原号</button>
+              <view wx:elif="{{item.actionable}}" class="row gap-8 mt-12">
+                <button class="btn btn--small btn--secondary" disabled="{{feeLoading || feeLoadError}}" hover-class="btn-hover" data-inspection="{{item.inspectionId}}" data-index="{{item.exceptionIndex}}" data-mode="confirm" bindtap="onFeeAction">确认</button>
+                <button class="btn btn--small btn--outline" disabled="{{feeLoading || feeLoadError}}" hover-class="btn-hover" data-inspection="{{item.inspectionId}}" data-index="{{item.exceptionIndex}}" data-mode="dispute" bindtap="onFeeAction">有异议</button>
+              </view>
+            </view>
+            <money-text amount="{{item.amount}}" currency="{{item.currency}}" size="small"></money-text>
+          </view>
+          <view wx:if="{{feeHistoryKey === item.key}}" class="fee-history">
+            <view class="muted small">{{zoneNote}} · 各组沿原记录顺序列出</view>
+            <view class="muted small mt-8">当前费用核定时刻 {{item.reviewedAt}}</view>
+            <view class="subtitle mt-12">历次回应</view>
+            <view wx:if="{{!item.historyKnown}}" class="notice notice--warning mt-8">原记录未提供回应历史，待核实。</view>
+            <view wx:elif="{{!item.history.length}}" class="muted small mt-8">原记录未列历次回应。</view>
+            <view wx:for="{{item.history}}" wx:for-item="response" wx:for-index="responseIndex" wx:key="key" class="fee-history__entry">
+              <view class="small">{{responseIndex + 1}} · {{response.decision}} · {{response.at}}</view>
+              <view class="muted small mt-4">{{response.reason}}</view>
+              <view class="muted small mt-4"><text selectable="{{true}}">原时刻 {{response.originalAt}}</text></view>
+            </view>
+            <view class="subtitle mt-12">费用调整</view>
+            <view wx:if="{{!item.adjustmentsKnown}}" class="notice notice--warning mt-8">原记录未提供费用调整历史，待核实。</view>
+            <view wx:elif="{{!item.adjustments.length}}" class="muted small mt-8">原记录未列费用调整。</view>
+            <view wx:for="{{item.adjustments}}" wx:for-item="adjustment" wx:for-index="adjustmentIndex" wx:key="key" class="fee-history__entry">
+              <view class="small">{{adjustmentIndex + 1}} · {{adjustment.at}}</view>
+              <view class="small mt-4">调整前 {{adjustment.before}} · 调整后 {{adjustment.after}}</view>
+              <view class="muted small mt-4">{{adjustment.reason}}</view>
+              <view class="muted small mt-4"><text selectable="{{true}}">原时刻 {{adjustment.originalAt}}</text></view>
             </view>
           </view>
-          <money-text amount="{{item.amount}}" currency="{{item.currency}}" size="small"></money-text>
         </view>
       </view>
     </view>
@@ -197,7 +223,7 @@
           <view class="cell__body">
             <view class="cell__title">原检查 {{item.inspectionId}} · 异常项 {{item.exceptionIndex + 1}}</view>
             <view class="muted small mt-4"><text selectable="{{true}}">原操作号 {{item.operationKey}}</text></view>
-            <button class="btn btn--small btn--outline mt-12" disabled="{{feeSubmitting}}" data-key="{{item.key}}" bindtap="onFeeOriginal">核对原回应</button>
+            <button class="btn btn--small btn--outline mt-12" disabled="{{feeLoading || feeSubmitting}}" data-key="{{item.key}}" bindtap="onFeeOriginal">核对原回应</button>
           </view>
         </view>
       </view>
@@ -210,6 +236,7 @@
         <view wx:if="{{!feeAvailable}}" class="muted mt-8">检查费用的在线确认与异议本商户暂未开通，如对费用有疑问请联系商户。</view>
         <view wx:elif="{{feeLoadError}}" class="muted mt-8">检查费用暂时无法读取（{{feeLoadError}}），下拉刷新可重试。</view>
         <view wx:elif="{{!feeItems.length}}" class="muted mt-8">目前没有需要你确认的检查费用。</view>
+        <view wx:if="{{feeAvailable && !feeLoadError && feeResolvedNote}}" class="muted small mt-8">{{feeResolvedNote}}</view>
       </view>
     </view>
 
@@ -278,14 +305,15 @@
       <view class="kv"><view class="kv__label">费用项</view><view class="kv__value">{{feeTargetLabel}}</view></view>
       <view wx:if="{{feeTargetAmount !== null}}" class="kv"><view class="kv__label">当前费用列表金额</view><view class="kv__value"><money-text amount="{{feeTargetAmount}}" currency="{{feeTargetCurrency}}"></money-text></view></view>
       <view wx:else class="muted small mt-8">当前费用列表未提供此项金额，原回应沿原号核对。</view>
-      <view wx:if="{{feeReceiptText}}" class="notice notice--success mt-12"><text selectable="{{true}}">{{feeReceiptText}}</text></view>
+      <view wx:if="{{feeReceiptText}}" class="notice {{feeReceiptRejected ? 'notice--warning' : 'notice--success'}} mt-12"><text selectable="{{true}}">{{feeReceiptText}}</text></view>
       <view wx:if="{{feePendingKey}}" class="notice notice--warning mt-8 mb-16">
         <view wx:if="{{feeOperationKey}}">原费用回应引用已保留。当前费用状态单独核对，原操作结果须沿原号核实。</view>
         <view wx:else>本机原费用回应引用暂时无法核对。请保留本机记录，重新进入原订单核对。</view>
         <view wx:if="{{feeOperationKey}}" class="mt-8"><text selectable="{{true}}">原操作号 {{feeOperationKey}}</text></view>
         <view class="mt-8">读取原收据核对当时回应。结果未知或依据不符时保留原号，不能再次提交。</view>
       </view>
-      <view wx:elif="{{feeReceiptText}}" class="muted small mt-12">本收据证明原操作的回应。最新费用和金额沿当前费用明细核对。</view>
+      <view wx:elif="{{feeReceiptText}}" class="muted small mt-12">{{feeReceiptRejected ? '原操作已明确拒绝。请重新核对当前费用及其版本。' : '本收据证明原操作的回应。最新费用和金额沿当前费用明细核对。'}}</view>
+      <view wx:elif="{{!feeTargetVersion}}" class="notice notice--warning mt-8">当前费用版本待核实，请刷新原订单后重新选择。</view>
       <block wx:elif="{{feeMode === 'dispute'}}">
         <view class="notice notice--neutral mt-8">提交异议后商户会复核，可能调整金额或补充凭证；处理完成前该费用不计入你的最终结算。</view>
         <view class="subtitle mt-24">异议原因</view>
@@ -298,11 +326,11 @@
       <view wx:if="{{feeError}}" class="notice notice--danger mt-16">{{feeError}}</view>
       <view slot="footer">
         <block wx:if="{{feePendingKey}}">
-          <button class="btn btn--primary btn--cta btn--block" disabled="{{feeSubmitting || !feeOperationKey}}" hover-class="btn-hover" bindtap="onReadFeeReceipt">{{feeSubmitting ? '处理中…' : '读取原回应收据'}}</button>
+          <button class="btn btn--primary btn--cta btn--block" disabled="{{feeLoading || feeSubmitting || !feeOperationKey}}" hover-class="btn-hover" bindtap="onReadFeeReceipt">{{feeSubmitting ? '处理中…' : '读取原回应收据'}}</button>
           <button class="btn btn--outline btn--block mt-8" disabled="{{feeSubmitting}}" hover-class="btn-hover" bindtap="onCall">联系商户核对原号</button>
         </block>
         <button wx:elif="{{feeReceiptText}}" class="btn btn--primary btn--cta btn--block" hover-class="btn-hover" bindtap="onCloseFee">返回当前费用</button>
-        <button wx:else class="btn {{feeMode === 'dispute' ? 'btn--danger' : 'btn--primary'}} btn--cta btn--block" hover-class="btn-hover" bindtap="onSubmitFee" disabled="{{feeSubmitting || feePendingKey}}">{{feeSubmitting ? '提交中…' : feeMode === 'dispute' ? '提交异议' : '确认费用'}}</button>
+        <button wx:else class="btn {{feeMode === 'dispute' ? 'btn--danger' : 'btn--primary'}} btn--cta btn--block" hover-class="btn-hover" bindtap="onSubmitFee" disabled="{{feeLoading || feeLoadError || feeSubmitting || feePendingKey || !feeTargetVersion}}">{{feeSubmitting ? '提交中…' : feeMode === 'dispute' ? '提交异议' : '确认费用'}}</button>
       </view>
     </sheet>
   </block>

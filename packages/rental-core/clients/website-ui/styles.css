@@ -2004,6 +2004,59 @@ input[type="radio"] {
 .order-section:first-child {
   padding-top: 0;
 }
+.order-fees {
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+.order-fees .fee-heading {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 8px 16px;
+}
+.order-fees .fee-heading h3 {
+  margin: 0;
+  font-size: 15px;
+}
+.order-fees .fee-item,
+.order-fees .fee-result {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+  margin-top: 16px;
+  border-top: 1px solid var(--line);
+  padding-top: 16px;
+}
+.order-fees .fee-result {
+  border: none;
+  background: var(--surface);
+  border-radius: 8px;
+  padding: 14px;
+  justify-items: start;
+}
+.order-fees small,
+.order-fees .fee-history {
+  font-size: 13px;
+  line-height: 1.6;
+}
+.order-fees .fee-history summary {
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  padding-block: 6px;
+}
+.order-fees .fee-history h4,
+.order-fees .payment-actions {
+  margin-block: 10px 0;
+}
+.order-fees .fee-history ol {
+  padding-inline-start: 18px;
+  margin: 6px 0;
+}
+.order-fees .fee-history p {
+  margin: 3px 0 10px;
+  white-space: pre-wrap;
+}
 .claim-materials .claim-material {
   display: flex;
   flex-wrap: wrap;

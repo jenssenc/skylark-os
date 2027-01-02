@@ -17,7 +17,7 @@ import { INSURANCE_APPLY, INSURANCE_CHANGE, INSURANCE_VIEW, insuranceAvailabilit
 import type { InsuranceCallbackRequest, InsuranceDispatch, InsuranceOrderSource, InsuranceProviderResult, InsuranceQuoteResult, InsuranceScope, RentalInsuranceProvider } from "./rental-insurance-ports";
 import { receiveRentalInsuranceCallback } from "./rental-insurance-callback";
 import { waitForInsuranceProvider } from "./rental-insurance-provider-wait";
-import { assertInsuranceOffer, insuranceCompareTime, insuranceSameRelated, insuranceSubjects } from "./rental-insurance-policy";
+import { assertInsuranceOffer, assertInsurancePlan, insuranceCompareTime, insuranceSameRelated, insuranceSubjects } from "./rental-insurance-policy";
 import { insuranceScope, readInsuranceOrderSource } from "./postgres-rental-insurance-source";
 import { appendInsuranceEvent, insuranceAction, insuranceInconsistent, insuranceKey,
   insurancePreparedDraft, insuranceQuoteBasis, insuranceQuoteReservation, readRentalInsurance, recordInsuranceObservation, type InsuranceRecord } from "./postgres-rental-insurance";
@@ -262,6 +262,8 @@ export class RentalInsuranceApplication {
     // 明确不可用时尚未登记新询价，或仅取得原报价，准备拒绝沿原命令收据保存。
     if (available.status !== "available") return available.reason;
     const related = await this.related(tx, actor, insuranceId, command.plan, source, record?.policy ?? null);
+    // 原配置和关联保障读取可能等待；登记询价前按此时的已知原件核计划，不外发明知无效的订单资料。
+    assertInsurancePlan(source, command.plan, record?.policy ?? null, new Date());
     const basis = { binding: available.binding, source, related, priorPolicy: record?.policy ?? null };
     // 外询前按原合同核可冻结性，不能先持久化一个之后无法沿原号读取的关联期间。
     if (!insuranceQuoteBasis.safeParse(basis).success) return "关联保障时段或冻结依据无法按原合同核对，请保留原申请";

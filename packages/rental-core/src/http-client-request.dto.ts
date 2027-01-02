@@ -564,6 +564,9 @@ export class ClientFeeResponseRequestDto implements ClientFeeResponseRequest {
 
   @IsString() @IsNotEmpty() @MaxLength(1000)
   reason!: string;
+
+  @IsOptional() @IsString() @Matches(/^[a-f0-9]{64}$/)
+  expectedVersion?: string;
 }
 
 export class ClientAccountClosureRequestDto implements ClientAccountClosureRequest {

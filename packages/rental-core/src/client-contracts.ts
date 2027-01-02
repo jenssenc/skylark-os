@@ -977,6 +977,8 @@ export interface ClientFeeItemView {
   amount: number;
   currency: string;
   reviewedAt?: string;
+  /** 本人所见单项费用及其回应、复核历史的稳定版本。 */
+  responseVersion?: string;
   responseStatus: "pending" | "confirmed" | "disputed";
   responseReason?: string;
   respondedAt?: string;
@@ -985,16 +987,24 @@ export interface ClientFeeItemView {
   evidenceCount: number;
 }
 
+/** 本人曾回应的正额费用经原复核调零，仅供回查，不能再次确认。 */
+export interface ClientResolvedFeeItemView extends Omit<ClientFeeItemView, "responseStatus"> {
+  responseStatus: "not_required";
+}
+
 export interface ClientFeeItemsResponse {
   apiVersion: typeof CLIENT_API_VERSION;
   orderId: string;
   items: ClientFeeItemView[];
+  resolvedItems?: ClientResolvedFeeItemView[];
   pendingCount: number;
 }
 
 export interface ClientFeeResponseRequest {
   decision: "confirmed" | "disputed";
   reason: string;
+  /** 新调用传入本人所见 responseVersion，存量无版本请求沿原规则办理。 */
+  expectedVersion?: string;
 }
 
 export interface ClientFeeResponseResult {
@@ -1014,6 +1024,10 @@ export type ClientFeeResponseReceipt = {
   status: "committed";
   decision: ClientFeeResponseRequest["decision"];
   respondedAt: string;
+} | {
+  status: "rejected";
+  code: "fee_version_changed";
+  message: string;
 });
 
 /* ---------- MP-02B：本人注销 ---------- */

@@ -22,6 +22,8 @@ export { createRentalWebsiteDispatchClient, presentPersonalCarrier } from "../di
 export type { DispatchPersonalProgress } from "../../src/transport-dispatch";
 export { createRentalWebsiteClaimMaterialsClient, type ClaimMaterialReader } from "../inspection-claim-materials";
 export type { ClientInspectionClaimMaterials } from "../../src/inspection-claim-materials";
+export type { ClientFeeItemsResponse, ClientFeeItemView, ClientResolvedFeeItemView,
+  ClientFeeResponseReceipt, ClientFeeResponseRequest, ClientFeeResponseResult } from "../../src/client-contracts";
 export { cycleQuoteBreakdown } from "../cycle-pricing";
 export { cycleBalance, cycleCashLabel } from "../cycle-balance";
 export { cycleFulfillment, cycleRenewalEnd } from "../cycle-fulfillment";
