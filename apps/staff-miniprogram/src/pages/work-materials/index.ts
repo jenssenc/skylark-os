@@ -25,11 +25,48 @@ function details(entry: PreventiveMaterialEntry) {
   return [entry.itemGroupId, entry.quantity + " " + entry.unit, entry.kind === "consume" ? entry.ledgerEntryId
     : [entry.acquisitionId, entry.revision, entry.lineId].join(" · ")].join(" · ");
 }
-const empty = () => ({ kind: "" as Kind | "", source: -1, quantity: "", project: -1, files: [] as string[], reason: "", providerId: "",
-  providerName: "", task: "", purpose: "", document: "", authorizationReference: "", choices: [] as string[], offset: 0, next: 0 });
-const initial = () => ({ ...empty(), workNo: "", cost: "", zone: "", revision: 0, error: "", result: "", busy: false, pending: "", other: "",
-  blocked: "", mode: "loading", kinds: [] as { kind: Kind; name: string }[], projects: [] as string[], attachments: [] as string[],
-  history: [] as { revision: number; title: string; detail: string; preview: boolean }[], before: 0, older: 0, preview: "" });
+interface WorkMaterialFormData {
+  kind: Kind | "";
+  source: number;
+  quantity: string;
+  project: number;
+  files: string[];
+  reason: string;
+  providerId: string;
+  providerName: string;
+  task: string;
+  purpose: string;
+  document: string;
+  authorizationReference: string;
+  choices: string[];
+  offset: number;
+  next: number;
+}
+interface WorkMaterialsData extends WorkMaterialFormData {
+  workNo: string;
+  cost: string;
+  zone: string;
+  revision: number;
+  error: string;
+  result: string;
+  busy: boolean;
+  pending: string;
+  other: string;
+  blocked: string;
+  mode: string;
+  kinds: { kind: Kind; name: string }[];
+  projects: string[];
+  attachments: string[];
+  history: { revision: number; title: string; detail: string; preview: boolean }[];
+  before: number;
+  older: number;
+  preview: string;
+}
+const empty = (): WorkMaterialFormData => ({ kind: "", source: -1, quantity: "", project: -1, files: [], reason: "", providerId: "",
+  providerName: "", task: "", purpose: "", document: "", authorizationReference: "", choices: [], offset: 0, next: 0 });
+const initial = (): WorkMaterialsData => ({ ...empty(), workNo: "", cost: "", zone: "", revision: 0, error: "", result: "", busy: false, pending: "", other: "",
+  blocked: "", mode: "loading", kinds: [], projects: [], attachments: [],
+  history: [], before: 0, older: 0, preview: "" });
 
 Page({
   behaviors: [themeBehavior], data: initial(), visible: false, generation: 0, scope: "", id: "", location: "",

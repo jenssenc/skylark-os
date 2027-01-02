@@ -11,6 +11,7 @@ import { gapLabels } from "./asset-accounting-messages";
 interface Props {
   rows: AssetCompensation[] | undefined;
   timeZone: string;
+  periodBasis?: "service" | "recorded";
   order?(id: string): ReactNode;
   subject?(target: AssetPeriodTarget): ReactNode;
   funding?(id: string): ReactNode;
@@ -23,7 +24,7 @@ const gapText: Record<string, string> = {
   responsibility_superseded: "原责任已被后续修订替代"
 };
 
-export function AssetCompensationDetails({ rows, timeZone, order, subject, funding, agreement }: Props) {
+export function AssetCompensationDetails({ rows, timeZone, periodBasis, order, subject, funding, agreement }: Props) {
   const { t, locale } = useLocale(), { compact, toggle } = useCompactList();
   const { t: fundText } = useInsuranceClaimCaseText();
   if (!rows) return <Alert type="info" title={t("该版本缺少可读的逐项损失依据。")} />;
@@ -33,6 +34,12 @@ export function AssetCompensationDetails({ rows, timeZone, order, subject, fundi
   const at = (value?: string | null) => value && Number.isFinite(Date.parse(value)) ? time.format(new Date(value)) : pending;
   const money = (row: { currency: string }, value: number | null) => value == null || !Number.isFinite(value)
     ? pending : <OrderMoney value={value} currency={row.currency} />;
+  // 后续月份可能只有押金或分款登记。按服务端所选月份列各次变动，不把整项责任再记一次。
+  const changeLabel = t(periodBasis === "recorded" ? "本月登记的应收变动" : "本月发生的应收变动");
+  const changes = (row: AssetCompensation) => row.changes.length
+    ? row.changes.map(change => <div key={change.key}>{money(row, change.amount)}</div>)
+    : row.gaps.includes("compensation_history_unverified") || row.chargeNet == null
+      || periodBasis === "service" && !row.incidentAt ? pending : t("本月未见费用变动");
   const reasons = (gaps: string[]) => gaps.length > 0 && <Alert type="warning" title={Array.from(new Set(gaps.map(code => {
     if (Object.hasOwn(gapText, code)) return t(gapText[code]);
     if (Object.hasOwn(gapLabels, code)) return t(gapLabels[code]);
@@ -124,7 +131,8 @@ export function AssetCompensationDetails({ rows, timeZone, order, subject, fundi
       </RecordDetailStack>)}</RecordDisclosure> : <span>{t("本项没有已关联的合作扣项")}</span>}
   </RecordDetailStack>;
   return <RecordDetailStack>
-    <Alert type="info" title={t("原损失分款、合作扣项仅供核对，不再加计租金或现金。")} />
+    <Alert type="info" title={t("原损失分款、合作扣项仅供核对，不再加计租金或现金。")}
+      description={periodBasis && t("同一损失可能因后续收退或分款跨月列示。请按本月变动核对，整项应收净额不跨月累加。")} />
     <Table dataSource={rows} rowKey={lossKey} toolbarAction={toggle} pagination={{ pageSize: 10 }} scroll={{ x: "max-content" }}
       compactRow={compact ? row => <RecordFacts items={[
         ...(order ? [{ key: "order", label: t("订单"), value: order(row.orderId) }] : []),
@@ -132,13 +140,15 @@ export function AssetCompensationDetails({ rows, timeZone, order, subject, fundi
         { key: "target", label: t("资产或批次"), value: target(row) },
         { key: "decision", label: t("审核"), value: decision(row) },
         { key: "liability", label: t("赔偿责任认定"), value: liable(row) },
-        { key: "charge", label: t("应收净额"), value: money(row, row.chargeNet) }
+        ...(periodBasis ? [{ key: "changes", label: changeLabel, value: changes(row) }] : []),
+        { key: "charge", label: t("整项应收净额"), value: money(row, row.chargeNet) }
       ]} /> : undefined} columns={[
         { title: t(order ? "原单及损失" : "检查与原异常序号"), render: (_, row) => order
           ? <DataTableText primary={order(row.orderId)} secondary={origin(row)} /> : origin(row) },
         { title: t("资产或批次"), render: (_, row) => target(row) },
         { title: t("费用与责任"), render: (_, row) => <DataTableText primary={decision(row)} secondary={liable(row)} /> },
-        { title: t("应收净额"), render: (_, row) => money(row, row.chargeNet) }
+        ...(periodBasis ? [{ title: changeLabel, render: (_: unknown, row: AssetCompensation) => changes(row) }] : []),
+        { title: t("整项应收净额"), render: (_, row) => money(row, row.chargeNet) }
       ]} expandable={{ expandedRowRender: details }} />
   </RecordDetailStack>;
 }

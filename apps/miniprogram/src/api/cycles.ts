@@ -3,7 +3,7 @@ import { createRentalMiniProgramCycleApi, matchesCycleRefusal, currentCycleResch
   type RentalCycleAgreement, type RentalCycleRenewalPreview, type RentalCycleTerminationNoticeInput,
   type RentalCycleTerminationWithdrawInput } from "@rental-os/rental-core/clients/miniprogram";
 import { serverNow } from "../core/clock";
-import { request } from "../core/http";
+import { ApiError, request } from "../core/http";
 import { contextVersion, currentSession, principalVersion } from "../core/session";
 import { newKey } from "../core/keys";
 import { readRequiredStorage, removeStorage, STORAGE_KEYS, writeRequiredStorage } from "../core/storage";
@@ -70,7 +70,13 @@ export function captureCycle() {
       : reschedule ? await cycles.reschedule({...acceptance,proposalId:reschedule.proposalId,sourceHash:reschedule.preview.sourceHash,
         ...(input.enterpriseAccepted && {acceptEnterprisePayer:true as const})})
         : renewal ? await cycles.renew({ ...acceptance, newEndAt: renewal.newEndAt, previewHash: renewal.previewHash })
-        : await cycles.confirm({ ...acceptance, ...(input.enterpriseAccepted && { acceptEnterprisePayer: true as const }) });
+        : await cycles.confirm({ ...acceptance, ...(input.enterpriseAccepted && { acceptEnterprisePayer: true as const }) })
+          .catch((error: unknown) => {
+            // 原操作收据必须仍属于这一身份和这一版协议。409 不能直接清除待核引用。
+            if (!(error instanceof ApiError) || error.status !== 409) throw error;
+            verify();
+            return cycles.original(version.operationId);
+          });
     verify();
     if (action && orderId && (action === "termination_notice"
       ? matchesCycleRefusal(result, { ...version, action, orderId })
@@ -87,6 +93,8 @@ export function captureCycle() {
     if (!orderId && result.state === "rejected" && matchesCycleRefusal(result, { ...version, action: "confirm" })) {
       removeStorage(key);
       if (pending()) throw new Error("原收据已读取，请继续核对原操作引用");
+      if (result.reason === "qualification_not_approved")
+        throw new Error("租用人资格核验未通过，未建立订单。请核对证件类型、审核状态和有效期后再确认。");
       throw new Error("原操作已拒绝，门店未能确认该租期的供给，未建立订单。");
     }
     if (result.state !== "committed" || result.action !== (action ?? (proposalId ? "reschedule" : orderId ? "renew" : "confirm")) || result.operationId !== reference.operationId

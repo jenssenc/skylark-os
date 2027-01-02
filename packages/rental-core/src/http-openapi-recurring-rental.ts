@@ -132,7 +132,7 @@ const terminationReviewFields={...version,orderId:id,currency:text,observedAt:at
     enterpriseReceivable:bool,enterpriseDebt,contractCharge:values("manual_review")},["settlement","charges","contractCharge"]),canRecord:bool};
 export const CYCLE_SCHEMAS: Record<string,SchemaObject> = {
   CycleTerms:terms,CyclePlan:plan,CycleReceipt:receipt,CycleOriginal:{oneOf:[receipt,
-    obj({...refused,action:values("confirm"),reason:values("supply_not_approved")}),
+    obj({...refused,action:values("confirm"),reason:values("supply_not_approved","qualification_not_approved")}),
     obj({...refused,action:values("contact"),reason:values("revision_changed","bill_settled","already_contacted"),billId:id}),
     obj({...refused,action:values("reschedule_prepare"),reason:values("revision_changed","recheck_failed"),orderId:id,quoteId:id,sourceHash:planHash}),
     obj({...refused,action:values("reschedule"),reason:values("revision_changed","recheck_failed"),orderId:id,proposalId,sourceHash:planHash}),

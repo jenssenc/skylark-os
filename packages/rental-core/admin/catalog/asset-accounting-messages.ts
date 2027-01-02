@@ -55,6 +55,9 @@ export const accountingGap = (code: string) => Object.hasOwn(gapLabels, code) ? 
 
 export const rentalAssetAccountingMessages: AdminMessages = {
   "损失与分款": "Losses and allocations", "费用归属": "Charge attribution",
+  "本月登记的应收变动": "Receivable changes posted this month", "本月发生的应收变动": "Receivable changes incurred this month",
+  "本月未见费用变动": "No charge changes found this month", "整项应收净额": "Net receivable for this loss",
+  "同一损失可能因后续收退或分款跨月列示。请按本月变动核对，整项应收净额不跨月累加。": "Later payments, refunds or allocations may bring a loss into another month. Use the monthly changes and count the net receivable only once.",
   "已关联原损失": "Linked to original loss", "原损失已定位，资产待核": "Loss identified, asset unverified",
   "损失对应的资产或批次待核": "Asset or lot for this loss unverified", "损失费用待客户回应": "Awaiting the customer's response to the charge",
   "原分款明细读取受限": "Original allocation details restricted", "订单收退依据未核全": "Payment and refund records are incomplete",

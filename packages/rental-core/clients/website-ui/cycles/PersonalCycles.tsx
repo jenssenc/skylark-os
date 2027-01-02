@@ -75,6 +75,12 @@ function Agreements({ owner }: { owner: Owner }) {
         : "本次改期未生效。请重新读取协议，核对最新提案和确认截止时间。");
       return;
     }
+    if (failure instanceof Error && failure.message === "cycle_qualification_refused") {
+      resetOffer();
+      setError(en ? "No order was created. Check the renter’s qualification type, approval status and expiry date before confirming again."
+        : "租用人资格核验未通过，未建立订单。请核对证件类型、审核状态和有效期后再确认。");
+      return;
+    }
     if (failure instanceof Error && failure.message === "cycle_supply_refused") {
       resetOffer();
       setError(en ? "The store could not confirm supply for the requested period. No order was created."

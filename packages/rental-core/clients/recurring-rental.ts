@@ -25,7 +25,8 @@ export function matchesCycleRefusal(result: RentalCycleOriginal, reference: {
     || result.agreementId !== reference.agreementId || result.planHash !== reference.planHash || result.revision !== reference.revision
     || !Number.isSafeInteger(result.observedRevision) || result.observedRevision < reference.revision
     || !Number.isFinite(Date.parse(result.occurredAt))) return false;
-  if (reference.action === "confirm") return result.action === "confirm" && result.reason === "supply_not_approved"
+  if (reference.action === "confirm") return result.action === "confirm"
+    && (result.reason === "supply_not_approved" || result.reason === "qualification_not_approved")
     && result.observedRevision === reference.revision;
   if (reference.action==="termination_notice" || reference.action==="termination_withdraw" || reference.action==="termination_record") {
     if (result.action!==reference.action || result.orderId!==reference.orderId

@@ -3,7 +3,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { RentalCycleAgreement, RentalCycleRenewalPreview, RentalCycleTerminationNoticeInput, RentalCycleTerminationWithdrawInput } from "@rental-os/rental-core/clients/website";
 import { matchesCycleRefusal, currentCycleReschedule, cycleRescheduleProposalId } from "@rental-os/rental-core/clients/website";
 import { websiteBrowser, websiteStorage } from "../host";
-import { cycleApi, type captureCustomerHostSession } from "../data/authClient";
+import { AuthError, cycleApi, type captureCustomerHostSession } from "../data/authClient";
 import { validId } from "../waitlist/entry";
 type Owner = NonNullable<ReturnType<typeof captureCustomerHostSession>>;
 // 各动作按类型与版本保留原引用，恢复后只读原号。
@@ -82,7 +82,13 @@ export function useCycleConfirmation(owner: Owner) {
           : reschedule ? await cycleApi.reschedule({ ...acceptance, proposalId:reschedule.proposalId, sourceHash:reschedule.preview.sourceHash,
             ...(input.enterpriseAccepted && {acceptEnterprisePayer:true as const}) })
             : renewal ? await cycleApi.renew({ ...acceptance, newEndAt: renewal.newEndAt, previewHash: renewal.previewHash })
-            : await cycleApi.confirm({ ...acceptance, ...(input.enterpriseAccepted && { acceptEnterprisePayer: true as const }) });
+            : await cycleApi.confirm({ ...acceptance, ...(input.enterpriseAccepted && { acceptEnterprisePayer: true as const }) })
+              .catch((error: unknown) => {
+                // 仅复读本人原号。冲突本身不证明这次确认已被拒绝。
+                if (!(error instanceof AuthError) || error.status !== 409) throw error;
+                verify();
+                return cycleApi.original(version.operationId);
+              });
         verify();
         if (action && orderId && (action === "termination_notice"
           ? matchesCycleRefusal(result, { ...version, action, orderId })
@@ -99,7 +105,7 @@ export function useCycleConfirmation(owner: Owner) {
         if (!orderId && result.state === "rejected" && matchesCycleRefusal(result, { ...version, action: "confirm" })) {
           storage.removeItem(key);
           if (storage.getItem(key) !== null) throw new Error("cycle_original");
-          throw new Error("cycle_supply_refused");
+          throw new Error(result.reason === "qualification_not_approved" ? "cycle_qualification_refused" : "cycle_supply_refused");
         }
         if (result.state !== "committed" || result.action !== (action ?? (proposalId ? "reschedule" : orderId ? "renew" : "confirm")) || result.operationId !== reference.operationId
           || result.agreementId !== reference.agreementId || result.revision !== reference.revision + 1

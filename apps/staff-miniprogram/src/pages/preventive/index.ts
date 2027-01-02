@@ -18,16 +18,62 @@ import { controls, initialFilter, readSchedule, type Schedule } from "./schedule
 const phaseKeys = Object.keys(phases) as PreventiveDue["phase"][];
 const phaseChoices = ["全部到期状态", ...phaseKeys.map(code => phases[code])];
 const actionNames = { scan: "生成到期待办", arrange: "安排养护工单", review: "逐项验收" };
-const initial = () => ({
+interface PreventivePageData {
+  schedule: boolean;
+  controls: typeof controls;
+  filter: ReturnType<typeof initialFilter>;
+  filtered: boolean;
+  incomplete: boolean;
+  more: boolean;
+  back: boolean;
+  items: Schedule["rows"];
+  phaseChoices: typeof phaseChoices;
+  decisionChoices: typeof decisionChoices;
+  phaseIndex: number;
+  page: number;
+  pages: number;
+  loaded: boolean;
+  loading: boolean;
+  busy: boolean;
+  error: string;
+  receipt: string;
+  location: string;
+  locationIndex: number;
+  places: string[];
+  manualLocation: string;
+  directory: boolean;
+  after: string;
+  next: string;
+  pending: string;
+  pendingLabel: string;
+  blocked: string;
+  plan: string;
+  active: string;
+  projects: { id: string; text: string }[];
+  observation: string;
+  asset: string;
+  canScan: boolean;
+  hasPreview: boolean;
+  plans: { id: string; title: string; text: string }[];
+  rows: { id: string; title: string; text: string; workId: string; arrange: boolean; automatic: boolean;
+    automaticText?: string; automaticWorkId?: string }[];
+  work: string;
+  workId: string;
+  canReview: boolean;
+  inspectionAllowed: boolean;
+  entries: ReviewRow[];
+  files: string[];
+  reason: string;
+}
+const initial = (): PreventivePageData => ({
   schedule: false, controls, filter: initialFilter(), filtered: false, incomplete: false, more: false, back: false,
-  items: [] as Schedule["rows"],
+  items: [],
   phaseChoices, decisionChoices, phaseIndex: 0, page: 1, pages: 0, loaded: false, loading: false, busy: false, error: "", receipt: "",
   location: "", locationIndex: 0, places: ["请选择履约地点"], manualLocation: "", directory: false, after: "", next: "",
-  pending: "", pendingLabel: "", blocked: "", plan: "", active: "", projects: [] as Array<{ id: string; text: string }>, observation: "", asset: "",
-  canScan: false, hasPreview: false, plans: [] as Array<{ id: string; title: string; text: string }>,
-  rows: [] as Array<{ id: string; title: string; text: string; workId: string; arrange: boolean; automatic: boolean;
-    automaticText?: string; automaticWorkId?: string }>,
-  work: "", workId: "", canReview: false, inspectionAllowed: false, entries: [] as ReviewRow[], files: [] as string[], reason: ""
+  pending: "", pendingLabel: "", blocked: "", plan: "", active: "", projects: [], observation: "", asset: "",
+  canScan: false, hasPreview: false, plans: [],
+  rows: [],
+  work: "", workId: "", canReview: false, inspectionAllowed: false, entries: [], files: [], reason: ""
 });
 function projectList({ plan, basis }: PreventiveVersion) {
   return plan.projects.map(project => ({ id: project.id, text: projectText(project, basis.projects.find(row => row.id === project.id)?.conditions ?? [], basis.timeZone) }));

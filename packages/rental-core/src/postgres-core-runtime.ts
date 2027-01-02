@@ -214,6 +214,7 @@ import { appendOccurrences, extensionRequestKey, stampOccurrences } from "./serv
 import { serviceCancellationAmounts, type ServiceCancellationSelection } from "./service-cancellation";
 import { buildRentalCategorySamples } from "./category-samples";
 import { evaluateRentalQualification } from "./qualification";
+import { OrderQualificationRefusal } from "./order-qualification-refusal";
 import { RentalServiceCapacityService } from "./postgres-service-capacity";
 import { type RentalBusinessConfigStore } from "./postgres-business-configuration";
 import { assertExchangeServices, resolveExchangeServices, exchangeServiceConfirmationHash } from "./service-catalog";
@@ -3877,7 +3878,7 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
           quote.ruleSnapshot.qualification,
           { validThroughAt: input.endAt, minimumValidityFromAt: input.startAt }
         );
-        if (!evaluation.ok) throw new ConflictException(`当前品类要求先通过资质审核：${evaluation.message}`);
+        if (!evaluation.ok) throw new OrderQualificationRefusal(`当前品类要求先通过资质审核：${evaluation.message}`);
       } else {
         // 仅保留给迁移前旧调用方；新会员订单不接受前端声明资质已通过。
         if (!input.qualificationApproved) throw new ConflictException(`当前品类要求先通过资质审核：${quote.ruleSnapshot.qualification.documentTypes.join("、")}`);

@@ -223,9 +223,10 @@ export function AssetPeriodLedger({ context, view, can, check, open, disabled, s
   };
   const losses = (rows: AssetPeriodSnapshot["compensations"], gap?: string) => {
     const shown = selection.selectLosses(rows, gap);
-    if (!shown?.length && !(rows === undefined && !metric && !focused && !focusExit && !gap && view.current.compensations?.length)) return null;
+    if (!shown?.length && !(rows === undefined && !metric && !focused && !focusExit && !gap)) return null;
     return <RecordDisclosure title={t("损失与分款")}>
-      <AssetCompensationDetails rows={shown} timeZone={view.timeZone} order={id => link("order", id)} agreement={id => link("partner", id)} />
+      <AssetCompensationDetails rows={shown} timeZone={view.timeZone} periodBasis={tab === "recorded" ? "recorded" : "service"}
+        order={id => link("order", id)} agreement={id => link("partner", id)} />
     </RecordDisclosure>;
   };
   const summary = (snapshot: AssetPeriodSnapshot) => <RecordDetailStack>

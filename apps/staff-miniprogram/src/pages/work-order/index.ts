@@ -18,14 +18,53 @@ import { themeBehavior } from "../../core/theme-behavior";
 import { formatBusinessDateTime } from "../../core/time";
 import { ROUTES, buildUrl, confirmDialog, navigate, promptDialog, relaunch, toast } from "../../core/ui";
 
-const initial = () => ({
-  view: loadingState() as ViewState, workNo: "", type: "", assetLabel: "物品", serialLabel: "序列号", status: "", tone: "neutral",
+interface WorkOrderData {
+  view: ViewState;
+  workNo: string;
+  type: string;
+  assetLabel: string;
+  serialLabel: string;
+  status: string;
+  tone: string;
+  createdAt: string;
+  orderId: string;
+  orderNo: string;
+  customerName: string;
+  customerPhone: string;
+  reason: string;
+  result: string;
+  assignee: string;
+  itemGroupId: string;
+  itemName: string;
+  assetNo: string;
+  assetSerialNo: string;
+  imagePath: string;
+  photos: { id: string; path: string }[];
+  evidenceToUpload: { id: string; path: string; size: number; fileName: string; mimeType: string; assetId?: string }[];
+  locationId: string;
+  locationName: string;
+  quantity: number;
+  progressStep: number;
+  showProgress: boolean;
+  progressLabels: string[];
+  canClaim: boolean;
+  canStart: boolean;
+  canSubmit: boolean;
+  canReview: boolean;
+  canPreventive: boolean;
+  canMaterials: boolean;
+  busy: boolean;
+  error: string;
+  history: { id: string; action: string; detail: string; createdAt: string }[];
+}
+const initial = (): WorkOrderData => ({
+  view: loadingState(), workNo: "", type: "", assetLabel: "物品", serialLabel: "序列号", status: "", tone: "neutral",
   createdAt: "", orderId: "", orderNo: "", customerName: "", customerPhone: "", reason: "", result: "", assignee: "", itemGroupId: "",
-  itemName: "", assetNo: "", assetSerialNo: "", imagePath: "", photos: [] as Array<{ id: string; path: string }>,
-  evidenceToUpload: [] as Array<{ id: string; path: string; size: number; fileName: string; mimeType: string; assetId?: string }>,
+  itemName: "", assetNo: "", assetSerialNo: "", imagePath: "", photos: [],
+  evidenceToUpload: [],
   locationId: "", locationName: "", quantity: 0, progressStep: 0, showProgress: true, progressLabels: ["待处理", "处理中", "待验收", "已完成"],
   canClaim: false, canStart: false, canSubmit: false, canReview: false, canPreventive: false, canMaterials: false, busy: false, error: "",
-  history: [] as Array<{ id: string; action: string; detail: string; createdAt: string }>
+  history: []
 });
 Page({
   behaviors: [themeBehavior],

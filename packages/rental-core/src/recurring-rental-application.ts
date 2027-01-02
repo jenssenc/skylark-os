@@ -21,6 +21,7 @@ import type { RentalCycleRenewalInput, RentalCycleRenewalQuery } from "./recurri
 import { sumMoney } from "./money";
 import { CycleStore, cycleKey, cycleConflict, cycleRejected, checkCyclePlan, cycleSummary, type AgreementRow } from "./postgres-recurring-rental";
 import { partnerCycleSupply } from "./postgres-partner-supply";
+import { OrderQualificationRefusal } from "./order-qualification-refusal";
 import { CycleTerminationApplication } from "./recurring-rental-termination-application";
 import { cycleTerminations } from "./postgres-recurring-termination";
 import type { RentalCycleTerminationNoticeInput, RentalCycleTerminationWithdrawInput, RentalCycleTerminationRecordInput,
@@ -359,7 +360,10 @@ export class RecurringRentalApplication {
     const unknown = () => new ServiceUnavailableException({state:"unknown",operationId,retryable:false,
       message:"协议确认结果尚未核齐，请保留原操作号只读核对"});
     const result=await submit().catch(async (error:unknown) => {
-      if (supplyRefusal && error===supplyRefusal && !expectedId) {
+      // 资格会在准备原单和提交事务里各核一次。只认原服务的明确裁定，不能凭 409 或错误文案定案。
+      const refusal = error instanceof OrderQualificationRefusal ? "qualification_not_approved"
+        : supplyRefusal && error === supplyRefusal ? "supply_not_approved" : undefined;
+      if (refusal && !expectedId) {
         // 重新取得本人和原协议锁。无原消费只是附加条件，超时、并发冲突和旧号未见不进入此分支。
         const decision=await this.access.run(actor,async tx=>{
           const prior=await this.previous(tx,actor,operationId,request);
@@ -372,7 +376,7 @@ export class RecurringRentalApplication {
               AND NOT EXISTS (SELECT 1 FROM rental_orders o WHERE o."tenantId"=q."tenantId" AND o."workspaceId"=q."workspaceId"
                 AND o."quoteId"=q.id) FOR SHARE OF q`);
           if (!unused) throw cycleConflict();
-          return this.store.refuse(tx,actor,row,{...request,reason:"supply_not_approved"});
+          return this.store.refuse(tx,actor,row,{...request,reason:refusal});
         },false,true);
         if (decision.state==="rejected") throw cycleRejected(decision);
         return decision;

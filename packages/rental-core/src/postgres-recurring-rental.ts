@@ -142,7 +142,7 @@ const command = "recurring.agreement";
 const refusal = z.object({state:z.literal("rejected"),occurredAt:z.string().datetime(),observedRevision:z.number().int().positive(),
   basis:cycleHash,decisionHash:cycleHash}).strict();
 const refusalSchema = z.discriminatedUnion("action",[
-  refusal.extend({action:z.literal("confirm"),input:cycleInputs.confirm,reason:z.literal("supply_not_approved")}),
+  refusal.extend({action:z.literal("confirm"),input:cycleInputs.confirm,reason:z.enum(["supply_not_approved","qualification_not_approved"])}),
   refusal.extend({action:z.literal("contact"),input:cycleInputs.contact,reason:z.enum(["revision_changed","bill_settled","already_contacted"])}),
   refusal.extend({action:z.literal("reschedule_prepare"),input:cycleInputs.reschedulePrepare,reason:z.enum(["revision_changed","recheck_failed"])}),
   refusal.extend({action:z.literal("reschedule"),input:cycleInputs.reschedule,reason:z.enum(["revision_changed","recheck_failed"])}),
@@ -153,6 +153,8 @@ const refusalSchema = z.discriminatedUnion("action",[
 type Decision = z.output<typeof refusalSchema>;
 type Refused = { [K in Decision["action"]]: Pick<Extract<Decision,{action:K}>,"action"|"input"|"reason"> }[Decision["action"]];
 export function cycleRejected(receipt:RentalCycleRejection) {
+  if (receipt.action==="confirm" && receipt.reason==="qualification_not_approved")
+    return new ConflictException({...receipt,message:"本次确认未通过租用人资格核验，未建立订单。请核对证件类型、审核状态和有效期。"});
   return new ConflictException({...receipt,message:receipt.action==="confirm" ? "本次确认未通过原供给审核，请核对原协议" :
     receipt.action==="contact" ? "账单版本、结清或跟进状态已变化，本次未登记沟通" :
     receipt.action.startsWith("termination_") ? "终止通知、协议版本或原交回依据已变化，请查本次原号和当前原单" :

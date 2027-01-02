@@ -179,7 +179,7 @@ export interface RentalCycleReceipt extends RentalCycleVersion {
 /** 只有本次原号已封存的业务裁定才是拒绝。revision 是提交版本，observedRevision 是裁定依据；不推进协议。 */
 export type RentalCycleRejection = RentalCycleVersion & {
   state: "rejected"; operationId: string; occurredAt: string; observedRevision: number; retryable: false;
-} & ({action:"confirm"; reason:"supply_not_approved"} |
+} & ({action:"confirm"; reason:"supply_not_approved" | "qualification_not_approved"} |
   {action:"contact"; reason:"revision_changed"|"bill_settled"|"already_contacted"; billId:string} |
   {action:"reschedule_prepare"; reason:"revision_changed"|"recheck_failed"; orderId:string; quoteId:string; sourceHash:string} |
   {action:"reschedule"; reason:"revision_changed"|"recheck_failed"; orderId:string; proposalId:string; sourceHash:string} |
