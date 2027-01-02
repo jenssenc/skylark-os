@@ -117,7 +117,9 @@ export async function dispatchCostPage(tx: DispatchTx, actor: DispatchActor, ser
     WHERE "tenantId"=${actor.tenantId} AND "workspaceId"=${actor.workspaceId} AND "locationId"=${input.locationId}
       ${input.after ? sql`AND id>${input.after}` : empty}
       ${actor.own ? sql`AND body->>'createdBy'=${actor.userId}` : empty}
-      ${input.task ? sql`AND body#>'{source,task}'=${JSON.stringify(input.task)}::jsonb` : empty}
+      ${input.task ? input.task.kind === "carrier"
+        ? sql`AND body#>'{source,task}' @> ${JSON.stringify({ kind: "carrier", orderId: input.task.orderId, eventId: input.task.eventId })}::jsonb`
+        : sql`AND body#>'{source,task}'=${JSON.stringify(input.task)}::jsonb` : empty}
     ORDER BY id LIMIT 51`);
   const records = rows.slice(0, 50).map(decodeDispatchCost);
   const observed = observation();

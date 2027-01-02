@@ -13,24 +13,32 @@ const instant = z.string().datetime({ offset: true });
 const text = (max: number) => z.string().trim().min(1).max(max);
 const hash = z.string().regex(/^[a-f0-9]{64}$/u);
 export const DISPATCH_COST_ACTIONS = ["save", "submit", "return_draft", "confirm", "correct", "reverse"] as const;
+export const DISPATCH_CARRIER_CONTENTS_VERSION = "carrier-handover-1";
 export type DispatchCostAction = typeof DISPATCH_COST_ACTIONS[number];
 export const dispatchCostPermission = (action: DispatchCostAction) => receiptCostWriteCode(action === "reverse" ? "correct" : action);
 export const dispatchCostTask = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("route"), routeId: z.string().uuid(), revision }).strict(),
-  z.object({ kind: z.literal("carrier"), orderId: id, eventId: id }).strict(),
+  z.object({ kind: z.literal("carrier"), orderId: id, eventId: id,
+    contentsVersion: z.literal(DISPATCH_CARRIER_CONTENTS_VERSION).optional() }).strict(),
   z.object({ kind: z.literal("transfer"), assetId: id, transferId: id, eventId: id }).strict()
 ]);
 export type DispatchCostTask = z.infer<typeof dispatchCostTask>;
 const good = z.object({ key: text(1000), orderId: id.nullable(), orderLineId: id.nullable(), allocationId: id.nullable(),
   itemGroupId: id, locationId: id, assetId: id.nullable(), quantity: z.number().int().positive().safe(),
   loadedAt: instant, unloadedAt: instant }).strict();
+const parcelContents = z.object({ version: z.literal(DISPATCH_CARRIER_CONTENTS_VERSION), direction: z.enum(["outbound", "collection"]),
+  eventId: id, receiptId: id, inspectionId: id, inspectedAt: instant, complete: z.boolean() }).strict();
 export const dispatchCostBasis = z.object({ task: dispatchCostTask, hash, locationId: id, locationIds: z.array(id).min(1),
-  startedAt: instant, throughAt: instant, goods: z.array(good), gaps: z.array(text(200)) }).strict().superRefine((value, ctx) => {
+  startedAt: instant, throughAt: instant, goods: z.array(good), gaps: z.array(text(200)),
+  parcelContents: parcelContents.optional() }).strict().superRefine((value, ctx) => {
   const from = Date.parse(value.startedAt), until = Date.parse(value.throughAt);
   if (from > until || !value.locationIds.includes(value.locationId) || new Set(value.locationIds).size !== value.locationIds.length
     || new Set(value.goods.map(row => row.key)).size !== value.goods.length
     || value.goods.some(row => !value.locationIds.includes(row.locationId) || Date.parse(row.loadedAt) < from
-      || Date.parse(row.unloadedAt) > until || Date.parse(row.loadedAt) > Date.parse(row.unloadedAt)))
+      || Date.parse(row.unloadedAt) > until || Date.parse(row.loadedAt) > Date.parse(row.unloadedAt))
+    || value.parcelContents && (value.task.kind !== "carrier" || value.task.contentsVersion !== value.parcelContents.version
+      || value.task.eventId !== value.parcelContents.eventId || !value.goods.length
+      || value.parcelContents.complete && value.gaps.length > 0))
     ctx.addIssue({ code: "custom", message: "运输实际区间、地点或分配原件不一致" });
 });
 export type DispatchCostBasis = z.infer<typeof dispatchCostBasis>;

@@ -112,7 +112,10 @@ export function useDispatchCosts(work: DispatchWork, locationId: string, task?: 
     const session = getSession();
     return dispatchCostRecord.safeParse(record).success && record.tenantId === session.tenant?.tenantId
       && record.workspaceId === session.currentWorkspaceId && record.source.locationId === locationId
-      && (!task || same(task, record.source.task));
+      // 同一承运事件目录含旧版待核成本；读取兼容版本，办理仍逐份核对该原件完整 task 和 basis。
+      && (!task || same(task, record.source.task)
+        || task.kind === "carrier" && record.source.task.kind === "carrier"
+          && task.orderId === record.source.task.orderId && task.eventId === record.source.task.eventId);
   };
   const fetchView = async (id: string, current: () => void) => {
     const next = await work.api.cost(id);

@@ -427,6 +427,8 @@ function settlementLine(record: PartnerRecord, receipt: PartnerReceipt, basis: F
   const serviceEnd = lastExit ? Math.min(period.terminatedAt, Date.parse(lastExit.handedOverAt)) : period.terminatedAt;
   const { start: lifetimeStart, end: lifetimeEnd, periods, outside } = serviceScope(record, receipt, facts, serviceEnd);
   for (const code of facts ? accountingGapCodes(facts, start, end, observedAt) : []) {
+    // 分成只消费已核租金。资产侧另列的损失费继续保留原经营缺口。
+    if (code === "fee_unlinked" && facts?.rentFeeLinkageComplete === true) continue;
     if (code.startsWith("cash_") || ["line_unconfirmed", "period_unverified", "original_conflict",
       "original_missing", "fee_unlinked", "lot_order_unlinked", "lot_history_pending"].includes(code)) gaps.add(code);
   }

@@ -3,7 +3,7 @@ import { arrayOf, objectOf, ref, type SchemaObject, type ContractOperation } fro
 import { ASSET_PROFILE_ID_PATTERN, ASSET_PROFILE_OPERATION_PATTERN } from "./asset-operating-profile";
 import { ACQUISITION_COST_VIEW } from "./acquisition-cost-basis";
 import { RENTAL_CURRENCY_CODES } from "./contracts";
-import { DISPATCH_COST_ACTIONS } from "./transport-dispatch-costs";
+import { DISPATCH_COST_ACTIONS, DISPATCH_CARRIER_CONTENTS_VERSION } from "./transport-dispatch-costs";
 
 const text: SchemaObject = { type: "string" }, id = { ...text, pattern: ASSET_PROFILE_ID_PATTERN };
 const uuid = { ...text, format: "uuid" }, time = { ...text, format: "date-time" };
@@ -16,7 +16,9 @@ const obj = (fields: Record<string, SchemaObject>, required = Object.keys(fields
 const list = (items: SchemaObject, maximum: number, minimum = 0): SchemaObject => ({ ...arrayOf(items), maxItems: maximum, minItems: minimum });
 const nullable = (schema: SchemaObject): SchemaObject => ({ ...schema, nullable: true });
 const task: SchemaObject = { oneOf: [obj({ kind: values("route"), routeId: uuid, revision }),
-  obj({ kind: values("carrier"), orderId: id, eventId: id }), obj({ kind: values("transfer"), assetId: id, transferId: id, eventId: id })] };
+  obj({ kind: values("carrier"), orderId: id, eventId: id, contentsVersion: { ...values(DISPATCH_CARRIER_CONTENTS_VERSION),
+    description: "显式沿该运单的原签收检查或仓库实收核内容；省略时保留旧版待核成本依据及原摘要。" } }, ["kind", "orderId", "eventId"]),
+  obj({ kind: values("transfer"), assetId: id, transferId: id, eventId: id })] };
 const classification = obj({ allocations: list(obj({ classification: values("capital", "expense"), amount }), 2, 1),
   serviceFrom: time, serviceTo: time, evidence: note(1000) });
 const fields = obj({ sourceKind: { ...values("carrier_bill", "driver_voucher"),
@@ -36,7 +38,11 @@ export const DISPATCH_COST_SCHEMAS: Record<string, SchemaObject> = {
   DispatchCostTask: task,
   DispatchCostBasis: obj({ task, hash, locationId: id, locationIds: { ...arrayOf(id), minItems: 1 }, startedAt: time, throughAt: time,
     goods: arrayOf(obj({ key: note(1000), orderId: nullable(id), orderLineId: nullable(id), allocationId: nullable(id), itemGroupId: id,
-      locationId: id, assetId: nullable(id), quantity: revision, loadedAt: time, unloadedAt: time })), gaps: arrayOf(note(200)) }),
+      locationId: id, assetId: nullable(id), quantity: revision, loadedAt: time, unloadedAt: time })), gaps: arrayOf(note(200)),
+    parcelContents: { ...obj({ version: values(DISPATCH_CARRIER_CONTENTS_VERSION), direction: values("outbound", "collection"),
+      eventId: id, receiptId: id, inspectionId: id, inspectedAt: time, complete: { type: "boolean" } }),
+      description: "只关联本运单、本方向原交接。部分实收或内容未核全保留可证数量，整份费用仍待归集；该依据不代表库存恢复。" }
+    }, ["task", "hash", "locationId", "locationIds", "startedAt", "throughAt", "goods", "gaps"]),
   DispatchCostFields: fields, DispatchCostRecord: record,
   DispatchCostCommand: { oneOf: [obj({ ...command, action: values("save", "correct"), fields }),
     obj({ ...command, action: values("submit", "return_draft", "confirm", "reverse") })],

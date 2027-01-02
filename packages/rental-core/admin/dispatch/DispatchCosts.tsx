@@ -2,7 +2,7 @@
 import { useEffect, useState } from "react";
 import { Space } from "antd";
 import { ActionButton, Alert, Button, ListSection, RecordDetailStack, RecordDisclosure, RecordFacts, Select, Table, useCompactList } from "@rental-os/platform-admin/ui";
-import { ACQUISITION_COST_VIEW, DISPATCH_COST_ACTIONS, dispatchCostOriginal, dispatchCostTask, type DispatchCostRecord, type DispatchCostTask, type DispatchOrigin } from "@rental-os/rental-core";
+import { ACQUISITION_COST_VIEW, DISPATCH_COST_ACTIONS, DISPATCH_CARRIER_CONTENTS_VERSION, dispatchCostOriginal, dispatchCostTask, type DispatchCostRecord, type DispatchCostTask, type DispatchOrigin } from "@rental-os/rental-core";
 import { useRentalOrderContext } from "../orders/page-context";
 import { DispatchCostEditor } from "./DispatchCostEditor";
 import { DispatchCostBasisFacts, DispatchCostRecordFacts } from "./DispatchCostFacts";
@@ -28,7 +28,7 @@ function EventCosts({ work, origin, locationId, zone }: {
     || ["outbound_dispatched", "customer_signed", "customer_handoff", "warehouse_received"].includes(row.type)));
   const selected = events.find(row => row.id === eventId);
   const task: DispatchCostTask | undefined = selected && origin.source.kind === "carrier"
-    ? { kind: "carrier", orderId: origin.source.orderId, eventId: selected.id }
+    ? { kind: "carrier", orderId: origin.source.orderId, eventId: selected.id, contentsVersion: DISPATCH_CARRIER_CONTENTS_VERSION }
     : selected && origin.source.kind === "transfer" ? { kind: "transfer", assetId: origin.source.assetId,
       transferId: origin.source.transferId, eventId: selected.id } : undefined;
   return <RecordDisclosure title={t("运输成本")}>

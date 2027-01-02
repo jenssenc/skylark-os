@@ -30,16 +30,15 @@ export interface OrderFundingCashSource {
 type CashOrder = Pick<RentalOrder, "id" | "quoteId" | "currency" | "updatedAt" | "lines" | "chargeLines"
   | "rentalAmount" | "payableAmount" | "finalPayableAmount" | "feeReviews" | "fulfillmentMode">;
 
-/** An order-only cash event is attributable without manual evidence only when
- * its entire receivable is independently proven to belong to one frozen fee. */
-export function singleRentReduction(order: CashOrder, frozen: ConfirmedRent): number | null {
+/** 原租金与核减沿同一冻结行勾稽。另列的损失费保留在整单应收中，现金归属另核。 */
+export function singleRentReductionBasis(order: CashOrder, frozen: ConfirmedRent) {
   if (frozen.orderId !== order.id || frozen.quoteId !== order.quoteId || frozen.currency !== order.currency
     || order.lines.length !== 1 || order.lines[0].id !== frozen.orderLineId || (order.lines[0].cancelledQuantity ?? 0) !== 0
     || frozen.quoteLine !== 1 || order.payableAmount !== frozen.amount) return null;
   const originalCharge = order.chargeLines.filter(row => row.type === "rental");
   if (originalCharge.length !== 1 || originalCharge[0].originalOrderLineId !== frozen.orderLineId
     || originalCharge[0].amount !== order.rentalAmount || originalCharge[0].amount < 0) return null;
-  const original: number[] = [], reductions: number[] = [];
+  const original: number[] = [], reductions: number[] = [], damages: number[] = [];
   const seen = new Set<string>();
   for (const row of order.chargeLines) {
     if (row.type === "deposit" || row.type === "preauthorization") continue;
@@ -50,6 +49,7 @@ export function singleRentReduction(order: CashOrder, frozen: ConfirmedRent): nu
       if (row.type !== "rental" && row.amount > 0) return null;
       original.push(row.amount); continue;
     }
+    if (row.type === "damage") { damages.push(row.amount); continue; }
     if (row.amount === 0 && (row.type === "service" || row.type === "fulfillment")) continue;
     if (row.type !== "early_return_refund" || row.amount >= 0) return null;
     if (row.code === `early_return_refund:${order.id}`) {
@@ -65,7 +65,15 @@ export function singleRentReduction(order: CashOrder, frozen: ConfirmedRent): nu
   if (reductions.length > 1) return null;
   const reduction = sumMoney(reductions);
   return sumMoney(original) === frozen.amount && reduction <= frozen.amount
-    && order.finalPayableAmount === sumMoney([frozen.amount, -reduction]) ? reduction : null;
+    && order.finalPayableAmount === sumMoney([frozen.amount, -reduction, ...damages])
+    ? { amount: reduction, exclusive: damages.length === 0 } : null;
+}
+
+/** An order-only cash event is attributable without manual evidence only when
+ * its entire receivable is independently proven to belong to one frozen fee. */
+export function singleRentReduction(order: CashOrder, frozen: ConfirmedRent): number | null {
+  const basis = singleRentReductionBasis(order, frozen);
+  return basis?.exclusive ? basis.amount : null;
 }
 
 export function confirmedRentCash(order: CashOrder, frozen: readonly ConfirmedRent[], source: OrderFundingCashSource,

@@ -52,6 +52,8 @@ export async function dispatchCostShares(tx: DispatchTx, actor: DispatchActor, s
     amount: sumMoney([amounts.capital / 100, amounts.expense / 100]), capital: amounts.capital / 100,
     expense: amounts.expense / 100, reasons: [...new Set(reasons)] } });
   if (fields.allocationMethod === "unassigned") return pending(["allocation_not_confirmed"]);
+  // 只证部分包裹内容时无法确定整份费用的数量分母，保留已证物品但不把未知份额摊给它们。
+  if (source.task.kind === "carrier" && source.parcelContents?.complete === false) return pending(source.gaps);
   const from = Date.parse(fields.classification.serviceFrom), until = Date.parse(fields.classification.serviceTo);
   const carried = source.goods.filter(row => from === until
     ? Date.parse(row.loadedAt) <= from && from <= Date.parse(row.unloadedAt)
@@ -78,6 +80,7 @@ export async function dispatchCostShares(tx: DispatchTx, actor: DispatchActor, s
   const units = new Map<string, { unit: string; mode: string; hash: string; picked?: number;
     metadata?: z.infer<typeof dispatchMetadata> }>();
   if (orderGoods.length) {
+    // 套装原报价行与实际组成型号不同，单位仍逐实际分配核对原报价冻结 groups。
     const rows = await tx.$queryRaw<{ key: string; groups: unknown; picked: unknown; metadata: unknown }[]>(sql`
       SELECT w.key,jsonb_agg(jsonb_build_object('id',g.body->'id','tenantId',g.body->'tenantId',
         'unit',g.body->'unit','inventoryMode',g.body->'inventoryMode')) AS groups,a.metadata#>'{pickupReceipt,quantity}' AS picked,
@@ -85,8 +88,8 @@ export async function dispatchCostShares(tx: DispatchTx, actor: DispatchActor, s
       FROM jsonb_to_recordset(${JSON.stringify(orderGoods)}::jsonb)
         w(key text,"orderId" text,"orderLineId" text,"itemGroupId" text,"allocationId" text)
       JOIN rental_orders o ON o.id=w."orderId" AND o."tenantId"=${actor.tenantId} AND o."workspaceId"=${actor.workspaceId}
-      JOIN rental_order_lines l ON l.id=w."orderLineId" AND l."orderId"=o.id AND l."itemGroupId"=w."itemGroupId"
-      JOIN rental_allocations a ON a.id=w."allocationId" AND a."orderId"=o.id AND a."orderLineId"=l.id AND a."itemGroupId"=l."itemGroupId"
+      JOIN rental_order_lines l ON l.id=w."orderLineId" AND l."orderId"=o.id
+      JOIN rental_allocations a ON a.id=w."allocationId" AND a."orderId"=o.id AND a."orderLineId"=l.id AND a."itemGroupId"=w."itemGroupId"
       JOIN rental_quotes q ON q.id=o."quoteId" AND q."tenantId"=o."tenantId" AND q."workspaceId"=o."workspaceId"
         AND q."inventoryBasis"->>'version'='rental-quote-inventory-1'
         AND q."inventoryBasis"->>'tenantId'=o."tenantId" AND q."inventoryBasis"->>'workspaceId'=o."workspaceId"

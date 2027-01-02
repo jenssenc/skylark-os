@@ -14,9 +14,15 @@ export const dispatchCostSourceKinds: Record<DispatchCostRecord["fields"]["sourc
 export const dispatchCostGaps: Record<string, string> = {
   allocation_not_confirmed: "运输成本归属尚未确认", transport_goods_missing: "原区间缺少可核运输物品",
   parcel_contents_unverified: "包裹内容尚未核实", asset_unit_unverified: "原单件数量或计量单位待核",
+  parcel_contents_partial: "仅核到部分包裹内容，整份费用仍待归集", parcel_receipt_ambiguous: "原包裹交接收据不唯一",
+  parcel_contents_conflict: "原包裹交接与分配数量或时序不符", parcel_contents_limit_exceeded: "原包裹内容超过本次完整核对上限",
   lot_untraced: "原运输数量缺少可核批次映射", lot_mapping_changed: "原批次映射或有效期间已变化"
 };
 const messages: AdminMessages = {
+  "仅核到部分包裹内容，整份费用仍待归集": "Only part of the parcel contents is verified. The full cost remains unassigned.",
+  "原包裹交接收据不唯一": "The original parcel handover receipt is ambiguous.",
+  "原包裹交接与分配数量或时序不符": "The original parcel handover conflicts with its allocated quantities or chronology.",
+  "原包裹内容超过本次完整核对上限": "The parcel contents exceed the limit for complete verification in this read.",
   "本次未提供一致的原引用修订，请保留原编号核对历史记录。": "A consistent referenced revision was not provided. Keep the original ID and review the historical record.",
   "当前显示原引用历史修订，办理前须重新读取当前修订。": "The referenced historical revision is shown. Read the current revision again before making changes.",
   "核对当前运输成本修订": "Read the current transport cost revision",

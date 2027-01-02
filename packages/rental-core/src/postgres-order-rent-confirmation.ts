@@ -278,9 +278,10 @@ export class RentalOrderRentConfirmationRepository<Tx extends RentalCoreFactTran
     const originalReconciliation = reconcileRentCash(bases, cash.sources, entries);
     if (!originalReconciliation) throw new ConflictException("原现金归属金额与履历无法核对");
     const reconciliation = reflectCorporateCashReversals(bases, originalReconciliation);
+    // 原人工归属已逐笔勾稽。多收及待分配份额沿原事件保留，自动归属的拒绝由本次核对结果接续。
     return { orderId: cash.orderId, orderUpdatedAt: cash.orderUpdatedAt, observedAt: cash.observedAt, currency: cash.currency,
       sources: cash.sources, totals: cash.totals, status: "pending" as const,
-      reason: cash.status === "pending" ? cash.reason : "mixed_or_unlinked" as const,
+      reason: "mixed_or_unlinked" as const,
       reconciliation: { ...reconciliation, canAllocate: complete && !reconciliation.sourceReversed && entries.filter(row => row.kind === "allocate").length < RENT_CASH_ENTRY_LIMIT / 2,
         canReverse: complete } };
   }

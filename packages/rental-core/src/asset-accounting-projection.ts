@@ -1,7 +1,7 @@
 /** 只投影同一订单事务内已经核权的原件。计租、确认、收付三条时间轴彼此独立。 */
 import { businessDateKey, businessInstantAt } from "./business-day";
 import type { AssetAccounting, AssetAccountingCash, AssetAccountingIssue, AssetAccountingLine, AssetAccountingMonth } from "./asset-accounting";
-import { singleRentReduction, type ConfirmedRentCash, type RentCashAsset } from "./confirmed-rent-cash";
+import { singleRentReductionBasis, type ConfirmedRentCash, type RentCashAsset } from "./confirmed-rent-cash";
 import type { ConfirmedRent } from "./order-rent-confirmation";
 import type { RentalOrder } from "./contracts";
 import type { AccountingRentBasis } from "./postgres-rent-cash-basis";
@@ -89,11 +89,11 @@ function months(rows: { month: string; amount: number }[]) {
   return [...grouped].sort(([a], [b]) => a.localeCompare(b)).map(([month, amount]) => ({ month, amount }));
 }
 
-/** 一笔已核减的原始租金。仅有整单金额时沿用原资金核对的单一来源证明，禁止猜测多行、
- * 混合服务或换续费中的承担行。登记取直接入账或批准时点，服务期仍用原租金的完整交接。 */
+/** 一笔已核减的原始租金。损失费另列，核减沿唯一原租金和批准原件勾稽。
+ * 登记取直接入账或批准时点，服务期仍用原租金的完整交接。 */
 function recognizedReduction(order: RentalOrder, original: ConfirmedRent, line: AssetAccountingLine, zone: string,
   observedAt: string): AssetAccountingLine | undefined {
-  const reduction = singleRentReduction(order, original);
+  const reduction = singleRentReductionBasis(order, original)?.amount;
   if (!reduction || line.target || line.quoteLine !== original.quoteLine || line.amount !== original.amount) return;
   const fee = order.chargeLines.find(row => row.type === "early_return_refund" && row.amount === -reduction);
   if (!fee || (fee.originalOrderLineId && fee.originalOrderLineId !== original.orderLineId)) return;

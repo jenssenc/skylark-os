@@ -112,6 +112,7 @@ export async function accountingSources<Tx extends RentalCoreFactTransaction>(tx
     attributedAmount: number; confirmedAt: string; from: string; until: string; slices: AccountingServiceSlice[] }> = [];
   const soleRentQuotes = new Map<string, { quoteId: string; receiptAmount: number; refunded: number }>();
   const rentWithdrawals = new Map<string, AccountingOrder["withdrawals"]>();
+  let rentFeeLinkageComplete = true;
   // 原根份额用于辨认父子批次的承接余额，实际退出量另沿交接原件核对。
   let lotCostBasis: OperatingLotCosts | null = null;
   const sourceLocations = new Map<string, AccountingSourceLocation>();
@@ -187,6 +188,7 @@ export async function accountingSources<Tx extends RentalCoreFactTransaction>(tx
   const pendingOrders = new Map<string, AccountingGapEvidence[]>();
   for (const order of projected) {
     if (order.projection.currency !== currency) throw invalid();
+    rentFeeLinkageComplete = rentFeeLinkageComplete && order.rentFeeLinkageComplete;
     revisions.push(order.version);
     sourceLocations.set(JSON.stringify(["order", order.projection.orderId]), { source: "order",
       sourceId: order.projection.orderId, revision: order.version, locationId: order.location.locationId,
@@ -256,7 +258,7 @@ export async function accountingSources<Tx extends RentalCoreFactTransaction>(tx
   revisions.push(...gapSources.map(source => source.revision), requestFingerprint(gapLifetime), requestFingerprint(locationsBySource));
   await reader?.current();
   return { currency, itemGroupId, locationId, label, owner, unit, quantity, activatedAt, exitedAt, entries, inheritedPayments, lotCostBasis,
-    rentPeriods, soleRentQuotes, rentWithdrawals, workExpenseTax, partnerCosts: null as PartnerCostBasis | null,
+    rentPeriods, soleRentQuotes, rentWithdrawals, rentFeeLinkageComplete, workExpenseTax, partnerCosts: null as PartnerCostBasis | null,
     transportCosts: null as DispatchAccountingCost | null, conflictingLotSnapshots: prepared?.lot?.conflictingSnapshots,
     handovers, restructuredAt, gaps, gapSources, gapLifetime, revisions, costs, sourceLocations: locationsBySource };
 }

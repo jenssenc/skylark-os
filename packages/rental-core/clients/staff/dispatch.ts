@@ -32,6 +32,7 @@ export function createRentalStaffDispatchApi({ request }: RentalStaffClientPorts
       { method: "POST", data, idempotencyKey: data.operationId, replayAfterRefresh: false }),
     appointmentOriginal: (data: DispatchAppointmentOriginal) => request<DispatchAppointmentReceipt>(base + "/appointments/original",
       { method: "POST", data, replayAfterRefresh: false }),
+    /** 新承运内容核对显式带 contentsVersion；原成本修订及原号恢复保留其原任务版本。 */
     costBasis: (data: DispatchCostTask) => request<DispatchCostBasis>(base + "/costs/basis", { method: "POST", data }),
     costs: (data: DispatchCostList) => request<DispatchCostPage>(base + "/costs/list", { method: "POST", data }),
     cost: (id: string) => request<DispatchCostView>(base + "/costs/" + encodeURIComponent(id)),

@@ -6,6 +6,7 @@ import { loadDispatchManifest } from "./postgres-dispatch-execution";
 import { requireDispatchGoods } from "./transport-dispatch-load";
 import { requestFingerprint } from "./postgres-idempotency";
 import { dispatchCostBasis, type DispatchCostBasis, type DispatchCostTask } from "./transport-dispatch-costs";
+import { readDispatchCarrierCostContents } from "./postgres-dispatch-carrier-cost-contents";
 import type { DispatchActor, DispatchServices, DispatchTx } from "./transport-dispatch-access";
 import type { RentalCoreFactTransaction } from "./core-fact-storage";
 import type { DispatchOrigin } from "./transport-dispatch";
@@ -101,7 +102,9 @@ export async function readDispatchCostBasis(tx: DispatchTx, actor: DispatchActor
   if (task.kind === "route") return readDispatchRouteCostBasis(tx, actor, task);
   const source = task.kind === "carrier" ? { kind: "carrier" as const, orderId: task.orderId }
     : { kind: "transfer" as const, assetId: task.assetId, transferId: task.transferId };
-  return dispatchCostOriginBasis(task, await readDispatchOrigin(tx, actor, services, source));
+  const basis = dispatchCostOriginBasis(task, await readDispatchOrigin(tx, actor, services, source));
+  // 存量未分配成本保留原摘要及原办理；新读取显式采用原交接版本，不能回填历史来源。
+  return task.kind === "carrier" && task.contentsVersion ? readDispatchCarrierCostContents(tx, actor, basis) : basis;
 }
 
 /** 已保存的拒绝结果只复核原任务当前读权，不再次要求当时尚不存在的出发、可信事件或装载依据。
