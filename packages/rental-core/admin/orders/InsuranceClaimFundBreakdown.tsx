@@ -4,7 +4,7 @@ import { Alert, DataTableText, RecordDetailStack, RecordDisclosure, RecordFacts,
 import { claimFundReference } from "@rental-os/rental-core";
 import type { InsuranceClaimDetail } from "@rental-os/rental-core/clients/staff";
 import { InsuranceClaimAmount, insuranceCaseTime } from "./InsuranceClaimCaseFacts";
-import { insuranceCaseBeneficiaries, insuranceClaimFundReasons, insuranceFundDirections as directions,
+import { insuranceCaseBeneficiaries, insuranceClaimFundReasons, insuranceClaimFundVerification, insuranceFundDirections as directions,
   insuranceFundInstruments as instruments, useInsuranceClaimCaseText } from "./insurance-claim-case-messages";
 
 type FundSources = NonNullable<NonNullable<InsuranceClaimDetail["reconciliation"]>["sources"]>;
@@ -67,7 +67,7 @@ export function OriginalFundLines({ rows, action, title = "逐笔原款与损失
       { key: "originalVersion", label: t("对应原款版本"), value: line.original?.version ?? "—", wide: true },
       { key: "unrelated", label: t("已明确不归本案金额"), value: <InsuranceClaimAmount value={line.unrelatedAmount} currency={line.currency} /> },
       { key: "unassigned", label: t("逐损失未归属金额"), value: <InsuranceClaimAmount value={line.unassignedAmount} currency={line.currency} /> },
-      { key: "verified", label: t("原交易核实状态"), value: t(line.verified ? "原交易已逐笔核实" : "待逐笔核实") },
+      { key: "verified", label: t("原交易核实状态"), value: insuranceClaimFundVerification(t, line) },
       { key: "gaps", label: t("待核依据"), value: insuranceClaimFundReasons(t, line.gaps), wide: true }
     ]} />
     {line.allocations.map(allocation => <RecordDisclosure
@@ -99,7 +99,7 @@ export function OriginalFundLines({ rows, action, title = "逐笔原款与损失
         { title: t("原款金额"), render: (_, row) => <InsuranceClaimAmount value={row.amount} currency={row.currency} /> },
         { title: t("逐损失未归属金额"), render: (_, row) => <InsuranceClaimAmount value={row.unassignedAmount} currency={row.currency} /> },
         { title: t("原交易核实状态"), render: (_, row) => <DataTableText
-          primary={t(row.verified ? "原交易已逐笔核实" : "待逐笔核实")}
+          primary={insuranceClaimFundVerification(t, row)}
           secondary={!row.allocations.length ? emptyAllocationText(row) : undefined} /> },
         { title: t("待核依据"), render: (_, row) => insuranceClaimFundReasons(t, row.gaps) },
         ...(action ? [{ title: t("操作"), render: (_: unknown, row: FundLine) => action(row) }] : [])

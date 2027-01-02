@@ -9,7 +9,7 @@ import { PARTNER_PAGES } from "../partners/PartnerPage";
 import { billStates, deductions } from "../partners/partner-messages";
 import { InsuranceClaimAmount, insuranceCaseTime } from "./InsuranceClaimCaseFacts";
 import { InsuranceClaimFundBreakdown, type FundLineAction } from "./InsuranceClaimFundBreakdown";
-import { insuranceCaseBeneficiaries, insuranceClaimFundReasons, useInsuranceClaimCaseText } from "./insurance-claim-case-messages";
+import { insuranceCaseBeneficiaries, insuranceClaimFundReasons, insuranceClaimFundVerification, useInsuranceClaimCaseText } from "./insurance-claim-case-messages";
 import { useRentalOrderContext } from "./page-context";
 
 const instruments = { rental: "租金与费用", deposit: "押金", preauthorization: "预授权" };
@@ -300,7 +300,7 @@ export function InsuranceClaimFundSources({ value, disabled, assertCurrent, acti
         { key: "transaction", label: t("原交易编号"), value: row.transactionId, wide: true },
         { key: "original", label: t("对应原交易"), value: row.originalTransactionId ?? "—", wide: true },
         { key: "beneficiary", label: t("原受益方"), value: t(insuranceCaseBeneficiaries[row.beneficiary]) },
-        { key: "verified", label: t("原交易核实状态"), value: t(row.verified ? "原交易已逐笔核实" : "待逐笔核实") },
+        { key: "verified", label: t("原交易核实状态"), value: insuranceClaimFundVerification(t, row) },
         { key: "gaps", label: t("待核依据"), value: insuranceClaimFundReasons(t, row.gaps), wide: true }
       ]} />)}
       {!sources.transactions.length && <span>{t("当前未提供可核的赔款交易。")}</span>}

@@ -172,7 +172,7 @@ export function assertInsuranceObservation(request: InsuranceRecord["requests"][
     || dispatch.action === "cancel" && !before.product.cancellationSupported)) throw insuranceInconsistent();
 }
 
-/** 查询和已验签回调共用原事件核对。重复返回原修订，乱序只读较新事实，同一事件异文拒绝。 */
+/** 查询和已验签回调共用原事件核对。重复返回原修订，乱序只读较新事实，事件号或原序号异文均拒绝。 */
 export async function recordInsuranceObservation(tx: Prisma.TransactionClient, scope: InsuranceScope, actorId: string,
   record: InsuranceRecord, requestId: string, value: unknown): Promise<InsuranceCallbackReceipt> {
   const observation = insuranceObservation.safeParse(value).data;
@@ -180,17 +180,31 @@ export async function recordInsuranceObservation(tx: Prisma.TransactionClient, s
   if (!observation || !request || hash(insuranceScope(record)) !== hash(insuranceScope(scope))) throw insuranceInconsistent();
   // 批改拒绝也占原保险人的序号，下一申请不能只以上次承保版作为下限。
   const precedingSequence = precedingInsuranceSequence(record, requestId);
+  // 重复回读仍核原申请和核验时刻；新观察的精确时序在原收据比对后另行校验。
   assertInsuranceObservation({ ...request, observation: null }, observation, undefined, precedingSequence);
   const content = (entry: z.infer<typeof insuranceObservation>) => hash({ ...entry, observedAt: undefined });
   const reference = { orderId: scope.orderId, insuranceId: record.id, requestId, eventId: observation.eventId, sequence: observation.sequence };
   for (const row of record.events) {
     const body = eventBody.parse(row.body);
-    if (body.kind !== "observation" || body.observation.eventId !== observation.eventId
-      || body.observation.externalApplicationId !== observation.externalApplicationId
+    if (body.kind !== "observation" || body.observation.externalApplicationId !== observation.externalApplicationId
       || hash(body.observation.binding) !== hash(observation.binding)) continue;
-    if (body.requestId !== requestId || content(body.observation) !== content(observation)) throw insuranceInconsistent();
+    const sameEvent = body.observation.eventId === observation.eventId;
+    const sameSequence = body.observation.sequence === observation.sequence;
+    if (!sameEvent && !sameSequence) continue;
+    if (!sameEvent || !sameSequence || body.requestId !== requestId
+      || content(body.observation) !== content(observation)) throw insuranceInconsistent();
+    // observedAt 可由本次核验更新，仍只复读原收据，不以新精度规则改写已存历史。
     return { ...reference, status: "recorded", revision: row.revision, recordedAt: row.recordedAt.toISOString() };
   }
+  // 未见事件即使低序迟到，也须先核原申请与精确时序，不能把矛盾观察当作普通过时回执。
+  const recordedAt = new Date().toISOString(), policy = observation.policy;
+  assertInsuranceObservation({ ...request, observation: null }, observation, recordedAt, precedingSequence);
+  if (insuranceCompareTime(observation.occurredAt, observation.observedAt) > 0
+    || insuranceCompareTime(observation.occurredAt, request.createdAt) < 0
+    || insuranceCompareTime(observation.observedAt, recordedAt) > 0
+    || policy && (insuranceCompareTime(policy.issuedAt, observation.observedAt) > 0
+      || policy.cancelledAt !== null && (insuranceCompareTime(policy.cancelledAt, request.dispatch.plan.effectiveAt) < 0
+        || insuranceCompareTime(policy.cancelledAt, observation.occurredAt) > 0))) throw insuranceInconsistent();
   const previous = request.observation;
   if (previous && observation.sequence < previous.sequence) {
     if (previous.externalApplicationId !== observation.externalApplicationId) throw insuranceInconsistent();
@@ -198,15 +212,7 @@ export async function recordInsuranceObservation(tx: Prisma.TransactionClient, s
     if (!last) throw insuranceInconsistent();
     return { ...reference, status: "superseded", revision: record.revision, recordedAt: last.recordedAt.toISOString() };
   }
-  // 新观察按原精度核时序；重复和已存事件沿原回执读取，不改写历史正文或摘要。
-  const recordedAt = new Date().toISOString(), policy = observation.policy;
   assertInsuranceObservation(request, observation, recordedAt, precedingSequence);
-  if (insuranceCompareTime(observation.occurredAt, observation.observedAt) > 0
-    || insuranceCompareTime(observation.occurredAt, request.createdAt) < 0
-    || insuranceCompareTime(observation.observedAt, recordedAt) > 0
-    || policy && (insuranceCompareTime(policy.issuedAt, observation.observedAt) > 0
-      || policy.cancelledAt !== null && (insuranceCompareTime(policy.cancelledAt, request.dispatch.plan.effectiveAt) < 0
-        || insuranceCompareTime(policy.cancelledAt, observation.occurredAt) > 0))) throw insuranceInconsistent();
   const appended = await appendInsuranceEvent(tx, scope, record.id, actorId, record, { kind: "observation", requestId, observation });
   return { ...reference, status: "recorded", revision: appended.revision, recordedAt: appended.recordedAt };
 }

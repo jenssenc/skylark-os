@@ -48,9 +48,9 @@ import { LegacyRentalDataSelection } from "./legacy-data-selection";
 import { createRentalLegacyAccessManagement } from "./legacy-access-management";
 import { createRentalLegacyHttpAccess } from "./legacy-access-http";
 import { createRentalInstallationHttpAccess, type RentalInstallationStatus } from "./installation-http";
-import { composeRentalBusinessCallbacks, type RentalHostBusinessCallbacks } from "./business-callbacks";
+import { composeRentalBusinessCallbacks, type RentalHostBusinessCallbacks, type RentalHostBusinessParticipants } from "./business-callbacks";
 import type { CoreAiContribution, CoreAiConversationAuthority } from '@rental-os/core-contracts/ai';
-export type { RentalHostBusinessCallbacks } from "./business-callbacks";
+export type { RentalHostBusinessCallbacks, RentalHostBusinessParticipants } from "./business-callbacks";
 
 /** 仅受控宿主装配可提供；请求、Core 包清单和环境变量不能注入运行参加者。 */
 export interface RentalHostAiSetup<Binding> {
@@ -130,7 +130,7 @@ export function composeRentalApplication<Binding = never, Additional = unknown>(
   receiptCommitted?: Parameters<typeof createRentalApplication>[0]["receiptCommitted"];
   authSessionExtension?: Parameters<typeof createRentalApplication>[0]["authSessionExtension"];
   /** 由受信宿主直接装配的真实业务参加者，不依赖 AI，不从 HTTP 或环境变量注入。 */
-  businessParticipants?: Pick<RentalApplicationParticipants, "insurance" | "dispatch">;
+  businessParticipants?: RentalHostBusinessParticipants;
   extendCoreHttp?(access: RegisteredCoreHttpAccess): RegisteredCoreHttpAccess;
   /** 同一公共请求作用域与选装Guard共同消费的精确服务/签名路由。 */
   externalHttp?: Parameters<typeof createRentalPlatformApplications>[1]["externalHttp"];
@@ -191,10 +191,12 @@ export function composeRentalApplication<Binding = never, Additional = unknown>(
     bindCatalogue(source(transaction)));
   const deploymentForTransaction = (transaction: Pick<CoreHostSqlTransaction, "$queryRaw">) => catalogueForTransaction(transaction).availability;
   const admissionForTransaction = createPostgresCoreDeploymentAdmission;
-  const participants: RentalApplicationParticipants = {
-    ...(input.aiMode === "enabled" ? input.ai.participants : { readInspectionMedia: readBoundedMedia }),
-    ...input.businessParticipants
-  };
+  const participants: RentalApplicationParticipants = input.aiMode === "enabled"
+    ? { ...input.ai.participants } : { readInspectionMedia: readBoundedMedia };
+  // 类型收窄不能过滤运行时的额外字段。渠道接入不能替换原检查材料读取或其他参加者。
+  const { dispatch, insurance } = input.businessParticipants ?? {};
+  if (dispatch !== undefined) participants.dispatch = dispatch;
+  if (insurance !== undefined) participants.insurance = insurance;
   const rental = createRentalApplication({ database, configuration, aiMode: input.aiMode,
     authSessionExtension: input.authSessionExtension,
     receiptCommitted: input.receiptCommitted,

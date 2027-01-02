@@ -55,6 +55,10 @@ export function insuranceClaimFundReasons(t: (text: string) => string, reasons: 
   return reasons.length ? reasons.map(reason => t(Object.prototype.hasOwnProperty.call(fundGaps, reason)
     ? fundGaps[reason] : "原关联待核")).join(" · ") : t("未列待核原因");
 }
+export function insuranceClaimFundVerification(t: (text: string) => string, row: Pick<InsuranceClaimFundLine, "verified" | "gaps">) {
+  if (row.gaps.includes("insurance_transaction_conflict")) return t("原交易依据冲突，当前净额待核");
+  return t(row.verified ? "原交易已逐笔核实" : "待逐笔核实");
+}
 const messages: Record<string, string> = {
   "登记原款关联": "Record allocation",
   "与原款差额": "Difference from original amount",
@@ -217,6 +221,7 @@ const messages: Record<string, string> = {
   "原保险交易关联状态": "Original insurance transaction links",
   "赔款核实与受益方原账关联分别核对。客户退款和合作付款沿各自原凭据办理。": "Review payment verification and links to beneficiary ledgers separately. Process customer refunds and partner payments through their original receipts.",
   "原交易核实状态": "Original transaction verification", "原交易已逐笔核实": "Original transaction individually verified",
+  "原交易依据冲突，当前净额待核": "Original transaction evidence conflicts. The current net amount requires verification.",
   "原客户资金依据待核": "Original customer-fund evidence requires verification",
   "原合作结算读取暂不可用": "Original partner settlement sources are unavailable",
   "整单资金的逐损失归属待核": "Attribution of order funds to individual losses requires verification",

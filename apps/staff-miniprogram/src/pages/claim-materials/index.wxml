@@ -33,7 +33,8 @@
     </view>
     <view wx:if="{{caseRecord && !canReadFunds}}" class="notice mt-12">原款明细需财务读取权限。</view>
     <view wx:if="{{caseRecord && canReadFunds}}" class="card">
-      <view class="subtitle">原款与逐损失归属</view>
+      <view class="subtitle">客户原款与逐损失归属</view>
+      <view class="muted small mt-12">当前仅核对客户资金及本案逐损失归属。其他责任与款项由获权人员沿原件另核，待核项限本次可见范围。</view>
       <view class="muted small mt-12">以下整单金额沿原资金记录核对，逐损失归属单独列示。收款请求、案件结案和保险核定分别保留原状态。</view>
       <button class="btn btn--outline btn--block mt-12" bindtap="readFunds" disabled="{{busy}}">{{funds ? '重新读取本案资金' : '核对本案资金'}}</button>
       <view wx:if="{{fundsError}}" class="notice notice--warning mt-12" role="alert">{{fundsError}}</view>
