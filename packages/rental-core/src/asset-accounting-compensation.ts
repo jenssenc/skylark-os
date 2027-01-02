@@ -8,7 +8,7 @@ export interface AssetCompensationFund {
   instrument: "rental" | "deposit" | "preauthorization";
   action: "receipt" | "capture" | "refund"; currency: string;
   occurredAt: string; recordedAt: string;
-  /** 原款总额只属于订单。allocatedAmount 仅取正式逐损失关联，缺失保持 null。 */
+  /** 原款总额只属于订单。分款为零表示本案已明确排除该笔原款，未核仍为 null。 */
   orderAmount: number; allocatedAmount: number | null; linkRevision: number | null;
   /** 原款登记与后续归属更正分别保留。撤回全部份额也须改变原来源版本。 */
   linkRecordedAt: string | null; linkVersion: string | null;

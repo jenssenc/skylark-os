@@ -16,7 +16,8 @@ const token: SchemaObject = { type: "string", pattern: "^[a-f0-9]{64}$" };
 const origin = obj({ inspectionId: id, exceptionIndex: { type: "integer", minimum: 0 } });
 const fund = obj({ eventId: id, originalEventId: nullable(id), instrument: en("rental", "deposit", "preauthorization"),
   action: en("receipt", "capture", "refund"), currency: text, occurredAt: at, recordedAt: at, orderAmount: amount,
-  allocatedAmount: nullable(amount), linkRevision: nullable(version), gaps: arr(text),
+  allocatedAmount: nullable({ ...amount, description: "本项原款份额。明确排除整笔款项时为 0，未能核验时为 null。" }),
+  linkRevision: nullable(version), gaps: arr(text),
   linkRecordedAt: nullable(at), linkVersion: nullable(token),
   receipt: nullable(obj({ kind: en("online_payment", "online_refund", "offline_registration", "offline_disposition"),
     id, originalId: nullable(id), revision: nullable(version), status: text })),

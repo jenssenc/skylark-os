@@ -138,6 +138,9 @@ async function attachFunds(tx: RentalCoreFactTransaction, scope: { tenantId: str
   }
   type Allocation = { amount: number; parts: AssetCompensationFund["allocations"]; recordedAt: string; gaps: string[] };
   const allocated = new Map<string, Map<string, Allocation>>(), conflicts = new Set<string>();
+  // 只有普通案件对整笔原款的明确排除能证明本案份额为零。另一案、单张保单或空分配都不能作此证明。
+  const exclusions = new Map<string, { revision: number; recordedAt: string }>();
+  const exclusionKey = (eventId: string, caseId: string) => JSON.stringify([eventId, caseId]);
   const linkStates = new Map<string, { recordedAt: string; versions: string[] }>();
   const rootStates = new Map<string, { recordedAt: string; versions: Set<string> }>();
   if (has(CLAIM_VERIFY)) {
@@ -151,7 +154,8 @@ async function attachFunds(tx: RentalCoreFactTransaction, scope: { tenantId: str
         for (const row of result) row.gaps.push("compensation_fund_links_restricted");
         continue;
       }
-      if (!book.groups.has(subject.caseId)) throw invalid();
+      const group = book.groups.get(subject.caseId);
+      if (!group) throw invalid();
       const ledger = await readClaimFundLedger(originalTx, { ...scope, ...subject, orderId: projection.orderId }, { allowCorrection: true });
       // 同原款在另一案撤回、重分或新增退款也改变守恒依据，不能沿本案旧登记时间投影当前状态。
       for (const event of ledger.events) {
@@ -178,6 +182,9 @@ async function attachFunds(tx: RentalCoreFactTransaction, scope: { tenantId: str
           if (current) conflicts.add(current.id);
           continue;
         }
+        if (subject.insuranceId === null && event.caseRevision === group.target.revision
+          && input.allocations.length === 0 && input.unrelatedAmount === current.amount && current.amount > 0)
+          exclusions.set(exclusionKey(current.id, subject.caseId), { revision: event.revision, recordedAt: event.recordedAt });
         const rows = allocated.get(current.id) ?? new Map<string, Allocation>();
         for (const part of input.allocations) {
           const key = sourceKey(part.source), previous = rows.get(key);
@@ -214,20 +221,25 @@ async function attachFunds(tx: RentalCoreFactTransaction, scope: { tenantId: str
     // 与原分款入口采用同一资金范围，退余押继续沿订单押金原件核对。
     if (!receipt && !capture && !refund) continue;
     const part = allocated.get(event.id)?.get(sourceKey(item.source)), gaps = [...event.gaps, ...(part?.gaps ?? [])];
+    const exclusion = !part && item.caseId && !item.gaps.includes("compensation_fund_links_restricted")
+      ? exclusions.get(exclusionKey(event.id, item.caseId)) : undefined;
+    const excluded = exclusion && item.recordedAt && Date.parse(item.recordedAt) <= Date.parse(exclusion.recordedAt)
+      ? exclusion : undefined;
     // 明确零裁定、免赔且无历史收费的异常不消费无关订单款。已有明确分款仍须保留核对。
     if (!part && !needsFundEvidence(item)) continue;
     // 已核租金份额完整消费原款时，余量已有原证；冲突或仍有未归属份额继续列待核。
-    if (!part && !conflicts.has(event.id) && !event.gaps.length && event.receipt
+    if (!part && !excluded && !conflicts.has(event.id) && !event.gaps.length && event.receipt
       && event.accounting === "original_recorded_funds" && rent.get(event.id) === event.amount) continue;
     const link = linkStates.get(event.id);
-    if (!part) gaps.push("fund_loss_allocation_unverified");
+    if (!part && !excluded) gaps.push("fund_loss_allocation_unverified");
     if (conflicts.has(event.id)) gaps.push("fund_source_overlap");
     if (link && Date.parse(link.recordedAt) > Date.parse(projection.observedAt)) gaps.push("fund_link_history_unverified");
     const fund: AssetCompensationFund = { eventId: event.id, originalEventId: event.originalEventId, instrument: event.instrument,
       action: capture ? "capture" : refund ? "refund" : "receipt", currency: event.currency, occurredAt: event.occurredAt,
       recordedAt: event.recordedAt, linkRecordedAt: link?.recordedAt ?? null, linkVersion: link ? hash([...link.versions].sort()) : null,
-      orderAmount: event.amount, allocatedAmount: part && !gaps.length ? part.amount : null,
-      linkRevision: part?.parts.length === 1 ? part.parts[0].revision : null, allocations: part?.parts ?? [],
+      orderAmount: event.amount, allocatedAmount: gaps.length ? null : part?.amount ?? (excluded ? 0 : null),
+      linkRevision: part?.parts.length === 1 ? part.parts[0].revision : !gaps.length && excluded ? excluded.revision : null,
+      allocations: part?.parts ?? [],
       receipt: event.receipt ? { ...event.receipt } : null,
       accounting: event.accounting,
       gaps: [...new Set(gaps)].sort() };
