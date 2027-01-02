@@ -16,9 +16,8 @@ import { insuranceScope, readInsuranceOrderSource } from "./postgres-rental-insu
 import { readRentalInsurance } from "./postgres-rental-insurance";
 import { CLAIM_SUBMIT, CLAIM_VERIFY, claimFundLink, claimPaymentCheck, claimRequest, claimSubmission,
   type ClaimPaymentCheck, type ClaimSubmission, type InsuranceClaimDetail, type InsuranceClaimOriginal } from "./insurance-claim";
-import type { InsuranceClaimFundLinks, InsuranceClaimFundOriginal, InsuranceClaimFundSources, InsuranceClaimPartnerSources } from "./insurance-claim";
-import { PARTNER_VIEW, PARTNER_SETTLE, PARTNER_PAY } from "./partner-assets";
-import { readInsuranceClaimCustomerFunds } from "./postgres-insurance-claim-funds";
+import type { InsuranceClaimFundLinks, InsuranceClaimFundOriginal, InsuranceClaimFundSources } from "./insurance-claim";
+import { readInspectionClaimFunds, type ClaimPartnerReader } from "./inspection-claim-funds";
 import { claimFundReferenceKey, projectInsuranceClaimFunds } from "./insurance-claim-fund-projection";
 import { insuranceClaimFundEvidence } from "./insurance-claim-fund-link-evidence";
 import { appendClaimFundLink, claimFundAccess, claimFundAction, claimFundLinks, claimFundOperationKey,
@@ -40,7 +39,7 @@ type Book = Awaited<ReturnType<typeof inspectionClaimBook>>;
 type Run = <T>(orderId: string, mode: "write" | "original" | "read", work: (tx: Tx, actor: ClaimScope, book: Book) => Promise<T>) => Promise<T>;
 /** 合作仓储由原应用装配注入，读取沿理赔当前事务和合作域本身的授权。 */
 export interface InsuranceClaimSourceReads {
-  insuranceClaimPartnerSources?: (tx: Tx, tenantId: string, orderId: string, caseId: string) => Promise<InsuranceClaimPartnerSources>;
+  insuranceClaimPartnerSources?: ClaimPartnerReader;
   /** 原写入方在同事务核官方回执、跨案份额和当前读权，只返回每笔原交易的当前分款版。 */
   insuranceClaimFundLinks?: (tx: Tx, scope: ClaimIdentity) => Promise<InsuranceClaimFundLinks | null>;
 }
@@ -193,32 +192,8 @@ export class InsuranceClaimApplication {
       const accessVersion = hash([identity, getRequestLocationIds()]);
       const financial = has("rental-os:finance:view") || has("rental-os:finance:reconcile");
       if (!detail.reconciliation || !financial) return detail;
-      const gaps: string[] = [];
-      let customerFunds: InsuranceClaimFundSources["customerFunds"] = null;
-      try {
-        const original = await readInsuranceClaimCustomerFunds(tx, scope, book.groups.get(scope.caseId)!.items, this.services.foundation.funding);
-        if (original.orderId !== scope.orderId || original.caseId !== scope.caseId || original.currency !== book.view.currency) throw claimMismatch();
-        customerFunds = original;
-        gaps.push(...original.gaps);
-      } catch (error) {
-        if (!(error instanceof ConflictException)) throw error;
-        gaps.push("customer_funds_unverified");
-      }
-      let partner: InsuranceClaimPartnerSources | null = null;
-      if (financial && identity?.audience === "operator" && !identity.staffApi && has(PARTNER_VIEW) && (has(PARTNER_SETTLE) || has(PARTNER_PAY))) {
-        if (!this.services.insuranceClaimPartnerSources) gaps.push("partner_sources_unavailable");
-        else {
-          try {
-            const original = await this.services.insuranceClaimPartnerSources(tx, scope.tenantId, scope.orderId, scope.caseId);
-            if (original.orderId !== scope.orderId || original.caseId !== scope.caseId || original.currency !== book.view.currency) throw claimMismatch();
-            partner = original;
-            gaps.push(...partner.losses.flatMap(loss => loss.gaps), ...partner.lines.flatMap(line => line.gaps));
-          } catch (error) {
-            if (!(error instanceof ConflictException) && !(error instanceof ServiceUnavailableException)) throw error;
-            gaps.push("partner_sources_unverified");
-          }
-        }
-      }
+      const { customerFunds, partner, gaps } = await readInspectionClaimFunds(tx, scope, book,
+        this.services.foundation.funding, this.services.insuranceClaimPartnerSources);
       let links: InsuranceClaimFundLinks | null = knownLinks ?? null;
       try {
         if (!knownLinks) links = this.services.insuranceClaimFundLinks

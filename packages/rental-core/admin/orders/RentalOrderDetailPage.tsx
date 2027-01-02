@@ -1577,7 +1577,9 @@ function RentalOrderDetailContent() {
           </Space>; } }
         ]} />}
       </Space></ListSection> : <ListSection title={t("检查记录")} extra={<Button onClick={() => void inspections.refetch()}>{t("刷新记录")}</Button>}><p className={detailStyles.note}>{t("尚未登记检查记录")}</p></ListSection>}</QueryState>
-      <InspectionClaimsPanel key={JSON.stringify([queryScope, id])} orderId={id} scope={queryScope} inspectionsUpdatedAt={inspections.dataUpdatedAt} />
+      <InspectionClaimsPanel key={JSON.stringify([queryScope, id])} orderId={id} scope={queryScope} inspectionsUpdatedAt={inspections.dataUpdatedAt}
+        orderUpdatedAt={detail?.updatedAt} events={fundingBalance?.events} refreshOrder={refreshRecord}
+        fundsVersion={JSON.stringify([order.dataUpdatedAt, funding.dataUpdatedAt, funding.errorUpdatedAt])} />
       {hasPermission("rental-core:insurance:view") && hasPermission("rental-os:order:view") &&
         <InspectionClaimInsurance orderId={id} scope={queryScope} />}
       {relatedWorkOrders.data?.length || relatedDispositions.data?.length ? (

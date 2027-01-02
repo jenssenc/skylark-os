@@ -1,4 +1,4 @@
-/** 保险核款只读原单资金和逐项费用。原收退关系逐笔核验，未分款到损失的金额保留订单范围。 */
+/** 普通争议和保险核款共用原单收退与逐项费用。没有分款凭据时，资金只归订单。 */
 import { BadRequestException, ConflictException, ForbiddenException } from "@nestjs/common";
 import type { Prisma } from "@prisma/client";
 import { Decimal, sqltag as sql } from "@prisma/client/runtime/library";
@@ -32,9 +32,9 @@ const amount = (value: unknown) => {
 const unique = (values: string[]) => [...new Set(values)].sort();
 
 export async function readInsuranceClaimCustomerFunds(tx: Tx, scope: Scope, items: readonly InspectionClaimItem[], funding: Reader)
-  : Promise<InsuranceClaimCustomerFunds> {
+  : Promise<{ customer: InsuranceClaimCustomerFunds; sourceOrderUpdatedAt: string }> {
   if (!tx || "$transaction" in tx || Object.values(scope).some(id => !assetProfileId.safeParse(id).success))
-    throw new BadRequestException("保险核款须沿原案件事务读取");
+    throw new BadRequestException("案件资金须沿原案件事务读取");
   const identity = structuredClone(getRentalHumanRequestIdentity()), locations = structuredClone(getRequestLocationIds());
   const binding = requestFingerprint([identity, locations]);
   // 原资金服务再次核当前财务、订单、本人及地点范围，未取得授权时不读取辅助原件。
@@ -152,7 +152,9 @@ export async function readInsuranceClaimCustomerFunds(tx: Tx, scope: Scope, item
     if (sumMoney(rows.map(row => row.amount)) > source.amount) rows.forEach(row => row.gaps.push("original_receipt_overdrawn"));
   }
   const gaps: string[] = [];
-  if (events.some(row => row.action !== "fail")) gaps.push("order_funds_not_allocated_to_loss");
+  // 收押、退押或冻结本身均不抵偿损失。仅原收退和确有抵扣的金额需要继续核对损失归属。
+  if (events.some(row => row.amount > 0 && (row.action === "capture" || row.instrument === "rental"
+    && ["initiate", "append", "refund"].includes(row.action)))) gaps.push("order_funds_not_allocated_to_loss");
   if (facts.rentalCash.coverage !== "available") gaps.push("rental_funds_unverified");
   if (facts.deposit.coverage !== "available") gaps.push("deposit_funds_unverified");
   if (facts.preauthorization.coverage !== "available") gaps.push("preauthorization_unverified");
@@ -204,14 +206,15 @@ export async function readInsuranceClaimCustomerFunds(tx: Tx, scope: Scope, item
         released: facts.preauthorization.released, balance: facts.preauthorization.balance } : null,
     gaps: unique([...gaps, ...events.flatMap(row => row.gaps)]) };
   if (requestFingerprint([getRentalHumanRequestIdentity(), getRequestLocationIds()]) !== binding)
-    throw new ForbiddenException("保险资金读取期间身份或地点范围已变化");
+    throw new ForbiddenException("案件资金读取期间身份或地点范围已变化");
   // 可核摘要采用原修订及原时间，查询观察时钟不参与原件版本。
-  return { ...result, sourceVersion: requestFingerprint([scope, facts.sourceOrderUpdatedAt, result,
+  const sourceVersion = requestFingerprint([scope, facts.sourceOrderUpdatedAt, result,
     facts.offlineRegistrations, dispositions.map(row => [row.id, row.action, row.fundingEventId, row.sourceEventId,
       row.amount, row.idempotencyKey, row.paymentMethod, row.hasEvidence, instant(row.createdAt)]),
     payments.map(row => [row.id, row.status, row.instrument, row.provider, row.method, row.currency, amount(row.amount),
       row.externalTransactionId, row.paidAt && instant(row.paidAt), instant(row.updatedAt)]),
     refunds.map(row => [row.id, row.paymentIntentId, row.revision, row.status, row.provider, row.method, row.currency,
       amount(row.amount), row.externalRefundId, row.succeededAt && instant(row.succeededAt), row.fundedAt && instant(row.fundedAt),
-      instant(row.updatedAt)])]) };
+      instant(row.updatedAt)])]);
+  return { customer: { ...result, sourceVersion }, sourceOrderUpdatedAt: facts.sourceOrderUpdatedAt };
 }

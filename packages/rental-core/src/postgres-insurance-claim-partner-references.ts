@@ -9,10 +9,10 @@ import { inspectionClaimBook } from "./postgres-inspection-claims";
 import type { RentalAssetAccountingRepository } from "./postgres-asset-accounting";
 import type { AccountingRentalHandovers } from "./postgres-asset-accounting-handovers";
 import type { AccountingWorkBasis, accountingSources } from "./postgres-asset-accounting-sources";
-import { decodePartner, partnerHistories, type AgreementRow, type PartnerActor, type PartnerRecord, type partnerHistory } from "./postgres-partner-storage";
-import { partnerClaimLineValid, partnerClaimResolutions, partnerDeductionKey, partnerLossKey } from "./partner-claim-reference";
+import type { PartnerActor, PartnerRecord, partnerHistory } from "./postgres-partner-storage";
+import { partnerClaimLineValid, partnerDeductionKey, partnerClaimCostKey, partnerClaimPeriodKey, partnerOriginalLossKey } from "./partner-claim-reference";
+import { partnerClaimCurrentLines, partnerClaimUsage, readPartnerClaimUsage } from "./postgres-partner-claim-usage";
 import { WorkCostRecord } from "./work-order-costs";
-import { sumMoney } from "./money";
 
 export type PartnerClaimHistory = Awaited<ReturnType<typeof partnerHistory>>;
 export type PartnerClaimBook = Awaited<ReturnType<typeof inspectionClaimBook>>;
@@ -45,6 +45,19 @@ export function partnerClaimDeduction(line: PartnerSettlementLine, reference: Pa
   const rows = line.sources.filter(source => source.kind === "work_order"
     && partnerDeductionKey(source) === partnerDeductionKey(reference.deduction));
   return rows.length === 1 ? rows[0] : null;
+}
+
+/** 旧确认责任可继续引用仍被当前确认保留的原扣项，费用被更正时保留原引用并转待核。 */
+export function partnerClaimCurrentDeduction(history: PartnerClaimHistory, month: string, line: PartnerSettlementLine & { confirmed: boolean },
+  reference: PartnerClaimReference) {
+  const original = partnerClaimDeduction(line, reference);
+  if (!original) return null;
+  const current = history.confirmed.get(line.receiptId)?.byMonth.get(month);
+  if (line.confirmed && !current?.sources.some(row => row.kind === "work_order"
+    && partnerDeductionKey(row) === partnerDeductionKey(original) && row.amount === original.amount
+    && row.occurredAt === original.occurredAt && row.recordedAt === original.recordedAt
+    && row.workIncludedTax === original.workIncludedTax)) return null;
+  return original;
 }
 
 /** 当时双方已确认且已验收的原条款。后续续签、召回或当前所有人不替代事故时的授权。 */
@@ -99,45 +112,12 @@ export function partnerClaimFrozenLine(record: PartnerRecord, bill: PartnerSettl
   return receipt;
 }
 
-/** 同行再次解除争议可替换本次引用，旧版仍在原事件保留。跨行、跨协议的同一损失合计不得超核损。 */
-async function otherReferences(tx: RentalCoreFactTransaction, actor: PartnerActor, record: PartnerRecord, line: Line,
-  references: readonly PartnerClaimReference[]) {
-  const orderIds = [...new Set(references.map(row => row.orderId))];
-  const rows = await tx.$queryRaw<AgreementRow[]>(sql`SELECT a.* FROM rental_partner_agreements a
-    WHERE a."tenantId"=${actor.tenantId} AND a."workspaceId"=${actor.workspaceId} AND (a.id=${record.id} OR EXISTS (
-      SELECT 1 FROM rental_partner_events e CROSS JOIN LATERAL jsonb_array_elements(
-        CASE WHEN jsonb_typeof(e.body#>'{input,claimReferences}')='array'
-          THEN e.body#>'{input,claimReferences}' ELSE '[]'::jsonb END) ref
-      WHERE e."tenantId"=a."tenantId" AND e."workspaceId"=a."workspaceId" AND e."agreementId"=a.id AND e.action='resolve'
-        AND ref->>'orderId' IN (SELECT jsonb_array_elements_text(${JSON.stringify(orderIds)}::jsonb))))
-    ORDER BY a.id LIMIT 501`);
-  if (rows.length > 500) throw mismatch();
-  const records = rows.map(row => {
-    const original = decodePartner(actor, row);
-    actor.visible(original.terms, original.createdBy);
-    return original;
-  });
-  const histories = await partnerHistories(tx, actor, records);
-  const result: Array<{ target: Line["target"]; month: string; references: readonly PartnerClaimReference[] }> = [];
-  for (const original of records) {
-    const latest = new Map<string, readonly PartnerClaimReference[]>();
-    for (const resolution of partnerClaimResolutions(histories.get(original.id)!.timeline))
-      latest.set(resolution.lineId, resolution.references);
-    for (const bill of original.settlements) for (const other of bill.lines) {
-      if (bill.status === "superseded") continue;
-      if (original.id === record.id && other.id === line.id) continue;
-      const refs = latest.get(other.id);
-      if (refs?.length) result.push({ target: other.target, month: bill.month, references: refs });
-    }
-  }
-  return result;
-}
-
 export async function verifyPartnerClaimReferences<Tx extends RentalCoreFactTransaction>(tx: Tx,
   accounting: RentalAssetAccountingRepository<Tx>, actor: PartnerActor, record: PartnerRecord, bill: PartnerSettlement,
   line: Line, references: readonly PartnerClaimReference[], history: PartnerClaimHistory, basis: Map<string, Basis>, now: Date) {
   if (!references.length) return;
   const receipt = partnerClaimFrozenLine(record, bill, line, references);
+  if (!line.confirmed && !partnerClaimCurrentLines(record, history).has(line.id)) throw mismatch();
   const facts = basis.get(JSON.stringify([line.target.kind, line.target.id]));
   if (!facts) throw mismatch();
   const books = await partnerClaimBooks(tx, actor, references);
@@ -165,7 +145,6 @@ export async function verifyPartnerClaimReferences<Tx extends RentalCoreFactTran
     WHERE "tenantId"=${actor.tenantId} AND "workspaceId"=${actor.workspaceId}
       AND id IN (SELECT jsonb_array_elements_text(${JSON.stringify(beneficiaryIds)}::jsonb))`);
   const byWork = new Map(works.map(row => [row.id, row]));
-  const totals = new Map<string, number>(), allocatedCosts = new Map<string, number>();
   const expenseLimits = new Map(facts.costs.filter(row => row.kind === "work_order" && row.classification === "expense")
     .map(row => [row.id, row.amount]));
   for (const reference of references) {
@@ -173,38 +152,30 @@ export async function verifyPartnerClaimReferences<Tx extends RentalCoreFactTran
     const cost = byCost.get(reference.deduction.sourceId);
     const beneficiary = cost?.fields.distribution?.targets.find(target => line.target.kind === "asset" && target.assetId === line.target.id);
     const work = cost && byWork.get(cost.fields.distribution ? beneficiary?.workOrderId ?? "" : cost.id);
-    const original = partnerClaimDeduction(line, reference)!;
-    if (!item || !partnerClaimTerms(record, history, receipt, reference) || book.view.currency !== bill.currency
+    const original = partnerClaimCurrentDeduction(history, bill.month, line, reference);
+    if (!original || !item || !partnerClaimTerms(record, history, receipt, reference) || book.view.currency !== bill.currency
       || !partnerClaimHolding(proofs.get(line.target.id), reference.orderId, item, reference)
       || !cost || String(cost.revision) !== original.revision || cost.fields.currency !== bill.currency
       || !work || work.orderId !== reference.orderId || work.inspectionId !== reference.source.inspectionId
       || work.assetId !== item.assetId || reference.quantity > work.quantity
       || !facts.entries.some(row => row.source === "work_order" && row.sourceId === original.sourceId && row.key === original.key
         && row.revision === original.revision && row.month === bill.month && row.amount === original.amount)) throw mismatch();
-    totals.set(partnerLossKey(reference), sumMoney([totals.get(partnerLossKey(reference)) ?? 0, reference.amount]));
-    allocatedCosts.set(cost.id, sumMoney([allocatedCosts.get(cost.id) ?? 0, reference.amount]));
   }
-  const existing = await otherReferences(tx, actor, record, line, references);
-  for (const row of existing) {
-    for (const reference of row.references) {
-      const key = partnerLossKey(reference);
-      if (totals.has(key)) totals.set(key, sumMoney([totals.get(key)!, reference.amount]));
-      if (row.target.kind === line.target.kind && row.target.id === line.target.id && allocatedCosts.has(reference.deduction.sourceId))
-        allocatedCosts.set(reference.deduction.sourceId, sumMoney([allocatedCosts.get(reference.deduction.sourceId)!, reference.amount]));
-      if (row.month === bill.month && row.target.kind === line.target.kind && row.target.id === line.target.id
-        && references.some(current => current.deduction.sourceId === reference.deduction.sourceId
-          && current.deduction.key === reference.deduction.key))
-        throw new ConflictException("本次原扣项已在另一结算行关联损失，请沿原行核对");
-    }
-  }
-  // 正常跨月费用各占原份额。后续改期、改版或换订单不能让旧引用与新引用叠加超过这件标的的原费用。
-  for (const [costId, amount] of allocatedCosts) {
-    const limit = expenseLimits.get(costId);
-    if (limit === undefined) throw mismatch();
-    if (amount > limit) throw new ConflictException("同一原工单的合作责任已占用费用份额，请沿原结算行更正或清除引用");
-  }
+  const shared = await readPartnerClaimUsage(tx, actor, [{ record, history }], workIds, references.map(row => row.orderId));
+  if (shared.restricted) throw new ConflictException("同源合作责任仍有当前不可核的协议，请先核对原范围");
+  const usage = partnerClaimUsage(shared.entries, { agreementId: record.id, lineId: line.id, references });
   for (const reference of references) {
-    if (totals.get(partnerLossKey(reference))! > partnerClaimItem(books.get(reference.orderId)!, reference)!.assessed!)
+    const costKey = partnerClaimCostKey(line.target, reference.deduction.sourceId);
+    const periodKey = partnerClaimPeriodKey(line.target, bill.month, reference.deduction);
+    const limit = expenseLimits.get(reference.deduction.sourceId);
+    const original = partnerClaimDeduction(line, reference)!;
+    if (limit === undefined) throw mismatch();
+    const currencies = usage.costCurrencies.get(costKey);
+    if (usage.invalidCosts.has(costKey) || !currencies || currencies.size !== 1 || !currencies.has(bill.currency)) throw mismatch();
+    if ((usage.allocatedCosts.get(costKey) ?? 0) > limit || (usage.deductedCosts.get(costKey) ?? 0) > limit
+      || (usage.allocatedPeriods.get(periodKey) ?? 0) > original.amount || (usage.deductedPeriods.get(periodKey) ?? 0) > original.amount)
+      throw new ConflictException("同一原工单的月份或总费用份额已被占用，请沿原结算行更正或清除引用");
+    if (usage.losses.get(partnerOriginalLossKey(reference))! > partnerClaimItem(books.get(reference.orderId)!, reference)!.assessed!)
       throw new ConflictException("同一原损失的合作责任合计不能超过已核损失");
   }
   actor.current();

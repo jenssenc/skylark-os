@@ -5,9 +5,10 @@ import { QueryState, useCorePageHost } from "@rental-os/platform-admin/core";
 import { useLocale } from "@rental-os/platform-admin/locale";
 import { Alert, Button, DataTableText, Input, ListFilterBar, ListFilterItem, ListSection, RecordDetailStack, RecordFacts,
   Select, Table, useCompactList } from "@rental-os/platform-admin/ui";
-import { dispatchRouteKey, dispatchSource, type DispatchLocal, type DispatchOrigin, type DispatchPendingList, type DispatchSource } from "@rental-os/rental-core";
+import { assetProfileId, dispatchRouteKey, dispatchSource, type DispatchLocal, type DispatchOrigin, type DispatchPendingList, type DispatchSource } from "@rental-os/rental-core";
 import { RENTAL_CATALOG_PAGES } from "../catalog/pages";
 import { detailFulfillmentLabels, detailStatusLabels, SERVICE_EXECUTION_STATUS_LABELS } from "../orders/orderDetailPresentation";
+import { useRentalOrderContext } from "../orders/page-context";
 import { DispatchGoods, DispatchOrder, dispatchTime } from "./DispatchFacts";
 import { DispatchCarrierRecord } from "./DispatchExternalRecords";
 import { DispatchEventCosts } from "./DispatchCosts";
@@ -55,10 +56,13 @@ export function DispatchSources({ work, locationId, zone, choose, exclude = [], 
   allowAppointmentCorrection?: boolean; appointmentTimeZone?: string;
 }) {
   const { t, locale } = useLocale(), { compact, toggle } = useCompactList();
+  const { api: orders } = useRentalOrderContext();
   const initial = localOnly ? undefined : linkedSource(work, params);
   const [mode, setMode] = useState<DispatchLocal["direction"] | "carrier" | "transfer">(
     initial?.kind === "local" ? initial.direction : initial?.kind ?? (work.orders ? "outbound" : "transfer"));
   const [id, setId] = useState(initial?.kind === "transfer" ? initial.transferId : initial?.orderId ?? "");
+  const [identifier, setIdentifier] = useState<"orderNo" | "orderId">(initial ? "orderId" : "orderNo");
+  const [lookup, setLookup] = useState<{ orderNo: string; page: number }>();
   const [assetId, setAssetId] = useState(initial?.kind === "transfer" ? initial.assetId : "");
   const [source, setSource] = useState<DispatchSource | undefined>(initial);
   const [cursors, setCursors] = useState<NonNullable<DispatchPendingList["after"]>[]>([]);
@@ -68,6 +72,21 @@ export function DispatchSources({ work, locationId, zone, choose, exclude = [], 
     const page = await work.api.pending(pending!);
     if (page.rows.some(row => row.source.kind !== "local" || row.source.direction !== mode)) throw new Error(t("调度范围已变化，请重新读取"));
     return page;
+  });
+  const byOrderNo = mode !== "transfer" && identifier === "orderNo";
+  const matches = useDispatchRead(work, ["order-source-lookup", locationId, mode, lookup], !!lookup && byOrderNo && work.orders, async () => {
+    if (!lookup) throw new Error(t("请核对订单号或原订单 ID。"));
+    const page = await work.protect(() => orders.orderPage({ keyword: lookup.orderNo, locationId,
+      page: lookup.page, pageSize: 20, ...(mode === "carrier" && { fulfillmentMode: "carrier_shipping" as const }) }));
+    if (!page || !Array.isArray(page.items) || page.page !== lookup.page || page.pageSize !== 20
+      || !Number.isSafeInteger(page.total) || page.total < page.items.length || page.items.length > 20
+      || page.items.some(row => !assetProfileId.safeParse(row.id).success || typeof row.orderNo !== "string" || !row.orderNo.trim()
+        || ![row.fulfillmentLocationId, row.returnLocationId].includes(locationId)
+        || mode === "carrier" && row.fulfillmentMode !== "carrier_shipping"))
+      throw new Error(t("订单定位结果无法核对，请重新查询。"));
+    // 原列表可能同时命中商品或客户名。只列与输入订单号完全一致的原件，其他页继续显式翻查。
+    return { total: page.total, rows: page.items.filter(row => row.orderNo === lookup.orderNo)
+      .map(row => ({ id: row.id, orderNo: row.orderNo, mode: row.fulfillmentMode })) };
   });
   const typed = dispatchSource.safeParse(mode === "transfer" ? { kind: mode, assetId: assetId.trim(), transferId: id.trim() }
     : mode === "carrier" ? { kind: mode, orderId: id.trim() } : { kind: "local", direction: mode, orderId: id.trim(), occurrenceId: null });
@@ -81,10 +100,26 @@ export function DispatchSources({ work, locationId, zone, choose, exclude = [], 
   });
   const read = (next: DispatchSource) => {
     work.check();
-    if (next.kind !== "transfer") setId(next.orderId);
+    if (next.kind === "transfer" ? !work.transfers : !work.orders) throw new Error(t("调度权限已变化"));
+    setLookup(undefined);
+    if (next.kind !== "transfer") { setId(next.orderId); setIdentifier("orderId"); }
+    const nextMode = next.kind === "local" ? next.direction : next.kind;
+    if (mode !== nextMode) setCursors([]);
+    setMode(nextMode);
     if (source && sameSource(next, source)) void origin.onRetry().catch(() => undefined);
     else setSource(next);
   };
+  const findSource = () => {
+    work.check();
+    if (byOrderNo) {
+      if (!id.trim() || id.trim().length > 100) return;
+      setSource(undefined);
+      if (lookup?.orderNo === id.trim() && lookup.page === 1) void matches.onRetry().catch(() => undefined);
+      else setLookup({ orderNo: id.trim(), page: 1 });
+    } else if (typed.success) read(typed.data);
+  };
+  const clearSource = () => { work.check(); setSource(undefined); setLookup(undefined); };
+  const carrierDirection = params?.get("carrierDirection");
   const at = (date: string) => dispatchTime(date, zone, locale);
   const next = list.value?.nextAfter;
   return <RecordDetailStack>
@@ -94,14 +129,43 @@ export function DispatchSources({ work, locationId, zone, choose, exclude = [], 
         ...(work.orders ? Object.entries(directionLabels).map(([value, label]) => ({ value, label: t(label) })) : []),
         ...(!localOnly && work.orders ? [{ value: "carrier", label: t("承运寄送") }] : []),
         ...(!localOnly && work.transfers ? [{ value: "transfer", label: t("门店调拨") }] : [])
-      ]} onChange={value => { setMode(value); setId(""); setAssetId(""); setSource(undefined); setCursors([]); }} /></ListFilterItem>
-      {mode === "transfer" && <ListFilterItem label={t("资产编号")} width="search"><Input value={assetId} maxLength={191}
-        onChange={event => { setAssetId(event.target.value); setSource(undefined); }} /></ListFilterItem>}
-      <ListFilterItem label={t(mode === "transfer" ? "调拨编号" : "订单编号")} width="search"><Input value={id} maxLength={191} allowClear
-        onChange={event => { setId(event.target.value); setSource(undefined); }} /></ListFilterItem>
-      <Button disabled={!typed.success || origin.loading} onClick={() => { if (typed.success) read(typed.data); }}>{t("核对原件")}</Button>
+      ]} onChange={value => { clearSource(); setMode(value); setIdentifier("orderNo"); setId(""); setAssetId(""); setCursors([]); }} /></ListFilterItem>
+      {mode !== "transfer" && <ListFilterItem label={t("订单定位方式")}><Select aria-label={t("订单定位方式")} value={identifier}
+        options={[{ value: "orderNo", label: t("按订单号查找") }, { value: "orderId", label: t("按原订单 ID 核对") }]}
+        onChange={value => { clearSource(); setIdentifier(value); setId(""); }} /></ListFilterItem>}
+      {mode === "transfer" && <ListFilterItem label={t("原资产 ID")} width="search"><Input value={assetId} maxLength={191}
+        aria-label={t("原资产 ID")} placeholder={t("输入调拨原件中的资产 ID")}
+        onChange={event => { clearSource(); setAssetId(event.target.value); }} /></ListFilterItem>}
+      <ListFilterItem label={t(mode === "transfer" ? "原调拨 ID" : byOrderNo ? "订单号" : "原订单 ID")} width="search">
+        <Input value={id} maxLength={byOrderNo ? 100 : 191} allowClear
+          aria-label={t(mode === "transfer" ? "原调拨 ID" : byOrderNo ? "订单号" : "原订单 ID")}
+          placeholder={t(mode === "transfer" ? "输入调拨原件中的调拨 ID" : byOrderNo ? "输入完整订单号，例如 RC2612310017" : "输入原订单 ID")}
+          onPressEnter={event => { event.preventDefault(); event.stopPropagation(); findSource(); }}
+          onChange={event => { clearSource(); setId(event.target.value); }} />
+      </ListFilterItem>
+      <Button disabled={(byOrderNo ? !id.trim() || id.trim().length > 100 : !typed.success) || origin.loading || matches.loading}
+        onClick={findSource}>{t(byOrderNo ? "查找原订单" : "核对原件")}</Button>
     </ListFilterBar>
-    {source && <QueryState {...origin}>{origin.value && <SourceDetails work={work} value={origin.value} zone={zone}
+    {lookup && byOrderNo && <ListSection title={t("订单号定位结果")}><QueryState {...matches}>{matches.value && <>
+      {matches.value.rows.length ? <Table rowKey="id" dataSource={matches.value.rows} pagination={false} scroll={{ x: "max-content" }} columns={[
+        { title: t("原订单"), render: (_, row) => <DataTableText primary={row.orderNo} secondary={row.id} /> },
+        { title: t("履约方式"), render: (_, row) => t(detailFulfillmentLabels[row.mode] ?? "待核实") },
+        { title: t("操作"), render: (_, row) => row.mode === "carrier_shipping"
+          ? !localOnly && <Button onClick={() => read({ kind: "carrier", orderId: row.id })}>{t("核对承运原件")}</Button>
+          : ["delivery", "onsite_delivery"].includes(row.mode)
+            ? <><Button onClick={() => read({ kind: "local", direction: "outbound", orderId: row.id, occurrenceId: null })}>{t("核对送出任务")}</Button>
+              <Button onClick={() => read({ kind: "local", direction: "collection", orderId: row.id, occurrenceId: null })}>{t("核对回收任务")}</Button></>
+            : <DispatchOrder id={row.id} label={t("查看原订单")} /> }
+      ]} /> : <p>{t("本页未核到相同订单号，请检查输入或继续翻页。")}</p>}
+      {matches.value.total > lookup.page * 20 && <Alert type="info" title={t("原查询仍有其他页，尚未核到的原单不能据此认定不存在。")} />}
+      <Button disabled={lookup.page <= 1} onClick={() => { work.check(); setLookup({ ...lookup, page: lookup.page - 1 }); }}>{t("上一页")}</Button>
+      <Button disabled={lookup.page >= 1000000 || lookup.page * 20 >= matches.value.total}
+        onClick={() => { work.check(); setLookup({ ...lookup, page: lookup.page + 1 }); }}>{t("下一页")}</Button>
+    </>}</QueryState></ListSection>}
+    {source && <QueryState {...origin}>{origin.value && <SourceDetails key={JSON.stringify([work.scope, locationId, source])}
+      work={work} value={origin.value} zone={zone}
+      carrierDirection={initial?.kind === "carrier" && source.kind === "carrier" && initial.orderId === source.orderId
+        && (carrierDirection === "outbound" || carrierDirection === "collection") ? carrierDirection : undefined}
       allowAppointmentCorrection={allowAppointmentCorrection} appointmentTimeZone={appointmentTimeZone}
       locationId={locationId} read={read} choose={choose} exclude={exclude} routes={routes} editing={editing} />}</QueryState>}
     {pending && <ListSection title={t("待派订单")} extra={toggle}>
@@ -125,10 +189,11 @@ export function DispatchSources({ work, locationId, zone, choose, exclude = [], 
   </RecordDetailStack>;
 }
 
-function SourceDetails({ work, value, zone, locationId, read, choose, exclude, routes, editing, allowAppointmentCorrection, appointmentTimeZone }: {
+function SourceDetails({ work, value, zone, locationId, read, choose, exclude, routes, editing, allowAppointmentCorrection, appointmentTimeZone, carrierDirection }: {
   work: DispatchWork; value: DispatchOrigin; zone?: string; locationId: string; read(source: DispatchSource): void;
   choose?(origin: LocalSource): void; exclude: string[]; routes?: OpenRoutes; editing?: EditingRoute;
   allowAppointmentCorrection: boolean; appointmentTimeZone?: string;
+  carrierDirection?: "outbound" | "collection";
 }) {
   const { t, locale } = useLocale(), host = useCorePageHost();
   const { source, transfer, local, carrier, items, occurrences, events, gaps } = value;
@@ -206,7 +271,11 @@ function SourceDetails({ work, value, zone, locationId, read, choose, exclude, r
         { key: "tracking", label: t("运单号"), value: parcel.trackingNumber },
         { key: "ids", label: t("关联事件"), value: parcel.eventIds.join(" · "), wide: true }
       ]} />)}
-      {source.kind === "carrier" && carrier && <DispatchCarrierRecord key={source.orderId} work={work} orderId={source.orderId} zone={zone} />}
+      {source.kind === "carrier" && carrier && <>
+        <Alert type="info" title={t("承运返程的交寄凭证与仓库实收分别核对，库存恢复仍须原验收和处置。")} />
+        <DispatchOrder id={source.orderId} label={t("回原订单核对承运、归还检查与仓库验收")} />
+        <DispatchCarrierRecord key={source.orderId} work={work} orderId={source.orderId} zone={zone} initialDirection={carrierDirection} />
+      </>}
       {events.map(event => <DataTableText key={event.id} primary={[t(originLabels[event.type] ?? "待核实"), at(event.occurredAt),
         t(event.verified ? "已核实" : "待核实")].join(" · ")} secondary={event.id} />)}
       {source.kind !== "local" && <DispatchEventCosts work={work} origin={value} locationId={locationId} zone={zone ?? "UTC"} />}

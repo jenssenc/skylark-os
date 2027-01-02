@@ -12,9 +12,9 @@ import { carrierObservationLabels } from "./messages";
 import { useDispatchRead, type DispatchWork } from "./useDispatch";
 
 type Fields = { mode: "receipt" | "event"; receiptId: string; provider: string; eventId: string; direction?: "outbound" | "collection" };
-function callbackFields(input?: DispatchCarrierCallbackLookup): Fields {
+function callbackFields(input?: DispatchCarrierCallbackLookup, direction?: "outbound" | "collection"): Fields {
   if (!input || "receiptId" in input)
-    return { mode: "receipt", receiptId: input?.receiptId ?? "", provider: "", eventId: "" };
+    return { mode: "receipt", receiptId: input?.receiptId ?? "", provider: "", eventId: "", direction };
   return { mode: "event", receiptId: "", provider: input.provider, eventId: input.eventId, direction: input.direction };
 }
 
@@ -30,24 +30,27 @@ function matchesCallback(value: DispatchCarrierCallbackResult, input: DispatchCa
       && "eventId" in value && value.eventId === input.eventId;
 }
 
-export function DispatchCarrierCallbackRecord({ work, orderId, zone }: { work: DispatchWork; orderId: string; zone?: string }) {
+export function DispatchCarrierCallbackRecord({ work, orderId, zone, direction }: {
+  work: DispatchWork; orderId: string; zone?: string; direction?: "outbound" | "collection";
+}) {
   const { t, locale } = useLocale();
-  const cache = useQueryClient(), owner = JSON.stringify([work.scope, orderId]);
-  const referenceKey = ["rental-core", "dispatch", work.scope, "carrier-callback-reference", orderId];
+  const cache = useQueryClient(), owner = JSON.stringify([work.scope, orderId, direction]);
+  const referenceKey = ["rental-core", "dispatch", work.scope, "carrier-callback-reference", orderId, direction];
   // 仅保存主动提交的原件定位。重新进入须显式核对，缓存不提供留据事实或读权。
   const reference = useQuery<DispatchCarrierCallbackLookup>({ queryKey: referenceKey, queryFn: skipToken,
     gcTime: Infinity, meta: { liveRefresh: false } });
-  const [draft, setDraft] = useState(() => ({ owner, fields: callbackFields(reference.data) }));
-  const fields = !work.current() ? callbackFields() : draft.owner === owner ? draft.fields : callbackFields(reference.data);
+  const [draft, setDraft] = useState(() => ({ owner, fields: callbackFields(reference.data, direction) }));
+  const fields = !work.current() ? callbackFields() : draft.owner === owner ? draft.fields : callbackFields(reference.data, direction);
   const [request, setRequest] = useState<string>();
   const input = dispatchCarrierCallbackLookup.safeParse(fields.mode === "receipt"
     ? { orderId, receiptId: fields.receiptId.trim() }
-    : { orderId, provider: fields.provider.trim(), eventId: fields.eventId.trim(), direction: fields.direction });
-  const identity = JSON.stringify([work.scope, input.success ? input.data : null]), requested = request === identity;
-  const query = useDispatchRead(work, ["carrier-callback-original", orderId, input.success ? input.data : null], requested && input.success, async () => {
+    : { orderId, provider: fields.provider.trim(), eventId: fields.eventId.trim(), direction: direction ?? fields.direction });
+  const identity = JSON.stringify([owner, input.success ? input.data : null]), requested = request === identity;
+  const query = useDispatchRead(work, ["carrier-callback-original", orderId, direction, input.success ? input.data : null], requested && input.success, async () => {
     if (!input.success) throw new Error(t("请核对原回执号或原供应方、方向及事件号。"));
     const next = await work.api.carrierCallbackOriginal(input.data);
-    if (!matchesCallback(next, input.data)) throw new Error(t("承运回调原件不符，请保留原号并重新核对。"));
+    if (!matchesCallback(next, input.data) || next.status === "recorded" && direction !== undefined && next.direction !== direction)
+      throw new Error(t("承运回调原件不符，请保留原号并重新核对。"));
     return next;
   });
   const change = (patch: Partial<Fields>) => {
@@ -68,22 +71,24 @@ export function DispatchCarrierCallbackRecord({ work, orderId, zone }: { work: D
     }}>
       <Row gutter={[16, 0]}>
         <Col xs={24} md={12}><Form.Item label={t("回调核对方式")}>
-          <Select value={fields.mode} onChange={mode => change({ mode })} options={[
+          <Select aria-label={t("回调核对方式")} value={fields.mode} onChange={mode => change({ mode })} options={[
             { value: "receipt", label: t("按原回执号") }, { value: "event", label: t("按原供应方事件号") }
           ]} />
         </Form.Item></Col>
         {fields.mode === "receipt" ? <Col xs={24} md={12}><Form.Item label={t("原回执号（64 位 SHA-256）")}>
-          <Input value={fields.receiptId} maxLength={64} onChange={event => change({ receiptId: event.target.value })} />
+          <Input aria-label={t("原回执号（64 位 SHA-256）")} value={fields.receiptId} maxLength={64}
+            onChange={event => change({ receiptId: event.target.value })} />
         </Form.Item></Col> : <>
           <Col xs={24} md={12}><Form.Item label={t("原供应方")}>
-            <Input value={fields.provider} maxLength={80} onChange={event => change({ provider: event.target.value })} />
+            <Input aria-label={t("原供应方")} value={fields.provider} maxLength={80} onChange={event => change({ provider: event.target.value })} />
           </Form.Item></Col>
           <Col xs={24} md={12}><Form.Item label={t("承运方向")}>
-            <Select value={fields.direction} placeholder={t("请选择承运方向")} onChange={direction => change({ direction })}
+            <Select aria-label={t("承运方向")} value={direction ?? fields.direction} disabled={direction !== undefined}
+              placeholder={t("请选择承运方向")} onChange={direction => change({ direction })}
               options={[{ value: "outbound", label: t("承运去程") }, { value: "collection", label: t("承运返程") }]} />
           </Form.Item></Col>
           <Col xs={24} md={12}><Form.Item label={t("原事件号")}>
-            <Input value={fields.eventId} maxLength={191} onChange={event => change({ eventId: event.target.value })} />
+            <Input aria-label={t("原事件号")} value={fields.eventId} maxLength={191} onChange={event => change({ eventId: event.target.value })} />
           </Form.Item></Col>
         </>}
       </Row>

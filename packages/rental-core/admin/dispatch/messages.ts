@@ -37,6 +37,19 @@ export const originLabels: Record<string, string> = {
 };
 
 export const dispatchMessages: AdminMessages = {
+  "订单定位方式": "Find an order", "按订单号查找": "By order number", "按原订单 ID 核对": "By original order ID",
+  "订单号": "Order number", "原订单 ID": "Original order ID", "原资产 ID": "Original asset ID", "原调拨 ID": "Original transfer ID",
+  "输入完整订单号，例如 RC2612310017": "Enter the full order number, for example RC2612310017",
+  "输入原订单 ID": "Enter the original order ID", "查看原订单": "View original order",
+  "输入调拨原件中的资产 ID": "Enter the asset ID from the original transfer",
+  "输入调拨原件中的调拨 ID": "Enter the transfer ID from the original record",
+  "查找原订单": "Find original order", "订单号定位结果": "Order number lookup results",
+  "请核对订单号或原订单 ID。": "Check the order number or original order ID.",
+  "订单定位结果无法核对，请重新查询。": "The order lookup result could not be verified. Search again.",
+  "本页未核到相同订单号，请检查输入或继续翻页。": "This page has no exact order number match. Check the input or continue to the next page.",
+  "原查询仍有其他页，尚未核到的原单不能据此认定不存在。": "The original search has more pages. Orders that have not been checked remain unverified.",
+  "承运返程的交寄凭证与仓库实收分别核对，库存恢复仍须原验收和处置。": "Verify return handoff evidence and warehouse intake separately. Stock recovery requires the original acceptance and disposition.",
+  "回原订单核对承运、归还检查与仓库验收": "Open the original order for shipment evidence, return inspection and warehouse intake",
   "本方向排车": "Dispatch for this direction", "已有安排": "Assigned", "当前无排车": "No active trip",
   "排车核对时点": "Dispatch checked at", "查看当前路线": "View current route",
   "本次改派可重新选入原站点，仍须重新试排。": "You can add this stop back to the same route. Check the revised schedule again.",

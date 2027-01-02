@@ -10,6 +10,7 @@ export const gapNames: Record<ClaimGap, string> = { incident_unverified: "发生
   baseline_missing: "交付基线待核", allocation_unknown: "实物分配待核", charge_unverified: "原费用行待核",
   waiver_unverified: "原免赔条款待核", response_unverified: "客户回应记录待核" };
 export const claimMessages: AdminMessages = {
+  "原单、检查或资金已变化，请重新读取本单争议。": "Order, inspection or payment data changed. Reload the disputes for this order.",
   "原订单保障快照待核": "Original protection terms unverified", "原订单未记录免赔或保险服务": "No waiver or insurance service on the original order",
   "商户损坏免赔": "Merchant damage waiver", "保险预留，未承保": "Insurance placeholder, no coverage", "保险模拟，未承保": "Simulated insurance, no coverage",
   "保险依据待核": "Insurance evidence unverified", "原单保障与累计减免": "Original protection and cumulative waivers",

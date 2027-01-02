@@ -12,10 +12,11 @@ import type { AccountingRentalHandovers } from "./postgres-asset-accounting-hand
 import type { PartnerSources } from "./postgres-partner-receiving";
 import { partnerEvidence } from "./postgres-partner-receiving";
 import { partnerBases } from "./postgres-partner-settlement";
-import { decodePartner, partnerHistories, type AgreementRow, type PartnerActor, type PartnerRecord } from "./postgres-partner-storage";
+import { partnerHistories, type AgreementRow, type PartnerActor, type PartnerRecord } from "./postgres-partner-storage";
 import { partnerPaymentPosition } from "./partner-payments";
-import { partnerClaimResolutions, partnerLossKey } from "./partner-claim-reference";
-import { partnerClaimBook, partnerClaimDeduction, partnerClaimHolding, partnerClaimItem, partnerClaimTerms,
+import { partnerClaimResolutions, partnerLossKey, partnerClaimCostKey, partnerClaimPeriodKey, partnerOriginalLossKey } from "./partner-claim-reference";
+import { partnerClaimCurrentLines, partnerClaimUsage, readPartnerClaimUsage, visiblePartnerClaimRecords } from "./postgres-partner-claim-usage";
+import { partnerClaimBook, partnerClaimCurrentDeduction, partnerClaimHolding, partnerClaimItem, partnerClaimTerms,
   type PartnerClaimHistory } from "./postgres-insurance-claim-partner-references";
 import { requestFingerprint } from "./postgres-idempotency";
 import { sumMoney } from "./money";
@@ -111,12 +112,14 @@ export async function readInsuranceClaimPartnerSources<Tx extends RentalCoreFact
       WHERE e."tenantId"=a."tenantId" AND e."workspaceId"=a."workspaceId" AND e."agreementId"=a.id AND e.action='resolve'
         AND ref->>'orderId'=${orderId} AND ref->>'caseId'=${caseId}) ORDER BY a.id LIMIT 501`);
   if (rows.length > 500) throw invalid();
-  const records = rows.map(row => {
-    const record = decodePartner(actor, row);
-    actor.visible(record.terms, record.createdBy);
-    return record;
-  });
+  const visible = visiblePartnerClaimRecords(actor, rows), { records } = visible;
   const histories = await partnerHistories(tx, actor, records);
+  const workIds = records.flatMap(record => partnerClaimResolutions(histories.get(record.id)!.timeline)
+    .flatMap(row => row.references.filter(ref => ref.orderId === orderId && ref.caseId === caseId)
+      .map(ref => ref.deduction.sourceId)));
+  const shared = await readPartnerClaimUsage(tx, actor, records.map(record => ({ record, history: histories.get(record.id)! })),
+    workIds, [orderId]);
+  const usage = partnerClaimUsage(shared.entries), restricted = visible.restricted || shared.restricted;
   const proofs = await holdingProofs(tx, deps.accounting, actor, records, histories, orderId, caseId);
   const losses = new Map<string, InsuranceClaimPartnerSources["losses"][number]>(group.items.map(item => [
     partnerLossKey({ orderId, caseId, source: item }), { source: { inspectionId: item.inspectionId, exceptionIndex: item.exceptionIndex },
@@ -134,21 +137,7 @@ export async function readInsuranceClaimPartnerSources<Tx extends RentalCoreFact
     const resolutions = partnerClaimResolutions(history.timeline);
     const latest = new Map<string, (typeof resolutions)[number]>();
     for (const resolution of resolutions) latest.set(resolution.lineId, resolution);
-    const allocatedCosts = new Map<string, number>(), expenseLimits = new Map<string, number>();
-    for (const [target, facts] of basis.all) for (const cost of facts.costs) {
-      if (cost.kind === "work_order" && cost.classification === "expense")
-        expenseLimits.set(JSON.stringify([target, cost.id]), cost.amount);
-    }
-    for (const resolution of latest.values()) {
-      const current = bills.get(resolution.lineId);
-      if (!current) throw invalid();
-      if (current.bill.status === "superseded") continue;
-      const target = JSON.stringify([current.line.target.kind, current.line.target.id]);
-      for (const reference of resolution.references) {
-        const key = JSON.stringify([target, reference.deduction.sourceId]);
-        allocatedCosts.set(key, sumMoney([allocatedCosts.get(key) ?? 0, reference.amount]));
-      }
-    }
+    const currentLines = partnerClaimCurrentLines(record, history);
     for (const { event, lineId, references } of resolutions) {
       const { bill, line } = bills.get(lineId) ?? {};
       if (!bill || !line) throw invalid();
@@ -158,10 +147,11 @@ export async function readInsuranceClaimPartnerSources<Tx extends RentalCoreFact
         if (!loss) throw invalid();
         const key = lineKey(record.id, bill.id, line.id);
         if (!lines.has(key)) lines.set(key, lineProjection(actor, record, bill, line, history));
-        const item = partnerClaimItem(book, reference), original = partnerClaimDeduction(line, reference);
+        const item = partnerClaimItem(book, reference), original = partnerClaimCurrentDeduction(history, bill.month, line, reference);
         const receipt = record.receipts.find(row => row.id === line.receiptId);
         const facts = basis.all.get(JSON.stringify([line.target.kind, line.target.id]));
         const gaps = new Set<string>();
+        if (restricted) gaps.add("partner_sources_restricted");
         if (!item) gaps.add("loss_revision_changed");
         if (!receipt || !partnerClaimTerms(record, history, receipt, reference)) gaps.add("agreement_period_unverified");
         if (item && !partnerClaimHolding(proofs.get(JSON.stringify([line.target.kind, line.target.id])), orderId, item, reference))
@@ -170,11 +160,20 @@ export async function readInsuranceClaimPartnerSources<Tx extends RentalCoreFact
         if (!original || !facts || bill.currency !== book.view.currency || !facts.entries.some(row => row.source === "work_order"
           && row.sourceId === original.sourceId && row.key === original.key && row.revision === original.revision
           && row.month === bill.month && row.amount === original.amount)) gaps.add("deduction_source_changed");
-        const state = latest.get(line.id)?.event.eventId !== event.eventId || bill.status === "superseded" ? "superseded"
+        const state = latest.get(line.id)?.event.eventId !== event.eventId || bill.status === "superseded"
+          || !line.confirmed && !currentLines.has(line.id) ? "superseded"
           : line.disputed ? "disputed" : "resolved";
-        const costKey = JSON.stringify([JSON.stringify([line.target.kind, line.target.id]), reference.deduction.sourceId]);
-        const limit = expenseLimits.get(costKey);
-        if (state !== "superseded" && limit !== undefined && (allocatedCosts.get(costKey) ?? 0) > limit)
+        const costKey = partnerClaimCostKey(line.target, reference.deduction.sourceId);
+        const periodKey = partnerClaimPeriodKey(line.target, bill.month, reference.deduction);
+        const limit = facts?.costs.find(cost => cost.kind === "work_order" && cost.classification === "expense"
+          && cost.id === reference.deduction.sourceId)?.amount;
+        if (limit === undefined) gaps.add("deduction_source_changed");
+        const currencies = usage.costCurrencies.get(costKey);
+        if (state !== "superseded" && (usage.invalidCosts.has(costKey) || !currencies
+          || currencies.size !== 1 || !currencies.has(bill.currency))) gaps.add("deduction_source_changed");
+        if (state !== "superseded" && (limit !== undefined && ((usage.allocatedCosts.get(costKey) ?? 0) > limit
+          || (usage.deductedCosts.get(costKey) ?? 0) > limit) || original && ((usage.allocatedPeriods.get(periodKey) ?? 0) > original.amount
+          || (usage.deductedPeriods.get(periodKey) ?? 0) > original.amount)))
           gaps.add("deduction_share_overallocated");
         loss.references.push({ lineKey: key, revision: event.revision, operationId: event.operationId, recordedAt: event.recordedAt,
           termsRevision: reference.termsRevision, caseRevision: reference.caseRevision, inspectionRevision: reference.inspectionRevision,
@@ -191,7 +190,8 @@ export async function readInsuranceClaimPartnerSources<Tx extends RentalCoreFact
   const result = [...losses.values()];
   for (const loss of result) {
     const active = loss.references.filter(ref => ref.state !== "superseded");
-    if (loss.assessed !== null && sumMoney(active.map(ref => ref.amount)) > loss.assessed) {
+    if (restricted) loss.gaps.push("partner_sources_restricted");
+    if (loss.assessed !== null && (usage.losses.get(partnerOriginalLossKey({ orderId, source: loss.source })) ?? 0) > loss.assessed) {
       for (const ref of active) ref.gaps = [...new Set([...ref.gaps, "loss_responsibility_overallocated"])].sort();
       loss.gaps.push("loss_responsibility_overallocated");
     }
@@ -204,7 +204,8 @@ export async function readInsuranceClaimPartnerSources<Tx extends RentalCoreFact
   const lineRows = [...lines.values()].sort((a, b) => a.key.localeCompare(b.key));
   const sourceVersion = requestFingerprint({ orderId, caseId, source: book.view.sourceVersion, revision: group.target.revision,
     scope: { userId: actor.userId, own: actor.own, locations: actor.locations && [...actor.locations].sort(), seeAccount: actor.seeAccount },
-    versions, losses: result, lines: lineRows });
+    versions, usage: shared.entries.map(({ record }) => ({ id: record.id, revision: record.revision }))
+      .sort((a, b) => a.id.localeCompare(b.id)), restricted, losses: result, lines: lineRows });
   actor.current();
   return { orderId, caseId, currency: book.view.currency, sourceVersion, losses: result, lines: lineRows };
 }

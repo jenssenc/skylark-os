@@ -14,6 +14,7 @@ import { CLAIM_ACTIONS, CLAIM_MANAGE, CLAIM_VIEW, claimOperationId, inspectionCl
 import { requestFingerprint } from "./postgres-idempotency";
 import { appendClaimEvent, claimDenial, claimRequest, inspectionClaimBook, type ClaimScope } from "./postgres-inspection-claims";
 import { InsuranceClaimApplication, type InsuranceClaimSourceReads } from "./insurance-claim-application";
+import { readInspectionClaimFunds } from "./inspection-claim-funds";
 import type { RentalInsuranceProvider } from "./rental-insurance-ports";
 
 type Tx = Prisma.TransactionClient;
@@ -86,6 +87,13 @@ export class InspectionClaimsApplication {
   }
 
   detail(orderId: string) { return this.run(orderId, "read", async (_tx, _actor, book) => book.view); }
+
+  funds(orderId: string, caseId: string) {
+    if (!assetProfileId.safeParse(caseId).success) throw new BadRequestException("请核对原争议案件号");
+    return this.run(orderId, "read", (tx, { tenantId, workspaceId }, book) =>
+      readInspectionClaimFunds(tx, { tenantId, workspaceId, orderId, caseId }, book,
+        this.services.foundation.funding, this.services.insuranceClaimPartnerSources));
+  }
 
   original(orderId: string, operationId: string): Promise<InspectionClaimReceipt> {
     if (!claimOperationId.safeParse(operationId).success) throw new BadRequestException("请核对案件原操作号");

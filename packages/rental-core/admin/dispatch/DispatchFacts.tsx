@@ -26,7 +26,7 @@ export function DispatchTimeField({ name, label, zone, original, fixed }: {
   </Form.Item>;
 }
 
-export function DispatchOrder({ id }: { id: string }) {
+export function DispatchOrder({ id, label }: { id: string; label?: string }) {
   const { session, navigation, getSession, runtime } = useRentalOrderContext();
   const identity = rentalOrderSessionIdentity(session, runtime.currentSessionEpoch());
   if (!session.hasPermission("rental-os:order:view")) return null;
@@ -34,7 +34,7 @@ export function DispatchOrder({ id }: { id: string }) {
     const now = getSession();
     if (now.sessionVerified && now.authenticated && now.hasPermission("rental-os:order:view")
       && rentalOrderSessionIdentity(now, runtime.currentSessionEpoch()) === identity) navigation.openOrder(id);
-  }}>{id}</Button>;
+  }}>{label ?? id}</Button>;
 }
 
 export function DispatchLoad({ value }: { value: TransportLoad }) {

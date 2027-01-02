@@ -196,6 +196,8 @@ export const RENTAL_HTTP_REVIEWED_ACCESS: readonly RentalHttpAccessDeclaration[]
     .map(item => ({ ...item, review: { ...item.review, response: "buffered-native" as const } })),
   ...reviewed(RentalInspectionClaimsController, [claims.detail, claims.original], "buffered-read",
     "按原订单与检查地点、当前案件权限读同版原件。原号仅查本人收据，返回前核当前身份"),
+  ...reviewed(RentalInspectionClaimsController, [claims.funds], "buffered-read",
+    "同一案件快照另核原订单及财务读取权。合作结算独立核权，返回前复核当前身份和地点"),
   ...reviewed(RentalInspectionClaimsController, [claims.record], "transactional-write",
     "原经营事务锁定原单后核检查、费用版本和案件修订，仅追加跟进与本人收据"),
   ...reviewed(ClientDispatchController, [clientDispatch.personal], "buffered-read",

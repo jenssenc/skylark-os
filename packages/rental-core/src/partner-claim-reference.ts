@@ -26,6 +26,14 @@ export const partnerLossKey = (reference: Pick<PartnerClaimReference, "orderId" 
   JSON.stringify([reference.orderId, reference.caseId, reference.source.inspectionId, reference.source.exceptionIndex]);
 export const partnerDeductionKey = (source: PartnerClaimReference["deduction"]) =>
   JSON.stringify([source.sourceId, source.key, source.revision]);
+/** 案件改挂或成本改版不产生另一份原损失、费用份额或服务月份。 */
+export const partnerOriginalLossKey = (reference: Pick<PartnerClaimReference, "orderId" | "source">) =>
+  JSON.stringify([reference.orderId, reference.source.inspectionId, reference.source.exceptionIndex]);
+export const partnerClaimCostKey = (target: PartnerSettlementLine["target"], sourceId: string) =>
+  JSON.stringify([target.kind, target.id, sourceId]);
+export const partnerClaimPeriodKey = (target: PartnerSettlementLine["target"], month: string,
+  source: Pick<PartnerClaimReference["deduction"], "sourceId" | "key">) =>
+  JSON.stringify([target.kind, target.id, source.sourceId, source.key, month]);
 
 /** 省略引用沿用该行上次明确关联，空数组明确清除。旧版客户端解除争议仍保留原责任链。 */
 export function partnerClaimResolutions<T extends { input: PartnerCommand }>(timeline: readonly T[]) {

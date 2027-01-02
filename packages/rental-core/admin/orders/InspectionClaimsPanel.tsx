@@ -4,10 +4,12 @@ import { Space } from "antd";
 import dayjs from "dayjs";
 import { useLocale } from "@rental-os/platform-admin/locale";
 import { ActionButton, Alert, Button, ListSection, RecordDisclosure, RecordFacts } from "@rental-os/platform-admin/ui";
+import type { RentalFundingEvent } from "@rental-os/rental-core";
 import type { InspectionClaimItem, InspectionClaimsView } from "@rental-os/rental-core/clients/staff";
 import { useInspectionClaims } from "./useInspectionClaims";
 import { InspectionClaimEditor, type ClaimEdit } from "./InspectionClaimEditor";
 import { InspectionClaimMaterials } from "./InspectionClaimMaterials";
+import { InspectionClaimFunds } from "./InspectionClaimFunds";
 import { InsuranceClaimCase } from "./InsuranceClaimCase";
 import { claimActions, gapNames, incidents } from "./claim-messages";
 import { OrderMoney } from "./OrderDetailSummary";
@@ -82,11 +84,23 @@ function Loss({ item, view }: { item: InspectionClaimItem; view: InspectionClaim
   </RecordDisclosure>;
 }
 
-export function InspectionClaimsPanel({ orderId, scope, inspectionsUpdatedAt }: {
-  orderId: string; scope: string; inspectionsUpdatedAt: number;
+export function InspectionClaimsPanel({ orderId, scope, inspectionsUpdatedAt, fundsVersion, orderUpdatedAt, events, refreshOrder }: {
+  orderId: string; scope: string; inspectionsUpdatedAt: number; fundsVersion: string;
+  orderUpdatedAt?: string; events?: RentalFundingEvent[]; refreshOrder(): Promise<void>;
 }) {
   const { t } = useLocale();
-  const operation = useInspectionClaims(orderId, scope);
+  const operation = useInspectionClaims(orderId, scope, { refreshOrder, matches: value => {
+    if (!value.customerFunds) return true;
+    // 押金抵扣、退款不一定改动订单行。除原单时间，还要逐笔核对原资金事件。
+    if (!orderUpdatedAt || !value.sourceOrderUpdatedAt || Date.parse(orderUpdatedAt) !== Date.parse(value.sourceOrderUpdatedAt)
+      || !events || events.length !== value.customerFunds.events.length) return false;
+    const current = new Map(events.map(row => [row.id, row]));
+    return current.size === events.length && value.customerFunds.events.every(row => {
+      const event = current.get(row.id);
+      return event?.orderId === orderId && event.action === row.action && event.amount === row.amount
+        && event.instrument === row.instrument && Date.parse(event.at) === Date.parse(row.occurredAt);
+    });
+  } });
   const { view, pending, busy, problem, receipt } = operation;
   const [edit, setEdit] = useState<ClaimEdit>();
   // 原检查刷新或其他标签处理同一案件后，旧草稿不能占用新版本的办理入口。
@@ -133,6 +147,9 @@ export function InspectionClaimsPanel({ orderId, scope, inspectionsUpdatedAt }: 
           onClick={() => setEdit({ view, target, action })}>{t(claimActions[action])}</Button>)}</Space>
         {view.items.filter(item => item.caseId === target.id).map(loss)}
         <InspectionClaimMaterials orderId={orderId} caseId={target.id} scope={scope} revision={target.revision} />
+        {operation.canReadFunds() && !busy && <InspectionClaimFunds
+          key={JSON.stringify([scope, view.sourceVersion, target.id, target.revision, fundsVersion])}
+          operation={operation} caseId={target.id} />}
         <InsuranceClaimCase orderId={orderId} caseId={target.id} scope={scope} revision={target.revision} orderCurrency={view.currency} />
         <RecordDisclosure title={t("登记历史")}>
           {target.history.map(step => <RecordFacts key={step.revision} items={[

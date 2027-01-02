@@ -2,6 +2,7 @@
 import { z } from "zod";
 import { assetProfileId, ASSET_PROFILE_OPERATION_PATTERN } from "./asset-operating-profile";
 import type { RentalCurrency, RentalInspectionRecord } from "./contracts";
+import type { InsuranceClaimCustomerFunds, InsuranceClaimPartnerSources } from "./insurance-claim";
 
 export const CLAIM_VIEW = "rental-core:claim:view";
 export const CLAIM_MANAGE = "rental-core:claim:manage";
@@ -76,6 +77,14 @@ export interface InspectionClaimsView {
   orderId: string; orderNo: string; currency: RentalCurrency; sourceVersion: string; canRegister: boolean;
   protections: ClaimProtection[] | null;
   items: InspectionClaimItem[]; cases: InspectionClaimCase[];
+}
+/** 普通案件也能逐笔核对原订单收退。合作责任另核授权，不含保险核款、分款或付款授权。 */
+export interface InspectionClaimFundsView {
+  orderId: string; caseId: string; caseRevision: number; caseSourceVersion: string;
+  /** 同次原资金读取中的订单更新时间。资金不完整时保留待核。 */
+  sourceOrderUpdatedAt: string | null;
+  currency: RentalCurrency; sourceVersion: string; gaps: string[];
+  customerFunds: InsuranceClaimCustomerFunds | null; partner: InsuranceClaimPartnerSources | null;
 }
 export type InspectionClaimReceipt = { status: "unknown" } | {
   orderId: string; caseId: string; operationId: string; action: InspectionClaimAction;

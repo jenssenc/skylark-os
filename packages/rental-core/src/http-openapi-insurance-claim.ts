@@ -48,7 +48,7 @@ const partnerReference = PARTNER_SCHEMAS.PartnerClaimReference.properties!;
 const signedMoney: SchemaObject = { type: "number", multipleOf: 0.01 };
 const totalMoney: SchemaObject = { ...signedMoney, minimum: 0 };
 const gaps = arrayOf(text);
-const customerFunds = object({ orderId: id, caseId: id, currency, sourceVersion: digest, amountScope: values("order"),
+export const customerFunds = object({ orderId: id, caseId: id, currency, sourceVersion: digest, amountScope: values("order"),
   source: values("persisted_original_funding_domain"), consistency: values("repeatable_read_snapshot_not_provider_refresh"),
   coverage: values("complete_within_200_row_caps"),
   losses: arrayOf(object({ source, inspectionRevision: positive, assessed: amount, customerCharge: amount,
@@ -67,7 +67,7 @@ const customerFunds = object({ orderId: id, caseId: id, currency, sourceVersion:
   deposit: nullable(object({ collected: money, captured: money, refunded: money, balance: signedMoney })),
   preauthorization: nullable(object({ frozen: money, captured: money, released: money, balance: signedMoney })), gaps
 } satisfies Record<keyof InsuranceClaimCustomerFunds, SchemaObject>);
-const partnerFunds = object({ orderId: id, caseId: id, currency, sourceVersion: digest,
+export const partnerFunds = object({ orderId: id, caseId: id, currency, sourceVersion: digest,
   losses: arrayOf(object({ source, allocationId: nullable(id), quantity: nullable(positive), assessed: nullable(money),
     liability: nullable(values("customer", "normal_wear", "lessor", "third_party", "undetermined")), gaps,
     references: arrayOf(object({ lineKey: text, revision: positive, operationId, recordedAt: time, termsRevision: positive,

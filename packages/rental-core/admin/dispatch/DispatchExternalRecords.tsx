@@ -31,10 +31,12 @@ function ReadStatus({ value }: { value: ExternalRead }) {
   return <Alert type="warning" title={t(value.status === "unknown"
     ? "原运输查询结果未知，请继续核对同一原单。" : externalCapabilityLabels[value.code])} />;
 }
-export function DispatchCarrierRecord({ work, orderId, zone }: { work: DispatchWork; orderId: string; zone?: string }) {
+export function DispatchCarrierRecord({ work, orderId, zone, initialDirection }: {
+  work: DispatchWork; orderId: string; zone?: string; initialDirection?: "outbound" | "collection";
+}) {
   const { t, locale } = useLocale(), { compact, toggle } = useCompactList();
   const cache = useQueryClient();
-  const [direction, setDirection] = useState<"outbound" | "collection">(), [request, setRequest] = useState<string>();
+  const [direction, setDirection] = useState(initialDirection), [request, setRequest] = useState<string>();
   const identity = JSON.stringify([work.scope, orderId, direction]), requested = request === identity;
   const referenceKey = ["rental-core", "dispatch", work.scope, "carrier-original-reference", orderId, direction];
   // 宿主换身份会清除此缓存。跨页面仅保留原申请定位，观察与当前读权仍逐次读取。
@@ -104,7 +106,8 @@ export function DispatchCarrierRecord({ work, orderId, zone }: { work: DispatchW
             { title: t("发生时间"), render: (_, row) => at(row.occurredAt) }]} />
       </>}
     </>}</QueryState>}
-    <DispatchCarrierCallbackRecord work={work} orderId={orderId} zone={zone} />
+    <DispatchCarrierCallbackRecord key={JSON.stringify([work.scope, orderId, direction])}
+      work={work} orderId={orderId} zone={zone} direction={direction} />
     <p>{t("承运观察沿原外部单核对，交付、计租和库存恢复仍由原订单及仓库验收确认。")}</p>
   </RecordDetailStack></RecordDisclosure>;
 }

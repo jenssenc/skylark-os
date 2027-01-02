@@ -2,7 +2,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useLocale } from "@rental-os/platform-admin/locale";
 import { CLAIM_ACTIONS, CLAIM_MANAGE, CLAIM_VIEW } from "@rental-os/rental-core";
-import { createRentalStaffClaimsApi, type InspectionClaimInput, type InspectionClaimReceipt,
+import { createRentalStaffClaimsApi, type InspectionClaimFundsView, type InspectionClaimInput, type InspectionClaimReceipt,
   type InspectionClaimsView } from "@rental-os/rental-core/clients/staff";
 import { rentalOrderSessionIdentity, rentalOrderSessionScope, useRentalOrderContext } from "./page-context";
 
@@ -16,7 +16,10 @@ function parse(value: unknown): Reference | null {
   return ref.expectedRevision > 0 && typeof ref.caseId === "string" && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,190}$/u.test(ref.caseId) ? ref : null;
 }
 
-export function useInspectionClaims(orderId: string, scope: string) {
+export function useInspectionClaims(orderId: string, scope: string, parent: {
+  matches(value: InspectionClaimFundsView): boolean;
+  refreshOrder(): Promise<void>;
+}) {
   const { t } = useLocale();
   const { requestOriginal, session, getSession, runtime, references } = useRentalOrderContext();
   const owner = rentalOrderSessionScope(session);
@@ -40,6 +43,25 @@ export function useInspectionClaims(orderId: string, scope: string) {
       && rentalOrderSessionIdentity(current, runtime.currentSessionEpoch()) === scope
       && current.hasPermission("rental-os:order:view") && current.hasPermission(CLAIM_VIEW)
       && (!write || current.hasPermission(CLAIM_MANAGE));
+  };
+  const canReadFunds = () => allowed() && ["rental-os:finance:view", "rental-os:finance:reconcile"]
+    .some(code => getSession().hasPermission(code));
+  const readFunds = async (caseId: string) => {
+    const ticket = generation.current, target = view?.cases.find(row => row.id === caseId);
+    const current = () => active.current && ticket === generation.current && !running.current && canReadFunds();
+    const stale = () => new Error(t("原操作已变化，请重新核对"));
+    if (!current() || !view || !target) throw stale();
+    const result = await api.funds(orderId, caseId);
+    if (!current() || result.orderId !== orderId || result.caseId !== caseId || result.currency !== view.currency) throw stale();
+    if (result.caseRevision !== target.revision || result.caseSourceVersion !== view.sourceVersion || !parent.matches(result)) {
+      // 其他岗位可能已经复核、退押或关单。旧页的关单条件和新资金不能并列，刷新只走原查询。
+      invalidate();
+      const changed = t("原单、检查或资金已变化，请重新读取本单争议。");
+      try { await parent.refreshOrder(); }
+      finally { if (active.current && allowed()) setProblem(changed); }
+      throw new Error(changed);
+    }
+    return result;
   };
   const invalidate = () => { generation.current++; setView(undefined); setReceipt(undefined); setProblem(undefined); };
   useLayoutEffect(() => {
@@ -110,6 +132,6 @@ export function useInspectionClaims(orderId: string, scope: string) {
       if (active.current) { setBusy(false); render(n => n + 1); }
     }
   };
-  return { view, receipt, problem, pending, busy, refresh, run, invalidate, visible: allowed(),
+  return { view, receipt, problem, pending, busy, refresh, run, invalidate, visible: allowed(), canReadFunds, readFunds,
     canWrite: allowed(true) && !!storage && !!locks && !blocked && !pending && !busy, blocked: blocked || !storage || !locks };
 }

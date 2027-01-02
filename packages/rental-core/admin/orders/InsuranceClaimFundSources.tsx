@@ -4,7 +4,7 @@ import { corePageKey, resolveCorePageLocation } from "@rental-os/core-contracts"
 import { useCorePageHost } from "@rental-os/platform-admin/core";
 import { Alert, Button, DataTableText, RecordDetailStack, RecordDisclosure, RecordFacts, Table, useCompactList } from "@rental-os/platform-admin/ui";
 import { PARTNER_PAY, PARTNER_SETTLE, PARTNER_VIEW, assetProfileId, insuranceHash } from "@rental-os/rental-core";
-import type { InsuranceClaimCustomerFunds, InsuranceClaimDetail, InsuranceClaimPartnerSources } from "@rental-os/rental-core/clients/staff";
+import type { InspectionClaimFundsView, InsuranceClaimCustomerFunds, InsuranceClaimDetail, InsuranceClaimPartnerSources } from "@rental-os/rental-core/clients/staff";
 import { PARTNER_PAGES } from "../partners/PartnerPage";
 import { billStates, deductions } from "../partners/partner-messages";
 import { InsuranceClaimAmount, insuranceCaseTime } from "./InsuranceClaimCaseFacts";
@@ -51,9 +51,9 @@ function CustomerFunds({ value }: { value: InsuranceClaimCustomerFunds }) {
       { key: "order", label: t("原订单"), value: value.orderId, wide: true },
       { key: "version", label: t("原资金来源版本"), value: value.sourceVersion, wide: true },
       { key: "currency", label: t("原订单币种"), value: value.currency },
-      { key: "rentalCollected", label: t("原单租金实收"), value: money(value.rental?.collected) },
-      { key: "rentalRefunded", label: t("原单租金实退"), value: money(value.rental?.refunded) },
-      { key: "rentalNet", label: t("原单租金净实收"), value: money(value.rental?.netReceived) },
+      { key: "rentalCollected", label: t("原单租金与费用实收"), value: money(value.rental?.collected) },
+      { key: "rentalRefunded", label: t("原单租金与费用实退"), value: money(value.rental?.refunded) },
+      { key: "rentalNet", label: t("原单租金与费用净实收"), value: money(value.rental?.netReceived) },
       { key: "depositCollected", label: t("原单押金实收"), value: money(value.deposit?.collected) },
       { key: "depositCaptured", label: t("原单押金抵扣"), value: money(value.deposit?.captured) },
       { key: "depositRefunded", label: t("原单押金实退"), value: money(value.deposit?.refunded) },
@@ -228,26 +228,29 @@ function PartnerFunds({ value, openLine }: { value: InsuranceClaimPartnerSources
   </RecordDetailStack></RecordDisclosure>;
 }
 
-export function InsuranceClaimFundSources({ value, disabled, assertCurrent, action }: { value: InsuranceClaimDetail;
-  disabled: boolean; assertCurrent(): void; action?: FundLineAction }) {
+type OrderSources = Pick<InspectionClaimFundsView, "customerFunds" | "partner" | "sourceVersion" | "gaps">;
+
+export function matchClaimOrderSources(sources: OrderSources, value: { orderId: string; caseId: string; currency?: string }) {
+  const customer = sources.customerFunds, partner = sources.partner;
+  const currency = value.currency ?? customer?.currency ?? partner?.currency;
+  return insuranceHash.safeParse(sources.sourceVersion).success && Array.isArray(sources.gaps)
+    && (customer === null || !!customer && customer.orderId === value.orderId && customer.caseId === value.caseId
+      && customer.amountScope === "order" && customer.currency === currency && insuranceHash.safeParse(customer.sourceVersion).success
+      && Array.isArray(customer.events) && customer.events.every(row => row.amountScope === "order" && row.currency === currency)
+      && new Set(customer.events.map(row => row.id)).size === customer.events.length
+      && Array.isArray(customer.pending) && customer.pending.every(row => row.currency === currency))
+    && (partner === null || !!partner && partner.orderId === value.orderId && partner.caseId === value.caseId
+      && partner.currency === currency && insuranceHash.safeParse(partner.sourceVersion).success && Array.isArray(partner.lines)
+      && partner.lines.every(line => line.amountScope === "settlement_line" && line.currency === currency)
+      && new Set(partner.lines.map(line => line.key)).size === partner.lines.length);
+}
+
+export function ClaimOrderFundSources({ sources, disabled, assertCurrent }: {
+  sources: OrderSources; disabled: boolean; assertCurrent(): void;
+}) {
   const { t } = useInsuranceClaimCaseText();
   const host = useCorePageHost(), context = useRentalOrderContext();
-  const sources = value.reconciliation?.sources;
-  if (!sources) return <Alert type="info" title={t("当前原件未提供资金关联来源，请核对读取权限与接口版本。")} />;
   const customer = sources.customerFunds, partner = sources.partner;
-  const valid = insuranceHash.safeParse(sources.sourceVersion).success
-    && (!customer || customer.orderId === value.orderId && customer.caseId === value.caseId && customer.amountScope === "order"
-      && insuranceHash.safeParse(customer.sourceVersion).success)
-    && (!partner || partner.orderId === value.orderId && partner.caseId === value.caseId
-      && insuranceHash.safeParse(partner.sourceVersion).success && partner.lines.every(line => line.amountScope === "settlement_line")
-      && new Set(partner.lines.map(line => line.key)).size === partner.lines.length)
-    && sources.transactions.length === value.payments.length
-    && new Set(sources.transactions.map(row => JSON.stringify([row.requestId, row.transactionId]))).size === sources.transactions.length
-    && sources.transactions.every(row => row.amountScope === "insurance_case" && value.payments.some(payment =>
-      row.requestId === payment.requestId && row.transactionId === payment.transactionId
-      && row.originalTransactionId === payment.originalTransactionId && row.beneficiary === payment.beneficiary
-      && row.verified === (payment.verifiedAt !== null && !payment.conflict)));
-  if (!valid) return <Alert type="warning" title={t("资金关联与原案件不一致，请重新读取原理赔。")} />;
   const canOpenPartner = () => {
     const session = context.getSession();
     return [PARTNER_VIEW, "rental-os:station:view"].every(code => session.hasPermission(code))
@@ -263,16 +266,33 @@ export function InsuranceClaimFundSources({ value, disabled, assertCurrent, acti
       host.navigate(resolveCorePageLocation(host.pages, { coreId: "rental", pageId: PARTNER_PAGES.detail.id,
         params: { agreementId: line.agreementId } }) + "?" + new URLSearchParams({ tab: "bills", month: line.month }));
     }}>{t("打开原合作结算")}</Button> : undefined;
+  return <>
+    {customer ? <CustomerFunds value={customer} /> : <Alert type="warning"
+      title={t(sources.gaps.includes("customer_funds_unverified") ? "原客户资金依据待核，本次未提供可核读数。" : "当前受权投影未提供原订单资金来源。")} />}
+    {partner ? <PartnerFunds value={partner} openLine={openLine} /> : <Alert type="info"
+      title={t(sources.gaps.includes("partner_sources_unavailable") ? "原合作结算读取暂不可用，请沿原件核对。" : "当前受权投影未提供合作结算来源。")} />}
+  </>;
+}
+
+export function InsuranceClaimFundSources({ value, disabled, assertCurrent, action }: { value: InsuranceClaimDetail;
+  disabled: boolean; assertCurrent(): void; action?: FundLineAction }) {
+  const { t } = useInsuranceClaimCaseText();
+  const sources = value.reconciliation?.sources;
+  if (!sources) return <Alert type="info" title={t("当前原件未提供资金关联来源，请核对读取权限与接口版本。")} />;
+  const valid = matchClaimOrderSources(sources, value) && sources.transactions.length === value.payments.length
+    && new Set(sources.transactions.map(row => JSON.stringify([row.requestId, row.transactionId]))).size === sources.transactions.length
+    && sources.transactions.every(row => row.amountScope === "insurance_case" && value.payments.some(payment =>
+      row.requestId === payment.requestId && row.transactionId === payment.transactionId
+      && row.originalTransactionId === payment.originalTransactionId && row.beneficiary === payment.beneficiary
+      && row.verified === (payment.verifiedAt !== null && !payment.conflict)));
+  if (!valid) return <Alert type="warning" title={t("资金关联与原案件不一致，请重新读取原理赔。")} />;
   return <RecordDisclosure title={t("客户资金、合作责任与赔款原关联")}><RecordDetailStack>
     <RecordFacts items={[
       { key: "version", label: t("资金关联来源版本"), value: sources.sourceVersion, wide: true },
       { key: "gaps", label: t("待核依据"), value: insuranceClaimFundReasons(t, sources.gaps), wide: true }
     ]} />
     <InsuranceClaimFundBreakdown value={value} action={action} />
-    {customer ? <CustomerFunds value={customer} /> : <Alert type="warning"
-      title={t(sources.gaps.includes("customer_funds_unverified") ? "原客户资金依据待核，本次未提供可核读数。" : "当前受权投影未提供原订单资金来源。")} />}
-    {partner ? <PartnerFunds value={partner} openLine={openLine} /> : <Alert type="info"
-      title={t(sources.gaps.includes("partner_sources_unavailable") ? "原合作结算读取暂不可用，请沿原件核对。" : "当前受权投影未提供合作结算来源。")} />}
+    <ClaimOrderFundSources sources={sources} disabled={disabled} assertCurrent={assertCurrent} />
     <RecordDisclosure title={t("原保险交易关联状态")}>
       <Alert type="info" title={t("赔款核实与受益方原账关联分别核对。客户退款和合作付款沿各自原凭据办理。")} />
       {sources.transactions.map(row => <RecordFacts key={JSON.stringify([row.requestId, row.transactionId])} items={[
