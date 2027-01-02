@@ -9,6 +9,7 @@ import { confirmedCorporateSettlement } from "./corporate-settlement-basis";
 import { RENTAL_EXCHANGE_INSPECTION_MEDIA_SCENE } from "./exchange-inspection-preparation";
 import { DISPATCH_INCIDENT_NOTIFICATION_EVENT } from "./transport-dispatch-notifications";
 import { allocationPickupReceiptSchema, inspectionPossessionStart, stampAllocationPickup } from "./allocation-pickup-evidence";
+import { dispositionPartKey, linkDispositionAllocations } from "./stock-disposition-allocation";
 import { sqltag as sql, join } from "@prisma/client/runtime/library";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { dirname, resolve, sep } from "node:path";
@@ -1945,9 +1946,16 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
   }
 
   async listStockDispositions(tenantId: string, orderId?: string) {
-    this.workspaceOf(tenantId);
-    if (orderId) await this.requireOrder(tenantId, orderId);
-    return this.factStore.listStockDispositions(tenantId, orderId);
+    const workspaceId = this.workspaceOf(tenantId);
+    const order = orderId ? await this.requireOrder(tenantId, orderId) : undefined;
+    const receipts = await this.factStore.listStockDispositions(tenantId, orderId);
+    const actor = getRequestIdentity();
+    // 处置列表本身沿原读权。只有当前原单读者才能在该订单内看到分配关系。
+    if (!order || order.id !== orderId || order.tenantId !== tenantId || !actor?.userId || actor.isSaasAdmin
+      || actor.tenantId !== tenantId || actor.workspaceId !== workspaceId
+      || (actor.audience !== "operator" && actor.audience !== "staff")
+      || !(actor.isPlatformAdmin || actor.permissions?.includes("*") || actor.permissions?.includes("rental-os:order:view"))) return receipts;
+    return linkDispositionAllocations(order, workspaceId, receipts);
   }
 
   async listWorkOrders(tenantId: string, status?: RentalWorkOrderStatus) {
@@ -6815,7 +6823,7 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
       if (remaining > 0) dispositionParts.push({ quantity: remaining });
       for (const [partIndex, part] of dispositionParts.entries()) {
         const allocationKey = matching[partIndex]?.allocation.id ?? "fallback";
-        const dedupeKey = `${returnBatchKey}:${reservation.id}:${allocationKey}`;
+        const dedupeKey = returnBatchKey + ":" + dispositionPartKey(reservation.id, allocationKey);
         const itemGroup = state.itemGroups.find((item) => item.id === reservation.itemGroupId);
         const unsafeHighRisk = itemGroup?.attributes?.securityRiskLevel === "high"
           && !order.ruleSnapshot.fulfillment.returnInspectionRequired

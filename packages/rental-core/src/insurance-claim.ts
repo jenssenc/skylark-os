@@ -118,6 +118,8 @@ export interface InsuranceClaimLossFunds {
   /** 对应受益方或客户仍有无法定向的原款、退回或缺证时，整组净额保留 null。 */
   insurance: Record<InsuranceClaimPayment["beneficiary"], { paid: number; recovered: number; net: number } | null>;
   customer: { received: number; refunded: number; captured: number; net: number } | null;
+  /** 已核同损失客户净实付超过当前原应付的余额。仅按明确合同份额核对，缺证为 null，旧版可省略。 */
+  customerOverpayment?: number | null;
   partner: { responsibility: number | null; references: Array<{ lineKey: string; revision: number; amount: number }> } | null;
   /** 当前可见、明确归本损失且有合同依据的租赁商实得及超核损额，完整性另见 gaps。 */
   tenantCompensation: number | null; compensationExcess: number | null; gaps: string[];

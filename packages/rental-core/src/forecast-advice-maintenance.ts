@@ -3,6 +3,7 @@ import { ConflictException, ForbiddenException } from "@nestjs/common";
 import { sqltag as sql } from "@prisma/client/runtime/library";
 import { requestFingerprint as hash } from "./postgres-idempotency";
 import { assertForecastCurrent, type ForecastActor } from "./forecast-access";
+import { readForecastCapacity } from "./forecast-capacity";
 import { enterPreventive, preventiveActor } from "./preventive-maintenance-access";
 import { PREVENTIVE_ARRANGE, type PreventiveDue, type PreventiveProject, type PreventiveVersion } from "./preventive-maintenance";
 import { commercialDeferralLimit } from "./preventive-deferral";
@@ -19,7 +20,7 @@ import { adviceClock } from "./postgres-forecast-advice";
 import type { ForecastServices } from "./forecast-application";
 import type { ForecastSourceRun } from "./forecast";
 import type { AdviceAssessment } from "./forecast-advice-targets";
-import type { ForecastAdviceGenerateInput, ForecastAdviceEffect, ForecastAdvicePreparation, ForecastMaintenancePreparation } from "./forecast-advice";
+import type { ForecastAdvice, ForecastAdviceGenerateInput, ForecastAdviceEffect, ForecastAdvicePreparation, ForecastMaintenancePreparation } from "./forecast-advice";
 import type { Prisma } from "@prisma/client";
 
 export interface MaintenanceAdviceTarget {
@@ -143,9 +144,40 @@ export async function assertMaintenancePreparationIn(tx:Prisma.TransactionClient
     || Date.parse(now)>=Date.parse(startAt)) throw lostPlan();
   authority.current();assertForecastCurrent(actor,due.target.locationId);
 }
+type MaintenanceContext = Pick<ForecastAdvice,"itemGroupId"|"locationId"|"evidence">;
+
+/** 原运行可能观察一小时，工单只占用其中十五分钟。只比较原整段窗口，不能借预计结束回填可用量。 */
+async function observeMaintenanceCapacity(tx:Prisma.TransactionClient,services:ForecastServices,actor:ForecastActor,
+  context:MaintenanceContext,source:ForecastSourceRun,effect:ForecastAdviceEffect) {
+  const {itemGroupId,locationId,evidence}=context;
+  const baseline=source.input.capacity,plan=evidence.maintenance;
+  const coverage=source.input.coverage.find(row=>row.source==="capacity");
+  if (!baseline || !plan || coverage?.state!=="observed" || coverage.gaps.length) {
+    effect.gaps.push("current_rentable_capacity_not_observed");return;
+  }
+  const {startAt,endAt}=baseline;
+  const lines=baseline.lines.filter(line=>line.itemGroupId===itemGroupId);
+  if (baseline.locationId!==locationId || baseline.observedAt!==plan.capacityObservedAt
+    || startAt!==plan.startAt || Date.parse(plan.plannedEndAt)>Date.parse(endAt)
+    || coverage.occurredFrom!==startAt || coverage.occurredBefore!==endAt
+    || lines.length!==1 || lines[0].inventoryMode!=="serialized" || lines[0].availableQuantity!==evidence.availableQuantity
+    || !Number.isSafeInteger(lines[0].availableQuantity) || lines[0].availableQuantity<0)
+    throw new ConflictException("原库存租期、地点、型号或可承诺量与养护建议不一致");
+  if (Date.parse(startAt)<=Date.parse(effect.observedAt)) {
+    effect.gaps.push("maintenance_capacity_window_started");return;
+  }
+  const current=await readForecastCapacity(tx,services,actor,locationId,[itemGroupId],{startAt,endAt},effect.observedAt);
+  if (current.lines[0].inventoryMode!=="serialized") {
+    effect.gaps.push("current_rentable_capacity_not_observed");return;
+  }
+  effect.maintenanceCapacity={locationId,itemGroupId,startAt,endAt,baselineObservedAt:baseline.observedAt,
+    baselineQuantity:lines[0].availableQuantity,observedAt:current.observedAt,availableQuantity:current.lines[0].availableQuantity};
+}
+
 /** 原执行读口先核收据与对象，以下只核同一准备的原安排，不执行业务。 */
 export async function observeMaintenanceAdvice(services:ForecastServices,actor:ForecastActor,
-  preparation:ForecastAdvicePreparation,ref:ForecastMaintenancePreparation):Promise<ForecastAdviceEffect> {
+  preparation:ForecastAdvicePreparation,ref:ForecastMaintenancePreparation,context:MaintenanceContext,
+  source:ForecastSourceRun):Promise<ForecastAdviceEffect> {
   assertMaintenanceAdviceRead(actor);
   const receipt=await services.preventive.executionOriginal(ref.operationId);
   const effect:ForecastAdviceEffect={state:"unknown",observedAt:new Date().toISOString(),objectId:null,operationId:ref.operationId,
@@ -173,7 +205,7 @@ export async function observeMaintenanceAdvice(services:ForecastServices,actor:F
         AND a."workOrderId"=${receipt.workOrderId} AND a."operationId"=${ref.operationId} AND a."recordedBy"=${actor.userId}
         AND a.action='arrange' LIMIT 2`);
     const event=rows[0];
-    if (rows.length!==1 || !event.body?.reason || event.assetId!==ref.prefill.assetId
+    if (rows.length!==1 || !event.body?.reason || event.assetId!==ref.prefill.assetId || event.locationId!==context.locationId
       || !origin || origin.status!=="succeeded" || origin.orderId!==null
       || origin.requestHash!==hash({...ref.prefill,operationId:ref.operationId,confirmed:true,reason:event.body.reason})
       || event.body.recordedAt!==event.recordedAt.toISOString()
@@ -201,8 +233,7 @@ export async function observeMaintenanceAdvice(services:ForecastServices,actor:F
         throw new ConflictException("原养护管控与准备的冻结策略不符");
       effect.maintenanceControl={status:original.status,revision:original.revision,updatedAt:original.updatedAt,endedAt:original.endedAt ?? null};
       if (original.status==="active") effect.gaps.push("capacity_release_requires_original_control_result");
-      // 即使本条管控已经解除，也不能据此替代当前库存对其他预约、调拨和限制的裁定。
-      effect.gaps.push("current_rentable_capacity_not_observed");
+      await observeMaintenanceCapacity(tx,services,actor,context,source,effect);
     }
     await enterPreventive(services.preventiveServices,tx,authority);
     assertForecastCurrent(actor,event.locationId);

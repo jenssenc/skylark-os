@@ -7,6 +7,7 @@ import { periodAuthority } from "./postgres-asset-accounting";
 import { requestFingerprint } from "./postgres-idempotency";
 import { forecastOrderSources } from "./postgres-forecast-orders";
 import { forecastWaitlistSources } from "./postgres-forecast-waitlist";
+import { readForecastCapacity } from "./forecast-capacity";
 import { assertForecastCurrent, enterForecast, forecastAllows, forecastActor, type ForecastActor } from "./forecast-access";
 import { FORECAST_RUN, FORECAST_SOURCE_VERSION, type ForecastSourceCoverage, type ForecastSourceInput, type ForecastSourceQuery,
   type ForecastCaptureInput, type ForecastCaptureReceipt, type ForecastOriginal, type ForecastRunListQuery,
@@ -139,16 +140,8 @@ export class RentalForecastApplication {
     else if (!forecastAllows(actor, "rental-core:asset:view")) source("capacity", "not_authorized", null, "original inventory result for one target period");
     else if (query.asOf) source("capacity", "unavailable", null, "original inventory result for one target period", ["historical_capacity_not_recorded"]);
     else {
-      if (query.capacity.startAt < asOf) throw new BadRequestException("当前容量只可观察快照之后的目标租期");
-      const result = await this.services.primary.core.readAvailabilityInTransaction(tenantId, { locationId: query.locationId,
-        ...query.capacity, lines: query.itemGroupIds.map(itemGroupId => ({ itemGroupId, quantity: 1 })) }, tx,
-      AbortSignal.timeout(15000), () => assertForecastCurrent(actor, query.locationId));
-      if (result.lines.length !== query.itemGroupIds.length || new Set(result.lines.map(l => l.itemGroupId)).size !== query.itemGroupIds.length
-        || result.lines.some(l => !query.itemGroupIds.includes(l.itemGroupId) || !Number.isFinite(l.availableQuantity) || l.availableQuantity < 0))
-        throw new BadRequestException("原库存容量结果不完整");
-      capacity = { observedAt: asOf, ...query.capacity, locationId: query.locationId, source: "rental.readAvailabilityInTransaction",
-        lines: result.lines.map(l => ({ itemGroupId: l.itemGroupId, inventoryMode: l.inventoryMode, availableQuantity: l.availableQuantity, reasons: l.reasons })) };
-      source("capacity", "observed", result.lines.length, "owner inventory result; do not subtract reservations again");
+      capacity = await readForecastCapacity(tx, this.services, actor, query.locationId, query.itemGroupIds, query.capacity, asOf);
+      source("capacity", "observed", capacity.lines.length, "owner inventory result; do not subtract reservations again");
       const entry = coverage.at(-1)!; entry.occurredFrom = query.capacity.startAt; entry.occurredBefore = query.capacity.endAt;
     }
     const costs: ForecastSourceInput["costs"] = [];

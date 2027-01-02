@@ -2039,6 +2039,17 @@ export const RENTAL_HTTP_COMPONENT_SCHEMAS: Record<string, SchemaObject> = {
     { timeStamp: stringSchema, nonceStr: stringSchema, package: stringSchema, signType: { type: "string", enum: ["RSA"] }, paySign: stringSchema },
     ["timeStamp", "nonceStr", "package", "signType", "paySign"], false
   ),
+  RentalStockDispositionList: arrayOf("RentalStockDisposition"),
+  RentalStockDisposition: objectOf({ id: stringSchema, tenantId: stringSchema, workspaceId: stringSchema, orderId: stringSchema,
+    inspectionId: stringSchema, returnBatchKey: stringSchema, dedupeKey: stringSchema,
+    allocation: { ...objectOf({ orderLineId: stringSchema, allocationId: stringSchema }, ["orderLineId", "allocationId"], false),
+      description: "仅指定原订单、有订单读权且实收与原分配唯一对应时提供。实收时刻与客户交回分别记录。" },
+    itemGroupId: stringSchema, locationId: stringSchema, assetId: stringSchema, quantity: numberSchema,
+    receivedAt: { type: "string", format: "date-time" }, bufferUntil: { type: "string", format: "date-time" },
+    status: { type: "string", enum: ["buffered", "blocked", "restored", "written_off"] }, blockReason: stringSchema,
+    restoredQuantity: numberSchema, restoredAt: stringSchema, restoredBy: stringSchema, createdAt: stringSchema, updatedAt: stringSchema
+  }, ["id", "tenantId", "workspaceId", "orderId", "returnBatchKey", "dedupeKey", "itemGroupId", "locationId", "quantity",
+    "receivedAt", "bufferUntil", "status", "restoredQuantity", "createdAt", "updatedAt"]),
   RentalWorkOrder: objectOf({ id: stringSchema, tenantId: stringSchema, workspaceId: stringSchema, workNo: stringSchema,
     preventiveReview: booleanSchema,
     cleaning: ref("RentalCleaningProgress"),

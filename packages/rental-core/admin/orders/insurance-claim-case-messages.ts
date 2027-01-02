@@ -46,6 +46,7 @@ const fundGaps: Record<string, string> = {
   loss_funds_unverified: "本损失存在未核实的原款或退回",
   partner_responsibility_not_payment: "合作责任已列，实付沿原结算凭据核对",
   duplicate_compensation: "本损失已核实得高于原核损，需复核",
+  customer_refund_pending: "本损失已核客户多收，实际退款待核",
   fund_currency_conflict: "原款币种与案件口径不一致",
   fund_loss_allocation_unverified: "原款的逐损失分配待核",
   compensation_contract_unverified: "赔偿用途与原合同依据待核"
@@ -116,6 +117,9 @@ const messages: Record<string, string> = {
   "原损失": "Original loss",
   "本损失客户实收": "Customer receipts for this loss", "本损失客户实退": "Customer refunds for this loss",
   "本损失客户抵扣": "Customer funds applied to this loss", "本损失客户已核净额": "Verified customer net amount for this loss",
+  "本损失客户多收待核退": "Verified customer overpayment for this loss awaiting refund review",
+  "本损失已核客户多收，实际退款待核": "Customer overpayment for this loss is verified. The actual refund requires verification.",
+  "多收金额沿本次原账核定，实际退回沿原单余额及原退款收据核对。旧版或缺证保留待核。": "Overpayment uses this original ledger. Verify the actual refund through the original order balance and refund receipt. Older records or missing evidence remain unverified.",
   "本损失合作责任金额": "Partner liability for this loss", "本损失租赁商已核实得": "Verified merchant compensation for this loss",
   "本损失超核损额": "Compensation above the assessed loss", "本损失保险已核赔付": "Verified insurance payments for this loss",
   "本损失保险已核追回": "Verified insurance recoveries for this loss", "本损失保险已核净额": "Verified net insurance amount for this loss",

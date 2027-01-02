@@ -124,6 +124,7 @@ export function IndividualLossFunds({ rows, showInsurance = true }: { rows: Loss
         { key: "refunded", label: t("本损失客户实退"), value: money(loss.customer?.refunded) },
         { key: "captured", label: t("本损失客户抵扣"), value: money(loss.customer?.captured) },
         { key: "net", label: t("本损失客户已核净额"), value: money(loss.customer?.net) },
+        { key: "overpayment", label: t("本损失客户多收待核退"), value: money(loss.customerOverpayment) },
         { key: "partner", label: t("本损失合作责任金额"), value: money(loss.partner?.responsibility) },
         { key: "compensation", label: t("本损失租赁商已核实得"), value: money(loss.tenantCompensation) },
         { key: "excess", label: t("本损失超核损额"), value: money(loss.compensationExcess) },
@@ -146,11 +147,13 @@ export function IndividualLossFunds({ rows, showInsurance = true }: { rows: Loss
   return <RecordDisclosure title={t("逐损失收退与赔偿核对")}><RecordDetailStack>
     <Alert type="info" title={t(showInsurance ? "客户净额含本损失已核抵扣，实际收退分列。保险金额按原受益方分别核对。"
       : "客户净额含本损失已核抵扣，实际收退分列。")} />
+    <p>{t("多收金额沿本次原账核定，实际退回沿原单余额及原退款收据核对。旧版或缺证保留待核。")}</p>
     {toggle}<Table dataSource={rows} rowKey={row => lossKey(row.source)} pagination={false} scroll={{ x: "max-content" }}
       compactRow={compact ? details : undefined} expandable={compact ? undefined : { expandedRowRender: details }} columns={[
         { title: t("原损失"), render: (_, row) => <DataTableText primary={lossLabel(row.source)}
           secondary={t("原检查修订") + " " + row.inspectionRevision} /> },
         { title: t("原始核损"), render: (_, row) => <InsuranceClaimAmount value={row.assessed} currency={row.currency} /> },
+        { title: t("本损失客户多收待核退"), render: (_, row) => <InsuranceClaimAmount value={row.customerOverpayment} currency={row.currency} /> },
         { title: t("本损失租赁商已核实得"), render: (_, row) => <InsuranceClaimAmount value={row.tenantCompensation} currency={row.currency} /> },
         { title: t("本损失超核损额"), render: (_, row) => <InsuranceClaimAmount value={row.compensationExcess} currency={row.currency} /> },
         { title: t("待核依据"), render: (_, row) => insuranceClaimFundReasons(t, row.gaps) }

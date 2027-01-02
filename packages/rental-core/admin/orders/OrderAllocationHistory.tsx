@@ -1,17 +1,25 @@
 /** 已授权订单的实物分配与原交接凭据。计费单位和核减金额沿审核单冻结依据读取。 */
-import type { RentalAllocation, RentalOrder } from "@rental-os/rental-core";
+import type { RentalAllocation, RentalOrder, RentalStockDisposition } from "@rental-os/rental-core";
 import { Space } from "antd";
 import { useLocale } from "@rental-os/platform-admin/locale";
 import { Alert, DataTableStatus, DataTableText, RecordFacts, Table, useCompactList } from "@rental-os/platform-admin/ui";
 import { detailResourceLabels } from "./orderDetailPresentation";
 
-export function OrderAllocationHistory({ order }: { order: Pick<RentalOrder, "id" | "lines" | "allocations"> }) {
+export function OrderAllocationHistory({ order, dispositions }: {
+  order: Pick<RentalOrder, "id" | "lines" | "allocations">;
+  dispositions?: readonly RentalStockDisposition[];
+}) {
   const { t, locale } = useLocale();
   const { compact, toggle } = useCompactList();
   const at = (value: string) => new Date(value).toLocaleString(locale);
   const quantity = (value: number) => Number.isSafeInteger(value) && value > 0 ? value : t("待核实");
   const lineFor = (row: RentalAllocation) => row.orderId === order.id
     ? order.lines.find(line => line.id === row.orderLineId) : undefined;
+  const received = new Map<string, RentalStockDisposition | null>();
+  for (const item of dispositions ?? []) {
+    const allocationId = item.allocation?.allocationId;
+    if (allocationId && item.orderId === order.id) received.set(allocationId, received.has(allocationId) ? null : item);
+  }
   const product = (row: RentalAllocation) => <DataTableText
     primary={row.metadata?.itemGroupName || row.assetNo || t("历史分配")}
     secondary={row.itemGroupId ?? t("未提供")} />;
@@ -41,6 +49,19 @@ export function OrderAllocationHistory({ order }: { order: Pick<RentalOrder, "id
   const returned = (row: RentalAllocation) => {
     const receipt = row.metadata?.returnReceipt;
     if (!receipt && row.status !== "returned") return t("尚无实际归还凭据");
+    // 只按原业务返回的分配关联展示仓库实收，不能把末批实收当作客户交回或计租截止。
+    const stock = received.get(row.id);
+    const warehouse = stock && row.status === "returned" && lineFor(row) && stock.allocation?.orderLineId === row.orderLineId
+      && stock.itemGroupId === row.itemGroupId && stock.assetId === row.assetId && stock.quantity === row.quantity
+      && stock.id && stock.returnBatchKey && Number.isFinite(Date.parse(stock.receivedAt))
+      && (!receipt || stock.returnBatchKey === receipt.batchId && Date.parse(stock.receivedAt) >= Date.parse(receipt.returnedAt))
+      ? stock : undefined;
+    if (!receipt && warehouse) return <RecordFacts layout="rows" items={[
+      { key: "at", label: t("仓库实收时间"), value: <DataTableText primary={at(warehouse.receivedAt)} secondary={warehouse.receivedAt} /> },
+      { key: "batch", label: t("归还批次"), value: warehouse.returnBatchKey },
+      { key: "quantity", label: t("本批入库数量"), value: warehouse.quantity },
+      { key: "handover", label: t("本条分配的交回时间"), value: t("未单独记录") }
+    ]} />;
     if (!receipt || !lineFor(row) || row.status !== "returned" || receipt.orderLineId !== row.orderLineId
       || !receipt.batchId || !receipt.sourceAllocationId || !Number.isSafeInteger(receipt.quantity)
       || receipt.quantity < 1 || receipt.quantity !== row.quantity || !Number.isFinite(Date.parse(receipt.returnedAt)))
@@ -49,7 +70,9 @@ export function OrderAllocationHistory({ order }: { order: Pick<RentalOrder, "id
       { key: "at", label: t("实际归还时间"), value: <DataTableText primary={at(receipt.returnedAt)} secondary={receipt.returnedAt} /> },
       { key: "batch", label: t("归还批次"), value: receipt.batchId },
       { key: "source", label: t("原分配编号"), value: receipt.sourceAllocationId },
-      { key: "quantity", label: t("本批实还数量"), value: receipt.quantity }
+      { key: "quantity", label: t("本批实还数量"), value: receipt.quantity },
+      ...(warehouse ? [{ key: "received", label: t("仓库实收时间"),
+        value: <DataTableText primary={at(warehouse.receivedAt)} secondary={warehouse.receivedAt} /> }] : [])
     ]} />;
   };
   return <Space orientation="vertical" style={{ width: "100%" }}>

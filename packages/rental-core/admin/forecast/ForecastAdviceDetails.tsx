@@ -127,7 +127,7 @@ export function ForecastAdviceDetails({ value, context, scope, busy, canWrite, e
       { key: "cycle", label: t("原养护周期"), value: evidence.maintenance.cycleId, wide: true },
       { key: "latest", label: t("最晚开始（UTC）"), value: evidence.maintenance.latestStartAt },
       { key: "start", label: t("原安排开始（UTC）"), value: evidence.maintenance.startAt },
-      { key: "end", label: t("原预计结束（UTC）"), value: evidence.maintenance.plannedEndAt },
+      { key: "end", label: t("管控预计结束（UTC）"), value: evidence.maintenance.plannedEndAt },
       { key: "capacity", label: t("容量观察时点（UTC）"), value: evidence.maintenance.capacityObservedAt }
     ]} />}
     {evidence.supply && <RecordFacts items={[
@@ -233,6 +233,23 @@ export function ForecastAdviceDetails({ value, context, scope, busy, canWrite, e
             + "?" + new URLSearchParams({ assetId: maintenance.prefill.assetId, controlId: effect.controlId! }));
         }}>{t("打开原管控")}</Button>}
       </RecordDisclosure>}
+      {maintenance && <>
+        <Alert type={effect.maintenanceCapacity ? "info" : "warning"} title={t("同一完整窗口容量观察")}
+          description={t(effect.maintenanceCapacity
+            ? "数量沿前后两个原观察时点列示，期间变化不归因于本建议，也不证明指定单件已释放。"
+            : "原效果未留同一完整窗口的容量观察，保留待核。")} />
+        {effect.maintenanceCapacity && <RecordFacts items={[
+          { key: "location", label: t("地点"), value: effect.maintenanceCapacity.locationId, wide: true },
+          { key: "model", label: t("型号"), value: effect.maintenanceCapacity.itemGroupId, wide: true },
+          { key: "start", label: t("容量窗口开始（UTC）"), value: effect.maintenanceCapacity.startAt },
+          { key: "end", label: t("容量窗口结束（UTC）"), value: effect.maintenanceCapacity.endAt },
+          { key: "baselineAt", label: t("基线观察时点（UTC）"), value: effect.maintenanceCapacity.baselineObservedAt },
+          { key: "baseline", label: t("原窗口基线可承诺量"), value: number(effect.maintenanceCapacity.baselineQuantity) },
+          { key: "observedAt", label: t("本次容量观察时点（UTC）"), value: effect.maintenanceCapacity.observedAt },
+          { key: "available", label: t("同窗口本次可承诺量"), value: number(effect.maintenanceCapacity.availableQuantity) }
+        ]} />}
+        <p>{t("管控预计结束与容量窗口结束各沿原依据，实际验收、管控解除及重新可租仍须分别核对。")}</p>
+      </>}
       {effect.transfer && <RecordDisclosure title={t("原调拨实际结果")}>
         <RecordFacts items={[
           { key: "asset", label: t("原对象编号"), value: effect.transfer.assetId, wide: true },

@@ -136,10 +136,11 @@ export async function currentAdviceTarget(services:ForecastServices,actor:Foreca
 }
 
 /** 原申请收据与实物结果分开。不能通过相似对象、金额或今天的来源修订认领历史。 */
-export async function observeAdviceTarget(services:ForecastServices,actor:ForecastActor,preparation:ForecastAdvicePreparation):Promise<ForecastAdviceEffect> {
+export async function observeAdviceTarget(services:ForecastServices,actor:ForecastActor,preparation:ForecastAdvicePreparation,
+  advice:Pick<ForecastAdvice,"itemGroupId"|"locationId"|"evidence">,source:ForecastSourceRun):Promise<ForecastAdviceEffect> {
   const ref=preparation.target;
   if (ref.kind==="asset_transfer.dispatch") return observeTransferAdvice(services,actor,preparation,ref);
-  if (ref.kind==="preventive.arrange") return observeMaintenanceAdvice(services,actor,preparation,ref);
+  if (ref.kind==="preventive.arrange") return observeMaintenanceAdvice(services,actor,preparation,ref,advice,source);
   if (ref.kind==="partner.draft") return observeSupplyAdvice(services,actor,preparation,ref);
   if (ref.kind==="marketing.save_draft") return observePricingAdvice(services,actor,preparation,ref);
   const receipt=await new RentalAssetExitApplication(services.primary.core,services.foundation.idempotent)

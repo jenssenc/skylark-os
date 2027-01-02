@@ -5830,6 +5830,8 @@ export interface RentalStockDisposition {
   inspectionId?: string;
   returnBatchKey: string;
   dedupeKey: string;
+  /** 指定原单并有订单查看权时提供。只关联该份实收，不代表客户交回时间或可租。 */
+  allocation?: { orderLineId: string; allocationId: string };
   itemGroupId: string;
   locationId: string;
   assetId?: string;

@@ -93,6 +93,11 @@ export interface ForecastAdviceEffect {
   workOrderId?: string; controlId?: string | null;
   /** 同一原工单关联管控的实际修订；解除不代表当前可租。旧效果未取该原件时缺省。 */
   maintenanceControl?: { status: "active" | "cancelled" | "released"; revision: number; updatedAt: string; endedAt: string | null };
+  /** 原运行与本次重核的同一完整租期，不等于单件管控时长。两次库存观察不作效果归因。 */
+  maintenanceCapacity?: {
+    locationId: string; itemGroupId: string; startAt: string; endAt: string;
+    baselineObservedAt: string; baselineQuantity: number; observedAt: string; availableQuantity: number;
+  };
   /** 原准备草稿可核激活后累计已验收量，不等于当前可租；未核到本次激活/验收保持 null。 */
   acceptedSupplyQuantity?: number | null;
   publishedVersion?: string;

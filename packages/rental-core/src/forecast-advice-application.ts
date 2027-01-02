@@ -194,7 +194,7 @@ export class ForecastAdviceApplication {
       if (previous.state==="committed") return previous;
       await this.visible(tx,actor,await this.store.read(tx,actor,value.adviceId));
       return this.store.record(tx,actor,{action,input:value},async()=>{
-        const doc=await this.editable(tx,actor,value),now=await adviceClock(tx);
+        const {doc}=await this.editable(tx,actor,value),now=await adviceClock(tx);
         if (action==="ignore" && doc.view.preparation) throw new ConflictException("已准备的原动作只能按原号核对，不能以忽略清除");
         return {...doc,view:{...doc.view,revision:doc.view.revision+1,updatedAt:now,
           state:action==="ignore" ? "ignored":doc.view.state==="generated" ? "viewed":currentAdviceState(doc.view)}};
@@ -203,10 +203,14 @@ export class ForecastAdviceApplication {
   }
   private async editable(tx:Prisma.TransactionClient,actor:ForecastActor,request:ForecastAdviceCommand) {
     const doc=await this.store.read(tx,actor,request.adviceId,true);
-    await this.visible(tx,actor,doc);
     if (doc.ownerId!==actor.userId) throw new ForbiddenException("只能办理本人建议");
+    // 本次可见性核验已经逐项核过固定输入。采用和观察都沿这份原件，不另取现时窗口。
+    const source=await this.source(tx,actor,doc.view.evidence.sourceRunId);
+    await this.visible(tx,actor,doc,new Set([source.runId]));
+    if (source.inputSha256!==doc.view.evidence.inputSha256 || source.input.locationId!==doc.view.locationId
+      || !source.input.itemGroupIds.includes(doc.view.itemGroupId)) throw adviceConflict();
     if (doc.view.revision!==request.revision || hash(doc)!==request.adviceHash) throw adviceConflict();
-    return doc;
+    return {doc,source};
   }
   async prepare(input:ForecastAdvicePrepareInput):Promise<ForecastAdviceReceipt> {
     const value=readForecastInput(advicePrepare,input),actor=forecastActor(),request={action:"prepare" as const,input:value};
@@ -214,12 +218,11 @@ export class ForecastAdviceApplication {
     const before=await this.transaction(actor,async tx=>{
       const previous=await this.originalIn(tx,actor,value.operationId,request);
       if (previous.state==="committed") return {previous};
-      const doc=await this.editable(tx,actor,value),at=await adviceClock(tx);
+      const {doc,source}=await this.editable(tx,actor,value),at=await adviceClock(tx);
       await enterForecast(tx,actor,doc.view.locationId,this.entitlement);
       if (doc.view.readiness!=="ready" || doc.view.state==="ignored" || Date.parse(at)>=Date.parse(doc.view.expiresAt)
         || !doc.target || doc.view.preparation)
         throw new ConflictException("建议不可采用，请查原准备或核对缺失依据");
-      const source=await this.source(tx,actor,doc.view.evidence.sourceRunId);
       const evaluationId=doc.view.evidence.evaluationRunId;
       const run=evaluationId ? await this.runs.read(tx,actor,evaluationId):undefined;
       if (run && run.algorithm!=="rental-forecast-baseline-1") throw adviceConflict();
@@ -235,7 +238,7 @@ export class ForecastAdviceApplication {
     const prior=doc.view.kind==="asset_exit" ? undefined:await assessAdvice(this.services,actor,params,
       before.source!,before.evaluation,before.at!,before.comparison);
     return this.transaction(actor,tx=>this.store.record(tx,actor,request,async()=>{
-      const current=await this.editable(tx,actor,value);
+      const {doc:current}=await this.editable(tx,actor,value);
       await enterForecast(tx,actor,current.view.locationId,this.entitlement);
       if (current.view.preparation || current.targetHash!==doc.targetHash) throw adviceConflict();
       const reassessed=prior ?? await assessAdvice(this.services,actor,params,before.source!,before.evaluation,
@@ -270,16 +273,16 @@ export class ForecastAdviceApplication {
     const before=await this.transaction(actor,async tx=>{
       const previous=await this.originalIn(tx,actor,value.operationId,request);
       if (previous.state==="committed") return {previous};
-      const doc=await this.editable(tx,actor,value);
+      const {doc,source}=await this.editable(tx,actor,value);
       if (!doc.view.preparation || doc.view.preparation.preparationId!==value.preparationId || doc.preparationIdentity!==scopeHash(actor)) throw adviceConflict();
-      return {doc};
+      return {doc,source};
     });
     if (before.previous) return before.previous;
     const doc=before.doc;
-    if (!doc?.view.preparation) throw adviceConflict();
-    const effect=await observeAdviceTarget(this.services,actor,doc.view.preparation);
+    if (!doc?.view.preparation || !before.source) throw adviceConflict();
+    const effect=await observeAdviceTarget(this.services,actor,doc.view.preparation,doc.view,before.source);
     return this.transaction(actor,tx=>this.store.record(tx,actor,request,async()=>{
-      const current=await this.editable(tx,actor,value),now=await adviceClock(tx);
+      const {doc:current}=await this.editable(tx,actor,value),now=await adviceClock(tx);
       if (current.preparationIdentity!==scopeHash(actor) || current.view.preparation?.preparationId!==value.preparationId) throw adviceConflict();
       return {...current,view:{...current.view,revision:current.view.revision+1,updatedAt:now,
         // 已准备的原号保持不变。后继取消或结果待核不能继续沿用先前的当前生效标签。

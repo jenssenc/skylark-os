@@ -27,7 +27,8 @@ const fundGaps: Record<string, string> = {
   original_fund_allocation_overdrawn: "退款或追回份额超出原分款，需复核",
   loss_funds_scope_unverified: "本损失资金范围未核全，净额待核", loss_funds_unverified: "本损失存在未核实的原款或退回",
   fund_currency_conflict: "原款币种与案件口径不一致", fund_loss_allocation_unverified: "原款的逐损失分配待核",
-  compensation_contract_unverified: "赔偿用途与原合同依据待核"
+  compensation_contract_unverified: "赔偿用途与原合同依据待核",
+  customer_refund_pending: "本损失已核客户多收，实际退款待核"
 };
 const at = (value?: string | null) => value && Number.isFinite(Date.parse(value)) ? value : missing;
 const reasons = (values?: string[]) => Array.isArray(values)
@@ -115,7 +116,9 @@ export function presentClaimFunds(book: InspectionClaimsView, caseId: string, va
       facts: ["原检查修订 " + row.inspectionRevision, "原始核损 " + money(row.assessed), "原客户应收 " + money(row.customerCharge),
         "原免赔减免 " + money(row.waiverReduction), "本损失客户已核实收 " + money(row.customer?.received),
         "本损失客户已核实退 " + money(row.customer?.refunded), "本损失已核押金抵扣 " + money(row.customer?.captured),
-        "本损失客户已核净额（含抵扣） " + money(row.customer?.net)].join("\n"),
+        "本损失客户已核净额（含抵扣） " + money(row.customer?.net),
+        "本损失客户多收待核退 " + money(row.customerOverpayment),
+        "多收金额沿本次原账核定，实际退回沿原单余额及原退款收据核对。旧版或缺证保留待核。"].join("\n"),
       gaps: reasons(row.gaps) }))
   };
 }

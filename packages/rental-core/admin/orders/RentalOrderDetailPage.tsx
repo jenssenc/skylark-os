@@ -1150,11 +1150,19 @@ function RentalOrderDetailContent() {
     select: (rows) => rows.filter((row) => row.orderId === id)
   });
   const relatedDispositions = useQuery({
-    refetchInterval: false,
+    ...rentalRecordRead,
     queryKey: ["rental-core", "stock-dispositions", id, queryScope],
-    queryFn: ({ signal }) => rentalCoreApi.stockDispositions(id, { signal }),
+    queryFn: async ({ signal }) => {
+      const rows = await rentalCoreApi.stockDispositions(id, { signal });
+      if (signal.aborted || !Array.isArray(rows) || !context.session.currentWorkspaceId
+        || rows.some(row => row.orderId !== id || row.tenantId !== context.session.tenant?.tenantId
+          || row.workspaceId !== context.session.currentWorkspaceId)) throw new Error(t("订单范围已变化"));
+      return rows;
+    },
     enabled: Boolean(id) && canViewDispositions
   });
+  const dispositionRows = canViewDispositions && relatedDispositions.isSuccess && !relatedDispositions.isPlaceholderData
+    && relatedDispositions.fetchStatus === "idle" ? relatedDispositions.data : undefined;
   const feeReviews = detail?.feeReviews ?? [];
   const pendingFeeReviews = feeReviews.filter((row) => row.status === "pending");
   const reviewAmount = Form.useWatch("amount", feeReviewForm);
@@ -1371,7 +1379,7 @@ function RentalOrderDetailContent() {
     <Alert type="info" showIcon title={t("企业账期结算")} description={t("结算后，未收租金及费用将计入企业应收。回款后按原账核销。")}/>}
   {detail.status === RentalCoreOrderStatus.Settling && settleBlockers.length > 0 && <Alert type="warning" showIcon title={t("结算前还需处理")} description={<ul>{settleBlockers.map(reason => <li key={reason}>{t(reason)}</li>)}</ul>} />}
   <Tabs className="uxd-section-tabs" aria-label={t("订单详情分区")} activeKey={detailView.id === id ? detailView.tab : "fulfillment"} onChange={tab => setDetailView({ id, tab })} items={[
-    { key: "fulfillment", label: t("履约与商品"), children: <div className={detailStyles.stack}><ListSection title={t("商品明细")}><Table rowKey="id" pagination={false} scroll={{ x: "max-content" }} dataSource={detail.lines} columns={[{ title: t("商品"), dataIndex: "itemGroupName" }, { title: t("数量"), dataIndex: "quantity", render: (value, row) => <Space size={6} wrap><span>{value}</span>{row.cancelledQuantity ? <DataTableStatus variant="soft" tone="neutral">{t("已取消")} {row.cancelledQuantity}</DataTableStatus> : null}</Space> }, { title: t("租金"), dataIndex: "amount", render: (value) => money(Number(value)) }]} /></ListSection><div id="rental-order-allocation" tabIndex={-1} data-order-action={canOperate && [RentalCoreOrderStatus.Reserved, RentalCoreOrderStatus.ReadyForPickup].includes(detail.status) ? "allocation" : undefined}><OrderAllocationPanel key={detail.id} order={detail} /></div><details open={allocationHistoryOpen} onToggle={event => setAllocationHistoryOpen(event.currentTarget.open)}><summary>{t("资源拆分与归还记录")}</summary><ListSection>{detail.allocations.length ? <OrderAllocationHistory order={detail} /> : <Table<RentalReservation> rowKey="id" pagination={false} scroll={{ x: "max-content" }} dataSource={detail.reservations} columns={[
+    { key: "fulfillment", label: t("履约与商品"), children: <div className={detailStyles.stack}><ListSection title={t("商品明细")}><Table rowKey="id" pagination={false} scroll={{ x: "max-content" }} dataSource={detail.lines} columns={[{ title: t("商品"), dataIndex: "itemGroupName" }, { title: t("数量"), dataIndex: "quantity", render: (value, row) => <Space size={6} wrap><span>{value}</span>{row.cancelledQuantity ? <DataTableStatus variant="soft" tone="neutral">{t("已取消")} {row.cancelledQuantity}</DataTableStatus> : null}</Space> }, { title: t("租金"), dataIndex: "amount", render: (value) => money(Number(value)) }]} /></ListSection><div id="rental-order-allocation" tabIndex={-1} data-order-action={canOperate && [RentalCoreOrderStatus.Reserved, RentalCoreOrderStatus.ReadyForPickup].includes(detail.status) ? "allocation" : undefined}><OrderAllocationPanel key={detail.id} order={detail} /></div><details open={allocationHistoryOpen} onToggle={event => setAllocationHistoryOpen(event.currentTarget.open)}><summary>{t("资源拆分与归还记录")}</summary><ListSection>{detail.allocations.length ? <OrderAllocationHistory order={detail} dispositions={dispositionRows} /> : <Table<RentalReservation> rowKey="id" pagination={false} scroll={{ x: "max-content" }} dataSource={detail.reservations} columns={[
         { title: t("实际预占商品"), render: (_, row) => groups.data?.find((group) => group.id === row.itemGroupId)?.name ?? row.itemGroupId },
         { title: t("数量"), render: (_, row) => `${Math.max(0, row.quantity - row.releasedQuantity)} / ${row.quantity}` },
         { title: t("状态"), dataIndex: "status", render: (value) => <DataTableStatus variant="soft" tone={value === "active" ? "info" : "neutral"}>{t(detailResourceLabels[String(value)] ?? String(value))}</DataTableStatus> },
@@ -1586,7 +1594,9 @@ function RentalOrderDetailContent() {
         fundsVersion={JSON.stringify([order.dataUpdatedAt, funding.dataUpdatedAt, funding.errorUpdatedAt])} />
       {hasPermission("rental-core:insurance:view") && hasPermission("rental-os:order:view") &&
         <InspectionClaimInsurance orderId={id} scope={queryScope} />}
-      {relatedWorkOrders.data?.length || relatedDispositions.data?.length ? (
+      {canViewDispositions && relatedDispositions.isError && <Alert type="warning" title={t("仓库实收记录读取失败")}
+        action={<Button loading={relatedDispositions.isFetching} onClick={() => void relatedDispositions.refetch()}>{t("刷新记录")}</Button>} />}
+      {relatedWorkOrders.data?.length || dispositionRows?.length ? (
         <ListSection title={t("归还处置与养护工单")}>
           {relatedWorkOrders.data?.length ? (
             <Table<RentalWorkOrder> rowKey="id" size="small" pagination={false} scroll={{ x: "max-content" }} onRefresh={() => relatedWorkOrders.refetch()} loading={relatedWorkOrders.isLoading} refreshing={relatedWorkOrders.isFetching} dataSource={relatedWorkOrders.data} columns={[
@@ -1599,10 +1609,10 @@ function RentalOrderDetailContent() {
           ) : (
             <Typography.Text type="secondary">{t("本订单暂无关联养护工单。")}</Typography.Text>
           )}
-          {relatedDispositions.data?.length ? (
+          {dispositionRows?.length ? (
             <>
               <Typography.Paragraph type="secondary" style={{ margin: 0 }}>{t("归还处置（周转/隔离）：")}</Typography.Paragraph>
-              <Table<RentalStockDisposition> rowKey="id" size="small" pagination={false} scroll={{ x: "max-content" }} onRefresh={() => relatedDispositions.refetch()} loading={relatedDispositions.isLoading} refreshing={relatedDispositions.isFetching} dataSource={relatedDispositions.data} columns={[
+              <Table<RentalStockDisposition> rowKey="id" size="small" pagination={false} scroll={{ x: "max-content" }} onRefresh={() => relatedDispositions.refetch()} loading={relatedDispositions.isLoading} refreshing={relatedDispositions.isFetching} dataSource={dispositionRows} columns={[
                 { title: t("归还批次"), dataIndex: "returnBatchKey", ellipsis: true },
                 { title: t("数量"), dataIndex: "quantity", width: 70 },
                 { title: t("状态"), dataIndex: "status", width: 110, render: (value) => ({ buffered: <DataTableStatus variant="soft" tone="warning">{t("周转缓冲")}</DataTableStatus>, blocked: <DataTableStatus variant="soft" tone="error">{t("异常隔离")}</DataTableStatus>, restored: <DataTableStatus variant="soft" tone="success">{t("已恢复")}</DataTableStatus>, written_off: <DataTableStatus variant="soft" tone="neutral">{t("已核销")}</DataTableStatus> }[value as string] ?? String(value)) },

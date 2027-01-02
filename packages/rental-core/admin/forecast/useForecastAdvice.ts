@@ -96,6 +96,28 @@ function validTransferEvidence(value: ForecastAdvice["evidence"]["transfer"]) {
       && id(basis.transferId) && at(basis.recordedAt) && basis.scope === "historical_same_route_model"
       && basis.paymentObserved === false);
 }
+function validMaintenanceCapacity(value: ForecastAdvice) {
+  const effect = value.effect, capacity = effect?.maintenanceCapacity;
+  if (capacity === undefined) return true;
+  const original = value.evidence.maintenance, target = value.preparation?.target;
+  if (!capacity || !effect || value.kind !== "maintenance" || !original || target?.kind !== "preventive.arrange") return false;
+  const control = target.prefill.control;
+  // 两次读数共用原完整窗口。管控预计结束只核覆盖，不充当容量窗口结束。
+  return capacity.locationId === value.locationId && capacity.itemGroupId === value.itemGroupId
+    && at(capacity.startAt) && at(capacity.endAt) && at(original.startAt) && at(original.plannedEndAt)
+    && Date.parse(capacity.startAt) === Date.parse(original.startAt)
+    && Date.parse(capacity.startAt) < Date.parse(original.plannedEndAt)
+    && Date.parse(original.plannedEndAt) <= Date.parse(capacity.endAt)
+    && !!control && control.startAt === original.startAt && control.plannedEndAt === original.plannedEndAt
+    && at(capacity.baselineObservedAt) && at(original.capacityObservedAt) && at(capacity.observedAt) && at(effect.observedAt)
+    && Date.parse(capacity.baselineObservedAt) === Date.parse(original.capacityObservedAt)
+    && Date.parse(capacity.observedAt) === Date.parse(effect.observedAt)
+    && Date.parse(capacity.baselineObservedAt) <= Date.parse(capacity.observedAt)
+    && Date.parse(capacity.observedAt) < Date.parse(capacity.startAt)
+    && Number.isSafeInteger(capacity.baselineQuantity) && capacity.baselineQuantity >= 0
+    && capacity.baselineQuantity === value.evidence.availableQuantity
+    && Number.isSafeInteger(capacity.availableQuantity) && capacity.availableQuantity >= 0;
+}
 export function validAdvice(value: ForecastAdvice, locationId: string) {
   return value?.version === "rental-forecast-advice-1" && versioned(value) && value.locationId === locationId
     && id(value.itemGroupId) && FORECAST_ADVICE_KINDS.includes(value.kind) && at(value.createdAt) && at(value.updatedAt)
@@ -109,6 +131,7 @@ export function validAdvice(value: ForecastAdvice, locationId: string) {
     && validTransferEvidence(value.evidence.transfer)
     && validIdleEvidence(value.evidence.idleWindow)
     && (!value.preparation || validPreparation(value.preparation))
+    && validMaintenanceCapacity(value)
     && (!value.effect || value.effect.causalAttribution === false && at(value.effect.observedAt)
       && !!value.preparation && value.effect.operationId === value.preparation.target.operationId
       && validEffectTarget(value.preparation, value.effect)
@@ -196,8 +219,14 @@ export function useForecastAdvice(context: RentalOrderPageContext, scope: string
     const next = await api.history({ adviceId: original.adviceId, ...(beforeRevision ? { beforeRevision } : {}) }); current();
     if (snapshot.current !== original || !Array.isArray(next.rows) || next.rows.length > 20 || next.rows.some((row, index) => {
       const { receipt, advice } = row;
+      const capacity = advice.effect?.maintenanceCapacity, currentCapacity = original.effect?.maintenanceCapacity;
       return !validAdvice(advice, locationId) || advice.adviceId !== original.adviceId || advice.itemGroupId !== original.itemGroupId
         || advice.kind !== original.kind || advice.actions.length !== 0 || !versioned(receipt) || receipt.state !== "committed"
+        || advice.evidence.sourceRunId !== original.evidence.sourceRunId || advice.evidence.inputSha256 !== original.evidence.inputSha256
+        || capacity && currentCapacity && (Date.parse(capacity.startAt) !== Date.parse(currentCapacity.startAt)
+          || Date.parse(capacity.endAt) !== Date.parse(currentCapacity.endAt)
+          || Date.parse(capacity.baselineObservedAt) !== Date.parse(currentCapacity.baselineObservedAt)
+          || capacity.baselineQuantity !== currentCapacity.baselineQuantity)
         || !["generate", "view", "ignore", "prepare", "observe"].includes(receipt.action)
         || typeof receipt.operationId !== "string" || !/^[A-Za-z0-9_-]{1,128}$/u.test(receipt.operationId) || !at(receipt.occurredAt)
         || receipt.adviceId !== advice.adviceId || receipt.revision !== advice.revision || receipt.adviceHash !== advice.adviceHash

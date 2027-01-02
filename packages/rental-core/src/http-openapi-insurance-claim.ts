@@ -102,12 +102,14 @@ const fundLine = object({ reference: fundReference, amount: money, currency, occ
   allocations: arrayOf(fundAllocation), unrelatedAmount: nullable(money), unassignedAmount: money, gaps
 } satisfies Record<keyof InsuranceClaimFundLine, SchemaObject>);
 const insuranceAmount = nullable(object({ paid: totalMoney, recovered: totalMoney, net: signedMoney }));
-const lossFunds = object({ source, inspectionRevision: positive, currency, assessed: amount, customerCharge: amount,
+const lossFundProperties = { source, inspectionRevision: positive, currency, assessed: amount, customerCharge: amount,
   waiverReduction: amount, insurance: object({ tenant: insuranceAmount, order_customer: insuranceAmount, repairer: insuranceAmount }),
   customer: nullable(object({ received: totalMoney, refunded: totalMoney, captured: totalMoney, net: signedMoney })),
+  customerOverpayment: { ...nullable(totalMoney), description: "已核同损失客户净实付超过当前原应付的余额。独立费用沿各自合同，缺证为 null，旧版可能省略。" },
   partner: nullable(object({ responsibility: amount, references: arrayOf(object({ lineKey: text, revision: positive, amount: money })) })),
   tenantCompensation: amount, compensationExcess: nullable(totalMoney), gaps
-} satisfies Record<keyof InsuranceClaimLossFunds, SchemaObject>);
+} satisfies Record<keyof InsuranceClaimLossFunds, SchemaObject>;
+const lossFunds = objectOf(lossFundProperties, Object.keys(lossFundProperties).filter(key => key !== "customerOverpayment"), false);
 const fundLink = object({ ...common, currency, reference: fundReference, contractReference: reason, unrelatedAmount: money,
   allocations: { ...arrayOf(object({ source, inspectionRevision: positive, amount: { ...money, exclusiveMinimum: true },
     purpose: values("same_loss", "independent_cost") })), maxItems: 100, uniqueItems: true } });
