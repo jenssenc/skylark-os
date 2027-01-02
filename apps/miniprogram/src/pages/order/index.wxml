@@ -72,7 +72,7 @@
         <view class="subtitle">租期</view>
         <view class="kv mt-8"><view class="kv__label">约定{{pickupActionLabel}}</view><view class="kv__value">{{startText}}</view></view>
         <view class="kv"><view class="kv__label">{{extended ? '原约定' + returnActionLabel : '约定' + returnActionLabel}}</view><view class="kv__value">{{endText}}</view></view>
-        <view wx:if="{{extended}}" class="kv"><view class="kv__label">当前{{returnActionLabel}}时间</view><view class="kv__value kv__value--strong">{{effectiveEndText}}</view></view>
+        <view wx:if="{{extended}}" class="kv"><view class="kv__label">{{shipped ? '约定交寄期限' : '当前' + returnActionLabel + '时间'}}</view><view class="kv__value kv__value--strong">{{effectiveEndText}}</view></view>
         <view class="muted small mt-8">{{zoneNote}}</view>
       </view>
     </view>
@@ -103,7 +103,7 @@
       </view>
     </view>
 
-    <order-dispatch order-id="{{order.id}}"></order-dispatch>
+    <order-dispatch order-id="{{order.id}}" shipped="{{shipped}}" time-zone="{{timeZone}}"></order-dispatch>
 
     <view class="section section--tight">
       <view class="card">
@@ -244,7 +244,7 @@
       <view class="kv"><view class="kv__label">方式</view><view class="kv__value">{{fulfillmentMode}}</view></view>
       <view wx:if="{{localDelivery || shipped}}" class="kv"><view class="kv__label">收货地点</view><view class="kv__value">{{deliveryAddressText || '请与商户核对原约定地点'}}</view></view>
       <view wx:else class="kv"><view class="kv__label">去哪</view><view class="kv__value">{{order.fulfillmentLocationName}}{{order.returnLocationName && order.returnLocationName !== order.fulfillmentLocationName ? '（' + returnActionLabel + '至 ' + order.returnLocationName + '）' : ''}}</view></view>
-      <view class="kv"><view class="kv__label">约定租期</view><view class="kv__value">{{startText}} 至 {{effectiveEndText}}</view></view>
+      <view class="kv"><view class="kv__label">{{shipped ? '原约定租期' : '约定租期'}}</view><view class="kv__value">{{startText}} 至 {{shipped ? endText : effectiveEndText}}</view></view>
       <view class="muted small mt-8">{{zoneNote}}</view>
       <view wx:if="{{shipped}}" class="notice notice--neutral mt-16">租期按核实的签收时间起算，按退回时承运商的揽收凭证止租。请保留凭证，寄回物品仍须仓库验收。</view>
       <view wx:elif="{{localDelivery}}" class="notice notice--neutral mt-16">请与商户核对上门时段。交回时逐批核对物品和数量，回仓后由商户验收。</view>

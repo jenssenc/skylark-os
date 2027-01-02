@@ -1,11 +1,43 @@
-/** 本人订单的配送预约投影。原更正沿成功收据验证，与路线进度分别读取，历史缺证保留待核。 */
+/** 本人订单的预约与承运进度。只读原更正、交接和计租凭据，不对外查件或释放库存。 */
 import { NotFoundException } from "@nestjs/common";
 import { z } from "zod";
 import { assetProfileId } from "./asset-operating-profile";
 import { requestFingerprint } from "./postgres-idempotency";
 import { readDispatchAppointments } from "./postgres-dispatch-appointments";
+import { readDispatchCarrierEvidence } from "./postgres-dispatch-source";
+import { shipmentBillingStage } from "./carrier-shipment";
+import { RENTAL_CARRIER_SHIPMENT_EVENT_TYPES, type RentalCarrierShipmentEventType } from "./contracts";
 import type { DispatchTx } from "./transport-dispatch-access";
-import type { DispatchPersonalAppointment } from "./transport-dispatch";
+import type { DispatchPersonalAppointment, DispatchPersonalCarrier } from "./transport-dispatch";
+
+/** 调用方已在同一事务锁定本人原单。客户交寄即止租，回仓验收须有后续独立原件。 */
+export async function personalCarrierProgress(tx: DispatchTx, scope: { tenantId: string; workspaceId: string },
+  order: { id: string; status: string; actualRentalStartAt: Date | null; carrierRentalDueAt: Date | null }): Promise<DispatchPersonalCarrier> {
+  const events = await tx.rentalCarrierShipmentEvent.findMany({
+    where: { tenantId: scope.tenantId, workspaceId: scope.workspaceId, orderId: order.id },
+    orderBy: [{ occurredAt: "asc" }, { createdAt: "asc" }, { id: "asc" }], take: RENTAL_CARRIER_SHIPMENT_EVENT_TYPES.length + 1,
+    select: { id: true, orderId: true, type: true, occurredAt: true, evidenceFileAssetIds: true, trackingNumber: true, carrierName: true }
+  });
+  const pending: DispatchPersonalCarrier = { billingStage: "unverified", dispatchedAt: null, signedAt: null,
+    dueAt: null, handedOffAt: null, warehouseReceivedAt: null };
+  const renting = order.status === "RENTING" || order.status === "RETURN_INSPECTION";
+  const received = order.status === "SETTLING" || order.status === "COMPLETED";
+  if (!events.length) return !renting && !received && !order.actualRentalStartAt && !order.carrierRentalDueAt
+    ? { ...pending, billingStage: "not_recorded" } : pending;
+  // 多出一条就无法证明各阶段唯一，不拿截断的事件作完整时序。
+  if (events.length > RENTAL_CARRIER_SHIPMENT_EVENT_TYPES.length) return pending;
+  const { confirmed, rows, actualStart } = await readDispatchCarrierEvidence(tx, scope, order.id, events, order.actualRentalStartAt, Date.now());
+  const at = (type: RentalCarrierShipmentEventType) => confirmed.find(row => row.type === type)?.occurredAt.toISOString() ?? null;
+  const signedAt = at("customer_signed"), handedOffAt = at("customer_handoff");
+  const warehouseReceivedAt = received ? at("warehouse_received") : null;
+  const dueAt = signedAt && order.carrierRentalDueAt && order.carrierRentalDueAt.getTime() > Date.parse(signedAt)
+    ? order.carrierRentalDueAt.toISOString() : null;
+  const stage = confirmed.length === rows.length ? shipmentBillingStage(rows, actualStart) : undefined;
+  const consistent = stage === "awaiting_signature" ? order.status === "READY_FOR_PICKUP" && !order.carrierRentalDueAt
+    : stage === "started" ? renting : stage === "stopped" && (warehouseReceivedAt ? received : renting && !at("warehouse_received"));
+  return { billingStage: stage && consistent ? stage : "unverified", dispatchedAt: at("outbound_dispatched"),
+    signedAt, dueAt, handedOffAt, warehouseReceivedAt };
+}
 
 const instant = z.string().datetime({ offset: true }).refine(value => Number.isFinite(Date.parse(value)));
 const deliveryWindow = z.object({ occurrenceId: z.string().min(1), serviceId: assetProfileId,

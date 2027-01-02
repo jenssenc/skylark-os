@@ -24,7 +24,7 @@ import { TransportDispatchNotificationApplication } from "./transport-dispatch-n
 import { assessDispatch, prepareAssignment, prepareDecision } from "./postgres-dispatch-admission";
 import { prepareDispatchExecution } from "./postgres-dispatch-execution";
 import { readDispatchFollowUp } from "./postgres-dispatch-follow-up";
-import { personalDispatchAppointment } from "./postgres-dispatch-personal";
+import { personalCarrierProgress, personalDispatchAppointment } from "./postgres-dispatch-personal";
 import { TransportDispatchAppointmentApplication } from "./transport-dispatch-appointment-application";
 import { dispatchFollowUpQuery, type DispatchFollowUpQuery } from "./transport-dispatch-follow-up";
 import { assessDispatchRelief, prepareDispatchRelief } from "./postgres-dispatch-relief";
@@ -157,12 +157,15 @@ export class TransportDispatchApplication {
       if (locked.length !== 1) throw new NotFoundException("当前范围未找到该订单");
       const order = await tx.rentalOrder.findFirst({ where: { tenantId, workspaceId, id: orderId },
         select: { id: true, tenantId: true, customerId: true, membershipSnapshot: true, status: true,
-          fulfillmentMode: true, serviceSnapshots: true, deliveryAddressSnapshot: true } });
+          fulfillmentMode: true, serviceSnapshots: true, deliveryAddressSnapshot: true,
+          actualRentalStartAt: true, carrierRentalDueAt: true } });
       if (!order || !clientOwnsRentalOrder(context, order)) throw new NotFoundException("当前范围未找到该订单");
       const appointment = await personalDispatchAppointment(tx, { tenantId, workspaceId }, order, changeId);
-      const result = await personalDispatchProgress(tx, { tenantId, workspaceId }, orderId, {
-        outbound: order.status === "READY_FOR_PICKUP", collection: order.status === "RENTING"
-      });
+      const result: DispatchPersonalProgress = order.fulfillmentMode === "carrier_shipping"
+        ? { orderId, stops: [], carrier: await personalCarrierProgress(tx, { tenantId, workspaceId }, order) }
+        : await personalDispatchProgress(tx, { tenantId, workspaceId }, orderId, {
+          outbound: order.status === "READY_FOR_PICKUP", collection: order.status === "RENTING"
+        });
       await lockRentalBusinessTenant(tx, tenantId);
       await this.services.entitlement(tx, context, RENTAL_INDUSTRY_FEATURES.dispatch);
       await lease.revalidate();

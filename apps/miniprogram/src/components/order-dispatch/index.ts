@@ -1,6 +1,7 @@
 /** 本人按需读取最小运输投影。隐藏或会话变化后撤下上次结果，迟到响应不回填。 */
-import type { DispatchPersonalProgress } from "@rental-os/rental-core/clients/miniprogram";
+import { presentPersonalCarrier, type DispatchPersonalProgress } from "@rental-os/rental-core/clients/miniprogram";
 import { dispatch } from "../../api/dispatch";
+import { formatBusinessDateTime, zoneLabel } from "../../core/time";
 import { contextVersion, currentSession, principalVersion, sessionEvents } from "../../core/session";
 
 type Stop = DispatchPersonalProgress["stops"][number];
@@ -65,7 +66,7 @@ function present(appointment?: Appointment): AppointmentView | null {
   };
 }
 interface Instance {
-  data: { orderId: string; available: boolean; busy: boolean; loaded: boolean; error: string; returned: boolean; rows: Row[];
+  data: { orderId: string; shipped: boolean; timeZone: string; available: boolean; busy: boolean; loaded: boolean; error: string; returned: boolean; rows: Row[];
     appointment: AppointmentView | null; original: AppointmentView | null; changeId: string; originalError: string };
   setData(data: Record<string, unknown>): void;
   epoch: number; shown: boolean; unsubscribe?: () => void;
@@ -81,8 +82,13 @@ function owner() {
 
 Component({
   options: { addGlobalClass: true },
-  properties: { orderId: { type: String, value: "", observer(this: Instance) { this.clear(); } } },
+  properties: {
+    orderId: { type: String, value: "", observer(this: Instance) { this.clear(); } },
+    shipped: { type: Boolean, value: false, observer(this: Instance) { this.clear(); } },
+    timeZone: { type: String, value: "", observer(this: Instance) { this.clear(); } }
+  },
   data: { available: false, busy: false, loaded: false, error: "", returned: false, rows: [] as Row[],
+    carrier: null as ReturnType<typeof presentPersonalCarrier> | null, zone: "",
     appointment: null as AppointmentView | null, original: null as AppointmentView | null, changeId: "", originalError: "" },
   lifetimes: {
     attached(this: Instance) {
@@ -99,7 +105,7 @@ Component({
     clear(this: Instance, returned = false) {
       this.epoch = (this.epoch ?? 0) + 1;
       this.setData({ available: !!owner() && !!this.data.orderId, busy: false, loaded: false, error: "", returned, rows: [],
-        appointment: null, original: null, changeId: "", originalError: "" });
+        carrier: null, zone: "", appointment: null, original: null, changeId: "", originalError: "" });
     },
     current(this: Instance, epoch: number, scope: string, orderId: string) {
       return this.shown && this.epoch === epoch && !!scope && scope === owner() && orderId === this.data.orderId;
@@ -114,14 +120,21 @@ Component({
       if (id) void this.read(id);
     },
     async read(this: Instance, changeId?: string) {
-      if (this.data.busy || !owner() || !this.data.orderId || !this.shown) return;
+      if (this.data.busy || !owner() || !this.data.orderId || !this.shown || (changeId && this.data.shipped)) return;
       const epoch = ++this.epoch, scope = owner(), orderId = this.data.orderId;
       this.setData({ busy: true, original: null, originalError: "", returned: false,
-        ...(!changeId ? { loaded: false, appointment: null, error: "", rows: [] } : {}) });
+        ...(!changeId ? { loaded: false, appointment: null, carrier: null, zone: "", error: "", rows: [] } : {}) });
       try {
         const view = changeId ? await dispatch.appointmentOriginal(orderId, changeId) : await dispatch.progress(orderId);
         if (!this.current(epoch, scope, orderId)) return;
         verify(view, orderId, changeId);
+        if (this.data.shipped) {
+          const carrier = presentPersonalCarrier(view), zone = this.data.timeZone;
+          this.setData({ loaded: true, zone: zone ? zoneLabel(zone) : "UTC", carrier: { ...carrier,
+            rows: carrier.rows.map(row => ({ label: row.label, at: zone ? formatBusinessDateTime(row.at, zone) : instant(row.at) })) } });
+          return;
+        }
+        if (view.carrier) throw new Error();
         if (changeId) { this.setData({ original: present(view.appointment) }); return; }
         this.setData({ loaded: true, appointment: present(view.appointment), changeId: view.appointment?.changeId ?? "",
           rows: view.stops.map(row => ({ direction: row.direction,
@@ -135,7 +148,7 @@ Component({
             ?? (error as { status?: number })?.status;
           this.setData({ original: null,
             ...([401, 403, 404].includes(status ?? 0) ? { changeId: "" } : {}),
-            ...(!changeId || [401, 403, 404].includes(status ?? 0) ? { loaded: false, appointment: null, rows: [],
+            ...(!changeId || [401, 403, 404].includes(status ?? 0) ? { loaded: false, appointment: null, carrier: null, zone: "", rows: [],
               error: "运输进度或查看权限暂不可核对，请以原本人和所属服务重新读取。" } : {}),
             ...(changeId ? { originalError: "本单原更正或查看权限暂不可核对，请核原更正号后重新读取。" } : {}) });
         }

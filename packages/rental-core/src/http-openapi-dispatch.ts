@@ -82,11 +82,16 @@ export const DISPATCH_SCHEMAS: Record<string, SchemaObject> = {
     windows: arrayOf(obj({ occurrenceId: text, serviceId: id, name: text, quantity: positive,
       scheduledStartAt: time, scheduledEndAt: time })), reasons: arrayOf(text) },
     ["state", "selection", "changeId", "changedAt", "addressChanged", "windows", "reasons"]),
+  DispatchPersonalCarrier: obj({ billingStage: values("not_recorded", "awaiting_signature", "started", "stopped", "unverified"),
+    dispatchedAt: nullable(time), signedAt: nullable(time), dueAt: nullable(time), handedOffAt: nullable(time),
+    warehouseReceivedAt: nullable(time) }),
   DispatchPersonalProgress: obj({ orderId: id, stops: list(obj({ direction,
     plannedAt: { ...time, description: "本站已确认安排的计划到场时点。接管后采用该次安排，已办站保留当次交接依据；无接管原件沿初始派单。" },
     previousPlanOnly: { ...bool, description: "仅在 follow_up 且本方向仍待履约、无有效派车时为真，plannedAt 属于上次安排。缺省时不推断是否需要重排。" },
     status: values("scheduled", "travelling", "arrived", "in_transit", "completed", "follow_up") },
     ["direction", "plannedAt", "status"]), 2),
+    carrier: { ...ref("DispatchPersonalCarrier"),
+      description: "本人承运原单的已核时点。签收起租，退回揽收止租，仓库验收另列。缺省或 unverified 时不从空站点推断进度。" },
     appointment: { ...ref("DispatchPersonalAppointment"),
       description: "本人原预约和已生效更正独立于排车读取。original 为所选更正的当时原件，运输 stops 始终按方向投影当前安排或最近结果。" }
   }, ["orderId", "stops"]),
@@ -213,7 +218,7 @@ export const DISPATCH_OPERATIONS: ContractOperation[] = [
   endpoint("relief/cancel", "CancelRelief", "撤回尚未实物接管的原救援安排，原路线和在途责任继续核对", "Receipt", "ReliefCancellation"),
   endpoint("relief/decline", "DeclineRelief", "本次接收人拒绝原救援安排，保留原责任和待办", "Receipt", "ReliefDecline"),
   clientOperation("get", "/api/client/v1/orders/{orderId}/dispatch", "getClientDispatchProgress",
-    "读取本人订单的原配送预约、更正及各方向当前运输进度。尚未排车仍可核已生效更正", {
+    "读取本人配送预约、更正和自营进度，或本单承运签收、计租、交寄和仓库实收时点", {
       responseSchema: "DispatchPersonalProgress", parameters: [{ name: "appointmentChangeId", in: "query", schema: id,
         description: "可选的本人原订单已生效更正号。指定时 appointment 回读当时原件，stops 保留当前运输进度。" }] }),
   endpoint("capabilities/{locationId}", "Capabilities", "读取获权地点实际承运、地图参加者状态及原人工办理方式", "Capabilities"),

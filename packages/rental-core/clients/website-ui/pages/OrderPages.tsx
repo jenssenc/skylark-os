@@ -644,15 +644,15 @@ function OrderDetail() {
                   </h2>
                   <dl className="spec-list">
                     <div>
-                      <dt>{t("startDate")}</dt>
+                      <dt>{shipped ? (en ? "Scheduled delivery" : "原约定签收") : t("startDate")}</dt>
                       <dd>{date(order.startAt)}</dd>
                     </div>
                     <div>
-                      <dt>{t("endDate")}</dt>
+                      <dt>{shipped ? (en ? "Original return deadline" : "原约定交寄") : t("endDate")}</dt>
                       <dd>{date(order.endAt)}</dd>
                     </div>
                     {order.effectiveEndAt && order.effectiveEndAt !== order.endAt && <div>
-                      <dt>{en ? "Current agreed return" : "现约定归还"}</dt>
+                      <dt>{shipped ? (en ? "Return shipment due" : "约定交寄期限") : (en ? "Current agreed return" : "现约定归还")}</dt>
                       <dd>{date(order.effectiveEndAt)}</dd>
                     </div>}
                   </dl>
@@ -713,11 +713,11 @@ function OrderDetail() {
                   </dl> : <p>{verifiedAllocations
                     ? (en ? "No fulfillment allocations yet." : "尚无履约分配。")
                     : (en ? "Fulfillment records are pending verification." : "履约明细待核实。")}</p>}
-                  <p>{en ? "Actual collection and return times are pending verification." : "实际领取与归还时刻待核实。"}</p>
+                  {!shipped && <p>{en ? "Actual collection and return times are pending verification." : "实际领取与归还时刻待核实。"}</p>}
                 </section>
                 {record && session?.customer.customerType === "personal" && <ClaimMaterials key={businessIdentity} orderId={order.id} current={record.current} en={en} />}
                 {record && session?.customer.customerType === "personal" && <OrderDispatchProgress key={"dispatch" + businessIdentity}
-                  orderId={order.id} current={record.current} en={en} />}
+                  orderId={order.id} current={record.current} en={en} shipped={shipped} />}
                 {facts && (
                   <details className="original-order-facts">
                     <summary>

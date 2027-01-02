@@ -1,10 +1,22 @@
 <view wx:if="{{available}}" class="section"><view class="card">
-  <view class="subtitle">配送预约与回收进度</view>
-  <view class="muted small mt-8">运输进度请结合原订单的实际交付、交回与仓库验收记录核对。</view>
-  <view class="muted small mt-8">未排车也可核对预约。服务数量与时间窗沿原预约列示，各批实际交接与异常请核原订单记录。</view>
-  <button class="btn btn--secondary btn--block mt-16" loading="{{busy}}" disabled="{{busy}}" bindtap="refresh">{{loaded ? '刷新当前预约与进度' : '读取当前预约与进度'}}</button>
+  <view class="subtitle">{{shipped ? '寄送与计租进度' : '配送预约与回收进度'}}</view>
+  <block wx:if="{{!shipped}}">
+    <view class="muted small mt-8">运输进度请结合原订单的实际交付、交回与仓库验收记录核对。</view>
+    <view class="muted small mt-8">未排车也可核对预约。服务数量与时间窗沿原预约列示，各批实际交接与异常请核原订单记录。</view>
+  </block>
+  <button class="btn btn--secondary btn--block mt-16" loading="{{busy}}" disabled="{{busy}}" bindtap="refresh">{{shipped ? (loaded ? '刷新寄送进度' : '查看寄送进度') : (loaded ? '刷新当前预约与进度' : '读取当前预约与进度')}}</button>
   <view wx:if="{{error}}" class="notice notice--warning mt-16" role="alert">{{error}}</view>
   <view wx:if="{{returned}}" class="muted small mt-8">返回页面后请重新读取运输进度。</view>
+  <block wx:if="{{shipped}}">
+    <view wx:if="{{carrier}}" class="mt-16">
+      <view class="{{carrier.pending ? 'notice notice--warning' : 'muted'}}">{{carrier.summary}}</view>
+      <view wx:for="{{carrier.rows}}" wx:key="label" class="kv mt-8">
+        <text class="kv__label">{{item.label}}</text><text class="kv__value">{{item.at}}</text>
+      </view>
+      <view wx:if="{{carrier.rows.length}}" class="muted small mt-8">{{zone}}</view>
+    </view>
+  </block>
+  <block wx:else>
   <view wx:if="{{loaded}}" class="mt-16">
     <view class="subtitle">当前预约</view>
     <view wx:if="{{!appointment}}" class="notice notice--warning mt-8">当前版本未提供可核预约依据。</view>
@@ -56,4 +68,5 @@
     <view class="kv"><text class="kv__label">{{item.label}}</text><text class="kv__value">{{item.status}}</text></view>
     <view class="kv"><text class="kv__label">{{item.planLabel}}</text><text class="kv__value">{{item.plannedAt}}</text></view>
   </view>
+  </block>
 </view></view>

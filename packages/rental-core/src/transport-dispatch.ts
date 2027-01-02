@@ -188,7 +188,7 @@ export interface DispatchResourcePage {
   nextAfter: string | null;
 }
 /** 每个方向投影当前执行中的安排，或最近一份已办结果。plannedAt 沿已确认接管安排，已办站取当次交接所用安排，旧件沿初始派单。
- * 空列表表示尚无调度安排，正式交付与实收仍读原订单。 */
+ * stops 只覆盖自营车辆。承运寄送沿本单原交接另读，不能从空站点推断尚未发出。 */
 export interface DispatchPersonalProgress {
   orderId: string;
   stops: {
@@ -199,6 +199,17 @@ export interface DispatchPersonalProgress {
   }[];
   /** 原预约独立于是否排车。original 按本人订单的已生效变更号回读，不表示仍为当前安排。 */
   appointment?: DispatchPersonalAppointment;
+  /** 旧响应缺此字段时，客户端不得据此判定未发运。 */
+  carrier?: DispatchPersonalCarrier;
+}
+/** 本人订单的已核时点。原件不完整时只保留可核的前序交接，不返回运单、人员、附件或费用。 */
+export interface DispatchPersonalCarrier {
+  billingStage: "not_recorded" | "awaiting_signature" | "started" | "stopped" | "unverified";
+  dispatchedAt: string | null;
+  signedAt: string | null;
+  dueAt: string | null;
+  handedOffAt: string | null;
+  warehouseReceivedAt: string | null;
 }
 /** 本人只读的配送预约与更正，不包含地址、联系方式、人员、原内部操作号或路线。 */
 export interface DispatchPersonalAppointment {

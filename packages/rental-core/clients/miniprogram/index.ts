@@ -3,7 +3,7 @@ export { createRentalMiniProgramAddressesApi } from "./addresses";
 export { createRentalMiniProgramWaitlistApi, waitlistOrderHandovers } from "../waitlist";
 export type * from "../../src/waitlist";
 export { createRentalMiniProgramCycleApi, matchesCycleRefusal } from "../recurring-rental";
-export { createRentalMiniProgramDispatchApi } from "../dispatch";
+export { createRentalMiniProgramDispatchApi, presentPersonalCarrier } from "../dispatch";
 export type { DispatchPersonalProgress } from "../../src/transport-dispatch";
 export { createRentalMiniProgramClaimMaterialsApi, type ClaimMaterialReader } from "../inspection-claim-materials";
 export type { ClientInspectionClaimMaterials } from "../../src/inspection-claim-materials";

@@ -18,7 +18,7 @@ export { assertSupportedCatalogVersion } from "./catalog";
 export { createRentalWebsiteWaitlistClient, waitlistOrderHandovers } from "../waitlist";
 export type * from "../../src/waitlist";
 export { createRentalWebsiteCycleClient, matchesCycleRefusal } from "../recurring-rental";
-export { createRentalWebsiteDispatchClient } from "../dispatch";
+export { createRentalWebsiteDispatchClient, presentPersonalCarrier } from "../dispatch";
 export type { DispatchPersonalProgress } from "../../src/transport-dispatch";
 export { createRentalWebsiteClaimMaterialsClient, type ClaimMaterialReader } from "../inspection-claim-materials";
 export type { ClientInspectionClaimMaterials } from "../../src/inspection-claim-materials";

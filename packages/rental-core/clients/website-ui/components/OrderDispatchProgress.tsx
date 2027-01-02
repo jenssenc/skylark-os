@@ -1,6 +1,6 @@
 /** 本人按需核对原订单的最小运输投影。隐藏、切换主体及范围后撤下旧结果。 */
 import { useEffect, useId, useRef, useState } from "react";
-import type { DispatchPersonalProgress } from "@rental-os/rental-core/clients/website";
+import { presentPersonalCarrier, type DispatchPersonalProgress } from "@rental-os/rental-core/clients/website";
 import { dispatchApi } from "../data/authClient";
 import { Package } from "./SiteIcon";
 
@@ -75,7 +75,9 @@ function AppointmentFacts({ appointment, original, en }: { appointment?: Appoint
   </div>;
 }
 
-export function OrderDispatchProgress({ orderId, current, en }: { orderId: string; current(): boolean; en: boolean }) {
+export function OrderDispatchProgress({ orderId, current, en, shipped }: {
+  orderId: string; current(): boolean; en: boolean; shipped: boolean
+}) {
   const [view, setView] = useState<DispatchPersonalProgress>();
   const [original, setOriginal] = useState<Appointment>();
   const [changeId, setChangeId] = useState("");
@@ -102,7 +104,7 @@ export function OrderDispatchProgress({ orderId, current, en }: { orderId: strin
       document.removeEventListener("visibilitychange", hide);
       window.removeEventListener("pagehide", leave);
     };
-  }, [orderId, current]);
+  }, [orderId, current, shipped]);
 
   async function read(originalId?: string) {
     if (!active.current || running.current === version.current || document.hidden || !current()) return;
@@ -115,6 +117,7 @@ export function OrderDispatchProgress({ orderId, current, en }: { orderId: strin
       const result = originalId ? await dispatchApi.appointmentOriginal(orderId, originalId) : await dispatchApi.progress(orderId);
       if (!valid()) return;
       verifyProgress(result, orderId, originalId);
+      if (!shipped && result.carrier) throw new Error();
       if (originalId) setOriginal(result.appointment);
       else { setView(result); setChangeId(result.appointment?.changeId ?? ""); }
     } catch (error) {
@@ -133,19 +136,30 @@ export function OrderDispatchProgress({ orderId, current, en }: { orderId: strin
     }
   }
   if (!current()) return null;
+  const shipment = shipped && view ? presentPersonalCarrier(view, en) : undefined;
   return <section className="order-section" aria-busy={busy}>
-    <h2><Package aria-hidden="true" />{en ? "Delivery appointments and progress" : "配送预约与回收进度"}</h2>
-    <p>{en ? "Review transport progress together with the original order’s handover and warehouse records."
+    <h2><Package aria-hidden="true" />{shipped ? (en ? "Shipping and rental period" : "寄送与计租进度")
+      : (en ? "Delivery appointments and progress" : "配送预约与回收进度")}</h2>
+    {!shipped && <><p>{en ? "Review transport progress together with the original order’s handover and warehouse records."
       : "运输进度请结合原订单的实际交付、交回与仓库验收记录核对。"}</p>
     <p>{en ? "Appointments can be checked before a vehicle is assigned. Service quantities and windows describe the appointment; review each batch’s handover and exceptions in the order records."
-      : "未排车也可核对预约。服务数量与时间窗沿原预约列示，各批实际交接与异常请核原订单记录。"}</p>
+      : "未排车也可核对预约。服务数量与时间窗沿原预约列示，各批实际交接与异常请核原订单记录。"}</p></>}
     <button type="button" className="button button-outline" disabled={busy} onClick={() => void read()}>
-      {busy ? (en ? "Loading…" : "读取中…") : view ? (en ? "Refresh current appointment and progress" : "刷新当前预约与进度")
+      {busy ? (en ? "Loading…" : "读取中…") : shipped
+        ? (view ? (en ? "Refresh shipment" : "刷新寄送进度") : (en ? "View shipment" : "查看寄送进度"))
+        : view ? (en ? "Refresh current appointment and progress" : "刷新当前预约与进度")
         : (en ? "Read current appointment and progress" : "读取当前预约与进度")}
     </button>
     {failed && <p role="alert">{en ? "Progress or access could not be verified. Read again with the original customer and service."
       : "运输进度或查看权限暂不可核对，请以原本人和所属服务重新读取。"}</p>}
     {returned && <p role="status">{en ? "Read progress again after returning to this page." : "返回页面后请重新读取运输进度。"}</p>}
+    {shipment && <>
+      <p role={shipment.pending ? "alert" : "status"}>{shipment.summary}</p>
+      {shipment.rows.length > 0 && <dl className="spec-list">{shipment.rows.map(row => <div key={row.label}>
+        <dt>{row.label}</dt><dd><time dateTime={row.at}>{instant(row.at)}</time></dd>
+      </div>)}</dl>}
+    </>}
+    {!shipped && <>
     {view && <AppointmentFacts appointment={view.appointment} en={en} />}
     <form onSubmit={event => { event.preventDefault(); if (changeId.trim()) void read(changeId.trim()); }}>
       <label className="full-field" htmlFor={inputId}>{en ? "Original appointment correction reference" : "本人原预约更正号"}
@@ -170,5 +184,6 @@ export function OrderDispatchProgress({ orderId, current, en }: { orderId: strin
           : (en ? "Planned arrival " : "计划到场 ")}
         <time dateTime={stop.plannedAt}>{instant(stop.plannedAt)}</time></dd>
     </div>)}</dl></>}
+    </>}
   </section>;
 }
