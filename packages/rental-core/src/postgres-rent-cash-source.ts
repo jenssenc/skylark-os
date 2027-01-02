@@ -7,7 +7,7 @@ import { confirmedRentSchema, type ConfirmedRent } from "./order-rent-confirmati
 import { RentConfirmationSourceInvalid } from "./asset-accounting-rent-source";
 import { decodePossessionJson } from "./postgres-asset-possession";
 import { reflectCorporateCashReversals } from "./rent-cash-corporate-reversals";
-import { reconcileRentCash, RENT_CASH_ENTRY_LIMIT, rentCashEntrySchema, rentCashTargetKey,
+import { reconcileRentCash, RENT_CASH_ENTRY_LIMIT, rentCashAllocationStatus, rentCashEntrySchema, rentCashTargetKey,
   type RentCashBasis, type RentCashEntry } from "./rent-cash-reconciliation";
 import { sumMoney } from "./money";
 
@@ -60,8 +60,10 @@ export function originalRentCashSnapshot(order: RentCashOrder, funding: OrderFun
   const originalReconciliation = reconcileRentCash(bases, cash.sources, entries);
   if (!originalReconciliation) throw new ConflictException("原现金归属金额与履历无法核对");
   const reconciliation = reflectCorporateCashReversals(bases, originalReconciliation);
+  // 外层 status 沿用单行自动归属契约。人工拆分后的状态从同一次核权、冲销和逐笔归属结果读取。
+  const allocationStatus = rentCashAllocationStatus(reconciliation, complete);
   return { orderId: cash.orderId, orderUpdatedAt: cash.orderUpdatedAt, observedAt: cash.observedAt, currency: cash.currency,
     sources: cash.sources, totals: cash.totals, status: "pending" as const, reason: "mixed_or_unlinked" as const,
-    reconciliation: { ...reconciliation, canAllocate: complete && !reconciliation.sourceReversed
+    reconciliation: { ...reconciliation, allocationStatus, canAllocate: (allocationStatus === "unassigned" || allocationStatus === "partial")
       && entries.filter(row => row.kind === "allocate").length < RENT_CASH_ENTRY_LIMIT / 2, canReverse: complete } };
 }

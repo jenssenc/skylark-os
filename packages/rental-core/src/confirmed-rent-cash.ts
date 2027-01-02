@@ -15,6 +15,7 @@ export interface RentCashEvent { id: string; action: "initiate" | "append" | "re
 export interface RentCashAsset { assetId: string; assetNo: string | null; collected: number; refunded: number; net: number; voided?: number }
 type CashTotals = { collected: number; refunded: number; net: number; voided?: number };
 type Header = { orderId: string; orderUpdatedAt: string; currency: string; observedAt: string; sources: RentCashEvent[]; reconciliation?: RentCashReconciliation };
+/** status 表示原租金能否按单一冻结行自动归属。多行或手工分配改读 reconciliation.allocationStatus。 */
 export type ConfirmedRentCash = Header & (
   { status: "pending"; reason: typeof RENT_CASH_PENDING[number]; totals: CashTotals | null }
   | { status: "attributed"; quoteId: string; quoteLine: number; totals: CashTotals; assets: RentCashAsset[] }

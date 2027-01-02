@@ -1,7 +1,7 @@
 /** 只读复核订单经营与原现金。原件定位绑定当前订单、本人权限和已读快照。 */
 import { useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { RENTAL_REVENUE_VIEW, RENT_CASH_FINANCE_READ, type ConfirmedRentCash, type RentalOrder } from "@rental-os/rental-core";
+import { RENTAL_REVENUE_VIEW, RENT_CASH_FINANCE_READ, type ConfirmedRentCash, type RentCashReconciliation, type RentalOrder } from "@rental-os/rental-core";
 import { isValidTimeZone } from "@rental-os/rental-core/business-day";
 import { QueryState } from "@rental-os/platform-admin/core";
 import { useLocale } from "@rental-os/platform-admin/locale";
@@ -20,6 +20,21 @@ const pending = {
   cash_exceeds_original: "原实收或实退超出可核对的原租金范围",
   cash_allocation_conflict: "逐件实收和实退无法勾稽"
 };
+const allocationMessages: Record<NonNullable<RentCashReconciliation["allocationStatus"]>, string> = {
+  no_movements: "当前没有待分配的有效收退流水。",
+  unassigned: "有效收退流水尚未分配到租金行。",
+  partial: "部分收退流水已归属。请逐笔核对剩余金额。",
+  complete: "有效收退流水已全部归属。订单是否结清请查看收付款。",
+  reversed: "原核销已冲销，相关归属需要复核。",
+  unverified: "当前范围无法核齐原资金归属。"
+};
+
+function cashNotice(cash: Extract<ConfirmedRentCash, { status: "pending" }>) {
+  if (cash.reason !== "mixed_or_unlinked" || !cash.reconciliation) return pending[cash.reason];
+  const state = cash.reconciliation.allocationStatus;
+  // 旧宿主只报告能否自动归到一个原租金行，不据此否定已经办理的人工归属。
+  return state ? allocationMessages[state] : "请按原流水和归属记录逐笔核对。";
+}
 type CashAsset = Extract<ConfirmedRentCash, { status: "attributed" }>["assets"][number];
 
 export function OrderRentCashPanel({ order, scopeKey, refreshOrder, pendingReason }: {
@@ -96,7 +111,7 @@ export function OrderRentCashPanel({ order, scopeKey, refreshOrder, pendingReaso
     <QueryState loading={accounting.isPending || accounting.isFetching || (separate && (query.isPending || query.isFetching))}
       error={separate ? query.error : null} onRetry={refresh}>
       {cash && <>
-        {cash.status === "pending" && <p role="status">{t(pending[cash.reason])}</p>}
+        {cash.status === "pending" && <p role="status">{t(cashNotice(cash))}</p>}
         {cash.totals?.voided !== undefined && <p>{t("企业回款只计本单原核销；核销冲销单列，不作为客户退款。")}</p>}
         {cash.totals && <RecordFacts items={[
           { key: "receipt", label: t("订单租金与费用实收"), value: money(cash.totals.collected) },

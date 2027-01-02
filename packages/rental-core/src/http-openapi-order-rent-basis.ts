@@ -4,7 +4,7 @@ import { ASSET_ACCOUNTING_ISSUES } from "./asset-accounting";
 import { ASSET_RENT_METHOD, ASSET_RENT_PENDING } from "./order-asset-rent";
 import { LOT_RENT_METHOD, RENTAL_REVENUE_CONFIRM } from "./order-rent-confirmation";
 import { RENT_CASH_FINANCE_READ, RENT_CASH_PENDING } from "./confirmed-rent-cash";
-import { RENT_CASH_ENTRY_LIMIT, RENT_CASH_TARGET_LIMIT, RENT_CASH_RECONCILE } from "./rent-cash-reconciliation";
+import { RENT_CASH_ALLOCATION_STATES, RENT_CASH_ENTRY_LIMIT, RENT_CASH_TARGET_LIMIT, RENT_CASH_RECONCILE } from "./rent-cash-reconciliation";
 import { EXCHANGE_ATTRIBUTION_PENDING, EXCHANGE_RENT_METHOD } from "./exchange-rent-attribution";
 import { EXTENSION_RENT_METHOD, EXTENSION_RENT_PENDING } from "./extension-rent-attribution";
 import { ASSET_COMPENSATION_SCHEMA } from "./http-openapi-asset-compensation";
@@ -101,8 +101,10 @@ const entryHeader = { id, sequence: { ...count, maximum: RENT_CASH_ENTRY_LIMIT }
   quoteLine: count, target: cashTarget, eventId: id, origin: corporateOrigin, amount, reason, recordedAt: instant };
 const allocate: SchemaObject = { type: "string", enum: ["allocate"] }, reverse: SchemaObject = { type: "string", enum: ["reverse"] };
 const evidence: SchemaObject = { type: "string", minLength: 1, maxLength: 191 };
-const sheet = object({
+const sheet = objectOf({
   canAllocate: { type: "boolean" }, canReverse: { type: "boolean" }, sourceReversed: { type: "boolean" },
+  allocationStatus: { type: "string", enum: [...RENT_CASH_ALLOCATION_STATES],
+    description: "当前有效收退流水逐笔归属状态。外层 pending 只表示无法按单行自动归属。完整归属不代表订单结清。" },
   entries: { type: "array", maxItems: RENT_CASH_ENTRY_LIMIT, items: { oneOf: [
     optionalTarget({ ...entryHeader, kind: allocate, evidence, action: cashAction, eventAt: instant, eventAmount: amount }),
     optionalTarget({ ...entryHeader, kind: reverse, allocationId: id })
@@ -111,7 +113,7 @@ const sheet = object({
   lines: { type: "array", maxItems: RENT_CASH_TARGET_LIMIT, items: optionalTarget({ quoteLine: count, target: cashTarget,
     amount: cashSigned, collected: amount, refunded: amount, voided: amount, collectable: amount, refundable: amount,
     assets: { type: "array", maxItems: 400, items: cashAsset } }) }
-});
+}, ["canAllocate", "canReverse", "sourceReversed", "entries", "events", "lines"], false);
 const cashCommandHeader = { operationId: operation, orderUpdatedAt: instant,
   expectedSequence: { type: "integer", minimum: 0, maximum: RENT_CASH_ENTRY_LIMIT } as SchemaObject, reason };
 ORDER_RENT_CONFIRMATION_SCHEMAS.RentCashCommand = { oneOf: [
